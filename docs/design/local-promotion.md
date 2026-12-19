@@ -26,12 +26,21 @@ users, grants and job history.
 
 - **Schema.** Promotion accepts durable tables with primary keys, local
   exact indexes, CHECK constraints, DEFAULT and generated columns, and
-  foreign keys that reference a promoted table's primary key. Each
-  declaration must state exactly the rules of the source table; promotion
-  refuses a declaration that adds or omits one. Views, sequences, roles,
-  columnar tables and unique secondary indexes block this path.
+  foreign keys that reference a promoted table's primary key. The source
+  must hold at least one table and no view, materialized view, sequence,
+  role or grant. A columnar table, a unique index, an index with a method
+  such as `USING tin`, and an unfinished local job each block this path.
+  The [offline snapshot](mirror-snapshots.md#save-sync-and-restore-offline)
+  runs the same check and lists the message for each refusal.
   [Check how procedures and triggers move](offline-promotion.md#how-procedures-and-triggers-move).
-- **Failure domains.** Promotion starts three processes on one host. Losing
+- **Declarations.** Each `CREATE TABLE` you pass must state exactly the
+  rules of the source table. Promotion compares CHECK constraints, foreign
+  keys and each column's DEFAULT, generated expression, identity and
+  `JSON`, `JSONB` or timestamp type, and refuses a declaration that adds,
+  omits or changes one before it prepares any replica:
+  `declared column "<name>" differs from the source in DEFAULT, GENERATED,
+  identity or type`.
+- **Failure domains.** Promotion puts all three replicas on one host. Losing
   that host can take all three offline. Keep a verified backup elsewhere.
 - **Recovery.** Use the same build throughout. After fencing, preserve
   the winning disk and resume the existing job. Never replace the fence
@@ -46,3 +55,14 @@ users, grants and job history.
 | <a id="verify-handoff-under-a-network-partition"></a>Standalone transfer stalled | [Check the ledger and source fence](writer-handoff.md#recover-a-stalled-handoff) |
 | Online promotion stopped | [Resume the candidate](online-promotion.md#resume-an-interrupted-online-promotion) or [recover the publisher](online-promotion.md#recover-the-fenced-publisher) |
 | <a id="recover-an-interrupted-promotion"></a>Offline promotion stopped | [Inspect the destination job](offline-promotion.md#recover-an-interrupted-promotion) |
+
+## Tests that pin the schema check
+
+| Claim | Test |
+| --- | --- |
+| A declaration that drops or changes a DEFAULT, a CHECK or a foreign-key action, or adds a rule, is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](../../sql/driver/promotion_parity_test.go) |
+| A declaration without the source's CHECK fails and leaves no table manifest. The promoted cluster then enforces the CHECK, the foreign key, the DEFAULT and `ON DELETE CASCADE`. | `TestPromotionConstraints` in [promotion_constraints_test.go](../../cmd/vibedb/promotion_constraints_test.go) |
+| An offline promotion runs end to end. | `TestPromotion` in [promotion_test.go](../../cmd/vibedb/promotion_test.go) |
+
+`TestPromotionConstraints` needs a built shard binary and `psql`, and
+skips without them.

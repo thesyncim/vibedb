@@ -13,9 +13,27 @@ and check the schema before scheduling downtime.
 
 | Supported on this path | Unsupported on this path |
 | --- | --- |
-| Durable SQL tables with primary keys, local exact secondary indexes, CHECK constraints and foreign keys | Views, sequences, roles, columnar tables and unique secondary indexes |
+| Durable SQL tables with primary keys, local exact secondary indexes, CHECK constraints and foreign keys | Views, materialized views, sequences, roles, grants, columnar tables, unique indexes and every index with a method (`USING tin`, a vector index) |
 
-Live local and offline snapshots preserve trigger functions and bindings.
+The capture shares its schema check with promotion, so its refusals say
+"promotion":
+
+| Error after `snapshot ` on standard error, exit status 1 | Cause |
+| --- | --- |
+| `promotion requires a standalone tables-only catalog` | No tables, or a view, sequence, role or grant. |
+| `unfinished local jobs` | A job that is not cancelled, succeeded or failed. |
+| `unsupported promotion layout for "<table>"` | A materialized view or columnar table. |
+| `unsupported promotion index "<index>"` | A unique index or an index with a method. |
+| `use a dedicated empty snapshot directory` | `--root` exists, is not empty and is not a repository. |
+| `file already exists` | The `--restore` destination exists. |
+
+A wrong combination of flags, such as a missing `--root`, two modes at
+once or `--version` without `--restore`, exits with status 2 and prints
+nothing.
+
+Offline, live local and in-memory snapshots preserve trigger functions
+and procedures. A [remote export](live-snapshots.md#what-the-copy-contains)
+refuses a table with a trigger.
 
 ### Restore a particular version
 
@@ -24,8 +42,10 @@ version=$(vibedb snapshot --db app.vdb --root /backups/app)
 vibedb snapshot --root /backups/app --restore ./clone --version "$version"
 ```
 
-Open `./clone/data.vdb` normally. Repeat the first command to sync the
-repository after more writes. Omit `--version` to restore the latest
+The first command prints the 64-digit version id, and the same id again
+when nothing changed since the last capture. The second prints the path of
+the restored catalog, `./clone/data.vdb`. Open it normally. Repeat the first
+command to sync the repository after more writes. Omit `--version` to restore the latest
 completed snapshot. Use a new destination each time.
 
 Each sync reads the full source and verifies its indexes. SHA-256 identifies
@@ -37,8 +57,11 @@ versions. There is no automatic retention policy.
 The writer lock covers recovery, checkpoint and copy. A copy-on-write clone
 is preferred when supported. Other filesystems use a reusable 256 KiB buffer.
 The tool verifies the copy and syncs files before publishing the manifest
-and latest version. Restore creates new journals in a private directory,
-opens the restored database and publishes the directory by rename.
+and latest version. Restore works in a private directory, opens the
+restored database and publishes the directory by rename. For an offline
+version it installs each table with new journals. For a
+[live version](live-snapshots.md) it restores the captured journals and
+replays the saved changes.
 
 ## Mirror across hosts
 
@@ -98,8 +121,10 @@ alone cannot transfer ownership. Plan publisher availability separately.
 Run one worker per destination. Use the same HTTPS publisher and mirror
 name. Each worker needs its own session to a **separate quorum-backed SQL
 database** with atomic conditional updates. Call
-`snapshot.InitLedger(ctx, control)` once as the administrator. Mirror workers use `vibedb_snapshot_heads`.
-Restrict worker grants to reading, inserting and updating that table.
+`snapshot.InitLedger(ctx, control)` once as the administrator. It creates
+`vibedb_snapshot_heads`, which mirror workers use, and `vibedb_handoffs`,
+which [writer handoff](writer-handoff.md) uses.
+Restrict worker grants to reading, inserting and updating the first table.
 Never delete or reset the row while a worker may still be running.
 
 ```go
@@ -124,3 +149,14 @@ session after losing the control connection.
 
 This coordinates backup publication only. Use a [handoff](writer-handoff.md)
 to move write ownership.
+
+## Tests that pin this behaviour
+
+| Claim | Test |
+| --- | --- |
+| An unchanged database captures to the same id, a changed one to a new id, and a second restore into the same directory fails. | `TestSnapshotVersions` in [cmd/vibedb/snapshot_test.go](../../cmd/vibedb/snapshot_test.go) |
+| Capturing an open database fails and publishes no `CURRENT`. | `TestSnapshotRefusesBusyOrForeignDirectory` |
+| An offline capture restores procedures and triggers. | `TestOfflineProcedureSnapshot` in [procedure_offline_test.go](../../snapshot/procedure_offline_test.go) |
+| A mirror falls back to whole files when the publisher lost the base, and still checks the digest. | `TestSnapshotMissingBaseAndCorruption` in [peer_test.go](../../snapshot/peer_test.go) |
+| A standby takes over the directory after the owner exits. | `TestSnapshotTakeover` |
+| A stalled ledger worker cannot overwrite a later revision. | `TestSnapshotLedgerTakeover` in [coordination_test.go](../../snapshot/coordination_test.go) |

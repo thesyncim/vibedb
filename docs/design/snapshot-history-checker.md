@@ -19,7 +19,9 @@ The checker and simulator serve different purposes.
 | --- | --- |
 | [History checker](../../internal/histcheck/doc.go) | Does the recorded history violate a property? Its only shared implementation type is `hlc.Timestamp`. |
 | [Simulator](../../internal/snapshotmodel/doc.go) | Which rules prevent anomalies under a controlled failure schedule? |
-| [RF3 test](../../internal/raftservice/snapshot_history_rf3_test.go) | Can a real `read_batch` split a durable write across two groups? Yes. Delaying one leg can expose the two sides at different times. |
+| [RF3 test](../../internal/raftservice/snapshot_history_rf3_test.go) | Can a real `read_batch` without a timestamp split a durable write across two groups? Yes. Delaying one leg can expose the two sides at different times. A read [at one timestamp](as-of-reads.md) does not. |
+| [Commit timestamp test](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) | Do two real RF3 groups commit one transaction at one timestamp? `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` records the timestamps and checks the history. |
+| [As-of history tests](../../internal/replicatedstate/closed_timestamp_history_test.go) | Do reads from the real before-image window pass? `TestAsOfReadsPassTheHistoryChecker` and `TestClosedTimestampReadsPassTheHistoryChecker` must pass, and `TestAsOfMutationsAreCaught` must trip `snapshot-inconsistent`. |
 
 From the repository root, reproduce the real example and run the
 simulator checks.
@@ -31,8 +33,10 @@ GOEXPERIMENT=simd go test ./internal/snapshotmodel -run '^Test(ModelSweepPassesC
 
 A passing first test means the checker **detected** the documented
 fracture. The simulator tests expect valid histories to pass and each
-seeded defect to trigger the designated check. The model also tests
-deterministic replay and JSON Lines round trips.
+seeded defect to trigger the designated check. The sweeps run 200 seeds
+per profile. Set `VIBEDB_SNAPSHOT_MODEL_SEEDS=<n>` for a longer run.
+`TestModelRunIsDeterministicAndEncodable`, which these commands do not
+run, checks that one seed replays to identical JSON Lines.
 
 ## What the model guarantees
 
@@ -294,6 +298,8 @@ ahead of true time, and its stamps spread to every group.
   and the session checks all hold.
 - **Real-time order:** the only failures are cross-scope reversals beyond
   `2·MaxSkew`.
+- **Staleness bound:** the `staleness-bound` check may fire. It is promised
+  only while every clock is within `MaxSkew`.
 - **Stale reads:** more of them refuse as history-unavailable, because
   before-image floors now lie in the future. Some miss writes acknowledged
   more than `bound + 2·MaxSkew` before they began; those reads are
@@ -306,10 +312,12 @@ ahead of true time, and its stamps spread to every group.
   clock protocol only. Raft itself is covered by
   [`raftsim`](../../internal/raftsim/doc.go), not here.
 - Per-key linearizability does not catch cross-key real-time anomalies of
-  multi-key writes. The timestamp checks cover them once commit timestamps
-  are exposed.
-- The real-history test covers leader `read_batch` legs only. Follower and
-  stale read policies, and process tests, do not yet emit histories.
+  multi-key writes. The timestamp checks cover them when the history
+  carries commit timestamps, as the commit timestamp test above does.
+- Three real-engine tests feed the checker: leader `read_batch` legs, the
+  commit timestamps of two RF3 groups, and reads from the before-image
+  window. Follower and stale read policies, and process tests, do not yet
+  emit histories.
 - StrictOrder counts majorities over a fixed, known node set. The "late
   joiner" is a configured member that starts late, not a membership change.
   Adding or removing nodes changes what a majority is; every node must

@@ -2,9 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Verification
 
+Use `vibedb-verify` when a store file fails to open, when you want proof
+that a copy is sound, or when a healthy file has grown far beyond its data.
+
 **Preserve the original first.** Stop the writer, [copy the complete
 database](embedded-backup.md) and build `vibedb-verify` from the revision
-that wrote it. Verification does not take a writer lock. For a live RF3
+that wrote it. `verify` opens its input read-only and takes no writer lock,
+so it cannot tell that a writer is still changing the file. For a live RF3
 replica, follow [node recovery](node-failure.md) instead.
 
 1. Run `verify` on the closed copy. Record the summary, findings and exit code.
@@ -20,6 +24,8 @@ replica, follow [node recovery](node-failure.md) instead.
 | `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph, row count and exact-index posting check (file); for a dir, that check on every table primary plus primary/journal/`txn.vtm` pairing and missing-table detection |
 | `vibedb-verify salvage <src> <dst>` | Damaged store file (read-only) | Rebuilds a fresh file from surviving self-describing primary leaves |
 | `vibedb-verify repack <src> <dst>` | Cleanly closed store copy | Reclaims churn space and restores lexical locality (preserves schema, exact indexes, opaque & overflow values) |
+| `vibedb-verify backup <repository-dir>` | Cluster [backup repository](backup-restore.md) | Offline check of the repository. Flags are in the [command reference](../reference/cli.md#vibedb-verify-and-kubernetes-helpers). |
+| `vibedb-verify pitr <archive-dir\|uri>` | [Raft log archive](backup-restore.md#raft-log-archiving-and-wal-export) | Offline check of the archive. |
 | `(*durable.Table).CompactOnline` | Open table | Single-flight live compaction into same-file staging while reads continue |
 
 > [!WARNING]
@@ -39,12 +45,41 @@ GOEXPERIMENT=simd go build -o ./bin/vibedb-verify ./cmd/vibedb-verify
 ./bin/vibedb-verify repack  ./closed.vjc ./repacked.vjc
 ```
 
-Every CLI command ends with `result ok` (exit 0) or `result fail findings=<n>`
-(exit 1). `findings=` counts the findings listed; the file `summary` line and
-each directory `member` line also print `unlisted=<n>`, the per-posting index
+A sound table file with two indexes verifies like this:
+
+```text
+pages kind=page-catalog count=1
+pages kind=primary-exact-catalog count=2
+pages kind=primary-exact-leaf count=2
+pages kind=primary-exact-pack count=2
+pages kind=primary-exact-root count=1
+pages kind=primary-leaf count=1
+index check="checked" row_terms=6 postings=6
+summary root_slot=1 generation=2 file_end=53248 documents=3 free_extents=2 findings=0 unlisted=0
+result ok
+```
+
+`repack` and `salvage` each print one line of counts and `result ok`:
+
+```text
+repack documents=2 source_file_end=28672 output_file_end=20480
+salvage leaves_scanned=2 buckets=1 documents=2 overflow_skipped=0 duplicate_skipped=0 output_file_end=20480
+```
+
+| Exit status | Last line | Meaning |
+| --- | --- | --- |
+| 0 | `result ok` | `verify` found nothing. `repack` or `salvage` wrote `<dst>`. |
+| 1 | `result fail findings=<n>` | `verify` listed `<n>` findings above the summary, one `finding kind=... offset=... detail="..."` line each. |
+| 1 | `error open="<path>": ...`, `error verify=...`, `error create="<dst>": ... file exists`, `error repack=...` or `error salvage=...` on standard error | The command could not read its input or write its output. There is no `result` line. |
+| 2 | The usage text | The arguments are wrong. |
+
+`findings=` counts the findings listed. The file `summary` line and each
+directory `member` line also print `unlisted=<n>`, the per-posting index
 findings past the listing cap (see [Exact-index check](#exact-index-check)).
-Always close writers before copying inputs (`Verify` does not take the writer
-lock).
+
+`documents=` is the number of rows the selected root holds. Compare it with
+the count you expect: a file that lost its newest root verifies cleanly at
+an older generation with fewer rows.
 
 ## Row count
 
@@ -83,6 +118,14 @@ of every page and free extent.
 | `migration` | The compaction manifest, its staging chain, or its retirement list named by the root does not authenticate. |
 | `overflow` | An overflow page fails to open or does not match the reference that reached it. |
 
+At most 16 `leak` and 16 `overlap` ranges are listed per walk. A final
+finding of the same kind gives the number of ranges and bytes in all.
+
+These tables and the one below cover the kinds an operator meets most. The
+verifier has more, one per page type, such as `superblock`, `root`,
+`primary-leaf`, `tin-sidecar` and `skip-summary`. Each names the structure
+that failed to open or authenticate, and the `detail` text says why.
+
 ## Exact-index check
 
 For a store with exact indexes, file `verify` also compares every physical
@@ -102,16 +145,22 @@ different leaf cuts but the same postings verify the same.
 | `index-findings-truncated` | One index has more per-posting findings than the 32 listed; the detail gives how many more, and `unlisted=` sums them over all indexes. |
 | `index-digest-mismatch` | A bucket's postings disagree with its rows, but no single posting could be named. |
 
-The summary line `index check=... row_terms=<n> postings=<n>` reports whether
-the check ran and how many it compared. On a clean file the two counts are
-equal. The check is skipped, with the reason printed, when the primary graph
-itself has findings.
+The line `index check="checked" row_terms=<n> postings=<n>`, printed
+before the summary, reports that the check ran and how many it compared. On
+a clean file the two counts are equal. A store with no exact index prints
+no such line. Otherwise the value is `skipped: <reason>`, for example
+`skipped: primary graph findings` when the rows themselves could not be
+read. In directory mode the same value is the `index_check=` field of each
+`member` line.
 
 Limits:
 
 - It proves the index matches the rows that are present. A row lost from the
   primary graph together with its posting cannot be detected.
-- Full-text (tin) indexes and skip indexes are not checked.
+- The posting comparison covers exact indexes only. Full-text (tin)
+  sidecars and skip summaries are read and authenticated, and damage is
+  reported as `tin-sidecar` or `skip-summary`, but their contents are not
+  compared with the rows.
 - Each index lists at most 32 per-posting findings and counts the rest in
   `unlisted=`, so listed plus unlisted is every per-posting finding the walk
   names. Postings are named for every mismatched primary bucket, 64 buckets
@@ -136,11 +185,18 @@ Limits:
   and `unknown=`. The embedded database keeps no separate table list, so
   a table whose primary and journal were both left out and that no
   decision names cannot be detected.
+- **Directory `verify` on a SQL database:** The directory form recognises
+  the table files of a low-level `durable.Database`. In the
+  `app.vdb.tables/` directory of a SQL database it lists every file as
+  `unknown entry`, reads none of them and prints `members=0` and
+  `result ok`. [Verify each `.vjc` file](embedded-backup.md#3-verify-the-copy)
+  instead, and treat `members=0` as nothing checked.
 - **Partial `salvage`:** `salvage` skips overflow values (`overflow_skipped`),
   older duplicate leaves, indexes, and schemas. Require `overflow_skipped=0`
   for complete inline recovery.
 - **Cutover:** Always verify `<dst>`, test-open with the exact build, and keep
   the original until application checks pass.
+
 ### Resume an online compaction
 
 Call `CompactOnline` explicitly. Only one compaction runs at a time.
@@ -148,7 +204,7 @@ Continuous writes can cause retryable conflicts or starve the operation.
 
 | Outcome | What to do |
 | --- | --- |
-| `ErrRetiredExtentCapacity` | Release long-lived readers that pin retired extents. Call again to resume. |
+| `ErrRetiredExtentCapacity` (`vibedb: Store retired extent capacity exhausted`) | Release long-lived readers that pin retired extents. Call again to resume. |
 | A failed step leaves durability uncertain | The table refuses writes. Reopen so recovery can reconcile the manifest with the selected root before allocating space. |
 | Installation committed before interruption | Call again to finish retiring the old generation. Ordinary writes between calls are safe because retirement never reads freed space. |
 | Installation never became durable | Recovery abandons staging in one root when it fits, otherwise in batches through a retirement list. |
