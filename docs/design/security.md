@@ -13,10 +13,12 @@ to export a backup.
 | PostgreSQL endpoint | The listener authenticates clients. Check its TLS and login settings. |
 | Internal cluster service | Mutual TLS identifies the peer. The receiving service enforces its capabilities. |
 
-**Invariant.** A cluster service runs an operation only for a peer whose
-certificate proves a listed node identity and whose policy entry holds
-the capability that operation requires. Neither a network position nor a
-valid certificate without a grant is enough.
+**Invariant.** A cluster service runs an operation only when the peer's
+certificate proves a listed node identity and the policy grants the
+capability that operation requires: to the peer itself for its own work,
+or to the user it forwards for, in which case the peer must also hold
+`delegate`. Neither a network position nor a valid certificate without a
+grant is enough.
 
 For deployment precautions and private reporting see [Security](../../SECURITY.md).
 
@@ -132,6 +134,15 @@ During renewal keep the identity and leaf key fixed. Run `rotate-cert
 --reuse-key` and send `SIGHUP` to publish the chain and roots together
 without closing streams. Peers pin the key digest for each incarnation.
 Replacing the key requires a new physical peer record.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A principal holding only `backup` is denied every serving, delegation, membership and topology capability. | `TestBackupCapabilityCannotAcquireServingOrTopologyAuthority` in [policy_test.go](../../internal/serviceauthz/policy_test.go) |
+| `restore_activate` is independent of the other capabilities. | `TestRestoreActivationCapabilityIsIndependent` |
+| The loader accepts a policy written in the fixed order, including `backup` and `restore_activate` on their own. | `TestLoadVibeJSONBoundsAndCanonicalPolicy` in [load_test.go](../../internal/serviceauthz/load_test.go) |
+| `policy show`, `grant` and `revoke` on the cases the test covers. It does not cover the ordering defect above. | `TestClusterPolicyShowGrantRevoke` in [cluster_pki_policy_test.go](../../cmd/vibedb/cluster_pki_policy_test.go) |
 
 ## Limitations
 
