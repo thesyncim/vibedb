@@ -279,14 +279,9 @@ vibedb cluster version [--check-peers 1.0..1.1,1.0..1.1] [--active 1.0] [--json]
 node. All three certificate commands accept `--identity-oid`, which
 defaults to `1.3.6.1.4.1.32473.1.1`.
 
-**Known defect:** `policy grant` and `policy revoke --capabilities` fail
-with `updated policy rejected by serviceauthz: serviceauthz: invalid
-policy` whenever the resulting capability list is not in the same order
-alphabetically as in the file format, which is the case for most
-gateway and operator principals. The file is left unchanged.
-`policy show` and `policy revoke --all` work. The
-[security model](../design/security.md#read-a-policy) gives the required
-order and a reproduction.
+`policy grant` and `policy revoke --capabilities` write capability names
+in the order the [policy format](../design/security.md#read-a-policy)
+requires, and refuse an unknown name without changing the file.
 
 ### Rolling upgrades
 

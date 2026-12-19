@@ -118,6 +118,13 @@ func parseNodeRaw(raw []byte) (rafttransport.NodeID, error) {
 	return node, nil
 }
 
+// ParseCapabilityName returns the capability a policy file names, or zero
+// for an unknown name. A policy lists its capabilities in ascending order of
+// the returned values, which is not alphabetical order.
+func ParseCapabilityName(name string) Capability {
+	return parseCapabilityRaw([]byte(`"` + name + `"`))
+}
+
 func parseCapabilityRaw(raw []byte) Capability {
 	switch {
 	case bytes.Equal(raw, []byte(`"data_read"`)):

@@ -215,3 +215,64 @@ func TestClusterPolicyShowGrantRevoke(t *testing.T) {
 		t.Fatal("policy revoke --all did not remove principal")
 	}
 }
+
+// TestClusterPolicyGrantRevokeKeepFileOrder grants and revokes capabilities
+// whose alphabetical order differs from the policy file order (backup sorts
+// before data_read and topology alphabetically, but comes after them).
+func TestClusterPolicyGrantRevokeKeepFileOrder(t *testing.T) {
+	dir := t.TempDir()
+	seedNode := "2122232425262728292a2b2c2d2e2f30"
+	policyPath := writeTestPolicyFile(t, dir, seedNode)
+	var seed rafttransport.NodeID
+	if _, err := hex.Decode(seed[:], []byte(seedNode)); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *serviceauthz.Policy {
+		t.Helper()
+		raw, err := os.ReadFile(policyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol, err := serviceauthz.Load(raw)
+		if err != nil {
+			t.Fatalf("policy file rejected: %v", err)
+		}
+		return pol
+	}
+	if code := run([]string{
+		"vibedb", "cluster", "policy", "grant", "--policy", policyPath,
+		"--node-id", seedNode, "--capabilities", "backup,schema,restore_activate",
+	}); code != 0 {
+		t.Fatalf("policy grant exited with %d", code)
+	}
+	pol := load()
+	for _, capability := range []serviceauthz.Capability{
+		serviceauthz.CapabilityDataRead, serviceauthz.CapabilityDataWrite, serviceauthz.CapabilitySchema,
+		serviceauthz.CapabilityTopology, serviceauthz.CapabilityBackup, serviceauthz.CapabilityRestoreActivate,
+	} {
+		if pol.Check(seed, capability) != serviceauthz.DecisionAllow {
+			t.Fatalf("capability %v missing after grant", capability)
+		}
+	}
+	if code := run([]string{
+		"vibedb", "cluster", "policy", "revoke", "--policy", policyPath,
+		"--node-id", seedNode, "--capabilities", "data_write",
+	}); code != 0 {
+		t.Fatalf("policy revoke exited with %d", code)
+	}
+	pol = load()
+	if pol.Check(seed, serviceauthz.CapabilityDataWrite) == serviceauthz.DecisionAllow ||
+		pol.Check(seed, serviceauthz.CapabilityBackup) != serviceauthz.DecisionAllow {
+		t.Fatal("policy revoke changed the wrong capabilities")
+	}
+	before, _ := os.ReadFile(policyPath)
+	if code := run([]string{
+		"vibedb", "cluster", "policy", "grant", "--policy", policyPath,
+		"--node-id", seedNode, "--capabilities", "no_such_capability",
+	}); code == 0 {
+		t.Fatal("policy grant of an unknown capability succeeded")
+	}
+	if after, _ := os.ReadFile(policyPath); string(after) != string(before) {
+		t.Fatal("refused policy grant changed the file")
+	}
+}

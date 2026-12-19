@@ -93,19 +93,9 @@ this order: `data_read`, `data_write`, `schema`, `delegate`, `membership`,
 `topology`, `transaction_recovery`, `request_ledger`, `execution_pin`,
 `backup`, `restore_activate`.
 
-**Known defect:** `policy grant` and `policy revoke --capabilities` write
-the names in alphabetical order, so they fail whenever that differs from
-the order above:
-
-```console
-$ vibedb cluster policy grant --policy <path> --node-id <gateway id> --capabilities backup
-cluster policy grant: updated policy rejected by serviceauthz: serviceauthz: invalid policy
-```
-
-The command exits with status 1 and leaves the file unchanged. Adding
-`schema` to a principal that holds `data_read,data_write` succeeds
-(`generation=2 node_id=<id>`), because those three names sort the same
-way in both orders. `revoke --all` also succeeds.
+`policy grant` and `policy revoke --capabilities` write the names in
+this order, whatever order you pass them in, and refuse an unknown name
+without changing the file.
 
 ### Example permissions
 

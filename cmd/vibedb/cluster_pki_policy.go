@@ -413,6 +413,20 @@ func runClusterPolicyRevoke(args []string) int {
 	return 0
 }
 
+// sortPolicyCapabilities puts capability names in the order a policy file
+// requires: ascending capability value, not alphabetical.
+func sortPolicyCapabilities(names []string) error {
+	for _, name := range names {
+		if serviceauthz.ParseCapabilityName(name) == 0 {
+			return fmt.Errorf("unknown capability %q", name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return serviceauthz.ParseCapabilityName(names[i]) < serviceauthz.ParseCapabilityName(names[j])
+	})
+	return nil
+}
+
 func mutatePolicyPrincipal(
 	policyPath string,
 	node rafttransport.NodeID,
@@ -461,7 +475,9 @@ func mutatePolicyPrincipal(
 		if len(kept) == 0 {
 			policy.Principals = append(policy.Principals[:idx], policy.Principals[idx+1:]...)
 		} else {
-			sort.Strings(kept)
+			if err := sortPolicyCapabilities(kept); err != nil {
+				return 0, err
+			}
 			policy.Principals[idx].Capabilities = kept
 		}
 	} else if len(grant) > 0 {
@@ -478,7 +494,9 @@ func mutatePolicyPrincipal(
 		for c := range capSet {
 			merged = append(merged, c)
 		}
-		sort.Strings(merged)
+		if err := sortPolicyCapabilities(merged); err != nil {
+			return 0, err
+		}
 		if idx >= 0 {
 			policy.Principals[idx].Capabilities = merged
 		} else {
