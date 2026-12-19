@@ -286,7 +286,7 @@ VibeDB is in development and nothing is released. Read the
 | Stability | Disk and wire formats can change between builds. Pin a revision and keep matching binaries with your backups. |
 | PostgreSQL | Clients connect over protocol v3, but [SQL support is partial](docs/status.md#postgresql-compatibility). Test your own workload. |
 | Sessions | One caller and one open result per native session. One process owns a local catalog. |
-| Search and vectors | Shown here on embedded sessions. HNSW needs a file catalog. **Known defect:** on the local development cluster, creating a `USING tin` index fails. Use an embedded session for text search. |
+| Search and vectors | Shown here on embedded sessions. HNSW needs a file catalog. **Known defect:** on the local development cluster, `CREATE INDEX ... USING tin` fails, and a `VECTOR` column stores its values but every distance operator fails with `42883`. Use an embedded session for both. |
 | Graphs | One vertex table and one edge table per graph. The name lasts for the session. Replicated graph reads use autocommit. |
 | Batch sizes | [Limits](docs/status.md#known-limitations) depend on the deployment. |
 | Promotion | Check the [requirements](docs/design/local-promotion.md#check-before-you-move) first. Views, sequences, roles, columnar tables and unique secondary indexes block it, and the three new replicas start on one host. |
@@ -299,8 +299,10 @@ is tested, case by case.
 
 - **Build something.** [Keep a reservation across restarts](docs/getting-started.md), then browse the [examples](examples/README.md).
 - **Learn the model.** [Tables, JSON and indexes](docs/data-model.md) · [Transactions](docs/transactions.md) · [Durability](docs/durability.md) · [Architecture](docs/architecture.md)
-- **Look things up.** [SQL](docs/reference/sql.md) · [Commands](docs/reference/cli.md) · [Limits](docs/reference/limits.md) · [Disk format](docs/format.md) · [Native wire format](docs/reference/native-wire.md)
+- **Call it from Go or a PostgreSQL client.** [API guides](docs/api/README.md)
+- **Look things up.** [Reference index](docs/reference/README.md) · [SQL](docs/reference/sql.md) · [Commands](docs/reference/cli.md) · [Limits](docs/reference/limits.md) · [Disk format](docs/format.md) · [Native wire format](docs/reference/native-wire.md)
 - **Operate a cluster.** [Operations](docs/operations/README.md) · [Design notes](docs/design/README.md)
+- **Check the evidence.** [Benchmarks and how to rerun them](docs/benchmarks/README.md) · [What the tests establish](docs/qualification/README.md)
 - **Change VibeDB.** [Contributing](CONTRIBUTING.md) · [Developer guide](docs/development/README.md) · [Security](SECURITY.md)
 
 ## License
