@@ -150,10 +150,7 @@ type tx struct {
 	primaryMutationGuard *primaryMutationGuard
 	rowLocks             []rowLockKey
 	ddl                  *txDDLState
-	hnswEfSearch         int
-	hasHNSWEfSearch      bool
-	trgmSimThreshold     float32
-	hasTrgmSimThreshold  bool
+	local                localSettings
 }
 
 var (

@@ -799,7 +799,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		tree.Kind == sqlast.KindRefreshMaterializedView || tree.Kind == sqlast.KindAnalyze {
 		if c.memory != nil {
 			s.tempOp = true
-			s.views = &preparedViewState{ddl: &preparedViewDDL{create: tree.CreateView, drop: tree.DropView, refresh: tree.RefreshMaterializedView}}
+			s.views = &preparedViewState{ddl: &preparedViewDDL{create: tree.CreateView, drop: tree.DropView, refresh: tree.RefreshMaterializedView, analyze: tree.AnalyzeStmt}}
 			return s, nil
 		}
 		var ddl *preparedViewDDL

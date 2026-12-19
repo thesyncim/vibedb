@@ -1348,10 +1348,11 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	}
 	switch strings.ToLower(stmt.Name) {
 	case "hnsw.ef_search":
+		local := c.txLocalSettings()
 		if stmt.Reset {
-			if stmt.Local && c.tx != nil {
-				c.tx.hnswEfSearch = 0
-				c.tx.hasHNSWEfSearch = true
+			if stmt.Local && local != nil {
+				local.hnswEfSearch = 0
+				local.hasHNSWEfSearch = true
 			} else {
 				c.hnswEfSearch = 0
 			}
@@ -1361,18 +1362,19 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		if err != nil || val < 1 || val > hnswMaxEfSearch {
 			return nil, fmt.Errorf("vibedb: invalid value %q for parameter \"hnsw.ef_search\" (expected integer in [1, %d])", stmt.Value, hnswMaxEfSearch)
 		}
-		if stmt.Local && c.tx != nil {
-			c.tx.hnswEfSearch = val
-			c.tx.hasHNSWEfSearch = true
+		if stmt.Local && local != nil {
+			local.hnswEfSearch = val
+			local.hasHNSWEfSearch = true
 		} else if !stmt.Local {
 			c.hnswEfSearch = val
 		}
 		return result{}, nil
 	case "pg_trgm.similarity_threshold":
+		local := c.txLocalSettings()
 		if stmt.Reset {
-			if stmt.Local && c.tx != nil {
-				c.tx.trgmSimThreshold = 0.3
-				c.tx.hasTrgmSimThreshold = true
+			if stmt.Local && local != nil {
+				local.trgmSimThreshold = 0.3
+				local.hasTrgmSimThreshold = true
 			} else if c.sidecars != nil {
 				c.sidecars.trgmSimThreshold = 0
 				c.sidecars.hasTrgmSimThreshold = false
@@ -1383,9 +1385,9 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		if err != nil || f < 0 || f > 1 {
 			return nil, fmt.Errorf("vibedb: invalid value %q for parameter \"pg_trgm.similarity_threshold\" (expected float in [0, 1])", stmt.Value)
 		}
-		if stmt.Local && c.tx != nil {
-			c.tx.trgmSimThreshold = float32(f)
-			c.tx.hasTrgmSimThreshold = true
+		if stmt.Local && local != nil {
+			local.trgmSimThreshold = float32(f)
+			local.hasTrgmSimThreshold = true
 		} else if !stmt.Local {
 			sc := c.ensureSidecars()
 			sc.trgmSimThreshold = float32(f)
@@ -1449,8 +1451,8 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 }
 
 func (c *conn) effectiveHNSWEfSearch() int {
-	if c.tx != nil && c.tx.hasHNSWEfSearch {
-		return c.tx.hnswEfSearch
+	if local := c.txLocalSettings(); local != nil && local.hasHNSWEfSearch {
+		return local.hnswEfSearch
 	}
 	return c.hnswEfSearch
 }

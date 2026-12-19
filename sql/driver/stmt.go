@@ -468,6 +468,7 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	s.conn.applyTrgmExecOptions()
 	if g := s.conn.exec.Options.Graph; g != nil {
 		previous := g.Context
 		g.Context = ctx
@@ -881,7 +882,6 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
 			defer func() { s.conn.exec.Options.Extensions = prevExt }()
 		}
-		s.conn.applyTrgmExecOptions()
 		cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 		if err != nil {
 			return nil, err
@@ -1171,7 +1171,6 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
 		defer func() { s.conn.exec.Options.Extensions = prevExt }()
 	}
-	s.conn.applyTrgmExecOptions()
 	cursor, err := execution.RunInto(&s.conn.exec, source, args)
 	if inlineColumnarSnap {
 		closeErr := s.conn.columnarSnap.Close()
@@ -1827,6 +1826,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	if s.conn.open {
 		return nil, errors.New("vibedb: close the current rows before executing another statement on this connection")
 	}
+	s.conn.applyTrgmExecOptions()
 	if s.portal != nil && s.portal.IsClose {
 		return sqldriver.RowsAffected(0), s.portal.Close(&s.conn.portals)
 	}

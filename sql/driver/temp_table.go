@@ -202,6 +202,7 @@ type tempCatalog struct {
 	epoch           uint64
 	inTx            bool
 	txReadOnly      bool
+	local           localSettings
 	txBase          tempCatalogSnapshot
 	savepoints      []tempSavepointFrame
 	// The ordinary CALL opens one mark. Nesting grows the slice as usual.
@@ -261,6 +262,7 @@ func (tc *tempCatalog) beginTx(readOnly bool) {
 	}
 	tc.inTx = true
 	tc.txReadOnly = readOnly
+	tc.local = localSettings{}
 	tc.txBase = tc.snapshot()
 	tc.savepoints = tc.savepoints[:0]
 }
@@ -272,6 +274,7 @@ func (tc *tempCatalog) beginTx(readOnly bool) {
 func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
 	tc.inTx = true
 	tc.txReadOnly = readOnly
+	tc.local = localSettings{}
 	tc.savepoints = tc.savepoints[:0]
 	if len(tc.sequences) != 0 {
 		tc.beforeWrite()
@@ -1038,7 +1041,7 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	switch s.tree.Kind {
 	case sqlast.KindCreateExtension, sqlast.KindDropExtension:
 		return s.conn.temps.execMemoryExtension(s.extDDL)
-	case sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
+	case sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView, sqlast.KindAnalyze:
 		return s.conn.execMemoryView(ctx, s.views.ddl)
 	case sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
 		return s.conn.execMemorySequence(s.seqDDL)
