@@ -103,6 +103,49 @@ Run allocation assertions without the race detector.
 
 ## Distributed scans and procedure results
 
+### Transaction workspace and recovery
+
+These benchmarks begin a transaction, stage writes and roll back. The
+first varies distinct keys in one group. The second stages one write per
+group. Neither measures SQL, network traffic or a durable commit.
+
+```sh
+GOEXPERIMENT=simd GOMAXPROCS=2 go test ./internal/distributedtxn -run '^$' -bench '^Benchmark(InteractiveKeyTracking|WideWorkspace)$' -benchmem -benchtime=350ms -count=3
+```
+
+The table shows medians of three runs per binary on a busy M4 Max using
+Go 1.27. The baseline uses the same benchmark with the workspace from
+`54ff0e95d`. The updated code is `942bbe610`. The host was compiling
+other packages, so use the timings as rough comparisons. The largest
+spill sample ran only once per invocation.
+
+| Staged writes | Time before → after | B/op before → after | Allocations before → after |
+| --- | ---: | ---: | ---: |
+| 8 groups | 2.42 → 2.73 µs | 0 → 0 | 0 → 0 |
+| 256 groups | 424 → 85.5 µs | 142,677 → 45 | 265 → 0 |
+| 64 keys | 37.3 → 24.9 µs | 7,468 → 2 | 75 → 0 |
+| 256 keys | 195 → 66.2 µs | 50,662 → 16 | 280 → 0 |
+| 4,096 keys | 4.80 → 1.78 ms | 2,071,928 → 1,865,011 | 4,178 → 42 |
+| 65,537 keys | 1.66 → 1.16 s | 22,564,224 → 20,904,488 | 33,154 → 127 |
+
+The eight-group sample was slower. The larger cases avoid allocating
+a string per key and writing the existing index to disk on first spill.
+B/op measures cumulative heap allocation, excluding mapped files. Zero
+allocations with positive bytes means the average rounded down.
+
+For individual recovery steps, run the following command.
+
+```sh
+GOEXPERIMENT=simd go test ./gateway ./sql/driver ./internal/clusterbackup ./internal/clusterversion ./cmd/vibedb -run '^$' -bench '^Benchmark(DurableRequestRecoveryLivePage|TxSpillInsertUndo|PublishedDigest|UpgradeChecks|BackupCreateReply)$' -benchmem
+```
+
+Two passes over 64 live planning leases dropped from 15 allocations to
+zero. This uses a synthetic ledger page and excludes RPCs and transaction
+settlement. File spill insertion and undo dropped from three allocations
+to zero. Certificate lookup, backup reply validation and upgrade window
+checks each measured 0 B/op. Upgrade finalization still allocated 1,412
+bytes in 12 allocations.
+
 ### Cursor and join measurements
 
 ```sh
