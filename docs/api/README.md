@@ -12,6 +12,7 @@ decides where the data lives.
 | Connect a Go service to another process | [Native TCP with TLS](native-tcp.md) · [Frame format](../reference/native-wire.md) |
 | Use an existing connection pool or ORM | [database/sql](go-sql.md) · [Bun](go-sql.md#bun-orm) |
 | Connect psql, pgx, lib/pq or JDBC | [PostgreSQL endpoint](pgwire.md) |
+| Read several result sets from one procedure call | [Result sets in Go](result-sets.md) |
 | Inspect or cancel ongoing work | [Jobs](jobs.md) |
 | Find nearby vectors | [Cosine distance and HNSW](vectors.md) |
 | Rank text by relevance | [Build a text index and use SCORE()](search.md#search-from-sql) |
