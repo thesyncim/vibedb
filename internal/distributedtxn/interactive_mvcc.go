@@ -493,6 +493,39 @@ type ParticipantStore interface {
 	ResolveIntent(ctx context.Context, groupID uint64, txnID uint64, commitTS hlc.Timestamp, commit bool) error
 }
 
+// WriteSet is one participant group's staged writes at commit. Range visits
+// every write once, in a stable order, and may be called again; the visited
+// slices are valid only during the callback. A write set is read-only while
+// a participant holds it.
+type WriteSet interface {
+	Len() int
+	Range(fn func(WriteIntent) error) error
+	// Has reports whether the set writes key.
+	Has(key []byte) bool
+}
+
+// KeySet is one participant group's read keys at commit, with the same
+// iteration contract as WriteSet.
+type KeySet interface {
+	Len() int
+	Range(fn func(key []byte) error) error
+}
+
+// WriteSetStager is an optional ParticipantStore extension that stages and
+// validates a group without the coordinator materializing its writes or
+// reads, so neither side holds a whole write set in memory.
+type WriteSetStager interface {
+	StageWriteSet(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, writes WriteSet) error
+	ValidateReadSet(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, reads KeySet) error
+}
+
+// SingleGroupCapacity is an optional SingleGroupCommitter extension: the
+// most writes plus read keys one-phase commit accepts. A larger group goes
+// straight to two-phase commit.
+type SingleGroupCapacity interface {
+	SingleGroupCapacity() int
+}
+
 // SingleGroupCommitter is an optional fast-path interface implemented by ParticipantStore
 // backends that can atomically validate and commit a single-shard transaction in one phase.
 type SingleGroupCommitter interface {

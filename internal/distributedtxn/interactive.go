@@ -2419,7 +2419,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Single-shard 1PC fast path when all writes and (if serializable) all reads
 	// target the same single shard group and the participant supports atomic 1PC.
-	if len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) {
+	if len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) && t.fitsSingleGroupLocked(dirtyGroups[0]) {
 		if committer, ok := t.coord.cfg.Participants.(SingleGroupCommitter); ok {
 			gid := dirtyGroups[0]
 			intents := t.collectGroupIntentsLocked(gid, ws.intentsBuf[:0])
@@ -2571,6 +2571,25 @@ func (c *InteractiveCoordinator) markDecisionResolvedBestEffort(ctx context.Cont
 	}
 }
 
+// fitsSingleGroupLocked reports whether the group is small enough for the
+// participant's one-phase commit, so a larger one is never materialized
+// for it.
+func (t *InteractiveTxn) fitsSingleGroupLocked(groupID uint64) bool {
+	limit, ok := t.coord.cfg.Participants.(SingleGroupCapacity)
+	if !ok || t.ws == nil {
+		return true
+	}
+	g := t.ws.group(groupID)
+	if g == nil {
+		return true
+	}
+	n := g.activeWrites
+	if t.isolation == IsolationSerializable {
+		n += len(g.reads)
+	}
+	return n <= limit.SingleGroupCapacity()
+}
+
 func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool {
 	if t.isolation != IsolationSerializable || t.readKeys == 0 || t.ws == nil {
 		return true
@@ -2581,6 +2600,61 @@ func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool
 		}
 	}
 	return true
+}
+
+// groupWriteSet and groupKeySet view one workspace group in place.
+type groupWriteSet struct {
+	ws *txnWorkspace
+	g  *txnGroupState
+}
+
+func (v groupWriteSet) Len() int { return v.g.activeWrites }
+
+func (v groupWriteSet) Range(fn func(WriteIntent) error) error {
+	for i := range v.g.writes {
+		w := v.g.writes[i]
+		if !w.active {
+			continue
+		}
+		if err := fn(WriteIntent{Op: w.op, Key: v.ws.slice(w.key), Value: v.ws.slice(w.value)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v groupWriteSet) Has(key []byte) bool {
+	idx := v.ws.findWrite(v.g, key)
+	return idx >= 0 && v.g.writes[idx].active
+}
+
+type groupKeySet struct {
+	ws *txnWorkspace
+	g  *txnGroupState
+}
+
+func (v groupKeySet) Len() int { return len(v.g.reads) }
+
+// Range skips keys the group also writes: a participant checks those with
+// the write itself.
+func (v groupKeySet) Range(fn func([]byte) error) error {
+	for _, sp := range v.g.reads {
+		key := v.ws.slice(sp)
+		if idx := v.ws.findWrite(v.g, key); idx >= 0 && v.g.writes[idx].active {
+			continue
+		}
+		if err := fn(key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ws *txnWorkspace) group(groupID uint64) *txnGroupState {
+	if idx := ws.findGroup(groupID); idx >= 0 {
+		return &ws.groups[idx]
+	}
+	return nil
 }
 
 func (t *InteractiveTxn) collectGroupIntentsLocked(groupID uint64, dst []WriteIntent) []WriteIntent {
@@ -2667,11 +2741,17 @@ func (t *InteractiveTxn) stageGroupWithRetry(
 	ctx context.Context,
 	groupID uint64,
 	intents []WriteIntent,
+	writes WriteSet,
 	commitTS hlc.Timestamp,
 ) error {
 	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 	for attempt := 0; ; attempt++ {
-		err := t.coord.cfg.Participants.StageIntents(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, intents)
+		var err error
+		if writes != nil {
+			err = t.coord.cfg.Participants.(WriteSetStager).StageWriteSet(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, writes)
+		} else {
+			err = t.coord.cfg.Participants.StageIntents(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, intents)
+		}
 		if err == nil {
 			return nil
 		}
@@ -2696,11 +2776,17 @@ func (t *InteractiveTxn) validateReadsGroupWithRetry(
 	ctx context.Context,
 	groupID uint64,
 	readKeys [][]byte,
+	reads KeySet,
 	commitTS hlc.Timestamp,
 ) error {
 	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 	for attempt := 0; ; attempt++ {
-		err := t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys)
+		var err error
+		if reads != nil {
+			err = t.coord.cfg.Participants.(WriteSetStager).ValidateReadSet(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, reads)
+		} else {
+			err = t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys)
+		}
 		if err == nil {
 			return nil
 		}
@@ -2730,22 +2816,38 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	// Phase 1a: Stage write intents across all dirty groups in parallel.
 	// Staging MUST complete before read-set validation so concurrent write-skew
 	// transactions are guaranteed to observe each other's intents or commits.
+	_, streams := t.coord.cfg.Participants.(WriteSetStager)
 	if len(dirtyGroups) == 1 {
-		intents := t.collectGroupIntentsLocked(dirtyGroups[0], ws.intentsBuf[:0])
-		ws.intentsBuf = intents
-		if err := t.stageGroupWithRetry(ctx, dirtyGroups[0], intents, commitTS); err != nil {
+		var (
+			intents []WriteIntent
+			writes  WriteSet
+		)
+		if streams {
+			writes = groupWriteSet{ws: ws, g: ws.group(dirtyGroups[0])}
+		} else {
+			intents = t.collectGroupIntentsLocked(dirtyGroups[0], ws.intentsBuf[:0])
+			ws.intentsBuf = intents
+		}
+		if err := t.stageGroupWithRetry(ctx, dirtyGroups[0], intents, writes, commitTS); err != nil {
 			return err
 		}
 	} else {
 		phaseCtx, cancel := context.WithCancel(sharedFanoutContext{Context: ctx})
 		defer cancel()
 		var w participantWindow
-		ws.intentsBuf = slices.Grow(ws.intentsBuf[:0], t.writeKeys)
+		if !streams {
+			ws.intentsBuf = slices.Grow(ws.intentsBuf[:0], t.writeKeys)
+		}
 		for i, gid := range dirtyGroups {
-			start := len(ws.intentsBuf)
-			ws.intentsBuf = t.collectGroupIntentsLocked(gid, ws.intentsBuf)
-			end := len(ws.intentsBuf)
-			task := participantTask{ctx: phaseCtx, txn: t, ts: commitTS, group: gid, intents: ws.intentsBuf[start:end:end], cancel: cancel}
+			task := participantTask{ctx: phaseCtx, txn: t, ts: commitTS, group: gid, cancel: cancel}
+			if streams {
+				task.writes = groupWriteSet{ws: ws, g: ws.group(gid)}
+			} else {
+				start := len(ws.intentsBuf)
+				ws.intentsBuf = t.collectGroupIntentsLocked(gid, ws.intentsBuf)
+				end := len(ws.intentsBuf)
+				task.intents = ws.intentsBuf[start:end:end]
+			}
 			if err := w.enqueue(task, i+1 == len(dirtyGroups)); err != nil {
 				return err
 			}
@@ -2788,23 +2890,34 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		ctx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
 		defer cancel()
 	}
-	ws.readKeysBuf = slices.Grow(ws.readKeysBuf[:0], t.readKeys)
+	_, streams = t.coord.cfg.Participants.(WriteSetStager)
+	if !streams {
+		ws.readKeysBuf = slices.Grow(ws.readKeysBuf[:0], t.readKeys)
+	}
 	for i := range ws.groups {
 		g := &ws.groups[i]
 		if len(g.reads) == 0 {
 			continue
 		}
-		start := len(ws.readKeysBuf)
-		for _, sp := range g.reads {
-			ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(sp))
+		var (
+			keys  [][]byte
+			reads KeySet
+		)
+		if streams {
+			reads = groupKeySet{ws: ws, g: g}
+		} else {
+			start := len(ws.readKeysBuf)
+			for _, sp := range g.reads {
+				ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(sp))
+			}
+			end := len(ws.readKeysBuf)
+			keys = ws.readKeysBuf[start:end:end]
 		}
-		end := len(ws.readKeysBuf)
-		keys := ws.readKeysBuf[start:end:end]
 		if cancel == nil {
-			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, commitTS)
+			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, reads, commitTS)
 		}
 		count--
-		task := participantTask{ctx: ctx, txn: t, ts: commitTS, group: g.groupID, reads: keys, cancel: cancel}
+		task := participantTask{ctx: ctx, txn: t, ts: commitTS, group: g.groupID, reads: keys, readSet: reads, validate: true, cancel: cancel}
 		if err := w.enqueue(task, count == 0); err != nil {
 			return err
 		}
