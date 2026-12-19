@@ -9,6 +9,11 @@ It cannot predict performance across hosts.
 
 ## Run
 
+You need Docker, Python 3 and Go 1.27. The runner creates one uniquely
+named container and volume, removes both when it ends, and contacts no
+database on the host. It pulls a CockroachDB image pinned by digest
+(`v26.3.1`) and a `golang:1.27-bookworm` image.
+
 Choose a fresh absolute output directory for each run. Start with the
 small workload. The indexed example loads ten million rows and allows
 four hours.
@@ -19,7 +24,23 @@ python3 scripts/bench/run-crdb-sql-comparison.py /abs/new/indexed-evidence \
   --indexes pack-leading --rows 10000000 --timeout 4h --no-verify-every-trial
 ```
 
-Use `--order crdb-first` to reverse engine order.
+Use `--order crdb-first` to reverse engine order. The runner exits with
+status 0 only if both engines finished without a failure.
+
+## What a run leaves behind
+
+| File in the output directory | Contents |
+| --- | --- |
+| `manifest.json` | What the runner requested: images, limits (12 CPUs, 24 GiB), workloads, clients and flags. |
+| `raw/vibedb.json`, `raw/cockroachdb.json` | One record per trial, including `host_contention`. |
+| `vibedb-client.log`, `cockroachdb-client.log` | The client's raw output for each engine. |
+| `raw/<engine>-storage.txt`, `raw/<engine>-storage-detail.txt` | `du` of each engine's data after its run. |
+| `raw/<engine>-processes.txt`, `raw/platform.txt` | The processes that ran, the kernel, the volume's filesystem type and the cgroup limits. |
+| `exit-codes.json` | Each engine's client exit status. A missing engine or a nonzero value means the run failed. |
+
+On the terminal, each engine prints `exit=<status>` and one line about
+contention: `no CPU throttling in <n> measured trials`, `<k> of <n>
+trials contended (CPU-throttled): ...` or `host contention not measured`.
 
 ## Engine configuration
 
