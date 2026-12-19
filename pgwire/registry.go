@@ -227,8 +227,15 @@ func (s *session) applyLimitParam(name, value string) bool {
 	} else {
 		s.txWriteBytes = def.Bytes(v.Int)
 	}
+	s.pushWriteLimits()
+	return true
+}
+
+// pushWriteLimits hands the cached write limits to the backend session. Before
+// negotiate opens that session (startup-packet options) it is a no-op, and
+// negotiate pushes the startup values once the session exists.
+func (s *session) pushWriteLimits() {
 	if setter, ok := s.sql.(BackendSessionWriteLimits); ok {
 		_ = setter.SetTransactionWriteLimits(s.txWriteKeys, s.txWriteBytes)
 	}
-	return true
 }

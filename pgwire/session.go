@@ -1491,6 +1491,9 @@ func (s *session) negotiate(body []byte) error {
 			"could not configure this connection's intermediate limit: "+err.Error())
 	}
 	s.sql = runtime
+	if s.txWriteKeys != 0 || s.txWriteBytes != 0 {
+		s.pushWriteLimits()
+	}
 	if provider, ok := runtime.(BackendActiveRoleProvider); ok {
 		s.activeRoleSet = provider.ActiveRole() != ""
 	}
