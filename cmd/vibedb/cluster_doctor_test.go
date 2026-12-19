@@ -299,12 +299,12 @@ func TestClusterDoctorTLSCertExpiryWarnCritAndExpired(t *testing.T) {
 	healthySrv := startTLSServer(now.Add(-time.Hour), now.Add(90*24*time.Hour))
 	defer healthySrv.Close()
 
-	// 2. Near-expiry cert (15 days < 30 days warn threshold) -> WARN (1)
-	warnSrv := startTLSServer(now.Add(-time.Hour), now.Add(15*24*time.Hour))
+	// 2. Near-expiry 90-day cert (15 days < 30 days warn threshold) -> WARN (1)
+	warnSrv := startTLSServer(now.Add(-75*24*time.Hour), now.Add(15*24*time.Hour))
 	defer warnSrv.Close()
 
-	// 3. Critical near-expiry cert (3 days < 7 days crit threshold) -> CRIT (2)
-	critSrv := startTLSServer(now.Add(-time.Hour), now.Add(3*24*time.Hour))
+	// 3. Critical near-expiry 90-day cert (3 days < 7 days crit threshold) -> CRIT (2)
+	critSrv := startTLSServer(now.Add(-87*24*time.Hour), now.Add(3*24*time.Hour))
 	defer critSrv.Close()
 
 	// 4. Already expired cert (expired 2 hours ago) -> CRIT (2)
@@ -438,5 +438,40 @@ func generateSignedServerCert(t *testing.T, caCert *x509.Certificate, caKey *ecd
 	return tls.Certificate{
 		Certificate: [][]byte{der, caCert.Raw},
 		PrivateKey:  key,
+	}
+}
+
+// TestClusterDoctorTLSExpiryScalesToCertificateLifetime feeds the exported
+// expiry gauges of plain-HTTP loopback endpoints, the path a local
+// development cluster takes. A certificate issued for 30 days an hour ago
+// is healthy; the absolute thresholds still apply when a node exports no
+// not_before gauge.
+func TestClusterDoctorTLSExpiryScalesToCertificateLifetime(t *testing.T) {
+	now := time.Now().UTC()
+	opts := doctorOptions{tlsWarnDays: 30, tlsCritDays: 7}
+	probe := func(notBefore, notAfter time.Time) targetProbe {
+		body := fmt.Sprintf("vibedb_tls_cert_not_after_seconds{profile=\"node\",certificate=\"leaf\"} %d\n", notAfter.Unix())
+		if !notBefore.IsZero() {
+			body += fmt.Sprintf("vibedb_tls_cert_not_before_seconds{profile=\"node\",certificate=\"leaf\"} %d\n", notBefore.Unix())
+		}
+		return targetProbe{target: doctorTarget{URL: "http://127.0.0.1:1"}, isLoopback: true, metrics: parsePrometheusText([]byte(body))}
+	}
+	cases := []struct {
+		name                string
+		notBefore, notAfter time.Time
+		want                DoctorStatus
+	}{
+		{"fresh_30d", now.Add(-time.Hour), now.Add(30*24*time.Hour - time.Hour), DoctorOK},
+		{"30d_two_thirds_used", now.Add(-21 * 24 * time.Hour), now.Add(9 * 24 * time.Hour), DoctorWARN},
+		{"30d_last_tenth", now.Add(-28 * 24 * time.Hour), now.Add(2 * 24 * time.Hour), DoctorCRIT},
+		{"1y_15d_left", now.Add(-350 * 24 * time.Hour), now.Add(15 * 24 * time.Hour), DoctorWARN},
+		{"no_not_before_15d_left", time.Time{}, now.Add(15 * 24 * time.Hour), DoctorWARN},
+		{"no_not_before_3d_left", time.Time{}, now.Add(3 * 24 * time.Hour), DoctorCRIT},
+	}
+	for _, tc := range cases {
+		f := checkTLSCertExpiry(probe(tc.notBefore, tc.notAfter), opts, now)
+		if f.Status != tc.want {
+			t.Errorf("%s: tls_cert_expiry = %+v, want %s", tc.name, f, tc.want)
+		}
 	}
 }

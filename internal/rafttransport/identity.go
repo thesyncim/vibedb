@@ -246,8 +246,10 @@ type peerCredential struct {
 	omitRoot    bool
 	roots       *x509.CertPool
 	// leafNotAfter and chainNotAfter are derived once at construction so
-	// observability reads never parse DER.
-	leafNotAfter, chainNotAfter time.Time
+	// observability reads never parse DER. leafNotBefore and chainNotBefore
+	// are the NotBefore of the certificates those deadlines come from.
+	leafNotAfter, chainNotAfter   time.Time
+	leafNotBefore, chainNotBefore time.Time
 }
 
 type peerCredentialCell struct {
@@ -270,6 +272,18 @@ func (peerTLS *PeerTLS) CertificateNotAfter() (leaf, chain time.Time) {
 		return time.Time{}, time.Time{}
 	}
 	return credential.leafNotAfter, credential.chainNotAfter
+}
+
+// CertificateNotBefore reports the NotBefore of the certificates whose
+// deadlines CertificateNotAfter returns: the leaf, and the chain certificate
+// that expires first. Together they give each credential's lifetime. The
+// read is lock-free and allocation-free.
+func (peerTLS *PeerTLS) CertificateNotBefore() (leaf, chain time.Time) {
+	credential := peerTLS.credential()
+	if credential == nil {
+		return time.Time{}, time.Time{}
+	}
+	return credential.leafNotBefore, credential.chainNotBefore
 }
 
 // ValidateRenewal proves candidate can replace this profile's published
@@ -503,6 +517,7 @@ func NewPeerTLS(options PeerTLSOptions) (*PeerTLS, error) {
 	credential := &peerCredential{
 		certificate: certificate, roots: options.Roots.Clone(),
 		leafNotAfter: chain[0].NotAfter, chainNotAfter: chain[0].NotAfter,
+		leafNotBefore: chain[0].NotBefore, chainNotBefore: chain[0].NotBefore,
 	}
 	// A self-signed CA at the end of the chain is redundant on the
 	// wire (RFC 8446 section 4.4.2). Keep cross-signed intermediates,
@@ -513,7 +528,7 @@ func NewPeerTLS(options PeerTLSOptions) (*PeerTLS, error) {
 	}
 	for _, issuer := range chain[1:] {
 		if issuer.NotAfter.Before(credential.chainNotAfter) {
-			credential.chainNotAfter = issuer.NotAfter
+			credential.chainNotAfter, credential.chainNotBefore = issuer.NotAfter, issuer.NotBefore
 		}
 	}
 	peerTLS := &PeerTLS{

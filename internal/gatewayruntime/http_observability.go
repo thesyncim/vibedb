@@ -446,6 +446,16 @@ func writePrometheusTLSMetrics(buf *bytes.Buffer, profiles []ObservedTLSProfile)
 		fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
 		fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
 	}
+	buf.WriteString("# HELP vibedb_tls_cert_not_before_seconds Unix time from which the certificate behind the matching vibedb_tls_cert_not_after_seconds series is valid; the difference is its lifetime.\n")
+	buf.WriteString("# TYPE vibedb_tls_cert_not_before_seconds gauge\n")
+	for _, observed := range profiles {
+		leaf, chain := observed.Profile.CertificateNotBefore()
+		if leaf.IsZero() {
+			continue
+		}
+		fmt.Fprintf(buf, "vibedb_tls_cert_not_before_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
+		fmt.Fprintf(buf, "vibedb_tls_cert_not_before_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
+	}
 }
 
 func writePrometheusResourceGuardMetrics(buf *bytes.Buffer, s resourceguard.Snapshot) {

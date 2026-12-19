@@ -185,7 +185,7 @@ cannot change afterwards.
 | Goal | Option |
 | --- | --- |
 | Give every node a SQL port | Replace `--pg-listen` with `--pg-listens 127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632`. Pass exactly one address per node; otherwise the start fails with `--pg-listens needs exactly 3 endpoints`. |
-| [Scrape metrics](observability.md#prometheus-metrics-healthz-readyz) | Add `--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092`. Each address serves `/healthz`, `/readyz` and `/metrics`. The root does not remember this option, so pass it on every start. |
+| [Scrape metrics](observability.md#prometheus-metrics-healthz-readyz) | Add `--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092`. Each address serves `/healthz`, `/readyz` and `/metrics`. The root does not remember this option, so pass it on every start. While it runs, `vibedb cluster doctor --cluster-root <root>` checks those addresses. |
 | Spread the groups over six processes | Set `--physical-nodes 6`, and give six addresses to either list option. |
 | Create a table before the first connection | Pass [`--table-schema <file.sql>`](../reference/cli.md#cluster-dev). |
 

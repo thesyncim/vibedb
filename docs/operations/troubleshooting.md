@@ -21,18 +21,28 @@ version skew, query errors, memory, backups and certificate expiry:
 vibedb cluster doctor --endpoints http://127.0.0.1:9461,http://127.0.0.1:9462,http://127.0.0.1:9463
 ```
 
-```text
-VibeDB Cluster Doctor — WARN (targets=3 ok=14 warn=6 crit=0)
-------------------------------------------------------------------------------
-[OK  ] endpoint_health    http://127.0.0.1:9461        healthz and readyz OK
-[OK  ] raft_quorum        http://127.0.0.1:9461        Raft quorum and apply progress healthy
-[WARN] tls_cert_expiry    http://127.0.0.1:9461        TLS certificate expires in 30.0 days (< 30d)
-       detail: metric:gateway/leaf not_after=2027-01-18T03:18:41Z
-       fix:    schedule certificate rotation with 'vibedb cluster rotate-cert --reuse-key' and SIGHUP reload
+On a [local cluster](local-cluster.md) started with
+`--metrics-http-listens`, `--cluster-root` alone finds those endpoints:
+
+```sh
+vibedb cluster doctor --cluster-root /abs/vibedb-dev
 ```
 
-This excerpt is from a new [local cluster](local-cluster.md), whose
-certificates last 30 days. Each `WARN` or `CRIT` line carries a `detail`
+```text
+VibeDB Cluster Doctor — CRIT (targets=3 ok=17 warn=0 crit=3)
+------------------------------------------------------------------------------
+[OK  ] endpoint_health    http://127.0.0.1:19461       healthz and readyz OK
+[CRIT] memory_pagecache   http://127.0.0.1:19461       critical memory or page-cache pressure
+       detail: hard free-disk watermark tripped; disk guard hard_reserve (user writes rejected with SQLSTATE 53100) (used=92.5%, free=71203 MiB)
+       fix:    increase node memory budget (--node-max-memory-bytes), scale out shards, or terminate heavy queries
+[OK  ] tls_cert_expiry    http://127.0.0.1:19461       TLS certificate valid for 30.0 days
+       detail: metric:gateway/leaf not_after=2027-01-18T19:01:48Z
+```
+
+This excerpt is from a new local cluster on a disk that was 92.5% full.
+Its certificates last 30 days; the doctor warns about a certificate only
+in the last third of its lifetime (or within `--tls-warn-days`, if
+sooner). Each `WARN` or `CRIT` line carries a `detail`
 and a `fix`. The exit status is 0 when every check is `OK`, 1 when the
 worst is `WARN` and 2 when any is `CRIT`. A usage error also exits with 2,
 so read the first line before you script on the status.

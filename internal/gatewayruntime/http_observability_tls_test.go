@@ -128,6 +128,24 @@ func TestObservabilityTLSCertificateExpiryFollowsRenewal(t *testing.T) {
 		}
 	}
 
+	// The not_before series pair with the not_after series: the node chain
+	// series names the CA, whose deadline comes first.
+	gatewayBefore, _ := gatewayProfile.CertificateNotBefore()
+	nodeBefore, nodeChainBefore := nodeProfile.CertificateNotBefore()
+	if gatewayBefore.IsZero() || nodeBefore.IsZero() || nodeChainBefore.IsZero() {
+		t.Fatalf("not_before = gateway %v node %v chain %v", gatewayBefore, nodeBefore, nodeChainBefore)
+	}
+	for _, want := range []string{
+		"# TYPE vibedb_tls_cert_not_before_seconds gauge\n",
+		fmt.Sprintf("vibedb_tls_cert_not_before_seconds{profile=\"gateway\",certificate=\"leaf\"} %d\n", gatewayBefore.Unix()),
+		fmt.Sprintf("vibedb_tls_cert_not_before_seconds{profile=\"node\",certificate=\"leaf\"} %d\n", nodeBefore.Unix()),
+		fmt.Sprintf("vibedb_tls_cert_not_before_seconds{profile=\"node\",certificate=\"chain\"} %d\n", nodeChainBefore.Unix()),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics missing %q:\n%s", want, body)
+		}
+	}
+
 	renewedLeaf := now.Add(20 * time.Hour)
 	if err := gatewayProfile.Renew(ca.profile(t, 1, gatewayKey, 12, renewedLeaf)); err != nil {
 		t.Fatal(err)

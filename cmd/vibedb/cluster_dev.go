@@ -732,6 +732,10 @@ func runClusterDev(args []string) int {
 	if *nodeMaxMemoryBytes != 0 {
 		nodeArgs = append(nodeArgs, "-max-memory-bytes", strconv.FormatUint(*nodeMaxMemoryBytes, 10))
 	}
+	if err := publishDevDoctorEndpoints(abs, metricsListeners); err != nil {
+		fmt.Fprintf(os.Stderr, "cluster dev: publish doctor endpoints: %v\n", err)
+		return 1
+	}
 	if err := serveDevCluster(ctx, manifest, shard, diagnostics, metricsListeners, nodeArgs); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
