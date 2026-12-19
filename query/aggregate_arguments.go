@@ -1,0 +1,325 @@
+package query
+
+import (
+	"strconv"
+	"strings"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+)
+
+// stageAggregateArguments plans an aggregate whose argument is an expression
+// the way PostgreSQL does: an aggregation over a projection of its inputs.
+//
+// The input stage keeps the statement's own FROM and WHERE and every
+// resolved path, so the argument expressions (subqueries included) evaluate
+// in their authored scope. It projects each argument as one column and every
+// other input path the grouped stage reads. The outer statement groups the
+// staged rows, and its aggregates name the projected columns, so the existing
+// grouped operators perform every reduction, FILTER, DISTINCT, ordered input
+// and composition over a plain column.
+//
+// An argument under FILTER is projected as CASE WHEN filter THEN argument
+// END. A row the filter rejects therefore never evaluates the argument, which
+// is PostgreSQL's evaluation order, and the outer FILTER keeps the row out of
+// the reduction. The caller's resolved tree is immutable.
+func stageAggregateArguments(
+	text string,
+	tree *sqlast.SelectStmt,
+	correlation *lateralPrepareFrame,
+) (*sqlast.SelectStmt, error) {
+	if tree == nil || tree.Set != nil || selectHasWindows(tree) {
+		return tree, nil
+	}
+	pos, staged := firstAggregateArgumentPos(tree)
+	if !staged {
+		return tree, nil
+	}
+	if tree.Correlation != nil || correlation != nil {
+		return nil, sqlast.NewFeatureNotSupportedError(text, pos,
+			"an aggregate over a computed argument in a correlated subquery requires a staged correlation frame")
+	}
+	input := *tree
+	input.With, input.Columns, input.GroupBy, input.Having = nil, nil, nil, nil
+	input.Windows, input.OrderBy, input.Limit, input.Offset = nil, nil, nil, nil
+	input.Distinct, input.ParamBase, input.Extensions = false, 0, nil
+	if tree.Extensions != nil {
+		// Row-level clauses (AS OF, locked tables) stay with the rows they read;
+		// grouped-only extensions move to the outer statement below.
+		ext := *tree.Extensions
+		ext.GroupByScalars, ext.DistinctOn = nil, nil
+		input.Extensions = &ext
+	}
+	outer := *tree
+	outer.Where = nil
+	outer.From = []sqlast.TableRef{{
+		Kind: sqlast.RelationDerived, Query: &input,
+		Alias: "__aggregate_input", HasAlias: true,
+	}}
+	outer.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
+	outer.GroupBy = append([]*sqlast.PathExpr(nil), tree.GroupBy...)
+	outer.OrderBy = append([]sqlast.OrderTerm(nil), tree.OrderBy...)
+
+	var (
+		paths, mappedPaths []*sqlast.PathExpr
+		args               []*sqlast.ScalarExpr
+		mappedArgs         []*sqlast.PathExpr
+	)
+	column := func(name string, pos int) *sqlast.PathExpr {
+		return &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: pos}
+	}
+	mapPath := func(path *sqlast.PathExpr) *sqlast.PathExpr {
+		if path == nil {
+			return nil
+		}
+		for i, prior := range paths {
+			if sameWindowPath(path, prior) {
+				return mappedPaths[i]
+			}
+		}
+		name := "__value" + strconv.Itoa(len(paths))
+		input.Columns = append(input.Columns, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
+		mapped := column(name, path.Pos)
+		paths, mappedPaths = append(paths, path), append(mappedPaths, mapped)
+		return mapped
+	}
+	mapArgument := func(arg *sqlast.ScalarExpr) *sqlast.PathExpr {
+		for i, prior := range args {
+			if sqlast.SameScalarExpr(arg, prior) {
+				return mappedArgs[i]
+			}
+		}
+		name := "__argument" + strconv.Itoa(len(args))
+		input.Columns = append(input.Columns, sqlast.ResultColumn{Scalar: arg, Alias: name, Pos: arg.Pos})
+		mapped := column(name, arg.Pos)
+		args, mappedArgs = append(args, arg), append(mappedArgs, mapped)
+		return mapped
+	}
+
+	var scalar func(*sqlast.ScalarExpr) (*sqlast.ScalarExpr, error)
+	var predicate func(*sqlast.Expr) (*sqlast.Expr, error)
+	predicate = func(expr *sqlast.Expr) (*sqlast.Expr, error) {
+		if expr == nil {
+			return nil, nil
+		}
+		if expr.Subquery != nil && selectTreeCorrelated(expr.Subquery) {
+			return nil, sqlast.NewFeatureNotSupportedError(text, expr.Pos,
+				"a correlated subquery over grouped rows cannot share a statement with an aggregate over a computed argument")
+		}
+		out := *expr
+		out.Path, out.RightPath = mapPath(expr.Path), mapPath(expr.RightPath)
+		var err error
+		if out.ScalarLeft, err = scalar(expr.ScalarLeft); err != nil {
+			return nil, err
+		}
+		if out.ScalarRight, err = scalar(expr.ScalarRight); err != nil {
+			return nil, err
+		}
+		if len(expr.Kids) != 0 {
+			out.Kids = make([]*sqlast.Expr, len(expr.Kids))
+			for i, kid := range expr.Kids {
+				if out.Kids[i], err = predicate(kid); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return &out, nil
+	}
+	scalar = func(expr *sqlast.ScalarExpr) (*sqlast.ScalarExpr, error) {
+		if expr == nil {
+			return nil, nil
+		}
+		out := *expr
+		if expr.Kind == sqlast.ScalarAggregate && expr.Left != nil {
+			arg := expr.Left
+			if filter := expr.Right.Predicate(); filter != nil {
+				arg = &sqlast.ScalarExpr{
+					Kind:  sqlast.ScalarCase,
+					Whens: []sqlast.ScalarWhen{{Predicate: filter, Result: arg, Pos: filter.Pos}},
+					Else:  &sqlast.ScalarExpr{Kind: sqlast.ScalarNull, Pos: arg.Pos},
+					Pos:   arg.Pos,
+				}
+			}
+			out.Left, out.Path = nil, mapArgument(arg)
+		} else {
+			out.Path = mapPath(expr.Path)
+			var err error
+			if out.Left, err = scalar(expr.Left); err != nil {
+				return nil, err
+			}
+		}
+		var err error
+		if out.Right, err = scalar(expr.Right); err != nil {
+			return nil, err
+		}
+		if out.Else, err = scalar(expr.Else); err != nil {
+			return nil, err
+		}
+		if len(expr.Whens) != 0 {
+			out.Whens = append([]sqlast.ScalarWhen(nil), expr.Whens...)
+			for i := range out.Whens {
+				arm := &out.Whens[i]
+				if arm.Predicate, err = predicate(arm.Predicate); err != nil {
+					return nil, err
+				}
+				if arm.Match, err = scalar(arm.Match); err != nil {
+					return nil, err
+				}
+				if arm.Result, err = scalar(arm.Result); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return &out, nil
+	}
+
+	// Preserve public headers before internal aliases replace paths.
+	namer := Statement{tree: tree}
+	for i := range outer.Columns {
+		col := &outer.Columns[i]
+		col.Alias = strings.Clone(namer.columnName(&tree.Columns[i]))
+		col.Path = mapPath(col.Path)
+		var err error
+		if col.Scalar, err = scalar(col.Scalar); err != nil {
+			return nil, err
+		}
+		if col.AggFilter, err = predicate(col.AggFilter); err != nil {
+			return nil, err
+		}
+		if call := col.Scalar; call != nil && call.Kind == sqlast.ScalarAggregate {
+			// A bare aggregate over a now-plain column is an ordinary
+			// aggregate output; the grouped stage carries its FILTER,
+			// DISTINCT, ordered input and separator natively.
+			col.Scalar = nil
+			col.Agg, col.Path = call.Agg, call.Path
+			col.AggDistinct = call.TypedConstant
+			col.AggFilter = call.Right.Predicate()
+			col.AggSeparator = call.Value.Text
+			col.AggOrder = decodeScalarAggOrderWhens(call.Whens)
+		}
+		if len(col.AggOrder) != 0 {
+			col.AggOrder = append([]sqlast.WindowOrderTerm(nil), col.AggOrder...)
+			for j := range col.AggOrder {
+				term := &col.AggOrder[j]
+				term.Path = mapPath(term.Path)
+				if term.Scalar, err = scalar(term.Scalar); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	for i, path := range outer.GroupBy {
+		outer.GroupBy[i] = mapPath(path)
+	}
+	if tree.Extensions != nil {
+		ext := *tree.Extensions
+		ext.AsOf, ext.LockTables = nil, nil
+		if len(ext.GroupByScalars) != 0 {
+			ext.GroupByScalars = make([]*sqlast.ScalarExpr, len(tree.Extensions.GroupByScalars))
+			for i, key := range tree.Extensions.GroupByScalars {
+				var err error
+				if ext.GroupByScalars[i], err = scalar(key); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(ext.DistinctOn) != 0 {
+			ext.DistinctOn = make([]*sqlast.ScalarExpr, len(tree.Extensions.DistinctOn))
+			for i, key := range tree.Extensions.DistinctOn {
+				var err error
+				if ext.DistinctOn[i], err = scalar(key); err != nil {
+					return nil, err
+				}
+			}
+		}
+		outer.Extensions = &ext
+	}
+	var err error
+	if outer.Having, err = predicate(outer.Having); err != nil {
+		return nil, err
+	}
+	for i := range outer.OrderBy {
+		order := &outer.OrderBy[i]
+		order.Path = mapPath(order.Path)
+		if order.Scalar, err = scalar(order.Scalar); err != nil {
+			return nil, err
+		}
+	}
+	return &outer, nil
+}
+
+// firstAggregateArgumentPos reports the position of the first aggregate whose
+// argument is an expression rather than a plain path.
+func firstAggregateArgumentPos(tree *sqlast.SelectStmt) (int, bool) {
+	pos, found := 0, false
+	visit := func(expr *sqlast.ScalarExpr) {
+		if !found {
+			pos, found = scalarAggregateArgumentPos(expr)
+		}
+	}
+	for i := range tree.Columns {
+		visit(tree.Columns[i].Scalar)
+	}
+	for i := range tree.OrderBy {
+		visit(tree.OrderBy[i].Scalar)
+	}
+	if !found {
+		pos, found = predicateAggregateArgumentPos(tree.Having)
+	}
+	return pos, found
+}
+
+func scalarAggregateArgumentPos(expr *sqlast.ScalarExpr) (int, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	if expr.Kind == sqlast.ScalarAggregate && expr.Left != nil {
+		return expr.Pos, true
+	}
+	for _, kid := range [...]*sqlast.ScalarExpr{expr.Left, expr.Right, expr.Else} {
+		if pos, ok := scalarAggregateArgumentPos(kid); ok {
+			return pos, true
+		}
+	}
+	for i := range expr.Whens {
+		arm := &expr.Whens[i]
+		if pos, ok := scalarAggregateArgumentPos(arm.Match); ok {
+			return pos, true
+		}
+		if pos, ok := scalarAggregateArgumentPos(arm.Result); ok {
+			return pos, true
+		}
+		if arm.Predicate != nil && arm.Predicate.Subquery == nil {
+			if pos, ok := predicateAggregateArgumentPos(arm.Predicate); ok {
+				return pos, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func predicateAggregateArgumentPos(expr *sqlast.Expr) (int, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	if pos, ok := scalarAggregateArgumentPos(expr.ScalarLeft); ok {
+		return pos, true
+	}
+	if pos, ok := scalarAggregateArgumentPos(expr.ScalarRight); ok {
+		return pos, true
+	}
+	for _, kid := range expr.Kids {
+		if pos, ok := predicateAggregateArgumentPos(kid); ok {
+			return pos, true
+		}
+	}
+	return 0, false
+}
+
+func selectTreeCorrelated(root *sqlast.SelectStmt) bool {
+	correlated := false
+	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
+		correlated = correlated || s.Correlation != nil
+		return nil
+	})
+	return correlated
+}

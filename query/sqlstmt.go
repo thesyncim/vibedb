@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -441,6 +442,11 @@ func prepareTreeInCorrelationContext(
 	if len(unknownModes) != 0 {
 		mode = unknownModes[0]
 	}
+	staged, err := stageAggregateArguments(src, tree, correlation)
+	if err != nil {
+		return nil, err
+	}
+	tree = staged
 	if len(tree.DistinctOnExprs()) > 0 || selectNeedsOutputDistinct(tree) {
 		return prepareDistinctOnStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes)
 	}
@@ -475,7 +481,7 @@ func prepareTreeInCorrelationContext(
 			preserveDocumentUnknown,
 		)
 	}
-	staged, err := stageGroupedScalarPredicate(src, tree, correlation)
+	staged, err = stageGroupedScalarPredicate(src, tree, correlation)
 	if err != nil {
 		return nil, err
 	}
@@ -2473,6 +2479,10 @@ func (s *Statement) columnName(col *sqlast.ResultColumn) string {
 		return col.Alias
 	}
 	if col.Scalar != nil {
+		if col.Scalar.Kind == sqlast.ScalarAggregate {
+			// PostgreSQL names a bare aggregate call after its function.
+			return strings.ToLower(col.Scalar.Agg.String())
+		}
 		return "?column?"
 	}
 	spec := s.spec(col.Path)

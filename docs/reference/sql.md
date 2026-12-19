@@ -16,7 +16,6 @@ as in `"a1"`.
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
 | Dates and UUIDs | `DATE`, `TIME`, `UUID` and `INTERVAL` columns store text and accept any string. `TIMESTAMP` and `TIMESTAMPTZ` columns reject text that is not a timestamp. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
-| Aggregate arguments | `SUM(balance * 2)` returns `0A000`. Aggregate a column, or compute the expression in a subquery first. |
 | Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. **Known defect:** in memory, `DROP TABLE ... CASCADE` fails when another table has a foreign key to the dropped table. Drop the referencing table first. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
@@ -536,9 +535,17 @@ and `EXISTS` subqueries.
 `DISTINCT` or `FILTER (WHERE ...)` with counts, `SUM`, `AVG`, `MIN` and
 `MAX`. Ordinary numeric aggregates use exact decimal arithmetic.
 
-An aggregate takes a column or path. An expression inside one, as in
-`SUM(balance * 2)` or `BOOL_AND(balance > 0)`, returns `0A000`. Compute
-it in a subquery first.
+An aggregate's argument can be an expression, as in `SUM(balance * 2)`,
+`AVG(a - 1)` or `COUNT(DISTINCT a % 2)`. `FILTER`, `DISTINCT` and an
+ordered input apply to the computed value. An argument under `FILTER` is
+evaluated only for rows the filter keeps, so `COUNT(12 / b) FILTER (WHERE
+b <> 0)` never divides by zero. Three shapes still return `0A000`:
+
+- an expression over a `DISTINCT`, `FILTER` or ordered aggregate, such as
+  `COUNT(DISTINCT a) + 1`;
+- an aggregate over an expression inside a correlated subquery;
+- a correlated subquery over grouped rows in the same statement as an
+  aggregate over an expression.
 
 ```sql
 SELECT SUM(doubled) FROM (SELECT balance * 2 AS doubled FROM accounts) AS q;

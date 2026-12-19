@@ -1400,24 +1400,17 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 				if err != nil {
 					return col, err
 				}
-				var aggFilter *Expr
-				if tokenTextEqual(p.tok, "FILTER") {
-					p.advance() // FILTER
-					if err := p.expect(tokLParen, "'(' after FILTER"); err != nil {
-						return col, err
-					}
-					if err := p.expectKeyword(kwWhere, "WHERE inside FILTER (...)"); err != nil {
-						return col, err
-					}
-					aggFilter, err = p.parseExpr(ctxWhere)
-					if err != nil {
-						return col, err
-					}
-					if err := p.expect(tokRParen, "')' after FILTER (WHERE ...)"); err != nil {
-						return col, err
-					}
+				aggFilter, err := p.parseAggregateFilter()
+				if err != nil {
+					return col, err
 				}
 				if p.atKeyword(kwOver) {
+					if aggFilter != nil {
+						return col, newFeatureNotSupportedError(
+							p.lx.src, aggFilter.Pos,
+							"FILTER on a window aggregate is not supported",
+						)
+					}
 					window, err := p.parseWindowOver(windowAggregateKind(agg), path, argScalar, col.Pos)
 					if err != nil {
 						return col, err
@@ -1426,10 +1419,8 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 					col.Window = window
 				} else {
 					if argScalar != nil {
-						return col, newFeatureNotSupportedError(
-							p.lx.src, argScalar.Pos,
-							"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
-						)
+						col.Scalar = p.newAggregateCall(agg, col.Pos, nil, argScalar, distinctPos >= 0, aggSep, aggOrder, aggFilter)
+						break
 					}
 					col.Agg, col.Path = agg, path
 					col.AggDistinct = distinctPos >= 0
@@ -1469,7 +1460,10 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 		if err != nil {
 			return col, err
 		}
+		// The aggregate call now lives in the scalar node, FILTER and
+		// DISTINCT included; the column keeps no second copy.
 		col.Agg, col.Path, col.Scalar = AggNone, nil, expr
+		col.AggDistinct, col.AggFilter, col.AggSeparator, col.AggOrder = false, nil, "", nil
 	}
 	if p.booleanContinues() {
 		if col.Window != nil {
@@ -1692,25 +1686,6 @@ func (p *Parser) parseSelectPath() (*PathExpr, error) {
 		return p.newPath(pos, nil, false, true), nil
 	}
 	return p.parsePath(true)
-}
-
-// parseAggregateArgs parses an aggregate's argument list. The current token is
-// '('.
-func (p *Parser) parseAggregateArgs(agg AggKind) (*PathExpr, error) {
-	path, argScalar, distinctPos, _, _, err := p.parseAggregateArgsAllowDistinct(agg)
-	if err != nil {
-		return nil, err
-	}
-	if argScalar != nil {
-		return nil, newFeatureNotSupportedError(
-			p.lx.src, argScalar.Pos,
-			"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
-		)
-	}
-	if distinctPos >= 0 {
-		return nil, p.errfAt(distinctPos, "%s(DISTINCT ...) is not supported: the engine's reductions have no distinct variant", agg)
-	}
-	return path, nil
 }
 
 func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, *ScalarExpr, int, string, []WindowOrderTerm, error) {
@@ -4277,9 +4252,19 @@ func (p *Parser) parseOrderTerm(
 			var err error
 			switch kind, head, state := p.tryAggregate(); state {
 			case aggCall:
-				path, err = p.parseAggregateArgs(kind)
+				var (
+					arg         *ScalarExpr
+					distinctPos int
+					sep         string
+					order       []WindowOrderTerm
+					filter      *Expr
+				)
+				path, arg, distinctPos, sep, order, err = p.parseAggregateArgsAllowDistinct(kind)
 				if err == nil {
-					expression = p.scalarFromColumn(ResultColumn{Agg: kind, Path: path, Pos: term.Pos})
+					filter, err = p.parseAggregateFilter()
+				}
+				if err == nil {
+					expression = p.newAggregateCall(kind, term.Pos, path, arg, distinctPos >= 0, sep, order, filter)
 				}
 			case aggHeadOnly:
 				path, err = p.continuePath(head, false)

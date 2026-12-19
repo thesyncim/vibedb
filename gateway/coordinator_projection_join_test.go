@@ -526,6 +526,20 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			expectAbsent:   []string{`payload`},
 		},
 		{
+			name:           "aggregate_expression_arguments_and_filter",
+			sql:            `SELECT cat, SUM(score*2) FILTER (WHERE active = true), COUNT(DISTINCT n%2), MAX(n-1) FROM wide_items GROUP BY cat HAVING SUM(n*2) >= 0 ORDER BY cat`,
+			expectProj:     true,
+			expectContains: []string{`'active',"active"`, `'cat',"cat"`, `'n',"n"`, `'score',"score"`},
+			expectAbsent:   []string{`payload`},
+		},
+		{
+			name:           "aggregate_ordered_expression_argument",
+			sql:            `SELECT cat, string_agg(cat || '!', ',' ORDER BY sort_key) FROM wide_items GROUP BY cat ORDER BY cat`,
+			expectProj:     true,
+			expectContains: []string{`'cat',"cat"`, `'sort_key',"sort_key"`},
+			expectAbsent:   []string{`payload`},
+		},
+		{
 			name:           "window_function",
 			sql:            `SELECT id, ROW_NUMBER() OVER (PARTITION BY cat ORDER BY sort_key DESC) AS rn FROM wide_items ORDER BY id`,
 			expectProj:     true,

@@ -401,15 +401,20 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				}
 				return nil, p.errfHere("an aggregate is not allowed in %s: rows are filtered before they are reduced; use HAVING", ctx)
 			}
-			arg, argScalar, distinctPos, _, _, err := p.parseAggregateArgsAllowDistinct(kind)
+			arg, argScalar, distinctPos, aggSep, aggOrder, err := p.parseAggregateArgsAllowDistinct(kind)
 			if err != nil {
 				return nil, err
 			}
-			if argScalar != nil {
-				return nil, newFeatureNotSupportedError(
-					p.lx.src, argScalar.Pos,
-					"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
-				)
+			filter, err := p.parseAggregateFilter()
+			if err != nil {
+				return nil, err
+			}
+			if argScalar != nil || filter != nil || aggSep != "" || len(aggOrder) > 0 {
+				// A computed argument, FILTER, or ordered input is an
+				// aggregate call the predicate leaf cannot encode; it
+				// continues as a scalar condition over the call.
+				call := p.newAggregateCall(kind, leafPos, arg, argScalar, distinctPos >= 0, aggSep, aggOrder, filter)
+				return p.parseScalarCondition(ctx, call, leafPos)
 			}
 			agg, path = kind, arg
 			if distinctPos >= 0 {
