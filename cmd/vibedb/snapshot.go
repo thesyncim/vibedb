@@ -25,8 +25,14 @@ func runSnapshot(args []string) int {
 	listen := fs.String("listen", "", "serve published snapshots over HTTPS")
 	cert := fs.String("cert", "", "TLS certificate")
 	key := fs.String("key", "", "TLS private key")
-	if fs.Parse(args) != nil || fs.NArg() != 0 || *root == "" || *every < 0 {
+	if !parseCommandFlags(os.Stderr, fs, "snapshot", args) {
 		return 2
+	}
+	if *root == "" {
+		return usageError(os.Stderr, "snapshot", "--root is required")
+	}
+	if *every < 0 {
+		return usageError(os.Stderr, "snapshot", "--every must not be negative")
 	}
 	modes := 0
 	for _, v := range []string{*src, *restore, *from, *listen} {
@@ -34,13 +40,20 @@ func runSnapshot(args []string) int {
 			modes++
 		}
 	}
-	if modes != 1 || *version != "" && *restore == "" || *every > 0 && (*restore != "" || *listen != "") || *listen == "" && (*cert != "" || *key != "") {
-		return 2
+	switch {
+	case modes != 1:
+		return usageError(os.Stderr, "snapshot", "specify exactly one of --db, --from, --listen or --restore")
+	case *version != "" && *restore == "":
+		return usageError(os.Stderr, "snapshot", "--version requires --restore")
+	case *every > 0 && (*restore != "" || *listen != ""):
+		return usageError(os.Stderr, "snapshot", "--every applies only to --db or --from")
+	case *listen == "" && (*cert != "" || *key != ""):
+		return usageError(os.Stderr, "snapshot", "--cert and --key apply only to --listen")
 	}
 	token := os.Getenv("VIBEDB_SNAPSHOT_TOKEN")
 	abs, err := filepath.Abs(*root)
 	if err != nil {
-		return 2
+		return usageError(os.Stderr, "snapshot", "--root: %v", err)
 	}
 	switch {
 	case *restore != "":
@@ -50,8 +63,7 @@ func runSnapshot(args []string) int {
 		}
 	case *listen != "":
 		if token == "" || *cert == "" || *key == "" {
-			fmt.Fprintln(os.Stderr, "require --cert, --key and VIBEDB_SNAPSHOT_TOKEN")
-			return 2
+			return usageError(os.Stderr, "snapshot", "--listen requires --cert, --key and VIBEDB_SNAPSHOT_TOKEN")
 		}
 		server := http.Server{Addr: *listen, Handler: snapshot.Handler(abs, token), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 		err = server.ListenAndServeTLS(*cert, *key)

@@ -77,8 +77,9 @@ Once the candidate owns the database it prints
 `active <workspace>/rf3-<16 hex digits>`, the root of the new cluster,
 which is a directory inside the workspace. With `--serve` the process
 keeps running after that line. A failure prints `online promotion
-<error>` and exits with status 1. A wrong combination of flags exits
-with status 2 and prints nothing.
+<error>` and exits with status 1. A wrong combination of flags prints
+`cluster promote:` and what is wrong, then the usage, and exits with
+status 2.
 
 Run the same command with `--standby` on the same host, with the same
 three environment variables. It waits for the workspace lock. If the coordinator exits, it resumes from the saved cut

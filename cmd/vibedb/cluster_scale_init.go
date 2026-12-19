@@ -120,17 +120,16 @@ type scaleEmptyNodeGrant struct {
 // authorization policy.
 func runClusterInitOperator(arguments []string) int {
 	flags := flag.NewFlagSet("cluster init-operator", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
 	var (
-		caCert, caKey, rootsPath             string
-		trustDomainFrom                      string
-		clusterIDHex, clusterIncarnationHex  string
-		identityOIDText                      string
-		nodeIDHex                            string
-		address, serverNode                  string
-		outDir, policyPath                   string
-		validDays                            int
-		updatePolicy                         bool
+		caCert, caKey, rootsPath            string
+		trustDomainFrom                     string
+		clusterIDHex, clusterIncarnationHex string
+		identityOIDText                     string
+		nodeIDHex                           string
+		address, serverNode                 string
+		outDir, policyPath                  string
+		validDays                           int
+		updatePolicy                        bool
 	)
 	flags.StringVar(&caCert, "ca-cert", "", "path to cluster CA certificate PEM")
 	flags.StringVar(&caKey, "ca-key", "", "path to cluster CA ECDSA private key PEM")
@@ -146,28 +145,28 @@ func runClusterInitOperator(arguments []string) int {
 	flags.StringVar(&policyPath, "policy", "", "optional path to authorization-policy.vibejson")
 	flags.BoolVar(&updatePolicy, "update-policy", false, "add the operator principal (membership, topology) to --policy")
 	flags.IntVar(&validDays, "valid-days", 30, "certificate validity period in days")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
+	const cmd = "cluster init-operator"
+	if !parseCommandFlags(os.Stderr, flags, cmd, arguments) {
 		return 2
 	}
-	if caCert == "" || caKey == "" || address == "" || serverNode == "" || outDir == "" || validDays <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: vibedb cluster init-operator --ca-cert <pem> --ca-key <pem> (--trust-domain-from <cert.pem> | --cluster-id <hex> --cluster-incarnation <hex>) --address <host:port> --server-node <hex> --out-dir <abs-path> [--roots <pem>] [--policy <path> --update-policy]")
-		return 2
+	if missing := missingFlags(flags, "ca-cert", "ca-key", "address", "server-node", "out-dir"); missing != "" {
+		return usageError(os.Stderr, cmd, "missing required %s", missing)
+	}
+	if validDays <= 0 {
+		return usageError(os.Stderr, cmd, "--valid-days must be positive")
 	}
 	if rootsPath == "" {
 		rootsPath = caCert
 	}
 	if err := validateScaleAbsPath(outDir); err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-operator: --out-dir: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-operator", "--out-dir: %v", err)
 	}
 	if err := validateScaleAbsPath(rootsPath); err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-operator: --roots: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-operator", "--roots: %v", err)
 	}
 	oid, err := parseScaleOID(identityOIDText)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-operator: --identity-oid: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-operator", "--identity-oid: %v", err)
 	}
 	domain, err := resolveScaleTrustDomain(trustDomainFrom, clusterIDHex, clusterIncarnationHex, oid)
 	if err != nil {
@@ -176,8 +175,7 @@ func runClusterInitOperator(arguments []string) int {
 	}
 	nodeID, err := resolveOrRandomScaleNodeID(nodeIDHex)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-operator: --node-id: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-operator", "--node-id: %v", err)
 	}
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster init-operator: create out-dir: %v\n", err)
@@ -199,8 +197,7 @@ func runClusterInitOperator(arguments []string) int {
 		IdentityOID: identityOIDText,
 	}
 	if !profile.Valid() {
-		fmt.Fprintln(os.Stderr, "cluster init-operator: generated profile failed validation (check --server-node and --address)")
-		return 2
+		return usageError(os.Stderr, "cluster init-operator", "generated profile failed validation (check --server-node and --address)")
 	}
 	profileRaw, err := vibejson.Marshal(&profile)
 	if err != nil {
@@ -218,8 +215,7 @@ func runClusterInitOperator(arguments []string) int {
 	}
 	if updatePolicy {
 		if policyPath == "" {
-			fmt.Fprintln(os.Stderr, "cluster init-operator: --update-policy requires --policy")
-			return 2
+			return usageError(os.Stderr, "cluster init-operator", "--update-policy requires --policy")
 		}
 		if err := addScalePolicyPrincipal(policyPath, nodeID, []string{"membership", "topology"}); err != nil {
 			fmt.Fprintf(os.Stderr, "cluster init-operator: update policy: %v\n", err)
@@ -237,7 +233,6 @@ func runClusterInitOperator(arguments []string) int {
 // public node descriptor for vibedb cluster join.
 func runClusterInitNode(arguments []string) int {
 	flags := flag.NewFlagSet("cluster init-node", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
 	var (
 		caCert, caKey, rootsPath            string
 		trustDomainFrom                     string
@@ -285,32 +280,30 @@ func runClusterInitNode(arguments []string) int {
 	flags.UintVar(&maxReceives, "max-receives", 4, "public descriptor max concurrent receives")
 	flags.UintVar(&maxGroups, "max-groups", 64, "shared node log maximum group count")
 	flags.IntVar(&validDays, "valid-days", 30, "certificate validity period in days")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
+	const cmd = "cluster init-node"
+	if !parseCommandFlags(os.Stderr, flags, cmd, arguments) {
 		return 2
 	}
-	if caCert == "" || caKey == "" || nodeRoot == "" || outDir == "" || policyPath == "" ||
-		failureDomain == "" || peerAddr == "" || nativeAddr == "" || snapshotAddr == "" || controlAddr == "" ||
-		incarnation == 0 || len(grantNodes) == 0 || validDays <= 0 || maxGroups == 0 {
-		fmt.Fprintln(os.Stderr, "usage: vibedb cluster init-node --ca-cert <pem> --ca-key <pem> (--trust-domain-from <cert.pem> | --cluster-id <hex> --cluster-incarnation <hex>) --root <abs-path> --out-dir <abs-path> --policy <abs-path> --failure-domain <name> --peer <host:port> --native <host:port> --snapshot <host:port> --control <host:port> --grant-node <hex>[,<hex>...]")
-		return 2
+	if missing := missingFlags(flags, "ca-cert", "ca-key", "root", "out-dir", "policy", "failure-domain", "peer", "native", "snapshot", "control", "grant-node"); missing != "" {
+		return usageError(os.Stderr, cmd, "missing required %s", missing)
+	}
+	if incarnation == 0 || validDays <= 0 || maxGroups == 0 {
+		return usageError(os.Stderr, cmd, "--incarnation, --valid-days and --max-groups must be positive")
 	}
 	if rootsPath == "" {
 		rootsPath = caCert
 	}
 	for label, p := range map[string]string{"--root": nodeRoot, "--out-dir": outDir, "--policy": policyPath, "--roots": rootsPath} {
 		if err := validateScaleAbsPath(p); err != nil {
-			fmt.Fprintf(os.Stderr, "cluster init-node: %s: %v\n", label, err)
-			return 2
+			return usageError(os.Stderr, "cluster init-node", "%s: %v", label, err)
 		}
 	}
 	if filepath.Clean(nodeRoot) == filepath.Clean(outDir) {
-		fmt.Fprintln(os.Stderr, "cluster init-node: --out-dir must be distinct from --root (prepare-node-rf3 creates --root exclusively)")
-		return 2
+		return usageError(os.Stderr, "cluster init-node", "--out-dir must be distinct from --root (prepare-node-rf3 creates --root exclusively)")
 	}
 	oid, err := parseScaleOID(identityOIDText)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-node: --identity-oid: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-node", "--identity-oid: %v", err)
 	}
 	domain, err := resolveScaleTrustDomain(trustDomainFrom, clusterIDHex, clusterIncarnationHex, oid)
 	if err != nil {
@@ -319,30 +312,26 @@ func runClusterInitNode(arguments []string) int {
 	}
 	nodeID, err := resolveOrRandomScaleNodeID(nodeIDHex)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-node: --node-id: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-node", "--node-id: %v", err)
 	}
 	grants := make([]scaleEmptyNodeGrant, 0, len(grantNodes))
 	for _, rawID := range grantNodes {
 		parsed, parseErr := parseScaleNodeID(rawID)
 		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "cluster init-node: --grant-node %q: %v\n", rawID, parseErr)
-			return 2
+			return usageError(os.Stderr, "cluster init-node", "--grant-node %q: %v", rawID, parseErr)
 		}
 		grants = append(grants, scaleEmptyNodeGrant{NodeID: hex.EncodeToString(parsed[:]), Actions: ^uint16(0)})
 	}
 	gwSeeds, err := parseScaleGatewaySeeds(gatewaySeeds)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-node: --gateway-seed: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-node", "--gateway-seed: %v", err)
 	}
 	if gwSeeds == nil {
 		gwSeeds = []nodecontrol.BootstrapGatewaySeed{}
 	}
 	srcSeeds, err := parseScaleGatewaySeeds(canonicalSourceSeeds)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster init-node: --canonical-source-seed: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster init-node", "--canonical-source-seed: %v", err)
 	}
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster init-node: create out-dir: %v\n", err)

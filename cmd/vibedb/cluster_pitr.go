@@ -20,8 +20,7 @@ func runClusterPITR(args []string) int {
 
 func runClusterPITRWithWriters(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
-		clusterPITRUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster pitr", "missing pitr action")
 	}
 	switch args[0] {
 	case "status":
@@ -33,8 +32,7 @@ func runClusterPITRWithWriters(args []string, stdout, stderr io.Writer) int {
 	case "restore":
 		return runClusterPITRRestore(args[1:], stdout, stderr)
 	default:
-		clusterPITRUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster pitr", "unknown pitr action %q", args[0])
 	}
 }
 
@@ -82,12 +80,13 @@ func (f *pitrCLIStoreFlags) openStore() (pitr.ObjectStore, error) {
 
 func runClusterPITRStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cluster pitr status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	storeFlags := registerPITRCLIStoreFlags(fs)
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || strings.TrimSpace(*storeFlags.archive) == "" {
-		clusterPITRUsage(stderr)
+	if !parseCommandFlags(stderr, fs, "cluster pitr status", args) {
 		return 2
+	}
+	if strings.TrimSpace(*storeFlags.archive) == "" {
+		return usageError(stderr, "cluster pitr status", "--archive is required")
 	}
 
 	store, err := storeFlags.openStore()
@@ -152,14 +151,14 @@ type pitrPruneCLIOutput struct {
 
 func runClusterPITRPrune(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cluster pitr prune", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	storeFlags := registerPITRCLIStoreFlags(fs)
 	before := fs.String("before", "", "cutoff RFC3339 timestamp or numeric LSN")
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 ||
-		strings.TrimSpace(*storeFlags.archive) == "" || strings.TrimSpace(*before) == "" {
-		clusterPITRUsage(stderr)
+	if !parseCommandFlags(stderr, fs, "cluster pitr prune", args) {
 		return 2
+	}
+	if strings.TrimSpace(*storeFlags.archive) == "" || strings.TrimSpace(*before) == "" {
+		return usageError(stderr, "cluster pitr prune", "--archive and --before are required")
 	}
 
 	store, err := storeFlags.openStore()
@@ -179,8 +178,7 @@ func runClusterPITRPrune(args []string, stdout, stderr io.Writer) int {
 	} else {
 		ts, tsErr := parseRFC3339Timestamp(rawBefore)
 		if tsErr != nil {
-			fmt.Fprintf(stderr, "cluster pitr prune: invalid --before %q (expected RFC3339 timestamp or uint64 LSN)\n", rawBefore)
-			return 2
+			return usageError(stderr, "cluster pitr prune", "invalid --before %q (expected RFC3339 timestamp or uint64 LSN)", rawBefore)
 		}
 		res, cutoffLSN, err = pitr.PruneBeforeTime(context.Background(), store, ts.UnixNano())
 	}
@@ -224,17 +222,17 @@ type pitrExportCLIOutput struct {
 
 func runClusterPITRExport(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cluster pitr export", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	storeFlags := registerPITRCLIStoreFlags(fs)
 	toTimestamp := fs.String("to-timestamp", "", "export records archived at or before this RFC3339 time")
 	toLSN := fs.String("to-lsn", "", "export records up to this archive LSN (uint64)")
 	latest := fs.Bool("latest", false, "export every archived record")
 	outDir := fs.String("out", "", "output directory for the exported records")
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 ||
-		strings.TrimSpace(*storeFlags.archive) == "" || strings.TrimSpace(*outDir) == "" {
-		clusterPITRUsage(stderr)
+	if !parseCommandFlags(stderr, fs, "cluster pitr export", args) {
 		return 2
+	}
+	if strings.TrimSpace(*storeFlags.archive) == "" || strings.TrimSpace(*outDir) == "" {
+		return usageError(stderr, "cluster pitr export", "--archive and --out are required")
 	}
 
 	targetModes := 0
@@ -248,9 +246,7 @@ func runClusterPITRExport(args []string, stdout, stderr io.Writer) int {
 		targetModes++
 	}
 	if targetModes != 1 {
-		fmt.Fprintln(stderr, "cluster pitr export: specify exactly one of --to-timestamp, --to-lsn, or --latest")
-		clusterPITRUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster pitr export", "specify exactly one of --to-timestamp, --to-lsn, or --latest")
 	}
 
 	var target pitr.RecoveryTarget
@@ -260,15 +256,13 @@ func runClusterPITRExport(args []string, stdout, stderr io.Writer) int {
 	case strings.TrimSpace(*toLSN) != "":
 		lsn, err := strconv.ParseUint(strings.TrimSpace(*toLSN), 10, 64)
 		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr export: invalid --to-lsn %q: %v\n", *toLSN, err)
-			return 2
+			return usageError(stderr, "cluster pitr export", "invalid --to-lsn %q: %v", *toLSN, err)
 		}
 		target = pitr.TargetLSN(lsn)
 	default:
 		ts, err := parseRFC3339Timestamp(strings.TrimSpace(*toTimestamp))
 		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr export: invalid --to-timestamp %q: %v\n", *toTimestamp, err)
-			return 2
+			return usageError(stderr, "cluster pitr export", "invalid --to-timestamp %q: %v", *toTimestamp, err)
 		}
 		target = pitr.TargetTime(ts.UnixNano())
 	}
@@ -331,7 +325,6 @@ type pitrRestoreCLIOutput struct {
 
 func runClusterPITRRestore(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cluster pitr restore", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	storeFlags := registerPITRCLIStoreFlags(fs)
 	archiveDir := fs.String("archive-dir", "", "PITR archive location (alias for --archive)")
 	targetDir := fs.String("target-dir", "", "output directory for restored state (alias for --output-dir)")
@@ -340,30 +333,26 @@ func runClusterPITRRestore(args []string, stdout, stderr io.Writer) int {
 	untilIndexStr := fs.String("until-index", "", "replay committed entries up to and including this Raft index (uint64)")
 	untilTimeStr := fs.String("until-time", "", "replay committed entries at or before this RFC3339 timestamp")
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		clusterPITRUsage(stderr)
+	if !parseCommandFlags(stderr, fs, "cluster pitr restore", args) {
 		return 2
 	}
 
 	archiveURI := strings.TrimSpace(*storeFlags.archive)
 	if alt := strings.TrimSpace(*archiveDir); alt != "" {
 		if archiveURI != "" && archiveURI != alt {
-			fmt.Fprintln(stderr, "cluster pitr restore: --archive and --archive-dir disagree")
-			return 2
+			return usageError(stderr, "cluster pitr restore", "--archive and --archive-dir disagree")
 		}
 		archiveURI = alt
 	}
 	outDir := strings.TrimSpace(*outputDir)
 	if alt := strings.TrimSpace(*targetDir); alt != "" {
 		if outDir != "" && outDir != alt {
-			fmt.Fprintln(stderr, "cluster pitr restore: --output-dir and --target-dir disagree")
-			return 2
+			return usageError(stderr, "cluster pitr restore", "--output-dir and --target-dir disagree")
 		}
 		outDir = alt
 	}
 	if archiveURI == "" || outDir == "" {
-		clusterPITRUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster pitr restore", "--archive-dir and --output-dir are required")
 	}
 	*storeFlags.archive = archiveURI
 
@@ -371,8 +360,7 @@ func runClusterPITRRestore(args []string, stdout, stderr io.Writer) int {
 	if raw := strings.TrimSpace(*untilIndexStr); raw != "" {
 		parsed, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil || parsed == 0 {
-			fmt.Fprintf(stderr, "cluster pitr restore: invalid --until-index %q: expected positive uint64\n", raw)
-			return 2
+			return usageError(stderr, "cluster pitr restore", "invalid --until-index %q: expected positive uint64", raw)
 		}
 		untilIndex = parsed
 	}
@@ -380,8 +368,7 @@ func runClusterPITRRestore(args []string, stdout, stderr io.Writer) int {
 	if raw := strings.TrimSpace(*untilTimeStr); raw != "" {
 		ts, err := parseRFC3339Timestamp(raw)
 		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr restore: invalid --until-time %q: %v\n", raw, err)
-			return 2
+			return usageError(stderr, "cluster pitr restore", "invalid --until-time %q: %v", raw, err)
 		}
 		untilTime = ts.UnixNano()
 	}

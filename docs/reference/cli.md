@@ -22,7 +22,8 @@ Usage of cluster backup create:
 Running `vibedb`, `vibedb-shard` or `vibedb-gateway` with no arguments
 lists the subcommands. Flags accept one or two leading dashes. Most
 commands return `2` for bad arguments, including `-h`, and `1` for a
-runtime failure. The Kubernetes operator returns `2` on any error.
+runtime failure. A `vibedb` usage error prints what is wrong, then the
+command's usage, on stderr. The Kubernetes operator returns `2` on any error.
 `vibedb-verify verify`, `salvage` and `repack` take no flags and treat
 `-h` as a filename.
 

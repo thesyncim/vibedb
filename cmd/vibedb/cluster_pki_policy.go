@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -49,17 +50,18 @@ func runClusterRotateCert(args []string) int {
 	flags.StringVar(&descriptorPath, "node-descriptor", "", "optional public node-descriptor.vibejson to update with the leaf SPKI SHA-256 digest")
 	flags.BoolVar(&reuseKey, "reuse-key", false, "renew the leaf for the existing P-256 key: the SPKI (service-key) digest is unchanged, so a running process can adopt the renewed leaf on SIGHUP. "+
 		"Without this flag a new key is generated, which changes the service-key digest and requires publishing a fresh physical peer record; until then peers refuse the node")
-	if err := flags.Parse(args); err != nil {
+	if !parseCommandFlags(os.Stderr, flags, "cluster rotate-cert", args) {
 		return 2
 	}
-	if flags.NArg() != 0 || caCertPath == "" || caKeyPath == "" || certPath == "" || keyPath == "" || validFor <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: vibedb cluster rotate-cert --ca-cert <pem> --ca-key <pem> --cert <pem> --key <pem> [--reuse-key] [--identity-oid <oid>] [--valid-for 8760h] [--node-descriptor <path>]")
-		return 2
+	if caCertPath == "" || caKeyPath == "" || certPath == "" || keyPath == "" {
+		return usageError(os.Stderr, "cluster rotate-cert", "--ca-cert, --ca-key, --cert and --key are required")
+	}
+	if validFor <= 0 {
+		return usageError(os.Stderr, "cluster rotate-cert", "--valid-for must be positive")
 	}
 	oid, err := parseScaleOID(identityOID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster rotate-cert: --identity-oid: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster rotate-cert", "--identity-oid: %v", err)
 	}
 	spkiDigest, identity, err := rotateLeafCertificate(caCertPath, caKeyPath, certPath, keyPath, oid, validFor, reuseKey)
 	if err != nil {
@@ -301,8 +303,7 @@ func writeAtomicSynced(path string, data []byte, perm os.FileMode) error {
 
 func runClusterPolicy(args []string) int {
 	if len(args) == 0 {
-		printClusterPolicyUsage()
-		return 2
+		return usageError(os.Stderr, "cluster policy", "missing policy action")
 	}
 	switch args[0] {
 	case "show":
@@ -312,25 +313,26 @@ func runClusterPolicy(args []string) int {
 	case "revoke":
 		return runClusterPolicyRevoke(args[1:])
 	default:
-		printClusterPolicyUsage()
-		return 2
+		return usageError(os.Stderr, "cluster policy", "unknown policy action %q", args[0])
 	}
 }
 
-func printClusterPolicyUsage() {
-	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  vibedb cluster policy show --policy <path>")
-	fmt.Fprintln(os.Stderr, "  vibedb cluster policy grant --policy <path> --node-id <hex> --capabilities <csv>")
-	fmt.Fprintln(os.Stderr, "  vibedb cluster policy revoke --policy <path> --node-id <hex> (--capabilities <csv> | --all)")
+func clusterPolicyUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage:")
+	fmt.Fprintln(w, "  vibedb cluster policy show --policy <path>")
+	fmt.Fprintln(w, "  vibedb cluster policy grant --policy <path> --node-id <hex> --capabilities <csv>")
+	fmt.Fprintln(w, "  vibedb cluster policy revoke --policy <path> --node-id <hex> (--capabilities <csv> | --all)")
 }
 
 func runClusterPolicyShow(args []string) int {
 	flags := flag.NewFlagSet("cluster policy show", flag.ContinueOnError)
 	var policyPath string
 	flags.StringVar(&policyPath, "policy", "", "path to authorization-policy.vibejson")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || policyPath == "" {
-		printClusterPolicyUsage()
+	if !parseCommandFlags(os.Stderr, flags, "cluster policy show", args) {
 		return 2
+	}
+	if policyPath == "" {
+		return usageError(os.Stderr, "cluster policy show", "--policy is required")
 	}
 	raw, err := os.ReadFile(policyPath)
 	if err != nil {
@@ -365,14 +367,15 @@ func runClusterPolicyGrant(args []string) int {
 	flags.StringVar(&policyPath, "policy", "", "path to authorization-policy.vibejson")
 	flags.StringVar(&nodeIDHex, "node-id", "", "64-hex node_id principal")
 	flags.Var(&capsList, "capabilities", "comma-separated capability names to grant")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || policyPath == "" || nodeIDHex == "" || len(capsList) == 0 {
-		printClusterPolicyUsage()
+	if !parseCommandFlags(os.Stderr, flags, "cluster policy grant", args) {
 		return 2
+	}
+	if policyPath == "" || nodeIDHex == "" || len(capsList) == 0 {
+		return usageError(os.Stderr, "cluster policy grant", "--policy, --node-id and --capabilities are required")
 	}
 	node, err := parseScaleNodeID(nodeIDHex)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster policy grant: --node-id: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster policy grant", "--node-id: %v", err)
 	}
 	gen, err := mutatePolicyPrincipal(policyPath, node, capsList, nil, false)
 	if err != nil {
@@ -395,14 +398,15 @@ func runClusterPolicyRevoke(args []string) int {
 	flags.StringVar(&nodeIDHex, "node-id", "", "64-hex node_id principal")
 	flags.Var(&capsList, "capabilities", "comma-separated capability names to revoke")
 	flags.BoolVar(&revokeAll, "all", false, "remove the principal entirely from the policy")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || policyPath == "" || nodeIDHex == "" || (!revokeAll && len(capsList) == 0) {
-		printClusterPolicyUsage()
+	if !parseCommandFlags(os.Stderr, flags, "cluster policy revoke", args) {
 		return 2
+	}
+	if policyPath == "" || nodeIDHex == "" || !revokeAll && len(capsList) == 0 {
+		return usageError(os.Stderr, "cluster policy revoke", "--policy, --node-id and one of --capabilities or --all are required")
 	}
 	node, err := parseScaleNodeID(nodeIDHex)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster policy revoke: --node-id: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster policy revoke", "--node-id: %v", err)
 	}
 	gen, err := mutatePolicyPrincipal(policyPath, node, nil, capsList, revokeAll)
 	if err != nil {

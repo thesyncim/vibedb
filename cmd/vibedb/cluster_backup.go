@@ -72,9 +72,11 @@ func runClusterBackupWithWriters(
 	exchange clusterBackupExchangeFunc,
 ) int {
 	opts, err := parseClusterBackupFlags(args, stderr)
-	if err != nil {
-		clusterBackupUsage(stderr)
+	if errors.Is(err, errUsageReported) {
 		return 2
+	}
+	if err != nil {
+		return usageError(stderr, "cluster backup", "%v", err)
 	}
 	if opts.action == "create" && opts.backupID == "" {
 		generated, genErr := newClusterBackupID()
@@ -86,8 +88,7 @@ func runClusterBackupWithWriters(
 	}
 	requestLine, err := encodeClusterBackupRequest(opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "cluster backup: %v\n", err)
-		return 2
+		return usageError(stderr, "cluster backup", "%v", err)
 	}
 	timeout := opts.timeout
 	if timeout <= 0 {
@@ -132,7 +133,6 @@ func parseClusterBackupFlags(args []string, stderr io.Writer) (clusterBackupOpti
 		}
 	}
 	fs := flag.NewFlagSet("cluster backup "+action, flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	opts := clusterBackupOptions{action: action}
 	fs.StringVar(&opts.profile, "profile", "", "canonical authenticated operator client profile")
 	fs.StringVar(&opts.backupID, "backup-id", "", "64 lowercase hex digit backup operation ID")
@@ -142,11 +142,14 @@ func parseClusterBackupFlags(args []string, stderr io.Writer) (clusterBackupOpti
 	fs.Uint64Var(&opts.snapshotLogical, "snapshot-logical", 0, "optional HLC logical tick of the consistent cut; requires --snapshot-timestamp")
 	fs.BoolVar(&opts.asJSON, "json", false, "emit the canonical machine-readable response")
 	fs.DurationVar(&opts.timeout, "timeout", clusterBackupDefaultTimeout, "request timeout")
-	if err := fs.Parse(flagArgs); err != nil || fs.NArg() != 0 {
-		return clusterBackupOptions{}, errors.New("invalid flags")
+	if !parseCommandFlags(stderr, fs, "cluster backup "+action, flagArgs) {
+		return clusterBackupOptions{}, errUsageReported
 	}
-	if opts.profile == "" || opts.timeout < 0 {
-		return clusterBackupOptions{}, errors.New("missing profile or invalid timeout")
+	if opts.profile == "" {
+		return clusterBackupOptions{}, errors.New("--profile is required")
+	}
+	if opts.timeout < 0 {
+		return clusterBackupOptions{}, errors.New("--timeout must not be negative")
 	}
 	switch action {
 	case "create":

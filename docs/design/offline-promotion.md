@@ -65,7 +65,8 @@ damage, but it is the promoted source refusing to open.
 
 A failure prints `cluster promote` and the reason on standard error and
 exits with status 1. A wrong combination of flags, such as a missing
-`--root`, exits with status 2 and prints nothing.
+`--root`, prints `cluster promote: --root is required` and the usage on
+standard error and exits with status 2.
 
 | Message | Cause |
 | --- | --- |
