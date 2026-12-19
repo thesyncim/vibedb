@@ -2984,7 +2984,6 @@ func TestEveryExecutionBudgetMapsToProgramLimitExceeded(t *testing.T) {
 		&query.AggregateBudgetError{Requested: 2, Limit: 1},
 		&query.JoinPairBudgetError{Pairs: 2, Bytes: 2, Limit: 1},
 		&query.WorkBudgetError{Resource: "sort", Bytes: 2, Limit: 1},
-		&query.SpillBudgetError{Bytes: 2, Limit: 1},
 	} {
 		if got := asPGError(err); got.code != sqlstateProgramLimitExceeded {
 			t.Errorf("%T mapped to SQLSTATE %s, want %s",

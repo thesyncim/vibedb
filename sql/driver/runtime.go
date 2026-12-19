@@ -211,6 +211,21 @@ func (s *Session) SetResultLimits(rows int, bytes int64) error {
 	return nil
 }
 
+// SetTempFileLimit bounds the live temporary files one statement's sorts and
+// groupings may hold, in bytes; -1 is unlimited and zero selects the query
+// package default. It is PostgreSQL's temp_file_limit, and like a SET it
+// applies from the next statement.
+func (s *Session) SetTempFileLimit(bytes int64) error {
+	if err := s.live(); err != nil {
+		return err
+	}
+	if bytes < -1 {
+		return errors.New("vibedb: temp file limit must be -1, zero, or positive")
+	}
+	s.conn.exec.Options.SpillBytes = bytes
+	return nil
+}
+
 // SetIntermediateLimit configures the statement-wide byte allowance shared by
 // relation-valued subplans, including derived tables, predicate subqueries,
 // and CTE materializations. It also bounds the workspace for a session graph

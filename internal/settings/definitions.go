@@ -9,6 +9,7 @@ const (
 	catResourceMem     = "Resource Usage / Memory"
 	catResourceTxn     = "Resource Usage / Transactions"
 	catResourceRate    = "Resource Usage / Rates"
+	catResourceDisk    = "Resource Usage / Disk"
 	catWAL             = "Write-Ahead Log / Settings"
 	catPreset          = "Preset Options"
 	catLock            = "Lock Management"
@@ -161,4 +162,5 @@ const (
 	MaxTransactionWriteKeys  = "vibedb.max_transaction_write_keys"
 	MaxStatementsPerSecond   = "vibedb.max_statements_per_second"
 	MaxBytesPerSecond        = "vibedb.max_bytes_per_second"
+	TempFileLimit            = "temp_file_limit"
 )

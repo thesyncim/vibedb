@@ -43,7 +43,7 @@ session refuses `ALTER ... SET` with `0A000`. An embedded catalog has
 no database name, so `ALTER DATABASE ... SET` returns `42704` there.
 
 The timeouts and `work_mem` are user settings, as in PostgreSQL. The
-`vibedb.max_transaction_write_*` and rate limits are superuser settings: a
+`vibedb.max_transaction_write_*`, rate and `temp_file_limit` limits are superuser settings: a
 non-superuser cannot raise or clear its own limit with `SET` or
 `ALTER ROLE`; both return `42501`.
 `SHOW name`, `current_setting('name')`, `pg_settings` (with `source`
@@ -64,6 +64,7 @@ OIDs.
 | `vibedb.max_transaction_write_bytes` | Staged key and value bytes of one transaction | `0` (unlimited) | `53400` | cluster `pgwire` |
 | `vibedb.max_statements_per_second` | Statements all sessions of the role start on one gateway | `0` (unlimited) | `53400` | `pgwire` |
 | `vibedb.max_bytes_per_second` | Protocol bytes, sent and received, of all sessions of the role on one gateway | `0` (unlimited) | `53400` | `pgwire` |
+| `temp_file_limit` | Live temporary run files of one statement's sorts and groupings (`ORDER BY`, `GROUP BY`) | `-1` (unlimited) | `53400` | `pgwire` |
 | `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
 | `work_mem` | Logical storage for intermediate results of one statement | `64MB`, capped by the server's intermediate bound | `54000` | `pgwire` |
 
@@ -86,6 +87,12 @@ role over its byte rate for the statements that follow. The rates are
 superuser settings, normally set with `ALTER ROLE ... SET`. A session
 that sets one is throttled like any other: wait for the bucket to
 refill before you `RESET` it.
+
+`temp_file_limit` counts the sorted runs that `ORDER BY` and `GROUP BY`
+spill, including the old and new runs that coexist during a merge. It
+does not yet count the other spill files listed under
+[Work that can spill](#work-that-can-spill) or a cluster transaction's
+workspace scratch.
 
 An unset limit costs nothing at run time. Catalog values are resolved
 once per session, never per statement. Each write limit is one
@@ -272,7 +279,7 @@ can produce many runs even if the final result contains few rows.
 | [Distributed hash join](sql.md#hash-two-table-equi-joins) | 32 MiB build side before partitioning both inputs into 32 hash partitions in one unlinked scratch file; an oversized partition splits again, up to 4 levels | spill threshold |
 | Local multiway right/full join matches | 32 KiB of masks per stage before spilling additional masks | spill threshold |
 | Paged local and distributed grouped aggregates | Smaller of 1 MiB, one quarter of query memory and any positive intermediate budget. Exact numeric pressure can trigger an earlier spill. | estimated batch threshold |
-| Paged group runs | 1 GiB default live spill quota including concurrent merge inputs and outputs. Up to 32 runs per file, one file per active merge level per sort order. | default / retention limit |
+| Paged group runs | Bounded by [`temp_file_limit`](#limits-you-can-set) over `pgwire` (unlimited by default); 1 GiB default live spill quota for direct library calls including concurrent merge inputs and outputs. Up to 32 runs per file, one file per active merge level per sort order. | default / retention limit |
 
 ### Cursor reuse and previews
 

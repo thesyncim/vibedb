@@ -650,6 +650,7 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		ResultRows:        s.rows,
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
+		SpillBytes:        s.tempFileLimit,
 		Extensions:        s.queryExtensions(),
 	}}
 	retArgs := sliceMergeArgs(args, p.plan.merge.ReturningParamBase, p.plan.merge.ReturningParamCount)
@@ -778,6 +779,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 		ResultRows:        s.rows,
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
+		SpillBytes:        s.tempFileLimit,
 		Extensions:        s.queryExtensions(),
 	}
 

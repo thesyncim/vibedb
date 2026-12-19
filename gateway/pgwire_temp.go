@@ -733,6 +733,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		ResultRows:        s.rows,
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
+		SpillBytes:        s.tempFileLimit,
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
 	}}
@@ -819,6 +820,7 @@ func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
+			SpillBytes:        s.tempFileLimit,
 			Sequences:         s.sequenceSession(),
 			Extensions:        s.queryExtensions(),
 		}
