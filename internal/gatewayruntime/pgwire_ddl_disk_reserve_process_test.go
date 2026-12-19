@@ -113,6 +113,11 @@ func TestPostgreSQLDevDiskHardReserveRefusesConsumingDDL(t *testing.T) {
 	if result.code != "" || len(result.rows) != 1 || result.rows[0][0] != "0" {
 		t.Fatalf("truncated table: %+v", result)
 	}
+	// A table whose index was dropped, or whose shard was truncated, leaves
+	// the catalog's lineage above every live descriptor; dropping it must
+	// still certify.
+	exec(connection, "DROP TABLE kept", "DROP TABLE")
+	exec(connection, "DROP TABLE truncated", "DROP TABLE")
 }
 
 // diskReserveQuery retries only the leader-discovery errors a fresh restart
