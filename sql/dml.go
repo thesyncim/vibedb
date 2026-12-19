@@ -111,6 +111,9 @@ const (
 	KindFetch
 	// KindCloseCursor releases an exported cursor.
 	KindCloseCursor
+	// KindAlterSetting is ALTER SYSTEM / DATABASE / ROLE ... SET | RESET,
+	// carried in [Statement.AlterSetting].
+	KindAlterSetting
 )
 
 // String answers the statement's leading keyword.
@@ -120,6 +123,8 @@ func (k Kind) String() string {
 		return "FETCH"
 	case KindCloseCursor:
 		return "CLOSE CURSOR"
+	case KindAlterSetting:
+		return "ALTER SETTING"
 	case KindInsert:
 		return "INSERT"
 	case KindUpdate:
@@ -269,6 +274,7 @@ type Statement struct {
 	CreateTrigger           *CreateTriggerStmt
 	DropTrigger             *DropTriggerStmt
 	SetConfig               *SetConfigStmt
+	AlterSetting            *AlterSettingStmt
 	Comment                 *CommentStmt
 	AlterOwner              *AlterOwnerStmt
 	CreatePropertyGraph     *CreatePropertyGraphStmt
@@ -351,7 +357,7 @@ func (s *Statement) Params() int {
 		KindCreateRole, KindAlterRole, KindDropRole, KindGrant, KindRevoke,
 		KindSetRole, KindResetRole,
 		KindCreateExtension, KindDropExtension,
-		KindCreateFunction, KindDropFunction, KindSetConfig,
+		KindCreateFunction, KindDropFunction, KindSetConfig, KindAlterSetting,
 		KindComment, KindAlterOwner, KindDo, KindCreateTrigger, KindDropTrigger,
 		KindCreatePropertyGraph, KindDropPropertyGraph:
 		// A DDL statement has no placeholders. A schema is not data: a type, a

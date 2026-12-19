@@ -19,6 +19,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -85,6 +86,8 @@ type catalogFile struct {
 	ReplicatedShardStore *ReplicatedShardStoreIdentity `json:"replicated_shard_store,omitempty"`
 	ReplicatedChildApply *replicatedApplyMeta          `json:"replicated_child_apply,omitempty"`
 	ReplicatedApply      *replicatedApplyMeta          `json:"replicated_apply,omitempty"`
+	// Settings holds ALTER SYSTEM and ALTER ROLE ... SET defaults.
+	Settings settings.Catalog `json:"settings,omitzero"`
 }
 
 // sequenceMeta is the durable catalog definition of one SQL sequence.
@@ -2298,6 +2301,9 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 				}
 			}
 		}
+	}
+	if !add(settingsCatalogSizeBound(catalog.Settings)) {
+		return size, catalogSizeError(size)
 	}
 	for name, meta := range catalog.Sequences {
 		if !add(encodedJSONStringBytes(name) + 512) {

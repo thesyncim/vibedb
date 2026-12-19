@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -127,6 +128,9 @@ type RBACCatalogSnapshot struct {
 	Roles             []RBACRole             `json:"roles,omitempty"`
 	Grants            []RBACGrant            `json:"grants,omitempty"`
 	DefaultPrivileges []RBACDefaultPrivilege `json:"default_privileges,omitempty"`
+	// Settings holds the ALTER SYSTEM, ALTER DATABASE and ALTER ROLE ... SET
+	// defaults, so they replicate and persist with the roles they name.
+	Settings settings.Catalog `json:"settings,omitzero"`
 }
 
 // Clone returns a deep copy of s.
@@ -146,6 +150,7 @@ func (s RBACCatalogSnapshot) Clone() RBACCatalogSnapshot {
 	if len(s.DefaultPrivileges) != 0 {
 		out.DefaultPrivileges = slices.Clone(s.DefaultPrivileges)
 	}
+	out.Settings = s.Settings.Clone()
 	return out
 }
 
@@ -155,6 +160,7 @@ func (s *RBACCatalogSnapshot) Normalize() {
 	if s == nil {
 		return
 	}
+	s.Settings.Normalize()
 	for i := range s.Roles {
 		if len(s.Roles[i].MemberOf) > 1 {
 			slices.Sort(s.Roles[i].MemberOf)
@@ -289,6 +295,16 @@ func (s RBACCatalogSnapshot) Validate() error {
 		}
 		if dp.Privileges == 0 || dp.Privileges&^uint8(sqlast.PrivAllAny) != 0 {
 			return fmt.Errorf("vibedb: invalid default privilege bitmask %d", dp.Privileges)
+		}
+	}
+	if err := s.Settings.Validate(); err != nil {
+		return fmt.Errorf("vibedb: invalid SQL setting defaults: %w", err)
+	}
+	for _, row := range s.Settings.DBRole {
+		if row.Role != "" {
+			if _, ok := roleMap[row.Role]; !ok {
+				return fmt.Errorf("vibedb: setting defaults reference unknown role %q", row.Role)
+			}
 		}
 	}
 	return nil
@@ -1378,6 +1394,7 @@ func ApplyDropRole(cur RBACCatalogSnapshot, s *sqlast.DropRoleStmt, activeRole s
 		}
 	}
 	next.Roles = slices.Delete(next.Roles, idx, idx+1)
+	next.Settings.DropRole(s.Name)
 	for i := range next.Roles {
 		if mi := slices.Index(next.Roles[i].MemberOf, s.Name); mi >= 0 {
 			next.Roles[i].MemberOf = slices.Delete(next.Roles[i].MemberOf, mi, mi+1)
