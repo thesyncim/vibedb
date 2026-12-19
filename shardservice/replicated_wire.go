@@ -355,6 +355,11 @@ const (
 	// topology step. Nothing entered Raft and the answering leader still
 	// leads: the proposer keeps its leader hint and waits for the drain.
 	ReplicatedRefusalRouteGateDraining
+	// ReplicatedRefusalTransactionLive is the pre-admission refusal of a
+	// push-abort whose interactive coordinator lease is still live at the
+	// leader's clock. Nothing entered Raft and the answering leader still
+	// leads: the pusher retries after the coordinator's expiry.
+	ReplicatedRefusalTransactionLive
 )
 
 // ResourcePressure reports whether code is a state-free resource refusal:
@@ -2112,7 +2117,8 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 		if response.Refusal == ReplicatedRefusalExecutionPinRefused ||
 			response.Refusal == ReplicatedRefusalRowLocked ||
 			response.Refusal == ReplicatedRefusalDeadlock ||
-			response.Refusal == ReplicatedRefusalRouteGateDraining {
+			response.Refusal == ReplicatedRefusalRouteGateDraining ||
+			response.Refusal == ReplicatedRefusalTransactionLive {
 			return response.HasState && response.RequestDigest == ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{})
 		}

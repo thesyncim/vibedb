@@ -47,6 +47,10 @@ var (
 	// refused before proposal because its route gate is draining for a schema
 	// or topology step. Nothing was admitted; the drain ends on its own.
 	ErrReplicatedRouteGateDraining = errors.New("gateway: replica group is draining writes for a schema or topology step")
+	// ErrReplicatedTransactionLive reports a push-abort the anchor group's
+	// leader refused because the interactive coordinator's lease is still
+	// live. Nothing was proposed; push again after the lease expires.
+	ErrReplicatedTransactionLive  = errors.New("gateway: interactive transaction lease is still live")
 	ErrReplicatedUnauthorized     = sqlStateError{code: "42501", msg: "gateway: replicated authorization denied"}
 	errReplicatedLeaderUnobserved = errors.New("gateway: no authenticated replica reported itself as leader")
 	errReplicatedNotAdmitted      = errors.New("gateway: replicated command was not admitted by this invocation")
@@ -1350,6 +1354,9 @@ func (e *ReplicatedRefusalError) Unwrap() error {
 	if e.Code == shardservice.ReplicatedRefusalRouteGateDraining {
 		return replicatedRouteGateDrainingRefusal
 	}
+	if e.Code == shardservice.ReplicatedRefusalTransactionLive {
+		return ErrReplicatedTransactionLive
+	}
 	if e.Code == shardservice.ReplicatedRefusalMembershipUnauthorized {
 		return raftservice.ErrMembershipUnauthorized
 	}
@@ -2113,7 +2120,8 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 			if response.Refusal != shardservice.ReplicatedRefusalExecutionPinRefused &&
 				response.Refusal != shardservice.ReplicatedRefusalRowLocked &&
 				response.Refusal != shardservice.ReplicatedRefusalDeadlock &&
-				response.Refusal != shardservice.ReplicatedRefusalRouteGateDraining {
+				response.Refusal != shardservice.ReplicatedRefusalRouteGateDraining &&
+				response.Refusal != shardservice.ReplicatedRefusalTransactionLive {
 				executor.leaderHints.invalidate(route, endpoint, state)
 			}
 			if lastUnknown != nil {
@@ -2610,7 +2618,8 @@ func validReplicatedWritePreAdmissionRefusal(
 		shardservice.ReplicatedRefusalExecutionPinRefused,
 		shardservice.ReplicatedRefusalRowLocked,
 		shardservice.ReplicatedRefusalDeadlock,
-		shardservice.ReplicatedRefusalRouteGateDraining:
+		shardservice.ReplicatedRefusalRouteGateDraining,
+		shardservice.ReplicatedRefusalTransactionLive:
 		return true
 	default:
 		return false

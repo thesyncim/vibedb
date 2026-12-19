@@ -1713,6 +1713,14 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalRouteGateDraining,
 			HasState: true, State: wireState,
 		}
+	case result.Outcome.Code == raftserve.OutcomeTransactionLive ||
+		errors.Is(err, replicatedstate.ErrTransactionLive):
+		// The push-abort met a live interactive coordinator lease at
+		// admission: nothing entered Raft and the leader still leads.
+		return &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalTransactionLive,
+			HasState: true, State: wireState,
+		}
 	case result.Outcome.Code == raftserve.OutcomeProposalRefused ||
 		errors.Is(err, raftserve.ErrProposalRefused):
 		return &ReplicatedResponse{

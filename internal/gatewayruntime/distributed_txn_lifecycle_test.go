@@ -56,63 +56,31 @@ func newTestLifecycleRuntime(t *testing.T, journalPath string, clientID replicat
 	}
 }
 
-func TestGatewayRuntimeDistributedTxnDurableJournalAndGCLifecycle(t *testing.T) {
+func TestGatewayRuntimeDistributedTxnReplicatedDecisionsAndGCLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	journalBase := filepath.Join(dir, "gateway.session")
-	decisionPath := journalBase + ".txn-decisions"
 	clientID := replication.ID128{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-
-	// Pre-populate a durable decision journal with a pending transaction with
-	// empty participant list (exercises full startup Recover -> ABORTED -> resolved).
-	preJournal, err := distributedtxn.OpenJournal(decisionPath)
-	if err != nil {
-		t.Fatalf("pre-OpenJournal: %v", err)
-	}
-	if err := preJournal.PutDecision(context.Background(), distributedtxn.DecisionRecord{
-		TxnID:    42,
-		Status:   distributedtxn.TxnDecisionPending,
-		CommitTS: hlc.Timestamp{WallTime: 1000, Logical: 1},
-	}); err != nil {
-		t.Fatalf("pre-PutDecision: %v", err)
-	}
-	if err := preJournal.Close(); err != nil {
-		t.Fatalf("pre-Close: %v", err)
-	}
 
 	rt := newTestLifecycleRuntime(t, journalBase, clientID)
 	coord, err := rt.openDistributedTxnCoordinator()
 	if err != nil {
 		t.Fatalf("openDistributedTxnCoordinator: %v", err)
 	}
-	if rt.distDecisionJournal == nil {
-		t.Fatal("expected durable distDecisionJournal to be opened when CatalogSessionJournal is set")
+	if rt.distDecisions == nil {
+		t.Fatal("expected the replicated decision store")
 	}
 	if rt.distMVCCGCDone == nil {
 		t.Fatal("expected periodic MVCC GC goroutine to be started")
 	}
-	if _, err := os.Stat(decisionPath); err != nil {
-		t.Fatalf("expected decision journal file at %s: %v", decisionPath, err)
+	// Decisions live in replicated records: no gateway-local journal.
+	if _, err := os.Stat(journalBase + ".txn-decisions"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("gateway-local decision journal stat err=%v, want not exist", err)
 	}
 
-	// Startup Recover must have transitioned txn 42 from PENDING -> ABORTED and marked it resolved.
-	rec, found, err := rt.distDecisionJournal.GetDecision(context.Background(), 42)
-	if err != nil || !found || rec.Status != distributedtxn.TxnDecisionAborted {
-		t.Fatalf("recovered txn 42 = (%+v, %v, %v), want ABORTED", rec, found, err)
-	}
-	unresolved, err := rt.distDecisionJournal.ListUnresolvedDecisions(context.Background())
-	if err != nil || len(unresolved) != 0 {
-		t.Fatalf("unresolved after startup Recover = (%d, %v), want 0", len(unresolved), err)
-	}
-
-	// Post-startup Begin must seed TxnID > 42.
 	tx, err := coord.Begin(context.Background())
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if tx.ID() <= 42 {
-		t.Fatalf("post-recovery TxnID = %d, want > 42", tx.ID())
-	}
-
 	// Let the periodic MVCC GC ticker fire several times while tx is active and after rollback.
 	time.Sleep(35 * time.Millisecond)
 	if coord.ActiveTxnCount() != 1 {
@@ -123,41 +91,24 @@ func TestGatewayRuntimeDistributedTxnDurableJournalAndGCLifecycle(t *testing.T) 
 	}
 	time.Sleep(35 * time.Millisecond)
 
-	// Deterministic instance salt must match CatalogClientID across restarts.
-	if got := rt.distributedTxnInstanceSalt(); got != [16]byte(clientID) {
-		t.Fatalf("distributedTxnInstanceSalt = %x, want %x", got, clientID)
-	}
-
-	// Clean shutdown: cancel context, join GC goroutine, close decision journal.
 	rt.cancel()
 	rt.waitOptionalServices()
 	if err := rt.closeResources(); err != nil {
 		t.Fatalf("closeResources: %v", err)
 	}
-
-	// Verify the journal is closed after closeResources.
-	if _, _, err := rt.distDecisionJournal.GetDecision(context.Background(), 42); err == nil {
-		t.Fatal("expected GetDecision on closed distDecisionJournal to return error")
-	}
 }
 
-func TestGatewayRuntimeDistributedTxnEphemeralMemoryFallback(t *testing.T) {
+func TestGatewayRuntimeDistributedTxnEphemeralLifecycle(t *testing.T) {
 	rt := newTestLifecycleRuntime(t, "", replication.ID128{})
 	coord, err := rt.openDistributedTxnCoordinator()
 	if err != nil {
 		t.Fatalf("openDistributedTxnCoordinator ephemeral: %v", err)
 	}
-	if coord == nil {
-		t.Fatal("expected non-nil coordinator")
-	}
-	if rt.distDecisionJournal != nil {
-		t.Fatal("expected nil distDecisionJournal for ephemeral runtime without CatalogSessionJournal")
+	if coord == nil || rt.distDecisions == nil {
+		t.Fatal("expected non-nil coordinator and decision store")
 	}
 	if rt.distMVCCGCDone == nil {
 		t.Fatal("expected MVCC GC loop to run even in ephemeral mode")
-	}
-	if got := rt.distributedTxnInstanceSalt(); got != ([16]byte{}) {
-		t.Fatalf("ephemeral distributedTxnInstanceSalt = %x, want zero", got)
 	}
 
 	time.Sleep(25 * time.Millisecond)
@@ -168,28 +119,22 @@ func TestGatewayRuntimeDistributedTxnEphemeralMemoryFallback(t *testing.T) {
 	}
 }
 
-func TestGatewayRuntimeDistributedTxnOpenClosesJournalOnRecoverError(t *testing.T) {
-	dir := t.TempDir()
-	journalBase := filepath.Join(dir, "gateway.session")
-	rt := newTestLifecycleRuntime(t, journalBase, replication.ID128{9})
-	// Cancel context before open so Recover(runtime.ctx) fails immediately.
+// A startup recovery pass that cannot reach any group does not fail the
+// open: every shard RPC fails here. Blocked intents redrive it inline.
+func TestGatewayRuntimeDistributedTxnOpenNeverWaitsOnRecovery(t *testing.T) {
+	rt := newTestLifecycleRuntime(t, filepath.Join(t.TempDir(), "gateway.session"), replication.ID128{9})
+	started := time.Now()
+	if _, err := rt.openDistributedTxnCoordinator(); err != nil {
+		t.Fatalf("openDistributedTxnCoordinator: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("open took %v", elapsed)
+	}
+	time.Sleep(20 * time.Millisecond)
 	rt.cancel()
-	if _, err := rt.openDistributedTxnCoordinator(); err == nil {
-		t.Fatal("expected openDistributedTxnCoordinator to fail on canceled context")
-	}
-	if rt.distDecisionJournal != nil {
-		t.Fatal("expected distDecisionJournal to remain nil and closed after Recover failure")
-	}
-	if rt.distMVCCGCDone != nil {
-		t.Fatal("expected distMVCCGCDone to remain nil after Recover failure")
-	}
-	// Reopening the same journal path must succeed cleanly.
-	j, err := distributedtxn.OpenJournal(journalBase + ".txn-decisions")
-	if err != nil {
-		t.Fatalf("reopen decision journal after failed open: %v", err)
-	}
-	if err := j.Close(); err != nil {
-		t.Fatalf("close reopened decision journal: %v", err)
+	rt.waitOptionalServices()
+	if err := rt.closeResources(); err != nil {
+		t.Fatalf("closeResources: %v", err)
 	}
 }
 

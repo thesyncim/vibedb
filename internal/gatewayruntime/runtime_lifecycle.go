@@ -2,7 +2,6 @@ package gatewayruntime
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -239,44 +237,15 @@ func (runtime *Runtime) runServe() {
 	runtime.setServeError(nonCanceledError(err, context.Cause(runtime.ctx)))
 }
 
-func (runtime *Runtime) distributedTxnInstanceSalt() [16]byte {
-	if runtime.config.CatalogClientID != (replication.ID128{}) {
-		return [16]byte(runtime.config.CatalogClientID)
-	}
-	if runtime.config.CatalogSessionJournal != "" {
-		sum := sha256.Sum256([]byte("vibedb.gatewayruntime.disttxn.salt:" + runtime.config.CatalogSessionJournal))
-		var salt [16]byte
-		copy(salt[:], sum[:16])
-		return salt
-	}
-	return [16]byte{}
-}
-
 func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.InteractiveCoordinator, error) {
-	var (
-		decisions     distributedtxn.DecisionStore
-		openedJournal *distributedtxn.Journal
-	)
-	if runtime.config.CatalogSessionJournal != "" {
-		journal, err := distributedtxn.OpenJournal(runtime.config.CatalogSessionJournal + ".txn-decisions")
-		if err != nil {
-			return nil, fmt.Errorf("gatewayruntime: open distributed transaction decision journal: %w", err)
-		}
-		openedJournal = journal
-		decisions = journal
-	} else {
-		decisions = distributedtxn.NewMemoryDecisionStore()
-	}
-	closeOnErr := func() {
-		if openedJournal != nil {
-			_ = openedJournal.Close()
-		}
-	}
-
 	var refresh gateway.RefreshFunc
 	if runtime.authority != nil {
 		refresh = runtime.authority.Refresh
 	}
+	// Each incarnation draws a fresh random salt (the zero InstanceSalt), so
+	// its transaction IDs never collide with an earlier incarnation's
+	// records or released targets. Recovery never re-derives an ID: it reads
+	// it from the replicated record.
 	// Large transactions spill to unlinked scratch files beside the
 	// gateway's durable state, not to a possibly small temporary volume.
 	scratchDir := ""
@@ -284,15 +253,22 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 		scratchDir = filepath.Dir(runtime.config.CatalogSessionJournal)
 	}
 	participantStore, err := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
-		ScratchDir:   scratchDir,
-		Catalog:      runtime.holder,
-		Executor:     runtime.replicated,
-		Refresh:      refresh,
-		Authority:    runtime.config.InternalAuthority,
-		InstanceSalt: runtime.distributedTxnInstanceSalt(),
+		ScratchDir: scratchDir,
+		Catalog:    runtime.holder,
+		Executor:   runtime.replicated,
+		Refresh:    refresh,
+		Authority:  runtime.config.InternalAuthority,
+		// Intent conflicts run inline recovery at most this often.
+		RecoveryInterval: runtime.config.DistributedTxnRecoveryInterval,
 	})
 	if err != nil {
-		closeOnErr()
+		return nil, err
+	}
+	decisions, err := gateway.NewReplicatedDecisionStore(gateway.ReplicatedDecisionStoreOptions{
+		Participants: participantStore,
+		Lease:        runtime.config.DistributedTxnLease,
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -305,23 +281,24 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 		IdleTimeout:  idleTimeout,
 		ReapInterval: runtime.config.DistributedTxnReapInterval,
 		ScratchDir:   scratchDir,
+		// Liveness is the replicated lease and its push, not a local TTL.
+		PendingTxnTTL: -1,
 	})
 	if err != nil {
-		closeOnErr()
 		return nil, err
 	}
 
-	// Resolve any in-doubt, committed, or aborted 2PC transactions persisted by a
-	// previous gateway incarnation before admitting new client sessions.
-	if err := distCoord.Recover(runtime.ctx); err != nil {
-		closeOnErr()
-		return nil, fmt.Errorf("gatewayruntime: distributed transaction recovery: %w", err)
-	}
-
-	runtime.distDecisionJournal = openedJournal
 	runtime.distParticipants = participantStore
+	runtime.distDecisions = decisions
 	runtime.distCoord = distCoord
 	distCoord.StartReaper(runtime.ctx)
+	// One paged pass settles the records lost gateways left decided, and
+	// pushes those whose leases expired. A group it cannot reach now is
+	// settled later inline, by the first read or write its intents block.
+	if report, err := participantStore.RecoverInteractiveRecords(runtime.ctx); err != nil && runtime.config.Logf != nil {
+		runtime.config.Logf("gatewayruntime: interactive transaction recovery (%d records, %d live): %v",
+			report.Records, report.Live, err)
+	}
 
 	gcInterval := runtime.config.DistributedTxnGCInterval
 	if gcInterval <= 0 {
@@ -341,9 +318,6 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 			case <-ticker.C:
 				if safeTS := distCoord.SafeGCTimestamp(gcRetention); !safeTS.IsEmpty() {
 					participantStore.GC(safeTS)
-				}
-				if openedJournal != nil && openedJournal.CompactionOpportunity().Recommended {
-					_ = openedJournal.Compact()
 				}
 			}
 		}
@@ -508,8 +482,8 @@ func (runtime *Runtime) closeResources() error {
 	if runtime.distCoord != nil {
 		err = errors.Join(err, runtime.distCoord.Close())
 	}
-	if runtime.distDecisionJournal != nil {
-		err = errors.Join(err, runtime.distDecisionJournal.Close())
+	if runtime.distDecisions != nil {
+		err = errors.Join(err, runtime.distDecisions.Close())
 	}
 	if runtime.liveObs != nil {
 		err = errors.Join(err, runtime.liveObs.Shutdown(nil))
