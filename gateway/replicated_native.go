@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -337,7 +338,7 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedExecutionPinReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedExecutionPinReadResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
@@ -370,14 +371,14 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
 				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
 				response.Refusal == shardservice.ReplicatedRefusalExecutionPinReadMalformed {
-				return ReplicatedExecutionPinReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedExecutionPinReadResult{}, replicatedResponseRefusal(response)
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
 					return ReplicatedExecutionPinReadResult{}, err
 				}
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
@@ -452,7 +453,7 @@ func (executor *ReplicatedExecutor) ScanExecutionPins(
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedExecutionPinScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedExecutionPinScanResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
@@ -488,14 +489,14 @@ func (executor *ReplicatedExecutor) ScanExecutionPins(
 				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
 				response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
 				response.Refusal == shardservice.ReplicatedRefusalExecutionPinReadMalformed {
-				return ReplicatedExecutionPinScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedExecutionPinScanResult{}, replicatedResponseRefusal(response)
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
 					return ReplicatedExecutionPinScanResult{}, err
 				}
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
@@ -583,7 +584,7 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedOpenRequestScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedOpenRequestScanResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
@@ -619,14 +620,14 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
 				response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
 				response.Refusal == shardservice.ReplicatedRefusalRequestLedgerReadMalformed {
-				return ReplicatedOpenRequestScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedOpenRequestScanResult{}, replicatedResponseRefusal(response)
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
 					return ReplicatedOpenRequestScanResult{}, err
 				}
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
@@ -744,7 +745,7 @@ func (executor *ReplicatedExecutor) ReadRequestLedger(
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedRequestLedgerReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedRequestLedgerReadResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
@@ -780,14 +781,14 @@ func (executor *ReplicatedExecutor) ReadRequestLedger(
 				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
 				response.Refusal == shardservice.ReplicatedRefusalReadBufferBound ||
 				response.Refusal == shardservice.ReplicatedRefusalRequestLedgerReadMalformed {
-				return ReplicatedRequestLedgerReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedRequestLedgerReadResult{}, replicatedResponseRefusal(response)
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
 					return ReplicatedRequestLedgerReadResult{}, err
 				}
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
@@ -902,12 +903,12 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			continue
 		}
 		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedBatchPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedBatchPointResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) ||
 			response.State.Fence.Group != route.Group ||
@@ -965,7 +966,7 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 				// a member/term incarnation race between discovery and read
 				// admission, so refresh the handshake within the bounded
 				// attempt budget instead of forcing a catalog refresh.
-				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				joined = errors.Join(joined, replicatedResponseRefusal(response))
 				preferred = response.State.LeaderID
 				if attempt+1 < executor.maxAttempts {
 					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
@@ -977,12 +978,12 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			if response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
 				response.Refusal == shardservice.ReplicatedRefusalReadBufferBound ||
 				response.Refusal == shardservice.ReplicatedRefusalReadIntentActive {
-				return ReplicatedBatchPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedBatchPointResult{}, replicatedResponseRefusal(response)
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
 				// A reachable leader with full read admission; see readPoint.
 				overloaded = true
-				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				joined = errors.Join(joined, replicatedResponseRefusal(response))
 				preferred = endpoint.Member
 				if attempt+1 < executor.maxAttempts {
 					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
@@ -991,7 +992,7 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 				}
 				continue
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
@@ -1105,12 +1106,12 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 			continue
 		}
 		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedPointResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) ||
 			response.State.Fence.Group != route.Group ||
@@ -1171,7 +1172,7 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 				// catalog refusal. With the same command fence this is only a
 				// member/term incarnation race between probe and read admission;
 				// refresh the handshake within the caller's bounded attempt budget.
-				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				joined = errors.Join(joined, replicatedResponseRefusal(response))
 				if read.Linearizable {
 					preferred = response.State.LeaderID
 				} else {
@@ -1187,7 +1188,7 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 			if response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
 				response.Refusal == shardservice.ReplicatedRefusalReadBufferBound ||
 				response.Refusal == shardservice.ReplicatedRefusalReadIntentActive {
-				return ReplicatedPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedPointResult{}, replicatedResponseRefusal(response)
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
 				// The member answered with its current fence: it is reachable
@@ -1195,7 +1196,7 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 				// member after a bounded backoff instead of rediscovering a
 				// leader that was never lost.
 				overloaded = true
-				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				joined = errors.Join(joined, replicatedResponseRefusal(response))
 				preferred = endpoint.Member
 				if attempt+1 < executor.maxAttempts {
 					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
@@ -1204,7 +1205,7 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 				}
 				continue
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
@@ -1299,6 +1300,27 @@ func isReplicatedReadOverload(err error) bool {
 type ReplicatedRefusalError struct {
 	Code    shardservice.ReplicatedRefusalCode
 	Outcome raftserve.Outcome
+	// IntentOwner names the transaction whose intent refused a read
+	// (ReplicatedRefusalReadIntentActive); zero when the shard named none.
+	IntentOwner distributedtxn.ID
+}
+
+// replicatedResponseRefusal preserves one refusal response, with the intent
+// owner an intent-active refusal names.
+func replicatedResponseRefusal(response *shardservice.ReplicatedResponse) *ReplicatedRefusalError {
+	return &ReplicatedRefusalError{Code: response.Refusal, IntentOwner: response.IntentOwner}
+}
+
+// replicatedIntentOwner returns the transaction whose intent refused the
+// read err reports, when the shard named one.
+func replicatedIntentOwner(err error) (distributedtxn.ID, bool) {
+	var refusal *ReplicatedRefusalError
+	if err == nil || !errors.As(err, &refusal) ||
+		refusal.Code != shardservice.ReplicatedRefusalReadIntentActive ||
+		refusal.IntentOwner == (distributedtxn.ID{}) {
+		return distributedtxn.ID{}, false
+	}
+	return refusal.IntentOwner, true
 }
 
 func (e *ReplicatedRefusalError) Error() string {
@@ -1553,7 +1575,7 @@ func (executor *ReplicatedExecutor) ApplyMembership(
 				return ReplicatedMembershipResult{}, errors.Join(raftservice.ErrOutcomeUnknown,
 					ErrReplicatedRoute)
 			}
-			return ReplicatedMembershipResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedMembershipResult{}, replicatedResponseRefusal(response)
 		default:
 			return ReplicatedMembershipResult{}, errors.Join(raftservice.ErrOutcomeUnknown,
 				ErrReplicatedRoute)
@@ -1959,7 +1981,7 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 			if lastUnknown != nil {
 				continue
 			}
-			return ReplicatedResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			return ReplicatedResult{}, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) ||
 			response.State.Fence.Group != route.Group ||
@@ -2408,13 +2430,13 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 			continue
 		}
 		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			member = 0
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
-				&ReplicatedRefusalError{Code: response.Refusal}
+				replicatedResponseRefusal(response)
 		}
 		if response == nil || response.Kind != shardservice.ReplicatedHandshake ||
 			!validReplicatedResponseState(response) ||
@@ -2507,13 +2529,13 @@ func (executor *ReplicatedExecutor) discoverMembershipLeaderFresh(
 			continue
 		}
 		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			member = 0
 			continue
 		}
 		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
-				&ReplicatedRefusalError{Code: response.Refusal}
+				replicatedResponseRefusal(response)
 		}
 		if response == nil || response.Kind != shardservice.ReplicatedHandshake ||
 			!validReplicatedResponseState(response) ||

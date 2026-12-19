@@ -284,13 +284,13 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 		}
 		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
-			return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
+			return nil, nil, replicatedResponseRefusal(response)
 		}
 		if validReplicatedUnavailableWithoutState(response) {
 			if !targetedFollower {
 				executor.leaderHints.invalidate(route, endpoint, state)
 			}
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 			continue
 		}
@@ -401,7 +401,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 					skippedCount++
 				}
 				preferred = response.State.LeaderID
-				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				joined = errors.Join(joined, replicatedResponseRefusal(response))
 				continue
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalReadBehind && req.ReadPolicy == shardservice.ReadStale {
@@ -409,10 +409,10 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 					if !fallbackToLeader && attempt+1 < executor.maxAttempts {
 						fallbackToLeader = true
 						preferred = response.State.LeaderID
-						joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+						joined = errors.Join(joined, replicatedResponseRefusal(response))
 						continue
 					}
-					return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
+					return nil, nil, replicatedResponseRefusal(response)
 				}
 				// Follower lag on the last attempt is never surfaced while a
 				// leader can answer.
@@ -429,12 +429,12 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 				}
 				preferred = endpoint.Member
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return nil, nil, errors.Join(&ReplicatedRefusalError{Code: response.Refusal}, err)
+					return nil, nil, errors.Join(replicatedResponseRefusal(response), err)
 				}
 				continue
 			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
-				return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
+				return nil, nil, replicatedResponseRefusal(response)
 			}
 			if !targetedFollower {
 				executor.leaderHints.invalidate(route, endpoint, state)

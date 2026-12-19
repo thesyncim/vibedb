@@ -41,6 +41,12 @@ const (
 	// the client reject a hostile frame header before allocating its body.
 	replicatedResponseFixedBodyBytes     = 297
 	replicatedReadResponseFixedBodyBytes = replicatedResponseFixedBodyBytes + 12
+	// replicatedIntentOwnerBytes trail an intent-active refusal: the owner's
+	// 16-byte transaction ID.
+	replicatedIntentOwnerBytes = 16
+	// replicatedIntentRefusalBodyBytes is the body of an intent-active
+	// refusal, which every read-shaped response bound admits.
+	replicatedIntentRefusalBodyBytes = replicatedResponseFixedBodyBytes + replicatedIntentOwnerBytes
 	// Small native requests are common on persistent authenticated streams.
 	// Coalesce only complete frames up to this bound; larger borrowed payloads
 	// retain the zero-copy scatter path.
@@ -395,7 +401,11 @@ type ReplicatedResponse struct {
 	Completion    []byte
 	ReadApplied   uint64
 	Value         []byte
-	readLease     interface{ Release() }
+	// IntentOwner is the transaction ID of the intent that refused a read,
+	// carried only by ReplicatedRefusalReadIntentActive. Zero means the
+	// refusal names no single owner (a whole-relation scan met some intent).
+	IntentOwner [replicatedIntentOwnerBytes]byte
+	readLease   interface{ Release() }
 	// sqlResult is populated only for an in-process semantic query. It is kept
 	// out of the wire grammar; remote callers receive Value encoded by the
 	// authenticated adapter instead.
@@ -1151,6 +1161,11 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 			e.u64(response.ReadApplied)
 		}
 		e.u32(uint32(len(payload)))
+		if replicatedResponseCarriesIntentOwner(response) {
+			// A refusal has no payload, so the owner directly follows its
+			// empty length.
+			e.b = append(e.b, response.IntentOwner[:]...)
+		}
 		totalLen := len(e.b) + len(payload)
 		if e.err != nil || totalLen-5 > maxFrameBody {
 			releaseReplicatedBorrowedScratch(scratch, len(e.b))
@@ -1448,6 +1463,9 @@ func decodeReplicatedResponseLimit(r io.Reader, maxBody int) (*ReplicatedRespons
 		response.Value = d.slice()
 		response.Value = response.Value[:len(response.Value):len(response.Value)]
 	}
+	if replicatedResponseCarriesIntentOwner(response) {
+		response.IntentOwner = d.fixed16()
+	}
 	if err := d.end(); err != nil {
 		return nil, err
 	}
@@ -1478,10 +1496,11 @@ func maximumReplicatedResponseBodyValidated(request *ReplicatedRequest) (int, er
 			replicatedstate.MaxCompletionEnvelopeBytes, nil
 	case ReplicatedMembership:
 		return replicatedResponseFixedBodyBytes, nil
-	case ReplicatedReadLeader, ReplicatedReadFollower:
-		return replicatedReadResponseFixedBodyBytes + int(request.MaxValueBytes), nil
-	case ReplicatedReadBatchLeader, ReplicatedQueryLeader:
-		return replicatedReadResponseFixedBodyBytes + int(request.MaxValueBytes), nil
+	case ReplicatedReadLeader, ReplicatedReadFollower,
+		ReplicatedReadBatchLeader, ReplicatedQueryLeader:
+		// These reads may be refused by an intent, whose owner must fit.
+		return max(replicatedReadResponseFixedBodyBytes+int(request.MaxValueBytes),
+			replicatedIntentRefusalBodyBytes), nil
 	case ReplicatedTransactionRead:
 		return replicatedReadResponseFixedBodyBytes +
 			replicatedTransactionReadValueHeaderBytes + int(request.TransactionRead.MaxBytes), nil
@@ -1638,6 +1657,12 @@ func decodeReplicatedFence(d *deccur) ReplicatedFence {
 		MemberID: d.u64(), StoreID: d.fixed16(),
 		NodeIncarnation: d.u64(), Term: d.u64(),
 	}
+}
+
+// replicatedResponseCarriesIntentOwner reports whether response's grammar
+// ends with the 16-byte intent owner.
+func replicatedResponseCarriesIntentOwner(response *ReplicatedResponse) bool {
+	return response.Kind == ReplicatedRefusal && response.Refusal == ReplicatedRefusalReadIntentActive
 }
 
 func encodeReplicatedDigest(e *encbuf, digest [32]byte) {
@@ -2049,6 +2074,8 @@ func validReplicatedMemberState(state ReplicatedMemberState) bool {
 func validReplicatedResponse(response *ReplicatedResponse) bool {
 	if response == nil || response.HasState != (response.State != ReplicatedMemberState{}) ||
 		(response.HasState && !validReplicatedMemberState(response.State)) ||
+		(response.IntentOwner != [replicatedIntentOwnerBytes]byte{} &&
+			!replicatedResponseCarriesIntentOwner(response)) ||
 		len(response.Completion) > replicatedstate.MaxCompletionEnvelopeBytes ||
 		response.Outcome.CompletionBytes != len(response.Completion) ||
 		(response.sqlResult != nil && response.Kind != ReplicatedQueryResult) ||

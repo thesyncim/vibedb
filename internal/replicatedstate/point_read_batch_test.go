@@ -145,6 +145,17 @@ func TestPointReadBatchRejectsWholeCutOnAnyActiveIntent(t *testing.T) {
 	if !errors.Is(err, ErrTransactionIntentActive) || result.Data != nil {
 		t.Fatalf("partial result=%x err=%v", result.Data, err)
 	}
+	if owner, ok := TransactionIntentOwner(err); !ok || owner != transactionCodecID(199) {
+		t.Fatalf("batch refusal owner=%x ok=%t", owner, ok)
+	}
+	if _, err := fixture.machine.PointReadInto(1, blockedKey, 4, fixture.base.Limits.MaxDocumentBytes, nil); !errors.Is(err, ErrTransactionIntentActive) {
+		t.Fatalf("point read err=%v", err)
+	} else if owner, ok := TransactionIntentOwner(err); !ok || owner != transactionCodecID(199) {
+		t.Fatalf("point refusal owner=%x ok=%t", owner, ok)
+	}
+	if _, ok := TransactionIntentOwner(ErrTransactionIntentActive); ok {
+		t.Fatal("ownerless refusal named an owner")
+	}
 }
 
 func TestPointReadsFailClosedForUnprovableRelationAfterRangeNarrowing(t *testing.T) {

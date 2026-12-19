@@ -156,11 +156,11 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 		}
 		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
-			return 0, &ReplicatedRefusalError{Code: response.Refusal}
+			return 0, replicatedResponseRefusal(response)
 		}
 		if validReplicatedUnavailableWithoutState(response) {
 			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 			preferred = 0
 			continue
 		}
@@ -192,11 +192,11 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 				return 0, ErrReplicatedRoute
 			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
-				return 0, &ReplicatedRefusalError{Code: response.Refusal}
+				return 0, replicatedResponseRefusal(response)
 			}
 			executor.leaderHints.invalidate(route, endpoint, state)
 			preferred = response.State.LeaderID
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
 		default:
 			return 0, ErrReplicatedRoute
 		}
@@ -266,7 +266,7 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 		}
 		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
-			return nil, nil, true, &ReplicatedRefusalError{Code: response.Refusal}
+			return nil, nil, true, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
@@ -307,13 +307,13 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 				return nil, nil, true, ErrReplicatedRoute
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalUnauthorized {
-				return nil, nil, true, &ReplicatedRefusalError{Code: response.Refusal}
+				return nil, nil, true, replicatedResponseRefusal(response)
 			}
 			// ReadBehind, admission bounds and unavailability are follower
 			// conditions the leader does not share; a stale fence is the
 			// follower's fence moving after the probe.
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
-				return nil, nil, false, &ReplicatedRefusalError{Code: response.Refusal}
+				return nil, nil, false, replicatedResponseRefusal(response)
 			}
 		default:
 			return nil, nil, true, ErrReplicatedRoute

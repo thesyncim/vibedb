@@ -464,6 +464,9 @@ func appendReplicatedMuxResponseDirect(
 	}
 	isReadResponse := isReplicatedReadResponseKind(response.Kind)
 	minFrameBytes := 5 + muxResponseHeaderBytes + 60 + len(response.Completion)
+	if replicatedResponseCarriesIntentOwner(response) {
+		minFrameBytes += replicatedIntentOwnerBytes
+	}
 	if response.HasState {
 		minFrameBytes += 237
 	}
@@ -512,6 +515,9 @@ func appendReplicatedMuxResponseDirect(
 		} else {
 			e.bytes(response.Value)
 		}
+	}
+	if replicatedResponseCarriesIntentOwner(response) {
+		e.b = append(e.b, response.IntentOwner[:]...)
 	}
 	totalFrame := len(e.b) - frameStart
 	if e.err != nil || totalFrame < 5 || totalFrame-5 > maxFrameBody {
@@ -920,6 +926,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxResponse(
 		} else {
 			e.bytes(response.Value)
 		}
+	}
+	if replicatedResponseCarriesIntentOwner(response) {
+		e.b = append(e.b, response.IntentOwner[:]...)
 	}
 	if e.err != nil {
 		return e.err
@@ -1343,6 +1352,9 @@ func decodeReplicatedMuxResponsePayloadInto(
 		} else {
 			response.Value = clipReplicatedPayload(response.Value)
 		}
+	}
+	if replicatedResponseCarriesIntentOwner(response) {
+		response.IntentOwner = d.fixed16()
 	}
 	if err := d.end(); err != nil {
 		return 0, 0, false, err

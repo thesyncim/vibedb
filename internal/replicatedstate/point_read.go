@@ -95,14 +95,14 @@ func (m *Machine) PointReadAdmittedInto(
 	// machine exclusively owns its tables via CheckpointGroup and tracks
 	// zero active intent rows, no intent key can exist in system.Table.
 	if m.checkpointGroup == nil || m.state.TransactionIntentRows != 0 {
-		_, blocked, intentErr := lookupTransactionIntentOwner(
+		owner, blocked, intentErr := lookupTransactionIntentOwner(
 			pointSnapshot{live: m.system.Table}, relation, key,
 		)
 		if intentErr != nil {
 			return PointReadResult{}, m.fail(intentErr)
 		}
 		if blocked {
-			return PointReadResult{}, ErrTransactionIntentActive
+			return PointReadResult{}, &TransactionIntentActiveError{Owner: owner}
 		}
 	}
 	value, found, err := selected.target.Table.AppendRawAdmitted(dst[:0], key, admission)

@@ -93,7 +93,10 @@ type replicatedParticipantTableInfo struct {
 type replicatedParticipantCatalogIndex struct {
 	generation uint64
 	routes     map[uint64]ReplicatedRoute
-	profiles   map[string]replicatedParticipantTableInfo
+	// groups maps a route's replica group identity back to its group key,
+	// so a target's coordinator group names its anchor.
+	groups   map[[16]byte]uint64
+	profiles map[string]replicatedParticipantTableInfo
 }
 
 type replicatedPointBatchQuery struct {
@@ -136,6 +139,9 @@ type ReplicatedShardParticipantStore struct {
 	// recovery pass (recoveryGate).
 	recoveryInterval time.Duration
 	recoveryGate     interactiveRecoveryGate
+	// ownerBackoff spaces the targeted recoveries that intent conflicts
+	// run for one owner while its record is live.
+	ownerBackoff intentOwnerBackoff
 
 	mu           sync.RWMutex
 	groups       map[uint64]*replicatedParticipantGroup
@@ -937,6 +943,7 @@ func (s *ReplicatedShardParticipantStore) catalogIndexFor(snap *Snapshot) *repli
 	}
 	count := snap.ReplicatedRouteCount()
 	routes := make(map[uint64]ReplicatedRoute, count)
+	groups := make(map[[16]byte]uint64, count)
 	var replicas [ServingReplicaCount]ReplicatedEndpoint
 	for i := 0; i < count; i++ {
 		route, ok := snap.ReplicatedRouteAt(i, replicas[:0])
@@ -944,7 +951,9 @@ func (s *ReplicatedShardParticipantStore) catalogIndexFor(snap *Snapshot) *repli
 			continue
 		}
 		route.Replicas = slices.Clone(route.Replicas)
-		routes[DistributedShardGroupID(route.Distribution, route.Shard)] = route
+		key := DistributedShardGroupID(route.Distribution, route.Shard)
+		routes[key] = route
+		groups[route.Group.GroupID] = key
 	}
 	rawProfiles := snap.replicatedTableProfiles()
 	profiles := make(map[string]replicatedParticipantTableInfo, len(rawProfiles))
@@ -960,6 +969,7 @@ func (s *ReplicatedShardParticipantStore) catalogIndexFor(snap *Snapshot) *repli
 	next := &replicatedParticipantCatalogIndex{
 		generation: gen,
 		routes:     routes,
+		groups:     groups,
 		profiles:   profiles,
 	}
 	s.catalogIndex.Store(next)
@@ -1240,7 +1250,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	}
 	if err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
-			s.noteIntentConflict(ctx)
+			s.settleIntentConflict(ctx, groupID, err)
 			var conflictTxn uint64
 			var conflictTS hlc.Timestamp
 			g.mu.RLock()
@@ -1397,6 +1407,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
 	if err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
+			s.settleIntentConflict(ctx, groupID, err)
 			// Signal intent conflict on unresolved keys so caller falls back per-key.
 			for _, idx := range queryIdx {
 				results[idx] = distributedtxn.ParticipantReadResult{IntentConflict: true}
@@ -1555,6 +1566,7 @@ func (s *ReplicatedShardParticipantStore) scanParticipant(ctx context.Context, g
 				continue
 			}
 			if errors.Is(queryErr, ErrReplicatedReadIntentActive) {
+				s.settleIntentConflict(ctx, groupID, queryErr)
 				return participantScan{}, &distributedtxn.WriteConflictError{
 					GroupID: groupID,
 					Key:     bytes.Clone(prefix),
@@ -2276,6 +2288,7 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
 	if err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
+			s.settleIntentConflict(ctx, groupID, err)
 			return distributedtxn.ErrSerializationFailure
 		}
 		return err
@@ -2286,6 +2299,47 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 		}
 	}
 	return nil
+}
+
+// settleWriteIntentConflict settles the transaction whose intent refused a
+// stage on groupID. The stage outcome names no owner, so the stage's own
+// keys are probed with one batched point read: the read is refused by the
+// first key's intent and names its owner (settleIntentConflict). A probe
+// that meets no intent settles nothing, since nothing blocks the retry.
+func (s *ReplicatedShardParticipantStore) settleWriteIntentConflict(
+	ctx context.Context,
+	groupID uint64,
+	g *replicatedParticipantGroup,
+	intents []distributedtxn.WriteIntent,
+) {
+	if s.txnRecords.Load() == nil || len(intents) == 0 {
+		return
+	}
+	queries := make([]replicatedPointBatchQuery, 0, len(intents))
+	g.mu.RLock()
+	for _, intent := range intents {
+		table, raw, isOrdered, ok := DecodeDistributedKeyAny(intent.Key)
+		if !ok && !isDistributedGlobalIndexKey(intent.Key) {
+			continue
+		}
+		q := replicatedPointBatchQuery{key: intent.Key, table: table}
+		if ks := g.lookupKey(intent.Key); ks != nil {
+			q.hint = ks.scalarKind
+		}
+		if isOrdered {
+			q.orderedKey = raw
+		} else {
+			q.pk = string(raw)
+		}
+		queries = append(queries, q)
+	}
+	g.mu.RUnlock()
+	if len(queries) == 0 {
+		return
+	}
+	if _, err := s.readPointsBatchFromShard(ctx, groupID, queries); errors.Is(err, ErrReplicatedReadIntentActive) {
+		s.settleIntentConflict(ctx, groupID, err)
+	}
 }
 
 func (s *ReplicatedShardParticipantStore) encodeTargetCommand(
@@ -2855,7 +2909,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				}
 				if isReplicatedWriteConflictRefusal(propErr) {
 					abortLocalStage()
-					s.noteIntentConflict(ctx)
+					s.settleWriteIntentConflict(ctx, groupID, g, intents)
 					return &distributedtxn.WriteConflictError{
 						GroupID:    groupID,
 						Key:        bytes.Clone(intents[0].Key),
@@ -2924,8 +2978,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict:
 			abortLocalStage()
-			if code == replicatedstate.ResultIntentBusy {
-				s.noteIntentConflict(ctx)
+			if code != replicatedstate.ResultTransactionConflict {
+				// Busy, or a no vote that a foreign intent may have cast.
+				s.settleWriteIntentConflict(ctx, groupID, g, intents)
 			}
 			return &distributedtxn.WriteConflictError{
 				GroupID:    groupID,
