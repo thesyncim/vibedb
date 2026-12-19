@@ -737,6 +737,29 @@ func (s *Server) register(sess *session) bool {
 	return true
 }
 
+// admitRole marks sess as an authenticated session of its user and, when
+// limit is not negative, refuses it if limit sessions of that user are
+// already admitted. The scan runs under the registry lock, so two
+// concurrent logins cannot both take the last slot; it runs only for a
+// limited role, at connection time.
+func (s *Server) admitRole(sess *session, limit int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit >= 0 {
+		n := 0
+		for _, other := range s.sessions {
+			if other != sess && other.roleAdmitted && other.user == sess.user {
+				n++
+			}
+		}
+		if n >= limit {
+			return false
+		}
+	}
+	sess.roleAdmitted = true
+	return true
+}
+
 // unregister removes sess if it is the session currently holding its PID. The
 // identity check rather than a bare delete is what keeps a late unregister from
 // evicting a newer session that was given the same number.

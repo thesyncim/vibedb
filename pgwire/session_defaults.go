@@ -106,3 +106,26 @@ func (s *session) serverOverrides(name string) bool {
 	}
 	return false
 }
+
+// BackendSessionConnectionLimit is implemented by a BackendSession whose login
+// role can carry a CONNECTION LIMIT. ConnectionLimit returns the limit, or -1
+// when the role has none or is a superuser (exempt, as in PostgreSQL).
+type BackendSessionConnectionLimit interface {
+	ConnectionLimit() int
+}
+
+// admitRoleConnection enforces the login role's CONNECTION LIMIT against the
+// sessions this server has already admitted for the same user. It counts
+// only when the role has a limit, so an unlimited role costs one interface
+// check per connection and nothing afterwards.
+func (s *session) admitRoleConnection() error {
+	limit := -1
+	if provider, ok := s.sql.(BackendSessionConnectionLimit); ok {
+		limit = provider.ConnectionLimit()
+	}
+	if !s.server.admitRole(s, limit) {
+		return fatal(sqlstateTooManyConnections,
+			"too many connections for role \""+s.user+"\"")
+	}
+	return nil
+}

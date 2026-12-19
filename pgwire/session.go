@@ -66,6 +66,9 @@ type session struct {
 	// paramSources records each such value's source. Both stay nil for a
 	// session with neither.
 	resetValues  map[string]string
+	// roleAdmitted marks a session counted against its role's CONNECTION
+	// LIMIT. It is written and read under the server's registry lock.
+	roleAdmitted bool
 	paramSources map[string]settings.Source
 
 	// sql is the shared typed SQL runtime used by both database/sql and this
@@ -1487,6 +1490,9 @@ func (s *session) negotiate(body []byte) error {
 	if err := s.applyCatalogDefaults(s.operationContext()); err != nil {
 		e := asPGError(err)
 		return fatal(e.code, e.message).withHint(e.hint)
+	}
+	if err := s.admitRoleConnection(); err != nil {
+		return err
 	}
 	// The bound first, so a stale policy is never live with a bound the
 	// backend has not accepted.

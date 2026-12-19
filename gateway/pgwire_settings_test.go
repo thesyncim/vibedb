@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -11,10 +12,8 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// TestPGWireSettingDefaultsAcrossGateways covers ALTER SYSTEM / DATABASE /
-// ROLE ... SET persisted in the shared catalog: every gateway and every
-// restart resolves the same defaults with PostgreSQL's precedence.
-func TestPGWireSettingDefaultsAcrossGateways(t *testing.T) {
+func newSettingsTestGateway(t *testing.T, store driver.RBACStore) *pgwire.Server {
+	t.Helper()
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
 	adminVerifier, err := pgwire.NewVerifier("admin-pw")
@@ -27,40 +26,44 @@ func TestPGWireSettingDefaultsAcrossGateways(t *testing.T) {
 		}
 		return pgwire.Verifier{}, false
 	}
-	makeGateway := func(store driver.RBACStore) *pgwire.Server {
-		executor, _ := newSQLRF3TestExecutor(t)
-		var backend *PostgreSQLBackend
-		backend = &PostgreSQLBackend{
-			Executor: executor,
-			AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
-				if id.User == "admin" || backend.HasLoginRole(context.Background(), id.User) {
-					return authority, serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite | serviceauthz.CapabilitySchema, nil
-				}
-				return serviceauthz.Authority{}, 0, ErrReplicatedUnauthorized
-			},
-			Write: func(context.Context, serviceauthz.Authority, Query) (*Result, error) {
-				return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}, nil
-			},
-			DDL:       func(context.Context, serviceauthz.Authority, string) error { return nil },
-			RBACStore: store,
-		}
-		srv, err := pgwire.NewServerWithBackend(backend, pgwire.Options{
-			Auth:     pgwire.SCRAM(backend.SCRAMVerifierLookupWithFallback(staticLookup)),
-			Database: "app",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = srv.Close() })
-		return srv
+	executor, _ := newSQLRF3TestExecutor(t)
+	var backend *PostgreSQLBackend
+	backend = &PostgreSQLBackend{
+		Executor: executor,
+		AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
+			if id.User == "admin" || backend.HasLoginRole(context.Background(), id.User) {
+				return authority, serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite | serviceauthz.CapabilitySchema, nil
+			}
+			return serviceauthz.Authority{}, 0, ErrReplicatedUnauthorized
+		},
+		Write: func(context.Context, serviceauthz.Authority, Query) (*Result, error) {
+			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}, nil
+		},
+		DDL:       func(context.Context, serviceauthz.Authority, string) error { return nil },
+		RBACStore: store,
 	}
+	srv, err := pgwire.NewServerWithBackend(backend, pgwire.Options{
+		Auth:     pgwire.SCRAM(backend.SCRAMVerifierLookupWithFallback(staticLookup)),
+		Database: "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
+}
+
+// TestPGWireSettingDefaultsAcrossGateways covers ALTER SYSTEM / DATABASE /
+// ROLE ... SET persisted in the shared catalog: every gateway and every
+// restart resolves the same defaults with PostgreSQL's precedence.
+func TestPGWireSettingDefaultsAcrossGateways(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cluster.rbac")
 	open := func() *pgwire.Server {
 		store, err := driver.NewFileRBACStore(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return makeGateway(store)
+		return newSettingsTestGateway(t, store)
 	}
 	srvA, srvB := open(), open()
 
@@ -158,5 +161,48 @@ func TestPGWireSettingDefaultsAcrossGateways(t *testing.T) {
 		if row.Role == "bob" {
 			t.Fatalf("DROP ROLE left defaults behind: %+v", row)
 		}
+	}
+}
+
+// TestPGWireRoleConnectionLimit enforces CREATE/ALTER ROLE ... CONNECTION
+// LIMIT with PostgreSQL's 53300; superusers are exempt.
+func TestPGWireRoleConnectionLimit(t *testing.T) {
+	store, err := driver.NewFileRBACStore(filepath.Join(t.TempDir(), "cluster.rbac"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newSettingsTestGateway(t, store)
+	admin := requireSCRAMSession(t, srv, "admin", "admin-pw", "app")
+	for _, stmt := range []string{
+		`CREATE ROLE carol WITH LOGIN PASSWORD 'carol-pw' CONNECTION LIMIT 1`,
+		`CREATE ROLE root WITH SUPERUSER LOGIN PASSWORD 'root-pw' CONNECTION LIMIT 0`,
+	} {
+		wireRequireOK(t, admin.query(t, stmt), 'I')
+	}
+	first := requireSCRAMSession(t, srv, "carol", "carol-pw", "app")
+	if _, code, msg, ok := dialSCRAMWireSession(t, srv, "carol", "carol-pw", "app"); ok || code != "53300" ||
+		msg != `too many connections for role "carol"` {
+		t.Fatalf("second carol session = ok %v %s %q, want 53300", ok, code, msg)
+	}
+	// A superuser ignores its own CONNECTION LIMIT.
+	requireSCRAMSession(t, srv, "root", "root-pw", "app")
+	requireSCRAMSession(t, srv, "root", "root-pw", "app")
+
+	// Closing the session frees its slot.
+	_ = first.conn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, _, _, ok := dialSCRAMWireSession(t, srv, "carol", "carol-pw", "app"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the closed session's slot was never freed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Lifting the limit admits any number.
+	wireRequireOK(t, admin.query(t, `ALTER ROLE carol CONNECTION LIMIT -1`), 'I')
+	for i := 0; i < 3; i++ {
+		requireSCRAMSession(t, srv, "carol", "carol-pw", "app")
 	}
 }
