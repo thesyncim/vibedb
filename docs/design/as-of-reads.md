@@ -49,7 +49,7 @@ timestamp. Other writes use the entry's commit clock. This is the
 
 ## The window
 
-A group's first request starts recording at the current commit clock.
+A group's first as-of read starts recording at the current commit clock.
 That clock becomes the **floor**, the oldest timestamp the reader
 can reconstruct. The reader accepts `floor ≤ T ≤ closed` subject to
 the undo budget.
@@ -59,6 +59,13 @@ the undo budget.
 | `AsOfHistoryUnavailableError` | `T` precedes the reported floor. | Choose a newer time only if the caller permits it. Waiting cannot restore lost history. |
 | `ErrAsOfNotClosed` | More changes through `T` could still arrive. | Retry the same timestamp after the group advances. |
 | `AsOfUndoBoundError` | The cut would need more than 4 MiB of undo records. | Reduce the work or use a newer cut if acceptable. |
+
+A client does not see these Go names. The shard answers the first two
+with the same error class, `ErrorReadCutNotClosed`. For lost history the
+message reads `replicatedstate: as-of history unavailable: <T> is below
+the window floor <floor>`. Decide whether to retry from the message, not
+from the class: the first case never succeeds at the same timestamp. The
+undo bound arrives as the ordinary read-buffer-bound refusal.
 
 Retrying a relative interval recomputes the target. Preserve the
 original timestamp when exact repeatability matters.
@@ -76,7 +83,9 @@ planning copies them into staging, marks accepted changes pending and
 publishes only after the batch becomes durable. Failed plans and
 prepares alone contribute no records.
 
-The pool shares 64 MiB of 256 KiB segments across groups. Writers
+All groups of a process share one pool of 256 KiB segments. Its 64 MiB
+budget covers the segments and their indexes, which leaves room for 227
+segments, about 56.75 MiB of records. Writers
 append in apply order. The first reader of a full segment builds an
 index ordered by relation, key and apply position.
 
@@ -135,6 +144,9 @@ durable backup for recovery beyond this window.
 The [backup reader](../../cmd/vibedb-shard/rf3_backup_consistent.go)
 exports a group whose clock passed the cut by rewinding it. It pins the
 latest snapshot and an as-of cut at the same or a later applied index.
+Unlike a read, the export does not start recording. The backup
+coordinator's clock probe does that when it chooses the timestamp, and a
+group that is not recording refuses the export.
 The [artifact writer](../../internal/replicatedstate/as_of_artifact.go)
 then merges each relation's rows with the earliest before-image above
 the cut, in key order. In the example above, an export at 15 contains
@@ -166,6 +178,15 @@ See [backup and restore](../operations/backup-restore.md) and the
 | As-of cut and point lookup | [as_of_read.go](../../internal/replicatedstate/as_of_read.go), [data_read.go](../../internal/replicatedstate/data_read.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
 | Rewound backup artifact | [as_of_artifact.go](../../internal/replicatedstate/as_of_artifact.go) | [as_of_artifact_test.go](../../internal/replicatedstate/as_of_artifact_test.go) |
 | Apply hooks | [apply.go](../../internal/replicatedstate/apply.go), [apply_batch.go](../../internal/replicatedstate/apply_batch.go) | [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go) |
+| Refusals on the wire | [replicated_query.go](../../shardservice/replicated_query.go) | [replicated_as_of_test.go](../../shardservice/replicated_as_of_test.go) |
+
+Each refusal and window transition has a named test in
+[before_images_test.go](../../internal/replicatedstate/before_images_test.go):
+`TestAsOfReadAboveTheClosureIsRefused` (a prepared transaction holds the
+closure), `TestAsOfReadUndoBoundIsATypedRefusal` (the 4 MiB cap),
+`TestAsOfWindowArmsServesDisarmsAndRearms` (the window's life) and
+`TestAsOfFloorResetsAtRestartSnapshotInstallAndTransitions` (every event
+that resets the floor).
 
 The history tests release a later transaction first, then check reads
 at the closure and at random timestamps. They repeat this across
