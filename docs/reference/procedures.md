@@ -1,6 +1,6 @@
 # Procedures, blocks and cursors
 
-[SQL reference](sql.md) / [Triggers](triggers.md)
+[Documentation](../README.md) / [Reference](README.md) · [SQL reference](sql.md) · [Triggers](triggers.md)
 
 Use `CALL` to execute a stored routine in memory, on disk or through
 the RF3 PostgreSQL gateway. If a statement fails and no handler catches

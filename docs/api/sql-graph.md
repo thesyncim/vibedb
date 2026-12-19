@@ -1,6 +1,6 @@
 # Query a graph from SQL
 
-[API guides](README.md) / [Go sessions](sql.md)
+[Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
 Choose a [live graph](#query-a-graph-over-tables) to follow edits
 to rows. Choose [exported shards](#export-a-graph-to-shards) for

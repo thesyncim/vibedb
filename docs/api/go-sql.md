@@ -1,6 +1,6 @@
 # Use database/sql and Bun
 
-[API guides](README.md) / [Go sessions](sql.md)
+[Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
 For a standard `*sql.DB`, import `github.com/thesyncim/vibedb/sql/driver`
 and call `driver.OpenPool(path)` or `driver.OpenMemory()`. The memory pool

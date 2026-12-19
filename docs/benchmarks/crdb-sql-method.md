@@ -1,6 +1,6 @@
 # Compare replicated SQL on one host
 
-[Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-crdb-sql-comparison.py)
+[Documentation](../README.md) / [Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-crdb-sql-comparison.py)
 
 This comparison measures a SQL client talking to two three-replica
 clusters in turn. Both use a shared native volume, loopback SQL and

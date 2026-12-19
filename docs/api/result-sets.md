@@ -1,6 +1,6 @@
 # Read multiple result sets in Go
 
-[API guides](README.md) / [Go sessions](sql.md)
+[Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
 Run [the report procedure](../reference/procedures.md#returning-multiple-result-sets)
 inside an explicit transaction. Read the initial output row, then call

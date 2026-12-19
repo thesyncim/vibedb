@@ -1,6 +1,6 @@
 # Native SQL wire format, version 1
 
-[Reference](README.md) · [Choose a protocol](protocols.md) · [Go client](../api/native-tcp.md)
+[Documentation](../README.md) / [Reference](README.md) · [Choose a protocol](protocols.md) · [Go client](../api/native-tcp.md)
 
 Use this page to decode a capture or implement a client for
 [`ServeRemote`](../../remote_server.go). Pin both ends to the same VibeDB

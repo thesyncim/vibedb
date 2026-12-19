@@ -1,6 +1,6 @@
 # Cursor and spill measurements
 
-[Benchmark recipes](README.md#distributed-scans-and-procedure-results) · [Performance guide](../performance.md)
+[Documentation](../README.md) / [Benchmark recipes](README.md#distributed-scans-and-procedure-results) · [Performance guide](../performance.md)
 
 These experiments answer different questions. For example, 64 sessions
 can reuse their client buffers without allocating, yet a TCP run can

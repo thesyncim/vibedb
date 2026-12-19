@@ -1,6 +1,6 @@
 # Triggers
 
-[SQL reference](sql.md) / [Procedures](procedures.md)
+[Documentation](../README.md) / [Reference](README.md) · [SQL reference](sql.md) · [Procedures](procedures.md)
 
 A trigger runs in the transaction that changed the table. An unhandled
 error rolls back the statement, including writes made by other triggers
