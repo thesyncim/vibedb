@@ -184,21 +184,19 @@ func TestReadPolicyParameterRefusals(t *testing.T) {
 		expectReadPolicy(t, c, "follower")
 	}
 	for _, test := range []struct{ sql, code string }{
-		// Unknown vibedb names are refused like any unknown parameter.
-		{`SET vibedb.x = 1`, sqlstateFeatureNotSupported},
-		{`RESET vibedb.x`, sqlstateFeatureNotSupported},
+		// vibedb is a reserved prefix: an undefined name under it is an
+		// invalid name (42602) to SET and RESET and unknown (42704) to SHOW,
+		// as an extension's prefix is in PostgreSQL. A whitespace-split name
+		// is not one name.
+		{`SET vibedb.x = 1`, sqlstateInvalidName},
+		{`RESET vibedb.x`, sqlstateInvalidName},
 		{`SHOW vibedb.x`, sqlstateUndefinedObject},
-		// No other dotted name is admitted, and the vibedb qualifier is not a
-		// prefix that swallows further dots or whitespace.
-		{`SET foo.bar = 1`, sqlstateSyntaxError},
-		{`SET a.b.c = 1`, sqlstateSyntaxError},
-		{`SET vibedb.read_policy.x = 'strong'`, sqlstateSyntaxError},
+		{`SET vibedb.read_policy.x = 'strong'`, sqlstateInvalidName},
 		{`SET vibedb. read_policy = 'strong'`, sqlstateSyntaxError},
 		{`SET vibedb .read_policy = 'strong'`, sqlstateSyntaxError},
-		{`SET vibedb = 'strong'`, sqlstateFeatureNotSupported},
-		{`SHOW foo.bar`, sqlstateSyntaxError},
-		{`RESET foo.bar`, sqlstateSyntaxError},
-		{`RESET vibedb.read_policy.x`, sqlstateSyntaxError},
+		{`SET vibedb = 'strong'`, sqlstateUndefinedObject},
+		{`SHOW foo.bar`, sqlstateUndefinedObject},
+		{`RESET vibedb.read_policy.x`, sqlstateInvalidName},
 	} {
 		expectError(t, c.query(test.sql), test.code)
 		expectReadPolicy(t, c, "follower")
@@ -502,8 +500,9 @@ func TestReadPolicyStartupParameter(t *testing.T) {
 		code    string
 	}{
 		{backend, "eventual", "vibedb.read_policy", sqlstateInvalidParameterValue},
-		{backend, "strong", "vibedb.other", sqlstateFeatureNotSupported},
-		{backend, "strong", "foo.bar", sqlstateFeatureNotSupported},
+		// vibedb is a reserved prefix; a custom foo.bar is a placeholder,
+		// accepted at startup as in PostgreSQL.
+		{backend, "strong", "vibedb.other", sqlstateInvalidName},
 		{backend, "100ms", "vibedb.read_staleness", sqlstateInvalidParameterValue},
 		{backend, "0", "vibedb.read_staleness", sqlstateInvalidParameterValue},
 		{backend, "-1s", "vibedb.read_staleness", sqlstateInvalidParameterValue},
@@ -537,10 +536,9 @@ func TestReadPolicyParameterNameScanner(t *testing.T) {
 		{`vibedb.read_policy = 1`, "vibedb.read_policy", " = 1"},
 		{`VibeDB.Read_Policy`, "VibeDB.Read_Policy", ""},
 		{`vibedb.read_staleness TO 5s`, "vibedb.read_staleness", " TO 5s"},
-		{`vibedb.a.b`, "vibedb.a", ".b"},
-		{`vibedb. a`, "vibedb", ". a"},
-		{`vibedb.`, "vibedb", "."},
-		{`foo.bar`, "foo", ".bar"},
+		{`vibedb.a.b`, "vibedb.a.b", ""},
+		{`"Foo.Bar".x = 1`, "Foo.Bar.x", " = 1"},
+		{`foo.bar`, "foo.bar", ""},
 		{`statement_timeout`, "statement_timeout", ""},
 	} {
 		s := newScanner(test.src, nil)
