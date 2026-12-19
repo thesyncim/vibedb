@@ -1,0 +1,315 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+)
+
+// A participant whose mutations do not fit one replicated command stages
+// them as a paged target (docs/design/paged-transaction-targets.md): each
+// page is an ordinary bounded command, the last page votes, and release and
+// abort go page by page. Every count is unbounded; only one page has to fit
+// the per-command bounds.
+
+// pagedTargetPageBytes bounds one page's estimated mutation bytes. A page
+// stores at most PagedTargetPageFramingBytes more than the same mutations
+// staged unpaged, so it is reserved from the single-command budget.
+const pagedTargetPageBytes = maxTargetBatchEstimatedBytes - replicatedstate.PagedTargetPageFramingBytes
+
+// splitTargetPages cuts a target's canonical relation batches into pages.
+// Relation order is kept within and across pages, a page holds at most one
+// batch per relation with at most MaxDistinctMutations mutations, and its
+// estimated bytes stay within pagedTargetPageBytes. Every key appears once
+// per relation, so no key spans pages. The split is a pure function of the
+// batches, so a retry rebuilds identical pages. A target that fits one
+// command returns it unchanged as the only page.
+func splitTargetPages(batches []replication.RelationMutationBatch) ([][]replication.RelationMutationBatch, error) {
+	total, bytes := 0, 0
+	fits := true
+	for i := range batches {
+		if len(batches[i].Mutations) > replicatedstate.MaxDistinctMutations {
+			fits = false
+		}
+		for _, mutation := range batches[i].Mutations {
+			bytes += estimatedMutationWireBytes(mutation)
+		}
+		total += len(batches[i].Mutations)
+	}
+	if fits && total <= replication.MaxMutations && bytes <= maxTargetBatchEstimatedBytes {
+		return [][]replication.RelationMutationBatch{batches}, nil
+	}
+	var pages [][]replication.RelationMutationBatch
+	var page []replication.RelationMutationBatch
+	pageBytes := 0
+	closePage := func() {
+		if len(page) != 0 {
+			pages = append(pages, page)
+		}
+		page, pageBytes = nil, 0
+	}
+	for i := range batches {
+		relation := batches[i].Relation
+		mutations := batches[i].Mutations
+		start := 0
+		for start < len(mutations) {
+			if len(page) != 0 && page[len(page)-1].Relation == relation {
+				// Continue this relation in a fresh page.
+				closePage()
+			}
+			end, chunkBytes := start, 0
+			for end < len(mutations) && end-start < replicatedstate.MaxDistinctMutations {
+				size := estimatedMutationWireBytes(mutations[end])
+				if size > pagedTargetPageBytes {
+					return nil, fmt.Errorf("%w: one mutation exceeds a page", ErrTransactionMutationLimit)
+				}
+				if pageBytes+chunkBytes+size > pagedTargetPageBytes {
+					break
+				}
+				chunkBytes += size
+				end++
+			}
+			if end == start {
+				closePage()
+				continue
+			}
+			page = append(page, replication.RelationMutationBatch{
+				Relation: relation, Mutations: mutations[start:end:end],
+			})
+			pageBytes += chunkBytes
+			start = end
+		}
+	}
+	closePage()
+	return pages, nil
+}
+
+// targetPageRoot is the chain root every command of a paged target binds.
+func targetPageRoot(id distributedtxn.ID, pages [][]replication.RelationMutationBatch) (distributedtxn.Digest, error) {
+	chain := distributedtxn.TargetPageChainSeed(id)
+	for index, page := range pages {
+		digest, err := replication.TransactionMutationDigest(page)
+		if err != nil {
+			return distributedtxn.Digest{}, err
+		}
+		chain = distributedtxn.AdvanceTargetPageChain(chain, uint64(index), digest)
+	}
+	return distributedtxn.FinishTargetPageChain(chain, uint64(len(pages))), nil
+}
+
+// proposeTargetPage proposes one paged command and returns its result. An
+// ambiguous transport failure retries the identical command: the machine
+// answers a duplicate from its retry witness, so a page never applies twice.
+func (s *ReplicatedShardParticipantStore) proposeTargetPage(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	control distributedtxn.ReplicatedCommand,
+	batches []replication.RelationMutationBatch,
+) (uint32, replicatedstate.TransactionCompletionResult, error) {
+	var last error
+	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, replicatedstate.TransactionCompletionResult{}, err
+		}
+		route, err := s.resolveRoute(snap, groupID)
+		if err != nil {
+			return 0, replicatedstate.TransactionCompletionResult{}, err
+		}
+		cmd, err := s.encodeTargetCommand(route, control, batches)
+		if err != nil {
+			return 0, replicatedstate.TransactionCompletionResult{}, err
+		}
+		s.invokeBeforePropose(control.Operation, groupID, cmd)
+		proposal, err := s.executor.Propose(ctx, route, cmd)
+		if err != nil {
+			if next, ok := s.maybeRefresh(ctx, snap, err); ok {
+				snap = next
+				continue
+			}
+			if isReplicatedRowLockRefusal(err) || isReplicatedWriteConflictRefusal(err) {
+				return 0, replicatedstate.TransactionCompletionResult{}, err
+			}
+			last = err
+			continue
+		}
+		return durableDistributedCompletion(cmd, control, proposal.Completion)
+	}
+	return 0, replicatedstate.TransactionCompletionResult{}, errors.Join(last, ErrStaleGeneration)
+}
+
+// stagePagedTarget stages every page and votes with the last. It returns the
+// vote's result code and completion. A refusal after page 0 leaves earlier
+// pages durable; the caller aborts them.
+func (s *ReplicatedShardParticipantStore) stagePagedTarget(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	stage distributedtxn.ReplicatedCommand,
+	pages [][]replication.RelationMutationBatch,
+) (uint32, replicatedstate.TransactionCompletionResult, pagedTargetProgress, error) {
+	last := uint64(len(pages) - 1)
+	for index := uint64(0); index <= last; index++ {
+		control := stage
+		control.Operation = distributedtxn.ReplicatedStagePrepareTargetPage
+		if index == last {
+			control.Operation = distributedtxn.ReplicatedStagePrepareTarget
+		}
+		control.ExpectedRevision = index
+		control.Page = distributedtxn.TargetPage{Index: index, Paged: true}
+		code, result, err := s.proposeTargetPage(ctx, snap, groupID, control, pages[index])
+		switch {
+		case err != nil:
+			// A refusal before apply changes nothing; an ambiguous error
+			// leaves the progress unknown.
+			return code, result, pagedTargetProgress{revision: index, staged: index, known: index == 0 || isReplicatedRowLockRefusal(err) || isReplicatedWriteConflictRefusal(err)}, err
+		case code != replicatedstate.ResultApplied:
+			if index == 0 {
+				// Page 0's no vote leaves only a released witness.
+				return code, result, pagedTargetProgress{known: true}, nil
+			}
+			// A later no vote advances the revision and keeps the staged
+			// pages for the abort.
+			return code, result, pagedTargetProgress{revision: index + 1, staged: index, known: true}, nil
+		case index == last:
+			return code, result, pagedTargetProgress{revision: index + 2, staged: index + 1, known: true}, nil
+		}
+	}
+	return 0, replicatedstate.TransactionCompletionResult{}, pagedTargetProgress{}, ErrReplicatedTransaction
+}
+
+// pagedTargetProgress is the durable position of a paged target as its
+// stager last saw it, so a resolve needs no recovery read. A resolver
+// without it, or whose position turns out stale, reads the counters.
+type pagedTargetProgress struct {
+	revision uint64
+	staged   uint64
+	released uint64
+	known    bool
+}
+
+// resolvePagedTarget releases (commit) or aborts every remaining page of a
+// paged target, resuming from the durable counters. It reads the target's
+// recovery record once, then follows each completion's revision. A
+// conflict re-reads the record, so a resolve that raced a crash, a leader
+// change or another resolver continues exactly where the target stands.
+// It reports whether the target was paged; an unpaged target is untouched.
+func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	base distributedtxn.ReplicatedCommand,
+	commit bool,
+	progress pagedTargetProgress,
+) (bool, error) {
+	var record replicatedstate.TransactionRecoveryRecord
+	if progress.known {
+		if progress.staged == 0 {
+			// Nothing was staged, or page 0 voted no: nothing to remove.
+			return true, nil
+		}
+		record = replicatedstate.TransactionRecoveryRecord{
+			Paged: true, Revision: progress.revision,
+			PagesStaged: progress.staged, PagesReleased: progress.released,
+		}
+	} else {
+		read, found, err := s.readTargetRecovery(ctx, snap, groupID, base.ID)
+		if err != nil {
+			return false, err
+		}
+		if !found || !read.Paged {
+			return false, nil
+		}
+		record = read
+	}
+	for rereads := 0; ; {
+		if record.State == uint8(distributedtxn.TargetReleased) {
+			if commit && !record.AffectedRowsValid {
+				return true, fmt.Errorf("%w: paged target aborted before commit", ErrReplicatedTransaction)
+			}
+			return true, nil
+		}
+		index, pages := record.PagesReleased, record.PagesStaged
+		if pages == 0 || index >= pages {
+			return true, fmt.Errorf("%w: paged target progress %d/%d", ErrReplicatedTransaction, index, pages)
+		}
+		control := base
+		control.PayloadKind = distributedtxn.ReplicatedPayloadNone
+		control.ExpectedRevision = record.Revision
+		control.Page = distributedtxn.TargetPage{Index: index, Paged: true}
+		final := index+1 == pages
+		switch {
+		case commit && final:
+			control.Operation = distributedtxn.ReplicatedApplyReleaseTarget
+		case commit:
+			control.Operation = distributedtxn.ReplicatedApplyReleaseTargetPage
+		case final:
+			control.Operation = distributedtxn.ReplicatedAbortReleaseTarget
+		default:
+			control.Operation = distributedtxn.ReplicatedAbortReleaseTargetPage
+		}
+		if !commit {
+			control.CommitTimestamp = hlc.Timestamp{}
+		}
+		code, result, err := s.proposeTargetPage(ctx, snap, groupID, control, nil)
+		if err == nil && code == replicatedstate.ResultApplied {
+			record.Revision = result.Revision
+			record.PagesReleased++
+			if final {
+				record.State = uint8(distributedtxn.TargetReleased)
+				record.AffectedRowsValid = result.AffectedRowsValid
+			}
+			continue
+		}
+		if err == nil && code != replicatedstate.ResultTransactionConflict {
+			return true, fmt.Errorf("%w: paged resolve result code %d", ErrReplicatedTransaction, code)
+		}
+		if rereads++; rereads > defaultMaxRetries {
+			return true, errors.Join(err, ErrStaleGeneration)
+		}
+		read, found, readErr := s.readTargetRecovery(ctx, snap, groupID, base.ID)
+		if readErr != nil {
+			return true, errors.Join(err, readErr)
+		}
+		if !found {
+			return true, fmt.Errorf("%w: paged target vanished", ErrReplicatedTransaction)
+		}
+		record = read
+	}
+}
+
+func (s *ReplicatedShardParticipantStore) readTargetRecovery(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	id distributedtxn.ID,
+) (replicatedstate.TransactionRecoveryRecord, bool, error) {
+	route, err := s.resolveRoute(snap, groupID)
+	if err != nil {
+		return replicatedstate.TransactionRecoveryRecord{}, false, err
+	}
+	if s.authority != (serviceauthz.Authority{}) {
+		// Recovery reads run under the gateway's own authority, not the
+		// session's.
+		if ctx, err = serviceauthz.WithAuthority(ctx, s.authority); err != nil {
+			return replicatedstate.TransactionRecoveryRecord{}, false, err
+		}
+	}
+	result, err := s.executor.ReadTransactionRecovery(ctx, route, replicatedstate.TransactionRecoveryReadRequest{
+		Kind: replicatedstate.TransactionRecoveryLookupTarget, ID: id,
+		MinimumApplied: 1, MaxRows: 1, MaxBytes: replicatedstate.TransactionRecoverySummaryBytes,
+	})
+	if err != nil {
+		return replicatedstate.TransactionRecoveryRecord{}, false, err
+	}
+	if len(result.Records) == 0 {
+		return replicatedstate.TransactionRecoveryRecord{}, false, nil
+	}
+	return result.Records[0], true, nil
+}

@@ -234,17 +234,18 @@ stages mutations and checks constraints before commit.
 | `INSERT ... SELECT` | `DO NOTHING` is supported. `DO UPDATE` returns `0A000`. |
 | `UPDATE`, `DELETE`, `MERGE` | The gateway also maintains global indexes. [Mutation tests](../../gateway/replicated_sql_dml_test.go) cover ordering and limits. |
 | Row locks | `NOWAIT` fails immediately. `SKIP LOCKED` omits locked rows. |
-| `COPY FROM STDIN` | Up to 256 rows in one default autocommit import. Larger imports return `54000`. |
+| `COPY FROM STDIN` | One atomic autocommit import of any row count, within the transaction bounds below. |
 
-For larger imports, setting `vibedb.copy_chunk_rows` to a positive value
-outside an explicit transaction enables chunked commits. Earlier chunks
-can remain committed if a later chunk fails. Check the imported keys
-before resuming.
+Setting `vibedb.copy_chunk_rows` to a positive value outside an explicit
+transaction commits a large import in separate chunks instead. Earlier
+chunks can remain committed if a later chunk fails. Check the imported
+keys before resuming.
 
-A transaction can write up to 256 rows per table per shard group. The
-statement that would exceed it returns `54000` with `gateway:
-distributed transaction exceeds the mutation bound`. Reduce the batch
-size before retrying. By default the coordinator allows five minutes idle
+A transaction has no per-table or per-shard row limit: a shard group's
+writes that do not fit one replicated command commit as paged targets.
+The gateway holds the write set in memory, up to 65,536 keys and 64 MiB
+per transaction by default; the statement that would exceed it returns
+`54000`. By default the coordinator allows five minutes idle
 and thirty minutes total. Expiry returns `25P03`. Without the replicated
 catalog the gateway rejects multi-statement write transactions and
 `COPY FROM`.

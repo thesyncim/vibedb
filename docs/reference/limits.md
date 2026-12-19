@@ -169,7 +169,7 @@ can produce many runs even if the final result contains few rows.
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
 | File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
-| RF3 cluster | 256 distinct row mutations per table per shard group. The statement or default `COPY FROM STDIN` that would exceed it returns `54000`, and the `COPY` commits nothing. | hard |
+| RF3 cluster | No per-table or per-shard row limit: a shard group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). The gateway holds an interactive transaction's write set in memory, up to 65,536 keys and 64 MiB; the statement or default `COPY FROM STDIN` that would exceed it returns `54000` and commits nothing. | default |
 | Savepoints per transaction | 64 | hard |
 
 [Large transactions](../transactions.md#large-transactions) also
@@ -219,7 +219,7 @@ the combined 50,000-row allowance if all rows are returned.
 | RF3 batch point-read charge | 826 B + 2 × the fixed result header (4 B count, the found bitmap, 4 B per point) + 16,382 B at admission; before each value is copied, its bytes once for the response frame plus any result-buffer growth it forces (at most twice the larger of the old capacity and the new length, + 8,191 B). The request's result ceiling is a bound, never a charge | invariant |
 | RF3 SQL point-read charge | the tier reservation (first tier 1 MiB); the located row's value bytes are added before it is copied, never the relation's document bound. A reservation larger than the SQL budget is refused as a buffer bound; a full budget as an admission bound | invariant |
 | RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
-| Replicated command / result / user relations / mutations / distinct mutations per table-group | 16 MiB / 16 MiB / 59 / 65,536 / 256 (`MaxDistinctMutations`) | hard |
+| Replicated command / result / user relations / mutations / distinct mutations per table-group | 16 MiB / 16 MiB / 59 / 65,536 / 256 (`MaxDistinctMutations`) per command; a transaction target spans as many commands (pages) as it needs | hard |
 | Request-ledger admission per request | head + open-request row + plan + largest wave command + fixed future rows: 11,317 B for the two-target test write, so the development budget (64 MiB capacity, 8 MiB cleanup reserve) admits 5,188 concurrent requests | derived |
 | Exactly-once sessions | 128 per development group, up to 1,048,576 (`max_sessions`) | default / hard |
 | Active execution pins | 1,048,576 per ledger-home group (`MaxActiveExecutionPins`), one per pin session | hard |

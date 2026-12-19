@@ -16,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -372,18 +371,6 @@ func (s *postgresSession) AutocommitWrites() bool {
 }
 func (s *postgresSession) DirectAutocommit() bool {
 	return s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write != nil
-}
-
-// CopyRowLimit implements pgwire.BackendCopyRowLimit. An interactive
-// transaction commits at most replicatedstate.MaxDistinctMutations writes per
-// table per shard group; past that its COMMIT fails. Bounding a COPY by the
-// per-group cap keeps every load committable however its rows spread, so a
-// larger load is refused up front instead of failing at COMMIT.
-func (s *postgresSession) CopyRowLimit() int {
-	if s.backend != nil && s.backend.DistributedTxn != nil {
-		return replicatedstate.MaxDistinctMutations
-	}
-	return 0
 }
 
 // SetReadPolicy implements pgwire.BackendSessionReadPolicySetter. Follower

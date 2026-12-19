@@ -855,7 +855,23 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
-	return writeCompletion(p.execAutoCommitWrite(ctx, args))
+	result, err := p.execAutoCommitWrite(ctx, args)
+	if s.backend != nil && s.backend.DistributedTxn != nil && autocommitNeedsPagedTransaction(err) {
+		// The one-request path holds one command per target. A larger
+		// statement runs in its own interactive transaction, whose paged
+		// two-phase commit has no size ceiling.
+		return p.execDistributedWrite(ctx, args, image)
+	}
+	return writeCompletion(result, err)
+}
+
+// autocommitNeedsPagedTransaction reports a durable autocommit refusal that
+// proves nothing was staged and that only the write's size stood in the way.
+func autocommitNeedsPagedTransaction(err error) bool {
+	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		return false
+	}
+	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct

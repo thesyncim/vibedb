@@ -57,6 +57,12 @@ var (
 	// ErrCommitOutcomeUnknown is returned when a commit decision or 1PC apply
 	// could not be confirmed committed or aborted after submission.
 	ErrCommitOutcomeUnknown = errors.New("distributed transaction commit outcome unknown")
+
+	// ErrSingleGroupNeedsTwoPhase is returned by a SingleGroupCommitter,
+	// before anything is proposed, when the group's write set needs more
+	// than one replicated command. The coordinator then commits the group
+	// with two-phase commit, whose paged prepare has no size ceiling.
+	ErrSingleGroupNeedsTwoPhase = errors.New("distributed transaction single-group write set needs two-phase commit")
 )
 
 // TxnDecisionStatus represents the durable coordinator decision state of an

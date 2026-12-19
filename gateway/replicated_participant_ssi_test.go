@@ -782,7 +782,7 @@ func TestLiveRF3RepeatableReadDoesNotFalselyAbortOnReadOnlyModification(t *testi
 	}
 }
 
-func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
+func TestLiveRF3AtomicSSILargeReadSet(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
 	ctx, err := serviceauthz.WithAuthority(context.Background(), h.userAuth)
 	if err != nil {
@@ -791,7 +791,7 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 	_, _, autocommitSrv := h.openGatewayStack(t)
 	autoSess := openSQLDiagnosticWireSession(t, autocommitSrv)
 
-	const totalReadKeys = replicatedstate.MaxDistinctMutations + 6 // 70 read keys > 64 limit
+	const totalReadKeys = replicatedstate.MaxDistinctMutations + 6 // more checks than one command page holds
 	keys := discoverShardKeys(t, h, "left", totalReadKeys+1)
 	writePK := keys[totalReadKeys]
 	readPKs := keys[:totalReadKeys]
@@ -809,9 +809,9 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 	encodedWrite := EncodeDistributedKey("messages", writePK)
 	iso := distributedtxn.IsolationSerializable
 
-	// 1. Unmodified read set > MaxDistinctMutations commits cleanly with exactly
-	// MaxDistinctMutations (64) mutations in the Raft command (1 write + 63 checks)
-	// and remaining 7 validated via fallback point-batch read.
+	// 1. An unmodified read set larger than one command commits cleanly: the
+	// single group leaves the one-round path and every check is replicated,
+	// none falls back to a point read.
 	tx1, err := h.coord.BeginWithOptions(ctx, distributedtxn.BeginOptions{Isolation: &iso})
 	if err != nil {
 		t.Fatal(err)
@@ -824,18 +824,21 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 	}
 	var observedMutCount atomic.Int32
 	h.participants.setBeforeProposeHook(func(op distributedtxn.ReplicatedOperation, groupID uint64, cmd []byte) {
-		if op == distributedtxn.ReplicatedApplySingleTarget && groupID == h.leftGroup {
+		if groupID == h.leftGroup && op != distributedtxn.ReplicatedApplyReleaseTarget && op != distributedtxn.ReplicatedApplyReleaseTargetPage {
 			muts := inspectCommandMutations(t, cmd)
 			assertNoDuplicateMutationKeys(t, muts)
-			observedMutCount.Store(int32(len(muts)))
+			if len(muts) > replicatedstate.MaxDistinctMutations {
+				t.Errorf("one command carries %d mutations", len(muts))
+			}
+			observedMutCount.Add(int32(len(muts)))
 		}
 	})
 	if _, err := tx1.Commit(ctx); err != nil {
-		t.Fatalf("tx1 Commit (>MaxDistinctMutations) err = %v, want nil", err)
+		t.Fatalf("tx1 Commit (large read set) err = %v, want nil", err)
 	}
 	h.participants.setBeforeProposeHook(nil)
-	if got := int(observedMutCount.Load()); got != replicatedstate.MaxDistinctMutations {
-		t.Fatalf("1PC wire mutation count = %d, want exactly MaxDistinctMutations (%d)", got, replicatedstate.MaxDistinctMutations)
+	if got := int(observedMutCount.Load()); got != totalReadKeys+1 {
+		t.Fatalf("replicated mutation count = %d, want every check and the write (%d)", got, totalReadKeys+1)
 	}
 
 	// 2. Concurrent write to an overflow key (outside the first 63 atomic checks) is caught by fallback.
@@ -849,14 +852,14 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 	if err := tx2.Put(ctx, h.leftGroup, encodedWrite, []byte(fmt.Sprintf(`{"id":%q,"n":3}`, writePK))); err != nil {
 		t.Fatal(err)
 	}
-	// Insert the very last absent read key (index 69, in fallbackReadKeys).
+	// Insert the very last absent read key, which lands in a later page.
 	wireRequireOK(t, autoSess.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 999)`, readPKs[totalReadKeys-1])), 'I')
 	if _, err := tx2.Commit(ctx); !errors.Is(err, distributedtxn.ErrSerializationFailure) {
 		t.Fatalf("tx2 Commit (overflow key modified) err = %v, want ErrSerializationFailure", err)
 	}
 
-	// 3. Concurrent write to one of the first 63 keys injected right inside beforePropose
-	// is caught atomically inside Raft Apply.
+	// 3. Concurrent write to one of the first keys injected right inside
+	// beforePropose is caught atomically inside Raft Apply.
 	tx3, err := h.coord.BeginWithOptions(ctx, distributedtxn.BeginOptions{Isolation: &iso})
 	if err != nil {
 		t.Fatal(err)
@@ -867,8 +870,9 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 	if err := tx3.Put(ctx, h.leftGroup, encodedWrite, []byte(fmt.Sprintf(`{"id":%q,"n":4}`, writePK))); err != nil {
 		t.Fatal(err)
 	}
+	var injected atomic.Bool
 	h.participants.setBeforeProposeHook(func(op distributedtxn.ReplicatedOperation, groupID uint64, cmd []byte) {
-		if op == distributedtxn.ReplicatedApplySingleTarget && groupID == h.leftGroup {
+		if (op == distributedtxn.ReplicatedApplySingleTarget || op == distributedtxn.ReplicatedStagePrepareTargetPage) && groupID == h.leftGroup && !injected.Swap(true) {
 			wireRequireOK(t, autoSess.query(t, fmt.Sprintf(`UPDATE messages SET n = 555 WHERE id = '%s'`, readPKs[0])), 'I')
 		}
 	})
@@ -877,9 +881,8 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 	}
 	h.participants.setBeforeProposeHook(nil)
 
-	// 4. 2PC ValidateReads with > MaxDistinctMutations read keys on a read-only group:
-	// first 64 checks execute atomically in check-only ReplicatedApplySingleTarget,
-	// remaining 6 fall back cleanly to point-batch validation.
+	// 4. 2PC ValidateReads with more read keys than one command holds, on a
+	// read-only group: every check runs in a check-only command.
 	rightWriteKey := EncodeDistributedKey("messages", h.rightKey)
 	tx4, err := h.coord.BeginWithOptions(ctx, distributedtxn.BeginOptions{Isolation: &iso})
 	if err != nil {
@@ -896,15 +899,15 @@ func TestLiveRF3AtomicSSIMaxDistinctMutationsFallback(t *testing.T) {
 		if op == distributedtxn.ReplicatedApplySingleTarget && groupID == h.leftGroup {
 			muts := inspectCommandMutations(t, cmd)
 			assertNoDuplicateMutationKeys(t, muts)
-			validateMutCount.Store(int32(len(muts)))
+			validateMutCount.Add(int32(len(muts)))
 		}
 	})
 	defer h.participants.setBeforeProposeHook(nil)
 	if _, err := tx4.Commit(ctx); err != nil {
 		t.Fatalf("tx4 2PC Commit (>MaxDistinctMutations ValidateReads) err = %v, want nil", err)
 	}
-	if got := int(validateMutCount.Load()); got != replicatedstate.MaxDistinctMutations {
-		t.Fatalf("2PC ValidateReads wire mutation count = %d, want exactly MaxDistinctMutations (%d)", got, replicatedstate.MaxDistinctMutations)
+	if got := int(validateMutCount.Load()); got != totalReadKeys {
+		t.Fatalf("2PC ValidateReads wire mutation count = %d, want every read (%d)", got, totalReadKeys)
 	}
 
 	// 5. Savepoint rollback discards rolled-back reads so they are NOT falsely checked at commit.

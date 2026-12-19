@@ -2436,6 +2436,10 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 			maxIntentRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 			for {
 				err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents)
+				if errors.Is(err, ErrSingleGroupNeedsTwoPhase) {
+					// Nothing was proposed; continue with two-phase commit.
+					break
+				}
 				if err == nil {
 					t.clearLocalStateLocked()
 					t.state.Store(uint32(txnCommitted))
