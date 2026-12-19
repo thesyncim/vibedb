@@ -52,21 +52,20 @@ the tests establish.
 
 ## What each page gives you
 
-Each distributed design page opens with the invariant it protects and
-closes with the tests that pin it, named by file and function. Use the
-invariant to decide whether an observation is a bug, and the tests to see
-the claim exercised.
+Each page below opens with the invariant it protects and names the tests
+that pin it by file and function. Use the invariant to decide whether an
+observation is a bug, and the tests to see the claim exercised.
 
 | Page | Invariant, in one line |
 | --- | --- |
 | [Replication](replication.md) | A write is acknowledged only after a majority has it on durable storage. |
 | [Routing](routing.md) | A replica admits a command only if its fence matches the replica's current one. |
-| [Exactly-once writes](exactly-once-writes.md) | One request identity has at most one outcome. |
-| [Distributed transactions](distributed-transactions.md) | The groups a transaction touches all publish its rows or none do. |
-| [Reads and time](reads-and-time.md) | A strong read returns every write acknowledged before it began. |
-| [Topology changes](topology-changes.md) | Each key range has exactly one serving group at every log index. |
+| [Exactly-once writes](exactly-once-writes.md) | One request identity has at most one outcome, and a retry never applies it twice. |
+| [Distributed transactions](distributed-transactions.md) | The groups a coordinated write touches all publish its rows or none do. |
+| [Reads and time](reads-and-time.md) | A strong read returns every write acknowledged before it began, for each group it touches. |
+| [Topology changes](topology-changes.md) | Each key range has exactly one serving group in any catalog generation. |
 | [Online promotion](online-promotion.md) | At most one side accepts writes at any moment. |
-| [Security](security.md) | An operation runs only for a proven identity that holds its capability. |
+| [Security](security.md) | An operation runs only for a proven identity whose policy grants its capability. |
 
 ## Core glossary
 
