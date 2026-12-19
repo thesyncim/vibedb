@@ -1,6 +1,6 @@
 # Online scale in and out qualification
 
-[Benchmark methods](README.md) · [Qualification workflows](../qualification/README.md)
+[Documentation](../README.md) / [Benchmark recipes](README.md) · [Qualification workflows](../qualification/README.md)
 
 The Linux test `TestSeamlessScaleInOutProcessQualification` keeps SQL
 and native clients active while a cluster grows from three nodes to four

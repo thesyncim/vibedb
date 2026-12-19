@@ -1,6 +1,6 @@
 # Compare two builds on physical nodes
 
-[Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-fused-node-comparison.py)
+[Documentation](../README.md) / [Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-fused-node-comparison.py)
 
 Use this test when a change affects how a node hosts several replica
 groups. Run the same workload with each revision first in turn. The

@@ -1,6 +1,6 @@
 # Isolate checksum loop alignment
 
-[Benchmark recipes](../../../README.md)
+[Documentation](../../../../README.md) / [Benchmark recipes](../../../README.md)
 
 A small change in an unrelated function can move a hot loop across a
 cache-line boundary. Use these frozen inputs to check whether a packed

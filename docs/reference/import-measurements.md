@@ -1,6 +1,6 @@
 # PostgreSQL import measurements
 
-[Reference](README.md) · [Command line](cli.md#import-pg_dump-streaming-loader) · [Benchmark recipes](../benchmarks/README.md)
+[Documentation](../README.md) / [Reference](README.md) · [Command line](cli.md#import-pg_dump-streaming-loader) · [Benchmark recipes](../benchmarks/README.md)
 
 These historical runs help explain when bulk import saves work.
 They used an Apple M4 Max with 16 cores, macOS and APFS. The host

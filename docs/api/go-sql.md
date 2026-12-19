@@ -1,6 +1,6 @@
 # Use database/sql and Bun
 
-[API guides](README.md) / [Go sessions](sql.md)
+[Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
 For a standard `*sql.DB`, import `github.com/thesyncim/vibedb/sql/driver`
 and call `driver.OpenPool(path)` or `driver.OpenMemory()`. The memory pool
@@ -91,7 +91,7 @@ the driver returned for each case.
 
 | Cause | `errors.Is` target | Message |
 | --- | --- | --- |
-| Duplicate primary key | `driver.ErrDuplicatePrimaryKey` | `vibedb: INSERT primary key already exists` |
+| Duplicate primary key | `driver.ErrDuplicatePrimaryKey` | `vibedb: INSERT primary key already exists: ...` |
 | Duplicate value in a unique column | `driver.ErrUniqueConstraint` | `vibedb: unique index constraint violation: index "p_uq_1" on table "p"` |
 | Failed `CHECK` | `driver.ErrCheckViolation` | `vibedb: CHECK constraint violated: (n >= 0)` |
 | Missing parent row | `driver.ErrForeignKeyViolation` | `vibedb: foreign key constraint violation: insert or update on table "c" violates foreign key constraint "c_p_fkey" referencing "p"` |
@@ -192,7 +192,7 @@ UTF-8 strings and byte slices, `query.Number` and numeric
 | SQL text and placeholders | 16 MiB and 65,536 `?` placeholders, or numbered placeholders up to `$65535` |
 | Parameters | 4 MiB each, 16 MiB total |
 | Primary key and document | 256 bytes and 4 MiB respectively |
-| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table. That page lists the commits that keep a smaller bound. |
+| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions). On Unix, a table's pending rows spill to a file past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. That page lists the commits that keep a smaller bound. |
 | Clause items | 1,024 |
 | Default result and intermediate storage | 100,000 rows, 64 MiB result, 64 MiB intermediates |
 

@@ -1,6 +1,6 @@
 # Track a job and cancel it safely
 
-[API guides](README.md) · [Schema changes](../operations/schema-rollouts.md) · [PostgreSQL clients](pgwire.md#cluster-schema-changes)
+[Documentation](../README.md) / [API guides](README.md) · [Schema changes](../operations/schema-rollouts.md) · [PostgreSQL clients](pgwire.md#cluster-schema-changes)
 
 An index build is taking longer than expected. Before starting another
 build, find the first one. It might be waiting behind another change,

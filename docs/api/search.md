@@ -4,7 +4,8 @@
 
 Use a `tin` index when you want to find words in a string column and
 rank the matches. This guide searches two product descriptions. It
-runs in memory or in a file catalog. For spelling similarity, vectors
+runs in a memory session, a file session or through the cluster's
+PostgreSQL endpoint. For spelling similarity, vectors
 or PostgreSQL text operators, [choose a different index](#vector-hybrid-postgresql-fts-trigram-and-range-engines).
 
 For a complete program, run `go run ./examples/search` from the
@@ -85,10 +86,11 @@ to remove this index after the examples.
 | --- | --- |
 | `query: ==> over /body requires a tin index over that path (CREATE INDEX ... USING tin)` | The column has no `tin` index, or it was dropped. |
 | `query: ==> over /body: invalid TINQL query: tinql at byte 10: expected a query term` | The expression is incomplete, here `'luxury AND'`. The byte offset points into the expression. |
-| `query: ==> over /body: invalid TINQL query: tinql at byte 9: unclosed phrase` | A phrase is missing its closing quote. |
+| `query: ==> over /body: invalid TINQL query: tinql at byte 7: unclosed phrase` | A phrase is missing its closing quote, here `'"luxury'`. |
 | `sql: ... SCORE() requires a ==> full-text predicate in the statement` | `SCORE()` appears without a search. |
 | `sql: ... SCORE() needs exactly one ==> predicate in the statement` | A ranked query has two searches. Put both conditions in one expression. |
 | `sql: ... USING tin indexes one text path; compound full-text indexes are not supported` | The index names two columns. |
+| `query: ==> full-text match is not supported over a bare segment; query an in-memory table snapshot` (`XX000`) | **Known defect:** on the [development cluster](../operations/local-cluster.md), the search is combined with `id = ...` on the primary key. `id IN (...)` and a key range such as `id >= 2 AND id <= 2` work. |
 
 An empty expression matches nothing and returns no error.
 

@@ -1,6 +1,6 @@
 # Connect two Go processes
 
-[API guides](README.md) / [Go sessions](sql.md)
+[Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
 The [native wire protocol](../reference/native-wire.md) needs a
 dedicated connection. Both peers must support the same protocol version.

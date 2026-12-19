@@ -14,7 +14,7 @@ as in `"a1"`.
 | Difference | What happens |
 | --- | --- |
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
-| Dates and UUIDs | `DATE`, `TIME`, `UUID` and `INTERVAL` columns store text and accept any string. `TIMESTAMP` and `TIMESTAMPTZ` columns reject text that is not a timestamp. |
+| Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
 | Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
@@ -550,6 +550,7 @@ b <> 0)` never divides by zero. Three shapes still return `0A000`:
 ```sql
 SELECT SUM(doubled) FROM (SELECT balance * 2 AS doubled FROM accounts) AS q;
 ```
+
 [Trigger summaries](#transition-tables) have separate numeric rules.
 
 | Result | Functions |
@@ -733,7 +734,7 @@ catch an audit error after its own changes roll back.
 | Statement text and parameters | 16 MiB. 65,536 `?` placeholders, `$n` up to `$65535` through `database/sql`, and 32,767 bound parameters per PostgreSQL wire statement |
 | Nesting | Depth 64, subqueries 32 |
 | Clause lists and savepoints | 1,024 items per list and 64 savepoints |
-| File-backed SQL writes | No row or table count limit per statement or transaction, up to 1 GiB of pending rows per table. [Large transactions](../transactions.md#large-transactions) lists the commits that keep a smaller bound. |
+| File-backed SQL writes | No row or table count limit per statement or transaction. On Unix, a table's pending rows spill to a file past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. [Large transactions](../transactions.md#large-transactions) lists the commits that keep a smaller bound. |
 | Materialized result | 100,000 rows or 64 MiB by default |
 
 See the [limits reference](limits.md#query-sql-and-pgwire) for other

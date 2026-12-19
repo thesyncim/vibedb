@@ -1,6 +1,6 @@
 # Find similar rows with a vector index
 
-[API guides](README.md) · [Choosing an index](../reference/sql.md#choose-an-index) · [Full-text search](search.md)
+[Documentation](../README.md) / [API guides](README.md) · [Choosing an index](../reference/sql.md#choose-an-index) · [Full-text search](search.md)
 
 A vector search ranks rows by the distance between a stored `VECTOR`
 column and a query vector. VibeDB stores and compares the vectors; your

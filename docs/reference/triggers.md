@@ -1,6 +1,6 @@
 # Triggers
 
-[SQL reference](sql.md) / [Procedures](procedures.md)
+[Documentation](../README.md) / [Reference](README.md) · [SQL reference](sql.md) · [Procedures](procedures.md)
 
 A trigger runs in the transaction that changed the table. An unhandled
 error rolls back the statement, including writes made by other triggers
@@ -21,9 +21,15 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
   support a subset of PL/pgSQL and exclude dynamic SQL.
 - [Transition tables](#transition-tables) belong to one event. Buffered
   joins and grouped summaries each have a 64 MiB intermediate limit.
-- On a local table with triggers, `INSERT ... SELECT`, `ON CONFLICT`,
-  `UPDATE ... FROM`, `DELETE ... USING` and a `WHERE` with a subquery
-  or a computed expression (such as `id % 7 = 1`) fail with `0A000`. Resolve the rows first and write them by key.
+- On a local table, these statements fail with `0A000` (`trigger actions
+  require a plain INSERT, UPDATE or DELETE`) when they fire a trigger that
+  rewrites a row or writes an audit row, or any `DELETE` trigger:
+  `INSERT ... SELECT`, `ON CONFLICT DO UPDATE`, `UPDATE ... FROM`,
+  `DELETE ... USING`, and an `UPDATE` or `DELETE` whose `WHERE` has a
+  subquery or a computed expression such as `id % 7 = 1`. Resolve the
+  rows first and write them by key. `ON CONFLICT DO NOTHING` is accepted.
+  An `INSERT` or `UPDATE` trigger that only raises errors, like the
+  validator below, accepts all of them.
 
 ## Choose when to fire
 
