@@ -1336,8 +1336,14 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 				walkScalar(sc.Left)
 				walkScalar(sc.Right)
 			case sqlast.ScalarAggregate:
+				// Argument (Path or Left), FILTER (Right) and ordered
+				// input (Whens) all read input rows.
 				addPath(sc.Path)
 				walkScalar(sc.Left)
+				walkScalar(sc.Right)
+				for _, arm := range sc.Whens {
+					walkScalar(arm.Match)
+				}
 			case sqlast.ScalarCase:
 				walkScalar(sc.Left)
 				walkScalar(sc.Else)

@@ -523,18 +523,66 @@ func (p *Parser) scalarFromColumn(col ResultColumn) *ScalarExpr {
 	if col.Agg != AggNone {
 		kind = ScalarAggregate
 	}
-	node := p.newScalar(kind, col.Pos)
-	node.Path, node.Agg = col.Path, col.Agg
 	if col.Agg != AggNone {
-		node.TypedConstant = col.AggDistinct
-		if col.AggSeparator != "" {
-			node.Value = Operand{Kind: OperandString, Text: col.AggSeparator, Pos: col.Pos}
-		}
-		if len(col.AggOrder) > 0 {
-			node.Whens = p.encodeAggOrderWhens(col.AggOrder)
-		}
+		return p.newAggregateCall(col.Agg, col.Pos, col.Path, nil, col.AggDistinct, col.AggSeparator, col.AggOrder, col.AggFilter)
+	}
+	node := p.newScalar(kind, col.Pos)
+	node.Path = col.Path
+	return node
+}
+
+// newAggregateCall builds the scalar form of one aggregate call, the shape
+// PostgreSQL plans as an Agg over a projection of its inputs. A plain-path
+// argument stays in Path; any other argument expression is Left and is
+// evaluated per input row before the reduction. FILTER is Right, wrapped as a
+// predicate node. Walkers that descend Left and Right therefore see every
+// input reference of the call.
+func (p *Parser) newAggregateCall(
+	agg AggKind,
+	pos int,
+	path *PathExpr,
+	arg *ScalarExpr,
+	distinct bool,
+	sep string,
+	order []WindowOrderTerm,
+	filter *Expr,
+) *ScalarExpr {
+	node := p.newScalar(ScalarAggregate, pos)
+	node.Agg, node.Path, node.Left = agg, path, arg
+	node.TypedConstant = distinct
+	if sep != "" {
+		node.Value = Operand{Kind: OperandString, Text: sep, Pos: pos}
+	}
+	if len(order) > 0 {
+		node.Whens = p.encodeAggOrderWhens(order)
+	}
+	if filter != nil {
+		node.Right = p.newScalarPredicate(filter, filter.Pos)
 	}
 	return node
+}
+
+// parseAggregateFilter parses an optional FILTER (WHERE ...) clause after an
+// aggregate call's argument list.
+func (p *Parser) parseAggregateFilter() (*Expr, error) {
+	if !tokenTextEqual(p.tok, "FILTER") {
+		return nil, nil
+	}
+	p.advance() // FILTER
+	if err := p.expect(tokLParen, "'(' after FILTER"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword(kwWhere, "WHERE inside FILTER (...)"); err != nil {
+		return nil, err
+	}
+	filter, err := p.parseExpr(ctxWhere)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect(tokRParen, "')' after FILTER (WHERE ...)"); err != nil {
+		return nil, err
+	}
+	return filter, nil
 }
 
 func (p *Parser) encodeAggOrderWhens(order []WindowOrderTerm) []ScalarWhen {
@@ -1062,24 +1110,11 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		if err != nil {
 			return nil, err
 		}
-		if argScalar != nil {
-			return nil, newFeatureNotSupportedError(
-				p.lx.src, argScalar.Pos,
-				"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
-			)
+		filter, err := p.parseAggregateFilter()
+		if err != nil {
+			return nil, err
 		}
-		if distinctPos >= 0 && agg <= AggMax {
-			return nil, p.errfAt(distinctPos, "%s(DISTINCT ...) is not supported: the engine's reductions have no distinct variant", agg)
-		}
-		node := p.newScalar(ScalarAggregate, head.pos)
-		node.Agg, node.Path = agg, path
-		node.TypedConstant = distinctPos >= 0
-		if aggSep != "" {
-			node.Value = Operand{Kind: OperandString, Text: aggSep, Pos: head.pos}
-		}
-		if len(aggOrder) > 0 {
-			node.Whens = p.encodeAggOrderWhens(aggOrder)
-		}
+		node := p.newAggregateCall(agg, head.pos, path, argScalar, distinctPos >= 0, aggSep, aggOrder, filter)
 		return node, nil
 	case aggHeadOnly:
 		path, err := p.continuePath(head, false)

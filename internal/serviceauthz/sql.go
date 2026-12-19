@@ -106,6 +106,11 @@ func (w *authorizationSQLParser) selectHasMutationCTE(s *sqlast.SelectStmt) bool
 		if w.exprHasMutationCTE(col.AggFilter) || w.scalarHasMutationCTE(col.Scalar) {
 			return true
 		}
+		for _, term := range col.AggOrder {
+			if w.scalarHasMutationCTE(term.Scalar) {
+				return true
+			}
+		}
 	}
 	for index := range s.OrderBy {
 		if w.scalarHasMutationCTE(s.OrderBy[index].Scalar) {

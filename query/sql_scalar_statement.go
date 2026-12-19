@@ -665,6 +665,15 @@ func scalarHasAggregate(expr *sqlast.ScalarExpr) bool {
 	return false
 }
 
+// scalarAggregateExtended reports whether an aggregate call carries more than
+// one plain-path reduction: an argument expression, FILTER, DISTINCT, ordered
+// input, a separator, or an extended aggregate kind.
+func scalarAggregateExtended(expr *sqlast.ScalarExpr) bool {
+	return expr.Left != nil || expr.Right != nil || expr.TypedConstant ||
+		len(expr.Whens) != 0 || expr.Value.Text != "" ||
+		expr.Agg > sqlast.AggMax
+}
+
 func exprPredicateHasAggregate(expr *sqlast.Expr) bool {
 	if expr == nil {
 		return false
@@ -724,6 +733,13 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 	case sqlast.ScalarPath:
 		return r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
 	case sqlast.ScalarAggregate:
+		if scalarAggregateExtended(expr) {
+			// The grouped scan reduces one plain path per dependency; an
+			// argument expression, FILTER, DISTINCT or ordered input it
+			// cannot carry must not be silently dropped.
+			return 0, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos,
+				"an expression over a DISTINCT, FILTER or ordered aggregate is not supported yet; select the aggregate as its own column")
+		}
 		return r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 	case sqlast.ScalarLiteral:
 		representation := OutputJSON

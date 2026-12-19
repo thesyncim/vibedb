@@ -703,6 +703,9 @@ func appendSelectRBACRequirements(
 				if st.Columns[i].AggFilter != nil {
 					walkExpr(st.Columns[i].AggFilter)
 				}
+				for _, term := range st.Columns[i].AggOrder {
+					walkScalar(term.Scalar)
+				}
 			}
 			return nil
 		})
