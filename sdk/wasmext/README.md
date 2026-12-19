@@ -1,6 +1,6 @@
 # Write a TinyGo WebAssembly function
 
-[Embedded SQL](../../docs/api/sql.md#extending-sql) · [Host runtime](../../internal/wasmext/)
+[Documentation](../../docs/README.md) · [Embedded SQL](../../docs/api/sql.md#extending-sql) · [Host runtime](../../internal/wasmext/)
 
 Start with [math_batch](examples/math_batch/). Its integer kernel turns
 `[1, 2, 3]` into `[10, 13, 16]` with one call across the WebAssembly boundary.
@@ -33,6 +33,13 @@ tinygo build \
   -o myext.wasm \
   ./sdk/wasmext/examples/math_batch
 ```
+
+The TinyGo release must support the Go version in the repository's
+`go.mod`, which is 1.27. TinyGo 0.41.1 stops with `requires go version
+1.19 through 1.26, got go1.27`, and pointing it at Go 1.26 fails with
+`go.mod requires go >= 1.27`. The host tests in `internal/wasmext` do not
+need TinyGo: they load the prebuilt guest
+`internal/wasmext/testdata/tinygo_math_batch.wasm`.
 
 With `-gc=leaking`, TinyGo never reclaims guest heap allocations.
 The [SDK helpers](abi.go) reuse a fixed buffer. Keep callbacks free of
