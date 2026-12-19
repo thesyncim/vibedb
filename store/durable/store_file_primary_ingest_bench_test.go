@@ -72,6 +72,7 @@ func BenchmarkIngestSorted(b *testing.B) {
 		width = n
 	}
 	const segmentBytes = 32 << 20
+	chunks := os.Getenv("VIBEDB_INGEST_BENCH_CHUNKS") != ""
 	rowBytes := uint64(16 + width)
 	rows := uint64(totalMB) << 20 / rowBytes
 	b.SetBytes(int64(rows * rowBytes))
@@ -103,7 +104,28 @@ func BenchmarkIngestSorted(b *testing.B) {
 		for src.next < rows {
 			segStart, before := time.Now(), src.bytes
 			src.end = min(rows, src.next+segmentBytes/rowBytes)
-			if _, err := coll.IngestSorted(src); err != nil {
+			if chunks {
+				// The chunk path: 64-row write batches, as before sorted
+				// ingest.
+				for done := false; !done; {
+					err := coll.Update(func(batch *WriteBatch) error {
+						for range 64 {
+							key, value, _, ok, err := src.Next()
+							if err != nil || !ok {
+								done = true
+								return err
+							}
+							if err := batch.Put(key, value); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			} else if _, err := coll.IngestSorted(src); err != nil {
 				b.Fatal(err)
 			}
 			if err := coll.CheckpointRedoOwned(); err != nil {
