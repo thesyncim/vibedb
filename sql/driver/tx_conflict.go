@@ -115,6 +115,14 @@ func (c *txConflictClock) recordWriteIfNoActive() bool {
 	return true
 }
 
+// spilledWriteKeys presents a spilled write set's keys to the clock.
+type spilledWriteKeys struct{ set *txSpillSet }
+
+func (s spilledWriteKeys) Len() int { return int(s.set.count) }
+func (s spilledWriteKeys) Key(index int) []byte {
+	return byteview.Bytes(s.set.keyOf(s.set.entry(uint64(index))))
+}
+
 type seedBinaryKeys []seedDocument
 
 func (s seedBinaryKeys) Len() int             { return len(s) }
@@ -150,6 +158,12 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 				return
 			}
 		}
+		return
+	}
+	if state.writes.spill != nil {
+		// Recording every key, including ones the transaction inserted and
+		// then deleted, is conservative and holds no per-key memory.
+		c.recordBinary(spilledWriteKeys{state.writes.spill})
 		return
 	}
 	var stack [16]string

@@ -167,10 +167,19 @@ hash index. Rows are written with `pwrite` and read through a read-only
 mapping whose resident pages are released as reads accumulate, so a
 transaction of any size runs in about the same memory as a small one:
 
-| Transaction (one table, 200-byte rows) | Spill file | Heap | RSS while writing |
+| 1M rows, one table, 200-byte rows | Spill file | Heap | Peak RSS before / after commit |
 | --- | --- | --- | --- |
-| 1M rows, heap write set (before) | none | 162 MiB | 274 MiB |
-| 1M rows, spilled | 373 MiB | 0.8 MiB | 36-41 MiB, flat |
+| heap write set | none | 354 MiB | 481 / 554 MiB |
+| spilled | 373 MiB | 0.8 MiB | 64 / 102 MiB |
+
+Sampled while rows are written, resident memory stays between 35 and
+40 MiB from 50k rows up to 4M rows. These measurements cover inserts into
+a table keyed only by its primary key. Unique-index, exclusion and
+foreign-key checks still scan every pending row of the table on each
+statement, and the unique check builds an in-memory image of those
+rows. A transaction that keeps writing a table with such constraints
+therefore slows down and grows in memory as it goes. Disk-backed
+constraint indexes are planned.
 
 A rewrite of a row that fits its previous slot is written in place. A
 `ROLLBACK TO SAVEPOINT` drops the keys first written after the savepoint
@@ -189,10 +198,31 @@ record ends the file and becomes durable in the same sync. The rows are
 then copied into the tables in durable chunks, and the staging file is
 removed.
 
+A transaction whose rows spilled never writes them a second time.
+Instead, its spill file becomes the staging file. `COMMIT` copies any
+in-memory tables of the transaction into the spill file and appends a
+small footer that describes where every table's rows are. It syncs the
+file, writes the commit record into the reserved first page, syncs again,
+and then renames the file to `app.vdb.txstage` and syncs the directory.
+The copy reads rows straight from the file. Every 1 GiB it records a
+durable fence, and once a fence is durable it gives back the disk space
+of the rows it covers. The staging file therefore shrinks while the
+tables grow. Each row carries a CRC-32C, and a damaged row stops recovery
+with an error instead of being applied.
+
+Before the commit record is written, `COMMIT` checks free disk space. The
+estimate is nine times the new row bytes plus 64 bytes per row, less the
+space the copy gives back as it goes. Nine times reflects what the
+chunked copy measures today: each durable chunk writes fresh pages, and
+the pages it replaces are not reused during the copy. If the space is not there, `COMMIT`
+returns an error wrapping `ENOSPC` and the transaction rolls back, with
+nothing written to any table.
+
 | Crash point | Result on reopen |
 | --- | --- |
 | Before the commit record is durable | The staging file is discarded. No table changes. |
-| After the commit record, during the copy | Open finishes the copy before serving anything. |
+| Before a spilled transaction's file is renamed | Open removes it as a stale spill file. No table changes, and the `COMMIT` never returned. |
+| After the commit record, during the copy | Open finishes the copy before serving anything. A spilled transaction resumes from its newest fence. |
 | After the copy, before the file is removed | Open copies the same final rows again, which changes nothing. |
 
 `COMMIT` holds the catalog lock for the whole copy. New statements wait
@@ -217,8 +247,10 @@ gateway holds an interactive transaction's write set in memory, up to
 65,536 read and written keys and 64 MiB of written data by default;
 past that the statement returns `54000`.
 
-See the [staging format](../sql/driver/staged_commit.go) and its
-[crash tests](../sql/driver/staged_commit_test.go).
+See the staging formats ([records](../sql/driver/staged_commit.go),
+[spill stage](../sql/driver/tx_stage.go)) and their crash tests
+([records](../sql/driver/staged_commit_test.go),
+[spill stage](../sql/driver/tx_stage_test.go)).
 
 ## Storage guarantees
 
