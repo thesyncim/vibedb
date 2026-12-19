@@ -1018,7 +1018,10 @@ func parsePrimaryPointerSegments(ptr string) []sqlast.Segment {
 func appendCellPrimaryKey(dst []byte, cell query.Cell, maxKeyBytes int) ([]byte, bool, error) {
 	switch cell.Kind() {
 	case query.TypeString:
-		return appendBoundedPrimaryScalarKey(dst, cell.String(), maxKeyBytes)
+		// TextBytes is the decoded string; Cell.String is the JSON
+		// spelling, quotes included, which encodes a different key.
+		text, _ := cell.TextBytes()
+		return appendBoundedPrimaryScalarKey(dst, text, maxKeyBytes)
 	case query.TypeNumber:
 		if n, ok := cell.Int64(); ok {
 			return appendBoundedPrimaryScalarKey(dst, n, maxKeyBytes)
