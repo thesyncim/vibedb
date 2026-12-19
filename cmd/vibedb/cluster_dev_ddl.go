@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -20,7 +22,7 @@ import (
 // Only the local dev supervisor owns provisioning paths and child processes.
 // A private Unix socket exposes that cold capability to its gateway, without
 // putting filesystem paths or process control in the SQL/query protocol.
-func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string, children []*devChild, path string) (func(), error) {
+func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string, children []*devChild, path string, nodeArgs []string) (func(), error) {
 	root := filepath.Dir(cluster.CatalogPath)
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("%w: DDL socket path must be canonical absolute", errDevCluster)
@@ -79,6 +81,14 @@ func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string,
 					}
 				}
 				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			// CREATE TABLE writes a new group on every node: refuse it before
+			// any preparation at the same disk hard reserve that makes the
+			// nodes refuse INSERT. DROP TABLE above frees space and is never
+			// refused.
+			if err := admitDevCreateTable(cluster, nodeArgs); err != nil {
+				http.Error(w, err.Error(), http.StatusInsufficientStorage)
 				return
 			}
 			// Canonicalize the optional IF NOT EXISTS prefix. The gateway checks
@@ -159,4 +169,38 @@ func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string,
 		return nil, errors.Join(err, ctx.Err())
 	}
 	return stop, nil
+}
+
+// admitDevCreateTable checks every physical node's filesystem against the
+// node disk guard thresholds carried in nodeArgs (the node defaults when a
+// flag is absent), exactly as each serve-node child configures its own guard.
+func admitDevCreateTable(cluster devClusterManifest, nodeArgs []string) error {
+	softPct := resourceguard.DefaultNodeDiskSoftPressurePct
+	hardPct := resourceguard.DefaultNodeDiskHardReservePct
+	minFree := resourceguard.DefaultNodeDiskMinFreeBytes
+	for i := 0; i+1 < len(nodeArgs); i += 2 {
+		value := nodeArgs[i+1]
+		var err error
+		switch nodeArgs[i] {
+		case "-disk-soft-pressure-pct":
+			softPct, err = strconv.Atoi(value)
+		case "-disk-hard-reserve-pct":
+			hardPct, err = strconv.Atoi(value)
+		case "-disk-min-free-bytes":
+			minFree, err = strconv.ParseUint(value, 10, 64)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	paths := make([]string, 0, len(cluster.NodeManifests))
+	for _, node := range cluster.NodeManifests {
+		paths = append(paths, filepath.Dir(node.ServeManifest))
+	}
+	opts, enabled := resourceguard.NodeDiskSpaceOptions(paths, softPct, hardPct, minFree, 0)
+	if !enabled {
+		return nil
+	}
+	opts.DisableHysteresis = true
+	return resourceguard.NewDiskSpaceGuard(opts).AdmitUserWrite()
 }

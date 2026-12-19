@@ -57,6 +57,8 @@ For custom placement and startup schema, use these options.
 vibedb cluster dev --root <abs-path> [--replicas 1|3] [--node-log] [--physical-nodes 3|6] \
   [--pg-listen 127.0.0.1:7432 | --pg-listens addr1,addr2,...] \
   [--metrics-http-listens addr1,addr2,...] [--node-max-memory-bytes N] \
+  [--node-disk-soft-pressure-pct P] [--node-disk-hard-reserve-pct P] \
+  [--node-disk-min-free-bytes N] \
   [--table-schema file.sql]... [--global-index name]... \
   [--read-authority=true|false] \
   [--tls-ca-certificate /abs/ca.pem --tls-ca-key /abs/ca.key] \
@@ -71,6 +73,12 @@ down the other children with a 10-second grace period. Use
 Set `--node-max-memory-bytes` on each launch. Here zero or omission lets
 each node derive its bound from the cgroup. Passing zero directly to
 `serve-node -max-memory-bytes` disables the watermark.
+
+`--node-disk-soft-pressure-pct`, `--node-disk-hard-reserve-pct` and
+`--node-disk-min-free-bytes` pass the [disk guard](limits.md) thresholds
+to every node. Omit one to keep the node default. The supervisor checks
+`CREATE TABLE` against the same thresholds. Set them on each launch;
+they are not retained.
 
 `--metrics-http-listens` gives each physical node, in order, its loopback
 `/healthz`, `/readyz`, and Prometheus `/metrics` endpoint (`serve-node

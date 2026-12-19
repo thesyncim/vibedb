@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -80,6 +81,12 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		raw, err := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
 		if err != nil {
 			return nil, err
+		}
+		if response.StatusCode == http.StatusInsufficientStorage {
+			// The provisioner refused before writing anything: a node is at
+			// its disk hard reserve. Report it as INSERT is reported (53100).
+			return nil, fmt.Errorf("%w: CREATE TABLE refused: %s", resourceguard.ErrDiskHardReserve,
+				strings.TrimSpace(string(raw)))
 		}
 		if response.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("DDL provisioning failed: %s", strings.TrimSpace(string(raw)))

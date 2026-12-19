@@ -614,6 +614,9 @@ func runClusterDev(args []string) int {
 	pgListen := fs.String("pg-listen", "", "optional loopback PostgreSQL endpoint (RF3 only)")
 	pgListens := fs.String("pg-listens", "", "comma-separated PostgreSQL loopback endpoints, one per physical node (RF3 only)")
 	nodeMaxMemoryBytes := fs.Uint64("node-max-memory-bytes", 0, "-max-memory-bytes for every physical node (RF3 only; 0 lets each node derive its memory bound from a cgroup limit; not retained)")
+	nodeDiskSoftPressurePct := fs.Int("node-disk-soft-pressure-pct", -1, "-disk-soft-pressure-pct for every physical node (RF3 only; -1 keeps the node default; not retained)")
+	nodeDiskHardReservePct := fs.Int("node-disk-hard-reserve-pct", -1, "-disk-hard-reserve-pct for every physical node (RF3 only; -1 keeps the node default; not retained)")
+	nodeDiskMinFreeBytes := fs.String("node-disk-min-free-bytes", "", "-disk-min-free-bytes for every physical node (RF3 only; empty keeps the node default; not retained)")
 	metricsHTTPListens := fs.String("metrics-http-listens", "", "comma-separated loopback HTTP observability endpoints (/healthz, /readyz, /metrics), one per physical node (RF3 only; not retained)")
 	tlsCACertificate := fs.String("tls-ca-certificate", "", "optional PEM CA certificate used to sign this local cluster's leaf identities")
 	tlsCAKey := fs.String("tls-ca-key", "", "optional PEM CA private key paired with --tls-ca-certificate (never transmitted)")
@@ -731,6 +734,19 @@ func runClusterDev(args []string) int {
 	var nodeArgs []string
 	if *nodeMaxMemoryBytes != 0 {
 		nodeArgs = append(nodeArgs, "-max-memory-bytes", strconv.FormatUint(*nodeMaxMemoryBytes, 10))
+	}
+	if *nodeDiskSoftPressurePct >= 0 {
+		nodeArgs = append(nodeArgs, "-disk-soft-pressure-pct", strconv.Itoa(*nodeDiskSoftPressurePct))
+	}
+	if *nodeDiskHardReservePct >= 0 {
+		nodeArgs = append(nodeArgs, "-disk-hard-reserve-pct", strconv.Itoa(*nodeDiskHardReservePct))
+	}
+	if *nodeDiskMinFreeBytes != "" {
+		if _, err := strconv.ParseUint(*nodeDiskMinFreeBytes, 10, 64); err != nil {
+			fmt.Fprintf(os.Stderr, "cluster dev: --node-disk-min-free-bytes: %v\n", err)
+			return 2
+		}
+		nodeArgs = append(nodeArgs, "-disk-min-free-bytes", *nodeDiskMinFreeBytes)
 	}
 	if err := publishDevDoctorEndpoints(abs, metricsListeners); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: publish doctor endpoints: %v\n", err)
@@ -1858,7 +1874,7 @@ func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary stri
 			}
 		}
 		if ddlSocket != "" {
-			stopDDL, err := startDevDDL(ctx, m, shardBinary, children, ddlSocket)
+			stopDDL, err := startDevDDL(ctx, m, shardBinary, children, ddlSocket, nodeArgs)
 			if err != nil {
 				return err
 			}

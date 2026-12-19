@@ -133,7 +133,9 @@ type ReplicatedResourceAdmission interface {
 // and controller state, repair membership, and resolve in-flight work
 // (including transactions whose DataWrite commit was refused); blocking them
 // under pressure would pin intents or stall repair. Raft replication and
-// snapshot traffic use separate services and are unaffected.
+// snapshot traffic use separate services and are unaffected. Schema changes
+// do not pass here: the schema build service admits a consuming DDL against
+// the same disk tier at its RPC entry (schemainstall.BuildControlOptions).
 func (server *ReplicatedServer) BindResourceAdmission(admission ReplicatedResourceAdmission) error {
 	if server == nil || admission == nil || server.state.Load() != replicatedServerReady {
 		return ErrReplicatedWire

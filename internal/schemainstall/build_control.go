@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -32,6 +33,11 @@ type BuildControlOptions struct {
 	ReadDeadline, WriteDeadline rafttransport.DeadlineFunc
 	MaxConcurrent               int
 	BuildTimeout                time.Duration
+	// AdmitSpace, when set, admits a build's SpaceIntent before any work.
+	// Only a fresh build or shadow build is classified, from the SQL it
+	// carries; discard and resume are cleanup and are never refused. A
+	// refusal answers ResponseDiskFull and the build never starts.
+	AdmitSpace func(resourceguard.SpaceIntent) error
 }
 
 type BuildControlService struct {
@@ -104,6 +110,14 @@ func (s *BuildControlService) Serve(ctx context.Context, connection rafttranspor
 	}
 	if sha256.Sum256(sql) != r.SQLDigest {
 		return s.writeResponse(ctx, connection, r, ResponseInvalid, nil)
+	}
+	if s.options.AdmitSpace != nil && !r.Discard {
+		if err := s.options.AdmitSpace(SchemaDDLSpaceIntent(string(sql))); err != nil {
+			if writeErr := s.writeResponse(ctx, connection, r, buildResponseCode(err), nil); writeErr != nil {
+				return writeErr
+			}
+			return err
+		}
 	}
 	// A disconnected caller must not leave unbounded cold work running. The
 	// reserved build identity survives deadline cancellation for exact retry.
@@ -258,7 +272,7 @@ func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request B
 	}
 	target, err = readBuildResponse(connection, request)
 	if err != nil {
-		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) || errors.Is(err, rafttransport.ErrUnauthorized) {
+		if definiteBuildRefusal(err) {
 			return target, err
 		}
 		return target, errors.Join(ErrOutcomeUnknown, err)
@@ -335,7 +349,7 @@ func (c *Client) BuildShadow(ctx context.Context, node rafttransport.NodeID, req
 	}
 	n, err := readBuildResponseHeader(connection, request)
 	if err != nil {
-		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) || errors.Is(err, rafttransport.ErrUnauthorized) {
+		if definiteBuildRefusal(err) {
 			return false, err
 		}
 		return false, errors.Join(ErrOutcomeUnknown, err)
@@ -396,4 +410,12 @@ func (c *Client) ResumeBuild(ctx context.Context, node rafttransport.NodeID,
 		return BuildRequest{}, "", target, false, errors.Join(admissionErr, ErrInvalid)
 	}
 	return readBuildResumeResponse(connection, lookup)
+}
+
+// definiteBuildRefusal reports a decoded response that proves the build did
+// not run, so the caller must not resume or retry it as an unknown outcome.
+// A disk refusal is answered before any work (BuildControlOptions.AdmitSpace).
+func definiteBuildRefusal(err error) bool {
+	return errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) ||
+		errors.Is(err, rafttransport.ErrUnauthorized) || errors.Is(err, resourceguard.ErrDiskWatermarkExceeded)
 }
