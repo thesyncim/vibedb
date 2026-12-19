@@ -94,6 +94,17 @@ type session struct {
 	statementTimer    *time.Timer
 	statementTimerFn  func()
 	statementTimedOut bool
+	// transactionTimeout caches transaction_timeout. txDeadline is when the
+	// current transaction, explicit or implicit, must end; zero outside a
+	// transaction or with no timeout. timerIsTx marks the armed statement
+	// timer as the transaction deadline, and txTimedOut records that it fired.
+	// txTimedOut is guarded by cancelMu and survives endCancelable: the
+	// message loop turns it into the FATAL.
+	transactionTimeout time.Duration
+	txDeadline         time.Time
+	timerIsTx          bool
+	txTimedOut         bool
+	txTimeoutReported  bool
 	// Activity telemetry read concurrently by pg_stat_activity under cancelMu.
 	startedAt       time.Time
 	clientAddr      string
@@ -843,8 +854,12 @@ func (s *session) shutdownCancel() {
 // execution is single-threaded, so command windows never nest.
 func (s *session) beginCancelable() {
 	s.bindCancellationCheck()
-	timeout := s.statementTimeout
+	timeout, isTx := s.statementTimeout, false
+	if s.transactionTimeout > 0 {
+		timeout, isTx = s.armTransactionDeadline(timeout)
+	}
 	s.cancelMu.Lock()
+	s.timerIsTx = isTx
 	s.statementTimedOut = false
 	s.queryCancel.Reset()
 	s.cancelActive = true
@@ -879,7 +894,11 @@ func (s *session) triggerStatementTimeout() {
 	if !s.cancelActive || s.statementDeadline.IsZero() || time.Now().Before(s.statementDeadline) {
 		return
 	}
-	s.statementTimedOut = true
+	if s.timerIsTx {
+		s.txTimedOut = true
+	} else {
+		s.statementTimedOut = true
+	}
 	s.queryCancel.Cancel()
 	if s.cancelBackend != nil {
 		s.cancelBackend()
@@ -929,6 +948,8 @@ func (s *session) updateCachedParam(name, value string) {
 		target = &s.idleSessionTimeout
 	case "idle_in_transaction_session_timeout":
 		target = &s.idleInTxTimeout
+	case "transaction_timeout":
+		target = &s.transactionTimeout
 	default:
 		return
 	}
@@ -1514,6 +1535,9 @@ func (s *session) takeCancel() bool {
 
 func (s *session) cancellationError() error {
 	if s.queryCancel.Canceled() {
+		if s.wasTransactionTimeout() {
+			return s.transactionTimeoutError()
+		}
 		if s.wasStatementTimeout() {
 			return statementTimeoutCanceled()
 		}
@@ -1523,6 +1547,9 @@ func (s *session) cancellationError() error {
 }
 
 func (s *session) queryCanceledError() *pgError {
+	if s.wasTransactionTimeout() {
+		return s.transactionTimeoutError()
+	}
 	if s.wasStatementTimeout() {
 		return statementTimeoutCanceled()
 	}
@@ -1536,6 +1563,9 @@ func (s *session) queryCanceledError() *pgError {
 // non-57014 classification such as 40003 (unknown commit outcome) or 40001.
 func (s *session) backendError(err error, sql string) *pgError {
 	pg := asPGErrorIn(err, sql)
+	if pg != nil && pg.code == sqlstateQueryCanceled && s.wasTransactionTimeout() {
+		return s.transactionTimeoutError()
+	}
 	if pg != nil && pg.code == sqlstateQueryCanceled && s.wasStatementTimeout() {
 		return statementTimeoutCanceled()
 	}
@@ -1665,6 +1695,11 @@ func (s *session) loop() error {
 		wait, waitKind := s.idleSessionTimeout, waitIdleSession
 		if txStatus != statusIdle {
 			wait, waitKind = s.idleInTxTimeout, waitIdleInTransaction
+			if !s.txDeadline.IsZero() {
+				wait, waitKind = s.transactionIdleWait(wait, waitKind)
+			}
+		} else {
+			s.txDeadline = time.Time{}
 		}
 		if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
 			var idleDeadline time.Time
@@ -1722,7 +1757,8 @@ func (s *session) loop() error {
 			}
 			var expired *pgError
 			if errors.As(err, &expired) {
-				if expired.code == sqlstateIdleInTransactionTimeout && s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
+				if (expired.code == sqlstateIdleInTransactionTimeout || expired.code == sqlstateTransactionTimeout) &&
+					s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
 					// Release open transaction state, participant intents, and
 					// MVCC pins immediately before flushing FATAL to a peer
 					// that may no longer be reading.
@@ -1741,6 +1777,9 @@ func (s *session) loop() error {
 		if s.terminated {
 			return nil
 		}
+		if s.transactionTimeout > 0 && s.wasTransactionTimeout() {
+			return s.endTimedOutTransaction()
+		}
 	}
 }
 
@@ -1752,6 +1791,8 @@ const (
 	waitIdleSession waitKind = iota
 	waitIdleInTransaction
 	waitCopyData
+	// waitTransaction is an idle wait cut short by transaction_timeout.
+	waitTransaction
 )
 
 // nextMessage reads one frontend message. wait bounds the wait for its first
@@ -1790,6 +1831,8 @@ func (s *session) timeoutError(kind waitKind) *pgError {
 	case waitIdleInTransaction:
 		return fatal(sqlstateIdleInTransactionTimeout,
 			"terminating connection due to idle-in-transaction timeout")
+	case waitTransaction:
+		return fatal(sqlstateTransactionTimeout, transactionTimeoutMessage)
 	case waitCopyData:
 		return fatal(sqlstateProtocolViolation, fmt.Sprintf(
 			"terminating connection: no COPY data arrived within %s", s.server.opts.MessageReadTimeout))
