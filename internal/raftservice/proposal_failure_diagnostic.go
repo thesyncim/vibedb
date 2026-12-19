@@ -40,6 +40,7 @@ var proposalFailureCauses = [...]struct {
 	{replicatedstate.ErrExecutionPinRefused, "execution-pin-refused"},
 	{replicatedstate.ErrStaleCommand, "stale-command"},
 	{replicatedstate.ErrRouteGateDraining, "route-gate-draining"},
+	{replicatedstate.ErrTransactionLive, "transaction-live"},
 }
 
 func (reason ProposalFailureReason) String() string {

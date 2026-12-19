@@ -560,6 +560,12 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		return s.StageIntents(ctx, groupID, txnID, readTS, commitTS, intents)
 	}
 
+	s.RenewTxnRecordIfDue(ctx, id)
+	coordinator, err := s.targetCoordinator(snap, id, route, groupID)
+	if err != nil {
+		unstaged()
+		return err
+	}
 	control := distributedtxn.ReplicatedCommand{
 		Role:               distributedtxn.ReplicatedRoleTarget,
 		Operation:          distributedtxn.ReplicatedStagePrepareTarget,
@@ -568,9 +574,9 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		ControllerEpoch:    1,
 		ExecutionPinDigest: s.deriveExecutionPinDigest(id),
 		Target: distributedtxn.TransactionTargetStage{
-			CoordinatorGroup:            distributedtxn.ID(route.Group.GroupID),
-			CoordinatorShardIncarnation: distributedtxn.ID(route.Group.ShardIncarnation),
-			CoordinatorAllocation:       route.AllocationGeneration,
+			CoordinatorGroup:            distributedtxn.ID(coordinator.Group.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(coordinator.Group.ShardIncarnation),
+			CoordinatorAllocation:       coordinator.AllocationGeneration,
 			BucketBits:                  buckets.bits,
 			IntentScopes:                buckets.scopes(),
 			MutationDigest:              pages.root(),

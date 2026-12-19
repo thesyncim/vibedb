@@ -774,10 +774,12 @@ func buildSplitCommand(
 	return cmd
 }
 
-// FailoverGateway simulates an ungraceful gateway replacement by closing the
-// current durable 2PC decision journal, instantiating a cold participant store
-// + coordinator with zero in-memory cache on the same durable journal + salt,
-// and running durable 2PC recovery.
+// FailoverGateway simulates an ungraceful gateway loss: the current
+// gateway stops renewing its leases and resolving anything, and a cold
+// replacement with its own random salt and no shared files takes over. It
+// settles what it can at once (decided records); a record the lost gateway
+// left staging is pushed inline by the first read or write its intents
+// block once its lease expired.
 func (c *Cluster) FailoverGateway(ctx context.Context) (rf3bench.FaultTargetInfo, error) {
 	c.faultOpMu.Lock()
 	defer c.faultOpMu.Unlock()
@@ -786,10 +788,7 @@ func (c *Cluster) FailoverGateway(ctx context.Context) (rf3bench.FaultTargetInfo
 	defer c.cutoverMu.Unlock()
 
 	c.gwMu.Lock()
-	old := c.gw
-	if old != nil && old.journal != nil {
-		_ = old.journal.Close()
-	}
+	_ = c.gw.stop()
 	next, err := c.openGatewayStack()
 	if err != nil {
 		c.gwMu.Unlock()
@@ -798,8 +797,8 @@ func (c *Cluster) FailoverGateway(ctx context.Context) (rf3bench.FaultTargetInfo
 	c.gw = next
 	c.gwMu.Unlock()
 
-	if err := next.coord.Recover(ctx); err != nil {
-		return rf3bench.FaultTargetInfo{Target: "gateway"}, fmt.Errorf("gateway Recover: %w", err)
+	if _, err := next.participants.RecoverInteractiveRecords(ctx); err != nil {
+		return rf3bench.FaultTargetInfo{Target: "gateway"}, fmt.Errorf("gateway recovery: %w", err)
 	}
 	return rf3bench.FaultTargetInfo{
 		Target: "gateway-replacement",

@@ -417,7 +417,7 @@ func (fn *faultNet) maybeDelay(ctx context.Context, a, b int) error {
 }
 
 type gatewayStack struct {
-	journal      *distributedtxn.Journal
+	decisions    *gateway.ReplicatedDecisionStore
 	participants *gateway.ReplicatedShardParticipantStore
 	coord        *distributedtxn.InteractiveCoordinator
 	clock        *hlc.Clock
@@ -454,8 +454,6 @@ type Cluster struct {
 	muxClient      *gateway.AuthenticatedReplicatedClient
 	replicatedExec *gateway.ReplicatedExecutor
 	executor       *gateway.Executor
-	journalPath    string
-	instanceSalt   [16]byte
 	gwMu           sync.RWMutex
 	gw             *gatewayStack
 
@@ -575,15 +573,10 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 		net:           newFaultNet(),
 		tables:        make(map[string]*tableTopology, 3),
 		tableOrder:    []string{"accounts", "ledger_entries", "customers"},
-		journalPath:   filepath.Join(rootDir, "gateway.txn-decisions"),
 		diskProbe:     diskProbe,
 		stopPulse:     make(chan struct{}),
 		pulseDone:     make(chan struct{}),
 	}
-	if _, err := rand.Read(c.instanceSalt[:]); err != nil {
-		return nil, err
-	}
-
 	// Build physical node identities and TLS profiles.
 	c.peersDir = make([]rafttransport.PhysicalPeer, rf3Voters)
 	for i := 0; i < rf3Voters; i++ {
@@ -1611,38 +1604,53 @@ func (c *Cluster) buildCatalogSnapshotLocked() (*gateway.Snapshot, error) {
 	)
 }
 
+// gatewayLease is the interactive record lease of the cluster's gateway.
+const gatewayLease = 2 * time.Second
+
+// openGatewayStack opens one gateway incarnation. Each draws a fresh random
+// salt and keeps its decisions in replicated records, so a replacement
+// shares nothing with the gateway it replaces.
 func (c *Cluster) openGatewayStack() (*gatewayStack, error) {
-	journal, err := distributedtxn.OpenJournal(c.journalPath)
-	if err != nil {
-		return nil, fmt.Errorf("OpenJournal: %w", err)
-	}
 	store, err := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
-		Catalog:      c.holder,
-		Executor:     c.replicatedExec,
-		Authority:    c.userAuth,
-		InstanceSalt: c.instanceSalt,
+		Catalog:   c.holder,
+		Executor:  c.replicatedExec,
+		Authority: c.userAuth,
 	})
 	if err != nil {
-		_ = journal.Close()
 		return nil, fmt.Errorf("NewReplicatedShardParticipantStore: %w", err)
+	}
+	decisions, err := gateway.NewReplicatedDecisionStore(gateway.ReplicatedDecisionStoreOptions{
+		Participants: store, Lease: gatewayLease,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("NewReplicatedDecisionStore: %w", err)
 	}
 	clock := hlc.NewClock(nil, 50*time.Millisecond)
 	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
-		Clock:        clock,
-		Decisions:    journal,
-		Participants: store,
-		Isolation:    distributedtxn.IsolationSerializable,
+		Clock:         clock,
+		Decisions:     decisions,
+		Participants:  store,
+		Isolation:     distributedtxn.IsolationSerializable,
+		PendingTxnTTL: -1,
 	})
 	if err != nil {
-		_ = journal.Close()
 		return nil, fmt.Errorf("NewInteractiveCoordinator: %w", err)
 	}
 	return &gatewayStack{
-		journal:      journal,
+		decisions:    decisions,
 		participants: store,
 		coord:        coord,
 		clock:        clock,
 	}, nil
+}
+
+// stop abandons the stack without resolving anything, as a lost gateway
+// does: its leases are no longer renewed by its traffic.
+func (st *gatewayStack) stop() error {
+	if st == nil {
+		return nil
+	}
+	return st.decisions.Close()
 }
 
 func (c *Cluster) currentGateway() *gatewayStack {
@@ -1704,15 +1712,14 @@ func (c *Cluster) NodeCount() int {
 }
 
 // MeasureDiskFootprint samples exact on-disk bytes across all RF3 node data
-// directories (.vjc, .rjournal, Raft WAL segments, checkpoints, snapshots) and
-// the durable gateway transaction decision journal, excluding transient
+// directories (.vjc, .rjournal, Raft WAL segments, checkpoints, snapshots),
+// which also hold the replicated transaction records, excluding transient
 // out-of-band backup verification scratch directories.
 func (c *Cluster) MeasureDiskFootprint() (rf3bench.DiskFootprintSample, error) {
-	roots := [rf3Voters + 1]string{
+	roots := [rf3Voters]string{
 		c.nodes[0].rootDir,
 		c.nodes[1].rootDir,
 		c.nodes[2].rootDir,
-		c.journalPath,
 	}
 	return rf3bench.MeasureClusterDiskFootprint(roots[:]...)
 }
@@ -1785,8 +1792,8 @@ func (c *Cluster) Close() error {
 		}
 	}
 	c.gwMu.Lock()
-	if c.gw != nil && c.gw.journal != nil {
-		errs = append(errs, c.gw.journal.Close())
+	if c.gw != nil {
+		errs = append(errs, c.gw.stop())
 		c.gw = nil
 	}
 	c.gwMu.Unlock()

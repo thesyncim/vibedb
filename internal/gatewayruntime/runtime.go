@@ -253,8 +253,16 @@ type Config struct {
 	DistributedTxnGCRetention  time.Duration
 	DistributedTxnIdleTimeout  time.Duration
 	DistributedTxnReapInterval time.Duration
-	SchemaRolloutPlan          string
-	SchemaRolloutOnce          bool
+	// DistributedTxnLease is the lease of an interactive transaction's
+	// replicated record (gateway.DefaultInteractiveTxnLease when zero).
+	// Another gateway may abort a record whose lease expired.
+	DistributedTxnLease time.Duration
+	// DistributedTxnRecoveryInterval is the least time between two inline
+	// recovery passes that intent conflicts trigger on this gateway
+	// (gateway.DefaultInteractiveRecoveryInterval when zero).
+	DistributedTxnRecoveryInterval time.Duration
+	SchemaRolloutPlan              string
+	SchemaRolloutOnce              bool
 
 	Logf func(format string, args ...any)
 }
@@ -292,7 +300,7 @@ type Runtime struct {
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
 	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error
-	distDecisionJournal   *distributedtxn.Journal
+	distDecisions         *gateway.ReplicatedDecisionStore
 	distCoord             *distributedtxn.InteractiveCoordinator
 	distParticipants      *gateway.ReplicatedShardParticipantStore
 	distMVCCGCDone        <-chan struct{}
@@ -635,6 +643,9 @@ func (config Config) validate() error {
 	}
 	if config.DistributedTxnReapInterval < 0 {
 		return fmt.Errorf("%w: DistributedTxnReapInterval cannot be negative", ErrInvalidConfig)
+	}
+	if config.DistributedTxnLease < 0 || config.DistributedTxnRecoveryInterval < 0 {
+		return fmt.Errorf("%w: DistributedTxnLease and DistributedTxnRecoveryInterval cannot be negative", ErrInvalidConfig)
 	}
 	if config.PGIdleInTransactionSessionTimeout < 0 {
 		return fmt.Errorf("%w: PGIdleInTransactionSessionTimeout cannot be negative", ErrInvalidConfig)

@@ -45,6 +45,10 @@ const (
 	// the drain's no vote. Nothing entered Raft, and the leader that refused
 	// it still leads; the proposer waits for the drain to end.
 	OutcomeRouteGateDraining
+	// OutcomeTransactionLive is a pre-admission refusal of a push-abort
+	// whose interactive coordinator lease is still live at the leader's
+	// clock. Nothing entered Raft; the pusher retries after the expiry.
+	OutcomeTransactionLive
 )
 
 // Outcome is detached fixed-width result metadata for one exact proposal
@@ -98,6 +102,8 @@ func (outcome Outcome) Err() error {
 		return nodemem.ErrRaftMemory
 	case OutcomeRouteGateDraining:
 		return replicatedstate.ErrRouteGateDraining
+	case OutcomeTransactionLive:
+		return replicatedstate.ErrTransactionLive
 	default:
 		return ErrWaiterPending
 	}
@@ -106,7 +112,7 @@ func (outcome Outcome) Err() error {
 func infrastructureOutcome(outcome OutcomeCode) bool {
 	switch outcome {
 	case OutcomeProposalRefused, OutcomeNotLeader, OutcomeProposalAbandoned, OutcomeMemoryPressure,
-		OutcomeRouteGateDraining:
+		OutcomeRouteGateDraining, OutcomeTransactionLive:
 		return true
 	default:
 		return false
@@ -145,6 +151,8 @@ func outcomeCode(err error) (OutcomeCode, bool) {
 		return OutcomeExecutionPinRefused, true
 	case errors.Is(err, replicatedstate.ErrRouteGateDraining):
 		return OutcomeRouteGateDraining, true
+	case errors.Is(err, replicatedstate.ErrTransactionLive):
+		return OutcomeTransactionLive, true
 	default:
 		return OutcomePending, false
 	}

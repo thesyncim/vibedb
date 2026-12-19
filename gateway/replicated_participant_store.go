@@ -73,6 +73,10 @@ type ReplicatedShardParticipantStoreOptions struct {
 	// exact staged intents left by a previous gateway incarnation. When zero,
 	// a fresh cryptographically random salt is generated (ephemeral mode).
 	InstanceSalt [16]byte
+	// RecoveryInterval is the least time between two inline recovery
+	// passes that intent conflicts trigger
+	// (DefaultInteractiveRecoveryInterval when zero).
+	RecoveryInterval time.Duration
 }
 
 type scanSQLKey struct {
@@ -125,6 +129,13 @@ type ReplicatedShardParticipantStore struct {
 	nowFn         func() time.Time
 	catalogIndex  atomic.Pointer[replicatedParticipantCatalogIndex]
 	beforePropose atomic.Pointer[participantProposeHook]
+	// txnRecords publishes the anchor group of each interactive
+	// transaction whose decision lives in a replicated record.
+	txnRecords atomic.Pointer[ReplicatedDecisionStore]
+	// recoveryInterval bounds how often intent conflicts run an inline
+	// recovery pass (recoveryGate).
+	recoveryInterval time.Duration
+	recoveryGate     interactiveRecoveryGate
 
 	mu           sync.RWMutex
 	groups       map[uint64]*replicatedParticipantGroup
@@ -683,17 +694,18 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 		}
 	}
 	return &ReplicatedShardParticipantStore{
-		catalog:      opts.Catalog,
-		executor:     opts.Executor,
-		refresh:      opts.Refresh,
-		authority:    opts.Authority,
-		recovery:     cmp.Or(opts.RecoveryAuthority, opts.Authority),
-		tenant:       tenant,
-		maxScanRows:  maxScanRows,
-		maxScanBytes: maxScanBytes,
-		instanceSalt: salt,
-		scratchDir:   opts.ScratchDir,
-		groups:       make(map[uint64]*replicatedParticipantGroup),
+		catalog:          opts.Catalog,
+		executor:         opts.Executor,
+		refresh:          opts.Refresh,
+		authority:        opts.Authority,
+		recovery:         cmp.Or(opts.RecoveryAuthority, opts.Authority),
+		tenant:           tenant,
+		maxScanRows:      maxScanRows,
+		maxScanBytes:     maxScanBytes,
+		instanceSalt:     salt,
+		scratchDir:       opts.ScratchDir,
+		recoveryInterval: cmp.Or(max(opts.RecoveryInterval, 0), DefaultInteractiveRecoveryInterval),
+		groups:           make(map[uint64]*replicatedParticipantGroup),
 	}, nil
 }
 
@@ -841,6 +853,42 @@ func (s *ReplicatedShardParticipantStore) deriveDomainTxnID(domain string, txnID
 		id[0] = 1
 	}
 	return id
+}
+
+func (s *ReplicatedShardParticipantStore) setTxnRecords(records *ReplicatedDecisionStore) {
+	s.txnRecords.Store(records)
+}
+
+// RenewTxnRecordIfDue renews the lease of transaction id's interactive
+// record inline when a third of the lease has passed since its last
+// renewal. Staging paths call it on every command they send, so a long
+// phase 1 keeps its lease from its own traffic, with no timer. It is a map
+// probe and a clock read when nothing is due.
+func (s *ReplicatedShardParticipantStore) RenewTxnRecordIfDue(ctx context.Context, id distributedtxn.ID) {
+	if records := s.txnRecords.Load(); records != nil {
+		records.renewIfDue(ctx, id)
+	}
+}
+
+// targetCoordinator returns the route a target of transaction id names as
+// its coordinator: the anchor group holding its interactive record, or the
+// target's own group when the decision is not replicated (single-group and
+// fast paths).
+func (s *ReplicatedShardParticipantStore) targetCoordinator(
+	snap *Snapshot,
+	id distributedtxn.ID,
+	route ReplicatedRoute,
+	groupID uint64,
+) (ReplicatedRoute, error) {
+	records := s.txnRecords.Load()
+	if records == nil {
+		return route, nil
+	}
+	anchor, ok := records.anchorFor(id)
+	if !ok || anchor == groupID {
+		return route, nil
+	}
+	return s.resolveRoute(snap, anchor)
 }
 
 func (s *ReplicatedShardParticipantStore) setBeforeProposeHook(hook participantProposeHook) {
@@ -1192,6 +1240,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	}
 	if err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
+			s.noteIntentConflict(ctx)
 			var conflictTxn uint64
 			var conflictTS hlc.Timestamp
 			g.mu.RLock()
@@ -2676,6 +2725,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	}
 	id := s.deriveTxnID(txnID)
 	pinDigest := s.deriveExecutionPinDigest(id)
+	s.RenewTxnRecordIfDue(ctx, id)
 
 	var scalarKinds map[string]replicatedKeyKind
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
@@ -2701,6 +2751,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			abortLocalStage()
 			return digErr
 		}
+		coordinator, coordErr := s.targetCoordinator(snap, id, route, groupID)
+		if coordErr != nil {
+			abortLocalStage()
+			return coordErr
+		}
 		control := distributedtxn.ReplicatedCommand{
 			Role:               distributedtxn.ReplicatedRoleTarget,
 			Operation:          distributedtxn.ReplicatedStagePrepareTarget,
@@ -2710,9 +2765,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
 			Target: distributedtxn.TransactionTargetStage{
-				CoordinatorGroup:            distributedtxn.ID(route.Group.GroupID),
-				CoordinatorShardIncarnation: distributedtxn.ID(route.Group.ShardIncarnation),
-				CoordinatorAllocation:       route.AllocationGeneration,
+				CoordinatorGroup:            distributedtxn.ID(coordinator.Group.GroupID),
+				CoordinatorShardIncarnation: distributedtxn.ID(coordinator.Group.ShardIncarnation),
+				CoordinatorAllocation:       coordinator.AllocationGeneration,
 				BucketBits:                  bucketBits,
 				IntentScopes:                scopes,
 				MutationDigest:              mutationDigest,
@@ -2800,6 +2855,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				}
 				if isReplicatedWriteConflictRefusal(propErr) {
 					abortLocalStage()
+					s.noteIntentConflict(ctx)
 					return &distributedtxn.WriteConflictError{
 						GroupID:    groupID,
 						Key:        bytes.Clone(intents[0].Key),
@@ -2868,6 +2924,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict:
 			abortLocalStage()
+			if code == replicatedstate.ResultIntentBusy {
+				s.noteIntentConflict(ctx)
+			}
 			return &distributedtxn.WriteConflictError{
 				GroupID:    groupID,
 				Key:        bytes.Clone(intents[0].Key),
@@ -3162,12 +3221,71 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 		}
 	}
 
+	return s.resolveTarget(authCtx, g, groupID, txnID, true, staged, s.deriveTxnID(txnID), commitTS, commit)
+}
+
+// resolveTargetByID releases the target id on groupID from a durable
+// decision, on a gateway that may not have staged it: the recovery of
+// another gateway's interactive record. It keeps no per-transaction local
+// state; a commit raises the group's local commit floor instead.
+//
+// A target in any state is handled:
+//   - Prepared, paged or not: released from its durable counters.
+//   - Absent on abort (never prepared, a stage still in flight, or
+//     reclaimed): the abort-release at revision zero is a creation that
+//     fences the ID, so a late prepare meets a released target and stages
+//     nothing (resolvePagedTarget's fence).
+//   - Absent on commit: a committed record proves every participant voted
+//     yes first, and a prepared target leaves only by its release, so an
+//     absent target was released and then reclaimed. A target found
+//     released by an abort under a committed record is corruption.
+func (s *ReplicatedShardParticipantStore) resolveTargetByID(
+	ctx context.Context,
+	groupID uint64,
+	id distributedtxn.ID,
+	commitTS hlc.Timestamp,
+	commit bool,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	authCtx, err := s.withAuthority(ctx)
+	if err != nil {
+		return err
+	}
+	return s.resolveTarget(authCtx, s.getOrCreateGroup(groupID), groupID, 0, false, nil, id, commitTS, commit)
+}
+
+// resolveTarget releases target id on groupID. local reports that txnID is
+// this gateway's transaction, whose local MVCC state is published; staged
+// is its local stage, nil for a cold resolver.
+func (s *ReplicatedShardParticipantStore) resolveTarget(
+	authCtx context.Context,
+	g *replicatedParticipantGroup,
+	groupID uint64,
+	txnID uint64,
+	local bool,
+	staged *replicatedStagedTxn,
+	id distributedtxn.ID,
+	commitTS hlc.Timestamp,
+	commit bool,
+) error {
 	op := distributedtxn.ReplicatedApplyReleaseTarget
 	if !commit {
 		op = distributedtxn.ReplicatedAbortReleaseTarget
 	}
-	id := s.deriveTxnID(txnID)
 	pinDigest := s.deriveExecutionPinDigest(id)
+	finish := func(raiseFloor bool) {
+		if raiseFloor && commit {
+			// No per-key state was kept for this target.
+			g.mu.Lock()
+			g.raiseCommitFloorLocked(cmp.Or(commitTS, stagedCommitTS(staged)))
+			g.mu.Unlock()
+		}
+		if local {
+			s.finishResolvedLocal(g, txnID, commitTS, commit)
+		}
+	}
 
 	snap := s.catalog.Current()
 	if snap == nil {
@@ -3197,13 +3315,7 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 			return pagedErr
 		}
 		if paged {
-			if commit && (staged == nil || staged.streamed) {
-				// No per-key state was kept for this target.
-				g.mu.Lock()
-				g.raiseCommitFloorLocked(cmp.Or(commitTS, stagedCommitTS(staged)))
-				g.mu.Unlock()
-			}
-			s.finishResolvedLocal(g, txnID, commitTS, commit)
+			finish(staged == nil || staged.streamed)
 			return nil
 		}
 	}
@@ -3240,6 +3352,11 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 			if !commit && isReplicatedWriteConflictRefusal(propErr) {
 				// Already aborted or never staged on the RF3 shard; treat as idempotent abort.
 				code = replicatedstate.ResultApplied
+			} else if staged == nil && commit {
+				if released, readErr := s.coldCommitReleased(authCtx, snap, groupID, id); readErr != nil || !released {
+					return errors.Join(propErr, readErr)
+				}
+				code = replicatedstate.ResultApplied
 			} else {
 				return propErr
 			}
@@ -3254,14 +3371,47 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 				code = replicatedstate.ResultApplied
 			}
 		}
+		if code != replicatedstate.ResultApplied && staged == nil && commit {
+			released, readErr := s.coldCommitReleased(authCtx, snap, groupID, id)
+			if readErr != nil {
+				return readErr
+			}
+			if released {
+				code = replicatedstate.ResultApplied
+			}
+		}
 		if code != replicatedstate.ResultApplied {
 			return fmt.Errorf("%w: unexpected resolve result code %d", ErrReplicatedTransaction, code)
 		}
 
-		s.finishResolvedLocal(g, txnID, commitTS, commit)
+		finish(staged == nil)
 		return nil
 	}
 	return ErrStaleGeneration
+}
+
+// coldCommitReleased reports whether a target a cold commit-release could
+// not release is already released by a commit: found released with valid
+// affected rows, or absent (released and reclaimed; see resolveTargetByID).
+func (s *ReplicatedShardParticipantStore) coldCommitReleased(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	id distributedtxn.ID,
+) (bool, error) {
+	record, found, err := s.readTargetRecovery(ctx, snap, groupID, id)
+	switch {
+	case err != nil:
+		return false, err
+	case !found:
+		return true, nil
+	case record.State != uint8(distributedtxn.TargetReleased):
+		return false, nil
+	case !record.AffectedRowsValid:
+		return false, fmt.Errorf("%w: target released by an abort under a commit decision", ErrReplicatedTransaction)
+	default:
+		return true, nil
+	}
 }
 
 func stagedCommitTS(staged *replicatedStagedTxn) hlc.Timestamp {
