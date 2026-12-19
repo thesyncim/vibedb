@@ -50,13 +50,18 @@ vibedb cluster promote --root /data/rf3 --status
 vibedb cluster dev --root /data/rf3 --pg-listen 127.0.0.1:7432
 ```
 
-The first two commands print one line: the job ID, its phase, the
-replicas prepared out of three per table, and the source and root paths.
-For a database with two tables:
+The first two commands print one line: the 64-digit job ID, its phase,
+the replicas prepared out of three per table, and the source and root
+paths. For a database with two tables:
 
 ```text
-<job id> active 6/6 replicas /data/app.vdb -> /data/rf3
+11871db4…b353a152 active 6/6 replicas /data/app.vdb -> /data/rf3
 ```
+
+After that line the source no longer opens locally. An attempt fails
+with `vibedb: read SQL catalog /data/app.vdb: vibedb: SQL catalog
+integrity check failed: invalid envelope header`. The message reads like
+damage, but it is the promoted source refusing to open.
 
 A failure prints `cluster promote` and the reason on standard error and
 exits with status 1. A wrong combination of flags, such as a missing
@@ -69,9 +74,19 @@ exits with status 1. A wrong combination of flags, such as a missing
 | `cluster promote promotion requires an empty root` | `--root` exists and is not empty. |
 | `cluster promote resume using --root alone` | The root already holds a job. Rerun with only `--root`. |
 
-The first two messages are from a run against a two-table database. In
-that run the refused declaration left a job record in the root, so start
-the next attempt in a new root.
+All four messages are from runs against a two-table database. The
+refused declaration left a job record in the root, so start the next
+attempt in a new root.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A promotion killed at each phase is finished by rerunning it. Needs the shard binary. | `TestPromotion` in [promotion_test.go](../../cmd/vibedb/promotion_test.go) |
+| A table with a foreign key, a default and a check constraint is promoted with those rules. Needs the shard binary and `psql`. | `TestPromotionConstraints` in [promotion_constraints_test.go](../../cmd/vibedb/promotion_constraints_test.go) |
+| A declaration that differs from the source is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](../../sql/driver/promotion_parity_test.go) |
+| A node starts only on a root whose job record is intact, `active` and has no pending cut. | `TestPromotionGate` in [image_test.go](../../internal/dbimage/image_test.go) |
+| A promotion that carries procedures survives a crash and a retry. | `TestProcedurePromotionCrashAndRetry` in [procedure_promotion_test.go](../../gateway/procedure_promotion_test.go) |
 
 Each table starts as one range with three voters. Preparation copies the
 verified pages and indexes before Raft computes its initial snapshot. Each
