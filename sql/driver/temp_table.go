@@ -1080,9 +1080,6 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 		}
 		return s.conn.execPermDeleteWithTempDep(ctx, s, args, nil, nil)
 	case sqlast.KindMerge:
-		if s.tempOp {
-			return s.conn.execTempMerge(ctx, s.tree.Merge, args, nil, nil)
-		}
 		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported temporary table statement %s", s.tree.Kind)
@@ -1104,6 +1101,17 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCal
 	}
 	if s.conn.memory != nil && s.tree.Kind != sqlast.KindSelect {
 		s.conn.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
+	if s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
+		if err := s.conn.requireDirectWriteAllowed(); err != nil {
+			return nil, err
+		}
+		cursor, err := s.conn.queryMergeReturningCursor(ctx, s.tree.Merge, args, s.query.Columns())
+		if err != nil {
+			return nil, err
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, cursor, nil), nil
 	}
 	// Mutation RETURNING on a temp table or permanent table with temp source:
 	if s.mutation != nil && s.tree.Kind != sqlast.KindSelect {
@@ -3990,16 +3998,6 @@ func (c *conn) execPermDeleteWithTempDep(
 		*returned = rc
 	}
 	return res, nil
-}
-
-func (c *conn) execTempMerge(
-	ctx context.Context,
-	m *sqlast.MergeStmt,
-	args []any,
-	returning *query.Statement,
-	returned *query.Cursor,
-) (sqldriver.Result, error) {
-	return nil, sqlast.NewFeatureNotSupportedError("MERGE", 0, "MERGE targeting a temporary table is not supported")
 }
 
 func rawValueToGoScalar(v vibejson.RawValue) (any, error) {
