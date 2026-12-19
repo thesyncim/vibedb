@@ -1,6 +1,6 @@
 # Check allocation regressions
 
-[Performance guide](../../docs/performance.md)
+[Documentation](../../docs/README.md) · [Benchmark recipes](../../docs/benchmarks/README.md) · [How to compare builds](../../docs/performance.md) · [CI workflow](../../.github/workflows/bench-gate.yml)
 
 The gate builds the base revision in a temporary detached worktree.
 It compares heap bytes and allocations against your checkout on the
@@ -18,6 +18,12 @@ go run ./bench/gate -base origin/main
 
 CI sets `GATE_BASE` to the PR base commit. An explicit `-base` takes
 precedence. For debugging, add `-keep` to retain the temporary worktree.
+
+The gate prints one row per benchmark under the header `BENCHMARK`,
+`ALLOCS/OP base→head`, `B/OP base→head`, `ΔB/OP`, `VERDICT`. The last
+line is `RESULT: PASS — no gated allocation or byte-count regression.`
+or `RESULT: FAIL — a gated allocation or byte count regressed. See the
+rows marked FAIL above.`
 
 ## Pass rules and exit codes
 
