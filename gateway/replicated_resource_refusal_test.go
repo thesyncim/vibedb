@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -151,6 +154,79 @@ func TestReplicatedExecutorEndsProposalOnResourceRefusal(t *testing.T) {
 		}
 		if client.data != 1 {
 			t.Fatalf("refusal %d: %d data attempts, want 1", test.code, client.data)
+		}
+	}
+}
+
+// resourceRefusingProposeClient serves probes and reads like its base and
+// refuses every proposal with one typed resource refusal.
+type resourceRefusingProposeClient struct {
+	*benchParticipantMockClient
+	refusal shardservice.ReplicatedRefusalCode
+}
+
+func (client resourceRefusingProposeClient) DoReplicated(
+	ctx context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+) (*shardservice.ReplicatedResponse, error) {
+	if request.Operation == shardservice.ReplicatedPropose {
+		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: client.refusal}, nil
+	}
+	return client.benchParticipantMockClient.DoReplicated(ctx, endpoint, request)
+}
+
+// A one-phase commit the shard refuses for memory or disk pressure was never
+// admitted, so it definitely did not commit: CommitSingleGroup reports the
+// resource error, not an unknown commit outcome.
+func TestCommitSingleGroupResourceRefusalIsDefinite(t *testing.T) {
+	for _, test := range []struct {
+		code shardservice.ReplicatedRefusalCode
+		want error
+	}{
+		{shardservice.ReplicatedRefusalMemoryPressure, resourceguard.ErrMemoryWatermarkExceeded},
+		{shardservice.ReplicatedRefusalDiskPressure, resourceguard.ErrDiskWatermarkExceeded},
+	} {
+		snapshot, _ := replicatedSQLTransactionFixture(t, true)
+		var replicas [ServingReplicaCount]ReplicatedEndpoint
+		route, ok := snapshot.ResolveReplicatedRoute("data", "all", replicas[:0])
+		if !ok {
+			t.Fatal("missing route")
+		}
+		endpoint := route.Replicas[0]
+		state := shardservice.ReplicatedMemberState{
+			Fence: shardservice.ReplicatedFence{
+				Group: route.Group, AllocationGeneration: route.AllocationGeneration,
+				Command: route.Command, MemberID: endpoint.Member, StoreID: endpoint.StoreID,
+				NodeIncarnation: endpoint.NodeIncarnation, Term: 1,
+			},
+			LeaderID: endpoint.Member, Commit: 1, Applied: 1, CheckpointApplied: 1,
+		}
+		base := &benchParticipantMockClient{route: route, state: state, value: []byte(`{"id":"m1","n":1}`)}
+		base.applied.Store(1)
+		exec, err := NewReplicatedExecutor(resourceRefusingProposeClient{base, test.code}, 3, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec.leaderHints.publish(route, endpoint, state)
+		auth := serviceauthz.Authority{Node: [16]byte{7}, Generation: 1}
+		store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
+			Catalog: NewCatalogHolder(snapshot), Executor: exec, Authority: auth, Tenant: []byte("resource-1pc"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, err := serviceauthz.WithAuthority(t.Context(), auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := hlc.Timestamp{WallTime: time.Now().UnixNano()}
+		err = store.CommitSingleGroup(ctx, DistributedShardGroupID(route.Distribution, route.Shard), 500,
+			now, hlc.Timestamp{WallTime: now.WallTime + 10}, nil, []distributedtxn.WriteIntent{{
+				Op: distributedtxn.WriteOpPut, Key: EncodeDistributedKey("messages", "m1"), Value: []byte(`{"id":"m1","n":2}`),
+			}})
+		if !errors.Is(err, test.want) || errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) {
+			t.Fatalf("refusal %d: CommitSingleGroup error %v, want %v without an unknown outcome", test.code, err, test.want)
 		}
 	}
 }

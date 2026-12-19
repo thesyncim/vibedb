@@ -841,6 +841,14 @@ func isStaleReplicatedFenceError(err error) bool {
 	return false
 }
 
+// isReplicatedResourceRefusal reports a state-free memory, disk or frame
+// budget refusal. The shard refused the command before admission, so a
+// one-phase commit it carried definitely did not commit.
+func isReplicatedResourceRefusal(err error) bool {
+	var refusal *ReplicatedRefusalError
+	return errors.As(err, &refusal) && refusal.Code.ResourcePressure()
+}
+
 func isReplicatedWriteConflictRefusal(err error) bool {
 	var refusal *ReplicatedRefusalError
 	if !errors.As(err, &refusal) {
@@ -3314,7 +3322,8 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			if !errors.Is(propErr, ErrReplicatedUnauthorized) &&
 				!errors.Is(propErr, ErrUnauthorized) &&
 				!errors.Is(propErr, ErrReplicatedRoute) &&
-				!errors.Is(propErr, ErrStaleGeneration) {
+				!errors.Is(propErr, ErrStaleGeneration) &&
+				!isReplicatedResourceRefusal(propErr) {
 				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, propErr)
 			}
 			return propErr
