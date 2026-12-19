@@ -15,15 +15,14 @@ and check the schema before scheduling downtime.
 | --- | --- |
 | Durable SQL tables with primary keys, local exact secondary indexes, CHECK constraints and foreign keys | Views, materialized views, sequences, roles, grants, columnar tables, unique indexes and every index with a method (`USING tin`, a vector index) |
 
-The capture shares its schema check with promotion, so its refusals say
-"promotion":
+The capture shares its schema check with promotion:
 
 | Error after `snapshot ` on standard error, exit status 1 | Cause |
 | --- | --- |
-| `promotion requires a standalone tables-only catalog` | No tables, or a view, sequence, role or grant. |
+| `snapshot requires a standalone tables-only catalog` | No tables, or a view, sequence, role or grant. |
 | `unfinished local jobs` | A job that is not cancelled, succeeded or failed. |
-| `unsupported promotion layout for "<table>"` | A materialized view or columnar table. |
-| `unsupported promotion index "<index>"` | A unique index or an index with a method. |
+| `unsupported snapshot layout for "<table>"` | A materialized view or columnar table. |
+| `unsupported snapshot index "<index>"` | A unique index or an index with a method. |
 | `use a dedicated empty snapshot directory` | `--root` exists, is not empty and is not a repository. |
 | `file already exists` | The `--restore` destination exists. |
 
