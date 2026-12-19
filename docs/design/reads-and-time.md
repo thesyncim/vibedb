@@ -42,9 +42,8 @@ lower bound on what the replica must hold, not a snapshot.
 
 **Invariants.** A `strong` or `follower` read returns every write
 acknowledged before the read began, for each group it touches. A `stale`
-read returns every write at or below its cutoff. No policy lets a replica
-answer without passing its serving fence, and none gives one snapshot
-across groups.
+read returns every write at or below its cutoff. No policy gives one
+snapshot across groups.
 
 For a historical report, use [AS OF SYSTEM TIME](as-of-reads.md).
 For a transaction across groups, see [distributed transactions](distributed-transactions.md).
