@@ -258,20 +258,20 @@ type postgresSession struct {
 	explicitTx, autocommitTx *DistributedTxWorkspace
 	// Native clients enforce one open cursor, so a scalar execution can
 	// borrow this session's buffers. Wire portals retain separate lifetimes.
-	exclusive           bool
-	scalarExec          *query.Exec
-	scalarGraph         query.GraphBinding
-	liveGraphs          *liveGraphCatalog
-	graph               query.GraphReader
-	backend             *PostgreSQLBackend
-	authority           serviceauthz.Authority
-	capabilities        serviceauthz.Capability
-	database            string
-	sessionUser         string
+	exclusive    bool
+	scalarExec   *query.Exec
+	scalarGraph  query.GraphBinding
+	liveGraphs   *liveGraphCatalog
+	graph        query.GraphReader
+	backend      *PostgreSQLBackend
+	authority    serviceauthz.Authority
+	capabilities serviceauthz.Capability
+	database     string
+	sessionUser  string
 	// txWriteKeys and txWriteBytes are the session's per-transaction write
 	// limits; zero is unlimited.
-	txWriteKeys  int64
-	txWriteBytes int64
+	txWriteKeys         int64
+	txWriteBytes        int64
 	loginRole           string
 	activeRole          string
 	state               driver.SessionState

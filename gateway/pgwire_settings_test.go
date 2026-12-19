@@ -139,6 +139,13 @@ func TestPGWireSettingDefaultsAcrossGateways(t *testing.T) {
 	// A non-superuser cannot set cluster or other roles' defaults.
 	assertWireSQLState(t, "bob ALTER SYSTEM", bob.query(t, `ALTER SYSTEM SET lock_timeout = 1`), "42501")
 	assertWireSQLState(t, "bob ALTER ROLE ALL", bob.query(t, `ALTER ROLE ALL SET lock_timeout = 1`), "42501")
+	// Operator limits are superuser settings: a role cannot lift its own.
+	assertWireSQLState(t, "bob SET write limit", bob.query(t, `SET vibedb.max_transaction_write_keys = 0`), "42501")
+	assertWireSQLState(t, "bob ALTER ROLE write limit", bob.query(t, `ALTER ROLE bob SET vibedb.max_transaction_write_keys = 0`), "42501")
+	wireRequireOK(t, admin.query(t, `ALTER ROLE bob SET vibedb.max_transaction_write_bytes = '64MB'`), 'I')
+	if got := show(requireSCRAMSession(t, srvB, "bob", "bob-pw", "app"), "vibedb.max_transaction_write_bytes"); got != "64MB" {
+		t.Fatalf("bob write byte limit = %q, want the role default 64MB", got)
+	}
 	// A role may set its own user-settable defaults.
 	wireRequireOK(t, bob.query(t, `ALTER ROLE bob SET extra_float_digits = 2`), 'I')
 
