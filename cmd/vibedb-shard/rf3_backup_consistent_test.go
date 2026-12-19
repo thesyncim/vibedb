@@ -50,6 +50,13 @@ type rf3BackupTestGroup struct {
 
 func newRF3BackupTestGroup(t *testing.T, clock hlc.Timestamp) *rf3BackupTestGroup {
 	t.Helper()
+	return newRF3BackupTestGroupWithID(t, clock, 30)
+}
+
+// newRF3BackupTestGroupWithID hosts a group whose shard and group identities
+// derive from seed, so several can share one backup service.
+func newRF3BackupTestGroupWithID(t *testing.T, clock hlc.Timestamp, seed byte) *rf3BackupTestGroup {
+	t.Helper()
 	dir := t.TempDir()
 	id := func(seed byte) replication.ID128 {
 		var out replication.ID128
@@ -61,7 +68,7 @@ func newRF3BackupTestGroup(t *testing.T, clock hlc.Timestamp) *rf3BackupTestGrou
 	binding := replicatedstate.Binding{
 		ClusterID: id(1), ClusterIncarnation: id(2), TopologyRecoveryEpoch: 3,
 		Distribution: "data", Shard: "left", AllocationGeneration: 11,
-		ShardIncarnation: id(30), GroupID: id(40),
+		ShardIncarnation: id(seed), GroupID: id(seed + 10),
 		ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 13, SchemaGeneration: 1,
 		RoutingVersion: 9, RouteGeneration: 9,
 		OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},

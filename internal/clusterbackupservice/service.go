@@ -205,12 +205,11 @@ func (service *Service) serveLiveV1(
 	if err != nil || !service.options.Authorize(connection.PeerIdentity(), request) {
 		return clusterbackup.ErrLiveBackup
 	}
-	select {
-	case service.tokens <- struct{}{}:
-		defer func() { <-service.tokens }()
-	default:
-		return clusterbackup.ErrBound
+	writer := deadlineWriter{ctx: ctx, connection: connection, deadline: service.options.WriteDeadline}
+	if !service.admitStream(&writer, request.Operation) {
+		return clusterbackup.ErrSourceBusy
 	}
+	defer service.releaseStream()
 	pooled, workspace := service.acquireWorkspace()
 	defer service.releaseWorkspace(pooled)
 	state, err := service.options.Owner.Probe(ctx, request.Group)
@@ -229,7 +228,6 @@ func (service *Service) serveLiveV1(
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
 	response := clusterbackup.AppendLiveResponse(request.Operation, groupCut)
-	writer := deadlineWriter{ctx: ctx, connection: connection, deadline: service.options.WriteDeadline}
 	if _, err = writer.Write(response[:]); err != nil {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
@@ -258,13 +256,11 @@ func (service *Service) serveClockProbe(
 	if err != nil || !service.options.Authorize(connection.PeerIdentity(), request) {
 		return clusterbackup.ErrLiveBackup
 	}
-	select {
-	case service.tokens <- struct{}{}:
-		defer func() { <-service.tokens }()
-	default:
-		return clusterbackup.ErrBound
-	}
 	writer := deadlineWriter{ctx: ctx, connection: connection, deadline: service.options.WriteDeadline}
+	if !service.admitStream(&writer, request.Operation) {
+		return clusterbackup.ErrSourceBusy
+	}
+	defer service.releaseStream()
 	state, err := service.options.Owner.Probe(ctx, request.Group)
 	if err != nil || state.Identity.MemberID != request.SourceMember {
 		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
@@ -299,15 +295,13 @@ func (service *Service) serveConsistentV2(
 	if err != nil || !service.options.Authorize(connection.PeerIdentity(), request.LiveRequest) {
 		return clusterbackup.ErrLiveBackup
 	}
-	select {
-	case service.tokens <- struct{}{}:
-		defer func() { <-service.tokens }()
-	default:
-		return clusterbackup.ErrBound
+	writer := deadlineWriter{ctx: ctx, connection: connection, deadline: service.options.WriteDeadline}
+	if !service.admitStream(&writer, request.Operation) {
+		return clusterbackup.ErrSourceBusy
 	}
+	defer service.releaseStream()
 	pooled, workspace := service.acquireWorkspace()
 	defer service.releaseWorkspace(pooled)
-	writer := deadlineWriter{ctx: ctx, connection: connection, deadline: service.options.WriteDeadline}
 	state, err := service.options.Owner.Probe(ctx, request.Group)
 	if err != nil || state.Identity.MemberID != request.SourceMember {
 		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
@@ -406,6 +400,21 @@ func (service *Service) serveConsistentV2(
 	service.scanned.Add(groupCut.ArtifactBytes * 2)
 	return nil
 }
+
+// admitStream takes one of the process's backup stream slots. When all are
+// in use it answers with a typed busy refusal, before any artifact byte, so
+// the coordinator waits and retries the same request instead of failing.
+func (service *Service) admitStream(writer *deadlineWriter, operation [sha256.Size]byte) bool {
+	select {
+	case service.tokens <- struct{}{}:
+		return true
+	default:
+		service.writeConsistentRefusal(writer, operation, clusterbackup.ConsistentErrorSourceBusy, hlc.Timestamp{})
+		return false
+	}
+}
+
+func (service *Service) releaseStream() { <-service.tokens }
 
 func (service *Service) acquireWorkspace() (*[]byte, []byte) {
 	// The pool holds *[]byte so retrieved headers never box on Put: the

@@ -43,6 +43,11 @@ const (
 	ConsistentErrorHistoryUnavailable  ConsistentErrorCode = 1
 	ConsistentErrorTimestampNotClosed  ConsistentErrorCode = 2
 	ConsistentErrorSnapshotUnavailable ConsistentErrorCode = 3
+	// ConsistentErrorSourceBusy reports that every backup stream slot of the
+	// shard process is in use. Nothing was exported; the caller retries the
+	// same request once a slot frees. Shards send it for every backup
+	// request kind, including v1 exports and clock probes.
+	ConsistentErrorSourceBusy ConsistentErrorCode = 4
 )
 
 var (
@@ -54,6 +59,10 @@ var (
 	// ErrConsistentTimestampNotClosed reports that the shard's closed timestamp
 	// has not yet reached the requested SnapshotTimestamp.
 	ErrConsistentTimestampNotClosed = errors.New("clusterbackup: consistent snapshot timestamp not closed")
+
+	// ErrSourceBusy reports that the shard admitted no further backup stream
+	// because all of its slots are in use. Collection waits and retries.
+	ErrSourceBusy = errors.New("clusterbackup: shard backup stream slots busy")
 
 	consistentLiveRequest  = [8]byte{'V', 'B', 'B', 'A', 'C', 'K', 'U', '2'}
 	consistentLiveResponse = [8]byte{'V', 'B', 'B', 'A', 'C', 'K', 'O', '2'}
@@ -128,6 +137,8 @@ func (e *ConsistentRemoteError) Error() string {
 		return ErrConsistentTimestampNotClosed.Error()
 	case ConsistentErrorSnapshotUnavailable:
 		return fmt.Sprintf("%s: snapshot unavailable", ErrConsistentTimestamp)
+	case ConsistentErrorSourceBusy:
+		return ErrSourceBusy.Error()
 	default:
 		return fmt.Sprintf("%s: remote refusal code %d", ErrConsistentTimestamp, e.Code)
 	}
@@ -137,7 +148,13 @@ func (e *ConsistentRemoteError) Is(target error) bool {
 	if e == nil {
 		return false
 	}
-	if target == ErrLiveBackup || target == ErrConsistentTimestamp {
+	if target == ErrLiveBackup {
+		return true
+	}
+	if e.Code == ConsistentErrorSourceBusy {
+		return target == ErrSourceBusy
+	}
+	if target == ErrConsistentTimestamp {
 		return true
 	}
 	switch e.Code {
@@ -372,28 +389,28 @@ func (client LiveClient) ProbeClock(ctx context.Context, request LiveRequest) (C
 	}
 	connection, err := client.Open(ctx)
 	if err != nil || connection == nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	defer connection.Close()
 	if err = connection.SetWriteDeadline(client.WriteDeadline()); err != nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	raw := AppendClockProbeRequest(request)
 	if err = writeFull(connection, raw[:]); err != nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	var magic [8]byte
 	if _, err = io.ReadFull(connection, magic[:]); err != nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	if magic == consistentLiveError {
 		var errFrame [ConsistentLiveErrorBytes]byte
 		copy(errFrame[:8], magic[:])
 		if _, err = io.ReadFull(connection, errFrame[8:]); err != nil {
-			return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+			return ClockProbeResult{}, liveExchangeError(err)
 		}
 		remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], request.Operation)
 		if parseErr != nil {
@@ -407,7 +424,7 @@ func (client LiveClient) ProbeClock(ctx context.Context, request LiveRequest) (C
 	var response [ClockProbeResponseBytes]byte
 	copy(response[:8], magic[:])
 	if _, err = io.ReadFull(connection, response[8:]); err != nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
+		return ClockProbeResult{}, liveExchangeError(err)
 	}
 	result, err := OpenClockProbeResponse(response[:], request.Operation)
 	if err != nil {
@@ -416,10 +433,10 @@ func (client LiveClient) ProbeClock(ctx context.Context, request LiveRequest) (C
 	var trailing [1]byte
 	n, trailingErr := connection.Read(trailing[:])
 	if n != 0 || trailingErr == nil {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, trailingErr)
+		return ClockProbeResult{}, liveExchangeError(trailingErr)
 	}
 	if networkErr, ok := trailingErr.(net.Error); ok && networkErr.Timeout() {
-		return ClockProbeResult{}, errors.Join(ErrLiveBackup, trailingErr)
+		return ClockProbeResult{}, liveExchangeError(trailingErr)
 	}
 	return result, nil
 }
@@ -438,7 +455,7 @@ func (client LiveClient) ExportAt(
 	}
 	connection, err := client.Open(ctx)
 	if err != nil || connection == nil {
-		return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, err)
+		return ConsistentGroupCut{}, liveExchangeError(err)
 	}
 	defer connection.Close()
 	if err = connection.SetWriteDeadline(client.WriteDeadline()); err != nil {
@@ -449,20 +466,20 @@ func (client LiveClient) ExportAt(
 		return ConsistentGroupCut{}, err
 	}
 	if err = writeFull(connection, raw[:]); err != nil {
-		return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, err)
+		return ConsistentGroupCut{}, liveExchangeError(err)
 	}
 	if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
 		return ConsistentGroupCut{}, err
 	}
 	var magic [8]byte
 	if _, err = io.ReadFull(connection, magic[:]); err != nil {
-		return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, err)
+		return ConsistentGroupCut{}, liveExchangeError(err)
 	}
 	if magic == consistentLiveError {
 		var errFrame [ConsistentLiveErrorBytes]byte
 		copy(errFrame[:8], magic[:])
 		if _, err = io.ReadFull(connection, errFrame[8:]); err != nil {
-			return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, err)
+			return ConsistentGroupCut{}, liveExchangeError(err)
 		}
 		remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], request.Operation)
 		if parseErr != nil {
@@ -476,7 +493,7 @@ func (client LiveClient) ExportAt(
 	var response [ConsistentLiveResponseBytes]byte
 	copy(response[:8], magic[:])
 	if _, err = io.ReadFull(connection, response[8:]); err != nil {
-		return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, err)
+		return ConsistentGroupCut{}, liveExchangeError(err)
 	}
 	ccut, err := OpenConsistentLiveResponse(response[:], request.Operation)
 	if err != nil || ccut.Cut.Group != request.Group || ccut.Cut.SourceMember != request.SourceMember ||
@@ -507,7 +524,7 @@ func (client LiveClient) ExportAt(
 			remaining -= uint64(n)
 		}
 		if readErr != nil && remaining != 0 {
-			return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, readErr)
+			return ConsistentGroupCut{}, liveExchangeError(readErr)
 		}
 		streamTerminal = readErr != nil
 	}
@@ -522,10 +539,10 @@ func (client LiveClient) ExportAt(
 	var trailing [1]byte
 	n, trailingErr := connection.Read(trailing[:])
 	if n != 0 || trailingErr == nil {
-		return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, trailingErr)
+		return ConsistentGroupCut{}, liveExchangeError(trailingErr)
 	}
 	if networkErr, ok := trailingErr.(net.Error); ok && networkErr.Timeout() {
-		return ConsistentGroupCut{}, errors.Join(ErrLiveBackup, trailingErr)
+		return ConsistentGroupCut{}, liveExchangeError(trailingErr)
 	}
 	return ccut, nil
 }

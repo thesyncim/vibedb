@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"time"
@@ -114,7 +115,7 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 	if err := Retry(ctx, client.Retry, func(_ int) error {
 		conn, err := client.Open(ctx)
 		if err != nil || conn == nil {
-			return errors.Join(ErrLiveBackup, err)
+			return liveExchangeError(err)
 		}
 		stopCancel := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(time.Now())
@@ -132,7 +133,7 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 			if cause := context.Cause(ctx); cause != nil {
 				return cause
 			}
-			return errors.Join(ErrLiveBackup, err)
+			return liveExchangeError(err)
 		}
 		if err = conn.SetReadDeadline(client.ReadDeadline()); err != nil {
 			stopCancel()
@@ -140,13 +141,33 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 			return err
 		}
 		var response [LiveResponseBytes]byte
-		if _, err = io.ReadFull(conn, response[:]); err != nil {
+		if _, err = io.ReadFull(conn, response[:8]); err == nil && [8]byte(response[:8]) == consistentLiveError {
+			// A typed refusal sent before any artifact byte, such as busy
+			// stream slots.
+			var errFrame [ConsistentLiveErrorBytes]byte
+			copy(errFrame[:8], response[:8])
+			_, err = io.ReadFull(conn, errFrame[8:])
+			stopCancel()
+			_ = conn.Close()
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrLiveBackup, err)
+			}
+			remoteErr, parseErr := OpenConsistentLiveErrorResponse(errFrame[:], request.Operation)
+			if parseErr != nil {
+				return parseErr
+			}
+			return remoteErr
+		}
+		if err == nil {
+			_, err = io.ReadFull(conn, response[8:])
+		}
+		if err != nil {
 			stopCancel()
 			_ = conn.Close()
 			if cause := context.Cause(ctx); cause != nil {
 				return cause
 			}
-			return errors.Join(ErrLiveBackup, err)
+			return liveExchangeError(err)
 		}
 		openedCut, err := OpenLiveResponse(response[:], request.Operation)
 		if err != nil || openedCut.Group != request.Group || openedCut.SourceMember != request.SourceMember {
@@ -193,7 +214,7 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 			if cause := context.Cause(ctx); cause != nil {
 				return GroupCut{}, cause
 			}
-			return GroupCut{}, errors.Join(ErrLiveBackup, readErr)
+			return GroupCut{}, liveExchangeError(readErr)
 		}
 		streamTerminal = readErr != nil
 	}
@@ -208,10 +229,10 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 	var trailing [1]byte
 	n, trailingErr := connection.Read(trailing[:])
 	if n != 0 || trailingErr == nil {
-		return GroupCut{}, errors.Join(ErrLiveBackup, trailingErr)
+		return GroupCut{}, liveExchangeError(trailingErr)
 	}
 	if networkErr, ok := trailingErr.(net.Error); ok && networkErr.Timeout() {
-		return GroupCut{}, errors.Join(ErrLiveBackup, trailingErr)
+		return GroupCut{}, liveExchangeError(trailingErr)
 	}
 	return cut, nil
 }
@@ -230,4 +251,13 @@ func writeFull(writer io.Writer, raw []byte) error {
 		}
 	}
 	return nil
+}
+
+// liveExchangeError reports a failed backup exchange on one line: the
+// transport cause after ErrLiveBackup, which it still matches.
+func liveExchangeError(cause error) error {
+	if cause == nil {
+		return ErrLiveBackup
+	}
+	return fmt.Errorf("%w: %w", ErrLiveBackup, cause)
 }
