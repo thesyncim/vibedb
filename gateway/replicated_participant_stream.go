@@ -432,6 +432,9 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		for _, intent := range intents {
 			sample.add(intent)
 		}
+		// The build pass (pre-images, encoding) runs before any page is
+		// sent; renew the lease from it too.
+		s.RenewTxnRecordIfDue(ctx, id)
 		g.mu.Lock()
 		err := checkLocalWritesLocked(snap, g, groupID, txnID, readTS, intents)
 		if reads != nil {
@@ -671,6 +674,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSet(
 		return err
 	}
 	baseID := s.deriveReadValidateTxnID(txnID)
+	recordID := s.deriveTxnID(txnID)
 	var (
 		chunk   [][]byte
 		arena   []byte
@@ -686,6 +690,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSet(
 			chunk[i] = arena[off : off+n : off+n]
 			off += n
 		}
+		s.RenewTxnRecordIfDue(ctx, recordID)
 		n, err := s.validateReadChunk(authCtx, g, groupID, txnID, readTS, chunk, baseID, applied)
 		applied += n
 		chunk, arena = chunk[:0], arena[:0]

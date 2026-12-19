@@ -170,6 +170,8 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 		}
 		control.ExpectedRevision = index
 		control.Page = distributedtxn.TargetPage{Index: index, Paged: true}
+		// A long phase 1 keeps its coordinator lease from its own pages.
+		s.RenewTxnRecordIfDue(ctx, stage.ID)
 		code, result, err := s.proposeTargetPage(ctx, snap, groupID, control, page)
 		switch {
 		case err != nil:

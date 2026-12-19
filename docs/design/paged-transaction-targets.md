@@ -417,6 +417,12 @@ this best handle it:
   and is tracked with the emitter.
 - **Resume.** A crash or leader change resumes a prepare or release from
   `PagesStaged` and `PagesReleased`, which the recovery read returns.
+- **Liveness.** A phase 1 of any length keeps the interactive
+  coordinator record's lease alive from its own traffic: each stage page,
+  each chunk of the build pass and each read-validation chunk renews the
+  lease inline once a third of it has passed, so another gateway's
+  recovery never pushes a commit that is still staging, and no timer
+  runs.
 
 ### Measured throughput
 
