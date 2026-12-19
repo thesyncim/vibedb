@@ -550,6 +550,7 @@ b <> 0)` never divides by zero. Three shapes still return `0A000`:
 ```sql
 SELECT SUM(doubled) FROM (SELECT balance * 2 AS doubled FROM accounts) AS q;
 ```
+
 [Trigger summaries](#transition-tables) have separate numeric rules.
 
 | Result | Functions |
@@ -733,7 +734,7 @@ catch an audit error after its own changes roll back.
 | Statement text and parameters | 16 MiB. 65,536 `?` placeholders, `$n` up to `$65535` through `database/sql`, and 32,767 bound parameters per PostgreSQL wire statement |
 | Nesting | Depth 64, subqueries 32 |
 | Clause lists and savepoints | 1,024 items per list and 64 savepoints |
-| File-backed SQL writes | No row or table count limit per statement or transaction, up to 1 GiB of pending rows per table. [Large transactions](../transactions.md#large-transactions) lists the commits that keep a smaller bound. |
+| File-backed SQL writes | No row or table count limit per statement or transaction. Past about 64 MiB, a table's pending rows spill to a file. [Large transactions](../transactions.md#large-transactions) lists the commits that keep a smaller bound. |
 | Materialized result | 100,000 rows or 64 MiB by default |
 
 See the [limits reference](limits.md#query-sql-and-pgwire) for other
