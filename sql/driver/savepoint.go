@@ -84,6 +84,9 @@ func (t *tx) savepoint(name string) error {
 		frame.markTable(tableName, state.writes.count(), state.stagedBytes)
 	}
 	if t.ddl != nil {
+		if err := t.ddlSavepointBackupAllowed(); err != nil {
+			return err
+		}
 		frame.ddlBackup = t.captureDDLSavepoint()
 	}
 	t.savepoints = append(t.savepoints, frame)
@@ -173,7 +176,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		if state == nil {
 			continue
 		}
-		restoreSavepointTable(state, mark)
+		if err := restoreSavepointTable(state, mark); err != nil {
+			return err
+		}
 	}
 	// Keep the named mark; discard every mark established after it.
 	clear(t.savepoints[index+1:])
@@ -226,17 +231,30 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, entry *txMutat
 	}
 }
 
-func restoreSavepointTable(state *txTable, mark *savepointTableMark) {
+func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 	if state == nil || mark == nil {
-		return
+		return nil
 	}
-	state.writes.truncate(mark.orderLen, func(m *txMutation) {
+	if err := state.writes.truncate(mark.orderLen, func(m *txMutation) {
 		if m.reusableMutation() && len(state.reusable) < 32 {
 			state.reusable = append(state.reusable, m)
 		}
-	})
+	}); err != nil {
+		return err
+	}
 	for key, previous := range mark.undo {
 		if previous == nil {
+			continue
+		}
+		if spill := state.writes.spill; spill != nil {
+			current, exists := spill.get(key)
+			if !exists {
+				continue
+			}
+			state.writes.delta += rowDelta(*previous) - rowDelta(current)
+			if err := spill.restore(key, *previous); err != nil {
+				return err
+			}
 			continue
 		}
 		entry, exists := state.writes.entry(key)
@@ -250,6 +268,7 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) {
 	state.stagedBytes = mark.stagedBytes
 	// High-water admission fields are intentionally left alone: ROLLBACK TO
 	// does not lower high-water accounting.
+	return nil
 }
 
 func cloneTxMutation(src *txMutation) *txMutation {

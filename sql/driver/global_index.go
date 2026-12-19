@@ -175,7 +175,9 @@ func (s *Session) ApplyGlobalIndexMutation(
 	if err := contextCheckpoint(ctx); err != nil {
 		return false, s.fail(err)
 	}
-	tx.applyResolvedMutations(state, staged)
+	if err := tx.applyResolvedMutations(state, staged); err != nil {
+		return false, s.fail(err)
+	}
 	return true, nil
 }
 

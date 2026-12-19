@@ -140,6 +140,8 @@ type tx struct {
 	isolation            IsolationLevel
 	done                 bool
 	staged               []stagedTxMutation
+	// spill backs the write sets that outgrew the heap; nil until one does.
+	spill *txSpill
 	serialReadKeys       int
 	serialReadBytes      int
 	serialReadRetained   int
@@ -1115,6 +1117,9 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			"%w: %q was not present when the transaction began",
 			ErrTableNotFound, tableName)
 	}
+	if err := t.spillFailure(); err != nil {
+		return query.Source{}, err
+	}
 	if state.snapshot != nil && !state.truncated {
 		if state.readCut != nil && !state.readCut.FullOwnership() {
 			if state.writes.count() == 0 {
@@ -1211,19 +1216,7 @@ func (s *txTable) RangePresent(visit func(value []byte) error) error {
 	return nil
 }
 
-func (s *txTable) LenDelta() int64 {
-	var delta int64
-	for wi := range s.writes.count() {
-		_, mutation := s.writes.at(wi)
-		switch {
-		case mutation.existed && mutation.remove:
-			delta--
-		case !mutation.existed && !mutation.remove:
-			delta++
-		}
-	}
-	return delta
-}
+func (s *txTable) LenDelta() int64 { return s.writes.lenDelta() }
 
 // appendRaw appends the transaction-visible document for key into dst.
 func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
@@ -2001,7 +1994,9 @@ func (t *tx) execMutationCore(
 		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, prepared); err != nil {
 			return nil, err
 		} else if !handled {
-			t.applyResolvedMutations(state, staged)
+			if err := t.applyResolvedMutations(state, staged); err != nil {
+				return nil, err
+			}
 		}
 
 		if after {
@@ -2084,7 +2079,9 @@ func (t *tx) execMutationCore(
 		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, prepared); err != nil {
 			return nil, err
 		} else if !handled {
-			t.applyResolvedMutations(state, staged)
+			if err := t.applyResolvedMutations(state, staged); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return result{affected: int64(len(staged))}, nil
@@ -2699,8 +2696,7 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 			existed = found
 		}
 	}
-	t.stageKnown(state, key, document, remove, existed)
-	return nil
+	return t.stageKnown(state, key, document, remove, existed)
 }
 
 // applyStagedMutations is the transaction statement's two-phase publication.
@@ -2713,8 +2709,7 @@ func (t *tx) applyStagedMutations(
 	if err := t.resolveStagedMutations(state, staged); err != nil {
 		return err
 	}
-	t.applyResolvedMutations(state, staged)
-	return nil
+	return t.applyResolvedMutations(state, staged)
 }
 
 func (t *tx) resolveStagedMutations(
@@ -2766,17 +2761,23 @@ func (t *tx) resolveStagedMutationsContext(
 	return nil
 }
 
+// applyResolvedMutations publishes one resolved statement into state. Only a
+// spill I/O failure can fail it, and that poisons the whole transaction, so a
+// partly applied statement is never observable by a statement that runs.
 func (t *tx) applyResolvedMutations(
 	state *txTable,
 	staged []stagedTxMutation,
-) {
+) error {
 	for i := range staged {
 		mutation := &staged[i]
-		t.stageKnown(
+		if err := t.stageKnown(
 			state, mutation.key, mutation.document,
 			mutation.remove, mutation.existed,
-		)
+		); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (t *tx) stageKnown(
@@ -2784,7 +2785,35 @@ func (t *tx) stageKnown(
 	key string,
 	document []byte,
 	remove, existed bool,
-) {
+) error {
+	if err := t.spillFailure(); err != nil {
+		return err
+	}
+	if err := t.maybeSpill(state, len(key)+len(document)); err != nil {
+		return err
+	}
+	if spill := state.writes.spill; spill != nil {
+		previous, present := spill.get(key)
+		if present {
+			t.recordSavepointOverwrite(state, key, &previous)
+			state.stagedBytes -= len(key) + len(previous.document())
+			state.writes.delta -= rowDelta(previous)
+		}
+		if _, _, err := spill.put(key, document, remove, existed, state.statementRevision); err != nil {
+			return err
+		}
+		next := txMutation{remove: remove, existed: existed}
+		if present {
+			next.existed = previous.existed
+		}
+		state.writes.delta += rowDelta(next)
+		if !remove {
+			state.stagedBytes += len(document)
+		}
+		state.stagedBytes += len(key)
+		t.trackHighWater(state)
+		return nil
+	}
 	entry, present := state.writes.entry(key)
 	if !present {
 		key = state.ownMutationKey(key)
@@ -2803,12 +2832,64 @@ func (t *tx) stageKnown(
 	}
 	state.setMutationDocument(entry, document, remove)
 	state.stagedBytes += len(key) + len(entry.document())
+	t.trackHighWater(state)
+	return nil
+}
+
+func (t *tx) trackHighWater(state *txTable) {
 	if state.writes.count() > state.highWaterKeys {
 		state.highWaterKeys = state.writes.count()
 	}
 	if state.stagedBytes > state.highWaterBytes {
 		state.highWaterBytes = state.stagedBytes
 	}
+}
+
+// spillFailure reports the I/O failure that poisoned this transaction's spill
+// file, if any. A poisoned transaction runs no further statement and cannot
+// commit.
+func (t *tx) spillFailure() error {
+	if t.spill != nil {
+		return t.spill.err
+	}
+	return nil
+}
+
+// maybeSpill moves state's write set to disk once its estimated heap
+// footprint, including the incoming bytes, passes txSpillThreshold. Only tables
+// that commit through a staging file spill: every other target keeps its
+// native single-publication bound, which already caps the heap set.
+func (t *tx) maybeSpill(state *txTable, incoming int) error {
+	w := &state.writes
+	if w.spill != nil || !txSpillSupported || t.conn == nil || t.conn.db == nil ||
+		state.readCut != nil || state.pointBacked || !stagedCommitEligible(state.incarnation) {
+		return nil
+	}
+	if state.stagedBytes+incoming+txSpillHeapBytesPerKey*(w.count()+1) <= txSpillThreshold {
+		return nil
+	}
+	if t.spill == nil {
+		spill, err := openTxSpill(t.conn.db.path)
+		if err != nil {
+			return err
+		}
+		t.spill = spill
+	}
+	set, err := newTxSpillSet(t.spill)
+	if err != nil {
+		return err
+	}
+	var delta int64
+	for i := range w.count() {
+		key, m := w.at(i)
+		if _, _, err := set.put(key, m.bytes, m.remove, m.existed, m.conflictRevision); err != nil {
+			return err
+		}
+		delta += rowDelta(m)
+	}
+	w.pending, w.order, w.spill, w.delta = nil, nil, set, delta
+	state.reusable = nil
+	return nil
 }
 
 // setMutationDocument replaces entry's row image with a copy of document, or
@@ -2880,6 +2961,9 @@ func (t *tx) Commit() error {
 	}()
 	if t.primaryMutationGuard != nil {
 		return ErrDistributedTransactionConflict
+	}
+	if err := t.spillFailure(); err != nil {
+		return fmt.Errorf("%w: transaction rolled back", err)
 	}
 	if t.hasPendingDDL() {
 		if err := t.commitWithDDL(); err != nil {
@@ -3041,7 +3125,24 @@ func (t *tx) writeConflict(
 	state *txTable,
 ) (key string, historyOverflow, conflict bool) {
 	if t.isolation != IsolationReadCommitted {
-		return state.conflicts.conflict(state.conflictRevision, state.writes.keys())
+		if state.writes.spill == nil {
+			return state.conflicts.conflict(state.conflictRevision, state.writes.order)
+		}
+		// Every key shares one begin revision, so checking a spilled set
+		// in bounded batches answers exactly what one call over all keys
+		// would.
+		var batch [64]string
+		for start := 0; start < state.writes.count(); start += len(batch) {
+			n := min(len(batch), state.writes.count()-start)
+			for i := range n {
+				batch[i], _ = state.writes.at(start + i)
+			}
+			key, historyOverflow, conflict = state.conflicts.conflict(state.conflictRevision, batch[:n])
+			if conflict {
+				return key, historyOverflow, true
+			}
+		}
+		return "", historyOverflow, false
 	}
 	var keys [1]string
 	for wi := range state.writes.count() {
@@ -3289,6 +3390,17 @@ func (t *tx) Rollback() error {
 func (t *tx) finish() {
 	t.done = true
 	t.releaseSnapshots()
+	if t.spill != nil {
+		// Write sets that referenced the file are dropped below; a stray
+		// slice into a retired mapping reads zeros rather than faulting.
+		_ = t.spill.close()
+		t.spill = nil
+		for _, state := range t.tables {
+			if state != nil {
+				state.writes.spill = nil
+			}
+		}
+	}
 	if t.conn != nil {
 		connection := t.conn
 		connection.portals.Reset()

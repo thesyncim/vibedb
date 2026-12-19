@@ -1,5 +1,7 @@
 package driver
 
+import "fmt"
+
 // txWriteSet is one table's pending writes in a transaction: at most one
 // entry per primary key, enumerable in first-write order.
 //
@@ -12,13 +14,25 @@ package driver
 type txWriteSet struct {
 	pending map[string]*txMutation
 	order   []string
+	// spill, when set, holds every entry and pending and order are empty.
+	spill *txSpillSet
+	// delta is the spilled set's live-row delta (LenDelta).
+	delta int64
 }
 
 // count reports the number of distinct keys written.
-func (w *txWriteSet) count() int { return len(w.order) }
+func (w *txWriteSet) count() int {
+	if w.spill != nil {
+		return int(w.spill.count)
+	}
+	return len(w.order)
+}
 
 // get returns key's pending entry.
 func (w *txWriteSet) get(key string) (txMutation, bool) {
+	if w.spill != nil {
+		return w.spill.get(key)
+	}
 	if m, ok := w.pending[key]; ok {
 		return *m, true
 	}
@@ -27,21 +41,25 @@ func (w *txWriteSet) get(key string) (txMutation, bool) {
 
 // has reports whether key has a pending entry.
 func (w *txWriteSet) has(key string) bool {
+	if w.spill != nil {
+		_, ok := w.spill.get(key)
+		return ok
+	}
 	_, ok := w.pending[key]
 	return ok
 }
 
 // at returns the i-th distinct key in first-write order and its entry.
 func (w *txWriteSet) at(i int) (string, txMutation) {
+	if w.spill != nil {
+		return w.spill.at(i)
+	}
 	key := w.order[i]
 	return key, *w.pending[key]
 }
 
-// keys returns the written keys in first-write order. The slice is owned by
-// the set and valid until its next write.
-func (w *txWriteSet) keys() []string { return w.order }
-
-// entry returns key's mutable entry for the set's own writers.
+// entry returns key's mutable entry for the heap set's own writers. A spilled
+// set has no addressable entries; its writers use put and restore.
 func (w *txWriteSet) entry(key string) (*txMutation, bool) {
 	m, ok := w.pending[key]
 	return m, ok
@@ -59,7 +77,14 @@ func (w *txWriteSet) insert(key string, entry *txMutation) {
 
 // truncate drops every key first written at or after position n, returning
 // each dropped entry to recycle.
-func (w *txWriteSet) truncate(n int, recycle func(*txMutation)) {
+func (w *txWriteSet) truncate(n int, recycle func(*txMutation)) error {
+	if w.spill != nil {
+		for i := w.count() - 1; i >= n; i-- {
+			_, m := w.spill.at(i)
+			w.delta -= rowDelta(m)
+		}
+		return w.spill.truncate(uint64(n))
+	}
 	for i := n; i < len(w.order); i++ {
 		if recycle != nil {
 			recycle(w.pending[w.order[i]])
@@ -70,6 +95,30 @@ func (w *txWriteSet) truncate(n int, recycle func(*txMutation)) {
 	if n < len(w.order) {
 		w.order = w.order[:n]
 	}
+	return nil
+}
+
+// rowDelta is m's contribution to the table's live-row count.
+func rowDelta(m txMutation) int64 {
+	switch {
+	case m.existed && m.remove:
+		return -1
+	case !m.existed && !m.remove:
+		return 1
+	}
+	return 0
+}
+
+// lenDelta reports the live-row delta of the whole set.
+func (w *txWriteSet) lenDelta() int64 {
+	if w.spill != nil {
+		return w.delta
+	}
+	var delta int64
+	for _, m := range w.pending {
+		delta += rowDelta(*m)
+	}
+	return delta
 }
 
 // recycle appends up to 32 small entries of a finished set to reusable. A
@@ -89,6 +138,7 @@ func (w *txWriteSet) recycle(reusable []*txMutation) []*txMutation {
 // reset empties the set for a new transaction, keeping its storage. A set
 // that will not be written drops its map instead.
 func (w *txWriteSet) reset(allocate bool) {
+	w.spill, w.delta = nil, 0
 	clear(w.order)
 	w.order = w.order[:0]
 	switch {
@@ -103,13 +153,21 @@ func (w *txWriteSet) reset(allocate bool) {
 
 // clear drops every entry and keeps the allocated storage.
 func (w *txWriteSet) clear() {
+	// A spilled set's file regions stay allocated until the transaction
+	// ends; the next writes start a fresh heap set.
+	w.spill, w.delta = nil, 0
 	clear(w.pending)
 	clear(w.order)
 	w.order = w.order[:0]
 }
 
-// clone returns a deep copy whose entries and documents share nothing with w.
-func (w *txWriteSet) clone() txWriteSet {
+// errSpilledWriteSetClone reports DDL inside a savepoint after a table's
+// write set moved to disk; the pre-DDL backup would copy the whole set.
+var errSpilledWriteSetClone = fmt.Errorf("%w: DDL inside a savepoint after a table's pending writes spilled to disk", ErrTransactionTooLarge)
+
+// cloneHeap returns a deep copy whose entries and documents share nothing with
+// w. The caller has checked that w is not spilled (ddlSavepointBackupAllowed).
+func (w *txWriteSet) cloneHeap() txWriteSet {
 	out := txWriteSet{
 		pending: make(map[string]*txMutation, len(w.pending)),
 		order:   append([]string(nil), w.order...),

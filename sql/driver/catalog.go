@@ -982,6 +982,9 @@ func openDatabaseWithShardStorePolicy(
 	if err := d.recoverStagedCommitLocked(); err != nil {
 		return nil, err
 	}
+	if err := removeStaleTxSpills(d.path); err != nil {
+		return nil, fmt.Errorf("vibedb: remove stale transaction spill files: %w", err)
+	}
 	if err := addReplicatedSchemaStageProtection(d.dataDir, paths); err != nil {
 		return nil, fmt.Errorf("vibedb: recover prepared schema target: %w", err)
 	}

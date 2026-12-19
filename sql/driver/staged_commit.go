@@ -69,8 +69,9 @@ const (
 
 	// stagedTransactionMaxDocuments and stagedTransactionMaxBytes are the
 	// per-table transaction admission bounds for tables that commit through
-	// staging. They replace the single-publication batch bounds; the overlay is
-	// still held in memory, so the byte bound caps it.
+	// staging on platforms without a spill file (txSpillSupported), where
+	// the write set stays on the heap. They replace the single-publication
+	// batch bounds. Where write sets spill, staging tables have no bound.
 	stagedTransactionMaxDocuments = math.MaxInt32
 	stagedTransactionMaxBytes     = 1 << 30
 )
@@ -97,6 +98,12 @@ func stagedCommitEligible(t *table) bool {
 // a transaction that can commit through staging.
 func stagedTransactionLimits(t *table, limits durable.Options) durable.Options {
 	if !stagedCommitEligible(t) {
+		return limits
+	}
+	if txSpillSupported {
+		// The write set moves to disk past txSpillThreshold, so only disk
+		// bounds it.
+		limits.MaxBatchDocuments, limits.MaxBatchBytes = maxInt, maxInt
 		return limits
 	}
 	limits.MaxBatchDocuments = max(limits.MaxBatchDocuments, stagedTransactionMaxDocuments)

@@ -909,7 +909,8 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 		if state != nil && !state.truncated {
 			if state.writes.count() > 0 || len(staged) > 0 {
 				maskedDocIDs = make(map[uint64]struct{}, state.writes.count()+len(staged))
-				for _, k := range state.writes.keys() {
+				for wi := range state.writes.count() {
+					k, _ := state.writes.at(wi)
 					if id, ok := e.keyToDocID[k]; ok {
 						maskedDocIDs[id] = struct{}{}
 					}

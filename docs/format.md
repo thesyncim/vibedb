@@ -49,6 +49,7 @@ through replay and cleanup.
 | Matching `*.vjc.rjournal` | Redo since the checkpoint, including conditional writes. Keep every required journal paired with its primary. |
 | `txn.vtm` | Decisions for transactions spanning tables. Keep it with all participating files. |
 | `app.vdb.txstage` | Present only while a [large commit](transactions.md#large-transactions) is being copied into its tables. Open finishes the copy, then removes it. Once it exists, a copy of the database without it is torn: copy it with the tables. |
+| `app.vdb.txspill-*` | Private scratch for one open transaction's [pending rows](transactions.md#large-transactions). Never needed for recovery; exclude from backups. Removed when the transaction ends and, after a crash, when the database is opened. |
 | `.tin` | Optional full-text cache for a durable generation. CRC32C protects `vdbT` metadata and footer-indexed `tinF` streams. A missing, corrupt, truncated or mismatched file falls back to a table scan. |
 | `extensions.json`, `hnsw_indexes.json`, `hnsw_*.vhnsw`, `hnsw_*.vhnsw.map` | Enabled SQL extensions and [HNSW vector indexes](api/vectors.md), stored in the table directory. Keep them with the tables. This page does not describe their layout. |
 | `.tin.compact-*` | Private scratch for compacted `tinF` streams. Exclude from backups. The engine unlinks these files after writing, or on last reader release if the platform requires it. Open and drop also clean up leftovers. |

@@ -347,9 +347,12 @@ func (t *tx) ensureShadowTableMaterializedLocked(ctx context.Context, name strin
 // prepareSavepointsForDDL ensures every existing savepoint frame taken before
 // this DDL captures the exact transaction state at that savepoint mark, even if
 // the savepoint was created before any DDL had occurred in the transaction.
-func (t *tx) prepareSavepointsForDDL() {
+func (t *tx) prepareSavepointsForDDL() error {
 	if len(t.savepoints) == 0 {
-		return
+		return nil
+	}
+	if err := t.ddlSavepointBackupAllowed(); err != nil {
+		return err
 	}
 	for i := range t.savepoints {
 		if t.savepoints[i].ddlBackup != nil {
@@ -357,6 +360,19 @@ func (t *tx) prepareSavepointsForDDL() {
 		}
 		t.savepoints[i].ddlBackup = t.capturePreDDLSavepointFromMark(&t.savepoints[i])
 	}
+	return nil
+}
+
+// ddlSavepointBackupAllowed refuses a DDL savepoint backup once any table's
+// write set has spilled to disk: the backup is a deep heap copy of every
+// write set and would undo the spill.
+func (t *tx) ddlSavepointBackupAllowed() error {
+	for _, state := range t.tables {
+		if state != nil && state.writes.spill != nil {
+			return errSpilledWriteSetClone
+		}
+	}
+	return nil
 }
 
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
@@ -519,7 +535,7 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 			name:              name,
 			incarnation:       cloneShadowTable(snap.incarnation),
 			snapshot:          snap.snapshot,
-			writes:            snap.writes.clone(),
+			writes:            snap.writes.cloneHeap(),
 			primaryKey:        snap.primaryKey,
 			primary:           snap.primary,
 			schema:            snap.schema,
@@ -543,7 +559,7 @@ func cloneTxTableForDDLSavepoint(state *txTable) *txTableDDLSnapshot {
 	snap := &txTableDDLSnapshot{
 		incarnation:       cloneShadowTable(state.incarnation),
 		snapshot:          state.snapshot,
-		writes:            state.writes.clone(),
+		writes:            state.writes.cloneHeap(),
 		primaryKey:        state.primaryKey,
 		primary:           state.primary,
 		schema:            state.schema,
@@ -914,7 +930,9 @@ func (t *tx) stageCreateTable(
 	}
 
 	// All validation succeeded — now mutate tx shadow state cleanly.
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(definition.Name)
 
@@ -1157,7 +1175,9 @@ func (t *tx) stageDropTable(
 		}
 	}
 
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(name)
 
@@ -1308,7 +1328,9 @@ func (t *tx) stageAlterTable(
 		return nil, errTriggerDependency
 	}
 	// Ensure table is materialized into t.tables before mutating.
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	state, err := t.ensureShadowTableMaterializedLocked(ctx, definition.Table)
 	if err != nil {
 		return nil, err
@@ -1837,7 +1859,9 @@ func (t *tx) stageAlterTable(
 	state.uniqueIndexes = cloneUniqueIndexMeta(nextMeta.Indexes)
 	state.limits = nextLimits
 
-	t.applyResolvedMutations(state, rowRewrites)
+	if err := t.applyResolvedMutations(state, rowRewrites); err != nil {
+		return nil, err
+	}
 	if addedSeqMeta != nil {
 		t.recordBaseSequenceLocked(addedSeqName)
 		delete(ddl.droppedSequences, addedSeqName)
@@ -1927,7 +1951,9 @@ func (t *tx) stageCreateIndex(
 		}
 	}
 
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	state, err := t.ensureShadowTableMaterializedLocked(ctx, definition.Table)
 	if err != nil {
 		return nil, err
@@ -2101,7 +2127,9 @@ func (t *tx) stageDropIndex(
 		}
 	}
 
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	state, err := t.ensureShadowTableMaterializedLocked(ctx, tableName)
 	if err != nil {
 		return nil, err
@@ -2223,7 +2251,9 @@ func (t *tx) stageTruncate(
 		}
 	}
 
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	for _, name := range targets {
 		state, err := t.ensureShadowTableMaterializedLocked(ctx, name)
@@ -2360,7 +2390,9 @@ func (t *tx) stageCreateView(
 				return nil, err
 			}
 		}
-		t.prepareSavepointsForDDL()
+		if err := t.prepareSavepointsForDDL(); err != nil {
+			return nil, err
+		}
 		ddl := t.ensureDDLState()
 		if !ddl.viewsCloned {
 			t.views = cloneViewMetaMap(t.views)
@@ -2397,7 +2429,9 @@ func (t *tx) stageCreateView(
 	if err != nil {
 		return nil, err
 	}
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	if !ddl.viewsCloned {
 		t.views = cloneViewMetaMap(t.views)
@@ -2493,7 +2527,9 @@ func (t *tx) stageDropView(
 	if dep := t.firstDependentShadowView(drop.Name, true); dep != "" {
 		return nil, fmt.Errorf("%w: view %q is required by view %q; DROP dependent views first", ErrDependentObjects, drop.Name, dep)
 	}
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	if !ddl.viewsCloned {
 		t.views = cloneViewMetaMap(t.views)
@@ -2584,7 +2620,9 @@ func (t *tx) stageCreateMaterializedView(
 	if err := rlockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(name)
 	d.mu.RUnlock()
@@ -2601,7 +2639,9 @@ func (t *tx) stageCreateMaterializedView(
 	}
 	state.overlaySource = query.NewFileOverlaySource(state)
 	for _, doc := range docs {
-		t.stageKnown(state, doc.key, doc.document, false, false)
+		if err := t.stageKnown(state, doc.key, doc.document, false, false); err != nil {
+			return nil, err
+		}
 	}
 	t.tables[name] = state
 	t.attachTableToSavepoints(state)
@@ -2644,7 +2684,9 @@ func (t *tx) stageDropMaterializedView(
 	if dep := t.firstDependentShadowView(name, false); dep != "" {
 		return nil, fmt.Errorf("%w: materialized view %q is required by view %q; DROP dependent views first", ErrDependentObjects, name, dep)
 	}
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(name)
 
@@ -2714,7 +2756,9 @@ func (t *tx) stageRefreshMaterializedView(
 	if err := dbjob.Publish(ctx, uint64(len(docs))); err != nil {
 		return nil, err
 	}
-	t.prepareSavepointsForDDL()
+	if err := t.prepareSavepointsForDDL(); err != nil {
+		return nil, err
+	}
 	state, err := t.ensureShadowTableMaterializedLocked(ctx, name)
 	if err != nil {
 		return nil, err
@@ -2732,7 +2776,9 @@ func (t *tx) stageRefreshMaterializedView(
 	state.writes.clear()
 	state.stagedBytes = 0
 	for _, doc := range docs {
-		t.stageKnown(state, doc.key, doc.document, false, false)
+		if err := t.stageKnown(state, doc.key, doc.document, false, false); err != nil {
+			return nil, err
+		}
 	}
 	info, hasInfo := ddl.tableInfo[name]
 	if !hasInfo {
@@ -2796,7 +2842,9 @@ func (t *tx) execSequenceDDL(
 		if err != nil {
 			return nil, err
 		}
-		t.prepareSavepointsForDDL()
+		if err := t.prepareSavepointsForDDL(); err != nil {
+			return nil, err
+		}
 		ddl := t.ensureDDLState()
 		t.recordBaseSequenceLocked(name)
 		delete(ddl.droppedSequences, name)
@@ -2854,7 +2902,9 @@ func (t *tx) execSequenceDDL(
 		if err != nil {
 			return nil, err
 		}
-		t.prepareSavepointsForDDL()
+		if err := t.prepareSavepointsForDDL(); err != nil {
+			return nil, err
+		}
 		ddl := t.ensureDDLState()
 		t.recordBaseSequenceLocked(name)
 		ddl.shadowSequences[name] = &runtimeSequence{
@@ -2888,7 +2938,9 @@ func (t *tx) execSequenceDDL(
 				return nil, fmt.Errorf("%w: cannot drop sequence %q because column %s.%s requires it", ErrDependentObjects, name, ownerTable, ownerColumn)
 			}
 		}
-		t.prepareSavepointsForDDL()
+		if err := t.prepareSavepointsForDDL(); err != nil {
+			return nil, err
+		}
 		ddl := t.ensureDDLState()
 		t.recordBaseSequenceLocked(name)
 		delete(ddl.shadowSequences, name)
