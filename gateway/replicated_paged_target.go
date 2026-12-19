@@ -153,10 +153,16 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 	snap *Snapshot,
 	groupID uint64,
 	stage distributedtxn.ReplicatedCommand,
-	pages [][]replication.RelationMutationBatch,
+	count uint64,
+	pageAt func(uint64) ([]replication.RelationMutationBatch, error),
 ) (uint32, replicatedstate.TransactionCompletionResult, pagedTargetProgress, error) {
-	last := uint64(len(pages) - 1)
+	last := count - 1
 	for index := uint64(0); index <= last; index++ {
+		page, err := pageAt(index)
+		if err != nil {
+			// Nothing of this page was sent; earlier pages may be durable.
+			return 0, replicatedstate.TransactionCompletionResult{}, pagedTargetProgress{revision: index, staged: index, known: true}, err
+		}
 		control := stage
 		control.Operation = distributedtxn.ReplicatedStagePrepareTargetPage
 		if index == last {
@@ -164,7 +170,7 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 		}
 		control.ExpectedRevision = index
 		control.Page = distributedtxn.TargetPage{Index: index, Paged: true}
-		code, result, err := s.proposeTargetPage(ctx, snap, groupID, control, pages[index])
+		code, result, err := s.proposeTargetPage(ctx, snap, groupID, control, page)
 		switch {
 		case err != nil:
 			// A refusal before apply changes nothing; an ambiguous error

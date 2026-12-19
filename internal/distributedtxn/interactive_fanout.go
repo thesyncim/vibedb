@@ -22,7 +22,10 @@ type participantTask struct {
 	group        uint64
 	txn          *InteractiveTxn
 	intents      []WriteIntent
+	writes       WriteSet
 	reads        [][]byte
+	readSet      KeySet
+	validate     bool
 	participants ParticipantStore
 	id           uint64
 	commit       bool
@@ -38,10 +41,10 @@ func (job participantTask) run() error {
 		return job.participants.ResolveIntent(job.ctx, job.group, job.id, job.ts, job.commit)
 	}
 	var err error
-	if job.reads != nil {
-		err = job.txn.validateReadsGroupWithRetry(job.ctx, job.group, job.reads, job.ts)
+	if job.validate || job.reads != nil {
+		err = job.txn.validateReadsGroupWithRetry(job.ctx, job.group, job.reads, job.readSet, job.ts)
 	} else {
-		err = job.txn.stageGroupWithRetry(job.ctx, job.group, job.intents, job.ts)
+		err = job.txn.stageGroupWithRetry(job.ctx, job.group, job.intents, job.writes, job.ts)
 	}
 	if err != nil {
 		job.cancel()

@@ -62,9 +62,12 @@ type ReplicatedShardParticipantStoreOptions struct {
 	// of a paged target it did not stage needs. It must carry
 	// CapabilityTransactionRecovery; when zero, Authority is used.
 	RecoveryAuthority serviceauthz.Authority
-	Tenant            []byte
-	MaxScanRows       int
-	MaxScanBytes      int64
+	// ScratchDir holds the scratch files of streamed commits (os.TempDir
+	// when empty). They are unlinked on creation.
+	ScratchDir   string
+	Tenant       []byte
+	MaxScanRows  int
+	MaxScanBytes int64
 	// InstanceSalt deterministically binds coordinator TxnIDs to RF3 shard
 	// transaction IDs across process restarts so crash recovery resolves the
 	// exact staged intents left by a previous gateway incarnation. When zero,
@@ -117,6 +120,7 @@ type ReplicatedShardParticipantStore struct {
 	maxScanRows   int
 	maxScanBytes  int64
 	instanceSalt  [16]byte
+	scratchDir    string
 	txnReadMaxAge time.Duration
 	nowFn         func() time.Time
 	catalogIndex  atomic.Pointer[replicatedParticipantCatalogIndex]
@@ -159,8 +163,12 @@ type replicatedStagedTxn struct {
 	stagedRPC bool
 	// paged marks a target staged over several commands; its release and
 	// abort run page by page from the durable counters.
-	paged      bool
-	progress   pagedTargetProgress
+	paged    bool
+	progress pagedTargetProgress
+	// streamed marks a paged target staged from a write set the store never
+	// held: it has no intents, pre-images or kinds, and its commit raises
+	// the group's commit floor instead of publishing keys.
+	streamed   bool
 	intents    []distributedtxn.WriteIntent
 	preImages  map[string]replicatedPreImage
 	scalarKind map[string]replicatedKeyKind
@@ -189,6 +197,40 @@ type txnReadLog struct {
 	keyBuf     []byte
 	index      map[string]uint32
 	lastAccess int64
+	// spill holds the log once it outgrows the heap form; entries, keyBuf
+	// and index are then empty. A borrowed log shares another's spill and
+	// never closes it.
+	spill      *txnReadSpill
+	borrowed   bool
+	scratchDir string
+	// noLockedChecks stops buildTargetMutations from adding locked keys;
+	// a streamed stage adds them once itself.
+	noLockedChecks bool
+}
+
+// err reports a scratch-file failure; a failed log has lost observations
+// and must not be used to build checks.
+func (l *txnReadLog) err() error {
+	if l == nil || l.spill == nil {
+		return nil
+	}
+	return l.spill.err
+}
+
+// forEachLocked visits every key recorded under a row lock.
+func (l *txnReadLog) forEachLocked(fn func([]byte)) {
+	if l == nil {
+		return
+	}
+	if l.spill != nil {
+		l.spill.lockedKeys(fn)
+		return
+	}
+	for i := range l.entries {
+		if e := &l.entries[i]; e.obs.locked {
+			fn(l.keyBuf[e.keyOff : e.keyOff+e.keyLen : e.keyOff+e.keyLen])
+		}
+	}
 }
 
 var txnReadLogPool = sync.Pool{
@@ -208,12 +250,17 @@ func acquireTxnReadLog() *txnReadLog {
 		clear(log.index)
 	}
 	log.lastAccess = 0
+	log.spill, log.borrowed, log.scratchDir, log.noLockedChecks = nil, false, "", false
 	return log
 }
 
 func releaseTxnReadLog(log *txnReadLog) {
-	if log == nil {
+	if log == nil || log.borrowed {
 		return
+	}
+	if log.spill != nil {
+		log.spill.close()
+		log.spill = nil
 	}
 	if cap(log.entries) > txnReadLogMaxPoolEntries {
 		log.entries = nil
@@ -240,10 +287,16 @@ func (l *txnReadLog) len() int {
 	if l == nil {
 		return 0
 	}
+	if l.spill != nil {
+		return l.spill.len()
+	}
 	return len(l.entries)
 }
 
 func (l *txnReadLog) lookup(key []byte) (observedKeySnapshot, bool) {
+	if l != nil && l.spill != nil {
+		return l.spill.lookup(key)
+	}
 	if l == nil || len(l.entries) == 0 {
 		return observedKeySnapshot{}, false
 	}
@@ -265,6 +318,17 @@ func (l *txnReadLog) lookup(key []byte) (observedKeySnapshot, bool) {
 
 func (l *txnReadLog) record(key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
 	l.lastAccess = nowNano
+	if l.spill != nil {
+		l.spill.put(key, makeObservedKeySnapshot(found, val, scalarKind), false)
+		return
+	}
+	if len(l.entries) >= txnReadLogSpillEntries {
+		l.spillLocked()
+		if l.spill != nil {
+			l.spill.put(key, makeObservedKeySnapshot(found, val, scalarKind), false)
+			return
+		}
+	}
 	if _, exists := l.lookup(key); exists {
 		return
 	}
@@ -288,6 +352,10 @@ func (l *txnReadLog) record(key []byte, found bool, val []byte, scalarKind repli
 }
 
 func (l *txnReadLog) clonePooled() *txnReadLog {
+	if l != nil && l.spill != nil {
+		// A spilled log is too large to copy; the clone borrows it.
+		return &txnReadLog{spill: l.spill, borrowed: true, lastAccess: l.lastAccess}
+	}
 	if l == nil || len(l.entries) == 0 {
 		return nil
 	}
@@ -338,6 +406,7 @@ func (o observedKeySnapshot) canUseDigestCheck() bool {
 
 type replicatedParticipantGroup struct {
 	historyRoot       uint32
+	scratchDir        string
 	historyScratch    []byte
 	pageOrder         []byte // bounded seek-key scratch, protected by mu
 	mu                sync.RWMutex
@@ -349,10 +418,15 @@ type replicatedParticipantGroup struct {
 	txnReads          map[uint64]*txnReadLog
 	txnReadsHighWater int
 	resolvedTxns      map[uint64]bool
-	resolvedRing      [maxRetainedResolvedTxns]uint64
-	resolvedHead      int
-	resolvedCount     int
-	gcCounter         uint64
+	// commitFloor bounds what this gateway no longer tracks per key: a
+	// commit at or below it may have changed any key of the group. A
+	// streamed target's commit raises it; snapshots older than it restart
+	// instead of reading history the group did not keep.
+	commitFloor   hlc.Timestamp
+	resolvedRing  [maxRetainedResolvedTxns]uint64
+	resolvedHead  int
+	resolvedCount int
+	gcCounter     uint64
 }
 
 func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
@@ -365,6 +439,7 @@ func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byt
 	reads := g.txnReads[txnID]
 	if reads == nil {
 		reads = acquireTxnReadLog()
+		reads.scratchDir = g.scratchDir
 		g.txnReads[txnID] = reads
 		if len(g.txnReads) > g.txnReadsHighWater {
 			g.txnReadsHighWater = len(g.txnReads)
@@ -463,6 +538,25 @@ func (g *replicatedParticipantGroup) sweepStaleTxnReadsLocked(cutoffNano int64) 
 	return swept
 }
 
+// floorRestartLocked returns the restart for a read whose snapshot predates
+// the group's commit floor: the history it needs was not kept.
+func (g *replicatedParticipantGroup) floorRestartLocked(cut hlc.ReadCut) (distributedtxn.ParticipantReadResult, bool) {
+	if g.commitFloor.IsEmpty() || cut.Classify(g.commitFloor) == hlc.ReadVisible {
+		return distributedtxn.ParticipantReadResult{}, false
+	}
+	return distributedtxn.ParticipantReadResult{
+		Decision:  hlc.ReadUncertainRestart,
+		VersionTS: g.commitFloor,
+	}, true
+}
+
+// raiseCommitFloorLocked records a commit this gateway does not track per key.
+func (g *replicatedParticipantGroup) raiseCommitFloorLocked(ts hlc.Timestamp) {
+	if g.commitFloor.Less(ts) {
+		g.commitFloor = ts
+	}
+}
+
 func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeyState {
 	if idx, ok := g.keyIdx[string(key)]; ok {
 		return &g.keyStates[idx]
@@ -470,9 +564,18 @@ func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeySta
 	return nil
 }
 
+// maxParticipantKeyStates bounds the keys one group tracks locally. Past it
+// the group forgets keys, folding their last commit into the commit floor,
+// so a transaction that reads or writes millions of keys costs this
+// gateway a fixed amount of memory.
+const maxParticipantKeyStates = 1 << 16
+
 func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCKeyState {
 	if idx, ok := g.keyIdx[string(key)]; ok {
 		return &g.keyStates[idx]
+	}
+	if len(g.keyIdx) >= maxParticipantKeyStates {
+		g.evictKeyStatesLocked()
 	}
 	var idx uint32
 	if n := len(g.freeKeySlots); n > 0 {
@@ -490,6 +593,27 @@ func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCK
 		g.keyIdxHighWater = len(g.keyIdx)
 	}
 	return &g.keyStates[idx]
+}
+
+// evictKeyStatesLocked forgets an eighth of the tracked keys. Keys with
+// only read state go first; a key with commit history raises the commit
+// floor to its last commit. Keys under an active intent stay. Callers hold
+// no key-state pointer across it.
+func (g *replicatedParticipantGroup) evictKeyStatesLocked() {
+	target := maxParticipantKeyStates - maxParticipantKeyStates/8
+	for pass := 0; pass < 2 && len(g.keyIdx) > target; pass++ {
+		for kstr, idx := range g.keyIdx {
+			if len(g.keyIdx) <= target {
+				break
+			}
+			ks := &g.keyStates[idx]
+			if ks.activeIntentTxn != 0 || (pass == 0 && !ks.latestCommitted.IsEmpty()) {
+				continue
+			}
+			g.raiseCommitFloorLocked(ks.latestCommitted)
+			g.deleteKeyLocked(kstr, idx)
+		}
+	}
 }
 
 func (g *replicatedParticipantGroup) deleteKeyLocked(kstr string, idx uint32) {
@@ -568,6 +692,7 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 		maxScanRows:  maxScanRows,
 		maxScanBytes: maxScanBytes,
 		instanceSalt: salt,
+		scratchDir:   opts.ScratchDir,
 		groups:       make(map[uint64]*replicatedParticipantGroup),
 	}, nil
 }
@@ -589,6 +714,7 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 		return g
 	}
 	g := &replicatedParticipantGroup{
+		scratchDir:   s.scratchDir,
 		keyIdx:       make(map[string]uint32),
 		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
 		resolvedTxns: make(map[uint64]bool),
@@ -1096,6 +1222,9 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	if ks.lastReadTS.Less(cut.ReadTS) {
 		ks.lastReadTS = cut.ReadTS
 	}
+	if restart, ok := g.floorRestartLocked(cut); ok {
+		return restart, nil
+	}
 	if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID {
 		if cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
 			return distributedtxn.ParticipantReadResult{
@@ -1243,6 +1372,10 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 		}
 		if ks.lastReadTS.Less(cut.ReadTS) {
 			ks.lastReadTS = cut.ReadTS
+		}
+		if restart, ok := g.floorRestartLocked(cut); ok {
+			results[idx] = restart
+			continue
 		}
 		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID &&
 			cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
@@ -1602,6 +1735,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	g *replicatedParticipantGroup,
 	preImages map[string]replicatedPreImage,
 ) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, map[string]replicatedKeyKind, targetMutationBuildMeta, error) {
+	if err := txnReads.err(); err != nil {
+		return nil, nil, 0, nil, targetMutationBuildMeta{}, err
+	}
 	byRelation := make(map[replication.RelationID][]replication.Mutation)
 	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
 	seenBuckets := make(map[uint32]struct{}, len(intents)+len(readKeys))
@@ -1809,17 +1945,14 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	// mutation above and must never be paired with a separate check mutation on
 	// the same key.
 	checkKeys := readKeys
-	if txnReads != nil && len(txnReads.entries) > 0 {
-		for i := range txnReads.entries {
-			if txnReads.entries[i].obs.locked {
-				e := &txnReads.entries[i]
-				if len(checkKeys) == len(readKeys) {
-					checkKeys = make([][]byte, len(readKeys), len(readKeys)+4)
-					copy(checkKeys, readKeys)
-				}
-				checkKeys = append(checkKeys, txnReads.keyBuf[e.keyOff:e.keyOff+e.keyLen])
+	if txnReads != nil && !txnReads.noLockedChecks {
+		txnReads.forEachLocked(func(key []byte) {
+			if len(checkKeys) == len(readKeys) {
+				checkKeys = make([][]byte, len(readKeys), len(readKeys)+4)
+				copy(checkKeys, readKeys)
 			}
-		}
+			checkKeys = append(checkKeys, bytes.Clone(key))
+		})
 	}
 	if len(checkKeys) > 0 {
 		seenReadKeys := make(map[string]struct{}, len(checkKeys))
@@ -2409,6 +2542,14 @@ func reserveLocalIntents(
 ) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if readTS.Less(g.commitFloor) {
+		if len(readKeys) > 0 {
+			return distributedtxn.ErrSerializationFailure
+		}
+		return &distributedtxn.WriteConflictError{
+			GroupID: groupID, Key: bytes.Clone(intents[0].Key), ConflictTS: g.commitFloor,
+		}
+	}
 	for _, rk := range readKeys {
 		if ks := g.lookupKey(rk); ks != nil {
 			if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
@@ -2611,7 +2752,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				return rootErr
 			}
 			control.Target.MutationDigest = root
-			code, vote, progress, stageErr = s.stagePagedTarget(authCtx, snap, groupID, control, pages)
+			code, vote, progress, stageErr = s.stagePagedTarget(authCtx, snap, groupID, control, uint64(len(pages)), func(i uint64) ([]replication.RelationMutationBatch, error) { return pages[i], nil })
 			if stageErr != nil {
 				if isReplicatedRowLockRefusal(stageErr) || isReplicatedWriteConflictRefusal(stageErr) {
 					// Earlier pages may be durable: remove them before the
@@ -2791,6 +2932,12 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 
 	var remoteCheck [][]byte
 	g.mu.Lock()
+	if readTS.Less(g.commitFloor) {
+		g.clearTxnReadsLocked(txnID)
+		readsTaken = true
+		g.mu.Unlock()
+		return distributedtxn.ErrSerializationFailure
+	}
 	for _, key := range readKeys {
 		ks := g.lookupKey(key)
 		if ks != nil {
@@ -3050,6 +3197,12 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 			return pagedErr
 		}
 		if paged {
+			if commit && (staged == nil || staged.streamed) {
+				// No per-key state was kept for this target.
+				g.mu.Lock()
+				g.raiseCommitFloorLocked(cmp.Or(commitTS, stagedCommitTS(staged)))
+				g.mu.Unlock()
+			}
 			s.finishResolvedLocal(g, txnID, commitTS, commit)
 			return nil
 		}
@@ -3109,6 +3262,13 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 		return nil
 	}
 	return ErrStaleGeneration
+}
+
+func stagedCommitTS(staged *replicatedStagedTxn) hlc.Timestamp {
+	if staged == nil {
+		return hlc.Timestamp{}
+	}
+	return staged.commitTS
 }
 
 // finishResolvedLocal publishes a resolved target into the local MVCC

@@ -55,6 +55,10 @@ func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, sc
 	l.lastAccess = nowNano
 	snap := makeObservedKeySnapshot(found, val, scalarKind)
 	snap.locked = true
+	if l.spill != nil {
+		l.spill.put(key, snap, true)
+		return
+	}
 	if l.index != nil {
 		if idx, ok := l.index[string(key)]; ok {
 			if snap.scalarKind == replicatedKeyKindUnknown {
@@ -95,6 +99,15 @@ func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, sc
 }
 
 func (l *txnReadLog) clearLockedFlag(keys [][]byte) {
+	if l != nil && l.spill != nil {
+		if len(keys) == 0 {
+			l.spill.unlock(nil)
+		}
+		for _, key := range keys {
+			l.spill.unlock(key)
+		}
+		return
+	}
 	if l == nil || len(l.entries) == 0 {
 		return
 	}
@@ -143,6 +156,7 @@ func (s *ReplicatedShardParticipantStore) RecordLockedPreimage(groupID uint64, t
 	reads := g.txnReads[txnID]
 	if reads == nil {
 		reads = acquireTxnReadLog()
+		reads.scratchDir = g.scratchDir
 		g.txnReads[txnID] = reads
 		if len(g.txnReads) > g.txnReadsHighWater {
 			g.txnReadsHighWater = len(g.txnReads)
