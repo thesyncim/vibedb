@@ -1,12 +1,33 @@
 # PostgreSQL import measurements
 
-[Command line](cli.md) · [Benchmark methods](../benchmarks/README.md)
+[Reference](README.md) · [Command line](cli.md#import-pg_dump-streaming-loader) · [Benchmark recipes](../benchmarks/README.md)
 
 These historical runs help explain when bulk import saves work.
 They used an Apple M4 Max with 16 cores, macOS and APFS. The host
 was busy (load averages of 60–113 unless specified). The original
 notes did not identify exact revisions. Use these results to choose
 a test for your dump, rather than to predict throughput.
+
+In the tables, `a / b` gives both runs of a pair.
+
+## Measure your own dump
+
+Time the same dump both ways into new databases and compare wall time
+and user CPU. `--bulk` requires a new database, and an interrupted bulk
+import leaves one that refuses to open, so keep the dump. On Linux use
+GNU `time -v` in place of `/usr/bin/time -l`.
+
+```sh
+/usr/bin/time -l vibedb import --db ordinary.vdb --file dump.sql --json
+/usr/bin/time -l vibedb import --db bulk.vdb --file dump.sql --bulk --json
+```
+
+For the synthetic 200,000-row script, run the benchmark once per mode.
+It reports `rows/s` for the sub-benchmarks `ordinary` and `bulk`.
+
+```sh
+GOEXPERIMENT=simd go test ./internal/pgdump -run '^$' -bench '^BenchmarkImportPGDumpShape$' -benchtime=1x
+```
 
 ## Primary keys on a wide table
 
