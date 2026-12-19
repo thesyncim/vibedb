@@ -167,9 +167,10 @@ hash index. Rows are written with `pwrite` and read through a read-only
 mapping whose resident pages are released as reads accumulate, so a
 transaction of any size runs in about the same memory as a small one:
 
-| Transaction (one table, 200-byte rows) | Spill file | Peak RSS |
-| --- | --- | --- |
-| 300k rows | see the PR | see the PR |
+| Transaction (one table, 200-byte rows) | Spill file | Heap | RSS while writing |
+| --- | --- | --- | --- |
+| 1M rows, heap write set (before) | none | 162 MiB | 274 MiB |
+| 1M rows, spilled | 373 MiB | 0.8 MiB | 36-41 MiB, flat |
 
 A rewrite of a row that fits its previous slot is written in place. A
 `ROLLBACK TO SAVEPOINT` drops the keys first written after the savepoint
