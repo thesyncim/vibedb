@@ -95,6 +95,11 @@ var definitions = []Setting{
 		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
 		Category: catResourceRate, Short: "Sets the maximum protocol bytes per second, sent and received, all sessions of the role may use on this gateway (0 is unlimited)."},
 
+	// Disk. Superuser context, as in PostgreSQL.
+	{Name: TempFileLimit, Kind: KindInt, Unit: UnitKilobyte, Context: ContextSuperuser,
+		Flags: FlagLimit, Default: "-1", Min: -1, Max: maxInt64 / 1024,
+		Category: catResourceDisk, Short: "Limits the total size of all temporary files used by each statement (-1 is unlimited)."},
+
 	// Memory.
 	{Name: "work_mem", Kind: KindInt, Unit: UnitKilobyte, Context: ContextUser, Default: "64MB",
 		Min: 64, Max: maxInt64 / 1024,
