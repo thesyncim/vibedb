@@ -58,9 +58,18 @@ three-node dev cluster:
   DDL itself (`schemainstall: request conflicts with durable state`).
   - The writers' coordinated transactions keep appending abort and retire
     entries during the drain, so the exact cut moves.
-- Under heavy load, an online DDL that times out leaves its shadow
-  retained. The next DDL on the same table then fails its shadow build with
-  the same `request conflicts with durable state`.
+- Under heavy load, an online DDL that timed out after sealing its job
+  used to leave its shadow retained, and the next DDL on the same table
+  failed its shadow build with the same `request conflicts with durable
+  state`. Fixed: every build records its cleanup token in the job, and the
+  failed job keeps its table's queue position until it is settled: the
+  shadow is discarded and any drain the job began is released, or the
+  change is completed when it is past its point of no return
+  (`dbjob.RecoverOne`, `settleSealedShadow`). The next DDL on the table
+  settles it inline, without waiting for a monitor tick. Every gate step
+  of an operation resumes one topology session per group, so a release
+  after a cancelled drain wait no longer collides with the session the
+  acquire left open.
 
 Patching any one of these keeps the outage and moves the failure
 elsewhere. The drain has to go.

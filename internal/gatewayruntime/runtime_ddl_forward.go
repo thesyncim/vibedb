@@ -160,7 +160,7 @@ func (runtime *Runtime) openDDL() error {
 		for _, endpoint := range runtime.replicaControlManifest.Gateways {
 			roster[endpoint.Member.Node] = struct{}{}
 		}
-		runtime.ddlForwardOwner = &gatewayDDLForwardOwner{jobs: dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.config.InternalAuthority.Node[:])}, capability: runtime.clientTLS,
+		runtime.ddlForwardOwner = &gatewayDDLForwardOwner{jobs: dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.config.InternalAuthority.Node[:]), Settle: runtime.discardJob}, capability: runtime.clientTLS,
 			roster: roster, run: runtime.pgDDL, runBatch: runtime.pgDDLBatch, admission: make(chan struct{}, 16)}
 	}
 	return nil
@@ -557,18 +557,24 @@ func (runtime *Runtime) jobDDL() (*gatewaySchemaDDLRuntime, error) {
 	return ddl, nil
 }
 
-func (runtime *Runtime) discardJob(ctx context.Context, rec dbjob.Record) error {
+// discardJob settles an abandoned job's private state under its checkpoint
+// token. A sealed job's change may already be past its point of no return; it
+// is then completed rather than discarded, and committed reports that.
+func (runtime *Runtime) discardJob(ctx context.Context, rec dbjob.Record) (committed bool, err error) {
 	ddl, err := runtime.jobDDL()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if backing, ok := strings.CutPrefix(rec.Checkpoint, "view:"); ok {
 		if rec.Operation != "REFRESH MATERIALIZED VIEW" || !gateway.IsRefreshBacking(rec.Table, backing) {
-			return gateway.ErrSchemaRollout
+			return false, gateway.ErrSchemaRollout
 		}
-		return ddl.DropTable(ctx, backing, true)
+		return false, ddl.DropTable(ctx, backing, true)
 	}
-	return ddl.discardShadows(ctx, rec.Checkpoint)
+	if rec.State == "recovering_commit" {
+		return ddl.settleSealedShadow(ctx, rec.Checkpoint, rec.Plan)
+	}
+	return false, ddl.discardShadows(ctx, rec.Checkpoint)
 }
 
 // One catalog heartbeat per gateway with active work. Keep slow RF3

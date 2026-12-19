@@ -27,10 +27,12 @@ func jobDocument(raw []byte) []byte {
 }
 
 // UseSchemaJobs binds native and wire sessions to the catalog's replicated
-// directory. Configure before opening the first session.
-func (b *PostgreSQLBackend) UseSchemaJobs(a *ReplicatedCatalogAuthority) {
+// directory. Configure before opening the first session. settle, when set,
+// lets a job queued behind a failed predecessor on its table settle it inline.
+func (b *PostgreSQLBackend) UseSchemaJobs(a *ReplicatedCatalogAuthority, settle dbjob.Settle) {
 	if a != nil {
 		b.jobs.Store = a
+		b.jobs.Settle = settle
 		b.ProcedureStore = a
 		b.extensionCatalog = a
 		if b.SequenceStore == nil {

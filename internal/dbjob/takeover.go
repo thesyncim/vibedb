@@ -3,6 +3,7 @@ package dbjob
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"strings"
 	"time"
 )
@@ -30,7 +31,24 @@ type Monitor struct {
 	buf        []byte
 }
 
-func reclaiming(state string) bool { return state == "recovering" || state == "recovering_cancel" }
+// cleaning reports a failed job its own coordinator left for a monitor to
+// settle under its checkpoint token.
+func cleaning(state string) bool { return state == "cleaning" || state == "cleaning_commit" }
+
+// uncleaned is the cleaning state a failed settlement of a claim returns to.
+func uncleaned(state string) string {
+	switch state {
+	case "recovering":
+		return "cleaning"
+	case "recovering_commit":
+		return "cleaning_commit"
+	}
+	return ""
+}
+
+func reclaiming(state string) bool {
+	return state == "recovering" || state == "recovering_cancel" || state == "recovering_commit"
+}
 
 func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bool) error {
 	r := m.Registry
@@ -67,11 +85,11 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 	for index := range d.Active {
 		a := d.Active[(m.cursor+index)%len(d.Active)]
 		if a.Coordinator == r.Coordinator {
-			if !reclaiming(a.State) && a.State != "cleaning" && a.State != "resume_pending" || a.ID == m.Recovering {
+			if !reclaiming(a.State) && !cleaning(a.State) && a.State != "resume_pending" || a.ID == m.Recovering {
 				local = true
 				d.Active[(m.cursor+index)%len(d.Active)].Pulse = d.Revision + 1
 			}
-			if (reclaiming(a.State) || a.State == "cleaning" || a.State == "resume_pending") && candidate.ID == 0 {
+			if (reclaiming(a.State) || cleaning(a.State) || a.State == "resume_pending") && candidate.ID == 0 {
 				candidate = a
 			}
 			continue
@@ -107,7 +125,7 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 				changed := false
 				for i := range cur.Active {
 					a := &cur.Active[i]
-					if a.Coordinator == r.Coordinator && (!reclaiming(a.State) && a.State != "cleaning" && a.State != "resume_pending" || a.ID == m.Recovering) {
+					if a.Coordinator == r.Coordinator && (!reclaiming(a.State) && !cleaning(a.State) && a.State != "resume_pending" || a.ID == m.Recovering) {
 						a.Pulse = cur.Revision + 1
 						changed = true
 					}
@@ -123,9 +141,20 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 	return nil
 }
 
+// Settle cleans up an abandoned job's private physical state under its
+// checkpoint token. For a job that was sealed before it failed it may instead
+// complete the change, when durable state shows the change already passed its
+// point of no return; committed reports that it did.
+type Settle func(context.Context, Record) (committed bool, err error)
+
 // RecoverOne can be called concurrently on different nodes. No private
 // state is touched before a successful conditional ownership transition.
-func (r *Registry) RecoverOne(ctx context.Context, a Record, discard func(context.Context, Record) error) error {
+//
+// A sealed (committing) job with a checkpoint is not unknown: its token still
+// names private state that only it can release, so it is claimed and settled
+// like an unsealed one. Without that, a job that sealed and then failed before
+// activation retained its shadow and blocked every later DDL on the table.
+func (r *Registry) RecoverOne(ctx context.Context, a Record, discard Settle) error {
 	var claim Record
 	err := update(ctx, r.Store, func(d *directory) (bool, error) {
 		claim = Record{}
@@ -137,10 +166,10 @@ func (r *Registry) RecoverOne(ctx context.Context, a Record, discard func(contex
 		if a.State == "cancelling" || a.State == "recovering_cancel" {
 			state = "cancelled"
 		}
-		if a.State == "committing" {
-			state = "unknown"
-		}
-		if a.Checkpoint == "" || state == "unknown" {
+		if a.Checkpoint == "" {
+			if a.State == "committing" {
+				state = "unknown"
+			}
 			d.finish(i, state)
 			return true, nil
 		}
@@ -151,12 +180,16 @@ func (r *Registry) RecoverOne(ctx context.Context, a Record, discard func(contex
 		claim.Coordinator = r.Coordinator
 		// Retrying a failed cleanup locally must not extend its lease forever.
 		// A different authorized peer can still take over after jobSilence.
-		if a.Coordinator != r.Coordinator || !reclaiming(a.State) {
+		if a.Coordinator != r.Coordinator || !reclaiming(a.State) && !cleaning(a.State) {
 			claim.Pulse = d.Revision + 1
 		}
+		// A sealed job keeps its plan and its sealed origin through the claim:
+		// settlement may have to complete the change rather than discard it.
 		claim.State = "recovering"
 		if state == "cancelled" {
 			claim.State = "recovering_cancel"
+		} else if a.State == "committing" || a.State == "cleaning_commit" || a.State == "recovering_commit" {
+			claim.State = "recovering_commit"
 		}
 		d.Active[i] = claim
 		return true, nil
@@ -164,7 +197,24 @@ func (r *Registry) RecoverOne(ctx context.Context, a Record, discard func(contex
 	if err != nil || claim.ID == 0 {
 		return err
 	}
-	if err = discard(ctx, claim); err != nil {
+	committed, err := discard(ctx, claim)
+	if err != nil {
+		// A failed settlement hands the job back to the cleaning state, so
+		// "recovering" always means a settlement is in flight and the next
+		// DDL on the table (or a monitor) can claim it again.
+		if back := uncleaned(claim.State); back != "" {
+			err = errors.Join(err, update(context.WithoutCancel(ctx), r.Store, func(d *directory) (bool, error) {
+				i := d.index(a.ID)
+				if i < 0 {
+					return false, nil
+				}
+				if cur := d.Active[i]; cur.State != claim.State || cur.Coordinator != r.Coordinator || cur.Attempt != claim.Attempt {
+					return false, nil
+				}
+				d.Active[i].State = back
+				return true, nil
+			}))
+		}
 		return err
 	}
 	return update(ctx, r.Store, func(d *directory) (bool, error) {
@@ -180,6 +230,8 @@ func (r *Registry) RecoverOne(ctx context.Context, a Record, discard func(contex
 		state := "interrupted"
 		if claim.State == "recovering_cancel" {
 			state = "cancelled"
+		} else if committed {
+			state = "succeeded"
 		}
 		d.finish(i, state)
 		return true, nil

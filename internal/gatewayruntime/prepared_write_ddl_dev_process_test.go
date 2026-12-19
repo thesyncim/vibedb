@@ -567,6 +567,42 @@ func TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite(t *testing.T)
 	f.expect(t, f.sql, "INSERT INTO ddl_left (id,v) VALUES ('during-blk',9)", "INSERT 0 1")
 }
 
+// TestPostgreSQLDevTimedOutOnlineDDLLeavesNoShadow times out an online ALTER
+// TABLE of ddl_right while its drain waits behind a prepared two-group write.
+// The ALTER had built its shadow and sealed its job, so the job is past the
+// point where its own statement discards the shadow; the job's cleanup token
+// must still settle it, and release the drain that became active once the
+// write settled. The second ALTER of the same table settles the first job
+// inline (no monitor tick) and succeeds instead of failing its shadow build on
+// the retained shadow or its gate on the leftover drain.
+func TestPostgreSQLDevTimedOutOnlineDDLLeavesNoShadow(t *testing.T) {
+	f := newPreparedWriteDDLFixture(t)
+	abandonedDone := f.park(t)
+	connection := openDDLWire(t, f.ctx, f.pgListen)
+	defer connection.Close()
+	f.expect(t, connection, "SET statement_timeout = '8s'", "SET")
+	result := ddlWireQuery(t, connection, "ALTER TABLE ddl_right ADD COLUMN note TEXT", false)
+	if result.code == "" {
+		t.Fatalf("ALTER completed while its drain waited behind a prepared write: %+v", result)
+	}
+	t.Logf("timed-out ALTER: %s %s", result.code, result.message)
+	f.expect(t, connection, "SET statement_timeout = 0", "SET")
+
+	resolvedBefore := preparedWriteDDLResolved(t, f.metrics)
+	f.release(t, abandonedDone)
+	f.waitFor(t, "the recovery driver to report the settled write", func() bool {
+		return preparedWriteDDLResolved(t, f.metrics) > resolvedBefore
+	})
+	second := ddlWireQuery(t, connection, "ALTER TABLE ddl_right ADD COLUMN note2 TEXT", false)
+	if second.code != "" || second.tag != "ALTER TABLE" {
+		t.Fatalf("second ALTER of the table: %+v", second)
+	}
+	f.expect(t, connection, "INSERT INTO ddl_right (id,v,note2) VALUES ('post-2',6,'y')", "INSERT 0 1")
+	if got := f.count(t, "SELECT COUNT(*) FROM ddl_right WHERE id='abandoned' AND v=42 AND note2 IS NULL"); got != 1 {
+		t.Fatalf("abandoned write in ddl_right: %d", got)
+	}
+}
+
 // preparedWriteDDLResolved sums every gateway's count of requests the
 // recovery driver brought to a terminal outcome.
 func preparedWriteDDLResolved(t *testing.T, endpoints []string) uint64 {

@@ -71,7 +71,7 @@ func TestSchemaDDLRecoverReleasesDrainOrphanedBeforeItsOperationRecord(t *testin
 	identity, binding := gatewaySchemaDDLGateIdentity(operation, fixture.dataRoute.Group)
 	// What acquireGate does up to BeginExclusive, then nothing: the process
 	// is gone before any release or operation record.
-	session, err := fixture.runtime.openGateSession(ctx, operation, fixture.dataRoute, "acquire")
+	session, err := fixture.runtime.openGateSession(ctx, operation, fixture.dataRoute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestSchemaDDLAbandonedDrainReleaseKeepsADrainItsOperationStillNeeds(t *test
 			t.Fatal(err)
 		}
 		identity, binding := gatewaySchemaDDLGateIdentity(operation, fixture.dataRoute.Group)
-		session, err := fixture.runtime.openGateSession(ctx, operation, fixture.dataRoute, "acquire")
+		session, err := fixture.runtime.openGateSession(ctx, operation, fixture.dataRoute)
 		if err != nil {
 			t.Fatal(err)
 		}
