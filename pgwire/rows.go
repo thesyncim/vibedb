@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"strconv"
@@ -345,6 +346,9 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 				return 0, newError(sqlstateInternalError,
 					"a result cell produced no JSON encoding")
 			}
+			if cell.Kind() == query.TypeNumber && bytes.IndexAny(payload, "eE") >= 0 {
+				return extra + query.PositionalNumberLen(payload), nil
+			}
 			return extra + len(payload), nil
 		}
 		// Only computed numeric cells have no source spelling. Every JSON
@@ -485,7 +489,11 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 					return dst[:msgStart], newError(sqlstateInternalError,
 						"a result cell produced no JSON encoding")
 				}
+				positional := cell.Kind() == query.TypeNumber && bytes.IndexAny(payload, "eE") >= 0
 				valLen := len(payload)
+				if positional {
+					valLen = query.PositionalNumberLen(payload)
+				}
 				if jsonbBinary {
 					valLen++
 				}
@@ -498,7 +506,13 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 				if jsonbBinary {
 					dst = append(dst, 1)
 				}
-				dst = append(dst, payload...)
+				if positional {
+					// Computed numbers keep a canonical exponent encoding
+					// internally; clients get PostgreSQL's positional text.
+					dst = query.AppendPositionalNumber(dst, payload)
+				} else {
+					dst = append(dst, payload...)
+				}
 				continue
 			}
 			lenPos := len(dst)

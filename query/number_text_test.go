@@ -13,10 +13,16 @@ func TestAppendPositionalNumber(t *testing.T) {
 		if got := string(AppendPositionalNumber(nil, []byte(in))); got != want {
 			t.Errorf("%s => %s, want %s", in, got, want)
 		}
+		if n := PositionalNumberLen([]byte(in)); n != len(want) {
+			t.Errorf("PositionalNumberLen(%s) = %d, want %d", in, n, len(want))
+		}
 	}
 	raw := []byte("1.25e1")
 	buf := make([]byte, 0, 32)
 	if n := testing.AllocsPerRun(100, func() { buf = AppendPositionalNumber(buf[:0], raw) }); n != 0 {
 		t.Fatalf("allocs = %v", n)
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = PositionalNumberLen(raw) }); n != 0 {
+		t.Fatalf("len allocs = %v", n)
 	}
 }

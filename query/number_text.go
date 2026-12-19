@@ -8,6 +8,31 @@ package query
 // spelling. A number without an exponent is appended unchanged. Input that is
 // not a well-formed JSON number is appended unchanged too.
 func AppendPositionalNumber(dst, raw []byte) []byte {
+	dst, _ = positionalNumber(dst, raw, false)
+	return dst
+}
+
+// PositionalNumberLen is the number of bytes AppendPositionalNumber appends
+// for raw, computed without writing them.
+func PositionalNumberLen(raw []byte) int {
+	_, n := positionalNumber(nil, raw, true)
+	return n
+}
+
+func positionalNumber(dst, raw []byte, count bool) ([]byte, int) {
+	n := 0
+	put := func(c byte) {
+		n++
+		if !count {
+			dst = append(dst, c)
+		}
+	}
+	verbatim := func() ([]byte, int) {
+		if count {
+			return dst, len(raw)
+		}
+		return append(dst, raw...), len(raw)
+	}
 	e := -1
 	for i, c := range raw {
 		if c == 'e' || c == 'E' {
@@ -16,7 +41,7 @@ func AppendPositionalNumber(dst, raw []byte) []byte {
 		}
 	}
 	if e < 0 {
-		return append(dst, raw...)
+		return verbatim()
 	}
 	mant, exp := raw[:e], raw[e+1:]
 	negExp := false
@@ -27,12 +52,12 @@ func AppendPositionalNumber(dst, raw []byte) []byte {
 	if len(exp) == 0 || len(exp) > 9 {
 		// An exponent beyond nine digits would expand to more than a
 		// billion characters; keep the exact encoding.
-		return append(dst, raw...)
+		return verbatim()
 	}
 	shift := 0
 	for _, c := range exp {
 		if c < '0' || c > '9' {
-			return append(dst, raw...)
+			return verbatim()
 		}
 		shift = shift*10 + int(c-'0')
 	}
@@ -52,16 +77,16 @@ func AppendPositionalNumber(dst, raw []byte) []byte {
 		}
 	}
 	if len(intPart) == 0 {
-		return append(dst, raw...)
+		return verbatim()
 	}
 	for _, c := range intPart {
 		if c < '0' || c > '9' {
-			return append(dst, raw...)
+			return verbatim()
 		}
 	}
 	for _, c := range fracPart {
 		if c < '0' || c > '9' {
-			return append(dst, raw...)
+			return verbatim()
 		}
 	}
 	// Digits d = intPart+fracPart with the decimal point after
@@ -87,35 +112,37 @@ func AppendPositionalNumber(dst, raw []byte) []byte {
 		}
 	}
 	if allZero {
-		return append(dst, '0')
+		put('0')
+		return dst, n
 	}
 	if neg {
-		dst = append(dst, '-')
+		put('-')
 	}
 	switch {
 	case point <= 0:
-		dst = append(dst, '0', '.')
+		put('0')
+		put('.')
 		for i := 0; i < -point; i++ {
-			dst = append(dst, '0')
+			put('0')
 		}
 		for i := 0; i < nd; i++ {
-			dst = append(dst, digit(i))
+			put(digit(i))
 		}
 	case point >= nd:
 		for i := start; i < nd; i++ {
-			dst = append(dst, digit(i))
+			put(digit(i))
 		}
 		for i := nd; i < point; i++ {
-			dst = append(dst, '0')
+			put('0')
 		}
 	default:
 		for i := start; i < point; i++ {
-			dst = append(dst, digit(i))
+			put(digit(i))
 		}
-		dst = append(dst, '.')
+		put('.')
 		for i := point; i < nd; i++ {
-			dst = append(dst, digit(i))
+			put(digit(i))
 		}
 	}
-	return dst
+	return dst, n
 }
