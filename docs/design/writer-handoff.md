@@ -7,6 +7,12 @@ Use this procedure to switch from one standalone writer to another.
 verify a backup first. Set up a [publisher and mirrors](live-snapshots.md#follow-a-durable-database)
 before arranging the switch.
 
+**Invariant.** One transfer name and journal position has at most one
+owner. The source is fenced only while the ledger shows a candidate
+`ready` at that exact position, and a candidate becomes the owner only
+through one conditional update of that ledger row. Every other candidate
+gets `ErrSuperseded` and may never accept writes.
+
 ## Transfer a live database between hosts
 
 Use a separate quorum-backed SQL ledger with atomic conditional updates.
@@ -21,11 +27,14 @@ candidate directories and publisher under trusted administrative control.
    disk and a new destination. Never copy a staged owner marker.
 2. Stop the publisher loop. Call
    `h.Release(ctx, pub)` on the publisher with the same transfer name.
-   The final check rejects a stale cut or missing readiness. If writes
+   The final check rejects a stale cut or missing readiness with
+   `ErrNotReady` (`no standby staged at this position`). If writes
    advanced, catch up and stage the new position before retrying.
 3. Release permanently fences the original catalog and closes its session.
    After the ledger records release, one candidate automatically claims
-   ownership and publishes `dst/data.vdb`. Others return `ErrSuperseded`.
+   ownership and renames its staged directory to `dst`, which then holds
+   `data.vdb` and the table files. Others return `ErrSuperseded`
+   (`another standby owns the handoff`).
    Redirect clients only after promotion succeeds.
 
 ### Recover a stalled handoff
@@ -56,10 +65,22 @@ mirrors to agree, stops one mirror and commits another transaction. It then
 requests a fenced handoff, stops the publisher after release and verifies
 replay and a new write on the promoted database.
 
-Run the workflow manually to repeat the test. The evidence includes four
+The workflow runs on every push to `main`, on pull requests that touch
+`snapshot/`, `internal/dbimage/` or its scripts, and on manual dispatch.
+The evidence includes four
 distinct kernel boot IDs, packet-drop counters and journal positions.
 This checks a planned handoff on independent virtual hosts. It does not
 simulate independent physical machine failures or qualify RF3 election
 latency.
 
-See [handoff implementation](../../snapshot/handoff.go) and [tests](../../snapshot/handoff_test.go).
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| Release before any candidate is ready fails, two concurrent candidates produce one owner and one `ErrSuperseded`, and the winner can repeat `Promote`. | `TestJournalHandoff` in [handoff_test.go](../../snapshot/handoff_test.go) |
+| A source fenced on disk without a ledger release is recovered with `Resume` at the fenced position only. | `TestJournalInterruptedRelease` |
+| Lost ledger replies never grant ownership twice. | `TestHandoffLostReplies` in [handoff_poll_test.go](../../snapshot/handoff_poll_test.go) |
+| After an interrupted release, a stale position cannot claim. | `TestHandoffSuffixSurvivesInterruptedRelease` |
+| The role each guest runs in the partition workflow. | `TestSnapshotNetworkNode` in [network_test.go](../../snapshot/network_test.go) |
+
+See the [handoff implementation](../../snapshot/handoff.go).
