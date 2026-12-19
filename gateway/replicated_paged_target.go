@@ -324,10 +324,10 @@ func (s *ReplicatedShardParticipantStore) readTargetRecovery(
 	if err != nil {
 		return replicatedstate.TransactionRecoveryRecord{}, false, err
 	}
-	if s.authority != (serviceauthz.Authority{}) {
+	if s.recovery != (serviceauthz.Authority{}) {
 		// Recovery reads run under the gateway's own authority, not the
 		// session's.
-		if ctx, err = serviceauthz.WithAuthority(ctx, s.authority); err != nil {
+		if ctx, err = serviceauthz.WithAuthority(ctx, s.recovery); err != nil {
 			return replicatedstate.TransactionRecoveryRecord{}, false, err
 		}
 	}

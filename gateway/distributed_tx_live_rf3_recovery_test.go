@@ -41,10 +41,11 @@ func TestLiveRF3CrashRestart2PCRecovery(t *testing.T) {
 		t.Fatalf("OpenJournal A: %v", err)
 	}
 	storeA, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:      h.holder,
-		Executor:     h.replicated,
-		Authority:    h.internalAuth,
-		InstanceSalt: salt,
+		Catalog:           h.holder,
+		Executor:          h.replicated,
+		Authority:         h.userAuth,
+		RecoveryAuthority: h.internalAuth,
+		InstanceSalt:      salt,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore A: %v", err)
@@ -138,10 +139,11 @@ func TestLiveRF3CrashRestart2PCRecovery(t *testing.T) {
 	t.Cleanup(func() { _ = journalB.Close() })
 
 	storeB, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:      h.holder,
-		Executor:     h.replicated,
-		Authority:    h.internalAuth,
-		InstanceSalt: salt,
+		Catalog:           h.holder,
+		Executor:          h.replicated,
+		Authority:         h.userAuth,
+		RecoveryAuthority: h.internalAuth,
+		InstanceSalt:      salt,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore B: %v", err)
@@ -322,10 +324,11 @@ func TestLiveRF3CatalogGenerationBumpDuring2PC(t *testing.T) {
 	t.Cleanup(func() { _ = journal.Close() })
 
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:   staleHolder,
-		Executor:  h.replicated,
-		Refresh:   refreshFn,
-		Authority: h.internalAuth,
+		Catalog:           staleHolder,
+		Executor:          h.replicated,
+		Refresh:           refreshFn,
+		Authority:         h.userAuth,
+		RecoveryAuthority: h.internalAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore: %v", err)
@@ -397,9 +400,10 @@ func TestLiveRF3MVCCGCWithActiveSnapshotReaders(t *testing.T) {
 	t.Cleanup(func() { _ = journal.Close() })
 
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:   h.holder,
-		Executor:  h.replicated,
-		Authority: h.internalAuth,
+		Catalog:           h.holder,
+		Executor:          h.replicated,
+		Authority:         h.userAuth,
+		RecoveryAuthority: h.internalAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore: %v", err)

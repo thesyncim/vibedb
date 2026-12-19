@@ -243,7 +243,8 @@ func TestLiveRF3PagedTargetColdResolveAndNoVote(t *testing.T) {
 	newStore := func() *ReplicatedShardParticipantStore {
 		t.Helper()
 		store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-			Catalog: h.holder, Executor: h.replicated, Authority: internal, InstanceSalt: salt,
+			Catalog: h.holder, Executor: h.replicated, Authority: h.userAuth,
+			RecoveryAuthority: internal, InstanceSalt: salt,
 		})
 		if err != nil {
 			t.Fatal(err)

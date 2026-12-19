@@ -700,9 +700,10 @@ func newLiveRF3MultiShardHarness(t *testing.T) *liveRF3MultiShardHarness {
 func (h *liveRF3MultiShardHarness) openGatewayStack(t *testing.T) (*ReplicatedShardParticipantStore, *distributedtxn.InteractiveCoordinator, *pgwire.Server) {
 	t.Helper()
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:   h.holder,
-		Executor:  h.replicated,
-		Authority: h.internalAuth,
+		Catalog:           h.holder,
+		Executor:          h.replicated,
+		Authority:         h.userAuth,
+		RecoveryAuthority: h.internalAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore: %v", err)

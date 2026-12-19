@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -53,13 +54,17 @@ const (
 // ParticipantStore + SingleGroupCommitter + ParticipantKeyScanner backed by
 // gateway.ReplicatedExecutor.
 type ReplicatedShardParticipantStoreOptions struct {
-	Catalog      *CatalogHolder
-	Executor     *ReplicatedExecutor
-	Refresh      RefreshFunc
-	Authority    serviceauthz.Authority
-	Tenant       []byte
-	MaxScanRows  int
-	MaxScanBytes int64
+	Catalog   *CatalogHolder
+	Executor  *ReplicatedExecutor
+	Refresh   RefreshFunc
+	Authority serviceauthz.Authority
+	// RecoveryAuthority reads transaction recovery records, which a resolve
+	// of a paged target it did not stage needs. It must carry
+	// CapabilityTransactionRecovery; when zero, Authority is used.
+	RecoveryAuthority serviceauthz.Authority
+	Tenant            []byte
+	MaxScanRows       int
+	MaxScanBytes      int64
 	// InstanceSalt deterministically binds coordinator TxnIDs to RF3 shard
 	// transaction IDs across process restarts so crash recovery resolves the
 	// exact staged intents left by a previous gateway incarnation. When zero,
@@ -107,6 +112,7 @@ type ReplicatedShardParticipantStore struct {
 	executor      *ReplicatedExecutor
 	refresh       RefreshFunc
 	authority     serviceauthz.Authority
+	recovery      serviceauthz.Authority
 	tenant        []byte
 	maxScanRows   int
 	maxScanBytes  int64
@@ -557,6 +563,7 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 		executor:     opts.Executor,
 		refresh:      opts.Refresh,
 		authority:    opts.Authority,
+		recovery:     cmp.Or(opts.RecoveryAuthority, opts.Authority),
 		tenant:       tenant,
 		maxScanRows:  maxScanRows,
 		maxScanBytes: maxScanBytes,
