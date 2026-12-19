@@ -570,9 +570,10 @@ func TestTransactionRecoveryResponseChargeIncludesTypedArenaAndMaterialScratch(t
 		distributedtxn.MaxCoordinatorRecordBytes
 	charge, records, scratch, ok = transactionReadResponseCharge(coordinator)
 	wire, _ = pointReadResponseCharge(int(coordinator.MaxBytes))
-	want := wire + transactionRecoveryRecordRetainedBytes +
-		int64(replicatedstate.MaxTransactionRecoveryPayloadArenaBytes)
-	if !ok || records != 1 || scratch != replicatedstate.MaxTransactionRecoveryPayloadArenaBytes ||
+	arena := replicatedstate.TransactionRecoveryPayloadArenaBytes(coordinator)
+	want := wire + transactionRecoveryRecordRetainedBytes + int64(arena)
+	if !ok || records != 1 || scratch != arena || arena <= 0 ||
+		arena > replicatedstate.MaxTransactionRecoveryPayloadArenaBytes ||
 		charge != want {
 		t.Fatalf("coordinator charge=%d want=%d records=%d scratch=%d ok=%t",
 			charge, want, records, scratch, ok)

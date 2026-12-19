@@ -137,6 +137,7 @@ func (m *Machine) planTransactionCommand(
 	direct := control.Operation == distributedtxn.ReplicatedApplySingleTarget
 	creation := control.Operation == distributedtxn.ReplicatedStagePrepareTarget && !control.Page.Paged ||
 		control.Operation == distributedtxn.ReplicatedStagePrepareTargetPage && control.Page.Index == 0 ||
+		control.Operation == distributedtxn.ReplicatedBeginInteractiveCoordinator ||
 		control.Operation == distributedtxn.ReplicatedAbortReleaseTarget &&
 			control.ExpectedRevision == 0
 	if found && control.Role == distributedtxn.ReplicatedRoleTarget && !direct &&
@@ -196,6 +197,16 @@ func (m *Machine) planTransactionCommand(
 		planned, err = m.planCoordinatorRecoveryPulse(
 			plan, control, existing.TransactionControl, applied, commandDigest, storageKey,
 		)
+	case distributedtxn.ReplicatedBeginInteractiveCoordinator:
+		planned, err = m.planInteractiveCoordinatorBegin(
+			plan, command, control, applied, commandDigest, storageKey,
+		)
+	case distributedtxn.ReplicatedHeartbeatInteractiveCoordinator,
+		distributedtxn.ReplicatedPushAbortCoordinator:
+		planned, err = m.planInteractiveCoordinatorLease(
+			plan, control, existing.TransactionControl, applied, commandDigest,
+			storageKey, systemSnapshot,
+		)
 	case distributedtxn.ReplicatedStagePrepareTarget, distributedtxn.ReplicatedStagePrepareTargetPage:
 		if control.Page.Paged {
 			planned, err = m.planTargetStagePage(
@@ -252,6 +263,10 @@ func (m *Machine) planTransactionCommand(
 	}
 	if err != nil {
 		return transactionCommandPlan{}, err
+	}
+	if planned.drainVote && control.Operation == distributedtxn.ReplicatedBeginInteractiveCoordinator {
+		// A begin refused by the drain keeps no state, reclaim included.
+		return planned, nil
 	}
 	if err := m.attachRetiredTransactionReclaim(
 		&planned, applied, state, neededSlots, storageKey, [transactionControlStorageKeyBytes]byte{}, systemSnapshot, excluded,

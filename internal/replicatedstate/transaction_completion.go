@@ -360,6 +360,26 @@ func transactionHistoricalRetryExact(
 			transactionCoordinatorDecisionExpected(control) == command.ExpectedRevision, ResultApplied, nil
 	case distributedtxn.ReplicatedPulseCoordinator:
 		return control.RecoveryPulse >= command.RecoveryPulse, ResultApplied, nil
+	case distributedtxn.ReplicatedBeginInteractiveCoordinator:
+		// The stable creation digest excludes the stamped expiry, so it
+		// equals the begin payload's digest for the record's whole life.
+		if control.PayloadKind != distributedtxn.ReplicatedPayloadInteractiveCoordinator {
+			return false, 0, nil
+		}
+		record, err := distributedtxn.OpenInteractiveCoordinator(command.Payload)
+		if err != nil {
+			return false, 0, errors.Join(err, ErrTransactionStateCorrupt)
+		}
+		return control.PayloadDigest == record.Digest(), ResultApplied, nil
+	case distributedtxn.ReplicatedHeartbeatInteractiveCoordinator:
+		// Only heartbeats advance a staging interactive coordinator's
+		// revision, so every heartbeat below its last staging revision applied.
+		return control.PayloadKind == distributedtxn.ReplicatedPayloadInteractiveCoordinator &&
+			command.ExpectedRevision < transactionInteractiveStagingRevision(control), ResultApplied, nil
+	case distributedtxn.ReplicatedPushAbortCoordinator:
+		return control.PayloadKind == distributedtxn.ReplicatedPayloadInteractiveCoordinator &&
+			control.CoordinatorDecision == distributedtxn.CoordinatorAborted &&
+			transactionCoordinatorDecisionExpected(control) == command.ExpectedRevision, ResultApplied, nil
 	case distributedtxn.ReplicatedRetireCoordinator:
 		summary, err := distributedtxn.OpenReplicatedRetirementSummary(command.Payload)
 		if err != nil {
@@ -477,6 +497,16 @@ func transactionManifestSegmentsRetryExact(
 		}
 	}
 	return true, nil
+}
+
+// transactionInteractiveStagingRevision is the last revision an interactive
+// coordinator held while staging: its current revision, or the revision its
+// decision applied at.
+func transactionInteractiveStagingRevision(control TransactionControl) uint64 {
+	if distributedtxn.CoordinatorState(control.State) == distributedtxn.CoordinatorStaging {
+		return control.Revision
+	}
+	return transactionCoordinatorDecisionExpected(control)
 }
 
 func transactionCoordinatorDecisionExpected(control TransactionControl) uint64 {

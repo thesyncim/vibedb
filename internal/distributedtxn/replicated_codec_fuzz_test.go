@@ -58,6 +58,11 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(fused)
+	interactive, err := AppendReplicatedCommand(nil, interactiveTestBegin(f, interactiveTestRecord()))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(interactive)
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		view, openErr := OpenReplicatedCommand(raw)
 		validateErr := ValidateReplicatedCommand(raw)

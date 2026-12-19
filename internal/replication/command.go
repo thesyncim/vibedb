@@ -1396,8 +1396,16 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 	switch control.operation {
 	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
+		distributedtxn.ReplicatedBeginInteractiveCoordinator,
 		distributedtxn.ReplicatedStagePrepareTarget:
 		return 1, nil
+	case distributedtxn.ReplicatedHeartbeatInteractiveCoordinator:
+		// An interactive coordinator never appends manifest pages, so the
+		// heartbeat at revision r owns sequence r+1 (begin owns 1).
+		if control.expectedRevision >= transactionCoordinatorRevisionMax-1 {
+			return 0, semantic("transaction coordinator revision")
+		}
+		return control.expectedRevision + 1, nil
 	case distributedtxn.ReplicatedApplySingleTarget:
 		if control.expectedRevision == 0 {
 			return 0, semantic("direct participant issuer sequence")
@@ -1407,7 +1415,10 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 		// Page zero follows the atomic coordinator begin at sequence two.
 		return 2 + uint64(control.manifestIndex), nil
 	case distributedtxn.ReplicatedCommitCoordinator,
-		distributedtxn.ReplicatedAbortCoordinator:
+		distributedtxn.ReplicatedAbortCoordinator,
+		distributedtxn.ReplicatedPushAbortCoordinator:
+		// A push-abort is a decision at its revision and competes for the
+		// same slot as the owner's commit or abort.
 		if control.expectedRevision >= transactionCoordinatorRevisionMax {
 			return 0, semantic("transaction coordinator revision")
 		}

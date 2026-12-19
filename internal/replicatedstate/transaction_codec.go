@@ -46,8 +46,14 @@ const (
 	PagedTargetPageFramingBytes = (transactionPagedControlHeaderBytes - transactionControlHeaderBytes) +
 		replication.MaxRelationsPerBundle*((transactionPagedRelationPayloadKeyBytes-transactionRelationPayloadKeyBytes)+
 			(transactionPagedRelationPayloadHeaderBytes-transactionRelationPayloadHeaderBytes))
+	// maxTransactionCoordinatorPayloadBytes bounds a stored coordinator
+	// payload of any kind. An interactive coordinator's VTCI is bounded only
+	// by the begin command that carries it, which exceeds the inline VTC1
+	// record bound; each kind still enforces its own bound.
+	maxTransactionCoordinatorPayloadBytes = max(distributedtxn.MaxCoordinatorRecordBytes,
+		distributedtxn.MaxInteractiveCoordinatorRecordBytes)
 	MaxTransactionCoordinatorPayloadRecordBytes = transactionPayloadHeaderBytes +
-		distributedtxn.MaxCoordinatorRecordBytes + recordChecksumLen
+		maxTransactionCoordinatorPayloadBytes + recordChecksumLen
 	MaxTransactionManifestPageRecordBytes = transactionManifestHeaderBytes +
 		distributedtxn.ManifestSegmentBytes + recordChecksumLen
 	MaxTransactionNativeMutationRecordBytes = transactionMutationHeaderBytes +
@@ -322,7 +328,7 @@ func TransactionControlResidentBytes(scopeCount int) (uint64, error) {
 }
 
 func TransactionCoordinatorPayloadResidentBytes(payloadBytes int) (uint64, error) {
-	if payloadBytes <= 0 || payloadBytes > distributedtxn.MaxCoordinatorRecordBytes {
+	if payloadBytes <= 0 || payloadBytes > maxTransactionCoordinatorPayloadBytes {
 		return 0, ErrTransactionStateCorrupt
 	}
 	return transactionPayloadStorageKeyBytes + transactionPayloadHeaderBytes +
@@ -672,7 +678,7 @@ func OpenTransactionCoordinatorPayload(src []byte) (TransactionCoordinatorPayloa
 		return TransactionCoordinatorPayloadView{}, ErrTransactionStateCorrupt
 	}
 	payloadBytes64 := uint64(binary.LittleEndian.Uint32(src[20:24]))
-	if payloadBytes64 > distributedtxn.MaxCoordinatorRecordBytes ||
+	if payloadBytes64 > maxTransactionCoordinatorPayloadBytes ||
 		uint64(transactionPayloadHeaderBytes+recordChecksumLen)+payloadBytes64 != uint64(len(src)) {
 		return TransactionCoordinatorPayloadView{}, ErrTransactionStateCorrupt
 	}
@@ -1079,6 +1085,7 @@ func transactionControlValid(control TransactionControl) bool {
 	} else {
 		creation := control.LastOperation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
 			control.LastOperation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator ||
+			control.LastOperation == distributedtxn.ReplicatedBeginInteractiveCoordinator ||
 			control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget ||
 			control.CancellationWitness
 		if creation != (control.LastExpectedRevision == 0) {
@@ -1118,6 +1125,16 @@ func transactionControlValid(control TransactionControl) bool {
 				!transactionManifestProgressValid(control)) {
 			return false
 		}
+		// An interactive coordinator stages no target of its own: it has
+		// no vote but the begin's, no target ordinal, and no manifest.
+		if control.PayloadKind == distributedtxn.ReplicatedPayloadInteractiveCoordinator &&
+			(control.ResidentManifestBytes != 0 ||
+				control.PayloadBytes > distributedtxn.MaxInteractiveCoordinatorRecordBytes ||
+				control.PrepareResultCode != ResultApplied ||
+				control.CoordinatorTargetOrdinal != 0 ||
+				!transactionManifestProgressZero(control)) {
+			return false
+		}
 		if control.PrepareResultCode != 0 &&
 			control.PrepareResultCode != ResultApplied &&
 			!transactionRejectedVote(control.PrepareResultCode) &&
@@ -1131,7 +1148,8 @@ func transactionControlValid(control TransactionControl) bool {
 			return false
 		}
 		return (control.PayloadKind == distributedtxn.ReplicatedPayloadCoordinator ||
-			control.PayloadKind == distributedtxn.ReplicatedPayloadManifestCoordinator) &&
+			control.PayloadKind == distributedtxn.ReplicatedPayloadManifestCoordinator ||
+			control.PayloadKind == distributedtxn.ReplicatedPayloadInteractiveCoordinator) &&
 			control.PayloadRelationCount == 0 && control.BucketBits == 0 && len(control.IntentScopes) == 0 &&
 			transactionCoordinatorAffectedRowsValid(control) &&
 			transactionCoordinatorDecisionValid(control) &&
@@ -1413,11 +1431,17 @@ func transactionCoordinatorPayloadValid(
 	kind distributedtxn.ReplicatedPayloadKind,
 	payload []byte,
 ) bool {
-	if id.IsZero() || len(payload) == 0 || len(payload) > distributedtxn.MaxCoordinatorRecordBytes {
+	if id.IsZero() || len(payload) == 0 || len(payload) > maxTransactionCoordinatorPayloadBytes {
 		return false
 	}
 	switch kind {
+	case distributedtxn.ReplicatedPayloadInteractiveCoordinator:
+		record, err := distributedtxn.OpenInteractiveCoordinator(payload)
+		return err == nil && record.ID() == id
 	case distributedtxn.ReplicatedPayloadCoordinator:
+		if len(payload) > distributedtxn.MaxCoordinatorRecordBytes {
+			return false
+		}
 		var scratch [distributedtxn.MaxInlineTargets]distributedtxn.TransactionTargetRef
 		record, err := distributedtxn.OpenCoordinatorInto(payload, scratch[:])
 		return err == nil && record.ID == id && record.State == distributedtxn.CoordinatorStaging &&
@@ -1472,7 +1496,10 @@ func transactionOperationRole(
 		distributedtxn.ReplicatedAppendManifestSegments,
 		distributedtxn.ReplicatedCommitCoordinator,
 		distributedtxn.ReplicatedAbortCoordinator,
-		distributedtxn.ReplicatedRetireCoordinator:
+		distributedtxn.ReplicatedRetireCoordinator,
+		distributedtxn.ReplicatedBeginInteractiveCoordinator,
+		distributedtxn.ReplicatedHeartbeatInteractiveCoordinator,
+		distributedtxn.ReplicatedPushAbortCoordinator:
 		return role == distributedtxn.ReplicatedRoleCoordinator
 	case distributedtxn.ReplicatedPulseCoordinator:
 		return role == distributedtxn.ReplicatedRoleCoordinator
@@ -1500,11 +1527,14 @@ func transactionStateOperationCompatible(
 			return operation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
 				operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator ||
 				operation == distributedtxn.ReplicatedAppendManifestSegments ||
-				operation == distributedtxn.ReplicatedPulseCoordinator
+				operation == distributedtxn.ReplicatedPulseCoordinator ||
+				operation == distributedtxn.ReplicatedBeginInteractiveCoordinator ||
+				operation == distributedtxn.ReplicatedHeartbeatInteractiveCoordinator
 		case distributedtxn.CoordinatorCommitted:
 			return operation == distributedtxn.ReplicatedCommitCoordinator
 		case distributedtxn.CoordinatorAborted:
-			return operation == distributedtxn.ReplicatedAbortCoordinator
+			return operation == distributedtxn.ReplicatedAbortCoordinator ||
+				operation == distributedtxn.ReplicatedPushAbortCoordinator
 		case distributedtxn.CoordinatorRetired:
 			return operation == distributedtxn.ReplicatedRetireCoordinator
 		}

@@ -1514,7 +1514,11 @@ func scanSessionSystemSnapshot(
 			summary.payloadSeen = true
 			summary.payloadRows++
 			summary.residentPayload += uint64(len(key) + len(value))
-			if view.Kind == distributedtxn.ReplicatedPayloadCoordinator {
+			if view.Kind == distributedtxn.ReplicatedPayloadInteractiveCoordinator {
+				if !transactionInteractiveCoordinatorPayloadValid(summary.control, view.Payload) {
+					return ErrTransactionStateCorrupt
+				}
+			} else if view.Kind == distributedtxn.ReplicatedPayloadCoordinator {
 				var targetScratch [distributedtxn.MaxInlineTargets]distributedtxn.TransactionTargetRef
 				record, recordErr := distributedtxn.OpenCoordinatorInto(view.Payload, targetScratch[:])
 				if recordErr != nil || view.Digest != summary.control.PayloadDigest ||
