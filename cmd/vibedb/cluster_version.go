@@ -72,11 +72,19 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 	}
 
 	exitCode := 0
-	endpoints := parseCSVEndpoints(*endpointsFlag)
-	if len(endpoints) > 0 {
-		exitCode = probeLiveEndpointsVersion(endpoints, *activeFlag, *timeout, *caCert, *clientCert, *clientKey, &report)
-	} else if strings.TrimSpace(*checkPeers) != "" {
-		nodes := []clusterversion.NodeVersion{local}
+	fail := func(err error) {
+		compat := false
+		report.Compatible = &compat
+		report.Error = err.Error()
+		exitCode = 1
+	}
+	// --check-peers names peer windows that must run alongside this binary;
+	// with --endpoints they must also fit the live cluster.
+	var candidates []clusterversion.NodeVersion
+	var candidateNames []string
+	if strings.TrimSpace(*checkPeers) != "" {
+		candidates = []clusterversion.NodeVersion{local}
+		candidateNames = []string{"this binary " + local.BinaryVersion.String()}
 		for _, tok := range strings.Split(*checkPeers, ",") {
 			tok = strings.TrimSpace(tok)
 			if tok == "" {
@@ -84,45 +92,40 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 			}
 			nv, err := parsePeerVersionSpec(tok)
 			if err != nil {
-				compat := false
-				report.Compatible = &compat
-				report.Error = err.Error()
-				exitCode = 1
+				fail(err)
 				break
 			}
-			nodes = append(nodes, nv)
+			candidates = append(candidates, nv)
+			candidateNames = append(candidateNames, "check-peers "+tok)
 		}
-		if exitCode == 0 {
-			win, err := clusterversion.Negotiate(nodes)
-			if err != nil {
-				compat := false
-				report.Compatible = &compat
-				report.Error = err.Error()
-				exitCode = 1
-			} else {
-				if strings.TrimSpace(*activeFlag) != "" {
-					active, perr := clusterversion.ParseVersion(strings.TrimSpace(*activeFlag))
-					if perr != nil {
-						compat := false
-						report.Compatible = &compat
-						report.Error = perr.Error()
-						exitCode = 1
-					} else if verr := clusterversion.ValidateAdvance(active, active, nodes); verr != nil {
-						compat := false
-						report.Compatible = &compat
-						report.Error = verr.Error()
-						exitCode = 1
-					}
-				}
-				if exitCode == 0 {
-					compat := true
-					report.Compatible = &compat
-					report.NegotiatedMin = win.MinCommon.String()
-					report.NegotiatedMax = win.MaxCommon.String()
-					report.NegotiatedBinary = win.MinBinary.String()
-				}
+	}
+	endpoints := parseCSVEndpoints(*endpointsFlag)
+	switch {
+	case exitCode != 0:
+	case len(endpoints) > 0:
+		exitCode = probeLiveEndpointsVersion(endpoints, *activeFlag, candidates, candidateNames, *timeout, *caCert, *clientCert, *clientKey, &report)
+	case candidates != nil:
+		win, err := clusterversion.Negotiate(candidates)
+		if err != nil {
+			fail(err)
+			break
+		}
+		if strings.TrimSpace(*activeFlag) != "" {
+			active, perr := clusterversion.ParseVersion(strings.TrimSpace(*activeFlag))
+			if perr != nil {
+				fail(perr)
+				break
+			}
+			if verr := clusterversion.ValidateAdvance(active, active, candidates); verr != nil {
+				fail(verr)
+				break
 			}
 		}
+		compat := true
+		report.Compatible = &compat
+		report.NegotiatedMin = win.MinCommon.String()
+		report.NegotiatedMax = win.MaxCommon.String()
+		report.NegotiatedBinary = win.MinBinary.String()
 	}
 
 	if *asJSON {
@@ -167,6 +170,8 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 func probeLiveEndpointsVersion(
 	endpoints []string,
 	activeFlag string,
+	candidates []clusterversion.NodeVersion,
+	candidateNames []string,
 	timeout time.Duration,
 	caCert, clientCert, clientKey string,
 	report *clusterVersionReport,
@@ -251,6 +256,15 @@ func probeLiveEndpointsVersion(
 		report.ActiveVersion = parsed.String()
 	}
 
+	for i, nv := range candidates {
+		nodeReports = append(nodeReports, clusterversion.NodeVersionReport{
+			NodeID:        candidateNames[i],
+			MinVersion:    nv.MinSupported,
+			MaxVersion:    nv.MaxSupported,
+			BinaryVersion: nv.BinaryVersion,
+			State:         clusterversion.NodeStateReady,
+		})
+	}
 	win, verr := clusterversion.ValidateMixedVersionCluster(activeToValidate, nodeReports)
 	if verr != nil {
 		compat := false

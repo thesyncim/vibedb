@@ -69,7 +69,9 @@ Add `--json` for `compatible`, `negotiated_min`, `negotiated_max` and
 ## 2. Check the running cluster
 
 Pass each node's metrics address. With `--endpoints` the command asks the
-nodes and ignores `--check-peers`.
+nodes. Add `--check-peers` to check that the windows you list, and this
+binary, would also fit the running cluster's active version: a window
+that does not exits with status 1.
 
 ```sh
 vibedb cluster version \
