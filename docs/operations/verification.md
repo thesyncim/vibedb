@@ -41,6 +41,7 @@ GOEXPERIMENT=simd go build -o ./bin/vibedb-verify ./cmd/vibedb-verify
 
 ./bin/vibedb-verify verify  ./copy/c-7573657273.vjc
 ./bin/vibedb-verify verify  ./copy/database-dir
+./bin/vibedb-verify verify  ./copy/app.vdb
 ./bin/vibedb-verify salvage ./broken.vjc ./salvaged.vjc
 ./bin/vibedb-verify repack  ./closed.vjc ./repacked.vjc
 ```
@@ -78,8 +79,11 @@ directory `member` line also print `unlisted=<n>`, the per-posting index
 findings past the listing cap (see [Exact-index check](#exact-index-check)).
 
 `documents=` is the number of rows the selected root holds. Compare it with
-the count you expect: a file that lost its newest root verifies cleanly at
-an older generation with fewer rows.
+the count you expect. A file that lost its newest root falls back to an
+older generation with fewer rows. If its recovery journal had already moved
+past that root, `verify` reports `journal_ahead` (see
+[Important caveats](#important-caveats)); otherwise the file verifies
+cleanly at the older generation.
 
 ## Row count
 
@@ -185,12 +189,21 @@ Limits:
   and `unknown=`. The embedded database keeps no separate table list, so
   a table whose primary and journal were both left out and that no
   decision names cannot be detected.
-- **Directory `verify` on a SQL database:** The directory form recognises
-  the table files of a low-level `durable.Database`. In the
-  `app.vdb.tables/` directory of a SQL database it lists every file as
-  `unknown entry`, reads none of them and prints `members=0` and
-  `result ok`. [Verify each `.vjc` file](embedded-backup.md#3-verify-the-copy)
-  instead, and treat `members=0` as nothing checked.
+- **SQL catalog `verify`:** Passing a SQL catalog (`app.vdb`) or its
+  `app.vdb.tables/` directory verifies every table the catalog names, with
+  one `member table="<SQL name>"` line each. A cataloged table whose store
+  is absent is reported as `missing_table`. A directory that holds no table
+  store at all is refused with exit status 1 and `error verify=...: no
+  table stores found`, so `result ok` always means at least one store was
+  checked.
+- **Store and journal pairing:** File, directory and catalog `verify` also
+  check each store against its recovery journal (`<file>.rjournal`) the way
+  open does. `journal_missing` means the selected root names a journal that
+  is absent, `journal_identity` that the journal belongs to another store,
+  and `journal_ahead` that the journal has moved past the root recovery
+  selected. That happens when the newest superblock is damaged and recovery
+  falls back to an older root: the pages verify, but open fails with
+  `recovery journal is ahead of the store root`.
 - **Partial `salvage`:** `salvage` skips overflow values (`overflow_skipped`),
   older duplicate leaves, indexes, and schemas. Require `overflow_skipped=0`
   for complete inline recovery.
