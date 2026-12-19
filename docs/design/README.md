@@ -26,8 +26,9 @@ For a write whose connection drops before the reply, follow four steps.
 3. Identify the retry using the [request ledger](exactly-once-writes.md).
 4. If the operation touched several groups, follow the [coordinator's
    decision and recovery](distributed-transactions.md).
-   A transaction above 256 rows per table per group needs [paged
-   targets](paged-transaction-targets.md), which are proposed but not built.
+   A transaction above 256 rows per table per group is refused with
+   `54000`. [Paged targets](paged-transaction-targets.md) is the design
+   that lifts the limit.
 
 For a read, first ask which replica can answer and how fresh its result
 must be. [Read authority and clocks](reads-and-time.md) covers that
@@ -48,6 +49,23 @@ The [security model](security.md) describes how peers authenticate and
 which actions can be delegated. Use [operator runbooks](../operations/README.md)
 for commands and [qualification](../qualification/README.md) for what
 the tests establish.
+
+## What each page gives you
+
+Each page below opens with the invariant it protects and names the tests
+that pin it by file and function. Use the invariant to decide whether an
+observation is a bug, and the tests to see the claim exercised.
+
+| Page | Invariant, in one line |
+| --- | --- |
+| [Replication](replication.md) | A write is acknowledged only after a majority has it on durable storage. |
+| [Routing](routing.md) | A replica admits a command only if its fence matches the replica's current one. |
+| [Exactly-once writes](exactly-once-writes.md) | One request identity has at most one outcome, and a retry never applies it twice. |
+| [Distributed transactions](distributed-transactions.md) | The groups a coordinated write touches all publish its rows or none do. |
+| [Reads and time](reads-and-time.md) | A strong read returns every write acknowledged before it began, for each group it touches. |
+| [Topology changes](topology-changes.md) | Each key range has exactly one serving group in any catalog generation. |
+| [Online promotion](online-promotion.md) | At most one side accepts writes at any moment. |
+| [Security](security.md) | An operation runs only for a proven identity whose policy grants its capability. |
 
 ## Core glossary
 

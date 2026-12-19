@@ -2,11 +2,31 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Hot-shard splits
 
+Use this page when one range takes most of the load and you want to know
+whether the cluster will split it, or why a split you expected has not
+finished. Nothing here is run by hand: the controller splits ranges on
+its own.
+
 Start by checking the distribution of writes. A split can spread writes
 to many keys across new ranges. If a single key accounts for the load,
 every update still goes to one owner. Check
 `vibedb_hot_shard_unsplittable_sources` and
-`vibedb_hot_shard_unsplittable_windows_total` before adding nodes.
+`vibedb_hot_shard_unsplittable_windows_total` before adding nodes:
+
+```sh
+curl -s http://127.0.0.1:9461/metrics | grep -E 'hot_shard_unsplittable|split_barriers'
+```
+
+```text
+vibedb_split_barriers_total{reason="source_leader_unknown"} 0
+vibedb_split_barriers_total{reason="source_transactions_active"} 0
+vibedb_hot_shard_unsplittable_sources 0
+vibedb_hot_shard_unsplittable_windows_total 0
+```
+
+A non-zero `unsplittable_sources` counts ranges whose latest window put the
+load in one hot bucket that cannot be divided. Adding nodes will not help
+those ranges.
 
 For a range with many active keys, check the pressure history, available
 replica slots and [cutover barriers](#observe-splits) in that order.
@@ -25,6 +45,8 @@ The controller schedules the work automatically.
    not in its 8-window cooldown.
 4. One split or replica move is admitted per pressure cut; a second hot shard
    keeps its evidence for a later cut.
+5. A split that fails puts the shard in a longer cooldown that doubles with
+   each failure: 8, 16, 32, 64, then 128 windows.
 
 ## Capacity configuration
 

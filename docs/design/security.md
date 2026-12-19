@@ -13,6 +13,13 @@ to export a backup.
 | PostgreSQL endpoint | The listener authenticates clients. Check its TLS and login settings. |
 | Internal cluster service | Mutual TLS identifies the peer. The receiving service enforces its capabilities. |
 
+**Invariant.** A cluster service runs an operation only when the peer's
+certificate proves a listed node identity and the policy grants the
+capability that operation requires: to the peer itself for its own work,
+or to the user it forwards for, in which case the peer must also hold
+`delegate`. Neither a network position nor a valid certificate without a
+grant is enough.
+
 For deployment precautions and private reporting see [Security](../../SECURITY.md).
 
 ## Trust model and transport (`servicetls`)
@@ -56,6 +63,50 @@ service identity.
 | `backup` | Export or stage a restore while the target remains closed |
 | `restore_activate` | Activate a prepared cluster once |
 
+### Read a policy
+
+`vibedb cluster policy show` prints the generation and one line per
+principal. This is the policy `vibedb cluster dev` wrote for a three-node
+cluster, with the node IDs shortened:
+
+```console
+$ vibedb cluster policy show --policy <root>/authorization-policy.vibejson
+generation=1 principals=7
+03c0… data_read,data_write,delegate,execution_pin,request_ledger,schema,topology,transaction_recovery
+1775… data_read,data_write
+52b5… data_read,data_write
+6278… data_read,data_write
+72ca… backup,data_read,data_write,delegate,execution_pin,membership,request_ledger,schema,topology,transaction_recovery
+9e1f… data_read,data_write
+bc83… data_read,data_write,delegate,execution_pin,request_ledger,schema,topology,transaction_recovery
+```
+
+The three storage identities and the client hold only data access. Two
+gateways can delegate and recover requests. One gateway, the controller,
+also holds `membership` and `backup`. No principal holds
+`restore_activate`.
+
+The file is a strict format. Keys, their order and the order of the
+capability names are fixed, and a file that departs from them is refused
+whole with `serviceauthz: invalid policy`. Capabilities must appear in
+this order: `data_read`, `data_write`, `schema`, `delegate`, `membership`,
+`topology`, `transaction_recovery`, `request_ledger`, `execution_pin`,
+`backup`, `restore_activate`.
+
+**Known defect:** `policy grant` and `policy revoke --capabilities` write
+the names in alphabetical order, so they fail whenever that differs from
+the order above:
+
+```console
+$ vibedb cluster policy grant --policy <path> --node-id <gateway id> --capabilities backup
+cluster policy grant: updated policy rejected by serviceauthz: serviceauthz: invalid policy
+```
+
+The command exits with status 1 and leaves the file unchanged. Adding
+`schema` to a principal that holds `data_read,data_write` succeeds
+(`generation=2 node_id=<id>`), because those three names sort the same
+way in both orders. `revoke --all` also succeeds.
+
 ### Example permissions
 
 A backup worker with `backup` can stage a restore while the target is
@@ -83,6 +134,15 @@ During renewal keep the identity and leaf key fixed. Run `rotate-cert
 --reuse-key` and send `SIGHUP` to publish the chain and roots together
 without closing streams. Peers pin the key digest for each incarnation.
 Replacing the key requires a new physical peer record.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A principal holding only `backup` is denied every serving, delegation, membership and topology capability. | `TestBackupCapabilityCannotAcquireServingOrTopologyAuthority` in [policy_test.go](../../internal/serviceauthz/policy_test.go) |
+| `restore_activate` is independent of the other capabilities. | `TestRestoreActivationCapabilityIsIndependent` |
+| The loader accepts a policy written in the fixed order, including `backup` and `restore_activate` on their own. | `TestLoadVibeJSONBoundsAndCanonicalPolicy` in [load_test.go](../../internal/serviceauthz/load_test.go) |
+| `policy show`, `grant` and `revoke` on the cases the test covers. It does not cover the ordering defect above. | `TestClusterPolicyShowGrantRevoke` in [cluster_pki_policy_test.go](../../cmd/vibedb/cluster_pki_policy_test.go) |
 
 ## Limitations
 

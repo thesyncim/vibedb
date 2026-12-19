@@ -13,16 +13,37 @@ client could confirm.
 | Write sent, no reply | [Resolve the outcome](#resolve-an-uncertain-write) before issuing another write |
 | Topology command returned, process still draining | [Read the blockers](scaling.md#read-blockers) before stopping anything |
 
+For a first pass over a running cluster, point the doctor at each node's
+metrics listener. It checks endpoint health, quorum, leader balance,
+version skew, query errors, memory, backups and certificate expiry:
+
+```sh
+vibedb cluster doctor --endpoints http://127.0.0.1:9461,http://127.0.0.1:9462,http://127.0.0.1:9463
+```
+
+```text
+VibeDB Cluster Doctor — WARN (targets=3 ok=14 warn=6 crit=0)
+------------------------------------------------------------------------------
+[OK  ] endpoint_health    http://127.0.0.1:9461        healthz and readyz OK
+[OK  ] raft_quorum        http://127.0.0.1:9461        Raft quorum and apply progress healthy
+[WARN] tls_cert_expiry    http://127.0.0.1:9461        TLS certificate expires in 30.0 days (< 30d)
+       detail: metric:gateway/leaf not_after=2027-01-18T03:18:41Z
+       fix:    schedule certificate rotation with 'vibedb cluster rotate-cert --reuse-key' and SIGHUP reload
+```
+
+This excerpt is from a new [local cluster](local-cluster.md), whose
+certificates last 30 days. Each `WARN` or `CRIT` line carries a `detail`
+and a `fix`. The exit status is 0 when every check is `OK`, 1 when the
+worst is `WARN` and 2 when any is `CRIT`. A usage error also exits with 2,
+so read the first line before you script on the status.
+
 ## Common failures
 
 | Symptom / message | Cause | Action |
 | --- | --- | --- |
-| `invalid local development cluster` | Relative/unclean root, nonempty first start, or mismatched `--replicas`/`--physical-nodes`/build | Use a clean absolute path; match original flags or start a fresh root |
-| `cluster root is too long for the PostgreSQL DDL Unix socket` | `<root>/node-1/pg-ddl.sock` does not fit the Unix socket path field (104 bytes on macOS, 108 on Linux, including the terminator) | Use a shorter root |
-| `PostgreSQL endpoints must be distinct literal loopback addresses` | Non-loopback, `localhost`, `0.0.0.0`, or duplicate | Use distinct `127.0.0.1:<port>` addresses |
-| `development cluster readiness timeout` / `physical node <n> exited` | Child failed to start or crashed | Rerun with `--diagnostics-on-exit` for last 64 KiB of each node's stderr |
+| A message starting `cluster dev:`, such as `invalid local development cluster` or `development cluster readiness timeout` | The development supervisor refused its root or options, or a child did not start | See [if the start fails](local-cluster.md#if-the-start-fails), which lists each message and its fix |
 | `psql` cannot connect | Node not ready, wrong port/user, or TLS mismatch | Check readiness line; loopback dev uses `user=local db=vibedb sslmode=disable` |
-| `cluster control authorization denied` | Principal lacks `topology` (or `membership` for mutations) | Update `authorization-policy.vibejson` via `vibedb cluster policy grant` |
+| `cluster control authorization denied` | Principal lacks `topology` (or `membership` for mutations) | Update `authorization-policy.vibejson` via `vibedb cluster policy grant`. If the grant is refused with `invalid policy`, see the [known defect](../design/security.md#read-a-policy) |
 | `cluster control is unavailable` | Frontend has no scaling backend or lost catalog quorum | Target active controller frontend; check catalog quorum |
 | Scaling response has blockers | In-flight moves, sessions, or readiness pending | Check [blocker table](scaling.md#read-blockers) |
 | `join` completes with `advisory=unplaced_failure_domain` (target got few or no replicas) | The new node's `--failure-domain` label is shared with nodes that already serve those groups | Expected; give the node a distinct label if it should take those replicas ([failure domains](scaling.md#failure-domains)) |
@@ -33,6 +54,7 @@ client could confirm.
 | `durable SQL request expired before execution; nothing was applied, retry` (`40001`) | The planning lease expired before sealing. Recovery confirmed no execution. | Retry the SQL statement. For native `exec_batch`, use the next issuer sequence. Replaying the expired identity returns the same error. |
 | `vibedb_txn_recovery_stuck` non-zero | A request recovery cannot advance (often a sealed target a schema change or a dropped table made unresolvable); it holds its intents and reservation | Read the logged key digest, phase and wave; see [transaction recovery](observability.md#transaction-recovery) |
 | `durable request has no terminal proof` | A coordinated request stopped; the joined sentinel names why | Read the `reason` in `vibedb_durable_request_stalls_total` ([reasons](observability.md#durable-request-stall-reasons)); re-drive the same identity |
+| `distributed transaction commit outcome unknown` followed by `gateway: replicated shard refused the request: vibedb: resource watermark exceeded: disk free-space floor breached` (`40003`) | A node's data volume is at its hard reserve: under 256 MiB free or 92% used by default. Row writes are refused and reads continue. In the run that produced this message the insert had not been applied, and `CREATE TABLE` still succeeded | Free space on the volume, then check the row before sending the write again. The [disk guard](../reference/limits.md#before-starting-the-process) lists the flags |
 | Admission / watermark errors | Frame, result, or `ResourceGuard` memory/disk cap hit | Check `/metrics`, [limits](../reference/limits.md), and release open handles |
 | Slow replica moves | Migration budget or foreground pressure throttle | Check [the status command](migration.md#observability-and-timeouts) (`budget` object) |
 | `source is at its snapshot admission bound` | Concurrent transfers exhausted source capacity | Check other moves from this source. Retry bootstrap to resume at the durable offset. |

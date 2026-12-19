@@ -61,9 +61,28 @@ mkdir -m 0700 "$state_dir" || exit 1
 ./bin/vibedb-operator validate -manifest "$work/topology.yaml"
 ```
 
-Check the exit status of each command. A successful validation checks
-the rendered manifest. Only the live test exercises DNS and storage.
-Delete the private work directory when finished.
+`bootstrap` writes the Secrets and ConfigMaps to standard output and
+reports the identities it minted on standard error:
+
+```text
+shard-node-ids=<nine 32-hex IDs, comma-separated>
+gateway-node=<32 hex>
+client-node=<32 hex>
+```
+
+Running it again with the same `-state-dir` prints the same identities:
+the state directory, not the command, owns them. `render` writes the
+topology: one Namespace, five StatefulSets, six Services and four
+PodDisruptionBudgets. `validate` prints nothing and exits with status 0
+when the manifest is one it could have rendered. Anything else gives
+
+```text
+vibedb-operator: kubeoperator: invalid rendered manifest
+```
+
+and exit status 2. A successful validation checks the rendered manifest
+only. The live test is what exercises DNS and storage. The work directory
+holds private keys, so delete it when finished.
 
 ## Security and limitations
 

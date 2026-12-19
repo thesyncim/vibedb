@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Design](README.md) / [Backups and promotion](local-promotion.md)
 
 **Promotion permanently prevents local opens.** Stop the application and
-verify the [schema restrictions](mirror-snapshots.md#save-sync-and-restore-offline).
+verify the [schema restrictions](local-promotion.md#check-before-you-move).
 Install both [cluster binaries](../operations/local-cluster.md) from the
 same revision as the writer. For a database that must serve writes during
 setup, use [online promotion](online-promotion.md).
@@ -32,11 +32,13 @@ CREATE TABLE items (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
 CREATE INDEX by_kind ON items (kind);
 ```
 
-Keep CHECK constraints, DEFAULT and generated columns and foreign keys in
-the declaration exactly as the source defines them. Promotion compares
-each rule with the locked source catalog and refuses a declaration that
-adds or omits one, before it prepares any member. Copied rows are not
-checked again; the source already enforced every rule.
+Keep CHECK constraints, DEFAULT and generated columns, identity, `JSON`
+and timestamp column types and foreign keys in the declaration exactly as
+the source defines them. Promotion compares each rule with the locked
+source catalog and refuses a declaration that adds or omits one, before it
+prepares any member. Copied rows are not checked again against those
+rules, because the source already enforced them. Each copy is verified as
+a file and by row count.
 
 Choose a fresh root on a single host. Keep it at the same absolute path.
 Repeat `--table-schema` for additional tables.
@@ -47,6 +49,44 @@ vibedb cluster promote --db app.vdb --root /data/rf3 \
 vibedb cluster promote --root /data/rf3 --status
 vibedb cluster dev --root /data/rf3 --pg-listen 127.0.0.1:7432
 ```
+
+The first two commands print one line: the 64-digit job ID, its phase,
+the replicas prepared out of three per table, and the source and root
+paths. For a database with two tables:
+
+```text
+11871db4…b353a152 active 6/6 replicas /data/app.vdb -> /data/rf3
+```
+
+After that line the source no longer opens locally. An attempt fails
+with `vibedb: read SQL catalog /data/app.vdb: vibedb: SQL catalog
+integrity check failed: invalid envelope header`. The message reads like
+damage, but it is the promoted source refusing to open.
+
+A failure prints `cluster promote` and the reason on standard error and
+exits with status 1. A wrong combination of flags, such as a missing
+`--root`, exits with status 2 and prints nothing.
+
+| Message | Cause |
+| --- | --- |
+| `cluster promote provide one declaration per local table` | The number of `--table-schema` files differs from the number of tables in the source. |
+| `cluster promote table "bookings": declared FOREIGN KEY constraints differ from the source` | The declaration drops or changes a foreign key. The same form names `CHECK constraints`. |
+| `cluster promote promotion requires an empty root` | `--root` exists and is not empty. |
+| `cluster promote resume using --root alone` | The root already holds a job. Rerun with only `--root`. |
+
+All four messages are from runs against a two-table database. The
+refused declaration left a job record in the root, so start the next
+attempt in a new root.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A promotion killed at each phase is finished by rerunning it. Needs the shard binary. | `TestPromotion` in [promotion_test.go](../../cmd/vibedb/promotion_test.go) |
+| A table with a foreign key, a default and a check constraint is promoted with those rules. Needs the shard binary and `psql`. | `TestPromotionConstraints` in [promotion_constraints_test.go](../../cmd/vibedb/promotion_constraints_test.go) |
+| A declaration that differs from the source is refused. | `TestPromotionDeclarationParity` in [promotion_parity_test.go](../../sql/driver/promotion_parity_test.go) |
+| A node starts only on a root whose job record is intact, `active` and has no pending cut. | `TestPromotionGate` in [image_test.go](../../internal/dbimage/image_test.go) |
+| A promotion that carries procedures survives a crash and a retry. | `TestProcedurePromotionCrashAndRetry` in [procedure_promotion_test.go](../../gateway/procedure_promotion_test.go) |
 
 Each table starts as one range with three voters. Preparation copies the
 verified pages and indexes before Raft computes its initial snapshot. Each
@@ -70,11 +110,16 @@ remains available throughout cutover.
 | Before cutover | The local writer lock protects preparation. If the process exits, you can reopen the source. If a table changed, choose a fresh destination. |
 | Abandoning preparation | Run `vibedb cluster promote --root /data/rf3 --cancel` before fencing. The cancelled root stays on disk and cannot activate. |
 | After fencing | Resume the same root. Neither side can serve until activation. **Never remove the fence or restore an old catalog over the source.** |
-| Active | Start or verify the cluster. Repeating promotion leaves the active cluster alone. |
+| Active | Start or verify the cluster. Repeating promotion with `--root` alone leaves the active cluster alone and exits with status 0. |
 
 The irreversible step occurs after all three copies of every table verify.
 An atomic catalog replacement prevents local opens, including by older
 JSON catalog readers.
+
+The invariant behind this table: the source catalog is replaced with the
+fence only after the job is durably recorded as prepared and every copy
+has verified, and a node refuses to start on a root whose job is not
+active.
 
 For automatic recovery, start a second supervisor on the same host with
 access to the source, root and shard binary. It waits for the durable job
@@ -85,6 +130,8 @@ the job is already active. A cancelled job stays cancelled.
 vibedb cluster promote --root /data/rf3 --standby
 ```
 
-The `--db` job prepares three local processes offline. It cannot enroll an existing
+The `--db` job prepares the files of three local replicas per table
+offline and starts no long-lived process; `vibedb cluster dev` starts
+them. It cannot enroll an existing
 remote cluster or recover from loss of the host disk. Keep the original
 files and backup until the new cluster is verified.

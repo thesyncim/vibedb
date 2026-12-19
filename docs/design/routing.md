@@ -7,6 +7,10 @@ request is in flight, a split gives that key to B. How does A know to turn
 down the update? The gateway includes the versions it used to plan the
 request. The replica checks those versions before admitting work to Raft.
 
+**Invariant.** A replica admits a command to Raft only if the fence the
+command carries matches the replica's current serving fence. A gateway
+that planned against an older catalog is refused and no entry is written.
+
 A refusal **before admission** lets the gateway refresh its routes. If the
 write might already have run, follow the [retry protocol](exactly-once-writes.md).
 Keep the original request ID.
@@ -96,6 +100,16 @@ building it. Four steps prevent a query from mixing versions.
 2. The catalog authorizes a switch that binds every group's receipt.
 3. Each replica requires that exact certificate to activate the new schema.
 4. Route gates let work on the old version finish before cleanup.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A changed fence on a point read is a definite refusal, not an unknown outcome. | `TestReplicatedPointReadTreatsChangedStaleFenceAsDefinite` in [replicated_native_test.go](../../gateway/replicated_native_test.go) |
+| The same holds for a write through the executor. | `TestReplicatedExecutorTreatsChangedStaleFenceAsDefinite` |
+| A route seed refuses an unattested, foreign, stale or divergent catalog cut. | `TestReplicatedCatalogRouteSeedRejectsUnattestedForeignStaleAndDivergentCuts` in [replicated_catalog_authority_test.go](../../gateway/replicated_catalog_authority_test.go) |
+| The seed survives a certified replacement of a catalog replica. | `TestReplicatedCatalogRouteSeedPersistsCertifiedReplicaReplacement` |
+| A controller lease is acquired, renewed, taken over and fenced against its previous holder. | `TestElectorAcquireRenewFailoverAndFencing` in [lease_test.go](../../internal/controllerlease/lease_test.go) |
 
 ## Limitations
 

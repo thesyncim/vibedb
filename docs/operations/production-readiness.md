@@ -2,6 +2,10 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Deployment readiness
 
+Use this page as the checklist before a cluster carries data you cannot
+lose. Each row of the table names the test evidence that exists and the
+rehearsal that is still yours to run.
+
 Write down the maximum data loss, longest acceptable outage and failures
 your service must survive. Then rehearse each failure while clients are
 writing. VibeDB has no production support window.
@@ -22,7 +26,7 @@ probe alone cannot prove the application recovered.
 | Recover a cluster | `restore-rf3-external.yml` | [Restore to clean storage](backup-restore.md) and verify application invariants |
 | Replay an archive | `internal/pitr` and CLI tests | Verify the [group index and gaps](backup-restore.md#raft-log-archiving-and-wal-export) |
 | Read from followers | `stale-read-rf3.yml` | Check [freshness](../design/reads-and-time.md) during a leader change |
-| Change schema or binaries | Gateway and operator tests | Rehearse [DDL](schema-rollouts.md) and [upgrades](upgrades.md) separately |
+| Change schema or binaries | Gateway and operator tests | Rehearse [DDL](../api/pgwire.md#cluster-schema-changes) and [upgrades](upgrades.md) separately |
 | Deploy on Kubernetes | `ci.yml` Kind job | Check [placement and persistent storage](kubernetes.md) |
 
 See [CI scope](../qualification/README.md) and the [distributed test ledger](../distributed-feature-state.md)
@@ -46,7 +50,10 @@ for remote SQL and test the actual application roles.
 
 Controller failover is opt-in. Set `-controller-lease-dir` to a directory
 shared by every frontend to enable the active-standby lease. The default
-is empty. The development launcher leaves it unset.
+is empty. The development launcher leaves it unset. The lease lasts
+`-controller-lease-ttl`, 10 seconds by default, so allow at least that
+long for a standby to take over. `vibedb_controller_lease_leader` is `1`
+on the frontend that holds it.
 
 The standby compares its wall clock with the recorded expiry before
 taking over. Compare-and-swap protects ownership changes. Rehearse clock

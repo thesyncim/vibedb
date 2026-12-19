@@ -7,6 +7,12 @@ to group B. If the gateway dies after A accepts the row, can B accept
 the same number for a different order? The answer depends on the
 record in each group and the decision that connects them.
 
+**Invariant.** For a write coordinated across groups, the groups all
+publish its rows or none do. A prepared row becomes visible only through
+a release that follows a durable commit decision, and a key reserved by
+one transaction's intent cannot be taken by another while that intent is
+held.
+
 ## Scope and roles
 
 Three-replica (RF3) deployments use two protocols. Identify the one
@@ -79,7 +85,8 @@ sequenceDiagram
 
 Each proposal uses the transaction ID as its client identity and an
 operation-specific sequence. A single-group program can use
-`ApplySingleTarget` or the direct path.
+`ApplySingleTarget` or the direct path. In the code each command name
+carries the prefix `Replicated`, as in `ReplicatedStagePrepareTarget`.
 
 ## Invariants, intents, and recovery
 
@@ -148,7 +155,10 @@ and reopen.
 - Inside an explicit PostgreSQL transaction, an unsupported statement
   fails inside the block. The gateway never commits it separately.
   Each table in each shard group supports up to 256 distinct row
-  mutations per block (`replicatedstate.MaxDistinctMutations`).
+  mutations per block (`replicatedstate.MaxDistinctMutations`). The
+  statement that would exceed it returns `54000`.
+  [Paged transaction targets](paged-transaction-targets.md) is the design
+  that removes the limit. The gateway still enforces it.
 - Normal aborts fence and release targets in order. Recovery after a
   confirmed abort can release up to four independent targets at once.
 - A split can invalidate a pending target. The runner refreshes the
@@ -157,6 +167,16 @@ and reopen.
   target can be skipped only after a confirmed abort and proof that
   no prepare reached it. See [recovery limits](exactly-once-writes.md#limitations).
 - The request-ledger recovery driver does not own interactive transactions.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A two-target transaction across two real RF3 groups completes while a leader is isolated. | `TestTwoRealRF3GroupsExecuteFusedTwoTargetTransactionAcrossLeaderIsolation` in [owner_rf3_multigroup_transaction_test.go](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
+| Both groups commit one transaction at one timestamp. | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` in [owner_rf3_commit_timestamp_test.go](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) |
+| A prepare that meets another transaction's intent votes no. | `TestTransactionFusedPrepareMeetingForeignIntentVotesNo` in [transaction_intent_conflict_test.go](../../internal/replicatedstate/transaction_intent_conflict_test.go) |
+| The read-only checks hold intents and change no row. | `TestTransactionCheckKindsHoldIntentsAndChangeNoRow` |
+| A staged coordinator keeps its recovery pulse count across compaction and reopen. | [journal_compact_test.go](../../internal/distributedtxn/journal_compact_test.go) |
 
 ## Source map
 

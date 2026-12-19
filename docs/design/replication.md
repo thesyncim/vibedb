@@ -8,6 +8,11 @@ for orders. They can still commit catalog changes if they have a catalog
 majority. Each data shard, catalog group and ledger group counts votes
 independently, even when they share the same disks.
 
+**Invariant.** A write is acknowledged only after a majority of its
+group's voters have it on durable storage, and a replica never votes,
+acknowledges an append or counts its own copy before its local write is
+durable. Everything below either enforces that or makes it cheaper.
+
 See [loss of a voter](../operations/node-failure.md) for recovery steps.
 
 ## Consensus configuration
@@ -17,11 +22,18 @@ so the simulator can reproduce an election without waiting for wall time.
 
 | Setting | Serving behavior |
 | --- | --- |
-| Heartbeat / election | 1 / 10 ticks. `serve-node` and `serve-rf3` tick every 50 ms. |
+| Heartbeat / election | 1 / 10 ticks. `serve-node` and `serve-rf3` tick every 50 ms, so a leader heartbeats every 50 ms and a follower waits at least 500 ms of silence before it campaigns. |
 | Elections | Use `PreVote` and `CheckQuorum`. Step down on removal. |
 | Proposals | Forwarding disabled. Send proposals to the leader. |
 | Reads | `ReadOnlySafe` with `ReadIndex` by default. See optional [read authority](reads-and-time.md#read-authority). |
-| Admission | 1 MiB per message, 64 messages or 8 MiB in flight, 64 MiB uncommitted. |
+| Admission | 1 MiB per message, 64 messages or 8 MiB in flight to each follower, 64 MiB uncommitted, 4 MiB of committed entries per `Ready`. |
+
+Those limits bound what one group's Raft buffers can hold as leader: the
+64 MiB uncommitted tail, one 4 MiB committed batch and a full 8 MiB window
+to each of two followers, 84 MiB in all (`GroupWorstCaseBytes`). The node
+memory plan does not reserve that figure. It charges 512 KiB when a group
+opens (`GroupBaseBytes`) and then the proposal batches a group actually
+holds, against the [Raft share](../reference/limits.md#where-memory-goes).
 
 ## Execution lanes and runtime
 
@@ -212,6 +224,18 @@ After checking a grant against the exact request, clock and policy,
 the round needs only the voter ID to count distinct votes. The process
 retains at most 32 idle authority message slots. Every in-flight frame
 still counts against its queue limits.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| Three or two reachable voters commit, and one or none fail closed, for every cut of a three-voter group. | `TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit` in [owner_rf3_multigroup_transaction_test.go](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
+| Three real hosts go quiet, stop heartbeats and wake at once on new work. | `TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately` in [quiescence_test.go](../../internal/multiraft/quiescence_test.go) |
+| A quiet group still fails over and recovers from a partition. | `TestThreeRealHostsFailoverAndPartitionRecoveryFromQuiescentState` |
+| A follower woken by a pre-vote elects only after its lease. | `TestThreeRealHostsQuiescentFollowerWokenByPreVoteElectsAfterItsLease` |
+| Conditions that make sleeping unsafe keep a group awake. | `TestHostIdleQuiescenceBlockedByUnsafeConditions` |
+| A quiescence marker that does not match is rejected. | `TestQuiescenceMarkerFrameRejectsMismatches` in [quiescence_frame_test.go](../../internal/rafttransport/quiescence_frame_test.go) |
+| A killed writer loses no synced record, and every earlier writer is rejected. | `TestWALProcessCrash` in [process_crash_test.go](../../internal/raftstore/process_crash_test.go) |
 
 ## Limitations
 

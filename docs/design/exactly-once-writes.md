@@ -9,6 +9,14 @@ succeeded if other clients can also increment the counter.
 **Identify the attempt before sending it.** A retry needs evidence
 about that specific write.
 
+**Invariant.** One request identity has at most one outcome, and sending
+the same identity and bytes again never applies the write a second time,
+whichever gateway receives it and however many leaders changed in
+between. While the record is retained the retry resolves to the recorded
+commit or abort. After it is acknowledged and collected, the issuer's
+high-water mark rejects the retired sequence. The same identity with
+different bytes is refused.
+
 | Interface | What to keep | How to resolve a lost reply |
 | --- | --- | --- |
 | Replicated `exec_batch` | Request identity and canonical bytes | Resend both unchanged. |
@@ -417,6 +425,17 @@ coordinator decision and the ledger's prepare order. It may skip B only
 when B could never have received a prepare. Otherwise it retains the
 request until it can confirm cleanup. A committed decision cannot be
 converted to an abort. A new request ID cannot release the old state.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](../../gateway/replicated_request_service_test.go) |
+| The ledger admits exactly the number of requests its byte arithmetic predicts (11,317 bytes each, 5,188 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |
+| Recovery replays a request abandoned before its execution pin. | `TestDurableRequestRecoveryReplaysRequestAbandonedBeforePin` in [replicated_request_recovery_wire_test.go](../../gateway/replicated_request_recovery_wire_test.go) |
+| Recovery never attempts a request a local call is driving. | `TestDurableRequestRecoveryNeverAttemptsALocallyDrivenRequest` in [replicated_request_recovery_live_test.go](../../gateway/replicated_request_recovery_live_test.go) |
+| Recovery aborts a stall that can never clear before commit, and never turns a committed coordinator into an abort. | `TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls` and `TestDurableRequestRecoveryAbortStuckPreservesCommittedCoordinator` in [replicated_request_recovery_abort_test.go](../../gateway/replicated_request_recovery_abort_test.go) |
+| A direct write's result is found through a split receipt. | `TestSplitReceiptPath` in [split_receipt_path_test.go](../../gateway/split_receipt_path_test.go) |
 
 ## Source map
 
