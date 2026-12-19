@@ -101,6 +101,9 @@ const (
 	sqlstateInvalidSavepointSpecification = "3B001"
 	sqlstateActiveSQLTransaction          = "25001"
 	sqlstateReadOnlyTransaction           = "25006"
+	sqlstateInvalidName                   = "42602"
+	sqlstateCantChangeRuntimeParam        = "55P02"
+	sqlstateNullValueNotAllowed           = "22004"
 )
 
 // A pgError is one ErrorResponse: a SQLSTATE, a message, and the optional

@@ -230,10 +230,26 @@ Inspect session options with `SHOW`, change them with `SET`, and use
 The `pg_dump` preamble settings `check_function_bodies`, `xmloption`,
 `row_security`, `default_tablespace`, `default_table_access_method` and
 `transaction_timeout` are accepted and change nothing. The
-[parameter table](../../pgwire/command.go) holds each setting's validation rule. `SET`
-or `RESET` of an unrecognized setting returns `0A000`, because the
-server refuses a parameter it would only ignore. `SHOW` of one returns
-`42704`.
+[parameter table](../../pgwire/command.go) holds each setting's validation rule. A
+PostgreSQL parameter this server does not provide returns `0A000` on
+`SET`, because the server refuses a parameter it would only ignore. A
+parameter PostgreSQL itself cannot change in a session, such as
+`shared_buffers` or `server_version`, returns `55P02`. An unknown name
+returns `42704`. `SHOW server_version` and `server_version_num` agree
+with `version()`.
+
+Custom dotted parameters work as in PostgreSQL, for example
+`SET app.tenant = 'acme'`. Read them back with `SHOW app.tenant` or
+`current_setting('app.tenant')`, and set them with
+`set_config('app.tenant', 'acme', is_local)`. `SET` reverts on
+`ROLLBACK`, and `SET LOCAL` reverts when the transaction ends.
+`current_setting` of an unset name returns `42704`, or `NULL` when its
+second argument is true. A malformed name, or one under a prefix the
+server reserves (`vibedb`, `hnsw`, `pg_trgm`, `ivfflat`, `sparsevec`),
+returns `42602`. The wire server evaluates `current_setting` and
+`set_config` when they make up a `SELECT` list with literal arguments.
+In other expressions, or with bound parameters, they do not read
+session parameters.
 
 ### Writes on the cluster endpoint
 

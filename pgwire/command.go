@@ -680,36 +680,67 @@ func (s *scanner) word() string {
 }
 
 // parameterName returns the next run-time parameter name for SET, RESET, and
-// SHOW. It is word, extended by exactly one qualifier for recognized namespaces
-// (vibedb, hnsw, pg_trgm, ivfflat, sparsevec) immediately followed by '.' and a
-// word. Any other dotted name stops at its first dot, so foo.bar and
-// vibedb.a.b fall into the callers' existing syntax errors rather than becoming
-// placeholder settings this server would store and ignore.
+// SHOW: one or more identifiers joined by '.', each a bare word or a
+// double-quoted identifier, as PostgreSQL's var_name grammar. A dotted name is
+// a custom placeholder unless the registry provides it (see settings.go). A
+// malformed name (a trailing or doubled dot, an unterminated quote) returns "".
 func (s *scanner) parameterName() string {
-	w := s.word()
-	if !isQualifiedParameterNamespace(w) || s.pos >= len(s.src) || s.src[s.pos] != '.' {
-		return w
+	s.skip()
+	if s.cancelErr != nil {
+		return ""
 	}
-	start, end := s.pos-len(w), s.pos+1
-	for end < len(s.src) && isWordByte(s.src[end]) {
-		if s.canceledAt(end) {
+	first, ok := s.parameterNamePart()
+	if !ok {
+		return ""
+	}
+	if s.pos >= len(s.src) || s.src[s.pos] != '.' {
+		return first
+	}
+	var name strings.Builder
+	name.WriteString(first)
+	for s.pos < len(s.src) && s.src[s.pos] == '.' {
+		s.pos++
+		part, ok := s.parameterNamePart()
+		if !ok {
 			return ""
 		}
-		end++
+		name.WriteByte('.')
+		name.WriteString(part)
 	}
-	if end == s.pos+1 {
-		return w
-	}
-	s.pos = end
-	return s.src[start:end]
+	return name.String()
 }
 
-func isQualifiedParameterNamespace(w string) bool {
-	return strings.EqualFold(w, "vibedb") ||
-		strings.EqualFold(w, "hnsw") ||
-		strings.EqualFold(w, "pg_trgm") ||
-		strings.EqualFold(w, "ivfflat") ||
-		strings.EqualFold(w, "sparsevec")
+// parameterNamePart reads one identifier of a parameter name at the current
+// position: a bare word, or a double-quoted identifier with "" escaping.
+func (s *scanner) parameterNamePart() (string, bool) {
+	if s.pos < len(s.src) && s.src[s.pos] == '"' {
+		var out strings.Builder
+		for i := s.pos + 1; i < len(s.src); i++ {
+			if s.canceledAt(i) {
+				return "", false
+			}
+			if s.src[i] != '"' {
+				out.WriteByte(s.src[i])
+				continue
+			}
+			if i+1 < len(s.src) && s.src[i+1] == '"' {
+				out.WriteByte('"')
+				i++
+				continue
+			}
+			s.pos = i + 1
+			return out.String(), out.Len() > 0
+		}
+		return "", false
+	}
+	start := s.pos
+	for s.pos < len(s.src) && isWordByte(s.src[s.pos]) {
+		if s.canceledAt(s.pos) {
+			return "", false
+		}
+		s.pos++
+	}
+	return s.src[start:s.pos], s.pos > start
 }
 
 // peekWord returns the next word without consuming it.
@@ -1070,6 +1101,9 @@ type parameter struct {
 	// client setting either the other way must be told no rather than allowed
 	// to misdecode every string it receives.
 	check func(string) error
+	// fixed marks a parameter PostgreSQL defines as internal: SHOW reports
+	// it and SET and RESET are refused with 55P02.
+	fixed bool
 	// why records the argument that makes ignoring this parameter safe. It is a
 	// field rather than a comment because the table is the place someone will
 	// look when adding an entry, and "why is it safe to ignore this one" is the
@@ -1077,8 +1111,10 @@ type parameter struct {
 	why string
 }
 
-// parameters is the complete set of run-time settings this server accepts.
-// Anything absent is refused with 0A000; see the file comment.
+// parameters is the complete set of run-time settings this server provides.
+// resolveSetting (settings.go) classifies every other name: a custom
+// placeholder, a PostgreSQL parameter this server does not provide, or an
+// unknown name.
 var parameters = map[string]*parameter{
 	"search_path": {initial: "public", check: requirePublicSearchPath, why: "public is the only namespace; qualification resolves to the same catalog"},
 	"application_name": {
@@ -1174,11 +1210,19 @@ var parameters = map[string]*parameter{
 		why:     "advisory workspace memory setting",
 	},
 	"server_encoding": {
-		initial: "UTF8", check: requireEncoding,
+		initial: "UTF8", fixed: true,
 		why: "this server always uses UTF-8 encoding",
 	},
+	"server_version": {
+		initial: serverVersion, fixed: true,
+		why: "the version version() and the startup ParameterStatus report",
+	},
+	"server_version_num": {
+		initial: serverVersionNum, fixed: true,
+		why: "server_version as an integer",
+	},
 	"integer_datetimes": {
-		initial: "on", check: requireOn,
+		initial: "on", fixed: true,
 		why: "standard PostgreSQL integer datetimes flag",
 	},
 	readPolicyParameter: {
@@ -1859,7 +1903,7 @@ type fixedResult struct {
 	// pg_cancel_backend, pg_terminate_backend) MUST use eval so Parse/Describe
 	// and malformed queries never trigger side effects and repeated Executions
 	// of a prepared statement re-run the function.
-	eval func() [][]*string
+	eval func() ([][]*string, error)
 	cols []column
 	rows [][]*string
 	// tag is the CommandComplete tag, which for a fixed result is always one of
@@ -1889,7 +1933,10 @@ type shimColumn struct {
 	name  string
 	value *string
 	eval  func() *string
-	typ   columnType
+	// evalErr is eval for a function that can fail at Execute time, such as
+	// current_setting of an undefined parameter.
+	evalErr func() (*string, error)
+	typ     columnType
 }
 
 // parseFixedSelect recognizes a SELECT with no FROM whose every item is a
@@ -1919,7 +1966,7 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 	}
 	var cols []column
 	var row []*string
-	var evals []func() *string
+	var evals []shimColumn
 	hasEval := false
 	for {
 		col, ok := fn.parseShimItem(&s)
@@ -1942,8 +1989,8 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		}
 		cols = append(cols, column{name: col.name, typ: col.typ})
 		row = append(row, col.value)
-		evals = append(evals, col.eval)
-		if col.eval != nil {
+		evals = append(evals, col)
+		if col.eval != nil || col.evalErr != nil {
 			hasEval = true
 		}
 		if !s.symbol(',') {
@@ -1958,15 +2005,22 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		colEvals := evals
 		return fixedResult{
 			cols: cols,
-			eval: func() [][]*string {
+			eval: func() ([][]*string, error) {
 				out := make([]*string, len(baseRow))
 				copy(out, baseRow)
-				for i, ev := range colEvals {
-					if ev != nil {
-						out[i] = ev()
+				for i, col := range colEvals {
+					switch {
+					case col.evalErr != nil:
+						v, err := col.evalErr()
+						if err != nil {
+							return nil, err
+						}
+						out[i] = v
+					case col.eval != nil:
+						out[i] = col.eval()
 					}
 				}
-				return [][]*string{out}
+				return [][]*string{out}, nil
 			},
 			tag: "SELECT 1",
 		}, true, nil
@@ -1976,6 +2030,88 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		rows: [][]*string{row},
 		tag:  "SELECT 1",
 	}, true, nil
+}
+
+// parseSettingFunction recognizes current_setting(name [, missing_ok]) and
+// set_config(name, value, is_local) with literal arguments. Both read and
+// write the session's run-time parameter registry when the statement
+// executes, never at Parse, so a prepared set_config takes effect on each
+// Execute. Any other argument shape falls through to the SQL front end.
+func (fn shimFunctions) parseSettingFunction(s *scanner, name string) (shimColumn, bool) {
+	if !s.symbol('(') {
+		return shimColumn{}, false
+	}
+	var args []*string
+	for {
+		arg, ok := parseShimLiteralArg(s)
+		if !ok {
+			return shimColumn{}, false
+		}
+		args = append(args, arg)
+		if !s.symbol(',') {
+			break
+		}
+	}
+	if !s.symbol(')') {
+		return shimColumn{}, false
+	}
+	session := fn.session
+	boolArg := func(v *string) (bool, error) {
+		if v == nil {
+			return false, nil
+		}
+		on, ok := parseBoolSetting(strings.TrimSpace(*v))
+		if !ok {
+			return false, newError(sqlstateInvalidTextRepresentation,
+				fmt.Sprintf("invalid input syntax for type boolean: %q", *v))
+		}
+		return on, nil
+	}
+	switch {
+	case name == "current_setting" && (len(args) == 1 || len(args) == 2):
+		return shimColumn{name: name, typ: typeText, evalErr: func() (*string, error) {
+			if args[0] == nil || len(args) == 2 && args[1] == nil {
+				return nil, nil
+			}
+			missingOK := false
+			if len(args) == 2 {
+				var err error
+				if missingOK, err = boolArg(args[1]); err != nil {
+					return nil, err
+				}
+			}
+			return session.currentSetting(*args[0], missingOK)
+		}}, true
+	case name == "set_config" && len(args) == 3:
+		return shimColumn{name: name, typ: typeText, evalErr: func() (*string, error) {
+			if args[0] == nil {
+				return nil, newError(sqlstateNullValueNotAllowed, "SET requires parameter name")
+			}
+			isLocal, err := boolArg(args[2])
+			if err != nil {
+				return nil, err
+			}
+			return session.setConfig(*args[0], args[1], isLocal)
+		}}, true
+	}
+	return shimColumn{}, false
+}
+
+// parseShimLiteralArg reads one literal function argument: a quoted string,
+// NULL, TRUE or FALSE. A nil result is SQL NULL.
+func parseShimLiteralArg(s *scanner) (*string, bool) {
+	if str, ok := s.quoted(); ok {
+		v := str
+		return &v, true
+	}
+	switch word := s.word(); {
+	case strings.EqualFold(word, "null"):
+		return nil, true
+	case strings.EqualFold(word, "true"), strings.EqualFold(word, "false"):
+		v := strings.ToLower(word)
+		return &v, true
+	}
+	return nil, false
 }
 
 // parseShimItem recognizes one select-list item.
@@ -2042,6 +2178,9 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	case strings.EqualFold(word, "current_catalog"):
 		v := fn.database
 		return shimColumn{name: "current_catalog", value: &v, typ: typeText}, true
+	}
+	if fn.session != nil && (strings.EqualFold(word, "current_setting") || strings.EqualFold(word, "set_config")) {
+		return fn.parseSettingFunction(s, strings.ToLower(word))
 	}
 	if strings.EqualFold(word, "vibedb_cancel_job") && fn.session != nil && s.symbol('(') {
 		lit, ok := s.number()

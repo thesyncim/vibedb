@@ -556,8 +556,8 @@ type directPipelineSpec struct {
 // SQL statement, a fixed protocol result, a session parameter command, or
 // transaction control. All variants have explicit ownership in release.
 type prepared struct {
-	// showTransaction names a SHOW of transaction_isolation,
-	// transaction_read_only or transaction_deferrable, answered at execution.
+	// showTransaction names a SHOW answered at execution: transaction_isolation,
+	// transaction_read_only, transaction_deferrable, or a custom placeholder.
 	showTransaction string
 	name            string
 	sql             string
@@ -2326,8 +2326,8 @@ func (s *session) prepare(
 			cmd = converted
 		}
 		if !cmd.all && cmd.transaction == nil {
-			if _, _, ok := lookupParameter(cmd.name); !ok {
-				return nil, unsupportedParameter(cmd.name)
+			if _, err := resolveSettable(cmd.name); err != nil {
+				return nil, err
 			}
 		}
 		p.set, p.tag = cmd, "SET"
@@ -2337,6 +2337,15 @@ func (s *session) prepare(
 		name, err := parseShowCancelable(text, s.cancelCheck)
 		if err != nil {
 			return nil, s.backendError(err, text)
+		}
+		if setting, err := resolveSetting(name); err == nil && setting.class == settingCustom {
+			// A placeholder's value, and whether it exists at all, is read
+			// when the statement executes: a SET earlier in the same batch
+			// or before Execute may define it.
+			p.showTransaction = setting.name
+			p.fixed = &fixedResult{cols: textCols(setting.name), tag: "SHOW"}
+			p.cols, p.tag = p.fixed.cols, p.fixed.tag
+			return p, nil
 		}
 		fixed, err := s.showResult(name)
 		if err != nil {
@@ -2783,13 +2792,21 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		sortRowsByFirstColumn(result.rows)
 		return result, nil
 	}
-	canonical, _, ok := lookupParameter(name)
-	if !ok {
-		// SHOW of a name this server does not have is an undefined object, not
-		// a missing feature: the client asked about something, and the answer
-		// is that it does not exist here.
-		return nil, newError(sqlstateUndefinedObject,
-			fmt.Sprintf("unrecognized configuration parameter %q", name))
+	setting, resolveErr := resolveSetting(name)
+	if resolveErr != nil {
+		// SHOW never creates a placeholder, so an invalid custom name is
+		// simply not there: PostgreSQL's find_option reports 42704.
+		return nil, unrecognizedParameter(name)
+	}
+	canonical := setting.name
+	switch setting.class {
+	case settingUnprovided:
+		return nil, unsupportedParameter(name)
+	case settingCustom:
+		// A placeholder exists once SET, RESET or set_config has named it.
+		if _, ok := s.params[canonical]; !ok {
+			return nil, unrecognizedParameter(name)
+		}
 	}
 	value := s.params[canonical]
 	return &fixedResult{
@@ -4350,17 +4367,32 @@ func (s *session) applySet(cmd setCommand) error {
 			}
 		}
 		for name, p := range parameters {
-			if name == readPolicyParameter || name == readStalenessParameter {
+			if name == readPolicyParameter || name == readStalenessParameter || p.fixed {
 				continue
 			}
 			s.saveTxParam(name, inTx, cmd.local)
 			s.setParameter(name, p, s.initialParam(name, p))
 		}
+		for name := range s.params {
+			if _, provided := parameters[name]; provided {
+				continue
+			}
+			s.saveTxParam(name, inTx, cmd.local)
+			s.setParameter(name, customParameter, "")
+		}
 		return nil
 	}
-	canonical, p, ok := lookupParameter(cmd.name)
-	if !ok {
-		return unsupportedParameter(cmd.name)
+	setting, err := resolveSettable(cmd.name)
+	if err != nil {
+		return err
+	}
+	canonical, p := setting.name, setting.p
+	if cmd.local && !inTx {
+		// PostgreSQL warns and changes nothing: a SET LOCAL outside a block
+		// would last only to the end of its own implicit transaction.
+		s.w.noticeResponse("WARNING", sqlstateNoActiveTransaction,
+			"SET LOCAL can only be used in transaction blocks")
+		return nil
 	}
 	value := cmd.value
 	if cmd.reset {
@@ -4527,25 +4559,25 @@ func (s *session) saveTxParam(name string, inTx, local bool) {
 }
 
 func (s *session) restoreTxParams(rollback bool) {
+	restore := s.txLocalParams
 	if rollback {
-		for name, prev := range s.txSavedParams {
-			if p, ok := parameters[name]; ok {
-				s.setParameter(name, p, prev)
-			}
+		restore = s.txSavedParams
+	}
+	for name, prev := range restore {
+		p, ok := parameters[name]
+		if !ok {
+			// A custom placeholder outlives the transaction that created
+			// it, as in PostgreSQL: rolled back, it reads as empty.
+			p = customParameter
 		}
-	} else {
-		for name, prev := range s.txLocalParams {
-			if p, ok := parameters[name]; ok {
-				s.setParameter(name, p, prev)
-			}
-		}
+		s.setParameter(name, p, prev)
 	}
 	clear(s.txSavedParams)
 	clear(s.txLocalParams)
 }
 
 func (s *session) setParameter(name string, p *parameter, value string) {
-	if s.params[name] == value {
+	if current, ok := s.params[name]; ok && current == value {
 		return
 	}
 	// SET text may borrow the current simple Query message. The session map
@@ -4561,13 +4593,20 @@ func (s *session) setParameter(name string, p *parameter, value string) {
 func (s *session) executeFixed(p *portal, limit int32) error {
 	fixed := p.stmt.fixed
 	if p.stmt.showTransaction != "" {
-		fixed, _ = s.showResult(p.stmt.showTransaction)
+		var err error
+		if fixed, err = s.showResult(p.stmt.showTransaction); err != nil {
+			return err
+		}
 	}
 	if fixed.eval != nil {
 		if p.discoveryRows == nil {
+			rows, err := fixed.eval()
+			if err != nil {
+				return err
+			}
 			p.discoveryRows = &fixedResult{
 				cols: fixed.cols,
-				rows: fixed.eval(),
+				rows: rows,
 				tag:  fixed.tag,
 			}
 		}
