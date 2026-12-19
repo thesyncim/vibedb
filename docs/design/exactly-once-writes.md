@@ -229,9 +229,24 @@ cancellable context report the lost pin immediately.
 
 The driver classifies each attempt as resolved, advanced, live, waiting
 or stuck. It tries to abort deterministic pre-commit stalls unless
-automatic abort is disabled. A temporary cleanup failure schedules
-another attempt. A stuck request is logged once and waits for a new
-head revision or catalog generation. Check [recovery metrics](../operations/observability.md#transaction-recovery)
+automatic abort is disabled. A stuck request is logged once and waits
+for a new head revision or catalog generation.
+
+After a confirmed abort, recovery releases reachable participants even
+if a split or partition hides another participant. The coordinator and
+execution pin stay in place until every required release is confirmed.
+A temporary route lookup failure or a missing ledger head during cleanup
+schedules a fresh scan. This retry needs no catalog change. A persistent
+route mismatch with no proof of non-admission can still block retirement.
+
+The driver reuses one page of observation metadata per active ledger range.
+It drops that storage on an empty scan and avoids starting an attempt timer
+when every planning lease on a page is still live. To measure this part of
+the driver without Raft or network traffic, run
+`go test ./gateway -run '^$' -bench '^BenchmarkDurableRequestRecoveryLivePage$' -benchmem`.
+Each iteration checks 64 live plans twice.
+
+Check [recovery metrics](../operations/observability.md#transaction-recovery)
 and the [reason table](#limitations).
 
 ## PostgreSQL autocommit writes
