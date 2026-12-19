@@ -402,6 +402,8 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		kind = RecordOwnership
 	} else if schema {
 		kind = RecordSchema
+	} else if IsManifestTransition(data) {
+		kind = RecordManifest
 	}
 	digest := m.entryHasher.sum(meta, data)
 	if kind != RecordNormal && meta.Index == m.state.Applied && m.state.LastKind == RecordTransitionRefused {
@@ -429,6 +431,12 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 			if openErr != nil || m.state.Binding != schemaTransitionBinding(transition) ||
 				m.state.ApplyContractDigest != transition.ToApplyContract || m.state.RelationPlacementDigest != transition.ToPlacementDigest {
 				return raftmodel.Publication{}, m.fail(ErrSchemaTransition)
+			}
+		} else if kind == RecordManifest {
+			transition, openErr := OpenManifestTransition(data)
+			if openErr != nil || m.state.Binding.SchemaGeneration != transition.ToSchemaGeneration() ||
+				m.state.ApplyContractDigest != transition.ToApplyContract || m.manifestDigest != transition.ToManifest {
+				return raftmodel.Publication{}, m.fail(ErrManifestTransition)
 			}
 		}
 		return clonePublication(m.publication), nil
@@ -480,6 +488,9 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		m.applyContract = transition.ToApplyContract
 		m.schemaTransitioned = true
 		return clonePublication(m.publication), nil
+	}
+	if kind == RecordManifest {
+		return m.applyManifestTransitionLocked(meta, digest, data)
 	}
 	if len(data) == 0 {
 		next := m.nextState(meta, RecordNormal, digest)
@@ -911,6 +922,9 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		next.RelationPlacementDigest = transition.ToPlacementDigest
 		next.DataChainDigest = schemaTransitionDataChain(m.state.DataChainDigest, transition)
 		return m.checkTransitionCapacity(next, nil, commandPlan{})
+	}
+	if IsManifestTransition(data) {
+		return m.admitManifestTransition(data)
 	}
 	if IsOwnershipTransition(data) {
 		transition, err := OpenOwnershipTransition(data)

@@ -24,9 +24,15 @@ const (
 	SplitCaptureFirst byte = 0x60
 	SplitCaptureLast  byte = 0x6f
 
+	// Manifest holds the in-place relation manifest a metadata-only schema
+	// step published. It sorts after every row the hidden state document
+	// counts.
+	ManifestFirst byte = 0x70
+	ManifestLast  byte = 0x7f
+
 	// ReservedFirst through ReservedLast are unavailable until the registry is
 	// deliberately extended. Unknown hidden keys remain reopen-fatal.
-	ReservedFirst byte = 0x70
+	ReservedFirst byte = 0x80
 	ReservedLast  byte = 0xff
 )
 
@@ -42,8 +48,10 @@ const (
 	pinWidth         = int(ExecutionPinLast) - int(ExecutionPinFirst) - 15
 	pinSplit         = int(SplitCaptureFirst) - int(ExecutionPinLast) - 1
 	splitWidth       = int(SplitCaptureLast) - int(SplitCaptureFirst) - 15
-	splitReserved    = int(ReservedFirst) - int(SplitCaptureLast) - 1
-	reservedWidth    = int(ReservedLast) - int(ReservedFirst) - 143
+	splitManifest    = int(ManifestFirst) - int(SplitCaptureLast) - 1
+	manifestWidth    = int(ManifestLast) - int(ManifestFirst) - 15
+	manifestReserved = int(ReservedFirst) - int(ManifestLast) - 1
+	reservedWidth    = int(ReservedLast) - int(ReservedFirst) - 127
 )
 
 // Paired positive/negative array bounds require every geometry expression to
@@ -72,8 +80,12 @@ var (
 	_ [-pinSplit]struct{}
 	_ [splitWidth]struct{}
 	_ [-splitWidth]struct{}
-	_ [splitReserved]struct{}
-	_ [-splitReserved]struct{}
+	_ [splitManifest]struct{}
+	_ [-splitManifest]struct{}
+	_ [manifestWidth]struct{}
+	_ [-manifestWidth]struct{}
+	_ [manifestReserved]struct{}
+	_ [-manifestReserved]struct{}
 	_ [reservedWidth]struct{}
 	_ [-reservedWidth]struct{}
 )
@@ -88,6 +100,7 @@ const (
 	OwnerRequestLedger
 	OwnerExecutionPin
 	OwnerSplitCapture
+	OwnerManifest
 	OwnerReserved
 )
 
@@ -112,6 +125,8 @@ func ForOwner(owner Owner) (Block, bool) {
 		return Block{ExecutionPinFirst, ExecutionPinLast}, true
 	case OwnerSplitCapture:
 		return Block{SplitCaptureFirst, SplitCaptureLast}, true
+	case OwnerManifest:
+		return Block{ManifestFirst, ManifestLast}, true
 	case OwnerReserved:
 		return Block{ReservedFirst, ReservedLast}, true
 	default:

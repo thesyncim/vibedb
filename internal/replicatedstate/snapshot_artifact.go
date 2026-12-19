@@ -1914,6 +1914,17 @@ func consumeSnapshotArtifactRows(
 				if len(value) != executionPinActiveValueBytes {
 					return false, fmt.Errorf("%w: execution-pin active index", ErrSnapshotArtifact)
 				}
+			case bytes.Equal(key, manifestOverlayKey[:]):
+				// The opened candidate authenticates the overlay against its
+				// state and derives the published manifest from it.
+				if _, err := openManifestOverlay(value); err != nil {
+					return false, errors.Join(err,
+						fmt.Errorf("%w: manifest overlay", ErrSnapshotArtifact))
+				}
+				if uncountedSystemRows == nil || *uncountedSystemRows == math.MaxUint64 {
+					return false, fmt.Errorf("%w: uncounted system row count", ErrSnapshotArtifactBound)
+				}
+				*uncountedSystemRows++
 			case bytes.Equal(key, splitCaptureActivationKey[:]):
 				// The opened candidate re-validates the row against its state
 				// and reattaches the capture through TransitionCaptureFactory.

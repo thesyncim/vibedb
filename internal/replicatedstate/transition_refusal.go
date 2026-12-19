@@ -39,7 +39,14 @@ const (
 	// TransitionRefusedPlacement: a data entry moved the relation placement
 	// accumulators a schema transition was prepared against.
 	TransitionRefusedPlacement
-	maxTransitionRefusalReason = TransitionRefusedPlacement
+	// TransitionRefusedManifest: a metadata-only manifest step was prepared
+	// against a manifest that has since moved, or declares a result this
+	// replica does not derive (an index that already exists or is absent).
+	TransitionRefusedManifest
+	// TransitionRefusedActiveSplit: a manifest step reached a group whose
+	// split capture activation is committed and not yet retired.
+	TransitionRefusedActiveSplit
+	maxTransitionRefusalReason = TransitionRefusedActiveSplit
 )
 
 // TransitionRefusal is the durable record of the most recent refused
