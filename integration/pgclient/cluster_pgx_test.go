@@ -324,8 +324,8 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		t.Fatalf("FOR UPDATE NOWAIT after rollback: id=%q err=%v", lockedID, err)
 	}
 
-	// COPY FROM is atomic: a failing row commits nothing, and a load past the
-	// transaction bound is refused with 54000 before anything is written.
+	// COPY FROM is atomic: a failing row commits nothing, and a load larger
+	// than one replicated command commits whole as a paged target.
 	copyText := func(sql string, data string) error {
 		_, err := conn.PgConn().CopyFrom(ctx, strings.NewReader(data), sql)
 		return err
@@ -334,17 +334,20 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		copyText(`COPY ledger (id, account, amount) FROM STDIN`, "c-1\tacct-0\t1\nc-2\tacct-0\tbad\n"))
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 	var big strings.Builder
-	// Exceed replicatedstate.MaxDistinctMutations (256) by one row.
+	// Exceed replicatedstate.MaxDistinctMutations (256), the mutation bound of
+	// one replicated command, by one row.
 	for i := 0; i < 257; i++ {
 		fmt.Fprintf(&big, "big-%03d\tacct-0\t%d\n", i, i)
 	}
-	expectCode(t, "COPY past the row bound", "54000",
-		copyText(`COPY ledger (id, account, amount) FROM STDIN`, big.String()))
-	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
+	if err := copyText(`COPY ledger (id, account, amount) FROM STDIN`, big.String()); err != nil {
+		t.Fatalf("COPY past one command's mutation bound: %v", err)
+	}
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 258)
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger WHERE id LIKE 'big-%'`, 257)
 	if err := copyText(`COPY ledger (id, account, amount) FROM STDIN`, "c-1\tacct-0\t1\nc-2\tacct-1\t2\n"); err != nil {
 		t.Fatalf("COPY of two rows: %v", err)
 	}
-	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 3)
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 260)
 }
 
 func mustExec(t *testing.T, ctx context.Context, conn *pgx.Conn, sql string, args ...any) {
