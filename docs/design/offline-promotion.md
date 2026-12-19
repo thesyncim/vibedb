@@ -8,6 +8,14 @@ Install both [cluster binaries](../operations/local-cluster.md) from the
 same revision as the writer. For a database that must serve writes during
 setup, use [online promotion](online-promotion.md).
 
+## Keep columnar storage
+
+For each columnar table, include `USING columnar` in its declaration.
+The importer checks the layout before preparing replicas and copies the
+checkpoint pages directly. Omitting the clause on a columnar source or
+adding it to a row table fails with `declared storage layout differs from
+the source`. Use a logical export to change layouts.
+
 ## How procedures and triggers move
 
 For either form of promotion, supply only table and index declarations.

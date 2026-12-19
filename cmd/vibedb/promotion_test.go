@@ -205,7 +205,79 @@ func checkPromotionRead(t *testing.T, root, listen, shard string, checks ...prom
 	}
 }
 
-func BenchmarkPromotion(b *testing.B) {
+func columnarSource(t testing.TB, dir string) (string, string) {
+	t.Helper()
+	src, schema := filepath.Join(dir, "local"), filepath.Join(dir, "schema")
+	const ddl = "CREATE TABLE dev_local (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar"
+	localExec(t, src, ddl, "INSERT INTO dev_local (id,kind) VALUES ('a','b'), ('x','y')")
+	if err := os.WriteFile(schema, []byte(ddl), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return src, schema
+}
+
+func TestPromotionColumnar(t *testing.T) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		t.Skip("requires vibedb-shard")
+	}
+	dir, err := os.MkdirTemp("/tmp", "vcol-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path, schema := columnarSource(t, dir)
+	active := filepath.Join(dir, "rf3")
+	ports, err := reserveDevPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := promote(active, path, ports[0], shard, []string{schema}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The store checks the physical layout against this identity on open.
+	// Verify all three members retained the declared storage format.
+	inv, err := readDevTableInventory(filepath.Join(active, "tables.vibejson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified := 0
+	for _, table := range inv.Tables {
+		if table.Table != "dev_local" {
+			continue
+		}
+		for _, member := range table.GroupRoots {
+			raw, err := readDevFile(filepath.Join(member, "sql-identity.vibejson"), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var id sqldriver.ReplicatedShardStoreIdentity
+			if err = id.UnmarshalJSON(raw); err != nil || len(id.Relations) != 1 || !id.Relations[0].Columnar {
+				t.Fatalf("wrong promoted layout in %s: %v", member, err)
+			}
+			verified++
+		}
+	}
+	if verified != 3 {
+		t.Fatalf("verified %d members", verified)
+	}
+	if _, err = exec.LookPath("psql"); err == nil {
+		checkPromotionRead(t, active, ports[0], shard,
+			promotionRead{"SELECT kind FROM dev_local WHERE id = 'a'", "b"},
+			promotionRead{"SELECT count(*) FROM dev_local", "2"},
+			promotionRead{"UPDATE dev_local SET kind='changed' WHERE id='x'", "UPDATE 1"},
+			promotionRead{"SELECT kind FROM dev_local WHERE id='x'", "changed"})
+	}
+}
+
+func BenchmarkPromotion(b *testing.B) { benchmarkPromotion(b, benchmarkSource) }
+func BenchmarkPromotionColumnar(b *testing.B) {
+	benchmarkPromotion(b, func(b *testing.B, dir string) (string, string) {
+		path, schema := columnarSource(b, dir)
+		return fillBenchmarkSource(b, path, schema)
+	})
+}
+func benchmarkPromotion(b *testing.B, source func(*testing.B, string) (string, string)) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		b.Skip("requires vibedb-shard")
@@ -218,7 +290,7 @@ func BenchmarkPromotion(b *testing.B) {
 		if err := os.Mkdir(src, 0700); err != nil {
 			b.Fatal(err)
 		}
-		path, schema := benchmarkSource(b, src)
+		path, schema := source(b, src)
 		b.StartTimer()
 		if err := promote(filepath.Join(src, "rf3"), path, "", shard, []string{schema}, nil); err != nil {
 			b.Fatal(err)

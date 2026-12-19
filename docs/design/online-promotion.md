@@ -21,6 +21,8 @@ reconnect. For this path, RF3 means three voters on the candidate host.
 
 ### Before you start
 
+- For a source with any columnar table, use [offline promotion](offline-promotion.md).
+  The online candidate refuses the schema before fencing the source.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with

@@ -28,11 +28,15 @@ users, grants and job history.
   exact indexes, CHECK constraints, DEFAULT and generated columns, and
   foreign keys that reference a promoted table's primary key. The source
   must hold at least one table and no view, materialized view, sequence,
-  role or grant. A columnar table, a unique index, an index with a method
+  role or grant. A unique index, an index with a method
   such as `USING tin`, and an unfinished local job each block this path.
   The [offline snapshot](mirror-snapshots.md#save-sync-and-restore-offline)
   runs the same check and lists the message for each refusal.
   [Check how procedures and triggers move](offline-promotion.md#how-procedures-and-triggers-move).
+- **Columnar tables.** Use [offline promotion](offline-promotion.md) and
+  include `USING columnar` in the matching declaration. The online path
+  rejects these tables because writes can replace the journal base
+  during catch-up.
 - **Declarations.** Each `CREATE TABLE` you pass must state exactly the
   rules of the source table. Promotion compares CHECK constraints, foreign
   keys and each column's DEFAULT, generated expression, identity and

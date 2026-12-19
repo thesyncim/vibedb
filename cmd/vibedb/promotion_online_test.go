@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 
 func TestPromotionOnline(t *testing.T) { testPromotionOnline(t, "") }
 
-func TestPromotionOnlineColumnar(t *testing.T) { testPromotionOnline(t, " USING columnar") }
+func TestPromotionOnlineRefusesColumnar(t *testing.T) { testPromotionOnline(t, " USING columnar") }
 
 func testPromotionOnline(t *testing.T, layout string) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
@@ -80,6 +81,16 @@ func testPromotionOnline(t *testing.T, layout string) {
 		t.Fatal(err)
 	}
 	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema, extra}, shard: shard}
+	if layout != "" {
+		err = superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
+		if err == nil || !strings.Contains(err.Error(), "requires offline promotion") {
+			t.Fatalf("expected offline-only refusal, got %v", err)
+		}
+		if _, err := writer.Exec(ctx, "INSERT INTO dev_items (id,kind) VALUES ('still','writable')"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	interrupted := errors.New("coordinator stopped")
 	wrote, partial := false, false
 	finished := make(chan error, 1)
@@ -300,21 +311,7 @@ func TestPromotionOnlineExit(t *testing.T) {
 	}
 }
 
-func BenchmarkPromotionOnline(b *testing.B) { benchmarkPromotionOnline(b, benchmarkSource) }
-
-func BenchmarkPromotionOnlineColumnar(b *testing.B) {
-	benchmarkPromotionOnline(b, func(b *testing.B, dir string) (string, string) {
-		src, schema := filepath.Join(dir, "local"), filepath.Join(dir, "schema")
-		const ddl = "CREATE TABLE dev_local (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar"
-		localExec(b, src, ddl, "INSERT INTO dev_local (id,kind) VALUES ('a','b')")
-		if err := os.WriteFile(schema, []byte(ddl), 0600); err != nil {
-			b.Fatal(err)
-		}
-		return fillBenchmarkSource(b, src, schema)
-	})
-}
-
-func benchmarkPromotionOnline(b *testing.B, source func(*testing.B, string) (string, string)) {
+func BenchmarkPromotionOnline(b *testing.B) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		b.Skip("requires vibedb-shard")
@@ -329,7 +326,7 @@ func benchmarkPromotionOnline(b *testing.B, source func(*testing.B, string) (str
 			b.Fatal(e)
 		}
 		b.Cleanup(func() { os.RemoveAll(dir) })
-		path, schema := source(b, dir)
+		path, schema := benchmarkSource(b, dir)
 		db, e := vibedb.Open(path)
 		if e != nil {
 			b.Fatal(e)

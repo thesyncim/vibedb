@@ -283,6 +283,9 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			if !ok {
 				return fmt.Errorf("missing local table %q", decl.Table)
 			}
+			if online != nil && src.Columnar() {
+				return fmt.Errorf("columnar table %q requires offline promotion", decl.Table)
+			}
 			if bindings := src.Triggers(); len(bindings) != 0 {
 				stmt, err := sqlast.ParseStatement(decl.CreateTable)
 				if err != nil {
