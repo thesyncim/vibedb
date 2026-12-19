@@ -14,11 +14,19 @@ a rollout, find the exact commit and answer three questions.
 ## Standalone workflows
 
 Use the trigger column to decide whether you need a manual run. PR
-means pull request. Some workflows limit runs to specific paths.
+means pull request and manual means `workflow_dispatch`. A path-filtered
+workflow runs only when a change touches the paths listed under `on:` in
+its file, so a pull request can be green without it having run.
+
+Every workflow in this table runs on GitHub-hosted Ubuntu x86-64 runners.
+`packed-simd.yml` and `packed-read-throughput.yml` also run on
+`ubuntu-24.04-arm`. Schedules are in UTC: `nightly-fuzz.yml` at 04:17,
+`postgresql-compatibility.yml` at 03:23 and `rf3-soak.yml` on Sundays at
+04:00.
 
 | Workflow | Checks | Trigger | Gate / profile |
 | --- | --- | --- | --- |
-| [`seamless-scale-in-out.yml`](../../.github/workflows/seamless-scale-in-out.yml) | Online 3 → 4 → 3 physical-node scaling (≥3 cycles) under open-loop load with session continuity, restarts, and `safe_to_stop` | PR, `main`, manual | `VIBEDB_SEAMLESS_SCALE_E2E=1`, `shared-runner` |
+| [`seamless-scale-in-out.yml`](../../.github/workflows/seamless-scale-in-out.yml) | Online 3 → 4 → 3 physical-node scaling (≥3 cycles) under open-loop load with session continuity, restarts, and `safe_to_stop` | PR and `main` (path-filtered), manual | `VIBEDB_SEAMLESS_SCALE_E2E=1`, `shared-runner` |
 | [`fused-node-rf3.yml`](../../.github/workflows/fused-node-rf3.yml) | Physical nodes hosting many RF3 groups (3 and 6 nodes), live enrollment, `SIGKILL`, reopen | PR and `main` (path-filtered), manual | `VIBEDB_FUSED_RF3_PROCESS_E2E=1` |
 | [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml) | Gateway replacement, shard `SIGSTOP`/`SIGKILL`, lost terminal/ACK replay; multi-table read batches under partition (`count=3`) | PR, `main`, manual | `VIBEDB_DURABLE_RF3_PROCESS_E2E=1`, `VIBEDB_READ_BATCH_RF3_PROCESS_E2E=1` |
 | [`node-memory.yml`](../../.github/workflows/node-memory.yml) | Start 50 tables under a memory limit. Under pressure, check large reads fail with `53200`, small reads continue and reservations return to zero. | PR, `main`, manual | `VIBEDB_NODE_MEMORY_PROCESS_E2E=1` |
@@ -30,11 +38,11 @@ means pull request. Some workflows limit runs to specific paths.
 | [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml) | Zero-config and custom-table pressure-driven hot-shard splits + restart; repeated splits of the default table across a restart; an indexed table's split, child split, and restart (`count=3` each) | PR, manual | `VIBEDB_DEV_HOT_SPLIT_COUNT=3`, `VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE_E2E=1`, `VIBEDB_DEV_HOT_SPLIT_REPEATED=1`, `VIBEDB_DEV_HOT_SPLIT_INDEXED=1` |
 | [`competitive-evidence.yml`](../../.github/workflows/competitive-evidence.yml) | Bounded matched-durability competitive + RF3 smoke run with receipt | PR, manual | `scripts/bench/run-ci-competitive-evidence.sh` |
 | [`bench-gate.yml`](../../.github/workflows/bench-gate.yml) | Allocation gate (`allocs/op`, `B/op` vs base; time not gated) | PR | `go run ./bench/gate` |
-| [`packed-simd.yml`](../../.github/workflows/packed-simd.yml) | SIMD parity, `checkptr` race, scalar fallback, AMD64 AVX2 extrema check | PR (packed), manual | `VIBEDB_TEST_REQUIRE_AVX2=1` |
-| [`packed-read-throughput.yml`](../../.github/workflows/packed-read-throughput.yml) | Observation-only ABBA packed scan/point benchmarks (no threshold) | PR (packed) | none |
+| [`packed-simd.yml`](../../.github/workflows/packed-simd.yml) | SIMD parity, `checkptr` race, scalar fallback, AMD64 AVX2 extrema check | PR (path-filtered), manual | `VIBEDB_TEST_REQUIRE_AVX2=1` |
+| [`packed-read-throughput.yml`](../../.github/workflows/packed-read-throughput.yml) | Observation-only ABBA packed scan/point benchmarks (no threshold) | PR (path-filtered) | none |
 | [`postgresql-compatibility.yml`](../../.github/workflows/postgresql-compatibility.yml) | Compare PostgreSQL 18.6 regression output over `pgwire`. [Approved tests](../../integration/pgcompat/approved-tests.txt) including `delete` must match exactly. Inspect the remaining differences and the live `pgdiff` oracle separately. | Nightly, manual | `integration/pgcompat/run-postgres-regression.sh` |
-| [`p01-apply-10m.yml`](../../.github/workflows/p01-apply-10m.yml) | Point update on 10M rows within page-read/split/alloc/growth bounds | Manual, label | `VIBEDB_APPLY_10M=1` |
-| [`snapshot-promotion.yml`](../../.github/workflows/snapshot-promotion.yml) | Partition a Linux guest running a mirror, restore its link and verify writes after the publisher exits. | PR (filtered), `main`, manual | `scripts/ci/snapshot-vm.sh` |
+| [`p01-apply-10m.yml`](../../.github/workflows/p01-apply-10m.yml) | Point update on 10M rows within page-read/split/alloc/growth bounds | Manual, or a PR labeled `p01-apply-10m` | `VIBEDB_APPLY_10M=1` |
+| [`snapshot-promotion.yml`](../../.github/workflows/snapshot-promotion.yml) | Partition a Linux guest running a mirror, restore its link and verify writes after the publisher exits. | PR (path-filtered), `main`, manual | `scripts/ci/snapshot-vm.sh` |
 | [`rf3-soak.yml`](../../.github/workflows/rf3-soak.yml) | Exercise multiple ranges with concurrent transactions, faults and backup checks. Record the seed and disk growth limit. | Weekly, manual | Workflow inputs |
 | [`nightly-fuzz.yml`](../../.github/workflows/nightly-fuzz.yml) | Discover and divide fuzz targets across six runners. Keep failing inputs for replay. | Nightly, manual | `fuzztime` |
 | [`docs.yml`](../../.github/workflows/docs.yml) | Markdown links, anchors, and structure | PR, `main` | `make docs-check` |
@@ -49,6 +57,12 @@ The [main workflow](../../.github/workflows/ci.yml) also runs these checks.
 | Shards and transport | Moves across 10 shard processes, `bench/rf3chaos`, mTLS certificate rotation, confused-deputy faults and exhaustive RF3 quorum cuts. |
 | Repository contracts | Six restore publication interruptions repeated three times, generated contracts and deterministic Kubernetes rendering. |
 | Kubernetes | Bootstrap a three-worker Kind cluster, perform a rolling restart and check readiness. |
+
+macOS runs in one place: the `portable-rf3` job of `ci.yml`, on
+`ubuntu-latest` and `macos-latest`. The unit, SQL, SIMD and storage race
+jobs run on `ubuntu-latest` and `ubuntu-24.04-arm`. The `cross-compile`
+job compiles packages and tests for `linux/386`, `windows/386`,
+`windows/amd64` and `windows/arm64` without running them.
 
 For portability, check **both Ubuntu and macOS**. Look for
 `TestPostgreSQLDevOnlineCreateTableAndRestart` to confirm that a table

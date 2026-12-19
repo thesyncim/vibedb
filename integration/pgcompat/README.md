@@ -1,6 +1,6 @@
 # Compare VibeDB with PostgreSQL
 
-[Client guide](../../docs/api/pgwire.md) · [Testing strategy](../../docs/development/testing-strategy.md)
+[Documentation](../../docs/README.md) · [Client guide](../../docs/api/pgwire.md) · [Testing strategy](../../docs/development/testing-strategy.md)
 
 | Question | Check |
 | --- | --- |
@@ -87,6 +87,17 @@ and keep the PostgreSQL reference DSN set.
 GOEXPERIMENT=simd go run ./cmd/vibedb-pgdiff \
   --seeds 10 --queries 50 --json-report pgdiff-report.json
 ```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--seeds` | 5 | Number of generated sessions. |
+| `--queries` | 40 | Statements per session. |
+| `--base-seed` | `0x5649424544423031` | Seed that the per-session seeds derive from. |
+| `--seed` | none | Replay one session with this seed, hex or decimal. |
+| `--stop-on-mismatch` | true | Stop after the first mismatch. |
+| `--timeout` | 10s | Limit for one statement. |
+| `--json-report` | none | Path for a JSON summary. |
+| `--postgres-dsn`, `--vibedb-dsn` | the two environment variables | The reference and the VibeDB endpoint. |
 
 Sessions mix constraints, generated stored columns, serial and identity
 columns, inserts, updates, deletes, conflict handling and `MERGE INTO`.

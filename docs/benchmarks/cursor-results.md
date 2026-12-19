@@ -20,6 +20,23 @@ Each comparison uses the baseline identified in its section. Some older
 results lack a revision or a machine description. Use these as historical
 observations and rerun the workload before making a capacity decision.
 
+## How to read the tables
+
+| Column or term | Meaning |
+| --- | --- |
+| `B/op`, `allocs/op` | Go's `-benchmem` averages over the iterations in one run. `allocs/op` is an integer, so one allocation in 500 operations prints as 0. |
+| `bytes/batch`, `allocs/batch` | The change in the process totals `TotalAlloc` and `Mallocs` across the whole timed batch, after five untimed warmups. They count every goroutine in the process, including the scheduler. |
+| `net-threads/batch` | Operating-system threads the Go runtime created during the batch. |
+| Previous, Main, before | The baseline commit named in that section: `f4357181`, `b1e1a0fd` or `3c9f0d77`. |
+| Updated, after | The build that was measured against it. The page does not record that build's revision. |
+| Peak RSS | Maximum resident set size of the whole test process from `/usr/bin/time -l`, including the Go runtime and the fixture. |
+
+The three batch counters come from
+[`internal/benchalloc`](../../internal/benchalloc/measure.go). Every
+section below links to the command that reruns its workload. A rerun
+measures the current checkout on your machine, so compare your own
+before and after and do not expect these figures.
+
 ## Cursor reuse under contention
 
 The following measurements compare the same fixtures against `f4357181`
@@ -95,6 +112,8 @@ latency improvement.
 
 ## Overlapping readers and multi-pass spills
 
+Rerun with the [overlap commands](README.md#overlapping-readers-and-multi-pass-spills).
+
 `GroupOverlapWarm` holds all readers open before draining any one of
 them. Each reader groups 257 distinct keys and checks the key and sum.
 The spill cases use a 16 KiB intermediate budget. The 4,096-group
@@ -141,6 +160,8 @@ counters include scheduler activity. They give no guarantee of zero
 allocations at arbitrary concurrency.
 
 ## Checking for occasional allocations
+
+Rerun with the [warm batch command](README.md#checking-for-occasional-allocations).
 
 The warm benchmarks prime each fixture five times and measure the
 change in process-wide Go heap counters across the entire batch.
@@ -209,6 +230,8 @@ Setup and transaction creation are outside those timers.
 
 ## Cold cursors and spill costs
 
+Rerun with the [cold and first-use commands](README.md#cold-cursors-and-spill-costs).
+
 Seven paired runs against `3c9f0d77` used 1,000 warm TCP transactions,
 150 first transactions on new connections and 100 spills per run.
 Connection setup, DDL and preparation finish before timing starts.
@@ -250,6 +273,8 @@ Growing buffers, exhausting idle capacity or using the portable file path
 can allocate.
 
 ## Multiway joins and grouped results
+
+Rerun with the [reducer and gateway commands](README.md#multiway-joins-and-grouped-results).
 
 The local cursor joins the same input three times with a full join followed
 by a left join. The 35-row case fits in a single page per input. The

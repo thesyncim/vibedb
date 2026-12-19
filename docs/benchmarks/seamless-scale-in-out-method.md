@@ -9,7 +9,11 @@ controller and target during migration and reuses operation IDs on retry.
 
 ## Run on Linux
 
-Run this on an isolated host for the default `dedicated` profile.
+The test file builds only on Linux, and it starts the real `vibedb` and
+`vibedb-shard` binaries. On other systems `go test` reports no tests to
+run. Without `VIBEDB_SEAMLESS_SCALE_E2E=1` it skips.
+
+Run it on an isolated host for the default `dedicated` profile.
 The test records its measurements in the TSV file you select.
 
 ```sh

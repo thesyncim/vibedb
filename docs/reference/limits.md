@@ -44,8 +44,12 @@ library session has no node memory plan.
 - On `serve-node` and `serve-rf3`, the disk guard is on by default.
   From 85% used (`-disk-soft-pressure-pct`) it refuses bulk and backup
   writes. Below 256 MiB free (`-disk-min-free-bytes`) or from 92% used
-  (`-disk-hard-reserve-pct`) it also refuses user writes and DDL.
+  (`-disk-hard-reserve-pct`) it also refuses user writes.
   `-min-free-disk-bytes` is a legacy alias for the byte floor.
+  **Known defect:** DDL is not refused. The check runs only on
+  data-write proposals, so `CREATE TABLE` and `CREATE INDEX` still
+  succeed at the hard reserve, although the guard's own description
+  covers DDL.
 
 ### When the server refuses work
 
@@ -59,6 +63,17 @@ It keeps the leader route and does not retry on a different replica.
 These checks run before new gateway SQL requests and RF3 native data
 reads and writes, including calls dispatched in process. Replication,
 snapshots, control, topology and transaction recovery can still proceed.
+
+On a development cluster at the disk hard reserve, an autocommit `INSERT`
+over the PostgreSQL endpoint returns `53100` with `gateway: SQL request
+was not admitted by this invocation`, followed by `vibedb: resource
+watermark exceeded: disk free-space floor breached`.
+
+**Known defect:** inside `BEGIN`, the same `INSERT` reports `INSERT 0 1`
+and the refusal arrives at `COMMIT` as `40003` (`distributed transaction
+commit outcome unknown`, then the same disk message). Nothing was
+written. [Troubleshooting](../operations/troubleshooting.md) has the
+recovery.
 
 The memory sample refreshes at most once per 250 ms. Linux uses
 `RssAnon`. If unavailable, the process estimates an upper bound from
@@ -169,7 +184,7 @@ can produce many runs even if the final result contains few rows.
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
 | File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
-| RF3 cluster | No per-table or per-shard row limit: a shard group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). The gateway holds an interactive transaction's write set in memory, up to 65,536 read and written keys and 64 MiB of written data; the statement or default `COPY FROM STDIN` that would exceed it returns `54000` and commits nothing. | default |
+| RF3 cluster | No per-table or per-shard row limit: a shard group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). The gateway holds an interactive transaction's write set in memory, up to 65,536 read and written keys and 64 MiB of written data; the statement or default `COPY FROM STDIN` that would exceed it returns `54000` and commits nothing. On a development cluster, into a table with only a primary key, a `COPY` of 32,768 new rows committed and a longer one was refused at row 32,769 with `vibedb: transaction exceeds the table write-batch bound`. The bound counts each distinct key read and each key written (`recordReadLocked` in `internal/distributedtxn/interactive.go`), which here came to two per new row. | default |
 | Savepoints per transaction | 64 | hard |
 
 [Large transactions](../transactions.md#large-transactions) also

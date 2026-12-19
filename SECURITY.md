@@ -1,5 +1,7 @@
 # Security policy
 
+[Overview](README.md) · [Documentation](docs/README.md) · [Security model](docs/design/security.md)
+
 ## Supported versions and reporting
 
 VibeDB is in development. Fixes land on `main` and there is no release

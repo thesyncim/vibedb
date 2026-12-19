@@ -1,6 +1,6 @@
 # Compare storage engines
 
-[Performance guide](../../docs/performance.md) · [Results registry](RESULTS.md) · [Coverage matrix](COVERAGE.md)
+[Documentation](../../docs/README.md) · [Benchmark recipes](../../docs/benchmarks/README.md) · [Results registry](RESULTS.md) · [Coverage matrix](COVERAGE.md)
 
 Start with one question. Does a third index change the cost of updates?
 How much disk space remains after churn? The same corpus can answer both
@@ -19,16 +19,30 @@ GOEXPERIMENT=simd go run ./cmd/mixed -engine=vibedb -workload=churn \
   -durability=buffered-visible -cardinality=low -header
 ```
 
-Read the header and result together. The run measures 20,000 operations
-after warmup with buffered visibility. To test the effect of indexing,
+The tests take about three minutes and need no other engine installed:
+SQLite, Badger, bbolt and Pebble are Go dependencies of this module.
+
+The `mixed` run prints a header and one row per kind of operation. For
+`churn` these are `read` (14,000 calls), `update` (5,000),
+`delete+restore` (1,000) and one closing `checkpoint`. The `p50-us` to
+`max-us` columns are that operation's latency in microseconds. The
+columns from `total-ops/s` onward describe the whole run and repeat on
+every row. The run measures 20,000 operations after warmup with buffered
+visibility. To test the effect of indexing,
 repeat with `-exact-indexes=3`, keeping the other arguments unchanged.
 For a cross-engine comparison use `mixedsuite` to rotate the order of the
 engines and keep the raw rows for each repetition.
 
 ## Commands
 
-Use `go run ./cmd/mixed -list` to see engine and workload names. For an
-individual runner, use `-h`. The [coverage matrix](COVERAGE.md) includes
+`go run ./cmd/mixed -list` prints the names:
+
+```text
+workloads: ycsb-b ycsb-a ycsb-f write churn scan
+engines: vibedb bbolt badger pebble sqlite
+```
+
+For an individual runner, use `-h`. The [coverage matrix](COVERAGE.md) includes
 complete commands to run from the repository root.
 
 | Question | Tool in `cmd/` |
@@ -56,6 +70,11 @@ durability, client count and warmup. The three exact index paths are
 | VibeDB | 0–3 | `buffered-visible`, `async-stable-in-flight`, `ordinary-sync`, `power-safe` |
 | SQLite (one connection) | 0–3 | `buffered-visible`, `ordinary-sync`, `power-safe` |
 | Badger, bbolt (mmap), Pebble | none | `buffered-visible`, `ordinary-sync` |
+
+`mixed` refuses a combination an adapter lacks instead of substituting
+another: `mixed: badger does not natively support durability mode
+power-safe` or `mixed: badger has no native secondary index`, with exit
+status 1.
 
 `BenchmarkScan` touches one byte per document. Use `BenchmarkScanAllBytes`
 to measure full reads. Linux `/proc/self/io` reports `write_bytes` at

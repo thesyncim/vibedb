@@ -1,6 +1,6 @@
 # Read a Format 0 golden image
 
-[On-disk format](../../../../docs/format.md)
+[Documentation](../../../../docs/README.md) · [On-disk format](../../../../docs/format.md)
 
 These files preserve the exact bytes that the development codecs must
 produce. A matching encoder and decoder can both drift in the same way.
@@ -42,6 +42,14 @@ prints a candidate. It leaves the tracked file untouched.
 
 ```sh
 STOREIO_FORMAT0_GOLDEN=posting_page go test ./internal/storeio -run '^TestFormat0PrintGolden$' -count=1 -v
+```
+
+The candidate is a complete sparse image on standard output, starting:
+
+```text
+# storeio development format 0; unspecified bytes are zero
+size 4096
+00000000 534a504147453030000040000200000000100000630000000700000000000000
 ```
 
 Compare the changed offsets with the codec and the format guide. For an

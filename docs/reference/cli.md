@@ -265,10 +265,10 @@ vibedb cluster policy show   --policy /abs/authorization-policy.vibejson
 vibedb cluster policy grant  --policy /abs/authorization-policy.vibejson --node-id <hex> --capabilities <cap>[,<cap>...]
 vibedb cluster policy revoke --policy /abs/authorization-policy.vibejson --node-id <hex> (--all | --capabilities <cap>[,<cap>...])
 
-# Print this binary's version window; --check-peers validates version
-# strings you supply against it and does not query running nodes.
+# Print this binary's version window; --check-peers validates the
+# min..max windows you supply against it and does not query running nodes.
 # --endpoints probes live admin endpoints instead.
-vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json] \
+vibedb cluster version [--check-peers 1.0..1.1,1.0..1.1] [--active 1.0] [--json] \
   [--endpoints <url,...> [--ca-cert <pem>] [--client-cert <pem> --client-key <pem>] [--timeout 10s]]
 ```
 
@@ -278,6 +278,15 @@ vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json] \
 `topology` for an operator, `data_read` and `data_write` for a storage
 node. All three certificate commands accept `--identity-oid`, which
 defaults to `1.3.6.1.4.1.32473.1.1`.
+
+**Known defect:** `policy grant` and `policy revoke --capabilities` fail
+with `updated policy rejected by serviceauthz: serviceauthz: invalid
+policy` whenever the resulting capability list is not in the same order
+alphabetically as in the file format, which is the case for most
+gateway and operator principals. The file is left unchanged.
+`policy show` and `policy revoke --all` work. The
+[security model](../design/security.md#read-a-policy) gives the required
+order and a reproduction.
 
 ### Rolling upgrades
 

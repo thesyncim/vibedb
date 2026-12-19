@@ -154,11 +154,14 @@ and reopen.
 
 - Inside an explicit PostgreSQL transaction, an unsupported statement
   fails inside the block. The gateway never commits it separately.
-  Each table in each shard group supports up to 256 distinct row
-  mutations per block (`replicatedstate.MaxDistinctMutations`). The
-  statement that would exceed it returns `54000`.
-  [Paged transaction targets](paged-transaction-targets.md) is the design
-  that removes the limit. The gateway still enforces it.
+  One replicated command carries at most 256 distinct row mutations per
+  table (`replicatedstate.MaxDistinctMutations`). A group's larger share
+  is staged as [paged transaction targets](paged-transaction-targets.md),
+  so the block has no per-table row limit. The gateway keeps the block's
+  write set in memory, up to 65,536 read and written keys and 64 MiB of
+  written data by default (`DefaultMaxKeys` and `DefaultMaxBytes` in
+  `internal/distributedtxn/interactive.go`). The statement that would
+  exceed either returns `54000`.
 - Normal aborts fence and release targets in order. Recovery after a
   confirmed abort can release up to four independent targets at once.
 - A split can invalidate a pending target. The runner refreshes the

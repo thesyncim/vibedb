@@ -68,6 +68,10 @@ A refused capture names the reason and leaves `CURRENT` unchanged:
 | `unsupported portable schema` | A remote table with no primary key, a composite key, a check, a trigger, a materialized view or columnar storage. |
 | `unsupported portable column "<path>"` | A remote column that is generated, identity, serial, has a default, or has a specialised type such as `DATE`, `TIMESTAMP`, `UUID`, `BYTEA`, `NUMERIC` or `VECTOR`. |
 | `no visible tables to export` | A remote source with no tables. |
+| `unsupported portable type for "<column>"` | A remote column whose values are not text, integers, booleans or numbers. |
+| `schema changed during snapshot` | A table declaration on the remote source changed while its rows were being read. Capture again. |
+| `unfinished local jobs` | A local file with a job that has not succeeded, failed or been cancelled. |
+| `vibedb: SQL session already has an active transaction` | The remote session handed to the capture is inside a transaction. The capture opens its own read-only repeatable-read transaction. |
 
 A portable table export omits users, grants, job history, views, sequences
 and cluster placement. For a complete cluster recovery, use the

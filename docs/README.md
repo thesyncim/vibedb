@@ -16,6 +16,7 @@ the guide that explains it.
 | Find a route through my rows | [Graph queries from SQL](api/sql-graph.md) |
 | Use a pool or an ORM | [database/sql and Bun](api/go-sql.md) |
 | Connect `psql` or a PostgreSQL driver | [PostgreSQL endpoint](api/pgwire.md) |
+| Check that my PostgreSQL application's SQL runs | [Test a PostgreSQL workload](compatibility/sql-workload.md) |
 | Run three replicas on my laptop | [Local cluster](operations/local-cluster.md) |
 | Know what is not supported | [Limitations](status.md) |
 
