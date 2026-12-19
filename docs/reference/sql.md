@@ -17,7 +17,6 @@ as in `"a1"`.
 | Dates and UUIDs | `DATE`, `TIME`, `UUID` and `INTERVAL` columns store text and accept any string. `TIMESTAMP` and `TIMESTAMPTZ` columns reject text that is not a timestamp. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
 | Aggregate arguments | `SUM(balance * 2)` returns `0A000`. Aggregate a column, or compute the expression in a subquery first. |
-| `current_date` | Write `current_date()`. The bare word is read as a column name. |
 | Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. `DROP TABLE ... CASCADE` does not drop a referencing foreign key in memory. Drop the child table first. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
@@ -119,7 +118,7 @@ strings. Use [input validation](#validate-text-before-conversion) where
 available.
 A `JSONB` column accepts any JSON value and preserves the written JSON text.
 
-Functions such as `now()`, `current_date()`, timestamp arithmetic with
+Functions such as `now()`, `current_date`, timestamp arithmetic with
 `INTERVAL` and `to_timestamp(seconds)` interpret or produce timestamps at
 evaluation time. The last takes seconds since midnight UTC on January 1,
 1970, rounds to microseconds and covers years 1–9999. The two-argument
@@ -128,13 +127,17 @@ evaluation time. The last takes seconds since midnight UTC on January 1,
 | Expression | Result |
 | --- | --- |
 | `now()` | `2026-12-18T19:58:31.634307Z` |
-| `current_date()` | `2026-12-18` |
+| `current_date` | `2026-12-18` |
 | `to_timestamp(0)` | `1970-01-01T00:00:00.000000Z` |
 | `now() + INTERVAL '1 day' > now()` | true |
 
-**Write the parentheses.** A bare `current_date` or `current_timestamp`
-is read as a column path. Without `FROM` it returns `0A000`, and with
-`FROM` it reads a field of that name.
+The SQL-standard value functions are keywords, as in PostgreSQL:
+`current_date`, `current_time`, `current_timestamp`, `localtime`,
+`localtimestamp`, `current_user`, `current_role`, `session_user`,
+`current_catalog` and `current_schema`. Write them without parentheses.
+`current_time`, `current_timestamp`, `localtime` and `localtimestamp`
+take an optional precision, as in `current_timestamp(0)`. To read a column
+with one of these names, double-quote it: `"current_date"`.
 
 The parser rejects `BLOB`, `BINARY`, `VARBINARY`, `ENUM`, `NVARCHAR`,
 `RECORD`, `STRUCT`, `GEOMETRY`, `GEOGRAPHY` and `POINT` as column types
