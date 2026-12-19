@@ -339,7 +339,7 @@ func PrepareParsedDMLWithParameterTypes(
 	case sqlast.KindUpdate:
 		d.kind = DMLUpdate
 		if tree.Update.Filter != nil && (len(tree.Update.Filter.From) > 1 ||
-			predicateHasSubquery(tree.Update.Filter.Where)) {
+			predicateNeedsStatement(tree.Update.Filter.Where)) {
 			if err := d.prepareUpdateFromJoin(src, tree.Update, parameterTypes); err != nil {
 				d.Release()
 				return nil, err
@@ -367,7 +367,7 @@ func PrepareParsedDMLWithParameterTypes(
 	case sqlast.KindDelete:
 		d.kind = DMLDelete
 		if tree.Delete.Filter != nil && (len(tree.Delete.Filter.From) > 1 ||
-			predicateHasSubquery(tree.Delete.Filter.Where)) {
+			predicateNeedsStatement(tree.Delete.Filter.Where)) {
 			if err := d.prepareDeleteUsingJoin(src, tree.Delete, parameterTypes); err != nil {
 				d.Release()
 				return nil, err
@@ -436,6 +436,17 @@ func validateInsertSelectShape(source *Statement, insert *sqlast.InsertStmt) err
 		}
 	}
 	return nil
+}
+
+// predicateNeedsStatement reports whether a single-table mutation's WHERE
+// must be selected by the full SELECT engine rather than the document filter.
+// The document filter evaluates path predicates only: a subquery, or a scalar
+// expression over the row (id % 7 = 1, length(v) > 2), is compiled into the
+// statement's scalar runtime, which the filter does not run. Routing those
+// through the statement keeps the selected rows exactly the rows a SELECT with
+// the same WHERE returns.
+func predicateNeedsStatement(e *sqlast.Expr) bool {
+	return predicateHasSubquery(e) || exprHasScalar(e)
 }
 
 // predicateHasSubquery reports whether a mutation's WHERE reads another
@@ -1481,6 +1492,11 @@ func (d *DMLStatement) Filter(e *Exec, args []any, visit func(key, doc []byte) e
 		// every document is reported as it arrives.
 		f.e, f.visit = e, visit
 		return f, nil
+	}
+	if d.filter.nested != nil && d.filter.nested.scalar != nil {
+		// The document filter runs path predicates only. A predicate it
+		// cannot evaluate must never be dropped: that would select every row.
+		return nil, fmt.Errorf("query: mutation filter has a scalar predicate the document filter cannot evaluate")
 	}
 	if err := d.filter.bind(args); err != nil {
 		return nil, err
