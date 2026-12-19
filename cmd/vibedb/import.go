@@ -67,10 +67,12 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if bulk && dsn != "" {
 		fmt.Fprintln(stderr, "vibedb import: --bulk requires --db; a pgwire server owns its own durability")
+		fs.Usage()
 		return 2
 	}
 	if continueOnError && dsn != "" {
 		fmt.Fprintln(stderr, "vibedb import: --continue-on-error requires --db")
+		fs.Usage()
 		return 2
 	}
 	if filePath == "" && fs.NArg() > 0 {

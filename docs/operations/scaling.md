@@ -50,7 +50,8 @@ vibedb-shard serve-node -manifest /abs/node-4/data/serve-rf3.vibejson -reload-pr
 
 `--grant-node` is required. It names each controller or frontend node
 allowed to drive the new node, and repeats or takes a comma-separated
-list. Without it `init-node` prints its usage line and exits with status 2.
+list. Without it `init-node` names the missing flags, prints its usage
+and exits with status 2.
 
 Each step reports what it wrote:
 
@@ -147,8 +148,8 @@ vibedb cluster rebalance --profile /abs/operator/operator-profile.vibejson \
 Flags: `--desired-node-count` (≤4096), `--max-moves` (default and maximum
 4096), `--max-migration-bytes` (default 1 GiB), `--hysteresis-ppm` (default
 0, at most 1000000). Move and byte budgets apply across the entire durable
-operation (including restarts). A count above 4096 prints the usage line
-and exits with status 2.
+operation (including restarts). A count above 4096 prints that limit and
+the usage line, and exits with status 2.
 
 ## Decommission a node
 

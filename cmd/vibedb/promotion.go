@@ -46,17 +46,31 @@ func runPromotion(args []string) int {
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
 	fs.Func("table-schema", "one table declaration and local indexes per file", func(s string) error { schemas = append(schemas, s); return nil })
-	if fs.Parse(args) != nil || *root == "" || fs.NArg() != 0 {
+	const cmd = "cluster promote"
+	if !parseCommandFlags(os.Stderr, fs, cmd, args) {
 		return 2
 	}
+	if *root == "" {
+		return usageError(os.Stderr, cmd, "--root is required")
+	}
 	if *from != "" || *handoff != "" || *ledger != "" {
-		if *path != "" || *status || *cancel || *from == "" || *handoff == "" || *ledger == "" || len(schemas) == 0 {
-			return 2
+		switch {
+		case *path != "" || *status || *cancel:
+			return usageError(os.Stderr, cmd, "online promotion (--from, --handoff, --ledger) does not take --db, --status or --cancel")
+		case *from == "" || *handoff == "" || *ledger == "":
+			return usageError(os.Stderr, cmd, "online promotion requires all of --from, --handoff and --ledger")
+		case len(schemas) == 0:
+			return usageError(os.Stderr, cmd, "online promotion requires --table-schema")
 		}
 		return runOnlinePromotion(*root, *from, *ledger, *handoff, *listen, *binary, schemas, *standby, *serve)
 	}
-	if *serve || *status && *cancel || *standby && (*status || *cancel) || (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0) {
-		return 2
+	switch {
+	case *serve:
+		return usageError(os.Stderr, cmd, "--serve applies only to online promotion (--from, --handoff, --ledger)")
+	case *status && *cancel || *standby && (*status || *cancel):
+		return usageError(os.Stderr, cmd, "--status, --cancel and --standby are mutually exclusive")
+	case (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0):
+		return usageError(os.Stderr, cmd, "--status, --cancel and --standby do not take --db, --pg-listen or --table-schema")
 	}
 	abs, err := filepath.Abs(*root)
 	if err == nil && *cancel {

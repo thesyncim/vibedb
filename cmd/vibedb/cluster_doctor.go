@@ -127,7 +127,6 @@ func runClusterDoctorTo(args []string, stdout, stderr io.Writer) int {
 	}
 
 	fs := flag.NewFlagSet("cluster doctor", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVar(&opts.gateways, "gateways", "", "comma-separated gateway HTTP/HTTPS observability endpoints")
 	fs.StringVar(&opts.shards, "shards", "", "comma-separated shard/node HTTP/HTTPS observability endpoints")
 	fs.StringVar(&opts.endpoints, "endpoints", "", "comma-separated combined gateway+shard observability endpoints")
@@ -154,13 +153,11 @@ func runClusterDoctorTo(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&opts.backupMaxAge, "backup-max-age", opts.backupMaxAge, "maximum age of last successful backup before WARN")
 	fs.Float64Var(&opts.leaderSkewWarn, "leader-skew-warn", opts.leaderSkewWarn, "leader count ratio over cluster average before WARN")
 
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		clusterDoctorUsage(stderr)
+	if !parseCommandFlags(stderr, fs, "cluster doctor", args) {
 		return 2
 	}
 	if opts.timeout <= 0 {
-		fmt.Fprintln(stderr, "cluster doctor: --timeout must be positive")
-		return 2
+		return usageError(stderr, "cluster doctor", "--timeout must be positive")
 	}
 	if opts.caCert == "" && opts.roots != "" {
 		opts.caCert = opts.roots
@@ -168,20 +165,15 @@ func runClusterDoctorTo(args []string, stdout, stderr io.Writer) int {
 
 	targets, err := resolveDoctorTargets(&opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "cluster doctor: %v\n", err)
-		clusterDoctorUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster doctor", "%v", err)
 	}
 	if len(targets) == 0 {
-		fmt.Fprintln(stderr, "cluster doctor: at least one target must be specified via --gateways, --shards, --endpoints, or --cluster-root")
-		clusterDoctorUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster doctor", "at least one target must be specified via --gateways, --shards, --endpoints, or --cluster-root")
 	}
 
 	tlsCfg, err := buildDoctorTLSConfig(opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "cluster doctor: TLS config: %v\n", err)
-		return 2
+		return usageError(stderr, "cluster doctor", "TLS config: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), opts.timeout*4)

@@ -628,19 +628,20 @@ func runClusterDev(args []string) int {
 		globalIndexes = append(globalIndexes, name)
 		return nil
 	})
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *root == "" {
-		usage()
+	const cmd = "cluster dev"
+	if !parseCommandFlags(os.Stderr, fs, cmd, args) {
 		return 2
 	}
+	if *root == "" {
+		return usageError(os.Stderr, cmd, "--root is required")
+	}
 	if (*tlsCACertificate == "") != (*tlsCAKey == "") {
-		usage()
-		return 2
+		return usageError(os.Stderr, cmd, "--tls-ca-certificate and --tls-ca-key must be given together")
 	}
 	if *tlsCACertificate != "" {
 		for _, path := range []string{*tlsCACertificate, *tlsCAKey} {
 			if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-				usage()
-				return 2
+				return usageError(os.Stderr, cmd, "TLS CA path %q must be absolute and clean", path)
 			}
 		}
 	}
@@ -649,46 +650,41 @@ func runClusterDev(args []string) int {
 		physicalNodesSet = physicalNodesSet || f.Name == "physical-nodes"
 		readAuthoritySet = readAuthoritySet || f.Name == "read-authority"
 	})
-	if *replicas != devClusterRF1 && *replicas != devClusterRF3 || *nodeLog && *replicas != devClusterRF3 || *readAuthority && *replicas != devClusterRF3 {
-		usage()
-		return 2
+	if *replicas != devClusterRF1 && *replicas != devClusterRF3 {
+		return usageError(os.Stderr, cmd, "--replicas must be 1 or 3")
+	}
+	if *nodeLog && *replicas != devClusterRF3 || *readAuthority && *replicas != devClusterRF3 {
+		return usageError(os.Stderr, cmd, "--node-log and --read-authority require --replicas 3")
 	}
 	if *replicas == devClusterRF1 {
 		if *physicalNodes != 0 {
-			usage()
-			return 2
+			return usageError(os.Stderr, cmd, "--physical-nodes requires --replicas 3")
 		}
 	} else {
 		if physicalNodesSet && *physicalNodes == 0 {
-			fmt.Fprintln(os.Stderr, "cluster dev: --physical-nodes=0 is not a managed RF3 topology")
-			return 2
+			return usageError(os.Stderr, "cluster dev", "--physical-nodes=0 is not a managed RF3 topology")
 		}
 		if *physicalNodes == 0 {
 			*physicalNodes = devClusterPhysicalNodes3
 		}
 		if *physicalNodes != devClusterPhysicalNodes3 && *physicalNodes != devClusterPhysicalNodes6 {
-			fmt.Fprintln(os.Stderr, "cluster dev: --physical-nodes requires 3 or 6 for RF3")
-			return 2
+			return usageError(os.Stderr, "cluster dev", "--physical-nodes requires 3 or 6 for RF3")
 		}
 	}
 	listeners, err := devPhysicalPGListens(*pgListen, *pgListens, *replicas, *physicalNodes)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster dev: PostgreSQL endpoints: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster dev", "PostgreSQL endpoints: %v", err)
 	}
 	metricsListeners, err := devPhysicalMetricsListens(*metricsHTTPListens, *replicas, *physicalNodes)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster dev: metrics endpoints: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster dev", "metrics endpoints: %v", err)
 	}
 	if !filepath.IsAbs(*root) || filepath.Clean(*root) != *root {
-		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", errDevCluster)
-		return 2
+		return usageError(os.Stderr, "cluster dev", "%v", errDevCluster)
 	}
 	abs, err := filepath.Abs(*root)
 	if err != nil || filepath.Clean(abs) != abs || abs == string(filepath.Separator) {
-		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", errDevCluster)
-		return 2
+		return usageError(os.Stderr, "cluster dev", "%v", errDevCluster)
 	}
 	shard, err := resolveDevBinary(*shardBinary, "vibedb-shard")
 	if err != nil {
@@ -698,8 +694,7 @@ func runClusterDev(args []string) int {
 	// Refuse an unknown or ambiguous --global-index before any durable effect.
 	schemaGlobals, err := partitionDevGlobalIndexes(tableSchemas, globalIndexes)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster dev: table schema: %v\n", err)
-		return 2
+		return usageError(os.Stderr, "cluster dev", "table schema: %v", err)
 	}
 	unlock, err := lockDevCluster(abs)
 	if err != nil {

@@ -23,14 +23,12 @@ func runClusterUpgrade(args []string) int {
 
 func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		clusterUpgradeUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster upgrade", "missing upgrade action")
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	fs := flag.NewFlagSet("cluster upgrade "+sub, flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	endpointsFlag := fs.String("endpoints", "", "comma-separated admin/observability HTTP(S) endpoints (first is coordinator)")
 	targetFlag := fs.String("target", "", "target cluster version (major.minor) for plan/prepare")
 	startedBy := fs.String("started-by", "", "operator or controller identity for prepare")
@@ -42,14 +40,12 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 	clientCert := fs.String("client-cert", "", "optional PEM client certificate for mTLS endpoints")
 	clientKey := fs.String("client-key", "", "optional PEM client key for mTLS endpoints")
 
-	if err := fs.Parse(rest); err != nil {
+	if !parseCommandFlags(stderr, fs, "cluster upgrade "+sub, rest) {
 		return 2
 	}
 	endpoints := parseCSVEndpoints(*endpointsFlag)
 	if len(endpoints) == 0 {
-		fmt.Fprintln(stderr, "cluster upgrade: --endpoints is required")
-		clusterUpgradeUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster upgrade", "--endpoints is required")
 	}
 	tlsCfg, err := loadUpgradeClientTLS(*caCert, *clientCert, *clientKey)
 	if err != nil {
@@ -76,8 +72,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 
 	case "plan":
 		if strings.TrimSpace(*targetFlag) == "" {
-			fmt.Fprintln(stderr, "cluster upgrade plan: --target is required")
-			return 2
+			return usageError(stderr, "cluster upgrade plan", "--target is required")
 		}
 		resp, err := client.Plan(ctx, coordEndpoint, gatewayruntime.UpgradePlanRequest{
 			TargetVersion: strings.TrimSpace(*targetFlag),
@@ -95,8 +90,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 
 	case "prepare":
 		if strings.TrimSpace(*targetFlag) == "" {
-			fmt.Fprintln(stderr, "cluster upgrade prepare: --target is required")
-			return 2
+			return usageError(stderr, "cluster upgrade prepare", "--target is required")
 		}
 		state, err := client.Prepare(ctx, coordEndpoint, gatewayruntime.UpgradePrepareRequest{
 			TargetVersion: strings.TrimSpace(*targetFlag),
@@ -157,9 +151,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 		return 0
 
 	default:
-		fmt.Fprintf(stderr, "cluster upgrade: unknown subcommand %q\n", sub)
-		clusterUpgradeUsage(stderr)
-		return 2
+		return usageError(stderr, "cluster upgrade", "unknown subcommand %q", sub)
 	}
 }
 

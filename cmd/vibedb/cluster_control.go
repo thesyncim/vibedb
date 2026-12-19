@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
@@ -20,8 +21,8 @@ const (
 // clustercontrol.Request and sends it through the authenticated gateway-client
 // listener; no command-local or test-only transport is available.
 func runClusterControl(operation string, arguments []string) int {
-	flags := flag.NewFlagSet("cluster "+operation, flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
+	cmd := clusterControlCommand(operation)
+	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	var options struct {
 		profile, nodeFile, nodeID, operationID, requestID string
 		json                                              bool
@@ -44,24 +45,26 @@ func runClusterControl(operation string, arguments []string) int {
 	flags.UintVar(&options.maxMoves, "max-moves", 0, "maximum moves admitted in one rebalance intent")
 	flags.Uint64Var(&options.maxMigrationBytes, "max-migration-bytes", 0, "maximum migration bytes admitted in one rebalance intent")
 	flags.Uint64Var(&options.hysteresisPPM, "hysteresis-ppm", 0, "minimum placement improvement in parts per million")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
+	if !parseCommandFlags(os.Stderr, flags, cmd, arguments) {
 		return 2
 	}
-	if options.profile == "" || options.wait < 0 {
-		clusterControlUsage(operation)
-		return 2
-	}
-	if operation == clustercontrol.OpJoin && options.nodeFile == "" ||
-		operation == clustercontrol.OpDecommission && (options.nodeID == "" || options.incarnation == 0) ||
-		operation == clustercontrol.OpStatus && options.operationID == "" {
-		clusterControlUsage(operation)
-		return 2
-	}
-	if operation != clustercontrol.OpJoin && options.nodeFile != "" ||
-		operation != clustercontrol.OpDecommission && (options.nodeID != "" || options.incarnation != 0) ||
-		operation != clustercontrol.OpStatus && options.operationID != "" {
-		clusterControlUsage(operation)
-		return 2
+	switch {
+	case options.profile == "":
+		return usageError(os.Stderr, cmd, "--profile is required")
+	case options.wait < 0:
+		return usageError(os.Stderr, cmd, "--wait must not be negative")
+	case operation == clustercontrol.OpJoin && options.nodeFile == "":
+		return usageError(os.Stderr, cmd, "--node-file is required")
+	case operation == clustercontrol.OpDecommission && (options.nodeID == "" || options.incarnation == 0):
+		return usageError(os.Stderr, cmd, "--node and --incarnation are required")
+	case operation == clustercontrol.OpStatus && options.operationID == "":
+		return usageError(os.Stderr, cmd, "--operation is required")
+	case operation != clustercontrol.OpJoin && options.nodeFile != "":
+		return usageError(os.Stderr, cmd, "--node-file applies only to cluster join")
+	case operation != clustercontrol.OpDecommission && (options.nodeID != "" || options.incarnation != 0):
+		return usageError(os.Stderr, cmd, "--node and --incarnation apply only to cluster decommission")
+	case operation != clustercontrol.OpStatus && options.operationID != "":
+		return usageError(os.Stderr, cmd, "--operation applies only to cluster status")
 	}
 
 	requestID := options.requestID
@@ -69,18 +72,18 @@ func runClusterControl(operation string, arguments []string) int {
 		var err error
 		requestID, err = clustercontrol.NewRequestID()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "cluster %s: generate request ID: %v\n", operation, err)
+			fmt.Fprintf(os.Stderr, "%s: generate request ID: %v\n", cmd, err)
 			return 1
 		}
 	}
 	profile, err := clustercontrol.LoadProfile(options.profile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster %s: load profile: %v\n", operation, err)
+		fmt.Fprintf(os.Stderr, "%s: load profile: %v\n", cmd, err)
 		return 1
 	}
 	client, err := clustercontrol.NewClient(profile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster %s: create authenticated client: %v\n", operation, err)
+		fmt.Fprintf(os.Stderr, "%s: create authenticated client: %v\n", cmd, err)
 		return 1
 	}
 	defer client.Close()
@@ -88,8 +91,7 @@ func runClusterControl(operation string, arguments []string) int {
 	request := clustercontrol.Request{Format: clustercontrol.Format, Op: operation, RequestID: requestID}
 	if options.wait > 0 {
 		if options.wait > time.Duration(clustercontrol.MaxWaitMillis)*time.Millisecond {
-			fmt.Fprintf(os.Stderr, "cluster %s: --wait exceeds the 24-hour bound\n", operation)
-			return 2
+			return usageError(os.Stderr, cmd, "--wait exceeds the 24-hour bound")
 		}
 		request.WaitMillis = uint64(options.wait / time.Millisecond)
 	}
@@ -109,8 +111,7 @@ func runClusterControl(operation string, arguments []string) int {
 			options.maxMigrationBytes = 1 << 30
 		}
 		if options.maxMoves > 4096 || options.desiredNodeCount > 4096 {
-			clusterControlUsage(operation)
-			return 2
+			return usageError(os.Stderr, cmd, "--max-moves and --desired-node-count must not exceed 4096")
 		}
 		request.MaxMoves = uint16(options.maxMoves)
 		request.MaxMigrationBytes = options.maxMigrationBytes
@@ -132,12 +133,12 @@ func runClusterControl(operation string, arguments []string) int {
 	response, executeErr := client.Execute(ctx, request)
 	if response.RequestID != "" {
 		if printErr := printClusterResponse(response, options.json); printErr != nil {
-			fmt.Fprintf(os.Stderr, "cluster %s: print response: %v\n", operation, printErr)
+			fmt.Fprintf(os.Stderr, "%s: print response: %v\n", cmd, printErr)
 			return 1
 		}
 	}
 	if executeErr != nil {
-		fmt.Fprintf(os.Stderr, "cluster %s: %v\n", operation, executeErr)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", cmd, executeErr)
 		return 1
 	}
 	return 0
@@ -201,17 +202,23 @@ func writeClusterResponse(out io.Writer, response clustercontrol.Response, asJSO
 	return nil
 }
 
-func clusterControlUsage(operation string) {
-	fmt.Fprintf(os.Stderr, "usage: vibedb cluster %s --profile <auth-client.vibejson> [--json] [--request-id <hex>] [--wait <duration>]", operation)
+// clusterControlCommand names the CLI command of a clustercontrol operation:
+// "cluster_join" is run as "vibedb cluster join".
+func clusterControlCommand(operation string) string {
+	return "cluster " + strings.TrimPrefix(operation, "cluster_")
+}
+
+func clusterControlUsage(w io.Writer, operation string) {
+	fmt.Fprintf(w, "usage: vibedb %s --profile <auth-client.vibejson> [--json] [--request-id <hex>] [--wait <duration>]", clusterControlCommand(operation))
 	switch operation {
 	case clustercontrol.OpJoin:
-		fmt.Fprint(os.Stderr, " --node-file <public-node.vibejson>")
+		fmt.Fprint(w, " --node-file <public-node.vibejson>")
 	case clustercontrol.OpDecommission:
-		fmt.Fprint(os.Stderr, " --node <node-id> --incarnation <n>")
+		fmt.Fprint(w, " --node <node-id> --incarnation <n>")
 	case clustercontrol.OpStatus:
-		fmt.Fprint(os.Stderr, " --operation <operation-id>")
+		fmt.Fprint(w, " --operation <operation-id>")
 	case clustercontrol.OpRebalance:
-		fmt.Fprint(os.Stderr, " [--max-moves <n>] [--max-migration-bytes <n>] [--desired-node-count <n>] [--hysteresis-ppm <n>]")
+		fmt.Fprint(w, " [--max-moves <n>] [--max-migration-bytes <n>] [--desired-node-count <n>] [--hysteresis-ppm <n>]")
 	}
-	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(w)
 }

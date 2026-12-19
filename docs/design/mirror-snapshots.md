@@ -28,8 +28,8 @@ The capture shares its schema check with promotion, so its refusals say
 | `file already exists` | The `--restore` destination exists. |
 
 A wrong combination of flags, such as a missing `--root`, two modes at
-once or `--version` without `--restore`, exits with status 2 and prints
-nothing.
+once or `--version` without `--restore`, prints `snapshot:` and what is
+wrong, then the usage, on standard error and exits with status 2.
 
 Offline, live local and in-memory snapshots preserve trigger functions
 and procedures. A [remote export](live-snapshots.md#what-the-copy-contains)

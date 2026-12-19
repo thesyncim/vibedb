@@ -51,7 +51,6 @@ func runClusterVersion(args []string) int {
 
 func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cluster version", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
 	checkPeers := fs.String("check-peers", "", "comma-separated peer versions (e.g. 1.0,1.1 or 1.0..1.1) to validate rolling-upgrade compatibility with this binary")
 	endpointsFlag := fs.String("endpoints", "", "comma-separated live admin/observability HTTP(S) endpoints to probe")
@@ -60,7 +59,7 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 	caCert := fs.String("ca-cert", "", "optional PEM CA certificate for HTTPS --endpoints")
 	clientCert := fs.String("client-cert", "", "optional PEM client certificate for mTLS --endpoints")
 	clientKey := fs.String("client-key", "", "optional PEM client key for mTLS --endpoints")
-	if err := fs.Parse(args); err != nil {
+	if !parseCommandFlags(stderr, fs, "cluster version", args) {
 		return 2
 	}
 
