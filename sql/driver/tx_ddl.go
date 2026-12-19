@@ -1262,6 +1262,31 @@ func (t *tx) stageDropTable(
 }
 
 // visitVisibleTxRows streams every currently visible (key, doc) pair of state.
+// validateVisibleRowsUnique checks that no two rows the transaction sees
+// share a non-null tuple of idx.
+func validateVisibleRowsUnique(state *txTable, idx indexMeta) error {
+	compiled, err := compileUniqueIndexes([]indexMeta{idx})
+	if err != nil {
+		return err
+	}
+	seenTuples := make(map[string]struct{})
+	var tupleBuf []byte
+	return visitVisibleTxRows(state, func(_ string, doc []byte) error {
+		var found bool
+		var kErr error
+		tupleBuf, found, kErr = appendUniqueTupleKey(tupleBuf[:0], doc, compiled[0])
+		if kErr != nil || !found {
+			return kErr
+		}
+		ts := string(tupleBuf)
+		if _, dup := seenTuples[ts]; dup {
+			return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, idx.Name)
+		}
+		seenTuples[ts] = struct{}{}
+		return nil
+	})
+}
+
 // validateVisibleRowsForForeignKeyLocked checks every row the transaction
 // sees in childName against fk's parent, as ALTER TABLE ... ADD FOREIGN KEY
 // does outside a transaction. Parent lookups include the transaction's own
@@ -1704,6 +1729,22 @@ func (t *tx) stageAlterTable(
 		}
 
 	case sqlast.AlterAddConstraint:
+		if alt != nil && (len(alt.PrimaryKey) > 0 || alt.Exclude != nil) {
+			return nil, sqlast.NewFeatureNotSupportedError("ALTER TABLE", 0, "adding a primary key or EXCLUDE constraint inside a transaction is not supported")
+		}
+		if alt != nil && len(alt.UniqueColumns) > 0 {
+			idx, err := uniqueConstraintIndex(definition.Table, alt.NewName, alt.UniqueColumns, nextMeta)
+			if err != nil {
+				return nil, err
+			}
+			if err := d.cluster.validateUniqueIndexLocality(definition.Table, idx.Name, idx.Paths); err != nil {
+				return nil, err
+			}
+			if err := validateVisibleRowsUnique(state, idx); err != nil {
+				return nil, err
+			}
+			nextMeta.Indexes = append(nextMeta.Indexes, idx)
+		}
 		if alt != nil {
 			if alt.ForeignKey != nil {
 				fk, fkErr := buildShadowForeignKeyMeta(definition.Table, nextMeta, *alt.ForeignKey, nextMeta.ForeignKeys, effTables)
@@ -2015,29 +2056,7 @@ func (t *tx) stageCreateIndex(
 
 	// If UNIQUE, validate uniqueness across all currently visible rows in tx.
 	if definition.Unique {
-		compiled, cErr := compileUniqueIndexes([]indexMeta{newIdx})
-		if cErr != nil {
-			return nil, cErr
-		}
-		seenTuples := make(map[string]struct{})
-		var tupleBuf []byte
-		if err := visitVisibleTxRows(state, func(_ string, doc []byte) error {
-			var found bool
-			var kErr error
-			tupleBuf, found, kErr = appendUniqueTupleKey(tupleBuf[:0], doc, compiled[0])
-			if kErr != nil {
-				return kErr
-			}
-			if !found {
-				return nil
-			}
-			ts := string(tupleBuf)
-			if _, dup := seenTuples[ts]; dup {
-				return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, newIdx.Name)
-			}
-			seenTuples[ts] = struct{}{}
-			return nil
-		}); err != nil {
+		if err := validateVisibleRowsUnique(state, newIdx); err != nil {
 			return nil, err
 		}
 	}

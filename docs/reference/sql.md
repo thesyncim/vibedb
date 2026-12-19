@@ -186,10 +186,15 @@ In a file session a temporary table cannot declare a foreign key; in a
 memory session every table, temporary or not, can.
 
 With `ALTER TABLE` you can add, drop or rename a column, change its type,
-set or drop a default or `NOT NULL` constraint, add a named `CHECK` and
-rename the table with `RENAME TO`. Existing rows must already satisfy
-the change: `SET NOT NULL` on a column with an absent value returns
-`23502`, and a type change that stored values do not fit returns `23514`.
+set or drop a default or `NOT NULL` constraint, add a named `CHECK`, a
+`UNIQUE` constraint or a foreign key, and rename the table with
+`RENAME TO`. Existing rows must already satisfy the change: `SET NOT NULL`
+on a column with an absent value returns `23502`, a type change that
+stored values do not fit returns `23514`, a duplicate under a new `UNIQUE`
+constraint returns `23505` and an orphan row under a new foreign key
+returns `23503`. Adding a primary key or an `EXCLUDE` constraint inside a
+transaction, or to a temporary or memory table, returns `0A000`; memory
+and temporary tables also refuse `EXCLUDE` in `CREATE TABLE`.
 For removal, choose `DROP TABLE ... RESTRICT` or `DROP TABLE ... CASCADE`.
 `RESTRICT` returns `2BP01` while a foreign key still references the table. Check [cluster DDL](../api/pgwire.md#protocol-timeouts-and-live-introspection)
 before running an embedded migration through RF3.
