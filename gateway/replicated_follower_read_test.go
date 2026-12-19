@@ -57,6 +57,9 @@ type followerReadTestTransport struct {
 	// staleNotClosed makes every replica refuse a ReadStale leg as not
 	// closed, so the read takes the stale fallback's barrier and follower leg.
 	staleNotClosed bool
+	// staleHistoryLost makes every replica refuse a ReadStale leg as below
+	// its retained AS OF history.
+	staleHistoryLost bool
 	// barrierDelay delays every leader barrier answer.
 	barrierDelay time.Duration
 	// queryRefusal, when set, refuses every query leg with that class.
@@ -160,13 +163,16 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 		floor: inner.ReadAppliedFloor, budget: inner.Deadline, term: req.Fence.Term, cut: inner.ReadCut})
 	value := `"leader"`
 	applied := uint64(30)
-	if inner.ReadPolicy == shardservice.ReadStale && c.staleNotClosed {
+	if inner.ReadPolicy == shardservice.ReadStale && (c.staleNotClosed || c.staleHistoryLost) {
 		state := c.state(member, 5)
 		state.Fence.Term = req.Fence.Term
 		c.mu.Unlock()
+		kind, message := shardservice.ErrorReadCutNotClosed, shardservice.ErrReadCutNotClosed.Error()
+		if c.staleHistoryLost {
+			kind, message = shardservice.ErrorReadHistoryUnavailable, "replicatedstate: as-of history unavailable: 1,0 is below the window floor 9,0"
+		}
 		var encoded bytes.Buffer
-		if err := shardservice.EncodeResponse(&encoded, shardservice.NewErrorResponse(
-			shardservice.ErrorReadCutNotClosed, shardservice.ErrReadCutNotClosed.Error())); err != nil {
+		if err := shardservice.EncodeResponse(&encoded, shardservice.NewErrorResponse(kind, message)); err != nil {
 			return nil, err
 		}
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedQueryResult, HasState: true,
@@ -553,6 +559,32 @@ func TestProfileMutationReadPolicyKeepsWritesOnTheLeader(t *testing.T) {
 	} {
 		if got := (Profile{ReadPolicy: policy}).mutationReadPolicy(); got != want {
 			t.Fatalf("%s mutation policy=%s, want %s", policy, got, want)
+		}
+	}
+}
+
+// TestReplicatedAsOfLostHistoryTriesTheLeaderOnceAndFailsClosed pins the
+// gateway side of the lost-history class: a follower's refusal is followed
+// by exactly one leg on the leader, whose own window may reach further back,
+// and when that refuses too the read fails with ErrReadHistoryUnavailable,
+// never the retryable not-closed error or a latest-state fallback.
+func TestReplicatedAsOfLostHistoryTriesTheLeaderOnceAndFailsClosed(t *testing.T) {
+	executor, client := newFollowerReadTestExecutor(t, time.Second)
+	client.staleHistoryLost = true
+	req := followerReadTestRequest(client.route)
+	req.ReadPolicy, req.ReadAsOf, req.ReadCut = shardservice.ReadStale, true, hlc.Timestamp{WallTime: 1}
+	_, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
+	if !errors.Is(err, ErrReadHistoryUnavailable) || errors.Is(err, ErrReadCutNotClosed) {
+		t.Fatalf("lost-history AS OF read = %v, want ErrReadHistoryUnavailable only", err)
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if len(client.queries) != 2 || client.queries[0].member == client.leader || client.queries[1].member != client.leader {
+		t.Fatalf("legs=%+v, want one follower leg then one leader leg", client.queries)
+	}
+	for _, leg := range client.queries {
+		if leg.policy != shardservice.ReadStale {
+			t.Fatalf("leg %+v fell back from the AS OF cut", leg)
 		}
 	}
 }
