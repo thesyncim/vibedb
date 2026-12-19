@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/hex"
 	"math"
 	"slices"
@@ -510,6 +511,12 @@ func numericCellRawBytes(cell query.Cell, scratch []byte) []byte {
 func numericCellWireSize(cell query.Cell, format int16) (int, error) {
 	var rawBuf [64]byte
 	raw := numericCellRawBytes(cell, rawBuf[:0])
+	var textBuf [96]byte
+	if format == formatText && bytes.IndexAny(raw, "eE") >= 0 {
+		// PostgreSQL prints numeric positionally; the engine's canonical
+		// exponent encoding is internal.
+		raw = query.AppendPositionalNumber(textBuf[:0], raw)
+	}
 	if format == formatText {
 		return len(raw), nil
 	}
@@ -523,6 +530,10 @@ func numericCellWireSize(cell query.Cell, format int16) (int, error) {
 func appendNumericCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
 	var rawBuf [64]byte
 	raw := numericCellRawBytes(cell, rawBuf[:0])
+	var textBuf [96]byte
+	if format == formatText && bytes.IndexAny(raw, "eE") >= 0 {
+		raw = query.AppendPositionalNumber(textBuf[:0], raw)
+	}
 	if format == formatText {
 		if len(raw) > rem {
 			return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")

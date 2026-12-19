@@ -2289,12 +2289,14 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *byteSlab
 		}
 		return Cell{kind: TypeBool, raw: falseBytes}
 	case kindNumber:
+		if value.value.isInt {
+			// An exact int64 result is an integer cell, so clients receive
+			// 12 (and can scan it as int64), not the canonical 1.2e1 text.
+			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(value.value.ival)}
+		}
 		var raw []byte
 		if len(value.value.num) != 0 {
 			raw = arena.appendBytes(value.value.num)
-		} else if value.value.isInt {
-			var buf [32]byte
-			raw = arena.appendBytes(appendInt64ScalarDecimal(buf[:0], value.value.ival))
 		}
 		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
 	case kindString:
