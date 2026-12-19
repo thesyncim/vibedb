@@ -63,14 +63,20 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "concat_ws", true
 		case equalFoldASCII(s, "cosine_distance"):
 			return "cosine_distance", true
+		case equalFoldASCII(s, "current_catalog"):
+			return "current_catalog", true
 		case equalFoldASCII(s, "current_database"):
 			return "current_database", true
 		case equalFoldASCII(s, "current_date"):
 			return "current_date", true
+		case equalFoldASCII(s, "current_role"):
+			return "current_role", true
 		case equalFoldASCII(s, "current_schema"):
 			return "current_schema", true
 		case equalFoldASCII(s, "current_schemas"):
 			return "current_schemas", true
+		case equalFoldASCII(s, "current_time"):
+			return "current_time", true
 		case equalFoldASCII(s, "current_timestamp"):
 			return "current_timestamp", true
 		case equalFoldASCII(s, "current_user"):
@@ -190,6 +196,10 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "left", true
 		case equalFoldASCII(s, "length"):
 			return "length", true
+		case equalFoldASCII(s, "localtime"):
+			return "localtime", true
+		case equalFoldASCII(s, "localtimestamp"):
+			return "localtimestamp", true
 		case equalFoldASCII(s, "levenshtein"):
 			return "levenshtein", true
 		case equalFoldASCII(s, "levenshtein_less_equal"):
@@ -352,11 +362,42 @@ func builtinScalarFuncName(tok token) (string, bool) {
 	return extScalarFuncName(s)
 }
 
-// isNiladicBuiltinScalarFunc reports whether name is a SQL-standard niladic
-// session function that PostgreSQL accepts without parentheses (e.g.
-// SELECT current_user, WHERE owner = session_user).
+// isNiladicBuiltinScalarFunc reports whether name is one of PostgreSQL's
+// SQL-standard value functions (gram.y's SQLValueFunction productions), which
+// are reserved keywords written without parentheses: SELECT current_date,
+// WHERE owner = session_user. current_schema is both a value function and an
+// ordinary function, so current_schema() stays valid too.
 func isNiladicBuiltinScalarFunc(name string) bool {
-	return name == "current_user" || name == "session_user"
+	switch name {
+	case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
+		"current_role", "current_user", "session_user", "current_catalog", "current_schema":
+		return true
+	default:
+		return false
+	}
+}
+
+// sqlValueFuncParens classifies what may follow a SQL value function keyword.
+// CURRENT_TIME, CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP take an
+// optional "(precision)" integer constant; the other keywords take no
+// parentheses at all, exactly as PostgreSQL's grammar has them.
+type sqlValueFuncParens uint8
+
+const (
+	sqlValueFuncNotKeyword sqlValueFuncParens = iota
+	sqlValueFuncNoParens
+	sqlValueFuncPrecision
+)
+
+func sqlValueFuncParenRule(name string) sqlValueFuncParens {
+	switch name {
+	case "current_time", "current_timestamp", "localtime", "localtimestamp":
+		return sqlValueFuncPrecision
+	case "current_date", "current_role", "current_user", "session_user", "current_catalog":
+		return sqlValueFuncNoParens
+	default:
+		return sqlValueFuncNotKeyword
+	}
 }
 
 // atBuiltinScalarFuncCall peeks ahead without mutating parser state to report
@@ -453,6 +494,12 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 		node.Path = path
 		return node, nil
 	}
+	switch sqlValueFuncParenRule(name) {
+	case sqlValueFuncNoParens:
+		return nil, p.errHere(`syntax error at or near "("`)
+	case sqlValueFuncPrecision:
+		return p.parseSQLValueFuncPrecision(name, head)
+	}
 	p.advance() // '('
 	// Nested calls share a stack of pointers. Copy each finished argument
 	// list into the parser arena before restoring the parent frame.
@@ -517,4 +564,38 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 		node.Whens[i] = ScalarWhen{Result: arg, Pos: arg.Pos}
 	}
 	return node, nil
+}
+
+// parseSQLValueFuncPrecision parses the "(n)" precision of CURRENT_TIME,
+// CURRENT_TIMESTAMP, LOCALTIME or LOCALTIMESTAMP. PostgreSQL's grammar takes an
+// integer constant only; the value is range-checked at evaluation, where
+// PostgreSQL also checks it.
+func (p *Parser) parseSQLValueFuncPrecision(name string, head token) (*ScalarExpr, error) {
+	p.advance() // '('
+	if p.tok.kind != tokNumber || !isDecimalDigits(p.tok.text) {
+		return nil, p.errHere("expected an integer precision after " + name + "(")
+	}
+	lit := p.newScalar(ScalarLiteral, p.tok.pos)
+	lit.Value = Operand{Kind: OperandNumber, Text: p.tok.text, Pos: p.tok.pos}
+	p.advance()
+	if err := p.expect(tokRParen, "')' after the precision"); err != nil {
+		return nil, err
+	}
+	node := p.newScalar(ScalarFunc, head.pos)
+	node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
+	node.Whens = p.scalarState().whenRuns.allocDirty(1)
+	node.Whens[0] = ScalarWhen{Result: lit, Pos: lit.Pos}
+	return node, nil
+}
+
+func isDecimalDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

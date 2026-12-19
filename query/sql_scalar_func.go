@@ -148,11 +148,35 @@ func (r *statementScalar) evalFunc(
 			wrote = true
 		}
 		return arenaStringValue(arena, start), nil
-	case "now", "current_timestamp", "clock_timestamp", "statement_timestamp":
+	case "now", "clock_timestamp", "statement_timestamp":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: %s takes no arguments", ErrScalarType, name)
+		}
 		start := len(*arena)
 		*arena = appendCanonicalTimestampUTC(*arena, time.Now())
 		return arenaStringValue(arena, start), nil
+	case "current_timestamp", "localtimestamp", "current_time", "localtime":
+		now, err := r.sqlValueFuncNow(name, argIdx)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		switch name {
+		case "current_time":
+			*arena = appendPGTimeOfDay(*arena, now, true)
+		case "localtime":
+			*arena = appendPGTimeOfDay(*arena, now, false)
+		default:
+			// The session time zone is UTC, so LOCALTIMESTAMP's wall clock
+			// and CURRENT_TIMESTAMP's instant share one canonical spelling;
+			// the node's timestamp kind tells them apart.
+			*arena = appendCanonicalTimestampUTC(*arena, now)
+		}
+		return arenaStringValue(arena, start), nil
 	case "current_date":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: current_date takes no arguments", ErrScalarType)
+		}
 		start := len(*arena)
 		*arena = time.Now().UTC().AppendFormat(*arena, "2006-01-02")
 		return arenaStringValue(arena, start), nil
@@ -450,7 +474,7 @@ func (r *statementScalar) evalFunc(
 			}
 		}
 		return statementScalarValue{value: scalar{kind: kindString, sval: schema}}, nil
-	case "current_database":
+	case "current_database", "current_catalog":
 		if argc != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: current_database takes no arguments", ErrScalarType)
 		}
@@ -461,7 +485,7 @@ func (r *statementScalar) evalFunc(
 			}
 		}
 		return statementScalarValue{value: scalar{kind: kindString, sval: dbName}}, nil
-	case "current_user", "session_user":
+	case "current_user", "session_user", "current_role":
 		if argc != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes no arguments", ErrScalarType, name)
 		}
@@ -4182,4 +4206,67 @@ func formatPGType(oid, typmod int64) string {
 	default:
 		return strconv.FormatInt(oid, 10)
 	}
+}
+
+// sqlValueFuncNow reads the clock for CURRENT_TIME, CURRENT_TIMESTAMP,
+// LOCALTIME and LOCALTIMESTAMP, rounded to the optional precision the way
+// PostgreSQL's AdjustTimestampForTypmod rounds: half away from zero, with
+// precisions above 6 reduced to microseconds.
+func (r *statementScalar) sqlValueFuncNow(name string, argIdx []int32) (time.Time, error) {
+	now := time.Now().UTC()
+	switch len(argIdx) {
+	case 0:
+		return now.Truncate(time.Microsecond), nil
+	case 1:
+	default:
+		return time.Time{}, fmt.Errorf("%w: %s takes at most one precision", ErrScalarType, name)
+	}
+	p, err := requireNumberArg(name, r.values[argIdx[0]])
+	if err != nil {
+		return time.Time{}, err
+	}
+	if p < 0 || p != math.Trunc(p) {
+		return time.Time{}, fmt.Errorf("%w: %s precision must be a non-negative integer", ErrScalarType, name)
+	}
+	if p >= 6 {
+		return now.Truncate(time.Microsecond), nil
+	}
+	unit := time.Second
+	for i := 0; i < int(p); i++ {
+		unit /= 10
+	}
+	return now.Truncate(time.Microsecond).Round(unit), nil
+}
+
+// appendPGTimeOfDay appends t's UTC time of day in PostgreSQL's TIME output
+// format: HH:MM:SS, then the fractional seconds with trailing zeros removed,
+// then "+00" for TIME WITH TIME ZONE in the UTC session zone.
+func appendPGTimeOfDay(dst []byte, t time.Time, withTZ bool) []byte {
+	t = t.UTC()
+	dst = appendTwoDigits(dst, t.Hour())
+	dst = append(dst, ':')
+	dst = appendTwoDigits(dst, t.Minute())
+	dst = append(dst, ':')
+	dst = appendTwoDigits(dst, t.Second())
+	if us := t.Nanosecond() / 1000; us != 0 {
+		var frac [6]byte
+		for i := 5; i >= 0; i-- {
+			frac[i] = byte('0' + us%10)
+			us /= 10
+		}
+		n := 6
+		for n > 0 && frac[n-1] == '0' {
+			n--
+		}
+		dst = append(dst, '.')
+		dst = append(dst, frac[:n]...)
+	}
+	if withTZ {
+		dst = append(dst, "+00"...)
+	}
+	return dst
+}
+
+func appendTwoDigits(dst []byte, v int) []byte {
+	return append(dst, byte('0'+v/10), byte('0'+v%10))
 }

@@ -325,7 +325,7 @@ func timestampReturningFuncKind(name string) sqlast.TimestampTypeKind {
 		"statement_timestamp", "clock_timestamp",
 		"to_timestamp", "make_timestamptz":
 		return sqlast.TimestampTypeWithTZ
-	case "make_timestamp":
+	case "make_timestamp", "localtimestamp":
 		return sqlast.TimestampTypeNoTZ
 	default:
 		return sqlast.TimestampTypeNone
