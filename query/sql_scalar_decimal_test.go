@@ -17,11 +17,13 @@ func TestSQLScalarDecimalArithmeticExact(t *testing.T) {
 		{"add scales", sqlScalarAdd, "0.00000000000000000001", "2.5", "2.50000000000000000001"},
 		{"subtract", sqlScalarSubtract, "1e40", "1", "9999999999999999999999999999999999999999"},
 		{"multiply", sqlScalarMultiply, "123456789.123456789", "0.000000001", "0.123456789123456789"},
-		{"finite divide", sqlScalarDivide, "1", "8", "0.125"},
-		{"zero divide", sqlScalarDivide, "0e999", "7", "0"},
-		{"rounded divide", sqlScalarDivide, "1", "3", "0.3333333333333333333333333333333333"},
-		{"ties even divide", sqlScalarDivide, "5", "2", "2.5"},
-		{"negative divide", sqlScalarDivide, "-10", "4", "-2.5"},
+		{"finite divide", sqlScalarDivide, "1", "8", "0.12500000000000000000"},
+		{"zero divide", sqlScalarDivide, "0e999", "7", "0.00000000000000000000"},
+		{"rounded divide", sqlScalarDivide, "1", "3", "0.33333333333333333333"},
+		{"half away from zero", sqlScalarDivide, "2", "3", "0.66666666666666666667"},
+		{"base-10000 weight", sqlScalarDivide, "10", "4", "2.5000000000000000"},
+		{"select_div_scale divide", sqlScalarDivide, "5", "2", "2.5000000000000000"},
+		{"negative divide", sqlScalarDivide, "-10", "4", "-2.5000000000000000"},
 		{"decimal modulo", sqlScalarModulo, "5.75", "0.5", "0.25"},
 		{"negative modulo", sqlScalarModulo, "-5.75", "0.5", "-0.25"},
 	}
@@ -37,7 +39,8 @@ func TestSQLScalarDecimalArithmeticExact(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := out[start:]; compareNumberBytes(got, []byte(test.want)) != 0 {
+			// Compare spellings: PostgreSQL display scale is part of the result.
+			if got := AppendPositionalNumber(nil, out[start:]); string(got) != test.want {
 				t.Fatalf("%s %s %s = %s, want exact %s",
 					test.left, test.op.String(), test.right, got, test.want)
 			}

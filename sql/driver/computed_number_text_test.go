@@ -23,7 +23,7 @@ func TestComputedNumbersPrintPositionally(t *testing.T) {
 		{`SELECT a*b+0.5 FROM t WHERE id = 2`, "30.5"},
 		{`SELECT CAST(a*10+2 AS TEXT) FROM t WHERE id = 2`, "52"},
 		{`SELECT 1e3::numeric`, "1000"},
-		{`SELECT 120::numeric / 1`, "120"},
+		{`SELECT 120::numeric / 1`, "120.0000000000000000"},
 	} {
 		var got string
 		if err := db.QueryRow(tc.q).Scan(&got); err != nil {

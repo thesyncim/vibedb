@@ -835,6 +835,8 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		var sqlType sqlast.SQLType
 		if _, arithmetic := decimalOperation(expr.Op); arithmetic && !isInterval && tsKind == sqlast.TimestampTypeNone {
+			r.inferParameterOperand(left, right)
+			r.inferParameterOperand(right, left)
 			sqlType = sqlast.ArithmeticType(r.nodes[left].sqlType, r.nodes[right].sqlType)
 		}
 		r.nodes = append(r.nodes, statementScalarNode{
@@ -1372,6 +1374,11 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 			return err
 		}
 		node.bound = classifyLiteral(literal)
+		if node.operand.Kind == sqlast.OperandParam && node.sqlType.IsInteger() {
+			if err := coerceIntegerParameter(node); err != nil {
+				return err
+			}
+		}
 	}
 	for i := range r.deps {
 		dep := &r.deps[i]

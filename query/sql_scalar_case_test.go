@@ -422,9 +422,11 @@ func TestSQLScalarCaseSelectedZeroNumeratorDivisionTerminatesExactly(t *testing.
 	if !cursor.Next() {
 		t.Fatal("missing CASE zero-division row")
 	}
-	for column := 0; column < 2; column++ {
-		if got := string(cursor.Cell(column).JSON()); got != "0" {
-			t.Fatalf("zero division column %d = %s, want canonical 0", column, got)
+	// 0 / 3 is integer division; 0e999 / 7 is numeric division, which keeps
+	// PostgreSQL's select_div_scale of 20 for a zero dividend.
+	for column, want := range []string{"0", "0.00000000000000000000"} {
+		if got := string(cursor.Cell(column).JSON()); got != want {
+			t.Fatalf("zero division column %d = %s, want %s", column, got, want)
 		}
 	}
 	if cursor.Next() {

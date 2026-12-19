@@ -369,8 +369,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 1168 before live ext/WASM evaluation (#675): the program gains one
 		// cold *extEvalState pointer (+8B) plus a 1-byte flag packed into
 		// existing bool padding, allocated lazily only for ext/WASM/vector ops.
-		if got := unsafe.Sizeof(statementScalar{}); got != 1176 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1176", got)
+		// 1176 before PostgreSQL numeric scale: the retained decimal unit
+		// multiplies by table powers of ten and drops its exponent (-32B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 1144 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1144", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)

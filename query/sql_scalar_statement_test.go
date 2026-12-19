@@ -128,7 +128,7 @@ func TestSQLScalarStatementDivisionByZeroPositionAndWarmZeroAlloc(t *testing.T) 
 		if runErr != nil {
 			t.Fatal(runErr)
 		}
-		if !cursor.Next() || string(cursor.Cell(0).Payload()) != "3" || cursor.Next() {
+		if !cursor.Next() || string(cursor.Cell(0).Payload()) != "3.0000000000000000" || cursor.Next() {
 			t.Fatal("unexpected warmed scalar result")
 		}
 	}
@@ -509,7 +509,8 @@ func TestSQLScalarSinglePassPredicateLimitOffsetAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := [][2]string{{`3`, `4`}, {`4`, `2`}}
+	// Untyped JSON operands divide as numeric, with select_div_scale.
+	want := [][2]string{{`3`, `4.0000000000000000`}, {`4`, `2.0000000000000000`}}
 	for i, w := range want {
 		if !cur.Next() {
 			t.Fatalf("missing row %d", i)

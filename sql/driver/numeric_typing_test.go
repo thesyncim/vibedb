@@ -169,3 +169,61 @@ func TestIntegerExpressionColumnTypes(t *testing.T) {
 		t.Fatalf("values = %d %d %d", a, b, d)
 	}
 }
+
+// TestNumericScaleMatchesPostgreSQL pins PostgreSQL 16's numeric display
+// scale: + and - keep the larger operand scale, * the sum of both, and /
+// uses select_div_scale (at least 16 significant digits, never fewer
+// fraction digits than either operand), rounding half away from zero.
+func TestNumericScaleMatchesPostgreSQL(t *testing.T) {
+	db := numericTypingDB(t)
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT 1.5*100, 1.50+1, 1.5e3*0.5, 2.500-1, 7.0%2, -(1.50), 1.50::numeric`,
+			"150.0|2.50|750.0|1.500|1.0|-1.50|1.50"},
+		{`SELECT d/2, d*2, d+1, d-d FROM t WHERE id < 4 ORDER BY id`,
+			"0.75000000000000000000|3.00|2.50|0.00 ; 10.0000000000000000|40|21|0 ; 1.5000000000000000|6|4|0"},
+		{`SELECT 0::numeric/4, 1::numeric/3, 1000000::numeric/3, 0.001/7, 123456789.123/0.0007`,
+			"0.00000000000000000000|0.33333333333333333333|333333.333333333333|0.00014285714285714286|176366841604.28571429"},
+		{`SELECT 1/3.0, 2/3.0, 10.0/4, 120::numeric/1, 10::numeric/4, 5::numeric/6`,
+			"0.33333333333333333333|0.66666666666666666667|2.5000000000000000|120.0000000000000000|2.5000000000000000|0.83333333333333333333"},
+		{`SELECT -2.5::numeric/1, (-5)::numeric/6, 1::numeric/12345678, 99999999::numeric/0.00001`,
+			"-2.5000000000000000|-0.83333333333333333333|0.000000081000006642000545|9999999900000.00000"},
+		{`SELECT 0.5::numeric/3, 1e-20/3`,
+			"0.16666666666666666667|0.0000000000000000000033333333333333333333"},
+	} {
+		got, err := queryRowsText(t, db, tc.q)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.q, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s\n got %s\nwant %s", tc.q, got, tc.want)
+		}
+	}
+}
+
+// TestNumericKeysCompareByValueAcrossScales pins PostgreSQL's numeric
+// equality for keys: 1.50, 1.5 and 1.500 are one value, so DISTINCT,
+// GROUP BY and COUNT(DISTINCT) see one key whatever scale arithmetic kept.
+func TestNumericKeysCompareByValueAcrossScales(t *testing.T) {
+	db, err := sql.Open("vibedb", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mustExec(t, db, `CREATE TABLE n (id INTEGER PRIMARY KEY, x NUMERIC)`)
+	mustExec(t, db, `INSERT INTO n VALUES (1, 1.50), (2, 1.5), (3, 1.500)`)
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT COUNT(DISTINCT x) FROM n`, "1"},
+		{`SELECT COUNT(DISTINCT x + 1) FROM n`, "1"},
+		{`SELECT DISTINCT x + 1 FROM n`, "2.50"},
+		{`SELECT x + 1, COUNT(*) FROM n GROUP BY x + 1`, "2.50|3"},
+		{`SELECT COUNT(*) FROM (SELECT DISTINCT x * 2, 1 FROM n) s`, "1"},
+	} {
+		got, err := queryRowsText(t, db, tc.q)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.q, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s = %s, want %s", tc.q, got, tc.want)
+		}
+	}
+}

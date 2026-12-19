@@ -15,7 +15,6 @@ as in `"a1"`.
 | --- | --- |
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
-| Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
 | Memory sessions | Role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
@@ -514,7 +513,14 @@ in the same way. In an aggregate query include it in `GROUP BY`.
   types, as in PostgreSQL. Two integer operands use integer arithmetic:
   `7 / 2` returns `3` and `-7 / 2` returns `-3`, truncating toward zero,
   and `%` takes the sign of the dividend. A `NUMERIC` operand makes the
-  operation numeric, so `7 / 2.0` and `7::numeric / 2` divide exactly.
+  operation numeric. Numeric results keep PostgreSQL's display scale:
+  `+`, `-` and `%` keep the larger operand scale and `*` adds them, so
+  `1.5 * 100` returns `150.0` and `1.50 - 1.50` returns `0.00`. Numeric
+  division keeps at least 16 significant digits and never fewer fraction
+  digits than either operand, rounding half away from zero: `7 / 2.0`
+  returns `3.5000000000000000` and `5::numeric / 6` returns
+  `0.83333333333333333333`. An operand with no declared type, such as a
+  JSON path or an untyped parameter, is numeric.
   An integer constant is `integer` when it fits 32 bits and `bigint`
   otherwise, and constant arithmetic that overflows its type reports
   `22003`, as `2147483647 + 1` does. A declared integer column holds

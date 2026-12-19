@@ -46,7 +46,7 @@ func TestSQLScalarCastExactValuesRepresentationsAndLazyOwnership(t *testing.T) {
 		t.Fatal("missing CAST row")
 	}
 	wantJSON := []string{
-		`1.23e2`, `true`, `false`, `"true"`, `"12.50"`, `"{\"k\":1}"`,
+		`1.2300e2`, `true`, `false`, `"true"`, `"12.50"`, `"{\"k\":1}"`,
 		`{"b":1,"a":"\u0061","b":2}`,
 	}
 	for i, want := range wantJSON {
@@ -254,7 +254,9 @@ func TestSQLScalarOutputsAreLazyAfterWhereOffsetAndLimit(t *testing.T) {
 			rows := 0
 			for cursor.Next() {
 				rows++
-				if string(cursor.Cell(0).JSON()) != "2" || string(cursor.Cell(1).JSON()) != "5" {
+				// z is an untyped JSON path, so 10 / z is numeric division
+				// with PostgreSQL's select_div_scale: 16 significant digits.
+				if string(cursor.Cell(0).JSON()) != "2" || string(cursor.Cell(1).JSON()) != "5.0000000000000000" {
 					t.Fatalf("admitted row = %s/%s", cursor.Cell(0).JSON(), cursor.Cell(1).JSON())
 				}
 			}
@@ -345,7 +347,7 @@ func TestSQLScalarCastJSONFilteredOffsetBudgetReleaseAndRecovery(t *testing.T) {
 		t.Fatalf("filtered/OFFSET recovery: %v", err)
 	}
 	if !cursor.Next() || string(cursor.Cell(0).JSON()) != "2" ||
-		string(cursor.Cell(1).JSON()) != "5" || cursor.Next() {
+		string(cursor.Cell(1).JSON()) != "5.0000000000000000" || cursor.Next() {
 		t.Fatal("filtered/OFFSET recovery returned the wrong row")
 	}
 	if statement.nested.frame.intermediate.used != 0 {
@@ -475,7 +477,7 @@ func TestSQLPostgreSQLCastPreparedWarmZeroAlloc(t *testing.T) {
 }
 
 var (
-	castWarmNumber   = []byte("1.25e2")
+	castWarmNumber   = []byte("1.2500e2")
 	castWarmJSON     = []byte(`"a\nb"`)
 	castWarmNegative = []byte("-1")
 )

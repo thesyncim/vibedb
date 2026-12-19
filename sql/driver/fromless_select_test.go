@@ -31,8 +31,8 @@ func TestDatabaseSQLFromlessScalarDirectPreparedAndTransaction(t *testing.T) {
 	if err := prepared.QueryRow(true, "2.50").Scan(&value); err != nil {
 		t.Fatal(err)
 	}
-	if value != "2.5" {
-		t.Fatalf("prepared FROM-less value = %q, want 2.5", value)
+	if value != "2.50" {
+		t.Fatalf("prepared FROM-less value = %q, want 2.50", value)
 	}
 
 	tx, err := db.Begin()
