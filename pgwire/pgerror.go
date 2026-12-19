@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"github.com/thesyncim/vibedb/internal/settings"
 	"context"
 	"errors"
 	"reflect"
@@ -399,6 +400,12 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	// a joined, more-specific error selected below does not discard sibling
 	// causes. This defer runs only on the cold error path.
 	defer func() { mapped.withCause(err) }()
+	if spill := (*query.SpillBudgetError)(nil); errors.As(err, &spill) {
+		// The live spill quota is temp_file_limit: PostgreSQL's code and text.
+		def, _ := settings.Lookup(settings.TempFileLimit)
+		return asPGError(&settings.LimitError{What: "temporary file size", Setting: def.Name,
+			Limit: def.FormatInt(spill.Limit / 1024)})
+	}
 	if errors.Is(err, query.ErrResultBudget) ||
 		errors.Is(err, query.ErrIntermediateBudget) ||
 		errors.Is(err, query.ErrAggregateBudget) ||

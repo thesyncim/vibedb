@@ -214,7 +214,7 @@ type BackendSessionWriteLimits interface {
 func (s *session) applyLimitParam(name, value string) bool {
 	switch name {
 	case settings.MaxTransactionWriteKeys, settings.MaxTransactionWriteBytes,
-		settings.MaxStatementsPerSecond, settings.MaxBytesPerSecond:
+		settings.MaxStatementsPerSecond, settings.MaxBytesPerSecond, settings.TempFileLimit:
 	default:
 		return false
 	}
@@ -224,6 +224,13 @@ func (s *session) applyLimitParam(name, value string) bool {
 		return true
 	}
 	switch name {
+	case settings.TempFileLimit:
+		s.tempFileLimit = -1
+		if v.Int >= 0 {
+			s.tempFileLimit = def.Bytes(v.Int)
+		}
+		s.pushTempFileLimit()
+		return true
 	case settings.MaxStatementsPerSecond:
 		s.stmtRate = v.Int
 		s.bindRate()
@@ -240,6 +247,22 @@ func (s *session) applyLimitParam(name, value string) bool {
 	}
 	s.pushWriteLimits()
 	return true
+}
+
+// BackendSessionTempFileLimit receives temp_file_limit in bytes, -1 for
+// unlimited: the bound on the live temporary files of one statement's sorts
+// and groupings.
+type BackendSessionTempFileLimit interface {
+	SetTempFileLimit(bytes int64) error
+}
+
+// pushTempFileLimit hands temp_file_limit to the backend session; negotiate
+// calls it once the session exists, so the unlimited default replaces any
+// backend default.
+func (s *session) pushTempFileLimit() {
+	if setter, ok := s.sql.(BackendSessionTempFileLimit); ok {
+		_ = setter.SetTempFileLimit(s.tempFileLimit)
+	}
 }
 
 // pushWriteLimits hands the cached write limits to the backend session. Before

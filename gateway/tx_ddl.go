@@ -2163,6 +2163,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		ResultRows:        s.rows,
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
+		SpillBytes:        s.tempFileLimit,
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
 	}}

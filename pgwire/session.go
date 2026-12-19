@@ -110,6 +110,8 @@ type session struct {
 	txWriteBytes int64
 	// rate is the role's shared bucket pair while either rate limit is set,
 	// and nil otherwise; see rate_limit.go.
+	// tempFileLimit caches temp_file_limit in bytes, -1 for unlimited.
+	tempFileLimit     int64
 	rate              *roleRate
 	stmtRate          int64
 	byteRate          int64
@@ -1501,6 +1503,7 @@ func (s *session) negotiate(body []byte) error {
 	if s.txWriteKeys != 0 || s.txWriteBytes != 0 {
 		s.pushWriteLimits()
 	}
+	s.pushTempFileLimit()
 	if provider, ok := runtime.(BackendActiveRoleProvider); ok {
 		s.activeRoleSet = provider.ActiveRole() != ""
 	}

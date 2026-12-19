@@ -414,6 +414,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
+			SpillBytes:        s.tempFileLimit,
 			Sequences:         s.sequenceSession(),
 			Extensions:        s.queryExtensions(),
 		}}
@@ -448,6 +449,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
+			SpillBytes:        s.tempFileLimit,
 			Extensions:        s.queryExtensions(),
 		})
 		_ = dtx.Rollback(ctx)
