@@ -14,7 +14,8 @@
 // process's resident memory stays bounded however large the file grows.
 //
 // Any I/O failure poisons the File: that call and every later one return
-// the error. Close removes the file. A File is not safe for concurrent use.
+// the error. Close removes the file. A File is not safe for concurrent use, except that reads (Get, Find)
+// may run concurrently while nothing writes.
 package spill
 
 import (
@@ -68,7 +69,7 @@ type File struct {
 	file    *os.File
 	end     uint64
 	regions [][]byte
-	touched uint64
+	touched atomic.Uint64
 	err     error
 }
 
@@ -203,11 +204,10 @@ func (f *File) unmap(mem []byte) {
 // touch accounts mapped bytes read and trims the resident set once enough
 // have accumulated. Trimming never invalidates a mapping.
 func (f *File) touch(n uint64) {
-	f.touched += n
-	if f.touched < trimBytes {
+	if f.touched.Add(n) < trimBytes {
 		return
 	}
-	f.touched = 0
+	f.touched.Store(0)
 	for _, region := range f.regions {
 		trimRegion(region)
 	}

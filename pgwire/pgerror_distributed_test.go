@@ -2,6 +2,8 @@ package pgwire
 
 import (
 	"fmt"
+	"os"
+	"syscall"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -20,6 +22,7 @@ func TestDistributedTxnErrorSQLStates(t *testing.T) {
 		{"SavepointNotFound", distributedtxn.ErrSavepointNotFound, sqlstateInvalidSavepointSpecification},
 		{"InvalidSavepoint", distributedtxn.ErrInvalidSavepoint, sqlstateInvalidSavepointSpecification},
 		{"TxnLimitExceeded", distributedtxn.ErrTxnLimitExceeded, sqlstateProgramLimitExceeded},
+		{"ScratchDiskFull", fmt.Errorf("spill: %w", &os.PathError{Op: "write", Path: "scratch", Err: syscall.ENOSPC}), sqlstateDiskFull},
 		{"TxnClosed", distributedtxn.ErrTxnClosed, sqlstateNoActiveTransaction},
 		{"TransactionExpired", distributedtxn.ErrTransactionExpired, sqlstateIdleInTransactionTimeout},
 		{"TransactionExpiredWrapped", fmt.Errorf("reaped: %w", distributedtxn.ErrTransactionExpired), sqlstateIdleInTransactionTimeout},

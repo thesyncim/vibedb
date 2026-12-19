@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -278,7 +279,14 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 	if runtime.authority != nil {
 		refresh = runtime.authority.Refresh
 	}
+	// Large transactions spill to unlinked scratch files beside the
+	// gateway's durable state, not to a possibly small temporary volume.
+	scratchDir := ""
+	if runtime.config.CatalogSessionJournal != "" {
+		scratchDir = filepath.Dir(runtime.config.CatalogSessionJournal)
+	}
 	participantStore, err := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
+		ScratchDir:   scratchDir,
 		Catalog:      runtime.holder,
 		Executor:     runtime.replicated,
 		Refresh:      refresh,
@@ -300,6 +308,7 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 		IdleTimeout:  idleTimeout,
 		MaxLifetime:  maxLifetime,
 		ReapInterval: runtime.config.DistributedTxnReapInterval,
+		ScratchDir:   scratchDir,
 	})
 	if err != nil {
 		closeOnErr()

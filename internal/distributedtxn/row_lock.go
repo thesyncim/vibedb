@@ -271,11 +271,11 @@ func (t *InteractiveTxn) AcquireRowLocks(
 			}
 			continue
 		}
-		if err := t.ensureArenaRoomLocked(int64(len(key))); err != nil {
+		span, spanErr := ws.appendBytes(key)
+		if spanErr != nil {
 			t.mu.Unlock()
-			return res, err
+			return res, spanErr
 		}
-		span := ws.appendBytes(key)
 		lidx = len(g.locks)
 		g.locks = append(g.locks, stagedRowLock{
 			key:      span,
@@ -1142,7 +1142,7 @@ func (t *InteractiveTxn) ReadLatest(ctx context.Context, groupID uint64, key []b
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			g := &t.ws.groups[gidx]
 			if widx := t.ws.findWrite(g, key); widx >= 0 {
-				staged := g.writes[widx]
+				staged := g.writes.At(widx)
 				if staged.op == WriteOpDelete {
 					t.mu.Unlock()
 					return nil, false, hlc.Timestamp{}, nil

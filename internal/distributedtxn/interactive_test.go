@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
 	"sync"
@@ -1887,15 +1888,17 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 	}
 }
 
-func TestInteractiveWorkspaceArenaBoundedOnRepeatedOverwrites(t *testing.T) {
+// TestInteractiveWorkspaceSpillsPastItsHeap writes and reads more keys and
+// bytes than the workspace keeps on the heap, overwrites some, rolls part
+// back to a savepoint, and checks every value and the commit.
+func TestInteractiveWorkspaceSpillsPastItsHeap(t *testing.T) {
 	ctx := context.Background()
-	clock := hlc.NewClock(nil, 0)
 	coord, err := NewInteractiveCoordinator(InteractiveConfig{
-		Clock:        clock,
+		Clock:        hlc.NewClock(nil, 0),
 		Decisions:    NewMemoryDecisionStore(),
 		Participants: NewMemoryParticipantStore(),
 		Isolation:    IsolationSerializable,
-		MaxBytes:     256,
+		ScratchDir:   t.TempDir(),
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
@@ -1904,33 +1907,54 @@ func TestInteractiveWorkspaceArenaBoundedOnRepeatedOverwrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	key := []byte("hot-key")
-	val := bytes.Repeat([]byte("x"), 200)
-	// Repeatedly overwriting the same key keeps writeBytes <= MaxBytes (256),
-	// but ws.arena must still reject once it would exceed 4*MaxBytes (1024).
-	succeeded := 0
-	var limitErr error
-	for i := 0; i < 16; i++ {
-		if err := tx.Put(ctx, 1, key, val); err != nil {
-			limitErr = err
-			break
+	n := 2*wsSpillEntries + 100
+	val := bytes.Repeat([]byte("v"), 600)
+	value := func(i, round int) []byte { return append(fmt.Appendf(nil, "%d/%d/", i, round), val...) }
+	for i := 0; i < n; i++ {
+		if err := tx.Put(ctx, uint64(1+i%2), fmt.Appendf(nil, "key-%08d", i), value(i, 0)); err != nil {
+			t.Fatalf("put %d: %v", i, err)
 		}
-		succeeded++
 	}
-	if !errors.Is(limitErr, ErrTxnLimitExceeded) {
-		t.Fatalf("repeated overwrite error = %v, want ErrTxnLimitExceeded (succeeded=%d)", limitErr, succeeded)
+	if tx.ws.sp == nil || len(tx.ws.arena) > wsSpillArenaBytes {
+		t.Fatalf("workspace did not spill: arena %d bytes, spill %v", len(tx.ws.arena), tx.ws.sp != nil)
 	}
-	if succeeded == 0 {
-		t.Fatal("expected at least one Put to succeed before hitting arena cap")
+	if err := tx.Savepoint("sp"); err != nil {
+		t.Fatal(err)
 	}
-	if tx.ws == nil || int64(len(tx.ws.arena)) > 4*256 {
-		t.Fatalf("arena length = %d, exceeds 4*MaxBytes (%d)", len(tx.ws.arena), 4*256)
+	for i := 0; i < n; i += 7 {
+		if err := tx.Put(ctx, uint64(1+i%2), fmt.Appendf(nil, "key-%08d", i), value(i, 1)); err != nil {
+			t.Fatalf("overwrite %d: %v", i, err)
+		}
 	}
-	got, found, err := tx.Read(ctx, 1, key)
-	if err != nil || !found || !bytes.Equal(got, val) {
-		t.Fatalf("Read after arena cap rejection: found=%v err=%v len=%d", found, err, len(got))
+	if err := tx.Put(ctx, 1, []byte("after-savepoint"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.RollbackTo("sp"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i += 13 {
+		got, ok, err := tx.Read(ctx, uint64(1+i%2), fmt.Appendf(nil, "key-%08d", i))
+		if err != nil || !ok || !bytes.Equal(got, value(i, 0)) {
+			t.Fatalf("get %d after rollback = %q, %v, %v", i, got, ok, err)
+		}
+	}
+	if _, ok, _ := tx.Read(ctx, 1, []byte("after-savepoint")); ok {
+		t.Fatal("rolled-back write still visible")
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	// The committed values do not depend on the released scratch file.
+	check, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = check.Rollback(ctx) }()
+	for i := 0; i < n; i += 11 {
+		got, ok, err := check.Read(ctx, uint64(1+i%2), fmt.Appendf(nil, "key-%08d", i))
+		if err != nil || !ok || !bytes.Equal(got, value(i, 0)) {
+			t.Fatalf("read %d after commit = %q, %v, %v", i, got, ok, err)
+		}
 	}
 }
 

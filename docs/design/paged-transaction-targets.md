@@ -6,11 +6,11 @@ Status: the replicated state machine implements paged targets (the
 commands, states, page rows, chain, release, abort, recovery read and
 reopen checks below), and the gateway's interactive participant stages,
 releases and aborts them (see [Gateway](#gateway)). The 256-row cap is
-gone from RF3 transactions, autocommit statements and `COPY`. What
-remains proportional to transaction size is the gateway's in-memory
-write set, bounded by the interactive coordinator's key and byte limits
-(65,536 read and written keys and 64 MiB of written data by default);
-spilling it is the next step.
+gone from RF3 transactions, autocommit statements and `COPY`, and so
+are the coordinator's key and byte limits: the gateway workspace and
+the participant spill past bounded heaps and stream a large group's
+pages from a scratch file. Each page is still one consensus round of at
+most 256 mutations per table, which bounds throughput, not size.
 
 One RF3 transaction used to change at most 256 rows per table per shard
 group (`replicatedstate.MaxDistinctMutations`), and a `COPY` of 257
@@ -192,7 +192,7 @@ Compared with the systems that commit large transactions well:
 | Spanner | Buffered mutations sent at commit | 80,000 mutations per commit |
 | FoundationDB | Whole write set in one commit batch | 10 MB per transaction |
 | TiKV | Pipelined prewrite in batches, primary lock decides | none for large transactions |
-| vibedb | Pages of one command each; chain-rooted vote; paged release | none on the replicated path; gateway write set in memory until spilled |
+| vibedb | Pages of one command each; chain-rooted vote; paged release | none; gateway workspace and participant spill past bounded heaps |
 
 ## Chained digest
 

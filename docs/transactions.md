@@ -256,10 +256,16 @@ of the write set does not fit one replicated command stages it as
 page is one bounded command, the last page votes, and commit or abort
 releases the pages one by one, resuming from durable counters after a
 crash. An autocommit statement or default `COPY` too large for the
-one-request path reruns in its own interactive transaction. The
-gateway holds an interactive transaction's write set in memory, up to
-65,536 read and written keys and 64 MiB of written data by default;
-past that the statement returns `54000`.
+one-request path reruns in its own interactive transaction. An
+interactive transaction has no key or byte limit either. The gateway
+keeps the first 32,768 entries of each workspace structure and 16 MiB
+of keys and values on the heap and moves the rest to an unlinked
+scratch file; a participant streams a large group's pages from another
+one and tracks at most 65,536 keys per group. A snapshot older than a
+streamed commit restarts instead of reading history the gateway did
+not keep. Each page is one consensus round, so a large commit takes
+time in proportion to its size, and the transaction must still finish
+within the coordinator's idle and total lifetimes.
 
 See the staging formats ([records](../sql/driver/staged_commit.go),
 [spill stage](../sql/driver/tx_stage.go)) and their crash tests
