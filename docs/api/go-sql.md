@@ -117,7 +117,7 @@ go run ./cmd/bun-example
 ```
 
 Use Bun's PostgreSQL dialect with a `database/sql` pool. Start with
-`bun.NewDB(driver.OpenMemory(), pgdialect.New())`. For a local file, pass the
+`bun.NewDB(driver.OpenMemory(), pgdialect.New())`. For a file catalog, pass the
 pool returned by `driver.OpenPool(path)`. For a cluster, use the
 [pgdriver connector](pgwire.md#bun-connections). Close the Bun database when
 finished. It owns the pool.
