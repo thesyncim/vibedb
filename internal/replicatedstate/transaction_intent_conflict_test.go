@@ -24,6 +24,19 @@ func applyTransactionCommandCode(
 	if err := machine.AdmitCommand(command); err != nil {
 		t.Fatalf("admit transaction at %d: %v", index, err)
 	}
+	return applyProposedTransactionCommandCode(t, machine, index, command)
+}
+
+// applyProposedTransactionCommandCode applies an entry already in the log,
+// skipping leader admission: a follower, or an entry proposed before a
+// state change that admission would now refuse.
+func applyProposedTransactionCommandCode(
+	t testing.TB,
+	machine *Machine,
+	index uint64,
+	command []byte,
+) (uint32, TransactionCompletionResult, error) {
+	t.Helper()
 	if _, err := machine.ApplyNormal(normalMeta(index), command); err != nil {
 		t.Fatalf("apply transaction at %d: %v", index, err)
 	}

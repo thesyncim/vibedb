@@ -994,6 +994,14 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		if transactionPlan.command.refusal != nil {
 			return transactionPlan.command.refusal
 		}
+		// A direct apply that would only cast the drain's no vote is refused
+		// before proposal: nothing enters the log, so an exclusive drain
+		// (schema DDL, topology step) keeps the exact applied cut it fenced,
+		// and the proposer retries the same request once the drain ends.
+		// Apply still records the vote for an entry proposed before the drain.
+		if transactionPlan.drainVote && !transactionPlan.command.exactDuplicate {
+			return ErrRouteGateDraining
+		}
 		if transactionPlan.command.resultCode == ResultStaleFence {
 			return ErrStaleCommand
 		}
