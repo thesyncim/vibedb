@@ -69,11 +69,8 @@ over the PostgreSQL endpoint returns `53100` with `gateway: SQL request
 was not admitted by this invocation`, followed by `vibedb: resource
 watermark exceeded: disk free-space floor breached`.
 
-**Known defect:** inside `BEGIN`, the same `INSERT` reports `INSERT 0 1`
-and the refusal arrives at `COMMIT` as `40003` (`distributed transaction
-commit outcome unknown`, then the same disk message). Nothing was
-written. [Troubleshooting](../operations/troubleshooting.md) has the
-recovery.
+Inside `BEGIN`, the same `INSERT` reports `INSERT 0 1`, and `COMMIT`
+returns `53100` with the same disk message. Nothing was written.
 
 The memory sample refreshes at most once per 250 ms. Linux uses
 `RssAnon`. If unavailable, the process estimates an upper bound from
