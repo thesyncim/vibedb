@@ -150,6 +150,11 @@ server  56 44 01 00  0b 00 00 00 | 00  01 00 00 00  02 00 00 00  39 39
 The request has 17 body bytes. The reply has 11, including the state.
 The last two bytes are ASCII digits because result cells use JSON.
 
+A capture of the [Go client](../../remote.go) on a server that advertises
+previews shows the same reply and the same request body. Its opcode byte
+is `14`, because that client sets the [preview](#optional-cursor-previews)
+nibble on every Query.
+
 ## Decode a query reply
 
 1. Read the session state and check the status.
