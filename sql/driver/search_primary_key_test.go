@@ -104,5 +104,69 @@ func TestSearchWithPrimaryKeyPredicates(t *testing.T) {
 				t.Errorf("in transaction, %s = %v, want %v", tc.sql, got, tc.want)
 			}
 		}
+
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Locking reads re-fetch the locked rows by primary key; the search
+		// still parses against the table's index, and inside a transaction
+		// with staged rows against their text too.
+		for _, q := range []string{
+			`SELECT id FROM docs WHERE body ==> 'luxury' AND id IN ('d1', 'd2') FOR UPDATE SKIP LOCKED`,
+			`SELECT id FROM docs WHERE body ==> 'luxury' AND id = 'd2' FOR UPDATE`,
+		} {
+			var got []string
+			rows, err := db.Query(q)
+			if err != nil {
+				t.Errorf("%s: %v", q, err)
+				continue
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, id)
+			}
+			rows.Close()
+			if !slices.Equal(got, []string{"d2"}) {
+				t.Errorf("%s = %v, want [d2]", q, got)
+			}
+		}
+		locking, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locking.Rollback()
+		if _, err := locking.Exec(`INSERT INTO docs (id, body) VALUES ('d5', 'luxury boathouse')`); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			sql  string
+			want []string
+		}{
+			{`SELECT id FROM docs WHERE body ==> 'luxury' FOR UPDATE SKIP LOCKED`, []string{"d2", "d3", "d5"}},
+			{`SELECT id FROM docs WHERE body ==> 'boathou*' FOR UPDATE SKIP LOCKED`, []string{"d5"}},
+		} {
+			var got []string
+			rows, err := locking.Query(tc.sql)
+			if err != nil {
+				t.Errorf("staged %s: %v", tc.sql, err)
+				continue
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, id)
+			}
+			rows.Close()
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("staged %s = %v, want %v", tc.sql, got, tc.want)
+			}
+		}
 	})
 }

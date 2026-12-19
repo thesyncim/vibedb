@@ -147,6 +147,15 @@ func (s Source) WithFullTextSnapshot(snapshot *durable.Snapshot) Source {
 	return s
 }
 
+// BindPointFullTextOverlay names the transaction overlay for the next
+// execution of a point source carrying [Source.WithFullTextSnapshot]. The
+// staged rows' text is indexed beside the snapshot's tin index, so a search
+// over rows a transaction wrote parses against their terms too. The binding
+// applies to exactly one execution and is cleared when it returns.
+func (e *Exec) BindPointFullTextOverlay(overlay FileOverlay) {
+	e.pointOverlay = overlay
+}
+
 var sqlUnit struct {
 	once    sync.Once
 	segment store.Segment
@@ -474,6 +483,9 @@ type Exec struct {
 	// pointMatchesBound reports that this execution bound its ==> slots for
 	// a primary-key point source against the table's durable snapshot.
 	pointMatchesBound bool
+	// pointOverlay is the transaction overlay a point source's ==> slots
+	// parse against beside the snapshot, for one execution only.
+	pointOverlay FileOverlay
 }
 
 // Release drops every buffer e retains, returning it to its zero state.
@@ -627,11 +639,19 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 		return err
 	}
 	e.pointMatchesBound = false
+	overlay := e.pointOverlay
+	e.pointOverlay = nil
 	if (src.kind == sourceSegment || src.kind == sourceValidatedRaw) && p.matchCount > 0 && src.file != nil {
 		// Parse against the table's tin builds for statistics and SCORE(),
 		// but never prune candidates: the router speaks durable slots, not
 		// the fetched rows' positions. Every fetched row is rechecked.
-		if err := p.bindFileMatches(&e.Workspace, src.file, durable.DatabaseSnapshot{}); err != nil {
+		var err error
+		if overlay != nil {
+			err = p.bindFileOverlayMatches(&e.Workspace, src.file, overlay)
+		} else {
+			err = p.bindFileMatches(&e.Workspace, src.file, durable.DatabaseSnapshot{})
+		}
+		if err != nil {
 			return err
 		}
 		e.Workspace.matchTinRouter = nil
