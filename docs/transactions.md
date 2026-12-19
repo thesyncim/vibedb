@@ -244,8 +244,37 @@ chunks before it durable. A crash leaves each table at its newest
 checkpoint, never at a mixture of states, and reopening replays from the
 newest fence. On this development machine, under load, this makes the
 copy 3.3 times faster than syncing every 64-row chunk (`BenchmarkTxStageApply`).
-The copy is now limited by CPU, because every 64-row chunk rebuilds the
-leaves it touches.
+
+A table with no secondary index and no unique index is copied bottom-up
+in key order instead of in 64-row chunks (`durable.Table.IngestSorted`).
+Before the commit record is written, `COMMIT` gives each such table an
+apply order. If every new key arrived above the previous one (a `COPY` or
+an `INSERT` of increasing keys), first-write order is already key order.
+Otherwise `COMMIT` sorts the rows inside the staging file: runs of up to
+one million 32-byte records (key prefix, row position) are sorted in one
+reused buffer, written to the file, and merged in one pass into an order
+region of 8 bytes per row. The runs are released after the merge. The
+order region is synced with the rest of the file, so fences count sorted
+positions and recovery resumes in the same order.
+
+The copy then walks the table and the sorted rows together:
+
+- A leaf whose key range no row touches is kept as it is, by reference.
+- Rows past the end of a full leaf become new leaves spliced in after it,
+  each encoded once.
+- A leaf that rows land inside is merged with them and re-encoded once,
+  and its old pages and overflow chains are retired.
+- A tablet that runs out of leaf identities moves its trailing leaves to
+  new right-sibling tablets by copying their pages, without re-encoding.
+
+Each step publishes one generation. Inside the copy's redo-owned window
+these generations are not synced one by one: the table checkpoint before
+each fence makes them durable together, and retired pages are reused only
+after that checkpoint. The table is in final form when `COMMIT` returns.
+No later compaction or vacuum is needed.
+
+Tables with secondary or unique indexes, columnar tables, and tables in a
+checkpoint group still take the 64-row chunk path.
 
 | Crash point | Result on reopen |
 | --- | --- |

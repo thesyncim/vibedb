@@ -21,7 +21,13 @@ type residentBucketBranch struct {
 	leaf   *residentBucketLeaf     // populated only after seven radix nibbles
 	locals *residentTabletLocalSet // populated at the 20-bit tablet prefix
 	bytes  int                     // owned bytes in this immutable subtree
+	// owner marks a node private to one replaceMany batch, which edits it
+	// in place until the batch publishes. Published nodes are never edited.
+	owner *residentBucketBatch
 }
+
+// residentBucketBatch is the identity of one replaceMany edit.
+type residentBucketBatch struct{ _ byte }
 
 type residentBucketLeaf struct {
 	present uint16
@@ -403,4 +409,112 @@ func residentBucketRecountBytes(node *residentBucketBranch) int {
 	}
 	node.bytes = total
 	return total
+}
+
+// replaceMany removes old and inserts repl as one persistent edit. Every
+// branch on a touched path is copied once per batch, not once per entry, so
+// replacing a tablet's k leaves costs O(k) node edits, not O(k * depth)
+// copies.
+func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *residentBucketIndex {
+	batch := new(residentBucketBatch)
+	own := func(node *residentBucketBranch) *residentBucketBranch {
+		if node != nil && node.owner == batch {
+			return node
+		}
+		next := &residentBucketBranch{owner: batch}
+		if node != nil {
+			next.child = node.child
+			if node.leaf != nil {
+				leaf := *node.leaf
+				next.leaf = &leaf
+			}
+			if node.locals != nil {
+				locals := *node.locals
+				next.locals = &locals
+			}
+		}
+		return next
+	}
+	root := own(indexRoot(index))
+	count := indexCount(index)
+	edit := func(bucket BucketID, entry residentRouteEntry, insert bool) {
+		node := root
+		for depth := uint8(0); depth < 7; depth++ {
+			nibble := residentBucketNibble(bucket, depth)
+			child := node.child[nibble]
+			if child == nil && !insert {
+				return
+			}
+			child = own(child)
+			node.child[nibble] = child
+			node = child
+			if depth == 4 {
+				_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
+				if insert {
+					if node.locals == nil {
+						node.locals = &residentTabletLocalSet{}
+					}
+					node.locals.words[localID>>6] |= uint64(1) << (localID & 63)
+				} else if node.locals != nil {
+					node.locals.words[localID>>6] &^= uint64(1) << (localID & 63)
+				}
+			}
+		}
+		if node.leaf == nil {
+			if !insert {
+				return
+			}
+			node.leaf = &residentBucketLeaf{}
+		}
+		bit := uint16(1) << residentBucketNibble(bucket, 7)
+		present := node.leaf.present&bit != 0
+		if insert {
+			if !present {
+				count++
+			}
+			node.leaf.present |= bit
+			node.leaf.entry[residentBucketNibble(bucket, 7)] = entry
+		} else if present {
+			count--
+			node.leaf.present &^= bit
+			node.leaf.entry[residentBucketNibble(bucket, 7)] = residentRouteEntry{}
+		}
+	}
+	for _, entry := range old {
+		edit(mustResidentCellBucket(entry.cell), residentRouteEntry{}, false)
+	}
+	for _, entry := range repl {
+		edit(mustResidentCellBucket(entry.cell), entry, true)
+	}
+	root = residentBucketSettle(root, batch)
+	next := &residentBucketIndex{root: root, count: count}
+	next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
+	next.bytes = residentBucketOwnedBytes(root) + int(unsafe.Sizeof(*next))
+	return next
+}
+
+// residentBucketSettle prunes the batch's emptied private nodes and recounts
+// their bytes. Shared nodes keep their counts.
+func residentBucketSettle(node *residentBucketBranch, batch *residentBucketBatch) *residentBucketBranch {
+	if node == nil || node.owner != batch {
+		return node
+	}
+	empty := true
+	for i, child := range node.child {
+		node.child[i] = residentBucketSettle(child, batch)
+		if node.child[i] != nil {
+			empty = false
+		}
+	}
+	if node.leaf != nil && node.leaf.present == 0 {
+		node.leaf = nil
+	}
+	if node.locals != nil && residentTabletLocalEmpty(node.locals) {
+		node.locals = nil
+	}
+	if empty && node.leaf == nil && node.locals == nil {
+		return nil
+	}
+	residentBucketRecountBytes(node)
+	return node
 }

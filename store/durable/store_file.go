@@ -550,6 +550,13 @@ type Table struct {
 	// mutated image.
 	primaryLeafMutationScratch *storeio.PrimaryLeafMutationScratch
 	primaryUnifiedBuilder      *storeio.UnifiedPrimaryLeafBuilder
+	// ingest is IngestSorted's reusable workspace. ingestDeferFlush skips the
+	// per-generation flush of ingest publications inside a redo-owned window,
+	// and structuralCountDelta carries a stager's document-count change into
+	// commitPrimaryStructural.
+	ingest                     *ingestWorkspace
+	ingestDeferFlush           bool
+	structuralCountDelta       int64
 	primaryUnifiedIndexScratch []vibejson.IndexEntry
 	primaryUnifiedCanonical    []byte
 	primaryUnifiedCanonicalWS  storeio.CanonicalWorkspace

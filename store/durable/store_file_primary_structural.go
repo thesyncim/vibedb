@@ -53,6 +53,7 @@ const (
 	structuralEmptyReclaim
 	structuralMacroSplit
 	structuralMerge
+	structuralIngest
 )
 
 // structuralLeaf is one enumerated current leaf of a tablet: its stable
@@ -901,6 +902,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}()
 	c.retireScratch = c.retireScratch[:0]
 	c.retireRefScratch = c.retireRefScratch[:0]
+	c.structuralCountDelta = 0
 	c.resetStructuralExactLocked()
 
 	finalLeaves, retiredLeaves, localized, err := stage(tx)
@@ -1313,6 +1315,8 @@ stageStructuralExactAndState:
 		)
 	}
 	nextDocCount := state.root.DocumentCount
+	docCountDelta += c.structuralCountDelta
+	c.structuralCountDelta = 0
 	if docCountDelta > 0 {
 		nextDocCount += uint64(docCountDelta)
 	} else if docCountDelta < 0 {
@@ -1434,7 +1438,11 @@ stageStructuralExactAndState:
 		c.primaryCheckpointBase = nextState
 		return nil
 	}
-	if c.deferredCanonicalLane() {
+	// Sorted ingest inside a redo-owned window is the exception: it publishes
+	// only structural generations, no ordinary mutation runs between them,
+	// and IngestSorted flushes the last one before it returns. The caller's
+	// redo log covers a crash before that flush.
+	if c.deferredCanonicalLane() && !(kind == structuralIngest && c.ingestDeferFlush) {
 		return c.flushPublishedPhysicalLocked()
 	}
 	return nil
