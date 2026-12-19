@@ -40,6 +40,11 @@ const (
 	// OutcomeMemoryPressure is a pre-admission refusal when the node's Raft
 	// memory share cannot hold the proposal. Nothing entered Raft.
 	OutcomeMemoryPressure
+	// OutcomeRouteGateDraining is a pre-admission refusal of a direct apply
+	// while the group's route gate is draining: the command would only cast
+	// the drain's no vote. Nothing entered Raft, and the leader that refused
+	// it still leads; the proposer waits for the drain to end.
+	OutcomeRouteGateDraining
 )
 
 // Outcome is detached fixed-width result metadata for one exact proposal
@@ -91,6 +96,8 @@ func (outcome Outcome) Err() error {
 		return ErrProposalAbandoned
 	case OutcomeMemoryPressure:
 		return nodemem.ErrRaftMemory
+	case OutcomeRouteGateDraining:
+		return replicatedstate.ErrRouteGateDraining
 	default:
 		return ErrWaiterPending
 	}
@@ -98,7 +105,8 @@ func (outcome Outcome) Err() error {
 
 func infrastructureOutcome(outcome OutcomeCode) bool {
 	switch outcome {
-	case OutcomeProposalRefused, OutcomeNotLeader, OutcomeProposalAbandoned, OutcomeMemoryPressure:
+	case OutcomeProposalRefused, OutcomeNotLeader, OutcomeProposalAbandoned, OutcomeMemoryPressure,
+		OutcomeRouteGateDraining:
 		return true
 	default:
 		return false
@@ -135,6 +143,8 @@ func outcomeCode(err error) (OutcomeCode, bool) {
 		return OutcomeAdmissionBound, true
 	case errors.Is(err, replicatedstate.ErrExecutionPinRefused):
 		return OutcomeExecutionPinRefused, true
+	case errors.Is(err, replicatedstate.ErrRouteGateDraining):
+		return OutcomeRouteGateDraining, true
 	default:
 		return OutcomePending, false
 	}

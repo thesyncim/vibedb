@@ -55,8 +55,11 @@ type postgresDirectSlot struct {
 	reference    gateway.ReplicatedIssuerReference
 	pending      *postgresDirectPending
 	pendingBuf   postgresDirectPending
-	queries      [1]gateway.Query
-	rng          *randv2.ChaCha8
+	// rebound is the retained recipe re-bound to the current serving route
+	// while a refused identity is re-driven as a fresh invocation.
+	rebound gateway.DurableSQLDirectPlan
+	queries [1]gateway.Query
+	rng     *randv2.ChaCha8
 }
 
 // Only single-Raft-group autocommit requests use this pool. Direct issuer
@@ -639,23 +642,47 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 		}
 		// Never mint a new identity for a write the cluster may already hold
 		// when the original one can still settle it. While the logical route
-		// is unchanged (a replica move or ownership advance, not a split),
-		// re-drive this exact identity through direct recovery: the target's
-		// durable transaction control returns the retained outcome if the
-		// refused-looking attempt was in fact admitted, or applies it once.
-		// A new identity on the same route would turn such an attempt into a
-		// duplicate write (an IndexConflict on the client's own row).
+		// is unchanged (a replica move, an ownership advance or a route-gate
+		// drain, not a split), re-drive this exact identity and recipe on the
+		// current route: the target's durable transaction control returns the
+		// retained outcome if an earlier attempt was in fact admitted, or
+		// applies it once. A new identity on the same route would turn such an
+		// attempt into a duplicate write (an IndexConflict on the client's own
+		// row).
+		//
+		// A re-drive is a fresh invocation for as long as every invocation of
+		// the identity returned a validated pre-admission refusal: each such
+		// refusal speaks for its own invocation, so together they prove the
+		// identity admitted nothing. Only once an invocation ends with an
+		// uncertain outcome does the identity switch to recovery (prior
+		// unknown), whose refusals can no longer prove anything. Without that
+		// distinction a write refused for a whole drain would be reported as
+		// outcome-unknown (40003) instead of as not executed (40001).
 		if current, prepareErr := p.prepare(ctx, id, queries); prepareErr == nil && current != nil &&
 			gateway.DirectMutationRecoverableRoute(plan.Target.Route, current.Target.Route) {
-			slot.pendingBuf = postgresDirectPending{identity: id, queries: queries, plan: plan, unknown: true}
-			slot.pending = &slot.pendingBuf
+			mayBeAdmitted := false
 			for {
+				slot.rebound = *plan
+				slot.rebound.CatalogGeneration = current.CatalogGeneration
+				slot.rebound.Target.Route = current.Target.Route
+				drive := &slot.rebound
+				if mayBeAdmitted {
+					// Recovery rebinds the route itself, from the original recipe.
+					drive = plan
+				}
+				slot.pendingBuf = postgresDirectPending{identity: id, queries: queries, plan: drive, unknown: mayBeAdmitted}
+				slot.pending = &slot.pendingBuf
 				result, err = p.resolve(ctx, slot)
-				if err == nil || !postgresDirectRecoveryRefused(err) || !time.Now().Before(admissionDeadline) {
+				// resolve keeps the slot pending exactly when this invocation's
+				// outcome is uncertain.
+				mayBeAdmitted = mayBeAdmitted || slot.pending != nil
+				retry := mayBeAdmitted && postgresDirectRecoveryRefused(err) ||
+					!mayBeAdmitted && postgresDirectPreAdmissionRetry(err)
+				if err == nil || !retry || !time.Now().Before(admissionDeadline) {
 					break
 				}
 				// Every retry reuses this identity, so waiting for the route to
-				// converge cannot duplicate the write.
+				// converge, or for a drain to end, cannot duplicate the write.
 				timer := time.NewTimer(preAdmissionWriteRetryDelay(admissionRefusals))
 				admissionRefusals++
 				select {
@@ -664,6 +691,21 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 					return nil, true, errors.Join(err, ctx.Err())
 				case <-timer.C:
 				}
+				if mayBeAdmitted {
+					continue
+				}
+				next, nextErr := p.prepare(ctx, id, queries)
+				if nextErr != nil || next == nil || !gateway.DirectMutationRecoverableRoute(plan.Target.Route, next.Target.Route) {
+					// The route left this group (a split) while every invocation
+					// was refused: nothing was admitted, so the statement is
+					// re-planned under a new identity below.
+					break
+				}
+				current = next
+			}
+			if slot.pending == nil && errors.Is(err, gateway.ErrDurableSQLNotAdmitted) &&
+				postgresDirectPreAdmissionRetry(err) && time.Now().Before(admissionDeadline) {
+				continue
 			}
 			if !errors.Is(err, gateway.ErrDurableSQLAborted) {
 				return result, true, err

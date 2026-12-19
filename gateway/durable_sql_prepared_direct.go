@@ -286,13 +286,15 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 			shardservice.ReplicatedRefusalProposalRefused,
 			shardservice.ReplicatedRefusalMemoryPressure, shardservice.ReplicatedRefusalDiskPressure,
 			shardservice.ReplicatedRefusalFrameBudget,
-			shardservice.ReplicatedRefusalRowLocked, shardservice.ReplicatedRefusalDeadlock:
+			shardservice.ReplicatedRefusalRowLocked, shardservice.ReplicatedRefusalDeadlock,
+			shardservice.ReplicatedRefusalRouteGateDraining:
 			// This invocation has a validated pre-admission refusal. An earlier
 			// invocation of the same durable recipe may still be unresolved.
 			err = errors.Join(ErrDurableSQLNotAdmitted, err)
 		}
 	}
 	if errors.Is(err, ErrDurableSQLNotAdmitted) && executor.planner != nil &&
+		!errors.Is(err, ErrReplicatedRouteGateDraining) &&
 		(errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, raftserve.ErrProposalRefused)) {
 		// Only a certified catalog refresh can authorize a newly planned write.
 		// This retained recipe remains unchanged, including on recovery after an
