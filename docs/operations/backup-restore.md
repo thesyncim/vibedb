@@ -97,6 +97,10 @@ snapshot [rewound to that time](../design/as-of-reads.md#backup-at-a-timestamp).
 A transaction still prepared at that time, or committed after it, is absent
 from every group. Each leader reads its data twice, so budget two scans of
 the logical data.
+A shard process streams at most `max_source_concurrent` groups at once
+(the prepare commands write 2). Further groups on that node wait for a
+slot, so a node leading many groups lengthens the backup instead of
+failing it; set `--timeout` accordingly.
 
 `--snapshot-timestamp <unix nanoseconds>`, with an optional
 `--snapshot-logical <tick>`, names the time yourself. Prefer the default.
@@ -124,7 +128,7 @@ parentheses.
 | `inconsistent HLC snapshot timestamp: published snapshot timestamp ... differs from requested` | The ID already published a backup at another `--snapshot-timestamp`. | Use a new ID. |
 | `gateway: catalog changed during backup collection: 3 attempts exhausted` | A split, merge, move or schema change kept invalidating the list of groups. Nothing was recorded. | Wait for the topology change to finish. Retry with the same ID. |
 | `was submitted at catalog generation N, now M; use a new backup_id` | The ID is recorded against an older catalog. | Start a new backup with a new ID. |
-| `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. The shard backup service returns the same error when all of its stream slots are busy; that case was not reproduced. | [Release](#list-and-release-backups) a backup you no longer need. If the repository is under its limits, retry when no other backup is running. |
+| `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. | [Release](#list-and-release-backups) a backup you no longer need. |
 | `vibedb-gateway: backup operator unavailable` | The gateway has no backup repository, or it rejected the request. | Check the `-backup-repository` options and the profile's capability. |
 
 When the gateway chose the time, the first two reasons end with

@@ -107,7 +107,17 @@ func resolveConsistentTimestamp(ctx context.Context, sources []ConsistentArtifac
 		if src.ProbeClock == nil {
 			return hlc.Timestamp{}, fmt.Errorf("%w: group %d has no clock probe", ErrConsistentTimestamp, i)
 		}
-		probe, err := src.ProbeClock(ctx)
+		var probe ClockProbeResult
+		var err error
+		for busy := 0; ; busy++ {
+			probe, err = src.ProbeClock(ctx)
+			if !errors.Is(err, ErrSourceBusy) {
+				break
+			}
+			if err = waitSourceSlot(ctx, busy); err != nil {
+				break
+			}
+		}
 		if err != nil {
 			return hlc.Timestamp{}, err
 		}

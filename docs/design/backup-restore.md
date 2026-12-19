@@ -153,7 +153,11 @@ so a restarted replica needs one again before taking requests.
   works.
 - A shard process admits as many concurrent backup streams as its
   replica-control manifest's `max_source_concurrent` allows, and the
-  prepare commands write 2. A stream beyond that is refused at once.
+  prepare commands write 2. A request beyond that gets a typed busy
+  refusal before any artifact byte, and the gateway waits for a slot with
+  jittered backoff (2 ms doubling to 250 ms) bounded only by the request
+  timeout, so a node leading many exported groups slows the backup
+  instead of failing it.
 
 ## Tests that pin this design
 
@@ -163,6 +167,7 @@ so a restarted replica needs one again before taking requests.
 | [`TestCollectConsistentLiveCoordinatesSharedHLCSnapshot`](../../internal/clusterbackup/consistent_test.go) | Every group's cut is certified at one timestamp under one companion certificate. |
 | [`TestAsOfArtifactCapturesCrossGroupTransactionAllOrNone`](../../internal/replicatedstate/as_of_artifact_test.go) | A transaction across groups is in every rewound artifact or in none. |
 | [`TestRF3ExplicitTimestampBackupArmsHistory`](../../cmd/vibedb-shard/rf3_backup_explicit_timestamp_test.go) | An explicit timestamp starts each group's history itself and is refused up front, naming the floor, only when it is below retained history. |
+| [`TestRF3BackupWaitsForTheShardsStreamSlots`](../../cmd/vibedb-shard/rf3_backup_source_busy_test.go) | Three groups on one shard that admits two streams still back up: the third export waits for a slot. |
 | [`TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp`](../../internal/gatewayruntime/backup_consistent_test.go) | A refused timestamp is discarded and a fresh one is probed, within the retry bound. |
 | [`TestBackupCatalogDriftExhaustsBudgetWithNamedError`](../../internal/gatewayruntime/backup_drift_test.go) | Catalog drift discards the drafts, and three attempts end with the named error. |
 | [`TestRepositoryCrashBoundariesNeverExposePartialPublicationOrReleasedBackup`](../../internal/clusterbackup/repository_test.go) | A crash at each durable step leaves either no backup, a published one or a finished release. |

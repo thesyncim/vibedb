@@ -8,9 +8,11 @@ import (
 	"hash"
 	"io"
 	"math"
+	"math/rand/v2"
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -229,11 +231,24 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 			maxArtifact:   r.limits.MaxArtifactBytes,
 			reservedTotal: &reservedBytes,
 		}
-		cut, exportErr := source.Exporter.Export(exportCtx, LiveRequest{
-			Operation:    operation,
-			Group:        source.Group,
-			SourceMember: source.SourceMember,
-		}, writer)
+		var cut GroupCut
+		var exportErr error
+		for busy := 0; ; busy++ {
+			cut, exportErr = source.Exporter.Export(exportCtx, LiveRequest{
+				Operation:    operation,
+				Group:        source.Group,
+				SourceMember: source.SourceMember,
+			}, writer)
+			// A shard whose stream slots are all in use refuses before any
+			// artifact byte; wait for a slot rather than fail the backup.
+			if !errors.Is(exportErr, ErrSourceBusy) || writer.written != 0 || writer.boundErr != nil {
+				break
+			}
+			if waitErr := waitSourceSlot(exportCtx, busy); waitErr != nil {
+				exportErr = waitErr
+				break
+			}
+		}
 		syncErr := file.Sync()
 		closeErr := file.Close()
 		var digest [sha256.Size]byte
@@ -494,4 +509,29 @@ func (r *BackupRepository) commitLiveTable(
 	r.artifacts += groupCount
 	r.diskBytes += totalBytes
 	return cloneCertificate(stored), true, nil
+}
+
+const (
+	sourceSlotInitialWait = 2 * time.Millisecond
+	sourceSlotMaxWait     = 250 * time.Millisecond
+)
+
+// waitSourceSlot paces retries against a shard whose backup stream slots are
+// busy: exponential from sourceSlotInitialWait to sourceSlotMaxWait, with
+// jitter so waiters on one shard spread out. Only ctx bounds the wait, so the
+// coordinator's concurrency adapts to whatever the shard admits.
+func waitSourceSlot(ctx context.Context, attempt int) error {
+	wait := sourceSlotMaxWait
+	if attempt < 8 {
+		wait = min(sourceSlotInitialWait<<attempt, sourceSlotMaxWait)
+	}
+	wait = wait/2 + rand.N(wait/2+1)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-timer.C:
+		return nil
+	}
 }
