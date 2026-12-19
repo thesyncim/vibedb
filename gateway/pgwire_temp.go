@@ -57,9 +57,15 @@ func (s *postgresSession) ensureTempSession(ctx context.Context) (*driver.Sessio
 		_ = ts.SetIntermediateLimit(s.intermediate)
 	}
 	if s.state == driver.SessionInTransaction {
-		if err := ts.Begin(ctx, driver.TxOptions{ReadOnly: s.txReadOnly}); err != nil {
+		if err := ts.Begin(ctx, driver.TxOptions{ReadOnly: s.txBeganReadOnly}); err != nil {
 			_ = ts.Close()
 			return nil, err
+		}
+		if s.txReadOnly != s.txBeganReadOnly {
+			if err := ts.SetTransactionReadOnly(s.txReadOnly); err != nil {
+				_ = ts.Close()
+				return nil, err
+			}
 		}
 		for _, sp := range s.tempSavepointNames {
 			if err := ts.Savepoint(ctx, sp); err != nil {

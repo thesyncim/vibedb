@@ -65,10 +65,16 @@ type txListenOp struct {
 	channel string
 }
 
+// txNotifySavepoint is one open savepoint of the transaction block: the
+// pending notifications and listens it can roll back to, and the access mode
+// in force when it was created, which RELEASE and ROLLBACK TO restore as
+// PostgreSQL restores XactReadOnly at subtransaction end. A non-empty stack
+// means the block is inside a subtransaction.
 type txNotifySavepoint struct {
 	name        string
 	notifyCount int
 	listenCount int
+	readOnly    bool
 }
 
 // notifyCommand is a decoded LISTEN, UNLISTEN, or NOTIFY statement.
@@ -436,22 +442,30 @@ func (s *session) recordNotifySavepoint(name string) {
 		name:        name,
 		notifyCount: len(s.txPendingNotifies),
 		listenCount: len(s.txPendingListens),
+		readOnly:    s.transactionReadOnly,
 	})
 }
 
-func (s *session) releaseNotifySavepoint(name string) {
+// releaseNotifySavepoint pops name and every later savepoint, reporting the
+// access mode in force when name was created.
+func (s *session) releaseNotifySavepoint(name string) (readOnly, found bool) {
 	for i := len(s.txNotifySavepoints) - 1; i >= 0; i-- {
 		if strings.EqualFold(s.txNotifySavepoints[i].name, name) {
+			readOnly = s.txNotifySavepoints[i].readOnly
 			clear(s.txNotifySavepoints[i:])
 			s.txNotifySavepoints = s.txNotifySavepoints[:i]
-			return
+			return readOnly, true
 		}
 	}
+	return false, false
 }
 
-func (s *session) rollbackNotifySavepoint(name string) {
+// rollbackNotifySavepoint discards what followed name, keeping name itself,
+// and reports the access mode in force when name was created.
+func (s *session) rollbackNotifySavepoint(name string) (readOnly, found bool) {
 	for i := len(s.txNotifySavepoints) - 1; i >= 0; i-- {
 		if strings.EqualFold(s.txNotifySavepoints[i].name, name) {
+			readOnly = s.txNotifySavepoints[i].readOnly
 			keepNotifies := s.txNotifySavepoints[i].notifyCount
 			if keepNotifies < len(s.txPendingNotifies) {
 				clear(s.txPendingNotifies[keepNotifies:])
@@ -467,9 +481,10 @@ func (s *session) rollbackNotifySavepoint(name string) {
 				clear(s.txNotifySavepoints[i+1:])
 				s.txNotifySavepoints = s.txNotifySavepoints[:i+1]
 			}
-			return
+			return readOnly, true
 		}
 	}
+	return false, false
 }
 
 func (s *session) executeListen(cmd *notifyCommand) error {

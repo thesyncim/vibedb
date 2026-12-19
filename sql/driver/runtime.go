@@ -378,6 +378,29 @@ func (s *Session) Begin(ctx context.Context, options TxOptions) error {
 	return nil
 }
 
+// SetTransactionReadOnly changes the open transaction's access mode in place,
+// keeping its work, as SET TRANSACTION READ ONLY does after a query. Once
+// read-only, every later write fails with ErrReadOnlyTransaction. Read-write
+// can only be restored to a transaction that began read-write.
+func (s *Session) SetTransactionReadOnly(readOnly bool) error {
+	if s == nil || s.conn == nil || s.state != SessionInTransaction {
+		return ErrNoTransaction
+	}
+	if t := s.conn.tx; t != nil {
+		if !readOnly && t.readOnly {
+			return fmt.Errorf("%w: a transaction that began read-only cannot become read-write",
+				ErrReadOnlyTransaction)
+		}
+		t.accessReadOnly = readOnly
+		return nil
+	}
+	if s.conn.temps == nil || !s.conn.temps.inTx {
+		return ErrNoTransaction
+	}
+	s.conn.temps.txReadOnly = readOnly
+	return nil
+}
+
 // BeginPinnedRead begins a read-only Repeatable Read transaction for one
 // prepared SELECT, leasing snapshots only for the statement's executable
 // closure instead of every table in the database. The isolation guarantee

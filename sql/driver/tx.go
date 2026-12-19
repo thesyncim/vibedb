@@ -137,6 +137,7 @@ type tx struct {
 	refreshStaged        map[string]*txTable
 	savepoints           []savepointFrame
 	readOnly             bool
+	accessReadOnly       bool // see refusesWrites
 	isolation            IsolationLevel
 	done                 bool
 	staged               []stagedTxMutation
@@ -181,6 +182,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 	}
 	transaction.native = native
 	transaction.conn, transaction.readOnly, transaction.isolation, transaction.done = c, options.ReadOnly, isolation, false
+	transaction.accessReadOnly = false
 	if isolation == IsolationReadCommitted {
 		// Read Committed owns no table leases, overlays, or conflict-clock
 		// registrations until a statement names a physical dependency. The
@@ -708,6 +710,14 @@ func joinRefreshError(primary, cleanup error) error {
 		return primary
 	}
 	return errors.Join(primary, cleanup)
+}
+
+// refusesWrites reports whether the transaction is read-only, from BEGIN or
+// from a later SET TRANSACTION READ ONLY (accessReadOnly). accessReadOnly only
+// refuses writes: readOnly also shapes what the transaction leased and
+// registered at BEGIN, so it never changes after BEGIN.
+func (t *tx) refusesWrites() bool {
+	return t.readOnly || t.accessReadOnly
 }
 
 func (t *tx) markSerializableRead(name string) {
@@ -1346,7 +1356,7 @@ func (t *tx) execMutationCore(
 	if err := t.conn.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
-	if t.readOnly {
+	if t.refusesWrites() {
 		return nil, ErrReadOnlyTransaction
 	}
 	if prepared != nil {

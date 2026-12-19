@@ -68,7 +68,7 @@ func (s *Session) ApplyGlobalIndexMutation(
 	if s.state != SessionInTransaction || s.conn.tx == nil {
 		return false, ErrNoTransaction
 	}
-	if s.conn.tx.readOnly {
+	if s.conn.tx.refusesWrites() {
 		return false, s.fail(ErrReadOnlyTransaction)
 	}
 	if relation == "" || indexID == 0 || incarnation == 0 ||

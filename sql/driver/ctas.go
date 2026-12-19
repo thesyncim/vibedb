@@ -18,7 +18,7 @@ func (c *conn) execCreateTableAsSelect(
 	if ct == nil || ct.AsQuerySQL == "" {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE AS requires a SELECT query")
 	}
-	if c.tx != nil && c.tx.readOnly {
+	if c.tx != nil && c.tx.refusesWrites() {
 		return nil, ErrReadOnlyTransaction
 	}
 	// Check IF NOT EXISTS before executing the source query.

@@ -635,7 +635,7 @@ func (t *tx) execDDLStatement(
 	if err := t.conn.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
-	if t.readOnly {
+	if t.refusesWrites() {
 		return nil, ErrReadOnlyTransaction
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -2328,7 +2328,7 @@ func (t *tx) execViewDDL(
 	if prepared.analyze != nil {
 		return nil, ErrDDLInTransaction
 	}
-	if t.readOnly {
+	if t.refusesWrites() {
 		return nil, ErrReadOnlyTransaction
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -2803,7 +2803,7 @@ func (t *tx) execSequenceDDL(
 	if prepared == nil {
 		return nil, fmt.Errorf("vibedb: missing prepared sequence DDL")
 	}
-	if t.readOnly {
+	if t.refusesWrites() {
 		return nil, ErrReadOnlyTransaction
 	}
 	if err := contextCheckpoint(ctx); err != nil {

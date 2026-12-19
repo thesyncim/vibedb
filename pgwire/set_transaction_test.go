@@ -3,8 +3,10 @@ package pgwire
 import "testing"
 
 // SET TRANSACTION and SET SESSION CHARACTERISTICS AS TRANSACTION admit exactly
-// the modes BEGIN admits. SET TRANSACTION changes the open block only before
-// it has run a statement; the session form sets the defaults later BEGINs use.
+// the modes BEGIN admits. SET TRANSACTION changes the open block's isolation
+// only before it has run a query; the session form sets the defaults later
+// BEGINs use. gateway's TestPostgreSQLSetTransactionStateChecksMatchPostgres
+// pins every PostgreSQL state check on both backends.
 func TestSetTransactionModesMatchBegin(t *testing.T) {
 	c := connect(t)
 	show := func(name string) string {
@@ -16,7 +18,11 @@ func TestSetTransactionModesMatchBegin(t *testing.T) {
 		return string(rows[0][0])
 	}
 
-	expectError(t, c.query(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`), sqlstateNoActiveTransaction)
+	// Outside a block PostgreSQL warns (25P01) and changes nothing.
+	execSimpleExpectTag(t, c, `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`, "SET")
+	if got := show("transaction_isolation"); got != "read committed" {
+		t.Fatalf("transaction_isolation after SET TRANSACTION outside a block = %q", got)
+	}
 
 	execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
 	execSimpleExpectTag(t, c, `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY`, "SET")
