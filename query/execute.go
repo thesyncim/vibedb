@@ -629,13 +629,22 @@ func (w *Workspace) keepCandidates(rows []int) {
 // runInto executes p, overwriting dst while retaining its column and cell
 // capacity. Callers must not reuse dst or w concurrently.
 func (p *plan) runInto(dst *Result, s *store.Segment, w *Workspace, workers int) error {
+	return p.runSegmentInto(dst, s, w, workers, false)
+}
+
+// runSegmentInto is runInto for a caller that may already have bound the
+// plan's ==> slots, as a primary-key point source does against its table's
+// durable snapshot.
+func (p *plan) runSegmentInto(dst *Result, s *store.Segment, w *Workspace, workers int, matchesBound bool) error {
 	if err := w.checkCanceled(); err != nil {
 		return err
 	}
 	// A bare segment carries no index catalog, so ==> has nothing to parse
-	// against here; the snapshot sources bind before reaching this path.
-	if err := rejectTinMatch(p, "a bare segment"); err != nil {
-		return err
+	// against here unless the caller bound it from a snapshot.
+	if !matchesBound {
+		if err := rejectTinMatch(p, "a bare segment"); err != nil {
+			return err
+		}
 	}
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
 		return prepareResult(dst, p, 0)

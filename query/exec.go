@@ -135,6 +135,18 @@ func FromSegment(s *store.Segment) Source {
 	return Source{kind: sourceSegment, payload: unsafe.Pointer(s)}
 }
 
+// WithFullTextSnapshot names the durable snapshot whose tin indexes a point
+// source's ==> predicates parse against. Point sources ([FromSegment],
+// [FromValidatedRaw]) hold the rows a primary-key read fetched but no index
+// catalog; with this snapshot each ==> binds as it does over [FromFile] and
+// rechecks every fetched row. Other sources are returned unchanged.
+func (s Source) WithFullTextSnapshot(snapshot *durable.Snapshot) Source {
+	if s.kind == sourceSegment || s.kind == sourceValidatedRaw {
+		s.file = snapshot
+	}
+	return s
+}
+
 var sqlUnit struct {
 	once    sync.Once
 	segment store.Segment
@@ -458,6 +470,10 @@ type Exec struct {
 	// instead of allocating a fresh table on every RunInto.
 	overlayDocs  store.Segment
 	overlayMerge snapshotOverlayMerge
+
+	// pointMatchesBound reports that this execution bound its ==> slots for
+	// a primary-key point source against the table's durable snapshot.
+	pointMatchesBound bool
 }
 
 // Release drops every buffer e retains, returning it to its zero state.
@@ -610,6 +626,17 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 	if err := e.Workspace.buildCorrelationNeedles(); err != nil {
 		return err
 	}
+	e.pointMatchesBound = false
+	if (src.kind == sourceSegment || src.kind == sourceValidatedRaw) && p.matchCount > 0 && src.file != nil {
+		// Parse against the table's tin builds for statistics and SCORE(),
+		// but never prune candidates: the router speaks durable slots, not
+		// the fetched rows' positions. Every fetched row is rechecked.
+		if err := p.bindFileMatches(&e.Workspace, src.file, durable.DatabaseSnapshot{}); err != nil {
+			return err
+		}
+		e.Workspace.matchTinRouter = nil
+		e.pointMatchesBound = true
+	}
 	switch src.kind {
 	case sourceSegment:
 		docs := (*store.Segment)(src.payload)
@@ -623,7 +650,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 		if pages != nil {
 			return pages.reduce(p, docs, e)
 		}
-		return p.runInto(&e.Result, docs, &e.Workspace, e.Options.Workers)
+		return p.runSegmentInto(&e.Result, docs, &e.Workspace, e.Options.Workers, e.pointMatchesBound)
 	case sourceValidatedRaw:
 		raw := (*ValidatedRawSource)(src.payload)
 		if raw == nil || len(raw.value) == 0 {

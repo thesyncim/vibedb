@@ -153,6 +153,9 @@ compare equal. Sorting and grouping use the type order
 `Match(path, tinql)` needs an indexed source. A bare segment or validated
 raw source has no index catalog and returns `query: ==> full-text match
 is not supported over a bare segment; query an in-memory table snapshot`.
+To search rows fetched by primary key, pass the table's durable snapshot
+with `source.WithFullTextSnapshot(snapshot)`: the search parses against
+that snapshot's `tin` index and rechecks each fetched row.
 
 A statement run with the wrong number of arguments returns `query:
 statement has 1 placeholder(s) and 0 argument(s) were bound`.

@@ -128,3 +128,10 @@ func (set *statementSetSQL) catalogCapabilities(
 		joins:    set.joins,
 	}
 }
+
+// UsesFullText reports whether the statement's WHERE holds a ==> predicate.
+// A primary-key point read then supplies the table's durable snapshot with
+// [Source.WithFullTextSnapshot] so the search parses against its tin index.
+func (s *Statement) UsesFullText() bool {
+	return s != nil && s.tree != nil && countSelectExprMatches(s.tree.Where) > 0
+}
