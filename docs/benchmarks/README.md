@@ -360,6 +360,7 @@ run `go test ./store/durable -run '^$' -bench '^BenchmarkFileCloseReservation$' 
 - Run the [allocation gate](../../bench/gate/README.md) to compare a patch against its Git base.
 - Use the [competitive suite](../../bench/competitive/README.md) for cross-engine runs. Check [coverage](../../bench/competitive/COVERAGE.md) and [published results](../../bench/competitive/RESULTS.md) separately.
 - Exercise faults across real processes with [RF3 chaos](../../bench/rf3chaos/README.md).
+- Run the [LexSimplex workload](../../bench/lexsimplex/README.md) for temporal ranges, text indexes and joins over generated legal text, or against a PostgreSQL 16 database holding the same data.
 
 ## CI fixtures
 
