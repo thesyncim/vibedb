@@ -26,15 +26,13 @@ const (
 	// is zero. It ensures abandoned interactive transactions cannot hold
 	// participant intents, pin SafeGCTimestamp, or stall split/move barriers
 	// indefinitely without disrupting normal interactive clients.
+	// The window restarts on every operation, so a long statement or commit
+	// that keeps making progress is never cut off; there is no total-lifetime
+	// bound.
 	DefaultDistributedTxnIdleTimeout = 5 * time.Minute
 
-	// DefaultDistributedTxnMaxLifetime is the safe production default for
-	// InteractiveCoordinator.MaxLifetime when Config.DistributedTxnMaxLifetime
-	// is zero.
-	DefaultDistributedTxnMaxLifetime = 30 * time.Minute
-
 	// DisableDistributedTxnTimeout explicitly disables coordinator-level
-	// IdleTimeout or MaxLifetime expiration in Config.
+	// IdleTimeout expiration in Config.
 	DisableDistributedTxnTimeout = -1
 )
 
@@ -299,14 +297,12 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 	}
 
 	idleTimeout := resolveDistributedTxnTimeout(runtime.config.DistributedTxnIdleTimeout, DefaultDistributedTxnIdleTimeout)
-	maxLifetime := resolveDistributedTxnTimeout(runtime.config.DistributedTxnMaxLifetime, DefaultDistributedTxnMaxLifetime)
 	distCoord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock:        runtime.exec.HLCClock(),
 		Decisions:    decisions,
 		Participants: participantStore,
 		Isolation:    distributedtxn.IsolationSerializable,
 		IdleTimeout:  idleTimeout,
-		MaxLifetime:  maxLifetime,
 		ReapInterval: runtime.config.DistributedTxnReapInterval,
 		ScratchDir:   scratchDir,
 	})

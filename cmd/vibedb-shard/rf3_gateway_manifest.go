@@ -13,8 +13,8 @@ import (
 )
 
 type rf3ServeNodeRuntimeOps struct {
-	MetricsHTTPListenAddress string
-	FrontendDrainGracePeriod time.Duration
+	MetricsHTTPListenAddress          string
+	FrontendDrainGracePeriod          time.Duration
 	MaxMemoryBytes                    uint64
 	MinFreeDiskBytes                  uint64
 	DiskWatermarkPath                 string
@@ -27,7 +27,6 @@ type rf3ServeNodeRuntimeOps struct {
 	ControllerLeaseKey                string
 	ControllerLeaseTTL                time.Duration
 	DistributedTxnIdleTimeout         time.Duration
-	DistributedTxnMaxLifetime         time.Duration
 	PGIdleInTransactionSessionTimeout time.Duration
 	PGStatementTimeout                time.Duration
 }

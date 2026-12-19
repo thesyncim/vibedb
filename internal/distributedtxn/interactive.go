@@ -25,7 +25,7 @@ const (
 	DefaultIntentConflictRetries = 4
 
 	// DefaultReapInterval caps the automatic background reaper sweep interval
-	// when ReapInterval is unset and IdleTimeout or MaxLifetime is configured.
+	// when ReapInterval is unset and IdleTimeout is configured.
 	DefaultReapInterval = time.Second
 
 	minAutoReapInterval = 10 * time.Millisecond
@@ -61,7 +61,7 @@ var (
 
 	// ErrTransactionExpired is returned when operating on or committing an
 	// interactive transaction that was aborted by the coordinator reaper after
-	// exceeding its configured IdleTimeout or MaxLifetime.
+	// exceeding its configured IdleTimeout.
 	ErrTransactionExpired = errors.New("distributed transaction expired")
 
 	// ErrTxnRestartRequired is returned when a read encounters a version inside
@@ -134,17 +134,16 @@ type InteractiveConfig struct {
 
 	// IdleTimeout, when > 0, bounds how long an interactive transaction may
 	// remain open without activity before ReapExpired aborts it. Zero disables
-	// idle expiration.
+	// idle expiration. Expiry follows progress, never age: every operation on
+	// the transaction restarts the window, and a transaction in the middle of
+	// an operation or a commit is never reaped, so a statement or commit that
+	// runs for hours is not cut off. There is deliberately no total-lifetime
+	// bound.
 	IdleTimeout time.Duration
 
-	// MaxLifetime, when > 0, bounds the total wall/monotonic lifetime of an
-	// interactive transaction regardless of ongoing activity before ReapExpired
-	// aborts it. Zero disables lifetime expiration.
-	MaxLifetime time.Duration
-
 	// ReapInterval configures the background reaper sweep period used by
-	// StartReaper. When zero, an interval is derived from IdleTimeout and
-	// MaxLifetime, clamped to [10ms, DefaultReapInterval].
+	// StartReaper. When zero, an interval is derived from IdleTimeout,
+	// clamped to [10ms, DefaultReapInterval].
 	ReapInterval time.Duration
 
 	// Now provides the clock used for transaction start/activity timestamps and
@@ -230,7 +229,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	if cfg.Clock == nil || cfg.Decisions == nil || cfg.Participants == nil {
 		return nil, ErrInvalidConfig
 	}
-	if cfg.IdleTimeout < 0 || cfg.MaxLifetime < 0 || cfg.ReapInterval < 0 {
+	if cfg.IdleTimeout < 0 || cfg.ReapInterval < 0 {
 		return nil, ErrInvalidConfig
 	}
 	if cfg.MaxGroups <= 0 {
@@ -283,20 +282,14 @@ func (c *InteractiveCoordinator) now() time.Time {
 }
 
 func (c *InteractiveCoordinator) reaperEnabled() bool {
-	return c != nil && (c.cfg.IdleTimeout > 0 || c.cfg.MaxLifetime > 0)
+	return c != nil && c.cfg.IdleTimeout > 0
 }
 
 func (c *InteractiveCoordinator) effectiveReapInterval() time.Duration {
 	if c.cfg.ReapInterval > 0 {
 		return c.cfg.ReapInterval
 	}
-	var minBound time.Duration
-	if c.cfg.IdleTimeout > 0 {
-		minBound = c.cfg.IdleTimeout
-	}
-	if c.cfg.MaxLifetime > 0 && (minBound == 0 || c.cfg.MaxLifetime < minBound) {
-		minBound = c.cfg.MaxLifetime
-	}
+	minBound := c.cfg.IdleTimeout
 	if minBound <= 0 {
 		return DefaultReapInterval
 	}
@@ -312,9 +305,6 @@ func (c *InteractiveCoordinator) effectiveReapInterval() time.Duration {
 
 func (c *InteractiveCoordinator) isExpiredAt(tx *InteractiveTxn, now time.Time) bool {
 	lifetime := now.Sub(tx.startedAt)
-	if c.cfg.MaxLifetime > 0 && lifetime >= c.cfg.MaxLifetime {
-		return true
-	}
 	if c.cfg.IdleTimeout > 0 {
 		idle := lifetime - time.Duration(tx.lastActivityOffsetNS.Load())
 		if idle >= c.cfg.IdleTimeout {
@@ -470,14 +460,6 @@ func (c *InteractiveCoordinator) IdleTimeout() time.Duration {
 	return c.cfg.IdleTimeout
 }
 
-// MaxLifetime returns the configured interactive transaction maximum lifetime (0 if disabled).
-func (c *InteractiveCoordinator) MaxLifetime() time.Duration {
-	if c == nil {
-		return 0
-	}
-	return c.cfg.MaxLifetime
-}
-
 func (c *InteractiveCoordinator) cleanupParticipantTxn(txnID uint64) {
 	if c == nil || txnID == 0 {
 		return
@@ -489,7 +471,7 @@ func (c *InteractiveCoordinator) cleanupParticipantTxn(txnID uint64) {
 
 // StartReaper starts an optional background goroutine that periodically sweeps
 // expired transactions via ReapExpiredContext until ctx is canceled or Close is
-// called. Calling StartReaper when neither IdleTimeout nor MaxLifetime is
+// called. Calling StartReaper when IdleTimeout is not
 // configured, when a reaper is already active, or after Close is a no-op.
 func (c *InteractiveCoordinator) StartReaper(ctx context.Context) {
 	if !c.reaperEnabled() {
@@ -547,7 +529,7 @@ func (c *InteractiveCoordinator) Close() error {
 	return nil
 }
 
-// ReapExpired identifies active transactions past IdleTimeout or MaxLifetime at
+// ReapExpired identifies active transactions past IdleTimeout at
 // now (skipping any transaction currently mid-Commit), aborts them cleanly,
 // releases any staged participant intents on dirty groups, removes them from the
 // active map so SafeGCTimestamp advances immediately, and marks them expired so
@@ -1352,7 +1334,7 @@ func (t *InteractiveTxn) DetachCompleted() bool {
 }
 
 // Expired reports whether the transaction was aborted by the coordinator
-// reaper after exceeding IdleTimeout or MaxLifetime.
+// reaper after exceeding IdleTimeout.
 func (t *InteractiveTxn) Expired() bool {
 	return t != nil && txnLifecycleState(t.state.Load()) == txnExpired
 }

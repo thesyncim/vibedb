@@ -264,8 +264,11 @@ scratch file; a participant streams a large group's pages from another
 one and caches the state of 65,536 keys per group, evicting older ones. A snapshot older than a
 streamed commit restarts instead of reading history the gateway did
 not keep. Each page is one consensus round, so a large commit takes
-time in proportion to its size, and the transaction must still finish
-within the coordinator's idle and total lifetimes.
+time in proportion to its size. Expiry follows progress, not age: the
+coordinator aborts a transaction only after it makes no progress for
+the idle timeout (five minutes by default), every operation restarts
+that window, and a running statement or commit is never cut off. There
+is no total-lifetime limit.
 
 See the staging formats ([records](../sql/driver/staged_commit.go),
 [spill stage](../sql/driver/tx_stage.go)) and their crash tests

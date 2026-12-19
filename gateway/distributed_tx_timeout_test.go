@@ -22,7 +22,6 @@ import (
 func newDistributedPGWireTimeoutHarness(
 	t *testing.T,
 	idleTimeout time.Duration,
-	maxLifetime time.Duration,
 	reapInterval time.Duration,
 	pgOpts pgwire.Options,
 ) *distributedPGWireTestHarness {
@@ -59,7 +58,6 @@ func newDistributedPGWireTimeoutHarness(
 		Participants: adapter,
 		Isolation:    distributedtxn.IsolationSerializable,
 		IdleTimeout:  idleTimeout,
-		MaxLifetime:  maxLifetime,
 		ReapInterval: reapInterval,
 	})
 	if err != nil {
@@ -154,7 +152,7 @@ func TestDistributedPGWireCoordinatorIdleTimeoutReapsAndReturns25P03(t *testing.
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newDistributedPGWireTimeoutHarness(t, 60*time.Millisecond, 0, 10*time.Millisecond, pgwire.Options{})
+			h := newDistributedPGWireTimeoutHarness(t, 60*time.Millisecond, 10*time.Millisecond, pgwire.Options{})
 			sessA := openSQLDiagnosticWireSession(t, h.server)
 			sessB := openSQLDiagnosticWireSession(t, h.server)
 
@@ -221,15 +219,15 @@ func TestDistributedPGWireCoordinatorIdleTimeoutReapsAndReturns25P03(t *testing.
 	}
 }
 
-func TestDistributedPGWireActiveTxnResetsIdleTimerUntilMaxLifetime(t *testing.T) {
-	h := newDistributedPGWireTimeoutHarness(t, 80*time.Millisecond, 260*time.Millisecond, 10*time.Millisecond, pgwire.Options{})
+func TestDistributedPGWireActiveTxnNeverExpiresWhileProgressing(t *testing.T) {
+	h := newDistributedPGWireTimeoutHarness(t, 80*time.Millisecond, 10*time.Millisecond, pgwire.Options{})
 	sess := openSQLDiagnosticWireSession(t, h.server)
 
-	// Active transaction making progress every 25ms stays alive past IdleTimeout (80ms)
-	// and commits cleanly before MaxLifetime (260ms).
+	// A transaction making progress every 25ms lives for many idle windows
+	// (80ms each) and commits cleanly: expiry follows progress, not age.
 	wireRequireOK(t, sess.query(t, `BEGIN`), 'T')
 	wireRequireOK(t, sess.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 1)`, h.leftKey)), 'T')
-	for step := 0; step < 5; step++ {
+	for step := 0; step < 24; step++ {
 		time.Sleep(25 * time.Millisecond)
 		wireRequireOK(t, sess.query(t, fmt.Sprintf(`UPDATE messages SET n = %d WHERE id = '%s'`, step+2, h.leftKey)), 'T')
 	}
@@ -237,36 +235,11 @@ func TestDistributedPGWireActiveTxnResetsIdleTimerUntilMaxLifetime(t *testing.T)
 	if h.coord.ReapedCount() != 0 {
 		t.Fatalf("active txn was spuriously reaped: ReapedCount = %d", h.coord.ReapedCount())
 	}
-
-	// Second transaction keeps making progress past MaxLifetime (260ms) -> MUST be reaped.
-	wireRequireOK(t, sess.query(t, `BEGIN`), 'T')
-	wireRequireOK(t, sess.query(t, fmt.Sprintf(`UPDATE messages SET n = 100 WHERE id = '%s'`, h.leftKey)), 'T')
-	deadline := time.Now().Add(2 * time.Second)
-	expiredSeen := false
-	for time.Now().Before(deadline) {
-		time.Sleep(30 * time.Millisecond)
-		msgs := sess.query(t, fmt.Sprintf(`UPDATE messages SET n = 101 WHERE id = '%s'`, h.leftKey))
-		if len(msgs['E']) > 0 {
-			fields := sqlDiagnosticErrorFields(t, msgs)
-			if fields['C'] != "25P03" {
-				t.Fatalf("MaxLifetime error SQLSTATE = %q, want 25P03", fields['C'])
-			}
-			expiredSeen = true
-			break
-		}
-	}
-	if !expiredSeen {
-		t.Fatal("active transaction was not reaped after exceeding MaxLifetime")
-	}
-	wireRequireOK(t, sess.query(t, `ROLLBACK`), 'I')
-	if h.coord.ActiveTxnCount() != 0 || h.coord.ReapedCount() < 1 {
-		t.Fatalf("post-MaxLifetime active=%d reaped=%d", h.coord.ActiveTxnCount(), h.coord.ReapedCount())
-	}
 }
 
 func TestDistributedPGWireSessionIdleInTxTimeoutAbortsImmediately(t *testing.T) {
 	// Coordinator reaper disabled so ONLY per-session idle_in_transaction_session_timeout acts.
-	h := newDistributedPGWireTimeoutHarness(t, 0, 0, 0, pgwire.Options{})
+	h := newDistributedPGWireTimeoutHarness(t, 0, 0, pgwire.Options{})
 	sess := openSQLDiagnosticWireSession(t, h.server)
 
 	wireRequireOK(t, sess.query(t, `SET idle_in_transaction_session_timeout = '40ms'`), 'I')
@@ -307,7 +280,7 @@ func TestDistributedPGWireSessionIdleInTxTimeoutAbortsImmediately(t *testing.T) 
 }
 
 func TestDistributedPGWireStatementTimeoutCancelsReadWriteAndCommit(t *testing.T) {
-	h := newDistributedPGWireTimeoutHarness(t, 0, 0, 0, pgwire.Options{})
+	h := newDistributedPGWireTimeoutHarness(t, 0, 0, pgwire.Options{})
 
 	var blockRead atomic.Bool
 	var blockStage atomic.Bool
