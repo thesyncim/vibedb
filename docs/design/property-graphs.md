@@ -109,10 +109,15 @@ exceed that allowance, the gateway reads one owner at a time.
 
 ### Read replicated indexes today
 
-The [replicated gateway](../../gateway/live_graph.go) needs strong
-autocommit reads and permission to read both tables. Commit the route
-change before asking for the next distance. The edge row and its local
-source index change in the same replicated apply step.
+The [replicated gateway](../../gateway/live_graph.go) needs a strong
+autocommit read, permission to read both tables, and a ready local index
+on the edge table's source column alone. Without that index the walk
+fails with `gateway: a replicated graph needs a ready local exact index
+on the source column`, whether or not an adjacency index exists. Outside
+a strong autocommit read it fails with `gateway: a live graph requires a
+strong autocommit read`. Commit the route change before asking for the
+next distance. The edge row and its local source index change in the same
+replicated apply step.
 
 1. Pin the catalog for this statement. Resolve endpoint checks by city ID.
    Shards check the schema hash and use the column ordinals to select
@@ -123,12 +128,18 @@ source index change in the same replicated apply step.
    A [source-partitioned adjacency](../api/sql-graph.md#read-each-stops-services-from-one-owner)
    replaces this fan-out with one read of the origin's owner. It is a
    global covering index, `CREATE INDEX ... (origin) INCLUDE (destination,
-   ...)`, built online and backfilled before walks use it.
+   ...)`, built online and backfilled before walks use it. The walk uses
+   it only when it can answer exactly: the graph has no edge predicate,
+   the route has no filter, and a weighted route's cost column is among
+   the `INCLUDE` columns. Otherwise the fan-out stays.
 3. Read packed destinations within a 64 KiB page budget. If the
    reply is incomplete, its trailer identifies the completed sources and
    the first unread edge key. Copy that key before reusing the reply.
 4. For unit costs, check for the destination before adding neighbors.
-   Wide batches can use NEON or AVX2. For weighted routes, skip blocks of eight
+   Wide batches use NEON or AVX2 only in a binary built with
+   `GOEXPERIMENT=simd` on Go 1.27, which the Makefile sets. A plain
+   `go build` runs the [scalar loop](../simd.md).
+   For weighted routes, skip blocks of eight
    weights only if every edge exceeds the remaining cost bound. A direct connection can still cost more than a detour.
 5. Check the read point before returning. Every probe of a group,
    including continuations, must observe the same applied index.
@@ -143,10 +154,24 @@ whole statement on a serialization conflict. A missing index, failed
 owner or exhausted budget also stops the search. The gateway drops
 frontier buffers larger than 1 MiB after the statement.
 
+### Tests that pin what ships
+
+| Claim | Test |
+| --- | --- |
+| Distance, reachability and a reroute inside a savepoint on the embedded engine. | `TestRailGraph` in [property_graph_test.go](../../property_graph_test.go) |
+| An invalid graph definition is refused, and a prepared distance stops working after its edge table or index is dropped. | `TestSessionGraphInvalidation` |
+| A cluster walk finds distances over edges stored on two shards. | `TestLiveRF3Graph` in [live_graph_test.go](../../gateway/live_graph_test.go) |
+| A repeated route costs three group barriers and no edge reads. | `TestLiveRF3Route` |
+| An adjacency index is not used until its backfill finishes, and then returns what the fan-out returns. | `TestLiveRF3AdjacencyBackfillMatchesFanOut` in [live_graph_adjacency_ddl_test.go](../../gateway/live_graph_adjacency_ddl_test.go) |
+
 ## Performance contract
 
 The remaining sections describe **proposals** for more compact storage
-and distributed work. The byte bounds below are design targets.
+and distributed work. The byte bounds below are design targets. One part
+already ships in a different form: the cluster's
+[adjacency index](../api/sql-graph.md#read-each-stops-services-from-one-owner)
+is keyed by the origin alone, with the edge's primary key and the
+`INCLUDE` columns after it.
 
 Keep lookups free of index construction, repair and background graph
 compaction. Charge each edit for the entries it changes. Count pages,
