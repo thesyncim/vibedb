@@ -400,6 +400,15 @@ func (s *DistributedTxSession) SetLockTimeout(d time.Duration) {
 	s.lockTimeout = d
 }
 
+// SetWriteLimits applies changed per-transaction write limits to the open
+// transaction.
+func (s *DistributedTxSession) SetWriteLimits(keys, bytes int64) {
+	if s == nil || s.txn == nil {
+		return
+	}
+	s.txn.SetWriteLimits(keys, bytes)
+}
+
 // IsClean reports whether the session's transaction is active and has neither
 // staged writes nor recorded reads.
 func (s *DistributedTxSession) IsClean() bool {

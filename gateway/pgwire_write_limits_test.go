@@ -34,6 +34,16 @@ func TestLiveRF3TransactionWriteLimits(t *testing.T) {
 	wireRequireOK(t, c.query(t, `ROLLBACK`), 'I')
 
 	wireRequireOK(t, c.query(t, `RESET vibedb.max_transaction_write_keys`), 'I')
+
+	// SET LOCAL inside an open transaction applies to its later writes.
+	wireRequireOK(t, c.query(t, `BEGIN`), 'T')
+	wireRequireOK(t, c.query(t, `SET LOCAL vibedb.max_transaction_write_keys = 1`), 'T')
+	msgs = c.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 2), ('%s', 3)`, h.leftKey2, h.rightKey))
+	if got := wireErrorSQLState(t, msgs); got != "53400" {
+		t.Fatalf("SET LOCAL in open txn: SQLSTATE %s, want 53400", got)
+	}
+	wireRequireOK(t, c.query(t, `ROLLBACK`), 'I')
+
 	wireRequireOK(t, c.query(t, `SET vibedb.max_transaction_write_bytes = 8`), 'I')
 	msgs = c.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 2)`, h.leftKey2))
 	if got := wireErrorSQLState(t, msgs); got != "53400" {

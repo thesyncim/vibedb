@@ -835,6 +835,9 @@ func (s *postgresSession) SettingCatalog(ctx context.Context) (settings.Catalog,
 // transaction this session begins, explicit or autocommit.
 func (s *postgresSession) SetTransactionWriteLimits(keys, bytes int64) error {
 	s.txWriteKeys, s.txWriteBytes = keys, bytes
+	if s.distTx != nil {
+		s.distTx.SetWriteLimits(keys, bytes)
+	}
 	return nil
 }
 

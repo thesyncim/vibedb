@@ -1515,6 +1515,15 @@ func (t *InteractiveTxn) Isolation() IsolationLevel {
 
 // IsClean reports whether the transaction is active and has neither staged
 // writes, recorded reads, nor active row locks.
+// SetWriteLimits replaces the transaction's operator write limits (see
+// BeginOptions.MaxWriteKeys) for its later writes: a SET or SET LOCAL inside
+// an open transaction takes effect at once, as in PostgreSQL.
+func (t *InteractiveTxn) SetWriteLimits(keys, bytes int64) {
+	t.mu.Lock()
+	t.maxWriteKeys, t.maxWriteBytes = keys, bytes
+	t.mu.Unlock()
+}
+
 func (t *InteractiveTxn) IsClean() bool {
 	t.mu.Lock()
 	clean := txnLifecycleState(t.state.Load()) == txnActive && t.writeKeys == 0 && t.readKeys == 0 && t.lockKeys == 0
