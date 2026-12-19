@@ -21,15 +21,6 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
   support a subset of PL/pgSQL and exclude dynamic SQL.
 - [Transition tables](#transition-tables) belong to one event. Buffered
   joins and grouped summaries each have a 64 MiB intermediate limit.
-- On a local table, these statements fail with `0A000` (`trigger actions
-  require a plain INSERT, UPDATE or DELETE`) when they fire a trigger that
-  rewrites a row or writes an audit row, or any `DELETE` trigger:
-  `INSERT ... SELECT`, `ON CONFLICT DO UPDATE`, `UPDATE ... FROM`,
-  `DELETE ... USING`, and an `UPDATE` or `DELETE` whose `WHERE` has a
-  subquery or a computed expression such as `id % 7 = 1`. Resolve the
-  rows first and write them by key. `ON CONFLICT DO NOTHING` is accepted.
-  An `INSERT` or `UPDATE` trigger that only raises errors, like the
-  validator below, accepts all of them.
 
 ## Choose when to fire
 
@@ -219,6 +210,23 @@ UPDATE 0
 The two-row insert records one entry. The update matches no row and
 still records one. Both payments are stored as 2 and 3 because
 `charge_fee` from the earlier section is still bound.
+
+Every write form fires the target's triggers: `INSERT ... SELECT`,
+`UPDATE ... FROM`, `DELETE ... USING`, and a `WHERE` with a subquery or
+a computed expression such as `id % 7 = 1`. A row that several join rows
+select is written once and fires its row triggers once.
+
+`INSERT ... ON CONFLICT DO UPDATE` performs an insert and an update, and
+fires triggers in the same order as PostgreSQL:
+
+1. The `BEFORE` statement triggers for `INSERT`, then for `UPDATE`.
+2. `BEFORE INSERT` on every proposed row. On a conflicting row,
+   `BEFORE UPDATE` follows, with the existing row as `OLD`.
+3. Each row's `AFTER` trigger for the event that wrote it.
+4. The `AFTER` statement triggers for `UPDATE`, then for `INSERT`.
+
+Inserted and updated rows fill separate transition tables. `ON CONFLICT
+DO NOTHING` fires only the `INSERT` triggers.
 
 Static audit inserts accept `TG_OP`, `TG_TABLE_NAME`, `TG_LEVEL`, `TG_NAME`
 and `TG_WHEN` as standalone values. The binding supplies the trigger name,

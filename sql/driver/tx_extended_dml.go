@@ -103,9 +103,13 @@ func (t *tx) isSecondaryUniqueConflictTarget(source string, tree *sqlast.InsertS
 	return err == nil && idx != nil
 }
 
+// prepareTxExtendedMutation begins an extended mutation. A mutation whose
+// filter also reads temporary tables passes temporary; those relations are
+// outside the transaction view.
 func (t *tx) prepareTxExtendedMutation(
 	ctx context.Context,
 	prepared *stmt,
+	temporary bool,
 ) (string, *txTable, error) {
 	statement := prepared.mutation
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
@@ -127,7 +131,11 @@ func (t *tx) prepareTxExtendedMutation(
 	if err := t.validateViewTableTarget(statement.Tree()); err != nil {
 		return "", nil, err
 	}
-	if err := t.beginMutationStatement(ctx, statement, prepared); err != nil {
+	dependencies := prepared.dependencies
+	if temporary {
+		dependencies = t.conn.durableDependencies(dependencies)
+	}
+	if err := t.beginMutationStatementOver(ctx, statement, prepared, dependencies); err != nil {
 		return "", nil, err
 	}
 	tableName := statement.Table()
@@ -141,10 +149,24 @@ func (t *tx) prepareTxExtendedMutation(
 	if !t.shadowTableExists(tableName) {
 		return "", nil, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
-	if state.incarnation != nil && ((statement.Kind() == query.DMLDelete && hasDeleteTriggers(state.incarnation.meta)) || (statement.Kind() != query.DMLDelete && hasTriggerActions(state.incarnation.meta))) {
-		return "", nil, errTriggerShape
-	}
 	return tableName, state, nil
+}
+
+// beginTxExtendedTriggers fires the BEFORE statement triggers of an extended
+// mutation. The outermost statement opens the undo boundary that covers every
+// action of its trigger tree; finish closes it.
+func (t *tx) beginTxExtendedTriggers(ctx context.Context, triggers *dmlTriggers) (finish func(error) error, err error) {
+	finish = func(err error) error { return err }
+	if !triggers.beforeStatement {
+		return finish, nil
+	}
+	if t.conn.triggerDepth == 0 {
+		if err := t.savepoint(triggerMark); err != nil {
+			return finish, err
+		}
+		finish = func(err error) error { return finishTriggerMark(t, err) }
+	}
+	return finish, triggers.fireBefore(ctx)
 }
 
 func (t *tx) execTxJoinMutationContext(
@@ -154,13 +176,37 @@ func (t *tx) execTxJoinMutationContext(
 	returning *query.Statement,
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
+	return t.execTxJoinMutation(ctx, prepared, args, returning, returned, nil)
+}
+
+// joinedRows runs a mutation's join filter over the rows it may read. The
+// cursor's first cell is the target row; the assignments follow.
+type joinedRows func() (query.Cursor, error)
+
+// execTxJoinMutation applies a join-selected UPDATE or DELETE. rows selects
+// the target rows when the filter reads relations outside the transaction
+// view, such as temporary tables; nil reads the transaction view.
+func (t *tx) execTxJoinMutation(
+	ctx context.Context,
+	prepared *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+	rows joinedRows,
+) (_ sqldriver.Result, resultErr error) {
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
-	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared)
+	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared, rows != nil)
 	if err != nil {
 		return nil, err
 	}
 	statement := prepared.mutation
 	jf := statement.JoinFilter()
+	event := sqlast.TriggerUpdate
+	if statement.Kind() == query.DMLDelete {
+		event = sqlast.TriggerDelete
+	}
+	triggers, actions := txStatementTriggers(prepared, state, event, false)
+	var images txTriggerImages
 	limits := state.limits
 
 	var txMeta *tableMeta
@@ -191,14 +237,26 @@ func (t *tx) execTxJoinMutationContext(
 		filterTree = statement.Tree().Delete.Filter
 	}
 
-	deps := appendSelectScalarSubqueryDependencies(
-		selectExecutablePhysicalDependencies(filterTree), filterTree,
-	)
-	source, err := t.conn.materializeTransactionJoinSource(ctx, t, jf.Table(), deps)
-	if err != nil {
-		return nil, err
+	if actions {
+		finish, err := t.beginTxExtendedTriggers(ctx, &triggers)
+		defer func() { resultErr = finish(resultErr) }()
+		if err != nil {
+			return nil, err
+		}
 	}
-	cursor, err := runMutationJoin(jf, &t.conn.exec, source, args, state.incarnation)
+	if rows == nil {
+		rows = func() (query.Cursor, error) {
+			deps := appendSelectScalarSubqueryDependencies(
+				selectExecutablePhysicalDependencies(filterTree), filterTree,
+			)
+			source, err := t.conn.materializeTransactionJoinSource(ctx, t, jf.Table(), deps)
+			if err != nil {
+				return query.Cursor{}, err
+			}
+			return runMutationJoin(jf, &t.conn.exec, source, args, state.incarnation)
+		}
+	}
+	cursor, err := rows()
 	if err != nil {
 		return nil, err
 	}
@@ -226,13 +284,24 @@ func (t *tx) execTxJoinMutationContext(
 				continue
 			}
 			seen[key] = struct{}{}
+			if actions {
+				old := cursor.Cell(0).Payload()
+				if _, err := rewriteTriggerImagesInto(nil, triggers.meta, nil, old, event, limits.MaxDocumentBytes); err != nil {
+					return nil, err
+				}
+				if triggers.afterRows || triggers.afterStatement && returning != nil {
+					if err := images.add(old, limits.MaxBatchBytes); err != nil {
+						return nil, err
+					}
+				}
+			}
 			keys = append(keys, key)
 			staged = append(staged, stagedTxMutation{key: key, remove: true})
 		}
 		if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
 			return nil, err
 		}
-		return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned, nil)
+		return t.commitTxExtendedStagedTail(ctx, prepared, tableName, state, staged, returning, returned, nil, triggersIf(actions, &triggers), &images)
 	}
 
 	// DMLUpdate (UPDATE ... FROM)
@@ -284,6 +353,17 @@ func (t *tx) execTxJoinMutationContext(
 		if err != nil {
 			return nil, err
 		}
+		if actions {
+			if triggers.afterRows {
+				if err := images.add(oldDoc, limits.MaxBatchBytes); err != nil {
+					return nil, err
+				}
+			}
+			patched, err = rewriteTriggerImagesInto(nil, triggers.meta, patched, oldDoc, event, limits.MaxDocumentBytes)
+			if err != nil {
+				return nil, err
+			}
+		}
 		patched, err = applyGeneratedColumns(patched, txMeta, limits.MaxDocumentBytes, false)
 		if err != nil {
 			return nil, err
@@ -293,7 +373,7 @@ func (t *tx) execTxJoinMutationContext(
 		); err != nil {
 			return nil, err
 		}
-		if err := validateCheckConstraints(txMeta, patched); err != nil {
+		if err := validateAfterBeforeRow(txMeta, patched); err != nil {
 			return nil, err
 		}
 		routeScratch, err = t.conn.routeUpdateInto(statement, args, patched, routeScratch[:0])
@@ -319,7 +399,14 @@ func (t *tx) execTxJoinMutationContext(
 	if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
 		return nil, err
 	}
-	return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned, &joined)
+	return t.commitTxExtendedStagedTail(ctx, prepared, tableName, state, staged, returning, returned, &joined, triggersIf(actions, &triggers), &images)
+}
+
+func triggersIf(actions bool, triggers *dmlTriggers) *dmlTriggers {
+	if !actions {
+		return nil
+	}
+	return triggers
 }
 
 func (t *tx) execTxInsertUniqueConflictContext(
@@ -328,9 +415,9 @@ func (t *tx) execTxInsertUniqueConflictContext(
 	args []any,
 	returning *query.Statement,
 	returned *query.Cursor,
-) (sqldriver.Result, error) {
+) (_ sqldriver.Result, resultErr error) {
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
-	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared)
+	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared, false)
 	if err != nil {
 		return nil, err
 	}
@@ -367,6 +454,15 @@ func (t *tx) execTxInsertUniqueConflictContext(
 	compiledIdx, err := compileSingleUniqueIndex(targetUniqueIdx)
 	if err != nil {
 		return nil, err
+	}
+	triggers, actions := txStatementTriggers(prepared, state, sqlast.TriggerInsert, conflictUpdate != nil)
+	var images txTriggerImages
+	if actions {
+		finish, err := t.beginTxExtendedTriggers(ctx, &triggers)
+		defer func() { resultErr = finish(resultErr) }()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var candidates []seedDocument
@@ -426,13 +522,19 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			if err != nil {
 				return nil, err
 			}
+			if actions {
+				document, err = rewriteTriggerRow(triggers.meta, document, false, limits.MaxDocumentBytes)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if err := validateDocumentWithIntermediateBudget(
 				state.schema, document, limits.MaxDocumentBytes, &state.validationTape, &intermediate,
 			); err != nil {
 				return nil, err
 			}
 			if txMeta != nil {
-				if err := validateCheckConstraints(txMeta, document); err != nil {
+				if err := validateAfterBeforeRow(txMeta, document); err != nil {
 					return nil, err
 				}
 			}
@@ -489,12 +591,18 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			if err != nil {
 				return nil, err
 			}
+			if actions {
+				document, err = rewriteTriggerRow(triggers.meta, document, false, limits.MaxDocumentBytes)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if err := validateDocument(
 				state.schema, document, limits.MaxDocumentBytes, &state.validationTape,
 			); err != nil {
 				return nil, err
 			}
-			if err := validateCheckConstraints(txMeta, document); err != nil {
+			if err := validateAfterBeforeRow(txMeta, document); err != nil {
 				return nil, err
 			}
 			if _, dupPK := seenPK[key]; dupPK {
@@ -600,12 +708,18 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			finalDoc, matched, matErr := t.conn.resolveConflictUpdateDocument(
 				statement, tableName, existingKey, scratch, cand.document, args,
 				state.schema, txMeta, limits, &state.validationTape, extractKey,
+				actions,
 			)
 			if matErr != nil {
 				return nil, matErr
 			}
 			if !matched {
 				continue
+			}
+			if actions && triggers.afterRows {
+				if err := images.addEvent(scratch, sqlast.TriggerUpdate, limits.MaxBatchBytes); err != nil {
+					return nil, err
+				}
 			}
 			staged = append(staged, stagedTxMutation{key: existingKey, document: finalDoc})
 			continue
@@ -621,10 +735,15 @@ func (t *tx) execTxInsertUniqueConflictContext(
 		if pkExists {
 			return nil, fmt.Errorf("%w: %q already exists", ErrDuplicatePrimaryKey, cand.key)
 		}
+		if actions && triggers.afterRows {
+			if err := images.addEvent(nil, sqlast.TriggerInsert, limits.MaxBatchBytes); err != nil {
+				return nil, err
+			}
+		}
 		staged = append(staged, stagedTxMutation{key: cand.key, document: cand.document})
 	}
 
-	return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned, nil)
+	return t.commitTxExtendedStagedTail(ctx, prepared, tableName, state, staged, returning, returned, nil, triggersIf(actions, &triggers), &images)
 }
 
 func findUniqueConflictRowInTxLocked(
@@ -742,16 +861,23 @@ func txTableDocumentKey(state *txTable, document []byte, maxKeyBytes int) (strin
 	return documentKey(document, state.primaryKey, state.primary, maxKeyBytes)
 }
 
+// commitTxExtendedStagedTail publishes an extended mutation's resolved rows.
+// With AFTER triggers the rows are published first and the triggers fire
+// before RETURNING is built, because trigger statements reuse the
+// connection's executor and point documents.
 func (t *tx) commitTxExtendedStagedTail(
 	ctx context.Context,
-	statement *query.DMLStatement,
+	prepared *stmt,
 	tableName string,
 	state *txTable,
 	staged []stagedTxMutation,
 	returning *query.Statement,
 	returned *query.Cursor,
 	joined *joinedReturning,
-) (sqldriver.Result, error) {
+	triggers *dmlTriggers,
+	images *txTriggerImages,
+) (_ sqldriver.Result, resultErr error) {
+	statement := prepared.mutation
 	limits := state.limits
 	limit := limits.MaxBatchDocuments
 	distinct := state.highWaterKeys
@@ -796,6 +922,29 @@ func (t *tx) commitTxExtendedStagedTail(
 	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
 		return nil, err
 	}
+	fired := triggers != nil && (triggers.afterRows && len(staged) > 0 || triggers.afterStatement)
+	if fired {
+		if !triggers.beforeStatement && t.conn.triggerDepth == 0 {
+			if err := t.savepoint(triggerMark); err != nil {
+				return nil, err
+			}
+			defer func() { resultErr = finishTriggerMark(t, resultErr) }()
+		}
+		if err := t.publishTxExtendedStaged(ctx, prepared, tableName, state, staged); err != nil {
+			return nil, err
+		}
+		if triggers.afterRows {
+			for i := range staged {
+				row := &staged[i]
+				if err := triggers.fireRow(ctx, row.document, images.get(i), images.event(i, triggers.events[0])); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err := triggers.fireAfter(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
@@ -803,7 +952,9 @@ func (t *tx) commitTxExtendedStagedTail(
 		t.conn.pointDocs.Reset()
 		for i := range staged {
 			var document []byte
-			if statement.Kind() == query.DMLDelete {
+			if statement.Kind() == query.DMLDelete && fired {
+				document = images.get(i)
+			} else if statement.Kind() == query.DMLDelete {
 				raw, found, err := state.appendRaw(t.conn.pointRaw[:0], staged[i].key)
 				if err != nil {
 					return nil, err
@@ -830,12 +981,17 @@ func (t *tx) commitTxExtendedStagedTail(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil); err != nil {
-		return nil, err
-	} else if !handled {
-		if err := t.applyResolvedMutations(state, staged); err != nil {
+	if !fired {
+		if err := t.publishTxExtendedStaged(ctx, prepared, tableName, state, staged); err != nil {
 			return nil, err
 		}
 	}
 	return result{affected: int64(len(staged))}, nil
+}
+
+func (t *tx) publishTxExtendedStaged(ctx context.Context, owner *stmt, tableName string, state *txTable, staged []stagedTxMutation) error {
+	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, owner); err != nil || handled {
+		return err
+	}
+	return t.applyResolvedMutations(state, staged)
 }

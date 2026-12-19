@@ -40,7 +40,16 @@ func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStateme
 	if err != nil {
 		return nil, err
 	}
-	res, err := c.tx.execMutationCore(ctx, mutation, args, returning, returned, prepared)
+	// Join-selected UPDATE and DELETE and secondary-unique upserts run on
+	// their own row selectors, as they do inside an explicit transaction.
+	var res driver.Result
+	handled := false
+	if prepared != nil && prepared.mutation == mutation {
+		res, handled, err = c.tx.tryExecExtendedMutationCore(ctx, prepared, args, returning, returned)
+	}
+	if !handled {
+		res, err = c.tx.execMutationCore(ctx, mutation, args, returning, returned, prepared)
+	}
 	if err != nil {
 		if rollback := tx.Rollback(); rollback != nil {
 			return nil, errors.Join(err, rollback)
@@ -64,24 +73,20 @@ func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
 	return t != nil && hasTriggerActions(t.meta)
 }
 
-func checkTriggerShape(s *stmt) error {
-	if s == nil || s.insertSource != nil || s.mutation.JoinFilter() != nil || s.tree.Insert != nil && s.tree.Insert.OnConflictUpdate != nil {
-		return errTriggerShape
-	}
-	return nil
-}
-
 // Cache the compiled insert on the owning prepared statement. Do not retain
 // row values or cancellation contexts between calls.
 type localTriggerPlan struct {
 	children   map[*ast.Statement]*transitionChild
 	aggregates *TransitionAggregates
-	steps      map[string]*stmt
-	ctx        context.Context
-	owner      *stmt
-	callback   triggerEmitter
-	marks      []memoryTriggerTable
-	exception  *triggerExceptionMarks
+	// upsertFrames hold an upsert's INSERT and UPDATE transition rows in
+	// fixed slots across executions.
+	upsertFrames [2]*TransitionAggregates
+	steps        map[string]*stmt
+	ctx          context.Context
+	owner        *stmt
+	callback     triggerEmitter
+	marks        []memoryTriggerTable
+	exception    *triggerExceptionMarks
 }
 
 func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) error {

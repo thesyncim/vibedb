@@ -1728,6 +1728,7 @@ func (c *conn) insertLocked(
 				finalDocument, matched, err = c.resolveConflictUpdateDocument(
 					statement, tree.Table, candidate.key, c.pointRaw, candidate.document,
 					args, t.schema, t.meta, limits, &c.insertTape, extractKey,
+					false,
 				)
 				if err != nil {
 					return nil, err
@@ -2104,6 +2105,7 @@ func (c *conn) insertSelectLocked(
 						finalDocument, matched, snapErr = c.resolveConflictUpdateDocument(
 							statement, tree.Table, candidate.key, c.pointRaw, candidate.document,
 							args, t.schema, t.meta, limits, &c.insertTape, extractKey,
+							false,
 						)
 						if snapErr != nil {
 							return nil, snapErr

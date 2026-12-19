@@ -290,6 +290,7 @@ func (c *conn) resolveUniqueConflictCandidatesLocked(
 			finalDocument, matched, matErr := c.resolveConflictUpdateDocument(
 				statement, tree.Table, existingKey, scratch, candidate.document,
 				args, t.schema, t.meta, limits, &c.insertTape, extractKey,
+				false,
 			)
 			if matErr != nil {
 				return nil, matErr
@@ -523,6 +524,7 @@ func (s *stmt) captureUniqueInsertConflictImagesLocked(
 		finalDoc, matched, matErr := c.resolveConflictUpdateDocument(
 			statement, tree.Table, existingKey, scratch, cand.document,
 			args, t.schema, t.meta, limits, &c.insertTape, extractKey,
+			false,
 		)
 		if matErr != nil {
 			return matErr
