@@ -111,14 +111,14 @@ floor before exporting anything. A time below a floor is refused with
 `consistent snapshot history unavailable: snapshot timestamp T is below
 group N's retained history floor F; the earliest timestamp every group
 retains is E`. The gateway does not move a time you named: pick one at or
-above `E`, or the current time.
+above `E` and not ahead of the cluster's clock.
 
 ### If the backup is refused
 
 A failed command prints `cluster backup create: <reason>` on standard error
-and exits with status 1. The reason is one line and starts with the
-cause; context such as the group or the number of attempts follows in
-parentheses.
+and exits with status 1. A refusal during collection is one line and
+starts with the cause; context such as the group or the number of
+attempts follows in parentheses.
 
 | Reason contains | Cause | Recovery |
 | --- | --- | --- |

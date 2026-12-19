@@ -143,14 +143,19 @@ so a restarted replica needs one again before taking requests.
 - Changes above `T` must still be in the group's before-image window,
   which keeps about six seconds. All groups of a process share one 64 MiB
   budget for the records and their indexes. Each group pins that history
-  only when its own export starts, and the gateway runs at most eight
-  exports at once. With more than eight groups, a busy group that starts
-  more than about six seconds after `T` is refused on every attempt.
+  only when its own export starts. The gateway runs at most eight exports
+  at once, and each shard process streams only `max_source_concurrent`
+  of them (2 by default), so a node leading several groups starts its
+  later ones only as earlier streams finish. A busy group whose export
+  starts more than about six seconds after `T` is refused; the
+  coordinator then retries at a fresh `T` within its four-attempt bound.
   Pinning every group before streaming any is not implemented.
 - A group keeps history only from when recording started. An explicit `T`
   older than that, for example one before the first backup or `AS OF` read
-  on an idle cluster, is refused; a `T` at or after the current time always
-  works.
+  on an idle cluster, is refused. A `T` ahead of the groups' commit clocks
+  must close within the shard's 500 ms wait, or it is refused as not
+  closed; an explicit `T` is never retried, so pick one at or slightly
+  below the current time and above the reported floor.
 - A shard process admits as many concurrent backup streams as its
   replica-control manifest's `max_source_concurrent` allows, and the
   prepare commands write 2. A request beyond that gets a typed busy
