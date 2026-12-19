@@ -203,35 +203,69 @@ func (v *spillVec[T]) reset(keep int) {
 	v.h, v.arr = 0, nil
 }
 
-// keyIndex maps keys to vector ordinals: a heap map, then a scratch-file
-// index past wsSpillEntries entries. keyOf returns the key of an ordinal.
-type keyIndex struct {
-	m   map[string]int
-	idx *spill.Index
+// Key bytes already live in the workspace arena. Keep only the nonzero
+// hash and ordinal in the heap prefix, comparing the original bytes on
+// every hash match. A spill transfers the same pairs without reading keys.
+type keySlot struct {
+	hash uint64
+	ord  int
 }
 
-func (x *keyIndex) active() bool { return x.m != nil || x.idx != nil }
+type keyIndex struct {
+	slots []keySlot
+	used  int
+	idx   *spill.Index
+}
+
+func (x *keyIndex) active() bool { return x.used != 0 || x.idx != nil }
 
 func (x *keyIndex) find(key []byte, keyOf func(int) []byte) (int, bool) {
+	h := wsKeyHash(key)
 	if x.idx != nil {
-		ord, ok := x.idx.Find(wsKeyHash(key), func(ord uint64) bool {
+		ord, ok := x.idx.Find(h, func(ord uint64) bool {
 			return bytes.Equal(keyOf(int(ord)), key)
 		})
 		return int(ord), ok
 	}
-	ord, ok := x.m[string(key)]
-	return ord, ok
+	if x.used == 0 {
+		return 0, false
+	}
+	mask := len(x.slots) - 1
+	for i := int(h) & mask; x.slots[i].hash != 0; i = (i + 1) & mask {
+		slot := x.slots[i]
+		if slot.hash == h && bytes.Equal(keyOf(slot.ord), key) {
+			return slot.ord, true
+		}
+	}
+	return 0, false
+}
+
+func (x *keyIndex) place(slot keySlot) {
+	mask := len(x.slots) - 1
+	i := int(slot.hash) & mask
+	for x.slots[i].hash != 0 {
+		i = (i + 1) & mask
+	}
+	x.slots[i] = slot
 }
 
 func (x *keyIndex) insert(ws *txnWorkspace, key []byte, ord int) error {
+	h := wsKeyHash(key)
 	if x.idx != nil {
-		return x.idx.Insert(wsKeyHash(key), uint64(ord))
+		return x.idx.Insert(h, uint64(ord))
 	}
-	if x.m == nil {
-		x.m = make(map[string]int)
-	}
-	if len(x.m) < wsSpillEntries {
-		x.m[string(key)] = ord
+	if x.used < wsSpillEntries {
+		if (x.used+1)*4 > len(x.slots)*3 {
+			prev := x.slots
+			x.slots = make([]keySlot, max(32, 2*len(prev)))
+			for _, slot := range prev {
+				if slot.hash != 0 {
+					x.place(slot)
+				}
+			}
+		}
+		x.place(keySlot{h, ord})
+		x.used++
 		return nil
 	}
 	sp, err := ws.spillFile()
@@ -239,25 +273,54 @@ func (x *keyIndex) insert(ws *txnWorkspace, key []byte, ord int) error {
 		return err
 	}
 	idx := spill.NewIndex(sp.file)
-	for k, o := range x.m {
-		if err := idx.Insert(wsKeyHash([]byte(k)), uint64(o)); err != nil {
-			return err
+	for _, slot := range x.slots {
+		if slot.hash != 0 {
+			if err := idx.Insert(slot.hash, uint64(slot.ord)); err != nil {
+				return err
+			}
 		}
 	}
-	x.m, x.idx = nil, idx
-	return x.idx.Insert(wsKeyHash(key), uint64(ord))
+	x.slots, x.used, x.idx = nil, 0, idx
+	return x.idx.Insert(h, uint64(ord))
 }
 
 func (x *keyIndex) remove(key []byte, ord int) error {
+	h := wsKeyHash(key)
 	if x.idx != nil {
-		return x.idx.Delete(wsKeyHash(key), uint64(ord))
+		return x.idx.Delete(h, uint64(ord))
 	}
-	delete(x.m, string(key))
+	if x.used == 0 {
+		return nil
+	}
+	mask := len(x.slots) - 1
+	hole := int(h) & mask
+	for x.slots[hole] != (keySlot{h, ord}) {
+		if x.slots[hole].hash == 0 {
+			return nil
+		}
+		hole = (hole + 1) & mask
+	}
+	// Move entries whose probe crossed the hole back across it. This
+	// preserves lookup termination even after repeated savepoint rewinds.
+	for i := (hole + 1) & mask; x.slots[i].hash != 0; i = (i + 1) & mask {
+		home := int(x.slots[i].hash) & mask
+		if (hole-home)&mask < (i-home)&mask {
+			x.slots[hole] = x.slots[i]
+			hole = i
+		}
+	}
+	x.slots[hole] = keySlot{}
+	x.used--
 	return nil
 }
 
 func (x *keyIndex) reset() {
-	x.m, x.idx = nil, nil
+	if len(x.slots) > 512 {
+		x.slots = nil
+	} else if x.used > 0 {
+		clear(x.slots)
+	}
+	x.used, x.idx = 0, nil
 }
 
 // Record codecs.

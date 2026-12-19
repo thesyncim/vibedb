@@ -175,9 +175,10 @@ Each was measured by `TestClusterLargeQueryProbe` in
 - **No repartitioning between shards.** Joins and groups across groups
   are evaluated at the gateway. The exchange mailboxes serve only grouped
   aggregates.
-- **Read-write scans have a key bound.** A read-write transaction records
-  each key it reads, up to 65,536. Range-based read spans are planned in
-  the transaction layer.
+- **Read-write scans track individual keys.** The coordinator spills large
+  read sets to disk. A [regression test](../../internal/distributedtxn/interactive_wide_test.go)
+  checks a conflict on key 65,537. This test exercises the coordinator
+  with an in-memory participant. It does not qualify every RF3 SQL plan.
 
 ## Limitations
 
