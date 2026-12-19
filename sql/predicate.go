@@ -789,7 +789,7 @@ func (p *Parser) parseLeafTail(
 		return p.parseLikeTail(ctx, agg, path, pos, negated, insensitive)
 	case p.atKeyword(kwSimilar):
 		p.advance()
-		return p.parsePathSimilarToTail(agg, path, pos, negated)
+		return p.parsePathSimilarToTail(scalarContextForPredicate(ctx), agg, path, pos, negated)
 	case negated:
 		// NOT ==> parses below beside @>; anything else after NOT is
 		// refused with the keyword list.
@@ -2250,40 +2250,26 @@ func (p *Parser) parsePathRegexTail(ctx exprContext, agg AggKind, path *PathExpr
 	return p.buildRegexpLikePredicate(left, pattern, insensitive, negated, pos, opPos), nil
 }
 
-// parsePathSimilarToTail lowers Path [NOT] SIMILAR TO 'pat' [ESCAPE 'e'] into
-// a first-class ExprRegex node compiled once at prepare time.
-func (p *Parser) parsePathSimilarToTail(agg AggKind, path *PathExpr, pos int, negated bool) (*Expr, error) {
+// parsePathSimilarToTail lowers Path [NOT] SIMILAR TO pattern [ESCAPE e].
+// A constant pattern becomes a first-class ExprRegex node compiled once at
+// prepare time; any other pattern matches through similar_to_escape.
+func (p *Parser) parsePathSimilarToTail(scalarCtx scalarExprContext, agg AggKind, path *PathExpr, pos int, negated bool) (*Expr, error) {
 	if agg != AggNone {
 		return nil, p.errHere("SIMILAR TO does not apply to an aggregate result")
 	}
-	if !tokenTextEqual(p.tok, "TO") {
-		return nil, p.errHere("expected TO after SIMILAR")
-	}
-	p.advance() // TO
-	patOp, err := p.parseOperand()
+	opPos := p.tok.pos
+	regex, literal, err := p.parseSimilarToPattern(scalarCtx)
 	if err != nil {
 		return nil, err
 	}
-	if patOp.Kind != OperandString {
-		return nil, p.errAt(patOp.Pos, "SIMILAR TO pattern must be a string literal")
+	if !literal {
+		left := p.scalarFromColumn(ResultColumn{Path: path, Pos: pos})
+		return p.buildRegexpLikePredicate(left, regex, false, negated, pos, opPos), nil
 	}
-	esc := ""
-	if p.atKeyword(kwEscape) {
-		p.advance()
-		escOp, err := p.parseOperand()
-		if err != nil {
-			return nil, err
-		}
-		if escOp.Kind != OperandString || len([]rune(escOp.Text)) > 1 {
-			return nil, p.errAt(escOp.Pos, "ESCAPE string must be empty or one character")
-		}
-		esc = escOp.Text
-	}
-	patOp.Text = similarToRegex(patOp.Text, esc)
 	e := p.exprs.one()
 	*e = Expr{
 		Kind: ExprRegex, Negated: negated,
-		Column: -1, Path: path, Value: patOp, Pos: pos,
+		Column: -1, Path: path, Value: regex.Value, Pos: pos,
 	}
 	return e, nil
 }
@@ -2302,34 +2288,12 @@ func (p *Parser) parseRegexTail(scalarCtx scalarExprContext, left *ScalarExpr, p
 }
 
 func (p *Parser) parseSimilarToTail(scalarCtx scalarExprContext, left *ScalarExpr, pos int, negated bool) (*Expr, error) {
-	if !tokenTextEqual(p.tok, "TO") {
-		return nil, p.errHere("expected TO after SIMILAR")
-	}
 	opPos := p.tok.pos
-	p.advance() // TO
-	patOp, err := p.parseOperand()
+	regex, _, err := p.parseSimilarToPattern(scalarCtx)
 	if err != nil {
 		return nil, err
 	}
-	if patOp.Kind != OperandString {
-		return nil, p.errAt(patOp.Pos, "SIMILAR TO pattern must be a string literal")
-	}
-	esc := ""
-	if p.atKeyword(kwEscape) {
-		p.advance()
-		escOp, err := p.parseOperand()
-		if err != nil {
-			return nil, err
-		}
-		if escOp.Kind != OperandString || len([]rune(escOp.Text)) > 1 {
-			return nil, p.errAt(escOp.Pos, "ESCAPE string must be empty or one character")
-		}
-		esc = escOp.Text
-	}
-	regexStr := similarToRegex(patOp.Text, esc)
-	patExpr := p.newScalar(ScalarLiteral, patOp.Pos)
-	patExpr.Value = Operand{Kind: OperandString, Text: regexStr, Pos: patOp.Pos}
-	return p.buildRegexpLikePredicate(left, patExpr, false, negated, pos, opPos), nil
+	return p.buildRegexpLikePredicate(left, regex, false, negated, pos, opPos), nil
 }
 
 func (p *Parser) buildRegexpLikePredicate(
@@ -2358,56 +2322,6 @@ func (p *Parser) buildRegexpLikePredicate(
 		Pos:         pos,
 	}
 	return node
-}
-
-// similarToRegex converts a SQL:1999 / PostgreSQL SIMILAR TO pattern into a
-// full-string Go RE2 regular expression.
-func similarToRegex(pattern, esc string) string {
-	var escRune rune
-	hasEsc := false
-	for _, r := range esc {
-		escRune = r
-		hasEsc = true
-		break
-	}
-	runes := []rune(pattern)
-	out := make([]rune, 0, len(runes)+8)
-	out = append(out, '^', '(', '?', ':')
-	inBracket := false
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if hasEsc && r == escRune && i+1 < len(runes) {
-			i++
-			out = append(out, '\\', runes[i])
-			continue
-		}
-		if r == '[' {
-			inBracket = true
-			out = append(out, r)
-			continue
-		}
-		if r == ']' && inBracket {
-			inBracket = false
-			out = append(out, r)
-			continue
-		}
-		if !inBracket {
-			switch r {
-			case '%':
-				out = append(out, '.', '*')
-				continue
-			case '_':
-				out = append(out, '.')
-				continue
-			case '.', '^', '$':
-				out = append(out, '\\', r)
-				continue
-			}
-		}
-		out = append(out, r)
-	}
-	out = append(out, ')', '$')
-	return string(out)
 }
 
 // parseMatchTail parses Path [NOT] ==> TINQL. The right side is a string
