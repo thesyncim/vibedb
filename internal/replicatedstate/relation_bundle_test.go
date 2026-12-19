@@ -1814,3 +1814,54 @@ func BenchmarkMachineAdmitRelationBundleScaling(b *testing.B) {
 		})
 	}
 }
+
+// TestLostCompareAndSwapAdmitsAsIndexConflict pins that a compare-and-swap
+// which loses against already-applied state is admitted and commits the
+// same IndexConflict completion as one that loses against a write still in
+// flight at admission. Refusing it before proposal reported the lost swap
+// as an admission bound, which a compare-and-swap loop cannot tell apart
+// from overload and so never reloaded.
+func TestLostCompareAndSwapAdmitsAsIndexConflict(t *testing.T) {
+	fixture := newRelationBundleFixture(t, false)
+	key := []byte("schema/jobs")
+	first := []byte(`{"revision":1}`)
+	second := []byte(`{"revision":2}`)
+	seed := fixture.command(t, 1, replication.RelationMutationBatch{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutAbsentOrEqual, Key: key, Value: first,
+		}},
+	})
+	if err := fixture.machine.AdmitCommand(seed); err != nil {
+		t.Fatalf("admit seed: %v", err)
+	}
+	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seed); err != nil ||
+		bundleCompletionResult(t, fixture.machine, seed) != ResultApplied {
+		t.Fatalf("seed = %v", err)
+	}
+	wrong := sha256.Sum256([]byte("stale"))
+	stale := fixture.command(t, 2, replication.RelationMutationBatch{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutDigestEqual, Key: key, Value: second,
+			ExpectedValueLength: uint64(len(first)), ExpectedValueDigest: wrong,
+		}},
+	})
+	if err := fixture.machine.AdmitCommand(stale); err != nil {
+		t.Fatalf("admit lost compare-and-swap = %v, want admitted", err)
+	}
+	if _, err := fixture.machine.ApplyNormal(normalMeta(4), stale); err != nil ||
+		bundleCompletionResult(t, fixture.machine, stale) != ResultIndexConflict {
+		t.Fatalf("lost compare-and-swap apply = %v", err)
+	}
+	if value, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || !found ||
+		!bytes.Equal(value, first) {
+		t.Fatalf("value after lost swap = %q found=%v err=%v", value, found, err)
+	}
+	// An exact retry of the lost swap settles from the retained completion.
+	if err := fixture.machine.AdmitCommand(stale); err != nil {
+		t.Fatalf("admit exact retry = %v", err)
+	}
+	if _, err := fixture.machine.ApplyNormal(normalMeta(5), stale); err != nil ||
+		bundleCompletionResult(t, fixture.machine, stale) != ResultIndexConflict {
+		t.Fatalf("exact retry apply = %v", err)
+	}
+}
