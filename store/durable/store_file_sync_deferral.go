@@ -33,6 +33,9 @@ func (c *Table) DeferSyncs() error {
 	if c.closed {
 		return ErrClosed
 	}
+	if c.redoOwned {
+		return ErrRedoOwnedConflict
+	}
 	c.syncDeferral.SetDeferred(true)
 	c.journalBypass = true
 	return nil
@@ -78,7 +81,7 @@ func (c *Table) ResumeSyncs() error {
 func (c *Table) endJournalBypass() error {
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if !c.journalBypass {
+	if !c.journalBypass || c.redoOwned {
 		return nil
 	}
 	if c.closed {

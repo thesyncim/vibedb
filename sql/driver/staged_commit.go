@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -620,6 +621,18 @@ func (d *database) applyStagedCommitLocked(path string) (err error) {
 	}
 	var tables []*table
 	var chunk stagedChunk
+	// The staging file is the redo: chunks publish without journal syncs,
+	// and every table is made durable before the file is removed. A crash
+	// leaves each table at a whole-chunk prefix, which replay from the start
+	// rewrites idempotently.
+	var owned []*table
+	defer func() {
+		for _, table := range owned {
+			if endErr := table.collection.EndRedoOwned(); err == nil {
+				err = endErr
+			}
+		}
+	}()
 	for {
 		kind, body, ok, err := reader.next()
 		if err != nil {
@@ -677,6 +690,12 @@ func (d *database) applyStagedCommitLocked(path string) (err error) {
 			if chunk.table != table {
 				if err := chunk.flush(); err != nil {
 					return err
+				}
+				if !slices.Contains(owned, table) {
+					if err := table.collection.BeginRedoOwned(); err != nil {
+						return err
+					}
+					owned = append(owned, table)
 				}
 				chunk.reset(table)
 			}

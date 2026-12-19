@@ -80,32 +80,41 @@ const (
 // replays, and how often space is released. Tests lower it.
 var txStageFenceBytes uint64 = 1 << 30
 
-// txStageGrowthFactor is the table file growth per put byte that chunked
-// apply into store/durable measures today (TestTxStageReleasesAppliedRegions
-// logs it): about 8x, because each durable chunk publishes fresh pages and
-// the pages it retires are not reused during the same apply. Fenced
-// fresh-extent reuse in store/durable is what brings this toward 1x; this
-// factor then follows it.
-const txStageGrowthFactor = 9
+// txStageRowGrowth is the space one applied row may take in its table. An
+// inline row lives in a leaf that splits at half full, so it may take twice
+// its bytes plus a slot. An out-of-line document takes whole pages: its chain
+// rounds up to the page quantum (a 600-byte document over a 512-byte inline
+// limit takes a 4 KiB page), plus its key and slot in the leaf.
+func txStageRowGrowth(keyLen, docLen uint64, inline, page, maxPage int) uint64 {
+	const slot = 64
+	if inline <= 0 || page <= 0 || maxPage <= slot || docLen <= uint64(inline) {
+		return satAdd(satMul(satAdd(keyLen, docLen), 2), slot)
+	}
+	perPage := uint64(maxPage - slot)
+	pages := (docLen + perPage - 1) / perPage
+	chain := satAdd(docLen, satMul(pages, slot))
+	if chain > ^uint64(0)-uint64(page) {
+		return ^uint64(0)
+	}
+	q := uint64(page)
+	chain = satMul((satAdd(chain, q-1))/q, q)
+	return satAdd(chain, satAdd(satMul(keyLen, 2), 2*slot))
+}
 
-// txStageGrowth estimates the bytes the tables grow by when apply writes
-// putBytes over rows rows. It errs high: the prediction refuses commits that
-// cannot finish, and an apply that still runs out of space fails as an
-// unknown outcome that reopening resumes.
-func txStageGrowth(putBytes, rows uint64) uint64 {
-	carry, grow := bits.Mul64(putBytes, txStageGrowthFactor)
+func satAdd(a, b uint64) uint64 {
+	s, carry := bits.Add64(a, b, 0)
 	if carry != 0 {
 		return ^uint64(0)
 	}
-	carry, extra := bits.Mul64(rows, 64)
-	if carry != 0 {
+	return s
+}
+
+func satMul(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	if hi != 0 {
 		return ^uint64(0)
 	}
-	total, overflow := bits.Add64(grow, extra, 0)
-	if overflow != 0 {
-		return ^uint64(0)
-	}
-	return total
+	return lo
 }
 
 // txStageDiskAvailable reports free bytes on the stage's file system. Tests
@@ -172,7 +181,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	d := t.conn.db
 	sp := t.spill
 	stage := &txStage{sp: sp, punch: true}
-	var putBytes, rows, dataBytes uint64
+	var growth, dataBytes uint64
 	for i := range dirty {
 		state, meta := dirty[i].state, dirty[i].table.meta
 		set := state.writes.spill
@@ -182,11 +191,11 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 				return err
 			}
 		}
+		inline, page, maxPage := dirty[i].table.collection.ValueGeometry()
 		for wi := range set.count {
 			e := set.entry(wi)
 			if e.flags&txSpillFlagRemove == 0 {
-				putBytes += uint64(e.keyLen) + e.docLen
-				rows++
+				growth = satAdd(growth, txStageRowGrowth(uint64(e.keyLen), e.docLen, inline, page, maxPage))
 			}
 		}
 		for _, region := range set.data {
@@ -215,7 +224,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		sp.unmap(set.table.off, set.table.mem)
 		set.table = txSpillRegion{}
 	}
-	if err := stage.checkDiskSpace(filepath.Dir(d.path), putBytes, rows, dataBytes); err != nil {
+	if err := stage.checkDiskSpace(filepath.Dir(d.path), growth, dataBytes); err != nil {
 		return err
 	}
 	if err := stage.seal(d); err != nil {
@@ -245,8 +254,8 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 // cannot hold. When ranges can be released, the stage gives back its data
 // regions as apply consumes them, so only the growth beyond them, plus one
 // fence of slack, must be free up front.
-func (s *txStage) checkDiskSpace(dir string, putBytes, rows, dataBytes uint64) error {
-	need := txStageGrowth(putBytes, rows)
+func (s *txStage) checkDiskSpace(dir string, growth, dataBytes uint64) error {
+	need := growth
 	if s.punch {
 		if dataBytes >= need {
 			need = 0
@@ -694,6 +703,12 @@ func (d *database) applyStageLocked(s *txStage) error {
 	for ti := s.mark.table; ti < uint64(len(s.tables)); ti++ {
 		st := &s.tables[ti]
 		set := st.set
+		// The stage is the redo: chunks publish without journal syncs, and
+		// a checkpoint makes them durable before each fence records them.
+		collection := st.table.collection
+		if err := collection.BeginRedoOwned(); err != nil {
+			return err
+		}
 		chunk.reset(st.table)
 		for pass := st.firstPass(); pass <= st.finalPass(); pass++ {
 			start := uint64(0)
@@ -737,6 +752,9 @@ func (d *database) applyStageLocked(s *txStage) error {
 					if err := chunk.flush(); err != nil {
 						return err
 					}
+					if err := collection.CheckpointRedoOwned(); err != nil {
+						return err
+					}
 					if err := s.fence(txStageMark{ti, pass, i + 1}); err != nil {
 						return err
 					}
@@ -746,6 +764,9 @@ func (d *database) applyStageLocked(s *txStage) error {
 			if err := chunk.flush(); err != nil {
 				return err
 			}
+		}
+		if err := collection.EndRedoOwned(); err != nil {
+			return err
 		}
 		if err := s.fence(txStageMark{ti + 1, 0, 0}); err != nil {
 			return err

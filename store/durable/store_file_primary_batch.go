@@ -1767,6 +1767,11 @@ func (c *Table) preparePrimaryBatchConditionalLocked(
 			ErrConditionalPrepareUnsupportedJournal,
 		)
 	}
+	if c.redoOwned {
+		// A redo-owned window recovers to its last checkpoint, which a
+		// decision log resolving this prepare would not see.
+		return fmt.Errorf("%w: redo-owned window open", ErrConditionalPrepareUnsupportedJournal)
+	}
 	if c.journalBypassed() {
 		// The prepare record exists only for recovery to resolve against the
 		// decision log, and nothing written while bypassed is recovered.

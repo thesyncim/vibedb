@@ -353,6 +353,9 @@ type Table struct {
 	// c.writer. While it is set the journal-backed synchronous lane appends no
 	// recovery record and reserves no journal room; see journalBypassed.
 	journalBypass bool
+	// redoOwned marks a journal bypass opened by BeginRedoOwned: the caller
+	// owns the redo, and every checkpoint keeps its barriers.
+	redoOwned bool
 	// primaryUniqueReplayValidated is a record-local Open-only certificate: the
 	// complete final image of one oversized atomic journal batch has already
 	// passed unique validation. Its sequential point applications still maintain

@@ -212,12 +212,25 @@ tables grow. Each row carries a CRC-32C, and a damaged row stops recovery
 with an error instead of being applied.
 
 Before the commit record is written, `COMMIT` checks free disk space. The
-estimate is nine times the new row bytes plus 64 bytes per row, less the
-space the copy gives back as it goes. Nine times reflects what the
-chunked copy measures today: each durable chunk writes fresh pages, and
-the pages it replaces are not reused during the copy. If the space is not there, `COMMIT`
-returns an error wrapping `ENOSPC` and the transaction rolls back, with
-nothing written to any table.
+estimate is the space each new row takes in its table: twice its bytes
+plus a slot for a row stored inline, or whole pages for a document over
+the table's inline limit (512 bytes by default, so a 600-byte document
+takes a 4 KiB page). It subtracts the space the copy gives back as it
+goes. If the space is not there, `COMMIT` returns an error wrapping
+`ENOSPC` and the transaction rolls back, with nothing written to any
+table.
+
+The copy does not sync each chunk. The staging file is already the redo
+for every row, so each table runs the copy in a redo-owned window of
+`store/durable`: chunks write no recovery-journal records and issue no
+journal syncs. Each table checkpoint still issues all of its barriers,
+and the staging file records a fence only after a checkpoint has made the
+chunks before it durable. A crash leaves each table at its newest
+checkpoint, never at a mixture of states, and reopening replays from the
+newest fence. On this development machine, under load, this makes the
+copy 3.3 times faster than syncing every 64-row chunk (`BenchmarkTxStageApply`).
+The copy is now limited by CPU, because every 64-row chunk rebuilds the
+leaves it touches.
 
 | Crash point | Result on reopen |
 | --- | --- |

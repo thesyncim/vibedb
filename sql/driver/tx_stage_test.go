@@ -454,15 +454,20 @@ func footerWith(t *testing.T, off, length, count uint64) []byte {
 	return b
 }
 
-func TestTxStageGrowthSaturates(t *testing.T) {
-	if got := txStageGrowth(math.MaxUint64, 1); got != math.MaxUint64 {
-		t.Fatalf("growth of max bytes = %d", got)
+func TestTxStageRowGrowth(t *testing.T) {
+	const inline, page, maxPage = 512, 4096, 64 << 10
+	if got := txStageRowGrowth(8, 200, inline, page, maxPage); got != 2*208+64 {
+		t.Fatalf("inline row growth = %d", got)
 	}
-	if got := txStageGrowth(1, math.MaxUint64); got != math.MaxUint64 {
-		t.Fatalf("growth of max rows = %d", got)
+	// Just over the inline limit: one whole page plus the leaf slot.
+	if got := txStageRowGrowth(8, 600, inline, page, maxPage); got != 4096+16+128 {
+		t.Fatalf("overflow row growth = %d", got)
 	}
-	if got := txStageGrowth(100, 2); got != 100*txStageGrowthFactor+128 {
-		t.Fatalf("growth = %d", got)
+	if got := txStageRowGrowth(math.MaxUint64, 1, inline, page, maxPage); got != math.MaxUint64 {
+		t.Fatalf("saturating key = %d", got)
+	}
+	if got := txStageRowGrowth(1, math.MaxUint64, inline, page, maxPage); got != math.MaxUint64 {
+		t.Fatalf("saturating document = %d", got)
 	}
 }
 
@@ -496,4 +501,57 @@ func stageDirBytes(t *testing.T, dir string) int64 {
 		return nil
 	})
 	return total
+}
+
+// BenchmarkTxStageApply measures commit of one spilled transaction: sealing
+// the stage plus applying it, per byte of row payload. VIBEDB_STAGE_BENCH_ROWS
+// and VIBEDB_STAGE_BENCH_WIDTH size it (default 20000 rows of 200 bytes).
+func BenchmarkTxStageApply(b *testing.B) {
+	if !txSpillSupported {
+		b.Skip("no spill on this platform")
+	}
+	rows, width := 20000, 200
+	if n, err := strconv.Atoi(os.Getenv("VIBEDB_STAGE_BENCH_ROWS")); err == nil && n > 0 {
+		rows = n
+	}
+	if n, err := strconv.Atoi(os.Getenv("VIBEDB_STAGE_BENCH_WIDTH")); err == nil && n > 0 {
+		width = n
+	}
+	old := txSpillThreshold
+	txSpillThreshold = 0
+	defer func() { txSpillThreshold = old }()
+	pad := strings.Repeat("p", width)
+	b.SetBytes(int64(rows * (width + 8)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		path := filepath.Join(b.TempDir(), "catalog.vdb")
+		db, err := stdsql.Open("vibedb", path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+			b.Fatal(err)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			b.Fatal(err)
+		}
+		stmt, err := tx.Prepare("INSERT INTO t VALUES (?, ?)")
+		if err != nil {
+			b.Fatal(err)
+		}
+		for r := 0; r < rows; r++ {
+			if _, err := stmt.Exec(r, pad); err != nil {
+				b.Fatal(err)
+			}
+		}
+		_ = stmt.Close()
+		b.StartTimer()
+		if err := tx.Commit(); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		_ = db.Close()
+	}
 }
