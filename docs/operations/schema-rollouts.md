@@ -53,7 +53,7 @@ edit it by hand.
 In Bash, set `serve_options` to an array holding your gateway's
 authenticated `serve` arguments.
 
-```bash
+```sh
 vibedb-gateway schema-rollout \
   "${serve_options[@]}" \
   -replica-control-manifest /etc/vibedb/replica-control.vibejson \
