@@ -86,6 +86,9 @@ observation is a bug, and the tests to see the claim exercised.
 | --- | --- |
 | Generation | A published version of a table, layout, catalog or schema. Compare versions only within their own scope. |
 | Shard | A range of keys routed to an owner. |
+| Memory session, file session, file catalog | The two embedded ways to open a database and the on-disk data of the second. [Go sessions](../api/sql.md#one-api-for-three-deployments) is their home. |
+| RF3 | Replication factor three: every Raft group has three voting replicas. |
+| Development cluster | The three local processes that `vibedb cluster dev` supervises. [Local cluster](../operations/local-cluster.md) is its home. |
 | Raft group | Replicas that agree on one ordered log. A group can hold a data range or system state such as the catalog. |
 | Physical node | A process hosting a frontend and replicas of many groups. |
 | Command fence | Routing, ownership, schema and policy versions checked before a command enters Raft. |
