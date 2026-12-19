@@ -494,3 +494,64 @@ func TestTxSpillBoundedMemory(t *testing.T) {
 		t.Fatalf("committed rows = %d, %v", n, err)
 	}
 }
+
+// A growing spill set returns its old hash slots to the shared transaction
+// file. No ordinal from that table belongs to a later table in the same file.
+func TestTxSpillRecycledHash(t *testing.T) {
+	requireTxSpill(t)
+	sp, err := openTxSpill(filepath.Join(t.TempDir(), "catalog.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	first, err := newTxSpillSet(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := first.table.off
+	if _, _, err := first.put("old", []byte("original"), false, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.grow(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := newTxSpillSet(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.table.off != off {
+		t.Fatal("expected to reuse the freed hash region")
+	}
+	if _, ordinal := second.slotAt(first.hash("old") >> second.slotShift); ordinal != 0 {
+		t.Fatal("recycled hash still contains a foreign ordinal")
+	}
+	if m, ok := first.get("old"); !ok || string(m.bytes) != "original" {
+		t.Fatal("original entry lost after growth")
+	}
+}
+
+func BenchmarkTxSpillInsertUndo(b *testing.B) {
+	sp, err := openTxSpill(filepath.Join(b.TempDir(), "catalog.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sp.close()
+	set, err := newTxSpillSet(sp)
+	if err != nil {
+		b.Fatal(err)
+	}
+	doc := []byte("test")
+	run := func() {
+		if _, _, err := set.put("key", doc, false, false, 0); err != nil {
+			b.Fatal(err)
+		}
+		if err := set.truncate(0); err != nil {
+			b.Fatal(err)
+		}
+	}
+	run()
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}

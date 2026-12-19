@@ -29,18 +29,18 @@ type ClusterForeignKey struct {
 // ALWAYS AS (...) STORED, CHECK, and FOREIGN KEY metadata for a replicated
 // cluster table's CREATE TABLE declaration.
 type ClusterTableConstraints struct {
-	meta             *tableMeta
-	schema           *store.Schema
-	hasDefault       bool
-	hasIdentity      bool
-	hasGenerated     bool
-	hasCheck         bool
-	hasJSONCols      bool
-	hasTypedCols bool
-	hasSeqDefault    bool                // explicit DEFAULT calling nextval(...)
-	identitySeqs     map[string]struct{} // SERIAL/IDENTITY implicit sequence names
-	fks              []ClusterForeignKey
-	autoPaths        map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
+	meta          *tableMeta
+	schema        *store.Schema
+	hasDefault    bool
+	hasIdentity   bool
+	hasGenerated  bool
+	hasCheck      bool
+	hasJSONCols   bool
+	hasTypedCols  bool
+	hasSeqDefault bool                // explicit DEFAULT calling nextval(...)
+	identitySeqs  map[string]struct{} // SERIAL/IDENTITY implicit sequence names
+	fks           []ClusterForeignKey
+	autoPaths     map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
 }
 
 // CompileClusterTableConstraints compiles all column DEFAULT, SERIAL/IDENTITY,
@@ -213,7 +213,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
-	meta := &tableMeta{Checks: checks, Triggers: triggers}
+	meta := &tableMeta{Checks: checks, Triggers: triggers, Columnar: strings.EqualFold(ct.AccessMethod, "columnar")}
 	// The catalog describes user keys. Physical shard descriptors instead
 	// use an encoded storage key, which cannot validate a transition join.
 	if len(triggers) > 0 && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
@@ -235,18 +235,18 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	return &ClusterTableConstraints{
-		meta:             meta,
-		schema:           compiledSchema,
-		hasDefault:       len(cc.defaults) != 0,
-		hasIdentity:      hasIdentity,
-		hasGenerated:     hasGenerated,
-		hasCheck:         len(cc.checks) != 0,
-		hasJSONCols:      hasJSONCols,
-		hasTypedCols: hasTypedCols,
-		hasSeqDefault:    hasSeqDefault,
-		identitySeqs:     identitySeqs,
-		fks:              fks,
-		autoPaths:        autoPaths,
+		meta:          meta,
+		schema:        compiledSchema,
+		hasDefault:    len(cc.defaults) != 0,
+		hasIdentity:   hasIdentity,
+		hasGenerated:  hasGenerated,
+		hasCheck:      len(cc.checks) != 0,
+		hasJSONCols:   hasJSONCols,
+		hasTypedCols:  hasTypedCols,
+		hasSeqDefault: hasSeqDefault,
+		identitySeqs:  identitySeqs,
+		fks:           fks,
+		autoPaths:     autoPaths,
 	}, nil
 }
 

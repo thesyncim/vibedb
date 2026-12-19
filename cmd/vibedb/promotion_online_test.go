@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +19,11 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestPromotionOnline(t *testing.T) {
+func TestPromotionOnline(t *testing.T) { testPromotionOnline(t, "") }
+
+func TestPromotionOnlineRefusesColumnar(t *testing.T) { testPromotionOnline(t, " USING columnar") }
+
+func testPromotionOnline(t *testing.T, layout string) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		t.Skip("requires vibedb-shard")
@@ -29,7 +34,7 @@ func TestPromotionOnline(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path, schema := promotionFixture(t, dir)
-	const ddl = "CREATE TABLE dev_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"
+	ddl := "CREATE TABLE dev_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL)" + layout
 	extra := filepath.Join(dir, "items.sql")
 	localExec(t, path, ddl, "INSERT INTO dev_items (id,kind) VALUES ('old','obsolete')")
 	if err := os.WriteFile(extra, []byte(ddl), 0600); err != nil {
@@ -76,6 +81,16 @@ func TestPromotionOnline(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema, extra}, shard: shard}
+	if layout != "" {
+		err = superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
+		if err == nil || !strings.Contains(err.Error(), "requires offline promotion") {
+			t.Fatalf("expected offline-only refusal, got %v", err)
+		}
+		if _, err := writer.Exec(ctx, "INSERT INTO dev_items (id,kind) VALUES ('still','writable')"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	interrupted := errors.New("coordinator stopped")
 	wrote, partial := false, false
 	finished := make(chan error, 1)

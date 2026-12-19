@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"hash/maphash"
+	"io"
 	"math"
 	"math/bits"
 	"os"
@@ -192,6 +193,9 @@ func (s *txSpill) writeAt(b []byte, off uint64) error {
 		if err != nil {
 			return s.fail(err)
 		}
+		if n <= 0 {
+			return s.fail(io.ErrShortWrite)
+		}
 		b, off = b[n:], off+uint64(n)
 	}
 	return nil
@@ -324,10 +328,25 @@ func newTxSpillSet(sp *txSpill) (*txSpillSet, error) {
 	return set, nil
 }
 
+// Every region is a multiple of txSpillAlign. Shared read-only source for pwrite.
+var spillZeros [txSpillAlign]byte
+
 func (w *txSpillSet) allocTable(slots uint64) error {
+	// A fresh extension reads as zeros, but a recycled region can still
+	// contain another table's ordinals. Linear probing needs empty slots
+	// to terminate. Discard old blocks, or overwrite in bounded chunks
+	// when the file system lacks hole punching.
+	end := w.sp.end
 	off, mem, err := w.sp.region(slots * txSpillSlotBytes)
 	if err != nil {
 		return err
+	}
+	if off < end && punchSpill(w.sp.file, off, uint64(len(mem))) != nil {
+		for pos := 0; pos < len(mem); pos += len(spillZeros) {
+			if err := w.sp.writeAt(spillZeros[:], off+uint64(pos)); err != nil {
+				return err
+			}
+		}
 	}
 	w.table = txSpillRegion{off: off, mem: mem}
 	w.slots = slots
@@ -347,7 +366,7 @@ func (w *txSpillSet) slotAt(pos uint64) (hash, ordinal uint64) {
 }
 
 func (w *txSpillSet) writeSlot(pos, hash, ordinal uint64) error {
-	var b [txSpillSlotBytes]byte
+	b := w.scratch[:txSpillSlotBytes]
 	binary.LittleEndian.PutUint64(b[:], hash)
 	binary.LittleEndian.PutUint64(b[8:], ordinal)
 	return w.sp.writeAt(b[:], w.table.off+pos*txSpillSlotBytes)
@@ -535,7 +554,7 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 	if remove {
 		e.docLen = 0
 	}
-	e.sum = spillImageSum(key, doc[:e.docLen], e.flags)
+	e.sum = w.spillImageSum(key, doc[:e.docLen], e.flags)
 	if err := w.writeEntry(w.count, e); err != nil {
 		return txMutation{}, false, err
 	}
@@ -567,14 +586,14 @@ func (w *txSpillSet) storeImage(i uint64, e *txSpillEntry, key string, doc []byt
 		}
 		e.region, e.off, e.docLen, e.docCap = region, off, uint64(len(doc)), uint64(len(doc))
 	}
-	e.sum = spillImageSum(key, doc, e.flags)
+	e.sum = w.spillImageSum(key, doc, e.flags)
 	return nil
 }
 
 // spillImageSum is the CRC-32C of one entry's key, document, lengths and
 // flags.
-func spillImageSum(key string, doc []byte, flags uint32) uint32 {
-	var tail [16]byte
+func (w *txSpillSet) spillImageSum(key string, doc []byte, flags uint32) uint32 {
+	tail := w.scratch[:16]
 	binary.LittleEndian.PutUint32(tail[0:], uint32(len(key)))
 	binary.LittleEndian.PutUint64(tail[4:], uint64(len(doc)))
 	binary.LittleEndian.PutUint32(tail[12:], flags)

@@ -446,8 +446,21 @@ func (service *DurableRequestService) abortStuckParticipants(
 	defer enterSharedContext(ctx)()
 	var window [4]abortWork
 	used := 0
+	// After a durable abort, a missing participant must block retirement,
+	// but need not leave independent healthy groups holding their intents.
+	// Keep just the first error and drain each bounded window in order.
+	var incomplete error
+	flush := func() {
+		if e := releaseAbortWindow(window[:used], release); e != nil && incomplete == nil {
+			incomplete = e
+		}
+		used = 0
+	}
 	ordinal = 0
 	for execution.Targets.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		logical := execution.Targets.Current()
 		targetRoute, resolveErr := runner.resolver.ResolveDurableRequestTarget(ctx, logical)
 		if resolveErr != nil || !durableRequestRouteMatchesTarget(targetRoute, logical) {
@@ -465,15 +478,17 @@ func (service *DurableRequestService) abortStuckParticipants(
 					continue
 				}
 			}
-			return errors.Join(resolveErr, ErrDurableRequestRouteMismatch)
+			flush()
+			if incomplete == nil {
+				incomplete = errors.Join(resolveErr, ErrDurableRequestRouteMismatch)
+			}
+			ordinal++
+			continue
 		}
 		window[used] = abortWork{route: cloneDurableRequestRoute(targetRoute), ordinal: ordinal, digest: logical.MutationDigest}
 		used++
 		if used == len(window) {
-			if e := releaseAbortWindow(window[:], release); e != nil {
-				return e
-			}
-			used = 0
+			flush()
 		}
 		ordinal++
 	}
@@ -481,8 +496,9 @@ func (service *DurableRequestService) abortStuckParticipants(
 	if err := execution.Targets.Err(); err != nil {
 		return err
 	}
-	if e := releaseAbortWindow(window[:used], release); e != nil {
-		return e
+	flush()
+	if incomplete != nil {
+		return incomplete
 	}
 	var storage [distributedtxn.ReplicatedRetirementSummaryBytes]byte
 	payload, err := distributedtxn.AppendReplicatedRetirementSummary(storage[:0], distributedtxn.ReplicatedRetirementSummary{})

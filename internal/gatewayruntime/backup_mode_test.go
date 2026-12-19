@@ -43,6 +43,33 @@ func TestGatewayPartialRetryOfConsistentBackupIsRefused(t *testing.T) {
 	if _, _, err := runGatewayConsistentBackupAttempts(t.Context(), opID, hlc.Timestamp{}, catalog, repo, lifecycle, coordinator, consistent); err != nil {
 		t.Fatalf("consistent backup: %v", err)
 	}
+	// Reproduce a gateway crash after the certificate was synced but
+	// before PublishCertified reached the catalog. Only the original
+	// collecting record and the repository survive. Ownership changed.
+	original := *catalog.record
+	cut, _, err := gateway.BackupCatalogCut(catalog.snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collecting, err := gateway.NewBackupOperation(opID, cut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.record = &collecting
+	catalog.snapshot = driftTestCatalog(t, 10, 14)
+	consistent = func([]gateway.ReplicatedRoute) (gateway.ConsistentBackupLeaderResolver, error) {
+		t.Fatal("contacted a shard after publication")
+		return nil, nil
+	}
+	if _, _, err := runGatewayConsistentBackupAttempts(t.Context(), opID, t1, catalog, repo, lifecycle, coordinator, consistent); !errors.Is(err, clusterbackup.ErrConsistentTimestamp) || !catalog.record.Equal(collecting) {
+		t.Fatalf("timestamp mismatch advanced the catalog: %v", err)
+	}
+	if _, _, err := runGatewayBackupAttempts(t.Context(), opID, catalog, lifecycle, coordinator, nil); !errors.Is(err, clusterbackup.ErrBackupMode) || !catalog.record.Equal(collecting) {
+		t.Fatalf("mode mismatch advanced the catalog: %v", err)
+	}
+	if result, cc, err := runGatewayConsistentBackupAttempts(t.Context(), opID, t2, catalog, repo, lifecycle, coordinator, consistent); err != nil || !result.Equal(original) || cc.SnapshotTimestamp != t2 {
+		t.Fatalf("recover published cut after inventory drift: %v", err)
+	}
 	// Same mode stays idempotent.
 	if _, _, err := runGatewayConsistentBackupAttempts(t.Context(), opID, hlc.Timestamp{}, catalog, repo, lifecycle, coordinator, consistent); err != nil {
 		t.Fatalf("consistent retry: %v", err)

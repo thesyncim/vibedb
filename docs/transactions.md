@@ -182,6 +182,12 @@ rows. A transaction that keeps writing a table with such constraints
 therefore slows down and grows in memory as it goes. Disk-backed
 constraint indexes are planned.
 
+Tables in one transaction share the spill file. When an index grows,
+another table can reuse the old space. The driver clears recycled hash
+slots before use so lookups never follow another table's entries. It
+discards the file blocks where supported and otherwise clears them in
+64 KiB chunks.
+
 A rewrite of a row that fits its previous slot is written in place. A
 `ROLLBACK TO SAVEPOINT` drops the keys first written after the savepoint
 and restores the rows it overwrote. If writing the spill file fails, for
@@ -250,6 +256,14 @@ existing row the transaction rewrites is removed, then the final rows
 are written. This way a transaction that swaps unique values never
 collides partway through. Commits with pending DDL, distributed targets,
 columnar tables or replicated tables keep their single-step bounds.
+### Large RF3 transactions
+
+An interactive transaction can touch more than 256 groups. The gateway
+indexes group IDs after the first 16 and retains metadata per group.
+An operator can still set a smaller admission limit. The replicated
+decision must fit one control command. The local coordinator journal
+encodes up to 4,096 participants.
+
 An RF3 transaction has no per-shard row limit. A Raft group whose share
 of the write set does not fit one replicated command stages it as
 [paged transaction targets](design/paged-transaction-targets.md): each
@@ -257,7 +271,7 @@ page is one bounded command, the last page votes, and commit or abort
 releases the pages one by one, resuming from durable counters after a
 crash. An autocommit statement or default `COPY` too large for the
 one-request path reruns in its own interactive transaction. An
-interactive transaction has no key or byte limit either. The gateway
+interactive transaction tracks each distinct read and write. The gateway
 keeps the first 32,768 entries of each workspace structure and 16 MiB
 of keys and values on the heap and moves the rest to an unlinked
 scratch file; a participant streams a large group's pages from another

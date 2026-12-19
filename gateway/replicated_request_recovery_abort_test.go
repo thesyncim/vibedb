@@ -54,7 +54,7 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 			topology := durableFaultTopology(t, targets)
 			entries := recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)
 			var mu sync.Mutex
-			partitioned := true
+			attempt := 0
 			requests := &abortableRecoveryRequests{
 				staticRecoveryRequests: staticRecoveryRequests{
 					replay: func(DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
@@ -65,9 +65,12 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 					},
 				},
 				abortFn: func(_ context.Context, _ DurableRequestLedgerKey, gotReason DurableRequestStallReason) (DurableRequestOutcome, bool, error) {
-					if partitioned {
-						partitioned = false
-						return DurableRequestOutcome{}, true, ErrDurableRequestUnavailable
+					attempt++
+					switch attempt {
+					case 1:
+						return DurableRequestOutcome{}, true, errors.Join(ErrDurableRequestRouteMismatch, ErrDurableRequestUnavailable)
+					case 2:
+						return DurableRequestOutcome{}, false, nil
 					}
 					if gotReason != reason {
 						t.Errorf("abort reason = %s, want %s", gotReason, reason)
@@ -96,8 +99,8 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 				}
 			}
 			snap := recovery.Snapshot()
-			if requests.abortCalls != 2 {
-				t.Fatalf("abortCalls = %d, want 2 after partition", requests.abortCalls)
+			if requests.abortCalls != 3 {
+				t.Fatalf("abortCalls = %d, want 3 after partition and missing head", requests.abortCalls)
 			}
 			if snap.Resolved[DurableRequestRecoveryAborted] != 1 {
 				t.Fatalf("Resolved[Aborted] = %d, want 1", snap.Resolved[DurableRequestRecoveryAborted])
@@ -367,6 +370,21 @@ func (terminal *fakeStuckAbortTerminal) Complete(_ context.Context, plan Durable
 	}, nil
 }
 
+type partitionedAbortResolver struct {
+	distributedRunnerResolver
+	calls int
+}
+
+func (r *partitionedAbortResolver) ResolveDurableRequestTarget(ctx context.Context, logical DurableRequestLogicalTarget) (ReplicatedRoute, error) {
+	r.calls++
+	// First read resolves the coordinator. Interrupt the first participant
+	// independently of the coordinator's ordinal during the release pass.
+	if r.calls == 2 {
+		return ReplicatedRoute{}, ErrDurableRequestUnavailable
+	}
+	return r.distributedRunnerResolver.ResolveDurableRequestTarget(ctx, logical)
+}
+
 func TestDurableRequestServiceAbortStuckEndToEnd(t *testing.T) {
 	key, program := durableLogicalStreamFixture(t, 2, 1)
 	program.Contract.CommitFinalWaveCount = 5
@@ -551,6 +569,14 @@ func TestDurableRequestServiceAbortStuckEndToEnd(t *testing.T) {
 		}
 	}
 	proposer.fail = 0
+	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorAborted}
+	runner.resolver = &partitionedAbortResolver{distributedRunnerResolver: distributedRunnerResolver{base: route}}
+	before := proposer.aborted.Load()
+	if _, _, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch); !errors.Is(err, ErrDurableRequestUnavailable) || !errors.Is(err, ErrDurableRequestRouteMismatch) ||
+		proposer.aborted.Load() != before+2 || terminal.calls != 0 || pins.retired.Load() != 0 || ledger.head.NextStepOrdinal != 0 {
+		t.Fatalf("unresolved target must hold retirement but allow healthy target release: err=%v releases=%d", err, proposer.aborted.Load()-before)
+	}
+	runner.resolver = distributedRunnerResolver{base: route}
 	// 2. When coordinator is pre-commit (Staging), AbortStuckRequest drives abort-release and settles OutcomeAborted!
 	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorStaging}
 	outcome, found, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch)

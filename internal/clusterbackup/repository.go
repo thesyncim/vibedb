@@ -961,6 +961,31 @@ func copyExact(dst io.Writer, src io.Reader, size uint64) (uint64, error) {
 	return uint64(n), nil
 }
 
+// PublishedDigest finds a committed certificate before the catalog has
+// recorded its digest. Never choose between ambiguous publications.
+func (r *BackupRepository) PublishedDigest(operation [sha256.Size]byte) ([sha256.Size]byte, bool, error) {
+	var digest [sha256.Size]byte
+	if r == nil || operation == ([sha256.Size]byte{}) {
+		return digest, false, ErrRepository
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.failed {
+		return digest, false, ErrRepository
+	}
+	found := false
+	for key, rec := range r.records {
+		if rec.certificate.Operation != operation {
+			continue
+		}
+		if found {
+			return [sha256.Size]byte{}, false, ErrCertificate
+		}
+		digest, found = key, true
+	}
+	return digest, found, nil
+}
+
 func (r *BackupRepository) Certificate(digest [sha256.Size]byte) (Certificate, error) {
 	if r == nil {
 		return Certificate{}, ErrRepository

@@ -792,8 +792,9 @@ func (c *UpgradeCoordinator) Plan(ctx context.Context, req UpgradePlanRequest) (
 	peers := c.probeClusterPeers(ctx, req.Endpoints, state)
 	groups := req.Groups
 	if len(groups) == 0 && c.topologyProvider != nil {
-		if g, gerr := c.topologyProvider(ctx); gerr == nil {
-			groups = g
+		groups, err = c.topologyProvider(ctx)
+		if err != nil {
+			return UpgradePlanResponse{}, fmt.Errorf("read upgrade topology: %w", err)
 		}
 	}
 	peerSlice := peerMapToSortedSlice(peers)
@@ -834,8 +835,9 @@ func (c *UpgradeCoordinator) Prepare(ctx context.Context, req UpgradePrepareRequ
 	peers := c.probeClusterPeers(ctx, req.Endpoints, state)
 	groups := req.Groups
 	if len(groups) == 0 && c.topologyProvider != nil {
-		if g, gerr := c.topologyProvider(ctx); gerr == nil {
-			groups = g
+		groups, err = c.topologyProvider(ctx)
+		if err != nil {
+			return clusterversion.ClusterUpgradeState{}, fmt.Errorf("read upgrade topology: %w", err)
 		}
 	}
 	// When running multi-node or with explicit Raft group topology, verify a

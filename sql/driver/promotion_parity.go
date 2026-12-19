@@ -30,6 +30,11 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 	if declared == nil {
 		declared = &tableMeta{}
 	}
+	// A promotion installs physical pages unchanged. Reject a layout
+	// change before creating any member, including for lazy empty tables.
+	if m.Columnar != declared.Columnar {
+		return fmt.Errorf("declared storage layout differs from the source")
+	}
 	for _, name := range m.CheckNames {
 		if strings.HasPrefix(name, ReplicatedTriggerPrefix) {
 			return fmt.Errorf("check constraint %q uses a reserved name", name)

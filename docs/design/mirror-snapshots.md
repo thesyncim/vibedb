@@ -13,7 +13,7 @@ and check the schema before scheduling downtime.
 
 | Supported on this path | Unsupported on this path |
 | --- | --- |
-| Durable SQL tables with primary keys, local exact secondary indexes, CHECK constraints and foreign keys | Views, materialized views, sequences, roles, grants, columnar tables, unique indexes and every index with a method (`USING tin`, a vector index) |
+| Durable row and columnar SQL tables with primary keys, local exact secondary indexes, CHECK constraints and foreign keys | Views, materialized views, sequences, roles, grants, unique indexes and every index with a method (`USING tin`, a vector index) |
 
 The capture shares its schema check with promotion:
 
@@ -21,7 +21,7 @@ The capture shares its schema check with promotion:
 | --- | --- |
 | `snapshot requires a standalone tables-only catalog` | No tables, or a view, sequence, role or grant. |
 | `unfinished local jobs` | A job that is not cancelled, succeeded or failed. |
-| `unsupported snapshot layout for "<table>"` | A materialized view or columnar table. |
+| `unsupported snapshot layout for "<table>"` | A materialized view. |
 | `unsupported snapshot index "<index>"` | A unique index or an index with a method. |
 | `use a dedicated empty snapshot directory` | `--root` exists, is not empty and is not a repository. |
 | `file already exists` | The `--restore` destination exists. |

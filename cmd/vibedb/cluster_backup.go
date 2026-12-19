@@ -113,11 +113,39 @@ func runClusterBackupWithWriters(
 		fmt.Fprintf(stderr, "cluster backup %s: %s\n", opts.action, response.Error)
 		return 1
 	}
+	if opts.action == "create" {
+		if err := validateCreateReply(opts, &response); err != nil {
+			fmt.Fprintf(stderr, "cluster backup create: %v; check status for backup_id=%s before retrying\n", err, opts.backupID)
+			return 1
+		}
+	}
 	if err := writeClusterBackupResponse(stdout, opts.action, responseLine, response, opts.asJSON); err != nil {
 		fmt.Fprintf(stderr, "cluster backup %s: write response: %v\n", opts.action, err)
 		return 1
 	}
 	return 0
+}
+
+// A legacy gateway can accept the default request but export independent
+// cuts. Require evidence for the requested mode before reporting success.
+func validateCreateReply(opts clusterBackupOptions, r *clusterBackupWireResponse) error {
+	const exportedStage = 3
+	if r.BackupID != opts.backupID || r.BackupStage != exportedStage || !validClusterBackupID(r.BackupProof) || r.BackupReleased {
+		return errors.New("missing or mismatched backup publication")
+	}
+	if opts.allowPartialTransactions {
+		if r.Consistent || r.SnapshotTimestamp != 0 || r.SnapshotLogical != 0 {
+			return errors.New("unexpected coordinated backup")
+		}
+		return nil
+	}
+	if !r.Consistent || r.SnapshotTimestamp == 0 || r.SnapshotTimestamp > math.MaxInt64 || r.SnapshotLogical > math.MaxInt32 {
+		return errors.New("gateway did not confirm a consistent snapshot")
+	}
+	if opts.snapshotTimestamp != 0 && (opts.snapshotTimestamp != r.SnapshotTimestamp || opts.snapshotLogical != uint64(r.SnapshotLogical)) {
+		return errors.New("gateway returned a different snapshot timestamp")
+	}
+	return nil
 }
 
 func parseClusterBackupFlags(args []string, stderr io.Writer) (clusterBackupOptions, error) {
@@ -181,9 +209,15 @@ func validClusterBackupID(id string) bool {
 	if len(id) != sha256.Size*2 {
 		return false
 	}
-	var decoded [sha256.Size]byte
-	n, err := hex.Decode(decoded[:], []byte(id))
-	return err == nil && n == sha256.Size && hex.EncodeToString(decoded[:]) == id && decoded != ([sha256.Size]byte{})
+	nonzero := false
+	for i := range len(id) {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+		nonzero = nonzero || c != '0'
+	}
+	return nonzero
 }
 
 func newClusterBackupID() (string, error) {

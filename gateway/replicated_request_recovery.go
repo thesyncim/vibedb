@@ -325,6 +325,7 @@ type durableRequestRecoveryRange struct {
 	cursor        requestledger.RequestKey
 	looked        bool
 	observed      map[requestledger.RequestKey]durableRequestRecoveryObservation
+	page          []durableRequestRecoveryCandidate
 	// stuck holds this range's stuck requests; a completed sweep drops the
 	// ones it did not see, so it never outgrows the open requests.
 	stuck map[requestledger.RequestKey]durableRequestRecoveryStuck
@@ -375,7 +376,7 @@ func NewDurableRequestRecovery(options DurableRequestRecoveryOptions) (*DurableR
 	if options.RoutingVersion == nil {
 		topology := options.Topology
 		options.RoutingVersion = func() uint64 {
-			if current := topology.Current(); current != nil {
+			if current := topology.current.Load(); current != nil {
 				return current.Generation
 			}
 			return 0
@@ -564,8 +565,8 @@ func (recovery *DurableRequestRecovery) releaseRange(
 }
 
 type durableRequestRecoveryCandidate struct {
-	entry       requestledger.OpenRequest
-	observation durableRequestRecoveryObservation
+	observation       durableRequestRecoveryObservation
+	eligible, waiting bool
 }
 
 func (recovery *DurableRequestRecovery) passRange(
@@ -631,7 +632,7 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 	// participant work is needed to finish an idle sweep.
 	if len(page.Requests) == 0 {
 		recovery.mu.Lock()
-		state.looked, state.observed, state.cursor = false, nil, page.Next
+		state.looked, state.observed, state.page, state.cursor = false, nil, nil, page.Next
 		if page.Next == (requestledger.RequestKey{}) {
 			recovery.finishSweepLocked(state)
 		}
@@ -640,9 +641,16 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 	}
 	recovery.scanned.Add(uint64(len(page.Requests)))
 	routing := recovery.options.RoutingVersion()
-	next := make(map[requestledger.RequestKey]durableRequestRecoveryObservation, len(page.Requests))
-	candidates := make([]durableRequestRecoveryCandidate, 0, len(page.Requests))
-	for _, entry := range page.Requests {
+	// Only the range owner touches page scratch. Borrow entries from the
+	// scanner for this pass only. Store compact observation metadata by
+	// position and keep just one keyed map between the two reads.
+	if cap(state.page) < len(page.Requests) {
+		state.page = make([]durableRequestRecoveryCandidate, len(page.Requests))
+	}
+	slots := state.page[:len(page.Requests)]
+	clear(slots)
+	haveWork := false
+	for index, entry := range page.Requests {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -651,13 +659,13 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 			revision: entry.Revision, ordinal: entry.NextStepOrdinal, phase: entry.Phase,
 		}
 		if recovery.skipStuck(state, entry, routing) {
-			next[entry.Key] = observation
+			slots[index].observation = observation
 			continue
 		}
 		if entry.Phase == requestledger.PhaseSealed {
 			observation.pin = recovery.observePin(ctx, ledgerRange, entry)
 		}
-		next[entry.Key] = observation
+		slots[index].observation = observation
 		if !state.looked || !seen {
 			continue
 		}
@@ -669,73 +677,60 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 			recovery.live.Add(1)
 			continue
 		}
-		candidates = append(candidates, durableRequestRecoveryCandidate{entry: entry, observation: observation})
-	}
-	if !state.looked {
-		recovery.mu.Lock()
-		state.looked, state.observed = true, next
-		recovery.mu.Unlock()
-		return nil
-	}
-	// Second read of this page: act, then move on. Requests
-	// whose last attempt was left waiting go last, so a request that keeps
-	// meeting its deadline cannot spend the budget ahead of one never tried.
-	recovery.mu.Lock()
-	ordered := make([]durableRequestRecoveryCandidate, 0, len(candidates))
-	var deferred []durableRequestRecoveryCandidate
-	for _, candidate := range candidates {
-		if _, waiting := state.waiting[candidate.entry.Key]; waiting {
-			deferred = append(deferred, candidate)
-		} else {
-			ordered = append(ordered, candidate)
-		}
-	}
-	recovery.mu.Unlock()
-	ordered = append(ordered, deferred...)
-	budget, cancel := context.WithTimeout(ctx, recovery.options.RangeAttemptBudget)
-	defer cancel()
-	unattempted := make(map[requestledger.RequestKey]struct{})
-	for _, candidate := range ordered {
-		if budget.Err() != nil {
-			unattempted[candidate.entry.Key] = struct{}{}
+		if entry.Phase == requestledger.PhasePlanning && page.Applied < entry.PlanningLeaseExpiryIndex ||
+			entry.Phase == requestledger.PhaseSealed && (!observation.pin.known || !observation.pin.recoverable) {
 			continue
 		}
-		class := recovery.attempt(budget, trigger, state, candidate.entry, candidate.observation, routing, page.Applied)
-		recovery.mu.Lock()
-		if class == DurableRequestRecoveryWaiting {
-			state.waiting[candidate.entry.Key] = state.sweeps
-		} else {
-			delete(state.waiting, candidate.entry.Key)
-		}
-		recovery.mu.Unlock()
+		slots[index].eligible = true
+		_, slots[index].waiting = state.waiting[entry.Key]
+		haveWork = true
 	}
+
+	// Run previously waiting requests last. Record only the earliest
+	// skipped position, even if a later request was already attempted.
+	resume := len(slots)
+	if !state.looked {
+		resume = 0
+	} else if haveWork {
+		budget, cancel := context.WithTimeout(ctx, recovery.options.RangeAttemptBudget)
+		defer cancel()
+		for _, waiting := range [...]bool{false, true} {
+			for i, candidate := range slots {
+				if !candidate.eligible || candidate.waiting != waiting {
+					continue
+				}
+				if budget.Err() != nil {
+					resume = min(resume, i)
+					break
+				}
+				entry := page.Requests[i]
+				class := recovery.attempt(budget, trigger, state, entry, candidate.observation, routing, page.Applied)
+				if class == DurableRequestRecoveryWaiting {
+					state.waiting[entry.Key] = state.sweeps
+				} else {
+					delete(state.waiting, entry.Key)
+				}
+			}
+		}
+	}
+
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
-	if len(unattempted) != 0 {
-		// The budget ran out: resume this page at its first request never
-		// attempted, keeping this read as the first of the next pair so the
-		// next pass acts on whatever still holds still. The cursor never
-		// passes a candidate that was not attempted.
-		resume := state.cursor
-		for index, entry := range page.Requests {
-			if _, skipped := unattempted[entry.Key]; skipped {
-				state.swept += uint64(index)
-				break
-			}
-			resume = entry.Key
+	clear(state.observed)
+	state.swept += uint64(resume)
+	state.looked = resume < len(slots)
+	if state.looked {
+		if resume > 0 {
+			state.cursor = page.Requests[resume-1].Key
 		}
-		state.cursor = resume
-		retained := make(map[requestledger.RequestKey]durableRequestRecoveryObservation, len(next))
-		for key, observation := range next {
-			if order, err := requestledger.CompareOpenRequestKeys(key, resume); resume == (requestledger.RequestKey{}) || err == nil && order > 0 {
-				retained[key] = observation
-			}
+		if state.observed == nil {
+			state.observed = make(map[requestledger.RequestKey]durableRequestRecoveryObservation, len(slots)-resume)
 		}
-		state.looked, state.observed = true, retained
+		for i := resume; i < len(slots); i++ {
+			state.observed[page.Requests[i].Key] = slots[i].observation
+		}
 		return nil
 	}
-	state.swept += uint64(len(page.Requests))
-	state.looked, state.observed = false, nil
 	state.cursor = page.Next
 	if page.Next == (requestledger.RequestKey{}) {
 		recovery.finishSweepLocked(state)
@@ -891,6 +886,12 @@ func (recovery *DurableRequestRecovery) attempt(
 					}
 					recovery.mu.Unlock()
 					class = DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+				case abortErr == nil || errors.Is(abortErr, ErrDurableRequestUnavailable) ||
+					errors.Is(abortErr, ErrReplicatedLeader) || errors.Is(abortErr, ErrReplicatedRoute):
+					// A missing head can have moved during a split. Resolution
+					// can also wrap a transport failure in a route mismatch.
+					// Recheck both reads even without a new catalog generation.
+					class = DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitUnavailable}
 				case abortErr != nil:
 					// A temporary partition during cleanup must not park a
 					// request until the next catalog generation.

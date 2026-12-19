@@ -14,10 +14,6 @@ import (
 )
 
 const (
-	// DefaultMaxGroups is the default maximum number of distinct shard groups
-	// a single interactive distributed transaction may touch.
-	DefaultMaxGroups = 256
-
 	// DefaultMaxUncertaintyRestarts bounds in-place ReadCut restarts on a single Read.
 	DefaultMaxUncertaintyRestarts = 8
 
@@ -77,7 +73,7 @@ var (
 	ErrInvalidSavepoint = errors.New("distributed transaction savepoint name must not be empty")
 
 	// ErrTxnLimitExceeded is returned when a transaction exceeds its
-	// MaxGroups bound or an operator-configured MaxKeys or MaxBytes bound.
+	// operator-configured MaxGroups, MaxKeys or MaxBytes bound.
 	ErrTxnLimitExceeded = errors.New("distributed transaction resource limit exceeded")
 
 	// ErrInvalidConfig is returned by NewInteractiveCoordinator when required
@@ -120,12 +116,11 @@ type InteractiveConfig struct {
 	Participants ParticipantStore
 
 	Isolation IsolationLevel
+	// Zero leaves admission to the participant and durable decision formats.
+	// Positive values impose additional operator limits.
 	MaxGroups int
-	// MaxKeys and MaxBytes are optional operator limits on tracked keys and
-	// staged bytes; zero means unlimited, the default. The workspace keeps a
-	// bounded heap and spills the rest to ScratchDir.
-	MaxKeys  int
-	MaxBytes int64
+	MaxKeys   int
+	MaxBytes  int64
 	// ScratchDir holds workspace scratch files (os.TempDir when empty).
 	ScratchDir string
 
@@ -241,10 +236,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	if cfg.IdleTimeout < 0 || cfg.ReapInterval < 0 {
 		return nil, ErrInvalidConfig
 	}
-	if cfg.MaxGroups <= 0 {
-		cfg.MaxGroups = DefaultMaxGroups
-	}
-	if cfg.MaxKeys < 0 || cfg.MaxBytes < 0 {
+	if cfg.MaxGroups < 0 || cfg.MaxKeys < 0 || cfg.MaxBytes < 0 {
 		return nil, ErrInvalidConfig
 	}
 	if cfg.MaxUncertaintyRestarts <= 0 {
@@ -1163,7 +1155,7 @@ type txnGroupState struct {
 
 func (g *txnGroupState) reset() {
 	g.groupID = 0
-	g.writes.reset(256)
+	g.writes.reset(512)
 	g.activeWrites = 0
 	g.writeMap.reset()
 	g.reads.reset(256)
@@ -1179,6 +1171,7 @@ func (g *txnGroupState) reset() {
 type txnWorkspace struct {
 	arena           []byte
 	groups          []txnGroupState
+	groupIndex      map[uint64]int
 	writeLog        spillVec[writeLogEntry]
 	readLog         spillVec[readLogEntry]
 	lockLog         []lockLogEntry
@@ -1201,12 +1194,24 @@ func (ws *txnWorkspace) reset() {
 	for i := range ws.groups {
 		ws.groups[i].reset()
 	}
-	if cap(ws.groups) > 32 {
+	// Retain a modest fanout only when each group has little scratch.
+	// A wide transaction must not pin hundreds of full key indexes.
+	if cap(ws.groups) > 384 {
+		ws.groupIndex = nil
 		ws.groups = nil
 	} else {
+		if len(ws.groups) > 32 {
+			for i := range ws.groups {
+				g := &ws.groups[i]
+				if cap(g.writes.heap) > 1 || cap(g.reads.heap) > 1 || cap(g.locks) > 1 || cap(g.writeMap.slots) > 0 || cap(g.readMap.slots) > 0 {
+					*g = txnGroupState{}
+				}
+			}
+		}
+		clear(ws.groupIndex)
 		ws.groups = ws.groups[:0]
 	}
-	ws.writeLog.reset(256)
+	ws.writeLog.reset(512)
 	ws.readLog.reset(256)
 	if cap(ws.lockLog) > 256 {
 		ws.lockLog = nil
@@ -1245,6 +1250,12 @@ func (t *InteractiveTxn) overKeyLimitLocked() bool {
 }
 
 func (ws *txnWorkspace) findGroup(groupID uint64) int {
+	if ws.groupIndex != nil {
+		if i, ok := ws.groupIndex[groupID]; ok {
+			return i
+		}
+		return -1
+	}
 	for i := range ws.groups {
 		if ws.groups[i].groupID == groupID {
 			return i
@@ -1264,6 +1275,14 @@ func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
 		ws.groups[idx].groupID = groupID
 	} else {
 		ws.groups = append(ws.groups, txnGroupState{groupID: groupID})
+	}
+	if ws.groupIndex != nil {
+		ws.groupIndex[groupID] = idx
+	} else if idx == txnGroupLinearThreshold {
+		ws.groupIndex = make(map[uint64]int, len(ws.groups))
+		for i := range ws.groups {
+			ws.groupIndex[ws.groups[i].groupID] = i
+		}
 	}
 	return idx
 }
@@ -1305,7 +1324,7 @@ var txnWorkspacePool = sync.Pool{
 }
 
 // InteractiveTxn is an active multi-statement distributed transaction spanning
-// up to MaxGroups independent shard/Raft groups.
+// independent shard/Raft groups.
 type InteractiveTxn struct {
 	mu                   sync.Mutex
 	coord                *InteractiveCoordinator
@@ -1533,7 +1552,7 @@ func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
 			}
 		}
 	}
-	if !t.hasGroupLocked(groupID) && t.groupCountLocked() >= t.coord.cfg.MaxGroups {
+	if limit := t.coord.cfg.MaxGroups; limit > 0 && !t.hasGroupLocked(groupID) && t.groupCountLocked() >= limit {
 		return ErrTxnLimitExceeded
 	}
 	if t.overKeyLimitLocked() {
@@ -2146,7 +2165,7 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 	if existed {
 		oldBytes = prev.byteSize()
 	} else {
-		if !t.hasGroupLocked(groupID) && t.groupCountLocked() >= t.coord.cfg.MaxGroups {
+		if limit := t.coord.cfg.MaxGroups; limit > 0 && !t.hasGroupLocked(groupID) && t.groupCountLocked() >= limit {
 			return ErrTxnLimitExceeded
 		}
 		if t.overKeyLimitLocked() {

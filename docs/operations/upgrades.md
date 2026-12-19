@@ -128,7 +128,18 @@ steps:
 order and steps are empty. When nodes remain to be replaced, `node_order`
 lists them with nodes that lead no Raft group first, and `steps` adds a
 leader transfer before any node that leads one. The plan is refused when
-quorum is degraded.
+quorum is degraded. If you rely on the gateway to supply Raft topology,
+both `plan` and `prepare` stop when its configured lookup fails.
+
+Give `prepare` a complete inventory. The record pins the node IDs it sees.
+Every `advance` and `finalize` needs fresh reports from that same set.
+Addresses can change. If a node is missing, restore connectivity and retry
+with the full list. If membership changed, abort and prepare a new plan.
+This check cannot discover a node omitted from the original inventory.
+
+Verification and finalization also compare the reported wire and disk
+grammar digests across peers. Each binary must be able to rejoin at the
+target version. A common version window alone is insufficient.
 
 To carry out the plan, record each stage as you reach it, and restart the
 nodes yourself in the planned order between `advance` calls:
@@ -181,6 +192,7 @@ Know two things about this record before you rely on it:
 | Claim | Test |
 | --- | --- |
 | Every process and durable image must name the exact current grammar; there is no version ordering or mixed-build admission. | `TestUnreleasedRollingRestartBoundary` in [rolling_restart_test.go](../../internal/buildgate/rolling_restart_test.go) |
+| A restart preserves the participant list. Missing nodes and conflicting grammar reports prevent finalization. | `TestUpgradeRosterSurvivesRestart` in [upgrade_state_test.go](../../internal/clusterversion/upgrade_state_test.go) |
 | The version command reports windows and negotiates peers. | `TestClusterVersionCLI` in [cluster_version_test.go](../../cmd/vibedb/cluster_version_test.go) |
 | The upgrade commands drive the record end to end. | `TestClusterUpgradeCLIEndToEnd` in [cluster_upgrade_test.go](../../cmd/vibedb/cluster_upgrade_test.go) |
 | The record survives a crash mid-roll and can be aborted. | `TestRollingUpgradeMidRollCrashRecoveryAndAbort` in [rolling_upgrade_e2e_test.go](../../internal/gatewayruntime/rolling_upgrade_e2e_test.go) |

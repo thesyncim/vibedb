@@ -13,6 +13,8 @@ func TestPromotionDeclarationParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
+		"CREATE TABLE metrics (id TEXT PRIMARY KEY, label TEXT) USING columnar",
+		"INSERT INTO metrics (id,label) VALUES ('m','value')",
 		"CREATE TABLE parent (id TEXT PRIMARY KEY, label TEXT DEFAULT 'none')",
 		"CREATE TABLE child (id TEXT PRIMARY KEY, p TEXT REFERENCES parent (id) ON DELETE CASCADE, n INTEGER CHECK (n > 0), CONSTRAINT small CHECK (n < 100))",
 		"INSERT INTO parent (id) VALUES ('a')",
@@ -30,6 +32,9 @@ func TestPromotionDeclarationParity(t *testing.T) {
 		table, ddl string
 		ok         bool
 	}{
+		{"metrics", "CREATE TABLE metrics (id TEXT PRIMARY KEY, label TEXT) USING columnar", true},
+		{"metrics", "CREATE TABLE metrics (id TEXT PRIMARY KEY, label TEXT)", false},
+		{"parent", "CREATE TABLE parent (id TEXT PRIMARY KEY, label TEXT DEFAULT 'none') USING columnar", false},
 		{"parent", "CREATE TABLE parent (id TEXT PRIMARY KEY, label TEXT DEFAULT 'none')", true},
 		{"parent", "CREATE TABLE parent (id TEXT PRIMARY KEY, label TEXT)", false},
 		{"parent", "CREATE TABLE parent (id TEXT PRIMARY KEY, label TEXT DEFAULT 'other')", false},

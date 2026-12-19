@@ -257,6 +257,13 @@ func TestUpgradeCoordinatorAbortFlow(t *testing.T) {
 	if err != nil || st.Phase != clusterversion.PhasePreparing {
 		t.Fatalf("Prepare = (%+v, %v)", st, err)
 	}
+	// Dropping the last endpoint must not narrow the persisted roster.
+	if _, err := client.Advance(ctx, endpoints[0], UpgradeAdvanceRequest{Endpoints: endpoints[:2]}); err == nil {
+		t.Fatal("advanced without probing the third node")
+	}
+	if current, found, err := store.Read(ctx); err != nil || !found || current.Generation != st.Generation || len(current.NodeVersions) != 3 {
+		t.Fatalf("unexpected state after incomplete probe: %+v, %v", current, err)
+	}
 	st, err = client.Advance(ctx, endpoints[0], UpgradeAdvanceRequest{Endpoints: endpoints})
 	if err != nil || st.Phase != clusterversion.PhaseRolling {
 		t.Fatalf("Advance(rolling) = (%+v, %v)", st, err)
@@ -714,5 +721,27 @@ func TestRollingUpgradeRF3MixedVersionEndToEnd(t *testing.T) {
 	}
 	if raftSim.quorumOK.Load() == 0 {
 		t.Fatal("expected live RF3 traffic to execute during rolling upgrade")
+	}
+}
+
+func TestUpgradeRequiresTopologyWhenConfigured(t *testing.T) {
+	ctx := t.Context()
+	unavailable := errors.New("topology unavailable")
+	c, err := NewUpgradeCoordinator(ctx, UpgradeCoordinatorConfig{
+		NodeID: "a", InitialActive: clusterversion.V1_0, Store: NewMemoryUpgradeStateStore(),
+		TopologyProvider: func(context.Context) ([]clusterversion.RaftGroupTopology, error) { return nil, unavailable },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Plan(ctx, UpgradePlanRequest{TargetVersion: "1.1"}); !errors.Is(err, unavailable) {
+		t.Fatalf("plan: %v", err)
+	}
+	if _, err := c.Prepare(ctx, UpgradePrepareRequest{TargetVersion: "1.1"}); !errors.Is(err, unavailable) {
+		t.Fatalf("prepare: %v", err)
+	}
+	s, err := c.Sync(ctx)
+	if err != nil || s.Generation != 1 || s.Phase != clusterversion.PhaseIdle {
+		t.Fatalf("state=%+v err=%v", s, err)
 	}
 }

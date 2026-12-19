@@ -88,7 +88,8 @@ and disk formats. Export requires `backup` and needs no restore target.
 | Last durable change before a crash | What recovery can do |
 | --- | --- |
 | Drafts only | Remove orphaned files. The backup has no publication authority. |
-| Certificate published | Replay publication safely. |
+| Submitted catalog intent without a certificate | Recollect only if the original catalog inventory still matches. Otherwise use a new ID. |
+| Certificate published but catalog still collecting | Retry on the same repository. The gateway checks the certificate against the original inventory, requested mode and timestamp before advancing the catalog. No old shard leaders are needed, even after a split. |
 | Certificate renamed to a deletion marker and synced | Finish releasing the backup. Only this marker permits unlinking the artifacts. |
 
 ## Restore: fresh identities and gated activation

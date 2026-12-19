@@ -66,11 +66,14 @@ path.
    ```
 
    `backup_proof` is the digest of the published certificate. Record it
-   with the ID.
+   with the ID. The CLI rejects a create reply with the wrong ID,
+   an incomplete export, a missing proof or a different snapshot mode
+   or timestamp. This check also applies to JSON output.
 
 3. If the connection dropped, ask for the outcome before you retry. A
-   retry with the same ID returns the published backup instead of taking
-   another.
+   retry with the same ID, mode and timestamp on the same repository
+   can finish a published backup even if the gateway crashed before it
+   recorded the certificate in the catalog and a shard has since split.
 
    ```sh
    vibedb cluster backup status --profile "$profile" --backup-id "$id"
