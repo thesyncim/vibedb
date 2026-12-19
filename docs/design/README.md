@@ -51,46 +51,34 @@ the tests establish.
 
 ## What each page gives you
 
-Each page below opens with the invariant it protects and names the tests
-that pin it by file and function. Use the invariant to decide whether an
+Each page is listed once. Where a page states the invariant it
+protects, the last column gives it, and that page names the tests that
+pin it by file and function. Use the invariant to decide whether an
 observation is a bug, and the tests to see the claim exercised.
 
-| Page | Invariant, in one line |
-| --- | --- |
-| [Replication](replication.md) | A write is acknowledged only after a majority has it on durable storage. |
-| [Routing](routing.md) | A replica admits a command only if its fence matches the replica's current one. |
-| [Exactly-once writes](exactly-once-writes.md) | One request identity has at most one outcome, and a retry never applies it twice. |
-| [Distributed transactions](distributed-transactions.md) | The groups a coordinated write touches all publish its rows or none do. |
-| [Reads and time](reads-and-time.md) | A strong read returns every write acknowledged before it began, for each group it touches. |
-| [Topology changes](topology-changes.md) | Each key range has exactly one serving group in any catalog generation. |
-| [Online promotion](online-promotion.md) | At most one side accepts writes at any moment. |
-| [Security](security.md) | An operation runs only for a proven identity whose policy grants its capability. |
-
-## Every design page
-
-| Page | What it answers |
-| --- | --- |
-| [As-of reads](as-of-reads.md) | How far back a read at a past timestamp can reconstruct a row. |
-| [Backup and restore internals](backup-restore.md) | What makes a backup of several shards one point in time, and when a restored cluster may serve. |
-| [Distributed transactions](distributed-transactions.md) | How a write across groups commits everywhere or nowhere, and how it recovers. |
-| [Exactly-once writes](exactly-once-writes.md) | How a retry finds the first outcome of a request instead of applying it twice. |
-| [Live snapshots](live-snapshots.md) | How `Save` copies a running database and how a journal follows its changes. |
-| [Backups, mirrors and promotion](local-promotion.md) | Which of backup, mirror, handoff and promotion fits, and what to check before a move. |
-| [Mirror snapshots](mirror-snapshots.md) | How saved versions are pulled over HTTPS and restored as an independent copy. |
-| [Offline promotion](offline-promotion.md) | How a closed database becomes three replicas. |
-| [Online index builds](online-index-builds.md) | How an index is added in F1-style schema steps without draining writes (proposed). |
-| [Online promotion](online-promotion.md) | How a running database moves to three replicas with one writer at any moment. |
-| [Paged transaction targets](paged-transaction-targets.md) | How a group commits a write set larger than one replicated command, page by page. |
-| [Promotion costs](promotion-costs.md) | How to measure the interval a client sees during an online promotion. |
-| [Property graphs](property-graphs.md) | How a table edit changes the next graph query. |
-| [Query execution](query-execution.md) | How a query finds its rows and why it can read more than it returns. |
-| [Reads and time](reads-and-time.md) | Which replica may answer a read and how fresh the answer is. |
-| [Replication](replication.md) | What a majority acknowledges before a write is confirmed. |
-| [Routing](routing.md) | How a replica refuses a request planned against an old catalog. |
-| [Security](security.md) | How peers prove an identity and which capability each operation needs. |
-| [History checker](snapshot-history-checker.md) | How observations across groups are tested against one snapshot. |
-| [Topology changes](topology-changes.md) | How replicas move and ranges split while one group serves each key. |
-| [Writer handoff](writer-handoff.md) | How write access moves from one standalone host to another. |
+| Page | What it answers | Invariant, in one line |
+| --- | --- | --- |
+| [As-of reads](as-of-reads.md) | How far back a read at a past timestamp can reconstruct a row. |  |
+| [Backup and restore internals](backup-restore.md) | What makes a backup of several shards one point in time, and when a restored cluster may serve. | A published default backup holds each distributed transaction in every participating group's artifact or in none. |
+| [Distributed transactions](distributed-transactions.md) | How a write across groups commits everywhere or nowhere, and how it recovers. | The groups a coordinated write touches all publish its rows or none do. |
+| [Exactly-once writes](exactly-once-writes.md) | How a retry finds the first outcome of a request instead of applying it twice. | One request identity has at most one outcome, and a retry never applies it twice. |
+| [Live snapshots](live-snapshots.md) | How `Save` copies a running database and how a journal follows its changes. |  |
+| [Backups, mirrors and promotion](local-promotion.md) | Which of backup, mirror, handoff and promotion fits, and what to check before a move. |  |
+| [Mirror snapshots](mirror-snapshots.md) | How saved versions are pulled over HTTPS and restored as an independent copy. |  |
+| [Offline promotion](offline-promotion.md) | How a closed database becomes three replicas. |  |
+| [Online index builds](online-index-builds.md) | How an index is added in F1-style schema steps without draining writes (proposed). |  |
+| [Online promotion](online-promotion.md) | How a running database moves to three replicas with one writer at any moment. | At most one side accepts writes at any moment. |
+| [Paged transaction targets](paged-transaction-targets.md) | How a group commits a write set larger than one replicated command, page by page. |  |
+| [Promotion costs](promotion-costs.md) | How to measure the interval a client sees during an online promotion. |  |
+| [Property graphs](property-graphs.md) | How a table edit changes the next graph query. |  |
+| [Query execution](query-execution.md) | How a query finds its rows and why it can read more than it returns. |  |
+| [Reads and time](reads-and-time.md) | Which replica may answer a read and how fresh the answer is. | A strong read returns every write acknowledged before it began, for each group it touches. |
+| [Replication](replication.md) | What a majority acknowledges before a write is confirmed. | A write is acknowledged only after a majority has it on durable storage. |
+| [Routing](routing.md) | How a replica refuses a request planned against an old catalog. | A replica admits a command only if its fence matches the replica's current one. |
+| [Security](security.md) | How peers prove an identity and which capability each operation needs. | An operation runs only for a proven identity whose policy grants its capability. |
+| [History checker](snapshot-history-checker.md) | How observations across groups are tested against one snapshot. |  |
+| [Topology changes](topology-changes.md) | How replicas move and ranges split while one group serves each key. | Each key range has exactly one serving group in any catalog generation. |
+| [Writer handoff](writer-handoff.md) | How write access moves from one standalone host to another. | One transfer name and journal position has at most one owner. |
 
 ## Core glossary
 
