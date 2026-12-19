@@ -3,7 +3,13 @@
 [Documentation](../README.md) / [Design](README.md) / [Backups and promotion](local-promotion.md)
 
 **Cutover permanently disables writes on the source.** Verify a backup
-first. Install both [cluster binaries](../operations/local-cluster.md).
+first.
+
+**Invariant.** At most one side accepts writes at any moment. A candidate
+may serve only after it claims the handoff ticket at the exact final
+journal position it verified, and the source is fenced before that ticket
+is released.
+ Install both [cluster binaries](../operations/local-cluster.md).
 Use the [journal publisher](live-snapshots.md#publish-the-journal) and a
 [separate control ledger](writer-handoff.md).
 
@@ -15,7 +21,7 @@ reconnect. For this path, RF3 means three voters on the candidate host.
 
 ### Before you start
 
-- Check the [schema restrictions](mirror-snapshots.md#save-sync-and-restore-offline). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
+- Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with
   a fresh name, workspace and snapshot.
@@ -54,7 +60,11 @@ variables before running the command.
 
 The ledger endpoint must serve native SQL over TLS 1.3, verify the client
 certificate and authorize the worker. The worker trusts system roots.
-Add `--serve` from the first invocation to prepare SQL before cutover.
+Add `--serve` to prepare SQL before cutover. Add it from the first
+invocation: a candidate that has a cut pending without it refuses it
+later with `finish static pending promotion without --serve`, and one
+that started with it must keep it (`resume live Raft promotion with
+--serve`).
 
 ```sh
 vibedb cluster promote --root /data/move \
@@ -63,8 +73,15 @@ vibedb cluster promote --root /data/move \
   --table-schema orders.sql
 ```
 
-Run the same command with `--standby` on the same host. It waits for the
-workspace lock. If the coordinator exits, it resumes from the saved cut
+Once the candidate owns the database it prints
+`active <workspace>/rf3-<8 hex digits>`, the root of the new cluster,
+which is a directory inside the workspace. With `--serve` the process
+keeps running after that line. A failure prints `online promotion
+<error>` and exits with status 1. A wrong combination of flags exits
+with status 2 and prints nothing.
+
+Run the same command with `--standby` on the same host, with the same
+three environment variables. It waits for the workspace lock. If the coordinator exits, it resumes from the saved cut
 and verifies the members before activation. A candidate on a different
 host must use its own empty workspace. Start it before release. After
 one candidate claims ownership, recovery requires that winner's disk.
@@ -115,8 +132,9 @@ and deletes from the journal, including multi-table decisions. A durable
 pending position lets a replacement worker repeat an interrupted cut.
 Replay groups writes by table and keeps the last change per key
 within a window of up to 512 rows and 64 KiB of key and value data.
-Larger journal batches bypass that window. The private gateway splits
-them into proposals of at most 256 mutations.
+Larger journal batches bypass that window. The private gateway cuts
+every flush into proposals of at most 256 mutations and 64 KiB of keys
+and values.
 
 With `--serve`, resume a stopped candidate with `--serve` again. Once the job
 records that Raft owns the tables, the supervisor refuses direct edits to
@@ -131,8 +149,9 @@ Without `--serve`, two workers and the supervisor checkpoint the three
 replicas concurrently. They advance the saved position after row counts
 and digests agree and the changed roots verify. Recovery checks the full
 inventory when replaying an interrupted cut. The supervisor holds one
-table's three SQL handles at a time. Opening a group audits its rows.
-Allow time for startup audits and quorum election when starting the
+table's three SQL handles at a time. Opening a group checks its
+identity and row count.
+Allow time for startup checks and quorum election when starting the
 cluster after fencing.
 
 ### Recover the fenced publisher
@@ -145,4 +164,16 @@ Call `handoff.Resume(ctx, originalCatalogPath, cursor.Position())` when a
 candidate is ready. Keep serving if it returns `snapshot.ErrNotReady` and
 retry after catch-up. Close the cursor after release.
 
-See [online promotion](../../cmd/vibedb/promotion_online.go) and [restart tests](../../cmd/vibedb/promotion_online_test.go).
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A candidate seeds, catches up and claims without `--serve`. | `TestPromotionOnline` in [promotion_online_test.go](../../cmd/vibedb/promotion_online_test.go) |
+| A supervisor killed at each stage is replaced and the replacement resumes. | `TestPromotionOnlineExit` |
+| With `--serve`, writes continue on the source until the fence and the first cluster write is acknowledged. | `TestPromotionContinuous` in [promotion_continuous_test.go](../../cmd/vibedb/promotion_continuous_test.go) |
+| A candidate restarted part way resumes. | `TestPromotionContinuousResume` |
+| A pending cut is replayed after its completion record was lost. | `TestPromotionRaftCheckpointReplay` in [promotion_checkpoint_test.go](../../cmd/vibedb/promotion_checkpoint_test.go) |
+| The replay window keeps its bounds and the last write per key. | `TestTailWindow` in [promotion_batch_test.go](../../internal/promotionbatch/promotion_batch_test.go) |
+| An occupied SQL port prevents readiness before cutover. | `TestPromotionOccupiedSQLPortPreventsReadiness` in [promotion_port_unix_test.go](../../internal/gatewayruntime/promotion_port_unix_test.go) |
+
+See [online promotion](../../cmd/vibedb/promotion_online.go) for the supervisor.
