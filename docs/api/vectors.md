@@ -27,7 +27,7 @@ After a restart:  Pier (0.00), Harbor (0.07)
 ## Store the vectors
 
 Run these statements in order on a file catalog. `VECTOR(3)` declares
-three coordinates. An in-memory session stores vectors and compares them
+three coordinates. A memory session stores vectors and compares them
 exactly, but it cannot build the index.
 
 ```sql

@@ -49,7 +49,7 @@ page that quotes it.
 | --- | --- |
 | `restart`, `vectors` | A file catalog in a temporary directory, removed on exit |
 | `graph` | A sealed graph image held in memory |
-| All others | An in-memory database, gone when the program ends |
+| All others | A memory session, gone when the program ends |
 
 To keep the data, pass your own path to `vibedb.Open` as the
 [first database guide](../docs/getting-started.md) does.

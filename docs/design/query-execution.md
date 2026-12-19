@@ -11,7 +11,7 @@ EXPLAIN SELECT id FROM scores
 WHERE score >= 40 ORDER BY score DESC, id LIMIT 10;
 ```
 
-A file database answers with one row holding a JSON plan, reformatted
+A file catalog answers with one row holding a JSON plan, reformatted
 here:
 
 ```json
@@ -34,7 +34,7 @@ qualifying rows in storage order could miss the winner.
 ### Did the index help?
 
 `EXPLAIN ANALYZE` runs the query and adds an `analyze` object to the same
-plan. Add a second row to the scores table in a file database:
+plan. Add a second row to the scores table in a file catalog:
 
 ```sql
 INSERT INTO scores (id, score) VALUES (2, 55);
@@ -58,11 +58,11 @@ These fields of the three `analyze` objects answer the question:
 The planned path names a choice the engine makes at run time, and
 `actual_access_path` says which side it took.
 
-An in-memory database reports less. Its plans say `"scope": "logical"`,
+A memory session reports less. Its plans say `"scope": "logical"`,
 the planned path is named from the shape of the predicate alone
 (`adaptive-posting-or-scan` for the equality above, with or without the
 index), and `analyze` reports `"actual_access_path": "temp-scan"` with
-zero scan and index counters. Measure index questions on a file database.
+zero scan and index counters. Measure index questions on a file catalog.
 
 A cluster answers in a different form, as text lines from the gateway's
 distributed planner. The first statement on a one-shard development
