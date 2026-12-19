@@ -13,6 +13,7 @@ the original data directories, logs, build IDs and request IDs.
 | A node refuses work | [Identify the admission limit](capacity-planning.md) before raising it. |
 | A move stopped progressing | [Read the blocker](scaling.md#read-blockers) before restarting a node. |
 | A file looks damaged | [Check a closed copy](verification.md) and preserve the original. |
+| Nothing obvious, but something is wrong | [Run the doctor](troubleshooting.md) across every node and read its `WARN` and `CRIT` lines. |
 
 For a first deployment, [run three local processes](local-cluster.md).
 For a database embedded in an application, start with
@@ -25,7 +26,7 @@ For a database embedded in an application, start with
 | Plan failure drills and place replicas | [Deployment readiness](production-readiness.md) |
 | Size hosts, groups, disk, memory, and watermarks | [Capacity planning](capacity-planning.md) |
 | Start, query, and restart a local 3-node RF3 cluster | [Local cluster](local-cluster.md) |
-| Change builds safely | [Upgrades and compatibility](upgrades.md) |
+| Check two builds, restart onto a new one, or move data between builds | [Upgrades and compatibility](upgrades.md) |
 | Test a disposable deployment on Kubernetes | [Kubernetes (Kind)](kubernetes.md) |
 
 ## Operate and observe
@@ -38,7 +39,7 @@ For a database embedded in an application, start with
 | Configure and observe automatic hot-shard splits | [Hot-shard splits](hot-shard-splits.md) |
 | Tune and observe replica-move pacing | [Replica migration](migration.md) |
 | Handle node restarts, loss, and quorum loss | [Node failure](node-failure.md) |
-| Coordinate an RF3 schema generation rollout | [Schema rollouts](schema-rollouts.md) |
+| Change a cluster's schema | Run the DDL over [SQL](../api/pgwire.md#cluster-schema-changes). To install one sealed catalog successor with the experimental command, see [schema rollouts](schema-rollouts.md) |
 | Review RF3 ownership, quorum, and retry invariants | [Distributed internals](distributed.md) |
 
 ## Protect and repair data
