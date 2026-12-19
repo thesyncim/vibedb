@@ -710,3 +710,48 @@ func BenchmarkForeignKeyInsert(b *testing.B) {
 		}
 	}
 }
+
+// TestMemoryDropTableCascadeDropsReferencingForeignKeys drops a referenced
+// table with CASCADE in a memory session: the child keeps its rows and loses
+// only the constraint, and a rolled-back drop keeps both.
+func TestMemoryDropTableCascadeDropsReferencingForeignKeys(t *testing.T) {
+	db, err := sql.Open("vibedb", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	mustExecFK(t, db, `CREATE TABLE parent (id INTEGER PRIMARY KEY)`)
+	mustExecFK(t, db, `CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent (id))`)
+	mustExecFK(t, db, `INSERT INTO parent (id) VALUES (1)`)
+	mustExecFK(t, db, `INSERT INTO child (id, parent_id) VALUES (10, 1)`)
+
+	if _, err := db.Exec(`DROP TABLE parent`); !errors.Is(err, ErrDependentObjects) {
+		t.Fatalf("DROP TABLE without CASCADE = %v, want ErrDependentObjects", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DROP TABLE parent CASCADE`); err != nil {
+		t.Fatalf("DROP TABLE CASCADE in a transaction: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustCountFK(t, db, "parent"); got != 1 {
+		t.Fatalf("parent rows after rollback = %d, want 1", got)
+	}
+	if _, err := db.Exec(`INSERT INTO child (id, parent_id) VALUES (11, 99)`); err == nil {
+		t.Fatal("foreign key not enforced after a rolled-back DROP TABLE CASCADE")
+	}
+
+	mustExecFK(t, db, `DROP TABLE parent CASCADE`)
+	if got := mustCountFK(t, db, "child"); got != 1 {
+		t.Fatalf("child rows after DROP TABLE parent CASCADE = %d, want 1", got)
+	}
+	mustExecFK(t, db, `INSERT INTO child (id, parent_id) VALUES (12, 99)`)
+	mustExecFK(t, db, `CREATE TABLE parent (id INTEGER PRIMARY KEY)`)
+	mustExecFK(t, db, `DROP TABLE parent`)
+}

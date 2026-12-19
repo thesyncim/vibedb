@@ -421,6 +421,43 @@ func (tc *tempCatalog) applyOnCommitActions() {
 	}
 }
 
+// dropReferencingForeignKeys removes every foreign key of another table that
+// references name, as DROP TABLE ... CASCADE does: the referencing tables
+// and their rows stay. A transaction snapshot holds its own table clones, so
+// rollback restores the constraints.
+func (tc *tempCatalog) dropReferencingForeignKeys(name string) {
+	for childName, child := range tc.tables {
+		if childName == name || child == nil || child.meta == nil {
+			continue
+		}
+		parallel := len(child.fks) == len(child.meta.ForeignKeys)
+		var keptMeta []foreignKeyMeta
+		var keptFKs []memoryFK
+		removed := 0
+		for i, fk := range child.meta.ForeignKeys {
+			if fk.RefTable == name {
+				removed++
+				continue
+			}
+			keptMeta = append(keptMeta, fk)
+			if parallel {
+				keptFKs = append(keptFKs, child.fks[i])
+			}
+		}
+		if removed == 0 {
+			continue
+		}
+		child.meta.ForeignKeys = keptMeta
+		if parallel {
+			child.fks = keptFKs
+		}
+		if parent := tc.tables[name]; parent != nil {
+			parent.incoming -= removed
+		}
+	}
+	tc.epoch++
+}
+
 func (tc *tempCatalog) dropTableMetadata(name string) {
 	if t := tc.tables[name]; t != nil && t.meta != nil {
 		if tc.recycled != nil && tc.recycled.schema == t.meta.Schema {
@@ -1907,7 +1944,9 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 		return nil, err
 	}
 	if tbl.incoming > 0 {
-		if child, fk := c.temps.fkSchema().firstReferencingForeignKeyLocked(bare, true); child != "" {
+		if drop.Cascade {
+			c.temps.dropReferencingForeignKeys(bare)
+		} else if child, fk := c.temps.fkSchema().firstReferencingForeignKeyLocked(bare, true); child != "" {
 			return nil, fmt.Errorf("%w: %q is referenced by %s.%s", ErrDependentObjects, bare, child, fk)
 		}
 	}
