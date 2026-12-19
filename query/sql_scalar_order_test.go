@@ -444,7 +444,7 @@ func TestSQLScalarOrderByCaseAliasUsesCompleteProgram(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for row, want := range [][2]string{{`"b"`, `3e1`}, {`"c"`, `2e1`}, {`"a"`, `1`}} {
+	for row, want := range [][2]string{{`"b"`, `30`}, {`"c"`, `20`}, {`"a"`, `1`}} {
 		if !cursor.Next() || string(cursor.Cell(0).JSON()) != want[0] ||
 			string(cursor.Cell(1).JSON()) != want[1] {
 			t.Fatalf("CASE ordered row %d != %v", row, want)

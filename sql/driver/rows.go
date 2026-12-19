@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"io"
@@ -131,11 +132,19 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 		if value, ok := cell.Int64(); ok {
 			return value
 		}
-		if raw := cell.Payload(); len(raw) != 0 {
+		// Computed numbers keep a canonical exponent encoding internally
+		// (1.25e1); clients receive PostgreSQL's positional spelling.
+		raw := cell.Payload()
+		if len(raw) == 0 {
+			start := len(r.scratch)
+			r.scratch = cell.AppendJSON(r.scratch)
+			raw = r.scratch[start:]
+		}
+		if bytes.IndexAny(raw, "eE") < 0 {
 			return raw
 		}
 		start := len(r.scratch)
-		r.scratch = cell.AppendJSON(r.scratch)
+		r.scratch = query.AppendPositionalNumber(r.scratch, raw)
 		return r.scratch[start:]
 	case query.TypeString:
 		value, _ := cell.TextBytes()

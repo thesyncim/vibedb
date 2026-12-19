@@ -114,7 +114,7 @@ func TestDMLUpdateExpressionsPreserveNullAndExactDecimal(t *testing.T) {
 	if !cursor.Next() {
 		t.Fatal("computed UPDATE projection returned no row")
 	}
-	for column, want := range []string{"9.007199254740993e15", "null", "null"} {
+	for column, want := range []string{"9007199254740993", "null", "null"} {
 		if got := cursor.Cell(column).String(); got != want {
 			t.Fatalf("computed column %d = %s, want %s", column, got, want)
 		}

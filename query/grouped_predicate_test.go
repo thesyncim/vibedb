@@ -26,8 +26,8 @@ func TestGroupedScalarPredicateStages(t *testing.T) {
 		{`SELECT g, COUNT(*) AS total FROM docs WHERE n IS NOT DISTINCT FROM NULL GROUP BY g ORDER BY g`, nil, []string{"g", "total"}, []string{`"b"|1`, `"c"|1`}},
 		{`SELECT DISTINCT g FROM docs WHERE COALESCE(n,0)>0 ORDER BY g`, nil, []string{"g"}, []string{`"a"`, `"b"`}},
 		{`SELECT g, SUM(n) AS total FROM docs WHERE COALESCE(n,0)>0 GROUP BY g HAVING SUM(n)>? ORDER BY -SUM(n) LIMIT ? OFFSET ?`, []any{int64(4), int64(1), int64(1)}, []string{"g", "total"}, []string{`"a"|5`}},
-		{`SELECT ? AS marker, SUM(n)+? AS total, SUM(n) AS raw FROM docs WHERE COALESCE(n,?)>? HAVING SUM(n)>? ORDER BY total LIMIT ?`, []any{"ok", int64(1), int64(0), int64(2), int64(9), int64(1)}, []string{"marker", "total", "raw"}, []string{`"ok"|1.1e1|10`}},
-		{`WITH c AS (SELECT n FROM docs WHERE id>?) SELECT SUM(n)+? FROM c WHERE COALESCE(n,?)>?`, []any{int64(1), int64(1), int64(0), int64(2)}, []string{"?column?"}, []string{"1.1e1"}},
+		{`SELECT ? AS marker, SUM(n)+? AS total, SUM(n) AS raw FROM docs WHERE COALESCE(n,?)>? HAVING SUM(n)>? ORDER BY total LIMIT ?`, []any{"ok", int64(1), int64(0), int64(2), int64(9), int64(1)}, []string{"marker", "total", "raw"}, []string{`"ok"|11|10`}},
+		{`WITH c AS (SELECT n FROM docs WHERE id>?) SELECT SUM(n)+? FROM c WHERE COALESCE(n,?)>?`, []any{int64(1), int64(1), int64(0), int64(2)}, []string{"?column?"}, []string{"11"}},
 		{`SELECT SUM(d.n) FROM (SELECT n FROM docs WHERE id>?) AS d WHERE COALESCE(d.n,?)>?`, []any{int64(1), int64(0), int64(2)}, []string{"sum(n)"}, []string{"10"}},
 		{`SELECT g, COUNT(*), ROW_NUMBER() OVER (ORDER BY g) AS rn FROM docs WHERE COALESCE(n,0)>0 GROUP BY g ORDER BY g`, nil, []string{"g", "count(*)", "rn"}, []string{`"a"|2|1`, `"b"|1|2`}},
 	} {
