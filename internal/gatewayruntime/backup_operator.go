@@ -122,7 +122,7 @@ func (runtime *gatewayBackupOperatorRuntime) RunConsistent(
 func (resolver *gatewayBackupLeaderResolver) ResolveConsistentBackupLeader(
 	ctx context.Context,
 	group raftmember.GroupKey,
-) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error) {
+) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (clusterbackup.ClockProbeResult, error), error) {
 	if resolver == nil || ctx == nil {
 		return 0, nil, nil, errGatewayBackupRemote
 	}
@@ -144,16 +144,12 @@ func (resolver *gatewayBackupLeaderResolver) ResolveConsistentBackupLeader(
 			client := clusterbackup.LiveClient{Open: func(openCtx context.Context) (rafttransport.PeerConnection, error) {
 				return resolver.opener.OpenShardControl(openCtx, node)
 			}, ReadDeadline: resolver.read, WriteDeadline: resolver.write}
-			probeClock := func(probeCtx context.Context) (hlc.Timestamp, error) {
-				res, probeErr := client.ProbeClock(probeCtx, clusterbackup.LiveRequest{
+			probeClock := func(probeCtx context.Context) (clusterbackup.ClockProbeResult, error) {
+				return client.ProbeClock(probeCtx, clusterbackup.LiveRequest{
 					Operation:    operation,
 					Group:        group,
 					SourceMember: member,
 				})
-				if probeErr != nil {
-					return hlc.Timestamp{}, probeErr
-				}
-				return res.CommitClock, nil
 			}
 			return member, client, probeClock, nil
 		}

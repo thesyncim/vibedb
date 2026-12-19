@@ -43,6 +43,9 @@ type rf3BackupTestGroup struct {
 	// machine's when set, to exercise the closure wait.
 	closedLag bool
 	nudges    int
+	// nudgeTo, when set, is the clock the leader's stale-read tick applies.
+	nudgeTo hlc.Timestamp
+	t       *testing.T
 }
 
 func newRF3BackupTestGroup(t *testing.T, clock hlc.Timestamp) *rf3BackupTestGroup {
@@ -128,7 +131,7 @@ func newRF3BackupTestGroup(t *testing.T, clock hlc.Timestamp) *rf3BackupTestGrou
 			TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 			ShardIncarnation:      [16]byte(binding.ShardIncarnation), GroupID: [16]byte(binding.GroupID),
 		},
-		member: member, machine: machine, index: 1,
+		member: member, machine: machine, index: 1, t: t,
 	}
 	g.tick(t, clock)
 	return g
@@ -167,7 +170,18 @@ func (g *rf3BackupTestGroup) Probe(_ context.Context, group raftmember.GroupKey)
 	return g.state(), nil
 }
 
-func (g *rf3BackupTestGroup) NudgeClosedTimestamp(context.Context, raftservice.ServingState) { g.nudges++ }
+func (g *rf3BackupTestGroup) NudgeClosedTimestamp(context.Context, raftservice.ServingState) {
+	g.nudges++
+	if !g.nudgeTo.IsEmpty() && g.machine.CommitClock().Less(g.nudgeTo) {
+		g.tick(g.t, g.nudgeTo)
+	}
+}
+
+func (g *rf3BackupTestGroup) ReadLinearizableSnapshot(
+	context.Context, raftservice.LinearizableSnapshotRequest,
+) (*raftservice.LinearizableSnapshotCut, error) {
+	return nil, errors.New("unexpected latest-state backup read")
+}
 
 func (g *rf3BackupTestGroup) ReadSnapshot(
 	context.Context, raftservice.ServingState,

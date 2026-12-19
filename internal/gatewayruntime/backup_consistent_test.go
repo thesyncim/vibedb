@@ -355,7 +355,7 @@ func (c *twoGroupConsistentCatalog) AdvanceOperation(_ context.Context, expected
 
 func (c *twoGroupConsistentCatalog) ResolveConsistentBackupLeader(
 	_ context.Context, group raftmember.GroupKey,
-) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error) {
+) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (clusterbackup.ClockProbeResult, error), error) {
 	shard, ok := c.shards[group]
 	if !ok {
 		return 0, nil, nil, gateway.ErrBackupOperation
@@ -372,16 +372,12 @@ func (c *twoGroupConsistentCatalog) ResolveConsistentBackupLeader(
 		ReadDeadline:  deadline,
 		WriteDeadline: deadline,
 	}
-	probeClock := func(ctx context.Context) (hlc.Timestamp, error) {
-		res, err := client.ProbeClock(ctx, clusterbackup.LiveRequest{
+	probeClock := func(ctx context.Context) (clusterbackup.ClockProbeResult, error) {
+		return client.ProbeClock(ctx, clusterbackup.LiveRequest{
 			Operation:    c.opID,
 			Group:        group,
 			SourceMember: shard.member,
 		})
-		if err != nil {
-			return hlc.Timestamp{}, err
-		}
-		return res.CommitClock, nil
 	}
 	return shard.member, client, probeClock, nil
 }
@@ -647,7 +643,7 @@ func (e refusingConsistentExporter) ExportAt(ctx context.Context, request cluste
 
 func (r *refusingConsistentResolver) ResolveConsistentBackupLeader(
 	ctx context.Context, group raftmember.GroupKey,
-) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error) {
+) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (clusterbackup.ClockProbeResult, error), error) {
 	member, exporter, clock, err := r.twoGroupConsistentCatalog.ResolveConsistentBackupLeader(ctx, group)
 	if err != nil || group != r.group {
 		return member, exporter, clock, err

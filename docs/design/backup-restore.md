@@ -67,7 +67,9 @@ flowchart LR
 2. Probe each leader's clock and choose the highest commit clock as `T`,
    unless the operator gave one. The probe also makes each group start
    recording before-images, so changes above `T` can be undone later. An
-   explicit `T` skips the probe. Ask each leader over `vibedb-shard-control` for a snapshot at
+   explicit `T` is probed too: it must be at or above every group's
+   retained history floor, or the backup is refused before any export
+   with the earliest time every group retains. Ask each leader over `vibedb-shard-control` for a snapshot at
    a `ReadIndex` cut, rewound to `T`. One pass computes the size and
    hash. A second streams the same bytes into a draft file.
 3. Check each cut's ownership epoch, range and schema generation against
@@ -145,9 +147,10 @@ so a restarted replica needs one again before taking requests.
   exports at once. With more than eight groups, a busy group that starts
   more than about six seconds after `T` is refused on every attempt.
   Pinning every group before streaming any is not implemented.
-- An explicit `T` does not start before-image recording. A group whose
-  commit clock has passed `T` accepts it only if an earlier default backup
-  or `AS OF` read already started recording at or below `T`.
+- A group keeps history only from when recording started. An explicit `T`
+  older than that, for example one before the first backup or `AS OF` read
+  on an idle cluster, is refused; a `T` at or after the current time always
+  works.
 - A shard process admits as many concurrent backup streams as its
   replica-control manifest's `max_source_concurrent` allows, and the
   prepare commands write 2. A stream beyond that is refused at once.
@@ -159,6 +162,7 @@ so a restarted replica needs one again before taking requests.
 | [`TestGatewayBackupIsConsistentByDefault`](../../internal/gatewayruntime/serve_backup_test.go) | A `backup` request without the opt-out takes the shared-timestamp path. |
 | [`TestCollectConsistentLiveCoordinatesSharedHLCSnapshot`](../../internal/clusterbackup/consistent_test.go) | Every group's cut is certified at one timestamp under one companion certificate. |
 | [`TestAsOfArtifactCapturesCrossGroupTransactionAllOrNone`](../../internal/replicatedstate/as_of_artifact_test.go) | A transaction across groups is in every rewound artifact or in none. |
+| [`TestRF3ExplicitTimestampBackupArmsHistory`](../../cmd/vibedb-shard/rf3_backup_explicit_timestamp_test.go) | An explicit timestamp starts each group's history itself and is refused up front, naming the floor, only when it is below retained history. |
 | [`TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp`](../../internal/gatewayruntime/backup_consistent_test.go) | A refused timestamp is discarded and a fresh one is probed, within the retry bound. |
 | [`TestBackupCatalogDriftExhaustsBudgetWithNamedError`](../../internal/gatewayruntime/backup_drift_test.go) | Catalog drift discards the drafts, and three attempts end with the named error. |
 | [`TestRepositoryCrashBoundariesNeverExposePartialPublicationOrReleasedBackup`](../../internal/clusterbackup/repository_test.go) | A crash at each durable step leaves either no backup, a published one or a finished release. |

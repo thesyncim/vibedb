@@ -150,6 +150,12 @@ func readRF3BackupAsOfSnapshot(
 		if window == nil {
 			return nil, clusterbackup.ErrConsistentHistoryUnavailable
 		}
+		// Arm the window before waiting for closure, so changes the wait lets
+		// commit above SnapshotTimestamp are retained and can be rewound. The
+		// coordinator's clock probe normally armed it already; this covers a
+		// window disarmed since (idle ageing, restart, leadership change). A
+		// window armed only now still refuses a timestamp below its floor.
+		_, _ = window.ArmAsOf()
 
 		// Ensure the group's closed timestamp has reached request.SnapshotTimestamp.
 		// An idle leader may lag another shard's HLC until nudged with stale-read demand.

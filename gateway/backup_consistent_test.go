@@ -188,14 +188,14 @@ type consistentLeaderResolverStub struct {
 
 func (r consistentLeaderResolverStub) ResolveConsistentBackupLeader(
 	_ context.Context, group raftmember.GroupKey,
-) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error) {
+) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (clusterbackup.ClockProbeResult, error), error) {
 	shard, ok := r.shards[group]
 	if !ok {
 		return 0, nil, nil, ErrBackupOperation
 	}
 	exporter := consistentShardStubExporter{shard: shard}
-	clockFn := func(context.Context) (hlc.Timestamp, error) {
-		return shard.clock, nil
+	clockFn := func(context.Context) (clusterbackup.ClockProbeResult, error) {
+		return clusterbackup.ClockProbeResult{CommitClock: shard.clock}, nil
 	}
 	return shard.member, exporter, clockFn, nil
 }

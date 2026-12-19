@@ -252,13 +252,13 @@ func TestCollectConsistentLiveReopensCleanly(t *testing.T) {
 			Group:        auth.Groups[0],
 			SourceMember: 1,
 			Exporter:     consistentTestExporter{payload: payloads[0], cut: cuts[0]},
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return t1, nil },
+			ProbeClock:   func(context.Context) (ClockProbeResult, error) { return ClockProbeResult{CommitClock: t1}, nil },
 		},
 		{
 			Group:        auth.Groups[1],
 			SourceMember: 2,
 			Exporter:     consistentTestExporter{payload: payloads[1], cut: cuts[1]},
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return t2, nil },
+			ProbeClock:   func(context.Context) (ClockProbeResult, error) { return ClockProbeResult{CommitClock: t2}, nil },
 		},
 	}
 
@@ -641,7 +641,9 @@ func TestResumableThrottledRetryAndCancellationNoGoroutineLeak(t *testing.T) {
 	}()
 	longDeadline := func() time.Time { return time.Now().Add(30 * time.Second) }
 	liveClient := LiveClient{
-		Open:          func(context.Context) (rafttransport.PeerConnection, error) { return liveTestConnection{clientConn}, nil },
+		Open: func(context.Context) (rafttransport.PeerConnection, error) {
+			return liveTestConnection{clientConn}, nil
+		},
 		ReadDeadline:  longDeadline,
 		WriteDeadline: longDeadline,
 	}
@@ -866,8 +868,8 @@ func TestPruneRepositoryPinsActivePITRWindowAnchor(t *testing.T) {
 	collectAt := func(op byte, gen uint64, ts hlc.Timestamp, parent [32]byte) ConsistentCertificate {
 		auth, cuts := partitionedTwoShardCuts(gen, p0, p1)
 		sources := []ConsistentArtifactSource{
-			{Group: auth.Groups[0], SourceMember: 1, Exporter: consistentTestExporter{payload: p0, cut: cuts[0], cutTS: ts}},
-			{Group: auth.Groups[1], SourceMember: 2, Exporter: consistentTestExporter{payload: p1, cut: cuts[1], cutTS: ts}},
+			{Group: auth.Groups[0], SourceMember: 1, Exporter: consistentTestExporter{payload: p0, cut: cuts[0], cutTS: ts}, ProbeClock: probeArmedAt(ts)},
+			{Group: auth.Groups[1], SourceMember: 2, Exporter: consistentTestExporter{payload: p1, cut: cuts[1], cutTS: ts}, ProbeClock: probeArmedAt(ts)},
 		}
 		cc, err := repo.CollectConsistentIncrementalLive(t.Context(), filled32(op), auth, ts, sources, acceptCuts, BackupPublishOptions{
 			ParentBackupID: parent,

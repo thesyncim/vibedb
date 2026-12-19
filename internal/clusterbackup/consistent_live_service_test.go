@@ -285,13 +285,13 @@ func TestBackupRepositoryConsistentSummaryIdempotencyAndTamperRefusal(t *testing
 			Group:        groups[0],
 			SourceMember: 1,
 			Exporter:     consistentTestExporter{payload: payloads[0], cut: backupCut(1)},
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return t1, nil },
+			ProbeClock:   func(context.Context) (ClockProbeResult, error) { return ClockProbeResult{CommitClock: t1}, nil },
 		},
 		{
 			Group:        groups[1],
 			SourceMember: 2,
 			Exporter:     consistentTestExporter{payload: payloads[1], cut: backupCut(2)},
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return t2, nil },
+			ProbeClock:   func(context.Context) (ClockProbeResult, error) { return ClockProbeResult{CommitClock: t2}, nil },
 		},
 	}
 
