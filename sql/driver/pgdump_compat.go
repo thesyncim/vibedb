@@ -719,7 +719,7 @@ func hasArrayColumns(meta *tableMeta) bool {
 	}
 	for i := range meta.Schema.Fields {
 		f := meta.Schema.Fields[i]
-		if f.SQLType == "JSON" || f.SQLType == "JSONB" {
+		if f.SQLType == "JSON" || f.SQLType == "JSONB" || isVectorSQLType(f.SQLType) {
 			continue
 		}
 		if store.SchemaType(f.Types)&^store.SchemaNull == store.SchemaArray {
@@ -742,7 +742,7 @@ func coerceArrayColumns(document []byte, meta *tableMeta, maxDocumentBytes int) 
 	arrayKeys := arrayKeysBuf[:0]
 	for i := range meta.Schema.Fields {
 		f := meta.Schema.Fields[i]
-		if f.SQLType == "JSON" || f.SQLType == "JSONB" {
+		if f.SQLType == "JSON" || f.SQLType == "JSONB" || isVectorSQLType(f.SQLType) {
 			continue
 		}
 		if store.SchemaType(f.Types)&^store.SchemaNull != store.SchemaArray {

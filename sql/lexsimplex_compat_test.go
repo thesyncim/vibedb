@@ -163,7 +163,7 @@ func TestLexSimplexColumnTypesAndPGDumpCasts(t *testing.T) {
 	if cols[2].SQLType != "TSVECTOR" || cols[2].Type != TypeString|TypeNull {
 		t.Fatalf("fts col = %+v", cols[2])
 	}
-	if cols[3].SQLType != "VECTOR" || cols[3].Type != TypeArray|TypeNull || cols[3].VectorDim != 1024 {
+	if cols[3].SQLType != "VECTOR(1024)" || cols[3].Type != TypeArray|TypeNull || cols[3].VectorDim != 1024 {
 		t.Fatalf("embedding col = %+v", cols[3])
 	}
 	if cols[4].SQLType != "VECTOR" || cols[4].Type != TypeArray|TypeNull || cols[4].VectorDim != 0 {
@@ -241,7 +241,7 @@ func TestLexSimplexMultiActionAlterTable(t *testing.T) {
 		if alt.Actions[3].Action != AlterSetNotNull || alt.Actions[3].Column.Path.Spec() != "court" {
 			t.Fatalf("Actions[3] = %+v", alt.Actions[3])
 		}
-		if alt.Actions[4].Action != AlterSetType || alt.Actions[4].Column.SQLType != "VECTOR" || alt.Actions[4].Column.VectorDim != 1024 {
+		if alt.Actions[4].Action != AlterSetType || alt.Actions[4].Column.SQLType != "VECTOR(1024)" || alt.Actions[4].Column.VectorDim != 1024 {
 			t.Fatalf("Actions[4] = %+v", alt.Actions[4])
 		}
 		// Verify all paths were resolved to Source == 0.

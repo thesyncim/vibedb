@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -3318,57 +3319,15 @@ func nextSpaceField(s string) (field, rest string, ok bool) {
 	return s[start:i], s[i:], true
 }
 
+// parsePGInterval reads interval text with PostgreSQL's interval input
+// function. Months and days stay apart from the clock part; years fold into
+// months, as PostgreSQL stores them.
 func parsePGInterval(s string) (years, months, days int, dur time.Duration, ok bool) {
-	rem := s
-	count := 0
-	for {
-		valTok, r1, ok1 := nextSpaceField(rem)
-		if !ok1 {
-			break
-		}
-		unitTok, r2, ok2 := nextSpaceField(r1)
-		if !ok2 {
-			return 0, 0, 0, 0, false
-		}
-		rem = r2
-		count++
-		val, err := strconv.ParseFloat(valTok, 64)
-		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
-			return 0, 0, 0, 0, false
-		}
-		unit := strings.TrimSuffix(unitTok, ",")
-		switch {
-		case strings.EqualFold(unit, "year"), strings.EqualFold(unit, "years"),
-			strings.EqualFold(unit, "yr"), strings.EqualFold(unit, "yrs"), strings.EqualFold(unit, "y"):
-			years += int(val)
-		case strings.EqualFold(unit, "month"), strings.EqualFold(unit, "months"),
-			strings.EqualFold(unit, "mon"), strings.EqualFold(unit, "mons"):
-			months += int(val)
-		case strings.EqualFold(unit, "week"), strings.EqualFold(unit, "weeks"), strings.EqualFold(unit, "w"):
-			days += int(val) * 7
-		case strings.EqualFold(unit, "day"), strings.EqualFold(unit, "days"), strings.EqualFold(unit, "d"):
-			days += int(val)
-		case strings.EqualFold(unit, "hour"), strings.EqualFold(unit, "hours"),
-			strings.EqualFold(unit, "hr"), strings.EqualFold(unit, "hrs"), strings.EqualFold(unit, "h"):
-			dur += time.Duration(val * float64(time.Hour))
-		case strings.EqualFold(unit, "minute"), strings.EqualFold(unit, "minutes"),
-			strings.EqualFold(unit, "min"), strings.EqualFold(unit, "mins"), strings.EqualFold(unit, "m"):
-			dur += time.Duration(val * float64(time.Minute))
-		case strings.EqualFold(unit, "second"), strings.EqualFold(unit, "seconds"),
-			strings.EqualFold(unit, "sec"), strings.EqualFold(unit, "secs"), strings.EqualFold(unit, "s"):
-			dur += time.Duration(val * float64(time.Second))
-		case strings.EqualFold(unit, "millisecond"), strings.EqualFold(unit, "milliseconds"), strings.EqualFold(unit, "ms"):
-			dur += time.Duration(val * float64(time.Millisecond))
-		case strings.EqualFold(unit, "microsecond"), strings.EqualFold(unit, "microseconds"), strings.EqualFold(unit, "us"):
-			dur += time.Duration(val * float64(time.Microsecond))
-		default:
-			return 0, 0, 0, 0, false
-		}
-	}
-	if count == 0 {
+	iv, err := pginput.ParseInterval(s)
+	if err != nil || iv.Micros > math.MaxInt64/1000 || iv.Micros < math.MinInt64/1000 {
 		return 0, 0, 0, 0, false
 	}
-	return years, months, days, dur, true
+	return 0, int(iv.Months), int(iv.Days), time.Duration(iv.Micros) * time.Microsecond, true
 }
 
 func parsePGJSONPathInto(

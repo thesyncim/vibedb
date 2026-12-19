@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -452,37 +453,10 @@ func evalIntervalScale(arena *[]byte, intervalStr string, factor float64, divide
 
 func formatPGIntervalScalar(arena *[]byte, years, months, days int, dur time.Duration) scalar {
 	start := len(*arena)
-	wrote := false
-	appendPart := func(val int64, unit string) {
-		if wrote {
-			*arena = append(*arena, ' ')
-		}
-		*arena = strconv.AppendInt(*arena, val, 10)
-		*arena = append(*arena, ' ')
-		*arena = append(*arena, unit...)
-		wrote = true
-	}
-	if years != 0 {
-		appendPart(int64(years), "years")
-	}
-	if months != 0 {
-		appendPart(int64(months), "months")
-	}
-	if days != 0 {
-		appendPart(int64(days), "days")
-	}
-	if dur != 0 {
-		switch {
-		case dur%time.Second == 0:
-			appendPart(int64(dur/time.Second), "seconds")
-		case dur%time.Millisecond == 0:
-			appendPart(int64(dur/time.Millisecond), "milliseconds")
-		default:
-			appendPart(int64(dur/time.Microsecond), "microseconds")
-		}
-	}
-	if !wrote {
-		*arena = append(*arena, "0 seconds"...)
-	}
+	*arena = pginput.AppendInterval(*arena, pginput.Interval{
+		Months: int32(years*12 + months),
+		Days:   int32(days),
+		Micros: int64(dur / time.Microsecond),
+	})
 	return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}
 }

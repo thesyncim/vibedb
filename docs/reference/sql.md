@@ -105,17 +105,31 @@ CREATE INDEX accounts_bio_tin ON accounts(bio) USING tin;
 | Any JSON value | `ANY`, `JSON`, `JSONB` |
 
 **Check text semantics before migrating.** The declarations `DATE`,
-`TIME`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`,
-`BYTEA`, `INET`, `CIDR`, `MACADDR` and `XML` all store JSON strings.
-Comparisons and ordering use text rules.
+`TIME`, `TIME WITH TIME ZONE`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ`,
+`INTERVAL`, `UUID`, `BYTEA`, `INET`, `CIDR`, `MACADDR` and `XML` all store
+JSON strings. Comparisons and ordering use text rules.
 
-Only `TIMESTAMP` and `TIMESTAMPTZ` check what you write. They reject
-text that is not a timestamp with `invalid input syntax for type
-timestamp` and store the value in UTC with microseconds:
-`'2026-01-02 03:04:05+02'` reads back as `2026-01-02T01:04:05.000000Z`.
-`DATE`, `TIME`, `UUID`, `INTERVAL` and `BYTEA` columns accept arbitrary
-strings. Use [input validation](#validate-text-before-conversion) where
-available.
+Date, time, interval, `UUID` and `BYTEA` columns check every write with
+PostgreSQL's input rules and store PostgreSQL's output form:
+
+| Type | Written | Stored |
+| --- | --- | --- |
+| `DATE` | `'January 5, 2024'`, `'1/5/2024'`, `'20240105'` | `2024-01-05` |
+| `TIME` | `'1:02 pm'`, `'10:11:12.1234567'` | `13:02:00`, `10:11:12.123457` |
+| `TIME WITH TIME ZONE` | `'10:11+02'` | `10:11:00+02` |
+| `INTERVAL` | `'1 day 2 hours'`, `'P1Y2M'`, `'@ 1 day ago'` | `1 day 02:00:00`, `1 year 2 mons`, `-1 days` |
+| `UUID` | `'{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}'` | `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11` |
+| `BYTEA` | `'abc'`, `'\x0A0B'` | `\x616263`, `\x0a0b` |
+| `TIMESTAMP`, `TIMESTAMPTZ` | `'2026-01-02 03:04:05+02'` | `2026-01-02T01:04:05.000000Z` (UTC, microseconds) |
+
+Dates read with `DateStyle` `ISO, MDY`. They cover years 1 to 9999 plus
+`infinity` and `-infinity`, so text order stays date order. Rejected text
+fails with PostgreSQL's SQLSTATE: `22007` for text that is not the type,
+`22008` for a field out of range such as `2024-02-30`, `22009` for a zone
+offset beyond 15:59, `22015` for an interval field overflow, `22P02` for a
+bad `UUID`, and `22023` for bad `BYTEA` hex. The message names the column
+but leaves out the rejected value. A `[]byte` argument for a `BYTEA` column
+is read as bytea text input, as PostgreSQL reads a text-format parameter.
 A `JSONB` column accepts any JSON value and preserves the written JSON text.
 
 Functions such as `now()`, `current_date`, timestamp arithmetic with
@@ -455,6 +469,7 @@ too many digits to the left of the decimal point.
 | `inet`, `cidr` | Both accept IPv4 and IPv6. `192.0.2.5/24` fits `inet`. For `cidr`, zero the host bits as in `192.0.2.0/24`. Short and hexadecimal networks like `10/8` and `0xc00002/24` also work. |
 | `macaddr`, `macaddr8` | Both accept `08:00:2b:01:02:03` and `0800.2b01.0203`. Use `macaddr8` for `08:00:2b:ff:fe:01:02:03` and `macaddr` for unpadded `8:0:2b:1:2:3`. |
 | `bytea` | Use hex pairs or octal escapes. |
+| `date`, `time`, `timetz`, `time with time zone`, `interval` | Use the rules of the matching column types above. |
 | `bit`, `bit(n)`, `bit varying(n)`, `varbit(n)` | Bare `bit` requires one bit. Fixed width requires exactly n bits and varying width accepts up to n. Each hex digit after `X` counts as four bits. `pg_catalog.bit` has no default length limit. |
 | `json`, `jsonb` | Both check JSON syntax. For `jsonb`, numbers must fit `numeric`. Strings and keys must have paired Unicode surrogates and no `\u0000` escapes. |
 

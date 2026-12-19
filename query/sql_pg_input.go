@@ -2,6 +2,7 @@ package query
 
 import (
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -45,7 +46,8 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 		base, _, _ := strings.Cut(typ, "(")
 		switch strings.TrimRight(base, pgSpace) {
 		case "bool", "text", "varchar", "name", "uuid", "inet", "cidr", "macaddr", "macaddr8", "json", "jsonb", "bytea", "bit", "varbit", "int2vector",
-			"oid", "oidvector", "tid", "pg_lsn", "int2", "int4", "int8", "bpchar", "numeric", "float4", "float8":
+			"oid", "oidvector", "tid", "pg_lsn", "int2", "int4", "int8", "bpchar", "numeric", "float4", "float8",
+			"date", "time", "timetz", "interval":
 			target = typ
 		default:
 			return false, unsupportedInputType{}
@@ -78,6 +80,16 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 		return pginput.Network(text, target == "cidr", check)
 	case "bytea":
 		return pginput.Bytea(text, check)
+	case "date":
+		_, err := pginput.ParseDate(text, time.Now())
+		return err == nil, nil
+	case "time", "time without time zone", "timetz", "time with time zone":
+		withZone := target == "timetz" || target == "time with time zone"
+		_, _, err := pginput.ParseTime(text, withZone, time.Now())
+		return err == nil, nil
+	case "interval":
+		_, err := pginput.ParseInterval(text)
+		return err == nil, nil
 	case "jsonb":
 		if !vibejson.Valid(byteview.Bytes(text)) {
 			return false, nil

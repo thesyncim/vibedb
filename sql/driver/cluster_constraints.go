@@ -36,7 +36,7 @@ type ClusterTableConstraints struct {
 	hasGenerated     bool
 	hasCheck         bool
 	hasJSONCols      bool
-	hasTimestampCols bool
+	hasTypedCols bool
 	hasSeqDefault    bool                // explicit DEFAULT calling nextval(...)
 	identitySeqs     map[string]struct{} // SERIAL/IDENTITY implicit sequence names
 	fks              []ClusterForeignKey
@@ -83,7 +83,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	hasIdentity := false
 	hasSeqDefault := false
 	hasJSONCols := false
-	hasTimestampCols := false
+	hasTypedCols := false
 	markAuto := func(ptr string) {
 		if autoPaths == nil {
 			autoPaths = make(map[string]struct{}, 2)
@@ -142,14 +142,9 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				hasJSONCols = true
 				include = true
 			}
-			switch vibesql.ClassifyTimestampSQLType(col.SQLType) {
-			case vibesql.TimestampTypeWithTZ:
-				f.SQLType = "TIMESTAMPTZ"
-				hasTimestampCols = true
-				include = true
-			case vibesql.TimestampTypeNoTZ:
-				f.SQLType = "TIMESTAMP"
-				hasTimestampCols = true
+			if kind, _ := classifyTypedSQLType(strings.TrimSpace(col.SQLType)); kind != typedNone {
+				f.SQLType = strings.ToUpper(strings.TrimSpace(col.SQLType))
+				hasTypedCols = true
 				include = true
 			}
 			if include {
@@ -247,7 +242,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		hasGenerated:     hasGenerated,
 		hasCheck:         len(cc.checks) != 0,
 		hasJSONCols:      hasJSONCols,
-		hasTimestampCols: hasTimestampCols,
+		hasTypedCols: hasTypedCols,
 		hasSeqDefault:    hasSeqDefault,
 		identitySeqs:     identitySeqs,
 		fks:              fks,
@@ -284,7 +279,7 @@ func clusterFKFromDef(table string, cols, ptrs []string, def *vibesql.ForeignKey
 // SERIAL/IDENTITY, GENERATED ALWAYS AS (...) STORED, JSON/JSONB, or
 // TIMESTAMP/TIMESTAMPTZ column that must be materialized or coerced on INSERT.
 func (c *ClusterTableConstraints) HasDefaults() bool {
-	return c != nil && (c.hasDefault || c.hasIdentity || c.hasGenerated || c.hasJSONCols || c.hasTimestampCols)
+	return c != nil && (c.hasDefault || c.hasIdentity || c.hasGenerated || c.hasJSONCols || c.hasTypedCols)
 }
 
 // HasIdentity reports whether the table declares a SERIAL or IDENTITY column.
@@ -338,19 +333,19 @@ func (c *ClusterTableConstraints) CoerceJSONColumns(document []byte, maxDocument
 	return coerceJSONColumns(document, c.meta, maxDocumentBytes)
 }
 
-// HasTimestampColumns reports whether the table declares at least one TIMESTAMP
-// or TIMESTAMPTZ column.
-func (c *ClusterTableConstraints) HasTimestampColumns() bool {
-	return c != nil && c.hasTimestampCols
+// HasTypedColumns reports whether the table declares at least one column
+// whose input PostgreSQL validates: date/time, interval, uuid, bytea, vector.
+func (c *ClusterTableConstraints) HasTypedColumns() bool {
+	return c != nil && c.hasTypedCols
 }
 
-// CoerceTimestampColumns canonicalizes string literals written into declared
-// TIMESTAMP and TIMESTAMPTZ columns.
-func (c *ClusterTableConstraints) CoerceTimestampColumns(document []byte, maxDocumentBytes int) ([]byte, error) {
-	if c == nil || !c.hasTimestampCols {
+// CoerceTypedColumns validates typed columns and stores each value's
+// PostgreSQL output spelling.
+func (c *ClusterTableConstraints) CoerceTypedColumns(document []byte, maxDocumentBytes int) ([]byte, error) {
+	if c == nil || !c.hasTypedCols {
 		return document, nil
 	}
-	return coerceTimestampColumns(document, c.meta, maxDocumentBytes)
+	return coerceTypedColumns(document, c.meta, maxDocumentBytes)
 }
 
 // HasDeleteTriggers distinguishes DELETE from writes that supply NEW.
@@ -496,7 +491,7 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 	overriding vibesql.InsertOverriding,
 	seqProvider query.SequenceProvider,
 ) ([]byte, error) {
-	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols && !c.hasTimestampCols) {
+	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols && !c.hasTypedCols) {
 		return document, nil
 	}
 	resolved := c.resolveSequenceProvider(seqProvider)
@@ -506,7 +501,7 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 // ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on
 // document after an UPDATE (and coerces JSON/JSONB and timestamp string literals when present).
 func (c *ClusterTableConstraints) ApplyGenerated(document []byte, maxDocumentBytes int) ([]byte, error) {
-	if c == nil || (!c.hasGenerated && !c.hasJSONCols && !c.hasTimestampCols) {
+	if c == nil || (!c.hasGenerated && !c.hasJSONCols && !c.hasTypedCols) {
 		return document, nil
 	}
 	return applyGeneratedColumns(document, c.meta, maxDocumentBytes, false)

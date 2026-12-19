@@ -116,11 +116,11 @@ It accepts 1 to 65,536.
 | `vibedb: unsupported HNSW quantization "pq" (expected 'sq8', 'sq4', or 'f32')` | The quantization name is not one of the three. |
 | `vibedb: unsupported HNSW index option "nonsense"` | The `WITH` list names an unknown option. |
 
-**Known defect:** a write does not compare a vector's length with the
-declared dimension. `INSERT ... VALUES (4, '[1,0]')` into the `VECTOR(3)`
-column succeeds, and a file catalog also stores text that is not a vector.
-A later exact comparison against that row fails with the second message
-above. Check the length before you insert, and delete a bad row to recover.
+A write checks the vector against the column. `INSERT ... VALUES (4,
+'[1,0]')` into a `VECTOR(3)` column fails with `expected 3 dimensions, not 2`
+(`22000`). Text that is not a vector fails with `invalid input syntax for
+type vector` (`22P02`), and an element beyond `float4` fails with `22003`.
+Each element is stored as a `float4`.
 
 ## Check the tradeoff on your data
 

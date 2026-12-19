@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -473,138 +472,6 @@ func isTimestampSQLType(sqlType string) bool {
 	return sqlast.ClassifyTimestampSQLType(sqlType) != sqlast.TimestampTypeNone
 }
 
-func hasTimestampColumns(meta *tableMeta) bool {
-	if meta == nil || meta.Schema == nil {
-		return false
-	}
-	for i := range meta.Schema.Fields {
-		if isTimestampSQLType(meta.Schema.Fields[i].SQLType) {
-			return true
-		}
-	}
-	return false
-}
-
-// coerceTimestampColumns canonicalizes string literals written into declared
-// TIMESTAMP and TIMESTAMPTZ columns to the single fixed-width microsecond
-// spelling (2006-01-02T15:04:05.000000Z) so bytewise index ordering, range
-// predicates, ORDER BY, derived tables, CTEs, casts, and pgwire binary/text
-// decoding remain completely symmetric.
-//
-// TIMESTAMPTZ columns shift offset-bearing inputs to UTC; TIMESTAMP WITHOUT
-// TIME ZONE columns discard any timezone offset per PostgreSQL semantics.
-// Unparseable timestamp strings (such as 'garbage' or 'infinity') and
-// non-string non-null values return query.ErrScalarInvalidText.
-func coerceTimestampColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
-	if !hasTimestampColumns(meta) {
-		return document, nil
-	}
-	type tsColTarget struct {
-		key  string
-		kind sqlast.TimestampTypeKind
-	}
-	var tsColsBuf [8]tsColTarget
-	tsCols := tsColsBuf[:0]
-	for i := range meta.Schema.Fields {
-		f := meta.Schema.Fields[i]
-		kind := sqlast.ClassifyTimestampSQLType(f.SQLType)
-		if kind == sqlast.TimestampTypeNone {
-			continue
-		}
-		key, ok := unescapeTopLevelPointerKey(f.Path)
-		if !ok {
-			continue
-		}
-		tsCols = append(tsCols, tsColTarget{key: key, kind: kind})
-	}
-	if len(tsCols) == 0 {
-		return document, nil
-	}
-	idx, poolBuf, err := buildPooledJSONIndex(document)
-	if err != nil {
-		return document, nil
-	}
-	defer releasePooledJSONIndex(poolBuf)
-	root := idx.Root()
-	iter, isObj := root.ObjectIter()
-	if !isObj {
-		return document, nil
-	}
-	var (
-		keyScratch [64]byte
-		keyText    = keyScratch[:0]
-		patches    []jsonObjectPatch
-	)
-	for {
-		key, val, hasNext := iter.NextRaw()
-		if !hasNext {
-			break
-		}
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, textErr
-			}
-			keyBytes = keyText
-		}
-		colKind := sqlast.TimestampTypeNone
-		for _, tc := range tsCols {
-			if string(keyBytes) == tc.key {
-				colKind = tc.kind
-				break
-			}
-		}
-		if colKind == sqlast.TimestampTypeNone {
-			continue
-		}
-		if bytes.Equal(val.Src, jsonNullBytes) {
-			continue
-		}
-		typeLabel := "timestamp"
-		if colKind == sqlast.TimestampTypeWithTZ {
-			typeLabel = "timestamptz"
-		}
-		if len(val.Src) < 2 || val.Src[0] != '"' {
-			return nil, fmt.Errorf(
-				"%w: invalid input syntax for type %s on column %q",
-				query.ErrScalarInvalidText, typeLabel, string(keyBytes),
-			)
-		}
-		if rawStr, clean := val.StringBytes(); clean && sqlast.IsCanonicalTimestamptzASCII(rawStr) {
-			continue
-		}
-		decoded, ok, decErr := val.AppendText(nil)
-		if decErr != nil || !ok {
-			return nil, fmt.Errorf(
-				"%w: invalid input syntax for type %s on column %q",
-				query.ErrScalarInvalidText, typeLabel, string(keyBytes),
-			)
-		}
-		canonical, ok := sqlast.CanonicalizeTimestampForKind(string(decoded), colKind)
-		if !ok {
-			return nil, fmt.Errorf(
-				"%w: invalid input syntax for type %s on column %q",
-				query.ErrScalarInvalidText, typeLabel, string(keyBytes),
-			)
-		}
-		if string(decoded) == canonical {
-			continue
-		}
-		patches = append(patches, jsonObjectPatch{
-			column: string(keyBytes),
-			value:  appendJSONString(nil, canonical),
-		})
-	}
-	if len(patches) == 0 {
-		return document, nil
-	}
-	return patchJSONObject(document, patches, maxDocumentBytes)
-}
-
 // applyGeneratedColumns evaluates all GENERATED ALWAYS AS (...) STORED columns
 // declared in meta against document and materializes their computed values into
 // the JSON object. When rejectExplicit is true (INSERT paths), any generated
@@ -642,9 +509,9 @@ func applyGeneratedColumnsWithRuntime(
 			return nil, err
 		}
 	}
-	if hasTimestampColumns(meta) {
+	if hasTypedColumns(meta) {
 		var err error
-		document, err = coerceTimestampColumns(document, meta, maxDocumentBytes)
+		document, err = coerceTypedColumns(document, meta, maxDocumentBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -771,8 +638,8 @@ func applyGeneratedColumnsWithRuntime(
 	if err != nil {
 		return nil, err
 	}
-	if hasTimestampColumns(meta) {
-		rewritten, err = coerceTimestampColumns(rewritten, meta, maxDocumentBytes)
+	if hasTypedColumns(meta) {
+		rewritten, err = coerceTypedColumns(rewritten, meta, maxDocumentBytes)
 		if err != nil {
 			return nil, err
 		}
