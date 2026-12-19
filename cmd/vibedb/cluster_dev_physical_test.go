@@ -467,8 +467,10 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 					t.Fatalf("node control inventory: %+v %v", control, err)
 				}
 			}
-			// A command wrapper fails before member two. Member one and the
-			// complete plan are durable; restart must retain every identity.
+			// A command wrapper fails before member two. The failure is
+			// observed, so the unfinished table is discarded: the plan, the
+			// prepared member root and the reserved node groups all go, and
+			// restart and the next CREATE TABLE start from the prior state.
 			wrapper := filepath.Join(t.TempDir(), "fail-second-member")
 			script := "#!/bin/sh\ncase \"$3\" in *member-2.vibejson) exit 79;; esac\nexec '" + strings.ReplaceAll(binary, "'", "'\\''") + "' \"$@\"\n"
 			if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
@@ -482,19 +484,43 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 				t.Fatal("injected member preparation failure did not fail")
 			}
 			inventoryPath := filepath.Join(root, "tables.vibejson")
-			planned, err := os.ReadFile(inventoryPath)
+			discarded, err := os.ReadFile(inventoryPath)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var inventory devTableInventory
-			if err := vibejson.Unmarshal(planned, &inventory); err != nil || len(inventory.Tables) != 1 {
-				t.Fatalf("durable planned inventory: %+v %v", inventory, err)
+			if err := vibejson.Unmarshal(discarded, &inventory); err != nil || len(inventory.Tables) != 0 || inventory.NextPlacement != 0 {
+				t.Fatalf("failed preparation left a durable plan: %+v %v", inventory, err)
+			}
+			for _, node := range cluster.NodeManifests {
+				raw, err := os.ReadFile(node.ServeManifest)
+				if err != nil || !bytes.Equal(raw, initial[node.ServeManifest]) {
+					t.Fatalf("failed preparation left node %s serving manifest changed: %v", node.Node, err)
+				}
+				next := filepath.Join(filepath.Dir(node.ServeManifest), fmt.Sprintf("group-%d", len(node.Groups)))
+				if _, err := os.Stat(next); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed preparation left a member root on %s: %v", node.Node, err)
+				}
+			}
+			cluster, err = ensureDevCluster(options)
+			if err != nil {
+				t.Fatal("physical restart failed", err)
+			}
+			if err := ensureDevTables(root, binary, &cluster, "", nil); err != nil {
+				t.Fatal("restart after a failed preparation failed", err)
+			}
+			if err := ensureDevTables(root, binary, &cluster, schema, nil); err != nil {
+				t.Fatal("CREATE TABLE after a failed preparation failed", err)
+			}
+			planned, err := os.ReadFile(inventoryPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := vibejson.Unmarshal(planned, &inventory); err != nil || len(inventory.Tables) != 1 || inventory.Tables[0].PlacementOrdinal != 0 {
+				t.Fatalf("table plan after the discarded attempt: %+v %v", inventory, err)
 			}
 			if inventory.Tables[0].ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
 				t.Fatalf("new plan did not persist mandatory bundle marker: %d", inventory.Tables[0].ProvisionBundleFormat)
-			}
-			if _, err := os.Stat(filepath.Join(inventory.Tables[0].GroupRoots[0], "sql-identity.vibejson")); err != nil {
-				t.Fatal("first member not durably prepared", err)
 			}
 			cluster, err = ensureDevCluster(options)
 			if err != nil {

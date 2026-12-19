@@ -91,121 +91,153 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 	if err := persistDevPhysicalClusterManifest(root, *cluster); err != nil {
 		return err
 	}
-	for tableIndex, table := range inventory.Tables {
-		if !validDevProvisionBundleFormat(table.ProvisionBundleFormat) {
-			return errDevCluster
+	for tableIndex := 0; tableIndex < len(inventory.Tables); {
+		table := inventory.Tables[tableIndex]
+		unfinished, err := provisionDevPhysicalTable(root, binary, cluster, &inventory, inventoryPath, tableIndex)
+		if err == nil {
+			tableIndex++
+			continue
 		}
-		path := filepath.Join(root, table.artifactStem()+"-catalog.vibejson")
-		bundlePath := filepath.Join(root, table.artifactStem()+devTableProvisionBundleSuffix)
-		fragment, fragmentErr := readDevFile(path, 4<<20)
-		if fragmentErr != nil && !errors.Is(fragmentErr, os.ErrNotExist) {
-			return fragmentErr
+		if !unfinished {
+			return err
 		}
-		bundle, bundleErr := readDevFile(bundlePath, 4<<20)
-		if bundleErr != nil && !errors.Is(bundleErr, os.ErrNotExist) {
-			return bundleErr
+		// A table that never published its fragment or bundle was never
+		// acknowledged. Discard its plan and every artifact preparation
+		// left, so the failure leaves no durable half-state: later DDL and
+		// restarts do not retry it, and nothing materializes it afterwards.
+		if rollbackErr := discardDevPhysicalTablePlan(root, cluster, &inventory, inventoryPath, tableIndex); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("%w: discard unfinished table %q: %v", errDevCluster, table.Table, rollbackErr))
 		}
-		var bundleCatalog []byte
-		if bundleErr == nil {
-			catalogRaw, _, openErr := gateway.OpenReplicatedTableProvisionBundle(bundle)
-			if openErr != nil {
-				return openErr
-			}
-			bundleCatalog = catalogRaw
-			if fragmentErr == nil && !bytes.Equal(fragment, catalogRaw) {
-				return fmt.Errorf("%w: table %q bundle does not match its immutable catalog fragment", errDevCluster, table.Table)
-			}
+		if tableIndex >= originalCount {
+			return err
 		}
-		// The immutable fragment is published only after all three stores pass
-		// cold validation. A completed table may already have live writers or a
-		// newer schema generation; validate its original proof without reopening
-		// or freezing those live SQL/apply identities.
-		completed := fragmentErr == nil || bundleErr == nil
-		members, group, err := prepareDevPhysicalTable(root, binary, *cluster, table, completed)
-		if err != nil {
-			return fmt.Errorf("%w: physical table %q preparation: %v", errDevCluster, table.Table, err)
-		}
-		if bundleErr == nil {
-			expected, expectedErr := buildDevPhysicalTableProvision(table, members, group, true)
-			if expectedErr != nil || !bytes.Equal(expected, bundleCatalog) {
-				return fmt.Errorf("%w: physical table %q retained provision proof: %v", errDevCluster, table.Table, expectedErr)
-			}
-			if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group, cluster.NodeLog); err != nil {
-				return fmt.Errorf("%w: physical table %q retained split source: %v", errDevCluster, table.Table, err)
-			}
-			if fragmentErr != nil {
-				if err := writeDevFileOnce(path, expected); err != nil {
-					return fmt.Errorf("%w: physical table %q retained fragment: %v", errDevCluster, table.Table, err)
-				}
-				fragment, fragmentErr = expected, nil
-			}
-			if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
-				table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-				inventory.Tables[tableIndex] = table
-				raw, marshalErr := marshalDevManifest(&inventory)
-				if marshalErr != nil {
-					return fmt.Errorf("%w: physical table %q inventory upgrade: %v", errDevCluster, table.Table, marshalErr)
-				}
-				if err := replaceDevFile(inventoryPath, raw); err != nil {
-					return fmt.Errorf("%w: physical table %q inventory upgrade write: %v", errDevCluster, table.Table, err)
-				}
-			}
-		} else {
-			proof, err := inspectDevPhysicalTableProof(table, members, group, completed)
-			if err != nil {
-				return fmt.Errorf("%w: physical table %q proof: %v", errDevCluster, table.Table, err)
-			}
-			provision, err := proof.provision(table, group)
-			if err != nil {
-				return fmt.Errorf("%w: physical table %q provision build: %v", errDevCluster, table.Table, err)
-			}
-			if fragmentErr == nil && !bytes.Equal(fragment, provision) {
-				return fmt.Errorf("%w: retained table fragment differs from prepared identity", errDevCluster)
-			}
-			if err := writeDevFileOnce(path, provision); err != nil {
-				return fmt.Errorf("%w: physical table %q fragment write: %v", errDevCluster, table.Table, err)
-			}
-			fragment = provision
-			// New plans require a complete bundle. Legacy plans may be upgraded
-			// only when the exact prepared identities produce a valid proof.
-			candidate := table
-			candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-			sourceRaw, sourceErr := proof.splitSource(root, candidate, members, group, cluster.NodeLog)
-			if sourceErr == nil {
-				bundle, sourceErr = gateway.AppendReplicatedTableProvisionBundle(nil, fragment, sourceRaw)
-				if sourceErr != nil {
-					return fmt.Errorf("%w: physical table %q split bundle: %v", errDevCluster, table.Table, sourceErr)
-				}
-				if err := writeDevFileOnce(bundlePath, bundle); err != nil {
-					return fmt.Errorf("%w: physical table %q split bundle write: %v", errDevCluster, table.Table, err)
-				}
-				if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
-					table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-					inventory.Tables[tableIndex] = table
-					raw, marshalErr := marshalDevManifest(&inventory)
-					if marshalErr != nil {
-						return fmt.Errorf("%w: physical table %q inventory upgrade: %v", errDevCluster, table.Table, marshalErr)
-					}
-					if err := replaceDevFile(inventoryPath, raw); err != nil {
-						return fmt.Errorf("%w: physical table %q inventory upgrade write: %v", errDevCluster, table.Table, err)
-					}
-				}
-				bundleErr = nil
-			}
-			if sourceErr != nil && table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
-				return fmt.Errorf("%w: physical table %q split source: %v", errDevCluster, table.Table, sourceErr)
-			}
-		}
-		if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat || bundleErr == nil {
-			cluster.additionalCatalogs = append(cluster.additionalCatalogs, bundlePath)
-		} else {
-			cluster.additionalCatalogs = append(cluster.additionalCatalogs, path)
-		}
+		// An unfinished plan retained from an interrupted earlier run is
+		// discarded the same way; the restart itself proceeds.
+		fmt.Fprintf(os.Stderr, "development DDL discarded unfinished table %q: %v\n", table.Table, err)
 	}
 	if err := updateDevPhysicalGatewayCatalogs(*cluster, cluster.additionalCatalogs); err != nil {
 		return fmt.Errorf("%w: physical table catalog inventory: %v", errDevCluster, err)
 	}
 	return nil
+}
+
+// provisionDevPhysicalTable prepares, proves and publishes one planned
+// table. unfinished reports that the table had published neither its
+// catalog fragment nor its provision bundle when the call began: no client
+// was ever told it exists and no gateway catalog lists it.
+func provisionDevPhysicalTable(root, binary string, cluster *devClusterManifest, inventory *devTableInventory, inventoryPath string, tableIndex int) (unfinished bool, err error) {
+	table := inventory.Tables[tableIndex]
+	if !validDevProvisionBundleFormat(table.ProvisionBundleFormat) {
+		return false, errDevCluster
+	}
+	path := filepath.Join(root, table.artifactStem()+"-catalog.vibejson")
+	bundlePath := filepath.Join(root, table.artifactStem()+devTableProvisionBundleSuffix)
+	fragment, fragmentErr := readDevFile(path, 4<<20)
+	if fragmentErr != nil && !errors.Is(fragmentErr, os.ErrNotExist) {
+		return unfinished, fragmentErr
+	}
+	bundle, bundleErr := readDevFile(bundlePath, 4<<20)
+	if bundleErr != nil && !errors.Is(bundleErr, os.ErrNotExist) {
+		return unfinished, bundleErr
+	}
+	var bundleCatalog []byte
+	if bundleErr == nil {
+		catalogRaw, _, openErr := gateway.OpenReplicatedTableProvisionBundle(bundle)
+		if openErr != nil {
+			return unfinished, openErr
+		}
+		bundleCatalog = catalogRaw
+		if fragmentErr == nil && !bytes.Equal(fragment, catalogRaw) {
+			return unfinished, fmt.Errorf("%w: table %q bundle does not match its immutable catalog fragment", errDevCluster, table.Table)
+		}
+	}
+	// The immutable fragment is published only after all three stores pass
+	// cold validation. A completed table may already have live writers or a
+	// newer schema generation; validate its original proof without reopening
+	// or freezing those live SQL/apply identities.
+	completed := fragmentErr == nil || bundleErr == nil
+	unfinished = !completed
+	members, group, err := prepareDevPhysicalTable(root, binary, *cluster, table, completed)
+	if err != nil {
+		return unfinished, fmt.Errorf("%w: physical table %q preparation: %v", errDevCluster, table.Table, err)
+	}
+	if bundleErr == nil {
+		expected, expectedErr := buildDevPhysicalTableProvision(table, members, group, true)
+		if expectedErr != nil || !bytes.Equal(expected, bundleCatalog) {
+			return unfinished, fmt.Errorf("%w: physical table %q retained provision proof: %v", errDevCluster, table.Table, expectedErr)
+		}
+		if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group, cluster.NodeLog); err != nil {
+			return unfinished, fmt.Errorf("%w: physical table %q retained split source: %v", errDevCluster, table.Table, err)
+		}
+		if fragmentErr != nil {
+			if err := writeDevFileOnce(path, expected); err != nil {
+				return unfinished, fmt.Errorf("%w: physical table %q retained fragment: %v", errDevCluster, table.Table, err)
+			}
+			fragment, fragmentErr = expected, nil
+		}
+		if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
+			table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
+			inventory.Tables[tableIndex] = table
+			raw, marshalErr := marshalDevManifest(inventory)
+			if marshalErr != nil {
+				return unfinished, fmt.Errorf("%w: physical table %q inventory upgrade: %v", errDevCluster, table.Table, marshalErr)
+			}
+			if err := replaceDevFile(inventoryPath, raw); err != nil {
+				return unfinished, fmt.Errorf("%w: physical table %q inventory upgrade write: %v", errDevCluster, table.Table, err)
+			}
+		}
+	} else {
+		proof, err := inspectDevPhysicalTableProof(table, members, group, completed)
+		if err != nil {
+			return unfinished, fmt.Errorf("%w: physical table %q proof: %v", errDevCluster, table.Table, err)
+		}
+		provision, err := proof.provision(table, group)
+		if err != nil {
+			return unfinished, fmt.Errorf("%w: physical table %q provision build: %v", errDevCluster, table.Table, err)
+		}
+		if fragmentErr == nil && !bytes.Equal(fragment, provision) {
+			return unfinished, fmt.Errorf("%w: retained table fragment differs from prepared identity", errDevCluster)
+		}
+		if err := writeDevFileOnce(path, provision); err != nil {
+			return unfinished, fmt.Errorf("%w: physical table %q fragment write: %v", errDevCluster, table.Table, err)
+		}
+		fragment = provision
+		// New plans require a complete bundle. Legacy plans may be upgraded
+		// only when the exact prepared identities produce a valid proof.
+		candidate := table
+		candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
+		sourceRaw, sourceErr := proof.splitSource(root, candidate, members, group, cluster.NodeLog)
+		if sourceErr == nil {
+			bundle, sourceErr = gateway.AppendReplicatedTableProvisionBundle(nil, fragment, sourceRaw)
+			if sourceErr != nil {
+				return unfinished, fmt.Errorf("%w: physical table %q split bundle: %v", errDevCluster, table.Table, sourceErr)
+			}
+			if err := writeDevFileOnce(bundlePath, bundle); err != nil {
+				return unfinished, fmt.Errorf("%w: physical table %q split bundle write: %v", errDevCluster, table.Table, err)
+			}
+			if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
+				table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
+				inventory.Tables[tableIndex] = table
+				raw, marshalErr := marshalDevManifest(inventory)
+				if marshalErr != nil {
+					return unfinished, fmt.Errorf("%w: physical table %q inventory upgrade: %v", errDevCluster, table.Table, marshalErr)
+				}
+				if err := replaceDevFile(inventoryPath, raw); err != nil {
+					return unfinished, fmt.Errorf("%w: physical table %q inventory upgrade write: %v", errDevCluster, table.Table, err)
+				}
+			}
+			bundleErr = nil
+		}
+		if sourceErr != nil && table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
+			return unfinished, fmt.Errorf("%w: physical table %q split source: %v", errDevCluster, table.Table, sourceErr)
+		}
+	}
+	if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat || bundleErr == nil {
+		cluster.additionalCatalogs = append(cluster.additionalCatalogs, bundlePath)
+	} else {
+		cluster.additionalCatalogs = append(cluster.additionalCatalogs, path)
+	}
+	return false, nil
 }
 
 func planDevPhysicalTable(cluster devClusterManifest, declared devTableProvision, ordinal uint64) (devTableProvision, error) {
@@ -1138,4 +1170,99 @@ func persistDevPhysicalClusterManifest(root string, cluster devClusterManifest) 
 		return err
 	}
 	return replaceDevFile(filepath.Join(root, "cluster.vibejson"), raw)
+}
+
+// discardDevPhysicalTablePlan removes an unfinished table: the newest plan,
+// whose group roots are the last group of each of its three nodes. Each step
+// is ordered so an interruption leaves a state the next ensure resumes from:
+//
+//  1. Withdraw the group from each node's serving manifest and delete the
+//     member roots and preparation files. The durable plan still names them,
+//     so an interruption here re-prepares from nothing.
+//  2. Drop the group roots from cluster.vibejson. If tables.vibejson still
+//     lists the plan, plan reconciliation re-reserves the same roots.
+//  3. Drop the plan from tables.vibejson and release its placement ordinal,
+//     so the next table takes the same placement and group names.
+func discardDevPhysicalTablePlan(root string, cluster *devClusterManifest, inventory *devTableInventory, inventoryPath string, tableIndex int) error {
+	if tableIndex != len(inventory.Tables)-1 {
+		return fmt.Errorf("%w: only the newest table plan can be discarded", errDevCluster)
+	}
+	table := inventory.Tables[tableIndex]
+	if table.PlacementOrdinal+1 != inventory.NextPlacement {
+		return fmt.Errorf("%w: table plan is not the newest placement", errDevCluster)
+	}
+	placement := devPhysicalPlacement(int(cluster.PhysicalNodes), int(table.PlacementOrdinal)+3)
+	for index, nodeIndex := range placement {
+		node := cluster.NodeManifests[nodeIndex]
+		groupRoot := table.GroupRoots[index]
+		ordinal, err := devPhysicalGroupOrdinal(filepath.Dir(node.ServeManifest), groupRoot)
+		if err != nil || node.ServeManifest != table.ServeManifests[index] ||
+			ordinal < len(node.Groups) && (ordinal != len(node.Groups)-1 || node.Groups[ordinal] != groupRoot) {
+			return errors.Join(errDevCluster, err)
+		}
+		if err := withdrawDevPhysicalNodeGroup(node.ServeManifest, ordinal); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(groupRoot); err != nil {
+			return err
+		}
+	}
+	stem := table.artifactStem()
+	for _, name := range []string{
+		stem + "-catalog.vibejson", stem + devTableProvisionBundleSuffix,
+		"prepare-" + stem + "-member-1.vibejson", "prepare-" + stem + "-member-2.vibejson", "prepare-" + stem + "-member-3.vibejson",
+	} {
+		if err := os.Remove(filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	for index, nodeIndex := range placement {
+		groups := cluster.NodeManifests[nodeIndex].Groups
+		if n := len(groups); n != 0 && groups[n-1] == table.GroupRoots[index] {
+			cluster.NodeManifests[nodeIndex].Groups = groups[:n-1]
+		}
+	}
+	if err := persistDevPhysicalClusterManifest(root, *cluster); err != nil {
+		return err
+	}
+	inventory.Tables = inventory.Tables[:tableIndex]
+	inventory.NextPlacement--
+	raw, err := marshalDevManifest(inventory)
+	if err != nil {
+		return err
+	}
+	return replaceDevFile(inventoryPath, raw)
+}
+
+// withdrawDevPhysicalNodeGroup removes group ordinal from a node's serving
+// manifest when preparation had already appended it as the last group. The
+// node has not loaded it: nodes reload only after provisioning succeeds.
+func withdrawDevPhysicalNodeGroup(serveManifest string, ordinal int) error {
+	nodeRaw, err := readDevFile(serveManifest, 4<<20)
+	if err != nil {
+		return fmt.Errorf("%w: node serving manifest read: %v", errDevCluster, err)
+	}
+	var source map[string]json.RawMessage
+	if err := json.Unmarshal(nodeRaw, &source); err != nil {
+		return fmt.Errorf("%w: node serving manifest decode: %v", errDevCluster, err)
+	}
+	var groups []json.RawMessage
+	if err := json.Unmarshal(source["groups"], &groups); err != nil || len(groups) == 0 {
+		return fmt.Errorf("%w: node group inventory", errDevCluster)
+	}
+	switch {
+	case ordinal >= len(groups):
+		return nil
+	case ordinal != len(groups)-1 || ordinal == 0:
+		return fmt.Errorf("%w: node group %d is not the newest group", errDevCluster, ordinal)
+	}
+	source["groups"], err = json.Marshal(groups[:ordinal])
+	if err != nil {
+		return err
+	}
+	raw, err := orderedDevManifestObject(source, devNodeRuntimeManifestOrder(source))
+	if err != nil {
+		return err
+	}
+	return replaceDevFile(serveManifest, raw)
 }
