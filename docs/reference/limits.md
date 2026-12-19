@@ -169,7 +169,7 @@ can produce many runs even if the final result contains few rows.
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
 | File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
-| RF3 cluster | No per-table or per-shard row limit: a shard group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). The gateway holds an interactive transaction's write set in memory, up to 65,536 keys and 64 MiB; the statement or default `COPY FROM STDIN` that would exceed it returns `54000` and commits nothing. | default |
+| RF3 cluster | No per-table or per-shard row limit: a shard group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). The gateway holds an interactive transaction's write set in memory, up to 65,536 read and written keys and 64 MiB of written data; the statement or default `COPY FROM STDIN` that would exceed it returns `54000` and commits nothing. | default |
 | Savepoints per transaction | 64 | hard |
 
 [Large transactions](../transactions.md#large-transactions) also

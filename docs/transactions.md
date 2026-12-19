@@ -214,7 +214,7 @@ releases the pages one by one, resuming from durable counters after a
 crash. An autocommit statement or default `COPY` too large for the
 one-request path reruns in its own interactive transaction. The
 gateway holds an interactive transaction's write set in memory, up to
-65,536 keys and 64 MiB by default; past that the statement returns
+65,536 read and written keys and 64 MiB of written data by default; past that the statement returns
 `54000`.
 
 See the [staging format](../sql/driver/staged_commit.go) and its

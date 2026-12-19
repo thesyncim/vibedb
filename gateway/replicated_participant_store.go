@@ -2601,8 +2601,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				if isReplicatedRowLockRefusal(stageErr) || isReplicatedWriteConflictRefusal(stageErr) {
 					// Earlier pages may be durable: remove them before the
 					// local stage is dropped.
-					if _, abortErr := s.resolvePagedTarget(authCtx, snap, groupID, control, false, progress); abortErr != nil {
-						progress = pagedTargetProgress{}
+					if _, abortErr := s.resolvePagedTarget(authCtx, snap, groupID, pagedResolveBase(control), false, &progress); abortErr != nil {
 						retainStaged()
 						return errors.Join(stageErr, abortErr)
 					}
@@ -2621,8 +2620,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			}
 			if code != replicatedstate.ResultApplied {
 				// A no vote after page 0 leaves the earlier pages staged.
-				if _, abortErr := s.resolvePagedTarget(authCtx, snap, groupID, control, false, progress); abortErr != nil {
-					progress = pagedTargetProgress{}
+				if _, abortErr := s.resolvePagedTarget(authCtx, snap, groupID, pagedResolveBase(control), false, &progress); abortErr != nil {
 					retainStaged()
 					return abortErr
 				}
@@ -3027,12 +3025,15 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 		if staged != nil {
 			progress = staged.progress
 		}
-		paged, pagedErr := s.resolvePagedTarget(authCtx, snap, groupID, base, commit, progress)
-		if pagedErr != nil && (paged || staged != nil) {
+		paged, pagedErr := s.resolvePagedTarget(authCtx, snap, groupID, base, commit, &progress)
+		if staged != nil {
+			g.mu.Lock()
+			staged.progress = progress
+			g.mu.Unlock()
+		}
+		if pagedErr != nil {
 			return pagedErr
 		}
-		// A cold resolver that cannot read the counters tries the unpaged
-		// release, which a paged target refuses.
 		if paged {
 			s.finishResolvedLocal(g, txnID, commitTS, commit)
 			return nil

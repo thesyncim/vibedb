@@ -9,7 +9,7 @@ releases and aborts them (see [Gateway](#gateway)). The 256-row cap is
 gone from RF3 transactions, autocommit statements and `COPY`. What
 remains proportional to transaction size is the gateway's in-memory
 write set, bounded by the interactive coordinator's key and byte limits
-(65,536 keys and 64 MiB by default); spilling it is the next step.
+(65,536 read and written keys and 64 MiB of written data by default); spilling it is the next step.
 
 One RF3 transaction used to change at most 256 rows per table per shard
 group (`replicatedstate.MaxDistinctMutations`), and a `COPY` of 257
@@ -179,9 +179,9 @@ through `ReplicatedShardParticipantStore`:
 - **Autocommit.** The durable request ledger stays the one-round lane
   for statements whose targets fit one command each. A statement it
   refuses with the mutation or byte bound, which it does before staging
-  anything, reruns in its own interactive transaction. That is how
-  Spanner and CockroachDB treat oversized implicit transactions: the
-  fast path is an optimisation, never a limit.
+  anything, reruns in its own interactive transaction, so the fast path
+  is an optimisation, never a limit. The general UPDATE fallback, which
+  commits one request per row, never reruns.
 
 Compared with the systems that commit large transactions well:
 

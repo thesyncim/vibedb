@@ -865,10 +865,15 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	return writeCompletion(result, err)
 }
 
+// errAutocommitPartlyCommitted marks an autocommit failure that may follow
+// committed requests of the same statement.
+var errAutocommitPartlyCommitted = errors.New("gateway: autocommit statement may be partly committed")
+
 // autocommitNeedsPagedTransaction reports a durable autocommit refusal that
 // proves nothing was staged and that only the write's size stood in the way.
 func autocommitNeedsPagedTransaction(err error) bool {
-	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, errAutocommitPartlyCommitted) {
 		return false
 	}
 	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
@@ -1011,6 +1016,11 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			result, err = p.execInsertSelect(ctx, params)
 		} else if p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate {
 			result, err = p.execGeneralDeleteOrUpdate(ctx, params)
+			if err != nil && p.kind == sqlast.KindUpdate {
+				// The general UPDATE commits one request per row, so a
+				// failure can follow committed rows: never rerun it.
+				err = errors.Join(err, errAutocommitPartlyCommitted)
+			}
 		}
 	}
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {

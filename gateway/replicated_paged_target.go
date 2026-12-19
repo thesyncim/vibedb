@@ -168,7 +168,7 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 		case err != nil:
 			// A refusal before apply changes nothing; an ambiguous error
 			// leaves the progress unknown.
-			return code, result, pagedTargetProgress{revision: index, staged: index, known: index == 0 || isReplicatedRowLockRefusal(err) || isReplicatedWriteConflictRefusal(err)}, err
+			return code, result, pagedTargetProgress{revision: index, staged: index, known: isReplicatedRowLockRefusal(err) || isReplicatedWriteConflictRefusal(err)}, err
 		case code != replicatedstate.ResultApplied:
 			if index == 0 {
 				// Page 0's no vote leaves only a released witness.
@@ -182,6 +182,15 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 		}
 	}
 	return 0, replicatedstate.TransactionCompletionResult{}, pagedTargetProgress{}, ErrReplicatedTransaction
+}
+
+// pagedResolveBase strips a stage command to the fields every release or
+// abort page carries.
+func pagedResolveBase(stage distributedtxn.ReplicatedCommand) distributedtxn.ReplicatedCommand {
+	return distributedtxn.ReplicatedCommand{
+		Role: stage.Role, ID: stage.ID,
+		ControllerEpoch: stage.ControllerEpoch, ExecutionPinDigest: stage.ExecutionPinDigest,
+	}
 }
 
 // pagedTargetProgress is the durable position of a paged target as its
@@ -206,8 +215,27 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 	groupID uint64,
 	base distributedtxn.ReplicatedCommand,
 	commit bool,
-	progress pagedTargetProgress,
+	progressRef *pagedTargetProgress,
 ) (bool, error) {
+	var progress pagedTargetProgress
+	if progressRef != nil {
+		progress = *progressRef
+	}
+	// Each applied page advances the caller's copy, so a retry after a
+	// failure resumes from the last page this gateway saw apply.
+	remember := func(record replicatedstate.TransactionRecoveryRecord) {
+		if progressRef != nil {
+			*progressRef = pagedTargetProgress{
+				revision: record.Revision, staged: record.PagesStaged,
+				released: record.PagesReleased, known: true,
+			}
+		}
+	}
+	forget := func() {
+		if progressRef != nil {
+			*progressRef = pagedTargetProgress{}
+		}
+	}
 	var record replicatedstate.TransactionRecoveryRecord
 	if progress.known {
 		if progress.staged == 0 {
@@ -265,8 +293,10 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 				record.State = uint8(distributedtxn.TargetReleased)
 				record.AffectedRowsValid = result.AffectedRowsValid
 			}
+			remember(record)
 			continue
 		}
+		forget()
 		if err == nil && code != replicatedstate.ResultTransactionConflict {
 			return true, fmt.Errorf("%w: paged resolve result code %d", ErrReplicatedTransaction, code)
 		}

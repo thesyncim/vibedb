@@ -368,6 +368,8 @@ func startLiveRF3ShardGroup(
 	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{
 		{Node: gatewayNode, Capabilities: serviceauthz.CapabilityDelegate},
 		{Node: userNode, Capabilities: serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite},
+		{Node: liveRF3InternalNode, Capabilities: serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite |
+			serviceauthz.CapabilityTransactionRecovery},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -529,6 +531,11 @@ func startLiveRF3ShardGroup(
 	}
 	return g
 }
+
+// liveRF3InternalNode is the gateway's own service identity in the live
+// harness: it may read transaction recovery records, as a production
+// gateway's internal authority does.
+var liveRF3InternalNode = rafttransport.NodeID{0x70}
 
 type liveRF3MultiShardHarness struct {
 	left         *liveRF3ShardGroup
