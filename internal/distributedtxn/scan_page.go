@@ -160,9 +160,9 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	if !c.remoteDone || g == nil {
 		return s.keys, c.remoteDone, nil
 	}
-	stop := min(len(g.writes), c.staged+1024)
+	stop := min(g.writes.Len(), c.staged+1024)
 	for c.staged < stop && len(s.keys) < limit {
-		w := g.writes[c.staged]
+		w := g.writes.At(c.staged)
 		c.staged++
 		if !w.active {
 			continue
@@ -175,7 +175,7 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 			s.keys = append(s.keys, s.keyArena[start:end:end])
 		}
 	}
-	return s.keys, c.staged == len(g.writes), nil
+	return s.keys, c.staged == g.writes.Len(), nil
 }
 
 // Insertion IDs keep the resume position valid across MVCC GC. The index

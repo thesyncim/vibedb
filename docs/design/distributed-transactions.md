@@ -157,11 +157,13 @@ and reopen.
   One replicated command carries at most 256 distinct row mutations per
   table (`replicatedstate.MaxDistinctMutations`). A group's larger share
   is staged as [paged transaction targets](paged-transaction-targets.md),
-  so the block has no per-table row limit. The gateway keeps the block's
-  write set in memory, up to 65,536 read and written keys and 64 MiB of
-  written data by default (`DefaultMaxKeys` and `DefaultMaxBytes` in
-  `internal/distributedtxn/interactive.go`). The statement that would
-  exceed either returns `54000`.
+  so the block has no per-table row limit. The block has no key or byte
+  limit: the coordinator workspace spills past a bounded heap
+  (`internal/distributedtxn/workspace_spill.go`), and the participant
+  streams a large group through `StageWriteSet`
+  (`gateway/replicated_participant_stream.go`). `MaxKeys` and `MaxBytes`
+  remain as optional operator limits that return `54000`; both default
+  to unlimited.
 - Normal aborts fence and release targets in order. Recovery after a
   confirmed abort can release up to four independent targets at once.
 - A split can invalidate a pending target. The runner refreshes the

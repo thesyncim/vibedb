@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -422,7 +423,9 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		// A tripped watermark admitted nothing; the statement can be retried
 		// once the node's memory recovers.
 		return newError(sqlstateOutOfMemory, err.Error())
-	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded):
+	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded),
+		errors.Is(err, syscall.ENOSPC):
+		// ENOSPC reaches here from a large transaction's scratch file.
 		return newError(sqlstateDiskFull, err.Error())
 	case errors.Is(err, schemainstall.ErrConflict):
 		return newError(sqlstateSerializationFailure, err.Error())

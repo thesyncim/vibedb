@@ -18,14 +18,6 @@ const (
 	// a single interactive distributed transaction may touch.
 	DefaultMaxGroups = 256
 
-	// DefaultMaxKeys is the default maximum number of tracked read+write keys
-	// in a single interactive distributed transaction.
-	DefaultMaxKeys = 65536
-
-	// DefaultMaxBytes is the default maximum staged key+value payload size
-	// in a single interactive distributed transaction (64 MiB).
-	DefaultMaxBytes int64 = 64 << 20
-
 	// DefaultMaxUncertaintyRestarts bounds in-place ReadCut restarts on a single Read.
 	DefaultMaxUncertaintyRestarts = 8
 
@@ -61,11 +53,6 @@ const (
 
 	activeTxnShards   = 64
 	coordCacheLinePad = 128
-
-	// txnArenaMaxMultiplier bounds the append-only workspace arena against
-	// pathological repeated overwrites of the same key within one transaction.
-	txnArenaMaxMultiplier int64 = 4
-	txnArenaHardCapBytes  int64 = 1<<32 - 1
 )
 
 var (
@@ -89,8 +76,8 @@ var (
 	// ErrInvalidSavepoint is returned when a savepoint name is empty.
 	ErrInvalidSavepoint = errors.New("distributed transaction savepoint name must not be empty")
 
-	// ErrTxnLimitExceeded is returned when a transaction exceeds its configured
-	// MaxGroups, MaxKeys, or MaxBytes bound.
+	// ErrTxnLimitExceeded is returned when a transaction exceeds its
+	// MaxGroups bound or an operator-configured MaxKeys or MaxBytes bound.
 	ErrTxnLimitExceeded = errors.New("distributed transaction resource limit exceeded")
 
 	// ErrInvalidConfig is returned by NewInteractiveCoordinator when required
@@ -134,8 +121,13 @@ type InteractiveConfig struct {
 
 	Isolation IsolationLevel
 	MaxGroups int
-	MaxKeys   int
-	MaxBytes  int64
+	// MaxKeys and MaxBytes are optional operator limits on tracked keys and
+	// staged bytes; zero means unlimited, the default. The workspace keeps a
+	// bounded heap and spills the rest to ScratchDir.
+	MaxKeys  int
+	MaxBytes int64
+	// ScratchDir holds workspace scratch files (os.TempDir when empty).
+	ScratchDir string
 
 	MaxUncertaintyRestarts int
 	IntentConflictRetries  int
@@ -244,11 +236,8 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	if cfg.MaxGroups <= 0 {
 		cfg.MaxGroups = DefaultMaxGroups
 	}
-	if cfg.MaxKeys <= 0 {
-		cfg.MaxKeys = DefaultMaxKeys
-	}
-	if cfg.MaxBytes <= 0 {
-		cfg.MaxBytes = DefaultMaxBytes
+	if cfg.MaxKeys < 0 || cfg.MaxBytes < 0 {
+		return nil, ErrInvalidConfig
 	}
 	if cfg.MaxUncertaintyRestarts <= 0 {
 		cfg.MaxUncertaintyRestarts = DefaultMaxUncertaintyRestarts
@@ -1128,11 +1117,6 @@ const (
 	txnExpired
 )
 
-type arenaSpan struct {
-	off    uint32
-	length uint32
-}
-
 type stagedWrite struct {
 	op     WriteOp
 	active bool
@@ -1169,11 +1153,11 @@ const txnGroupLinearThreshold = 16
 
 type txnGroupState struct {
 	groupID      uint64
-	writes       []stagedWrite
+	writes       spillVec[stagedWrite]
 	activeWrites int
-	writeMap     map[string]int
-	reads        []arenaSpan
-	readMap      map[string]int
+	writeMap     keyIndex
+	reads        spillVec[arenaSpan]
+	readMap      keyIndex
 	locks        []stagedRowLock
 	activeLocks  int
 	lockMap      map[string]int
@@ -1181,19 +1165,11 @@ type txnGroupState struct {
 
 func (g *txnGroupState) reset() {
 	g.groupID = 0
-	g.writes = g.writes[:0]
+	g.writes.reset(256)
 	g.activeWrites = 0
-	if g.writeMap != nil {
-		clear(g.writeMap)
-		if len(g.writes) == 0 {
-			g.writeMap = nil
-		}
-	}
-	g.reads = g.reads[:0]
-	if g.readMap != nil {
-		clear(g.readMap)
-		g.readMap = nil
-	}
+	g.writeMap.reset()
+	g.reads.reset(256)
+	g.readMap.reset()
 	g.locks = g.locks[:0]
 	g.activeLocks = 0
 	if g.lockMap != nil {
@@ -1205,16 +1181,20 @@ func (g *txnGroupState) reset() {
 type txnWorkspace struct {
 	arena           []byte
 	groups          []txnGroupState
-	writeLog        []writeLogEntry
-	readLog         []readLogEntry
+	writeLog        spillVec[writeLogEntry]
+	readLog         spillVec[readLogEntry]
 	lockLog         []lockLogEntry
 	savepoints      []savepointEntry
 	intentsBuf      []WriteIntent
 	readKeysBuf     [][]byte
 	participantsBuf []uint64
+	// sp holds whatever outgrew the heap; scratchDir is where it lives.
+	sp         *wsSpill
+	scratchDir string
 }
 
 func (ws *txnWorkspace) reset() {
+	ws.closeSpill()
 	if cap(ws.arena) > 256<<10 {
 		ws.arena = nil
 	} else {
@@ -1228,16 +1208,8 @@ func (ws *txnWorkspace) reset() {
 	} else {
 		ws.groups = ws.groups[:0]
 	}
-	if cap(ws.writeLog) > 256 {
-		ws.writeLog = nil
-	} else {
-		ws.writeLog = ws.writeLog[:0]
-	}
-	if cap(ws.readLog) > 256 {
-		ws.readLog = nil
-	} else {
-		ws.readLog = ws.readLog[:0]
-	}
+	ws.writeLog.reset(256)
+	ws.readLog.reset(256)
 	if cap(ws.lockLog) > 256 {
 		ws.lockLog = nil
 	} else {
@@ -1268,43 +1240,10 @@ func (ws *txnWorkspace) reset() {
 	}
 }
 
-func (t *InteractiveTxn) maxArenaBytesLocked() int64 {
-	maxBytes := t.coord.cfg.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBytes
-	}
-	if maxBytes > txnArenaHardCapBytes/txnArenaMaxMultiplier {
-		return txnArenaHardCapBytes
-	}
-	return maxBytes * txnArenaMaxMultiplier
-}
-
-func (t *InteractiveTxn) ensureArenaRoomLocked(addBytes int64) error {
-	var cur int64
-	if t.ws != nil {
-		cur = int64(len(t.ws.arena))
-	}
-	if addBytes < 0 || cur+addBytes > t.maxArenaBytesLocked() {
-		return ErrTxnLimitExceeded
-	}
-	return nil
-}
-
-func (ws *txnWorkspace) appendBytes(b []byte) arenaSpan {
-	if len(b) == 0 {
-		return arenaSpan{}
-	}
-	off := uint32(len(ws.arena))
-	ws.arena = append(ws.arena, b...)
-	return arenaSpan{off: off, length: uint32(len(b))}
-}
-
-func (ws *txnWorkspace) slice(s arenaSpan) []byte {
-	if s.length == 0 {
-		return nil
-	}
-	end := s.off + s.length
-	return ws.arena[s.off:end:end]
+// overKeyLimitLocked reports an operator-configured key limit reached.
+func (t *InteractiveTxn) overKeyLimitLocked() bool {
+	limit := t.coord.cfg.MaxKeys
+	return limit > 0 && t.writeKeys+t.readKeys >= limit
 }
 
 func (ws *txnWorkspace) findGroup(groupID uint64) int {
@@ -1332,14 +1271,14 @@ func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
 }
 
 func (ws *txnWorkspace) findWrite(g *txnGroupState, key []byte) int {
-	if g.writeMap != nil {
-		if idx, ok := g.writeMap[string(key)]; ok {
+	if g.writeMap.active() {
+		if idx, ok := g.writeMap.find(key, func(i int) []byte { return ws.slice(g.writes.At(i).key) }); ok {
 			return idx
 		}
 		return -1
 	}
-	for i := range g.writes {
-		if g.writes[i].active && bytes.Equal(ws.slice(g.writes[i].key), key) {
+	for i := 0; i < g.writes.Len(); i++ {
+		if w := g.writes.At(i); w.active && bytes.Equal(ws.slice(w.key), key) {
 			return i
 		}
 	}
@@ -1347,14 +1286,14 @@ func (ws *txnWorkspace) findWrite(g *txnGroupState, key []byte) int {
 }
 
 func (ws *txnWorkspace) findRead(g *txnGroupState, key []byte) int {
-	if g.readMap != nil {
-		if idx, ok := g.readMap[string(key)]; ok {
+	if g.readMap.active() {
+		if idx, ok := g.readMap.find(key, func(i int) []byte { return ws.slice(g.reads.At(i)) }); ok {
 			return idx
 		}
 		return -1
 	}
-	for i := range g.reads {
-		if bytes.Equal(ws.slice(g.reads[i]), key) {
+	for i := 0; i < g.reads.Len(); i++ {
+		if bytes.Equal(ws.slice(g.reads.At(i)), key) {
 			return i
 		}
 	}
@@ -1421,7 +1360,8 @@ func (t *InteractiveTxn) Expired() bool {
 func (t *InteractiveTxn) checkActiveLocked() error {
 	switch txnLifecycleState(t.state.Load()) {
 	case txnActive:
-		return nil
+		// A workspace whose scratch file failed is rollback-only.
+		return t.ws.spillErr()
 	case txnExpired:
 		return ErrTransactionExpired
 	default:
@@ -1472,6 +1412,7 @@ func (t *InteractiveTxn) LastActivityAt() time.Time {
 func (t *InteractiveTxn) ensureWorkspaceLocked() *txnWorkspace {
 	if t.ws == nil {
 		t.ws = txnWorkspacePool.Get().(*txnWorkspace)
+		t.ws.scratchDir = t.coord.cfg.ScratchDir
 	}
 	return t.ws
 }
@@ -1511,7 +1452,7 @@ func (t *InteractiveTxn) hasGroupLocked(groupID uint64) bool {
 		return false
 	}
 	g := &t.ws.groups[idx]
-	return g.activeWrites > 0 || len(g.reads) > 0
+	return g.activeWrites > 0 || g.reads.Len() > 0
 }
 
 func (t *InteractiveTxn) groupCountLocked() int {
@@ -1520,7 +1461,7 @@ func (t *InteractiveTxn) groupCountLocked() int {
 	}
 	n := 0
 	for i := range t.ws.groups {
-		if t.ws.groups[i].activeWrites > 0 || len(t.ws.groups[i].reads) > 0 {
+		if t.ws.groups[i].activeWrites > 0 || t.ws.groups[i].reads.Len() > 0 {
 			n++
 		}
 	}
@@ -1538,28 +1479,58 @@ func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
 	if !t.hasGroupLocked(groupID) && t.groupCountLocked() >= t.coord.cfg.MaxGroups {
 		return ErrTxnLimitExceeded
 	}
-	if t.writeKeys+t.readKeys >= t.coord.cfg.MaxKeys {
+	if t.overKeyLimitLocked() {
 		return ErrTxnLimitExceeded
-	}
-	if err := t.ensureArenaRoomLocked(int64(len(key))); err != nil {
-		return err
 	}
 	ws := t.ensureWorkspaceLocked()
 	gidx := ws.getOrCreateGroup(groupID)
 	g := &ws.groups[gidx]
-	span := ws.appendBytes(key)
-	ridx := len(g.reads)
-	g.reads = append(g.reads, span)
-	if g.readMap != nil {
-		g.readMap[string(key)] = ridx
-	} else if len(g.reads) > txnGroupLinearThreshold {
-		g.readMap = make(map[string]int, len(g.reads)*2)
-		for i, sp := range g.reads {
-			g.readMap[string(ws.slice(sp))] = i
-		}
+	span, err := ws.appendBytes(key)
+	if err != nil {
+		return err
+	}
+	ridx := g.reads.Len()
+	if err := g.reads.Append(ws, span); err != nil {
+		return err
+	}
+	if err := ws.indexRead(g, key, ridx); err != nil {
+		return err
 	}
 	t.readKeys++
-	ws.readLog = append(ws.readLog, readLogEntry{groupIdx: gidx})
+	return ws.readLog.Append(ws, readLogEntry{groupIdx: gidx})
+}
+
+// indexRead and indexWrite build a group's key index once it outgrows a
+// linear scan, then keep it current.
+func (ws *txnWorkspace) indexRead(g *txnGroupState, key []byte, ridx int) error {
+	if g.readMap.active() {
+		return g.readMap.insert(ws, key, ridx)
+	}
+	if g.reads.Len() <= txnGroupLinearThreshold {
+		return nil
+	}
+	for i := 0; i < g.reads.Len(); i++ {
+		if err := g.readMap.insert(ws, ws.slice(g.reads.At(i)), i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ws *txnWorkspace) indexWrite(g *txnGroupState, key []byte, widx int) error {
+	if g.writeMap.active() {
+		return g.writeMap.insert(ws, key, widx)
+	}
+	if g.writes.Len() <= txnGroupLinearThreshold {
+		return nil
+	}
+	for i := 0; i < g.writes.Len(); i++ {
+		if w := g.writes.At(i); w.active {
+			if err := g.writeMap.insert(ws, ws.slice(w.key), i); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -1599,7 +1570,7 @@ func (t *InteractiveTxn) ReadInto(ctx context.Context, groupID uint64, key, dst 
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			g := &t.ws.groups[gidx]
 			if widx := t.ws.findWrite(g, key); widx >= 0 {
-				staged := g.writes[widx]
+				staged := g.writes.At(widx)
 				if staged.op == WriteOpDelete {
 					return nil, false, nil
 				}
@@ -1843,7 +1814,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 			if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 				g := &t.ws.groups[gidx]
 				if widx := t.ws.findWrite(g, key); widx >= 0 {
-					staged := g.writes[widx]
+					staged := g.writes.At(widx)
 					if staged.op != WriteOpDelete {
 						vals[i] = scratch.copyValue(t.ws.slice(staged.value))
 						founds[i] = true
@@ -2009,11 +1980,11 @@ func (t *InteractiveTxn) ScanPrefixKeysInto(ctx context.Context, groupID uint64,
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			g := &t.ws.groups[gidx]
-			for i := range g.writes {
-				if !g.writes[i].active {
+			for i := 0; i < g.writes.Len(); i++ {
+				if !g.writes.At(i).active {
 					continue
 				}
-				k := t.ws.slice(g.writes[i].key)
+				k := t.ws.slice(g.writes.At(i).key)
 				if len(prefix) == 0 || bytes.HasPrefix(k, prefix) {
 					if scratch == nil {
 						stagedKeys = append(stagedKeys, bytes.Clone(k))
@@ -2097,7 +2068,7 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		if gidx >= 0 {
 			widx = t.ws.findWrite(&t.ws.groups[gidx], key)
 			if widx >= 0 {
-				prev = t.ws.groups[gidx].writes[widx]
+				prev = t.ws.groups[gidx].writes.At(widx)
 				existed = true
 			}
 		}
@@ -2115,26 +2086,15 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		if !t.hasGroupLocked(groupID) && t.groupCountLocked() >= t.coord.cfg.MaxGroups {
 			return ErrTxnLimitExceeded
 		}
-		if t.writeKeys+t.readKeys >= t.coord.cfg.MaxKeys {
+		if t.overKeyLimitLocked() {
 			return ErrTxnLimitExceeded
 		}
 	}
 
 	newBytes := t.writeBytes - oldBytes + nextSize
-	if newBytes > t.coord.cfg.MaxBytes {
+	if limit := t.coord.cfg.MaxBytes; limit > 0 && newBytes > limit {
 		return ErrTxnLimitExceeded
 	}
-	var addedArena int64
-	if !existed {
-		addedArena += int64(len(key))
-	}
-	if op == WriteOpPut {
-		addedArena += int64(len(value))
-	}
-	if err := t.ensureArenaRoomLocked(addedArena); err != nil {
-		return err
-	}
-
 	ws := t.ensureWorkspaceLocked()
 	if gidx < 0 {
 		gidx = ws.getOrCreateGroup(groupID)
@@ -2144,40 +2104,39 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		op:     op,
 		active: true,
 	}
+	var err error
 	if existed {
 		next.key = prev.key
-	} else {
-		next.key = ws.appendBytes(key)
+	} else if next.key, err = ws.appendBytes(key); err != nil {
+		return err
 	}
 	if op == WriteOpPut {
-		next.value = ws.appendBytes(value)
+		if next.value, err = ws.appendBytes(value); err != nil {
+			return err
+		}
 	}
 	if existed {
-		g.writes[widx] = next
+		if err := g.writes.Set(widx, next); err != nil {
+			return err
+		}
 	} else {
-		widx = len(g.writes)
-		g.writes = append(g.writes, next)
+		widx = g.writes.Len()
+		if err := g.writes.Append(ws, next); err != nil {
+			return err
+		}
 		g.activeWrites++
 		t.writeKeys++
-		if g.writeMap != nil {
-			g.writeMap[string(key)] = widx
-		} else if len(g.writes) > txnGroupLinearThreshold {
-			g.writeMap = make(map[string]int, len(g.writes)*2)
-			for i := range g.writes {
-				if g.writes[i].active {
-					g.writeMap[string(ws.slice(g.writes[i].key))] = i
-				}
-			}
+		if err := ws.indexWrite(g, key, widx); err != nil {
+			return err
 		}
 	}
 	t.writeBytes = newBytes
-	ws.writeLog = append(ws.writeLog, writeLogEntry{
+	return ws.writeLog.Append(ws, writeLogEntry{
 		groupIdx: gidx,
 		writeIdx: widx,
 		existed:  existed,
 		prev:     prev,
 	})
-	return nil
 }
 
 // Savepoint creates a named savepoint over the transaction's multi-shard staged
@@ -2196,8 +2155,8 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 	ws := t.ensureWorkspaceLocked()
 	ws.savepoints = append(ws.savepoints, savepointEntry{
 		name:        name,
-		writeLogLen: len(ws.writeLog),
-		readLogLen:  len(ws.readLog),
+		writeLogLen: ws.writeLog.Len(),
+		readLogLen:  ws.readLog.Len(),
 		lockLogLen:  len(ws.lockLog),
 	})
 	return nil
@@ -2234,42 +2193,47 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 	sp := ws.savepoints[idx]
 
 	// Undo staged writes back to sp.writeLogLen.
-	for i := len(ws.writeLog) - 1; i >= sp.writeLogLen; i-- {
-		entry := ws.writeLog[i]
+	var undoErr error
+	for i := ws.writeLog.Len() - 1; i >= sp.writeLogLen; i-- {
+		entry := ws.writeLog.At(i)
 		g := &ws.groups[entry.groupIdx]
-		cur := g.writes[entry.writeIdx]
+		cur := g.writes.At(entry.writeIdx)
 		if entry.existed {
-			g.writes[entry.writeIdx] = entry.prev
+			undoErr = errors.Join(undoErr, g.writes.Set(entry.writeIdx, entry.prev))
 			t.writeBytes += entry.prev.byteSize() - cur.byteSize()
 		} else {
-			if g.writeMap != nil {
-				delete(g.writeMap, string(ws.slice(cur.key)))
+			if g.writeMap.active() {
+				undoErr = errors.Join(undoErr, g.writeMap.remove(ws.slice(cur.key), entry.writeIdx))
 			}
-			g.writes[entry.writeIdx].active = false
-			if entry.writeIdx == len(g.writes)-1 {
-				g.writes = g.writes[:entry.writeIdx]
+			cur.active = false
+			undoErr = errors.Join(undoErr, g.writes.Set(entry.writeIdx, cur))
+			if entry.writeIdx == g.writes.Len()-1 {
+				g.writes.Truncate(entry.writeIdx)
 			}
 			g.activeWrites--
 			t.writeKeys--
 			t.writeBytes -= cur.byteSize()
 		}
 	}
-	ws.writeLog = ws.writeLog[:sp.writeLogLen]
+	ws.writeLog.Truncate(sp.writeLogLen)
 
 	// Undo tracked reads back to sp.readLogLen.
-	for i := len(ws.readLog) - 1; i >= sp.readLogLen; i-- {
-		entry := ws.readLog[i]
+	for i := ws.readLog.Len() - 1; i >= sp.readLogLen; i-- {
+		entry := ws.readLog.At(i)
 		g := &ws.groups[entry.groupIdx]
-		if len(g.reads) > 0 {
-			last := g.reads[len(g.reads)-1]
-			if g.readMap != nil {
-				delete(g.readMap, string(ws.slice(last)))
+		if n := g.reads.Len(); n > 0 {
+			last := g.reads.At(n - 1)
+			if g.readMap.active() {
+				undoErr = errors.Join(undoErr, g.readMap.remove(ws.slice(last), n-1))
 			}
-			g.reads = g.reads[:len(g.reads)-1]
+			g.reads.Truncate(n - 1)
 			t.readKeys--
 		}
 	}
-	ws.readLog = ws.readLog[:sp.readLogLen]
+	ws.readLog.Truncate(sp.readLogLen)
+	if undoErr != nil {
+		return undoErr
+	}
 
 	// Undo row locks acquired after sp.lockLogLen.
 	releaseBatches := t.undoLocksToLocked(sp.lockLogLen)
@@ -2373,6 +2337,18 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if spillErr := t.ws.spillErr(); spillErr != nil && txnLifecycleState(t.state.Load()) == txnActive {
+		// The workspace lost data to a scratch-file failure: abort.
+		lockedGroups := t.collectLockedGroupsLocked(nil)
+		t.clearLocalStateLocked()
+		t.state.Store(uint32(txnAborted))
+		t.coord.unregisterActive(t.id)
+		if len(lockedGroups) > 0 {
+			t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
+		}
+		t.coord.cleanupParticipantTxn(t.id)
+		return hlc.Timestamp{}, spillErr
+	}
 	if err := t.checkActiveLocked(); err != nil {
 		return hlc.Timestamp{}, err
 	}
@@ -2585,7 +2561,7 @@ func (t *InteractiveTxn) fitsSingleGroupLocked(groupID uint64) bool {
 	}
 	n := g.activeWrites
 	if t.isolation == IsolationSerializable {
-		n += len(g.reads)
+		n += g.reads.Len()
 	}
 	return n <= limit.SingleGroupCapacity()
 }
@@ -2595,7 +2571,7 @@ func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool
 		return true
 	}
 	for i := range t.ws.groups {
-		if len(t.ws.groups[i].reads) > 0 && t.ws.groups[i].groupID != dirtyGroup {
+		if t.ws.groups[i].reads.Len() > 0 && t.ws.groups[i].groupID != dirtyGroup {
 			return false
 		}
 	}
@@ -2611,8 +2587,8 @@ type groupWriteSet struct {
 func (v groupWriteSet) Len() int { return v.g.activeWrites }
 
 func (v groupWriteSet) Range(fn func(WriteIntent) error) error {
-	for i := range v.g.writes {
-		w := v.g.writes[i]
+	for i := 0; i < v.g.writes.Len(); i++ {
+		w := v.g.writes.At(i)
 		if !w.active {
 			continue
 		}
@@ -2625,7 +2601,7 @@ func (v groupWriteSet) Range(fn func(WriteIntent) error) error {
 
 func (v groupWriteSet) Has(key []byte) bool {
 	idx := v.ws.findWrite(v.g, key)
-	return idx >= 0 && v.g.writes[idx].active
+	return idx >= 0 && v.g.writes.At(idx).active
 }
 
 type groupKeySet struct {
@@ -2633,14 +2609,14 @@ type groupKeySet struct {
 	g  *txnGroupState
 }
 
-func (v groupKeySet) Len() int { return len(v.g.reads) }
+func (v groupKeySet) Len() int { return v.g.reads.Len() }
 
 // Range skips keys the group also writes: a participant checks those with
 // the write itself.
 func (v groupKeySet) Range(fn func([]byte) error) error {
-	for _, sp := range v.g.reads {
-		key := v.ws.slice(sp)
-		if idx := v.ws.findWrite(v.g, key); idx >= 0 && v.g.writes[idx].active {
+	for i := 0; i < v.g.reads.Len(); i++ {
+		key := v.ws.slice(v.g.reads.At(i))
+		if idx := v.ws.findWrite(v.g, key); idx >= 0 && v.g.writes.At(idx).active {
 			continue
 		}
 		if err := fn(key); err != nil {
@@ -2666,8 +2642,8 @@ func (t *InteractiveTxn) collectGroupIntentsLocked(groupID uint64, dst []WriteIn
 		return dst
 	}
 	g := &t.ws.groups[gidx]
-	for i := range g.writes {
-		w := g.writes[i]
+	for i := 0; i < g.writes.Len(); i++ {
+		w := g.writes.At(i)
 		if !w.active {
 			continue
 		}
@@ -2689,8 +2665,8 @@ func (t *InteractiveTxn) collectGroupReadKeysLocked(groupID uint64, dst [][]byte
 		return dst
 	}
 	g := &t.ws.groups[gidx]
-	for i := range g.reads {
-		dst = append(dst, t.ws.slice(g.reads[i]))
+	for i := 0; i < g.reads.Len(); i++ {
+		dst = append(dst, t.ws.slice(g.reads.At(i)))
 	}
 	return dst
 }
@@ -2880,7 +2856,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	count := 0
 	for i := range ws.groups {
-		if len(ws.groups[i].reads) != 0 {
+		if ws.groups[i].reads.Len() != 0 {
 			count++
 		}
 	}
@@ -2896,7 +2872,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	for i := range ws.groups {
 		g := &ws.groups[i]
-		if len(g.reads) == 0 {
+		if g.reads.Len() == 0 {
 			continue
 		}
 		var (
@@ -2907,8 +2883,8 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			reads = groupKeySet{ws: ws, g: g}
 		} else {
 			start := len(ws.readKeysBuf)
-			for _, sp := range g.reads {
-				ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(sp))
+			for i := 0; i < g.reads.Len(); i++ {
+				ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(g.reads.At(i)))
 			}
 			end := len(ws.readKeysBuf)
 			keys = ws.readKeysBuf[start:end:end]

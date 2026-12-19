@@ -245,9 +245,10 @@ keys before resuming.
 
 A transaction has no per-table or per-shard row limit: a Raft group's
 writes that do not fit one replicated command commit as paged targets.
-The gateway holds the write set in memory, up to 65,536 read and
-written keys and 64 MiB of written data per transaction by default; the
-statement that would exceed it returns `54000`. By default the coordinator allows five minutes idle
+A transaction has no key or byte limit either: the gateway keeps a
+bounded part of the write and read sets on the heap and spills the rest
+to an unlinked scratch file beside the session journal; a full disk
+returns `53100`. By default the coordinator allows five minutes idle
 and thirty minutes total. Expiry returns `25P03`. Without the replicated
 catalog the gateway rejects multi-statement write transactions and
 `COPY FROM`.
