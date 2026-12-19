@@ -43,14 +43,19 @@ var (
 type Machine struct {
 	mu sync.RWMutex
 
-	binding            Binding
-	bootstrap          []byte
-	bootstrapDigest    [32]byte
-	system             TableTarget
-	userName           string
-	user               TableTarget
-	relations          []relationTable
-	manifestDigest     [sha256.Size]byte
+	binding         Binding
+	bootstrap       []byte
+	bootstrapDigest [32]byte
+	system          TableTarget
+	userName        string
+	user            TableTarget
+	relations       []relationTable
+	manifestDigest  [sha256.Size]byte
+	// manifestFloor is the lowest command schema generation still admissible
+	// while manifestFloorSet: the generation a run of metadata-only manifest
+	// steps started from. See schemaGenerationAdmissible.
+	manifestFloor      uint64
+	manifestFloorSet   bool
 	members            []durable.NamedTable
 	distribution       []byte
 	shard              []byte
@@ -294,6 +299,19 @@ func OpenBundle(
 	if imageGeneration == 0 {
 		return nil, fmt.Errorf("%w: missing user image generation", ErrInconsistentSnapshot)
 	}
+	earlySystem, ok := cut.Table(systemTableName)
+	if !ok || earlySystem == nil {
+		return nil, fmt.Errorf("%w: missing system snapshot", ErrInconsistentSnapshot)
+	}
+	declaredManifest, err := m.adoptManifestOverlay(earlySystem, &binding)
+	if err != nil {
+		return nil, err
+	}
+	if declaredManifest {
+		prepared.binding.SchemaGeneration = binding.SchemaGeneration
+		prepared.relations, prepared.manifestDigest, prepared.applyContract =
+			m.relations, m.manifestDigest, m.applyContract
+	}
 	var importedIncrementalImage [sha256.Size]byte
 	if options.SchemaImageAudit != nil && !options.SchemaImageAudit.matches(binding, m.manifestDigest, m.relations) {
 		return nil, ErrSchemaTransition
@@ -303,7 +321,13 @@ func OpenBundle(
 		if !exists || snapshot == nil || snapshot.Generation() == 0 {
 			return nil, fmt.Errorf("%w: missing relation snapshot", ErrInconsistentSnapshot)
 		}
-		if err := validateRelationIndexCatalog(snapshot, m.relations[i].localIndexes); err != nil {
+		indexErr := error(nil)
+		if declaredManifest {
+			indexErr = validateDeclaredIndexCatalog(snapshot.AppendIndexes(nil), m.relations[i].localIndexes)
+		} else {
+			indexErr = validateRelationIndexCatalog(snapshot, m.relations[i].localIndexes)
+		}
+		if err := indexErr; err != nil {
 			return nil, fmt.Errorf("relation %d index catalog: %w", m.relations[i].id, err)
 		}
 		var relationImage [sha256.Size]byte
@@ -1884,6 +1908,17 @@ func scanSessionSystemSnapshot(
 			executionPinResidentBytes += uint64(len(key) + len(value))
 			return nil
 
+		case bytes.Equal(key, manifestOverlayKey[:]):
+			// The overlay is uncounted, like the split-capture activation;
+			// OpenBundle authenticates it against the state.
+			if !statePresent {
+				return fmt.Errorf("%w: manifest overlay before state", ErrStateCorrupt)
+			}
+			if _, openErr := openManifestOverlay(value); openErr != nil {
+				return errors.Join(openErr, ErrStateCorrupt)
+			}
+			return nil
+
 		case bytes.Equal(key, splitCaptureActivationKey[:]):
 			if !statePresent || splitActivation != nil {
 				return ErrSplitCaptureActivation
@@ -2518,7 +2553,7 @@ func (m *Machine) mutableBindingMatchesState(command replication.CommandView, st
 	return replication.CommandMembershipMatches(command.AuthorityClass, command.ReplicaSetVersion, state.ReplicaSetVersion) &&
 		command.ActivePolicyGeneration == b.ActivePolicyGeneration &&
 		command.ProtectionEpoch == b.ProtectionEpoch && command.OwnershipEpoch == b.OwnershipEpoch &&
-		command.SchemaGeneration == b.SchemaGeneration && command.RoutingVersion == b.RoutingVersion &&
+		m.schemaGenerationAdmissible(command.SchemaGeneration) && command.RoutingVersion == b.RoutingVersion &&
 		command.RouteGeneration == b.RouteGeneration
 }
 

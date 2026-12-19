@@ -219,11 +219,11 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDigestHex(t, "apply contract", contract,
-		"f2ca2cc9f37ac503d06325b751e2370277e7428304f4836393c39995194a305c")
+		"df96ebaa9478771a7ad8af52e240009a2cc94f8cdb2a7c085275fd412ca8f3e1")
 	assertDigestHex(t, "data-chain seed", seed,
-		"e7cfe85fd7870f9d7ffded18b9ffb8ad5970bbe52e3074ba165a23e0374ce3b3")
+		"72cc10431916813e89b0ecf42ea652c245fd7e64a7ca7c23c6a0d93313337db1")
 	assertDigestHex(t, "data-chain transition", transition,
-		"651028ca86dd6b83142ba0c126684d6b5c707ec6c0521c8894e7610aff84d78c")
+		"a06c92e3ddbbbd8a7a57ef287fbb74634249ecf8bce8f2f722a6102698792ab9")
 }
 
 func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,

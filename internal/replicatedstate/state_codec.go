@@ -54,6 +54,11 @@ const (
 	// replicated preconditions no longer held when it applied. The binding is
 	// unchanged; State.TransitionRefusal names the refused command.
 	RecordTransitionRefused RecordKind = 7
+	// RecordManifest is a metadata-only manifest step applied in place: the
+	// relation bundle and its rows are unchanged, the schema generation and
+	// apply contract advance, and the hidden manifest overlay row describes
+	// the published manifest.
+	RecordManifest RecordKind = 8
 )
 
 // State is the exact durable publication stored at the fixed state key.
@@ -575,6 +580,11 @@ func validateStateRecord(state State) error {
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
 			state.ReplicaSetVersion >= state.Applied {
 			return fmt.Errorf("%w: schema entry type", ErrStateCorrupt)
+		}
+	case RecordManifest:
+		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
+			state.ReplicaSetVersion >= state.Applied {
+			return fmt.Errorf("%w: manifest entry type", ErrStateCorrupt)
 		}
 	case RecordTransitionRefused:
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||

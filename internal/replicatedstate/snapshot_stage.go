@@ -118,9 +118,13 @@ func NewBundleSnapshotArtifactStageWithOptions(
 	if !expected.Bundle {
 		return nil, fmt.Errorf("%w: singleton artifact requires singleton stage", ErrSnapshotStage)
 	}
-	prepared, manifestDigest, err := prepareRelationTables(expected.State.Binding, relations)
-	if err != nil || manifestDigest != expected.RelationManifestDigest ||
-		len(prepared) != len(expected.Relations) {
+	// The caller's catalog may lag a metadata-only manifest step the artifact
+	// cut is past: the step's declarations travel in the artifact's hidden
+	// overlay row, so the manifest digest is authenticated when the candidate
+	// opens (OpenCandidateBundle) instead of here. Relation identities and
+	// kinds are still checked against the certificate below.
+	prepared, _, err := prepareRelationTables(expected.State.Binding, relations)
+	if err != nil || len(prepared) != len(expected.Relations) {
 		return nil, errors.Join(
 			fmt.Errorf("%w: relation manifest", ErrSnapshotStage), err,
 		)

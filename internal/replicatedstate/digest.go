@@ -48,7 +48,8 @@ const deterministicBundleApplySemantics = "ordered-dense-relation-batches;" +
 	"global-duplicate-key-conflict;byte-native-global-locator-array;" +
 	"read-only-check-raw-length-and-sha256-equal-or-absent-after-ownership-fence;" +
 	"check-shares-key-invalid;check-holds-prepare-intent;" +
-	"fused-prepare-foreign-intent-rejected-vote"
+	"fused-prepare-foreign-intent-rejected-vote;" +
+	"manifest-step-in-place;command-schema-generation-from-manifest-floor"
 
 var (
 	canonicalImageDigestDomain = []byte("vibedb/replicated-state/logical-image\x00")
