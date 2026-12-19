@@ -252,6 +252,19 @@ type NegotiatedWindow struct {
 	MinBinary Version
 }
 
+// include intersects a validated node's window with the running window.
+func (w *NegotiatedWindow) include(n NodeVersion) {
+	if n.MinSupported.Compare(w.MinCommon) > 0 {
+		w.MinCommon = n.MinSupported
+	}
+	if !w.MaxCommon.Valid() || n.MaxSupported.Compare(w.MaxCommon) < 0 {
+		w.MaxCommon = n.MaxSupported
+	}
+	if !w.MinBinary.Valid() || n.BinaryVersion.Compare(w.MinBinary) < 0 {
+		w.MinBinary = n.BinaryVersion
+	}
+}
+
 // Negotiate computes the intersection of supported version windows across all
 // nodes. It fails closed with ErrIncompatibleClusterVersion if any node is
 // invalid or if the intersection is empty.
@@ -259,38 +272,17 @@ func Negotiate(nodes []NodeVersion) (NegotiatedWindow, error) {
 	if len(nodes) == 0 {
 		return NegotiatedWindow{}, fmt.Errorf("%w: empty node set", ErrIncompatibleClusterVersion)
 	}
-	if !nodes[0].Valid() {
-		return NegotiatedWindow{}, fmt.Errorf("%w: node 0 invalid", ErrInvalidVersion)
-	}
-	minCommon := nodes[0].MinSupported
-	maxCommon := nodes[0].MaxSupported
-	minBinary := nodes[0].BinaryVersion
-	for i := 1; i < len(nodes); i++ {
-		nv := nodes[i]
+	var win NegotiatedWindow
+	for i, nv := range nodes {
 		if !nv.Valid() {
 			return NegotiatedWindow{}, fmt.Errorf("%w: node %d invalid", ErrInvalidVersion, i)
 		}
-		if nv.MinSupported.Compare(minCommon) > 0 {
-			minCommon = nv.MinSupported
-		}
-		if nv.MaxSupported.Compare(maxCommon) < 0 {
-			maxCommon = nv.MaxSupported
-		}
-		if nv.BinaryVersion.Compare(minBinary) < 0 {
-			minBinary = nv.BinaryVersion
-		}
+		win.include(nv)
 	}
-	if minCommon.Compare(maxCommon) > 0 {
-		return NegotiatedWindow{}, fmt.Errorf(
-			"%w: disjoint support window [%s, %s]",
-			ErrIncompatibleClusterVersion, minCommon, maxCommon,
-		)
+	if win.MinCommon.Compare(win.MaxCommon) > 0 {
+		return NegotiatedWindow{}, fmt.Errorf("%w: disjoint support window [%s, %s]", ErrIncompatibleClusterVersion, win.MinCommon, win.MaxCommon)
 	}
-	return NegotiatedWindow{
-		MinCommon: minCommon,
-		MaxCommon: maxCommon,
-		MinBinary: minBinary,
-	}, nil
+	return win, nil
 }
 
 // ValidateAdvance checks whether a cluster at committedActive can safely

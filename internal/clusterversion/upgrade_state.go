@@ -177,11 +177,7 @@ func InitialUpgradeState(active Version, now time.Time) (ClusterUpgradeState, er
 
 // Clone returns a deep copy of s so callers cannot mutate shared maps or pointers.
 func (s ClusterUpgradeState) Clone() ClusterUpgradeState {
-	out := s
-	if s.TargetVersion != nil {
-		tv := *s.TargetVersion
-		out.TargetVersion = &tv
-	}
+	out := s.cloneWithoutReports()
 	if s.NodeVersions != nil {
 		out.NodeVersions = make(map[string]NodeVersionReport, len(s.NodeVersions))
 		for k, v := range s.NodeVersions {
@@ -189,6 +185,16 @@ func (s ClusterUpgradeState) Clone() ClusterUpgradeState {
 		}
 	}
 	return out
+}
+
+// Transitions replace the entire peer map with fresh reports.
+func (s ClusterUpgradeState) cloneWithoutReports() ClusterUpgradeState {
+	s.NodeVersions = nil
+	if s.TargetVersion != nil {
+		tv := *s.TargetVersion
+		s.TargetVersion = &tv
+	}
+	return s
 }
 
 // Valid validates structural invariants of s.
@@ -266,7 +272,7 @@ func ValidateMixedVersionCluster(active Version, peers []NodeVersionReport) (Neg
 	if len(peers) == 0 {
 		return NegotiatedWindow{}, fmt.Errorf("%w: empty peer set", ErrIncompatibleClusterVersion)
 	}
-	nodeVersions := make([]NodeVersion, 0, len(peers))
+	var win NegotiatedWindow
 	for _, peer := range peers {
 		if peer.State == NodeStateUnreachable {
 			return NegotiatedWindow{}, fmt.Errorf("%w: peer %q is unreachable", ErrQuorumDegraded, peer.NodeID)
@@ -296,17 +302,8 @@ func ValidateMixedVersionCluster(active Version, peers []NodeVersionReport) (Neg
 				ErrVersionSkip, peer.NodeID, nv.BinaryVersion, active,
 			)
 		}
-		nodeVersions = append(nodeVersions, nv)
-	}
-	win, err := Negotiate(nodeVersions)
-	if err != nil {
-		return NegotiatedWindow{}, err
-	}
-	if active.Compare(win.MinCommon) < 0 || active.Compare(win.MaxCommon) > 0 {
-		return NegotiatedWindow{}, fmt.Errorf(
-			"%w: active %s outside negotiated window [%s, %s]",
-			ErrPeerOutOfWindow, active, win.MinCommon, win.MaxCommon,
-		)
+		// Each accepted interval contains active, so their intersection does too.
+		win.include(nv)
 	}
 	return win, nil
 }
@@ -353,6 +350,23 @@ func ValidateJoiningPeer(state ClusterUpgradeState, peer NodeVersionReport) erro
 	return nil
 }
 
+// validateRoster prevents a shortened probe list or replacement node from
+// silently erasing a participant. Addresses may change during restart.
+func (s ClusterUpgradeState) validateRoster(peers map[string]NodeVersionReport) error {
+	if s.Phase.Active() && (len(s.NodeVersions) == 0 || len(peers) != len(s.NodeVersions)) {
+		return fmt.Errorf("%w: expected %d prepared nodes, observed %d", ErrUpgradeConflict, len(s.NodeVersions), len(peers))
+	}
+	for id, rep := range peers {
+		if id == "" || (rep.NodeID != "" && rep.NodeID != id) {
+			return fmt.Errorf("%w: invalid node identity %q for %q", ErrInvalidVersion, rep.NodeID, id)
+		}
+		if _, ok := s.NodeVersions[id]; s.Phase.Active() && !ok {
+			return fmt.Errorf("%w: node %q was absent at prepare", ErrUpgradeConflict, id)
+		}
+	}
+	return nil
+}
+
 func sortedPeerSlice(peers map[string]NodeVersionReport) []NodeVersionReport {
 	keys := make([]string, 0, len(peers))
 	for k := range peers {
@@ -361,7 +375,7 @@ func sortedPeerSlice(peers map[string]NodeVersionReport) []NodeVersionReport {
 	sort.Strings(keys)
 	out := make([]NodeVersionReport, 0, len(keys))
 	for _, k := range keys {
-		rep := peers[k].Clone()
+		rep := peers[k] // Validation only reads capabilities.
 		if rep.NodeID == "" {
 			rep.NodeID = k
 		}
@@ -412,6 +426,9 @@ func (s ClusterUpgradeState) Prepare(
 	if !IsAdjacentUpgradeStep(s.ActiveVersion, target) {
 		return ClusterUpgradeState{}, fmt.Errorf("%w: %s -> %s", ErrVersionSkip, s.ActiveVersion, target)
 	}
+	if err := s.validateRoster(peers); err != nil {
+		return ClusterUpgradeState{}, err
+	}
 	peerSlice := sortedPeerSlice(peers)
 	if _, err := ValidateMixedVersionCluster(s.ActiveVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
@@ -424,7 +441,7 @@ func (s ClusterUpgradeState) Prepare(
 	} else {
 		now = now.UTC()
 	}
-	next := s.Clone()
+	next := s.cloneWithoutReports()
 	next.Generation++
 	tv := target
 	next.TargetVersion = &tv
@@ -451,6 +468,9 @@ func (s ClusterUpgradeState) BeginRolling(
 	if s.TargetVersion == nil {
 		return ClusterUpgradeState{}, fmt.Errorf("%w: missing target version", ErrInvalidTransition)
 	}
+	if err := s.validateRoster(peers); err != nil {
+		return ClusterUpgradeState{}, err
+	}
 	peerSlice := sortedPeerSlice(peers)
 	if _, err := ValidateMixedVersionCluster(s.ActiveVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
@@ -460,7 +480,7 @@ func (s ClusterUpgradeState) BeginRolling(
 	} else {
 		now = now.UTC()
 	}
-	next := s.Clone()
+	next := s.cloneWithoutReports()
 	next.Generation++
 	next.Phase = PhaseRolling
 	next.UpdatedAt = now
@@ -483,6 +503,9 @@ func (s ClusterUpgradeState) MarkVerifying(
 	if s.TargetVersion == nil {
 		return ClusterUpgradeState{}, fmt.Errorf("%w: missing target version", ErrInvalidTransition)
 	}
+	if err := s.validateRoster(peers); err != nil {
+		return ClusterUpgradeState{}, err
+	}
 	peerSlice := sortedPeerSlice(peers)
 	if err := validateAllNodesSupportTarget(s.ActiveVersion, *s.TargetVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
@@ -492,7 +515,7 @@ func (s ClusterUpgradeState) MarkVerifying(
 	} else {
 		now = now.UTC()
 	}
-	next := s.Clone()
+	next := s.cloneWithoutReports()
 	next.Generation++
 	next.Phase = PhaseVerifying
 	next.UpdatedAt = now
@@ -517,6 +540,9 @@ func (s ClusterUpgradeState) Finalize(
 		return ClusterUpgradeState{}, fmt.Errorf("%w: missing target version", ErrInvalidTransition)
 	}
 	target := *s.TargetVersion
+	if err := s.validateRoster(peers); err != nil {
+		return ClusterUpgradeState{}, err
+	}
 	peerSlice := sortedPeerSlice(peers)
 	if err := validateAllNodesSupportTarget(s.ActiveVersion, target, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
@@ -533,7 +559,7 @@ func (s ClusterUpgradeState) Finalize(
 	} else {
 		now = now.UTC()
 	}
-	next := s.Clone()
+	next := s.cloneWithoutReports()
 	next.Generation++
 	next.ActiveVersion = target
 	next.MinCompatibleVersion = target
@@ -643,11 +669,21 @@ func validateAllNodesSupportTarget(active, target Version, peers []NodeVersionRe
 		if !peer.State.Healthy() {
 			return fmt.Errorf("%w: peer %q state is %q", ErrQuorumDegraded, peer.NodeID, peer.State)
 		}
+		// A wider window alone cannot guarantee that the binary can
+		// rejoin when the target becomes active.
+		if !IsAdjacentUpgradeStep(target, peer.NodeVersion().BinaryVersion) {
+			return fmt.Errorf("%w: peer %q binary %s cannot rejoin at %s", ErrTargetNotSupportedByAllNodes, peer.NodeID, peer.NodeVersion().BinaryVersion, target)
+		}
 		if !peer.Supports(target) {
 			return fmt.Errorf(
 				"%w: peer %q window [%s, %s] does not include target %s",
 				ErrTargetNotSupportedByAllNodes, peer.NodeID, peer.MinVersion, peer.MaxVersion, target,
 			)
+		}
+	}
+	for _, peer := range peers {
+		if peer.WireGrammarDigest != peers[0].WireGrammarDigest || peer.DiskGrammarDigest != peers[0].DiskGrammarDigest {
+			return fmt.Errorf("%w: wire or disk grammar mismatch between %q and %q", ErrIncompatibleClusterVersion, peers[0].NodeID, peer.NodeID)
 		}
 	}
 	return nil

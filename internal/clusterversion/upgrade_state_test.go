@@ -426,3 +426,97 @@ func FuzzUpgradeStateAndWindowValidation(f *testing.F) {
 		}
 	})
 }
+
+func BenchmarkUpgradeChecks(b *testing.B) {
+	now := time.Unix(100, 0)
+	peers := map[string]NodeVersionReport{}
+	for _, id := range []string{"a", "b", "c"} {
+		r := makeNodeReport(id, V1_0, V1_1, V1_1, NodeStateReady)
+		r.Capabilities = []string{"base_rf3", "rolling_upgrade_v1"}
+		peers[id] = r
+	}
+	s, err := InitialUpgradeState(V1_0, now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	s, err = s.Prepare(V1_1, "ops", peers, now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	reports := sortedPeerSlice(peers)
+	b.Run("window", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ValidateMixedVersionCluster(V1_0, reports); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("finalize", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := s.Finalize(peers, now); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestUpgradeRosterSurvivesRestart(t *testing.T) {
+	now := time.Unix(100, 0)
+	peers := map[string]NodeVersionReport{}
+	for _, id := range []string{"a", "b", "c"} {
+		peers[id] = makeNodeReport(id, V1_0, V1_1, V1_1, NodeStateReady)
+	}
+	s, err := InitialUpgradeState(V1_0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.Prepare(V1_1, "ops", peers, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	assertBlocked := func(want error) {
+		t.Helper()
+		for _, transition := range []func(map[string]NodeVersionReport, time.Time) (ClusterUpgradeState, error){s.BeginRolling, s.MarkVerifying, s.Finalize} {
+			if _, err := transition(peers, now); !errors.Is(err, want) {
+				t.Fatalf("transition got %v, want %v", err, want)
+			}
+		}
+	}
+	c := peers["c"]
+	delete(peers, "c")
+	assertBlocked(ErrUpgradeConflict)
+	peers["d"] = makeNodeReport("d", V1_0, V1_1, V1_1, NodeStateReady)
+	assertBlocked(ErrUpgradeConflict)
+	peers["c"] = peers["d"]
+	delete(peers, "d")
+	assertBlocked(ErrInvalidVersion)
+	for _, change := range []func(*NodeVersionReport){
+		func(r *NodeVersionReport) { r.DiskGrammarDigest = "different" },
+		func(r *NodeVersionReport) { r.WireGrammarDigest = "different" },
+		func(r *NodeVersionReport) { r.BinaryVersion = V1_0 },
+	} {
+		bad := c
+		change(&bad)
+		peers["c"] = bad
+		if _, err := s.MarkVerifying(peers, now); err == nil {
+			t.Fatal("verified incompatible node")
+		}
+		if _, err := s.Finalize(peers, now); err == nil {
+			t.Fatal("finalized incompatible node")
+		}
+	}
+	c.Endpoint = "new-address"
+	peers["c"] = c
+	if _, err := s.Finalize(peers, now); err != nil {
+		t.Fatal(err)
+	}
+}
