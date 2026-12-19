@@ -13,7 +13,7 @@ func TestMemoryExtensionCatalog(t *testing.T) {
 	defer db.Close()
 	db.SetMaxIdleConns(0)
 	_, err := db.Exec("CREATE EXTENSION missing_extension")
-	requireExtSQLState(t, err, ext.SQLStateUndefinedFile)
+	requireExtSQLState(t, err, ext.SQLStateFeatureNotSupported)
 	if _, err = db.Exec("CREATE EXTENSION pg_trgm"); err != nil {
 		t.Fatal(err)
 	}

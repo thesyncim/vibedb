@@ -127,6 +127,11 @@ type Snapshot struct {
 	// AppendSnapshotDocument so canonical catalog generation digests stay exact.
 	liveStatistics *atomic.Pointer[queryplanner.StatisticsCatalog]
 	liveStatsEpoch *atomic.Uint64
+	// extensions is the enabled-extension set this generation records. A
+	// decoded catalog document always carries one (possibly empty); nil
+	// means the snapshot was assembled from parts and inherits its
+	// predecessor's set on publication.
+	extensions *catalogExtensions
 }
 
 // plannerTable is the compact, cache-friendly table directory used only by the
@@ -726,6 +731,7 @@ func snapshotWithLiveStatistics(
 		planSeed:                       snapshot.planSeed,
 		liveStatistics:                 liveStats,
 		liveStatsEpoch:                 statsEpoch,
+		extensions:                     snapshot.extensions,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
 	return out
@@ -1207,6 +1213,7 @@ type persistedCatalog struct {
 	TableRetirement  *persistedReplicatedTableRetirement    `json:"table_retirement,omitempty"`
 	RequestLedger    *persistedDurableRequestLedgerTopology `json:"request_ledger,omitempty"`
 	Lineage          *persistedCatalogLineage               `json:"lineage,omitempty"`
+	Extensions       []persistedCatalogExtension            `json:"extensions,omitempty"`
 }
 
 //go:generate go run ../internal/manifestwire/manifestgen catalog
@@ -1226,6 +1233,12 @@ func marshalBootstrapCatalog(pc *persistedCatalog) ([]byte, error) {
 	w := manifestwire.NewWriter(1024 + min(len(pc.ReplicatedShards), 8)*3072)
 	appendWirePersistedCatalog(&w, pc)
 	return w.Bytes()
+}
+
+// persistedCatalogExtension is one enabled extension in the catalog document.
+type persistedCatalogExtension struct {
+	Name   string `json:"name"`
+	Schema string `json:"schema"`
 }
 
 type persistedDistribution struct {
@@ -1291,7 +1304,8 @@ type persistedCatalogLineage struct {
 func toPersisted(s *Snapshot) persistedCatalog {
 	pc := persistedCatalog{
 		Version: catalogVersion, Generation: s.generation,
-		Lineage: &persistedCatalogLineage{IndexIDHighWater: s.indexIDHighWater},
+		Lineage:    &persistedCatalogLineage{IndexIDHighWater: s.indexIDHighWater},
+		Extensions: s.persistedExtensions(),
 	}
 	pc.Lineage.ShardGenerationHighWaters = make([]uint64, len(s.shardGenerationHighWaters))
 	for i := range s.shardGenerationHighWaters {
@@ -1738,6 +1752,9 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 	}
 	if pc.Lineage == nil {
 		return nil, &CatalogError{Reason: "catalog lineage fence is missing"}
+	}
+	if snapshot.extensions, err = newCatalogExtensions(pc.Extensions); err != nil {
+		return nil, err
 	}
 	snapshot.catalogLineagePresent = true
 	snapshot.indexIDHighWater = pc.Lineage.IndexIDHighWater

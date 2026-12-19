@@ -70,6 +70,7 @@ const (
 	graphReadMarker       = 0xec
 	graphProjectionMarker = 0xed
 	graphEdgeMarker       = 0xee
+	extensionsMarker      = 0xef
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -869,6 +870,8 @@ func manifestFirstPageWithinDescriptor(
 
 var errBadGraphRead = errors.New("shardservice: invalid replicated graph read")
 
+var errBadExtensions = errors.New("shardservice: invalid extension image")
+
 func validGraphRead(req *ShardRequest) bool {
 	return req.GraphRead.Valid() && req.ExecutionMode == ExecutionReadOnly &&
 		(req.ReadPolicy == ReadStrong && req.ReadAppliedFloor == 0 ||
@@ -935,6 +938,9 @@ func ValidateRequest(req *ShardRequest) error {
 	}
 	if req.Deadline < 0 {
 		return errNegativeDuration
+	}
+	if req.Extensions != "" && req.SQL == "" {
+		return errBadExtensions
 	}
 	if !req.ReadPolicy.valid() {
 		return errBadEnum
@@ -1301,6 +1307,14 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	}
 	if req.ReadAsOf {
 		if err := add(1); err != nil {
+			return 0, err
+		}
+	}
+	if req.Extensions != "" {
+		if err := add(1); err != nil {
+			return 0, err
+		}
+		if err := addString(req.Extensions); err != nil {
 			return 0, err
 		}
 	}
@@ -1993,6 +2007,10 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 			e.bytes(g.Predicate)
 		}
 	}
+	if req.Extensions != "" {
+		e.u8(extensionsMarker)
+		e.str(req.Extensions)
+	}
 	return e.err
 }
 
@@ -2367,6 +2385,16 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		if d.bad() || uint32(g.Relation) != id || !validGraphRead(req) {
 			return errBadGraphRead
 		}
+	}
+	if len(d.b) != 0 && d.b[0] == extensionsMarker {
+		d.u8()
+		req.Extensions = d.str()
+		// The empty image is the absent form; only SQL is evaluated with it.
+		if d.bad() || req.Extensions == "" || req.SQL == "" {
+			return errBadExtensions
+		}
+	} else {
+		req.Extensions = ""
 	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture

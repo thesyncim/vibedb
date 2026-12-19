@@ -289,7 +289,7 @@ func (m *clusterExtensionManager) dropExtension(ctx context.Context, stmt *sqlas
 }
 
 // queryExtensions is the extension Manager a session statement evaluates
-// against: the backend's, which CREATE EXTENSION and DROP EXTENSION change.
+// against. Every execution path resolves it through ExtensionManager.
 func (s *postgresSession) queryExtensions() *ext.Manager {
 	if s == nil || s.backend == nil {
 		return nil
@@ -297,9 +297,83 @@ func (s *postgresSession) queryExtensions() *ext.Manager {
 	return s.backend.ExtensionManager()
 }
 
-// ExtensionManager returns this gateway backend's extension Manager.
+// ExtensionManager returns the enabled extensions statements on this gateway
+// evaluate against. This is the one resolution point for every execution
+// path. On a cluster gateway the set is replicated catalog state, so the
+// current catalog generation's immutable Manager is returned; a gateway
+// without a replicated catalog uses its own Manager.
 func (b *PostgreSQLBackend) ExtensionManager() *ext.Manager {
+	if snapshot, ok := b.extensionCatalogSnapshot(); ok {
+		return snapshot.ExtensionManager()
+	}
 	return b.extensionManager().mgr
+}
+
+// extensionCatalogSnapshot reports the catalog generation extension state is
+// read from, when extensions are catalog state on this gateway.
+func (b *PostgreSQLBackend) extensionCatalogSnapshot() (*Snapshot, bool) {
+	if b == nil || b.extensionCatalog == nil || b.Executor == nil || b.Executor.catalog == nil {
+		return nil, false
+	}
+	return b.Executor.catalog.Current(), true
+}
+
+// refreshExtensionCatalog makes this gateway observe a catalog generation
+// newer than generation, if one exists. It reports whether the catalog
+// advanced. A statement that failed for an extension this gateway did not
+// see enabled uses it as a catalog miss, as a missing table does.
+func (b *PostgreSQLBackend) refreshExtensionCatalog(ctx context.Context, generation uint64) bool {
+	if b == nil || b.extensionCatalog == nil || b.Executor == nil || generation == 0 {
+		return false
+	}
+	if err := b.Executor.refreshAfterCatalogMiss(ctx, generation); err != nil {
+		return false
+	}
+	current, ok := b.extensionCatalogSnapshot()
+	return ok && current != nil && current.Generation() > generation
+}
+
+// undefinedExtensionFunction reports a failure to call a function that an
+// extension provides (SQLSTATE 42883), from the gateway or from a shard.
+func undefinedExtensionFunction(err error) bool {
+	if err == nil {
+		return false
+	}
+	var undefined *query.UndefinedFunctionError
+	if errors.As(err, &undefined) {
+		return undefined.Extension != ""
+	}
+	var coded interface{ SQLState() string }
+	return errors.As(err, &coded) && coded.SQLState() == "42883" &&
+		strings.Contains(err.Error(), "with CREATE EXTENSION")
+}
+
+// executeExtensionDDL runs CREATE EXTENSION or DROP EXTENSION. On a cluster
+// gateway it is a catalog change made by the DDL owner; this gateway then
+// observes the published generation before the statement completes.
+func (s *postgresSession) executeExtensionDDL(ctx context.Context, text string, parsed *sqlast.Statement) error {
+	b := s.backend
+	before, catalogMode := b.extensionCatalogSnapshot()
+	if !catalogMode {
+		mgr := b.extensionManager()
+		if parsed.CreateExtension != nil {
+			return mgr.createExtension(ctx, parsed.CreateExtension)
+		}
+		return mgr.dropExtension(ctx, parsed.DropExtension)
+	}
+	var err error
+	if b.DDL != nil {
+		err = b.DDL(ctx, s.authority, text)
+	} else {
+		err = ApplyExtensionDDL(ctx, b.extensionCatalog, parsed)
+	}
+	if err != nil {
+		return err
+	}
+	if before != nil {
+		b.refreshExtensionCatalog(ctx, before.Generation())
+	}
+	return nil
 }
 
 // PGExtensionRows returns pg_catalog.pg_extension rows for b.

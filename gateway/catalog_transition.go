@@ -429,6 +429,14 @@ func initialCatalogState(snapshot *Snapshot) (*Snapshot, error) {
 // ownership fence and returns the immutable snapshot to publish. Lineage is
 // inherited even when the caller skipped intermediate catalog generations.
 func advanceCatalogState(current, next *Snapshot) (*Snapshot, error) {
+	state, err := advanceCatalogRouting(current, next)
+	if err != nil {
+		return nil, err
+	}
+	return inheritCatalogExtensions(current, state), nil
+}
+
+func advanceCatalogRouting(current, next *Snapshot) (*Snapshot, error) {
 	if next == nil {
 		return nil, &CatalogError{Reason: "next catalog snapshot is nil"}
 	}
@@ -493,6 +501,7 @@ func snapshotWithCatalogLineage(
 		shardGenerationHighWaters:      slices.Clone(shardHighWaters),
 		catalogLineagePresent:          true,
 		planSeed:                       snapshot.planSeed,
+		extensions:                     snapshot.extensions,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
 	return out

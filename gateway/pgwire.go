@@ -152,9 +152,12 @@ type PostgreSQLBackend struct {
 	sequences      *clusterSequenceManager
 	extensionsOnce sync.Once
 	extensions     *clusterExtensionManager
-	statsOnce      sync.Once
-	rbacOnce       sync.Once
-	rbac           *clusterRBACManager
+	// extensionCatalog is set on a cluster gateway: enabled extensions are
+	// then replicated catalog state rather than this process's Manager.
+	extensionCatalog *ReplicatedCatalogAuthority
+	statsOnce        sync.Once
+	rbacOnce         sync.Once
+	rbac             *clusterRBACManager
 }
 
 // NotificationBroker implements pgwire.BackendNotificationBroker so
@@ -1555,13 +1558,27 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	if err := s.checkSelectRBAC(ctx, p.rbacChecks); err != nil {
 		return err
 	}
+	statementCtx := ctx
+	extensionCatalog, _ := s.backend.extensionCatalogSnapshot()
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return err
 	}
 	streaming := false
+	retried := false
 	defer func() {
-		if streaming {
+		if streaming || retried {
+			return
+		}
+		if extensionCatalog != nil && undefinedExtensionFunction(err) &&
+			s.backend.refreshExtensionCatalog(statementCtx, extensionCatalog.Generation()) {
+			// Another gateway enabled the extension in a newer catalog
+			// generation: a catalog miss, as an unknown table is. The failed
+			// attempt returned no rows and applied nothing; run the
+			// statement once against the newer generation.
+			s.endStatement()
+			retried = true
+			err = p.QueryInto(statementCtx, args, rows)
 			return
 		}
 
@@ -1588,7 +1605,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if roleErr != nil {
 			return roleErr
 		}
-		virtualDB, catalogFuncs, dbErr := driver.BuildVirtualPGCatalogWithFuncs(tables, views, sequences, roles, p.virtualCatalogDeps, "", "")
+		virtualDB, catalogFuncs, dbErr := driver.BuildVirtualPGCatalogWithExtensions(tables, views, sequences, roles, s.queryExtensions(), p.virtualCatalogDeps, "", "")
 		if dbErr != nil {
 			return dbErr
 		}

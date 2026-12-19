@@ -731,6 +731,12 @@ type ShardRequest struct {
 	// FTSGlobalScore selects Phase-2 distributed full-text global BM25 scoring
 	// and optional Top-K pruning on the shard.
 	FTSGlobalScore FTSGlobalScoreRequest
+
+	// Extensions is the canonical enabled-extension image of the catalog
+	// generation the gateway routed against (ext.Manager.Snapshot). The shard
+	// evaluates SQL with exactly that set. Empty means no extensions and is
+	// absent on the wire.
+	Extensions string `json:",omitempty"`
 }
 
 func (r *ShardRequest) mutationCapturePresent() bool {

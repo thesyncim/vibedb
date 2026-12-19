@@ -72,8 +72,9 @@ func (e *Error) SQLState() string {
 
 func errNotAvailable(name string) error {
 	return &Error{
-		Code:    SQLStateUndefinedFile,
+		Code:    SQLStateFeatureNotSupported,
 		Message: fmt.Sprintf("extension %q is not available", name),
+		Hint:    "The extension must first be installed on the system where PostgreSQL is running.",
 		Err:     ErrExtensionNotAvailable,
 	}
 }

@@ -174,6 +174,10 @@ func validateGatewayForwardDDL(text string) error {
 	if err != nil {
 		return err
 	}
+	if (tree.Kind == sqlast.KindCreateExtension && tree.CreateExtension != nil) ||
+		(tree.Kind == sqlast.KindDropExtension && tree.DropExtension != nil) {
+		return nil
+	}
 	if err := gateway.ValidateClusterDDL(text, tree); err != nil {
 		return err
 	}

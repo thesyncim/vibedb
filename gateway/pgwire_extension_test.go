@@ -60,8 +60,8 @@ func TestExtensionGatewayPGWireAndSQLSTATEs(t *testing.T) {
 	server, backend := newClusterExtensionTestServer(t, nil, ext.NewManagerFromRegistry(reg))
 	c := openSQLDiagnosticWireSession(t, server)
 
-	// Unknown extension -> 58P01.
-	requireWireSQLState(t, "unknown extension", c.query(t, `CREATE EXTENSION nonexistent_ext`), ext.SQLStateUndefinedFile)
+	// Unknown extension -> 0A000, as in PostgreSQL 15 and later.
+	requireWireSQLState(t, "unknown extension", c.query(t, `CREATE EXTENSION nonexistent_ext`), ext.SQLStateFeatureNotSupported)
 
 	// CREATE EXTENSION command tag + quoted name + IF NOT EXISTS + duplicate 42710.
 	if tag := wireCommandTag(t, c.query(t, `CREATE EXTENSION "uuid-ossp"`)); tag != "CREATE EXTENSION" {
