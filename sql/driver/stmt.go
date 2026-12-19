@@ -1925,23 +1925,10 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
 	}
 	if s.tree != nil && isSavepointKind(s.tree.Kind) {
-		if s.conn.memory != nil {
-			switch s.tree.Kind {
-			case sqlast.KindSavepoint:
-				return result{}, s.conn.temps.savepoint(s.tree.Savepoint.Name)
-			case sqlast.KindReleaseSavepoint:
-				return result{}, s.conn.temps.releaseSavepoint(s.tree.ReleaseSavepoint.Name)
-			case sqlast.KindRollbackToSavepoint:
-				return result{}, s.conn.temps.rollbackToSavepoint(s.tree.RollbackToSavepoint.Name)
-			}
-		}
-		if s.conn.tx == nil {
-			return nil, ErrNoTransaction
-		}
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
 		}
-		if err := s.conn.tx.execSavepointStatement(s.tree); err != nil {
+		if err := s.conn.execSavepointTree(s.tree); err != nil {
 			return nil, err
 		}
 		return result{}, nil
@@ -2030,4 +2017,23 @@ func (s *stmt) transactionPrimaryRangeEligible(state *txTable) bool {
 	return state != nil && state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
 		(state.readCut == nil || state.readCut.FullOwnership()) &&
 		s.primaryRange != nil && s.primaryRange.path == state.primaryKey
+}
+
+// execSavepointTree runs SAVEPOINT, RELEASE SAVEPOINT or ROLLBACK TO
+// SAVEPOINT against the session's open transaction, in memory or on file.
+func (c *conn) execSavepointTree(tree *sqlast.Statement) error {
+	if c.memory != nil {
+		switch tree.Kind {
+		case sqlast.KindSavepoint:
+			return c.temps.savepoint(tree.Savepoint.Name)
+		case sqlast.KindReleaseSavepoint:
+			return c.temps.releaseSavepoint(tree.ReleaseSavepoint.Name)
+		case sqlast.KindRollbackToSavepoint:
+			return c.temps.rollbackToSavepoint(tree.RollbackToSavepoint.Name)
+		}
+	}
+	if c.tx == nil {
+		return ErrNoTransaction
+	}
+	return c.tx.execSavepointStatement(tree)
 }

@@ -143,41 +143,11 @@ func (c *conn) runMergeInternal(
 		return 0, nil, nil, fmt.Errorf("vibedb: MERGE target and source cannot share the same name or alias %q", targetAlias)
 	}
 
-	// Look up target table metadata & check views.
-	c.db.mu.RLock()
-	targetTbl := c.db.tables[m.TargetTable]
-	isView := c.db.catalog.Views[m.TargetTable] != nil
-	var srcIsTable bool
-	if m.SourceTable != "" {
-		srcIsTable = c.db.tables[m.SourceTable] != nil
-	}
-	c.db.mu.RUnlock()
-	if isView {
-		return 0, nil, nil, &wrongObjectTypeError{
-			operation: "MERGE",
-			name:      m.TargetTable,
-			hint:      "merge into a base table instead; views are read-only",
-			pos:       m.Pos,
-		}
-	}
-	if targetTbl == nil {
-		return 0, nil, nil, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
-	}
-	if targetTbl.meta.isMaterializedView() {
-		return 0, nil, nil, &wrongObjectTypeError{
-			operation: "MERGE",
-			name:      m.TargetTable,
-			actual:    "materialized view",
-			expected:  "table",
-			hint:      "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents",
-			pos:       m.Pos,
-		}
-	}
-	targetMeta := targetTbl.meta
-	limits, err := durable.NormalizeOptions(durableOptions(targetTbl))
+	targetTbl, limits, srcIsTable, err := c.resolveMergeRelations(m)
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	targetMeta := targetTbl.meta
 
 	// Validate MERGE UPDATE clauses upfront against target table metadata.
 	for i := range m.Clauses {
@@ -207,7 +177,7 @@ func (c *conn) runMergeInternal(
 	startedTx := false
 	var internalTx sqldriver.Tx
 	const internalSP = "__vibedb_merge_internal_sp"
-	if c.tx == nil {
+	if !c.inActiveTx() {
 		var txErr error
 		internalTx, txErr = c.BeginTx(ctx, sqldriver.TxOptions{})
 		if txErr != nil {
@@ -215,7 +185,7 @@ func (c *conn) runMergeInternal(
 		}
 		startedTx = true
 	} else {
-		if err := c.tx.execSavepointStatement(&sqlast.Statement{
+		if err := c.execSavepointTree(&sqlast.Statement{
 			Kind:      sqlast.KindSavepoint,
 			Savepoint: &sqlast.SavepointStmt{Name: internalSP},
 		}); err != nil {
@@ -226,12 +196,12 @@ func (c *conn) runMergeInternal(
 	rollbackMerge := func() {
 		if startedTx {
 			_ = internalTx.Rollback()
-		} else if c.tx != nil {
-			_ = c.tx.execSavepointStatement(&sqlast.Statement{
+		} else {
+			_ = c.execSavepointTree(&sqlast.Statement{
 				Kind:                sqlast.KindRollbackToSavepoint,
 				RollbackToSavepoint: &sqlast.SavepointStmt{Name: internalSP},
 			})
-			_ = c.tx.execSavepointStatement(&sqlast.Statement{
+			_ = c.execSavepointTree(&sqlast.Statement{
 				Kind:             sqlast.KindReleaseSavepoint,
 				ReleaseSavepoint: &sqlast.SavepointStmt{Name: internalSP},
 			})
@@ -620,13 +590,11 @@ func (c *conn) runMergeInternal(
 		if err := internalTx.Commit(); err != nil {
 			return 0, nil, nil, err
 		}
-	} else if c.tx != nil {
-		if err := c.tx.execSavepointStatement(&sqlast.Statement{
-			Kind:             sqlast.KindReleaseSavepoint,
-			ReleaseSavepoint: &sqlast.SavepointStmt{Name: internalSP},
-		}); err != nil {
-			return 0, nil, nil, err
-		}
+	} else if err := c.execSavepointTree(&sqlast.Statement{
+		Kind:             sqlast.KindReleaseSavepoint,
+		ReleaseSavepoint: &sqlast.SavepointStmt{Name: internalSP},
+	}); err != nil {
+		return 0, nil, nil, err
 	}
 
 	// If RETURNING was requested but 0 rows were affected, resolve column names
@@ -647,6 +615,81 @@ func (c *conn) runMergeInternal(
 	}
 
 	return affected, retCols, retRows, nil
+}
+
+// resolveMergeRelations finds MERGE's target in the session's temporary or
+// memory tables first, as name resolution does, then in the file catalog.
+// It reports the target, its write limits and whether the source names a
+// table.
+func (c *conn) resolveMergeRelations(m *sqlast.MergeStmt) (*table, durable.Options, bool, error) {
+	if temp := c.lookupTempTable(m.TargetTable); temp != nil {
+		if temp.materialization != nil {
+			return nil, durable.Options{}, false, mergeIntoMaterializedView(m)
+		}
+		if temp.syntheticPK {
+			return nil, durable.Options{}, false, fmt.Errorf("%w: MERGE target %q has no primary key", ErrInvalidTableDefinition, m.TargetTable)
+		}
+		return temp.asTableWrapper(), tempMutationLimits(), c.mergeSourceIsTable(m), nil
+	}
+	if c.memory != nil {
+		if c.temps.views[m.TargetTable] != nil {
+			return nil, durable.Options{}, false, mergeIntoView(m)
+		}
+		return nil, durable.Options{}, false, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
+	}
+	c.db.mu.RLock()
+	targetTbl := c.db.tables[m.TargetTable]
+	isView := c.db.catalog.Views[m.TargetTable] != nil
+	c.db.mu.RUnlock()
+	if isView {
+		return nil, durable.Options{}, false, mergeIntoView(m)
+	}
+	if targetTbl == nil {
+		return nil, durable.Options{}, false, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
+	}
+	if targetTbl.meta.isMaterializedView() {
+		return nil, durable.Options{}, false, mergeIntoMaterializedView(m)
+	}
+	limits, err := durable.NormalizeOptions(durableOptions(targetTbl))
+	if err != nil {
+		return nil, durable.Options{}, false, err
+	}
+	return targetTbl, limits, c.mergeSourceIsTable(m), nil
+}
+
+func (c *conn) mergeSourceIsTable(m *sqlast.MergeStmt) bool {
+	if m.SourceTable == "" {
+		return false
+	}
+	if c.lookupTempTable(m.SourceTable) != nil {
+		return true
+	}
+	if c.db == nil {
+		return false
+	}
+	c.db.mu.RLock()
+	defer c.db.mu.RUnlock()
+	return c.db.tables[m.SourceTable] != nil
+}
+
+func mergeIntoView(m *sqlast.MergeStmt) error {
+	return &wrongObjectTypeError{
+		operation: "MERGE",
+		name:      m.TargetTable,
+		hint:      "merge into a base table instead; views are read-only",
+		pos:       m.Pos,
+	}
+}
+
+func mergeIntoMaterializedView(m *sqlast.MergeStmt) error {
+	return &wrongObjectTypeError{
+		operation: "MERGE",
+		name:      m.TargetTable,
+		actual:    "materialized view",
+		expected:  "table",
+		hint:      "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents",
+		pos:       m.Pos,
+	}
 }
 
 func (c *conn) materializeMergeSource(

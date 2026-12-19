@@ -16,7 +16,7 @@ as in `"a1"`.
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
-| Memory sessions | `MERGE`, role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
+| Memory sessions | Role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
 Check the [limits](#limits-and-unsupported-families) before migrating.
@@ -352,8 +352,10 @@ source matches each target if the source values differ.
 Embedded SQL accepts `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
 CTEs, `ORDER BY ... LIMIT` and `RETURNING`. In a `MERGE INTO`, combine
 `WHEN MATCHED` and `WHEN NOT MATCHED` with optional `AND` conditions.
-Actions include updates, deletes, inserts and `DO NOTHING`. A direct
-update cannot change a primary key in place and returns `0A000`.
+Actions include updates, deletes, inserts and `DO NOTHING`. The target
+can be a file table, a temporary table or a memory-session table; it
+needs a primary key. A direct update cannot change a primary key in place
+and returns `0A000`.
 
 The gateway also supports ordered and limited updates and deletes on
 non-primary-key predicates. See the [RF3 tests](../../gateway/replicated_sql_dml_test.go)
