@@ -261,7 +261,7 @@ interactive transaction has no key or byte limit either. The gateway
 keeps the first 32,768 entries of each workspace structure and 16 MiB
 of keys and values on the heap and moves the rest to an unlinked
 scratch file; a participant streams a large group's pages from another
-one and tracks at most 65,536 keys per group. A snapshot older than a
+one and caches the state of 65,536 keys per group, evicting older ones. A snapshot older than a
 streamed commit restarts instead of reading history the gateway did
 not keep. Each page is one consensus round, so a large commit takes
 time in proportion to its size, and the transaction must still finish
