@@ -2,23 +2,32 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Local cluster
 
-This exercise answers one question. Does a row acknowledged by a three-voter
-cluster survive a complete process restart? You will need two terminals.
-The first runs the supervisor. The second runs a PostgreSQL client.
+Start three VibeDB processes on your own machine, write a row through
+`psql`, stop every process and check that the row is still there after a
+restart. Each process holds one of the three voting copies (RF3) of every
+replication group, so a write is acknowledged only after two of the three
+have it on disk.
 
-**Use a trusted machine.** The development listener accepts local clients
-without authentication or TLS. Keep it on loopback. The supervisor stops
-every child if one exits. For a failover test, use the
-[separate process tests](node-failure.md#verify-restart-behavior-locally).
+Use this page to try the cluster endpoint or to test an application against
+it. It does not test failover: the supervisor stops all three processes as
+soon as one exits. For a leader kill and quorum loss, run the
+[separate process test](node-failure.md#verify-restart-behavior-locally).
+
+**Use a trusted machine.** The PostgreSQL listener accepts user `local`
+without a password or TLS, and only on a literal loopback address.
 
 ## Prerequisites
 
-- macOS or Linux with Go 1.27+ and `psql`.
-- A short absolute root path (≤ ~80 chars so `<root>/node-1/pg-ddl.sock` fits
-  within Unix socket limits).
-- A free loopback SQL port (e.g. `127.0.0.1:7432`).
+- macOS or Linux with Go 1.27 or later, and `psql`.
+- A free loopback port for SQL. This page uses `127.0.0.1:7432`.
+- An absolute path for the cluster root, short enough that
+  `<root>/node-1/pg-ddl.sock` stays under the Unix socket path limit
+  (104 bytes on macOS, 108 on Linux). `mktemp -d /tmp/vdb.XXXXXX` fits.
+- Two terminals: one for the supervisor, one for `psql`.
 
-## 1. Build binaries
+## 1. Build the binaries
+
+From the repository root:
 
 ```sh
 mkdir -p ./bin
@@ -26,15 +35,14 @@ go build -o ./bin/vibedb ./cmd/vibedb
 go build -o ./bin/vibedb-shard ./cmd/vibedb-shard
 ```
 
-Keep both executables in the same directory. Each node includes a gateway.
-If you have an older launch script, remove `--gateway-binary` and replace
-`--nodes` with `--replicas`. Use `--physical-nodes` to choose how many
-processes host the replicas.
+Both commands print nothing on success. `vibedb cluster dev` looks for
+`vibedb-shard` beside itself, then on `PATH`. Pass `--shard-binary <path>`
+to use another build.
 
 ## 2. Start the cluster
 
-Create an empty root in the first terminal. Write logs elsewhere and
-leave the shell open so you can reuse the path on restart.
+In the first terminal, create an empty root and start the supervisor. Keep
+the shell open: the restart in step 4 reuses `$root`.
 
 ```sh
 root=$(mktemp -d /tmp/vdb.XXXXXX)
@@ -45,37 +53,45 @@ root=$(mktemp -d /tmp/vdb.XXXXXX)
   --pg-listen 127.0.0.1:7432
 ```
 
-Wait for this line before connecting.
+The supervisor stays in the foreground. It is ready when it prints one
+line:
 
 ```text
-VibeDB development RF3 physical cluster ready: 127.0.0.1:7432 (3 nodes)
+VibeDB development RF3 physical cluster ready: 127.0.0.1:23837 (3 nodes)
 ```
 
-Each of the three `serve-node` processes hosts replicas of the catalog,
-request ledger and built-in data groups. Node 1 runs the controller.
-To change the exercise, make these choices before startup.
+The address on that line is **not** the SQL port. It is node 1's
+[native endpoint](../api/native-tcp.md), which uses mutual TLS and a port
+the supervisor picked on the first start. Your port will differ. Connect `psql` to the `--pg-listen`
+address you chose. The line means all three `vibedb-shard serve-node`
+processes reported ready. Each one hosts a replica of the catalog, the
+request ledger and the data groups, and runs its own gateway. Node 1 also
+runs the controller and owns the PostgreSQL listener.
 
-| Goal | Option |
-| --- | --- |
-| Connect to every node | Replace `--pg-listen` with `--pg-listens 127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632`. |
-| [Scrape metrics](observability.md#prometheus-metrics-healthz-readyz) | Add `--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092` on each launch. |
-| Spread groups over six processes | Set `--physical-nodes 6`. Supply one endpoint per process if using either list option. |
+### If the start fails
 
-### Read-authority policy
+The supervisor writes the reason to standard error and exits.
 
-On Linux, fresh RF3 clusters enable quorum read authority (`CLOCK_BOOTTIME`,
-5 s grant, ~6.11 s restart quarantine) automatically; macOS uses `ReadIndex`.
-Override on first start with `--read-authority=false` or `--read-authority=true`
-(omit on restart to reuse the recorded policy). See
-[reads, leases, and time](../design/reads-and-time.md#read-authority).
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `cluster dev: reserve requested listener "127.0.0.1:7432": listen tcp 127.0.0.1:7432: bind: address already in use` | Another process has the SQL port. | Choose another `--pg-listen` port, or stop that process. |
+| `cluster dev: acquire supervisor ownership: ... another supervisor owns this directory` | A supervisor is already running on this root. | Use that cluster, or stop it with Ctrl-C first. |
+| `cluster dev: vibedb: invalid local development cluster` with nothing after it | The root is relative, or it is a non-empty directory that is not a cluster root, or it holds a cluster created with a different `--replicas` or `--physical-nodes`. | Pass an absolute path to an empty directory, or repeat the options the root was created with. |
+| `... cluster root is too long for the PostgreSQL DDL Unix socket` | The root path is too long. | Use a shorter path, such as one under `/tmp`. |
+| `... PostgreSQL endpoints must be distinct literal loopback addresses` | `--pg-listen` names a host name or a non-loopback address. | Use `127.0.0.1:<port>` or `[::1]:<port>`. |
+| `cluster dev: --physical-nodes requires 3 or 6 for RF3` | Another process count was requested. | Use 3 or 6. |
+| `cluster dev: development cluster readiness timeout` | A node did not report ready within 30 seconds. | Start again with `--diagnostics-on-exit`. It prints the last 64 KiB of each node's log. Then see [troubleshooting](troubleshooting.md). |
+| `cluster dev: physical node 2 exited before cluster readiness` | A node process stopped during startup. The lines after it are that node's last output. | Read that output, then see [troubleshooting](troubleshooting.md). |
 
-## 3. Write and read via `psql`
+## 3. Write and read with `psql`
 
-In a second terminal, connect and run the SQL once.
+In the second terminal, connect to the SQL port:
 
 ```sh
 psql -X -At -v ON_ERROR_STOP=1 'postgresql://local@127.0.0.1:7432/vibedb?sslmode=disable'
 ```
+
+Run these statements once:
 
 ```sql
 CREATE TABLE employees (
@@ -90,41 +106,135 @@ VALUES ('employee-0001', 'Ada', 'Platform', 1, true);
 SELECT id, name, team, score, active FROM employees WHERE id = 'employee-0001';
 ```
 
-With the default JSON wire encoding, the last line should be
+`psql` prints a tag for each statement and then the row:
 
 ```text
+CREATE TABLE
+INSERT 0 1
 "employee-0001"|"Ada"|"Platform"|1|true
 ```
 
-## 4. Stop and verify restart
+Text comes back in JSON quotes because the endpoint sends
+[JSON-typed results by default](../api/pgwire.md#try-it-with-psql). The
+first terminal also logs the table being provisioned:
 
-Exit `psql` with `\q`. Press Ctrl-C in the first terminal and wait for the
-supervisor to exit. Restart with the saved root and the same binaries.
-
-```sh
-./bin/vibedb cluster dev --replicas 3 --physical-nodes 3 \
-  --root "$root" --pg-listen 127.0.0.1:7432
+```text
+development DDL preparing table="employees"
+development DDL prepared table="employees"; reloading 3 nodes
 ```
 
-Wait for readiness, reconnect from the second terminal and repeat only
-the `SELECT`. Check that the same row comes back. For startup failures,
-add `--diagnostics-on-exit` and check the [troubleshooting guide](troubleshooting.md).
+`INSERT 0 1` is the acknowledgement this exercise is about. The gateway
+sends it only after a majority of the row's replication group has the
+write in its log on disk.
 
-To provision an empty table at startup, see [`--table-schema`](../reference/cli.md#cluster-dev).
-Use the [wire endpoint](../api/pgwire.md) to test application migrations.
+| Symptom | Cause |
+| --- | --- |
+| `Connection refused` | The supervisor has not printed its ready line, or you connected to another port. |
+| `server closed the connection unexpectedly` | You connected to the address on the ready line. That is the native endpoint. Use the `--pg-listen` address. |
 
-## Root layout and limitations
+**Known defect:** `CREATE TABLE` with a `VECTOR` column fails on the
+development cluster, and afterwards the root accepts no further
+`CREATE TABLE` and does not start again. Create a fresh root, and try
+[vectors](../api/vectors.md) on an embedded file catalog instead.
 
-Keep the root private (mode `0700`). It contains keys as well as
-`cluster.vibejson`, `authorization-policy.vibejson`, `durable-ack-key`,
-`wal-key-source`, `node-<n>/`, `backups/` and `.supervisor.lock`.
-Never attach this directory to a bug report.
+**Known defect:** `CREATE INDEX ... USING tin` fails on the development
+cluster with SQLSTATE `40001`. The table stays usable. Try
+[text search](../api/search.md) on an embedded session instead.
 
-The generated client identity grants only `data_read` and `data_write`.
-For `topology`, `membership` or `backup`, provision an operator with
+## 4. Stop everything and restart
+
+1. Leave `psql` with `\q`.
+2. Press Ctrl-C in the first terminal. The supervisor stops the three
+   nodes and exits with status 0 without printing anything. A `psql`
+   connection attempt now fails with `Connection refused`.
+3. Start the cluster again on the same root:
+
+   ```sh
+   ./bin/vibedb cluster dev --replicas 3 --physical-nodes 3 \
+     --root "$root" --pg-listen 127.0.0.1:7432
+   ```
+
+   The ready line shows the same native address as before, because the
+   root records it. You may leave out `--pg-listen` on a restart. The root
+   remembers the SQL address, and a different one is refused with
+   `PostgreSQL endpoints differ from retained node configuration`.
+4. Reconnect and repeat only the `SELECT`:
+
+   ```sql
+   SELECT id, name, team, score, active FROM employees WHERE id = 'employee-0001';
+   ```
+
+   ```text
+   "employee-0001"|"Ada"|"Platform"|1|true
+   ```
+
+The row was read from files under `$root/node-1`, `node-2` and `node-3`.
+No process survived the restart.
+
+## Change the cluster shape
+
+Choose these when you create the root. `--replicas` and `--physical-nodes`
+cannot change afterwards.
+
+| Goal | Option |
+| --- | --- |
+| Give every node a SQL port | Replace `--pg-listen` with `--pg-listens 127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632`. Pass exactly one address per node; otherwise the start fails with `--pg-listens needs exactly 3 endpoints`. |
+| [Scrape metrics](observability.md#prometheus-metrics-healthz-readyz) | Add `--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092`. Each address serves `/healthz`, `/readyz` and `/metrics`. The root does not remember this option, so pass it on every start. |
+| Spread the groups over six processes | Set `--physical-nodes 6`, and give six addresses to either list option. |
+| Create a table before the first connection | Pass [`--table-schema <file.sql>`](../reference/cli.md#cluster-dev). |
+
+With the metrics option, a healthy node answers like this:
+
+```console
+$ curl -s http://127.0.0.1:9090/healthz
+{"status":"ok"}
+$ curl -s http://127.0.0.1:9090/readyz
+{"status":"ready"}
+```
+
+### Read-authority policy
+
+On Linux, a new RF3 root enables quorum read authority: a leader may serve
+a strong read without a Raft round while it holds a grant of at most
+5 seconds, measured on `CLOCK_BOOTTIME`. On macOS there is no qualified
+clock, so every strong read confirms leadership with `ReadIndex`. The root
+records the choice. See
+[reads, leases and time](../design/reads-and-time.md#read-authority).
+
+Pass `--read-authority=false` on the first start to use `ReadIndex` on
+Linux too. `--read-authority=true` on macOS fails with `explicit read
+authority requires a qualified elapsed clock`. On a restart, omit the flag.
+A value that disagrees with the root is refused with `read authority flag
+differs from retained cluster policy`.
+
+## What the root holds
+
+The supervisor creates the root with mode `0700`. Never attach it to a bug
+report: it holds private keys.
+
+| Path | Contents |
+| --- | --- |
+| `cluster.vibejson` | The cluster's shape, ports and file locations. A restart reads it. |
+| `node-1/`, `node-2/`, `node-3/` | Each node's Raft log, replicated groups and gateway state. |
+| `roots.pem`, `node-<n>-cert.pem`, `node-<n>-key.pem` | A private certificate authority and seven identities: three nodes, their three gateways and one client. |
+| `authorization-policy.vibejson` | Which identity may do what. |
+| `durable-ack-key`, `wal-key-source` | The key the gateways derive acknowledgement keys from, and key material for the nodes' logs. |
+| `catalog.vibejson`, `tables.vibejson`, `table-*.vibejson` | The table catalog, and one set of files per table created through SQL. |
+| `backups/` | Node 1's backup repository. |
+| `.supervisor.lock` | Held while a supervisor runs on this root. |
+
+The certificates are valid for 30 days from the first start, and a restart
+reuses them. Treat a development root as disposable.
+
+The generated client identity may only read and write data. For topology,
+membership or backup commands, create an operator identity with
 [`vibedb cluster init-operator`](scaling.md).
 
 ## Source map
 
-- [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go), [cluster_dev_physical.go](../../cmd/vibedb/cluster_dev_physical.go), [cluster_dev_ddl.go](../../cmd/vibedb/cluster_dev_ddl.go)
-- [cmd/vibedb-shard/serve_node.go](../../cmd/vibedb-shard/serve_node.go)
+- [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go) parses the options, prints the ready line and supervises the nodes.
+- [cmd/vibedb/cluster_dev_physical.go](../../cmd/vibedb/cluster_dev_physical.go) lays out the root and validates the listener addresses.
+- [cmd/vibedb/cluster_dev_ddl.go](../../cmd/vibedb/cluster_dev_ddl.go) provisions a table created through SQL.
+- [cmd/vibedb/cluster_dev_read_authority.go](../../cmd/vibedb/cluster_dev_read_authority.go) chooses and records the read-authority policy.
+- [cmd/vibedb-shard/serve_node.go](../../cmd/vibedb-shard/serve_node.go) is the node process.
+- [internal/gatewayruntime/pgwire_ddl_process_test.go](../../internal/gatewayruntime/pgwire_ddl_process_test.go) starts this cluster from built binaries and runs DDL and writes through the SQL port.
