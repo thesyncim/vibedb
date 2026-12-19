@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"hash/maphash"
 	"math/bits"
 	"os"
@@ -474,6 +475,11 @@ func spillFlags(remove, existed bool) uint32 {
 // existed and rev; an existing key keeps its existed flag and revision and
 // takes the new image. It returns the previous entry when there was one.
 func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint64) (txMutation, bool, error) {
+	// Keys are bounded by the store far below 4 GiB; the u32 width is a
+	// per-entry field, never a total.
+	if uint64(len(key)) > math.MaxUint32 {
+		return txMutation{}, false, fmt.Errorf("transaction spill: key of %d bytes", len(key))
+	}
 	h := w.hash(key)
 	i, pos, ok := w.find(key, h)
 	if ok {
