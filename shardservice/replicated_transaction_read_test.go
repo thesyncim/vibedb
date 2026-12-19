@@ -46,8 +46,7 @@ func replicatedRecoveryRequests(
 			TransactionRead: ReplicatedTransactionReadRequest{
 				Kind: ReplicatedTransactionLookupCoordinator, ID: id,
 				MinimumApplied: 7, MaxRows: 1,
-				MaxBytes: replicatedstate.TransactionRecoverySummaryBytes +
-					distributedtxn.MaxCoordinatorRecordBytes,
+				MaxBytes: replicatedstate.MaxTransactionRecoveryReadBytes,
 			}},
 		{Operation: ReplicatedTransactionRead, Authority: authority,
 			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: fence,
@@ -61,7 +60,8 @@ func replicatedRecoveryRequests(
 			TransactionRead: ReplicatedTransactionReadRequest{
 				Kind: ReplicatedTransactionReadManifestPage, ID: id, SegmentIndex: 9,
 				MinimumApplied: 9, MaxRows: 1,
-				MaxBytes: replicatedstate.MaxTransactionRecoveryReadBytes,
+				MaxBytes: replicatedstate.TransactionRecoverySummaryBytes +
+					distributedtxn.ManifestSegmentBytes,
 			}},
 		{Operation: ReplicatedTransactionRead, Authority: authority,
 			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: fence,
@@ -407,7 +407,7 @@ func TestReplicatedTransactionRecoveryResponseBoundIncludesEnvelope(t *testing.T
 		t.Fatal(err)
 	}
 	want := replicatedReadResponseFixedBodyBytes +
-		ReplicatedTransactionReadValueHeaderBytes + replicatedstate.MaxTransactionRecoveryReadBytes
+		ReplicatedTransactionReadValueHeaderBytes + int(request.TransactionRead.MaxBytes)
 	if maximum != want {
 		t.Fatalf("maximum=%d want=%d", maximum, want)
 	}
@@ -546,5 +546,52 @@ func TestReplicatedServerHoldsTransactionRecoveryLeaseThroughFrameWrite(t *testi
 	}
 	if !lease.released.Load() {
 		t.Fatal("transaction recovery reservation not released after socket write")
+	}
+}
+
+func TestReplicatedTransactionRecoveryInteractiveCoordinatorRoundTrip(t *testing.T) {
+	id := testTransactionID(213)
+	vtci, err := distributedtxn.AppendInteractiveCoordinator(nil, distributedtxn.InteractiveCoordinatorRecord{
+		ID: id, LeaseNanos: 9, ExpiryWall: 1234, Participants: []uint64{2, 5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := replicatedRecoveryTestRecord(id, distributedtxn.ReplicatedRoleCoordinator,
+		uint8(distributedtxn.CoordinatorStaging), distributedtxn.ReplicatedPayloadInteractiveCoordinator)
+	record.PayloadCount = 2
+	record.Payload = vtci
+	value := ReplicatedTransactionReadValue{
+		Kind: ReplicatedTransactionLookupCoordinator, Complete: true,
+		Records: []replicatedstate.TransactionRecoveryRecord{record},
+	}
+	encoded, err := AppendReplicatedTransactionReadValue(nil, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var arena [1]replicatedstate.TransactionRecoveryRecord
+	opened, err := OpenReplicatedTransactionReadValueInto(encoded, arena[:0])
+	if err != nil || len(opened.Records) != 1 || !bytes.Equal(opened.Records[0].Payload, vtci) {
+		t.Fatalf("opened=%+v err=%v", opened, err)
+	}
+	view, err := distributedtxn.OpenInteractiveCoordinator(opened.Records[0].Payload)
+	if err != nil || view.ExpiryWall() != 1234 {
+		t.Fatalf("expiry=%d err=%v", view.ExpiryWall(), err)
+	}
+	// The participant count must match the summary.
+	record.PayloadCount = 3
+	value.Records[0] = record
+	if _, err := AppendReplicatedTransactionReadValue(nil, value); !errors.Is(err, ErrReplicatedWire) {
+		t.Fatalf("mismatched participant count error=%v", err)
+	}
+	// A scan summary carries no payload.
+	record.PayloadCount = 2
+	record.Payload = nil
+	scan, err := AppendReplicatedTransactionReadValue(nil, ReplicatedTransactionReadValue{
+		Kind: ReplicatedTransactionScanCoordinators, Complete: true,
+		Records: []replicatedstate.TransactionRecoveryRecord{record},
+	})
+	if err != nil || !validReplicatedTransactionReadValue(scan) {
+		t.Fatalf("interactive scan summary err=%v", err)
 	}
 }

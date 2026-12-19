@@ -981,9 +981,16 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		)
 	}
 	if command.Kind() == replication.CommandTransaction {
+		// The leader's estimate is a lower bound on the entry's stamp, so a
+		// push-abort found expired here is expired at apply too. An idle
+		// group's commit clock alone would lag the wall clock.
+		admissionClock := m.state.CommitClock.Next()
+		if admissionClock.Less(leaderClock) {
+			admissionClock = leaderClock
+		}
 		transactionPlan, planErr := m.planTransactionCommand(
 			command, m.state.Applied+1, m.state,
-			systemBase, relationSnapshots, m.state.CommitClock.Next(), &m.commandPlanScratch,
+			systemBase, relationSnapshots, admissionClock, &m.commandPlanScratch,
 		)
 		if planErr != nil {
 			if errors.Is(planErr, ErrAdmissionBound) {
@@ -1004,6 +1011,11 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		}
 		if transactionPlan.command.resultCode == ResultStaleFence {
 			return ErrStaleCommand
+		}
+		// A push-abort of a live interactive coordinator would record nothing:
+		// refuse it before proposal, as a drain refuses a direct apply.
+		if transactionPlan.command.resultCode == ResultTransactionLive {
+			return ErrTransactionLive
 		}
 		// A wrong-shard prepare is a vote, recorded at apply like a rejected
 		// one: the group keeps only the vote witness, and the transaction

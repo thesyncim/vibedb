@@ -802,7 +802,7 @@ func transactionReadResponseCharge(
 	switch request.Kind {
 	case replicatedstate.TransactionRecoveryLookupCoordinator,
 		replicatedstate.TransactionRecoveryReadManifestPage:
-		scratch = replicatedstate.MaxTransactionRecoveryPayloadArenaBytes
+		scratch = replicatedstate.TransactionRecoveryPayloadArenaBytes(request)
 	case replicatedstate.TransactionRecoveryLookupTarget:
 	case replicatedstate.TransactionRecoveryScanCoordinator:
 		records = int(request.MaxRows)

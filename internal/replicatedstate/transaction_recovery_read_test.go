@@ -30,6 +30,7 @@ func TestTransactionRecoveryReadRequestGrammarAndBounds(t *testing.T) {
 		{Kind: TransactionRecoveryLookupCoordinator, MinimumApplied: 1, MaxRows: 1, MaxBytes: TransactionRecoverySummaryBytes},
 		{Kind: TransactionRecoveryLookupTarget, ID: id, MinimumApplied: 1, MaxRows: 1, MaxBytes: TransactionRecoverySummaryBytes + 1},
 		{Kind: TransactionRecoveryReadManifestPage, ID: id, MinimumApplied: 1, MaxRows: 1, MaxBytes: MaxTransactionRecoveryReadBytes + 1},
+		{Kind: TransactionRecoveryLookupCoordinator, ID: id, MinimumApplied: 1, MaxRows: 1, MaxBytes: MaxTransactionRecoveryReadBytes + 1},
 		{Kind: TransactionRecoveryScanCoordinator, MinimumApplied: 1, MaxRows: MaxTransactionRecoveryScanRows + 1, MaxBytes: MaxTransactionRecoveryScanBytes},
 		{Kind: TransactionRecoveryScanCoordinator, MinimumApplied: 1, MaxRows: 1, MaxBytes: MaxTransactionRecoveryScanBytes + 1},
 	}
@@ -46,7 +47,7 @@ func TestTransactionRecoveryReadRequestGrammarAndBounds(t *testing.T) {
 		t.Fatalf("request validation allocations=%v", allocations)
 	}
 	if TransactionRecoverySummaryBytes != 162 || MaxTransactionRecoveryScanBytes != 41472 ||
-		MaxTransactionRecoveryReadBytes != 65698 {
+		MaxTransactionRecoveryReadBytes != 985366 {
 		t.Fatalf("recovery byte bounds summary=%d scan=%d read=%d",
 			TransactionRecoverySummaryBytes, MaxTransactionRecoveryScanBytes,
 			MaxTransactionRecoveryReadBytes)

@@ -30,16 +30,45 @@ const (
 	TransactionRecoverySummaryBytes = 162
 	MaxTransactionRecoveryScanBytes = MaxTransactionRecoveryScanRows * TransactionRecoverySummaryBytes
 	// MaxTransactionRecoveryReadBytes is the exact largest legal material
-	// response: one fixed record followed by one maximum VTM1 page.
-	MaxTransactionRecoveryReadBytes = TransactionRecoverySummaryBytes + distributedtxn.ManifestSegmentBytes
+	// response: one fixed record followed by one maximum payload, a VTM1 page
+	// or an interactive coordinator's VTCI, whichever bound is larger.
+	MaxTransactionRecoveryReadBytes = TransactionRecoverySummaryBytes +
+		max(distributedtxn.ManifestSegmentBytes, maxTransactionCoordinatorPayloadBytes)
 
-	// MaxTransactionRecoveryPayloadArenaBytes is the caller-owned no-growth
-	// scratch proof for the largest coordinator plus manifest-page validation.
-	// Returned Payload bytes are always a smaller, capacity-clamped canonical
-	// VTC1, VTCM, or VTM1 view at the front of this arena.
-	MaxTransactionRecoveryPayloadArenaBytes = MaxTransactionCoordinatorPayloadRecordBytes +
+	// transactionRecoveryLegacyArenaBytes validates the largest inline VTC1
+	// or manifest coordinator together with one manifest page.
+	transactionRecoveryLegacyArenaBytes = transactionPayloadHeaderBytes +
+		distributedtxn.MaxCoordinatorRecordBytes + recordChecksumLen +
 		MaxTransactionManifestPageRecordBytes
+	// MaxTransactionRecoveryPayloadArenaBytes is the caller-owned no-growth
+	// scratch proof for the largest coordinator plus manifest-page validation,
+	// or the largest stored interactive coordinator. Returned Payload bytes are
+	// always a smaller, capacity-clamped canonical VTC1, VTCM, VTCI, or VTM1
+	// view at the front of this arena. TransactionRecoveryPayloadArenaBytes
+	// sizes the arena one request needs.
+	MaxTransactionRecoveryPayloadArenaBytes = max(transactionRecoveryLegacyArenaBytes,
+		MaxTransactionCoordinatorPayloadRecordBytes)
 )
+
+// TransactionRecoveryPayloadArenaBytes is the payload arena capacity one
+// valid request needs: zero for summary-only reads, and for a coordinator
+// lookup enough to validate any legacy coordinator or a stored interactive
+// coordinator whose VTCI fits the request's byte budget.
+func TransactionRecoveryPayloadArenaBytes(request TransactionRecoveryReadRequest) int {
+	switch request.Kind {
+	case TransactionRecoveryReadManifestPage:
+		return transactionRecoveryLegacyArenaBytes
+	case TransactionRecoveryLookupCoordinator:
+		if request.MaxBytes < TransactionRecoverySummaryBytes {
+			return transactionRecoveryLegacyArenaBytes
+		}
+		interactive := transactionPayloadHeaderBytes + recordChecksumLen +
+			min(int(request.MaxBytes-TransactionRecoverySummaryBytes), maxTransactionCoordinatorPayloadBytes)
+		return max(transactionRecoveryLegacyArenaBytes, interactive)
+	default:
+		return 0
+	}
+}
 
 var (
 	ErrTransactionRecoveryRead = errors.New("replicatedstate: invalid transaction recovery read")
@@ -120,7 +149,7 @@ func ValidateTransactionRecoveryReadRequest(request TransactionRecoveryReadReque
 	case TransactionRecoveryLookupCoordinator:
 		if request.ID.IsZero() || request.ManifestPage != 0 || request.MaxRows != 1 ||
 			request.MaxBytes < TransactionRecoverySummaryBytes ||
-			request.MaxBytes > TransactionRecoverySummaryBytes+distributedtxn.MaxCoordinatorRecordBytes {
+			request.MaxBytes > TransactionRecoverySummaryBytes+maxTransactionCoordinatorPayloadBytes {
 			return ErrTransactionRecoveryRead
 		}
 	case TransactionRecoveryLookupTarget:
@@ -131,7 +160,7 @@ func ValidateTransactionRecoveryReadRequest(request TransactionRecoveryReadReque
 	case TransactionRecoveryReadManifestPage:
 		if request.ID.IsZero() || request.MaxRows != 1 ||
 			request.MaxBytes < TransactionRecoverySummaryBytes ||
-			request.MaxBytes > TransactionRecoverySummaryBytes+distributedtxn.ManifestSegmentBytes {
+			request.MaxBytes > MaxTransactionRecoveryReadBytes {
 			return ErrTransactionRecoveryRead
 		}
 	case TransactionRecoveryScanCoordinator:
@@ -160,9 +189,7 @@ func (m *Machine) TransactionRecoveryReadInto(
 		cap(records) < int(request.MaxRows) {
 		return TransactionRecoveryReadResult{}, ErrTransactionRecoveryRead
 	}
-	material := request.Kind == TransactionRecoveryLookupCoordinator ||
-		request.Kind == TransactionRecoveryReadManifestPage
-	if material && cap(payload) < MaxTransactionRecoveryPayloadArenaBytes {
+	if cap(payload) < TransactionRecoveryPayloadArenaBytes(request) {
 		return TransactionRecoveryReadResult{}, ErrReadBufferBound
 	}
 	if m == nil {
@@ -259,7 +286,9 @@ func lookupTransactionRecoveryCoordinator(
 		}
 		return append(records, record), nil
 	}
-	raw, err := transactionRecoveryCoordinatorPayload(snapshot, control, payload)
+	raw, err := transactionRecoveryCoordinatorPayload(
+		snapshot, control, payload, int(request.MaxBytes-TransactionRecoverySummaryBytes),
+	)
 	if err != nil {
 		return records, err
 	}
@@ -438,7 +467,27 @@ func transactionRecoveryCoordinatorPayload(
 	snapshot *durable.Snapshot,
 	control TransactionControlView,
 	arena []byte,
+	maxPayload int,
 ) ([]byte, error) {
+	if control.PayloadKind == distributedtxn.ReplicatedPayloadInteractiveCoordinator {
+		// The arena covers maxPayload; a larger stored record is refused
+		// before it is copied, never grown into.
+		if control.PayloadBytes > uint64(maxPayload) {
+			return nil, ErrReadBufferBound
+		}
+		key, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
+		stored, found, err := snapshot.AppendRaw(arena[:0], key[:])
+		if err != nil || !found {
+			return nil, errors.Join(err, ErrTransactionStateCorrupt)
+		}
+		view, err := OpenTransactionCoordinatorPayload(stored)
+		if err != nil || view.ID != control.ID || view.Kind != control.PayloadKind ||
+			!transactionInteractiveCoordinatorPayloadValid(control.TransactionControl, view.Payload) {
+			return nil, errors.Join(err, ErrTransactionStateCorrupt)
+		}
+		n := copy(arena[:len(view.Payload)], view.Payload)
+		return arena[:n:n], nil
+	}
 	if control.PayloadKind == distributedtxn.ReplicatedPayloadManifestCoordinator {
 		coordinator, descriptor, err := transactionRecoveryManifestCoordinator(snapshot, control, arena)
 		if err != nil {

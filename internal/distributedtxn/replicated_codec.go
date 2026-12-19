@@ -107,6 +107,18 @@ const (
 	// target. The last staged page is a ReplicatedAbortReleaseTarget carrying
 	// its page index.
 	ReplicatedAbortReleaseTargetPage
+	// ReplicatedBeginInteractiveCoordinator creates an interactive
+	// transaction's coordinator in its anchor group. Its payload is the VTCI
+	// record with ExpiryWall zero; the state machine stamps the expiry from
+	// its entry clock. It stages no target.
+	ReplicatedBeginInteractiveCoordinator
+	// ReplicatedHeartbeatInteractiveCoordinator renews a staging interactive
+	// coordinator's lease from the entry clock and advances its revision.
+	ReplicatedHeartbeatInteractiveCoordinator
+	// ReplicatedPushAbortCoordinator aborts a staging interactive coordinator
+	// whose lease expired before the entry clock. While the lease is live it
+	// changes nothing.
+	ReplicatedPushAbortCoordinator
 )
 
 // TargetPageIndexBytes is the fixed little-endian uint64 page index a paged
@@ -179,6 +191,8 @@ const (
 	ReplicatedPayloadTargetStage
 	ReplicatedPayloadManifestSegments
 	ReplicatedPayloadRetirement
+	// ReplicatedPayloadInteractiveCoordinator is one canonical VTCI record.
+	ReplicatedPayloadInteractiveCoordinator
 )
 
 // ReplicatedRetirementSummary is the authoritative aggregate retained by a
@@ -952,6 +966,17 @@ func validateReplicatedPayload(
 		if _, err := OpenReplicatedRetirementSummary(payload); err != nil {
 			return err
 		}
+	case ReplicatedPayloadInteractiveCoordinator:
+		if operation != ReplicatedBeginInteractiveCoordinator {
+			return ErrCorrupt
+		}
+		record, err := OpenInteractiveCoordinator(payload)
+		if err != nil {
+			return err
+		}
+		if record.ID() != id || record.ExpiryWall() != 0 {
+			return ErrCorrupt
+		}
 	default:
 		return ErrCorrupt
 	}
@@ -991,6 +1016,8 @@ func replicatedCommandShapeWithinBound(command ReplicatedCommand) bool {
 			MaxManifestSegmentSequenceBytes && scopeBytes <= MaxIntentScopes*8
 	case ReplicatedAppendManifestSegments:
 		return scopeBytes == 0 && len(command.Payload) <= MaxManifestSegmentSequenceBytes
+	case ReplicatedBeginInteractiveCoordinator:
+		return scopeBytes == 0 && len(command.Payload) <= MaxInteractiveCoordinatorRecordBytes
 	case ReplicatedBeginPrepareCoordinator, ReplicatedStagePrepareTarget,
 		ReplicatedStagePrepareTargetPage, ReplicatedApplySingleTarget:
 		return scopeBytes <= MaxIntentScopes*8
@@ -1046,6 +1073,10 @@ func replicatedOperationShape(operation ReplicatedOperation) (
 		return ReplicatedRoleCoordinator, ReplicatedPayloadManifestCoordinator, true, true
 	case ReplicatedAppendManifestSegments:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadManifestSegments, false, true
+	case ReplicatedBeginInteractiveCoordinator:
+		return ReplicatedRoleCoordinator, ReplicatedPayloadInteractiveCoordinator, true, true
+	case ReplicatedHeartbeatInteractiveCoordinator, ReplicatedPushAbortCoordinator:
+		return ReplicatedRoleCoordinator, ReplicatedPayloadNone, false, true
 	case ReplicatedStagePrepareTarget:
 		return ReplicatedRoleTarget, ReplicatedPayloadTargetStage, true, true
 	case ReplicatedApplySingleTarget:

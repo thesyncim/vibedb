@@ -358,7 +358,8 @@ func validReplicatedTransactionRecoveryRecord(
 		if record.PayloadCount == 0 || record.CancellationWitness || record.TargetOrdinal != 0 ||
 			!state.CanTransitionTo(state) || !validReplicatedCoordinatorAffectedRows(state, record) ||
 			(record.PayloadKind != distributedtxn.ReplicatedPayloadCoordinator &&
-				record.PayloadKind != distributedtxn.ReplicatedPayloadManifestCoordinator) ||
+				record.PayloadKind != distributedtxn.ReplicatedPayloadManifestCoordinator &&
+				record.PayloadKind != distributedtxn.ReplicatedPayloadInteractiveCoordinator) ||
 			!validReplicatedCoordinatorDecision(state, record.CoordinatorDecision) {
 			return false
 		}
@@ -472,6 +473,12 @@ func validReplicatedCoordinatorRecoveryPayload(
 		opened, err := distributedtxn.OpenManifestCoordinator(payload)
 		return err == nil && opened.ID == record.ID &&
 			opened.Manifest.TargetCount == record.PayloadCount
+	case distributedtxn.ReplicatedPayloadInteractiveCoordinator:
+		// The VTCI carries the live lease expiry; PayloadCount is its
+		// participant count.
+		opened, err := distributedtxn.OpenInteractiveCoordinator(payload)
+		return err == nil && opened.ID() == record.ID &&
+			uint64(opened.ParticipantCount()) == record.PayloadCount
 	default:
 		return false
 	}
