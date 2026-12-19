@@ -5,7 +5,7 @@
 Start three VibeDB processes on your own machine, write a row through
 `psql`, stop every process and check that the row is still there after a
 restart. Each process holds one of the three voting copies (RF3) of every
-replication group, so a write is acknowledged only after two of the three
+Raft group, so a write is acknowledged only after two of the three
 have it on disk.
 
 Use this page to try the cluster endpoint or to test an application against
@@ -124,7 +124,7 @@ development DDL prepared table="employees"; reloading 3 nodes
 ```
 
 `INSERT 0 1` is the acknowledgement this exercise is about. The gateway
-sends it only after a majority of the row's replication group has the
+sends it only after a majority of the row's Raft group has the
 write in its log on disk.
 
 | Symptom | Cause |
@@ -132,7 +132,7 @@ write in its log on disk.
 | `Connection refused` | The supervisor has not printed its ready line, or you connected to another port. |
 | `server closed the connection unexpectedly` | You connected to the address on the ready line. That is the native endpoint. Use the `--pg-listen` address. |
 
-A `CREATE TABLE` that fails, for example while its replication group is
+A `CREATE TABLE` that fails, for example while its Raft group is
 being provisioned, leaves nothing behind. Its name stays free, later
 `CREATE TABLE` statements work, and the cluster restarts normally.
 

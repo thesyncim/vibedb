@@ -241,7 +241,7 @@ transaction commits a large import in separate chunks instead. Earlier
 chunks can remain committed if a later chunk fails. Check the imported
 keys before resuming.
 
-A transaction has no per-table or per-shard row limit: a shard group's
+A transaction has no per-table or per-shard row limit: a Raft group's
 writes that do not fit one replicated command commit as paged targets.
 The gateway holds the write set in memory, up to 65,536 read and
 written keys and 64 MiB of written data per transaction by default; the

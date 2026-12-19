@@ -76,7 +76,7 @@ workflow uses the PR base commit. Pushes to `main` skip this gate.
    exclusion rules before running. `publishcheck` validates the inventory,
    revision and receipt digests in a trusted directory. A reviewer still
    needs to assess hardware and workload parity.
-4. **Limit the conclusion.** A single in-process replica group measures
+4. **Limit the conclusion.** A single in-process Raft group measures
    local costs. Scale-out needs multiple hosts. `BenchmarkScan` reads
    one byte per document, so use a full-payload scan to estimate byte
    throughput.

@@ -62,7 +62,7 @@ for sampling and the Go soft limit.
 | Query result / intermediate / join / heap | 64 MiB each | Statement |
 | Migration workspace & rates | 16 MiB workspace; 64 MiB/s CPU/disk, 32 MiB/s net, 2 active phases | Physical node |
 | Schema artifact retention | 1 GiB | Shard process until drain |
-| Request ledger | `request_ledger_capacity_bytes` minus `request_ledger_cleanup_reserve_bytes` (local dev cluster: 64 MiB − 8 MiB) | Ledger group |
+| Request ledger | `request_ledger_capacity_bytes` minus `request_ledger_cleanup_reserve_bytes` (development cluster: 64 MiB − 8 MiB) | Ledger group |
 
 ## Request-ledger budget
 
