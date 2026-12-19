@@ -51,7 +51,7 @@ has stalled.
 | `OpenMemory()` | Inspect the same session between operations. Opening a second private database creates a separate history. Use the operation context to cancel work in flight. |
 | Local file | For concurrent observation, use two sessions from one [driver.Database](../../sql/driver/runtime.go) via `NewSession`. The catalog's job history survives close and reopen. |
 | Cluster | Use a gateway in the same cluster. Visibility follows the authenticated owner. Backup operations require backup privileges. |
-| Native TCP | Use `Jobs` and `CancelJob` on a connection to the relevant database. A second connection needs its own server session. |
+| Native TCP | Use `Jobs` and `CancelJob` on a connection to that database. A second connection needs its own server session. |
 
 History is bounded. Record the ID and outcome externally if you need an
 audit trail. The [PostgreSQL guide](pgwire.md#cluster-schema-changes)

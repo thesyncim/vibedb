@@ -216,8 +216,10 @@ Inspect session options with `SHOW`, change them with `SET`, and use
 | `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `client_min_messages` | Compatibility values and labels. Do not rely on these to change query results. |
 | `synchronous_commit`, `work_mem` | Reporting these values does not change durable commit or query memory limits. |
 
-Some dump preamble settings are accepted for compatibility. See the
-[parameter table](../../pgwire/command.go) for validation rules. `SET`
+The `pg_dump` preamble settings `check_function_bodies`, `xmloption`,
+`row_security`, `default_tablespace`, `default_table_access_method` and
+`transaction_timeout` are accepted and change nothing. The
+[parameter table](../../pgwire/command.go) holds each setting's validation rule. `SET`
 or `RESET` of an unrecognized setting returns `0A000`, because the
 server refuses a parameter it would only ignore. `SHOW` of one returns
 `42704`.

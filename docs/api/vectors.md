@@ -9,7 +9,7 @@ vectors. Use the same model and dimension for every stored vector and
 each query.
 
 This example uses three coordinates you can check by hand. It runs in a
-fresh local file catalog with the native Go API.
+fresh file catalog with the native Go API.
 
 For a complete program, run `go run ./examples/vectors` from the
 repository root. [It](../../examples/vectors/main.go) builds an index in

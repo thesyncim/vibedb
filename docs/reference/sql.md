@@ -755,7 +755,7 @@ such as `COMMENT ON TABLE` and `COMMENT ON COLUMN` but discards the text.
 
 The [per-batch write limit](../../store/durable/store_file_options.go)
 and [staged commits](../../sql/driver/staged_commit.go) above describe
-the default local file catalog. RF3 has separate [replication limits](limits.md).
+the default file catalog. RF3 has separate [replication limits](limits.md).
 
 ## Source map
 

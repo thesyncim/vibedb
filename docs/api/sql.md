@@ -151,7 +151,7 @@ before retrying.
 
 ## Embedded sessions
 
-A local file session holds the writer lease. For several callers in the
+A file session holds the writer lease. For several callers in the
 same process, use a [Go SQL pool](go-sql.md).
 
 Outside a transaction, a session can reuse its last direct `SELECT`.
