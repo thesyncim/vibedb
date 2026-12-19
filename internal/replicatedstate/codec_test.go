@@ -171,10 +171,7 @@ func TestStateTransactionAccountingRoundTripBoundsAndCompactGeometry(t *testing.
 		"active exceeds controls":       func(s *State) { s.ActiveTransactionCount = 2 },
 		"controls exceed two per apply": func(s *State) { s.TransactionControlCount = 2*(s.Applied-1) + 1 },
 		"missing resident bytes":        func(s *State) { s.TransactionResidentBytes = 0 },
-		"resident overflow": func(s *State) {
-			s.TransactionResidentBytes = MaxTransactionResidentBytes + 1
-		},
-		"rows exceed bytes": func(s *State) { s.TransactionPayloadRows = s.TransactionResidentBytes + 1 },
+		"rows exceed bytes":             func(s *State) { s.TransactionPayloadRows = s.TransactionResidentBytes + 1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := state
@@ -183,6 +180,13 @@ func TestStateTransactionAccountingRoundTripBoundsAndCompactGeometry(t *testing.
 				t.Fatalf("error=%v", appendErr)
 			}
 		})
+	}
+	// Paged targets have no resident ceiling: one control may retain any
+	// number of staged pages, up to the uint64 counter.
+	unbounded := state
+	unbounded.TransactionResidentBytes = math.MaxUint64
+	if _, err := AppendState(nil, unbounded); err != nil {
+		t.Fatalf("unbounded resident bytes: %v", err)
 	}
 	emptyExtended := bytes.Clone(encoded)
 	clear(emptyExtended[416:456])

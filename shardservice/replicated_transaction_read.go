@@ -221,6 +221,9 @@ func appendReplicatedTransactionRecoveryRecord(
 	if record.CancellationWitness {
 		dst[115] |= 1 << 1
 	}
+	if record.Paged {
+		dst[115] |= 1 << 2
+	}
 	dst[116] = byte(record.CoordinatorDecision)
 	binary.BigEndian.PutUint32(dst[117:121], record.ManifestPage)
 	dst[121] = record.RecoveryPulse
@@ -228,6 +231,8 @@ func appendReplicatedTransactionRecoveryRecord(
 	binary.BigEndian.PutUint32(dst[130:134], uint32(record.PrepareTimestamp.Logical))
 	binary.BigEndian.PutUint64(dst[134:142], uint64(record.CommitTimestamp.WallTime))
 	binary.BigEndian.PutUint32(dst[142:146], uint32(record.CommitTimestamp.Logical))
+	binary.BigEndian.PutUint64(dst[146:154], record.PagesStaged)
+	binary.BigEndian.PutUint64(dst[154:162], record.PagesReleased)
 }
 
 func openReplicatedTransactionRecoveryRecord(
@@ -246,6 +251,9 @@ func openReplicatedTransactionRecoveryRecord(
 	copy(record.MutationDigest[:], src[75:107])
 	record.AffectedRowsValid = src[115]&1 != 0
 	record.CancellationWitness = src[115]&(1<<1) != 0
+	record.Paged = src[115]&(1<<2) != 0
+	record.PagesStaged = binary.BigEndian.Uint64(src[146:154])
+	record.PagesReleased = binary.BigEndian.Uint64(src[154:162])
 	if record.CancellationWitness {
 		record.TargetOrdinal = uint32(binary.BigEndian.Uint64(src[107:115]))
 	} else {
@@ -266,10 +274,16 @@ func openReplicatedTransactionRecoveryRecord(
 }
 
 func validReplicatedTransactionRecoverySummary(src []byte) bool {
-	if len(src) != replicatedstate.TransactionRecoverySummaryBytes || src[115]&^byte(3) != 0 {
+	if len(src) != replicatedstate.TransactionRecoverySummaryBytes || src[115]&^byte(7) != 0 {
 		return false
 	}
 	cancellation := src[115]&(1<<1) != 0
+	paged := src[115]&(1<<2) != 0
+	staged := binary.BigEndian.Uint64(src[146:154])
+	released := binary.BigEndian.Uint64(src[154:162])
+	if paged && cancellation || !paged && (staged != 0 || released != 0) || released > staged {
+		return false
+	}
 	return !cancellation || src[115]&1 == 0 &&
 		binary.BigEndian.Uint64(src[107:115]) <= math.MaxUint32
 }
@@ -334,6 +348,11 @@ func validReplicatedTransactionRecoveryRecord(
 	if record.Role != wantRole {
 		return false
 	}
+	if record.Paged && (wantRole != distributedtxn.ReplicatedRoleTarget || record.CancellationWitness) ||
+		!record.Paged && (record.PagesStaged != 0 || record.PagesReleased != 0) ||
+		record.PagesReleased > record.PagesStaged {
+		return false
+	}
 	if wantRole == distributedtxn.ReplicatedRoleCoordinator {
 		state := distributedtxn.CoordinatorState(record.State)
 		if record.PayloadCount == 0 || record.CancellationWitness || record.TargetOrdinal != 0 ||
@@ -356,7 +375,10 @@ func validReplicatedTransactionRecoveryRecord(
 		} else if record.PayloadCount == 0 || record.TargetOrdinal != 0 {
 			return false
 		}
-		if !state.CanTransitionTo(state) ||
+		// Releasing is a paged target's own state between release pages.
+		known := state.CanTransitionTo(state) ||
+			record.Paged && state == distributedtxn.TargetReleasing
+		if !known ||
 			record.PayloadKind != distributedtxn.ReplicatedPayloadTargetStage ||
 			record.CoordinatorDecision != distributedtxn.CoordinatorInvalid ||
 			!validReplicatedTargetAffectedRows(state, record) {

@@ -163,6 +163,10 @@ const (
 	TargetApplied
 	TargetAborted
 	TargetReleased
+	// TargetReleasing is a paged target whose release or abort has published
+	// some, but not all, of its pages. Only a replicated target control holds
+	// it; a coordinator manifest never records it.
+	TargetReleasing
 )
 
 func (s TargetState) valid() bool {

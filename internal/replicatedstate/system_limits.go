@@ -117,7 +117,11 @@ func RequiredTransactionSystemTableLimits(
 	// header and checksum still fit within the original command byte ceiling.
 	limits.MaxDocumentBytes = max(limits.MaxDocumentBytes, replication.MaxCommandBytes)
 	framing := len(stateKey) + MaxStateEnvelopeBytes +
-		2*(transactionControlStorageKeyBytes+MaxTransactionControlRecordBytes) +
+		// The unpaged framing is the frozen one and sizes the recovery journal
+		// exactly. A paged page's extra framing (PagedTargetPageFramingBytes)
+		// fits the coordinator-payload and manifest framing a target page
+		// does not carry; a paged begin reserves it from its page 0.
+		2*(transactionControlStorageKeyBytes+maxUnpagedTransactionControlRecordBytes) +
 		transactionPayloadStorageKeyBytes + transactionPayloadHeaderBytes + recordChecksumLen +
 		replication.MaxRelationsPerBundle*(transactionRelationPayloadKeyBytes+transactionRelationPayloadHeaderBytes+recordChecksumLen) +
 		distributedtxn.MaxManifestSegmentsPerCommand*(transactionManifestKeyBytes+transactionManifestHeaderBytes+recordChecksumLen)

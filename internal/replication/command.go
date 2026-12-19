@@ -973,7 +973,7 @@ func validateCommandHeader(command Command) error {
 				return err
 			}
 			digest, err := TransactionMutationDigest(command.Batches)
-			if err != nil || digest != control.mutationDigest {
+			if err != nil || !control.paged && digest != control.mutationDigest {
 				return semantic("transaction mutation digest")
 			}
 		}
@@ -1086,6 +1086,7 @@ func transactionOperationCarriesRelationBatches(
 	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 		distributedtxn.ReplicatedStagePrepareTarget,
+		distributedtxn.ReplicatedStagePrepareTargetPage,
 		distributedtxn.ReplicatedApplySingleTarget:
 		return true
 	default:
@@ -1296,6 +1297,15 @@ func (digester *TransactionMutationDigester) Digest(
 	return finishTransactionMutationDigest(digester.framing, digester.canonicalDigest), nil
 }
 
+// RelationMutationDigest recomputes the canonical mutation digest of the
+// command's relation batches. A paged target's state machine uses it to
+// extend the page chain, since a paged header carries only the chain root.
+func (v CommandView) RelationMutationDigest() distributedtxn.Digest {
+	return transactionMutationDigestFromBytes(
+		v.relationBytes, v.mutationCount, v.relationCount, v.inlineRelationID,
+	)
+}
+
 func transactionMutationDigestFromBytes(
 	relationBytes []byte,
 	totalMutations uint32,
@@ -1329,6 +1339,10 @@ type transactionControlMetadata struct {
 	mutationDigest   distributedtxn.Digest
 	manifestIndex    uint32
 	recoveryPulse    uint8
+	// paged marks a paged target's command. Its header digest is the page
+	// chain root, which no single command's batches hash to; the state
+	// machine extends the chain from each page's own digest instead.
+	paged bool
 }
 
 func validatedTransactionControl(raw []byte) (transactionControlMetadata, error) {
@@ -1343,6 +1357,7 @@ func validatedTransactionControl(raw []byte) (transactionControlMetadata, error)
 	}
 	copy(control.id[:], raw[32:48])
 	copy(control.mutationDigest[:], raw[88:120])
+	control.paged = raw[10] == 1
 	headerBytes := int(binary.LittleEndian.Uint16(raw[8:10]))
 	if control.operation == distributedtxn.ReplicatedAppendManifestSegments {
 		segments, openErr := distributedtxn.OpenManifestSegmentSequence(
@@ -1369,6 +1384,15 @@ func TransactionClientSequence(control []byte) (uint64, error) {
 }
 
 func transactionClientSequence(control transactionControlMetadata) (uint64, error) {
+	if control.paged && control.role == distributedtxn.ReplicatedRoleTarget {
+		// Every paged target command advances the control revision by at
+		// least one, so ExpectedRevision+1 is unique and increasing. Page 0
+		// (revision 0) takes sequence 1, like an unpaged stage.
+		if control.expectedRevision == ^uint64(0) {
+			return 0, semantic("transaction participant revision")
+		}
+		return control.expectedRevision + 1, nil
+	}
 	switch control.operation {
 	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
@@ -1721,7 +1745,7 @@ func OpenCommand(src []byte) (CommandView, error) {
 			); err != nil {
 				return CommandView{}, err
 			}
-			if transactionMutationDigestFromBytes(
+			if !control.paged && transactionMutationDigestFromBytes(
 				relationBytes, count, relationCount, inlineRelationID,
 			) != control.mutationDigest {
 				return CommandView{}, semantic("transaction mutation digest")

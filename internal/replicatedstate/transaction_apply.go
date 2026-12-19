@@ -130,9 +130,16 @@ func (m *Machine) planTransactionCommand(
 		return plan, nil
 	}
 	direct := control.Operation == distributedtxn.ReplicatedApplySingleTarget
-	creation := control.Operation == distributedtxn.ReplicatedStagePrepareTarget ||
+	creation := control.Operation == distributedtxn.ReplicatedStagePrepareTarget && !control.Page.Paged ||
+		control.Operation == distributedtxn.ReplicatedStagePrepareTargetPage && control.Page.Index == 0 ||
 		control.Operation == distributedtxn.ReplicatedAbortReleaseTarget &&
 			control.ExpectedRevision == 0
+	if found && control.Role == distributedtxn.ReplicatedRoleTarget && !direct &&
+		!creation && existing.Paged != control.Page.Paged {
+		// A paged control moves only by paged commands, and an unpaged one
+		// only by unpaged commands.
+		return transactionConflict(plan), nil
+	}
 	if direct && found && (existing.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
 		distributedtxn.TargetState(existing.State) != distributedtxn.TargetReleased ||
 		control.ExpectedRevision <= existing.Revision) {
@@ -184,10 +191,23 @@ func (m *Machine) planTransactionCommand(
 		planned, err = m.planCoordinatorRecoveryPulse(
 			plan, control, existing.TransactionControl, applied, commandDigest, storageKey,
 		)
-	case distributedtxn.ReplicatedStagePrepareTarget:
+	case distributedtxn.ReplicatedStagePrepareTarget, distributedtxn.ReplicatedStagePrepareTargetPage:
+		if control.Page.Paged {
+			planned, err = m.planTargetStagePage(
+				plan, command, control, existing.TransactionControl, found, applied,
+				commandDigest, storageKey, systemSnapshot, relationSnapshots,
+				control.Operation == distributedtxn.ReplicatedStagePrepareTarget,
+			)
+			break
+		}
 		planned, err = m.planTargetStagePrepared(
 			plan, command, control, applied, commandDigest, storageKey,
 			systemSnapshot, relationSnapshots,
+		)
+	case distributedtxn.ReplicatedApplyReleaseTargetPage, distributedtxn.ReplicatedAbortReleaseTargetPage:
+		planned, err = m.planTargetReleasePage(
+			plan, command, control, existing.TransactionControl, applied,
+			commandDigest, storageKey, systemSnapshot, relationSnapshots,
 		)
 	case distributedtxn.ReplicatedApplySingleTarget:
 		planned, err = m.planSingleTargetApply(
@@ -199,6 +219,11 @@ func (m *Machine) planTransactionCommand(
 			planned, err = m.planTargetAbortFence(
 				plan, control, applied, commandDigest, storageKey,
 			)
+		} else if control.Page.Paged {
+			planned, err = m.planTargetReleasePage(
+				plan, command, control, existing.TransactionControl, applied,
+				commandDigest, storageKey, systemSnapshot, relationSnapshots,
+			)
 		} else {
 			planned, err = m.planTargetTransition(
 				plan, command, control, existing.TransactionControl, applied,
@@ -206,6 +231,13 @@ func (m *Machine) planTransactionCommand(
 			)
 		}
 	case distributedtxn.ReplicatedApplyReleaseTarget:
+		if control.Page.Paged {
+			planned, err = m.planTargetReleasePage(
+				plan, command, control, existing.TransactionControl, applied,
+				commandDigest, storageKey, systemSnapshot, relationSnapshots,
+			)
+			break
+		}
 		planned, err = m.planTargetTransition(
 			plan, command, control, existing.TransactionControl, applied,
 			commandDigest, storageKey, systemSnapshot, relationSnapshots,
@@ -380,14 +412,19 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		return transactionCommandPlan{}, err
 	}
 	if coordinatorFound || targetFound {
+		targetStage := distributedtxn.ReplicatedStagePrepareTarget
+		if control.Page.Paged {
+			targetStage = distributedtxn.ReplicatedStagePrepareTargetPage
+		}
 		if coordinatorFound && targetFound &&
 			coordinator.LastOperation == control.Operation &&
 			coordinator.LastExpectedRevision == 0 &&
 			coordinator.LastCommandDigest == commandDigest &&
-			target.LastOperation == distributedtxn.ReplicatedStagePrepareTarget &&
+			target.LastOperation == targetStage &&
 			target.LastExpectedRevision == 0 &&
 			target.LastCommandDigest == commandDigest &&
-			coordinator.PrepareResultCode == target.PrepareResultCode {
+			target.Paged == control.Page.Paged &&
+			(control.Page.Paged || coordinator.PrepareResultCode == target.PrepareResultCode) {
 			plan.command.resultCode = coordinator.PrepareResultCode
 			plan.command.exactDuplicate = true
 			return plan, nil
@@ -435,11 +472,25 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		ExecutionPinDigest: control.ExecutionPinDigest,
 	}
 	targetControl.Target.TargetOrdinal = 0
-	targetPlan, err := m.planTargetStagePrepared(
-		transactionCommandPlan{command: plan.command, entryClock: plan.entryClock}, command,
-		targetControl, applied, commandDigest, targetKey,
-		systemSnapshot, relationSnapshots,
-	)
+	var targetPlan transactionCommandPlan
+	if control.Page.Paged {
+		// The coordinator record and the target's staged page 0 become
+		// durable in one entry, so every staged page has a durable owner
+		// that can drive its abort.
+		targetControl.Operation = distributedtxn.ReplicatedStagePrepareTargetPage
+		targetControl.Page = distributedtxn.TargetPage{Paged: true}
+		targetPlan, err = m.planTargetStagePage(
+			transactionCommandPlan{command: plan.command, entryClock: plan.entryClock}, command,
+			targetControl, TransactionControl{}, false, applied, commandDigest, targetKey,
+			systemSnapshot, relationSnapshots, false,
+		)
+	} else {
+		targetPlan, err = m.planTargetStagePrepared(
+			transactionCommandPlan{command: plan.command, entryClock: plan.entryClock}, command,
+			targetControl, applied, commandDigest, targetKey,
+			systemSnapshot, relationSnapshots,
+		)
+	}
 	if err != nil {
 		return transactionCommandPlan{}, err
 	}
@@ -700,7 +751,9 @@ func (m *Machine) planManifestSegmentsStage(
 		)
 		var found bool
 		target, found, err = transactionControlAt(snapshot, targetKey)
-		if err != nil || !found || target.PrepareResultCode != existing.PrepareResultCode {
+		// A paged own target votes only at its last page, after the begin
+		// recorded its staged page 0 as accepted.
+		if err != nil || !found || !target.Paged && target.PrepareResultCode != existing.PrepareResultCode {
 			return transactionCommandPlan{}, errors.Join(err, ErrTransactionStateCorrupt)
 		}
 	}
@@ -888,6 +941,20 @@ func (m *Machine) planCoordinatorTransition(
 				existing.ManifestChainDigest, existing.ManifestNextTarget,
 				existing.ManifestEncodedBytes, existing.ManifestNextPage,
 			) != descriptor.Manifest.Root {
+			return transactionConflict(plan), nil
+		}
+	}
+	if next == distributedtxn.CoordinatorCommitted {
+		targetKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, control.ID)
+		target, found, err := transactionControlAt(snapshot, targetKey)
+		if err != nil {
+			return transactionCommandPlan{}, err
+		}
+		if found && target.Paged &&
+			(distributedtxn.TargetState(target.State) != distributedtxn.TargetPrepared ||
+				target.PrepareResultCode != ResultApplied) {
+			// The begin accepted the own target's page 0; only its final page
+			// votes, and a commit must follow that yes vote.
 			return transactionConflict(plan), nil
 		}
 	}

@@ -63,3 +63,69 @@ func benchmarkTransactionFusedPrepareApplyRelease(b *testing.B, armed bool) {
 		index += 2
 	}
 }
+
+// BenchmarkTransactionPagedStageRelease measures one paged participant end to
+// end: rows/page rows per page staged, voted and released, reported per row.
+func BenchmarkTransactionPagedStageRelease(b *testing.B) {
+	for _, shape := range []struct{ pages, rows int }{{2, 256}, {8, 256}} {
+		b.Run(fmt.Sprintf("pages=%d/rows=%d", shape.pages, shape.rows), func(b *testing.B) {
+			fixture := pagedTestFixture(b)
+			commands := make([][]byte, 0, b.N*2*shape.pages)
+			for i := range b.N {
+				var id distributedtxn.ID
+				binary.BigEndian.PutUint64(id[0:8], uint64(i)+1)
+				id[15] = 0x5a
+				target := newPagedTarget(b, fixture, id, pagedRows(fmt.Sprintf("b%d", i), shape.pages, shape.rows))
+				pages := uint64(shape.pages)
+				for page := range pages {
+					commands = append(commands, target.stageCommand(page, page))
+				}
+				expected := pages + 1
+				for page := range pages {
+					commands = append(commands, target.releaseCommand(true, page, pages, expected))
+					expected++
+				}
+			}
+			index := uint64(3)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for _, command := range commands {
+				if _, err := fixture.machine.ApplyNormal(normalMeta(index), command); err != nil {
+					b.Fatal(err)
+				}
+				index++
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*shape.pages*shape.rows), "ns/row")
+			requireNoTransactionResidue(b, fixture.machine)
+		})
+	}
+}
+
+// BenchmarkTransactionUnpagedPrepareRelease256 is the unpaged baseline at the
+// per-relation bound, for comparison with the paged path per row.
+func BenchmarkTransactionUnpagedPrepareRelease256(b *testing.B) {
+	fixture := pagedTestFixture(b)
+	commands := make([][]byte, 0, 2*b.N)
+	for i := range b.N {
+		var id distributedtxn.ID
+		binary.BigEndian.PutUint64(id[0:8], uint64(i)+1)
+		id[15] = 0x6b
+		batches := pagedRows(fmt.Sprintf("u%d", i), 1, 256)[0]
+		commands = append(commands,
+			transactionCompletionCommand(b, fixture.binding, fusedTargetControl(b, fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches), batches),
+			transactionCompletionCommand(b, fixture.binding, fusedTargetControl(b, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2, nil), nil))
+	}
+	index := uint64(3)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for _, command := range commands {
+		if _, err := fixture.machine.ApplyNormal(normalMeta(index), command); err != nil {
+			b.Fatal(err)
+		}
+		index++
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*256), "ns/row")
+	requireNoTransactionResidue(b, fixture.machine)
+}

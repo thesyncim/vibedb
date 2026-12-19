@@ -1855,10 +1855,11 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(err, keyErr,
 						fmt.Errorf("%w: transaction manifest", ErrSnapshotArtifact))
 				}
-			case len(key) == transactionRelationPayloadKeyBytes && key[0] == transactionMutationPrefix:
+			case (len(key) == transactionRelationPayloadKeyBytes ||
+				len(key) == transactionPagedRelationPayloadKeyBytes) && key[0] == transactionMutationPrefix:
 				view, err := OpenTransactionRelationPayload(value)
-				want, keyErr := view.StorageKey()
-				if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
+				want, n, keyErr := view.RowKey()
+				if err != nil || keyErr != nil || !bytes.Equal(key, want[:n]) {
 					return false, errors.Join(err, keyErr,
 						fmt.Errorf("%w: transaction mutation", ErrSnapshotArtifact))
 				}

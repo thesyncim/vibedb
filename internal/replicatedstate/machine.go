@@ -946,6 +946,38 @@ type scannedTransactionControl struct {
 
 	mutationRows uint64
 	mutationKeys map[transactionIntentIdentity]scannedMutationKey
+
+	// A paged target is verified in memory bounded by one page: its
+	// relation rows and intents each fold into an order-independent multiset
+	// digest of (relation, key hash) identities, and the two must agree.
+	paged pagedTransactionScan
+}
+
+type pagedTransactionScan struct {
+	pages        uint64
+	lastPage     uint64
+	lastRelation replication.RelationID
+	keys         transactionIdentityMultiset
+	intents      transactionIdentityMultiset
+}
+
+// transactionIdentityMultiset is an additive multiset hash: the lane-wise
+// sum, modulo 2^64 per lane, of SHA-256 of each identity. Equal multisets
+// give equal sums in any order, so a scan never retains the identities.
+type transactionIdentityMultiset struct {
+	count uint64
+	sum   [4]uint64
+}
+
+func (set *transactionIdentityMultiset) add(relation replication.RelationID, keyHash [sha256.Size]byte) {
+	var material [2 + sha256.Size]byte
+	binary.LittleEndian.PutUint16(material[0:2], uint16(relation))
+	copy(material[2:], keyHash[:])
+	digest := sha256.Sum256(material[:])
+	for lane := range set.sum {
+		set.sum[lane] += binary.LittleEndian.Uint64(digest[lane*8:])
+	}
+	set.count++
 }
 
 // Manifest payload rows retain only the fixed coordinator header. Its original
@@ -1063,6 +1095,7 @@ func scanSessionSystemSnapshot(
 	var transactionPayloadRows, transactionIntentRows, transactionResidentBytes uint64
 	var activeTransactionIntents map[transactionIntentIdentity]reopenedTransactionIntentOwner
 	var transactionIntentKeys []byte
+	var pagedTransactionIntentRows uint64
 	var splitActivation *SplitCaptureActivation
 	var historicalFences map[[18]byte]sessionFence
 	var historicalSeen map[[18]byte]uint64
@@ -1107,6 +1140,62 @@ func scanSessionSystemSnapshot(
 		copy(material[cursor:], canonicalDigest[:])
 		if distributedtxn.Digest(sha256.Sum256(material[:])) != control.MutationDigest {
 			return fmt.Errorf("%w: packed relation mutation digest", ErrTransactionStateCorrupt)
+		}
+		return nil
+	}
+	// A paged target's staged pages are authenticated in memory bounded by
+	// one page: each page's mutation digest streams through two hashes (the
+	// framing depends on the page's relation count, known at its end) and
+	// folds into the page chain.
+	var pagedScan *scannedTransactionControl
+	var pagedPlain, pagedFramed hash.Hash
+	var pagedChain distributedtxn.Digest
+	var pagedRelations uint16
+	var pagedMutations uint64
+	var pagedLastRelation replication.RelationID
+	finishPagedPage := func() {
+		var framing [8]byte
+		binary.LittleEndian.PutUint16(framing[0:2], pagedRelations)
+		digest := pagedFramed
+		if pagedRelations == 1 {
+			binary.LittleEndian.PutUint16(framing[2:4], uint16(pagedLastRelation))
+			digest = pagedPlain
+		}
+		binary.LittleEndian.PutUint32(framing[4:8], uint32(pagedMutations))
+		var canonical [sha256.Size]byte
+		_ = digest.Sum(canonical[:0])
+		var material [len(scannedTransactionMutationDigestDomain) + 8 + sha256.Size]byte
+		cursor := copy(material[:], scannedTransactionMutationDigestDomain[:])
+		cursor += copy(material[cursor:], framing[:])
+		copy(material[cursor:], canonical[:])
+		pagedChain = distributedtxn.AdvanceTargetPageChain(
+			pagedChain, pagedScan.paged.lastPage, sha256.Sum256(material[:]),
+		)
+		pagedPlain.Reset()
+		pagedFramed.Reset()
+		pagedRelations, pagedMutations, pagedLastRelation = 0, 0, 0
+	}
+	finishPagedScan := func() error {
+		if pagedScan == nil {
+			return nil
+		}
+		finishPagedPage()
+		control := pagedScan.control
+		pagedScan = nil
+		// Only a target whose every page is still resident can be checked;
+		// a release removes pages from the front.
+		if control.PagesReleased != 0 {
+			return nil
+		}
+		switch distributedtxn.TargetState(control.State) {
+		case distributedtxn.TargetStaged:
+			if control.PrepareResultCode == 0 && pagedChain != control.PageChain {
+				return fmt.Errorf("%w: paged target page chain", ErrTransactionStateCorrupt)
+			}
+		case distributedtxn.TargetPrepared:
+			if distributedtxn.FinishTargetPageChain(pagedChain, control.PagesStaged) != control.MutationDigest {
+				return fmt.Errorf("%w: paged target page root", ErrTransactionStateCorrupt)
+			}
 		}
 		return nil
 	}
@@ -1598,6 +1687,78 @@ func scanSessionSystemSnapshot(
 			transactionPayloadRows++
 			return addTransactionResidentBytes(&transactionResidentBytes, len(key), len(value))
 
+		case len(key) == transactionPagedRelationPayloadKeyBytes && key[0] == transactionMutationPrefix:
+			if !statePresent {
+				return ErrTransactionStateCorrupt
+			}
+			view, openErr := OpenTransactionRelationPayload(value)
+			want, n, keyErr := view.RowKey()
+			summary := transactionControls[scannedTransactionKey{
+				role: distributedtxn.ReplicatedRoleTarget, id: view.ID,
+			}]
+			if openErr != nil || keyErr != nil || !view.Paged || !bytes.Equal(key, want[:n]) ||
+				summary == nil || !summary.control.Paged ||
+				view.Page < summary.control.PagesReleased || view.Page >= summary.control.PagesStaged {
+				return errors.Join(openErr, keyErr, ErrTransactionStateCorrupt)
+			}
+			scan := &summary.paged
+			if pagedScan != summary {
+				if finishErr := finishPagedScan(); finishErr != nil {
+					return finishErr
+				}
+				pagedScan = summary
+				if pagedPlain == nil {
+					pagedPlain, pagedFramed = sha256.New(), sha256.New()
+				}
+				pagedChain = distributedtxn.TargetPageChainSeed(view.ID)
+			} else if view.Page != scan.lastPage {
+				finishPagedPage()
+			}
+			if pagedRelations == math.MaxUint16 || pagedMutations > math.MaxUint32-uint64(view.Count) {
+				return ErrTransactionStateCorrupt
+			}
+			var header [8]byte
+			binary.LittleEndian.PutUint16(header[0:2], uint16(view.Relation))
+			binary.LittleEndian.PutUint16(header[2:4], uint16(view.Count))
+			binary.LittleEndian.PutUint32(header[4:8], uint32(len(view.MutationBytes())))
+			_, _ = pagedFramed.Write(header[:])
+			_, _ = pagedFramed.Write(view.MutationBytes())
+			_, _ = pagedPlain.Write(view.MutationBytes())
+			pagedRelations++
+			pagedMutations += uint64(view.Count)
+			pagedLastRelation = view.Relation
+			switch {
+			case scan.pages == 0 || view.Page > scan.lastPage:
+				if scan.pages != 0 && view.Page != scan.lastPage+1 {
+					return fmt.Errorf("%w: paged target page gap", ErrTransactionStateCorrupt)
+				}
+				if scan.pages == 0 && view.Page != summary.control.PagesReleased {
+					return fmt.Errorf("%w: paged target first page", ErrTransactionStateCorrupt)
+				}
+				scan.pages++
+				scan.lastPage = view.Page
+			case view.Page != scan.lastPage || view.Relation <= scan.lastRelation:
+				return fmt.Errorf("%w: paged target row order", ErrTransactionStateCorrupt)
+			}
+			scan.lastRelation = view.Relation
+			// Repeats of one key within a relation batch fold into one intent.
+			// Pages are key-disjoint, which the stage enforces as a no vote.
+			distinct := make(map[[sha256.Size]byte]struct{}, view.Count)
+			mutations := view.Batch.Mutations()
+			for mutations.Next() {
+				digest := sha256.Sum256(mutations.Mutation().Key)
+				if _, repeat := distinct[digest]; repeat {
+					continue
+				}
+				distinct[digest] = struct{}{}
+				scan.keys.add(view.Relation, digest)
+			}
+			summary.mutationRows += uint64(view.Count)
+			summary.payloadRows++
+			summary.residentMutation += uint64(len(key) + len(value))
+			transactionPayloadRows++
+			return addTransactionResidentBytes(&transactionResidentBytes, len(key), len(value))
+
 		case len(key) == transactionIntentKeyBytes && key[0] == transactionIntentPrefix:
 			if !statePresent {
 				return ErrTransactionStateCorrupt
@@ -1607,6 +1768,15 @@ func scanSessionSystemSnapshot(
 			summary := transactionControls[scannedTransactionKey{
 				role: distributedtxn.ReplicatedRoleTarget, id: view.ID,
 			}]
+			if openErr == nil && keyErr == nil && bytes.Equal(key, want[:]) &&
+				summary != nil && summary.control.Paged {
+				summary.paged.intents.add(view.Relation, view.KeyHash)
+				summary.intentRows++
+				summary.residentIntent += uint64(len(key) + len(value))
+				transactionIntentRows++
+				pagedTransactionIntentRows++
+				return addTransactionResidentBytes(&transactionResidentBytes, len(key), len(value))
+			}
 			identity := transactionIntentIdentity{relation: view.Relation, digest: view.KeyHash}
 			mutationKey, mutationFound := scannedMutationKey{}, false
 			if summary != nil {
@@ -1728,6 +1898,9 @@ func scanSessionSystemSnapshot(
 	if err != nil {
 		return State{}, false, 0, 0, 0, nil, err
 	}
+	if err := finishPagedScan(); err != nil {
+		return State{}, false, 0, 0, 0, nil, err
+	}
 	if err := finishMutationScan(); err != nil {
 		return State{}, false, 0, 0, 0, nil, err
 	}
@@ -1843,7 +2016,7 @@ func scanSessionSystemSnapshot(
 		transactionPayloadRows != state.TransactionPayloadRows ||
 		transactionIntentRows != state.TransactionIntentRows ||
 		transactionResidentBytes != state.TransactionResidentBytes ||
-		uint64(len(activeTransactionIntents)) != state.TransactionIntentRows {
+		uint64(len(activeTransactionIntents))+pagedTransactionIntentRows != state.TransactionIntentRows {
 		return State{}, false, 0, 0, 0, nil,
 			fmt.Errorf("%w: transaction image accounting", ErrTransactionStateCorrupt)
 	}
@@ -1902,6 +2075,16 @@ func scanSessionSystemSnapshot(
 					return State{}, false, 0, 0, 0, nil,
 						fmt.Errorf("%w: committed incomplete manifest", ErrTransactionStateCorrupt)
 				}
+			}
+			continue
+		}
+		if control.Paged {
+			scan := summary.paged
+			if scan.pages != control.PagesStaged-control.PagesReleased ||
+				scan.keys != scan.intents || scan.intents.count != summary.intentRows ||
+				summary.intentRows == 0 || summary.mutationRows > control.PayloadCount {
+				return State{}, false, 0, 0, 0, nil,
+					fmt.Errorf("%w: paged participant rows", ErrTransactionStateCorrupt)
 			}
 			continue
 		}
