@@ -130,6 +130,55 @@ gateway combines partial results. A bounded heap can retain the best
 candidates for an ordered page. See the [distributed optimizer](../distributed-optimizer.md)
 for how placement changes the cost of the same query.
 
+### Two cluster read paths
+
+A cluster `SELECT` runs on one of two paths.
+
+1. **Pushed-down plan.** Each shard runs the statement, or its partial
+   aggregate, against one data cut and replies once. The gateway merges
+   the replies: a k-way merge for `ORDER BY`, a partial-state merge for
+   groups, and the [coordinator](../../gateway/coordinator_query.go) for
+   joins and nested statements. A reply holds at most 4 MiB. Each RPC
+   attempt is bounded by the statement's execution deadline plus the
+   transport timeout.
+2. **Snapshot stream.** A read-only transaction reads at one read cut
+   across every shard, and the gateway pages rows through the local
+   operators:
+   - single-table pages of 1,024 keys, and join inputs in pages of 32;
+   - spilling sorts and spilling groups;
+   - a [Grace hash join](../reference/sql.md#hash-two-table-equi-joins)
+     for two-table equi-joins, and page replay for other joins;
+   - paged windows.
+
+   The stream retains only its current page and operator state, so its
+   result has no row or byte cap. A read-only transaction keeps no read
+   set.
+
+Statements inside a transaction stream when their shape allows it. An
+autocommit statement runs the pushed-down plan first, because that path
+uses shard indexes and partial aggregation. If that plan's reply or
+result exceeds its fixed bound, the statement continues on the stream
+before any row reaches the client.
+
+### Remaining gaps
+
+These gaps keep cluster execution from being bounded by memory alone.
+Each was measured by `TestClusterLargeQueryProbe` in
+[integration/pgclient](../../integration/pgclient/cluster_bigquery_probe_test.go).
+
+- **Shard replies are not streamed.** RF3 `DoBatches` slices one reply
+  of at most 4 MiB. A pushed-down plan whose output is larger falls back
+  to the stream, which ships whole documents and filters at the gateway.
+- **Some shapes do not stream.** `DISTINCT`, set operations, subqueries
+  and CTEs run only on the coordinator, which copies every input relation
+  into gateway memory.
+- **No repartitioning between shards.** Joins and groups across groups
+  are evaluated at the gateway. The exchange mailboxes serve only grouped
+  aggregates.
+- **Read-write scans have a key bound.** A read-write transaction records
+  each key it reads, up to 65,536. Range-based read spans are planned in
+  the transaction layer.
+
 ## Limitations
 
 Local execution uses rules and adapts to the source. The distributed
