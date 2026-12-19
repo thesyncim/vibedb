@@ -369,6 +369,13 @@ func populateReplicatedPrimaryKeyRead(
 		profile.MaxDocumentBytes > replication.MaxMutationValueBytes {
 		return
 	}
+	if bound.fullText {
+		// The native point tier reads one value with no durable snapshot,
+		// so it holds no tin index for ==> to parse against. Without the
+		// candidate the shard plans the same primary-key read on its data
+		// tier, where the search parses against the table's tin index.
+		return
+	}
 	tuple, ok := replicatedSQLExactConstraint(bound.constraints, spec.Arity)
 	if !ok {
 		return
@@ -407,6 +414,27 @@ func populateReplicatedPrimaryKeyRead(
 		PrimaryPaths:     scratch.paths[:len(profile.PrimaryKeys)],
 		Keys:             scratch.keys[:],
 	}
+}
+
+// selectUsesFullText reports a ==> predicate in any WHERE or HAVING of the
+// SELECT graph.
+func selectUsesFullText(root *sqlast.SelectStmt) bool {
+	var match func(*sqlast.Expr) bool
+	match = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		if e.Kind == sqlast.ExprMatch {
+			return true
+		}
+		return slices.ContainsFunc(e.Kids, match)
+	}
+	found := false
+	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
+		found = found || match(s.Where) || match(s.Having)
+		return nil
+	})
+	return found
 }
 
 func pressureSourceForTarget(

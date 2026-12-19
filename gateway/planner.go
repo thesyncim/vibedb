@@ -108,6 +108,10 @@ type PreparedPlan struct {
 	// fts holds the compile-once distributed full-text plan when this SELECT
 	// uses ==> with SCORE() and qualifies for two-phase global-BM25 execution.
 	fts *preparedFTSPlan
+	// fullText reports a ==> predicate anywhere in the SELECT. A full-text
+	// predicate parses against the shard's tin index, so such a read never
+	// takes the snapshot-less native point tier.
+	fullText bool
 	// limitOffset holds the compile-once multi-shard LIMIT+OFFSET rewrite when
 	// a non-aggregate SELECT carries OFFSET and qualifies for top-N pushdown.
 	limitOffset *preparedLimitOffsetPlan
@@ -158,6 +162,7 @@ type BoundPlan struct {
 	globalIndex     *boundGlobalIndexRead
 	globalEmpty     bool
 	fts             *boundFTSPlan
+	fullText        bool
 	limitOffset     *preparedLimitOffsetPlan
 	avg             *preparedAVGPlan
 
@@ -370,6 +375,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 		}
 	}
 
+	plan.fullText = selectUsesFullText(selectStmt)
 	if ftsPlan, ftsOrder, ftsOK := planDistributedFTS(selectStmt, sqlText); ftsOK {
 		plan.fts = ftsPlan
 		plan.order = ftsOrder
@@ -500,6 +506,7 @@ func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *
 		aggHeaders:  p.aggHeaders,
 		globalIndex: globalIndex, globalEmpty: globalEmpty,
 		fts:         boundFTS,
+		fullText:    p.fullText,
 		limitOffset: p.limitOffset,
 		avg:         p.avg,
 		spec:        p.spec, manifest: p.manifest,

@@ -112,3 +112,111 @@ func TestPostgreSQLDevTinIndexDDLAcrossRestart(t *testing.T) {
 	search("harbor", "2,3,4")
 	search("weather", "")
 }
+
+// TestPostgreSQLDevTinSearchComposesWithPrimaryKeyAccess pins that a ==>
+// predicate is a residual over whatever rows the primary-key access path
+// reads on an RF3 cluster: a point lookup, an IN list and a key range,
+// including a key whose text does not match (no rows), a missing key, a
+// missing tin index, and rows rewritten just before the search.
+func TestPostgreSQLDevTinSearchComposesWithPrimaryKeyAccess(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "vdb-tinpk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	vibedbBinary, _ := buildDevClusterBinaries(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	defer cancel()
+	address, err := loopbackport.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	process := &rf3testfixture.ExternalProcess{Binary: vibedbBinary, Args: []string{
+		"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit",
+	}}
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if err := process.Stop(stopCtx); err != nil {
+			t.Errorf("cluster cleanup: %v", err)
+		}
+		if t.Failed() {
+			t.Log(process.Diagnostics())
+		}
+	})
+	if err := process.WaitReady(ctx, "VibeDB development RF3 physical cluster ready:"); err != nil {
+		t.Fatalf("startup: %v\n%s", err, process.Diagnostics())
+	}
+	conn := openDDLWire(t, ctx, address)
+	defer conn.Close()
+	exec := func(sql string) {
+		t.Helper()
+		if res := ddlWireQuery(t, conn, sql, false); res.code != "" {
+			t.Fatalf("%s: code=%s %s", sql, res.code, res.message)
+		}
+	}
+	// query runs sql over both wire protocols, three times each so the warm
+	// (reused prepared) lanes run as well as the cold ones.
+	query := func(sql string) (string, string) {
+		t.Helper()
+		var first string
+		for round := 0; round < 3; round++ {
+			for _, extended := range []bool{false, true} {
+				res := ddlWireQuery(t, conn, sql, extended)
+				got := "ERROR " + res.code + " " + res.message
+				if res.code == "" {
+					ids := make([]string, len(res.rows))
+					for i, row := range res.rows {
+						ids[i] = row[0]
+					}
+					got = strings.Join(ids, ",")
+				}
+				if round == 0 && !extended {
+					first = got
+				} else if got != first {
+					return first, fmt.Sprintf("round %d extended=%v answered %q", round, extended, got)
+				}
+			}
+		}
+		return first, ""
+	}
+	expect := func(sql, want string) {
+		t.Helper()
+		if got, unstable := query(sql); got != want || unstable != "" {
+			t.Errorf("%s = %q, want %q %s", sql, got, want, unstable)
+		}
+	}
+	exec(`CREATE TABLE lounges (id INTEGER PRIMARY KEY, guide TEXT NOT NULL)`)
+	for i, guide := range []string{"airport lounge access", "quiet lounge upstairs", "harbor ferry schedule"} {
+		exec(fmt.Sprintf(`INSERT INTO lounges (id, guide) VALUES (%d, '%s')`, i+1, guide))
+	}
+	// A search still requires a tin index whatever the access path.
+	for _, sql := range []string{
+		`SELECT id FROM lounges WHERE id = 2 AND guide ==> 'lounge'`,
+		`SELECT id FROM lounges WHERE id IN (1, 2) AND guide ==> 'lounge'`,
+	} {
+		if got, _ := query(sql); !strings.Contains(got, "requires a tin index") {
+			t.Errorf("%s without a tin index = %q, want the missing-index error", sql, got)
+		}
+	}
+	exec(`CREATE INDEX lounges_guide ON lounges(guide) USING tin`)
+	expect(`SELECT id FROM lounges WHERE guide ==> 'lounge' ORDER BY id`, "1,2")
+	expect(`SELECT id FROM lounges WHERE id = 2 AND guide ==> 'lounge'`, "2")
+	expect(`SELECT id FROM lounges WHERE id = 3 AND guide ==> 'lounge'`, "")
+	expect(`SELECT id FROM lounges WHERE id = 99 AND guide ==> 'lounge'`, "")
+	expect(`SELECT id FROM lounges WHERE id = 2 AND guide ==> 'lou*'`, "2")
+	expect(`SELECT id FROM lounges WHERE id = 1 AND guide ==> 'airport'`, "1")
+	expect(`SELECT id FROM lounges WHERE id IN (1, 2, 3) AND guide ==> 'lounge' ORDER BY id`, "1,2")
+	expect(`SELECT id FROM lounges WHERE id IN (3) AND guide ==> 'lounge'`, "")
+	expect(`SELECT id FROM lounges WHERE id >= 2 AND id <= 3 AND guide ==> 'lounge' ORDER BY id`, "2")
+	expect(`SELECT id FROM lounges WHERE id >= 3 AND id <= 3 AND guide ==> 'lounge'`, "")
+	// A row written just before the search is matched by its new text.
+	exec(`INSERT INTO lounges (id, guide) VALUES (4, 'rooftop lounge cabanas')`)
+	exec(`UPDATE lounges SET guide = 'closed for renovation' WHERE id = 1`)
+	expect(`SELECT id FROM lounges WHERE id = 4 AND guide ==> 'cabana*'`, "4")
+	expect(`SELECT id FROM lounges WHERE id = 1 AND guide ==> 'airport'`, "")
+	expect(`SELECT id FROM lounges WHERE id IN (1, 4) AND guide ==> 'lounge' ORDER BY id`, "4")
+}
