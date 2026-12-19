@@ -7,11 +7,11 @@ to group B. If the gateway dies after A accepts the row, can B accept
 the same number for a different order? The answer depends on the
 record in each group and the decision that connects them.
 
-**Invariant.** The groups a transaction touches all publish its rows or
-none do. Rows become visible only through a release that follows a
-durable commit decision on the coordinator, and a key reserved by one
-transaction's intent cannot be taken by another until that decision is
-released.
+**Invariant.** For a write coordinated across groups, the groups all
+publish its rows or none do. A prepared row becomes visible only through
+a release that follows a durable commit decision, and a key reserved by
+one transaction's intent cannot be taken by another while that intent is
+held.
 
 ## Scope and roles
 
