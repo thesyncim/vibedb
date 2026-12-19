@@ -9,7 +9,7 @@ import (
 
 func mergeParityState(t *testing.T, q triggerShapeExec, table string) string {
 	t.Helper()
-	rows, err := q.Query("SELECT id, sku, qty FROM "+table+" ORDER BY id")
+	rows, err := q.Query("SELECT id, sku, qty FROM " + table + " ORDER BY id")
 	if err != nil {
 		t.Fatal(err)
 	}
