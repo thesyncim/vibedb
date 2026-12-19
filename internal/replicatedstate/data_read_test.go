@@ -126,6 +126,54 @@ func TestDataReadCutRefusesActiveIntentsUntilRelease(t *testing.T) {
 	}
 }
 
+// An online schema copy pairs its cut with a capture cursor at the same
+// fence. The committed cut admits a group with unresolved intents and never
+// shows a prepared row: the row appears only at the release publication,
+// which capture delivers to the copy exactly once.
+func TestCommittedDataReadCutAdmitsIntentsWithoutExposingThem(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	id := transactionCodecID(232)
+	key := []byte("pending-committed")
+	stage := transactionTargetStagePrepareCommand(t, fixture, id, []replication.RelationMutationBatch{{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutAbsentOrEqual, Key: key, Value: []byte(`{"n":1}`),
+		}},
+	}})
+	applyTransactionCommand(t, fixture.machine, 3, stage)
+	var cut DataReadCut
+	defer cut.Close()
+	if err := fixture.machine.DataReadCutInto(nil, 3, &cut); !errors.Is(err, ErrTransactionIntentActive) {
+		t.Fatalf("client cut over an intent = %v, want ErrTransactionIntentActive", err)
+	}
+	if err := fixture.machine.CommittedDataReadCutInto(nil, 3, &cut); err != nil {
+		t.Fatalf("committed cut over an intent: %v", err)
+	}
+	if cut.Fence().Applied != 3 {
+		t.Fatalf("committed cut applied=%d, want 3", cut.Fence().Applied)
+	}
+	snapshot, ok := cut.Relation(1)
+	if !ok {
+		t.Fatal("committed cut lost relation 1")
+	}
+	if _, found, err := snapshot.AppendRaw(nil, key); err != nil || found {
+		t.Fatalf("committed cut exposed the prepared row: found=%v err=%v", found, err)
+	}
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	release := transactionTargetTransitionCommand(
+		t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2,
+	)
+	applyTransactionCommand(t, fixture.machine, 4, release)
+	if err := fixture.machine.CommittedDataReadCutInto(nil, 4, &cut); err != nil {
+		t.Fatalf("committed cut after release: %v", err)
+	}
+	snapshot, _ = cut.Relation(1)
+	if _, found, err := snapshot.AppendRaw(nil, key); err != nil || !found {
+		t.Fatalf("released row missing at its publication: found=%v err=%v", found, err)
+	}
+}
+
 func TestDataReadCutPinsOwnershipAndFailsClosedWithoutValidator(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	m := fixture.machine

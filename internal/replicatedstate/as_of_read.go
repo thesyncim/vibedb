@@ -81,7 +81,7 @@ func (m *Machine) DataReadCutAsOfInto(
 		}
 	}
 	dst.at = at
-	return m.dataReadCutInto(ids, minimumApplied, &dst.data, dst)
+	return m.dataReadCutInto(ids, minimumApplied, &dst.data, dst, false)
 }
 
 // admitLocked runs under the machine's read lock.

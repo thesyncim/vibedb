@@ -39,6 +39,7 @@ var proposalFailureCauses = [...]struct {
 	{replicatedstate.ErrRetryRetired, "retry-retired"},
 	{replicatedstate.ErrExecutionPinRefused, "execution-pin-refused"},
 	{replicatedstate.ErrStaleCommand, "stale-command"},
+	{replicatedstate.ErrRouteGateDraining, "route-gate-draining"},
 }
 
 func (reason ProposalFailureReason) String() string {

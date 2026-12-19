@@ -118,7 +118,13 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	if err == nil {
 		raw, err = appendCatalogJSON(nil, core.catalog)
 	}
-	if err == nil {
+	if err == nil && online != nil {
+		// The online copy pairs this cut with a capture cursor at the same
+		// fence, so a concurrent writer's unresolved intent is not a reason to
+		// fail: its release is a later captured publication that replay
+		// applies. The exclusive build below keeps the conservative refusal.
+		err = a.machine.CommittedDataReadCutInto(nil, expectedApplied, &cut)
+	} else if err == nil {
 		err = a.machine.DataReadCutInto(nil, expectedApplied, &cut)
 	}
 	core.mu.RUnlock()

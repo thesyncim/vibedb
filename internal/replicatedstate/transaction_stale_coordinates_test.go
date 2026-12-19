@@ -219,7 +219,14 @@ func TestTransactionPrepareAfterTableRetirementVotesNo(t *testing.T) {
 		}
 		control := fusedTargetControl(t, participant.fixture, id, operation, expected, batches)
 		command := transactionCompletionCommand(t, participant.fixture.binding, control, batches)
-		code, _, err := applyTransactionCommandCode(t, participant.machine, participant.index(), command)
+		// A leader refuses a new direct apply before proposal; an entry
+		// already in the log still applies as the drain's no vote.
+		admitErr := participant.machine.AdmitCommand(command)
+		if operation == distributedtxn.ReplicatedApplySingleTarget && !errors.Is(admitErr, ErrRouteGateDraining) ||
+			operation != distributedtxn.ReplicatedApplySingleTarget && admitErr != nil {
+			t.Fatalf("admit operation %d after retirement = %v", operation, admitErr)
+		}
+		code, _, err := applyProposedTransactionCommandCode(t, participant.machine, participant.index(), command)
 		if err != nil || code != ResultIndexConflict {
 			t.Fatalf("operation %d after retirement = %d, %v, want a no vote", operation, code, err)
 		}

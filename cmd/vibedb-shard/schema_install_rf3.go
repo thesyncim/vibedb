@@ -268,6 +268,15 @@ func (a *rf3SchemaActivator) BuildSchemaShadow(ctx context.Context, request sche
 		return false, observeErr
 	}
 	if !retained {
+		// A copy interrupted before it reserved its journal leaves only this
+		// operation's capture installed. A capture is begun only after the
+		// predecessor's was reclaimed, so there is nothing to settle; the
+		// rebuild resumes on that capture at a fresh cut.
+		if _, captureErr := state.apply.ReplicatedSchemaCaptureDescriptor(request.Operation); captureErr == nil {
+			retained = true
+		}
+	}
+	if !retained {
 		// A coordinator may have committed the predecessor catalog and died
 		// during authenticated drain. No old-generation pin can be admitted
 		// after that catalog/gate transition, so finish its bounded retained

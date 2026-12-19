@@ -87,7 +87,20 @@ func (cut *DataReadCut) Close() error {
 func (m *Machine) DataReadCutInto(
 	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut,
 ) error {
-	return m.dataReadCutInto(ids, minimumApplied, dst, nil)
+	return m.dataReadCutInto(ids, minimumApplied, dst, nil, false)
+}
+
+// CommittedDataReadCutInto is DataReadCutInto for a change-capture consumer:
+// it pins the committed relation rows at the publication and does not refuse
+// on unresolved intents. A prepared transaction writes no relation row until
+// its release applies, and that release is a later publication, so a caller
+// that pairs this cut with a capture cursor at the same fence (an online
+// schema copy) sees every intent's outcome exactly once, through capture.
+// It is not a client read: it does not wait for, or expose, prepared writes.
+func (m *Machine) CommittedDataReadCutInto(
+	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut,
+) error {
+	return m.dataReadCutInto(ids, minimumApplied, dst, nil, true)
 }
 
 // dataReadCutInto pins the cut. With asOf it admits asOf's timestamp and
@@ -96,6 +109,7 @@ func (m *Machine) DataReadCutInto(
 // it is invisible at every admitted timestamp.
 func (m *Machine) dataReadCutInto(
 	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut, asOf *AsOfReadCut,
+	committedOnly bool,
 ) error {
 	if m == nil || dst == nil || ids != nil && len(ids) == 0 || len(ids) > replication.MaxRelationsPerBundle {
 		return ErrInvalidTable
@@ -140,7 +154,7 @@ func (m *Machine) dataReadCutInto(
 		}
 		selected |= bit
 	}
-	if asOf == nil && m.state.TransactionIntentRows != 0 {
+	if asOf == nil && !committedOnly && m.state.TransactionIntentRows != 0 {
 		m.mu.RUnlock()
 		return ErrTransactionIntentActive
 	}

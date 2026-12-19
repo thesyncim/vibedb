@@ -47,6 +47,11 @@ type transactionCommandPlan struct {
 	// Only a published plan applies them to the machine's prepared holds.
 	holdAdd     hlc.Timestamp
 	holdRelease hlc.Timestamp
+	// drainVote marks a direct apply whose no vote is decided only by the
+	// group's draining route gate. Apply records the vote as usual; leader
+	// admission refuses it before proposal (ErrRouteGateDraining) so a held
+	// drain's applied cut does not advance under ordinary write traffic.
+	drainVote bool
 }
 
 func (m *Machine) planTransactionCommand(
@@ -1122,7 +1127,9 @@ func (m *Machine) planSingleTargetApply(
 	var affectedRows int64
 	if blocked {
 		resultCode = ResultIntentBusy
-	} else if !m.routeGate.Draining() {
+	} else if m.routeGate.Draining() {
+		plan.drainVote = true
+	} else {
 		changes, spans, digest, rows, code, planErr := m.planStoredTransactionMutations(
 			command, payloads, plan.command.dataChainDigest, relationSnapshots, scratch,
 		)
@@ -1720,3 +1727,9 @@ func applyTransactionStateDelta(next *State, delta transactionStateDelta) error 
 	}
 	return nil
 }
+
+// ErrRouteGateDraining is a leader-local pre-proposal refusal: the group's
+// route gate is held by an exclusive drain and the direct apply would only
+// record the drain's no vote. Nothing entered Raft; the proposer retries the
+// same request after the drain ends.
+var ErrRouteGateDraining = errors.New("replicatedstate: route gate is draining; command not proposed")
