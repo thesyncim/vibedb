@@ -155,7 +155,7 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 		profile := executor.profileFor(ClassBatch)
 		profile.PerShardRows = 1
 		result, err := executor.queryWithProfile(t.Context(), Query{SQL: `WITH c AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE tenant_id=?`, Params: []shardservice.Param{shardservice.StringParam(keys[0])}, Class: ClassBatch}, profile)
-		if err != nil || result == nil || result.ShardsFanned != 1 || len(result.Rows) != 1 || joinedSQLCells(result.Rows[0]) != "1.01e2" {
+		if err != nil || result == nil || result.ShardsFanned != 1 || len(result.Rows) != 1 || joinedSQLCells(result.Rows[0]) != "101" {
 			t.Fatalf("source filter: result=%+v err=%v", result, err)
 		}
 	})
@@ -165,35 +165,35 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 		shards int
 		want   []string
 	}{
-		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE owner=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"1.01e2"}},
+		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE owner=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"101"}},
 		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT COUNT(*), SUM(n) FROM c WHERE owner IS NOT DISTINCT FROM ? AND COALESCE(n,0)>?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.NumberParam("50")}, 1, []string{"1|100"}},
 		{`SELECT COUNT(*) FROM messages WHERE tenant_id IS NOT DISTINCT FROM NULL`, nil, 0, []string{"0"}},
 		{`SELECT COUNT(*) FROM messages WHERE false`, nil, 0, []string{"0"}},
 		{`SELECT tenant_id FROM messages WHERE NOT true`, nil, 0, nil},
 		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT COUNT(*) FROM c WHERE false`, nil, 0, []string{"0"}},
 		{`SELECT COUNT(*) FROM (SELECT tenant_id,n FROM messages) AS d WHERE NOT true`, nil, 0, []string{"0"}},
-		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE false OR owner=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"1.01e2"}},
-		{`WITH c AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE false UNION ALL SELECT n+1 FROM c WHERE tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[1])}, 1, []string{"1.01e2"}},
+		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE false OR owner=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"101"}},
+		{`WITH c AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE false UNION ALL SELECT n+1 FROM c WHERE tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[1])}, 1, []string{"101"}},
 		{`SELECT d.n FROM (SELECT tenant_id,n FROM messages ORDER BY n LIMIT 1) AS d WHERE false`, nil, 2, nil},
 		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT c.*,COALESCE(c.n,0) AS score FROM c WHERE owner=? ORDER BY score DESC`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{fmt.Sprintf("%q|100|100", keys[0])}},
-		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE owner=? HAVING COUNT(*)>0`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"1.01e2"}},
+		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE owner=? HAVING COUNT(*)>0`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"101"}},
 		{`SELECT 1 FROM messages WHERE tenant_id IS NOT DISTINCT FROM NULL HAVING COUNT(*)=0`, nil, 0, []string{"1"}},
 		{`SELECT 1 FROM messages WHERE tenant_id IS NOT DISTINCT FROM NULL ORDER BY COUNT(*)`, nil, 0, []string{"1"}},
 		{`SELECT d.total FROM messages a CROSS JOIN LATERAL (SELECT COUNT(*) AS total FROM messages b WHERE b.tenant_id=? GROUP BY a.n HAVING SUM(a.n)>0 AND SUM(b.n)>0) d WHERE a.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[0])}, 1, []string{"1"}},
 		{`SELECT SUM(c.n) FROM messages AS a JOIN messages AS b ON a.tenant_id=b.tenant_id JOIN messages AS c ON b.tenant_id=c.tenant_id WHERE a.tenant_id=? AND COALESCE(c.n,0)>50`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"100"}},
-		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE owner IS NOT DISTINCT FROM ?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"1.01e2"}},
+		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE owner IS NOT DISTINCT FROM ?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"101"}},
 		{`SELECT n FROM messages WHERE tenant_id IS NOT DISTINCT FROM ?`, []shardservice.Param{shardservice.StringParam(keys[1])}, 1, []string{"100"}},
 		{`WITH c(owner,n) AS (SELECT tenant_id,n FROM messages) SELECT n+1 FROM c WHERE owner IS NOT DISTINCT FROM NULL`, nil, 0, nil},
-		{`WITH unused AS (SELECT * FROM messages), c AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"1.01e2"}},
-		{`WITH c AS (SELECT tenant_id AS owner,n FROM messages) SELECT SUM(n)+1 FROM c WHERE owner=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"1.01e2"}},
-		{`SELECT SUM(d.n)+1 FROM (SELECT tenant_id,n FROM messages) AS d WHERE d.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[1])}, 1, []string{"1.01e2"}},
-		{`WITH unused AS (SELECT ?), c AS (SELECT n FROM messages WHERE tenant_id=?) SELECT SUM(n)+? FROM c`, []shardservice.Param{shardservice.NumberParam("999"), shardservice.StringParam(keys[0]), shardservice.NumberParam("2")}, 1, []string{"1.02e2"}},
+		{`WITH unused AS (SELECT * FROM messages), c AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"101"}},
+		{`WITH c AS (SELECT tenant_id AS owner,n FROM messages) SELECT SUM(n)+1 FROM c WHERE owner=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"101"}},
+		{`SELECT SUM(d.n)+1 FROM (SELECT tenant_id,n FROM messages) AS d WHERE d.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[1])}, 1, []string{"101"}},
+		{`WITH unused AS (SELECT ?), c AS (SELECT n FROM messages WHERE tenant_id=?) SELECT SUM(n)+? FROM c`, []shardservice.Param{shardservice.NumberParam("999"), shardservice.StringParam(keys[0]), shardservice.NumberParam("2")}, 1, []string{"102"}},
 		{`SELECT COALESCE(SUM(b.n),0) FROM messages AS a JOIN messages AS b ON a.tenant_id=b.tenant_id WHERE a.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 1, []string{"100"}},
 		{`SELECT COALESCE(SUM(n),0) FROM messages WHERE tenant_id=? OR tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[0])}, 1, []string{"100"}},
 		{`SELECT COALESCE(SUM(n),0) FROM messages WHERE tenant_id=? OR tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[1])}, 2, []string{"200"}},
-		{`SELECT n+? FROM messages WHERE tenant_id=? UNION ALL SELECT n+? FROM messages WHERE tenant_id=? ORDER BY 1`, []shardservice.Param{shardservice.NumberParam("1"), shardservice.StringParam(keys[0]), shardservice.NumberParam("2"), shardservice.StringParam(keys[0])}, 1, []string{"1.01e2", "1.02e2"}},
+		{`SELECT n+? FROM messages WHERE tenant_id=? UNION ALL SELECT n+? FROM messages WHERE tenant_id=? ORDER BY 1`, []shardservice.Param{shardservice.NumberParam("1"), shardservice.StringParam(keys[0]), shardservice.NumberParam("2"), shardservice.StringParam(keys[0])}, 1, []string{"101", "102"}},
 		{`SELECT n FROM messages WHERE tenant_id=? UNION ALL SELECT n FROM messages WHERE tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[1])}, 2, []string{"100", "100"}},
-		{`WITH c AS (SELECT tenant_id,n FROM messages) SELECT COALESCE(SUM(a.n)+SUM(b.n),0) FROM c AS a CROSS JOIN c AS b WHERE a.tenant_id=? AND b.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[1])}, 2, []string{"2e2"}},
+		{`WITH c AS (SELECT tenant_id,n FROM messages) SELECT COALESCE(SUM(a.n)+SUM(b.n),0) FROM c AS a CROSS JOIN c AS b WHERE a.tenant_id=? AND b.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[1])}, 2, []string{"200"}},
 		{`SELECT COALESCE(SUM(n),0) FROM messages WHERE tenant_id=? OR n=4`, []shardservice.Param{shardservice.StringParam(keys[0])}, 2, []string{"104"}},
 		{`SELECT d.n FROM (SELECT tenant_id,n FROM messages ORDER BY n LIMIT 1) AS d WHERE d.tenant_id=?`, []shardservice.Param{shardservice.StringParam(keys[0])}, 2, nil},
 	} {
