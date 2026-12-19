@@ -27,7 +27,7 @@ observations and rerun the workload before making a capacity decision.
 | `B/op`, `allocs/op` | Go's `-benchmem` averages over the iterations in one run. `allocs/op` is an integer, so one allocation in 500 operations prints as 0. |
 | `bytes/batch`, `allocs/batch` | The change in the process totals `TotalAlloc` and `Mallocs` across the whole timed batch, after five untimed warmups. They count every goroutine in the process, including the scheduler. |
 | `net-threads/batch` | Operating-system threads the Go runtime created during the batch. |
-| Previous, Main, before | The baseline commit named in that section's first paragraph: `f4357181`, `b1e1a0fd` or `3c9f0d77`. |
+| Previous, Main, before | The baseline commit named in that section: `f4357181`, `b1e1a0fd` or `3c9f0d77`. |
 | Updated, after | The build that was measured against it. The page does not record that build's revision. |
 | Peak RSS | Maximum resident set size of the whole test process from `/usr/bin/time -l`, including the Go runtime and the fixture. |
 
