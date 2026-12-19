@@ -50,7 +50,7 @@ func TestSQLFromlessScalarDirectPreparedAndReuse(t *testing.T) {
 			t.Fatal("FROM-less scalar SELECT returned more than one row")
 		}
 	}
-	assert([]any{int64(2), "x"}, "3", "2.5")
+	assert([]any{int64(2), "x"}, "3", "2.50")
 	assert([]any{int64(4), "other"}, "5", "-3")
 }
 

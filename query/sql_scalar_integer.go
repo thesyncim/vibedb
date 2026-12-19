@@ -281,3 +281,74 @@ func (d *sqlScalarDecimal) roundToInt64(raw []byte, halfEven bool) (int64, bool)
 	}
 	return d.result.Int64(), true
 }
+
+// inferParameterOperand gives an untyped parameter operand of arithmetic the
+// other operand's integer type, as PostgreSQL's operator resolution does for
+// an unknown argument: intcol / $1 resolves $1 as the column's integer type
+// and divides as integers. A parameter beside a numeric, float, or untyped
+// operand keeps numeric semantics.
+func (r *statementScalar) inferParameterOperand(param, other int32) {
+	node := &r.nodes[param]
+	if node.kind != statementScalarLiteral || node.operand.Kind != sqlast.OperandParam ||
+		node.sqlType != sqlast.SQLTypeUnknown {
+		return
+	}
+	if t := r.nodes[other].sqlType; t.IsInteger() {
+		node.sqlType = t
+	}
+}
+
+// coerceIntegerParameter binds a parameter value to the integer type
+// inferred for it: text goes through PostgreSQL's integer input, a number
+// must be a whole number, and a bounded type must hold it.
+func coerceIntegerParameter(node *statementScalarNode) error {
+	value := node.bound
+	switch value.kind {
+	case kindString:
+		bits := 64
+		switch node.sqlType {
+		case sqlast.SQLTypeInt2:
+			bits = 16
+		case sqlast.SQLTypeInt4:
+			bits = 32
+		}
+		n, err := pginput.Integer(value.sval, bits, nil)
+		switch err {
+		case nil:
+		case pginput.ErrIntegerRange:
+			return &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
+		default:
+			return &ScalarInvalidTextError{Pos: node.pos, Target: upperTypeName(node.sqlType)}
+		}
+		node.bound = scalar{kind: kindNumber, isInt: true, ival: n}
+	case kindNumber:
+		n, ok := scalarInt64(value)
+		if !ok {
+			if node.sqlType == sqlast.SQLTypeInteger && isWholeNumber(value.num) {
+				return nil
+			}
+			if !isWholeNumber(value.num) {
+				return &ScalarInvalidTextError{Pos: node.pos, Target: upperTypeName(node.sqlType)}
+			}
+			return &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
+		}
+		if _, err := checkIntegerRange(node, n); err != nil {
+			return err
+		}
+		node.bound = scalar{kind: kindNumber, isInt: true, ival: n}
+	}
+	return nil
+}
+
+// isWholeNumber reports whether an exact JSON number spelling has no
+// fractional part.
+func isWholeNumber(raw []byte) bool {
+	d := parseDecimal(raw)
+	if d.zero {
+		return true
+	}
+	if d.weight.wide {
+		return !d.weight.neg
+	}
+	return d.weight.compact >= int64(len(d.intDigits)+len(d.fracDigits)-1)
+}

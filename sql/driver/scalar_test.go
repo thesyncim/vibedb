@@ -55,7 +55,9 @@ func TestDatabaseSQLScalarDirectPreparedMetadataTransactionAndRecovery(t *testin
 	if err := prepared.QueryRow(int64(1), "a").Scan(&exact); err != nil {
 		t.Fatalf("prepared recovery: %v", err)
 	}
-	if exact != "9007199254740993" {
+	// Numeric division keeps 16 significant digits: PostgreSQL prints
+	// 9007199254740993::numeric / 1 with four fraction digits.
+	if exact != "9007199254740993.0000" {
 		t.Fatalf("prepared exact quotient = %q", exact)
 	}
 

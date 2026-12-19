@@ -90,7 +90,6 @@ type sqlScalarDecimal struct {
 	aux        big.Int
 	tmp        big.Int
 	pow        big.Int
-	exponent   big.Int
 	chunk      big.Int
 	digits     []byte
 	parse      []byte
@@ -148,6 +147,30 @@ func (d *sqlScalarDecimal) binary(
 	if err != nil {
 		return dst, 0, err
 	}
+	// PostgreSQL's display scale: + - and % keep the larger operand scale and
+	// * the sum of both. Division chose its own scale above. A result whose
+	// exponent sits above that scale (a positive-exponent operand, or trailing
+	// zeros the operation produced) is padded so it prints those zeros.
+	var dscale int64
+	switch op {
+	case sqlScalarAdd, sqlScalarSubtract, sqlScalarModulo:
+		dscale = max(-min(d.leftScale, 0), -min(d.rightScale, 0))
+	case sqlScalarMultiply:
+		dscale, err = checkedScalarScale(-min(d.leftScale, 0), -min(d.rightScale, 0))
+		if err != nil {
+			return dst, 0, d.rangeError(pos, op.String(), math.MaxInt64, budget)
+		}
+	}
+	if scale > -dscale {
+		shift := scale + dscale
+		if err := d.reserve(scalarDecimalBaseBytes+8*(scalarDecimalDigitsUpper(&d.result)+shift+64), pos, op.String(), budget); err != nil {
+			return dst, 0, err
+		}
+		if err := d.mulPow10(&d.result, shift); err != nil {
+			return dst, 0, d.rangeError(pos, op.String(), math.MaxInt64, budget)
+		}
+		scale = -dscale
+	}
 	start := len(dst)
 	dst, err = d.appendNumber(dst, &d.result, scale, pos, op.String(), budget)
 	if err != nil {
@@ -156,27 +179,72 @@ func (d *sqlScalarDecimal) binary(
 	return dst, start, nil
 }
 
+// parseNumber reads an exact JSON number spelling into dst × 10^scale,
+// keeping every spelled digit: 1.50 is 150 × 10^-2, so its display scale (the
+// count of fraction digits PostgreSQL's numeric prints) survives arithmetic.
 func (d *sqlScalarDecimal) parseNumber(dst *big.Int, raw []byte) (int64, error) {
-	parsed := parseDecimal(raw)
-	if parsed.zero {
-		dst.SetInt64(0)
-		return 0, nil
+	i := 0
+	neg := i < len(raw) && raw[i] == '-'
+	if neg {
+		i++
 	}
-	if parsed.weight.wide {
-		return 0, ErrScalarNumericRange
+	d.parse = d.parse[:0]
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		d.parse = append(d.parse, raw[i])
+		i++
 	}
-	d.parse = append(d.parse[:0], parsed.intDigits...)
-	d.parse = append(d.parse, parsed.fracDigits...)
+	frac := int64(0)
+	if i < len(raw) && raw[i] == '.' {
+		i++
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			d.parse = append(d.parse, raw[i])
+			frac++
+			i++
+		}
+	}
 	if len(d.parse) == 0 {
 		return 0, ErrScalarNumericRange
 	}
-	d.parseBigDigits(dst, d.parse)
-	if parsed.neg {
-		dst.Neg(dst)
+	lead := 0
+	for lead < len(d.parse)-1 && d.parse[lead] == '0' {
+		lead++
 	}
-	return checkedScalarScale(
-		parsed.weight.compact, -int64(len(d.parse)-1),
-	)
+	digits := d.parse[lead:]
+	zero := len(digits) == 1 && digits[0] == '0'
+	var exp int64
+	if i < len(raw) && (raw[i] == 'e' || raw[i] == 'E') {
+		i++
+		expNeg := false
+		if i < len(raw) && (raw[i] == '+' || raw[i] == '-') {
+			expNeg = raw[i] == '-'
+			i++
+		}
+		for i < len(raw) && raw[i] == '0' {
+			i++
+		}
+		if len(raw)-i > 18 {
+			if zero && !expNeg {
+				dst.SetInt64(0)
+				return 0, nil
+			}
+			return 0, ErrScalarNumericRange
+		}
+		for ; i < len(raw); i++ {
+			exp = exp*10 + int64(raw[i]-'0')
+		}
+		if expNeg {
+			exp = -exp
+		}
+	}
+	if zero {
+		dst.SetInt64(0)
+	} else {
+		d.parseBigDigits(dst, digits)
+		if neg {
+			dst.Neg(dst)
+		}
+	}
+	return checkedScalarScale(exp, -frac)
 }
 
 func (d *sqlScalarDecimal) parseBigDigits(dst *big.Int, digits []byte) {
@@ -323,145 +391,96 @@ func (d *sqlScalarDecimal) integerDivide(pos int, budget *aggregateBudget) (int6
 	return 0, nil
 }
 
+// PostgreSQL numeric division constants (src/backend/utils/adt/numeric.c).
+const (
+	numericMinSigDigits    = 16
+	numericMaxDisplayScale = 1000
+	numericDecDigits       = 4
+)
+
+// divide is numeric / numeric exactly as PostgreSQL's numeric_div computes
+// it: select_div_scale picks the result scale so the quotient carries at
+// least NUMERIC_MIN_SIG_DIGITS significant digits and never less than either
+// operand's display scale, and the quotient is rounded half away from zero at
+// that scale (div_var with round = true).
 func (d *sqlScalarDecimal) divide(pos int, budget *aggregateBudget) (int64, error) {
-	scale, err := checkedScalarScale(d.leftScale, -d.rightScale)
-	if err != nil {
+	rscale := d.selectDivScale()
+	// a·10^sa / b·10^sb rounded at 10^-rscale is round(a·10^k / b) with
+	// k = sa - sb + rscale.
+	k, err := checkedScalarScale(d.leftScale, -d.rightScale)
+	if err == nil {
+		k, err = checkedScalarScale(k, rscale)
+	}
+	if err != nil || k > math.MaxInt32 || k < -math.MaxInt32 {
 		return 0, d.rangeError(pos, "division", math.MaxInt64, budget)
 	}
-	// Zero has one canonical exact representation regardless of either
-	// operand's authored exponent. More importantly, the binary-GCD reduction
-	// below requires two non-zero magnitudes: subtracting zero from the
-	// denominator cannot make progress. Keep this branch before reduceFraction
-	// so 0/nonzero is constant-time and allocation-free.
-	if d.a.Sign() == 0 {
-		d.result.SetInt64(0)
-		return 0, nil
+	need := scalarDecimalBaseBytes + 8*(scalarDecimalDigitsUpper(&d.a)+scalarDecimalDigitsUpper(&d.b)+int64(absInt64(k))+256)
+	if err := d.reserve(need, pos, "division", budget); err != nil {
+		return 0, err
 	}
 	sign := d.a.Sign() * d.b.Sign()
 	d.left.Abs(&d.a)
 	d.den.Abs(&d.b)
-	d.reduceFraction()
-
-	// Finite decimal expansion: denominator has no prime factors beside 2/5.
-	d.right.Set(&d.den)
-	twos, fives := int64(0), int64(0)
-	for d.right.Bit(0) == 0 {
-		d.right.Rsh(&d.right, 1)
-		twos++
-	}
-	for {
-		d.aux.QuoRem(&d.right, aggregateBigFive, &d.rem)
-		if d.rem.Sign() != 0 {
-			break
-		}
-		d.right.Set(&d.aux)
-		fives++
-	}
-	if d.right.Cmp(aggregateBigOne) == 0 {
-		down := max(twos, fives)
-		need := scalarDecimalBaseBytes + 8*int64(d.left.BitLen()/3+int(down)+256)
-		if err := d.reserve(need, pos, "division", budget); err != nil {
-			return 0, err
-		}
-		for i := twos; i < down; i++ {
-			d.left.Mul(&d.left, aggregateBigTwo)
-		}
-		for i := fives; i < down; i++ {
-			d.left.Mul(&d.left, aggregateBigFive)
-		}
-		if sign < 0 {
-			d.left.Neg(&d.left)
-		}
-		d.result.Set(&d.left)
-		return checkedScalarScale(scale, -down)
-	}
-
-	// Non-terminating decimal: the engine's established exact-decimal division
-	// policy is 34 significant digits, round-to-nearest ties-to-even (the same
-	// contract AVG already exposes).
-	numeratorDigits := d.bigDecimalDigits(&d.left)
-	denominatorDigits := d.bigDecimalDigits(&d.den)
-	order := numeratorDigits - denominatorDigits
-	if order >= 0 {
-		d.tmp.Set(&d.den)
-		if err := d.mulPow10(&d.tmp, int64(order)); err != nil {
-			return 0, d.rangeError(pos, "division", math.MaxInt64, budget)
-		}
-		if d.left.Cmp(&d.tmp) < 0 {
-			order--
-		}
-	} else {
-		d.tmp.Set(&d.left)
-		if err := d.mulPow10(&d.tmp, int64(-order)); err != nil {
-			return 0, d.rangeError(pos, "division", math.MaxInt64, budget)
-		}
-		if d.tmp.Cmp(&d.den) < 0 {
-			order--
-		}
-	}
-	shift := int64(averageDigits - 1 - order)
-	need := scalarDecimalBaseBytes + 8*int64(numeratorDigits+denominatorDigits+absInt(int(shift))+256)
-	if err := d.reserve(need, pos, "division", budget); err != nil {
-		return 0, err
-	}
-	if shift >= 0 {
-		d.tmp.Set(&d.left)
-		if err := d.mulPow10(&d.tmp, shift); err != nil {
+	if k >= 0 {
+		if err := d.mulPow10(&d.left, k); err != nil {
 			return 0, d.rangeError(pos, "division", need, budget)
 		}
-		d.result.QuoRem(&d.tmp, &d.den, &d.rem)
-		d.aux.Lsh(&d.rem, 1)
-		d.roundHalfEven(&d.den)
-	} else {
-		d.tmp.Set(&d.den)
-		if err := d.mulPow10(&d.tmp, -shift); err != nil {
-			return 0, d.rangeError(pos, "division", need, budget)
-		}
-		d.result.QuoRem(&d.left, &d.tmp, &d.rem)
-		d.aux.Lsh(&d.rem, 1)
-		d.roundHalfEven(&d.tmp)
+	} else if err := d.mulPow10(&d.den, -k); err != nil {
+		return 0, d.rangeError(pos, "division", need, budget)
+	}
+	d.result.QuoRem(&d.left, &d.den, &d.rem)
+	d.aux.Lsh(&d.rem, 1)
+	if d.aux.Cmp(&d.den) >= 0 {
+		d.result.Add(&d.result, aggregateBigOne)
 	}
 	if sign < 0 {
 		d.result.Neg(&d.result)
 	}
-	return checkedScalarScale(scale, -shift)
+	return -rscale, nil
 }
 
-func (d *sqlScalarDecimal) reduceFraction() {
-	// Stein's binary GCD uses only the retained receivers below. math/big.GCD
-	// and the Euclidean Mod loop both allocate transient quotient storage on
-	// every warmed division, even when all operand capacities are stable.
-	d.aux.Set(&d.left)
-	d.rem.Set(&d.den)
-	leftZeros := d.aux.TrailingZeroBits()
-	rightZeros := d.rem.TrailingZeroBits()
-	common := min(leftZeros, rightZeros)
-	d.aux.Rsh(&d.aux, leftZeros)
-	d.rem.Rsh(&d.rem, rightZeros)
-	for {
-		switch d.aux.Cmp(&d.rem) {
-		case 0:
-			if common != 0 {
-				d.aux.Lsh(&d.aux, common)
-			}
-			d.left.Quo(&d.left, &d.aux)
-			d.den.Quo(&d.den, &d.aux)
-			return
-		case 1:
-			d.aux.Sub(&d.aux, &d.rem)
-			d.aux.Rsh(&d.aux, d.aux.TrailingZeroBits())
-		default:
-			d.rem.Sub(&d.rem, &d.aux)
-			d.rem.Rsh(&d.rem, d.rem.TrailingZeroBits())
+// selectDivScale is PostgreSQL's select_div_scale over the parsed operands
+// a × 10^leftScale and b × 10^rightScale. Weights and first digits are in
+// numeric's base-10000 digits, which is what makes 10/4 carry 16 fraction
+// digits and 5/6 carry 20.
+func (d *sqlScalarDecimal) selectDivScale() int64 {
+	weight1, first1 := d.nbaseLead(&d.a, d.leftScale)
+	weight2, first2 := d.nbaseLead(&d.b, d.rightScale)
+	qweight := weight1 - weight2
+	if first1 <= first2 {
+		qweight--
+	}
+	rscale := numericMinSigDigits - qweight*numericDecDigits
+	rscale = max(rscale, -min(d.leftScale, 0), -min(d.rightScale, 0), 0)
+	return min(rscale, numericMaxDisplayScale)
+}
+
+// nbaseLead returns the base-10000 weight and the value of the first nonzero
+// base-10000 digit of v × 10^scale; zero has weight 0 and first digit 0.
+func (d *sqlScalarDecimal) nbaseLead(v *big.Int, scale int64) (int64, int64) {
+	if v.Sign() == 0 {
+		return 0, 0
+	}
+	d.digits = d.appendBigDecimal(d.digits[:0], v)
+	mag := d.digits
+	if mag[0] == '-' {
+		mag = mag[1:]
+	}
+	// Decimal exponent of the leading digit, and its base-10000 group.
+	e := scale + int64(len(mag)) - 1
+	weight := e / numericDecDigits
+	if e < 0 && e%numericDecDigits != 0 {
+		weight--
+	}
+	width := e - weight*numericDecDigits + 1 // 1..4 leading digits in the group
+	var first int64
+	for i := int64(0); i < width; i++ {
+		first *= 10
+		if i < int64(len(mag)) {
+			first += int64(mag[i] - '0')
 		}
 	}
-}
-
-func (d *sqlScalarDecimal) roundHalfEven(denominator *big.Int) {
-	cmp := d.aux.Cmp(denominator)
-	if cmp > 0 || cmp == 0 && d.result.Bit(0) != 0 {
-		d.result.Add(&d.result, aggregateBigOne)
-	}
+	return weight, first
 }
 
 var scalarBigDecimalBase = big.NewInt(1_000_000_000_000_000_000)
@@ -476,20 +495,6 @@ func (d *sqlScalarDecimal) splitBigDecimal(value *big.Int) []uint64 {
 	return d.chunks
 }
 
-func (d *sqlScalarDecimal) bigDecimalDigits(value *big.Int) int {
-	chunks := d.splitBigDecimal(value)
-	if len(chunks) == 0 {
-		return 1
-	}
-	top := chunks[len(chunks)-1]
-	digits := 1
-	for top >= 10 {
-		top /= 10
-		digits++
-	}
-	return (len(chunks)-1)*18 + digits
-}
-
 func (d *sqlScalarDecimal) mulPow10(value *big.Int, shift int64) error {
 	if shift < 0 || shift > math.MaxInt32 {
 		return ErrScalarNumericRange
@@ -497,9 +502,14 @@ func (d *sqlScalarDecimal) mulPow10(value *big.Int, shift int64) error {
 	if shift == 0 || value.Sign() == 0 {
 		return nil
 	}
-	d.exponent.SetInt64(shift)
-	d.pow.Exp(aggregateBigTen, &d.exponent, nil)
-	value.Mul(value, &d.pow)
+	// Multiply by table powers into a retained product: big.Int.Exp and an
+	// aliased Mul both allocate, and this runs on every warmed rescale.
+	for shift > 0 {
+		step := min(shift, int64(len(aggregateBigPow10)-1))
+		d.pow.Mul(value, &aggregateBigPow10[step])
+		value.Set(&d.pow)
+		shift -= step
+	}
 	return nil
 }
 
@@ -512,7 +522,15 @@ func (d *sqlScalarDecimal) appendNumber(
 	budget *aggregateBudget,
 ) ([]byte, error) {
 	if coefficient.Sign() == 0 {
-		return append(dst, '0'), nil
+		// Zero keeps its display scale: 1.50 - 1.50 is 0.00.
+		dst = append(dst, '0')
+		if scale < 0 && scale >= -numericMaxDisplayScale-1 {
+			dst = append(dst, '.')
+			for i := int64(0); i < -scale; i++ {
+				dst = append(dst, '0')
+			}
+		}
+		return dst, nil
 	}
 	d.digits = d.appendBigDecimal(d.digits[:0], coefficient)
 	negative := d.digits[0] == '-'

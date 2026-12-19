@@ -408,7 +408,7 @@ func (t *extKeyTable) findOrInsertSingleCell(
 		}
 		kb := (*scratch)[:0]
 		kb = append(kb, extKeyTagNumber)
-		kb = c.AppendJSON(kb)
+		kb = appendCellNumberKey(kb, c)
 		*scratch = kb
 		return t.findOrInsert(kb, budget, charged, resource)
 
@@ -562,7 +562,7 @@ func (t *extKeyTable) findOrInsertDistinctCell(
 		dk = binary.LittleEndian.AppendUint32(dk, gIdx)
 		dk = binary.LittleEndian.AppendUint16(dk, specIdx)
 		dk = append(dk, extKeyTagNumber)
-		dk = c.AppendJSON(dk)
+		dk = appendCellNumberKey(dk, c)
 		*scratch = dk
 		return t.findOrInsert(dk, budget, charged, resource)
 
@@ -595,7 +595,11 @@ func appendExtKeyCell(dst []byte, c Cell) []byte {
 	dst = append(dst, 1)
 	lenAt := len(dst)
 	dst = append(dst, 0, 0, 0, 0)
-	dst = c.AppendJSON(dst)
+	if c.kind == TypeNumber {
+		dst = appendCellNumberKey(dst, c)
+	} else {
+		dst = c.AppendJSON(dst)
+	}
 	binary.LittleEndian.PutUint32(dst[lenAt:lenAt+4], uint32(len(dst)-lenAt-4))
 	return dst
 }
@@ -605,7 +609,25 @@ func appendExtSingleKeyCell(dst []byte, c Cell) []byte {
 		return append(dst, 0)
 	}
 	dst = append(dst, 1)
+	if c.kind == TypeNumber {
+		return appendCellNumberKey(dst, c)
+	}
 	return c.AppendJSON(dst)
+}
+
+// appendCellNumberKey appends a number cell's value-canonical key. Numeric
+// results keep PostgreSQL's display scale, so one value has many spellings
+// (2.5, 2.50, 25e-1); DISTINCT, GROUP BY and DISTINCT ON compare by numeric
+// equality as PostgreSQL does, so they key on the value, never the spelling.
+func appendCellNumberKey(dst []byte, c Cell) []byte {
+	if c.raw != nil {
+		return appendNumberKey(dst, c.raw)
+	}
+	if c.flag&cellInteger != 0 {
+		return appendInt64NumberKey(dst, int64(c.word))
+	}
+	var spelled [32]byte
+	return appendNumberKey(dst, strconv.AppendFloat(spelled[:0], math.Float64frombits(c.word), 'g', -1, 64))
 }
 
 type extAggStrNode struct {

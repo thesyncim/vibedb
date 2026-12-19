@@ -137,7 +137,7 @@ func TestScalarComputedNumbersArePositionalOnTheWire(t *testing.T) {
 		t.Fatalf("computed numbers failed: %s", tags(messages))
 	}
 	rows := rowsOf(t, messages)
-	if len(rows) != 1 || string(rows[0][0]) != "12.5" || string(rows[0][1]) != "0.003" ||
+	if len(rows) != 1 || string(rows[0][0]) != "12.5000000000000000" || string(rows[0][1]) != "0.003" ||
 		string(rows[0][2]) != "1000" {
 		t.Fatalf("computed number rows = %q", rows)
 	}

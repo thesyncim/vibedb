@@ -533,7 +533,7 @@ func TestDMLConflictConditionFiltersBeforeAssignmentEvaluation(t *testing.T) {
 		{`{"delta":0,"enabled":false}`, 0, ""},
 		{`{"delta":0,"enabled":null}`, 0, ""},
 		{`{"delta":0,"enabled":true}`, 20, ""},
-		{`{"delta":3,"enabled":true}`, 0, "4"},
+		{`{"delta":3,"enabled":true}`, 0, "4.0000000000000000"}, // untyped operands divide as numeric
 		{`{"delta":0,"enabled":false}`, 0, ""},
 	} {
 		cursor, err := statement.EvaluateConflictUpdateExpressions(&exec, current, []byte(tc.candidate), []any{nil, tc.threshold}, 4096)
