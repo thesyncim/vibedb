@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 // Roles, memberships, grants, default privileges and the ALTER SYSTEM /
@@ -103,7 +104,13 @@ func EncodeRBACCatalog(snap driver.RBACCatalogSnapshot) ([]byte, error) {
 	if err := cp.Validate(); err != nil {
 		return nil, err
 	}
-	payload, err := json.Marshal(cp)
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	// The control-plane relation stores vibejson's canonical form; encode
+	// in it so the bytes the head's digest covers are the bytes stored.
+	payload, err := vibejson.AppendCanonicalize(nil, raw)
 	if err != nil {
 		return nil, err
 	}

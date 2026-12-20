@@ -2,6 +2,7 @@ package gatewayruntime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -349,4 +350,48 @@ func TestRuntimeParticipantDDLBatchForwardsAuthenticatedActorAndConflict40001(t 
 		t.Fatal(err)
 	}
 	_ = awaitRuntimeError(t, fixture.served, "DDL owner Serve")
+}
+
+// A participant publishes a role catalog change through the DDL owner: the
+// owner receives the issuer's expected generation and the complete next
+// role catalog, larger than an ordinary request line, and a lost race comes
+// back as SQLSTATE 40001 for the issuer to recompute.
+func TestRuntimeParticipantRBACForwardsCatalogChangeAndConflict(t *testing.T) {
+	type received struct {
+		expected uint64
+		payload  []byte
+	}
+	dispatched := make(chan received, 2)
+	fixture := runtimeForwardDDLFixture(t, func(context.Context, serviceauthz.Authority, string) error {
+		t.Error("single DDL handler should not be invoked for a role catalog change")
+		return nil
+	})
+	var conflict atomic.Bool
+	fixture.owner.ddlForwardOwner.runRBAC = func(ctx context.Context, actor serviceauthz.Authority, expected uint64, payload []byte) error {
+		if fromContext, ok := serviceauthz.FromContext(ctx); !ok || fromContext != actor || actor.Node != (rafttransport.NodeID{23}) {
+			t.Errorf("forwarded role catalog actor changed: %+v context=%+v", actor, fromContext)
+		}
+		dispatched <- received{expected, append([]byte(nil), payload...)}
+		if conflict.Load() {
+			return gateway.ErrRBACCatalogConflict
+		}
+		return nil
+	}
+	if fixture.participant.pgRBACPublish == nil {
+		t.Fatal("participant did not wire pgRBACPublish")
+	}
+	payload := bytes.Repeat([]byte{'x'}, maxServeRequestBytes)
+	if err := fixture.participant.pgRBACPublish(t.Context(), fixture.actor, 41, payload); err != nil {
+		t.Fatalf("pgRBACPublish: %v", err)
+	}
+	if got := <-dispatched; got.expected != 41 || !bytes.Equal(got.payload, payload) {
+		t.Fatalf("owner received expected=%d payload=%d bytes", got.expected, len(got.payload))
+	}
+	conflict.Store(true)
+	err := fixture.participant.pgRBACPublish(t.Context(), fixture.actor, 41, []byte(`{}`))
+	var diagnostic interface{ SQLState() string }
+	if !errors.As(err, &diagnostic) || diagnostic.SQLState() != "40001" {
+		t.Fatalf("forwarded role catalog conflict = %v, want SQLSTATE 40001", err)
+	}
+	<-dispatched
 }

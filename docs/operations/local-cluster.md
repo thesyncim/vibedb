@@ -153,6 +153,15 @@ After `DROP EXTENSION` returns, the address that ran it refuses the
 operators at once. The other addresses refuse them as soon as they read
 the new catalog generation, within about a second.
 
+Roles are cluster catalog state too. `CREATE ROLE`, `ALTER ROLE`,
+`DROP ROLE`, `GRANT`, `REVOKE` and `ALTER ROLE ... SET` on any
+`--pg-listens` address apply on every address and survive a restart; no
+address keeps its own copy. A role or privilege another address added
+is honored at once: a lookup that misses re-reads the catalog before it
+refuses. `REVOKE`, `DROP ROLE` and a password change take effect at
+once on the address that ran them and on the others when they read the
+new catalog generation, within about a second.
+
 ## 4. Stop everything and restart
 
 1. Leave `psql` with `\q`.
