@@ -3,6 +3,7 @@ package snapshot
 import (
 	"bytes"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,15 @@ import (
 )
 
 func TestPackedMultiJournalCut(t *testing.T) {
+	t.Run("repeated", func(t *testing.T) { checkPackedCut(t, -1) })
+	t.Run("random-first", func(t *testing.T) { checkPackedCut(t, 0) })
+	t.Run("random-last", func(t *testing.T) { checkPackedCut(t, 1) })
+}
+
+func checkPackedCut(t *testing.T, random int) {
 	root, dir := t.TempDir(), t.TempDir()
+	rng := rand.New(rand.NewPCG(1234, 5678))
+	last := make(map[string][]byte)
 	var w walLog
 	if err := w.open(root, strings.Repeat("c", 64)); err != nil {
 		t.Fatal(err)
@@ -55,6 +64,11 @@ func TestPackedMultiJournalCut(t *testing.T) {
 		}
 		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, 48<<10)}}
 		for range 256 {
+			if i == random {
+				for j := range entry[0].Value {
+					entry[0].Value[j] = byte(rng.Uint32())
+				}
+			}
 			if _, err = r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 				t.Fatal(err)
 			}
@@ -62,6 +76,7 @@ func TestPackedMultiJournalCut(t *testing.T) {
 		if err = r.Sync(false); err != nil {
 			t.Fatal(err)
 		}
+		last[name] = bytes.Clone(entry[0].Value)
 		total += r.Position().Offset
 		if err = r.AppendImage(&d, name, p); err != nil {
 			t.Fatal(err)
@@ -70,7 +85,7 @@ func TestPackedMultiJournalCut(t *testing.T) {
 	if total <= storeio.RecoveryJournalMaxCapacityBytes || len(d) > storeio.MaxImageDelta {
 		t.Fatal("fixture did not cross limit", total, len(d))
 	}
-	if err := d.Finish(); err != nil || len(d) > 1<<20 {
+	if err := d.Finish(); err != nil || random < 0 && len(d) > 1<<20 {
 		t.Fatal("final packing", len(d), err)
 	}
 	if err := w.appendRecord("", 0, d); err != nil {
@@ -79,7 +94,7 @@ func TestPackedMultiJournalCut(t *testing.T) {
 	visits := 0
 	if err := c.Visit(root, base, w.pos, func(name string, rows []storeio.RecoveryBatchEntry) error {
 		visits++
-		if len(rows) != 1 || !bytes.Equal(rows[0].Value, bytes.Repeat([]byte{name[0]}, 48<<10)) {
+		if len(rows) != 1 || !bytes.Equal(rows[0].Value, last[name]) {
 			t.Fatal("incorrect changes", name)
 		}
 		return nil

@@ -133,6 +133,9 @@ func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosi
 	}
 	length := int(r.cursor - p.Offset)
 	if err := d.add(r.file, name, p.FileOffset(), 0, r.cursor-p.Offset); err != nil {
+		if err == ErrJournalGap {
+			return r.appendPacked(d, name, p)
+		}
 		return err
 	}
 	b := (*d)[len(*d)-length:]

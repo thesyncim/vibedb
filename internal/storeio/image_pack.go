@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
@@ -66,24 +67,135 @@ func (d *ImageDelta) compact() error {
 	return nil
 }
 
-// The first block must save enough to cover every length word. Thus even
-// an incompressible suffix can be moved without overwriting unread input.
+// Find a block that pays for every length word. Until then leave the
+// input untouched. Shift any raw prefix backwards from the end so each
+// length word lands in space freed by the compressed block.
 func (p *imagePacker) pack(data []byte) []byte {
+	overhead := 4 * ((len(data) + imageBlock - 1) / imageBlock)
 	out := data[:0]
-	for src := data; len(src) > 0; {
-		block := src[:min(len(src), imageBlock)]
-		n, err := p.compressor.CompressBlock(block, p.scratch[:len(block)])
-		if len(out) == 0 && (err != nil || n <= 0 || n+4*((len(data)+imageBlock-1)/imageBlock) >= len(block)) {
-			return data
+	for at := 0; at < len(data); at += imageBlock {
+		block := data[at:min(at+imageBlock, len(data))]
+		stored := p.compress(block)
+		if len(out) == 0 {
+			if len(stored)+overhead >= len(block) {
+				continue
+			}
+			for i := at/imageBlock - 1; i >= 0; i-- {
+				pos := i * (imageBlock + 4)
+				copy(data[pos+4:], data[i*imageBlock:(i+1)*imageBlock])
+				binary.LittleEndian.PutUint32(data[pos:], imageBlock)
+			}
+			out = data[:at+4*(at/imageBlock)]
 		}
-		if err == nil && n > 0 && n < len(block) {
-			block = p.scratch[:n]
-		}
-		out = binary.LittleEndian.AppendUint32(out, uint32(len(block)))
-		out = append(out, block...)
-		src = src[min(len(src), imageBlock):]
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(stored)))
+		out = append(out, stored...)
+	}
+	if len(out) == 0 {
+		return data
 	}
 	return out
+}
+
+func (p *imagePacker) compress(block []byte) []byte {
+	n, err := p.compressor.CompressBlock(block, p.scratch[:len(block)])
+	if err == nil && n > 0 && n < len(block) {
+		return p.scratch[:n]
+	}
+	return block
+}
+
+// When earlier entries cannot shrink enough, verify the next journal
+// record by record and append its packed bytes directly to the frame.
+type imageStream struct {
+	imagePacker
+	raw  [imageBlock]byte
+	read [imageBlock]byte
+}
+
+var imageStreams = sync.Pool{New: func() any { return new(imageStream) }}
+
+func (r *RecoveryJournal) appendPacked(d *ImageDelta, name string, p RecoveryPosition) error {
+	length := r.cursor - p.Offset
+	if len(name) > 255 || length > RecoveryJournalMaxCapacityBytes || length < imageBlock || len(*d)+21+len(name) >= MaxImageDelta {
+		return ErrJournalGap
+	}
+	s := imageStreams.Get().(*imageStream)
+	defer imageStreams.Put(s)
+	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: s.read[:0]}
+	start := len(*d)
+	out := slices.Grow(*d, 21+len(name))[:start+21+len(name)]
+	header := out[start:]
+	header[0] = byte(len(name))
+	binary.LittleEndian.PutUint64(header[1:], p.FileOffset()|packedImageOffset)
+	binary.LittleEndian.PutUint64(header[9:], length)
+	copy(header[21:], name)
+	payload := len(out)
+	buf := s.raw[:0]
+	for p.Offset < r.cursor {
+		raw, err := stream.imageRecord(p.Offset, r.header.SectorSize, p.Sequence)
+		if err != nil {
+			return err
+		}
+		p.Sequence++
+		p.Offset += uint64(len(raw))
+		for len(raw) > 0 {
+			k := min(len(raw), imageBlock-len(buf))
+			buf = append(buf, raw[:k]...)
+			raw = raw[k:]
+			if len(buf) == imageBlock || p.Offset == r.cursor && len(raw) == 0 {
+				stored := s.compress(buf)
+				if len(out)+4+len(stored) > MaxImageDelta {
+					return ErrJournalGap
+				}
+				out = binary.LittleEndian.AppendUint32(out, uint32(len(stored)))
+				out = append(out, stored...)
+				buf = buf[:0]
+			}
+		}
+	}
+	if p.Sequence != r.nextSequence || uint64(len(out)-payload) >= length {
+		return ErrJournalGap
+	}
+	binary.LittleEndian.PutUint32(out[start+17:], uint32(len(out)-payload))
+	*d = out
+	return nil
+}
+
+// Size only the candidate read from the prefix. The normal scanner
+// authenticates the whole record, including its sequence, before use.
+func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, seq uint64) ([]byte, error) {
+	if s.capacity-at < RecoveryJournalRecordPrefixSize {
+		return nil, ErrJournalGap
+	}
+	if at-s.start+RecoveryJournalRecordPrefixSize > uint64(len(s.buffer)) {
+		if err := s.fill(at, RecoveryJournalRecordPrefixSize); err != nil {
+			return nil, err
+		}
+	}
+	b := s.buffer[at-s.start:]
+	body := uint64(binary.LittleEndian.Uint32(b[28:]))
+	switch binary.LittleEndian.Uint16(b[4:]) {
+	case RecoveryRecordKindPut, RecoveryRecordKindDelete:
+		body += uint64(binary.LittleEndian.Uint32(b[24:]))
+	}
+	n, ok := checkedRecoveryPadRaw(sector, RecoveryJournalRecordPrefixSize+body+RecoveryJournalRecordTrailerSize)
+	if !ok || n <= 0 || uint64(n) > s.capacity-at {
+		return nil, ErrJournalGap
+	}
+	if n > len(b) {
+		if err := s.fill(at, n); err != nil {
+			return nil, err
+		}
+		b = s.buffer
+	}
+	_, got, err := scanRecoveryRecord(b[:n], sector, seq, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	if got != n {
+		return nil, ErrJournalGap
+	}
+	return b[:n], nil
 }
 
 // ImageInflater reuses at most one journal's worth of decoded bytes.

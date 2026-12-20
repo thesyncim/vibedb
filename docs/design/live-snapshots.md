@@ -210,8 +210,14 @@ mean raw bytes. A shorter block uses LZ4 block encoding. Zero lengths,
 oversized blocks and trailing bytes are invalid. The frame digest covers
 the stored representation.
 
-The publisher leaves an entry raw if the first block cannot save enough
-space for all block lengths. The next append must fit alongside the
-already packed entries before the publisher can pack it too. Restore
-uses one 64 KiB decode buffer in addition to the frame. The change reader
-can retain one decoded journal to resolve repeated keys across blocks.
+For entries already in the frame, the publisher looks for a block that
+can pay for every block length. Earlier blocks stay raw. If there is
+still too little room for an incoming journal, the publisher verifies
+each record and packs it directly into the frame. This uses reusable
+64 KiB buffers plus space for a single record if it is larger.
+
+A journal that needs generation translation across a columnar split
+still needs room for its raw suffix during translation. A group that
+does not fit after packing requires a new seed. Restore uses one 64 KiB
+decode buffer in addition to the frame. The change reader can retain one
+decoded journal to resolve repeated keys across blocks.

@@ -427,3 +427,20 @@ in memory. The median of three runs on an Apple M4 Max with two Go
 processors was 158 µs and 4,838 stored bytes per entry. Initial buffers
 and pool use contributed 307–400 B/op even though the reported allocation
 count rounded to zero. This excludes storage and network time.
+
+### Mixed journal contents
+
+With one journal of pseudorandom values and one of repeated values,
+`TestPackedMultiJournalCut` replayed the same 25,427,968 bytes in either
+table order. Random values first produced a 12,781,161-byte frame.
+Reversing the order produced 12,781,160 bytes. Both cases verify the
+restored files and the final values returned by the change reader.
+
+`BenchmarkJournalOverflowPack` reads, verifies and packs 994,816 bytes
+of mostly zero-filled journal records into a reusable buffer. The median
+of three warm runs was 393 µs, 5,316 output bytes, 0 B/op and 0 allocs/op
+on an Apple M4 Max with two Go processors. This excludes the initial
+allocation, WAL sync and network transfer. Records above 64 KiB may
+require additional read scratch. In three paired runs the separate
+in-memory `BenchmarkImagePack` median was 151 µs before and 151 µs after
+rounding to whole microseconds.

@@ -141,3 +141,91 @@ func TestImagePackPreservesDecisionAndHeader(t *testing.T) {
 		t.Fatal("trailing bytes")
 	}
 }
+
+func TestImagePackLateSavings(t *testing.T) {
+	var d ImageDelta
+	data, err := d.reserve("test.vjc.rjournal", recoveryJournalRegionStart, 0, 6*imageBlock+31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewPCG(45, 99))
+	for i := range data {
+		if i/imageBlock != 4 {
+			data[i] = byte(rng.Uint32())
+		}
+	}
+	want := bytes.Clone(data)
+	if err = d.compact(); err != nil || len(d) >= len(want) {
+		t.Fatal(len(d), err)
+	}
+	var z ImageInflater
+	_, _, _, got, err := z.Take(&d)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("late savings damaged raw prefix", err)
+	}
+}
+
+func packedStreamFixture(t testing.TB) (*RecoveryJournal, RecoveryPosition) {
+	t.Helper()
+	r, p, _ := imageBatchFixture(t, 1)
+	for _, n := range []int{32 << 10, 96 << 10, 48 << 10, 48 << 10} {
+		entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{7}, n)}}
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	return r, p
+}
+
+func TestImagePackStreamingValidation(t *testing.T) {
+	r, p := packedStreamFixture(t)
+	var d ImageDelta
+	if err := r.appendPacked(&d, "items", p); err != nil {
+		t.Fatal(err)
+	}
+	var z ImageInflater
+	_, _, _, data, err := z.Take(&d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, r.cursor-p.Offset)
+	if _, err := r.file.ReadAt(raw, int64(p.FileOffset())); err != nil || !bytes.Equal(raw, data) {
+		t.Fatal("wrong streamed bytes", err)
+	}
+	raw[len(raw)-1024] ^= 1
+	if _, err := r.file.WriteAt(raw, int64(p.FileOffset())); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.appendPacked(&d, "items", p); err == nil || len(d) != 0 {
+		t.Fatal("published partial journal", err, len(d))
+	}
+}
+
+func BenchmarkJournalOverflowPack(b *testing.B) {
+	r, p, _ := imageBatchFixture(b, 1)
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 48<<10)}}
+	for range 20 {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := r.Sync(false); err != nil {
+		b.Fatal(err)
+	}
+	var d ImageDelta
+	if err := r.appendPacked(&d, "items", p); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(r.cursor - p.Offset))
+	for b.Loop() {
+		d = d[:0]
+		if err := r.appendPacked(&d, "items", p); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(len(d)), "wire-B/op")
+}
