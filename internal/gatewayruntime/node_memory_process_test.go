@@ -328,6 +328,11 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	// (without it, calibration idle samples were near 1 GB against about
 	// 450 MB under the enforced bound).
 	t.Setenv("GOMEMLIMIT", "256MiB")
+	cursorLog := filepath.Join(t.TempDir(), "cursor-loss.log")
+	if err := os.WriteFile(cursorLog, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VIBEDB_QUALIFICATION_CURSOR_DIAGNOSTICS", cursorLog)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Minute)
 	defer cancel()
 	cluster := startNodeMemoryCluster(t, ctx, calibrationBound, nodeMemoryFillTables+2)
@@ -745,6 +750,11 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	}
 	// A shed or refused shard statement is not re-run on another replica.
 	if retries != 0 {
+		if samples, err := os.ReadFile(cursorLog); err != nil {
+			t.Errorf("reading cursor diagnostics: %v", err)
+		} else if len(samples) != 0 {
+			t.Logf("cursor loss samples:\n%s", samples)
+		}
 		t.Errorf("gateway retried %.0f operations (lost cursor %.0f, serving fence %.0f, stale route %.0f)", retries, cursor-cursorBefore, fence-fenceBefore, retries-(cursor-cursorBefore)-(fence-fenceBefore))
 	}
 	if recovered.Load() != shedLarge.Load()+shedScans.Load() {

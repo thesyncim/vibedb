@@ -212,6 +212,9 @@ func sentinelFor(kind shardservice.ErrorKind) error {
 
 // shardError builds the typed error for an error-frame response.
 func shardError(resp *shardservice.ShardResponse) *ShardError {
+	if resp.ErrorKind == shardservice.ErrorCursorLost {
+		recordCursorLoss("shard_cursor_lost", nil, nil, nil)
+	}
 	result := &ShardError{Kind: resp.ErrorKind, Message: resp.ErrorMessage, sentinel: sentinelFor(resp.ErrorKind)}
 	if diagnostic, ok := resp.SQLDiagnostic(); ok {
 		result.Message = diagnostic.Message

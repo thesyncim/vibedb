@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -254,9 +258,42 @@ func TestSQLCursorStepPreservesMemoryRefusal(t *testing.T) {
 		t.Fatal(err, client.data)
 	}
 
-	client.failure = fmt.Errorf("local admission: %w", resourceguard.ErrMemoryWatermarkExceeded)
+	client.refusal = shardservice.ReplicatedRefusalUnauthorized
 	_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
-	if !errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded) || errors.Is(err, ErrSQLCursorLost) || client.data != 2 {
+	if !errors.Is(err, ErrReplicatedUnauthorized) || errors.Is(err, ErrSQLCursorLost) || client.data != 2 {
 		t.Fatal(err, client.data)
+	}
+
+	for i, cause := range []error{resourceguard.ErrMemoryWatermarkExceeded, nodemem.ErrQueryShed,
+		nodemem.ErrConnectionMemory, ErrReplicatedUnauthorized} {
+		client.failure = fmt.Errorf("local admission: %w", cause)
+		_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
+		if !errors.Is(err, cause) || errors.Is(err, ErrSQLCursorLost) || client.data != 3+i {
+			t.Fatal(err, client.data)
+		}
+	}
+}
+
+func TestSQLCursorStepBoundedDiagnostics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "loss")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VIBEDB_QUALIFICATION_CURSOR_DIAGNOSTICS", path)
+	before := cursorLossSamples.Swap(0)
+	defer cursorLossSamples.Store(before)
+	recordCursorLoss("transport", &sqlCursorPin{member: 2}, nil, fmt.Errorf("private text: %w", context.DeadlineExceeded))
+	shardError(shardservice.NewErrorResponse(shardservice.ErrorCursorLost, "private text"))
+	for range 24 {
+		recordCursorLoss("unexpected_reply", nil, &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalStaleFence}, nil)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if strings.Count(text, "\n") != 16 || strings.Contains(text, "private") || !strings.Contains(text, "cause=deadline") ||
+		!strings.Contains(text, "stage=shard_cursor_lost") || !strings.Contains(text, "refusal=1 ") {
+		t.Fatalf("cursor diagnostics: %q", text)
 	}
 }

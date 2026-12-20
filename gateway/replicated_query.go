@@ -207,6 +207,7 @@ type sqlCursorPin struct {
 // loses the cursor; the statement then fails with a retryable error.
 func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, size int, pin *sqlCursorPin) (*shardservice.ShardResponse, []query.Cell, error) {
 	if pin.member == 0 {
+		recordCursorLoss("missing_pin", pin, nil, nil)
 		return nil, nil, ErrSQLCursorLost
 	}
 	call := getReplicatedCall()
@@ -225,21 +226,27 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 		}
 		// A transport can return an admission error directly. Replaying a
 		// shed statement from page one increases pressure on the same node.
+		var diagnostic interface{ SQLState() string }
 		if isReplicatedResourceRefusal(err) || errors.Is(err, resourceguard.ErrResourceWatermarkExceeded) ||
-			errors.Is(err, nodemem.ErrQueryMemory) || errors.Is(err, nodemem.ErrQueryShed) {
+			errors.Is(err, nodemem.ErrQueryMemory) || errors.Is(err, nodemem.ErrQueryShed) ||
+			errors.Is(err, ErrReplicatedUnauthorized) ||
+			(errors.As(err, &diagnostic) && diagnostic.SQLState() == nodemem.SQLStateOutOfMemory) {
 			return nil, nil, err
 		}
+		recordCursorLoss("transport", pin, nil, err)
 		return nil, nil, errors.Join(ErrSQLCursorLost, err)
 	}
 	if reply == nil {
+		recordCursorLoss("empty_reply", pin, nil, nil)
 		return nil, nil, ErrSQLCursorLost
 	}
 	response := &reply.Response
-	if validReplicatedTerminalWithoutState(response) && response.Refusal.ResourcePressure() {
+	if validReplicatedTerminalWithoutState(response) {
 		return nil, nil, replicatedResponseRefusal(response)
 	}
 	if response.Kind != shardservice.ReplicatedQueryResult || reply.SQL == nil ||
 		!validReplicatedResponseState(response) || response.State.Fence.Group != route.Group {
+		recordCursorLoss("unexpected_reply", pin, response, nil)
 		return nil, nil, ErrSQLCursorLost
 	}
 	result := reply.SQL
