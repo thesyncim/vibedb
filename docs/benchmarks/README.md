@@ -180,7 +180,12 @@ directory began growing in blocks of 256 frames. Warm pins used 0 B/op.
 | `BenchmarkArchivedAbortAfterParentRemoval` (simulated remote reply) | 2,318 ns | 0 | 0 |
 | `BenchmarkSplitAbortReceipt` (in-memory receipt) | 167 ns | 0 | 0 |
 | `BenchmarkScanFenceValidation` (excludes ReadIndex) | 6.27 ns | 0 | 0 |
-| `BenchmarkVoterSeedStream` (1 MiB sender to `io.Discard`) | 699 µs | 16,619 | 198 |
+| `BenchmarkVoterSeedStream` (1 MiB sender to `io.Discard`) | 710 µs | 10,818 | 134 |
+
+The voter sender measured 134 allocations per seed, down from 198 with
+separate path checks and Go file objects. Three 100-iteration runs ranged
+from 661 to 782 µs. The previous 699 µs sample falls inside that range.
+The benchmark excludes network transfer and receiver disk syncs.
 
 `BenchmarkSnapshotPeer/Cold` fetched a 1 MiB seed in one GET instead of
 three. Allocations fell from 394 to 224 and allocated bytes from 50,055

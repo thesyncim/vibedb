@@ -281,3 +281,17 @@ func TestVoterSeedScope(t *testing.T) {
 		}
 	}
 }
+
+func TestVoterSenderRejectsLinkedKey(t *testing.T) {
+	src, c := voterFixture(t)
+	key := c.NodeManifests[1].Key
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(c.Roots, key); err != nil {
+		t.Skip(err)
+	}
+	if err := writeVoterFiles(io.Discard, src, c, 1); err == nil {
+		t.Fatal("followed linked key")
+	}
+}

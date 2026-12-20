@@ -237,33 +237,20 @@ func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) erro
 	block := dbimage.BorrowBlock()
 	defer block.Release()
 	buf := block[:]
-	write := func(path string, info fs.FileInfo) error {
+	write := func(path string) error {
 		name, e := filepath.Rel(root, path)
-		if e != nil || !voterFileAllowed(name, i+1) || !info.Mode().IsRegular() {
+		if e != nil || !voterFileAllowed(name, i+1) {
 			return fmt.Errorf("invalid voter file %s", path)
 		}
-		f, e := os.Open(path)
-		if e != nil {
-			return e
-		}
-		defer f.Close()
-		if e = t.WriteHeader(&tar.Header{Name: filepath.ToSlash(name), Mode: 0600, Size: info.Size()}); e != nil {
-			return e
-		}
-		_, e = io.CopyBuffer(t, struct{ io.Reader }{f}, buf)
-		return e
+		return writeVoterMember(t, path, filepath.ToSlash(name), buf)
 	}
 	// No client keys, other member keys, or the standalone source image.
 	for _, p := range []string{node.Certificate, node.Key, node.GatewayCertificate, node.GatewayKey, c.Roots, c.AuthorizationPolicy, c.DurableAckKey, c.CatalogPath, devPhysicalControlPath(c, i), filepath.Join(root, "initial-node-directory.vibejson"), filepath.Join(root, fmt.Sprintf("catalog-genesis-node-%d.vibejson", i+1))} {
-		info, e := os.Lstat(p)
-		if e != nil {
-			return e
-		}
-		if e = write(p, info); e != nil {
+		if e := write(p); e != nil {
 			return e
 		}
 	}
-	err := filepath.Walk(filepath.Dir(node.ServeManifest), func(p string, f fs.FileInfo, e error) error {
+	err := filepath.WalkDir(filepath.Dir(node.ServeManifest), func(p string, f fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -277,7 +264,7 @@ func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) erro
 			}
 			return t.WriteHeader(&tar.Header{Name: filepath.ToSlash(name), Typeflag: tar.TypeDir, Mode: 0700})
 		}
-		return write(p, f)
+		return write(p)
 	})
 	if err != nil {
 		return err
