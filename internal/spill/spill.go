@@ -98,23 +98,10 @@ func (f *File) Create(dir string) error {
 	if !Supported {
 		return ErrUnsupported
 	}
-	if dir == "" {
-		dir = os.TempDir()
+	if err := f.handle.create(dir); err != nil {
+		return err
 	}
-	if !f.openAnonymous(dir) {
-		var buf [512]byte
-		name := append(buf[:0], dir...)
-		if len(name) == 0 || name[len(name)-1] != os.PathSeparator {
-			name = append(name, os.PathSeparator)
-		}
-		name = append(name, filePrefix...)
-		name = strconv.AppendInt(name, int64(os.Getpid()), 10)
-		name = append(name, '-')
-		name = strconv.AppendUint(name, sequence.Add(1), 10)
-		if err := f.openScratch(name); err != nil {
-			return err
-		}
-	}
+	f.file = &f.handle
 	f.err = nil
 	f.end = 0
 	f.touched.Store(0)
@@ -593,5 +580,26 @@ func (x *Index) grow() error {
 		x.file.unmap(x.mem)
 	}
 	x.fileOff, x.mem, x.slots, x.used = off, mem, slots, x.live
+	return nil
+}
+
+func (f *fileHandle) create(dir string) error {
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	if !f.openAnonymous(dir) {
+		var buf [512]byte
+		name := append(buf[:0], dir...)
+		if len(name) == 0 || name[len(name)-1] != os.PathSeparator {
+			name = append(name, os.PathSeparator)
+		}
+		name = append(name, filePrefix...)
+		name = strconv.AppendInt(name, int64(os.Getpid()), 10)
+		name = append(name, '-')
+		name = strconv.AppendUint(name, sequence.Add(1), 10)
+		if err := f.openScratch(name); err != nil {
+			return err
+		}
+	}
 	return nil
 }

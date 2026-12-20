@@ -9,7 +9,7 @@ import (
 
 // Try an unnamed inode first. O_EXCL prevents linking it into a directory.
 // Filesystems without O_TMPFILE support use the exclusive create/unlink path.
-func (f *File) openAnonymous(dir string) bool {
+func (f *fileHandle) openAnonymous(dir string) bool {
 	// openat consumes the NUL-terminated pathname synchronously. Keep common
 	// paths on the stack, using the ordinary fallback for long paths.
 	var path [512]byte
@@ -27,8 +27,7 @@ func (f *File) openAnonymous(dir string) bool {
 		if errno != 0 {
 			return false
 		}
-		f.handle.fd = int(fd)
-		f.file = &f.handle
+		f.fd = int(fd)
 		return true
 	}
 }

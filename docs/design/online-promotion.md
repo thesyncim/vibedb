@@ -54,8 +54,10 @@ reconnect. By default all three voters run on the candidate host. You can
   extend the mirror journal's capacity.
 - Budget **1 MiB of retention memory per tracked table**. When records
   and boundaries no longer fit together, the source moves records to a
-  private file in the process temporary directory. It unlinks the file
-  before writing data. When an acknowledgement leaves at most 64 KiB
+  private file in the process temporary directory. Linux uses an unnamed
+  file when the filesystem supports it. Otherwise the source creates
+  the file exclusively and unlinks it before writing data.
+  When an acknowledgement leaves at most 64 KiB
   pending, the source moves those bytes back to its existing copy buffer
   and closes the file. Repeated spills reuse that 64 KiB buffer if it
   has not grown between spills. This also works when a new split captured the same

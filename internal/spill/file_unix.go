@@ -13,7 +13,7 @@ import (
 // Scratch operations don't need the poller or an os.File per transaction.
 type fileHandle struct{ fd int }
 
-func (f *File) openScratch(name []byte) error {
+func (f *fileHandle) openScratch(name []byte) error {
 	// Both calls consume the path synchronously.
 	path := byteview.String(name)
 	var fd int
@@ -37,8 +37,7 @@ func (f *File) openScratch(name []byte) error {
 		_ = unix.Close(fd)
 		return fmt.Errorf("spill: unlink scratch file: %w", err)
 	}
-	f.handle.fd = fd
-	f.file = &f.handle
+	f.fd = fd
 	return nil
 }
 

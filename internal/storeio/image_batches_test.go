@@ -6,6 +6,8 @@ import (
 	"os"
 	"runtime"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/spill"
 )
 
 func imageBatchFixture(t testing.TB, count int) (*RecoveryJournal, RecoveryPosition, []byte) {
@@ -352,7 +354,7 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 				t.Fatal("spill budget", s.tail, cap(s.raw))
 			}
 			f := s.file
-			if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 				t.Fatal("scratch still linked", err)
 			}
 			switch mode {
@@ -408,7 +410,7 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 				}
 				s.Close()
 			}
-			if _, err := f.Stat(); err == nil || s.file != nil {
+			if _, err := f.ReadAt([]byte{0}, 0); err == nil || s.file != nil {
 				t.Fatal("spill still open")
 			}
 		})
@@ -482,19 +484,16 @@ func BenchmarkImageSplitReclaim(b *testing.B) {
 			p := RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 1}, Offset: prefix}
 			b.ReportAllocs()
 			for range b.N {
-				f, err := os.CreateTemp(dir, "scratch")
+				f, err := spill.OpenScratch(dir)
 				if err != nil {
-					b.Fatal(err)
-				}
-				if err = os.Remove(f.Name()); err != nil {
-					f.Close()
 					b.Fatal(err)
 				}
 				if _, err = f.WriteAt(s.raw[:cap(s.raw)], prefix); err != nil {
 					f.Close()
 					b.Fatal(err)
 				}
-				s.file = f
+				s.scratch = f
+				s.file = &s.scratch
 				s.spilled.Store(true)
 				s.raw = s.raw[:cap(s.raw)]
 				s.tail = prefix + n
@@ -601,5 +600,36 @@ func BenchmarkImageSplitRepeatedSpill(b *testing.B) {
 		if s.file != nil || len(s.raw) != 0 {
 			b.Fatal("spill still pending")
 		}
+	}
+}
+
+func TestImageSplitDetachedClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unlink of open files")
+	}
+	s, _, _ := splitSpillFixture(t)
+	if s.file == nil {
+		t.Fatal("missing spill")
+	}
+	old := s.detach()
+	defer old.Close()
+	// The next capture can acquire the writer lock before the previous
+	// acknowledgement closes the detached file.
+	fresh, err := spill.OpenScratch("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scratch = fresh
+	s.file = &s.scratch
+	s.spilled.Store(true)
+	if _, err = s.file.WriteAt([]byte("next"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf [4]byte
+	if _, err = s.file.ReadAt(buf[:], 0); err != nil || string(buf[:]) != "next" {
+		t.Fatal(buf, err)
 	}
 }

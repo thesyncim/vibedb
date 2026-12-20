@@ -2,4 +2,4 @@
 
 package spill
 
-func (*File) openAnonymous(string) bool { return false }
+func (*fileHandle) openAnonymous(string) bool { return false }

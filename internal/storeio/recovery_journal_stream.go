@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
+
+	"github.com/thesyncim/vibedb/internal/spill"
 )
 
 const recoveryReadWindowBytes = 64 << 10
@@ -15,6 +17,7 @@ const recoveryReadWindowBytes = 64 << 10
 // the record they are consuming by using the journal's append workspace.
 type recoveryRecordStream struct {
 	file     *os.File
+	scratch  *spill.Scratch
 	capacity uint64
 	start    uint64
 	buffer   []byte
@@ -98,6 +101,11 @@ func (s *recoveryRecordStream) fillFrom(cursor uint64, needed int, base int64) e
 	end := min(cap(s.buffer), max(recoveryReadWindowBytes, needed), int(s.capacity-cursor))
 	previous := len(s.buffer)
 	s.buffer = s.buffer[:end]
-	_, err := readFullAt(s.file, s.buffer[previous:], base+int64(cursor)+int64(previous))
+	off := base + int64(cursor) + int64(previous)
+	if s.scratch != nil {
+		_, err := s.scratch.ReadAt(s.buffer[previous:], off)
+		return err
+	}
+	_, err := readFullAt(s.file, s.buffer[previous:], off)
 	return err
 }

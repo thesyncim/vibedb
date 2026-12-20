@@ -5,6 +5,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/spill"
 )
 
 const splitRetentionBytes = 1 << 20
@@ -24,7 +26,8 @@ type ImageSplit struct {
 	mu         sync.Mutex
 	closed     bool
 	spilled    atomic.Bool
-	file       *os.File
+	scratch    spill.Scratch
+	file       *spill.Scratch
 	head, tail int
 	through    uint64
 }
@@ -50,18 +53,16 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 		s.mu.Unlock()
 		// Final close can wait for filesystem work. Let the next split
 		// proceed once the file is detached.
-		if f != nil {
-			f.Close()
-		}
+		f.Close()
 	}
 }
 
 // reclaim runs under mu. A frame can finish syncing just after Capture
 // copied its last record. Keep the split boundary for replay, but close
 // the file if the remaining suffix fits in the existing transfer buffer.
-func (s *ImageSplit) reclaim(ack uint64) *os.File {
+func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
 	if s.file == nil {
-		return nil
+		return spill.Scratch{}
 	}
 	base := ack >> 16
 	if base >= s.through {
@@ -71,11 +72,11 @@ func (s *ImageSplit) reclaim(ack uint64) *os.File {
 	s.trim(base, (ack&0xffff)*RecoveryJournalMinSectorSize)
 	n := s.tail - s.head
 	if n > len(s.raw) {
-		return nil
+		return spill.Scratch{}
 	}
 	if n > 0 {
 		if _, err := s.file.ReadAt(s.raw[:n], int64(s.head)); err != nil {
-			return nil // Append will detect missing scratch and request a new seed.
+			return spill.Scratch{} // Append will detect missing scratch and request a new seed.
 		}
 	}
 	s.raw = s.raw[:n]
@@ -152,9 +153,8 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	s.pending = true
 	// An acknowledgement before spilled.Store(true) skipped the mutex.
 	if latest := s.ack.Load(); latest != ack && s.file != nil {
-		if f := s.reclaim(latest); f != nil {
-			f.Close()
-		}
+		f := s.reclaim(latest)
+		f.Close()
 	}
 }
 
@@ -167,8 +167,9 @@ func (s *ImageSplit) Close() {
 	s.mu.Unlock()
 }
 
-func (s *ImageSplit) detach() *os.File {
-	f := s.file
+func (s *ImageSplit) detach() spill.Scratch {
+	f := s.scratch
+	s.scratch = spill.Scratch{}
 	s.file = nil
 	s.head, s.tail = 0, 0
 	s.spilled.Store(false)
@@ -177,7 +178,8 @@ func (s *ImageSplit) detach() *os.File {
 
 func (s *ImageSplit) release() {
 	if s.file != nil {
-		s.detach().Close()
+		f := s.detach()
+		f.Close()
 	}
 }
 
@@ -208,18 +210,14 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 		if old+n > MaxImageDelta {
 			return false
 		}
-		f, err := os.CreateTemp("", "vibedb-split-*")
+		f, err := spill.OpenScratch("")
 		if err != nil {
 			return false
 		}
-		if os.Remove(f.Name()) != nil {
-			f.Close()
-			os.Remove(f.Name())
-			return false
-		}
-		s.file = f
+		s.scratch = f
+		s.file = &s.scratch
 		s.spilled.Store(true)
-		if _, err := f.WriteAt(s.raw, 0); err != nil {
+		if _, err := s.file.WriteAt(s.raw, 0); err != nil {
 			return false
 		}
 		s.tail = old
@@ -419,7 +417,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 			if s.file == nil {
 				memory = s.raw[at:stop]
 			}
-			err = packed.splitWindow(s.file, int64(s.head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
+			err = packed.splitWindow(nil, s.file, int64(s.head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
 		} else {
 			err = appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings)
 		}
@@ -443,7 +441,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		return dst, ErrJournalGap
 	}
 	if packed.s != nil {
-		if err = packed.splitWindow(r.file, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
+		if err = packed.splitWindow(r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
 			return dst, err
 		}
 		return dst, packed.finish(d)
@@ -456,9 +454,9 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 
 // splitWindow translates one record at a time in private read scratch.
 // In-memory retention must remain byte-identical for a retry.
-func (a *packedAppend) splitWindow(file *os.File, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
-	stream := recoveryRecordStream{file: file, capacity: uint64(length), buffer: a.s.read[:0]}
-	if file == nil {
+func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
+	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.s.read[:0]}
+	if file == nil && scratch == nil {
 		stream.buffer = memory
 	}
 	for at := uint64(0); at < stream.capacity; {
@@ -466,7 +464,7 @@ func (a *packedAppend) splitWindow(file *os.File, base int64, memory []byte, len
 		if err != nil {
 			return err
 		}
-		if file == nil {
+		if file == nil && scratch == nil {
 			raw = append(a.s.read[:0], raw...)
 		}
 		// Appending the previous block may have moved the marker.
