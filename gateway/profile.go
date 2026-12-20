@@ -94,6 +94,11 @@ type Profile struct {
 	// also caps retained grouped-finalization state and its completed output.
 	MaxAggregateRows  uint64
 	MaxAggregateBytes uint64
+	// WorkMemBytes and TempFileLimitBytes carry the session's work_mem and
+	// temp_file_limit to shard cursors: zero selects the shard default, -1
+	// lifts the bound.
+	WorkMemBytes       int64
+	TempFileLimitBytes int64
 
 	// MaxWorkerAggregateBytes caps grouped state on each reducer worker. It is
 	// independent of the coordinator output cap; zero inherits MaxAggregateBytes.

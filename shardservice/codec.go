@@ -1333,7 +1333,7 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 		}
 	}
 	if req.Cursor.present() {
-		if err := add(1 + 1 + 4 + 8); err != nil {
+		if err := add(1 + 1 + 4 + 8 + 8 + 8); err != nil {
 			return 0, err
 		}
 	}
@@ -2034,6 +2034,8 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u8(uint8(req.Cursor.Op))
 		e.u32(req.Cursor.PageBytes)
 		e.u64(req.Cursor.ID)
+		e.u64(uint64(req.Cursor.WorkMemBytes))
+		e.u64(uint64(req.Cursor.TempFileLimitBytes))
 	}
 	return e.err
 }
@@ -2425,6 +2427,8 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		req.Cursor.Op = SQLCursorOp(d.u8())
 		req.Cursor.PageBytes = d.u32()
 		req.Cursor.ID = d.u64()
+		req.Cursor.WorkMemBytes = int64(d.u64())
+		req.Cursor.TempFileLimitBytes = int64(d.u64())
 		if d.bad() || !req.Cursor.present() || !validSQLCursorRequest(req) {
 			return errBadSQLCursor
 		}

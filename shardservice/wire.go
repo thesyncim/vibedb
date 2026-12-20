@@ -768,6 +768,14 @@ type SQLCursorRequest struct {
 	Op        SQLCursorOp
 	PageBytes uint32
 	ID        uint64
+	// WorkMemBytes bounds the cursor's intermediate and aggregate state
+	// before it spills (the session's work_mem). Zero selects the shard default and
+	// -1 leaves only the node memory bound. Only an Open carries it.
+	WorkMemBytes int64
+	// TempFileLimitBytes bounds the cursor's live spill files (the
+	// session's temp_file_limit). Zero selects the engine default and -1
+	// disables the quota. Only an Open carries it.
+	TempFileLimitBytes int64
 }
 
 func (c SQLCursorRequest) present() bool { return c.Op != SQLCursorNone }
@@ -777,11 +785,11 @@ func (c SQLCursorRequest) canonical() bool {
 	case SQLCursorNone:
 		return c == SQLCursorRequest{}
 	case SQLCursorOpen:
-		return c.ID == 0 && c.PageBytes != 0
+		return c.ID == 0 && c.PageBytes != 0 && c.WorkMemBytes >= -1 && c.TempFileLimitBytes >= -1
 	case SQLCursorNext:
-		return c.ID != 0 && c.PageBytes != 0
+		return c.ID != 0 && c.PageBytes != 0 && c.WorkMemBytes == 0 && c.TempFileLimitBytes == 0
 	case SQLCursorClose:
-		return c.ID != 0
+		return c.ID != 0 && c.PageBytes == 0 && c.WorkMemBytes == 0 && c.TempFileLimitBytes == 0
 	}
 	return false
 }

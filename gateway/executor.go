@@ -1490,8 +1490,9 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	transport, paged := e.client.(*ReplicatedSQLTransport)
 	if paged = paged && call.req.CursorEligible(); paged {
 		opctx = context.WithValue(opctx, sqlCursorPinKey{}, &sqlCursorPin{})
-		call.req.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorOpen, PageBytes: shardPageBytes}
-		defer func() { call.req.Cursor = shardservice.SQLCursorRequest{} }()
+		open := call.req.Cursor
+		call.req.Cursor.Op, call.req.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
+		defer func() { call.req.Cursor = open }()
 	}
 	if typedClient, ok := e.client.(interface {
 		DoTyped(context.Context, string, *shardservice.ShardRequest) (*shardservice.ShardResponse, []query.Cell, error)

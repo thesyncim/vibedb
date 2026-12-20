@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -145,5 +146,30 @@ func TestReplicatedSQLCursorReplicaLossRestartsStatement(t *testing.T) {
 	}
 	if len(seen) != rows || res.Retries == 0 {
 		t.Fatalf("rows=%d retries=%d, want %d rows after a restart", len(seen), res.Retries, rows)
+	}
+}
+
+// work_mem and temp_file_limit travel with a cursor Open: a sort that must
+// spill past a tiny temp_file_limit fails with PostgreSQL's 53400, and the
+// same sort runs when the limit is lifted.
+func TestReplicatedSQLCursorCarriesSessionSpillLimits(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	seedCursorRows(t, h, 600)
+	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := Query{SQL: `SELECT id, v FROM messages ORDER BY v DESC`, Class: ClassBatch}
+	profile := h.executor.profileFor(ClassBatch)
+	profile.WorkMemBytes, profile.TempFileLimitBytes = 64<<10, 1024
+	_, err = h.executor.queryWithProfile(ctx, q, profile)
+	var coded interface{ SQLState() string }
+	if !errors.As(err, &coded) || coded.SQLState() != "53400" || !strings.Contains(err.Error(), "temp_file_limit") {
+		t.Fatalf("spill past temp_file_limit = %v, want 53400", err)
+	}
+	profile.TempFileLimitBytes = -1
+	res, err := h.executor.queryWithProfile(ctx, q, profile)
+	if err != nil || len(res.Rows) != 600 {
+		t.Fatalf("unlimited spill: %v rows, %v", res, err)
 	}
 }

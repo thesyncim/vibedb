@@ -104,7 +104,7 @@ func (transport *ReplicatedSQLTransport) DoBatches(ctx context.Context, address 
 	}
 	step := *req
 	step.RowBatch = shardservice.RowBatchRequest{}
-	step.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorOpen, PageBytes: req.RowBatch.BatchBytes}
+	step.Cursor.Op, step.Cursor.PageBytes = shardservice.SQLCursorOpen, req.RowBatch.BatchBytes
 	pin := &sqlCursorPin{}
 	pinned := context.WithValue(ctx, sqlCursorPinKey{}, pin)
 	first, err := transport.Do(pinned, address, &step)

@@ -16,9 +16,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
 // A shard cursor serves one read-only statement in pages from a single
@@ -311,10 +311,14 @@ func (server *ReplicatedServer) openSQLCursor(
 	c.cancel.Reset()
 	c.cancel.BindDone(ctx.Done())
 	defer c.cancel.BindDone(nil)
+	working := int64(sqlCursorWorkingBytes)
+	if limit := inner.Cursor.WorkMemBytes; limit != 0 {
+		working = limit
+	}
 	options := query.ExecOptions{
 		Cancel: &c.cancel, ResultRows: -1, ResultBytes: -1,
-		MemoryBytes: sqlCursorWorkingBytes, IntermediateBytes: sqlCursorWorkingBytes,
-		AggregateBytes: sqlCursorWorkingBytes, Extensions: extensions,
+		MemoryBytes: sqlCursorWorkingBytes, IntermediateBytes: working, AggregateBytes: working,
+		SpillBytes: inner.Cursor.TempFileLimitBytes, Extensions: extensions,
 	}
 	c.memory.Begin(nodemem.Installed())
 	if c.memory.Active() {
