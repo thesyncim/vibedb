@@ -290,6 +290,11 @@ jobs:
           command -v psql
           VIBEDB_PHYSICAL_TEST_SHARD_BINARY="${shard_binary}" \
             go test -count=1 -timeout=5m -run '^(TestPromotion.*|TestSnapshot.*|TestJournal.*|TestCutoverColumnarRewriteBeforeFence|TestVoter.*|TestColumnarIncrementalMirror|TestPropertyGraphPromotionRefusesBeforeFence)$' ./cmd/vibedb ./snapshot
+      - name: Verify incremental replay across columnar checkpoints
+        run: >-
+          go test -count=1 -timeout=5m
+          -run '^(TestImageSplitAcknowledgedCheckpoint|TestImageSplitCheckpointReplay|TestColumnarImageCheckpoint|TestColumnarAcknowledgedCheckpointInGroup|TestDirectSplitDecisions)$'
+          ./internal/storeio ./store/durable ./sql/driver
       - name: Promote across three isolated voter filesystems
         shell: bash
         run: |

@@ -308,3 +308,58 @@ func BenchmarkColumnarCommitOnly(b *testing.B) {
 		}
 	}
 }
+
+func TestColumnarAcknowledgedCheckpointInGroup(t *testing.T) {
+	ctx := t.Context()
+	s := pagedProcedureSession(t, true, 0)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := s.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"left_items", "right_items"} {
+		exec("CREATE TABLE " + name + " (id BIGINT PRIMARY KEY) USING columnar")
+	}
+	var c JournalCursor
+	if err := c.Stage(ctx, s, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	read := func() {
+		t.Helper()
+		_, _, data, err := c.ReadCut(ctx)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("missing incremental cut: %v", err)
+		}
+		c.Advance()
+	}
+	exec("INSERT INTO left_items (id) VALUES (1)")
+	read()
+	var left *journalMember
+	for i := range c.members {
+		if c.members[i].table == c.db.tables["left_items"].collection {
+			left = &c.members[i]
+		}
+	}
+	if left == nil || left.pos.Offset == 0 {
+		t.Fatal("no left journal")
+	}
+	before := left.columnar.replica
+	if err := left.table.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if left.table.ImagePosition().Offset != 0 {
+		t.Fatal("checkpoint did not recycle")
+	}
+	exec("INSERT INTO right_items (id) VALUES (1)")
+	read()
+	if left.pos.Offset != 0 || left.columnar.replica != before {
+		t.Fatal("checkpoint advanced the replica")
+	}
+	exec("INSERT INTO left_items (id) VALUES (2)")
+	read()
+	if left.columnar.replica.Sequence != before.Sequence+1 {
+		t.Fatal("lost subsequent mutation")
+	}
+}

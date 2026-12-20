@@ -293,7 +293,7 @@ func sameImageWindow(a, b RecoveryJournalHeader) bool {
 // Conditional prepares require a matching decision in this same cut.
 func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader) (RecoveryPosition, error) {
 	end := r.Position()
-	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence <= p.Sequence {
+	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence < p.Sequence {
 		return dst, ErrJournalGap
 	}
 	if dst.Header.StoreID != end.Header.StoreID || dst.Header.JournalID != end.Header.JournalID || dst.Header.SectorSize != end.Header.SectorSize {
@@ -316,9 +316,20 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		if s.file != nil {
 			retained = s.tail - s.head
 		}
+		// An unrelated table can force a group cut just after this table
+		// recycled an already acknowledged journal. Only the source window
+		// changed. Require the exact confirmed boundary before emitting
+		// nothing and preserving the mirror's previous physical position.
+		if end.Sequence == p.Sequence && len(windows) == 1 && retained == 0 &&
+			end.Offset == 0 && end.Generation == p.Generation &&
+			windows[0].end == p.Offset && windows[0].generation == p.Generation &&
+			windows[0].sequence == p.Sequence && p.Header.StoreID == end.Header.StoreID &&
+			p.Header.JournalID == end.Header.JournalID && p.Header.SectorSize == end.Header.SectorSize {
+			return dst, nil
+		}
 		p.Offset = 0
 	}
-	if p.Offset > end.Offset || (p.Offset == end.Offset && retained == 0) {
+	if end.Sequence == p.Sequence || p.Offset > end.Offset || (p.Offset == end.Offset && retained == 0) {
 		return dst, ErrJournalGap
 	}
 	n := uint64(retained) + end.Offset - p.Offset

@@ -47,7 +47,10 @@ reconnect. By default all three voters run on the candidate host. You can
   without losing pending batches. When the checkpoint covers the exact
   journal tip, the cursor keeps those batches until the publisher
   acknowledges them. A poll can replay them even before the next write.
-  A checkpoint adds no row or generation to the mirror. This does not
+  If the publisher already copied every write, a cut for another table
+  accepts the confirmed checkpoint without sending those writes again.
+  A missing or mismatched boundary still requires a new seed.
+  A checkpoint adds no row or generation to the mirror and does not
   extend the mirror journal's capacity.
 - Budget **1 MiB of retention memory per tracked table**. When records
   and boundaries no longer fit together, the source moves records to a

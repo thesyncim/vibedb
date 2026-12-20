@@ -213,3 +213,58 @@ func BenchmarkImageCheckpointReplay(b *testing.B) {
 		}
 	}
 }
+
+func acknowledgedCheckpoint(t testing.TB) (*ImageSplit, *RecoveryJournal, RecoveryPosition) {
+	t.Helper()
+	r, _, _ := imageBatchFixture(t, 1)
+	p := r.Position()
+	s := new(ImageSplit)
+	t.Cleanup(s.Close)
+	s.Acknowledge(p)
+	s.CaptureCheckpoint(r, p.Generation)
+	if err := r.Recycle(p.Generation, false); err != nil {
+		t.Fatal(err)
+	}
+	return s, r, p
+}
+
+func TestImageSplitAcknowledgedCheckpoint(t *testing.T) {
+	s, r, p := acknowledgedCheckpoint(t)
+	d := ImageDelta{1, 2, 3}
+	reject := func(pos RecoveryPosition) {
+		t.Helper()
+		if _, err := s.Append(&d, r, "table", pos, p, TxnMarkerHeader{}); err != ErrJournalGap {
+			t.Fatal("accepted invalid checkpoint", err)
+		}
+	}
+	reject(p)
+	s.Confirm(r, p.Generation)
+	bad := p
+	bad.Generation--
+	reject(bad)
+	bad = p
+	bad.Offset--
+	reject(bad)
+	bad = p
+	bad.Header.JournalID[0] ^= 1
+	reject(bad)
+	for range 2 {
+		got, err := s.Append(&d, r, "table", p, p, TxnMarkerHeader{})
+		if err != nil || got != p || !bytes.Equal(d, []byte{1, 2, 3}) {
+			t.Fatal(got, err, d)
+		}
+	}
+}
+
+func BenchmarkImageAcknowledgedCheckpoint(b *testing.B) {
+	s, r, p := acknowledgedCheckpoint(b)
+	s.Confirm(r, p.Generation)
+	var d ImageDelta
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := s.Append(&d, r, "table", p, p, TxnMarkerHeader{})
+		if err != nil || got != p || len(d) != 0 {
+			b.Fatal(got, err)
+		}
+	}
+}
