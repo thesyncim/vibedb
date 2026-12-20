@@ -544,14 +544,10 @@ func RecoverInlineStateRootWithFallback(
 	if err != nil {
 		return InlineSuperblock{}, StateRoot{}, -1, 0, err
 	}
-	info, err := file.Stat()
+	fileSize, err := recoveryFileSize(file)
 	if err != nil {
 		return InlineSuperblock{}, StateRoot{}, -1, 0, err
 	}
-	if info.Size() < 0 {
-		return InlineSuperblock{}, StateRoot{}, -1, 0, ErrSuperblockNotFound
-	}
-	fileSize := uint64(info.Size())
 	var selected InlineSuperblock
 	selectedSlot := -1
 	var catalogErr error
@@ -609,15 +605,12 @@ func ValidateInlineSuperblockForRecovery(
 			ErrRecoveryBufferTooSmall, len(pageScratch), root.State.MaxPageSize,
 		)
 	}
-	info, err := file.Stat()
+	fileSize, err := recoveryFileSize(file)
 	if err != nil {
 		return err
 	}
-	if info.Size() < 0 {
-		return ErrSuperblockNotFound
-	}
 	ok, err := validateInlineRecoveryCandidate(
-		file, root, uint64(info.Size()), pageScratch,
+		file, root, fileSize, pageScratch,
 	)
 	if err != nil {
 		return errors.Join(ErrSuperblockNotFound, err)
@@ -780,4 +773,17 @@ func sameImmutableInlineConfiguration(
 		left.State.IndexMaxDepth == right.State.IndexMaxDepth &&
 		left.State.MaterializationDamageGranule ==
 			right.State.MaterializationDamageGranule
+}
+
+// Recovery compares unsigned page bounds against the live descriptor,
+// never against the length advertised by an unverified root.
+func recoveryFileSize(file *os.File) (uint64, error) {
+	size, err := FileSize(file)
+	if err != nil {
+		return 0, err
+	}
+	if size < 0 {
+		return 0, ErrSuperblockNotFound
+	}
+	return uint64(size), nil
 }

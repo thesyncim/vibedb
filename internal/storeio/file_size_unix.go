@@ -1,6 +1,6 @@
 //go:build unix
 
-package durable
+package storeio
 
 import (
 	"os"
@@ -9,9 +9,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The writer owns the descriptor through the reclaim pass. Only the length
-// is needed, so avoid materializing an os.FileInfo for each tail trim.
-func reclaimFileSize(file *os.File) (int64, error) {
+// FileSize reads the live length without constructing os.FileInfo. The
+// caller must keep the file open until the descriptor operation returns.
+func FileSize(file *os.File) (int64, error) {
 	var stat unix.Stat_t
 	fd := int(file.Fd())
 	err := unix.Fstat(fd, &stat)

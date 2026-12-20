@@ -97,6 +97,10 @@ func validateRecoveredPageCatalog(
 	fileEnd uint64,
 	scratch []byte,
 ) (bool, error) {
+	if root.PageCatalogBytes == 0 {
+		err := validateEmptyCatalogIdentity(root)
+		return err == nil, err
+	}
 	_, err := openRecoveredPageCatalog(file, root, fileEnd, scratch)
 	return err == nil, err
 }
@@ -114,6 +118,13 @@ func OpenStatePageCatalog(
 	return openRecoveredPageCatalog(file, root, fileEnd, scratch)
 }
 
+func validateEmptyCatalogIdentity(root StateRoot) error {
+	if root.PageCatalogHead != (PageRef{}) || root.PageCatalogDigest != ([PageCatalogDigestSize]byte{}) {
+		return fmt.Errorf("%w: empty catalog has durable identity", ErrPageCatalogCorrupt)
+	}
+	return nil
+}
+
 func openRecoveredPageCatalog(
 	file *os.File,
 	root StateRoot,
@@ -121,12 +132,8 @@ func openRecoveredPageCatalog(
 	scratch []byte,
 ) (*CanonicalPageCatalog, error) {
 	if root.PageCatalogBytes == 0 {
-		if root.PageCatalogHead != (PageRef{}) ||
-			root.PageCatalogDigest != ([PageCatalogDigestSize]byte{}) {
-			return nil, fmt.Errorf(
-				"%w: empty catalog has durable identity",
-				ErrPageCatalogCorrupt,
-			)
+		if err := validateEmptyCatalogIdentity(root); err != nil {
+			return nil, err
 		}
 		return OpenCanonicalPageCatalog(nil)
 	}

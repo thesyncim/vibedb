@@ -1,10 +1,11 @@
 //go:build !unix
 
-package durable
+package storeio
 
 import "os"
 
-func reclaimFileSize(file *os.File) (int64, error) {
+// FileSize reads the live length of an open file.
+func FileSize(file *os.File) (int64, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return 0, err

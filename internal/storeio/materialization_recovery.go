@@ -107,14 +107,10 @@ func recoverMutableInlineStateRoot(
 		return MutableInlineRecovery{}, ErrMaterializationJournalConflict
 	}
 
-	info, err := file.Stat()
+	fileSize, err := recoveryFileSize(file)
 	if err != nil {
 		return MutableInlineRecovery{}, err
 	}
-	if info.Size() < 0 {
-		return MutableInlineRecovery{}, ErrSuperblockNotFound
-	}
-	fileSize := uint64(info.Size())
 
 	var journalRecords [materializationJournalCopies][MaterializationJournalSize]byte
 	for slot := range journalRecords {

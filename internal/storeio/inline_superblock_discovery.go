@@ -49,11 +49,11 @@ func DiscoverMutableInlineBootstrap(
 		return MutableInlineBootstrap{},
 			fmt.Errorf("%w: nil inline discovery file", ErrInvalidWrite)
 	}
-	info, err := file.Stat()
+	fileSize, err := recoveryFileSize(file)
 	if err != nil {
 		return MutableInlineBootstrap{}, err
 	}
-	if info.Size() < InlineSuperblockSize {
+	if fileSize < InlineSuperblockSize {
 		return MutableInlineBootstrap{}, ErrSuperblockNotFound
 	}
 
@@ -102,7 +102,6 @@ func DiscoverMutableInlineBootstrap(
 		return MutableInlineBootstrap{}, err
 	}
 
-	fileSize := uint64(info.Size())
 	for candidate := uint64(physicalPageQuantum); candidate <= uint64(^uint32(0)) && candidate <= fileSize-uint64(InlineSuperblockSize); candidate <<= 1 {
 		if err := consider(candidate, uint32(candidate)); err != nil {
 			return MutableInlineBootstrap{}, err

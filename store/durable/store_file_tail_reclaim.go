@@ -138,7 +138,7 @@ func (c *Table) truncateTailIfSafeLocked() error {
 	if activeReaders || logical == nil || logical.fileEnd > target {
 		return nil
 	}
-	size, err := reclaimFileSize(c.file)
+	size, err := storeio.FileSize(c.file)
 	if err != nil {
 		return err
 	}
