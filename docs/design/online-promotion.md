@@ -102,11 +102,21 @@ keeps running after that line. A failure prints `online promotion
 `cluster promote:` and what is wrong, then the usage, and exits with
 status 2.
 
-Run the same command with `--standby` on the same host, with the same
-three environment variables. It waits for the workspace lock. If the coordinator exits, it resumes from the saved cut
-and verifies the members before activation. A candidate on a different
-host must use its own empty workspace. Start it before release. After
-one candidate claims ownership, recovery requires that winner's disk.
+Run the same command with `--standby` on the same host. Supply the same
+credentials while promotion is in progress. The standby checks the kernel
+lock every 25 ms and verifies the lock file identity before taking over.
+It resumes the saved cut only after acquiring the lock. A timeout or
+network partition cannot transfer ownership.
+
+After the job is durably active, a restart checks the original arguments,
+schema files and retained workspace. Keep the original URL and ledger
+address in the command. The publisher and ledger can be offline and
+their credentials can be retired. A prepared job still requires a ledger
+decision, including when a prior coordinator died immediately after a claim.
+
+A candidate on a different host must use its own empty workspace. Start
+it before release. After one candidate claims ownership, recovery requires
+that winner's disk.
 
 ### What happens with `--serve`
 

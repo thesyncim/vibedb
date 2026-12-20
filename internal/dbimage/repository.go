@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -17,6 +16,10 @@ const LockName = ".supervisor.lock"
 var ErrInvalidFile = errors.New("invalid image metadata")
 
 func LockRoot(path string) (func(), error) {
+	return lockRoot(nil, path)
+}
+
+func lockRoot(wait context.Context, path string) (func(), error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return nil, ErrInvalidFile
 	}
@@ -39,6 +42,20 @@ func LockRoot(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	if wait != nil {
+		if err := waitSupervisor(wait, file); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+		// The workspace or lock file could have been replaced while waiting.
+		held, e := file.Stat()
+		named, lookupErr := os.Lstat(filepath.Join(path, LockName))
+		if e != nil || lookupErr != nil || !os.SameFile(held, named) {
+			return nil, errors.Join(ErrInvalidFile, e, lookupErr, file.Close())
+		}
+		if err := wait.Err(); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+	}
 	if err := storeio.LockWriter(file); err != nil {
 		return nil, errors.Join(fmt.Errorf("%w: another supervisor owns this directory", ErrInvalidFile), err, file.Close())
 	}
@@ -48,24 +65,22 @@ func LockRoot(path string) (func(), error) {
 // A standby must observe release of the kernel lock. A lost heartbeat
 // or network timeout never grants permission to replace a writer.
 func Supervise(ctx context.Context, root string, wait bool, run func() error) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		unlock, err := LockRoot(root)
-		if err == nil {
-			defer unlock()
-			return run()
-		}
-		if !wait || !errors.Is(err, storeio.ErrWriterLocked) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(250 * time.Millisecond):
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	var waiter context.Context
+	if wait {
+		waiter = ctx
+	}
+	unlock, err := lockRoot(waiter, root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return run()
 }
 
 func SyncDir(path string) error {

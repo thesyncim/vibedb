@@ -46,7 +46,7 @@ func (l *promotionLedger) claim(ctx context.Context, poll *snapshot.ClaimPoll, h
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if attempt > 0 {
+		if attempt > 0 || l.conn == nil {
 			if attempt > 1 {
 				timer := time.NewTimer(100 * time.Millisecond << (attempt - 2))
 				select {

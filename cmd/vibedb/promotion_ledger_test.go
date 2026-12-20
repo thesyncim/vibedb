@@ -55,10 +55,13 @@ func TestPromotionReconnectLedger(t *testing.T) {
 		}()
 		return client, nil
 	}}
-	if err := l.connect(ctx, &h); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { h.Ledger.Close(); <-stopped }()
+	// A standby starts with no connection and may find an unavailable ledger.
+	defer func() {
+		if h.Ledger != nil {
+			h.Ledger.Close()
+			<-stopped
+		}
+	}()
 	pos := snapshot.Position{Base: strings.Repeat("a", 64), End: 125, Digest: [32]byte{1}}
 	owner := strings.Repeat("b", 64)
 	var poll snapshot.ClaimPoll

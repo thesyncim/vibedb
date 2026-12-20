@@ -60,32 +60,20 @@ func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []
 	if p.root, err = filepath.Abs(root); err == nil {
 		p.shard, err = resolveDevBinary(binary, "vibedb-shard")
 	}
-	if err == nil && p.source.Token == "" {
-		err = errors.New("set VIBEDB_SNAPSHOT_TOKEN")
-	}
 	var active string
 	if err == nil {
 		err = superviseRoot(ctx, p.root, standby, func() error {
 			if serve {
 				defer p.nodes.close()
 			}
-			cfg := &tls.Config{MinVersion: tls.VersionTLS13}
-			cert, key := os.Getenv("VIBEDB_LEDGER_CERT"), os.Getenv("VIBEDB_LEDGER_KEY")
-			if cert == "" || key == "" {
-				return errors.New("set VIBEDB_LEDGER_CERT and VIBEDB_LEDGER_KEY for mutual TLS")
-			}
-			pair, e := tls.LoadX509KeyPair(cert, key)
-			if e != nil {
-				return e
-			}
-			cfg.Certificates = []tls.Certificate{pair}
-			dial := tls.Dialer{Config: cfg, NetDialer: &net.Dialer{Timeout: 10 * time.Second}}
-			p.ledger = &promotionLedger{dial: func(ctx context.Context) (net.Conn, error) { return dial.DialContext(ctx, "tcp", addr) }}
-			if err := p.ledger.connect(ctx, &p.handoff); err != nil {
-				return err
-			}
+			// Active jobs already hold a durable claim. A replacement must
+			// be able to serve them after the control services retire.
+			p.ledger = &promotionLedger{dial: promotionLedgerDialer(addr)}
+			var e error
 			active, e = p.run(ctx)
-			p.handoff.Ledger.Close()
+			if p.handoff.Ledger != nil {
+				p.handoff.Ledger.Close()
+			}
 			if e == nil && serve {
 				if e = p.nodes.start(ctx, active, p.shard); e != nil {
 					return e
@@ -112,6 +100,24 @@ func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []
 		fmt.Println("active", active)
 	}
 	return 0
+}
+
+func promotionLedgerDialer(addr string) func(context.Context) (net.Conn, error) {
+	var dial *tls.Dialer
+	return func(ctx context.Context) (net.Conn, error) {
+		if dial == nil {
+			cert, key := os.Getenv("VIBEDB_LEDGER_CERT"), os.Getenv("VIBEDB_LEDGER_KEY")
+			if cert == "" || key == "" {
+				return nil, errors.New("set VIBEDB_LEDGER_CERT and VIBEDB_LEDGER_KEY for mutual TLS")
+			}
+			pair, err := tls.LoadX509KeyPair(cert, key)
+			if err != nil {
+				return nil, err
+			}
+			dial = &tls.Dialer{Config: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}}, NetDialer: &net.Dialer{Timeout: 10 * time.Second}}
+		}
+		return dial.DialContext(ctx, "tcp", addr)
+	}
 }
 
 var errNewSeed = errors.New("publisher replaced private seed")
@@ -175,6 +181,9 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 	pull := func() error {
 		var e error
 		if cursor == nil {
+			if p.ledger != nil && p.source.Token == "" {
+				return errors.New("set VIBEDB_SNAPSHOT_TOKEN")
+			}
 			cursor, e = p.source.OpenCursor(ctx, mirror)
 			if e != nil {
 				return e
@@ -196,6 +205,15 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 		return errNewCut
 	}
 	if pos.Base == "" {
+		// Validate control-plane access before investing in a fresh seed.
+		if p.ledger != nil {
+			if p.source.Token == "" {
+				return "", errors.New("set VIBEDB_SNAPSHOT_TOKEN")
+			}
+			if err := p.ledger.connect(ctx, &p.handoff); err != nil {
+				return "", err
+			}
+		}
 		if e := pull(); e != errNewCut {
 			return "", errors.Join(e, errors.New("missing initial position"))
 		}

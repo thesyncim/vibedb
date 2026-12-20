@@ -81,7 +81,7 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema, extra}, shard: shard}
+	p := onlinePromotion{ledgerAddr: "127.0.0.1:1", root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema, extra}, shard: shard}
 	if live {
 		p.nodes = &promotionNodes{}
 		defer p.nodes.close()
@@ -202,6 +202,14 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 	}
 	if err != nil || j.RaftTail != live || j.Phase != "active" || j.Completed != 6 || j.Images["dev_items"].Rows != 1 || j.Images["dev_local"].Rows != wantRows || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, err)
+	}
+	// The publisher has exited. The ledger address is unreachable and
+	// credentials have been retired. Only the exact active cut may restart.
+	for _, key := range []string{"VIBEDB_SNAPSHOT_TOKEN", "VIBEDB_LEDGER_CERT", "VIBEDB_LEDGER_KEY"} {
+		t.Setenv(key, "")
+	}
+	if code := runOnlinePromotion(p.root, p.source.URL, p.ledgerAddr, p.handoff.Name, p.listen, p.shard, p.schemas, true, false); code != 0 {
+		t.Fatal("active standby required control services", code)
 	}
 	if _, err = exec.LookPath("psql"); err == nil {
 		checkPromotionRead(t, active, p.listen, shard,

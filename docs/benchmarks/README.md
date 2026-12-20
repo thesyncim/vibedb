@@ -224,6 +224,12 @@ to 23,861 per seed. `BenchmarkColumnarIncrementalMirror` averaged 804
 WAL bytes per update. Ad hoc SQL and an HTTP poll for each update still
 cost 207,500 B/op and 186 allocations/op (medians of three ten-update runs).
 
+`BenchmarkStandbyProbe` in `./internal/dbimage` measured a median of
+452 ns, 0 B/op and 0 allocations across three runs on the same Mac. It
+measures one unsuccessful kernel lock attempt on an open descriptor.
+The standby reuses a timer at a 25 ms interval. This excludes timer wakeup,
+lock acquisition, member startup and client reconnection.
+
 `BenchmarkPromotionClaimPoll` in `./snapshot` measured 543 ns and
 0 B/op with a reused local poll, down from 1,948 ns and 224 B/op.
 `BenchmarkAbortReleaseWitness` in `./gateway` measured 730 ns and
