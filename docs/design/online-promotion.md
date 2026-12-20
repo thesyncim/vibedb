@@ -57,7 +57,8 @@ reconnect. By default all three voters run on the candidate host. You can
   private file in the process temporary directory. It unlinks the file
   before writing data. When an acknowledgement leaves at most 64 KiB
   pending, the source moves those bytes back to its existing copy buffer
-  and closes the file. This also works when a new split captured the same
+  and closes the file. Repeated spills reuse that 64 KiB buffer if it
+  has not grown between spills. This also works when a new split captured the same
   data during sync. Closing the cursor releases any remaining spill.
   Allow up to 45,043 sectors of
   512 bytes (about 22 MiB) of temporary disk per spilling table. Frame

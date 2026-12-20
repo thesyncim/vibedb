@@ -223,7 +223,14 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 			return false
 		}
 		s.tail = old
-		s.raw = make([]byte, 64<<10)
+		// The prefix is on disk now. Reuse its storage for transfers
+		// without pinning larger arrays as the boundary list grows.
+		const transfer = 64 << 10
+		if cap(s.raw) == transfer {
+			s.raw = s.raw[:transfer]
+		} else {
+			s.raw = make([]byte, transfer)
+		}
 	}
 	if s.tail+n > MaxImageDelta {
 		return false

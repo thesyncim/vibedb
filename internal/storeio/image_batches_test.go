@@ -574,3 +574,32 @@ func BenchmarkSplitBindings(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkImageSplitRepeatedSpill(b *testing.B) {
+	if runtime.GOOS == "windows" {
+		b.Skip("requires unlink of open files")
+	}
+	src, err := os.CreateTemp(b.TempDir(), "journal")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer src.Close()
+	const n = splitRetentionBytes + 512
+	if err := src.Truncate(int64(recoveryJournalRegionStart + n)); err != nil {
+		b.Fatal(err)
+	}
+	var s ImageSplit
+	defer s.Close()
+	b.ReportAllocs()
+	b.SetBytes(n)
+	for b.Loop() {
+		if !s.retain(src, 0, n, splitRetentionBytes) {
+			b.Fatal("retain")
+		}
+		s.through = 2
+		s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 2}})
+		if s.file != nil || len(s.raw) != 0 {
+			b.Fatal("spill still pending")
+		}
+	}
+}
