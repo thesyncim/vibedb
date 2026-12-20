@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -226,15 +227,38 @@ func syncReceiptRoot(root *os.Root) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
-// A small direct-mapped cache bounds open descriptors. Archive files are
-// immutable until replacement by archiveSplitReceipts, which takes the same
-// slot lock before publishing and invalidates the old handle.
+// A cache slot owns one reference to each open file. An export pins
+// the exact inode before dropping the slot lock. Replacement, eviction
+// and shutdown can proceed while a slow remote receiver drains the cut.
+type receiptFile struct {
+	*os.File
+	size int64
+	refs atomic.Int64
+}
+
+func cacheReceiptFile(f *os.File, size int64) *receiptFile {
+	if f == nil {
+		return nil
+	}
+	h := &receiptFile{File: f, size: size}
+	h.refs.Store(1)
+	return h
+}
+
+func (h *receiptFile) release() {
+	if h != nil && h.refs.Add(-1) == 0 {
+		_ = h.Close()
+	}
+}
+
+// Keep at most one direct and one inherited handle per slot. A direct
+// archive may be from a later split of a retained parent and no longer
+// contain the requested lane sequence.
 type receiptReader struct {
-	inherited [32]byte
-	mu        sync.Mutex
-	group     raftmember.GroupKey
-	f         *os.File
-	size      int64
+	mu               sync.Mutex
+	group            raftmember.GroupKey
+	f, history       *receiptFile
+	digest, manifest [32]byte
 }
 
 func (inv *rf3AdoptedGroupInventory) reader(g raftmember.GroupKey) *receiptReader {
@@ -242,10 +266,48 @@ func (inv *rf3AdoptedGroupInventory) reader(g raftmember.GroupKey) *receiptReade
 }
 
 func (r *receiptReader) reset() {
-	if r.f != nil {
-		_ = r.f.Close()
-		r.f = nil
+	r.f.release()
+	r.history.release()
+	r.f, r.history = nil, nil
+	r.digest, r.manifest = [32]byte{}, [32]byte{}
+}
+
+func (r *receiptReader) selectGroup(inv *rf3AdoptedGroupInventory, g raftmember.GroupKey) {
+	if r.group != g {
+		r.reset()
+		r.group = g
 	}
+	if r.f == nil && r.history == nil && g != (raftmember.GroupKey{}) {
+		r.f = cacheReceiptFile(inv.openSplitReceipts(g))
+	}
+}
+
+func (r *receiptReader) inheritedFile(inv *rf3AdoptedGroupInventory, digest [32]byte) *receiptFile {
+	if r.history == nil || r.digest != digest {
+		r.history.release()
+		r.history = cacheReceiptFile(inv.openReceiptFile(inheritedReceiptName(digest)))
+		r.digest = digest
+		r.manifest = [32]byte{}
+	}
+	return r.history
+}
+
+func (inv *rf3AdoptedGroupInventory) pinArchive(a gateway.SplitReceiptArchive) *receiptFile {
+	r := inv.reader(a.Parent)
+	if a.Parent == (raftmember.GroupKey{}) {
+		r = &inv.readers[int(a.Digest[0])%len(inv.readers)]
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.selectGroup(inv, a.Parent)
+	h := r.f
+	if h == nil || h.size%int64(len(replicatedstate.SplitReceiptProof{})) != 0 {
+		h = r.inheritedFile(inv, a.Digest)
+	}
+	if h != nil {
+		h.refs.Add(1)
+	}
+	return h
 }
 
 func (inv *rf3AdoptedGroupInventory) splitCommitReceipt(group raftmember.GroupKey, cmd replication.CommandView, manifest [32]byte) (int64, bool) {
@@ -265,20 +327,22 @@ func (inv *rf3AdoptedGroupInventory) lookupReceipt(group raftmember.GroupKey, q 
 	r := inv.reader(group)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil || r.group != group || (r.inherited != ([32]byte{}) && r.inherited != q.Manifest) {
-		r.reset()
-		r.inherited = [32]byte{}
-		r.f, r.size = inv.openSplitReceipts(group)
-		if r.f == nil && q.Manifest != ([32]byte{}) {
-			r.f, r.size = inv.openReceiptFile(inheritedReceiptName(gateway.SplitReceiptArchiveDigest(group, q.Manifest)))
-			r.inherited = q.Manifest
+	r.selectGroup(inv, group)
+	if r.f != nil {
+		if n, ok := q.Lookup(r.f.File, r.f.size, dst); ok {
+			return n, true
 		}
-		if r.f == nil {
+	}
+	if q.Manifest == ([32]byte{}) {
+		return 0, false
+	}
+	if r.history == nil || r.manifest != q.Manifest {
+		if r.inheritedFile(inv, gateway.SplitReceiptArchiveDigest(group, q.Manifest)) == nil {
 			return 0, false
 		}
-		r.group = group
+		r.manifest = q.Manifest
 	}
-	return q.Lookup(r.f, r.size, dst)
+	return q.Lookup(r.history.File, r.history.size, dst)
 }
 
 func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey) (*os.File, int64) {
@@ -336,41 +400,38 @@ func (inv *rf3AdoptedGroupInventory) receiptHistory(archives []gateway.SplitRece
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var f *os.File
-			var size int64
-			if a.Parent != (raftmember.GroupKey{}) {
-				f, size = inv.openSplitReceipts(a.Parent)
-			}
-			if f == nil {
-				f, size = inv.openReceiptFile(inheritedReceiptName(a.Digest))
-			}
-			if f == nil {
-				return splitartifact.ErrSource
-			}
-			defer f.Close()
-			buf := historyCopyBuffers.Get().(*[splitartifact.ReceiptChunkBytes]byte)
-			defer historyCopyBuffers.Put(buf)
-			for size > 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				p := buf[:min(size, int64(len(buf)))]
-				if _, err := io.ReadFull(f, p); err != nil {
-					return err
-				}
-				n, err := w.Write(p)
-				if err != nil {
-					return err
-				}
-				if n != len(p) {
-					return io.ErrShortWrite
-				}
-				size -= int64(n)
-			}
-			return nil
+			return inv.exportArchive(ctx, a, w)
 		}
 		return splitartifact.ErrUnauthorized
 	}
+}
+
+func (inv *rf3AdoptedGroupInventory) exportArchive(ctx context.Context, a gateway.SplitReceiptArchive, w io.Writer) error {
+	f := inv.pinArchive(a)
+	if f == nil {
+		return splitartifact.ErrSource
+	}
+	defer f.release()
+	buf := historyCopyBuffers.Get().(*[splitartifact.ReceiptChunkBytes]byte)
+	defer historyCopyBuffers.Put(buf)
+	for offset := int64(0); offset < f.size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := buf[:min(f.size-offset, int64(len(buf)))]
+		if _, err := f.ReadAt(p, offset); err != nil {
+			return err
+		}
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n != len(p) {
+			return io.ErrShortWrite
+		}
+		offset += int64(n)
+	}
+	return nil
 }
 
 // A local parent file can be linked without duplicating its data. Each

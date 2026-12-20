@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -173,5 +174,104 @@ func BenchmarkRF3AncestorExport(b *testing.B) {
 		if err := history(b.Context(), base, id, io.Discard); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestRF3ReceiptFallbackAfterReplacement(t *testing.T) {
+	inv := receiptHistoryDisk(t, t.TempDir())
+	q, record := testArchiveProof()
+	g := raftmember.GroupKey{GroupID: [16]byte{19}}
+	digest := gateway.SplitReceiptArchiveDigest(g, q.Manifest)
+	if err := inv.root.WriteFile(inheritedReceiptName(digest), record[:], 0600); err != nil {
+		t.Fatal(err)
+	}
+	different := record
+	different[24] ^= 1
+	for _, raw := range [][]byte{record[:17], different[:], orderedTestReceipts(1), nil} {
+		if err := inv.archiveSplitReceipts(g, func(w io.Writer) error { _, err := w.Write(raw); return err }); err != nil {
+			if len(raw) != 17 || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatal(err)
+			}
+			// Simulate a torn file found after restart.
+			if err := inv.root.WriteFile(splitReceiptName(g), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var dst replicatedstate.SplitReceiptProof
+		for range 2 {
+			if n, ok := inv.lookupReceipt(g, q, &dst); !ok || n != 17 || dst != record {
+				t.Fatalf("direct size %d hid inherited proof", len(raw))
+			}
+			bad := q
+			bad.Command[1]++
+			if _, ok := inv.lookupReceipt(g, bad, &dst); ok {
+				t.Fatal("accepted different command")
+			}
+		}
+	}
+}
+
+// Stall the first chunk while the direct archive is replaced. Reads
+// beyond the first buffer must still come from the old file.
+type blockedArchiveSink struct {
+	entered, resume chan struct{}
+	data            []byte
+}
+
+func (s *blockedArchiveSink) Write(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		close(s.entered)
+		<-s.resume
+	}
+	s.data = append(s.data, p...)
+	return len(p), nil
+}
+
+func TestRF3ArchiveExportPinsOnlyItsGeneration(t *testing.T) {
+	inv := receiptHistoryDisk(t, t.TempDir())
+	a := gateway.SplitReceiptArchive{Parent: raftmember.GroupKey{GroupID: [16]byte{3}}, Digest: [32]byte{9}}
+	write := func(data []byte) error {
+		return inv.archiveSplitReceipts(a.Parent, func(w io.Writer) error { _, err := w.Write(data); return err })
+	}
+	old := orderedTestReceipts(4096)
+	if err := write(old); err != nil {
+		t.Fatal(err)
+	}
+	export := inv.receiptHistory([]gateway.SplitReceiptArchive{a})
+	base := splitartifact.Identity{ArtifactDigest: [32]byte{3}}
+	id := ancestorIdentity(base, a.Digest)
+	sink := &blockedArchiveSink{entered: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- export(t.Context(), base, id, sink) }()
+	select {
+	case <-sink.entered:
+	case err := <-done:
+		t.Fatalf("early return: %v", err)
+	case <-time.After(5 * time.Second):
+		close(sink.resume)
+		t.Fatal("export did not start")
+	}
+	prior := inv.reader(a.Parent).f
+	next := orderedTestReceipts(4)
+	replaced := make(chan error, 1)
+	go func() { replaced <- write(next) }()
+	select {
+	case err := <-replaced:
+		if err != nil {
+			close(sink.resume)
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(sink.resume)
+		t.Fatal("blocked receiver stalled archive publication")
+	}
+	var out bytes.Buffer
+	err := export(t.Context(), base, id, &out)
+	close(sink.resume)
+	if first := <-done; first != nil || err != nil || !bytes.Equal(sink.data, old) || !bytes.Equal(out.Bytes(), next) {
+		t.Fatalf("mixed generations: %v %v", first, err)
+	}
+	if _, err := prior.Stat(); err == nil {
+		t.Fatal("old generation still open")
 	}
 }

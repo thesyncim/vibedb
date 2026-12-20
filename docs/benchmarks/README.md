@@ -1023,15 +1023,18 @@ It checks the same receipt without a running source. The transport uses
 test peer identities. This does not exercise a live cluster cutover.
 
 Medians of three runs of 10,000 operations on an Apple M4 Max with two
-Go processors are shown below.
+Go processors compare commit `77e5b86b6` with reusable archive handles.
 
-| Local operation | Time | B/op | Allocations/op |
-| --- | ---: | ---: | ---: |
-| Verify a receipt in a one-record inherited file, open handle | 851 ns | 0 | 0 |
-| Open, read and close a 56 KiB ancestor file | 22.2 µs | 894 | 11 |
+| Local operation | Before | After | B/op before → after | Allocations before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Verify a receipt in a one-record inherited file | 511 ns | 591 ns | 0 → 0 | 0 → 0 |
+| Export a 56 KiB ancestor file | 15.67 µs | 1.64 µs | 894 → 0 | 11 → 0 |
 
-Export uses a pooled 64 KiB buffer and discards output in this benchmark.
-It excludes network time, the source seal check and destination sync.
+Warm export reused an open file and was about 9.5× faster. Single-record
+lookup was 16% slower in this sample. Both benchmarks use warm OS file
+caches. Export uses a pooled 64 KiB buffer and discards output. These
+numbers exclude cold opens, cache eviction, network time, the source
+seal check and destination sync.
 
 ```sh
 GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRF3(InheritedReceiptLookup|AncestorExport)$' -benchtime=10000x -benchmem -count=3

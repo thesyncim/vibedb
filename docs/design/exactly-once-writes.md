@@ -422,6 +422,15 @@ ancestor’s group and relation manifest digest. The source must be sealed.
 A schema or security fence change stops inheritance across that boundary.
 
 The voter stores each inherited file under `split-history-<digest>`.
+A lookup checks the direct file first. If that file is torn or lacks
+the exact receipt, the voter checks its inherited file against the same
+challenge. Failure of both checks leaves the outcome unknown.
+
+Each voter caches up to four pairs of direct and inherited files.
+A transfer keeps its original file open while the receiver reads. A
+replacement can publish immediately. The old file releases its disk
+space once its last open handle and hard link are gone.
+
 Completed files survive a restart and can supply the next split without
 the earlier groups. The receiver uses one transfer buffer and one
 temporary file at a time. Budget local disk for the inherited archives
