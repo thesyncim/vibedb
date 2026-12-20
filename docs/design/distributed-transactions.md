@@ -202,16 +202,22 @@ read timestamp, so no insert can commit into it at or below that
 timestamp, where validation would not look. An insert into a scanned
 range is therefore a conflict, which closes write skew through phantoms.
 
-**Known defect:** the RF3 replicated participant does not validate spans
-yet. Its scans still record every key they read, and an insert into a
-range an RF3 transaction scanned is not detected at commit. The memory
-participant behind `ShardParticipantAdapter` validates spans.
+RF3 protects serializable scans at group granularity. Before the first
+page, the gateway records the route identity and the leader's committed
+Raft index. The strong page read refuses outstanding shard intents. Even
+an empty page keeps the fence. Scans keep their per-key checks as well.
 
-This is CockroachDB's refresh-span design fitted to vibedb's commit-time
-validation. The scan itself takes no lock and leaves no per-key mark, and
-validation runs once, at the same point as the point reads. A
-per-key lock or a gap lock on every scanned key (InnoDB's next-key
-locking) would write one lock per row.
+A writer with a scan uses two-phase commit. After all write intents are
+durable and before point validation, another leader ReadIndex must match
+the original route and index plus the transaction's own prepare entries
+and any coordinator begin in that group. Any other advancement, including
+an unrelated write, retry or leader change that appends a log entry,
+can cause a serialization failure. Retry the whole transaction. Read-only
+and snapshot-isolation transactions skip these barriers.
+
+The [RF3 test](../../gateway/replicated_scan_fence_test.go) checks a
+second gateway inserting into an empty scan and verifies cleanup after
+the rejected commit. The in-memory participant uses finer ranges.
 
 - A span is the range of keys one page covered, in the participant's
   page order: the keys after the page's start cursor and at or before

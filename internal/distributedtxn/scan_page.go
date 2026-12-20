@@ -108,7 +108,16 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	if !c.remoteDone {
 		p := t.coord.cfg.Participants
 		spans, readTS := t.recordsSpans(), t.readCut.ReadTS
+		guard := t.needsScanFenceLocked(groupID)
 		t.mu.Unlock()
+		var fence ScanFence
+		if guard {
+			var e error
+			fence, e = t.coord.scanValidator.CaptureScanFence(ctx, groupID)
+			if e != nil {
+				return nil, false, e
+			}
+		}
 		if spans {
 			// Mark before listing: an insert at or below readTS either
 			// precedes the mark and is listed, or follows it and is refused.
@@ -146,6 +155,12 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 		if err := t.checkActiveLocked(); err != nil {
 			t.mu.Unlock()
 			return nil, false, err
+		}
+		if guard {
+			if err := t.recordFenceLocked(groupID, fence); err != nil {
+				t.mu.Unlock()
+				return nil, false, err
+			}
 		}
 		if t.recordsSpans() {
 			// The page covers (after, next]; record it before any of its

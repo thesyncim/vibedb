@@ -224,6 +224,7 @@ type commitWaiterShard struct {
 // InteractiveCoordinator coordinates multi-statement interactive distributed
 // transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
 type InteractiveCoordinator struct {
+	scanValidator ScanFenceValidator
 	// Bind optional scan capabilities once for the life of the participant.
 	pager       scratchPager
 	pageSupport interface{ SupportsKeyPages() bool }
@@ -279,6 +280,12 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	coord.pager, _ = cfg.Participants.(scratchPager)
 	coord.pageSupport, _ = cfg.Participants.(interface{ SupportsKeyPages() bool })
 	coord.spans = CanValidateSpans(cfg.Participants)
+	if !coord.spans {
+		coord.scanValidator, _ = cfg.Participants.(ScanFenceValidator)
+		if provider, ok := cfg.Participants.(interface{ ScanFenceValidator() ScanFenceValidator }); ok {
+			coord.scanValidator = provider.ScanFenceValidator()
+		}
+	}
 	coord.batchReader, _ = cfg.Participants.(ParticipantBatchReader)
 	coord.backoffJitter.Store(0x9e3779b97f4a7c15)
 	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
@@ -1114,6 +1121,7 @@ type savepointEntry struct {
 const txnGroupLinearThreshold = 16
 
 type txnGroupState struct {
+	fenceIndex   int // one-based offset into txnWorkspace.fences
 	groupID      uint64
 	writes       spillVec[stagedWrite]
 	activeWrites int
@@ -1131,6 +1139,7 @@ type txnGroupState struct {
 
 func (g *txnGroupState) reset() {
 	g.groupID = 0
+	g.fenceIndex = 0
 	g.writes.reset(512)
 	g.activeWrites = 0
 	g.writeMap.reset()
@@ -1147,6 +1156,7 @@ func (g *txnGroupState) reset() {
 }
 
 type txnWorkspace struct {
+	fences          []ScanFence
 	wide            *wideDirectory
 	prefix          *writePrefix
 	spareSpill      *wsSpill
@@ -1167,6 +1177,11 @@ type txnWorkspace struct {
 
 func (ws *txnWorkspace) reset() {
 	ws.closeSpill()
+	if cap(ws.fences) > 64 {
+		ws.fences = nil
+	} else {
+		ws.fences = ws.fences[:0]
+	}
 	if ws.prefix != nil {
 		ws.releaseWritePrefix()
 	}
@@ -2561,7 +2576,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Single-shard 1PC fast path when all writes and (if serializable) all reads
 	// target the same single shard group and the participant supports atomic 1PC.
-	if len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) && t.fitsSingleGroupLocked(dirtyGroups[0]) {
+	if len(ws.fences) == 0 && len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) && t.fitsSingleGroupLocked(dirtyGroups[0]) {
 		if committer, ok := t.coord.cfg.Participants.(SingleGroupCommitter); ok {
 			gid := dirtyGroups[0]
 			intents := t.collectGroupIntentsLocked(gid, ws.intentsBuf[:0])
@@ -2940,6 +2955,15 @@ func (t *InteractiveTxn) validateReadsGroupWithRetry(
 	spans ReadSpanSet,
 	commitTS hlc.Timestamp,
 ) error {
+	// Run the barrier on this group's existing validation worker, before
+	// point checks advance its log. Every participant has already staged.
+	if len(t.ws.fences) != 0 {
+		if i := t.ws.group(groupID).fenceIndex; i != 0 {
+			if err := t.coord.scanValidator.ValidateScanFence(ctx, groupID, t.id, t.readCut.ReadTS, t.ws.fences[i-1]); err != nil {
+				return err
+			}
+		}
+	}
 	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 	for attempt := 0; ; attempt++ {
 		var err error
@@ -3048,7 +3072,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	count := 0
 	for i := range ws.groups {
-		if ws.groups[i].reads.Len() != 0 || ws.groups[i].spans.Len() != 0 {
+		if ws.groups[i].reads.Len() != 0 || ws.groups[i].spans.Len() != 0 || ws.groups[i].fenceIndex != 0 {
 			count++
 		}
 	}
@@ -3064,7 +3088,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	for i := range ws.groups {
 		g := &ws.groups[i]
-		if g.reads.Len() == 0 && g.spans.Len() == 0 {
+		if g.reads.Len() == 0 && g.spans.Len() == 0 && g.fenceIndex == 0 {
 			continue
 		}
 		var (
