@@ -19,7 +19,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejson "github.com/thesyncim/vibejson"
 )
 
 const (
@@ -1863,8 +1862,7 @@ func validateReplicatedPrimaryKeyPointers(keys []string) error {
 		)
 	}
 	for i, key := range keys {
-		primary, err := vibejson.CompilePointer(key)
-		if err != nil || len(primary.Tokens) == 0 || primary.String() != key {
+		if !replication.ValidKeyPointer(key) {
 			return fmt.Errorf(
 				"%w: invalid user primary key", ErrReplicatedShardStoreProfile,
 			)

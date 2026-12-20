@@ -86,6 +86,7 @@ func (c *Cursor) rebase(ctx context.Context) error {
 	var id string
 	var err error
 	var tail driver.JournalCursor
+	defer tail.Close()
 	if c.local != nil {
 		id, err = stageSnapshot(ctx, c.local, c.root, &tail)
 	} else {
@@ -108,7 +109,9 @@ func (c *Cursor) rebase(ctx context.Context) error {
 	if c.log.f != nil {
 		c.log.f.Close()
 	}
+	c.tail.Close()
 	c.log, c.tail = log, tail
+	tail = driver.JournalCursor{} // move ownership to c
 	c.publish(false)
 	return nil
 }
@@ -503,6 +506,7 @@ func (c *Cursor) Close() error {
 	if c.log.f != nil {
 		err = c.log.f.Close()
 	}
+	c.tail.Close()
 	c.unlock()
 	c.unlock = nil
 	return err

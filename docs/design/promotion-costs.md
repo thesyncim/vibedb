@@ -50,6 +50,25 @@ metadata. The cold benchmark ends before the cluster serves traffic.
 The continuous samples include local disk syncs and a new `psql` process.
 Neither benchmark includes cross-host latency.
 
+## Columnar writes
+
+Run `BenchmarkPromotionContinuous/columnar` with `-benchtime=3x -benchmem`.
+On an Apple M4 Max with Go 1.27 and `GOMAXPROCS=2`, the writer waited
+10 ms between commits. The three fresh local clusters caught up with
+126, 131 and 130 commits in two rounds each. All used the original seed.
+
+| From last source acknowledgement to | Mean |
+| --- | ---: |
+| RF3 ownership activation | 64.795 ms |
+| First acknowledged RF3 insert over a new connection | 123.360 ms |
+
+The first insert succeeded on its first attempt in every run. The test
+also read back the final source value. Client downtime ranged from
+111.057 to 133.346 ms. The full workload averaged 5.505 s, 36,173,538
+allocated bytes and 40,888 allocations including the writer and test
+harness. Compare [cold supervisor costs](../benchmarks/README.md#promotion-and-ownership-recovery)
+separately.
+
 ## Mirror catch-up
 
 For eight pending commits, five iterations of `BenchmarkJournalCatchUp`

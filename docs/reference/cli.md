@@ -334,7 +334,11 @@ vibedb cluster promote --root <dir> [--status | --cancel | --standby]
 ```
 
 `cluster promote` also takes `--shard-binary <path>` to choose the
-`vibedb-shard` executable it supervises.
+`vibedb-shard` executable it supervises. With `--serve`, set
+`VIBEDB_PROMOTION_VOTERS` and `VIBEDB_PROMOTION_LAUNCHER` for
+[three-host placement](../design/promotion-voters.md). The launcher
+uses `cluster promote --receive-voter <2|3> --root <dir> --shard-binary <path>`
+on the designated host over a private authenticated stream.
 
 Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
 [live snapshots and promotion](../design/local-promotion.md) to capture

@@ -121,6 +121,16 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	if err != nil {
 		return devClusterManifest{}, err
 	}
+	if options.promotionHosts[0] != "" {
+		if !options.promotion || physical != 3 {
+			return devClusterManifest{}, errDevCluster
+		}
+		for i, base := range options.promotionHosts {
+			for j := range 6 {
+				ports[1+6*i+j] = voterAddress(base, j)
+			}
+		}
+	}
 	if err := os.MkdirAll(options.root, 0o700); err != nil {
 		return devClusterManifest{}, err
 	}

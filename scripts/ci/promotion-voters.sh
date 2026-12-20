@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Three Linux network namespaces, three private disks. Only launcher
+# stdin/stdout pass through the FIFOs. No container gets the Docker socket.
+set -euo pipefail
+test_binary=${1:?path to Linux cmd/vibedb.test}
+cli=${2:?path to Linux vibedb}
+shard=${3:?path to Linux vibedb-shard}
+for binary in "$test_binary" "$cli" "$shard"; do test -x "$binary"; done
+net="vdb-promote-$$-$RANDOM"
+tmp=$(mktemp -d)
+image=debian:bookworm-slim
+cleanup() {
+  rc=$?
+  for i in 1 2 3; do
+    if (( rc )); then docker logs --tail 30 "$net-$i" || true; fi
+    docker rm -f "$net-$i" >/dev/null 2>&1 || true
+  done
+  for i in 2 3; do docker volume rm "$net-$i" >/dev/null 2>&1 || true; done
+  docker network rm "$net" >/dev/null || true
+  rm -rf -- "$tmp"
+}
+docker network create --internal "$net" >/dev/null
+trap cleanup EXIT
+cat >"$tmp/launch" <<'LAUNCH'
+#!/bin/bash
+set -eu
+case "$1" in 2|3) ;; *) exit 2 ;; esac
+cd "/pipe$1"
+printf '%s\n' "$2" >root
+exec 3<&0
+cat <&3 >request &
+sender=$!
+trap 'kill "$sender" 2>/dev/null || true' EXIT
+cat <response
+read -r status <status
+exit "$status"
+LAUNCH
+chmod 755 "$tmp/launch"
+common=(--network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
+for i in 2 3; do
+  docker volume create "$net-$i" >/dev/null
+  docker run -d --name "$net-$i" "${common[@]}" -v "$net-$i:/pipe" -v "$cli:/vibedb:ro" -v "$test_binary:/test:ro" "$image" bash -c '
+    set -eu
+    cd /pipe
+    mkfifo root request response status
+    read -r root <root
+    rc=0
+    /vibedb cluster promote --receive-voter "$1" --root "$root" --shard-binary /shard <request >response || rc=$?
+    echo "$rc" >status
+    exit "$rc"
+  ' -- "$i" >/dev/null
+done
+docker run -d --name "$net-1" "${common[@]}" -v "$net-2:/pipe2" -v "$net-3:/pipe3" \
+  -v "$tmp/launch:/launch:ro" -v "$test_binary:/test:ro" "$image" sleep 600 >/dev/null
+address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$net-$1"; }
+for i in 2 3; do
+  for ((attempt=0;attempt<50;attempt++)); do
+    if docker exec "$net-$i" test -p /pipe/status; then break; fi
+    sleep .1
+  done
+  docker exec "$net-$i" test -p /pipe/status
+done
+docker exec -e VIBEDB_PHYSICAL_TEST_SHARD_BINARY=/shard -e VIBEDB_PROMOTION_LAUNCHER=/launch \
+  -e "VIBEDB_PROMOTION_VOTERS=$(address 1):21000,$(address 2):22000,$(address 3):23000" \
+  "$net-1" /test -test.run '^TestPromotionRemoteVoters$' -test.v -test.timeout=4m >"$tmp/results" 2>&1 &
+runner=$!
+for ((i=0;i<240;i++)); do
+  if docker exec "$net-1" test -f /tmp/voter-ready; then break; fi
+  if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
+  sleep .5
+done
+docker exec "$net-1" test -f /tmp/voter-ready || { cat "$tmp/results"; exit 1; }
+for i in 2 3; do
+  docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=30s | tee "$tmp/node-$i"
+  grep -q '^--- PASS: TestCheckRemoteVoterSQL ' "$tmp/node-$i"
+done
+docker exec "$net-1" touch /tmp/voter-verified
+wait "$runner" || { cat "$tmp/results"; exit 1; }
+cat "$tmp/results"
+grep -q '^--- PASS: TestPromotionRemoteVoters ' "$tmp/results"

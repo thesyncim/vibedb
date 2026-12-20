@@ -44,9 +44,13 @@ type onlinePromotion struct {
 func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []string, standby, serve bool) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// A full seed may take hours. Bound stalled reads, not the total
+	// duration of an actively streaming HTTPS response.
+	client := promotionHTTPClient(30 * time.Second)
+	defer client.CloseIdleConnections()
 	p := onlinePromotion{
 		listen: listen, schemas: schemas, ledgerAddr: addr,
-		source:  snapshot.Source{URL: url, Token: os.Getenv("VIBEDB_SNAPSHOT_TOKEN"), Client: &http.Client{Timeout: 30 * time.Second}},
+		source:  snapshot.Source{URL: url, Token: os.Getenv("VIBEDB_SNAPSHOT_TOKEN"), Client: client},
 		handoff: snapshot.Handoff{Name: name},
 	}
 	if serve {
@@ -313,6 +317,15 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			// The active job and voter files are durable. A restart needs
+			// only the checkpoint and that job, even if cleanup was interrupted.
+			if cursor != nil {
+				cursor.Close()
+				cursor = nil
+			}
+			if cleanupErr := removePromotionScratch(p.root, root); cleanupErr != nil {
+				fmt.Fprintln(os.Stderr, "active promotion, scratch cleanup deferred:", cleanupErr)
+			}
 			return root, nil
 		}
 		// The outer workspace lock protects the checkpoint. Until replacement
@@ -328,4 +341,37 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
+}
+
+// Paths come from the supervisor's private workspace, never from a job
+// field, schema declaration or remote manifest. Keep every voter file.
+func removePromotionScratch(workspace, active string) error {
+	return errors.Join(os.RemoveAll(filepath.Join(workspace, "mirror")), os.RemoveAll(filepath.Join(active, dbimage.Directory, "image")))
+}
+
+type promotionHTTPConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c promotionHTTPConn) Read(p []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func promotionHTTPClient(idle time.Duration) *http.Client {
+	dialer := net.Dialer{Timeout: idle}
+	return &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return promotionHTTPConn{Conn: conn, idle: idle}, nil
+		},
+		TLSHandshakeTimeout: idle, ResponseHeaderTimeout: idle, IdleConnTimeout: idle,
+	}}
 }

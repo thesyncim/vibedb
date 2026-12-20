@@ -85,6 +85,13 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	lock := d.lockFile
 	d.lockFile = nil
 	defer func() { _ = storeio.UnlockWriter(lock); _ = lock.Close() }()
+	// A snapshot restores the whole SQL catalog. RF3 currently imports
+	// individual declarations and routines, which would silently omit the
+	// graph definitions. Reject both offline and private online seeds
+	// before staging can publish readiness or retire the source.
+	if job != "" && len(d.catalog.PropertyGraphs) != 0 {
+		return errors.Join(errors.New("promotion cannot migrate persistent property graphs: save the CREATE PROPERTY GRAPH statements and remove the bindings before promotion"), d.closeTerminal())
+	}
 	tables, err := d.imageTables(op)
 	var triggers map[string]string
 	if err == nil {
@@ -114,7 +121,9 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	if err = errors.Join(err, d.closeTerminal()); err != nil {
 		return err
 	}
-	buf := make([]byte, 256<<10)
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	buf := block[:]
 	for name, t := range tables {
 		if t.Path == "" {
 			continue
@@ -202,7 +211,9 @@ func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.
 		MaxBatchDocuments:          replicatedMaxDistinctMutations,
 		MaxBatchBytes:              replicatedMaxBatchBytes,
 	}
-	if err := durable.InstallImage(dst, image, make([]byte, 256<<10), opts); err != nil {
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	if err := durable.InstallImage(dst, image, block[:], opts); err != nil {
 		return nil, nil, zero, err
 	}
 	db, err := OpenReplicatedShardStore(path, id)
@@ -237,7 +248,9 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	if err != nil || vector.Cut.Applied != 1 {
 		return image, store, apply, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
-	var scratch []byte
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	scratch := block[:]
 	check := func(name, storage string) error {
 		if !storageIdentityValid(storage) {
 			return ErrReplicatedApplyMismatch

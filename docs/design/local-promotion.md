@@ -33,10 +33,17 @@ users, grants and job history.
   The [offline snapshot](mirror-snapshots.md#save-sync-and-restore-offline)
   runs the same check and lists the message for each refusal.
   [Check how procedures and triggers move](offline-promotion.md#how-procedures-and-triggers-move).
+- **Persistent property graphs.** Standalone snapshots preserve graph
+  definitions. RF3 promotion currently transfers the tables but cannot
+  transfer the graph bindings. Both promotion paths reject a catalog
+  with persistent graphs before fencing the source. Save the original
+  [graph declarations](../api/sql-graph.md) and a verified backup.
+  If a temporary gap in graph access is acceptable, drop the bindings
+  before starting promotion and recreate them on the cluster.
 - **Columnar tables.** Include `USING columnar` in the matching
-  declaration. During [online promotion](online-promotion.md), a columnar
-  rewrite restarts candidate preparation from a fresh image. Choose a
-  quiet period for columnar writes.
+  declaration. During [online promotion](online-promotion.md), ordinary
+  writes to an existing columnar table stream incrementally. First
+  materialization and oversized batches can require a new image.
 - **Declarations.** Each `CREATE TABLE` you pass must state exactly the
   rules of the source table. Promotion compares CHECK constraints, foreign
   keys and each column's DEFAULT, generated expression, identity and
@@ -44,8 +51,9 @@ users, grants and job history.
   omits or changes one before it prepares any replica:
   `declared column "<name>" differs from the source in DEFAULT, GENERATED,
   identity or type`.
-- **Failure domains.** Promotion puts all three replicas on one host. Losing
-  that host can take all three offline. Keep a verified backup elsewhere.
+- **Failure domains.** By default all three replicas share a host. For online
+  promotion you can [place voters on separate hosts](promotion-voters.md).
+  Keep a verified backup elsewhere.
 - **Recovery.** Use the same build throughout. After fencing, preserve
   the winning disk and resume the existing job. Never replace the fence
   with a previous catalog.

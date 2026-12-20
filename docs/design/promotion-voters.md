@@ -1,0 +1,98 @@
+# Place promotion voters on three hosts
+
+[Online promotion](online-promotion.md) · [Failure domains](local-promotion.md#check-before-you-move)
+
+Use this option with `cluster promote --serve`. The candidate runs voter 1
+and supervises voters 2 and 3 over private launcher connections. Each
+voter stores its own Raft log and tables. No data directory is shared.
+
+**The supervisor still matters.** Losing a launcher or voter can stop the
+supervised cluster. Losing the supervisor stops its children. Keep the
+candidate workspace and both remote disks for restart. This mode does
+not provide automatic supervisor failover or replacement of a lost disk.
+
+## Prepare the hosts
+
+- Install matching `vibedb` and `vibedb-shard` builds. Use a trusted service
+  account with a private workspace at the same absolute path on each host.
+  The candidate needs space for the source image and all three seed copies.
+  Each other host needs space for its voter and incoming seed.
+- Pick a distinct private IPv4 address per host and six consecutive TCP
+  ports per address. Permit the three hosts to reach one another. Starting
+  at the configured port, listeners serve Raft peers, native shard traffic,
+  snapshots, control, gateway control and the native frontend. The cluster
+  generates its own TLS identities during preparation.
+- Provide an absolute path to a launcher on the candidate. It must start
+  the receiver on the designated remote host, authenticate both ends,
+  encrypt traffic, and pass binary stdin and stdout unchanged. Do not
+  allocate a terminal or print banners on stdout. Route diagnostics to
+  stderr. A disconnect must close the receiver's stdin. The stream
+  contains data, member credentials and the shared acknowledgment key.
+  There is no separate authentication layer on this private pipe.
+
+## Configure the candidate
+
+The first address belongs to the candidate. The launcher receives the
+voter number (`2` or `3`) and the absolute path of the private RF3 root.
+The supervisor invokes it once per remote voter per startup.
+
+```sh
+export VIBEDB_PROMOTION_VOTERS=10.10.1.1:21000,10.10.1.2:21000,10.10.1.3:21000
+export VIBEDB_PROMOTION_LAUNCHER=/opt/vibedb/launch-voter
+```
+
+For example, with preconfigured SSH aliases and pinned host keys, a
+launcher for a workspace at `/srv/vibedb/move` uses the following commands.
+
+```sh
+#!/bin/sh
+set -eu
+case "$1" in
+  2) host=voter-two ;;
+  3) host=voter-three ;;
+  *) exit 2 ;;
+esac
+# Only pass a generated directory name through the remote shell.
+suffix=${2#/srv/vibedb/move/rf3-}
+case "$suffix" in ''|*[!0-9a-f]*) exit 2 ;; esac
+exec ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "$host" \
+  /opt/vibedb/vibedb cluster promote --receive-voter "$1" \
+  --root "/srv/vibedb/move/rf3-$suffix" --shard-binary /opt/vibedb/vibedb-shard
+```
+
+To use PostgreSQL locally on each host, omit `--pg-listen` and set
+`VIBEDB_PROMOTION_PG_LISTENS=127.0.0.1:25431,127.0.0.1:25432,127.0.0.1:25433`.
+These development listeners accept unauthenticated local traffic. Leave
+them disabled on hosts with untrusted local users.
+
+Run the [online promotion command](online-promotion.md) with the same
+workspace path and `--serve`. Preserve placement and listener settings on
+every restart. The receiver flag is for the launcher only.
+
+## Recovery
+
+Before a voter can campaign, its receiver installs an isolated seed,
+verifies the SHA-256 checksum over the entire transfer, checks the serving
+manifest, syncs its files and publishes the directory.
+The supervisor saves a receipt before admitting that voter. A restart
+with the same job ID, base and manifest reuses the remote disk. The
+receiver refuses to initialize from an old seed after admission when
+the remote directory is missing. Never delete receipts to force a retry.
+
+The candidate replicates catch-up writes through Raft. Only after claiming
+the exact final cut does the supervisor send the durable activation job.
+Each receiver checks the identity again and saves the job before opening
+its serving gate. After an interruption rerun the supervisor with the
+original workspace and both original voter disks. If a disk is lost,
+recover from a verified backup. Keep the old writer fenced.
+
+## Verify placement
+
+The [CI test](../../scripts/ci/promotion-voters.sh) runs three Linux
+containers on one machine with separate database directories. It applies
+32 columnar updates in four batches to the original seed, writes through
+voter 1 and checks the final source value and new insert through voters
+2 and 3. One arm64 run took 11.801 s to reach all three listeners,
+including 32.17 ms from release to listener readiness. This interval
+excludes the SQL acknowledgement. The test exercises separate filesystems
+and network endpoints on one physical host.

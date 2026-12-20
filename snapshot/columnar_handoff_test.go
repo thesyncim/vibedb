@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,8 +57,8 @@ func TestCutoverColumnarRewriteBeforeFence(t *testing.T) {
 			}
 		}
 		pos := step(t, mirror)
-		if pos != pub.Position() || pos.End != 0 {
-			t.Fatal("expected new image", pos)
+		if pos != pub.Position() || i == 0 && pos.End != 0 || i > 0 && (pos.Base != positions[0].Base || pos.End <= positions[i-1].End) {
+			t.Fatal("expected one initial materialization then incremental WAL", pos)
 		}
 		positions[i] = pos
 		switch i {
@@ -66,7 +67,7 @@ func TestCutoverColumnarRewriteBeforeFence(t *testing.T) {
 		case 1:
 			execSQL(t, writer, "DELETE FROM items WHERE id = 'a'")
 		}
-		if e := candidate.TryClaim(ctx, pos, owner); e != ErrNotReady {
+		if e := candidate.TryClaim(ctx, pos, owner); e != ErrNotReady && !(i == 2 && e == nil) {
 			t.Fatal(e)
 		}
 	}
@@ -81,4 +82,52 @@ func TestCutoverColumnarRewriteBeforeFence(t *testing.T) {
 	if e := candidate.TryClaim(ctx, positions[2], owner); e != nil {
 		t.Fatal(e)
 	}
+}
+
+// A second, short-lived reader must not disable redo for the primary
+// cursor. Keep writing for many consecutive cuts and reopen both ends.
+func TestColumnarIncrementalMirror(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	extra, e := (Source{DB: db, Name: "extra"}).OpenCursor(t.Context(), t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = extra.Close(); e != nil {
+		t.Fatal(e)
+	}
+	prev := base
+	for i := range 32 {
+		execSQL(t, db, fmt.Sprintf("INSERT INTO items (id,kind) VALUES (%d,'a')", i+2))
+		pos := step(t, p)
+		if pos.Base != base.Base || pos.End <= prev.End || step(t, m) != pos {
+			t.Fatalf("cut %d lost base %v -> %v", i, prev, pos)
+		}
+		prev = pos
+	}
+	checkRows(t, m.root, base.String(), 1)
+	checkRows(t, m.root, prev.String(), 33)
+}
+
+func BenchmarkColumnarIncrementalMirror(b *testing.B) {
+	db := openSource(b, "local")
+	execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	execSQL(b, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
+	p, m, _ := streamPair(b, db)
+	base := p.Position()
+	queries := [2]string{"UPDATE items SET kind = 'b' WHERE id = 1", "UPDATE items SET kind = 'a' WHERE id = 1"}
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		execSQL(b, db, queries[i%2])
+		pos := step(b, p)
+		if pos.Base != base.Base || step(b, m) != pos {
+			b.Fatalf("lost base %v", pos)
+		}
+		i++
+	}
+	b.ReportMetric(float64(p.Position().End)/float64(b.N), "WAL-B/op")
 }

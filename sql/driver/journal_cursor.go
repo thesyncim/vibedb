@@ -17,8 +17,8 @@ import (
 // no row journal suffix. No fence or publication has been attempted.
 var ErrColumnarImageChanged = errors.Join(storeio.ErrJournalGap, errors.New("columnar image changed"))
 
-// JournalCursor observes existing local commits without registering a
-// subscriber on the database. Its state is private to one snapshot producer.
+// JournalCursor tracks one snapshot producer. Close it to release the
+// columnar redo path. Do not copy a live cursor.
 type JournalCursor struct {
 	db       *database
 	epoch    *catalogLayoutEpoch
@@ -34,6 +34,7 @@ type JournalCursor struct {
 }
 
 type journalMember struct {
+	tracked              *table
 	table                *durable.Table
 	file                 string
 	pos                  storeio.RecoveryPosition
@@ -42,11 +43,26 @@ type journalMember struct {
 	tableGenerationAtCut uint64
 }
 
+// Close releases the journal write path when the last cursor leaves.
+func (c *JournalCursor) Close() {
+	for i := range c.members {
+		if t := c.members[i].tracked; t != nil {
+			t.columnarCursors.Add(-1)
+		}
+	}
+	*c = JournalCursor{}
+}
+
 func (c *JournalCursor) Stage(ctx context.Context, s *Session, dst string) error {
 	if s == nil || s.conn == nil || s.conn.db == nil {
 		return errors.New("journal streaming requires a local database")
 	}
-	return s.stageImage(ctx, dst, c)
+	c.Close()
+	err := s.stageImage(ctx, dst, c)
+	if err != nil {
+		c.Close()
+	}
+	return err
 }
 
 func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
@@ -59,9 +75,14 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 		if t.collection == nil {
 			continue
 		}
+		var tracked *table
+		if t.isColumnar() {
+			tracked = t
+			t.columnarCursors.Add(1)
+		}
 		c.order = append(c.order, t.collection)
 		file := filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))
-		c.members = append(c.members, journalMember{table: t.collection, file: file, pos: t.collection.ImagePosition(), generation: t.collection.Generation()})
+		c.members = append(c.members, journalMember{tracked: tracked, table: t.collection, file: file, pos: t.collection.ImagePosition(), generation: t.collection.Generation()})
 	}
 	return nil
 }
@@ -325,13 +346,16 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 		if m.after == m.pos && m.tableGenerationAtCut == m.generation {
 			continue
 		}
-		if m.table.IsColumnar() {
-			return ErrColumnarImageChanged
-		}
 		if m.pos.Generation != m.generation || m.after.Generation != m.tableGenerationAtCut {
+			if m.table.IsColumnar() {
+				return ErrColumnarImageChanged
+			}
 			return storeio.ErrJournalGap
 		}
 		if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
+			if m.table.IsColumnar() && e == storeio.ErrJournalGap {
+				return ErrColumnarImageChanged
+			}
 			return e
 		}
 	}

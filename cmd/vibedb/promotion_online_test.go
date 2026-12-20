@@ -93,6 +93,7 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 		}
 	}
 	interrupted := errors.New("coordinator stopped")
+	base := pub.Position().Base
 	wrote, partial := false, false
 	finished := make(chan error, 1)
 	go func() {
@@ -107,10 +108,6 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 	p.hook = func(phase string) error {
 		switch phase {
 		case "seed":
-			if wrote && layout != "" {
-				_, err := writer.Exec(ctx, "UPDATE dev_local SET kind = 'c' WHERE id = 'late'")
-				return err
-			}
 			if !wrote {
 				if err := writer.Begin(ctx, vibedb.TxOptions{}); err != nil {
 					return err
@@ -130,10 +127,8 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 				if _, err := writer.Exec(ctx, "UPDATE dev_items SET kind = 'after' WHERE id = 'second'"); err != nil {
 					return err
 				}
-				if layout == "" {
-					if _, err := writer.Exec(ctx, "UPDATE dev_local SET kind = 'c' WHERE id = 'late'"); err != nil {
-						return err
-					}
+				if _, err := writer.Exec(ctx, "UPDATE dev_local SET kind = 'c' WHERE id = 'late'"); err != nil {
+					return err
 				}
 				wrote = true
 			}
@@ -160,6 +155,9 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 	}
 	if e := <-finished; !errors.Is(err, interrupted) || !wrote || e != nil {
 		t.Fatal(err, wrote, e)
+	}
+	if got := pub.Position(); got.Base != base || got.End == 0 {
+		t.Fatalf("expected incremental promotion from %s, got %v", base, got)
 	}
 	stopNodes()
 	server.Close()
@@ -190,14 +188,26 @@ func testPromotionOnline(t *testing.T, layout string, live bool) {
 		t.Fatal(err)
 	}
 	stopNodes()
+	for _, scratch := range []string{filepath.Join(p.root, "mirror"), filepath.Join(active, dbimage.Directory, "image")} {
+		if _, e := os.Lstat(scratch); !errors.Is(e, os.ErrNotExist) {
+			t.Fatalf("private promotion scratch still present %s: %v", scratch, e)
+		}
+	}
 	j, err := dbimage.ReadJob(active)
-	if err != nil || j.Phase != "active" || j.Completed != 6 || j.Images["dev_items"].Rows != 1 || j.Images["dev_local"].Rows != 2 || j.CaughtUp != pub.Position().String() {
+	// Raft replay appends to the live group. Its immutable image metadata
+	// describes the original seed. Static replay updates the image itself.
+	wantRows := uint64(2)
+	if live {
+		wantRows = 1
+	}
+	if err != nil || j.RaftTail != live || j.Phase != "active" || j.Completed != 6 || j.Images["dev_items"].Rows != 1 || j.Images["dev_local"].Rows != wantRows || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, err)
 	}
 	if _, err = exec.LookPath("psql"); err == nil {
 		checkPromotionRead(t, active, p.listen, shard,
 			promotionRead{"SELECT id FROM dev_local WHERE kind = 'c'", "late"},
-			promotionRead{"SELECT id FROM dev_items WHERE kind = 'after'", "second"})
+			promotionRead{"SELECT id FROM dev_items WHERE kind = 'after'", "second"},
+			promotionRead{"SELECT id FROM dev_items", "second"})
 	}
 }
 

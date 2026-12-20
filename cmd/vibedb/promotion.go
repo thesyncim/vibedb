@@ -43,6 +43,7 @@ func runPromotion(args []string) int {
 	cancel := fs.Bool("cancel", false, "cancel an interrupted promotion before cutover")
 	standby := fs.Bool("standby", false, "wait for ownership and resume a retained job")
 	serve := fs.Bool("serve", false, "preflight and serve RF3 under the online supervisor")
+	receive := fs.Int("receive-voter", 0, "private supervised voter input (2 or 3)")
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
 	fs.Func("table-schema", "one table declaration and local indexes per file", func(s string) error { schemas = append(schemas, s); return nil })
@@ -53,6 +54,16 @@ func runPromotion(args []string) int {
 	if *root == "" {
 		return usageError(os.Stderr, cmd, "--root is required")
 	}
+	if *receive != 0 {
+		if fs.NFlag() != 3 || *binary == "" || *receive < 2 || *receive > 3 {
+			return usageError(os.Stderr, cmd, "--receive-voter requires --root and --shard-binary only")
+		}
+		if err := receivePromotionVoter(*root, *binary, *receive); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if *from != "" || *handoff != "" || *ledger != "" {
 		switch {
 		case *path != "" || *status || *cancel:
@@ -61,6 +72,9 @@ func runPromotion(args []string) int {
 			return usageError(os.Stderr, cmd, "online promotion requires all of --from, --handoff and --ledger")
 		case len(schemas) == 0:
 			return usageError(os.Stderr, cmd, "online promotion requires --table-schema")
+		}
+		if os.Getenv(voterEnv) != "" && !*serve {
+			return usageError(os.Stderr, cmd, "remote voters require --serve")
 		}
 		return runOnlinePromotion(*root, *from, *ledger, *handoff, *listen, *binary, schemas, *standby, *serve)
 	}
@@ -157,6 +171,7 @@ func promoteLocked(root, path, listen, shard string, schemas []string, hook func
 }
 func seedPromotion(root, path, listen, shard string, schemas []string, hook func(string) error, online *onlineCut) error {
 	dir := filepath.Join(root, promotionName)
+	var declarations []devTableProvision
 	j, err := dbimage.ReadJob(root)
 	if errors.Is(err, os.ErrNotExist) {
 		if (path == "" && online == nil) || len(schemas) == 0 {
@@ -193,18 +208,22 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		if online != nil {
 			j.Online = online.position.String()
 		}
-		for _, file := range schemas {
+		j.Schemas = make([]string, len(schemas))
+		declarations = make([]devTableProvision, len(schemas))
+		for i, file := range schemas {
 			b, e := readDevFile(file, sqldriver.ReplicatedChildSchemaMaxBytes)
 			if e != nil {
 				return e
 			}
-			decl, e := declareDevTableSchema(string(b), nil)
+			j.Schemas[i] = string(b)
+			decl, e := declareDevTableSchema(j.Schemas[i], nil)
 			if e != nil || len(decl.GlobalIndexes) != 0 {
 				return errors.Join(e, errors.New("expected local indexes only"))
 			}
-			j.Schemas = append(j.Schemas, string(b))
+			declarations[i] = decl
 		}
-		if _, e = j.Encode(); e != nil {
+		encoded, e := j.Encode()
+		if e != nil {
 			return e
 		}
 		if _, e = devPhysicalPGListens(j.Listen, "", 3, 3); e != nil {
@@ -213,7 +232,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		if e = os.Mkdir(dir, 0700); e != nil {
 			return e
 		}
-		if e = savePromotion(j); e != nil {
+		if e = replaceDevFile(filepath.Join(dir, "job"), encoded); e != nil {
 			return e
 		}
 		if e = syncDevDir(root); e != nil {
@@ -249,7 +268,17 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 	if err != nil {
 		return err
 	}
-	cluster, err := ensureDevCluster(devClusterOptions{root: root, shardBinary: shard, replicas: 3, physicalNodes: 3, pgListen: j.Listen, pgListens: listeners, promotion: true})
+	var placement [3]string
+	if online != nil {
+		placement, err = promotionHosts()
+		if err == nil && placement[0] != "" {
+			listeners, err = devPhysicalPGListens(j.Listen, os.Getenv("VIBEDB_PROMOTION_PG_LISTENS"), 3, 3)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	cluster, err := ensureDevCluster(devClusterOptions{root: root, shardBinary: shard, replicas: 3, physicalNodes: 3, pgListen: j.Listen, pgListens: listeners, promotion: true, promotionHosts: placement})
 	if err != nil {
 		return err
 	}
@@ -272,13 +301,20 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			return err
 		}
 
-		declarations := make([]devTableProvision, 0, len(j.Schemas))
-		images := make(map[string]dbimage.File)
-		for _, ddl := range j.Schemas {
-			decl, e := declareDevTableSchema(ddl, nil)
-			if e != nil {
-				return e
+		// A resumed job revalidates the durable SQL. The fresh job has
+		// already parsed those exact bytes before publishing its manifest.
+		if declarations == nil {
+			declarations = make([]devTableProvision, len(j.Schemas))
+			for i, ddl := range j.Schemas {
+				decl, e := declareDevTableSchema(ddl, nil)
+				if e != nil || len(decl.GlobalIndexes) != 0 {
+					return errors.Join(e, errors.New("expected local indexes only"))
+				}
+				declarations[i] = decl
 			}
+		}
+		images := make(map[string]dbimage.File, len(j.Schemas))
+		for i, decl := range declarations {
 			src, ok := tables[decl.Table]
 			if !ok {
 				return fmt.Errorf("missing local table %q", decl.Table)
@@ -308,7 +344,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			if j.Images != nil && j.Images[decl.Table] != image {
 				return errors.New("source changed after interruption, use a fresh root")
 			}
-			declarations = append(declarations, decl)
+			declarations[i] = decl
 			images[decl.Table] = image
 		}
 		if len(images) != len(tables) {

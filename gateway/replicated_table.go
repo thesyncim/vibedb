@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/tablename"
-	vibejson "github.com/thesyncim/vibejson"
+
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -102,9 +102,7 @@ func (snapshot *Snapshot) attachReplicatedTableProfiles(
 			slices.Equal(placement.Columns, profile.PrimaryKeys)
 		if validKeys {
 			for i, pk := range profile.PrimaryKeys {
-				primary, err := vibejson.CompilePointer(pk)
-				if len(pk) == 0 || len(pk) > replication.MaxIdentityBytes ||
-					err != nil || len(primary.Tokens) == 0 || primary.String() != pk {
+				if len(pk) > replication.MaxIdentityBytes || !replication.ValidKeyPointer(pk) {
 					validKeys = false
 					break
 				}

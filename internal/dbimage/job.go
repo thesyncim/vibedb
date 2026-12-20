@@ -58,7 +58,13 @@ func ReadJob(root string) (Job, error) {
 	if err != nil {
 		return j, err
 	}
-	if len(b) <= jobHeader {
+	return DecodeJob(root, b)
+}
+
+// DecodeJob verifies a bounded record transferred to a promotion voter.
+func DecodeJob(root string, b []byte) (Job, error) {
+	var j Job
+	if len(b) > MaxJob || len(b) <= jobHeader {
 		return j, errors.New("invalid promotion job")
 	}
 	var header [jobHeader]byte

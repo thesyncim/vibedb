@@ -32,15 +32,15 @@ const catalogVersion = 0
 const maxCatalogTableNameBytes = 1<<16 - 1
 
 const (
-	replicatedCheckpointEvery  = 1024
-	maxCatalogViews            = 256
-	maxCatalogViewQueryBytes   = 1 << 20
-	maxCatalogViewColumns      = 1024
-	maxCatalogViewDependencies = 1024
-	maxCatalogPropertyGraphs   = 256
+	replicatedCheckpointEvery             = 1024
+	maxCatalogViews                       = 256
+	maxCatalogViewQueryBytes              = 1 << 20
+	maxCatalogViewColumns                 = 1024
+	maxCatalogViewDependencies            = 1024
+	maxCatalogPropertyGraphs              = 256
 	maxCatalogPropertyGraphPredicateBytes = 64 << 10
-	maxCatalogSequences        = 512
-	maxCatalogRoles            = 256
+	maxCatalogSequences                   = 512
+	maxCatalogRoles                       = 256
 )
 
 // Durable databases eagerly open materialized tables. Reserve half the
@@ -324,6 +324,8 @@ type table struct {
 	columnarCols   []columnbatch.ColSpec
 	columnarSchema *query.ColumnarSchema
 	schemaRev      uint64
+
+	columnarCursors atomic.Int64
 }
 
 // transactionTableLayout is the immutable part of one table incarnation that

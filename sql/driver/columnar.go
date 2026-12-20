@@ -123,7 +123,7 @@ func deleteKeysAtomicForTable(t *table, keys []string) (int, error) {
 		for i, k := range keys {
 			keyBytes[i] = byteview.Bytes(k)
 		}
-		return t.collection.DeleteColumnarKeys(keyBytes)
+		return deleteColumnarRows(t, keyBytes)
 	}
 	if len(keys) == 1 {
 		deleted, err := t.collection.Delete(byteview.Bytes(keys[0]))
@@ -273,7 +273,7 @@ func putColumnarDocsToTable(t *table, collection *durable.Table, keys [][]byte, 
 		}
 		batch.Rows = end - start
 	}
-	return collection.PutColumnarBatches(keys, batches)
+	return writeColumnarRows(t, collection, keys, batches)
 }
 
 type rawBinaryKeys [][]byte
@@ -594,7 +594,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		return nil, true, err
 	}
 	beforeGeneration := t.collection.Generation()
-	err = t.collection.PutColumnarBatches(keys, batches)
+	err = writeColumnarRows(t, t.collection, keys, batches)
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		if !t.conflicts.recordWriteIfNoActive() {
 			t.conflicts.recordBinary(rawBinaryKeys(keys))
@@ -933,7 +933,7 @@ func commitColumnarTxTable(table *table, state *txTable) error {
 		}
 	}
 	if len(delKeys) > 0 {
-		if _, err := table.collection.DeleteColumnarKeys(delKeys); err != nil {
+		if _, err := deleteColumnarRows(table, delKeys); err != nil {
 			return err
 		}
 	}
@@ -1086,4 +1086,51 @@ func appendColumnarJSONString(dst []byte, raw []byte) []byte {
 	}
 	dst = append(dst, '"')
 	return dst
+}
+
+// A physical cursor needs replayable redo. While one is active use the
+// existing journaled primary batch path, preserving columnar leaves. A
+// statement larger than one batch retains the original COW publication.
+func writeColumnarRows(t *table, dst *durable.Table, keys [][]byte, batches []*columnbatch.Batch) error {
+	if dst == t.collection && t.columnarCursors.Load() != 0 && len(keys) <= dst.MaxBatchDocuments() {
+		err := dst.Update(func(w *durable.WriteBatch) error {
+			var doc []byte
+			i := 0
+			for _, b := range batches {
+				for r := range b.Rows {
+					doc = appendColumnarBatchRowJSON(doc[:0], b, r)
+					if err := w.Put(keys[i], doc); err != nil {
+						return err
+					}
+					i++
+				}
+			}
+			return nil
+		})
+		if !errors.Is(err, durable.ErrBatchTooLarge) && !errors.Is(err, durable.ErrDocumentTooLarge) {
+			return err
+		}
+	}
+	return dst.PutColumnarBatches(keys, batches)
+}
+
+// Callers have selected existing, distinct keys under the SQL write gate.
+func deleteColumnarRows(t *table, keys [][]byte) (int, error) {
+	if t.columnarCursors.Load() != 0 && len(keys) <= t.collection.MaxBatchDocuments() {
+		err := t.collection.Update(func(w *durable.WriteBatch) error {
+			for _, k := range keys {
+				if err := w.Delete(k); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err == nil {
+			return len(keys), nil
+		}
+		if !errors.Is(err, durable.ErrBatchTooLarge) {
+			return 0, err
+		}
+	}
+	return t.collection.DeleteColumnarKeys(keys)
 }

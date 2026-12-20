@@ -18,17 +18,21 @@ Use the [journal publisher](live-snapshots.md#publish-the-journal) and a
 
 Prepare a new three-process cluster while the standalone database accepts
 writes. The final switch still interrupts writes and requires clients to
-reconnect. For this path, RF3 means three voters on the candidate host.
+reconnect. By default all three voters run on the candidate host. You can
+[place voters on separate hosts](promotion-voters.md).
 
 ### Before you start
 
-- Include `USING columnar` in each columnar table declaration. Row writes
-  stream through the journal. The first insert into an empty columnar table
-  and subsequent page rewrites require a new consistent image. Each
-  candidate replaces its private seed and checks all three voters again while the source stays writable. Allow enough
-  disk for retained snapshot objects. Continuous columnar changes can
-  prevent cutover. Schedule a quiet period for those tables or use
-  [offline promotion](offline-promotion.md).
+- Include `USING columnar` in each columnar table declaration.
+  While a local journal cursor is open, ordinary inserts, updates and
+  deletes on materialized columnar tables use the same durable redo
+  stream as row tables. The replicas keep their columnar layout. The
+  final cut includes writes made after the last readiness check.
+- The first insert into an empty table creates its physical storage.
+  For columnar tables, that first insert and batches too large for one
+  journal record can force a fresh image and voter verification.
+  Schedule bulk imports separately if repeated reseeding would delay
+  cutover. Leave disk space for retained snapshot objects.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with
@@ -130,6 +134,14 @@ the last changes are still in flight, it records `fenced`. Only a candidate
 that verified the exact final cut can claim it. Keep the publisher online
 until a candidate acknowledges that position. Upgrade candidates before
 the publisher so they understand the `fenced` state.
+
+The supervisor removes its private transfer mirror and restored seed
+only after the active job is durable. Restart uses the retained position,
+job and voter files. Keep them together. A failed cleanup is retried
+on restart. The publisher and separate backups are untouched.
+
+The CLI allows an HTTPS seed to stream for more than 30 seconds. A
+30-second read stall still interrupts the transfer.
 
 Once ownership is confirmed and the active job is durable, the nodes
 recheck the manifest and open their prepared listeners. Keep the supervisor

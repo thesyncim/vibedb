@@ -98,7 +98,8 @@ vibedb snapshot --root /mirror/app --restore ./clone
 
 | State | Transfer |
 | --- | --- |
-| First pull or missing base | Whole files |
+| Empty mirror | One response contains the manifest and one copy of each unique file. |
+| Interrupted first pull or missing base | Individual requests for missing files |
 | Same version | `CURRENT` only |
 | Changed file with a known base | The publisher scans both versions, compares 64 KiB blocks and trims matching bytes. It streams changed ranges in order. |
 
@@ -106,6 +107,22 @@ The receiver patches a private copy, checks SHA-256 and syncs before
 replacing `CURRENT`. A failure leaves the previous version readable.
 The next attempt reuses finished files and restarts the interrupted file.
 The polling interval begins when an attempt ends.
+
+### First transfer on the wire
+
+The mirror requests `GET /CURRENT?bundle=1` with its bearer token.
+A publisher that returns the ordinary 64-byte ID still works. When
+the response carries `Vibedb-Bundle: 1`, read the following fields in order.
+
+| Field | Encoding |
+| --- | --- |
+| Snapshot ID | 64 lowercase hexadecimal bytes identifying the manifest by SHA-256 |
+| Manifest | Little-endian uint32 length, then up to 4 MiB of manifest bytes |
+| Objects | One per distinct raw digest in ascending byte order. Each starts with a little-endian uint64 length below 2⁶³ followed by exactly that many bytes. |
+
+The receiver verifies each object while writing through a 64 KiB buffer.
+Truncation, extra bytes, a digest mismatch or a rejected ownership check
+leave the version unpublished. The next pull reuses verified objects.
 
 ### Standby on the same disk
 

@@ -14,6 +14,7 @@ import (
 // A supervisor pipe has two jobs. A byte permits the child to check the
 // durable activation gate, and EOF shuts it down if the parent exits.
 type promotionNodes struct {
+	remote   [2]*remoteVoter
 	ack      *os.File
 	children []*devChild
 	gates    []*os.File
@@ -36,7 +37,48 @@ func (n *promotionNodes) start(ctx context.Context, root, shard string) error {
 		return errors.New("expected three physical nodes")
 	}
 	n.exits = make(chan devChildExit, 3)
-	for _, node := range cluster.NodeManifests {
+	hosts, err := promotionHosts()
+	if err != nil {
+		return err
+	}
+	for i, node := range cluster.NodeManifests {
+		if hosts[0] == "" && !validDevLoopbackAddress(node.FrontendListen) || hosts[0] != "" && node.FrontendListen != voterAddress(hosts[i], 5) {
+			return errors.New("promotion voter placement changed")
+		}
+	}
+	if hosts[0] != "" {
+		for i := 1; i < 3; i++ {
+			node := cluster.NodeManifests[i]
+			remote, err := launchVoter(ctx, root, cluster, i)
+			if err != nil {
+				return err
+			}
+			n.remote[i-1] = remote
+			n.children = append(n.children, remote.child)
+			watchDevChildExit(n.exits, node.ServeManifest, remote.child)
+		}
+		// Transfer is limited by the caller context, not the election timer.
+		// A slow copy must not consume the readiness budget of another voter.
+		for _, v := range n.remote {
+			select {
+			case err := <-v.installed:
+				if err != nil {
+					return err
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			case exit := <-n.exits:
+				return errors.Join(errors.New("remote voter stopped during installation"), exit.err)
+			}
+		}
+		for _, v := range n.remote {
+			close(v.admit)
+		}
+	}
+	for i, node := range cluster.NodeManifests {
+		if i > 0 && hosts[0] != "" {
+			break
+		}
 		r, w, err := os.Pipe()
 		if err != nil {
 			return err
@@ -65,6 +107,9 @@ func (n *promotionNodes) start(ctx context.Context, root, shard string) error {
 		n.children = append(n.children, child)
 		watchDevChildExit(n.exits, node.ServeManifest, child)
 	}
+	if n.remote[0] != nil {
+		n.children[0], n.children[1], n.children[2] = n.children[2], n.children[0], n.children[1]
+	}
 	for _, child := range n.children {
 		if err := waitDevReadyOrExit(ctx, child, n.exits); err != nil {
 			return err
@@ -81,7 +126,16 @@ func (n *promotionNodes) check() error {
 	}
 }
 func (n *promotionNodes) activate() error {
-	if len(n.gates) != 3 {
+	if n.remote[0] != nil {
+		for _, v := range n.remote {
+			if v == nil {
+				return errors.New("missing voter")
+			}
+			if err := v.activate(); err != nil {
+				return err
+			}
+		}
+	} else if len(n.gates) != 3 {
 		return errors.New("promotion children unavailable")
 	}
 	for _, gate := range n.gates {
@@ -109,6 +163,11 @@ func (n *promotionNodes) close() {
 	}
 	for _, gate := range n.gates {
 		gate.Close()
+	}
+	for _, v := range n.remote {
+		if v != nil {
+			v.close()
+		}
 	}
 	stopDevChildren(n.children)
 }

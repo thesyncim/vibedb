@@ -1,0 +1,513 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+)
+
+const voterEnv = "VIBEDB_PROMOTION_VOTERS"
+const launchEnv = "VIBEDB_PROMOTION_LAUNCHER"
+
+func promotionHosts() ([3]string, error) {
+	var hosts [3]string
+	raw := os.Getenv(voterEnv)
+	if raw == "" {
+		return hosts, nil
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) != 3 || !filepath.IsAbs(os.Getenv(launchEnv)) {
+		return hosts, errors.New("expected three private voter IP:port pairs and an absolute launcher path")
+	}
+	for i, v := range parts {
+		addr, e := netip.ParseAddrPort(v)
+		if e != nil || !addr.Addr().Is4() || !addr.Addr().IsPrivate() || addr.Port() < 1024 || addr.Port() > 65530 || addr.String() != v {
+			return hosts, errors.New("invalid promotion voter address")
+		}
+		for _, p := range hosts[:i] {
+			if netip.MustParseAddrPort(p).Addr() == addr.Addr() {
+				return hosts, errors.New("duplicate promotion voter host")
+			}
+		}
+		hosts[i] = v
+	}
+	return hosts, nil
+}
+func voterAddress(base string, offset int) string {
+	addr := netip.MustParseAddrPort(base)
+	return netip.AddrPortFrom(addr.Addr(), addr.Port()+uint16(offset)).String()
+}
+func physicalAddressValidator(root string) func(string) bool {
+	if os.Getenv(voterEnv) != "" {
+		if j, err := dbimage.ReadJob(root); err == nil && j.Online != "" {
+			return validDevPhysicalAddress
+		}
+	}
+	return validDevLoopbackAddress
+}
+
+func validDevPhysicalAddress(s string) bool {
+	if validDevLoopbackAddress(s) {
+		return true
+	}
+	hosts, e := promotionHosts()
+	if e != nil || hosts[0] == "" {
+		return false
+	}
+	for _, base := range hosts {
+		for j := range 6 {
+			if voterAddress(base, j) == s {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The launcher provides a private, authenticated, full-duplex byte stream.
+// The receiver has its own durable filesystem but the same absolute paths.
+type remoteVoter struct {
+	child      *devChild
+	root       string
+	send, recv *os.File
+	installed  chan error
+	admit      chan struct{}
+}
+
+func (v *remoteVoter) close() { v.send.Close(); v.recv.Close() }
+func voterByte(r io.Reader) (byte, error) {
+	var b [1]byte
+	_, e := io.ReadFull(r, b[:])
+	return b[0], e
+}
+func (v *remoteVoter) activate() error {
+	if err := dbimage.RequireActive(v.root); err != nil {
+		return err
+	}
+	v.send.SetWriteDeadline(time.Now().Add(devReadyTimeout))
+	if err := writeVoterJob(v.send, v.root); err != nil {
+		return err
+	}
+	v.recv.SetReadDeadline(time.Now().Add(devReadyTimeout))
+	if b, e := voterByte(v.recv); e != nil || b != 'A' {
+		return errors.Join(errors.New("remote voter activation failed"), e, v.child.waitError())
+	}
+	return nil
+}
+func writeVoterJob(w io.Writer, root string) error {
+	raw, e := dbimage.ReadFile(filepath.Join(root, dbimage.Directory, "job"), dbimage.MaxJob)
+	if e != nil {
+		return e
+	}
+	if e = binary.Write(w, binary.BigEndian, uint32(len(raw))); e != nil {
+		return e
+	}
+	_, e = w.Write(raw)
+	return e
+}
+func launchVoter(ctx context.Context, root string, c devClusterManifest, i int) (*remoteVoter, error) {
+	in, send, e := os.Pipe()
+	if e != nil {
+		return nil, e
+	}
+
+	recv, out, e := os.Pipe()
+	if e != nil {
+		in.Close()
+		send.Close()
+		return nil, e
+	}
+
+	cmd := exec.CommandContext(ctx, os.Getenv(launchEnv), strconv.Itoa(i+1), root)
+	// Launchers do not need the publisher token or control ledger credentials.
+	cmd.Env = make([]string, 0)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "VIBEDB_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	child := &devChild{command: cmd, ready: make(chan error, 1), done: make(chan struct{}), diagnostics: &devDiagnostics{maximum: devChildDiagnosticBytes}}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, child.diagnostics
+	cmd.WaitDelay = devChildLogDrainTimeout
+	v := &remoteVoter{child: child, root: root, send: send, recv: recv, installed: make(chan error, 1), admit: make(chan struct{})}
+	if e = cmd.Start(); e != nil {
+		in.Close()
+		out.Close()
+		v.close()
+		return nil, e
+	}
+	in.Close()
+	out.Close()
+	go func() {
+		err := cmd.Wait()
+		child.waitMu.Lock()
+		child.waitErr = errors.Join(err, fmt.Errorf("voter %d exited: %s", i+1, child.diagnostics.String()))
+		child.waitMu.Unlock()
+		close(child.done)
+	}()
+	// Transfer concurrently so all three members can elect as soon as ready.
+	go func() {
+		err := v.seed(c, i)
+		v.installed <- err
+		if err != nil {
+			return
+		}
+		select {
+		case <-child.done:
+			return
+		case <-ctx.Done():
+			return
+		case <-v.admit:
+		}
+		if _, err = v.send.Write([]byte{'G'}); err == nil {
+			if b, e := voterByte(v.recv); e != nil || b != 'P' {
+				err = errors.Join(errors.New("voter preflight failed"), e)
+			}
+		}
+		if err != nil {
+			err = fmt.Errorf("voter %d: %w (%s)", i+1, err, child.diagnostics.String())
+		}
+		child.ready <- err
+	}()
+	return v, nil
+}
+func (v *remoteVoter) seed(c devClusterManifest, i int) error {
+	root := v.root
+	manifest := c.NodeManifests[i].ServeManifest
+	raw, e := readDevFile(manifest, 4<<20)
+	if e != nil {
+		return e
+	}
+	sum := sha256.Sum256(raw)
+	if _, e = v.send.Write(sum[:]); e != nil {
+		return e
+	}
+	if e = writeVoterJob(v.send, root); e != nil {
+		return e
+	}
+	b, e := voterByte(v.recv)
+	if e != nil {
+		return e
+	}
+	receipt := filepath.Join(root, dbimage.Directory, "voter-"+strconv.Itoa(i+1))
+	switch b {
+	case 'S':
+		if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("remote voter disk lost, refusing stale bootstrap")
+		}
+		if e = writeVoterFiles(v.send, root, c, i); e != nil {
+			return e
+		}
+	case 'R':
+	default:
+		return errors.New("invalid voter greeting")
+	}
+	if b, e = voterByte(v.recv); e != nil || b != 'I' {
+		return errors.Join(errors.New("voter not installed"), e)
+	}
+	// Persist before the receiver may start Raft. Never recreate a lost
+	// member under its prior identity after it could have voted.
+	if e = dbimage.Replace(receipt, sum[:]); e != nil {
+		return e
+	}
+	return nil
+}
+
+func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) error {
+	node := c.NodeManifests[i]
+	// Cover file bytes as well as the tar headers. The receiver verifies
+	// this trailer before publishing any file or acknowledging installation.
+	digest := sha256.New()
+	t := tar.NewWriter(io.MultiWriter(w, digest))
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	buf := block[:]
+	write := func(path string, info fs.FileInfo) error {
+		name, e := filepath.Rel(root, path)
+		if e != nil || !voterFileAllowed(name, i+1) || !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid voter file %s", path)
+		}
+		f, e := os.Open(path)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		if e = t.WriteHeader(&tar.Header{Name: filepath.ToSlash(name), Mode: 0600, Size: info.Size()}); e != nil {
+			return e
+		}
+		_, e = io.CopyBuffer(t, struct{ io.Reader }{f}, buf)
+		return e
+	}
+	// No client keys, other member keys, or the standalone source image.
+	for _, p := range []string{node.Certificate, node.Key, node.GatewayCertificate, node.GatewayKey, c.Roots, c.AuthorizationPolicy, c.DurableAckKey, c.CatalogPath, devPhysicalControlPath(c, i), filepath.Join(root, "initial-node-directory.vibejson"), filepath.Join(root, fmt.Sprintf("catalog-genesis-node-%d.vibejson", i+1))} {
+		info, e := os.Lstat(p)
+		if e != nil {
+			return e
+		}
+		if e = write(p, info); e != nil {
+			return e
+		}
+	}
+	err := filepath.Walk(filepath.Dir(node.ServeManifest), func(p string, f fs.FileInfo, e error) error {
+		if e != nil {
+			return e
+		}
+		if f.IsDir() {
+			if p == filepath.Dir(node.ServeManifest) {
+				return nil
+			}
+			name, e := filepath.Rel(root, p)
+			if e != nil || !voterFileAllowed(name, i+1) {
+				return fmt.Errorf("invalid voter directory %s", p)
+			}
+			return t.WriteHeader(&tar.Header{Name: filepath.ToSlash(name), Typeflag: tar.TypeDir, Mode: 0700})
+		}
+		return write(p, f)
+	})
+	if err != nil {
+		return err
+	}
+	if err := t.Close(); err != nil {
+		return err
+	}
+	var trailer [sha256.Size]byte
+	_, err = w.Write(digest.Sum(trailer[:0]))
+	return err
+}
+
+// A voter can receive its own node directory, storage and gateway
+// credentials and the shared control files. Never accept peer keys,
+// client credentials, another voter directory or a job in this stream.
+func voterFileAllowed(name string, number int) bool {
+	if number < 2 || number > 3 || !filepath.IsLocal(name) || filepath.Clean(name) != name {
+		return false
+	}
+	node := "node-" + strconv.Itoa(number)
+	gateway := "node-" + strconv.Itoa(number+3)
+	switch name {
+	case node + "-cert.pem", node + "-key.pem", gateway + "-cert.pem", gateway + "-key.pem",
+		"roots.pem", "authorization-policy.vibejson", "durable-ack-key", "catalog.vibejson",
+		node + "-replica-control.vibejson", "initial-node-directory.vibejson",
+		"catalog-genesis-" + node + ".vibejson":
+		return true
+	}
+	return strings.HasPrefix(name, node+string(os.PathSeparator))
+}
+
+// Extract into a fresh private staging directory. Never follow links or
+// overwrite existing files. Publish only after every file is durable.
+func readVoterFiles(r io.Reader, stage string, number int) error {
+	digest := sha256.New()
+	tr := tar.NewReader(io.TeeReader(r, digest))
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	buf := block[:]
+	for {
+		h, e := tr.Next()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return e
+		}
+		name, e := filepath.Localize(h.Name)
+		if e != nil || !voterFileAllowed(name, number) || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir) {
+			return errors.New("invalid promotion seed entry")
+		}
+		path := filepath.Join(stage, name)
+		if h.Typeflag == tar.TypeDir {
+			if e = os.MkdirAll(path, 0700); e != nil {
+				return e
+			}
+			continue
+		}
+		if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			return e
+		}
+		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			return e
+		}
+		_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
+		if e == nil {
+			e = f.Sync()
+		}
+		if e = errors.Join(e, f.Close()); e != nil {
+			return e
+		}
+	}
+	var trailer, actual [sha256.Size]byte
+	if _, e := io.ReadFull(r, trailer[:]); e != nil {
+		return e
+	}
+	if !bytes.Equal(digest.Sum(actual[:0]), trailer[:]) {
+		return errors.New("promotion voter seed checksum mismatch")
+	}
+	return filepath.WalkDir(stage, func(p string, f fs.DirEntry, e error) error {
+		if e != nil || !f.IsDir() {
+			return e
+		}
+		return syncDevDir(p)
+	})
+}
+
+func readVoterJob(r io.Reader, root string) (dbimage.Job, error) {
+	var n uint32
+	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
+		return dbimage.Job{}, err
+	}
+	if n == 0 || n > dbimage.MaxJob {
+		return dbimage.Job{}, errors.New("invalid voter job size")
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return dbimage.Job{}, err
+	}
+	return dbimage.DecodeJob(root, b)
+}
+
+func receivePromotionVoter(root, binary string, number int) error {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
+		return errors.New("expected absolute RF3 voter root")
+	}
+	parent := filepath.Dir(root)
+	unlock, e := dbimage.LockRoot(parent)
+	if e != nil {
+		return e
+	}
+	defer unlock()
+	var expected [32]byte
+	if _, e = io.ReadFull(os.Stdin, expected[:]); e != nil {
+		return e
+	}
+	job, e := readVoterJob(os.Stdin, root)
+	if e != nil || job.Online == "" || !job.RaftTail || (job.Phase != "prepared" && job.Phase != "active") {
+		return errors.Join(errors.New("invalid voter job"), e)
+	}
+	manifest := filepath.Join("node-"+strconv.Itoa(number), "serve-rf3.vibejson")
+	check := func(dir string) error {
+		raw, e := readDevFile(filepath.Join(dir, manifest), 4<<20)
+		if e != nil || sha256.Sum256(raw) != expected {
+			return errors.Join(errors.New("voter manifest mismatch"), e)
+		}
+		return nil
+	}
+	if _, e = os.Lstat(root); errors.Is(e, os.ErrNotExist) {
+		if job.Phase != "prepared" || job.Pending != "" || job.CaughtUp != "" {
+			return errors.New("missing retained voter state")
+		}
+		if _, e = os.Stdout.Write([]byte{'S'}); e != nil {
+			return e
+		}
+		stage, e := os.MkdirTemp(parent, ".voter-")
+		if e != nil {
+			return e
+		}
+		defer os.RemoveAll(stage)
+		if e = readVoterFiles(os.Stdin, stage, number); e != nil {
+			return e
+		}
+		if e = check(stage); e != nil {
+			return e
+		}
+		if e = os.Mkdir(filepath.Join(stage, dbimage.Directory), 0700); e != nil {
+			return e
+		}
+		raw, e := job.Encode()
+		if e != nil {
+			return e
+		}
+		if e = dbimage.Replace(filepath.Join(stage, dbimage.Directory, "job"), raw); e != nil {
+			return e
+		}
+		if e = syncDevDir(stage); e != nil {
+			return e
+		}
+		if e = os.Rename(stage, root); e != nil {
+			return e
+		}
+		if e = syncDevDir(parent); e != nil {
+			return e
+		}
+	} else {
+		if e != nil {
+			return e
+		}
+		prior, e := dbimage.ReadJob(root)
+		if e != nil || prior.ID != job.ID || prior.Online != job.Online || prior.Phase == "active" && job.Phase != "active" {
+			return errors.Join(errors.New("wrong retained voter"), e)
+		}
+		if e = check(root); e != nil {
+			return e
+		}
+		if _, e = os.Stdout.Write([]byte{'R'}); e != nil {
+			return e
+		}
+	}
+	if _, e = os.Stdout.Write([]byte{'I'}); e != nil {
+		return e
+	}
+	if b, err := voterByte(os.Stdin); err != nil || b != 'G' {
+		return errors.Join(errors.New("voter not admitted"), err)
+	}
+	in, gate, e := os.Pipe()
+	if e != nil {
+		return e
+	}
+	child, e := startDevChildInput(binary, []string{"serve-node", "-manifest", filepath.Join(root, manifest), "-await-promotion"}, "vibedb-shard promotion preflight complete", in)
+	in.Close()
+	if e != nil {
+		gate.Close()
+		return e
+	}
+	defer func() { gate.Close(); stopDevChildren([]*devChild{child}) }()
+	if e = waitDevReady(context.Background(), child); e != nil {
+		return e
+	}
+	if _, e = os.Stdout.Write([]byte{'P'}); e != nil {
+		return e
+	}
+	// This command owns stdin for its lifetime. A disconnected supervisor
+	// must retire the private service even after its activation.
+	finished := make(chan error, 1)
+	go func() {
+		active, err := readVoterJob(os.Stdin, root)
+		if err == nil {
+			if active.ID != job.ID || active.Online != job.Online || active.Phase != "active" || active.Pending != "" || !active.RaftTail || active.Completed != 3*len(job.Schemas) || !bytes.Equal(job.Procedures, active.Procedures) {
+				err = errors.New("invalid voter activation")
+			} else if err = savePromotion(active); err == nil {
+				if _, err = gate.Write([]byte{1}); err == nil {
+					_, err = os.Stdout.Write([]byte{'A'})
+				}
+				if err == nil {
+					_, err = voterByte(os.Stdin)
+				}
+			}
+		}
+		finished <- err
+	}()
+	select {
+	case <-child.done:
+		return fmt.Errorf("voter stopped: %v %s", child.waitError(), child.diagnostics.String())
+	case err := <-finished:
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+}

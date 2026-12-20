@@ -153,17 +153,40 @@ on rollback. No scratch file stays open to serve the next benchmark.
 
 ### Promotion and ownership recovery
 
-With `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` pointing to the shard executable,
-run `BenchmarkPromotionOnline` and `BenchmarkPromotionOnlineColumnar` in
-`./cmd/vibedb` with `-benchtime=1x -benchmem`. A single cold run per
-storage layout on the same Mac used 10,000 rows, three local processes,
-TLS and no concurrent writes. The memory figures cover the supervisor
-only. Release to activation excludes time spent fencing the source.
+Set `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` to the matching shard executable.
+Run `BenchmarkPromotionOnlineColumnar` in `./cmd/vibedb` with
+`-benchtime=1x -benchmem` in a fresh process for each sample. These are
+medians of three paired runs on an Apple M4 Max with Go 1.27,
+`GOEXPERIMENT=simd`, `GOMAXPROCS=2`, TLS, 10,000 rows, three local shard
+processes and no concurrent writes.
 
-| Layout | Total | Release to activation | Heap bytes | Allocations |
+| Columnar promotion | Total | Release to activation | Supervisor B/op | Allocations/op |
 | --- | ---: | ---: | ---: | ---: |
-| Row | 3.19 s | 28.0 ms | 17,091,464 | 14,487 |
-| Columnar | 3.28 s | 24.1 ms | 17,071,560 | 13,322 |
+| `9ee209f57` | 3.146 s | 29.104 ms | 17,388,576 | 16,068 |
+| Incremental promotion | 3.057 s | 32.301 ms | 11,892,264 | 14,090 |
+
+Allocated bytes fell 32% and allocation count fell 12%. The supervisor
+still issues fresh certificates and decodes metadata. These figures
+exclude child heaps and do not measure peak RSS. Release to activation
+grew by 3.2 ms and excludes source fencing and client reconnects. See
+[client downtime under writes](../design/promotion-costs.md#columnar-writes).
+
+The 64 MiB page cache allocated 427,264 bytes for open, one read and
+close, down from 1,843,904. Allocations rose from two to three as the
+directory began growing in blocks of 256 frames. Warm pins used 0 B/op.
+
+| Isolated benchmark | Time/op | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| `BenchmarkArchivedAbortAfterParentRemoval` (simulated remote reply) | 2,318 ns | 0 | 0 |
+| `BenchmarkSplitAbortReceipt` (in-memory receipt) | 167 ns | 0 | 0 |
+| `BenchmarkScanFenceValidation` (excludes ReadIndex) | 6.27 ns | 0 | 0 |
+| `BenchmarkVoterSeedStream` (1 MiB sender to `io.Discard`) | 699 µs | 16,619 | 198 |
+
+`BenchmarkSnapshotPeer/Cold` fetched a 1 MiB seed in one GET instead of
+three. Allocations fell from 394 to 224 and allocated bytes from 50,055
+to 23,861 per seed. `BenchmarkColumnarIncrementalMirror` averaged 804
+WAL bytes per update. Ad hoc SQL and an HTTP poll for each update still
+cost 207,500 B/op and 186 allocations/op (medians of three ten-update runs).
 
 `BenchmarkPromotionClaimPoll` in `./snapshot` measured 543 ns and
 0 B/op with a reused local poll, down from 1,948 ns and 224 B/op.

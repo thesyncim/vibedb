@@ -40,6 +40,29 @@ func AppendReplicatedTableProvisionBundle(dst, catalogRaw, splitSourceRaw []byte
 	if _, err := OpenReplicatedTableProvision(catalogRaw); err != nil {
 		return nil, errors.Join(ErrInvalidTableProvisionBundle, err)
 	}
+	return appendTableBundle(dst, catalogRaw, splitSourceRaw)
+}
+
+// EncodeReplicatedTableProvision emits the two artifacts for a freshly
+// validated addition together. No bytes supplied by a caller can bypass the
+// catalog decoder on the retained-artifact path.
+func EncodeReplicatedTableProvision(addition *Snapshot, splitSourceRaw []byte) (catalog, bundle []byte, err error) {
+	if addition == nil || addition.generation != 1 || addition.durableRequestLedgerTopology != nil ||
+		len(splitSourceRaw) == 0 || len(splitSourceRaw) > 4<<20 || !vibejson.Valid(splitSourceRaw) {
+		return nil, nil, ErrInvalidTableProvisionBundle
+	}
+	catalog, err = AppendReplicatedTableProvision(nil, addition)
+	if err != nil {
+		return nil, nil, err
+	}
+	bundle, err = appendTableBundle(nil, catalog, splitSourceRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return catalog, bundle, nil
+}
+
+func appendTableBundle(dst, catalogRaw, splitSourceRaw []byte) ([]byte, error) {
 	document := replicatedTableProvisionBundleDocument{
 		Format: ReplicatedTableProvisionBundleFormat, Catalog: string(catalogRaw), SplitSource: string(splitSourceRaw),
 	}
@@ -49,6 +72,9 @@ func AppendReplicatedTableProvisionBundle(dst, catalogRaw, splitSourceRaw []byte
 	}
 	if len(raw) > 4<<20 {
 		return nil, ErrCatalogTooLarge
+	}
+	if dst == nil {
+		return raw, nil
 	}
 	return append(dst, raw...), nil
 }

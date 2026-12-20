@@ -299,3 +299,23 @@ func TestTableRegistrationResumedPromotionNeedsQuorum(t *testing.T) {
 		t.Fatal("resumed promotion republished catalog")
 	}
 }
+
+func TestFreshTableProvisionBundle(t *testing.T) {
+	_, _, addition := newTableRegistrationFixture(t)
+	source := []byte(`{"test":1}`)
+	fragment, bundle, err := EncodeReplicatedTableProvision(addition, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := AppendReplicatedTableProvisionBundle(nil, fragment, source)
+	if err != nil || !bytes.Equal(bundle, want) {
+		t.Fatalf("fresh and retained bundles disagree: %v", err)
+	}
+	if _, _, err := EncodeReplicatedTableProvision(addition, []byte("{")); err == nil {
+		t.Fatal("accepted malformed split source")
+	}
+	addition.generation++
+	if _, _, err := EncodeReplicatedTableProvision(addition, source); err == nil {
+		t.Fatal("accepted advanced catalog")
+	}
+}

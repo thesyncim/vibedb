@@ -191,7 +191,22 @@ func provisionDevPhysicalTable(root, binary string, cluster *devClusterManifest,
 		if err != nil {
 			return unfinished, fmt.Errorf("%w: physical table %q proof: %v", errDevCluster, table.Table, err)
 		}
-		provision, err := proof.provision(table, group)
+		addition, err := proof.snapshot(table, group)
+		if err != nil {
+			return unfinished, err
+		}
+		candidate := table
+		candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
+		sourceRaw, sourceErr := proof.splitSource(root, candidate, members, group, cluster.NodeLog)
+		var provision []byte
+		if sourceErr == nil {
+			provision, bundle, err = gateway.EncodeReplicatedTableProvision(addition, sourceRaw)
+		} else if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
+			// A legacy table can still publish its original fragment.
+			provision, err = gateway.AppendReplicatedTableProvision(nil, addition)
+		} else {
+			return unfinished, fmt.Errorf("%w: physical table %q split source: %v", errDevCluster, table.Table, sourceErr)
+		}
 		if err != nil {
 			return unfinished, fmt.Errorf("%w: physical table %q provision build: %v", errDevCluster, table.Table, err)
 		}
@@ -201,17 +216,7 @@ func provisionDevPhysicalTable(root, binary string, cluster *devClusterManifest,
 		if err := writeDevFileOnce(path, provision); err != nil {
 			return unfinished, fmt.Errorf("%w: physical table %q fragment write: %v", errDevCluster, table.Table, err)
 		}
-		fragment = provision
-		// New plans require a complete bundle. Legacy plans may be upgraded
-		// only when the exact prepared identities produce a valid proof.
-		candidate := table
-		candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-		sourceRaw, sourceErr := proof.splitSource(root, candidate, members, group, cluster.NodeLog)
 		if sourceErr == nil {
-			bundle, sourceErr = gateway.AppendReplicatedTableProvisionBundle(nil, fragment, sourceRaw)
-			if sourceErr != nil {
-				return unfinished, fmt.Errorf("%w: physical table %q split bundle: %v", errDevCluster, table.Table, sourceErr)
-			}
 			if err := writeDevFileOnce(bundlePath, bundle); err != nil {
 				return unfinished, fmt.Errorf("%w: physical table %q split bundle write: %v", errDevCluster, table.Table, err)
 			}
@@ -227,9 +232,6 @@ func provisionDevPhysicalTable(root, binary string, cluster *devClusterManifest,
 				}
 			}
 			bundleErr = nil
-		}
-		if sourceErr != nil && table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
-			return unfinished, fmt.Errorf("%w: physical table %q split source: %v", errDevCluster, table.Table, sourceErr)
 		}
 	}
 	if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat || bundleErr == nil {
@@ -605,6 +607,14 @@ func buildDevPhysicalTableProvision(table devTableProvision, members []devCluste
 }
 
 func (proof *devPhysicalTableProof) provision(table devTableProvision, group raftmember.GroupKey) ([]byte, error) {
+	addition, err := proof.snapshot(table, group)
+	if err != nil {
+		return nil, err
+	}
+	return gateway.AppendReplicatedTableProvision(nil, addition)
+}
+
+func (proof *devPhysicalTableProof) snapshot(table devTableProvision, group raftmember.GroupKey) (*gateway.Snapshot, error) {
 	schema, route, endpoints := proof.schema, proof.route, proof.endpoints
 	name := distribution.DistributionName(table.Distribution)
 	manifest, err := distribution.NewManifest(name, 1, []distribution.Shard{{ID: "all", AllocationGeneration: 1, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, Leaders: route.leaders, Epoch: 1}})
@@ -619,17 +629,13 @@ func (proof *devPhysicalTableProof) provision(table devTableProvision, group raf
 		placements = append(placements, distribution.TablePlacement{Table: global.Relation, Distribution: name, Columns: slices.Clone(global.Paths), Colocated: true})
 	}
 	rangeID, lineage, forwarding := deriveDevLogicalRangeAuthority(group, name, "all", route.digest)
-	addition, err := gateway.NewSnapshotWithReplicatedTableMetadata(distribution.ClusterConfig{
+	return gateway.NewSnapshotWithReplicatedTableMetadata(distribution.ClusterConfig{
 		Distributions: []distribution.DistributionSpec{{Name: name, Arity: len(table.PrimaryKeys), MapperVersion: distribution.NativeMapperVersion}},
 		Placements:    placements, Manifests: []*distribution.Manifest{manifest},
 	}, endpoints, 1, schema.indexDescriptors(table), nil, []gateway.ReplicatedShardDescriptor{{Distribution: name, Shard: "all", Group: group, AllocationGeneration: 1,
 		Command:             raftservice.CommandFence{ReplicaSetVersion: 1, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: route.schemaGeneration, RelationManifestDigest: route.digest, RoutingVersion: 1, RouteGeneration: 1},
 		LogicalSchemaDigest: route.table.LogicalSchemaDigest, RangeIdentity: rangeID, LineageDigest: lineage, ForwardingRuleDigest: forwarding, Replicas: route.replicas,
 	}}, append([]gateway.ReplicatedTableProfile{route.table}, route.relations...), []gateway.ReplicatedTableDeclaration{{Table: table.Table, CreateTable: table.CreateTable}})
-	if err != nil {
-		return nil, err
-	}
-	return gateway.AppendReplicatedTableProvision(nil, addition)
 }
 
 // buildDevPhysicalTableSplitSource retains the exact prepared SQL identity of

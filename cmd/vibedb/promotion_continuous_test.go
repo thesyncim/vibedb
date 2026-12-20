@@ -20,10 +20,14 @@ import (
 )
 
 type promotionWorkload struct {
-	multi, atomic, restart, procedure bool
+	multi, atomic, restart, procedure, columnar bool
 }
 
 func TestPromotionContinuous(t *testing.T) { testPromotionContinuous(t, promotionWorkload{}) }
+func TestPromotionContinuousColumnar(t *testing.T) {
+	testPromotionContinuous(t, promotionWorkload{columnar: true})
+}
+
 func TestPromotionContinuousMultiTable(t *testing.T) {
 	testPromotionContinuous(t, promotionWorkload{multi: true})
 }
@@ -48,13 +52,13 @@ type promotionTimings struct {
 // non-serving BenchmarkPromotionOnline stops before either one is possible.
 func BenchmarkPromotionContinuous(b *testing.B) {
 	for _, tc := range []struct {
-		name          string
-		multi, atomic bool
-	}{{"single", false, false}, {"two_tables", true, false}, {"atomic", true, true}} {
+		name                    string
+		multi, atomic, columnar bool
+	}{{"single", false, false, false}, {"two_tables", true, false, false}, {"atomic", true, true, false}, {"columnar", false, false, true}} {
 		b.Run(tc.name, func(b *testing.B) {
 			var total promotionTimings
 			for b.Loop() {
-				r := testPromotionContinuous(b, promotionWorkload{multi: tc.multi, atomic: tc.atomic})
+				r := testPromotionContinuous(b, promotionWorkload{multi: tc.multi, atomic: tc.atomic, columnar: tc.columnar})
 				total.active += r.active
 				total.firstWrite += r.firstWrite
 			}
@@ -78,7 +82,11 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		t.Fatal(e)
 	}
 	defer os.RemoveAll(dir)
-	path, schema := promotionFixture(t, dir)
+	fixture := promotionFixture
+	if work.columnar {
+		fixture = columnarSource
+	}
+	path, schema := fixture(t, dir)
 	schemas := []string{schema}
 	if multi {
 		const ddl = "CREATE TABLE dev_second (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"

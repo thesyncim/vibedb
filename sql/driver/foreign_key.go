@@ -1928,7 +1928,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		}
 		var err error
 		if len(delKeys) > 0 {
-			_, err = t.collection.DeleteColumnarKeys(delKeys)
+			_, err = deleteColumnarRows(t, delKeys)
 		}
 		if err == nil && len(putKeys) > 0 {
 			err = putColumnarDocs(t, putKeys, putDocs)

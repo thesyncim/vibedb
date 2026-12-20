@@ -588,6 +588,7 @@ type devPrincipal struct {
 }
 
 type devClusterOptions struct {
+	promotionHosts     [3]string
 	issued             map[string]devIssuedIdentity
 	promotion          bool
 	root, shardBinary  string
@@ -2289,6 +2290,24 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 	if err = writeDevExclusive(roots, rootsPEM, 0o600); err != nil {
 		return nil, "", err
 	}
+	// Every leaf uses the same subject and validity window. Only the
+	// serial, public key and authenticated peer extension vary by node.
+	subject := pkix.Name{CommonName: "VibeDB local node"}
+	rawSubject, err := asn1.Marshal(subject.ToRDNSequence())
+	if err != nil {
+		return nil, "", err
+	}
+	leaf := x509.Certificate{
+		SerialNumber: new(big.Int), RawSubject: rawSubject,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(30 * 24 * time.Hour),
+		KeyUsage:        x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		ExtraExtensions: make([]pkix.Extension, 1),
+	}
+	var chain, private bytes.Buffer
+	chain.Grow(1024 + len(rootsPEM))
+	private.Grow(256)
+	rootsHash := sha256.Sum256(rootsPEM)
 	result := make([][2]string, len(nodes))
 	for i, node := range nodes {
 		key, e := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
@@ -2299,14 +2318,20 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 		if e != nil {
 			return nil, "", e
 		}
-		leaf := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: "VibeDB local node"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(30 * 24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}, ExtraExtensions: []pkix.Extension{extension}}
-		der, e := x509.CreateCertificate(cryptorand.Reader, leaf, caCert, &key.PublicKey, caKey)
+		leaf.SerialNumber.SetInt64(int64(i) + 2)
+		leaf.ExtraExtensions[0] = extension
+		der, e := x509.CreateCertificate(cryptorand.Reader, &leaf, caCert, &key.PublicKey, caKey)
 		if e != nil {
 			return nil, "", e
 		}
 		certPath := filepath.Join(root, fmt.Sprintf("node-%d-cert.pem", i+1))
 		keyPath := filepath.Join(root, fmt.Sprintf("node-%d-key.pem", i+1))
-		certPEM := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), rootsPEM...)
+		chain.Reset()
+		if e = pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: der}); e != nil {
+			return nil, "", e
+		}
+		chain.Write(rootsPEM)
+		certPEM := chain.Bytes()
 		keyDER, e := x509.MarshalECPrivateKey(key)
 		if e != nil {
 			return nil, "", e
@@ -2314,7 +2339,11 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 		if e = writeDevExclusive(certPath, certPEM, 0o600); e != nil {
 			return nil, "", e
 		}
-		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		private.Reset()
+		if e = pem.Encode(&private, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); e != nil {
+			return nil, "", e
+		}
+		keyPEM := private.Bytes()
 		if e = writeDevExclusive(keyPath, keyPEM, 0o600); e != nil {
 			return nil, "", e
 		}
@@ -2323,7 +2352,7 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 			if e != nil {
 				return nil, "", e
 			}
-			issued[certPath] = devIssuedIdentity{node: node, pin: sha256.Sum256(spki), certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: sha256.Sum256(rootsPEM)}
+			issued[certPath] = devIssuedIdentity{node: node, pin: sha256.Sum256(spki), certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: rootsHash}
 		}
 		result[i] = [2]string{certPath, keyPath}
 	}
@@ -2406,7 +2435,7 @@ func devReplicaControlConfig(cluster devClusterManifest) (devReplicaControlManif
 	members := [][]devClusterMember{cluster.Members, cluster.LedgerMembers, cluster.DataMembers}
 	if len(cluster.Members) == 0 || len(cluster.Members) != len(cluster.LedgerMembers) ||
 		len(cluster.Members) != len(cluster.DataMembers) ||
-		!validDevLoopbackAddress(cluster.GatewayControl) {
+		!physicalAddressValidator(filepath.Dir(cluster.CatalogPath))(cluster.GatewayControl) {
 		return devReplicaControlManifest{}, errDevCluster
 	}
 	local := devReplicaControlEndpoint{Node: cluster.GatewayNode, Incarnation: 1,
@@ -2553,10 +2582,11 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 }
 
 func validDevManifest(m devClusterManifest, root string) bool {
+	validAddress := physicalAddressValidator(root)
 	if m.Format != devClusterFormat || (m.Nodes != devClusterRF1 && m.Nodes != devClusterRF3) ||
 		(m.NodeLog && m.Nodes != devClusterRF3) || len(m.Members) != int(m.Nodes) ||
 		len(m.LedgerMembers) != int(m.Nodes) || len(m.DataMembers) != int(m.Nodes) ||
-		!validDevLoopbackAddress(m.ClientEndpoint) || !validDevLoopbackAddress(m.GatewayControl) || m.ClientEndpoint == m.GatewayControl {
+		!validAddress(m.ClientEndpoint) || !validAddress(m.GatewayControl) || m.ClientEndpoint == m.GatewayControl {
 		return false
 	}
 	if _, err := decodeDev16(m.GatewayNode); err != nil {
@@ -2618,7 +2648,7 @@ func validDevManifest(m devClusterManifest, root string) bool {
 				paths = append(paths, node.GatewayCertificate)
 				paths = append(paths, node.GatewayKey)
 			}
-			if !validDevLoopbackAddress(node.GatewayControl) || !validDevLoopbackAddress(node.FrontendListen) {
+			if !validAddress(node.GatewayControl) || !validAddress(node.FrontendListen) {
 				return false
 			}
 			if node.ServeManifest != filepath.Join(root, fmt.Sprintf("node-%d", index+1), "serve-rf3.vibejson") ||
@@ -2709,7 +2739,7 @@ func validDevManifest(m devClusterManifest, root string) bool {
 			}
 			stores[member.Store] = struct{}{}
 			for _, address := range [...]string{member.Peer, member.Native, member.Snapshot, member.Control} {
-				if !validDevLoopbackAddress(address) {
+				if !validAddress(address) {
 					return false
 				}
 				if owner, duplicate := addressOwners[address]; duplicate {

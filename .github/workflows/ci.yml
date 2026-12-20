@@ -289,7 +289,16 @@ jobs:
           done
           command -v psql
           VIBEDB_PHYSICAL_TEST_SHARD_BINARY="${shard_binary}" \
-            go test -count=1 -timeout=5m -run '^(TestPromotion.*|TestSnapshot.*|TestJournal.*|TestCutoverColumnarRewriteBeforeFence)$' ./cmd/vibedb ./snapshot
+            go test -count=1 -timeout=5m -run '^(TestPromotion.*|TestSnapshot.*|TestJournal.*|TestCutoverColumnarRewriteBeforeFence|TestVoter.*|TestColumnarIncrementalMirror|TestPropertyGraphPromotionRefusesBeforeFence)$' ./cmd/vibedb ./snapshot
+      - name: Promote across three isolated voter filesystems
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          go build -o "${RUNNER_TEMP}/voter-cli" ./cmd/vibedb
+          go build -o "${RUNNER_TEMP}/voter-shard" ./cmd/vibedb-shard
+          go test -c ./cmd/vibedb -o "${RUNNER_TEMP}/voter.test"
+          bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard"
       - name: Live snapshot recovery and independent mirror takeover
         shell: bash
         run: |

@@ -68,7 +68,9 @@ func captureSnapshot(src, root string) (string, error) {
 	}
 	var id string
 	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable, procedures sqldriver.ImageProcedures, triggers map[string]string) error {
-		buf := make([]byte, 256<<10)
+		block := dbimage.BorrowBlock()
+		defer block.Release()
+		buf := block[:]
 		m := snapshotManifest{Version: 1, Files: make(map[string][32]byte)}
 		add := func(name, path string) error {
 			hash, e := dbimage.Digest(path, buf)
@@ -76,7 +78,7 @@ func captureSnapshot(src, root string) (string, error) {
 				return e
 			}
 			m.Files[name] = hash
-			return (dbimage.File{Path: path, Digest: hash}).Install(filepath.Join(root, fmt.Sprintf("%x.blob", hash)), buf)
+			return (dbimage.File{Path: path, Digest: hash}).Install(filepath.Join(root, blobName(hash)), buf)
 		}
 		if e := add("data.vdb", src); e != nil {
 			return e
@@ -103,7 +105,7 @@ func captureSnapshot(src, root string) (string, error) {
 				continue
 			}
 			m.Files[filepath.Base(t.Path)] = t.Digest
-			if e := t.Install(filepath.Join(root, fmt.Sprintf("%x.blob", t.Digest)), buf); e != nil {
+			if e := t.Install(filepath.Join(root, blobName(t.Digest)), buf); e != nil {
 				return e
 			}
 		}
@@ -215,14 +217,16 @@ func restore(root, id, dst string, private bool) error {
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	buf := make([]byte, 256<<10)
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	buf := block[:]
 	for name, hash := range m.Files {
 		table := name != "data.vdb" && name != "data.vdb.jobs"
 		path := filepath.Join(stage, name)
 		if table {
 			path = filepath.Join(dir, name)
 		}
-		f := dbimage.File{Path: filepath.Join(root, fmt.Sprintf("%x.blob", hash)), Digest: hash}
+		f := dbimage.File{Path: filepath.Join(root, blobName(hash)), Digest: hash}
 		if table && m.Version == 1 && name != "procedures.json" && name != "trigger_functions.json" {
 			err = durable.InstallImage(path, f, buf, durable.Options{Durability: durable.DurabilitySync})
 		} else {

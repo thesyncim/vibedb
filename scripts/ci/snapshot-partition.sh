@@ -70,11 +70,7 @@ third=$(advance "$second")
 wait_for one "$third"
 echo "first worker published $third after second exited"
 if [[ $mode == wal || $mode == columnar ]]; then
-  if [[ $mode == wal ]]; then
-    [[ $third == "$first".* && $second == "$first".* ]]
-  else
-    [[ ${first%%.*} != "${second%%.*}" && ${second%%.*} != "${third%%.*}" ]]
-  fi
+  [[ $third == "$first".* && $second == "$first".* ]]
   docker exec "$network-one" touch /tmp/claim
   docker exec "$network-publisher" touch /tmp/release
   for ((i=0;i<100;i++)); do

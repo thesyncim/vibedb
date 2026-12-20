@@ -12,14 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 )
 
-const snapshotBlock = 64 << 10
-
-var snapshotBuffers = sync.Pool{New: func() any { return new([snapshotBlock]byte) }}
+const snapshotBlock = dbimage.BlockSize
 
 // Handler serves only published repository metadata and immutable objects. It never exposes the
 // supervisor's state, private keys or temporary files via a file server.
@@ -34,6 +31,12 @@ func Handler(root, token string) http.Handler {
 		ext := filepath.Ext(name)
 		if r.Method != "GET" || name != "CURRENT" && ((ext != ".manifest" && ext != ".blob") || !validSnapshotID(strings.TrimSuffix(name, ext))) {
 			http.NotFound(w, r)
+			return
+		}
+		if name == "CURRENT" && r.URL.RawQuery == "bundle=1" {
+			if serveBundle(r.Context(), w, root) != nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		f, err := openSnapshotObject(filepath.Join(root, name))
@@ -61,23 +64,29 @@ func Handler(root, token string) http.Handler {
 }
 
 func openSnapshotObject(path string) (*os.File, error) {
+	f, _, err := openSizedObject(path)
+	return f, err
+}
+
+func openSizedObject(path string) (*os.File, int64, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("invalid snapshot object")
+		return nil, 0, errors.New("invalid snapshot object")
 	}
-	return os.Open(path)
+	f, err := os.Open(path)
+	return f, info.Size(), err
 }
 
 // One ordered stream per changed file. Each frame carries an offset,
 // length and payload. The zero-length trailer gives the new file size.
 func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) error {
-	buf := snapshotBuffers.Get().(*[snapshotBlock]byte)
-	defer snapshotBuffers.Put(buf)
-	prev := snapshotBuffers.Get().(*[snapshotBlock]byte)
-	defer snapshotBuffers.Put(prev)
+	buf := dbimage.BorrowBlock()
+	defer buf.Release()
+	prev := dbimage.BorrowBlock()
+	defer prev.Release()
 	var frame [12]byte
 	for off := uint64(0); ; {
 		if err := ctx.Err(); err != nil {
@@ -212,15 +221,40 @@ func (p snapshotPeer) pull(ctx context.Context, root string) (string, error) {
 	return p.pullFenced(ctx, root, nil)
 }
 func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(string) error) (string, error) {
-	current, err := p.metadata(ctx, "CURRENT", 64)
-	if err != nil {
+	old, err := dbimage.ReadFile(filepath.Join(root, "CURRENT"), 64)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
+	}
+	var current []byte
+	if errors.Is(err, os.ErrNotExist) {
+		stage := filepath.Join(root, ".incoming")
+		if _, e := os.Lstat(stage); errors.Is(e, os.ErrNotExist) {
+			resp, e := p.get(ctx, "CURRENT?bundle=1")
+			if e != nil {
+				return "", e
+			}
+			if resp.Header.Get(bundleHeader) == "1" {
+				defer resp.Body.Close()
+				return receiveBundle(ctx, resp.Body, root, stage, fence)
+			}
+			current, e = io.ReadAll(io.LimitReader(resp.Body, 65))
+			resp.Body.Close()
+			if e != nil {
+				return "", e
+			}
+		}
+	}
+	if current == nil {
+		var e error
+		current, e = p.metadata(ctx, "CURRENT", 64)
+		if e != nil {
+			return "", e
+		}
 	}
 	id := string(current)
 	if !validSnapshotID(id) {
 		return "", errors.New("invalid remote snapshot ID")
 	}
-	old, err := dbimage.ReadFile(filepath.Join(root, "CURRENT"), 64)
 	var base snapshotManifest
 	if err == nil {
 		if !validSnapshotID(string(old)) {
@@ -240,8 +274,6 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 		if e != nil {
 			return "", e
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
 	}
 	data, err := p.metadata(ctx, id+".manifest", 4<<20)
 	if err != nil {
@@ -261,8 +293,8 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 	} else if err != nil {
 		return "", err
 	}
-	buf := snapshotBuffers.Get().(*[snapshotBlock]byte)
-	defer snapshotBuffers.Put(buf)
+	buf := dbimage.BorrowBlock()
+	defer buf.Release()
 	for name, hash := range m.Files {
 		if err = ctx.Err(); err != nil {
 			return "", err
@@ -278,7 +310,7 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 }
 
 func (p snapshotPeer) fetch(ctx context.Context, root, stage string, hash, base [32]byte, buf []byte) error {
-	name := fmt.Sprintf("%x.blob", hash)
+	name := blobName(hash)
 	dst := filepath.Join(root, name)
 	if got, err := dbimage.Digest(dst, buf); err == nil {
 		if got != hash {
@@ -304,7 +336,7 @@ func (p snapshotPeer) fetch(ctx context.Context, root, stage string, hash, base 
 	var f *os.File
 	delta := resp.Header.Get("Vibedb-Delta") == "1"
 	if delta {
-		f, err = dbimage.StageCopy(filepath.Join(root, fmt.Sprintf("%x.blob", base)), path, buf)
+		f, err = dbimage.StageCopy(filepath.Join(root, blobName(base)), path, buf)
 	} else {
 		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	}

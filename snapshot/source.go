@@ -177,7 +177,9 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 		return "", err
 	}
 	m := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
-	buf := make([]byte, snapshotBlock)
+	block := dbimage.BorrowBlock()
+	defer block.Release()
+	buf := block[:]
 	add := func(file string) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -187,7 +189,7 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 			return e
 		}
 		m.Files[filepath.Base(file)] = sum
-		return (dbimage.File{Path: file, Digest: sum}).Install(filepath.Join(root, fmt.Sprintf("%x.blob", sum)), buf)
+		return (dbimage.File{Path: file, Digest: sum}).Install(filepath.Join(root, blobName(sum)), buf)
 	}
 	if err = add(path); err != nil {
 		return "", err
