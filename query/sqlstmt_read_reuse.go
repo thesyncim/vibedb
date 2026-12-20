@@ -88,6 +88,12 @@ func (s *Statement) ResetReadBindingsForReuse() (retainedBytes int64, ok bool) {
 }
 
 func readReuseStatementShape(s *Statement) bool {
+	return reusableShape(s, false)
+}
+
+// The parser represents a mutation filter as SELECT COUNT(*) WHERE ... .
+// It borrows compiler storage only. Ordinary reads must still project paths.
+func reusableShape(s *Statement, mutationFilter bool) bool {
 	if s == nil || s.tree == nil || s.prepareMode || s.nested != nil ||
 		s.correlation != nil || s.c.oneShot || s.parameterTypeHints != nil ||
 		s.preserveDocumentUnknown || s.paramBase != 0 ||
@@ -110,15 +116,21 @@ func readReuseStatementShape(s *Statement) bool {
 		ref.UnresolvedCTE.Kind != sqlast.CTEReferenceNone || ref.Name == "" {
 		return false
 	}
-	if len(tree.Columns) == 0 || len(tree.Columns) > readReuseMaxColumns {
-		return false
-	}
-	for i := range tree.Columns {
-		column := &tree.Columns[i]
-		if column.Agg != sqlast.AggNone || column.Path == nil ||
-			column.Window != nil || column.Scalar != nil ||
-			!readReuseScalarPath(column.Path) {
+	if mutationFilter {
+		if len(tree.Columns) != 1 || tree.Columns[0].Agg != sqlast.AggCount || tree.Columns[0].Path != nil || tree.Columns[0].Scalar != nil || tree.Columns[0].Window != nil {
 			return false
+		}
+	} else {
+		if len(tree.Columns) == 0 || len(tree.Columns) > readReuseMaxColumns {
+			return false
+		}
+		for i := range tree.Columns {
+			column := &tree.Columns[i]
+			if column.Agg != sqlast.AggNone || column.Path == nil ||
+				column.Window != nil || column.Scalar != nil ||
+				!readReuseScalarPath(column.Path) {
+				return false
+			}
 		}
 	}
 	if len(tree.OrderBy) > 1 {
@@ -390,7 +402,11 @@ type ReadScratch struct{ next *Statement }
 // Take consumes s on success. All cursors and borrowed metadata must have
 // been released before calling Take. On failure s remains caller-owned.
 func (r *ReadScratch) Take(s *Statement) bool {
-	if !readReuseStatementShape(s) || s.distinctOn != nil || s.extAgg != nil {
+	return r.take(s, false)
+}
+
+func (r *ReadScratch) take(s *Statement, mutationFilter bool) bool {
+	if r == nil || !reusableShape(s, mutationFilter) || s.distinctOn != nil || s.extAgg != nil {
 		return false
 	}
 	if n, ok := readReuseStatementBytes(s); !ok || n > 64<<10 || cap(s.args) > readReuseMaxParams {
@@ -414,7 +430,13 @@ func (r *ReadScratch) Prepare(src string, tree *sqlast.SelectStmt) (*Statement, 
 	if tree == nil {
 		return nil, fmt.Errorf("query: missing SELECT")
 	}
-	next := r.next
-	r.next = nil
-	return prepareTreeInCorrelationContext(src, tree, 0, nil, 0, nil, nil, unknownOutputPrepareMode{reuse: next})
+	return r.prepare(src, tree, nil)
+}
+
+func (r *ReadScratch) prepare(src string, tree *sqlast.SelectStmt, types []ParameterType) (*Statement, error) {
+	var mode unknownOutputPrepareMode
+	if r != nil {
+		mode.reuse, r.next = r.next, nil
+	}
+	return prepareTreeInContext(src, tree, 0, nil, 0, types, mode)
 }

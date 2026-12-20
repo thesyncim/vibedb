@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -30,7 +31,8 @@ type fkPathScratch struct {
 	ptrs  []vibejson.CompiledPointer
 }
 type fkPlanScratch struct {
-	single [4][]byte
+	snapshots [4]*durable.Snapshot
+	single    [4][]byte
 
 	actions  cascadeActions
 	children []fkMatchedRow
@@ -43,6 +45,65 @@ type fkPlanScratch struct {
 	next     uint8
 	schema   *database
 	wrappers []*table
+}
+
+func newFKMutationPlan(db *database, transaction *tx, seqProvider query.SequenceProvider) *fkMutationPlan {
+	p := fkPlans.Get().(*fkMutationPlan)
+	p.db, p.tx, p.seqProvider = db, transaction, seqProvider
+	return p
+}
+
+// Only autocommit snapshots enter the plan map. A transaction lends
+// its own pinned view and remains responsible for closing it.
+func (p *fkMutationPlan) closeSnapshots() {
+	for _, s := range p.snapshots {
+		if s != nil {
+			_ = s.Close()
+			// A closed snapshot retains scan buffers. Keep the handle only,
+			// so one wide row cannot grow the shared plan pool permanently.
+			*s = durable.Snapshot{}
+		}
+	}
+	clear(p.snapshots)
+}
+
+func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
+	if p.tx != nil {
+		if _, err := p.getTable(name); err != nil {
+			return nil, err
+		}
+		st := p.tx.tables[name]
+		if st == nil || st.truncated {
+			return nil, nil
+		}
+		return st.snapshot, nil
+	}
+	if p.memory != nil {
+		return nil, nil
+	}
+	if s, ok := p.snapshots[name]; ok {
+		return s, nil
+	}
+	t, ok := p.db.tables[name]
+	if !ok || t.collection == nil {
+		p.snapshots[name] = nil
+		return nil, nil
+	}
+	var s *durable.Snapshot
+	if i := len(p.snapshots); i < len(p.scratch.snapshots) {
+		slot := &p.scratch.snapshots[i]
+		if *slot == nil {
+			*slot = new(durable.Snapshot)
+		}
+		s = *slot
+	} else {
+		s = new(durable.Snapshot)
+	}
+	if err := t.collection.SnapshotInto(s); err != nil {
+		return nil, err
+	}
+	p.snapshots[name] = s
+	return s, nil
 }
 
 func (p *fkMutationPlan) initEdits(name string) map[string]*fkPlannedEdit {

@@ -159,7 +159,11 @@ Identical SQL binds fresh arguments. Use `Prepare` if you alternate
 between queries. See [reuse thresholds](go-sql.md#values-and-limits).
 
 For short `INSERT`, `UPDATE` and `DELETE` calls, `Exec` can reuse parser
-and statement storage. An in-memory session can also reuse the last
+and statement storage. Simple `UPDATE` and `DELETE` predicates can reuse
+compiler buffers across different statements. Each new predicate is
+compiled against its own table, column types and arguments.
+
+An in-memory session can also reuse the last
 simple primary-key `UPDATE` or `DELETE` plan in autocommit. The SQL text
 must match and the catalog must be unchanged. The session binds the
 current arguments on every call. In a transaction it prepares the

@@ -158,7 +158,8 @@ type DMLStatement struct {
 	// filter is the SELECT this statement's row selection is, or nil when the
 	// statement needs no predicate evaluation — an INSERT, a DELETE with no
 	// WHERE, or a DDL statement.
-	filter *Statement
+	filter        *Statement
+	filterStorage *ReadScratch
 	// source is the independently compiled SELECT of INSERT ... SELECT. It is
 	// never the RETURNING projection: source reads the statement snapshot and
 	// RETURNING consumes only the admitted write set.
@@ -285,6 +286,7 @@ func PrepareParsedDMLWithParameterTypes(
 type DMLScratch struct {
 	statement DMLStatement
 	layout    InsertFlatLayout
+	filter    ReadScratch
 }
 
 func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameterTypes []ParameterType) (*DMLStatement, error) {
@@ -319,6 +321,9 @@ func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameter
 		layout = &scratch.layout
 	}
 	*d = DMLStatement{text: src, tree: tree, params: tree.Params()}
+	if scratch != nil {
+		d.filterStorage = &scratch.filter
+	}
 	switch tree.Kind {
 	case sqlast.KindInsert:
 		d.kind = DMLInsert
@@ -501,7 +506,7 @@ func (d *DMLStatement) prepareFilter(
 	if tree == nil || all {
 		return nil
 	}
-	filter, err := prepareTreeWithParameterTypes(src, tree, parameterTypes)
+	filter, err := d.filterStorage.prepare(src, tree, parameterTypes)
 	if err != nil {
 		return err
 	}
@@ -1353,7 +1358,9 @@ func (d *DMLStatement) Release() {
 	if d == nil {
 		return
 	}
-	d.filter.Release()
+	if !d.filterStorage.take(d.filter, true) {
+		d.filter.Release()
+	}
 	d.joinFilter.Release()
 	d.source.Release()
 	if d.assignmentExpressions != nil {

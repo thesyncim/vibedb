@@ -879,7 +879,9 @@ func scanColumnarSnapshotDocs(snap *durable.Snapshot, fn func(doc []byte) error)
 	}
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
-	var rowBuf []byte
+	buf := columnarJournalBuffers.Get().(*[512]byte)
+	defer columnarJournalBuffers.Put(buf)
+	rowBuf := buf[:0]
 	return snap.ScanColumnarInto(nil, batch, func(b *columnbatch.Batch) error {
 		for row := 0; row < b.Rows; row++ {
 			rowBuf = appendColumnarBatchRowJSON(rowBuf[:0], b, row)
