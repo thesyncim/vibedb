@@ -90,6 +90,12 @@ Fingerprint: 00000000000000000000000000000000
    give each concurrent caller its own `Exec`. The workspace owns the
    lifetime of reusable result buffers and snapshot references.
 
+For a columnar scan, the [projection binder](../../query/columnar_projection.go)
+maps field names to batch slots. Two expressions reading the same column
+share a slot. With at least 16 fields and 16 references, the binder builds
+a reusable lookup table of integer positions. A 512-column schema uses
+4 KiB for this table. Schemas above 65,535 columns use linear lookup.
+
 ## Access paths
 
 | Path | Work saved | Work that remains |

@@ -157,7 +157,7 @@ func (w *fileColumnarWorker) release() {
 // keeping warm executions at 0 allocs/op.
 type fileColumnarScratch struct {
 	batch       columnbatch.Batch
-	probeCols   []int
+	projectionIndex []projectionSlot
 	projCols    []int
 	valToBatch  []int
 	numToBatch  []int
@@ -188,7 +188,7 @@ func (s *fileColumnarScratch) release() {
 		return
 	}
 	s.batch = columnbatch.Batch{}
-	s.probeCols = nil
+	s.projectionIndex = nil
 	s.projCols = nil
 	s.valToBatch = nil
 	s.numToBatch = nil
@@ -234,9 +234,7 @@ func (s *fileColumnarScratch) ensureWorkers(n int) []fileColumnarWorker {
 
 func (w *fileWorkspace) ensureColumnar() *fileColumnarScratch {
 	if w.columnar == nil {
-		w.columnar = &fileColumnarScratch{
-			probeCols: []int{},
-		}
+		w.columnar = &fileColumnarScratch{}
 	}
 	return w.columnar
 }
@@ -491,59 +489,6 @@ func likePurePrefix(pattern string, insensitive bool) (string, bool) {
 		}
 	}
 	return prefix, true
-}
-
-func indexOfColName(names []string, target string) int {
-	for i, n := range names {
-		if n == target {
-			return i
-		}
-	}
-	return -1
-}
-
-// buildColumnarProjection populates sc.projCols, sc.valToBatch, and sc.numToBatch
-// with zero heap allocations once warmed.
-func (p *plan) buildColumnarProjection(colNames []string, sc *fileColumnarScratch) []int {
-	sc.projCols = sc.projCols[:0]
-	if cap(sc.valToBatch) < len(p.valuePaths) {
-		sc.valToBatch = make([]int, len(p.valuePaths))
-	} else {
-		sc.valToBatch = sc.valToBatch[:len(p.valuePaths)]
-	}
-	if cap(sc.numToBatch) < len(p.numPaths) {
-		sc.numToBatch = make([]int, len(p.numPaths))
-	} else {
-		sc.numToBatch = sc.numToBatch[:len(p.numPaths)]
-	}
-
-	addPhysical := func(physIdx int) int {
-		if physIdx < 0 {
-			return -1
-		}
-		for slot, existing := range sc.projCols {
-			if existing == physIdx {
-				return slot
-			}
-		}
-		slot := len(sc.projCols)
-		sc.projCols = append(sc.projCols, physIdx)
-		return slot
-	}
-
-	for i := range p.valuePaths {
-		phys := indexOfColName(colNames, p.valuePaths[i].name)
-		sc.valToBatch[i] = addPhysical(phys)
-	}
-	for i := range p.numPaths {
-		phys := indexOfColName(colNames, p.numPaths[i].name)
-		sc.numToBatch[i] = addPhysical(phys)
-	}
-	if sc.projCols == nil {
-		// Ensure non-nil empty slice so ScanColumnarInto decodes 0 columns (COUNT(*)).
-		sc.projCols = sc.probeCols[:0]
-	}
-	return sc.projCols
 }
 
 func (p *plan) runFileColumnarFast(
