@@ -266,46 +266,39 @@ type pikeDFSFrame struct {
 
 // pikeScratch holds reusable zero-alloc buffers for PikeVM regex execution.
 type pikeScratch struct {
-	currQ    []uint32
-	nextQ    []uint32
-	currCaps []int
-	nextCaps []int
-	tmpCap   []int
-	startCap []int
-	bestCap  []int
-	visited  []uint32
-	dfs      []pikeDFSFrame
-	gen      uint32
+	// Keep the visited prefix at its high-water length. The two queues
+	// follow it, so switching to a smaller program never writes queue
+	// entries into generation tags needed by a later, larger program.
+	visited []uint32
+	// Capture storage contains best, temporary, initial and two thread
+	// vectors. Only bestCap is visible to the replacement interpreter.
+	caps    []int
+	bestCap []int
+	dfs     []pikeDFSFrame
+	gen     uint32
 }
 
 func (s *pikeScratch) ensure(numInst, numCap int) {
-	if cap(s.currQ) < numInst {
-		s.currQ = make([]uint32, 0, numInst)
-		s.nextQ = make([]uint32, 0, numInst)
-	}
-	capNeed := numInst * numCap
-	if cap(s.currCaps) < capNeed {
-		s.currCaps = make([]int, capNeed)
-		s.nextCaps = make([]int, capNeed)
-	}
-	if cap(s.tmpCap) < numCap {
-		s.tmpCap = make([]int, numCap)
-		s.startCap = make([]int, numCap)
-		s.bestCap = make([]int, numCap)
-	}
 	if len(s.visited) < numInst {
-		s.visited = make([]uint32, numInst)
+		s.visited = make([]uint32, numInst, 3*numInst)
 		s.gen = 0
 	}
-	if cap(s.dfs) < numInst*2 {
-		s.dfs = make([]pikeDFSFrame, 0, numInst*2)
+	need := (3 + 2*numInst) * numCap
+	if len(s.caps) < need {
+		s.caps = make([]int, need)
+	}
+	s.bestCap = s.caps[:numCap:numCap]
+	// Start with one frame. Each unvisited instruction pops one frame
+	// and pushes at most two. Repeats and undo frames only pop.
+	if cap(s.dfs) < numInst+1 {
+		s.dfs = make([]pikeDFSFrame, 0, numInst+1)
 	}
 }
 
-func (s *pikeScratch) nextGen(numInst int) uint32 {
+func (s *pikeScratch) nextGen() uint32 {
 	s.gen++
 	if s.gen == 0 {
-		clear(s.visited[:numInst])
+		clear(s.visited)
 		s.gen = 1
 	}
 	return s.gen
@@ -322,7 +315,7 @@ func (s *pikeScratch) addThread(
 	pos int,
 	emptyCtx syntax.EmptyOp,
 ) []uint32 {
-	tmpCap := s.tmpCap[:numCap]
+	tmpCap := s.caps[numCap : 2*numCap]
 	copy(tmpCap, srcCap[:numCap])
 
 	dfs := s.dfs[:0]
@@ -413,16 +406,18 @@ func (re *compiledRegex) findSubmatch(src []byte, searchStart int, s *pikeScratc
 		}
 	}
 
-	currQ := s.currQ[:0]
-	nextQ := s.nextQ[:0]
-	currCaps := s.currCaps
-	nextCaps := s.nextCaps
-	startCap := s.startCap[:numCap]
-	bestCap := s.bestCap[:numCap]
+	queues := s.visited[len(s.visited):cap(s.visited)]
+	currQ := queues[:0:numInst]
+	nextQ := queues[numInst : numInst : 2*numInst]
+	startCap := s.caps[2*numCap : 3*numCap]
+	threads := s.caps[3*numCap:]
+	n := numInst * numCap
+	currCaps, nextCaps := threads[:n:n], threads[n:2*n:2*n]
+	bestCap := s.bestCap
 	insts := prog.Inst
 	startPC := uint32(prog.Start)
 
-	currGen := s.nextGen(numInst)
+	currGen := s.nextGen()
 	matched := false
 
 	for {
@@ -473,7 +468,7 @@ func (re *compiledRegex) findSubmatch(src []byte, searchStart int, s *pikeScratc
 			}
 			prevRune = r
 			pos += width
-			currGen = s.nextGen(numInst)
+			currGen = s.nextGen()
 			continue
 		}
 
@@ -490,7 +485,7 @@ func (re *compiledRegex) findSubmatch(src []byte, searchStart int, s *pikeScratc
 			}
 			nextEmpty = syntax.EmptyOpContext(r, nextRune)
 		}
-		nextGen := s.nextGen(numInst)
+		nextGen := s.nextGen()
 		nextQ = nextQ[:0]
 
 		for ti, pc := range currQ {
@@ -543,10 +538,6 @@ func (re *compiledRegex) findSubmatch(src []byte, searchStart int, s *pikeScratc
 		pos = nextPos
 	}
 
-	s.currQ = currQ[:0]
-	s.nextQ = nextQ[:0]
-	s.currCaps = currCaps
-	s.nextCaps = nextCaps
 	return matched
 }
 

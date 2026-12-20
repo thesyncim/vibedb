@@ -163,6 +163,11 @@ func compileTriggerVM(body string) (*Trigger, error) {
 func (s *EvalScratch) ReleaseFrame() {
 	clear(s.locals[:cap(s.locals)])
 	clear(s.stack[:cap(s.stack)])
+	// A single wide expression must not pin its full capture matrix
+	// across unrelated calls on the pooled runner.
+	if cap(s.regex.caps) > 8192 {
+		s.regex = pikeScratch{}
+	}
 	if cap(s.arena) > 64<<10 {
 		s.arena = nil
 	}
