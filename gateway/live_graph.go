@@ -119,7 +119,7 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 	indexed := false
 	for i := 0; i < indexes.Len(); i++ {
 		idx, _ := indexes.At(i)
-		if idx.Ready() && idx.Flags&IndexLocal != 0 && idx.PathCount == 1 && idx.Paths[0] == d.Source {
+		if idx.Ready() && idx.Flags&(IndexLocal|IndexTin) == IndexLocal && idx.PathCount == 1 && idx.Paths[0] == d.Source {
 			indexed = true
 			break
 		}

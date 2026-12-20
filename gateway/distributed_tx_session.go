@@ -2099,6 +2099,9 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	var db store.Database
 	primaryTable := ""
 	touchedGroups := make(map[uint64]struct{}, 4)
+	// Ranking depends on the entire transaction-visible corpus, even
+	// when a residual predicate selects a single primary key.
+	fullText := tree != nil && selectUsesFullText(tree)
 	pointLookup := false
 	for i, table := range tables {
 		if i == 0 {
@@ -2106,7 +2109,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		}
 		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		var rows []distributedCandidateRow
-		if len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
+		if !fullText && len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
 			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
 			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
@@ -2132,8 +2135,11 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				}
 			}
 		}
+		col, err := db.CreateTable(table, store.Options{})
+		if err != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, err
+		}
 		if !pointLookup {
-			var err error
 			shards, shardErr := s.tableShards(snap, table)
 			if shardErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
@@ -2141,18 +2147,31 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			for _, sh := range shards {
 				touchedGroups[sh.groupID] = struct{}{}
 			}
-			rows, err = s.scanTable(ctx, snap, table)
+			if fullText {
+				err = s.loadSearchCorpus(ctx, table, shards, col, execOpts)
+			} else {
+				rows, err = s.scanTable(ctx, snap, table)
+			}
 			if err != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, err
 			}
 		}
-		col, err := db.CreateTable(table, store.Options{})
-		if err != nil {
-			return query.Cursor{}, nil, distributedTxQueryStats{}, err
-		}
 		for _, r := range rows {
 			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
+			}
+		}
+		if fullText {
+			// Install definitions only. The snapshot builds postings lazily for paths used by the query.
+			indexes := snap.Indexes(table)
+			for k := 0; k < indexes.Len(); k++ {
+				idx, _ := indexes.At(k)
+				if !idx.Ready() || idx.Flags&IndexTin == 0 {
+					continue
+				}
+				if _, err := col.CreateIndex(store.IndexDefinition{Name: idx.Name, Paths: idx.Paths[:idx.PathCount], Kind: store.IndexTin}); err != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, err
+				}
 			}
 		}
 	}
@@ -2744,4 +2763,68 @@ func (s *DistributedTxSession) emitTriggerInsert(ctx context.Context, snap *Snap
 	_, _, err := s.execTriggeredDML(ctx, snap, stmt, text, args)
 	s.triggerDepth--
 	return err
+}
+
+// loadSearchCorpus copies one MVCC page directly into the query-local table.
+// The scan buffers may be reused immediately after UpdateTables returns.
+// Avoid rebuilding a persistent tree and a chunk for every visible document.
+func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table string, shards []distributedShardTarget, col *store.Table, opts query.ExecOptions) error {
+	prefix := EncodeDistributedTablePrefix(table)
+	var scratch distributedtxn.ScanScratch
+	var cursor distributedtxn.ScanCursor
+	var charged, sourceBytes int64
+	for _, sh := range shards {
+		cursor.Reset()
+		for {
+			keys, done, err := s.txn.ScanPrefixPage(ctx, sh.groupID, prefix, &cursor, store.MaxChunkDocuments, &scratch)
+			if err != nil {
+				return wrapDistributedTxError(err)
+			}
+			if len(keys) > 0 {
+				values, found, err := s.txn.ReadBatchInto(ctx, sh.groupID, keys, &scratch)
+				if err != nil {
+					return wrapDistributedTxError(err)
+				}
+				for i, key := range keys {
+					if found[i] {
+						sourceBytes += int64(len(key) + len(values[i]))
+					}
+				}
+				if err := opts.Memory.RaiseOwned(&charged, sourceBytes); err != nil {
+					return err
+				}
+				err = store.UpdateTables([]*store.Table{col}, func(batch *store.DatabaseBatch) error {
+					w, err := batch.Table(table)
+					if err != nil {
+						return err
+					}
+					for i, key := range keys {
+						if found[i] && len(key) > len(prefix) {
+							if err := w.Put(byteview.String(key[len(prefix):]), values[i]); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				})
+				// A page can exceed the batch byte budget. The rejected
+				// batch is atomic so none of its rows were published.
+				if errors.Is(err, store.ErrBatchTooLarge) {
+					for i, key := range keys {
+						if found[i] && len(key) > len(prefix) {
+							if _, err := col.Put(string(key[len(prefix):]), values[i]); err != nil {
+								return err
+							}
+						}
+					}
+				} else if err != nil {
+					return err
+				}
+			}
+			if done {
+				break
+			}
+		}
+	}
+	return nil
 }

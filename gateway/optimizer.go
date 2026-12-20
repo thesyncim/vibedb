@@ -841,6 +841,9 @@ func populateCoordinatorJoinRelationMetadata(snap *Snapshot, table string, spec 
 			addIndex("primary_key", pkCols, true)
 		}
 		for _, idx := range info.Indexes {
+			if idx.Method == "tin" {
+				continue
+			}
 			cols, allTop := extractTopLevelPaths(idx.Paths)
 			if len(cols) == 0 {
 				continue
@@ -856,7 +859,7 @@ func populateCoordinatorJoinRelationMetadata(snap *Snapshot, table string, spec 
 	indexes := snap.Indexes(table)
 	for ordinal := 0; ordinal < indexes.Len(); ordinal++ {
 		meta, ok := indexes.At(ordinal)
-		if !ok || !meta.Ready() || meta.PathCount == 0 {
+		if !ok || !meta.Ready() || meta.Flags&IndexTin != 0 || meta.PathCount == 0 {
 			continue
 		}
 		cols, allTop := extractTopLevelPaths(meta.Paths[:meta.PathCount])

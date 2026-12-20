@@ -24,9 +24,10 @@ const (
 	IndexUnique
 	IndexCovering
 	IndexOrdered
+	IndexTin
 )
 
-const allIndexFlags = IndexLocal | IndexGlobal | IndexUnique | IndexCovering | IndexOrdered
+const allIndexFlags = IndexLocal | IndexGlobal | IndexUnique | IndexCovering | IndexOrdered | IndexTin
 
 // IndexLifecycle is the catalog-controlled publication state of an index
 // incarnation. Only Ready is eligible for ordinary planning; the other states
@@ -124,12 +125,12 @@ type plannerIndex struct {
 }
 
 const (
-	plannerIndexFlagsMask         = uint16((1 << 5) - 1)
-	plannerIndexLifecycleShift    = 5
+	plannerIndexFlagsMask         = uint16((1 << 6) - 1)
+	plannerIndexLifecycleShift    = 6
 	plannerIndexLifecycleMask     = uint16((1<<3)-1) << plannerIndexLifecycleShift
-	plannerIndexPathCountShift    = 8
+	plannerIndexPathCountShift    = 9
 	plannerIndexPathCountMask     = uint16((1<<3)-1) << plannerIndexPathCountShift
-	plannerIndexLocatorCountShift = 11
+	plannerIndexLocatorCountShift = 12
 	plannerIndexLocatorCountMask  = uint16((1<<4)-1) << plannerIndexLocatorCountShift
 )
 
@@ -473,6 +474,9 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		if locality != IndexLocal && locality != IndexGlobal {
 			return plannerIndexBuild{}, indexCatalogError(d,
 				"exactly one of local or global must be set")
+		}
+		if d.Flags&IndexTin != 0 && (d.Flags != IndexLocal|IndexTin || len(d.Paths) != 1) {
+			return plannerIndexBuild{}, indexCatalogError(d, "tin requires a single local path")
 		}
 		if !d.Lifecycle.valid() {
 			return plannerIndexBuild{}, indexCatalogError(d, fmt.Sprintf("invalid lifecycle %d", d.Lifecycle))

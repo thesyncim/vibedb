@@ -2033,8 +2033,12 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 		if !ok {
 			return nil, false, ErrSchemaRollout
 		}
+		flags := IndexLocal
+		if tree.CreateIndex.Method == "tin" {
+			flags |= IndexTin
+		}
 		indexes = append(indexes, IndexDescriptor{IndexID: id, Incarnation: 1, Table: table, Name: index.Definition.Name,
-			Paths: slices.Clone(index.Definition.Paths), Flags: IndexLocal, Lifecycle: IndexReady})
+			Paths: slices.Clone(index.Definition.Paths), Flags: flags, Lifecycle: IndexReady})
 	case sqlast.KindDropIndex:
 		if tree.DropIndex.HasTable && tree.DropIndex.Table != table {
 			return nil, false, ErrSchemaRollout
@@ -2063,7 +2067,7 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 				}
 				hasOther := false
 				for _, idx := range indexes {
-					if idx.Table == table && idx.Flags&IndexLocal != 0 && idx.Lifecycle == IndexReady && len(idx.Paths) == 1 && idx.Paths[0] == g.Source {
+					if idx.Table == table && idx.Flags&(IndexLocal|IndexTin) == IndexLocal && idx.Lifecycle == IndexReady && len(idx.Paths) == 1 && idx.Paths[0] == g.Source {
 						hasOther = true
 						break
 					}

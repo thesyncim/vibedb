@@ -161,9 +161,9 @@ type PostgreSQLBackend struct {
 	// then replicated catalog state rather than this process's Manager.
 	extensionCatalog     *ReplicatedCatalogAuthority
 	propertyGraphCatalog *ReplicatedCatalogAuthority
-	statsOnce        sync.Once
-	rbacOnce         sync.Once
-	rbac             *clusterRBACManager
+	statsOnce            sync.Once
+	rbacOnce             sync.Once
+	rbac                 *clusterRBACManager
 }
 
 // NotificationBroker implements pgwire.BackendNotificationBroker so
@@ -1086,7 +1086,11 @@ func replicatedTableInfos(snapshot *Snapshot, profiles []ReplicatedTableProfile)
 			}
 			paths := make([]string, int(index.PathCount))
 			copy(paths, index.Paths[:index.PathCount])
-			tables[i].Indexes = append(tables[i].Indexes, driver.IndexInfo{
+			method := ""
+			if index.Flags&IndexTin != 0 {
+				method = "tin"
+			}
+			tables[i].Indexes = append(tables[i].Indexes, driver.IndexInfo{Method: method,
 				Name: index.Name, Unique: index.Flags&IndexUnique != 0, Paths: paths,
 			})
 		}

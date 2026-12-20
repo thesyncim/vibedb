@@ -673,6 +673,9 @@ func (s *postgresSession) recreateMatViewIndexes(
 			b.WriteString(colPath)
 		}
 		b.WriteByte(')')
+		if idx.Flags&IndexTin != 0 {
+			b.WriteString(" USING tin")
+		}
 		if err := s.backend.DDL(ctx, s.authority, b.String()); err != nil {
 			return err
 		}

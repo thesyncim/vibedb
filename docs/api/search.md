@@ -28,6 +28,19 @@ The last line shows two things. The index followed the `UPDATE` with
 nothing to refresh. And the scores for Airport and Central dropped,
 because a word that more documents contain counts for less.
 
+## Search inside a cluster transaction
+
+A search inside `BEGIN` sees your staged writes. The gateway reads the
+transaction's visible rows from every participating shard and builds
+temporary postings for the searched column. Even a primary-key filter
+needs the full corpus to compute `SCORE()`. Memory use grows with the
+rows and postings, and `LIMIT` only bounds the output. Use autocommit
+for large corpora so shards can use their persistent indexes.
+
+Create the index with a gateway that records its `tin` method. Older
+catalog entries with no method are ambiguous. Recreate those indexes
+before using transactional search.
+
 ## Search from SQL
 
 Run each statement separately. The index covers the `body` column.
@@ -90,7 +103,6 @@ to remove this index after the examples.
 | `sql: ... SCORE() requires a ==> full-text predicate in the statement` | `SCORE()` appears without a search. |
 | `sql: ... SCORE() needs exactly one ==> predicate in the statement` | A ranked query has two searches. Put both conditions in one expression. |
 | `sql: ... USING tin indexes one text path; compound full-text indexes are not supported` | The index names two columns. |
-| `query: ==> full-text match is not supported over a bare segment; query an in-memory table snapshot` (`XX000`) | **Known defect:** on the [development cluster](../operations/local-cluster.md), the search runs inside `BEGIN`. The same search in autocommit works, with or without a primary-key condition. |
 
 An empty expression matches nothing and returns no error.
 

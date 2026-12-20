@@ -41,7 +41,7 @@ func (r *wirePointRows) release() error {
 func (s *DistributedTxSession) tryPointRows(ctx context.Context, compiled *query.Statement, tree *sqlast.SelectStmt, args []any, opts query.ExecOptions, rows *pgwire.BackendRows) (bool, error) {
 	if s == nil || s.txn == nil || tree == nil || tree.LockMode != sqlast.RowLockNone || tree.Where == nil ||
 		tree.With != nil || tree.Set != nil || len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable || tree.From[0].On != nil ||
-		compiled.RequiresCatalog() || compiled.NumJoins() != 0 || dmlExprHasSubquery(tree.Where) {
+		compiled.RequiresCatalog() || compiled.NumJoins() != 0 || dmlExprHasSubquery(tree.Where) || selectUsesFullText(tree) {
 		return false, nil
 	}
 	snap := s.executor.catalog.Current()
