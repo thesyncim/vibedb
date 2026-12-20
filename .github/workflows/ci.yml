@@ -8,9 +8,8 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  # Intermediate main commits already replace one another in the pending
-  # slot. Prioritize the newest revision instead of waiting on stale work.
-  cancel-in-progress: true
+  # Let the active main run finish. New pushes replace the pending run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   GOEXPERIMENT: simd
 
