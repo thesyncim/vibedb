@@ -466,6 +466,17 @@ vote with no staged pages. The archive exporter also checks the final
 operation and verifies that no mutation or intent bytes remain. It emits
 one receipt per target regardless of page count.
 
+If a durable abort leaves pages on the original writable route, the
+gateway checks the transaction, coordinator allocation and page-chain
+root. It resumes at the first unreleased page and removes one page per
+proposal. After the last page it reads the target again to confirm the
+terminal revision and counts. A lost reply leaves the request open for
+the next pass. A changed route can supply evidence only.
+
+An interactive gateway reconnecting after a decision checks the recorded
+outcome in both directions. A committed target cannot satisfy an abort
+retry, even if the commit changed zero rows.
+
 The gateway keeps the request open if it cannot establish a required
 release. Examples include missing or torn archives, receipts omitted by
 older exporters and records reclaimed before the split. The expected

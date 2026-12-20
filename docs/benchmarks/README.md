@@ -922,3 +922,12 @@ The first benchmark verifies a synthetic summary with one million
 released pages. The second uses a test catalog and a simulated archive
 lookup. The third checks a receipt in memory. None measures staging,
 network round trips, Raft consensus or disk access.
+
+`BenchmarkResumePagedAbortRelease` starts with 32 of 64 pages already
+released. It times the gateway loop with a simulated participant that
+updates the counters on each proposal. The median of three runs of
+100,000 recoveries on the same machine was 746.5 ns per recovery at
+0 B/op and 0 allocations/op. This excludes command encoding, network
+traffic and durable apply. The live RF3 test exercises an interrupted
+700-row abort and checks that a fresh gateway rejects the opposite
+decision after either commit or abort.

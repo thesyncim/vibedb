@@ -786,3 +786,93 @@ func BenchmarkPagedAbortReleaseWitness(b *testing.B) {
 		}
 	}
 }
+
+func TestResumePagedAbortRelease(t *testing.T) {
+	reader, work, _, _ := abortWitnessFixture(t)
+	r := &reader.result.Records[0]
+	r.Paged = true
+	r.PayloadKind = distributedtxn.ReplicatedPayloadTargetStage
+	r.PayloadCount = 6
+	r.CancellationWitness = false
+	r.TargetOrdinal = 0
+	r.State = uint8(distributedtxn.TargetStaged)
+	r.PagesStaged, r.Revision = 3, 3
+	calls := 0
+	lost := true
+	propose := func(route ReplicatedRoute, control distributedtxn.ReplicatedCommand) error {
+		calls++
+		if !control.Page.Paged || control.ID != r.ID || control.ExpectedRevision != r.Revision || control.Page.Index != r.PagesReleased || route.Group != work.route.Group {
+			t.Fatalf("bad proposal %+v", control)
+		}
+		r.PagesReleased++
+		r.Revision++
+		r.State = uint8(distributedtxn.TargetReleasing)
+		if r.PagesReleased == r.PagesStaged {
+			if control.Operation != distributedtxn.ReplicatedAbortReleaseTarget {
+				t.Fatal(control.Operation)
+			}
+			r.Revision++
+			r.State = uint8(distributedtxn.TargetReleased)
+		} else if control.Operation != distributedtxn.ReplicatedAbortReleaseTargetPage {
+			t.Fatal(control.Operation)
+		}
+		if lost {
+			lost = false
+			return ErrDurableRequestUnavailable
+		}
+		return nil
+	}
+	check := func(want error) {
+		t.Helper()
+		if err := resolveAbortRelease(t.Context(), reader, r.ID, work.route, work, propose); !errors.Is(err, want) {
+			t.Fatalf("got %v want %v", err, want)
+		}
+	}
+	check(ErrDurableRequestConflict)
+	work.readOnly = false
+	r.MutationDigest[0]++
+	check(ErrDurableRequestConflict)
+	r.MutationDigest = work.digest
+	if calls != 0 {
+		t.Fatal("proposal without authority")
+	}
+	check(ErrDurableRequestUnavailable)
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+	check(nil)
+	check(nil)
+	if calls != 3 || r.Revision != 7 {
+		t.Fatal(calls, r.Revision)
+	}
+}
+
+func BenchmarkResumePagedAbortRelease(b *testing.B) {
+	reader, work, _, _ := abortWitnessFixture(b)
+	work.readOnly = false
+	r := &reader.result.Records[0]
+	r.Paged = true
+	r.PayloadKind = distributedtxn.ReplicatedPayloadTargetStage
+	r.PayloadCount = 1000
+	r.CancellationWitness = false
+	r.TargetOrdinal = 0
+	r.PagesStaged = 64
+	ctx := b.Context()
+	propose := func(_ ReplicatedRoute, control distributedtxn.ReplicatedCommand) error {
+		r.PagesReleased++
+		r.Revision++
+		if control.Operation == distributedtxn.ReplicatedAbortReleaseTarget {
+			r.State = uint8(distributedtxn.TargetReleased)
+			r.Revision++
+		}
+		return nil
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		r.State = uint8(distributedtxn.TargetReleasing)
+		r.PagesReleased, r.Revision = 32, 96
+		if err := resolveAbortRelease(ctx, reader, r.ID, work.route, work, propose); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

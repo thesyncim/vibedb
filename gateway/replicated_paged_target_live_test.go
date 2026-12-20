@@ -309,6 +309,9 @@ func TestLiveRF3PagedTargetColdResolveAndNoVote(t *testing.T) {
 	if err := cold.ResolveIntent(ctx, h.leftGroup, 1, commitTS, true); err != nil {
 		t.Fatalf("cold commit: %v", err)
 	}
+	if err := newStore().ResolveIntent(ctx, h.leftGroup, 1, commitTS, false); err == nil {
+		t.Fatal("cold abort accepted a committed target")
+	}
 	if got := visible(first); got != rows {
 		t.Fatalf("cold commit published %d rows, want %d", got, rows)
 	}
@@ -332,6 +335,9 @@ func TestLiveRF3PagedTargetColdResolveAndNoVote(t *testing.T) {
 	stager.setBeforeProposeHook(nil)
 	if err := cold.ResolveIntent(ctx, h.leftGroup, 2, commitTS, false); err != nil {
 		t.Fatalf("cold abort resume: %v", err)
+	}
+	if err := newStore().ResolveIntent(ctx, h.leftGroup, 2, commitTS, true); err == nil {
+		t.Fatal("cold commit accepted an aborted target")
 	}
 	if got := visible(second); got != 0 {
 		t.Fatalf("resumed abort left %d rows", got)

@@ -146,3 +146,21 @@ func TestSplitTargetPagesMillionRows(t *testing.T) {
 	}
 	checkTargetPages(t, batches, pages)
 }
+
+func TestPagedDecisionRequiresMatchingRelease(t *testing.T) {
+	r := replicatedstate.TransactionRecoveryRecord{Paged: true, PagesStaged: 2, PagesReleased: 2, State: uint8(distributedtxn.TargetReleased)}
+	for _, commit := range []bool{false, true} {
+		r.AffectedRowsValid = commit
+		if err := checkPagedDecision(r, commit); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkPagedDecision(r, !commit); !errors.Is(err, ErrReplicatedTransaction) {
+			t.Fatal(err)
+		}
+		r.PagesReleased--
+		if err := checkPagedDecision(r, commit); !errors.Is(err, ErrReplicatedTransaction) {
+			t.Fatal(err)
+		}
+		r.PagesReleased++
+	}
+}

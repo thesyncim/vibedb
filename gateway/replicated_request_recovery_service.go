@@ -449,8 +449,9 @@ func (service *DurableRequestService) abortStuckParticipants(
 		}); e != errAbortTargetConflict {
 			return e
 		}
-		// A conflict can mean replay, but also a mismatched transaction.
-		return verifyAbortRelease(ctx, runner.recovery, id, coordRoute, work)
+		// A page may already be durable. Only the exact original
+		// route can advance a matching target after the abort decision.
+		return resolveAbortRelease(ctx, runner.recovery, id, coordRoute, work, proposeControl)
 	}
 	// Prevent concurrent proposals from sharing a single statement scratch.
 	defer enterSharedContext(ctx)()
@@ -700,22 +701,88 @@ func abortRecoveryRoute(ctx context.Context, resolver DurableRequestRouteResolve
 // Only a matching cancellation fence, refused prepare or completed abort
 // proves the participant holds no intents. Absence after a move proves nothing.
 func verifyAbortRelease(ctx context.Context, reader durableDistributedRecoveryReader, id distributedtxn.ID, coord ReplicatedRoute, work abortWork) error {
-	read, err := reader.ReadTransactionRecovery(ctx, work.route, replicatedstate.TransactionRecoveryReadRequest{
-		Kind: replicatedstate.TransactionRecoveryLookupTarget, ID: id,
-		MinimumApplied: 1, MaxRows: 1, MaxBytes: replicatedstate.TransactionRecoverySummaryBytes,
-	})
-	if err != nil {
-		return err
-	}
-	if !read.Complete || read.Applied == 0 || len(read.Records) != 1 {
-		return ErrDurableRequestUnresolved
-	}
-	r := read.Records[0]
-	if r.ID != id || r.Role != distributedtxn.ReplicatedRoleTarget ||
-		r.State != uint8(distributedtxn.TargetReleased) || r.AffectedRowsValid || r.AffectedRows != 0 || !r.CommitTimestamp.IsEmpty() ||
-		r.CoordinatorGroup != coord.Group.GroupID || r.CoordinatorShardIncarnation != coord.Group.ShardIncarnation ||
-		r.CoordinatorAllocation != coord.AllocationGeneration || r.MutationDigest != work.digest {
-		return ErrDurableRequestConflict
+	return resolveAbortRelease(ctx, reader, id, coord, work, nil)
+}
+
+func resolveAbortRelease(ctx context.Context, reader durableDistributedRecoveryReader, id distributedtxn.ID, coord ReplicatedRoute, work abortWork, propose func(ReplicatedRoute, distributedtxn.ReplicatedCommand) error) error {
+	var r replicatedstate.TransactionRecoveryRecord
+	minimum := uint64(1)
+	var finalPages, finalRevision uint64
+	for {
+		read, err := reader.ReadTransactionRecovery(ctx, work.route, replicatedstate.TransactionRecoveryReadRequest{
+			Kind: replicatedstate.TransactionRecoveryLookupTarget, ID: id,
+			MinimumApplied: minimum, MaxRows: 1, MaxBytes: replicatedstate.TransactionRecoverySummaryBytes,
+		})
+		if err != nil {
+			return err
+		}
+		if !read.Complete || read.Applied < minimum || len(read.Records) != 1 {
+			return ErrDurableRequestUnresolved
+		}
+		r = read.Records[0]
+		if r.ID != id || r.Role != distributedtxn.ReplicatedRoleTarget ||
+			r.AffectedRowsValid || r.AffectedRows != 0 || !r.CommitTimestamp.IsEmpty() ||
+			r.CoordinatorGroup != coord.Group.GroupID || r.CoordinatorShardIncarnation != coord.Group.ShardIncarnation ||
+			r.CoordinatorAllocation != coord.AllocationGeneration || r.MutationDigest != work.digest {
+			return ErrDurableRequestConflict
+		}
+		if finalPages != 0 && (!r.Paged || r.PagesStaged != finalPages || r.Revision != finalRevision) {
+			return ErrDurableRequestConflict
+		}
+		if r.State == uint8(distributedtxn.TargetReleased) {
+			break
+		}
+		if finalPages != 0 {
+			return ErrDurableRequestUnresolved
+		}
+		if work.readOnly || propose == nil || !r.Paged || r.PayloadCount == 0 || r.CancellationWitness || r.TargetOrdinal != 0 ||
+			r.PayloadKind != distributedtxn.ReplicatedPayloadTargetStage || r.PagesReleased >= r.PagesStaged ||
+			r.Revision < r.PagesStaged || r.Revision-r.PagesStaged < r.PagesReleased {
+			return ErrDurableRequestConflict
+		}
+		// One revision per staged or released page, plus one for a vote.
+		vote := r.Revision - r.PagesStaged - r.PagesReleased
+		if vote > 1 || !r.PrepareTimestamp.IsEmpty() && (vote != 1 || r.PagesStaged < 2) ||
+			^uint64(0)-r.Revision <= r.PagesStaged-r.PagesReleased {
+			return ErrDurableRequestConflict
+		}
+		switch distributedtxn.TargetState(r.State) {
+		case distributedtxn.TargetStaged:
+			if r.PagesReleased != 0 || !r.PrepareTimestamp.IsEmpty() {
+				return ErrDurableRequestConflict
+			}
+		case distributedtxn.TargetPrepared:
+			if r.PagesReleased != 0 || r.PrepareTimestamp.IsEmpty() {
+				return ErrDurableRequestConflict
+			}
+		case distributedtxn.TargetReleasing:
+			if r.PagesReleased == 0 {
+				return ErrDurableRequestConflict
+			}
+		default:
+			return ErrDurableRequestConflict
+		}
+		for page := r.PagesReleased; page < r.PagesStaged; page++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			op := distributedtxn.ReplicatedAbortReleaseTargetPage
+			if page+1 == r.PagesStaged {
+				op = distributedtxn.ReplicatedAbortReleaseTarget
+			}
+			err := propose(work.route, distributedtxn.ReplicatedCommand{
+				Role: distributedtxn.ReplicatedRoleTarget, ID: id, Operation: op, ExpectedRevision: r.Revision,
+				PayloadKind: distributedtxn.ReplicatedPayloadNone, Page: distributedtxn.TargetPage{Paged: true, Index: page},
+			})
+			if err != nil {
+				return err
+			}
+			r.Revision++
+		}
+		// A fresh terminal read must confirm this exact page count and
+		// revision before the coordinator may retire.
+		finalPages, finalRevision = r.PagesStaged, r.Revision+1
+		minimum = read.Applied
 	}
 	if r.Paged {
 		if !r.PagedAbortReleased() {

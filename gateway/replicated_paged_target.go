@@ -212,6 +212,16 @@ type pagedTargetProgress struct {
 	known    bool
 }
 
+// A committed page sequence has a valid affected-row count even when
+// the count is zero. Never confirm the opposite decision on a cold retry.
+func checkPagedDecision(record replicatedstate.TransactionRecoveryRecord, commit bool) error {
+	if !record.Paged || record.PagesReleased != record.PagesStaged || record.AffectedRowsValid != commit ||
+		commit && record.PagesStaged < 2 || !commit && (record.AffectedRows != 0 || !record.CommitTimestamp.IsEmpty()) {
+		return fmt.Errorf("%w: paged target release disagrees with decision", ErrReplicatedTransaction)
+	}
+	return nil
+}
+
 // resolvePagedTarget releases (commit) or aborts every remaining page of a
 // paged target, resuming from the durable counters. It reads the target's
 // recovery record once, then follows each completion's revision. A
@@ -248,7 +258,10 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 	var record replicatedstate.TransactionRecoveryRecord
 	if progress.known {
 		if progress.staged == 0 {
-			// Nothing was staged, or page 0 voted no: nothing to remove.
+			// Nothing was staged, or page 0 voted no. Only abort is safe.
+			if commit {
+				return true, ErrReplicatedTransaction
+			}
 			return true, nil
 		}
 		record = replicatedstate.TransactionRecoveryRecord{
@@ -289,10 +302,7 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 	}
 	for rereads := 0; ; {
 		if record.State == uint8(distributedtxn.TargetReleased) {
-			if commit && !record.AffectedRowsValid {
-				return true, fmt.Errorf("%w: paged target aborted before commit", ErrReplicatedTransaction)
-			}
-			return true, nil
+			return true, checkPagedDecision(record, commit)
 		}
 		index, pages := record.PagesReleased, record.PagesStaged
 		if pages == 0 || index >= pages {
