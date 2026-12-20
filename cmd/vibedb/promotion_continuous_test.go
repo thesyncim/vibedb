@@ -20,10 +20,14 @@ import (
 )
 
 type promotionWorkload struct {
-	multi, atomic, restart, procedure, columnar bool
+	multi, atomic, restart, procedure, columnar, emptyColumnar bool
 }
 
 func TestPromotionContinuous(t *testing.T) { testPromotionContinuous(t, promotionWorkload{}) }
+func TestPromotionContinuousColumnarFirstInsert(t *testing.T) {
+	testPromotionContinuous(t, promotionWorkload{emptyColumnar: true})
+}
+
 func TestPromotionContinuousColumnar(t *testing.T) {
 	testPromotionContinuous(t, promotionWorkload{columnar: true})
 }
@@ -85,6 +89,8 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 	fixture := promotionFixture
 	if work.columnar {
 		fixture = columnarSource
+	} else if work.emptyColumnar {
+		fixture = emptyColumnarSource
 	}
 	path, schema := fixture(t, dir)
 	schemas := []string{schema}
@@ -215,6 +221,11 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		case "seed":
 			seeds++
 			if seeds == 1 {
+				if work.emptyColumnar {
+					if _, err := writer.Exec(ctx, "INSERT INTO dev_local (id,kind) VALUES ('a','b')"); err != nil {
+						return err
+					}
+				}
 				close(begin)
 			}
 		case "ready":

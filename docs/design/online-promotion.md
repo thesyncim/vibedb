@@ -25,12 +25,14 @@ reconnect. By default all three voters run on the candidate host. You can
 
 - Include `USING columnar` in each columnar table declaration.
   While a local journal cursor is open, ordinary inserts, updates and
-  deletes on materialized columnar tables use the same durable redo
+  deletes on columnar tables use the same durable redo
   stream as row tables. The replicas keep their columnar layout. The
   final cut includes writes made after the last readiness check.
-- The first insert into an empty table creates its physical storage.
-  For columnar tables, that first insert and batches too large for one
-  journal record can force a fresh image and voter verification.
+- Opening the stream creates storage and a journal for each empty
+  columnar table. These files stay on disk even if you cancel promotion.
+  The first ordinary insert streams from the original seed. A batch too
+  large for one journal record can still force a fresh image and voter
+  verification.
   Schedule bulk imports separately if repeated reseeding would delay
   cutover. Leave disk space for retained snapshot objects.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).

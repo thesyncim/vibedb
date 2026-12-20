@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,6 +43,7 @@ func TestCutoverColumnarRewriteBeforeFence(t *testing.T) {
 	owner := strings.Repeat("a", 64)
 	execSQL(t, writer, "CREATE TABLE items (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
 	pub, mirror, _ := streamPair(t, publisher)
+	prev := pub.Position()
 	execSQL(t, writer, "INSERT INTO items (id,kind) VALUES ('a','initial')")
 	done := make(chan error, 1)
 	go func() { done <- h.Cutover(ctx, pub, time.Millisecond) }()
@@ -57,10 +59,11 @@ func TestCutoverColumnarRewriteBeforeFence(t *testing.T) {
 			}
 		}
 		pos := step(t, mirror)
-		if pos != pub.Position() || i == 0 && pos.End != 0 || i > 0 && (pos.Base != positions[0].Base || pos.End <= positions[i-1].End) {
-			t.Fatal("expected one initial materialization then incremental WAL", pos)
+		if pos != pub.Position() || pos.Base != prev.Base || pos.End <= prev.End {
+			t.Fatal("expected incremental WAL from the empty seed", pos)
 		}
 		positions[i] = pos
+		prev = pos
 		switch i {
 		case 0:
 			execSQL(t, writer, "UPDATE items SET kind = 'changed' WHERE id = 'a'")
@@ -89,7 +92,6 @@ func TestCutoverColumnarRewriteBeforeFence(t *testing.T) {
 func TestColumnarIncrementalMirror(t *testing.T) {
 	db := openSource(t, "local")
 	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
-	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
 	p, m, _ := streamPair(t, db)
 	base := p.Position()
 	extra, e := (Source{DB: db, Name: "extra"}).OpenCursor(t.Context(), t.TempDir())
@@ -101,15 +103,15 @@ func TestColumnarIncrementalMirror(t *testing.T) {
 	}
 	prev := base
 	for i := range 32 {
-		execSQL(t, db, fmt.Sprintf("INSERT INTO items (id,kind) VALUES (%d,'a')", i+2))
+		execSQL(t, db, fmt.Sprintf("INSERT INTO items (id,kind) VALUES (%d,'a')", i+1))
 		pos := step(t, p)
 		if pos.Base != base.Base || pos.End <= prev.End || step(t, m) != pos {
 			t.Fatalf("cut %d lost base %v -> %v", i, prev, pos)
 		}
 		prev = pos
 	}
-	checkRows(t, m.root, base.String(), 1)
-	checkRows(t, m.root, prev.String(), 33)
+	checkRows(t, m.root, base.String(), 0)
+	checkRows(t, m.root, prev.String(), 32)
 }
 
 func BenchmarkColumnarIncrementalMirror(b *testing.B) {
@@ -130,4 +132,68 @@ func BenchmarkColumnarIncrementalMirror(b *testing.B) {
 		i++
 	}
 	b.ReportMetric(float64(p.Position().End)/float64(b.N), "WAL-B/op")
+}
+
+// Release the database, TLS server and temporary directories per iteration.
+type mirrorIteration struct {
+	testing.TB
+	cleanups []func()
+}
+
+func (m *mirrorIteration) Cleanup(f func()) { m.cleanups = append(m.cleanups, f) }
+
+func (m *mirrorIteration) TempDir() string {
+	dir, err := os.MkdirTemp("", "vibedb-mirror-")
+	if err != nil {
+		m.Fatal(err)
+	}
+	m.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			m.Error(err)
+		}
+	})
+	return dir
+}
+
+func (m *mirrorIteration) close() {
+	for i := len(m.cleanups) - 1; i >= 0; i-- {
+		m.cleanups[i]()
+	}
+}
+
+func BenchmarkColumnarFirstInsertMirror(b *testing.B) {
+	b.Run("tail", func(b *testing.B) { benchmarkFirstMirror(b, false) })
+	b.Run("with-seed", func(b *testing.B) { benchmarkFirstMirror(b, true) })
+}
+
+func benchmarkFirstMirror(b *testing.B, includeSeed bool) {
+	b.ReportAllocs()
+	reseeds := 0
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		func() {
+			t := &mirrorIteration{TB: b}
+			defer t.close()
+			db := openSource(t, "local")
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+			if includeSeed {
+				b.StartTimer()
+			}
+			p, m, _ := streamPair(t, db)
+			base := p.Position()
+			if !includeSeed {
+				b.StartTimer()
+			}
+			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
+			pos := step(t, p)
+			if step(t, m) != pos {
+				b.Fatal("mirror behind")
+			}
+			b.StopTimer()
+			if pos.Base != base.Base {
+				reseeds++
+			}
+		}()
+	}
+	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
 }

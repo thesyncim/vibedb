@@ -42,8 +42,9 @@ users, grants and job history.
   before starting promotion and recreate them on the cluster.
 - **Columnar tables.** Include `USING columnar` in the matching
   declaration. During [online promotion](online-promotion.md), ordinary
-  writes to an existing columnar table stream incrementally. First
-  materialization and oversized batches can require a new image.
+  writes stream incrementally from the first insert. Opening the stream
+  creates files for empty columnar tables. Oversized batches can require
+  a new image.
 - **Declarations.** Each `CREATE TABLE` you pass must state exactly the
   rules of the source table. Promotion compares CHECK constraints, foreign
   keys and each column's DEFAULT, generated expression, identity and

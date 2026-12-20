@@ -33,8 +33,7 @@ func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 		m.Columnar == id.Relations[0].Columnar
 }
 
-// Columnar identifies files that need an offline cut because columnar
-// commits can replace the journal base during catch-up.
+// Columnar reports whether the target must preserve columnar storage.
 func (t ImageTable) Columnar() bool { return t.meta.Columnar }
 
 // Triggers returns the frozen bindings for RF3 schema provisioning.

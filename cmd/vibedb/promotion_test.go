@@ -207,9 +207,16 @@ func checkPromotionRead(t *testing.T, root, listen, shard string, checks ...prom
 
 func columnarSource(t testing.TB, dir string) (string, string) {
 	t.Helper()
+	src, schema := emptyColumnarSource(t, dir)
+	localExec(t, src, "INSERT INTO dev_local (id,kind) VALUES ('a','b'), ('x','y')")
+	return src, schema
+}
+
+func emptyColumnarSource(t testing.TB, dir string) (string, string) {
+	t.Helper()
 	src, schema := filepath.Join(dir, "local"), filepath.Join(dir, "schema")
 	const ddl = "CREATE TABLE dev_local (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar"
-	localExec(t, src, ddl, "INSERT INTO dev_local (id,kind) VALUES ('a','b'), ('x','y')")
+	localExec(t, src, ddl)
 	if err := os.WriteFile(schema, []byte(ddl), 0600); err != nil {
 		t.Fatal(err)
 	}

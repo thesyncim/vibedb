@@ -75,3 +75,25 @@ For eight pending commits, five iterations of `BenchmarkJournalCatchUp`
 on an Apple M4 Max took 41.3 ms and 171 allocations per batch using
 `Next`, versus 6.35 ms and 99 allocations using `CatchUp`. These numbers
 cover downloading and syncing the mirror. They exclude Raft apply.
+
+## First insert into an empty columnar table
+
+Run `BenchmarkColumnarFirstInsertMirror` in `./snapshot` with
+`-benchmem -benchtime=3x -count=3 -cpu=2`. Each iteration starts with
+a new local table and a loopback TLS mirror. The tail measurement starts
+after both cursors open. The second measurement includes opening them
+and copying the seed. Both stop when the mirror reaches the publisher's
+position. Neither measures RF3 downtime.
+
+| Median of three runs on Apple M4 Max | Before (04bd8e946) | With empty stores in the seed |
+| --- | ---: | ---: |
+| Insert and mirror | 149.7 ms | 14.0 ms |
+| Allocations for insert and mirror | 2,272 | 171 |
+| Bytes allocated for insert and mirror | 8,203,450 | 118,469 |
+| Including seed | 274.7 ms | 193.9 ms |
+| Allocations including seed | 4,346 | 3,217 |
+| Bytes allocated including seed | 8,568,880 | 8,022,869 |
+
+The old publisher replaced the seed on every first insert. The updated
+publisher kept it in every run. Setup still accounts for most allocations.
+A table that stays empty now costs more at startup.

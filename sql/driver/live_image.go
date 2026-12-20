@@ -69,7 +69,17 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 		}
 	}
 	tables := make([]*durable.Table, 0, len(d.tables))
-	for _, t := range d.tables {
+	for name, t := range d.tables {
+		// Include empty columnar stores in the initial cut. Otherwise the
+		// first insert publishes a new file outside the cursor's journal set.
+		if tail != nil && t.collection == nil && t.isColumnar() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := d.materializeLocked(name, nil); err != nil {
+				return err
+			}
+		}
 		if t.collection != nil {
 			tables = append(tables, t.collection)
 		}

@@ -172,35 +172,7 @@ func (c *JournalCursor) checkLocked() error {
 			n++
 		}
 	}
-	if current := d.layoutEpoch.Load(); current != c.epoch {
-		// The first insert materializes a previously empty columnar table.
-		// There is no journal member for its storage yet. Only accept this
-		// as a reason to take a new image if the original schema survived.
-		if n <= len(c.members) || len(current.tables) != len(c.epoch.tables) {
-			return storeio.ErrJournalGap
-		}
-		added := 0
-		for name, old := range c.epoch.tables {
-			now, ok := current.tables[name]
-			if !ok || now.incarnation != old.incarnation || now.schemaRev != old.schemaRev {
-				return storeio.ErrJournalGap
-			}
-			t := now.incarnation
-			if t.collection != nil && t.isColumnar() {
-				added++
-			}
-		}
-		for i := range c.members {
-			if c.members[i].table.IsColumnar() {
-				added--
-			}
-		}
-		if added == n-len(c.members) {
-			return ErrColumnarImageChanged
-		}
-		return storeio.ErrJournalGap
-	}
-	if n != len(c.members) {
+	if d.layoutEpoch.Load() != c.epoch || n != len(c.members) {
 		return storeio.ErrJournalGap
 	}
 	return nil
