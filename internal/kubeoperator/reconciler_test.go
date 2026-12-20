@@ -1551,8 +1551,9 @@ func TestControllerWatchReconnectBackoffMetricsAndLeaderElection(t *testing.T) {
 
 	// Verify /healthz, /readyz, and /metrics HTTP endpoints.
 	baseURL := "http://" + ctrl.BoundMetricsAddr()
+	probe := http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	for _, ep := range []string{"/healthz", "/readyz"} {
-		resp, err := http.Get(baseURL + ep)
+		resp, err := probe.Get(baseURL + ep)
 		if err != nil {
 			t.Fatalf("GET %s: %v", ep, err)
 		}
@@ -1583,7 +1584,7 @@ func TestControllerWatchReconnectBackoffMetricsAndLeaderElection(t *testing.T) {
 	}, "cluster upgrade reconciled over reconnected watch stream")
 
 	// Scrape /metrics and assert all required metric families.
-	resp, err := http.Get(baseURL + "/metrics")
+	resp, err := probe.Get(baseURL + "/metrics")
 	if err != nil {
 		t.Fatalf("GET /metrics: %v", err)
 	}

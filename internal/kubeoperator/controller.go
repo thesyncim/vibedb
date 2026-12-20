@@ -289,9 +289,17 @@ func (c *Controller) watchLoop(ctx context.Context, initialRV string) {
 
 		// Connected successfully; reset backoff once at least one frame or clean read occurs.
 		receivedAny := false
-		for ev := range events {
-			if ctx.Err() != nil {
+	watch:
+		for {
+			var ev WatchEvent
+			var ok bool
+			select {
+			case <-ctx.Done():
 				return
+			case ev, ok = <-events:
+				if !ok {
+					break watch
+				}
 			}
 			receivedAny = true
 			switch ev.Type {
