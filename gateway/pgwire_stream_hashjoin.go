@@ -108,13 +108,19 @@ type hashJoinPartition struct {
 }
 
 type streamHashJoin struct {
+	// ScanBatch owns a segment mutex. Reset each batch in place and only
+	// replace the per-statement state when returning the join to its pool.
+	batches [2]store.ScanBatch
+	streamHashJoinState
+}
+
+type streamHashJoinState struct {
 	plan        *query.Statement
 	names       [2]query.NamedSnapshot
 	build       hashJoinSide
 	probe       hashJoinSide
 	buildIndex  int // From index of the build side
 	other       distributedRowStream
-	batches     [2]store.ScanBatch // indexed by From
 	arena       []byte
 	offsets     []int
 	arenaBytes  int64
@@ -217,12 +223,12 @@ func (h *streamHashJoin) close() error {
 	}
 	cursor, targets, prefix := h.other.cursor, h.other.targets[:0], h.other.prefix[:0]
 	cursor.Reset()
-	keep := streamHashJoin{
-		batches: h.batches, arena: h.arena[:0], offsets: h.offsets[:0],
+	keep := streamHashJoinState{
+		arena: h.arena[:0], offsets: h.offsets[:0],
 		key: h.key[:0], pending: h.pending[:0],
 	}
 	keep.build.keys, keep.probe.keys = h.build.keys[:0], h.probe.keys[:0]
-	*h = keep
+	h.streamHashJoinState = keep
 	h.other.cursor, h.other.targets, h.other.prefix = cursor, targets, prefix
 	hashJoinPool.Put(h)
 	return err
