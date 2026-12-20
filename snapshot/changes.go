@@ -114,6 +114,14 @@ func updateJournalMarker(marker *storeio.TxnMarkerHeader, b []byte) error {
 type JournalVisitor func(string, []storeio.RecoveryBatchEntry) error
 
 func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisitor) error {
+	return c.VisitCheckpoint(root, from, to, nil, visit)
+}
+
+// VisitCheckpoint accepts a trusted promotion checkpoint previously returned
+// by this reader and persisted with the applied cut. Only publish the new
+// checkpoint after every visitor effect is durable. A missing or stale
+// checkpoint falls back to verifying the entire prefix.
+func (c *JournalChanges) VisitCheckpoint(root string, from, to Position, checkpoint *dbimage.JournalCheckpoint, visit JournalVisitor) error {
 	if from.Base != to.Base || from.End > to.End || from.End == to.End && from != to || visit == nil {
 		return storeio.ErrJournalGap
 	}
@@ -124,8 +132,55 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 		if e := c.open(root, from); e != nil {
 			return e
 		}
+		if checkpoint != nil && from.End > 0 {
+			if err := c.restoreCheckpoint(from, checkpoint); err != nil {
+				return err
+			}
+		}
 	}
-	return c.visit(from, to, visit)
+	if err := c.visit(from, to, visit); err != nil {
+		return err
+	}
+	if checkpoint != nil {
+		*checkpoint = journalCheckpoint(to, c.marker)
+	}
+	return nil
+}
+
+// Conditional rows check marker identity and epoch. Preserve the recycle
+// count too so the normal dual-header selection works on later frames.
+func journalCheckpoint(pos Position, marker storeio.TxnMarkerHeader) (out dbimage.JournalCheckpoint) {
+	out[0] = dbimage.JournalCheckpointVersion
+	copy(out[1:17], marker.MarkerID[:])
+	binary.LittleEndian.PutUint64(out[17:25], marker.Epoch)
+	binary.LittleEndian.PutUint64(out[25:33], marker.RecycleCount)
+	var buf [positionSize + 33]byte
+	copy(buf[:], out[:33])
+	sum := sha256.Sum256(pos.appendTo(buf[:33]))
+	copy(out[33:], sum[:])
+	return out
+}
+
+func (c *JournalChanges) restoreCheckpoint(from Position, checkpoint *dbimage.JournalCheckpoint) error {
+	if checkpoint[0] != dbimage.JournalCheckpointVersion {
+		return nil
+	}
+	marker := storeio.TxnMarkerHeader{MarkerID: [16]byte(checkpoint[1:17]), Epoch: binary.LittleEndian.Uint64(checkpoint[17:25]), RecycleCount: binary.LittleEndian.Uint64(checkpoint[25:33])}
+	if journalCheckpoint(from, marker) != *checkpoint {
+		return nil
+	}
+	if from.End <= walHeader+sha256.Size {
+		return errWAL
+	}
+	var trailer [sha256.Size]byte
+	if _, err := c.log.f.ReadAt(trailer[:], from.End-sha256.Size); err != nil {
+		return err
+	}
+	if trailer != from.Digest {
+		return errWAL
+	}
+	c.marker, c.log.pos = marker, from
+	return nil
 }
 
 func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {

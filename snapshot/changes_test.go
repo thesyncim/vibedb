@@ -2,10 +2,12 @@ package snapshot
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -199,5 +201,75 @@ func TestJournalHistoryVerifiesSkippedBodies(t *testing.T) {
 		return nil
 	}); err != errWAL {
 		t.Fatalf("corrupt historical frame: %v", err)
+	}
+}
+
+func TestJournalCheckpointResume(t *testing.T) {
+	db := twoTableDB(t)
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	advance := func(i int) Position {
+		txPair(t, db, i)
+		step(t, p)
+		return step(t, m)
+	}
+	first := advance(2)
+	last := advance(3)
+	var saved dbimage.JournalCheckpoint
+	count := 0
+	visit := func(_ string, rows []storeio.RecoveryBatchEntry) error { count += len(rows); return nil }
+	var c JournalChanges
+	defer c.Close()
+	if err := c.VisitCheckpoint(m.root, base, first, &saved, visit); err != nil || count != 2 || saved[0] != dbimage.JournalCheckpointVersion {
+		t.Fatal(count, err)
+	}
+	if c.marker.MarkerID == ([16]byte{}) {
+		t.Fatal("missing transaction marker")
+	}
+	stale := saved
+	stale[1] ^= 1
+	for _, ck := range []dbimage.JournalCheckpoint{saved, stale, {}} {
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		count = 0
+		if err := c.VisitCheckpoint(m.root, first, last, &ck, visit); err != nil || count != 2 || ck != journalCheckpoint(last, c.marker) {
+			t.Fatal(count, err)
+		}
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	retry := saved
+	failure := errors.New("visitor failed")
+	if err := c.VisitCheckpoint(m.root, first, last, &retry, func(string, []storeio.RecoveryBatchEntry) error { return failure }); !errors.Is(err, failure) || retry != saved {
+		t.Fatal("advanced failed cut", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A persisted checkpoint never authorizes a different local trailer.
+	if _, err := m.log.f.WriteAt([]byte{first.Digest[31] ^ 1}, first.End-1); err != nil {
+		t.Fatal(err)
+	}
+	count = 0
+	if err := c.VisitCheckpoint(m.root, first, last, &retry, visit); err == nil || count != 0 || retry != saved {
+		t.Fatal("accepted damaged trailer", count, err)
+	}
+}
+
+func BenchmarkJournalCheckpoint(b *testing.B) {
+	for _, size := range []int{1 << 20, 13 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			w, base := historyFixture(b, size)
+			ck := journalCheckpoint(w.pos, storeio.TxnMarkerHeader{})
+			b.ReportAllocs()
+			for b.Loop() {
+				c := JournalChanges{log: walLog{f: w.f, pos: base}}
+				if err := c.restoreCheckpoint(w.pos, &ck); err != nil || c.log.pos != w.pos {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

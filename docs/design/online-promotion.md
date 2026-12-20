@@ -243,6 +243,23 @@ after a Raft acknowledgment but before that next record, the replacement
 replays the pending cut on the private groups. Direct node startup also
 rejects a job with a pending cut.
 
+Both modes save a decoder checkpoint in the same checksummed job record
+as the applied position. A replacement reader checks the local WAL trailer
+against that position and verifies every new frame from there. A missing
+or stale checkpoint triggers a scan from the snapshot base. A missing or
+damaged trailer stops replay. This shortcut covers the change reader only.
+Opening the mirror still verifies the WAL, and restoring a backup still
+checks the entire requested chain.
+
+The private gateway returns the checkpoint after its final Raft flush.
+Its 65-byte acknowledgement contains version 3, the 16-byte transaction
+marker ID, the epoch and recycle count as little-endian uint64 values,
+and a 32-byte SHA-256 digest of those 33 bytes followed by the canonical
+position string. The job stores these bytes as a JSON array. A legacy
+one-byte acknowledgement (2) clears the shortcut. A truncated version 3
+reply leaves the previous durable position intact. Remote voters keep
+their existing position protocol and can fall back to the verified scan.
+
 Without `--serve`, two workers and the supervisor checkpoint the three
 replicas concurrently. They advance the saved position after row counts
 and digests agree and the changed roots verify. Recovery checks the full

@@ -13,13 +13,21 @@ import (
 const Directory = ".promotion"
 const MaxJob = 4 << 20
 
+// JournalCheckpoint travels with CaughtUp in the checksummed promotion
+// record. A zero value means the owner must verify the prefix from the base.
+type JournalCheckpoint [65]byte
+
+// JournalCheckpointVersion also identifies an extended private tail ACK.
+const JournalCheckpointVersion = 3
+
 // Job is held outside both SQL catalogs. The source is intentionally
 // inaccessible after cutover and the target cannot serve until publication.
 type Job struct {
-	RaftTail                        bool   `json:",omitempty"`
-	CaughtUp                        string `json:",omitempty"`
-	Pending                         string `json:",omitempty"`
-	Online                          string `json:",omitempty"`
+	JournalCheckpoint               JournalCheckpoint `json:",omitzero"`
+	RaftTail                        bool              `json:",omitempty"`
+	CaughtUp                        string            `json:",omitempty"`
+	Pending                         string            `json:",omitempty"`
+	Online                          string            `json:",omitempty"`
 	ID, Root, Source, Listen, Phase string
 	Schemas                         []string
 	Completed                       int

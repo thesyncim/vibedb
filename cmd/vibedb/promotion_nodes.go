@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -140,16 +141,24 @@ func (n *promotionNodes) activate() error {
 	}
 	return nil
 }
-func (n *promotionNodes) advance(ctx context.Context) error {
+func (n *promotionNodes) advance(ctx context.Context, checkpoint *dbimage.JournalCheckpoint) error {
 	if _, err := n.gates[0].Write([]byte{2}); err != nil {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { n.ack.Close() })
 	defer stop()
-	var ack [1]byte
-	if _, err := io.ReadFull(n.ack, ack[:]); err != nil || ack[0] != 2 {
+	var ack dbimage.JournalCheckpoint
+	if _, err := io.ReadFull(n.ack, ack[:1]); err != nil || (ack[0] != 2 && ack[0] != dbimage.JournalCheckpointVersion) {
 		return errors.Join(err, ctx.Err(), fmt.Errorf("private raft tail failed: %s", n.children[0].diagnostics.String()))
 	}
+	if ack[0] == dbimage.JournalCheckpointVersion {
+		if _, err := io.ReadFull(n.ack, ack[1:]); err != nil {
+			return errors.Join(err, ctx.Err())
+		}
+	} else {
+		ack = dbimage.JournalCheckpoint{}
+	}
+	*checkpoint = ack
 	return n.check()
 }
 func (n *promotionNodes) close() {

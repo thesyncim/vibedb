@@ -578,7 +578,7 @@ about 13 KiB for this frame. Heap counters exclude file-backed pages.
 
 ### Resuming a change reader
 
-A fresh reader verifies every byte between the base snapshot and the
+Without a matching promotion checkpoint, a fresh reader verifies every byte between the base snapshot and the
 requested cursor. It borrows one 64 KiB block, reads transaction marker
 headers and skips decoding rows that the consumer already applied. It
 publishes the recovered marker and cursor together after verifying the
@@ -599,6 +599,12 @@ The remaining allocation is the fresh reader. Bytes per operation include
 the cost of filling the scratch pools spread over ten iterations. Timings
 varied under concurrent load. The slowest single-pass 2 MiB run took
 16.94 ms per iteration.
+
+With a saved [promotion checkpoint](online-promotion.md#resume-an-interrupted-online-promotion),
+`BenchmarkJournalCheckpoint` verifies the position binding and reads one
+32-byte trailer from an open file. A run of 1,000 iterations took 751 ns per lookup for 2 MiB of history
+and 731 ns for 26 MiB. Both reported 0 B/op and 0 allocations/op. This excludes job decoding, opening the
+mirror, and applying new rows. It measures only the checkpoint lookup.
 
 ### Direct mirror writes
 

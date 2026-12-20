@@ -170,13 +170,13 @@ func (r *Runtime) runPrivateTail() error {
 			if err != nil {
 				return err
 			}
-			if err = changes.Visit(filepath.Join(filepath.Dir(job.Root), "mirror"), from, to, visit); err != nil {
+			if err = changes.VisitCheckpoint(filepath.Join(filepath.Dir(job.Root), "mirror"), from, to, &job.JournalCheckpoint, visit); err != nil {
 				return err
 			}
 			if err = peer.Flush(&window, apply, second); err != nil {
 				return err
 			}
-			if _, err = ack.Write([]byte{2}); err != nil {
+			if _, err = ack.Write(job.JournalCheckpoint[:]); err != nil {
 				return err
 			}
 		}

@@ -271,7 +271,7 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		t.Fatalf("seed calls=%d member updates=%d", seeds, advances)
 	}
 	j, e := dbimage.ReadJob(active)
-	if e != nil || j.Pending != "" || !j.RaftTail || j.CaughtUp != pub.Position().String() {
+	if e != nil || j.Pending != "" || !j.RaftTail || j.CaughtUp != pub.Position().String() || j.JournalCheckpoint[0] != dbimage.JournalCheckpointVersion {
 		t.Fatal(j, e)
 	}
 	if e = nodes.activate(); e != nil {

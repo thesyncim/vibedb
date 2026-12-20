@@ -152,7 +152,8 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		j.CaughtUp, j.Pending = j.Pending, ""
 		return nil
 	}
-	if e := t.changes.Visit(t.mirror, from, to, t.collect); e != nil {
+	checkpoint := j.JournalCheckpoint
+	if e := t.changes.VisitCheckpoint(t.mirror, from, to, &checkpoint, t.collect); e != nil {
 		return e
 	}
 	if e := t.window.Flush(t.apply); e != nil {
@@ -178,6 +179,7 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		entry.dirty = false
 	}
 	t.dirty = t.dirty[:0]
+	j.JournalCheckpoint = checkpoint
 	j.CaughtUp, j.Pending = j.Pending, ""
 	return savePromotion(*j)
 }

@@ -252,7 +252,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 
 			if p.nodes != nil {
 				tail.replicate = func(target snapshot.Position) error {
-					if err := p.nodes.advance(ctx); err != nil {
+					if err := p.nodes.advance(ctx, &job.JournalCheckpoint); err != nil {
 						return err
 					}
 					return p.nodes.checkpoint(target)

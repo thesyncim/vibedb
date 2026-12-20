@@ -60,3 +60,41 @@ func TestPromotionRaftCheckpointReplay(t *testing.T) {
 		t.Fatal(current(), err)
 	}
 }
+
+func TestPromotionCheckpointAck(t *testing.T) {
+	var next dbimage.JournalCheckpoint
+	next[0], next[64] = dbimage.JournalCheckpointVersion, 19
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want dbimage.JournalCheckpoint
+		fail bool
+	}{
+		{"complete", next[:], next, false},
+		{"legacy", []byte{2}, dbimage.JournalCheckpoint{}, false},
+		{"torn", next[:64], dbimage.JournalCheckpoint{1}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			gate, send, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gate.Close()
+			defer send.Close()
+			if _, err = w.Write(tc.wire); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			n := promotionNodes{ack: r, gates: []*os.File{send}}
+			got := dbimage.JournalCheckpoint{1}
+			if err = n.advance(t.Context(), &got); (err != nil) != tc.fail || got != tc.want {
+				t.Fatal(err, got)
+			}
+		})
+	}
+}
