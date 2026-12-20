@@ -113,6 +113,12 @@ func (s *Snapshot) persistedExtensions() []persistedCatalogExtension {
 // withCatalogExtensions returns a shallow copy of s recording set at
 // generation.
 func (s *Snapshot) withCatalogExtensions(set *catalogExtensions, generation uint64) *Snapshot {
+	return s.withCatalogState(set, s.rbac, generation)
+}
+
+// withCatalogState returns a shallow copy of s at generation recording the
+// extension set and role catalog reference.
+func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef, generation uint64) *Snapshot {
 	out := &Snapshot{
 		config:                         s.config,
 		endpoints:                      s.endpoints,
@@ -142,6 +148,7 @@ func (s *Snapshot) withCatalogExtensions(set *catalogExtensions, generation uint
 		liveStatistics:                 s.liveStatistics,
 		liveStatsEpoch:                 s.liveStatsEpoch,
 		extensions:                     set,
+		rbac:                           rbac,
 	}
 	if generation == s.generation {
 		out.planCache.Store(s.planCache.Load())
@@ -155,13 +162,23 @@ func (s *Snapshot) withCatalogExtensions(set *catalogExtensions, generation uint
 	return out
 }
 
-// inheritCatalogExtensions gives next its predecessor's extension set when
-// next was assembled without one.
-func inheritCatalogExtensions(current, next *Snapshot) *Snapshot {
-	if next == nil || next.extensions != nil || current == nil || current.extensions.empty() {
+// inheritCatalogDocuments gives next its predecessor's extension set and
+// role catalog reference when next was assembled without them.
+func inheritCatalogDocuments(current, next *Snapshot) *Snapshot {
+	if next == nil || current == nil {
 		return next
 	}
-	return next.withCatalogExtensions(current.extensions, next.generation)
+	set, rbac := next.extensions, next.rbac
+	if set == nil && !current.extensions.empty() {
+		set = current.extensions
+	}
+	if rbac == nil && !current.rbac.empty() {
+		rbac = current.rbac
+	}
+	if set == next.extensions && rbac == next.rbac {
+		return next
+	}
+	return next.withCatalogState(set, rbac, next.generation)
 }
 
 // ApplyExtensionDDL runs CREATE EXTENSION or DROP EXTENSION as one catalog

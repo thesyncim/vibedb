@@ -67,7 +67,10 @@ type PGEndpointOptions struct {
 	StatsStore                      gateway.DistributedStatisticsStore
 	NotificationBus                 pgwire.NotificationBroker
 	RBACStore                       sqldriver.RBACStore
-	DDLBatch                        func(context.Context, serviceauthz.Authority, uint64, []string) error
+	// RBACPublish publishes role catalog changes through the DDL owner
+	// on a cluster gateway.
+	RBACPublish func(context.Context, serviceauthz.Authority, uint64, []byte) error
+	DDLBatch    func(context.Context, serviceauthz.Authority, uint64, []string) error
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -157,6 +160,7 @@ func preparePGServer(
 		StatsStore:      opts.StatsStore,
 		NotificationBus: opts.NotificationBus,
 		RBACStore:       opts.RBACStore,
+		RBACPublish:     opts.RBACPublish,
 	}
 	backend.UseSchemaJobs(opts.JobAuthority, opts.JobSettle)
 	if len(ddl) == 1 {

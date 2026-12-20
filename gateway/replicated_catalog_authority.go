@@ -721,9 +721,15 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 	return authority.publishCatalogHead(ctx, expectedGeneration, next, nil, nil)
 }
 
+func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Context, expectedGeneration uint64, next, splitBase *Snapshot, split *RequestLedgerSplit) error {
+	return authority.publishCatalogHeadWith(ctx, expectedGeneration, next, splitBase, split)
+}
+
 // splitBase is supplied only by PublishRequestLedgerSplit, which constructs
 // the entire next snapshot from that exact certified predecessor.
-func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Context, expectedGeneration uint64, next, splitBase *Snapshot, split *RequestLedgerSplit) error {
+// publishCatalogHeadWith also applies extra in the same replicated batch as
+// the head, so a document the head references commits with it.
+func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.Context, expectedGeneration uint64, next, splitBase *Snapshot, split *RequestLedgerSplit, extra ...NativeMutation) error {
 	if (splitBase == nil) != (split == nil) {
 		return ErrReplicatedCatalog
 	}
@@ -775,9 +781,10 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Cont
 			return genesisErr
 		}
 	}
-	if next.extensions == nil && currentResult.Found {
+	if (next.extensions == nil || next.rbac == nil) && currentResult.Found {
 		// A snapshot assembled from parts (a table, index, or topology
-		// step) keeps the extension set of the head it replaces.
+		// step) keeps the extension set and role catalog of the head it
+		// replaces.
 		payload, openErr := openTypedControlPlaneDocument(
 			currentResult.Value, replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes,
 		)
@@ -788,7 +795,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Cont
 		if openErr != nil {
 			return openErr
 		}
-		next = inheritCatalogExtensions(head, next)
+		next = inheritCatalogDocuments(head, next)
 	}
 	authority.scratch = authority.scratch[:0]
 	authority.scratch, err = appendReplicatedCatalogDocument(
@@ -801,7 +808,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Cont
 	if err != nil {
 		return err
 	}
-	mutations := make([]NativeMutation, 0, 3)
+	mutations := make([]NativeMutation, 0, 3+len(extra))
 	var native NativeResult
 	if !currentResult.Found {
 		if expectedGeneration != 0 {
@@ -901,6 +908,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Cont
 				ExpectedValueDigest: replication.Digest(witnessDigest)},
 		)
 	}
+	mutations = append(mutations, extra...)
 	native, err = authority.session.MutateBatch(ctx, mutations)
 	if err != nil {
 		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {

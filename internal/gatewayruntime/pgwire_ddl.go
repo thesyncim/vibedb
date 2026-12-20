@@ -29,6 +29,7 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 ) (
 	func(context.Context, serviceauthz.Authority, string) error,
 	func(context.Context, serviceauthz.Authority, uint64, []string) error,
+	func(context.Context, serviceauthz.Authority, uint64, []byte) error,
 ) {
 	var mu sync.Mutex
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -344,7 +345,26 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		return nil
 	}
 
-	return runSingle, runBatch
+	// Roles and grants are catalog state the issuing gateway evaluated
+	// against the authoritative role catalog; the owner sequences the
+	// compare-and-swap and fences the new generation like other DDL.
+	runRBAC := func(ctx context.Context, principal serviceauthz.Authority, expected uint64, payload []byte) error {
+		var err error
+		if ctx, err = serviceauthz.WithAuthority(ctx, principal); err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err = gateway.ApplyRBACCatalogChange(ctx, authority, expected, payload); err != nil {
+			return err
+		}
+		if refreshDirectory == nil {
+			return errGatewayControlDirectory
+		}
+		return refreshDirectory(ctx)
+	}
+
+	return runSingle, runBatch, runRBAC
 }
 
 // openGatewayDDLProvision selects the explicit bundle grammar when the
