@@ -87,7 +87,6 @@ type compactStreamScratch struct {
 	candidates      [8]compactStreamEncoding
 	data            [8][]byte
 	dict            [8][][]byte
-	dictSorted      [][]byte
 	dictRowIDs      []uint32
 	dictOrder       []uint32
 	dictRemap       []uint32
@@ -110,9 +109,8 @@ func (e compactStreamEncoding) encodedBytes() int {
 	return n
 }
 
-// appendBinary appends one self-delimiting stream. Dictionary ends are u32 so
-// arbitrary canonical scalar spellings remain representable; compact codecs
-// are selected only when the complete stream fits the enclosing page.
+// appendBinary appends one self-delimiting stream. Dictionary ends are
+// cumulative uint16 offsets into the spelling bytes.
 func (e compactStreamEncoding) appendBinary(dst []byte) ([]byte, error) {
 	if e.kind >= compactStreamKindLimit || e.count < 0 || len(e.dict) > int(^uint16(0)) {
 		return dst, fmt.Errorf("%w: compact stream encoding", ErrInvalidWrite)
@@ -170,6 +168,14 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	if len(values) == 0 {
 		return compactStreamEncoding{kind: compactStreamDictionary}
 	}
+	// One short spelling needs only a two-byte dictionary end and the
+	// spelling itself. No IDs are stored. FOR needs eight bytes, dates
+	// require 12-byte input, and front, alphabet and delta cost more.
+	// The existing tie rule favors the dictionary.
+	if len(values[0]) <= 6 && constantStream(values) {
+		// The caller emits this encoding before reusing the input.
+		return compactStreamEncoding{kind: compactStreamDictionary, count: len(values), dict: values[:1:1]}
+	}
 	dictionaryBytes := s.measureDictionary(values)
 	frontBytes := measureCompactFront(values)
 	n := 3
@@ -195,7 +201,7 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	)
 	rankNumber := hasPrefix && numeric.kind == compactStreamRankAffine &&
 		numeric.data[0] == 2 && len(numeric.dict[0]) == 0 && len(numeric.dict[1]) == 0
-	allIntegers := !rankNumber
+	allIntegers := !rankNumber && len(values[0]) > 0 && (values[0][0] == '-' || values[0][0] >= '0' && values[0][0] <= '9')
 	if allIntegers {
 		s.integers = slices.Grow(s.integers[:0], len(values))[:len(values)]
 		for i := range values {
@@ -218,7 +224,7 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		s.candidates[n] = s.encodeDeltaPack(n, s.integers)
 		n++
 	}
-	allDates := !rankNumber
+	allDates := !rankNumber && len(values[0]) == 12 && values[0][0] == '"'
 	if allDates {
 		s.dates = slices.Grow(s.dates[:0], len(values))[:len(values)]
 		for i := range values {
@@ -273,8 +279,19 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	return s.candidates[bestSlot]
 }
 
+func constantStream(values [][]byte) bool {
+	for _, v := range values[1:] {
+		if !bytes.Equal(v, values[0]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
-	dictionary := slices.Grow(s.dict[0][:0], len(values))[:0]
+	// Keep the linear census small even for a long, low-cardinality
+	// column. Reserve space for every row only when hashing starts.
+	dictionary := slices.Grow(s.dict[0][:0], min(len(values), compactDictionaryHashThreshold))
 	s.dict[0] = dictionary
 	rowIDs := slices.Grow(s.dictRowIDs[:0], len(values))[:len(values)]
 	s.dictRowIDs = rowIDs
@@ -309,6 +326,8 @@ func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
 		rowIDs[row] = id
 		dictionaryBytes += len(value)
 		if len(dictionary) == compactDictionaryHashThreshold {
+			dictionary = slices.Grow(dictionary, len(values)-len(dictionary))
+			s.dict[0] = dictionary
 			s.resetDictionaryTable(len(values))
 			for existingID, existing := range dictionary {
 				s.dictionaryInsert(existing, uint32(existingID))
@@ -319,6 +338,30 @@ func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
 	width := bits.Len(uint(max(0, len(dictionary)-1)))
 	return compactStreamHeader + 2*len(dictionary) + dictionaryBytes +
 		(len(values)*width+7)/8
+}
+
+// Keep one source row per spelling. Sorting row numbers lets us rebuild
+// the dictionary directly from the input without a second array of pointers.
+func (s *compactStreamScratch) sortDictionary(values [][]byte, rowIDs []uint32) []uint32 {
+	dictionary := s.dict[0]
+	order := slices.Grow(s.dictOrder[:0], len(dictionary))
+	for row, id := range rowIDs {
+		// The census assigns IDs in order of first occurrence.
+		if int(id) == len(order) {
+			order = append(order, uint32(row))
+			if len(order) == len(dictionary) {
+				break
+			}
+		}
+	}
+	slices.SortFunc(order, func(a, b uint32) int { return bytes.Compare(values[a], values[b]) })
+	remap := slices.Grow(s.dictRemap[:0], len(dictionary))[:len(dictionary)]
+	for newID, row := range order {
+		dictionary[newID] = values[row]
+		remap[rowIDs[row]] = uint32(newID)
+	}
+	s.dictOrder, s.dictRemap = order, remap
+	return remap
 }
 
 func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEncoding {
@@ -335,22 +378,8 @@ func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEn
 			data: data, dict: dictionary,
 		}
 	}
-	order := slices.Grow(s.dictOrder[:0], nDict)[:nDict]
-	for i := range order {
-		order[i] = uint32(i)
-	}
-	slices.SortFunc(order, func(a, b uint32) int {
-		return bytes.Compare(dictionary[a], dictionary[b])
-	})
-	sorted := slices.Grow(s.dictSorted[:0], nDict)[:nDict]
-	remap := slices.Grow(s.dictRemap[:0], nDict)[:nDict]
-	for newID, oldID := range order {
-		sorted[newID] = dictionary[oldID]
-		remap[oldID] = uint32(newID)
-	}
-	s.dictOrder, s.dictSorted, s.dictRemap = order, sorted, remap
-	copy(dictionary, sorted)
 	rowIDs := s.dictRowIDs[:len(values)]
+	remap := s.sortDictionary(values, rowIDs)
 	var reservoir uint64
 	bufferedBits, packedAt := 0, 0
 	for _, oldID := range rowIDs {

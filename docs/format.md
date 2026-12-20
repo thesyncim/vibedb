@@ -241,6 +241,12 @@ template, and each variable position has its own stream of values. For
 example, rows that share a shape with two variable fields need two
 streams, regardless of how many rows use that shape.
 
+When every row has the same short value (up to six bytes), the encoder
+writes a one-entry dictionary. It needs no row IDs. For example, 512
+copies of `null` occupy 18 bytes in the stream including the 12-byte
+header and a two-byte dictionary offset. Longer values still compete
+with numeric and other encodings.
+
 | Payload bytes | Field |
 | --- | --- |
 | 0–8 | `VCS1`, u32 row count |
