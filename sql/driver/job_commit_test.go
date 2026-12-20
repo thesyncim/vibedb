@@ -1,10 +1,14 @@
 package driver
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestCatalogJobFrame(t *testing.T) {
@@ -93,5 +97,91 @@ func BenchmarkCatalogJobDDL(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		pair()
+	}
+}
+
+func TestJobSessionAdmission(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		s := pagedProcedureSession(t, disk, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		verify := func(ctx context.Context, want error) {
+			t.Helper()
+			if _, err := s.Jobs(ctx); !errors.Is(err, want) {
+				t.Fatal(err)
+			}
+			if ok, err := s.CancelJob(ctx, 1); ok || !errors.Is(err, want) {
+				t.Fatal(ok, err)
+			}
+			if _, _, err := s.BeginImport(ctx, "cursor_input"); !errors.Is(err, want) {
+				t.Fatal(err)
+			}
+		}
+		before, err := s.Jobs(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify(ctx, context.Canceled)
+		if jobs, err := s.Jobs(t.Context()); err != nil || len(jobs) != len(before) {
+			t.Fatal(jobs, err)
+		}
+		if disk {
+			publisher, err := (&Database{connector: s.conn.owner}).NewSession(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer publisher.Close()
+			var c JournalCursor
+			defer c.Close()
+			if err := c.Stage(t.Context(), publisher, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Fence(t.Context(), publisher, strings.Repeat("a", 64)); err != nil {
+				t.Fatal(err)
+			}
+			verify(t.Context(), ErrDatabaseClosed)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		verify(t.Context(), ErrSessionClosed)
+	}
+}
+
+func TestJobCancellationInvalidatesHandoff(t *testing.T) {
+	ctx := t.Context()
+	s := pagedProcedureSession(t, true, 0)
+	ctl, err := (&Database{connector: s.conn.owner}).NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Close()
+	ctl.BindJobOwner("operator")
+	var c JournalCursor
+	defer c.Close()
+	if err := c.Stage(ctx, s, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = c.Seal(ctx, s, func([]byte) (string, error) {
+		called = true
+		_, h, err := ctl.BeginImport(ctx, "cursor_input")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Job().Complete(ctx, context.Canceled)
+		if _, err := s.conn.db.imageTables("promotion"); err == nil || err.Error() != "unfinished local jobs" {
+			t.Fatal(err)
+		}
+		if ok, err := ctl.CancelJob(ctx, h.Job().ID); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		return strings.Repeat("a", 64), nil
+	})
+	if !called || !errors.Is(err, storeio.ErrJournalGap) {
+		t.Fatal(called, err)
+	}
+	if _, err := ctl.Jobs(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

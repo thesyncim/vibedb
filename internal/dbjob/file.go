@@ -336,6 +336,30 @@ func (f *FileStore) Flush(ctx context.Context) error {
 	return err
 }
 
+// CheckImageIdle checks every owner, including authenticated COPY jobs.
+// The file store validates the directory on restore and on each write.
+func (f *FileStore) CheckImageIdle(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.open(ctx, false); err != nil {
+		return err
+	}
+	return f.checkImageIdleLocked()
+}
+
+func (f *FileStore) checkImageIdleLocked() error {
+	if len(f.current) == 0 {
+		return nil
+	}
+	if len(f.current) < 13 {
+		return ErrJobDirectory
+	}
+	if binary.LittleEndian.Uint16(f.current[9:]) != 0 {
+		return errors.New("unfinished local jobs")
+	}
+	return nil
+}
+
 // StageImage excludes job slot updates while copying the ledger of an
 // already locked catalog. The caller must not re-enter the registry.
 func (f *FileStore) StageImage(stage func(string) error) error {
@@ -347,6 +371,9 @@ func (f *FileStore) StageImage(stage func(string) error) error {
 	if f.fault != nil {
 		return f.fault
 	}
+	if err := f.checkImageIdleLocked(); err != nil {
+		return err
+	}
 	return stage(f.Path)
 }
 
@@ -355,6 +382,24 @@ func (f *FileStore) StageImage(stage func(string) error) error {
 func (f *FileStore) ImageRevision() (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.imageRevisionLocked()
+}
+
+// RetireImage atomically checks the last staged revision and stops job
+// admission and updates. Close still owns descriptor cleanup. Only call
+// at the irreversible handoff boundary, after staging succeeds.
+func (f *FileStore) RetireImage(expected uint64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rev, err := f.imageRevisionLocked()
+	if err != nil || rev != expected {
+		return false, err
+	}
+	f.closed = true
+	return true, nil
+}
+
+func (f *FileStore) imageRevisionLocked() (uint64, error) {
 	if f.closed {
 		return 0, os.ErrClosed
 	}

@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
@@ -167,14 +168,12 @@ func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 	if len(c.Tables) == 0 || len(c.Views)+len(c.Sequences)+len(c.Roles)+len(c.Grants) != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
 		return nil, fmt.Errorf("%s requires a standalone tables-only catalog", op)
 	}
-	jobs, err := d.jobs.Inspect(context.Background(), "")
-	if err != nil {
-		return nil, err
+	jobs, ok := d.jobs.Store.(*dbjob.FileStore)
+	if !ok {
+		return nil, errors.New("expected local job ledger")
 	}
-	for _, j := range jobs {
-		if j.State != "cancelled" && j.State != "succeeded" && j.State != "failed" {
-			return nil, errors.New("unfinished local jobs")
-		}
+	if err := jobs.CheckImageIdle(context.Background()); err != nil {
+		return nil, err
 	}
 	out := make(map[string]ImageTable, len(c.Tables))
 	for name, t := range d.tables {

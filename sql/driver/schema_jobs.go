@@ -16,20 +16,24 @@ func (c *conn) jobRegistry() *dbjob.Registry {
 	return &c.memory.jobs
 }
 
-func (s *Session) Jobs(ctx context.Context) ([]JobInfo, error) {
-	if s == nil || s.conn == nil {
-		return nil, ErrSessionClosed
+// Job control remains available with a cursor or failed transaction, but
+// a retired publisher must never serve or mutate its old job directory.
+func (s *Session) checkJobSession(ctx context.Context) error {
+	if err := s.liveDatabase(); err != nil {
+		return err
 	}
-	if err := ctx.Err(); err != nil {
+	return contextCheckpoint(ctx)
+}
+
+func (s *Session) Jobs(ctx context.Context) ([]JobInfo, error) {
+	if err := s.checkJobSession(ctx); err != nil {
 		return nil, err
 	}
 	return s.conn.jobRegistry().Inspect(ctx, s.conn.jobOwner)
 }
+
 func (s *Session) CancelJob(ctx context.Context, id uint64) (bool, error) {
-	if s == nil || s.conn == nil {
-		return false, ErrSessionClosed
-	}
-	if err := ctx.Err(); err != nil {
+	if err := s.checkJobSession(ctx); err != nil {
 		return false, err
 	}
 	return s.conn.jobRegistry().RequestCancel(ctx, s.conn.jobOwner, id)
@@ -76,7 +80,7 @@ func SchemaJobTarget(s *sqlast.Statement) (string, string) {
 
 // BeginImport tracks a streaming COPY under the authenticated session.
 func (s *Session) BeginImport(ctx context.Context, table string) (context.Context, dbjob.Handle, error) {
-	if err := s.live(); err != nil {
+	if err := s.ready(ctx); err != nil {
 		return ctx, dbjob.Handle{}, err
 	}
 	return s.conn.jobRegistry().BeginDirect(ctx, s.conn.jobOwner, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})

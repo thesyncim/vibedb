@@ -468,3 +468,37 @@ func TestQueuedJobSettlesCleaningPredecessorInline(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFileImageRetirement(t *testing.T) {
+	ctx := t.Context()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f}
+	spec := Spec{Import, "items", "COPY FROM"}
+	j, err := r.BeginDurable(ctx, "operator", spec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.StageImage(func(string) error { t.Fatal("copied active job"); return nil }); err == nil {
+		t.Fatal("active job accepted")
+	}
+	if ok, err := f.RetireImage(0); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := j.Complete(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := f.ImageRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.RetireImage(rev); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if _, err := r.BeginDurable(ctx, "operator", spec, false); !errors.Is(err, os.ErrClosed) {
+		t.Fatal(err)
+	}
+	if ok, err := r.RequestCancel(ctx, "operator", j.ID); ok || !errors.Is(err, os.ErrClosed) {
+		t.Fatal(ok, err)
+	}
+}

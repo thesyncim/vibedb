@@ -58,16 +58,8 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	if !ok {
 		return errors.New("expected local job ledger")
 	}
-	active, err := d.jobs.Inspect(ctx, "")
-	if err != nil {
+	if err := jobs.CheckImageIdle(ctx); err != nil {
 		return err
-	}
-	for _, j := range active {
-		switch j.State {
-		case "succeeded", "failed", "cancelled":
-		default:
-			return errors.New("unfinished local jobs")
-		}
 	}
 	tables := make([]*durable.Table, 0, len(d.tables))
 	for name, t := range d.tables {

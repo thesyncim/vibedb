@@ -318,6 +318,14 @@ func (c *JournalCursor) seal(ctx context.Context, s *Session, ticket string, per
 				}
 			}
 		}
+		// Job admission and cancellation can run outside the catalog lock.
+		// An update during persistence invalidates this ticket. After this
+		// point even an already admitted job must not change the old copy.
+		if ok, err := d.jobs.Store.(*dbjob.FileStore).RetireImage(c.revision); err != nil {
+			return err
+		} else if !ok {
+			return storeio.ErrJournalGap
+		}
 		// Block queued prepared writers under their table locks before the
 		// durable fence. Never release the ledger after an ambiguous error.
 		owner.closed, retire = true, true

@@ -11,6 +11,14 @@ PostgreSQL imports and gateway backups as jobs. The request that started
 the work normally waits for it. You can inspect progress from another
 session with the same identity.
 
+## During local promotion
+
+Finish or cancel active jobs before taking the promotion image. If the
+job directory changes while the final image is being persisted, the
+publisher must retry with a current image. Once the source retires,
+open a session on the destination to inspect or cancel jobs. Sessions
+on the old source can no longer change its job directory.
+
 ## Find the job
 
 This function accepts an embedded, gateway or native remote session.
