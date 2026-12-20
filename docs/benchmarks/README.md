@@ -275,8 +275,16 @@ Times are medians. The three byte counts include first-use setup.
 The remote supervisor uses the second policy. In a continuous single-candidate
 run this leaves the owner position and one current ticket. Cleanup replaces
 a read with a conditional delete. The measured 3.5% overhead excludes network
-and durable write costs. Reconnects and competing candidates can leave stale
-ready rows. See [voter recovery](../design/promotion-voters.md).
+and durable write costs. A late competing candidate can still leave a stale
+ready row. See [voter recovery](../design/promotion-voters.md).
+
+`BenchmarkRestartClaimPoll` closes the poll after each advance while
+keeping the in-memory ledger session open. This isolates rebuilding
+registration state and write plans from dialing and TLS. Across three
+1,000-advance runs on the M4 Max, the median was 61.442 µs, 77,384 B/op
+and 189 allocations/op. Reusing the poll in the same run took 12.529 µs
+with median 0 B/op and 0 allocations/op. Keep a poll for the lifetime
+of a candidate.
 
 `BenchmarkClaimedPosition` measured a median of 7.43 µs, 656 B/op and
 nine allocations in three Linux arm64 Docker runs. This reads the

@@ -82,6 +82,34 @@ func TestPromotionReconnectLedger(t *testing.T) {
 	if err := l.claim(ctx, &poll, &h, pos, owner); err != snapshot.ErrNotReady || calls != 5 {
 		t.Fatalf("different cut: %v calls=%d", err, calls)
 	}
+	// A new RF3 job has a verified ready ticket but no surviving session.
+	// Drop the reply after the old ticket is removed, then again after
+	// the position CAS. The replacement session must reconcile both.
+	candidate := strings.Repeat("d", 64)
+	if _, err := db.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?,?)", "rf3/"+candidate, pos.String()); err != nil {
+		t.Fatal(err)
+	}
+	poll = snapshot.ClaimPoll{RecordPosition: true, RetireReady: true}
+	defer poll.Close()
+	pos.End++
+	if err := l.claim(ctx, &poll, &h, pos, candidate); err != snapshot.ErrNotReady || calls != 7 {
+		t.Fatalf("retire and advance: %v calls=%d", err, calls)
+	}
+	rows, err := db.Query(ctx, "SELECT ticket FROM vibedb_handoffs WHERE holder = 'ready'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Close(); err != nil || n != 1 {
+		t.Fatalf("ready tickets=%d err=%v", n, err)
+	}
+	if err := l.claim(ctx, &poll, &h, pos, candidate); err != snapshot.ErrNotReady || calls != 7 {
+		t.Fatalf("retry: %v calls=%d", err, calls)
+	}
+
 }
 
 func TestVoterActivationPosition(t *testing.T) {

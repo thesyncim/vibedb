@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+const retireReadySQL = "DELETE FROM vibedb_handoffs WHERE ticket = ? AND holder = 'ready'"
 const insertReadySQL = "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'ready')"
 const advancePositionSQL = "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?"
 
@@ -49,12 +50,12 @@ func (poll *ClaimPoll) register(ctx context.Context, h Handoff, owner string, p 
 	}
 	r := poll.registration
 	if r == nil {
-		return h.recordPosition(ctx, owner, p)
+		return h.recordPosition(ctx, owner, p, poll.RetireReady)
 	}
 	// Reuse only the expected value of the next conditional update. Never
 	// cache a ticket's state. An intervening writer must cause a mismatch.
 	if r.owner == owner && r.name == h.Name && r.last.Base == p.Base && r.last.End < p.End {
-		state, err := r.previousState(ctx, poll.RetireReady)
+		state, err := h.previousState(ctx, r, &r.prior, poll.RetireReady)
 		if err != nil {
 			return err
 		}
@@ -72,7 +73,7 @@ func (poll *ClaimPoll) register(ctx context.Context, h Handoff, owner string, p 
 			}
 		}
 	} else {
-		if err := h.recordPosition(ctx, owner, p); err != nil {
+		if err := h.recordPosition(ctx, owner, p, poll.RetireReady); err != nil {
 			return err
 		}
 		r.next, r.key = p.String(), "rf3/"+owner
@@ -110,10 +111,15 @@ func (r *claimRegistration) exec(ctx context.Context, plan **vibedb.Prepared, sq
 // The predicate protects a concurrent release. If nothing was deleted,
 // distinguish a missing ticket (including a lost DELETE reply) from a
 // fence or an existing claim. Never infer ownership from a deletion.
-func (r *claimRegistration) previousState(ctx context.Context, retire bool) (string, error) {
+func (h Handoff) previousState(ctx context.Context, r *claimRegistration, read *handoffRead, retire bool) (string, error) {
 	if retire {
-		const sql = "DELETE FROM vibedb_handoffs WHERE ticket = ? AND holder = 'ready'"
-		result, err := r.exec(ctx, &r.retire, sql, r.prior.args[:])
+		var result vibedb.Result
+		var err error
+		if r == nil {
+			result, err = h.Ledger.Exec(ctx, retireReadySQL, read.args[:]...)
+		} else {
+			result, err = r.exec(ctx, &r.retire, retireReadySQL, read.args[:])
+		}
 		if err != nil {
 			return "", err
 		}
@@ -121,5 +127,5 @@ func (r *claimRegistration) previousState(ctx context.Context, retire bool) (str
 			return "", nil
 		}
 	}
-	return r.prior.read(ctx, r.db)
+	return read.read(ctx, h.Ledger)
 }

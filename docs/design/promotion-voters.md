@@ -129,8 +129,11 @@ Keep the position and final ticket for recovery. During continuous
 catch-up, the remote supervisor retires the preceding ticket only when
 it still says `ready` and the same publisher has supplied a newer verified
 cut. A conditional delete protects any fence, release or winner.
-A reconnect, a new seed or a late competing candidate can leave older
-rows behind. There is no time-based expiry.
+After a reconnect the supervisor reads the durable owner position and
+reconstructs the prior ticket before advancing. If the delete committed
+but its reply was lost, the missing ticket permits a retry. The position
+update still checks the exact old value. A new seed or a late competing
+candidate can leave older rows behind. There is no time-based expiry.
 
 A ticket still marked `ready`, a
 different winner, a missing final position or an unavailable ledger keeps

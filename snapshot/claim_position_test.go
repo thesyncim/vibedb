@@ -26,7 +26,7 @@ func TestClaimedPositionRequiresWinner(t *testing.T) {
 	if _, e := db.Exec(ctx, "UPDATE vibedb_handoffs SET holder = 'released' WHERE holder = 'ready'"); e != nil {
 		t.Fatal(e)
 	}
-	if e := h.recordPosition(ctx, loser, pos); e != nil {
+	if e := h.recordPosition(ctx, loser, pos, false); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := h.ClaimedPosition(ctx, loser); !errors.Is(e, ErrNotReady) {
@@ -41,11 +41,11 @@ func TestClaimedPositionRequiresWinner(t *testing.T) {
 	if _, e := h.ClaimedPosition(ctx, loser); !errors.Is(e, ErrSuperseded) {
 		t.Fatal(e)
 	}
-	if e := h.recordPosition(ctx, owner, pos); e != nil {
+	if e := h.recordPosition(ctx, owner, pos, false); e != nil {
 		t.Fatal(e)
 	}
 	pos.End++
-	if e := h.recordPosition(ctx, owner, pos); e == nil {
+	if e := h.recordPosition(ctx, owner, pos, false); e == nil {
 		t.Fatal("overwrote position")
 	}
 	h.Name = "other"
@@ -108,10 +108,10 @@ func TestResumeClaimBoundToVerifiedCut(t *testing.T) {
 					t.Fatal("claimed without fence", err)
 				}
 			}
-			if err := h.recordPosition(ctx, owner, start); err == nil {
+			if err := h.recordPosition(ctx, owner, start, false); err == nil {
 				t.Fatal("regressed checkpoint")
 			}
-			if err := h.recordPosition(ctx, loser, end); err != nil {
+			if err := h.recordPosition(ctx, loser, end, false); err != nil {
 				t.Fatal(err)
 			}
 			ticket, _ := h.ticket(end)
@@ -227,7 +227,7 @@ func TestClaimRegistrationRejectsInterveningWrite(t *testing.T) {
 	}
 	other := p
 	other.End = 10
-	if e := h.recordPosition(ctx, owner, other); e != nil {
+	if e := h.recordPosition(ctx, owner, other, false); e != nil {
 		t.Fatal(e)
 	}
 	p.End++
@@ -239,7 +239,34 @@ func TestClaimRegistrationRejectsInterveningWrite(t *testing.T) {
 	}
 }
 
+func BenchmarkRestartClaimPoll(b *testing.B) {
+	ctx := b.Context()
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	if e := InitLedger(ctx, db); e != nil {
+		b.Fatal(e)
+	}
+	h := Handoff{Name: "move", Ledger: db}
+	pos := Position{Base: strings.Repeat("a", 64), Digest: [32]byte{1}}
+	owner := strings.Repeat("b", 64)
+	poll := ClaimPoll{RecordPosition: true, RetireReady: true}
+	b.ReportAllocs()
+	for b.Loop() {
+		pos.End++
+		if e := poll.TryClaim(ctx, h, pos, owner); e != ErrNotReady {
+			b.Fatal(e)
+		}
+		if e := poll.Close(); e != nil {
+			b.Fatal(e)
+		}
+	}
+}
+
 func TestRetireReadyOnly(t *testing.T) {
+	t.Run("live", func(t *testing.T) { testRetireReadyOnly(t, false) })
+	t.Run("restart", func(t *testing.T) { testRetireReadyOnly(t, true) })
+}
+func testRetireReadyOnly(t *testing.T, restart bool) {
 	for _, state := range []string{"released", "fenced", strings.Repeat("c", 64)} {
 		t.Run(state, func(t *testing.T) {
 			ctx := t.Context()
@@ -254,7 +281,12 @@ func TestRetireReadyOnly(t *testing.T) {
 			poll := ClaimPoll{RecordPosition: true, RetireReady: true}
 			defer poll.Close()
 			var ticket string
-			for range 128 {
+			for i := range 128 {
+				if restart && i%7 == 0 {
+					if err := poll.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
 				p.End++
 				if e := poll.TryClaim(ctx, h, p, owner); e != ErrNotReady {
 					t.Fatal(e)
@@ -268,6 +300,11 @@ func TestRetireReadyOnly(t *testing.T) {
 			}
 			if _, e := db.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ?", state, ticket); e != nil {
 				t.Fatal(e)
+			}
+			if restart {
+				if err := poll.Close(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			next := p
 			next.End++

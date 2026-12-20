@@ -7,7 +7,7 @@ import (
 
 // The prefix cannot collide with a hex handoff ticket. This row can
 // outlive a losing candidate. It is never authority to serve.
-func (h Handoff) recordPosition(ctx context.Context, owner string, p Position) error {
+func (h Handoff) recordPosition(ctx context.Context, owner string, p Position, retire bool) error {
 	key, value := "rf3/"+owner, p.String()
 	old, err := h.state(ctx, key)
 	if err != nil || old == value {
@@ -26,7 +26,10 @@ func (h Handoff) recordPosition(ctx context.Context, owner string, p Position) e
 		if e != nil {
 			return e
 		}
-		state, e := h.state(ctx, ticket)
+		// A fresh session has no previous plan or ticket buffer. Recover
+		// the prior ticket from the durable position before replacing it.
+		read := handoffRead{args: [1]any{ticket}}
+		state, e := h.previousState(ctx, nil, &read, retire)
 		if e != nil {
 			return e
 		}
