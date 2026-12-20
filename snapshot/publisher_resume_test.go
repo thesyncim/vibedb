@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestPublisherResume(t *testing.T) {
@@ -264,6 +265,38 @@ func BenchmarkPublisherResumeSuffix(b *testing.B) {
 		}
 		step(b, c)
 	}
+	benchmarkResumeAtTip(b, s, dir, c, base)
+}
+
+func BenchmarkPublisherResumeGroups(b *testing.B) {
+	for _, test := range []struct {
+		name string
+		n    int
+	}{{"two", 2}, {"sixteen", 16}} {
+		b.Run(test.name, func(b *testing.B) {
+			db := twoTableDB(b)
+			s := Source{Name: "groups", DB: db}
+			dir := b.TempDir()
+			c, err := s.OpenCursor(b.Context(), dir)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err = c.Checkpoint(b.Context()); err != nil {
+				b.Fatal(err)
+			}
+			base := c.Position()
+			for i := range test.n {
+				txPair(b, db, i+2)
+				step(b, c)
+			}
+			benchmarkResumeAtTip(b, s, dir, c, base)
+		})
+	}
+}
+
+func benchmarkResumeAtTip(b *testing.B, s Source, dir string, c *Cursor, base Position) {
+	ctx := b.Context()
+	var err error
 	want := c.Position()
 	if want.Base != base.Base || want.End <= base.End {
 		b.Fatal("unexpected snapshot")
@@ -323,8 +356,58 @@ func TestPublisherResumeAtomicGroup(t *testing.T) {
 			t.Fatal("duplicate group", ok, err)
 		}
 	}
+	checkPairCut(t, dir, c.Position(), 5)
+}
+
+func TestPublisherResumeGroups(t *testing.T) {
+	ctx := t.Context()
+	db := twoTableDB(t)
+	src := Source{Name: "groups", DB: db}
+	dir := t.TempDir()
+	c, err := src.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := c.Position()
+	var cuts []Position
+	for i := 2; i <= 12; i++ {
+		txPair(t, db, i)
+		pos := step(t, c)
+		if pos.Base != base.Base {
+			t.Fatal("unexpected seed", i)
+		}
+		cuts = append(cuts, pos)
+	}
+	c.fault = context.Canceled
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	txPair(t, db, 13)
+	c, err = src.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position() != cuts[len(cuts)-1] {
+		t.Fatal("lost published groups", c.Position(), cuts[len(cuts)-1])
+	}
+	cuts = append(cuts, step(t, c))
+	if ok, err := c.Next(ctx); ok || err != nil {
+		t.Fatal("duplicate", ok, err)
+	}
+	for i, cut := range cuts {
+		checkPairCut(t, dir, cut, int64(i+2))
+	}
+}
+
+func checkPairCut(t *testing.T, dir string, pos Position, want int64) {
+	t.Helper()
+	ctx := t.Context()
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err = Restore(dir, c.Position().String(), dst); err != nil {
+	if err := Restore(dir, pos.String(), dst); err != nil {
 		t.Fatal(err)
 	}
 	copyDB, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
@@ -344,8 +427,61 @@ func TestPublisherResumeAtomicGroup(t *testing.T) {
 				t.Fatal(table, id, count)
 			}
 		}
-		if err = rows.Close(); err != nil || count != 5 {
+		if err = rows.Close(); err != nil || count != want {
 			t.Fatal(table, count, err)
 		}
+	}
+}
+
+func TestPublisherResumeMissingParticipant(t *testing.T) {
+	ctx := t.Context()
+	db := twoTableDB(t)
+	execSQL(t, db, "CREATE TABLE third (id BIGINT PRIMARY KEY)")
+	execSQL(t, db, "CREATE TABLE fourth (id BIGINT PRIMARY KEY)")
+	execSQL(t, db, "INSERT INTO third VALUES (1)")
+	execSQL(t, db, "INSERT INTO fourth VALUES (1)")
+	s := Source{Name: "partial", DB: db}
+	c, err := s.OpenCursor(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	saved, err := c.tail.ResumePoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txPair(t, db, 2)
+	txPair(t, db, 3)
+	if err = db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "INSERT INTO third VALUES (2)")
+	execSQL(t, db, "INSERT INTO fourth VALUES (2)")
+	if err = db.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, raw, err := c.tail.ReadCut(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := storeio.ImageDelta(raw)
+	var end int
+	for len(rest) > 0 {
+		end = len(raw) - len(rest)
+		if _, _, _, _, err = rest.Take(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if end == 0 {
+		t.Fatal("expected multiple entries")
+	}
+	if err = saved.ExtendGroup(raw[:end]); err != storeio.ErrJournalGap {
+		t.Fatal("accepted incomplete group", err)
+	}
+	if err = saved.ExtendGroup(raw); err != nil {
+		t.Fatal("rejected intact group after partial attempt", err)
+	}
+	if err = saved.ExtendGroup(raw); err != storeio.ErrJournalGap {
+		t.Fatal("accepted duplicate group", err)
 	}
 }

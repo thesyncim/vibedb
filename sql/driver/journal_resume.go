@@ -25,13 +25,19 @@ type JournalResume struct {
 	Marker       storeio.MarkerPosition
 	MarkerDigest [32]byte
 	Tables       map[string]*resumeMember
+	markerTail   resumeSuffix
+	pending      []resumeAppend
 }
 
 type resumeMember struct {
 	Source, Replica storeio.RecoveryPosition
 	Digest          [32]byte
-	prefix          uint64
-	suffix          hash.Hash
+	resumeSuffix
+}
+
+type resumeSuffix struct {
+	prefix uint64
+	suffix hash.Hash
 }
 
 // ExtendCommit records a candidate continuation only. Resume checks the
@@ -42,44 +48,122 @@ func (p *JournalResume) ExtendCommit(name []byte, off uint64, data []byte) error
 	if m == nil || m.Source != m.Replica || off != m.Source.FileOffset() {
 		return storeio.ErrJournalGap
 	}
-	return m.extend(data, m.Source.Header)
-}
-
-// ExtendGrowth accepts exactly the header pair and the single append
-// emitted by ReadCommit. General transaction groups require a full cut.
-func (p *JournalResume) ExtendGrowth(d storeio.ImageDelta) error {
-	key, off, size, slots, err := d.Take()
-	if err != nil || off != 0 || size == 0 {
-		return storeio.ErrJournalGap
-	}
-	name := key
-	m := p.Tables[string(name)]
-	if m == nil || m.Source != m.Replica {
-		return storeio.ErrJournalGap
-	}
-	header, err := m.Source.GrowthHeader(slots, size)
-	if err != nil {
-		return err
-	}
-	target, off, size, data, err := d.Take()
-	if err != nil || len(d) != 0 || size != 0 || !bytes.Equal(target, key) || off != m.Source.FileOffset() {
-		return storeio.ErrJournalGap
-	}
-	return m.extend(data, header)
-}
-
-func (m *resumeMember) extend(data []byte, header storeio.RecoveryJournalHeader) error {
-	next, err := m.Source.NextCommit(data, header)
+	next, err := m.Source.NextCommit(data, m.Source.Header)
 	if err != nil {
 		return storeio.ErrJournalGap
 	}
-	if m.suffix == nil {
-		m.prefix = m.Source.Offset
-		m.suffix = sha256.New()
-	}
-	m.suffix.Write(data)
-	m.Source, m.Replica = next, next
+	m.advance(next, data)
 	return nil
+}
+
+type resumeAppend struct {
+	member *resumeMember
+	next   storeio.RecoveryPosition
+	data   []byte
+}
+
+// ExtendGroup stages only positions and borrowed byte ranges. A rejected
+// frame leaves all digests intact for the exact-cut fallback.
+func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
+	// Single-table growth and two-table transactions need no heap staging.
+	var inline [2]resumeAppend
+	n := 0
+	var g storeio.ImageGroup
+	var markerData, previous []byte
+	marker := p.Marker
+	defer func() {
+		clear(p.pending)
+		p.pending = p.pending[:0]
+	}()
+	for len(d) > 0 {
+		key, off, size, data, err := d.Take()
+		if err != nil {
+			return err
+		}
+		if string(key) == "txn.vtm" && previous == nil && markerData == nil {
+			marker, err = g.Marker(marker, off, size, data)
+			if err != nil {
+				return err
+			}
+			markerData = data
+			continue
+		}
+		m := p.Tables[string(key)]
+		if m == nil || m.Source != m.Replica || bytes.Compare(previous, key) >= 0 {
+			return storeio.ErrJournalGap
+		}
+		previous = key
+		pos := m.Source
+		if off == 0 {
+			pos.Header, err = pos.GrowthHeader(data, size)
+			if err != nil {
+				return err
+			}
+			target, start, length, raw, e := d.Take()
+			if e != nil || !bytes.Equal(key, target) {
+				return storeio.ErrJournalGap
+			}
+			off, size, data = start, length, raw
+		}
+		if size != 0 || off != pos.FileOffset() {
+			return storeio.ErrJournalGap
+		}
+		next, e := g.Journal(pos, marker.Header, data)
+		if e != nil {
+			return e
+		}
+		entry := resumeAppend{m, next, data}
+		if n < len(inline) {
+			inline[n] = entry
+			n++
+		} else {
+			p.pending = append(p.pending, entry)
+		}
+	}
+	if n == 0 || !g.Complete() {
+		return storeio.ErrJournalGap
+	}
+	if markerData != nil {
+		p.markerTail.add(p.Marker.Offset, markerData)
+		p.Marker = marker
+	}
+	for _, entry := range inline[:n] {
+		entry.member.advance(entry.next, entry.data)
+	}
+	for _, entry := range p.pending {
+		entry.member.advance(entry.next, entry.data)
+	}
+	return nil
+}
+
+func (m *resumeMember) advance(next storeio.RecoveryPosition, data []byte) {
+	m.add(m.Source.Offset, data)
+	m.Source, m.Replica = next, next
+}
+
+func (s *resumeSuffix) add(off uint64, data []byte) {
+	if s.suffix == nil {
+		s.prefix = off
+		s.suffix = sha256.New()
+	}
+	s.suffix.Write(data)
+}
+
+func (s *resumeSuffix) verify(path string, start, end uint64, buf []byte) ([32]byte, error) {
+	if s.suffix != nil {
+		if s.prefix > end {
+			return [32]byte{}, storeio.ErrJournalGap
+		}
+		sum, err := journalPrefix(path, start+s.prefix, end-s.prefix, buf)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if sum != [32]byte(s.suffix.Sum(buf[:0])) {
+			return [32]byte{}, storeio.ErrJournalGap
+		}
+		end = s.prefix
+	}
+	return journalPrefix(path, start, end, buf)
 }
 
 func journalPrefix(path string, start, n uint64, buf []byte) ([32]byte, error) {
@@ -191,7 +275,7 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 	if p.Marker.Offset > live.Offset || p.Marker.Sequence > live.Sequence || (p.Marker.Offset != 0 && p.Marker.Header != live.Header) {
 		return storeio.ErrJournalGap
 	}
-	digest, err := journalPrefix(filepath.Join(d.dataDir, "txn.vtm"), 0, p.Marker.Offset, block[:])
+	digest, err := p.markerTail.verify(filepath.Join(d.dataDir, "txn.vtm"), 0, p.Marker.Offset, block[:])
 	if err != nil {
 		return err
 	}
@@ -228,18 +312,7 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			return storeio.ErrJournalGap
 		}
 		path := filepath.Join(d.dataDir, m.file)
-		prefix := src.Offset
-		if old.suffix != nil {
-			prefix = old.prefix
-			tailSum, err := journalPrefix(path, src.FileOffset()-(src.Offset-prefix), src.Offset-prefix, block[:])
-			if err != nil {
-				return err
-			}
-			if tailSum != [32]byte(old.suffix.Sum(block[:0])) {
-				return storeio.ErrJournalGap
-			}
-		}
-		sum, err := journalPrefix(path, src.FileOffset()-src.Offset, prefix, block[:])
+		sum, err := old.verify(path, src.FileOffset()-src.Offset, src.Offset, block[:])
 		if err != nil {
 			return err
 		}

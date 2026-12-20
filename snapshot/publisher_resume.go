@@ -117,14 +117,14 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// follow tentatively extends a checkpoint by one verified standalone
+// follow tentatively extends a checkpoint by one verified WAL
 // frame. Resume must still compare the bytes with the source under lock.
 // Leaving the position behind forces a new seed after the chain scan.
 func (s *publisherState) follow(log *walLog) {
 	b := log.buf
 	n := int(binary.LittleEndian.Uint16(b[48:]))
 	if n == 0 {
-		if s.Cut.ExtendGrowth(b[walHeader:len(b)-sha256.Size]) == nil {
+		if s.Cut.ExtendGroup(b[walHeader:len(b)-sha256.Size]) == nil {
 			s.Position = log.pos
 		} else {
 			s.group = log.pos
