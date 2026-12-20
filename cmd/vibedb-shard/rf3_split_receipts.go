@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -106,7 +108,52 @@ func splitReceiptName(group raftmember.GroupKey) string {
 	return string(strconv.AppendUint(append(b, '-'), group.TopologyRecoveryEpoch, 10))
 }
 
-var receiptArchiveWriters = sync.Pool{New: func() any { return bufio.NewWriterSize(io.Discard, 16<<10) }}
+// The lookup reader binary-searches fixed-width, strictly ordered lanes.
+// Check that structure before rename, even when a chunk splits a record.
+// The operation-specific seal is verified later against the caller's challenge.
+type receiptArchiveWriter struct {
+	out      *bufio.Writer
+	previous [16]byte
+	partial  replicatedstate.SplitReceiptProof
+	used     int
+}
+
+func (w *receiptArchiveWriter) accept(record []byte) bool {
+	if bytes.Compare(record[:16], w.previous[:]) <= 0 ||
+		int64(binary.LittleEndian.Uint64(record[16:24])) < 0 ||
+		[32]byte(record[24:]) == ([32]byte{}) {
+		return false
+	}
+	copy(w.previous[:], record[:16])
+	return true
+}
+
+func (w *receiptArchiveWriter) Write(data []byte) (int, error) {
+	p := data
+	if w.used != 0 {
+		n := copy(w.partial[w.used:], p)
+		w.used += n
+		p = p[n:]
+		if w.used == len(w.partial) {
+			if !w.accept(w.partial[:]) {
+				return 0, splitartifact.ErrChunk
+			}
+			w.used = 0
+		}
+	}
+	for len(p) >= len(w.partial) {
+		if !w.accept(p[:len(w.partial)]) {
+			return 0, splitartifact.ErrChunk
+		}
+		p = p[len(w.partial):]
+	}
+	if len(p) > 0 {
+		w.used = copy(w.partial[:], p)
+	}
+	return w.out.Write(data)
+}
+
+var receiptArchiveWriters = sync.Pool{New: func() any { return &receiptArchiveWriter{out: bufio.NewWriterSize(io.Discard, 16<<10)} }}
 
 // Keep a single generation per parent. A later sealed cut supersedes the
 // previous one because direct lanes retain only their last sequence.
@@ -129,12 +176,20 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 		return err
 	}
 	defer root.Remove(tmp)
-	out := receiptArchiveWriters.Get().(*bufio.Writer)
-	out.Reset(f)
-	defer func() { out.Reset(io.Discard); receiptArchiveWriters.Put(out) }()
+	out := receiptArchiveWriters.Get().(*receiptArchiveWriter)
+	out.out.Reset(f)
+	defer func() {
+		out.out.Reset(io.Discard)
+		*out = receiptArchiveWriter{out: out.out}
+		receiptArchiveWriters.Put(out)
+	}()
 	err = write(out)
 	if err == nil {
-		err = out.Flush()
+		if out.used != 0 {
+			err = io.ErrUnexpectedEOF
+		} else {
+			err = out.out.Flush()
+		}
 	}
 	if err == nil {
 		err = f.Sync()

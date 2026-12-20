@@ -45,7 +45,10 @@ const (
 	responseComplete byte = 2
 	responseReceipts byte = 3
 	receiptRequest   byte = 0x52
-	MaxReceiptBytes       = 128 << 20
+	// ReceiptStreamMarker preserves the original request identity and
+	// response header. The terminal frame carries the actual byte count.
+	ReceiptStreamMarker = 128 << 20
+	maxReceiptOffset    = math.MaxInt64
 )
 
 // Identity binds every byte request to one durable split operation, exact
@@ -114,7 +117,7 @@ func openIdentity(raw []byte) (Identity, error) {
 }
 
 func appendRequest(dst []byte, value request) ([]byte, error) {
-	if value.Receipts && (value.Offset != 0 || value.Identity.ArtifactBytes != MaxReceiptBytes) || !value.Identity.Valid() || value.Offset > value.Identity.ArtifactBytes ||
+	if value.Receipts && (value.Offset != 0 || value.Identity.ArtifactBytes != ReceiptStreamMarker) || !value.Identity.Valid() || value.Offset > value.Identity.ArtifactBytes ||
 		value.ChunkBytes < MinChunkBytes || value.ChunkBytes > AbsoluteMaxChunkBytes ||
 		len(dst) > math.MaxInt-RequestBytes {
 		return dst, ErrProtocol
@@ -142,7 +145,7 @@ func openRequest(raw []byte) (request, error) {
 	identity, err := openIdentity(raw[8:120])
 	value := request{Receipts: raw[132] == receiptRequest, Identity: identity, Offset: binary.BigEndian.Uint64(raw[120:128]),
 		ChunkBytes: binary.BigEndian.Uint32(raw[128:132])}
-	if err != nil || value.Receipts && (value.Offset != 0 || identity.ArtifactBytes != MaxReceiptBytes) || value.Offset > identity.ArtifactBytes ||
+	if err != nil || value.Receipts && (value.Offset != 0 || identity.ArtifactBytes != ReceiptStreamMarker) || value.Offset > identity.ArtifactBytes ||
 		value.ChunkBytes < MinChunkBytes || value.ChunkBytes > AbsoluteMaxChunkBytes {
 		return request{}, errors.Join(ErrProtocol, err)
 	}

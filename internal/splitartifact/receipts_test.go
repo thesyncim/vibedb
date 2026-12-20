@@ -36,7 +36,7 @@ func (s receiptSource) WriteSplitReceipts(_ context.Context, id Identity, w io.W
 
 func receiptOptions(t testing.TB, data []byte, fail bool) StreamOptions {
 	t.Helper()
-	id := Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: MaxReceiptBytes}
+	id := Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: ReceiptStreamMarker}
 	source := receiptSource{&testSource{identity: id, payload: data}, fail}
 	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
 	target := rafttransport.PeerIdentity{Node: rafttransport.NodeID{22}}
@@ -134,7 +134,10 @@ func (c *reusedPeer) OpenSnapshot(context.Context, rafttransport.NodeID) (rafttr
 // hooks and file publication. Both ends still set deadlines and verify frames.
 func BenchmarkReceiptTransferReusedTCP(b *testing.B) {
 	data := bytes.Repeat([]byte{27}, 56*1024)
-	options := receiptOptions(b, data, false)
+	benchmarkReceiptTCP(b, receiptOptions(b, data, false), int64(len(data)))
+}
+
+func benchmarkReceiptTCP(b *testing.B, options StreamOptions, size int64) {
 	opener := options.Opener.(*retryOpener)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -179,7 +182,7 @@ func BenchmarkReceiptTransferReusedTCP(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	b.SetBytes(int64(len(data)))
+	b.SetBytes(size)
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -265,4 +268,55 @@ func TestReceiptTransferDispatchedCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not interrupt the blocked request")
 	}
+}
+
+// Generate a fixed-size batch repeatedly so the test itself cannot hide
+// an archive-sized allocation in either endpoint.
+type largeReceiptSource struct{ receiptSource }
+
+const largeReceiptBytes = 56 * 1024 * 2400
+
+func (s largeReceiptSource) WriteSplitReceipts(_ context.Context, id Identity, w io.Writer) error {
+	if id != s.identity {
+		return ErrUnauthorized
+	}
+	for i := 0; i < largeReceiptBytes; i += len(s.payload) {
+		if _, err := w.Write(s.payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func largeReceiptStream(t testing.TB) StreamOptions {
+	opts := receiptOptions(t, make([]byte, 56*1024), false)
+	opener := opts.Opener.(*retryOpener)
+	opener.service.source = largeReceiptSource{opener.service.source.(receiptSource)}
+	return opts
+}
+
+func TestLargeReceiptStream(t *testing.T) {
+	opts := largeReceiptStream(t)
+	s, err := OpenStream(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n, err := s.WriteTo(io.Discard); err != nil || n != largeReceiptBytes {
+		t.Fatalf("copied %d: %v", n, err)
+	}
+}
+
+func TestReceiptOffsetBound(t *testing.T) {
+	w := receiptWriter{offset: maxReceiptOffset - 2, buf: make([]byte, 0, 8)}
+	if _, err := w.Write([]byte{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := w.Write([]byte{3}); err != ErrBound || n != 0 {
+		t.Fatalf("overflow: %d %v", n, err)
+	}
+}
+
+func BenchmarkLargeReceiptStream(b *testing.B) {
+	benchmarkReceiptTCP(b, largeReceiptStream(b), largeReceiptBytes)
 }

@@ -12,7 +12,7 @@ import (
 )
 
 type StreamOptions struct {
-	// Receipt streams use the bounded archive size as an upper limit. Restart
+	// Receipt streams end at an explicit terminal frame. Restart
 	// from byte zero after a failure, since each request opens a fresh cut.
 	Receipts      bool
 	Opener        rafttransport.SnapshotStreamOpener
@@ -65,7 +65,7 @@ func (transfer *ReceiptTransfer) Copy(ctx context.Context, options StreamOptions
 }
 
 func openStreamInto(stream *Stream, ctx context.Context, options StreamOptions) (*Stream, error) {
-	if options.Receipts && (options.MaxReconnects != 0 || options.Identity.ArtifactBytes != MaxReceiptBytes) || ctx == nil || options.Opener == nil || options.SourceNode == (rafttransport.NodeID{}) ||
+	if options.Receipts && (options.MaxReconnects != 0 || options.Identity.ArtifactBytes != ReceiptStreamMarker) || ctx == nil || options.Opener == nil || options.SourceNode == (rafttransport.NodeID{}) ||
 		!options.Identity.Valid() || options.ReadDeadline == nil || options.WriteDeadline == nil ||
 		options.ChunkBytes < MinChunkBytes || options.ChunkBytes > AbsoluteMaxChunkBytes ||
 		options.MaxReconnects < 0 || options.MaxReconnects > AbsoluteMaxReconnects ||
@@ -237,8 +237,12 @@ func (stream *Stream) readChunk() ([]byte, bool, error) {
 		}
 		return nil, true, nil
 	}
+	limit := stream.options.Identity.ArtifactBytes
+	if stream.options.Receipts {
+		limit = maxReceiptOffset
+	}
 	if raw[8] != responseChunk || length == 0 || length > stream.options.ChunkBytes ||
-		uint64(length) > stream.options.Identity.ArtifactBytes-stream.offset {
+		stream.offset > limit || uint64(length) > limit-stream.offset {
 		return nil, false, ErrChunk
 	}
 	chunk := stream.options.Workspace[:length]

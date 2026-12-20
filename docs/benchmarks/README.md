@@ -986,3 +986,30 @@ exclude network latency and disk reads.
 ```sh
 GOEXPERIMENT=simd go test ./gateway -cpu=2 -run '^$' -bench 'Benchmark(SplitReceiptPath|IntermediateReceiptHolder|ArchivedAbortAfterParentRemoval)$' -benchtime=100000x -benchmem -count=3
 ```
+
+### Large split receipt transfers
+
+The same 131.25 MiB stream crosses the old 128 MiB limit in two
+benchmarks. Medians of three runs on an M4 Max with two Go processors
+use decimal MB/s. Allocation traffic includes both endpoints.
+
+| Path | Time | MB/s | B/op | Allocations/op |
+| --- | ---: | ---: | ---: | ---: |
+| Reused loopback TCP, no disk | 71.9 ms | 1,914 | 0 | 0 |
+| New mutual TLS connection and durable archive replacement | 234.7 ms | 586 | 403,960 | 1,192 |
+
+The TCP benchmark checks framing and chunk digests and discards the
+output. The archive benchmark generates 2,457,600 ordered synthetic
+records from one reusable batch, validates their structure, syncs the
+file and directory, then checks the published length and final batch
+outside the timer. Neither measures source database export, physical
+cross-host traffic or peak RSS.
+
+For the existing 56 KiB cold archive benchmark, median time changed
+from 11.53 to 10.75 ms and allocations from 1,166 to 1,164 in three
+20-iteration runs. This small sample does not establish a speedup.
+
+```sh
+GOEXPERIMENT=simd go test ./internal/splitartifact -cpu=2 -run '^$' -bench '^BenchmarkLargeReceiptStream$' -benchmem -benchtime=5x -count=3
+GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRF3LargeReceiptArchive$' -benchmem -benchtime=3x -count=3
+```

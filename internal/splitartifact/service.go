@@ -140,7 +140,7 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		if err := out.flush(); err != nil {
 			return err
 		}
-		return writeResponse(&slot.writer.header, connection, service.writeDeadline, responseReceipts, out.offset, MaxReceiptBytes, nil)
+		return writeResponse(&slot.writer.header, connection, service.writeDeadline, responseReceipts, out.offset, ReceiptStreamMarker, nil)
 	}
 	artifact, err := service.source.OpenSplitArtifact(ctx, request.Identity)
 	if err != nil {
@@ -238,7 +238,7 @@ type receiptWriter struct {
 }
 
 func (w *receiptWriter) Write(p []byte) (int, error) {
-	if uint64(len(p)) > MaxReceiptBytes-w.offset-uint64(len(w.buf)) {
+	if w.offset > maxReceiptOffset || uint64(len(w.buf))+uint64(len(p)) > maxReceiptOffset-w.offset {
 		return 0, ErrBound
 	}
 	n := 0
@@ -260,7 +260,7 @@ func (w *receiptWriter) flush() error {
 	if len(w.buf) == 0 {
 		return nil
 	}
-	if err := writeResponse(&w.header, w.connection, w.deadline, responseChunk, w.offset, MaxReceiptBytes, w.buf); err != nil {
+	if err := writeResponse(&w.header, w.connection, w.deadline, responseChunk, w.offset, ReceiptStreamMarker, w.buf); err != nil {
 		return err
 	}
 	w.offset += uint64(len(w.buf))

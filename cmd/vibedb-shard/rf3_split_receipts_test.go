@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/asn1"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,15 @@ import (
 	"github.com/thesyncim/vibedb/internal/splitartifact"
 )
 
+func orderedTestReceipts(n int) []byte {
+	p := make([]byte, n*56)
+	for i := range n {
+		binary.BigEndian.PutUint64(p[i*56:], uint64(i+1))
+		p[i*56+24] = 1
+	}
+	return p
+}
+
 func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
@@ -29,9 +39,9 @@ func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
 	defer root.Close()
 	inv := &rf3AdoptedGroupInventory{root: root}
 	group := raftmember.GroupKey{GroupID: [16]byte{1}, ShardIncarnation: [16]byte{2}, TopologyRecoveryEpoch: 3}
-	publish := func(value string, fail bool) error {
+	publish := func(value []byte, fail bool) error {
 		return inv.archiveSplitReceipts(group, func(w io.Writer) error {
-			if _, err := io.WriteString(w, value); err != nil {
+			if _, err := w.Write(value); err != nil {
 				return err
 			}
 			if fail {
@@ -40,7 +50,7 @@ func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
 			return nil
 		})
 	}
-	verify := func(want string) {
+	verify := func(want []byte) {
 		t.Helper()
 		f, err := os.OpenRoot(dir)
 		if err != nil {
@@ -48,25 +58,36 @@ func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
 		}
 		defer f.Close()
 		got, err := f.ReadFile(splitReceiptName(group))
-		if err != nil || string(got) != want {
+		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("reopened archive %q err=%v", got, err)
 		}
 		if _, err := f.Stat(splitReceiptName(group) + ".tmp"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("temporary archive retained %v", err)
 		}
 	}
-	if err := publish("first", false); err != nil {
+	if err := publish(orderedTestReceipts(1), false); err != nil {
 		t.Fatal(err)
 	}
-	verify("first")
-	if err := publish("partial", true); !errors.Is(err, io.ErrUnexpectedEOF) {
+	verify(orderedTestReceipts(1))
+	if err := publish(orderedTestReceipts(2)[:55], true); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
-	verify("first")
-	if err := publish("next", false); err != nil {
+	verify(orderedTestReceipts(1))
+	for _, bad := range [][]byte{
+		orderedTestReceipts(2)[:57],
+		append(orderedTestReceipts(1), orderedTestReceipts(1)...),
+		append(orderedTestReceipts(2), orderedTestReceipts(1)...),
+		make([]byte, 56),
+	} {
+		if err := publish(bad, false); err == nil {
+			t.Fatal("published malformed archive")
+		}
+		verify(orderedTestReceipts(1))
+	}
+	if err := publish(orderedTestReceipts(2), false); err != nil {
 		t.Fatal(err)
 	}
-	verify("next")
+	verify(orderedTestReceipts(2))
 }
 
 type splitReceiptTestConn struct {
@@ -93,6 +114,7 @@ func (o splitReceiptTestOpener) OpenSnapshot(ctx context.Context, node rafttrans
 }
 
 type splitReceiptTestService struct {
+	batches     int
 	payload     []byte
 	interrupted bool
 }
@@ -101,8 +123,15 @@ func (s splitReceiptTestService) OpenSplitArtifact(context.Context, splitartifac
 	return nil, splitartifact.ErrUnauthorized
 }
 func (s splitReceiptTestService) WriteSplitReceipts(_ context.Context, _ splitartifact.Identity, w io.Writer) error {
-	if _, err := w.Write(s.payload); err != nil {
-		return err
+	for batch := range max(1, s.batches) {
+		if s.batches > 1 {
+			for i := range len(s.payload) / 56 {
+				binary.BigEndian.PutUint64(s.payload[i*56:], uint64(batch*(len(s.payload)/56)+i+1))
+			}
+		}
+		if _, err := w.Write(s.payload); err != nil {
+			return err
+		}
 	}
 	if s.interrupted {
 		return io.ErrUnexpectedEOF
@@ -122,16 +151,17 @@ func TestRF3SplitReceiptTransferRetriesSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	id := splitartifact.Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: splitartifact.MaxReceiptBytes}
+	id := splitartifact.Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: splitartifact.ReceiptStreamMarker}
 	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
 	child := rafttransport.NodeID{3}
-	payload := bytes.Repeat([]byte{27}, 56*2048)
+	payload := orderedTestReceipts(2048)
 	done := make(chan error, 2)
 	ctx := t.Context()
 	for i := range 2 {
 		src := splitReceiptTestService{payload: payload}
 		if i == 0 {
-			src.payload = bytes.Repeat([]byte{7}, len(payload))
+			src.payload = orderedTestReceipts(2048)
+			src.payload[24] = 2
 			src.interrupted = true
 		}
 		service, err := splitartifact.NewService(splitartifact.ServiceOptions{Source: src, Authorize: func(peer rafttransport.PeerIdentity, got splitartifact.Identity) bool {
@@ -182,6 +212,16 @@ func TestRF3SplitReceiptTransferRetriesSource(t *testing.T) {
 // transfer, archive replacement and both file and directory Sync. The
 // source holds precomputed records, so control export is excluded.
 func BenchmarkRF3SplitReceiptColdArchive(b *testing.B) {
+	benchmarkReceiptArchive(b, 1)
+}
+
+// The generator reuses one 56 KiB batch. Include record numbering and
+// verify the published file without loading it into memory.
+func BenchmarkRF3LargeReceiptArchive(b *testing.B) {
+	benchmarkReceiptArchive(b, 2400)
+}
+
+func benchmarkReceiptArchive(b *testing.B, batches int) {
 	domain := rafttransport.TrustDomain{ClusterID: [16]byte{5}, ClusterIncarnation: [16]byte{6}}
 	child, source := rafttransport.NodeID{1}, rafttransport.NodeID{2}
 	oid := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 32473, 1, 1}
@@ -200,10 +240,10 @@ func BenchmarkRF3SplitReceiptColdArchive(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	id := splitartifact.Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: splitartifact.MaxReceiptBytes}
-	payload := bytes.Repeat([]byte{27}, 56*1024)
+	id := splitartifact.Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: splitartifact.ReceiptStreamMarker}
+	payload := orderedTestReceipts(1024)
 	deadline := servicetls.FixedDeadline(5 * time.Second)
-	service, err := splitartifact.NewService(splitartifact.ServiceOptions{Source: splitReceiptTestService{payload: payload}, Authorize: func(peer rafttransport.PeerIdentity, got splitartifact.Identity) bool {
+	service, err := splitartifact.NewService(splitartifact.ServiceOptions{Source: splitReceiptTestService{payload: payload, batches: batches}, Authorize: func(peer rafttransport.PeerIdentity, got splitartifact.Identity) bool {
 		return peer.Node == child && got == id
 	}, ReadDeadline: deadline, WriteDeadline: deadline, MaxConnections: 2, MaxChunkBytes: splitartifact.ReceiptChunkBytes, MaxInflightBytes: 2 * splitartifact.ReceiptChunkBytes})
 	if err != nil {
@@ -233,15 +273,30 @@ func BenchmarkRF3SplitReceiptColdArchive(b *testing.B) {
 	defer root.Close()
 	c := rf3SplitReceiptCheckpoint{inventory: &rf3AdoptedGroupInventory{root: root}, group: raftmember.GroupKey{GroupID: [16]byte{11}}, sources: []rafttransport.NodeID{source},
 		stream: splitartifact.StreamOptions{Receipts: true, Opener: opener, Identity: id, ReadDeadline: deadline, WriteDeadline: deadline, ChunkBytes: splitartifact.ReceiptChunkBytes, Workspace: make([]byte, splitartifact.ReceiptChunkBytes)}}
-	b.SetBytes(int64(len(payload)))
+	b.SetBytes(int64(len(payload) * batches))
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := c.pullReceipts(ctx); err != nil {
 			b.Fatal(err)
 		}
 	}
-	raw, err := root.ReadFile(splitReceiptName(c.group))
-	if err != nil || !bytes.Equal(raw, payload) {
-		b.Fatalf("archive bytes=%d err=%v", len(raw), err)
+	f, size := c.inventory.openSplitReceipts(c.group)
+	if f == nil {
+		b.Fatal("missing archive")
+	}
+	defer f.Close()
+	if size != int64(len(payload)*batches) {
+		b.Fatalf("archive bytes=%d", size)
+	}
+	last := make([]byte, len(payload))
+	if _, err := f.ReadAt(last, size-int64(len(last))); err != nil {
+		b.Fatal(err)
+	}
+	want := orderedTestReceipts(1024)
+	for i := range 1024 {
+		binary.BigEndian.PutUint64(want[i*56:], uint64((batches-1)*1024+i+1))
+	}
+	if !bytes.Equal(last, want) {
+		b.Fatal("wrong last batch")
 	}
 }

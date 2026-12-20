@@ -13,7 +13,7 @@ import (
 // the admitted operation. Unlike a base image the exact size is unknown
 // until the source walks its sealed control prefix.
 func (p *Plan) ReceiptIdentity(child uint8, admission [32]byte) splitartifact.Identity {
-	return splitartifact.Identity{Operation: [32]byte(p.OperationID()), PlanDigest: p.partitioner.Digest(), Child: child, ArtifactDigest: admission, ArtifactBytes: splitartifact.MaxReceiptBytes}
+	return splitartifact.Identity{Operation: [32]byte(p.OperationID()), PlanDigest: p.partitioner.Digest(), Child: child, ArtifactDigest: admission, ArtifactBytes: splitartifact.ReceiptStreamMarker}
 }
 
 func (registry *DynamicSplitData) WriteSplitReceipts(ctx context.Context, id splitartifact.Identity, w io.Writer) error {

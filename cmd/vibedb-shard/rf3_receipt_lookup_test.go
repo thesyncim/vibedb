@@ -202,7 +202,7 @@ func TestReceiptReaderInvalidatesAtArchiveRename(t *testing.T) {
 	if prior == nil {
 		t.Fatal("archive handle missing")
 	}
-	if err := inv.archiveSplitReceipts(group, func(w io.Writer) error { _, err := w.Write(proof[:]); return err }); err != nil {
+	if err := inv.archiveSplitReceipts(group, func(w io.Writer) error { _, err := w.Write(orderedTestReceipts(1)); return err }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := prior.Stat(); err == nil {

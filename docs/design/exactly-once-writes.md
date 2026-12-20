@@ -374,11 +374,24 @@ source, schema, issuer lane, sequence and command digest.
 
 Before adopting a child, each voter archives the latest successful direct
 result per lane and eligible abort receipts from the sealed parent.
-Each record costs 56 bytes. A
-remote transfer uses the authenticated split snapshot channel and binds
+Each 56-byte record contains a 16-byte lane ID, an eight-byte
+little-endian result and a 32-byte seal. The receiver checks that IDs
+are nonzero and strictly increasing, results are nonnegative and seals
+are present. A partial record or invalid ordering prevents replacement.
+Lookup verifies the seal against the exact request.
+
+A remote transfer uses the authenticated split snapshot channel and binds
 the operation, partition plan, admitted plan digest and child. After an
 interruption the voter discards the partial file and restarts from another
 source. It syncs the completed archive before publishing it.
+
+RF3 uses 64 KiB chunks regardless of archive size. For receipt requests
+only, the artifact length field retains the historical value 134217728
+as a wire marker. The offset in the terminal receipt frame gives the
+actual length. Both ends must support large streams to transfer more
+than 128 MiB. File offsets must fit a signed 64-bit integer. Allow disk
+space for both the current archive and its replacement until rename.
+Ordinary split artifacts still require the exact declared length.
 
 Suppose A splits into B, then B splits into C. Even after A and B leave
 the catalog, C can establish continuity back to A. For each earlier split,
