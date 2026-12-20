@@ -1,0 +1,115 @@
+package snapshot
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+func TestPackedMultiJournalCut(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	var w walLog
+	if err := w.open(root, strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	defer w.f.Close()
+	base := w.pos
+	c := JournalChanges{root: root, headers: make(map[string]journalSource)}
+	c.log.pos = base
+	c.log.f = w.f
+	manifest := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
+	var d storeio.ImageDelta
+	sources := make(map[string]*os.File)
+	var total uint64
+	for i, name := range []string{"a.vjc.rjournal", "b.vjc.rjournal"} {
+		f, err := os.CreateTemp(root, "raw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		sources[name] = f
+		h := storeio.RecoveryJournalHeader{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PageSize: 4096, SectorSize: storeio.RecoveryJournalMinSectorSize, BaseGeneration: 1, Capacity: 13 << 20}
+		r, err := storeio.CreateRecoveryJournal(f, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		p := r.Position()
+		c.headers[name] = journalSource{name, p.Header}
+		manifest.Files[name] = [32]byte{}
+		dst, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		if _, err = io.Copy(dst, io.NewSectionReader(f, 0, 1<<30)); err != nil {
+			t.Fatal(err)
+		}
+		if err = dst.Close(); err != nil {
+			t.Fatal(err)
+		}
+		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, 48<<10)}}
+		for range 256 {
+			if _, err = r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = r.Sync(false); err != nil {
+			t.Fatal(err)
+		}
+		total += r.Position().Offset
+		if err = r.AppendImage(&d, name, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if total <= storeio.RecoveryJournalMaxCapacityBytes || len(d) > storeio.MaxImageDelta {
+		t.Fatal("fixture did not cross limit", total, len(d))
+	}
+	if err := d.Finish(); err != nil || len(d) > 1<<20 {
+		t.Fatal("final packing", len(d), err)
+	}
+	if err := w.appendRecord("", 0, d); err != nil {
+		t.Fatal(err)
+	}
+	visits := 0
+	if err := c.Visit(root, base, w.pos, func(name string, rows []storeio.RecoveryBatchEntry) error {
+		visits++
+		if len(rows) != 1 || !bytes.Equal(rows[0].Value, bytes.Repeat([]byte{name[0]}, 48<<10)) {
+			t.Fatal("incorrect changes", name)
+		}
+		return nil
+	}); err != nil || visits != 2 {
+		t.Fatal(visits, err)
+	}
+	if err := replayWAL(root, dir, manifest, w.pos, false); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range sources {
+		got, err := os.Open(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer got.Close()
+		a, b := make([]byte, 64<<10), make([]byte, 64<<10)
+		for at := int64(0); ; {
+			n, e := f.ReadAt(a, at)
+			m, e2 := got.ReadAt(b, at)
+			if n != m || e != e2 || !bytes.Equal(a[:n], b[:m]) {
+				t.Fatal(name, at, n, m, e, e2)
+			}
+			if e == io.EOF {
+				break
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			at += int64(n)
+		}
+	}
+	t.Logf("%d journal bytes in one %d-byte frame", total, w.pos.End)
+}

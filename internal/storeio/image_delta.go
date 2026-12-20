@@ -24,11 +24,16 @@ func (d *ImageDelta) add(f *os.File, name string, off, size, n uint64) error {
 }
 
 func (d *ImageDelta) reserve(name string, off, size, n uint64) ([]byte, error) {
-	if len(name) > 255 || n == 0 || n > uint64(MaxImageDelta) || len(*d)+21+len(name)+int(n) > MaxImageDelta {
+	if len(name) > 255 || n == 0 || n > uint64(MaxImageDelta) {
 		return nil, ErrJournalGap
 	}
-	start := len(*d)
 	k := 21 + len(name) + int(n)
+	if len(*d)+k > MaxImageDelta {
+		if err := d.compact(); err != nil || len(*d)+k > MaxImageDelta {
+			return nil, ErrJournalGap
+		}
+	}
+	start := len(*d)
 	*d = slices.Grow(*d, k)[:start+k]
 	b := (*d)[start:]
 	b[0] = byte(len(name))
@@ -126,11 +131,11 @@ func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosi
 			return err
 		}
 	}
-	start := len(*d) + 21 + len(name)
+	length := int(r.cursor - p.Offset)
 	if err := d.add(r.file, name, p.FileOffset(), 0, r.cursor-p.Offset); err != nil {
 		return err
 	}
-	b := (*d)[start:]
+	b := (*d)[len(*d)-length:]
 
 	for len(b) > 0 {
 		_, n, err := scanRecoveryRecord(b, r.header.SectorSize, p.Sequence, nil, true)

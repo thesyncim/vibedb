@@ -370,5 +370,5 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 			return e
 		}
 	}
-	return nil
+	return c.delta.Finish()
 }

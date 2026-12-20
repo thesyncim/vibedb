@@ -167,9 +167,13 @@ frame. A multi-table frame carries the participating appends and their
 decision log together. Several commits can share a frame between observations.
 Only synced frames are served. Journal growth carries the new headers.
 
-The cursor keeps positions per table and reuses record buffers. Recycling,
-schema or job changes and groups above the recovery journal size bound
-can force a new base snapshot. Reopening the publisher also takes a new
+The cursor keeps positions per table and reuses record buffers. If the
+next append would make the group exceed 45,043 sectors of 512 bytes,
+the publisher tries to pack completed journal appends in place. It keeps
+the whole cut in one frame. A cut can therefore carry more than 22 MiB
+of original records across several tables. Each individual destination
+journal must still fit. Recycling, schema or job changes and groups that
+still overflow can force a new base snapshot. Reopening the publisher also takes a new
 snapshot. Use cursors at both ends. The snapshot CLI and `Source.Run`
 mirror base versions only.
 
@@ -188,3 +192,26 @@ mirror base versions only.
 | A torn catch-up response is not applied. | `TestJournalCatchUpTornResponse` in [catch_up_test.go](../../snapshot/catch_up_test.go) |
 
 See [snapshot](../../snapshot/) for the Go implementation.
+
+## Packed journal entries
+
+Use matching builds on publishers, mirrors and restore hosts. Older
+readers cannot replay packed entries. Ordinary groups that fit without
+packing retain their previous encoding.
+
+A packed append sets bit 63 of the little-endian file offset. The lower
+63 bits give the original offset. The file-size field carries the decoded
+length and the payload length counts stored bytes. Only journal data
+appends use this encoding. Decision records and header updates stay raw.
+
+Each block starts with a little-endian 32-bit stored length. The decoded
+length is 64 KiB or the remaining bytes for the final block. Equal lengths
+mean raw bytes. A shorter block uses LZ4 block encoding. Zero lengths,
+oversized blocks and trailing bytes are invalid. The frame digest covers
+the stored representation.
+
+The publisher leaves an entry raw if the first block cannot save enough
+space for all block lengths. The next append must fit alongside the
+already packed entries before the publisher can pack it too. Restore
+uses one 64 KiB decode buffer in addition to the frame. The change reader
+can retain one decoded journal to resolve repeated keys across blocks.

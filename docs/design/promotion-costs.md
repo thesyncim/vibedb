@@ -412,3 +412,18 @@ for a two-table decision and 1.55 µs for 64 tables. Both measured 0 B/op
 and 0 allocs/op. These numbers exclude journal reads, prepare translation,
 WAL sync and transfer. The integration test `TestColumnarSplitTransactionMirror`
 covers restoration after one or both participants split.
+
+## Oversized multi-table cuts
+
+`TestPackedMultiJournalCut` writes 256 updates to each of two journals
+with highly repetitive 48 KiB values. The 25,427,968 bytes of journal
+records fit in one 134,201-byte WAL frame. The test compares both restored
+files byte for byte and checks the final write per key. A group this large
+previously exceeded the frame budget. Incompressible values can still
+require a fresh seed.
+
+`BenchmarkImagePack` copies, packs and decodes a repetitive 1 MiB input
+in memory. The median of three runs on an Apple M4 Max with two Go
+processors was 158 µs and 4,838 stored bytes per entry. Initial buffers
+and pool use contributed 307–400 B/op even though the reported allocation
+count rounded to zero. This excludes storage and network time.

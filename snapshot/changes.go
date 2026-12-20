@@ -16,12 +16,13 @@ import (
 // borrows the final per-key writes of each journal in each complete frame.
 // The visitor must keep changes private until the entire cut verifies.
 type JournalChanges struct {
-	root    string
-	log     walLog
-	headers map[string]journalSource
-	marker  storeio.TxnMarkerHeader
-	rows    []storeio.RecoveryBatchEntry
-	decoder storeio.ImageDecoder
+	root     string
+	log      walLog
+	headers  map[string]journalSource
+	marker   storeio.TxnMarkerHeader
+	rows     []storeio.RecoveryBatchEntry
+	decoder  storeio.ImageDecoder
+	inflater storeio.ImageInflater
 }
 
 type journalSource struct {
@@ -168,7 +169,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 			continue
 		}
 		for d := storeio.ImageDelta(payload); len(d) > 0; {
-			name, off, _, data, e := d.Take()
+			name, off, _, data, e := c.inflater.Take(&d)
 			if e != nil {
 				return e
 			}

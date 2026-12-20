@@ -317,6 +317,7 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 		return nil
 	}
+	var inflater storeio.ImageInflater
 	for l.pos.End < want.End {
 		if e = l.read(f); e != nil {
 			return e
@@ -336,11 +337,10 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 				return errWAL
 			}
 			for len(d) > 0 {
-				n, o, size, data, err := d.Take()
-				if err != nil {
-					return errWAL
-				}
-				if err = patch(string(n), int64(o), size, data); err != nil {
+				if err := inflater.Apply(&d, patch); err != nil {
+					if errors.Is(err, storeio.ErrJournalGap) {
+						return errWAL
+					}
 					return err
 				}
 			}
