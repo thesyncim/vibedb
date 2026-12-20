@@ -116,7 +116,7 @@ func transactionCodecCoordinatorPayload(t testing.TB) (distributedtxn.ID, []byte
 	id := transactionCodecID(3)
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 7, RecoveryDeadline: 99,
+		CatalogGeneration: 7, RecoveryLease: 99,
 		Targets: []distributedtxn.TransactionTargetRef{{
 			Distribution: []byte("dist"), Shard: []byte("shard-a"),
 			RoutingVersion: 9, AllocationGeneration: 10, OwnershipEpoch: 11,

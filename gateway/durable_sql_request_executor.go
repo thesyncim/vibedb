@@ -113,12 +113,14 @@ const (
 var ErrDurableSQLDirectIneligible = errors.New("gateway: SQL request requires coordinated execution")
 
 type DurableSQLRequestExecutorOptions struct {
-	LocalCommit        DirectCommitLookup
-	Planner            *Executor
-	ReplicatedData     *ReplicatedExecutor
-	Requests           *DurableRequestService
-	RecoveryPulseLimit uint8
-	PlanningLeaseSpan  uint64
+	LocalCommit    DirectCommitLookup
+	Planner        *Executor
+	ReplicatedData *ReplicatedExecutor
+	Requests       *DurableRequestService
+	// RecoveryLease is the recovery lease every coordinator record of the
+	// executor's requests carries; it must be positive.
+	RecoveryLease     time.Duration
+	PlanningLeaseSpan uint64
 	// SingleTargetFastPath enables explicit direct execution and prepared
 	// recipes. Execute itself always uses the coordinated issuer domain.
 	SingleTargetFastPath bool
@@ -132,7 +134,7 @@ type DurableSQLRequestExecutor struct {
 	planner           *Executor
 	data              *ReplicatedExecutor
 	requests          *DurableRequestService
-	recoveryPulses    uint8
+	recoveryLease     time.Duration
 	planningLeaseSpan uint64
 	singleFast        bool
 }
@@ -164,8 +166,7 @@ func NewDurableSQLRequestExecutor(
 ) (*DurableSQLRequestExecutor, error) {
 	if options.Planner == nil || options.Planner.catalog == nil ||
 		options.ReplicatedData == nil || options.Requests == nil ||
-		options.RecoveryPulseLimit == 0 ||
-		options.RecoveryPulseLimit > distributedtxn.MaxRecoveryPulses ||
+		options.RecoveryLease <= 0 ||
 		options.PlanningLeaseSpan == 0 ||
 		options.PlanningLeaseSpan > requestledger.MaxPlanningLeaseSpan {
 		return nil, ErrDurableSQLRequest
@@ -173,7 +174,7 @@ func NewDurableSQLRequestExecutor(
 	return &DurableSQLRequestExecutor{
 		localCommit: options.LocalCommit,
 		planner:     options.Planner, data: options.ReplicatedData, requests: options.Requests,
-		recoveryPulses: options.RecoveryPulseLimit, planningLeaseSpan: options.PlanningLeaseSpan,
+		recoveryLease: options.RecoveryLease, planningLeaseSpan: options.PlanningLeaseSpan,
 		singleFast: options.SingleTargetFastPath,
 	}, nil
 }
@@ -373,7 +374,7 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 	}
 	program, err := BuildDurableRequestLogicalProgram(DurableRequestLogicalProgramBuild{
 		Home: home, Key: key, Tenant: tenant, CatalogGeneration: lease.generation,
-		RecoveryDeadline:        int64(executor.recoveryPulses),
+		RecoveryLease:           int64(executor.recoveryLease),
 		PlanningLeaseSpan:       executor.planningLeaseSpan,
 		PlanningLeaseGeneration: home.TopologyGeneration,
 		PinEpoch:                home.TopologyGeneration, Targets: targets,

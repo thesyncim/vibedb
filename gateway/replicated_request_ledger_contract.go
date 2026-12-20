@@ -177,7 +177,7 @@ func durableRequestLogicalProgramBaseValid(program DurableRequestLogicalProgram)
 		identity.ID != durableRequestTransactionID(program.KeyDigest, program.RequestDigest) ||
 		identity.RetryHome == (replication.RetryHome{}) ||
 		identity.RetryHome != durableRequestRetryHome(program.KeyDigest, identity.ID) ||
-		identity.CatalogGeneration == 0 || identity.RecoveryDeadline <= 0 ||
+		identity.CatalogGeneration == 0 || identity.RecoveryLease <= 0 ||
 		len(program.Tenant) == 0 || len(program.Tenant) > replication.MaxIdentityBytes ||
 		program.KeyDigest == (replication.Digest{}) || program.RequestID == (replication.ID128{}) ||
 		program.RequestDigest == (replication.Digest{}) || len(program.Targets) == 0 ||
@@ -290,7 +290,7 @@ func durableRequestClockContractDigest(program DurableRequestLogicalProgram) rep
 	_, _ = hash.Write(byteview.Bytes(durableRequestClockDomain))
 	_, _ = hash.Write(program.KeyDigest[:])
 	_, _ = hash.Write(program.Identity.ID[:])
-	writeDurableRequestU64(hash, &scratch, uint64(program.Identity.RecoveryDeadline))
+	writeDurableRequestU64(hash, &scratch, uint64(program.Identity.RecoveryLease))
 	return sumDurableRequestDigest(hash)
 }
 
@@ -415,7 +415,7 @@ func writeDurableRequestIdentity(
 	_, _ = hash.Write(identity.ID[:])
 	_, _ = hash.Write(identity.RetryHome[:])
 	writeDurableRequestU64(hash, scratch, identity.CatalogGeneration)
-	writeDurableRequestU64(hash, scratch, uint64(identity.RecoveryDeadline))
+	writeDurableRequestU64(hash, scratch, uint64(identity.RecoveryLease))
 	writeDurableRequestU64(hash, scratch, uint64(identity.CoordinatorOrdinal))
 }
 

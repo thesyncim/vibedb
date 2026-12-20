@@ -112,7 +112,7 @@ func TestDirectSQLDataRefusalKeepsItsReasonToTheClient(t *testing.T) {
 		}
 		executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 			Planner: planner, ReplicatedData: data, Requests: service,
-			RecoveryPulseLimit: 3, PlanningLeaseSpan: 64, SingleTargetFastPath: true,
+			RecoveryLease: time.Second, PlanningLeaseSpan: 64, SingleTargetFastPath: true,
 		})
 		if err != nil {
 			t.Fatal(err)

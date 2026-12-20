@@ -43,9 +43,6 @@ const (
 	// coordinator's nearly-1-MiB command bound.
 	MaxSingleTargetControlBytes = replicatedCommandHeaderBytes +
 		MaxIntentScopes*8 + replicatedCommandChecksumBytes
-	// MaxRecoveryPulses bounds both replicated work and journal retention for
-	// one abandoned coordinator. The shipped protocol uses this exact limit.
-	MaxRecoveryPulses = uint8(3)
 )
 
 var replicatedCommandMagic = [4]byte{'V', 'T', 'R', 'C'}
@@ -89,11 +86,10 @@ const (
 	// ReplicatedApplySingleTarget is the terminal one-proposal lane for a
 	// request whose complete mutation set belongs to one Raft group.
 	ReplicatedApplySingleTarget
-	// ReplicatedPulseCoordinator advances the bounded logical recovery lease.
-	// It never changes the transaction revision or decision; a later abort is
-	// authorized only after the durable pulse reaches the coordinator record's
-	// recovery limit.
-	ReplicatedPulseCoordinator
+	// replicatedRetiredPulseCoordinator is the slot of the retired logical
+	// recovery pulse. No command carries it: a non-interactive coordinator's
+	// liveness is its recovery lease (CoordinatorRecord.RecoveryLease).
+	replicatedRetiredPulseCoordinator
 	// ReplicatedStagePrepareTargetPage stages one page of a paged target
 	// without voting. Page zero creates the target control unless it rides in
 	// the coordinator begin. The last page is a ReplicatedStagePrepareTarget
@@ -230,10 +226,6 @@ type ReplicatedCommand struct {
 	PayloadKind      ReplicatedPayloadKind
 	Payload          []byte
 	Target           TransactionTargetStage
-	// RecoveryPulse is populated only by ReplicatedPulseCoordinator and is the
-	// exact next durable pulse value. It occupies a previously reserved header
-	// byte, so the bounded command size is unchanged.
-	RecoveryPulse uint8
 	// ControllerEpoch is the monotonic logical execution-pin lease epoch. Every
 	// transaction transition carries it together with the immutable aggregate
 	// pin digest so target apply can reject a stale controller locally.
@@ -572,7 +564,6 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 	binary.LittleEndian.PutUint64(out[80:88], command.Target.CoordinatorAllocation)
 	copy(out[88:120], command.Target.MutationDigest[:])
 	out[120] = command.Target.BucketBits
-	out[121] = command.RecoveryPulse
 	binary.LittleEndian.PutUint16(out[122:124], uint16(len(command.Target.IntentScopes)))
 	binary.LittleEndian.PutUint32(out[124:128], command.Target.TargetOrdinal)
 	binary.LittleEndian.PutUint64(out[128:136], command.ControllerEpoch)
@@ -676,7 +667,6 @@ func ValidateReplicatedCommand(src []byte) error {
 	operation := ReplicatedOperation(src[6])
 	payloadKind := ReplicatedPayloadKind(src[7])
 	expectedRevision := binary.LittleEndian.Uint64(src[24:32])
-	recoveryPulse := src[121]
 	controllerEpoch := binary.LittleEndian.Uint64(src[128:136])
 	var executionPinDigest Digest
 	copy(executionPinDigest[:], src[136:168])
@@ -704,8 +694,8 @@ func ValidateReplicatedCommand(src []byte) error {
 		(creation && expectedRevision != 0) || (!creation && expectedRevision == 0) {
 		return ErrCorrupt
 	}
-	if (operation == ReplicatedPulseCoordinator) != (recoveryPulse != 0) ||
-		recoveryPulse > MaxRecoveryPulses {
+	if src[121] != 0 {
+		// The retired pulse byte is reserved.
 		return ErrCorrupt
 	}
 	if replicatedCommandCarriesTarget(operation, expectedRevision) {
@@ -779,7 +769,10 @@ func OpenReplicatedCommandInto(src []byte, scopes []IntentScope) (ReplicatedComm
 	view.Target.CoordinatorAllocation = binary.LittleEndian.Uint64(src[80:88])
 	copy(view.Target.MutationDigest[:], src[88:120])
 	view.Target.BucketBits = src[120]
-	view.RecoveryPulse = src[121]
+	if src[121] != 0 {
+		// The retired recovery pulse byte is reserved.
+		return ReplicatedCommandView{}, ErrCorrupt
+	}
 	view.Target.TargetOrdinal = binary.LittleEndian.Uint32(src[124:128])
 	view.ControllerEpoch = binary.LittleEndian.Uint64(src[128:136])
 	copy(view.ExecutionPinDigest[:], src[136:168])
@@ -840,10 +833,6 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 	}
 	if !ok || command.Role != wantRole || command.PayloadKind != wantPayload ||
 		(creation && command.ExpectedRevision != 0) || (!creation && command.ExpectedRevision == 0) {
-		return ErrCorrupt
-	}
-	if (command.Operation == ReplicatedPulseCoordinator) != (command.RecoveryPulse != 0) ||
-		command.RecoveryPulse > MaxRecoveryPulses {
 		return ErrCorrupt
 	}
 	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
@@ -1062,8 +1051,6 @@ func replicatedOperationShape(operation ReplicatedOperation) (
 ) {
 	switch operation {
 	case ReplicatedCommitCoordinator, ReplicatedAbortCoordinator:
-		return ReplicatedRoleCoordinator, ReplicatedPayloadNone, false, true
-	case ReplicatedPulseCoordinator:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadNone, false, true
 	case ReplicatedRetireCoordinator:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadRetirement, false, true

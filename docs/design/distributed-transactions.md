@@ -145,10 +145,12 @@ cancellation remains cancellation. See the [reservation code](../../gateway/repl
 Each group also limits resident transaction state to 128 MiB. The
 manifest can span pages.
 
-The older `vibedb-shard serve` path journals its coordinator and uses
-logical recovery pulses. [The journal test](../../internal/distributedtxn/journal_compact_test.go)
-checks that a staged coordinator retains its pulse count after compaction
-and reopen.
+The older `vibedb-shard serve` path journals its coordinator. A recoverer may
+abort a staged coordinator only after the coordinator's recovery lease
+(`RecoveryLease` in its record) has expired. Each step the owner journals
+renews the lease. The lease check writes nothing, and a reopened journal
+starts a full lease. [The journal test](../../internal/distributedtxn/journal_test.go)
+covers this.
 
 ## Limitations
 
@@ -181,7 +183,7 @@ and reopen.
 | Both groups commit one transaction at one timestamp. | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` in [owner_rf3_commit_timestamp_test.go](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) |
 | A prepare that meets another transaction's intent votes no. | `TestTransactionFusedPrepareMeetingForeignIntentVotesNo` in [transaction_intent_conflict_test.go](../../internal/replicatedstate/transaction_intent_conflict_test.go) |
 | The read-only checks hold intents and change no row. | `TestTransactionCheckKindsHoldIntentsAndChangeNoRow` |
-| A staged coordinator keeps its recovery pulse count across compaction and reopen. | [journal_compact_test.go](../../internal/distributedtxn/journal_compact_test.go) |
+| The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 
 ## Source map
 

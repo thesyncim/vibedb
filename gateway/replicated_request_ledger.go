@@ -399,7 +399,7 @@ type ReplicatedTransactionIdentity struct {
 	ID                 distributedtxn.ID
 	RetryHome          replication.RetryHome
 	CatalogGeneration  uint64
-	RecoveryDeadline   int64
+	RecoveryLease      int64
 	CoordinatorOrdinal uint32
 }
 

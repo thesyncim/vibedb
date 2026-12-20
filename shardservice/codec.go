@@ -602,7 +602,7 @@ func validateTransactionRequest(tx *TransactionRequest, cacheDecodedMeta bool) e
 		return errBadTransaction
 	}
 	if tx.Operation == TransactionNone {
-		if !tx.ID.IsZero() || tx.Revision != 0 || tx.RecoveryPulse != 0 || tx.SegmentIndex != 0 || len(tx.Record) != 0 ||
+		if !tx.ID.IsZero() || tx.Revision != 0 || tx.SegmentIndex != 0 || len(tx.Record) != 0 ||
 			len(tx.ManifestSegment) != 0 {
 			return errBadTransaction
 		}
@@ -610,10 +610,6 @@ func validateTransactionRequest(tx *TransactionRequest, cacheDecodedMeta bool) e
 	}
 	if !tx.Operation.valid() {
 		return errBadEnum
-	}
-	if (tx.Operation == TransactionPulseCoordinator) != (tx.RecoveryPulse != 0) ||
-		tx.RecoveryPulse > distributedtxn.MaxRecoveryPulses {
-		return errBadTransaction
 	}
 	if tx.Operation.stages() {
 		if !tx.ID.IsZero() || tx.Revision != 0 || tx.SegmentIndex != 0 || len(tx.Record) == 0 ||
@@ -691,7 +687,7 @@ func validateTransactionRequest(tx *TransactionRequest, cacheDecodedMeta bool) e
 func validateTransactionReply(tx TransactionReply) error {
 	if tx.Role == TransactionRoleNone {
 		if !tx.ID.IsZero() || tx.Revision != 0 ||
-			tx.RecoveryPulse != 0 ||
+			tx.RecoveryExpired ||
 			tx.CoordinatorState != distributedtxn.CoordinatorInvalid ||
 			tx.TargetState != distributedtxn.TargetInvalid ||
 			tx.RecordKind != TransactionRecordNone || tx.SegmentIndex != 0 || len(tx.Record) != 0 {
@@ -743,7 +739,7 @@ func validateTransactionReply(tx TransactionReply) error {
 			return errBadTransaction
 		}
 	case TransactionRoleTarget:
-		if tx.RecoveryPulse != 0 || tx.TargetState < distributedtxn.TargetStaged ||
+		if tx.RecoveryExpired || tx.TargetState < distributedtxn.TargetStaged ||
 			tx.TargetState > distributedtxn.TargetReleased ||
 			tx.CoordinatorState != distributedtxn.CoordinatorInvalid {
 			return errBadTransaction
@@ -1369,9 +1365,6 @@ func transactionRequestBytes(request TransactionRequest) int {
 		total += 16 + 4
 	default:
 		total += 16 + 8
-		if request.Operation == TransactionPulseCoordinator {
-			total++
-		}
 	}
 	return total
 }
@@ -1666,9 +1659,6 @@ func encodeTransactionRequest(e *encbuf, tx TransactionRequest) {
 	}
 	e.fixed16(tx.ID)
 	e.u64(tx.Revision)
-	if tx.Operation == TransactionPulseCoordinator {
-		e.u8(tx.RecoveryPulse)
-	}
 }
 
 func decodeTransactionRequest(d *deccur) (TransactionRequest, error) {
@@ -1693,9 +1683,6 @@ func decodeTransactionRequest(d *deccur) (TransactionRequest, error) {
 	} else {
 		tx.ID = distributedtxn.ID(d.fixed16())
 		tx.Revision = d.u64()
-		if tx.Operation == TransactionPulseCoordinator {
-			tx.RecoveryPulse = d.u8()
-		}
 	}
 	if d.bad() {
 		return TransactionRequest{}, d.why
@@ -1710,7 +1697,11 @@ func encodeTransactionReply(e *encbuf, tx TransactionReply) {
 	e.u8(uint8(tx.Role))
 	e.fixed16(tx.ID)
 	e.u64(tx.Revision)
-	e.u8(tx.RecoveryPulse)
+	if tx.RecoveryExpired {
+		e.u8(1)
+	} else {
+		e.u8(0)
+	}
 	if tx.Role == TransactionRoleCoordinator {
 		e.u8(uint8(tx.CoordinatorState))
 	} else {
@@ -1728,7 +1719,11 @@ func decodeTransactionReply(d *deccur) (TransactionReply, error) {
 	}
 	tx.ID = distributedtxn.ID(d.fixed16())
 	tx.Revision = d.u64()
-	tx.RecoveryPulse = d.u8()
+	expired := d.u8()
+	if expired > 1 {
+		return TransactionReply{}, errBadPresence
+	}
+	tx.RecoveryExpired = expired == 1
 	state := d.u8()
 	if tx.Role == TransactionRoleCoordinator {
 		tx.CoordinatorState = distributedtxn.CoordinatorState(state)

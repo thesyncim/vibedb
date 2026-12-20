@@ -576,7 +576,7 @@ func buildReplicatedTransactionPerformanceSchedule(
 
 	coordinator := distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 1, RecoveryDeadline: 1, Targets: refs,
+		CatalogGeneration: 1, RecoveryLease: 1, Targets: refs,
 	}
 	target.TargetOrdinal = 0
 	if targets <= distributedtxn.MaxInlineTargets {
@@ -620,7 +620,7 @@ func buildReplicatedTransactionPerformanceSchedule(
 		manifest, appendErr := distributedtxn.AppendManifestCoordinator(
 			nil, distributedtxn.ManifestCoordinatorRecord{
 				ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-				CatalogGeneration: 1, RecoveryDeadline: 1, Manifest: descriptor,
+				CatalogGeneration: 1, RecoveryLease: 1, Manifest: descriptor,
 			},
 		)
 		if appendErr != nil {

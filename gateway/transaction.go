@@ -672,7 +672,7 @@ func (e *Executor) executeTransaction(
 	coordinatorRecord := distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: transactionInitialRevision,
 		CatalogGeneration: snapshot.Generation(),
-		RecoveryDeadline:  int64(distributedtxn.MaxRecoveryPulses),
+		RecoveryLease:     int64(DefaultInteractiveTxnLease),
 		Targets:           refs,
 	}
 	stager := gatewayCoordinatorStager{

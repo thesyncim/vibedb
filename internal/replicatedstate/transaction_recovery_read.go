@@ -114,7 +114,6 @@ type TransactionRecoveryRecord struct {
 	TargetOrdinal       uint32
 	CoordinatorDecision distributedtxn.CoordinatorState
 	ManifestPage        uint32
-	RecoveryPulse       uint8
 	// PrepareTimestamp is a target's prepare timestamp, empty for a
 	// coordinator. CommitTimestamp is a coordinator's decided commit
 	// timestamp, or the one a target's rows were published at.
@@ -620,7 +619,6 @@ func transactionRecoveryRecord(control TransactionControl) TransactionRecoveryRe
 		CancellationWitness: control.CancellationWitness,
 		TargetOrdinal:       control.TargetOrdinal,
 		CoordinatorDecision: control.CoordinatorDecision,
-		RecoveryPulse:       control.RecoveryPulse,
 		PrepareTimestamp:    control.PrepareTimestamp,
 		CommitTimestamp:     control.CommitTimestamp,
 		Paged:               control.Paged,

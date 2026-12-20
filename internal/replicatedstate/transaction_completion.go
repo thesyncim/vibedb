@@ -358,8 +358,6 @@ func transactionHistoricalRetryExact(
 	case distributedtxn.ReplicatedAbortCoordinator:
 		return control.CoordinatorDecision == distributedtxn.CoordinatorAborted &&
 			transactionCoordinatorDecisionExpected(control) == command.ExpectedRevision, ResultApplied, nil
-	case distributedtxn.ReplicatedPulseCoordinator:
-		return control.RecoveryPulse >= command.RecoveryPulse, ResultApplied, nil
 	case distributedtxn.ReplicatedBeginInteractiveCoordinator:
 		// The stable creation digest excludes the stamped expiry, so it
 		// equals the begin payload's digest for the record's whole life.

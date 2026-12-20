@@ -294,7 +294,7 @@ func rf3TransactionCoordinatorRecord(
 	copy(witness[:], authority[:len(witness)])
 	record, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 1, RecoveryDeadline: int64(distributedtxn.MaxRecoveryPulses),
+		CatalogGeneration: 1, RecoveryLease: int64(time.Second),
 		Targets: []distributedtxn.TransactionTargetRef{{
 			Distribution: []byte(binding.Distribution), Shard: []byte(binding.Shard),
 			RoutingVersion:       binding.Authority.RoutingVersion,
@@ -405,7 +405,7 @@ func TestRF3TransactionCommandFixturesPreflight(t *testing.T) {
 	}
 	record := rf3TransactionCoordinatorRecord(t, base, fence, id, digest)
 	coordinator, err := distributedtxn.OpenCoordinator(record)
-	if err != nil || coordinator.RecoveryDeadline != int64(distributedtxn.MaxRecoveryPulses) {
+	if err != nil || coordinator.RecoveryLease != int64(time.Second) {
 		t.Fatalf("logical recovery budget: %+v, %v", coordinator, err)
 	}
 	retirement, err := distributedtxn.AppendReplicatedRetirementSummary(nil,

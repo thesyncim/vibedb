@@ -207,10 +207,12 @@ type CoordinatorRecord struct {
 	State             CoordinatorState
 	Revision          uint64
 	CatalogGeneration uint64
-	// RecoveryDeadline is the legacy field name for the bounded logical pulse
-	// limit. It is never a Unix timestamp and is interpreted only as 1..3.
-	RecoveryDeadline int64
-	Targets          []TransactionTargetRef
+	// RecoveryLease is the coordinator's recovery lease in nanoseconds. The
+	// coordinator's group stamps its expiry when it applies the begin, and
+	// every later transition of the coordinator's owner renews it. Recovery
+	// may abort a staging coordinator only after the expiry passed.
+	RecoveryLease int64
+	Targets       []TransactionTargetRef
 }
 
 // Coordinator record layout: 48-byte fixed header, packed target entries,
@@ -240,7 +242,7 @@ func AppendCoordinator(dst []byte, record CoordinatorRecord) ([]byte, error) {
 	binary.LittleEndian.PutUint16(out[6:8], uint16(len(record.Targets)))
 	binary.LittleEndian.PutUint64(out[8:16], record.Revision)
 	binary.LittleEndian.PutUint64(out[16:24], record.CatalogGeneration)
-	binary.LittleEndian.PutUint64(out[24:32], uint64(record.RecoveryDeadline))
+	binary.LittleEndian.PutUint64(out[24:32], uint64(record.RecoveryLease))
 	copy(out[32:48], record.ID[:])
 	cursor := coordinatorHeaderBytes
 	for i := range record.Targets {
@@ -293,7 +295,7 @@ func OpenCoordinatorInto(src []byte, targets []TransactionTargetRef) (Coordinato
 	record := CoordinatorRecord{
 		State: CoordinatorState(src[5]), Revision: binary.LittleEndian.Uint64(src[8:16]),
 		CatalogGeneration: binary.LittleEndian.Uint64(src[16:24]),
-		RecoveryDeadline:  int64(binary.LittleEndian.Uint64(src[24:32])),
+		RecoveryLease:     int64(binary.LittleEndian.Uint64(src[24:32])),
 		Targets:           targets,
 	}
 	copy(record.ID[:], src[32:48])

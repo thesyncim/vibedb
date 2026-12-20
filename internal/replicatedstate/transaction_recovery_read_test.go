@@ -240,7 +240,7 @@ func TestTransactionRecoveryReadManifestBeyondInlineTargetLimit(t *testing.T) {
 	}
 	coordinator, err := distributedtxn.AppendManifestCoordinator(nil, distributedtxn.ManifestCoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 1, RecoveryDeadline: 2, Manifest: descriptor,
+		CatalogGeneration: 1, RecoveryLease: 2, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +353,7 @@ func TestTransactionRecoveryReadFusedInitialManifestPacks(t *testing.T) {
 				distributedtxn.ManifestCoordinatorRecord{
 					ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
 					CatalogGeneration: fixture.binding.SchemaGeneration,
-					RecoveryDeadline:  1, Manifest: descriptor,
+					RecoveryLease:     1, Manifest: descriptor,
 				},
 			)
 			if err != nil {

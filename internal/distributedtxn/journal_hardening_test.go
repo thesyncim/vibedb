@@ -30,7 +30,7 @@ func stageManifestForHardening(
 	t.Helper()
 	raw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: id, State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 1, RecoveryDeadline: 1, Manifest: descriptor,
+		CatalogGeneration: 1, RecoveryLease: 1, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -227,9 +227,8 @@ func TestJournalControlReserveCompletesCleanupAtAdmissionEdge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserved retire = %v", err)
 	}
-	const unusedRecoveryPulseReserve = uint64(3 * (journalEntryHeaderBytes + 4))
 	if retired.Revision != 3 ||
-		j.retainedBytes != MaxRetainedJournalBytes-unusedRecoveryPulseReserve ||
+		j.retainedBytes != MaxRetainedJournalBytes ||
 		j.controlReserve != 0 || j.manifestBytes != 0 || j.manifests[id] != nil {
 		t.Fatalf("retired edge accounting = %+v usage=%+v", retired, j.Usage())
 	}

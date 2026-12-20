@@ -1312,7 +1312,7 @@ func durableFaultRequestWith(
 	slices.SortFunc(logical, compareDurableRequestLogicalTarget)
 	program, err := SealDurableRequestLogicalProgram(DurableRequestLogicalProgram{
 		Identity: ReplicatedTransactionIdentity{
-			CatalogGeneration: catalogGeneration, RecoveryDeadline: 1 << 60,
+			CatalogGeneration: catalogGeneration, RecoveryLease: 1 << 60,
 		},
 		Contract: DurableRequestExecutionContract{
 			ApplyContractDigest:          replication.Digest{0xa1},

@@ -13,7 +13,7 @@ func replicatedTestCoordinator(t testing.TB) []byte {
 	t.Helper()
 	payload, err := AppendCoordinator(nil, CoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100,
+		CatalogGeneration: 9, RecoveryLease: 100,
 		Targets: []TransactionTargetRef{{
 			Distribution: []byte("docs"), Shard: []byte("-80"),
 			RoutingVersion: 3, AllocationGeneration: 5, OwnershipEpoch: 7,
@@ -137,7 +137,7 @@ func TestReplicatedCoordinatorRecordGrammarsAndTransitions(t *testing.T) {
 	descriptor, pages := buildManifest(t, 2048)
 	manifestCoordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -188,36 +188,24 @@ func TestReplicatedCoordinatorRecordGrammarsAndTransitions(t *testing.T) {
 	}
 }
 
-func TestReplicatedCoordinatorRecoveryPulseUsesReservedByteCanonically(t *testing.T) {
-	id := testID()
-	command := ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedPulseCoordinator,
-		ID: id, ExpectedRevision: 9, PayloadKind: ReplicatedPayloadNone,
-		RecoveryPulse: 2,
+// The retired pulse operation slot and its header byte are refused.
+func TestReplicatedRetiredRecoveryPulseIsRefused(t *testing.T) {
+	command := fencedReplicatedTestCommand(ReplicatedCommand{
+		Role: ReplicatedRoleCoordinator, Operation: replicatedRetiredPulseCoordinator,
+		ID: testID(), ExpectedRevision: 9, PayloadKind: ReplicatedPayloadNone,
+	})
+	if _, err := AppendReplicatedCommand(nil, command); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("retired pulse err=%v", err)
 	}
-	command = fencedReplicatedTestCommand(command)
+	command.Operation = ReplicatedAbortCoordinator
 	raw, err := AppendReplicatedCommand(nil, command)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != replicatedCommandHeaderBytes+replicatedCommandChecksumBytes || raw[121] != 2 {
-		t.Fatalf("pulse command bytes=%d pulse=%d", len(raw), raw[121])
-	}
-	opened, err := OpenReplicatedCommand(raw)
-	if err != nil || opened.Role != command.Role || opened.Operation != command.Operation ||
-		opened.ID != command.ID || opened.ExpectedRevision != command.ExpectedRevision ||
-		opened.PayloadKind != command.PayloadKind || opened.RecoveryPulse != command.RecoveryPulse {
-		t.Fatalf("opened=%+v err=%v", opened.Command(), err)
-	}
-	invalid := command
-	invalid.RecoveryPulse = 0
-	if _, err = AppendReplicatedCommand(nil, invalid); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("zero pulse err=%v", err)
-	}
-	invalid = command
-	invalid.Operation = ReplicatedAbortCoordinator
-	if _, err = AppendReplicatedCommand(nil, invalid); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("pulse on abort err=%v", err)
+	raw[121] = 1
+	binary.LittleEndian.PutUint32(raw[len(raw)-4:], crc32.Checksum(raw[:len(raw)-4], castagnoli))
+	if _, err := OpenReplicatedCommand(raw); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("reserved pulse byte err=%v", err)
 	}
 }
 
@@ -270,7 +258,7 @@ func TestReplicatedCommandRejectsNonCanonicalAndMismatchedInputs(t *testing.T) {
 	descriptor, pages := buildManifest(t, 2048)
 	coordinator, appendErr := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: descriptor,
 	})
 	if appendErr != nil {
 		t.Fatal(appendErr)
@@ -340,7 +328,7 @@ func TestReplicatedCommandPreSizedAppendAllocatesZero(t *testing.T) {
 	}
 	manifestCoordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100,
+		CatalogGeneration: 9, RecoveryLease: 100,
 		Manifest: descriptor,
 	})
 	if err != nil {
@@ -448,7 +436,7 @@ func TestValidateReplicatedCommandAllocatesZero(t *testing.T) {
 	}
 	manifestCoordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -680,7 +668,7 @@ func TestManifestSegmentSequenceFusedPackingAndOrdinalBinding(t *testing.T) {
 
 	coordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -590,10 +590,10 @@ type ManifestCoordinatorRecord struct {
 	State             CoordinatorState
 	Revision          uint64
 	CatalogGeneration uint64
-	// RecoveryDeadline is the legacy field name for the bounded logical pulse
-	// limit. It is never compared with wall time.
-	RecoveryDeadline int64
-	Manifest         ManifestDescriptor
+	// RecoveryLease is the coordinator's recovery lease in nanoseconds; see
+	// CoordinatorRecord.RecoveryLease.
+	RecoveryLease int64
+	Manifest      ManifestDescriptor
 }
 
 func AppendManifestCoordinator(dst []byte, record ManifestCoordinatorRecord) ([]byte, error) {
@@ -608,7 +608,7 @@ func AppendManifestCoordinator(dst []byte, record ManifestCoordinatorRecord) ([]
 	out[4], out[5] = FormatVersion, byte(record.State)
 	binary.LittleEndian.PutUint64(out[8:16], record.Revision)
 	binary.LittleEndian.PutUint64(out[16:24], record.CatalogGeneration)
-	binary.LittleEndian.PutUint64(out[24:32], uint64(record.RecoveryDeadline))
+	binary.LittleEndian.PutUint64(out[24:32], uint64(record.RecoveryLease))
 	copy(out[32:48], record.ID[:])
 	appendManifestDescriptorTo(out[48:104], record.Manifest)
 	binary.LittleEndian.PutUint32(out[len(out)-4:], crc32.Checksum(out[:len(out)-4], castagnoli))
@@ -625,7 +625,7 @@ func OpenManifestCoordinator(src []byte) (ManifestCoordinatorRecord, error) {
 	record := ManifestCoordinatorRecord{
 		State: CoordinatorState(src[5]), Revision: binary.LittleEndian.Uint64(src[8:16]),
 		CatalogGeneration: binary.LittleEndian.Uint64(src[16:24]),
-		RecoveryDeadline:  int64(binary.LittleEndian.Uint64(src[24:32])),
+		RecoveryLease:     int64(binary.LittleEndian.Uint64(src[24:32])),
 		Manifest:          openManifestDescriptor(src[48:104]),
 	}
 	copy(record.ID[:], src[32:48])

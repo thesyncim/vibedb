@@ -49,7 +49,7 @@ func journalCoordinator(t testing.TB, id ID) []byte {
 	t.Helper()
 	raw, err := AppendCoordinator(nil, CoordinatorRecord{
 		ID: id, State: CoordinatorStaging, Revision: 1, CatalogGeneration: 9,
-		RecoveryDeadline: 3,
+		RecoveryLease: 3,
 		Targets: []TransactionTargetRef{
 			{Distribution: []byte("docs"), Shard: []byte("-40"), RoutingVersion: 9, AllocationGeneration: 4, OwnershipEpoch: 7,
 				MutationDigest: journalDigest(40), State: TargetStaged},
@@ -63,7 +63,20 @@ func journalCoordinator(t testing.TB, id ID) []byte {
 	return raw
 }
 
-func TestJournalCoordinatorRecoveryPulseIsDurableBoundedAndRevisionNeutral(t *testing.T) {
+// withJournalClock runs the journal's lease clock from *now for one test.
+func withJournalClock(t *testing.T, now *int64) {
+	t.Helper()
+	prior := journalNow
+	journalNow = func() int64 { return *now }
+	t.Cleanup(func() { journalNow = prior })
+}
+
+// The recovery lease check writes nothing and changes no revision. The
+// owner's steps renew the lease, a reopened journal starts a full lease,
+// and only a staging coordinator at its exact revision answers.
+func TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress(t *testing.T) {
+	now := int64(1_000)
+	withJournalClock(t, &now)
 	path := filepath.Join(t.TempDir(), "transactions.vtj")
 	j, err := OpenJournal(path)
 	if err != nil {
@@ -73,37 +86,50 @@ func TestJournalCoordinatorRecoveryPulseIsDurableBoundedAndRevisionNeutral(t *te
 	if _, err = j.StageCoordinator(journalCoordinator(t, id)); err != nil {
 		t.Fatal(err)
 	}
-	initialReserve := j.Usage().ControlReserveBytes
-	for pulse := uint8(1); pulse <= 3; pulse++ {
-		status, pulseErr := j.PulseCoordinator(id, 1, pulse)
-		if pulseErr != nil || status.Revision != 1 || status.RecoveryPulse != pulse ||
+	usage := j.Usage()
+	// journalCoordinator carries a 3ns lease.
+	for _, step := range []struct {
+		now     int64
+		expired bool
+	}{{1_000, false}, {1_003, false}, {1_004, true}, {1 << 40, true}} {
+		now = step.now
+		status, expired, err := j.RecoveryExpired(id, 1)
+		if err != nil || expired != step.expired || status.Revision != 1 ||
 			status.CoordinatorState != CoordinatorStaging {
-			t.Fatalf("pulse %d status=%+v err=%v", pulse, status, pulseErr)
-		}
-		duplicate, duplicateErr := j.PulseCoordinator(id, 1, pulse)
-		if duplicateErr != nil || duplicate != status {
-			t.Fatalf("duplicate pulse %d status=%+v err=%v", pulse, duplicate, duplicateErr)
-		}
-		wantReserve := initialReserve - uint64(pulse)*uint64(journalEntryHeaderBytes+4)
-		if got := j.Usage().ControlReserveBytes; got != wantReserve {
-			t.Fatalf("pulse %d reserve=%d want=%d", pulse, got, wantReserve)
+			t.Fatalf("at %d: status=%+v expired=%v err=%v", step.now, status, expired, err)
 		}
 	}
-	if _, err = j.PulseCoordinator(id, 1, 4); !errors.Is(err, ErrJournalConflict) {
-		t.Fatalf("pulse beyond immutable limit err=%v", err)
+	if got := j.Usage(); got != usage {
+		t.Fatalf("lease checks wrote: usage=%+v want %+v", got, usage)
+	}
+	if _, _, err = j.RecoveryExpired(id, 2); !errors.Is(err, ErrJournalConflict) {
+		t.Fatalf("stale revision err=%v", err)
+	}
+	if _, _, err = j.RecoveryExpired(journalID(92), 1); !errors.Is(err, ErrJournalNotFound) {
+		t.Fatalf("absent coordinator err=%v", err)
 	}
 	if err = j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	j, err = OpenJournal(path)
-	if err != nil {
+	now = 5_000
+	if j, err = OpenJournal(path); err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
-	status, found := j.CoordinatorStatus(id)
-	if !found || status.Revision != 1 || status.RecoveryPulse != 3 ||
-		status.CoordinatorState != CoordinatorStaging {
-		t.Fatalf("reopened pulse status=%+v found=%v", status, found)
+	if _, expired, err := j.RecoveryExpired(id, 1); err != nil || expired {
+		t.Fatalf("reopened lease expired=%v err=%v, want a full lease", expired, err)
+	}
+	now = 5_004
+	if _, expired, err := j.RecoveryExpired(id, 1); err != nil || !expired {
+		t.Fatalf("reopened lease after expiry expired=%v err=%v", expired, err)
+	}
+	if _, err = j.TransitionCoordinator(id, 1, CoordinatorAborted); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = j.RecoveryExpired(id, 2); !errors.Is(err, ErrJournalConflict) {
+		t.Fatalf("decided coordinator err=%v", err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -207,7 +233,7 @@ func TestJournalSegmentedManifestSealPagedRecovery(t *testing.T) {
 	identities := make([]byte, MaxManifestPageTargets*MaxShardIdentityBytes*2)
 	coordinatorRaw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: id, State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 3, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 3, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +341,7 @@ func TestJournalSegmentedManifestIncompleteBeginRecoversAndAborts(t *testing.T) 
 	id := journalID(121)
 	coordinatorRaw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: id, State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 3, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 3, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1202,7 +1228,7 @@ func TestJournalGroupCommitConcurrentManifestNearLimit(t *testing.T) {
 		coordIDs[i] = journalIDFromUint64(uint64(6000 + i))
 		raw, encErr := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 			ID: coordIDs[i], State: CoordinatorStaging, Revision: 1,
-			CatalogGeneration: 11, RecoveryDeadline: 99, Manifest: descriptor,
+			CatalogGeneration: 11, RecoveryLease: 99, Manifest: descriptor,
 		})
 		if encErr != nil {
 			t.Fatal(encErr)

@@ -35,7 +35,7 @@ func BenchmarkValidateFusedManifestCoordinator(b *testing.B) {
 	descriptor, pages := buildManifest(b, 17_000)
 	coordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: descriptor,
 	})
 	if err != nil {
 		b.Fatal(err)

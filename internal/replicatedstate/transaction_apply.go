@@ -219,10 +219,6 @@ func (m *Machine) planTransactionCommand(
 			plan, control, existing.TransactionControl, applied, commandDigest,
 			storageKey, systemSnapshot,
 		)
-	case distributedtxn.ReplicatedPulseCoordinator:
-		planned, err = m.planCoordinatorRecoveryPulse(
-			plan, control, existing.TransactionControl, applied, commandDigest, storageKey,
-		)
 	case distributedtxn.ReplicatedBeginInteractiveCoordinator:
 		planned, err = m.planInteractiveCoordinatorBegin(
 			plan, command, control, applied, commandDigest, storageKey,
@@ -309,30 +305,6 @@ func (m *Machine) planTransactionCommand(
 		}
 	}
 	return planned, nil
-}
-
-func (m *Machine) planCoordinatorRecoveryPulse(
-	plan transactionCommandPlan,
-	control distributedtxn.ReplicatedCommand,
-	existing TransactionControl,
-	applied uint64,
-	commandDigest replication.Digest,
-	controlKey [transactionControlStorageKeyBytes]byte,
-) (transactionCommandPlan, error) {
-	if distributedtxn.CoordinatorState(existing.State) != distributedtxn.CoordinatorStaging ||
-		existing.RecoveryPulse == math.MaxUint8 ||
-		control.RecoveryPulse != existing.RecoveryPulse+1 {
-		return transactionConflict(plan), nil
-	}
-	existing.RecoveryPulse = control.RecoveryPulse
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
-	encoded, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
-	plan.command.resultCode = ResultApplied
-	return plan, nil
 }
 
 func (m *Machine) planTargetAbortFence(

@@ -8,11 +8,13 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
+	"time"
 )
 
 var (
@@ -64,7 +66,9 @@ const (
 	journalManifestCoordinatorSeal
 	journalCompactedCoordinator
 	journalCompactedTarget
-	journalCoordinatorPulse
+	// journalRetiredPulse is the slot of the retired logical recovery pulse;
+	// a journal holding one is refused at replay.
+	journalRetiredPulse
 	journalInteractiveDecision
 	journalInteractiveDecisionResolved
 )
@@ -86,18 +90,23 @@ type Status struct {
 	CoordinatorState CoordinatorState
 	TargetState      TargetState
 	MutationDigest   Digest
-	RecoveryPulse    uint8
 }
 
 type journalRecord struct {
-	status        Status
-	stage         []byte
-	stageDigest   Digest
-	stageDigested bool
-	bucketBits    uint8
-	scopes        []IntentScope
-	manifest      ManifestDescriptor
-	hasManifest   bool
+	status Status
+	// recoveryExpiry is when a staging coordinator's recovery lease ends,
+	// in Unix nanoseconds of this process's clock. Staging the coordinator
+	// and each later step of its owner (a manifest segment, the seal) move
+	// it to now + RecoveryLease. It is not journaled: replay starts a full
+	// lease, which only delays recovery of a coordinator found staging.
+	recoveryExpiry int64
+	stage          []byte
+	stageDigest    Digest
+	stageDigested  bool
+	bucketBits     uint8
+	scopes         []IntentScope
+	manifest       ManifestDescriptor
+	hasManifest    bool
 }
 
 func (r *journalRecord) matchesStage(raw []byte) bool {
@@ -172,7 +181,6 @@ type journalCommitOp struct {
 	manifestDesc   ManifestDescriptor
 	coordNext      CoordinatorState
 	targetNext     TargetState
-	pulse          uint8
 	decisionTxnID  uint64
 	decisionStatus TxnDecisionStatus
 
@@ -191,27 +199,27 @@ type journalCommitOp struct {
 // in-memory index is published only after fsync succeeds, and a sync failure
 // poisons the handle for every waiter in the batch and all subsequent callers.
 type Journal struct {
-	mu               sync.RWMutex
-	file             *os.File
+	mu                  sync.RWMutex
+	file                *os.File
 	coordinators        map[ID]*journalRecord
 	targets             map[ID]*journalRecord
 	manifests           map[ID]*journalManifest
 	decisions           map[uint64]*journalDecisionRecord
 	unresolvedDecisions map[uint64]struct{}
 	maxDecisionTxnID    uint64
-	retainedBytes  uint64
-	manifestBytes  uint64
-	controlReserve uint64
-	sticky         error
-	closed         bool
-	closing        bool
-	draining       bool
-	barriers       int
-	globalBarriers int
-	barrierBits    uint8
-	barrierIndex   []barrierScope
-	barrierChanged chan struct{}
-	path           string
+	retainedBytes       uint64
+	manifestBytes       uint64
+	controlReserve      uint64
+	sticky              error
+	closed              bool
+	closing             bool
+	draining            bool
+	barriers            int
+	globalBarriers      int
+	barrierBits         uint8
+	barrierIndex        []barrierScope
+	barrierChanged      chan struct{}
+	path                string
 
 	// Group-commit flat-combining state (protected by mu).
 	flushing              bool
@@ -250,9 +258,9 @@ func coordinatorControlReserve(state CoordinatorState, manifest bool) uint64 {
 	switch state {
 	case CoordinatorStaging:
 		if manifest {
-			return journalEncodedEntryBytes(manifestDescriptorBytes) + transition*4
+			return journalEncodedEntryBytes(manifestDescriptorBytes) + transition
 		}
-		return transition * 5
+		return transition * 2
 	case CoordinatorCommitted, CoordinatorAborted:
 		return transition
 	default:
@@ -261,15 +269,33 @@ func coordinatorControlReserve(state CoordinatorState, manifest bool) uint64 {
 }
 
 func coordinatorStatusControlReserve(status Status, manifest bool) uint64 {
-	reserve := coordinatorControlReserve(status.CoordinatorState, manifest)
-	if status.CoordinatorState != CoordinatorStaging || status.RecoveryPulse == 0 {
-		return reserve
-	}
-	used := uint64(status.RecoveryPulse) * uint64(journalEntryHeaderBytes+4)
-	if used >= reserve {
+	return coordinatorControlReserve(status.CoordinatorState, manifest)
+}
+
+// journalNow is the journal's lease clock, in Unix nanoseconds.
+var journalNow = func() int64 { return time.Now().UnixNano() }
+
+// coordinatorStageLease is the recovery lease of a coordinator stage
+// record. Both stage formats carry it at bytes 24..32.
+func coordinatorStageLease(stage []byte) int64 {
+	if len(stage) < 32 {
 		return 0
 	}
-	return reserve - used
+	return int64(binary.LittleEndian.Uint64(stage[24:32]))
+}
+
+// renewRecoveryLocked moves a staging coordinator's recovery expiry to now
+// plus its lease, never lowering it.
+func renewRecoveryLocked(record *journalRecord, now int64) {
+	if record == nil || record.status.CoordinatorState != CoordinatorStaging {
+		return
+	}
+	lease := coordinatorStageLease(record.stage)
+	expiry := now + lease
+	if lease > 0 && expiry < now {
+		expiry = math.MaxInt64
+	}
+	record.recoveryExpiry = max(record.recoveryExpiry, expiry)
 }
 
 func targetControlReserve(state TargetState) uint64 {
@@ -637,11 +663,6 @@ func (j *Journal) replayEntry(
 		return j.replayCompactedCoordinator(id, revision, CoordinatorState(state), payload)
 	case journalCompactedTarget:
 		return j.replayCompactedTarget(id, revision, TargetState(state), payload)
-	case journalCoordinatorPulse:
-		if len(payload) != 0 {
-			return ErrCorrupt
-		}
-		return j.replayCoordinatorPulse(id, revision, state)
 	case journalInteractiveDecision:
 		return j.replayInteractiveDecision(id, revision, TxnDecisionStatus(state), payload)
 	case journalInteractiveDecisionResolved:
@@ -652,17 +673,6 @@ func (j *Journal) replayEntry(
 	default:
 		return ErrUnsupported
 	}
-}
-
-func (j *Journal) replayCoordinatorPulse(id ID, revision uint64, pulse uint8) error {
-	record := j.coordinators[id]
-	if record == nil || record.status.Revision != revision ||
-		record.status.CoordinatorState != CoordinatorStaging || pulse == 0 ||
-		pulse != record.status.RecoveryPulse+1 {
-		return ErrCorrupt
-	}
-	record.status.RecoveryPulse = pulse
-	return nil
 }
 
 // replayCompactedCoordinator restores a retired coordinator tombstone without
@@ -795,6 +805,7 @@ func (j *Journal) replayCoordinatorStage(raw []byte, record CoordinatorRecord) e
 			CoordinatorState: record.State},
 		stage: bytes.Clone(raw),
 	}
+	renewRecoveryLocked(j.coordinators[record.ID], journalNow())
 	return nil
 }
 
@@ -868,6 +879,7 @@ func (j *Journal) replayManifestCoordinatorStage(
 			CoordinatorState: record.State},
 		stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true,
 	}
+	renewRecoveryLocked(j.coordinators[record.ID], journalNow())
 	if j.manifests[record.ID] == nil {
 		j.manifests[record.ID] = &journalManifest{}
 	}
@@ -1319,6 +1331,7 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 			status: op.status,
 			stage:  bytes.Clone(op.raw),
 		}
+		renewRecoveryLocked(j.coordinators[op.id], journalNow())
 		j.controlReserve += op.reserve
 	case journalManifestSegment:
 		manifest := j.manifests[op.id]
@@ -1335,11 +1348,14 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		manifest.encodedBytes += op.manifest
 		manifest.segments = append(manifest.segments, bytes.Clone(op.raw))
 		j.manifestBytes += op.manifest
+		// A segment is its owner's progress.
+		renewRecoveryLocked(j.coordinators[op.id], journalNow())
 	case journalManifestCoordinatorStage:
 		j.coordinators[op.id] = &journalRecord{
 			status: op.status, stage: bytes.Clone(op.raw),
 			manifest: op.manifestDesc, hasManifest: true,
 		}
+		renewRecoveryLocked(j.coordinators[op.id], journalNow())
 		j.manifests[op.id] = &journalManifest{}
 		j.controlReserve += op.reserve
 	case journalManifestCoordinatorSeal:
@@ -1350,6 +1366,7 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		)
 		record.status.Revision++
 		record.status.CoordinatorState = op.coordNext
+		renewRecoveryLocked(record, journalNow())
 	case journalTargetStage:
 		j.targets[op.id] = &journalRecord{
 			status: op.status, stage: bytes.Clone(op.raw),
@@ -1368,11 +1385,6 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		if op.coordNext == CoordinatorRetired {
 			j.releaseManifestLocked(op.id)
 		}
-	case journalCoordinatorPulse:
-		const pulseBytes = uint64(journalEntryHeaderBytes + 4)
-		record := j.coordinators[op.id]
-		j.controlReserve -= pulseBytes
-		record.status.RecoveryPulse = op.pulse
 	case journalTargetTransition:
 		record := j.targets[op.id]
 		j.replaceControlReserveLocked(
@@ -1791,76 +1803,26 @@ func (j *Journal) TransitionCoordinator(id ID, expected uint64, next Coordinator
 	return nextStatus, nil
 }
 
-// PulseCoordinator advances one durable logical recovery observation without
-// changing the coordinator revision or decision. The immutable stage record
-// supplies the maximum pulse, so no caller or wall clock can widen the lease.
-func (j *Journal) PulseCoordinator(id ID, expected uint64, next uint8) (Status, error) {
-	j.mu.Lock()
-	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(0)); err != nil {
-		j.mu.Unlock()
-		return Status{}, err
+// RecoveryExpired reports whether staging coordinator id at revision
+// expected has outlived its recovery lease. It writes nothing: a recoverer
+// that finds the lease live retries later, and one that finds it expired
+// aborts through the ordinary coordinator transition, which still loses to
+// the owner's decision if that lands first.
+func (j *Journal) RecoveryExpired(id ID, expected uint64) (Status, bool, error) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.sticky != nil {
+		return Status{}, false, j.sticky
 	}
 	record := j.coordinators[id]
 	if record == nil {
-		j.mu.Unlock()
-		return Status{}, ErrJournalNotFound
+		return Status{}, false, ErrJournalNotFound
 	}
-	limit, err := coordinatorRecoveryPulseLimit(record.stage, record.hasManifest)
-	if err != nil {
-		j.mu.Unlock()
-		return Status{}, err
+	if record.status.Revision != expected || record.status.CoordinatorState != CoordinatorStaging ||
+		coordinatorStageLease(record.stage) <= 0 {
+		return Status{}, false, ErrJournalConflict
 	}
-	if record.status.Revision != expected ||
-		record.status.CoordinatorState != CoordinatorStaging || next == 0 ||
-		next > limit {
-		j.mu.Unlock()
-		return Status{}, ErrJournalConflict
-	}
-	if record.status.RecoveryPulse >= next {
-		status := record.status
-		j.mu.Unlock()
-		return status, nil
-	}
-	if next != record.status.RecoveryPulse+1 {
-		j.mu.Unlock()
-		return Status{}, ErrJournalConflict
-	}
-	const pulseBytes = uint64(journalEntryHeaderBytes + 4)
-	if j.controlReserve < pulseBytes {
-		j.mu.Unlock()
-		return Status{}, ErrCorrupt
-	}
-	nextStatus := record.status
-	nextStatus.RecoveryPulse = next
-	if err = j.commitOpAndUnlock(journalCommitOp{
-		kind:  journalCoordinatorPulse,
-		id:    id,
-		pulse: next,
-	}, next, expected, nil); err != nil {
-		return Status{}, err
-	}
-	return nextStatus, nil
-}
-
-func coordinatorRecoveryPulseLimit(stage []byte, manifest bool) (uint8, error) {
-	var deadline int64
-	if manifest {
-		record, err := OpenManifestCoordinator(stage)
-		if err != nil {
-			return 0, err
-		}
-		deadline = record.RecoveryDeadline
-	} else {
-		record, err := OpenCoordinator(stage)
-		if err != nil {
-			return 0, err
-		}
-		deadline = record.RecoveryDeadline
-	}
-	if deadline <= 0 || deadline > int64(MaxRecoveryPulses) {
-		return 0, ErrCorrupt
-	}
-	return uint8(deadline), nil
+	return record.status, journalNow() > record.recoveryExpiry, nil
 }
 
 func (j *Journal) TransitionTarget(id ID, expected uint64, next TargetState) (Status, error) {

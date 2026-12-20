@@ -50,7 +50,7 @@ func TestDurableSQLRequestExecutorFusesLoweringCreateAndTypedExecution(t *testin
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestDurableSQLRequestExecutorAdmitsAtomicMultiRowCrossShardInsert(t *testin
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestDurableSQLRequestExecutorReplaysOwnPreparedIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
-		Planner: planner, ReplicatedData: data, Requests: service, RecoveryPulseLimit: 3, PlanningLeaseSpan: 64})
+		Planner: planner, ReplicatedData: data, Requests: service, RecoveryLease: time.Second, PlanningLeaseSpan: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestDurableSQLComputedUpdateRetryRecoversRetainedProgramAfterReevaluationEr
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +245,7 @@ func TestDurableSQLRequestExecutorAdmitsAtomicFiniteCrossShardDelete(t *testing.
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -445,7 +445,7 @@ func TestDurableSQLRequestExecutorRejectsCatalogLedgerGenerationMixBeforeAdmissi
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)

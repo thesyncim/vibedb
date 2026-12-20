@@ -396,7 +396,7 @@ func fusedLocalBeginControl(
 	}
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: binding.SchemaGeneration, RecoveryLease: 1,
 		Targets: []distributedtxn.TransactionTargetRef{{
 			Distribution:         []byte(binding.Distribution),
 			Shard:                []byte(binding.Shard),
@@ -786,7 +786,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	}
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
 		Targets: []distributedtxn.TransactionTargetRef{targetRef},
 	})
 	if err != nil {
@@ -832,7 +832,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	wrongAuthority.AuthorityWitness[0] ^= 0xff
 	wrongPayload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
 		Targets: []distributedtxn.TransactionTargetRef{wrongAuthority},
 	})
 	if err != nil {
@@ -853,7 +853,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	}
 	zeroOtherPayload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
 		Targets: []distributedtxn.TransactionTargetRef{zeroOther, targetRef},
 	})
 	if err != nil {
@@ -905,33 +905,16 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 		fixture.machine.state.TransactionIntentRows != 1 {
 		t.Fatalf("fused begin accounting = %+v", fixture.machine.state)
 	}
-	pulse := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role:      distributedtxn.ReplicatedRoleCoordinator,
-		Operation: distributedtxn.ReplicatedPulseCoordinator, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-		RecoveryPulse: 1,
-	}, nil)
-	applyTransactionCommand(t, fixture.machine, 4, pulse)
-	coordinatorRaw, found, err = fixture.system.Table.AppendRaw(nil, coordinatorKey[:])
-	if err != nil || !found {
-		t.Fatalf("read pulsed coordinator: found=%v err=%v", found, err)
-	}
-	coordinator, err = OpenTransactionControl(coordinatorRaw)
-	if err != nil || coordinator.RecoveryPulse != 1 || coordinator.Revision != 1 ||
-		distributedtxn.CoordinatorState(coordinator.State) != distributedtxn.CoordinatorStaging {
-		t.Fatalf("logical pulse changed decision/revision: %+v err=%v", coordinator.TransactionControl, err)
-	}
-
 	commit := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
 		Operation: distributedtxn.ReplicatedCommitCoordinator, ID: id,
 		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
-	applyTransactionCommand(t, fixture.machine, 5, commit)
+	applyTransactionCommand(t, fixture.machine, 4, commit)
 	finish := transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
 		t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2, nil,
 	), nil)
-	applyTransactionCommand(t, fixture.machine, 6, finish)
+	applyTransactionCommand(t, fixture.machine, 5, finish)
 	retire := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
 		Operation: distributedtxn.ReplicatedRetireCoordinator, ID: id,
@@ -940,7 +923,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 			AffectedRows: 1, AffectedRowsValid: true,
 		}),
 	}, nil)
-	applyTransactionCommand(t, fixture.machine, 7, retire)
+	applyTransactionCommand(t, fixture.machine, 6, retire)
 	completion, _ := openTransactionCompletion(t, fixture.machine, begin)
 	if completion.ResultCode != ResultApplied {
 		t.Fatalf("retired fused begin result = %d", completion.ResultCode)
@@ -1057,7 +1040,7 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 	}
 	manifest, err := distributedtxn.AppendManifestCoordinator(nil, distributedtxn.ManifestCoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
 		Manifest: descriptor,
 	})
 	if err != nil {
@@ -1088,7 +1071,7 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 	zeroInitialCoordinator, err := distributedtxn.AppendManifestCoordinator(
 		nil, distributedtxn.ManifestCoordinatorRecord{
 			ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-			CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+			CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
 			Manifest: zeroInitialDescriptor,
 		},
 	)

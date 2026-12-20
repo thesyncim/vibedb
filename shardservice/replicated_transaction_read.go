@@ -226,7 +226,7 @@ func appendReplicatedTransactionRecoveryRecord(
 	}
 	dst[116] = byte(record.CoordinatorDecision)
 	binary.BigEndian.PutUint32(dst[117:121], record.ManifestPage)
-	dst[121] = record.RecoveryPulse
+	dst[121] = 0 // the retired recovery pulse, reserved
 	binary.BigEndian.PutUint64(dst[122:130], uint64(record.PrepareTimestamp.WallTime))
 	binary.BigEndian.PutUint32(dst[130:134], uint32(record.PrepareTimestamp.Logical))
 	binary.BigEndian.PutUint64(dst[134:142], uint64(record.CommitTimestamp.WallTime))
@@ -261,7 +261,7 @@ func openReplicatedTransactionRecoveryRecord(
 	}
 	record.CoordinatorDecision = distributedtxn.CoordinatorState(src[116])
 	record.ManifestPage = binary.BigEndian.Uint32(src[117:121])
-	record.RecoveryPulse = src[121]
+	// Byte 121 is the retired recovery pulse, reserved zero.
 	record.PrepareTimestamp = hlc.Timestamp{
 		WallTime: int64(binary.BigEndian.Uint64(src[122:130])),
 		Logical:  int32(binary.BigEndian.Uint32(src[130:134])),
@@ -364,9 +364,6 @@ func validReplicatedTransactionRecoveryRecord(
 			return false
 		}
 	} else {
-		if record.RecoveryPulse != 0 {
-			return false
-		}
 		state := distributedtxn.TargetState(record.State)
 		if record.CancellationWitness {
 			if state != distributedtxn.TargetReleased || record.Revision != 1 ||

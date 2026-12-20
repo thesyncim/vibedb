@@ -1152,7 +1152,7 @@ func TestTwoRealRF3GroupsExecuteFusedTwoTargetTransactionAcrossLeaderIsolation(t
 	coordinatorRecord, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
 		CatalogGeneration: uint64(cluster.groups[0].bases[leader0].Binding.Authority.SchemaGeneration),
-		RecoveryDeadline:  int64(distributedtxn.MaxRecoveryPulses), Targets: targets,
+		RecoveryLease:     int64(time.Second), Targets: targets,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1416,7 +1416,7 @@ func TestMultiGroupRF3CommandFixturesPreflight(t *testing.T) {
 	}
 	coordinator, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 13, RecoveryDeadline: int64(distributedtxn.MaxRecoveryPulses),
+		CatalogGeneration: 13, RecoveryLease: int64(time.Second),
 		Targets: []distributedtxn.TransactionTargetRef{{Distribution: []byte("orders-a"),
 			Shard: []byte("0000-7fff"), RoutingVersion: 17, AllocationGeneration: 7,
 			OwnershipEpoch: 11, AuthorityWitness: distributedtxn.AuthorityWitness{1},
