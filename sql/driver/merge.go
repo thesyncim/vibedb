@@ -208,6 +208,22 @@ func (c *conn) runMergeInternal(
 		}
 	}
 
+	// MERGE is one statement. As in PostgreSQL its BEFORE statement triggers
+	// fire before the source is read, once for each action type a WHEN
+	// clause names, in INSERT, UPDATE, DELETE order; the row actions below
+	// fire none of their own.
+	statementTriggers, err := mergeStatementTriggers(&stmt{conn: c}, targetMeta, m)
+	if err != nil {
+		rollbackMerge()
+		return 0, nil, nil, err
+	}
+	for i := range statementTriggers {
+		if err := statementTriggers[i].fireBefore(ctx); err != nil {
+			rollbackMerge()
+			return 0, nil, nil, err
+		}
+	}
+
 	// 1. Materialize source rows before mutating target.
 	srcArgs := sliceMergeArgs(args, m.SourceParamBase, m.SourceParamCount)
 	sourceDocs, err := c.materializeMergeSource(ctx, m, srcIsTable, srcArgs)
@@ -585,6 +601,14 @@ func (c *conn) runMergeInternal(
 		}
 	}
 
+	// AFTER statement triggers fire in the reverse order.
+	for i := len(statementTriggers) - 1; i >= 0; i-- {
+		if err := statementTriggers[i].fireAfter(ctx); err != nil {
+			rollbackMerge()
+			return 0, nil, nil, err
+		}
+	}
+
 	// Commit internal transaction or release internal savepoint.
 	if startedTx {
 		if err := internalTx.Commit(); err != nil {
@@ -824,6 +848,36 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string) ([][]
 	return docs, nil
 }
 
+// mergeStatementTriggers returns the statement trigger work of each action
+// type MERGE's WHEN clauses name, in INSERT, UPDATE, DELETE order.
+func mergeStatementTriggers(owner *stmt, meta *tableMeta, m *sqlast.MergeStmt) ([]dmlTriggers, error) {
+	var named sqlast.TriggerEvent
+	for i := range m.Clauses {
+		switch m.Clauses[i].Action {
+		case sqlast.MergeActionInsert:
+			named |= sqlast.TriggerInsert
+		case sqlast.MergeActionUpdate:
+			named |= sqlast.TriggerUpdate
+		case sqlast.MergeActionDelete:
+			named |= sqlast.TriggerDelete
+		}
+	}
+	var out []dmlTriggers
+	for _, event := range [...]sqlast.TriggerEvent{sqlast.TriggerInsert, sqlast.TriggerUpdate, sqlast.TriggerDelete} {
+		if named&event == 0 || !hasStatementTriggers(meta, event) {
+			continue
+		}
+		for i := range meta.Triggers {
+			if tr := &meta.Triggers[i]; tr.Transition && tr.matchesEvent(event) {
+				return nil, sqlast.NewFeatureNotSupportedError("", -1,
+					"MERGE into a table whose triggers reference transition tables is not supported")
+			}
+		}
+		out = append(out, newDMLTriggers(owner, meta, event, false))
+	}
+	return out, nil
+}
+
 func (c *conn) execMergeSubStmt(
 	ctx context.Context,
 	sqlText string,
@@ -835,6 +889,7 @@ func (c *conn) execMergeSubStmt(
 		return nil, nil, err
 	}
 	defer subStmt.Close()
+	subStmt.mergeAction = true
 	namedArgs := make([]sqldriver.NamedValue, len(args))
 	for i := range args {
 		namedArgs[i] = sqldriver.NamedValue{Ordinal: i + 1, Value: args[i]}

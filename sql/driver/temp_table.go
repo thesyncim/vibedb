@@ -3073,7 +3073,7 @@ func (c *conn) execUpdateTemp(
 	c.temps.beforeWrite()
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
-	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
+	statement := actions && !s.mergeAction && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
 	if actions {
 		if (after || statement) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(tbl)
@@ -3379,7 +3379,7 @@ func (c *conn) execDeleteTemp(
 		return result{affected: int64(n)}, nil
 	}
 	after := actions && hasAfterTriggers(tbl.meta)
-	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerDelete)
+	statement := actions && !s.mergeAction && hasStatementTriggers(tbl.meta, sqlast.TriggerDelete)
 	var deferredDelete bool
 	if actions {
 		// Statement effects can write even when the filter matches no rows.
