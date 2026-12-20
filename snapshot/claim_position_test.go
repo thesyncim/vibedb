@@ -19,6 +19,7 @@ func TestClaimedPositionRequiresWinner(t *testing.T) {
 	pos := Position{Base: strings.Repeat("a", 64), End: 123, Digest: [32]byte{1}}
 	owner, loser := strings.Repeat("b", 64), strings.Repeat("c", 64)
 	poll := ClaimPoll{RecordPosition: true}
+	defer poll.Close()
 	if e := poll.TryClaim(ctx, h, pos, owner); e != ErrNotReady {
 		t.Fatal(e)
 	}
@@ -64,6 +65,7 @@ func BenchmarkClaimedPosition(b *testing.B) {
 	pos := Position{Base: strings.Repeat("a", 64), End: 123, Digest: [32]byte{1}}
 	owner := strings.Repeat("b", 64)
 	poll := ClaimPoll{RecordPosition: true}
+	defer poll.Close()
 	if e := poll.TryClaim(ctx, h, pos, owner); e != ErrNotReady {
 		b.Fatal(e)
 	}
@@ -97,6 +99,7 @@ func TestResumeClaimBoundToVerifiedCut(t *testing.T) {
 			end.Digest[0] = 2
 			owner, loser := strings.Repeat("b", 64), strings.Repeat("c", 64)
 			poll := ClaimPoll{RecordPosition: true}
+			defer poll.Close()
 			for _, cut := range []Position{start, end} {
 				if err := poll.TryClaim(ctx, h, cut, owner); err != ErrNotReady {
 					t.Fatal(err)
@@ -149,6 +152,7 @@ func BenchmarkVerifiedClaimPoll(b *testing.B) {
 	pos := Position{Base: strings.Repeat("a", 64), End: 1, Digest: [32]byte{1}}
 	owner := strings.Repeat("b", 64)
 	poll := ClaimPoll{RecordPosition: true}
+	defer poll.Close()
 	for _, mode := range []string{"unchanged", "advance"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
@@ -161,5 +165,74 @@ func BenchmarkVerifiedClaimPoll(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestClaimRegistrationReconnect(t *testing.T) {
+	ctx := t.Context()
+	owner := strings.Repeat("b", 64)
+	poll := ClaimPoll{RecordPosition: true}
+	defer poll.Close()
+	pos := Position{Base: strings.Repeat("a", 64), Digest: [32]byte{1}}
+	// Use independent sessions to ensure no prepared handle can write to
+	// the old connection, even with an identical name, owner and position.
+	for range 2 {
+		db := vibedb.OpenMemory()
+		defer db.Close()
+		if e := InitLedger(ctx, db); e != nil {
+			t.Fatal(e)
+		}
+		h := Handoff{Name: "move", Ledger: db}
+		start := pos.End
+		for i := range 32 {
+			pos.End = start + int64(i) + 1
+			if e := poll.TryClaim(ctx, h, pos, owner); e != ErrNotReady {
+				t.Fatal(e)
+			}
+		}
+		last := pos
+		for i := range 32 {
+			pos.End = start + int64(i) + 1
+			ticket, e := h.ticket(pos)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if state, e := h.state(ctx, ticket); e != nil || state != "ready" {
+				t.Fatalf("ticket %d: %s %v", pos.End, state, e)
+			}
+		}
+		if row, e := h.state(ctx, "rf3/"+owner); e != nil || row != last.String() {
+			t.Fatal(row, e)
+		}
+		pos.End--
+	}
+}
+
+func TestClaimRegistrationRejectsInterveningWrite(t *testing.T) {
+	ctx := t.Context()
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	if e := InitLedger(ctx, db); e != nil {
+		t.Fatal(e)
+	}
+	h := Handoff{Name: "move", Ledger: db}
+	p := Position{Base: strings.Repeat("a", 64), End: 1, Digest: [32]byte{1}}
+	owner := strings.Repeat("b", 64)
+	poll := ClaimPoll{RecordPosition: true}
+	defer poll.Close()
+	if e := poll.TryClaim(ctx, h, p, owner); e != ErrNotReady {
+		t.Fatal(e)
+	}
+	other := p
+	other.End = 10
+	if e := h.recordPosition(ctx, owner, other); e != nil {
+		t.Fatal(e)
+	}
+	p.End++
+	if e := poll.TryClaim(ctx, h, p, owner); e == nil || e == ErrNotReady {
+		t.Fatal("stale registration succeeded", e)
+	}
+	if got, e := h.state(ctx, "rf3/"+owner); e != nil || got != other.String() {
+		t.Fatal(got, e)
 	}
 }

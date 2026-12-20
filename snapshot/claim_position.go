@@ -33,7 +33,7 @@ func (h Handoff) recordPosition(ctx context.Context, owner string, p Position) e
 		if state != "ready" && state != "" {
 			return errors.New("cannot advance a released RF3 position")
 		}
-		result, e := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?", value, key, old)
+		result, e := h.Ledger.Exec(ctx, advancePositionSQL, value, key, old)
 		changed, err = result.RowsAffected, e
 	}
 	if err == nil && changed == 1 {

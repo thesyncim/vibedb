@@ -238,9 +238,23 @@ These Linux arm64 Docker runs exclude transport and Raft.
 
 Both builds recorded each verified position. The baseline scanned the
 ticket table for a conditional UPDATE. The current in-memory path looks
-up the key and checks the full predicate. A new position still costs
-about 45 kB of allocations. An unchanged position took a median of
-519 ns with 0 B/op and 0 allocations/op.
+up the key and checks the full predicate. With lookup alone,
+an advance allocated about 45 kB. An unchanged position took a median
+of 519 ns with 0 B/op and 0 allocations/op.
+
+On an Apple M4 Max (macOS arm64, two Go processors, SIMD enabled),
+the same advance benchmark measured these medians over three runs.
+
+| In-memory ledger | Time per advance | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Primary-key lookup alone (`637ebef94`) | 83.634 µs | 44,891 | 116 |
+| Reused plans, cursors and encoding buffers | 16.223 µs | 246 | 0 (rounded) |
+
+The poll still reads the previous ticket and conditionally updates the
+owner’s position. Each new ticket adds a row. Row storage and index
+growth account for most remaining bytes in the allocation profile.
+Call `ClaimPoll.Close` after the last poll to release prepared statements.
+These timings exclude voter startup, TLS and replication.
 
 `BenchmarkClaimedPosition` measured a median of 7.43 µs, 656 B/op and
 nine allocations in three Linux arm64 Docker runs. This reads the

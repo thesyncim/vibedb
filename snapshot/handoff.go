@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -32,7 +33,9 @@ var (
 	ErrSuperseded = errors.New("another standby owns the handoff")
 )
 
-func (h Handoff) ticket(p Position) (string, error) {
+func (h Handoff) ticket(p Position) (string, error) { return h.encodeTicket(p, nil) }
+
+func (h Handoff) encodeTicket(p Position, r *claimRegistration) (string, error) {
 	if h.Ledger == nil || h.Name == "" {
 		return "", errors.New("expected a named handoff and ledger")
 	}
@@ -53,6 +56,10 @@ func (h Handoff) ticket(p Position) (string, error) {
 	hash.Write([]byte{0})
 	hash.Write(p.appendTo(buf[:0]))
 	var sum [sha256.Size]byte
+	if r != nil {
+		hex.Encode(r.ticketBuf[:], hash.Sum(sum[:0]))
+		return byteview.String(r.ticketBuf[:]), nil
+	}
 	hex.Encode(buf[:64], hash.Sum(sum[:0]))
 	return string(buf[:64]), nil
 }
@@ -259,6 +266,7 @@ type ClaimPoll struct {
 	// advertising readiness. Only use with a unique, durable RF3 owner.
 	RecordPosition bool
 	recordedOwner  string
+	registration   *claimRegistration
 	name           string
 	pos            Position
 	ticket         string
@@ -270,18 +278,27 @@ func (poll *ClaimPoll) TryClaim(ctx context.Context, h Handoff, p Position, owne
 	if !validSnapshotID(owner) {
 		return errors.New("invalid candidate ID")
 	}
+	if r := poll.registration; r != nil && (r.db != h.Ledger || !poll.RecordPosition) {
+		// The old connection may have failed. Never reuse its handles.
+		_ = poll.Close()
+	}
 	if poll.name != h.Name || poll.pos != p || poll.ticket == "" || h.Ledger == nil {
-		ticket, err := h.ticket(p)
+		poll.ticket = ""
+		ticket, err := h.encodeTicket(p, poll.registration)
 		if err != nil {
 			return err
 		}
 		poll.name, poll.pos, poll.ticket = h.Name, p, ticket
 		poll.recordedOwner = ""
-		poll.read.args[0] = ticket
+		if poll.registration != nil {
+			poll.read.args[0] = &poll.ticket
+		} else {
+			poll.read.args[0] = ticket
+		}
 	}
 	ticket := poll.ticket
-	if poll.RecordPosition && poll.recordedOwner != owner {
-		if err := h.recordPosition(ctx, owner, p); err != nil {
+	if poll.RecordPosition && (poll.registration == nil || poll.recordedOwner != owner) {
+		if err := poll.register(ctx, h, owner, p); err != nil {
 			return err
 		}
 		poll.recordedOwner = owner
@@ -291,7 +308,7 @@ func (poll *ClaimPoll) TryClaim(ctx context.Context, h Handoff, p Position, owne
 		return err
 	}
 	if state == "" {
-		result, insertErr := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'ready')", ticket)
+		result, insertErr := poll.insertReady(ctx, h, ticket)
 		if insertErr == nil && result.RowsAffected == 1 {
 			return ErrNotReady
 		}

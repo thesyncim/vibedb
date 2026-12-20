@@ -16,9 +16,19 @@ import (
 type columnUpdateScratch struct {
 	doc     []byte
 	tape    []vibejson.IndexEntry
-	scalar  [4][64]byte
+	scalar  [256]byte
 	matched bool
 	visit   func([]byte, []byte) error
+}
+
+// A single assignment can use the entire inline area. Limit capacity
+// for multiple assignments so append cannot overwrite a sibling value.
+func (w *columnUpdateScratch) scalarBuf(i, n int) []byte {
+	if w == nil || i >= 4 {
+		return nil
+	}
+	width := len(w.scalar) / min(4, n)
+	return w.scalar[i*width : i*width : (i+1)*width]
 }
 
 func (w *columnUpdateScratch) match(_, _ []byte) error { w.matched = true; return nil }

@@ -402,10 +402,7 @@ func applyColumnAssignmentsInto(
 			expression++
 			value = cell.JSON()
 			if cell.Kind() == query.TypeNumber {
-				var buf []byte
-				if scratch != nil && i < len(scratch.scalar) {
-					buf = scratch.scalar[i][:0]
-				}
+				buf := scratch.scalarBuf(i, len(assignments))
 				if integer, ok := canonicalComputedIntegerInto(
 					buf, value, maxBytes,
 				); ok {
@@ -442,10 +439,7 @@ func applyColumnAssignmentsInto(
 			}
 		} else {
 			var err error
-			var buf []byte
-			if scratch != nil && i < len(scratch.scalar) {
-				buf = scratch.scalar[i][:0]
-			}
+			buf := scratch.scalarBuf(i, len(assignments))
 			value, err = encodeAssignmentScalarInto(buf, assignments[i].Value, args, meta, assignments[i].Column)
 			if err != nil {
 				return nil, err
@@ -1040,7 +1034,7 @@ func validateColumnAssignmentBindings(
 	assignments []sqlast.UpdateAssignment,
 	args []any,
 ) error {
-	var buf [64]byte
+	var buf [256]byte
 	for i := range assignments {
 		if assignments[i].Expr != nil {
 			if assignments[i].Value.Kind != sqlast.OperandExpression {
