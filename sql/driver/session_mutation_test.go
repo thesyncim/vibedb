@@ -135,3 +135,121 @@ func TestTransactionMutationScratch(t *testing.T) {
 		})
 	}
 }
+
+// Keep values beyond Go's small integer box cache. A caller-owned slot
+// should not force the variadic argument slice onto the heap.
+func TestSessionExecBoundMutationAllocs(t *testing.T) {
+	s := NewMemorySession()
+	defer s.Close()
+	ctx := t.Context()
+	if _, err := s.Exec(ctx, "CREATE TABLE m (id BIGINT PRIMARY KEY, n BIGINT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(ctx, "INSERT INTO m(id,n) VALUES (1,0)"); err != nil {
+		t.Fatal(err)
+	}
+	n := int64(10000)
+	run := func() {
+		n++
+		if r, err := s.Exec(ctx, "UPDATE m SET n=? WHERE id=1", &n); err != nil || r.RowsAffected != 1 {
+			t.Fatal(r, err)
+		}
+	}
+	for range 16 {
+		run()
+	}
+	if a := testing.AllocsPerRun(100, run); a != 0 {
+		t.Fatalf("bound session update: %g allocations", a)
+	}
+	rows, err := s.Query(ctx, "SELECT n FROM m WHERE id=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("missing row")
+	}
+	if got, ok := rows.Cell(0).Int64(); !ok || got != n {
+		t.Fatalf("got %d, want %d", got, n)
+	}
+}
+
+func TestSessionExecPointPlanLifetime(t *testing.T) {
+	s := NewMemorySession()
+	defer s.Close()
+	ctx := t.Context()
+	const update = "UPDATE m SET n=? WHERE id=?"
+	run := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := s.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("CREATE TABLE m (id BIGINT PRIMARY KEY, n BIGINT)")
+	run("INSERT INTO m(id,n) VALUES (1,0),(2,0)")
+	run(update, 3, 1)
+	if s.writeScratch == nil || s.writeScratch.prepared.statement == nil {
+		t.Fatal("missing point plan")
+	}
+	run(update, 4, 2)
+	if _, err := s.Exec(ctx, update, 5); err == nil || s.writeScratch != nil {
+		t.Fatal("invalid binding kept plan", err)
+	}
+	run(update, 6, 1)
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	run(update, 7, 1)
+	if s.writeScratch != nil && s.writeScratch.prepared.statement != nil {
+		t.Fatal("transaction retained autocommit plan")
+	}
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Query(ctx, "SELECT n FROM m ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int64{6, 4} {
+		if !rows.Next() {
+			t.Fatal("missing row")
+		}
+		if got, ok := rows.Cell(0).Int64(); !ok || got != want {
+			t.Fatal(got, want)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run(update, 8, 2)
+	run("DROP TABLE m")
+	run("CREATE TABLE m (id BIGINT PRIMARY KEY, other BIGINT)")
+	if _, err := s.Exec(ctx, update, 9, 2); err == nil {
+		t.Fatal("used stale column after drop and recreate")
+	}
+}
+
+func BenchmarkSessionBoundPointUpdate(b *testing.B) {
+	s := NewMemorySession()
+	defer s.Close()
+	ctx := b.Context()
+	for _, q := range []string{"CREATE TABLE m (id BIGINT PRIMARY KEY, n BIGINT)", "INSERT INTO m(id,n) VALUES (1,0)"} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	n := int64(10000)
+	run := func() {
+		n++
+		if r, err := s.Exec(ctx, "UPDATE m SET n=? WHERE id=1", &n); err != nil || r.RowsAffected != 1 {
+			b.Fatal(r, err)
+		}
+	}
+	for range 16 {
+		run()
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}

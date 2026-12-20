@@ -620,6 +620,11 @@ func (s *Session) Close() error {
 		}
 	}
 	s.lastRead, s.lastSQL = nil, nil
+	if m := s.writeScratch; m != nil && m.prepared.statement != nil {
+		if err := m.prepared.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	s.writeScratch = nil
 	for prepared := range s.prepared {
 		if err := prepared.Close(); err != nil {
@@ -1152,6 +1157,12 @@ func (p *Prepared) Exec(ctx context.Context, values []any) (Result, error) {
 	if p != nil && p.backend != nil {
 		return p.backend.Exec(ctx, values)
 	}
+	return p.execLocal(ctx, values)
+}
+
+// Session-owned statements never dispatch to a backend. Keep the interface
+// call out of Session.Exec so its variadic argument slice can stay on stack.
+func (p *Prepared) execLocal(ctx context.Context, values []any) (Result, error) {
 	if err := p.usable(); err != nil {
 		return Result{}, p.fail(err)
 	}
@@ -1800,7 +1811,7 @@ func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, e
 	if err != nil {
 		return Result{}, err
 	}
-	result, err := p.Exec(ctx, args)
+	result, err := p.execLocal(ctx, args)
 	if closeErr := p.Close(); closeErr != nil {
 		return result, errors.Join(err, closeErr)
 	}

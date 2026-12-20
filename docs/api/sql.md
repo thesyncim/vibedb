@@ -158,9 +158,28 @@ Outside a transaction, a session can reuse its last direct `SELECT`.
 Identical SQL binds fresh arguments. Use `Prepare` if you alternate
 between queries. See [reuse thresholds](go-sql.md#values-and-limits).
 
-For short `INSERT`, `UPDATE` and `DELETE` calls outside a transaction,
-`Exec` can reuse parser and statement storage. It still parses and checks
-the SQL each time. Use `Prepare` to skip that work on repeated writes.
+For short `INSERT`, `UPDATE` and `DELETE` calls, `Exec` can reuse parser
+and statement storage. An in-memory session can also reuse the last
+simple primary-key `UPDATE` or `DELETE` plan in autocommit. The SQL text
+must match and the catalog must be unchanged. The session binds the
+current arguments on every call. In a transaction it prepares the
+statement again. Use `Prepare` for repeated writes across transactions.
+
+For a changing integer, pass a pointer to a variable you own. This
+avoids boxing each new number into an interface. Change the variable
+only between calls.
+
+```go
+var balance int64
+for _, next := range balances {
+    balance = next
+    if _, err := session.Exec(ctx,
+        "UPDATE accounts SET balance = ? WHERE id = 1", &balance); err != nil {
+        return err
+    }
+}
+```
+
 Each session keeps at most one write workspace. SQL over 2 KiB bypasses
 reuse, and the session discards parsers whose measured storage exceeds
 64 KiB. These thresholds do not limit statement size.

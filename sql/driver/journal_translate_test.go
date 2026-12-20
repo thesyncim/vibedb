@@ -382,3 +382,35 @@ func TestColumnarAcknowledgedCheckpointInGroup(t *testing.T) {
 		t.Fatal("lost subsequent mutation")
 	}
 }
+
+// A caller-owned changing scalar avoids boxing the id at each Exec.
+// Keep the original value benchmark to expose both caller costs.
+func BenchmarkColumnarPairBound(b *testing.B) {
+	s := pagedProcedureSession(b, true, 0)
+	ctx := b.Context()
+	for _, q := range []string{"CREATE TABLE first_col (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE second_col (id BIGINT PRIMARY KEY) USING columnar"} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	id := int64(10000)
+	insert := func() {
+		id++
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		for _, q := range []string{"INSERT INTO first_col (id) VALUES (?)", "INSERT INTO second_col (id) VALUES (?)"} {
+			if _, err := s.Exec(ctx, q, &id); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := s.Commit(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	insert()
+	b.ReportAllocs()
+	for b.Loop() {
+		insert()
+	}
+}
