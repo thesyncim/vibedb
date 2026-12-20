@@ -80,3 +80,86 @@ func BenchmarkClaimedPosition(b *testing.B) {
 		}
 	}
 }
+
+func TestResumeClaimBoundToVerifiedCut(t *testing.T) {
+	for _, release := range []string{"released", "fenced"} {
+		t.Run(release, func(t *testing.T) {
+			ctx := t.Context()
+			db := vibedb.OpenMemory()
+			defer db.Close()
+			if e := InitLedger(ctx, db); e != nil {
+				t.Fatal(e)
+			}
+			h := Handoff{Name: "move", Ledger: db}
+			start := Position{Base: strings.Repeat("a", 64), End: 12, Digest: [32]byte{1}}
+			end := start
+			end.End = 48
+			end.Digest[0] = 2
+			owner, loser := strings.Repeat("b", 64), strings.Repeat("c", 64)
+			poll := ClaimPoll{RecordPosition: true}
+			for _, cut := range []Position{start, end} {
+				if err := poll.TryClaim(ctx, h, cut, owner); err != ErrNotReady {
+					t.Fatal(err)
+				}
+				if _, err := h.ResumeClaim(ctx, owner, start); err != ErrNotReady {
+					t.Fatal("claimed without fence", err)
+				}
+			}
+			if err := h.recordPosition(ctx, owner, start); err == nil {
+				t.Fatal("regressed checkpoint")
+			}
+			if err := h.recordPosition(ctx, loser, end); err != nil {
+				t.Fatal(err)
+			}
+			ticket, _ := h.ticket(end)
+			if _, err := db.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ?", release, ticket); err != nil {
+				t.Fatal(err)
+			}
+			for _, invalid := range []Position{{Base: strings.Repeat("d", 64), End: 1}, {Base: end.Base, End: 49}, {Base: end.Base, End: 48, Digest: [32]byte{3}}} {
+				if _, err := h.ResumeClaim(ctx, owner, invalid); err == nil {
+					t.Fatal("accepted wrong checkpoint")
+				}
+			}
+			if state, e := h.state(ctx, ticket); e != nil || state != release {
+				t.Fatal(state, e)
+			}
+			for range 2 {
+				if got, e := h.ResumeClaim(ctx, owner, start); e != nil || got != end {
+					t.Fatal(got, e)
+				}
+			}
+			if _, e := h.ResumeClaim(ctx, loser, start); !errors.Is(e, ErrSuperseded) {
+				t.Fatal(e)
+			}
+			if e := poll.TryClaim(ctx, h, end, owner); e != nil {
+				t.Fatal("supervisor failed to reconcile", e)
+			}
+		})
+	}
+}
+
+func BenchmarkVerifiedClaimPoll(b *testing.B) {
+	ctx := b.Context()
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	if err := InitLedger(ctx, db); err != nil {
+		b.Fatal(err)
+	}
+	h := Handoff{Name: "move", Ledger: db}
+	pos := Position{Base: strings.Repeat("a", 64), End: 1, Digest: [32]byte{1}}
+	owner := strings.Repeat("b", 64)
+	poll := ClaimPoll{RecordPosition: true}
+	for _, mode := range []string{"unchanged", "advance"} {
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if mode == "advance" {
+					pos.End++
+				}
+				if e := poll.TryClaim(ctx, h, pos, owner); e != ErrNotReady {
+					b.Fatal(e)
+				}
+			}
+		})
+	}
+}

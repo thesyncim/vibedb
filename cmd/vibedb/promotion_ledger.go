@@ -72,12 +72,35 @@ func (l *promotionLedger) claim(ctx context.Context, poll *snapshot.ClaimPoll, h
 	return err
 }
 
-// A receiver may lose the activation stream after Raft acknowledged
-// catch-up and the supervisor claimed the cut. Only consult the ledger
-// after preflight. Never mutate a ticket or infer ownership from EOF.
-func recoverVoterActivation(ctx context.Context, job dbimage.Job, addr, name string) (dbimage.Job, error) {
-	l := promotionLedger{dial: promotionLedgerDialer(addr)}
-	h := snapshot.Handoff{Name: name}
+type voterRecovery struct {
+	serve, standby bool
+	addr, name     string
+}
+
+// EOF only triggers reconciliation. A standby can compete for the same
+// durable owner after preflight and an independently recorded source fence.
+func (r voterRecovery) activation(ctx context.Context, job dbimage.Job) (dbimage.Job, error) {
+	l := promotionLedger{dial: promotionLedgerDialer(r.addr)}
+	h := snapshot.Handoff{Name: r.name}
+	compete := r.standby && job.Phase == "prepared" && job.Pending == "" && job.RaftTail && job.Completed == 3*len(job.Schemas)
+	var minimum snapshot.Position
+	if compete {
+		var e error
+		minimum, e = snapshot.ParsePosition(job.Online)
+		if e != nil {
+			return dbimage.Job{}, e
+		}
+		if job.CaughtUp != "" {
+			prior, e := snapshot.ParsePosition(job.CaughtUp)
+			if e != nil {
+				return dbimage.Job{}, e
+			}
+			if _, e = voterActivationAt(job, prior); e != nil {
+				return dbimage.Job{}, e
+			}
+			minimum = prior
+		}
+	}
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
@@ -92,7 +115,11 @@ func recoverVoterActivation(ctx context.Context, job dbimage.Job, addr, name str
 			continue
 		}
 		var pos snapshot.Position
-		pos, err = h.ClaimedPosition(ctx, job.ID)
+		if compete {
+			pos, err = h.ResumeClaim(ctx, job.ID, minimum)
+		} else {
+			pos, err = h.ClaimedPosition(ctx, job.ID)
+		}
 		h.Ledger.Close()
 		if err == nil {
 			return voterActivationAt(job, pos)

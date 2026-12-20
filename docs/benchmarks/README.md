@@ -224,6 +224,24 @@ to 23,861 per seed. `BenchmarkColumnarIncrementalMirror` averaged 804
 WAL bytes per update. Ad hoc SQL and an HTTP poll for each update still
 cost 207,500 B/op and 186 allocations/op (medians of three ten-update runs).
 
+`BenchmarkVerifiedClaimPoll` measures remote voter registration against
+an in-memory ledger. Run with `-benchtime=1000x -count=3 -benchmem`.
+Each advance registers a new ticket, so the three consecutive samples
+cover 1,000, 2,000 and 3,000 cumulative advances on the same ledger.
+These Linux arm64 Docker runs exclude transport and Raft.
+
+| Advance sample | Before primary-key lookup | With lookup | Allocations before | Allocations after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 315 µs | 50.3 µs | 693 | 116 |
+| 2 | 739 µs | 48.2 µs | 1,697 | 116 |
+| 3 | 1,316 µs | 49.5 µs | 2,696 | 116 |
+
+Both builds recorded each verified position. The baseline scanned the
+ticket table for a conditional UPDATE. The current in-memory path looks
+up the key and checks the full predicate. A new position still costs
+about 45 kB of allocations. An unchanged position took a median of
+519 ns with 0 B/op and 0 allocations/op.
+
 `BenchmarkClaimedPosition` measured a median of 7.43 µs, 656 B/op and
 nine allocations in three Linux arm64 Docker runs. This reads the
 position and verifies the winner against an in-memory ledger. It excludes

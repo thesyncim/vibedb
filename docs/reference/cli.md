@@ -343,6 +343,8 @@ on the designated host over a private authenticated stream. Receiver
 Use SIGTERM on that host to stop it. With receiver `--serve`, add both
 `--ledger <tls-address>` and `--handoff <name>` to
 [recover a missing activation decision](../design/promotion-voters.md#recover-a-missing-activation-decision).
+Add receiver `--standby` to allow a conditional claim after source release.
+This requires ledger UPDATE access as well as SELECT.
 
 Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
 [live snapshots and promotion](../design/local-promotion.md) to capture

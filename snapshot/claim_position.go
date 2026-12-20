@@ -9,8 +9,34 @@ import (
 // outlive a losing candidate. It is never authority to serve.
 func (h Handoff) recordPosition(ctx context.Context, owner string, p Position) error {
 	key, value := "rf3/"+owner, p.String()
-	result, err := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, ?)", key, value)
-	if err == nil && result.RowsAffected == 1 {
+	old, err := h.state(ctx, key)
+	if err != nil || old == value {
+		return err
+	}
+	var changed int64
+	if old == "" {
+		result, e := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, ?)", key, value)
+		changed, err = result.RowsAffected, e
+	} else {
+		prior, e := ParsePosition(old)
+		if e != nil || prior.Base != p.Base || prior.End >= p.End {
+			return errors.New("invalid RF3 claim progression")
+		}
+		ticket, e := h.ticket(prior)
+		if e != nil {
+			return e
+		}
+		state, e := h.state(ctx, ticket)
+		if e != nil {
+			return e
+		}
+		if state != "ready" && state != "" {
+			return errors.New("cannot advance a released RF3 position")
+		}
+		result, e := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?", value, key, old)
+		changed, err = result.RowsAffected, e
+	}
+	if err == nil && changed == 1 {
 		return nil
 	}
 	got, readErr := h.state(ctx, key)
@@ -23,6 +49,20 @@ func (h Handoff) recordPosition(ctx context.Context, owner string, p Position) e
 // ClaimedPosition only observes an existing claim. In particular it cannot
 // claim an unowned release on behalf of an interrupted supervisor.
 func (h Handoff) ClaimedPosition(ctx context.Context, owner string) (Position, error) {
+	return h.lookupPosition(ctx, owner, nil)
+}
+
+// ResumeClaim lets a prepared RF3 voter finish the same owner's interrupted
+// claim. The caller must supply the seed or latest checkpoint it has already
+// verified. This never registers readiness or releases a source.
+func (h Handoff) ResumeClaim(ctx context.Context, owner string, minimum Position) (Position, error) {
+	if _, err := h.ticket(minimum); err != nil {
+		return Position{}, err
+	}
+	return h.lookupPosition(ctx, owner, &minimum)
+}
+
+func (h Handoff) lookupPosition(ctx context.Context, owner string, minimum *Position) (Position, error) {
 	if !validSnapshotID(owner) || h.Ledger == nil || h.Name == "" {
 		return Position{}, ErrNotReady
 	}
@@ -41,15 +81,21 @@ func (h Handoff) ClaimedPosition(ctx context.Context, owner string) (Position, e
 	if err != nil {
 		return Position{}, err
 	}
-	holder, err := h.state(ctx, ticket)
+	if minimum != nil && (pos.Base != minimum.Base || pos.End < minimum.End || pos.End == minimum.End && pos != *minimum) {
+		return Position{}, errWAL
+	}
+	read := handoffRead{args: [1]any{ticket}}
+	holder, err := read.read(ctx, h.Ledger)
 	if err != nil {
 		return Position{}, err
 	}
-	if holder != owner {
-		if validSnapshotID(holder) {
-			return Position{}, ErrSuperseded
-		}
-		return Position{}, ErrNotReady
+	if minimum != nil && (holder == "released" || holder == "fenced") {
+		err = h.claimReleased(ctx, &read, ticket, holder, owner)
+	} else {
+		err = checkClaimHolder(holder, owner)
+	}
+	if err != nil {
+		return Position{}, err
 	}
 	return pos, nil
 }

@@ -48,7 +48,8 @@ exit "$status"
 LAUNCH
 chmod 755 "$tmp/launch"
 common=(--network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
-if [[ $fault == claimed ]]; then
+if [[ $fault == claimed || $fault == released ]]; then
+  if [[ $fault == released ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1); fi
   mkdir "$tmp/tls"
   cat >"$tmp/tls/openssl.cnf" <<'CONF'
 [req]
@@ -81,6 +82,7 @@ for i in 2 3; do
     rc=0
     args=()
     if [[ -n ${VIBEDB_TEST_LEDGER:-} ]]; then args=(--ledger "$VIBEDB_TEST_LEDGER" --handoff voters); fi
+    if [[ ${VIBEDB_TEST_PRECLAIM:-} == 1 ]]; then args+=(--standby); fi
     /vibedb cluster promote --receive-voter "$1" --serve --root "$root" --shard-binary /shard "${args[@]}" <request >response || rc=$?
     echo "$rc" >status
     exit "$rc"
@@ -102,14 +104,14 @@ docker exec -e VIBEDB_PHYSICAL_TEST_SHARD_BINARY=/shard -e VIBEDB_PROMOTION_LAUN
   "$net-1" /test -test.run '^TestPromotionRemoteVoters$' -test.v -test.timeout=4m >"$tmp/results" 2>&1 &
 runner=$!
 lost=0
-if [[ $fault == claimed ]]; then
+if [[ $fault == claimed || $fault == released ]]; then
   lost=1
   for ((attempt=0;attempt<240;attempt++)); do
-    if docker exec "$net-1" test -f /tmp/claimed; then break; fi
+    if docker exec "$net-1" test -f "/tmp/$fault"; then break; fi
     if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
     sleep .5
   done
-  docker exec "$net-1" test -f /tmp/claimed
+  docker exec "$net-1" test -f "/tmp/$fault"
 elif [[ $fault == lost-ack ]]; then
   lost=1
   for i in 2 3; do

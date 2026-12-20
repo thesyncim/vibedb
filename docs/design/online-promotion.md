@@ -119,7 +119,8 @@ it before release. After a claim, keep the winner's disk for supervisor recovery
 [Independently managed voters](promotion-voters.md#keep-serving-after-candidate-loss)
 can continue serving after both activate, even if the candidate disappears.
 With [ledger recovery](promotion-voters.md#recover-a-missing-activation-decision),
-they can also finish activation after a committed claim.
+they can also finish activation after a committed claim. With receiver
+`--standby` they can claim an already released, quorum-verified position.
 
 ### What happens with `--serve`
 

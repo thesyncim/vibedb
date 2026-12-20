@@ -16,7 +16,8 @@ Clients must reconnect to a surviving endpoint.
 This requires two live voters with their original disks and a working
 peer network. To survive a crash between the ownership claim and
 delivery of the decision, [configure ledger recovery](#recover-a-missing-activation-decision).
-Keep the candidate workspace for failures before the claim.
+For a crash after source release but before the claim, enable receiver
+`--standby` as described below. Keep the candidate workspace for earlier failures.
 There is no automatic replacement of a lost voter disk.
 
 ## Prepare the hosts
@@ -110,14 +111,25 @@ decision over mutual TLS. It checks the original seed and position, saves
 the active job and releases the serving gate. During a leader election
 the gateway retries the authoritative admission read for up to 15 seconds.
 
-Remote promotion adds one ledger insert before the ownership update.
-The row keyed by `rf3/<job ID>` stores the final snapshot position. A
-losing candidate can leave such a row. The receiver reconstructs the
-handoff ticket from the name and position and requires that ticket's
-holder to equal its job ID. It never writes to the ledger. A missing
-claim, a different winner or an unreachable ledger leaves SQL closed.
-Retain both rows for recovery. A broken transport must deliver EOF to
-the receiver. A stalled stream alone does not trigger takeover.
+With these flags the receiver can only confirm an existing claim. Add
+`--standby` to **both receiver commands** to let either one finish the
+claim if the supervisor dies after source release. Give these receivers
+SELECT and UPDATE access to `vibedb_handoffs`. Each uses the original
+candidate's job ID. The source alone can fence or release its position.
+
+For each new quorum-verified position the supervisor records the position
+under `rf3/<job ID>` before advertising readiness. Repeated polls of the
+same position reuse this registration. The receiver checks the seed and
+checkpoint, computes the ticket from the handoff name and recorded
+position, and reads its holder. Only `released` or `fenced` allows a
+standby to attempt a conditional ownership update. Both receivers must
+confirm the same winner. The position row alone never authorizes service.
+
+Keep the ledger rows for recovery. A ticket still marked `ready`, a
+different winner, a missing final position or an unavailable ledger keeps
+SQL closed. A broken transport must deliver EOF. A stalled stream alone
+does not trigger takeover. If the source fenced a newer suffix that RF3
+had not yet registered, resume the original workspace to finish catch-up.
 
 ## Recovery
 
@@ -199,3 +211,8 @@ receivers must recover through the ledger and serve the same SQL checks.
 On Linux arm64 the first survivor check took 5.06 s, 5.01 s and 0.04 s
 in three runs. This test exercises candidate loss with an available ledger.
 It does not cover ledger quorum loss or measure end-to-end outage.
+
+The `released` case stops the candidate after source release, checks that
+there is no recorded winner, and removes the candidate before its next
+poll. The two standby receivers must finish the claim, read the final
+columnar update and commit and verify a new row.

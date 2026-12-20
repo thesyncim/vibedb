@@ -488,7 +488,8 @@ func voterStage(root, id string, number int, manifest [sha256.Size]byte) string 
 	return filepath.Join(filepath.Dir(root), fmt.Sprintf(".voter-install-%x", key))
 }
 
-func receivePromotionVoter(root, binary string, number int, serve bool, ledgerAddr, handoff string) error {
+func receivePromotionVoter(root, binary string, number int, recovery voterRecovery) error {
+	serve := recovery.serve
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
 		return errors.New("expected absolute RF3 voter root")
 	}
@@ -644,8 +645,8 @@ func receivePromotionVoter(root, binary string, number int, serve bool, ledgerAd
 	go func() {
 		var err error
 		active, err = readVoterJob(os.Stdin, root)
-		if serve && ledgerAddr != "" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-			active, err = recoverVoterActivation(ctx, job, ledgerAddr, handoff)
+		if serve && recovery.addr != "" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			active, err = recovery.activation(ctx, job)
 		}
 		finished <- err
 	}()

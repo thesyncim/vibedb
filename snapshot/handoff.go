@@ -255,9 +255,10 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 // polls. It never caches a decision. A new session after a disconnect must
 // address the same linearizable ledger. Use from one goroutine at a time.
 type ClaimPoll struct {
-	// RecordPosition stores a lookup by unique owner before competing for
-	// a released ticket. Independent RF3 voters use it to find the final cut.
+	// RecordPosition publishes this candidate's quorum-verified cut before
+	// advertising readiness. Only use with a unique, durable RF3 owner.
 	RecordPosition bool
+	recordedOwner  string
 	name           string
 	pos            Position
 	ticket         string
@@ -275,9 +276,16 @@ func (poll *ClaimPoll) TryClaim(ctx context.Context, h Handoff, p Position, owne
 			return err
 		}
 		poll.name, poll.pos, poll.ticket = h.Name, p, ticket
+		poll.recordedOwner = ""
 		poll.read.args[0] = ticket
 	}
 	ticket := poll.ticket
+	if poll.RecordPosition && poll.recordedOwner != owner {
+		if err := h.recordPosition(ctx, owner, p); err != nil {
+			return err
+		}
+		poll.recordedOwner = owner
+	}
 	state, err := poll.read.read(ctx, h.Ledger)
 	if err != nil {
 		return err
@@ -296,20 +304,26 @@ func (poll *ClaimPoll) TryClaim(ctx context.Context, h Handoff, p Position, owne
 		return ErrNotReady
 	}
 	if state == "released" || state == "fenced" {
-		if poll.RecordPosition {
-			if err := h.recordPosition(ctx, owner, p); err != nil {
-				return err
-			}
-		}
-		result, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?", owner, ticket, state)
-		if claimErr == nil && result.RowsAffected == 1 {
-			return nil
-		}
-		state, err = poll.read.read(ctx, h.Ledger)
-		if err != nil || state == "released" || state == "fenced" {
-			return errors.Join(err, claimErr, ErrNotReady)
-		}
+		return h.claimReleased(ctx, &poll.read, ticket, state, owner)
 	}
+	return checkClaimHolder(state, owner)
+}
+
+// Both paths use the same conditional ownership transition. A lost
+// acknowledgement always requires another authoritative read.
+func (h Handoff) claimReleased(ctx context.Context, read *handoffRead, ticket, state, owner string) error {
+	result, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?", owner, ticket, state)
+	if claimErr == nil && result.RowsAffected == 1 {
+		return nil
+	}
+	state, err := read.read(ctx, h.Ledger)
+	if err != nil || state == "released" || state == "fenced" {
+		return errors.Join(err, claimErr, ErrNotReady)
+	}
+	return checkClaimHolder(state, owner)
+}
+
+func checkClaimHolder(state, owner string) error {
 	if state != owner {
 		if !validSnapshotID(state) {
 			return ErrNotReady

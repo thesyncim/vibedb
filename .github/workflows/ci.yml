@@ -301,6 +301,7 @@ jobs:
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard"
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" lost-ack
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" claimed
+          bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" released
       - name: Live snapshot recovery and independent mirror takeover
         shell: bash
         run: |

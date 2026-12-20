@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -117,7 +118,20 @@ func TestPromotionRemoteVoters(t *testing.T) {
 				return nil
 			}
 			cut = time.Now()
-			return h.Release(ctx, pub)
+			if err := h.Release(ctx, pub); err != nil {
+				return err
+			}
+			if os.Getenv("VIBEDB_TEST_PRECLAIM") == "1" {
+				if _, err := h.ClaimedPosition(ctx, promotionTestOwner(t, p.root)); !errors.Is(err, snapshot.ErrNotReady) {
+					return fmt.Errorf("expected unclaimed release, got %v", err)
+				}
+				if err := os.WriteFile("/tmp/released", nil, 0600); err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
 		}
 		return nil
 	}
@@ -378,4 +392,17 @@ func TestVoterRestartFinalCut(t *testing.T) {
 	if voterCanResume(&seed, &other) {
 		t.Fatal("substituted schema")
 	}
+}
+
+func promotionTestOwner(t *testing.T, root string) string {
+	t.Helper()
+	matches, e := filepath.Glob(filepath.Join(root, "rf3-*"))
+	if e != nil || len(matches) != 1 {
+		t.Fatal(matches, e)
+	}
+	job, e := dbimage.ReadJob(matches[0])
+	if e != nil || job.Phase != "prepared" {
+		t.Fatal(job.Phase, e)
+	}
+	return job.ID
 }
