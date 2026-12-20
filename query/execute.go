@@ -42,7 +42,9 @@ import (
 // therefore pins its working set for the Workspace's lifetime. Call [Workspace.Release]
 // to give that memory back, the same trade-off [Result.Release] offers.
 type Workspace struct {
-	orderedPages *OrderedPages // installed only during a streamed ordered projection
+	// Shared across short-lived mutation plans on this single-consumer workspace.
+	pointFilterDocs *store.Segment
+	orderedPages    *OrderedPages // installed only during a streamed ordered projection
 
 	ctx execCtx
 

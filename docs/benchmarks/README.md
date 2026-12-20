@@ -280,11 +280,21 @@ ready row. See [voter recovery](../design/promotion-voters.md).
 
 `BenchmarkRestartClaimPoll` closes the poll after each advance while
 keeping the in-memory ledger session open. This isolates rebuilding
-registration state and write plans from dialing and TLS. Across three
-1,000-advance runs on the M4 Max, the median was 61.442 µs, 77,384 B/op
-and 189 allocations/op. Reusing the poll in the same run took 12.529 µs
-with median 0 B/op and 0 allocations/op. Keep a poll for the lifetime
-of a candidate.
+registration state and write plans from dialing and TLS. The table shows medians
+from three interleaved runs per build on an M4 Max with two Go processors
+and 3,000 advances per run.
+
+| Restarted poll | Time per advance | Bytes allocated | Allocations |
+| --- | ---: | ---: | ---: |
+| 4134439f3 | 39.770 µs | 77,380 | 189 |
+| Shared point filter buffers | 33.527 µs | 44,523 | 183 |
+
+A query workspace now reuses a segment across single-row mutations up to
+1 KiB. Larger rows and batches keep their own statement buffers. The byte
+counts measure allocation traffic, not resident memory. Keep the poll open
+for the lifetime of a candidate. In three separate 1,000-advance runs,
+`BenchmarkRetireClaimPoll/advance` measured a median of 6.295 µs, 0 B/op
+and 0 allocations/op with the poll open.
 
 `BenchmarkVoterJournal` in `./cmd/vibedb` measures a 72-byte slot
 write and file sync on each standby advance. Three runs of 100 advances

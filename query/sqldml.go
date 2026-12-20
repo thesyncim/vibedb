@@ -1603,13 +1603,24 @@ func (f *Filter) flush() error {
 		return nil
 	}
 	defer f.reset()
-	f.docs.Reset()
+	docs := &f.docs
+	// A one-row mutation shouldn't allocate two bulk arenas per statement.
+	// Keep large rows and scans on the plan so closing it frees their storage.
+	if len(f.ends) == 1 && len(f.buf) <= 1024 {
+		w := &f.e.Workspace
+		if w.pointFilterDocs == nil {
+			w.pointFilterDocs = new(store.Segment)
+			w.pointFilterDocs.Reserve(1, 1024, 32)
+		}
+		docs = w.pointFilterDocs
+	}
+	docs.Reset()
 	start := 0
 	for row, end := range f.ends {
 		if err := cancellationCheckpoint(f.e.Workspace.cancel, row); err != nil {
 			return f.fail(err)
 		}
-		if _, err := f.docs.Append(f.buf[start:end]); err != nil {
+		if _, err := docs.Append(f.buf[start:end]); err != nil {
 			// A stored document that no longer parses is a corrupt table,
 			// not a user error, and naming the key is the only thing that makes
 			// it actionable — which is why the batch keeps its keys alongside
@@ -1625,7 +1636,7 @@ func (f *Filter) flush() error {
 	w.lateText = w.lateText[:0]
 	w.interner.Reset()
 	ctx := &w.ctx
-	ctx.s, ctx.rows = &f.docs, f.docs.Len()
+	ctx.s, ctx.rows = docs, docs.Len()
 	if err := ctx.extract(f.plan, nil, w); err != nil {
 		return f.fail(err)
 	}
