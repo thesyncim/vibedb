@@ -75,6 +75,12 @@ func DecodeDistributedKey(encoded []byte) (table, pk string, ok bool) {
 // DecodeDistributedKeyAny splits an encoded distributed key into (table, raw, isOrdered).
 // When isOrdered is true, raw holds canonical orderedkey bytes for a composite key.
 func DecodeDistributedKeyAny(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
+	table, raw, isOrdered, ok = splitDistributedKey(encoded)
+	return strings.Clone(table), raw, isOrdered, ok
+}
+
+// Both results borrow encoded until the caller reuses its buffer.
+func splitDistributedKey(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
 	sep := bytes.IndexByte(encoded, 0)
 	if sep <= 0 || sep+1 >= len(encoded) {
 		return "", nil, false, false
@@ -83,9 +89,9 @@ func DecodeDistributedKeyAny(encoded []byte) (table string, raw []byte, isOrdere
 		if sep+2 >= len(encoded) {
 			return "", nil, false, false
 		}
-		return string(encoded[:sep]), encoded[sep+2:], true, true
+		return byteview.String(encoded[:sep]), encoded[sep+2:], true, true
 	}
-	return string(encoded[:sep]), encoded[sep+1:], false, true
+	return byteview.String(encoded[:sep]), encoded[sep+1:], false, true
 }
 
 func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {

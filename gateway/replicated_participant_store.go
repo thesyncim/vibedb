@@ -26,6 +26,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -1093,13 +1094,30 @@ func scalarRoutesToShard(
 	return ok && target.Shard == shard
 }
 
-func encodeOrderedScalarKey(scalar distribution.Scalar) ([]byte, error) {
+// A batch keeps encoded keys in bounded blocks. Returned slices remain
+// valid when the next block is allocated and cannot grow into a neighbor.
+type scalarKeyBlock []byte
+
+func (block *scalarKeyBlock) encode(scalar distribution.Scalar) ([]byte, error) {
 	var buf [replication.MaxMutationKeyBytes]byte
 	key, ok := appendReplicatedSQLScalarKey(buf[:0], scalar)
 	if !ok || len(key) == 0 {
 		return nil, ErrReplicatedTransaction
 	}
-	return bytes.Clone(key), nil
+	if block == nil {
+		return bytes.Clone(key), nil
+	}
+	if len(*block) < len(key) {
+		*block = make([]byte, max(1024, len(key)))
+	}
+	out := (*block)[:len(key):len(key)]
+	copy(out, key)
+	*block = (*block)[len(key):]
+	return out, nil
+}
+
+func encodeOrderedScalarKey(scalar distribution.Scalar) ([]byte, error) {
+	return (*scalarKeyBlock)(nil).encode(scalar)
 }
 
 func (s *ReplicatedShardParticipantStore) readPointFromShard(
@@ -1682,6 +1700,9 @@ func canAddIntentBuckets(
 	return len(coalesceIntentScopes(candidate)) <= distributedtxn.MaxIntentScopes
 }
 
+// The returned mutations and scalar-kind map borrow immutable intent
+// bytes. Streamed callers serialize before chunk reuse. StageIntents
+// owns the entire batch through resolution.
 func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	snap *Snapshot,
 	groupID uint64,
@@ -1739,6 +1760,10 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	var pointer vibejson.CompiledPointer
 	var path string
 	var compiled bool
+	var keys *scalarKeyBlock
+	if len(intents) > 1 {
+		keys = new(scalarKeyBlock)
+	}
 	for _, intent := range intents {
 		if isDistributedGlobalIndexKey(intent.Key) {
 			var gidxReads map[string]observedKeySnapshot
@@ -1768,7 +1793,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			continue
 		}
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(intent.Key)
+		table, raw, isOrdered, ok := splitDistributedKey(intent.Key)
 		if !ok {
 			return nil, nil, 0, nil, targetMutationBuildMeta{}, fmt.Errorf("gateway: invalid distributed intent key %q", intent.Key)
 		}
@@ -1784,7 +1809,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
 
-		keyStr := string(intent.Key)
+		keyStr := byteview.String(intent.Key)
 		obs, hasObs := txnReads.lookup(intent.Key)
 
 		var (
@@ -1808,7 +1833,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				return nil, nil, 0, nil, targetMutationBuildMeta{}, ptErr
 			}
 		} else {
-			pk := string(raw)
+			pk := byteview.String(raw)
 			var scalar distribution.Scalar
 			var kind replicatedKeyKind
 			if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 && len(profile.PrimaryKeys) == 1 {
@@ -1853,7 +1878,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			scalarKinds[keyStr] = kind
 
 			var keyErr error
-			orderedKey, keyErr = encodeOrderedScalarKey(scalar)
+			orderedKey, keyErr = keys.encode(scalar)
 			if keyErr != nil {
 				return nil, nil, 0, nil, targetMutationBuildMeta{}, keyErr
 			}
@@ -1881,7 +1906,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				mut = replication.Mutation{
 					Kind:                replication.MutationPutDigestEqual,
 					Key:                 orderedKey,
-					Value:               bytes.Clone(intent.Value),
+					Value:               intent.Value,
 					ExpectedValueLength: obs.length,
 					ExpectedValueDigest: replication.Digest(obs.hash),
 				}
@@ -1890,7 +1915,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				mut = replication.Mutation{
 					Kind:  replication.MutationPutAbsent,
 					Key:   orderedKey,
-					Value: bytes.Clone(intent.Value),
+					Value: intent.Value,
 				}
 				meta.hasObservedWriteChecks = true
 				meta.hasObservedAbsentPut = true
@@ -1898,7 +1923,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				mut = replication.Mutation{
 					Kind:  replication.MutationPut,
 					Key:   orderedKey,
-					Value: bytes.Clone(intent.Value),
+					Value: intent.Value,
 				}
 			}
 		case distributedtxn.WriteOpDelete:
@@ -2041,7 +2066,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					}
 				}
 			} else {
-				pk := string(raw)
+				pk := byteview.String(raw)
 				hint := obs.scalarKind
 				if hint == replicatedKeyKindUnknown {
 					g.mu.RLock()
@@ -2200,7 +2225,7 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 		if isOrdered {
 			q.orderedKey = raw
 		} else {
-			q.pk = string(raw)
+			q.pk = byteview.String(raw)
 		}
 		queries = append(queries, q)
 		obsList = append(obsList, obs)
@@ -2243,7 +2268,7 @@ func (s *ReplicatedShardParticipantStore) settleWriteIntentConflict(
 	queries := make([]replicatedPointBatchQuery, 0, len(intents))
 	g.mu.RLock()
 	for _, intent := range intents {
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(intent.Key)
+		table, raw, isOrdered, ok := splitDistributedKey(intent.Key)
 		if !ok && !isDistributedGlobalIndexKey(intent.Key) {
 			continue
 		}
@@ -2254,7 +2279,7 @@ func (s *ReplicatedShardParticipantStore) settleWriteIntentConflict(
 		if isOrdered {
 			q.orderedKey = raw
 		} else {
-			q.pk = string(raw)
+			q.pk = byteview.String(raw)
 		}
 		queries = append(queries, q)
 	}
@@ -2326,6 +2351,7 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 		return nil, ErrNoCatalog
 	}
 	answers := make([]replicatedPointBatchAnswer, len(queries))
+	var keys scalarKeyBlock
 	const maxBatchPoints = 64
 	for offset := 0; offset < len(queries); offset += maxBatchPoints {
 		end := min(offset+maxBatchPoints, len(queries))
@@ -2362,7 +2388,7 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 				if scErr != nil {
 					return nil, scErr
 				}
-				orderedKey, keyErr := encodeOrderedScalarKey(primary)
+				orderedKey, keyErr := keys.encode(primary)
 				if keyErr != nil {
 					return nil, keyErr
 				}
@@ -2411,7 +2437,7 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 					discoveredKind: q.hint,
 				}
 				if fallbacks[i] != nil {
-					if fbKey, fbErr := encodeOrderedScalarKey(*fallbacks[i]); fbErr == nil {
+					if fbKey, fbErr := keys.encode(*fallbacks[i]); fbErr == nil {
 						fbIdx = append(fbIdx, i)
 						fbPoints = append(fbPoints, ReplicatedBatchPointRead{Relation: relations[i], Key: fbKey})
 					}
@@ -2447,6 +2473,7 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 	return answers, nil
 }
 
+// Map keys borrow the input keys for the lifetime of this batch.
 func (s *ReplicatedShardParticipantStore) capturePreImages(
 	ctx context.Context,
 	groupID uint64,
@@ -2475,7 +2502,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 			needSeed = append(needSeed, true)
 			continue
 		}
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(intent.Key)
+		table, raw, isOrdered, ok := splitDistributedKey(intent.Key)
 		if !ok {
 			continue
 		}
@@ -2483,7 +2510,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 		if isOrdered {
 			q.orderedKey = raw
 		} else {
-			q.pk = string(raw)
+			q.pk = byteview.String(raw)
 		}
 		queries = append(queries, q)
 		needSeed = append(needSeed, !alreadySeeded || hasObs)
@@ -2510,7 +2537,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 				continue
 			}
 			if needSeed[i] {
-				preImages[string(q.key)] = replicatedPreImage{found: pt.Found, value: bytes.Clone(pt.Value)}
+				preImages[byteview.String(q.key)] = replicatedPreImage{found: pt.Found, value: bytes.Clone(pt.Value)}
 			}
 			if discoveredKind != replicatedKeyKindUnknown {
 				g.mu.Lock()
@@ -2525,7 +2552,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	var toUpdateKind []int
 	for i, ans := range answers {
 		if needSeed[i] {
-			preImages[string(queries[i].key)] = replicatedPreImage{
+			preImages[byteview.String(queries[i].key)] = replicatedPreImage{
 				found: ans.pt.Found,
 				value: bytes.Clone(ans.pt.Value),
 			}
@@ -2547,15 +2574,18 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 }
 
 func cloneWriteIntents(intents []distributedtxn.WriteIntent) []distributedtxn.WriteIntent {
-	cloned := make([]distributedtxn.WriteIntent, len(intents))
-	for i, intent := range intents {
-		cloned[i] = distributedtxn.WriteIntent{
-			Op:    intent.Op,
-			Key:   bytes.Clone(intent.Key),
-			Value: bytes.Clone(intent.Value),
-		}
+	var size int
+	for _, w := range intents {
+		size += len(w.Key) + len(w.Value)
 	}
-	return cloned
+	chunk := intentChunk{
+		intents: make([]distributedtxn.WriteIntent, 0, len(intents)),
+		arena:   make([]byte, 0, size),
+	}
+	for _, w := range intents {
+		chunk.add(w)
+	}
+	return chunk.intents
 }
 
 func reserveLocalIntents(
@@ -2674,6 +2704,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		g.mu.Unlock()
 	}
 
+	// Preimage and scalar-kind map keys share these bytes. Take ownership
+	// once, outside the group lock, before building either map.
+	intents = cloneWriteIntents(intents)
 	preImages := s.capturePreImages(authCtx, groupID, txnID, g, intents)
 	// Detect external writes (e.g., from another gateway or autocommit) that
 	// modified a key between this transaction's read and its write stage.
@@ -2771,7 +2804,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				stagedRPC:  true,
 				paged:      len(pages) > 1,
 				progress:   progress,
-				intents:    cloneWriteIntents(intents),
+				intents:    intents,
 				preImages:  preImages,
 				scalarKind: scalarKinds,
 			}
@@ -2849,7 +2882,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 					txnID:      txnID,
 					commitTS:   commitTS,
 					stagedRPC:  true,
-					intents:    cloneWriteIntents(intents),
+					intents:    intents,
 					preImages:  preImages,
 					scalarKind: scalarKinds,
 				}
@@ -2864,7 +2897,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 					txnID:      txnID,
 					commitTS:   commitTS,
 					stagedRPC:  true,
-					intents:    cloneWriteIntents(intents),
+					intents:    intents,
 					preImages:  preImages,
 					scalarKind: scalarKinds,
 				}
@@ -2876,8 +2909,8 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		case replicatedstate.ResultApplied:
 			// Record active intent in local MVCC tracker.
 			g.mu.Lock()
-			clonedIntents := cloneWriteIntents(intents)
-			for _, intent := range clonedIntents {
+
+			for _, intent := range intents {
 				ks := g.getOrCreateKey(intent.Key)
 				g.indexHistory(ks, true)
 				ks.activeIntentTxn = txnID
@@ -2893,7 +2926,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				paged:      len(pages) > 1,
 				progress:   progress,
 				prepareTS:  vote.Timestamp,
-				intents:    clonedIntents,
+				intents:    intents,
 				preImages:  preImages,
 				scalarKind: scalarKinds,
 			}

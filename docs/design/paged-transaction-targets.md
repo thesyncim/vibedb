@@ -16,7 +16,15 @@ During staging, each apply plan owns one packed buffer for the page's
 intent keys and records. Its size depends on the number and length of
 keys. Document bodies stay in the mutation payload. Release packs only
 the keys needed for deletion. Each record has its own checksum and
-length, and the on-disk encoding is unchanged.
+length, and the on-disk encoding is unchanged. For duplicate detection,
+the planner reserves two 32-bit row offsets per mutation. It compares
+the complete stored key on a hash match and checks the raw key on a
+duplicate stage. Probe order cannot change the order of writes.
+
+The gateway copies an interactive batch once before staging. Its
+preimage and scalar-type maps share those immutable key bytes until
+resolution. A streamed transaction serializes each chunk before reusing
+the input buffer.
 
 One RF3 transaction used to change at most 256 rows per table per shard
 group (`replicatedstate.MaxDistinctMutations`), and a `COPY` of 257

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"testing"
 
@@ -713,5 +714,27 @@ func TestPagedIntentBlocksEveryWriteLane(t *testing.T) {
 	}
 	if got, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("blocked key written: %q found=%v err=%v", got, found, err)
+	}
+}
+
+func TestPageIntentIndexCollisionAndWrap(t *testing.T) {
+	index := newPageIntentIndex(4)
+	var rows []transactionRowMutation
+	for i := 0; len(rows) < 8; i++ {
+		key := []byte(fmt.Sprintf("intent-%d", i))
+		if maphash.Bytes(index.seed, key)%8 != 7 {
+			continue
+		}
+		// Interleave unrelated payload rows, just as a multi-table page does.
+		rows = append(rows, transactionRowMutation{key: []byte("payload")})
+		if index.findOrReserve(rows, key) != nil {
+			t.Fatalf("false duplicate for %q", key)
+		}
+		rows = append(rows, transactionRowMutation{key: key})
+	}
+	for i := 1; i < len(rows); i += 2 {
+		if index.findOrReserve(rows, bytes.Clone(rows[i].key)) != &rows[i] {
+			t.Fatalf("missed duplicate at row %d", i)
+		}
 	}
 }

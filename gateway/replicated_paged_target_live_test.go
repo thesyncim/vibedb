@@ -420,3 +420,47 @@ func BenchmarkLiveRF3PagedStageAbort(b *testing.B) {
 		run()
 	}
 }
+
+func TestLiveRF3PagedStageOwnsCallerBuffers(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := discoverShardKeys(t, h, "left", 300)
+	slices.Sort(keys)
+	intents := make([]distributedtxn.WriteIntent, len(keys))
+	for i, k := range keys {
+		intents[i] = distributedtxn.WriteIntent{Op: distributedtxn.WriteOpPut, Key: EncodeDistributedKey("messages", k), Value: []byte(fmt.Sprintf(`{"id":%q,"n":1}`, k))}
+	}
+	clock := hlc.NewClock(nil, 0)
+	read, commit := clock.Now(), clock.Now()
+	const id = 1
+	if err := h.participants.StageIntents(ctx, h.leftGroup, id, read, commit, intents); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range intents {
+		clear(w.Key)
+		clear(w.Value)
+	}
+	g := h.participants.getOrCreateGroup(h.leftGroup)
+	func() {
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+		stage := g.stagedTxns[id]
+		if stage == nil || !stage.paged || len(stage.intents) != len(keys) {
+			t.Fatal("missing staged pages")
+		}
+		for i, k := range keys {
+			key := string(EncodeDistributedKey("messages", k))
+			w := stage.intents[i]
+			_, seeded := stage.preImages[key]
+			if !seeded || stage.scalarKind[key] != replicatedKeyKindString || string(w.Key) != key || string(w.Value) != fmt.Sprintf(`{"id":%q,"n":1}`, k) || cap(w.Key) != len(w.Key) || cap(w.Value) != len(w.Value) {
+				t.Fatalf("stage lost ownership of row %d", i)
+			}
+		}
+	}()
+	if err := h.participants.ResolveIntent(ctx, h.leftGroup, id, commit, false); err != nil {
+		t.Fatal(err)
+	}
+}

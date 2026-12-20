@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"slices"
 
@@ -11,6 +12,38 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
+
+// A page already owns each distinct intent key in its planned rows.
+// Store only row offsets (plus one for the empty sentinel). At most one
+// insertion per mutation keeps this table at or below half full.
+type pageIntentIndex struct {
+	seed  maphash.Seed
+	slots []uint32
+}
+
+func newPageIntentIndex(mutations int) pageIntentIndex {
+	return pageIntentIndex{seed: maphash.MakeSeed(), slots: make([]uint32, 2*mutations)}
+}
+
+// findOrReserve reserves the next row on a miss. Append that row before
+// the next lookup. Probe order never determines durable row order.
+func (idx pageIntentIndex) findOrReserve(rows []transactionRowMutation, key []byte) *transactionRowMutation {
+	slot := int(maphash.Bytes(idx.seed, key) % uint64(len(idx.slots)))
+	for {
+		n := idx.slots[slot]
+		if n == 0 {
+			idx.slots[slot] = uint32(len(rows) + 1)
+			return nil
+		}
+		if bytes.Equal(rows[n-1].key, key) {
+			return &rows[n-1]
+		}
+		slot++
+		if slot == len(idx.slots) {
+			slot = 0
+		}
+	}
+}
 
 // A paged target spreads one participant's write set over two or more
 // commands, each of which is an ordinary bounded apply batch. Stage pages
@@ -246,7 +279,7 @@ func (m *Machine) stageTargetPageRows(
 	}
 	arena := make([]byte, 0, total)
 	plan.rows = slices.Grow(plan.rows, command.MutationCount()+command.RelationCount()+1)
-	seen := make(map[[transactionIntentKeyBytes]byte][]byte, command.MutationCount())
+	seen := newPageIntentIndex(command.MutationCount())
 	relations := command.RelationBatches()
 	for relations.Next() {
 		batch := relations.Batch()
@@ -266,8 +299,8 @@ func (m *Machine) stageTargetPageRows(
 		for mutations.Next() {
 			view := mutations.Mutation()
 			intentKey, _ := TransactionIntentStorageKey(batch.Relation, view.Key)
-			if prior, ok := seen[intentKey]; ok {
-				if !bytes.Equal(prior, view.Key) {
+			if prior := seen.findOrReserve(plan.rows, intentKey[:]); prior != nil {
+				if _, err := OpenTransactionIntentForKey(prior.value, batch.Relation, view.Key); err != nil {
 					return nil, 0, 0, 0, 0, 0, ErrTransactionStateCorrupt
 				}
 				continue
@@ -288,9 +321,6 @@ func (m *Machine) stageTargetPageRows(
 				// mutations together. Vote no rather than plan it twice.
 				return nil, 0, 0, 0, 0, m.pagedDuplicateKeyResult(batch.Relation), nil
 			}
-			// The map dies before the command view. Durable rows below own
-			// their bytes and cannot append into a neighboring intent.
-			seen[intentKey] = view.Key
 			start := len(arena)
 			arena = append(arena, intentKey[:]...)
 			split := len(arena)
@@ -426,7 +456,7 @@ func (m *Machine) planTargetReleasePage(
 	}
 	plan.rows = slices.Grow(plan.rows, count+len(batches)+1)
 	keys := make([]byte, 0, count*transactionIntentKeyBytes)
-	intentKeys := make(map[[transactionIntentKeyBytes]byte]struct{}, count)
+	intentKeys := newPageIntentIndex(count)
 	for _, payload := range batches {
 		key, n, keyErr := payload.RowKey()
 		if keyErr != nil {
@@ -438,12 +468,12 @@ func (m *Machine) planTargetReleasePage(
 		for mutations.Next() {
 			mutation := mutations.Mutation()
 			intentKey, _ := TransactionIntentStorageKey(payload.Relation, mutation.Key)
-			if _, dup := intentKeys[intentKey]; dup {
+			if intentKeys.findOrReserve(plan.rows, intentKey[:]) != nil {
 				continue
 			}
-			intentKeys[intentKey] = struct{}{}
 			bytes, _ := TransactionIntentResidentBytes(len(mutation.Key))
 			removedIntent += bytes
+			plan.delta.intentRows--
 			start := len(keys)
 			keys = append(keys, intentKey[:]...)
 			plan.rows = append(plan.rows, transactionRowMutation{key: keys[start:len(keys):len(keys)], delete: true})
@@ -481,7 +511,6 @@ func (m *Machine) planTargetReleasePage(
 	}
 	plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
 	plan.delta.payloadRows = -int64(len(batches))
-	plan.delta.intentRows = -int64(len(intentKeys))
 	plan.delta.residentByte = -int64(removedMutation + removedIntent)
 	plan.command.resultCode = ResultApplied
 	return plan, nil

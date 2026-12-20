@@ -953,3 +953,16 @@ latency improvement across hosts or measure peak resident memory.
 ```sh
 GOEXPERIMENT=simd go test ./gateway -run '^$' -cpu=2 -bench '^BenchmarkLiveRF3PagedStageAbort$' -benchtime=100x -count=3 -benchmem
 ```
+
+A follow-up run compared the same benchmark with a single gateway copy
+of staged writes and a page index that stores row offsets. The baseline
+was rebuilt from `c6478d167`. Compare within this run because the same
+baseline's timing changed between runs.
+
+| Version | Median ms/cycle | Range (ms) | B/cycle | Allocations/cycle |
+| --- | ---: | ---: | ---: | ---: |
+| c6478d167 | 39.38 | 31.20–86.35 | 4,181,690 | 9,641 |
+| Shared staged bytes and row offsets | 46.67 | 38.88–58.54 | 3,540,080 | 1,889 |
+
+The median cycle took 19% longer in this sample. Allocations fell 80%
+and allocated bytes fell 15%. Timing varied substantially across runs.
