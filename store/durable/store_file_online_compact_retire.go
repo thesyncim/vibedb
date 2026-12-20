@@ -127,7 +127,7 @@ func (c *Table) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, e
 	if err != nil {
 		return 0, 0, err
 	}
-	installed, err := onlineMigrationInstalled(state.root.full(), manifest)
+	installed, err := onlineMigrationInstalled(state.root, manifest)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -316,7 +316,7 @@ func (c *Table) abandonOnlineMigrationDirectly() (listWritten bool, owned []stor
 	// An installed target is live: its staging extents are reachable from
 	// the root, and only retirement of the source may follow. The install
 	// marker, which every root after the install carries, decides this.
-	if installed, err := onlineMigrationInstalled(state.root.full(), manifest); err != nil || installed {
+	if installed, err := onlineMigrationInstalled(state.root, manifest); err != nil || installed {
 		if err == nil {
 			err = storeio.ErrPublicationConflict
 		}
@@ -482,7 +482,6 @@ func (c *Table) publishOnlineMigrationRetirementLocked(
 	next.root.Generation = generation
 	next.root.NextLogicalID = tx.NextLogicalID()
 	if clearManifest {
-		next.root.detachMetadata()
 		next.root.MigrationManifestOffset = 0
 		next.root.MigrationInstalledGeneration = 0
 	}
@@ -509,7 +508,7 @@ func (c *Table) publishOnlineMigrationRetirementLocked(
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	if err == nil {
-		err = tx.PublishInline(next.root.full(), nextInline)
+		err = tx.PublishInline(next.root, nextInline)
 	}
 	if err == nil {
 		c.primaryRouter.Load().AdvanceGeneration(generation)

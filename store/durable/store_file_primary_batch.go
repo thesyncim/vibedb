@@ -37,7 +37,7 @@ const primaryOrdinaryOverlayPressureRetries = 3
 // masks, and declare it through the tin flag rather than the physical
 // index count. Scan-oriented tables without either keep unindexed
 // stripes of any width.
-func primarySlotGeometryMaintained(root fileStateRoot) bool {
+func primarySlotGeometryMaintained(root storeio.StateRoot) bool {
 	return root.IndexCount != 0 ||
 		root.Options&storeio.StateOptionTinIndexes != 0
 }
@@ -47,7 +47,7 @@ func primarySlotGeometryMaintained(root fileStateRoot) bool {
 // CheckpointGroup tables with primaryUnifiedOverlay maintain 256-slot
 // leaves even when unindexed so high-churn UPDATEs and bulk DELETEs absorb
 // directly into the in-memory overlay instead of re-encoding wide stripes.
-func (c *Table) primaryBatchMaintainOverlaySlots(root fileStateRoot) bool {
+func (c *Table) primaryBatchMaintainOverlaySlots(root storeio.StateRoot) bool {
 	if primarySlotGeometryMaintained(root) {
 		return true
 	}

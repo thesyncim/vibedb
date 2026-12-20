@@ -30,7 +30,7 @@ func TestFileStoreReplayNeverAdmitsCanonicalCatalogExtent(
 	})
 
 	state := collection.state.Load()
-	catalogExtent, ok := storeio.StateRootPageCatalogExtent(state.root.full())
+	catalogExtent, ok := storeio.StateRootPageCatalogExtent(state.root)
 	if !ok {
 		t.Fatal("created Store has no canonical catalog run")
 	}

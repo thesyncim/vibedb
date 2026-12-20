@@ -499,12 +499,6 @@ overlap. Updates within the leaf and variable-width columns still use
 the general merge. Both paths rebuild the encoded leaf and run the same
 durability checks.
 
-Sharing [immutable catalog fields](../durability.md#what-a-snapshot-keeps)
-then reduced the median commit-only cost to **851 B/op** (844–863 B/op,
-three runs of 300). The median time was 16.91 ms during concurrent builds.
-Rerun on an idle host before comparing latency. The publication records
-still require fresh storage while older readers retain snapshots.
-
 The earlier separate-write path could expose a partial transaction after a failure.
 The shared path waits for every prepare sync before writing the decision.
 The timing depends on storage latency and excludes replication.

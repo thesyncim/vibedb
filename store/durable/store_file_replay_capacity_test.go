@@ -274,7 +274,7 @@ func TestPointFreeFoldSkewRepacksWholeImageBeforeRefusing(t *testing.T) {
 		t.Fatalf("skewed incremental plan = %v, want segment-index overflow", err)
 	}
 
-	state := &fileStoreState{root: newFileStateRoot(storeio.StateRoot{Generation: 1})}
+	state := &fileStoreState{root: storeio.StateRoot{Generation: 1}}
 	plan, repacked, err := collection.planFreeFoldWithRepack(live, bounds, state)
 	if err != nil {
 		t.Fatal(err)
@@ -367,7 +367,7 @@ func TestPointFreeFoldFailedRepackKeepsConservativeDirtyState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := &fileStoreState{root: newFileStateRoot(storeio.StateRoot{Generation: 1})}
+	state := &fileStoreState{root: storeio.StateRoot{Generation: 1}}
 	if _, _, err := collection.planFreeFoldWithRepack(live, bounds, state); !errors.Is(
 		err, storeio.ErrRetiredExtentCapacity,
 	) {

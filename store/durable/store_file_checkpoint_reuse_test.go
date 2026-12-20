@@ -2,7 +2,6 @@ package durable
 
 import (
 	"bytes"
-	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -64,7 +63,7 @@ func TestCheckpointReuseNeverOverwritesPublishedRoots(t *testing.T) {
 	var published [65]*fileStoreState
 	for i := range published {
 		gen := uint64(i + 1)
-		published[i] = c.nextFileState(newFileStateRoot(storeio.StateRoot{Generation: gen}), gen*4096, storeio.PageRef{})
+		published[i] = c.nextFileState(storeio.StateRoot{Generation: gen}, gen*4096, storeio.PageRef{})
 	}
 	for i, state := range published {
 		if gen := uint64(i + 1); state.root.Generation != gen || state.fileEnd != gen*4096 {
@@ -103,66 +102,12 @@ func TestCheckpointReuseFreeEditBoundary(t *testing.T) {
 	check(63)
 }
 
-func TestPublicationMetadataIsolated(t *testing.T) {
-	var zero fileStateRoot
-	if zero.full() != (storeio.StateRoot{}) {
-		t.Fatal("zero root did not round-trip")
-	}
-	base := storeio.StateRoot{Generation: 1, PageSize: 4096, DocumentCount: 1, NextLogicalID: 2, IndexCount: 3}
-	r := newFileStateRoot(base)
-	s := r
-	s.Generation++
-	s.NextLogicalID++
-	s.DocumentCount++
-	s.PrimaryRoot.Offset = 4096
-	s.ExactIndexRoot.Offset = 8192
-	if r.full() != base || s.StateRoot != r.StateRoot {
-		t.Fatal("ordinary publication changed catalog")
-	}
-	expected := base
-	expected.Generation++
-	expected.NextLogicalID++
-	expected.DocumentCount++
-	expected.PrimaryRoot.Offset = 4096
-	expected.ExactIndexRoot.Offset = 8192
-	if s.full() != expected {
-		t.Fatal("hot fields lost")
-	}
-	s.detachMetadata()
-	s.IndexCount++
-	if r.full() != base || s.full().IndexCount != 4 {
-		t.Fatal("catalog update modified pinned state")
-	}
-}
-
 func BenchmarkFilePublication(b *testing.B) {
 	var c Table
-	r := newFileStateRoot(storeio.StateRoot{})
-	b.ReportAllocs()
-	for b.Loop() {
-		r.Generation++
-		c.state.Store(c.nextFileState(r, 4096, storeio.PageRef{}))
-	}
-}
-
-func BenchmarkFilePublicationFullRoot(b *testing.B) {
-	type oldState struct {
-		root     storeio.StateRoot
-		fileEnd  uint64
-		freeHead storeio.PageRef
-	}
-	var pending []oldState
-	var state atomic.Pointer[oldState]
 	var r storeio.StateRoot
 	b.ReportAllocs()
 	for b.Loop() {
 		r.Generation++
-		if len(pending) == 0 {
-			pending = make([]oldState, 16)
-		}
-		next := &pending[0]
-		pending = pending[1:]
-		*next = oldState{root: r, fileEnd: 4096}
-		state.Store(next)
+		c.state.Store(c.nextFileState(r, 4096, storeio.PageRef{}))
 	}
 }

@@ -434,7 +434,7 @@ func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t 
 			collection.writer.Unlock()
 			t.Fatal(err)
 		}
-		target := current.root.full()
+		target := current.root
 		target.Generation = generation
 		target.MigrationInstalledGeneration = generation
 		target.PrimaryRoot = build.primary
@@ -468,10 +468,10 @@ func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t 
 			collection.writer.Unlock()
 			t.Fatal(err)
 		}
-		nextState := &fileStoreState{root: newFileStateRoot(target), fileEnd: current.fileEnd, freeHead: current.freeHead}
+		nextState := &fileStoreState{root: target, fileEnd: current.fileEnd, freeHead: current.freeHead}
 		collection.snapshotGate.Lock()
 		collection.beginReaderFence()
-		if err := storeio.PublishStagedStateConditional(tx, current.root.full(), target, collection.inlineFree, descriptor); err != nil {
+		if err := storeio.PublishStagedStateConditional(tx, current.root, target, collection.inlineFree, descriptor); err != nil {
 			collection.endReaderFence()
 			collection.snapshotGate.Unlock()
 			_ = tx.Abort()
@@ -634,7 +634,7 @@ func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t 
 			collection.writer.Unlock()
 			t.Fatal(err)
 		}
-		target := current.root.full()
+		target := current.root
 		target.Generation = generation
 		target.MigrationInstalledGeneration = generation
 		target.PrimaryRoot = build.primary
@@ -668,10 +668,10 @@ func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t 
 			collection.writer.Unlock()
 			t.Fatal(err)
 		}
-		nextState := &fileStoreState{root: newFileStateRoot(target), fileEnd: current.fileEnd, freeHead: current.freeHead}
+		nextState := &fileStoreState{root: target, fileEnd: current.fileEnd, freeHead: current.freeHead}
 		collection.snapshotGate.Lock()
 		collection.beginReaderFence()
-		if err := storeio.PublishStagedStateConditional(tx, current.root.full(), target, collection.inlineFree, descriptor); err != nil {
+		if err := storeio.PublishStagedStateConditional(tx, current.root, target, collection.inlineFree, descriptor); err != nil {
 			collection.endReaderFence()
 			collection.snapshotGate.Unlock()
 			_ = tx.Abort()

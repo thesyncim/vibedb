@@ -230,7 +230,7 @@ func TestRecoveryJournalPrimaryNativeFoldMatchesSerial(t *testing.T) {
 
 	nativeState, serialState := native.state.Load(), serial.state.Load()
 	if nativeState == nil || serialState == nil ||
-		nativeState.root.full() != serialState.root.full() ||
+		nativeState.root != serialState.root ||
 		nativeState.fileEnd != serialState.fileEnd {
 		t.Fatalf("fold states differ: native=%+v serial=%+v",
 			nativeState, serialState)
@@ -773,7 +773,7 @@ func TestFilePrimaryNativeFoldWorkerCountIdentity(t *testing.T) {
 	if serialState == nil || parallelState == nil {
 		t.Fatal("fold published a nil state")
 	}
-	if serialState.root.full() != parallelState.root.full() ||
+	if serialState.root != parallelState.root ||
 		serialState.fileEnd != parallelState.fileEnd {
 		t.Fatalf("worker-count states differ:\nserial=%+v end=%d\nparallel=%+v end=%d",
 			serialState.root, serialState.fileEnd,

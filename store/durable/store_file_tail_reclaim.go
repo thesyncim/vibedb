@@ -74,7 +74,7 @@ func (c *Table) canTrimTailFreeExtent(
 
 func (c *Table) tailTrimFloorLocked(state *fileStoreState) uint64 {
 	var floor uint64
-	if extent, ok := storeio.StateRootPageCatalogExtent(state.root.full()); ok {
+	if extent, ok := storeio.StateRootPageCatalogExtent(state.root); ok {
 		floor = max(floor, extent.Offset+extent.Length)
 	}
 	for _, extent := range c.retireScratch {
@@ -1086,7 +1086,7 @@ stageTailRelocateState:
 	reserved = true
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	if err = tx.PublishInline(nextState.root.full(), nextInline); err == nil {
+	if err = tx.PublishInline(nextState.root, nextInline); err == nil {
 		router.UpdateLeaf(target, nextLeaf, generation)
 		c.pageValidator.update(nextState)
 		c.publishFileState(nextState)
@@ -1161,7 +1161,7 @@ func (c *Table) advanceFreeReclaimRootLocked() (err error) {
 	reserved = true
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	if err = tx.PublishInline(next.root.full(), nextInline); err == nil {
+	if err = tx.PublishInline(next.root, nextInline); err == nil {
 		if router := c.primaryRouter.Load(); router != nil {
 			router.AdvanceGeneration(generation)
 		}

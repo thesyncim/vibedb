@@ -284,7 +284,7 @@ func fileStoreFreeLogBounds(
 		FileEnd:       state.fileEnd,
 		NextLogicalID: state.root.NextLogicalID,
 	}
-	if extent, ok := storeio.StateRootPageCatalogExtent(state.root.full()); ok {
+	if extent, ok := storeio.StateRootPageCatalogExtent(state.root); ok {
 		bounds.ProtectedExtent = extent
 	}
 	return bounds

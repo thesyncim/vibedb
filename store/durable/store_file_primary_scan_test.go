@@ -45,7 +45,7 @@ func openRedundantPrimaryScan(
 	}
 	t.Cleanup(func() { _ = primary.Close() })
 	primaryRoot := primary.state.Load().root
-	classCounts := filePrimaryLeafClassCounts(t, primaryFile, primaryRoot.full())
+	classCounts := filePrimaryLeafClassCounts(t, primaryFile, primaryRoot)
 	t.Logf(
 		"scan compact leaves=%d",
 		classCounts[storeio.CommonPrimaryLeafCompact],
