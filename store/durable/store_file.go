@@ -194,9 +194,10 @@ type Table struct {
 	// proven to begin with a non-empty VCS1 compact leaf (no prior VCSB leaf),
 	// avoiding re-validating leaf 0's compact alphabet on every VCS1 FromFile
 	// query's columnar auto-detect probe.
-	nonColumnarGen atomic.Uint64
-	visibilityMu   sync.Mutex
-	pendingVisible []filePendingState
+	nonColumnarGen            atomic.Uint64
+	visibilityMu              sync.Mutex
+	pendingVisible            []*fileStoreState
+	pendingHead, pendingCount int
 
 	committer *storeio.Committer
 	// exactRootRecoveryFloor is the minimum generation named by every complete

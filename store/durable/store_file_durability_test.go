@@ -2,6 +2,7 @@ package durable
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -231,14 +232,14 @@ func TestFileStoreAsyncCreatedSyncReopenChainFenceFailureFailsClosed(t *testing.
 func TestFileStoreDurablePromotionSelectsNewestGroupedGeneration(t *testing.T) {
 	collection := &Table{
 		options:        normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}},
-		pendingVisible: make([]filePendingState, 4),
+		pendingVisible: make([]*fileStoreState, 4),
 	}
 	initial := durabilityTestState(1)
 	collection.initializeFileState(initial)
 	second := durabilityTestState(2)
 	third := durabilityTestState(3)
-	collection.pendingVisible[2] = filePendingState{generation: 2, state: second}
-	collection.pendingVisible[3] = filePendingState{generation: 3, state: third}
+	collection.recordPendingFileStateLocked(second, 1)
+	collection.recordPendingFileStateLocked(third, 1)
 
 	collection.promoteDurableStateLocked(3)
 	if got := collection.visibleState.Load(); got != third {
@@ -248,8 +249,8 @@ func TestFileStoreDurablePromotionSelectsNewestGroupedGeneration(t *testing.T) {
 		t.Fatalf("durable state = %p, want grouped latest %p", got, third)
 	}
 	for index, pending := range collection.pendingVisible {
-		if pending.state != nil {
-			t.Fatalf("pending slot %d retained generation %d", index, pending.generation)
+		if pending != nil {
+			t.Fatalf("pending slot %d retained generation %d", index, pending.root.Generation)
 		}
 	}
 }
@@ -259,7 +260,7 @@ func TestFileStoreDurablePromotionGuardSkipsUnchangedWatermark(t *testing.T) {
 		options: normalizedFileStoreOptions{
 			Options: Options{Durability: DurabilityBufferedVisible},
 		},
-		pendingVisible: make([]filePendingState, 1_024),
+		pendingVisible: make([]*fileStoreState, 1_024),
 	}
 	initial := durabilityTestState(10)
 	collection.initializeFileState(initial)
@@ -272,18 +273,14 @@ func TestFileStoreDurablePromotionGuardSkipsUnchangedWatermark(t *testing.T) {
 	if got := collection.durableState.Load(); got != initial {
 		t.Fatalf("durable state = %p, want unchanged %p", got, initial)
 	}
-	slot := next.root.Generation & uint64(len(collection.pendingVisible)-1)
-	pending := collection.pendingVisible[slot]
-	if pending.generation != 11 || pending.state != next {
-		t.Fatalf(
-			"pending slot = generation %d state %p, want 11/%p",
-			pending.generation, pending.state, next,
-		)
+	slot := collection.pendingHead
+	if collection.pendingCount != 1 || collection.pendingVisible[slot] != next {
+		t.Fatal("missing pending publication")
 	}
 	if scanned := collection.promoteDurableStateIfAdvancedLocked(10); scanned {
 		t.Fatal("unchanged durable watermark scanned the visibility ring")
 	}
-	if pending = collection.pendingVisible[slot]; pending.state != next {
+	if pending := collection.pendingVisible[slot]; pending != next {
 		t.Fatal("guard changed pending publication at unchanged watermark")
 	}
 }
@@ -296,7 +293,7 @@ func TestFileStorePublishRecordsPendingBeforePromotion(t *testing.T) {
 			// promotion sees the pending entry recorded by this same call.
 			Options: Options{Durability: DurabilitySync},
 		},
-		pendingVisible: make([]filePendingState, 4),
+		pendingVisible: make([]*fileStoreState, 4),
 	}
 	initial := durabilityTestState(1)
 	collection.initializeFileState(initial)
@@ -311,11 +308,11 @@ func TestFileStorePublishRecordsPendingBeforePromotion(t *testing.T) {
 	if got := collection.visibleState.Load(); got != second {
 		t.Fatalf("visible state = %p, want just-published %p", got, second)
 	}
-	slot := second.root.Generation & uint64(len(collection.pendingVisible)-1)
-	if pending := collection.pendingVisible[slot]; pending.state != nil {
+	slot := 0
+	if pending := collection.pendingVisible[slot]; pending != nil {
 		t.Fatalf(
 			"promoted pending slot retained generation %d state %p",
-			pending.generation, pending.state,
+			pending.root.Generation, pending,
 		)
 	}
 }
@@ -325,7 +322,7 @@ func TestFileStoreDurablePromotionGuardHandlesGroupedGap(t *testing.T) {
 		options: normalizedFileStoreOptions{
 			Options: Options{Durability: DurabilityBufferedVisible},
 		},
-		pendingVisible: make([]filePendingState, 8),
+		pendingVisible: make([]*fileStoreState, 8),
 	}
 	initial := durabilityTestState(1)
 	collection.initializeFileState(initial)
@@ -345,16 +342,8 @@ func TestFileStoreDurablePromotionGuardHandlesGroupedGap(t *testing.T) {
 	if got := collection.durableState.Load(); got != third {
 		t.Fatalf("grouped durable state = %p, want generation-3 %p", got, third)
 	}
-	for _, generation := range []uint64{2, 3} {
-		slot := generation & uint64(len(collection.pendingVisible)-1)
-		if pending := collection.pendingVisible[slot]; pending.state != nil {
-			t.Fatalf("eligible generation %d remained pending", generation)
-		}
-	}
-	fourthSlot := fourth.root.Generation &
-		uint64(len(collection.pendingVisible)-1)
-	if pending := collection.pendingVisible[fourthSlot]; pending.state != fourth {
-		t.Fatalf("future generation 4 was cleared by generation-3 fence")
+	if collection.pendingCount != 1 || collection.pendingVisible[collection.pendingHead] != fourth || collection.pendingVisible[0] != nil || collection.pendingVisible[1] != nil {
+		t.Fatal("expected only generation 4 to remain pending")
 	}
 	if scanned := collection.promoteDurableStateIfAdvancedLocked(4); !scanned {
 		t.Fatal("second advanced watermark skipped promotion scan")
@@ -367,12 +356,10 @@ func TestFileStoreDurablePromotionGuardHandlesGroupedGap(t *testing.T) {
 func BenchmarkFileStoreDurablePromotionGuard(b *testing.B) {
 	newTable := func() *Table {
 		collection := &Table{
-			pendingVisible: make([]filePendingState, 1_024),
+			pendingVisible: make([]*fileStoreState, 1_024),
 		}
 		collection.initializeFileState(durabilityTestState(1))
-		collection.pendingVisible[2] = filePendingState{
-			generation: 2, state: durabilityTestState(2),
-		}
+		collection.recordPendingFileStateLocked(durabilityTestState(2), 1)
 		return collection
 	}
 	b.Run("unchanged-guard", func(b *testing.B) {
@@ -385,7 +372,7 @@ func BenchmarkFileStoreDurablePromotionGuard(b *testing.B) {
 			}
 		}
 	})
-	b.Run("full-scan-control", func(b *testing.B) {
+	b.Run("future-head", func(b *testing.B) {
 		collection := newTable()
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -403,7 +390,7 @@ func TestFileStoreAsyncFailureRollsBackOrRejectsCanonicalView(t *testing.T) {
 		options: normalizedFileStoreOptions{
 			Options: Options{Durability: DurabilityAsyncVisible},
 		},
-		pendingVisible: make([]filePendingState, 4),
+		pendingVisible: make([]*fileStoreState, 4),
 	}
 	copyOnWrite.initializeFileState(initial)
 	copyOnWrite.visibleState.Store(volatile)
@@ -419,7 +406,7 @@ func TestFileStoreAsyncFailureRollsBackOrRejectsCanonicalView(t *testing.T) {
 				MaterializationDamageGranule: 512,
 			},
 		},
-		pendingVisible: make([]filePendingState, 4),
+		pendingVisible: make([]*fileStoreState, 4),
 	}
 	canonical.initializeFileState(initial)
 	canonical.visibleState.Store(volatile)
@@ -594,5 +581,64 @@ func TestFileStoreSyncFailureNeverExposesRejectedMutation(t *testing.T) {
 	if got, found, err := reopened.AppendRaw(nil, []byte(key)); err != nil || !found ||
 		string(got) != string(before) {
 		t.Fatalf("reopened value = (%q, %v, %v), want durable baseline %q", got, found, err, before)
+	}
+}
+
+func BenchmarkFileStoreVisibilityAdvance(b *testing.B) {
+	for _, slots := range []int{64, 1024} {
+		b.Run(fmt.Sprint(slots), func(b *testing.B) {
+			c := &Table{pendingVisible: make([]*fileStoreState, slots)}
+			initial, next := durabilityTestState(1), durabilityTestState(2)
+			c.initializeFileState(initial)
+			b.ReportAllocs()
+			for b.Loop() {
+				c.recordPendingFileStateLocked(next, 2)
+				if c.durableState.Load() != next {
+					b.Fatal("missed promotion")
+				}
+				c.durableState.Store(initial)
+			}
+		})
+	}
+}
+
+func TestFileStoreDurablePromotionGenerationJumps(t *testing.T) {
+	c := &Table{options: normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}}, pendingVisible: make([]*fileStoreState, 2)}
+	held := durabilityTestState(1)
+	c.initializeFileState(held)
+	for i := uint64(2); i < 100; i += 4 {
+		first, second := durabilityTestState(i), durabilityTestState(i+2)
+		c.recordPendingFileStateLocked(first, i-1)
+		c.recordPendingFileStateLocked(second, i-1)
+		c.recordPendingFileStateLocked(second, i-1)
+		c.promoteDurableStateLocked(i + 1)
+		if c.visibleState.Load() != first || c.durableState.Load() != first || c.pendingCount != 1 {
+			t.Fatal("lost earlier root", i)
+		}
+		c.promoteDurableStateLocked(i + 2)
+		if c.visibleState.Load() != second || c.pendingCount != 0 || held.root.Generation != 1 {
+			t.Fatal("bad retirement", i)
+		}
+	}
+}
+
+func TestFileStoreDurablePromotionFullQueue(t *testing.T) {
+	c := &Table{options: normalizedFileStoreOptions{Options: Options{Durability: DurabilityAsyncVisible}}, pendingVisible: make([]*fileStoreState, 2)}
+	c.initializeFileState(durabilityTestState(1))
+	for i := uint64(2); i < 101; i++ {
+		state := durabilityTestState(i)
+		c.recordPendingFileStateLocked(state, max(1, i-2))
+		if c.durableState.Load().root.Generation != max(1, i-2) || c.visibleState.Load() != state {
+			t.Fatal("wrong root at wrap", i)
+		}
+	}
+	c.poisonPersistence(nil)
+	if c.visibleState.Load().root.Generation != 98 || c.pendingCount != 0 || c.pendingHead != 0 {
+		t.Fatal("failed commit retained volatile roots")
+	}
+	for _, p := range c.pendingVisible {
+		if p != nil {
+			t.Fatal("failed commit retained pending root")
+		}
 	}
 }

@@ -207,6 +207,13 @@ Buffered writes can still perform I/O to initialize files or metadata.
 Asynchronous writes use a background committer. A full queue or a page
 cache waiting for persistence can slow the producer.
 
+A grouped commit can skip generation numbers. The table keeps pending
+roots in publication order. When a persistence barrier completes, the
+table selects the newest root covered by that barrier and drops its queue
+references to earlier roots. Readers holding an older snapshot keep their
+own references. A later barrier cannot move a journal-backed reader back
+to an older checkpoint.
+
 The default backend is `BackendAuto`. Choose `BackendPortable` or, on
 Linux, `BackendIOUring` to request a specific implementation. Reads and
 writes default to `ReadBuffered` and `WriteBuffered`. Their `DirectTry`

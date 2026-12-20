@@ -355,7 +355,7 @@ func newTableResources(
 		freeDeltaPerPage:         deltaPerPage,
 		freeImagePerPage:         imagePerPage,
 		freeIndexPerPage:         indexPerPage,
-		pendingVisible:           make([]filePendingState, fileVisibilitySlots(options.QueueSlots)),
+		pendingVisible:           make([]*fileStoreState, fileVisibilitySlots(options.QueueSlots)),
 		mutationCombiner: newPrimaryMutationCombiner(
 			options.QueueSlots, options.MaxBatchDocuments, options.MaxBatchBytes,
 		),

@@ -15,11 +15,6 @@ func publicReaderLeaseError(err error) error {
 
 const defaultFileVisibilitySlots = 64
 
-type filePendingState struct {
-	generation uint64
-	state      *fileStoreState
-}
-
 func fileVisibilitySlots(configured int) int {
 	if configured == 0 {
 		return defaultFileVisibilitySlots
@@ -163,11 +158,26 @@ func (c *Table) publishFileState(state *fileStoreState) {
 func (c *Table) recordPendingFileStateLocked(
 	state *fileStoreState, durableGeneration uint64,
 ) {
-	slot := state.root.Generation & uint64(len(c.pendingVisible)-1)
-	c.pendingVisible[slot] = filePendingState{
-		generation: state.root.Generation,
-		state:      state,
+	// The writer publishes in generation order. Index by publication, since
+	// a single grouped write can advance by an entire ring of generations.
+	ring := c.pendingVisible
+	mask := len(ring) - 1
+	if c.pendingCount > 0 && ring[(c.pendingHead+c.pendingCount-1)&mask].root.Generation == state.root.Generation {
+		// A replacement at the same generation takes no additional slot.
+		c.pendingCount--
 	}
+	if c.pendingCount == len(ring) {
+		// The barrier callback may be waiting on visibilityMu. Preserve
+		// its eligible prefix before reusing a slot. Buffered overlays
+		// can otherwise lap the ring between physical checkpoints.
+		c.promoteDurableStateIfAdvancedLocked(durableGeneration)
+		if c.pendingCount == len(ring) {
+			c.pendingHead = (c.pendingHead + 1) & mask
+			c.pendingCount--
+		}
+	}
+	ring[(c.pendingHead+c.pendingCount)&mask] = state
+	c.pendingCount++
 	// The journal-backed synchronous lane appended and synced its redo record
 	// before this publish, so the state is already durable and may become
 	// visible now. Only the chain-fence sync lane must withhold visibility until
@@ -178,7 +188,7 @@ func (c *Table) recordPendingFileStateLocked(
 	c.promoteDurableStateIfAdvancedLocked(durableGeneration)
 }
 
-// promoteDurableStateIfAdvancedLocked avoids an O(len(pendingVisible)) scan
+// promoteDurableStateIfAdvancedLocked avoids checking the queue
 // while the physical durable watermark is unchanged. In buffered-visible and
 // journal-backed synchronous operation that is almost every mutation between
 // physical checkpoints (the competitive shape configures 1,024 visibility
@@ -221,19 +231,15 @@ func (c *Table) promoteDurableState(generation uint64) {
 func (c *Table) promoteDurableStateLocked(generation uint64) {
 	current := c.durableState.Load()
 	var candidate *fileStoreState
-	if current != nil {
-		candidate = current
-	}
-	for index := range c.pendingVisible {
-		pending := &c.pendingVisible[index]
-		if pending.state == nil || pending.generation > generation {
-			continue
+	for c.pendingCount > 0 {
+		next := c.pendingVisible[c.pendingHead]
+		if next.root.Generation > generation {
+			break
 		}
-		if candidate == nil ||
-			pending.generation > candidate.root.Generation {
-			candidate = pending.state
-		}
-		*pending = filePendingState{}
+		candidate = next
+		c.pendingVisible[c.pendingHead] = nil
+		c.pendingHead = (c.pendingHead + 1) & (len(c.pendingVisible) - 1)
+		c.pendingCount--
 	}
 	if candidate == nil ||
 		current != nil && candidate.root.Generation <= current.root.Generation {
@@ -276,6 +282,7 @@ func (c *Table) poisonPersistence(_ error) {
 		c.visibleState.Store(durable)
 	}
 	clear(c.pendingVisible)
+	c.pendingHead, c.pendingCount = 0, 0
 	c.visibilityMu.Unlock()
 	c.snapshotGate.Unlock()
 }
