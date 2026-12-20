@@ -357,6 +357,10 @@ func (l *walLog) open(root, id string) error {
 // Only the repository owner repairs a torn final write. An intact frame
 // with an invalid chain is corruption, never a truncatable tail.
 func (l *walLog) openAfter(root, id string, applied Position) error {
+	return l.openVerified(root, id, applied, nil)
+}
+
+func (l *walLog) openVerified(root, id string, applied Position, publisher *publisherState) error {
 	pos, err := ParsePosition(id)
 	if err != nil || pos.End != 0 {
 		return errWAL
@@ -397,7 +401,18 @@ func (l *walLog) openAfter(root, id string, applied Position) error {
 		}()
 	}
 	for {
-		e = l.readFrame(f, walVerify)
+		// Only collect a suffix starting at an exact checkpoint boundary.
+		// Keep validating the chain even if the source cannot resume it.
+		extend := publisher != nil && publisher.Position == l.pos
+		mode := walVerify
+		size, readErr := l.readSize(f)
+		e = readErr
+		if e == nil {
+			if extend && size <= walMax {
+				mode = walPayload
+			}
+			e = l.readBody(f, size, mode)
+		}
 		if e == io.EOF {
 			break
 		}
@@ -411,6 +426,12 @@ func (l *walLog) openAfter(root, id string, applied Position) error {
 			return e
 		}
 		l.advance()
+		if mode == walPayload {
+			publisher.follow(l)
+		}
+	}
+	if publisher != nil && cap(l.buf) > walBlockSize {
+		l.buf = nil
 	}
 	return errors.Join(f.Sync(), dbimage.SyncDir(root))
 }

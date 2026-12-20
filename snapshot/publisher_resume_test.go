@@ -76,7 +76,7 @@ func BenchmarkPublisherResume(b *testing.B) {
 }
 
 func TestPublisherResumeFallback(t *testing.T) {
-	for _, mode := range []string{"corrupt", "newer-wal", "new-source"} {
+	for _, mode := range []string{"corrupt", "discontinuous-wal", "new-source"} {
 		t.Run(mode, func(t *testing.T) {
 			db := openSource(t, "local")
 			seed(t, db)
@@ -91,8 +91,15 @@ func TestPublisherResumeFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
-			if mode == "newer-wal" {
-				step(t, c)
+			if mode == "discontinuous-wal" {
+				name, off, raw, err := c.tail.Read(t.Context())
+				if err != nil || name == "" {
+					t.Fatal(name, err)
+				}
+				// Valid frame and record, wrong target position.
+				if err = c.log.appendRecord(name, off+512, raw); err != nil {
+					t.Fatal(err)
+				}
 			}
 			c.fault = context.Canceled
 			if err = c.Close(); err != nil {
@@ -154,6 +161,10 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		if err = p.Checkpoint(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		if os.Getenv("VIBEDB_PUBLISHER_SUFFIX") != "" {
+			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (4,'a')")
+			pos = step(t, p)
+		}
 		if err = os.WriteFile(filepath.Join(dir, "pos"), []byte(pos.String()), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -172,5 +183,169 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	if next.Base != base.Base || next.End <= base.End {
 		t.Fatal("append lost the recovered cursor", base, next)
 	}
-	checkRows(t, root, next.String(), 3)
+	want := 3
+	if os.Getenv("VIBEDB_PUBLISHER_SUFFIX") != "" {
+		want++
+	}
+	checkRows(t, root, next.String(), want)
+}
+
+func TestPublisherResumeProcessLossAfterCheckpoint(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_SUFFIX", "1")
+	TestPublisherResumeProcessLoss(t)
+}
+
+func TestPublisherResumeSuffix(t *testing.T) {
+	ctx := t.Context()
+	db := openSource(t, "local")
+	seed(t, db)
+	src := Source{Name: "source", DB: db}
+	dir := t.TempDir()
+	c, err := src.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
+	first := step(t, c)
+	last := first
+	// Cross the first journal capacity increase before the restart.
+	for id := 3; id <= 17; id++ {
+		if _, err := db.Exec(ctx, "INSERT INTO items (id,kind) VALUES (?,'a')", id); err != nil {
+			t.Fatal(err)
+		}
+		last = step(t, c)
+	}
+	c.fault = context.Canceled
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (18,'a')")
+	c, err = src.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position() != last {
+		t.Fatal("lost published prefix", c.Position(), last)
+	}
+	next := step(t, c)
+	if next.Base != first.Base || next.End <= last.End {
+		t.Fatal("unexpected next", next)
+	}
+	if ok, err := c.Next(ctx); ok || err != nil {
+		t.Fatal("duplicate append", ok, err)
+	}
+	checkRows(t, dir, first.String(), 2)
+	checkRows(t, dir, last.String(), 17)
+	checkRows(t, dir, next.String(), 18)
+}
+
+// Reopen the same verified checkpoint without rewriting it between runs.
+func BenchmarkPublisherResumeSuffix(b *testing.B) {
+	ctx := b.Context()
+	db := openSource(b, "local")
+	seed(b, db)
+	s := Source{Name: "publisher", DB: db}
+	dir := b.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err = c.Checkpoint(ctx); err != nil {
+		b.Fatal(err)
+	}
+	base := c.Position()
+	for i := range 16 {
+		if _, err := db.Exec(ctx, "INSERT INTO items (id,kind) VALUES (?,'a')", i+2); err != nil {
+			b.Fatal(err)
+		}
+		step(b, c)
+	}
+	want := c.Position()
+	if want.Base != base.Base || want.End <= base.End {
+		b.Fatal("unexpected snapshot")
+	}
+	c.fault = context.Canceled
+	if err = c.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		c, err = s.OpenCursor(ctx, dir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if c.Position() != want {
+			b.Fatal("reseeded", b.N, c.Position(), want)
+		}
+		c.fault = context.Canceled
+		if err = c.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestPublisherResumeAtomicGroup(t *testing.T) {
+	ctx := t.Context()
+	db := twoTableDB(t)
+	src := Source{Name: "pair", DB: db}
+	dir := t.TempDir()
+	c, err := src.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if c != nil {
+			c.Close()
+		}
+	}()
+	for i := 2; i <= 5; i++ {
+		if err = c.Checkpoint(ctx); err != nil {
+			t.Fatal(err)
+		}
+		txPair(t, db, i)
+		pos := step(t, c)
+		c.fault = context.Canceled
+		if err = c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c, err = src.OpenCursor(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Position() != pos {
+			t.Fatal("lost grouped cut", i, pos, c.Position())
+		}
+		if ok, err := c.Next(ctx); ok || err != nil {
+			t.Fatal("duplicate group", ok, err)
+		}
+	}
+	dst := filepath.Join(t.TempDir(), "clone")
+	if err = Restore(dir, c.Position().String(), dst); err != nil {
+		t.Fatal(err)
+	}
+	copyDB, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer copyDB.Close()
+	for _, table := range []string{"items", "other"} {
+		rows, err := copyDB.Query(ctx, "SELECT id FROM "+table+" ORDER BY id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count int64
+		for rows.Next() {
+			count++
+			if id, ok := rows.Cell(0).Int64(); !ok || id != count {
+				t.Fatal(table, id, count)
+			}
+		}
+		if err = rows.Close(); err != nil || count != 5 {
+			t.Fatal(table, count, err)
+		}
+	}
 }

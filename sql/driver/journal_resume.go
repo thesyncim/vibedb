@@ -1,10 +1,11 @@
 package driver
 
 import (
+	"bytes"
 	"context"
-
 	"crypto/sha256"
 	"errors"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,12 +24,62 @@ type JournalResume struct {
 	Metadata     [3][32]byte
 	Marker       storeio.MarkerPosition
 	MarkerDigest [32]byte
-	Tables       map[string]resumeMember
+	Tables       map[string]*resumeMember
 }
 
 type resumeMember struct {
 	Source, Replica storeio.RecoveryPosition
 	Digest          [32]byte
+	prefix          uint64
+	suffix          hash.Hash
+}
+
+// ExtendCommit records a candidate continuation only. Resume checks the
+// accumulated bytes against the original source under its writer gates.
+// A translated replica may have different bytes, so it needs a fresh cut.
+func (p *JournalResume) ExtendCommit(name []byte, off uint64, data []byte) error {
+	m := p.Tables[string(name)]
+	if m == nil || m.Source != m.Replica || off != m.Source.FileOffset() {
+		return storeio.ErrJournalGap
+	}
+	return m.extend(data, m.Source.Header)
+}
+
+// ExtendGrowth accepts exactly the header pair and the single append
+// emitted by ReadCommit. General transaction groups require a full cut.
+func (p *JournalResume) ExtendGrowth(d storeio.ImageDelta) error {
+	key, off, size, slots, err := d.Take()
+	if err != nil || off != 0 || size == 0 {
+		return storeio.ErrJournalGap
+	}
+	name := key
+	m := p.Tables[string(name)]
+	if m == nil || m.Source != m.Replica {
+		return storeio.ErrJournalGap
+	}
+	header, err := m.Source.GrowthHeader(slots, size)
+	if err != nil {
+		return err
+	}
+	target, off, size, data, err := d.Take()
+	if err != nil || len(d) != 0 || size != 0 || !bytes.Equal(target, key) || off != m.Source.FileOffset() {
+		return storeio.ErrJournalGap
+	}
+	return m.extend(data, header)
+}
+
+func (m *resumeMember) extend(data []byte, header storeio.RecoveryJournalHeader) error {
+	next, err := m.Source.NextCommit(data, header)
+	if err != nil {
+		return storeio.ErrJournalGap
+	}
+	if m.suffix == nil {
+		m.prefix = m.Source.Offset
+		m.suffix = sha256.New()
+	}
+	m.suffix.Write(data)
+	m.Source, m.Replica = next, next
+	return nil
 }
 
 func journalPrefix(path string, start, n uint64, buf []byte) ([32]byte, error) {
@@ -66,7 +117,7 @@ func (c *JournalCursor) ResumePoint(ctx context.Context) (JournalResume, error) 
 		return p, err
 	}
 	p.Revision, p.Marker = c.revision, c.marker
-	p.Tables = make(map[string]resumeMember, len(c.members))
+	p.Tables = make(map[string]*resumeMember, len(c.members))
 	err := d.txnLog.WithJournalCut(ctx, c.order, func(_ *storeio.TxnMarker) error {
 		return c.verifyResume(ctx, &p, false)
 	})
@@ -157,7 +208,11 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		pos := m.table.ImagePosition()
 		old := resumeMember{Source: m.pos, Replica: m.image.replica}
 		if restore {
-			old = p.Tables[m.file]
+			saved := p.Tables[m.file]
+			if saved == nil {
+				return storeio.ErrJournalGap
+			}
+			old = *saved
 		}
 		src := old.Source
 		// Recovery folds the acknowledged prefix then rotates one header.
@@ -172,7 +227,19 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			src.Sequence != old.Replica.Sequence {
 			return storeio.ErrJournalGap
 		}
-		sum, err := journalPrefix(filepath.Join(d.dataDir, m.file), src.FileOffset()-src.Offset, src.Offset, block[:])
+		path := filepath.Join(d.dataDir, m.file)
+		prefix := src.Offset
+		if old.suffix != nil {
+			prefix = old.prefix
+			tailSum, err := journalPrefix(path, src.FileOffset()-(src.Offset-prefix), src.Offset-prefix, block[:])
+			if err != nil {
+				return err
+			}
+			if tailSum != [32]byte(old.suffix.Sum(block[:0])) {
+				return storeio.ErrJournalGap
+			}
+		}
+		sum, err := journalPrefix(path, src.FileOffset()-src.Offset, prefix, block[:])
 		if err != nil {
 			return err
 		}
@@ -187,7 +254,8 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			m.image.split.Acknowledge(src)
 		} else {
 			old.Digest = sum
-			p.Tables[m.file] = old
+			saved := old
+			p.Tables[m.file] = &saved
 		}
 	}
 	return nil

@@ -222,15 +222,26 @@ attempts a final checkpoint but does not report checkpoint errors.
 Reopen with the same source, name and directory. The publisher checks
 the WAL chain and verifies the catalog, job revision, marker and journal
 prefixes. A single recovery rotation is acceptable when the retained
-records still prove the exact folded generation and sequence. A missing
-or damaged checkpoint, overwritten prefix or WAL that advanced past
-the saved position requires a fresh seed. The checkpoint file is limited
-to 4 MiB. WAL corruption still fails the open.
+records still prove the exact folded generation and sequence.
+
+If the publisher crashed after writing more WAL, it can reuse the seed
+when each subsequent standalone commit matches the source bytes and
+sequence. This includes journal capacity increases. One final transaction
+group can also resume if the source reproduces the entire frame exactly.
+The publisher verifies the group before acknowledging any part of it.
+
+A missing or damaged checkpoint, an overwritten prefix, or a continuation
+that cannot be verified requires a fresh seed. Examples include multiple
+transaction groups after the checkpoint and frames larger than the native
+journal frame limit. The checkpoint file is limited to 4 MiB. WAL corruption
+still fails the open.
 
 ## Tests that pin this behaviour
 
 | Claim | Test |
 | --- | --- |
+| Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
+| Restart verifies a two-table transaction as a unit. | `TestPublisherResumeAtomicGroup` |
 | A save from a file, memory or remote source restores with the same rows, and a save inside an open transaction fails and leaves `CURRENT` unchanged. | `TestSnapshotLive` in [live_test.go](../../snapshot/live_test.go) |
 | A save taken while another session holds an uncommitted two-table transaction contains none of it. | `TestSnapshotLiveTransaction` |
 | An idle poll returns the same version, and each write or schema change produces a new one. | `TestSnapshotLivePoll` |

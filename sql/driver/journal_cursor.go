@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
@@ -106,6 +107,9 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 		file := filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))
 		c.members = append(c.members, journalMember{tracked: tracked, image: image, table: t.collection, file: file, pos: pos, generation: t.collection.Generation()})
 	}
+	// A restarted publisher must reproduce exactly the same group frame.
+	// The transaction marker always precedes journals in filename order.
+	slices.SortFunc(c.members, func(a, b journalMember) int { return strings.Compare(a.file, b.file) })
 	return nil
 }
 

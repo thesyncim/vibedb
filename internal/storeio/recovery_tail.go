@@ -41,7 +41,7 @@ func (d *ImageDelta) stageGrowth(name string, record []byte) error {
 // changes, the bytes are an ImageDelta containing both the new header slots
 // and this record. Otherwise the bytes are the record alone.
 func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *ImageDelta) (RecoveryPosition, []byte, error) {
-	if r == nil || p.Header != r.header && !r.grewFrom(p.Header) || p.Offset >= r.cursor || p.Sequence >= r.nextSequence || r.hasBufferedBytes.Load() {
+	if r == nil || p.Header != r.header && !r.header.grewFrom(p.Header) || p.Offset >= r.cursor || p.Sequence >= r.nextSequence || r.hasBufferedBytes.Load() {
 		return p, nil, ErrJournalGap
 	}
 	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: (*reader)[:0]}
@@ -49,14 +49,9 @@ func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *Im
 	if err != nil {
 		return p, nil, err
 	}
-	// Check the full record, including canonical batch order, without
-	// materializing per-row views that the publisher never consumes.
-	rec, padded, err := scanRecoveryRecord(raw, r.header.SectorSize, p.Sequence, nil, true)
+	next, err := p.NextCommit(raw, r.header)
 	if err != nil {
 		return p, nil, err
-	}
-	if rec.Kind == RecoveryRecordKindConditionalBatch || rec.Kind == RecoveryRecordKindDeltaBatch || rec.Generation != p.Generation+1 || padded != len(raw) {
-		return p, nil, ErrJournalGap
 	}
 	*reader = stream.buffer[:0]
 	buf := raw
@@ -68,17 +63,57 @@ func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *Im
 		if err = d.add(r.file, name, 0, recoveryJournalRegionStart+r.header.Capacity, recoveryJournalRegionStart); err != nil {
 			return p, nil, err
 		}
-		if _, err = d.reserve(name, p.FileOffset(), 0, uint64(padded)); err != nil {
+		if _, err = d.reserve(name, p.FileOffset(), 0, uint64(len(raw))); err != nil {
 			return p, nil, err
 		}
-		p.Header = r.header
 		buf = d
 	}
+	return next, buf, nil
+}
+
+// NextCommit validates a single independent record, including canonical
+// batch order, without materializing per-row views. The caller must first
+// establish header continuity (same journal or a verified growth).
+func (p RecoveryPosition) NextCommit(raw []byte, header RecoveryJournalHeader) (RecoveryPosition, error) {
+	if p.Offset > header.Capacity || uint64(len(raw)) > header.Capacity-p.Offset || p.Sequence == ^uint64(0) || p.Generation == ^uint64(0) {
+		return p, ErrJournalGap
+	}
+	rec, padded, err := scanRecoveryRecord(raw, header.SectorSize, p.Sequence, nil, true)
+	if err != nil {
+		return p, err
+	}
+	if rec.Kind == RecoveryRecordKindConditionalBatch || rec.Kind == RecoveryRecordKindDeltaBatch || rec.Generation != p.Generation+1 || padded != len(raw) {
+		return p, ErrJournalGap
+	}
+	p.Header = header
 	p.Offset += uint64(padded)
 	p.Sequence++
 	p.Generation = rec.Generation
-	return p, buf, nil
+	return p, nil
 }
 
 // FileOffset converts the cursor's region offset to a physical file offset.
 func (p RecoveryPosition) FileOffset() uint64 { return recoveryJournalRegionStart + p.Offset }
+
+// GrowthHeader accepts only a capacity increase in the same journal
+// window. A recycled base or conflicting slot cannot advance a cursor.
+func (p RecoveryPosition) GrowthHeader(raw []byte, size uint64) (RecoveryJournalHeader, error) {
+	if len(raw) != recoveryJournalRegionStart {
+		return p.Header, ErrJournalGap
+	}
+	a, err := DecodeRecoveryJournalHeader(raw)
+	if err != nil {
+		return p.Header, ErrJournalGap
+	}
+	b, err := DecodeRecoveryJournalHeader(raw[RecoveryJournalHeaderSize:])
+	if err != nil || a.RecycleCount == b.RecycleCount && a != b {
+		return p.Header, ErrJournalGap
+	}
+	if b.RecycleCount > a.RecycleCount {
+		a = b
+	}
+	if !a.grewFrom(p.Header) || size != recoveryJournalRegionStart+a.Capacity {
+		return p.Header, ErrJournalGap
+	}
+	return a, nil
+}

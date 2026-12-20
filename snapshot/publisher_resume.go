@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -18,6 +19,7 @@ const publisherCheckpoint = ".publisher-v1"
 type publisherState struct {
 	Position Position
 	Cut      driver.JournalResume
+	group    Position // final grouped frame awaiting proof, never persisted
 }
 
 // Checkpoint records a local publisher's durable cut for restart. No
@@ -42,7 +44,7 @@ func (c *Cursor) checkpoint(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(publisherState{c.log.pos, cut})
+	raw, err := json.Marshal(publisherState{Position: c.log.pos, Cut: cut})
 	if err != nil {
 		return err
 	}
@@ -82,13 +84,13 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		}
 	}
 	var log walLog
-	if err = log.open(c.root, id); err != nil {
+	if err = log.openVerified(c.root, id, Position{}, &saved); err != nil {
 		if log.f != nil {
 			log.f.Close()
 		}
 		return false, err
 	}
-	if log.pos != saved.Position {
+	if log.pos != saved.Position && log.pos != saved.group {
 		log.f.Close()
 		return false, nil
 	}
@@ -99,8 +101,65 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	if log.pos != saved.Position {
+		if err := saved.verifyGroup(ctx, &c.tail); err != nil {
+			c.tail.Close()
+			log.f.Close()
+			if errors.Is(err, storeio.ErrJournalGap) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
 	c.log = log
 	c.tail.SetOverflowWriter(&c.log)
 	c.publish(false)
 	return true, nil
+}
+
+// follow tentatively extends a checkpoint by one verified standalone
+// frame. Resume must still compare the bytes with the source under lock.
+// Leaving the position behind forces a new seed after the chain scan.
+func (s *publisherState) follow(log *walLog) {
+	b := log.buf
+	n := int(binary.LittleEndian.Uint16(b[48:]))
+	if n == 0 {
+		if s.Cut.ExtendGrowth(b[walHeader:len(b)-sha256.Size]) == nil {
+			s.Position = log.pos
+		} else {
+			s.group = log.pos
+		}
+		return
+	}
+	name := b[walHeader : walHeader+n]
+	off := binary.LittleEndian.Uint64(b[40:])
+	if s.Cut.ExtendCommit(name, off, b[walHeader+n:len(b)-sha256.Size]) == nil {
+		s.Position = log.pos
+	}
+}
+
+// A group may include conditional prepares, marker decisions and header
+// changes. Recreate it as a single cut. Only acknowledge the entire cut
+// when its frame digest matches the verified WAL tip exactly.
+func (s *publisherState) verifyGroup(ctx context.Context, tail *driver.JournalCursor) error {
+	name, off, raw, err := tail.ReadCut(ctx)
+	if err != nil {
+		return err
+	}
+	size := walHeader + len(raw) + sha256.Size
+	if name != "" || off != 0 || len(raw) == 0 || int64(size) != s.group.End-s.Position.End {
+		return storeio.ErrJournalGap
+	}
+	var header [walHeader]byte
+	prev := walLog{pos: s.Position}
+	prev.encodeHeader(header[:], uint32(size), 0, 0)
+	h := sha256.New()
+	h.Write(header[:])
+	h.Write(raw)
+	var digest [sha256.Size]byte
+	if [32]byte(h.Sum(digest[:0])) != s.group.Digest {
+		return storeio.ErrJournalGap
+	}
+	tail.Advance()
+	return nil
 }
