@@ -64,7 +64,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	if err != nil {
 		return err
 	}
-	prefix := "VIBEDB-PROMOTED-1 " + job + "\n"
+	prefix := promotionMarker + job + "\n"
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCatalogBytes+int64(len(prefix)) {
 		return errors.Join(fmt.Errorf("%s requires an existing regular catalog", op), err)
@@ -73,7 +73,10 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	if err != nil {
 		return err
 	}
-	if len(raw) >= len(prefix) && string(raw[:len(prefix)]) == prefix {
+	if job != "" && len(raw) >= len(prefix) && string(raw[:len(prefix)]) == prefix {
+		if _, _, err := splitUnfencedCatalogCommit(raw[len(prefix):]); err != nil {
+			return err
+		}
 		return syncDirectory(filepath.Dir(path))
 	}
 	d, err := openDatabase(path)

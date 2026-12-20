@@ -66,10 +66,11 @@ paths. For a database with two tables:
 11871db4…b353a152 active 6/6 replicas /data/app.vdb -> /data/rf3
 ```
 
-After that line the source no longer opens locally. An attempt fails
-with `vibedb: read SQL catalog /data/app.vdb: vibedb: SQL catalog
-integrity check failed: invalid envelope header`. The message reads like
-damage, but it is the promoted source refusing to open.
+The source now refuses local opens with `source catalog retired by
+promotion job` and the job ID. Use the cluster. Retrying the same job
+verifies the catalog envelope behind the fence and syncs the directory
+without staging again. A truncated envelope or checksum failure stops
+the retry. Preserve the source and cluster files for recovery.
 
 A failure prints `cluster promote` and the reason on standard error and
 exits with status 1. A wrong combination of flags, such as a missing

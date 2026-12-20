@@ -57,12 +57,10 @@ users, grants and job history.
 - **Recovery.** Use the same build throughout. After fencing, preserve
   the winning disk and resume the existing job. Never replace the fence
   with a previous catalog.
-- **The source afterwards.** After an offline `vibedb cluster promote
-  --db`, opening the source file again fails with `vibedb: read SQL
-  catalog <path>: vibedb: SQL catalog integrity check failed: invalid
-  envelope header`. The message reads like damage, but it is the fenced
-  catalog refusing to open. The other promotion and handoff paths were
-  not opened this way for this page.
+- **The source afterwards.** Opening an offline promotion's retired
+  source returns `ErrDirectWriteFenced` and identifies the promotion job.
+  A damaged catalog envelope still returns `ErrCatalogCorrupt`. Never
+  strip the fence to resume local writes.
 
 ## Recovery shortcuts
 

@@ -129,7 +129,25 @@ func wrapCatalogCommit(buf, payload, jobs []byte) ([]byte, error) {
 	copy(raw[8:], sum[:])
 	return raw, nil
 }
+
+const promotionMarker = "VIBEDB-PROMOTED-1 "
+const promotionFenceBytes = len(promotionMarker) + 64 + 1
+
 func splitCatalogCommit(raw []byte) ([]byte, []byte, error) {
+	if bytes.HasPrefix(raw, []byte(promotionMarker)) {
+		if len(raw) <= promotionFenceBytes || raw[promotionFenceBytes-1] != '\n' {
+			return nil, nil, ErrCatalogCorrupt
+		}
+		// Check the original envelope exactly once. Nested fences are invalid.
+		if _, _, err := splitUnfencedCatalogCommit(raw[promotionFenceBytes:]); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%w: source catalog retired by promotion job %q", ErrDirectWriteFenced, raw[len(promotionMarker):promotionFenceBytes-1])
+	}
+	return splitUnfencedCatalogCommit(raw)
+}
+
+func splitUnfencedCatalogCommit(raw []byte) ([]byte, []byte, error) {
 	if !bytes.HasPrefix(raw, catalogCommitMagic[:]) {
 		payload, err := unwrapIntegrityEnvelope(raw, catalogEnvelopeDomain, catalogEnvelopeMagic, ErrCatalogCorrupt)
 		return payload, nil, err

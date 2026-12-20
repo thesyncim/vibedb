@@ -1,0 +1,46 @@
+package driver
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPromotionFenceRetryChecksEnvelope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	job := strings.Repeat("a", 64)
+	header := []byte(promotionMarker + job + "\n")
+	valid := append(header, wrapCatalogEnvelope([]byte("{}"))...)
+	stage := func(map[string]ImageTable, ImageProcedures, map[string]string) error {
+		t.Fatal("restaged retired source")
+		return nil
+	}
+	write := func(raw []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(valid)
+	if err := WithLocalImage(path, job, stage); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{"", strings.Repeat("b", 64)} {
+		if err := WithLocalImage(path, other, stage); !errors.Is(err, ErrDirectWriteFenced) || !strings.Contains(err.Error(), job) {
+			t.Fatalf("other job: %v", err)
+		}
+	}
+	damaged := append([]byte(nil), valid...)
+	damaged[len(damaged)-1] ^= 1
+	for _, raw := range [][]byte{header, damaged, append(append([]byte(nil), header...), valid...)} {
+		write(raw)
+		if err := WithLocalImage(path, job, stage); !errors.Is(err, ErrCatalogCorrupt) {
+			t.Fatalf("retry: %v", err)
+		}
+		if _, err := UnwrapCatalogEnvelope(raw); !errors.Is(err, ErrCatalogCorrupt) {
+			t.Fatalf("unwrap: %v", err)
+		}
+	}
+}
