@@ -98,6 +98,18 @@ func TestBuildgateModuleDependenciesStayMinimal(t *testing.T) {
 // production (non-test) sources directly inside the package directory.
 func moduleImports(t *testing.T, repository, module, pkg string) map[string]bool {
 	t.Helper()
+	imports := map[string]bool{}
+	for name := range productionImports(t, repository, pkg) {
+		if strings.HasPrefix(name, module) {
+			imports[strings.TrimPrefix(name, module)] = true
+		}
+	}
+	return imports
+}
+
+// Read all platforms and build tags, including paths the host compiler skips.
+func productionImports(t *testing.T, repository, pkg string) map[string]bool {
+	t.Helper()
 	directory := filepath.Join(repository, filepath.FromSlash(pkg))
 	entries, err := os.ReadDir(directory)
 	if err != nil {
@@ -118,9 +130,7 @@ func moduleImports(t *testing.T, repository, module, pkg string) map[string]bool
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.HasPrefix(name, module) {
-				imports[strings.TrimPrefix(name, module)] = true
-			}
+			imports[name] = true
 		}
 	}
 	return imports
@@ -164,5 +174,58 @@ func repositoryRoot(t *testing.T) string {
 			t.Fatal("repository root not found")
 		}
 		directory = parent
+	}
+}
+
+// TestEngineDependencyBoundaries follows every in-module edge. External
+// packages are leaves, so an adapter hidden behind a local helper still fails.
+// Report a shortest import chain to make the offending dependency actionable.
+func TestEngineDependencyBoundaries(t *testing.T) {
+	const mod = "github.com/thesyncim/vibedb/"
+	repo := repositoryRoot(t)
+	cache := map[string][]string{}
+	adapters := []string{"database/sql", "go.etcd.io/raft", mod + "sql/driver", mod + "pgwire", mod + "gateway", mod + "internal/raftservice", mod + "internal/rafttransport"}
+	storage := append(adapters, mod+"query", mod+"sql", mod+"distribution", "net/http")
+	physical := append(storage, mod+"store", mod+"planner", "encoding/json")
+	for _, rule := range []struct {
+		root      string
+		forbidden []string
+	}{
+		{"internal/columnbatch", physical},
+		{"internal/storeio", physical},
+		{"store/durable", storage},
+		{"query", adapters},
+	} {
+		t.Run(rule.root, func(t *testing.T) {
+			parent := map[string]string{rule.root: ""}
+			queue := []string{rule.root}
+			for len(queue) > 0 {
+				pkg := queue[0]
+				queue = queue[1:]
+				imports, ok := cache[pkg]
+				if !ok {
+					imports = sortedKeys(productionImports(t, repo, pkg))
+					cache[pkg] = imports
+				}
+				for _, name := range imports {
+					for _, prefix := range rule.forbidden {
+						if name == prefix || strings.HasPrefix(name, prefix+"/") {
+							chain := name
+							for via := pkg; via != ""; via = parent[via] {
+								chain = via + " -> " + chain
+							}
+							t.Errorf("forbidden dependency %s", chain)
+							break
+						}
+					}
+					if child, local := strings.CutPrefix(name, mod); local {
+						if _, seen := parent[child]; !seen {
+							parent[child] = pkg
+							queue = append(queue, child)
+						}
+					}
+				}
+			}
+		})
 	}
 }
