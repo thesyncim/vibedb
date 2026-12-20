@@ -98,8 +98,10 @@ func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
 	n := len(c.masks)
 	if n == 0 {
 		size := min(rows, sample)
-		c.index = make(map[string]uint16, size)
-		c.masks = make([][4]uint64, 0, size)
+		if c.index == nil {
+			c.index = make(map[string]uint16, size)
+			c.masks = make([][4]uint64, 0, size)
+		}
 		c.keyArena = make([]byte, 0, size*min(64, width))
 		return
 	}
@@ -107,10 +109,12 @@ func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
 		return
 	}
 	size := min(rows, storeio.CommonPrimaryLeafWideSlots)
-	next := make(map[string]uint16, size)
-	maps.Copy(next, c.index)
-	c.index = next
-	c.masks = slices.Grow(c.masks, size-n)
+	if cap(c.masks) < size {
+		next := make(map[string]uint16, size)
+		maps.Copy(next, c.index)
+		c.index = next
+		c.masks = slices.Grow(c.masks, size-n)
+	}
 	c.keyArena = slices.Grow(c.keyArena, (size-n)*min(64, (len(c.keyArena)+n-1)/n))
 }
 
@@ -134,7 +138,7 @@ func (c *Table) deriveBucketExactContribution(
 	byIndex []exactBucketIndexContribution,
 	err error,
 ) {
-	return c.derivePublishedContribution(leafPage, bucket, bounds, nil)
+	return c.derivePublishedContribution(leafPage, bucket, bounds, nil, nil)
 }
 
 // rows, when supplied, includes published overlay changes at their original
@@ -142,13 +146,14 @@ func (c *Table) deriveBucketExactContribution(
 func (c *Table) derivePublishedContribution(
 	leafPage []byte, bucket storeio.BucketID,
 	bounds storeio.CommonPrimaryLeafBounds, rows []storeio.CommonPrimaryLeafRecord,
+	work *structuralPostingScratch,
 ) (
 	bucketLive [4]uint64,
 	byIndex []exactBucketIndexContribution,
 	err error,
 ) {
 	indexes := c.options.indexes
-	byIndex = make([]exactBucketIndexContribution, len(indexes))
+	byIndex = work.take(len(indexes))
 	var stripe storeio.CompactPrimaryStripeView
 	count := len(rows)
 	if rows == nil {
@@ -212,7 +217,14 @@ func (c *Table) derivePublishedContribution(
 		return nil
 	}
 	if rows == nil {
-		_, err = stripe.VisitPostingRows(nil, visit)
+		var buf []byte
+		if work != nil {
+			buf = work.row
+		}
+		buf, err = stripe.VisitPostingRows(buf, visit)
+		if work != nil && cap(buf) <= 4096 {
+			work.row = buf[:0]
+		}
 	} else {
 		for _, row := range rows {
 			raw := row.Value.Inline
@@ -1324,13 +1336,78 @@ type structuralBucketContribution struct {
 	byIndex []exactBucketIndexContribution
 }
 
-// resetStructuralExactLocked clears the structural posting accumulators at the
-// start of one bounded structural transaction.
+// A common split reads one source and builds two leaves. Retain at most
+// three index workspaces in total, regardless of split fanout or schema size.
+// Only the writer uses these buffers. Term bytes may outlive the fold.
+type structuralPostingScratch struct {
+	row  []byte
+	free [3][]exactBucketIndexContribution
+	used int
+}
+
+func (w *structuralPostingScratch) take(n int) []exactBucketIndexContribution {
+	if w != nil && w.used > 0 {
+		i := w.used - 1
+		if len(w.free[i]) == n {
+			out := w.free[i]
+			w.free[i] = nil
+			w.used--
+			return out
+		}
+		// An index was added or dropped.
+		clear(w.free[:])
+		w.used = 0
+	}
+	return make([]exactBucketIndexContribution, n)
+}
+
+func (w *structuralPostingScratch) recycle(buckets map[storeio.BucketID]*structuralBucketContribution) {
+	for _, b := range buckets {
+		if (w.used+1)*len(b.byIndex) > len(w.free) || len(b.byIndex) == 0 {
+			break
+		}
+		for i := range b.byIndex {
+			entry := &b.byIndex[i]
+			clear(entry.index)
+			entry.masks = entry.masks[:0]
+			entry.keyArena = nil
+		}
+		w.free[w.used] = b.byIndex
+		w.used++
+	}
+}
+
 func (c *Table) resetStructuralExactLocked() {
+	if w := c.structuralScratch; w != nil {
+		w.recycle(c.structuralExactOld)
+		w.recycle(c.structuralExactReencoded)
+	}
 	c.structuralExactReencoded = nil
 	c.structuralExactRemoved = c.structuralExactRemoved[:0]
 	c.structuralExactOld = nil
 	c.structuralExactOldReady = false
+}
+
+func (c *Table) captureStructuralContribution(
+	dst *map[storeio.BucketID]*structuralBucketContribution,
+	bucket storeio.BucketID, page []byte, bounds storeio.CommonPrimaryLeafBounds,
+	rows []storeio.CommonPrimaryLeafRecord,
+) error {
+	if !c.primaryExactActive() {
+		return nil
+	}
+	if c.structuralScratch == nil {
+		c.structuralScratch = new(structuralPostingScratch)
+	}
+	live, byIndex, err := c.derivePublishedContribution(page, bucket, bounds, rows, c.structuralScratch)
+	if err != nil {
+		return err
+	}
+	if *dst == nil {
+		*dst = make(map[storeio.BucketID]*structuralBucketContribution)
+	}
+	(*dst)[bucket] = &structuralBucketContribution{live: live, byIndex: byIndex}
+	return nil
 }
 
 // captureStructuralOldLocked records one affected bucket's pre-transaction
@@ -1346,24 +1423,7 @@ func (c *Table) captureStructuralOldLocked(
 	bucket storeio.BucketID, leafPage []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) error {
-	if !c.primaryExactActive() {
-		return nil
-	}
-	bucketLive, byIndex, err := c.deriveBucketExactContribution(
-		leafPage, bucket, bounds,
-	)
-	if err != nil {
-		return err
-	}
-	if c.structuralExactOld == nil {
-		c.structuralExactOld = make(
-			map[storeio.BucketID]*structuralBucketContribution,
-		)
-	}
-	c.structuralExactOld[bucket] = &structuralBucketContribution{
-		live: bucketLive, byIndex: byIndex,
-	}
-	return nil
+	return c.captureStructuralContribution(&c.structuralExactOld, bucket, leafPage, bounds, nil)
 }
 
 // accumulateStructuralLeafLocked records one re-encoded leaf's exact-index
@@ -1373,23 +1433,7 @@ func (c *Table) accumulateStructuralLeafLocked(
 	bucket storeio.BucketID, leafPage []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) error {
-	if !c.primaryExactActive() {
-		return nil
-	}
-	bucketLive, byIndex, err := c.deriveBucketExactContribution(
-		leafPage, bucket, bounds,
-	)
-	if err != nil {
-		return err
-	}
-	if c.structuralExactReencoded == nil {
-		c.structuralExactReencoded =
-			make(map[storeio.BucketID]*structuralBucketContribution)
-	}
-	c.structuralExactReencoded[bucket] = &structuralBucketContribution{
-		live: bucketLive, byIndex: byIndex,
-	}
-	return nil
+	return c.captureStructuralContribution(&c.structuralExactReencoded, bucket, leafPage, bounds, nil)
 }
 
 // recordStructuralRemovedBucketLocked marks a bucket removed by a structural

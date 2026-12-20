@@ -908,6 +908,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	c.retireRefScratch = c.retireRefScratch[:0]
 	c.structuralCountDelta = 0
 	c.resetStructuralExactLocked()
+	defer c.resetStructuralExactLocked()
 
 	finalLeaves, retiredLeaves, localized, err := stage(tx)
 	if err != nil {

@@ -425,11 +425,9 @@ func (c *Table) preparePrimaryBatchTopology(
 						FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
 						AllocationQuantum: state.root.PageSize,
 					}
-					live, byIndex, err := c.derivePublishedContribution(nil, route.Bucket, bounds, baseRows)
-					if err != nil {
+					if err := c.captureStructuralContribution(&c.structuralExactOld, route.Bucket, nil, bounds, baseRows); err != nil {
 						return nil, nil, nil, err
 					}
-					c.structuralExactOld = map[storeio.BucketID]*structuralBucketContribution{route.Bucket: {live: live, byIndex: byIndex}}
 				}
 				c.structuralExactOldReady = true
 			} else if c.primaryExactActive() {

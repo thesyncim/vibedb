@@ -161,6 +161,10 @@ When rebuilding a leaf’s exact index, the store allocates posting masks
 only after it finds the first indexed value. Repeated values share a mask.
 If the first 24 rows contain at least 17 distinct values, the store can
 reserve space for the rest of the leaf, up to 256 slots.
+After a split or merge, the writer keeps at most three sets of term maps
+and masks per table, plus up to 4 KiB for decoding a row. Larger splits
+can use more memory while running. The writer clears the maps and drops
+its references to term bytes on both success and failure.
 
 For K participating tables, `Database.Update` syncs K conditional
 prepares and one decision in `txn.vtm`. Default transaction limits are

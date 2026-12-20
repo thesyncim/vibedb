@@ -678,7 +678,7 @@ func TestExactContributionCardinality(t *testing.T) {
 				rows[i].Value.Inline = fmt.Appendf(nil, `{"group":"value-%03d"}`, i%terms)
 			}
 		}
-		live, by, err := c.derivePublishedContribution(nil, 0, storeio.CommonPrimaryLeafBounds{}, rows)
+		live, by, err := c.derivePublishedContribution(nil, 0, storeio.CommonPrimaryLeafBounds{}, rows, nil)
 		if err != nil || len(by) != 1 || len(by[0].index) != terms {
 			t.Fatal(terms, err, by)
 		}
@@ -704,5 +704,48 @@ func TestExactContributionCardinality(t *testing.T) {
 		if union != live || live != ([4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}) {
 			t.Fatal(terms, union, live)
 		}
+	}
+}
+
+func TestStructuralPostingScratchOwnership(t *testing.T) {
+	c, f, _ := openPrimaryBatchStore(t, primaryExactOverlayTestOptions("/group"))
+	defer f.Close()
+	defer c.Close()
+	var row [1]storeio.CommonPrimaryLeafRecord
+	capture := func(bucket storeio.BucketID, value string) string {
+		row[0].Value.Inline = []byte(value)
+		if err := c.captureStructuralContribution(&c.structuralExactOld, bucket, nil, storeio.CommonPrimaryLeafBounds{}, row[:]); err != nil {
+			t.Fatal(err)
+		}
+		b := c.structuralExactOld[bucket]
+		if b == nil || len(b.byIndex) != 1 || len(b.byIndex[0].index) != 1 {
+			t.Fatal("missing or stale contribution", bucket)
+		}
+		for key := range b.byIndex[0].index {
+			return key
+		}
+		panic("missing term")
+	}
+	key := capture(0, `{"group":"original"}`)
+	saved := string(append([]byte(nil), key...))
+	for i := 1; i < 10; i++ {
+		capture(storeio.BucketID(i), `{"group":"original"}`)
+	}
+	c.resetStructuralExactLocked()
+	w := c.structuralScratch
+	if w.used != len(w.free) {
+		t.Fatal("retained workspaces", w.used)
+	}
+	for i := 0; i < len(w.free); i++ {
+		if capture(storeio.BucketID(i), `{"group":"replaced"}`) == saved || key != saved {
+			t.Fatal("term bytes changed or stale key survived")
+		}
+	}
+	if w.used != 0 {
+		t.Fatal("workspace not reused")
+	}
+	c.resetStructuralExactLocked()
+	if got := w.take(2); len(got) != 2 || w.used != 0 {
+		t.Fatal("stale workspace after index change")
 	}
 }

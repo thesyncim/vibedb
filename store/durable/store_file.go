@@ -308,6 +308,7 @@ type Table struct {
 	// not capture) the commit keeps the full structural rebuild.
 	structuralExactOld      map[storeio.BucketID]*structuralBucketContribution
 	structuralExactOldReady bool
+	structuralScratch       *structuralPostingScratch
 	readFile                *os.File
 	writeFile               *os.File
 	directRead              bool
