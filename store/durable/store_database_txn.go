@@ -1069,7 +1069,7 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	for i := range order {
 		c := order[i].Table
 		wb := byName[order[i].Name]
-		st, stageErr := c.stagePrimaryBatchConditionalLocked(wb)
+		st, stageErr := c.stageTxnParticipantLocked(wb)
 		if stageErr != nil {
 			return stageErr
 		}

@@ -144,6 +144,12 @@ handles and multi-table transactions have separate costs.
 
 ## A transaction across tables
 
+A standalone transaction log can use the same compact publication for
+eligible participants. Each table still syncs its conditional record.
+Only after the shared decision is durable does the writer publish all
+tables together. Checkpoint groups retain their own recovery boundary.
+Use `BenchmarkSyncCutTxn` to measure two table replacements per transaction.
+
 Consider a transfer between two tables. Each table first records its
 part as a *conditional prepare* in its own journal. Once both prepares
 are durable, the database records one decision in `txn.vtm`. That

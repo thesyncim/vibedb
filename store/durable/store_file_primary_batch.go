@@ -396,6 +396,23 @@ func (c *Table) stagePrimaryBatchLocked(
 	return c.stagePrimaryBatchForJournalLocked(batch, false)
 }
 
+// A standalone transaction log acknowledges every participant journal
+// before its decision. It can therefore extend the same logical cut as a
+// synchronous single-table batch. Keep the larger conditional record and
+// the transaction's joint snapshot gates. Group checkpoints own a different
+// recovery boundary and continue to stage against their physical roots.
+func (c *Table) stageTxnParticipantLocked(batch *WriteBatch) (stagedPrimaryBatch, error) {
+	if c.checkpointGroup.Load() == nil && c.useSyncPointCut() {
+		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+		if staged, handled, err := c.stagePrimaryBatchConditionalOverlayLocked(batch); handled {
+			return staged, err
+		}
+	}
+	return c.stagePrimaryBatchConditionalLocked(batch)
+}
+
 // stagePrimaryBatchConditionalLocked stages a multi-table target
 // after reserving room for its larger kind-4 conditional journal record. The
 // ordinary buffered single-table lane keeps its compact kind-3 journal
@@ -466,16 +483,13 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 	return stagedPrimaryBatch{}, false, nil
 }
 
-// stagePrimaryBatchConditionalOverlayLocked stages inline replacements and
-// unindexed deletes (plus OpaqueValues system-table updates) into
-// primaryUnifiedOverlay inside a CheckpointGroup. Unlike the ordinary lane,
-// overlay pressure falls through to multi-bucket volatile COW absorb (zero
-// disk fsync) instead of forcing a synchronous CheckpointGroup checkpoint.
+// Both conditional paths reserve a prepare record before admission.
+// Pressure declines the overlay so the caller can retry with physical pages.
 func (c *Table) stagePrimaryBatchConditionalOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.checkpointGroup.Load() == nil || c.primaryUnifiedOverlay == nil {
+		c.primaryUnifiedOverlay == nil {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingOverflowRetire) != 0 ||
@@ -483,20 +497,8 @@ func (c *Table) stagePrimaryBatchConditionalOverlayLocked(
 		len(c.batchPrimaryAdmitted) != 0 {
 		return stagedPrimaryBatch{}, false, nil
 	}
-	staged, handled, pressure, err :=
-		c.tryStagePrimaryBatchOrdinaryOverlayLocked(batch, true)
-	if err != nil {
-		return staged, true, err
-	}
-	if handled {
-		return staged, true, nil
-	}
-	if pressure {
-		// Fall through to multi-bucket volatile COW absorb in RAM instead of
-		// forcing a synchronous disk fsync checkpoint.
-		return stagedPrimaryBatch{}, false, nil
-	}
-	return stagedPrimaryBatch{}, false, nil
+	staged, handled, _, err = c.tryStagePrimaryBatchOrdinaryOverlayLocked(batch, true)
+	return staged, handled || err != nil, err
 }
 
 func (c *Table) primaryBatchShouldSkipInsertOverlay(
@@ -590,7 +592,8 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	// the visible generation so point writes and batches see each other.
 	base := c.state.Load()
 	state := base
-	syncOverlay := !conditional && c.useSyncPointCut()
+	grouped := conditional && c.checkpointGroup.Load() != nil
+	syncOverlay := !grouped && c.useSyncPointCut()
 	var current fileStoreState
 	if syncOverlay {
 		view, ok := c.writerLogicalView()
@@ -795,7 +798,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 				return stagedPrimaryBatch{}, false, false, nil
 			case primaryUnifiedOverlayMissing:
 				if !baseFound {
-					if conditional && !c.options.OpaqueValues {
+					if grouped && !c.options.OpaqueValues {
 						// Keep bulk user-table INSERTs on the append-only tail-split
 						// COW path instead of churning overlay buckets.
 						lease.Release()
@@ -941,12 +944,14 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	if !valid {
 		return stagedPrimaryBatch{}, true, false, storeio.ErrInvalidWrite
 	}
-	if conditional {
+	if grouped {
 		if err := c.reservePrimaryUnifiedOverlayRetentionLocked(
 			c.batchPrimaryLeaves,
 		); err != nil {
 			return stagedPrimaryBatch{}, true, false, err
 		}
+	}
+	if conditional {
 		if err := c.ensurePrimaryBatchConditionalJournalRoom(
 			c.batchJournalEntries,
 		); err != nil {
@@ -963,7 +968,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	if c.state.Load() != base {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
-	if conditional {
+	if grouped {
 		c.clearPrimaryVolatileRetiredLocked()
 		if c.cache == nil || c.cache.DirtyCapacityAvailable() <
 			c.primaryTailCurrentChargeBytes.Load() {
@@ -989,7 +994,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	if exactPressure {
 		overlay.abortBatch(&prepared)
 		c.unwindPrimaryExactPrepared(&preparedExact)
-		if conditional {
+		if grouped {
 			return stagedPrimaryBatch{}, true, false, ErrCheckpointGroupPressure
 		}
 		return stagedPrimaryBatch{}, false, overlay.hasPending(), nil
@@ -1494,14 +1499,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		c.primaryTailFallbackOnce = false
 	}
 	if !c.isColumnar() {
-		if c.primaryTailSplit == nil && conditional {
+		if c.primaryTailSplit == nil && conditional && c.checkpointGroup.Load() != nil {
 			if staged, handled, err := c.stagePrimaryBatchUnifiedOverlayLocked(batch); handled {
 				return staged, err
 			}
 			if staged, handled, err := c.stagePrimaryBatchConditionalOverlayLocked(batch); handled {
 				return staged, err
 			}
-		} else if c.primaryTailSplit == nil {
+		} else if c.primaryTailSplit == nil && !conditional {
 			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 				return staged, err
 			}
