@@ -6,6 +6,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
@@ -164,5 +166,80 @@ func BenchmarkRefusedSQLCursor(b *testing.B) {
 		if code := server.admitReplicatedCall(req, inner); code != ReplicatedRefusalMemoryPressure || ledger.Query.Used() != 0 {
 			b.Fatal(code)
 		}
+	}
+}
+
+// A lost Open reply leaves no ID at the gateway. No more requests or metric
+// reads should be necessary to release the abandoned query's reservation.
+func TestSQLCursorUnattendedExpiryReleasesCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ledger := nodemem.NewLedger(nodemem.PlanFor(100 << 20))
+		server := testReplicatedServer(&fakeReplicatedOwner{})
+		defer server.CloseSQLCursors()
+		r := &server.cursors
+		open := func() *sqlCursor {
+			c := &sqlCursor{sql: "SELECT 1"}
+			c.memory.Begin(ledger)
+			var mark int64
+			if err := c.memory.RaiseOwned(&mark, 4<<20); err != nil {
+				t.Fatal(err)
+			}
+			r.register(c)
+			r.finish(c, true)
+			return c
+		}
+		open()
+		time.Sleep(DefaultSQLCursorIdle / 2)
+		second := open()
+		time.Sleep(DefaultSQLCursorIdle / 2)
+		synctest.Wait()
+		if got := ledger.Query.Used(); got != 4<<20 {
+			t.Fatalf("first deadline left %d bytes, want only second cursor", got)
+		}
+		step := &ShardRequest{SQL: second.sql, Cursor: SQLCursorRequest{Op: SQLCursorNext, ID: second.id}}
+		if c, err := r.acquire(&ReplicatedRequest{}, step); err != nil || c != second {
+			t.Fatal("second cursor lost")
+		}
+		time.Sleep(2 * DefaultSQLCursorIdle)
+		synctest.Wait()
+		if got := ledger.Query.Used(); got != 4<<20 {
+			t.Fatalf("busy cursor expired with charge %d", got)
+		}
+		r.finish(second, true)
+		time.Sleep(DefaultSQLCursorIdle)
+		synctest.Wait()
+		if got := ledger.Query.Used(); got != 0 {
+			t.Fatalf("abandoned query still holds %d bytes", got)
+		}
+	})
+}
+
+func TestSQLCursorCloseDuringNextReleasesCharge(t *testing.T) {
+	ledger := nodemem.NewLedger(nodemem.PlanFor(100 << 20))
+	server := testReplicatedServer(&fakeReplicatedOwner{})
+	defer server.CloseSQLCursors()
+	r := &server.cursors
+	c := &sqlCursor{sql: "SELECT 1"}
+	c.memory.Begin(ledger)
+	var mark int64
+	if err := c.memory.RaiseOwned(&mark, 4<<20); err != nil {
+		t.Fatal(err)
+	}
+	r.register(c)
+	step := &ShardRequest{SQL: "foreign", Cursor: SQLCursorRequest{Op: SQLCursorClose, ID: c.id}}
+	r.remove(&ReplicatedRequest{}, step)
+	r.finish(c, true)
+	step.SQL, step.Cursor.Op = c.sql, SQLCursorNext
+	if got, err := r.acquire(&ReplicatedRequest{}, step); err != nil || got != c {
+		t.Fatal("foreign close abandoned the owner's cursor")
+	}
+	step.Cursor.Op = SQLCursorClose
+	r.remove(&ReplicatedRequest{}, step)
+	if ledger.Query.Used() == 0 {
+		t.Fatal("close released a busy page")
+	}
+	r.finish(c, true)
+	if r.Len() != 0 || ledger.Query.Used() != 0 {
+		t.Fatal("cursor parked after its owner closed it")
 	}
 }

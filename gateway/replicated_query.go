@@ -154,11 +154,10 @@ func (transport *ReplicatedSQLTransport) continueSQLCursor(
 		step.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorNext, PageBytes: pageBytes, ID: id}
 		page, err := transport.Do(ctx, address, step)
 		if err != nil {
-			if ctx.Err() != nil {
-				// A canceled statement may never have sent this step. Release
-				// the cut now instead of at the idle expiry.
-				transport.closeSQLCursor(ctx, address, step, id)
-			}
+			// A failed Next may never have reached the cursor (for example,
+			// a frame budget refusal), or its reply may have been lost. The
+			// pinned close is idempotent and never replays the statement.
+			transport.closeSQLCursor(ctx, address, step, id)
 			return err
 		}
 		if page.Kind == shardservice.ResponseError {

@@ -179,19 +179,21 @@ runs ahead of the client.
 - **State.** A cursor holds its data cut, which pins the snapshot it
   reads, its operator state and a node memory reservation. Between pages
   it gives back its read admission slot. It holds no goroutine.
-- **Expiry.** A cursor that serves no page for 30 seconds expires. The
-  registry checks expiry whenever it opens, steps or closes a cursor; no
-  background task runs. A cursor that is serving a page never expires.
+- **Expiry.** A cursor expires after 30 seconds idle. The shard checks
+  expiry on each cursor request and shares one timer across the registry
+  so abandoned cursors release their memory even if traffic stops. The
+  timer never expires a cursor while it is serving a page.
 - **Lost cursors.** A step reaches the replica and serving fence that
   opened its cursor. If that replica stopped, lost leadership or expired
   the cursor, the step fails with `40001`. The gateway has not yet
   released any of the statement's rows, so it restarts the statement on a
   new cut.
-- **Release.** The gateway closes a cursor as soon as its consumer stops
-  or its statement is canceled. If a node refuses the next page or the
-  close request under memory pressure, it releases the matching idle
-  cursor and its query charge immediately. The gateway reports memory
-  pressure as `53200`. Client cancellation remains `57014`.
+- **Release.** The gateway sends a close to the same replica when the
+  consumer stops, the statement is canceled or a page request fails.
+  A shard that can identify the cursor releases its query charge even
+  when it refuses the request under memory pressure. If a page is still
+  running, the shard releases the cursor when that page finishes. Memory
+  pressure returns `53200` and client cancellation returns `57014`.
 
 ### Remaining gaps
 

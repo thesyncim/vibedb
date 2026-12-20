@@ -1,14 +1,18 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/shardservice"
 )
 
 // A scatter read pages every shard's rows through shard cursors: with a
@@ -171,5 +175,51 @@ func TestReplicatedSQLCursorCarriesSessionSpillLimits(t *testing.T) {
 	res, err := h.executor.queryWithProfile(ctx, q, profile)
 	if err != nil || len(res.Rows) != 600 {
 		t.Fatalf("unlimited spill: %v rows, %v", res, err)
+	}
+}
+
+// A frame refusal happens before the shard can decode the cursor ID. The
+// gateway still knows the ID and pin, and must close the parked read.
+type refuseCursorFrame struct {
+	ReplicatedRoundTripper
+	steps atomic.Int32
+}
+
+func (c *refuseCursorFrame) DoReplicatedCall(ctx context.Context, endpoint ReplicatedEndpoint, call *shardservice.ReplicatedCall) (*shardservice.ReplicatedReply, error) {
+	if call.SQL != nil && call.SQL.Cursor.Op == shardservice.SQLCursorNext {
+		c.steps.Add(1)
+		return &shardservice.ReplicatedReply{Response: shardservice.ReplicatedResponse{
+			Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalFrameBudget,
+		}}, nil
+	}
+	return doRemoteReplicatedCall(ctx, c.ReplicatedRoundTripper, endpoint, call)
+}
+
+func TestReplicatedSQLCursorFrameRefusalClosesPin(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	seedCursorRows(t, h, 100)
+	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := shardPageBytes
+	shardPageBytes = 512
+	t.Cleanup(func() { shardPageBytes = saved })
+	client := &refuseCursorFrame{ReplicatedRoundTripper: h.replicated.client}
+	replicated, err := NewReplicatedExecutor(client, 3, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicated}, h.holder, Options{})
+	_, err = exec.Query(ctx, Query{SQL: "SELECT id, v FROM messages", Class: ClassBatch})
+	if !errors.Is(err, ErrReplicatedFrameBudget) || client.steps.Load() == 0 {
+		t.Fatalf("expected a frame refusal on Next, got %v", err)
+	}
+	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
+		for _, server := range g.servers {
+			if n := server.SQLCursorCount(); n != 0 {
+				t.Fatalf("shard %s kept %d cursors after frame refusal", g.shard, n)
+			}
+		}
 	}
 }

@@ -229,6 +229,7 @@ func (server *ReplicatedServer) ServeAuthenticated(ctx context.Context, listener
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	defer server.state.Store(replicatedServerClosed)
+	defer server.CloseSQLCursors()
 	connectionSlots := make(chan struct{}, maxConnections)
 	handshakeSlots := make(chan struct{}, maxHandshakes)
 	var workers sync.WaitGroup

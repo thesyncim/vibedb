@@ -593,6 +593,7 @@ func (server *ReplicatedServer) ServeLoopbackDevelopment(
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	defer server.state.Store(replicatedServerClosed)
+	defer server.CloseSQLCursors()
 	if context.Cause(ctx) != nil {
 		_ = listener.Close()
 	}

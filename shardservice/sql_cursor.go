@@ -24,11 +24,11 @@ import (
 // A shard cursor serves one read-only statement in pages from a single
 // pinned data cut. The cut, the session and the operator state stay on this
 // replica between pages; nothing runs between requests, so the consumer's
-// pull is the only pace. Cursors expire on lack of progress, checked inline
-// whenever the registry is touched; there is no reaper.
+// pull is the only pace. One shared deadline releases abandoned cuts
+// even if the server never receives another request.
 const (
 	// DefaultSQLCursorIdle is how long a cursor may wait for its next page
-	// request before any later registry access closes it. Each served page
+	// request before the registry closes it. Each served page
 	// restarts the clock, so a slow but steady consumer never expires.
 	DefaultSQLCursorIdle = 30 * time.Second
 	// sqlCursorInputRows is the input page of one cursor step.
@@ -66,10 +66,11 @@ type sqlCursor struct {
 	state       ReplicatedMemberState
 	observed    hlc.Timestamp
 
-	lastProgress time.Time
-	prev, next   *sqlCursor
-	busy         bool
-	registered   bool
+	lastProgress   time.Time
+	prev, next     *sqlCursor
+	busy           bool
+	registered     bool
+	closeRequested bool
 }
 
 // sqlCursorRegistry holds this server's open cursors in progress order: the
@@ -84,6 +85,9 @@ type sqlCursorRegistry struct {
 	// zero means the full reply tier.
 	wholeReply atomic.Int64
 	now        func() time.Time
+	wallClock  bool
+	timer      *time.Timer
+	armed      bool
 	// pages counts the cursor pages served after each first page.
 	pages atomic.Uint64
 }
@@ -97,6 +101,7 @@ func (r *sqlCursorRegistry) init() {
 	}
 	if r.now == nil {
 		r.now = time.Now
+		r.wallClock = true
 	}
 }
 
@@ -150,6 +155,48 @@ func closeSQLCursors(cursors []*sqlCursor) {
 	}
 }
 
+// Each registry reuses one timer. Progress never resets it on the hot
+// path. When it fires, recompute the next deadline from the oldest idle
+// cursor. A busy cursor gets a fresh deadline in finish.
+func (r *sqlCursorRegistry) armLocked(delay time.Duration) {
+	if r.armed || !r.wallClock {
+		return
+	}
+	r.armed = true
+	if r.timer == nil {
+		r.timer = time.AfterFunc(delay, r.expireIdle)
+	} else {
+		r.timer.Reset(delay)
+	}
+}
+
+func (r *sqlCursorRegistry) stopLocked() {
+	// If Stop loses the race, the pending callback still owns the timer.
+	if r.armed && r.timer.Stop() {
+		r.armed = false
+	}
+}
+
+func (r *sqlCursorRegistry) armOldestLocked(now time.Time) {
+	for c := r.tail; c != nil; c = c.prev {
+		if !c.busy {
+			r.armLocked(r.idle - now.Sub(c.lastProgress))
+			return
+		}
+	}
+}
+
+func (r *sqlCursorRegistry) expireIdle() {
+	r.mu.Lock()
+	r.armed = false
+	now := r.now()
+	var buf [4]*sqlCursor
+	expired := r.expireLocked(now, buf[:0])
+	r.armOldestLocked(now)
+	r.mu.Unlock()
+	closeSQLCursors(expired)
+}
+
 // expire closes idle cursors. Every open, page and close calls it.
 func (r *sqlCursorRegistry) expire() {
 	r.mu.Lock()
@@ -176,6 +223,7 @@ func (r *sqlCursorRegistry) register(c *sqlCursor) {
 	var buf [4]*sqlCursor
 	expired := r.expireLocked(now, buf[:0])
 	c.registry, c.lastProgress, c.busy, c.registered = r, now, true, true
+	c.closeRequested = false
 	r.byID[c.id] = c
 	r.pushFrontLocked(c)
 	r.mu.Unlock()
@@ -197,6 +245,11 @@ func (r *sqlCursorRegistry) acquire(request *ReplicatedRequest, inner *ShardRequ
 	case c == nil || c.authority != inner.Authority || c.fence != request.Fence || c.sql != inner.SQL:
 		c, err = nil, nil
 	case c.busy:
+		// A client that abandoned an in-flight Next can close it before
+		// the page finishes. Only the serving goroutine releases its cut.
+		if inner.Cursor.Op == SQLCursorClose {
+			c.closeRequested = true
+		}
 		c, err = nil, errSQLCursorBusy
 	default:
 		c.busy = true
@@ -215,11 +268,12 @@ func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
 		c.cut.Park()
 	}
 	r.mu.Lock()
-	if keep {
+	if keep && !c.closeRequested {
 		c.busy = false
 		c.lastProgress = r.now()
 		r.unlinkLocked(c)
 		r.pushFrontLocked(c)
+		r.armLocked(r.idle)
 		r.mu.Unlock()
 		return
 	}
@@ -227,6 +281,9 @@ func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
 		r.unlinkLocked(c)
 		delete(r.byID, c.id)
 		c.registered = false
+	}
+	if r.head == nil {
+		r.stopLocked()
 	}
 	r.mu.Unlock()
 	c.release()
@@ -265,7 +322,7 @@ func (c *sqlCursor) memoryError(err error) error {
 	return err
 }
 
-// remove closes a cursor by ID if it is idle and owned by this principal.
+// remove closes a matching cursor now or when its in-flight page finishes.
 func (r *sqlCursorRegistry) remove(request *ReplicatedRequest, inner *ShardRequest) {
 	c, err := r.acquire(request, inner)
 	if err == nil && c != nil {
@@ -276,10 +333,13 @@ func (r *sqlCursorRegistry) remove(request *ReplicatedRequest, inner *ShardReque
 // closeAll releases every cursor, for server shutdown.
 func (r *sqlCursorRegistry) closeAll() {
 	r.mu.Lock()
+	r.stopLocked()
 	var all []*sqlCursor
 	for c := r.head; c != nil; c = c.next {
 		if !c.busy {
 			all = append(all, c)
+		} else {
+			c.closeRequested = true
 		}
 	}
 	for _, c := range all {
@@ -549,14 +609,20 @@ func (server *ReplicatedServer) SQLCursorCount() int {
 	return server.cursors.Len()
 }
 
-// CloseSQLCursors releases every idle shard cursor and its pinned cut.
+// CloseSQLCursors closes all cursors, deferring busy cuts to their serving goroutines.
 func (server *ReplicatedServer) CloseSQLCursors() { server.cursors.closeAll() }
 
 // SetSQLCursorIdle sets how long a cursor may wait for its next page.
 func (server *ReplicatedServer) SetSQLCursorIdle(idle time.Duration) {
-	server.cursors.mu.Lock()
-	server.cursors.idle = idle
-	server.cursors.mu.Unlock()
+	r := &server.cursors
+	r.mu.Lock()
+	r.idle = idle
+	if r.head != nil {
+		r.init()
+		r.stopLocked()
+		r.armOldestLocked(r.now())
+	}
+	r.mu.Unlock()
 }
 
 // SetSQLCursorWholeReply caps the reply a statement may return whole
