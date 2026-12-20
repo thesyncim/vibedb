@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
 )
 
@@ -297,16 +298,119 @@ func TestImageSplitLateAcknowledgement(t *testing.T) {
 	}
 }
 
-func TestImageSplitRetentionBudget(t *testing.T) {
+func splitSpillFixture(t testing.TB) (*ImageSplit, *RecoveryJournal, RecoveryPosition) {
+	t.Helper()
 	r, p, _ := imageBatchFixture(t, 1)
-	var s ImageSplit
+	s := new(ImageSplit)
+	t.Cleanup(s.Close)
 	s.Acknowledge(p)
-	// A full journal cannot fit alongside its descriptor. No payload
-	// should be read or retained when the budget check fails.
-	r.cursor = splitRetentionBytes
-	s.Capture(r, r.LiveEndGeneration())
-	if s.pending || len(s.raw) != 0 || s.confirmed != 0 {
-		t.Fatal("over-budget window retained")
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 48<<10)}}
+	for i := range 4 {
+		for range 9 {
+			if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.Sync(false); err != nil {
+			t.Fatal(err)
+		}
+		if i == 3 {
+			break
+		}
+		gen := r.LiveEndGeneration()
+		s.Capture(r, gen)
+		if err := r.Recycle(gen+1, false); err != nil {
+			t.Fatal(err)
+		}
+		s.Confirm(r, gen+1)
 	}
-	r.cursor = p.Offset
+	return s, r, p
+}
+
+func TestImageSplitRetentionBudget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unlink of open files")
+	}
+	for _, mode := range []string{"ack", "close", "truncated", "corrupt", "unavailable", "late-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if mode == "unavailable" {
+				dir += "/absent"
+			}
+			t.Setenv("TMPDIR", dir)
+			s, r, p := splitSpillFixture(t)
+			var d ImageDelta
+			replica := p
+			replica.Header.Capacity = 4 << 20
+			if mode == "unavailable" {
+				if _, err := s.Append(&d, r, "items", p, replica); err != ErrJournalGap || s.file != nil {
+					t.Fatal("missing scratch accepted", err)
+				}
+				return
+			}
+			if s.file == nil || s.tail < splitRetentionBytes || cap(s.raw)+cap(s.windows)*48 > splitRetentionBytes {
+				t.Fatal("spill budget", s.tail, cap(s.raw))
+			}
+			f := s.file
+			if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
+				t.Fatal("scratch still linked", err)
+			}
+			switch mode {
+			case "close":
+				s.Close()
+				s.Capture(r, r.LiveEndGeneration())
+				if s.file != nil {
+					t.Fatal("cancelled capture recreated file")
+				}
+			case "late-ack":
+				cut := r.Position()
+				next, err := s.Append(&d, r, "items", p, replica)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The next split races the preceding frame's sync.
+				gen := r.LiveEndGeneration()
+				done := make(chan struct{})
+				go func() { s.Acknowledge(cut); close(done) }()
+				s.Capture(r, gen)
+				<-done
+				if err := r.Recycle(gen+1, false); err != nil {
+					t.Fatal(err)
+				}
+				s.Confirm(r, gen+1)
+				if _, err := r.AppendBatch(gen+2, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("last"), Value: []byte("v")}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Sync(false); err != nil {
+					t.Fatal(err)
+				}
+				d = d[:0]
+				if _, err := s.Append(&d, r, "items", cut, next); err != nil {
+					t.Fatal(err)
+				}
+				s.Acknowledge(r.Position())
+			case "ack":
+				next, err := s.Append(&d, r, "items", p, replica)
+				if err != nil || next.Sequence != r.Position().Sequence || next.Generation != r.LiveEndGeneration()-3 {
+					t.Fatal(next, err)
+				}
+				s.Acknowledge(r.Position())
+			default:
+				if mode == "truncated" {
+					if err := f.Truncate(1); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := f.WriteAt([]byte{0xff}, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Append(&d, r, "items", p, replica); err != ErrJournalGap {
+					t.Fatal("damaged scratch accepted", err)
+				}
+				s.Close()
+			}
+			if _, err := f.Stat(); err == nil || s.file != nil {
+				t.Fatal("spill still open")
+			}
+		})
+	}
 }

@@ -447,3 +447,57 @@ func BenchmarkColumnarSplitBacklog(b *testing.B) {
 	}
 	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
 }
+
+func wideColumnarBacklog() []string {
+	queries := make([]string, 17)
+	padding := strings.Repeat("x", 160)
+	for i := range queries {
+		q := strings.Replace(columnarValues(i*512, 512), "id,kind", "id,kind,pad", 1)
+		queries[i] = strings.ReplaceAll(q, "'a')", "'a','"+padding+"')")
+	}
+	return queries
+}
+
+func TestColumnarSplitSpillRestore(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
+	p, m, _ := streamPair(t, db)
+	prev := p.Position()
+	for _, q := range wideColumnarBacklog() {
+		execSQL(t, db, q)
+	}
+	pos := step(t, p)
+	if pos.Base != prev.Base || pos.End < 1<<20 || step(t, m) != pos {
+		t.Fatal("wide backlog did not stream", prev, pos)
+	}
+	checkRows(t, m.root, pos.String(), 8704)
+}
+
+func BenchmarkColumnarSplitSpill(b *testing.B) {
+	b.StopTimer()
+	queries := wideColumnarBacklog()
+	reseeds := 0
+	b.ReportAllocs()
+	for range b.N {
+		db := openSource(b, "local")
+		execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
+		p, m, _ := streamPair(b, db)
+		prev := p.Position()
+		b.StartTimer()
+		for _, q := range queries {
+			execSQL(b, db, q)
+		}
+		pos := step(b, p)
+		if step(b, m) != pos {
+			b.Fatal("mirror behind")
+		}
+		b.StopTimer()
+		if pos.Base != prev.Base {
+			reseeds++
+		}
+		m.Close()
+		p.Close()
+		db.Close()
+	}
+	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
+}

@@ -38,15 +38,21 @@ reconnect. By default all three voters run on the candidate host. You can
   the same seed. Keep the publisher polling during bulk writes.
 - The newest local cursor per columnar table can cross several leaf
   splits between polls. The source retains only the journal suffix the
-  publisher has yet to acknowledge. Saved records and split boundaries
-  share a 1 MiB budget per tracked table. A caught-up cursor needs only
-  the boundaries. The publisher verifies each sequence, checksum and
-  split generation. It renumbers the outgoing batches to omit splits
-  that moved rows without changing them.
-- Allow disk space and time for a fresh image if the backlog exceeds
-  the retention budget, the mirror journal reaches capacity, or
-  another physical rewrite interrupts replay. Conditional prepares bind their exact generation
-  and can also require a new seed after a split.
+  publisher has yet to acknowledge. A caught-up cursor needs only the
+  split boundaries. The publisher verifies sequences, checksums and
+  split generations before it sends the batches.
+- Budget **1 MiB of retention memory per tracked table**. When records
+  and boundaries no longer fit together, the source moves records to a
+  private file in the process temporary directory. It unlinks the file
+  before writing data and closes it once the publisher acknowledges the
+  covered splits or the cursor closes. Allow up to 45,043 sectors of
+  512 bytes (about 22 MiB) of temporary disk per spilling table. Frame
+  buffers and the SQL writer use additional memory.
+- A missing or damaged scratch file forces a fresh image. Local commits
+  do not depend on scratch durability. Also allow time for a new seed
+  when a frame, boundary list or mirror journal fills, or another
+  physical rewrite interrupts replay. Conditional prepares bind their
+  exact generation and can require a new seed after a split.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with

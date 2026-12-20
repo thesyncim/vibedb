@@ -2,6 +2,8 @@ package storeio
 
 import (
 	"encoding/binary"
+	"os"
+	"sync"
 	"sync/atomic"
 )
 
@@ -16,6 +18,15 @@ type ImageSplit struct {
 	windows   []splitWindow
 	raw       []byte
 	confirmed uint64
+
+	// Close and acknowledgement can race a structural writer. Only
+	// acknowledgements that may release disk need to join that writer.
+	mu         sync.Mutex
+	closed     bool
+	spilled    atomic.Bool
+	file       *os.File
+	head, tail int
+	through    uint64
 }
 
 type splitWindow struct {
@@ -33,11 +44,23 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 		return
 	}
 	s.ack.Store(p.Header.BaseGeneration<<16 | p.Offset/RecoveryJournalMinSectorSize)
+	if s.spilled.Load() {
+		s.mu.Lock()
+		if p.Header.BaseGeneration >= s.through {
+			s.release()
+		}
+		s.mu.Unlock()
+	}
 }
 
 // Capture runs just before the physical split. Never let a retention miss
 // block a local write. An unconfirmed chain cannot be used for replay.
 func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	last := s.confirmed
 	s.confirmed = 0
 	s.pending = false
@@ -52,6 +75,7 @@ func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
 	}
 	var start uint64
 	if base == p.Header.BaseGeneration {
+		s.release()
 		s.raw = s.raw[:0]
 		s.windows = s.windows[:0]
 		start = offset
@@ -65,16 +89,11 @@ func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
 	if start > p.Offset {
 		return
 	}
-	// Count the pointer-free descriptors as well as payload against the
-	// same per-table bound. Grow geometrically, never past the budget.
 	const windowBytes = 6 * 8
 	if len(s.windows) == cap(s.windows) {
-		if p.Offset-start > uint64(splitRetentionBytes-len(s.raw)) {
-			return
-		}
-		available := splitRetentionBytes - len(s.raw) - int(p.Offset-start)
-		n := min(max(2, 2*len(s.windows)), available/windowBytes)
+		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-(64<<10))/windowBytes)
 		if n <= len(s.windows) {
+			s.release()
 			return
 		}
 		w := make([]splitWindow, len(s.windows), n)
@@ -82,28 +101,96 @@ func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
 		s.windows = w
 	}
 	limit := splitRetentionBytes - cap(s.windows)*windowBytes
-	if p.Offset-start > uint64(limit-len(s.raw)) {
+	if !s.retain(r.file, start, p.Offset, limit) {
+		s.release()
 		return
 	}
-	old := len(s.raw)
-	n := old + int(p.Offset-start)
-	if cap(s.raw) < n || cap(s.raw) > limit {
-		raw := make([]byte, n, min(limit, max(n, cap(s.raw)*2)))
-		copy(raw, s.raw)
-		s.raw = raw
-	} else {
-		s.raw = s.raw[:n]
-	}
-	if n > old {
-		if _, err := r.file.ReadAt(s.raw[old:], int64(recoveryJournalRegionStart+start)); err != nil {
-			return
-		}
-	}
+	s.through = generation + 1
 	s.windows = append(s.windows, splitWindow{
 		base: p.Header.BaseGeneration, baseSequence: p.Header.BaseSequence,
 		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
 	})
 	s.pending = true
+}
+
+// Close releases the private spill even if the cursor is cancelled before
+// the next acknowledgement. A writer that already loaded s sees closed.
+func (s *ImageSplit) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.release()
+	s.mu.Unlock()
+}
+
+func (s *ImageSplit) release() {
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+		s.head, s.tail = 0, 0
+		s.spilled.Store(false)
+	}
+}
+
+// retain copies only unacknowledged bytes. Scratch is disposable and
+// unlinked before writing any table data. The source journal remains the
+// authority until the split commits. An I/O error invalidates this chain.
+func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
+	if end-start > uint64(MaxImageDelta) {
+		return false
+	}
+	n := int(end - start)
+	if s.file == nil {
+		old := len(s.raw)
+		if old+n <= limit {
+			if cap(s.raw) < old+n || cap(s.raw) > limit {
+				raw := make([]byte, old+n, min(limit, max(old+n, cap(s.raw)*2)))
+				copy(raw, s.raw)
+				s.raw = raw
+			} else {
+				s.raw = s.raw[:old+n]
+			}
+			if n == 0 {
+				return true
+			}
+			_, err := src.ReadAt(s.raw[old:], int64(recoveryJournalRegionStart+start))
+			return err == nil
+		}
+		if old+n > MaxImageDelta {
+			return false
+		}
+		f, err := os.CreateTemp("", "vibedb-split-*")
+		if err != nil {
+			return false
+		}
+		if os.Remove(f.Name()) != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return false
+		}
+		s.file = f
+		s.spilled.Store(true)
+		if _, err := f.WriteAt(s.raw, 0); err != nil {
+			return false
+		}
+		s.tail = old
+		s.raw = make([]byte, 64<<10)
+	}
+	if s.tail+n > MaxImageDelta {
+		return false
+	}
+	for n > 0 {
+		buf := s.raw[:min(n, len(s.raw))]
+		if _, err := src.ReadAt(buf, int64(recoveryJournalRegionStart+start)); err != nil {
+			return false
+		}
+		if _, err := s.file.WriteAt(buf, int64(s.tail)); err != nil {
+			return false
+		}
+		s.tail += len(buf)
+		start += uint64(len(buf))
+		n -= len(buf)
+	}
+	return true
 }
 
 // trim drops only prefixes that the external WAL has already synced.
@@ -119,7 +206,9 @@ func (s *ImageSplit) trim(base, offset uint64) {
 				s.windows = s.windows[:copy(s.windows, s.windows[i:])]
 			}
 			s.windows[0].start = offset
-			if skip != 0 {
+			if s.file != nil {
+				s.head += skip
+			} else if skip != 0 {
 				s.raw = s.raw[:copy(s.raw, s.raw[skip:])]
 			}
 			return
@@ -158,10 +247,12 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if dst.Header.StoreID != end.Header.StoreID || dst.Header.JournalID != end.Header.JournalID || dst.Header.SectorSize != end.Header.SectorSize {
 		return dst, ErrJournalGap
 	}
-	var prefix []byte
+	var retained int
 	var windows []splitWindow
 	if !sameImageWindow(p.Header, end.Header) {
-		if s.confirmed == 0 || s.confirmed != end.Header.BaseGeneration {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || s.confirmed == 0 || s.confirmed != end.Header.BaseGeneration {
 			return dst, ErrJournalGap
 		}
 		s.trim(p.Header.BaseGeneration, p.Offset)
@@ -169,13 +260,16 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		if len(windows) == 0 || windows[0].start != p.Offset || windows[0].base != p.Header.BaseGeneration || windows[0].baseSequence != p.Header.BaseSequence || windows[len(windows)-1].sequence != end.Header.BaseSequence+1 {
 			return dst, ErrJournalGap
 		}
-		prefix = s.raw
+		retained = len(s.raw)
+		if s.file != nil {
+			retained = s.tail - s.head
+		}
 		p.Offset = 0
 	}
 	if p.Offset >= end.Offset {
 		return dst, ErrJournalGap
 	}
-	n := uint64(len(prefix)) + end.Offset - p.Offset
+	n := uint64(retained) + end.Offset - p.Offset
 	if n > uint64(MaxImageDelta) || dst.Offset+n > RecoveryJournalMaxCapacityBytes {
 		return dst, ErrJournalGap
 	}
@@ -199,8 +293,16 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if err != nil {
 		return dst, err
 	}
-	copy(data, prefix)
-	if _, err = r.file.ReadAt(data[len(prefix):], int64(p.FileOffset())); err != nil {
+	if retained != 0 {
+		if s.file != nil {
+			if _, err := s.file.ReadAt(data[:retained], int64(s.head)); err != nil {
+				return dst, ErrJournalGap
+			}
+		} else {
+			copy(data, s.raw)
+		}
+	}
+	if _, err = r.file.ReadAt(data[retained:], int64(p.FileOffset())); err != nil {
 		return dst, err
 	}
 	at := 0
@@ -209,20 +311,23 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 			return dst, ErrJournalGap
 		}
 		stop := at + int(w.end-w.start)
-		if stop > len(prefix) {
+		if stop > retained {
 			return dst, ErrJournalGap
 		}
 		limit := RecoveryPosition{Generation: w.generation, Sequence: w.sequence}
 		if err := appendImageBatches(data[at:stop], p.Generation, limit, &dst); err != nil {
+			if s.file != nil {
+				return dst, ErrJournalGap
+			}
 			return dst, err
 		}
 		p.Generation = w.generation + 1
 		at = stop
 	}
-	if at != len(prefix) {
+	if at != retained {
 		return dst, ErrJournalGap
 	}
-	if err := appendImageBatches(data[len(prefix):], p.Generation, end, &dst); err != nil {
+	if err := appendImageBatches(data[retained:], p.Generation, end, &dst); err != nil {
 		return dst, err
 	}
 	return dst, nil

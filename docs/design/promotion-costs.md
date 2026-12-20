@@ -316,3 +316,23 @@ Medians of three paired runs on an Apple M4 Max using two Go processors
 and three independent fixtures per run. These figures measure mirror
 catch-up. The [voter test](promotion-voters.md) separately checks
 activation and coordinator loss.
+
+### Split backlog larger than the retention memory budget
+
+`BenchmarkColumnarSplitSpill` inserts 8,704 rows in 17 statements.
+Each row has an additional 160-byte text field. The publisher polls
+once at the end. Timing includes SQL execution, split retention and
+one sync to a loopback TLS mirror. Query construction, initial seeding
+and restore are outside the timer.
+
+| Per backlog | Before (1d8e1ef44) | With disk spill |
+| --- | ---: | ---: |
+| New seeds | 1 | 0 |
+| Time | 1,116 ms | 987 ms |
+| Heap bytes allocated | 54,034,058 | 51,163,221 |
+| Allocations | 5,806 | 3,685 |
+
+Medians of three paired runs on an Apple M4 Max with two Go processors
+and three independent fixtures per run. Heap bytes count all allocation
+traffic during the timed work. The [retention budget](online-promotion.md#before-you-start)
+covers only the stored journal ranges and their descriptors.

@@ -126,11 +126,16 @@ func (t *Table) RetireImageWriter() { t.closed = true }
 // cursor. Older cursors can still fall back to a fresh image at a gap.
 func (t *Table) TrackImageSplits() *storeio.ImageSplit {
 	s := new(storeio.ImageSplit)
-	t.imageSplit.Store(s)
+	if old := t.imageSplit.Swap(s); old != nil {
+		old.Close()
+	}
 	return s
 }
 
-func (t *Table) StopImageSplits(s *storeio.ImageSplit) { t.imageSplit.CompareAndSwap(s, nil) }
+func (t *Table) StopImageSplits(s *storeio.ImageSplit) {
+	t.imageSplit.CompareAndSwap(s, nil)
+	s.Close()
+}
 
 // AppendSplitImage requires WithJournalCut.
 func (t *Table) AppendSplitImage(d *storeio.ImageDelta, name string, p, replica storeio.RecoveryPosition, s *storeio.ImageSplit) (storeio.RecoveryPosition, error) {
