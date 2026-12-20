@@ -1039,3 +1039,28 @@ seal check and destination sync.
 ```sh
 GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRF3(InheritedReceiptLookup|AncestorExport)$' -benchtime=10000x -benchmem -count=3
 ```
+
+### Searching receipt archives
+
+The [lookup benchmarks](../../cmd/vibedb-shard/rf3_receipt_lookup_test.go)
+compare `70de7091e` with bounded per-file search caches. Medians of three
+interleaved runs on an M4 Max used two Go processors and 30,000 warm
+local lookups or 5,000 loopback requests per run.
+
+| Lookup | Before | With search cache |
+| --- | ---: | ---: |
+| Repeated inherited receipt | 1,018 ns | 245 ns |
+| Changing lanes, 31 records | 3,261 ns | 286 ns |
+| Changing lanes, 65,536 records | 12.37 µs | 5.10 µs |
+| Repeated receipt over reused mutual TLS | 31.93 µs | 31.01 µs |
+
+Local runs measured 0 B/op and 0 allocations/op. Both loopback builds
+reported 1 B/op and 0 whole allocations/op. The changing-lane workloads
+use the same pseudorandom sequence of successful reads on both builds.
+They exclude archive creation, first open and cache initialization.
+The loopback result does not establish a cross-host speedup.
+
+```sh
+GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRF3(ChangingReceiptLookup|InheritedReceiptLookup)$' -benchtime=30000x -benchmem -count=3
+GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRemoteSplitReceipt$/^stream$' -benchtime=5000x -benchmem -count=3
+```

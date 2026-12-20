@@ -427,6 +427,11 @@ the exact receipt, the voter checks its inherited file against the same
 challenge. Failure of both checks leaves the outcome unknown.
 
 Each voter caches up to four pairs of direct and inherited files.
+It keeps the last verified record for each open file and verifies the
+full challenge again on every retry. For larger files it also keeps up
+to 63 lane IDs and one block of up to 32 records. This search data uses
+less than 3 KiB per file before allocator rounding, regardless of archive
+size. File replacement drops the corresponding cached search data.
 A transfer keeps its original file open while the receiver reads. A
 replacement can publish immediately. The old file releases its disk
 space once its last open handle and hard link are gone.

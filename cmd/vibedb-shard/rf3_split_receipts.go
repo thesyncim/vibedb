@@ -234,6 +234,10 @@ type receiptFile struct {
 	*os.File
 	size int64
 	refs atomic.Int64
+
+	// Protected by the reader slot lock. Exports only access File and size.
+	last  replicatedstate.SplitReceiptProof
+	index *receiptSearch
 }
 
 func cacheReceiptFile(f *os.File, size int64) *receiptFile {
@@ -329,7 +333,7 @@ func (inv *rf3AdoptedGroupInventory) lookupReceipt(group raftmember.GroupKey, q 
 	defer r.mu.Unlock()
 	r.selectGroup(inv, group)
 	if r.f != nil {
-		if n, ok := q.Lookup(r.f.File, r.f.size, dst); ok {
+		if n, ok := r.f.lookup(q, dst); ok {
 			return n, true
 		}
 	}
@@ -342,7 +346,7 @@ func (inv *rf3AdoptedGroupInventory) lookupReceipt(group raftmember.GroupKey, q 
 		}
 		r.manifest = q.Manifest
 	}
-	return q.Lookup(r.history.File, r.history.size, dst)
+	return r.history.lookup(q, dst)
 }
 
 func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey) (*os.File, int64) {

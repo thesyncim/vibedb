@@ -208,6 +208,10 @@ func TestReceiptReaderInvalidatesAtArchiveRename(t *testing.T) {
 func testArchiveProof() (replicatedstate.SplitReceiptChallenge, replicatedstate.SplitReceiptProof) {
 	var q replicatedstate.SplitReceiptChallenge
 	q.Lane[0], q.Binding[0], q.Manifest[0], q.Command[0] = 1, 2, 3, 4
+	return q, testArchiveRecord(q)
+}
+
+func testArchiveRecord(q replicatedstate.SplitReceiptChallenge) replicatedstate.SplitReceiptProof {
 	var record replicatedstate.SplitReceiptProof
 	copy(record[:16], q.Lane[:])
 	binary.LittleEndian.PutUint64(record[16:24], 17)
@@ -216,5 +220,126 @@ func testArchiveProof() (replicatedstate.SplitReceiptChallenge, replicatedstate.
 		h.Write(part)
 	}
 	h.Sum(record[24:24])
-	return q, record
+	return record
+}
+
+func BenchmarkRF3ChangingReceiptLookup(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		count uint64
+	}{{"31", 31}, {"65536", 65536}} {
+		b.Run(tc.name, func(b *testing.B) {
+			inv := receiptHistoryDisk(b, b.TempDir())
+			g := raftmember.GroupKey{GroupID: [16]byte{1}}
+			q, _ := testArchiveProof()
+			err := inv.archiveSplitReceipts(g, func(w io.Writer) error {
+				var record replicatedstate.SplitReceiptProof
+				for i := uint64(1); i <= tc.count; i++ {
+					binary.BigEndian.PutUint64(q.Lane[:], i)
+					record = testArchiveRecord(q)
+					if _, err := w.Write(record[:]); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			var dst replicatedstate.SplitReceiptProof
+			var state uint64 = 1
+			read := func() {
+				state = state*6364136223846793005 + 1
+				binary.BigEndian.PutUint64(q.Lane[:], 1+(state>>32)%tc.count)
+				if n, ok := inv.lookupReceipt(g, q, &dst); !ok || n != 17 {
+					b.Fatal("missing proof")
+				}
+			}
+			for range 512 {
+				read()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				read()
+			}
+		})
+	}
+}
+
+func TestRF3ReceiptSearchMatchesDisk(t *testing.T) {
+	inv := receiptHistoryDisk(t, t.TempDir())
+	g := raftmember.GroupKey{GroupID: [16]byte{17}}
+	q, _ := testArchiveProof()
+	for _, rows := range []int{0, 1, 2, 31, 32, 33, 64, 65, 127, 2049, 4097} {
+		q.Command[1]++
+		err := inv.archiveSplitReceipts(g, func(w io.Writer) error {
+			for i := 1; i <= rows; i++ {
+				binary.BigEndian.PutUint64(q.Lane[:], uint64(2*i))
+				record := testArchiveRecord(q)
+				if _, err := w.Write(record[:]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, size := inv.openSplitReceipts(g)
+		if f == nil {
+			t.Fatal("missing archive")
+		}
+		h := cacheReceiptFile(f, size)
+		var proof, want replicatedstate.SplitReceiptProof
+		for i := 2*rows + 1; i > 0; i-- {
+			binary.BigEndian.PutUint64(q.Lane[:], uint64(i))
+			v, ok := h.lookup(q, &proof)
+			expected, found := q.Lookup(f, size, &want)
+			if ok != found || found != (i%2 == 0) || v != expected || (ok && proof != want) {
+				t.Fatalf("rows=%d lane=%d got %d,%t want %d,%t", rows, i, v, ok, expected, found)
+			}
+			if !ok {
+				continue
+			}
+			for field := range 3 {
+				bad := q
+				switch field {
+				case 0:
+					bad.Manifest[3]++
+				case 1:
+					bad.Binding[3]++
+				case 2:
+					bad.Command[3]++
+				}
+				if _, ok := h.lookup(bad, &proof); ok {
+					t.Fatalf("accepted changed field %d", field)
+				}
+			}
+			clear(proof[:])
+			if _, ok := h.lookup(q, &proof); !ok || proof != want {
+				t.Fatal("retry lost exact proof")
+			}
+		}
+		h.release()
+	}
+}
+
+func TestRF3ReceiptSearchInvalidatedByRename(t *testing.T) {
+	inv := receiptHistoryDisk(t, t.TempDir())
+	g := raftmember.GroupKey{GroupID: [16]byte{1}}
+	q, record := testArchiveProof()
+	var dst replicatedstate.SplitReceiptProof
+	for range 2 {
+		if err := inv.archiveSplitReceipts(g, func(w io.Writer) error { _, err := w.Write(record[:]); return err }); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := inv.lookupReceipt(g, q, &dst); !ok || dst != record {
+			t.Fatal("new proof unavailable")
+		}
+		q.Command[2]++
+		record = testArchiveRecord(q)
+		if _, ok := inv.lookupReceipt(g, q, &dst); ok {
+			t.Fatal("unpublished proof accepted")
+		}
+	}
 }
