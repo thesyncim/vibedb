@@ -2,12 +2,17 @@
 
 package spill
 
-import "os"
-
 const supported = false
 
-func mapRegion(*os.File, uint64, int) ([]byte, error) { return nil, ErrUnsupported }
+func mapRegion(*fileHandle, uint64, int) ([]byte, error) { return nil, ErrUnsupported }
 
 func retireRegion([]byte) {}
 
 func trimRegion([]byte) {}
+
+type fileHandle struct{}
+
+func (*File) openScratch([]byte) error                 { return ErrUnsupported }
+func (*fileHandle) WriteAt([]byte, int64) (int, error) { return 0, ErrUnsupported }
+func (*fileHandle) Truncate(int64) error               { return ErrUnsupported }
+func (*fileHandle) Close() error                       { return ErrUnsupported }

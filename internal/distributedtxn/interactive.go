@@ -190,9 +190,25 @@ type activeTxnEntry struct {
 }
 
 type activeTxnShard struct {
-	mu   sync.Mutex
-	txns map[uint64]activeTxnEntry
-	_    [coordCacheLinePad]byte
+	mu sync.Mutex
+	// Move to a map only when concurrent IDs share this shard.
+	id    uint64
+	first activeTxnEntry
+	txns  map[uint64]activeTxnEntry
+	_     [coordCacheLinePad]byte
+}
+
+// entries requires the caller to hold s.mu throughout iteration.
+func (s *activeTxnShard) entries(yield func(uint64, activeTxnEntry) bool) {
+	if s.first.txn != nil {
+		yield(s.id, s.first)
+		return
+	}
+	for id, e := range s.txns {
+		if !yield(id, e) {
+			return
+		}
+	}
 }
 
 type inFlightCommitEntry struct {
@@ -333,8 +349,11 @@ func (c *InteractiveCoordinator) settleIdleExpiredOwner(ctx context.Context, txn
 	}
 	shard := &c.activeShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
-	entry, ok := shard.txns[txnID]
-	if !ok || entry.txn == nil {
+	entry := shard.first
+	if shard.id != txnID {
+		entry = shard.txns[txnID]
+	}
+	if entry.txn == nil {
 		shard.mu.Unlock()
 		return false
 	}
@@ -397,7 +416,13 @@ func (c *InteractiveCoordinator) registerActive(txnID uint64, tx *InteractiveTxn
 	shard := &c.activeShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
 	if shard.txns == nil {
-		shard.txns = make(map[uint64]activeTxnEntry)
+		if shard.first.txn == nil || shard.id == txnID {
+			shard.id, shard.first = txnID, activeTxnEntry{txn: tx, readTS: readTS}
+			shard.mu.Unlock()
+			return
+		}
+		shard.txns = map[uint64]activeTxnEntry{shard.id: shard.first}
+		shard.id, shard.first = 0, activeTxnEntry{}
 	}
 	shard.txns[txnID] = activeTxnEntry{txn: tx, readTS: readTS}
 	shard.mu.Unlock()
@@ -406,7 +431,9 @@ func (c *InteractiveCoordinator) registerActive(txnID uint64, tx *InteractiveTxn
 func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Timestamp) {
 	shard := &c.activeShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
-	if shard.txns != nil {
+	if shard.id == txnID {
+		shard.first.readTS = readTS
+	} else if shard.txns != nil {
 		if entry, ok := shard.txns[txnID]; ok {
 			entry.readTS = readTS
 			shard.txns[txnID] = entry
@@ -418,7 +445,10 @@ func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Tim
 func (c *InteractiveCoordinator) unregisterActive(txnID uint64) {
 	shard := &c.activeShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
-	if shard.txns != nil {
+	if shard.id == txnID {
+		shard.first = activeTxnEntry{}
+		shard.id = 0
+	} else if shard.txns != nil {
 		delete(shard.txns, txnID)
 	}
 	shard.mu.Unlock()
@@ -501,10 +531,13 @@ func (c *InteractiveCoordinator) ActiveTxnCount() int {
 		shard.mu.Lock()
 		if !expiry {
 			n += len(shard.txns)
+			if shard.first.txn != nil {
+				n++
+			}
 			shard.mu.Unlock()
 			continue
 		}
-		for _, entry := range shard.txns {
+		for _, entry := range shard.entries {
 			if entry.txn != nil {
 				if now.IsZero() {
 					now = c.now()
@@ -606,7 +639,7 @@ func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) 
 				victimTS hlc.Timestamp
 			)
 			shard.mu.Lock()
-			for id, entry := range shard.txns {
+			for id, entry := range shard.entries {
 				if settling && victim == nil && entry.txn != nil && c.idleExpiredAt(entry.txn, wall) {
 					victim, victimID, victimTS = entry.txn, id, entry.readTS
 					continue
@@ -1114,6 +1147,9 @@ func (g *txnGroupState) reset() {
 }
 
 type txnWorkspace struct {
+	wide            *wideDirectory
+	prefix          *writePrefix
+	spareSpill      *wsSpill
 	arena           []byte
 	groups          []txnGroupState
 	groupIndex      map[uint64]int
@@ -1131,6 +1167,9 @@ type txnWorkspace struct {
 
 func (ws *txnWorkspace) reset() {
 	ws.closeSpill()
+	if ws.prefix != nil {
+		ws.releaseWritePrefix()
+	}
 	if cap(ws.arena) > 256<<10 {
 		ws.arena = nil
 	} else {
@@ -1138,6 +1177,9 @@ func (ws *txnWorkspace) reset() {
 	}
 	for i := range ws.groups {
 		ws.groups[i].reset()
+	}
+	if ws.wide != nil {
+		ws.releaseDirectory()
 	}
 	// Retain a modest fanout only when each group has little scratch.
 	// A wide transaction must not pin hundreds of full key indexes.
@@ -1214,6 +1256,9 @@ func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
 		return idx
 	}
 	idx := len(ws.groups)
+	if idx == smallDirectory {
+		ws.growDirectory()
+	}
 	if idx < cap(ws.groups) {
 		ws.groups = ws.groups[:idx+1]
 		ws.groups[idx].reset()
@@ -1629,6 +1674,9 @@ func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
 		return err
 	}
 	t.readKeys++
+	if len(ws.savepoints) == 0 {
+		return nil
+	}
 	return ws.readLog.Append(ws, readLogEntry{groupIdx: gidx})
 }
 
@@ -2207,6 +2255,9 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		gidx = ws.getOrCreateGroup(groupID)
 	}
 	g := &ws.groups[gidx]
+	if gidx == 0 && !existed && g.writes.Len() == prefixThreshold && ws.prefix == nil {
+		ws.growWritePrefix(g)
+	}
 	next := stagedWrite{
 		op:     op,
 		active: true,
@@ -2238,6 +2289,10 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		}
 	}
 	t.writeBytes = newBytes
+	// Full rollback discards the workspace. Only savepoints replay undo.
+	if len(ws.savepoints) == 0 {
+		return nil
+	}
 	return ws.writeLog.Append(ws, writeLogEntry{
 		groupIdx: gidx,
 		writeIdx: widx,
@@ -2391,6 +2446,10 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	}
 	clear(ws.savepoints[idx:])
 	ws.savepoints = ws.savepoints[:idx]
+	if idx == 0 {
+		ws.writeLog.Truncate(0)
+		ws.readLog.Truncate(0)
+	}
 	return nil
 }
 

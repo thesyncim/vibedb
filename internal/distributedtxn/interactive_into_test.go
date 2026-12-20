@@ -76,7 +76,7 @@ func TestBeginIntoIdleExpirySettleRace(t *testing.T) {
 						tx *InteractiveTxn
 						id uint64
 					)
-					for eid, entry := range shard.txns {
+					for eid, entry := range shard.entries {
 						if c.idleExpiredAt(entry.txn, future) {
 							tx, id = entry.txn, eid
 							break

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"os"
+
 	"runtime"
 	"testing"
 )
@@ -139,7 +139,7 @@ func TestIndexFindDeleteGrow(t *testing.T) {
 func TestWriteFailurePoisons(t *testing.T) {
 	f := newTestFile(t)
 	log := NewLog(f)
-	writeHook = func(*os.File, []byte, int64) (int, error) { return 0, errors.New("disk full") }
+	writeHook = func(*fileHandle, []byte, int64) (int, error) { return 0, errors.New("disk full") }
 	_, err := log.Append([]byte("x"))
 	writeHook = nil
 	if err == nil {

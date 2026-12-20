@@ -320,9 +320,16 @@ crash. An autocommit statement or default `COPY` too large for the
 one-request path reruns in its own interactive transaction. An
 interactive transaction tracks each distinct read and write. The gateway
 keeps the first 32,768 entries of each workspace structure and 16 MiB
-of keys and values on the heap and moves the rest to an unlinked
-scratch file; a participant streams a large group's pages from another
-one and caches the state of 65,536 keys per group, evicting older ones. A snapshot older than a
+of keys and values on the heap. Each spills independently to the same
+scratch file. The gateway records undo for staged reads and writes only
+while a savepoint exists. At transaction end it closes the scratch file
+and releases its disk space. Across the process, one idle set of large
+write buffers can retain up to 4.25 MiB on 64-bit machines. One shared directory can also retain up to
+1,536 group slots with at most one write buffer per slot. Concurrent
+writers can each use their own workspace.
+
+A participant streams a large group's pages from a separate file
+and caches the state of 65,536 keys per group, evicting older ones. A snapshot older than a
 streamed commit restarts instead of reading history the gateway did
 not keep. Each page is one consensus round, so a large commit takes
 time in proportion to its size. Expiry follows progress, not age: the

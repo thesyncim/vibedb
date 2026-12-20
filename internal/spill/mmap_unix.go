@@ -3,7 +3,6 @@
 package spill
 
 import (
-	"os"
 	"sync"
 	"unsafe"
 
@@ -27,7 +26,7 @@ var addressPool struct {
 // written with pwrite are visible through the mapping immediately; the
 // mapping itself is never written, so a full disk surfaces as a pwrite
 // error rather than a fault.
-func mapRegion(file *os.File, offset uint64, length int) ([]byte, error) {
+func mapRegion(file *fileHandle, offset uint64, length int) ([]byte, error) {
 	var addr unsafe.Pointer
 	flags := unix.MAP_SHARED
 	addressPool.Lock()

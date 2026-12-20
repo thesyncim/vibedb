@@ -22,10 +22,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/bits"
 	"os"
-	"path/filepath"
+	"strconv"
 	"sync/atomic"
 )
 
@@ -62,11 +63,13 @@ var sequence atomic.Uint64
 var pageBytes = uint64(os.Getpagesize())
 
 // writeHook, when set by a test, replaces every pwrite.
-var writeHook func(file *os.File, b []byte, off int64) (int, error)
+var writeHook func(file *fileHandle, b []byte, off int64) (int, error)
 
-// File is one scratch file.
+// File owns one scratch descriptor. Always Close it before reuse or
+// disposal. Do not copy a File after first use.
 type File struct {
-	file    *os.File
+	file    *fileHandle
+	handle  fileHandle
 	end     uint64
 	regions [][]byte
 	touched atomic.Uint64
@@ -79,22 +82,43 @@ const filePrefix = "vibedb-spill-"
 // unlinked as soon as it is open, so it occupies disk only while the File
 // lives and nothing is left behind when the process dies.
 func Create(dir string) (*File, error) {
+	f := new(File)
+	if err := f.Create(dir); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// Create opens a fresh unlinked file in a zero or closed File. Callers must
+// have finished using the old log, arrays, indexes and all borrowed data.
+func (f *File) Create(dir string) error {
+	if f.file != nil {
+		return os.ErrExist
+	}
 	if !Supported {
-		return nil, ErrUnsupported
+		return ErrUnsupported
 	}
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%s%d-%d", filePrefix, os.Getpid(), sequence.Add(1)))
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("spill: create scratch file: %w", err)
+	if !f.openAnonymous(dir) {
+		var buf [512]byte
+		name := append(buf[:0], dir...)
+		if len(name) == 0 || name[len(name)-1] != os.PathSeparator {
+			name = append(name, os.PathSeparator)
+		}
+		name = append(name, filePrefix...)
+		name = strconv.AppendInt(name, int64(os.Getpid()), 10)
+		name = append(name, '-')
+		name = strconv.AppendUint(name, sequence.Add(1), 10)
+		if err := f.openScratch(name); err != nil {
+			return err
+		}
 	}
-	if err := os.Remove(path); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("spill: unlink scratch file: %w", err)
-	}
-	return &File{file: file}, nil
+	f.err = nil
+	f.end = 0
+	f.touched.Store(0)
+	return nil
 }
 
 // Err reports the error that poisoned the file, if any.
@@ -114,7 +138,7 @@ func (f *File) Size() uint64 {
 }
 
 // Close retires every mapping and releases the file's disk space. Slices returned by its
-// structures must not be used afterwards; they read zeros.
+// structures must not be used afterwards, as addresses may be reused.
 func (f *File) Close() error {
 	if f == nil || f.file == nil {
 		return nil
@@ -122,10 +146,19 @@ func (f *File) Close() error {
 	for _, region := range f.regions {
 		retireRegion(region)
 	}
-	f.regions = nil
+	// Keep only small descriptor lists, never file mappings or handles.
+	f.regions = resetRegions(f.regions)
 	err := f.file.Close()
 	f.file = nil
 	return err
+}
+
+func resetRegions[T any](regions []T) []T {
+	if cap(regions) > 64 {
+		return nil
+	}
+	clear(regions)
+	return regions[:0]
 }
 
 func (f *File) fail(err error) error {
@@ -152,6 +185,9 @@ func (f *File) writeAt(b []byte, off uint64) error {
 		}
 		if err != nil {
 			return f.fail(err)
+		}
+		if n <= 0 {
+			return f.fail(io.ErrShortWrite)
 		}
 		b, off = b[n:], off+uint64(n)
 	}
@@ -194,6 +230,7 @@ func (f *File) unmap(mem []byte) {
 	for i, region := range f.regions {
 		if len(region) != 0 && &region[0] == &mem[0] {
 			f.regions[i] = f.regions[len(f.regions)-1]
+			f.regions[len(f.regions)-1] = nil
 			f.regions = f.regions[:len(f.regions)-1]
 			break
 		}
@@ -246,6 +283,12 @@ type logRegion struct {
 
 // NewLog returns an empty Log in f.
 func NewLog(f *File) *Log { return &Log{file: f} }
+
+// Reset starts a fresh log after all uses of the previous log have ended.
+// Its old regions remain owned by their original File until Close.
+func (l *Log) Reset(f *File) {
+	*l = Log{file: f, regions: resetRegions(l.regions)}
+}
 
 // Bytes reports the record bytes appended so far.
 func (l *Log) Bytes() uint64 { return l.bytes }
@@ -307,7 +350,6 @@ type Array struct {
 	width   uint64
 	regions []arrayRegion
 	len     uint64
-	scratch []byte
 }
 
 type arrayRegion struct {
@@ -319,10 +361,17 @@ type arrayRegion struct {
 
 // NewArray returns an empty Array of width-byte records in f.
 func NewArray(f *File, width int) *Array {
+	a := new(Array)
+	a.Reset(f, width)
+	return a
+}
+
+// Reset starts an empty array after all uses of the previous array have ended.
+func (a *Array) Reset(f *File, width int) {
 	if width <= 0 || width > align {
 		panic("spill: array record width out of range")
 	}
-	return &Array{file: f, width: uint64(width)}
+	*a = Array{file: f, width: uint64(width), regions: resetRegions(a.regions)}
 }
 
 // Len reports the record count.
@@ -415,6 +464,9 @@ type Index struct {
 
 // NewIndex returns an empty Index in f.
 func NewIndex(f *File) *Index { return &Index{file: f} }
+
+// Reset starts an empty index after all uses of the previous index have ended.
+func (x *Index) Reset(f *File) { *x = Index{file: f} }
 
 // Len reports the live entries.
 func (x *Index) Len() uint64 { return x.live }
@@ -511,7 +563,7 @@ func (x *Index) grow() error {
 	if err != nil {
 		return err
 	}
-	next := &Index{file: x.file, fileOff: off, mem: mem, slots: slots}
+	next := Index{file: x.file, fileOff: off, mem: mem, slots: slots}
 	// The new region reads zeros, so every slot starts empty. Rehash slot
 	// by slot rather than staging the table on the heap.
 	for i := uint64(0); i < x.slots; i++ {
@@ -523,7 +575,11 @@ func (x *Index) grow() error {
 		for j := h & mask; ; j = (j + 1) & mask {
 			_, s := next.slotAt(j)
 			if s == slotEmpty {
-				if err := next.writeSlot(j, h, stored); err != nil {
+				// Reuse the old index's write buffer. The candidate stays on
+				// the stack even though File.writeAt can call a test hook.
+				binary.LittleEndian.PutUint64(x.slot[:8], h)
+				binary.LittleEndian.PutUint64(x.slot[8:], stored)
+				if err := x.file.writeAt(x.slot[:], off+j*slotBytes); err != nil {
 					return err
 				}
 				break

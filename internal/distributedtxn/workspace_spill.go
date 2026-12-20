@@ -32,19 +32,22 @@ func wsKeyHash(key []byte) uint64 {
 
 // wsSpill is a workspace's scratch file.
 type wsSpill struct {
-	file *spill.File
-	log  *spill.Log
+	file spill.File
+	log  spill.Log
 }
 
 func (ws *txnWorkspace) spillFile() (*wsSpill, error) {
 	if ws.sp != nil {
 		return ws.sp, ws.sp.file.Err()
 	}
-	file, err := spill.Create(ws.scratchDir)
-	if err != nil {
+	if ws.spareSpill == nil {
+		ws.spareSpill = new(wsSpill)
+	}
+	if err := ws.spareSpill.file.Create(ws.scratchDir); err != nil {
 		return nil, err
 	}
-	ws.sp = &wsSpill{file: file, log: spill.NewLog(file)}
+	ws.sp = ws.spareSpill
+	ws.sp.log.Reset(&ws.sp.file)
 	return ws.sp, nil
 }
 
@@ -59,6 +62,7 @@ func (ws *txnWorkspace) spillErr() error {
 func (ws *txnWorkspace) closeSpill() {
 	if ws.sp != nil {
 		_ = ws.sp.file.Close()
+		ws.sp.log.Reset(nil)
 		ws.sp = nil
 	}
 }
@@ -75,7 +79,14 @@ func (ws *txnWorkspace) appendBytes(b []byte) (arenaSpan, error) {
 	if len(b) == 0 {
 		return arenaSpan{}, nil
 	}
-	if ws.sp == nil && len(ws.arena)+len(b) <= wsSpillArenaBytes {
+	if len(b) <= wsSpillArenaBytes-len(ws.arena) {
+		// Metadata may spill before the byte arena. Keep using its remaining
+		// allowance, avoiding two small file writes for every short key/value.
+		if need := len(ws.arena) + len(b); need > cap(ws.arena) && need > 4096 {
+			next := make([]byte, len(ws.arena), min(wsSpillArenaBytes, max(need, 2*cap(ws.arena))))
+			copy(next, ws.arena)
+			ws.arena = next
+		}
 		off := uint64(len(ws.arena))
 		ws.arena = append(ws.arena, b...)
 		return arenaSpan{off: off, length: uint32(len(b))}, nil
@@ -115,10 +126,11 @@ type spillRecord[T any] interface {
 // spillVec is a vector whose first entries live on the heap and the rest
 // in the scratch file. Once it spills, its heap prefix length is frozen.
 type spillVec[T spillRecord[T]] struct {
-	heap []T
-	h    int
-	arr  *spill.Array
-	buf  []byte
+	heap  []T
+	h     int
+	arr   *spill.Array
+	spare *spill.Array
+	buf   []byte
 }
 
 func (v *spillVec[T]) Len() int {
@@ -158,6 +170,11 @@ func (v *spillVec[T]) encode(x T) []byte {
 
 func (v *spillVec[T]) Append(ws *txnWorkspace, x T) error {
 	if v.arr == nil && len(v.heap) < wsSpillEntries {
+		if n := len(v.heap); n == cap(v.heap) && n >= 256 {
+			next := make([]T, n, min(wsSpillEntries, n*2))
+			copy(next, v.heap)
+			v.heap = next
+		}
 		v.heap = append(v.heap, x)
 		return nil
 	}
@@ -167,7 +184,11 @@ func (v *spillVec[T]) Append(ws *txnWorkspace, x T) error {
 			return err
 		}
 		v.h = len(v.heap)
-		v.arr = spill.NewArray(sp.file, x.recordWidth())
+		if v.spare == nil {
+			v.spare = new(spill.Array)
+		}
+		v.arr = v.spare
+		v.arr.Reset(&sp.file, x.recordWidth())
 	}
 	_, err := v.arr.Append(v.encode(x))
 	return err
@@ -200,6 +221,10 @@ func (v *spillVec[T]) reset(keep int) {
 	} else {
 		v.heap = v.heap[:0]
 	}
+	if v.arr != nil {
+		var zero T
+		v.arr.Reset(nil, zero.recordWidth())
+	}
 	v.h, v.arr = 0, nil
 }
 
@@ -215,6 +240,7 @@ type keyIndex struct {
 	slots []keySlot
 	used  int
 	idx   *spill.Index
+	spare *spill.Index
 }
 
 func (x *keyIndex) active() bool { return x.used != 0 || x.idx != nil }
@@ -271,7 +297,11 @@ func (x *keyIndex) insert(ws *txnWorkspace, key []byte, ord int) error {
 	if err != nil {
 		return err
 	}
-	x.idx = spill.NewIndex(sp.file)
+	if x.spare == nil {
+		x.spare = new(spill.Index)
+	}
+	x.idx = x.spare
+	x.idx.Reset(&sp.file)
 	return x.idx.Insert(h, uint64(ord))
 }
 
@@ -314,6 +344,9 @@ func (x *keyIndex) reset() {
 		x.slots = nil
 	} else if x.used > 0 {
 		clear(x.slots)
+	}
+	if x.idx != nil {
+		x.idx.Reset(nil)
 	}
 	x.used, x.idx = 0, nil
 }
