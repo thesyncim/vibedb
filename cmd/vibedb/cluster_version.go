@@ -11,38 +11,43 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/buildgate"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 )
 
 type livePeerVersionReport struct {
-	Endpoint      string `json:"endpoint"`
-	NodeID        string `json:"node_id,omitempty"`
-	MinVersion    string `json:"min_version,omitempty"`
-	MaxVersion    string `json:"max_version,omitempty"`
-	BinaryVersion string `json:"binary_version,omitempty"`
-	ActiveVersion string `json:"active_version,omitempty"`
-	TargetVersion string `json:"target_version,omitempty"`
-	Phase         string `json:"phase,omitempty"`
-	BuildID       string `json:"build_id,omitempty"`
-	State         string `json:"state"`
-	Error         string `json:"error,omitempty"`
+	WireGrammarDigest string `json:"wire_grammar_digest,omitempty"`
+	DiskGrammarDigest string `json:"disk_grammar_digest,omitempty"`
+	Endpoint          string `json:"endpoint"`
+	NodeID            string `json:"node_id,omitempty"`
+	MinVersion        string `json:"min_version,omitempty"`
+	MaxVersion        string `json:"max_version,omitempty"`
+	BinaryVersion     string `json:"binary_version,omitempty"`
+	ActiveVersion     string `json:"active_version,omitempty"`
+	TargetVersion     string `json:"target_version,omitempty"`
+	Phase             string `json:"phase,omitempty"`
+	BuildID           string `json:"build_id,omitempty"`
+	State             string `json:"state"`
+	Error             string `json:"error,omitempty"`
 }
 
 type clusterVersionReport struct {
-	Current          string                  `json:"current"`
-	MinSupported     string                  `json:"min_supported"`
-	MaxSupported     string                  `json:"max_supported"`
-	Features         []string                `json:"features"`
-	ActiveVersion    string                  `json:"active_version,omitempty"`
-	TargetVersion    string                  `json:"target_version,omitempty"`
-	Phase            string                  `json:"phase,omitempty"`
-	Compatible       *bool                   `json:"compatible,omitempty"`
-	NegotiatedMin    string                  `json:"negotiated_min,omitempty"`
-	NegotiatedMax    string                  `json:"negotiated_max,omitempty"`
-	NegotiatedBinary string                  `json:"negotiated_min_binary,omitempty"`
-	Peers            []livePeerVersionReport `json:"peers,omitempty"`
-	Error            string                  `json:"error,omitempty"`
+	WireGrammarDigest string                  `json:"wire_grammar_digest,omitempty"`
+	DiskGrammarDigest string                  `json:"disk_grammar_digest,omitempty"`
+	Current           string                  `json:"current"`
+	MinSupported      string                  `json:"min_supported"`
+	MaxSupported      string                  `json:"max_supported"`
+	Features          []string                `json:"features"`
+	ActiveVersion     string                  `json:"active_version,omitempty"`
+	TargetVersion     string                  `json:"target_version,omitempty"`
+	Phase             string                  `json:"phase,omitempty"`
+	Compatible        *bool                   `json:"compatible,omitempty"`
+	NegotiatedMin     string                  `json:"negotiated_min,omitempty"`
+	NegotiatedMax     string                  `json:"negotiated_max,omitempty"`
+	NegotiatedBinary  string                  `json:"negotiated_min_binary,omitempty"`
+	Peers             []livePeerVersionReport `json:"peers,omitempty"`
+	Error             string                  `json:"error,omitempty"`
 }
 
 func runClusterVersion(args []string) int {
@@ -64,7 +69,9 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 	}
 
 	local := clusterversion.LocalNodeVersion()
+	profile := buildgate.CurrentProfile()
 	report := clusterVersionReport{
+		WireGrammarDigest: profile.WireGrammar.Hex(), DiskGrammarDigest: profile.DiskGrammar.Hex(),
 		Current:      local.BinaryVersion.String(),
 		MinSupported: local.MinSupported.String(),
 		MaxSupported: local.MaxSupported.String(),
@@ -82,7 +89,7 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 	// with --endpoints they must also fit the live cluster.
 	var candidates []clusterversion.NodeVersion
 	var candidateNames []string
-	if strings.TrimSpace(*checkPeers) != "" {
+	if strings.TrimSpace(*checkPeers) != "" || strings.TrimSpace(*endpointsFlag) != "" {
 		candidates = []clusterversion.NodeVersion{local}
 		candidateNames = []string{"this binary " + local.BinaryVersion.String()}
 		for _, tok := range strings.Split(*checkPeers, ",") {
@@ -205,6 +212,7 @@ func probeLiveEndpointsVersion(
 			continue
 		}
 		pr := livePeerVersionReport{
+			WireGrammarDigest: st.LocalNode.WireGrammarDigest, DiskGrammarDigest: st.LocalNode.DiskGrammarDigest,
 			Endpoint:      ep,
 			NodeID:        st.LocalNode.NodeID,
 			MinVersion:    st.LocalNode.MinVersion.String(),
@@ -217,6 +225,12 @@ func probeLiveEndpointsVersion(
 		}
 		if st.State.TargetVersion != nil && st.State.TargetVersion.Valid() {
 			pr.TargetVersion = st.State.TargetVersion.String()
+		}
+		// The production preface requires exact grammar IDs even when
+		// version windows overlap. A missing ID cannot establish a match.
+		if pr.DiskGrammarDigest != report.DiskGrammarDigest || pr.WireGrammarDigest != report.WireGrammarDigest {
+			pr.Error = fmt.Sprintf("incompatible build grammar (disk %q, wire %q), this binary requires disk %q, wire %q", pr.DiskGrammarDigest, pr.WireGrammarDigest, report.DiskGrammarDigest, report.WireGrammarDigest)
+			probeErrs = append(probeErrs, ep+": "+pr.Error)
 		}
 		peers = append(peers, pr)
 		nodeReports = append(nodeReports, st.LocalNode)

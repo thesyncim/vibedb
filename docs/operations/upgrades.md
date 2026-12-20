@@ -9,7 +9,9 @@ they cannot.
 Treat the writer commit as part of the backup. Keep its binaries and a
 [verified copy](backup-restore.md) until you have tested the replacement.
 Opening a catalog can migrate files. Always try the new binary on a copy
-before opening the original.
+before opening the original. The catalog migration registry checks that
+every required step exists before running the first one. A step can
+still fail while converting data, so keep the original copy.
 
 **What works today.** Nothing is released, so there is no supported
 mixed-build path. Two processes connect only when their builds name
@@ -68,10 +70,17 @@ Add `--json` for `compatible`, `negotiated_min`, `negotiated_max` and
 
 ## 2. Check the running cluster
 
-Pass each node's metrics address. With `--endpoints` the command asks the
-nodes. Add `--check-peers` to check that the windows you list, and this
-binary, would also fit the running cluster's active version: a window
-that does not exits with status 1.
+Run the candidate build's `vibedb` against every node's metrics address.
+With `--endpoints`, the command checks that this binary and the live nodes
+can run at the active version. It also compares each live node's wire
+and disk grammar IDs with this binary. Missing or different IDs give
+exit status 1, even when version numbers agree.
+
+Use `--json` to see `wire_grammar_digest` and `disk_grammar_digest` for the
+candidate and each responding peer. If either differs, keep the old
+build running and use [logical migration](#moving-data-to-a-new-build).
+Additional `--check-peers` inputs supply version windows only. This check
+cannot verify files on disk or replace a restore rehearsal.
 
 ```sh
 vibedb cluster version \

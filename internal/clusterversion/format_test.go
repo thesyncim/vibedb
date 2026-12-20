@@ -59,7 +59,21 @@ func TestFormatMigrationRegistryMonotonicForward(t *testing.T) {
 		t.Fatalf("downgrade Migrate err = %v, want ErrVersionDowngrade", err)
 	}
 	// Missing intermediate step fails closed.
-	if _, _, err := reg.Migrate(d, FormatV1_0, Version{Major: 1, Minor: 3}); !errors.Is(err, ErrFormatMigrationMissing) {
+	if at, n, err := reg.Migrate(d, FormatV1_0, Version{Major: 1, Minor: 3}); !errors.Is(err, ErrFormatMigrationMissing) || at != FormatV1_0 || n != 0 || len(d.log) != 2 {
 		t.Fatalf("missing step Migrate err = %v, want ErrFormatMigrationMissing", err)
+	}
+}
+
+func BenchmarkFormatMigration(b *testing.B) {
+	var reg FormatMigrationRegistry[*int]
+	if err := reg.Register(FormatV1_0, FormatV1_1, func(v *int) error { *v++; return nil }); err != nil {
+		b.Fatal(err)
+	}
+	var value int
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, n, err := reg.Migrate(&value, FormatV1_0, FormatV1_1); err != nil || n != 1 {
+			b.Fatal(n, err)
+		}
 	}
 }

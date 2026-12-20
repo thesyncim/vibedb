@@ -280,9 +280,9 @@ vibedb cluster policy show   --policy /abs/authorization-policy.vibejson
 vibedb cluster policy grant  --policy /abs/authorization-policy.vibejson --node-id <hex> --capabilities <cap>[,<cap>...]
 vibedb cluster policy revoke --policy /abs/authorization-policy.vibejson --node-id <hex> (--all | --capabilities <cap>[,<cap>...])
 
-# Print this binary's version window; --check-peers validates the
-# min..max windows you supply against it. --endpoints probes live admin
-# endpoints; with both, the windows must also fit the live cluster.
+# Print this binary's version window. --check-peers tests supplied windows.
+# --endpoints checks the active version and compares live wire and disk
+# grammar IDs against this build. --json includes the IDs.
 vibedb cluster version [--check-peers 1.0..1.1,1.0..1.1] [--active 1.0] [--json] \
   [--endpoints <url,...> [--ca-cert <pem>] [--client-cert <pem> --client-key <pem>] [--timeout 10s]]
 ```

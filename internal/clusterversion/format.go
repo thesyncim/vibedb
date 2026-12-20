@@ -91,24 +91,35 @@ func (r *FormatMigrationRegistry[T]) Migrate(doc T, from, target Version) (Versi
 	} else if cmp > 0 {
 		return Version{}, 0, fmt.Errorf("%w: %s -> %s", ErrVersionDowngrade, from, target)
 	}
+	// The registry is sorted by From and each successor is strictly
+	// greater. Walk it once before mutating the document, then replay
+	// that path without allocating a migration plan.
 	cur := from
-	applied := 0
-	for cur.Compare(target) < 0 {
-		var next *FormatMigrationStep[T]
-		for i := range r.steps {
-			if r.steps[i].From == cur && r.steps[i].To.Compare(target) <= 0 {
-				next = &r.steps[i]
+	for _, step := range r.steps {
+		if step.From == cur && step.To.Compare(target) <= 0 {
+			cur = step.To
+			if cur == target {
 				break
 			}
 		}
-		if next == nil {
-			return cur, applied, fmt.Errorf("%w: stuck at %s targeting %s", ErrFormatMigrationMissing, cur, target)
+	}
+	if cur != target {
+		return from, 0, fmt.Errorf("%w: stuck at %s targeting %s", ErrFormatMigrationMissing, cur, target)
+	}
+	cur = from
+	applied := 0
+	for _, step := range r.steps {
+		if step.From != cur {
+			continue
 		}
-		if err := next.Run(doc); err != nil {
-			return cur, applied, fmt.Errorf("clusterversion: migrate %s -> %s: %w", next.From, next.To, err)
+		if err := step.Run(doc); err != nil {
+			return cur, applied, fmt.Errorf("clusterversion: migrate %s -> %s: %w", step.From, step.To, err)
 		}
-		cur = next.To
+		cur = step.To
 		applied++
+		if cur == target {
+			break
+		}
 	}
 	return cur, applied, nil
 }
