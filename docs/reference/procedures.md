@@ -302,7 +302,10 @@ not defer the query until `FETCH`.
   64 rows. A page also flushes when its input reaches 64 KiB. Ordering
   can spill sorted runs. For simple `GROUP BY` queries, VibeDB combines
   partial counts, sums, averages and extrema by key, applies `HAVING`
-  and writes the result in pages. The [group spill threshold](limits.md#query-sql-and-pgwire)
+  and writes the result in pages. A plain `SELECT DISTINCT a, b FROM t`
+  groups by the projected columns and removes duplicates across pages.
+  Computed expressions, ordering and pagination prevent this optimization.
+  The [group spill threshold](limits.md#query-sql-and-pgwire)
   limits the estimated size of each batch. Merging needs extra space for
   input buffers, keys and numeric state. Each merge level packs up to 32 sorted
   runs into a file. When the file fills, VibeDB merges it into one run at

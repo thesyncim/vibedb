@@ -45,7 +45,7 @@ func (s *stmt) pageCursorEligible() bool {
 		return false
 	}
 	t := s.tree.Select
-	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone ||
+	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !s.query.CanPageAggregate()) || t.LockMode != ast.RowLockNone ||
 		len(t.From) != 1 || t.From[0].Kind != ast.RelationTable || t.From[0].Query != nil || t.Correlation != nil ||
 		!pageCursorPredicate(t.Where) {
 		return false

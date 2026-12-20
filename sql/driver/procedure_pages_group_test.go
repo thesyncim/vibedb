@@ -48,3 +48,42 @@ func TestProcedurePagedGroupSpill(t *testing.T) {
 		}
 	}
 }
+
+func TestProcedurePagedDistinctSpill(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		s := pagedProcedureSession(t, disk, 512)
+		ctx := t.Context()
+		prepareComplexOpen(t, s, "SELECT DISTINCT n FROM cursor_input")
+		defer s.Rollback(ctx)
+		if _, err := s.Exec(ctx, "UPDATE cursor_input SET n=n-256 WHERE id>=256"); err != nil {
+			t.Fatal(err)
+		}
+		opts := &s.conn.exec.Options
+		opts.IntermediateBytes = 32 << 10
+		opts.SpillDirectory = t.TempDir()
+		pagedCall(t, s, "CALL complex_open('report')")
+		if s.conn.exec.Stats.SpillRuns == 0 {
+			t.Fatal("DISTINCT did not spill")
+		}
+		c, err := s.Query(ctx, "FETCH ALL FROM report")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seen [256]bool
+		count := 0
+		for c.Next() {
+			key, ok := c.Cell(0).Int64()
+			if !ok || key < 0 || key >= 256 || seen[key] {
+				t.Fatalf("disk=%v invalid or duplicate key %d", disk, key)
+			}
+			seen[key] = true
+			count++
+		}
+		if err = c.Close(); err != nil || count != len(seen) {
+			t.Fatal(count, err)
+		}
+		if files, err := os.ReadDir(opts.SpillDirectory); err != nil || len(files) != 0 {
+			t.Fatal(files, err)
+		}
+	}
+}

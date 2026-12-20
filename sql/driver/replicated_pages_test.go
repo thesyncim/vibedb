@@ -29,6 +29,8 @@ func TestReplicatedPagesMatchMaterialized(t *testing.T) {
 		ordered bool
 	}{
 		{"SELECT id, source_id FROM docs", false},
+		{"SELECT DISTINCT source_id FROM docs", false},
+		{"SELECT DISTINCT source_id,target_id FROM docs", false},
 		{"SELECT id FROM docs WHERE source_id % 3 = 1", false},
 		{"SELECT id FROM docs LIMIT 40 OFFSET 9", false},
 		{"SELECT id, target_id FROM docs ORDER BY target_id DESC, id", true},
@@ -92,9 +94,15 @@ func TestReplicatedPagesMatchMaterialized(t *testing.T) {
 }
 
 func TestReplicatedPagesRefusesUnresumableShapes(t *testing.T) {
-	p, _ := partialCursorInput(t, "SELECT DISTINCT source_id FROM docs")
-	var pages ReplicatedPages
-	if err := p.OpenPages(t.Context(), nil, &pages); err != ErrPagesUnsupported {
-		t.Fatal(err)
+	for _, stmt := range []string{
+		"SELECT DISTINCT source_id + 1 FROM docs",
+		"SELECT DISTINCT source_id FROM docs ORDER BY source_id",
+		"SELECT DISTINCT source_id FROM docs LIMIT 1",
+	} {
+		p, _ := partialCursorInput(t, stmt)
+		var pages ReplicatedPages
+		if err := p.OpenPages(t.Context(), nil, &pages); err != ErrPagesUnsupported {
+			t.Fatalf("%s: got %v", stmt, err)
+		}
 	}
 }

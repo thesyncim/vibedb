@@ -86,7 +86,7 @@ func BenchmarkProcedurePagedComplexOpen(b *testing.B) {
 	for _, tc := range []struct {
 		name, sel string
 		count     int
-	}{{"lead", cursorLead, 1024}, {"rowNumber", cursorUnordered, 69}, {"aggregate", cursorTotals, 1}} {
+	}{{"lead", cursorLead, 1024}, {"rowNumber", cursorUnordered, 69}, {"aggregate", cursorTotals, 1}, {"distinct", "SELECT DISTINCT n FROM cursor_input", 1024}} {
 		b.Run(tc.name, func(b *testing.B) {
 			s := pagedProcedureSession(b, false, 1024)
 			ctx := b.Context()

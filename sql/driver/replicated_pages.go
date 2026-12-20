@@ -61,7 +61,7 @@ func (s *stmt) pagesEligible(state *txTable) (pagesMode, bool) {
 		return 0, false
 	}
 	t := s.tree.Select
-	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone ||
+	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !s.query.CanPageAggregate()) || t.LockMode != ast.RowLockNone ||
 		len(t.From) != 1 || t.From[0].Kind != ast.RelationTable || t.From[0].Query != nil || t.Correlation != nil ||
 		len(t.Windows) != 0 || s.query.CanPageWindow() ||
 		serializableExprHasSubquery(t.Where) || serializableExprHasSubquery(t.Having) {
