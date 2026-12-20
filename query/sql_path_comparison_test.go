@@ -387,10 +387,11 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// SequenceProvider interface.
 		// 452 before SCORE() TextScratch, slab result arena (#630, +28B),
 		// CatalogFuncProvider (#656, +8B), cold *statementScalarSubqueries
-		// pointer (#679, +4B), and cold *extEvalState pointer (#675, +4B);
-		// verified on GOARCH=386.
-		if got := unsafe.Sizeof(statementScalar{}); got != 604 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 604", got)
+		// pointer (#679, +4B), and cold *extEvalState pointer (#675, +4B).
+		// 604 was derived without a 32-bit run; 588 is measured on
+		// GOARCH=386 (linux/386 under emulation).
+		if got := unsafe.Sizeof(statementScalar{}); got != 588 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 588", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

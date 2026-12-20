@@ -1,6 +1,7 @@
 package query
 
 import (
+	"math/bits"
 	"testing"
 	"unsafe"
 )
@@ -16,7 +17,9 @@ func TestValueTypesAreTheSixCurrentKinds(t *testing.T) {
 }
 
 func TestExtensibleCellKeepsCompactLayout(t *testing.T) {
-	if got := unsafe.Sizeof(Cell{}); got != 56 {
-		t.Fatalf("Cell size = %d, want 56", got)
+	// 56 bytes with 64-bit words, 32 on GOARCH=386.
+	want := uintptr(32 + 24*(bits.UintSize/64))
+	if got := unsafe.Sizeof(Cell{}); got != want {
+		t.Fatalf("Cell size = %d, want %d", got, want)
 	}
 }

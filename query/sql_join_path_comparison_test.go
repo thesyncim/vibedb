@@ -366,10 +366,12 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// (12 + 12 bytes) move into one lazy 4-byte *groupedScratch pointer.
 		// 1880 before node memory accounting (#506), segmented ==> search,
 		// and store.Segment compaction (#655); verified on GOARCH=386.
-		// 1984 before numeric SUM and AVG scale: the Workspace gains a lazy
-		// 4-byte *sqlScalarDecimal pointer.
-		if got := unsafe.Sizeof(joinBinding{}); got != 1988 {
-			t.Fatalf("joinBinding size = %d, want unchanged 1988", got)
+		// The 4-byte *sqlScalarDecimal pointer numeric SUM and AVG scale
+		// added to the Workspace fits existing padding. Measured on
+		// GOARCH=386 (linux/386 under emulation); the analytic 1988 it
+		// replaces was never run.
+		if got := unsafe.Sizeof(joinBinding{}); got != 1984 {
+			t.Fatalf("joinBinding size = %d, want unchanged 1984", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)

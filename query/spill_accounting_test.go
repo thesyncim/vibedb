@@ -24,6 +24,10 @@ func TestSpillAccountingStructSizes(t *testing.T) {
 		t.Fatalf("unsafe.Sizeof(fileRow{}) = %d, but fileRowStructBytes is %d; "+
 			"update the constant in file_execute.go", got, want)
 	}
+	if got, want := int64(unsafe.Sizeof(aggAcc{})), int64(aggAccStructBytes); got != want {
+		t.Fatalf("unsafe.Sizeof(aggAcc{}) = %d, but aggAccStructBytes is %d; "+
+			"update the constant in file_execute.go", got, want)
+	}
 }
 
 // classifyValue classifies one JSON document's root the way the executor does,
