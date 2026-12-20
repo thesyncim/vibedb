@@ -63,7 +63,8 @@ frontend drain begins, or `no_catalog`. `serve-rf3` gives `closing` or
 | Family | Metric | Type | Description |
 | --- | --- | --- | --- |
 | Gateway routing | `vibedb_gateway_route_total`, `vibedb_gateway_scatter_reason_total` | counter | Routed operations by `kind` (`single`, `targeted`, `scatter`, `empty`); scatters by reason |
-| Gateway volume | `vibedb_gateway_shards_fanned_total`, `vibedb_gateway_rows_returned_total`, `vibedb_gateway_bytes_returned_total`, `vibedb_gateway_retries_total` | counter | Shards fanned, rows/bytes returned, stale-generation retries |
+| Gateway volume | `vibedb_gateway_shards_fanned_total`, `vibedb_gateway_rows_returned_total`, `vibedb_gateway_bytes_returned_total`, `vibedb_gateway_retries_total` | counter | Shards fanned, rows/bytes returned, total retries |
+| Gateway read retries | `vibedb_gateway_cursor_retries_total`, `vibedb_gateway_fence_retries_total` | counter | Lost shard cursors and changed serving fences. Both count toward the total. The remainder covers stale routes. |
 | Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}`, `vibedb_gateway_replica_probe_hedges_total{policy}`, `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | counter | Successful [replica reads](#replica-read-serving), one per target group, and replica-selection and leader-request hedges |
 | Gateway latency | `vibedb_gateway_read_duration_seconds`, `vibedb_gateway_write_duration_seconds` | histogram | Lock-free per-P read/write latency distributions |
 | RF3 Raft | `vibedb_rf3_samples`, `vibedb_rf3_collection_reads_total`, `vibedb_rf3_collection_faults_total` | gauge / counter | Cached shard-control samples and refresh outcomes |

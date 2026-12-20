@@ -112,6 +112,8 @@ type metricsShard struct {
 	rowsReturned  atomic.Uint64
 	bytesReturned atomic.Uint64
 	retries       atomic.Uint64
+	cursorRetries atomic.Uint64
+	fenceRetries  atomic.Uint64
 
 	scatterAllShards atomic.Uint64
 	scatterUnknown   atomic.Uint64
@@ -123,9 +125,6 @@ type metricsShard struct {
 	writeLatencyCount   atomic.Uint64
 	writeLatencySumUS   atomic.Uint64
 	writeLatencyBuckets [LatencyBucketCount]atomic.Uint64
-
-	// Pad to a cache-line multiple so per-P shards never share cache lines.
-	_ [16]byte
 }
 
 // Metrics accumulates route and fan-out counters across every operation an
@@ -161,6 +160,8 @@ type MetricsSnapshot struct {
 	RowsReturned  uint64
 	BytesReturned uint64
 	Retries       uint64
+	CursorRetries uint64
+	FenceRetries  uint64
 
 	ScatterAllShards    uint64
 	ScatterUnknownRoute uint64
@@ -207,6 +208,18 @@ func (m *Metrics) observeResult(rows, bytes uint64) {
 func (m *Metrics) observeRetry() {
 	s := m.acquireShard()
 	s.retries.Add(1)
+	m.pool.Put(s)
+}
+
+func (m *Metrics) observeCursorRetry() {
+	s := m.acquireShard()
+	s.cursorRetries.Add(1)
+	m.pool.Put(s)
+}
+
+func (m *Metrics) observeFenceRetry() {
+	s := m.acquireShard()
+	s.fenceRetries.Add(1)
 	m.pool.Put(s)
 }
 
@@ -260,7 +273,10 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		snap.ShardsFanned += s.shardsFanned.Load()
 		snap.RowsReturned += s.rowsReturned.Load()
 		snap.BytesReturned += s.bytesReturned.Load()
-		snap.Retries += s.retries.Load()
+		cursor, fence := s.cursorRetries.Load(), s.fenceRetries.Load()
+		snap.CursorRetries += cursor
+		snap.FenceRetries += fence
+		snap.Retries += s.retries.Load() + cursor + fence
 		snap.ScatterAllShards += s.scatterAllShards.Load()
 		snap.ScatterUnknownRoute += s.scatterUnknown.Load()
 		snap.ReadLatency.Count += s.readLatencyCount.Load()

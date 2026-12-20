@@ -9,11 +9,11 @@ import (
 func TestMetricsLatencyHistogramsBucketsQuantilesAndConcurrency(t *testing.T) {
 	var m Metrics
 	samples := []time.Duration{
-		10 * time.Microsecond,     // bucket 0 (<=50us)
-		50 * time.Microsecond,     // bucket 0 (<=50us)
-		75 * time.Microsecond,     // bucket 1 (<=100us)
-		1200 * time.Microsecond,   // bucket 5 (<=2500us)
-		9 * time.Second,           // bucket 15 (+Inf >5s)
+		10 * time.Microsecond,   // bucket 0 (<=50us)
+		50 * time.Microsecond,   // bucket 0 (<=50us)
+		75 * time.Microsecond,   // bucket 1 (<=100us)
+		1200 * time.Microsecond, // bucket 5 (<=2500us)
+		9 * time.Second,         // bucket 15 (+Inf >5s)
 	}
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
@@ -56,5 +56,17 @@ func TestMetricsLatencyHistogramsBucketsQuantilesAndConcurrency(t *testing.T) {
 	var empty LatencyHistogramSnapshot
 	if empty.QuantileUS(0.99) != 0 {
 		t.Fatalf("empty QuantileUS = %d, want 0", empty.QuantileUS(0.99))
+	}
+}
+
+func TestMetricsRetryReasons(t *testing.T) {
+	var m Metrics
+	m.observeCursorRetry()
+	m.observeFenceRetry()
+	m.observeFenceRetry()
+	m.observeRetry()
+	s := m.Snapshot()
+	if s.Retries != 4 || s.CursorRetries != 1 || s.FenceRetries != 2 {
+		t.Fatalf("total %d cursor %d fence %d", s.Retries, s.CursorRetries, s.FenceRetries)
 	}
 }

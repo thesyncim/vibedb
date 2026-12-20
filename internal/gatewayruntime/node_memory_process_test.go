@@ -607,7 +607,16 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	// statements running across the trip are shed.
 	cluster.restart(t, ctx, bound)
 	settle()
-	retriesBefore := cluster.sum(t, ctx, "vibedb_gateway_retries_total")
+	retryCounts := func() (total, cursor, fence float64) {
+		for node := range cluster.metrics {
+			m := cluster.scrape(t, ctx, node)
+			total += m["vibedb_gateway_retries_total"]
+			cursor += m["vibedb_gateway_cursor_retries_total"]
+			fence += m["vibedb_gateway_fence_retries_total"]
+		}
+		return
+	}
+	retriesBefore, cursorBefore, fenceBefore := retryCounts()
 	cluster.logPlan(t, ctx, "enforced")
 	stop := load()
 	// enforceFill writes one batch, once: a refusal is the watermark of the
@@ -699,7 +708,8 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	nodeSheds := cluster.sum(t, ctx, "vibedb_memory_shed_statements_total")
 	nodeTrips := cluster.sum(t, ctx, "vibedb_memory_shed_trips_total")
 	nodeRefusals := cluster.sum(t, ctx, `vibedb_memory_share_refusals_total{share="query"}`)
-	retries := cluster.sum(t, ctx, "vibedb_gateway_retries_total") - retriesBefore
+	total, cursor, fence := retryCounts()
+	retries := total - retriesBefore
 	t.Logf("node memory process: bound=%d idle=%.0f loaded=%.0f slope=%.0f fill_batches=%d trips=%.0f large_ok=%d small_ok=%d scans_ok=%d shed_large=%d shed_scans=%d shed_small=%d share_refusals=%d watermark_refusals=%d shard_watermark_refusals=%d other_errors=%d recovered_sessions=%d node_sheds=%.0f node_query_refusals=%.0f gateway_retries=%.0f",
 		bound, idle, loaded, slope, fillBatches, nodeTrips, largeOK.Load(), smallOK.Load(), scansOK.Load(), shedLarge.Load(), shedScans.Load(), shedSmall.Load(), shareRefusals.Load(),
 		watermarkRefusals.Load(), shardWatermarkRefusals.Load(), otherErrors.Load(), recovered.Load(), nodeSheds, nodeRefusals, retries)
@@ -735,7 +745,7 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	}
 	// A shed or refused shard statement is not re-run on another replica.
 	if retries != 0 {
-		t.Errorf("gateway retried %.0f operations", retries)
+		t.Errorf("gateway retried %.0f operations (lost cursor %.0f, serving fence %.0f, stale route %.0f)", retries, cursor-cursorBefore, fence-fenceBefore, retries-(cursor-cursorBefore)-(fence-fenceBefore))
 	}
 	if recovered.Load() != shedLarge.Load()+shedScans.Load() {
 		t.Errorf("%d of %d shed sessions kept working", recovered.Load(), shedLarge.Load()+shedScans.Load())

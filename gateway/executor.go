@@ -669,14 +669,18 @@ func (e *Executor) queryWithProfileValidation(
 		releasePlan(pl)
 		if (isStaleErr(err) || errors.Is(err, ErrStaleGeneration) || errors.Is(err, raftservice.ErrServingFence)) && attempt < e.maxRetry {
 			staleGen = snap.Generation()
-			e.metrics.observeRetry()
+			if errors.Is(err, raftservice.ErrServingFence) {
+				e.metrics.observeFenceRetry()
+			} else {
+				e.metrics.observeRetry()
+			}
 			attempt++
 			continue
 		}
 		// A lost shard cursor fails only this attempt: Query returns its
 		// result whole, so no row has left the gateway yet.
 		if errors.Is(err, ErrSQLCursorLost) && attempt < e.maxRetry {
-			e.metrics.observeRetry()
+			e.metrics.observeCursorRetry()
 			attempt++
 			continue
 		}
