@@ -1755,10 +1755,8 @@ func (v *CompactPrimaryStripeView) RankAtSlot(slot uint8) (int, bool) {
 		}
 		return int(slot), true
 	}
-	for rank, candidate := range v.slots {
-		if candidate == slot {
-			return rank, true
-		}
+	if rank := bytes.IndexByte(v.slots, slot); rank >= 0 {
+		return rank, true
 	}
 	return 0, false
 }

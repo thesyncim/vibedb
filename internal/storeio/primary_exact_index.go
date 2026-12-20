@@ -617,35 +617,39 @@ func VisitPrimaryLeafPostingRows(
 	bounds CommonPrimaryLeafBounds, scratch []byte,
 	fn func(slot uint8, key, raw []byte, overflow bool) error,
 ) ([]byte, error) {
-	header, headerOK := decodePageHeader(page)
-	if !headerOK || int(header.PageSize) != len(page) ||
-		PageHeaderSize+int(header.PayloadLength)+PageTrailerSize > len(page) {
-		return scratch, primaryExactCorrupt("compact indexed leaf")
-	}
-	payloadEnd := PageHeaderSize + int(header.PayloadLength)
-	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
-	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
-		return scratch, primaryExactCorrupt("non-compact leaf")
-	}
-	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
-	if !ok || stripe.Len() > CommonPrimaryLeafWideSlots {
-		return scratch, primaryExactCorrupt("compact indexed leaf")
+	stripe, err := openPostingStripe(page, storeID, bucket)
+	if err != nil {
+		return scratch, err
 	}
 	for rank := 0; rank < stripe.Len(); rank++ {
-		slot, slotOK := stripe.PostingSlot(rank)
-		var keyOK bool
-		scratch, keyOK = stripe.AppendKey(scratch[:0], rank)
-		keyEnd := len(scratch)
-		var valueOK, overflow bool
-		scratch, overflow, valueOK = stripe.AppendRawValue(scratch, rank)
-		if !slotOK || !keyOK || !valueOK {
-			return scratch, primaryExactCorrupt("compact posting row")
+		slot, ok := stripe.PostingSlot(rank)
+		if !ok {
+			return scratch, primaryExactCorrupt("compact posting slot")
 		}
-		if err := fn(slot, scratch[:keyEnd], scratch[keyEnd:], overflow); err != nil {
+		scratch, err = stripe.visitPostingRow(rank, slot, scratch, fn)
+		if err != nil {
 			return scratch, err
 		}
 	}
 	return scratch, nil
+}
+
+func openPostingStripe(page []byte, storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, error) {
+	header, headerOK := decodePageHeader(page)
+	if !headerOK || int(header.PageSize) != len(page) ||
+		PageHeaderSize+int(header.PayloadLength)+PageTrailerSize > len(page) {
+		return CompactPrimaryStripeView{}, primaryExactCorrupt("compact indexed leaf")
+	}
+	payloadEnd := PageHeaderSize + int(header.PayloadLength)
+	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
+	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
+		return CompactPrimaryStripeView{}, primaryExactCorrupt("non-compact leaf")
+	}
+	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
+	if !ok || stripe.Len() > CommonPrimaryLeafWideSlots {
+		return CompactPrimaryStripeView{}, primaryExactCorrupt("compact indexed leaf")
+	}
+	return stripe, nil
 }
 
 // VisitPrimaryLeafSelectedPostingRows materializes only the stable slots named
@@ -658,19 +662,9 @@ func VisitPrimaryLeafSelectedPostingRows(
 	bounds CommonPrimaryLeafBounds, selected [4]uint64, scratch []byte,
 	fn func(slot uint8, key, raw []byte, overflow bool) error,
 ) ([]byte, error) {
-	header, headerOK := decodePageHeader(page)
-	if !headerOK || int(header.PageSize) != len(page) ||
-		PageHeaderSize+int(header.PayloadLength)+PageTrailerSize > len(page) {
-		return scratch, primaryExactCorrupt("compact indexed leaf")
-	}
-	payloadEnd := PageHeaderSize + int(header.PayloadLength)
-	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
-	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
-		return scratch, primaryExactCorrupt("non-compact leaf")
-	}
-	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
-	if !ok {
-		return scratch, primaryExactCorrupt("compact indexed leaf")
+	stripe, err := openPostingStripe(page, storeID, bucket)
+	if err != nil {
+		return scratch, err
 	}
 	return stripe.VisitSelectedPostingRows(selected, scratch, fn)
 }
@@ -681,7 +675,24 @@ func (stripe *CompactPrimaryStripeView) VisitSelectedPostingRows(selected [4]uin
 	if stripe == nil || stripe.Len() > CommonPrimaryLeafWideSlots {
 		return scratch, primaryExactCorrupt("compact indexed leaf")
 	}
-	first, last := 0, stripe.Len()
+	// Dense stripes use rank as the posting ID. Iterate only set bits,
+	// preserving lexical order without a scan of all live rows.
+	if len(stripe.slots) == 0 {
+		for i, word := range selected {
+			for ; word != 0; word &= word - 1 {
+				rank := i*64 + bits.TrailingZeros64(word)
+				if rank >= stripe.Len() {
+					return scratch, nil
+				}
+				var err error
+				scratch, err = stripe.visitPostingRow(rank, uint8(rank), scratch, fn)
+				if err != nil {
+					return scratch, err
+				}
+			}
+		}
+		return scratch, nil
+	}
 	slot := -1
 	for i, word := range selected {
 		if word == 0 {
@@ -701,31 +712,32 @@ func (stripe *CompactPrimaryStripeView) VisitSelectedPostingRows(selected [4]uin
 		if !ok {
 			return scratch, nil
 		}
-		first, last = rank, rank+1
+		return stripe.visitPostingRow(rank, uint8(slot), scratch, fn)
 	}
-	for rank := first; rank < last; rank++ {
-		id, ok := stripe.PostingSlot(rank)
-		if !ok {
-			return scratch, primaryExactCorrupt("compact selected slot")
-		}
+	for rank, id := range stripe.slots {
 		if selected[id>>6]&(uint64(1)<<(id&63)) == 0 {
 			continue
 		}
-		scratch, ok = stripe.AppendKey(scratch[:0], rank)
-		if !ok {
-			return scratch, primaryExactCorrupt("compact selected key")
-		}
-		end := len(scratch)
-		var overflow bool
-		scratch, overflow, ok = stripe.AppendRawValue(scratch, rank)
-		if !ok {
-			return scratch, primaryExactCorrupt("compact selected row")
-		}
-		if err := fn(id, scratch[:end], scratch[end:], overflow); err != nil {
+		var err error
+		scratch, err = stripe.visitPostingRow(rank, id, scratch, fn)
+		if err != nil {
 			return scratch, err
 		}
 	}
 	return scratch, nil
+}
+
+func (stripe *CompactPrimaryStripeView) visitPostingRow(rank int, id uint8, scratch []byte, fn func(uint8, []byte, []byte, bool) error) ([]byte, error) {
+	scratch, ok := stripe.AppendKey(scratch[:0], rank)
+	if !ok {
+		return scratch, primaryExactCorrupt("compact posting key")
+	}
+	end := len(scratch)
+	scratch, overflow, ok := stripe.AppendRawValue(scratch, rank)
+	if !ok {
+		return scratch, primaryExactCorrupt("compact posting row")
+	}
+	return scratch, fn(id, scratch[:end], scratch[end:], overflow)
 }
 
 // Level-zero layout 1 puts the reference after the prefix and elides it

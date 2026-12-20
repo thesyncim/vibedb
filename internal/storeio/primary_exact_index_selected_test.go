@@ -183,3 +183,45 @@ func BenchmarkVisitPrimaryLeafSelectedPostingRows(b *testing.B) {
 		})
 	}
 }
+
+func TestVisitPrimaryLeafPostingSlotLayouts(t *testing.T) {
+	records, _ := unifiedTestCorpus(200)
+	page, count := encodeSelectedPostingTestLeaf(t, records)
+	view, ok := AdmittedCompactPrimaryStripe(page, unifiedTestStoreID(), 0)
+	if !ok {
+		t.Fatal("stripe")
+	}
+	var reverse [256]byte
+	for i := range count {
+		reverse[i] = byte(count - 1 - i)
+	}
+	for _, slots := range [][]byte{nil, reverse[:count]} {
+		view.slots = slots
+		for _, ranks := range [][]int{{}, {count - 1}, {0, 63, 64, 127, 128, 191, 192, count - 1}} {
+			var selected [4]uint64
+			for _, rank := range ranks {
+				id, _ := view.PostingSlot(rank)
+				selected[id>>6] |= 1 << (id & 63)
+			}
+			if len(ranks) != 1 {
+				selected[3] |= 1 << 63
+			}
+			at := 0
+			_, err := view.VisitSelectedPostingRows(selected, nil, func(id uint8, key, raw []byte, overflow bool) error {
+				if at >= len(ranks) {
+					t.Fatal("unexpected row", id)
+				}
+				wantID, _ := view.PostingSlot(ranks[at])
+				wantKey, _ := view.AppendKey(nil, ranks[at])
+				if id != wantID || !bytes.Equal(key, wantKey) {
+					t.Fatal("wrong rank", at, id)
+				}
+				at++
+				return nil
+			})
+			if err != nil || at != len(ranks) {
+				t.Fatal(at, err)
+			}
+		}
+	}
+}
