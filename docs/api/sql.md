@@ -33,7 +33,10 @@ and a **remote session**. The data a file session opens is a **file
 catalog**.
 
 Each session serves one caller and one open result at a time.
-Close the cursor before issuing another command.
+Close the cursor before issuing another command. Rollback closes any open
+result, including when a `WithTx` callback returns an error. You can reuse
+the prepared statement after rollback. To close only its result, call
+`stmt.CloseCursor()`.
 
 ### Prepare a statement
 
@@ -236,6 +239,10 @@ commit edits before running a traversal. For a fixed generation,
 [bind a sealed image](sql-graph.md#query-a-sealed-graph).
 
 ## Whole documents, upserts, and null vs missing
+
+For `INSERT ... VALUES`, both memory and file sessions can resolve a
+conflict on a declared unique key. In memory, prefer the primary key for
+frequent updates because a secondary key match scans rows.
 
 Use `INSERT … ON CONFLICT DO UPDATE` to change selected fields or
 `UPDATE … SET "$doc" = ?` to replace the entire row. [Test for

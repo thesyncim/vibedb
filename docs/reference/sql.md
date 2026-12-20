@@ -13,7 +13,7 @@ as in `"a1"`.
 
 | Difference | What happens |
 | --- | --- |
-| Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
+| Upsert target in memory | For `VALUES`, name the primary key or a declared unique key. Matching a secondary key in memory scans rows. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Memory sessions | Role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
@@ -258,8 +258,7 @@ RETURNING id, balance;
 
 The target alias `t` names the existing row. `EXCLUDED` names the proposed
 row. Use `DO NOTHING` to skip a conflict. The conflict target must match
-a suitable key. In memory, target the primary key. On disk, you can also
-target a [unique email](../compatibility/sql-workload.md#check-conflict-targets).
+a suitable key. With `VALUES`, memory and file sessions can both target a [unique email](../compatibility/sql-workload.md#check-conflict-targets).
 
 Embedded inserts also accept `DEFAULT VALUES`, `INSERT ... SELECT` and
 identity overrides with `OVERRIDING SYSTEM VALUE` or `OVERRIDING USER VALUE`.
@@ -677,7 +676,8 @@ number of keys read.
   positions, skipping aggregate counters both in RAM and in spill files.
   [Local procedure cursors](procedures.md) and
   partial replica scans also support this plan. It applies to plain column paths on one
-  table without ordering or pagination. Computed expressions and
+  table without pagination. An `ORDER BY` on projected columns uses the
+  second merge to sort the distinct groups. Computed expressions and
   `DISTINCT ON` still use the materialized plan.
 - Simple `GROUP BY` and `HAVING` queries read all input before returning
   pages. When a batch fills, the gateway spills partial groups and merges

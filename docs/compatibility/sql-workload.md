@@ -10,8 +10,7 @@ which rows survived.
 
 ## Check conflict targets
 
-Use a file-backed session for this example. In memory, target the
-primary key. Here, a second signup uses the same email with a different
+Use a memory or file session for this example. Here, a second signup uses the same email with a different
 ID. The unique constraint lets VibeDB find the first contact by email
 and change only the name.
 
@@ -44,10 +43,9 @@ portable. A lone placeholder without a column list can mean a
 For a negative test, try `ON CONFLICT (name)`. No key makes `name`
 unique, and the statement is rejected before it runs.
 
-| Session | Message |
-| --- | --- |
-| File, `ON CONFLICT (name)` | `ON CONFLICT target must match the table's declared primary key or a declared UNIQUE constraint/index` |
-| Memory, `ON CONFLICT (email)` or `(name)` | `ON CONFLICT target must match the table's declared primary key; secondary unique-index conflict arbitration is not supported` |
+Both modes should accept `ON CONFLICT (email)` and reject
+`ON CONFLICT (name)`. In memory, matching a secondary unique key
+can require scanning rows.
 
 `ON CONFLICT (id)` works in both. The [tracked case](../../internal/conformance/sql_workload.go)
 called `non_primary_key_conflict_target` checks this situation with an

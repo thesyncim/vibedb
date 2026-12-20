@@ -2654,6 +2654,30 @@ func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *
 	return nil
 }
 
+// Probe staged rows so earlier candidates in this statement participate.
+// The two tuple buffers grow only with the widest observed key.
+func (m *memoryRows) uniqueConflict(ctx context.Context, idx compiledUniqueIndex, doc []byte) (string, bool, error) {
+	var needle, scratch [128]byte
+	want, ok, err := appendUniqueTupleKey(needle[:0], doc, idx)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	buf := scratch[:0]
+	for key, row := range m.all {
+		if err := contextCheckpoint(ctx); err != nil {
+			return "", false, err
+		}
+		buf, ok, err = appendUniqueTupleKey(buf[:0], row, idx)
+		if err != nil {
+			return "", false, err
+		}
+		if ok && bytes.Equal(buf, want) {
+			return key, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 func (c *conn) execInsertTemp(
 	ctx context.Context,
 	s *stmt,
@@ -2696,12 +2720,19 @@ func (c *conn) execInsertTemp(
 	limits := tempMutationLimits()
 	seqProv := c.activeSeqProvider()
 
-	if !tbl.syntheticPK {
-		if err := validateInsertConflictTarget(s.mutation.SQL(), tree, tbl.meta); err != nil {
+	var arbiter compiledUniqueIndex
+	target, targetErr := resolveInsertConflictTarget(s.mutation.SQL(), tree, tbl.meta)
+	if targetErr != nil {
+		return nil, targetErr
+	}
+	if target != nil {
+		var err error
+		arbiter, err = compileSingleUniqueIndex(target)
+		if err != nil {
 			return nil, err
 		}
-	} else if tree.ConflictTarget != nil || len(tree.ConflictTargets) > 0 {
-		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a PRIMARY KEY on the temporary table")
+	} else if tbl.syntheticPK && (tree.ConflictTarget != nil || len(tree.ConflictTargets) > 0) {
+		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a declared key")
 	}
 	conflictUpdate := tree.OnConflictUpdate
 	if s.insertSource != nil && conflictUpdate != nil {
@@ -2918,6 +2949,18 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
+		if target != nil {
+			matched, found, err := staged.rows.uniqueConflict(ctx, arbiter, doc)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				key = matched
+			} else if staged.rows.contains(key) {
+				// A secondary arbiter cannot suppress an unrelated primary violation.
+				return nil, c.duplicateKey(key)
+			}
+		}
 		if _, duplicate := batchSeen[key]; duplicate {
 			return nil, ErrUpsertCardinality
 		}
@@ -2960,12 +3003,14 @@ func (c *conn) execInsertTemp(
 				if after {
 					old = bytes.Clone(existing)
 				}
-				newKey, err := staged.documentKey(updatedDoc, limits.MaxKeyBytes)
-				if err != nil {
-					return nil, err
-				}
-				if newKey != key {
-					return nil, fmt.Errorf("%w: conflict update changed key from %q to %q", ErrUpdatePrimaryKey, key, newKey)
+				if !staged.syntheticPK {
+					newKey, err := staged.documentKey(updatedDoc, limits.MaxKeyBytes)
+					if err != nil {
+						return nil, err
+					}
+					if newKey != key {
+						return nil, fmt.Errorf("%w: conflict update changed key from %q to %q", ErrUpdatePrimaryKey, key, newKey)
+					}
 				}
 				key, doc = staged.rows.put(key, updatedDoc)
 				if hasUnique {

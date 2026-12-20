@@ -52,12 +52,7 @@ func (c *conn) validateSurfaceContext(
 				}
 				return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Insert.Table)
 			}
-			var err error
-			if c.lookupTempTable(statement.Insert.Table) != nil {
-				err = validateInsertConflictTarget(source, statement.Insert, t.meta)
-			} else {
-				_, err = resolveInsertConflictTarget(source, statement.Insert, t.meta)
-			}
+			_, err := resolveInsertConflictTarget(source, statement.Insert, t.meta)
 			if c.db != nil {
 				c.db.mu.RUnlock()
 			}
