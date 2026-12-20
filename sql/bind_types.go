@@ -35,7 +35,25 @@ func BindAssignmentTypes(table string, assignments []UpdateAssignment, column Co
 	}
 }
 
+// ColumnTypeResolver resolves a physical column directly from its parsed
+// path. The segments are borrowed only for the duration of the call.
+type ColumnTypeResolver interface {
+	ResolveColumnType(table string, segments []Segment) SQLType
+}
+
+// BindColumnTypesWithResolver performs the same analysis as BindColumnTypes
+// without constructing an owned pointer string for each catalog lookup.
+func BindColumnTypesWithResolver(root *SelectStmt, resolver ColumnTypeResolver) {
+	if root == nil || resolver == nil {
+		return
+	}
+	b := typeBinder{resolver: resolver}
+	b.statement(root)
+}
+
 type typeBinder struct {
+	resolver      ColumnTypeResolver
+	first         *SelectStmt
 	column        ColumnTypeFunc
 	fallbackTable string
 	outer         []*SelectStmt
@@ -46,13 +64,18 @@ type typeBinder struct {
 }
 
 func (b *typeBinder) statement(s *SelectStmt) {
-	if s == nil || b.seen[s] {
+	if s == nil || s == b.first || b.seen[s] {
 		return
 	}
-	if b.seen == nil {
-		b.seen = make(map[*SelectStmt]bool)
+	// A single SELECT needs neither a visited map nor an outer scope.
+	if b.first == nil {
+		b.first = s
+	} else {
+		if b.seen == nil {
+			b.seen = make(map[*SelectStmt]bool)
+		}
+		b.seen[s] = true
 	}
-	b.seen[s] = true
 	if s.With != nil {
 		for i := range s.With.CTEs {
 			cte := &s.With.CTEs[i]
@@ -73,16 +96,19 @@ func (b *typeBinder) statement(s *SelectStmt) {
 		b.statement(s.Set.First)
 		return
 	}
-	b.outer = append(b.outer, s)
 	for i := range s.From {
+		if s.From[i].Query == nil && s.From[i].Function == nil {
+			continue
+		}
+		b.outer = append(b.outer, s)
 		b.statement(s.From[i].Query)
 		if fn := s.From[i].Function; fn != nil {
 			for j := range fn.Args {
 				b.scalar(s, fn.Args[j])
 			}
 		}
+		b.outer = b.outer[:len(b.outer)-1]
 	}
-	b.outer = b.outer[:len(b.outer)-1]
 	for i := range s.From {
 		if on := s.From[i].On; on != nil {
 			b.predicate(s, on.Expr)
@@ -217,6 +243,9 @@ func (b *typeBinder) relationPath(owner *SelectStmt, source int, segments []Segm
 	case RelationTable:
 		if rel.Name == "" {
 			return SQLTypeUnknown
+		}
+		if b.resolver != nil {
+			return b.resolver.ResolveColumnType(rel.Name, segments)
 		}
 		tmp := PathExpr{Segments: segments}
 		b.ptr = tmp.AppendPointer(b.ptr[:0])

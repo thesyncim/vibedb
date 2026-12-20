@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // proveSQLPathComparisonDomains authenticates the one optimization that may
@@ -318,6 +319,14 @@ func (c *conn) declaredColumnSQLType(collection, pointer string) sqlast.SQLType 
 	}
 }
 
+// ResolveColumnType borrows the encoded pointer for a synchronous lookup.
+// No part of the path is retained by declaredColumnSQLType.
+func (c *conn) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	var buf [128]byte
+	path := sqlast.PathExpr{Segments: segments}
+	return c.declaredColumnSQLType(table, byteview.String(path.AppendPointer(buf[:0])))
+}
+
 // bindStatementColumnTypes annotates the statement's paths with declared
 // column types so the query compiler resolves operators statically.
 func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statement) error {
@@ -333,10 +342,12 @@ func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statem
 		}
 		defer c.db.mu.RUnlock()
 	}
+	if tree.Kind == sqlast.KindSelect {
+		sqlast.BindColumnTypesWithResolver(tree.Select, c)
+		return nil
+	}
 	column := c.declaredColumnSQLType
 	switch tree.Kind {
-	case sqlast.KindSelect:
-		sqlast.BindColumnTypes(tree.Select, column)
 	case sqlast.KindInsert:
 		if tree.Insert != nil {
 			sqlast.BindColumnTypes(tree.Insert.Source, column)
