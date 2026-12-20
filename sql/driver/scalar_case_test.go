@@ -11,7 +11,7 @@ import (
 func TestDatabaseSQLScalarCaseMetadataValuesPreparedErrorsAndRecovery(t *testing.T) {
 	db := openTestDB(t)
 	for _, statement := range []string{
-		`CREATE TABLE case_docs (id STRING PRIMARY KEY)`,
+		`CREATE TABLE case_docs (PRIMARY KEY (id))`,
 		`INSERT INTO case_docs VALUES
 			('{"id":"a","flag":true,"n":2}'),
 			('{"id":"b","flag":false,"n":5}')`,

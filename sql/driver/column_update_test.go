@@ -213,7 +213,7 @@ func TestDeclaredColumnUpdateMultiRowPreservesRowsIndexesAndAtomicity(t *testing
 		t.Fatalf("RowsAffected = %d, %v; want 2", affected, err)
 	}
 	rows, err := db.Query(`
-		SELECT id, state, n, keep, payload.tag FROM docs ORDER BY id`)
+		SELECT id, state, n, keep, "$doc".payload.tag FROM docs ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestDeclaredColumnUpdatePreflight(t *testing.T) {
 	}
 
 	_, err := db.Prepare(`UPDATE docs SET missing = ? WHERE id = ?`)
-	var columnErr *query.RelationColumnError
+	var columnErr *sqlast.UndefinedColumnError
 	if !errors.As(err, &columnErr) || !errors.Is(err, query.ErrUndefinedColumn) ||
 		columnErr.Relation != "docs" || columnErr.Column != "missing" || columnErr.Pos <= 0 {
 		t.Fatalf("unknown assignment prepare error = %#v / %v", columnErr, err)

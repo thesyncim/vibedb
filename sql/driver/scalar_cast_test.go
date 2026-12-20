@@ -11,7 +11,7 @@ import (
 func TestDatabaseSQLScalarCastMetadataValuesPreparedErrorsAndRecovery(t *testing.T) {
 	db := openTestDB(t)
 	for _, statement := range []string{
-		`CREATE TABLE cast_docs (id STRING PRIMARY KEY)`,
+		`CREATE TABLE cast_docs (PRIMARY KEY (id))`,
 		`INSERT INTO cast_docs VALUES ('{"id":"a","n":"001.25e2","b":"yes","j":"{\"x\":1}"}')`,
 	} {
 		if _, err := db.Exec(statement); err != nil {

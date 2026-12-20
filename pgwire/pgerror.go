@@ -429,6 +429,18 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		errors.Is(err, schemainstall.ErrBound) {
 		return newError(sqlstateProgramLimitExceeded, err.Error())
 	}
+	var undefinedColumn *sqlast.UndefinedColumnError
+	if errors.As(err, &undefinedColumn) {
+		return newError(sqlstateUndefinedColumn, undefinedColumn.Msg)
+	}
+	var missingFrom *sqlast.MissingFromEntryError
+	if errors.As(err, &missingFrom) {
+		return newError(sqlstateUndefinedTable, missingFrom.Msg)
+	}
+	var ambiguousReference *sqlast.AmbiguousColumnError
+	if errors.As(err, &ambiguousReference) {
+		return newError(sqlstateAmbiguousColumn, ambiguousReference.Msg)
+	}
 	switch {
 	case errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded):
 		// A tripped watermark admitted nothing; the statement can be retried

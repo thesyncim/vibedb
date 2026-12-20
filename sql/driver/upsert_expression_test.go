@@ -446,12 +446,9 @@ func TestUpsertExpressionsValidateBothNamespacesBeforeConflict(t *testing.T) {
 	if prepared != nil {
 		_ = prepared.Close()
 	}
-	var ambiguousColumn *query.RelationColumnError
-	if !errors.As(err, &ambiguousColumn) ||
-		!errors.Is(err, query.ErrAmbiguousColumn) ||
-		ambiguousColumn.Relation != "upsert_expression_validation" ||
-		ambiguousColumn.Column != "n" || ambiguousColumn.Matches != 2 {
-		t.Fatalf("Prepare(bare current column) error = %+v / %v, want catalog ambiguity", ambiguousColumn, err)
+	if column, _, ok := columnBindingError(err); !ok ||
+		!errors.Is(err, query.ErrAmbiguousColumn) || column != "n" {
+		t.Fatalf("Prepare(bare current column) error = %v, want catalog ambiguity", err)
 	}
 
 	for _, source := range []string{
@@ -468,9 +465,9 @@ func TestUpsertExpressionsValidateBothNamespacesBeforeConflict(t *testing.T) {
 		if prepared != nil {
 			_ = prepared.Close()
 		}
-		var column *query.RelationColumnError
-		if !errors.As(err, &column) {
-			t.Fatalf("Prepare(%q) error = %T %v, want RelationColumnError", source, err, err)
+		if column, _, ok := columnBindingError(err); !ok || column != "missing" ||
+			!errors.Is(err, query.ErrUndefinedColumn) {
+			t.Fatalf("Prepare(%q) error = %T %v, want an undefined column", source, err, err)
 		}
 	}
 

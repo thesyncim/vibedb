@@ -70,7 +70,7 @@ func TestPGWireInsertSelectSimpleExtendedReturningAndRecovery(t *testing.T) {
 func TestPGWireInsertSelectDynamicTypeSQLStatePositionAtomicity(t *testing.T) {
 	c := connectSQLCatalog(t)
 	for _, statement := range []string{
-		`CREATE TABLE wire_shape_source (id STRING PRIMARY KEY)`,
+		`CREATE TABLE wire_shape_source (id STRING PRIMARY KEY, payload ANY)`,
 		`CREATE TABLE wire_shape_target (id STRING PRIMARY KEY)`,
 		`INSERT INTO wire_shape_source VALUES ` +
 			`({"id":"a","payload":{"id":"new"}}),` +

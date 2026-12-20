@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"errors"
 	"strings"
 )
 
@@ -16,13 +17,24 @@ type AmbiguousColumnError struct {
 	Name string
 }
 
-func (e *AmbiguousColumnError) Unwrap() error {
+// ErrAmbiguousColumn classifies a column reference that more than one
+// relation in scope could own. Protocol adapters answer it with 42702.
+var ErrAmbiguousColumn = errors.New("query: ambiguous column")
+
+func (e *AmbiguousColumnError) Unwrap() []error {
 	if e == nil {
 		return nil
 	}
-	return &e.ParseError
+	return []error{&e.ParseError, ErrAmbiguousColumn}
 }
 
 func quoteSQLIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func newAmbiguousColumnReferenceError(src string, pos int, name string) *AmbiguousColumnError {
+	return &AmbiguousColumnError{
+		ParseError: parseErrorAt(src, pos, "column reference "+quoteSQLIdentifier(name)+" is ambiguous"),
+		Name:       strings.Clone(name),
+	}
 }

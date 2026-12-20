@@ -406,8 +406,8 @@ func newWideTwoShardCluster(tb testing.TB, rowsPerShard int, payloadBytes int) (
 	blob := strings.Repeat("W", payloadBytes)
 
 	seedShard := func(node shardNode, keys []string, offset int) {
-		execOn(node, `CREATE TABLE wide_items (tenant_id STRING PRIMARY KEY)`)
-		execOn(node, `CREATE TABLE users (tenant_id STRING PRIMARY KEY)`)
+		execOn(node, `CREATE TABLE wide_items (PRIMARY KEY (tenant_id))`)
+		execOn(node, `CREATE TABLE users (PRIMARY KEY (tenant_id))`)
 		for i, k := range keys {
 			id := offset + i
 			docMap := map[string]any{

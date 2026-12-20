@@ -33,7 +33,7 @@ func TestPreparedMutationSettlesBeforeViewAndTargetRevalidation(t *testing.T) {
 			}()
 
 			for _, source := range []string{
-				`CREATE TABLE settlement_source (id STRING PRIMARY KEY)`,
+				`CREATE TABLE settlement_source (id STRING PRIMARY KEY, payload JSON)`,
 				`CREATE TABLE settlement_target (id STRING PRIMARY KEY)`,
 				`CREATE VIEW settlement_view (doc) AS SELECT payload FROM settlement_source`,
 			} {

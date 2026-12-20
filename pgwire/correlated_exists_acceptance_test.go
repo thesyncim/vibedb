@@ -20,7 +20,7 @@ const correlatedExistsWireSQL = `
 func seedCorrelatedExistsWire(t *testing.T, c *testClient) {
 	t.Helper()
 	for _, statement := range []string{
-		`CREATE TABLE ce_wire_outer (id STRING PRIMARY KEY, match_key STRING)`,
+		`CREATE TABLE ce_wire_outer (id STRING PRIMARY KEY, match_key STRING, enabled BOOL)`,
 		`CREATE INDEX ce_wire_outer_match ON ce_wire_outer (match_key)`,
 		`CREATE TABLE ce_wire_inner (` +
 			`id STRING PRIMARY KEY, match_key STRING, active BOOL)`,

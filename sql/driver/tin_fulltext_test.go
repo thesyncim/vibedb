@@ -26,7 +26,7 @@ func openTinTestDB(t *testing.T, path string) *stdsql.DB {
 // materialized one, and across a catalog reopen.
 func TestTinFullTextEndToEnd(t *testing.T) {
 	db := openTestDB(t)
-	if _, err := db.Exec(`CREATE TABLE fts (id STRING PRIMARY KEY, body STRING)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE fts (id STRING PRIMARY KEY, body STRING, missing STRING)`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
 	if _, err := db.Exec(`CREATE INDEX fts_body_tin ON fts(body) USING tin`); err != nil {
@@ -118,8 +118,8 @@ func TestTinFullTextEndToEnd(t *testing.T) {
 	); err == nil {
 		t.Fatal("==> over unindexed path = nil, want statement error")
 	}
-	// Declaring tin over an absent path is legal; with no text there it
-	// simply matches nothing.
+	// Declaring tin over a column no row populates is legal; with no text
+	// there it simply matches nothing.
 	if _, err := db.Exec(`CREATE INDEX fts_missing_tin ON fts(missing) USING tin`); err != nil {
 		t.Fatalf("CREATE INDEX over absent path: %v", err)
 	}

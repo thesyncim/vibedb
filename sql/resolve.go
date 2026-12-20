@@ -13,14 +13,32 @@ import "context"
 // by whatever happened to be known when it was read.
 
 // ColumnResolver supplies declared table columns during statement parsing.
-// ResolveColumnSource returns the only source declaring a name or -1.
 // AppendTableColumns appends the flat declaration in ordinal order or leaves
 // dst unchanged for an unknown, schemaless or nested table. Implementations
 // must not retain parser buffers or consult the contents of individual rows.
+//
+// LookupColumn answers whether a relation binds names strictly and, if so,
+// whether it declares a top-level column. A relation whose declaration is
+// flat (every column a top-level field) is relational: a name it does not
+// declare is an undefined column, as in PostgreSQL. An unknown, schemaless or
+// nested-declaration relation is a JSON document relation and answers
+// [ColumnUnchecked], so any field name binds to it.
 type ColumnResolver interface {
-	ResolveColumnSource(context.Context, []TableRef, string) (int, error)
 	AppendTableColumns(context.Context, []string, string) ([]string, error)
+	LookupColumn(ctx context.Context, table, column string) (ColumnDeclaration, error)
 }
+
+// ColumnDeclaration is the answer of [ColumnResolver.LookupColumn].
+type ColumnDeclaration uint8
+
+const (
+	// ColumnUnchecked: the relation is not bound by a declared column list.
+	ColumnUnchecked ColumnDeclaration = iota
+	// ColumnDeclared: the relation declares the column.
+	ColumnDeclared
+	// ColumnUndeclared: the relation has a declared column list without it.
+	ColumnUndeclared
+)
 
 type columnBinding struct {
 	ctx     context.Context
@@ -140,6 +158,9 @@ func (p *Parser) resolvePaths() error {
 			if source := p.rangeVarBefore(path.Segments[0].Key, limit); source >= 0 {
 				path.Source = source
 				path.Segments = path.Segments[1:]
+				if err := p.checkBoundPath(entry, &p.out.From[source]); err != nil {
+					return err
+				}
 				continue
 			}
 			if limit < len(p.out.From) &&
@@ -151,6 +172,9 @@ func (p *Parser) resolvePaths() error {
 			if source, depth, ok := p.outerRangeVar(path.Segments[0].Key); ok {
 				path.Source = source
 				path.Segments = path.Segments[1:]
+				if err := p.checkBoundPath(entry, p.outerFrom(depth, source)); err != nil {
+					return err
+				}
 				p.bindCorrelationPath(path, depth, source)
 				continue
 			}
@@ -179,12 +203,18 @@ func (p *Parser) resolvePaths() error {
 			// Fast path: no FROM item has a statically known column list.
 		} else if source, ok := p.uniqueColumnCandidate(path, p.out.From, limit); ok {
 			path.Source = source
+			if err := p.checkBoundPath(entry, &p.out.From[source]); err != nil {
+				return err
+			}
 			continue
 		} else if source < 0 {
 			// No local relation can own the name (every visible FROM item is a
 			// table function with other columns): it is an outer reference.
 			if source, depth, ok := p.outerColumnCandidate(path); ok {
 				path.Source = source
+				if err := p.checkBoundPath(entry, p.outerFrom(depth, source)); err != nil {
+					return err
+				}
 				p.bindCorrelationPath(path, depth, source)
 				continue
 			}
@@ -200,13 +230,12 @@ func (p *Parser) resolvePaths() error {
 				return p.errAt(path.Pos,
 					"'*' is ambiguous when the statement joins more than one table; write alias.* to name one")
 			}
-			if p.binding.catalog != nil && len(path.Segments) > 0 && !path.Segments[0].IsIndex {
-				source, err := p.binding.catalog.ResolveColumnSource(p.binding.ctx, p.out.From[:limit], path.Segments[0].Key)
+			if p.binding.catalog != nil && len(path.Segments) > 0 && !path.Segments[0].IsIndex && !entry.documentRoot {
+				bound, err := p.bindDeclaredColumn(entry, limit)
 				if err != nil {
 					return err
 				}
-				if source >= 0 && source < limit {
-					path.Source = source
+				if bound {
 					continue
 				}
 			}
@@ -215,8 +244,139 @@ func (p *Parser) resolvePaths() error {
 				path.Spec(), len(p.out.From), p.out.From[0].Alias, path.Spec())
 		}
 		path.Source = 0
+		if p.binding.catalog != nil && !entry.joinedSource && len(path.Segments) > 0 && !path.Segments[0].IsIndex && !entry.documentRoot {
+			if _, err := p.bindDeclaredColumn(entry, 1); err != nil {
+				return err
+			}
+		}
 	}
 	return p.resolveDeferredSelectSubqueries()
+}
+
+// lookupDeclared answers whether ref declares the top-level column name. Only
+// a physical table can bind strictly; the reserved document and key names
+// always bind.
+func (p *Parser) lookupDeclared(ref *TableRef, name string) (ColumnDeclaration, error) {
+	if p.binding.catalog == nil || ref == nil || ref.Kind != RelationTable ||
+		ref.UnresolvedCTE.Kind != CTEReferenceNone ||
+		name == DocumentColumn || name == "$key" {
+		return ColumnUnchecked, nil
+	}
+	return p.binding.catalog.LookupColumn(p.binding.ctx, ref.Name, name)
+}
+
+// checkBoundPath rejects a path that a range variable bound to a relation
+// that does not declare its first field.
+func (p *Parser) checkBoundPath(entry *pendingPath, ref *TableRef) error {
+	path := entry.path
+	if p.binding.catalog == nil || entry.documentRoot || len(path.Segments) == 0 || path.Segments[0].IsIndex {
+		return nil
+	}
+	declaration, err := p.lookupDeclared(ref, path.Segments[0].Key)
+	if err != nil || declaration != ColumnUndeclared {
+		return err
+	}
+	return newUndefinedColumnError(p.lx.src, path.Pos, entry.qualifier, path.Segments[0].Key)
+}
+
+// outerFrom returns the relation an outer reference at depth binds to.
+func (p *Parser) outerFrom(depth, source int) *TableRef {
+	if p.correlation == nil {
+		return nil
+	}
+	scope := p.correlation.outerRanges
+	for ; scope != nil && depth > 1; depth-- {
+		scope = scope.outer
+	}
+	if scope == nil || scope.parser == nil || source >= len(scope.parser.from) {
+		return nil
+	}
+	return &scope.parser.from[source]
+}
+
+// declaredOwner chooses the relation among from[:limit] that owns an
+// unqualified name from declarations alone. It reports the owner, or -1 with
+// the number of relations that declare the name and whether some relation
+// could own it without declaring it.
+func (p *Parser) declaredOwner(from []TableRef, limit int, name string) (owner, declared int, unchecked bool, err error) {
+	owner = -1
+	for i := 0; i < limit && i < len(from); i++ {
+		ref := &from[i]
+		if ref.Kind == RelationFunction {
+			if tableFunctionHasColumn(ref.Function, name) {
+				owner = i
+				declared++
+			}
+			continue
+		}
+		declaration, err := p.lookupDeclared(ref, name)
+		if err != nil {
+			return -1, 0, false, err
+		}
+		switch declaration {
+		case ColumnDeclared:
+			owner = i
+			declared++
+		case ColumnUnchecked:
+			unchecked = true
+		}
+	}
+	if declared != 1 || unchecked {
+		owner = -1
+	}
+	return owner, declared, unchecked, nil
+}
+
+// bindDeclaredColumn binds an unqualified path that syntax and aliases left
+// to the first limit local relations, by declared columns. It reports false
+// with no error when declarations cannot decide, so the caller keeps its own
+// rule. When every visible relation is declared and none local owns the name,
+// PostgreSQL looks in the enclosing query levels, nearest first, and reports
+// an undefined column when none has it.
+func (p *Parser) bindDeclaredColumn(entry *pendingPath, limit int) (bool, error) {
+	path := entry.path
+	name := path.Segments[0].Key
+	owner, declared, unchecked, err := p.declaredOwner(p.out.From, limit, name)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case owner >= 0:
+		path.Source = owner
+		return true, nil
+	case declared > 1:
+		return false, newAmbiguousColumnReferenceError(p.lx.src, path.Pos, name)
+	case unchecked || declared == 1:
+		return false, nil
+	}
+	if p.correlation != nil {
+		depth := 1
+		for scope := p.correlation.outerRanges; scope != nil; scope = scope.outer {
+			if scope.parser != nil {
+				outerLimit := min(scope.limit, len(scope.parser.from))
+				owner, declared, unchecked, err := p.declaredOwner(scope.parser.from, outerLimit, name)
+				if err != nil {
+					return false, err
+				}
+				switch {
+				case owner >= 0:
+					path.Source = owner
+					p.bindCorrelationPath(path, depth, owner)
+					return true, nil
+				case declared > 1:
+					return false, newAmbiguousColumnReferenceError(p.lx.src, path.Pos, name)
+				case unchecked || declared == 1:
+					// A document relation may own the name; keep the local rule.
+					return false, nil
+				}
+			}
+			depth++
+		}
+	}
+	if entry.eligible && len(path.Segments) > 1 {
+		return false, newMissingFromEntryError(p.lx.src, path.Pos, entry.qualifier)
+	}
+	return false, newUndefinedColumnError(p.lx.src, path.Pos, "", name)
 }
 
 // funcArgLimit answers how many FROM items pending path i may see: all of
@@ -1461,4 +1621,14 @@ func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
 		}
 	}
 	return false
+}
+
+// resolveDefinitionPaths binds the paths of a table or index definition. A
+// definition may name the columns it creates, so it does not bind against
+// the current declaration.
+func (p *Parser) resolveDefinitionPaths() error {
+	saved := p.binding
+	p.binding = columnBinding{}
+	defer func() { p.binding = saved }()
+	return p.resolvePaths()
 }

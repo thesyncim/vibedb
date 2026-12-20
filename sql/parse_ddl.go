@@ -269,7 +269,7 @@ func (p *Parser) parseAlterTableBody() error {
 		if err := p.expectEnd(); err != nil {
 			return err
 		}
-		return p.resolvePaths()
+		return p.resolveDefinitionPaths()
 	}
 
 	var actions []AlterTableOp
@@ -306,7 +306,7 @@ func (p *Parser) parseAlterTableBody() error {
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
-	return p.resolvePaths()
+	return p.resolveDefinitionPaths()
 }
 
 func (p *Parser) mirrorPrimaryAlterOp(op AlterTableOp) {
@@ -736,7 +736,7 @@ tableDone:
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
-	if err := p.resolvePaths(); err != nil {
+	if err := p.resolveDefinitionPaths(); err != nil {
 		return err
 	}
 	return p.validateTable()
@@ -1856,7 +1856,7 @@ indexDone:
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
-	if err := p.resolvePaths(); err != nil {
+	if err := p.resolveDefinitionPaths(); err != nil {
 		return err
 	}
 	for i, path := range p.idx.Paths {

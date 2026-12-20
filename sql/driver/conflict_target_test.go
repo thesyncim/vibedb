@@ -24,12 +24,16 @@ func TestConflictTargetValidatesPrimaryAndRemainsAtomic(t *testing.T) {
 		ON CONFLICT (id) DO UPDATE SET n = GREATEST(target_docs.n, EXCLUDED.n) RETURNING n`).Scan(&n); err != nil || n != 4 {
 		t.Fatalf("target upsert = %d: %v", n, err)
 	}
-	for _, target := range []string{"n", "missing"} {
-		_, err := db.Exec(`INSERT INTO target_docs (id, other, n) VALUES ('b', 'second', 2) ON CONFLICT (` + target + `) DO NOTHING`)
-		var unsupported *sqlast.FeatureNotSupportedError
-		if !errors.As(err, &unsupported) {
-			t.Fatalf("invalid target %s = %v", target, err)
-		}
+	_, err := db.Exec(`INSERT INTO target_docs (id, other, n) VALUES ('b', 'second', 2) ON CONFLICT (n) DO NOTHING`)
+	var unsupported *sqlast.FeatureNotSupportedError
+	if !errors.As(err, &unsupported) {
+		t.Fatalf("invalid target n = %v", err)
+	}
+	// PostgreSQL binds the inference column before it looks for an index.
+	_, err = db.Exec(`INSERT INTO target_docs (id, other, n) VALUES ('b', 'second', 2) ON CONFLICT (missing) DO NOTHING`)
+	var undefined *sqlast.UndefinedColumnError
+	if !errors.As(err, &undefined) || undefined.Msg != `column "missing" does not exist` {
+		t.Fatalf("undefined target missing = %v", err)
 	}
 	// Secondary UNIQUE index target is supported in autocommit mode and preserves the existing primary key.
 	if err := db.QueryRow(`INSERT INTO target_docs (id, other, n) VALUES ('z', 'first', 7)
