@@ -315,15 +315,7 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 	if inner.Cursor.Op == SQLCursorNext || inner.Cursor.Op == SQLCursorClose {
 		return server.stepSQLCursor(ctx, request, inner, wireState, semanticDirect, dst)
 	}
-	first := server.sqlHints.lookup(key)
-	if inner.Cursor.Op == SQLCursorOpen {
-		// A statement that may continue as a cursor runs once at the full
-		// tier. Budgets are charged as used, so the larger tier costs
-		// nothing for a small result, and a large one spills or pages
-		// instead of repeating on each smaller tier.
-		first = len(replicatedSQLTiers) - 1
-	}
-	for tier := first; tier < len(replicatedSQLTiers); tier++ {
+	for tier := server.sqlHints.lookup(key); tier < len(replicatedSQLTiers); tier++ {
 		budget := replicatedSQLTiers[tier]
 		budget.resultBytes = min(budget.resultBytes, int(request.MaxValueBytes))
 		response, grow := server.executeReplicatedQueryTierCallInto(ctx, request, state, inner, owner, budget, maximum, authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, dst)
@@ -392,16 +384,20 @@ func (hints *replicatedSQLBudgetHints) record(key uint64, tier int) {
 type replicatedSQLBudget struct {
 	resultBytes  int
 	workingBytes int64
+	// spillBytes is the run-file quota: zero selects the engine default.
+	// An attempt that may continue as a cursor allows no spill, so work
+	// beyond its tier moves to the cursor instead of spilling twice.
+	spillBytes int64
 }
 
 // Each failed read-only attempt releases its complete workspace and cut before
 // the next reservation. No provisional rows escape. The final tier preserves
 // the old maximum allowance; small queries no longer reserve that maximum.
 var replicatedSQLTiers = [...]replicatedSQLBudget{
-	{64 << 10, 256 << 10},
-	{256 << 10, 1 << 20},
-	{1 << 20, 4 << 20},
-	{MaxReplicatedSQLResultBytes, replicatedSQLWorkingBytes},
+	{resultBytes: 64 << 10, workingBytes: 256 << 10},
+	{resultBytes: 256 << 10, workingBytes: 1 << 20},
+	{resultBytes: 1 << 20, workingBytes: 4 << 20},
+	{resultBytes: MaxReplicatedSQLResultBytes, workingBytes: replicatedSQLWorkingBytes},
 }
 
 func (budget replicatedSQLBudget) reservationBytes() int64 {
@@ -721,7 +717,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 	var opening *sqlCursor
 	cutKept := false
 	if inner.Cursor.Op == SQLCursorOpen {
-		opening = new(sqlCursor)
+		opening = sqlCursorPool.Get().(*sqlCursor)
 		cut = &opening.cut
 	}
 	quorum := trace.StartRegion(ctx, "sql.read.quorum")
@@ -853,6 +849,11 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		defer func() {
 			if !cutKept {
 				_ = cut.Close()
+				if opening != nil {
+					// Most opens fit one reply: the cursor shell is reused.
+					*opening = sqlCursor{}
+					sqlCursorPool.Put(opening)
+				}
 			}
 		}()
 		if fusedPoint {
@@ -894,9 +895,10 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 	if opening != nil && followerCut == nil && asOfCut == nil && source != nil {
 		// A result within the reply tier is served whole by the ordinary
 		// executor with its indexes and reusable plans, and needs no
-		// cursor. Only a result or working state beyond that continues in
-		// pages over the same cut.
+		// cursor. A result or working state beyond the tier, including any
+		// spill, continues in pages over the same cut.
 		pageBudget := budget
+		pageBudget.spillBytes = 1
 		if whole := server.cursors.wholeReply.Load(); whole > 0 {
 			pageBudget.resultBytes = min(budget.resultBytes, int(whole))
 		}
@@ -1378,6 +1380,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
 		AggregateBytes:               budget.workingBytes,
+		SpillBytes:                   budget.spillBytes,
 		Extensions:                   extensions,
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
@@ -1523,6 +1526,7 @@ func executeFencedSQLPointBudget(
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
 		AggregateBytes:               budget.workingBytes,
+		SpillBytes:                   budget.spillBytes,
 		Extensions:                   extensions,
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)

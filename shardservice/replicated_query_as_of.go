@@ -63,6 +63,7 @@ func executeFencedSQLBudgetAsOf(
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
 		AggregateBytes:               budget.workingBytes,
+		SpillBytes:                   budget.spillBytes,
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()

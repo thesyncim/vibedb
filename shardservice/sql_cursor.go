@@ -210,6 +210,10 @@ func (r *sqlCursorRegistry) acquire(request *ReplicatedRequest, inner *ShardRequ
 // records the progress and moves to the head; a finished or failed cursor
 // is removed and released.
 func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
+	if keep {
+		// A parked cursor keeps its snapshot but not a read admission slot.
+		c.cut.Park()
+	}
 	r.mu.Lock()
 	if keep {
 		c.busy = false
@@ -538,11 +542,15 @@ func (r *ShardRequest) CursorEligible() bool {
 // SQLCursorPages reports the cursor pages served after first pages.
 func (server *ReplicatedServer) SQLCursorPages() uint64 { return server.cursors.pages.Load() }
 
+// sqlCursorPool recycles the shells of cursors whose statement fit one
+// reply, which is most opens.
+var sqlCursorPool = sync.Pool{New: func() any { return new(sqlCursor) }}
+
 // sqlCursorContinues reports a first-page failure that paging removes: the
 // result outgrew one page, or a sort, group or join outgrew the working
 // budget that paged operators spill past.
 func sqlCursorContinues(err error) bool {
 	return errors.Is(err, errSQLReadFrameBound) || errors.Is(err, query.ErrResultBudget) ||
 		errors.Is(err, query.ErrIntermediateBudget) || errors.Is(err, query.ErrWorkBudget) ||
-		errors.Is(err, query.ErrAggregateBudget)
+		errors.Is(err, query.ErrAggregateBudget) || errors.Is(err, query.ErrSpillBudget)
 }
