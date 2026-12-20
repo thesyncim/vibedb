@@ -194,6 +194,9 @@ runs ahead of the client.
   when it refuses the request under memory pressure. If a page is still
   running, the shard releases the cursor when that page finishes. Memory
   pressure returns `53200` and client cancellation returns `57014`.
+  Close and error replies carry the same replica state as the pinned
+  read. If the cursor is gone and the replica cannot confirm the
+  original serving fence, it reports the source as unavailable.
 
 ### Remaining gaps
 

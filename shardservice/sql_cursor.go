@@ -463,21 +463,43 @@ func (server *ReplicatedServer) stepSQLCursor(
 	ctx context.Context, request *ReplicatedRequest, inner *ShardRequest, state ReplicatedMemberState,
 	semanticDirect bool, dst *ReplicatedResponse,
 ) *ReplicatedResponse {
+	c, err := server.cursors.acquire(request, inner)
+	// Fused reads skip the preliminary owner probe. Both ordinary pages
+	// and terminal replies must use the witness from the same pinned cut.
+	// Only a missing or busy cursor needs a status lookup.
+	if c != nil {
+		state = c.state
+	} else if !validReplicatedMemberState(state) {
+		probed, probeErr := server.owner.Probe(ctx, request.Fence.Group)
+		if probeErr != nil || !replicatedSQLRequestMatchesState(request, inner, probed) {
+			return replicatedReadSourceGoneResponseInto(dst)
+		}
+		state = replicatedWireState(probed)
+	}
 	if inner.Cursor.Op == SQLCursorClose {
-		server.cursors.remove(request, inner)
+		if c != nil {
+			server.cursors.finish(c, false)
+		}
 		return sqlCursorTerminal(state, &ShardResponse{Kind: ResponseRows}, semanticDirect, dst)
 	}
-	c, err := server.cursors.acquire(request, inner)
-	if err != nil || c == nil {
+	if c == nil {
 		msg := "shardservice: SQL cursor is gone"
 		if err != nil {
 			msg = err.Error()
 		}
 		return sqlCursorTerminal(state, NewErrorResponse(ErrorCursorLost, msg), semanticDirect, dst)
 	}
-	c.cancel.BindDone(ctx.Done())
-	response, more, err := c.page(ctx, inner.Cursor.PageBytes, semanticDirect, dst)
-	c.cancel.BindDone(nil)
+	var response *ReplicatedResponse
+	var more bool
+	if c.memory.Shed() {
+		// A page buffered before the shed may have no further execution
+		// checkpoints. Release it without copying another page of rows.
+		err = nodemem.ErrQueryShed
+	} else {
+		c.cancel.BindDone(ctx.Done())
+		response, more, err = c.page(ctx, inner.Cursor.PageBytes, semanticDirect, dst)
+		c.cancel.BindDone(nil)
+	}
 	server.cursors.pages.Add(1)
 	if err != nil {
 		err = c.memoryError(err)
@@ -492,12 +514,11 @@ func (server *ReplicatedServer) stepSQLCursor(
 }
 
 func sqlCursorTerminal(state ReplicatedMemberState, result *ShardResponse, semanticDirect bool, dst *ReplicatedResponse) *ReplicatedResponse {
-	readApplied := state.Applied
-	if readApplied == 0 {
-		readApplied = 1
+	if state.Applied == 0 || !validReplicatedMemberState(state) {
+		return replicatedReadSourceGoneResponseInto(dst)
 	}
 	response := ensureReplicatedResponse(dst)
-	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: state, ReadApplied: readApplied}
+	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: state, ReadApplied: state.Applied}
 	if semanticDirect {
 		response.sqlResult, response.sqlOwned = result, true
 		return response

@@ -182,12 +182,23 @@ func TestReplicatedSQLCursorCarriesSessionSpillLimits(t *testing.T) {
 // gateway still knows the ID and pin, and must close the parked read.
 type refuseCursorFrame struct {
 	ReplicatedRoundTripper
-	steps atomic.Int32
+	steps    atomic.Int32
+	bothOpen chan struct{}
 }
 
 func (c *refuseCursorFrame) DoReplicatedCall(ctx context.Context, endpoint ReplicatedEndpoint, call *shardservice.ReplicatedCall) (*shardservice.ReplicatedReply, error) {
 	if call.SQL != nil && call.SQL.Cursor.Op == shardservice.SQLCursorNext {
-		c.steps.Add(1)
+		// Both Open replies must have reached the gateway before either
+		// refusal cancels the fanout. An Open lost in transit has no ID
+		// to close and is covered by the unattended-expiry test.
+		if c.steps.Add(1) == 2 {
+			close(c.bothOpen)
+		}
+		select {
+		case <-c.bothOpen:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		return &shardservice.ReplicatedReply{Response: shardservice.ReplicatedResponse{
 			Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalFrameBudget,
 		}}, nil
@@ -205,15 +216,15 @@ func TestReplicatedSQLCursorFrameRefusalClosesPin(t *testing.T) {
 	saved := shardPageBytes
 	shardPageBytes = 512
 	t.Cleanup(func() { shardPageBytes = saved })
-	client := &refuseCursorFrame{ReplicatedRoundTripper: h.replicated.client}
+	client := &refuseCursorFrame{ReplicatedRoundTripper: h.replicated.client, bothOpen: make(chan struct{})}
 	replicated, err := NewReplicatedExecutor(client, 3, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicated}, h.holder, Options{})
 	_, err = exec.Query(ctx, Query{SQL: "SELECT id, v FROM messages", Class: ClassBatch})
-	if !errors.Is(err, ErrReplicatedFrameBudget) || client.steps.Load() == 0 {
-		t.Fatalf("expected a frame refusal on Next, got %v", err)
+	if !errors.Is(err, ErrReplicatedFrameBudget) || client.steps.Load() != 2 {
+		t.Fatalf("Next calls=%d, want one per shard and a frame refusal, got %v", client.steps.Load(), err)
 	}
 	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
 		for _, server := range g.servers {

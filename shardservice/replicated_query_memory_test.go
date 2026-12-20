@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -241,5 +242,73 @@ func TestSQLCursorCloseDuringNextReleasesCharge(t *testing.T) {
 	r.finish(c, true)
 	if r.Len() != 0 || ledger.Query.Used() != 0 {
 		t.Fatal("cursor parked after its owner closed it")
+	}
+}
+
+// A fused Next has no probe state. Returning that empty state instead of the
+// pinned witness makes the transport reject a real SQL error as a bad frame.
+func TestFusedSQLCursorShedCarriesPinnedWitness(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		ledger := nodemem.NewLedger(nodemem.PlanFor(100 << 20))
+		owner := &fakeReplicatedOwner{state: testReplicatedServingState()}
+		server := testReplicatedServer(owner)
+		defer server.CloseSQLCursors()
+		state := replicatedWireState(owner.state)
+		c := &sqlCursor{sql: "SELECT 1", state: state, fence: state.Fence}
+		c.memory.Begin(ledger)
+		var mark int64
+		if err := c.memory.RaiseOwned(&mark, 30<<20); err != nil {
+			t.Fatal(err)
+		}
+		server.cursors.register(c)
+		server.cursors.finish(c, true)
+		if ledger.Observe(ledger.Plan().TripBytes()+1) != 1 {
+			t.Fatal("cursor was not shed")
+		}
+		request := &ReplicatedRequest{Operation: ReplicatedQueryLeader, Fence: state.Fence}
+		step := &ShardRequest{SQL: c.sql, Cursor: SQLCursorRequest{Op: SQLCursorNext, ID: c.id, PageBytes: 4096}}
+		response := server.stepSQLCursor(t.Context(), request, step, ReplicatedMemberState{}, direct, nil)
+		reply, err := semanticReplyFromExecutedResponse(response)
+		if err != nil || ValidateReplicatedReply(reply) != nil || reply.SQL == nil {
+			t.Fatalf("direct=%v invalid shed response: %v", direct, err)
+		}
+		diagnostic, ok := reply.SQL.SQLDiagnostic()
+		if !ok || diagnostic.Code != nodemem.SQLStateOutOfMemory || response.State != state ||
+			response.ReadApplied != state.Applied || owner.probeCalls.Load() != 0 {
+			t.Fatalf("direct=%v shed diagnostic=%+v applied=%d probes=%d", direct, diagnostic, response.ReadApplied, owner.probeCalls.Load())
+		}
+		if server.cursors.Len() != 0 || ledger.Query.Used() != 0 {
+			t.Fatal("shed cursor retained a memory charge")
+		}
+	}
+}
+
+func TestFusedSQLCursorCloseAndLostWitness(t *testing.T) {
+	owner := &fakeReplicatedOwner{state: testReplicatedServingState()}
+	server := testReplicatedServer(owner)
+	defer server.CloseSQLCursors()
+	state := replicatedWireState(owner.state)
+	c := &sqlCursor{sql: "SELECT 1", state: state, fence: state.Fence}
+	server.cursors.register(c)
+	server.cursors.finish(c, true)
+	request := &ReplicatedRequest{Operation: ReplicatedQueryLeader, Fence: state.Fence}
+	step := &ShardRequest{SQL: c.sql, Cursor: SQLCursorRequest{Op: SQLCursorClose, ID: c.id},
+		AllocationGeneration: distribution.ShardAllocationGeneration(state.Fence.AllocationGeneration),
+		RoutingVersion:       distribution.RoutingVersion(state.Fence.Command.RoutingVersion),
+		OwnershipEpoch:       distribution.OwnershipEpoch(state.Fence.Command.OwnershipEpoch)}
+	serve := func() *ReplicatedResponse {
+		return server.stepSQLCursor(t.Context(), request, step, ReplicatedMemberState{}, true, nil)
+	}
+	if response := serve(); !validReplicatedResponse(response) || response.State != state || owner.probeCalls.Load() != 0 {
+		t.Fatalf("close: %+v", response)
+	}
+	step.Cursor.Op, step.Cursor.PageBytes = SQLCursorNext, 4096
+	if response := serve(); !validReplicatedResponse(response) || response.sqlResult == nil ||
+		response.sqlResult.ErrorKind != ErrorCursorLost || owner.probeCalls.Load() != 1 {
+		t.Fatalf("missing: %+v", response)
+	}
+	owner.state.Status.Term++
+	if response := serve(); !validReplicatedResponse(response) || response.HasState || response.Refusal != ReplicatedRefusalUnavailable {
+		t.Fatalf("changed fence: %+v", response)
 	}
 }
