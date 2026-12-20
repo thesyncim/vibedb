@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 // Only the first pull asks for a bundle. Once staging has begun an
@@ -79,7 +79,7 @@ func serveBundle(ctx context.Context, w http.ResponseWriter, root string) error 
 	if _, e = w.Write(data); e != nil {
 		return e
 	}
-	buf := dbimage.BorrowBlock()
+	buf := imageblock.Borrow()
 	defer buf.Release()
 	for _, h := range bundleHashes(m) {
 		if e = ctx.Err(); e != nil {
@@ -126,7 +126,7 @@ func receiveBundle(ctx context.Context, src io.Reader, root, stage string, fence
 	if e = os.Mkdir(stage, 0700); e != nil {
 		return "", e
 	}
-	buf := dbimage.BorrowBlock()
+	buf := imageblock.Borrow()
 	defer buf.Release()
 	path := filepath.Join(stage, "data")
 	defer os.Remove(path)

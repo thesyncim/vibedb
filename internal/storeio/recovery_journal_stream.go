@@ -103,8 +103,7 @@ func (s *recoveryRecordStream) fillFrom(cursor uint64, needed int, base int64) e
 	s.buffer = s.buffer[:end]
 	off := base + int64(cursor) + int64(previous)
 	if s.scratch != nil {
-		_, err := s.scratch.ReadAt(s.buffer[previous:], off)
-		return err
+		return readImageSpill(s.scratch, s.buffer[previous:], off)
 	}
 	_, err := readFullAt(s.file, s.buffer[previous:], off)
 	return err

@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -177,7 +178,7 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 		return "", err
 	}
 	m := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
 	add := func(file string) error {

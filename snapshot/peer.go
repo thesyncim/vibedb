@@ -15,9 +15,10 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
-const snapshotBlock = dbimage.BlockSize
+const snapshotBlock = imageblock.Size
 
 // Handler serves only published repository metadata and immutable objects. It never exposes the
 // supervisor's state, private keys or temporary files via a file server.
@@ -99,9 +100,9 @@ func writeDeltaSpan(w io.Writer, frame *[12]byte, offset uint64, data []byte) er
 }
 
 func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) error {
-	buf := dbimage.BorrowBlock()
+	buf := imageblock.Borrow()
 	defer buf.Release()
-	prev := dbimage.BorrowBlock()
+	prev := imageblock.Borrow()
 	defer prev.Release()
 	frame := deltaHeaders.Get().(*[12]byte)
 	defer deltaHeaders.Put(frame)
@@ -328,7 +329,7 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 	} else if err != nil {
 		return "", err
 	}
-	buf := dbimage.BorrowBlock()
+	buf := imageblock.Borrow()
 	defer buf.Release()
 	for name, hash := range m.Files {
 		if err = ctx.Err(); err != nil {

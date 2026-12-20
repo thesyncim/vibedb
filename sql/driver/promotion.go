@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -123,7 +124,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	if err = errors.Join(err, d.closeTerminal()); err != nil {
 		return err
 	}
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
 	for name, t := range tables {
@@ -213,7 +214,7 @@ func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.
 		MaxBatchDocuments:          replicatedMaxDistinctMutations,
 		MaxBatchBytes:              replicatedMaxBatchBytes,
 	}
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	if err := durable.InstallImage(dst, image, block[:], opts); err != nil {
 		return nil, nil, zero, err
@@ -250,7 +251,7 @@ func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage
 	if err != nil || vector.Cut.Applied != 1 {
 		return image, store, apply, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	scratch := block[:]
 	check := func(name, storage string) error {

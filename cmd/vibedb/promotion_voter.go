@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/snapshot"
 )
 
@@ -326,7 +327,7 @@ func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, off
 		wire = t.retry
 	}
 	t.Writer = tar.NewWriter(io.MultiWriter(wire, digest))
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
 	write := func(path string) error {
@@ -410,7 +411,7 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 	digest := sha256.New()
 	tr := tar.NewReader(io.TeeReader(r, digest))
 	retry, _ := r.(*voterPrefix)
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
 	stage = filepath.Clean(stage)

@@ -60,11 +60,12 @@ reconnect. By default all three voters run on the candidate host. You can
   private file in the process temporary directory. Linux uses an unnamed
   file when the filesystem supports it. Otherwise the source creates
   the file exclusively and unlinks it before writing data.
-  When an acknowledgement leaves at most 64 KiB
-  pending, the source moves those bytes back to its existing copy buffer
-  and closes the file. Repeated spills reuse that 64 KiB buffer if it
-  has not grown between spills. This also works when a new split captured the same
-  data during sync. Closing the cursor releases any remaining spill.
+  The file wraps into space freed by acknowledged records. Each copy
+  borrows a 64 KiB block from the same pool as snapshot and WAL transfers.
+  An idle spill keeps no transfer block. When at most 64 KiB remains,
+  the source moves the suffix back to memory and closes the file.
+  This also works when a new split captured the same data during sync.
+  Closing the cursor releases any remaining spill.
   Allow up to 45,043 sectors of
   512 bytes (about 22 MiB) of temporary disk per spilling table. Frame
   buffers and the SQL writer use additional memory.

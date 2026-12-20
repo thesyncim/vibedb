@@ -6,12 +6,13 @@ import (
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 // Only physical journal appends can be packed. The high offset bit
 // makes older readers reject this entry instead of installing block data.
 const packedImageOffset uint64 = 1 << 63
-const imageBlock = 64 << 10
+const imageBlock = imageblock.Size
 
 type imagePacker struct {
 	compressor lz4.Compressor

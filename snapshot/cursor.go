@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -474,7 +475,7 @@ func writeWALRange(w io.Writer, f io.ReaderAt, start, end int64) error {
 	if start == end {
 		return nil
 	}
-	buf := dbimage.BorrowBlock()
+	buf := imageblock.Borrow()
 	defer buf.Release()
 	for start < end {
 		part := buf[:min(int64(len(buf)), end-start)]

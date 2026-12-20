@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -68,7 +69,7 @@ func captureSnapshot(src, root string) (string, error) {
 	}
 	var id string
 	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable, procedures sqldriver.ImageProcedures, triggers map[string]string) error {
-		block := dbimage.BorrowBlock()
+		block := imageblock.Borrow()
 		defer block.Release()
 		buf := block[:]
 		m := snapshotManifest{Version: 1, Files: make(map[string][32]byte)}
@@ -217,7 +218,7 @@ func restore(root, id, dst string, private bool) error {
 	if err = os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	block := dbimage.BorrowBlock()
+	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
 	for name, hash := range m.Files {

@@ -9,7 +9,7 @@ import (
 	"os"
 	"slices"
 
-	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -157,7 +157,7 @@ func (l *walLog) restoreGroup(f *os.File, size int, inflater *storeio.ImageInfla
 	b.offset, b.limit = walHeader, size-sha256.Size
 	b.digest.Reset()
 	b.digest.Write(l.buf)
-	scratch := dbimage.BorrowBlock()
+	scratch := imageblock.Borrow()
 	defer scratch.Release()
 	b.entry = scratch[:]
 	defer func() { b.entry = nil }()

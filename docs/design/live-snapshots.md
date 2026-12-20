@@ -279,6 +279,14 @@ Both passes must produce the same decision digest. This costs a second
 translation under the writer locks but avoids a temporary copy of the
 whole cut. Retained split history can still spill to disk.
 
+A spill uses an unlinked file as a circular buffer. Once the WAL syncs
+a prefix, the next capture can reuse those bytes without moving the
+remaining records. The publisher borrows a 64 KiB transfer block only
+during the copy. Once at most 64 KiB of history remains, acknowledgement
+can copy that suffix into memory and close the file. The spill and the
+destination journal each have a separate 45,043-sector limit. Reclaiming
+spill space does not extend the destination journal.
+
 Restore hashes the frame while patching a private copy. Raw appends use
 64 KiB chunks. A packed entry can require space for one encoded journal.
 If the trailer fails verification, restore discards the private copy

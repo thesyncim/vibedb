@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"testing"
 )
@@ -42,9 +43,12 @@ func splitPackFixture(t testing.TB, spill bool) (*ImageSplit, *RecoveryJournal, 
 }
 
 func TestPackedSplitReplay(t *testing.T) {
-	for _, mode := range []string{"memory", "spill"} {
+	for _, mode := range []string{"memory", "spill", "wrapped"} {
 		t.Run(mode, func(t *testing.T) {
-			s, r, p := splitPackFixture(t, mode == "spill")
+			s, r, p := splitPackFixture(t, mode != "memory")
+			if mode == "wrapped" {
+				wrapImageSpill(t, s)
+			}
 			marker := TxnMarkerHeader{MarkerID: [16]byte{9}, Epoch: 1}
 			gen := r.LiveEndGeneration() + 1
 			if _, err := r.AppendConditionalBatch(gen, marker.MarkerID, 1, 1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("last"), Value: []byte("value")}}); err != nil {
@@ -113,7 +117,7 @@ func TestPackedSplitReplay(t *testing.T) {
 				t.Fatal("trailing data")
 			}
 			if s.file != nil {
-				if err := s.file.Truncate(int64(s.tail - 1)); err != nil {
+				if err := s.file.Truncate(int64((s.tail - 1) % MaxImageDelta)); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -313,5 +317,67 @@ func TestImageRowCheckpointKeyedRecords(t *testing.T) {
 	d = d[:0]
 	if _, err := s.Append(&d, r, "items", p, stale, TxnMarkerHeader{}); err != ErrJournalGap {
 		t.Fatal("translated a keyed record across generation mismatch", err)
+	}
+}
+
+// Place the first retained record across the file boundary, as if earlier
+// acknowledgements had released all but the last sector of a window.
+func wrapImageSpill(t *testing.T, s *ImageSplit) {
+	t.Helper()
+	n := s.tail - s.head
+	raw := make([]byte, n)
+	if _, err := s.file.ReadAt(raw, int64(s.head)); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.CreateTemp(t.TempDir(), "journal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err = src.WriteAt(raw, recoveryJournalRegionStart); err != nil {
+		t.Fatal(err)
+	}
+	s.head = MaxImageDelta - 512
+	s.tail = s.head + 512
+	if _, err = s.file.WriteAt(raw[:512], int64(s.head)); err != nil {
+		t.Fatal(err)
+	}
+	if !s.retain(src, 512, uint64(n), splitRetentionBytes) {
+		t.Fatal("failed to reuse acknowledged prefix")
+	}
+	if s.tail-s.head != n || s.tail <= MaxImageDelta {
+		t.Fatal(s.head, s.tail)
+	}
+	if s.retain(src, 0, uint64(MaxImageDelta-n+1), splitRetentionBytes) {
+		t.Fatal("overwrote live suffix")
+	}
+}
+
+func TestWrappedSpillAcknowledgement(t *testing.T) {
+	s, _, _ := splitPackFixture(t, true)
+	wrapImageSpill(t, s)
+	if cap(s.raw) != 0 {
+		t.Fatal("idle spill retained a transfer block")
+	}
+	// The first window crosses the end of the file. Acknowledge it and
+	// compare the remaining bytes before and after head normalization.
+	w := s.windows[1]
+	n := s.tail - s.head - int(s.windows[0].end-s.windows[0].start)
+	before := make([]byte, n)
+	if err := readImageSpill(s.file, before, int64(s.tail-n)); err != nil {
+		t.Fatal(err)
+	}
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: w.base}, Offset: w.start})
+	if s.file == nil || s.head >= MaxImageDelta || s.tail-s.head != n {
+		t.Fatal(s.head, s.tail, n)
+	}
+	after := make([]byte, n)
+	if err := readImageSpill(s.file, after, int64(s.head)); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("suffix changed", err)
+	}
+	last := s.windows[len(s.windows)-1]
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: last.base}, Offset: last.end - 512})
+	if s.file != nil || !bytes.Equal(s.raw, before[n-512:]) {
+		t.Fatal("lost final sector")
 	}
 }

@@ -3,9 +3,11 @@ package storeio
 import (
 	"encoding/binary"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/spill"
 )
 
@@ -23,11 +25,13 @@ type ImageSplit struct {
 
 	// Close and acknowledgement can race a structural writer. Only
 	// acknowledgements that may release disk need to join that writer.
-	mu         sync.Mutex
-	closed     bool
-	spilled    atomic.Bool
-	scratch    spill.Scratch
-	file       *spill.Scratch
+	mu      sync.Mutex
+	closed  bool
+	spilled atomic.Bool
+	scratch spill.Scratch
+	file    *spill.Scratch
+	// Logical interval [head,tail). Only head is normalized after trim.
+	// A wrapped tail keeps the length unambiguous even for a full file.
 	head, tail int
 	through    uint64
 }
@@ -59,7 +63,7 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 
 // reclaim runs under mu. A frame can finish syncing just after Capture
 // copied its last record. Keep the split boundary for replay, but close
-// the file if the remaining suffix fits in the existing transfer buffer.
+// the file if the remaining suffix fits in one transfer block.
 func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
 	if s.file == nil {
 		return spill.Scratch{}
@@ -71,11 +75,12 @@ func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
 	}
 	s.trim(base, (ack&0xffff)*RecoveryJournalMinSectorSize)
 	n := s.tail - s.head
-	if n > len(s.raw) {
+	if n > imageblock.Size {
 		return spill.Scratch{}
 	}
 	if n > 0 {
-		if _, err := s.file.ReadAt(s.raw[:n], int64(s.head)); err != nil {
+		s.raw = slices.Grow(s.raw[:0], n)[:n]
+		if err := readImageSpill(s.file, s.raw[:n], int64(s.head)); err != nil {
 			return spill.Scratch{} // Append will detect missing scratch and request a new seed.
 		}
 	}
@@ -131,7 +136,7 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	}
 	const windowBytes = 6 * 8
 	if len(s.windows) == cap(s.windows) {
-		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-(64<<10))/windowBytes)
+		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-imageblock.Size)/windowBytes)
 		if n <= len(s.windows) {
 			s.release()
 			return
@@ -221,24 +226,25 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 			return false
 		}
 		s.tail = old
-		// The prefix is on disk now. Reuse its storage for transfers
-		// without pinning larger arrays as the boundary list grows.
-		const transfer = 64 << 10
-		if cap(s.raw) == transfer {
-			s.raw = s.raw[:transfer]
-		} else {
-			s.raw = make([]byte, transfer)
-		}
+		// The prefix now lives on disk. Keep no per-table transfer buffer.
+		s.raw = nil
 	}
-	if s.tail+n > MaxImageDelta {
+	if n == 0 {
+		return true
+	}
+	if s.tail-s.head+n > MaxImageDelta {
 		return false
 	}
+	block := imageblock.Borrow()
+	defer block.Release()
 	for n > 0 {
-		buf := s.raw[:min(n, len(s.raw))]
+		// Wrap into acknowledged space without copying the live suffix.
+		at := s.tail % MaxImageDelta
+		buf := block[:min(n, len(block), MaxImageDelta-at)]
 		if _, err := src.ReadAt(buf, int64(recoveryJournalRegionStart+start)); err != nil {
 			return false
 		}
-		if _, err := s.file.WriteAt(buf, int64(s.tail)); err != nil {
+		if _, err := s.file.WriteAt(buf, int64(at)); err != nil {
 			return false
 		}
 		s.tail += len(buf)
@@ -246,6 +252,22 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 		n -= len(buf)
 	}
 	return true
+}
+
+// readImageSpill serves both direct copies and packed record read-ahead.
+// A record may span the end of the file. The caller bounds the request
+// by the live interval, which is at most one revolution.
+func readImageSpill(f *spill.Scratch, dst []byte, off int64) error {
+	at := int(off % int64(MaxImageDelta))
+	if first := MaxImageDelta - at; len(dst) > first {
+		if _, err := f.ReadAt(dst[:first], int64(at)); err != nil {
+			return err
+		}
+		dst = dst[first:]
+		at = 0
+	}
+	_, err := f.ReadAt(dst, int64(at))
+	return err
 }
 
 // trim drops only prefixes that the external WAL has already synced.
@@ -263,6 +285,10 @@ func (s *ImageSplit) trim(base, offset uint64) {
 			s.windows[0].start = offset
 			if s.file != nil {
 				s.head += skip
+				if s.head >= MaxImageDelta {
+					s.head -= MaxImageDelta
+					s.tail -= MaxImageDelta
+				}
 			} else if skip != 0 {
 				s.raw = s.raw[:copy(s.raw, s.raw[skip:])]
 			}
@@ -371,7 +397,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	} else {
 		if retained != 0 {
 			if s.file != nil {
-				if _, err := s.file.ReadAt(data[:retained], int64(s.head)); err != nil {
+				if err := readImageSpill(s.file, data[:retained], int64(s.head)); err != nil {
 					return dst, ErrJournalGap
 				}
 			} else {

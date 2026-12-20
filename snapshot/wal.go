@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -368,7 +369,7 @@ func (l *walLog) openAfter(root, id string, applied Position) error {
 		l.pos = applied
 		// Verification never needs to retain payload bytes. Avoid growing
 		// an independent receive buffer for an already mirrored suffix.
-		scratch := dbimage.BorrowBlock()
+		scratch := imageblock.Borrow()
 		l.buf = scratch[:0]
 		defer func() {
 			l.buf = nil

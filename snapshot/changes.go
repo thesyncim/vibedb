@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -311,7 +312,7 @@ var historyReaders = sync.Pool{New: func() any { return &walBlocks{digest: sha25
 func (c *JournalChanges) resume(from Position) error {
 	b := historyReaders.Get().(*walBlocks)
 	defer historyReaders.Put(b)
-	scratch := dbimage.BorrowBlock()
+	scratch := imageblock.Borrow()
 	defer scratch.Release()
 	l := walLog{f: c.log.f, pos: c.log.pos, buf: scratch[:0]}
 	pending := c.marker
@@ -357,7 +358,7 @@ func (c *JournalChanges) resume(from Position) error {
 // readHistory hashes a previously applied frame once. Entry boundaries and
 // marker creation headers are the only data needed to resume decoding.
 // Keep the marker private until the trailer verifies.
-func (l *walLog) readHistory(b *walBlocks, size int, scratch *dbimage.Block, pending *storeio.TxnMarkerHeader) error {
+func (l *walLog) readHistory(b *walBlocks, size int, scratch *imageblock.Block, pending *storeio.TxnMarkerHeader) error {
 	f := l.f
 	b.offset, b.limit = 8, size-sha256.Size
 	b.digest.Reset()
