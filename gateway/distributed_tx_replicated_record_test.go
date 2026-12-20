@@ -202,7 +202,7 @@ func newLiveRF3RecordGateway(t *testing.T, h *liveRF3MultiShardHarness, lease ti
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = decisions.Close(); _ = coord.Close() })
+	t.Cleanup(func() { _ = decisions.Close() })
 	return &liveRF3RecordGateway{store: store, decisions: decisions, coord: coord}
 }
 

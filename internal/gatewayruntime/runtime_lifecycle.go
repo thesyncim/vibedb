@@ -279,7 +279,6 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 		Participants: participantStore,
 		Isolation:    distributedtxn.IsolationSerializable,
 		IdleTimeout:  idleTimeout,
-		ReapInterval: runtime.config.DistributedTxnReapInterval,
 		ScratchDir:   scratchDir,
 		// Liveness is the replicated lease and its push, not a local TTL.
 		PendingTxnTTL: -1,
@@ -291,7 +290,6 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 	runtime.distParticipants = participantStore
 	runtime.distDecisions = decisions
 	runtime.distCoord = distCoord
-	distCoord.StartReaper(runtime.ctx)
 	// One paged pass settles the records lost gateways left decided, and
 	// pushes those whose leases expired. A group it cannot reach now is
 	// settled later inline, by the first read or write its intents block.
@@ -384,9 +382,6 @@ func (runtime *Runtime) waitOptionalServices() {
 	if bus := runtime.notifyBus.Swap(nil); bus != nil {
 		runtime.setDrainError(bus.Close())
 	}
-	if runtime.distCoord != nil {
-		runtime.setDrainError(runtime.distCoord.Close())
-	}
 	if runtime.distMVCCGCDone != nil {
 		<-runtime.distMVCCGCDone
 	}
@@ -478,9 +473,6 @@ func (runtime *Runtime) closeResources() error {
 	}
 	if runtime.ddlForwardTLS != nil {
 		err = errors.Join(err, runtime.ddlForwardTLS.Close())
-	}
-	if runtime.distCoord != nil {
-		err = errors.Join(err, runtime.distCoord.Close())
 	}
 	if runtime.distDecisions != nil {
 		err = errors.Join(err, runtime.distDecisions.Close())

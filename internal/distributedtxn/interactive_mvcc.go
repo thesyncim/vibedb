@@ -676,8 +676,8 @@ func (s *MemoryDecisionStore) GetDecision(ctx context.Context, txnID uint64) (De
 	return rec, true, nil
 }
 
-// MarkDecisionResolved marks a terminal decision as resolved so recovery and
-// reaper scans skip it and bounded retention may eventually reclaim it.
+// MarkDecisionResolved marks a terminal decision as resolved so recovery
+// passes skip it and bounded retention may eventually reclaim it.
 func (s *MemoryDecisionStore) MarkDecisionResolved(ctx context.Context, txnID uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err

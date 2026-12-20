@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"testing"
 	"time"
 
@@ -37,7 +36,7 @@ func liveRF3GroupActiveTxnCount(t *testing.T, g *liveRF3ShardGroup) uint64 {
 	return 0
 }
 
-func TestLiveRF3IdleReaperClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *testing.T) {
+func TestLiveRF3IdleExpiryClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
 
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
@@ -55,16 +54,10 @@ func TestLiveRF3IdleReaperClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *tes
 		Participants: store,
 		Isolation:    distributedtxn.IsolationSerializable,
 		IdleTimeout:  150 * time.Millisecond,
-		ReapInterval: 15 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	reaperCtx, reaperCancel := context.WithCancel(context.Background())
-	defer func() {
-		reaperCancel()
-		_ = coord.Close()
-	}()
 
 	srv, err := pgwire.NewServerWithBackend(
 		&PostgreSQLBackend{
@@ -124,27 +117,27 @@ func TestLiveRF3IdleReaperClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *tes
 		t.Fatalf("right RF3 ActiveTransactionCount before reap = %d, want 1", got)
 	}
 
-	// Start the background reaper only after pre-reap staged intents are verified
-	// on both live RF3 shards so slow -race Raft commits never trigger reaping
-	// before the pre-reap assertions run.
-	coord.StartReaper(reaperCtx)
-
-	// Wait for the background reaper to abort the idle transaction and release
-	// both RF3 shard intents, unblocking BarrierSourceTransactionsActive.
-	waitForCondition(t, 5*time.Second, "RF3 idle reaper to clear staged intents and unblock split barrier", func() bool {
-		return coord.ReapedCount() == 1 &&
-			coord.ActiveTxnCount() == 0 &&
-			store.PendingIntentCount(h.leftGroup) == 0 &&
-			store.PendingIntentCount(h.rightGroup) == 0 &&
-			liveRF3GroupActiveTxnCount(t, h.left) == 0 &&
-			liveRF3GroupActiveTxnCount(t, h.right) == 0
-	})
-
-	// SafeGCTimestamp must advance past the reaped transaction's readTS.
+	// Nothing runs in the background. Past the idle timeout, the GC horizon
+	// computation (the touch the gateway runtime's MVCC GC makes) settles the
+	// abandoned transaction inline: both RF3 shard intents are released,
+	// unblocking BarrierSourceTransactionsActive, and the horizon moves past
+	// its read timestamp in the same call.
+	time.Sleep(200 * time.Millisecond)
+	if coord.ReapedCount() != 0 {
+		t.Fatalf("idle transaction settled without a touch: ReapedCount = %d", coord.ReapedCount())
+	}
 	time.Sleep(30 * time.Millisecond)
 	if safe := coord.SafeGCTimestamp(0); safe.IsEmpty() || safe.Less(readTS) {
-		t.Fatalf("SafeGCTimestamp after RF3 reap = %v, want >= %v", safe, readTS)
+		t.Fatalf("SafeGCTimestamp after RF3 idle expiry = %v, want >= %v", safe, readTS)
 	}
+	if coord.ReapedCount() != 1 || coord.ActiveTxnCount() != 0 ||
+		store.PendingIntentCount(h.leftGroup) != 0 || store.PendingIntentCount(h.rightGroup) != 0 {
+		t.Fatalf("after GC touch: reaped=%d active=%d intents=%d/%d, want 1/0/0/0", coord.ReapedCount(), coord.ActiveTxnCount(),
+			store.PendingIntentCount(h.leftGroup), store.PendingIntentCount(h.rightGroup))
+	}
+	waitForCondition(t, 5*time.Second, "RF3 shards to report no active transaction", func() bool {
+		return liveRF3GroupActiveTxnCount(t, h.left) == 0 && liveRF3GroupActiveTxnCount(t, h.right) == 0
+	})
 
 	// Concurrent RF3 writer immediately commits across both shards on the same keys.
 	wireRequireOK(t, sessB.query(t, `BEGIN`), 'T')
@@ -159,11 +152,4 @@ func TestLiveRF3IdleReaperClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *tes
 		t.Fatalf("expired RF3 session SQLSTATE = %q (msg=%q), want 25P03", fields['C'], fields['M'])
 	}
 	wireRequireOK(t, sessA.query(t, `ROLLBACK`), 'I')
-
-	// Close stops the reaper goroutine cleanly.
-	reaperCancel()
-	if err := coord.Close(); err != nil {
-		t.Fatalf("coord.Close: %v", err)
-	}
-	runtime.GC()
 }

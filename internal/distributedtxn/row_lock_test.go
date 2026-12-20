@@ -114,9 +114,10 @@ func TestInteractiveTxnRowLocksSavepointCommitRollbackReap(t *testing.T) {
 		t.Fatalf("k3 should be unlocked after tx1 commit: %v", err)
 	}
 
-	// 5. ReapExpiredContext releases locks of expired transactions!
+	// 5. Settling an idle-expired transaction on touch releases its locks.
 	*now = now.Add(10 * time.Second)
-	if reaped := coord.ReapExpiredContext(ctx, *now); reaped != 1 {
+	coord.SafeGCTimestamp(0)
+	if reaped := coord.ReapedCount(); reaped != 1 {
 		t.Fatalf("reaped = %d, want 1", reaped)
 	}
 	tx4, err := coord.Begin(ctx)

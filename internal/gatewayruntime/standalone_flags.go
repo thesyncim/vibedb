@@ -71,7 +71,7 @@ func runServe(args []string) (exitCode int) {
 	controllerLeaseDir := fs.String("controller-lease-dir", "", "optional shared directory for durable CAS-fenced controller lease failover across frontends")
 	controllerLeaseKey := fs.String("controller-lease-key", "vibedb/controller/primary", "lease key name inside -controller-lease-dir")
 	controllerLeaseTTL := fs.Duration("controller-lease-ttl", 10*time.Second, "controller lease TTL when -controller-lease-dir is set")
-	distTxnIdleTimeout := fs.Duration("distributed-txn-idle-timeout", DefaultDistributedTxnIdleTimeout, "interactive distributed transaction inactivity timeout before the coordinator reaper aborts it (0 disables)")
+	distTxnIdleTimeout := fs.Duration("distributed-txn-idle-timeout", DefaultDistributedTxnIdleTimeout, "interactive distributed transaction inactivity timeout after which the transaction is aborted by its next touch (0 disables)")
 	pgIdleInTxTimeout := fs.Duration("pg-idle-in-transaction-timeout", 0, "default PostgreSQL idle_in_transaction_session_timeout for new sessions (0 disables)")
 	pgStatementTimeout := fs.Duration("pg-statement-timeout", 0, "default PostgreSQL statement_timeout for new sessions (0 disables)")
 	obsFlags := RegisterObservabilityFlags(fs, defaultGatewayOTLPServiceName)

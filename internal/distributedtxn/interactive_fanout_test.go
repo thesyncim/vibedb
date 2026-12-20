@@ -60,7 +60,6 @@ func TestInteractiveBoundedParticipants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	tx, err := c.Begin(ctx)
@@ -159,7 +158,6 @@ func TestInteractivePrepareCancellationJoinsAndReturnsWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	tx, err := c.Begin(ctx)

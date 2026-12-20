@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -431,8 +430,8 @@ func TestCoordinatorCrashPendingExpiryPushTxnAndBackgroundReaperRace(t *testing.
 		}
 	})
 
-	// Part 2: Background StartReaper with durable Journal + zero goroutine leak verification.
-	t.Run("BackgroundReaperDurableJournalAndZeroGoroutineLeak", func(t *testing.T) {
+	// Part 2: one synchronous decision reap pass over a durable Journal.
+	t.Run("DecisionReapPassDurableJournal", func(t *testing.T) {
 		var nowNS atomic.Int64
 		nowNS.Store(int64(200 * time.Second))
 		clock := hlc.NewClock(nowNS.Load, 0)
@@ -474,21 +473,9 @@ func TestCoordinatorCrashPendingExpiryPushTxnAndBackgroundReaperRace(t *testing.
 		_ = journal.PutDecision(ctx, DecisionRecord{TxnID: 3, Status: TxnDecisionPending, CommitTS: freshTS, Participants: []uint64{3}})
 		_ = participants.StageIntents(ctx, 3, 3, freshTS.Prev(), freshTS, []WriteIntent{{Op: WriteOpPut, Key: []byte("k3"), Value: []byte("v3")}})
 
-		goroutinesBefore := runtime.NumGoroutine()
-		stopReaper := coord.StartDecisionReaper(ctx, 5*time.Millisecond)
-
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			unresolved, err := journal.ListUnresolvedDecisions(ctx)
-			if err == nil && len(unresolved) == 1 && unresolved[0].TxnID == 3 {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		if _, err := coord.ReapExpiredDecisions(ctx); err != nil {
+			t.Fatalf("ReapExpiredDecisions: %v", err)
 		}
-
-		// Stop reaper (twice to confirm idempotency) and check zero goroutine leaks.
-		stopReaper()
-		stopReaper()
 
 		unresolved, err := journal.ListUnresolvedDecisions(ctx)
 		if err != nil || len(unresolved) != 1 || unresolved[0].TxnID != 3 {
@@ -510,12 +497,6 @@ func TestCoordinatorCrashPendingExpiryPushTxnAndBackgroundReaperRace(t *testing.
 			t.Fatalf("k2 after reaper roll-forward = (%q, %v, %v), want v2", v, found, err)
 		}
 		_ = checkTx.Rollback(ctx)
-
-		// Give runtime scheduler a brief settle and verify no goroutines leaked.
-		runtime.Gosched()
-		if after := runtime.NumGoroutine(); after > goroutinesBefore+2 {
-			t.Fatalf("possible goroutine leak after stopReaper: before=%d after=%d", goroutinesBefore, after)
-		}
 	})
 
 	// Part 3: Memory bounds for MemoryDecisionStore and MemoryParticipantStore.GC.

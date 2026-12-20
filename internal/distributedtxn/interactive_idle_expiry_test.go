@@ -86,7 +86,7 @@ func (s *trackingParticipantStore) abortResolvedGroups(txnID uint64) []uint64 {
 	return out
 }
 
-func TestInteractiveReaperConfigValidationAndDisabledDefault(t *testing.T) {
+func TestInteractiveIdleExpiryConfigValidationAndDisabledDefault(t *testing.T) {
 	ctx := context.Background()
 	clock := hlc.NewClock(nil, 10*time.Millisecond)
 	dec := NewMemoryDecisionStore()
@@ -97,28 +97,19 @@ func TestInteractiveReaperConfigValidationAndDisabledDefault(t *testing.T) {
 	}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("negative IdleTimeout err = %v, want ErrInvalidConfig", err)
 	}
-	if _, err := NewInteractiveCoordinator(InteractiveConfig{
-		Clock: clock, Decisions: dec, Participants: part, ReapInterval: -time.Second,
-	}); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("negative ReapInterval err = %v, want ErrInvalidConfig", err)
-	}
-
-	// Zero timeouts keep full backward compatibility: ReapExpired is a no-op.
+	// A zero timeout disables idle expiry: no touch settles anything.
 	coord, err := NewInteractiveCoordinator(InteractiveConfig{
 		Clock: clock, Decisions: dec, Participants: part,
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
-	coord.StartReaper(ctx)
-
 	tx, err := coord.Begin(ctx)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if n := coord.ReapExpired(time.Now().Add(24 * time.Hour)); n != 0 {
-		t.Fatalf("ReapExpired with disabled timeouts = %d, want 0", n)
+	if n := settleByTouch(coord); n != 0 {
+		t.Fatalf("touch with disabled timeouts settled %d, want 0", n)
 	}
 	if coord.ActiveTxnCount() != 1 || coord.ReapedCount() != 0 {
 		t.Fatalf("active=%d reaped=%d, want 1/0", coord.ActiveTxnCount(), coord.ReapedCount())
@@ -128,7 +119,7 @@ func TestInteractiveReaperConfigValidationAndDisabledDefault(t *testing.T) {
 	}
 }
 
-func TestInteractiveReaperIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
+func TestInteractiveIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 	ctx := context.Background()
 	hlcWall := atomic.Int64{}
 	hlcWall.Store(int64(10 * time.Second))
@@ -148,7 +139,6 @@ func TestInteractiveReaperIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
 
 	// tx1 starts at T0 and becomes abandoned.
 	tx1, err := coord.Begin(ctx)
@@ -169,22 +159,14 @@ func TestInteractiveReaperIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 
 	// Advance by another 3s (T0+6s): tx1 has been idle 6s (>= 5s), tx2 has been idle 3s (< 5s).
 	hlcWall.Add(int64(3 * time.Second))
-	now := wall.Advance(3 * time.Second)
+	wall.Advance(3 * time.Second)
 
-	// Before reap, SafeGCTimestamp is pinned to tx1.ReadTS.
-	safePinned := coord.SafeGCTimestamp(0)
-	if tx1.ReadCut().ReadTS.Less(safePinned) {
-		t.Fatalf("before reap: SafeGCTimestamp %v exceeded tx1 ReadTS %v", safePinned, tx1.ReadCut().ReadTS)
-	}
-
-	// ReapExpired should reap tx1 only, advancing SafeGCTimestamp to tx2.ReadTS.
-	if n := coord.ReapExpired(now); n != 1 {
-		t.Fatalf("ReapExpired at T+6s = %d, want 1", n)
-	}
-	if coord.ActiveTxnCount() != 1 || coord.ReapedCount() != 1 {
-		t.Fatalf("active=%d reaped=%d, want 1/1", coord.ActiveTxnCount(), coord.ReapedCount())
-	}
+	// The GC horizon itself settles tx1, the only expired transaction, and
+	// moves past its ReadTS in the same call.
 	safeAfterTx1 := coord.SafeGCTimestamp(0)
+	if coord.ActiveTxnCount() != 1 || coord.ReapedCount() != 1 || !tx1.Expired() {
+		t.Fatalf("active=%d reaped=%d tx1 expired=%v, want 1/1/true", coord.ActiveTxnCount(), coord.ReapedCount(), tx1.Expired())
+	}
 	if !tx1.ReadCut().ReadTS.Less(safeAfterTx1) {
 		t.Fatalf("after reaping tx1: SafeGCTimestamp %v did not advance past tx1 ReadTS %v", safeAfterTx1, tx1.ReadCut().ReadTS)
 	}
@@ -194,9 +176,9 @@ func TestInteractiveReaperIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 
 	// Advance by another 5s (T0+11s): tx2 is now idle 8s (>= 5s) -> reaped.
 	hlcWall.Add(int64(5 * time.Second))
-	now = wall.Advance(5 * time.Second)
-	if n := coord.ReapExpired(now); n != 1 {
-		t.Fatalf("ReapExpired at T+11s = %d, want 1", n)
+	wall.Advance(5 * time.Second)
+	if n := settleByTouch(coord); n != 1 {
+		t.Fatalf("touch at T+11s = %d, want 1", n)
 	}
 	if coord.ActiveTxnCount() != 0 || coord.ReapedCount() != 2 {
 		t.Fatalf("active=%d reaped=%d, want 0/2", coord.ActiveTxnCount(), coord.ReapedCount())
@@ -208,7 +190,7 @@ func TestInteractiveReaperIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 	}
 }
 
-func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
+func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	wall := newFakeWallClock(t0)
@@ -224,7 +206,6 @@ func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
 
 	tx, err := coord.Begin(ctx)
 	if err != nil {
@@ -242,14 +223,14 @@ func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
 	if !tx.LastActivityAt().Equal(now) {
 		t.Fatalf("LastActivityAt = %v, want %v", tx.LastActivityAt(), now)
 	}
-	if n := coord.ReapExpired(now); n != 0 {
-		t.Fatalf("ReapExpired at T+4s = %d, want 0", n)
+	if n := settleByTouch(coord); n != 0 {
+		t.Fatalf("touch at T+4s = %d, want 0", n)
 	}
 
 	// T+8s: Read keeps tx alive (idle 4s < 5s).
 	now = wall.Advance(4 * time.Second)
-	if n := coord.ReapExpired(now); n != 0 {
-		t.Fatalf("ReapExpired at T+8s before Read = %d, want 0", n)
+	if n := settleByTouch(coord); n != 0 {
+		t.Fatalf("touch at T+8s before Read = %d, want 0", n)
 	}
 	if _, _, err := tx.Read(ctx, 1, []byte("k1")); err != nil {
 		t.Fatalf("Read at T+8s: %v", err)
@@ -281,27 +262,22 @@ func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
 	if !tx.LastActivityAt().Equal(now) {
 		t.Fatalf("LastActivityAt at T+11s = %v, want %v", tx.LastActivityAt(), now)
 	}
-	// Passing zero time defaults to coordinator clock (T+11s), which must not reap yet.
-	if n := coord.ReapExpired(time.Time{}); n != 0 {
-		t.Fatalf("ReapExpired(zero) at T+11s = %d, want 0", n)
+	if n := settleByTouch(coord); n != 0 {
+		t.Fatalf("touch at T+11s settled %d, want 0", n)
 	}
 
 	// Nil receiver methods must be safe no-ops.
 	var nilCoord *InteractiveCoordinator
-	if nilCoord.ReapedCount() != 0 || nilCoord.ReapExpired(now) != 0 {
-		t.Fatal("nil coordinator reaper methods did not return 0")
-	}
-	nilCoord.StartReaper(ctx)
-	if err := nilCoord.Close(); err != nil {
-		t.Fatalf("nil coordinator Close = %v", err)
+	if nilCoord.ReapedCount() != 0 || !nilCoord.SafeGCTimestamp(0).IsEmpty() {
+		t.Fatal("nil coordinator methods did not return zero values")
 	}
 
 	// Keep making progress for an hour, one operation every 4s: the age of
 	// the transaction never expires it, only inactivity does.
 	for i := 0; i < 900; i++ {
 		now = wall.Advance(4 * time.Second)
-		if n := coord.ReapExpired(now); n != 0 {
-			t.Fatalf("ReapExpired at progress step %d = %d, want 0", i, n)
+		if n := settleByTouch(coord); n != 0 {
+			t.Fatalf("touch at progress step %d = %d, want 0", i, n)
 		}
 		if _, _, err := tx.Read(ctx, 1, []byte("k1")); err != nil {
 			t.Fatalf("Read at progress step %d: %v", i, err)
@@ -310,8 +286,8 @@ func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
 
 	// Idle for the full timeout: now it is reaped.
 	now = wall.Advance(5 * time.Second)
-	if n := coord.ReapExpired(now); n != 1 {
-		t.Fatalf("ReapExpired after idle timeout = %d, want 1", n)
+	if n := settleByTouch(coord); n != 1 {
+		t.Fatalf("touch after idle timeout = %d, want 1", n)
 	}
 	if coord.ActiveTxnCount() != 0 || coord.ReapedCount() != 1 {
 		t.Fatalf("active=%d reaped=%d, want 0/1", coord.ActiveTxnCount(), coord.ReapedCount())
@@ -321,7 +297,7 @@ func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
 	}
 }
 
-func TestInteractiveReaperLateOperationsReturnErrTransactionExpired(t *testing.T) {
+func TestInteractiveIdleExpiryLateOperationsReturnErrTransactionExpired(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	wall := newFakeWallClock(t0)
@@ -337,7 +313,6 @@ func TestInteractiveReaperLateOperationsReturnErrTransactionExpired(t *testing.T
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
 
 	tx, err := coord.Begin(ctx)
 	if err != nil {
@@ -363,9 +338,9 @@ func TestInteractiveReaperLateOperationsReturnErrTransactionExpired(t *testing.T
 		t.Fatalf("PendingIntentCount(1) = %d, want 1", parts.PendingIntentCount(1))
 	}
 
-	now := wall.Advance(3 * time.Second)
-	if n := coord.ReapExpired(now); n != 1 {
-		t.Fatalf("ReapExpired = %d, want 1", n)
+	wall.Advance(3 * time.Second)
+	if n := settleByTouch(coord); n != 1 {
+		t.Fatalf("touch = %d, want 1", n)
 	}
 	if parts.PendingIntentCount(1) != 0 {
 		t.Fatalf("PendingIntentCount(1) after reap = %d, want 0", parts.PendingIntentCount(1))
@@ -411,7 +386,7 @@ func TestInteractiveReaperLateOperationsReturnErrTransactionExpired(t *testing.T
 	}
 }
 
-func TestInteractiveReaperSkipsMidCommitTransaction(t *testing.T) {
+func TestInteractiveIdleExpirySkipsMidCommitTransaction(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	wall := newFakeWallClock(t0)
@@ -429,7 +404,6 @@ func TestInteractiveReaperSkipsMidCommitTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
 
 	tx, err := coord.Begin(ctx)
 	if err != nil {
@@ -457,9 +431,9 @@ func TestInteractiveReaperSkipsMidCommitTransaction(t *testing.T) {
 	}
 
 	// Advance time far past IdleTimeout while Commit is in-flight.
-	future := wall.Advance(10 * time.Minute)
-	if n := coord.ReapExpired(future); n != 0 {
-		t.Fatalf("ReapExpired while mid-Commit = %d, want 0", n)
+	wall.Advance(10 * time.Minute)
+	if n := settleByTouch(coord); n != 0 {
+		t.Fatalf("touch while mid-Commit = %d, want 0", n)
 	}
 	if coord.ReapedCount() != 0 {
 		t.Fatalf("ReapedCount = %d, want 0", coord.ReapedCount())
@@ -497,53 +471,7 @@ func TestInteractiveReaperSkipsMidCommitTransaction(t *testing.T) {
 	}
 }
 
-func TestInteractiveReaperBackgroundStartAndClose(t *testing.T) {
-	ctx := context.Background()
-	coord, err := NewInteractiveCoordinator(InteractiveConfig{
-		Clock:        hlc.NewClock(nil, 10*time.Millisecond),
-		Decisions:    NewMemoryDecisionStore(),
-		Participants: NewMemoryParticipantStore(),
-		IdleTimeout:  25 * time.Millisecond,
-		ReapInterval: 5 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewInteractiveCoordinator: %v", err)
-	}
-	coord.StartReaper(ctx)
-	// Idempotent second StartReaper must not leak a goroutine.
-	coord.StartReaper(ctx)
-
-	tx, err := coord.Begin(ctx)
-	if err != nil {
-		t.Fatalf("Begin: %v", err)
-	}
-	if err := tx.Put(ctx, 1, []byte("abandoned"), []byte("v")); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for coord.ReapedCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if coord.ReapedCount() != 1 || coord.ActiveTxnCount() != 0 {
-		t.Fatalf("background reaper did not reap abandoned txn: reaped=%d active=%d", coord.ReapedCount(), coord.ActiveTxnCount())
-	}
-	if _, err := tx.Commit(ctx); !errors.Is(err, ErrTransactionExpired) {
-		t.Fatalf("Commit after background reap = %v, want ErrTransactionExpired", err)
-	}
-
-	// Close is idempotent and stops background reaper cleanly.
-	if err := coord.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := coord.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
-	// StartReaper after Close must be a no-op.
-	coord.StartReaper(ctx)
-}
-
-func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
+func TestInteractiveIdleExpiryConcurrentRaceCommitPutReadRollback(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	wall := newFakeWallClock(t0)
@@ -559,7 +487,6 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
 
 	const totalTxns = 64
 	type outcome struct {
@@ -601,20 +528,24 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 	}
 
 	// Advance past IdleTimeout so every active txn is eligible to be reaped.
-	reapTime := wall.Advance(time.Second)
+	wall.Advance(time.Second)
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 
-	// Concurrent reaper goroutines racing with txn Commit/Put/Read/Rollback.
+	// Concurrent touches (the GC horizon and conflicting owners) racing with
+	// txn Commit/Put/Read/Rollback.
 	const reaperWorkers = 4
 	for range reaperWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			for range 16 {
-				coord.ReapExpired(reapTime)
+			for range 4 {
+				coord.SafeGCTimestamp(0)
+				for j := range outcomes {
+					coord.settleIdleExpiredOwner(ctx, outcomes[j].txnID)
+				}
 			}
 		}()
 	}
@@ -628,7 +559,7 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 			<-start
 			switch idx % 4 {
 			case 0, 1:
-				// Direct Commit vs ReapExpired race (both 1PC and 2PC).
+				// Direct Commit vs touch race (both 1PC and 2PC).
 				_, err := tx.Commit(ctx)
 				switch {
 				case err == nil:
@@ -639,7 +570,7 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 					t.Errorf("tx[%d] Commit unexpected err = %v", idx, err)
 				}
 			case 2:
-				// Read + Put + Commit vs ReapExpired race.
+				// Read + Put + Commit vs touch race.
 				if _, _, err := tx.Read(ctx, 1, outcomes[idx].key); err != nil && !errors.Is(err, ErrTransactionExpired) {
 					t.Errorf("tx[%d] Read unexpected err = %v", idx, err)
 				}
@@ -656,7 +587,7 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 					t.Errorf("tx[%d] Commit after Put unexpected err = %v", idx, err)
 				}
 			case 3:
-				// Rollback vs ReapExpired race.
+				// Rollback vs touch race.
 				if err := tx.Rollback(ctx); err != nil {
 					t.Errorf("tx[%d] Rollback unexpected err = %v", idx, err)
 				}
@@ -668,8 +599,8 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	// Final sweep ensures zero active transactions remain.
-	coord.ReapExpired(reapTime)
+	// A final touch settles whatever is left.
+	settleByTouch(coord)
 	if coord.ActiveTxnCount() != 0 {
 		t.Fatalf("ActiveTxnCount after race = %d, want 0", coord.ActiveTxnCount())
 	}
@@ -735,7 +666,7 @@ func (s *cleaningParticipantStore) cleanedCount(txnID uint64) int {
 	return s.cleaned[txnID]
 }
 
-func TestInteractiveReaperAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
+func TestInteractiveIdleExpiryAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
 	now := time.Unix(2000, 0)
 	var mu sync.Mutex
 	clockFn := func() time.Time {
@@ -790,7 +721,7 @@ func TestInteractiveReaperAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
 		t.Fatalf("Rollback CleanupTxn count = %d, want 1", parts.cleanedCount(txRB.ID()))
 	}
 
-	// 3. ReapExpired cleans up read-only and read-write transactions and flips Expired().
+	// 3. Settling on touch cleans up read-only and read-write transactions and flips Expired().
 	txIdle, err := coord.Begin(ctx)
 	if err != nil {
 		t.Fatalf("Begin Idle: %v", err)
@@ -803,20 +734,19 @@ func TestInteractiveReaperAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
 	}
 	mu.Lock()
 	now = now.Add(6 * time.Second)
-	reapAt := now
 	mu.Unlock()
-	if got := coord.ReapExpired(reapAt); got != 1 {
-		t.Fatalf("ReapExpired = %d, want 1", got)
+	if got := settleByTouch(coord); got != 1 {
+		t.Fatalf("touch = %d, want 1", got)
 	}
 	if !txIdle.Expired() {
 		t.Fatal("reaped txn reported Expired() == false")
 	}
 	if parts.cleanedCount(txIdle.ID()) != 1 {
-		t.Fatalf("ReapExpired CleanupTxn count = %d, want 1", parts.cleanedCount(txIdle.ID()))
+		t.Fatalf("touch CleanupTxn count = %d, want 1", parts.cleanedCount(txIdle.ID()))
 	}
 }
 
-func TestInteractiveReaperNeverExpiresRunningStatement(t *testing.T) {
+func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	wall := newFakeWallClock(t0)
@@ -830,7 +760,6 @@ func TestInteractiveReaperNeverExpiresRunningStatement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	defer func() { _ = coord.Close() }()
 	tx, err := coord.Begin(ctx)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
@@ -844,27 +773,93 @@ func TestInteractiveReaperNeverExpiresRunningStatement(t *testing.T) {
 	outer := tx.EnterStatement()
 	inner := tx.EnterStatement() // statements nest
 	for i := 0; i < 3; i++ {
-		now := wall.Advance(time.Hour)
-		if n := coord.ReapExpired(now); n != 0 {
-			t.Fatalf("ReapExpired during running statement = %d, want 0", n)
+		wall.Advance(time.Hour)
+		if n := settleByTouch(coord); n != 0 {
+			t.Fatalf("touch during running statement = %d, want 0", n)
+		}
+		// No other touch expires it mid-statement either.
+		if coord.settleIdleExpiredOwner(ctx, tx.ID()) || coord.ActiveTxnCount() != 1 || tx.Expired() {
+			t.Fatal("a conflict probe, the active count or the owner expired a running statement")
+		}
+		if _, err := tx.RenewRowLocks(ctx, DefaultRowLockLeaseTTL); err != nil {
+			t.Fatalf("RenewRowLocks during running statement: %v", err)
 		}
 	}
 	tx.ExitStatement(inner)
-	if n := coord.ReapExpired(wall.Advance(time.Hour)); n != 0 {
-		t.Fatalf("ReapExpired with a nested statement still running = %d, want 0", n)
+	if n := settleAfter(coord, wall, time.Hour); n != 0 {
+		t.Fatalf("touch with a nested statement still running = %d, want 0", n)
 	}
 	tx.ExitStatement(outer)
 	tx.ExitStatement(outer) // an unmatched exit changes nothing
 
 	// Exiting restarts the idle window rather than counting the statement's
 	// duration as idle time.
-	if n := coord.ReapExpired(wall.Advance(4 * time.Second)); n != 0 {
-		t.Fatalf("ReapExpired 4s after the statement = %d, want 0", n)
+	if n := settleAfter(coord, wall, 4*time.Second); n != 0 {
+		t.Fatalf("touch 4s after the statement = %d, want 0", n)
 	}
-	if n := coord.ReapExpired(wall.Advance(time.Second)); n != 1 {
-		t.Fatalf("ReapExpired after the idle timeout = %d, want 1", n)
+	if n := settleAfter(coord, wall, time.Second); n != 1 {
+		t.Fatalf("touch after the idle timeout = %d, want 1", n)
 	}
 	if _, err := tx.Commit(ctx); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("Commit after idle reap err = %v, want ErrTransactionExpired", err)
+	}
+}
+
+// settleByTouch touches the coordinator the way the MVCC GC does, settling
+// every idle-expired transaction inline, and returns how many it settled.
+func settleByTouch(c *InteractiveCoordinator) int {
+	before := c.ReapedCount()
+	c.SafeGCTimestamp(0)
+	return int(c.ReapedCount() - before)
+}
+
+// settleAfter advances the wall clock by d, then touches the coordinator.
+func settleAfter(c *InteractiveCoordinator, wall *fakeWallClock, d time.Duration) int {
+	wall.Advance(d)
+	return settleByTouch(c)
+}
+
+// The owner checking Expired() (every gateway statement does) races the GC
+// horizon settling the same transaction on another goroutine. Exactly one
+// settles it, and both see it expired.
+func TestInteractiveIdleExpiryOwnerTouchRacesGCSettle(t *testing.T) {
+	ctx := context.Background()
+	wall := newFakeWallClock(time.Unix(1_700_000_000, 0).UTC())
+	coord, err := NewInteractiveCoordinator(InteractiveConfig{
+		Clock:        hlc.NewClock(nil, 10*time.Millisecond),
+		Decisions:    NewMemoryDecisionStore(),
+		Participants: NewMemoryParticipantStore(),
+		IdleTimeout:  time.Second,
+		Now:          wall.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveCoordinator: %v", err)
+	}
+	for round := 0; round < 200; round++ {
+		tx, err := coord.Begin(ctx)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		if err := tx.Put(ctx, 1, []byte("k"), []byte("v")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		wall.Advance(2 * time.Second)
+		before := coord.ReapedCount()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			coord.SafeGCTimestamp(0)
+		}()
+		go func() {
+			defer wg.Done()
+			if !tx.Expired() {
+				t.Error("owner did not see its idle-expired transaction expired")
+			}
+		}()
+		wg.Wait()
+		if got := coord.ReapedCount() - before; got != 1 || coord.ActiveTxnCount() != 0 {
+			t.Fatalf("round %d: settled %d times, active=%d; want 1/0", round, got, coord.ActiveTxnCount())
+		}
 	}
 }

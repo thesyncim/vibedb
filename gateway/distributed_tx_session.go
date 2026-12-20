@@ -415,8 +415,8 @@ func (s *DistributedTxSession) IsClean() bool {
 	return s != nil && s.txn != nil && s.txn.IsClean()
 }
 
-// Expired reports whether the underlying interactive transaction was aborted
-// by the coordinator expiration reaper.
+// Expired reports whether the underlying interactive transaction expired
+// after its idle timeout, settling it inline if its idle window is spent.
 func (s *DistributedTxSession) Expired() bool {
 	return s != nil && s.txn != nil && s.txn.Expired()
 }
