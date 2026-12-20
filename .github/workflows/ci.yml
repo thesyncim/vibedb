@@ -306,6 +306,7 @@ jobs:
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" restart
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" stalled
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" partition
+          bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" restart-partition
       - name: Live snapshot recovery and independent mirror takeover
         shell: bash
         run: |

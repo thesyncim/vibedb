@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -234,6 +235,32 @@ func checkVoterRows(t *testing.T, c *devPGConn) {
 		}
 	}
 }
+
+// A standby must keep its SQL listener closed until it can prove the
+// ownership decision. A timeout or routing error is inconclusive.
+func TestRemoteVoterFenced(t *testing.T) {
+	id := os.Getenv("VIBEDB_VERIFY_NODE")
+	if id != "2" && id != "3" {
+		t.Skip("requires remote promotion test")
+	}
+	address := "127.0.0.1:2543" + id
+	until := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", address, 200*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			t.Fatalf("voter %s accepted SQL before ledger recovery", id)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatal(err)
+		}
+		if time.Now().After(until) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestCheckRemoteVoterSQL(t *testing.T) {
 	id := os.Getenv("VIBEDB_VERIFY_NODE")
 	if id != "2" && id != "3" {

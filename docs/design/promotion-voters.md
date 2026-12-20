@@ -333,14 +333,23 @@ and pass the same SQL checks.
 
 The `partition` case disconnects the ledger network before removing the
 supervisor. It checks that both receiver processes survive five seconds
-without the ledger, restores the network and verifies reads and writes
-on the survivors. The ledger keeps its disk and process throughout.
+without the ledger. During that interval, a probe on each host tries
+its SQL port every 50 ms. Every connection must be refused. A timeout
+fails the test. After reconnecting the ledger, the test verifies reads
+and writes on the survivors. The ledger keeps its disk and process throughout.
 
 The `restart` case stops both standby processes and their shards after
 the last checkpoint reaches both disks. It then kills the supervisor
 before its position update. Both receivers restart from their private
 disks and repeat the SQL checks. This tests process loss with an
 available control ledger. It does not simulate power loss.
+
+The `restart-partition` case combines both failures. The two receivers
+restart from their private disks while the ledger is disconnected and
+the candidate is gone. Both must pass the same five-second SQL refusal
+check. Once the ledger returns, voter 2 must commit a new row and voter 3
+must read it. This exercises isolated Linux containers on one machine.
+The control ledger stays on its original disk.
 
 ### Timing survivor checks
 

@@ -13,6 +13,7 @@ stalled=0
 if [[ $fault == stalled ]]; then fault=checkpoint; stalled=1; fi
 restart=0
 if [[ $fault == restart ]]; then fault=checkpoint; restart=1; fi
+if [[ $fault == restart-partition ]]; then fault=checkpoint; restart=1; partition=1; fi
 net="vdb-promote-$$-$RANDOM"
 tmp=$(mktemp -d)
 image=debian:bookworm-slim
@@ -193,19 +194,28 @@ if wait "$runner"; then
 fi
 cat "$tmp/results"
 docker rm "$net-1" >/dev/null
+if (( restart )); then
+  for i in 2 3; do docker exec "$net-$i" touch /pipe/recover; done
+fi
 if (( partition )); then
   # The first five refused dials span 1.5 seconds. Keep the same receiver
   # processes alive through a longer outage, then restore the ledger.
-  sleep 5
+  probes=()
+  for i in 2 3; do
+    docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestRemoteVoterFenced$' -test.v -test.timeout=10s >"$tmp/fence-$i" 2>&1 &
+    probes+=("$!")
+  done
+  failed=0
+  for pid in "${probes[@]}"; do wait "$pid" || failed=1; done
+  cat "$tmp/fence-2" "$tmp/fence-3"
+  (( failed == 0 ))
+  for i in 2 3; do grep -q '^--- PASS: TestRemoteVoterFenced ' "$tmp/fence-$i"; done
   for i in 2 3; do
     docker exec "$net-$i" bash -ec 'for proc in /proc/[0-9]*/comm; do
       if read -r name <"$proc" && [[ $name == vibedb ]]; then exit 0; fi
     done; exit 1'
   done
   docker network connect --alias control "$net" "$net-control"
-fi
-if (( restart )); then
-  for i in 2 3; do docker exec "$net-$i" touch /pipe/recover; done
 fi
 for i in 2 3; do
   docker exec -e VIBEDB_LOST_ACK="$lost" -e VIBEDB_VERIFY_SURVIVORS=1 -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=45s | tee "$tmp/survivor-$i"
