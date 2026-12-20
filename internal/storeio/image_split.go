@@ -332,25 +332,34 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		copy(hdr[RecoveryJournalHeaderSize:], hdr[:RecoveryJournalHeaderSize])
 	}
 	data, err := d.reserve(name, dst.FileOffset(), 0, n)
-	if err != nil {
-		return dst, err
-	}
-	if retained != 0 {
-		if s.file != nil {
-			if _, err := s.file.ReadAt(data[:retained], int64(s.head)); err != nil {
-				return dst, ErrJournalGap
-			}
-		} else {
-			copy(data, s.raw)
+	var packed packedAppend
+	frame := *d
+	if err == ErrJournalGap {
+		if err = packed.begin(*d, name, dst.FileOffset(), n); err != nil {
+			return dst, err
 		}
-	}
-	if _, err = r.file.ReadAt(data[retained:], int64(p.FileOffset())); err != nil {
+		defer imageStreams.Put(packed.s)
+		frame = packed.out[:packed.start]
+	} else if err != nil {
 		return dst, err
+	} else {
+		if retained != 0 {
+			if s.file != nil {
+				if _, err := s.file.ReadAt(data[:retained], int64(s.head)); err != nil {
+					return dst, ErrJournalGap
+				}
+			} else {
+				copy(data, s.raw)
+			}
+		}
+		if _, err = r.file.ReadAt(data[retained:], int64(p.FileOffset())); err != nil {
+			return dst, err
+		}
 	}
 	// Resolve the marker after reserve, which can move the backing array.
 	var bindings splitBindings
-	if marker.MarkerID != ([16]byte{}) {
-		frame := *d
+	if marker.MarkerID != ([16]byte{}) && len(frame) > 0 {
+		frameSize := len(frame)
 		entry, off, _, raw, err := frame.Take()
 		if err != nil {
 			return dst, err
@@ -363,6 +372,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 				raw = raw[txnMarkerRegionStart:]
 			}
 			bindings.marker = marker
+			bindings.offset = frameSize - len(frame) - len(raw)
 			bindings.decisions.Reset(raw)
 		}
 	}
@@ -376,7 +386,16 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 			return dst, ErrJournalGap
 		}
 		limit := RecoveryPosition{Generation: w.generation, Sequence: w.sequence}
-		if err := appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings); err != nil {
+		if packed.s != nil {
+			var memory []byte
+			if s.file == nil {
+				memory = s.raw[at:stop]
+			}
+			err = packed.splitWindow(s.file, int64(s.head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
+		} else {
+			err = appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings)
+		}
+		if err != nil {
 			// A retained range may have moved back from disk.
 			return dst, ErrJournalGap
 		}
@@ -386,10 +405,51 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if at != retained {
 		return dst, ErrJournalGap
 	}
+	if packed.s != nil {
+		if err = packed.splitWindow(r.file, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
+			return dst, err
+		}
+		return dst, packed.finish(d)
+	}
 	if err := appendImageBatches(data[retained:], p.Generation, end, &dst, &bindings); err != nil {
 		return dst, err
 	}
 	return dst, nil
+}
+
+// splitWindow translates one record at a time in private read scratch.
+// In-memory retention must remain byte-identical for a retry.
+func (a *packedAppend) splitWindow(file *os.File, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
+	stream := recoveryRecordStream{file: file, capacity: uint64(length), buffer: a.s.read[:0]}
+	if file == nil {
+		stream.buffer = memory
+	}
+	for at := uint64(0); at < stream.capacity; {
+		raw, err := stream.imageRecord(at, dst.Header.SectorSize, base)
+		if err != nil {
+			return err
+		}
+		if file == nil {
+			raw = append(a.s.read[:0], raw...)
+		}
+		// Appending the previous block may have moved the marker.
+		if b.decisions.raw != nil {
+			b.decisions.raw = a.out[b.offset : b.offset+len(b.decisions.raw)]
+		}
+		limit := RecoveryPosition{Generation: source + 1, Sequence: dst.Sequence + 1}
+		if err = appendImageBatches(raw, source, limit, dst, b); err != nil {
+			return err
+		}
+		if err = a.write(raw); err != nil {
+			return err
+		}
+		at += uint64(len(raw))
+		source++
+	}
+	if dst.Sequence != end.Sequence || source != end.Generation {
+		return ErrJournalGap
+	}
+	return nil
 }
 
 // Verify every original checksum and boundary before translating the
@@ -436,9 +496,9 @@ func appendImageBatches(data []byte, source uint64, end RecoveryPosition, dst *R
 // splitBindings borrows one verified decision suffix for a single table.
 // A missing decision must never turn a skipped prepare into a commit.
 type splitBindings struct {
-	marker    TxnMarkerHeader
-	decisions ImageDecisions
-	next      int
+	marker       TxnMarkerHeader
+	decisions    ImageDecisions
+	next, offset int
 }
 
 func (b *splitBindings) translate(h RecoveryJournalHeader, rec RecoveryRecord, generation uint64) bool {

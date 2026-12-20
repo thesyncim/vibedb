@@ -41,8 +41,12 @@ func (d *ImageDelta) Finish() error {
 // compact packs completed appends in place only when the next append
 // would overflow the frame. Leave the marker mutable for split rebinding.
 func (d *ImageDelta) compact() error {
-	packer := imagePackers.Get().(*imagePacker)
-	defer imagePackers.Put(packer)
+	var packer *imagePacker
+	defer func() {
+		if packer != nil {
+			imagePackers.Put(packer)
+		}
+	}()
 	rest := *d
 	out := rest[:0]
 	for len(rest) > 0 {
@@ -53,6 +57,9 @@ func (d *ImageDelta) compact() error {
 		}
 		head := entry[:21+len(name)]
 		if off != 0 && size == 0 && off&packedImageOffset == 0 && string(name) != "txn.vtm" && len(data) >= imageBlock {
+			if packer == nil {
+				packer = imagePackers.Get().(*imagePacker)
+			}
 			if packed := packer.pack(data); len(packed) < len(data) {
 				binary.LittleEndian.PutUint64(head[1:], off|packedImageOffset)
 				binary.LittleEndian.PutUint64(head[9:], uint64(len(data)))
@@ -114,61 +121,105 @@ type imageStream struct {
 
 var imageStreams = sync.Pool{New: func() any { return new(imageStream) }}
 
-func (r *RecoveryJournal) appendPacked(d *ImageDelta, name string, p RecoveryPosition) error {
-	length := r.cursor - p.Offset
-	if len(name) > 255 || length > RecoveryJournalMaxCapacityBytes || length < imageBlock || len(*d)+21+len(name) >= MaxImageDelta {
+// packedAppend keeps the frame length private until all records and
+// boundary positions have been verified. Blocks can span split windows.
+type packedAppend struct {
+	s              *imageStream
+	out            ImageDelta
+	start, payload int
+	buf            []byte
+	left           uint64
+}
+
+func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) error {
+	if len(name) > 255 || length > RecoveryJournalMaxCapacityBytes || length < imageBlock || len(d)+21+len(name) >= MaxImageDelta {
 		return ErrJournalGap
 	}
-	s := imageStreams.Get().(*imageStream)
-	defer imageStreams.Put(s)
-	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: s.read[:0]}
-	start := len(*d)
-	out := slices.Grow(*d, 21+len(name))[:start+21+len(name)]
-	header := out[start:]
+	a.s = imageStreams.Get().(*imageStream)
+	a.left = length
+	a.buf = a.s.raw[:0]
+	a.start = len(d)
+	a.payload = len(d) + 21 + len(name)
+	a.out = slices.Grow(d, 21+len(name))[:a.payload]
+	header := a.out[a.start:]
 	header[0] = byte(len(name))
-	binary.LittleEndian.PutUint64(header[1:], p.FileOffset()|packedImageOffset)
+	binary.LittleEndian.PutUint64(header[1:], off|packedImageOffset)
 	binary.LittleEndian.PutUint64(header[9:], length)
 	copy(header[21:], name)
-	payload := len(out)
-	buf := s.raw[:0]
+	return nil
+}
+
+func (a *packedAppend) write(raw []byte) error {
+	if uint64(len(raw)) > a.left {
+		return ErrJournalGap
+	}
+	a.left -= uint64(len(raw))
+	for len(raw) > 0 {
+		k := min(len(raw), imageBlock-len(a.buf))
+		a.buf = append(a.buf, raw[:k]...)
+		raw = raw[k:]
+		if len(a.buf) == imageBlock || a.left == 0 && len(raw) == 0 {
+			stored := a.s.compress(a.buf)
+			if len(a.out)+4+len(stored) > MaxImageDelta {
+				return ErrJournalGap
+			}
+			a.out = binary.LittleEndian.AppendUint32(a.out, uint32(len(stored)))
+			a.out = append(a.out, stored...)
+			a.buf = a.buf[:0]
+		}
+	}
+	return nil
+}
+
+func (a *packedAppend) finish(d *ImageDelta) error {
+	size := len(a.out) - a.payload
+	if a.left != 0 || uint64(size) >= binary.LittleEndian.Uint64(a.out[a.start+9:]) {
+		return ErrJournalGap
+	}
+	binary.LittleEndian.PutUint32(a.out[a.start+17:], uint32(size))
+	*d = a.out
+	return nil
+}
+
+func (r *RecoveryJournal) appendPacked(d *ImageDelta, name string, p RecoveryPosition) error {
+	var a packedAppend
+	if err := a.begin(*d, name, p.FileOffset(), r.cursor-p.Offset); err != nil {
+		return err
+	}
+	defer imageStreams.Put(a.s)
+	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: a.s.read[:0]}
 	for p.Offset < r.cursor {
-		raw, err := stream.imageRecord(p.Offset, r.header.SectorSize, p.Sequence)
+		raw, err := stream.imageRecord(p.Offset, r.header.SectorSize, int64(recoveryJournalRegionStart))
 		if err != nil {
+			return err
+		}
+		_, got, err := scanRecoveryRecord(raw, r.header.SectorSize, p.Sequence, nil, true)
+		if err != nil {
+			return err
+		}
+		if got != len(raw) {
+			return ErrJournalGap
+		}
+		if err = a.write(raw); err != nil {
 			return err
 		}
 		p.Sequence++
 		p.Offset += uint64(len(raw))
-		for len(raw) > 0 {
-			k := min(len(raw), imageBlock-len(buf))
-			buf = append(buf, raw[:k]...)
-			raw = raw[k:]
-			if len(buf) == imageBlock || p.Offset == r.cursor && len(raw) == 0 {
-				stored := s.compress(buf)
-				if len(out)+4+len(stored) > MaxImageDelta {
-					return ErrJournalGap
-				}
-				out = binary.LittleEndian.AppendUint32(out, uint32(len(stored)))
-				out = append(out, stored...)
-				buf = buf[:0]
-			}
-		}
 	}
-	if p.Sequence != r.nextSequence || uint64(len(out)-payload) >= length {
+	if p.Sequence != r.nextSequence {
 		return ErrJournalGap
 	}
-	binary.LittleEndian.PutUint32(out[start+17:], uint32(len(out)-payload))
-	*d = out
-	return nil
+	return a.finish(d)
 }
 
 // Size only the candidate read from the prefix. The normal scanner
 // authenticates the whole record, including its sequence, before use.
-func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, seq uint64) ([]byte, error) {
+func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, base int64) ([]byte, error) {
 	if s.capacity-at < RecoveryJournalRecordPrefixSize {
 		return nil, ErrJournalGap
 	}
 	if at-s.start+RecoveryJournalRecordPrefixSize > uint64(len(s.buffer)) {
-		if err := s.fill(at, RecoveryJournalRecordPrefixSize); err != nil {
+		if err := s.fillFrom(at, RecoveryJournalRecordPrefixSize, base); err != nil {
 			return nil, err
 		}
 	}
@@ -183,17 +234,10 @@ func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, seq uint64)
 		return nil, ErrJournalGap
 	}
 	if n > len(b) {
-		if err := s.fill(at, n); err != nil {
+		if err := s.fillFrom(at, n, base); err != nil {
 			return nil, err
 		}
 		b = s.buffer
-	}
-	_, got, err := scanRecoveryRecord(b[:n], sector, seq, nil, true)
-	if err != nil {
-		return nil, err
-	}
-	if got != n {
-		return nil, ErrJournalGap
 	}
 	return b[:n], nil
 }

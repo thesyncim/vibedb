@@ -216,8 +216,13 @@ still too little room for an incoming journal, the publisher verifies
 each record and packs it directly into the frame. This uses reusable
 64 KiB buffers plus space for a single record if it is larger.
 
-A journal that needs generation translation across a columnar split
-still needs room for its raw suffix during translation. A group that
-does not fit after packing requires a new seed. Restore uses one 64 KiB
+For columnar splits, the publisher can translate retained records and
+live writes directly into the same packed entry. It verifies the sequence
+and generation at every split boundary. A retry reads the original bytes
+from memory or the private spill file. Conditional records still need a
+matching decision in the same cut.
+
+A group that does not fit after packing requires a new seed. Each
+destination journal must have room for the decoded records. Restore uses one 64 KiB
 decode buffer in addition to the frame. The change reader can retain one
 decoded journal to resolve repeated keys across blocks.

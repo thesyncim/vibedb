@@ -444,3 +444,23 @@ allocation, WAL sync and network transfer. Records above 64 KiB may
 require additional read scratch. In three paired runs the separate
 in-memory `BenchmarkImagePack` median was 151 µs before and 151 µs after
 rounding to whole microseconds.
+
+### Packed replay across columnar splits
+
+`BenchmarkPackedSplitReplay` leaves about 128 KiB free in a reusable
+frame. The incoming records would have required a new seed before
+streaming translation. The publisher now checks and translates one
+record at a time and packs the result across split boundaries.
+
+| Retention | Journal bytes | Frame bytes added | Median time | Warm heap traffic |
+| --- | ---: | ---: | ---: | ---: |
+| Memory | 597,504 | 3,255 | 106 µs | 0 B/op, 0 allocs/op |
+| Disk spill | 1,789,440 | 9,434 | 318 µs | 0 B/op, 0 allocs/op |
+
+Three runs on an Apple M4 Max with two Go processors. The fixture uses
+repeated 48 KiB values and an already packed sibling entry to simulate
+frame pressure. Timings include reading the suffix, checking records,
+translating generations and packing. They exclude creating the spill,
+warming scratch, syncing the WAL and network transfer. Larger records or
+a cold pool may allocate. `TestPackedSplitReplay` compares the decoded
+journal and decision to ordinary replay and rejects damaged retention.

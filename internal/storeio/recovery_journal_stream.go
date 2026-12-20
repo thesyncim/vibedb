@@ -76,6 +76,10 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 }
 
 func (s *recoveryRecordStream) fill(cursor uint64, needed int) error {
+	return s.fillFrom(cursor, needed, int64(recoveryJournalRegionStart))
+}
+
+func (s *recoveryRecordStream) fillFrom(cursor uint64, needed int, base int64) error {
 	var retained []byte
 	if cursor >= s.start && cursor-s.start <= uint64(len(s.buffer)) {
 		retained = s.buffer[int(cursor-s.start):]
@@ -94,6 +98,6 @@ func (s *recoveryRecordStream) fill(cursor uint64, needed int) error {
 	end := min(cap(s.buffer), max(recoveryReadWindowBytes, needed), int(s.capacity-cursor))
 	previous := len(s.buffer)
 	s.buffer = s.buffer[:end]
-	_, err := readFullAt(s.file, s.buffer[previous:], int64(recoveryJournalRegionStart)+int64(cursor)+int64(previous))
+	_, err := readFullAt(s.file, s.buffer[previous:], base+int64(cursor)+int64(previous))
 	return err
 }
