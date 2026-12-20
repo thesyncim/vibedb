@@ -170,18 +170,18 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 		t.Fatalf("closeResources disabled: %v", err)
 	}
 
-	// 3. Configured short IdleTimeout automatically reaps abandoned interactive
-	// transactions, advances SafeGCTimestamp, and shuts down with zero goroutine leaks.
+	// 3. A configured short IdleTimeout expires abandoned interactive
+	// transactions on their next touch, with no reaper goroutine; the expired
+	// transaction stops pinning SafeGCTimestamp, and shutdown leaks nothing.
 	runtime.GC()
 	baselineGoroutines := runtime.NumGoroutine()
 
 	rt := newTestLifecycleRuntime(t, "", replication.ID128{})
 	rt.config.DistributedTxnIdleTimeout = 40 * time.Millisecond
-	rt.config.DistributedTxnReapInterval = 10 * time.Millisecond
 
 	coord, err := rt.openDistributedTxnCoordinator()
 	if err != nil {
-		t.Fatalf("openDistributedTxnCoordinator reaper: %v", err)
+		t.Fatalf("openDistributedTxnCoordinator idle expiry: %v", err)
 	}
 
 	tx, err := coord.Begin(context.Background())
@@ -193,18 +193,12 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 	}
 	readTS := tx.ReadCut().ReadTS
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if coord.ReapedCount() == 1 && coord.ActiveTxnCount() == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
+	if !tx.Expired() {
+		t.Fatal("expected tx.Expired() == true after the idle timeout")
 	}
 	if coord.ReapedCount() != 1 || coord.ActiveTxnCount() != 0 {
-		t.Fatalf("reaper did not expire abandoned txn: reaped=%d active=%d", coord.ReapedCount(), coord.ActiveTxnCount())
-	}
-	if !tx.Expired() {
-		t.Fatal("expected tx.Expired() == true after background reap")
+		t.Fatalf("owner touch did not settle the abandoned txn: reaped=%d active=%d", coord.ReapedCount(), coord.ActiveTxnCount())
 	}
 	if _, err := tx.Commit(context.Background()); !errors.Is(err, distributedtxn.ErrTransactionExpired) {
 		t.Fatalf("Commit after reap err = %v, want ErrTransactionExpired", err)
@@ -213,14 +207,14 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 	// SafeGCTimestamp is no longer pinned by the expired transaction's ReadTS.
 	time.Sleep(20 * time.Millisecond)
 	if safe := coord.SafeGCTimestamp(0); !safe.IsEmpty() && safe.Less(readTS) {
-		t.Fatalf("SafeGCTimestamp %v stayed below reaped ReadTS %v", safe, readTS)
+		t.Fatalf("SafeGCTimestamp %v stayed below expired ReadTS %v", safe, readTS)
 	}
 
-	// Clean shutdown joins both the reaper and MVCC GC goroutines with zero leaks.
+	// Clean shutdown joins the MVCC GC goroutine with zero leaks.
 	rt.cancel()
 	rt.waitOptionalServices()
 	if err := rt.closeResources(); err != nil {
-		t.Fatalf("closeResources reaper: %v", err)
+		t.Fatalf("closeResources idle expiry: %v", err)
 	}
 
 	leakDeadline := time.Now().Add(2 * time.Second)
@@ -232,7 +226,7 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 		time.Sleep(10 * time.Millisecond)
 	}
 	if after := runtime.NumGoroutine(); after > baselineGoroutines+2 {
-		t.Fatalf("goroutine count after shutdown = %d, baseline = %d (possible reaper leak)", after, baselineGoroutines)
+		t.Fatalf("goroutine count after shutdown = %d, baseline = %d (possible leak)", after, baselineGoroutines)
 	}
 }
 

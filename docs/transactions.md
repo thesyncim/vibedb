@@ -284,7 +284,21 @@ the idle timeout (five minutes by default). Only time with nothing in
 flight counts: a statement (DML, `MERGE`, or a query until its cursor
 is released), a read, scan or lock call, and a commit all hold the
 window open however long they run, even between transaction calls, and
-each restarts it when it ends. There is no total-lifetime limit.
+each restarts it when it ends. Renewing row-lock leases keeps the locks
+but does not restart the window. There is no total-lifetime limit.
+
+No background task enforces the timeout. The first operation that meets
+an expired transaction aborts it inline, releasing its row locks and
+any staged intents:
+- the transaction's own next statement, which then fails with SQLSTATE
+  `25P03`;
+- the MVCC garbage collector's horizon computation, so an abandoned
+  transaction never holds back garbage collection;
+- another transaction on the same gateway that meets its intent.
+
+An expired transaction is not counted as active. An abandoned
+transaction of another gateway is settled by the replicated record's
+recovery instead.
 
 See the staging formats ([records](../sql/driver/staged_commit.go),
 [spill stage](../sql/driver/tx_stage.go)) and their crash tests

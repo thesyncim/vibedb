@@ -22,7 +22,6 @@ import (
 func newDistributedPGWireTimeoutHarness(
 	t *testing.T,
 	idleTimeout time.Duration,
-	reapInterval time.Duration,
 	pgOpts pgwire.Options,
 ) *distributedPGWireTestHarness {
 	t.Helper()
@@ -58,17 +57,10 @@ func newDistributedPGWireTimeoutHarness(
 		Participants: adapter,
 		Isolation:    distributedtxn.IsolationSerializable,
 		IdleTimeout:  idleTimeout,
-		ReapInterval: reapInterval,
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	reaperCtx, reaperCancel := context.WithCancel(context.Background())
-	coord.StartReaper(reaperCtx)
-	t.Cleanup(func() {
-		reaperCancel()
-		_ = coord.Close()
-	})
 	h.coord = coord
 
 	authority := serviceauthz.Authority{Generation: 1}
@@ -152,7 +144,7 @@ func TestDistributedPGWireCoordinatorIdleTimeoutReapsAndReturns25P03(t *testing.
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newDistributedPGWireTimeoutHarness(t, 60*time.Millisecond, 10*time.Millisecond, pgwire.Options{})
+			h := newDistributedPGWireTimeoutHarness(t, 60*time.Millisecond, pgwire.Options{})
 			sessA := openSQLDiagnosticWireSession(t, h.server)
 			sessB := openSQLDiagnosticWireSession(t, h.server)
 
@@ -165,7 +157,8 @@ func TestDistributedPGWireCoordinatorIdleTimeoutReapsAndReturns25P03(t *testing.
 				t.Fatalf("ActiveTxnCount = %d, want 1", h.coord.ActiveTxnCount())
 			}
 			// Simulate a staged intent on the participant for sessA's active txn so
-			// we verify reap clears participant intents and unblocks concurrent writers.
+			// we verify that settling it clears participant intents and unblocks
+			// concurrent writers.
 			activeTxnID := h.coord.BegunTxnCount()
 			stageTS := h.clock.Now()
 			if err := h.participants.StageIntents(
@@ -182,14 +175,19 @@ func TestDistributedPGWireCoordinatorIdleTimeoutReapsAndReturns25P03(t *testing.
 				t.Fatalf("PendingIntentCount before reap = %d, want 1", h.participants.PendingIntentCount(h.leftGroup))
 			}
 
-			waitForCondition(t, 2*time.Second, "reaper to abort idle transaction and release intents", func() bool {
-				return h.coord.ReapedCount() == 1 &&
-					h.coord.ActiveTxnCount() == 0 &&
-					h.participants.PendingIntentCount(h.leftGroup) == 0
-			})
+			// Nothing runs in the background: past the idle timeout the abandoned
+			// transaction stays registered until something touches it.
+			time.Sleep(120 * time.Millisecond)
+			if h.coord.ReapedCount() != 0 {
+				t.Fatalf("idle transaction settled without a touch: ReapedCount = %d", h.coord.ReapedCount())
+			}
 
-			// Concurrent writer immediately succeeds on the same key now that the intent is gone.
+			// A concurrent writer meets its intent, settles it inline and succeeds.
 			wireRequireOK(t, sessB.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 77)`, h.leftKey)), 'I')
+			if h.coord.ReapedCount() != 1 || h.coord.ActiveTxnCount() != 0 || h.participants.PendingIntentCount(h.leftGroup) != 0 {
+				t.Fatalf("after conflicting write: reaped=%d active=%d intents=%d, want 1/0/0",
+					h.coord.ReapedCount(), h.coord.ActiveTxnCount(), h.participants.PendingIntentCount(h.leftGroup))
+			}
 
 			// Next statement on sessA receives SQLSTATE 25P03 (idle_in_transaction_session_timeout).
 			msgs := sessA.query(t, tc.followupSQL)
@@ -220,7 +218,7 @@ func TestDistributedPGWireCoordinatorIdleTimeoutReapsAndReturns25P03(t *testing.
 }
 
 func TestDistributedPGWireActiveTxnNeverExpiresWhileProgressing(t *testing.T) {
-	h := newDistributedPGWireTimeoutHarness(t, 80*time.Millisecond, 10*time.Millisecond, pgwire.Options{})
+	h := newDistributedPGWireTimeoutHarness(t, 80*time.Millisecond, pgwire.Options{})
 	sess := openSQLDiagnosticWireSession(t, h.server)
 
 	// A transaction making progress every 25ms lives for many idle windows
@@ -238,8 +236,8 @@ func TestDistributedPGWireActiveTxnNeverExpiresWhileProgressing(t *testing.T) {
 }
 
 func TestDistributedPGWireSessionIdleInTxTimeoutAbortsImmediately(t *testing.T) {
-	// Coordinator reaper disabled so ONLY per-session idle_in_transaction_session_timeout acts.
-	h := newDistributedPGWireTimeoutHarness(t, 0, 0, pgwire.Options{})
+	// Coordinator idle expiry disabled so ONLY per-session idle_in_transaction_session_timeout acts.
+	h := newDistributedPGWireTimeoutHarness(t, 0, pgwire.Options{})
 	sess := openSQLDiagnosticWireSession(t, h.server)
 
 	wireRequireOK(t, sess.query(t, `SET idle_in_transaction_session_timeout = '40ms'`), 'I')
@@ -280,7 +278,7 @@ func TestDistributedPGWireSessionIdleInTxTimeoutAbortsImmediately(t *testing.T) 
 }
 
 func TestDistributedPGWireStatementTimeoutCancelsReadWriteAndCommit(t *testing.T) {
-	h := newDistributedPGWireTimeoutHarness(t, 0, 0, pgwire.Options{})
+	h := newDistributedPGWireTimeoutHarness(t, 0, pgwire.Options{})
 
 	var blockRead atomic.Bool
 	var blockStage atomic.Bool

@@ -52,7 +52,10 @@ func TestBeginInto(t *testing.T) {
 	}
 }
 
-func TestBeginIntoReaperRace(t *testing.T) {
+// A settle that read a transaction from the active map races BeginInto
+// recycling the same storage for another coordinator: it must never expire
+// the newer transaction.
+func TestBeginIntoIdleExpirySettleRace(t *testing.T) {
 	c, _, _, _ := newTestCoordinator(t, nil, 0, IsolationSerializable)
 	c.cfg.IdleTimeout = time.Second
 	other, _, _, _ := newTestCoordinator(t, nil, 0, IsolationSerializable)
@@ -65,7 +68,25 @@ func TestBeginIntoReaperRace(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				c.ReapExpired(time.Now().Add(time.Hour))
+				future := time.Now().Add(time.Hour)
+				for i := range c.activeShards {
+					shard := &c.activeShards[i]
+					shard.mu.Lock()
+					var (
+						tx *InteractiveTxn
+						id uint64
+					)
+					for eid, entry := range shard.txns {
+						if c.idleExpiredAt(entry.txn, future) {
+							tx, id = entry.txn, eid
+							break
+						}
+					}
+					shard.mu.Unlock()
+					if tx != nil {
+						c.settleIdleExpired(t.Context(), tx, id, future)
+					}
+				}
 			}
 		}
 	}()

@@ -371,17 +371,28 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 
 // RenewRowLocks refreshes row-lock leases across all shard groups currently locked
 // by this transaction. Returns false if any locked shard reports the lease was lost.
+// Renewal keeps locks alive but is not progress: it never restarts the idle
+// window, and an idle-expired transaction is settled (its locks released)
+// instead of renewed, returning ErrTransactionExpired.
 func (t *InteractiveTxn) RenewRowLocks(ctx context.Context, leaseTTL time.Duration) (bool, error) {
-	defer t.exitOp(t.enterOp())
 	if t == nil {
 		return true, nil
 	}
+	defer t.exitMaintenance(t.enterOp())
 	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
 	if !ok {
 		return true, nil
 	}
 	t.mu.Lock()
-	if txnLifecycleState(t.state.Load()) != txnActive || t.lockKeys == 0 {
+	if txnLifecycleState(t.state.Load()) != txnActive {
+		t.mu.Unlock()
+		return true, nil
+	}
+	if err := t.checkActiveLocked(); errors.Is(err, ErrTransactionExpired) {
+		t.mu.Unlock()
+		return false, err
+	}
+	if t.lockKeys == 0 {
 		t.mu.Unlock()
 		return true, nil
 	}
@@ -408,10 +419,10 @@ func (t *InteractiveTxn) RenewRowLocks(ctx context.Context, leaseTTL time.Durati
 // VerifyRowLocks verifies that all currently locked keys across every locked shard
 // group remain actively held by this transaction on each shard leader.
 func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
-	defer t.exitOp(t.enterOp())
 	if t == nil {
 		return true, nil
 	}
+	defer t.exitOp(t.enterOp())
 	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
 	if !ok {
 		return true, nil
@@ -421,7 +432,15 @@ func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
 		keys    [][]byte
 	}
 	t.mu.Lock()
-	if txnLifecycleState(t.state.Load()) != txnActive || t.lockKeys == 0 || t.ws == nil {
+	if txnLifecycleState(t.state.Load()) != txnActive {
+		t.mu.Unlock()
+		return true, nil
+	}
+	if err := t.checkActiveLocked(); errors.Is(err, ErrTransactionExpired) {
+		t.mu.Unlock()
+		return false, err
+	}
+	if t.lockKeys == 0 || t.ws == nil {
 		t.mu.Unlock()
 		return true, nil
 	}

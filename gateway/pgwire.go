@@ -365,8 +365,8 @@ type postgresWriteCache struct {
 func (s *postgresSession) State() driver.SessionState { return s.state }
 
 // CheckTransaction implements pgwire.BackendSessionTransactionChecker so an
-// interactive distributed transaction aborted by the coordinator reaper is
-// surfaced immediately (SQLSTATE 25P03) even for pgwire-handled commands such
+// interactive distributed transaction that expired after its idle timeout is
+// settled and surfaced immediately (SQLSTATE 25P03) even for pgwire-handled commands such
 // as SELECT 1 or SHOW.
 func (s *postgresSession) CheckTransaction() error {
 	if s.distTx != nil && s.distTx.Expired() {

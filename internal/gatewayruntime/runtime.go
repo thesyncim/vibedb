@@ -239,20 +239,19 @@ type Config struct {
 	// target and public preparation-spec adapters. They are supplied by the
 	// node-control/bootstrap owner; a missing adapter leaves a durable operator
 	// blocker and never activates a learner from a guessed manifest.
-	ScalingProvisioner         gateway.NodeProvisioner
-	ScalingReadiness           ScalingNodeReadiness
-	ScalingEnrollment          ScalingEnrollmentBuilder
-	BackupRepositoryPath       string
-	BackupMaxBackups           int
-	BackupMaxArtifacts         int
-	BackupMaxArtifactBytes     uint64
-	BackupMaxDiskBytes         uint64
-	ControllerInterval         time.Duration
-	FrontendDrainGracePeriod   time.Duration
-	DistributedTxnGCInterval   time.Duration
-	DistributedTxnGCRetention  time.Duration
-	DistributedTxnIdleTimeout  time.Duration
-	DistributedTxnReapInterval time.Duration
+	ScalingProvisioner        gateway.NodeProvisioner
+	ScalingReadiness          ScalingNodeReadiness
+	ScalingEnrollment         ScalingEnrollmentBuilder
+	BackupRepositoryPath      string
+	BackupMaxBackups          int
+	BackupMaxArtifacts        int
+	BackupMaxArtifactBytes    uint64
+	BackupMaxDiskBytes        uint64
+	ControllerInterval        time.Duration
+	FrontendDrainGracePeriod  time.Duration
+	DistributedTxnGCInterval  time.Duration
+	DistributedTxnGCRetention time.Duration
+	DistributedTxnIdleTimeout time.Duration
 	// DistributedTxnLease is the lease of an interactive transaction's
 	// replicated record (gateway.DefaultInteractiveTxnLease when zero).
 	// Another gateway may abort a record whose lease expired.
@@ -640,9 +639,6 @@ func (config Config) validate() error {
 	}
 	if config.FrontendDrainGracePeriod < 0 {
 		return fmt.Errorf("%w: FrontendDrainGracePeriod cannot be negative", ErrInvalidConfig)
-	}
-	if config.DistributedTxnReapInterval < 0 {
-		return fmt.Errorf("%w: DistributedTxnReapInterval cannot be negative", ErrInvalidConfig)
 	}
 	if config.DistributedTxnLease < 0 || config.DistributedTxnRecoveryInterval < 0 {
 		return fmt.Errorf("%w: DistributedTxnLease and DistributedTxnRecoveryInterval cannot be negative", ErrInvalidConfig)

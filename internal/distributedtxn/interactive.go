@@ -21,15 +21,9 @@ const (
 	// DefaultIntentConflictRetries bounds intent-resolution retries on a single Read.
 	DefaultIntentConflictRetries = 4
 
-	// DefaultReapInterval caps the automatic background reaper sweep interval
-	// when ReapInterval is unset and IdleTimeout is configured.
-	DefaultReapInterval = time.Second
-
-	minAutoReapInterval = 10 * time.Millisecond
-
 	// DefaultPendingTxnTTL is the default age after which an unresolved PENDING
 	// coordinator decision is considered abandoned and eligible for deterministic
-	// push-abort by competing transactions or the background reaper.
+	// push-abort by competing transactions or recovery.
 	DefaultPendingTxnTTL = 10 * time.Second
 
 	// DefaultContentionWaitTimeout bounds how long a higher-priority transaction
@@ -57,8 +51,8 @@ var (
 	ErrTxnClosed = errors.New("distributed transaction is already closed")
 
 	// ErrTransactionExpired is returned when operating on or committing an
-	// interactive transaction that was aborted by the coordinator reaper after
-	// exceeding its configured IdleTimeout.
+	// interactive transaction that was aborted after it stayed idle for its
+	// configured IdleTimeout.
 	ErrTransactionExpired = errors.New("distributed transaction expired")
 
 	// ErrTxnRestartRequired is returned when a read encounters a version inside
@@ -129,25 +123,24 @@ type InteractiveConfig struct {
 	IntentConflictRetries  int
 
 	// IdleTimeout, when > 0, bounds how long an interactive transaction may
-	// remain open without activity before ReapExpired aborts it. Zero disables
-	// idle expiration. Expiry follows progress, never age: every operation on
-	// the transaction restarts the window, and a transaction in the middle of
-	// an operation or a commit is never reaped, so a statement or commit that
-	// runs for hours is not cut off. There is deliberately no total-lifetime
-	// bound.
+	// remain open without activity. Zero disables idle expiration. Expiry
+	// follows progress, never age: every operation on the transaction
+	// restarts the window, and a transaction in the middle of an operation or
+	// a commit never expires, so a statement or commit that runs for hours is
+	// not cut off. There is deliberately no total-lifetime bound.
+	//
+	// No background task enforces it. An expired transaction is settled
+	// (aborted, unregistered, its locks and any staged intents released) by
+	// the first operation that meets it: its own next call, SafeGCTimestamp,
+	// or a conflicting transaction that meets it as an intent owner.
 	IdleTimeout time.Duration
 
-	// ReapInterval configures the background reaper sweep period used by
-	// StartReaper. When zero, an interval is derived from IdleTimeout,
-	// clamped to [10ms, DefaultReapInterval].
-	ReapInterval time.Duration
-
-	// Now provides the clock used for transaction start/activity timestamps and
-	// background reaper sweeps. When nil, time.Now is used.
+	// Now provides the clock used for transaction start and activity
+	// timestamps and idle expiry. When nil, time.Now is used.
 	Now func() time.Time
 
 	// PendingTxnTTL controls when unresolved PENDING decisions expire for
-	// deterministic push-abort and reaper cleanup. Zero uses DefaultPendingTxnTTL;
+	// deterministic push-abort and recovery. Zero uses DefaultPendingTxnTTL;
 	// negative disables automatic push-abort on PENDING decisions.
 	PendingTxnTTL time.Duration
 
@@ -224,11 +217,6 @@ type InteractiveCoordinator struct {
 	reapedCount   atomic.Uint64
 	backoffJitter atomic.Uint64
 
-	reaperMu     sync.Mutex
-	reaperCancel context.CancelFunc
-	reaperDone   chan struct{}
-	closed       bool
-
 	_ [coordCacheLinePad]byte
 
 	activeShards [activeTxnShards]activeTxnShard
@@ -240,7 +228,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	if cfg.Clock == nil || cfg.Decisions == nil || cfg.Participants == nil {
 		return nil, ErrInvalidConfig
 	}
-	if cfg.IdleTimeout < 0 || cfg.ReapInterval < 0 {
+	if cfg.IdleTimeout < 0 {
 		return nil, ErrInvalidConfig
 	}
 	if cfg.MaxGroups < 0 || cfg.MaxKeys < 0 || cfg.MaxBytes < 0 {
@@ -289,42 +277,105 @@ func (c *InteractiveCoordinator) now() time.Time {
 	return time.Now()
 }
 
-func (c *InteractiveCoordinator) reaperEnabled() bool {
+func (c *InteractiveCoordinator) idleExpiryEnabled() bool {
 	return c != nil && c.cfg.IdleTimeout > 0
 }
 
-func (c *InteractiveCoordinator) effectiveReapInterval() time.Duration {
-	if c.cfg.ReapInterval > 0 {
-		return c.cfg.ReapInterval
-	}
-	minBound := c.cfg.IdleTimeout
-	if minBound <= 0 {
-		return DefaultReapInterval
-	}
-	interval := minBound / 4
-	if interval < minAutoReapInterval {
-		interval = minAutoReapInterval
-	}
-	if interval > DefaultReapInterval {
-		interval = DefaultReapInterval
-	}
-	return interval
-}
-
-func (c *InteractiveCoordinator) isExpiredAt(tx *InteractiveTxn, now time.Time) bool {
-	if uint32(tx.inFlight.Load()) > 0 {
+// idleExpiredAt reports, without locks, whether tx is idle-expired at now
+// and may be settled by someone other than its owner: nothing is in flight,
+// and either an entry already found the idle window spent or it has run
+// out since the last activity. A transaction with work in flight is never
+// expired by another caller; its owner settles it on its own next check.
+func (c *InteractiveCoordinator) idleExpiredAt(tx *InteractiveTxn, now time.Time) bool {
+	v := uint32(tx.inFlight.Load())
+	if v&inFlightCountMask != 0 {
 		// A running operation or statement is progress, however long it
 		// runs without calling the transaction.
 		return false
 	}
-	lifetime := now.Sub(tx.startedAt)
-	if c.cfg.IdleTimeout > 0 {
-		idle := lifetime - time.Duration(tx.lastActivityOffsetNS.Load())
-		if idle >= c.cfg.IdleTimeout {
-			return true
+	if v&inFlightIdleExpired != 0 {
+		return true
+	}
+	idle := now.Sub(tx.startedAt) - time.Duration(tx.lastActivityOffsetNS.Load())
+	return idle >= c.cfg.IdleTimeout
+}
+
+// settleIdleExpired settles tx (registered as id) if it is idle-expired at
+// now and its owner is not inside a call. It reports whether it settled it.
+// The caller saw tx expired under its active shard's lock (which keeps the
+// storage from being recycled while it reads it); this rechecks under
+// tx.mu. A transaction it cannot fence stays registered and is settled
+// later by its owner or another touch.
+func (c *InteractiveCoordinator) settleIdleExpired(ctx context.Context, tx *InteractiveTxn, id uint64, now time.Time) bool {
+	if !tx.tryLockForSettle() {
+		return false
+	}
+	if tx.coord != c || tx.id != id || txnLifecycleState(tx.state.Load()) != txnActive || !c.idleExpiredAt(tx, now) {
+		tx.mu.Unlock()
+		return false
+	}
+	dirty, locked := c.fenceExpiredLocked(tx)
+	tx.mu.Unlock()
+	c.releaseExpired(ctx, id, dirty, locked)
+	return true
+}
+
+// settleIdleExpiredOwner settles the local transaction txnID if it is
+// idle-expired, so a conflicting transaction does not wait on an abandoned
+// one. A transaction of another gateway is never in this map; recovery
+// settles those.
+func (c *InteractiveCoordinator) settleIdleExpiredOwner(ctx context.Context, txnID uint64) bool {
+	if !c.idleExpiryEnabled() || txnID == 0 {
+		return false
+	}
+	shard := &c.activeShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	entry, ok := shard.txns[txnID]
+	if !ok || entry.txn == nil {
+		shard.mu.Unlock()
+		return false
+	}
+	now := c.now()
+	expired := c.idleExpiredAt(entry.txn, now)
+	shard.mu.Unlock()
+	return expired && c.settleIdleExpired(ctx, entry.txn, txnID, now)
+}
+
+// fenceExpiredLocked marks tx expired and unregisters it. tx.mu is held and
+// tx is active. It returns the groups whose staged intents and row locks
+// releaseExpired must release.
+func (c *InteractiveCoordinator) fenceExpiredLocked(tx *InteractiveTxn) (dirtyGroups, lockedGroups []uint64) {
+	if tx.ws != nil && tx.writeKeys > 0 {
+		for i := range tx.ws.groups {
+			if tx.ws.groups[i].activeWrites > 0 {
+				dirtyGroups = append(dirtyGroups, tx.ws.groups[i].groupID)
+			}
+		}
+		if len(dirtyGroups) > 1 {
+			slices.Sort(dirtyGroups)
 		}
 	}
-	return false
+	lockedGroups = tx.collectLockedGroupsLocked(nil)
+	tx.clearLocalStateLocked()
+	tx.state.Store(uint32(txnExpired))
+	c.unregisterActive(tx.id)
+	return dirtyGroups, lockedGroups
+}
+
+// releaseExpired aborts the staged intents and releases the row locks of
+// the expired transaction txnID, under the touching caller's ctx (bounded
+// like any participant call it makes). A release cut short is safe: row
+// locks lapse with their lease, and an intent left by a commit is settled
+// by recovery or by the next reader that meets it.
+func (c *InteractiveCoordinator) releaseExpired(ctx context.Context, txnID uint64, dirtyGroups, lockedGroups []uint64) {
+	if len(dirtyGroups) > 0 {
+		_ = c.resolveAllParticipants(ctx, dirtyGroups, txnID, hlc.Timestamp{}, false)
+	}
+	if len(lockedGroups) > 0 {
+		c.releaseAllRowLocks(ctx, lockedGroups, txnID)
+	}
+	c.cleanupParticipantTxn(txnID)
+	c.reapedCount.Add(1)
 }
 
 func (c *InteractiveCoordinator) advanceNextTxnID(minID uint64) {
@@ -435,13 +486,32 @@ func (c *InteractiveCoordinator) waitForInFlightCommit(ctx context.Context, conf
 	}
 }
 
-// ActiveTxnCount returns the number of currently open interactive transactions.
+// ActiveTxnCount returns the number of currently open interactive
+// transactions. An idle-expired transaction is not counted: it can never
+// operate again, and the next touch settles it.
 func (c *InteractiveCoordinator) ActiveTxnCount() int {
 	n := 0
+	expiry := c.idleExpiryEnabled()
+	var now time.Time
 	for i := range c.activeShards {
 		shard := &c.activeShards[i]
 		shard.mu.Lock()
-		n += len(shard.txns)
+		if !expiry {
+			n += len(shard.txns)
+			shard.mu.Unlock()
+			continue
+		}
+		for _, entry := range shard.txns {
+			if entry.txn != nil {
+				if now.IsZero() {
+					now = c.now()
+				}
+				if c.idleExpiredAt(entry.txn, now) {
+					continue
+				}
+			}
+			n++
+		}
 		shard.mu.Unlock()
 	}
 	return n
@@ -456,8 +526,8 @@ func (c *InteractiveCoordinator) BegunTxnCount() uint64 {
 	return c.nextTxnID.Load()
 }
 
-// ReapedCount returns the total number of interactive transactions aborted by
-// the expiration reaper (monotonically increasing).
+// ReapedCount returns the total number of interactive transactions settled
+// after their idle timeout (monotonically increasing).
 func (c *InteractiveCoordinator) ReapedCount() uint64 {
 	if c == nil {
 		return 0
@@ -482,165 +552,12 @@ func (c *InteractiveCoordinator) cleanupParticipantTxn(txnID uint64) {
 	}
 }
 
-// StartReaper starts an optional background goroutine that periodically sweeps
-// expired transactions via ReapExpiredContext until ctx is canceled or Close is
-// called. Calling StartReaper when IdleTimeout is not
-// configured, when a reaper is already active, or after Close is a no-op.
-func (c *InteractiveCoordinator) StartReaper(ctx context.Context) {
-	if !c.reaperEnabled() {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	c.reaperMu.Lock()
-	if c.closed || c.reaperDone != nil {
-		c.reaperMu.Unlock()
-		return
-	}
-	reaperCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	c.reaperCancel = cancel
-	c.reaperDone = done
-	interval := c.effectiveReapInterval()
-	c.reaperMu.Unlock()
-
-	go func() {
-		defer close(done)
-		defer cancel()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-reaperCtx.Done():
-				return
-			case <-ticker.C:
-				c.ReapExpiredContext(reaperCtx, c.now())
-			}
-		}
-	}()
-}
-
-// Close stops any background reaper started via StartReaper and waits for it to
-// exit. Calling Close multiple times or when no reaper was started is safe.
-func (c *InteractiveCoordinator) Close() error {
-	if c == nil {
-		return nil
-	}
-	c.reaperMu.Lock()
-	c.closed = true
-	cancel := c.reaperCancel
-	done := c.reaperDone
-	c.reaperMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
-	return nil
-}
-
-// ReapExpired identifies active transactions past IdleTimeout at
-// now (skipping any transaction currently mid-Commit), aborts them cleanly,
-// releases any staged participant intents on dirty groups, removes them from the
-// active map so SafeGCTimestamp advances immediately, and marks them expired so
-// subsequent operations return ErrTransactionExpired.
-// Returns the number of transactions reaped during this sweep.
-func (c *InteractiveCoordinator) ReapExpired(now time.Time) int {
-	return c.ReapExpiredContext(context.Background(), now)
-}
-
-// ReapExpiredContext behaves like ReapExpired while propagating ctx to
-// best-effort participant intent cleanup.
-func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now time.Time) int {
-	if !c.reaperEnabled() {
-		return 0
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return 0
-	}
-	if now.IsZero() {
-		now = c.now()
-	}
-
-	// A caller-owned transaction may complete and restart after the
-	// shard lock is released. Retain the identity of this specific cut.
-	type candidate struct {
-		tx *InteractiveTxn
-		id uint64
-	}
-	var candidates []candidate
-	for i := range c.activeShards {
-		shard := &c.activeShards[i]
-		shard.mu.Lock()
-		for id, entry := range shard.txns {
-			tx := entry.txn
-			if tx == nil || txnLifecycleState(tx.state.Load()) != txnActive {
-				continue
-			}
-			if c.isExpiredAt(tx, now) {
-				candidates = append(candidates, candidate{tx, id})
-			}
-		}
-		shard.mu.Unlock()
-	}
-
-	if len(candidates) == 0 {
-		return 0
-	}
-
-	reaped := 0
-	for _, cand := range candidates {
-		tx := cand.tx
-		if ctx.Err() != nil {
-			break
-		}
-		if !tx.tryLockForReap() {
-			continue
-		}
-		if tx.coord != c || tx.id != cand.id || txnLifecycleState(tx.state.Load()) != txnActive || !c.isExpiredAt(tx, now) {
-			tx.mu.Unlock()
-			continue
-		}
-		var dirtyGroups []uint64
-		if tx.ws != nil && tx.writeKeys > 0 {
-			for i := range tx.ws.groups {
-				if tx.ws.groups[i].activeWrites > 0 {
-					dirtyGroups = append(dirtyGroups, tx.ws.groups[i].groupID)
-				}
-			}
-			if len(dirtyGroups) > 1 {
-				slices.Sort(dirtyGroups)
-			}
-		}
-		lockedGroups := tx.collectLockedGroupsLocked(nil)
-		tx.clearLocalStateLocked()
-		tx.state.Store(uint32(txnExpired))
-		c.unregisterActive(cand.id)
-		tx.mu.Unlock()
-
-		if len(dirtyGroups) > 0 {
-			_ = c.resolveAllParticipants(ctx, dirtyGroups, cand.id, hlc.Timestamp{}, false)
-		}
-		if len(lockedGroups) > 0 {
-			c.releaseAllRowLocks(ctx, lockedGroups, cand.id)
-		}
-		c.cleanupParticipantTxn(cand.id)
-		c.reapedCount.Add(1)
-		reaped++
-	}
-	return reaped
-}
-
 // SafeGCTimestamp computes the highest HLC timestamp that is safe for MVCC
 // version garbage collection: no newer than the closed timestamp
 // (now - maxOffset - retentionWindow) and bounded at or below the minimum
-// ReadTS of all currently active transactions.
+// ReadTS of all currently active transactions. It settles, inline, every
+// idle-expired transaction it meets, so an abandoned transaction never pins
+// the horizon.
 // Returns an empty Timestamp when no safe horizon can be established yet.
 func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) hlc.Timestamp {
 	if c == nil || c.cfg.Clock == nil {
@@ -654,24 +571,64 @@ func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) 
 	if maxOff < 0 {
 		maxOff = 0
 	}
-	if now.WallTime <= maxOff || now.WallTime-maxOff <= int64(retentionWindow) {
-		return hlc.Timestamp{}
+	horizon := now.WallTime > maxOff && now.WallTime-maxOff > int64(retentionWindow)
+	var safe hlc.Timestamp
+	if horizon {
+		safe = hlc.Timestamp{WallTime: now.WallTime - maxOff - int64(retentionWindow), Logical: 0}
 	}
-	safe := hlc.Timestamp{WallTime: now.WallTime - maxOff - int64(retentionWindow), Logical: 0}
+	pin := func(readTS hlc.Timestamp) {
+		if readTS.IsEmpty() {
+			horizon = false
+		} else if readTS.Less(safe) {
+			safe = readTS
+		}
+	}
 
+	// An idle-expired transaction must not pin the horizon. It is settled
+	// here, inline, and excluded only once settled: GC is irreversible, so a
+	// transaction this call cannot fence keeps pinning. Settling runs even
+	// when no horizon can be established.
+	expiry := c.idleExpiryEnabled()
+	var wall time.Time
+	if expiry {
+		wall = c.now()
+	}
 	for i := range c.activeShards {
 		shard := &c.activeShards[i]
-		shard.mu.Lock()
-		for _, entry := range shard.txns {
-			if entry.readTS.IsEmpty() {
-				shard.mu.Unlock()
-				return hlc.Timestamp{}
+		settling := expiry
+		for {
+			var (
+				victim   *InteractiveTxn
+				victimID uint64
+				victimTS hlc.Timestamp
+			)
+			shard.mu.Lock()
+			for id, entry := range shard.txns {
+				if settling && victim == nil && entry.txn != nil && c.idleExpiredAt(entry.txn, wall) {
+					victim, victimID, victimTS = entry.txn, id, entry.readTS
+					continue
+				}
+				pin(entry.readTS)
 			}
-			if entry.readTS.Less(safe) {
-				safe = entry.readTS
+			shard.mu.Unlock()
+			if victim == nil {
+				break
 			}
+			if c.settleIdleExpired(context.Background(), victim, victimID, wall) {
+				// Rescan: the settle removed one entry, so this terminates.
+				continue
+			}
+			// Not fenced: it pins like any active transaction, and the
+			// scan above already folded every other entry of this shard.
+			pin(victimTS)
+			break
 		}
-		shard.mu.Unlock()
+		if !horizon && !expiry {
+			return hlc.Timestamp{}
+		}
+	}
+	if !horizon {
+		return hlc.Timestamp{}
 	}
 	return safe
 }
@@ -704,7 +661,8 @@ func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts Begi
 
 // BeginInto starts a transaction in caller-owned storage. Pass a zero value
 // or a completed transaction with no outstanding user references. Never copy
-// or clear dst after first use. A reaper may still reference its mutex.
+// or clear dst after first use. A settling caller may still reference its
+// mutex.
 // Reuse via BeginInto only after all user operations, including commit or
 // rollback, have returned.
 func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOptions, dst *InteractiveTxn) error {
@@ -950,44 +908,6 @@ func (c *InteractiveCoordinator) ReapExpiredDecisions(ctx context.Context) (Reap
 	return report, reapErr
 }
 
-// StartDecisionReaper starts a single background goroutine that periodically
-// runs ReapExpiredDecisions until ctx is canceled or the returned stop function
-// is called. Calling stop cancels the reaper and blocks until the goroutine
-// exits, guaranteeing zero goroutine leaks.
-func (c *InteractiveCoordinator) StartDecisionReaper(ctx context.Context, interval time.Duration) (stop func()) {
-	if interval <= 0 {
-		interval = time.Second
-		if c.cfg.PendingTxnTTL > 0 && c.cfg.PendingTxnTTL/2 < interval {
-			interval = c.cfg.PendingTxnTTL / 2
-		}
-		if interval < 10*time.Millisecond {
-			interval = 10 * time.Millisecond
-		}
-	}
-	reapCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-reapCtx.Done():
-				return
-			case <-ticker.C:
-				_, _ = c.ReapExpiredDecisions(reapCtx)
-			}
-		}
-	}()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			cancel()
-			<-done
-		})
-	}
-}
-
 // ContentionBackoff computes a bounded, jittered exponential backoff duration
 // for retry attempt (0-based) to break hot-key livelock without CPU spinning.
 func (c *InteractiveCoordinator) ContentionBackoff(attempt int, txnID uint64) time.Duration {
@@ -1104,6 +1024,14 @@ func (c *InteractiveCoordinator) resolveAllParticipants(ctx context.Context, gro
 	}
 	return first
 }
+
+// The low half of InteractiveTxn.inFlight: a count of calls and statements
+// in flight, and the flag an entry sets when it ends an idle stretch that
+// already spent the idle timeout.
+const (
+	inFlightCountMask   = 1<<31 - 1
+	inFlightIdleExpired = 1 << 31
+)
 
 type txnLifecycleState uint8
 
@@ -1347,9 +1275,10 @@ type InteractiveTxn struct {
 	startedAt            time.Time
 	lastActivityOffsetNS atomic.Int64
 	// inFlight packs the transaction generation (high 32 bits, from the
-	// ID) with the number of operations and statements in progress (low 32
-	// bits). The idle timeout measures only time with none in flight, and a
-	// stale exit from an earlier use of this recycled object is ignored.
+	// ID) with the number of operations and statements in progress (low 31
+	// bits) and inFlightIdleExpired. The idle timeout measures only time
+	// with none in flight, and a stale exit from an earlier use of this
+	// recycled object is ignored.
 	inFlight atomic.Uint64
 
 	ws *txnWorkspace
@@ -1373,7 +1302,7 @@ func (t *InteractiveTxn) Completed() bool {
 // DetachCompleted drops the coordinator reference before an exclusively
 // owned transaction goes into a reuse pool. A canceled Commit may leave the
 // transaction active. Never publish that storage back to another caller.
-// As with BeginInto, the mutex must survive outstanding reaper candidates.
+// As with BeginInto, the mutex must survive callers that are settling it.
 func (t *InteractiveTxn) DetachCompleted() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1384,15 +1313,44 @@ func (t *InteractiveTxn) DetachCompleted() bool {
 	return true
 }
 
-// Expired reports whether the transaction was aborted by the coordinator
-// reaper after exceeding IdleTimeout.
+// Expired reports whether the transaction expired after it stayed idle for
+// IdleTimeout. It is the owner's touch: a transaction whose idle window is
+// spent is settled here, inline, so the owner's next statement sees the
+// expiry before doing anything. While the window is open it costs one
+// atomic load, or a clock read and a compare when nothing is in flight.
 func (t *InteractiveTxn) Expired() bool {
-	return t != nil && txnLifecycleState(t.state.Load()) == txnExpired
+	if t == nil {
+		return false
+	}
+	switch txnLifecycleState(t.state.Load()) {
+	case txnExpired:
+		return true
+	case txnActive:
+	default:
+		return false
+	}
+	if !t.idleExpiredOwner() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if txnLifecycleState(t.state.Load()) == txnActive && t.idleExpiredLocked() {
+		dirty, locked := t.coord.fenceExpiredLocked(t)
+		t.coord.releaseExpired(context.Background(), t.id, dirty, locked)
+	}
+	return txnLifecycleState(t.state.Load()) == txnExpired
 }
 
 func (t *InteractiveTxn) checkActiveLocked() error {
 	switch txnLifecycleState(t.state.Load()) {
 	case txnActive:
+		if t.idleExpiredLocked() {
+			// The owner met its own expiry: settle it inline. t.mu is
+			// held, so no other caller can fence it meanwhile.
+			dirty, locked := t.coord.fenceExpiredLocked(t)
+			t.coord.releaseExpired(context.Background(), t.id, dirty, locked)
+			return ErrTransactionExpired
+		}
 		// A workspace whose scratch file failed is rollback-only.
 		return t.ws.spillErr()
 	case txnExpired:
@@ -1400,6 +1358,31 @@ func (t *InteractiveTxn) checkActiveLocked() error {
 	default:
 		return ErrTxnClosed
 	}
+}
+
+// idleExpiredLocked reports whether the owner, holding t.mu, finds its
+// transaction idle-expired. Inside a call or statement this is the flag set
+// when that work entered after a spent idle window, an atomic load. Outside
+// one, it is a clock read and a compare.
+func (t *InteractiveTxn) idleExpiredLocked() bool { return t.idleExpiredOwner() }
+
+// idleExpiredOwner is idleExpiredLocked for the owner of an active
+// transaction, which may call it without t.mu: only the owner begins or
+// recycles the transaction, so its fields are stable for it.
+func (t *InteractiveTxn) idleExpiredOwner() bool {
+	c := t.coord
+	if !c.idleExpiryEnabled() {
+		return false
+	}
+	v := uint32(t.inFlight.Load())
+	if v&inFlightIdleExpired != 0 {
+		return true
+	}
+	if v&inFlightCountMask != 0 {
+		return false
+	}
+	idle := c.now().Sub(t.startedAt) - time.Duration(t.lastActivityOffsetNS.Load())
+	return idle >= c.cfg.IdleTimeout
 }
 
 func (t *InteractiveTxn) touchActivityLocked() {
@@ -1427,7 +1410,7 @@ func (t *InteractiveTxn) EnterStatement() uint32 {
 	if t == nil {
 		return 0
 	}
-	return uint32(t.inFlight.Add(1) >> 32)
+	return t.enterInFlight()
 }
 
 // ExitStatement ends a statement begun with EnterStatement and restarts
@@ -1441,14 +1424,59 @@ func (t *InteractiveTxn) ExitStatement(token uint32) {
 
 // enterOp marks an operation that may block outside t.mu (a remote read,
 // scan or lock) as in flight; exitOp ends it and restarts the idle window.
-func (t *InteractiveTxn) enterOp() uint32 { return uint32(t.inFlight.Add(1) >> 32) }
+func (t *InteractiveTxn) enterOp() uint32 { return t.enterInFlight() }
 
 func (t *InteractiveTxn) exitOp(token uint32) { t.exitInFlight(token) }
+
+// exitMaintenance ends a call that keeps the transaction's resources alive
+// (lease renewal) without being progress, so it does not restart the idle
+// window.
+func (t *InteractiveTxn) exitMaintenance(token uint32) {
+	for {
+		cur := t.inFlight.Load()
+		if uint32(cur>>32) != token || uint32(cur)&inFlightCountMask == 0 {
+			return
+		}
+		if t.inFlight.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+// enterInFlight counts one call or statement in flight. The call that ends
+// an idle stretch (count 0 to 1) checks whether the stretch spent the idle
+// timeout, with one clock read; if it did, the transaction already expired
+// and the flag makes the owner's next check settle it instead of reviving
+// it. Nested entries cost one atomic add.
+func (t *InteractiveTxn) enterInFlight() uint32 {
+	v := t.inFlight.Add(1)
+	token := uint32(v >> 32)
+	if uint32(v)&inFlightCountMask != 1 {
+		return token
+	}
+	c := t.coord
+	if !c.idleExpiryEnabled() {
+		return token
+	}
+	idle := c.now().Sub(t.startedAt) - time.Duration(t.lastActivityOffsetNS.Load())
+	if idle < c.cfg.IdleTimeout {
+		return token
+	}
+	for {
+		cur := t.inFlight.Load()
+		if uint32(cur>>32) != token || uint32(cur)&inFlightIdleExpired != 0 {
+			return token
+		}
+		if t.inFlight.CompareAndSwap(cur, cur|inFlightIdleExpired) {
+			return token
+		}
+	}
+}
 
 func (t *InteractiveTxn) exitInFlight(token uint32) {
 	for {
 		cur := t.inFlight.Load()
-		if uint32(cur>>32) != token || uint32(cur) == 0 {
+		if uint32(cur>>32) != token || uint32(cur)&inFlightCountMask == 0 {
 			return
 		}
 		off := int64(t.coord.now().Sub(t.startedAt))
@@ -1464,7 +1492,7 @@ func (t *InteractiveTxn) exitInFlight(token uint32) {
 	}
 }
 
-func (t *InteractiveTxn) tryLockForReap() bool {
+func (t *InteractiveTxn) tryLockForSettle() bool {
 	for range 8 {
 		if txnLifecycleState(t.state.Load()) != txnActive {
 			return false
@@ -1756,6 +1784,11 @@ func (c *InteractiveCoordinator) resolveConflictingIntent(
 ) (bool, error) {
 	if conflictTxnID == 0 {
 		return false, nil
+	}
+	if c.settleIdleExpiredOwner(ctx, conflictTxnID) {
+		// The owner was a local transaction abandoned past its idle
+		// timeout; settling it released what blocked us.
+		return true, nil
 	}
 	rec, found, err := c.cfg.Decisions.GetDecision(ctx, conflictTxnID)
 	if err != nil {

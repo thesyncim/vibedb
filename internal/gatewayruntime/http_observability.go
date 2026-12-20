@@ -561,7 +561,7 @@ func writePrometheusInteractiveTxnMetrics(buf *bytes.Buffer, m InteractiveTxnMet
 	buf.WriteString("# TYPE vibedb_distributed_txn_begun_total counter\n")
 	fmt.Fprintf(buf, "vibedb_distributed_txn_begun_total %d\n", m.Begun)
 
-	buf.WriteString("# HELP vibedb_distributed_txn_reaped_total Cumulative interactive distributed transactions aborted by the expiration reaper.\n")
+	buf.WriteString("# HELP vibedb_distributed_txn_reaped_total Cumulative interactive distributed transactions aborted after their idle timeout.\n")
 	buf.WriteString("# TYPE vibedb_distributed_txn_reaped_total counter\n")
 	fmt.Fprintf(buf, "vibedb_distributed_txn_reaped_total %d\n", m.Reaped)
 }
