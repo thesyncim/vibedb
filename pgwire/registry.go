@@ -225,8 +225,15 @@ func (s *session) applyLimitParam(name, value string) bool {
 	}
 	switch name {
 	case settings.TempFileLimit:
-		s.tempFileLimit = -1
-		if v.Int >= 0 {
+		switch {
+		case v.Int < 0:
+			s.tempFileLimit = -1
+		case v.Int == 0:
+			// PostgreSQL's 0 allows no temporary file at all. The executor
+			// reads a zero quota as its default, so pass the smallest
+			// positive one: no spill run fits in a byte.
+			s.tempFileLimit = 1
+		default:
 			s.tempFileLimit = def.Bytes(v.Int)
 		}
 		s.pushTempFileLimit()

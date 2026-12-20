@@ -1504,6 +1504,7 @@ func (s *session) negotiate(body []byte) error {
 		s.pushWriteLimits()
 	}
 	s.pushTempFileLimit()
+	s.bindRate()
 	if provider, ok := runtime.(BackendActiveRoleProvider); ok {
 		s.activeRoleSet = provider.ActiveRole() != ""
 	}

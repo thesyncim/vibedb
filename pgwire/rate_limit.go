@@ -42,7 +42,14 @@ func (srv *Server) releaseRate(role string, r *roleRate) {
 // detaches it when both are cleared. It runs when a setting changes, never
 // per statement.
 func (s *session) bindRate() {
-	if s.stmtRate == 0 && s.byteRate == 0 {
+	if s.sql == nil {
+		// Startup-packet values arrive before the user is known and the
+		// backend session exists; negotiate binds once both are.
+		return
+	}
+	if (s.stmtRate == 0 && s.byteRate == 0) || s.isSuperuser() {
+		// A superuser is never throttled, as with CONNECTION LIMIT, so a
+		// cluster-wide rate cannot lock out the role that would lift it.
 		s.unbindRate()
 		return
 	}

@@ -64,7 +64,7 @@ OIDs.
 | `vibedb.max_transaction_write_bytes` | Staged key and value bytes of one transaction | `0` (unlimited) | `53400` | cluster `pgwire` |
 | `vibedb.max_statements_per_second` | Statements all sessions of the role start on one gateway | `0` (unlimited) | `53400` | `pgwire` |
 | `vibedb.max_bytes_per_second` | Protocol bytes, sent and received, of all sessions of the role on one gateway | `0` (unlimited) | `53400` | `pgwire` |
-| `temp_file_limit` | Live temporary run files of one statement's sorts and groupings (`ORDER BY`, `GROUP BY`) | `-1` (unlimited) | `53400` | `pgwire` |
+| `temp_file_limit` | Live temporary run files of one statement's sorts and groupings over durable pages (`ORDER BY`, `GROUP BY`); `0` allows none | `-1` (unlimited) | `53400` | `pgwire` |
 | `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
 | `work_mem` | Logical storage for intermediate results of one statement | `64MB`, capped by the server's intermediate bound | `54000` | `pgwire` |
 
@@ -84,13 +84,17 @@ the client chooses how to back off, and the refusal holds until the
 bucket refills. Bytes are counted when they cross the connection and
 charged at the session's next statement, so one large result can put the
 role over its byte rate for the statements that follow. The rates are
-superuser settings, normally set with `ALTER ROLE ... SET`. A session
-that sets one is throttled like any other: wait for the bucket to
-refill before you `RESET` it.
+superuser settings, normally set with `ALTER ROLE ... SET`, and like
+`CONNECTION LIMIT` they never throttle a superuser, so a cluster-wide
+rate cannot lock out the role that would lift it. Without roles the
+single user is a superuser, so rates apply only to non-superuser roles.
+Rates and connection limits are counted on each gateway, not across
+the cluster.
 
 `temp_file_limit` counts the sorted runs that `ORDER BY` and `GROUP BY`
-spill, including the old and new runs that coexist during a merge. It
-does not yet count the other spill files listed under
+spill when they read durable pages, including the old and new runs that
+coexist during a merge. Rows still in memory are sorted and grouped in
+memory, under `work_mem`, without temporary files. It does not yet count the other spill files listed under
 [Work that can spill](#work-that-can-spill) or a cluster transaction's
 workspace scratch.
 
