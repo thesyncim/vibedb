@@ -402,6 +402,13 @@ func (c *Table) stagePrimaryBatchLocked(
 func (c *Table) stagePrimaryBatchConditionalLocked(
 	batch *WriteBatch,
 ) (stagedPrimaryBatch, error) {
+	// Conditional planners read the physical root directly. Fold a pending
+	// point-write suffix before they assign the next journal generation.
+	if c.packedLogicalCutPending() {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationSnapshot); err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+	}
 	return c.stagePrimaryBatchForJournalLocked(batch, true)
 }
 

@@ -114,12 +114,26 @@ redo journal and any `.txstage` file together.
 ### What a snapshot keeps
 
 A snapshot can retain an old generation after the writer publishes another
-one. Each publication carries its complete root, file bounds and free-log
+one. Each physical publication carries its complete root, file bounds and free-log
 head. These records contain no pointers for the garbage collector to scan.
-The writer allocates them in groups of 16 and never overwrites a published
+The writer allocates them in groups of 17 and never overwrites a published
 record. Measure the heap cost with
 `go test ./store/durable -run '^$' -bench '^BenchmarkFilePublication$' -benchmem`.
 The rounded allocation count can be zero while bytes per operation are positive.
+
+For eligible synchronous row tables, a point insert, update or delete
+can reuse the physical root. The writer syncs the journal first, then
+publishes the new generation and the change in row count together in
+one atomic word. The count is relative to the physical root, so a
+replacement after an insert still includes that insert. A snapshot
+folds pending changes into a new physical root. Readers holding the old
+root keep their view.
+
+This path requires a schema and excludes unique indexes, sealed journals
+and opaque values. A full overlay or a change that cannot fit the packed
+representation still needs a physical publication. Use
+`BenchmarkSyncCutInsert` to measure a short insert burst separately from
+the cost of a physical publication.
 
 ## A transaction across tables
 

@@ -2403,15 +2403,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if !found {
 		nextRoot.DocumentCount++
 	}
-	// A journaled replacement changes neither the physical root nor the
-	// document count. Publish the logical generation with the same atomic
-	// cut as concurrent writers, after sync and after installing both indexes.
-	// Inserts still publish a new state that includes the new count.
-	var nextState *fileStoreState
-	cut, packed := packFileLogicalCut(generation, 0)
-	if !packed || !found || !c.useSyncReplacementCut() {
-		nextState = c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
-	}
+	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
@@ -2422,13 +2414,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if !found && leafWasEmpty && router.ClearEmpty(route) {
 		c.removePrimaryEmptyLeaf()
 	}
-	if nextState == nil {
-		c.pageValidator.advanceGeneration(generation)
-		c.logicalCut.Store(cut)
-	} else {
-		c.pageValidator.update(nextState)
-		c.publishFileState(nextState)
-	}
+	c.publishOverlayState(nextState, cut, generation)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	return true, !found, false, nil
@@ -2562,7 +2548,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	nextRoot := state.root
 	nextRoot.Generation = generation
 	nextRoot.DocumentCount--
-	nextState := c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
+	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
@@ -2573,8 +2559,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	if becomesEmpty && router.MarkEmpty(route) {
 		c.primaryEmptyLeaves.Add(1)
 	}
-	c.pageValidator.update(nextState)
-	c.publishFileState(nextState)
+	c.publishOverlayState(nextState, cut, generation)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	return true, true, false, nil
@@ -2630,4 +2615,31 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 		c.primaryPendingParents = append(c.primaryPendingParents, pending)
 	}
 	return nil
+}
+
+// A journal sync protects the overlay before publication. Keep the physical
+// base immutable and pack the cumulative count difference with the generation.
+// When either field overflows, publish the complete logical root instead.
+func (c *Table) prepareOverlayPublication(state *fileStoreState, root storeio.StateRoot) (*fileStoreState, uint64) {
+	if c.useSyncPointCut() {
+		base := c.state.Load().root.DocumentCount
+		delta := int(root.DocumentCount - base)
+		if count, ok := fileLogicalDocumentCount(base, delta); ok && count == root.DocumentCount {
+			if cut, ok := packFileLogicalCut(root.Generation, delta); ok {
+				return nil, cut
+			}
+		}
+	}
+	return c.nextFileState(root, state.fileEnd, state.freeHead), 0
+}
+
+// Called under snapshotGate and the reader fence after the router and indexes agree.
+func (c *Table) publishOverlayState(state *fileStoreState, cut, generation uint64) {
+	if state == nil {
+		c.pageValidator.advanceGeneration(generation)
+		c.logicalCut.Store(cut)
+		return
+	}
+	c.pageValidator.update(state)
+	c.publishFileState(state)
 }

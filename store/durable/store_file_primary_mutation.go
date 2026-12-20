@@ -730,8 +730,8 @@ func (c *Table) validatePrimarySchema(src []byte) error {
 // These writes already sync the recovery journal under writer. Keep the
 // physical state immutable until the next fold. Recovery, online index work
 // and exceptional operations retain their established publication path.
-func (c *Table) useSyncReplacementCut() bool {
-	return c.syncReplacementCuts && c.packedLogicalCutEnabled() && c.syncJournalLane() &&
+func (c *Table) useSyncPointCut() bool {
+	return c.syncPointCuts && c.packedLogicalCutEnabled() && c.syncJournalLane() &&
 		!c.journalBypass && !c.journalReplaying && !c.onlineIndexBuild.Load() &&
 		c.primaryTailSplit == nil && len(c.primaryPendingParents) == 0
 }
@@ -739,8 +739,8 @@ func (c *Table) useSyncReplacementCut() bool {
 // Try another journaled mutation on the current logical generation. Any
 // pressure, including the need to grow the journal, rejoins the ordinary
 // checkpoint path. The borrowed view cannot escape to an installed state.
-func (c *Table) putOnSyncCut(key, src []byte, canonicalReady bool) (bool, bool, error) {
-	if !c.useSyncReplacementCut() || !c.journal.Fits(c.options.MaxKeyBytes, max(c.options.InlineValueBytes, len(src))) {
+func (c *Table) mutateOnSyncCut(key, src []byte, canonicalReady, deleting bool) (bool, bool, error) {
+	if !c.useSyncPointCut() || !c.journal.Fits(c.options.MaxKeyBytes, max(c.options.InlineValueBytes, len(src))) {
 		return false, false, nil
 	}
 	view, ok := c.writerLogicalView()
@@ -759,6 +759,10 @@ func (c *Table) putOnSyncCut(key, src []byte, canonicalReady bool) (bool, bool, 
 		return false, false, err
 	}
 	defer lease.Release()
+	if deleting {
+		handled, deleted, _, err := c.tryPrimaryUnifiedOverlayDelete(&current, route, &lease, key)
+		return handled, deleted, err
+	}
 	handled, created, _, err := c.tryPrimaryUnifiedOverlayPut(&current, route, &lease, key, src, canonicalReady)
 	return handled, created, err
 }
@@ -844,7 +848,7 @@ retryAfterUnifiedFold:
 	// physical state so every mature path below can continue to use root fields
 	// as its transaction base without learning a second metadata model.
 	if c.packedLogicalCutPending() {
-		if handled, inserted, err := c.putOnSyncCut(key, src, canonicalReady); handled || err != nil {
+		if handled, inserted, err := c.mutateOnSyncCut(key, src, canonicalReady, false); handled || err != nil {
 			return inserted, err
 		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
@@ -1210,6 +1214,9 @@ func (c *Table) deletePrimary(
 	}
 retryAfterUnifiedDeleteFold:
 	if c.packedLogicalCutPending() {
+		if handled, deleted, err := c.mutateOnSyncCut(key, nil, false, true); handled || err != nil {
+			return deleted, err
+		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 			return false, err
 		}

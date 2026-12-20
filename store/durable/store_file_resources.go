@@ -285,7 +285,7 @@ func newTableResources(
 		)
 	}
 	collection := &Table{
-		syncReplacementCuts: options.Durability == DurabilitySync && options.Table.Schema != nil &&
+		syncPointCuts: options.Durability == DurabilitySync && options.Table.Schema != nil &&
 			!options.OpaqueValues && len(options.uniqueIndexIDs) == 0 && len(options.ColumnarCols) == 0 &&
 			options.SealedRecoveryJournalBytes == 0,
 		file: file, options: options, storeID: storeID, committer: committer, cache: cache,

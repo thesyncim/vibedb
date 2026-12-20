@@ -73,11 +73,11 @@ const (
 // copy-out buffers.
 type Table struct {
 	// Set at construction, before any readers can observe the first root.
-	syncReplacementCuts bool
-	file                *os.File
-	writerLocked        bool
-	options             normalizedFileStoreOptions
-	storeID             [16]byte
+	syncPointCuts bool
+	file          *os.File
+	writerLocked  bool
+	options       normalizedFileStoreOptions
+	storeID       [16]byte
 	// physicalHighWater is the complete page-aligned main-file prefix whose
 	// physical allocation has been strictly proved and synced. It is writer
 	// protected and remains zero for elastic tables.
