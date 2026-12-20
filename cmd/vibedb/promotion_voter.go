@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -222,10 +223,39 @@ func (v *remoteVoter) seed(c devClusterManifest, i int) error {
 	}
 	// Persist before the receiver may start Raft. Never recreate a lost
 	// member under its prior identity after it could have voted.
-	if e = dbimage.Replace(receipt, sum[:]); e != nil {
-		return e
+	return confirmVoterReceipt(receipt, sum)
+}
+
+// A previous supervisor may have exited between rename and directory sync.
+// Re-establish durability before admission even if the bytes already match.
+func confirmVoterReceipt(path string, sum [sha256.Size]byte) error {
+	previous, err := dbimage.ReadFile(path, sha256.Size)
+	if errors.Is(err, os.ErrNotExist) {
+		return dbimage.Replace(path, sum[:])
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(previous, sum[:]) {
+		return errors.New("retained voter receipt mismatch")
+	}
+	return syncDevDir(filepath.Dir(path))
+}
+
+func voterCanResume(prior, next *dbimage.Job) bool {
+	if prior.ID != next.ID || prior.Online != next.Online || !prior.RaftTail || !next.RaftTail ||
+		!slices.Equal(prior.Schemas, next.Schemas) || !bytes.Equal(prior.Procedures, next.Procedures) {
+		return false
+	}
+	// A prepared receiver may have missed any number of Raft advances.
+	// Once active, the final cut is immutable even across supervisor restarts.
+	switch prior.Phase {
+	case "prepared":
+		return next.Phase == "prepared" || next.Phase == "active"
+	case "active":
+		return next.Phase == "active" && prior.CaughtUp == next.CaughtUp && prior.Pending == "" && next.Pending == ""
+	}
+	return false
 }
 
 func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) error {
@@ -436,10 +466,14 @@ func receivePromotionVoter(root, binary string, number int) error {
 			return e
 		}
 		prior, e := dbimage.ReadJob(root)
-		if e != nil || prior.ID != job.ID || prior.Online != job.Online || prior.Phase == "active" && job.Phase != "active" {
+		if e != nil || !voterCanResume(&prior, &job) {
 			return errors.Join(errors.New("wrong retained voter"), e)
 		}
 		if e = check(root); e != nil {
+			return e
+		}
+		// The previous receiver could have died just after publishing root.
+		if e = syncDevDir(parent); e != nil {
 			return e
 		}
 		if _, e = os.Stdout.Write([]byte{'R'}); e != nil {
@@ -475,7 +509,7 @@ func receivePromotionVoter(root, binary string, number int) error {
 	go func() {
 		active, err := readVoterJob(os.Stdin, root)
 		if err == nil {
-			if active.ID != job.ID || active.Online != job.Online || active.Phase != "active" || active.Pending != "" || !active.RaftTail || active.Completed != 3*len(job.Schemas) || !bytes.Equal(job.Procedures, active.Procedures) {
+			if !voterCanResume(&job, &active) || active.Phase != "active" || active.Pending != "" || active.Completed != 3*len(job.Schemas) {
 				err = errors.New("invalid voter activation")
 			} else if err = savePromotion(active); err == nil {
 				if _, err = gate.Write([]byte{1}); err == nil {

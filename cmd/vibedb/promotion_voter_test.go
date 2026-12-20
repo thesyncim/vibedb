@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/snapshot"
 )
 
@@ -293,5 +294,50 @@ func TestVoterSenderRejectsLinkedKey(t *testing.T) {
 	}
 	if err := writeVoterFiles(io.Discard, src, c, 1); err == nil {
 		t.Fatal("followed linked key")
+	}
+}
+
+func TestVoterRestartReceipt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "receipt")
+	sum := [32]byte{1}
+	for range 2 {
+		if err := confirmVoterReceipt(path, sum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if confirmVoterReceipt(path, [32]byte{2}) == nil {
+		t.Fatal("replaced existing identity")
+	}
+	if err := confirmVoterReceipt(path, sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, sum[:31], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if confirmVoterReceipt(path, sum) == nil {
+		t.Fatal("accepted truncated receipt")
+	}
+}
+
+func TestVoterRestartFinalCut(t *testing.T) {
+	seed := dbimage.Job{ID: "a", Online: "base", Phase: "prepared", RaftTail: true, Schemas: []string{"items"}}
+	active := seed
+	active.CaughtUp = "final"
+	active.Phase = "active"
+	if !voterCanResume(&seed, &active) || !voterCanResume(&active, &active) {
+		t.Fatal("rejected valid resume")
+	}
+	if voterCanResume(&active, &seed) {
+		t.Fatal("regressed to prepared")
+	}
+	other := active
+	other.CaughtUp = "different"
+	if voterCanResume(&active, &other) {
+		t.Fatal("changed final cut")
+	}
+	other = active
+	other.Schemas = []string{"other"}
+	if voterCanResume(&seed, &other) {
+		t.Fatal("substituted schema")
 	}
 }

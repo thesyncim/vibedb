@@ -75,7 +75,12 @@ Before a voter can campaign, its receiver installs an isolated seed,
 verifies the SHA-256 checksum over the entire transfer, checks the serving
 manifest, syncs its files and publishes the directory.
 The supervisor saves a receipt before admitting that voter. A restart
-with the same job ID, base and manifest reuses the remote disk. The
+reuses the remote disk only when the job ID, base, schema, procedures
+and manifest still match. An active voter also requires the same final
+cut. On restart, the receiver syncs the directory containing the published
+seed and the supervisor syncs the directory containing the receipt before
+Raft can start. This covers a crash between rename and directory sync.
+A damaged or conflicting receipt stops admission. The
 receiver refuses to initialize from an old seed after admission when
 the remote directory is missing. Never delete receipts to force a retry.
 
