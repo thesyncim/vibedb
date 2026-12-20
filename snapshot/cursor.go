@@ -98,6 +98,13 @@ func (s Source) openCursor(ctx context.Context, root string, applied Position) (
 	if e = initSnapshotRoot(abs); e == nil {
 		e = bindSnapshotSource(abs, binding, c.peer.url, time.Second)
 	}
+	if e == nil && c.local != nil {
+		var ok bool
+		ok, e = c.resumePublisher(ctx)
+		if ok {
+			return c, nil
+		}
+	}
 	if e == nil {
 		e = c.rebase(ctx, applied)
 	}
@@ -566,6 +573,10 @@ func (c *Cursor) Close() error {
 	defer c.step.Unlock()
 	if c.unlock == nil {
 		return nil
+	}
+	if c.local != nil && c.fault == nil && c.log.f != nil {
+		// Best effort only. Explicit Checkpoint reports persistence failures.
+		_ = c.checkpoint(context.Background())
 	}
 	c.closeResponse()
 	c.publish(true)

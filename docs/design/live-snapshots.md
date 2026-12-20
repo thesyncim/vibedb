@@ -207,8 +207,25 @@ the whole cut in one frame. A cut can therefore carry more than 22 MiB
 of original records across several tables. If packing is insufficient,
 the publisher can [stream the cut to the WAL](#oversized-cuts). Recycling,
 schema or job changes and a full destination journal can still force a
-new base snapshot. Reopening the publisher also takes a new snapshot. Use cursors at both ends. The snapshot CLI and `Source.Run`
-mirror base versions only.
+new base snapshot. Use cursors at both ends. The snapshot CLI and
+`Source.Run` mirror base versions only.
+
+### Restart a local publisher
+
+After draining the backlog, call `publisher.Checkpoint(ctx)` and check its
+error. It saves the source journal positions and the matching WAL position
+in `.publisher-v1` under the publisher root. It reads the retained journal
+prefixes while holding the source write gates. Pick a checkpoint interval
+that fits your write latency budget. `Next` does no extra sync. `Close`
+attempts a final checkpoint but does not report checkpoint errors.
+
+Reopen with the same source, name and directory. The publisher checks
+the WAL chain and verifies the catalog, job revision, marker and journal
+prefixes. A single recovery rotation is acceptable when the retained
+records still prove the exact folded generation and sequence. A missing
+or damaged checkpoint, overwritten prefix or WAL that advanced past
+the saved position requires a fresh seed. The checkpoint file is limited
+to 4 MiB. WAL corruption still fails the open.
 
 ## Tests that pin this behaviour
 
