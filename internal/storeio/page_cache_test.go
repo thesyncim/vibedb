@@ -1368,11 +1368,13 @@ func TestPageCacheFrameControlIsPointerFree(t *testing.T) {
 	}
 	assertPointerFree(t, reflect.TypeFor[atomic.Uint32]())
 	assertPointerFree(t, reflect.TypeFor[pageCacheRingLoad]())
-	linkType := reflect.TypeFor[pageCacheBlockLink]()
-	assertPointerFree(t, linkType)
-	if linkType.Size() != 12 {
-		t.Fatalf("pageCacheBlockLink is %d bytes, want 12", linkType.Size())
+	narrow, wide := reflect.TypeFor[pageCacheBlockLink[uint16]](), reflect.TypeFor[pageCacheBlockLink[uint32]]()
+	assertPointerFree(t, narrow)
+	assertPointerFree(t, wide)
+	if narrow.Size() != 4 || wide.Size() != 8 {
+		t.Fatalf("link sizes = %d and %d", narrow.Size(), wide.Size())
 	}
+
 }
 
 func TestPageCacheBlockAllocatorExactSpanRoundTrips(t *testing.T) {
@@ -1389,7 +1391,7 @@ func TestPageCacheBlockAllocatorExactSpanRoundTrips(t *testing.T) {
 		if got := blocks.zoneClasses[0]; got != pageCacheBlockUnassigned {
 			t.Fatalf("put(%d) zone class = %d, want unassigned", span, got)
 		}
-		if got := blocks.links[0].span; got != 16 {
+		if got := blocks.spans[0]; got != 16 {
 			t.Fatalf("put(%d) restored run length %d, want 16", span, got)
 		}
 	}
@@ -1403,7 +1405,7 @@ func TestPageCacheBlockAllocatorExactSpanRoundTrips(t *testing.T) {
 	if got := partial.zoneClasses[2]; got != pageCacheBlockUnassigned {
 		t.Fatalf("partial zone reset class = %d, want unassigned", got)
 	}
-	if got := partial.links[32].span; got != 5 {
+	if got := partial.spans[32]; got != 5 {
 		t.Fatalf("partial zone restored run length %d, want 5", got)
 	}
 }
@@ -1414,7 +1416,7 @@ func TestPageCacheBlockAllocatorFilesExactSplitRemainders(t *testing.T) {
 	if !ok || first != 0 {
 		t.Fatalf("take(5) = (%d,%v), want (0,true)", first, ok)
 	}
-	if got := blocks.links[5].span; got != 11 {
+	if got := blocks.spans[5]; got != 11 {
 		t.Fatalf("first remainder length = %d, want 11", got)
 	}
 	if got := blocks.head(pageCacheBlockLarge, 11); got != 5 {
@@ -1424,7 +1426,7 @@ func TestPageCacheBlockAllocatorFilesExactSplitRemainders(t *testing.T) {
 	if !ok || second != 5 {
 		t.Fatalf("take(6) = (%d,%v), want (5,true)", second, ok)
 	}
-	if got := blocks.links[11].span; got != 5 {
+	if got := blocks.spans[11]; got != 5 {
 		t.Fatalf("second remainder length = %d, want 5", got)
 	}
 	third, ok := blocks.take(5)
@@ -1449,7 +1451,7 @@ func TestPageCacheBlockAllocatorThreeWayCoalescing(t *testing.T) {
 	blocks.put(allocated[0], 4)
 	blocks.put(allocated[2], 4)
 	blocks.put(allocated[1], 4)
-	if got := blocks.links[0].span; got != 12 {
+	if got := blocks.spans[0]; got != 12 {
 		t.Fatalf("three-way merged run length = %d, want 12", got)
 	}
 	index, ok := blocks.take(12)
@@ -1461,7 +1463,7 @@ func TestPageCacheBlockAllocatorThreeWayCoalescing(t *testing.T) {
 	if got := blocks.zoneClasses[0]; got != pageCacheBlockUnassigned {
 		t.Fatalf("fully coalesced zone class = %d, want unassigned", got)
 	}
-	if got := blocks.links[0].span; got != 16 {
+	if got := blocks.spans[0]; got != 16 {
 		t.Fatalf("fully coalesced run length = %d, want 16", got)
 	}
 }
@@ -2201,12 +2203,37 @@ func newPageCacheTestPage(
 }
 
 func newPageCacheBlocks(slots, maxSpan int) pageCacheBlocks {
-	blocks := pageCacheBlocks{
-		heads:       make([]uint32, int(pageCacheBlockClassCount)*maxSpan),
-		links:       make([]pageCacheBlockLink, slots),
-		zoneClasses: make([]pageCacheBlockClass, (slots+maxSpan-1)/maxSpan),
-		zoneSlots:   uint32(maxSpan),
+	var cache PageCache
+	cache.initDirectory(slots, maxSpan)
+	return cache.blocks
+}
+
+func TestPageCacheRunLinkWidthBoundary(t *testing.T) {
+	for _, slots := range []int{65535, 65536, 65537} {
+		blocks := newPageCacheBlocks(slots, 1)
+		if (blocks.narrow != nil) != (slots <= 65535) || len(blocks.narrow)+len(blocks.wide) != slots {
+			t.Fatalf("slots=%d narrow=%d wide=%d", slots, len(blocks.narrow), len(blocks.wide))
+		}
+		// Remove the middle and tail, then make the highest address a head.
+		middle := slots / 2
+		blocks.takeAt(middle)
+		blocks.takeAt(slots - 1)
+		blocks.put(middle, 1)
+		blocks.put(slots-1, 1)
+		check := func(want int) {
+			if got, ok := blocks.take(1); !ok || got != want {
+				t.Fatalf("slots=%d take = %d,%v want %d", slots, got, ok, want)
+			}
+		}
+		check(slots - 1)
+		check(middle)
+		for i := 0; i < slots-1; i++ {
+			if i != middle {
+				check(i)
+			}
+		}
+		if _, ok := blocks.take(1); ok {
+			t.Fatalf("slots=%d duplicate run", slots)
+		}
 	}
-	blocks.init(maxSpan)
-	return blocks
 }

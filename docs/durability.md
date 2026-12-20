@@ -233,6 +233,12 @@ bases checkpoint the group before reading its files.
 
 ### When the page cache fills
 
+The resident budget covers page data. The cache also tracks free space
+in a separate directory. For each allocation slot, the free list uses
+one byte for the run length and two links. That costs 5 bytes per slot
+through 65,535 slots and 9 bytes per slot for larger caches. Frame records,
+dirty tracking and the lookup table use additional memory.
+
 A page stays pinned until its generation is durable. A writer that
 cannot place a page first waits for generations already handed to the
 committer and retries once. Buffered and journal-backed paths instead

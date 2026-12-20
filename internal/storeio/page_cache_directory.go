@@ -17,7 +17,7 @@ type pageCacheDirectory struct {
 // dry run and binding pass share the exact same layout. normalized bounds
 // the number of slots by MaxInt/PageSize. Even the smallest physical page
 // exceeds the sum of all per-slot metadata and alignment padding.
-func cacheRegion[T pageCacheFrame | atomic.Uint32 | uint32 | uint64 | uint16 | pageCacheBlockLink | pageCacheBlockClass](d *pageCacheDirectory, count int) []T {
+func cacheRegion[T pageCacheFrame | atomic.Uint32 | uint32 | uint64 | uint16 | uint8 | pageCacheBlockLink[uint16] | pageCacheBlockLink[uint32] | pageCacheBlockClass](d *pageCacheDirectory, count int) []T {
 	var element T
 	start := d.offset
 	d.offset += (int(unsafe.Sizeof(element))*count + 7) / 8
@@ -46,7 +46,12 @@ func (c *PageCache) initDirectory(slots, span int) {
 		c.dirtyOpenZones = cacheRegion[uint64](d, (zones+63)/64)
 		c.evictionScratch = cacheRegion[uint32](d, span)
 		c.blocks.heads = cacheRegion[uint32](d, int(pageCacheBlockClassCount)*span)
-		c.blocks.links = cacheRegion[pageCacheBlockLink](d, slots)
+		c.blocks.spans = cacheRegion[uint8](d, slots)
+		if slots <= 1<<16-1 {
+			c.blocks.narrow = cacheRegion[pageCacheBlockLink[uint16]](d, slots)
+		} else {
+			c.blocks.wide = cacheRegion[pageCacheBlockLink[uint32]](d, slots)
+		}
 		c.blocks.zoneClasses = cacheRegion[pageCacheBlockClass](d, zones)
 	}
 	var size pageCacheDirectory

@@ -13,14 +13,10 @@ const (
 	pageCacheBlockClassCount
 )
 
-// pageCacheBlockLink is the intrusive control record for one free-run head.
-// It contains no Go pointers and exists once per cache allocation quantum, not
-// once per database page. Non-head slots and allocated heads use span zero.
-type pageCacheBlockLink struct {
-	next uint32
-	prev uint32
-	span uint8
-	_    [3]byte
+// Links are one-based so zero means absent at either width. A cache
+// with 65,535 slots can represent its last slot as 65,535.
+type pageCacheBlockLink[T uint16 | uint32] struct {
+	next, prev T
 }
 
 // pageCacheBlocks is a bounded exact-span run allocator for the cache arena.
@@ -29,15 +25,19 @@ type pageCacheBlockLink struct {
 type pageCacheBlocks struct {
 	// heads is class-major: each class owns one intrusive free-list head for
 	// every exact run length from one through zoneSlots.
-	heads           []uint32
-	links           []pageCacheBlockLink
+	heads []uint32
+	// Only free-run heads have a nonzero span. Exactly one link array
+	// is present. Scanning a zone needs only the contiguous span bytes.
+	spans           []uint8
+	narrow          []pageCacheBlockLink[uint16]
+	wide            []pageCacheBlockLink[uint32]
 	zoneClasses     []pageCacheBlockClass
 	zoneSlots       uint32
 	crossClassTakes uint64
 }
 
 func (blocks *pageCacheBlocks) init(maxSpan int) {
-	slots := len(blocks.links)
+	slots := len(blocks.spans)
 	blocks.zoneSlots = uint32(maxSpan)
 	for index := range blocks.heads {
 		blocks.heads[index] = pageCacheNoBlock
@@ -90,7 +90,7 @@ func (b *pageCacheBlocks) takeAt(index int) {
 	zone := at / b.zoneSlots
 	head, span := pageCacheNoBlock, uint8(0)
 	for candidate := zone * b.zoneSlots; candidate <= at; candidate++ {
-		if runSpan := b.links[candidate].span; runSpan != 0 &&
+		if runSpan := b.spans[candidate]; runSpan != 0 &&
 			candidate+uint32(runSpan) > at {
 			head, span = candidate, runSpan
 			break
@@ -122,12 +122,12 @@ func (b *pageCacheBlocks) put(index, span int) {
 	mergedSpan := uint8(span)
 	zone := current / b.zoneSlots
 	zoneStart := zone * b.zoneSlots
-	zoneEnd := min(zoneStart+b.zoneSlots, uint32(len(b.links)))
+	zoneEnd := min(zoneStart+b.zoneSlots, uint32(len(b.spans)))
 
 	var previous uint32
 	hasPrevious := false
 	for candidate := zoneStart; candidate < current; candidate++ {
-		candidateSpan := b.links[candidate].span
+		candidateSpan := b.spans[candidate]
 		if candidateSpan != 0 && candidate+uint32(candidateSpan) == current {
 			previous = candidate
 			hasPrevious = true
@@ -135,7 +135,7 @@ func (b *pageCacheBlocks) put(index, span int) {
 		}
 	}
 	if hasPrevious {
-		previousSpan := b.links[previous].span
+		previousSpan := b.spans[previous]
 		b.remove(previous, previousSpan)
 		current = previous
 		mergedSpan += previousSpan
@@ -143,7 +143,7 @@ func (b *pageCacheBlocks) put(index, span int) {
 
 	next := current + uint32(mergedSpan)
 	if next < zoneEnd {
-		if nextSpan := b.links[next].span; nextSpan != 0 {
+		if nextSpan := b.spans[next]; nextSpan != 0 {
 			b.remove(next, nextSpan)
 			mergedSpan += nextSpan
 		}
@@ -191,9 +191,9 @@ func (b *pageCacheBlocks) setZoneClass(zone uint32, class pageCacheBlockClass) {
 		return
 	}
 	start := zone * b.zoneSlots
-	end := min(start+b.zoneSlots, uint32(len(b.links)))
+	end := min(start+b.zoneSlots, uint32(len(b.spans)))
 	for index := start; index < end; index++ {
-		span := b.links[index].span
+		span := b.spans[index]
 		if span == 0 {
 			continue
 		}
@@ -203,14 +203,18 @@ func (b *pageCacheBlocks) setZoneClass(zone uint32, class pageCacheBlockClass) {
 	b.zoneClasses[zone] = class
 }
 
+func (b *pageCacheBlocks) listIndex(class pageCacheBlockClass, span uint8) int {
+	return int(class)*int(b.zoneSlots) + int(span) - 1
+}
+
 func (b *pageCacheBlocks) head(class pageCacheBlockClass, span uint8) uint32 {
-	return b.heads[int(class)*int(b.zoneSlots)+int(span)-1]
+	return b.heads[b.listIndex(class, span)]
 }
 
 func (b *pageCacheBlocks) setHead(
 	class pageCacheBlockClass, span uint8, index uint32,
 ) {
-	b.heads[int(class)*int(b.zoneSlots)+int(span)-1] = index
+	b.heads[b.listIndex(class, span)] = index
 }
 
 func (b *pageCacheBlocks) add(index uint32, span uint8) {
@@ -221,13 +225,20 @@ func (b *pageCacheBlocks) addClass(
 	index uint32, span uint8, class pageCacheBlockClass,
 ) {
 	head := b.head(class, span)
-	b.links[index] = pageCacheBlockLink{
-		next: head, prev: pageCacheNoBlock, span: span,
-	}
-	if head != pageCacheNoBlock {
-		b.links[head].prev = index
+	b.spans[index] = span
+	if b.narrow != nil {
+		prependRun(b.narrow, index, head)
+	} else {
+		prependRun(b.wide, index, head)
 	}
 	b.setHead(class, span, index)
+}
+
+func prependRun[T uint16 | uint32](links []pageCacheBlockLink[T], index, head uint32) {
+	links[index] = pageCacheBlockLink[T]{next: T(head + 1)}
+	if head != pageCacheNoBlock {
+		links[head].prev = T(index + 1)
+	}
 }
 
 func (b *pageCacheBlocks) remove(index uint32, span uint8) {
@@ -237,19 +248,27 @@ func (b *pageCacheBlocks) remove(index uint32, span uint8) {
 func (b *pageCacheBlocks) removeClass(
 	index uint32, span uint8, class pageCacheBlockClass,
 ) {
-	link := &b.links[index]
-	if link.span != span {
+	if b.spans[index] != span {
 		panic("storeio: page-cache free-run invariant")
 	}
-	if link.prev == pageCacheNoBlock {
-		b.setHead(class, span, link.next)
+	b.spans[index] = 0
+	if b.narrow != nil {
+		unlinkRun(b.narrow, index, &b.heads[b.listIndex(class, span)])
 	} else {
-		b.links[link.prev].next = link.next
+		unlinkRun(b.wide, index, &b.heads[b.listIndex(class, span)])
 	}
-	if link.next != pageCacheNoBlock {
-		b.links[link.next].prev = link.prev
+}
+
+// The span byte invalidates this link. prependRun overwrites both
+// fields before another run at this index can become reachable.
+func unlinkRun[T uint16 | uint32](links []pageCacheBlockLink[T], index uint32, head *uint32) {
+	link := links[index]
+	if link.prev == 0 {
+		*head = uint32(link.next) - 1
+	} else {
+		links[link.prev-1].next = link.next
 	}
-	*link = pageCacheBlockLink{
-		next: pageCacheNoBlock, prev: pageCacheNoBlock,
+	if link.next != 0 {
+		links[link.next-1].prev = link.prev
 	}
 }
