@@ -718,7 +718,7 @@ func TestPagedIntentBlocksEveryWriteLane(t *testing.T) {
 }
 
 func TestPageIntentIndexCollisionAndWrap(t *testing.T) {
-	index := newPageIntentIndex(4)
+	index := newIntentIndex(4)
 	var rows []transactionRowMutation
 	for i := 0; len(rows) < 8; i++ {
 		key := []byte(fmt.Sprintf("intent-%d", i))

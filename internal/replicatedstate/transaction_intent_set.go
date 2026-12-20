@@ -1,0 +1,125 @@
+package replicatedstate
+
+import (
+	"bytes"
+	"hash/maphash"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replication"
+)
+
+// A transaction already owns each distinct intent key in its planned rows.
+// Store only row offsets (plus one for the empty sentinel). At most one
+// insertion per mutation keeps this table at or below half full.
+type intentIndex struct {
+	seed  maphash.Seed
+	slots []uint32
+	used  int
+}
+
+func newIntentIndex(mutations int) intentIndex {
+	return intentIndex{seed: maphash.MakeSeed(), slots: make([]uint32, 2*min(mutations, 256))}
+}
+
+// findOrReserve reserves the next row on a miss. Append that row before
+// the next lookup. Probe order never determines durable row order.
+func (idx *intentIndex) findOrReserve(rows []transactionRowMutation, key []byte) *transactionRowMutation {
+	if idx.used*2 == len(idx.slots) {
+		old := idx.slots
+		idx.slots = make([]uint32, max(2, len(old)*2))
+		for _, n := range old {
+			if n != 0 {
+				idx.insert(rows, rows[n-1].key, n)
+			}
+		}
+	}
+	prior := idx.insert(rows, key, uint32(len(rows)+1))
+	if prior == nil {
+		idx.used++
+	}
+	return prior
+}
+
+func (idx *intentIndex) insert(rows []transactionRowMutation, key []byte, offset uint32) *transactionRowMutation {
+	slot := int(maphash.Bytes(idx.seed, key) % uint64(len(idx.slots)))
+	for {
+		n := idx.slots[slot]
+		if n == 0 {
+			idx.slots[slot] = offset
+			return nil
+		}
+		if bytes.Equal(rows[n-1].key, key) {
+			return &rows[n-1]
+		}
+		slot++
+		if slot == len(idx.slots) {
+			slot = 0
+		}
+	}
+}
+
+type intentPlanner struct {
+	index intentIndex
+	tail  []byte
+	left  int
+}
+
+// Page and whole-command transitions own the same row format. Bound the
+// initial row reservation even when thousands of mutations share one key.
+func (p *transactionCommandPlan) intentRows(count, relations int) intentPlanner {
+	p.rows = slices.Grow(p.rows, min(count, 256)+relations+1)
+	return intentPlanner{index: newIntentIndex(count), left: count}
+}
+
+func (p *intentPlanner) reserve(rows []transactionRowMutation, relation replication.RelationID, raw []byte) ([transactionIntentKeyBytes]byte, bool, error) {
+	key, err := TransactionIntentStorageKey(relation, raw)
+	if err != nil {
+		return key, false, err
+	}
+	if prior := p.index.findOrReserve(rows, key[:]); prior != nil {
+		if !prior.delete {
+			if _, err := OpenTransactionIntentForKey(prior.value, relation, raw); err != nil {
+				return key, false, ErrTransactionStateCorrupt
+			}
+		}
+		return key, false, nil
+	}
+	return key, true, nil
+}
+
+// Grow by independent chunks. Earlier rows never move. Size only from
+// distinct keys as they arrive, without scanning large command values.
+func (p *intentPlanner) take(n int) []byte {
+	if len(p.tail) < n {
+		p.tail = make([]byte, max(n, min(p.left, 256)*min(n, 256)))
+	}
+	row := p.tail[:n:n]
+	p.tail = p.tail[n:]
+	p.left--
+	return row
+}
+
+func (p *intentPlanner) put(plan *transactionCommandPlan, key []byte, id distributedtxn.ID, relation replication.RelationID, raw []byte) error {
+	n, _ := TransactionIntentResidentBytes(len(raw))
+	row := p.take(int(n))
+	copy(row, key)
+	value, err := AppendTransactionIntent(row[len(key):len(key)], id, relation, raw)
+	if err != nil {
+		return err
+	}
+	plan.rows = append(plan.rows, transactionRowMutation{key: row[:len(key):len(key)], value: value})
+	return nil
+}
+
+func (p *intentPlanner) remove(plan *transactionCommandPlan, relation replication.RelationID, raw []byte) (uint64, error) {
+	key, fresh, err := p.reserve(plan.rows, relation, raw)
+	if err != nil || !fresh {
+		return 0, err
+	}
+	row := p.take(len(key))
+	copy(row, key[:])
+	plan.rows = append(plan.rows, transactionRowMutation{key: row, delete: true})
+	plan.delta.intentRows--
+	return TransactionIntentResidentBytes(len(raw))
+}

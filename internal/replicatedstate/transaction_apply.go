@@ -1224,7 +1224,7 @@ func (m *Machine) planTargetStagePrepared(
 	relationRows, intentRows := int64(0), int64(0)
 	var payloadArena [replication.MaxRelationsPerBundle]TransactionRelationPayloadView
 	payloads := payloadArena[:0]
-	seenIntents := make(map[[transactionIntentKeyBytes]byte][]byte, command.MutationCount())
+	intents := plan.intentRows(command.MutationCount(), command.RelationCount())
 	// A fused prepare that meets another transaction's intent votes no, as a
 	// failed condition does. It never waits: the vote is decided here, at
 	// apply, from the replicated intent rows alone. A prepare that arrives
@@ -1259,11 +1259,11 @@ relationLoop:
 		mutations := batch.Mutations()
 		for mutations.Next() {
 			view := mutations.Mutation()
-			intentKey, _ := TransactionIntentStorageKey(batch.Relation, view.Key)
-			if prior, ok := seenIntents[intentKey]; ok {
-				if !bytes.Equal(prior, view.Key) {
-					return transactionCommandPlan{}, ErrTransactionStateCorrupt
-				}
+			intentKey, fresh, err := intents.reserve(plan.rows, batch.Relation, view.Key)
+			if err != nil {
+				return transactionCommandPlan{}, err
+			}
+			if !fresh {
 				continue
 			}
 			if raw, found, err := snapshot.appendRaw(nil, intentKey[:]); err != nil {
@@ -1279,14 +1279,9 @@ relationLoop:
 				}
 				return transactionCommandPlan{}, ErrTransactionStateCorrupt
 			}
-			seenIntents[intentKey] = bytes.Clone(view.Key)
-			intentRow, err := AppendTransactionIntent(nil, control.ID, batch.Relation, view.Key)
-			if err != nil {
+			if err := intents.put(&plan, intentKey[:], control.ID, batch.Relation, view.Key); err != nil {
 				return transactionCommandPlan{}, err
 			}
-			plan.rows = append(
-				plan.rows, newTransactionPut(intentKey[:], intentRow),
-			)
 			intentBytes, _ := TransactionIntentResidentBytes(len(view.Key))
 			if residentIntent > MaxTransactionResidentBytes-intentBytes {
 				return transactionCommandPlan{}, ErrAdmissionBound
@@ -1433,14 +1428,13 @@ func (m *Machine) planTargetTransition(
 		existing.CommitTimestamp = control.CommitTimestamp
 		plan.commitTimestamp = control.CommitTimestamp
 	}
-	var finishBatches []TransactionRelationPayloadView
+	batches, err := loadTransactionRelationPayloads(
+		snapshot, control.ID, existing.PayloadCount, existing.PayloadRelationCount,
+	)
+	if err != nil {
+		return transactionCommandPlan{}, err
+	}
 	if applyRelease {
-		batches, err := loadTransactionRelationPayloads(
-			snapshot, control.ID, existing.PayloadCount, existing.PayloadRelationCount,
-		)
-		if err != nil {
-			return transactionCommandPlan{}, err
-		}
 		changes, spans, digest, affectedRows, code, err := m.planStoredTransactionMutations(
 			command, batches, plan.command.dataChainDigest, relationSnapshots, nil,
 		)
@@ -1455,21 +1449,10 @@ func (m *Machine) planTargetTransition(
 		plan.command.changes, plan.command.relations = changes, spans
 		plan.command.dataChainDigest = digest
 		existing.AffectedRows, existing.AffectedRowsValid = affectedRows, true
-		finishBatches = batches
 	}
 	existing.State = uint8(distributedtxn.TargetReleased)
 	existing.Revision += 2
-	batches := finishBatches
-	if batches == nil {
-		var err error
-		batches, err = loadTransactionRelationPayloads(
-			snapshot, control.ID, existing.PayloadCount, existing.PayloadRelationCount,
-		)
-		if err != nil {
-			return transactionCommandPlan{}, err
-		}
-	}
-	intentKeys := make(map[[transactionIntentKeyBytes]byte]struct{}, int(existing.PayloadCount))
+	intents := plan.intentRows(int(existing.PayloadCount), len(batches))
 	var relationRows int64
 	for _, payload := range batches {
 		key, _ := payload.StorageKey()
@@ -1477,18 +1460,15 @@ func (m *Machine) planTargetTransition(
 		relationRows++
 		mutations := payload.Batch.Mutations()
 		for mutations.Next() {
-			intentKey, _ := TransactionIntentStorageKey(payload.Relation, mutations.Mutation().Key)
-			intentKeys[intentKey] = struct{}{}
+			if _, err := intents.remove(&plan, payload.Relation, mutations.Mutation().Key); err != nil {
+				return transactionCommandPlan{}, err
+			}
 		}
-	}
-	for key := range intentKeys {
-		plan.rows = append(plan.rows, newTransactionDelete(key[:]))
 	}
 	removed := existing.ResidentMutationBytes + existing.ResidentIntentBytes
 	existing.ResidentMutationBytes, existing.ResidentIntentBytes = 0, 0
 	plan.delta.active = -1
 	plan.delta.payloadRows = -relationRows
-	plan.delta.intentRows = -int64(len(intentKeys))
 	plan.delta.residentByte = -int64(removed)
 	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
