@@ -250,3 +250,63 @@ func TestImageSplitRequiresVerifiedBatches(t *testing.T) {
 		})
 	}
 }
+
+func TestImageSplitLateAcknowledgement(t *testing.T) {
+	r, p, _ := imageBatchFixture(t, 1)
+	var s ImageSplit
+	s.Acknowledge(p)
+	split := func() {
+		before := r.Position()
+		s.Capture(r, before.Generation)
+		if err := r.Recycle(before.Generation+1, false); err != nil {
+			t.Fatal(err)
+		}
+		s.Confirm(r, before.Generation+1)
+	}
+	write := func() {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: []byte("v")}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Sync(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	split()
+	write()
+	cut := r.Position()
+	var d ImageDelta
+	replica, err := s.Append(&d, r, "items", p, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Delay the external WAL sync until two further splits have completed.
+	write()
+	split()
+	write()
+	split()
+	write()
+	s.Acknowledge(cut)
+	d = d[:0]
+	next, err := s.Append(&d, r, "items", cut, replica)
+	if err != nil || next.Generation != replica.Generation+3 || next.Sequence != cut.Sequence+3 || len(s.windows) != 2 || s.windows[0].start != cut.Offset {
+		t.Fatal(next, err, s.windows)
+	}
+	s.windows[1].base++
+	if _, err := s.Append(&d, r, "items", cut, replica); err != ErrJournalGap {
+		t.Fatal("broken boundary accepted", err)
+	}
+}
+
+func TestImageSplitRetentionBudget(t *testing.T) {
+	r, p, _ := imageBatchFixture(t, 1)
+	var s ImageSplit
+	s.Acknowledge(p)
+	// A full journal cannot fit alongside its descriptor. No payload
+	// should be read or retained when the budget check fails.
+	r.cursor = splitRetentionBytes
+	s.Capture(r, r.LiveEndGeneration())
+	if s.pending || len(s.raw) != 0 || s.confirmed != 0 {
+		t.Fatal("over-budget window retained")
+	}
+	r.cursor = p.Offset
+}

@@ -5,54 +5,138 @@ import (
 	"sync/atomic"
 )
 
-// ImageSplit retains one retired journal window while a columnar cursor
-// follows an open table. It is never a recovery authority for that table.
-// The table writer serializes all access except acknowledgements.
+const splitRetentionBytes = 1 << 20
+
+// ImageSplit retains unacknowledged journal ranges across row-preserving
+// splits. Only the table writer touches the chain. Advance can acknowledge
+// a copied frame after a newer split has already captured its journal.
 type ImageSplit struct {
 	ack       atomic.Uint64
-	prior     RecoveryPosition
-	confirmed uint64
+	pending   bool
+	windows   []splitWindow
 	raw       []byte
+	confirmed uint64
 }
 
-// Acknowledge records the next expected sequence only after the external
-// WAL is durable. A concurrent split may see an older acknowledgement and
-// retain extra bytes, but must never omit unacknowledged records.
-func (s *ImageSplit) Acknowledge(sequence uint64) { s.ack.Store(sequence) }
+type splitWindow struct {
+	base, baseSequence   uint64
+	start, end           uint64 // physical record offsets within this window
+	generation, sequence uint64 // position immediately before the split
+}
 
-// Capture is best effort. Failure can only force a new snapshot.
+// Acknowledge publishes a coherent (base generation, offset) pair even
+// when the writer is midway through a split. The journal fits in 45,043
+// sectors and table generations use 48 bits. Fail closed on wider inputs.
+func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
+	if p.Header.BaseGeneration >= 1<<48 || p.Offset > RecoveryJournalMaxCapacityBytes || p.Offset%RecoveryJournalMinSectorSize != 0 {
+		s.ack.Store(0)
+		return
+	}
+	s.ack.Store(p.Header.BaseGeneration<<16 | p.Offset/RecoveryJournalMinSectorSize)
+}
+
+// Capture runs just before the physical split. Never let a retention miss
+// block a local write. An unconfirmed chain cannot be used for replay.
 func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
+	last := s.confirmed
 	s.confirmed = 0
-	s.prior = RecoveryPosition{}
+	s.pending = false
 	p := r.Position()
 	if r == nil || p.Generation != generation || r.hasBufferedBytes.Load() {
 		return
 	}
-	s.raw = s.raw[:0]
-	if s.ack.Load() == p.Sequence {
-		s.prior = p
+	ack := s.ack.Load()
+	base, offset := ack>>16, (ack&0xffff)*RecoveryJournalMinSectorSize
+	if base == 0 {
 		return
 	}
-	if p.Offset > 1<<20 {
-		return
-	}
-	if p.Offset > uint64(cap(s.raw)) {
-		s.raw = make([]byte, p.Offset)
+	var start uint64
+	if base == p.Header.BaseGeneration {
+		s.raw = s.raw[:0]
+		s.windows = s.windows[:0]
+		start = offset
 	} else {
-		s.raw = s.raw[:p.Offset]
+		if last == 0 || last != p.Header.BaseGeneration || len(s.windows) == 0 || s.windows[len(s.windows)-1].sequence != p.Header.BaseSequence+1 {
+			return
+		}
+		// An acknowledgement may have overtaken the oldest saved ranges.
+		s.trim(base, offset)
 	}
-	if len(s.raw) > 0 {
-		if _, err := r.file.ReadAt(s.raw, recoveryJournalRegionStart); err != nil {
+	if start > p.Offset {
+		return
+	}
+	// Count the pointer-free descriptors as well as payload against the
+	// same per-table bound. Grow geometrically, never past the budget.
+	const windowBytes = 6 * 8
+	if len(s.windows) == cap(s.windows) {
+		if p.Offset-start > uint64(splitRetentionBytes-len(s.raw)) {
+			return
+		}
+		available := splitRetentionBytes - len(s.raw) - int(p.Offset-start)
+		n := min(max(2, 2*len(s.windows)), available/windowBytes)
+		if n <= len(s.windows) {
+			return
+		}
+		w := make([]splitWindow, len(s.windows), n)
+		copy(w, s.windows)
+		s.windows = w
+	}
+	limit := splitRetentionBytes - cap(s.windows)*windowBytes
+	if p.Offset-start > uint64(limit-len(s.raw)) {
+		return
+	}
+	old := len(s.raw)
+	n := old + int(p.Offset-start)
+	if cap(s.raw) < n || cap(s.raw) > limit {
+		raw := make([]byte, n, min(limit, max(n, cap(s.raw)*2)))
+		copy(raw, s.raw)
+		s.raw = raw
+	} else {
+		s.raw = s.raw[:n]
+	}
+	if n > old {
+		if _, err := r.file.ReadAt(s.raw[old:], int64(recoveryJournalRegionStart+start)); err != nil {
 			return
 		}
 	}
-	s.prior = p
+	s.windows = append(s.windows, splitWindow{
+		base: p.Header.BaseGeneration, baseSequence: p.Header.BaseSequence,
+		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
+	})
+	s.pending = true
 }
 
-// Confirm binds the saved prefix to exactly one row-preserving split.
+// trim drops only prefixes that the external WAL has already synced.
+func (s *ImageSplit) trim(base, offset uint64) {
+	skip := 0
+	for i, w := range s.windows {
+		if w.base == base {
+			if offset < w.start || offset > w.end {
+				return
+			}
+			skip += int(offset - w.start)
+			if i != 0 {
+				s.windows = s.windows[:copy(s.windows, s.windows[i:])]
+			}
+			s.windows[0].start = offset
+			if skip != 0 {
+				s.raw = s.raw[:copy(s.raw, s.raw[skip:])]
+			}
+			return
+		}
+		skip += int(w.end - w.start)
+	}
+}
+
+// Confirm binds the chain to exactly one further structural generation.
 func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
+	if !s.pending {
+		return
+	}
+	s.pending = false
+	w := s.windows[len(s.windows)-1]
 	p := r.Position()
-	if s.prior.Generation != 0 && generation == s.prior.Generation+1 && p.Header.BaseGeneration == generation && p.Offset == 0 && p.Sequence == s.prior.Sequence {
+	if generation == w.generation+1 && p.Header.BaseGeneration == generation && p.Offset == 0 && p.Sequence == w.sequence {
 		s.confirmed = generation
 	}
 }
@@ -75,17 +159,17 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		return dst, ErrJournalGap
 	}
 	var prefix []byte
-	crossing := !sameImageWindow(p.Header, end.Header)
-	if crossing {
-		if s.confirmed == 0 || s.confirmed != end.Header.BaseGeneration || !sameImageWindow(p.Header, s.prior.Header) || p.Offset > s.prior.Offset || s.prior.Sequence != end.Header.BaseSequence+1 {
+	var windows []splitWindow
+	if !sameImageWindow(p.Header, end.Header) {
+		if s.confirmed == 0 || s.confirmed != end.Header.BaseGeneration {
 			return dst, ErrJournalGap
 		}
-		if p.Offset < s.prior.Offset {
-			if uint64(len(s.raw)) != s.prior.Offset {
-				return dst, ErrJournalGap
-			}
-			prefix = s.raw[p.Offset:]
+		s.trim(p.Header.BaseGeneration, p.Offset)
+		windows = s.windows
+		if len(windows) == 0 || windows[0].start != p.Offset || windows[0].base != p.Header.BaseGeneration || windows[0].baseSequence != p.Header.BaseSequence || windows[len(windows)-1].sequence != end.Header.BaseSequence+1 {
+			return dst, ErrJournalGap
 		}
+		prefix = s.raw
 		p.Offset = 0
 	}
 	if p.Offset >= end.Offset {
@@ -119,11 +203,24 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if _, err = r.file.ReadAt(data[len(prefix):], int64(p.FileOffset())); err != nil {
 		return dst, err
 	}
-	if crossing {
-		if err := appendImageBatches(data[:len(prefix)], p.Generation, s.prior, &dst); err != nil {
+	at := 0
+	for i, w := range windows {
+		if i > 0 && (w.base != p.Generation || w.baseSequence+1 != dst.Sequence || w.start != 0) {
+			return dst, ErrJournalGap
+		}
+		stop := at + int(w.end-w.start)
+		if stop > len(prefix) {
+			return dst, ErrJournalGap
+		}
+		limit := RecoveryPosition{Generation: w.generation, Sequence: w.sequence}
+		if err := appendImageBatches(data[at:stop], p.Generation, limit, &dst); err != nil {
 			return dst, err
 		}
-		p.Generation = s.confirmed
+		p.Generation = w.generation + 1
+		at = stop
+	}
+	if at != len(prefix) {
+		return dst, ErrJournalGap
 	}
 	if err := appendImageBatches(data[len(prefix):], p.Generation, end, &dst); err != nil {
 		return dst, err

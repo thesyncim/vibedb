@@ -297,3 +297,22 @@ and three independent fixtures per run. These figures include the
 physical split and exclude RF3 cutover. The [retention limits](online-promotion.md#before-you-start)
 still apply. Separate restore tests cover an 8,193-row stream and
 mirrors restarting with 2,048 or 4,096 rows already synced.
+
+### Catching up after several splits
+
+`BenchmarkColumnarSplitBacklog` syncs 512 rows, then inserts another
+8,192 rows in 16 statements without polling. The timer covers one
+publisher poll and one loopback TLS mirror poll. It excludes the inserts,
+including the work to retain journal ranges at each split.
+
+| Per catch-up | Before (afc626ae5) | With multiple retained ranges |
+| --- | ---: | ---: |
+| New seeds | 1 | 0 |
+| Time | 128.74 ms | 10.77 ms |
+| Heap bytes | 3,438,760 | 1,339,317 |
+| Allocations | 1,970 | 128 |
+
+Medians of three paired runs on an Apple M4 Max using two Go processors
+and three independent fixtures per run. These figures measure mirror
+catch-up. The [voter test](promotion-voters.md) separately checks
+activation and coordinator loss.

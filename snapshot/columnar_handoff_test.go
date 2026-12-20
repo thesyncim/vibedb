@@ -384,3 +384,66 @@ func TestColumnarSustainedSplitMirror(t *testing.T) {
 	}
 	checkRows(t, m.root, m.Position().String(), total)
 }
+
+// Let multiple leaf splits pass before observing the publisher again.
+func TestColumnarSplitBacklog(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, m, _ := streamPair(t, db)
+	execSQL(t, db, columnarValues(0, 512))
+	base := step(t, p)
+	if step(t, m) != base {
+		t.Fatal("initial sync")
+	}
+	for i := 512; i < 8704; i += 512 {
+		execSQL(t, db, columnarValues(i, 512))
+	}
+	pos := step(t, p)
+	if pos.Base != base.Base || step(t, m) != pos {
+		t.Fatal("split backlog lost base")
+	}
+	checkRows(t, m.root, base.String(), 512)
+	checkRows(t, m.root, pos.String(), 8704)
+	execSQL(t, db, "UPDATE items SET kind = 'b' WHERE id = 100")
+	next := step(t, p)
+	if next.Base != base.Base || step(t, m) != next {
+		t.Fatal("update lost base")
+	}
+	checkRows(t, m.root, next.String(), 8703)
+}
+
+func BenchmarkColumnarSplitBacklog(b *testing.B) {
+	b.StopTimer()
+	queries := make([]string, 17)
+	for i := range queries {
+		queries[i] = columnarValues(i*512, 512)
+	}
+	reseeds := 0
+	b.ReportAllocs()
+	for range b.N {
+		db := openSource(b, "local")
+		execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+		p, m, _ := streamPair(b, db)
+		execSQL(b, db, queries[0])
+		prev := step(b, p)
+		if step(b, m) != prev {
+			b.Fatal("initial sync")
+		}
+		for _, q := range queries[1:] {
+			execSQL(b, db, q)
+		}
+		b.StartTimer()
+		pos := step(b, p)
+		if step(b, m) != pos {
+			b.Fatal("mirror behind")
+		}
+		b.StopTimer()
+		if pos.Base != prev.Base {
+			reseeds++
+		}
+		m.Close()
+		p.Close()
+		db.Close()
+	}
+	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
+}

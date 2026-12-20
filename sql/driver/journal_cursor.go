@@ -88,7 +88,7 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 		if t.isColumnar() {
 			tracked = t
 			columnar = &columnarImage{split: t.collection.TrackImageSplits(), replica: pos}
-			columnar.split.Acknowledge(pos.Sequence)
+			columnar.split.Acknowledge(pos)
 			t.columnarCursors.Add(1)
 		}
 		c.order = append(c.order, t.collection)
@@ -197,7 +197,7 @@ func (c *JournalCursor) Advance() {
 			m.pos = m.after
 			if col := m.columnar; col != nil {
 				col.replica = col.nextReplica
-				col.split.Acknowledge(m.pos.Sequence)
+				col.split.Acknowledge(m.pos)
 			}
 			m.generation = m.tableGenerationAtCut
 		}

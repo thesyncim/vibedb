@@ -119,7 +119,7 @@ func TestPromotionRemoteVoters(t *testing.T) {
 			if updates == 0 && os.Getenv("VIBEDB_TEST_VOTER_FAULT") == "split" {
 				// Fill the original leaf and cross its row limit after all
 				// voters have acknowledged the seed.
-				for first := 0; first < 4096; first += 512 {
+				for first := 0; first < 8192; first += 512 {
 					var q strings.Builder
 					q.WriteString("INSERT INTO dev_local (id,kind) VALUES ")
 					for i := first; i < first+512; i++ {
@@ -131,9 +131,10 @@ func TestPromotionRemoteVoters(t *testing.T) {
 					if _, err := db.Exec(ctx, q.String()); err != nil {
 						return err
 					}
-					if changed, err := pub.Next(ctx); err != nil || !changed || pub.Position().Base != initial.Base {
-						return fmt.Errorf("split at %d: changed=%v pos=%v err=%v", first, changed, pub.Position(), err)
-					}
+				}
+				// Observe one backlog spanning multiple leaf splits.
+				if changed, err := pub.Next(ctx); err != nil || !changed || pub.Position().Base != initial.Base {
+					return fmt.Errorf("split backlog: changed=%v pos=%v err=%v", changed, pub.Position(), err)
 				}
 			}
 			if updates < 32 {
@@ -245,7 +246,7 @@ func connectVoter(t *testing.T, number string) *devPGConn {
 
 func checkVoterRows(t *testing.T, c *devPGConn) {
 	t.Helper()
-	for _, q := range []struct{ id, kind string }{{"a", "v32"}, {"x", "y"}, {"new", "replicated"}, {"b0000", "split"}, {"b4095", "split"}} {
+	for _, q := range []struct{ id, kind string }{{"a", "v32"}, {"x", "y"}, {"new", "replicated"}, {"b0000", "split"}, {"b4095", "split"}, {"b8191", "split"}} {
 		if q.kind == "split" && os.Getenv("VIBEDB_TEST_VOTER_FAULT") != "split" {
 			continue
 		}
