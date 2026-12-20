@@ -51,22 +51,42 @@ func (r *DistanceReader) UseFile(dir string) error {
 	if r.closed || r.seen != nil {
 		return ErrAnalysisCapacity
 	}
+	return r.initWorkspace(dir, true)
+}
+
+// Heap and mapped readers share the same pointer-free layout. Keep the
+// initial heap queue to one page for point queries. Mapped readers reserve
+// the full queue up front so traversal never falls back to the Go heap.
+const distanceQueuePage = 4096 / 4
+
+func (r *DistanceReader) initWorkspace(dir string, mapped bool) error {
 	n := uint64(r.count)
 	if n == 0 {
 		return nil
 	}
 	words := (n + 63) / 64
-	size := 8*words + 4*n
-	if size > uint64(^uint(0)>>1) {
+	if 8*words+4*n > uint64(^uint(0)>>1) {
 		return ErrAnalysisCapacity
 	}
-	b, release, err := vgraph.MapGraphWork(dir, int(size))
-	if err != nil {
-		return err
+	capacity := n
+	if !mapped {
+		capacity = min(n, distanceQueuePage)
 	}
-	r.release = release
+	size := int(8*words + 4*capacity)
+	var b []byte
+	if mapped {
+		data, release, err := vgraph.MapGraphWork(dir, size)
+		if err != nil {
+			return err
+		}
+		b, r.release = data, release
+	} else {
+		// Align the bitmap as uint64 even on 32-bit platforms.
+		slab := make([]uint64, words+(capacity+1)/2)
+		b = unsafe.Slice((*byte)(unsafe.Pointer(&slab[0])), size)
+	}
 	r.seen = unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), int(words))
-	r.queue = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[8*words])), int(n))[:0]
+	r.queue = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[8*words])), int(capacity))[:0]
 	return nil
 }
 
@@ -88,6 +108,13 @@ func (r *DistanceReader) enqueue(v NodeID) {
 	bit := uint64(1) << (v & 63)
 	if *w&bit == 0 {
 		*w |= bit
+		if len(r.queue) == cap(r.queue) {
+			// Each node enters at most once. Grow with the explored
+			// prefix and reuse its high-water mark across searches.
+			q := make([]NodeID, len(r.queue), min(2*cap(r.queue), int(r.count)))
+			copy(q, r.queue)
+			r.queue = q
+		}
 		r.queue = append(r.queue, v)
 	}
 }
@@ -119,11 +146,9 @@ func (r *DistanceReader) Distance(ctx context.Context, src, dst uint32) (uint32,
 		return 0, true, nil
 	}
 	if r.seen == nil {
-		if uint64(r.count)*4 > uint64(^uint(0)>>1) {
-			return 0, false, ErrAnalysisCapacity
+		if err := r.initWorkspace("", false); err != nil {
+			return 0, false, err
 		}
-		r.seen = make([]uint64, (uint64(r.count)+63)/64)
-		r.queue = make([]NodeID, 0, r.count)
 	}
 	// Avoid scanning a graph-sized bitmap for short point queries.
 	if len(r.queue) < len(r.seen) {

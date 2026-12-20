@@ -327,6 +327,11 @@ shards, use `reader := traversal.DistanceReader()` on a
 session borrows the reader. Detach it with `db.BindGraph(nil)` or close
 the session before closing the reader and its underlying view or streams.
 
+The heap reader reserves a visited bitmap and space for up to 1,024
+queued vertices. Its queue grows with the traversal and is reused on the
+next call. Call `UseFile` before the first traversal to reserve the full
+queue and bitmap in a mapped file instead.
+
 ```go
 if err := db.BindGraph(reader); err != nil {
     return err
