@@ -59,6 +59,7 @@ type ReplicatedServer struct {
 	requestTimeout                     time.Duration
 	frames                             replicatedFrameByteBudget
 	sqlHints                           replicatedSQLBudgetHints
+	cursors                            sqlCursorRegistry
 	hlcClock                           atomic.Pointer[hlc.Clock]
 	authorization                      *serviceauthz.Gate
 	directory                          atomic.Pointer[serviceauthz.ServiceDirectoryGate]

@@ -138,9 +138,10 @@ A cluster `SELECT` runs on one of two paths.
    aggregate, against one data cut and replies once. The gateway merges
    the replies: a k-way merge for `ORDER BY`, a partial-state merge for
    groups, and the [coordinator](../../gateway/coordinator_query.go) for
-   joins and nested statements. A reply holds at most 4 MiB. Each RPC
-   attempt is bounded by the statement's execution deadline plus the
-   transport timeout.
+   joins and nested statements. A reply larger than 4 MiB continues as a
+   [shard cursor](#shard-cursors). Each RPC attempt is
+   bounded by the statement's execution deadline plus the transport
+   timeout.
 2. **Snapshot stream.** A read-only transaction reads at one read cut
    across every shard, and the gateway pages rows through the local
    operators:
@@ -160,15 +161,47 @@ uses shard indexes and partial aggregation. If that plan's reply or
 result exceeds its fixed bound, the statement continues on the stream
 before any row reaches the client.
 
+### Shard cursors
+
+A shard serves a large reply in pages from one cursor. The statement
+first runs once on the ordinary executor, with shard indexes and cached
+plans, and a reply of up to 4 MiB returns whole. If the result, or a
+sort, group or join, outgrows that tier, the shard reopens the statement
+as a cursor on the same data cut. The cursor replies with a page of
+about 1 MiB and an ID. Budgets are charged as used, so the statement
+runs once at the full tier instead of retrying on smaller tiers. The gateway asks for each next
+page only after it has consumed the previous one, so the shard never
+runs ahead of the client.
+
+- **Resumable shapes.** A single-table scan with filters, projections,
+  `LIMIT` and `OFFSET` resumes from the last primary key it read. An
+  `ORDER BY` feeds a spilling sort, and simple groups feed spilling
+  partial groups. Other shapes keep the one-reply path and its bound.
+- **State.** A cursor holds its data cut, which pins the snapshot it
+  reads, its operator state and a node memory reservation. It holds no
+  goroutine.
+- **Expiry.** A cursor that serves no page for 30 seconds expires. The
+  registry checks expiry whenever it opens, steps or closes a cursor; no
+  background task runs. A cursor that is serving a page never expires.
+- **Lost cursors.** A step reaches the replica and serving fence that
+  opened its cursor. If that replica stopped, lost leadership or expired
+  the cursor, the step fails with `40001`. The gateway has not yet
+  released any of the statement's rows, so it restarts the statement on a
+  new cut.
+- **Release.** The gateway closes a cursor as soon as its consumer stops
+  or its statement is canceled.
+
 ### Remaining gaps
 
 These gaps keep cluster execution from being bounded by memory alone.
 Each was measured by `TestClusterLargeQueryProbe` in
 [integration/pgclient](../../integration/pgclient/cluster_bigquery_probe_test.go).
 
-- **Shard replies are not streamed.** RF3 `DoBatches` slices one reply
-  of at most 4 MiB. A pushed-down plan whose output is larger falls back
-  to the stream, which ships whole documents and filters at the gateway.
+- **Merged results are not streamed.** Shard replies arrive in cursor
+  pages, but the gateway still collects the merged result under its row
+  and byte caps before it returns rows. A larger result falls back to the
+  snapshot stream, which ships whole documents and filters at the
+  gateway.
 - **Some shapes do not stream.** `DISTINCT`, set operations, subqueries
   and CTEs run only on the coordinator, which copies every input relation
   into gateway memory.

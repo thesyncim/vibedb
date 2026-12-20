@@ -312,7 +312,18 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 	}
 	key := hashSQLBudgetKey(inner.SQL)
 	semanticDirect := inProcessSemantic && semantic != nil && semanticValidated
-	for tier := server.sqlHints.lookup(key); tier < len(replicatedSQLTiers); tier++ {
+	if inner.Cursor.Op == SQLCursorNext || inner.Cursor.Op == SQLCursorClose {
+		return server.stepSQLCursor(ctx, request, inner, wireState, semanticDirect, dst)
+	}
+	first := server.sqlHints.lookup(key)
+	if inner.Cursor.Op == SQLCursorOpen {
+		// A statement that may continue as a cursor runs once at the full
+		// tier. Budgets are charged as used, so the larger tier costs
+		// nothing for a small result, and a large one spills or pages
+		// instead of repeating on each smaller tier.
+		first = len(replicatedSQLTiers) - 1
+	}
+	for tier := first; tier < len(replicatedSQLTiers); tier++ {
 		budget := replicatedSQLTiers[tier]
 		budget.resultBytes = min(budget.resultBytes, int(request.MaxValueBytes))
 		response, grow := server.executeReplicatedQueryTierCallInto(ctx, request, state, inner, owner, budget, maximum, authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, dst)
@@ -705,6 +716,14 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		}
 	}
 	cut := &lease.dataCut
+	// A cursor pins its own cut, which outlives this request when the
+	// statement has more pages.
+	var opening *sqlCursor
+	cutKept := false
+	if inner.Cursor.Op == SQLCursorOpen {
+		opening = new(sqlCursor)
+		cut = &opening.cut
+	}
 	quorum := trace.StartRegion(ctx, "sql.read.quorum")
 	dataFence := state.Fence()
 	if fusedPoint {
@@ -831,7 +850,11 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		}
 		wireState = replicatedWireState(followerCut.State)
 	} else {
-		defer cut.Close()
+		defer func() {
+			if !cutKept {
+				_ = cut.Close()
+			}
+		}()
 		if fusedPoint {
 			cutState := cut.State()
 			wireState = replicatedWireState(cutState)
@@ -864,14 +887,51 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 			readApplied = dataCut.Fence().Applied
 		}
 	}
-	execution := trace.StartRegion(ctx, "sql.read.execute")
-	var res fencedSQLResult
-	if asOfCut != nil {
-		res, err = executeFencedSQLBudgetAsOf(ctx, asOfSource, asOfCut, inner, budget, lease, semanticDirect)
-	} else {
-		res, err = executeFencedSQLBudget(ctx, source, dataCut, inner, budget, lease, semanticDirect)
+	var (
+		res      fencedSQLResult
+		executed bool
+	)
+	if opening != nil && followerCut == nil && asOfCut == nil && source != nil {
+		// A result within the reply tier is served whole by the ordinary
+		// executor with its indexes and reusable plans, and needs no
+		// cursor. Only a result or working state beyond that continues in
+		// pages over the same cut.
+		pageBudget := budget
+		if whole := server.cursors.wholeReply.Load(); whole > 0 {
+			pageBudget.resultBytes = min(budget.resultBytes, int(whole))
+		}
+		execution := trace.StartRegion(ctx, "sql.read.execute")
+		res, err = executeFencedSQLBudget(ctx, source, dataCut, inner, pageBudget, lease, semanticDirect)
+		execution.End()
+		executed = true
+		if err != nil && ctx.Err() == nil && sqlCursorContinues(err) {
+			pageState := replicatedReadState(wireState, request.Fence, readApplied)
+			response, handled, openErr := server.openSQLCursor(ctx, opening, source, dataCut, request, inner,
+				pageState, readApplied, observedTS, semanticDirect, dst)
+			if handled {
+				// The cursor released its cut, or keeps it for its next page.
+				cutKept = true
+				if openErr == nil {
+					return response, false
+				}
+				if replicatedReadSourceGone(ctx, openErr) {
+					return replicatedReadSourceGoneResponseInto(dst), false
+				}
+				return sqlCursorTerminal(pageState, classifyError(replicatedSQLContextError(ctx, openErr)), semanticDirect, dst), false
+			}
+			// No resumable form: run it whole within the full allowance.
+			executed = false
+		}
 	}
-	execution.End()
+	if !executed {
+		execution := trace.StartRegion(ctx, "sql.read.execute")
+		if asOfCut != nil {
+			res, err = executeFencedSQLBudgetAsOf(ctx, asOfSource, asOfCut, inner, budget, lease, semanticDirect)
+		} else {
+			res, err = executeFencedSQLBudget(ctx, source, dataCut, inner, budget, lease, semanticDirect)
+		}
+		execution.End()
+	}
 	if err != nil {
 		if ctx.Err() == nil && (budget.canGrow(err, maximum) ||
 			errors.Is(err, errSQLReadFrameBound) && budget.resultBytes < int(request.MaxValueBytes)) {
@@ -1224,6 +1284,9 @@ func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 		return false
 	}
 	if !response.ObservedTimestamp().IsEmpty() && !take(1+hlc.BinarySize) {
+		return false
+	}
+	if response.CursorID != 0 && (response.Kind != ResponseRows || !take(1+8)) {
 		return false
 	}
 	switch response.Kind {

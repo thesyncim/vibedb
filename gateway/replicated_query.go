@@ -92,65 +92,150 @@ func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, 
 	return response, cells, err
 }
 
-// DoBatches splits a fully admitted bounded native result into the existing
-// merger's fragments. No provisional rows escape a failed RF3 read.
+// DoBatches pages a read-only statement through a shard cursor. Each page
+// is one request to the replica that opened the cursor, issued only after
+// consume returns, so the consumer's pace is the shard's pace and the shard
+// retains one page of output plus its operator state. A consumer that stops
+// early closes the cursor. Batches are provisional until DoBatches returns
+// nil.
 func (transport *ReplicatedSQLTransport) DoBatches(ctx context.Context, address string, req *shardservice.ShardRequest, consume func(*shardservice.ShardResponse) error) error {
 	if err := validateBatchCall(req, consume); err != nil {
 		return err
 	}
-	copy := *req
-	copy.RowBatch = shardservice.RowBatchRequest{}
-	result, err := transport.Do(ctx, address, &copy)
+	step := *req
+	step.RowBatch = shardservice.RowBatchRequest{}
+	step.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorOpen, PageBytes: req.RowBatch.BatchBytes}
+	pin := &sqlCursorPin{}
+	pinned := context.WithValue(ctx, sqlCursorPinKey{}, pin)
+	first, err := transport.Do(pinned, address, &step)
 	if err != nil {
 		return err
 	}
-	if result.Kind == shardservice.ResponseError {
-		return shardError(result)
+	if first.Kind == shardservice.ResponseError {
+		return shardError(first)
 	}
+	columns := first.Columns
 	var sequence uint32
-	batchRows := int(req.RowBatch.BatchRows)
-	if len(result.Columns) > 0 {
-		batchRows = min(batchRows, int(shardservice.MaxRowBatchCells)/len(result.Columns))
-	}
-	if batchRows == 0 {
-		return ErrResultLimit
-	}
-	for start := 0; ; {
-		end, size := start, 0
-		for end < len(result.Rows) && end-start < batchRows {
-			rowBytes := 0
-			for _, cell := range result.Rows[end] {
-				rowBytes++
-				if !cell.Null {
-					rowBytes += 4 + len(cell.Bytes)
-				}
-			}
-			if rowBytes > int(req.RowBatch.BatchBytes) {
-				return ErrResultLimit
-			}
-			if size+rowBytes > int(req.RowBatch.BatchBytes) {
-				break
-			}
-			size += rowBytes
-			end++
-		}
-		batch := &shardservice.ShardResponse{Kind: shardservice.ResponseRowBatch, Rows: result.Rows[start:end],
-			RowBatch: shardservice.RowBatchReply{Sequence: sequence, ColumnCount: uint32(len(result.Columns)), Final: end == len(result.Rows)}}
-		if sequence == 0 {
-			batch.Columns = result.Columns
-		}
-		if batch.RowBatch.Final {
-			batch.SetObservedTimestamp(result.ObservedTimestamp())
-		}
-		if err := consume(batch); err != nil {
-			return err
-		}
-		if end == len(result.Rows) {
+	emit := func(page *shardservice.ShardResponse) error {
+		final := page.CursorID == 0
+		if len(page.Rows) == 0 && !final && sequence != 0 {
 			return nil
 		}
-		start = end
+		batch := &shardservice.ShardResponse{Kind: shardservice.ResponseRowBatch, Rows: page.Rows,
+			RowBatch: shardservice.RowBatchReply{Sequence: sequence, ColumnCount: uint32(len(columns)), Final: final}}
+		if sequence == 0 {
+			batch.Columns = columns
+		}
+		batch.SetObservedTimestamp(page.ObservedTimestamp())
 		sequence++
+		return consume(batch)
 	}
+	if err := emit(first); err != nil {
+		transport.closeSQLCursor(pinned, address, &step, first.CursorID)
+		return err
+	}
+	return transport.continueSQLCursor(pinned, address, &step, first.CursorID, req.RowBatch.BatchBytes, len(columns), emit)
+}
+
+// continueSQLCursor pulls the pages after an open page until the cursor
+// ends. Each Next is sent only after each returns, so the consumer paces the
+// shard. A failed consumer closes the cursor. ctx carries the cursor's pin.
+func (transport *ReplicatedSQLTransport) continueSQLCursor(
+	ctx context.Context, address string, step *shardservice.ShardRequest, id uint64, pageBytes uint32,
+	columns int, each func(*shardservice.ShardResponse) error,
+) error {
+	pin, _ := ctx.Value(sqlCursorPinKey{}).(*sqlCursorPin)
+	for id != 0 {
+		if sqlCursorStepHook != nil && pin != nil {
+			sqlCursorStepHook(pin.member)
+		}
+		step.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorNext, PageBytes: pageBytes, ID: id}
+		page, err := transport.Do(ctx, address, step)
+		if err != nil {
+			if ctx.Err() != nil {
+				// A canceled statement may never have sent this step. Release
+				// the cut now instead of at the idle expiry.
+				transport.closeSQLCursor(ctx, address, step, id)
+			}
+			return err
+		}
+		if page.Kind == shardservice.ResponseError {
+			return shardError(page)
+		}
+		if len(page.Columns) != columns {
+			transport.closeSQLCursor(ctx, address, step, page.CursorID)
+			return ErrMergeSchema
+		}
+		if err := each(page); err != nil {
+			transport.closeSQLCursor(ctx, address, step, page.CursorID)
+			return err
+		}
+		id = page.CursorID
+	}
+	return nil
+}
+
+// closeSQLCursor releases an abandoned cursor promptly. It is best effort:
+// a cursor whose close is lost expires on the shard without progress.
+func (transport *ReplicatedSQLTransport) closeSQLCursor(ctx context.Context, address string, step *shardservice.ShardRequest, id uint64) {
+	if id == 0 {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	step.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorClose, ID: id}
+	_, _ = transport.Do(closeCtx, address, step)
+}
+
+type sqlCursorPinKey struct{}
+
+// sqlCursorStepHook, when set by a test, runs before each Next step with the
+// member that holds the cursor.
+var sqlCursorStepHook func(member uint64)
+
+// sqlCursorPin names the replica and serving fence that hold one cursor.
+type sqlCursorPin struct {
+	member   uint64
+	fence    shardservice.ReplicatedFence
+	endpoint ReplicatedEndpoint
+}
+
+// stepSQLCursor sends a cursor step to the replica that holds it, at the
+// fence it was opened under. Any change of that replica's serving state
+// loses the cursor; the statement then fails with a retryable error.
+func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, size int, pin *sqlCursorPin) (*shardservice.ShardResponse, []query.Cell, error) {
+	if pin.member == 0 {
+		return nil, nil, ErrSQLCursorLost
+	}
+	call := getReplicatedCall()
+	defer putReplicatedCall(call)
+	call.Request.Operation = shardservice.ReplicatedQueryLeader
+	call.Request.Authority = req.Authority
+	call.Request.Capability = serviceauthz.CapabilityDataRead
+	call.Request.MaxValueBytes = shardservice.MaxReplicatedSQLResultBytes
+	call.Request.Fence = pin.fence
+	call.SQL = req
+	call.SQLFrameBytes = size
+	reply, err := executor.doReplicatedCall(ctx, pin.endpoint, call)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		return nil, nil, errors.Join(ErrSQLCursorLost, err)
+	}
+	if reply == nil {
+		return nil, nil, ErrSQLCursorLost
+	}
+	response := &reply.Response
+	if response.Kind != shardservice.ReplicatedQueryResult || reply.SQL == nil ||
+		!validReplicatedResponseState(response) || response.State.Fence.Group != route.Group {
+		return nil, nil, ErrSQLCursorLost
+	}
+	result := reply.SQL
+	if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
+		return nil, nil, ErrReplicatedRoute
+	}
+	return result, reply.TypedCells, nil
 }
 
 // replicatedCallPool recycles the ~750 B per-query call shell. QuerySQL
@@ -219,6 +304,10 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	// (not field reasoning) keeps pooled shells exact across shapes. (The
 	// envelope copy in semanticCallToWire stays: callers retain the
 	// envelope by pinned contract.)
+	pin, _ := ctx.Value(sqlCursorPinKey{}).(*sqlCursorPin)
+	if pin != nil && req.Cursor.Op != shardservice.SQLCursorNone && req.Cursor.Op != shardservice.SQLCursorOpen {
+		return executor.stepSQLCursor(ctx, route, req, size, pin)
+	}
 	call := getReplicatedCall()
 	call.Request.Operation = shardservice.ReplicatedQueryLeader
 	call.Request.Authority = req.Authority
@@ -379,6 +468,9 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 			}
 			if observed != nil {
 				*observed = response.ReadApplied
+			}
+			if pin != nil && result.CursorID != 0 {
+				pin.member, pin.fence, pin.endpoint = response.State.Fence.MemberID, call.Request.Fence, endpoint
 			}
 			return result, reply.TypedCells, nil
 		case shardservice.ReplicatedNotLeader:

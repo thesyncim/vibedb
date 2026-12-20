@@ -71,6 +71,7 @@ const (
 	graphProjectionMarker = 0xed
 	graphEdgeMarker       = 0xee
 	extensionsMarker      = 0xef
+	sqlCursorMarker       = 0xf0
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -167,6 +168,20 @@ var errBadDocumentScan = errors.New("shardservice: frame carries an invalid docu
 var errBadPartialAggregate = errors.New("shardservice: frame carries an invalid partial aggregate fragment")
 
 var errBadRowBatch = errors.New("shardservice: frame carries an invalid row batch")
+var errBadSQLCursor = errors.New("shardservice: frame carries an invalid SQL cursor step")
+
+// validSQLCursorRequest admits a cursor step only on an ordinary read-only
+// SQL statement; every other lane has its own paging or none.
+func validSQLCursorRequest(req *ShardRequest) bool {
+	if !req.Cursor.present() {
+		return true
+	}
+	return req.Cursor.canonical() && req.SQL != "" && req.ExecutionMode == ExecutionReadOnly &&
+		!req.RowBatch.present() && !req.DocumentScan.present() && !req.GlobalIndexLookup.present() &&
+		!req.PrimaryKeyRead.present() && !req.mutationCapturePresent() && !req.Repartition.present() &&
+		!req.Exchange.present() && req.Transaction.Operation == TransactionNone && !req.GraphRead.Present() &&
+		req.ReadFenceID.IsZero() && !req.HasMinPosition
+}
 
 var errBadExchange = errors.New("shardservice: frame carries an invalid exchange command")
 
@@ -938,6 +953,9 @@ func ValidateRequest(req *ShardRequest) error {
 	if req.Extensions != "" && req.SQL == "" {
 		return errBadExtensions
 	}
+	if !validSQLCursorRequest(req) {
+		return errBadSQLCursor
+	}
 	if !req.ReadPolicy.valid() {
 		return errBadEnum
 	}
@@ -1311,6 +1329,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 			return 0, err
 		}
 		if err := addString(req.Extensions); err != nil {
+			return 0, err
+		}
+	}
+	if req.Cursor.present() {
+		if err := add(1 + 1 + 4 + 8); err != nil {
 			return 0, err
 		}
 	}
@@ -2006,6 +2029,12 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u8(extensionsMarker)
 		e.str(req.Extensions)
 	}
+	if req.Cursor.present() {
+		e.u8(sqlCursorMarker)
+		e.u8(uint8(req.Cursor.Op))
+		e.u32(req.Cursor.PageBytes)
+		e.u64(req.Cursor.ID)
+	}
 	return e.err
 }
 
@@ -2391,6 +2420,17 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 	} else {
 		req.Extensions = ""
 	}
+	if len(d.b) != 0 && d.b[0] == sqlCursorMarker {
+		d.u8()
+		req.Cursor.Op = SQLCursorOp(d.u8())
+		req.Cursor.PageBytes = d.u32()
+		req.Cursor.ID = d.u64()
+		if d.bad() || !req.Cursor.present() || !validSQLCursorRequest(req) {
+			return errBadSQLCursor
+		}
+	} else {
+		req.Cursor = SQLCursorRequest{}
+	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture
 	}
@@ -2616,6 +2656,13 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	if obs := resp.ObservedTimestamp(); !obs.IsEmpty() {
 		e.u8(observedTimestampMarker)
 		e.hlcTimestamp(obs)
+	}
+	if resp.CursorID != 0 {
+		if resp.Kind != ResponseRows {
+			return errBadSQLCursor
+		}
+		e.u8(sqlCursorMarker)
+		e.u64(resp.CursorID)
 	}
 	if e.err != nil {
 		return e.err
@@ -2881,6 +2928,13 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 			return nil, errBadObservedTimestamp
 		}
 		resp.SetObservedTimestamp(ts)
+	}
+	if len(d.b) != 0 && d.b[0] == sqlCursorMarker {
+		d.u8()
+		resp.CursorID = d.u64()
+		if d.bad() || resp.CursorID == 0 || kind != ResponseRows {
+			return nil, errBadSQLCursor
+		}
 	}
 	if resp.Exchange.present() && resp.Transaction.Role != TransactionRoleNone {
 		return nil, errBadExchange
