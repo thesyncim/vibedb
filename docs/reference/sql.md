@@ -675,10 +675,11 @@ number of keys read.
   collapse before output. The reducer stores keys and their first input
   positions, skipping aggregate counters both in RAM and in spill files.
   [Local procedure cursors](procedures.md) and
-  partial replica scans also support this plan. It applies to plain column paths on one
-  table without pagination. An `ORDER BY` on projected columns uses the
-  second merge to sort the distinct groups. Computed expressions and
-  `DISTINCT ON` still use the materialized plan.
+  partial replica scans also support this plan. For one table, projections
+  can include scalar expressions such as `n % 257 AS bucket`. A second
+  merge orders the distinct groups before applying `OFFSET` and `LIMIT`.
+  Order by a projected column, alias or ordinal. `DISTINCT ON`, subqueries
+  and aggregate expressions are outside this streaming path.
 - Simple `GROUP BY` and `HAVING` queries read all input before returning
   pages. When a batch fills, the gateway spills partial groups and merges
   them by key. A second merge restores first-seen order.

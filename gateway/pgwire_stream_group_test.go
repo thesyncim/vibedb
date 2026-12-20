@@ -217,3 +217,59 @@ func TestDistributedStreamDistinctSpill(t *testing.T) {
 		t.Fatal(err, count)
 	}
 }
+
+func TestDistributedStreamDistinctComputed(t *testing.T) {
+	s, _ := prepareStreamSelect(t, 1024)
+	const sql = "SELECT DISTINCT n % 257 AS v FROM messages ORDER BY v DESC LIMIT 70 OFFSET 10"
+	ordinary, err := s.Prepare(t.Context(), sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseline pgwire.BackendRows
+	if err = ordinary.QueryInto(t.Context(), nil, &baseline); err != nil {
+		t.Fatal(err)
+	}
+	var expected []string
+	var integers []bool
+	for baseline.Next() {
+		v := baseline.Cell(0)
+		expected = append(expected, string(v.AppendJSON(nil)))
+		_, ok := v.Int64()
+		integers = append(integers, ok)
+	}
+	if err = baseline.Close(); err != nil || len(expected) != 70 {
+		t.Fatal(err, len(expected))
+	}
+	ordinary.Close()
+	s.intermediate = 32 << 10
+	s.rows = 1
+	st, err := s.Prepare(t.Context(), sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var rows pgwire.BackendRows
+	rows.AllowStreaming(true)
+	if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !s.stmtCtxActive {
+		t.Fatal("materialized")
+	}
+	count := 0
+	for rows.Next() {
+		k, ok := rows.Cell(0).Float64()
+		_, integer := rows.Cell(0).Int64()
+		if count >= len(expected) || !ok || k != float64(246-count) {
+			t.Fatal(k, ok, count, string(rows.Cell(0).AppendJSON(nil)))
+		}
+		if raw := string(rows.Cell(0).AppendJSON(nil)); raw != expected[count] || integer != integers[count] {
+			t.Fatal(count, raw, integer, expected[count], integers[count])
+		}
+		count++
+	}
+	if err := rows.Close(); err != nil || count != 70 {
+		t.Fatal(err, count)
+	}
+}

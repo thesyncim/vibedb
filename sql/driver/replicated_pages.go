@@ -96,7 +96,7 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	case pagesScan:
 		dst.window, err = s.query.BindPageWindow(args)
 	case pagesGroups:
-		if len(s.tree.Select.GroupBy) != 0 {
+		if s.query.GroupedPages() {
 			dst.groups.EnableGroupSpill()
 		}
 	}
@@ -195,7 +195,7 @@ func (r *ReplicatedPages) Next(ctx context.Context, inputRows int) (query.Cursor
 			return query.Cursor{}, true, nil
 		}
 		r.segment.Reset()
-		if len(r.prepared.statement.tree.Select.GroupBy) == 0 {
+		if !q.GroupedPages() {
 			if r.evaluated {
 				r.done = true
 				return query.Cursor{}, false, nil

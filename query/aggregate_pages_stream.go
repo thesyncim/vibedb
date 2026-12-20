@@ -15,6 +15,7 @@ import (
 func (a *AggregatePages) EnableGroupSpill() { a.stream = true }
 
 type groupPageStream struct {
+	window  PageWindow
 	order   *plan
 	manager spillManager
 	first   uint64
@@ -173,7 +174,9 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 	if a.statement != s || a.exec != e {
 		return Cursor{}, false, errors.New("query: changed aggregate plan")
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	// Computed DISTINCT runs its projection on a private Exec. The
+	// parent's workspace may still refer to the previous execution.
+	if err := cancellationError(e.Options.Cancel); err != nil {
 		return Cursor{}, false, err
 	}
 	r := a.reader
@@ -192,9 +195,28 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 		e.Stats.SpillRuns = r.manager.runs
 		e.Stats.SpilledBytes = r.manager.size
 	}
-	groups, err := r.page(a.grouped, rows)
+	if r.window.PageSize(rows) == 0 {
+		return Cursor{}, false, nil
+	}
+	groups, err := r.page(a.grouped, r.window.PageSize(rows))
 	if err != nil || len(groups) == 0 {
 		return Cursor{}, false, err
+	}
+	n := min(r.window.skip, len(groups))
+	r.window.skip -= n
+	groups = groups[n:]
+	if r.window.bounded {
+		r.window.left -= len(groups)
+	}
+	if len(groups) == 0 {
+		return Cursor{}, true, nil
+	}
+	if s.distinctOn != nil {
+		c, err := s.outputDistinctPage(e, groups)
+		if err == nil {
+			err = r.budget.Admit(&s.distinctOn.result)
+		}
+		return c, err == nil, err
 	}
 	p, err := s.q.compiled()
 	if err != nil {
@@ -209,6 +231,10 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 	if err != nil {
 		e.Result.abortResult()
 		return Cursor{}, false, err
+	}
+	if s.tree.DistinctGrouped {
+		c, err := NewResultCursor(&e.Result)
+		return c, err == nil, err
 	}
 	return s.cursor(&e.Result), true, nil
 }

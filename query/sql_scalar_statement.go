@@ -2489,7 +2489,7 @@ func (r *statementScalar) execute(
 		return Cursor{}, err
 	}
 	defer frame.intermediate.release(scratchBytes)
-	if r.ordered != nil {
+	if r.ordered != nil && !exec.deferDistinctOrder {
 		return r.executeOrdered(s, exec, frame, options, intermediateResource, inputRows)
 	}
 

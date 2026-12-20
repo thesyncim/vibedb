@@ -12,13 +12,19 @@ import (
 // CanPageAggregate reports whether a query can fold a sequence of segments
 // without keeping the input. EnableGroupSpill bounds GROUP BY state.
 func (s *Statement) CanPageAggregate() bool {
-	if s == nil || s.tree == nil || s.nested != nil || s.extAgg != nil || s.distinctOn != nil {
+	if s == nil || s.tree == nil || s.nested != nil || s.extAgg != nil {
 		return false
 	}
 	t := s.tree
-	if t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !t.DistinctGrouped) || t.LockMode != sqlast.RowLockNone ||
+	if t.With != nil || t.Set != nil || t.Extensions != nil || t.LockMode != sqlast.RowLockNone ||
 		len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Query != nil ||
-		len(t.Windows) != 0 || len(t.OrderBy) != 0 && !t.DistinctGrouped || t.Offset != nil || t.Limit != nil || t.Correlation != nil || s.RequiresCatalog() {
+		len(t.Windows) != 0 || t.Correlation != nil || s.RequiresCatalog() {
+		return false
+	}
+	if s.distinctOn != nil {
+		return s.canPageOutputDistinct()
+	}
+	if !t.DistinctGrouped && (t.Distinct || len(t.OrderBy) != 0 || t.Offset != nil || t.Limit != nil) {
 		return false
 	}
 	for _, term := range t.OrderBy {
@@ -39,6 +45,10 @@ func (s *Statement) CanPageAggregate() bool {
 	// Plain DISTINCT is lowered to one group per projected tuple.
 	return hasAggregate || len(t.GroupBy) != 0
 }
+
+// GroupedPages reports whether an eligible aggregate returns a stream of
+// groups rather than a single aggregate row. Only use after CanPageAggregate.
+func (s *Statement) GroupedPages() bool { return s.tree.Distinct || len(s.tree.GroupBy) != 0 }
 
 // AggregatePages folds one result at a time. Keep the same statement, arguments
 // and dedicated Exec for all Add calls and Finish. The page can be overwritten
@@ -61,6 +71,9 @@ func (a *AggregatePages) Reset() { _ = a.Close() }
 // Close invalidates the cursor and removes all temporary runs. Retry on
 // cleanup failure. Call on early termination as well as after the final page.
 func (a *AggregatePages) Close() error {
+	if a.statement != nil && a.statement.distinctOn != nil {
+		a.statement.distinctOn.resetExecution(a.statement.names)
+	}
 	if r := a.reader; r != nil {
 		if r.heap != nil {
 			closeGroupHeap(r.heap)
@@ -139,6 +152,9 @@ func (a *AggregatePages) Add(s *Statement, e *Exec, segment *store.Segment, args
 	if len(args) != s.params {
 		return fmt.Errorf("query: statement has %d placeholder(s) and %d argument(s) were bound", s.params, len(args))
 	}
+	if s.distinctOn != nil {
+		return a.addOutputDistinct(s, e, segment, args)
+	}
 	if a.accs == nil {
 		a.statement, a.exec = s, e
 		if _, err := normalizeIntermediateBytes(e.Options); err != nil {
@@ -148,8 +164,16 @@ func (a *AggregatePages) Add(s *Statement, e *Exec, segment *store.Segment, args
 			return err
 		}
 	}
+	first := a.reader == nil
 	if err := s.q.runInto(e, FromSegment(segment), nil, a); err != nil {
 		return s.translateSQLPathComparisonError(err)
+	}
+	if first && a.reader != nil && s.tree.DistinctGrouped {
+		w, err := s.BindPageWindow(args)
+		if err != nil {
+			return err
+		}
+		a.reader.window = w
 	}
 	return nil
 }
@@ -166,7 +190,7 @@ func (a *AggregatePages) Finish(s *Statement, e *Exec, segment *store.Segment, a
 			return Cursor{}, err
 		}
 	}
-	if a.stream && a.statement != nil && len(a.statement.tree.GroupBy) != 0 {
+	if a.stream && a.statement != nil && a.statement.GroupedPages() {
 		return Cursor{}, fmt.Errorf("query: use Next for streaming groups")
 	}
 	if a.finish || a.statement != s || a.exec != e {
@@ -296,8 +320,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 		// Unlike the heap executor, the paged reducer packs scalar headers
 		// into one growing arena. Charge for retained generations of the
 		// arena, group slice growth and the open-addressed index.
-		fixed = int64(3*unsafe.Sizeof(fileGroup{})+6*unsafe.Sizeof(fileGroupIndexSlot{})) +
-			saturatedProduct(int64(len(p.groupCols)), int64(4*unsafe.Sizeof(scalar{})))
+		fixed = keyGroupFixedBytes(len(p.groupCols))
 		copies = 4
 	}
 	for at, row := range rows {
@@ -365,4 +388,9 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 		}
 	}
 	return nil
+}
+
+func keyGroupFixedBytes(n int) int64 {
+	return int64(3*unsafe.Sizeof(fileGroup{})+6*unsafe.Sizeof(fileGroupIndexSlot{})) +
+		saturatedProduct(int64(n), int64(4*unsafe.Sizeof(scalar{})))
 }

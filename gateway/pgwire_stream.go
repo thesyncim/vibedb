@@ -231,7 +231,7 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	if len(p.tree.From) == 1 && (len(p.tree.OrderBy) == 0 || p.compiled.CanPageAggregate()) && !p.compiled.CanPageWindow() {
 		if p.compiled.CanPageAggregate() {
 			s.aggregate = &s.reduction
-			if len(p.tree.GroupBy) != 0 {
+			if p.compiled.GroupedPages() {
 				s.aggregate.EnableGroupSpill()
 			}
 		} else if p.tree.Offset != nil || p.tree.Limit != nil {
@@ -318,7 +318,7 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 	if len(s.stmt.tree.OrderBy) > 0 && s.aggregate == nil {
 		return s.nextOrder()
 	}
-	if s.aggregate != nil && s.evaluated && len(s.stmt.tree.GroupBy) != 0 {
+	if s.aggregate != nil && s.evaluated && s.stmt.compiled.GroupedPages() {
 		return s.nextGroups()
 	}
 	for {
@@ -334,7 +334,7 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 			s.evaluated = true
 			s.segment.Reset()
 			if s.aggregate != nil {
-				if len(s.stmt.tree.GroupBy) != 0 {
+				if s.stmt.compiled.GroupedPages() {
 					return s.nextGroups()
 				}
 				cur, err := s.aggregate.Finish(s.stmt.compiled, &s.exec, &s.segment, s.args)

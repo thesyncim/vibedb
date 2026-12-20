@@ -8,6 +8,7 @@ import (
 )
 
 type statementDistinctOn struct {
+	pageOrder     *plan
 	input         *Statement
 	visibleCount  int
 	onColIndices  []int
@@ -120,6 +121,16 @@ func prepareDistinctOnStatement(
 		onColIndices:  onIndices,
 		limitOperand:  tree.Limit,
 		offsetOperand: tree.Offset,
+	}
+	if tree.Distinct && len(tree.OrderBy) != 0 {
+		d.pageOrder = new(plan)
+		for _, o := range tree.OrderBy {
+			if o.Output < 1 || o.Output > visibleCount {
+				d.pageOrder = nil
+				break
+			}
+			d.pageOrder.order = append(d.pageOrder.order, planOrder{slot: o.Output - 1, dir: sqlOrderDirection(o.Desc, o.Nulls)})
+		}
 	}
 	return &Statement{
 		text:            src,
