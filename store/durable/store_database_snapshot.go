@@ -317,11 +317,9 @@ type databaseSnapshotEntry struct {
 type NamedTable struct {
 	Name  string
 	Table *Table
-	// BatchDocumentsHint bounds only the initial dedup-map reservation used by
-	// UpdateTables. Zero preserves the table-wide maximum. A precise
-	// hot-path hint avoids reserving a cold maintenance batch (for example a
-	// retry-ring release) on every small transaction; the batch still grows up
-	// to the table's hard MaxBatchDocuments limit.
+	// BatchDocumentsHint guides initial key indexing for UpdateTables. Up to eight
+	// keys need no index. Zero uses the table maximum, capped at 64 for the
+	// initial reservation. The batch can still grow to MaxBatchDocuments.
 	BatchDocumentsHint int
 }
 

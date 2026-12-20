@@ -102,6 +102,7 @@ type TxnLog struct {
 	opts     TxnLogOptions
 
 	commitMu       sync.Mutex
+	idleBatch      *checkpointGroupBatchWorkspace // one detached small batch, protected by commitMu
 	prepareQueue   chan prepareTask
 	prepareWorkers int
 	marker         *storeio.TxnMarker
@@ -373,6 +374,7 @@ func (l *TxnLog) Close() error {
 	if l.checkpointGroup != nil {
 		return ErrCheckpointGroupOwned
 	}
+	l.idleBatch = nil
 	if l.prepareQueue != nil {
 		close(l.prepareQueue)
 		l.prepareQueue = nil
@@ -742,6 +744,44 @@ func (b *DatabaseBatch) TableHandle(collection *Table) (*WriteBatch, error) {
 	return nil, ErrTxnTable
 }
 
+var txnBatchWorkspacePool = sync.Pool{
+	New: func() any {
+		return &checkpointGroupBatchWorkspace{}
+	},
+}
+
+// Keep one small reusable workspace independent of GC. Larger batches
+// and concurrent callers still share the reclaimable pool. Never wait for
+// another commit to finish just to put scratch away.
+func (l *TxnLog) returnBatch(ws *checkpointGroupBatchWorkspace) {
+	clear(ws.members)
+	if ws.smallBatch() && l.commitMu.TryLock() {
+		if l.idleBatch == nil && l.root != nil {
+			l.idleBatch = ws
+			l.commitMu.Unlock()
+			return
+		}
+		l.commitMu.Unlock()
+	}
+	txnBatchWorkspacePool.Put(ws)
+}
+
+const localBatchMembers = 8
+
+func (ws *checkpointGroupBatchWorkspace) smallBatch() bool {
+	if cap(ws.members) > localBatchMembers || cap(ws.writeBackings) > localBatchMembers {
+		return false
+	}
+	backings := ws.writeBackings[:cap(ws.writeBackings)]
+	for i := range backings {
+		w := &backings[i]
+		if cap(w.keys)+cap(w.values) > 8192 || cap(w.entries) > 128 || cap(w.position) > 256 {
+			return false
+		}
+	}
+	return true
+}
+
 // UpdateTables stages per-table mutations via fn, then commits the
 // dirty member set. A single dirty member routes through Table.Update.
 // K ≥ 2 runs the conditional-prepare / decision-sync / multi-gate publish
@@ -749,12 +789,6 @@ func (b *DatabaseBatch) TableHandle(collection *Table) (*WriteBatch, error) {
 //
 // limits is fail-closed at its zero value for K ≥ 2: UpdateTables never
 // substitutes package defaults.
-var txnBatchWorkspacePool = sync.Pool{
-	New: func() any {
-		return &checkpointGroupBatchWorkspace{}
-	},
-}
-
 func UpdateTables(
 	log *TxnLog,
 	members []NamedTable,
@@ -783,25 +817,29 @@ func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*
 	}
 	log.commitMu.Lock()
 	groupOwned := log.checkpointGroup != nil || log.checkpointGroupRetired
+	var ws *checkpointGroupBatchWorkspace
+	if !groupOwned && len(members) <= localBatchMembers {
+		ws, log.idleBatch = log.idleBatch, nil
+	}
 	log.commitMu.Unlock()
 	if groupOwned {
 		return ErrCheckpointGroupOwned
 	}
 	// prepare validates member identities and hints before the callback.
 	// Keep a private copy so callback mutations cannot change membership.
-	ws := txnBatchWorkspacePool.Get().(*checkpointGroupBatchWorkspace)
+	if ws == nil {
+		ws = txnBatchWorkspacePool.Get().(*checkpointGroupBatchWorkspace)
+	}
 	ws.members = append(ws.members[:0], members...)
 	ordered := ws.members
 	batch, err := ws.prepareBatch(ordered, next != nil)
 	if err != nil {
-		clear(ordered)
-		txnBatchWorkspacePool.Put(ws)
+		log.returnBatch(ws)
 		return err
 	}
 	defer func() {
 		ws.release()
-		clear(ordered)
-		txnBatchWorkspacePool.Put(ws)
+		log.returnBatch(ws)
 	}()
 
 	if next != nil {

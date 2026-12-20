@@ -1,8 +1,9 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
-	"unsafe"
+	"hash/maphash"
 )
 
 // ErrBatchTooLarge reports a batch whose mutations do not fit the reservation
@@ -17,15 +18,16 @@ var ErrBatchClosed = errors.New("vibedb: table write batch is no longer active")
 // writeBatchWorkspace contains the pooled, private staging storage for a
 // WriteBatch handle.
 type writeBatchWorkspace struct {
-	collection *Table
-	entries    []writeBatchEntry
-	position   map[string]int
-	keys       []byte
-	values     []byte
-	owner      *WriteBatch
-	private    *WriteBatch
-	canonical  bool
-	recovery   bool
+	collection   *Table
+	entries      []writeBatchEntry
+	position     []int
+	positionHint int
+	keys         []byte
+	values       []byte
+	owner        *WriteBatch
+	private      *WriteBatch
+	canonical    bool
+	recovery     bool
 }
 
 // WriteBatch is the callback-scoped handle for the mutations one Update applies
@@ -68,10 +70,14 @@ func (b *WriteBatch) value(entry writeBatchEntry) []byte {
 }
 
 func (workspace *writeBatchWorkspace) reset() {
+	// Keep the last working size for repeated bulk loads. A subsequent
+	// small batch need not clear a large index when it grows again.
+	if len(workspace.entries) > 0 && len(workspace.entries) <= linearBatchKeys {
+		workspace.position = workspace.position[:0]
+	}
 	workspace.entries = workspace.entries[:0]
 	workspace.keys = workspace.keys[:0]
 	workspace.values = workspace.values[:0]
-	clear(workspace.position)
 	workspace.canonical = false
 	workspace.recovery = false
 }
@@ -107,7 +113,7 @@ func newPrivateWriteBatchHandle(workspace *writeBatchWorkspace) *WriteBatch {
 
 func newOwnedWriteBatch(collection *Table, maxDocuments int) *WriteBatch {
 	workspace := &writeBatchWorkspace{collection: collection}
-	workspace.ensurePositionCapacity(maxDocuments)
+	workspace.positionHint = maxDocuments
 	return newWriteBatchHandle(workspace)
 }
 
@@ -156,10 +162,8 @@ func (b *WriteBatch) record(key []byte, src []byte, remove bool) error {
 	if !b.owned() {
 		return ErrBatchClosed
 	}
-	if b.position == nil {
-		b.ensurePositionCapacity(b.collection.options.MaxBatchDocuments)
-	}
-	if at, exists := b.position[string(key)]; exists {
+	at, slot := b.locate(key)
+	if at >= 0 {
 		old := b.entries[at]
 		nextBytes := len(b.keys) + len(b.values) - old.valueLength
 		if len(src) > b.collection.options.MaxBatchBytes-nextBytes {
@@ -178,19 +182,7 @@ func (b *WriteBatch) record(key []byte, src []byte, remove bool) error {
 		return ErrBatchTooLarge
 	}
 	b.canonical = false
-	entry := writeBatchEntry{
-		keyOffset: len(b.keys), keyLength: len(key),
-		valueOffset: len(b.values), valueLength: len(src), remove: remove,
-	}
-	b.keys = append(b.keys, key...)
-	b.values = append(b.values, src...)
-	b.entries = append(b.entries, entry)
-	ownedKey := b.key(entry)
-	// The map key borrows the batch-owned immutable key arena. reset clears the
-	// map before the arena can be reused, so no key outlives or observes a later
-	// batch. This avoids the allocating []byte-to-string copy on insertion while
-	// retaining Go's optimized map lookup for caller-owned keys.
-	b.position[unsafe.String(unsafe.SliceData(ownedKey), len(ownedKey))] = len(b.entries) - 1
+	b.appendEntry(key, src, remove, slot)
 	return nil
 }
 
@@ -204,32 +196,90 @@ func (b *WriteBatch) appendRecovery(key, src []byte, remove bool) error {
 	if !b.owned() {
 		return ErrBatchClosed
 	}
-	if b.position == nil {
-		b.ensurePositionCapacity(b.collection.options.MaxBatchDocuments)
-	}
-	if _, exists := b.position[string(key)]; exists {
+	at, slot := b.locate(key)
+	if at >= 0 {
 		return errors.New("vibedb: duplicate key in recovery batch")
 	}
-	entry := writeBatchEntry{
-		keyOffset: len(b.keys), keyLength: len(key),
-		valueOffset: len(b.values), valueLength: len(src), remove: remove,
-	}
-	b.keys = append(b.keys, key...)
-	b.values = append(b.values, src...)
-	b.entries = append(b.entries, entry)
-	ownedKey := b.key(entry)
-	b.position[unsafe.String(unsafe.SliceData(ownedKey), len(ownedKey))] = len(b.entries) - 1
+	b.appendEntry(key, src, remove, slot)
 	b.canonical = false
 	b.recovery = true
 	return nil
 }
 
-func (workspace *writeBatchWorkspace) ensurePositionCapacity(maxDocuments int) {
-	if workspace.position == nil {
-		workspace.position = make(map[string]int, maxDocuments)
-	} else {
-		clear(workspace.position)
+// Small batches need no index. Beyond that point a slot contains a
+// one-based entry number, never a pointer into a growable key arena.
+const linearBatchKeys = 8
+
+var batchKeySeed = maphash.MakeSeed()
+
+// locate returns the matching entry or -1 and the vacant insertion slot.
+// While the index is live it is at most half full and has no deletions.
+func (b *WriteBatch) locate(key []byte) (int, int) {
+	if len(b.entries) <= linearBatchKeys {
+		for i, entry := range b.entries {
+			if bytes.Equal(key, b.key(entry)) {
+				return i, 0
+			}
+		}
+		return -1, 0
 	}
+	return b.probe(key)
+}
+
+func (b *WriteBatch) probe(key []byte) (int, int) {
+	mask := len(b.position) - 1
+	for slot := int(maphash.Bytes(batchKeySeed, key)) & mask; ; slot = (slot + 1) & mask {
+		i := b.position[slot] - 1
+		if i < 0 || bytes.Equal(key, b.key(b.entries[i])) {
+			return i, slot
+		}
+	}
+}
+
+// Normal writes and recovery differ in admission and duplicate policy,
+// but own the same bytes and index them in exactly the same order.
+func (b *WriteBatch) appendEntry(key, src []byte, remove bool, slot int) {
+	// Grow large entry arrays with the index instead of copying them
+	// several times per doubling. Recovery may exceed the current hint.
+	if n := len(b.entries); n >= 256 && n == cap(b.entries) && n < b.positionHint {
+		entries := make([]writeBatchEntry, n, min(n*2, b.positionHint))
+		copy(entries, b.entries)
+		b.entries = entries
+	}
+	b.entries = append(b.entries, writeBatchEntry{
+		keyOffset: len(b.keys), keyLength: len(key),
+		valueOffset: len(b.values), valueLength: len(src), remove: remove,
+	})
+	b.keys = append(b.keys, key...)
+	b.values = append(b.values, src...)
+	n := len(b.entries)
+	if n <= linearBatchKeys {
+		return
+	}
+	if n == linearBatchKeys+1 || n > len(b.position)/2 {
+		size := max(32, len(b.position))
+		for size/2 < max(n, min(b.positionHint, 64)) {
+			size *= 2
+		}
+		if cap(b.position) < size {
+			b.position = make([]int, size)
+		} else {
+			b.position = b.position[:size]
+			clear(b.position)
+		}
+		// All entries are already distinct. Rebuild without comparing
+		// keys or reading the displaced entries on a collision.
+		mask := size - 1
+		for i, e := range b.entries {
+			at := int(maphash.Bytes(batchKeySeed, b.key(e))) & mask
+			for b.position[at] != 0 {
+				at = (at + 1) & mask
+			}
+			b.position[at] = i + 1
+		}
+		return
+	}
+	b.position[slot] = n
 }
 
 // replaceValue compacts a superseded value in place and repairs later offsets.
@@ -315,7 +365,7 @@ func PutBatch[T any](c *Table, rows []T, extract func(T) ([]byte, []byte)) error
 func (c *Table) fileWriteBatch() *WriteBatch {
 	if c.batch == nil {
 		c.batch = &writeBatchWorkspace{collection: c}
-		c.batch.ensurePositionCapacity(c.options.MaxBatchDocuments)
+		c.batch.positionHint = c.options.MaxBatchDocuments
 	}
 	workspace := c.batch
 	workspace.reset()
@@ -327,7 +377,7 @@ func (c *Table) fileWriteBatch() *WriteBatch {
 func (c *Table) filePrivateWriteBatch() *WriteBatch {
 	if c.batch == nil {
 		c.batch = &writeBatchWorkspace{collection: c}
-		c.batch.ensurePositionCapacity(c.options.MaxBatchDocuments)
+		c.batch.positionHint = c.options.MaxBatchDocuments
 	}
 	workspace := c.batch
 	workspace.reset()

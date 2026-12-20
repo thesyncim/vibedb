@@ -142,6 +142,21 @@ the cost of a physical publication. `BenchmarkSyncCutBatch` measures two
 replacements per sync with a reusable private batch handle. Public callback
 handles and multi-table transactions have separate costs.
 
+### How write batches use memory
+
+A batch copies keys and values into its own storage. Through eight keys it
+checks for duplicates directly. Larger batches index the copied bytes by
+row number. The index contains no pointers, and a hash collision always
+requires comparing the full key. Changing the same key twice keeps the
+last mutation. Journal replay uses the same lookup but rejects duplicate
+keys in a persisted batch.
+
+A transaction log can retain one small workspace across garbage collections.
+It detaches table references before reuse. Larger batches and concurrent
+callers can borrow reclaimable storage. `BatchDocumentsHint` affects the
+initial reservation only. Measure staging separately from journal sync
+with `BenchmarkWriteBatchKeys`.
+
 ## A transaction across tables
 
 A standalone transaction log can use the same compact publication for

@@ -397,7 +397,7 @@ type CheckpointGroup struct {
 
 // checkpointGroupBatchWorkspace is protected by CheckpointGroup.mu. Fixed
 // group ownership means every update can reuse the same bounded private
-// staging backings, dedup maps, and byte arenas; only cold growth allocates.
+// staging backings, key indexes, and byte arenas; only cold growth allocates.
 // Public DatabaseBatch and WriteBatch owner wrappers are fresh per callback.
 type checkpointGroupBatchWorkspace struct {
 	privateDB     DatabaseBatch
@@ -497,7 +497,7 @@ func (workspace *checkpointGroupBatchWorkspace) prepareBatch(members []NamedTabl
 		if hint == 0 {
 			hint = member.Table.options.MaxBatchDocuments
 		}
-		backing.ensurePositionCapacity(hint)
+		backing.positionHint = hint
 		backing.reset()
 		write := &handleSlice[index]
 		write.writeBatchWorkspace = backing
@@ -522,6 +522,7 @@ func (workspace *checkpointGroupBatchWorkspace) release() {
 		if write != nil {
 			closeDurableWriteBatch(write)
 		}
+		workspace.writeBackings[index].collection = nil
 		workspace.batches[index] = nil
 	}
 	clear(workspace.byName)
