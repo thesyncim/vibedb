@@ -222,7 +222,7 @@ file, writes the commit record into the reserved first page, syncs again,
 and then renames the file to `app.vdb.txstage` and syncs the directory.
 The copy reads rows straight from the file. Every 1 GiB it records a
 durable fence, and once a fence is durable it gives back the disk space
-of the rows it covers. The staging file therefore shrinks while the
+of the rows it covers. The staging file therefore usually shrinks while the
 tables grow. Each row carries a CRC-32C, and a damaged row stops recovery
 with an error instead of being applied.
 
@@ -272,6 +272,15 @@ these generations are not synced one by one: the table checkpoint before
 each fence makes them durable together, and retired pages are reused only
 after that checkpoint. The table is in final form when `COMMIT` returns.
 No later compaction or vacuum is needed.
+
+A sorted table gives back its staging space later than a chunked one.
+When its keys arrived in ascending order, data regions are released as
+the copy passes them, as above. When `COMMIT` sorted the rows, rows are
+read from every data region until the table's last fence, so the staging
+file stays at full size, plus 8 bytes per row of order, until that table
+is copied. Peak disk use is then the staging file plus the table's growth,
+and the free-space check counts it that way. A cross-table transaction
+releases each finished table before copying the next.
 
 Tables with secondary or unique indexes, columnar tables, and tables in a
 checkpoint group still take the 64-row chunk path.
