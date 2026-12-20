@@ -65,6 +65,9 @@ reconnect. By default all three voters run on the candidate host. You can
   the file exclusively and unlinks it before writing data.
   The file wraps into space freed by acknowledged records. Each copy
   borrows a 64 KiB block from the same pool as snapshot and WAL transfers.
+  The process has one fixed block and retains up to eight spares after
+  concurrent transfers. That bounds idle transfer storage at 576 KiB.
+  Additional simultaneous borrowers get temporary blocks.
   An idle spill keeps no transfer block. When at most 64 KiB remains,
   the source moves the suffix back to memory and closes the file.
   This also works when a new split captured the same data during sync.
