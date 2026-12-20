@@ -72,7 +72,14 @@ basicConstraints=CA:TRUE
 extendedKeyUsage=serverAuth,clientAuth
 CONF
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$tmp/tls/openssl.cnf" -keyout "$tmp/tls/key" -out "$tmp/tls/cert" 2>/dev/null
-  common+=(-v "$tmp/tls:/tls:ro" -e SSL_CERT_FILE=/tls/cert -e VIBEDB_LEDGER_CERT=/tls/cert -e VIBEDB_LEDGER_KEY=/tls/key -e VIBEDB_TEST_LEDGER=control:8443)
+  # With all capabilities dropped, container root cannot read the
+  # runner's 0600 key. Grant only the runner group read access inside
+  # the private temporary directory and keep the bind mount read-only.
+  gid=$(id -g)
+  chgrp "$gid" "$tmp/tls" "$tmp/tls/cert" "$tmp/tls/key"
+  chmod 750 "$tmp/tls"
+  chmod 640 "$tmp/tls/cert" "$tmp/tls/key"
+  common+=(--group-add "$gid" -v "$tmp/tls:/tls:ro" -e SSL_CERT_FILE=/tls/cert -e VIBEDB_LEDGER_CERT=/tls/cert -e VIBEDB_LEDGER_KEY=/tls/key -e VIBEDB_TEST_LEDGER=control:8443)
   docker run -d --name "$net-control" --network-alias control "${common[@]}" -v "$test_binary:/test:ro" -e VIBEDB_TEST_CONTROL=1 "$image" /test -test.run '^TestPromotionControlServer$' -test.timeout=5m >/dev/null
   for ((attempt=0;attempt<50;attempt++)); do
     if docker exec "$net-control" test -f /tmp/listening; then break; fi
