@@ -129,3 +129,30 @@ excludes statement construction, cursor setup and RF3 provisioning.
 Three interleaved runs used `-benchtime=3x -benchmem -cpu=2` on an
 Apple M4 Max. These short runs fit in one physical leaf. A structural
 split can still replace the seed.
+
+## Journal frame processing
+
+The publisher checks row framing and key order as it scans the encoded
+journal. It retains only the previous key for ordering. The receiver
+decodes into spare space in its output slice. A larger cut can grow the
+output and the publisher's frame buffer.
+
+`BenchmarkJournalImageBatches` in `./internal/storeio` processes three
+records per operation with warmed buffers. Publishing includes a local
+journal read. Receiving starts with the frame in memory. Neither includes
+network transfer, SQL execution or durability barriers.
+
+| Rows per record | Operation | Before (e76cb3a0d) | After | Heap bytes before → after |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Publish | 652 ns | 489 ns | 0 → 0 |
+| 1 | Decode | 186 ns | 155 ns | 0 → 0 |
+| 64 | Publish | 4.03 µs | 1.62 µs | 12,288 → 0 |
+| 64 | Decode | 3.22 µs | 1.56 µs | 12,288 → 0 |
+| 256 | Publish | 14.19 µs | 5.15 µs | 49,152 → 0 |
+| 256 | Decode | 12.37 µs | 6.12 µs | 49,152 → 0 |
+
+Medians of three interleaved runs on an Apple M4 Max with
+`-cpu=2 -benchtime=300ms -benchmem`. All six cases measured zero
+allocations after warmup. The larger cases previously allocated three
+times each. Recovery tests ran concurrently, so timings include host
+contention.

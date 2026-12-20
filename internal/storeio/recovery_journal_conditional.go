@@ -180,7 +180,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 // checksum-authenticated semantic failure (zero conditional identity, illegal
 // entry kind, body mismatch) is hard.
 func decodeRecoveryConditionalBatchRecord(
-	src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry,
+	src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, discard bool,
 ) (RecoveryRecord, int, error) {
 	sequence := binary.LittleEndian.Uint64(src[8:16])
 	generation := binary.LittleEndian.Uint64(src[16:24])
@@ -238,51 +238,9 @@ func decodeRecoveryConditionalBatchRecord(
 			"checksum-valid conditional batch entry arena overflows address space",
 		)
 	}
-	entries := scratch[:0]
-	if uint32(cap(entries)) < entryCount {
-		entries = make([]RecoveryBatchEntry, 0, entryCount)
-	}
-	cursor := uint64(RecoveryJournalRecordPrefixSize) + RecoveryConditionalHeaderSize
-	for i := uint32(0); i < entryCount; i++ {
-		if cursor+RecoveryBatchEntryHeaderSize > bodyEnd {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"checksum-valid conditional batch entry header overruns",
-			)
-		}
-		entryKind := binary.LittleEndian.Uint16(src[cursor : cursor+2])
-		if binary.LittleEndian.Uint16(src[cursor+2:cursor+4]) != 0 ||
-			(entryKind != recoveryRecordKindPut &&
-				entryKind != recoveryRecordKindDelete) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"checksum-valid conditional batch entry kind or reserved",
-			)
-		}
-		keyLen := uint64(binary.LittleEndian.Uint32(src[cursor+4 : cursor+8]))
-		valueLen := uint64(binary.LittleEndian.Uint32(src[cursor+8 : cursor+12]))
-		if keyLen == 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"checksum-valid conditional batch entry key length",
-			)
-		}
-		keyStart := cursor + RecoveryBatchEntryHeaderSize
-		valueStart := keyStart + keyLen
-		entryEnd := valueStart + valueLen
-		if entryEnd > bodyEnd {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-				"checksum-valid conditional batch entry overruns body",
-			)
-		}
-		entries = append(entries, RecoveryBatchEntry{
-			Kind:  entryKind,
-			Key:   src[keyStart:valueStart],
-			Value: src[valueStart:entryEnd],
-		})
-		cursor = entryEnd
-	}
-	if cursor != bodyEnd {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
-			"checksum-valid conditional batch body length mismatch",
-		)
+	entries, err := scanRecoveryEntries(src, RecoveryJournalRecordPrefixSize+RecoveryConditionalHeaderSize, bodyEnd, entryCount, recoveryRecordKindConditionalBatch, scratch, discard)
+	if err != nil {
+		return RecoveryRecord{}, 0, err
 	}
 	padded, ok := checkedRecoveryPadRaw(
 		sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize,
@@ -298,9 +256,6 @@ func decodeRecoveryConditionalBatchRecord(
 		Kind:        recoveryRecordKindConditionalBatch,
 		Entries:     entries,
 		Conditional: conditional,
-	}
-	if err := validateRecoveryRecord(rec); err != nil {
-		return RecoveryRecord{}, 0, err
 	}
 	return rec, padded, nil
 }

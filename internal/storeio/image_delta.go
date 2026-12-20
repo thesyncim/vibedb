@@ -123,17 +123,14 @@ func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosi
 		return err
 	}
 	b := (*d)[start:]
-	var scratch [8]RecoveryBatchEntry
+
 	for len(b) > 0 {
-		rec, n, err := decodeRecoveryInto(b, r.header.SectorSize, p.Sequence, scratch[:])
+		_, n, err := scanRecoveryRecord(b, r.header.SectorSize, p.Sequence, nil, true)
 		if err != nil {
 			return err
 		}
 		if n <= 0 || n > len(b) {
 			return ErrJournalGap
-		}
-		if err = validateRecoveryRecord(rec); err != nil {
-			return err
 		}
 		b = b[n:]
 		p.Sequence++

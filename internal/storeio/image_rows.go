@@ -11,13 +11,26 @@ type ImageDecoder struct {
 // ImageRows decodes only native, authenticated record boundaries from
 // an already verified frame. Uncommitted conditional prepares are skipped.
 func (decoder *ImageDecoder) ImageRows(dst []RecoveryBatchEntry, h RecoveryJournalHeader, b []byte, marker TxnMarkerHeader, decisions []byte) ([]RecoveryBatchEntry, error) {
+	// Decode into the unused output suffix when it is larger than the
+	// inline scratch. Never leave skipped or rejected frame bytes pinned.
 	defer clear(decoder.entries[:])
+	original := dst[len(dst):cap(dst)]
+	var success bool
+	defer func() {
+		if !success {
+			clear(original)
+		}
+	}()
 	nextDecision := 0
 	for len(b) > 0 {
 		if len(b) < RecoveryJournalRecordPrefixSize {
 			return nil, ErrJournalGap
 		}
-		r, n, err := decodeRecoveryInto(b, h.SectorSize, binary.LittleEndian.Uint64(b[8:]), decoder.entries[:])
+		scratch := decoder.entries[:]
+		if cap(dst)-len(dst) > len(scratch) {
+			scratch = dst[len(dst):cap(dst)]
+		}
+		r, n, err := decodeRecoveryInto(b, h.SectorSize, binary.LittleEndian.Uint64(b[8:]), scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -31,15 +44,23 @@ func (decoder *ImageDecoder) ImageRows(dst []RecoveryBatchEntry, h RecoveryJourn
 				return nil, err
 			}
 			if !ok {
+				clear(r.Entries)
 				continue
 			}
 		}
 		if len(r.Entries) > 0 {
-			dst = append(dst, r.Entries...)
+			if len(scratch) > len(decoder.entries) && len(r.Entries) <= len(scratch) {
+				dst = dst[:len(dst)+len(r.Entries)]
+			} else if len(dst) == 0 && len(r.Entries) > cap(scratch) {
+				dst = r.Entries
+			} else {
+				dst = append(dst, r.Entries...)
+			}
 		} else {
 			dst = append(dst, RecoveryBatchEntry{Kind: r.Kind, Key: r.Key, Value: r.Value})
 		}
 	}
+	success = true
 	return dst, nil
 }
 
