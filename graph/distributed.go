@@ -246,28 +246,15 @@ func (b *adjacencyBatch) fetch(route TraversalRoute, dir Direction, filter EdgeF
 	if len(p.IDs) > expansionPage+rows {
 		return ErrExpansion
 	}
-	// A complete row must end in a delimiter. A split row must advance.
-	completed := 0
-	for _, id := range p.IDs {
+	completed, end := 0, 0
+	for i, id := range p.IDs {
 		if id == InvalidNodeID {
 			completed++
+			end = i + 1
 		}
 	}
-	if completed > rows || len(p.IDs)-completed > expansionPage {
+	if !p.validRows(rows, completed, end, expansionPage, 1, q.Skip) {
 		return ErrExpansion
-	}
-	if p.Next == 0 {
-		if completed == 0 || p.IDs[len(p.IDs)-1] != InvalidNodeID {
-			return ErrExpansion
-		}
-	} else {
-		start := uint64(0)
-		if completed == 0 {
-			start = q.Skip
-		}
-		if completed == rows || p.Next <= start || p.Next-start > expansionPage {
-			return ErrExpansion
-		}
 	}
 	return nil
 }

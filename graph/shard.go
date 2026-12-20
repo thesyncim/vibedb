@@ -37,6 +37,27 @@ type ExpansionPage struct {
 	aux  *pageAux
 }
 
+// validRows checks the shared adjacency framing after a consumer has
+// counted delimiters. end is the word after the last complete row.
+// A continuation counts scanned edges, including any removed by filtering.
+func (p *ExpansionPage) validRows(rows, completed, end, words, stride int, skip uint64) bool {
+	if completed > rows || len(p.IDs)-completed > words {
+		return false
+	}
+	if p.Next == 0 {
+		return completed != 0 && end == len(p.IDs)
+	}
+	if completed != 0 {
+		skip = 0 // Skip belongs only to the first requested row.
+	}
+	if completed == rows || p.Next <= skip {
+		return false
+	}
+	scanned := p.Next - skip
+	return scanned >= uint64((len(p.IDs)-end)/stride) &&
+		scanned <= uint64((words-(end-completed))/stride)
+}
+
 // Expander serves one immutable range. Expand must not retain either argument.
 // TraversalClient sends these requests over a dedicated stream.
 type Expander interface {

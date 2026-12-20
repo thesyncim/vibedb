@@ -235,14 +235,15 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 			return nil, 0, ErrExpansion
 		}
 		p.first, p.skip, p.next, p.dir = first, skip, 0, q.Direction
+		completed := 0
 		for i := 0; i < len(ids); {
-			if p.rows == int(n) {
+			if completed == int(n) {
 				return nil, 0, ErrExpansion
 			}
 			if ids[i] == InvalidNodeID {
 				i++
-				p.rows++
-				p.ends[p.rows] = uint32(i)
+				completed++
+				p.ends[completed] = uint32(i)
 			} else {
 				if ids[i] >= r.d.count || i+r.stride > len(ids) {
 					return nil, 0, ErrExpansion
@@ -250,22 +251,14 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 				i += r.stride
 			}
 		}
-		next := p.page.Next
-		if len(ids)-p.rows > pageWords {
+		if !p.page.validRows(int(n), completed, int(p.ends[completed]), pageWords, r.stride, skip) {
 			return nil, 0, ErrExpansion
 		}
-		if next == 0 {
-			if p.rows == 0 || int(p.ends[p.rows]) != len(ids) {
-				return nil, 0, ErrExpansion
-			}
-		} else {
-			if p.rows == int(n) || next <= skip || next-skip > uint64(pageWords/r.stride) {
-				return nil, 0, ErrExpansion
-			}
-			if p.rows == 0 && first == u {
-				p.rows, p.ends[1], p.next = 1, uint32(len(ids)+1), next
-				return ids, next, nil
-			}
+		// Publish only fully validated pages to the replay cache.
+		p.rows = completed
+		if next := p.page.Next; next != 0 && completed == 0 && first == u {
+			p.rows, p.ends[1], p.next = 1, uint32(len(ids)+1), next
+			return ids, next, nil
 		}
 		// When several complete rows fill a bulk page, use the largest
 		// power-of-two block that fits them. This avoids refetching a

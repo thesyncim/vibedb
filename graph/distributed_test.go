@@ -247,3 +247,21 @@ func TestTraversalChainRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestExpansionRowBudget(t *testing.T) {
+	for _, stride := range []int{1, 4} {
+		p := ExpansionPage{IDs: make([]NodeID, 3*stride+1)}
+		p.IDs[stride] = InvalidNodeID
+		for _, next := range []uint64{0, 1, 2, 3, 4, 5} {
+			p.Next = next
+			if got := p.validRows(2, 1, stride+1, 4*stride, stride, 9); got != (next == 2 || next == 3) {
+				t.Fatalf("stride %d continuation %d accepted %v", stride, next, got)
+			}
+		}
+		p.IDs = p.IDs[:0]
+		p.Next = 10
+		if !p.validRows(1, 0, 0, 4*stride, stride, 9) || p.validRows(1, 0, 0, 4*stride, stride, 10) {
+			t.Fatal("filtered continuation")
+		}
+	}
+}

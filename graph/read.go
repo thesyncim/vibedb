@@ -262,15 +262,12 @@ func (d *DistributedTraversal) edges(ctx context.Context, id NodeID, dir Directi
 			return prefix, err
 		}
 		words := s.p.IDs
-		if s.p.Next == 0 {
-			if len(words) == 0 || words[len(words)-1] != InvalidNodeID {
-				return prefix, ErrExpansion
-			}
+		completed, end := 0, 0
+		if len(words)%4 == 1 && words[len(words)-1] == InvalidNodeID {
+			completed, end = 1, len(words)
 			words = words[:len(words)-1]
-		} else if s.p.Next <= s.q.Skip || s.p.Next-s.q.Skip > expansionPage/4 {
-			return prefix, ErrExpansion
 		}
-		if len(words)%4 != 0 || len(words) > expansionPage {
+		if len(words)%4 != 0 || !s.p.validRows(1, completed, end, expansionPage, 4, s.q.Skip) {
 			return prefix, ErrExpansion
 		}
 		for i := 0; i < len(words); i += 4 {
