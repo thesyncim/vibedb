@@ -7,6 +7,8 @@ cli=${2:?path to Linux vibedb}
 shard=${3:?path to Linux vibedb-shard}
 for binary in "$test_binary" "$cli" "$shard"; do test -x "$binary"; done
 fault=${4:-active}
+stalled=0
+if [[ $fault == stalled ]]; then fault=checkpoint; stalled=1; fi
 restart=0
 if [[ $fault == restart ]]; then fault=checkpoint; restart=1; fi
 net="vdb-promote-$$-$RANDOM"
@@ -49,7 +51,7 @@ read -r status <status
 exit "$status"
 LAUNCH
 chmod 755 "$tmp/launch"
-common=(--network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
+common=(-e VIBEDB_STALLED="$stalled" --network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
 if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
   if [[ $fault == checkpoint ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1 -e VIBEDB_TEST_CHECKPOINT=1); fi
   if [[ $fault == released ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1); fi
@@ -87,6 +89,9 @@ for i in 2 3; do
     args=()
     if [[ -n ${VIBEDB_TEST_LEDGER:-} ]]; then args=(--ledger "$VIBEDB_TEST_LEDGER" --handoff voters); fi
     if [[ ${VIBEDB_TEST_PRECLAIM:-} == 1 ]]; then args+=(--standby); fi
+    # Hold a writer independently of the launcher. Removing the candidate
+    # now delivers neither data nor EOF to the blocked standby.
+    if [[ $VIBEDB_STALLED == 1 ]]; then exec 7<>request; fi
     /vibedb cluster promote --receive-voter "$1" --serve --root "$root" --shard-binary /shard "${args[@]}" <request >response || rc=$?
     if [[ -f restart ]]; then
       touch stopped

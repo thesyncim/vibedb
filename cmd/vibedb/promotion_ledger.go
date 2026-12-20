@@ -24,7 +24,11 @@ func (l *promotionLedger) connect(ctx context.Context, h *snapshot.Handoff) erro
 	if err != nil {
 		return err
 	}
-	if err = conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	deadline := time.Now().Add(10 * time.Second)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	if err = conn.SetDeadline(deadline); err != nil {
 		conn.Close()
 		return err
 	}
@@ -77,9 +81,9 @@ type voterRecovery struct {
 	addr, name     string
 }
 
-// EOF only triggers reconciliation. A standby can compete for the same
+// EOF or an idle launcher only triggers reconciliation. A standby can compete for the same
 // durable owner after preflight and an independently recorded source fence.
-func (r voterRecovery) activation(ctx context.Context, job dbimage.Job) (dbimage.Job, error) {
+func (r voterRecovery) activation(ctx context.Context, job dbimage.Job, attempts int) (dbimage.Job, error) {
 	l := promotionLedger{dial: promotionLedgerDialer(r.addr)}
 	h := snapshot.Handoff{Name: r.name}
 	compete := r.standby && job.Phase == "prepared" && job.Pending == "" && job.RaftTail && job.Completed == 3*len(job.Schemas)
@@ -102,7 +106,7 @@ func (r voterRecovery) activation(ctx context.Context, job dbimage.Job) (dbimage
 		}
 	}
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():

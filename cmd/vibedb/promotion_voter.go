@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -703,6 +704,32 @@ func resumePromotionVoter(root, binary string, number int, recovery voterRecover
 	return servePromotionVoter(root, binary, manifest, number, sha256.Sum256(raw), job, recovery, true)
 }
 
+type standbyInput struct {
+	input     *os.File
+	interval  time.Duration
+	reconcile func() bool
+}
+
+// Read the checkpoint length and body with a single readiness check
+// when both are available. Partial frames still use the idle probe.
+func (s *standbyInput) buffered() io.Reader { return bufio.NewReaderSize(s, 44) }
+
+func (s *standbyInput) Read(p []byte) (int, error) {
+	for s.reconcile != nil && len(p) > 0 {
+		ready, err := voterReadable(s.input, s.interval)
+		if err != nil {
+			return 0, err
+		}
+		if ready {
+			break
+		}
+		if s.reconcile() {
+			s.reconcile = nil
+		}
+	}
+	return s.input.Read(p)
+}
+
 func servePromotionVoter(root, binary, manifest string, number int, expected [32]byte, job dbimage.Job, recovery voterRecovery, resume bool) error {
 	serve := recovery.serve
 	var journal *voterJournal
@@ -773,29 +800,79 @@ func servePromotionVoter(root, binary, manifest string, number int, expected [32
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var active dbimage.Job
+	var idleDecision chan dbimage.Job
+	var gateOpened chan struct{}
+	if journal != nil && serve && !resume && recovery.addr != "" {
+		idleDecision = make(chan dbimage.Job)
+		gateOpened = make(chan struct{})
+	}
+
 	finished := make(chan error, 1)
 	go func() {
 		var err error
+		var received dbimage.Job
 		verified := job
 		if resume {
 			err = io.EOF
 		} else {
-			active, err = readVoterCheckpoints(os.Stdin, root, &verified, journal)
+			var input io.Reader = os.Stdin
+			var recovered dbimage.Job
+			if idleDecision != nil {
+				input = (&standbyInput{input: os.Stdin, interval: 2 * time.Second, reconcile: func() bool {
+					// Only this reader advances the journal. A partial frame has
+					// no standing until its entire checkpoint has been synced.
+					probe := job
+					if cut := journal.last.String(); cut != job.Online {
+						probe.CaughtUp = cut
+					}
+					probeCtx, stopProbe := context.WithTimeout(ctx, 2*time.Second)
+					decision, e := recovery.activation(probeCtx, probe, 1)
+					stopProbe()
+					if e != nil {
+						return false
+					}
+					select {
+					case idleDecision <- decision:
+						journal.sealed = true
+						recovered = decision
+						return true
+					case <-ctx.Done():
+						return true
+					}
+				}}).buffered()
+			}
+			received, err = readVoterCheckpoints(input, root, &verified, journal)
+			if recovered.Phase == "active" {
+				// A slow supervisor can still finish its original frame. Only
+				// acknowledge a matching decision after the local gate opened.
+				if err == nil && received.Active() && voterCanResume(&recovered, &received) {
+					select {
+					case <-ctx.Done():
+					case <-gateOpened:
+						_, _ = os.Stdout.Write([]byte{'A'})
+					}
+				}
+				return
+			}
 		}
-		if err == nil && verified.CaughtUp != "" && active.CaughtUp != verified.CaughtUp {
+		if err == nil && verified.CaughtUp != "" && received.CaughtUp != verified.CaughtUp {
 			err = errors.New("activation does not match verified checkpoint")
 		}
 		if serve && recovery.addr != "" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-			active, err = recovery.activation(ctx, verified)
+			received, err = recovery.activation(ctx, verified, 5)
 		}
+		active = received
 		finished <- err
 	}()
 	stopped := func() error { return fmt.Errorf("voter stopped: %v %s", child.waitError(), child.diagnostics.String()) }
+	idle := false
 	select {
 	case <-stop:
 		return nil
 	case <-child.done:
 		return stopped()
+	case active = <-idleDecision:
+		idle = true
 	case err := <-finished:
 		if err != nil {
 			return err
@@ -810,8 +887,11 @@ func servePromotionVoter(root, binary, manifest string, number int, expected [32
 	if _, err := gate.Write([]byte{1}); err != nil {
 		return err
 	}
+	if idle {
+		close(gateOpened)
+	}
 	var ackErr error
-	if !resume {
+	if !resume && !idle {
 		_, ackErr = os.Stdout.Write([]byte{'A'})
 	}
 	if !serve {

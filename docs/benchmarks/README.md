@@ -334,6 +334,18 @@ Docker host. Measuring client downtime across physical hosts requires a
 continuous client workload. The restart quarantine is unchanged.
 See [standby restart](../design/promotion-voters.md#restart-both-standbys-without-the-supervisor).
 
+`BenchmarkVoterPipeFrame` writes one 44-byte checkpoint through an OS
+pipe and reads the length and payload. On macOS arm64 (M4 Max, two Go
+processors), three runs of 10,000 frames measured a median of 1.233 µs
+with plain input and 1.543 µs with buffered standby polling. Both used
+0 B/op and 0 allocations/op. This excludes the journal sync and the
+TLS ledger checks triggered by an idle stream.
+
+In Linux arm64 Docker, the first survivor SQL check took 1.54 s with
+the launcher pipe held open and 7.67 s after restarting both receivers.
+An earlier run before buffering measured 1.44 s and 17.68 s respectively.
+These individual restart samples show substantial variability.
+
 `BenchmarkVoterCheckpoints` decodes 1,024 consecutive 44-byte frames
 from memory and saves the last complete position on EOF. Three runs of
 1,000 streams on the M4 Max took a median 15.436 µs per stream, 192 B

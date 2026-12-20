@@ -21,6 +21,7 @@ type voterJournal struct {
 	identity [32]byte
 	last     snapshot.Position
 	slot     int64
+	sealed   bool // no more advances once an idle probe establishes ownership
 }
 
 func (j *voterJournal) checksum(data []byte) [32]byte {
@@ -123,6 +124,9 @@ func (j *voterJournal) save(p snapshot.Position) error {
 		if j.last.Base != p.Base || p.End <= j.last.End {
 			return errors.New("regressing durable voter checkpoint")
 		}
+	}
+	if j.sealed {
+		return errors.New("checkpoint after ledger activation")
 	}
 	raw := j.encode(p)
 	offset := voterSlotStride - j.slot

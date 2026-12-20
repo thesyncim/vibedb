@@ -143,9 +143,22 @@ It conditionally advances the old position, then checks ownership again.
 Recovery leaves the previous ready ticket in place.
 
 A ticket still marked `ready`, a different winner or an unavailable ledger
-keeps SQL closed. The transport must deliver EOF. A stalled stream alone
-does not trigger takeover. If no survivor received the final checkpoint
-and the ledger lacks that position, resume the original workspace.
+keeps SQL closed. If no survivor received the final checkpoint and the
+ledger lacks that position, resume the original workspace.
+
+### When the launcher stops sending data
+
+On Linux and macOS, a receiver running with `--serve --standby` checks
+the ledger after two seconds without input following preflight. This
+also works if the connection stalls halfway through a frame. The receiver
+uses its last synced checkpoint. A timeout only starts a check. SQL stays
+closed until the ledger proves ownership and the receiver saves the active
+job. A matching activation from a delayed supervisor is acknowledged only
+after the local SQL gate opens.
+
+Each idle check uses a fresh TLS connection with a two-second probe
+budget. If it fails, the receiver waits for input again. On other platforms
+or without standby mode, launcher recovery still requires EOF.
 
 ## Restart both standbys without the supervisor
 
@@ -295,6 +308,11 @@ The `checkpoint` case stages an independent ready ticket and fences the
 source after the final Raft acknowledgement. It kills the supervisor before
 its owner row advances. Both remaining voters must recover the missing
 position, serve the last of 32 columnar updates and verify a new write.
+
+The `stalled` case repeats the checkpoint failure with an extra writer
+holding each receiver pipe open. The supervisor disappears without
+delivering EOF. The two standbys must reconcile with the separate ledger
+and pass the same SQL checks.
 
 The `restart` case stops both standby processes and their shards after
 the last checkpoint reaches both disks. It then kills the supervisor
