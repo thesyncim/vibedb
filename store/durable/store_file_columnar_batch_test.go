@@ -399,3 +399,22 @@ func jsonEqualBytes(t *testing.T, a, b []byte) bool {
 	nb, _ := json.Marshal(vb)
 	return bytes.Equal(na, nb)
 }
+
+func TestColumnarMergeParserScratchBoundary(t *testing.T) {
+	cols := columnarBatchTestCols()
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(cols...)
+	var scratch []byte
+	for i, meta := range []string{"null", "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]", "{}"} {
+		doc := []byte(fmt.Sprintf(`{"meta":%s,"id":"x\\y","seq":%d,"score":1.5,"active":true}`, meta, i))
+		var err error
+		scratch, err = appendJSONDocumentToColumnarBatch(b, cols, doc, scratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Rows != i+1 || string(b.Cols[0].Bytes(i)) != "x\\y" || b.Cols[1].I64[i] != int64(i) || b.Cols[2].F64[i] != 1.5 || !b.Cols[3].Bool(i) {
+			t.Fatal("incorrect row", i)
+		}
+	}
+}

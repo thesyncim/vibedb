@@ -70,6 +70,7 @@ type WriteTransaction struct {
 	fileEnd      uint64
 	nextID       uint64
 	allocated    int
+	writeLimit   int // includes any materialization patch descriptors
 	reuseEdits   []ReuseEdit
 	reuseEnabled bool
 	active       bool
@@ -267,7 +268,14 @@ func (t *WriteTransaction) Reset(
 		if err = committer.bindFrameCache(cache); err != nil {
 			return err
 		}
-		batch, err = committer.beginFrameNative(maxPages)
+		// Cache-backed pages borrow frames on allocation. Keep the full
+		// admission bound but avoid a worst-case descriptor array for
+		// each queued transaction that touches only a handful of pages.
+		initial := maxPages
+		if maxPages <= committer.options.MaxPagesPerBatch {
+			initial = min(maxPages, 8)
+		}
+		batch, err = committer.beginFrameNative(initial)
 	} else {
 		batch, err = committer.Begin(maxPages)
 	}
@@ -276,7 +284,7 @@ func (t *WriteTransaction) Reset(
 	}
 	*t = WriteTransaction{
 		committer: committer, cache: cache, batch: batch, options: options,
-		fileEnd: options.FileEnd, nextID: options.NextLogicalID,
+		fileEnd: options.FileEnd, nextID: options.NextLogicalID, writeLimit: maxPages,
 		reuseEdits: options.ReuseJournal[:0], reuseEnabled: true, active: true,
 	}
 	return nil
@@ -337,7 +345,7 @@ func BeginHybridWriteTransaction(
 	}
 	return &WriteTransaction{
 		committer: committer, cache: cache, batch: batch, options: options,
-		fileEnd: options.FileEnd, nextID: options.NextLogicalID,
+		fileEnd: options.FileEnd, nextID: options.NextLogicalID, writeLimit: len(batch.pages),
 		reuseEdits: options.ReuseJournal[:0], reuseEnabled: true, active: true,
 	}, nil
 }
@@ -369,6 +377,11 @@ func (t *WriteTransaction) resizePages(pageCount int) error {
 		err = t.batch.resizeMaterializationPages(pageCount)
 	} else {
 		err = t.batch.ResizePages(pageCount)
+	}
+	if err == nil {
+		// A publish failure can leave the transaction active after
+		// returning unused buffers. Do not reopen that reservation.
+		t.writeLimit = len(t.batch.pages)
 	}
 	return err
 }
@@ -469,7 +482,10 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 	index := t.allocated
 	writeIndex := index + int(t.batch.materializationPatchCount)
 	if writeIndex >= len(t.batch.pages) {
-		return TransactionPage{}, ErrTooManyPages
+		if writeIndex >= t.writeLimit {
+			return TransactionPage{}, ErrTooManyPages
+		}
+		t.growFrameWrites()
 	}
 	write := &t.batch.pages[writeIndex]
 	allocateLogicalID := logicalID == 0
@@ -518,6 +534,21 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 		tx: t, index: index, ref: ref,
 		bytes: buffer[:int(length):int(length)], frame: frameIndex,
 	}, nil
+}
+
+// Only the transaction owner can grow the descriptor slice. TransactionPage
+// retains an index and a cache frame, so previously returned pages remain
+// valid. A recycled batch may contain stale frame flags beyond its length.
+func (t *WriteTransaction) growFrameWrites() {
+	pages := t.batch.pages
+	size := min(t.writeLimit, 2*len(pages))
+	if size <= cap(pages) {
+		t.batch.pages = pages[:size]
+		clear(t.batch.pages[len(pages):])
+		return
+	}
+	t.batch.pages = make([]Write, size)
+	copy(t.batch.pages, pages)
 }
 
 // reserveDirtyFrameBehindFence is the refusal path of a frame-native
@@ -772,10 +803,10 @@ func (t *WriteTransaction) RemainingPages() int {
 		return 0
 	}
 	used := t.allocated + int(t.batch.materializationPatchCount)
-	if used >= len(t.batch.pages) {
+	if used >= t.writeLimit {
 		return 0
 	}
-	return len(t.batch.pages) - used
+	return t.writeLimit - used
 }
 
 // DisableReuse seals allocator edits for this transaction. Subsequent pages

@@ -1098,19 +1098,17 @@ func appendColumnarJSONString(dst []byte, raw []byte) []byte {
 // statement larger than one batch retains the original COW publication.
 func writeColumnarRows(t *table, dst *durable.Table, keys [][]byte, batches []*columnbatch.Batch) error {
 	if dst == t.collection && t.columnarCursors.Load() != 0 && len(keys) <= dst.MaxBatchDocuments() {
-		err := dst.Update(func(w *durable.WriteBatch) error {
-			var doc []byte
-			i := 0
-			for _, b := range batches {
-				for r := range b.Rows {
-					doc = appendColumnarBatchRowJSON(doc[:0], b, r)
-					if err := w.Put(keys[i], doc); err != nil {
-						return err
-					}
-					i++
-				}
+		var inline [128]byte
+		doc := inline[:0]
+		bi, row := 0, 0
+		err := durable.PutBatch(dst, keys, func(key []byte) ([]byte, []byte) {
+			for row == batches[bi].Rows {
+				bi++
+				row = 0
 			}
-			return nil
+			doc = appendColumnarBatchRowJSON(doc[:0], batches[bi], row)
+			row++
+			return key, doc
 		})
 		if !errors.Is(err, durable.ErrBatchTooLarge) && !errors.Is(err, durable.ErrDocumentTooLarge) {
 			return err

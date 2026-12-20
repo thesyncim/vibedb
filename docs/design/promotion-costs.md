@@ -156,3 +156,38 @@ Medians of three interleaved runs on an Apple M4 Max with
 allocations after warmup. The larger cases previously allocated three
 times each. Recovery tests ran concurrently, so timings include host
 contention.
+
+## Replicating a single columnar update
+
+Both benchmarks update one row and wait for the local publisher and
+loopback TLS mirror to sync. `BenchmarkColumnarPreparedStream` prepares
+the statement once and keeps one response open after a warmup write.
+`BenchmarkColumnarIncrementalMirror` submits SQL text and polls the
+publisher over HTTPS for each cut.
+
+| Per update | Before (f98c5b5a1) | After |
+| --- | ---: | ---: |
+| Prepared stream, bytes allocated | 182,380 | 1,986 |
+| Prepared stream, allocations | 25 | 10 |
+| Prepared stream, time | 18.36 ms | 17.72 ms |
+| Polling, bytes allocated | 197,322 | 20,295 |
+| Polling, allocations | 168 | 153 |
+| Polling, time | 18.58 ms | 18.65 ms |
+
+Medians of three paired runs on an Apple M4 Max using
+`-cpu=2 -benchtime=50x -benchmem`. Storage tests ran concurrently.
+The timing ranges overlap. Both builds wrote 714.4 WAL bytes per
+update. These short runs include queue slots being used for the first
+time. Longer runs amortize that expense. Allocated bytes are cumulative
+heap traffic per operation, not resident memory.
+
+Cache-backed writes now start with at most eight page descriptors per
+queue slot. The descriptor array grows to the configured page limit as
+needed. The slot keeps that capacity for reuse. Columnar leaf merges
+also reuse key arrays and encoder buffers across tables. A larger write
+or a pool miss can still allocate.
+
+One longer pair of 500 prepared updates averaged 24,466 bytes and 22
+allocations per update before the change, then 1,072 bytes and 8
+allocations after it. Both wrote 696.5 WAL bytes per update. This run
+used the same two Go processors and loopback TLS connection.

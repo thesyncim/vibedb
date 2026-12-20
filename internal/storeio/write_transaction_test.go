@@ -783,3 +783,78 @@ func TestWriteTransactionBestFitRollback(t *testing.T) {
 		t.Fatalf("rollback %v: %v", err, free)
 	}
 }
+
+func TestFrameTransactionDescriptorGrowth(t *testing.T) {
+	const limit = 19
+	size := uint32(os.Getpagesize())
+	f, err := os.CreateTemp(t.TempDir(), "frames")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c, err := NewCommitter(f, DeviceOptions{Backend: BackendPortable, BufferCount: 32, BufferSize: int(size)}, CommitterOptions{QueueSlots: 2, MaxPagesPerBatch: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cache, err := NewPageCache(f, PageCacheOptions{PageSize: int(size), ResidentBytes: int64(64 * size), StoreID: testStoreID, ReadConcurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	opts := WriteTransactionOptions{StoreID: testStoreID, Generation: 1, PageSize: size, FileEnd: testMutableStoreDataStart(size), NextLogicalID: 2}
+	var tx WriteTransaction
+	if err := tx.Reset(c, cache, limit+1, opts); !errors.Is(err, ErrTooManyPages) {
+		t.Fatalf("oversized reservation: %v", err)
+	}
+	for pass := range 2 {
+		if err := tx.Reset(c, cache, limit, opts); err != nil {
+			t.Fatal(err)
+		}
+		if pass == 0 && cap(tx.batch.pages) >= limit {
+			t.Fatal("allocated full reservation on reset")
+		}
+		var pages [limit]TransactionPage
+		for i := range pages {
+			if tx.RemainingPages() != limit-i {
+				t.Fatal("incorrect admission window", i)
+			}
+			pages[i], err = tx.Allocate(PageIndexPosting, size, 0)
+			if err != nil {
+				t.Fatal(i, err)
+			}
+			if tx.batch.pages[i].Length != 0 {
+				t.Fatal("stale descriptor", i)
+			}
+		}
+		if _, err := tx.Allocate(PageIndexPosting, size, 0); !errors.Is(err, ErrTooManyPages) {
+			t.Fatal(err)
+		}
+		// Stage in reverse order so early page handles must survive growth.
+		for i := len(pages) - 1; i >= 0; i-- {
+			p := pages[i]
+			if _, err := InitPage(p.Bytes(), PageHeader{StoreID: testStoreID, Generation: 1, LogicalID: p.Ref().LogicalID, PageSize: size, PayloadLength: 1, Kind: PageIndexPosting}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := SealPage(p.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Stage(); err != nil {
+				t.Fatal(i, err)
+			}
+		}
+		if pass == 0 {
+			if err := tx.Abort(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		state := StateRoot{StoreID: testStoreID, Generation: 1, PageSize: size, MaxPageSize: 64 << 10, NextLogicalID: tx.NextLogicalID()}
+		if err := tx.PublishInline(state, InlineFreeDelta{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Wait(1); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

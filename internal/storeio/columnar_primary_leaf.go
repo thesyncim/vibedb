@@ -26,6 +26,18 @@ type ColumnarPrimaryLeafBuilder struct {
 	encoder   columnbatch.StripeEncoder
 }
 
+// ResetScratch bounds retained temporary encodings after oversized leaf
+// attempts. No returned payload may still be in use.
+func (b *ColumnarPrimaryLeafBuilder) ResetScratch() {
+	b.encoder.ResetScratch()
+	if cap(b.keyBlock) > 2*CommonPrimaryLeafMaxExtentBytes {
+		b.keyBlock = nil
+	}
+	if cap(b.stripeBuf) > 2*CommonPrimaryLeafMaxExtentBytes {
+		b.stripeBuf = nil
+	}
+}
+
 // ColumnarPrimaryLeafExtentClass returns the 4 KiB-aligned extent class
 // (4/8/12/16/24/32/48/64 KiB) required for a columnar leaf payload of payloadLen
 // bytes.

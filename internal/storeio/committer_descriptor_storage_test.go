@@ -234,6 +234,7 @@ func TestCommitterDescriptorStorageWriteTransactionDurabilityAndReuse(t *testing
 		deviceBuffers = 1024
 		maxPages      = deviceBuffers - 1
 		generations   = 3
+		initial       = 8
 	)
 	pageSize := testSuperblockPageSize
 	file, err := os.CreateTemp(t.TempDir(), "descriptor-storage-durable-*")
@@ -284,7 +285,7 @@ func TestCommitterDescriptorStorageWriteTransactionDurabilityAndReuse(t *testing
 		} else if batch.index != firstSlot {
 			t.Fatalf("generation %d used slot %d, want warmed slot %d", generation, batch.index, firstSlot)
 		}
-		if len(batch.pages) != maxPages || cap(batch.pages) != maxPages ||
+		if tx.RemainingPages() != maxPages || len(batch.pages) != initial || cap(batch.pages) != initial ||
 			len(batch.bufferIndexes) != 2 || cap(batch.bufferIndexes) != 2 {
 			t.Fatalf("generation %d descriptor storage = pages len/cap %d/%d indexes len/cap %d/%d", generation,
 				len(batch.pages), cap(batch.pages), len(batch.bufferIndexes), cap(batch.bufferIndexes))
@@ -355,15 +356,15 @@ func TestCommitterDescriptorStorageWriteTransactionDurabilityAndReuse(t *testing
 		pageCapacity += cap(batch.pages)
 		indexCapacity += cap(batch.bufferIndexes)
 		if index == int(firstSlot) {
-			if cap(batch.pages) != maxPages || cap(batch.bufferIndexes) != 2 {
-				t.Fatalf("warmed slot %d capacities = pages %d indexes %d, want %d and 2", index, cap(batch.pages), cap(batch.bufferIndexes), maxPages)
+			if cap(batch.pages) != initial || cap(batch.bufferIndexes) != 2 {
+				t.Fatalf("warmed slot %d capacities = pages %d indexes %d, want %d and 2", index, cap(batch.pages), cap(batch.bufferIndexes), initial)
 			}
 		} else if cap(batch.pages) != 0 || cap(batch.bufferIndexes) != 0 {
 			t.Fatalf("untouched slot %d capacities = pages %d indexes %d, want 0 and 0", index, cap(batch.pages), cap(batch.bufferIndexes))
 		}
 	}
-	if pageCapacity != maxPages || indexCapacity != 2 {
-		t.Fatalf("aggregate retained capacity = pages %d indexes %d, want %d and 2", pageCapacity, indexCapacity, maxPages)
+	if pageCapacity != initial || indexCapacity != 2 {
+		t.Fatalf("aggregate retained capacity = pages %d indexes %d, want %d and 2", pageCapacity, indexCapacity, initial)
 	}
 
 	options := WriteTransactionOptions{

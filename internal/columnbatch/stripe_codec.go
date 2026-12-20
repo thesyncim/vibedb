@@ -103,7 +103,7 @@ type StripeEncoder struct {
 	rawScratch  []byte
 	lz4Scratch  []byte
 	lz4Comp     *lz4.Compressor
-	dictTable   []uint64    // open-addressed slots: [gen:16 | hashTag:32 | dictIdx:16]
+	dictTable   []uint64 // open-addressed slots: [gen:16 | hashTag:32 | dictIdx:16]
 	dictGen     uint16
 	dictEntries []dictEntry // unique entries (zero Go pointers)
 	dictU64     []uint64    // unique 64-bit scalar values for Int64/Float64 EncDict
@@ -117,6 +117,12 @@ var stripeEncoderPool = sync.Pool{
 }
 
 func putStripeEncoder(e *StripeEncoder) {
+	e.ResetScratch()
+	stripeEncoderPool.Put(e)
+}
+
+// ResetScratch releases oversized buffers before reusing a stripe encoder.
+func (e *StripeEncoder) ResetScratch() {
 	if cap(e.rawScratch) > stripeEncoderPoolMaxCap {
 		e.rawScratch = nil
 	} else {
@@ -130,7 +136,6 @@ func putStripeEncoder(e *StripeEncoder) {
 	e.dictEntries = e.dictEntries[:0]
 	e.dictU64 = e.dictU64[:0]
 	e.dictIndices = e.dictIndices[:0]
-	stripeEncoderPool.Put(e)
 }
 
 func (e *StripeEncoder) resizeRawScratch(n int) []byte {
@@ -905,7 +910,7 @@ func (e *StripeEncoder) dictProbeHasRepeat(
 				return false
 			}
 			if uLen > 0 {
-				s = arena[int(uOff) : int(uOff+uLen)]
+				s = arena[int(uOff):int(uOff+uLen)]
 			}
 		}
 		if hasPrev && bytes.Equal(s, prevSlice) {
@@ -968,7 +973,7 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 		if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
 			return nil, 0, ErrBoundsExceeded
 		}
-		s := arena[int(uOff) : int(uOff+uLen)]
+		s := arena[int(uOff):int(uOff+uLen)]
 		if !firstSet {
 			firstSlice = s
 			firstSet = true
@@ -1014,7 +1019,7 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 					return nil, 0, ErrBoundsExceeded
 				}
 				if uLen > 0 {
-					s = arena[int(uOff) : int(uOff+uLen)]
+					s = arena[int(uOff):int(uOff+uLen)]
 					ref = rawRef
 				}
 			}

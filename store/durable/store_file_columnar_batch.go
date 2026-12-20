@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -112,11 +113,22 @@ func appendJSONDocumentToColumnarBatch(
 	doc []byte,
 	textBuf []byte,
 ) ([]byte, error) {
-	parsed, err := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
-	if err != nil {
+	// A small flat row fits in stack scratch. Wide and nested values
+	// still use the general parser without a column count restriction.
+	var entries [16]vibejson.IndexEntry
+	idx, err := vibejson.BuildIndex(doc, entries[:])
+	var root vibejson.Node
+	if errors.Is(err, document.ErrIndexFull) {
+		parsed, parseErr := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
+		if parseErr != nil {
+			return textBuf, fmt.Errorf("vibedb: parse columnar row: %w", parseErr)
+		}
+		root = parsed.Node()
+	} else if err != nil {
 		return textBuf, fmt.Errorf("vibedb: parse columnar row: %w", err)
+	} else {
+		root = idx.Root()
 	}
-	root := parsed.Node()
 	if root.Kind() != document.Object {
 		return textBuf, errors.New("vibedb: columnar row must be a JSON object")
 	}
@@ -416,6 +428,27 @@ func (c *Table) decodeColumnarLeafRecords(
 	}
 }
 
+// A leaf merge owns all key views until the image or split key is copied.
+// Share scratch across tables without retaining borrowed mutation keys.
+type columnarMergeScratch struct {
+	builder          storeio.ColumnarPrimaryLeafBuilder
+	existing, merged [][]byte
+	arena            []byte
+}
+
+var columnarMerges = sync.Pool{New: func() any { return new(columnarMergeScratch) }}
+
+func (s *columnarMergeScratch) release() {
+	clear(s.existing)
+	clear(s.merged)
+	s.existing, s.merged = s.existing[:0], s.merged[:0]
+	if cap(s.arena) > 2*storeio.CommonPrimaryLeafMaxExtentBytes {
+		s.arena = nil
+	}
+	s.builder.ResetScratch()
+	columnarMerges.Put(s)
+}
+
 func (c *Table) buildColumnarPrimaryBatchLeaf(
 	baseGen uint64,
 	leaf *primaryBatchLeaf,
@@ -424,10 +457,9 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	leaf.tailAppendOnly = false
 	leaf.stableSlots = false
 
-	var (
-		existingKeys  [][]byte
-		existingArena []byte
-	)
+	scratch := columnarMerges.Get().(*columnarMergeScratch)
+	defer scratch.release()
+	var existingKeys [][]byte
 	existingBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(existingBatch)
 	mergedBatch := columnbatch.GetBatch()
@@ -454,7 +486,8 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 		}
 		if view.Len() > 0 {
 			var kOK bool
-			existingKeys, existingArena, kOK = view.DecodeKeysInto(existingKeys[:0], existingArena[:0])
+			scratch.existing, scratch.arena, kOK = view.DecodeKeysInto(scratch.existing, scratch.arena)
+			existingKeys = scratch.existing
 			if !kOK {
 				return nil, storeio.ErrCommonPrimaryLeafCorrupt
 			}
@@ -468,7 +501,12 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 
 	cols := c.options.ColumnarCols
 	mergedBatch.ResetSchema(cols...)
-	mergedKeys := make([][]byte, 0, len(existingKeys)+(leaf.mutationEnd-leaf.mutationAt))
+	needed := min(storeio.ColumnarPrimaryLeafMaxRows, len(existingKeys)+(leaf.mutationEnd-leaf.mutationAt))
+	if cap(scratch.merged) < needed {
+		scratch.merged = make([][]byte, min(storeio.ColumnarPrimaryLeafMaxRows, max(needed, 2*cap(scratch.merged))))
+	}
+	scratch.merged = scratch.merged[:needed]
+	mergedKeys := scratch.merged[:0]
 
 	var textBuf []byte
 	applied := 0
@@ -553,13 +591,12 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	leaf.docDelta = len(mergedKeys) - len(existingKeys)
 	leaf.finalLen = len(mergedKeys)
 	leaf.frameGen = baseGen + 1
-	var builder storeio.ColumnarPrimaryLeafBuilder
 	image, err := storeio.EncodeBestColumnarPrimaryLeaf(
 		c.primaryLeafScratch,
 		storeio.CommonPrimaryLeafHeader{
 			StoreID: c.storeID, Generation: leaf.frameGen, Bucket: leaf.resident.Bucket,
 		},
-		mergedKeys, mergedBatch, &builder,
+		mergedKeys, mergedBatch, &scratch.builder,
 	)
 	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 		if len(mergedKeys) < 2 {

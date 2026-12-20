@@ -275,3 +275,37 @@ func BenchmarkColumnarMultiBatchMirror(b *testing.B) {
 	}
 	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
 }
+
+// Include prepared SQL execution, source sync and the mirror sync on an
+// established TLS stream. The separate polling benchmark opens a request
+// for every cut and compiles its SQL each time.
+func BenchmarkColumnarPreparedStream(b *testing.B) {
+	db := openSource(b, "local")
+	execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	execSQL(b, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
+	p, m, _ := streamPair(b, db)
+	base := p.Position()
+	ctx := b.Context()
+	update, err := db.Prepare(ctx, "UPDATE items SET kind = ? WHERE id = 1")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer update.Close()
+	args := [2][]any{{"b"}, {"a"}}
+	advance := func(i int) {
+		if _, err := update.Exec(ctx, args[i%2]); err != nil {
+			b.Fatal(err)
+		}
+		pos := step(b, p)
+		if ok, err := m.next(ctx, true); err != nil || !ok || pos.Base != base.Base || pos != m.Position() {
+			b.Fatalf("stream %v %v %v", pos, ok, err)
+		}
+	}
+	advance(0)
+	start := p.Position().End
+	b.ReportAllocs()
+	for i := 1; b.Loop(); i++ {
+		advance(i)
+	}
+	b.ReportMetric(float64(p.Position().End-start)/float64(b.N), "WAL-B/op")
+}
