@@ -345,7 +345,7 @@ UTC. A closed timestamp is a function of replicated state and needs no clock
 assumption to be safe, but the freshness bound of a `ReadStale` read assumes
 clock offsets stay within the HLC maximum offset. CI runs
 [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) on
-Linux to qualify UTC steps (TLS fail-closed), logical pulses, leader isolation,
+Linux to qualify UTC steps (TLS fail-closed), recovery lease expiry, leader isolation,
 and process `SIGSTOP`/resume.
 
 ## Limitations

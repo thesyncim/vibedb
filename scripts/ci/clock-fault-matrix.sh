@@ -43,7 +43,7 @@ go test -v -count=1 -timeout=1m -run='^TestRegisteredWriterSIGKILLRelease$' ./in
   | tee "${evidence_dir}/registered-writer-sigkill.txt"
 
 run_gate utc_tls ./internal/rafttransport TestPeerTLSIndependentUTCStepMatrix 2m
-run_gate logical_pulse ./gateway TestRecoveryManifestMissingPageRequiresLogicalPulsesAcrossRestart 2m
+run_gate recovery_lease ./gateway TestRecoveryManifestMissingPageWaitsForLeaseExpiryAcrossRestart 2m
 run_gate transaction_recovery ./internal/raftservice TestTwoRealRF3GroupsExecuteFusedTwoTargetTransactionAcrossLeaderIsolation 3m
 run_gate foreground_suspend ./internal/raftservice TestRF3NativeServingThreeProcessRecoveryEvidence 4m
 
@@ -63,7 +63,7 @@ schema	vibedb.clock-fault-matrix	1
 result	pass
 fault	independent_utc_steps	fail_closed_tls_handshake
 fault	certificate_validity_boundaries	fail_closed_tls_handshake
-fault	logical_pulse_stall_restart	one_replicated_recovery_outcome
+fault	recovery_lease_stall_restart	one_replicated_recovery_outcome
 fault	leader_isolation_reelection	exact_transaction_retry
 fault	process_suspend_resume	follower_catchup_and_progress
 fault	quorum_loss_and_cold_restart	exact_retry_and_session_continuity
