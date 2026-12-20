@@ -277,6 +277,17 @@ func PrepareParsedDMLWithParameterTypes(
 	tree *sqlast.Statement,
 	parameterTypes []ParameterType,
 ) (*DMLStatement, error) {
+	return (*DMLScratch)(nil).Prepare(src, tree, parameterTypes)
+}
+
+// DMLScratch reuses lowering storage for synchronous execution. The caller
+// must release the borrowed statement before the next Prepare.
+type DMLScratch struct {
+	statement DMLStatement
+	layout    InsertFlatLayout
+}
+
+func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameterTypes []ParameterType) (*DMLStatement, error) {
 	if tree == nil {
 		return nil, fmt.Errorf("query: PrepareParsedDML was given a nil statement")
 	}
@@ -298,13 +309,22 @@ func PrepareParsedDMLWithParameterTypes(
 			)
 		}
 	}
-	d := &DMLStatement{text: src, tree: tree, params: tree.Params()}
+	var d *DMLStatement
+	var layout *InsertFlatLayout
+	if scratch == nil {
+		d = new(DMLStatement)
+		layout = new(InsertFlatLayout)
+	} else {
+		d = &scratch.statement
+		layout = &scratch.layout
+	}
+	*d = DMLStatement{text: src, tree: tree, params: tree.Params()}
 	switch tree.Kind {
 	case sqlast.KindInsert:
 		d.kind = DMLInsert
 		if tree.Insert.Source == nil && len(tree.Insert.Columns) != 0 {
 			d.insertFlatFieldOrdinals, d.insertFlatKeyJSONBytes =
-				compileInsertFlatFields(tree.Insert)
+				layout.Compile(tree.Insert)
 		}
 		if tree.Insert.Source != nil {
 			sourceParamTypes := parameterTypes
@@ -1006,11 +1026,6 @@ var insertFlatKeyEncoder = func() vibejson.Encoder[string] {
 	}
 	return encoder
 }()
-
-func compileInsertFlatFields(insert *sqlast.InsertStmt) ([]uint32, uint64) {
-	var scratch InsertFlatLayout
-	return scratch.Compile(insert)
-}
 
 // InsertFlatLayout holds reusable sort and escaping scratch for flat row
 // encoders. It never keeps a pointer to the source statement.

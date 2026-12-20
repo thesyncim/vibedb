@@ -186,6 +186,7 @@ type TxnMarker struct {
 	// descriptor identity is immutable; EntryCurrent compares it with a fresh
 	// lookup of the live name instead of issuing Fstat on every check.
 	fileIdentity os.FileInfo
+	directory    *os.File
 	rawConn      syscall.RawConn
 	// sourceDir is canonicalized once at open/create for diagnostics. The
 	// physical directory identity is retained separately so decisions cannot be
@@ -1104,6 +1105,7 @@ func createTxnMarkerInRoot(
 	m.headerSlot = 0
 	m.cursor = 0
 	m.nextSequence = header.BaseSequence + 1
+	m.directory = markerDirectory(root)
 	cleanup = false
 	cleanupRoot = false
 	return m, nil
@@ -1284,6 +1286,7 @@ func openTxnMarkerInRoot(
 	if err := m.scanDecisions(decisions); err != nil {
 		return nil, nil, err
 	}
+	m.directory = markerDirectory(root)
 	cleanup = false
 	return m, decisions, nil
 }
@@ -1472,6 +1475,9 @@ func (m *TxnMarker) MatchesFileDirectory(file *os.File) (bool, error) {
 		return false, ErrInvalidWrite
 	}
 	if m.root != nil {
+		if m.matchesTable(file) {
+			return true, nil
+		}
 		fileName := file.Name()
 		dirInfo, err := os.Stat(filepath.Dir(fileName))
 		if err != nil {
@@ -1526,6 +1532,9 @@ func (m *TxnMarker) EntryCurrent() (bool, error) {
 			"vibedb: transaction marker descriptor is closed: %w",
 			errors.Join(os.ErrClosed, err),
 		)
+	}
+	if m.matchesEntry(nil, filepath.Base(m.path)) {
+		return true, nil
 	}
 	entryInfo, err := m.root.Lstat(filepath.Base(m.path))
 	if err != nil {
@@ -1882,6 +1891,10 @@ func (m *TxnMarker) Close() error {
 	}
 	if root != nil {
 		rootErr = root.Close()
+	}
+	if m.directory != nil {
+		rootErr = errors.Join(rootErr, m.directory.Close())
+		m.directory = nil
 	}
 	return errors.Join(flushErr, fileErr, rootErr)
 }

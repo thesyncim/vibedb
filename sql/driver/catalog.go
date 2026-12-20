@@ -334,6 +334,7 @@ type table struct {
 // retaining the exact primary-key, schema, admission, and incarnation identity
 // that existed when the transaction began.
 type transactionTableLayout struct {
+	name          string
 	incarnation   *table
 	primaryKey    string
 	primaryKeys   []string
@@ -399,6 +400,7 @@ func newCatalogLayoutEpochWithGraphs(
 				epoch.addCascadeParents(tables, table)
 			}
 			epoch.tables[name] = transactionTableLayout{
+				name:          name,
 				incarnation:   table,
 				primaryKey:    table.meta.PrimaryKey,
 				primaryKeys:   table.meta.PrimaryKeys,

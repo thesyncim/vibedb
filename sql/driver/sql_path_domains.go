@@ -324,6 +324,9 @@ func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statem
 	if c == nil || (c.db == nil && c.temps == nil) || tree == nil {
 		return nil
 	}
+	if tree.Kind == sqlast.KindInsert && tree.Insert != nil && tree.Insert.Source == nil && tree.Insert.Returning == nil {
+		return nil
+	}
 	if c.db != nil {
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return err

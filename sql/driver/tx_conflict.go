@@ -147,6 +147,12 @@ func (c *txConflictClock) recordSeeds(seeds []seedDocument) {
 }
 
 func (c *txConflictClock) recordTransaction(state *txTable) {
+	// Publication is terminal under db.mu. If this writer is the sole
+	// observer, no other transaction can consult its key history.
+	if state.conflicts == c && len(c.clock.Active) == 1 && c.clock.Active[state.conflictRevision] == 1 {
+		c.finish(state.conflictRevision)
+		state.conflicts = nil
+	}
 	if state.writes.count() == 0 {
 		return
 	}

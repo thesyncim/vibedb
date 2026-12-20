@@ -273,3 +273,38 @@ func BenchmarkColumnarPairCommit(b *testing.B) {
 		insert(id)
 	}
 }
+
+func BenchmarkColumnarCommitOnly(b *testing.B) {
+	s := pagedProcedureSession(b, true, 0)
+	ctx := b.Context()
+	for _, q := range []string{"CREATE TABLE untouched_col (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE first_col (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE second_col (id BIGINT PRIMARY KEY) USING columnar"} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	stage := func(id int64) {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		for _, q := range []string{"INSERT INTO first_col (id) VALUES (?)", "INSERT INTO second_col (id) VALUES (?)"} {
+			if _, err := s.Exec(ctx, q, id); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	stage(0)
+	if err := s.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	var id int64
+	for b.Loop() {
+		b.StopTimer()
+		id++
+		stage(id)
+		b.StartTimer()
+		if err := s.Commit(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

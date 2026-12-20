@@ -476,7 +476,21 @@ three runs of 25 transactions on an Apple M4 Max with two Go processors.
 | Commit path | Time | B/op | Allocations/op |
 | --- | ---: | ---: | ---: |
 | Separate table writes at 82054ced7 | 20.24 ms | 167,626 | 129 |
-| Shared decision and reusable scratch | 9.68 ms | 22,912 | 83 |
+| Shared decision at bf5e6b989 (paired rerun) | 10.24 ms | 22,746 | 83 |
+| Reused SQL scratch, batch handles and flush workers | 9.76 ms | 2,561 | 9 |
+
+To isolate the commit, run the second benchmark with staging outside the
+timer. It adds an untouched columnar table to the catalog. Across three
+runs of 300 growing transactions the median was **10.49 ms and 1,660
+B/op**. Go reported 0 allocs/op because it truncates fractional counts.
+The heap cost remains real. Immutable publication states and growing
+column buffers account for most of it. Snapshots can retain old states
+after later writes replace their pages.
+
+```sh
+go test ./sql/driver -run '^$' -bench '^BenchmarkColumnarPairCommit$' -benchmem -cpu 2 -benchtime 25x -count 3
+go test ./sql/driver -run '^$' -bench '^BenchmarkColumnarCommitOnly$' -benchmem -cpu 2 -benchtime 300x -count 3
+```
 
 The earlier path could expose a partial transaction after a failure.
 The shared path waits for every prepare sync before writing the decision.

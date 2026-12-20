@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -19,9 +20,13 @@ func mutationPrefix(text string) bool {
 // prepared handles, open cursors or an execution still in progress.
 type mutationScratch struct {
 	parser    sqlast.Parser
+	compiler  query.DMLScratch
+	sources   [2]string
 	tree      sqlast.Statement
 	statement stmt
 	prepared  Prepared
+	kinds     []ParamKind
+	checks    []rbacRequirement
 }
 
 func (s *Session) execMutation(ctx context.Context, text string, args []any) (Result, error) {
@@ -30,9 +35,18 @@ func (s *Session) execMutation(ctx context.Context, text string, args []any) (Re
 	if m == nil {
 		m = new(mutationScratch)
 	}
-	reuse := readScratch{parser: &m.parser, tree: &m.tree, stmt: &m.statement, hook: s.parserHook(ctx)}
+	reuse := readScratch{parser: &m.parser, tree: &m.tree, stmt: &m.statement, hook: s.parserHook(ctx), kinds: m.kinds, checks: m.checks, dml: &m.compiler}
 	before := pinnedLayoutToken(s.conn)
-	st, err := s.conn.prepareWithParser(ctx, strings.Clone(text), false, nil, &reuse)
+	// Only immutable source text is shared across calls. Bound the
+	// retained strings to two short inputs, even for substring arguments.
+	if text != m.sources[0] {
+		owned := m.sources[1]
+		if owned != text {
+			owned = strings.Clone(text)
+		}
+		m.sources[1], m.sources[0] = m.sources[0], owned
+	}
+	st, err := s.conn.prepareWithParser(ctx, m.sources[0], false, nil, &reuse)
 	if err != nil {
 		return Result{}, s.fail(err)
 	}
@@ -46,12 +60,21 @@ func (s *Session) execMutation(ctx context.Context, text string, args []any) (Re
 		keep = ok && size <= 64<<10
 	}
 	if keep {
+		// Retain storage only. Bindings, parameter classifications and access
+		// checks must be derived afresh, including after a savepoint rollback.
 		st.parser = nil
+		if cap(st.paramKinds) <= 128 {
+			m.kinds = st.paramKinds[:0]
+		}
+		if cap(st.rbacChecks) <= 16 {
+			clear(st.rbacChecks)
+			m.checks = st.rbacChecks[:0]
+		}
 	}
 	if closeErr := p.Close(); closeErr != nil {
 		return result, errors.Join(err, closeErr)
 	}
-	if keep && s.state == SessionIdle {
+	if keep && (s.state == SessionIdle || s.state == SessionInTransaction) {
 		m.statement = stmt{}
 		m.tree = sqlast.Statement{}
 		m.prepared = Prepared{}

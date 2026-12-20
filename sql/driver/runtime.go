@@ -1385,10 +1385,18 @@ var (
 )
 
 func statementParamKinds(statement *sqlast.Statement) []ParamKind {
+	return statementParamKindsInto(nil, statement)
+}
+
+func statementParamKindsInto(kinds []ParamKind, statement *sqlast.Statement) []ParamKind {
 	if statement == nil || statement.Params() == 0 {
 		return nil
 	}
-	kinds := make([]ParamKind, statement.Params())
+	if cap(kinds) < statement.Params() {
+		kinds = make([]ParamKind, statement.Params())
+	} else {
+		kinds = kinds[:statement.Params()]
+	}
 	for i := range kinds {
 		kinds[i] = ParamScalar
 	}
@@ -1764,7 +1772,7 @@ func runtimeArgumentBytes(value any) int {
 // Exec runs one statement without rows. Prepare once and use Prepared.Exec
 // in a loop to reuse the compiled statement and argument storage.
 func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, error) {
-	if s != nil && s.state == SessionIdle && len(text) <= 2048 && mutationPrefix(text) {
+	if s != nil && (s.state == SessionIdle || s.state == SessionInTransaction) && len(text) <= 2048 && mutationPrefix(text) {
 		if err := s.ready(ctx); err != nil {
 			return Result{}, s.fail(err)
 		}

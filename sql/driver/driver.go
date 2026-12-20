@@ -756,14 +756,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if isMutationCTE {
 		paramKinds, paramPositions = mutationCTEParamKindsAndPositions(tree, mutCTESubTrees, totalParams)
 	} else {
-		if reusable != nil && tree.Kind == sqlast.KindSelect && totalParams <= cap(reusable.kinds) {
-			paramKinds = reusable.kinds[:totalParams]
-			for i := range paramKinds {
-				paramKinds[i] = ParamScalar
-			}
-		} else {
-			paramKinds = statementParamKinds(tree)
+		if reusable != nil {
+			paramKinds = reusable.kinds
 		}
+		paramKinds = statementParamKindsInto(paramKinds, tree)
 		paramPositions = statementDocumentParamPositions(tree, paramKinds)
 	}
 	var s *stmt
@@ -1157,9 +1153,11 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			err = c.bindStatementColumnTypes(ctx, tree)
 		}
 		if err == nil {
-			s.mutation, err = query.PrepareParsedDMLWithParameterTypes(
-				src, tree, queryParameterTypes,
-			)
+			var scratch *query.DMLScratch
+			if reusable != nil {
+				scratch = reusable.dml
+			}
+			s.mutation, err = scratch.Prepare(src, tree, queryParameterTypes)
 		}
 		if err == nil {
 			s.dependencies = appendDMLScalarSubqueryDependencies(

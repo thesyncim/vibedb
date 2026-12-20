@@ -1381,3 +1381,46 @@ func TestApplyWriteBatchViaUpdateNoScratchCopy(t *testing.T) {
 		t.Fatalf("o2 still present: %q", doc)
 	}
 }
+
+func TestDatabaseTxnApplyTableWritesReuse(t *testing.T) {
+	names := []string{"a", "b", "c", "d", "e"}
+	db := newTxnTestDatabase(t, names...)
+	var stale *WriteBatch
+	if err := db.Update(func(batch *DatabaseBatch) error {
+		var err error
+		stale, err = batch.Table("a")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	log, err := ensureDatabaseTxnLog(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members []NamedTable
+	for _, name := range names {
+		table, _ := db.Table(name)
+		members = append(members, NamedTable{Name: name, Table: table})
+	}
+	key := []byte("k")
+	doc := []byte(`{"n":1}`)
+	for _, remove := range []bool{false, true, false} {
+		pending := false
+		err = ApplyTableWrites(log, members, defaultTxnLimits(), func(name string) ([]byte, []byte, bool, bool) {
+			if stale.Put(key, doc) == nil {
+				t.Fatal("expired callback handle accepted a write")
+			}
+			pending = !pending
+			return key, doc, remove, pending
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range members {
+			got, ok := collectionDoc(t, m.Table, "k")
+			if ok == remove || ok && got != string(doc) {
+				t.Fatalf("%s: got %q, present=%t, delete=%t", m.Name, got, ok, remove)
+			}
+		}
+	}
+}

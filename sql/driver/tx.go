@@ -425,6 +425,7 @@ func (t *tx) tableLayoutAtBegin(
 	}
 	if state := t.tables[name]; state != nil {
 		return transactionTableLayout{
+			name:          state.name,
 			incarnation:   state.incarnation,
 			primaryKey:    state.primaryKey,
 			primaryKeys:   state.primaryKeys,
@@ -570,6 +571,9 @@ func (t *tx) refreshStatementCut(
 			if layout.limitsErr != nil {
 				return layout.limitsErr
 			}
+			// The statement parser can recycle its identifier arena on the
+			// next Exec. Retain the immutable catalog key for this transaction.
+			name = layout.name
 			state = t.conn.borrowTable(name)
 			if state == nil {
 				state = new(txTable)
@@ -3025,7 +3029,8 @@ func (t *tx) Commit() error {
 		committed = true
 		return nil
 	}
-	dirtyNames := t.dirtyTableNames()
+	var names [8]string
+	dirtyNames := t.dirtyTableNames(names[:0])
 	if len(dirtyNames) == 0 && t.distributedTarget == nil {
 		committed = true
 		return nil
@@ -3088,7 +3093,8 @@ func (t *tx) Commit() error {
 		}
 	}
 
-	dirty := make([]commitDirtyTable, 0, len(dirtyNames))
+	var small [8]commitDirtyTable
+	dirty := small[:0]
 	for _, name := range dirtyNames {
 		state := t.tables[name]
 		table := t.conn.db.tables[name]
@@ -3211,8 +3217,7 @@ func (t *tx) writeConflict(
 	return "", false, false
 }
 
-func (t *tx) dirtyTableNames() []string {
-	names := make([]string, 0, len(t.tables))
+func (t *tx) dirtyTableNames(names []string) []string {
 	for name, state := range t.tables {
 		if stateHasDirtyOverlay(state) {
 			names = append(names, name)
@@ -3264,7 +3269,8 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	if t.conn.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
-	members := make([]durable.NamedTable, 0, len(t.conn.db.tables)+1)
+	var local [8]durable.NamedTable
+	members := local[:0]
 	for name, table := range t.conn.db.tables {
 		if table.collection == nil {
 			continue
@@ -3299,28 +3305,30 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	for i := range dirty {
 		before[dirty[i].name] = dirty[i].table.collection.Generation()
 	}
-	err := durable.UpdateTables(
+	var wi int
+	err := durable.ApplyTableWrites(
 		t.conn.db.txnLog, members, t.conn.db.txnLimits,
-		func(batch *durable.DatabaseBatch) error {
-			for name, state := range byName {
-				wb, batchErr := batch.Table(name)
-				if batchErr != nil {
-					return batchErr
+		func(name string) ([]byte, []byte, bool, bool) {
+			if target := t.distributedTarget; target != nil && name == distributedTransactionMember {
+				if wi == 0 {
+					wi++
+					return target.id[:], target.document, false, true
 				}
-				if fillErr := fillWriteBatchFromTxTable(wb, state); fillErr != nil {
-					return fillErr
+			} else if state := byName[name]; state != nil {
+				for wi < state.writes.count() {
+					key, entry := state.writes.at(wi)
+					wi++
+					if entry.remove {
+						if !entry.existed {
+							continue
+						}
+						return byteview.Bytes(key), nil, true, true
+					}
+					return byteview.Bytes(key), entry.document(), false, true
 				}
 			}
-			if t.distributedTarget != nil {
-				wb, batchErr := batch.Table(distributedTransactionMember)
-				if batchErr != nil {
-					return batchErr
-				}
-				if putErr := wb.Put(t.distributedTarget.id[:], t.distributedTarget.document); putErr != nil {
-					return transactionBatchError(putErr)
-				}
-			}
-			return nil
+			wi = 0
+			return nil, nil, false, false
 		},
 	)
 	for i := range dirty {
@@ -3364,7 +3372,13 @@ func fillWriteBatchFromTxTable(batch *durable.WriteBatch, state *txTable) error 
 func (t *tx) validateWriteSet(
 	collection *durable.Table, tableName string, state *txTable,
 ) error {
-	live, err := collection.Snapshot()
+	// Commit already closed the statement cut. Rebind the owned shell
+	// to the current generation for conflict validation.
+	live := state.snapshot
+	if live == nil || t.borrowedSnapshots || !t.shellsKept {
+		live = new(durable.Snapshot)
+	}
+	err := collection.SnapshotInto(live)
 	if err != nil {
 		return err
 	}

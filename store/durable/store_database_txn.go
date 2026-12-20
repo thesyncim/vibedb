@@ -101,8 +101,10 @@ type TxnLog struct {
 	rootInfo os.FileInfo
 	opts     TxnLogOptions
 
-	commitMu sync.Mutex
-	marker   *storeio.TxnMarker
+	commitMu       sync.Mutex
+	prepareQueue   chan prepareTask
+	prepareWorkers int
+	marker         *storeio.TxnMarker
 	// nextTxnID is monotonic within the current epoch, seeded from the open
 	// scan's MaxTxnID (or 1 for a fresh mint).
 	nextTxnID uint64
@@ -370,6 +372,11 @@ func (l *TxnLog) Close() error {
 	defer l.commitMu.Unlock()
 	if l.checkpointGroup != nil {
 		return ErrCheckpointGroupOwned
+	}
+	if l.prepareQueue != nil {
+		close(l.prepareQueue)
+		l.prepareQueue = nil
+		l.prepareWorkers = 0
 	}
 	var markerErr, rootErr error
 	if l.marker != nil {
@@ -757,6 +764,20 @@ func UpdateTables(
 	if fn == nil {
 		return errors.New("vibedb: UpdateTables requires a function")
 	}
+	return updateTables(log, members, limits, fn, nil)
+}
+
+// ApplyTableWrites pulls consecutive writes for each member in input order.
+// Return ok=false to finish a member. Key and value are borrowed until the
+// next call. The same atomicity and limits as UpdateTables apply.
+func ApplyTableWrites(log *TxnLog, members []NamedTable, limits TxnLimits, next func(name string) (key, value []byte, remove, ok bool)) error {
+	if next == nil {
+		return errors.New("vibedb: ApplyTableWrites requires an iterator")
+	}
+	return updateTables(log, members, limits, nil, next)
+}
+
+func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*DatabaseBatch) error, next func(string) ([]byte, []byte, bool, bool)) error {
 	if log == nil {
 		return fmt.Errorf("%w: nil transaction log", ErrTxnTable)
 	}
@@ -766,23 +787,42 @@ func UpdateTables(
 	if groupOwned {
 		return ErrCheckpointGroupOwned
 	}
-	ordered, err := validateTxnMembers(members)
-	if err != nil {
-		return err
-	}
-
+	// prepare validates member identities and hints before the callback.
+	// Keep a private copy so callback mutations cannot change membership.
 	ws := txnBatchWorkspacePool.Get().(*checkpointGroupBatchWorkspace)
-	batch, err := ws.prepare(ordered)
+	ws.members = append(ws.members[:0], members...)
+	ordered := ws.members
+	batch, err := ws.prepareBatch(ordered, next != nil)
 	if err != nil {
+		clear(ordered)
 		txnBatchWorkspacePool.Put(ws)
 		return err
 	}
 	defer func() {
 		ws.release()
+		clear(ordered)
 		txnBatchWorkspacePool.Put(ws)
 	}()
 
-	if err := fn(batch); err != nil {
+	if next != nil {
+		for i, m := range ordered {
+			w := ws.batches[i]
+			for {
+				key, value, remove, ok := next(m.Name)
+				if !ok {
+					break
+				}
+				if remove {
+					err = w.Delete(key)
+				} else {
+					err = w.Put(key, value)
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+	} else if err := fn(batch); err != nil {
 		return err
 	}
 
@@ -1080,8 +1120,15 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	// Run one drain on the caller. Wait for every other drain even if
 	// this one fails, before unwinding or returning scratch to the pool.
 	ws.prepareSyncs.Add(len(order) - 1)
+	if len(order) > 1 && l.prepareQueue == nil {
+		l.prepareQueue = make(chan prepareTask, 3)
+	}
+	for l.prepareWorkers < min(3, len(order)-1) {
+		l.prepareWorkers++
+		go runPrepareWorker(l.prepareQueue)
+	}
 	for i := 1; i < len(order); i++ {
-		go ws.syncParticipant(i)
+		l.prepareQueue <- prepareTask{ws, i}
 	}
 	ws.syncJournal(0)
 	ws.prepareSyncs.Wait()
@@ -1135,6 +1182,19 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	}
 	stagedLive = 0
 	return nil
+}
+
+// commitMu serializes dispatch and Close. Workers have no timer or
+// independent work and never own the log or a file descriptor.
+type prepareTask struct {
+	ws    *checkpointGroupBatchWorkspace
+	index int
+}
+
+func runPrepareWorker(queue <-chan prepareTask) {
+	for task := range queue {
+		task.ws.syncParticipant(task.index)
+	}
 }
 
 func (ws *checkpointGroupBatchWorkspace) syncParticipant(i int) {
@@ -1359,7 +1419,8 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	if err != nil {
 		return err
 	}
-	members := make([]NamedTable, 0, len(d.order))
+	var local [8]NamedTable
+	members := slices.Grow(local[:0], len(d.order))
 	for _, entry := range d.order {
 		if err := log.registerTableUnlessCheckpointGroup(entry.collection); err != nil {
 			return err

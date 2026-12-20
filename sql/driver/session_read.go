@@ -35,6 +35,7 @@ type readScratch struct {
 	checks   []rbacRequirement
 	deps     []physicalDependency
 	compiler query.ReadScratch
+	dml      *query.DMLScratch
 }
 
 // Never let the convenience API become an unbounded plan cache. Own the

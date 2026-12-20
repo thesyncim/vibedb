@@ -62,3 +62,76 @@ func TestSessionMutationScratch(t *testing.T) {
 		})
 	}
 }
+
+func TestTransactionMutationScratch(t *testing.T) {
+	for _, mode := range []string{"memory", "durable"} {
+		t.Run(mode, func(t *testing.T) {
+			var s *Session
+			if mode == "memory" {
+				s = NewMemorySession()
+			} else {
+				db, session := openRuntimeSession(t)
+				defer db.Close()
+				s = session
+			}
+			defer s.Close()
+			ctx := t.Context()
+			run := func(text string, args ...any) {
+				t.Helper()
+				if _, err := s.Exec(ctx, text, args...); err != nil {
+					t.Fatal(text, err)
+				}
+			}
+			run("CREATE TABLE a (id BIGINT PRIMARY KEY, label TEXT)")
+			run("CREATE TABLE b (id BIGINT PRIMARY KEY, label TEXT)")
+			if err := s.Begin(ctx, TxOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			run("INSERT INTO a (id,label) VALUES (?,?)", 1, "kept")
+			first := s.writeScratch
+			if first == nil {
+				t.Fatal("missing transaction parser")
+			}
+			if err := s.Savepoint(ctx, "before"); err != nil {
+				t.Fatal(err)
+			}
+			run("UPDATE a SET label = ? WHERE id = ?", "gone", 1)
+			run("INSERT INTO b (id,label) VALUES (?,?)", 1, "gone")
+			if s.writeScratch != first {
+				t.Fatal("parser was not reused")
+			}
+			if err := s.RollbackTo(ctx, "before"); err != nil {
+				t.Fatal(err)
+			}
+			run("INSERT INTO b (id,label) VALUES (?,?)", 1, "other")
+			if err := s.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]string{"a": "kept", "b": "other"} {
+				rows, err := s.Query(ctx, "SELECT label FROM "+name+" WHERE id=1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !rows.Next() {
+					t.Fatal("lost row", name)
+				}
+				got, ok := rows.Cell(0).Text()
+				if !ok || got != want {
+					t.Fatal(name, got, want)
+				}
+				if err = rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Begin(ctx, TxOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Exec(ctx, "UPDATE a SET"); err == nil || s.writeScratch != nil || s.state != SessionFailedTransaction {
+				t.Fatal(err, s.state)
+			}
+			if err := s.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

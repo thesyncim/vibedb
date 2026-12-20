@@ -87,7 +87,7 @@ func BuildColumnarPrimaryLeafPayload(
 	}
 	n := int(totalLen)
 	if cap(builder.payload) < n {
-		builder.payload = make([]byte, n)
+		builder.payload = make([]byte, n, min(int(MaxPhysicalPageSize), max(n, 2*cap(builder.payload))))
 	} else {
 		builder.payload = builder.payload[:n]
 	}

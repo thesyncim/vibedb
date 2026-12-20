@@ -400,6 +400,9 @@ type CheckpointGroup struct {
 // staging backings, dedup maps, and byte arenas; only cold growth allocates.
 // Public DatabaseBatch and WriteBatch owner wrappers are fresh per callback.
 type checkpointGroupBatchWorkspace struct {
+	privateDB     DatabaseBatch
+	privateWrites []WriteBatch
+	members       []NamedTable
 	database      *DatabaseBatch
 	byName        map[string]*WriteBatch
 	writeBackings []writeBatchWorkspace
@@ -415,6 +418,12 @@ type checkpointGroupBatchWorkspace struct {
 func (workspace *checkpointGroupBatchWorkspace) prepare(
 	members []NamedTable,
 ) (*DatabaseBatch, error) {
+	return workspace.prepareBatch(members, false)
+}
+
+// Reuse handles only when no caller can observe them. Public callback
+// handles must remain invalid even after the next checkout of this workspace.
+func (workspace *checkpointGroupBatchWorkspace) prepareBatch(members []NamedTable, private bool) (*DatabaseBatch, error) {
 	if len(members) == 0 {
 		return nil, nil
 	}
@@ -469,7 +478,11 @@ func (workspace *checkpointGroupBatchWorkspace) prepare(
 	}
 	var database *DatabaseBatch
 	var handleSlice []WriteBatch
-	if len(members) <= 4 {
+	if private {
+		database = &workspace.privateDB
+		workspace.privateWrites = slices.Grow(workspace.privateWrites[:0], len(members))[:len(members)]
+		handleSlice = workspace.privateWrites
+	} else if len(members) <= 4 {
 		slab := new(smallBatchHandles)
 		database = &slab.db
 		handleSlice = slab.handles[:len(members)]
