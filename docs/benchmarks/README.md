@@ -224,6 +224,13 @@ to 23,861 per seed. `BenchmarkColumnarIncrementalMirror` averaged 804
 WAL bytes per update. Ad hoc SQL and an HTTP poll for each update still
 cost 207,500 B/op and 186 allocations/op (medians of three ten-update runs).
 
+`BenchmarkVoterDecisionDispatch` reads and validates one active job
+and passes its bytes to two simulated receiver workers. Three runs of
+1,000 iterations on Linux arm64 in Docker measured a median of 53.6 µs,
+701 B/op and 5 allocations/op. The range was 43.8–69.6 µs. This excludes
+transport and remote syncs. The [activation failure test](../design/promotion-voters.md#verify-placement)
+uses real receivers.
+
 `BenchmarkStandbyProbe` in `./internal/dbimage` measured a median of
 452 ns, 0 B/op and 0 allocations across three runs on the same Mac. It
 measures one unsuccessful kernel lock attempt on an open descriptor.

@@ -6,6 +6,7 @@ test_binary=${1:?path to Linux cmd/vibedb.test}
 cli=${2:?path to Linux vibedb}
 shard=${3:?path to Linux vibedb-shard}
 for binary in "$test_binary" "$cli" "$shard"; do test -x "$binary"; done
+fault=${4:-active}
 net="vdb-promote-$$-$RANDOM"
 tmp=$(mktemp -d)
 image=debian:bookworm-slim
@@ -31,7 +32,17 @@ exec 3<&0
 cat <&3 >request &
 sender=$!
 trap 'kill "$sender" 2>/dev/null || true' EXIT
-cat <response
+if test -f drop-ack; then
+  exec 4<response
+  # Forward S, I and P. Capture the activation acknowledgement locally
+  # without allowing the supervisor to observe it or reach its serving gate.
+  dd bs=1 count=3 status=none <&4
+  test "$(dd bs=1 count=1 status=none <&4)" = A
+  touch acknowledged
+  cat <&4
+else
+  cat <response
+fi
 read -r status <status
 exit "$status"
 LAUNCH
@@ -59,21 +70,36 @@ for i in 2 3; do
     sleep .1
   done
   docker exec "$net-$i" test -p /pipe/status
+  if [[ $fault == lost-ack ]]; then docker exec "$net-$i" touch /pipe/drop-ack; fi
 done
 docker exec -e VIBEDB_PHYSICAL_TEST_SHARD_BINARY=/shard -e VIBEDB_PROMOTION_LAUNCHER=/launch \
   -e "VIBEDB_PROMOTION_VOTERS=$(address 1):21000,$(address 2):22000,$(address 3):23000" \
   "$net-1" /test -test.run '^TestPromotionRemoteVoters$' -test.v -test.timeout=4m >"$tmp/results" 2>&1 &
 runner=$!
-for ((i=0;i<240;i++)); do
-  if docker exec "$net-1" test -f /tmp/voter-ready; then break; fi
-  if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
-  sleep .5
-done
-docker exec "$net-1" test -f /tmp/voter-ready || { cat "$tmp/results"; exit 1; }
-for i in 2 3; do
-  docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=30s | tee "$tmp/node-$i"
-  grep -q '^--- PASS: TestCheckRemoteVoterSQL ' "$tmp/node-$i"
-done
+lost=0
+if [[ $fault == lost-ack ]]; then
+  lost=1
+  for i in 2 3; do
+    for ((attempt=0;attempt<240;attempt++)); do
+      if docker exec "$net-$i" test -f /pipe/acknowledged; then break; fi
+      if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
+      sleep .25
+    done
+    docker exec "$net-$i" test -f /pipe/acknowledged
+  done
+  docker exec "$net-1" test ! -f /tmp/voter-ready
+else
+  for ((i=0;i<240;i++)); do
+    if docker exec "$net-1" test -f /tmp/voter-ready; then break; fi
+    if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
+    sleep .5
+  done
+  docker exec "$net-1" test -f /tmp/voter-ready || { cat "$tmp/results"; exit 1; }
+  for i in 2 3; do
+    docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=30s | tee "$tmp/node-$i"
+    grep -q '^--- PASS: TestCheckRemoteVoterSQL ' "$tmp/node-$i"
+  done
+fi
 # Lose the candidate while it is serving. No graceful shutdown, shared
 # workspace, publisher, or ledger survives on the other two hosts.
 docker kill "$net-1" >/dev/null
@@ -84,6 +110,6 @@ fi
 cat "$tmp/results"
 docker rm "$net-1" >/dev/null
 for i in 2 3; do
-  docker exec -e VIBEDB_VERIFY_SURVIVORS=1 -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=45s | tee "$tmp/survivor-$i"
+  docker exec -e VIBEDB_LOST_ACK="$lost" -e VIBEDB_VERIFY_SURVIVORS=1 -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=45s | tee "$tmp/survivor-$i"
   grep -q '^--- PASS: TestCheckRemoteVoterSQL ' "$tmp/survivor-$i"
 done

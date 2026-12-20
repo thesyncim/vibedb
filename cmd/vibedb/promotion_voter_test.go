@@ -170,6 +170,9 @@ func connectVoter(t *testing.T, number string) *devPGConn {
 func checkVoterRows(t *testing.T, c *devPGConn) {
 	t.Helper()
 	for _, q := range []struct{ id, kind string }{{"a", "v32"}, {"x", "y"}, {"new", "replicated"}} {
+		if q.id == "new" && os.Getenv("VIBEDB_LOST_ACK") == "1" {
+			continue
+		}
 		rows, e := c.query("SELECT kind FROM dev_local WHERE id = '" + q.id + "'")
 		if e != nil || len(rows) != 1 || len(rows[0]) != 1 || (rows[0][0] != q.kind && rows[0][0] != fmt.Sprintf("%q", q.kind)) {
 			t.Fatalf("id %s: %v %v", q.id, rows, e)

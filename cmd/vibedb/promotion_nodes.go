@@ -127,13 +127,8 @@ func (n *promotionNodes) check() error {
 }
 func (n *promotionNodes) activate() error {
 	if n.remote[0] != nil {
-		for _, v := range n.remote {
-			if v == nil {
-				return errors.New("missing voter")
-			}
-			if err := v.activate(); err != nil {
-				return err
-			}
+		if err := activateRemoteVoters(n.remote); err != nil {
+			return err
 		}
 	} else if len(n.gates) != 3 {
 		return errors.New("promotion children unavailable")

@@ -81,6 +81,11 @@ func RequireActive(root string) error {
 	return err
 }
 
+// Active reports whether a decoded job is complete and has no pending cut.
+func (j *Job) Active() bool {
+	return j.Phase == "active" && j.Pending == "" && (!j.RaftTail || j.Online != "") && j.Completed == 3*len(j.Schemas)
+}
+
 func activeJob(root string) (Job, error) {
 	if _, err := os.Lstat(filepath.Join(root, Directory)); errors.Is(err, os.ErrNotExist) {
 		return Job{}, nil
@@ -88,7 +93,7 @@ func activeJob(root string) (Job, error) {
 		return Job{}, err
 	}
 	j, err := ReadJob(root)
-	if err != nil || j.Phase != "active" || j.Pending != "" || (j.RaftTail && j.Online == "") || j.Completed != 3*len(j.Schemas) {
+	if err != nil || !j.Active() {
 		return Job{}, errors.Join(errors.New("cluster promotion incomplete"), err)
 	}
 	return j, nil

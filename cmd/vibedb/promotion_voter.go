@@ -89,6 +89,7 @@ type remoteVoter struct {
 	root       string
 	send, recv *os.File
 	installed  chan error
+	activation chan []byte
 	admit      chan struct{}
 }
 
@@ -98,12 +99,41 @@ func voterByte(r io.Reader) (byte, error) {
 	_, e := io.ReadFull(r, b[:])
 	return b[0], e
 }
-func (v *remoteVoter) activate() error {
-	if err := dbimage.RequireActive(v.root); err != nil {
+
+// Use one verified decision for both launchers. Neither receiver waits
+// on the other receiver's disk, transport or acknowledgement.
+func activateRemoteVoters(voters [2]*remoteVoter) error {
+	if voters[0] == nil || voters[1] == nil || voters[0].root != voters[1].root {
+		return errors.New("invalid promotion voter pair")
+	}
+	root := voters[0].root
+	raw, err := dbimage.ReadFile(filepath.Join(root, dbimage.Directory, "job"), dbimage.MaxJob)
+	if err != nil {
 		return err
 	}
+	job, err := dbimage.DecodeJob(root, raw)
+	if err != nil || !job.RaftTail || !job.Active() {
+		return errors.Join(errors.New("invalid voter activation"), err)
+	}
+	for _, v := range voters {
+		v.activation <- raw
+	}
+	for _, v := range voters {
+		select {
+		case <-v.child.done:
+			return errors.Join(errors.New("voter stopped during activation"), v.child.waitError())
+		case err := <-v.installed:
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (v *remoteVoter) activate(raw []byte) error {
 	v.send.SetWriteDeadline(time.Now().Add(devReadyTimeout))
-	if err := writeVoterJob(v.send, v.root); err != nil {
+	if err := sendVoterJob(v.send, raw); err != nil {
 		return err
 	}
 	v.recv.SetReadDeadline(time.Now().Add(devReadyTimeout))
@@ -117,10 +147,15 @@ func writeVoterJob(w io.Writer, root string) error {
 	if e != nil {
 		return e
 	}
-	if e = binary.Write(w, binary.BigEndian, uint32(len(raw))); e != nil {
+	return sendVoterJob(w, raw)
+}
+func sendVoterJob(w io.Writer, raw []byte) error {
+	var size [4]byte
+	binary.BigEndian.PutUint32(size[:], uint32(len(raw)))
+	if _, e := w.Write(size[:]); e != nil {
 		return e
 	}
-	_, e = w.Write(raw)
+	_, e := w.Write(raw)
 	return e
 }
 func launchVoter(ctx context.Context, root string, c devClusterManifest, i int) (*remoteVoter, error) {
@@ -147,7 +182,7 @@ func launchVoter(ctx context.Context, root string, c devClusterManifest, i int) 
 	child := &devChild{command: cmd, ready: make(chan error, 1), done: make(chan struct{}), diagnostics: &devDiagnostics{maximum: devChildDiagnosticBytes}}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, child.diagnostics
 	cmd.WaitDelay = devChildLogDrainTimeout
-	v := &remoteVoter{child: child, root: root, send: send, recv: recv, installed: make(chan error, 1), admit: make(chan struct{})}
+	v := &remoteVoter{child: child, root: root, send: send, recv: recv, installed: make(chan error, 1), activation: make(chan []byte, 1), admit: make(chan struct{})}
 	if e = cmd.Start(); e != nil {
 		in.Close()
 		out.Close()
@@ -186,6 +221,15 @@ func launchVoter(ctx context.Context, root string, c devClusterManifest, i int) 
 			err = fmt.Errorf("voter %d: %w (%s)", i+1, err, child.diagnostics.String())
 		}
 		child.ready <- err
+		if err != nil {
+			return
+		}
+		select {
+		case <-child.done:
+			return
+		case raw := <-v.activation:
+			v.installed <- v.activate(raw)
+		}
 	}()
 	return v, nil
 }

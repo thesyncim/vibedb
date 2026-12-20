@@ -106,7 +106,10 @@ receiver refuses to initialize from an old seed after admission when
 the remote directory is missing. Never delete receipts to force a retry.
 
 The candidate replicates catch-up writes through Raft. Only after claiming
-the exact final cut does the supervisor send the durable activation job.
+the exact final cut does the supervisor read and validate the durable
+activation job. It sends the same record to both receivers concurrently.
+The local SQL gate waits for both replies. An independent receiver that
+saves the decision can serve even if its acknowledgement is lost.
 Each receiver checks the identity again and saves the job before opening
 its serving gate. After an interruption rerun the supervisor with the
 original workspace and both original voter disks. If a disk is lost,
@@ -153,3 +156,10 @@ In three Linux arm64 runs, release to all three listeners took 33–38 ms.
 After candidate loss, the voter 2 SQL check took 10–370 ms. This includes
 connection, reads, insert and verification and excludes container removal.
 It does not measure continuous client downtime.
+
+The `lost-ack` variant withholds both activation replies from the
+supervisor. Once the launchers observe both acknowledgements, the test
+removes the candidate before it opens its SQL gate. The two remaining
+voters must verify the final source rows, commit another insert and read
+it from the other voter. This covers lost replies. If either receiver
+never gets the decision, recover the original supervisor workspace.
