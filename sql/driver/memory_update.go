@@ -166,7 +166,14 @@ func (c *conn) updateMemoryPoint(
 	return result{affected: affected}, nil
 }
 
-// A required primary equality bounds compare-and-set updates to one
+func (s *stmt) memoryMutationPoint(tbl *tempTable, where *sqlast.Expr) *sqlast.Expr {
+	if s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && where.Kind == sqlast.ExprCompare {
+		return where
+	}
+	return guardedPrimaryPoint(where, tbl.meta.PrimaryKey)
+}
+
+// A required primary equality bounds guarded updates and deletes to one
 // candidate. Keep scalar expressions, subqueries and runtime path-domain
 // comparisons on the ordinary path. The full filter still runs on a hit.
 func guardedPrimaryPoint(where *sqlast.Expr, primary string) *sqlast.Expr {

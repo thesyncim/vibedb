@@ -256,6 +256,28 @@ growth account for most remaining bytes in the allocation profile.
 Call `ClaimPoll.Close` after the last poll to release prepared statements.
 These timings exclude voter startup, TLS and replication.
 
+### Retiring old RF3 tickets
+
+Run both policies on the same machine to isolate the cost of cleanup.
+
+```sh
+go test ./snapshot -run '^$' -bench 'Benchmark(Retire|Verified)ClaimPoll$/advance' -benchmem -benchtime=10000x -count=3
+```
+
+On the M4 Max, each policy advanced one in-memory ledger 30,000 times.
+Times are medians. The three byte counts include first-use setup.
+
+| Ticket policy | Time per advance | B/op by sample | Allocs/op |
+| --- | ---: | ---: | ---: |
+| Keep history | 7.489 µs | 249, 231, 279 | 0 (rounded) |
+| Retire previous ready ticket | 7.752 µs | 14, 0, 0 | 0 (rounded) |
+
+The remote supervisor uses the second policy. In a continuous single-candidate
+run this leaves the owner position and one current ticket. Cleanup replaces
+a read with a conditional delete. The measured 3.5% overhead excludes network
+and durable write costs. Reconnects and competing candidates can leave stale
+ready rows. See [voter recovery](../design/promotion-voters.md).
+
 `BenchmarkClaimedPosition` measured a median of 7.43 µs, 656 B/op and
 nine allocations in three Linux arm64 Docker runs. This reads the
 position and verifies the winner against an in-memory ledger. It excludes

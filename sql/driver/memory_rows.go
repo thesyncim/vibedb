@@ -330,7 +330,9 @@ func (m *memoryRows) replace(i int, doc []byte, private bool) {
 	m.retire(r)
 }
 
-func (m *memoryRows) remove(key string) bool {
+func (m *memoryRows) remove(key string) bool { return m.removeRow(key, false) }
+
+func (m *memoryRows) removeRow(key string, private bool) bool {
 	hole, i := m.probe(key)
 	if i < 0 {
 		return false
@@ -347,7 +349,16 @@ func (m *memoryRows) remove(key string) bool {
 		}
 		m.slots[hole] = 0
 	}
-	m.retire(m.order[i])
+	r := m.order[i]
+	// Only the last allocation on a private page can be reused. Savepoints
+	// and deferred effects may still read bytes from a shared page.
+	if private && r.page == m.tail && r.end != 0 && int(r.end) == len(m.pages[r.page-1].data) {
+		p := &m.pages[r.page-1]
+		p.data = p.data[:r.start]
+		p.live--
+	} else {
+		m.retire(r)
+	}
 	m.order[i] = memoryRow{}
 	m.count--
 	for len(m.order) > 0 && m.order[len(m.order)-1].page == 0 {

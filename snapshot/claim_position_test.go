@@ -141,7 +141,9 @@ func TestResumeClaimBoundToVerifiedCut(t *testing.T) {
 	}
 }
 
-func BenchmarkVerifiedClaimPoll(b *testing.B) {
+func BenchmarkVerifiedClaimPoll(b *testing.B) { benchmarkClaimPoll(b, false) }
+func BenchmarkRetireClaimPoll(b *testing.B)   { benchmarkClaimPoll(b, true) }
+func benchmarkClaimPoll(b *testing.B, retire bool) {
 	ctx := b.Context()
 	db := vibedb.OpenMemory()
 	defer db.Close()
@@ -151,7 +153,7 @@ func BenchmarkVerifiedClaimPoll(b *testing.B) {
 	h := Handoff{Name: "move", Ledger: db}
 	pos := Position{Base: strings.Repeat("a", 64), End: 1, Digest: [32]byte{1}}
 	owner := strings.Repeat("b", 64)
-	poll := ClaimPoll{RecordPosition: true}
+	poll := ClaimPoll{RecordPosition: true, RetireReady: retire}
 	defer poll.Close()
 	for _, mode := range []string{"unchanged", "advance"} {
 		b.Run(mode, func(b *testing.B) {
@@ -234,5 +236,50 @@ func TestClaimRegistrationRejectsInterveningWrite(t *testing.T) {
 	}
 	if got, e := h.state(ctx, "rf3/"+owner); e != nil || got != other.String() {
 		t.Fatal(got, e)
+	}
+}
+
+func TestRetireReadyOnly(t *testing.T) {
+	for _, state := range []string{"released", "fenced", strings.Repeat("c", 64)} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			db := vibedb.OpenMemory()
+			defer db.Close()
+			if err := InitLedger(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			h := Handoff{Name: "move", Ledger: db}
+			p := Position{Base: strings.Repeat("a", 64), Digest: [32]byte{1}}
+			owner := strings.Repeat("b", 64)
+			poll := ClaimPoll{RecordPosition: true, RetireReady: true}
+			defer poll.Close()
+			var ticket string
+			for range 128 {
+				p.End++
+				if e := poll.TryClaim(ctx, h, p, owner); e != ErrNotReady {
+					t.Fatal(e)
+				}
+				if ticket != "" {
+					if got, e := h.state(ctx, ticket); e != nil || got != "" {
+						t.Fatal(got, e)
+					}
+				}
+				ticket, _ = h.ticket(p)
+			}
+			if _, e := db.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ?", state, ticket); e != nil {
+				t.Fatal(e)
+			}
+			next := p
+			next.End++
+			if e := poll.TryClaim(ctx, h, next, owner); e == nil || e == ErrNotReady {
+				t.Fatal("advanced past fence", e)
+			}
+			if got, e := h.state(ctx, ticket); e != nil || got != state {
+				t.Fatal(got, e)
+			}
+			if got, e := h.state(ctx, "rf3/"+owner); e != nil || got != p.String() {
+				t.Fatal(got, e)
+			}
+		})
 	}
 }

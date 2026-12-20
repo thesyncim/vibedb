@@ -3145,12 +3145,7 @@ func (c *conn) execUpdateTemp(
 
 	if !actions && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 &&
 		tree.Filter != nil && tree.Filter.Where != nil && len(assignments) > 0 && s.mutation.JoinFilter() == nil {
-		var point *sqlast.Expr
-		if s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && tree.Filter.Where.Kind == sqlast.ExprCompare {
-			point = tree.Filter.Where
-		} else {
-			point = guardedPrimaryPoint(tree.Filter.Where, tbl.meta.PrimaryKey)
-		}
+		point := s.memoryMutationPoint(tbl, tree.Filter.Where)
 		if point != nil {
 			direct := tbl.incoming == 0 && tbl.directFKs() && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper()))
 			parent := tbl.incoming > 0 && len(tbl.fks) == 0 && tbl.rows.columns == nil
@@ -3476,15 +3471,16 @@ func (c *conn) execDeleteTemp(
 			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
-	} else if !actions && returning == nil && tbl.incoming == 0 && c.memory != nil &&
-		s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath &&
-		tree.Filter.Where.Kind == sqlast.ExprCompare {
-		keys, _, _, err = c.matchMemoryPoint(s, tbl, tree.Filter.Where, args)
-		if err != nil {
-			return nil, err
-		}
 	} else {
-		keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl)
+		var point *sqlast.Expr
+		if !actions && returning == nil && tbl.incoming == 0 && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tree.Filter != nil && tree.Filter.Where != nil {
+			point = s.memoryMutationPoint(tbl, tree.Filter.Where)
+		}
+		if point != nil {
+			keys, _, _, err = c.matchMemoryPoint(s, tbl, point, args)
+		} else {
+			keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -3556,7 +3552,7 @@ func (c *conn) execDeleteTemp(
 			for i := range tbl.fks {
 				tbl.fks[i].unlink(k)
 			}
-			tbl.rows.remove(k)
+			tbl.rows.removeRow(k, len(keys) == 1 && !actions && returning == nil && c.memory != nil && c.triggerDepth == 0 && !c.inActiveTx() && len(tbl.fks) == 0)
 		}
 		deleted = int64(before - tbl.rows.count)
 	}

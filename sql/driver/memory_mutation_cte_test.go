@@ -188,3 +188,39 @@ func TestMemoryGuardedUpdate(t *testing.T) {
 	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 13)
 	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 13)
 }
+
+func TestMemoryGuardedDeleteRollback(t *testing.T) {
+	s := memoryViewSession(t)
+	ctx := t.Context()
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Savepoint(ctx, "original"); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewExec(t, s, "DELETE FROM scores WHERE score=20 AND id=2", "INSERT INTO scores (id,score) VALUES (3,30)")
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=3", 30)
+	if err := s.RollbackTo(ctx, "original"); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 20)
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sql  string
+		want int64
+	}{
+		{"DELETE FROM scores WHERE id=2 AND score=10", 0},
+		{"DELETE FROM scores WHERE id=2 AND id=1", 0},
+		{"DELETE FROM scores WHERE score=20 AND id=2", 1},
+	} {
+		r, err := s.Exec(ctx, tc.sql)
+		if err != nil || r.RowsAffected != tc.want {
+			t.Fatal(tc.sql, r, err)
+		}
+	}
+	memoryViewExec(t, s, "INSERT INTO scores (id,score) VALUES (3,30)")
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 10)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=3", 30)
+}

@@ -265,12 +265,16 @@ type ClaimPoll struct {
 	// RecordPosition publishes this candidate's quorum-verified cut before
 	// advertising readiness. Only use with a unique, durable RF3 owner.
 	RecordPosition bool
-	recordedOwner  string
-	registration   *claimRegistration
-	name           string
-	pos            Position
-	ticket         string
-	read           handoffRead
+	// RetireReady removes the prior ready ticket when this RF3 candidate
+	// verifies a newer cut from the same monotonic publisher. Enable only
+	// with RecordPosition and a publisher that cannot return to an older cut.
+	RetireReady   bool
+	recordedOwner string
+	registration  *claimRegistration
+	name          string
+	pos           Position
+	ticket        string
+	read          handoffRead
 }
 
 // TryClaim performs the same conditional handoff as Handoff.TryClaim.

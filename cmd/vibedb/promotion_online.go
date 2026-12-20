@@ -272,6 +272,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			}
 
 			poll := snapshot.ClaimPoll{RecordPosition: p.nodes != nil && p.nodes.remote[0] != nil}
+			poll.RetireReady = poll.RecordPosition
 			defer poll.Close()
 			claim := func() error {
 				if p.nodes != nil {

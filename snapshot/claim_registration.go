@@ -11,11 +11,11 @@ import (
 const insertReadySQL = "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'ready')"
 const advancePositionSQL = "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?"
 
-// One pair of write plans per live session. Reads still go through the
+// One set of write plans per live session. Reads still go through the
 // session's reusable SELECT and always observe the ledger.
 type claimRegistration struct {
 	db                               vibedb.DB
-	insert, advance                  *vibedb.Prepared
+	insert, advance, retire          *vibedb.Prepared
 	args                             [3]any
 	prior                            handoffRead
 	name, owner                      string
@@ -31,11 +31,11 @@ type claimRegistration struct {
 // poll when using RecordPosition. A closed poll can be reused.
 func (poll *ClaimPoll) Close() error {
 	r := poll.registration
-	*poll = ClaimPoll{RecordPosition: poll.RecordPosition}
+	*poll = ClaimPoll{RecordPosition: poll.RecordPosition, RetireReady: poll.RetireReady}
 	if r == nil {
 		return nil
 	}
-	return errors.Join(r.insert.Close(), r.advance.Close())
+	return errors.Join(r.insert.Close(), r.advance.Close(), r.retire.Close())
 }
 
 func (poll *ClaimPoll) register(ctx context.Context, h Handoff, owner string, p Position) error {
@@ -54,7 +54,7 @@ func (poll *ClaimPoll) register(ctx context.Context, h Handoff, owner string, p 
 	// Reuse only the expected value of the next conditional update. Never
 	// cache a ticket's state. An intervening writer must cause a mismatch.
 	if r.owner == owner && r.name == h.Name && r.last.Base == p.Base && r.last.End < p.End {
-		state, err := r.prior.read(ctx, h.Ledger)
+		state, err := r.previousState(ctx, poll.RetireReady)
 		if err != nil {
 			return err
 		}
@@ -105,4 +105,21 @@ func (r *claimRegistration) exec(ctx context.Context, plan **vibedb.Prepared, sq
 		*plan = p
 	}
 	return (*plan).Exec(ctx, args)
+}
+
+// The predicate protects a concurrent release. If nothing was deleted,
+// distinguish a missing ticket (including a lost DELETE reply) from a
+// fence or an existing claim. Never infer ownership from a deletion.
+func (r *claimRegistration) previousState(ctx context.Context, retire bool) (string, error) {
+	if retire {
+		const sql = "DELETE FROM vibedb_handoffs WHERE ticket = ? AND holder = 'ready'"
+		result, err := r.exec(ctx, &r.retire, sql, r.prior.args[:])
+		if err != nil {
+			return "", err
+		}
+		if result.RowsAffected == 1 {
+			return "", nil
+		}
+	}
+	return r.prior.read(ctx, r.db)
 }

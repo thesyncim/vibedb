@@ -125,7 +125,14 @@ position, and reads its holder. Only `released` or `fenced` allows a
 standby to attempt a conditional ownership update. Both receivers must
 confirm the same winner. The position row alone never authorizes service.
 
-Keep the ledger rows for recovery. A ticket still marked `ready`, a
+Keep the position and final ticket for recovery. During continuous
+catch-up, the remote supervisor retires the preceding ticket only when
+it still says `ready` and the same publisher has supplied a newer verified
+cut. A conditional delete protects any fence, release or winner.
+A reconnect, a new seed or a late competing candidate can leave older
+rows behind. There is no time-based expiry.
+
+A ticket still marked `ready`, a
 different winner, a missing final position or an unavailable ledger keeps
 SQL closed. A broken transport must deliver EOF. A stalled stream alone
 does not trigger takeover. If the source fenced a newer suffix that RF3
