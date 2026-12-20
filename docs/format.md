@@ -369,9 +369,10 @@ stop recovery.
 | 16–48 | Store ID and journal ID, 16 bytes each |
 | 48–56 | u32 page size and u32 sector size |
 | 56–88 | Four u64s for base generation, base sequence, capacity and recycle count |
-| 88–92 | u32 capacity flags |
+| 88–92 | u32 capacity and publisher flags |
 | 92–108 | Adaptive maximum and initial capacities, u64 each |
-| 108–504 | Reserved zeros |
+| 108–140 | Optional publisher proof when flag 8 is set, otherwise zeros |
+| 140–504 | Reserved zeros |
 | 504–512 | Checksum pair over bytes 0–504 |
 
 Capacity flags also appear at offset 64 of `txn.vtm`. They participate
@@ -383,6 +384,19 @@ in format compatibility checks.
 | 1 | Sealed, strict private physical reservation |
 | 3 | Sealed, portable allocation. Portable requires the seal bit. |
 | 4 | Adaptive redo journal only. Cannot combine with sealed capacity. |
+
+Flag 8 is specific to the redo journal and combines with the capacity
+flags. A writer can set it when recycling the exact window saved by a
+publisher checkpoint. The proof is SHA-256 over the previous encoded
+512-byte header (including its checksum), the acknowledged region offset,
+next sequence and generation (three little-endian u64s), and the 32-byte
+SHA-256 digest of the acknowledged journal prefix. An empty prefix uses
+32 zero bytes. A flagged proof must be nonzero.
+
+Capacity changes preserve the proof. A change of base replaces or clears
+it in the same header write. Recovery still validates the root, journal
+and decisions independently. Older readers reject flag 8, so upgrade all
+readers before using a checkpointed publisher.
 
 ### Replay a record
 

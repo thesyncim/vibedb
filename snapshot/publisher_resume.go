@@ -36,7 +36,11 @@ func (c *Cursor) Checkpoint(ctx context.Context) error {
 	if c.local == nil {
 		return errors.New("publisher checkpoint requires local cursor")
 	}
-	return c.checkpoint(ctx)
+	if err := c.checkpoint(ctx); err != nil {
+		return err
+	}
+	c.tail.KeepColumnarRedo()
+	return nil
 }
 
 func (c *Cursor) checkpoint(ctx context.Context) error {
@@ -82,6 +86,9 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		if info, e := os.Lstat(filepath.Join(c.root, blobName(sum))); e != nil || !info.Mode().IsRegular() {
 			return false, nil
 		}
+	}
+	if err = saved.Cut.FollowRotations(ctx, c.local); err != nil && !errors.Is(err, storeio.ErrJournalGap) {
+		return false, err
 	}
 	var log walLog
 	if err = log.openVerified(c.root, id, Position{}, &saved); err != nil {

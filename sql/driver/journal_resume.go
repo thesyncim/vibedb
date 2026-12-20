@@ -224,9 +224,30 @@ func (c *JournalCursor) ResumePoint(ctx context.Context) (JournalResume, error) 
 	return p, err
 }
 
-// Resume reattaches to an append-only continuation. Never restore split
-// retention from disk. A recycled journal needs its complete preceding prefix.
-func (c *JournalCursor) Resume(ctx context.Context, s *Session, p JournalResume) error {
+// FollowRotations checks for an exact recycled checkpoint before decoding
+// newer WAL frames. Only Resume can publish these tentative positions.
+func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
+	return p.withSource(ctx, s, func(d *database, _ *dbjob.FileStore) error {
+		for name, t := range d.tables {
+			h := t.collection.ImageHeader()
+			if h.ImageProof == ([32]byte{}) {
+				continue
+			}
+			m := p.Tables[filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))]
+			if m == nil {
+				return storeio.ErrJournalGap
+			}
+			if pos, ok := m.Source.AfterRecycle(h, m.Digest); ok {
+				m.Source = pos
+				m.Digest = [32]byte{}
+			}
+		}
+		return nil
+	})
+}
+
+// Validate on both sides of WAL I/O. No source lock spans the chain scan.
+func (p *JournalResume) withSource(ctx context.Context, s *Session, visit func(*database, *dbjob.FileStore) error) error {
 	if err := s.ready(ctx); err != nil {
 		return err
 	}
@@ -248,26 +269,35 @@ func (c *JournalCursor) Resume(ctx context.Context, s *Session, p JournalResume)
 	if err := jobs.CheckImageIdle(ctx); err != nil {
 		return err
 	}
-	order := make([]*durable.Table, 0, len(d.tables))
 	for name, t := range d.tables {
 		if t.collection == nil {
 			if _, err := d.materializeLocked(name, nil); err != nil {
 				return err
 			}
 		}
-		order = append(order, t.collection)
 	}
-	c.Close()
-	err := d.txnLog.WithJournalCut(ctx, order, func(_ *storeio.TxnMarker) error {
-		if err := c.reset(d, jobs); err != nil {
-			return err
+	return visit(d, jobs)
+}
+
+// Resume verifies all source positions together before attaching the cursor.
+func (c *JournalCursor) Resume(ctx context.Context, s *Session, p JournalResume) error {
+	return p.withSource(ctx, s, func(d *database, jobs *dbjob.FileStore) error {
+		order := make([]*durable.Table, 0, len(d.tables))
+		for _, t := range d.tables {
+			order = append(order, t.collection)
 		}
-		return c.verifyResume(ctx, &p, true)
-	})
-	if err != nil {
 		c.Close()
-	}
-	return err
+		err := d.txnLog.WithJournalCut(ctx, order, func(_ *storeio.TxnMarker) error {
+			if err := c.reset(d, jobs); err != nil {
+				return err
+			}
+			return c.verifyResume(ctx, &p, true)
+		})
+		if err != nil {
+			c.Close()
+		}
+		return err
+	})
 }
 
 func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, restore bool) error {
@@ -347,6 +377,7 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			m.image.split.Acknowledge(src)
 		} else {
 			old.Digest = sum
+			m.image.split.Anchor(src, sum)
 			saved := old
 			p.Tables[m.file] = &saved
 		}

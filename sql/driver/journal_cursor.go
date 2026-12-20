@@ -53,7 +53,20 @@ type journalMember struct {
 	tableGenerationAtCut uint64
 }
 
-// Close releases the journal write path when the last cursor leaves.
+// An explicit publisher checkpoint keeps the journal path selected
+// between cursor instances on this open database. A new cursor takes
+// over without a gap. Ordinary best-effort close never requests this.
+const keepColumnarRedo int64 = 1 << 62
+
+// KeepColumnarRedo requests replayable writes until a successor attaches.
+func (c *JournalCursor) KeepColumnarRedo() {
+	for i := range c.members {
+		if t := c.members[i].tracked; t != nil {
+			t.columnarCursors.Or(keepColumnarRedo)
+		}
+	}
+}
+
 func (c *JournalCursor) Close() {
 	c.releaseSpool()
 	for i := range c.members {
@@ -102,6 +115,7 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 		if t.isColumnar() {
 			tracked = t
 			t.columnarCursors.Add(1)
+			t.columnarCursors.And(^keepColumnarRedo)
 		}
 		c.order = append(c.order, t.collection)
 		file := filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))

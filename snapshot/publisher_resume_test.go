@@ -572,3 +572,60 @@ func BenchmarkPublisherResumeTranslated(b *testing.B) {
 	}
 	benchmarkResumeAtTip(b, s, dir, c, base)
 }
+
+func overwrittenPublisher(t testing.TB) (Source, string, *Cursor, Position, Position) {
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "rotate", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 4096))
+	before := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(4096, 1))
+	after := step(t, c)
+	if after.Base != before.Base {
+		t.Fatal("lost seed during split")
+	}
+	return s, dir, c, before, after
+}
+
+func BenchmarkPublisherResumeOverwritten(b *testing.B) {
+	s, dir, c, base, _ := overwrittenPublisher(b)
+	benchmarkResumeAtTip(b, s, dir, c, base)
+}
+
+func TestPublisherResumeOverwrittenSplit(t *testing.T) {
+	s, dir, c, before, after := overwrittenPublisher(t)
+	ctx := t.Context()
+	db := s.DB
+	c.fault = context.Canceled
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(4097, 1))
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position() != after {
+		t.Fatal("lost split", c.Position(), after)
+	}
+	last := step(t, c)
+	if last.Base != before.Base || last.End <= after.End {
+		t.Fatal("lost tail", last)
+	}
+	if ok, err := c.Next(ctx); ok || err != nil {
+		t.Fatal("duplicate", ok, err)
+	}
+	checkRows(t, dir, before.String(), 4096)
+	checkRows(t, dir, after.String(), 4097)
+	checkRows(t, dir, last.String(), 4098)
+}

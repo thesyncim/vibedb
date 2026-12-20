@@ -119,6 +119,7 @@ const (
 	recoveryJournalFlagSealedCapacity   = uint32(1 << 0)
 	recoveryJournalFlagPortableCapacity = uint32(1 << 1)
 	recoveryJournalFlagAdaptiveCapacity = uint32(1 << 2)
+	recoveryJournalFlagImageProof       = uint32(1 << 3)
 
 	// RecordKindPut marks a same-size inline value replacement.
 	recoveryRecordKindPut = uint16(1)
@@ -265,6 +266,8 @@ type RecoveryJournalHeader struct {
 	// the highest count. A checksum-invalid torn publication may fall back; a
 	// checksum-authenticated semantic error fails closed.
 	RecycleCount uint64
+	// ImageProof binds a recycled base to an exact publisher checkpoint.
+	ImageProof [32]byte `json:",omitzero"`
 }
 
 // RecoveryConditionalHeader is the pointer-free prepare binding carried by one
@@ -705,6 +708,10 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 	if h.AdaptiveCapacity {
 		flags |= recoveryJournalFlagAdaptiveCapacity
 	}
+	if h.ImageProof != ([32]byte{}) {
+		flags |= recoveryJournalFlagImageProof
+		copy(sector[108:140], h.ImageProof[:])
+	}
 	binary.LittleEndian.PutUint32(sector[88:92], flags)
 	if h.AdaptiveCapacity {
 		binary.LittleEndian.PutUint64(sector[92:100], h.MaxCapacity)
@@ -748,7 +755,7 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	h.Capacity = binary.LittleEndian.Uint64(src[72:80])
 	h.RecycleCount = binary.LittleEndian.Uint64(src[80:88])
 	flags := binary.LittleEndian.Uint32(src[88:92])
-	if flags&^(recoveryJournalFlagSealedCapacity|recoveryJournalFlagPortableCapacity|recoveryJournalFlagAdaptiveCapacity) != 0 {
+	if flags&^(recoveryJournalFlagSealedCapacity|recoveryJournalFlagPortableCapacity|recoveryJournalFlagAdaptiveCapacity|recoveryJournalFlagImageProof) != 0 {
 		return RecoveryJournalHeader{}, fmt.Errorf("%w: header flags", ErrRecoveryJournalCorrupt)
 	}
 	h.SealedCapacity = flags&recoveryJournalFlagSealedCapacity != 0
@@ -757,10 +764,18 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	if h.AdaptiveCapacity {
 		h.MaxCapacity = binary.LittleEndian.Uint64(src[92:100])
 		h.InitialCapacity = binary.LittleEndian.Uint64(src[100:108])
-		if !allZero(src[108 : RecoveryJournalHeaderSize-8]) {
-			return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
+	} else if !allZero(src[92:108]) {
+		return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
+	}
+	reserved := 108
+	if flags&recoveryJournalFlagImageProof != 0 {
+		copy(h.ImageProof[:], src[108:140])
+		if h.ImageProof == ([32]byte{}) {
+			return RecoveryJournalHeader{}, fmt.Errorf("%w: empty image proof", ErrRecoveryJournalCorrupt)
 		}
-	} else if !allZero(src[92 : RecoveryJournalHeaderSize-8]) {
+		reserved = 140
+	}
+	if !allZero(src[reserved : RecoveryJournalHeaderSize-8]) {
 		return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
 	}
 	if err := validateRecoveryJournalHeader(h); err != nil {
@@ -1377,8 +1392,9 @@ func (rj *RecoveryJournal) validateAppendRecord(
 // table's serialized writer and is not safe for concurrent use, exactly
 // like the durability device it complements.
 type RecoveryJournal struct {
-	file   *os.File
-	header RecoveryJournalHeader
+	imageAnchor *imageAnchor
+	file        *os.File
+	header      RecoveryJournalHeader
 	// family is derived exclusively from authenticated live record kinds. One
 	// unrecycled window is either atomic (kinds 1/2/3/4) or delta (kind 5), never
 	// both; Recycle resets it with the window.
@@ -2927,6 +2943,12 @@ func (rj *RecoveryJournal) recycleHeader(
 	next := rj.header
 	next.BaseGeneration = baseGeneration
 	next.BaseSequence = rj.nextSequence - 1
+	if next.BaseGeneration != rj.header.BaseGeneration || next.BaseSequence != rj.header.BaseSequence {
+		next.ImageProof = [32]byte{}
+		if a := rj.imageAnchor; a != nil && a.position == rj.Position() && a.generation == baseGeneration {
+			next.ImageProof = a.proof
+		}
+	}
 	if shrinkTarget != 0 {
 		next.Capacity = shrinkTarget
 		next.InitialCapacity = min(next.InitialCapacity, shrinkTarget)
@@ -2948,6 +2970,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	}
 	rj.header = next
 	rj.headerSlot = slot
+	rj.imageAnchor = nil
 	rj.cursor = 0
 	if rj.hasBufferedBytes.Load() {
 		rj.writeBufMu.Lock()

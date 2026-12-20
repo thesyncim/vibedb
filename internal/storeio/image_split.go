@@ -47,6 +47,7 @@ func (s *ImageSplit) dropRaw() {
 // a copied frame after a newer split has already captured its journal.
 type ImageSplit struct {
 	ack       atomic.Uint64
+	anchor    imageAnchor
 	pending   bool
 	windows   []splitWindow
 	raw       []byte
@@ -145,6 +146,10 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	p := r.Position()
 	if r == nil || p.Generation != generation || r.hasBufferedBytes.Load() {
 		return
+	}
+	if s.anchor.position == p && generation+advance >= generation {
+		s.anchor.generation = generation + advance
+		r.imageAnchor = &s.anchor
 	}
 	ack := s.ack.Load()
 	base, offset := ack>>16, (ack&0xffff)*RecoveryJournalMinSectorSize

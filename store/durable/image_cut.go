@@ -46,6 +46,14 @@ func (l *TxnLog) WithImageCut(ctx context.Context, tables []*Table, stage func(m
 // ImagePosition requires the enclosing WithImageCut.
 func (t *Table) ImagePosition() storeio.RecoveryPosition { return t.journal.Position() }
 
+// ImageHeader reads a tentative header for restart without holding the
+// table lock across WAL I/O. The final cut rechecks it under all gates.
+func (t *Table) ImageHeader() storeio.RecoveryJournalHeader {
+	t.writer.Lock()
+	defer t.writer.Unlock()
+	return t.ImagePosition().Header
+}
+
 // ReadImageCommit observes redo under the same lock order as a database
 // snapshot. Only the journal is needed, so leave all deferred index and
 // primary work to its usual owner. Avoid taking unrelated table locks.
