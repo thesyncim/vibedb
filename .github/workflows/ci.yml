@@ -27,6 +27,14 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27'
+      - name: Download dependencies before building RF3
+        shell: bash
+        run: |
+          for delay in 2 5 10; do
+            if go mod download; then exit 0; fi
+            sleep "$delay"
+          done
+          go mod download
       - name: Verify portable sidecar recovery and strict-mode separation
         run: go test -count=1 ./internal/storeio ./store/durable ./sql/driver -run 'TestPortable|TestSealed|TestReplicatedShardStorePortableSealedBind'
       - name: Verify ownership retries, core admission, and promotion catch-up
