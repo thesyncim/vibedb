@@ -494,7 +494,7 @@ func BenchmarkImageSplitReclaim(b *testing.B) {
 				}
 				s.scratch = f
 				s.file = &s.scratch
-				s.spilled.Store(true)
+				s.reclaimable.Store(true)
 				s.raw = s.raw[:cap(s.raw)]
 				s.tail = prefix + n
 				s.windows[0] = splitWindow{base: 1, end: uint64(s.tail)}
@@ -621,7 +621,7 @@ func TestImageSplitDetachedClose(t *testing.T) {
 	}
 	s.scratch = fresh
 	s.file = &s.scratch
-	s.spilled.Store(true)
+	s.reclaimable.Store(true)
 	if _, err = s.file.WriteAt([]byte("next"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -631,5 +631,50 @@ func TestImageSplitDetachedClose(t *testing.T) {
 	var buf [4]byte
 	if _, err = s.file.ReadAt(buf[:], 0); err != nil || string(buf[:]) != "next" {
 		t.Fatal(buf, err)
+	}
+}
+
+func TestImageSplitDetachLargeBuffer(t *testing.T) {
+	s, r, p := splitPackFixture(t, false)
+	if cap(s.raw) <= 64<<10 {
+		t.Fatal(cap(s.raw))
+	}
+	s.Acknowledge(p)
+	if len(s.raw) == 0 {
+		t.Fatal("discarded live records")
+	}
+	var d ImageDelta
+	if _, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Acknowledge(r.Position())
+	if cap(s.raw) != 0 || s.reclaimable.Load() {
+		t.Fatal("retained acknowledged records")
+	}
+}
+
+func BenchmarkImageSplitMemoryReuse(b *testing.B) {
+	src, err := os.CreateTemp(b.TempDir(), "journal")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer src.Close()
+	const n = 512 << 10
+	if err := src.Truncate(int64(recoveryJournalRegionStart + n)); err != nil {
+		b.Fatal(err)
+	}
+	var s ImageSplit
+	defer s.Close()
+	s.through = 2
+	b.ReportAllocs()
+	b.SetBytes(n)
+	for b.Loop() {
+		if !s.retain(src, 0, n, splitRetentionBytes) {
+			b.Fatal("retain")
+		}
+		s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 2}})
+		if cap(s.raw) != 0 {
+			b.Fatal("buffer still attached")
+		}
 	}
 }

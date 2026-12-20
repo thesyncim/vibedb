@@ -6,6 +6,8 @@ Start with [how a SQL statement reaches storage](../architecture.md).
 It follows a train service from a local edit to a replicated commit.
 Use the questions below to follow one part of that journey in detail.
 
+For planned changes and their verification criteria, see the [engine work plan](structural-work.md).
+
 ## Embedded and storage layers
 
 | Question | Read |

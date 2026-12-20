@@ -13,6 +13,35 @@ import (
 
 const splitRetentionBytes = 1 << 20
 
+// Keep one large idle buffer across all publishers. Never wait for
+// another table while holding the split lock.
+var idleSplit struct {
+	sync.Mutex
+	raw []byte
+}
+
+func borrowSplit(size, capacity, limit int) []byte {
+	if size > imageblock.Size && idleSplit.TryLock() {
+		raw := idleSplit.raw
+		if cap(raw) >= size && cap(raw) <= limit {
+			idleSplit.raw = nil
+			idleSplit.Unlock()
+			return raw[:size]
+		}
+		idleSplit.Unlock()
+	}
+	return make([]byte, size, capacity)
+}
+
+func (s *ImageSplit) dropRaw() {
+	raw := s.raw
+	s.raw = nil
+	if cap(raw) > imageblock.Size && idleSplit.TryLock() {
+		idleSplit.raw = raw[:0]
+		idleSplit.Unlock()
+	}
+}
+
 // ImageSplit retains unacknowledged journal ranges across row-preserving
 // splits. Only the table writer touches the chain. Advance can acknowledge
 // a copied frame after a newer split has already captured its journal.
@@ -24,12 +53,12 @@ type ImageSplit struct {
 	confirmed uint64
 
 	// Close and acknowledgement can race a structural writer. Only
-	// acknowledgements that may release disk need to join that writer.
-	mu      sync.Mutex
-	closed  bool
-	spilled atomic.Bool
-	scratch spill.Scratch
-	file    *spill.Scratch
+	// acknowledgements that may release large buffers or disk need to join that writer.
+	mu          sync.Mutex
+	closed      bool
+	reclaimable atomic.Bool
+	scratch     spill.Scratch
+	file        *spill.Scratch
 	// Logical interval [head,tail). Only head is normalized after trim.
 	// A wrapped tail keeps the length unambiguous even for a full file.
 	head, tail int
@@ -51,7 +80,7 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 		return
 	}
 	s.ack.Store(p.Header.BaseGeneration<<16 | p.Offset/RecoveryJournalMinSectorSize)
-	if s.spilled.Load() {
+	if s.reclaimable.Load() {
 		s.mu.Lock()
 		f := s.reclaim(s.ack.Load())
 		s.mu.Unlock()
@@ -65,10 +94,14 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 // copied its last record. Keep the split boundary for replay, but close
 // the file if the remaining suffix fits in one transfer block.
 func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
+	base := ack >> 16
 	if s.file == nil {
+		if base >= s.through {
+			s.dropRaw()
+			s.reclaimable.Store(false)
+		}
 		return spill.Scratch{}
 	}
-	base := ack >> 16
 	if base >= s.through {
 		s.raw = s.raw[:0]
 		return s.detach()
@@ -156,8 +189,8 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
 	})
 	s.pending = true
-	// An acknowledgement before spilled.Store(true) skipped the mutex.
-	if latest := s.ack.Load(); latest != ack && s.file != nil {
+	// An acknowledgement before reclaimable.Store(true) skipped the mutex.
+	if latest := s.ack.Load(); latest != ack && s.reclaimable.Load() {
 		f := s.reclaim(latest)
 		f.Close()
 	}
@@ -169,6 +202,10 @@ func (s *ImageSplit) Close() {
 	s.mu.Lock()
 	s.closed = true
 	s.release()
+	s.dropRaw()
+	s.windows = nil
+	s.confirmed = 0
+	s.reclaimable.Store(false)
 	s.mu.Unlock()
 }
 
@@ -177,7 +214,7 @@ func (s *ImageSplit) detach() spill.Scratch {
 	s.scratch = spill.Scratch{}
 	s.file = nil
 	s.head, s.tail = 0, 0
-	s.spilled.Store(false)
+	s.reclaimable.Store(false)
 	return f
 }
 
@@ -200,9 +237,11 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 		old := len(s.raw)
 		if old+n <= limit {
 			if cap(s.raw) < old+n || cap(s.raw) > limit {
-				raw := make([]byte, old+n, min(limit, max(old+n, cap(s.raw)*2)))
+				raw := borrowSplit(old+n, min(limit, max(old+n, cap(s.raw)*2)), limit)
 				copy(raw, s.raw)
+				s.dropRaw()
 				s.raw = raw
+				s.reclaimable.Store(cap(raw) > imageblock.Size)
 			} else {
 				s.raw = s.raw[:old+n]
 			}
@@ -221,13 +260,13 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 		}
 		s.scratch = f
 		s.file = &s.scratch
-		s.spilled.Store(true)
+		s.reclaimable.Store(true)
 		if _, err := s.file.WriteAt(s.raw, 0); err != nil {
 			return false
 		}
 		s.tail = old
 		// The prefix now lives on disk. Keep no per-table transfer buffer.
-		s.raw = nil
+		s.dropRaw()
 	}
 	if n == 0 {
 		return true
@@ -306,6 +345,9 @@ func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pending = false
+	if s.closed {
+		return
+	}
 	w := s.windows[len(s.windows)-1]
 	p := r.Position()
 	if generation == s.through && p.Header.BaseGeneration == generation && p.Offset == 0 && p.Sequence == w.sequence {

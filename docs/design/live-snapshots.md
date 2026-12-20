@@ -293,6 +293,10 @@ Both passes must produce the same decision digest. This costs a second
 translation under the writer locks but avoids a temporary copy of the
 whole cut. Retained split history can still spill to disk.
 
+When a replica acknowledges all retained splits, the publisher detaches
+journal buffers larger than 64 KiB from that table. Publishers share one
+idle buffer of at most 1 MiB. Concurrent captures own separate buffers.
+
 A spill uses an unlinked file as a circular buffer. Once the WAL syncs
 a prefix, the next capture can reuse those bytes without moving the
 remaining records. The publisher borrows a 64 KiB transfer block only
