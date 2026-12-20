@@ -233,3 +233,26 @@ Max with `-cpu=2 -benchtime=10x -benchmem`. Each iteration creates a
 fresh file, initializes an empty synchronous table and closes both.
 The 16% saving measures Go heap traffic. It excludes mapped pages and
 does not estimate process RSS or the cost of a full RF3 bootstrap.
+
+### Transferring a changed snapshot object
+
+When the journal cannot represent a split, the source still creates
+a new base. If the publisher has the mirror's previous object, it
+compares the two versions in 64 KiB blocks. Two small edits at opposite
+ends of a changed sector can now travel as separate spans. The mirror
+applies them to a private copy and checks the final object digest.
+
+| 1 MiB input | Wire bytes before | Wire bytes after | Encode before | Encode after |
+| --- | ---: | ---: | ---: | ---: |
+| Two edits per page | 134,156 | 6,668 | 70.1 µs | 72.4 µs |
+| Two isolated edits | 38 | 38 | 65.9 µs | 65.7 µs |
+| Entire file changed | 1,048,780 | 1,048,780 | 62.2 µs | 61.9 µs |
+| Entire file appended | 1,048,780 | 1,048,780 | 35.2 µs | 34.4 µs |
+
+Medians of three paired runs against d2f09bd99 on an Apple M4 Max
+with `BenchmarkSnapshotDelta -cpu=2 -benchtime=300ms -benchmem`.
+The first case changes bytes 0 and 511 of every 4 KiB page. All four
+cases went from one reported allocation to zero with pooled headers.
+The page case still averaged 26 heap bytes per operation. These synthetic
+measurements use memory buffers and exclude disk, TLS and replay time.
+The two-span encoding can require an extra write on the receiver.

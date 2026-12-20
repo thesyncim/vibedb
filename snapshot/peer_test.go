@@ -304,3 +304,70 @@ func TestSnapshotDeltaBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkSnapshotDelta(b *testing.B) {
+	for _, mode := range []string{"page", "sparse", "dense", "append"} {
+		b.Run(mode, func(b *testing.B) {
+			next := make([]byte, 1<<20)
+			base := make([]byte, len(next))
+			switch mode {
+			case "page":
+				for i := 0; i < len(next); i += 4096 {
+					next[i], next[i+511] = 1, 2
+				}
+			case "sparse":
+				next[5], next[4095] = 1, 2
+			case "dense":
+				for i := range next {
+					next[i] = 1
+				}
+			case "append":
+				base = nil
+			}
+			var in, old bytes.Reader
+			var out bytes.Buffer
+			out.Grow(2 * len(next))
+			ctx := b.Context()
+			b.ReportAllocs()
+			b.SetBytes(int64(len(next)))
+			for b.Loop() {
+				in.Reset(next)
+				old.Reset(base)
+				out.Reset()
+				if err := writeSnapshotDelta(ctx, &out, &in, &old); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(out.Len()), "wire-B/op")
+		})
+	}
+}
+
+func TestSnapshotDeltaSeparatedEdits(t *testing.T) {
+	base := make([]byte, 512)
+	for _, size := range []int{128, 511, 512} {
+		next := bytes.Clone(base[:size])
+		next[0], next[size-1] = 1, 2
+		var wire bytes.Buffer
+		if err := writeSnapshotDelta(t.Context(), &wire, bytes.NewReader(next), bytes.NewReader(base)); err != nil {
+			t.Fatal(err)
+		}
+		if wire.Len() != 3*12+2 {
+			t.Fatalf("size %d sent %d bytes", size, wire.Len())
+		}
+		path := filepath.Join(t.TempDir(), "copy")
+		if err := os.WriteFile(path, base, 0600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(applySnapshotDelta(f, &wire, make([]byte, snapshotBlock)), f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, next) {
+			t.Fatalf("size %d failed replay: %v", size, err)
+		}
+	}
+}

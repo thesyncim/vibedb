@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 )
@@ -82,12 +83,28 @@ func openSizedObject(path string) (*os.File, int64, error) {
 
 // One ordered stream per changed file. Each frame carries an offset,
 // length and payload. The zero-length trailer gives the new file size.
+var deltaHeaders = sync.Pool{New: func() any { return new([12]byte) }}
+
+func writeDeltaSpan(w io.Writer, frame *[12]byte, offset uint64, data []byte) error {
+	binary.LittleEndian.PutUint64(frame[:], offset)
+	binary.LittleEndian.PutUint32(frame[8:], uint32(len(data)))
+	if _, err := w.Write(frame[:]); err != nil {
+		return err
+	}
+	if len(data) != 0 {
+		_, err := w.Write(data)
+		return err
+	}
+	return nil
+}
+
 func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) error {
 	buf := dbimage.BorrowBlock()
 	defer buf.Release()
 	prev := dbimage.BorrowBlock()
 	defer prev.Release()
-	var frame [12]byte
+	frame := deltaHeaders.Get().(*[12]byte)
+	defer deltaHeaders.Put(frame)
 	for off := uint64(0); ; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -101,10 +118,14 @@ func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) 
 			return err
 		}
 		if n == 0 {
-			binary.LittleEndian.PutUint64(frame[:], off)
-			binary.LittleEndian.PutUint32(frame[8:], 0)
-			_, err = w.Write(frame[:])
-			return err
+			return writeDeltaSpan(w, frame, off, nil)
+		}
+		if m == 0 {
+			if err := writeDeltaSpan(w, frame, off, buf[:n]); err != nil {
+				return err
+			}
+			off += uint64(n)
+			continue
 		}
 		if !bytes.Equal(buf[:n], prev[:m]) {
 			// Skip long equal spans using vectorized byte comparisons.
@@ -132,12 +153,25 @@ func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) 
 				for end <= m && end > start && buf[end-1] == prev[end-1] {
 					end--
 				}
-				binary.LittleEndian.PutUint64(frame[:], off+uint64(start))
-				binary.LittleEndian.PutUint32(frame[8:], uint32(end-start))
-				if _, err = w.Write(frame[:]); err != nil {
-					return err
+				// A page header and checksum often bracket unchanged
+				// bytes. Compare the interior in bulk, then trim only
+				// the two short boundary fields. Dense runs stay intact.
+				if end <= m && end-start >= 128 && end-start <= sector {
+					left, right := start+16, end-16
+					if bytes.Equal(buf[left:right], prev[left:right]) {
+						for left > start+1 && buf[left-1] == prev[left-1] {
+							left--
+						}
+						for right < end-1 && buf[right] == prev[right] {
+							right++
+						}
+						if err := writeDeltaSpan(w, frame, off+uint64(start), buf[start:left]); err != nil {
+							return err
+						}
+						start = right
+					}
 				}
-				if _, err = w.Write(buf[start:end]); err != nil {
+				if err := writeDeltaSpan(w, frame, off+uint64(start), buf[start:end]); err != nil {
 					return err
 				}
 			}
@@ -152,7 +186,8 @@ func applySnapshotDelta(dst *os.File, src io.Reader, buf []byte) error {
 		return err
 	}
 	limit := info.Size()
-	var frame [12]byte
+	frame := deltaHeaders.Get().(*[12]byte)
+	defer deltaHeaders.Put(frame)
 	var end int64
 	for {
 		if _, err = io.ReadFull(src, frame[:]); err != nil {
