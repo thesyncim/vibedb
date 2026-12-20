@@ -21,6 +21,30 @@ func columnarBatchTestCols() []columnbatch.ColSpec {
 	}
 }
 
+func TestColumnarParentWorkspace(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "parents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c, err := Create(f, Options{Durability: DurabilitySync, ColumnarCols: columnarBatchTestCols()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	limit := filePrimaryPendingCapacity(c.options)
+	initial := cap(c.primaryPendingParents)
+	if initial >= limit || initial == 0 {
+		t.Fatalf("initial capacity %d, limit %d", initial, limit)
+	}
+	if !c.reservePrimaryParents(initial+1) || !c.reservePrimaryParents(limit) {
+		t.Fatal("configured batch window unavailable")
+	}
+	if c.reservePrimaryParents(limit+1) || cap(c.primaryPendingParents) != limit {
+		t.Fatal("parent workspace exceeded configured window")
+	}
+}
+
 func TestColumnarBatchWriteBatchSplitsReadsAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "columnar.vjc")

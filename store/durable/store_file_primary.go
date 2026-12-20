@@ -868,10 +868,10 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	if c.buffered() || c.synchronous() {
 		pendingCapacity := filePrimaryPendingCapacity(c.options)
 		initial := pendingCapacity
-		if c.syncReplacementCuts {
-			// A point replacement only needs a parent when the journal folds.
-			// Keep the full admission budget without scanning hundreds of
-			// unused pointers into the resident router on every GC.
+		if c.syncReplacementCuts || (c.synchronous() && c.IsColumnar()) {
+			// A journal replacement or a small columnar batch touches few
+			// parents. Reserve more before publication as leaves diverge,
+			// reducing the number of pointers scanned for idle tables.
 			c.primaryParentBudget = pendingCapacity
 			initial = min(initial, 8)
 		}

@@ -97,3 +97,17 @@ position. Neither measures RF3 downtime.
 The old publisher replaced the seed on every first insert. The updated
 publisher kept it in every run. Setup still accounts for most allocations.
 A table that stays empty now costs more at startup.
+
+### Memory during startup
+
+Synchronous columnar tables start with room for up to eight pending
+parent updates. A writer that touches more leaves grows the workspace
+before publication, up to the same configured limit. Growth can allocate
+on a larger batch. The table keeps that capacity for reuse.
+
+In a separate comparison against `eb968cb5a`, the seed and first insert
+allocated 6.34 MB instead of 8.04 MB. Allocation counts barely changed
+(3,210 vs 3,212). Median time was 195.7 ms vs 193.1 ms. These are medians
+of three interleaved five-iteration runs on the same machine with two
+Go processors. Allocated bytes include temporary buffers and do not
+measure peak RSS.
