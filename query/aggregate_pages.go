@@ -210,7 +210,12 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 			}
 			a.reader = &a.grouped.stream
 			a.reader.target = target
-			a.reader.manager = newSpillManager(opts.spillDir, nil, p.columns, len(p.groupCols), &w.aggregateBudget, opts.spillBytes, e.Options.Cancel)
+			// Key-only groups have no accumulator payload in memory or on disk.
+			cols := p.columns
+			if !p.hasAggregate {
+				cols = nil
+			}
+			a.reader.manager = newSpillManager(opts.spillDir, nil, cols, len(p.groupCols), &w.aggregateBudget, opts.spillBytes, e.Options.Cancel)
 		}
 		if err := w.activeHeapWorkBudget().admit("paged groups", a.grouped.bytes); err != nil {
 			return err
@@ -278,6 +283,15 @@ type pageGroups struct {
 
 func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream) error {
 	ctx, budget := &w.ctx, w.activeHeapWorkBudget()
+	fixed, copies := heapGroupFixedBytes(p, 1), int64(2)
+	if !p.hasAggregate {
+		// Unlike the heap executor, the paged reducer packs scalar headers
+		// into one growing arena. Charge for retained generations of the
+		// arena, group slice growth and the open-addressed index.
+		fixed = int64(3*unsafe.Sizeof(fileGroup{})+6*unsafe.Sizeof(fileGroupIndexSlot{})) +
+			saturatedProduct(int64(len(p.groupCols)), int64(4*unsafe.Sizeof(scalar{})))
+		copies = 4
+	}
 	for at, row := range rows {
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
 			return err
@@ -294,7 +308,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			for _, c := range p.groupCols {
 				size = saturatedBytes(size, int64(scalarOwnBytes(ctx.values[c][row])))
 			}
-			charge := saturatedBytes(heapGroupFixedBytes(p, 1), saturatedProduct(2, size))
+			charge := saturatedBytes(fixed, saturatedProduct(copies, size))
 			if r != nil && len(g.groups) > 0 && (charge > r.target-g.bytes || charge > budget.remaining()) {
 				if err := r.flush(g, budget); err != nil {
 					return err
@@ -314,9 +328,12 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			if err != nil {
 				return err
 			}
-			accs, err := g.arena.takeAccs(len(p.columns))
-			if err != nil {
-				return err
+			var accs []aggAcc
+			if p.hasAggregate {
+				accs, err = g.arena.takeAccs(len(p.columns))
+				if err != nil {
+					return err
+				}
 			}
 			first := uint64(id)
 			if r != nil {
@@ -326,12 +343,14 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			g.groups = append(g.groups, fileGroup{key: key, first: first, scalars: values, accs: accs, bytes: charge})
 			g.index.insertAt(pos, h, id)
 		}
-		accs := g.groups[id].accs
-		if err := p.accumulate(accs, ctx, row, &w.aggregateBudget); err != nil {
-			return err
+		if p.hasAggregate {
+			accs := g.groups[id].accs
+			if err := p.accumulate(accs, ctx, row, &w.aggregateBudget); err != nil {
+				return err
+			}
+			detachAggregateExtremes(accs, p.columns)
 		}
-		detachAggregateExtremes(accs, p.columns)
-		if r != nil && (g.bytes >= r.target || w.aggregateBudget.used.Load() >= w.aggregateBudget.limit/2) {
+		if r != nil && (g.bytes >= r.target || p.hasAggregate && w.aggregateBudget.used.Load() >= w.aggregateBudget.limit/2) {
 			if err := r.flush(g, budget); err != nil {
 				return err
 			}

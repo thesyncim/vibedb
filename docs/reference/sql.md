@@ -673,7 +673,9 @@ number of keys read.
 - Ungrouped `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` keep running totals.
 - `SELECT DISTINCT a, b FROM t` uses the same spillable groups as
   `SELECT a, b FROM t GROUP BY a, b`. Duplicates across input pages
-  collapse before output. [Local procedure cursors](procedures.md) and
+  collapse before output. The reducer stores keys and their first input
+  positions, skipping aggregate counters both in RAM and in spill files.
+  [Local procedure cursors](procedures.md) and
   partial replica scans also support this plan. It applies to plain column paths on one
   table without ordering or pagination. Computed expressions and
   `DISTINCT ON` still use the materialized plan.

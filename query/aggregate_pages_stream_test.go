@@ -383,3 +383,58 @@ func TestAggregatePagesStreamDeepMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestPagedDistinctKeyOnly(t *testing.T) {
+	s, err := PrepareStatement("SELECT DISTINCT g, n FROM docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	for _, budget := range []int64{0, 8 << 10} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			var e Exec
+			defer e.Release()
+			e.Options.IntermediateBytes = budget
+			e.Options.SpillDirectory = t.TempDir()
+			var a AggregatePages
+			a.EnableGroupSpill()
+			defer a.Close()
+			var seg store.Segment
+			for pass := 0; pass < 2; pass++ {
+				for i := range 512 {
+					if _, err := seg.Append([]byte(fmt.Sprintf(`{"g":"key%d","n":%d}`, i/2, i%2))); err != nil {
+						t.Fatal(err)
+					}
+					if seg.Len() == 32 {
+						if err := a.Add(s, &e, &seg, nil); err != nil {
+							t.Fatal(err)
+						}
+						if len(a.grouped.arena.accs) != 0 || len(a.reader.manager.columns) != 0 {
+							t.Fatal("key-only plan retained accumulators")
+						}
+						seg.Reset()
+					}
+				}
+			}
+			seen := 0
+			for {
+				c, ok, err := a.Next(s, &e, &seg, nil, 13)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !ok {
+					break
+				}
+				for c.Next() {
+					if string(c.Cell(0).JSON()) != fmt.Sprintf(`"key%d"`, seen/2) || string(c.Cell(1).JSON()) != fmt.Sprint(seen%2) {
+						t.Fatalf("incorrect tuple at %d", seen)
+					}
+					seen++
+				}
+			}
+			if seen != 512 || (e.Stats.SpillRuns > 0) != (budget != 0) {
+				t.Fatalf("got %d tuples and %d runs", seen, e.Stats.SpillRuns)
+			}
+		})
+	}
+}

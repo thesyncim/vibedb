@@ -93,7 +93,7 @@ func (r *groupPageStream) start(g *pageGroups) error {
 			return err
 		}
 		g.bytes = saturatedBytes(g.bytes, group.bytes)
-		if g.bytes >= r.target || r.manager.budget.used.Load() >= r.manager.budget.limit/2 {
+		if g.bytes >= r.target || len(r.manager.columns) != 0 && r.manager.budget.used.Load() >= r.manager.budget.limit/2 {
 			return r.flush(g, nil)
 		}
 		return nil
