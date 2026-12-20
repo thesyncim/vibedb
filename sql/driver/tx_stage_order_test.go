@@ -1,3 +1,5 @@
+//go:build unix
+
 package driver
 
 import (
@@ -18,6 +20,7 @@ import (
 func TestTxStageSortedIngest(t *testing.T) {
 	requireTxSpill(t)
 	lowerTxSpillThreshold(t, 64<<10)
+	poisonRetiredSpill(t)
 	oldFence, oldRun := txStageFenceBytes, txStageSortRunRecords
 	txStageFenceBytes, txStageSortRunRecords = 16<<10, 700
 	t.Cleanup(func() { txStageFenceBytes, txStageSortRunRecords = oldFence, oldRun })

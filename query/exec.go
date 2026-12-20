@@ -541,6 +541,9 @@ func (q *Query) Run(src Source) (Result, error) {
 // rejects the zero Source, which names no table at all: a query that
 // forgets its source must fail rather than report an empty result.
 func (q *Query) RunInto(e *Exec, src Source) (err error) {
+	if e != nil {
+		e.Result.borrow(src)
+	}
 	return q.runInto(e, src, nil, nil)
 }
 

@@ -1501,6 +1501,7 @@ func (s *Statement) RunInto(e *Exec, src Source, args []any) (Cursor, error) {
 	// Query.RunInto's destination contract by invalidating the prior result and
 	// stats before validating anything that can fail.
 	clearExecBorrowedViews(e)
+	e.Result.borrow(src)
 	e.Stats = ExecStats{}
 	if s.distinctOn != nil {
 		return s.runDistinctOnInto(e, src, args)
@@ -1563,6 +1564,7 @@ func (s *Statement) RunIntermediateInto(
 	e.bindNodeMemory()
 	// Match RunInto's failed-attempt contract before validating either budget.
 	clearExecBorrowedViews(e)
+	e.Result.borrow(src)
 	e.Stats = ExecStats{}
 	limit, err := normalizeIntermediateBytes(e.Options)
 	if err != nil {
@@ -1645,7 +1647,7 @@ func (s *Statement) runDirectInto(e *Exec, src Source, args []any) (Cursor, erro
 	if s.sourceIndependent() {
 		src = sourceIndependentSQLSource()
 	}
-	if err := s.q.RunInto(e, src); err != nil {
+	if err := s.q.runInto(e, src, nil, nil); err != nil {
 		return Cursor{}, s.translateSQLPathComparisonError(err)
 	}
 	return s.cursor(&e.Result), nil

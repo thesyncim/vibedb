@@ -1079,7 +1079,7 @@ func (w *statementWindow) run(
 		parent.Options.ResultBytes = remaining
 	}
 	inputStats := w.inputExec.Stats
-	if err := owner.q.RunInto(parent, fromRelationSpool(&w.view)); err != nil {
+	if err := owner.q.runInto(parent, fromRelationSpool(&w.view), nil, nil); err != nil {
 		clearExecBorrowedViews(parent)
 		w.releaseExecution(frame)
 		var resultErr *ResultBudgetError

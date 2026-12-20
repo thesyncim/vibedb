@@ -1646,8 +1646,8 @@ func (r *statementSetSQL) consumePreparedSetResult(
 		return err
 	}
 	stats := runtime.parent.Stats
-	if err := r.tailQuery.RunInto(
-		runtime.parent, fromRelationSpool(result.relation),
+	if err := r.tailQuery.runInto(
+		runtime.parent, fromRelationSpool(result.relation), nil, nil,
 	); err != nil {
 		return err
 	}
