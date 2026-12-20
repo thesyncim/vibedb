@@ -209,3 +209,44 @@ func TestImageDecisionReuse(t *testing.T) {
 		t.Fatal("absent decision", ok, err)
 	}
 }
+
+func TestImageSplitRequiresVerifiedBatches(t *testing.T) {
+	r, p, raw := imageBatchFixture(t, 4)
+	end := r.Position()
+	for _, fault := range []string{"checksum", "sequence", "generation", "truncated", "wrong-end", "valid"} {
+		t.Run(fault, func(t *testing.T) {
+			data := append([]byte(nil), raw...)
+			source, limit := p.Generation, end
+			dst := p
+			dst.Generation = 10
+			switch fault {
+			case "checksum":
+				data[RecoveryJournalRecordPrefixSize] ^= 1
+			case "sequence":
+				dst.Sequence++
+			case "generation":
+				source++
+			case "truncated":
+				data = data[:len(data)-1]
+			case "wrong-end":
+				limit.Sequence++
+			}
+			err := appendImageBatches(data, source, limit, &dst)
+			if fault != "valid" {
+				if err == nil {
+					t.Fatal("invalid split accepted")
+				}
+				return
+			}
+			if err != nil || dst.Sequence != end.Sequence || dst.Generation != 13 || dst.Offset != end.Offset {
+				t.Fatal(dst, err)
+			}
+			// A second scan checks the translated checksums and generations.
+			from := p
+			from.Generation = 10
+			if err := appendImageBatches(data, 10, dst, &from); err != nil || from != dst {
+				t.Fatal(from, err)
+			}
+		})
+	}
+}

@@ -121,3 +121,21 @@ func (t *Table) AppendImage(dst *storeio.ImageDelta, name string, p storeio.Reco
 // catalog. Reject queued mutations but retain existing read leases. Close
 // performs the normal teardown when the last connection releases the owner.
 func (t *Table) RetireImageWriter() { t.closed = true }
+
+// TrackImageSplits enables bounded retention for the newest columnar image
+// cursor. Older cursors can still fall back to a fresh image at a gap.
+func (t *Table) TrackImageSplits() *storeio.ImageSplit {
+	s := new(storeio.ImageSplit)
+	t.imageSplit.Store(s)
+	return s
+}
+
+func (t *Table) StopImageSplits(s *storeio.ImageSplit) { t.imageSplit.CompareAndSwap(s, nil) }
+
+// AppendSplitImage requires WithJournalCut.
+func (t *Table) AppendSplitImage(d *storeio.ImageDelta, name string, p, replica storeio.RecoveryPosition, s *storeio.ImageSplit) (storeio.RecoveryPosition, error) {
+	if t.imageSplit.Load() != s {
+		return replica, storeio.ErrJournalGap
+	}
+	return s.Append(d, t.journal, name, p, replica)
+}

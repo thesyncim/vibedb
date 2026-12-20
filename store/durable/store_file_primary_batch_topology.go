@@ -383,6 +383,15 @@ func (c *Table) preparePrimaryBatchTopology(
 	c.absorbOverlayOnStructural = absorb
 	c.orderSplitHeader = absorb && c.canSplitIndexedOverlay() && c.journalPowerSafe
 	defer func() { c.orderSplitHeader = false }()
+	// This split redistributes existing rows without applying the pending
+	// batch. Only a successful content-preserving generation can bridge it.
+	var capture *storeio.ImageSplit
+	if c.isColumnar() && !absorb && !c.journalReplaying && !c.journalBypass {
+		capture = c.imageSplit.Load()
+		if capture != nil {
+			capture.Capture(c.journal, state.root.Generation)
+		}
+	}
 	err = c.commitPrimaryStructural(
 		state, &path, structuralSplit,
 		func(tx *storeio.WriteTransaction) (
@@ -534,6 +543,8 @@ func (c *Table) preparePrimaryBatchTopology(
 	)
 	if err != nil {
 		c.absorbOverlayOnStructural = false
+	} else if capture != nil {
+		capture.Confirm(c.journal, generation)
 	}
 	return err
 }

@@ -316,6 +316,12 @@ On Linux arm64 the first survivor check took 5.06 s, 5.01 s and 0.04 s
 in three runs. This test exercises candidate loss with an available ledger.
 It does not cover ledger quorum loss or measure end-to-end outage.
 
+The `split` case starts with two rows and adds 4,096 more in groups
+of 512 after readiness. The publisher must keep its original seed
+through the leaf split and 32 further updates. Both remote voters
+must read the first and last inserted keys before and after the
+candidate is killed. The survivors then commit and verify a new row.
+
 The `released` case stops the candidate after source release, checks that
 there is no recorded winner, and removes the candidate before its next
 poll. The two standby receivers must finish the claim, read the final

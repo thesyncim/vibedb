@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -77,5 +78,53 @@ func BenchmarkJournalChanges(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		read(i + 3)
+	}
+}
+
+func TestColumnarSplitResumeChanges(t *testing.T) {
+	for _, consumed := range []int{2048, 4096} {
+		t.Run(fmt.Sprint(consumed), func(t *testing.T) {
+			db := openSource(t, "local")
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+			p, m, src := streamPair(t, db)
+			execSQL(t, db, columnarValues(0, consumed))
+			from := step(t, p)
+			if step(t, m) != from {
+				t.Fatal("initial sync")
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			execSQL(t, db, columnarValues(consumed, 4097-consumed))
+			to := step(t, p)
+			if to.Base != from.Base || to.End <= from.End {
+				t.Fatal("split lost journal continuity")
+			}
+			resumed, err := src.OpenCursor(t.Context(), m.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resumed.Close()
+			if resumed.Position() != from || step(t, resumed) != to {
+				t.Fatal("failed to resume across split")
+			}
+			var changes JournalChanges
+			defer changes.Close()
+			count := 0
+			err = changes.Visit(m.root, from, to, func(_ string, rows []storeio.RecoveryBatchEntry) error {
+				for _, row := range rows {
+					if row.Kind != storeio.RecoveryRecordKindPut {
+						t.Fatal("unexpected operation")
+					}
+					count++
+				}
+				return nil
+			})
+			if err != nil || count != 4097-consumed {
+				t.Fatal(count, err)
+			}
+			checkRows(t, m.root, from.String(), consumed)
+			checkRows(t, m.root, to.String(), 4097)
+		})
 	}
 }

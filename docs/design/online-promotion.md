@@ -34,10 +34,19 @@ reconnect. By default all three voters run on the candidate host. You can
 - A direct multi-row `INSERT ... VALUES` can span journal batches.
   The source [stages the statement](../transactions.md#large-transactions)
   and sends the committed chunks together. Allow disk space for the
-  staging file. Leaf splits, journal recycling and writes that require
-  a physical rewrite can still force a new image and voter verification.
-  Schedule bulk imports separately if repeated reseeding would delay
-  cutover. Leave disk space for retained snapshot objects.
+  staging file. Ordinary columnar batches can cross a leaf split on
+  the same seed. Keep the publisher polling during bulk writes.
+- The newest local cursor per columnar table can bridge one verified
+  leaf split between observations. A caught-up cursor needs no saved
+  prefix. Otherwise the source retains up to 1 MiB of the retiring
+  journal per tracked table. The publisher verifies each sequence and
+  checksum. It renumbers the mirrored batches to omit the split itself,
+  which moved rows without changing them. Only the outgoing copy changes.
+- Allow disk space and time for a fresh image if two splits outrun
+  the cursor, a required journal window exceeds the retention budget,
+  the mirror journal reaches capacity, or another physical rewrite
+  interrupts replay. Conditional prepares bind their exact generation
+  and can also require a new seed after a split.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with

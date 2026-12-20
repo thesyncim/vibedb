@@ -277,3 +277,23 @@ fe77c949a on an Apple M4 Max with `-cpu=2 -benchtime=300ms -benchmem`.
 Each iteration checks every participant against one decision. Frames
 with interleaved decisions may need repeated decoding. The benchmark
 excludes row decoding, I/O and replication.
+
+### Crossing a columnar leaf split
+
+`BenchmarkColumnarSplitMirror` starts with 4,096 compact rows already
+mirrored. It times the next single-row insert, source publication and
+loopback TLS mirror sync. The insert forces a split. Setup and SQL string
+generation run outside the timer.
+
+| Per split | Before (3ab5c02bf) | With journal continuity |
+| --- | ---: | ---: |
+| New seeds | 1 | 0 |
+| Time | 135.30 ms | 36.23 ms |
+| Heap bytes | 6,438,762 | 3,763,701 |
+| Allocations | 2,028 | 353 |
+
+Medians of three paired runs on an Apple M4 Max using two Go processors
+and three independent fixtures per run. These figures include the
+physical split and exclude RF3 cutover. The [retention limits](online-promotion.md#before-you-start)
+still apply. Separate restore tests cover an 8,193-row stream and
+mirrors restarting with 2,048 or 4,096 rows already synced.

@@ -116,6 +116,26 @@ func TestPromotionRemoteVoters(t *testing.T) {
 			// Keep changing an already prepared columnar row across
 			// several readiness rounds. The three voters must follow the
 			// same seed and serve the final value after activation.
+			if updates == 0 && os.Getenv("VIBEDB_TEST_VOTER_FAULT") == "split" {
+				// Fill the original leaf and cross its row limit after all
+				// voters have acknowledged the seed.
+				for first := 0; first < 4096; first += 512 {
+					var q strings.Builder
+					q.WriteString("INSERT INTO dev_local (id,kind) VALUES ")
+					for i := first; i < first+512; i++ {
+						if i != first {
+							q.WriteByte(',')
+						}
+						fmt.Fprintf(&q, "('b%04d','split')", i)
+					}
+					if _, err := db.Exec(ctx, q.String()); err != nil {
+						return err
+					}
+					if changed, err := pub.Next(ctx); err != nil || !changed || pub.Position().Base != initial.Base {
+						return fmt.Errorf("split at %d: changed=%v pos=%v err=%v", first, changed, pub.Position(), err)
+					}
+				}
+			}
 			if updates < 32 {
 				for range 8 {
 					updates++
@@ -225,7 +245,10 @@ func connectVoter(t *testing.T, number string) *devPGConn {
 
 func checkVoterRows(t *testing.T, c *devPGConn) {
 	t.Helper()
-	for _, q := range []struct{ id, kind string }{{"a", "v32"}, {"x", "y"}, {"new", "replicated"}} {
+	for _, q := range []struct{ id, kind string }{{"a", "v32"}, {"x", "y"}, {"new", "replicated"}, {"b0000", "split"}, {"b4095", "split"}} {
+		if q.kind == "split" && os.Getenv("VIBEDB_TEST_VOTER_FAULT") != "split" {
+			continue
+		}
 		if q.id == "new" && os.Getenv("VIBEDB_LOST_ACK") == "1" {
 			continue
 		}

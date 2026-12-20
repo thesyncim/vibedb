@@ -15,8 +15,17 @@ const MaxImageDelta = int(RecoveryJournalMaxCapacityBytes)
 // Entries carry a name, physical append offset, final file length and data.
 // Only marker creation and adaptive journal growth specify a file length.
 func (d *ImageDelta) add(f *os.File, name string, off, size, n uint64) error {
+	b, err := d.reserve(name, off, size, n)
+	if err != nil {
+		return err
+	}
+	_, err = f.ReadAt(b, int64(off))
+	return err
+}
+
+func (d *ImageDelta) reserve(name string, off, size, n uint64) ([]byte, error) {
 	if len(name) > 255 || n == 0 || n > uint64(MaxImageDelta) || len(*d)+21+len(name)+int(n) > MaxImageDelta {
-		return ErrJournalGap
+		return nil, ErrJournalGap
 	}
 	start := len(*d)
 	k := 21 + len(name) + int(n)
@@ -27,8 +36,7 @@ func (d *ImageDelta) add(f *os.File, name string, off, size, n uint64) error {
 	binary.LittleEndian.PutUint64(b[9:], size)
 	binary.LittleEndian.PutUint32(b[17:], uint32(n))
 	copy(b[21:], name)
-	_, err := f.ReadAt(b[21+len(name):], int64(off))
-	return err
+	return b[21+len(name):], nil
 }
 
 func (d *ImageDelta) Take() (name []byte, off, size uint64, data []byte, err error) {

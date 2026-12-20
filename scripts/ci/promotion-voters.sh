@@ -54,7 +54,7 @@ read -r status <status
 exit "$status"
 LAUNCH
 chmod 755 "$tmp/launch"
-common=(-e VIBEDB_STALLED="$stalled" --network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
+common=(-e VIBEDB_TEST_VOTER_FAULT="$fault" -e VIBEDB_STALLED="$stalled" --network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
 if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
   if [[ $fault == checkpoint ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1 -e VIBEDB_TEST_CHECKPOINT=1); fi
   if [[ $fault == released ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1); fi

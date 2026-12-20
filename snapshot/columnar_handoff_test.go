@@ -239,8 +239,8 @@ func TestColumnarMirrorAcrossFullLeaf(t *testing.T) {
 	base := p.Position()
 	execSQL(t, db, columnarValues(0, 4097))
 	pos := step(t, p)
-	if step(t, m) != pos {
-		t.Fatal("mirror behind after split")
+	if step(t, m) != pos || pos.Base != base.Base {
+		t.Fatal("mirror behind or reseeded after split")
 	}
 	checkRows(t, m.root, base.String(), 0)
 	checkRows(t, m.root, pos.String(), 4097)
@@ -334,4 +334,53 @@ func TestColumnarPreparedStreamPreimage(t *testing.T) {
 		t.Fatal("mirror behind")
 	}
 	checkRows(t, m.root, pos.String(), 2)
+}
+
+func BenchmarkColumnarSplitMirror(b *testing.B) {
+	b.StopTimer()
+	first := columnarValues(0, 4096)
+	last := columnarValues(4096, 1)
+	reseeds := 0
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		db := openSource(b, "local")
+		execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+		p, m, _ := streamPair(b, db)
+		execSQL(b, db, first)
+		prev := step(b, p)
+		if step(b, m) != prev {
+			b.Fatal("mirror behind before split")
+		}
+		b.StartTimer()
+		execSQL(b, db, last)
+		pos := step(b, p)
+		if step(b, m) != pos {
+			b.Fatal("mirror behind after split")
+		}
+		if pos.Base != prev.Base {
+			reseeds++
+		}
+		b.StopTimer()
+		m.Close()
+		p.Close()
+		db.Close()
+	}
+	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
+}
+
+func TestColumnarSustainedSplitMirror(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	const total = 8193
+	for i := 0; i < total; i += 512 {
+		execSQL(t, db, columnarValues(i, min(512, total-i)))
+		pos := step(t, p)
+		if pos.Base != base.Base || step(t, m) != pos {
+			t.Fatalf("lost continuous cut at row %d", i)
+		}
+	}
+	checkRows(t, m.root, m.Position().String(), total)
 }

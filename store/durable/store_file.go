@@ -339,6 +339,7 @@ type Table struct {
 	// journalPowerSafe selects the barrier strength from CheckpointStrength.
 	// syncDeferral is shared by the Device and the journal; DeferSyncs and
 	// ResumeSyncs switch it for an explicitly crash-unsafe bulk load.
+	imageSplit       atomic.Pointer[storeio.ImageSplit]
 	journal          *storeio.RecoveryJournal
 	syncCounters     *storeio.SyncCounters
 	syncDeferral     *storeio.SyncDeferral

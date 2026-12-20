@@ -33,10 +33,16 @@ type JournalCursor struct {
 	delta              storeio.ImageDelta
 }
 
+type columnarImage struct {
+	split                *storeio.ImageSplit
+	replica, nextReplica storeio.RecoveryPosition
+}
+
 type journalMember struct {
 	tracked              *table
 	table                *durable.Table
 	file                 string
+	columnar             *columnarImage
 	pos                  storeio.RecoveryPosition
 	after                storeio.RecoveryPosition
 	generation           uint64
@@ -47,6 +53,7 @@ type journalMember struct {
 func (c *JournalCursor) Close() {
 	for i := range c.members {
 		if t := c.members[i].tracked; t != nil {
+			c.members[i].table.StopImageSplits(c.members[i].columnar.split)
 			t.columnarCursors.Add(-1)
 		}
 	}
@@ -76,13 +83,17 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 			continue
 		}
 		var tracked *table
+		pos := t.collection.ImagePosition()
+		var columnar *columnarImage
 		if t.isColumnar() {
 			tracked = t
+			columnar = &columnarImage{split: t.collection.TrackImageSplits(), replica: pos}
+			columnar.split.Acknowledge(pos.Sequence)
 			t.columnarCursors.Add(1)
 		}
 		c.order = append(c.order, t.collection)
 		file := filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))
-		c.members = append(c.members, journalMember{tracked: tracked, table: t.collection, file: file, pos: t.collection.ImagePosition(), generation: t.collection.Generation()})
+		c.members = append(c.members, journalMember{tracked: tracked, columnar: columnar, table: t.collection, file: file, pos: pos, generation: t.collection.Generation()})
 	}
 	return nil
 }
@@ -184,6 +195,10 @@ func (c *JournalCursor) Advance() {
 		for i := range c.members {
 			m := &c.members[i]
 			m.pos = m.after
+			if col := m.columnar; col != nil {
+				col.replica = col.nextReplica
+				col.split.Acknowledge(m.pos.Sequence)
+			}
 			m.generation = m.tableGenerationAtCut
 		}
 		c.marker = c.nextMarker
@@ -314,6 +329,10 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 	for i := range c.members {
 		m := &c.members[i]
 		m.after = m.table.ImagePosition()
+		col := m.columnar
+		if col != nil {
+			col.nextReplica = col.replica
+		}
 		m.tableGenerationAtCut = m.table.Generation()
 		if m.after == m.pos && m.tableGenerationAtCut == m.generation {
 			continue
@@ -323,6 +342,20 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 				return ErrColumnarImageChanged
 			}
 			return storeio.ErrJournalGap
+		}
+		if col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != m.after.Header.BaseGeneration) {
+			var err error
+			col.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split)
+			if err != nil {
+				if errors.Is(err, storeio.ErrJournalGap) {
+					return ErrColumnarImageChanged
+				}
+				return err
+			}
+			continue
+		}
+		if col != nil {
+			col.nextReplica = m.after
 		}
 		if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
 			if m.table.IsColumnar() && e == storeio.ErrJournalGap {
