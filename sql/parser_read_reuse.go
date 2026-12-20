@@ -69,7 +69,6 @@ func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 	if buf := p.start; buf != nil {
 		addSlice(detachedSliceBytes(p.columns, buf.columns[:]))
 		addSlice(detachedSliceBytes(p.from, buf.from[:]))
-		addSlice(detachedSliceBytes(p.segScratch, buf.segScratch[:]))
 		addSlice(detachedSliceBytes(p.pending, buf.pending[:]))
 		addSlice(detachedSliceBytes(p.kidStack, buf.kidStack[:]))
 	}
@@ -93,7 +92,6 @@ func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 	addSlice(readReuseSliceBytes(p.filterGroupBy))
 	addSlice(readReuseSliceBytes(p.filterOrderBy))
 	addSlice(readReuseSliceBytes(p.mutationOrderBy))
-	addSlice(readReuseSliceBytes(p.segScratch))
 	addSlice(readReuseSliceBytes(p.kidStack))
 	addSlice(readReuseSliceBytes(p.opScratch))
 	addSlice(readReuseSliceBytes(p.pending))

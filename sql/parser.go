@@ -155,19 +155,14 @@ type Parser struct {
 
 	// Parse-time scratch that no parsed statement retains.
 	//
-	// segScratch collects a path's segments before their count is known, so
-	// the arena run can be reserved exactly once. It needs no stack discipline
-	// because paths do not nest.
-	//
-	// kidStack does need it: parseOr and parseAnd recurse through each other,
+	// parseOr and parseAnd recurse through each other,
 	// so an inner conjunction would overwrite the outer disjunction's operands
 	// if they shared one flat buffer. Operands are pushed above a base marker
 	// and cut back to it once the node is built.
-	segScratch []Segment
-	kidStack   []*Expr
-	opScratch  []Operand
-	pending    []pendingPath
-	tmp        []byte
+	kidStack  []*Expr
+	opScratch []Operand
+	pending   []pendingPath
+	tmp       []byte
 	// funcArgScopes marks the pending paths read inside a FROM table
 	// function's arguments; they may see only the FROM items before it.
 	funcArgScopes []funcArgScope
@@ -225,14 +220,13 @@ type Parser struct {
 // one typed allocation. Arena heads never move. Whole-clause slices can
 // grow independently without moving any pointers into these runs.
 type parseStorage struct {
-	paths      [8]PathExpr
-	segs       [16]Segment
-	columns    [2]ResultColumn
-	from       [1]TableRef
-	segScratch [2]Segment
-	pending    [6]pendingPath
-	kidStack   [4]*Expr
-	text       [96]byte
+	paths    [8]PathExpr
+	segs     [16]Segment
+	columns  [2]ResultColumn
+	from     [1]TableRef
+	pending  [6]pendingPath
+	kidStack [4]*Expr
+	text     [96]byte
 }
 
 // commandParserState holds bodies used only by schema, session and
@@ -687,7 +681,6 @@ func (p *Parser) reset(src string) {
 		p.segs.head = buf.segs[:]
 		p.columns = buf.columns[:0]
 		p.from = buf.from[:0]
-		p.segScratch = buf.segScratch[:0]
 		p.pending = buf.pending[:0]
 		p.kidStack = buf.kidStack[:0]
 		p.exprs.first = 4
@@ -721,7 +714,6 @@ func (p *Parser) reset(src string) {
 	p.cteAliasPosScratch = p.cteAliasPosScratch[:0]
 	p.joinKeyScratch = p.joinKeyScratch[:0]
 	p.joinNameScratch = p.joinNameScratch[:0]
-	p.segScratch = p.segScratch[:0]
 	p.kidStack = p.kidStack[:0]
 	p.opScratch = p.opScratch[:0]
 	p.pending = p.pending[:0]
@@ -4647,7 +4639,10 @@ func (p *Parser) parsePath(allowStar bool) (*PathExpr, error) {
 // continuePath parses the '.'-segment and '[...]'-subscript tail of a path
 // whose head identifier is already consumed.
 func (p *Parser) continuePath(head token, allowStar bool) (*PathExpr, error) {
-	segs := append(p.segScratch[:0], Segment{Key: p.internToken(head)})
+	// Paths never nest. Build directly in the unused tail of the segment
+	// arena, then publish only the exact length once parsing succeeds.
+	segs := p.segs.tail()
+	segs = p.segs.extendRun(segs, Segment{Key: p.internToken(head)})
 	// A head is a candidate range variable only when a '.' follows it
 	// immediately. The rule is purely syntactic on purpose; see the package
 	// documentation for why, and for how a field that shares a range
@@ -4703,7 +4698,7 @@ loop:
 			if qualifiedFieldPos < 0 && len(segs) == 1 && eligible {
 				qualifiedFieldPos = p.tok.pos
 			}
-			segs = append(segs, Segment{Key: p.internToken(p.tok)})
+			segs = p.segs.extendRun(segs, Segment{Key: p.internToken(p.tok)})
 			p.advance()
 		case tokJSONArrow:
 			if nestedPos < 0 && len(segs) >= 2 {
@@ -4714,7 +4709,7 @@ loop:
 			if err != nil {
 				return nil, err
 			}
-			segs = append(segs, seg)
+			segs = p.segs.extendRun(segs, seg)
 		case tokLBracket:
 			if nestedPos < 0 && len(segs) >= 2 {
 				nestedPos = p.tok.pos
@@ -4724,7 +4719,7 @@ loop:
 			if err != nil {
 				return nil, err
 			}
-			segs = append(segs, seg)
+			segs = p.segs.extendRun(segs, seg)
 			if err := p.expect(tokRBracket, "']'"); err != nil {
 				return nil, err
 			}
@@ -4741,7 +4736,6 @@ loop:
 			"%q is not a supported function: the engine computes COUNT, SUM, AVG, MIN, and MAX, and SCORE() over a ==> full-text query",
 			head.text)
 	}
-	p.segScratch = segs
 	path := p.newPath(head.pos, segs, eligible, star)
 	p.pending[len(p.pending)-1].document = document && ((!eligible && len(segs) == 0) || (eligible && len(segs) == 1))
 	p.pending[len(p.pending)-1].documentRoot = document
@@ -4823,8 +4817,11 @@ func (p *Parser) checkNameable(want string) error {
 // newPath records a path for resolution and returns it.
 func (p *Parser) newPath(pos int, segs []Segment, eligible, star bool) *PathExpr {
 	path := &p.paths.allocDirty(1)[0]
-	stored := p.segs.allocDirty(len(segs))
-	copy(stored, segs)
+	p.segs.used += len(segs)
+	stored := segs[:len(segs):len(segs)]
+	if len(stored) == 0 {
+		stored = nil
+	}
 	*path = PathExpr{Source: -1, Segments: stored, Pos: pos}
 	p.pending = append(p.pending, pendingPath{path: path, eligible: eligible, star: star})
 	return path

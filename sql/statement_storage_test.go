@@ -23,9 +23,8 @@ func TestParserStorageBudget(t *testing.T) {
 	p.columns = make([]ResultColumn, 0, 9)
 	p.from = make([]TableRef, 0, 3)
 	p.pending = make([]pendingPath, 0, 22)
-	p.segScratch = make([]Segment, 0, 5)
 	p.kidStack = make([]*Expr, 0, 13)
-	for _, v := range []any{p.columns, p.from, p.pending, p.segScratch, p.kidStack} {
+	for _, v := range []any{p.columns, p.from, p.pending, p.kidStack} {
 		want += int64(reflect.ValueOf(v).Cap()) * int64(reflect.TypeOf(v).Elem().Size())
 	}
 	if got, ok := p.SessionReadRetainedBytes(); !ok || got != want {
@@ -121,5 +120,25 @@ func TestParserRegisteredFunctionReuse(t *testing.T) {
 	run()
 	if got := testing.AllocsPerRun(100, run); got != 0 {
 		t.Fatalf("warmed function parse allocated %v times", got)
+	}
+}
+
+func TestParserPathRunGrowth(t *testing.T) {
+	var p Parser
+	var stmt SelectStmt
+	for _, depth := range []int{15, 16, 63, 4, 63} {
+		src := "SELECT first_key, payload" + strings.Repeat(".child", depth) + ", last_key FROM docs"
+		if err := p.Parse(&stmt, src); err != nil {
+			t.Fatal(err)
+		}
+		middle := stmt.Columns[1].Path.Segments
+		if len(middle) != depth+1 || cap(middle) != len(middle) || middle[0].Key != "payload" || stmt.Columns[0].Path.Segments[0].Key != "first_key" || stmt.Columns[2].Path.Segments[0].Key != "last_key" {
+			t.Fatal(stmt.Columns)
+		}
+		for _, seg := range middle[1:] {
+			if seg.Key != "child" {
+				t.Fatal(seg)
+			}
+		}
 	}
 }

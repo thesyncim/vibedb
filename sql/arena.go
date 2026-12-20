@@ -110,3 +110,26 @@ func (a *chunkArena[T]) rewind() {
 	a.at = 0
 	a.used = 0
 }
+
+// tail lends unused space for one run of unknown length. The caller must
+// finish the run before allocating anything else in this arena.
+func (a *chunkArena[T]) tail() []T {
+	chunk := a.head
+	if a.at != 0 {
+		chunk = a.chunks[a.at-1]
+	}
+	return chunk[a.used:a.used:len(chunk)]
+}
+
+// extendRun moves only the unpublished run when it outgrows its chunk.
+func (a *chunkArena[T]) extendRun(run []T, v T) []T {
+	if len(run) == cap(run) {
+		a.reserve(len(run) + 1)
+		a.used = 0
+		next := a.tail()[:len(run)]
+		copy(next, run)
+		clear(run)
+		run = next
+	}
+	return append(run, v)
+}
