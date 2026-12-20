@@ -33,12 +33,43 @@ func NewFileTraversalShard(ctx context.Context, dir string, src TraversalSource,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if src == nil || start >= end || uint32(end) > src.NodeCount() {
+	if src == nil {
 		return nil, ErrTraversalRange
 	}
-	owned := TraversalRange{src.Generation(), start, end}
-	nodes := src.NodeCount()
-	closed, _ := src.(interface{ Closed() bool })
+	return buildFileShard(ctx, dir, src, nil, TraversalRange{src.Generation(), start, end})
+}
+
+// NeighborSource streams directed, unweighted adjacency for a pinned
+// generation. VisitNeighborBatches must not retain the buffer or visitor.
+// Invoke the visitor synchronously in row order, including repeated edges.
+type NeighborSource interface {
+	NodeCount() uint32
+	VisitNeighborBatches(id uint32, incoming bool, buf []uint32, visit func([]uint32) error) error
+}
+
+// NewFileShardFromNeighbors writes unweighted adjacency with fixed output
+// buffers even when a single vertex has more edges than fit in memory.
+func NewFileShardFromNeighbors(ctx context.Context, dir string, src NeighborSource, owned TraversalRange) (*FileTraversalShard, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if src == nil {
+		return nil, ErrTraversalRange
+	}
+	return buildFileShard(ctx, dir, nil, src, owned)
+}
+
+func buildFileShard(ctx context.Context, dir string, src TraversalSource, ids NeighborSource, owned TraversalRange) (*FileTraversalShard, error) {
+	start, end := owned.Start, owned.End
+	var source interface{ NodeCount() uint32 } = src
+	if ids != nil {
+		source = ids
+	}
+	nodes := source.NodeCount()
+	if start >= end || uint32(end) > nodes {
+		return nil, ErrTraversalRange
+	}
+	closed, _ := source.(interface{ Closed() bool })
 	if closed != nil && closed.Closed() {
 		return nil, ErrTraversalRange
 	}
@@ -52,11 +83,11 @@ func NewFileTraversalShard(ctx context.Context, dir string, src TraversalSource,
 		return nil, err
 	}
 	defer f.Close()
-	total, err := writeShardRows(ctx, f, src, owned, nodes, indexBytes)
+	total, err := writeShardRows(ctx, f, src, ids, owned, nodes, indexBytes)
 	if err != nil {
 		return nil, err
 	}
-	if closed != nil && closed.Closed() || src.Generation() != owned.Generation || src.NodeCount() != nodes {
+	if closed != nil && closed.Closed() || src != nil && src.Generation() != owned.Generation || source.NodeCount() != nodes {
 		return nil, ErrTraversalRange
 	}
 	if err := f.Sync(); err != nil {
@@ -78,7 +109,7 @@ func NewFileTraversalShard(ctx context.Context, dir string, src TraversalSource,
 	return &FileTraversalShard{&fileShardState{shard: s, release: release}}, nil
 }
 
-func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, owned TraversalRange, nodes uint32, indexBytes uint64) (uint64, error) {
+func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids NeighborSource, owned TraversalRange, nodes uint32, indexBytes uint64) (uint64, error) {
 	index := bufio.NewWriterSize(io.NewOffsetWriter(f, 0), 64<<10)
 	data := bufio.NewWriterSize(io.NewOffsetWriter(f, int64(indexBytes)), 512<<10)
 	var word [8]byte
@@ -93,38 +124,66 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, owned 
 	fallible, _ := src.(interface{ Err() error })
 	var row []Edge
 	var block [4096]vgraph.CSREdge
+	var buf []uint32
+	var emit func([]uint32) error
+	if ids != nil {
+		buf = make([]uint32, len(block))
+		emit = func(batch []uint32) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(batch) > len(block) || uint64(len(batch)) > maxEdges-count {
+				return ErrAnalysisCapacity
+			}
+			for i, v := range batch {
+				if v >= nodes {
+					return ErrInvalidNodeID
+				}
+				block[i] = vgraph.CSREdge{Target: v, Span: uint32(InvalidSpanID)}
+			}
+			count += uint64(len(batch))
+			_, err := data.Write(unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), len(batch)*int(stride)))
+			return err
+		}
+	}
 	for u := owned.Start; u < owned.End; u++ {
 		for side := range 2 {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			if side == 0 {
-				row = src.OutEdgesInto(u, EdgeFilter{}, row[:0])
+			if ids != nil {
+				if err := ids.VisitNeighborBatches(uint32(u), side != 0, buf, emit); err != nil {
+					return 0, err
+				}
 			} else {
-				row = src.InEdgesInto(u, EdgeFilter{}, row[:0])
-			}
-			if fallible != nil {
-				if err := fallible.Err(); err != nil {
-					return 0, err
+				if side == 0 {
+					row = src.OutEdgesInto(u, EdgeFilter{}, row[:0])
+				} else {
+					row = src.InEdgesInto(u, EdgeFilter{}, row[:0])
 				}
-			}
-			if uint64(len(row)) > maxEdges-count {
-				return 0, ErrAnalysisCapacity
-			}
-			count += uint64(len(row))
-			for pos := 0; pos < len(row); pos += len(block) {
-				if err := ctx.Err(); err != nil {
-					return 0, err
-				}
-				chunk := row[pos:][:min(len(block), len(row)-pos)]
-				for i, e := range chunk {
-					if uint32(e.Target) >= nodes {
-						return 0, ErrInvalidNodeID
+				if fallible != nil {
+					if err := fallible.Err(); err != nil {
+						return 0, err
 					}
-					block[i] = toVGraphEdge(e)
 				}
-				if _, err := data.Write(unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), len(chunk)*int(stride))); err != nil {
-					return 0, err
+				if uint64(len(row)) > maxEdges-count {
+					return 0, ErrAnalysisCapacity
+				}
+				count += uint64(len(row))
+				for pos := 0; pos < len(row); pos += len(block) {
+					if err := ctx.Err(); err != nil {
+						return 0, err
+					}
+					chunk := row[pos:][:min(len(block), len(row)-pos)]
+					for i, e := range chunk {
+						if uint32(e.Target) >= nodes {
+							return 0, ErrInvalidNodeID
+						}
+						block[i] = toVGraphEdge(e)
+					}
+					if _, err := data.Write(unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), len(chunk)*int(stride))); err != nil {
+						return 0, err
+					}
 				}
 			}
 			binary.NativeEndian.PutUint64(word[:], count)

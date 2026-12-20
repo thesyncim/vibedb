@@ -29,6 +29,7 @@ type graphWalk struct {
 	incoming        bool
 	export          []uint32
 	exporting       bool
+	exportBatch     func([]uint32) error
 	exportStart     int
 	budget          int64
 
@@ -136,6 +137,11 @@ func (w *graphWalk) accept(doc []byte) error {
 			return ErrGraphLimit
 		}
 		w.export = append(w.export, id)
+		if w.exportBatch != nil && len(w.export) == cap(w.export) {
+			err := w.exportBatch(w.export)
+			w.export = w.export[:0]
+			return err
+		}
 		return nil
 	}
 	if id == w.target {

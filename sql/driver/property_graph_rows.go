@@ -65,6 +65,21 @@ func (r *GraphRows) NodeCount() uint32 { return r.walk.count }
 // their target. A missing vertex returns ErrGraphVertex so a dense export
 // cannot silently turn a gap in the ID space into an isolated vertex.
 func (r *GraphRows) AppendNeighbors(dst []uint32, id uint32, incoming bool) ([]uint32, error) {
+	return r.neighbors(dst, id, incoming, nil)
+}
+
+// VisitNeighborBatches streams one adjacency row through caller storage.
+// Each batch is valid only during visit. An error can follow earlier batches.
+// The visitor must not reenter the session or retain the slice.
+func (r *GraphRows) VisitNeighborBatches(id uint32, incoming bool, buf []uint32, visit func([]uint32) error) error {
+	if len(buf) == 0 || visit == nil {
+		return errors.New("vibedb: missing adjacency buffer or visitor")
+	}
+	_, err := r.neighbors(buf[:0:len(buf)], id, incoming, visit)
+	return err
+}
+
+func (r *GraphRows) neighbors(dst []uint32, id uint32, incoming bool, visit func([]uint32) error) ([]uint32, error) {
 	w := r.walk
 	if w == nil {
 		return dst, ErrSessionClosed
@@ -81,10 +96,16 @@ func (r *GraphRows) AppendNeighbors(dst []uint32, id uint32, incoming bool) ([]u
 		return dst, ErrGraphVertex
 	}
 	w.incoming, w.probes = incoming, 0
-	w.export, w.exporting, w.exportStart = dst, true, len(dst)
+	if visit != nil && w.Limit >= 0 && int64(cap(dst)) > w.Limit/4 {
+		dst = dst[: 0 : w.Limit/4]
+	}
+	w.export, w.exporting, w.exportStart, w.exportBatch = dst, true, len(dst), visit
+	defer func() { w.export, w.exporting, w.exportBatch = nil, false, nil }()
 	err := w.expand(id)
 	dst = w.export
-	w.export, w.exporting = nil, false
+	if err == nil && visit != nil && len(dst) > 0 {
+		err = visit(dst)
+	}
 	return dst, err
 }
 

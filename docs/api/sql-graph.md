@@ -258,7 +258,8 @@ return shard.ServeTraversal(stream)
 
 Import `github.com/thesyncim/vibedb/graph/sqlgraph`. Choose a disk-backed
 directory and an authenticated stream. The export writes a temporary mapping
-with both directions, one adjacency row at a time. It preserves parallel
+with both directions, passing at most 4,096 neighbor IDs at a time to the
+writer. Index masks still use traversal workspace. It preserves parallel
 edges and supplies unweighted topology. The files live until the shard closes.
 A range with a missing vertex fails. Each row uses the local traversal
 workspace budget. Publish a complete set of routes for the new generation

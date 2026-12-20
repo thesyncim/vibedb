@@ -134,3 +134,66 @@ func BenchmarkExportRange(b *testing.B) {
 	}
 	b.ReportMetric(16+float64(32*(n-1)+8)/n, "file-B/vertex")
 }
+
+func TestHighDegreeExport(t *testing.T) {
+	ctx := t.Context()
+	db := chain(t, ":memory:", 2)
+	e, err := db.PrepareInsert(ctx, "e", "id", "a", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	const degree = 4096 + 17
+	for i := 2; i <= degree; i++ {
+		if _, err := e.Exec(ctx, []any{i, 0, 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = db.WithGraphRows(ctx, "roads", func(rows *driver.GraphRows) error {
+		var buf [17]uint32
+		stop := errors.New("visitor stopped")
+		if err := rows.VisitNeighborBatches(0, false, buf[:], func([]uint32) error { return stop }); !errors.Is(err, stop) {
+			t.Fatal(err)
+		}
+		for _, incoming := range []bool{false, true} {
+			var id uint32
+			if incoming {
+				id = 1
+			}
+			seen := 0
+			err := rows.VisitNeighborBatches(id, incoming, buf[:], func(ids []uint32) error {
+				if len(ids) > len(buf) || len(ids) == 0 || &ids[0] != &buf[0] {
+					t.Fatal("buffer ownership", len(ids))
+				}
+				for _, v := range ids {
+					if v != 1-id {
+						t.Fatal(v)
+					}
+				}
+				seen += len(ids)
+				return nil
+			})
+			if err != nil || seen != degree {
+				t.Fatal(err, seen)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := graph.TraversalRange{Generation: 1, End: 2}
+	shard, err := sqlgraph.NewFileShard(ctx, t.TempDir(), db, "roads", owned)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shard.Close()
+	page := graph.ExpansionPage{IDs: make([]graph.NodeID, 0, degree+1)}
+	q := graph.Expansion{Range: owned, Sources: []graph.NodeID{0}, Direction: graph.DirOut, Operation: graph.ReadBulkEdges}
+	if err = shard.Expand(&q, &page); err != nil || len(page.IDs) != degree+1 || page.IDs[degree] != graph.InvalidNodeID {
+		t.Fatal(err, len(page.IDs), page.Next)
+	}
+}
