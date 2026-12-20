@@ -516,6 +516,12 @@ identify a surviving split archive. The gateway checks the split lineage,
 schema and security fences before it reads that archive. The receipt must
 match the transaction, execution pin and mutation digest.
 
+A remote receipt probe gets at most one second and half the remaining
+request time. This leaves time to try another voter if the first one
+stops responding. A timeout never counts as proof. For the same abort
+challenge the gateway remembers up to twelve locations per lookup,
+including local storage, so sibling ranges can share probes.
+
 - A participant receipt also binds the coordinator group, incarnation and
   allocation. A cancellation fence must match the target ordinal. Recovery
   uses this evidence only after a durable coordinator abort.
@@ -556,7 +562,7 @@ A committed decision cannot be converted to an abort. A new request ID cannot re
 | Claim | Test |
 | --- | --- |
 | A split exports a released abort and rejects a prepared or unretired record. | [TestSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
-| A paged release produces evidence only after cleanup. A local coordinator must also retire its abort. | [TestPagedSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
+| After a checkpoint and reopen at each page, a paged release produces evidence only after cleanup. A local coordinator must also retire its abort. | [TestPagedSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
 | The original group has left the catalog and a child voter holds the receipt. | [TestArchivedAbortAfterParentRemoval](../../gateway/replicated_split_abort_test.go) |
 | A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](../../gateway/replicated_request_service_test.go) |
 | The ledger admits exactly the number of requests its byte arithmetic predicts (11,317 bytes each, 5,188 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |

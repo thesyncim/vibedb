@@ -22,6 +22,10 @@ import (
 )
 
 func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, bool) {
+	return receiptLookupFixtureWithProbe(t, allowed, reuse, nil)
+}
+
+func receiptLookupFixtureWithProbe(t testing.TB, allowed, reuse bool, probeDeadline func(context.Context, *rafttransport.PeerTLS, gateway.ReplicatedEndpoint, raftmember.GroupKey, replicatedstate.SplitReceiptChallenge)) func(bool) (int64, bool) {
 	t.Helper()
 	domain := rafttransport.TrustDomain{ClusterID: [16]byte{5}, ClusterIncarnation: [16]byte{6}}
 	clientNode := rafttransport.NodeID{1}
@@ -102,6 +106,9 @@ func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, 
 		open = func(context.Context, gateway.ReplicatedEndpoint, time.Time) (rafttransport.PeerConnection, error) {
 			return stream, nil
 		}
+	}
+	if probeDeadline != nil {
+		probeDeadline(ctx, clientProfile, peer, g, q)
 	}
 	return func(tamper bool) (int64, bool) {
 		test := q
@@ -342,4 +349,31 @@ func TestRF3ReceiptSearchInvalidatedByRename(t *testing.T) {
 			t.Fatal("unpublished proof accepted")
 		}
 	}
+}
+
+func TestRF3RemoteSplitReceiptPartition(t *testing.T) {
+	receiptLookupFixtureWithProbe(t, true, false, func(parent context.Context, tls *rafttransport.PeerTLS, peer gateway.ReplicatedEndpoint, group raftmember.GroupKey, q replicatedstate.SplitReceiptChallenge) {
+		ctx, cancel := context.WithTimeout(parent, time.Second)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
+		called := false
+		stalled := func(ctx context.Context, _ gateway.ReplicatedEndpoint, until time.Time) (rafttransport.PeerConnection, error) {
+			called = true
+			if !until.Before(deadline) {
+				t.Fatal("first peer monopolized deadline")
+			}
+			select {
+			case <-time.After(time.Until(until)):
+			case <-ctx.Done():
+				t.Fatal("no time for next voter")
+			}
+			return nil, context.DeadlineExceeded
+		}
+		if _, ok := remoteReceiptQuery(ctx, tls, stalled, peer, group, q); ok || !called {
+			t.Fatal("missing proof accepted or stalled peer skipped")
+		}
+		if rows, ok := remoteReceiptQuery(ctx, tls, nil, peer, group, q); !ok || rows != 17 {
+			t.Fatal("healthy voter failed", rows, ok)
+		}
+	})
 }

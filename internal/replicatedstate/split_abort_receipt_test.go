@@ -157,6 +157,9 @@ func TestPagedSplitAbortReceipt(t *testing.T) {
 			for i := range c.PagesStaged {
 				result := p.mustApply(p.releaseCommand(mode == "commit", i, c.PagesStaged, rev))
 				rev = result.Revision
+				// Export from a checkpoint reopened after each page. The old
+				// process and any in-memory evidence are unavailable.
+				p.machine = reopenRelationBundleFixture(t, f)
 				verify(mode != "commit" && mode != "coordinator" && i+1 == c.PagesStaged)
 			}
 			if mode == "coordinator" {
@@ -164,6 +167,7 @@ func TestPagedSplitAbortReceipt(t *testing.T) {
 					Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator, ID: p.id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
 					Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{}),
 				}, nil))
+				p.machine = reopenRelationBundleFixture(t, f)
 				verify(true)
 			}
 			requireNoTransactionResidue(t, p.machine)

@@ -40,6 +40,8 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 			return false
 		}
 	}
+	var seen receiptPeers
+	var previous replicatedstate.SplitReceiptChallenge
 	for i := range s.replicatedShards {
 		leaf := &s.replicatedShards[i]
 		o := leaf.splitOrigin
@@ -55,7 +57,12 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 			ShardIncarnation: t.Group.ShardIncarnation, GroupID: t.Group.GroupID, Distribution: string(t.Distribution), Shard: string(t.Shard), SchemaGeneration: t.SchemaGeneration,
 			ProtectionEpoch: leaf.command.ProtectionEpoch, ActivePolicyGeneration: leaf.command.ActivePolicyGeneration}
 		q := e.Challenge(b, t.RelationManifestDigest, recipe.Identity.ID)
-		var seen receiptPeers
+		// Sibling ranges often share all their voters. A lookup is keyed
+		// by parent and challenge, not by the child that led us there.
+		if q != previous {
+			seen.count = 0
+			previous = q
+		}
 		var verified bool
 		visit := func(peer ReplicatedEndpoint) bool {
 			if ctx.Err() != nil || r.catalog.Current() != s {

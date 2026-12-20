@@ -117,3 +117,18 @@ func TestArchivedAbortAfterShardNameReuse(t *testing.T) {
 		t.Fatal("unrelated group")
 	}
 }
+
+func TestArchivedAbortSharedReceiptHolders(t *testing.T) {
+	r, target, recipe := archivedAbortFixture(t)
+	s := r.catalog.Current()
+	leaf := s.replicatedShards[0]
+	s.replicatedShards = append(s.replicatedShards, leaf)
+	calls := 0
+	r.archive = func(context.Context, ReplicatedEndpoint, raftmember.GroupKey, replicatedstate.SplitReceiptChallenge) (int64, bool) {
+		calls++
+		return 0, false
+	}
+	if archivedAbort(t.Context(), r, target, recipe, ReplicatedRoute{}, 0) || calls != 1+int(leaf.replicaCount) {
+		t.Fatalf("shared receipt probes = %d, want local plus each voter once", calls)
+	}
+}

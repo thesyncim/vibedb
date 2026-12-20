@@ -114,13 +114,24 @@ func remoteReceiptQuery(ctx context.Context, tls *rafttransport.PeerTLS, open ga
 	if tls == nil || peer.ControlAddress == "" || peer.Node == (rafttransport.NodeID{}) || tls.LocalIdentity().TrustDomain != (rafttransport.TrustDomain{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation}) {
 		return 0, false
 	}
-	until := time.Now().Add(time.Second)
+	now := time.Now()
+	until := now.Add(time.Second)
 	if ctx.Err() != nil {
 		return 0, false
 	}
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(until) {
-		until = deadline
-	} else if open == nil {
+	// A blackholed first voter must not exhaust the same recovery budget
+	// on every retry. Leave half the remaining time for other certified
+	// peers, including when a fresh dial is needed.
+	if deadline, ok := ctx.Deadline(); ok {
+		share := deadline.Sub(now) / 2
+		if share <= 0 {
+			return 0, false
+		}
+		if share < time.Second {
+			until = now.Add(share)
+		}
+	}
+	if open == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, until)
 		defer cancel()
