@@ -409,6 +409,16 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 				c.cache.MarkDurable(c.committer.DurableGeneration())
 			}
 		}
+		// The committer can no longer promote a pending generation, and
+		// direct readers, snapshot leases and compaction have drained.
+		// Keep the atomic roots for observers such as Stats. Never mutate
+		// a published slot, even after the last registered reader exits.
+		c.visibilityMu.Lock()
+		c.pendingVisible = nil
+		c.pendingHead, c.pendingCount = 0, 0
+		c.visibilityMu.Unlock()
+		c.unpublishedStates = nil
+		c.primaryCheckpointBase = nil
 		c.closePhase = closePhaseCommitter
 	}
 	if c.closePhase < closePhasePageCache {

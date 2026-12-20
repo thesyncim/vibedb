@@ -424,33 +424,12 @@ func (c *Table) snapshotIndexDefinitions() []store.IndexDefinition {
 
 func (c *Table) pinSnapshotInto(snapshot *Snapshot) error {
 	c.snapshotGate.RLock()
-	state, stateErr := c.readerFileState()
-	if stateErr != nil {
-		c.snapshotGate.RUnlock()
-		if c.leases.Closing() {
-			return ErrClosed
-		}
-		return stateErr
-	}
-	epoch := c.primaryEpoch
-	primaryRouter := c.primaryRouter.Load()
-	indexes := c.options.indexes
-	indexNameIDs := c.options.indexNameIDs
-	indexDefinitions := c.snapshotIndexDefinitions()
-	lease, err := c.leases.Acquire(state.root.Generation)
+	// Bind the entire cut before opening the gate, exactly as for one
+	// member of a multi-table snapshot. The generation lease protects it
+	// from this point until Close detaches the last borrowed reference.
+	err := c.snapshotGateHeldFreshInto(snapshot)
 	c.snapshotGate.RUnlock()
-	if err != nil {
-		return publicReaderLeaseError(err)
-	}
-	snapshot.collection = c
-	snapshot.state = state
-	snapshot.primaryRouter = primaryRouter
-	snapshot.indexes = indexes
-	snapshot.indexNameIDs = indexNameIDs
-	snapshot.indexDefinitions = indexDefinitions
-	snapshot.epoch = epoch
-	snapshot.lease = lease
-	return nil
+	return err
 }
 
 // pinSnapshotLocked is pinSnapshot for callers already holding the writer
@@ -474,7 +453,6 @@ func (s *Snapshot) Close() error {
 			x.handle = TinBuild{}
 			x.pin.build = nil
 		}
-		s.lease.Release()
 		s.collection = nil
 		s.state = nil
 		s.epoch = nil
@@ -484,6 +462,7 @@ func (s *Snapshot) Close() error {
 		s.indexDefinitions = nil
 		clear(s.maskGroups)
 		s.maskGroups = s.maskGroups[:0]
+		s.lease.Release()
 	})
 	return nil
 }

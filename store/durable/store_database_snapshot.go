@@ -802,10 +802,13 @@ func (c *Table) snapshotGateHeldInto(snapshot *Snapshot) error {
 }
 
 // snapshotGateHeldFreshInto binds unowned storage. The caller has already
-// validated/reset the destination and holds the multi-table cut.
+// validated/reset the destination and holds the publication gate.
 func (c *Table) snapshotGateHeldFreshInto(snapshot *Snapshot) error {
 	state, stateErr := c.readerFileState()
 	if stateErr != nil {
+		if c.leases.Closing() {
+			return ErrClosed
+		}
 		return stateErr
 	}
 	// The catalog and epoch pointer must come from one publication generation,

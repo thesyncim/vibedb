@@ -111,3 +111,37 @@ func BenchmarkFilePublication(b *testing.B) {
 		c.state.Store(c.nextFileState(r, 4096, storeio.PageRef{}))
 	}
 }
+
+func TestRootRetirementWaitsForSnapshot(t *testing.T) {
+	db := newTestDatabase(t, "orders")
+	c, _ := db.Table("orders")
+	if _, err := c.Put([]byte("row"), []byte(`{"n":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	pinned := snap.state
+	before := *pinned
+	if _, err = c.Put([]byte("row"), []byte(`{"n":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err == nil || len(c.pendingVisible) == 0 {
+		t.Fatal("retired with a pinned snapshot", err)
+	}
+	got, found, err := snap.AppendRaw(nil, []byte("row"))
+	if err != nil || !found || string(got) != `{"n":1}` || *pinned != before {
+		t.Fatal(string(got), found, err)
+	}
+	if err = snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c.pendingVisible != nil || c.unpublishedStates != nil || c.primaryCheckpointBase != nil || snap.state != nil || *pinned != before {
+		t.Fatal("retired root storage retained or mutated")
+	}
+}
