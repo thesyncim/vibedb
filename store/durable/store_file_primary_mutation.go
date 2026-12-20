@@ -2165,6 +2165,10 @@ const (
 	primaryMaterializationPressure
 	primaryMaterializationSnapshot
 	primaryMaterializationBarrier
+	// primaryMaterializationStructural is the device-silent fold that precedes
+	// a structural transaction on a deviceSilentStructuralLane table. Like a
+	// snapshot fold it makes no root durable, so it needs no group fence.
+	primaryMaterializationStructural
 )
 
 func (c *Table) materializePrimaryParentsLocked(
@@ -2182,7 +2186,7 @@ func (c *Table) materializePrimaryParentsLocked(
 	// keeps checkpointGroupPhysicalFence, so a fold that escalates, as it does
 	// once uncertified folds fill the fixed committer, still surfaces
 	// ErrCheckpointGroupPressure to the group owner.
-	if reason != primaryMaterializationSnapshot {
+	if reason != primaryMaterializationSnapshot && reason != primaryMaterializationStructural {
 		if err := c.checkpointGroupPhysicalFence(); err != nil {
 			return err
 		}
@@ -2206,7 +2210,7 @@ func (c *Table) materializePrimaryParentsLocked(
 			case primaryMaterializationSnapshot:
 				c.primaryOverlaySnapshotFolds.Add(1)
 				c.primaryOverlayFolds.Add(1)
-			case primaryMaterializationBarrier:
+			case primaryMaterializationBarrier, primaryMaterializationStructural:
 				c.primaryOverlayBarrierFolds.Add(1)
 				c.primaryOverlayFolds.Add(1)
 			}

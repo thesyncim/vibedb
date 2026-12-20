@@ -119,6 +119,16 @@ func (c *Table) recordStructuralLatency(
 // mutation for the tablet. This is the "flush the tablet's pending parents"
 // hook the split path requires; flushing all pending parents is a safe superset.
 func (c *Table) flushPendingForStructural() error {
+	if c.deviceSilentStructuralLane() {
+		prev := c.primaryStructuralActive
+		c.primaryStructuralActive = true
+		defer func() { c.primaryStructuralActive = prev }()
+		// The structural transaction needs every acknowledged edit as a real
+		// page, but not a durable root: materialize device-silently and let the
+		// recorded primaryCheckpointBase carry the retirement baseline (see
+		// deviceSilentStructuralLane).
+		return c.materializePrimaryParentsLocked(primaryMaterializationStructural)
+	}
 	if c.deferredCanonicalLane() {
 		prev := c.primaryStructuralActive
 		c.primaryStructuralActive = true
@@ -843,8 +853,11 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	docCountDelta int64,
 	stage structuralLeafStager,
 ) (err error) {
-	if err := c.checkpointGroupPhysicalFence(); err != nil {
-		return err
+	silent := c.deviceSilentStructuralLane()
+	if !silent {
+		if err := c.checkpointGroupPhysicalFence(); err != nil {
+			return err
+		}
 	}
 	start := time.Now()
 	generation := state.root.Generation + 1
@@ -1411,10 +1424,37 @@ stageStructuralExactAndState:
 	// mutation durable but does not by itself advance the recovered root. Structural
 	// transactions are amortized rare (one per full/empty leaf), so this device
 	// flush is not on the steady-state mutation path.
+	if silent {
+		// The structural generation is published but not durable. Record it as
+		// the checkpoint base, exactly as a device-silent materialize does, so
+		// the next materialize derives from this cut (its FileEnd, its root and
+		// its retirement generation) rather than from the stale durableState.
+		// Every extent retired here stays fenced by effectiveRecoveryFloor
+		// until a later durable root no longer names it.
+		c.primaryCheckpointBase = nextState
+		return nil
+	}
 	if c.deferredCanonicalLane() {
 		return c.flushPublishedPhysicalLocked()
 	}
 	return nil
+}
+
+// deviceSilentStructuralLane reports whether a structural transaction (leaf
+// split, partition, removal or tablet spill) may publish without a device
+// flush and without certifying its checkpoint group. It holds for a
+// buffered-visible table with no recovery journal: a WAL-backed checkpoint
+// group member, whose redo is the external replicated log and whose recovery
+// root is the one named by checkpoint.roots, or a plain buffered table, whose
+// unflushed suffix is not durable by contract. Neither has a local redo
+// stream that must stay aligned with physical generations, so a structural
+// generation is an ordinary in-memory copy-on-write publication: its new
+// pages land in extents no selectable durable root references, and the
+// extents it retires stay fenced from reuse by effectiveRecoveryFloor until
+// the next durable root. A journal-backed lane still flushes, because its
+// redo is recycled against physical roots.
+func (c *Table) deviceSilentStructuralLane() bool {
+	return c.buffered() && !c.journalEnabled() && !c.options.RecoveryJournal
 }
 
 // structuralSplitPrimaryLeaf splits the leaf routed by keyBytes at its lexical
