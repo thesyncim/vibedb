@@ -339,7 +339,7 @@ func TestTerminalRetirementNeedsNoProposer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := data.InstallSource(plan, plan.partitioner.Digest(), lease, actions, []rafttransport.NodeID{{1}}); err != nil {
+		if err := data.InstallSource(plan, plan.partitioner.Digest(), lease, actions, []rafttransport.NodeID{{1}}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := data.retireTerminal(t.Context(), plan.OperationID(), plan.partitioner.Digest()); err != nil {

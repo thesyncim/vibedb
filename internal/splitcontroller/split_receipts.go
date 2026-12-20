@@ -9,6 +9,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/splitartifact"
 )
 
+// ReceiptHistory serves only the ancestor selected by an admitted source.
+type ReceiptHistory func(context.Context, splitartifact.Identity, splitartifact.Identity, io.Writer) error
+
 // ReceiptIdentity binds a child request to both its partitioning plan and
 // the admitted operation. Unlike a base image the exact size is unknown
 // until the source walks its sealed control prefix.
@@ -22,11 +25,18 @@ func (registry *DynamicSplitData) WriteSplitReceipts(ctx context.Context, id spl
 	}
 	registry.mu.RLock()
 	entry := registry.entries[OperationID(id.Operation)]
-	if entry == nil || entry.source == nil || entry.sourceLease == nil || !entry.plan.validNonRetainedChild(id.Child) || id != entry.plan.ReceiptIdentity(id.Child, entry.planDigest) {
+	if entry == nil || entry.source == nil || entry.sourceLease == nil || !entry.plan.validNonRetainedChild(id.Child) {
 		registry.mu.RUnlock()
 		return ErrRemoteExecution
 	}
-	plan, source := entry.plan, entry.source
+	plan, source, history := entry.plan, entry.source, entry.history
+	base := plan.ReceiptIdentity(id.Child, entry.planDigest)
+	check := id
+	check.ArtifactDigest = base.ArtifactDigest
+	if check != base || (id != base && history == nil) {
+		registry.mu.RUnlock()
+		return ErrRemoteExecution
+	}
 	registry.mu.RUnlock()
 	runtime, ok := source.runtime.(interface {
 		SplitReceiptCut() (*replicatedstate.SplitReceiptCut, error)
@@ -40,6 +50,12 @@ func (registry *DynamicSplitData) WriteSplitReceipts(ctx context.Context, id spl
 	}
 	if !plan.SourceAdmissionIsSealed(cut.State()) {
 		return errors.Join(ErrTopologyConflict, cut.Close())
+	}
+	if id != base {
+		if err := cut.Close(); err != nil {
+			return err
+		}
+		return history(ctx, base, id, w)
 	}
 	return errors.Join(cut.WriteSplitReceipts(w), cut.Close())
 }

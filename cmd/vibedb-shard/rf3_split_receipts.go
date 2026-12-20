@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -23,6 +25,7 @@ import (
 // Child voters retain an independent witness after parent
 // retirement. This is local recovery metadata, never child Raft state.
 type rf3SplitReceiptCheckpoint struct {
+	ancestors []gateway.SplitReceiptArchive
 	inventory *rf3AdoptedGroupInventory
 	plan      *splitcontroller.Plan
 	stream    splitartifact.StreamOptions
@@ -53,6 +56,9 @@ func (c rf3SplitReceiptCheckpoint) CheckpointChildAdoption(ctx context.Context, 
 		if err := c.pullReceipts(ctx); err != nil {
 			return err
 		}
+	}
+	if err := c.inheritReceipts(ctx); err != nil {
+		return err
 	}
 	return c.inventory.CheckpointChildAdoption(ctx, proof, prepared)
 }
@@ -158,6 +164,10 @@ var receiptArchiveWriters = sync.Pool{New: func() any { return &receiptArchiveWr
 // Keep a single generation per parent. A later sealed cut supersedes the
 // previous one because direct lanes retain only their last sequence.
 func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.GroupKey, write func(io.Writer) error) error {
+	return inv.archiveReceiptFile(splitReceiptName(group), inv.reader(group), write)
+}
+
+func (inv *rf3AdoptedGroupInventory) archiveReceiptFile(name string, r *receiptReader, write func(io.Writer) error) error {
 	inv.receiptMu.Lock()
 	defer inv.receiptMu.Unlock()
 	inv.mu.Lock()
@@ -166,7 +176,6 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 	if root == nil {
 		return errRF3Serving
 	}
-	name := splitReceiptName(group)
 	tmp := name + ".tmp"
 	if err := root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -197,13 +206,19 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	r := inv.reader(group)
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+	}
 	if err = root.Rename(tmp, name); err != nil {
 		return err
 	}
-	r.reset()
+	if r != nil {
+		r.reset()
+	}
+	return syncReceiptRoot(root)
+}
+func syncReceiptRoot(root *os.Root) error {
 	dir, err := root.Open(".")
 	if err != nil {
 		return err
@@ -215,10 +230,11 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 // immutable until replacement by archiveSplitReceipts, which takes the same
 // slot lock before publishing and invalidates the old handle.
 type receiptReader struct {
-	mu    sync.Mutex
-	group raftmember.GroupKey
-	f     *os.File
-	size  int64
+	inherited [32]byte
+	mu        sync.Mutex
+	group     raftmember.GroupKey
+	f         *os.File
+	size      int64
 }
 
 func (inv *rf3AdoptedGroupInventory) reader(g raftmember.GroupKey) *receiptReader {
@@ -249,9 +265,14 @@ func (inv *rf3AdoptedGroupInventory) lookupReceipt(group raftmember.GroupKey, q 
 	r := inv.reader(group)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil || r.group != group {
+	if r.f == nil || r.group != group || (r.inherited != ([32]byte{}) && r.inherited != q.Manifest) {
 		r.reset()
+		r.inherited = [32]byte{}
 		r.f, r.size = inv.openSplitReceipts(group)
+		if r.f == nil && q.Manifest != ([32]byte{}) {
+			r.f, r.size = inv.openReceiptFile(inheritedReceiptName(gateway.SplitReceiptArchiveDigest(group, q.Manifest)))
+			r.inherited = q.Manifest
+		}
 		if r.f == nil {
 			return 0, false
 		}
@@ -261,6 +282,10 @@ func (inv *rf3AdoptedGroupInventory) lookupReceipt(group raftmember.GroupKey, q 
 }
 
 func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey) (*os.File, int64) {
+	return inv.openReceiptFile(splitReceiptName(group))
+}
+
+func (inv *rf3AdoptedGroupInventory) openReceiptFile(name string) (*os.File, int64) {
 	if inv == nil {
 		return nil, 0
 	}
@@ -270,7 +295,7 @@ func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey
 	if root == nil {
 		return nil, 0
 	}
-	f, err := root.Open(splitReceiptName(group))
+	f, err := root.Open(name)
 	if err != nil {
 		return nil, 0
 	}
@@ -280,4 +305,132 @@ func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey
 		return nil, 0
 	}
 	return f, info.Size()
+}
+
+func inheritedReceiptName(digest [32]byte) string {
+	return "split-history-" + hex.EncodeToString(digest[:])
+}
+
+// Keep the operation, partition plan and child in the normal authenticated
+// request. Bind the archive selector to the original admission digest.
+func ancestorIdentity(base splitartifact.Identity, key [32]byte) splitartifact.Identity {
+	var buf [65]byte
+	buf[0] = 1
+	copy(buf[1:33], base.ArtifactDigest[:])
+	copy(buf[33:], key[:])
+	base.ArtifactDigest = sha256.Sum256(buf[:])
+	return base
+}
+
+var historyCopyBuffers = sync.Pool{New: func() any { return new([splitartifact.ReceiptChunkBytes]byte) }}
+
+func (inv *rf3AdoptedGroupInventory) receiptHistory(archives []gateway.SplitReceiptArchive) splitcontroller.ReceiptHistory {
+	if len(archives) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, base, id splitartifact.Identity, w io.Writer) error {
+		for _, a := range archives {
+			if ancestorIdentity(base, a.Digest) != id {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var f *os.File
+			var size int64
+			if a.Parent != (raftmember.GroupKey{}) {
+				f, size = inv.openSplitReceipts(a.Parent)
+			}
+			if f == nil {
+				f, size = inv.openReceiptFile(inheritedReceiptName(a.Digest))
+			}
+			if f == nil {
+				return splitartifact.ErrSource
+			}
+			defer f.Close()
+			buf := historyCopyBuffers.Get().(*[splitartifact.ReceiptChunkBytes]byte)
+			defer historyCopyBuffers.Put(buf)
+			for size > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				p := buf[:min(size, int64(len(buf)))]
+				if _, err := io.ReadFull(f, p); err != nil {
+					return err
+				}
+				n, err := w.Write(p)
+				if err != nil {
+					return err
+				}
+				if n != len(p) {
+					return io.ErrShortWrite
+				}
+				size -= int64(n)
+			}
+			return nil
+		}
+		return splitartifact.ErrUnauthorized
+	}
+}
+
+// A local parent file can be linked without duplicating its data. Each
+// completed ancestor survives a restart independently of the adoption.
+func (c rf3SplitReceiptCheckpoint) inheritReceipts(ctx context.Context) error {
+	if len(c.ancestors) == 0 {
+		return nil
+	}
+	inv := c.inventory
+	inv.mu.Lock()
+	root := inv.root
+	inv.mu.Unlock()
+	if root == nil {
+		return errRF3Serving
+	}
+	base := c.stream.Identity
+	for _, a := range c.ancestors {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := inheritedReceiptName(a.Digest)
+		if st, err := root.Lstat(name); err == nil {
+			if !st.Mode().IsRegular() || st.Size()%int64(len(replicatedstate.SplitReceiptProof{})) != 0 {
+				return splitartifact.ErrChunk
+			}
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if a.Parent != (raftmember.GroupKey{}) {
+			parent := splitReceiptName(a.Parent)
+			if info, err := root.Lstat(parent); err == nil && (!info.Mode().IsRegular() || info.Size()%int64(len(replicatedstate.SplitReceiptProof{})) != 0) {
+				return splitartifact.ErrChunk
+			}
+			err := root.Link(parent, name)
+			if err == nil || errors.Is(err, os.ErrExist) {
+				continue
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		c.stream.Identity = ancestorIdentity(base, a.Digest)
+		var failure error
+		for _, node := range c.sources {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			c.stream.SourceNode = node
+			failure = inv.archiveReceiptFile(name, nil, func(w io.Writer) error {
+				return inv.receiptTransfer.Copy(ctx, c.stream, w)
+			})
+			if failure == nil {
+				break
+			}
+		}
+		if len(c.sources) == 0 || failure != nil {
+			return errors.Join(splitartifact.ErrSource, failure)
+		}
+	}
+	// Covers local links and a retry after an ambiguous directory barrier.
+	return syncReceiptRoot(root)
 }

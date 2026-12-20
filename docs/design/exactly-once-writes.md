@@ -410,9 +410,28 @@ voter identities for every intermediate child from the requested parent
 to the leaf. It only contacts nodes with a matching incarnation in the
 active catalog. If the catalog changes during a lookup, recovery discards
 the result and can retry against the new generation.
-Later splits carry the proof path without copying all earlier archives.
-If no reachable voter has the receipt, or an older catalog lacks a needed
-link, the outcome remains unknown.
+
+### Keeping receipts through later splits
+
+When B splits again, each new C voter with a source route and an adoption
+inventory preserves the earlier archives on B’s certified path before
+recording adoption. A local parent file gets a hard link. Otherwise the
+voter requests each missing file from B’s replicas over the authenticated
+snapshot channel. The request binds the child and admitted plan to the
+ancestor’s group and relation manifest digest. The source must be sealed.
+A schema or security fence change stops inheritance across that boundary.
+
+The voter stores each inherited file under `split-history-<digest>`.
+Completed files survive a restart and can supply the next split without
+the earlier groups. The receiver uses one transfer buffer and one
+temporary file at a time. Budget local disk for the inherited archives
+and transfer time for each missing file. The number of files grows with
+the number of distinct ancestors. There is no automatic archive deletion.
+
+If an expected file is missing from every source voter, adoption stops.
+Restore a verified copy on a source voter and retry. An older catalog
+that never saved a needed link cannot reconstruct it. If no reachable
+holder has a matching receipt, the outcome remains unknown.
 
 The [loopback receipt benchmark](../../cmd/vibedb-shard/rf3_receipt_lookup_test.go)
 measures a single proof read including the archive read. It excludes

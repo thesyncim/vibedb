@@ -12,6 +12,7 @@ import (
 )
 
 type dynamicSplitDataEntry struct {
+	history      ReceiptHistory
 	plan         *Plan
 	planDigest   [32]byte
 	source       *LocalSourceActions
@@ -40,7 +41,7 @@ func NewDynamicSplitData(limit int) (*DynamicSplitData, error) {
 
 func (registry *DynamicSplitData) InstallSource(
 	plan *Plan, digest [32]byte, lease *RuntimeStoreLease, actions *LocalSourceActions,
-	sourceNodes []rafttransport.NodeID,
+	sourceNodes []rafttransport.NodeID, history ReceiptHistory,
 ) error {
 	if registry == nil || plan == nil || digest == ([32]byte{}) || lease == nil || actions == nil ||
 		len(sourceNodes) == 0 || len(sourceNodes) > 8 {
@@ -55,7 +56,7 @@ func (registry *DynamicSplitData) InstallSource(
 	if entry.source != nil && (entry.source != actions || entry.sourceLease != lease) {
 		return ErrRemoteExecution
 	}
-	entry.source, entry.sourceLease = actions, lease
+	entry.source, entry.sourceLease, entry.history = actions, lease, history
 	entry.sourceNodes = append(entry.sourceNodes[:0], sourceNodes...)
 	return nil
 }

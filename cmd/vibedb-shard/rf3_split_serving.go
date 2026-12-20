@@ -213,8 +213,12 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 				if openErr != nil {
 					return nil, openErr
 				}
+				var history splitcontroller.ReceiptHistory
+				if options.inventory != nil {
+					history = options.inventory.receiptHistory(catalog.SplitReceiptArchives(route))
+				}
 				return newRF3AdmittedExecutor(composite, func() error {
-					return data.InstallSource(plan, admission.PlanDigest, lease, source, sourceNodes)
+					return data.InstallSource(plan, admission.PlanDigest, lease, source, sourceNodes, history)
 				}, func() error {
 					return data.RevokeLocal(plan.OperationID(), admission.PlanDigest)
 				}), nil
@@ -310,7 +314,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 			distribution, shard, allocation := plan.SourceAllocation()
 			var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 			if route, ok := catalog.ResolveReplicatedRoute(distribution, shard, replicas[:0]); ok && route.AllocationGeneration == uint64(allocation) {
-				checkpoint := rf3SplitReceiptCheckpoint{inventory: options.inventory, plan: plan, group: route.Group, schemas: options.schemas,
+				checkpoint := rf3SplitReceiptCheckpoint{ancestors: catalog.SplitReceiptArchives(route), inventory: options.inventory, plan: plan, group: route.Group, schemas: options.schemas,
 					stream: splitartifact.StreamOptions{
 						Receipts: true, Opener: opener, Identity: plan.ReceiptIdentity(child, admission.PlanDigest),
 						ReadDeadline: options.deadline, WriteDeadline: options.deadline,

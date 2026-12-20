@@ -142,3 +142,33 @@ func BenchmarkIntermediateReceiptHolder(b *testing.B) {
 		}
 	}
 }
+
+func TestSplitReceiptArchives(t *testing.T) {
+	old, leaf := splitReceiptPathFixture(t, 8)
+	cfg, endpoints, d := testReplicatedCatalogInput(t)
+	d.Group = leaf.group
+	d.SplitOrigin = leaf.splitOrigin
+	d.RangeIdentity, d.LineageDigest, d.ForwardingRuleDigest = leaf.rangeIdentity, leaf.lineageDigest, leaf.forwardingDigest
+	s, err := NewSnapshotWithReplicatedMetadata(cfg, endpoints, 15, nil, nil, []ReplicatedShardDescriptor{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, ok := s.ResolveReplicatedRoute(d.Distribution, d.Shard, nil)
+	if !ok {
+		t.Fatal("missing route")
+	}
+	archives := s.SplitReceiptArchives(route)
+	if len(archives) != 8 || archives[0].Parent != leaf.splitOrigin.ParentGroup || archives[1].Digest != SplitReceiptArchiveDigest(old.Group, old.Command.RelationManifestDigest) {
+		t.Fatalf("lost ancestry: %v", archives)
+	}
+	route.AllocationGeneration++
+	if s.SplitReceiptArchives(route) != nil {
+		t.Fatal("foreign allocation")
+	}
+	route.AllocationGeneration--
+	s.replicatedShards[0].command.ProtectionEpoch++
+	route.Command.ProtectionEpoch++
+	if s.SplitReceiptArchives(route) != nil {
+		t.Fatal("inherited across security fence")
+	}
+}

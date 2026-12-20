@@ -46,7 +46,9 @@ func (p *splitReceiptPath) valid() bool {
 	return true
 }
 
-func receiptParent(group raftmember.GroupKey, manifest [32]byte) [32]byte {
+// SplitReceiptArchiveDigest binds a file to its exact Raft identity and
+// relation manifest. Lookup must still verify the requested operation.
+func SplitReceiptArchiveDigest(group raftmember.GroupKey, manifest [32]byte) [32]byte {
 	var b [104]byte
 	copy(b[:16], group.ClusterID[:])
 	copy(b[16:32], group.ClusterIncarnation[:])
@@ -77,7 +79,7 @@ func (o *ReplicatedSplitOrigin) InheritReceipts(source ReplicatedShardDescriptor
 	path := make([]byte, len(prior)+receiptHopBytes)
 	copy(path, prior)
 	b := path[len(prior):]
-	key := receiptParent(prev.ParentGroup, prev.RelationManifestDigest)
+	key := SplitReceiptArchiveDigest(prev.ParentGroup, prev.RelationManifestDigest)
 	copy(b[:32], key[:])
 	copy(b[32:64], prev.Operation[:])
 	copy(b[64:96], prev.CutoverDigest[:])
@@ -104,7 +106,7 @@ func (o *ReplicatedSplitOrigin) receiptAuthority(old ReplicatedRoute, leaf *repl
 		if len(path) == 0 {
 			return nil, false
 		}
-		key := receiptParent(old.Group, old.Command.RelationManifestDigest)
+		key := SplitReceiptArchiveDigest(old.Group, old.Command.RelationManifestDigest)
 		for len(path) > 0 && !bytes.Equal(path[:32], key[:]) {
 			path = path[receiptHopBytes:]
 		}
@@ -165,4 +167,34 @@ func (p *receiptPeers) first(peer ReplicatedEndpoint) bool {
 		p.count++
 	}
 	return true
+}
+
+// SplitReceiptArchive identifies a sealed parent on the inherited receipt
+// path. Only the immediate parent's full identity survives in the catalog.
+type SplitReceiptArchive struct {
+	Digest [32]byte
+	Parent raftmember.GroupKey
+}
+
+// SplitReceiptArchives returns a detached list for a new child adoption.
+// Do not carry receipts across changed schema or security fences.
+func (s *Snapshot) SplitReceiptArchives(route ReplicatedRoute) []SplitReceiptArchive {
+	source, ok := s.replicatedShardAt(route.Distribution, route.Shard)
+	if !ok || source.group != route.Group || source.command != route.Command || uint64(source.allocation) != route.AllocationGeneration {
+		return nil
+	}
+	o := source.splitOrigin
+	if o == nil || o.SchemaGeneration != source.command.SchemaGeneration ||
+		o.Creation.Fence.ProtectionEpoch != source.command.ProtectionEpoch ||
+		o.Creation.Fence.ActivePolicyGeneration != source.command.ActivePolicyGeneration ||
+		o.Creation.Fence.RelationManifestDigest != source.command.RelationManifestDigest {
+		return nil
+	}
+	path := o.receipts.bytes()
+	out := make([]SplitReceiptArchive, 1, 1+len(path)/receiptHopBytes)
+	out[0] = SplitReceiptArchive{Digest: SplitReceiptArchiveDigest(o.ParentGroup, o.RelationManifestDigest), Parent: o.ParentGroup}
+	for ; len(path) > 0; path = path[receiptHopBytes:] {
+		out = append(out, SplitReceiptArchive{Digest: [32]byte(path[:32])})
+	}
+	return out
 }

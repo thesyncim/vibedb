@@ -1639,7 +1639,7 @@ func runFullControllerSplit(
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := data.InstallSource(plan, plan.partitioner.Digest(), lease, srcActions, []rafttransport.NodeID{{1}}); err != nil {
+				if err := data.InstallSource(plan, plan.partitioner.Digest(), lease, srcActions, []rafttransport.NodeID{{1}}, nil); err != nil {
 					t.Fatal(err)
 				}
 				retirer, err := NewTerminalSplitOperationRetirer(&splitOperationTerminalAuthorityStub{
@@ -2469,7 +2469,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := data.InstallSource(plan, plan.partitioner.Digest(), lease, srcActions, []rafttransport.NodeID{{1}}); err != nil {
+	if err := data.InstallSource(plan, plan.partitioner.Digest(), lease, srcActions, []rafttransport.NodeID{{1}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	grants, err := NewDynamicShardActionGrants(4)

@@ -55,16 +55,7 @@ func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, 
 		t.Fatal(err)
 	}
 	g := raftmember.GroupKey{ClusterID: domain.ClusterID, ClusterIncarnation: domain.ClusterIncarnation, TopologyRecoveryEpoch: 1, GroupID: [16]byte{3}, ShardIncarnation: [16]byte{4}}
-	var q replicatedstate.SplitReceiptChallenge
-	q.Lane[0], q.Binding[0], q.Manifest[0], q.Command[0] = 1, 2, 3, 4
-	var record replicatedstate.SplitReceiptProof
-	copy(record[:16], q.Lane[:])
-	binary.LittleEndian.PutUint64(record[16:24], 17)
-	h := sha256.New()
-	for _, part := range [][]byte{[]byte("vibedb/split-direct/1"), q.Binding[:], q.Manifest[:], q.Command[:], record[:24]} {
-		h.Write(part)
-	}
-	h.Sum(record[24:24])
+	q, record := testArchiveProof()
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -212,4 +203,18 @@ func TestReceiptReaderInvalidatesAtArchiveRename(t *testing.T) {
 	if current := inv.reader(group).f; current == nil || current == prior {
 		t.Fatal("stale handle after replacement")
 	}
+}
+
+func testArchiveProof() (replicatedstate.SplitReceiptChallenge, replicatedstate.SplitReceiptProof) {
+	var q replicatedstate.SplitReceiptChallenge
+	q.Lane[0], q.Binding[0], q.Manifest[0], q.Command[0] = 1, 2, 3, 4
+	var record replicatedstate.SplitReceiptProof
+	copy(record[:16], q.Lane[:])
+	binary.LittleEndian.PutUint64(record[16:24], 17)
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte("vibedb/split-direct/1"), q.Binding[:], q.Manifest[:], q.Command[:], record[:24]} {
+		h.Write(part)
+	}
+	h.Sum(record[24:24])
+	return q, record
 }
