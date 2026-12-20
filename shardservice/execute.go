@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/settings"
 	"io"
 	"math"
 	"net"
@@ -2203,6 +2204,17 @@ func classifyError(err error) *ShardResponse {
 		errors.Is(err, context.Canceled),
 		errors.Is(err, query.ErrCanceled):
 		return NewErrorResponse(ErrorDeadlineExceeded, err.Error())
+	case errors.As(err, new(*query.SpillBudgetError)):
+		// The spill quota is the session's temp_file_limit: carry
+		// PostgreSQL's code and text, as the gateway reports it locally.
+		var spill *query.SpillBudgetError
+		errors.As(err, &spill)
+		def, _ := settings.Lookup(settings.TempFileLimit)
+		limit := &settings.LimitError{What: "temporary file size", Setting: def.Name, Limit: def.FormatInt(spill.Limit / 1024)}
+		if response, encoded := newSQLDiagnosticResponse(SQLDiagnostic{Code: limit.SQLState(), Message: limit.Error()}); encoded {
+			return response
+		}
+		return NewErrorResponse(ErrorResourceLimit, err.Error())
 	case errors.Is(err, query.ErrResultBudget),
 		errors.Is(err, sqldriver.ErrGlobalIndexLookupTooLarge),
 		errors.Is(err, query.ErrIntermediateBudget),

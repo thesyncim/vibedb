@@ -108,6 +108,23 @@ func TestSQLCursorFramesRoundTrip(t *testing.T) {
 	if err != nil || back.Cursor != req.Cursor {
 		t.Fatalf("decoded %+v, %v", back, err)
 	}
+	open := &ShardRequest{SQL: "SELECT 1", ExecutionMode: ExecutionReadOnly,
+		Cursor: SQLCursorRequest{Op: SQLCursorOpen, PageBytes: 4096, WorkMemBytes: -1, TempFileLimitBytes: 1 << 20}}
+	b.Reset()
+	if err := EncodeRequest(&b, open); err != nil {
+		t.Fatal(err)
+	}
+	if size, err := RequestFrameBytes(open); err != nil || size != b.Len() {
+		t.Fatalf("open frame size %d (%v), encoded %d", size, err, b.Len())
+	}
+	if back, err := DecodeRequest(&b); err != nil || back.Cursor != open.Cursor {
+		t.Fatalf("decoded open %+v, %v", back, err)
+	}
+	req.Cursor.WorkMemBytes = 1
+	if err := ValidateRequest(req); err == nil {
+		t.Fatal("a Next carrying session limits was admitted")
+	}
+	req.Cursor.WorkMemBytes = 0
 	resp := &ShardResponse{Kind: ResponseRows, Columns: []Column{{Name: "a", TypeOID: pgOIDJSON}},
 		Rows: [][]Cell{{{Bytes: []byte("1")}}}, CursorID: 99}
 	b.Reset()

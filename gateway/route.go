@@ -268,6 +268,10 @@ func (e *Executor) routeContextCached(
 			MaxResultBytes:       p.PerShardBytes,
 			BucketBits:           bucketBits,
 			AccessScopes:         accessScopes,
+			// Carried by a cursor Open; inert on a single reply.
+			Cursor: shardservice.SQLCursorRequest{
+				WorkMemBytes: p.WorkMemBytes, TempFileLimitBytes: p.TempFileLimitBytes,
+			},
 		}
 		calls[i] = shardCall{
 			target: t, pressureSource: pressureSourceForTarget(

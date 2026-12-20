@@ -1850,6 +1850,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 16)
+	profile.WorkMemBytes, profile.TempFileLimitBytes = max(s.intermediate, -1), max(s.tempFileLimit, -1)
 	if profile.PerShardDeadline > 0 && (profile.GlobalDeadline <= 0 || profile.PerShardDeadline < profile.GlobalDeadline) {
 		profile.GlobalDeadline = profile.PerShardDeadline
 	}

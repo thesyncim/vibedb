@@ -94,7 +94,11 @@ the cluster.
 `temp_file_limit` counts the sorted runs that `ORDER BY` and `GROUP BY`
 spill when they read durable pages, including the old and new runs that
 coexist during a merge. Rows still in memory are sorted and grouped in
-memory, under `work_mem`, without temporary files. It does not yet count the other spill files listed under
+memory, under `work_mem`, without temporary files. On the cluster, both
+settings also travel with each
+[shard cursor](../design/query-execution.md#shard-cursors), so a shard's
+paged sort or grouping spills under the session's `work_mem` and fails
+with `53400` past its `temp_file_limit`. It does not yet count the other spill files listed under
 [Work that can spill](#work-that-can-spill) or a cluster transaction's
 workspace scratch.
 
