@@ -83,9 +83,9 @@ func durableSQLRenewalRoundTripsWithin(total, base, renewals int) bool {
 //
 // A write whose drive restarted from the request head (a proposal that
 // outlived its attempt, then transaction-recovery reads and a fresh
-// execution-pin Recover), or that sent a leader-hedge probe beside a slow
-// proposal, took a timing path, not the fault-free one; it is reported and
-// the write is repeated, at most twice.
+// execution-pin Recover) is retried. A slow call can independently probe
+// both followers. Verify its full proposal and read counts too, provided
+// the hedge neither changed leaders nor aborted the original call.
 func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 	countDurableSQLWrites(t, "two-group", func(fixture intentConflictRF3, ctx context.Context, key requestledger.RequestKey, id string) error {
 		_, err := fixture.insertBoth(t, ctx, key, id+"-a", id+"-b")
@@ -124,10 +124,10 @@ func countDurableSQLWrites(
 		key := fixture.requestKey(lane, 1)
 		id := fmt.Sprintf("count-%d", lane)
 		lane++
-		servingBefore := fixture.gateway.native.ReadServingSnapshot()
 		fixture.openLane(t, ctx, key)
 		fixture.gateway.client.countedRoundTrips()
 		fixture.gateway.client.countedPinOperations()
+		servingBefore := fixture.gateway.native.ReadServingSnapshot()
 		started := time.Now()
 		if err := insert(fixture, ctx, key, id); err != nil {
 			t.Fatalf("write %s: %v", id, err)
@@ -171,18 +171,11 @@ func countDurableSQLWrites(
 			counted[shardservice.ReplicatedProbe], hedges, hedgeWins, hedgeAborts, shape.String())
 		redrove := counted[shardservice.ReplicatedTransactionRead] != 0 || hedgeWins != 0 || hedgeAborts != 0
 		probed := counted[shardservice.ReplicatedProbe] != 0
-		// Under -race on shared CI runners, an individual Raft proposal or read
-		// in a multi-RPC write can exceed the 50ms leader-hedge floor without any
-		// leader change or re-drive (LeaderHedges > 0, LeaderHedgeWins == 0,
-		// LeaderAborts == 0). Those non-winning hedge probes do not alter the
-		// critical-path proposal or round-trip counts, so keep verifying the
-		// exact counts below instead of treating slow -race ticks as a failure.
-		pureRaceLeaderHedge := raceDetectorEnabled && !redrove && probed && hedges > 0
-		if redrove || (probed && !pureRaceLeaderHedge) {
-			// A re-drive from the request head, or a leader-hedge probe beside
-			// a proposal that outlived its hedge delay, is a timing path, not
-			// the fault-free one. The fault-free write sends no probe, so
-			// repeated probes or re-drives fail the count.
+		// A paused runner can cross the hedge floor with or without -race.
+		// Each first sweep can contact at most the two other RF3 voters.
+		// Reject unexplained probes and repeat sweeps as before.
+		hedgeOnly := !redrove && probed && uint64(counted[shardservice.ReplicatedProbe]) <= 2*hedges
+		if redrove || (probed && !hedgeOnly) {
 			if redrives++; redrives > maxRedrives {
 				t.Fatalf("round %d re-drove from the request head or probed for a leader; %d of %d writes did",
 					round, redrives, attempts)
@@ -191,8 +184,8 @@ func countDurableSQLWrites(
 			round--
 			continue
 		}
-		if pureRaceLeaderHedge {
-			t.Logf("round %d: allowing %d non-winning leader-hedge probe(s) (%d hedge(s)) under race detector",
+		if hedgeOnly {
+			t.Logf("round %d: %d non-winning leader probes from %d hedges",
 				round, counted[shardservice.ReplicatedProbe], hedges)
 		}
 		renewals := pins[executionpin.OperationRenew]
