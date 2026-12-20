@@ -1237,7 +1237,16 @@ func (p *fkMutationPlan) findReferencingChildren(
 		return nil, err
 	}
 	if snap != nil {
-		if hasIdx && !childTable.isColumnar() {
+		if childTable.isColumnar() {
+			err := scanColumnarFKChildren(ctx, childTable, snap, fk, parentRawVals, docMatches, func(key string, doc []byte) {
+				if !p.isKeyShadowed(childName, key) {
+					matched = append(matched, fkMatchedRow{key: key, doc: bytes.Clone(doc)})
+				}
+			})
+			if err != nil {
+				return nil, err
+			}
+		} else if hasIdx {
 			var values [store.MaxIndexColumns]vibejson.Index
 			var entries [store.MaxIndexColumns]vibejson.IndexEntry
 			probes, err := buildIndexProbesFromRaw(parentRawVals, perm, &values, &entries)
@@ -1266,16 +1275,11 @@ func (p *fkMutationPlan) findReferencingChildren(
 				}
 			}
 		} else {
-			maxKeyBytes := durableOptions(childTable).MaxKeyBytes
-			if childTable.collection != nil {
-				maxKeyBytes = childTable.collection.MaxKeyBytes()
-			}
-			if err := rangeTableSnapshotRaw(childTable, snap, maxKeyBytes, func(key, doc []byte) error {
+			if err := snap.RangeRaw(func(key, doc []byte) error {
 				if err := contextCheckpoint(ctx); err != nil {
 					return err
 				}
-				kStr := string(key)
-				if p.isKeyShadowed(childName, kStr) {
+				if p.isKeyShadowed(childName, string(key)) {
 					return nil
 				}
 				ok, err := docMatches(doc)
@@ -1283,7 +1287,7 @@ func (p *fkMutationPlan) findReferencingChildren(
 					return err
 				}
 				if ok {
-					matched = append(matched, fkMatchedRow{key: kStr, doc: bytes.Clone(doc)})
+					matched = append(matched, fkMatchedRow{key: string(key), doc: bytes.Clone(doc)})
 				}
 				return nil
 			}); err != nil {

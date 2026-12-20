@@ -1,0 +1,103 @@
+package driver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// Time the child search independently of the durable decision and fsync.
+func BenchmarkColumnarFKScan(b *testing.B) {
+	s := pagedProcedureSession(b, true, 0)
+	ctx := b.Context()
+	exec := func(q string) {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE children (id BIGINT PRIMARY KEY, parent_id BIGINT, note TEXT) USING columnar")
+	var q strings.Builder
+	q.WriteString("INSERT INTO children (id,parent_id,note) VALUES ")
+	for i := range 4096 {
+		if i > 0 {
+			q.WriteByte(',')
+		}
+		fmt.Fprintf(&q, "(%d,%d,'test')", i, i)
+	}
+	exec(q.String())
+	db := s.conn.db
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	plan := newFKMutationPlan(db, nil, nil)
+	defer plan.close()
+	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
+	for _, lookup := range []string{"-1", "4095"} {
+		b.Run(lookup, func(b *testing.B) {
+			vals := [][]byte{[]byte(lookup)}
+			want := 0
+			if lookup == "4095" {
+				want = 1
+			}
+			scan := func() {
+				rows, err := plan.findReferencingChildren(ctx, "children", fk, vals)
+				if err != nil || len(rows) != want {
+					b.Fatal(len(rows), err)
+				}
+			}
+			scan()
+			b.ReportAllocs()
+			for b.Loop() {
+				scan()
+			}
+		})
+	}
+}
+
+func TestColumnarFKScan(t *testing.T) {
+	s := pagedProcedureSession(t, true, 0)
+	ctx := t.Context()
+	for _, q := range []string{
+		"CREATE TABLE children (id BIGINT PRIMARY KEY, parent_id BIGINT, note TEXT) USING columnar",
+		"INSERT INTO children (id,parent_id,note) VALUES (1,NULL,'a'),(2,0,'a'),(3,-7,'a'),(4,-7,'b'),(5,9007199254740993,'a')",
+	} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := s.conn.db
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	plan := newFKMutationPlan(db, nil, nil)
+	defer plan.close()
+	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
+	check := func(f foreignKeyMeta, want int, values ...string) []fkMatchedRow {
+		t.Helper()
+		var raw [][]byte
+		for _, v := range values {
+			raw = append(raw, []byte(v))
+		}
+		rows, err := plan.findReferencingChildren(ctx, "children", f, raw)
+		if err != nil || len(rows) != want {
+			t.Fatalf("%v got %d want %d err %v", values, len(rows), want, err)
+		}
+		return rows
+	}
+	check(fk, 1, "0")
+	check(fk, 2, "-7")
+	check(fk, 2, "-7.0")
+	check(fk, 0, "9007199254740992")
+	check(fk, 1, "9007199254740993")
+	composite := foreignKeyMeta{Columns: []string{"/note", "/parent_id"}}
+	hit := check(composite, 1, `"a"`, "-7")[0]
+	check(composite, 1, `"b"`, "-7")
+	plan.recordEdit("children", hit.key, hit.doc, nil, true, true)
+	check(composite, 0, `"a"`, "-7")
+	check(fk, 1, "-7")
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := plan.findReferencingChildren(cancelled, "children", fk, [][]byte{[]byte("11")}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

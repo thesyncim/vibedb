@@ -312,6 +312,13 @@ batches. A distributed participant also writes its transaction record.
 An unrelated table needs no batch, but the decision log still protects
 the whole catalog.
 
+A cascade can still scan the entire columnar child table. When a foreign
+key includes an integer column and the parent value is an exact integer
+literal, the scan skips rows with a null or different value before building
+a document. It checks the full key on each candidate. The plan retains
+matching rows until it applies the cascade, so memory grows with the
+number and size of matches.
+
 A failure before the decision leaves both tables unchanged. If syncing
 the decision fails, the outcome is unknown and writes stop across the catalog.
 Reopen the database to recover the decision before retrying. A delete and a put in the same
