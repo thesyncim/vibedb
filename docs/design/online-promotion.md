@@ -74,6 +74,18 @@ reconnect. By default all three voters run on the candidate host. You can
 - Give every candidate a private disk and the same fresh handoff name.
   Never clone a prepared workspace or reuse its identity.
 
+### Metadata during restart
+
+A candidate may revisit the same bootstrap manifests after a restart.
+On Linux and macOS it compares existing files up to 4 MiB in 8 KiB
+chunks. An identical file stays in place. For a changed file the
+candidate syncs a private replacement, renames it and syncs the
+directory. This check covers bootstrap metadata only. It does not
+replace the journal checksums or voter receipts.
+
+Run `go test ./internal/dbimage -bench MetadataComparison -benchmem`
+to measure the comparison alone on a 256 KiB manifest.
+
 ### Start the publisher
 
 On the source, serve `pub.Handler(token)` over HTTPS as in the cursor

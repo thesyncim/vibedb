@@ -1,7 +1,6 @@
 package dbimage
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -92,14 +91,18 @@ func SyncDir(path string) error {
 }
 
 func Replace(path string, raw []byte) error {
-	if previous, err := ReadFile(path, 4<<20); err == nil && bytes.Equal(previous, raw) {
+	if len(raw) > 0 && len(raw) <= 4<<20 && sameFileBytes(path, raw) {
 		return nil
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".table-provision-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer func() {
+		if file != nil {
+			_ = os.Remove(file.Name())
+		}
+	}()
 	_, writeErr := file.Write(raw)
 	err = errors.Join(writeErr, file.Sync(), file.Close())
 	if err != nil {
@@ -108,5 +111,6 @@ func Replace(path string, raw []byte) error {
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}
+	file = nil
 	return SyncDir(filepath.Dir(path))
 }

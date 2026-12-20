@@ -3,6 +3,7 @@
 package dbimage
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -21,4 +22,9 @@ func ReadFile(path string, max int) ([]byte, error) {
 	raw := make([]byte, info.Size())
 	_, err = io.ReadFull(file, raw)
 	return raw, err
+}
+
+func sameFileBytes(path string, raw []byte) bool {
+	previous, err := ReadFile(path, len(raw))
+	return err == nil && bytes.Equal(previous, raw)
 }
