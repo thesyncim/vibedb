@@ -435,18 +435,14 @@ func (c *Cursor) Handler(token string) http.Handler {
 				w.Header().Set("Transfer-Encoding", "identity")
 			}
 			ctl := http.NewResponseController(w)
-			buf := make([]byte, 32<<10)
 			for {
-				for start < pos.End {
-					part := buf[:min(int64(len(buf)), pos.End-start)]
-					if _, e = f.ReadAt(part, start); e != nil {
-						panic(http.ErrAbortHandler)
+				if err := writeWALRange(w, f, start, pos.End); err != nil {
+					if errors.Is(err, http.ErrAbortHandler) {
+						panic(err)
 					}
-					if _, e = w.Write(part); e != nil {
-						return
-					}
-					start += int64(len(part))
+					return
 				}
+				start = pos.End
 				if ctl.Flush() != nil {
 					return
 				}
@@ -465,10 +461,36 @@ func (c *Cursor) Handler(token string) http.Handler {
 			}
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(pos.End-start, 10))
-		if _, e = io.CopyN(w, io.NewSectionReader(f, start, pos.End-start), pos.End-start); e != nil {
+		if e = writeWALRange(w, f, start, pos.End); e != nil {
 			panic(http.ErrAbortHandler)
 		}
 	})
+}
+
+// writeWALRange borrows scratch only while sending a published prefix.
+// An idle follower retains no block. A short file read must abort the HTTP
+// stream so the client never treats an incomplete prefix as a clean EOF.
+func writeWALRange(w io.Writer, f io.ReaderAt, start, end int64) error {
+	if start == end {
+		return nil
+	}
+	buf := dbimage.BorrowBlock()
+	defer buf.Release()
+	for start < end {
+		part := buf[:min(int64(len(buf)), end-start)]
+		if n, err := f.ReadAt(part, start); err != nil || n != len(part) {
+			return http.ErrAbortHandler
+		}
+		n, err := w.Write(part)
+		if err != nil {
+			return err
+		}
+		if n != len(part) {
+			return io.ErrShortWrite
+		}
+		start += int64(n)
+	}
+	return nil
 }
 
 func (c *Cursor) publish(stop bool) {

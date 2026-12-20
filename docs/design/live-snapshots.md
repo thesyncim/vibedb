@@ -150,6 +150,10 @@ to repair the tail before restoring. A checksum failure stops recovery.
 
 ### Control lag and memory
 
+The HTTP publisher borrows a 64 KiB block while sending journal bytes.
+It returns the block before waiting for another commit. A cold pool can
+allocate a block, and slow clients can each hold one during a write.
+
 Use one consumer per cursor. `Position()` reports the last synced point,
 starting with the base snapshot. Pick how much to copy at once.
 
