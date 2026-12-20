@@ -2996,9 +2996,10 @@ func (s *txTable) ownMutationKey(key string) string {
 }
 
 type commitDirtyTable struct {
-	name  string
-	state *txTable
-	table *table
+	before uint64
+	name   string
+	state  *txTable
+	table  *table
 }
 
 func (t *tx) Commit() error {
@@ -3269,43 +3270,29 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	if t.conn.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
+	// Opening or adopting a table registers it for log-wide failure fencing
+	// and marker recycling. Only writers need batches and participant locks.
+	// Both callers supply dirty tables in name order. The reserved member
+	// sorts first, and ApplyTableWrites finishes each member in input order.
 	var local [8]durable.NamedTable
-	members := local[:0]
-	for name, table := range t.conn.db.tables {
-		if table.collection == nil {
-			continue
-		}
-		members = append(members, durable.NamedTable{
-			Name: name, Table: table.collection,
-		})
+	n := len(dirty)
+	if t.distributedTarget != nil {
+		n++
 	}
+	members := slices.Grow(local[:0], n)
 	if t.distributedTarget != nil {
 		if t.conn.db.distributedTxnTable == nil {
 			return errors.New("vibedb: distributed transaction state table is not open")
 		}
-		members = append(members, durable.NamedTable{
-			Name:  distributedTransactionMember,
-			Table: t.conn.db.distributedTxnTable,
-		})
+		members = append(members, durable.NamedTable{Name: distributedTransactionMember, Table: t.conn.db.distributedTxnTable, BatchDocumentsHint: 1})
 	}
-	slices.SortFunc(members, func(a, b durable.NamedTable) int {
-		if a.Name < b.Name {
-			return -1
-		}
-		if a.Name > b.Name {
-			return 1
-		}
-		return 0
-	})
-	byName := make(map[string]*txTable, len(dirty))
 	for i := range dirty {
-		byName[dirty[i].name] = dirty[i].state
+		d := &dirty[i]
+		c := d.table.collection
+		d.before = c.Generation()
+		members = append(members, durable.NamedTable{Name: d.name, Table: c, BatchDocumentsHint: min(d.state.writes.count(), c.MaxBatchDocuments())})
 	}
-	before := make(map[string]uint64, len(dirty))
-	for i := range dirty {
-		before[dirty[i].name] = dirty[i].table.collection.Generation()
-	}
-	var wi int
+	var di, wi int
 	err := durable.ApplyTableWrites(
 		t.conn.db.txnLog, members, t.conn.db.txnLimits,
 		func(name string) ([]byte, []byte, bool, bool) {
@@ -3314,7 +3301,8 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 					wi++
 					return target.id[:], target.document, false, true
 				}
-			} else if state := byName[name]; state != nil {
+			} else {
+				state := dirty[di].state
 				for wi < state.writes.count() {
 					key, entry := state.writes.at(wi)
 					wi++
@@ -3326,6 +3314,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 					}
 					return byteview.Bytes(key), entry.document(), false, true
 				}
+				di++
 			}
 			wi = 0
 			return nil, nil, false, false
@@ -3334,7 +3323,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	for i := range dirty {
 		name := dirty[i].name
 		collection := dirty[i].table.collection
-		if collectionMutationPublished(collection, before[name], err) {
+		if collectionMutationPublished(collection, dirty[i].before, err) {
 			dirty[i].table.conflicts.recordTransaction(dirty[i].state)
 			t.conn.db.hnswOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)
 			t.conn.db.sidecarsOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)

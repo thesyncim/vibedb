@@ -166,7 +166,7 @@ func TestColumnarDecisionSyncReopen(t *testing.T) {
 	defer core.close()
 	db := stdsql.OpenDB(&dbConnector{db: core})
 	defer db.Close()
-	for _, q := range []string{"CREATE TABLE a (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE b (id BIGINT PRIMARY KEY)", "INSERT INTO a (id) VALUES (0)", "INSERT INTO b (id) VALUES (0)"} {
+	for _, q := range []string{"CREATE TABLE a (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE b (id BIGINT PRIMARY KEY)", "INSERT INTO a (id) VALUES (0)", "INSERT INTO b (id) VALUES (0)", "CREATE TABLE idle (id BIGINT PRIMARY KEY)", "INSERT INTO idle (id) VALUES (0)"} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
@@ -192,6 +192,9 @@ func TestColumnarDecisionSyncReopen(t *testing.T) {
 	if _, err = db.Exec("INSERT INTO a (id) VALUES (2)"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatal("unfenced write", err)
 	}
+	if _, err = db.Exec("INSERT INTO idle (id) VALUES (2)"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatal("unfenced nonparticipant", err)
+	}
 	db.Close()
 	core.close()
 	reopened, err := stdsql.Open("vibedb", path)
@@ -204,6 +207,7 @@ func TestColumnarDecisionSyncReopen(t *testing.T) {
 		t.Fatal(count, err)
 	}
 	assertTableCount(t, reopened, "b", count)
+	assertTableCount(t, reopened, "idle", 1)
 }
 
 func TestColumnarMixedMutationOneGeneration(t *testing.T) {
@@ -275,11 +279,26 @@ func BenchmarkColumnarPairCommit(b *testing.B) {
 }
 
 func BenchmarkColumnarCommitOnly(b *testing.B) {
+	benchmarkColumnarCommitOnly(b, 0)
+}
+
+func BenchmarkColumnarCommitWideCatalog(b *testing.B) {
+	benchmarkColumnarCommitOnly(b, 12)
+}
+
+func benchmarkColumnarCommitOnly(b *testing.B, unrelated int) {
 	s := pagedProcedureSession(b, true, 0)
 	ctx := b.Context()
 	for _, q := range []string{"CREATE TABLE untouched_col (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE first_col (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE second_col (id BIGINT PRIMARY KEY) USING columnar"} {
 		if _, err := s.Exec(ctx, q); err != nil {
 			b.Fatal(err)
+		}
+	}
+	for i := range unrelated {
+		for _, q := range []string{"CREATE TABLE spare_%d (id BIGINT PRIMARY KEY) USING columnar", "INSERT INTO spare_%d VALUES (1)"} {
+			if _, err := s.Exec(ctx, fmt.Sprintf(q, i)); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 	stage := func(id int64) {

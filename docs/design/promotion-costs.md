@@ -637,3 +637,20 @@ two Go processors exclude network and TLS costs.
 `TestStreamedMirrorTail` interrupts a transfer during the body and
 digest, flips bytes in a named frame, and reopens a mirror that stopped
 after writing the body. The last complete position survives each case.
+
+## Commit cost with unrelated tables
+
+`BenchmarkColumnarCommitWideCatalog` inserts one row into each of two
+columnar tables per transaction. Twelve other tables already contain
+data. Only `Commit` is timed. The comparison uses 300 commits per case
+on an Apple M4 Max with SIMD and `GOMAXPROCS=2`, starting from
+`c98a4ef59`. Both versions sync the same decision log.
+
+| Other populated tables | Before | Participants only | Before B/op | After B/op |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 20.65 ms | 18.75 ms | 1,478 | 1,465 |
+| 12 | 22.98 ms | 23.39 ms | 2,572 | 1,463 |
+
+The extra tables no longer require batches at commit. Timing varied under
+host load. Both new runs reported zero allocations per operation after
+rounding, but immutable storage publications still consume heap.
