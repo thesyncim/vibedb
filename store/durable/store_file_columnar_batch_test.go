@@ -531,3 +531,83 @@ func TestColumnarTypedSplitMixedBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarOrderedAppendBitmap(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "ordered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	opts := Options{Durability: DurabilitySync, MaxBatchDocuments: 128, ColumnarCols: []columnbatch.ColSpec{
+		{Name: "n", Type: columnbatch.TypeInt64}, {Name: "f", Type: columnbatch.TypeFloat64}, {Name: "flag", Type: columnbatch.TypeBool},
+	}}
+	c, err := Create(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { c.Close() }()
+	key := func(i int) []byte { return fmt.Appendf(nil, "k%03d", i) }
+	doc := func(i int) []byte {
+		if i < 63 || i == 65 {
+			return []byte(`{"n":null,"f":null,"flag":null}`)
+		}
+		return fmt.Appendf(nil, `{"n":%d,"f":%d.5,"flag":%t}`, i, i, i%2 == 0)
+	}
+	write := func(start, end int, invalid bool) error {
+		return c.Update(func(b *WriteBatch) error {
+			for i := start; i < end; i++ {
+				if err := b.Put(key(i), doc(i)); err != nil {
+					return err
+				}
+			}
+			if invalid {
+				return b.Put(key(end), []byte(`{"n":"bad"}`))
+			}
+			return nil
+		})
+	}
+	if err := write(0, 63, false); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if err := write(63, 66, true); err == nil {
+		t.Fatal("accepted invalid tail")
+	}
+	if found, err := c.ContainsKey(key(63)); err != nil || found {
+		t.Fatal("failed tail published", found, err)
+	}
+	for _, span := range [][2]int{{63, 64}, {64, 67}, {67, 130}} {
+		if err := write(span[0], span[1], false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	if err := snap.RangeRaw(func(k, v []byte) error {
+		if !bytes.Equal(k, key(n)) || !jsonEqualBytes(t, v, doc(n)) {
+			return fmt.Errorf("snapshot row %d: %s %s", n, k, v)
+		}
+		n++
+		return nil
+	}); err != nil || n != 63 {
+		t.Fatal(n, err)
+	}
+	snap.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = reopened
+	for i := range 130 {
+		v, ok, err := c.AppendRaw(nil, key(i))
+		if err != nil || !ok || !jsonEqualBytes(t, v, doc(i)) {
+			t.Fatalf("row %d: %s %v", i, v, err)
+		}
+	}
+}

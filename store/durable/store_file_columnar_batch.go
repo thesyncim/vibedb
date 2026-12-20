@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -583,27 +584,39 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	defer scratch.release()
 	existingBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(existingBatch)
-	mergedBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(mergedBatch)
-
 	if err := c.decodeColumnarBatchSource(leafLease, leaf.resident.Bucket, scratch, existingBatch); err != nil {
 		return nil, err
 	}
 	existingKeys := scratch.existing
 
 	cols := c.options.ColumnarCols
-	mergedBatch.ResetSchema(cols...)
 	needed := min(storeio.ColumnarPrimaryLeafMaxRows, len(existingKeys)+(leaf.mutationEnd-leaf.mutationAt))
-	if cap(scratch.merged) < needed {
-		scratch.merged = make([][]byte, min(storeio.ColumnarPrimaryLeafMaxRows, max(needed, 2*cap(scratch.merged))))
-	}
-	scratch.merged = scratch.merged[:needed]
-	mergedKeys := scratch.merged[:0]
-
 	var textBuf []byte
 	applied := 0
 	ei := 0
 	mi := leaf.mutationAt
+	var mergedKeys [][]byte
+	mergedBatch := existingBatch
+	// Mutations are sorted. When the first key follows the entire leaf,
+	// append directly to private decoder storage. Keep dictionary and
+	// variable-width columns on the normalizing merge path.
+	if len(existingKeys) > 0 && mi < leaf.mutationEnd &&
+		bytes.Compare(existingKeys[len(existingKeys)-1], c.batchPrimaryMutations[mi].key) < 0 &&
+		canExtendColumnarBatch(existingBatch, cols, len(existingKeys)) {
+		ei = len(existingKeys)
+		mergedKeys = slices.Grow(existingKeys, needed-ei)
+		// release must clear borrowed mutation keys even on an early split.
+		scratch.existing = mergedKeys[:needed]
+	} else {
+		mergedBatch = columnbatch.GetBatch()
+		defer columnbatch.PutBatch(mergedBatch)
+		mergedBatch.ResetSchema(cols...)
+		if cap(scratch.merged) < needed {
+			scratch.merged = make([][]byte, min(storeio.ColumnarPrimaryLeafMaxRows, max(needed, 2*cap(scratch.merged))))
+		}
+		scratch.merged = scratch.merged[:needed]
+		mergedKeys = scratch.merged[:0]
+	}
 	for ei < len(existingKeys) || mi < leaf.mutationEnd {
 		// Split before appending beyond the typed batch. A trailing
 		// delete that consumes no output row can still finish in place.
@@ -1030,4 +1043,26 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		return scratch, nil
 	}
 	return scratch, err
+}
+
+func canExtendColumnarBatch(b *columnbatch.Batch, cols []columnbatch.ColSpec, rows int) bool {
+	if b.Rows != rows || b.HasSel || len(b.Cols) != len(cols) {
+		return false
+	}
+	for i, spec := range cols {
+		col := &b.Cols[i]
+		if col.Rows != rows || col.Type != spec.Type {
+			return false
+		}
+		switch spec.Type {
+		case columnbatch.TypeBool, columnbatch.TypeFloat64, columnbatch.TypeInt64:
+		case columnbatch.TypeDecimal:
+			if col.Scale != spec.Scale {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

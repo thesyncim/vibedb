@@ -492,7 +492,14 @@ go test ./sql/driver -run '^$' -bench '^BenchmarkColumnarPairCommit$' -benchmem 
 go test ./sql/driver -run '^$' -bench '^BenchmarkColumnarCommitOnly$' -benchmem -cpu 2 -benchtime 300x -count 3
 ```
 
-The earlier path could expose a partial transaction after a failure.
+Ordered inserts into a leaf of fixed-width columns now extend the decoded
+batch directly. Over three paired runs of 300 commits, the median fell
+from 1,691 to 1,476 B/op and from 9.56 to 9.37 ms. The timing ranges
+overlap. Updates within the leaf and variable-width columns still use
+the general merge. Both paths rebuild the encoded leaf and run the same
+durability checks.
+
+The earlier separate-write path could expose a partial transaction after a failure.
 The shared path waits for every prepare sync before writing the decision.
 The timing depends on storage latency and excludes replication.
 
