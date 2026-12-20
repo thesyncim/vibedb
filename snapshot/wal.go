@@ -382,19 +382,23 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 	if e != nil {
 		return e
 	}
-	var out *os.File
+	// The private directory is never published until every touched file
+	// has synced. Keep a bounded set open across interleaved frames so
+	// alternating journals do not force a barrier for every record.
+	var files [4]replayTarget
+	next := 0
 	defer func() {
-		if out != nil {
-			out.Close()
+		for i := range files {
+			if f := files[i].file; f != nil {
+				_ = f.Close()
+			}
 		}
 	}()
-	var target string
-	var fileSize int64
 	patch := func(name string, off int64, size uint64, payload []byte) error {
 		flags := os.O_RDWR
 		if name == "txn.vtm" {
 			if size != 0 {
-				if off != 0 || size > storeio.TxnMarkerMaxCapacityBytes+2*storeio.TxnMarkerHeaderSize || size < uint64(len(payload)) || target == name {
+				if off != 0 || size > storeio.TxnMarkerMaxCapacityBytes+2*storeio.TxnMarkerHeaderSize || size < uint64(len(payload)) {
 					return errWAL
 				}
 				flags |= os.O_CREATE | os.O_EXCL
@@ -402,39 +406,48 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		} else if _, ok := m.Files[name]; !ok || !validJournal(name) {
 			return errWAL
 		}
-		if target != name {
-			if out != nil {
-				if e = errors.Join(out.Sync(), out.Close()); e != nil {
-					return e
+		var target *replayTarget
+		for i := range files {
+			if files[i].name == name && files[i].file != nil {
+				if flags&os.O_EXCL != 0 {
+					return errWAL
 				}
+				target = &files[i]
+				break
 			}
-			out, e = os.OpenFile(filepath.Join(dir, name), flags, 0600)
-			if e != nil {
-				return e
+		}
+		if target == nil {
+			target = &files[next]
+			next = (next + 1) % len(files)
+			if err := target.finish(); err != nil {
+				return err
 			}
-			target = name
-			// Only this restore owns the private copy and changes its size.
-			info, err := out.Stat()
+			f, err := os.OpenFile(filepath.Join(dir, name), flags, 0600)
 			if err != nil {
 				return err
 			}
-			fileSize = info.Size()
+			target.name, target.file = name, f
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			target.size = info.Size()
 		}
 		if size != 0 && name != "txn.vtm" {
-			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(fileSize) || size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
+			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(target.size) || size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
 				return errWAL
 			}
 		}
 		if size != 0 {
-			if e = out.Truncate(int64(size)); e != nil {
+			if e = target.file.Truncate(int64(size)); e != nil {
 				return e
 			}
-			fileSize = int64(size)
+			target.size = int64(size)
 		}
-		if off < 0 || off > fileSize-int64(len(payload)) {
+		if off < 0 || off > target.size-int64(len(payload)) {
 			return errWAL
 		}
-		if _, e = out.WriteAt(payload, off); e != nil {
+		if _, e = target.file.WriteAt(payload, off); e != nil {
 			return e
 		}
 		return nil
@@ -458,7 +471,21 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 			return e
 		}
 		b := l.buf
-		name := string(b[walHeader : walHeader+int(binary.LittleEndian.Uint16(b[48:]))])
+		rawName := b[walHeader : walHeader+int(binary.LittleEndian.Uint16(b[48:]))]
+		// The input buffer changes on the next read. Borrow a matching
+		// owned name or copy once when opening a different journal.
+		var name string
+		if len(rawName) > 0 {
+			for i := range files {
+				if string(rawName) == files[i].name {
+					name = files[i].name
+					break
+				}
+			}
+			if name == "" {
+				name = string(rawName)
+			}
+		}
 		payload := b[walHeader+len(name) : len(b)-32]
 		off := int64(binary.LittleEndian.Uint64(b[40:]))
 
@@ -482,8 +509,28 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 		l.advance()
 	}
-	if l.pos.End != want.End || (!latest && l.pos != want) || out == nil {
+	if l.pos.End != want.End || (!latest && l.pos != want) || files[0].file == nil {
 		return errWAL
 	}
-	return out.Sync()
+	for i := range files {
+		if err := files[i].finish(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type replayTarget struct {
+	name string
+	file *os.File
+	size int64
+}
+
+func (t *replayTarget) finish() error {
+	if t.file == nil {
+		return nil
+	}
+	f := t.file
+	*t = replayTarget{}
+	return errors.Join(f.Sync(), f.Close())
 }

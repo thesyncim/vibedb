@@ -544,6 +544,26 @@ compares both restored files with the originals. `TestJournalCursorSpool`
 exercises publisher capture from two durable tables. `TestOversizedWALRecovery`
 covers interrupted reads, checksum corruption and a torn final write.
 
+### Replaying alternating journals
+
+Restore patches a private directory. It keeps up to four destination
+files open and syncs each one before eviction or before the restore can
+publish. Failed replay discards the private directory. This optimization
+does not change how often the source syncs a commit.
+
+`BenchmarkAlternatingJournalReplay` replays 32 synthetic 512-byte writes
+alternating between two journals. These are medians of three paired runs
+of five iterations on an Apple M4 Max with two Go processors. The timer
+includes destination syncs and excludes opening the database.
+
+| Physical replay | Time | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Reopen on every switch | 197.03 ms | 19,233 | 201 |
+| Keep both journals open | 10.40 ms | 2,673 | 21 |
+
+`TestAlternatingJournalReplay` also checks every patch across nine
+journals to exercise eviction and reopening.
+
 ### Replaying an oversized cut
 
 `BenchmarkLargeJournalReplay` applies two synthetic 12.5 MiB raw
