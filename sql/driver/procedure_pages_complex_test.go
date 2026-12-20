@@ -3,6 +3,7 @@ package driver
 import "testing"
 
 const (
+	cursorScalar    = "SELECT n+2 AS v FROM cursor_input WHERE n % 3 = 1"
 	cursorLead      = "SELECT id, lead(n,80,-1) OVER (ORDER BY id) AS future_n FROM cursor_input ORDER BY id"
 	cursorUnordered = "SELECT row_number() OVER () AS rn FROM cursor_input LIMIT 69 OFFSET 63"
 	cursorTotals    = "SELECT count(*),sum(n) FROM cursor_input WHERE n >= 3"
@@ -22,7 +23,7 @@ func prepareComplexOpen(t testing.TB, s *Session, sel string) {
 
 func TestProcedurePagedComplexOpen(t *testing.T) {
 	for _, disk := range []bool{false, true} {
-		for _, sel := range []string{cursorLead, cursorUnordered, cursorTotals, cursorGroups} {
+		for _, sel := range []string{cursorLead, cursorUnordered, cursorTotals, cursorGroups, cursorScalar} {
 			t.Run(sel, func(t *testing.T) {
 				s := pagedProcedureSession(t, disk, 192)
 				ctx := t.Context()
@@ -41,6 +42,8 @@ func TestProcedurePagedComplexOpen(t *testing.T) {
 				defer c.Close()
 				n := 1
 				switch sel {
+				case cursorScalar:
+					n = 64
 				case cursorLead:
 					n = 192
 				case cursorUnordered:
@@ -57,6 +60,8 @@ func TestProcedurePagedComplexOpen(t *testing.T) {
 						}
 					}
 					switch sel {
+					case cursorScalar:
+						check(0, i*3+3)
 					case cursorLead:
 						check(0, i)
 						if i+80 < n {
@@ -86,7 +91,7 @@ func BenchmarkProcedurePagedComplexOpen(b *testing.B) {
 	for _, tc := range []struct {
 		name, sel string
 		count     int
-	}{{"lead", cursorLead, 1024}, {"rowNumber", cursorUnordered, 69}, {"aggregate", cursorTotals, 1}, {"distinct", "SELECT DISTINCT n FROM cursor_input", 1024}} {
+	}{{"scalar", cursorScalar, 341}, {"lead", cursorLead, 1024}, {"rowNumber", cursorUnordered, 69}, {"aggregate", cursorTotals, 1}, {"distinct", "SELECT DISTINCT n FROM cursor_input", 1024}} {
 		b.Run(tc.name, func(b *testing.B) {
 			s := pagedProcedureSession(b, false, 1024)
 			ctx := b.Context()

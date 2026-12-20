@@ -15,14 +15,6 @@ var ErrPagesUnsupported = errors.New("vibedb: statement has no resumable page fo
 
 var errPageInputFull = errors.New("vibedb: page input full")
 
-type pagesMode uint8
-
-const (
-	pagesScan pagesMode = iota + 1
-	pagesOrder
-	pagesGroups
-)
-
 // ReplicatedPages is a pull-based, resumable page producer for one prepared
 // single-table SELECT over a replicated read session. Each Next reads at
 // most one input page from the borrowed snapshot, strictly after the last
@@ -55,62 +47,14 @@ type ReplicatedPages struct {
 // read), and a row-wise projection, a global sort or a paged aggregate whose
 // state survives a page boundary.
 func (s *stmt) pagesEligible(state *txTable) (pagesMode, bool) {
-	if s.tree == nil || s.tree.Kind != ast.KindSelect || s.pointCandidate || s.views != nil || s.query == nil ||
-		s.query.RequiresCatalog() || s.explain || state == nil || state.snapshot == nil || state.truncated ||
-		state.writes.count() != 0 || state.incarnation == nil || state.incarnation.isColumnar() {
+	if state == nil || state.snapshot == nil || state.truncated || state.writes.count() != 0 || state.incarnation == nil || state.incarnation.isColumnar() {
 		return 0, false
 	}
-	t := s.tree.Select
-	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !s.query.CanPageAggregate()) || t.LockMode != ast.RowLockNone ||
-		len(t.From) != 1 || t.From[0].Kind != ast.RelationTable || t.From[0].Query != nil || t.Correlation != nil ||
-		len(t.Windows) != 0 || s.query.CanPageWindow() ||
-		serializableExprHasSubquery(t.Where) || serializableExprHasSubquery(t.Having) {
+	mode, ok := s.singleTablePages()
+	if mode == pagesWindow {
 		return 0, false
 	}
-	for i := range t.Columns {
-		if t.Columns[i].Window != nil || serializableScalarHasSubquery(t.Columns[i].Scalar) {
-			return 0, false
-		}
-	}
-	for i := range t.OrderBy {
-		if serializableScalarHasSubquery(t.OrderBy[i].Scalar) {
-			return 0, false
-		}
-	}
-	switch {
-	case s.query.CanPageAggregate():
-		return pagesGroups, true
-	case len(t.GroupBy) != 0 || t.Having != nil:
-		return 0, false
-	}
-	for i := range t.Columns {
-		if t.Columns[i].Agg != ast.AggNone || scalarHasAggregate(t.Columns[i].Scalar) {
-			return 0, false
-		}
-	}
-	if len(t.OrderBy) != 0 {
-		if !s.query.CanPageOrder() {
-			return 0, false
-		}
-		return pagesOrder, true
-	}
-	return pagesScan, true
-}
-
-func scalarHasAggregate(e *ast.ScalarExpr) bool {
-	if e == nil {
-		return false
-	}
-	if e.Kind == ast.ScalarAggregate || e.Agg != ast.AggNone ||
-		scalarHasAggregate(e.Left) || scalarHasAggregate(e.Right) || scalarHasAggregate(e.Else) {
-		return true
-	}
-	for i := range e.Whens {
-		if scalarHasAggregate(e.Whens[i].Match) || scalarHasAggregate(e.Whens[i].Result) {
-			return true
-		}
-	}
-	return false
+	return mode, ok
 }
 
 // OpenPages binds values and prepares dst to produce this statement's rows

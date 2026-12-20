@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
+	ast "github.com/thesyncim/vibedb/sql"
 )
 
 func cursorStrings(c *query.Cursor, columns int, dst []string) []string {
@@ -34,6 +35,7 @@ func TestReplicatedPagesMatchMaterialized(t *testing.T) {
 		{"SELECT DISTINCT source_id, target_id FROM docs ORDER BY target_id DESC, source_id", true},
 		{"SELECT DISTINCT source_id,target_id FROM docs", false},
 		{"SELECT id FROM docs WHERE source_id % 3 = 1", false},
+		{"SELECT source_id+2 AS v FROM docs WHERE source_id % 3 = 1", false},
 		{"SELECT id FROM docs LIMIT 40 OFFSET 9", false},
 		{"SELECT id, target_id FROM docs ORDER BY target_id DESC, id", true},
 		{"SELECT id FROM docs ORDER BY id DESC LIMIT 65 OFFSET 7", true},
@@ -106,5 +108,31 @@ func TestReplicatedPagesRefusesUnresumableShapes(t *testing.T) {
 		if err := p.OpenPages(t.Context(), nil, &pages); err != ErrPagesUnsupported {
 			t.Fatalf("%s: got %v", stmt, err)
 		}
+	}
+}
+
+func BenchmarkSingleTablePages(b *testing.B) {
+	p, _ := partialCursorInput(b, "SELECT source_id+2 AS v FROM docs WHERE source_id % 3 = 1")
+	b.ReportAllocs()
+	for b.Loop() {
+		if mode, ok := p.statement.singleTablePages(); !ok || mode != pagesScan {
+			b.Fatal(mode, ok)
+		}
+	}
+}
+
+func TestPagePlanNestedAggregate(t *testing.T) {
+	p, _ := partialCursorInput(t, "SELECT source_id FROM docs")
+	s := p.statement
+	st := s.tree.Select
+	expr := &ast.ScalarExpr{Whens: []ast.ScalarWhen{{Predicate: &ast.Expr{Kids: []*ast.Expr{{ScalarRight: &ast.ScalarExpr{Kind: ast.ScalarAggregate}}}}}}}
+	st.OrderBy = []ast.OrderTerm{{Scalar: expr}}
+	if _, ok := s.singleTablePages(); ok {
+		t.Fatal("aggregate sort key accepted")
+	}
+	st.OrderBy = nil
+	st.Columns[0].Scalar = expr
+	if _, ok := s.singleTablePages(); ok {
+		t.Fatal("aggregate CASE predicate accepted")
 	}
 }

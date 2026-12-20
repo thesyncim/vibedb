@@ -41,27 +41,8 @@ func pageCursorPredicate(e *ast.Expr) bool {
 }
 
 func (s *stmt) pageCursorEligible() bool {
-	if s.tree == nil || s.tree.Kind != ast.KindSelect || s.pointCandidate || s.views != nil || s.query == nil || s.query.RequiresCatalog() || s.explain {
-		return false
-	}
-	t := s.tree.Select
-	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !s.query.CanPageAggregate()) || t.LockMode != ast.RowLockNone ||
-		len(t.From) != 1 || t.From[0].Kind != ast.RelationTable || t.From[0].Query != nil || t.Correlation != nil ||
-		!pageCursorPredicate(t.Where) {
-		return false
-	}
-	if s.query.CanPageAggregate() || s.query.CanPageWindow() {
-		return true
-	}
-	if len(t.Windows) != 0 || len(t.GroupBy) != 0 || t.Having != nil {
-		return false
-	}
-	for _, c := range t.Columns {
-		if c.Path == nil || c.Agg != ast.AggNone || c.Scalar != nil || c.Window != nil {
-			return false
-		}
-	}
-	return len(t.OrderBy) == 0 || s.query.CanPageOrder()
+	_, ok := s.singleTablePages()
+	return ok
 }
 
 // One synchronous page producer per prepared procedure. All source and

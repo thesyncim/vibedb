@@ -169,6 +169,14 @@ before any row reaches the client.
 
 ### Shard cursors
 
+Local procedure cursors and replicated reads share the rules for choosing
+a single-table scan, ordered scan, grouped aggregate or window. For example,
+a scan can project `n + 2` on each page. An aggregate inside a `CASE`
+condition needs the complete group before evaluating that condition.
+Each reader also checks whether it can preserve its snapshot across pages.
+These rules apply within one input and do not guarantee that the gateway
+can combine results from several shards incrementally.
+
 A shard serves a large reply in pages from one cursor. The statement
 first runs on the ordinary executor, with shard indexes and cached plans,
 within its reply tier and without spilling. A reply that fits returns

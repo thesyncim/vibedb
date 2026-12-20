@@ -299,12 +299,15 @@ change its rows. Paging limits the input held during `OPEN`. It does
 not defer the query until `FETCH`.
 
 - Eligible local projections, aggregates and windows read pages of up to
-  64 rows. A page also flushes when its input reaches 64 KiB. Ordering
+  64 rows. A page also flushes when its input reaches 64 KiB.
+  A projection such as `SELECT n + 2 FROM t WHERE n % 3 = 1` can
+  evaluate each page independently. Ordering
   can spill sorted runs. For simple `GROUP BY` queries, VibeDB combines
   partial counts, sums, averages and extrema by key, applies `HAVING`
   and writes the result in pages. A plain `SELECT DISTINCT a, b FROM t`
   groups by the projected columns and removes duplicates across pages.
-  Computed expressions, ordering and pagination prevent this optimization.
+  You can order the distinct rows by projected columns. Computed keys,
+  `LIMIT` and `OFFSET` prevent this optimization.
   The [group spill threshold](limits.md#query-sql-and-pgwire)
   limits the estimated size of each batch. Merging needs extra space for
   input buffers, keys and numeric state. Each merge level packs up to 32 sorted
