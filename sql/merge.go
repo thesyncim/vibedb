@@ -213,7 +213,106 @@ func (p *Parser) parseMerge() error {
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
+	if err := p.checkMergeTargets(); err != nil {
+		return err
+	}
 	p.merge.Params = p.params
+	return nil
+}
+
+// checkMergeExpressionPaths binds the column references of the ON condition
+// and the WHEN clauses to the declared target and source tables. A derived
+// source binds any name.
+func (p *Parser) checkMergeExpressionPaths() error {
+	targetAlias := p.merge.TargetAlias
+	if targetAlias == "" {
+		targetAlias = p.merge.TargetTable
+	}
+	from := [2]TableRef{{Kind: RelationTable, Name: p.merge.TargetTable, Alias: targetAlias}}
+	if p.merge.SourceTable != "" {
+		sourceAlias := p.merge.SourceAlias
+		if sourceAlias == "" {
+			sourceAlias = p.merge.SourceTable
+		}
+		from[1] = TableRef{Kind: RelationTable, Name: p.merge.SourceTable, Alias: sourceAlias}
+	} else {
+		from[1] = TableRef{Kind: RelationDerived, Alias: p.merge.SourceAlias}
+	}
+	for i := range p.pending {
+		entry := &p.pending[i]
+		path := entry.path
+		if path == nil || entry.documentRoot || len(path.Segments) == 0 || path.Segments[0].IsIndex {
+			continue
+		}
+		if entry.eligible && len(path.Segments) > 1 && !path.Segments[1].IsIndex {
+			qualified := false
+			for j := range from {
+				if from[j].Alias != entry.qualifier {
+					continue
+				}
+				qualified = true
+				declaration, err := p.lookupDeclared(&from[j], path.Segments[1].Key)
+				if err != nil {
+					return err
+				}
+				if declaration == ColumnUndeclared {
+					return newUndefinedColumnError(p.lx.src, path.Pos, entry.qualifier, path.Segments[1].Key)
+				}
+			}
+			if qualified {
+				continue
+			}
+		}
+		name := path.Segments[0].Key
+		owner, declared, unchecked, err := p.declaredOwner(from[:], len(from), name)
+		if err != nil {
+			return err
+		}
+		switch {
+		case owner >= 0, unchecked:
+		case declared > 1:
+			return newAmbiguousColumnReferenceError(p.lx.src, path.Pos, name)
+		case declared == 0 && entry.eligible && len(path.Segments) > 1:
+			return newMissingFromEntryError(p.lx.src, path.Pos, entry.qualifier)
+		case declared == 0:
+			return newUndefinedColumnError(p.lx.src, path.Pos, "", name)
+		}
+	}
+	return nil
+}
+
+// checkMergeTargets binds every SET and INSERT target column of the WHEN
+// clauses to the target's declared columns.
+func (p *Parser) checkMergeTargets() error {
+	if p.binding.catalog == nil {
+		return nil
+	}
+	ref := TableRef{Kind: RelationTable, Name: p.merge.TargetTable}
+	if err := p.checkMergeExpressionPaths(); err != nil {
+		return err
+	}
+	for i := range p.merge.Clauses {
+		clause := &p.merge.Clauses[i]
+		for j := range clause.Assignments {
+			assignment := &clause.Assignments[j]
+			declaration, err := p.lookupDeclared(&ref, assignment.Column)
+			if err != nil {
+				return err
+			}
+			if declaration == ColumnUndeclared {
+				return newUndefinedTargetColumnError(p.lx.src, assignment.Pos, p.merge.TargetTable, assignment.Column)
+			}
+		}
+		for _, column := range clause.Columns {
+			declaration, err := p.lookupDeclared(&ref, column)
+			if err != nil {
+				return err
+			}
+			if declaration == ColumnUndeclared {
+				return newUndefinedTargetColumnError(p.lx.src, clause.Pos, p.merge.TargetTable, column)
+			}
+		}
+	}
 	return nil
 }
 

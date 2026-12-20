@@ -2723,6 +2723,11 @@ func (p *Parser) parseSubqueryScopedInternal(
 	p.nested.used++
 	child.cancel = p.cancel
 	child.binding = p.binding
+	if p.deferResolve {
+		// The enclosing SELECT-list subquery is parsed again once the outer
+		// FROM is known; only that pass can bind outer references.
+		child.binding = columnBinding{}
+	}
 	child.funcResolver = p.funcResolver
 	child.hiddenMutationTable = p.hiddenMutationTable
 	child.hiddenMutationAlias = p.hiddenMutationAlias
@@ -2842,7 +2847,7 @@ func (p *Parser) resolveDeferredSelectSubqueries() error {
 	}
 	for i := range p.nested.deferredSelect {
 		ds := p.nested.deferredSelect[i]
-		if ds.sub.Set == nil {
+		if ds.sub.Set == nil && (ds.child.nested == nil || ds.child.nested.used == 0) {
 			capture := p.beginPredicateCorrelation()
 			capture.pos = ds.start
 			childState := ds.child.correlationState()
@@ -2857,9 +2862,10 @@ func (p *Parser) resolveDeferredSelectSubqueries() error {
 			shiftSelectPositions(ds.sub, ds.start)
 			ds.sub.Correlation = p.finishCorrelationCapture(capture, false, false)
 		} else {
-			// A set operation resolves each operand while parsing, so it is
-			// parsed again now that the outer FROM scope is known; the first
-			// pass only fixed its syntax and placeholder count.
+			// A set operation, like a nested subquery, resolves while it is
+			// parsed, so the subquery is parsed again now that the outer FROM
+			// scope is known; the first pass only fixed its syntax and
+			// placeholder count.
 			capture := p.beginPredicateCorrelation()
 			capture.pos = ds.start
 			paramBase, params := ds.sub.ParamBase, ds.sub.Params
@@ -2898,6 +2904,20 @@ func (p *Parser) rebaseSubqueryError(err error, start int) error {
 			p.lx.src, start+invalidTable.Pos,
 			invalidTable.Table, invalidTable.Alias,
 		)
+	}
+	// A child binder returns these unwrapped; a type switch keeps the
+	// rejection path free of the allocations errors.As targets would cost.
+	switch bound := err.(type) {
+	case *UndefinedColumnError:
+		rebased := *bound
+		rebased.ParseError = parseErrorAt(p.lx.src, start+bound.Pos, bound.Msg)
+		return &rebased
+	case *MissingFromEntryError:
+		return newMissingFromEntryError(p.lx.src, start+bound.Pos, bound.Table)
+	case *AmbiguousColumnError:
+		rebased := *bound
+		rebased.ParseError = parseErrorAt(p.lx.src, start+bound.Pos, bound.Msg)
+		return &rebased
 	}
 	var qualifiedTarget *QualifiedAssignmentTargetError
 	if errors.As(err, &qualifiedTarget) {

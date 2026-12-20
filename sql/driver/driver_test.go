@@ -787,7 +787,7 @@ func TestPrimaryKeyScalarFamiliesRemainDistinct(t *testing.T) {
 
 func TestStringPrimaryKeyUsesDecodedJSONIdentity(t *testing.T) {
 	db := openTestDB(t)
-	if _, err := db.Exec(`CREATE TABLE docs (id STRING PRIMARY KEY)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE docs (id STRING PRIMARY KEY, value STRING)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(

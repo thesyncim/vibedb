@@ -777,6 +777,11 @@ scanned:
 	child := s.owner.nextSetLeafParser()
 	child.cancel = s.owner.cancel
 	child.binding = s.owner.binding
+	if s.owner.deferResolve {
+		// A set operation authored in a SELECT list is parsed again once the
+		// outer FROM is known; only that pass can bind outer references.
+		child.binding = columnBinding{}
+	}
 	child.funcResolver = s.owner.funcResolver
 	child.hiddenMutationTable = s.owner.hiddenMutationTable
 	child.hiddenMutationAlias = s.owner.hiddenMutationAlias

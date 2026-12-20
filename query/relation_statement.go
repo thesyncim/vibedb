@@ -1,7 +1,6 @@
 package query
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 
@@ -12,10 +11,10 @@ import (
 var (
 	// ErrUndefinedColumn classifies a reference that names no output column of
 	// a derived relation.
-	ErrUndefinedColumn = errors.New("query: undefined column")
+	ErrUndefinedColumn = sqlast.ErrUndefinedColumn
 	// ErrAmbiguousColumn classifies a reference that matches more than one
 	// output column of a derived relation.
-	ErrAmbiguousColumn = errors.New("query: ambiguous column")
+	ErrAmbiguousColumn = sqlast.ErrAmbiguousColumn
 )
 
 // RelationColumnError reports name resolution against a derived relation or

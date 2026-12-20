@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -11,9 +12,27 @@ import (
 
 // Bind against the same immutable declarations as the routing plan. Borrow
 // their columns in DDL order without cloning discovery metadata on each parse.
-type gatewayColumnResolver struct{ snapshot *Snapshot }
+//
+// With a session, names bind against what that session sees: a temporary
+// table shadows a cluster table and is bound by the session's own engine, and
+// a transaction that ran DDL binds against its staged catalog.
+type gatewayColumnResolver struct {
+	snapshot *Snapshot
+	session  *postgresSession
+}
 
 func (r gatewayColumnResolver) columns(name string) []driver.ColumnInfo {
+	if r.session != nil {
+		if r.session.isTempTableRef(name) {
+			return nil
+		}
+		if ddl := r.session.txDDL; ddl != nil {
+			return ddl.shadowTables[name].Columns
+		}
+	}
+	if r.snapshot == nil {
+		return nil
+	}
 	tables := r.snapshot.replicatedTableDeclarations
 	i, ok := slices.BinarySearchFunc(tables, name, func(t replicatedTableDeclaration, key string) int {
 		return strings.Compare(t.declaration.Table, key)
@@ -24,7 +43,16 @@ func (r gatewayColumnResolver) columns(name string) []driver.ColumnInfo {
 	return tables[i].info.Columns
 }
 
+// sessionLocal reports that star expansion is left to the session's own
+// execution path (temporary tables or staged DDL).
+func (r gatewayColumnResolver) sessionLocal() bool {
+	return r.session != nil && (r.session.txDDL != nil || r.session.hasActiveTempTables())
+}
+
 func (r gatewayColumnResolver) AppendTableColumns(_ context.Context, dst []string, name string) ([]string, error) {
+	if r.sessionLocal() {
+		return dst, nil
+	}
 	base := len(dst)
 	for _, col := range r.columns(name) {
 		if len(col.Path) <= 1 || col.Path[0] != '/' || strings.Contains(col.Path[1:], "/") {
@@ -35,36 +63,81 @@ func (r gatewayColumnResolver) AppendTableColumns(_ context.Context, dst []strin
 	return dst, nil
 }
 
-func (r gatewayColumnResolver) ResolveColumnSource(_ context.Context, from []sqlast.TableRef, column string) (int, error) {
+// LookupColumn is ColumnDeclared when the table declares the top-level
+// column, ColumnUndeclared when its declaration is flat and lacks it, and
+// ColumnUnchecked for an unknown table or a nested (document) declaration.
+func (r gatewayColumnResolver) LookupColumn(_ context.Context, table, column string) (sqlast.ColumnDeclaration, error) {
+	cols := r.columns(table)
+	if len(cols) == 0 {
+		return sqlast.ColumnUnchecked, nil
+	}
 	var buf [128]byte
 	ptr := appendJSONColumnPointer(buf[:0], column)
-	owner := -1
-	for i := range from {
-		if from[i].Kind != sqlast.RelationTable {
-			return -1, nil
+	flat := true
+	for _, col := range cols {
+		if col.Path == string(ptr) {
+			return sqlast.ColumnDeclared, nil
 		}
-		cols := r.columns(from[i].Name)
-		if len(cols) == 0 {
-			return -1, nil
-		}
-		for _, col := range cols {
-			if col.Path == string(ptr) {
-				if owner != -1 {
-					return -1, nil
-				}
-				owner = i
-				break
-			}
+		if len(col.Path) <= 1 || col.Path[0] != '/' || strings.IndexByte(col.Path[1:], '/') >= 0 {
+			flat = false
 		}
 	}
-	return owner, nil
+	if !flat {
+		return sqlast.ColumnUnchecked, nil
+	}
+	return sqlast.ColumnUndeclared, nil
 }
 
 func (s *Snapshot) parseSQL(ctx context.Context, parser *sqlast.Parser, parsed *sqlast.Statement, text string) error {
 	if s == nil || len(s.replicatedTableDeclarations) == 0 {
 		return parser.ParseStatement(parsed, text)
 	}
-	return parser.ParseStatementWithCatalog(ctx, parsed, text, gatewayColumnResolver{s})
+	return parser.ParseStatementWithCatalog(ctx, parsed, text, gatewayColumnResolver{snapshot: s})
+}
+
+// parseStatement binds a client statement against the declarations this
+// session sees. snapshot is the catalog the caller plans with; it is nil when
+// temporary tables or staged DDL make the session's view differ from it.
+//
+// A column added through another gateway may not have reached this one yet.
+// As for a missing table, an undefined column pays for one authenticated
+// catalog refresh and a complete rebind before it is reported. The returned
+// snapshot replaces the caller's when that refresh published a newer one.
+func (s *postgresSession) parseStatement(ctx context.Context, parser *sqlast.Parser, parsed *sqlast.Statement, text string, snapshot *Snapshot) (*Snapshot, error) {
+	err := s.bindStatement(ctx, parser, parsed, text, snapshot)
+	var undefined *sqlast.UndefinedColumnError
+	if err == nil || !errors.As(err, &undefined) || s.txDDL != nil ||
+		s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+		return snapshot, err
+	}
+	executor := s.backend.Executor
+	current := executor.catalog.Current()
+	if current == nil {
+		return snapshot, err
+	}
+	opctx, cancel := context.WithTimeout(ctx, executor.profileFor(ClassInteractive).GlobalDeadline)
+	defer cancel()
+	if refreshErr := executor.refreshAfterCatalogMiss(opctx, current.Generation()); refreshErr != nil {
+		return snapshot, err
+	}
+	if snapshot != nil {
+		snapshot = executor.catalog.Current()
+	}
+	return snapshot, s.bindStatement(ctx, parser, parsed, text, snapshot)
+}
+
+func (s *postgresSession) bindStatement(ctx context.Context, parser *sqlast.Parser, parsed *sqlast.Statement, text string, snapshot *Snapshot) error {
+	if snapshot != nil {
+		return snapshot.parseSQL(ctx, parser, parsed, text)
+	}
+	var current *Snapshot
+	if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+		current = s.backend.Executor.catalog.Current()
+	}
+	if current == nil && s.txDDL == nil {
+		return parser.ParseStatement(parsed, text)
+	}
+	return parser.ParseStatementWithCatalog(ctx, parsed, text, gatewayColumnResolver{snapshot: current, session: s})
 }
 
 // An unexpanded star has one document slot at the gateway. A shard can

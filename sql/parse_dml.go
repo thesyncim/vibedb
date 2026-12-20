@@ -386,6 +386,9 @@ func (p *Parser) parseInsert() error {
 		if err := p.parseInsertColumns(); err != nil {
 			return err
 		}
+		if err := p.checkInsertColumns(); err != nil {
+			return err
+		}
 	}
 	if tokenTextEqual(p.tok, "OVERRIDING") {
 		p.advance()
@@ -480,6 +483,14 @@ func (p *Parser) parseInsert() error {
 			}
 			p.ins.ConflictTarget = path
 			p.ins.ConflictTargets = targets
+			for _, target := range targets {
+				if len(target.Segments) == 0 || target.Segments[0].IsIndex {
+					continue
+				}
+				if err := p.checkTargetColumnRef(p.ins.Table, "", target.Segments[0].Key, target.Pos); err != nil {
+					return err
+				}
+			}
 		}
 		if p.atKeyword(kwOn) {
 			return p.featureNotSupportedHere("ON CONFLICT ON CONSTRAINT is not supported; the document-derived primary key is the only conflict target")
@@ -568,6 +579,11 @@ func (p *Parser) parseInsertConflictUpdate() error {
 		}
 		p.conflictAssignments = assignments
 		p.conflict.Assignments = assignments
+		// PostgreSQL transforms every SET expression before it checks the
+		// target names, and both before the action's WHERE.
+		if err := p.checkAssignmentTargets(p.ins.Table, assignments); err != nil {
+			return err
+		}
 	}
 	if p.acceptKeyword(kwWhere) {
 		pendingBase := len(p.pending)
@@ -764,6 +780,18 @@ func (p *Parser) resolveConflictScalarPaths(base int, table, alias string) error
 				)
 			}
 			path.Source = ConflictUnresolvedSource
+			ref := TableRef{Kind: RelationTable, Name: table}
+			declaration, err := p.lookupDeclared(&ref, path.Segments[0].Key)
+			if err != nil {
+				return err
+			}
+			switch declaration {
+			case ColumnUndeclared:
+				return newUndefinedColumnError(p.lx.src, path.Pos, "", path.Segments[0].Key)
+			case ColumnDeclared:
+				// The target row and EXCLUDED both have every declared column.
+				return newAmbiguousColumnReferenceError(p.lx.src, path.Pos, path.Segments[0].Key)
+			}
 			continue
 		}
 
@@ -812,6 +840,61 @@ func (p *Parser) resolveConflictScalarPaths(base int, table, alias string) error
 			)
 		}
 		path.Segments = path.Segments[1:]
+		qualifier := entry.qualifier
+		if qualifierIsExcluded {
+			qualifier = "excluded"
+		}
+		if err := p.checkTargetColumnRef(table, qualifier, column, path.Pos); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkTargetColumnRef rejects a read of a column the mutation target does
+// not declare. EXCLUDED has exactly the target's columns.
+func (p *Parser) checkTargetColumnRef(table, qualifier, column string, pos int) error {
+	ref := TableRef{Kind: RelationTable, Name: table}
+	declaration, err := p.lookupDeclared(&ref, column)
+	if err != nil || declaration != ColumnUndeclared {
+		return err
+	}
+	return newUndefinedColumnError(p.lx.src, pos, qualifier, column)
+}
+
+// checkAssignmentTargets rejects a SET target the table does not declare.
+func (p *Parser) checkAssignmentTargets(table string, assignments []UpdateAssignment) error {
+	ref := TableRef{Kind: RelationTable, Name: table}
+	for i := range assignments {
+		declaration, err := p.lookupDeclared(&ref, assignments[i].Column)
+		if err != nil {
+			return err
+		}
+		if declaration == ColumnUndeclared {
+			return newUndefinedTargetColumnError(p.lx.src, assignments[i].Pos, table, assignments[i].Column)
+		}
+	}
+	return nil
+}
+
+// checkInsertColumns binds the INSERT column list to the target's declared
+// columns.
+func (p *Parser) checkInsertColumns() error {
+	if p.binding.catalog == nil {
+		return nil
+	}
+	ref := TableRef{Kind: RelationTable, Name: p.ins.Table}
+	for _, column := range p.ins.Columns {
+		if column == nil || len(column.Segments) == 0 || column.Segments[0].IsIndex {
+			continue
+		}
+		declaration, err := p.lookupDeclared(&ref, column.Segments[0].Key)
+		if err != nil {
+			return err
+		}
+		if declaration == ColumnUndeclared {
+			return newUndefinedTargetColumnError(p.lx.src, column.Pos, p.ins.Table, column.Segments[0].Key)
+		}
 	}
 	return nil
 }
@@ -946,8 +1029,15 @@ func (p *Parser) parseInsertSource() error {
 		return err
 	}
 	for i := boundaryCount - 1; i >= 0; i-- {
-		if err := parseAt(boundaries[i]); err == nil {
+		err := parseAt(boundaries[i])
+		switch err.(type) {
+		case nil:
 			return nil
+		case *UndefinedColumnError, *MissingFromEntryError, *AmbiguousColumnError:
+			// The prefix is a complete query whose names do not bind, so
+			// this boundary is the source's end and the binding error is
+			// the statement's diagnostic.
+			return err
 		}
 	}
 	// The keyword-shaped tokens were part of a malformed source rather than a
@@ -1475,6 +1565,10 @@ func (p *Parser) parseUpdate() error {
 	if err := p.parseDMLWhere("UPDATE", name, alias); err != nil {
 		return err
 	}
+	// PostgreSQL binds WHERE and every SET expression before the targets.
+	if err := p.checkAssignmentTargets(name, p.upd.Assignments); err != nil {
+		return err
+	}
 	p.upd.OrderBy = p.mutationOrderBy
 	p.upd.Limit = p.mutationLimit
 	p.upd.Filter = p.out
@@ -1763,7 +1857,8 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int, update *Upd
 	// relation schema, including when there are no matches.
 	joined := false
 	if len(p.filterFrom) > 1 {
-		for _, path := range p.pending {
+		for i := range p.pending {
+			path := &p.pending[i]
 			if path.star && !path.eligible && !path.document {
 				return newFeatureNotSupportedError(p.lx.src, path.path.Pos,
 					"RETURNING * includes joined source columns; use target_alias.* or explicit target columns")
@@ -1776,6 +1871,16 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int, update *Upd
 								"RETURNING cannot project these joined source columns")
 						}
 						joined = true
+						path.joinedSource = true
+						if len(path.path.Segments) > 1 && !path.path.Segments[1].IsIndex {
+							declaration, err := p.lookupDeclared(&source, path.path.Segments[1].Key)
+							if err != nil {
+								return err
+							}
+							if declaration == ColumnUndeclared {
+								return newUndefinedColumnError(p.lx.src, path.path.Pos, source.Alias, path.path.Segments[1].Key)
+							}
+						}
 					}
 				}
 			}

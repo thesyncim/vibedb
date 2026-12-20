@@ -7,7 +7,27 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
+
+// columnBindingError returns the column and position of an undefined or
+// ambiguous column error, whether the parser's binder or the executor
+// reported it.
+func columnBindingError(err error) (column string, pos int, ok bool) {
+	var relation *query.RelationColumnError
+	if errors.As(err, &relation) {
+		return relation.Column, relation.Pos, true
+	}
+	var undefined *sqlast.UndefinedColumnError
+	if errors.As(err, &undefined) {
+		return undefined.Column, undefined.Pos, true
+	}
+	var ambiguous *sqlast.AmbiguousColumnError
+	if errors.As(err, &ambiguous) {
+		return ambiguous.Name, ambiguous.Pos, true
+	}
+	return "", 0, false
+}
 
 func TestUpsertBareConflictColumnCatalogClassification(t *testing.T) {
 	db := openTestDB(t)
@@ -57,18 +77,13 @@ func TestUpsertBareConflictColumnCatalogClassification(t *testing.T) {
 			if prepared != nil {
 				_ = prepared.Close()
 			}
-			var column *query.RelationColumnError
-			if !errors.As(err, &column) ||
-				!errors.Is(err, test.wantSentinel) {
-				t.Fatalf("Prepare error = %T %v, want RelationColumnError wrapping %v", err, err, test.wantSentinel)
+			column, pos, ok := columnBindingError(err)
+			if !ok || !errors.Is(err, test.wantSentinel) {
+				t.Fatalf("Prepare error = %T %v, want a column error wrapping %v", err, err, test.wantSentinel)
 			}
 			wantPos := strings.Index(source, test.rhs)
-			if column.Relation != "target" || column.Column != test.column ||
-				column.Matches != test.matches || column.Pos != wantPos {
-				t.Fatalf(
-					"column error = %+v, want relation target column %q matches %d pos %d",
-					column, test.column, test.matches, wantPos,
-				)
+			if column != test.column || pos != wantPos {
+				t.Fatalf("column error = %v, want column %q pos %d", err, test.column, wantPos)
 			}
 		})
 	}
@@ -79,11 +94,11 @@ func TestUpsertBareConflictColumnCatalogClassification(t *testing.T) {
 	if prepared != nil {
 		_ = prepared.Close()
 	}
-	var target *query.RelationColumnError
-	if !errors.As(err, &target) || !errors.Is(err, query.ErrUndefinedColumn) ||
-		target.Column != "missing_target" || target.Matches != 0 ||
-		target.Pos != strings.Index(invalidTarget, "missing_target") {
-		t.Fatalf("invalid SET target precedence = %+v / %v", target, err)
+	// PostgreSQL binds the SET expression first: the bare n is ambiguous
+	// between the target row and EXCLUDED before missing_target is checked.
+	if column, pos, ok := columnBindingError(err); !ok || !errors.Is(err, query.ErrAmbiguousColumn) ||
+		column != "n" || pos != strings.LastIndex(invalidTarget, "n") {
+		t.Fatalf("invalid SET target precedence = %v", err)
 	}
 
 	const missingExcluded = `INSERT INTO conflict_binding AS target VALUES (?) ` +
@@ -92,10 +107,9 @@ func TestUpsertBareConflictColumnCatalogClassification(t *testing.T) {
 	if prepared != nil {
 		_ = prepared.Close()
 	}
-	var excluded *query.RelationColumnError
-	if !errors.As(err, &excluded) || !errors.Is(err, query.ErrUndefinedColumn) ||
-		excluded.Relation != "EXCLUDED" || excluded.Column != "missing" {
-		t.Fatalf("missing EXCLUDED column = %+v / %v", excluded, err)
+	if column, _, ok := columnBindingError(err); !ok || !errors.Is(err, query.ErrUndefinedColumn) ||
+		column != "missing" || !strings.Contains(err.Error(), "column excluded.missing does not exist") {
+		t.Fatalf("missing EXCLUDED column = %v", err)
 	}
 }
 
@@ -143,17 +157,12 @@ func TestUpsertConflictAssignmentsBindInAuthoredOrder(t *testing.T) {
 			if prepared != nil {
 				_ = prepared.Close()
 			}
-			var column *query.RelationColumnError
-			if !errors.As(err, &column) ||
-				!errors.Is(err, test.wantSentinel) ||
-				column.Relation != test.relation ||
-				column.Column != test.column ||
-				column.Matches != test.matches ||
-				column.Pos != strings.Index(source, test.marker) {
+			column, pos, ok := columnBindingError(err)
+			if !ok || !errors.Is(err, test.wantSentinel) ||
+				column != test.column || pos != strings.Index(source, test.marker) {
 				t.Fatalf(
-					"assignment-order error = %+v / %v, want relation %q column %q matches %d at %d",
-					column, err, test.relation, test.column, test.matches,
-					strings.Index(source, test.marker),
+					"assignment-order error = %v, want column %q at %d",
+					err, test.column, strings.Index(source, test.marker),
 				)
 			}
 		})
@@ -373,15 +382,12 @@ func TestUpsertBareConflictClassificationUsesTransactionIncarnation(t *testing.T
 			if prepared != nil {
 				_ = prepared.Close()
 			}
-			var column *query.RelationColumnError
-			if !errors.As(err, &column) ||
-				!errors.Is(err, test.wantSentinel) ||
-				column.Relation != "target" || column.Column != "n" ||
-				column.Matches != test.matches ||
-				column.Pos != strings.Index(source, "n + EXCLUDED") {
+			column, pos, ok := columnBindingError(err)
+			if !ok || !errors.Is(err, test.wantSentinel) ||
+				column != "n" || pos != strings.Index(source, "n + EXCLUDED") {
 				t.Fatalf(
-					"transaction-incarnation error = %+v / %v, want matches %d wrapping %v",
-					column, err, test.matches, test.wantSentinel,
+					"transaction-incarnation error = %v, want column n wrapping %v",
+					err, test.wantSentinel,
 				)
 			}
 			if err := transactionSession.Rollback(ctx); err != nil {

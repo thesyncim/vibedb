@@ -423,7 +423,7 @@ func TestInsertSelectDefaultConflictAndDynamicTypeAreAtomic(t *testing.T) {
 	}
 
 	for _, statement := range []string{
-		`CREATE TABLE shaped_source (id STRING PRIMARY KEY)`,
+		`CREATE TABLE shaped_source (id STRING PRIMARY KEY, payload JSON)`,
 		`CREATE TABLE shaped_target (id STRING PRIMARY KEY)`,
 		`INSERT INTO shaped_source VALUES ` +
 			`('{"id":"object","payload":{"id":"new"}}'),` +
@@ -578,7 +578,7 @@ func TestInsertSelectPreparedMissingAndStaleViewDependencies(t *testing.T) {
 	}
 
 	for _, statement := range []string{
-		`CREATE TABLE view_source (id STRING PRIMARY KEY)`,
+		`CREATE TABLE view_source (id STRING PRIMARY KEY, payload JSON)`,
 		`INSERT INTO view_source VALUES ('{"id":"outer","payload":{"id":"v"}}')`,
 		`CREATE VIEW insert_source_view (doc) AS SELECT payload FROM view_source`,
 	} {
@@ -670,7 +670,7 @@ func TestInsertSelectResultLimitAndPrimaryKeyErrorsAreAtomic(t *testing.T) {
 	if err := session.SetResultLimits(-1, -1); err != nil {
 		t.Fatal(err)
 	}
-	exec(`CREATE TABLE invalid_source (id STRING PRIMARY KEY)`)
+	exec(`CREATE TABLE invalid_source (id STRING PRIMARY KEY, doc JSON)`)
 	exec(`INSERT INTO invalid_source VALUES ` +
 		`('{"id":"missing","doc":{"value":1}}'),` +
 		`('{"id":"null","doc":{"id":null}}')`)

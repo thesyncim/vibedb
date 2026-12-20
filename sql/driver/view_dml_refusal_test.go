@@ -222,7 +222,7 @@ func TestDMLViewRebindValidationAbsentPathAllocations(t *testing.T) {
 func TestInsertSelectViewSourceIsExpandedInsteadOfRefused(t *testing.T) {
 	db := openTestDB(t)
 	for _, source := range []string{
-		`CREATE TABLE insert_view_source (id STRING PRIMARY KEY)`,
+		`CREATE TABLE insert_view_source (id STRING PRIMARY KEY, payload JSON)`,
 		`CREATE TABLE insert_view_target (id STRING PRIMARY KEY)`,
 		`CREATE TABLE insert_view_tx_target (id STRING PRIMARY KEY)`,
 		`INSERT INTO insert_view_source VALUES ('{"id":"outer","payload":{"id":"copied"}}')`,

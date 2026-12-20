@@ -115,6 +115,18 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 		code = "0A000"
 	}
 
+	var undefinedColumn *sqlast.UndefinedColumnError
+	if errors.As(err, &undefinedColumn) {
+		code, message = "42703", undefinedColumn.Msg
+	}
+	var missingFrom *sqlast.MissingFromEntryError
+	if errors.As(err, &missingFrom) {
+		code, message = "42P01", missingFrom.Msg
+	}
+	var ambiguousColumn *sqlast.AmbiguousColumnError
+	if errors.As(err, &ambiguousColumn) {
+		code, message = "42702", ambiguousColumn.Msg
+	}
 	if code == "" {
 		var unsupported *sqlast.FeatureNotSupportedError
 		if errors.As(err, &unsupported) {

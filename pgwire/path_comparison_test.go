@@ -19,7 +19,7 @@ func TestPGWirePathComparisonNullSemanticsAndUndefinedOperatorPosition(t *testin
 			`('{"id":"less","a":1,"b":2}'),` +
 			`('{"id":"null-left","a":null,"b":1}'),` +
 			`('{"id":"null-right","a":1,"b":null}')`,
-		`CREATE TABLE wire_path_dynamic (id STRING PRIMARY KEY, a ANY, b ANY)`,
+		`CREATE TABLE wire_path_dynamic (id STRING PRIMARY KEY, a ANY, b ANY, keep BOOL)`,
 		`INSERT INTO wire_path_dynamic VALUES ('{"id":"bad","a":1,"b":"1","keep":true}')`,
 		`CREATE VIEW wire_path_bad AS ` +
 			`SELECT id FROM wire_path_dynamic WHERE a != b`,

@@ -384,6 +384,21 @@ document. Schemaless tables and nested field declarations keep the
 document projection for `*`. The standalone `TABLE scores` form also
 returns one document per row, such as `{"player":7,"points":25}`.
 
+A declared table, one created with a list of top-level columns such as
+`CREATE TABLE scores (player INTEGER PRIMARY KEY, points INTEGER)`, binds
+names as PostgreSQL does. Naming a column it does not declare returns
+`42703` in every clause: the select list, `WHERE`, `ORDER BY`,
+`RETURNING`, an `INSERT` column list, a `SET` target, an `ON CONFLICT`
+target or action, and a `MERGE` condition or action. A qualifier that is
+neither a range variable nor a column, as in `SELECT x.points FROM scores`,
+returns `42P01`. A document table accepts any field name. That is a table
+created without a column list, with only a key constraint such as
+`CREATE TABLE events (PRIMARY KEY (id))`, or with nested field
+declarations. A whole document written to a declared table may still
+carry undeclared fields; read them through `"$doc"`, as in
+`SELECT "$doc".source FROM scores`. The rule is the same in embedded,
+file, memory and cluster sessions, inside and outside a transaction.
+
 For joins, use aliases to make the source of each column explicit.
 Embedded sessions also resolve an unqualified name if all inputs are
 declared tables and only one declares that column. Given

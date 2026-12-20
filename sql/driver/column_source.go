@@ -2,42 +2,51 @@ package driver
 
 import (
 	"context"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-// ResolveColumnSource is consulted only after syntax, aliases and JOIN USING
-// failed to determine the source. Never guess based on observed row values.
-func (c *conn) ResolveColumnSource(ctx context.Context, from []sqlast.TableRef, column string) (int, error) {
+// LookupColumn answers from the declarations visible to this session,
+// including temporary tables and DDL inside the open transaction. Never
+// consult row values.
+func (c *conn) LookupColumn(ctx context.Context, table, column string) (sqlast.ColumnDeclaration, error) {
 	if c.db != nil {
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
-			return -1, err
+			return sqlast.ColumnUnchecked, err
 		}
 		defer c.db.mu.RUnlock()
 	}
+	meta := c.columnTableMetaLocked(table)
+	if meta == nil || meta.Schema == nil {
+		return sqlast.ColumnUnchecked, nil
+	}
 	var buf [128]byte
 	ptr := appendUpdateColumnPointer(buf[:0], column)
-	owner := -1
-	for i := range from {
-		ref := &from[i]
-		if ref.Kind != sqlast.RelationTable {
-			return -1, nil
+	return declaredColumnLookup(meta.Schema.Fields, ptr), nil
+}
+
+// declaredColumnLookup is ColumnDeclared when some field is exactly the
+// top-level pointer, ColumnUndeclared when every field is top-level, and
+// ColumnUnchecked for a nested (document) declaration.
+func declaredColumnLookup(fields []schemaFieldMeta, ptr []byte) sqlast.ColumnDeclaration {
+	if len(fields) == 0 {
+		return sqlast.ColumnUnchecked
+	}
+	flat := true
+	for i := range fields {
+		path := fields[i].Path
+		if path == string(ptr) {
+			return sqlast.ColumnDeclared
 		}
-		meta := c.columnTableMetaLocked(ref.Name)
-		if meta == nil || meta.Schema == nil {
-			return -1, nil
-		}
-		for j := range meta.Schema.Fields {
-			if meta.Schema.Fields[j].Path == string(ptr) {
-				if owner != -1 {
-					return -1, nil
-				}
-				owner = i
-				break
-			}
+		if len(path) <= 1 || path[0] != '/' || strings.IndexByte(path[1:], '/') >= 0 {
+			flat = false
 		}
 	}
-	return owner, nil
+	if !flat {
+		return sqlast.ColumnUnchecked
+	}
+	return sqlast.ColumnUndeclared
 }
 
 func (c *conn) AppendTableColumns(ctx context.Context, dst []string, table string) ([]string, error) {

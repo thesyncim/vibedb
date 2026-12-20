@@ -53,7 +53,7 @@ func TestAlterTableAddColumnPreservesRowsIndexesAndReopens(t *testing.T) {
 	var score int64
 	var kept bool
 	if err := db.QueryRow(`
-		SELECT kind, score, payload.kept FROM docs WHERE id = 'a'
+		SELECT kind, score, "$doc".payload.kept FROM docs WHERE id = 'a'
 	`).Scan(&kind, &score, &kept); err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestAlterTableAddColumnDeclaresExistingSchemalessValues(t *testing.T) {
 	}
 	var score int64
 	var keep string
-	if err := db.QueryRow(`SELECT score, keep FROM docs WHERE id = 'a'`).Scan(
+	if err := db.QueryRow(`SELECT score, "$doc".keep FROM docs WHERE id = 'a'`).Scan(
 		&score, &keep,
 	); err != nil {
 		t.Fatal(err)

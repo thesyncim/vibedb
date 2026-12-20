@@ -11,7 +11,7 @@ import (
 func TestBooleanTestsVisibilityTruthTable(t *testing.T) {
 	db := openTestDB(t)
 	for _, source := range []string{
-		`CREATE TABLE memberships (id TEXT PRIMARY KEY)`,
+		`CREATE TABLE memberships (PRIMARY KEY (id))`,
 		`INSERT INTO memberships VALUES ('{"id":"a","hidden":true}'), ('{"id":"b","hidden":false}'), ('{"id":"c","hidden":null}'), ('{"id":"d"}')`,
 	} {
 		if _, err := db.Exec(source); err != nil {

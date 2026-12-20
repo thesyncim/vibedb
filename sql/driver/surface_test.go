@@ -452,7 +452,7 @@ func assertSurfaceCount(t *testing.T, db *stdsql.DB, statement string, want int6
 func TestSQLDriverTreatsDollarKeyAsAnOrdinaryJSONField(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(
-		`CREATE TABLE docs (id STRING PRIMARY KEY, "$key" STRING)`,
+		`CREATE TABLE docs (id STRING PRIMARY KEY, "$key" STRING, value STRING)`,
 	); err != nil {
 		t.Fatal(err)
 	}

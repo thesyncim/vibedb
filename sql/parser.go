@@ -517,6 +517,10 @@ type pendingPath struct {
 	// range."$doc", even when later accessors make it a field path.
 	documentRoot bool
 	quoted       bool // the leading identifier was quoted and remains case-sensitive
+	// joinedSource marks a RETURNING path qualified by an UPDATE ... FROM
+	// source. Its relation is outside the projection's scope; it was bound
+	// against that source's declaration before resolution.
+	joinedSource bool
 	// qualifier retains the syntactic leading identifier after resolution may
 	// remove it from path.Segments. It is also retained for the reserved
 	// "$doc" root, whose path representation deliberately omits that head.
@@ -4121,6 +4125,9 @@ func (p *Parser) parseGroupBy() error {
 				}
 				if !matched {
 					p.groupBy = append(p.groupBy, path)
+				} else if n := len(p.pending); n > 0 && p.pending[n-1].path == path {
+					// The name was an output alias, not a column reference.
+					p.pending = p.pending[:n-1]
 				}
 			} else {
 				p.groupBy = append(p.groupBy, path)

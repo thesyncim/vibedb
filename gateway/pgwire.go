@@ -1147,7 +1147,7 @@ func (s *postgresSession) prepare(
 	if s.txDDL == nil && !s.hasActiveTempTables() && s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		snapshot = s.backend.Executor.catalog.Current()
 	}
-	err := snapshot.parseSQL(ctx, &parser, &parsed, text)
+	snapshot, err := s.parseStatement(ctx, &parser, &parsed, text, snapshot)
 	if err != nil {
 		return nil, err
 	}
