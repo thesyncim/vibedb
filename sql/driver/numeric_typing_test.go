@@ -227,3 +227,40 @@ func TestNumericKeysCompareByValueAcrossScales(t *testing.T) {
 		}
 	}
 }
+
+// TestNumericAggregatesMatchPostgreSQL pins SUM and AVG against PostgreSQL
+// 16: SUM keeps the largest input display scale, AVG of an integer or
+// numeric divides with select_div_scale, and SUM and AVG of a float8 answer
+// float8.
+func TestNumericAggregatesMatchPostgreSQL(t *testing.T) {
+	db := numericTypingDB(t)
+	for _, tc := range []struct{ q, want string }{
+		{`SELECT AVG(a), SUM(a), AVG(d), SUM(d), AVG(f), SUM(f), COUNT(*) FROM t`,
+			"-0.25000000000000000000|-1|8.1666666666666667|24.50|1.3333333333333333|4|4"},
+		{`SELECT AVG(f), SUM(f) FROM t WHERE id IN (1, 2)`, "1|2"},
+		{`SELECT g, AVG(a), SUM(d) FROM t GROUP BY g ORDER BY g NULLS LAST`,
+			"a|2.0000000000000000|20 ; b|1.00000000000000000000|1.50 ; c|3.0000000000000000|3 ; NULL|-7.0000000000000000|NULL"},
+		{`SELECT AVG(a) FILTER (WHERE id < 3), SUM(d) FILTER (WHERE id > 1), AVG(DISTINCT b) FROM t`,
+			"1.5000000000000000|23|4.0000000000000000"},
+		{`SELECT id, AVG(d) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+			SUM(d) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id`,
+			"1|1.50000000000000000000|1.50 ; 2|10.7500000000000000|21.50 ; 3|11.5000000000000000|23 ; 4|3.0000000000000000|3"},
+		{`SELECT AVG(x) FROM (SELECT a AS x FROM t WHERE id = 2) s`, "2.0000000000000000"},
+		{`SELECT g, AVG(f), SUM(f) FROM t GROUP BY g ORDER BY g NULLS LAST`,
+			"a|1.5|1.5 ; b|0.5|0.5 ; c|2|2 ; NULL|NULL|NULL"},
+		{`SELECT AVG(f) FILTER (WHERE id < 3), SUM(f) FILTER (WHERE id > 1) FROM t`, "1|3.5"},
+		{`SELECT AVG(f) FROM t WHERE id IN (1, 3)`, "1.25"},
+		{`SELECT AVG(x) FROM (SELECT f AS x FROM t WHERE id IN (1, 3)) s`, "1.25"},
+		{`SELECT id, AVG(f) OVER w, SUM(f) OVER w FROM t
+			WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id`,
+			"1|0.5|0.5 ; 2|1|2 ; 3|1.75|3.5 ; 4|2|2"},
+	} {
+		got, err := queryRowsText(t, db, tc.q)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.q, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s\n got %s\nwant %s", tc.q, got, tc.want)
+		}
+	}
+}

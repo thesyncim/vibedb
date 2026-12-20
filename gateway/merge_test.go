@@ -278,7 +278,7 @@ func TestMergeAggregateRowsExact(t *testing.T) {
 	if len(columns) != 4 || len(rows) != 1 || len(rows[0]) != 4 {
 		t.Fatalf("shape = %d columns, %v rows", len(columns), rows)
 	}
-	want := []string{"10", "4", "-2", "9"}
+	want := []string{"10", "4.00", "-2", "9"} // numeric SUM keeps the widest scale
 	for i := range want {
 		if got := string(rows[0][i].Bytes); got != want[i] || rows[0][i].Null {
 			t.Fatalf("column %d = %q/null=%v, want %q", i, got, rows[0][i].Null, want[i])
@@ -318,7 +318,7 @@ func TestMergeGroupedAggregateRowsExactCanonicalKeys(t *testing.T) {
 		t.Fatalf("shape = %d columns, %d rows", len(columns), len(rows))
 	}
 	want := [][]string{
-		{"1", "5", "6", "-1", "4"},
+		{"1", "5", "6.0", "-1", "4"},
 		{`"caf\u00e9"`, "5", "6", "0", "5"},
 	}
 	for row := range want {

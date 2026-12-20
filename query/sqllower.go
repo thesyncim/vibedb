@@ -276,9 +276,10 @@ func (s *Statement) buildColumns(args []any) error {
 			continue
 		}
 		s.q.columns = append(s.q.columns, Column{
-			agg:    aggKind(col.Agg),
-			spec:   s.spec(col.Path),
-			header: s.names[name],
+			agg:     aggKind(col.Agg),
+			spec:    s.spec(col.Path),
+			header:  s.names[name],
+			argType: pathSQLType(col.Path),
 		})
 		name++
 	}

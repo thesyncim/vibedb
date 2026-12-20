@@ -115,6 +115,8 @@ type windowFunctionSpec struct {
 	hasFilter     bool
 	filterColumn  int
 	distinct      bool
+	// float marks SUM or AVG over a float8 argument, which answers float8.
+	float bool
 }
 
 // windowPlan is borrowed for one synchronous execution. The kernel never
@@ -149,6 +151,11 @@ type windowExecutor struct {
 	distinctEntries []windowDistinctEntry
 	numberOut       []byte
 	negative        []byte
+	// numeric prints SUM and AVG with PostgreSQL's numeric scale, and scales
+	// keeps the frame's input display scales so that scale survives
+	// inverse transitions.
+	numeric sqlScalarDecimal
+	scales  windowScales
 
 	aggregate       numberAcc
 	rangeTarget     decimalSum
@@ -312,6 +319,7 @@ func (e *windowExecutor) resetTransient() {
 	e.numberOut = e.numberOut[:0]
 	e.negative = e.negative[:0]
 	e.aggregate.reset()
+	e.scales.reset()
 	e.rangeTarget.reset()
 	e.rangeCandidate.reset()
 }
@@ -595,8 +603,10 @@ func measureWindowExecution(
 			4*aggregateAccBaseBytes, saturatedProduct(base, 16),
 		)
 		shape.aggregateBytes = min(shape.aggregateBytes, defaultAggregateBytes)
+		// AVG prints up to numeric's maximum display scale of fraction
+		// digits beside the sum's own digits.
 		outputBound := saturatedBytes(
-			saturatedBytes(int64(maxNumberBytes), 256),
+			saturatedBytes(int64(maxNumberBytes), 256+numericMaxDisplayScale),
 			min(maxCompactWeight, maxFixedAggregateJSON),
 		)
 		if outputBound > int64(math.MaxInt) {
@@ -2380,13 +2390,15 @@ func (e *windowExecutor) addWindowDistinct(
 	if !first {
 		return nil
 	}
+	entry.value = value
 	if e.aggregate.n == math.MaxInt {
 		return errWindowSize
 	}
+	// The entry retains the value that entered the frame, so the display
+	// scale it carries leaves exactly as it came even when equal values are
+	// spelled differently (1 and 1.0).
 	if function == windowSum || function == windowAvg {
-		if err := e.aggregate.sum.add(
-			value, &e.aggregateLease, &e.aggregateBudget,
-		); err != nil {
+		if err := e.addWindowNumber(entry.value); err != nil {
 			return err
 		}
 	}
@@ -2411,7 +2423,7 @@ func (e *windowExecutor) removeWindowDistinct(
 		return nil
 	}
 	if function == windowSum || function == windowAvg {
-		if err := e.subtractWindowNumber(value); err != nil {
+		if err := e.subtractWindowNumber(entry.value); err != nil {
 			return err
 		}
 	}
@@ -2431,6 +2443,7 @@ func (e *windowExecutor) walkDistinct(
 	cancel *CancelFlag,
 ) error {
 	e.aggregate.reset()
+	e.scales.reset()
 	if err := e.resetWindowDistinct(cancel); err != nil {
 		return err
 	}
@@ -2486,7 +2499,7 @@ func (e *windowExecutor) walkDistinct(
 		}
 		cell := windowIntegerCell(e.aggregate.n)
 		if function.kind != windowCount {
-			cell, err = e.windowExactCell(function.kind)
+			cell, err = e.windowExactCell(function.kind, function.float)
 			if err != nil {
 				return err
 			}
@@ -2631,6 +2644,7 @@ func (e *windowExecutor) walkExact(
 	cancel *CancelFlag,
 ) error {
 	e.aggregate.reset()
+	e.scales.reset()
 	rows := partitionEnd - partitionStart
 	lo, hi := 0, 0
 	group := 0
@@ -2651,9 +2665,7 @@ func (e *windowExecutor) walkExact(
 			}
 			row := e.order[partitionStart+hi]
 			if value, include := windowAggregateValue(input, function, row); include {
-				if err := e.aggregate.sum.add(
-					value, &e.aggregateLease, &e.aggregateBudget,
-				); err != nil {
+				if err := e.addWindowNumber(value); err != nil {
 					return err
 				}
 				e.aggregate.n++
@@ -2694,7 +2706,7 @@ func (e *windowExecutor) walkExact(
 				}
 			}
 		}
-		cell, err := e.windowExactCell(function.kind)
+		cell, err := e.windowExactCell(function.kind, function.float)
 		if err != nil {
 			return err
 		}
@@ -2710,9 +2722,7 @@ func (e *windowExecutor) walkExact(
 			}
 			row := e.order[partitionStart+at]
 			if value, include := windowAggregateValue(input, function, row); include {
-				if err := e.aggregate.sum.add(
-					value, &e.aggregateLease, &e.aggregateBudget,
-				); err != nil {
+				if err := e.addWindowNumber(value); err != nil {
 					return err
 				}
 				e.aggregate.n++
@@ -2722,11 +2732,19 @@ func (e *windowExecutor) walkExact(
 	return cancellationError(cancel)
 }
 
+func (e *windowExecutor) addWindowNumber(value scalar) error {
+	if err := e.scales.add(scalarDisplayScale(value)); err != nil {
+		return err
+	}
+	return e.aggregate.sum.add(value, &e.aggregateLease, &e.aggregateBudget)
+}
+
 func (e *windowExecutor) subtractWindowNumber(value scalar) error {
 	negated, err := e.negatedWindowNumber(value)
 	if err != nil {
 		return err
 	}
+	e.scales.remove(scalarDisplayScale(value))
 	return e.aggregate.sum.add(negated, &e.aggregateLease, &e.aggregateBudget)
 }
 
@@ -2753,24 +2771,43 @@ func (e *windowExecutor) negatedWindowNumber(value scalar) (scalar, error) {
 	return negated, nil
 }
 
-func (e *windowExecutor) windowExactCell(kind windowFunctionKind) (Cell, error) {
+func (e *windowExecutor) windowExactCell(kind windowFunctionKind, float bool) (Cell, error) {
 	if e.aggregate.n == 0 {
 		return nullCell(), nil
 	}
-	value := &e.aggregate.sum
-	if kind == windowAvg && e.aggregate.n != 1 {
-		if cell, ok, err := e.windowAverageCellFast(); ok || err != nil {
-			return cell, err
-		}
-		average, err := e.aggregate.averageOf(
-			&e.aggregate.sum, e.aggregate.n, &e.aggregateLease, &e.aggregateBudget,
-		)
+	d := &e.numeric
+	if err := d.loadAggregateSum(0, 0, &e.aggregate.sum, e.scales.max(), &e.aggregateLease, &e.aggregateBudget); err != nil {
+		return Cell{}, err
+	}
+	if float {
+		sum, err := d.float64Value(&d.a, d.leftScale)
 		if err != nil {
 			return Cell{}, err
 		}
-		value = average
+		if kind == windowAvg {
+			sum /= float64(e.aggregate.n)
+		}
+		return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
 	}
-	return e.windowDecimalCell(value)
+	coefficient, scale := &d.a, d.leftScale
+	if kind == windowAvg {
+		var err error
+		if scale, err = d.average(e.aggregate.n, &e.aggregateBudget); err != nil {
+			return Cell{}, err
+		}
+		coefficient = &d.result
+	}
+	width, fixed := d.aggregateNumberLen(coefficient, scale)
+	if width > int64(cap(e.numberOut)) {
+		return Cell{}, errWindowSize
+	}
+	e.numberOut = d.appendAggregateNumber(e.numberOut[:0], scale, fixed)
+	cell := Cell{kind: TypeNumber, flag: cellNumberRaw, raw: e.numberOut}
+	if value, ok := aggregateNumberInt64(coefficient, scale); ok {
+		cell.flag |= cellInteger
+		cell.word = uint64(value)
+	}
+	return cell, nil
 }
 
 func (e *windowExecutor) windowDecimalCell(value *decimalSum) (Cell, error) {
@@ -2823,50 +2860,6 @@ func (e *windowExecutor) windowDecimalCell(value *decimalSum) (Cell, error) {
 		scale++
 	}
 	return e.formatWindowAverage(negative, digits, scale)
-}
-
-// windowAverageCellFast performs exact long division directly over the
-// accumulator's decimal coefficient. It covers compact and arbitrary-width
-// coefficients with an int64 scale without math/big division, emitting a
-// finite quotient exactly when it has at most averageDigits significant
-// digits and otherwise applying the engine's 34-digit ties-to-even policy.
-func (e *windowExecutor) windowAverageCellFast() (Cell, bool, error) {
-	sum := &e.aggregate.sum
-	if e.aggregate.n <= 1 {
-		return Cell{}, false, nil
-	}
-	negative := sum.sign() < 0
-	baseScale := sum.smallScale
-	e.numberOut = e.numberOut[:0]
-	var numerator []byte
-	if sum.big {
-		if !sum.scale.IsInt64() || sum.digits+1 > cap(e.numberOut) {
-			return Cell{}, false, nil
-		}
-		baseScale = sum.scale.Int64()
-		e.numberOut = sum.coeff.Append(e.numberOut, 10)
-		numerator = e.numberOut
-		if len(e.numberOut) != 0 && e.numberOut[0] == '-' {
-			numerator = e.numberOut[1:]
-		}
-	} else {
-		coefficient := sum.smallCoeff
-		if coefficient == 0 {
-			e.numberOut = append(e.numberOut, '0')
-			return Cell{
-				kind: TypeNumber, flag: cellNumberRaw | cellInteger,
-				raw: e.numberOut, word: 0,
-			}, true, nil
-		}
-		e.numberOut = strconv.AppendUint(e.numberOut, absInt64(coefficient), 10)
-		numerator = e.numberOut
-	}
-	if len(numerator) == 0 {
-		return Cell{}, false, nil
-	}
-	return e.divideWindowAverage(
-		negative, numerator, uint64(e.aggregate.n), baseScale,
-	)
 }
 
 func (e *windowExecutor) divideWindowAverage(
@@ -3296,4 +3289,55 @@ func (e *windowExecutor) chooseWindowExtreme(
 		return left
 	}
 	return right
+}
+
+// windowScales counts the display scales of the values in a window frame,
+// sorted by scale, so the frame's largest scale is known after a value
+// leaves it, as PostgreSQL's numeric inverse transition tracks maxScale.
+type windowScales struct {
+	counts []windowScaleCount
+}
+
+type windowScaleCount struct {
+	scale int32
+	n     int
+}
+
+func (s *windowScales) reset() { s.counts = s.counts[:0] }
+
+func (s *windowScales) max() int32 {
+	if len(s.counts) == 0 {
+		return 0
+	}
+	return s.counts[len(s.counts)-1].scale
+}
+
+func (s *windowScales) add(scale int32) error {
+	i := len(s.counts)
+	for i > 0 && s.counts[i-1].scale > scale {
+		i--
+	}
+	if i > 0 && s.counts[i-1].scale == scale {
+		if s.counts[i-1].n == math.MaxInt {
+			return errWindowSize
+		}
+		s.counts[i-1].n++
+		return nil
+	}
+	s.counts = append(s.counts, windowScaleCount{})
+	copy(s.counts[i+1:], s.counts[i:])
+	s.counts[i] = windowScaleCount{scale: scale, n: 1}
+	return nil
+}
+
+func (s *windowScales) remove(scale int32) {
+	for i := len(s.counts) - 1; i >= 0; i-- {
+		if s.counts[i].scale != scale {
+			continue
+		}
+		if s.counts[i].n--; s.counts[i].n == 0 {
+			s.counts = append(s.counts[:i], s.counts[i+1:]...)
+		}
+		return
+	}
 }

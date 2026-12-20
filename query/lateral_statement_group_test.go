@@ -25,8 +25,8 @@ func TestSQLLateralCorrelatedGroupedAggregatesAndHaving(t *testing.T) {
 	t.Cleanup(statement.Release)
 	t.Cleanup(exec.Release)
 	want := []string{
-		`1,1,2,2,1,1,1`,
-		`2,2,1,2,2,2,2`,
+		`1,1,2,2,1.00000000000000000000,1,1`,
+		`2,2,1,2,2.0000000000000000,2,2`,
 		`3,null,null,null,null,null,null`,
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -183,7 +183,7 @@ func TestSQLLateralCorrelatedAggregateExactDecimalsNullMissingAndContainers(t *t
 	t.Cleanup(statement.Release)
 	t.Cleanup(exec.Release)
 	want := []string{
-		`1,2,18014398509481986.0000000000000000002,9007199254740993,9007199254740993.0000000000000000001`,
+		`1,2,18014398509481986.0000000000000000002,9007199254740993.0000000000000000001,9007199254740993.0000000000000000001`,
 		`2,0,null,null,null`,
 		`3,0,null,null,null`,
 		`4,1,null,null,null`,
@@ -432,6 +432,7 @@ func TestLateralMultiplyDecimalMatchesRepeatedExactAccumulation(t *testing.T) {
 				t.Fatal(err)
 			}
 			number.n = count
+			direct.dscale = scalarDisplayScale(value)
 			if err := lateralMultiplyDecimal(&number.sum, count, &direct.lease, &directBudget); err != nil {
 				t.Fatal(err)
 			}

@@ -2,6 +2,7 @@ package distributedagg
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
 	queryengine "github.com/thesyncim/vibedb/query"
@@ -14,6 +15,8 @@ var nullJSON = [...]byte{'n', 'u', 'l', 'l'}
 type outputArena struct {
 	chunks  [][]byte
 	current []byte
+	// rational holds an integer sum printed at a display scale.
+	rational big.Rat
 }
 
 func (a *outputArena) reserve(need int) int {
@@ -52,9 +55,18 @@ func (a *outputArena) appendSumInteger(value *exactSum) []byte {
 }
 
 func (a *outputArena) appendRat(value *exactSum, maxBytes uint64) ([]byte, error) {
-	start := a.reserve(64)
+	start := a.reserve(64 + int(value.dscale))
+	rational := &a.rational
+	switch {
+	case value.isFraction():
+		rational = &value.wide.rational
+	case value.wide != nil:
+		rational.SetInt(&value.wide.integer)
+	default:
+		rational.SetInt64(value.small)
+	}
 	var err error
-	a.current, err = appendExactDecimal(a.current, &value.wide.rational, maxBytes)
+	a.current, err = appendExactDecimal(a.current, rational, value.dscale, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +349,7 @@ func (m *Merger) Finish() ([][]exchange.Cell, error) {
 				state := &m.sums[column][group]
 				if !state.set {
 					*cell = exchange.Cell{Null: true}
-				} else if !state.isFraction() {
+				} else if !state.isFraction() && state.dscale == 0 {
 					*cell = exchange.Cell{Bytes: m.output.appendSumInteger(state)}
 				} else {
 					spelling, err := m.output.appendRat(state, m.maxBytes)

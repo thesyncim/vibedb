@@ -109,7 +109,7 @@ func TestExactNumericJoinFeedsExactAggregates(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAggregateJSON(t, result, "sum(v)", "9007199254741001")
-	assertAggregateJSON(t, result, "sum(i.amount)", "1.5")
+	assertAggregateJSON(t, result, "sum(i.amount)", "1.50")
 	assertAggregateJSON(t, result, "min(i.code)", "9007199254740993.0")
 	assertAggregateJSON(t, result, "max(i.code)", "10e"+previousExponent)
 }

@@ -13,6 +13,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	queryengine "github.com/thesyncim/vibedb/query"
 	vibejson "github.com/thesyncim/vibejson"
@@ -101,6 +102,9 @@ type exactSum struct {
 	small int64
 	wide  *exactSumWide
 	set   bool
+	// dscale is the largest display scale of any merged state. PostgreSQL's
+	// numeric sum carries it, so SUM of 1.50 and 2.250 prints 3.750.
+	dscale int32
 }
 
 func (s *exactSum) addInt64(value int64) {
@@ -167,6 +171,7 @@ func (s *exactSum) add(cell exchange.Cell, maxBytes uint64, scratch []byte) ([]b
 	if maxBytes != 0 && uint64(len(spelling)) > maxBytes {
 		return scratch, fmt.Errorf("%w: SUM state exceeds exact numeric admission", ErrLimit)
 	}
+	s.dscale = max(s.dscale, pginput.NumericScale(spelling))
 	if value, ok := parseCanonicalInt64(spelling); ok {
 		s.addInt64(value)
 		return scratch, nil
@@ -391,14 +396,27 @@ func MergeCells(kind Kind, cells []exchange.Cell, maxBytes uint64) (exchange.Cel
 		if !total.set {
 			return exchange.Cell{Null: true}, nil
 		}
-		if !total.isFraction() {
+		if !total.isFraction() && total.dscale == 0 {
 			spelling := total.appendIntegerTo(nil)
 			if maxBytes != 0 && uint64(len(spelling)) > maxBytes {
 				return exchange.Cell{}, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
 			}
 			return exchange.Cell{Bytes: spelling}, nil
 		}
-		spelling, err := appendExactDecimal(nil, &total.wide.rational, maxBytes)
+		if !total.isFraction() {
+			var value big.Rat
+			if total.wide != nil {
+				value.SetInt(&total.wide.integer)
+			} else {
+				value.SetInt64(total.small)
+			}
+			spelling, err := appendExactDecimal(nil, &value, total.dscale, maxBytes)
+			if err != nil {
+				return exchange.Cell{}, err
+			}
+			return exchange.Cell{Bytes: spelling}, nil
+		}
+		spelling, err := appendExactDecimal(nil, &total.wide.rational, total.dscale, maxBytes)
 		if err != nil {
 			return exchange.Cell{}, err
 		}
@@ -419,7 +437,9 @@ func MergeCells(kind Kind, cells []exchange.Cell, maxBytes uint64) (exchange.Cel
 	}
 }
 
-func appendExactDecimal(dst []byte, value *big.Rat, maxBytes uint64) ([]byte, error) {
+// appendExactDecimal writes a finite decimal with at least dscale fraction
+// digits, as PostgreSQL prints a numeric at its display scale.
+func appendExactDecimal(dst []byte, value *big.Rat, dscale int32, maxBytes uint64) ([]byte, error) {
 	denominator := new(big.Int).Set(value.Denom())
 	twos, fives := 0, 0
 	for denominator.Bit(0) == 0 {
@@ -447,6 +467,13 @@ func appendExactDecimal(dst []byte, value *big.Rat, maxBytes uint64) ([]byte, er
 	if fives < scale {
 		coefficient.Mul(coefficient, new(big.Int).Exp(big.NewInt(5), big.NewInt(int64(scale-fives)), nil))
 	}
+	if pad := int(dscale) - scale; pad > 0 {
+		if maxBytes != 0 && uint64(pad) > maxBytes {
+			return dst, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
+		}
+		coefficient.Mul(coefficient, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(pad)), nil))
+		scale = int(dscale)
+	}
 	negative := coefficient.Sign() < 0
 	coefficient.Abs(coefficient)
 	digits := coefficient.Append(nil, 10)
@@ -462,7 +489,6 @@ func appendExactDecimal(dst []byte, value *big.Rat, maxBytes uint64) ([]byte, er
 	if maxBytes != 0 && uint64(needed) > maxBytes {
 		return dst, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
 	}
-	start := len(dst)
 	if negative && !(len(digits) == 1 && digits[0] == '0') {
 		dst = append(dst, '-')
 	}
@@ -480,12 +506,6 @@ func appendExactDecimal(dst []byte, value *big.Rat, maxBytes uint64) ([]byte, er
 		dst = append(dst, digits[:point]...)
 		dst = append(dst, '.')
 		dst = append(dst, digits[point:]...)
-	}
-	for len(dst) > start && dst[len(dst)-1] == '0' {
-		dst = dst[:len(dst)-1]
-	}
-	if len(dst) > start && dst[len(dst)-1] == '.' {
-		dst = dst[:len(dst)-1]
 	}
 	return dst, nil
 }

@@ -985,9 +985,11 @@ func (s *Statement) AppendSchema(dst []OutputColumn) []OutputColumn {
 			case sqlast.AggSum:
 				col.Reduction = ReductionSum
 				col.Type = TypeNumber
+				col.Representation = aggregateRepresentation(false, sp.argType)
 			case sqlast.AggAvg:
 				col.Reduction = ReductionAvg
 				col.Type = TypeNumber
+				col.Representation = aggregateRepresentation(true, sp.argType)
 			case sqlast.AggMin:
 				col.Reduction = ReductionMin
 			case sqlast.AggMax:

@@ -1003,7 +1003,7 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 			acc := aggAcc{
 				smallCoeff: st.sumI64,
 				smallScale: int64(st.scale),
-				digits:     int32(intDigits64(st.sumI64)),
+				dscale:     int32(max(-int64(st.scale), 0)),
 				numN:       int(st.count),
 			}
 			cell, err := w.exactAverageCell(&acc)
@@ -1012,7 +1012,7 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 			}
 			return r.ownFileCell(cell), nil
 		case columnbatch.TypeFloat64:
-			return columnarFloatAvgCell(st.sumF64, st.count, w, r)
+			return columnarFloatAvgCell(st.sumF64, st.count), nil
 		default:
 			return nullCell(), nil
 		}
@@ -1061,27 +1061,10 @@ func columnarFloatSumCell(f float64) Cell {
 	return Cell{kind: TypeNumber, word: math.Float64bits(f)}
 }
 
-func columnarFloatAvgCell(sum float64, count int64, w *Workspace, r *Result) (Cell, error) {
-	if math.IsNaN(sum) || math.IsInf(sum, 0) {
-		return Cell{kind: TypeNumber, word: math.Float64bits(sum / float64(count))}, nil
-	}
-	var buf [32]byte
-	raw := strconv.AppendFloat(buf[:0], sum, 'g', -1, 64)
-	sc := scalar{kind: kindNumber, num: raw}
-	if iv, ok := parseExactInt64Token(raw); ok {
-		sc.isInt = true
-		sc.ival = iv
-	}
-	var acc aggAcc
-	if err := acc.accumulateNumber(aggAvg, sc, &w.aggregateBudget); err != nil {
-		return Cell{}, err
-	}
-	acc.numN = int(count)
-	cell, err := w.exactAverageCell(&acc)
-	if err != nil {
-		return Cell{}, err
-	}
-	return r.ownFileCell(cell), nil
+// columnarFloatAvgCell is AVG over a float64 column: float8 division, as
+// PostgreSQL's avg(float8) answers.
+func columnarFloatAvgCell(sum float64, count int64) Cell {
+	return Cell{kind: TypeNumber, word: math.Float64bits(sum / float64(count))}
 }
 
 func parseExactInt64Token(raw []byte) (int64, bool) {
@@ -3647,16 +3630,12 @@ func emitCompactGroupRow(
 			}
 			switch kind {
 			case compactCountSumF64:
-				cell, err := columnarFloatAvgCell(sumF64, count, w, r)
-				if err != nil {
-					return err
-				}
-				r.Columns[ci].Cells[rowOut] = cell
+				r.Columns[ci].Cells[rowOut] = columnarFloatAvgCell(sumF64, count)
 			case compactCountSumI64:
 				acc := aggAcc{
 					smallCoeff: sumI64,
 					smallScale: int64(valScale),
-					digits:     int32(intDigits64(sumI64)),
+					dscale:     int32(max(-int64(valScale), 0)),
 					numN:       int(count),
 				}
 				cell, err := w.exactAverageCell(&acc)

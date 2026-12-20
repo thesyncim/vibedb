@@ -412,7 +412,8 @@ formats. In typed mode `length`, `char_length`, `character_length` and
 
 | Expression in default mode | Reported type |
 | --- | --- |
-| Plain projection, exact number, `SUM`, `AVG`, `MIN`, `MAX` | JSON |
+| Plain projection, exact number, `MIN`, `MAX` | JSON |
+| `SUM` or `AVG` | `numeric`; `SUM` of `smallint` or `integer` is `int8`, and both are `float8` over `double precision` |
 | `COUNT` or integer window result | `int8` |
 | `CAST(x AS TEXT)` or a comparison | `text` or `bool` |
 

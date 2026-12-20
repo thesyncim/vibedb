@@ -305,7 +305,7 @@ func TestWindowKernelAggregateFilterAndDistinctExactSemantics(t *testing.T) {
 	}
 	result := runWindowTest(t, &input, &plan)
 	for row, got := range setTestRows(result) {
-		want := []string{`6`, `5`, `3`, `10`, `6`, `2`, `1`, `3.0`}
+		want := []string{`6`, `5`, `3`, `10.00`, `6.00`, `2.0000000000000000`, `1`, `3.0`}
 		if !slices.Equal(got, want) {
 			t.Fatalf("row %d = %v, want %v", row, got, want)
 		}
@@ -370,7 +370,7 @@ func TestWindowKernelDistinctEmptyFrame(t *testing.T) {
 		},
 	}
 	assertSetRows(t, runWindowTest(t, &input, &plan), [][]string{
-		{`1`, `1`, `1`}, {`0`, `null`, `null`},
+		{`1`, `1`, `1.00000000000000000000`}, {`0`, `null`, `null`},
 	})
 }
 
@@ -592,7 +592,9 @@ func TestWindowKernelFrameExclusionAverageAndEmptyFrame(t *testing.T) {
 		},
 	}
 	assertSetRows(t, runWindowTest(t, &input, &plan), [][]string{
-		{`5`, `6`, `4`}, {`4`, `6`, `5`}, {`3`, `3`, `4`},
+		{`5.0000000000000000`, `6.0000000000000000`, `4.0000000000000000`},
+		{`4.0000000000000000`, `6.0000000000000000`, `5.0000000000000000`},
+		{`3.0000000000000000`, `3.0000000000000000`, `4.0000000000000000`},
 	})
 
 	empty := windowRowsFrame{
@@ -788,11 +790,11 @@ func TestWindowKernelSlidingRowsAggregates(t *testing.T) {
 	}
 	result := runWindowTest(t, &input, &plan)
 	assertSetRows(t, result, [][]string{
-		{`2`, `2`, `3`, `1.5`, `1`, `2.00`},
-		{`3`, `2`, `3`, `1.5`, `1`, `2.00`},
-		{`3`, `2`, `6`, `3`, `2.00`, `4`},
-		{`3`, `2`, `12`, `6`, `4`, `8`},
-		{`2`, `2`, `12`, `6`, `4`, `8`},
+		{`2`, `2`, `3.00`, `1.5000000000000000`, `1`, `2.00`},
+		{`3`, `2`, `3.00`, `1.5000000000000000`, `1`, `2.00`},
+		{`3`, `2`, `6.00`, `3.0000000000000000`, `2.00`, `4`},
+		{`3`, `2`, `12`, `6.0000000000000000`, `4`, `8`},
+		{`2`, `2`, `12`, `6.0000000000000000`, `4`, `8`},
 	})
 }
 
@@ -822,8 +824,8 @@ func TestWindowKernelUnboundedFramesExactDecimalsAndEmptyFrame(t *testing.T) {
 	}
 	result := runWindowTest(t, &input, &plan)
 	assertSetRows(t, result, [][]string{
-		{`9007199254740994`, `4503599627370497`, `2.0`, `9007199254740992`, `2`, `1`},
-		{`9007199254740994`, `4503599627370497`, `2.0`, `9007199254740992`, `null`, `0`},
+		{`9007199254740994.0`, `4503599627370497.0000`, `2.0`, `9007199254740992`, `2.0`, `1`},
+		{`9007199254740994.0`, `4503599627370497.0000`, `2.0`, `9007199254740992`, `null`, `0`},
 	})
 }
 
@@ -1253,8 +1255,8 @@ func TestWindowKernelWideDecimalAggregation(t *testing.T) {
 	}
 	result := runWindowTest(t, &input, &plan)
 	assertSetRows(t, result, [][]string{
-		{`23456789012345678901234567890.25`, `11728394506172839450617283945.125`},
-		{`23456789012345678901234567890.25`, `11728394506172839450617283945.125`},
+		{`23456789012345678901234567890.250`, `11728394506172839450617283945.125`},
+		{`23456789012345678901234567890.250`, `11728394506172839450617283945.125`},
 	})
 }
 
@@ -1272,40 +1274,42 @@ func TestWindowKernelDecimalOutputNormalization(t *testing.T) {
 		},
 	}
 	assertSetRows(t, runWindowTest(t, &input, &plan), [][]string{
-		{`3`, `1.5`}, {`3`, `1.5`},
+		{`3.0`, `1.5000000000000000`}, {`3.0`, `1.5000000000000000`},
 	})
 }
 
-func TestWindowKernelAverageFastPathExactAndTiesToEven(t *testing.T) {
+// TestWindowKernelAverageMatchesPostgreSQLNumericDivision pins the window
+// AVG against PostgreSQL 16's numeric_div output.
+func TestWindowKernelAverageMatchesPostgreSQLNumericDivision(t *testing.T) {
 	tests := []struct {
 		coefficient int64
 		scale       int64
 		count       int64
 		want        string
 	}{
-		{1, 0, 2, `0.5`},
-		{1, 0, 3, `0.3333333333333333333333333333333333`},
-		{2, 0, 3, `0.6666666666666666666666666666666667`},
-		{-1, 0, 8, `-0.125`},
-		{506612146037681, 9, 84, `6031096976639059523809.52380952381`},
-		{1, 0, 562949953421312, `0.000000000000001776356839400250464677810668945312`},
-		{3, 0, 281474976710656, `0.00000000000001065814103640150278806686401367188`},
+		{1, 0, 2, `0.50000000000000000000`},
+		{1, 0, 3, `0.33333333333333333333`},
+		{2, 0, 3, `0.66666666666666666667`},
+		{-1, 0, 8, `-0.12500000000000000000`},
+		{506612146037681, 9, 84, `6031096976639059523810`},
+		{1, 0, 562949953421312, `0.00000000000000177635683940025046`},
+		{3, 0, 281474976710656, `0.00000000000001065814103640150279`},
 	}
 	for iteration, test := range tests {
-		if test.count > int64(math.MaxInt) {
-			continue
-		}
 		var executor windowExecutor
 		executor.numberOut = make([]byte, 0, 512)
-		executor.negative = make([]byte, 0, averageDigits+2)
+		executor.aggregateBudget.begin(defaultAggregateBytes)
 		executor.aggregate.n = int(test.count)
 		executor.aggregate.sum = decimalSum{
 			set: true, smallCoeff: test.coefficient, smallScale: test.scale,
 			digits: intDigits64(test.coefficient),
 		}
-		got, ok, err := executor.windowAverageCellFast()
-		if err != nil || !ok {
-			t.Fatalf("iteration %d fast average = ok %v err %v", iteration, ok, err)
+		if err := executor.scales.add(int32(max(-test.scale, 0))); err != nil {
+			t.Fatal(err)
+		}
+		got, err := executor.windowExactCell(windowAvg, false)
+		if err != nil {
+			t.Fatalf("iteration %d average: %v", iteration, err)
 		}
 		if string(got.raw) != test.want {
 			t.Fatalf("iteration %d (%d*10^%d)/%d = %s, want %s",

@@ -65,8 +65,8 @@ func TestSQLDriverSharedSelectSurface(t *testing.T) {
 		[]string{"a", "d"})
 
 	var (
-		team                      string
-		count, sum, avg, min, max int64
+		team, avg            string // AVG is numeric, as in PostgreSQL
+		count, sum, min, max int64
 	)
 	if err := db.QueryRow(`
 		SELECT team, COUNT(*), SUM(n), AVG(n), MIN(n), MAX(n)
@@ -78,9 +78,9 @@ func TestSQLDriverSharedSelectSurface(t *testing.T) {
 	).Scan(&team, &count, &sum, &avg, &min, &max); err != nil {
 		t.Fatal(err)
 	}
-	if team != "blue" || count != 2 || sum != 12 || avg != 6 || min != 5 || max != 7 {
+	if team != "blue" || count != 2 || sum != 12 || avg != "6.0000000000000000" || min != 5 || max != 7 {
 		t.Fatalf(
-			"aggregate row = (%q,%d,%d,%d,%d,%d), want (blue,2,12,6,5,7)",
+			"aggregate row = (%q,%d,%d,%s,%d,%d), want (blue,2,12,6.0000000000000000,5,7)",
 			team, count, sum, avg, min, max)
 	}
 }

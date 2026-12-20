@@ -15,117 +15,83 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func TestExactAggCompactNonTerminatingAverageEquivalence(t *testing.T) {
-	type avgCase struct {
+// TestExactAggAverageMatchesPostgreSQLNumericDivision pins AVG of a compact
+// sum against PostgreSQL 16's numeric_div output (select_div_scale, half away
+// from zero) and checks the warmed path allocates nothing.
+func TestExactAggAverageMatchesPostgreSQLNumericDivision(t *testing.T) {
+	cases := []struct {
 		coeff int64
 		scale int64
 		count int
+		want  string
+	}{
+		{1, 0, 3, "0.33333333333333333333"},
+		{2, 0, 3, "0.66666666666666666667"},
+		{-1, 0, 3, "-0.33333333333333333333"},
+		{-2, 0, 3, "-0.66666666666666666667"},
+		{1, 0, 6, "0.16666666666666666667"},
+		{5, 0, 6, "0.83333333333333333333"},
+		{1, 0, 7, "0.14285714285714285714"},
+		{22, 0, 7, "3.1428571428571429"},
+		{1, 0, 9, "0.11111111111111111111"},
+		{1, 0, 11, "0.09090909090909090909"},
+		{1, 0, 12, "0.08333333333333333333"},
+		{1, 0, 13, "0.07692307692307692308"},
+		{1, 0, 17, "0.05882352941176470588"},
+		{1, 0, 19, "0.05263157894736842105"},
+		{10, 0, 3, "3.3333333333333333"},
+		{100, 0, 3, "33.3333333333333333"},
+		{1, -5, 3, "0.000003333333333333333333"},
+		{1, 5, 3, "33333.333333333333"},
+		{-1, -5, 3, "-0.000003333333333333333333"},
+		{-1, 5, 3, "-33333.333333333333"},
+		{1, -20, 3, "0.0000000000000000000033333333333333333333"},
+		{1, 20, 3, "33333333333333333333"},
+		{1, -35, 3, "0.0000000000000000000000000000000000033333333333333333"},
+		{1, 35, 3, "33333333333333333333333333333333333"},
+		{math.MaxInt64, 0, 3, "3074457345618258602"},
+		{math.MinInt64, 0, 3, "-3074457345618258603"},
+		{math.MaxInt64, -3, 7, "1317624576693539.4010"},
+		{math.MinInt64, 3, 7, "-1317624576693539401143"},
+		{math.MaxInt64, 0, 999983, "9223528836845.0022"},
+		{math.MinInt64, 0, 999983, "-9223528836845.0022"},
+		{999999999999999999, 0, 3, "333333333333333333"},
+		{3, 0, 6, "0.50000000000000000000"},
+		{5, 0, 14, "0.35714285714285714286"},
+		{7, 0, 14, "0.50000000000000000000"},
+		{1, 0, 30, "0.03333333333333333333"},
+		{29, 0, 30, "0.96666666666666666667"},
+		{999999999999999999, -18, 1, "0.99999999999999999900"},
+		{math.MaxInt64 - 1, -2, 3, "30744573456182586.02"},
+		{4, 0, 2, "2.0000000000000000"},
+		{0, -3, 4, "0.00000000000000000000"},
+		{12345678901234567, -2, 3, "41152263004115.2233"},
 	}
-	cases := []avgCase{
-		{1, 0, 3},
-		{2, 0, 3},
-		{-1, 0, 3},
-		{-2, 0, 3},
-		{1, 0, 6},
-		{5, 0, 6},
-		{1, 0, 7},
-		{22, 0, 7},
-		{1, 0, 9},
-		{1, 0, 11},
-		{1, 0, 12},
-		{1, 0, 13},
-		{1, 0, 17},
-		{1, 0, 19},
-		{10, 0, 3},
-		{100, 0, 3},
-		{1, -5, 3},
-		{1, 5, 3},
-		{-1, -5, 3},
-		{-1, 5, 3},
-		{1, -20, 3},
-		{1, 20, 3},
-		{1, -35, 3},
-		{1, 35, 3},
-		{math.MaxInt64, 0, 3},
-		{math.MinInt64, 0, 3},
-		{math.MaxInt64, -3, 7},
-		{math.MinInt64, 3, 7},
-		{math.MaxInt64, 0, 999983},
-		{math.MinInt64, 0, 999983},
-		{999999999999999999, 0, 3},
-		// Exact half-way tie cases around the 34th significant digit.
-		{3, 0, 6},
-		{5, 0, 14},
-		{7, 0, 14},
-		{1, 0, 30},
-		{29, 0, 30},
-		// Scale-shifted repeating 9s that round up and carry across all 34 digits.
-		{999999999999999999, -18, 1},
-		{math.MaxInt64 - 1, -2, 3},
-	}
-
-	rng := rand.New(rand.NewSource(42))
-	for range 200 {
-		coeff := rng.Int63()
-		if rng.Intn(2) == 0 {
-			coeff = -coeff
-		}
-		if coeff == 0 {
-			coeff = 1
-		}
-		denoms := []int{3, 6, 7, 9, 11, 12, 13, 14, 15, 17, 19, 21, 23, 27, 29, 31, 37, 97, 999, 100003}
-		count := denoms[rng.Intn(len(denoms))]
-		scale := int64(rng.Intn(61) - 30)
-		cases = append(cases, avgCase{coeff: coeff, scale: scale, count: count})
-	}
-
 	var w Workspace
-	var wRef Workspace
 	w.aggregateBudget.begin(defaultAggregateBytes)
-	wRef.aggregateBudget.begin(defaultAggregateBytes)
-	var ref decimalSum
-	var refLease aggregateLease
-	var refBudget aggregateBudget
-	refBudget.begin(defaultAggregateBytes)
 	for _, tc := range cases {
 		var acc aggAcc
 		acc.flags = aggFlagInlineSum
 		acc.smallCoeff = tc.coeff
 		acc.smallScale = tc.scale
+		acc.dscale = int32(max(-tc.scale, 0))
 		acc.numN = tc.count
-
 		w.aggregateOut = w.aggregateOut[:0]
-		gotCell, err := w.exactAverageCell(&acc)
+		cell, err := w.exactAverageCell(&acc)
 		if err != nil {
 			t.Fatalf("exactAverageCell(%+v): %v", tc, err)
 		}
-		got := string(gotCell.JSON())
-
-		// Compute reference with arbitrary-precision big.Int via computeAverage + exactDecimalCell.
-		ref.reset()
-		refLease = aggregateLease{}
-		refBudget.begin(defaultAggregateBytes)
-		if err := ref.computeAverage(nil, true, tc.coeff, tc.scale, tc.count, &refLease, &refBudget); err != nil {
-			t.Fatalf("computeAverage(%+v): %v", tc, err)
-		}
-		wRef.aggregateOut = wRef.aggregateOut[:0]
-		wantCell, err := wRef.exactDecimalCell(&ref)
-		if err != nil {
-			t.Fatalf("exactDecimalCell(%+v): %v", tc, err)
-		}
-		want := string(wantCell.JSON())
-		if got != want {
-			t.Fatalf("AVG mismatch for %+v: got %q, want %q", tc, got, want)
+		if got := string(cell.JSON()); got != tc.want {
+			t.Fatalf("AVG of %de%d over %d = %s, want %s", tc.coeff, tc.scale, tc.count, got, tc.want)
 		}
 	}
 
-	// Verify 0 heap allocations on a non-terminating compact AVG.
 	var acc aggAcc
 	acc.flags = aggFlagInlineSum
 	acc.smallCoeff = 12345678901234567
 	acc.smallScale = -2
+	acc.dscale = 2
 	acc.numN = 3
-	// Warm aggregateOut.
 	if _, err := w.exactAverageCell(&acc); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +101,7 @@ func TestExactAggCompactNonTerminatingAverageEquivalence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("exactAverageCell compact non-terminating allocs = %.1f, want 0", allocs)
+		t.Fatalf("exactAverageCell allocs = %.1f, want 0", allocs)
 	}
 }
 

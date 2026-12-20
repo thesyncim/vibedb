@@ -372,3 +372,62 @@ func TestIntegerArithmeticPublishesPostgreSQLTypes(t *testing.T) {
 		t.Fatalf("rows = %q", rows)
 	}
 }
+
+// TestAggregatesPublishPostgreSQLTypes pins SUM and AVG result types: over
+// an untyped document path both are numeric, as PostgreSQL resolves them,
+// and AVG prints numeric division's scale.
+func TestAggregatesPublishPostgreSQLTypes(t *testing.T) {
+	c := connect(t)
+	messages := c.query(`SELECT AVG(age), SUM(age), COUNT(*) FROM users`)
+	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
+	if len(description) != 3 || description[0].oid != oidNumeric || description[1].oid != oidNumeric ||
+		description[2].oid != oidInt8 {
+		t.Fatalf("RowDescription = %+v", description)
+	}
+	rows := rowsOf(t, messages)
+	if len(rows) != 1 || !strings.Contains(string(rows[0][0]), ".") {
+		t.Fatalf("rows = %q", rows)
+	}
+}
+
+// TestAggregatesOverDeclaredColumnsPublishPostgreSQLTypes pins SUM and AVG
+// result types by declared argument type, as PostgreSQL 16 resolves them:
+// sum(int4) is int8, avg of an integer is numeric, and both are float8 over
+// float8. Every integer DDL spelling stores one integer domain, so a BIGINT
+// column sums as int8 too rather than PostgreSQL's numeric.
+func TestAggregatesOverDeclaredColumnsPublishPostgreSQLTypes(t *testing.T) {
+	c := connect(t)
+	requireWireOK(t, c.query(`CREATE TABLE agg_types (id INT4 PRIMARY KEY, i INT4, f DOUBLE PRECISION, d NUMERIC)`))
+	requireWireOK(t, c.query(`INSERT INTO agg_types VALUES (1, 1, 0.5, 1.50), (2, 2, 1.5, 2.250)`))
+	messages := c.query(`SELECT SUM(i), AVG(i), SUM(f), AVG(f), SUM(d), AVG(d) FROM agg_types`)
+	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
+	want := []uint32{oidInt8, oidNumeric, oidFloat8, oidFloat8, oidNumeric, oidNumeric}
+	if len(description) != len(want) {
+		t.Fatalf("RowDescription = %+v", description)
+	}
+	for i := range want {
+		if uint32(description[i].oid) != want[i] {
+			t.Fatalf("column %d oid = %d, want %d (%+v)", i, description[i].oid, want[i], description)
+		}
+	}
+	rows := rowsOf(t, messages)
+	got := make([]string, len(rows[0]))
+	for i := range rows[0] {
+		got[i] = string(rows[0][i])
+	}
+	wantRow := []string{"3", "1.5000000000000000", "2", "1", "3.750", "1.8750000000000000"}
+	if strings.Join(got, "|") != strings.Join(wantRow, "|") {
+		t.Fatalf("row = %q, want %q", got, wantRow)
+	}
+}
+
+// TestWindowAggregatesPublishNumeric pins window SUM and AVG over an untyped
+// path as numeric, with numeric division's scale.
+func TestWindowAggregatesPublishNumeric(t *testing.T) {
+	c := connect(t)
+	messages := c.query(`SELECT AVG(age) OVER () AS a, SUM(age) OVER () AS s FROM users`)
+	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
+	if len(description) != 2 || description[0].oid != oidNumeric || description[1].oid != oidNumeric {
+		t.Fatalf("RowDescription = %+v", description)
+	}
+}

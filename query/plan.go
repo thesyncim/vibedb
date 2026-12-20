@@ -141,12 +141,16 @@ func (q *Query) AppendSchema(dst []OutputColumn) []OutputColumn {
 		if col.agg != aggNone {
 			valueType = TypeNumber
 		}
-		dst = append(dst, OutputColumn{
+		out := OutputColumn{
 			Header:    p.headers[i],
 			Ordinal:   uint32(i),
 			Reduction: Reduction(col.agg),
 			Type:      valueType,
-		})
+		}
+		if col.agg == aggSum || col.agg == aggAvg {
+			out.Representation = aggregateRepresentation(col.agg == aggAvg, col.argType)
+		}
+		dst = append(dst, out)
 	}
 	return dst
 }

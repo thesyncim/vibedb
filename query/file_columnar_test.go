@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1529,7 +1530,12 @@ func TestFileColumnarLocalDenseAndPostOrderEdgeCases(t *testing.T) {
 			}
 			for i := range colRows {
 				for j := range colRows[i] {
-					if colRows[i][j] != docRows[i][j] {
+					// amount is a float64 column, so its SUM is float8 there and
+					// numeric over the JSON documents: equal values, different
+					// display scales.
+					if colRows[i][j] != docRows[i][j] &&
+						!(amountColumn(strings.Split(colHdr, ",")[j]) &&
+							sameDecimalValue(colRows[i][j], docRows[i][j])) {
 						t.Fatalf("row %d col %d mismatch: col=%q doc=%q\ncolRow=%v\ndocRow=%v",
 							i, j, colRows[i][j], docRows[i][j], colRows[i], docRows[i])
 					}
@@ -1583,7 +1589,8 @@ func TestFileColumnarLocalDenseAndPostOrderEdgeCases(t *testing.T) {
 		}
 		for i := range colRows {
 			for j := range colRows[i] {
-				if colRows[i][j] != docRows[i][j] {
+				// Column 2 is SUM(amount), float8 over the columnar source.
+				if colRows[i][j] != docRows[i][j] && !(j == 2 && sameDecimalValue(colRows[i][j], docRows[i][j])) {
 					t.Fatalf("row %d col %d mismatch after Exec reuse: col=%q doc=%q", i, j, colRows[i][j], docRows[i][j])
 				}
 			}
@@ -1806,4 +1813,16 @@ func TestFileColumnarLocalDenseOverflowAndFloatSpecials(t *testing.T) {
 			}
 		}
 	})
+}
+
+// amountColumn reports a SUM over the float64 amount column, by header or
+// by its alias.
+func amountColumn(header string) bool {
+	return strings.Contains(header, "amount") || header == "total"
+}
+
+func sameDecimalValue(a, b string) bool {
+	x, okA := new(big.Rat).SetString(a)
+	y, okB := new(big.Rat).SetString(b)
+	return okA && okB && x.Cmp(y) == 0
 }

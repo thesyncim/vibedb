@@ -26,6 +26,7 @@ func seedWindowProtocol(t *testing.T, c *testClient) {
 	}
 }
 
+// value is a NUMBER (float8) column, so window SUM publishes float8.
 func TestWindowSimpleExtendedPeerDefaultsExactDecimalsAndRowDescription(t *testing.T) {
 	c := connectSQLCatalog(t)
 	seedWindowProtocol(t, c)
@@ -38,7 +39,7 @@ func TestWindowSimpleExtendedPeerDefaultsExactDecimalsAndRowDescription(t *testi
 	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 3 || description[0].name != "id" ||
 		description[1].name != "peer_sum" || description[2].name != "position" ||
-		description[0].oid != oidJSON || description[1].oid != oidJSON ||
+		description[0].oid != oidJSON || description[1].oid != oidFloat8 ||
 		description[2].oid != oidInt8 || description[2].size != 8 ||
 		description[0].format != formatText || description[1].format != formatText ||
 		description[2].format != formatText {
@@ -72,7 +73,7 @@ func TestWindowSimpleExtendedPeerDefaultsExactDecimalsAndRowDescription(t *testi
 		description[1].name != "previous" || description[2].name != "tile" ||
 		description[3].name != "rolling" ||
 		description[0].oid != oidJSON || description[1].oid != oidJSON ||
-		description[2].oid != oidInt8 || description[3].oid != oidJSON {
+		description[2].oid != oidInt8 || description[3].oid != oidFloat8 {
 		t.Fatalf("extended window RowDescription = %+v", description)
 	}
 	rows = rowsOf(t, messages)
@@ -99,7 +100,7 @@ func TestWindowProtocolNamedRangeExclusionSQLStateAndPosition(t *testing.T) {
 	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 2 || description[0].name != "id" ||
 		description[1].name != "ranged" || description[0].oid != oidJSON ||
-		description[1].oid != oidJSON {
+		description[1].oid != oidFloat8 {
 		t.Fatalf("named RANGE RowDescription = %+v", description)
 	}
 	assertWindowProtocolRows(t, rowsOf(t, messages), [][]string{
@@ -122,7 +123,7 @@ func TestWindowProtocolNamedRangeExclusionSQLStateAndPosition(t *testing.T) {
 		ORDER BY id`)
 	description = decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 3 || description[0].oid != oidJSON ||
-		description[1].oid != oidInt8 || description[2].oid != oidJSON {
+		description[1].oid != oidInt8 || description[2].oid != oidFloat8 {
 		t.Fatalf("NULL/missing RANGE RowDescription = %+v", description)
 	}
 	assertWindowProtocolRows(t, rowsOf(t, messages), [][]string{

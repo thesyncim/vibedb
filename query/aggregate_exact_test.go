@@ -2,7 +2,6 @@ package query
 
 import (
 	"errors"
-	"math/big"
 	"strings"
 	"testing"
 
@@ -39,24 +38,24 @@ func TestExactSumCommonDecimals(t *testing.T) {
 }
 
 func TestExactAveragePolicy(t *testing.T) {
-	t.Run("finite result stays exact", func(t *testing.T) {
+	t.Run("finite result has the division scale", func(t *testing.T) {
 		result, err := Select(Avg("n")).Run(FromSegment(aggregateSegment(t,
 			`{"n":1}`, `{"n":2}`,
 		)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertAggregateJSON(t, result, "avg(n)", "1.5")
+		assertAggregateJSON(t, result, "avg(n)", "1.5000000000000000")
 	})
 
-	t.Run("nonterminating result is 34 digit half even", func(t *testing.T) {
+	t.Run("nonterminating result has twenty fraction digits", func(t *testing.T) {
 		result, err := Select(Avg("n")).Run(FromSegment(aggregateSegment(t,
 			`{"n":1}`, `{"n":0}`, `{"n":0}`,
 		)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertAggregateJSON(t, result, "avg(n)", "0."+strings.Repeat("3", averageDigits))
+		assertAggregateJSON(t, result, "avg(n)", "0."+strings.Repeat("3", 20))
 	})
 
 	for _, test := range []struct {
@@ -65,14 +64,14 @@ func TestExactAveragePolicy(t *testing.T) {
 		want  string
 	}{
 		{
-			name:  "halfway retained digit even rounds down",
+			name:  "wide integer average keeps every digit",
 			value: "12345678901234567890123456789012345",
-			want:  "12345678901234567890123456789012340",
+			want:  "12345678901234567890123456789012345",
 		},
 		{
-			name:  "halfway retained digit odd rounds up",
+			name:  "wide odd integer average keeps every digit",
 			value: "12345678901234567890123456789012355",
-			want:  "12345678901234567890123456789012360",
+			want:  "12345678901234567890123456789012355",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -189,7 +188,7 @@ func TestExactGroupedAggregates(t *testing.T) {
 	}
 	assertColumnJSON(t, result, "g", `"a"`, `"b"`)
 	assertColumnJSON(t, result, "sum(n)", "9007199254741000", "-9007199254741000")
-	assertColumnJSON(t, result, "avg(n)", "4503599627370500", "-4503599627370500")
+	assertColumnJSON(t, result, "avg(n)", "4503599627370500.0000", "-4503599627370500.0000")
 	assertColumnJSON(t, result, "min(n)", "7", "-9007199254740994")
 	assertColumnJSON(t, result, "max(n)", "9007199254740993", "-6")
 }
@@ -286,73 +285,42 @@ func TestExactAverageWarmAllocations(t *testing.T) {
 	}); got != 0 {
 		t.Fatalf("warmed exact AVG allocated %.2f times per run", got)
 	}
-	assertAggregateJSON(t, exec.Result, "avg(n)", "2")
+	assertAggregateJSON(t, exec.Result, "avg(n)", "2.0000000000000000")
 }
 
 func TestExactAverageTrailingZeroNormalization(t *testing.T) {
-	// Reproduces the 10x decimal-shift bug when normalizeBig strips trailing
-	// zeros from a big coefficient and increments scale while leaving s.parse
-	// un-truncated.
+	// Every want is PostgreSQL 16's avg over the sum and rows-1 zeros. The
+	// cases began as regressions for a decimal shift when trailing zeros were
+	// stripped from a big quotient.
 	cases := []struct {
 		name string
 		sum  string
 		rows int
 		want string
 	}{
+		{name: "tpch_lt_0_1", sum: "10.61", rows: 215, want: "0.04934883720930232558"},
+		{name: "negative_lt_0_1", sum: "-10.61", rows: 215, want: "-0.04934883720930232558"},
+		{name: "lt_0_01", sum: "1.061", rows: 215, want: "0.00493488372093023256"},
+		{name: "gt_1", sum: "10610", rows: 215, want: "49.3488372093023256"},
 		{
-			// 10.61 / 215 = 0.0493488372093023255813953488372093023...
-			// 34th significant digit is '0', stripped by normalizeBig().
-			name: "tpch_lt_0_1_trailing_zero",
-			sum:  "10.61",
-			rows: 215,
-			want: "0.0493488372093023255813953488372093",
-		},
-		{
-			name: "negative_lt_0_1_trailing_zero",
-			sum:  "-10.61",
-			rows: 215,
-			want: "-0.0493488372093023255813953488372093",
-		},
-		{
-			name: "lt_0_01_trailing_zero",
-			sum:  "1.061",
-			rows: 215,
-			want: "0.00493488372093023255813953488372093",
-		},
-		{
-			name: "gt_1_trailing_zero",
-			sum:  "10610",
-			rows: 215,
-			want: "49.3488372093023255813953488372093",
-		},
-		{
-			// 1 / 7000000000000000000000000000000000 * 7... pick a small
-			// denominator whose 34-digit quotient ends in two zeros:
-			// 10000 / 3333333333333333333333333333333333? Simpler:
-			// 100 / 299 -> 0.334448160535117056856187290969899665...
-			// 10.61 / 215 has 1 trailing zero; 3000000000000000000000000000000000 / 3 = 10^33 (demotes).
-			// 1000000000000000000000000000000100 / 3 -> ...333333333333333333333333333333366.666...
-			// 1000000000000000000000000000000000 + 300 = ...300 / 3 = ...100 (exact, 2 trailing zeros, 32 digits -> stays big!)
 			name: "exact_big_multiple_trailing_zeros",
 			sum:  "3000000000000000000000000000000300",
 			rows: 3,
 			want: "1000000000000000000000000000000100",
 		},
 		{
-			// Rounding carry produces 3 trailing zeros in a 34-digit quotient
-			// that stays big (>18 digits) and is < 0.1; before the fix this
-			// shifted by 10^3 (1000x too large).
+			// Rounding carries into trailing zeros that the display scale keeps.
 			name: "rounding_carry_multiple_trailing_zeros_lt_0_1",
 			sum:  "0.030000000000000000000000000000029999",
 			rows: 3,
-			want: "0.01000000000000000000000000000001",
+			want: "0.010000000000000000000000000000010000",
 		},
 		{
-			// Scientific-notation AVG (< 0.1 scaled by 1e-5000) with trailing zero.
-			name: "scientific_lt_0_1_trailing_zero",
+			// The division scale is capped at 1000 digits, as numeric's is.
+			name: "scientific_lt_0_1_rounds_at_max_display_scale",
 			sum:  "10.61e-5000",
 			rows: 215,
-			want: "493488372093023255813953488372093e-5034",
+			want: "0." + strings.Repeat("0", 1000),
 		},
 	}
 
@@ -368,28 +336,6 @@ func TestExactAverageTrailingZeroNormalization(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertAggregateJSON(t, result, "avg(n)", tc.want)
-
-			// Verify against exact big.Rat within 0.5 ULP of 34 significant digits.
-			num, ok := new(big.Rat).SetString(tc.sum)
-			if !ok {
-				t.Fatalf("invalid sum %q", tc.sum)
-			}
-			exact := new(big.Rat).Quo(num, big.NewRat(int64(tc.rows), 1))
-			gotCell, _ := result.Column("avg(n)")
-			gotRat, ok := new(big.Rat).SetString(string(gotCell.Cells[0].JSON()))
-			if !ok {
-				t.Fatalf("invalid avg JSON %q", string(gotCell.Cells[0].JSON()))
-			}
-			diff := new(big.Rat).Sub(gotRat, exact)
-			diff.Abs(diff)
-			// Relative error must be <= 1e-33 (34 significant digits half-even).
-			absExact := new(big.Rat).Abs(exact)
-			rel := new(big.Rat).Quo(diff, absExact)
-			maxRel, _ := new(big.Rat).SetString("1e-33")
-			if rel.Cmp(maxRel) > 0 {
-				t.Fatalf("avg(n) = %s, relative error %s exceeds 1e-33 vs exact %s",
-					string(gotCell.Cells[0].JSON()), rel.FloatString(40), exact.FloatString(40))
-			}
 		})
 	}
 

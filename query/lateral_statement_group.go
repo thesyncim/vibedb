@@ -619,6 +619,7 @@ func (g *lateralGroupProgram) repeatNumber(
 		return Cell{}, err
 	}
 	number.n = count
+	g.acc.dscale = scalarDisplayScale(value)
 	if count > 1 {
 		if err := lateralMultiplyDecimal(
 			&number.sum, count, &g.acc.lease, &g.exact.aggregateBudget,

@@ -1201,7 +1201,6 @@ func (a *aggAcc) addInt64Chunk(chunkSum int64, chunkCount int, b *aggregateBudge
 			a.flags |= aggFlagInlineSum
 			a.smallCoeff = chunkSum
 			a.smallScale = 0
-			a.digits = int32(intDigits64(chunkSum))
 			a.numN += chunkCount
 			return nil
 		}
@@ -1210,7 +1209,6 @@ func (a *aggAcc) addInt64Chunk(chunkSum int64, chunkCount int, b *aggregateBudge
 				if sum, sumOK := checkedAddInt64(current, chunkSum); sumOK {
 					a.smallCoeff = sum
 					a.smallScale = 0
-					a.digits = int32(intDigits64(sum))
 					a.numN += chunkCount
 					return nil
 				}
@@ -1218,7 +1216,6 @@ func (a *aggAcc) addInt64Chunk(chunkSum int64, chunkCount int, b *aggregateBudge
 		} else if sum, scale, ok := addSmallDecimals(a.smallCoeff, a.smallScale, chunkSum, 0); ok {
 			a.smallCoeff = sum
 			a.smallScale = scale
-			a.digits = int32(intDigits64(sum))
 			a.numN += chunkCount
 			return nil
 		}

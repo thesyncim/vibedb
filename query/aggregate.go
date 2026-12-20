@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"math/bits"
 	"strconv"
-	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -22,8 +20,6 @@ const (
 
 var (
 	aggregateBigTen   = big.NewInt(10)
-	aggregateBigTwo   = big.NewInt(2)
-	aggregateBigFive  = big.NewInt(5)
 	aggregateBigOne   = big.NewInt(1)
 	aggregateBigPow10 [65]big.Int
 )
@@ -164,10 +160,12 @@ type aggAcc struct {
 	numN       int
 	smallCoeff int64
 	smallScale int64
-	digits     int32
-	flags      uint8
-	num        *numberAcc
-	lease      aggregateLease
+	// dscale is the largest display scale of any SUM or AVG input: the
+	// scale PostgreSQL's numeric sum carries and AVG divides at.
+	dscale int32
+	flags  uint8
+	num    *numberAcc
+	lease  aggregateLease
 }
 
 func (a *aggAcc) hasNumber() bool {
@@ -231,7 +229,7 @@ func resetAggs(accs []aggAcc) {
 		accs[i].numN = 0
 		accs[i].smallCoeff = 0
 		accs[i].smallScale = 0
-		accs[i].digits = 0
+		accs[i].dscale = 0
 		accs[i].flags = 0
 		if accs[i].num != nil {
 			accs[i].num.reset()
@@ -299,6 +297,9 @@ func (a *aggAcc) number(b *aggregateBudget) (*numberAcc, error) {
 func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget) error {
 	switch kind {
 	case aggSum, aggAvg:
+		if len(value.num) != 0 {
+			a.noteScale(numericDisplayScale(value.num))
+		}
 		if a.flags&aggFlagOverflow == 0 {
 			inputNeed := aggregateAccBaseBytes + 8*int64(len(value.num)+32)
 			if err := a.lease.reserve(b, inputNeed); err != nil {
@@ -921,62 +922,6 @@ func (s *decimalSum) decimalDigits(v *big.Int) int {
 	return estimate
 }
 
-func appendCompactJSON(dst []byte, coefficient, scale int64) []byte {
-	var zeros int64
-	if coefficient == 0 {
-		scale = 0
-	} else {
-		// The compact accumulation path deliberately postpones
-		// normalization while same-scale terms keep arriving. Canonicalize
-		// only the emitted view so serial, parallel, and spill merges
-		// produce byte-identical encodings without adding work per row.
-		for coefficient%10 == 0 {
-			coefficient /= 10
-			zeros++
-		}
-	}
-	dst = strconv.AppendInt(dst, coefficient, 10)
-	if scale > 0 && zeros > math.MaxInt64-scale {
-		dst = append(dst, 'e')
-		dst = strconv.AppendUint(dst, uint64(scale)+uint64(zeros), 10)
-		return dst
-	}
-	scale += zeros
-	if scale != 0 {
-		dst = append(dst, 'e')
-		dst = strconv.AppendInt(dst, scale, 10)
-	}
-	return dst
-}
-
-func (s *decimalSum) appendJSON(dst []byte) []byte {
-	if !s.big {
-		return appendCompactJSON(dst, s.smallCoeff, s.smallScale)
-	}
-	dst = append(dst, s.parse...)
-	if s.scale.Sign() != 0 {
-		dst = append(dst, 'e')
-		dst = s.scale.Append(dst, 10)
-	}
-	return dst
-}
-
-func compactFixedJSONLen(coefficient, scale int64) (int64, bool) {
-	if coefficient == 0 {
-		return 1, true
-	}
-	negative := coefficient < 0
-	for coefficient%10 == 0 {
-		coefficient /= 10
-		if scale == math.MaxInt64 {
-			return 0, false
-		}
-		scale++
-	}
-	digits := intDigits64(coefficient)
-	return fixedJSONWidth(digits, negative, scale)
-}
-
 func fixedJSONWidth(digits int, negative bool, scale int64) (int64, bool) {
 	sign := int64(0)
 	if negative {
@@ -1002,41 +947,6 @@ func fixedJSONWidth(digits int, negative bool, scale int64) (int64, bool) {
 		width += 2 + zeros // "0.", leading zeroes, coefficient
 	}
 	return width, width <= maxFixedAggregateJSON
-}
-
-// fixedJSONLen reports the ordinary-decimal encoding width after compact
-// normalization. Extremely large positive or negative scales decline so the
-// scientific form can represent them without manufacturing a zero run.
-func (s *decimalSum) fixedJSONLen() (int64, bool) {
-	if !s.big {
-		return compactFixedJSONLen(s.smallCoeff, s.smallScale)
-	}
-	if !s.scale.IsInt64() {
-		return 0, false
-	}
-	return fixedJSONWidth(s.digits, s.sign() < 0, s.scale.Int64())
-}
-
-func appendCompactFixedJSON(dst []byte, coefficient, scale int64) []byte {
-	if coefficient == 0 {
-		return append(dst, '0')
-	}
-	start := len(dst)
-	for coefficient%10 == 0 {
-		coefficient /= 10
-		scale++
-	}
-	dst = strconv.AppendInt(dst, coefficient, 10)
-	return finishFixedJSON(dst, start, scale)
-}
-
-func (s *decimalSum) appendFixedJSON(dst []byte) []byte {
-	if !s.big {
-		return appendCompactFixedJSON(dst, s.smallCoeff, s.smallScale)
-	}
-	start := len(dst)
-	dst = append(dst, s.parse...)
-	return finishFixedJSON(dst, start, s.scale.Int64())
 }
 
 func finishFixedJSON(dst []byte, start int, scale int64) []byte {
@@ -1075,30 +985,6 @@ func finishFixedJSON(dst []byte, start int, scale int64) []byte {
 	return dst
 }
 
-func compactInt64Value(coeff, scale int64) (int64, bool) {
-	if coeff == 0 {
-		return 0, true
-	}
-	for scale < 0 && coeff%10 == 0 {
-		coeff /= 10
-		scale++
-	}
-	if scale < 0 {
-		return 0, false
-	}
-	return multiplyPow10Int64(coeff, scale)
-}
-
-func (s *decimalSum) int64Value() (int64, bool) {
-	if s.big {
-		if s.scale.Sign() < 0 || !s.scale.IsInt64() || !s.coeff.IsInt64() {
-			return 0, false
-		}
-		return multiplyPow10Int64(s.coeff.Int64(), s.scale.Int64())
-	}
-	return compactInt64Value(s.smallCoeff, s.smallScale)
-}
-
 func multiplyPow10Int64(v, scale int64) (int64, bool) {
 	if scale > 18 {
 		return 0, v == 0
@@ -1124,551 +1010,6 @@ func checkedMulInt64(a, b int64) (int64, bool) {
 	return product, product/b == a
 }
 
-func (w *Workspace) exactDecimalCell(sum *decimalSum) (Cell, error) {
-	fixedLen, fixed := sum.fixedJSONLen()
-	encodedLen := int64(sum.digits + 48)
-	if fixed {
-		encodedLen = fixedLen
-	}
-	need := int64(len(w.aggregateOut)) + encodedLen
-	if err := w.aggregateLease.reserve(&w.aggregateBudget, need); err != nil {
-		return Cell{}, err
-	}
-	start := len(w.aggregateOut)
-	if fixed {
-		w.aggregateOut = sum.appendFixedJSON(w.aggregateOut)
-	} else {
-		w.aggregateOut = sum.appendJSON(w.aggregateOut)
-	}
-	raw := w.aggregateOut[start:len(w.aggregateOut):len(w.aggregateOut)]
-	cell := Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
-	if value, ok := sum.int64Value(); ok {
-		cell.flag |= cellInteger
-		cell.word = uint64(value)
-	}
-	return cell, nil
-}
-
-var avgScratchPool = sync.Pool{
-	New: func() any {
-		return new(decimalSum)
-	},
-}
-
-func (w *Workspace) exactCompactDecimalCell(coeff, scale int64, digits int) (Cell, error) {
-	fixedLen, fixed := compactFixedJSONLen(coeff, scale)
-	encodedLen := int64(digits + 48)
-	if fixed {
-		encodedLen = fixedLen
-	}
-	need := int64(len(w.aggregateOut)) + encodedLen
-	if err := w.aggregateLease.reserve(&w.aggregateBudget, need); err != nil {
-		return Cell{}, err
-	}
-	start := len(w.aggregateOut)
-	if fixed {
-		w.aggregateOut = appendCompactFixedJSON(w.aggregateOut, coeff, scale)
-	} else {
-		w.aggregateOut = appendCompactJSON(w.aggregateOut, coeff, scale)
-	}
-	raw := w.aggregateOut[start:len(w.aggregateOut):len(w.aggregateOut)]
-	cell := Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
-	if value, ok := compactInt64Value(coeff, scale); ok {
-		cell.flag |= cellInteger
-		cell.word = uint64(value)
-	}
-	return cell, nil
-}
-
-func exactCompactAverage(smallCoeff, smallScale int64, count int) (int64, int64, int, bool) {
-	if smallCoeff == 0 {
-		return 0, 0, 0, true
-	}
-	neg := smallCoeff < 0
-	numerator := absInt64(smallCoeff)
-	denominator := uint64(count)
-	divisor := gcdUint64(numerator, denominator)
-	num := numerator / divisor
-	den := denominator / divisor
-	twos, fives := 0, 0
-	for den%2 == 0 {
-		den /= 2
-		twos++
-	}
-	for den%5 == 0 {
-		den /= 5
-		fives++
-	}
-	if den != 1 {
-		return 0, 0, 0, false
-	}
-	scaleDown := max(twos, fives)
-	maxMag := uint64(math.MaxInt64)
-	if neg {
-		maxMag = 1 << 63
-	}
-	for i := twos; i < scaleDown; i++ {
-		if num > maxMag/2 {
-			return 0, 0, 0, false
-		}
-		num *= 2
-	}
-	for i := fives; i < scaleDown; i++ {
-		if num > maxMag/5 {
-			return 0, 0, 0, false
-		}
-		num *= 5
-	}
-	newScale, ok := checkedAddInt64(smallScale, -int64(scaleDown))
-	if !ok {
-		return 0, 0, 0, false
-	}
-	var signed int64
-	if neg {
-		if num == 1<<63 {
-			signed = math.MinInt64
-		} else {
-			signed = -int64(num)
-		}
-	} else {
-		signed = int64(num)
-	}
-	return signed, newScale, scaleDown, true
-}
-
-func parseExactInt64DigitsWithScale(digits []byte, neg bool, scale int64) (int64, bool) {
-	if len(digits) == 0 || scale < 0 || scale > 18 || int64(len(digits))+scale > 19 {
-		return 0, false
-	}
-	var mag uint64
-	for _, c := range digits {
-		mag = mag*10 + uint64(c-'0')
-	}
-	if mag == 0 {
-		return 0, true
-	}
-	if scale > 0 {
-		p10 := joinPow10Uint64[scale]
-		hi, lo := bits.Mul64(mag, p10)
-		if hi != 0 {
-			return 0, false
-		}
-		mag = lo
-	}
-	if neg {
-		if mag > 1<<63 {
-			return 0, false
-		}
-		if mag == 1<<63 {
-			return math.MinInt64, true
-		}
-		return -int64(mag), true
-	}
-	if mag > math.MaxInt64 {
-		return 0, false
-	}
-	return int64(mag), true
-}
-
-// exactCompactNonTerminatingAverage computes the exact 34-significant-digit
-// half-even decimal quotient of (smallCoeff * 10^smallScale) / count using pure
-// uint64/bits.Div64 arithmetic directly into w.aggregateOut (0 heap allocs).
-// It declines (handled=false) only for terminating >64-bit decimals or extreme
-// int64 scale overflow so computeAverage handles those rare edges identically.
-func (w *Workspace) exactCompactNonTerminatingAverage(
-	smallCoeff, smallScale int64,
-	count int,
-	lease *aggregateLease,
-) (Cell, bool, error) {
-	if smallCoeff == 0 || count <= 1 {
-		return Cell{}, false, nil
-	}
-	neg := smallCoeff < 0
-	numerator := absInt64(smallCoeff)
-	denominator := uint64(count)
-	divisor := gcdUint64(numerator, denominator)
-	num := numerator / divisor
-	den := denominator / divisor
-
-	d := den
-	for d%2 == 0 {
-		d /= 2
-	}
-	for d%5 == 0 {
-		d /= 5
-	}
-	if d == 1 {
-		return Cell{}, false, nil
-	}
-
-	numDigits := uintDigits(num)
-	denDigits := uintDigits(den)
-	preflight := int64(numDigits + denDigits + averageDigits + 128)
-	if err := lease.reserve(&w.aggregateBudget, aggregateAccBaseBytes+8*preflight); err != nil {
-		return Cell{}, true, err
-	}
-
-	var digs [averageDigits]byte
-	var nDigs int
-	var order int
-	q0 := num / den
-	rem := num % den
-	if q0 > 0 {
-		var tmp [20]byte
-		pos := len(tmp)
-		v := q0
-		for v > 0 {
-			pos--
-			tmp[pos] = byte('0' + v%10)
-			v /= 10
-		}
-		nDigs = len(tmp) - pos
-		copy(digs[:nDigs], tmp[pos:])
-		order = nDigs - 1
-	} else {
-		leadingZeros := 0
-		for {
-			hi, lo := bits.Mul64(rem, 10)
-			var digit uint64
-			digit, rem = bits.Div64(hi, lo, den)
-			if digit != 0 {
-				digs[0] = byte('0' + digit)
-				nDigs = 1
-				order = -(leadingZeros + 1)
-				break
-			}
-			leadingZeros++
-		}
-	}
-
-	shift := averageDigits - 1 - order
-	predicted := int64(max(numDigits, denDigits) + absInt(shift) + averageDigits + 128)
-	if err := lease.reserve(&w.aggregateBudget, aggregateAccBaseBytes+8*predicted); err != nil {
-		return Cell{}, true, err
-	}
-
-	pos := nDigs
-	remDigits := averageDigits - nDigs
-	for remDigits >= 9 {
-		hi, lo := bits.Mul64(rem, 1_000_000_000)
-		var chunk uint64
-		chunk, rem = bits.Div64(hi, lo, den)
-		for j := 8; j >= 0; j-- {
-			digs[pos+j] = byte('0' + chunk%10)
-			chunk /= 10
-		}
-		pos += 9
-		remDigits -= 9
-	}
-	if remDigits > 0 {
-		hi, lo := bits.Mul64(rem, joinPow10Uint64[remDigits])
-		var chunk uint64
-		chunk, rem = bits.Div64(hi, lo, den)
-		for j := remDigits - 1; j >= 0; j-- {
-			digs[pos+j] = byte('0' + chunk%10)
-			chunk /= 10
-		}
-	}
-
-	end := averageDigits
-	scaleAdj := int64(0)
-	doubled, carry := bits.Add64(rem, rem, 0)
-	if carry != 0 || doubled > den || (doubled == den && (digs[averageDigits-1]-'0')&1 != 0) {
-		i := averageDigits - 1
-		for i >= 0 && digs[i] == '9' {
-			digs[i] = '0'
-			i--
-		}
-		if i >= 0 {
-			digs[i]++
-		} else {
-			digs[0] = '1'
-			end = 1
-			scaleAdj = averageDigits
-		}
-	}
-	for end > 1 && digs[end-1] == '0' {
-		end--
-		scaleAdj++
-	}
-
-	netShift, ok := checkedAddInt64(-int64(shift), scaleAdj)
-	if !ok {
-		return Cell{}, false, nil
-	}
-	outScale, ok := checkedAddInt64(smallScale, netShift)
-	if !ok {
-		return Cell{}, false, nil
-	}
-
-	fixedLen, fixed := fixedJSONWidth(end, neg, outScale)
-	encodedLen := int64(end + 48)
-	if fixed {
-		encodedLen = fixedLen
-	}
-	need := int64(len(w.aggregateOut)) + encodedLen
-	if err := w.aggregateLease.reserve(&w.aggregateBudget, need); err != nil {
-		return Cell{}, true, err
-	}
-	start := len(w.aggregateOut)
-	if fixed {
-		if neg {
-			w.aggregateOut = append(w.aggregateOut, '-')
-		}
-		w.aggregateOut = append(w.aggregateOut, digs[:end]...)
-		w.aggregateOut = finishFixedJSON(w.aggregateOut, start, outScale)
-	} else {
-		if neg {
-			w.aggregateOut = append(w.aggregateOut, '-')
-		}
-		w.aggregateOut = append(w.aggregateOut, digs[:end]...)
-		if outScale != 0 {
-			w.aggregateOut = append(w.aggregateOut, 'e')
-			w.aggregateOut = strconv.AppendInt(w.aggregateOut, outScale, 10)
-		}
-	}
-	raw := w.aggregateOut[start:len(w.aggregateOut):len(w.aggregateOut)]
-	cell := Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
-	if outScale >= 0 && end <= 19 {
-		if iv, ok := parseExactInt64DigitsWithScale(digs[:end], neg, outScale); ok {
-			cell.flag |= cellInteger
-			cell.word = uint64(iv)
-		}
-	}
-	return cell, true, nil
-}
-
-func (w *Workspace) exactAverageCell(a *aggAcc) (Cell, error) {
-	if a.flags&aggFlagOverflow == 0 {
-		if a.numN == 0 {
-			return nullCell(), nil
-		}
-		if a.numN == 1 {
-			return w.exactCompactDecimalCell(a.smallCoeff, a.smallScale, intDigits64(a.smallCoeff))
-		}
-		if coeff, scale, scaleDown, ok := exactCompactAverage(a.smallCoeff, a.smallScale, a.numN); ok {
-			digits := intDigits64(coeff)
-			need := aggregateAccBaseBytes + 8*int64(digits+scaleDown+96)
-			if err := a.lease.reserve(&w.aggregateBudget, need); err != nil {
-				return Cell{}, err
-			}
-			return w.exactCompactDecimalCell(coeff, scale, digits)
-		}
-		if cell, handled, err := w.exactCompactNonTerminatingAverage(a.smallCoeff, a.smallScale, a.numN, &a.lease); handled {
-			return cell, err
-		}
-		out := avgScratchPool.Get().(*decimalSum)
-		out.reset()
-		err := out.computeAverage(
-			nil, true, a.smallCoeff, a.smallScale, a.numN, &a.lease, &w.aggregateBudget,
-		)
-		var cell Cell
-		if err == nil {
-			cell, err = w.exactDecimalCell(out)
-		}
-		out.reset()
-		avgScratchPool.Put(out)
-		return cell, err
-	}
-	if a.num == nil || a.num.n == 0 {
-		return nullCell(), nil
-	}
-	// The n==1 path is both exact and the overwhelmingly common grouped-AVG
-	// case. The general half-even quotient is completed below in this file.
-	if a.num.n == 1 {
-		return w.exactDecimalCell(&a.num.sum)
-	}
-	average, err := a.num.averageOf(
-		&a.num.sum, a.num.n, &a.lease, &w.aggregateBudget,
-	)
-	if err != nil {
-		return Cell{}, err
-	}
-	return w.exactDecimalCell(average)
-}
-
-func (w *Workspace) exactSumCell(a *aggAcc) (Cell, error) {
-	if a.flags&aggFlagOverflow == 0 {
-		if a.numN == 0 {
-			return nullCell(), nil
-		}
-		return w.exactCompactDecimalCell(a.smallCoeff, a.smallScale, intDigits64(a.smallCoeff))
-	}
-	if a.num == nil || a.num.n == 0 {
-		return nullCell(), nil
-	}
-	return w.exactDecimalCell(&a.num.sum)
-}
-
-func (a *numberAcc) averageOf(
-	sum *decimalSum,
-	count int,
-	lease *aggregateLease,
-	budget *aggregateBudget,
-) (*decimalSum, error) {
-	out := &a.average
-	out.reset()
-	if err := out.computeAverage(sum, false, 0, 0, count, lease, budget); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (out *decimalSum) computeAverage(
-	sum *decimalSum,
-	compact bool,
-	smallCoeff, smallScale int64,
-	count int,
-	lease *aggregateLease,
-	budget *aggregateBudget,
-) error {
-	var neg bool
-	if compact {
-		neg = smallCoeff < 0
-		prepareAverageFractionCompact(out, smallCoeff, smallScale, count)
-	} else {
-		neg = sum.sign() < 0
-		prepareAverageFractionSum(out, sum, count)
-	}
-
-	// A denominator containing only factors 2 and 5 has a finite decimal
-	// expansion. Emit it exactly when normalization leaves no more than the
-	// policy's 34 significant digits.
-	denominator := out.termCoeff.Uint64()
-	twos, fives := 0, 0
-	for denominator%2 == 0 {
-		denominator /= 2
-		twos++
-	}
-	for denominator%5 == 0 {
-		denominator /= 5
-		fives++
-	}
-	if denominator == 1 {
-		scaleDown := max(twos, fives)
-		for i := twos; i < scaleDown; i++ {
-			out.coeff.Mul(&out.coeff, aggregateBigTwo)
-		}
-		for i := fives; i < scaleDown; i++ {
-			out.coeff.Mul(&out.coeff, aggregateBigFive)
-		}
-		out.tmp.SetInt64(int64(scaleDown))
-		out.scale.Sub(&out.scale, &out.tmp)
-		if neg {
-			out.coeff.Neg(&out.coeff)
-		}
-		out.set, out.big = true, true
-		out.normalizeBig()
-		if out.digits <= averageDigits {
-			need := aggregateAccBaseBytes + 8*int64(out.digits+scaleDown+96)
-			if err := lease.reserve(budget, need); err != nil {
-				return err
-			}
-			return nil
-		}
-		if compact {
-			prepareAverageFractionCompact(out, smallCoeff, smallScale, count)
-		} else {
-			prepareAverageFractionSum(out, sum, count)
-		}
-	}
-
-	numeratorDigits := out.decimalDigits(&out.coeff)
-	denominatorDigits := out.decimalDigits(&out.termCoeff)
-	preflight := int64(numeratorDigits + denominatorDigits + averageDigits + 128)
-	if err := lease.reserve(budget, aggregateAccBaseBytes+8*preflight); err != nil {
-		return err
-	}
-	order := numeratorDigits - denominatorDigits
-	if order >= 0 {
-		out.tmp.Set(&out.termCoeff)
-		out.mulPow10(&out.tmp, order)
-		if out.coeff.Cmp(&out.tmp) < 0 {
-			order--
-		}
-	} else {
-		out.tmp.Set(&out.coeff)
-		out.mulPow10(&out.tmp, -order)
-		if out.tmp.Cmp(&out.termCoeff) < 0 {
-			order--
-		}
-	}
-	shift := averageDigits - 1 - order
-	predicted := int64(max(numeratorDigits, denominatorDigits) + absInt(shift) + averageDigits + 128)
-	if err := lease.reserve(budget, aggregateAccBaseBytes+8*predicted); err != nil {
-		return err
-	}
-
-	if shift >= 0 {
-		out.tmp.Set(&out.coeff)
-		out.mulPow10(&out.tmp, shift)
-		out.coeff.QuoRem(&out.tmp, &out.termCoeff, &out.rem)
-		out.aux.Lsh(&out.rem, 1)
-		switch cmp := out.aux.Cmp(&out.termCoeff); {
-		case cmp > 0, cmp == 0 && out.coeff.Bit(0) != 0:
-			out.coeff.Add(&out.coeff, aggregateBigOne)
-		}
-	} else {
-		out.tmp.Set(&out.termCoeff)
-		out.mulPow10(&out.tmp, -shift)
-		out.coeff.QuoRem(&out.coeff, &out.tmp, &out.rem)
-		out.aux.Lsh(&out.rem, 1)
-		switch cmp := out.aux.Cmp(&out.tmp); {
-		case cmp > 0, cmp == 0 && out.coeff.Bit(0) != 0:
-			out.coeff.Add(&out.coeff, aggregateBigOne)
-		}
-	}
-	if neg {
-		out.coeff.Neg(&out.coeff)
-	}
-	out.tmp.SetInt64(int64(shift))
-	out.scale.Sub(&out.scale, &out.tmp)
-	out.set, out.big = true, true
-	out.normalizeBig()
-	return nil
-}
-
-func prepareAverageFractionCompact(out *decimalSum, smallCoeff, smallScale int64, count int) {
-	numerator := absInt64(smallCoeff)
-	denominator := uint64(count)
-	divisor := gcdUint64(numerator, denominator)
-	out.coeff.SetUint64(numerator / divisor)
-	out.termCoeff.SetUint64(denominator / divisor)
-	out.scale.SetInt64(smallScale)
-}
-
-func prepareAverageFractionSum(out, sum *decimalSum, count int) {
-	if !sum.big {
-		prepareAverageFractionCompact(out, sum.smallCoeff, sum.smallScale, count)
-		return
-	}
-
-	out.coeff.Abs(&sum.coeff)
-	out.scale.Set(&sum.scale)
-	out.termCoeff.SetInt64(int64(count))
-
-	// big.Int.GCD creates private temporaries on every call. Keep Euclid's
-	// working values in the accumulator instead, so even a wide AVG becomes
-	// allocation-free once these retained integers have reached their
-	// high-water capacities.
-	out.aux.Set(&out.coeff)
-	out.rem.Set(&out.termCoeff)
-	for out.rem.Sign() != 0 {
-		out.tmp.Mod(&out.aux, &out.rem)
-		out.aux.Set(&out.rem)
-		out.rem.Set(&out.tmp)
-	}
-	out.coeff.Quo(&out.coeff, &out.aux)
-	out.termCoeff.Quo(&out.termCoeff, &out.aux)
-}
-
-func gcdUint64(a, b uint64) uint64 {
-	for b != 0 {
-		a, b = b, a%b
-	}
-	return a
-}
-
 func (s *decimalSum) sign() int {
 	if s.big {
 		return s.coeff.Sign()
@@ -1681,11 +1022,4 @@ func (s *decimalSum) sign() int {
 	default:
 		return 0
 	}
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

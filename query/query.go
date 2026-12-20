@@ -65,6 +65,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // A Direction is an ORDER BY sort direction.
@@ -259,10 +261,11 @@ type planGroupPostOrder struct {
 
 // A planColumn is one compiled SELECT column.
 type planColumn struct {
-	agg   aggKind
-	value int // scalar-column index for a projection or COUNT(path); -1 for COUNT(*)
-	num   int // numeric-column index for SUM/AVG/MIN/MAX; -1 otherwise
-	slot  int // for a grouped projection, its position in groupCols; -1 otherwise
+	agg     aggKind
+	argType sqlast.SQLType // static argument type; float SUM and AVG answer float8
+	value   int            // scalar-column index for a projection or COUNT(path); -1 for COUNT(*)
+	num     int            // numeric-column index for SUM/AVG/MIN/MAX; -1 otherwise
+	slot    int            // for a grouped projection, its position in groupCols; -1 otherwise
 }
 
 // A planOrder is one compiled ORDER BY key.
@@ -422,7 +425,7 @@ func (c *compiler) buildPlan(q *Query, p *plan) error {
 
 	hasProjection := false
 	for _, col := range q.columns {
-		pc := planColumn{agg: col.agg, value: -1, num: -1, slot: -1}
+		pc := planColumn{agg: col.agg, argType: col.argType, value: -1, num: -1, slot: -1}
 		if col.cardinalityOnly {
 			// A scalar statement with no live path still needs the source's exact
 			// row cardinality.  An ungrouped plan carries that with a NULL cell,

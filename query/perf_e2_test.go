@@ -35,18 +35,16 @@ func TestInlineAggAccMixedScaleAndOverflow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := string(sumCell.JSON()); got != "13" {
-			t.Fatalf("sum = %s, want 13", got)
-		}
-		if iv, ok := sumCell.Int64(); !ok || iv != 13 {
-			t.Fatalf("sumCell.Int64() = (%d, %v), want (13, true)", iv, ok)
+		// PostgreSQL's numeric sum keeps the widest input scale.
+		if got := string(sumCell.JSON()); got != "13.00" {
+			t.Fatalf("sum = %s, want 13.00", got)
 		}
 		avgCell, err := w.exactAverageCell(&acc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := string(avgCell.JSON()); got != "3.25" {
-			t.Fatalf("avg = %s, want 3.25", got)
+		if got := string(avgCell.JSON()); got != "3.2500000000000000" {
+			t.Fatalf("avg = %s, want 3.2500000000000000", got)
 		}
 		if _, ok := avgCell.Int64(); ok {
 			t.Fatalf("expected non-integer avg 3.25 to have Int64() == false")
@@ -56,7 +54,7 @@ func TestInlineAggAccMixedScaleAndOverflow(t *testing.T) {
 		}
 	})
 
-	t.Run("exact_integer_avg_and_zero_sum_set_cellInteger", func(t *testing.T) {
+	t.Run("integral_numeric_results_keep_display_scale", func(t *testing.T) {
 		var budget aggregateBudget
 		budget.begin(defaultAggregateBytes)
 		var accAvg aggAcc
@@ -71,11 +69,11 @@ func TestInlineAggAccMixedScaleAndOverflow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := string(avgCell.JSON()); got != "2" {
-			t.Fatalf("avg = %s, want 2", got)
+		if got := string(avgCell.JSON()); got != "2.0000000000000000" {
+			t.Fatalf("avg = %s, want 2.0000000000000000", got)
 		}
-		if iv, ok := avgCell.Int64(); !ok || iv != 2 {
-			t.Fatalf("avgCell.Int64() = (%d, %v), want (2, true)", iv, ok)
+		if _, ok := avgCell.Int64(); ok {
+			t.Fatalf("numeric avg 2.0000000000000000 reported Int64")
 		}
 
 		var accZero aggAcc
@@ -88,11 +86,8 @@ func TestInlineAggAccMixedScaleAndOverflow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := string(zeroCell.JSON()); got != "0" {
-			t.Fatalf("zero sum = %s, want 0", got)
-		}
-		if iv, ok := zeroCell.Int64(); !ok || iv != 0 {
-			t.Fatalf("zeroCell.Int64() = (%d, %v), want (0, true)", iv, ok)
+		if got := string(zeroCell.JSON()); got != "0.0" {
+			t.Fatalf("zero sum = %s, want 0.0", got)
 		}
 	})
 
@@ -169,7 +164,7 @@ func TestInlineAggAccMixedScaleAndOverflow(t *testing.T) {
 	})
 
 	t.Run("inline_repeating_avg_lt_0_1_trailing_zero", func(t *testing.T) {
-		// 10.61 / 215 = 0.0493488372093023255813953488372093 (PR #353 case via inline path)
+		// PostgreSQL 16: avg of 10.61 and 214 zeros (PR #353 case via inline path).
 		var budget aggregateBudget
 		budget.begin(defaultAggregateBytes)
 		var acc aggAcc
@@ -192,7 +187,7 @@ func TestInlineAggAccMixedScaleAndOverflow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "0.0493488372093023255813953488372093"
+		want := "0.04934883720930232558"
 		if got := string(avgCell.JSON()); got != want {
 			t.Fatalf("avg = %s, want %s", got, want)
 		}

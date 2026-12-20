@@ -276,6 +276,7 @@ func (s *Statement) prepareWindow(
 				column:   argCol,
 				fromLast: expr.FromLast,
 				distinct: expr.Distinct,
+				float:    expr.Argument != nil && expr.Argument.Type.IsFloat(),
 			}
 			if expr.IgnoreNulls {
 				spec.nullTreatment = windowIgnoreNulls
@@ -315,6 +316,17 @@ func (s *Statement) prepareWindow(
 			})
 			w.outputs[len(w.outputs)-1].reduction,
 				w.outputs[len(w.outputs)-1].valueType = windowOutputSchema(column.Window.Kind)
+			if kind := column.Window.Kind; kind == sqlast.WindowSum || kind == sqlast.WindowAvg {
+				// Window SUM and AVG publish PostgreSQL's result type for the
+				// argument: numeric, int8 for an integer SUM, float8 over a
+				// float.
+				argType := sqlast.SQLTypeUnknown
+				if column.Window.Argument != nil {
+					argType = column.Window.Argument.Type
+				}
+				w.outputs[len(w.outputs)-1].representation =
+					aggregateRepresentation(kind == sqlast.WindowAvg, argType)
+			}
 			if windowFunctionPreservesInputSchema(column.Window.Kind) {
 				ordinal := w.inputOrdinal(column.Window.Argument)
 				if column.Window.ArgumentScalar != nil {

@@ -1,0 +1,353 @@
+package query
+
+import (
+	"math"
+	"math/big"
+	"strconv"
+	"sync"
+
+	"github.com/thesyncim/vibedb/internal/pginput"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// Exact SUM and AVG follow PostgreSQL's numeric aggregates. The running sum
+// is exact; alongside it each accumulator keeps the largest display scale
+// (fraction digits) of any input, because PostgreSQL's sum carries that
+// scale: SUM of 1.50 and 2.250 is 3.750. AVG is numeric_div of that sum by
+// the count, so its scale comes from select_div_scale: AVG of 1, 2 and 3 is
+// 2.0000000000000000. Both outputs are produced by one numeric unit, the
+// workspace's retained sqlScalarDecimal, so every execution path (serial,
+// parallel, spilled, columnar, windowed, grouped) prints identical bytes.
+
+// numericDisplayScale is the display scale of an exact JSON number spelling.
+func numericDisplayScale(raw []byte) int32 { return pginput.NumericScale(raw) }
+
+// noteScale records one input's display scale.
+func (a *aggAcc) noteScale(scale int32) {
+	if scale > a.dscale {
+		a.dscale = scale
+	}
+}
+
+// loadAggregateSum places an accumulated sum in d.a × 10^d.leftScale,
+// rescaled so its exponent is at most -dscale: the operand's display scale is
+// then exactly the sum's PostgreSQL scale. sum is nil for a compact sum.
+func (d *sqlScalarDecimal) loadAggregateSum(
+	smallCoeff, smallScale int64,
+	sum *decimalSum,
+	dscale int32,
+	lease *aggregateLease,
+	budget *aggregateBudget,
+) error {
+	scale := smallScale
+	switch {
+	case sum == nil:
+		d.a.SetInt64(smallCoeff)
+	case !sum.big:
+		d.a.SetInt64(sum.smallCoeff)
+		scale = sum.smallScale
+	default:
+		if !sum.scale.IsInt64() {
+			return budgetError(budget, math.MaxInt64)
+		}
+		d.a.Set(&sum.coeff)
+		scale = sum.scale.Int64()
+	}
+	// An integral sum (dscale 0) keeps its exponent: 3e400 needs no
+	// materialized zeros to print exactly.
+	if dscale > 0 && scale > -int64(dscale) {
+		shift := scale + int64(dscale)
+		need := aggregateAccBaseBytes + 8*(scalarDecimalDigitsUpper(&d.a)+shift+64)
+		if err := lease.reserve(budget, need); err != nil {
+			return err
+		}
+		if err := d.mulPow10(&d.a, shift); err != nil {
+			return budgetError(budget, math.MaxInt64)
+		}
+		scale = -int64(dscale)
+	}
+	// A frame that lost its widest-scale inputs can hold trailing zeros
+	// below its display scale (1.50 + 20 - 1.50); PostgreSQL's sum is exact
+	// at dscale, so drop them.
+	for scale < -int64(dscale) && d.a.Sign() != 0 {
+		step := min(-int64(dscale)-scale, int64(len(aggregateBigPow10)-1))
+		d.pow.QuoRem(&d.a, &aggregateBigPow10[step], &d.rem)
+		if d.rem.Sign() != 0 {
+			break
+		}
+		d.a.Set(&d.pow)
+		scale += step
+	}
+	if d.a.Sign() == 0 && scale < -int64(dscale) {
+		scale = -int64(dscale)
+	}
+	d.leftScale = scale
+	return nil
+}
+
+// average divides the loaded sum by count as numeric_div does, leaving the
+// quotient in d.result and returning its scale.
+func (d *sqlScalarDecimal) average(count int, budget *aggregateBudget) (int64, error) {
+	d.b.SetInt64(int64(count))
+	d.rightScale = 0
+	return d.divide(0, budget)
+}
+
+// aggregateNumberLen bounds appendAggregateNumber's output for coefficient ×
+// 10^scale and reports whether it is positional.
+func (d *sqlScalarDecimal) aggregateNumberLen(coefficient *big.Int, scale int64) (int64, bool) {
+	d.digits = d.appendBigDecimal(d.digits[:0], coefficient)
+	negative := d.digits[0] == '-'
+	digits := len(d.digits)
+	if negative {
+		digits--
+	}
+	if width, fixed := fixedJSONWidth(digits, negative, scale); fixed {
+		return width, true
+	}
+	return int64(len(d.digits) + 24), false
+}
+
+// appendAggregateNumber writes the coefficient digits last measured by
+// aggregateNumberLen at scale, keeping every digit so the display scale
+// survives: positional when fixed, exponent form otherwise.
+func (d *sqlScalarDecimal) appendAggregateNumber(dst []byte, scale int64, fixed bool) []byte {
+	start := len(dst)
+	dst = append(dst, d.digits...)
+	if fixed {
+		return finishFixedJSON(dst, start, scale)
+	}
+	magnitude := start
+	if dst[magnitude] == '-' {
+		magnitude++
+	}
+	// An integral value drops its trailing zeros into the exponent; a
+	// fractional one keeps every digit, since they carry its display scale.
+	for scale >= 0 && len(dst)-magnitude > 1 && dst[len(dst)-1] == '0' {
+		dst = dst[:len(dst)-1]
+		scale++
+	}
+	if scale != 0 {
+		dst = append(dst, 'e')
+		dst = strconv.AppendInt(dst, scale, 10)
+	}
+	return dst
+}
+
+// appendWideExponentSum writes an integral sum whose exponent does not fit in
+// int64, such as 3e10^96, as coefficient digits and its exact exponent.
+func (d *sqlScalarDecimal) appendWideExponentSum(dst []byte, sum *decimalSum, lease *aggregateLease, budget *aggregateBudget) ([]byte, error) {
+	d.digits = d.appendBigDecimal(d.digits[:0], &sum.coeff)
+	trailing := 0
+	for len(d.digits)-trailing > 1 && d.digits[len(d.digits)-1-trailing] == '0' {
+		trailing++
+	}
+	digits := d.digits[:len(d.digits)-trailing]
+	d.aux.SetInt64(int64(trailing))
+	d.aux.Add(&d.aux, &sum.scale)
+	width := int64(len(digits)) + 2 + int64(d.aux.BitLen()/3) + 2
+	if err := lease.reserve(budget, int64(len(dst))+width); err != nil {
+		return dst, err
+	}
+	dst = append(dst, digits...)
+	dst = append(dst, 'e')
+	return d.aux.Append(dst, 10), nil
+}
+
+func aggregateNumberInt64(coefficient *big.Int, scale int64) (int64, bool) {
+	if scale < 0 || !coefficient.IsInt64() {
+		return 0, false
+	}
+	return multiplyPow10Int64(coefficient.Int64(), scale)
+}
+
+// loadAcc loads an accumulator's sum into d.
+func (d *sqlScalarDecimal) loadAcc(a *aggAcc, budget *aggregateBudget) error {
+	var sum *decimalSum
+	if a.flags&aggFlagOverflow != 0 {
+		sum = &a.num.sum
+	}
+	return d.loadAggregateSum(a.smallCoeff, a.smallScale, sum, a.dscale, &a.lease, budget)
+}
+
+// numericAggregateCell appends an accumulator's SUM or AVG to dst and returns
+// a cell viewing it. The arena growth is reserved on lease.
+func numericAggregateCell(
+	d *sqlScalarDecimal,
+	a *aggAcc,
+	average bool,
+	dst []byte,
+	lease *aggregateLease,
+	budget *aggregateBudget,
+) ([]byte, Cell, error) {
+	if !a.hasNumber() {
+		return dst, nullCell(), nil
+	}
+	if !average && a.flags&aggFlagOverflow != 0 && a.num.sum.big &&
+		!a.num.sum.scale.IsInt64() && a.num.sum.scale.Sign() > 0 {
+		sum := &a.num.sum
+		start := len(dst)
+		dst, err := d.appendWideExponentSum(dst, sum, lease, budget)
+		if err != nil {
+			return dst, Cell{}, err
+		}
+		return dst, Cell{kind: TypeNumber, flag: cellNumberRaw, raw: dst[start:len(dst):len(dst)]}, nil
+	}
+	if err := d.loadAcc(a, budget); err != nil {
+		return dst, Cell{}, err
+	}
+	coefficient, scale := &d.a, d.leftScale
+	if average {
+		var err error
+		if scale, err = d.average(aggInputCount(a), budget); err != nil {
+			return dst, Cell{}, err
+		}
+		coefficient = &d.result
+	}
+	width, fixed := d.aggregateNumberLen(coefficient, scale)
+	if err := lease.reserve(budget, int64(len(dst))+width); err != nil {
+		return dst, Cell{}, err
+	}
+	start := len(dst)
+	dst = d.appendAggregateNumber(dst, scale, fixed)
+	raw := dst[start:len(dst):len(dst)]
+	cell := Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
+	if value, ok := aggregateNumberInt64(coefficient, scale); ok {
+		cell.flag |= cellInteger
+		cell.word = uint64(value)
+	}
+	return dst, cell, nil
+}
+
+func (w *Workspace) exactSumCell(a *aggAcc) (Cell, error) {
+	var cell Cell
+	var err error
+	w.aggregateOut, cell, err = numericAggregateCell(w.decimal(), a, false, w.aggregateOut, &w.aggregateLease, &w.aggregateBudget)
+	return cell, err
+}
+
+func (w *Workspace) exactAverageCell(a *aggAcc) (Cell, error) {
+	var cell Cell
+	var err error
+	w.aggregateOut, cell, err = numericAggregateCell(w.decimal(), a, true, w.aggregateOut, &w.aggregateLease, &w.aggregateBudget)
+	return cell, err
+}
+
+// scalarDisplayScale is a scalar number's display scale.
+func scalarDisplayScale(value scalar) int32 {
+	if len(value.num) == 0 {
+		return 0
+	}
+	return numericDisplayScale(value.num)
+}
+
+// floatSumCell is sum(float8) or avg(float8): the sum as a double, divided
+// by the count for AVG, so the answer is a float8 with float8's shortest
+// output, as PostgreSQL's float8 aggregates answer.
+func (w *Workspace) floatSumCell(a *aggAcc, average bool) (Cell, error) {
+	if !a.hasNumber() {
+		return nullCell(), nil
+	}
+	n := aggInputCount(a)
+	d := w.decimal()
+	if err := d.loadAcc(a, &w.aggregateBudget); err != nil {
+		return Cell{}, err
+	}
+	sum, err := d.float64Value(&d.a, d.leftScale)
+	if err != nil {
+		return Cell{}, err
+	}
+	if average {
+		sum /= float64(n)
+	}
+	return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
+}
+
+// float64Value rounds coefficient × 10^scale to the nearest double.
+func (d *sqlScalarDecimal) float64Value(coefficient *big.Int, scale int64) (float64, error) {
+	d.digits = d.appendBigDecimal(d.digits[:0], coefficient)
+	if scale != 0 {
+		d.digits = append(d.digits, 'e')
+		d.digits = strconv.AppendInt(d.digits, scale, 10)
+	}
+	f, err := strconv.ParseFloat(byteview.String(d.digits), 64)
+	if err != nil && !math.IsInf(f, 0) && f != 0 {
+		return 0, err
+	}
+	return f, nil
+}
+
+var numericAverageUnits = sync.Pool{New: func() any { return new(sqlScalarDecimal) }}
+
+// AppendNumericAverage appends PostgreSQL's avg(numeric) result for an exact
+// SUM spelling and a COUNT spelling: numeric_div of the sum, at the display
+// scale its spelling carries, by the count. It lets a distributed merge of
+// per-shard SUM and COUNT states print exactly what one node prints. budget
+// bounds the arithmetic's retained bytes.
+func AppendNumericAverage(dst, sum, count []byte, budget int64) ([]byte, error) {
+	d := numericAverageUnits.Get().(*sqlScalarDecimal)
+	defer numericAverageUnits.Put(d)
+	var b aggregateBudget
+	b.begin(budget)
+	var err error
+	if d.leftScale, err = d.parseNumber(&d.a, sum); err != nil {
+		return dst, err
+	}
+	if d.rightScale, err = d.parseNumber(&d.b, count); err != nil {
+		return dst, err
+	}
+	if d.b.Sign() == 0 {
+		return dst, &ScalarDivisionByZeroError{}
+	}
+	scale, err := d.divide(0, &b)
+	if err != nil {
+		return dst, err
+	}
+	width, fixed := d.aggregateNumberLen(&d.result, scale)
+	if width > budget {
+		return dst, budgetError(&b, width)
+	}
+	return d.appendAggregateNumber(dst, scale, fixed), nil
+}
+
+func pathSQLType(path *sqlast.PathExpr) sqlast.SQLType {
+	if path == nil {
+		return sqlast.SQLTypeUnknown
+	}
+	return path.Type
+}
+
+// aggregateRepresentation publishes SUM (average false) or AVG with
+// PostgreSQL's result type for the argument's static type; an untyped
+// argument is numeric.
+func aggregateRepresentation(average bool, arg sqlast.SQLType) OutputRepresentation {
+	kind := sqlast.AggSum
+	if average {
+		kind = sqlast.AggAvg
+	}
+	t := sqlast.AggregateType(kind, arg)
+	if t.IsFloat() {
+		return OutputSQLFloat8
+	}
+	if t == sqlast.SQLTypeUnknown {
+		return OutputSQLNumeric
+	}
+	return numericRepresentation(t)
+}
+
+// aggInputCount is the number of SUM or AVG inputs an accumulator holds.
+func aggInputCount(a *aggAcc) int {
+	if a.flags&aggFlagOverflow != 0 {
+		return a.num.n
+	}
+	return a.numN
+}
+
+// decimal returns the workspace's decimal scratch, allocating it once.
+func (w *Workspace) decimal() *sqlScalarDecimal {
+	if w.numeric == nil {
+		w.numeric = new(sqlScalarDecimal)
+	}
+	return w.numeric
+}

@@ -25,7 +25,7 @@ func TestCoordinatorQueryMatchesGlobalSQLSemantics(t *testing.T) {
 		want []string
 	}{
 		{`SELECT COALESCE(SUM(n), 0) FROM messages`, []string{"10"}},
-		{`SELECT COUNT(*), SUM(n), AVG(n) FROM messages WHERE COALESCE(n,0)>1`, []string{"3|9|3"}},
+		{`SELECT COUNT(*), SUM(n), AVG(n) FROM messages WHERE COALESCE(n,0)>1`, []string{"3|9|3.0000000000000000"}},
 		{`SELECT n, COUNT(*) FROM messages WHERE n IS DISTINCT FROM NULL GROUP BY n ORDER BY -SUM(n) LIMIT 2`, []string{"4|1", "3|1"}},
 		{`SELECT COUNT(*), COALESCE(SUM(n),0) FROM messages WHERE COALESCE(n,0)>100`, []string{"0|0"}},
 		{`WITH c AS (SELECT n FROM messages) SELECT SUM(n) FROM c WHERE COALESCE(n,0)>2`, []string{"7"}},
@@ -41,7 +41,7 @@ func TestCoordinatorQueryMatchesGlobalSQLSemantics(t *testing.T) {
 		{`SELECT n FROM messages GROUP BY n ORDER BY COALESCE(SUM(n),0) DESC LIMIT 2`, []string{"4", "3"}},
 		{`SELECT a.n FROM messages AS a JOIN messages AS b ON a.n=b.n ORDER BY -b.n LIMIT 2`, []string{"4", "3"}},
 		{`SELECT n, ROW_NUMBER() OVER (ORDER BY n) AS rn FROM messages ORDER BY -n LIMIT 2`, []string{"4|4", "3|3"}},
-		{`SELECT AVG(n) FROM messages`, []string{"2.5"}},
+		{`SELECT AVG(n) FROM messages`, []string{"2.5000000000000000"}},
 		{`SELECT d.*,COALESCE(d.n,0) AS score FROM (SELECT n FROM messages) d ORDER BY score DESC LIMIT 2`, []string{"4|4", "3|3"}},
 		{`SELECT n FROM messages ORDER BY n DESC LIMIT 2 OFFSET 1`, []string{"3", "2"}},
 		{`SELECT DISTINCT n FROM messages ORDER BY n`, []string{"1", "2", "3", "4"}},
