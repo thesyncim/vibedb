@@ -640,17 +640,23 @@ func appendImageBatches(data []byte, source uint64, end RecoveryPosition, dst *R
 			data = data[k:]
 			continue
 		}
-		binary.LittleEndian.PutUint64(data[16:], dst.Generation)
-		body := RecoveryJournalRecordPrefixSize + int(binary.LittleEndian.Uint32(data[28:]))
-		sum := PageChecksum(data[:body])
-		binary.LittleEndian.PutUint32(data[body:], sum)
-		binary.LittleEndian.PutUint32(data[body+4:], ^sum)
+		rewriteBatchGeneration(data, dst.Generation)
 		data = data[k:]
 	}
 	if dst.Sequence != end.Sequence || source != end.Generation {
 		return ErrJournalGap
 	}
 	return nil
+}
+
+// rewriteBatchGeneration updates a verified batch in private scratch. Both
+// publication and restart use the same checksum boundary in either direction.
+func rewriteBatchGeneration(data []byte, generation uint64) {
+	binary.LittleEndian.PutUint64(data[16:], generation)
+	body := RecoveryJournalRecordPrefixSize + int(binary.LittleEndian.Uint32(data[28:]))
+	sum := PageChecksum(data[:body])
+	binary.LittleEndian.PutUint32(data[body:], sum)
+	binary.LittleEndian.PutUint32(data[body+4:], ^sum)
 }
 
 // splitBindings borrows one verified decision suffix for a single table.

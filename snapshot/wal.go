@@ -391,8 +391,10 @@ func (l *walLog) openVerified(root, id string, applied Position, publisher *publ
 			return e
 		}
 		l.pos = applied
-		// Verification never needs to retain payload bytes. Avoid growing
-		// an independent receive buffer for an already mirrored suffix.
+	}
+	if resume || publisher != nil {
+		// Both readers consume frames synchronously. A publisher may grow
+		// past the block for a native group. Drop that buffer on return.
 		scratch := imageblock.Borrow()
 		l.buf = scratch[:0]
 		defer func() {
@@ -429,9 +431,6 @@ func (l *walLog) openVerified(root, id string, applied Position, publisher *publ
 		if mode == walPayload {
 			publisher.follow(l)
 		}
-	}
-	if publisher != nil && cap(l.buf) > walBlockSize {
-		l.buf = nil
 	}
 	return errors.Join(f.Sync(), dbimage.SyncDir(root))
 }

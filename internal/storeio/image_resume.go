@@ -3,7 +3,7 @@ package storeio
 // ImageGroup validates a native group before a publisher can advance its
 // restart checkpoint. It borrows the marker from one verified WAL frame.
 type ImageGroup struct {
-	decisions ImageDecisions
+	bindings  splitBindings
 	remaining int
 }
 
@@ -36,10 +36,11 @@ func (g *ImageGroup) Marker(p MarkerPosition, off, size uint64, data []byte) (Ma
 	if p.Offset > end || uint64(len(data)) > end-p.Offset {
 		return p, ErrJournalGap
 	}
-	g.decisions.Reset(data)
+	g.bindings.marker = p.Header
+	g.bindings.decisions.Reset(data)
 	g.remaining = 0
 	for len(data) > 0 {
-		rec, n, err := decodeTxnMarkerInto(data, p.Sequence, g.decisions.refs[:])
+		rec, n, err := decodeTxnMarkerInto(data, p.Sequence, g.bindings.decisions.refs[:])
 		if err != nil || n <= 0 || n > len(data) || rec.Kind != TxnMarkerRecordKindDecision || p.Sequence == ^uint64(0) {
 			return p, ErrJournalGap
 		}
@@ -53,22 +54,33 @@ func (g *ImageGroup) Marker(p MarkerPosition, off, size uint64, data []byte) (Ma
 
 // Journal checks one unique participant's entire append. Strict generation
 // order prevents counting one decision target twice in the same journal.
-func (g *ImageGroup) Journal(p RecoveryPosition, marker TxnMarkerHeader, data []byte) (RecoveryPosition, error) {
+// It consumes private frame scratch, restoring the source generation in
+// each batch and its decision before the caller hashes either byte range.
+func (g *ImageGroup) Journal(p RecoveryPosition, sourceGeneration uint64, data []byte) (RecoveryPosition, error) {
 	if p.Offset > p.Header.Capacity || uint64(len(data)) > p.Header.Capacity-p.Offset || len(data) == 0 {
 		return p, ErrJournalGap
 	}
-	next := 0
+	g.bindings.next = 0
 	for len(data) > 0 {
 		rec, n, err := scanRecoveryRecord(data, p.Header.SectorSize, p.Sequence, nil, true)
 		if err != nil || n <= 0 || n > len(data) || p.Sequence == ^uint64(0) || p.Generation == ^uint64(0) || rec.Generation != p.Generation+1 || rec.Kind == RecoveryRecordKindDeltaBatch {
 			return p, ErrJournalGap
 		}
+		if sourceGeneration == ^uint64(0) {
+			return p, ErrJournalGap
+		}
+		sourceGeneration++
 		if rec.Kind == RecoveryRecordKindConditionalBatch {
-			ok, err := g.decisions.committed(p.Header, rec, marker, &next)
-			if err != nil || !ok || g.remaining <= 0 {
+			if g.remaining <= 0 || !g.bindings.translate(p.Header, rec, sourceGeneration) {
 				return p, ErrJournalGap
 			}
 			g.remaining--
+		}
+		if sourceGeneration != rec.Generation {
+			if rec.Kind != RecoveryRecordKindBatch && rec.Kind != RecoveryRecordKindConditionalBatch {
+				return p, ErrJournalGap
+			}
+			rewriteBatchGeneration(data[:n], sourceGeneration)
 		}
 		p.Sequence++
 		p.Generation = rec.Generation

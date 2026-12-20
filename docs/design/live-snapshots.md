@@ -233,12 +233,17 @@ marker and journal bytes with the source under the write gates. Several
 transaction groups can follow the same checkpoint, even if the source
 already has newer unpublished writes.
 
+After a columnar split, checkpoint the publisher once it has caught up.
+The checkpoint records the different source and replica offsets and
+generations. On restart, the publisher reconstructs the source generations
+in a private copy of each batch and transaction decision before comparing
+the bytes. The WAL on disk stays unchanged.
+
 A missing or damaged checkpoint, an overwritten prefix, or a continuation
-that cannot be verified requires a fresh seed. A final group that uses
-translated journal offsets can resume only if the source reproduces the
-exact frame. Frames larger than the native journal frame limit require a
-fresh seed. The checkpoint file is limited to 4 MiB. WAL corruption
-still fails the open.
+that cannot be verified requires a fresh seed. This can happen when another
+split replaces the source journal before the next checkpoint. Frames larger
+than the native journal frame limit also require a fresh seed. The checkpoint
+file is limited to 4 MiB. WAL corruption still fails the open.
 
 ## Tests that pin this behaviour
 
@@ -246,6 +251,7 @@ still fails the open.
 | --- | --- |
 | Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
 | Restart preserves every two-table cut and publishes the outstanding transaction once. | `TestPublisherResumeGroups` |
+| Restart after a columnar split preserves historical cuts and delivers a pending transaction once. | `TestPublisherResumeTranslated` |
 | A missing participant cannot advance the saved cut. | `TestPublisherResumeMissingParticipant` |
 | A save from a file, memory or remote source restores with the same rows, and a save inside an open transaction fails and leaves `CURRENT` unchanged. | `TestSnapshotLive` in [live_test.go](../../snapshot/live_test.go) |
 | A save taken while another session holds an uncommitted two-table transaction contains none of it. | `TestSnapshotLiveTransaction` |

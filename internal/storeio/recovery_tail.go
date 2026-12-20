@@ -41,7 +41,7 @@ func (d *ImageDelta) stageGrowth(name string, record []byte) error {
 // changes, the bytes are an ImageDelta containing both the new header slots
 // and this record. Otherwise the bytes are the record alone.
 func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *ImageDelta) (RecoveryPosition, []byte, error) {
-	if r == nil || p.Header != r.header && !r.header.grewFrom(p.Header) || p.Offset >= r.cursor || p.Sequence >= r.nextSequence || r.hasBufferedBytes.Load() {
+	if r == nil || p.Header != r.header && !r.header.GrewFrom(p.Header) || p.Offset >= r.cursor || p.Sequence >= r.nextSequence || r.hasBufferedBytes.Load() {
 		return p, nil, ErrJournalGap
 	}
 	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: (*reader)[:0]}
@@ -112,7 +112,7 @@ func (p RecoveryPosition) GrowthHeader(raw []byte, size uint64) (RecoveryJournal
 	if b.RecycleCount > a.RecycleCount {
 		a = b
 	}
-	if !a.grewFrom(p.Header) || size != recoveryJournalRegionStart+a.Capacity {
+	if !a.GrewFrom(p.Header) || size != recoveryJournalRegionStart+a.Capacity {
 		return p.Header, ErrJournalGap
 	}
 	return a, nil

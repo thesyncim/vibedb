@@ -42,14 +42,21 @@ type resumeSuffix struct {
 
 // ExtendCommit records a candidate continuation only. Resume checks the
 // accumulated bytes against the original source under its writer gates.
-// A translated replica may have different bytes, so it needs a fresh cut.
+// data is private WAL scratch. Translation restores the source checksum.
 func (p *JournalResume) ExtendCommit(name []byte, off uint64, data []byte) error {
 	m := p.Tables[string(name)]
-	if m == nil || m.Source != m.Replica || off != m.Source.FileOffset() {
+	if m == nil || off != m.Replica.FileOffset() {
 		return storeio.ErrJournalGap
 	}
-	next, err := m.Source.NextCommit(data, m.Source.Header)
-	if err != nil {
+	var next storeio.RecoveryPosition
+	var err error
+	if m.Source.Generation == m.Replica.Generation {
+		next, err = m.Replica.NextCommit(data, m.Replica.Header)
+	} else {
+		var g storeio.ImageGroup
+		next, err = g.Journal(m.Replica, m.Source.Generation, data)
+	}
+	if err != nil || next.Sequence != m.Replica.Sequence+1 {
 		return storeio.ErrJournalGap
 	}
 	m.advance(next, data)
@@ -62,7 +69,7 @@ type resumeAppend struct {
 	data   []byte
 }
 
-// ExtendGroup stages only positions and borrowed byte ranges. A rejected
+// ExtendGroup consumes private WAL scratch, including marker bytes. A rejected
 // frame leaves all digests intact for the exact-cut fallback.
 func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 	// Single-table growth and two-table transactions need no heap staging.
@@ -89,11 +96,11 @@ func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 			continue
 		}
 		m := p.Tables[string(key)]
-		if m == nil || m.Source != m.Replica || bytes.Compare(previous, key) >= 0 {
+		if m == nil || bytes.Compare(previous, key) >= 0 {
 			return storeio.ErrJournalGap
 		}
 		previous = key
-		pos := m.Source
+		pos := m.Replica
 		if off == 0 {
 			pos.Header, err = pos.GrowthHeader(data, size)
 			if err != nil {
@@ -108,7 +115,7 @@ func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 		if size != 0 || off != pos.FileOffset() {
 			return storeio.ErrJournalGap
 		}
-		next, e := g.Journal(pos, marker.Header, data)
+		next, e := g.Journal(pos, m.Source.Generation, data)
 		if e != nil {
 			return e
 		}
@@ -138,7 +145,16 @@ func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 
 func (m *resumeMember) advance(next storeio.RecoveryPosition, data []byte) {
 	m.add(m.Source.Offset, data)
-	m.Source, m.Replica = next, next
+	if m.Source == m.Replica {
+		m.Source = next
+	} else {
+		// The source and replica can grow independently after a split.
+		// Resume verifies the live source header before using this offset.
+		m.Source.Generation += next.Generation - m.Replica.Generation
+		m.Source.Sequence = next.Sequence
+		m.Source.Offset += uint64(len(data))
+	}
+	m.Replica = next
 }
 
 func (s *resumeSuffix) add(off uint64, data []byte) {
@@ -303,12 +319,16 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		// The unused record area still proves the exact bytes that were
 		// folded. Reject a truncated prefix or an intervening append.
 		folded := restore && foldedPrefix(src, pos)
+		if restore && !folded && pos.Header.GrewFrom(src.Header) {
+			src.Header = pos.Header
+		}
 		if !folded && (src.Header != pos.Header || src.Offset > pos.Offset) {
 			return storeio.ErrJournalGap
 		}
 		if src.Header.StoreID == ([16]byte{}) || src.Sequence > pos.Sequence ||
 			src.Generation > pos.Generation || pos.Generation != m.table.Generation() ||
-			src.Sequence != old.Replica.Sequence {
+			src.Sequence != old.Replica.Sequence || src.Header.StoreID != old.Replica.Header.StoreID ||
+			src.Header.JournalID != old.Replica.Header.JournalID || src.Header.SectorSize != old.Replica.Header.SectorSize {
 			return storeio.ErrJournalGap
 		}
 		path := filepath.Join(d.dataDir, m.file)

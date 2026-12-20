@@ -356,7 +356,7 @@ func TestPublisherResumeAtomicGroup(t *testing.T) {
 			t.Fatal("duplicate group", ok, err)
 		}
 	}
-	checkPairCut(t, dir, c.Position(), 5)
+	checkPairCut(t, dir, c.Position(), 1, 1, 6)
 }
 
 func TestPublisherResumeGroups(t *testing.T) {
@@ -399,36 +399,38 @@ func TestPublisherResumeGroups(t *testing.T) {
 		t.Fatal("duplicate", ok, err)
 	}
 	for i, cut := range cuts {
-		checkPairCut(t, dir, cut, int64(i+2))
+		checkPairCut(t, dir, cut, 1, 1, int64(i+3))
 	}
 }
 
-func checkPairCut(t *testing.T, dir string, pos Position, want int64) {
+func checkPairCut(t *testing.T, dir string, pos Position, itemsStart, otherStart, end int64) {
 	t.Helper()
-	ctx := t.Context()
-	dst := filepath.Join(t.TempDir(), "clone")
+	dst := filepath.Join(t.TempDir(), "copy")
 	if err := Restore(dir, pos.String(), dst); err != nil {
 		t.Fatal(err)
 	}
-	copyDB, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
+	db, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer copyDB.Close()
+	defer db.Close()
 	for _, table := range []string{"items", "other"} {
-		rows, err := copyDB.Query(ctx, "SELECT id FROM "+table+" ORDER BY id")
+		want := itemsStart
+		if table == "other" {
+			want = otherStart
+		}
+		rows, err := db.Query(t.Context(), "SELECT id FROM "+table+" ORDER BY id")
 		if err != nil {
 			t.Fatal(err)
 		}
-		var count int64
 		for rows.Next() {
-			count++
-			if id, ok := rows.Cell(0).Int64(); !ok || id != count {
-				t.Fatal(table, id, count)
+			if id, ok := rows.Cell(0).Int64(); !ok || id != want {
+				t.Fatal(table, id, want)
 			}
+			want++
 		}
-		if err = rows.Close(); err != nil || count != want {
-			t.Fatal(table, count, err)
+		if err = rows.Close(); err != nil || want != end {
+			t.Fatal(table, want, end, err)
 		}
 	}
 }
@@ -484,4 +486,89 @@ func TestPublisherResumeMissingParticipant(t *testing.T) {
 	if err = saved.ExtendGroup(raw); err != storeio.ErrJournalGap {
 		t.Fatal("accepted duplicate group", err)
 	}
+}
+
+func splitPublisher(tb testing.TB) (Source, string, *Cursor, Position) {
+	tb.Helper()
+	db := openSource(tb, "local")
+	execSQL(tb, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	execSQL(tb, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+	s := Source{Name: "split", DB: db}
+	dir := tb.TempDir()
+	c, err := s.OpenCursor(tb.Context(), dir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	base := c.Position()
+	execSQL(tb, db, columnarValues(0, 4096))
+	step(tb, c)
+	execSQL(tb, db, columnarValues(4096, 1))
+	at := step(tb, c)
+	if at.Base != base.Base {
+		tb.Fatal("unexpected seed")
+	}
+	if err = c.Checkpoint(tb.Context()); err != nil {
+		tb.Fatal(err)
+	}
+	cut, err := c.tail.ResumePoint(tb.Context())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, table := range cut.Tables {
+		if table.Source.Generation != table.Replica.Generation {
+			return s, dir, c, at
+		}
+	}
+	tb.Fatal("fixture did not translate generations")
+	return s, dir, c, at
+}
+
+func TestPublisherResumeTranslated(t *testing.T) {
+	s, dir, c, base := splitPublisher(t)
+	ctx := t.Context()
+	execSQL(t, s.DB, columnarValues(4097, 1))
+	first := step(t, c)
+	for i := 4098; i <= 4100; i++ {
+		txPair(t, s.DB, i)
+		step(t, c)
+	}
+	last := c.Position()
+	if last.Base != base.Base {
+		t.Fatal("seed before restart")
+	}
+	c.fault = context.Canceled
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	txPair(t, s.DB, 4101)
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position() != last {
+		t.Fatal("lost translated cuts", last, c.Position())
+	}
+	next := step(t, c)
+	if next.Base != base.Base || next.End <= last.End {
+		t.Fatal("lost base", next)
+	}
+	if ok, err := c.Next(ctx); ok || err != nil {
+		t.Fatal("duplicate", ok, err)
+	}
+	for _, cut := range []struct {
+		pos Position
+		end int64
+	}{{first, 4098}, {last, 4101}, {next, 4102}} {
+		checkPairCut(t, dir, cut.pos, 0, 4098, cut.end)
+	}
+}
+
+func BenchmarkPublisherResumeTranslated(b *testing.B) {
+	s, dir, c, base := splitPublisher(b)
+	for i := range 16 {
+		txPair(b, s.DB, 4097+i)
+		step(b, c)
+	}
+	benchmarkResumeAtTip(b, s, dir, c, base)
 }
