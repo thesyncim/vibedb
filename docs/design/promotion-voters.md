@@ -105,10 +105,14 @@ remaining bytes. Both sides hash the complete archive including retained
 bytes. A checksum mismatch discards the bad staging copy and stops
 installation. Retry to fetch a clean seed.
 
-This saves network traffic. Both machines still read the prefix. Allow
-temporary space for a second copy of the largest retained file while
-the receiver builds and syncs its replacement. A second interruption can
-lose progress on files the latest attempt has yet to reach. After
+Both machines still read the prefix. On Linux and macOS the receiver moves
+a private, single-link file into the new staging directory and appends
+only the suffix. Shared files and systems without link-count checks need
+temporary space for a second copy. If another interruption leaves two
+staging directories, the next attempt keeps the longer prefix for each
+file, including files the retry never reached.
+
+After
 publication the receiver replies with `R` and reuses the installed files,
 even if the supervisor missed the acknowledgement. A prepared voter
 stays closed to SQL until activation.

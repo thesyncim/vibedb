@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // Only retry streams negotiate offsets. The sender hashes every byte,
@@ -59,6 +60,7 @@ type voterPrefix struct {
 	previous *os.Root
 	file     *os.File
 	left     int64
+	copyOnly bool
 }
 
 func (p *voterPrefix) Read(b []byte) (int, error) {
@@ -73,14 +75,34 @@ func (p *voterPrefix) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (p *voterPrefix) offer(name string, size int64) error {
+func (p *voterPrefix) offer(name, path string, size int64) error {
 	info, err := p.previous.Lstat(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= size {
-		f, e := p.previous.Open(name)
+		if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
+			return errors.New("duplicate voter member")
+		}
+		p.copyOnly = !privateVoterFile(info)
+		flags := os.O_RDWR
+		if p.copyOnly {
+			flags = os.O_RDONLY
+		}
+		f, e := p.previous.OpenFile(name, flags, 0)
 		if e != nil {
+			return e
+		}
+		actual, e := f.Stat()
+		if e != nil || !os.SameFile(info, actual) || actual.Size() != info.Size() || (!p.copyOnly && !privateVoterFile(actual)) {
+			f.Close()
+			return errors.New("voter prefix changed")
+		}
+		if !p.copyOnly {
+			e = os.Rename(filepath.Join(p.previous.Name(), name), path)
+		}
+		if e != nil {
+			f.Close()
 			return e
 		}
 		p.file = f
@@ -92,14 +114,115 @@ func (p *voterPrefix) offer(name string, size int64) error {
 	return err
 }
 
-func (p *voterPrefix) finish(name string, ok bool) error {
+// Replaying the prefix through tar advances the same descriptor to
+// the append position. Only suffix bytes are written to the filesystem.
+func (p *voterPrefix) resume(tr *tar.Reader, name, path string, size int64, buf []byte) (bool, error) {
+	err := p.offer(name, path, size)
 	if p.file == nil {
+		return false, err
+	}
+	f := p.file
+	// Shared files and platforms without link counts must be copied.
+	if p.copyOnly {
+		if err == nil {
+			err = extractVoterFile(path, tr, buf)
+		}
+		p.file = nil
+		err = errors.Join(err, f.Close())
+		if err == nil {
+			err = p.previous.Remove(name)
+		}
+		return true, err
+	}
+	for err == nil && p.left > 0 {
+		_, err = io.ReadFull(tr, buf[:min(int64(len(buf)), p.left)])
+	}
+	if err == nil {
+		_, err = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	p.file = nil
+	return true, errors.Join(err, f.Close())
+}
+
+// A second interruption can leave files in both scratch trees. Under the
+// workspace lock, reconcile them before constructing a fresh publish tree.
+// No symlink or special file may participate in a path-based rename.
+func rotateVoterStage(stage, previous string) error {
+	check := func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return errors.New("invalid voter scratch entry")
+		}
 		return nil
 	}
-	err := p.file.Close()
-	p.file = nil
-	if err == nil && ok {
-		return p.previous.Remove(name)
+	exists := func(dir string) (bool, error) {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() {
+			return false, errors.New("invalid voter stage")
+		}
+		return true, nil
 	}
-	return err
+	old, err := exists(previous)
+	if err != nil {
+		return err
+	}
+	current, err := exists(stage)
+	if err != nil {
+		return err
+	}
+	if !old {
+		if !current {
+			return nil
+		}
+		if err = os.Rename(stage, previous); err != nil {
+			return err
+		}
+		return filepath.WalkDir(previous, check)
+	}
+	if err = filepath.WalkDir(previous, check); err != nil || !current {
+		return err
+	}
+	err = filepath.WalkDir(stage, func(path string, d os.DirEntry, e error) error {
+		if e = check(path, d, e); e != nil {
+			return e
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, e := filepath.Rel(stage, path)
+		if e != nil {
+			return e
+		}
+		dst := filepath.Join(previous, rel)
+		info, e := d.Info()
+		if e != nil {
+			return e
+		}
+		if prior, e := os.Lstat(dst); e == nil {
+			if prior.Size() >= info.Size() {
+				return nil
+			}
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+		if e = os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
+			return e
+		}
+		return os.Rename(path, dst)
+	})
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(stage)
 }

@@ -38,9 +38,9 @@ func TestVoterReceiverCrash(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("other voter"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// Kill once while the receiver is writing a file, then again after
-	// publication but before admission. Only the first crash needs a seed.
-	for attempt, greeting := range []byte{'S', 'C', 'R'} {
+	// Kill during a file, before the next retry reaches that file, and
+	// after publication but before admission.
+	for attempt, greeting := range []byte{'S', 'C', 'C', 'R'} {
 		func() {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestVoterReceiverCrash$")
 			cmd.Env = append(os.Environ(), env+"="+root)
@@ -98,6 +98,9 @@ func TestVoterReceiverCrash(t *testing.T) {
 				t.Fatal("stale partial file", e)
 			}
 			if attempt == 1 {
+				return
+			} // Die again before receiving the first member.
+			if attempt == 2 {
 				var sent int64
 				if err = streamVoterFiles(countSeedBytes{in, &sent}, src, c, 1, out); err != nil {
 					t.Fatal(err)
@@ -172,7 +175,18 @@ func TestVoterResumeIntegrity(t *testing.T) {
 		}
 		var offers bytes.Buffer
 		r := &voterPrefix{wire: bytes.NewReader(wire.Bytes()), previous: retained, offsets: &offers}
-		err = readVoterFiles(r, t.TempDir(), 2)
+		before, e := os.Stat(filepath.Join(previous, name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		stage := t.TempDir()
+		err = readVoterFiles(r, stage, 2)
+		if err == nil && privateVoterFile(before) {
+			after, e := os.Stat(filepath.Join(stage, name))
+			if e != nil || !os.SameFile(before, after) {
+				t.Fatal("rewrote retained file", e)
+			}
+		}
 		if !bytes.Equal(offers.Bytes(), offset[:]) {
 			t.Fatal("wrong offset")
 		}
@@ -211,6 +225,113 @@ func BenchmarkVoterResumeSender(b *testing.B) {
 				}
 			}
 			b.ReportMetric(float64(sent), "wire-B/op")
+		})
+	}
+}
+
+func TestVoterResumeSharedPrefix(t *testing.T) {
+	src, c := voterFixture(t)
+	const name = "node-2/group-1/member.vdb"
+	if err := os.Truncate(filepath.Join(src, name), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	prior := t.TempDir()
+	path := filepath.Join(prior, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(src, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data[:1<<19], 0600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "shared")
+	if err = os.Link(path, other); err != nil {
+		t.Skip(err)
+	}
+	old, err := os.OpenRoot(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	var wire bytes.Buffer
+	var offset [8]byte
+	binary.BigEndian.PutUint64(offset[:], 1<<19)
+	if err = streamVoterFiles(&wire, src, c, 1, bytes.NewReader(offset[:])); err != nil {
+		t.Fatal(err)
+	}
+	if err = readVoterFiles(&voterPrefix{wire: &wire, previous: old, offsets: io.Discard}, t.TempDir(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if info, e := os.Stat(other); e != nil || info.Size() != 1<<19 {
+		t.Fatal("modified shared prefix", e)
+	}
+}
+
+func BenchmarkVoterResumeReceiver(b *testing.B) {
+	src, c := voterFixture(b)
+	const name = "node-2/group-1/member.vdb"
+	const size = 8 << 20
+	if err := os.Truncate(filepath.Join(src, name), size); err != nil {
+		b.Fatal(err)
+	}
+	var offset [8]byte
+	binary.BigEndian.PutUint64(offset[:], size)
+	var wire bytes.Buffer
+	if err := streamVoterFiles(&wire, src, c, 1, bytes.NewReader(offset[:])); err != nil {
+		b.Fatal(err)
+	}
+	for _, mode := range []string{"shared", "private"} {
+		b.Run(mode, func(b *testing.B) {
+			prior := b.TempDir()
+			stage := filepath.Join(b.TempDir(), "stage")
+			path := filepath.Join(prior, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				b.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(src, name))
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err = os.WriteFile(path, data, 0600); err != nil {
+				b.Fatal(err)
+			}
+			old, err := os.OpenRoot(prior)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer old.Close()
+			link := filepath.Join(prior, "shared")
+			b.ReportAllocs()
+			b.SetBytes(size)
+			for b.Loop() {
+				b.StopTimer()
+				if mode == "shared" {
+					if err = os.Link(path, link); err != nil {
+						b.Fatal(err)
+					}
+				}
+				r := &voterPrefix{wire: bytes.NewReader(wire.Bytes()), previous: old, offsets: io.Discard}
+				b.StartTimer()
+				if err = readVoterFiles(r, stage, 2); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				if mode == "shared" {
+					if err = os.Remove(link); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err = os.Rename(filepath.Join(stage, name), path); err != nil {
+					b.Fatal(err)
+				}
+				if err = os.RemoveAll(stage); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+			}
 		})
 	}
 }

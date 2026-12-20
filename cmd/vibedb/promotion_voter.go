@@ -340,6 +340,18 @@ func voterFileAllowed(name string, number int) bool {
 	return strings.HasPrefix(name, node+string(os.PathSeparator))
 }
 
+func extractVoterFile(path string, tr *tar.Reader, buf []byte) error {
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
+	if e == nil {
+		e = f.Sync()
+	}
+	return errors.Join(e, f.Close())
+}
+
 // Extract into a fresh private staging directory. Never follow links or
 // overwrite existing files. Publish only after every file is durable.
 func readVoterFiles(r io.Reader, stage string, number int) error {
@@ -371,24 +383,16 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 		if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 			return e
 		}
-		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			return e
-		}
 		if retry != nil && h.Size >= voterResumeThreshold {
-			e = retry.offer(name, h.Size)
+			resumed, err := retry.resume(tr, name, path, h.Size, buf)
+			if err != nil {
+				return err
+			}
+			if resumed {
+				continue
+			}
 		}
-		if e == nil {
-			_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
-		}
-		if e == nil {
-			e = f.Sync()
-		}
-		e = errors.Join(e, f.Close())
-		if retry != nil {
-			e = errors.Join(e, retry.finish(name, e == nil))
-		}
-		if e != nil {
+		if e = extractVoterFile(path, tr, buf); e != nil {
 			return e
 		}
 	}
@@ -459,19 +463,8 @@ func receivePromotionVoter(root, binary string, number int) error {
 		}
 		stage := voterStage(root, job.ID, number, expected)
 		previous := stage + ".previous"
-		// Only the locked receiver can rotate these private scratch directories.
-		if info, err := os.Lstat(stage); err == nil {
-			if !info.IsDir() {
-				return errors.New("invalid voter stage")
-			}
-			if e = os.RemoveAll(previous); e != nil {
-				return e
-			}
-			if e = os.Rename(stage, previous); e != nil {
-				return e
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		if e = rotateVoterStage(stage, previous); e != nil {
+			return e
 		}
 		var input io.Reader = os.Stdin
 		greeting := byte('S')

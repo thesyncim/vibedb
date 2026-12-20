@@ -37,3 +37,5 @@ func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
 	}
 	return err
 }
+
+func privateVoterFile(os.FileInfo) bool { return false }

@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"io"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -52,4 +53,9 @@ func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
 		}
 		remaining -= int64(n)
 	}
+}
+
+func privateVoterFile(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Nlink == 1 && info.Mode() == 0600 && st.Uid == uint32(os.Geteuid())
 }

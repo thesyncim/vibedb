@@ -199,6 +199,19 @@ round trips. The sender reads and hashes the entire file in every case.
 | 512 KiB | 539,168 | 901 µs | 137 |
 | 1 MiB | 14,880 | 979 µs | 137 |
 
+`BenchmarkVoterResumeReceiver` measures extraction, checksum verification
+and sync for a seed with an 8 MiB member already on disk. Median results
+from three ten-iteration runs on the same Mac exclude setup, staging
+directory reconciliation and network latency.
+
+| Retained file | Time | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Shared, copied into staging | 102.66 ms | 49,740 | 438 |
+| Private, moved into staging | 86.82 ms | 43,746 | 434 |
+
+The private path reused the original file and avoided writing the 8 MiB
+prefix a second time. Small metadata files still require writes and syncs.
+
 `BenchmarkSnapshotPeer/Cold` fetched a 1 MiB seed in one GET instead of
 three. Allocations fell from 394 to 224 and allocated bytes from 50,055
 to 23,861 per seed. `BenchmarkColumnarIncrementalMirror` averaged 804
