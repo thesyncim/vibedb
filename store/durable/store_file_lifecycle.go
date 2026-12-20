@@ -448,6 +448,8 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 	if c.closePhase < closePhaseBlocks {
 		if o := c.primaryUnifiedOverlay; o != nil && o.block != nil {
 			block := o.block
+			o.directoryReady.Store(false)
+			o.buckets = nil
 			o.records, o.heads, o.arena, o.block = nil, nil, nil, nil
 			c.rememberCloseError(block.Close())
 		}

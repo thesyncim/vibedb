@@ -103,7 +103,7 @@ func (d *primaryCurrentScanOverlayCapture) capture(
 	baseGeneration, generation uint64,
 ) error {
 	*d = primaryCurrentScanOverlayCapture{}
-	if overlay == nil || generation <= baseGeneration {
+	if overlay == nil || generation <= baseGeneration || !overlay.directoryReady.Load() {
 		return nil
 	}
 	for index := range overlay.buckets {

@@ -870,13 +870,13 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 		initial := pendingCapacity
 		if c.syncReplacementCuts || (c.synchronous() && c.IsColumnar()) {
 			// A journal replacement or a small columnar batch touches few
-			// parents. Reserve more before publication as leaves diverge,
+			// parents. Reserve parent and retirement slots before publication,
 			// reducing the number of pointers scanned for idle tables.
 			c.primaryParentBudget = pendingCapacity
 			initial = min(initial, 8)
 		}
 		c.primaryPendingParents = make([]filePrimaryPendingParent, 0, initial)
-		c.primaryVolatileRetired = make([]storeio.PageRef, 0, pendingCapacity)
+		c.primaryVolatileRetired = make([]storeio.PageRef, 0, initial)
 	}
 	if err := c.setupPrimaryNativeFoldContexts(); err != nil {
 		return err

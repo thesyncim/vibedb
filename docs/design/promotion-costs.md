@@ -211,3 +211,25 @@ an Apple M4 Max with loopback TLS and `-cpu=2 -benchtime=500x -benchmem`.
 The benchmark updates one small row and syncs both copies. Go rounds
 allocations per operation down to an integer. The remaining bytes show
 that some updates still incur heap traffic. The timing ranges overlap.
+
+### Cold columnar table creation
+
+Opening a table no longer allocates the 2,048-entry row overlay directory
+up front. The first write that needs it initializes the directory with
+the overlay records and arena. On systems with mapped backing, they share
+one mapping. Small synchronous columnar tables also start with eight
+retired-page slots. Writers reserve more before publication when readers
+pin older pages. The configured retirement limit is unchanged.
+
+| Per table | Before (ed38ca6ee) | After |
+| --- | ---: | ---: |
+| Heap bytes allocated | 1,772,124 | 1,486,562 |
+| Allocations | 162 | 162 |
+| Initial retired-page slots | 1,024 | 8 |
+| Create and close | 19.47 ms | 18.55 ms |
+
+Medians of three runs of `BenchmarkColumnarColdCreate` on an Apple M4
+Max with `-cpu=2 -benchtime=10x -benchmem`. Each iteration creates a
+fresh file, initializes an empty synchronous table and closes both.
+The 16% saving measures Go heap traffic. It excludes mapped pages and
+does not estimate process RSS or the cost of a full RF3 bootstrap.

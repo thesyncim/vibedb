@@ -173,8 +173,10 @@ type primaryUnifiedOverlay struct {
 	prepareBatchHashes  []primaryUnifiedOverlayBatchHash
 	prepareBatchKeys    []primaryUnifiedOverlayBatchKey
 
-	// Keep the pointer-free directory beyond the GC scan prefix.
-	buckets [primaryUnifiedOverlayBucketTable]primaryUnifiedOverlayBucket
+	// Readers may probe an empty directory concurrently with the first
+	// writer. Publish the immutable slice header before any bucket head.
+	directoryReady atomic.Bool
+	buckets        []primaryUnifiedOverlayBucket
 }
 
 type primaryUnifiedOverlayPrepared struct {
@@ -331,20 +333,25 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		// touches only the record and byte prefixes the table actually uses.
 		// Keep standalone overlays and a failed optional mapping on the heap.
 		const headsAt = primaryUnifiedOverlayRecords * primaryUnifiedOverlayRecordBytes
-		const arenaAt = headsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
+		const bucketsAt = headsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
+		const arenaAt = bucketsAt + primaryUnifiedOverlayBucketTable*int(unsafe.Sizeof(primaryUnifiedOverlayBucket{}))
 		if o.tableOwned && o.backingBytes <= int(^uint(0)>>1)-arenaAt {
 			if block, err := storemem.Allocate(arenaAt + o.backingBytes); err == nil {
 				data := block.Bytes()
 				o.block = block
 				o.records = unsafe.Slice((*primaryUnifiedOverlayRecord)(unsafe.Pointer(&data[0])), primaryUnifiedOverlayRecords)
 				o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[headsAt])), primaryUnifiedOverlayTable)
+				o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[bucketsAt])), primaryUnifiedOverlayBucketTable)
 				o.arena = data[arenaAt:]
+				o.directoryReady.Store(true)
 				return
 			}
 		}
 		o.records = make([]primaryUnifiedOverlayRecord, primaryUnifiedOverlayRecords)
 		o.heads = make([]atomic.Uint32, primaryUnifiedOverlayTable)
+		o.buckets = make([]primaryUnifiedOverlayBucket, primaryUnifiedOverlayBucketTable)
 		o.arena = make([]byte, o.backingBytes)
+		o.directoryReady.Store(true)
 	})
 }
 
@@ -395,7 +402,7 @@ func primaryUnifiedOverlayBucketHash(bucket storeio.BucketID) uint32 {
 func (o *primaryUnifiedOverlay) bucketSlot(
 	bucket storeio.BucketID,
 ) (slot uint32, found bool) {
-	if o == nil {
+	if o == nil || !o.directoryReady.Load() {
 		return 0, false
 	}
 	mask := uint32(primaryUnifiedOverlayBucketTable - 1)
@@ -1016,7 +1023,7 @@ func (o *primaryUnifiedOverlay) batchBucketSlot(
 	bucket storeio.BucketID,
 	private []primaryUnifiedOverlayBatchBucket,
 ) (slot uint32, found bool, ok bool) {
-	if o == nil {
+	if o == nil || !o.directoryReady.Load() {
 		return 0, false, false
 	}
 	mask := uint32(primaryUnifiedOverlayBucketTable - 1)
@@ -1480,7 +1487,7 @@ func (o *primaryUnifiedOverlay) pendingBuckets(
 	buckets *[primaryUnifiedOverlayBuckets]storeio.BucketID,
 	keys *[primaryUnifiedOverlayBuckets][]byte,
 ) (int, error) {
-	if o == nil {
+	if o == nil || !o.directoryReady.Load() {
 		return 0, nil
 	}
 	folded := o.folded.Load()

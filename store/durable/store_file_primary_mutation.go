@@ -469,7 +469,7 @@ func (c *Table) clearPrimaryPendingOverflowRetireLocked() {
 }
 
 // reservePrimaryVolatileRetiredCapacityLocked reserves the complete number of
-// memory-only references a publish will retire. The slice starts at the
+// memory-only references a publish will retire. The slice starts at or below the
 // bounded fold window so ordinary mutations do not reserve the configured
 // maximum, but that window is not the retirement policy: a held reader may
 // retain up to MaxRetiredExtents. Callers invoke this before their point of no

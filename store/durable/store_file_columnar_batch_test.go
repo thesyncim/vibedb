@@ -37,6 +37,18 @@ func TestColumnarParentWorkspace(t *testing.T) {
 	if initial >= limit || initial == 0 {
 		t.Fatalf("initial capacity %d, limit %d", initial, limit)
 	}
+	if got := cap(c.primaryVolatileRetired); got != initial {
+		t.Fatalf("initial retirement capacity %d, want %d", got, initial)
+	}
+	c.primaryVolatileRetired = c.primaryVolatileRetired[:initial]
+	c.primaryVolatileRetired[0].Offset = 4096
+	if err := c.reservePrimaryVolatileRetiredCapacityLocked(limit); err != nil {
+		t.Fatal(err)
+	}
+	if cap(c.primaryVolatileRetired) < limit || len(c.primaryVolatileRetired) != initial || c.primaryVolatileRetired[0].Offset != 4096 {
+		t.Fatal("retirement growth lost retained pages or capacity")
+	}
+	c.primaryVolatileRetired = c.primaryVolatileRetired[:0]
 	if !c.reservePrimaryParents(initial+1) || !c.reservePrimaryParents(limit) {
 		t.Fatal("configured batch window unavailable")
 	}
@@ -415,6 +427,29 @@ func TestColumnarMergeParserScratchBoundary(t *testing.T) {
 		}
 		if b.Rows != i+1 || string(b.Cols[0].Bytes(i)) != "x\\y" || b.Cols[1].I64[i] != int64(i) || b.Cols[2].F64[i] != 1.5 || !b.Cols[3].Bool(i) {
 			t.Fatal("incorrect row", i)
+		}
+	}
+}
+
+func BenchmarkColumnarColdCreate(b *testing.B) {
+	dir := b.TempDir()
+	opts := Options{Durability: DurabilitySync, ColumnarCols: columnarBatchTestCols()}
+	b.ReportAllocs()
+	for b.Loop() {
+		f, err := os.CreateTemp(dir, "table")
+		if err != nil {
+			b.Fatal(err)
+		}
+		c, err := Create(f, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportMetric(float64(cap(c.primaryVolatileRetired)), "retire-slots/table")
+		if err := c.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

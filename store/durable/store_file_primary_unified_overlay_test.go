@@ -37,7 +37,7 @@ func TestPrimaryUnifiedOverlayLazyBacking(t *testing.T) {
 	if overlay == nil {
 		t.Fatal("lazy overlay disabled")
 	}
-	if len(overlay.records) != 0 || len(overlay.heads) != 0 ||
+	if len(overlay.buckets) != 0 || len(overlay.records) != 0 || len(overlay.heads) != 0 ||
 		len(overlay.arena) != 0 {
 		t.Fatal("lazy overlay allocated backing before first mutation")
 	}
@@ -52,6 +52,20 @@ func TestPrimaryUnifiedOverlayLazyBacking(t *testing.T) {
 	if _, disposition, _ := overlay.lookup(1, 7, []byte("key"), 1); disposition != primaryUnifiedOverlayMissing {
 		t.Fatalf("empty lazy lookup disposition = %d", disposition)
 	}
+	// Probe the directory without taking the writer's initialization lock.
+	// An absent entry and the first published generation are both valid.
+	started, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		for range 1024 {
+			if v := overlay.bucketVersion(1, 1); v > 1 {
+				t.Errorf("unexpected bucket generation %d", v)
+				return
+			}
+		}
+	}()
+	<-started
 	prepared, err := overlay.prepare(
 		1, 7, 1, []byte("key"), []byte("value"),
 		0, 0, primaryUnifiedOverlayPut, 1,
@@ -60,7 +74,11 @@ func TestPrimaryUnifiedOverlayLazyBacking(t *testing.T) {
 		t.Fatal(err)
 	}
 	overlay.publish(prepared)
-	if len(overlay.records) != primaryUnifiedOverlayRecords ||
+	<-done
+	if v := overlay.bucketVersion(1, 1); v != 1 {
+		t.Fatalf("published bucket generation %d, want 1", v)
+	}
+	if len(overlay.buckets) != primaryUnifiedOverlayBucketTable || len(overlay.records) != primaryUnifiedOverlayRecords ||
 		len(overlay.heads) != primaryUnifiedOverlayTable ||
 		len(overlay.arena) != arenaBytes {
 		t.Fatal("first mutation did not allocate complete bounded backing")
