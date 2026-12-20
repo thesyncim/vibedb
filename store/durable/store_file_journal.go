@@ -1323,10 +1323,21 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	if c.closed && c.syncJournalLane() {
 		return c.finishRecoveryJournalRecycleLocked(baseGeneration, c.journal.RecycleForClose(baseGeneration, c.journalPowerSafe))
 	}
-	return c.finishRecoveryJournalRecycleLocked(
+	var capture *storeio.ImageSplit
+	if !c.closed && !c.journalBypass && c.journal.Cursor() != 0 && baseGeneration == c.journal.LiveEndGeneration() {
+		capture = c.imageSplit.Load()
+		if capture != nil {
+			capture.CaptureCheckpoint(c.journal, baseGeneration)
+		}
+	}
+	err := c.finishRecoveryJournalRecycleLocked(
 		baseGeneration,
 		c.journal.Recycle(baseGeneration, c.journalPowerSafe),
 	)
+	if capture != nil && err == nil {
+		capture.Confirm(c.journal, baseGeneration)
+	}
+	return err
 }
 
 func (c *Table) recycleRecoveryJournalResolvedLocked(

@@ -43,6 +43,12 @@ reconnect. By default all three voters run on the candidate host. You can
   publisher has yet to acknowledge. A caught-up cursor needs only the
   split boundaries. The publisher verifies sequences, checksums and
   split generations before it sends the batches.
+- An ordinary columnar checkpoint can recycle the source journal
+  without losing pending batches. When the checkpoint covers the exact
+  journal tip, the cursor keeps those batches until the publisher
+  acknowledges them. A poll can replay them even before the next write.
+  A checkpoint adds no row or generation to the mirror. This does not
+  extend the mirror journal's capacity.
 - Budget **1 MiB of retention memory per tracked table**. When records
   and boundaries no longer fit together, the source moves records to a
   private file in the process temporary directory. It unlinks the file
@@ -66,7 +72,7 @@ reconnect. By default all three voters run on the candidate host. You can
   files stay unchanged. Missing or mismatched decisions require a fresh
   seed. Adding a table after seeding still changes the catalog layout.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
-  Keep the catalog and journal history stable. A recycled journal or changed schema
+  Keep the catalog and journal history stable. An untracked journal recycle or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with
   a fresh name, workspace and snapshot.
 - Use compatible builds on the publisher, candidates and control ledger.

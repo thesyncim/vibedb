@@ -85,6 +85,16 @@ func (s *ImageSplit) reclaim(ack uint64) *os.File {
 // Capture runs just before the physical split. Never let a retention miss
 // block a local write. An unconfirmed chain cannot be used for replay.
 func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
+	s.capture(r, generation, 1)
+}
+
+// CaptureCheckpoint retains a journal before recycling at the exact
+// durable generation. Unlike a split this consumes no logical generation.
+func (s *ImageSplit) CaptureCheckpoint(r *RecoveryJournal, generation uint64) {
+	s.capture(r, generation, 0)
+}
+
+func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -134,7 +144,7 @@ func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
 		s.release()
 		return
 	}
-	s.through = generation + 1
+	s.through = generation + advance
 	s.windows = append(s.windows, splitWindow{
 		base: p.Header.BaseGeneration, baseSequence: p.Header.BaseSequence,
 		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
@@ -257,7 +267,7 @@ func (s *ImageSplit) trim(base, offset uint64) {
 	}
 }
 
-// Confirm binds the chain to exactly one further structural generation.
+// Confirm binds the chain to the expected checkpoint or split generation.
 func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
 	if !s.pending {
 		return
@@ -267,7 +277,7 @@ func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
 	s.pending = false
 	w := s.windows[len(s.windows)-1]
 	p := r.Position()
-	if generation == w.generation+1 && p.Header.BaseGeneration == generation && p.Offset == 0 && p.Sequence == w.sequence {
+	if generation == s.through && p.Header.BaseGeneration == generation && p.Offset == 0 && p.Sequence == w.sequence {
 		s.confirmed = generation
 	}
 }
@@ -283,7 +293,7 @@ func sameImageWindow(a, b RecoveryJournalHeader) bool {
 // Conditional prepares require a matching decision in this same cut.
 func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader) (RecoveryPosition, error) {
 	end := r.Position()
-	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence <= p.Sequence || end.Offset == 0 {
+	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence <= p.Sequence {
 		return dst, ErrJournalGap
 	}
 	if dst.Header.StoreID != end.Header.StoreID || dst.Header.JournalID != end.Header.JournalID || dst.Header.SectorSize != end.Header.SectorSize {
@@ -308,7 +318,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		}
 		p.Offset = 0
 	}
-	if p.Offset >= end.Offset {
+	if p.Offset > end.Offset || (p.Offset == end.Offset && retained == 0) {
 		return dst, ErrJournalGap
 	}
 	n := uint64(retained) + end.Offset - p.Offset
@@ -402,7 +412,13 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 			// A retained range may have moved back from disk.
 			return dst, ErrJournalGap
 		}
-		p.Generation = w.generation + 1
+		p.Generation = end.Header.BaseGeneration
+		if i+1 < len(windows) {
+			p.Generation = windows[i+1].base
+		}
+		if p.Generation != w.generation && p.Generation != w.generation+1 {
+			return dst, ErrJournalGap
+		}
 		at = stop
 	}
 	if at != retained {

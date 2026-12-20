@@ -160,3 +160,56 @@ func BenchmarkPackedSplitReplay(b *testing.B) {
 		})
 	}
 }
+
+func TestImageSplitCheckpointReplay(t *testing.T) {
+	r, p, _ := imageBatchFixture(t, 1)
+	s := new(ImageSplit)
+	defer s.Close()
+	s.Acknowledge(p)
+	for _, split := range []bool{false, true, false} {
+		gen := r.LiveEndGeneration()
+		if split {
+			s.Capture(r, gen)
+			gen++
+		} else {
+			s.CaptureCheckpoint(r, gen)
+		}
+		if err := r.Recycle(gen, false); err != nil {
+			t.Fatal(err)
+		}
+		s.Confirm(r, gen)
+		var d ImageDelta
+		got, err := s.Append(&d, r, "table", p, p, TxnMarkerHeader{})
+		if err != nil || got.Sequence != r.Position().Sequence || got.Generation != p.Generation+got.Sequence-p.Sequence {
+			t.Fatalf("split=%t got=%+v err=%v", split, got, err)
+		}
+		if _, err = r.AppendBatch(gen+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: []byte("v")}}); err != nil {
+			t.Fatal(err)
+		}
+		if err = r.Sync(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkImageCheckpointReplay(b *testing.B) {
+	r, p, _ := imageBatchFixture(b, 1)
+	s := new(ImageSplit)
+	defer s.Close()
+	s.Acknowledge(p)
+	gen := r.LiveEndGeneration()
+	s.CaptureCheckpoint(r, gen)
+	if err := r.Recycle(gen, false); err != nil {
+		b.Fatal(err)
+	}
+	s.Confirm(r, gen)
+	var d ImageDelta
+	b.ReportAllocs()
+	for b.Loop() {
+		d = d[:0]
+		got, err := s.Append(&d, r, "table", p, p, TxnMarkerHeader{})
+		if err != nil || got.Generation != gen {
+			b.Fatal(got, err)
+		}
+	}
+}
