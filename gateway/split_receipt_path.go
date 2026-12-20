@@ -226,3 +226,21 @@ func (s *Snapshot) SplitReceiptArchives(route ReplicatedRoute) []SplitReceiptArc
 	}
 	return out
 }
+
+// visitReceiptDescendants verifies the distribution, schema and entire
+// inherited lineage before exposing any voter hints. The caller still
+// checks the operation-specific policy and protection witnesses.
+func (s *Snapshot) visitReceiptDescendants(old ReplicatedRoute, visit func(*replicatedCatalogShard, []byte) bool) bool {
+	for i := range s.replicatedShards {
+		leaf := &s.replicatedShards[i]
+		o := leaf.splitOrigin
+		if o == nil || s.config.Manifests[leaf.manifest].Distribution() != old.Distribution ||
+			o.SchemaGeneration != old.Command.SchemaGeneration || leaf.command.SchemaGeneration != old.Command.SchemaGeneration {
+			continue
+		}
+		if hints, ok := o.receiptAuthority(old, leaf); ok && visit(leaf, hints) {
+			return true
+		}
+	}
+	return false
+}

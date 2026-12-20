@@ -397,9 +397,18 @@ func (executor *DurableSQLRequestExecutor) retryDirectOutcome(
 			if errors.Is(err, ErrReplicatedRoute) && executor.localCommit != nil {
 				// Inspect immutable metadata without holding up generation
 				// drains during an archive read. Recheck before accepting it.
-				snap := executor.planner.catalog.Current()
+				catalog := executor.planner.catalog
+				snap := catalog.Current()
 				if snap != nil && snap.Generation() > originalGeneration && snap.certifiesDirectSplit(request.Target.Route) {
-					if receipt, ok := executor.directCommitReceipt(recoveryCtx, request, snap); ok && executor.planner.catalog.Current() == snap {
+					receipt, ok := executor.directCommitReceipt(recoveryCtx, request, snap)
+					if catalog.Current() != snap {
+						// No command was proposed. Recheck the new catalog
+						// against the original identity within the retry budget.
+						if attempt+1 < directMutationOutcomeRecoveryAttempts && recoveryCtx.Err() == nil {
+							catalogGeneration = originalGeneration
+							continue
+						}
+					} else if ok {
 						return snap.Generation(), request, receipt, nil
 					}
 				}
@@ -541,20 +550,10 @@ func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
 // Check each split certificate before trying a surviving receipt holder.
 // Looking for a positive receipt never grants authority to apply a retry.
 func (s *Snapshot) visitDirectChildren(old ReplicatedRoute, visit func(ReplicatedEndpoint) bool) bool {
-	for i := range s.replicatedShards {
-		child := &s.replicatedShards[i]
-		o := child.splitOrigin
-		if o == nil || s.config.Manifests[child.manifest].Distribution() != old.Distribution ||
-			o.SchemaGeneration != old.Command.SchemaGeneration ||
-			child.logicalSchema != old.LogicalSchemaDigest || child.command.SchemaGeneration != old.Command.SchemaGeneration ||
-			child.command.ActivePolicyGeneration != old.Command.ActivePolicyGeneration || child.command.ProtectionEpoch != old.Command.ProtectionEpoch {
-			continue
+	return s.visitReceiptDescendants(old, func(child *replicatedCatalogShard, hints []byte) bool {
+		if child.logicalSchema != old.LogicalSchemaDigest || child.command.ActivePolicyGeneration != old.Command.ActivePolicyGeneration || child.command.ProtectionEpoch != old.Command.ProtectionEpoch {
+			return false
 		}
-		if hints, ok := o.receiptAuthority(old, child); ok {
-			if visit == nil || s.visitReceiptVoters(child, hints, visit) {
-				return true
-			}
-		}
-	}
-	return false
+		return visit == nil || s.visitReceiptVoters(child, hints, visit)
+	})
 }

@@ -627,3 +627,40 @@ func TestDirectRecoveryArchivedShardNameReuse(t *testing.T) {
 		t.Fatalf("receipt: %+v, %v", result, err)
 	}
 }
+
+func TestDirectRecoveryRechecksRemovedParentAfterCatalogChange(t *testing.T) {
+	r, target, _ := archivedAbortFixtureWithName(t, true)
+	current, ok := r.catalog.Current().ResolveReplicatedRoute(target.Distribution, target.Shard, nil)
+	if !ok {
+		t.Fatal("missing child")
+	}
+	old := current
+	old.Group = target.Group
+	old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest = target.RangeIdentity, target.LineageDigest, target.ForwardingRuleDigest
+	cfg, endpoints, _ := testReplicatedCatalogInput(t)
+	next, err := NewSnapshotWithReplicatedMetadata(cfg, endpoints, 6, nil, nil, r.catalog.Current().ReplicatedShardDescriptors())
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	e := DurableSQLRequestExecutor{planner: NewExecutor(nil, r.catalog, Options{}), localCommit: func(ctx context.Context, view replication.CommandView, manifest [32]byte, peer ReplicatedEndpoint) (int64, bool) {
+		if peer.Node != current.Replicas[1].Node {
+			return 0, false
+		}
+		if view.GroupID != old.Group.GroupID || manifest != old.Command.RelationManifestDigest {
+			t.Fatal("rebound parent")
+		}
+		calls++
+		if calls == 1 {
+			if err := r.catalog.publishNewerChecked(next); err != nil {
+				t.Fatal(err)
+			}
+			return 99, true
+		}
+		return 1, true
+	}}
+	gen, _, result, err := e.retryDirectOutcome(t.Context(), lostDirectMutation(old), 4)
+	if err != nil || calls != 2 || gen != 6 || result.AffectedRows != 1 || !result.Committed || !result.Duplicate {
+		t.Fatal(gen, calls, result, err)
+	}
+}

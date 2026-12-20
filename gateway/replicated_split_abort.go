@@ -25,6 +25,8 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 		return false
 	}
 	old := ReplicatedRoute{Group: t.Group, RangeIdentity: t.RangeIdentity, LineageDigest: t.LineageDigest, ForwardingRuleDigest: t.ForwardingRuleDigest}
+	old.Distribution = t.Distribution
+	old.Command.SchemaGeneration = t.SchemaGeneration
 	old.Command.RelationManifestDigest = t.RelationManifestDigest
 	e := replicatedstate.SplitAbortEvidence{Pin: distributedtxn.Digest(recipe.Contract.PinDigest), Mutation: t.MutationDigest}
 	if e.Pin == (distributedtxn.Digest{}) || e.Mutation == (distributedtxn.Digest{}) || uint64(ordinal) >= recipe.TargetCount {
@@ -44,16 +46,11 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 	var q replicatedstate.SplitReceiptChallenge
 	var policy, protection uint64
 	var initialized bool
-	for i := range s.replicatedShards {
-		leaf := &s.replicatedShards[i]
+	var verified bool
+	s.visitReceiptDescendants(old, func(leaf *replicatedCatalogShard, hints []byte) bool {
 		o := leaf.splitOrigin
-		if o == nil || s.config.Manifests[leaf.manifest].Distribution() != t.Distribution || o.SchemaGeneration != t.SchemaGeneration || leaf.command.SchemaGeneration != t.SchemaGeneration ||
-			o.Creation.Fence.ProtectionEpoch != leaf.command.ProtectionEpoch || o.Creation.Fence.ActivePolicyGeneration != leaf.command.ActivePolicyGeneration {
-			continue
-		}
-		hints, ok := o.receiptAuthority(old, leaf)
-		if !ok {
-			continue
+		if o.Creation.Fence.ProtectionEpoch != leaf.command.ProtectionEpoch || o.Creation.Fence.ActivePolicyGeneration != leaf.command.ActivePolicyGeneration {
+			return false
 		}
 		// The parent, recipe and ordinal are fixed for this search. Only
 		// the security fences can change the challenge across certified leaves.
@@ -66,7 +63,6 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 			initialized = true
 			seen.count = 0
 		}
-		var verified bool
 		visit := func(peer ReplicatedEndpoint) bool {
 			if ctx.Err() != nil || r.catalog.Current() != s {
 				return true // Stop looking without accepting a stale result.
@@ -78,9 +74,7 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 			verified = ok && (scalar == 0 || scalar == int64(ordinal)+1)
 			return verified
 		}
-		if visit(ReplicatedEndpoint{}) || s.visitReceiptVoters(leaf, hints, visit) {
-			return verified && ctx.Err() == nil && r.catalog.Current() == s
-		}
-	}
-	return false
+		return visit(ReplicatedEndpoint{}) || s.visitReceiptVoters(leaf, hints, visit)
+	})
+	return verified && ctx.Err() == nil && r.catalog.Current() == s
 }
