@@ -101,11 +101,10 @@ type TxnLog struct {
 	rootInfo os.FileInfo
 	opts     TxnLogOptions
 
-	commitMu       sync.Mutex
-	idleBatch      *checkpointGroupBatchWorkspace // one detached small batch, protected by commitMu
-	prepareQueue   chan prepareTask
-	prepareWorkers int
-	marker         *storeio.TxnMarker
+	commitMu  sync.Mutex
+	idleBatch *checkpointGroupBatchWorkspace // one detached small batch, protected by commitMu
+	barriers  *memberBarriers
+	marker    *storeio.TxnMarker
 	// nextTxnID is monotonic within the current epoch, seeded from the open
 	// scan's MaxTxnID (or 1 for a fresh mint).
 	nextTxnID uint64
@@ -371,15 +370,16 @@ func (l *TxnLog) Close() error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
+	// A failed group can still own the files. Stop idle workers even if
+	// ownership prevents closing them. A live group can dispatch again.
+	if l.barriers != nil {
+		close(l.barriers.queue)
+		l.barriers = nil
+	}
 	if l.checkpointGroup != nil {
 		return ErrCheckpointGroupOwned
 	}
 	l.idleBatch = nil
-	if l.prepareQueue != nil {
-		close(l.prepareQueue)
-		l.prepareQueue = nil
-		l.prepareWorkers = 0
-	}
 	var markerErr, rootErr error
 	if l.marker != nil {
 		markerErr = l.marker.Close()
@@ -1164,27 +1164,8 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	// the barriers, while retaining an acknowledgement from every file. The
 	// decision append remains strictly after every successful return, so a crash
 	// in this window can expose only uncommitted prepared records.
-	ws.prepareErrors = slices.Grow(ws.prepareErrors[:0], len(order))[:len(order)]
-	defer clear(ws.prepareErrors)
-	// Run one drain on the caller. Wait for every other drain even if
-	// this one fails, before unwinding or returning scratch to the pool.
-	ws.prepareSyncs.Add(len(order) - 1)
-	if len(order) > 1 && l.prepareQueue == nil {
-		l.prepareQueue = make(chan prepareTask, 3)
-	}
-	for l.prepareWorkers < min(3, len(order)-1) {
-		l.prepareWorkers++
-		go runPrepareWorker(l.prepareQueue)
-	}
-	for i := 1; i < len(order); i++ {
-		l.prepareQueue <- prepareTask{ws, i}
-	}
-	ws.syncJournal(0)
-	ws.prepareSyncs.Wait()
-	for _, syncErr := range ws.prepareErrors {
-		if syncErr != nil {
-			return syncErr
-		}
+	if err := l.runBarriersLocked(memberOperation{prepare: order}); err != nil {
+		return err
 	}
 
 	if _, appendErr := l.marker.AppendDecision(txnID, targets); appendErr != nil {
@@ -1221,31 +1202,6 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	}
 	stagedLive = 0
 	return nil
-}
-
-// commitMu serializes dispatch and Close. Workers have no timer or
-// independent work and never own the log or a file descriptor.
-type prepareTask struct {
-	ws    *checkpointGroupBatchWorkspace
-	index int
-}
-
-func runPrepareWorker(queue <-chan prepareTask) {
-	for task := range queue {
-		task.ws.syncParticipant(task.index)
-	}
-}
-
-func (ws *checkpointGroupBatchWorkspace) syncParticipant(i int) {
-	defer ws.prepareSyncs.Done()
-	ws.syncJournal(i)
-}
-
-func (ws *checkpointGroupBatchWorkspace) syncJournal(i int) {
-	c := ws.order[i].Table
-	if err := c.journal.Sync(c.journalPowerSafe); err != nil {
-		ws.prepareErrors[i] = c.poisonJournalCommitOutcomeUnknown(err)
-	}
 }
 
 func (l *TxnLog) verifyRootDirectoryLocked() error {

@@ -411,8 +411,6 @@ type checkpointGroupBatchWorkspace struct {
 	order         []NamedTable
 	staged        []stagedPrimaryBatch
 	targets       []storeio.TxnTableRef
-	prepareSyncs  sync.WaitGroup
-	prepareErrors []error
 }
 
 func (workspace *checkpointGroupBatchWorkspace) prepare(
@@ -2673,61 +2671,9 @@ func (g *CheckpointGroup) checkpointLocked() error {
 	resolver := checkpointCertificateResolver(
 		g.markerID, g.markerEpoch, g.txnBase, g.txn,
 	)
-	if len(g.members) > 1 && checkpointGroupFaultHook == nil {
-		// Each member owns an independent Table, file handle, committer,
-		// and journal; folding dirty members concurrently overlaps their .vjc
-		// and .rjournal fsync barriers instead of paying them serially.
-		errs := make([]error, len(g.members))
-		var wg sync.WaitGroup
-		for idx, member := range g.members {
-			wg.Add(1)
-			go func(i int, c *Table) {
-				defer wg.Done()
-				c.writer.Lock()
-				err := c.checkpointPastCertifiedPrefixConditionalsLocked(
-					resolver, g.markerEpoch,
-				)
-				if err == nil && !c.closed && !c.primaryStructuralActive && c.primaryUnderfilledCount > 0 {
-					c.mergeUnderfilledPrimaryLeavesLocked()
-				}
-				c.writer.Unlock()
-				if err != nil {
-					errs[i] = err
-					return
-				}
-				g.physicalCheckpoints.Add(1)
-			}(idx, member.collection)
-		}
-		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				g.log.commitMu.Unlock()
-				return err
-			}
-		}
-	} else {
-		for _, member := range g.members {
-			c := member.collection
-			c.writer.Lock()
-			err := c.checkpointPastCertifiedPrefixConditionalsLocked(
-				resolver, g.markerEpoch,
-			)
-			if err == nil && !c.closed && !c.primaryStructuralActive && c.primaryUnderfilledCount > 0 {
-				c.mergeUnderfilledPrimaryLeavesLocked()
-			}
-			c.writer.Unlock()
-			if err != nil {
-				g.log.commitMu.Unlock()
-				return err
-			}
-			g.physicalCheckpoints.Add(1)
-			if checkpointGroupFaultHook != nil {
-				if err = checkpointGroupFaultHook(checkpointGroupAfterPhysicalCheckpoint); err != nil {
-					g.log.commitMu.Unlock()
-					return err
-				}
-			}
-		}
+	if err := g.log.runBarriersLocked(memberOperation{group: g, phase: foldCertified, resolver: resolver}); err != nil {
+		g.log.commitMu.Unlock()
+		return err
 	}
 	g.foldedTxn.Store(g.txn)
 	g.log.undischarged = 0
@@ -2760,69 +2706,9 @@ func (g *CheckpointGroup) certifyLocked() error {
 		return ErrCheckpointGroupSequence
 	}
 	g.log.commitMu.Lock()
-	if len(g.members) > 1 && checkpointGroupFaultHook == nil {
-		errs := make([]error, len(g.members))
-		poisonErr := make([]bool, len(g.members))
-		var wg sync.WaitGroup
-		for idx, member := range g.members {
-			wg.Add(1)
-			go func(i int, c *Table) {
-				defer wg.Done()
-				c.writer.Lock()
-				if failure := c.PersistenceError(); failure != nil {
-					c.writer.Unlock()
-					errs[i] = failure
-					return
-				}
-				var err error
-				if c.journal.HasPendingBytes() {
-					err = c.journal.Sync(c.journalPowerSafe)
-				}
-				c.writer.Unlock()
-				if err != nil {
-					errs[i] = journalCommitOutcomeUnknown(err)
-					poisonErr[i] = true
-					return
-				}
-				g.journalSyncs.Add(1)
-			}(idx, member.collection)
-		}
-		wg.Wait()
-		for i, err := range errs {
-			if err != nil {
-				g.log.commitMu.Unlock()
-				if poisonErr[i] {
-					return g.poisonLocked(err)
-				}
-				return err
-			}
-		}
-	} else {
-		for _, member := range g.members {
-			c := member.collection
-			c.writer.Lock()
-			if failure := c.PersistenceError(); failure != nil {
-				c.writer.Unlock()
-				g.log.commitMu.Unlock()
-				return failure
-			}
-			var err error
-			if checkpointGroupFaultHook != nil || c.journal.HasPendingBytes() {
-				err = c.journal.Sync(c.journalPowerSafe)
-			}
-			c.writer.Unlock()
-			if err != nil {
-				g.log.commitMu.Unlock()
-				return g.poisonLocked(journalCommitOutcomeUnknown(err))
-			}
-			g.journalSyncs.Add(1)
-			if checkpointGroupFaultHook != nil {
-				if err := checkpointGroupFaultHook(checkpointGroupAfterJournalSync); err != nil {
-					g.log.commitMu.Unlock()
-					return g.poisonLocked(err)
-				}
-			}
-		}
+	if err := g.log.runBarriersLocked(memberOperation{group: g, phase: syncCertificate}); err != nil {
+		g.log.commitMu.Unlock()
+		return err
 	}
 	g.sequence++
 	certificate := g.certificateLocked()

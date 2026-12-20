@@ -172,6 +172,12 @@ prepares and one decision in `txn.vtm`. Default transaction limits are
 `ErrCommitOutcomeUnknown`, stop writing and reopen the entire database
 before reconciling the request.
 
+The transaction log shares up to three workers across journal prepares
+and checkpoints. The caller handles one table and waits for every
+dispatched operation, even on failure. A checkpoint certificate can
+advance only after all required journal syncs succeed. Idle workers
+perform no maintenance.
+
 ### Reclaim space
 
 Deleting rows can free space inside a file long before the file shrinks.

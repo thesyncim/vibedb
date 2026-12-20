@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -1130,77 +1129,8 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	g.log.commitMu.Lock()
 	defer g.log.commitMu.Unlock()
 
-	if len(g.members) > 1 && walBackedCheckpointAfterMemberFlushHook == nil {
-		errs := make([]error, len(g.members))
-		var wg sync.WaitGroup
-		for idx, member := range g.members {
-			wg.Add(1)
-			go func(i int, c *Table) {
-				defer wg.Done()
-				c.writer.Lock()
-				var err error
-				folded := false
-				if c.hasPendingWALBackedStateLocked() {
-					err = c.checkpointBufferedLocked()
-					if err == nil && !c.closed && !c.primaryStructuralActive {
-						if c.primaryEmptyCount > 0 {
-							c.reclaimEmptyPrimaryLeavesLocked()
-						}
-						if c.primaryUnderfilledCount > 0 {
-							c.mergeUnderfilledPrimaryLeavesLocked()
-						}
-						c.reclaimTrailingSpaceLocked()
-					}
-					folded = err == nil
-				}
-				c.writer.Unlock()
-				if err != nil {
-					errs[i] = err
-					return
-				}
-				if folded {
-					g.physicalCheckpoints.Add(1)
-				}
-			}(idx, member.collection)
-		}
-		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				return g.poisonLocked(err)
-			}
-		}
-	} else {
-		for _, member := range g.members {
-			c := member.collection
-			c.writer.Lock()
-			var err error
-			folded := false
-			if c.hasPendingWALBackedStateLocked() {
-				err = c.checkpointBufferedLocked()
-				if err == nil && !c.closed && !c.primaryStructuralActive {
-					if c.primaryEmptyCount > 0 {
-						c.reclaimEmptyPrimaryLeavesLocked()
-					}
-					if c.primaryUnderfilledCount > 0 {
-						c.mergeUnderfilledPrimaryLeavesLocked()
-					}
-					c.reclaimTrailingSpaceLocked()
-				}
-				folded = err == nil
-			}
-			c.writer.Unlock()
-			if err != nil {
-				return g.poisonLocked(err)
-			}
-			if folded {
-				g.physicalCheckpoints.Add(1)
-			}
-			if walBackedCheckpointAfterMemberFlushHook != nil {
-				if hookErr := walBackedCheckpointAfterMemberFlushHook(member.name); hookErr != nil {
-					return g.poisonLocked(hookErr)
-				}
-			}
-		}
+	if err := g.log.runBarriersLocked(memberOperation{group: g, phase: foldWAL}); err != nil {
+		return err
 	}
 
 	// Capture every member's durable root image under writer locks in snapshot order.
