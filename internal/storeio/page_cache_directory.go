@@ -29,13 +29,17 @@ func cacheRegion[T pageCacheFrame | atomic.Uint32 | uint32 | uint64 | uint16 | p
 }
 
 func (c *PageCache) initDirectory(slots, span int) {
+	c.frameCount = slots
+	if slots > frameBlockSize {
+		c.frameBlocks = make([]atomic.Pointer[pageCacheFrameBlock], (slots-1)/frameBlockSize)
+	}
 	zones := (slots + span - 1) / span
 	tableSize := 2
 	for tableSize < slots*2 {
 		tableSize <<= 1
 	}
 	layout := func(d *pageCacheDirectory) {
-		c.frames = cacheRegion[pageCacheFrame](d, slots)
+		c.firstFrames = cacheRegion[pageCacheFrame](d, min(slots, frameBlockSize))
 		c.table = cacheRegion[atomic.Uint32](d, tableSize)
 		c.dirtyFrames = cacheRegion[uint32](d, slots)[:0]
 		c.dirtyZoneSlots = cacheRegion[uint16](d, zones)
@@ -49,4 +53,42 @@ func (c *PageCache) initDirectory(slots, span int) {
 	layout(&size)
 	layout(&pageCacheDirectory{words: make([]atomic.Uint64, size.offset)})
 	c.blocks.init(span)
+}
+
+// A small table can have a large residency budget. Reserve only the first
+// block at open, then publish stable, pointer-free blocks on demand. A
+// stale pin hint may still be in flight after Close, so never recycle a
+// block or derive its lifetime from that of the mapped payload.
+const frameBlockSize = 256
+
+type pageCacheFrameBlock [frameBlockSize]pageCacheFrame
+
+// residentFrame is also used for untrusted hints. A hint cannot force
+// an unused block into RAM.
+func (c *PageCache) residentFrame(i int) *pageCacheFrame {
+	if i < len(c.firstFrames) {
+		return &c.firstFrames[i]
+	}
+	block := c.frameBlocks[i/frameBlockSize-1].Load()
+	if block == nil {
+		return nil
+	}
+	return &block[i%frameBlockSize]
+}
+
+func (c *PageCache) frameAt(i int) *pageCacheFrame {
+	if frame := c.residentFrame(i); frame != nil {
+		return frame
+	}
+	block := installFrameBlock(&c.frameBlocks[i/frameBlockSize-1])
+	return &block[i%frameBlockSize]
+}
+
+// Publish once even when a reservation races a committer lookup.
+func installFrameBlock(slot *atomic.Pointer[pageCacheFrameBlock]) *pageCacheFrameBlock {
+	b := new(pageCacheFrameBlock)
+	if !slot.CompareAndSwap(nil, b) {
+		return slot.Load()
+	}
+	return b
 }

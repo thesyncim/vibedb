@@ -202,7 +202,7 @@ func (t *WriteTransaction) ownsExactPageBuffer(
 		return false
 	}
 	if write.frameNative() {
-		if t.cache == nil || int(write.frameIndex) >= len(t.cache.frames) {
+		if t.cache == nil || int(write.frameIndex) >= t.cache.frameCount {
 			return false
 		}
 		exact := t.cache.extentBytes(int(write.frameIndex), length)

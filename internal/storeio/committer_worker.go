@@ -336,11 +336,11 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 		if !write.frameNative() {
 			continue
 		}
-		if cache == nil || int(write.frameIndex) >= len(cache.frames) {
+		if cache == nil || int(write.frameIndex) >= cache.frameCount {
 			c.unlockFrameWrites(writes, index)
 			return 0, ErrInvalidWrite
 		}
-		frame := &cache.frames[write.frameIndex]
+		frame := cache.frameAt(int(write.frameIndex))
 		frame.lock.Lock()
 		if frame.state.Load() != uint32(pageCacheReady) ||
 			frame.dirty == 0 ||
@@ -376,7 +376,7 @@ func (c *Committer) unlockFrameWrites(writes []Write, through int) {
 	cache := c.frameCache.Load()
 	for index := through - 1; index >= 0; index-- {
 		if writes[index].frameNative() {
-			cache.frames[writes[index].frameIndex].lock.Unlock()
+			cache.frameAt(int(writes[index].frameIndex)).lock.Unlock()
 		}
 	}
 }
@@ -451,17 +451,17 @@ func (c *Committer) prewritePressure() bool {
 	if cache == nil {
 		return false
 	}
-	capacity := uint64(len(cache.frames)) * uint64(cache.options.PageSize)
+	capacity := uint64(cache.frameCount) * uint64(cache.options.PageSize)
 	return cache.DirtyCapacityAvailable() <= capacity/2
 }
 
 func (c *Committer) prewriteStillCurrent(write Write) bool {
 	cache := c.frameCache.Load()
 	if cache == nil || !write.frameNative() ||
-		int(write.frameIndex) >= len(cache.frames) {
+		int(write.frameIndex) >= cache.frameCount {
 		return false
 	}
-	frame := &cache.frames[write.frameIndex]
+	frame := cache.frameAt(int(write.frameIndex))
 	frame.lock.Lock()
 	current := frame.state.Load() == uint32(pageCacheReady) && frame.dirty != 0 &&
 		frame.flags.Load()&pageCacheFrameWritePinned != 0 &&
@@ -500,10 +500,10 @@ func (c *Committer) prewriteOldestSealed() (bool, error) {
 			}
 			if !write.frameNative() ||
 				write.pendingFlags&(pendingWriteSuperseded|pendingWritePrewritten) != 0 ||
-				int(write.frameIndex) >= len(cache.frames) {
+				int(write.frameIndex) >= cache.frameCount {
 				continue
 			}
-			frame := &cache.frames[write.frameIndex]
+			frame := cache.frameAt(int(write.frameIndex))
 			frame.lock.Lock()
 			if frame.state.Load() != uint32(pageCacheReady) || frame.dirty == 0 ||
 				frame.flags.Load()&pageCacheFrameWritePinned == 0 ||

@@ -54,13 +54,13 @@ func recountDirtyZones(t *testing.T, c *PageCache) PageCacheDirtyPlacement {
 	zoneSlots := int(c.blocks.zoneSlots)
 	var walk PageCacheDirtyPlacement
 	for pos, index := range c.dirtyFrames {
-		frame := &c.frames[index]
+		frame := c.frameAt(int(index))
 		if frame.dirty == 0 || frame.dirtyPosition != uint32(pos+1) {
 			t.Fatalf("dirty position %d points to frame %d with generation %d and position %d", pos+1, index, frame.dirty, frame.dirtyPosition)
 		}
 	}
-	for index := range c.frames {
-		frame := &c.frames[index]
+	for index := range c.frameCount {
+		frame := c.frameAt(index)
 		if (frame.dirty == 0) != (frame.dirtyPosition == 0) || frame.dirtyPosition != 0 && c.dirtyFrames[frame.dirtyPosition-1] != uint32(index) {
 			t.Fatalf("frame %d generation %d has inconsistent dirty position %d", index, frame.dirty, frame.dirtyPosition)
 		}
@@ -71,12 +71,12 @@ func recountDirtyZones(t *testing.T, c *PageCache) PageCacheDirtyPlacement {
 			}
 		}
 	}
-	for zone := 0; zone*zoneSlots < len(c.frames); zone++ {
-		end := min((zone+1)*zoneSlots, len(c.frames))
+	for zone := 0; zone*zoneSlots < c.frameCount; zone++ {
+		end := min((zone+1)*zoneSlots, c.frameCount)
 		dirty := 0
 		for index := zone * zoneSlots; index < end; index++ {
-			if c.frames[index].dirty != 0 {
-				dirty += int(c.frames[index].reservationSpan)
+			if c.frameAt(index).dirty != 0 {
+				dirty += int(c.frameAt(index).reservationSpan)
 			}
 		}
 		if dirty == 0 && end-zone*zoneSlots == zoneSlots {

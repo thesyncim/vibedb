@@ -66,7 +66,7 @@ func (b *Batch) PageBuffer(page int) ([]byte, error) {
 	}
 	if b.pages[page].frameNative() {
 		cache := b.committer.frameCache.Load()
-		if cache == nil || int(b.pages[page].frameIndex) >= len(cache.frames) {
+		if cache == nil || int(b.pages[page].frameIndex) >= cache.frameCount {
 			return nil, ErrBatchState
 		}
 		return cache.extentBytes(

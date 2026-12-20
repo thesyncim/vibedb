@@ -114,10 +114,10 @@ func TestPageCacheReclaimCleanSkipsWritePinnedAndPrefersColdFrames(t *testing.T)
 			t.Fatalf("ref %d missing from cache", i)
 		}
 		if i < 2 {
-			cache.frames[idx].referenced.Store(true)
+			cache.frameAt(idx).referenced.Store(true)
 			hotFrames[i] = idx
 		} else {
-			cache.frames[idx].referenced.Store(false)
+			cache.frameAt(idx).referenced.Store(false)
 		}
 	}
 	cache.hand = hotFrames[0]
@@ -261,7 +261,7 @@ func TestPageCacheReclaimCleanConcurrentRacesUnderRaceDetector(t *testing.T) {
 
 		// Simulate committer_worker.lockFrameWrites holding ONLY frame.lock
 		// (without c.mu) while reading frame.dirty, frame.loadKey(), and page bytes.
-		frame := &cache.frames[idx]
+		frame := cache.frameAt(idx)
 		frame.lock.Lock()
 		if frame.state.Load() != uint32(pageCacheReady) ||
 			frame.dirty != gen ||
@@ -411,7 +411,7 @@ func TestReplaceLeasedCanonicalDirtyErrChangedDoesNotStrandExclusive(t *testing.
 				lease.Release()
 				t.Fatalf("ReplaceLeasedCanonicalDirty(wrong before) = %v, want %v", err, ErrCanonicalPageChanged)
 			}
-			if gotState := cache.frames[frameIdx].state.Load(); gotState != uint32(pageCacheReady) {
+			if gotState := cache.frameAt(frameIdx).state.Load(); gotState != uint32(pageCacheReady) {
 				lease.Release()
 				t.Fatalf("frame state after ErrCanonicalPageChanged = %d, want pageCacheReady (%d)",
 					gotState, pageCacheReady)
@@ -439,7 +439,7 @@ func TestReplaceLeasedCanonicalDirtyErrChangedDoesNotStrandExclusive(t *testing.
 				lease.Release()
 				t.Fatalf("ReplaceLeasedCanonicalDirty(pinned) = %v, want %v", err, ErrCanonicalPageBusy)
 			}
-			if gotState := cache.frames[frameIdx].state.Load(); gotState != uint32(pageCacheReady) {
+			if gotState := cache.frameAt(frameIdx).state.Load(); gotState != uint32(pageCacheReady) {
 				secondLease.Release()
 				lease.Release()
 				t.Fatalf("frame state after ErrCanonicalPageBusy = %d, want pageCacheReady", gotState)
@@ -456,7 +456,7 @@ func TestReplaceLeasedCanonicalDirtyErrChangedDoesNotStrandExclusive(t *testing.
 				t.Fatalf("ReplaceLeasedCanonicalDirty(valid) = (prev=%d, err=%v), want (%d, nil)",
 					prevDirty, err, gen)
 			}
-			if gotState := cache.frames[frameIdx].state.Load(); gotState != uint32(pageCacheReady) {
+			if gotState := cache.frameAt(frameIdx).state.Load(); gotState != uint32(pageCacheReady) {
 				lease.Release()
 				t.Fatalf("frame state after replacement = %d, want pageCacheReady", gotState)
 			}
@@ -464,12 +464,12 @@ func TestReplaceLeasedCanonicalDirtyErrChangedDoesNotStrandExclusive(t *testing.
 				lease.Release()
 				t.Fatalf("updated payload = %x, want %x", lease.Payload()[:4], after)
 			}
-			if cache.frames[frameIdx].flags.Load()&pageCacheFrameNeedsReseal == 0 {
+			if cache.frameAt(frameIdx).flags.Load()&pageCacheFrameNeedsReseal == 0 {
 				lease.Release()
 				t.Fatal("needs-reseal flag not set after in-place replacement")
 			}
 			// Simulate checkpoint resealing under frame.lock.
-			frame := &cache.frames[frameIdx]
+			frame := cache.frameAt(frameIdx)
 			frame.lock.Lock()
 			_, sealErr := sealPage(cache.extentBytes(frameIdx, ref.Length), false)
 			if sealErr == nil {

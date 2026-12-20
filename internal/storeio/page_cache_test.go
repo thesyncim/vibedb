@@ -361,7 +361,7 @@ func TestPageCacheDemandWaitsForSpeculativeAdmission(t *testing.T) {
 	if !ok {
 		t.Fatal("reserve speculative frame")
 	}
-	frame := &cache.frames[frameIndex]
+	frame := cache.frameAt(frameIndex)
 	frame.lock.Lock()
 	cache.beginExtentLocked(frameIndex, 1, key, cacheKeyHash(key))
 	frame.flags.Or(pageCacheFramePrefetched)
@@ -436,7 +436,7 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 			kind:       PageOverflow,
 		}
 		nextID++
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.lock.Lock()
 		cache.beginExtentLocked(index, reservedSpan, key, cacheKeyHash(key))
 		frame.state.Store(pageCacheReady)
@@ -451,7 +451,7 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 		return index, admitReserved(index, reservedSpan)
 	}
 	reset := func(index int) {
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.lock.Lock()
 		cache.resetExtentLocked(index)
 		frame.lock.Unlock()
@@ -485,8 +485,8 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 		reset(index)
 	}
 	residentSlots := 0
-	for index := 0; index < len(cache.frames); {
-		frame := &cache.frames[index]
+	for index := 0; index < cache.frameCount; {
+		frame := cache.frameAt(index)
 		if frame.state.Load() == pageCacheReady {
 			extentSpan := int(frame.reservationSpan)
 			residentSlots += extentSpan
@@ -501,7 +501,7 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 
 	hotKeys := make([]pageCacheKey, 0, 3)
 	for index := range 3 {
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.referenced.Store(true)
 		frame.hits.Store(100)
 		hotKeys = append(hotKeys, frame.loadKey())
@@ -511,8 +511,8 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 	// cold. A linear clock walk evicts five frames before it coalesces a span;
 	// window scoring chooses the three-frame cold window directly.
 	for _, index := range []int{5, 6, 9, 10} {
-		cache.frames[index].referenced.Store(true)
-		cache.frames[index].hits.Store(10)
+		cache.frameAt(index).referenced.Store(true)
+		cache.frameAt(index).hits.Store(10)
 	}
 	cache.hand = 0
 
@@ -534,7 +534,7 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 	}
 	for _, key := range hotKeys {
 		index, ok := cache.lookupLocked(cacheKeyHash(key), key)
-		if !ok || cache.frames[index].state.Load() != pageCacheReady {
+		if !ok || cache.frameAt(index).state.Load() != pageCacheReady {
 			t.Fatalf("hot single-frame extent %+v was evicted", key)
 		}
 	}
@@ -575,7 +575,7 @@ func TestPageCacheExactSpanEvictionSlidesWithinZone(t *testing.T) {
 		}
 		nextID++
 		keys[i] = key
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.lock.Lock()
 		cache.beginExtentLocked(index, span, key, cacheKeyHash(key))
 		frame.state.Store(pageCacheReady)
@@ -584,8 +584,8 @@ func TestPageCacheExactSpanEvictionSlidesWithinZone(t *testing.T) {
 	if starts != [len(spans)]int{0, 3, 8, 11} {
 		t.Fatalf("initial exact placement = %v, want [0 3 8 11]", starts)
 	}
-	cache.frames[starts[3]].referenced.Store(true)
-	cache.frames[starts[3]].hits.Store(100)
+	cache.frameAt(int(starts[3])).referenced.Store(true)
+	cache.frameAt(int(starts[3])).hits.Store(100)
 	cache.hand = 0
 
 	before := cache.evictions
@@ -601,7 +601,7 @@ func TestPageCacheExactSpanEvictionSlidesWithinZone(t *testing.T) {
 	}
 	for _, keyIndex := range []int{0, 2, 3} {
 		if resident, ok := cache.lookupLocked(cacheKeyHash(keys[keyIndex]), keys[keyIndex]); !ok ||
-			cache.frames[resident].state.Load() != pageCacheReady {
+			cache.frameAt(resident).state.Load() != pageCacheReady {
 			t.Fatalf("extent %d was unexpectedly evicted", keyIndex)
 		}
 	}
@@ -657,7 +657,7 @@ func TestPageCacheSegregatedZonesRecycleLargeChurnWithoutEviction(t *testing.T) 
 			cache.mu.Unlock()
 			t.Fatalf("reserve %d-frame extent", span)
 		}
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.lock.Lock()
 		cache.beginExtentLocked(index, span, key, cacheKeyHash(key))
 		frame.state.Store(pageCacheReady)
@@ -770,7 +770,7 @@ func TestPageCacheSegregatedZonesRecycleLargeChurnWithoutEviction(t *testing.T) 
 			t.Fatal(validateErr)
 		}
 		index, ok := cache.lookupLocked(cacheKeyHash(key), key)
-		if !ok || cache.frames[index].state.Load() != pageCacheReady {
+		if !ok || cache.frameAt(index).state.Load() != pageCacheReady {
 			t.Fatalf("long-lived single-frame extent %+v was evicted", extent.ref)
 		}
 	}
@@ -820,7 +820,7 @@ func TestPageCacheFiveFrameResidencyHasNoReservationSlackOrChurnEvictions(t *tes
 			cache.mu.Unlock()
 			t.Fatal("reserve five-frame extent")
 		}
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.lock.Lock()
 		cache.beginExtentLocked(index, span, key, cacheKeyHash(key))
 		frame.state.Store(pageCacheReady)
@@ -1027,8 +1027,8 @@ func TestPageCacheNonPowerOfTwoDocumentExtentDemandAndEviction(t *testing.T) {
 
 			ready := 0
 			cache.mu.Lock()
-			for i := range cache.frames {
-				frame := &cache.frames[i]
+			for i := range cache.frameCount {
+				frame := cache.frameAt(i)
 				if frame.state.Load() == pageCacheReady {
 					ready++
 					if int(frame.reservationSpan) != test.logicalPages ||
@@ -1760,7 +1760,7 @@ func TestPageCacheSeparatesReusedOffsetGenerations(t *testing.T) {
 		t.Fatalf("generation dirty queue = %d, want 2", len(cache.dirtyFrames))
 	}
 	cache.MarkDurable(2)
-	if len(cache.dirtyFrames) != 1 || cache.frames[cache.dirtyFrames[0]].dirty != 3 {
+	if len(cache.dirtyFrames) != 1 || cache.frameAt(int(cache.dirtyFrames[0])).dirty != 3 {
 		t.Fatalf("partial durability queue = %+v", cache.dirtyFrames)
 	}
 	oldLease, err := cache.Acquire(refs[0])
@@ -1880,7 +1880,7 @@ func TestPageCacheDoomedExtentReleasedOnLastUnpin(t *testing.T) {
 	cache.mu.Lock()
 	index, ok := cache.lookupLocked(cacheKeyHash(key), key)
 	if ok {
-		frame := &cache.frames[index]
+		frame := cache.frameAt(index)
 		frame.lock.Lock()
 		ok = frame.flags.Load()&pageCacheFrameDoomed != 0 && !frame.referenced.Load()
 		frame.lock.Unlock()

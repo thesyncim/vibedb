@@ -2219,7 +2219,7 @@ func TestCompactPrimaryStripeLeaseAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frames: make([]pageCacheFrame, 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	for range 2 {
 		got, ok := l.CompactPrimaryStripe(header.StoreID, 0)
@@ -2230,13 +2230,13 @@ func TestCompactPrimaryStripeLeaseAdmission(t *testing.T) {
 			t.Fatal("wrong bucket admitted")
 		}
 	}
-	if cache.frames[0].flags.Load()&pageCacheFrameCompactKeyChecked == 0 {
+	if cache.frameAt(0).flags.Load()&pageCacheFrameCompactKeyChecked == 0 {
 		t.Fatal("missing admission")
 	}
 	// Model assignment of a fresh extent with a malformed key stream.
-	cache.frames[0].flags.Store(0)
+	cache.frameAt(0).flags.Store(0)
 	l.Payload()[compactPrimaryHeaderBytes+4*v.shapeCount] = 0xff
-	if _, ok := l.CompactPrimaryStripe(header.StoreID, 0); ok || cache.frames[0].flags.Load() != 0 {
+	if _, ok := l.CompactPrimaryStripe(header.StoreID, 0); ok || cache.frameAt(0).flags.Load() != 0 {
 		t.Fatal("malformed key stream admitted")
 	}
 }

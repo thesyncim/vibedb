@@ -452,7 +452,7 @@ func (c *Committer) validateMaterializedBatch(batch *Batch, generation uint64) (
 		var page []byte
 		if write.frameNative() {
 			cache := c.frameCache.Load()
-			if cache == nil || int(write.frameIndex) >= len(cache.frames) {
+			if cache == nil || int(write.frameIndex) >= cache.frameCount {
 				return 0, ErrInvalidWrite
 			}
 			page = cache.extentBytes(

@@ -24,7 +24,7 @@ func TestPageCacheEvictionWindowDefersFastPin(t *testing.T) {
 	unlockHeld := func() {
 		if prepared {
 			for locked := preparedCount - 1; locked >= 0; locked-- {
-				cache.frames[cache.evictionScratch[locked]].lock.Unlock()
+				cache.frameAt(int(cache.evictionScratch[locked])).lock.Unlock()
 			}
 			prepared = false
 		}
@@ -122,12 +122,12 @@ func TestPageCacheEvictionWindowDefersFastPin(t *testing.T) {
 		result.lease.Release()
 		t.Fatalf("partial window evictions = %d, want 1", got)
 	}
-	if cache.frames[first].state.Load() != uint32(pageCacheEmpty) {
+	if cache.frameAt(first).state.Load() != uint32(pageCacheEmpty) {
 		unlockHeld()
 		result.lease.Release()
 		t.Fatalf("unpinned frame %d was not freed", first)
 	}
-	pinnedFrame := &cache.frames[pinnedIndex]
+	pinnedFrame := cache.frameAt(pinnedIndex)
 	if pinnedFrame.state.Load() != uint32(pageCacheReady) ||
 		pinnedFrame.loadKey() != pinnedKey || pinnedFrame.pins.Load() != 1 ||
 		pinnedFrame.flags.Load()&pageCacheFrameDoomed == 0 ||
@@ -192,8 +192,8 @@ func TestPageCacheEvictionWindowCompletesWithoutPin(t *testing.T) {
 		cache.mu.Unlock()
 		t.Fatalf("complete window evictions = %d, want 2", got)
 	}
-	for index := range cache.frames {
-		if state := cache.frames[index].state.Load(); state != uint32(pageCacheEmpty) {
+	for index := range cache.frameCount {
+		if state := cache.frameAt(index).state.Load(); state != uint32(pageCacheEmpty) {
 			cache.mu.Unlock()
 			t.Fatalf("frame %d state = %d after complete eviction, want empty", index, state)
 		}

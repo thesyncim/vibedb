@@ -70,7 +70,7 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	if !ok {
 		return ErrCanonicalPageBusy
 	}
-	frame := &c.frames[index]
+	frame := c.frameAt(index)
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
 	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 || frame.pins.Load() != 0 {
@@ -150,7 +150,7 @@ func (c *PageCache) RestoreCanonicalDirty(
 	if !ok {
 		return ErrCanonicalPageChanged
 	}
-	frame := &c.frames[index]
+	frame := c.frameAt(index)
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
 	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != dirtyGeneration || frame.pins.Load() != 0 {

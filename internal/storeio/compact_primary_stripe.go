@@ -1295,7 +1295,7 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 	if l == nil || l.cache == nil {
 		return CompactPrimaryStripeView{}, false
 	}
-	flags := &l.cache.frames[l.frame].flags
+	flags := &l.cache.frameAt(l.frame).flags
 	checked := flags.Load()&pageCacheFrameCompactKeyChecked != 0
 	v, ok := cachedCompactStripe(l.Header(), l.Payload(), storeID, bucket, checked)
 	if ok && !checked {

@@ -63,10 +63,10 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 		return 0, ErrPageCacheClosed
 	}
 	index := lease.frame
-	if index < 0 || index >= len(c.frames) {
+	if index < 0 || index >= c.frameCount {
 		return 0, ErrCanonicalPageBusy
 	}
-	frame := &c.frames[index]
+	frame := c.frameAt(index)
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
 	if frame.state.Load() != uint32(pageCacheReady) || frame.loadKey() != fromKey ||

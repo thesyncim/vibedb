@@ -96,7 +96,7 @@ func (c *PageCache) dischargeDirtyLocked(index int, span uint8, generation uint6
 
 // moveDirtyGenerationLocked re-dates the extent at index, which stays dirty.
 func (c *PageCache) moveDirtyGenerationLocked(index int, previous, next uint64) {
-	span := c.frames[index].reservationSpan
+	span := c.frameAt(index).reservationSpan
 	if previous == UnfencedDirtyGeneration {
 		c.countUnfencedLocked(index, span, -1)
 	}
@@ -107,7 +107,7 @@ func (c *PageCache) moveDirtyGenerationLocked(index int, previous, next uint64) 
 
 func (c *PageCache) countUnfencedLocked(index int, span uint8, delta int) {
 	c.unfencedExtents += delta
-	if span == 1 && c.frames[index].kind() == PageOverflow {
+	if span == 1 && c.frameAt(index).kind() == PageOverflow {
 		c.unfencedValuePages += delta
 	}
 }
@@ -118,7 +118,7 @@ func (c *PageCache) countUnfencedLocked(index int, span uint8, delta int) {
 // partial zone, which is never counted.
 func (c *PageCache) refreshOpenZoneLocked(zone int) {
 	zoneSlots := int(c.blocks.zoneSlots)
-	capacity := min(zoneSlots, len(c.frames)-zone*zoneSlots)
+	capacity := min(zoneSlots, c.frameCount-zone*zoneSlots)
 	dirty := int(c.dirtyZoneSlots[zone])
 	word, bit := zone/64, uint64(1)<<(zone%64)
 	if dirty < capacity && (dirty != 0 || zone >= c.fullZones) {
@@ -147,7 +147,7 @@ func (c *PageCache) reserveOpenSlotLocked() (int, bool) {
 			zone := word*64 + bits.TrailingZeros64(open)
 			open &= open - 1
 			start := zone * zoneSlots
-			if index, ok := c.claimOpenSlotLocked(start, min(start+zoneSlots, len(c.frames))); ok {
+			if index, ok := c.claimOpenSlotLocked(start, min(start+zoneSlots, c.frameCount)); ok {
 				return index, true
 			}
 		}
@@ -159,7 +159,7 @@ func (c *PageCache) claimOpenSlotLocked(start, end int) (int, bool) {
 	empty, victim, victimSpan := -1, -1, 0
 	coldVictim := false
 	for index := start; index < end; {
-		frame := &c.frames[index]
+		frame := c.frameAt(index)
 		switch frame.state.Load() {
 		case pageCacheEmpty:
 			if empty < 0 {
@@ -189,7 +189,7 @@ func (c *PageCache) claimOpenSlotLocked(start, end int) (int, bool) {
 		return 0, false
 	}
 	c.blocks.takeAt(victim)
-	if c.maxActiveSlots < len(c.frames) {
+	if c.maxActiveSlots < c.frameCount {
 		c.reclaimUncoveredSlotsLocked(victim, victimSpan, victim, 1, c.options.PageSize)
 	}
 	return victim, true
