@@ -26,9 +26,11 @@ func (o indexDDLOwner) lock(c *Table) {
 		o.group.mu.Lock()
 	}
 	c.writer.Lock()
+	if debugHoldLock != nil { debugHoldLock() }
 }
 
 func (o indexDDLOwner) unlock(c *Table) {
+	if debugHoldUnlock != nil { debugHoldUnlock() }
 	c.writer.Unlock()
 	if o.group != nil {
 		o.group.mu.Unlock()
@@ -172,6 +174,7 @@ func (o indexDDLOwner) relieve(c *Table, err error) error {
 		return err
 	}
 	c.writer.Unlock()
+	if debugRelieve != nil { debugRelieve(err) }
 	checkpointErr := o.group.checkpointWALBackedLocked()
 	c.writer.Lock()
 	if checkpointErr != nil {
@@ -213,3 +216,6 @@ func (o indexDDLOwner) publish(
 	}
 	return c.publishOnlineIndexLocked(o, candidate, prepared, targetID)
 }
+
+var debugHoldLock, debugHoldUnlock func()
+var debugRelieve func(error)

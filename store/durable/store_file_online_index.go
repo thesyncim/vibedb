@@ -731,7 +731,7 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 			// The split replaces the routing vector; the pass continues from
 			// the same rank over the new vector.
 			b.nextRank--
-			return false, c.structuralSplitPrimaryLeaf(b.splitKey)
+			return false, c.partitionPrimaryLeafForIndex(b.splitKey)
 		}
 		if err != nil {
 			return false, err
@@ -849,6 +849,7 @@ func (b *onlineIndexBuild) scanBucket(
 			return onlineIndexBucket{}, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		b.splitKey = append(b.splitKey[:0], key...)
+		if debugWide != nil { debugWide(stripe.Len()) }
 		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
 	overlay := c.primaryUnifiedOverlay
@@ -1785,3 +1786,5 @@ func (c *Table) stageOnlineCatalogLocked(
 func (c *Table) onlineIndexBuilding() bool {
 	return c != nil && c.onlineIndexBuild.Load()
 }
+
+var debugWide func(int)
