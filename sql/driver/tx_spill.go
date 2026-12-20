@@ -307,6 +307,9 @@ type txSpillSet struct {
 
 	entries []txSpillRegion
 	count   uint64
+	// ascending is set while every new key arrived above the previous new
+	// key, so first-write order is key order.
+	ascending bool
 
 	table     txSpillRegion
 	slots     uint64
@@ -321,7 +324,7 @@ type txSpillEntry struct {
 }
 
 func newTxSpillSet(sp *txSpill) (*txSpillSet, error) {
-	set := &txSpillSet{sp: sp, seed: maphash.MakeSeed()}
+	set := &txSpillSet{sp: sp, seed: maphash.MakeSeed(), ascending: true}
 	if err := set.allocTable(txSpillMinSlots); err != nil {
 		return nil, err
 	}
@@ -544,6 +547,9 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 			return txMutation{}, false, err
 		}
 		_, pos, _ = w.find(key, h)
+	}
+	if w.ascending && w.count != 0 && key <= w.keyOf(w.entry(w.count-1)) {
+		w.ascending = false
 	}
 	e := txSpillEntry{hash: h, rev: rev, keyLen: uint32(len(key)), flags: spillFlags(remove, existed)}
 	region, off, err := w.appendData(w.count, key, doc, uint64(len(doc)))

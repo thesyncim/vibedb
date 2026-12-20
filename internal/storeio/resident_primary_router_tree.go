@@ -337,12 +337,7 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 	if remove == 1 {
 		buckets = buckets.replaceBucket(mustResidentCellBucket(old[0].cell), repl)
 	} else {
-		for _, entry := range old {
-			buckets, _ = buckets.delete(mustResidentCellBucket(entry.cell))
-		}
-		for _, entry := range repl {
-			buckets, _ = buckets.set(mustResidentCellBucket(entry.cell), entry)
-		}
+		buckets = buckets.replaceMany(old, repl)
 	}
 	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, buckets: buckets}
 	if root != nil {

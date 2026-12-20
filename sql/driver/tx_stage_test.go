@@ -517,9 +517,19 @@ func BenchmarkTxStageApply(b *testing.B) {
 	if n, err := strconv.Atoi(os.Getenv("VIBEDB_STAGE_BENCH_WIDTH")); err == nil && n > 0 {
 		width = n
 	}
-	old := txSpillThreshold
+	old, oldIngest := txSpillThreshold, txStageSortedIngest
 	txSpillThreshold = 0
-	defer func() { txSpillThreshold = old }()
+	txStageSortedIngest = os.Getenv("VIBEDB_STAGE_BENCH_CHUNKS") == ""
+	defer func() { txSpillThreshold, txStageSortedIngest = old, oldIngest }()
+	// VIBEDB_STAGE_BENCH_ORDER=random inserts the keys in a random order,
+	// which makes COMMIT sort them.
+	order := make([]int, rows)
+	for r := range order {
+		order[r] = r
+	}
+	if os.Getenv("VIBEDB_STAGE_BENCH_ORDER") == "random" {
+		rand.New(rand.NewPCG(1, 1)).Shuffle(rows, func(i, j int) { order[i], order[j] = order[j], order[i] })
+	}
 	pad := strings.Repeat("p", width)
 	b.SetBytes(int64(rows * (width + 8)))
 	b.ReportAllocs()
@@ -533,6 +543,10 @@ func BenchmarkTxStageApply(b *testing.B) {
 		if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 			b.Fatal(err)
 		}
+		// The table exists before the transaction, as in an append.
+		if _, err := db.Exec("INSERT INTO t VALUES (-1, 'seed')"); err != nil {
+			b.Fatal(err)
+		}
 		tx, err := db.Begin()
 		if err != nil {
 			b.Fatal(err)
@@ -541,7 +555,7 @@ func BenchmarkTxStageApply(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		for r := 0; r < rows; r++ {
+		for _, r := range order {
 			if _, err := stmt.Exec(r, pad); err != nil {
 				b.Fatal(err)
 			}

@@ -74,6 +74,11 @@ const (
 	txStageSlotBytes   = 40
 
 	txStageFlagUnique = 1
+	// txStageFlagIngest applies the table with sorted ingest in key order;
+	// txStageFlagOrdered adds an order region (its offset follows the flags)
+	// holding that order as u64 entry ordinals.
+	txStageFlagIngest  = 2
+	txStageFlagOrdered = 4
 )
 
 // txStageFenceBytes is the applied volume between fences: the most a crash
@@ -133,6 +138,12 @@ type txStageTable struct {
 	reclaim    bool
 	dataFreed  []bool
 	entryFreed []bool
+	// ingest applies the table through durable.Table.IngestSorted in key
+	// order. ordered means the order region holds that order; otherwise
+	// first-write order is key order.
+	ingest, ordered bool
+	order           txSpillRegion
+	orderFreed      bool
 }
 
 type txStageMark struct {
@@ -198,15 +209,24 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 				growth = satAdd(growth, txStageRowGrowth(uint64(e.keyLen), e.docLen, inline, page, maxPage))
 			}
 		}
-		for _, region := range set.data {
-			dataBytes += uint64(len(region.mem))
-		}
 		// Derived-index hooks read the write set after apply; a set
 		// sealed from the heap keeps its heap copy for them.
 		reclaim := state.writes.spill == nil || !d.stageHasDerivedIndexesLocked(dirty[i].name)
+		unique := metaHasUniqueIndex(meta)
+		ingest := txStageSortedIngest && !unique && dirty[i].table.collection.CanIngestSorted()
+		if ingest && !set.ascending {
+			// The external sort's runs and the order region. Sorted rows
+			// come from every data region until the last fence, so none of
+			// them is given back early.
+			growth = satAdd(growth, satMul(set.count, txStageSortRecordBytes+8))
+		} else {
+			for _, region := range set.data {
+				dataBytes += uint64(len(region.mem))
+			}
+		}
 		stage.tables = append(stage.tables, txStageTable{
-			name: dirty[i].name, storage: meta.Storage, unique: metaHasUniqueIndex(meta),
-			set: set, table: dirty[i].table, reclaim: reclaim,
+			name: dirty[i].name, storage: meta.Storage, unique: unique,
+			set: set, table: dirty[i].table, reclaim: reclaim, ingest: ingest,
 		})
 	}
 	// The hash indexes are not needed past this point; releasing them first
@@ -226,6 +246,13 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 	}
 	if err := stage.checkDiskSpace(filepath.Dir(d.path), growth, dataBytes); err != nil {
 		return err
+	}
+	for i := range stage.tables {
+		if st := &stage.tables[i]; st.ingest {
+			if err := stage.orderStageTable(st); err != nil {
+				return err
+			}
+		}
 	}
 	if err := stage.seal(d); err != nil {
 		return err
@@ -335,7 +362,16 @@ func (s *txStage) encodeFooter() []byte {
 		if st.unique {
 			flags |= txStageFlagUnique
 		}
+		if st.ingest {
+			flags |= txStageFlagIngest
+		}
+		if st.ordered {
+			flags |= txStageFlagOrdered
+		}
 		b = binary.AppendUvarint(b, flags)
+		if st.ordered {
+			b = binary.AppendUvarint(b, st.order.off)
+		}
 		set := st.set
 		b = binary.AppendUvarint(b, set.count)
 		b = binary.AppendUvarint(b, uint64(len(set.data)))
@@ -358,6 +394,7 @@ type txStageFooterTable struct {
 	name, storage string
 	flags         uint64
 	count         uint64
+	order         uint64
 	data          []txStageFooterRegion
 	entries       []uint64
 }
@@ -421,11 +458,26 @@ func decodeTxStageFooter(b []byte, size uint64) ([]txStageFooterTable, error) {
 		if t.flags, err = next(); err != nil {
 			return nil, err
 		}
-		if t.flags&^txStageFlagUnique != 0 {
+		if t.flags&^(txStageFlagUnique|txStageFlagIngest|txStageFlagOrdered) != 0 ||
+			t.flags&txStageFlagIngest != 0 && t.flags&txStageFlagUnique != 0 ||
+			t.flags&txStageFlagOrdered != 0 && t.flags&txStageFlagIngest == 0 {
 			return nil, corrupt("flags")
+		}
+		if t.flags&txStageFlagOrdered != 0 {
+			if t.order, err = next(); err != nil {
+				return nil, err
+			}
 		}
 		if t.count, err = next(); err != nil {
 			return nil, err
+		}
+		if t.flags&txStageFlagOrdered != 0 {
+			if t.count > maxInt64/8 || t.count < 2 {
+				return nil, corrupt("order count")
+			}
+			if err := region(t.order, alignSpill(t.count*8)); err != nil {
+				return nil, err
+			}
 		}
 		dataRegions, err := next()
 		if err != nil {
@@ -566,10 +618,20 @@ func (d *database) openTxStage(path string) (stage *txStage, committed bool, err
 			}
 			set.entries = append(set.entries, txSpillRegion{off: off, mem: mem})
 		}
-		stage.tables = append(stage.tables, txStageTable{
+		st := txStageTable{
 			name: ft.name, storage: ft.storage, unique: ft.flags&txStageFlagUnique != 0,
 			set: set, table: table, reclaim: true,
-		})
+			ingest: ft.flags&txStageFlagIngest != 0, ordered: ft.flags&txStageFlagOrdered != 0,
+		}
+		if st.ordered {
+			mem, err := sp.mapExisting(ft.order, alignSpill(ft.count*8))
+			if err != nil {
+				stage = nil
+				return nil, true, err
+			}
+			st.order = txSpillRegion{off: ft.order, mem: mem}
+		}
+		stage.tables = append(stage.tables, st)
 	}
 	stage.mark, stage.markSeq = readTxStageFence(file)
 	return stage, true, nil
@@ -664,6 +726,18 @@ func (s *txStage) release(mark txStageMark) {
 			}
 			st.dataFreed[r] = true
 		}
+		if st.ordered {
+			// Sorted apply reads entries at random until the table is done.
+			if !done {
+				continue
+			}
+			if !st.orderFreed {
+				if !s.punchRegion(st.order) {
+					return
+				}
+				st.orderFreed = true
+			}
+		}
 		for k := range set.entries {
 			first := uint64(txSpillEntryBase) * ((uint64(1) << k) - 1)
 			end := first + uint64(txSpillEntryBase)<<k
@@ -708,6 +782,13 @@ func (d *database) applyStageLocked(s *txStage) error {
 		collection := st.table.collection
 		if err := collection.BeginRedoOwned(); err != nil {
 			return err
+		}
+		if st.ingest {
+			if err := s.applyIngestTable(ti); err != nil {
+				return err
+			}
+			sinceFence = 0
+			continue
 		}
 		chunk.reset(st.table)
 		for pass := st.firstPass(); pass <= st.finalPass(); pass++ {
