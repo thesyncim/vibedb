@@ -37,6 +37,27 @@ jobs:
           go mod download
       - name: Verify portable sidecar recovery and strict-mode separation
         run: go test -count=1 ./internal/storeio ./store/durable ./sql/driver -run 'TestPortable|TestSealed|TestReplicatedShardStorePortableSealedBind'
+      - name: Check split retention heap budget over full batches
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./internal/storeio -run '^$' -bench '^BenchmarkImageSplitMemoryReuse$' \
+            -benchtime=100x -count=3 -cpu=1 -benchmem | tee "$RUNNER_TEMP/split-heap.txt"
+          # The counters include scheduler activity. Require two clean batches
+          # and reject missing measurements, even if go test found no benchmark.
+          awk '
+            /^BenchmarkImageSplitMemoryReuse[[:space:]-]/ {
+              bytes = allocs = -1
+              for (i = 2; i <= NF; i++) {
+                if ($i == "bytes/batch") bytes = $(i-1)
+                if ($i == "allocs/batch") allocs = $(i-1)
+              }
+              if (bytes < 0 || allocs < 0) exit 1
+              if (bytes == 0 && allocs == 0) clean++
+              runs++
+            }
+            END { if (runs != 3 || clean < 2) exit 1 }
+          ' "$RUNNER_TEMP/split-heap.txt"
       - name: Verify ownership retries, core admission, and promotion catch-up
         run: go test -count=1 ./internal/multiraft ./internal/raftservice ./internal/rafttransport -run 'TestHostControlProposalReturnsCoreAdmission|TestReplicaActionFencesOwnershipAndRetirementExactly|TestPromotionHeartbeatReachesLearnerAfterLostAppendOrCommit|TestAdditiveMembershipHeartbeatReachesLaggingVoter|TestTransportDiscardsOnlyCommittedRemovedSource'
       - name: Prepare command build cache

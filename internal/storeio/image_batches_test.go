@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/benchalloc"
 	"github.com/thesyncim/vibedb/internal/spill"
 )
 
@@ -668,7 +669,7 @@ func BenchmarkImageSplitMemoryReuse(b *testing.B) {
 	s.through = 2
 	b.ReportAllocs()
 	b.SetBytes(n)
-	for b.Loop() {
+	benchalloc.Run(b, true, func() {
 		if !s.retain(src, 0, n, splitRetentionBytes) {
 			b.Fatal("retain")
 		}
@@ -676,5 +677,5 @@ func BenchmarkImageSplitMemoryReuse(b *testing.B) {
 		if cap(s.raw) != 0 {
 			b.Fatal("buffer still attached")
 		}
-	}
+	})
 }
