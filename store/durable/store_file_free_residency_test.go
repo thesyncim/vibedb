@@ -97,18 +97,17 @@ func assertFreeOwnershipExclusive(t *testing.T, fs *Table, context string) {
 	}
 }
 
-// residencyFixtures are churned stores, one per durability lane, whose free
+// residencyFixtures are churned stores, one per creation configuration, whose free
 // sets span more free-log segments than the replay keeps resident: two churn
 // rounds over 6000 rows leave about a thousand scattered free extents, more
 // than the segment budget of a 1024-entry retired-extent table. Each is built
 // once per test binary.
-var residencyFixtures sync.Map // lane name -> *residencyFixtureEntry
+var residencyFixtures sync.Map // creation fixture -> *residencyFixtureEntry
 
 type residencyFixtureEntry struct {
-	once    sync.Once
-	image   storeImage
-	fixture retireFixture
-	err     error
+	once  sync.Once
+	image storeImage
+	err   error
 }
 
 // residencyLanes are the lanes the residency tests run on: the journaled
@@ -130,10 +129,15 @@ func residencyFixtureImage(t *testing.T) (storeImage, retireFixture) {
 
 func residencyLaneImage(t *testing.T, fixture retireFixture) (storeImage, retireFixture) {
 	t.Helper()
-	value, _ := residencyFixtures.LoadOrStore(fixture.String(), &residencyFixtureEntry{})
+	// The chain-fence and async lanes create the same immutable image.
+	// Keep their reopen options separate while sharing fixture construction.
+	creation := fixture
+	if creation.created != 0 {
+		creation.durability, creation.created = creation.created, 0
+	}
+	value, _ := residencyFixtures.LoadOrStore(creation, &residencyFixtureEntry{})
 	entry := value.(*residencyFixtureEntry)
 	entry.once.Do(func() {
-		entry.fixture = fixture
 		dir, err := os.MkdirTemp("", "free-residency-*")
 		if err != nil {
 			entry.err = err
@@ -141,13 +145,13 @@ func residencyLaneImage(t *testing.T, fixture retireFixture) (storeImage, retire
 		}
 		defer os.RemoveAll(dir)
 		path := filepath.Join(dir, "store.vibe")
-		fixture.write(t, path)
+		creation.write(t, path)
 		entry.image = captureStoreImage(t, path)
 	})
 	if entry.err != nil || entry.image.store == nil {
 		t.Fatalf("residency fixture %v was not built: %v", fixture, entry.err)
 	}
-	return entry.image, entry.fixture
+	return entry.image, fixture
 }
 
 // openWithResidency opens path with the replay keeping at most budget
@@ -354,7 +358,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 	if fixture.durability == DurabilityAsyncVisible || fixture.created == DurabilityAsyncVisible {
 		perRound = 20
 	}
-	workload := func(fs *Table, nonResident *int) error {
+	workload := func(t *testing.T, fs *Table, nonResident *int) error {
 		want := map[string]string{}
 		for round := 0; round < 2; round++ {
 			rows := rowRange(fixture.rows)[round*100 : round*100+perRound]
@@ -371,7 +375,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 		}
 		return nil
 	}
-	pass := func(plan storeio.FaultPlan) (storeImage, int, bool, int) {
+	pass := func(t *testing.T, plan storeio.FaultPlan) (storeImage, int, bool, int) {
 		fc := &faultController{plan: plan}
 		prev := storeCommitterFactory
 		storeCommitterFactory = fc.factory()
@@ -380,7 +384,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 		_, fs := openWithResidency(t, path, fixture, 1)
 		evictFreeSegments(t, fs)
 		nonResident := 0
-		err := workload(fs, &nonResident)
+		err := workload(t, fs, &nonResident)
 		crashed := captureStoreImage(t, path)
 		_ = fs.Close()
 		if err != nil && !fc.device.Faulted() {
@@ -388,7 +392,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 		}
 		return crashed, fc.device.Commits(), fc.device.Faulted(), nonResident
 	}
-	_, commits, faulted, nonResident := pass(storeio.FaultPlan{})
+	_, commits, faulted, nonResident := pass(t, storeio.FaultPlan{})
 	if faulted || commits == 0 {
 		t.Fatalf("probe: commits=%d faulted=%v", commits, faulted)
 	}
@@ -400,30 +404,35 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 	}
 	t.Logf("probe: %d device commits, at most %d nonresident segments", commits, nonResident)
 	for _, phase := range []storeio.FaultPhase{storeio.FaultAfterRootWrite, storeio.FaultTornRoot, storeio.FaultAfterBarrier} {
-		fired := 0
+		fired, attempted := 0, 0
 		for commit := range commits {
 			label := fmt.Sprintf("commit%d/phase%d", commit, phase)
-			crashed, _, ok, _ := pass(storeio.FaultPlan{Commit: commit, Phase: phase})
-			// The async lanes coalesce unwaited roots into a varying number
-			// of commits, so a late ordinal may not be reached; that pass is
-			// a clean run and is still checked.
-			if ok {
-				fired++
-			}
-			path := writeStoreImage(t, crashed)
-			file, fs := openWithResidency(t, path, fixture, 1)
-			if err := rewriteRetireFixtureRows(fs, map[string]string{}, rowRange(fixture.rows)[1000:1040], 90); err != nil {
-				t.Fatalf("%s: write after reopen: %v", label, err)
-			}
-			assertFreeOwnershipExclusive(t, fs, label)
-			if err := fs.Close(); err != nil {
-				t.Fatalf("%s: close: %v", label, err)
-			}
-			if report, err := Verify(file); err != nil || !report.OK() {
-				t.Fatalf("%s: verify: %v %+v", label, err, report.Findings)
-			}
+			// Give each fault its own cleanup scope. Both image copies and
+			// their file descriptors are released before the next fault.
+			t.Run(label, func(t *testing.T) {
+				attempted++
+				crashed, _, ok, _ := pass(t, storeio.FaultPlan{Commit: commit, Phase: phase})
+				// The async lanes coalesce unwaited roots into a varying number
+				// of commits, so a late ordinal may not be reached; that pass is
+				// a clean run and is still checked.
+				if ok {
+					fired++
+				}
+				path := writeStoreImage(t, crashed)
+				file, fs := openWithResidency(t, path, fixture, 1)
+				if err := rewriteRetireFixtureRows(fs, map[string]string{}, rowRange(fixture.rows)[1000:1040], 90); err != nil {
+					t.Fatalf("%s: write after reopen: %v", label, err)
+				}
+				assertFreeOwnershipExclusive(t, fs, label)
+				if err := fs.Close(); err != nil {
+					t.Fatalf("%s: close: %v", label, err)
+				}
+				if report, err := Verify(file); err != nil || !report.OK() {
+					t.Fatalf("%s: verify: %v %+v", label, err, report.Findings)
+				}
+			})
 		}
-		if fired < commits*9/10 {
+		if attempted == commits && fired < commits*9/10 {
 			t.Fatalf("phase %d fired at %d of %d commits", phase, fired, commits)
 		}
 	}
