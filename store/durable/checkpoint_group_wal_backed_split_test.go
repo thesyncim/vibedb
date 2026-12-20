@@ -409,3 +409,37 @@ func recoverSplitCrashImage(t *testing.T, name string, run splitCrashRun, conten
 	verifyWALBackedFiles(t, run.image)
 	return at
 }
+
+// Two committer slots force a structural split to compete with the previous
+// buffered cut. The group must unwind staged members, checkpoint the earlier
+// cut and retry the same transition without calling the user callback again.
+func TestCheckpointGroupWALBackedSplitQueuePressure(t *testing.T) {
+	dir := t.TempDir()
+	sys, user, _, group, cleanup := createWALBackedTestGroupQueue(t, dir, 1<<20, 2)
+	defer cleanup()
+	const updates = 60
+	for idx := uint64(1); idx <= updates; idx++ {
+		if err := applySplitWorkload(t, group, sys, user, idx); err != nil {
+			t.Fatalf("update %d: %v", idx, err)
+		}
+		if group.AppliedIndex() != idx {
+			t.Fatalf("update %d: applied %d", idx, group.AppliedIndex())
+		}
+	}
+	if stats := group.Stats(); stats.PressureCheckpoints == 0 || stats.Updates != updates || stats.TransactionHighWater != updates {
+		t.Fatalf("unexpected checkpoint stats: %+v", stats)
+	}
+	wantSys, wantUser := snapshotTableContent(t, sys), snapshotTableContent(t, user)
+	if err := group.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+
+	rs, ru, _, rg, closeReopened := reopenWALBackedTestGroup(t, dir, 1<<20)
+	defer closeReopened()
+	if rg.AppliedIndex() != updates {
+		t.Fatalf("reopened at %d, want %d", rg.AppliedIndex(), updates)
+	}
+	assertTableContent(t, "system", snapshotTableContent(t, rs), wantSys)
+	assertTableContent(t, "user", snapshotTableContent(t, ru), wantUser)
+}

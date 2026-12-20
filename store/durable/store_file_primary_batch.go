@@ -1650,7 +1650,11 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 				// fold drains published cuts itself. A topology transaction that
 				// absorbs the overlay skips that fold, so published or buffered
 				// frames can still hold the zones it needs: checkpoint them once.
-				if errors.Is(splitErr, storeio.ErrPageCachePinned) &&
+				// A full manual committer can also refuse the structural
+				// reservation before it owns any pages. Drain the preceding
+				// cut through the same group fence. A joined abort failure
+				// must never become a retryable queue refusal.
+				if (splitErr == storeio.ErrCheckpointRequired || errors.Is(splitErr, storeio.ErrPageCachePinned)) &&
 					!splitRelieved && c.primaryFoldReliefAvailableLocked() {
 					splitRelieved = true
 					// The checkpoint's own error (ErrCheckpointGroupPressure for a

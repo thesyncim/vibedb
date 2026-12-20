@@ -75,6 +75,11 @@ func createWALBackedTestGroup(
 	checkpointEvery uint64,
 ) (*Table, *Table, *TxnLog, *CheckpointGroup, func()) {
 	t.Helper()
+	return createWALBackedTestGroupQueue(t, dir, checkpointEvery, 0)
+}
+
+func createWALBackedTestGroupQueue(t *testing.T, dir string, checkpointEvery uint64, slots int) (*Table, *Table, *TxnLog, *CheckpointGroup, func()) {
+	t.Helper()
 	sysPath := filepath.Join(dir, "system.vjc")
 	userPath := filepath.Join(dir, "user.vjc")
 	sysFile, err := os.OpenFile(sysPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -101,6 +106,7 @@ func createWALBackedTestGroup(
 		MaxBatchDocuments: 512,
 		MaxBatchBytes:     1 << 20,
 	}
+	userOpts.QueueSlots = slots
 	sysColl, err := Create(sysFile, sysOpts)
 	if err != nil {
 		_ = sysFile.Close()
