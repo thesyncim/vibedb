@@ -841,15 +841,92 @@ func (b *Batch) ExtractRowInto(dst *Batch, row int) error {
 
 // SliceRowsInto resets dst to b's schema and copies rows [start, end) into dst.
 func (b *Batch) SliceRowsInto(dst *Batch, start, end int) error {
-	if b == nil || dst == nil || start < 0 || end < start || end > b.Rows {
+	if b == nil || dst == nil || b == dst || start < 0 || end < start || end > b.Rows {
 		return ErrInvalidBatch
 	}
+	n := end - start
+	if n > MaxBatchRows {
+		return ErrBoundsExceeded
+	}
 	dst.ResetSchemaFrom(b)
-	for r := start; r < end; r++ {
-		if err := dst.AppendRowFrom(b, r); err != nil {
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return dst.AppendRowFrom(b, start)
+	}
+	for i := range b.Cols {
+		if err := dst.Cols[i].copyRange(&b.Cols[i], start, end); err != nil {
 			dst.Reset()
 			return err
 		}
 	}
+	dst.Rows = n
 	return nil
+}
+
+// Fixed-width vectors can move as a contiguous range. Use AppendFrom for
+// nullable columns to canonicalize null payloads, and for variable-width
+// cells to relocate references into the destination's own arena.
+func (c *Column) copyRange(src *Column, start, end int) error {
+	if end > src.Rows {
+		return ErrInvalidColumn
+	}
+	if !src.HasNulls() {
+		switch src.Type {
+		case TypeInt64, TypeDecimal:
+			if len(src.I64) < end {
+				return ErrInvalidColumn
+			}
+			c.I64 = append(c.I64, src.I64[start:end]...)
+		case TypeFloat64:
+			if len(src.F64) < end {
+				return ErrInvalidColumn
+			}
+			c.F64 = append(c.F64, src.F64[start:end]...)
+		case TypeBool:
+			if len(src.Bools) < NullWords(end) {
+				return ErrInvalidColumn
+			}
+			c.Bools = appendBitRange(c.Bools, src.Bools, start, end)
+		default:
+			return c.copyCells(src, start, end)
+		}
+		c.Rows = end - start
+		c.Nulls = append(c.Nulls, make([]uint64, NullWords(c.Rows))...)
+		return nil
+	}
+	return c.copyCells(src, start, end)
+}
+
+func (c *Column) copyCells(src *Column, start, end int) error {
+	for r := start; r < end; r++ {
+		if err := c.AppendFrom(src, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Rebase a physical boolean window to bit zero. Never copy padding bits
+// into the next row appended to a reused batch.
+func appendBitRange(dst, src []uint64, start, end int) []uint64 {
+	shift := uint(start) & 63
+	words := src[start>>6 : NullWords(end)]
+	n := end - start
+	if shift == 0 {
+		dst = append(dst, words...)
+	} else {
+		for i := 0; i < NullWords(n); i++ {
+			v := words[i] >> shift
+			if i+1 < len(words) {
+				v |= words[i+1] << (64 - shift)
+			}
+			dst = append(dst, v)
+		}
+	}
+	if tail := uint(n) & 63; tail != 0 {
+		dst[len(dst)-1] &= (uint64(1) << tail) - 1
+	}
+	return dst
 }
