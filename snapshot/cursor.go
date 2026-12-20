@@ -25,6 +25,7 @@ type Cursor struct {
 	step     sync.Mutex
 	mu       sync.Mutex // published position and waiting readers only
 	pos      Position
+	private  bool // a promotion mirror may have skipped an applied prefix
 	stopped  bool
 	cancel   context.CancelFunc
 	watchers map[chan struct{}]struct{}
@@ -43,6 +44,30 @@ type Cursor struct {
 // Use a dedicated root, a stable Name on the publisher, and one idle local
 // session. Run Next on both ends. No goroutine is started.
 func (s Source) OpenCursor(ctx context.Context, root string) (*Cursor, error) {
+	return s.openCursor(ctx, root, Position{})
+}
+
+// OpenPromotionCursor resumes a private HTTPS mirror from a trusted,
+// checksummed job. Ordinary cursors and restores verify the full WAL.
+// A pending cut must be replayed before its position can be used here.
+func (s Source) OpenPromotionCursor(ctx context.Context, root string, job *dbimage.Job) (*Cursor, error) {
+	if s.DB != nil || job == nil || job.Phase != "prepared" || job.Pending != "" {
+		return nil, errors.New("expected a prepared promotion with no pending cut")
+	}
+	var applied Position
+	if job.CaughtUp != "" {
+		pos, err := ParsePosition(job.CaughtUp)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := checkpointMarker(pos, &job.JournalCheckpoint); ok {
+			applied = pos
+		}
+	}
+	return s.openCursor(ctx, root, applied)
+}
+
+func (s Source) openCursor(ctx context.Context, root string, applied Position) (*Cursor, error) {
 	if ctx == nil || root == "" || s.Path != "" || s.Ledger != nil {
 		return nil, errors.New("expected a local session or a journal publisher")
 	}
@@ -50,7 +75,7 @@ func (s Source) OpenCursor(ctx context.Context, root string) (*Cursor, error) {
 	if e != nil {
 		return nil, e
 	}
-	c := &Cursor{root: abs, onError: s.OnError}
+	c := &Cursor{root: abs, onError: s.OnError, private: applied.End > 0}
 	var binding string
 	if s.DB != nil {
 		var ok bool
@@ -73,7 +98,7 @@ func (s Source) OpenCursor(ctx context.Context, root string) (*Cursor, error) {
 		e = bindSnapshotSource(abs, binding, c.peer.url, time.Second)
 	}
 	if e == nil {
-		e = c.rebase(ctx)
+		e = c.rebase(ctx, applied)
 	}
 	if e != nil {
 		c.Close()
@@ -82,7 +107,7 @@ func (s Source) OpenCursor(ctx context.Context, root string) (*Cursor, error) {
 	return c, nil
 }
 
-func (c *Cursor) rebase(ctx context.Context) error {
+func (c *Cursor) rebase(ctx context.Context, applied Position) error {
 	var id string
 	var err error
 	var tail driver.JournalCursor
@@ -96,7 +121,7 @@ func (c *Cursor) rebase(ctx context.Context) error {
 		return err
 	}
 	var log walLog
-	if err = log.open(c.root, id); err != nil {
+	if err = log.openAfter(c.root, id, applied); err != nil {
 		if log.f != nil {
 			log.f.Close()
 		}
@@ -227,7 +252,7 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 			}
 		}
 		if e == driver.ErrColumnarImageChanged || !cut && errors.Is(e, storeio.ErrJournalGap) {
-			if e = c.rebase(ctx); e != nil {
+			if e = c.rebase(ctx, Position{}); e != nil {
 				return false, e
 			}
 			return true, nil
@@ -292,7 +317,7 @@ func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
 				return false, nil
 			case http.StatusConflict:
 				resp.Body.Close()
-				if e = c.rebase(ctx); e != nil {
+				if e = c.rebase(ctx, Position{}); e != nil {
 					return false, e
 				}
 				if c.log.pos == pos {
@@ -330,6 +355,9 @@ func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
 // Handler serves immutable base objects and only the synced WAL prefix.
 // Mount behind TLS just like Handler. HTTP clients can resume at a frame boundary.
 func (c *Cursor) Handler(token string) http.Handler {
+	if c.private {
+		return http.NotFoundHandler()
+	}
 	objects := Handler(c.root, token)
 	auth := "Bearer " + token
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

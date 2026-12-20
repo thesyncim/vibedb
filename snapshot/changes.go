@@ -161,23 +161,25 @@ func journalCheckpoint(pos Position, marker storeio.TxnMarkerHeader) (out dbimag
 	return out
 }
 
+func checkpointMarker(from Position, checkpoint *dbimage.JournalCheckpoint) (storeio.TxnMarkerHeader, bool) {
+	if checkpoint == nil || checkpoint[0] != dbimage.JournalCheckpointVersion || from.End <= 0 {
+		return storeio.TxnMarkerHeader{}, false
+	}
+	marker := storeio.TxnMarkerHeader{
+		MarkerID:     [16]byte(checkpoint[1:17]),
+		Epoch:        binary.LittleEndian.Uint64(checkpoint[17:25]),
+		RecycleCount: binary.LittleEndian.Uint64(checkpoint[25:33]),
+	}
+	return marker, journalCheckpoint(from, marker) == *checkpoint
+}
+
 func (c *JournalChanges) restoreCheckpoint(from Position, checkpoint *dbimage.JournalCheckpoint) error {
-	if checkpoint[0] != dbimage.JournalCheckpointVersion {
+	marker, ok := checkpointMarker(from, checkpoint)
+	if !ok {
 		return nil
 	}
-	marker := storeio.TxnMarkerHeader{MarkerID: [16]byte(checkpoint[1:17]), Epoch: binary.LittleEndian.Uint64(checkpoint[17:25]), RecycleCount: binary.LittleEndian.Uint64(checkpoint[25:33])}
-	if journalCheckpoint(from, marker) != *checkpoint {
-		return nil
-	}
-	if from.End <= walHeader+sha256.Size {
-		return errWAL
-	}
-	var trailer [sha256.Size]byte
-	if _, err := c.log.f.ReadAt(trailer[:], from.End-sha256.Size); err != nil {
+	if err := c.log.verifyTrailer(from); err != nil {
 		return err
-	}
-	if trailer != from.Digest {
-		return errWAL
 	}
 	c.marker, c.log.pos = marker, from
 	return nil

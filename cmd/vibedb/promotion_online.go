@@ -178,13 +178,17 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 
 	// Drain only locally available frames. At the end of each pass RF3 uses
 	// one fixed cut. Never mix replicas prepared from different generations.
-	pull := func() error {
+	pull := func(job *dbimage.Job) error {
 		var e error
 		if cursor == nil {
 			if p.ledger != nil && p.source.Token == "" {
 				return errors.New("set VIBEDB_SNAPSHOT_TOKEN")
 			}
-			cursor, e = p.source.OpenCursor(ctx, mirror)
+			if job == nil {
+				cursor, e = p.source.OpenCursor(ctx, mirror)
+			} else {
+				cursor, e = p.source.OpenPromotionCursor(ctx, mirror, job)
+			}
 			if e != nil {
 				return e
 			}
@@ -214,7 +218,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 				return "", err
 			}
 		}
-		if e := pull(); e != errNewCut {
+		if e := pull(nil); e != errNewCut {
 			return "", errors.Join(e, errors.New("missing initial position"))
 		}
 	}
@@ -302,7 +306,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 				// The source may have fenced itself between the ledger read and
 				// the poll. Reconcile against the ledger before returning a failure.
 				previous := pos
-				if e = pull(); e != nil {
+				if e = pull(job); e != nil {
 					if e == errNewCut {
 						if previous.Base != pos.Base {
 							// No ticket was claimed. A physical columnar rewrite

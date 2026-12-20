@@ -606,6 +606,19 @@ With a saved [promotion checkpoint](online-promotion.md#resume-an-interrupted-on
 and 731 ns for 26 MiB. Both reported 0 B/op and 0 allocations/op. This excludes job decoding, opening the
 mirror, and applying new rows. It measures only the checkpoint lookup.
 
+`BenchmarkPromotionMirrorOpen` opens and closes the local mirror WAL
+with 26 MiB already applied and one more 4 KiB payload. This includes
+file and directory syncs. It excludes HTTPS negotiation and job loading.
+On the same machine, 100 iterations per path gave these averages.
+
+| WAL open | Time | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Verify from the base | 23.41 ms | 66,808 | 12 |
+| Verify from the applied checkpoint | 59.51 µs | 1,922 | 10 |
+
+The checkpoint path borrows a 64 KiB block while verifying the suffix.
+Its time still grows with the number and size of unapplied frames.
+
 ### Direct mirror writes
 
 `BenchmarkMirrorFrame` reads a 25 MiB frame from a local file with a

@@ -310,9 +310,27 @@ func (l *walLog) append() error {
 	return nil
 }
 
+func (l *walLog) verifyTrailer(from Position) error {
+	if from.End <= walHeader+sha256.Size {
+		return errWAL
+	}
+	var trailer [sha256.Size]byte
+	if _, err := l.f.ReadAt(trailer[:], from.End-sha256.Size); err != nil {
+		return err
+	}
+	if trailer != from.Digest {
+		return errWAL
+	}
+	return nil
+}
+
+func (l *walLog) open(root, id string) error {
+	return l.openAfter(root, id, Position{})
+}
+
 // Only the repository owner repairs a torn final write. An intact frame
 // with an invalid chain is corruption, never a truncatable tail.
-func (l *walLog) open(root, id string) error {
+func (l *walLog) openAfter(root, id string, applied Position) error {
 	pos, err := ParsePosition(id)
 	if err != nil || pos.End != 0 {
 		return errWAL
@@ -323,11 +341,35 @@ func (l *walLog) open(root, id string) error {
 	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	flags := os.O_CREATE | os.O_RDWR
+	resume := applied.Base == id && applied.End > 0
+	if resume {
+		flags = os.O_RDWR
+	}
+	f, e := os.OpenFile(path, flags, 0600)
 	if e != nil {
 		return e
 	}
 	l.f, l.pos, l.group = f, pos, nil
+	if resume {
+		// Never repair through a committed checkpoint, even if its trailer
+		// has been torn away. Only an incomplete suffix can be discarded.
+		if e = l.verifyTrailer(applied); e != nil {
+			return e
+		}
+		if _, e = f.Seek(applied.End, io.SeekStart); e != nil {
+			return e
+		}
+		l.pos = applied
+		// Verification never needs to retain payload bytes. Avoid growing
+		// an independent receive buffer for an already mirrored suffix.
+		scratch := dbimage.BorrowBlock()
+		l.buf = scratch[:0]
+		defer func() {
+			l.buf = nil
+			scratch.Release()
+		}()
+	}
 	for {
 		e = l.readFrame(f, walVerify)
 		if e == io.EOF {

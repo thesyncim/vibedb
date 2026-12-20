@@ -247,9 +247,15 @@ Both modes save a decoder checkpoint in the same checksummed job record
 as the applied position. A replacement reader checks the local WAL trailer
 against that position and verifies every new frame from there. A missing
 or stale checkpoint triggers a scan from the snapshot base. A missing or
-damaged trailer stops replay. This shortcut covers the change reader only.
-Opening the mirror still verifies the WAL, and restoring a backup still
-checks the entire requested chain.
+damaged trailer stops replay. The private HTTPS mirror uses the same
+checkpoint when it reopens after replaying any pending cut. It verifies
+the suffix, discards only an incomplete final frame and refuses to publish
+the skipped history over HTTP. A change of snapshot base always requires
+full verification of the new base's WAL.
+
+A checkpoint proves what the job applied. It cannot detect later damage
+inside an old frame. Ordinary cursors and backup restores still check the
+entire requested chain.
 
 The private gateway returns the checkpoint after its final Raft flush.
 Its 65-byte acknowledgement contains version 3, the 16-byte transaction
