@@ -812,6 +812,8 @@ func servePromotionVoter(root, binary, manifest string, number int, expected [32
 		var err error
 		var received dbimage.Job
 		verified := job
+		ledger := recovery.newProbe()
+		defer ledger.close()
 		if resume {
 			err = io.EOF
 		} else {
@@ -826,7 +828,7 @@ func servePromotionVoter(root, binary, manifest string, number int, expected [32
 						probe.CaughtUp = cut
 					}
 					probeCtx, stopProbe := context.WithTimeout(ctx, 2*time.Second)
-					decision, e := recovery.activation(probeCtx, probe, 1)
+					decision, e := ledger.activation(probeCtx, probe, 1)
 					stopProbe()
 					if e != nil {
 						return false
@@ -859,7 +861,7 @@ func servePromotionVoter(root, binary, manifest string, number int, expected [32
 			err = errors.New("activation does not match verified checkpoint")
 		}
 		if serve && recovery.addr != "" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-			received, err = recovery.activation(ctx, verified, 5)
+			received, err = ledger.recover(ctx, verified)
 		}
 		active = received
 		finished <- err

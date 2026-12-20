@@ -7,6 +7,8 @@ cli=${2:?path to Linux vibedb}
 shard=${3:?path to Linux vibedb-shard}
 for binary in "$test_binary" "$cli" "$shard"; do test -x "$binary"; done
 fault=${4:-active}
+partition=0
+if [[ $fault == partition ]]; then fault=checkpoint; partition=1; fi
 stalled=0
 if [[ $fault == stalled ]]; then fault=checkpoint; stalled=1; fi
 restart=0
@@ -181,6 +183,9 @@ if (( restart )); then
 fi
 # Lose the candidate while it is serving. No graceful shutdown, shared
 # workspace, publisher, or ledger survives on the other two hosts.
+if (( partition )); then
+  docker network disconnect "$net" "$net-control"
+fi
 docker kill "$net-1" >/dev/null
 if wait "$runner"; then
   echo "candidate exited before the fault" >&2
@@ -188,6 +193,17 @@ if wait "$runner"; then
 fi
 cat "$tmp/results"
 docker rm "$net-1" >/dev/null
+if (( partition )); then
+  # The first five refused dials span 1.5 seconds. Keep the same receiver
+  # processes alive through a longer outage, then restore the ledger.
+  sleep 5
+  for i in 2 3; do
+    docker exec "$net-$i" bash -ec 'for proc in /proc/[0-9]*/comm; do
+      if read -r name <"$proc" && [[ $name == vibedb ]]; then exit 0; fi
+    done; exit 1'
+  done
+  docker network connect --alias control "$net" "$net-control"
+fi
 if (( restart )); then
   for i in 2 3; do docker exec "$net-$i" touch /pipe/recover; done
 fi

@@ -334,6 +334,22 @@ Docker host. Measuring client downtime across physical hosts requires a
 continuous client workload. The restart quarantine is unchanged.
 See [standby restart](../design/promotion-voters.md#restart-both-standbys-without-the-supervisor).
 
+### Waiting for a promotion decision
+
+`BenchmarkVoterLedgerProbe` polls a ready ticket over loopback TCP
+with TLS 1.3 and server authentication. Both ends run in one process
+on an M4 Max with two Go processors. The ledger uses one memory session.
+Medians over three runs of 100 probes include the first connection.
+
+| Connection policy | Dials per run | Time per probe | Bytes per probe | Allocations per probe |
+| --- | ---: | ---: | ---: | ---: |
+| Redial every time | 100 | 1,374.161 µs | 122,402 | 846 |
+| Reuse after a clean pending response | 1 | 105.906 µs | 2,163 | 24 |
+
+The Docker partition test uses mutual TLS. In one Linux arm64 run,
+the first survivor SQL check took 1.86 s after reconnecting the ledger
+network. This excludes the five seconds spent disconnected.
+
 `BenchmarkVoterPipeFrame` writes one 44-byte checkpoint through an OS
 pipe and reads the length and payload. On macOS arm64 (M4 Max, two Go
 processors), three runs of 10,000 frames measured a median of 1.233 µs

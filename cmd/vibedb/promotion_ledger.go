@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"time"
 
@@ -24,11 +25,7 @@ func (l *promotionLedger) connect(ctx context.Context, h *snapshot.Handoff) erro
 	if err != nil {
 		return err
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
-		deadline = until
-	}
-	if err = conn.SetDeadline(deadline); err != nil {
+	if err = setLedgerDeadline(ctx, conn); err != nil {
 		conn.Close()
 		return err
 	}
@@ -38,6 +35,14 @@ func (l *promotionLedger) connect(ctx context.Context, h *snapshot.Handoff) erro
 	}
 	l.conn, h.Ledger = conn, db
 	return nil
+}
+
+func setLedgerDeadline(ctx context.Context, conn net.Conn) error {
+	deadline := time.Now().Add(10 * time.Second)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	return conn.SetDeadline(deadline)
 }
 
 // Never retry a raw mutation. Read the original ticket on the replacement
@@ -81,11 +86,49 @@ type voterRecovery struct {
 	addr, name     string
 }
 
-// EOF or an idle launcher only triggers reconciliation. A standby can compete for the same
-// durable owner after preflight and an independently recorded source fence.
-func (r voterRecovery) activation(ctx context.Context, job dbimage.Job, attempts int) (dbimage.Job, error) {
-	l := promotionLedger{dial: promotionLedgerDialer(r.addr)}
-	h := snapshot.Handoff{Name: r.name}
+// A standby owns at most one authenticated session while waiting. Only a
+// clean not-ready result permits reuse. No ownership decision is cached.
+type voterProbe struct {
+	ledger  promotionLedger
+	handoff snapshot.Handoff
+	standby bool
+}
+
+func (r voterRecovery) newProbe() voterProbe {
+	return voterProbe{ledger: promotionLedger{dial: promotionLedgerDialer(r.addr)}, handoff: snapshot.Handoff{Name: r.name}, standby: r.standby}
+}
+
+func (r *voterProbe) close() {
+	if r.handoff.Ledger != nil {
+		r.handoff.Ledger.Close()
+		r.handoff.Ledger = nil
+		r.ledger.conn = nil
+	}
+}
+
+// On launcher loss only transport failures extend the original retry
+// window. A reachable ledger without a decision must release the workspace
+// for the supervisor to resume. Never replay a mutation on its own.
+func (r *voterProbe) recover(ctx context.Context, job dbimage.Job) (dbimage.Job, error) {
+	for {
+		active, err := r.activation(ctx, job, 5)
+		if err == nil || !r.standby || errors.Is(err, snapshot.ErrSuperseded) || errors.Is(err, vibedb.ErrRemoteProtocol) {
+			return active, err
+		}
+		var op *net.OpError
+		if !errors.As(err, &op) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return active, err
+		}
+		select {
+		case <-ctx.Done():
+			return dbimage.Job{}, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts int) (dbimage.Job, error) {
+	l, h := &r.ledger, &r.handoff
 	compete := r.standby && job.Phase == "prepared" && job.Pending == "" && job.RaftTail && job.Completed == 3*len(job.Schemas)
 	var minimum snapshot.Position
 	if compete {
@@ -114,9 +157,15 @@ func (r voterRecovery) activation(ctx context.Context, job dbimage.Job, attempts
 			case <-time.After(100 * time.Millisecond << (attempt - 1)):
 			}
 		}
-		err = l.connect(ctx, &h)
-		if err != nil {
-			continue
+		if l.conn != nil {
+			if err = setLedgerDeadline(ctx, l.conn); err != nil {
+				r.close()
+			}
+		}
+		if l.conn == nil {
+			if err = l.connect(ctx, h); err != nil {
+				continue
+			}
 		}
 		var pos snapshot.Position
 		if compete {
@@ -124,7 +173,9 @@ func (r voterRecovery) activation(ctx context.Context, job dbimage.Job, attempts
 		} else {
 			pos, err = h.ClaimedPosition(ctx, job.ID)
 		}
-		h.Ledger.Close()
+		if err != snapshot.ErrNotReady || h.Ledger.State() != sqldriver.SessionIdle {
+			r.close()
+		}
 		if err == nil {
 			return voterActivationAt(job, pos)
 		}

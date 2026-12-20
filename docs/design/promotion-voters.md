@@ -156,9 +156,23 @@ closed until the ledger proves ownership and the receiver saves the active
 job. A matching activation from a delayed supervisor is acknowledged only
 after the local SQL gate opens.
 
-Each idle check uses a fresh TLS connection with a two-second probe
-budget. If it fails, the receiver waits for input again. On other platforms
+Each idle check has a two-second budget. After a clean “not ready”
+response the receiver keeps one authenticated connection. It rereads
+the ledger on every check. A transport failure discards the connection.
+The next check opens a new one. On other platforms
 or without standby mode, launcher recovery still requires EOF.
+
+### If the ledger is unreachable
+
+After EOF or during independent restart, a standby makes five attempts.
+If the last failure is a network operation error or a dropped stream,
+it waits two seconds and repeats the group of attempts. This can keep
+the workspace locked until connectivity returns. Stop the receiver to
+give the workspace back to a supervisor during a prolonged outage.
+
+A reachable ledger with no decision still ends recovery after five
+attempts. A different winner or a protocol error stops recovery immediately.
+Receivers without `--standby` retain the five-attempt limit.
 
 ## Restart both standbys without the supervisor
 
@@ -313,6 +327,11 @@ The `stalled` case repeats the checkpoint failure with an extra writer
 holding each receiver pipe open. The supervisor disappears without
 delivering EOF. The two standbys must reconcile with the separate ledger
 and pass the same SQL checks.
+
+The `partition` case disconnects the ledger network before removing the
+supervisor. It checks that both receiver processes survive five seconds
+without the ledger, restores the network and verifies reads and writes
+on the survivors. The ledger keeps its disk and process throughout.
 
 The `restart` case stops both standby processes and their shards after
 the last checkpoint reaches both disks. It then kills the supervisor
