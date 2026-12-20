@@ -823,13 +823,7 @@ func servePromotionVoter(root, binary, manifest string, number int, expected [32
 				input = (&standbyInput{input: os.Stdin, interval: 2 * time.Second, reconcile: func() bool {
 					// Only this reader advances the journal. A partial frame has
 					// no standing until its entire checkpoint has been synced.
-					probe := job
-					if cut := journal.last.String(); cut != job.Online {
-						probe.CaughtUp = cut
-					}
-					probeCtx, stopProbe := context.WithTimeout(ctx, 2*time.Second)
-					decision, e := ledger.activation(probeCtx, probe, 1)
-					stopProbe()
+					decision, e := ledger.idle(ctx, job, journal.last)
 					if e != nil {
 						return false
 					}

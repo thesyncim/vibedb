@@ -25,7 +25,7 @@ func (l *promotionLedger) connect(ctx context.Context, h *snapshot.Handoff) erro
 	if err != nil {
 		return err
 	}
-	if err = setLedgerDeadline(ctx, conn); err != nil {
+	if err = setLedgerDeadline(ctx, conn, 10*time.Second); err != nil {
 		conn.Close()
 		return err
 	}
@@ -37,8 +37,8 @@ func (l *promotionLedger) connect(ctx context.Context, h *snapshot.Handoff) erro
 	return nil
 }
 
-func setLedgerDeadline(ctx context.Context, conn net.Conn) error {
-	deadline := time.Now().Add(10 * time.Second)
+func setLedgerDeadline(ctx context.Context, conn net.Conn, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
 	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
 		deadline = until
 	}
@@ -89,9 +89,12 @@ type voterRecovery struct {
 // A standby owns at most one authenticated session while waiting. Only a
 // clean not-ready result permits reuse. No ownership decision is cached.
 type voterProbe struct {
-	ledger  promotionLedger
-	handoff snapshot.Handoff
-	standby bool
+	ledger     promotionLedger
+	handoff    snapshot.Handoff
+	standby    bool
+	poll       snapshot.ClaimPoll
+	checkpoint snapshot.Position
+	cut        string
 }
 
 func (r voterRecovery) newProbe() voterProbe {
@@ -99,6 +102,7 @@ func (r voterRecovery) newProbe() voterProbe {
 }
 
 func (r *voterProbe) close() {
+	r.poll.Close()
 	if r.handoff.Ledger != nil {
 		r.handoff.Ledger.Close()
 		r.handoff.Ledger = nil
@@ -127,6 +131,23 @@ func (r *voterProbe) recover(ctx context.Context, job dbimage.Job) (dbimage.Job,
 	}
 }
 
+// On a connected probe the socket deadline bounds the entire exchange.
+// Keep the receiver context for cancellation. Only dialing needs a timer.
+func (r *voterProbe) idle(ctx context.Context, job dbimage.Job, checkpoint snapshot.Position) (dbimage.Job, error) {
+	if r.checkpoint != checkpoint || r.cut == "" {
+		r.checkpoint, r.cut = checkpoint, checkpoint.String()
+	}
+	if r.cut != job.Online {
+		job.CaughtUp = r.cut
+	}
+	if r.ledger.conn == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
+	return r.activation(ctx, job, 1)
+}
+
 func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts int) (dbimage.Job, error) {
 	l, h := &r.ledger, &r.handoff
 	compete := r.standby && job.Phase == "prepared" && job.Pending == "" && job.RaftTail && job.Completed == 3*len(job.Schemas)
@@ -142,8 +163,8 @@ func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts i
 			if e != nil {
 				return dbimage.Job{}, e
 			}
-			if _, e = voterActivationAt(job, prior); e != nil {
-				return dbimage.Job{}, e
+			if prior.Base != minimum.Base || prior.End < minimum.End || prior.End == minimum.End && prior != minimum {
+				return dbimage.Job{}, errors.New("claimed position outside voter seed")
 			}
 			minimum = prior
 		}
@@ -158,8 +179,15 @@ func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts i
 			}
 		}
 		if l.conn != nil {
-			if err = setLedgerDeadline(ctx, l.conn); err != nil {
+			budget := 10 * time.Second
+			if attempts == 1 {
+				budget = 2 * time.Second
+			}
+			if err = setLedgerDeadline(ctx, l.conn, budget); err != nil {
 				r.close()
+				if attempts == 1 {
+					return dbimage.Job{}, err
+				}
 			}
 		}
 		if l.conn == nil {
@@ -169,7 +197,7 @@ func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts i
 		}
 		var pos snapshot.Position
 		if compete {
-			pos, err = h.ResumeClaim(ctx, job.ID, minimum)
+			pos, err = r.poll.ResumeClaim(ctx, *h, job.ID, minimum)
 		} else {
 			pos, err = h.ClaimedPosition(ctx, job.ID)
 		}
@@ -182,6 +210,9 @@ func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts i
 		if errors.Is(err, snapshot.ErrSuperseded) || errors.Is(err, vibedb.ErrRemoteProtocol) {
 			break
 		}
+	}
+	if attempts == 1 && err == snapshot.ErrNotReady {
+		return dbimage.Job{}, err
 	}
 	return dbimage.Job{}, errors.Join(errors.New("cannot verify voter activation"), err)
 }

@@ -346,6 +346,23 @@ Medians over three runs of 100 probes include the first connection.
 | Redial every time | 100 | 1,374.161 µs | 122,402 | 846 |
 | Reuse after a clean pending response | 1 | 105.906 µs | 2,163 | 24 |
 
+A second comparison against 6edfcd5bf isolates reusable claim lookups
+and socket deadlines. Both builds dialed once per 100 probes. The median
+of three runs fell from 2,181 B and 24 allocations per probe to 1,290 B
+and 9 allocations. The first TLS handshake contributes to those averages.
+
+For steady state, we opened the connection and completed one pending
+check before starting the timer. These are medians of three runs of
+5,000 checks each with the same loopback fixture.
+
+| Pending position | Time per probe | Bytes per probe | Allocations per probe |
+| --- | ---: | ---: | ---: |
+| Seed | 39.898 µs | 0 | 0 |
+| Synced checkpoint | 58.621 µs | 0 | 0 |
+
+Each probe reads the registration and holder. These measurements exclude
+changing checkpoints, claiming a release, redialing and disk sync.
+
 The Docker partition test uses mutual TLS. In one Linux arm64 run,
 the first survivor SQL check took 1.86 s after reconnecting the ledger
 network. This excludes the five seconds spent disconnected.

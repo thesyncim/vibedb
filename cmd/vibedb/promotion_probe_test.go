@@ -104,14 +104,31 @@ func TestVoterProbeReconnect(t *testing.T) {
 }
 
 func BenchmarkVoterLedgerProbe(b *testing.B) {
-	for _, mode := range []string{"redial", "reuse"} {
+	for _, mode := range []string{"redial", "reuse", "warm", "checkpoint"} {
 		b.Run(mode, func(b *testing.B) {
-			probe, job, _, calls := probeFixture(b)
+			probe, job, db, calls := probeFixture(b)
+			pos, err := snapshot.ParsePosition(job.Online)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if mode == "checkpoint" {
+				pos.End = 512
+				pos.Digest[0]++
+				writer := snapshot.ClaimPoll{RecordPosition: true}
+				defer writer.Close()
+				if err := writer.TryClaim(b.Context(), snapshot.Handoff{Name: "move", Ledger: db}, pos, job.ID); err != snapshot.ErrNotReady {
+					b.Fatal(err)
+				}
+			}
+			if mode == "warm" || mode == "checkpoint" {
+				if _, err = probe.idle(b.Context(), job, pos); err != snapshot.ErrNotReady {
+					b.Fatal(err)
+				}
+			}
+			before := *calls
 			b.ReportAllocs()
 			for b.Loop() {
-				ctx, cancel := context.WithTimeout(b.Context(), 2*time.Second)
-				_, err := probe.activation(ctx, job, 1)
-				cancel()
+				_, err := probe.idle(b.Context(), job, pos)
 				if !errors.Is(err, snapshot.ErrNotReady) {
 					b.Fatal(err)
 				}
@@ -119,7 +136,7 @@ func BenchmarkVoterLedgerProbe(b *testing.B) {
 					probe.close()
 				}
 			}
-			b.ReportMetric(float64(*calls), "dials")
+			b.ReportMetric(float64(*calls-before), "dials")
 		})
 	}
 }

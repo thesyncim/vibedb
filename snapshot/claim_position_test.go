@@ -369,3 +369,57 @@ func TestResumeClaimAfterReplicationBeforeRegistration(t *testing.T) {
 		})
 	}
 }
+
+func TestResumePollRereadsPositionAndHolder(t *testing.T) {
+	ctx := t.Context()
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	if err := InitLedger(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	h := Handoff{Name: "move", Ledger: db}
+	owner := strings.Repeat("b", 64)
+	pos := Position{Base: strings.Repeat("a", 64), End: 4, Digest: [32]byte{1}}
+	writer := ClaimPoll{RecordPosition: true}
+	defer writer.Close()
+	var reader ClaimPoll
+	defer reader.Close()
+	if err := writer.TryClaim(ctx, h, pos, owner); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	check := func() {
+		if _, err := reader.ResumeClaim(ctx, h, owner, pos); err != ErrNotReady {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if n := testing.AllocsPerRun(100, check); n != 0 {
+		t.Fatalf("pending claim: %v allocations", n)
+	}
+	newer := pos
+	newer.End++
+	newer.Digest[0]++
+	if err := writer.TryClaim(ctx, h, newer, owner); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	check()
+	ticket, err := h.ticket(newer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, "UPDATE vibedb_handoffs SET holder = 'released' WHERE ticket = ?", ticket); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.ResumeClaim(ctx, h, owner, pos); err != nil || got != newer {
+		t.Fatal(got, err)
+	}
+	if _, err := reader.ResumeClaim(ctx, Handoff{Name: "another", Ledger: db}, owner, newer); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	if _, err := reader.ResumeClaim(ctx, h, strings.Repeat("d", 64), newer); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	if got, err := reader.ResumeClaim(ctx, h, owner, newer); err != nil || got != newer {
+		t.Fatal(got, err)
+	}
+}

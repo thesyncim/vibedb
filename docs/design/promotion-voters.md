@@ -158,7 +158,10 @@ after the local SQL gate opens.
 
 Each idle check has a two-second budget. After a clean “not ready”
 response the receiver keeps one authenticated connection. It rereads
-the ledger on every check. A transport failure discards the connection.
+the registration and holder on every check. For an unchanged checkpoint,
+`ClaimPoll.ResumeClaim` reuses the lookup keys and cursor storage. A
+changed registration goes through full position validation. The socket
+deadline covers both reads. A transport failure discards the connection.
 The next check opens a new one. On other platforms
 or without standby mode, launcher recovery still requires EOF.
 

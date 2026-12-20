@@ -65,7 +65,8 @@ func ParsePosition(s string) (Position, error) {
 	if err != nil || p.End <= 0 {
 		return p, errWAL
 	}
-	if _, err = hex.Decode(p.Digest[:], []byte(sum)); err != nil || p.String() != s {
+	var canonical [positionSize]byte
+	if _, err = hex.Decode(p.Digest[:], []byte(sum)); err != nil || string(p.appendTo(canonical[:0])) != s {
 		return p, errWAL
 	}
 	return p, nil

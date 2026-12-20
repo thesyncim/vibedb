@@ -77,6 +77,11 @@ func (h Handoff) state(ctx context.Context, ticket string) (string, error) {
 }
 
 func (r *handoffRead) read(ctx context.Context, ledger vibedb.DB) (string, error) {
+	return r.readMatching(ctx, ledger, "")
+}
+
+// Reuse an owned string only after comparing the complete borrowed cell.
+func (r *handoffRead) readMatching(ctx context.Context, ledger vibedb.DB, expected string) (string, error) {
 	if err := ledger.QueryInto(ctx, "SELECT holder FROM vibedb_handoffs WHERE ticket = ?", r.args[:], &r.rows); err != nil {
 		return "", err
 	}
@@ -86,6 +91,9 @@ func (r *handoffRead) read(ctx context.Context, ledger vibedb.DB) (string, error
 	value, ok := r.rows.Cell(0).Text()
 	if !ok || value == "" {
 		return "", errors.Join(r.rows.Close(), errors.New("invalid handoff state"))
+	}
+	if value == expected {
+		return expected, r.rows.Close()
 	}
 	switch value {
 	case "ready":
@@ -271,6 +279,7 @@ type ClaimPoll struct {
 	RetireReady   bool
 	recordedOwner string
 	registration  *claimRegistration
+	lookup        *claimLookup
 	name          string
 	pos           Position
 	ticket        string
