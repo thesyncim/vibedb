@@ -13,12 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 const (
+	pgOIDNumeric int32 = 1700
 	pgOIDBool    int32 = 16
 	pgOIDName    int32 = 19
 	pgOIDInt8    int32 = 20
@@ -277,11 +278,11 @@ func (c *pgPipeClient) QueryExtended(sql string, binaryResult bool) ([]pgColDesc
 		fmtCode = 1
 	}
 	bindBody := make([]byte, 0, 10)
-	bindBody = append(bindBody, 0)                         // unnamed portal
-	bindBody = append(bindBody, 0)                         // unnamed statement
-	bindBody = binary.BigEndian.AppendUint16(bindBody, 0)  // 0 param format codes
-	bindBody = binary.BigEndian.AppendUint16(bindBody, 0)  // 0 params
-	bindBody = binary.BigEndian.AppendUint16(bindBody, 1)  // 1 result format code
+	bindBody = append(bindBody, 0)                        // unnamed portal
+	bindBody = append(bindBody, 0)                        // unnamed statement
+	bindBody = binary.BigEndian.AppendUint16(bindBody, 0) // 0 param format codes
+	bindBody = binary.BigEndian.AppendUint16(bindBody, 0) // 0 params
+	bindBody = binary.BigEndian.AppendUint16(bindBody, 1) // 1 result format code
 	bindBody = binary.BigEndian.AppendUint16(bindBody, fmtCode)
 	pkt = append(pkt, 'B')
 	pkt = binary.BigEndian.AppendUint32(pkt, uint32(4+len(bindBody)))
@@ -398,6 +399,49 @@ func parseDataRow(body []byte) ([]pgWireCell, error) {
 	return row, nil
 }
 
+// Decode finite PostgreSQL NUMERIC independently of the server encoder.
+// A digit at index i has weight 10000^(weight-i). Keep the exact fraction
+// so large integers and fractional aggregates never pass through float64.
+func binaryNumericRat(data []byte) (*big.Rat, error) {
+	if len(data) < 8 {
+		return nil, errors.New("truncated binary numeric")
+	}
+	n := int(binary.BigEndian.Uint16(data))
+	weight := int(int16(binary.BigEndian.Uint16(data[2:])))
+	sign := binary.BigEndian.Uint16(data[4:])
+	scale := int(binary.BigEndian.Uint16(data[6:]))
+	if n > 32767 || len(data) != 8+2*n || (sign != 0 && sign != 0x4000) || scale > 16383 {
+		return nil, errors.New("invalid or nonfinite binary numeric")
+	}
+	var value, digit big.Int
+	base := big.NewInt(10000)
+	for i := 0; i < n; i++ {
+		d := binary.BigEndian.Uint16(data[8+i*2:])
+		if d >= 10000 {
+			return nil, fmt.Errorf("invalid numeric digit %d", d)
+		}
+		value.Mul(&value, base)
+		value.Add(&value, digit.SetInt64(int64(d)))
+	}
+	if sign != 0 {
+		value.Neg(&value)
+	}
+	shift := weight + 1 - n
+	if shift >= 0 {
+		value.Mul(&value, new(big.Int).Exp(base, big.NewInt(int64(shift)), nil))
+		return new(big.Rat).SetInt(&value), nil
+	}
+	denominator := new(big.Int).Exp(base, big.NewInt(int64(-shift)), nil)
+	if scale < -4*shift {
+		scaled := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
+		scaled.Mul(scaled, &value)
+		if scaled.Rem(scaled, denominator).Sign() != 0 {
+			return nil, errors.New("binary numeric exceeds declared scale")
+		}
+	}
+	return new(big.Rat).SetFrac(&value, denominator), nil
+}
+
 func encodePGWireCell(col pgColDesc, cell pgWireCell) (string, error) {
 	if cell.isNull {
 		return "N", nil
@@ -425,6 +469,19 @@ func encodePGWireCell(col pgColDesc, cell pgWireCell) (string, error) {
 		default:
 			return "", fmt.Errorf("invalid pgwire bool %q", string(cell.data))
 		}
+	case pgOIDNumeric:
+		if col.formatCode == 1 {
+			r, err := binaryNumericRat(cell.data)
+			if err != nil {
+				return "", err
+			}
+			return "Q:" + r.RatString(), nil
+		}
+		r, ok, err := parseExactRat(string(cell.data))
+		if err != nil || !ok {
+			return "", fmt.Errorf("invalid numeric %q", cell.data)
+		}
+		return "Q:" + r.RatString(), nil
 	case pgOIDInt8:
 		var v int64
 		if col.formatCode == 1 {
