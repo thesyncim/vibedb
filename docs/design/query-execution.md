@@ -175,10 +175,18 @@ the row, compares its sort keys and copies the original encoded frame to
 the output before reusing the input buffer. A run left alone at the end
 of a merge pass goes straight to the next pass.
 
+For grouped queries, the merge keeps the current key alive while it
+combines partial counts, sums and extrema from other runs. It releases
+the numeric memory reservation for each consumed partial group. A
+`LIMIT` can also discard groups from the result heap. Only groups that
+enter that heap need their keys and values copied out of the input.
+
 The final materialized result owns its values. Small rows share chunks
 of bytes and scalar headers. A large value gets separate storage so it
 does not determine the size of every later chunk. This reduces copying
-during the merge. The final result still needs memory for all returned rows.
+during the merge. Once the result owns its cells, the executor clears the temporary row
+and group references. The final result still needs memory for all
+returned rows.
 
 ### Shard cursors
 

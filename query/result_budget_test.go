@@ -166,6 +166,14 @@ func TestDurableGroupedSpillLimitKeepsBoundedTopN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(exec.file.mergedGroups) != 0 {
+		t.Fatal("materialized groups retained after output")
+	}
+	for _, g := range exec.file.mergedGroups[:cap(exec.file.mergedGroups)] {
+		if g.key != "" || g.accs != nil || g.scalars != nil {
+			t.Fatal("idle merge frontier still pins spill data")
+		}
+	}
 	if exec.Result.RowCount != 2 || exec.Stats.SpillRuns == 0 {
 		t.Fatalf(
 			"grouped top-N = %d rows, %d spill runs",

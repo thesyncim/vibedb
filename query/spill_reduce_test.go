@@ -113,3 +113,84 @@ func TestSpillMergedFrameOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestSpillGroupFrameOwnership(t *testing.T) {
+	cols := []planColumn{{agg: aggNone}, {agg: aggCount}}
+	var budget aggregateBudget
+	budget.begin(defaultAggregateBytes)
+	m := newSpillManager(t.TempDir(), nil, cols, 1, &budget, -1, nil)
+	defer m.cleanup()
+	var runs []spillRun
+	for side := range 2 {
+		var groups []fileGroup
+		for i := range 300 {
+			if i%3 == side {
+				continue
+			}
+			key := fmt.Sprintf("%05d", i)
+			groups = append(groups, fileGroup{key: key, scalars: []scalar{{kind: kindString, sval: key}}, accs: []aggAcc{{}, {count: 1}}, first: uint64(i), bytes: 128})
+		}
+		run, err := m.writeGroups(groups)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, run)
+	}
+	merged, err := m.mergeGroupRuns(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range [][]spillRun{runs, {merged}} {
+		var result Result
+		result.beginResultBudget(301, 1<<20)
+		out, err := m.readMergedGroups(&plan{columns: cols}, &result, nil, input, 1<<20)
+		if err != nil || len(out) != 300 {
+			t.Fatal(len(out), err)
+		}
+		// The result frontier is a heap. Check identity independently of order.
+		var seen [300]bool
+		for _, g := range out {
+			i := int(g.first)
+			if i < 0 || i >= len(seen) || seen[i] {
+				t.Fatalf("invalid group ordinal %d", i)
+			}
+			seen[i] = true
+			count := 1
+			if i%3 == 2 {
+				count++
+			}
+			if g.key != fmt.Sprintf("%05d", i) || g.scalars[0].sval != g.key || g.accs[1].count != count {
+				t.Fatalf("group %d was overwritten: %q, count %d", i, g.key, g.accs[1].count)
+			}
+		}
+	}
+}
+
+func TestSpillGroupMergeReleasesNumericBudget(t *testing.T) {
+	cols := []planColumn{{agg: aggSum}}
+	var budget aggregateBudget
+	budget.begin(4 * aggregateAccBaseBytes)
+	m := newSpillManager(t.TempDir(), nil, cols, 0, &budget, -1, nil)
+	defer m.cleanup()
+	var groups []fileGroup
+	for i := range 64 {
+		groups = append(groups, fileGroup{key: fmt.Sprintf("%02d", i), accs: []aggAcc{{flags: aggFlagInlineSum, numN: 1, smallCoeff: 1}}, bytes: 128})
+	}
+	run, err := m.writeGroups(groups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := m.mergeGroupRuns([]spillRun{run, run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.used.Load() != 0 {
+		t.Fatal("merge retained aggregate leases", budget.used.Load())
+	}
+	var result Result
+	result.beginResultBudget(1, 1<<20)
+	rows, err := m.readMergedGroups(&plan{columns: cols, hasLimit: true, limit: 1}, &result, nil, []spillRun{merged}, 1<<20)
+	if err != nil || len(rows) != 1 || rows[0].accs[0].smallCoeff != 2 || budget.used.Load() != aggregateAccBaseBytes {
+		t.Fatal(len(rows), budget.used.Load(), err)
+	}
+}

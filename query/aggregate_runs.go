@@ -166,7 +166,6 @@ func (s *groupSection) open(budget *aggregateBudget, cols []planColumn, scalars 
 	s.pos = s.start
 	c.fr.r.Reset(s)
 	c.fr.remaining = s.end - s.start
-	c.borrow = true
 	c.budget, c.columns, c.groupScalars = budget, cols, scalars
 	if err := c.next(); err != nil {
 		return nil, err

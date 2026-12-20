@@ -1435,19 +1435,16 @@ func (p *plan) runFileSnapshotBatched(
 			if err != nil {
 				return result, stats, err
 			}
-			previousMerged := e.file.mergedGroups
-			var merged []fileGroup
-			merged, err = spills.readMergedGroups(
-				p, &result, previousMerged[:0], groupRuns, n.memoryBytes,
+			merged, err := spills.readMergedGroups(
+				p, &result, e.file.mergedGroups[:0], groupRuns, n.memoryBytes,
 			)
-			clearTail(previousMerged, len(merged))
-			e.file.mergedGroups = merged
-			if err != nil {
-				clear(merged)
-				e.file.mergedGroups = merged[:0]
-				return result, stats, err
+			if err == nil {
+				result, err = p.fileGroupResultInto(result, merged, &e.Workspace)
 			}
-			result, err = p.fileGroupResultInto(result, merged, &e.Workspace)
+			// Result owns the cells. Keep the frontier capacity without
+			// pinning the decoded frames and numeric state until the next query.
+			clear(merged)
+			e.file.mergedGroups = merged[:0]
 			return result, stats, err
 		}
 		// Unspilled, the frontier is already the group set, so materialization
@@ -3177,15 +3174,6 @@ func decodeSpillRowInto(frame []byte, scalars []scalar, wantCols, wantOrder int)
 	return fileRow{values: values, order: order, ordinal: ordinal}, nil
 }
 
-func decodeSpillGroup(
-	frame []byte,
-	budget *aggregateBudget,
-	columns []planColumn,
-	wantScalars int,
-) (fileGroup, error) {
-	return decodeSpillGroupInto(append([]byte(nil), frame...), budget, columns, wantScalars, fileGroup{})
-}
-
 // decodeSpillGroupInto borrows the frame and reuses the supplied headers.
 func decodeSpillGroupInto(frame []byte, budget *aggregateBudget, columns []planColumn, wantScalars int, dst fileGroup) (fileGroup, error) {
 	d := spillDecoder{b: frame}
@@ -3598,9 +3586,29 @@ func openRowCursor(p *plan, run spillRun) (*rowCursor, error) {
 
 // A materialized result owns its frames and scalar headers. Carve them
 // from bounded chunks so a single wide row cannot resize the next chunk.
-type spillRowStorage struct {
+type spillResultStorage struct {
 	frames []byte
 	heads  []scalar
+	accs   []aggAcc
+}
+
+// Keep only the selected result, independently of the input frame. An
+// overflow accumulator owns its number, but its extremum can alias the frame.
+func (s *spillResultStorage) ownGroup(g fileGroup, columns []planColumn) fileGroup {
+	key := takeSpillSpan(&s.frames, len(g.key), 16<<10)
+	copy(key, g.key)
+	g.key = byteview.String(key)
+	heads := takeSpillSpan(&s.heads, len(g.scalars), 256)
+	for i, v := range g.scalars {
+		buf := takeSpillSpan(&s.frames, scalarOwnBytes(v), 16<<10)
+		_, heads[i] = ownScalarInto(buf[:0], v)
+	}
+	g.scalars = heads
+	accs := takeSpillSpan(&s.accs, len(g.accs), 256)
+	copy(accs, g.accs)
+	detachAggregateExtremes(accs, columns)
+	g.accs = accs
+	return g
 }
 
 func takeSpillSpan[T any](tail *[]T, n, size int) []T {
@@ -3617,7 +3625,7 @@ func takeSpillSpan[T any](tail *[]T, n, size int) []T {
 
 func (c *rowCursor) next() error { return c.advance(nil, false) }
 
-func (c *rowCursor) advance(dst *spillRowStorage, borrow bool) error {
+func (c *rowCursor) advance(dst *spillResultStorage, borrow bool) error {
 	frame, err := c.fr.readFrame()
 	if err != nil {
 		return spillDecodeError(err)
@@ -3763,7 +3771,7 @@ func (s *spillManager) readMergedRows(
 		return rows, err
 	}
 	defer closeRowHeap(h)
-	var storage spillRowStorage
+	var storage spillResultStorage
 	var payloadBytes int64
 	for h.Len() != 0 && (limit < 0 || len(rows) < limit) {
 		if err := cancellationCheckpoint(s.cancel, len(rows)); err != nil {
@@ -3798,7 +3806,6 @@ func (s *spillManager) readMergedRows(
 }
 
 type groupCursor struct {
-	borrow       bool
 	file         *os.File
 	fr           spillFrameReader
 	group        fileGroup
@@ -3847,11 +3854,7 @@ func (c *groupCursor) next() error {
 	if err != nil {
 		return spillDecodeError(err)
 	}
-	if c.borrow {
-		c.group, err = decodeSpillGroupInto(frame, c.budget, c.columns, c.groupScalars, c.group)
-	} else {
-		c.group, err = decodeSpillGroup(frame, c.budget, c.columns, c.groupScalars)
-	}
+	c.group, err = decodeSpillGroupInto(frame, c.budget, c.columns, c.groupScalars, c.group)
 	return err
 }
 
@@ -3910,6 +3913,8 @@ func closeGroupHeap(h *groupHeap) {
 	}
 }
 
+// mergeGroups lends each group to emit until the callback returns.
+// Synchronous writers and page builders consume or copy the group there.
 func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) error {
 	if err := cancellationError(s.cancel); err != nil {
 		return err
@@ -3923,8 +3928,7 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 	defer closeGroupHeap(h)
 	var current fileGroup
 	var carry []byte
-	packed := len(runs) > 0 && runs[0].section != nil
-	if packed {
+	if len(runs) > 0 && runs[0].section != nil {
 		b := runs[0].section.batch
 		current, carry = b.spare, b.carry
 		defer func() { b.spare, b.carry = current, carry }()
@@ -3945,12 +3949,10 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 					return err
 				}
 			}
-			if packed {
-				// Keep the new key and its payload alive while advancing its reader.
-				// The previously emitted headers and frame can now be overwritten.
-				c.group = current
-				carry, c.fr.buf = c.fr.buf, carry
-			}
+			// Keep the incoming frame alive while advancing its reader.
+			// Recycle only storage the previous consumer has released.
+			c.group = current
+			carry, c.fr.buf = c.fr.buf, carry
 			current = g
 			have = true
 		} else {
@@ -3958,7 +3960,7 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 				c.close()
 				return err
 			}
-			if packed {
+			if s.budget != nil {
 				releasePageGroup(s.budget, g)
 			}
 			if g.first < current.first {
@@ -3998,6 +4000,9 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 	var numScratch []byte
 	err = s.mergeGroups(runs, func(g fileGroup) error {
 		buf = appendSpillGroup(buf[:4], g, &numScratch)
+		if s.budget != nil {
+			releasePageGroup(s.budget, g)
+		}
 		return writeSpillFrame(w, buf)
 	})
 	if err == nil {
@@ -4120,6 +4125,7 @@ func (s *spillManager) readMergedGroups(
 
 	total := 0
 	var retained int64
+	var storage spillResultStorage
 	err := s.mergeGroups(runs, func(group fileGroup) error {
 		if cancelErr := cancellationCheckpoint(s.cancel, total); cancelErr != nil {
 			return cancelErr
@@ -4131,6 +4137,9 @@ func (s *spillManager) readMergedGroups(
 			}
 		}
 		if keep == 0 {
+			if s.budget != nil {
+				releasePageGroup(s.budget, group)
+			}
 			return nil
 		}
 
@@ -4146,7 +4155,7 @@ func (s *spillManager) readMergedGroups(
 				}
 			}
 			retained = next
-			h.groups = append(h.groups, group)
+			h.groups = append(h.groups, storage.ownGroup(group, s.columns))
 			if keep >= 0 {
 				heap.Fix(&h, len(h.groups)-1)
 			}
@@ -4161,8 +4170,15 @@ func (s *spillManager) readMergedGroups(
 				}
 			}
 			retained = next
-			h.groups[0] = group
+			if s.budget != nil {
+				releasePageGroup(s.budget, h.groups[0])
+			}
+			h.groups[0] = storage.ownGroup(group, s.columns)
 			heap.Fix(&h, 0)
+		default:
+			if s.budget != nil {
+				releasePageGroup(s.budget, group)
+			}
 		}
 		return nil
 	})

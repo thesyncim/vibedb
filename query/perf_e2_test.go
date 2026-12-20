@@ -440,7 +440,7 @@ func TestBinarySpillCodecRoundTripAndCorruption(t *testing.T) {
 		for cut := 0; cut < len(groupFrame); cut++ {
 			var b aggregateBudget
 			b.begin(defaultAggregateBytes)
-			if _, err := decodeSpillGroup(groupFrame[:cut], &b, cols, 1); !errors.Is(err, ErrSpillCorrupt) {
+			if _, err := decodeSpillGroupInto(groupFrame[:cut], &b, cols, 1, fileGroup{}); !errors.Is(err, ErrSpillCorrupt) {
 				t.Fatalf("truncated group cut=%d error = %v, want ErrSpillCorrupt", cut, err)
 			}
 		}
