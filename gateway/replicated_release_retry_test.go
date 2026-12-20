@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -11,6 +12,7 @@ import (
 )
 
 func TestDecidedReleaseRetry(t *testing.T) {
+	executor := ReplicatedExecutor{maxAttempts: 5, attemptTimeout: time.Second}
 	unavailable := &ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalUnavailable}
 	var joined error
 	for range 5 {
@@ -18,7 +20,7 @@ func TestDecidedReleaseRetry(t *testing.T) {
 	}
 	errLeader := errors.Join(ErrReplicatedLeader, joined)
 	calls := 0
-	err := retryDecidedRelease(t.Context(), func(ctx context.Context) error {
+	err := executor.retryDecidedRelease(t.Context(), func(ctx context.Context) error {
 		calls++
 		if calls == 1 {
 			return errLeader
@@ -33,7 +35,7 @@ func TestDecidedReleaseRetry(t *testing.T) {
 	}
 	for _, cause := range []error{raftservice.ErrOutcomeUnknown, ErrReplicatedTransaction, ErrStaleGeneration, context.Canceled, &ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalUnauthorized}} {
 		calls = 0
-		err := retryDecidedRelease(t.Context(), func(context.Context) error { calls++; return errors.Join(errLeader, cause) })
+		err := executor.retryDecidedRelease(t.Context(), func(context.Context) error { calls++; return errors.Join(errLeader, cause) })
 		if calls != 1 || !errors.Is(err, cause) {
 			t.Fatalf("cause=%v calls=%d err=%v", cause, calls, err)
 		}
@@ -41,17 +43,40 @@ func TestDecidedReleaseRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 	defer cancel()
 	calls = 0
-	err = retryDecidedRelease(ctx, func(context.Context) error { calls++; return errLeader })
+	err = executor.retryDecidedRelease(ctx, func(context.Context) error { calls++; return errLeader })
 	if calls != 1 || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrReplicatedLeader) {
 		t.Fatalf("deadline calls=%d err=%v", calls, err)
 	}
 }
 func BenchmarkDecidedRelease(b *testing.B) {
+	executor := ReplicatedExecutor{maxAttempts: 5, attemptTimeout: time.Second}
 	ctx := b.Context()
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := retryDecidedRelease(ctx, func(context.Context) error { return nil }); err != nil {
+		if err := executor.retryDecidedRelease(ctx, func(context.Context) error { return nil }); err != nil {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestDecidedReleaseFailoverBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		executor := ReplicatedExecutor{maxAttempts: 5, attemptTimeout: 5 * time.Second}
+		start := time.Now()
+		err := executor.retryDecidedRelease(t.Context(), func(ctx context.Context) error {
+			if time.Since(start) < 6*time.Second {
+				return errors.Join(ErrReplicatedLeader, &ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalUnavailable})
+			}
+			return ctx.Err()
+		})
+		if err != nil || time.Since(start) < 6*time.Second {
+			t.Fatal("failed to survive election", err)
+		}
+		start = time.Now()
+		executor.attemptTimeout = 100 * time.Millisecond
+		err = executor.retryDecidedRelease(t.Context(), func(context.Context) error { return ErrReplicatedLeader })
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 500*time.Millisecond {
+			t.Fatal("configured budget", time.Since(start), err)
+		}
+	})
 }

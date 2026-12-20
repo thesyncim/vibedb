@@ -1656,7 +1656,7 @@ func (executor *ReplicatedExecutor) proposeWithCompletionBuf(
 	// nothing. Wait for the serving gate to settle without changing the command
 	// or spending the allowance for possibly admitted proposals. The timer is
 	// cold-path only; the caller and configured total attempt budget bound it.
-	recoveryCtx, cancel := context.WithTimeout(ctx, time.Duration(executor.maxAttempts)*executor.attemptTimeout)
+	recoveryCtx, cancel := executor.failoverContext(ctx)
 	defer cancel()
 	for retry := 0; ; retry++ {
 		if waitErr := waitReplicatedFailoverRetry(recoveryCtx, retry); waitErr != nil {
@@ -2040,6 +2040,12 @@ func replicatedUnknownOutcomeError(
 	return &raftservice.UnknownOutcomeError{Command: retained, Cause: cause}
 }
 
+// A readiness retry shares the executor's total attempt budget. Nested
+// retries inherit the earlier deadline, including the caller's own limit.
+func (executor *ReplicatedExecutor) failoverContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, time.Duration(executor.maxAttempts)*executor.attemptTimeout)
+}
+
 func waitReplicatedFailoverRetry(ctx context.Context, attempt int) error {
 	// Failover is exceptional, so spend a small bounded wall-clock budget to
 	// avoid burning every retry while the replacement term is still settling.
@@ -2224,7 +2230,7 @@ func (executor *ReplicatedExecutor) discoverLeaderFresh(
 	// attempts. Allocate a timer only on this cold path, bounded by the caller
 	// and the existing configured total attempt budget. Other failures do not
 	// authorize a readiness retry.
-	recoveryCtx, cancel := context.WithTimeout(ctx, time.Duration(executor.maxAttempts)*executor.attemptTimeout)
+	recoveryCtx, cancel := executor.failoverContext(ctx)
 	defer cancel()
 	for retry := 0; ; retry++ {
 		if waitErr := waitReplicatedFailoverRetry(recoveryCtx, retry); waitErr != nil {

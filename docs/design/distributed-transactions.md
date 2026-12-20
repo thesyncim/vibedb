@@ -171,6 +171,12 @@ next request that meets the lost transaction settles it inline:
   interval per group, the resolving gateway reads one page of the anchor's
   records from a rotating cursor and settles any that expired.
 
+If a replacement gateway knows the decision but finds no available
+leader, it retries from the participant’s durable page counters. The
+retry window is the executor’s attempt count times its per-attempt
+timeout. An earlier caller deadline takes precedence. An unknown
+proposal outcome or an authorization failure stops that retry loop.
+
 One owner is settled by one request at a time. Concurrent requests that
 meet the same owner wait for that settle instead of repeating it. The
 record is the durable watermark, so a settle that dies midway resumes on

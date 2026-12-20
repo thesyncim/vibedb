@@ -3288,7 +3288,7 @@ func (s *ReplicatedShardParticipantStore) resolveTarget(
 	}
 	// A replacement gateway knows the decision but has no local stage.
 	// Retry from a fresh durable target read, never from an assumed page.
-	return retryDecidedRelease(authCtx, func(ctx context.Context) error {
+	return s.executor.retryDecidedRelease(authCtx, func(ctx context.Context) error {
 		return s.resolveTargetOnce(ctx, g, groupID, txnID, local, nil, id, commitTS, commit)
 	})
 }
@@ -3296,12 +3296,12 @@ func (s *ReplicatedShardParticipantStore) resolveTarget(
 // A recovery read can exhaust its immediate RPC attempts before an election
 // settles. Only wait on explicit unavailability. Unknown outcomes, authority
 // failures and stale or malformed evidence must still reach the caller.
-func retryDecidedRelease(ctx context.Context, release func(context.Context) error) error {
+func (executor *ReplicatedExecutor) retryDecidedRelease(ctx context.Context, release func(context.Context) error) error {
 	err := release(ctx)
 	if !transientReleaseFailure(err) {
 		return err
 	}
-	retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	retryCtx, cancel := executor.failoverContext(ctx)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
 		if waitErr := waitReplicatedFailoverRetry(retryCtx, attempt); waitErr != nil {
