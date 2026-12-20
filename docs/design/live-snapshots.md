@@ -172,7 +172,7 @@ next append would make the group exceed 45,043 sectors of 512 bytes,
 the publisher tries to pack completed journal appends in place. It keeps
 the whole cut in one frame. A cut can therefore carry more than 22 MiB
 of original records across several tables. If packing is insufficient,
-the publisher can [stage the cut on disk](#oversized-cuts). Recycling,
+the publisher can [stream the cut to the WAL](#oversized-cuts). Recycling,
 schema or job changes and a full destination journal can still force a
 new base snapshot. Reopening the publisher also takes a new snapshot. Use cursors at both ends. The snapshot CLI and `Source.Run`
 mirror base versions only.
@@ -228,11 +228,15 @@ decoded journal to resolve repeated keys across blocks.
 
 ## Oversized cuts
 
-Use matching builds and a temporary directory that supports unlinking an
-open file. Older readers reject frames larger than their journal limit.
-The publisher retries an overflowing group under the same writer locks.
-It stages one table at a time and writes the decision prefix after all
-generation translations. The extra disk I/O can extend the write pause.
+Use matching builds. Older readers reject frames larger than their
+journal limit. When packing cannot fit the group in memory, the publisher
+retries under the same writer locks. For ordinary appends and journal
+growth it computes the final length from the journal positions and writes
+the decision prefix and each table directly to the WAL. The digest stays
+unwritten until every entry passes validation and the length matches.
+A failed capture truncates the unfinished tail. These writes and hashing
+can extend the writer pause.
+
 The WAL still contains one frame, with an empty name, offset zero and
 one digest. A receiver verifies the whole frame before acknowledging it.
 A torn final frame rolls back to the previous complete position on reopen.
@@ -244,9 +248,11 @@ fails, reopen the cursor before retrying. Reopening and handoff verification
 also scan large frames in 64 KiB chunks. Neither requires a temporary
 copy of the frame.
 
-Only the publisher needs temporary disk space for the entire oversized
-cut. It unlinks the temporary file before writing and maps it read-only
-on Unix. File-backed pages can contribute to RSS.
+Allow temporary disk space for the whole cut on the publisher when a
+split can rewrite decisions or an entry needs packing to fit by itself.
+The publisher then stages tables before writing the translated decision
+prefix. Its temporary directory must support unlinking an open file.
+The read-only mapping can contribute to RSS.
 
 Restore hashes the frame while patching a private copy. Raw appends use
 64 KiB chunks. A packed entry can require space for one encoded journal.
@@ -258,8 +264,8 @@ whole frame first. It saves a 32-byte checksum per 64 KiB block and
 checks each block again as it reads entries from the WAL. Budget memory
 for the decision prefix, one encoded entry and a decoded journal.
 
-The 32-bit frame length includes 82 bytes of framing. Each table append
-and the decision prefix must still fit together after packing. A new
+The 32-bit frame length includes 82 bytes of framing. On the staging path,
+each append must fit with the decision prefix after packing. A new
 seed can be necessary if those bounds are exceeded or temporary storage
 is unavailable. A failed transfer must be retried from the last verified
 position.

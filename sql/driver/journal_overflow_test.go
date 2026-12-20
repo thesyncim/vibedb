@@ -1,8 +1,11 @@
 package driver
 
 import (
+	"bytes"
+	"errors"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -59,9 +62,36 @@ func TestJournalCursorSpool(t *testing.T) {
 	if len(rest) != 0 {
 		t.Fatal("trailing bytes")
 	}
+	want := bytes.Clone(c.delta)
+	c.releaseSpool()
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	check := groupCheck{want: want}
+	c.SetOverflowWriter(&check)
+	if err := c.captureGroup(nil); err != nil || check.written != len(want) || len(c.delta) != 0 || c.spool != nil {
+		t.Fatal(err, check.written, len(want))
+	}
 	c.pending = len(c.members)
 	c.Advance()
-	if c.spool != nil || c.delta != nil {
+	if c.spool != nil || len(c.delta) != 0 {
 		t.Fatal("retained spool")
 	}
+}
+
+type groupCheck struct {
+	want    []byte
+	written int
+}
+
+func (g *groupCheck) BeginGroup(n int, prefix []byte) error {
+	if n != len(g.want) {
+		return errors.New("wrong group length")
+	}
+	return g.WriteGroup(prefix)
+}
+func (g *groupCheck) WriteGroup(b []byte) error {
+	if !bytes.HasPrefix(g.want[g.written:], b) {
+		return errors.New("direct journal differs from spool")
+	}
+	g.written += len(b)
+	return nil
 }

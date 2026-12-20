@@ -126,6 +126,26 @@ func checkPackedCut(t *testing.T, random int) {
 	if err := d.Finish(); err != nil || random < 0 && len(d) > 1<<20 {
 		t.Fatal("final packing", len(d), err)
 	}
+	if random == 2 {
+		rest := d
+		name, _, _, _, err := rest.Take()
+		if err != nil || string(name) != "txn.vtm" {
+			t.Fatal(name, err)
+		}
+		if err = w.BeginGroup(len(d), d[:len(d)-len(rest)]); err != nil {
+			t.Fatal(err)
+		}
+		for len(rest) > 0 {
+			entry := rest
+			if _, _, _, _, err = rest.Take(); err != nil {
+				t.Fatal(err)
+			}
+			if err = w.WriteGroup(entry[:len(entry)-len(rest)]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d = nil
+	}
 	if err := w.appendRecord("", 0, d); err != nil {
 		t.Fatal(err)
 	}

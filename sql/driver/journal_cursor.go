@@ -32,6 +32,7 @@ type JournalCursor struct {
 	marker, nextMarker storeio.MarkerPosition
 	delta              storeio.ImageDelta
 	spool              *storeio.ImageSpool
+	overflow           JournalOverflowWriter
 }
 
 type columnarImage struct {
@@ -336,18 +337,85 @@ func (c *JournalCursor) releaseSpool() {
 	}
 }
 
+// JournalOverflowWriter stages a single oversized frame under writer gates.
+// The owner must discard partial writes on error and sync before Advance.
+// All slices are borrowed only for the duration of a call.
+type JournalOverflowWriter interface {
+	BeginGroup(payload int, decisions []byte) error
+	WriteGroup(entry []byte) error
+}
+
+// SetOverflowWriter enables direct capture after Stage. A direct capture
+// returns an empty delta. The writer records whether BeginGroup ran.
+func (c *JournalCursor) SetOverflowWriter(w JournalOverflowWriter) { c.overflow = w }
+
+// Only unchanged physical layouts have a predictable encoded size.
+// Split translation can change the decision prefix, and packing can
+// change entry lengths. These cuts still need random-access staging.
+func (c *JournalCursor) directSize(prefix int) int {
+	total := uint64(prefix)
+	for i := range c.members {
+		m := &c.members[i]
+		after := m.table.ImagePosition()
+		if after == m.pos && m.table.Generation() == m.generation {
+			continue
+		}
+		if col := m.columnar; col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != after.Header.BaseGeneration) {
+			return 0
+		}
+		if after.Offset <= m.pos.Offset {
+			return 0
+		}
+		n := after.Offset - m.pos.Offset + uint64(21+len(m.file))
+		if after.Header != m.pos.Header {
+			n += uint64(21 + len(m.file) + 2*storeio.RecoveryJournalHeaderSize)
+		}
+		if n > uint64(storeio.MaxImageDelta) {
+			return 0
+		}
+		total += n
+		if total > uint64(^uint32(0))-82 || total > uint64(^uint(0)>>1)-82 {
+			return 0
+		}
+	}
+	return int(total)
+}
+
+func (c *JournalCursor) capturePrefix(marker *storeio.TxnMarker) error {
+	c.delta = c.delta[:0]
+	c.nextMarker = marker.ImagePosition()
+	return marker.AppendImage(&c.delta, c.marker)
+}
+
 func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
-	err := c.captureEntries(marker, nil)
-	if err != storeio.ErrImageOverflow {
+	if err := c.capturePrefix(marker); err != nil {
 		return err
 	}
-	// The first attempt may have translated decisions in its private
-	// buffer. Re-read the marker before rebuilding under the same gates.
+	if err := c.captureEntries(nil, false); err != storeio.ErrImageOverflow {
+		return err
+	}
+	// A split may have rewritten decisions. Start from the original marker
+	// under the same writer gates before retrying one table at a time.
+	if err := c.capturePrefix(marker); err != nil {
+		return err
+	}
+	if c.overflow != nil {
+		if size := c.directSize(len(c.delta)); size != 0 {
+			if err := c.overflow.BeginGroup(size, c.delta); err != nil {
+				return err
+			}
+			c.delta = c.delta[:0]
+			err := c.captureEntries(nil, true)
+			// Do not pin a journal-sized buffer for the lifetime of an idle source.
+			c.delta = nil
+			return err
+		}
+	}
 	spool, err := storeio.NewImageSpool()
 	if err != nil {
 		return storeio.ErrJournalGap
 	}
-	if err = c.captureEntries(marker, spool); err != nil {
+	if err = c.captureEntries(spool, false); err != nil {
 		spool.Close()
 		if err == storeio.ErrImageOverflow {
 			return storeio.ErrJournalGap
@@ -358,14 +426,7 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 	return nil
 }
 
-func (c *JournalCursor) captureEntries(marker *storeio.TxnMarker, spool *storeio.ImageSpool) error {
-	c.delta = c.delta[:0]
-	// Stage decisions first so split tables can rebind their own prepare
-	// generations in the same private frame. Publish only the whole cut.
-	c.nextMarker = marker.ImagePosition()
-	if err := marker.AppendImage(&c.delta, c.marker); err != nil {
-		return err
-	}
+func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) error {
 	prefix := len(c.delta)
 	total := prefix
 	for i := range c.members {
@@ -405,7 +466,12 @@ func (c *JournalCursor) captureEntries(marker *storeio.TxnMarker, spool *storeio
 				return e
 			}
 		}
-		if spool != nil {
+		if direct {
+			if err := c.overflow.WriteGroup(c.delta); err != nil {
+				return err
+			}
+			c.delta = c.delta[:0]
+		} else if spool != nil {
 			entry := c.delta[prefix:]
 			if uint64(total)+uint64(len(entry)) > uint64(^uint32(0))-82 || len(entry) > int(^uint(0)>>1)-total {
 				return storeio.ErrJournalGap

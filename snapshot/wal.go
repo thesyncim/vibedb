@@ -84,12 +84,19 @@ type walLog struct {
 	pos      Position
 	buf      []byte
 	blocks   *walBlocks
+	group    *walGroup
 	streamed int
 }
 
 // appendRecord borrows data until the sync completes. Keep a single write
 // for small commits and avoid a second payload-sized buffer on large cuts.
 func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
+	if l.staging() {
+		if name != "" || off != 0 || len(data) != 0 {
+			return l.abortGroup(errWAL)
+		}
+		return l.finishGroup()
+	}
 	size := walHeader + len(name) + len(data) + 32
 	if size <= 0 || uint64(size) > uint64(^uint32(0)) || size > walMax && (name != "" || off != 0) || len(name) > 255 || (name != "" && !validJournal(name)) || len(data) == 0 {
 		return errWAL
@@ -320,7 +327,7 @@ func (l *walLog) open(root, id string) error {
 	if e != nil {
 		return e
 	}
-	l.f, l.pos = f, pos
+	l.f, l.pos, l.group = f, pos, nil
 	for {
 		e = l.readFrame(f, walVerify)
 		if e == io.EOF {

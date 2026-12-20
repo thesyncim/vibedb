@@ -111,6 +111,9 @@ func (c *Cursor) rebase(ctx context.Context) error {
 	}
 	c.tail.Close()
 	c.log, c.tail = log, tail
+	if c.local != nil {
+		c.tail.SetOverflowWriter(&c.log)
+	}
 	tail = driver.JournalCursor{} // move ownership to c
 	c.publish(false)
 	return nil
@@ -215,13 +218,21 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 		} else {
 			name, off, b, e = c.tail.Read(ctx)
 		}
+		if e != nil && c.log.staging() {
+			e = c.log.abortGroup(e)
+			if errors.Is(e, errWALRollback) {
+				c.fault = e
+				c.publish(true)
+				return false, e
+			}
+		}
 		if e == driver.ErrColumnarImageChanged || !cut && errors.Is(e, storeio.ErrJournalGap) {
 			if e = c.rebase(ctx); e != nil {
 				return false, e
 			}
 			return true, nil
 		}
-		if e != nil || len(b) == 0 {
+		if e != nil || len(b) == 0 && !c.log.staging() {
 			return false, e
 		}
 		if e = c.log.appendRecord(name, off, b); e != nil {

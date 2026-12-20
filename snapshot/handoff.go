@@ -420,7 +420,7 @@ retry:
 	var ticket string
 	previous := pub.log.pos
 	err := pub.tail.Seal(ctx, pub.local, func(delta []byte) (string, error) {
-		if len(delta) != 0 {
+		if len(delta) != 0 || pub.log.staging() {
 			if e := pub.log.appendRecord("", 0, delta); e != nil {
 				return "", e
 			}
@@ -434,6 +434,9 @@ retry:
 		ticket, e = h.ticket(pub.log.pos)
 		return ticket, e
 	})
+	if err != nil && pub.log.staging() {
+		err = pub.log.abortGroup(err)
+	}
 	// The physical image can change between the last ready signal and
 	// acquiring the writer gates. Retry only before persist ran. A failed
 	// fence, even an ambiguous one, must never be retried this way.

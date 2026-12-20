@@ -466,6 +466,25 @@ warming scratch, syncing the WAL and network transfer. Larger records or
 a cold pool may allocate. `TestPackedSplitReplay` compares the decoded
 journal and decision to ordinary replay and rejects damaged retention.
 
+### Publishing an oversized cut
+
+`BenchmarkPublisherGroup` writes two prebuilt 12.5 MiB buffers to a
+local WAL. The timer includes truncation between iterations, staging,
+hashing and sync. It excludes source capture, packing and lock acquisition.
+Medians of three runs of five warm iterations on an Apple M4 Max with
+two Go processors were as follows.
+
+| Path | Time | B/op | Allocations/op | Temporary disk |
+| --- | ---: | ---: | ---: | ---: |
+| Stage then copy | 34.41 ms | 680 | 9 | 25 MiB |
+| Direct | 24.85 ms | 0 | 0 | None |
+
+Direct capture hashes entries while holding the writer locks. The table
+does not measure writer latency or the cost of rebuilding the source
+buffer. Split translation still uses staging. `TestJournalCursorSpool`
+compares both encodings from durable tables. `TestDirectGroupRecovery`
+interrupts a frame between entries and exercises short and excess writes.
+
 ### Receiving an oversized cut
 
 `TestPackedMultiJournalCut/both-random` transfers two incompressible

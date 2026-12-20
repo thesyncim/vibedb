@@ -57,8 +57,10 @@ reconnect. By default all three voters run on the candidate host. You can
   do not depend on scratch durability. Also allow time for a new seed
   when a boundary list or mirror journal fills, or another physical
   rewrite interrupts replay. For [oversized cuts](live-snapshots.md#oversized-cuts)
-  across tables, budget temporary disk for the entire frame on the
-  publisher. Staging that frame can delay writers. Mirrors, restores
+  across tables, the publisher writes predictable appends directly to
+  the WAL. Budget temporary disk for one frame when translating splits
+  or packing individual oversized entries. Both paths hold writer locks.
+  Mirrors, restores
   and change readers need no temporary disk copy of the frame.
 - Multi-table commits can cross a columnar leaf split on the same seed.
   The publisher checks the prepare against its decision in the same cut,
