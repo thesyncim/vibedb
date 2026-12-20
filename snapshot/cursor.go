@@ -42,7 +42,7 @@ type Cursor struct {
 
 // OpenCursor establishes a verified base or resumes an HTTPS follower.
 // Use a dedicated root, a stable Name on the publisher, and one idle local
-// session. Run Next on both ends. No goroutine is started.
+// session. Run Next or CatchUp on both ends. No goroutine is started.
 func (s Source) OpenCursor(ctx context.Context, root string) (*Cursor, error) {
 	return s.openCursor(ctx, root, Position{})
 }
@@ -157,10 +157,11 @@ func (c *Cursor) Next(ctx context.Context) (bool, error) {
 	return c.next(ctx, false)
 }
 
-// CatchUp downloads one finite publisher response and syncs its verified
-// frames together. The publisher fixes the end before sending the first
-// frame. Writes arriving later belong to a subsequent call. Memory use is
-// bounded by the largest individual frame. As with Next, use one consumer.
+// CatchUp persists one finite backlog. A local publisher captures the
+// current cut in one frame, so intermediate commits share one restore
+// position. An HTTPS mirror syncs the verified frames of one response
+// together. Later writes belong to a subsequent call. As with Next,
+// use one consumer per cursor.
 func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 	c.step.Lock()
 	defer c.step.Unlock()
@@ -174,7 +175,7 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if c.local != nil {
-		return false, errors.New("catch-up requires a remote journal")
+		return c.captureLocal(ctx, captureBacklog)
 	}
 	// A previous Next or Follow may have an open, possibly unbounded,
 	// response. Resume exactly at the last durable position.
@@ -234,53 +235,71 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 		return false, err
 	}
 	if c.local != nil {
-		var name string
-		var off uint64
-		var b []byte
-		var e error
 		if cut {
-			name, off, b, e = c.tail.ReadCut(ctx)
-		} else {
-			name, off, b, e = c.tail.Read(ctx)
+			return c.captureLocal(ctx, captureHandoff)
 		}
-		if e != nil && c.log.staging() {
-			e = c.log.abortGroup(e)
-			if errors.Is(e, errWALRollback) {
-				c.fault = e
-				c.publish(true)
-				return false, e
-			}
-		}
-		if e == driver.ErrColumnarImageChanged || !cut && errors.Is(e, storeio.ErrJournalGap) {
-			if e = c.rebase(ctx, Position{}); e != nil {
-				return false, e
-			}
-			return true, nil
-		}
-		if e != nil || len(b) == 0 && !c.log.staging() {
-			return false, e
-		}
-		if e = c.log.appendRecord(name, off, b); e != nil {
-			c.tail.Close()
-			c.fault = e
-			c.publish(true)
-			return false, e
-		}
-		c.tail.Advance()
+		return c.captureLocal(ctx, captureNext)
+	}
+	ok, e := c.receive(ctx, follow)
+	if e != nil || !ok {
+		return false, e
+	}
+	if c.response == nil {
+		return true, nil
+	} // new base
+	if e := c.log.append(); e != nil {
+		c.fault = e
+		c.publish(true)
+		return false, e
+	}
+	c.publish(false)
+	return true, nil
+}
+
+type captureMode uint8
+
+const (
+	captureNext captureMode = iota
+	captureBacklog
+	captureHandoff
+)
+
+// The caller holds step. The driver owns the borrowed frame until
+// appendRecord has synced it. Handoff keeps its stricter gap policy.
+func (c *Cursor) captureLocal(ctx context.Context, mode captureMode) (bool, error) {
+	var name string
+	var off uint64
+	var b []byte
+	var e error
+	if mode != captureNext {
+		name, off, b, e = c.tail.ReadCut(ctx)
 	} else {
-		ok, e := c.receive(ctx, follow)
-		if e != nil || !ok {
-			return false, e
-		}
-		if c.response == nil {
-			return true, nil
-		} // new base
-		if e := c.log.append(); e != nil {
+		name, off, b, e = c.tail.Read(ctx)
+	}
+	if e != nil && c.log.staging() {
+		e = c.log.abortGroup(e)
+		if errors.Is(e, errWALRollback) {
 			c.fault = e
 			c.publish(true)
 			return false, e
 		}
 	}
+	if e == driver.ErrColumnarImageChanged || mode != captureHandoff && errors.Is(e, storeio.ErrJournalGap) {
+		if e = c.rebase(ctx, Position{}); e != nil {
+			return false, e
+		}
+		return true, nil
+	}
+	if e != nil || len(b) == 0 && !c.log.staging() {
+		return false, e
+	}
+	if e = c.log.appendRecord(name, off, b); e != nil {
+		c.tail.Close()
+		c.fault = e
+		c.publish(true)
+		return false, e
+	}
+	c.tail.Advance()
 	c.publish(false)
 	return true, nil
 }

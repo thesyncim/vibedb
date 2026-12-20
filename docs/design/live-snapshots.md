@@ -151,10 +151,17 @@ to repair the tail before restoring. A checksum failure stops recovery.
 ### Control lag and memory
 
 Use one consumer per cursor. `Position()` reports the last synced point,
-starting with the base snapshot. Drive both ends with `Next(ctx)` until it
-returns false for manual progress. `Follow` drains available records before
-waiting. Its interval controls idle polling on the publisher and retry
-delay on the mirror.
+starting with the base snapshot. Pick how much to copy at once.
+
+- Call `Next(ctx)` until it returns false to preserve individual restore
+  points where the journal supports them.
+- Call `CatchUp(ctx)` on a local publisher to put all pending writes at
+  the current cut in one frame with one sync. Eight pending updates then
+  share one restore point. On an HTTPS mirror the same call downloads a
+  finite response and syncs its verified frames together. It preserves
+  the publisher’s frame boundaries. Call again for later writes.
+- Use `Follow` to drain records continuously. Its interval controls idle
+  polling on the publisher and retry delay on the mirror.
 
 The mirror streams one HTTPS response. Without a `Source.Client` the
 request times out after one hour. Supply a client with a shorter timeout

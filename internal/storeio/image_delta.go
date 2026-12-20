@@ -121,6 +121,15 @@ func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosi
 	if r == nil || r.cursor <= p.Offset || r.hasBufferedBytes.Load() {
 		return ErrJournalGap
 	}
+	// Adaptive journals occasionally send a second entry with the new
+	// header slots. When allocating the first frame, leave room for that
+	// entry so an equal-sized backlog won't force a second allocation.
+	if cap(*d) == 0 && r.header.AdaptiveCapacity && len(name) <= 255 {
+		need := r.cursor - p.Offset + recoveryJournalRegionStart + uint64(2*(21+len(name)))
+		if need <= uint64(MaxImageDelta) {
+			*d = make(ImageDelta, 0, int(need))
+		}
+	}
 	if r.header != p.Header {
 		// Growth publishes new header slots without moving any live records.
 		// Recycle also changes the base sequence and must not pass this test.

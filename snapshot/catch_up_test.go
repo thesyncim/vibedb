@@ -124,3 +124,98 @@ func BenchmarkJournalCatchUp(b *testing.B) {
 		})
 	}
 }
+
+func TestJournalLocalCatchUp(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	for i := 2; i <= 9; i++ {
+		execSQL(t, db, fmt.Sprintf("INSERT INTO items (id,kind) VALUES (%d,'a')", i))
+	}
+	if ok, err := p.CatchUp(t.Context()); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	cut := p.Position()
+	if cut.Base != base.Base || cut.End <= base.End || step(t, m) != cut {
+		t.Fatal("expected one incremental frame", base, cut, m.Position())
+	}
+	if ok, err := p.CatchUp(t.Context()); ok || err != nil || p.Position() != cut {
+		t.Fatal(ok, err, p.Position())
+	}
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (10,'a')")
+	last := step(t, p)
+	if step(t, m) != last || last.Base != base.Base {
+		t.Fatal("could not resume single commits")
+	}
+	checkRows(t, m.root, base.String(), 1)
+	checkRows(t, m.root, cut.String(), 9)
+	checkRows(t, m.root, last.String(), 10)
+}
+
+func TestJournalLocalCatchUpFailedWrite(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, _, _ := streamPair(t, db)
+	base := p.Position()
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
+	if err := p.log.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if ok, err := p.CatchUp(t.Context()); ok || err == nil || p.Position() != base {
+			t.Fatal(ok, err, p.Position())
+		}
+	}
+}
+
+func BenchmarkJournalLocalCatchUp(b *testing.B) {
+	for _, batch := range []bool{false, true} {
+		b.Run(map[bool]string{false: "next", true: "batch"}[batch], func(b *testing.B) {
+			db := openSource(b, "local")
+			seed(b, db)
+			p, _, _ := streamPair(b, db)
+			base := p.Position()
+			n := 0
+			run := func() {
+				for range 8 {
+					n++
+					execSQL(b, db, fmt.Sprintf("UPDATE items SET kind = 'v%d' WHERE id = 1", n))
+				}
+			}
+			drain := func() {
+				// Next can group several records when the journal grows.
+				// Both runs must drain the same eight source commits.
+				for i := 0; ; i++ {
+					var ok bool
+					var err error
+					if batch {
+						ok, err = p.CatchUp(b.Context())
+					} else {
+						ok, err = p.Next(b.Context())
+					}
+					if err != nil || i == 0 && !ok || batch && i > 0 && ok {
+						b.Fatal(i, ok, err)
+					}
+					if !ok {
+						break
+					}
+				}
+				if p.Position().Base != base.Base {
+					b.Fatal("unexpected rebase")
+				}
+			}
+			run()
+			drain()
+			start := p.Position().End
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				run()
+				b.StartTimer()
+				drain()
+			}
+			b.ReportMetric(float64(p.Position().End-start)/float64(b.N), "WAL-B/op")
+		})
+	}
+}
