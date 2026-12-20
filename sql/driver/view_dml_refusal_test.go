@@ -42,9 +42,8 @@ func TestDMLViewSourcesArePositionedFeatureRefusals(t *testing.T) {
 func TestUnexpandedDMLViewRefusalCoversReturningTrees(t *testing.T) {
 	const source = `RETURNING (SELECT id FROM selected)`
 	position := strings.LastIndex(source, "selected")
-	connection := conn{tx: &tx{views: map[string]*viewMeta{
-		"selected": {},
-	}}}
+	connection := conn{db: new(database)}
+	connection.tx = &tx{conn: &connection, views: map[string]*viewMeta{"selected": {}}}
 	returning := &sqlast.SelectStmt{From: []sqlast.TableRef{{
 		Name: "selected", Pos: position,
 	}}}
