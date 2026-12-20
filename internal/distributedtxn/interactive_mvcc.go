@@ -532,12 +532,6 @@ type SingleGroupCommitter interface {
 	CommitSingleGroup(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, readKeys [][]byte, intents []WriteIntent) error
 }
 
-// ParticipantKeyScanner is an optional interface implemented by ParticipantStore
-// backends that can enumerate keys matching a byte prefix within a shard group.
-type ParticipantKeyScanner interface {
-	ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error)
-}
-
 // ParticipantBatchReader is an optional ParticipantStore extension that reads
 // multiple keys from a single shard group in one batched RPC instead of N+1
 // sequential point reads.
@@ -976,29 +970,6 @@ func (s *MemoryParticipantStore) PendingIntentCount(groupID uint64) int {
 	return total
 }
 
-// ScanKeys implements ParticipantKeyScanner by returning a sorted snapshot of
-// all keys in groupID matching prefix.
-func (s *MemoryParticipantStore) ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	g := s.getGroup(groupID)
-	if g == nil {
-		return nil, nil
-	}
-	prefixStr := string(prefix)
-	g.mu.RLock()
-	keys := make([][]byte, 0, len(g.keys))
-	for k := range g.keys {
-		if len(prefixStr) == 0 || (len(k) >= len(prefixStr) && k[:len(prefixStr)] == prefixStr) {
-			keys = append(keys, []byte(k))
-		}
-	}
-	g.mu.RUnlock()
-	slices.SortFunc(keys, bytes.Compare)
-	return keys, nil
-}
-
 // ReadMVCC implements ParticipantStore.
 func (s *MemoryParticipantStore) ReadMVCC(ctx context.Context, groupID uint64, key []byte, cut hlc.ReadCut, readerTxnID uint64) (ParticipantReadResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -1284,6 +1255,16 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 
 // CommitSingleGroup implements SingleGroupCommitter for zero-overhead single-shard commits.
 func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, readKeys [][]byte, intents []WriteIntent) error {
+	return s.commitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, nil, intents)
+}
+
+// CommitSingleGroupSpans implements SingleGroupSpanCommitter: the spans
+// validate under the same group lock as the keys and the writes.
+func (s *MemoryParticipantStore) CommitSingleGroupSpans(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, readKeys [][]byte, spans ReadSpanSet, intents []WriteIntent) error {
+	return s.commitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, spans, intents)
+}
+
+func (s *MemoryParticipantStore) commitSingleGroup(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, readKeys [][]byte, spans ReadSpanSet, intents []WriteIntent) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1325,6 +1306,14 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 				Key:        bytes.Clone(key),
 				ConflictTS: ks.latestCommitted,
 			}
+		}
+	}
+
+	if spans != nil {
+		if err := spans.Range(func(sp ReadSpan) error {
+			return g.validateSpanLocked(groupID, txnID, readTS, sp)
+		}); err != nil {
+			return err
 		}
 	}
 

@@ -25,6 +25,7 @@ type participantTask struct {
 	writes       WriteSet
 	reads        [][]byte
 	readSet      KeySet
+	spans        ReadSpanSet
 	validate     bool
 	participants ParticipantStore
 	id           uint64
@@ -42,7 +43,7 @@ func (job participantTask) run() error {
 	}
 	var err error
 	if job.validate || job.reads != nil {
-		err = job.txn.validateReadsGroupWithRetry(job.ctx, job.group, job.reads, job.readSet, job.ts)
+		err = job.txn.validateReadsGroupWithRetry(job.ctx, job.group, job.reads, job.readSet, job.spans, job.ts)
 	} else {
 		err = job.txn.stageGroupWithRetry(job.ctx, job.group, job.intents, job.writes, job.ts)
 	}

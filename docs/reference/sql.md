@@ -637,7 +637,11 @@ For eligible reads the gateway requests up to 1,024 candidate keys at
 a time for a single-table stream, or 32 for each join input, then resolves the visible rows at the transaction's
 original read timestamp. Staged writes shadow the stored values.
 The gateway stops requesting pages when the consumer closes the result.
-Conflict tracking still grows with the transaction's read set.
+In a read-write serializable transaction over a participant that
+validates [read spans](../design/distributed-transactions.md#read-spans-and-phantoms),
+a scan adds one span to the read set, not one entry per key. RF3 does
+not validate spans yet, so there conflict tracking still grows with the
+number of keys read.
 
 - Simple projections apply filters, `OFFSET` and `LIMIT` across pages.
 - Ungrouped `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` keep running totals.

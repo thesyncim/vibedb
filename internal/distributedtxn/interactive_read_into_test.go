@@ -64,8 +64,9 @@ func TestInteractiveScanScratch(t *testing.T) {
 	}
 	var scratch ScanScratch
 	for range 3 {
-		keys, err := tx.ScanPrefixKeysInto(ctx, 1, []byte("ab"), &scratch)
-		if err != nil || len(keys) != 3 || string(keys[0]) != "abc" || string(keys[1]) != "abd" || string(keys[2]) != "abe" {
+		var c ScanCursor
+		keys, done, err := tx.ScanPrefixPage(ctx, 1, []byte("ab"), &c, 10, &scratch)
+		if err != nil || !done || len(keys) != 3 || string(keys[0]) != "abc" || string(keys[1]) != "abd" || string(keys[2]) != "abe" {
 			t.Fatalf("keys %q, err %v", keys, err)
 		}
 		for _, n := range []int{3, 1, 2, 3} {

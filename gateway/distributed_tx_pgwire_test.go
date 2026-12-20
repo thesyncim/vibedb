@@ -811,15 +811,6 @@ func TestDistributedPGWireEdgeCases(t *testing.T) {
 		wireRequireOK(t, client.query(t, `COMMIT`), 'I')
 	})
 
-	t.Run("ScanKeysFailsClosedWithoutParticipantKeyScanner", func(t *testing.T) {
-		type minimalStore struct {
-			distributedtxn.ParticipantStore
-		}
-		adapter := NewShardParticipantAdapter(minimalStore{ParticipantStore: distributedtxn.NewMemoryParticipantStore()})
-		if _, err := adapter.ScanKeys(context.Background(), 1, []byte("messages\x00")); err == nil {
-			t.Fatal("expected ScanKeys error when underlying store does not implement ParticipantKeyScanner")
-		}
-	})
 }
 
 func wireParseFrame(name, query string) []byte {

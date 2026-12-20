@@ -10,8 +10,11 @@ import (
 )
 
 // ParticipantKeyPager scans in participant order. A nil after starts a scan,
-// and a nil next ends it. Cursors are opaque. Pages must be disjoint, even
-// across compaction, and contain at most limit keys with the requested prefix.
+// and a nil next ends it. Cursors are opaque but compare as bytes in page
+// order: a page covers the keys after its after and at or before its next,
+// and a serializable transaction records exactly that range as a ReadSpan.
+// Pages must be disjoint, even across compaction, and contain at most limit
+// keys with the requested prefix.
 type ParticipantKeyPager interface {
 	ScanKeyPage(ctx context.Context, groupID uint64, prefix, after []byte, limit int) (keys [][]byte, next []byte, err error)
 }
@@ -94,6 +97,7 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	clear(s.keys)
 	s.keys = s.keys[:0]
 	s.keyArena = s.keyArena[:0]
+	s.covered = false
 	t.mu.Lock()
 	if err := t.checkActiveLocked(); err != nil {
 		t.mu.Unlock()
@@ -103,7 +107,15 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	var remote [][]byte
 	if !c.remoteDone {
 		p := t.coord.cfg.Participants
+		spans, readTS := t.recordsSpans(), t.readCut.ReadTS
 		t.mu.Unlock()
+		if spans {
+			// Mark before listing: an insert at or below readTS either
+			// precedes the mark and is listed, or follows it and is refused.
+			if err := p.(ReadSpanValidator).MarkReadSpan(ctx, groupID, prefix, readTS); err != nil {
+				return nil, false, err
+			}
+		}
 		after := c.after
 		if len(after) == 0 {
 			after = nil
@@ -134,6 +146,19 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 		if err := t.checkActiveLocked(); err != nil {
 			t.mu.Unlock()
 			return nil, false, err
+		}
+		if t.recordsSpans() {
+			// The page covers (after, next]; record it before any of its
+			// keys is read so those reads need no per-key record.
+			var lo []byte
+			if len(c.after) > 0 {
+				lo = c.after
+			}
+			if err := t.recordSpanLocked(groupID, prefix, lo, next); err != nil {
+				t.mu.Unlock()
+				return nil, false, err
+			}
+			s.coveredGroup, s.covered = groupID, true
 		}
 		c.remoteDone = next == nil
 		c.after = append(c.after[:0], next...)
@@ -210,14 +235,8 @@ func (m *MemoryParticipantStore) ScanKeyPageInto(ctx context.Context, groupID ui
 	defer g.mu.RUnlock()
 	idx, upper := 0, g.scanID
 	if after != nil {
-		prev := binary.LittleEndian.Uint64(after)
-		upper = binary.LittleEndian.Uint64(after[8:])
-		idx, _ = slices.BinarySearchFunc(g.scanIndex, prev, func(e scanEntry, id uint64) int {
-			if e.id <= id {
-				return -1
-			}
-			return 1
-		})
+		upper = binary.BigEndian.Uint64(after[8:])
+		idx = searchScanIndex(g.scanIndex, binary.BigEndian.Uint64(after))
 	}
 	clear(s.keys)
 	s.keys = s.keys[:0]
@@ -239,7 +258,16 @@ func (m *MemoryParticipantStore) ScanKeyPageInto(ctx context.Context, groupID ui
 	if idx == len(g.scanIndex) || g.scanIndex[idx].id > upper {
 		return s.keys, nil, nil
 	}
-	binary.LittleEndian.PutUint64(s.token[:], g.scanIndex[idx-1].id)
-	binary.LittleEndian.PutUint64(s.token[8:], upper)
-	return s.keys, s.token[:], nil
+	return s.keys, memoryScanToken(s.token[:], g.scanIndex[idx-1].id, upper), nil
+}
+
+// searchScanIndex returns the position of the first entry after id.
+func searchScanIndex(index []scanEntry, id uint64) int {
+	i, _ := slices.BinarySearchFunc(index, id, func(e scanEntry, id uint64) int {
+		if e.id <= id {
+			return -1
+		}
+		return 1
+	})
+	return i
 }

@@ -189,10 +189,9 @@ func TestDistributedStreamWindow(t *testing.T) {
 func TestStreamPageCapability(t *testing.T) {
 	type legacy struct {
 		distributedtxn.ParticipantStore
-		distributedtxn.ParticipantKeyScanner
 	}
 	m := distributedtxn.NewMemoryParticipantStore()
-	if distributedtxn.CanPageKeys(NewShardParticipantAdapter(legacy{m, m})) {
+	if distributedtxn.CanPageKeys(NewShardParticipantAdapter(legacy{m})) {
 		t.Fatal("adapter advertised unavailable pager")
 	}
 	if !distributedtxn.CanPageKeys(NewShardParticipantAdapter(m)) {

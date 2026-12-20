@@ -1588,113 +1588,6 @@ func (s *ReplicatedShardParticipantStore) scanParticipant(ctx context.Context, g
 
 	return participantScan{table, pkCols, resp}, nil
 }
-
-// ScanKeys implements distributedtxn.ParticipantKeyScanner by executing a
-// bounded SQL primary-key scan over shardservice RPC against the shard's RF3
-// leader.
-func (s *ReplicatedShardParticipantStore) ScanKeys(
-	ctx context.Context,
-	groupID uint64,
-	prefix []byte,
-) ([][]byte, error) {
-	page, err := s.scanParticipant(ctx, groupID, prefix, nil, 0)
-	if err != nil {
-		return nil, err
-	}
-	table, pkCols, resp := page.table, page.pkCols, page.resp
-	g := s.getOrCreateGroup(groupID)
-	seen := make(map[string]struct{}, len(resp.Rows))
-	keys := make([][]byte, 0, len(resp.Rows))
-
-	g.mu.Lock()
-	for _, row := range resp.Rows {
-		if len(pkCols) == 1 {
-			if len(row) == 0 || row[0].Null || len(row[0].Bytes) == 0 {
-				continue
-			}
-			pkStr, kind, decErr := decodeJSONPrimaryKeyCell(row[0].Bytes)
-			if decErr != nil {
-				continue
-			}
-			encoded := EncodeDistributedKey(table, pkStr)
-			kstr := string(encoded)
-			if _, dup := seen[kstr]; !dup {
-				seen[kstr] = struct{}{}
-				keys = append(keys, encoded)
-			}
-			ks := g.getOrCreateKey(encoded)
-			if kind != replicatedKeyKindUnknown {
-				g.setScalarKind(ks, kind)
-			}
-			continue
-		}
-		if len(row) < len(pkCols) {
-			continue
-		}
-		var scalars [distribution.KeyspaceWidth]distribution.Scalar
-		valid := true
-		for ci := range pkCols {
-			if row[ci].Null || len(row[ci].Bytes) == 0 {
-				valid = false
-				break
-			}
-			pkStr, kind, decErr := decodeJSONPrimaryKeyCell(row[ci].Bytes)
-			if decErr != nil {
-				valid = false
-				break
-			}
-			switch kind {
-			case replicatedKeyKindString:
-				scalars[ci] = distribution.NewString(pkStr)
-			case replicatedKeyKindNumber:
-				sc, numErr := distribution.NewNumber(pkStr)
-				if numErr != nil {
-					valid = false
-					break
-				}
-				scalars[ci] = sc
-			default:
-				valid = false
-			}
-			if !valid {
-				break
-			}
-		}
-		if !valid {
-			continue
-		}
-		orderedKey, encErr := encodeOrderedTupleKey(scalars[:len(pkCols)])
-		if encErr != nil {
-			continue
-		}
-		encoded := EncodeDistributedOrderedKey(table, orderedKey)
-		kstr := string(encoded)
-		if _, dup := seen[kstr]; !dup {
-			seen[kstr] = struct{}{}
-			keys = append(keys, encoded)
-		}
-		_ = g.getOrCreateKey(encoded)
-	}
-	// Include any keys tracked in local MVCC history (e.g., recently deleted keys
-	// that remain visible to an older REPEATABLE READ snapshot).
-	prefixStr := table + "\x00"
-	cur := g.seekHistory(prefixStr, nil)
-	for ks := cur.next(g, prefixStr); ks != nil; ks = cur.next(g, prefixStr) {
-		if err := ctx.Err(); err != nil {
-			g.mu.Unlock()
-			return nil, err
-		}
-		kstr := ks.history.key
-		if _, dup := seen[kstr]; !dup {
-			keys = append(keys, []byte(kstr))
-		}
-	}
-	g.mu.Unlock()
-
-	slices.SortFunc(keys, bytes.Compare)
-	return keys, nil
-}
-
 func tablePrimaryKeyColumn(pkPointer string) string {
 	if pkPointer == "" {
 		return "id"
@@ -3923,7 +3816,6 @@ func (s *ReplicatedShardParticipantStore) CleanupTxn(txnID uint64) {
 var (
 	_ distributedtxn.ParticipantStore       = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.SingleGroupCommitter   = (*ReplicatedShardParticipantStore)(nil)
-	_ distributedtxn.ParticipantKeyScanner  = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantKeyPager    = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantBatchReader = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantTxnCleaner  = (*ReplicatedShardParticipantStore)(nil)

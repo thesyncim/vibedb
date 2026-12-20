@@ -190,6 +190,55 @@ renews the lease. The lease check writes nothing, and a reopened journal
 starts a full lease. [The journal test](../../internal/distributedtxn/journal_test.go)
 covers this.
 
+### Read spans and phantoms
+
+Over a participant that validates spans, a serializable read-write
+transaction records each scan as a read span, not as the keys it
+returned. Commit validates the span the way it validates a point read:
+after the transaction's own intents are staged, no key inside the span
+may carry another transaction's intent or a version committed after the
+read timestamp. Before each page, the scan also marks the range at its
+read timestamp, so no insert can commit into it at or below that
+timestamp, where validation would not look. An insert into a scanned
+range is therefore a conflict, which closes write skew through phantoms.
+
+**Known defect:** the RF3 replicated participant does not validate spans
+yet. Its scans still record every key they read, and an insert into a
+range an RF3 transaction scanned is not detected at commit. The memory
+participant behind `ShardParticipantAdapter` validates spans.
+
+This is CockroachDB's refresh-span design fitted to vibedb's commit-time
+validation. The scan itself takes no lock and leaves no per-key mark, and
+validation runs once, at the same point as the point reads. A
+per-key lock or a gap lock on every scanned key (InnoDB's next-key
+locking) would write one lock per row.
+
+- A span is the range of keys one page covered, in the participant's
+  page order: the keys after the page's start cursor and at or before
+  its next cursor. Pages of one scan chain, so a scan of any length
+  leaves one span. A finished scan's span has an open end and also
+  covers keys inserted after the scan began, which are exactly the
+  phantoms. A scan stopped early by `LIMIT` covers only what it read.
+- Spans of the same prefix merge when they overlap or touch. They live
+  in the transaction workspace and spill with it, so the read set has no
+  fixed bound.
+- Keys a page returned are covered by its span and are not recorded
+  again, so they do not count toward `MaxKeys`. A scan that returns
+  nothing still records its span, and a recorded span stops an
+  uncertainty restart from moving the read timestamp under the scan.
+- Read-only and snapshot-isolation transactions record no spans.
+- A participant that validates spans implements `ReadSpanValidator`:
+  `MarkReadSpan` before each page and `ValidateReadSpans` at commit.
+  The memory participant marks the group's absent-key read timestamp
+  and validates by walking the span in insertion order. A group
+  whose reads include spans commits in one phase only through
+  `SingleGroupSpanCommitter`, otherwise in two.
+
+[`read_span_test.go`](../../internal/distributedtxn/read_span_test.go)
+records concurrent guarded inserts as a history and checks it with
+`histcheck.CheckSerializable`, which looks for cycles in the direct
+serialization graph, including predicate anti-dependencies.
+
 ## Limitations
 
 - Inside an explicit PostgreSQL transaction, an unsupported statement
@@ -225,6 +274,7 @@ covers this.
 | A lost gateway's record that no request meets is settled when another transaction resolves on the same anchor. | `TestLiveRF3AnchorTouchSettlesLostRecord` |
 | A stalled commit is push-aborted after its lease, and a commit survives the loss of its gateway. | `TestLiveRF3ReplicatedRecordPushAbortsStalledCommit`, `TestLiveRF3ReplicatedRecordCommitSurvivesGatewayLoss` |
 | A recovery pass that finds nothing to settle proposes nothing. | `TestLiveRF3ReplicatedRecordRecoveryIdleProposesNothing` |
+| An insert into a range another transaction scanned conflicts at commit, so the phantom write skew has no committed cycle. | `TestInteractivePhantomWriteSkewIsSerializable` and `TestInteractivePhantomWriteSkewConcurrentHistory` in [read_span_test.go](../../internal/distributedtxn/read_span_test.go) |
 | The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 
 ## Source map
