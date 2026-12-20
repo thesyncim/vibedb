@@ -144,3 +144,77 @@ func TestJournalExecutorResumesDurableIntentAfterRestart(t *testing.T) {
 		t.Fatalf("resumed response=%+v err=%v", response, executeErr)
 	}
 }
+
+type retryOnceActions struct {
+	code  ResultCode
+	calls int
+}
+
+func (a *retryOnceActions) ExecuteAction(_ context.Context, _ rafttransport.PeerIdentity, req Request) (Response, error) {
+	a.calls++
+	if a.calls == 1 {
+		return transientResponse(req, a.code), nil
+	}
+	return transientResponse(req, ResultAccepted), nil
+}
+
+func TestJournalTransientResultRemainsRetryable(t *testing.T) {
+	for _, code := range []ResultCode{ResultNotLeader, ResultRetry} {
+		for _, legacy := range []bool{false, true} {
+			path := filepath.Join(t.TempDir(), "control.journal")
+			limits := JournalLimits{MaxRecords: 1, MaxFileBytes: 8 << 20}
+			actions := &retryOnceActions{code: code}
+			open := func() *JournalExecutor {
+				j, err := OpenJournalExecutor(path, limits, actions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = j.Close() })
+				return j
+			}
+			req := testRequest()
+			j := open()
+			run := func(want ResultCode) Response {
+				got, err := j.ExecuteControl(t.Context(), rafttransport.PeerIdentity{}, req)
+				if err != nil || got.Code != want {
+					t.Fatalf("code=%d legacy=%v got %d,%v want %d", code, legacy, got.Code, err, want)
+				}
+				return got
+			}
+			reply := run(code)
+			key := stepKey{req.Operation, req.Step}
+			if j.records[key].response != nil {
+				t.Fatalf("cached transient %d", code)
+			}
+			if legacy {
+				// Older writers could persist a transient reply. The original intent
+				// must still reject conflicting payloads and accept a later result.
+				frame, err := AppendResponse(nil, &reply)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = j.appendEntry(journalResult, key, sha256.Sum256(frame), frame); err != nil {
+					t.Fatal(err)
+				}
+				if err = j.Close(); err != nil {
+					t.Fatal(err)
+				}
+				j = open()
+			}
+			conflict := req
+			conflict.Payload = []byte(`{"changed":true}`)
+			if _, err := j.ExecuteControl(t.Context(), rafttransport.PeerIdentity{}, conflict); !errors.Is(err, ErrJournalConflict) {
+				t.Fatal(err)
+			}
+			run(ResultAccepted)
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j = open()
+			run(ResultAccepted)
+			if actions.calls != 2 {
+				t.Fatal(actions.calls)
+			}
+		}
+	}
+}

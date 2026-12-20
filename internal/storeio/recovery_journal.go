@@ -2101,20 +2101,24 @@ func (rj *RecoveryJournal) scanTail() error {
 	if rj.nextSequence == 0 {
 		return nil
 	}
-	// A fresh or fully recycled journal begins with a zeroed preallocated
-	// region. Bad magic is already the format's authoritative truncatable-tail
-	// marker, so prove that case from the first word before materializing the
-	// complete bounded region. Read-only opens and clean checkpoints therefore
-	// do not allocate Capacity bytes merely to rediscover an empty log.
-	if _, err := readFullAt(
-		rj.file, rj.scratch[:4], recoveryJournalRegionStart,
-	); err != nil {
+	// Only skip decoding when both layouts have zero lengths and an
+	// all-zero (therefore invalid) checksum/complement pair. A zero
+	// magic alone can belong to a checksum-valid foreign record.
+	const probeSize = RecoveryJournalRecordPrefixSize + RecoveryJournalRecordTrailerSize
+	prefix := rj.scratch[:probeSize]
+	if _, err := readFullAt(rj.file, prefix, recoveryJournalRegionStart); err != nil {
 		return err
 	}
-	if binary.LittleEndian.Uint32(rj.scratch[:4]) == 0 {
+	if [probeSize]byte(prefix) == [probeSize]byte{} {
 		return nil
 	}
 	var stream recoveryRecordStream
+	return rj.walkRecords(&stream, true, 0, nil)
+}
+
+// Opening and replay must agree on every accepted record and on the
+// truncatable tail. Only opening installs the validated append position.
+func (rj *RecoveryJournal) walkRecords(stream *recoveryRecordStream, restoreCursor bool, baseGeneration uint64, fn func(RecoveryRecord) error) error {
 	if err := stream.open(rj.file, rj.header.Capacity); err != nil {
 		return err
 	}
@@ -2153,11 +2157,19 @@ func (rj *RecoveryJournal) scanTail() error {
 		if cursor+uint64(padded) > rj.header.Capacity {
 			break
 		}
+		if !restoreCursor && rec.Generation > baseGeneration {
+			if err := fn(rec); err != nil {
+				return err
+			}
+		}
 		cursor += uint64(padded)
 		sequence++
 		if sequence == 0 {
 			break
 		}
+	}
+	if !restoreCursor {
+		return nil
 	}
 	rj.cursor = cursor
 	rj.nextSequence = sequence
@@ -3000,58 +3012,7 @@ func (rj *RecoveryJournal) Replay(baseGeneration uint64, fn func(RecoveryRecord)
 	}
 	stream := recoveryRecordStream{buffer: rj.replayScratch.take()}
 	defer func() { rj.replayScratch.put(stream.buffer) }()
-	if err := stream.open(rj.file, rj.header.Capacity); err != nil {
-		return err
-	}
-	cursor := uint64(0)
-	sequence := rj.header.BaseSequence + 1
-	family := recoveryRecordFamilyEmpty
-	deltaEndGeneration := rj.header.BaseGeneration
-	var atomicLastGeneration uint64
-	var atomicLastKind uint16
-	conditionalChain := recoveryConditionalChain{}
-	for cursor < rj.header.Capacity {
-		rec, padded, err := stream.record(
-			cursor, rj.header.SectorSize, sequence,
-		)
-		if err != nil {
-			if errors.Is(err, errRecoveryJournalTruncatableTail) {
-				// A framing/checksum-invalid tail is consistent with an incomplete or
-				// reordered append. Everything before it was individually sync-fenced.
-				break
-			}
-			return err
-		}
-		if err := validateRecoveryRecord(rec); err != nil {
-			return err
-		}
-		family, deltaEndGeneration, atomicLastGeneration, atomicLastKind, err =
-			validateRecoveryRecordInWindow(
-				rec, rj.header.BaseGeneration, family, deltaEndGeneration,
-				atomicLastGeneration, atomicLastKind,
-			)
-		if err != nil {
-			return err
-		}
-		conditionalChain, err = conditionalChain.advance(rec)
-		if err != nil {
-			return err
-		}
-		if cursor+uint64(padded) > rj.header.Capacity {
-			break
-		}
-		if rec.Generation > baseGeneration {
-			if err := fn(rec); err != nil {
-				return err
-			}
-		}
-		cursor += uint64(padded)
-		sequence++
-		if sequence == 0 {
-			break
-		}
-	}
-	return nil
+	return rj.walkRecords(&stream, false, baseGeneration, fn)
 }
 
 // Close closes the underlying journal file.

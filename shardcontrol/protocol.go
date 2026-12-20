@@ -77,6 +77,12 @@ const (
 	ResultNotLeader
 )
 
+// Retryable reports whether the same request may run again without
+// changing its step identity. These replies never complete a durable intent.
+func (code ResultCode) Retryable() bool {
+	return code == ResultRetry || code == ResultNotLeader
+}
+
 // Fence binds the request to exact catalog and replicated-state authorities.
 // Zero in any field is invalid; controllers cannot submit an unfenced action.
 type Fence struct {

@@ -167,7 +167,7 @@ func (router *RoutedShardControl) ExecuteShardControl(
 		if response.Operation != request.Operation || response.Step != request.Step {
 			return shardcontrol.Response{}, fmt.Errorf("%w: response names another step: %w", ErrShardControlRoute, shardcontrol.ErrWire)
 		}
-		if response.Code == shardcontrol.ResultNotLeader || response.Code == shardcontrol.ResultRetry {
+		if response.Code.Retryable() {
 			if response.Code == shardcontrol.ResultNotLeader {
 				sawNotLeader = true
 			}

@@ -53,6 +53,12 @@ proof of cancellation from the catalog.
 
 ### Recovering a lost reply
 
+The controller records an intent before executing a step. A retry or
+wrong-leader reply leaves that intent open, even when replaying an older
+journal. Retry with the same operation, step and request. Changing the
+request under the same identity is a conflict. Once a terminal reply is
+durable, the controller returns it without performing the action again.
+
 The node executing an ownership change or retirement records the operation,
 step, group, allocation, command fence, member and store. Retirement adds
 the removal term. The node supplies its current runtime incarnation and,

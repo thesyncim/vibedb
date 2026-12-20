@@ -406,7 +406,9 @@ on a 512-byte journal.
 
 Replay only the contiguous valid prefix. A torn final append contributes
 no partial batch. Do not skip ahead to a later magic string. A valid
-checksum on an unknown record kind is a format error.
+checksum on an unknown record kind or invalid magic is a format error.
+Opening the journal and replaying it use the same record validation.
+Zero magic alone does not establish that the journal is empty.
 
 ### Resolve a cross-table decision
 

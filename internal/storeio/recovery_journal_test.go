@@ -1194,3 +1194,32 @@ func TestRecoveryJournalOrderedSplit(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryJournalZeroMagicAuthenticatedRecord(t *testing.T) {
+	rj, path := createTestJournal(t, 2<<20)
+	defer rj.Close()
+	appendPut(t, rj, 2, "k", "v")
+	var buf [RecoveryJournalRecordPrefixSize + 2 + RecoveryJournalRecordTrailerSize]byte
+	if _, err := rj.file.ReadAt(buf[:], recoveryJournalRegionStart); err != nil {
+		t.Fatal(err)
+	}
+	clear(buf[:4])
+	end := len(buf) - RecoveryJournalRecordTrailerSize
+	sum := PageChecksum(buf[:end])
+	binary.LittleEndian.PutUint32(buf[end:], sum)
+	binary.LittleEndian.PutUint32(buf[end+4:], ^sum)
+	if _, err := rj.file.WriteAt(buf[:], recoveryJournalRegionStart); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.Replay(1, func(RecoveryRecord) error { t.Fatal("unexpected replay"); return nil }); !errors.Is(err, ErrRecoveryJournalRecord) {
+		t.Fatalf("replay: %v", err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := OpenRecoveryJournal(f); !errors.Is(err, ErrRecoveryJournalRecord) {
+		t.Fatalf("open: %v", err)
+	}
+}

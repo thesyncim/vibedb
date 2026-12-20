@@ -182,7 +182,11 @@ func (executor *JournalExecutor) replay(entry []byte) error {
 			sha256.Sum256(payload) != digest || record == nil || record.response != nil {
 			return ErrJournalConflict
 		}
-		record.response = bytes.Clone(payload)
+		// Older writers persisted transient replies. Validate them like
+		// any result but leave the original intent open for takeover.
+		if !response.Code.Retryable() {
+			record.response = bytes.Clone(payload)
+		}
 	default:
 		return ErrWire
 	}
@@ -246,6 +250,9 @@ func (executor *JournalExecutor) ExecuteControl(
 	if response.Operation != request.Operation || response.Step != request.Step || !validResponse(&response) {
 		return Response{}, ErrWire
 	}
+	if response.Code.Retryable() {
+		return response, nil
+	}
 	responseFrame, err := AppendResponse(nil, &response)
 	if err != nil {
 		return Response{}, err
@@ -254,7 +261,7 @@ func (executor *JournalExecutor) ExecuteControl(
 	if err = executor.appendEntry(journalResult, key, responseDigest, responseFrame); err != nil {
 		return Response{}, err
 	}
-	record.response = bytes.Clone(responseFrame)
+	record.response = responseFrame
 	return response, nil
 }
 
