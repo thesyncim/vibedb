@@ -3259,7 +3259,7 @@ type spillRun struct {
 type spillManager struct {
 	batch        [2]*groupBatch
 	phase        int
-	groupWriter  *bufio.Writer
+	output       *spillOutput
 	dir          string
 	files        map[string]struct{}
 	columns      []planColumn
@@ -3341,14 +3341,38 @@ func (w *spillQuotaWriter) Write(src []byte) (int, error) {
 	return n, err
 }
 
+// A manager writes one run at a time. Allocate the writer only on first
+// spill and reset its budget after each merge changes the live byte count.
+type spillOutput struct {
+	buf   *bufio.Writer
+	quota spillQuotaWriter
+}
+
 func (s *spillManager) writer(file *os.File) io.Writer {
 	if s.limit < 0 && s.cancel == nil {
 		return file
 	}
-	return &spillQuotaWriter{
+	if s.output == nil {
+		s.output = new(spillOutput)
+	}
+	s.output.quota = spillQuotaWriter{
 		dst: file, remaining: max(s.limit-s.live, 0), limit: s.limit,
 		cancel: s.cancel,
 	}
+	return &s.output.quota
+}
+
+func (s *spillManager) runWriter(f *os.File, size int) *bufio.Writer {
+	if s.output == nil {
+		s.output = new(spillOutput)
+	}
+	dst := s.writer(f)
+	if s.output.buf == nil {
+		s.output.buf = bufio.NewWriterSize(dst, size)
+	} else {
+		s.output.buf.Reset(dst)
+	}
+	return s.output.buf
 }
 
 func (s *spillManager) create(pattern string) (*os.File, error) {
@@ -3469,7 +3493,7 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := bufio.NewWriterSize(s.writer(f), 64<<10)
+	w := s.runWriter(f, 64<<10)
 	if _, err := w.Write(spillRowsMagic[:]); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
@@ -3499,16 +3523,6 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 // so every caller either clears that index immediately after a success or is
 // abandoning the execution on a failure. Sorting a copy instead would cost one
 // allocation per spill for a frontier the caller is about to drop anyway.
-// Only one run is written at a time by a manager.
-func (s *spillManager) newGroupWriter(f *os.File) *bufio.Writer {
-	if s.groupWriter == nil {
-		s.groupWriter = bufio.NewWriterSize(s.writer(f), 16<<10)
-	} else {
-		s.groupWriter.Reset(s.writer(f))
-	}
-	return s.groupWriter
-}
-
 func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if err := cancellationError(s.cancel); err != nil {
 		return spillRun{}, err
@@ -3528,7 +3542,7 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := s.newGroupWriter(f)
+	w := s.runWriter(f, 16<<10)
 	if _, err := w.Write(spillGroupsMagic[:]); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
@@ -3653,7 +3667,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := bufio.NewWriterSize(s.writer(f), 64<<10)
+	w := s.runWriter(f, 64<<10)
 	if _, err := w.Write(spillRowsMagic[:]); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
@@ -3691,30 +3705,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 }
 
 func (s *spillManager) reduceRowRuns(p *plan, runs []spillRun) ([]spillRun, error) {
-	for len(runs) > maxSpillFanIn {
-		if err := cancellationError(s.cancel); err != nil {
-			return nil, err
-		}
-		next := make([]spillRun, 0, (len(runs)+maxSpillFanIn-1)/maxSpillFanIn)
-		for start := 0; start < len(runs); start += maxSpillFanIn {
-			if err := cancellationCheckpoint(s.cancel, start/maxSpillFanIn); err != nil {
-				return nil, err
-			}
-			end := min(start+maxSpillFanIn, len(runs))
-			merged, err := s.mergeRowRuns(p, runs[start:end])
-			if err != nil {
-				return nil, err
-			}
-			for _, run := range runs[start:end] {
-				if err := s.remove(run); err != nil {
-					return nil, err
-				}
-			}
-			next = append(next, merged)
-		}
-		runs = next
-	}
-	return runs, nil
+	return s.reduceRuns(runs, func(batch []spillRun) (spillRun, error) { return s.mergeRowRuns(p, batch) })
 }
 
 func (s *spillManager) readMergedRows(
@@ -3957,7 +3948,7 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := s.newGroupWriter(f)
+	w := s.runWriter(f, 16<<10)
 	if _, err := w.Write(spillGroupsMagic[:]); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
@@ -3979,27 +3970,35 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 }
 
 func (s *spillManager) reduceGroupRuns(runs []spillRun) ([]spillRun, error) {
+	return s.reduceRuns(runs, s.mergeGroupRuns)
+}
+
+// reduceRuns consumes runs. Each output replaces an already consumed input
+// so later batches remain intact. A singleton needs no rewrite or extra quota.
+func (s *spillManager) reduceRuns(runs []spillRun, merge func([]spillRun) (spillRun, error)) ([]spillRun, error) {
 	for len(runs) > maxSpillFanIn {
-		if err := cancellationError(s.cancel); err != nil {
-			return nil, err
-		}
-		next := make([]spillRun, 0, (len(runs)+maxSpillFanIn-1)/maxSpillFanIn)
+		next := runs[:0]
 		for start := 0; start < len(runs); start += maxSpillFanIn {
-			if err := cancellationCheckpoint(s.cancel, start/maxSpillFanIn); err != nil {
+			if err := cancellationError(s.cancel); err != nil {
 				return nil, err
 			}
-			end := min(start+maxSpillFanIn, len(runs))
-			merged, err := s.mergeGroupRuns(runs[start:end])
+			batch := runs[start:min(start+maxSpillFanIn, len(runs))]
+			if len(batch) == 1 {
+				next = append(next, batch[0])
+				break
+			}
+			merged, err := merge(batch)
 			if err != nil {
 				return nil, err
 			}
-			for _, run := range runs[start:end] {
+			for _, run := range batch {
 				if err := s.remove(run); err != nil {
 					return nil, err
 				}
 			}
 			next = append(next, merged)
 		}
+		clear(runs[len(next):])
 		runs = next
 	}
 	return runs, nil
