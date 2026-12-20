@@ -37,6 +37,13 @@ coordinator takes a global MVCC `ReadCut` using hybrid logical clocks
 and [chooses a commit time](reads-and-time.md#transaction-commit-timestamp)
 before validating serializable reads. If recording an abort fails, it
 checks the decision store and leaves unresolved intents for recovery.
+If a reader encounters an expired intent after a routing change, the
+group holding it may be missing from the original participant list.
+Recovery checks the winning decision before releasing that intent. If a
+commit beat the attempted abort, recovery uses the commit's release
+timestamp. It marks the decision resolved only after every listed group
+and the additional observed group have accepted the release.
+
 See [transaction handling](../transactions.md) for Go examples.
 
 ## Fused commit protocol
