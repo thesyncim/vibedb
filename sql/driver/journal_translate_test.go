@@ -329,6 +329,14 @@ func benchmarkColumnarCommitOnly(b *testing.B, unrelated int) {
 }
 
 func TestColumnarAcknowledgedCheckpointInGroup(t *testing.T) {
+	testAcknowledgedCheckpointInGroup(t, " USING columnar")
+}
+
+func TestRowAcknowledgedCheckpointInGroup(t *testing.T) {
+	testAcknowledgedCheckpointInGroup(t, "")
+}
+
+func testAcknowledgedCheckpointInGroup(t *testing.T, layout string) {
 	ctx := t.Context()
 	s := pagedProcedureSession(t, true, 0)
 	exec := func(q string) {
@@ -337,9 +345,8 @@ func TestColumnarAcknowledgedCheckpointInGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"left_items", "right_items"} {
-		exec("CREATE TABLE " + name + " (id BIGINT PRIMARY KEY) USING columnar")
-	}
+	exec("CREATE TABLE left_items (id BIGINT PRIMARY KEY)" + layout)
+	exec("CREATE TABLE right_items (id BIGINT PRIMARY KEY) USING columnar")
 	var c JournalCursor
 	if err := c.Stage(ctx, s, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
 		t.Fatal(err)
@@ -364,7 +371,7 @@ func TestColumnarAcknowledgedCheckpointInGroup(t *testing.T) {
 	if left == nil || left.pos.Offset == 0 {
 		t.Fatal("no left journal")
 	}
-	before := left.columnar.replica
+	before := left.image.replica
 	if err := left.table.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -373,12 +380,12 @@ func TestColumnarAcknowledgedCheckpointInGroup(t *testing.T) {
 	}
 	exec("INSERT INTO right_items (id) VALUES (1)")
 	read()
-	if left.pos.Offset != 0 || left.columnar.replica != before {
+	if left.pos.Offset != 0 || left.image.replica != before {
 		t.Fatal("checkpoint advanced the replica")
 	}
 	exec("INSERT INTO left_items (id) VALUES (2)")
 	read()
-	if left.columnar.replica.Sequence != before.Sequence+1 {
+	if left.image.replica.Sequence != before.Sequence+1 {
 		t.Fatal("lost subsequent mutation")
 	}
 }
@@ -412,5 +419,59 @@ func BenchmarkColumnarPairBound(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		insert()
+	}
+}
+
+// The fast reader acknowledges the first row before Flush. The next two
+// writes straddle that checkpoint and must land at contiguous mirror offsets.
+func TestRowJournalCheckpointPending(t *testing.T) {
+	ctx := t.Context()
+	s := pagedProcedureSession(t, true, 0)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := s.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var c JournalCursor
+	if err := c.Stage(ctx, s, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	m := &c.members[0]
+	exec("INSERT INTO cursor_input (id) VALUES (1)")
+	name, off, b, err := c.Read(ctx)
+	if err != nil || name != m.file || off != m.pos.FileOffset() || len(b) == 0 {
+		t.Fatal(name, off, len(b), err)
+	}
+	c.Advance()
+	exec("INSERT INTO cursor_input (id) VALUES (2)")
+	if err := m.table.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if m.table.ImagePosition().Offset != 0 {
+		t.Fatal("expected journal recycle")
+	}
+	for i := 3; i <= 4; i++ {
+		exec(fmt.Sprintf("INSERT INTO cursor_input (id) VALUES (%d)", i))
+		before := m.image.replica
+		name, _, b, err = c.Read(ctx)
+		if err != nil || name != "" || len(b) == 0 {
+			t.Fatal(name, len(b), err)
+		}
+		d := storeio.ImageDelta(b)
+		file, at, _, raw, err := d.Take()
+		if err != nil || string(file) != m.file || at != before.FileOffset() || len(d) != 0 {
+			t.Fatal(string(file), at, len(d), err)
+		}
+		var decoder storeio.ImageDecoder
+		rows, err := decoder.ImageRows(nil, before.Header, raw, storeio.TxnMarkerHeader{}, nil)
+		if err != nil || len(rows) != 5-i {
+			t.Fatal(len(rows), err)
+		}
+		c.Advance()
+		if m.image.replica.Offset != before.Offset+uint64(len(raw)) {
+			t.Fatal("mirror offset drift")
+		}
 	}
 }

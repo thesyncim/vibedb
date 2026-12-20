@@ -268,3 +268,50 @@ func BenchmarkImageAcknowledgedCheckpoint(b *testing.B) {
 		}
 	}
 }
+
+func TestImageRowCheckpointKeyedRecords(t *testing.T) {
+	r, _, _ := imageBatchFixture(t, 1)
+	p := r.Position()
+	var s ImageSplit
+	defer s.Close()
+	s.Acknowledge(p)
+	key := []byte("key")
+	if _, err := r.Append(RecoveryRecordKindPut, p.Generation+1, key, []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	gen := r.LiveEndGeneration()
+	s.CaptureCheckpoint(r, gen)
+	if err := r.Recycle(gen, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Confirm(r, gen)
+	if _, err := r.Append(RecoveryRecordKindDelete, gen+1, key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	var d ImageDelta
+	got, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{})
+	if err != nil || got.Sequence != p.Sequence+2 {
+		t.Fatal(got, err)
+	}
+	_, off, _, raw, err := d.Take()
+	if err != nil || off != p.FileOffset() {
+		t.Fatal(off, err)
+	}
+	var decoder ImageDecoder
+	rows, err := decoder.ImageRows(nil, p.Header, raw, TxnMarkerHeader{}, nil)
+	if err != nil || len(rows) != 2 || !bytes.Equal(rows[0].Key, key) || !bytes.Equal(rows[0].Value, []byte("value")) || rows[1].Kind != RecoveryRecordKindDelete || !bytes.Equal(rows[1].Key, key) {
+		t.Fatal(rows, err)
+	}
+	stale := p
+	stale.Generation--
+	d = d[:0]
+	if _, err := s.Append(&d, r, "items", p, stale, TxnMarkerHeader{}); err != ErrJournalGap {
+		t.Fatal("translated a keyed record across generation mismatch", err)
+	}
+}

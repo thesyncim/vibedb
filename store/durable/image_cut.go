@@ -122,7 +122,7 @@ func (t *Table) AppendImage(dst *storeio.ImageDelta, name string, p storeio.Reco
 // performs the normal teardown when the last connection releases the owner.
 func (t *Table) RetireImageWriter() { t.closed = true }
 
-// TrackImageSplits enables bounded retention for the newest columnar image
+// TrackImageSplits enables bounded retention for the newest image
 // cursor. Older cursors can still fall back to a fresh image at a gap.
 func (t *Table) TrackImageSplits() *storeio.ImageSplit {
 	s := new(storeio.ImageSplit)

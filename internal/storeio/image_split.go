@@ -499,6 +499,12 @@ func appendImageBatches(data []byte, source uint64, end RecoveryPosition, dst *R
 			return ErrJournalGap
 		}
 		switch rec.Kind {
+		case RecoveryRecordKindPut, RecoveryRecordKindDelete:
+			// A row checkpoint preserves logical generations. A structural
+			// translation would require rewriting the keyed record checksum.
+			if source != dst.Generation {
+				return ErrJournalGap
+			}
 		case RecoveryRecordKindBatch:
 		case RecoveryRecordKindConditionalBatch:
 			if bindings == nil || !bindings.translate(dst.Header, rec, dst.Generation+1) {

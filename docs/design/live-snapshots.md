@@ -216,11 +216,12 @@ still too little room for an incoming journal, the publisher verifies
 each record and packs it directly into the frame. This uses reusable
 64 KiB buffers plus space for a single record if it is larger.
 
-For columnar splits, the publisher can translate retained records and
-live writes directly into the same packed entry. It verifies the sequence
-and generation at every split boundary. A retry reads the original bytes
-from memory or the private spill file. Conditional records still need a
-matching decision in the same cut.
+For row and columnar checkpoints and columnar leaf splits, the publisher
+can translate retained records and live writes into the same packed entry.
+It verifies the sequence and generation at every boundary. A checkpoint
+keeps the generation unchanged. A leaf split adds one generation on the
+source. A retry reads the original bytes from memory or the private spill
+file. Conditional records still need a matching decision in the same cut.
 
 Each destination journal must have room for the decoded records.
 For a regular frame, restore uses one additional 64 KiB decode buffer. The change reader can retain one

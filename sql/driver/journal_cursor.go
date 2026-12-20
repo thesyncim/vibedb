@@ -36,7 +36,7 @@ type JournalCursor struct {
 	overflow           JournalOverflowWriter
 }
 
-type columnarImage struct {
+type journalImage struct {
 	split                *storeio.ImageSplit
 	replica, nextReplica storeio.RecoveryPosition
 }
@@ -45,7 +45,7 @@ type journalMember struct {
 	tracked              *table
 	table                *durable.Table
 	file                 string
-	columnar             *columnarImage
+	image                *journalImage
 	pos                  storeio.RecoveryPosition
 	after                storeio.RecoveryPosition
 	generation           uint64
@@ -56,8 +56,11 @@ type journalMember struct {
 func (c *JournalCursor) Close() {
 	c.releaseSpool()
 	for i := range c.members {
-		if t := c.members[i].tracked; t != nil {
-			c.members[i].table.StopImageSplits(c.members[i].columnar.split)
+		m := &c.members[i]
+		if m.image != nil {
+			m.table.StopImageSplits(m.image.split)
+		}
+		if t := m.tracked; t != nil {
 			t.columnarCursors.Add(-1)
 		}
 	}
@@ -82,22 +85,26 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 		return e
 	}
 	*c = JournalCursor{db: d, epoch: d.layoutEpoch.Load(), revision: rev, pending: -1, marker: d.txnLog.ImageMarkerPosition()}
+	c.members = make([]journalMember, 0, len(d.tables))
+	c.order = make([]*durable.Table, 0, len(d.tables))
+	images := make([]journalImage, len(d.tables))
 	for name, t := range d.tables {
 		if t.collection == nil {
 			continue
 		}
 		var tracked *table
 		pos := t.collection.ImagePosition()
-		var columnar *columnarImage
+		image := &images[len(c.members)]
+		image.split = t.collection.TrackImageSplits()
+		image.replica = pos
+		image.split.Acknowledge(pos)
 		if t.isColumnar() {
 			tracked = t
-			columnar = &columnarImage{split: t.collection.TrackImageSplits(), replica: pos}
-			columnar.split.Acknowledge(pos)
 			t.columnarCursors.Add(1)
 		}
 		c.order = append(c.order, t.collection)
 		file := filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))
-		c.members = append(c.members, journalMember{tracked: tracked, columnar: columnar, table: t.collection, file: file, pos: pos, generation: t.collection.Generation()})
+		c.members = append(c.members, journalMember{tracked: tracked, image: image, table: t.collection, file: file, pos: pos, generation: t.collection.Generation()})
 	}
 	return nil
 }
@@ -149,6 +156,11 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 		return
 	}
 	m := &c.members[changed]
+	// After a checkpoint the source and mirror append at different
+	// offsets. Keep translating until a new seed aligns their journals.
+	if m.image != nil && m.image.replica != m.pos {
+		return c.readGroup(ctx)
+	}
 	if m.pos.Generation != m.generation {
 		return "", 0, nil, storeio.ErrJournalGap
 	}
@@ -200,9 +212,9 @@ func (c *JournalCursor) Advance() {
 		for i := range c.members {
 			m := &c.members[i]
 			m.pos = m.after
-			if col := m.columnar; col != nil {
-				col.replica = col.nextReplica
-				col.split.Acknowledge(m.pos)
+			if image := m.image; image != nil {
+				image.replica = image.nextReplica
+				image.split.Acknowledge(m.pos)
 			}
 			m.generation = m.tableGenerationAtCut
 		}
@@ -212,6 +224,10 @@ func (c *JournalCursor) Advance() {
 	}
 	m := &c.members[c.pending]
 	m.pos, m.generation = c.next, c.next.Generation
+	if m.image != nil {
+		m.image.replica = c.next
+		m.image.split.Acknowledge(c.next)
+	}
 	c.pending = -1
 }
 
@@ -351,8 +367,8 @@ type JournalOverflowWriter interface {
 func (c *JournalCursor) SetOverflowWriter(w JournalOverflowWriter) { c.overflow = w }
 
 func (m *journalMember) translates(after storeio.RecoveryPosition) bool {
-	col := m.columnar
-	return col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != after.Header.BaseGeneration)
+	image := m.image
+	return image != nil && (image.replica != m.pos || m.pos.Header.BaseGeneration != after.Header.BaseGeneration)
 }
 
 // Count ordinary entries from positions. Only translated and individually
@@ -371,9 +387,9 @@ func (c *JournalCursor) directSize() (int, bool, error) {
 		var n uint64
 		if m.translates(after) {
 			translated = true
-			col := m.columnar
-			if _, err := m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split, c.nextMarker.Header); err != nil {
-				if errors.Is(err, storeio.ErrJournalGap) {
+			image := m.image
+			if _, err := m.table.AppendSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header); err != nil {
+				if m.table.IsColumnar() && errors.Is(err, storeio.ErrJournalGap) {
 					err = ErrColumnarImageChanged
 				}
 				return 0, false, err
@@ -482,9 +498,9 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 	for i := range c.members {
 		m := &c.members[i]
 		m.after = m.table.ImagePosition()
-		col := m.columnar
-		if col != nil {
-			col.nextReplica = col.replica
+		image := m.image
+		if image != nil {
+			image.nextReplica = image.replica
 		}
 		m.tableGenerationAtCut = m.table.Generation()
 		if m.after == m.pos && m.tableGenerationAtCut == m.generation {
@@ -498,16 +514,16 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 		}
 		if m.translates(m.after) {
 			var err error
-			col.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split, c.nextMarker.Header)
+			image.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header)
 			if err != nil {
-				if errors.Is(err, storeio.ErrJournalGap) {
+				if m.table.IsColumnar() && errors.Is(err, storeio.ErrJournalGap) {
 					return ErrColumnarImageChanged
 				}
 				return err
 			}
 		} else {
-			if col != nil {
-				col.nextReplica = m.after
+			if image != nil {
+				image.nextReplica = m.after
 			}
 			// Ordinary appends are independent of split decisions. Give them
 			// the full entry budget even when a large marker precedes them.

@@ -43,10 +43,13 @@ reconnect. By default all three voters run on the candidate host. You can
   publisher has yet to acknowledge. A caught-up cursor needs only the
   split boundaries. The publisher verifies sequences, checksums and
   split generations before it sends the batches.
-- An ordinary columnar checkpoint can recycle the source journal
+- An ordinary row or columnar checkpoint can recycle the source journal
   without losing pending batches. When the checkpoint covers the exact
-  journal tip, the cursor keeps those batches until the publisher
+  journal tip, the newest local cursor keeps those records until the publisher
   acknowledges them. A poll can replay them even before the next write.
+  After recycling, the publisher appends at the mirror’s previous end.
+  The source can start writing at offset zero without overwriting
+  earlier changes at the destination.
   If the publisher already copied every write, a cut for another table
   accepts the confirmed checkpoint without sending those writes again.
   A missing or mismatched boundary still requires a new seed.
