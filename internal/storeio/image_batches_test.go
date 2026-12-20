@@ -232,7 +232,7 @@ func TestImageSplitRequiresVerifiedBatches(t *testing.T) {
 			case "wrong-end":
 				limit.Sequence++
 			}
-			err := appendImageBatches(data, source, limit, &dst)
+			err := appendImageBatches(data, source, limit, &dst, nil)
 			if fault != "valid" {
 				if err == nil {
 					t.Fatal("invalid split accepted")
@@ -245,7 +245,7 @@ func TestImageSplitRequiresVerifiedBatches(t *testing.T) {
 			// A second scan checks the translated checksums and generations.
 			from := p
 			from.Generation = 10
-			if err := appendImageBatches(data, 10, dst, &from); err != nil || from != dst {
+			if err := appendImageBatches(data, 10, dst, &from, nil); err != nil || from != dst {
 				t.Fatal(from, err)
 			}
 		})
@@ -276,7 +276,7 @@ func TestImageSplitLateAcknowledgement(t *testing.T) {
 	write()
 	cut := r.Position()
 	var d ImageDelta
-	replica, err := s.Append(&d, r, "items", p, p)
+	replica, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,12 +288,12 @@ func TestImageSplitLateAcknowledgement(t *testing.T) {
 	write()
 	s.Acknowledge(cut)
 	d = d[:0]
-	next, err := s.Append(&d, r, "items", cut, replica)
+	next, err := s.Append(&d, r, "items", cut, replica, TxnMarkerHeader{})
 	if err != nil || next.Generation != replica.Generation+3 || next.Sequence != cut.Sequence+3 || len(s.windows) != 2 || s.windows[0].start != cut.Offset {
 		t.Fatal(next, err, s.windows)
 	}
 	s.windows[1].base++
-	if _, err := s.Append(&d, r, "items", cut, replica); err != ErrJournalGap {
+	if _, err := s.Append(&d, r, "items", cut, replica, TxnMarkerHeader{}); err != ErrJournalGap {
 		t.Fatal("broken boundary accepted", err)
 	}
 }
@@ -343,7 +343,7 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 			replica := p
 			replica.Header.Capacity = 4 << 20
 			if mode == "unavailable" {
-				if _, err := s.Append(&d, r, "items", p, replica); err != ErrJournalGap || s.file != nil {
+				if _, err := s.Append(&d, r, "items", p, replica, TxnMarkerHeader{}); err != ErrJournalGap || s.file != nil {
 					t.Fatal("missing scratch accepted", err)
 				}
 				return
@@ -364,7 +364,7 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 				}
 			case "late-ack":
 				cut := r.Position()
-				next, err := s.Append(&d, r, "items", p, replica)
+				next, err := s.Append(&d, r, "items", p, replica, TxnMarkerHeader{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -385,12 +385,12 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 				d = d[:0]
-				if _, err := s.Append(&d, r, "items", cut, next); err != nil {
+				if _, err := s.Append(&d, r, "items", cut, next, TxnMarkerHeader{}); err != nil {
 					t.Fatal(err)
 				}
 				s.Acknowledge(r.Position())
 			case "ack":
-				next, err := s.Append(&d, r, "items", p, replica)
+				next, err := s.Append(&d, r, "items", p, replica, TxnMarkerHeader{})
 				if err != nil || next.Sequence != r.Position().Sequence || next.Generation != r.LiveEndGeneration()-3 {
 					t.Fatal(next, err)
 				}
@@ -403,7 +403,7 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 				} else if _, err := f.WriteAt([]byte{0xff}, 0); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.Append(&d, r, "items", p, replica); err != ErrJournalGap {
+				if _, err := s.Append(&d, r, "items", p, replica, TxnMarkerHeader{}); err != ErrJournalGap {
 					t.Fatal("damaged scratch accepted", err)
 				}
 				s.Close()
@@ -426,7 +426,7 @@ func TestImageSplitReclaimBeforeConfirm(t *testing.T) {
 			replica := p
 			replica.Header.Capacity = 4 << 20
 			var d ImageDelta
-			next, err := s.Append(&d, r, "items", p, replica)
+			next, err := s.Append(&d, r, "items", p, replica, TxnMarkerHeader{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -456,7 +456,7 @@ func TestImageSplitReclaimBeforeConfirm(t *testing.T) {
 				t.Fatal(err)
 			}
 			d = d[:0]
-			end, err := s.Append(&d, r, "items", cut, next)
+			end, err := s.Append(&d, r, "items", cut, next, TxnMarkerHeader{})
 			if err != nil || end.Sequence != next.Sequence+uint64(extra)+1 || end.Generation != next.Generation+uint64(extra)+1 {
 				t.Fatal(end, err)
 			}
@@ -506,6 +506,70 @@ func BenchmarkImageSplitReclaim(b *testing.B) {
 					s.Close()
 					b.Fatal("spill not reclaimed")
 				}
+			}
+		})
+	}
+}
+
+func TestSplitBindingsVerifyOriginalDecision(t *testing.T) {
+	raw, refs := imageDecisionFixture(t, 2)
+	marker := TxnMarkerHeader{MarkerID: [16]byte{3}, Epoch: 4}
+	h := RecoveryJournalHeader{StoreID: refs[1].StoreID, JournalID: refs[1].JournalID}
+	rec := RecoveryRecord{Generation: 2, Conditional: RecoveryConditionalHeader{TxnID: 1, MarkerID: marker.MarkerID, MarkerEpoch: marker.Epoch}}
+	for _, fault := range []string{"epoch", "marker", "generation", "txn", "store", "journal", "corrupt", "absent", "valid"} {
+		t.Run(fault, func(t *testing.T) {
+			data := append([]byte(nil), raw...)
+			b := splitBindings{marker: marker}
+			hdr, r := h, rec
+			switch fault {
+			case "epoch":
+				r.Conditional.MarkerEpoch++
+			case "marker":
+				r.Conditional.MarkerID[1]++
+			case "generation":
+				r.Generation++
+			case "txn":
+				r.Conditional.TxnID++
+			case "store":
+				hdr.StoreID[1]++
+			case "journal":
+				hdr.JournalID[1]++
+			case "corrupt":
+				data[TxnMarkerRecordPrefixSize] ^= 1
+			case "absent":
+				data = nil
+			}
+			b.decisions.Reset(data)
+			if b.translate(hdr, r, 1) != (fault == "valid") {
+				t.Fatal("unexpected translation")
+			}
+			if fault == "valid" {
+				decision, _, err := decodeTxnMarkerRecord(data, 1)
+				if err != nil || decision.TxnID != 1 || decision.Targets[0] != refs[0] || decision.Targets[1].PreparedGeneration != 1 {
+					t.Fatal(decision, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSplitBindings(b *testing.B) {
+	for _, width := range []int{2, TxnMarkerMaxTables} {
+		b.Run(fmt.Sprint(width), func(b *testing.B) {
+			raw, refs := imageDecisionFixture(b, width)
+			last := refs[width-1]
+			h := RecoveryJournalHeader{StoreID: last.StoreID, JournalID: last.JournalID}
+			rec := RecoveryRecord{Generation: last.PreparedGeneration, Conditional: RecoveryConditionalHeader{TxnID: 1}}
+			var bindings splitBindings
+			b.ReportAllocs()
+			for b.Loop() {
+				bindings.decisions.Reset(raw)
+				bindings.next = 0
+				gen := rec.Generation ^ 1
+				if !bindings.translate(h, rec, gen) {
+					b.Fatal("translation failed")
+				}
+				rec.Generation = gen
 			}
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb"
@@ -279,5 +280,63 @@ func benchmarkJournalPair(b *testing.B, warm int, stream bool) {
 		b.ReportMetric(float64(end.End-start.End)/float64(b.N), "WAL-B/op")
 	} else {
 		b.ReportMetric(1, "rebased")
+	}
+}
+
+func TestColumnarSplitTransactionMirror(t *testing.T) {
+	t.Run("new-marker", func(t *testing.T) { checkSplitTransaction(t, false) })
+	t.Run("both-split", func(t *testing.T) { checkSplitTransaction(t, true) })
+}
+
+func checkSplitTransaction(t *testing.T, both bool) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	if both {
+		execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY) USING columnar")
+		txPair(t, db, -1)
+	} else {
+		execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+		execSQL(t, db, "INSERT INTO other (id) VALUES (1)")
+	}
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	for i := 0; i < 4608; i += 512 {
+		execSQL(t, db, columnarValues(i, 512))
+	}
+	if both {
+		for i := 0; i < 4608; i += 512 {
+			q := strings.Replace(columnarValues(i, 512), "items (id,kind)", "other (id)", 1)
+			execSQL(t, db, strings.ReplaceAll(q, ",'a')", ")"))
+		}
+	}
+	for pass := range 2 {
+		txPair(t, db, 5000+pass*2)
+		txPair(t, db, 5001+pass*2)
+		pos := step(t, p)
+		if pos.Base != base.Base || pos.End == 0 || step(t, m) != pos {
+			t.Fatalf("pass %d lost seed %v -> %v", pass, base, pos)
+		}
+		dst := filepath.Join(t.TempDir(), "copy")
+		if err := Restore(m.root, pos.String(), dst); err != nil {
+			t.Fatal(err)
+		}
+		s, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		for _, table := range []string{"items", "other"} {
+			rows, err := s.Query(t.Context(), "SELECT id FROM "+table+" WHERE id >= 5000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for rows.Next() {
+				count++
+			}
+			if err = rows.Close(); err != nil || count != 2*(pass+1) {
+				t.Fatal(table, count, err)
+			}
+		}
 	}
 }

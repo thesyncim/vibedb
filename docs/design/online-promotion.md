@@ -54,8 +54,13 @@ reconnect. By default all three voters run on the candidate host. You can
 - A missing or damaged scratch file forces a fresh image. Local commits
   do not depend on scratch durability. Also allow time for a new seed
   when a frame, boundary list or mirror journal fills, or another
-  physical rewrite interrupts replay. Conditional prepares bind their
-  exact generation and can require a new seed after a split.
+  physical rewrite interrupts replay.
+- Multi-table commits can cross a columnar leaf split on the same seed.
+  The publisher checks the prepare against its decision in the same cut,
+  then adjusts both generation numbers in the private frame. The source
+  files stay unchanged. Missing or mismatched decisions require a fresh
+  seed. Open all participant tables before seeding. First use of a
+  previously unopened table can change the catalog layout.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with

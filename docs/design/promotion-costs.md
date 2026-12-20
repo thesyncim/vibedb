@@ -381,3 +381,13 @@ Same paired setup as above with the benchmark filter changed to
 and mirror sync. Spill also times the SQL writes. No run replaced the seed.
 Backlog heap traffic dropped 31%. Spill results varied substantially
 with concurrent tests and showed no consistent allocation count or latency win.
+
+### Multi-table decisions after a split
+
+`BenchmarkSplitBindings` verifies one original decision and updates the
+last participant's generation and the checksum in a private frame. On an
+Apple M4 Max with two Go processors, the median of three runs was 52 ns
+for a two-table decision and 1.55 µs for 64 tables. Both measured 0 B/op
+and 0 allocs/op. These numbers exclude journal reads, prepare translation,
+WAL sync and transfer. The integration test `TestColumnarSplitTransactionMirror`
+covers restoration after one or both participants split.

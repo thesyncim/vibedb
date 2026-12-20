@@ -326,6 +326,12 @@ func (c *JournalCursor) readGroup(ctx context.Context) (string, uint64, []byte, 
 
 func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 	c.delta = c.delta[:0]
+	// Stage decisions first so split tables can rebind their own prepare
+	// generations in the same private frame. Publish only the whole cut.
+	c.nextMarker = marker.ImagePosition()
+	if err := marker.AppendImage(&c.delta, c.marker); err != nil {
+		return err
+	}
 	for i := range c.members {
 		m := &c.members[i]
 		m.after = m.table.ImagePosition()
@@ -345,7 +351,7 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 		}
 		if col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != m.after.Header.BaseGeneration) {
 			var err error
-			col.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split)
+			col.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split, c.nextMarker.Header)
 			if err != nil {
 				if errors.Is(err, storeio.ErrJournalGap) {
 					return ErrColumnarImageChanged
@@ -364,6 +370,5 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 			return e
 		}
 	}
-	c.nextMarker = marker.ImagePosition()
-	return marker.AppendImage(&c.delta, c.marker)
+	return nil
 }

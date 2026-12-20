@@ -280,8 +280,8 @@ func sameImageWindow(a, b RecoveryJournalHeader) bool {
 // Append produces ordinary batch records for the replica's unchanged
 // physical base. Structural generations carry no row mutation. Keep the
 // source sequence numbers but count only actual batches on the replica.
-// Reject conditional prepares because their generation binds a decision.
-func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition) (RecoveryPosition, error) {
+// Conditional prepares require a matching decision in this same cut.
+func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader) (RecoveryPosition, error) {
 	end := r.Position()
 	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence <= p.Sequence || end.Offset == 0 {
 		return dst, ErrJournalGap
@@ -347,6 +347,25 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if _, err = r.file.ReadAt(data[retained:], int64(p.FileOffset())); err != nil {
 		return dst, err
 	}
+	// Resolve the marker after reserve, which can move the backing array.
+	var bindings splitBindings
+	if marker.MarkerID != ([16]byte{}) {
+		frame := *d
+		entry, off, _, raw, err := frame.Take()
+		if err != nil {
+			return dst, err
+		}
+		if string(entry) == "txn.vtm" {
+			if off == 0 {
+				if len(raw) < txnMarkerRegionStart {
+					return dst, ErrJournalGap
+				}
+				raw = raw[txnMarkerRegionStart:]
+			}
+			bindings.marker = marker
+			bindings.decisions.Reset(raw)
+		}
+	}
 	at := 0
 	for i, w := range windows {
 		if i > 0 && (w.base != p.Generation || w.baseSequence+1 != dst.Sequence || w.start != 0) {
@@ -357,7 +376,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 			return dst, ErrJournalGap
 		}
 		limit := RecoveryPosition{Generation: w.generation, Sequence: w.sequence}
-		if err := appendImageBatches(data[at:stop], p.Generation, limit, &dst); err != nil {
+		if err := appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings); err != nil {
 			// A retained range may have moved back from disk.
 			return dst, ErrJournalGap
 		}
@@ -367,7 +386,7 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if at != retained {
 		return dst, ErrJournalGap
 	}
-	if err := appendImageBatches(data[retained:], p.Generation, end, &dst); err != nil {
+	if err := appendImageBatches(data[retained:], p.Generation, end, &dst, &bindings); err != nil {
 		return dst, err
 	}
 	return dst, nil
@@ -375,13 +394,22 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 
 // Verify every original checksum and boundary before translating the
 // generation in private output scratch. Never modify the source bytes.
-func appendImageBatches(data []byte, source uint64, end RecoveryPosition, dst *RecoveryPosition) error {
+func appendImageBatches(data []byte, source uint64, end RecoveryPosition, dst *RecoveryPosition, bindings *splitBindings) error {
 	for len(data) > 0 {
 		rec, k, e := scanRecoveryRecord(data, dst.Header.SectorSize, dst.Sequence, nil, true)
 		if e != nil {
 			return e
 		}
-		if rec.Kind != RecoveryRecordKindBatch || rec.Generation != source+1 || k <= 0 || k > len(data) {
+		if rec.Generation != source+1 || k <= 0 || k > len(data) {
+			return ErrJournalGap
+		}
+		switch rec.Kind {
+		case RecoveryRecordKindBatch:
+		case RecoveryRecordKindConditionalBatch:
+			if bindings == nil || !bindings.translate(dst.Header, rec, dst.Generation+1) {
+				return ErrJournalGap
+			}
+		default:
 			return ErrJournalGap
 		}
 		source++
@@ -403,4 +431,39 @@ func appendImageBatches(data []byte, source uint64, end RecoveryPosition, dst *R
 		return ErrJournalGap
 	}
 	return nil
+}
+
+// splitBindings borrows one verified decision suffix for a single table.
+// A missing decision must never turn a skipped prepare into a commit.
+type splitBindings struct {
+	marker    TxnMarkerHeader
+	decisions ImageDecisions
+	next      int
+}
+
+func (b *splitBindings) translate(h RecoveryJournalHeader, rec RecoveryRecord, generation uint64) bool {
+	d := &b.decisions
+	if ok, err := d.committed(h, rec, b.marker, &b.next); err != nil || !ok || generation == 0 {
+		return false
+	}
+	if generation == rec.Generation {
+		return true
+	}
+	for i := range d.refs[:d.count] {
+		ref := &d.refs[i]
+		if ref.StoreID == h.StoreID && ref.JournalID == h.JournalID && ref.PreparedGeneration == rec.Generation {
+			ref.PreparedGeneration = generation
+			raw := d.raw[d.offset : d.offset+d.length]
+			// committed already checked every identity and the original
+			// checksum. Only the last word of this reference changes.
+			at := TxnMarkerRecordPrefixSize + (i+1)*TxnTableRefSize - 8
+			binary.LittleEndian.PutUint64(raw[at:], generation)
+			body := TxnMarkerRecordPrefixSize + d.count*TxnTableRefSize
+			sum := PageChecksum(raw[:body])
+			binary.LittleEndian.PutUint32(raw[body:], sum)
+			binary.LittleEndian.PutUint32(raw[body+4:], ^sum)
+			return true
+		}
+	}
+	return false
 }
