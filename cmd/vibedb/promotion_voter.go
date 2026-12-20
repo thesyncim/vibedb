@@ -497,6 +497,9 @@ func readVoterJob(r io.Reader, root string) (dbimage.Job, error) {
 }
 
 func readVoterStream(r io.Reader, root string, prepared *dbimage.Job) (dbimage.Job, error) {
+	return readVoterCheckpoints(r, root, prepared, nil)
+}
+func readVoterCheckpoints(r io.Reader, root string, prepared *dbimage.Job, journal *voterJournal) (dbimage.Job, error) {
 	var frame [44]byte
 	var last snapshot.Position
 	defer func() {
@@ -532,6 +535,11 @@ func readVoterStream(r io.Reader, root string, prepared *dbimage.Job) (dbimage.J
 			if next.End <= 0 || next.End < last.End || next.End == last.End && next != last {
 				return dbimage.Job{}, errors.New("regressing voter checkpoint")
 			}
+			if journal != nil {
+				if err := journal.save(next); err != nil {
+					return dbimage.Job{}, err
+				}
+			}
 			last = next
 			continue
 		}
@@ -556,7 +564,6 @@ func voterStage(root, id string, number int, manifest [sha256.Size]byte) string 
 }
 
 func receivePromotionVoter(root, binary string, number int, recovery voterRecovery) error {
-	serve := recovery.serve
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
 		return errors.New("expected absolute RF3 voter root")
 	}
@@ -672,6 +679,62 @@ func receivePromotionVoter(root, binary string, number int, recovery voterRecove
 	if b, err := voterByte(os.Stdin); err != nil || b != 'G' {
 		return errors.Join(errors.New("voter not admitted"), err)
 	}
+	return servePromotionVoter(root, binary, manifest, number, expected, job, recovery, false)
+}
+
+func resumePromotionVoter(root, binary string, number int, recovery voterRecovery) error {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
+		return errors.New("expected absolute RF3 voter root")
+	}
+	unlock, e := dbimage.LockRoot(filepath.Dir(root))
+	if e != nil {
+		return e
+	}
+	defer unlock()
+	job, e := dbimage.ReadJob(root)
+	if e != nil || !job.RaftTail || job.Pending != "" || job.Completed != 3*len(job.Schemas) || (job.Phase != "prepared" && !job.Active()) {
+		return errors.Join(errors.New("invalid retained voter job"), e)
+	}
+	manifest := filepath.Join("node-"+strconv.Itoa(number), "serve-rf3.vibejson")
+	raw, e := readDevFile(filepath.Join(root, manifest), 4<<20)
+	if e != nil {
+		return e
+	}
+	return servePromotionVoter(root, binary, manifest, number, sha256.Sum256(raw), job, recovery, true)
+}
+
+func servePromotionVoter(root, binary, manifest string, number int, expected [32]byte, job dbimage.Job, recovery voterRecovery, resume bool) error {
+	serve := recovery.serve
+	var journal *voterJournal
+	if recovery.standby {
+		var err error
+		journal, err = openVoterJournal(job, expected, number, recovery.name, resume)
+		if err != nil {
+			return err
+		}
+		defer journal.file.Close()
+		if job.Phase == "prepared" {
+			// A supervised restart can resend an earlier pending cut. Never
+			// downgrade the minimum position for ledger reconciliation.
+			if job.CaughtUp != "" {
+				prior, e := snapshot.ParsePosition(job.CaughtUp)
+				if e != nil || prior.Base != journal.last.Base || prior.End == journal.last.End && prior != journal.last {
+					return errors.New("conflicting voter checkpoint")
+				}
+				if prior.End > journal.last.End {
+					if resume {
+						return errors.New("retained job ahead of voter journal")
+					}
+					if e = journal.save(prior); e != nil {
+						return e
+					}
+				}
+			}
+			if cut := journal.last.String(); cut != job.Online {
+				job.CaughtUp = cut
+			}
+		}
+	}
 	in, gate, e := os.Pipe()
 	if e != nil {
 		return e
@@ -686,8 +749,10 @@ func receivePromotionVoter(root, binary string, number int, recovery voterRecove
 	if e = waitDevReady(context.Background(), child); e != nil {
 		return e
 	}
-	if _, e = os.Stdout.Write([]byte{'P'}); e != nil {
-		return e
+	if !resume {
+		if _, e = os.Stdout.Write([]byte{'P'}); e != nil {
+			return e
+		}
 	}
 	// Before activation EOF always stops the private shard. Only a durable
 	// active decision can transfer its lifetime to the receiver host.
@@ -712,7 +777,11 @@ func receivePromotionVoter(root, binary string, number int, recovery voterRecove
 	go func() {
 		var err error
 		verified := job
-		active, err = readVoterStream(os.Stdin, root, &verified)
+		if resume {
+			err = io.EOF
+		} else {
+			active, err = readVoterCheckpoints(os.Stdin, root, &verified, journal)
+		}
 		if err == nil && verified.CaughtUp != "" && active.CaughtUp != verified.CaughtUp {
 			err = errors.New("activation does not match verified checkpoint")
 		}
@@ -741,7 +810,10 @@ func receivePromotionVoter(root, binary string, number int, recovery voterRecove
 	if _, err := gate.Write([]byte{1}); err != nil {
 		return err
 	}
-	_, ackErr := os.Stdout.Write([]byte{'A'})
+	var ackErr error
+	if !resume {
+		_, ackErr = os.Stdout.Write([]byte{'A'})
+	}
 	if !serve {
 		if ackErr != nil {
 			return ackErr

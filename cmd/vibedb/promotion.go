@@ -43,6 +43,7 @@ func runPromotion(args []string) int {
 	cancel := fs.Bool("cancel", false, "cancel an interrupted promotion before cutover")
 	standby := fs.Bool("standby", false, "wait for ownership and resume a retained job")
 	serve := fs.Bool("serve", false, "serve RF3, keeping an activated receiver alive after disconnect")
+	resumeVoter := fs.Int("resume-voter", 0, "restart a retained standby voter (2 or 3) without a supervisor")
 	receive := fs.Int("receive-voter", 0, "private supervised voter input (2 or 3)")
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
@@ -53,6 +54,16 @@ func runPromotion(args []string) int {
 	}
 	if *root == "" {
 		return usageError(os.Stderr, cmd, "--root is required")
+	}
+	if *resumeVoter != 0 {
+		if fs.NFlag() != 7 || *resumeVoter < 2 || *resumeVoter > 3 || !*serve || !*standby || *binary == "" || *ledger == "" || *handoff == "" {
+			return usageError(os.Stderr, cmd, "--resume-voter requires --root --shard-binary --serve --standby --ledger --handoff")
+		}
+		if err := resumePromotionVoter(*root, *binary, *resumeVoter, voterRecovery{serve: true, standby: true, addr: *ledger, name: *handoff}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	}
 	if *receive != 0 {
 		flags := 3

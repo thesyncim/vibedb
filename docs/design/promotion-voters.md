@@ -146,8 +146,41 @@ A ticket still marked `ready`, a different winner or an unavailable ledger
 keeps SQL closed. The transport must deliver EOF. A stalled stream alone
 does not trigger takeover. If no survivor received the final checkpoint
 and the ledger lacks that position, resume the original workspace.
-Checkpoints live in receiver memory until activation or ledger registration.
-They cannot recover a simultaneous restart of both receivers.
+
+## Restart both standbys without the supervisor
+
+Use this when the original standby receivers stopped and their disks
+are intact. Start both services concurrently on their original hosts.
+For voter 2, use the exact absolute RF3 directory the launcher received.
+Use voter number 3 and its own disk on the other host.
+
+```sh
+vibedb cluster promote --resume-voter 2 --root "$RF3_ROOT" \
+  --shard-binary /opt/vibedb/vibedb-shard --serve --standby \
+  --ledger control.example.org:8443 --handoff orders-move
+```
+
+This command needs the same TLS credentials and handoff ledger. It
+does not read launcher input. Configure the service manager to restart
+the process if the ledger or peer is temporarily unavailable. The
+command cannot replace a lost disk. If neither receiver synced the
+last checkpoint and the ledger lacks it, resume the original supervisor.
+
+### Standby checkpoint file
+
+Each admitted `--standby` receiver creates `.promotion/receiver` on
+its own disk. The first slot is published atomically. Each subsequent
+advance writes and syncs the alternate slot. Slots start at offsets
+0 and 4,096. Each contains an eight-byte big-endian journal end, a
+32-byte position digest and a 32-byte SHA-256 checksum. The checksum
+covers the identity digest followed by the first 40 bytes of the slot.
+The identity digest binds format version, voter number, serving manifest,
+job ID, seed and handoff name. The file grows to 4,168 logical bytes.
+
+Restart selects the highest valid position and rechecks ledger ownership
+before opening SQL. A torn slot leaves the previous checkpoint available.
+A missing file or two invalid slots stop independent restart. Receivers
+created before checkpoint support need a supervised start first.
 
 ## Recovery
 
@@ -248,6 +281,12 @@ The `checkpoint` case stages an independent ready ticket and fences the
 source after the final Raft acknowledgement. It kills the supervisor before
 its owner row advances. Both remaining voters must recover the missing
 position, serve the last of 32 columnar updates and verify a new write.
+
+The `restart` case stops both standby processes and their shards after
+the last checkpoint reaches both disks. It then kills the supervisor
+before its position update. Both receivers restart from their private
+disks and repeat the SQL checks. This tests process loss with an
+available control ledger. It does not simulate power loss.
 
 ### Timing survivor checks
 

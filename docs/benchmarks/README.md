@@ -286,6 +286,15 @@ and 189 allocations/op. Reusing the poll in the same run took 12.529 µs
 with median 0 B/op and 0 allocations/op. Keep a poll for the lifetime
 of a candidate.
 
+`BenchmarkVoterJournal` in `./cmd/vibedb` measures a 72-byte slot
+write and file sync on each standby advance. Three runs of 100 advances
+on an M4 Max (macOS arm64, two Go processors) measured a median of
+4.006 ms, 0 B/op and 0 allocations/op. The two-slot file uses 4,168
+logical bytes per standby. The benchmark excludes creating the file
+and opening the shard. In a separate Linux arm64 Docker process-loss
+test, restarting both receivers without the supervisor took 11.16 s
+through the first survivor SQL check. See [standby restart](../design/promotion-voters.md#restart-both-standbys-without-the-supervisor).
+
 `BenchmarkVoterCheckpoints` decodes 1,024 consecutive 44-byte frames
 from memory and saves the last complete position on EOF. Three runs of
 1,000 streams on the M4 Max took a median 15.436 µs per stream, 192 B

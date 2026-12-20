@@ -98,7 +98,7 @@ func TestPromotionRemoteVoters(t *testing.T) {
 			if err := h.Release(ctx, pub); err != nil {
 				return err
 			}
-			if err := os.WriteFile("/tmp/checkpoint", nil, 0600); err != nil {
+			if err := os.WriteFile("/tmp/checkpoint", []byte(fmt.Sprintf("%x", pub.Position().Digest)), 0600); err != nil {
 				return err
 			}
 			<-ctx.Done()
