@@ -113,6 +113,15 @@ statement in the callback can succeed and the commit can still fail.
 | An error from your callback | Nothing applied. Return it. Repeating the same inputs cannot create the missing account. |
 | Connection lost or unknown outcome during commit | The commit may have applied. Reconcile before retrying, or a second debit could succeed too. |
 
+If the gateway running a cross-shard transaction is lost before its
+commit finishes, the transaction does not hold its keys forever. Its
+decision is kept in a replicated record, and it has a short lease (five
+seconds by default). The next transaction that meets one of its keys
+settles it after the lease expires: a decided commit is finished, and
+anything else is aborted. Until then the second transaction may fail
+with a conflict (`40001`), which the retry loop above covers. See
+[a lost gateway](design/distributed-transactions.md#a-lost-gateway).
+
 The last row is the dangerous one. To make a transfer safe to retry,
 store a unique transfer ID and its details in the same transaction. After
 a lost reply, look up that ID. If it is there, the transfer committed. If
