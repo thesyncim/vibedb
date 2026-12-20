@@ -573,9 +573,11 @@ func tinDeclaredIndexInfo(definition store.IndexDefinition) store.IndexInfo {
 // repartitionPrimaryForExactIndexLocked converts scan-oriented unindexed
 // stripes into the exact index's 256-slot geometry. The caller holds writer on
 // entry and return, but each slice releases it before cancellation checks and
-// does at most onlineIndexRouteCheckBudget leaf checks and one structural split.
-// Any concurrent router publication invalidates the scan cursor. No mutation
-// hook or steady-state capture is needed to validate the final leaf vector.
+// does at most onlineIndexRouteCheckBudget leaf checks and one structural
+// partition. The pass walks forward by key, not by rank: a partition or a
+// concurrent split replaces the routing vector and shifts every later rank,
+// but the keys already verified stay behind the cursor, so the pass finishes
+// after one visit per leaf plus one per partition at any write rate.
 func (c *Table) repartitionPrimaryForExactIndexLocked(ctx context.Context) error {
 	return c.repartitionPrimaryForExactIndexOwnedLocked(ctx, indexDDLOwner{})
 }
@@ -584,9 +586,9 @@ func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 	ctx context.Context,
 	owner indexDDLOwner,
 ) error {
-	var verifiedRouter *storeio.ResidentPrimaryRouter
-	var verifiedGeneration uint64
-	rank := 0
+	// cursor is the lower fence of the first leaf not yet verified; nil is
+	// the table floor.
+	var cursor []byte
 	for {
 		owner.unlock(c)
 		err := ctx.Err()
@@ -604,9 +606,13 @@ func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 		if router == nil {
 			return storeio.ErrSegmentedTabletRouterCorrupt
 		}
-		if router != verifiedRouter || router.Generation() != verifiedGeneration {
-			rank = 0
-			verifiedRouter, verifiedGeneration = router, router.Generation()
+		rank := 0
+		if cursor != nil {
+			route, ok := router.Route(cursor)
+			if !ok {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			rank = route.Rank()
 		}
 		var splitKey []byte
 		for checked := 0; rank < router.Len() && checked < onlineIndexRouteCheckBudget; checked++ {
@@ -635,28 +641,30 @@ func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 					return storeio.ErrCommonPrimaryLeafCorrupt
 				}
 				splitKey = append(splitKey, key...)
-			}
-			lease.Release()
-			rank++
-			if splitKey != nil {
+				lease.Release()
 				break
 			}
+			lease.Release()
+			upper, more := router.UpperFence(route)
+			if !more {
+				return nil
+			}
+			cursor = append(cursor[:0], upper...)
+			rank++
 		}
 		if splitKey == nil {
-			if rank == router.Len() {
+			if rank >= router.Len() {
 				return nil
 			}
 			continue
 		}
-		if err := c.structuralSplitPrimaryLeaf(splitKey); err != nil {
+		// The cursor stays at the partitioned stripe's lower fence: its first
+		// part keeps that fence, and a partial partition is revisited.
+		if err := c.partitionPrimaryLeafForIndex(splitKey); err != nil {
 			if err = owner.relieve(c, err); err != nil {
 				return err
 			}
-			// Revisit this stripe after the group checkpoint.
-			rank--
 		}
-		// A split replaces the routing vector; revalidate it on the next slice.
-		verifiedRouter = nil
 	}
 }
 

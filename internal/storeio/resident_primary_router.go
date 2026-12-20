@@ -68,6 +68,9 @@ type ResidentPrimaryRoute struct {
 	cell   *residentRouteCell
 }
 
+// Rank returns the route's lexical row ordinal in the router it came from.
+func (r ResidentPrimaryRoute) Rank() int { return int(r.rank) }
+
 // ResidentPrimaryTabletReplacement describes one complete tablet image for
 // ReplaceTablets. Leaves use tablet-local floors; Floor is the tablet's global
 // catalog floor and replaces the empty floor of Leaves[0].
