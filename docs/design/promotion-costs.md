@@ -256,3 +256,24 @@ cases went from one reported allocation to zero with pooled headers.
 The page case still averaged 26 heap bytes per operation. These synthetic
 measurements use memory buffers and exclude disk, TLS and replay time.
 The two-span encoding can require an extra write on the receiver.
+
+### Checking one multi-table decision during replay
+
+The replay reader keeps one decoded decision while it visits the tables
+in a verified WAL frame. Each participant still has to match its store,
+journal and prepared generation. Moving to a different decision replaces
+the cached record. Starting a new frame invalidates it even if the input
+buffer has the same address. Scratch holds at most 64 participant tuples
+(2,560 bytes) regardless of the number of frames.
+
+| Tables | Before | After | Heap bytes before → after | Allocations before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 82.76 ns | 58.59 ns | 0 → 0 | 0 → 0 |
+| 16 | 3.93 µs | 419 ns | 10,240 → 0 | 16 → 0 |
+| 64 | 111.85 µs | 2.87 µs | 172,032 → 0 | 64 → 0 |
+
+Medians of three paired runs of `BenchmarkImageDecision` against
+fe77c949a on an Apple M4 Max with `-cpu=2 -benchtime=300ms -benchmem`.
+Each iteration checks every participant against one decision. Frames
+with interleaved decisions may need repeated decoding. The benchmark
+excludes row decoding, I/O and replication.

@@ -128,3 +128,84 @@ func TestImageBatchRejectsDuplicateKeyWithValidChecksum(t *testing.T) {
 		}
 	}
 }
+
+func imageDecisionFixture(t testing.TB, width int) ([]byte, []TxnTableRef) {
+	t.Helper()
+	refs := make([]TxnTableRef, width)
+	for i := range refs {
+		refs[i] = TxnTableRef{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{2, byte(i)}, PreparedGeneration: uint64(i + 1)}
+	}
+	raw := make([]byte, 8192)
+	n, err := encodeTxnDecisionRecord(raw, 1, 1, refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw[:n], refs
+}
+
+func BenchmarkImageDecision(b *testing.B) {
+	for _, width := range []int{2, 16, TxnMarkerMaxTables} {
+		b.Run(fmt.Sprint(width), func(b *testing.B) {
+			raw, refs := imageDecisionFixture(b, width)
+			var decisions ImageDecisions
+			b.ReportAllocs()
+			for b.Loop() {
+				decisions.Reset(raw)
+				for _, ref := range refs {
+					next := 0
+					h := RecoveryJournalHeader{StoreID: ref.StoreID, JournalID: ref.JournalID}
+					r := RecoveryRecord{Generation: ref.PreparedGeneration, Conditional: RecoveryConditionalHeader{TxnID: 1}}
+					if ok, err := decisions.committed(h, r, TxnMarkerHeader{}, &next); !ok || err != nil {
+						b.Fatal(ok, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestImageDecisionReuse(t *testing.T) {
+	raw, refs := imageDecisionFixture(t, TxnMarkerMaxTables)
+	var d ImageDecisions
+	d.Reset(raw)
+	check := func(txn uint64, generation uint64) (bool, error) {
+		next := 0
+		h := RecoveryJournalHeader{StoreID: refs[0].StoreID, JournalID: refs[0].JournalID}
+		r := RecoveryRecord{Generation: generation, Conditional: RecoveryConditionalHeader{TxnID: txn}}
+		return d.committed(h, r, TxnMarkerHeader{}, &next)
+	}
+	if ok, err := check(1, 1); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := check(1, 2); ok || err != ErrJournalGap {
+		t.Fatal("cached generation mismatch", ok, err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		d.Reset(raw)
+		if ok, err := check(1, 1); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("wide decision allocated %v", allocs)
+	}
+	// The WAL reader refills the same backing array on every frame.
+	if _, err := encodeTxnDecisionRecord(raw, 2, 2, refs); err != nil {
+		t.Fatal(err)
+	}
+	d.Reset(raw)
+	if ok, err := check(1, 1); ok || err != nil {
+		t.Fatal("stale commit", ok, err)
+	}
+	if ok, err := check(2, 1); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	raw[TxnMarkerRecordPrefixSize] ^= 1
+	d.Reset(raw)
+	if ok, err := check(2, 1); ok || err == nil {
+		t.Fatal("corrupt decision accepted", ok, err)
+	}
+	d.Reset(nil)
+	if ok, err := check(2, 1); ok || err != nil {
+		t.Fatal("absent decision", ok, err)
+	}
+}

@@ -123,6 +123,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 	if _, e = f.Seek(c.log.pos.End, io.SeekStart); e != nil {
 		return e
 	}
+	var decisions storeio.ImageDecisions
 	for c.log.pos.End < to.End {
 		if e = c.log.read(f); e != nil {
 			return e
@@ -146,7 +147,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 			}
 			continue
 		}
-		var decisions []byte
+		decisions.Reset(nil)
 		for d := storeio.ImageDelta(payload); len(d) > 0; {
 			name, off, _, data, e := d.Take()
 			if e != nil {
@@ -161,7 +162,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 				}
 				data = data[1024:]
 			}
-			decisions = data
+			decisions.Reset(data)
 		}
 		if previous < from.End {
 			continue
@@ -174,7 +175,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 			if string(name) == "txn.vtm" || off == 0 {
 				continue
 			}
-			if e = c.deliver(name, data, decisions, visit); e != nil {
+			if e = c.deliver(name, data, &decisions, visit); e != nil {
 				return e
 			}
 		}
@@ -184,7 +185,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 	}
 	return nil
 }
-func (c *JournalChanges) deliver(name, data, decisions []byte, visit JournalVisitor) error {
+func (c *JournalChanges) deliver(name, data []byte, decisions *storeio.ImageDecisions, visit JournalVisitor) error {
 	h, ok := c.headers[string(name)]
 	if !ok {
 		return errWAL

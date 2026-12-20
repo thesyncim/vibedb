@@ -80,7 +80,7 @@ func (m *TxnMarker) AppendImage(d *ImageDelta, base MarkerPosition) error {
 		start += txnMarkerRegionStart
 		base.Sequence = m.header.BaseSequence + 1
 	}
-	var refs [8]TxnTableRef
+	var refs [TxnMarkerMaxTables]TxnTableRef
 	for b := (*d)[start:]; len(b) > 0; {
 		_, n, err := decodeTxnMarkerInto(b, base.Sequence, refs[:])
 		if err != nil {
