@@ -57,7 +57,13 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 		return storeio.ErrJournalGap
 	}
 	digest := sha256.Sum256(raw)
-	return dbimage.Replace(filepath.Join(c.root, publisherCheckpoint), append(raw, digest[:]...))
+	if err := dbimage.Replace(filepath.Join(c.root, publisherCheckpoint), append(raw, digest[:]...)); err != nil {
+		return err
+	}
+	if explicit {
+		c.checkpointKey = digest
+	}
+	return nil
 }
 
 func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
@@ -70,6 +76,7 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 	if sha256.Sum256(raw[:n]) != [32]byte(raw[n:]) || json.Unmarshal(raw[:n], &saved) != nil {
 		return false, nil
 	}
+	checkpointPos := saved.Position
 	id := saved.Position.Base
 	current, err := dbimage.ReadFile(filepath.Join(c.root, "CURRENT"), 64)
 	if err != nil || !validSnapshotID(id) || string(current) != id {
@@ -102,6 +109,9 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		log.f.Close()
 		return false, nil
 	}
+	if saved.Explicit && log.pos == checkpointPos {
+		saved.Cut.CheckpointKey = [32]byte(raw[n:])
+	}
 	if err = c.tail.Resume(ctx, c.local, saved.Cut); err != nil {
 		log.f.Close()
 		if errors.Is(err, storeio.ErrJournalGap) {
@@ -120,6 +130,7 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		}
 	}
 	if saved.Explicit {
+		c.checkpointKey = [32]byte(raw[n:])
 		c.tail.KeepColumnarRedo()
 	}
 	c.log = log

@@ -95,7 +95,7 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	}
 	return d.txnLog.WithImageCut(ctx, tables, func(marker string) error {
 		if tail != nil {
-			if err := tail.reset(d, jobs); err != nil {
+			if err := tail.reset(d, jobs, nil); err != nil {
 				return err
 			}
 		}

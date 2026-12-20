@@ -728,3 +728,131 @@ func BenchmarkPublisherResumeMultipleRotations(b *testing.B) {
 	s, dir, c, base := rotatedPublisher(b, "stream")
 	benchmarkResumeAtTip(b, s, dir, c, base)
 }
+
+func offlinePublisher(t testing.TB, count int) (Source, string, Position) {
+	t.Helper()
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "offline", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 512))
+	base := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 512; i < count; i += 512 {
+		execSQL(t, db, columnarValues(i, min(count-i, 512)))
+	}
+	return s, dir, base
+}
+
+func TestPublisherResumeOfflineSplits(t *testing.T) {
+	s, dir, base := offlinePublisher(t, 8704)
+	ctx := t.Context()
+	idle, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idle.Position() != base {
+		t.Fatal("lost offline cut", idle.Position(), base)
+	}
+	if err = idle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		c, err := s.OpenCursor(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Position() != base {
+			t.Fatal("reseeded offline history", i, base, c.Position())
+		}
+		last := step(t, c)
+		if last.Base != base.Base || last.End <= base.End {
+			t.Fatal("lost seed", last)
+		}
+		if ok, err := c.Next(ctx); ok || err != nil {
+			t.Fatal("duplicate append", ok, err)
+		}
+		if err = c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkRows(t, dir, last.String(), 8704+i*4096)
+		base = last
+		if i == 0 {
+			for at := 8704; at < 12800; at += 512 {
+				execSQL(t, s.DB, columnarValues(at, 512))
+			}
+		}
+	}
+}
+
+func TestPublisherResumeOfflineStaleCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "stale", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 512))
+	base := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, publisherCheckpoint)
+	stale, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(512, 512))
+	step(t, c)
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1024; i < 4608; i += 512 {
+		execSQL(t, db, columnarValues(i, 512))
+	}
+	if err = os.WriteFile(path, stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position().Base == base.Base {
+		t.Fatal("stale checkpoint claimed newer retention")
+	}
+	checkRows(t, dir, c.Position().String(), 4608)
+}
+
+// Repeatedly reclaim the same offline history. Publishing it would
+// acknowledge the split and change the workload for the next iteration.
+func BenchmarkPublisherResumeOffline(b *testing.B) {
+	s, dir, base := offlinePublisher(b, 8704)
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		c, err := s.OpenCursor(ctx, dir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if c.Position() != base {
+			b.Fatal("reseeded", c.Position())
+		}
+		if err = c.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

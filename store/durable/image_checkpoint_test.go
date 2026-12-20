@@ -37,3 +37,26 @@ func TestColumnarImageCheckpoint(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestParkedImageReleasedOnTableClose(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "park")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c, err := Create(f, Options{Durability: DurabilitySync, ColumnarCols: columnarBatchTestCols()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := c.TrackImageSplits()
+	key := [32]byte{1}
+	if !s.Park(key) {
+		t.Fatal("park")
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Claim(key) || c.imageSplit.Load() != nil {
+		t.Fatal("parked owner survived table close")
+	}
+}

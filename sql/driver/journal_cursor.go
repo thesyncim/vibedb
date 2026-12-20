@@ -67,11 +67,15 @@ func (c *JournalCursor) KeepColumnarRedo() {
 	}
 }
 
-func (c *JournalCursor) Close() {
+func (c *JournalCursor) Close() { c.Detach([32]byte{}) }
+
+// Detach keeps bounded split history for a verified publisher checkpoint.
+// A zero key releases all history.
+func (c *JournalCursor) Detach(key [32]byte) {
 	c.releaseSpool()
 	for i := range c.members {
 		m := &c.members[i]
-		if m.image != nil {
+		if m.image != nil && (key == ([32]byte{}) || !m.image.split.Park(key)) {
 			m.table.StopImageSplits(m.image.split)
 		}
 		if t := m.tracked; t != nil {
@@ -93,7 +97,7 @@ func (c *JournalCursor) Stage(ctx context.Context, s *Session, dst string) error
 	return err
 }
 
-func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
+func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore, resume *JournalResume) error {
 	rev, e := jobs.ImageRevision()
 	if e != nil {
 		return e
@@ -109,9 +113,13 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 		var tracked *table
 		pos := t.collection.ImagePosition()
 		image := &images[len(c.members)]
-		image.split = t.collection.TrackImageSplits()
 		image.replica = pos
-		image.split.Acknowledge(pos)
+		if resume == nil {
+			image.split = t.collection.TrackImageSplits()
+			image.split.Acknowledge(pos)
+		} else {
+			image.split = t.collection.ResumeImageSplits(resume.CheckpointKey)
+		}
 		if t.isColumnar() {
 			tracked = t
 			t.columnarCursors.Add(1)

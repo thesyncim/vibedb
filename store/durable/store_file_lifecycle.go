@@ -281,6 +281,9 @@ func (c *Table) Close() error {
 		return result
 	}
 	c.closed = true
+	if capture := c.imageSplit.Swap(nil); capture != nil {
+		capture.Close()
+	}
 	// Close reader admission before releasing writer so every later fast-path
 	// read is diverted to an already-closed lease registry. Existing readers
 	// drain normally and keep final teardown retryable.

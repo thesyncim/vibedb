@@ -166,3 +166,39 @@ func (r *ImageRotation) Advance(data []byte) (RecoveryPosition, []byte, bool) {
 	}
 	return RecoveryPosition{Header: r.header, Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}, data[r.boundary:], true
 }
+
+// VerifyRetention authenticates a detached cursor's unpublished suffix
+// against the current source header. Leave the cursor at the saved cut:
+// normal publication must still check transaction decisions and sync WAL.
+func (s *ImageSplit) VerifyRetention(from, end RecoveryPosition, r *ImageRotation, buf []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r == nil || (r.header != end.Header && !end.Header.GrewFrom(r.header)) {
+		return false
+	}
+	n, ok := s.retainedLocked(from, end)
+	if !ok || n <= 0 {
+		return false
+	}
+	stream := recoveryRecordStream{capacity: uint64(n), buffer: s.raw}
+	if s.file != nil {
+		stream.scratch = s.file
+		stream.buffer = buf[:0]
+	}
+	proof := r.proof
+	seq := from.Sequence
+	for at := uint64(0); at < stream.capacity; {
+		raw, err := stream.imageRecord(at, from.Header.SectorSize, int64(s.head))
+		if err != nil {
+			return false
+		}
+		rec, k, err := scanRecoveryRecord(raw, from.Header.SectorSize, seq, nil, true)
+		if err != nil || k != len(raw) || seq > r.header.BaseSequence || rec.Kind == RecoveryRecordKindDeltaBatch {
+			return false
+		}
+		proof = chainRecord(proof, raw, rec.Kind)
+		at += uint64(k)
+		seq++
+	}
+	return seq == r.header.BaseSequence+1 && proof == r.header.ImageProof
+}

@@ -57,6 +57,7 @@ type ImageSplit struct {
 	// acknowledgements that may release large buffers or disk need to join that writer.
 	mu          sync.Mutex
 	closed      bool
+	parked      [32]byte
 	reclaimable atomic.Bool
 	scratch     spill.Scratch
 	file        *spill.Scratch
@@ -199,6 +200,28 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 		f := s.reclaim(latest)
 		f.Close()
 	}
+}
+
+// Park transfers retention to the open source table. No cursor, session,
+// or WAL file is kept alive. Only an exact checkpoint may reclaim it.
+func (s *ImageSplit) Park(key [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || key == ([32]byte{}) || s.parked != ([32]byte{}) {
+		return false
+	}
+	s.parked = key
+	return true
+}
+
+func (s *ImageSplit) Claim(key [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || key == ([32]byte{}) || s.parked != key {
+		return false
+	}
+	s.parked = [32]byte{}
+	return true
 }
 
 // Close releases the private spill even if the cursor is cancelled before
@@ -393,6 +416,24 @@ func (dst *RecoveryPosition) growImage(d *ImageDelta, name string, n uint64) err
 	return nil
 }
 
+// retainedLocked checks the same boundaries at reattachment and replay.
+// Hold s.mu and the table writer gate. Only acknowledged bytes may be trimmed.
+func (s *ImageSplit) retainedLocked(p, end RecoveryPosition) (int, bool) {
+	if s.closed || s.confirmed == 0 || s.confirmed != end.Header.BaseGeneration ||
+		p.Header.StoreID != end.Header.StoreID || p.Header.JournalID != end.Header.JournalID || p.Header.SectorSize != end.Header.SectorSize {
+		return 0, false
+	}
+	s.trim(p.Header.BaseGeneration, p.Offset)
+	w := s.windows
+	if len(w) == 0 || w[0].start != p.Offset || w[0].base != p.Header.BaseGeneration || w[0].baseSequence != p.Header.BaseSequence || w[len(w)-1].sequence != end.Header.BaseSequence+1 {
+		return 0, false
+	}
+	if s.file != nil {
+		return s.tail - s.head, true
+	}
+	return len(s.raw), true
+}
+
 // TranslateCommit consumes the private bytes returned by ReadCommit. It
 // advances a copy of the replica position, published only after WAL sync.
 // Source header growth is local to the source. Only the final record is
@@ -450,21 +491,12 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	if !sameImageWindow(p.Header, end.Header) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.closed || s.confirmed == 0 || s.confirmed != end.Header.BaseGeneration {
+		var ok bool
+		retained, ok = s.retainedLocked(p, end)
+		if !ok {
 			return dst, ErrJournalGap
 		}
-		s.trim(p.Header.BaseGeneration, p.Offset)
 		windows = s.windows
-		if len(windows) == 0 || windows[0].start != p.Offset || windows[0].base != p.Header.BaseGeneration || windows[0].baseSequence != p.Header.BaseSequence || windows[len(windows)-1].sequence != end.Header.BaseSequence+1 {
-			return dst, ErrJournalGap
-		}
-		retained = len(s.raw)
-		if s.file != nil {
-			retained = s.tail - s.head
-		}
-		if p.Header.StoreID != end.Header.StoreID || p.Header.JournalID != end.Header.JournalID || p.Header.SectorSize != end.Header.SectorSize {
-			return dst, ErrJournalGap
-		}
 		p.Offset = 0
 	}
 	if p.Offset > end.Offset {

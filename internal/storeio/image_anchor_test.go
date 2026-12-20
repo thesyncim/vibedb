@@ -206,3 +206,44 @@ func BenchmarkImageProofOrigin(b *testing.B) {
 		}
 	}
 }
+
+func TestImageParkedHistory(t *testing.T) {
+	s, r, p := splitSpillFixtureProof(t, true)
+	if s.file == nil {
+		t.Fatal("expected spill")
+	}
+	key := [32]byte{1}
+	if !s.Park(key) || s.Claim([32]byte{2}) || !s.Claim(key) || s.Claim(key) {
+		t.Fatal("checkpoint ownership")
+	}
+	end := r.Position()
+	rotation := p.PendingRotation(end.Header, [32]byte{})
+	var buf [64 << 10]byte
+	if !s.VerifyRetention(p, end, rotation, buf[:]) {
+		t.Fatal("lost spill")
+	}
+	if _, err := s.file.WriteAt([]byte("bad"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if s.VerifyRetention(p, end, rotation, buf[:]) {
+		t.Fatal("accepted corrupt spill")
+	}
+	s.Close()
+	if s.file != nil || s.Park(key) || s.Claim(key) {
+		t.Fatal("closed retention still usable")
+	}
+}
+
+func BenchmarkImageParkedHistory(b *testing.B) {
+	s, r, p := splitSpillFixtureProof(b, true)
+	end := r.Position()
+	rotation := p.PendingRotation(end.Header, [32]byte{})
+	var buf [64 << 10]byte
+	b.SetBytes(int64(s.tail - s.head))
+	b.ReportAllocs()
+	for b.Loop() {
+		if !s.VerifyRetention(p, end, rotation, buf[:]) {
+			b.Fatal("lost spill")
+		}
+	}
+}

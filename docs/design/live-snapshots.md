@@ -219,11 +219,26 @@ prefixes while holding the source write gates. Pick a checkpoint interval
 that fits your write latency budget. `Next` does no extra sync. `Close`
 attempts a final checkpoint but does not report checkpoint errors.
 
-An explicit checkpoint also keeps columnar writes on the redo path after
-the cursor closes. This lasts until another cursor attaches to the table
-or the source database closes. Resuming from an explicit checkpoint
-renews the request, so repeated publisher outages can use the same
-checkpoint. A best-effort checkpoint made by `Close` does not renew it.
+### Pause publication while the source stays open
+
+Call `Checkpoint` before closing a publisher you intend to resume. After
+an explicit checkpoint, a clean `Close` leaves the source tracking splits
+and writing columnar redo. The source keeps the unpublished rows from
+recycled journals, with up to 1 MiB of retention buffers per table and
+temporary spill for larger backlogs. The total retained data per table
+cannot exceed one maximum journal window (about 22 MiB).
+
+The same checkpoint and WAL tip can reclaim that history. Reopening and
+closing before the first poll keeps the backlog available. Call `Next`
+to publish the backlog. Acknowledgment reclaims the consumed history.
+Another publisher replacing the tracker or closing the source table
+releases it. A cursor that never called `Checkpoint` releases its tracker
+on close.
+
+The temporary history belongs to the running source process. It cannot
+replace a backup or survive a source crash.
+
+### Verify the restart
 
 Reopen with the same source, name and directory. The publisher checks
 the WAL chain and verifies the catalog, job revision, marker and journal
@@ -258,9 +273,9 @@ in a private copy of each batch and transaction decision before comparing
 the bytes. The WAL on disk stays unchanged.
 
 A missing or damaged checkpoint or an overwritten prefix without a matching
-proof requires a fresh seed. This includes a rotation while no cursor is
-tracking the table, or discarded records that never reached the publisher
-WAL. Frames larger than the native journal frame limit also require a
+proof requires a fresh seed. If the needed records never reached the
+publisher WAL, the source must still hold the matching retained history.
+A stale checkpoint, exhausted retention or lost spill can force a reseed. Frames larger than the native journal frame limit also require a
 fresh seed. The checkpoint file is limited to 4 MiB. WAL corruption still
 fails the open.
 
@@ -270,6 +285,8 @@ fails the open.
 | --- | --- |
 | Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
 | Restart preserves every two-table cut and publishes the outstanding transaction once. | `TestPublisherResumeGroups` |
+| A closed publisher catches up after multiple splits, including a reconnect with no poll. | `TestPublisherResumeOfflineSplits` |
+| A stale checkpoint cannot claim a newer backlog. | `TestPublisherResumeOfflineStaleCheckpoint` |
 | One checkpoint survives repeated splits and two publisher restarts, including a backlog in one frame. | `TestPublisherResumeMultipleRotations` |
 | A split overwrites the saved prefix and a later write arrives while the publisher is closed. | `TestPublisherResumeOverwrittenSplit` |
 | Restart after a columnar split preserves historical cuts and delivers a pending transaction once. | `TestPublisherResumeTranslated` |

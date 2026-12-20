@@ -303,10 +303,18 @@ func TestImageSplitLateAcknowledgement(t *testing.T) {
 
 func splitSpillFixture(t testing.TB) (*ImageSplit, *RecoveryJournal, RecoveryPosition) {
 	t.Helper()
+	return splitSpillFixtureProof(t, false)
+}
+
+func splitSpillFixtureProof(t testing.TB, proof bool) (*ImageSplit, *RecoveryJournal, RecoveryPosition) {
+	t.Helper()
 	r, p, _ := imageBatchFixture(t, 1)
 	s := new(ImageSplit)
 	t.Cleanup(s.Close)
 	s.Acknowledge(p)
+	if proof {
+		s.Anchor(p, [32]byte{})
+	}
 	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 48<<10)}}
 	for i := range 4 {
 		for range 9 {

@@ -20,13 +20,14 @@ import (
 // JournalResume binds the publisher's physical cut and replica offsets to
 // the exact journal prefixes that were already acknowledged.
 type JournalResume struct {
-	Revision     uint64
-	Metadata     [3][32]byte
-	Marker       storeio.MarkerPosition
-	MarkerDigest [32]byte
-	Tables       map[string]*resumeMember
-	markerTail   resumeSuffix
-	pending      []resumeAppend
+	CheckpointKey [32]byte `json:"-"`
+	Revision      uint64
+	Metadata      [3][32]byte
+	Marker        storeio.MarkerPosition
+	MarkerDigest  [32]byte
+	Tables        map[string]*resumeMember
+	markerTail    resumeSuffix
+	pending       []resumeAppend
 }
 
 type resumeMember struct {
@@ -320,7 +321,7 @@ func (c *JournalCursor) Resume(ctx context.Context, s *Session, p JournalResume)
 		}
 		c.Close()
 		err := d.txnLog.WithJournalCut(ctx, order, func(_ *storeio.TxnMarker) error {
-			if err := c.reset(d, jobs); err != nil {
+			if err := c.reset(d, jobs, &p); err != nil {
 				return err
 			}
 			return c.verifyResume(ctx, &p, true)
@@ -371,12 +372,26 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		old := resumeMember{Source: m.pos, Replica: m.image.replica}
 		if restore {
 			saved := p.Tables[m.file]
-			if saved == nil || saved.rotation != nil {
+			if saved == nil {
 				return storeio.ErrJournalGap
 			}
 			old = *saved
 		}
 		src := old.Source
+		if src.Header.StoreID == ([16]byte{}) || src.Sequence > pos.Sequence ||
+			src.Generation > pos.Generation || pos.Generation != m.table.Generation() ||
+			src.Sequence != old.Replica.Sequence || src.Header.StoreID != old.Replica.Header.StoreID ||
+			src.Header.JournalID != old.Replica.Header.JournalID || src.Header.SectorSize != old.Replica.Header.SectorSize {
+			return storeio.ErrJournalGap
+		}
+		if old.rotation != nil {
+			if p.CheckpointKey == ([32]byte{}) || !m.image.split.VerifyRetention(src, pos, old.rotation, block[:]) {
+				return storeio.ErrJournalGap
+			}
+			m.pos, m.generation, m.image.replica = src, src.Generation, old.Replica
+			m.image.split.Acknowledge(src)
+			continue
+		}
 		// Recovery folds the acknowledged prefix then rotates one header.
 		// The unused record area still proves the exact bytes that were
 		// folded. Reject a truncated prefix or an intervening append.
@@ -385,12 +400,6 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			src.Header = pos.Header
 		}
 		if !folded && (src.Header != pos.Header || src.Offset > pos.Offset) {
-			return storeio.ErrJournalGap
-		}
-		if src.Header.StoreID == ([16]byte{}) || src.Sequence > pos.Sequence ||
-			src.Generation > pos.Generation || pos.Generation != m.table.Generation() ||
-			src.Sequence != old.Replica.Sequence || src.Header.StoreID != old.Replica.Header.StoreID ||
-			src.Header.JournalID != old.Replica.Header.JournalID || src.Header.SectorSize != old.Replica.Header.SectorSize {
 			return storeio.ErrJournalGap
 		}
 		path := filepath.Join(d.dataDir, m.file)

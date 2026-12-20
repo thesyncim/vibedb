@@ -23,22 +23,23 @@ import (
 // Cursor follows the existing synchronous journal. It owns one repository
 // writer lock until Close. Only the publisher needs a live SQL session.
 type Cursor struct {
-	step     sync.Mutex
-	mu       sync.Mutex // published position and waiting readers only
-	pos      Position
-	private  bool // a promotion mirror may have skipped an applied prefix
-	stopped  bool
-	cancel   context.CancelFunc
-	watchers map[chan struct{}]struct{}
-	onError  func(error)
-	root     string
-	unlock   func()
-	local    *driver.Session
-	tail     driver.JournalCursor
-	peer     snapshotPeer
-	response io.ReadCloser
-	log      walLog
-	fault    error
+	step          sync.Mutex
+	mu            sync.Mutex // published position and waiting readers only
+	pos           Position
+	private       bool // a promotion mirror may have skipped an applied prefix
+	stopped       bool
+	cancel        context.CancelFunc
+	watchers      map[chan struct{}]struct{}
+	onError       func(error)
+	root          string
+	unlock        func()
+	local         *driver.Session
+	tail          driver.JournalCursor
+	peer          snapshotPeer
+	response      io.ReadCloser
+	log           walLog
+	fault         error
+	checkpointKey [32]byte
 }
 
 // OpenCursor establishes a verified base or resumes an HTTPS follower.
@@ -144,6 +145,7 @@ func (c *Cursor) rebase(ctx context.Context, applied Position) error {
 	}
 	c.tail.Close()
 	c.log, c.tail = log, tail
+	c.checkpointKey = [32]byte{}
 	if c.local != nil {
 		c.tail.SetOverflowWriter(&c.log)
 	}
@@ -574,9 +576,13 @@ func (c *Cursor) Close() error {
 	if c.unlock == nil {
 		return nil
 	}
+	var retain [32]byte
 	if c.local != nil && c.fault == nil && c.log.f != nil {
-		// Best effort only. Explicit Checkpoint reports persistence failures.
-		_ = c.checkpoint(context.Background(), false)
+		// An unread split can prevent a new checkpoint. Preserve the old
+		// transfer key in that case. Resume checks the exact WAL tip.
+		if err := c.checkpoint(context.Background(), c.checkpointKey != ([32]byte{})); err == nil || errors.Is(err, storeio.ErrJournalGap) {
+			retain = c.checkpointKey
+		}
 	}
 	c.closeResponse()
 	c.publish(true)
@@ -584,7 +590,7 @@ func (c *Cursor) Close() error {
 	if c.log.f != nil {
 		err = c.log.f.Close()
 	}
-	c.tail.Close()
+	c.tail.Detach(retain)
 	c.unlock()
 	c.unlock = nil
 	return err
