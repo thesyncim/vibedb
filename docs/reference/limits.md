@@ -369,6 +369,7 @@ the combined 50,000-row allowance if all rows are returned.
 | Exactly-once sessions | 128 per development group, up to 1,048,576 (`max_sessions`) | default / hard |
 | Active execution pins | 1,048,576 per ledger-home group (`MaxActiveExecutionPins`), one per pin session | hard |
 | Unused pin session | 120 s after Open on the home group's commit clock | invariant |
+| Cluster role catalog (roles, memberships, grants, default privileges, `ALTER SYSTEM` / `ALTER DATABASE` / `ALTER ROLE ... SET` defaults) | one replicated value: 4 MiB less its 32-byte envelope, in canonical JSON. A change that would exceed it fails with `54000` | hard |
 
 ### Connections, movement and backups
 

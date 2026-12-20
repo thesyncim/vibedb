@@ -156,11 +156,13 @@ the new catalog generation, within about a second.
 Roles are cluster catalog state too. `CREATE ROLE`, `ALTER ROLE`,
 `DROP ROLE`, `GRANT`, `REVOKE` and `ALTER ROLE ... SET` on any
 `--pg-listens` address apply on every address and survive a restart; no
-address keeps its own copy. A role or privilege another address added
-is honored at once: a lookup that misses re-reads the catalog before it
-refuses. `REVOKE`, `DROP ROLE` and a password change take effect at
-once on the address that ran them and on the others when they read the
-new catalog generation, within about a second.
+address keeps its own copy. A login, privilege check or `SET ROLE` that
+names a role or privilege another address just added re-reads the
+catalog before it refuses, so it succeeds at once. Listings such as
+`pg_roles`, and `REVOKE`, `DROP ROLE` or a password change, reach the
+other addresses when they read the new catalog generation: within about
+a second while they can reach the catalog group. The address that ran
+the statement applies it at once.
 
 ## 4. Stop everything and restart
 
