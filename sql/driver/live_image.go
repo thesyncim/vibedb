@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -84,7 +85,9 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 			tables = append(tables, t.collection)
 		}
 	}
-	buf := make([]byte, 64<<10)
+	block := imageblock.Borrow()
+	defer block.Release()
+	buf := block[:]
 	copyFile := func(src, out string, optional bool) error {
 		if err := ctx.Err(); err != nil {
 			return err

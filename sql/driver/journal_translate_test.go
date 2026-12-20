@@ -452,21 +452,37 @@ func TestRowJournalCheckpointPending(t *testing.T) {
 	if m.table.ImagePosition().Offset != 0 {
 		t.Fatal("expected journal recycle")
 	}
-	for i := 3; i <= 4; i++ {
-		exec(fmt.Sprintf("INSERT INTO cursor_input (id) VALUES (%d)", i))
+	exec("INSERT INTO cursor_input (id) VALUES (3)")
+	for i := 3; i <= 5; i++ {
+		if i == 4 {
+			exec("INSERT INTO cursor_input (id) VALUES (4)")
+			exec("INSERT INTO cursor_input (id) VALUES (5)")
+		}
 		before := m.image.replica
-		name, _, b, err = c.Read(ctx)
-		if err != nil || name != "" || len(b) == 0 {
+		name, off, b, err = c.Read(ctx)
+		if err != nil || len(b) == 0 {
 			t.Fatal(name, len(b), err)
 		}
-		d := storeio.ImageDelta(b)
-		file, at, _, raw, err := d.Take()
-		if err != nil || string(file) != m.file || at != before.FileOffset() || len(d) != 0 {
-			t.Fatal(string(file), at, len(d), err)
+		raw := b
+		want := 1
+		if i == 3 {
+			// Only the frame crossing the checkpoint carries the retained prefix.
+			if name != "" || off != 0 {
+				t.Fatal(name, off)
+			}
+			d := storeio.ImageDelta(b)
+			file, at, _, data, e := d.Take()
+			if e != nil || string(file) != m.file || at != before.FileOffset() || len(d) != 0 {
+				t.Fatal(string(file), at, len(d), e)
+			}
+			raw = data
+			want = 2
+		} else if name != m.file || off != before.FileOffset() || off == m.pos.FileOffset() {
+			t.Fatal("wrong standalone destination", name, off, m.pos.FileOffset())
 		}
 		var decoder storeio.ImageDecoder
 		rows, err := decoder.ImageRows(nil, before.Header, raw, storeio.TxnMarkerHeader{}, nil)
-		if err != nil || len(rows) != 5-i {
+		if err != nil || len(rows) != want {
 			t.Fatal(len(rows), err)
 		}
 		c.Advance()

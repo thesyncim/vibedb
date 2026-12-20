@@ -318,6 +318,71 @@ func sameImageWindow(a, b RecoveryJournalHeader) bool {
 	return a == b
 }
 
+// growImage emits the two destination header slots before any record that
+// exceeds its current capacity. The source may grow at a different cut.
+func (dst *RecoveryPosition) growImage(d *ImageDelta, name string, n uint64) error {
+	if dst.Offset > RecoveryJournalMaxCapacityBytes || n > RecoveryJournalMaxCapacityBytes-dst.Offset {
+		return ErrJournalGap
+	}
+	h := &dst.Header
+	if dst.Offset+n > h.Capacity {
+		if !h.AdaptiveCapacity || dst.Offset+n > h.MaxCapacity || h.RecycleCount == ^uint64(0) {
+			return ErrJournalGap
+		}
+		h.Capacity = min(h.MaxCapacity, max(h.Capacity*2, dst.Offset+n))
+		h.RecycleCount++
+		hdr, err := d.reserve(name, 0, recoveryJournalRegionStart+h.Capacity, recoveryJournalRegionStart)
+		if err != nil {
+			return err
+		}
+		if _, err = EncodeRecoveryJournalHeader(hdr, *h); err != nil {
+			return err
+		}
+		copy(hdr[RecoveryJournalHeaderSize:], hdr[:RecoveryJournalHeaderSize])
+	}
+	return nil
+}
+
+// TranslateCommit consumes the private bytes returned by ReadCommit. It
+// advances a copy of the replica position, published only after WAL sync.
+// Source header growth is local to the source. Only the final record is
+// portable across a checkpoint or structural split.
+func (dst RecoveryPosition) TranslateCommit(d *ImageDelta, name string, from, to RecoveryPosition, raw []byte) (RecoveryPosition, []byte, error) {
+	if from.Sequence != dst.Sequence || to.Sequence != from.Sequence+1 || to.Generation != from.Generation+1 || to.Offset <= from.Offset ||
+		dst.Header.StoreID != from.Header.StoreID || dst.Header.JournalID != from.Header.JournalID || dst.Header.SectorSize != from.Header.SectorSize {
+		return dst, nil, ErrJournalGap
+	}
+	n := to.Offset - from.Offset
+	if n > uint64(len(raw)) {
+		return dst, nil, ErrJournalGap
+	}
+	record := raw[len(raw)-int(n):]
+	if dst.Offset > dst.Header.Capacity {
+		return dst, nil, ErrJournalGap
+	}
+	*d = (*d)[:0]
+	if n > dst.Header.Capacity-dst.Offset {
+		if err := d.stageGrowth(name, record); err != nil {
+			return dst, nil, err
+		}
+		if err := dst.growImage(d, name, n); err != nil {
+			return dst, nil, err
+		}
+		data, err := d.reserve(name, dst.FileOffset(), 0, n)
+		if err != nil {
+			return dst, nil, err
+		}
+		record = data
+	}
+	if err := appendImageBatches(record, from.Generation, to, &dst, nil); err != nil {
+		return dst, nil, err
+	}
+	if len(*d) > 0 {
+		return dst, *d, nil
+	}
+	return dst, record, nil
+}
+
 // Append produces ordinary batch records for the replica's unchanged
 // physical base. Structural generations carry no row mutation. Keep the
 // source sequence numbers but count only actual batches on the replica.
@@ -364,24 +429,8 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		return dst, ErrJournalGap
 	}
 	n := uint64(retained) + end.Offset - p.Offset
-	if n > uint64(MaxImageDelta) || dst.Offset+n > RecoveryJournalMaxCapacityBytes {
-		return dst, ErrJournalGap
-	}
-	h := &dst.Header
-	if dst.Offset+n > h.Capacity {
-		if !h.AdaptiveCapacity || dst.Offset+n > h.MaxCapacity || h.RecycleCount == ^uint64(0) {
-			return dst, ErrJournalGap
-		}
-		h.Capacity = min(h.MaxCapacity, max(h.Capacity*2, dst.Offset+n))
-		h.RecycleCount++
-		hdr, err := d.reserve(name, 0, recoveryJournalRegionStart+h.Capacity, recoveryJournalRegionStart)
-		if err != nil {
-			return dst, err
-		}
-		if _, err = EncodeRecoveryJournalHeader(hdr, *h); err != nil {
-			return dst, err
-		}
-		copy(hdr[RecoveryJournalHeaderSize:], hdr[:RecoveryJournalHeaderSize])
+	if err := dst.growImage(d, name, n); err != nil {
+		return dst, err
 	}
 	data, err := d.reserve(name, dst.FileOffset(), 0, n)
 	var packed packedAppend

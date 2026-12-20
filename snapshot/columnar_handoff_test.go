@@ -413,11 +413,14 @@ func TestColumnarSplitBacklog(t *testing.T) {
 	checkRows(t, m.root, base.String(), 512)
 	checkRows(t, m.root, pos.String(), 8704)
 	execSQL(t, db, "UPDATE items SET kind = 'b' WHERE id = 100")
-	next := step(t, p)
-	if next.Base != base.Base || step(t, m) != next {
-		t.Fatal("update lost base")
+	execSQL(t, db, "UPDATE items SET kind = 'b' WHERE id = 101")
+	for _, want := range []int{8703, 8702} {
+		next := step(t, p)
+		if next.Base != base.Base || step(t, m) != next {
+			t.Fatal("update lost base")
+		}
+		checkRows(t, m.root, next.String(), want)
 	}
-	checkRows(t, m.root, next.String(), 8703)
 }
 
 func BenchmarkColumnarSplitBacklog(b *testing.B) {
@@ -530,4 +533,36 @@ func TestColumnarCommitPositionsAfterStaging(t *testing.T) {
 	checkRows(t, m.root, staged.String(), 257)
 	checkRows(t, m.root, first.String(), 258)
 	checkRows(t, m.root, second.String(), 257)
+}
+
+// Time publisher reads and WAL sync after a split, excluding SQL writes.
+func BenchmarkColumnarPostSplitNext(b *testing.B) {
+	db := openSource(b, "local")
+	execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, err := (Source{DB: db, Name: "postsplit"}).OpenCursor(b.Context(), b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	seed := p.Position()
+	for i := 0; i < 8704; i += 512 {
+		execSQL(b, db, columnarValues(i, 512))
+	}
+	base := step(b, p)
+	if base.Base != seed.Base {
+		b.Fatal("lost seed")
+	}
+	q := [2]string{"UPDATE items SET kind = 'b' WHERE id = 100", "UPDATE items SET kind = 'a' WHERE id = 100"}
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		b.StopTimer()
+		execSQL(b, db, q[i%2])
+		b.StartTimer()
+		if step(b, p).Base != base.Base {
+			b.Fatal("lost seed")
+		}
+		i++
+	}
+	b.ReportMetric(float64(p.Position().End-base.End)/float64(b.N), "WAL-B/op")
 }

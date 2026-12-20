@@ -181,8 +181,12 @@ Only synced frames are served.
 When a row or columnar journal grows, `Next` copies the new header slots with the
 first unread standalone commit. Later commits keep their own restore
 points. A recycled journal has a different history and needs a verified
-checkpoint boundary or a new seed. Multi-table decisions, split replay
-and oversized records can still group writes.
+checkpoint boundary or a new seed. The frame crossing a checkpoint
+or split can group multiple commits. After that frame syncs, `Next`
+again returns individual standalone commits. The publisher tracks the
+source and mirror offsets separately, so only a mirror that needs more
+space receives replacement headers. Multi-table decisions and oversized
+records can still group writes.
 
 A staged columnar insert may need several journal records. The publisher
 copies all its chunks in one cut so a restore never exposes part of the

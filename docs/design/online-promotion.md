@@ -54,7 +54,10 @@ reconnect. By default all three voters run on the candidate host. You can
   accepts the confirmed checkpoint without sending those writes again.
   A missing or mismatched boundary still requires a new seed.
   A checkpoint adds no row or generation to the mirror and does not
-  extend the mirror journal's capacity.
+  extend the mirror journal's capacity. After the boundary, `Next`
+  can save independent updates at separate positions again. It rewrites
+  the generation and checksum in private memory when a split advanced
+  the source generation without changing a row.
 - Budget **1 MiB of retention memory per tracked table**. When records
   and boundaries no longer fit together, the source moves records to a
   private file in the process temporary directory. Linux uses an unnamed

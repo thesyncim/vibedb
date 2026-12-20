@@ -28,7 +28,6 @@ type JournalCursor struct {
 	members            []journalMember
 	pending            int
 	next               storeio.RecoveryPosition
-	reader             storeio.RecoveryReader
 	order              []*durable.Table
 	marker, nextMarker storeio.MarkerPosition
 	delta              storeio.ImageDelta
@@ -156,15 +155,10 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 		return
 	}
 	m := &c.members[changed]
-	// After a checkpoint the source and mirror append at different
-	// offsets. Keep translating until a new seed aligns their journals.
-	if m.image != nil && m.image.replica != m.pos {
-		return c.readGroup(ctx)
-	}
 	if m.pos.Generation != m.generation {
 		return "", 0, nil, storeio.ErrJournalGap
 	}
-	next, raw, e := d.txnLog.ReadImageCommit(m.table, m.file, m.pos, &c.reader)
+	next, raw, e := d.txnLog.ReadImageCommit(m.table, m.file, m.pos, &c.delta)
 	if e == storeio.ErrJournalGap {
 		return c.readGroup(ctx)
 	}
@@ -177,11 +171,26 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 			return c.readGroup(ctx)
 		}
 	}
+	replica := m.pos
+	replicaNext := next
+	if image := m.image; image != nil {
+		replica = image.replica
+		if replica != m.pos {
+			replicaNext, raw, e = replica.TranslateCommit(&c.delta, m.file, m.pos, next, raw)
+			if errors.Is(e, storeio.ErrJournalGap) || errors.Is(e, storeio.ErrImageOverflow) {
+				return c.readGroup(ctx)
+			}
+			if e != nil {
+				return "", 0, nil, e
+			}
+		}
+		image.nextReplica = replicaNext
+	}
 	c.pending, c.next = changed, next
-	if next.Header != m.pos.Header {
+	if replicaNext.Header != replica.Header {
 		return "", 0, raw, nil
 	}
-	return m.file, m.pos.FileOffset(), raw, nil
+	return m.file, replica.FileOffset(), raw, nil
 }
 
 func (c *JournalCursor) checkLocked() error {
@@ -228,7 +237,7 @@ func (c *JournalCursor) Advance() {
 	m := &c.members[c.pending]
 	m.pos, m.generation = c.next, c.next.Generation
 	if m.image != nil {
-		m.image.replica = c.next
+		m.image.replica = m.image.nextReplica
 		m.image.split.Acknowledge(c.next)
 	}
 	c.pending = -1

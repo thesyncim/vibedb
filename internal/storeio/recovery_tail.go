@@ -22,21 +22,29 @@ func (r *RecoveryJournal) Position() RecoveryPosition {
 	return RecoveryPosition{r.header, r.cursor, r.nextSequence, r.LiveEndGeneration()}
 }
 
-// RecoveryReader owns the read-ahead buffer of a single consumer.
-type RecoveryReader struct{ stream recoveryRecordStream }
+// Make room for a header entry and record entry before writing either
+// prefix. The record may already occupy the beginning of this workspace.
+func (d *ImageDelta) stageGrowth(name string, record []byte) error {
+	prefix := recoveryJournalRegionStart + 2*(21+len(name))
+	if len(name) > 255 || prefix+len(record) > MaxImageDelta {
+		return ErrJournalGap
+	}
+	frame := slices.Grow((*d)[:0], prefix+len(record))[:prefix+len(record)]
+	copy(frame[prefix:], record)
+	*d = frame[:0]
+	return nil
+}
 
 // ReadCommit copies exactly one authenticated, sector-aligned append.
 // Conditional prepares have no standalone commit point. They require a
 // new database cut including the decision marker. When the returned header
 // changes, the bytes are an ImageDelta containing both the new header slots
 // and this record. Otherwise the bytes are the record alone.
-func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *RecoveryReader) (RecoveryPosition, []byte, error) {
+func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *ImageDelta) (RecoveryPosition, []byte, error) {
 	if r == nil || p.Header != r.header && !r.grewFrom(p.Header) || p.Offset >= r.cursor || p.Sequence >= r.nextSequence || r.hasBufferedBytes.Load() {
 		return p, nil, ErrJournalGap
 	}
-	stream := &reader.stream
-	buf := stream.buffer[:0]
-	*stream = recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: buf}
+	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: (*reader)[:0]}
 	raw, err := stream.imageRecord(p.Offset, r.header.SectorSize, recoveryJournalRegionStart)
 	if err != nil {
 		return p, nil, err
@@ -50,18 +58,13 @@ func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *Re
 	if rec.Kind == RecoveryRecordKindConditionalBatch || rec.Kind == RecoveryRecordKindDeltaBatch || rec.Generation != p.Generation+1 || padded != len(raw) {
 		return p, nil, ErrJournalGap
 	}
-	buf = raw
+	*reader = stream.buffer[:0]
+	buf := raw
 	if p.Header != r.header {
-		// Move the record once within the read buffer. reserve writes
-		// only the entry prefix and leaves the record bytes intact.
-		prefix := recoveryJournalRegionStart + 2*(21+len(name))
-		if len(name) > 255 || prefix+padded > MaxImageDelta {
-			return p, nil, ErrJournalGap
+		if err = reader.stageGrowth(name, raw); err != nil {
+			return p, nil, err
 		}
-		frame := slices.Grow(raw, prefix)[:prefix+padded]
-		copy(frame[prefix:], raw)
-		stream.buffer = frame
-		d := ImageDelta(frame[:0])
+		d := *reader
 		if err = d.add(r.file, name, 0, recoveryJournalRegionStart+r.header.Capacity, recoveryJournalRegionStart); err != nil {
 			return p, nil, err
 		}
