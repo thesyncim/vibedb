@@ -551,16 +551,8 @@ func (s *Snapshot) visitDirectChildren(old ReplicatedRoute, visit func(Replicate
 			continue
 		}
 		if hints, ok := o.receiptAuthority(old, child); ok {
-			if visit == nil {
+			if visit == nil || s.visitReceiptVoters(child, hints, visit) {
 				return true
-			}
-			if s.visitReceiptHolders(hints, visit) {
-				return true
-			}
-			for _, endpoint := range s.replicatedReplicas[child.replicaBase : int(child.replicaBase)+int(child.replicaCount)] {
-				if visit(endpoint) {
-					return true
-				}
 			}
 		}
 	}

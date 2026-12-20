@@ -520,7 +520,11 @@ A remote receipt probe gets at most one second and half the remaining
 request time. This leaves time to try another voter if the first one
 stops responding. A timeout never counts as proof. For the same abort
 challenge the gateway remembers up to twelve locations per lookup,
-including local storage, so sibling ranges can share probes.
+including local storage. It identifies a remote voter by node and
+incarnation, so a restarted voter gets a fresh probe. Sibling ranges
+can share an abort challenge only while the protection epoch and
+active policy generation agree. Once the list fills, the search
+continues without remembering additional voters.
 
 - A participant receipt also binds the coordinator group, incarnation and
   allocation. A cancellation fence must match the target ordinal. Recovery

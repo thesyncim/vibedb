@@ -132,3 +132,39 @@ func TestArchivedAbortSharedReceiptHolders(t *testing.T) {
 		t.Fatalf("shared receipt probes = %d, want local plus each voter once", calls)
 	}
 }
+
+func BenchmarkArchivedAbortSharedHolders(b *testing.B) {
+	r, target, recipe := archivedAbortFixture(b)
+	s := r.catalog.Current()
+	for len(s.replicatedShards) < 64 {
+		s.replicatedShards = append(s.replicatedShards, s.replicatedShards[0])
+	}
+	r.archive = func(context.Context, ReplicatedEndpoint, raftmember.GroupKey, replicatedstate.SplitReceiptChallenge) (int64, bool) {
+		return 0, false
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if archivedAbort(b.Context(), r, target, recipe, ReplicatedRoute{}, 0) {
+			b.Fatal("unexpected proof")
+		}
+	}
+}
+
+func TestArchivedAbortRestartedHolder(t *testing.T) {
+	r, target, recipe := archivedAbortFixture(t)
+	s := r.catalog.Current()
+	leaf := s.replicatedShards[0]
+	old := s.replicatedReplicas[leaf.replicaBase]
+	current := old
+	current.NodeIncarnation++
+	leaf.replicaBase = uint32(len(s.replicatedReplicas))
+	leaf.replicaCount = 1
+	s.replicatedReplicas = append(s.replicatedReplicas, current)
+	s.replicatedShards = append(s.replicatedShards, leaf)
+	r.archive = func(_ context.Context, peer ReplicatedEndpoint, _ raftmember.GroupKey, _ replicatedstate.SplitReceiptChallenge) (int64, bool) {
+		return 0, peer == current
+	}
+	if !archivedAbort(t.Context(), r, target, recipe, ReplicatedRoute{}, 0) {
+		t.Fatal("old incarnation suppressed the restarted receipt holder")
+	}
+}

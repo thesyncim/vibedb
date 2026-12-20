@@ -41,7 +41,9 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 		}
 	}
 	var seen receiptPeers
-	var previous replicatedstate.SplitReceiptChallenge
+	var q replicatedstate.SplitReceiptChallenge
+	var policy, protection uint64
+	var initialized bool
 	for i := range s.replicatedShards {
 		leaf := &s.replicatedShards[i]
 		o := leaf.splitOrigin
@@ -53,15 +55,16 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 		if !ok {
 			continue
 		}
-		b := replicatedstate.Binding{ClusterID: t.Group.ClusterID, ClusterIncarnation: t.Group.ClusterIncarnation, TopologyRecoveryEpoch: t.Group.TopologyRecoveryEpoch,
-			ShardIncarnation: t.Group.ShardIncarnation, GroupID: t.Group.GroupID, Distribution: string(t.Distribution), Shard: string(t.Shard), SchemaGeneration: t.SchemaGeneration,
-			ProtectionEpoch: leaf.command.ProtectionEpoch, ActivePolicyGeneration: leaf.command.ActivePolicyGeneration}
-		q := e.Challenge(b, t.RelationManifestDigest, recipe.Identity.ID)
-		// Sibling ranges often share all their voters. A lookup is keyed
-		// by parent and challenge, not by the child that led us there.
-		if q != previous {
+		// The parent, recipe and ordinal are fixed for this search. Only
+		// the security fences can change the challenge across certified leaves.
+		if !initialized || protection != leaf.command.ProtectionEpoch || policy != leaf.command.ActivePolicyGeneration {
+			b := replicatedstate.Binding{ClusterID: t.Group.ClusterID, ClusterIncarnation: t.Group.ClusterIncarnation, TopologyRecoveryEpoch: t.Group.TopologyRecoveryEpoch,
+				ShardIncarnation: t.Group.ShardIncarnation, GroupID: t.Group.GroupID, Distribution: string(t.Distribution), Shard: string(t.Shard), SchemaGeneration: t.SchemaGeneration,
+				ProtectionEpoch: leaf.command.ProtectionEpoch, ActivePolicyGeneration: leaf.command.ActivePolicyGeneration}
+			q = e.Challenge(b, t.RelationManifestDigest, recipe.Identity.ID)
+			protection, policy = leaf.command.ProtectionEpoch, leaf.command.ActivePolicyGeneration
+			initialized = true
 			seen.count = 0
-			previous = q
 		}
 		var verified bool
 		visit := func(peer ReplicatedEndpoint) bool {
@@ -75,13 +78,8 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 			verified = ok && (scalar == 0 || scalar == int64(ordinal)+1)
 			return verified
 		}
-		if visit(ReplicatedEndpoint{}) || s.visitReceiptHolders(hints, visit) {
+		if visit(ReplicatedEndpoint{}) || s.visitReceiptVoters(leaf, hints, visit) {
 			return verified && ctx.Err() == nil && r.catalog.Current() == s
-		}
-		for _, v := range s.replicatedReplicas[leaf.replicaBase : int(leaf.replicaBase)+int(leaf.replicaCount)] {
-			if visit(v) {
-				return verified && ctx.Err() == nil && r.catalog.Current() == s
-			}
 		}
 	}
 	return false

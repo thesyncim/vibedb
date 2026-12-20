@@ -149,21 +149,37 @@ func (s *Snapshot) visitReceiptHolders(suffix []byte, visit func(ReplicatedEndpo
 	return false
 }
 
+// Both direct retries and abort recovery search the certified ancestor
+// holders before the current voters. Neither search authorizes a write.
+func (s *Snapshot) visitReceiptVoters(leaf *replicatedCatalogShard, hints []byte, visit func(ReplicatedEndpoint) bool) bool {
+	if s.visitReceiptHolders(hints, visit) {
+		return true
+	}
+	for _, peer := range s.replicatedReplicas[leaf.replicaBase : int(leaf.replicaBase)+int(leaf.replicaCount)] {
+		if visit(peer) {
+			return true
+		}
+	}
+	return false
+}
+
 // A bounded duplicate filter avoids repeated RPCs across overlapping
 // voter sets. When full, keep searching without retaining more nodes.
 type receiptPeers struct {
-	nodes [12][16]byte
-	count int
+	nodes        [12][16]byte
+	incarnations [12]uint64
+	count        int
 }
 
 func (p *receiptPeers) first(peer ReplicatedEndpoint) bool {
-	for _, id := range p.nodes[:p.count] {
-		if id == peer.Node {
+	for i, id := range p.nodes[:p.count] {
+		if id == peer.Node && p.incarnations[i] == peer.NodeIncarnation {
 			return false
 		}
 	}
 	if p.count < len(p.nodes) {
 		p.nodes[p.count] = peer.Node
+		p.incarnations[p.count] = peer.NodeIncarnation
 		p.count++
 	}
 	return true
