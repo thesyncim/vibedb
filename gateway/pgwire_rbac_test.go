@@ -70,7 +70,9 @@ func dialSCRAMWireSession(
 	startup = append(startup, database...)
 	startup = append(startup, 0, 0)
 	binary.BigEndian.PutUint32(startup[:4], uint32(len(startup)))
-	if err := client.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	// Set both deadlines before startup. The server may close after writing
+	// an error that is still buffered in reader.
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		cleanup()
 		t.Fatal(err)
 	}
@@ -81,10 +83,6 @@ func dialSCRAMWireSession(
 
 	readMsg := func() (byte, []byte) {
 		t.Helper()
-		if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			cleanup()
-			t.Fatal(err)
-		}
 		var hdr [5]byte
 		if _, err := io.ReadFull(reader, hdr[:]); err != nil {
 			cleanup()
