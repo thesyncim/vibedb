@@ -75,6 +75,10 @@ var (
 	// replica's retained history. Retrying the same timestamp cannot
 	// succeed; it is PostgreSQL's snapshot_too_old.
 	ErrReadHistoryUnavailable = sqlStateError{code: "72000", msg: "gateway: AS OF history is no longer retained"}
+	// ErrSQLCursorLost reports a paged shard read whose cursor expired or
+	// whose replica changed serving state mid-statement. The statement can
+	// be retried as a whole.
+	ErrSQLCursorLost = sqlStateError{code: "40001", msg: "gateway: shard cursor lost; retry the statement"}
 )
 
 // ShardError is a typed failure a shard reported in an error frame. Kind is the
@@ -121,6 +125,8 @@ func (e *ShardError) SQLState() string {
 			return shardDeadlineSQLState
 		case shardservice.ErrorReadHistoryUnavailable:
 			return ErrReadHistoryUnavailable.SQLState()
+		case shardservice.ErrorCursorLost:
+			return ErrSQLCursorLost.SQLState()
 		}
 	}
 	return e.sqlState
@@ -197,6 +203,8 @@ func sentinelFor(kind shardservice.ErrorKind) error {
 		return ErrReadCutNotClosed
 	case shardservice.ErrorReadHistoryUnavailable:
 		return ErrReadHistoryUnavailable
+	case shardservice.ErrorCursorLost:
+		return ErrSQLCursorLost
 	default:
 		return ErrUnexpectedError
 	}

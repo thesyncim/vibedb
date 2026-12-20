@@ -673,6 +673,13 @@ func (e *Executor) queryWithProfileValidation(
 			attempt++
 			continue
 		}
+		// A lost shard cursor fails only this attempt: Query returns its
+		// result whole, so no row has left the gateway yet.
+		if errors.Is(err, ErrSQLCursorLost) && attempt < e.maxRetry {
+			e.metrics.observeRetry()
+			attempt++
+			continue
+		}
 		return nil, err
 	}
 }
@@ -1478,6 +1485,14 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	var resp *shardservice.ShardResponse
 	var typedCells []query.Cell
 	var err error
+	// The first page runs on the ordinary path; a larger result continues
+	// through the shard cursor that page opened.
+	transport, paged := e.client.(*ReplicatedSQLTransport)
+	if paged = paged && call.req.CursorEligible(); paged {
+		opctx = context.WithValue(opctx, sqlCursorPinKey{}, &sqlCursorPin{})
+		call.req.Cursor = shardservice.SQLCursorRequest{Op: shardservice.SQLCursorOpen, PageBytes: shardPageBytes}
+		defer func() { call.req.Cursor = shardservice.SQLCursorRequest{} }()
+	}
 	if typedClient, ok := e.client.(interface {
 		DoTyped(context.Context, string, *shardservice.ShardRequest) (*shardservice.ShardResponse, []query.Cell, error)
 	}); ok {
@@ -1487,6 +1502,19 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	}
 	if err != nil {
 		return nil, err
+	}
+	if paged && resp.Kind == shardservice.ResponseRows && resp.CursorID != 0 {
+		whole := &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: resp.Columns, Rows: resp.Rows}
+		whole.SetObservedTimestamp(resp.ObservedTimestamp())
+		err = transport.continueSQLCursor(opctx, call.address, call.req, resp.CursorID, shardPageBytes, len(resp.Columns),
+			func(page *shardservice.ShardResponse) error {
+				whole.Rows = append(whole.Rows, page.Rows...)
+				return checkAggregate(p, uint64(len(whole.Rows)), 0)
+			})
+		if err != nil {
+			return nil, err
+		}
+		resp, typedCells = whole, nil
 	}
 	obsTS := resp.ObservedTimestamp()
 	e.observeShardTimestamp(obsTS)
@@ -1622,7 +1650,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 				}
 
 				sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
-				resp, err := e.client.Do(sctx, pl.calls[i].address, pl.calls[i].req)
+				resp, err := e.doPaged(sctx, pl.calls[i].address, pl.calls[i].req)
 				sc()
 				if err != nil {
 					fail(err)
@@ -1924,6 +1952,40 @@ finished:
 		Columns:           columns,
 		Rows:              rows,
 	}, nil
+}
+
+// shardPageBytes is the encoded row payload of one shard cursor page.
+var shardPageBytes uint32 = 1 << 20
+
+// doPaged reads one shard's rows through a shard cursor when the transport
+// pages, so no single reply bounds the shard's result. A result that fits
+// one page costs the same single round trip as Do.
+func (e *Executor) doPaged(ctx context.Context, address string, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {
+	transport, ok := e.client.(*ReplicatedSQLTransport)
+	if !ok || !req.CursorEligible() {
+		return e.client.Do(ctx, address, req)
+	}
+	paged := *req
+	paged.RowBatch = shardservice.RowBatchRequest{BatchRows: shardservice.MaxRowBatchRows, BatchBytes: shardPageBytes}
+	var out *shardservice.ShardResponse
+	err := transport.DoBatches(ctx, address, &paged, func(batch *shardservice.ShardResponse) error {
+		if out == nil {
+			out = &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: batch.Columns, Rows: batch.Rows}
+		} else {
+			out.Rows = append(out.Rows, batch.Rows...)
+		}
+		if obs := batch.ObservedTimestamp(); !obs.IsEmpty() {
+			out.SetObservedTimestamp(obs)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = &shardservice.ShardResponse{Kind: shardservice.ResponseRows}
+	}
+	return out, nil
 }
 
 func distributedRowBatch(req *shardservice.ShardRequest) shardservice.RowBatchRequest {

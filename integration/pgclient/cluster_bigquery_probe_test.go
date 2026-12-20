@@ -76,14 +76,15 @@ func TestClusterLargeQueryProbe(t *testing.T) {
 			start := time.Now()
 			shapeCtx, cancelShape := context.WithTimeout(ctx, 45*time.Second)
 			n, err := countRows(shapeCtx, conn, shape, inTx)
+			timedOut := shapeCtx.Err() != nil
 			cancelShape()
-			if shapeCtx.Err() != nil {
+			if timedOut {
 				// A canceled statement leaves the connection unusable.
 				conn.Close(context.Background())
 				if conn, err = pgx.Connect(ctx, dsn); err != nil {
 					t.Fatal(err)
 				}
-				err = shapeCtx.Err()
+				err = context.DeadlineExceeded
 			}
 			code := "ok"
 			var pgErr *pgconn.PgError

@@ -1,0 +1,100 @@
+package driver
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/thesyncim/vibedb/query"
+)
+
+func cursorStrings(c *query.Cursor, columns int, dst []string) []string {
+	for c.Next() {
+		var b strings.Builder
+		for i := range columns {
+			cell := c.Cell(i)
+			b.WriteString(string(cell.AppendJSON(nil)))
+			b.WriteByte('|')
+		}
+		dst = append(dst, b.String())
+	}
+	return dst
+}
+
+// Every resumable shape returns, page by page over a partially owned cut,
+// exactly the rows of the ordinary materialized execution.
+func TestReplicatedPagesMatchMaterialized(t *testing.T) {
+	shapes := []struct {
+		sql     string
+		ordered bool
+	}{
+		{"SELECT id, source_id FROM docs", false},
+		{"SELECT id FROM docs WHERE source_id % 3 = 1", false},
+		{"SELECT id FROM docs LIMIT 40 OFFSET 9", false},
+		{"SELECT id, target_id FROM docs ORDER BY target_id DESC, id", true},
+		{"SELECT id FROM docs ORDER BY id DESC LIMIT 65 OFFSET 7", true},
+		{"SELECT count(*), sum(source_id) FROM docs", true},
+		{"SELECT source_id, count(*), max(target_id) FROM docs GROUP BY source_id", false},
+		{"SELECT id * 2, target_id - source_id FROM docs WHERE source_id % 3 = 1", false},
+		{"SELECT id FROM docs WHERE id < 0", true},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.sql, func(t *testing.T) {
+			ctx := t.Context()
+			p, _ := partialCursorInput(t, shape.sql)
+			var ordinary Cursor
+			if err := p.QueryInto(ctx, nil, &ordinary); err != nil {
+				t.Fatal(err)
+			}
+			columns := len(ordinary.Columns())
+			snapshot := ordinary.Snapshot()
+			want := cursorStrings(&snapshot, columns, nil)
+			if err := ordinary.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, input := range []int{1, 7, 1024} {
+				var pages ReplicatedPages
+				if err := p.OpenPages(ctx, nil, &pages); err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for calls := 0; ; calls++ {
+					if calls > 100000 {
+						t.Fatal("pages never end")
+					}
+					c, ok, err := pages.Next(ctx, input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !ok {
+						break
+					}
+					got = cursorStrings(&c, columns, got)
+				}
+				if err := pages.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !shape.ordered {
+					slices.Sort(got)
+					w := slices.Clone(want)
+					slices.Sort(w)
+					if !slices.Equal(got, w) {
+						t.Fatalf("input %d: got %d rows, want %d", input, len(got), len(w))
+					}
+					continue
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("input %d: got %v, want %v", input, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReplicatedPagesRefusesUnresumableShapes(t *testing.T) {
+	p, _ := partialCursorInput(t, "SELECT DISTINCT source_id FROM docs")
+	var pages ReplicatedPages
+	if err := p.OpenPages(t.Context(), nil, &pages); err != ErrPagesUnsupported {
+		t.Fatal(err)
+	}
+}

@@ -354,7 +354,7 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 	// execution bounds — no serialized plan-shaped field.
 	reqFields := structFieldNames(reflect.TypeOf(ShardRequest{}))
 	assertFieldSet(t, "ShardRequest", reqFields, map[string]bool{
-		"Authority": true,
+		"Authority": true, "Cursor": true, "Extensions": true,
 		"SQL":       true, "Params": true, "ParamTypes": true, "Distribution": true, "Shard": true,
 		"AllocationGeneration": true, "RoutingVersion": true, "OwnershipEpoch": true,
 		"HasMinPosition": true, "MinPosition": true, "ReadPolicy": true, "ReadCut": true, "ReadAsOf": true,

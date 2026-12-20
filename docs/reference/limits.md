@@ -227,7 +227,9 @@ precedes allocation except for join-pair addresses charged on commit.
 A failed reservation returns `53200` without retrying on a larger tier.
 Check concurrency as well as individual statement budgets. The shard
 working and result tiers are 8 and 4 MiB, and the interactive coordinator
-allows 16 MiB.
+allows 16 MiB. A resumable shard read whose reply passes 4 MiB continues
+as a [shard cursor](../design/query-execution.md#shard-cursors), which
+spills past the working tier instead of failing.
 
 **Cancellation under pressure.** When a sample exceeds the bound, the
 node cancels statements charged at least 1 MiB, largest first, with

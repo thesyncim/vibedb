@@ -1,0 +1,544 @@
+package shardservice
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/query"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+)
+
+// A shard cursor serves one read-only statement in pages from a single
+// pinned data cut. The cut, the session and the operator state stay on this
+// replica between pages; nothing runs between requests, so the consumer's
+// pull is the only pace. Cursors expire on lack of progress, checked inline
+// whenever the registry is touched; there is no reaper.
+const (
+	// DefaultSQLCursorIdle is how long a cursor may wait for its next page
+	// request before any later registry access closes it. Each served page
+	// restarts the clock, so a slow but steady consumer never expires.
+	DefaultSQLCursorIdle = 30 * time.Second
+	// sqlCursorInputRows is the input page of one cursor step.
+	sqlCursorInputRows = 1024
+	// sqlCursorStepInputPages bounds the input one request reads while its
+	// output page is still empty. A highly selective scan answers with an
+	// empty, non-final page instead of holding the request open.
+	sqlCursorStepInputPages = 64
+	// sqlCursorWorkingBytes is each cursor's in-memory operator budget;
+	// sorts and groups spill above it.
+	sqlCursorWorkingBytes = replicatedSQLWorkingBytes
+)
+
+var errSQLCursorBusy = errors.New("shardservice: SQL cursor is serving another page")
+
+type sqlCursor struct {
+	registry *sqlCursorRegistry
+	id       uint64
+	// Identity checked on every page: the principal, serving fence and
+	// statement text that opened it.
+	authority serviceauthz.Authority
+	fence     ReplicatedFence
+	sql       string
+
+	cut      raftservice.LinearizableDataReadCut
+	session  *sqldriver.ReplicatedReadSession
+	prepared *sqldriver.Prepared
+	pages    sqldriver.ReplicatedPages
+	pending  query.Cursor
+	columns  []Column
+	memory   nodemem.Reservation
+	cancel   query.CancelFlag
+
+	readApplied uint64
+	state       ReplicatedMemberState
+	observed    hlc.Timestamp
+
+	lastProgress time.Time
+	prev, next   *sqlCursor
+	busy         bool
+	registered   bool
+}
+
+// sqlCursorRegistry holds this server's open cursors in progress order: the
+// head served a page most recently. Expiry scans from the tail and stops at
+// the first cursor still inside its idle window.
+type sqlCursorRegistry struct {
+	mu         sync.Mutex
+	byID       map[uint64]*sqlCursor
+	head, tail *sqlCursor
+	idle       time.Duration
+	// wholeReply caps the reply served whole before a cursor opens;
+	// zero means the full reply tier.
+	wholeReply atomic.Int64
+	now        func() time.Time
+	// pages counts the cursor pages served after each first page.
+	pages atomic.Uint64
+}
+
+func (r *sqlCursorRegistry) init() {
+	if r.byID == nil {
+		r.byID = make(map[uint64]*sqlCursor)
+	}
+	if r.idle <= 0 {
+		r.idle = DefaultSQLCursorIdle
+	}
+	if r.now == nil {
+		r.now = time.Now
+	}
+}
+
+func (r *sqlCursorRegistry) unlinkLocked(c *sqlCursor) {
+	if c.prev != nil {
+		c.prev.next = c.next
+	} else {
+		r.head = c.next
+	}
+	if c.next != nil {
+		c.next.prev = c.prev
+	} else {
+		r.tail = c.prev
+	}
+	c.prev, c.next = nil, nil
+}
+
+func (r *sqlCursorRegistry) pushFrontLocked(c *sqlCursor) {
+	c.next = r.head
+	if r.head != nil {
+		r.head.prev = c
+	}
+	r.head = c
+	if r.tail == nil {
+		r.tail = c
+	}
+}
+
+// expireLocked detaches every idle cursor and returns them for closing
+// outside the lock.
+func (r *sqlCursorRegistry) expireLocked(now time.Time, dst []*sqlCursor) []*sqlCursor {
+	for c := r.tail; c != nil; {
+		prev := c.prev
+		if now.Sub(c.lastProgress) < r.idle {
+			break
+		}
+		if !c.busy {
+			r.unlinkLocked(c)
+			delete(r.byID, c.id)
+			c.registered = false
+			dst = append(dst, c)
+		}
+		c = prev
+	}
+	return dst
+}
+
+func closeSQLCursors(cursors []*sqlCursor) {
+	for _, c := range cursors {
+		c.release()
+	}
+}
+
+// expire closes idle cursors. Every open, page and close calls it.
+func (r *sqlCursorRegistry) expire() {
+	r.mu.Lock()
+	r.init()
+	var buf [4]*sqlCursor
+	expired := r.expireLocked(r.now(), buf[:0])
+	r.mu.Unlock()
+	closeSQLCursors(expired)
+}
+
+// register publishes an open cursor that has more pages.
+func (r *sqlCursorRegistry) register(c *sqlCursor) {
+	var id [8]byte
+	r.mu.Lock()
+	r.init()
+	for {
+		_, _ = rand.Read(id[:])
+		c.id = binary.LittleEndian.Uint64(id[:])
+		if _, taken := r.byID[c.id]; c.id != 0 && !taken {
+			break
+		}
+	}
+	now := r.now()
+	var buf [4]*sqlCursor
+	expired := r.expireLocked(now, buf[:0])
+	c.registry, c.lastProgress, c.busy, c.registered = r, now, true, true
+	r.byID[c.id] = c
+	r.pushFrontLocked(c)
+	r.mu.Unlock()
+	closeSQLCursors(expired)
+}
+
+// acquire claims a registered cursor for one page. A cursor that is
+// missing, expired or opened by a different principal, fence or statement
+// is reported as lost.
+func (r *sqlCursorRegistry) acquire(request *ReplicatedRequest, inner *ShardRequest) (*sqlCursor, error) {
+	r.mu.Lock()
+	r.init()
+	now := r.now()
+	var buf [4]*sqlCursor
+	expired := r.expireLocked(now, buf[:0])
+	c := r.byID[inner.Cursor.ID]
+	var err error
+	switch {
+	case c == nil || c.authority != inner.Authority || c.fence != request.Fence || c.sql != inner.SQL:
+		c, err = nil, nil
+	case c.busy:
+		c, err = nil, errSQLCursorBusy
+	default:
+		c.busy = true
+	}
+	r.mu.Unlock()
+	closeSQLCursors(expired)
+	return c, err
+}
+
+// finish returns a claimed cursor after a page. A cursor with more pages
+// records the progress and moves to the head; a finished or failed cursor
+// is removed and released.
+func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
+	r.mu.Lock()
+	if keep {
+		c.busy = false
+		c.lastProgress = r.now()
+		r.unlinkLocked(c)
+		r.pushFrontLocked(c)
+		r.mu.Unlock()
+		return
+	}
+	if c.registered {
+		r.unlinkLocked(c)
+		delete(r.byID, c.id)
+		c.registered = false
+	}
+	r.mu.Unlock()
+	c.release()
+}
+
+// remove closes a cursor by ID if it is idle and owned by this principal.
+func (r *sqlCursorRegistry) remove(request *ReplicatedRequest, inner *ShardRequest) {
+	c, err := r.acquire(request, inner)
+	if err == nil && c != nil {
+		r.finish(c, false)
+	}
+}
+
+// closeAll releases every cursor, for server shutdown.
+func (r *sqlCursorRegistry) closeAll() {
+	r.mu.Lock()
+	var all []*sqlCursor
+	for c := r.head; c != nil; c = c.next {
+		if !c.busy {
+			all = append(all, c)
+		}
+	}
+	for _, c := range all {
+		r.unlinkLocked(c)
+		delete(r.byID, c.id)
+		c.registered = false
+	}
+	r.mu.Unlock()
+	closeSQLCursors(all)
+}
+
+// Len reports the number of open cursors.
+func (r *sqlCursorRegistry) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byID)
+}
+
+// release frees everything the cursor pins: operator state and spill
+// files, the prepared statement and session, the memory reservation and,
+// last, the data cut's snapshot leases.
+func (c *sqlCursor) release() {
+	c.pending = query.Cursor{}
+	_ = c.pages.Close()
+	if c.prepared != nil {
+		_ = c.prepared.Close()
+		c.prepared = nil
+	}
+	if c.session != nil {
+		_ = c.session.Close()
+		c.session = nil
+	}
+	if c.memory.Active() {
+		c.cancel.BindShed(nil)
+		c.memory.Release()
+	}
+	_ = c.cut.Close()
+}
+
+type sqlCursorSource interface {
+	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+}
+
+// openSQLCursor prepares a cursor over its already pinned cut and serves
+// the first page. handled is false when the statement has no resumable
+// form; the caller then runs it on the materialized path over the same cut.
+func (server *ReplicatedServer) openSQLCursor(
+	ctx context.Context, c *sqlCursor, source sqlCursorSource, cut *replicatedstate.DataReadCut,
+	request *ReplicatedRequest, inner *ShardRequest, state ReplicatedMemberState, readApplied uint64,
+	observed hlc.Timestamp, semanticDirect bool, dst *ReplicatedResponse,
+) (response *ReplicatedResponse, handled bool, err error) {
+	if inner.PartialAggregate {
+		return nil, false, nil
+	}
+	// From here on every handled outcome leaves the cut with the cursor,
+	// which releases it on failure.
+	defer func() {
+		if handled && err != nil {
+			c.release()
+		}
+	}()
+	extensions, err := ext.ManagerForImage(inner.Extensions)
+	if err != nil {
+		return nil, true, err
+	}
+	c.cancel.Reset()
+	c.cancel.BindDone(ctx.Done())
+	defer c.cancel.BindDone(nil)
+	options := query.ExecOptions{
+		Cancel: &c.cancel, ResultRows: -1, ResultBytes: -1,
+		MemoryBytes: sqlCursorWorkingBytes, IntermediateBytes: sqlCursorWorkingBytes,
+		AggregateBytes: sqlCursorWorkingBytes, Extensions: extensions,
+	}
+	c.memory.Begin(nodemem.Installed())
+	if c.memory.Active() {
+		c.cancel.BindShed(c.memory.ShedSignal())
+		options.Memory = &c.memory
+	}
+	if c.session, err = source.NewDataReadSession(ctx, cut, options); err != nil {
+		return nil, true, err
+	}
+	if c.prepared, err = prepareShardSQL(ctx, c.session, inner.SQL, inner.ParamTypes, false); err != nil {
+		return nil, true, err
+	}
+	if err = c.prepared.OpenPages(ctx, runtimeArgs(inner.Params), &c.pages); err != nil {
+		if errors.Is(err, sqldriver.ErrPagesUnsupported) {
+			// The cut stays with the caller for the materialized path.
+			_ = c.prepared.Close()
+			_ = c.session.Close()
+			c.prepared, c.session = nil, nil
+			if c.memory.Active() {
+				c.cancel.BindShed(nil)
+				c.memory.Release()
+			}
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	c.authority, c.fence, c.sql = inner.Authority, request.Fence, strings.Clone(inner.SQL)
+	c.readApplied, c.state, c.observed = readApplied, state, observed
+	names := c.pages.Columns()
+	c.columns = make([]Column, len(names))
+	for i, name := range names {
+		c.columns[i] = Column{Name: strings.Clone(name), TypeOID: pgOIDJSON}
+	}
+	server.cursors.register(c)
+	response, more, err := c.page(ctx, inner.Cursor.PageBytes, semanticDirect, dst)
+	server.cursors.finish(c, err == nil && more)
+	return response, true, err
+}
+
+// stepSQLCursor serves Next and Close. A lost cursor is a definite
+// statement error, never a refusal: retrying the page elsewhere cannot help.
+func (server *ReplicatedServer) stepSQLCursor(
+	ctx context.Context, request *ReplicatedRequest, inner *ShardRequest, state ReplicatedMemberState,
+	semanticDirect bool, dst *ReplicatedResponse,
+) *ReplicatedResponse {
+	if inner.Cursor.Op == SQLCursorClose {
+		server.cursors.remove(request, inner)
+		return sqlCursorTerminal(state, &ShardResponse{Kind: ResponseRows}, semanticDirect, dst)
+	}
+	c, err := server.cursors.acquire(request, inner)
+	if err != nil || c == nil {
+		msg := "shardservice: SQL cursor is gone"
+		if err != nil {
+			msg = err.Error()
+		}
+		return sqlCursorTerminal(state, NewErrorResponse(ErrorCursorLost, msg), semanticDirect, dst)
+	}
+	c.cancel.BindDone(ctx.Done())
+	response, more, err := c.page(ctx, inner.Cursor.PageBytes, semanticDirect, dst)
+	c.cancel.BindDone(nil)
+	server.cursors.pages.Add(1)
+	if err != nil {
+		server.cursors.finish(c, false)
+		if replicatedReadSourceGone(ctx, err) {
+			return replicatedReadSourceGoneResponseInto(dst)
+		}
+		return sqlCursorTerminal(state, classifyError(replicatedSQLContextError(ctx, err)), semanticDirect, dst)
+	}
+	server.cursors.finish(c, more)
+	return response
+}
+
+func sqlCursorTerminal(state ReplicatedMemberState, result *ShardResponse, semanticDirect bool, dst *ReplicatedResponse) *ReplicatedResponse {
+	readApplied := state.Applied
+	if readApplied == 0 {
+		readApplied = 1
+	}
+	response := ensureReplicatedResponse(dst)
+	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: state, ReadApplied: readApplied}
+	if semanticDirect {
+		response.sqlResult, response.sqlOwned = result, true
+		return response
+	}
+	var encoded bytes.Buffer
+	if err := EncodeResponse(&encoded, result); err != nil {
+		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+		return response
+	}
+	response.Value = encoded.Bytes()
+	return response
+}
+
+// page fills one reply with whole rows up to pageBytes of cell payload. The
+// first row is always taken, so a row larger than a page travels alone.
+// Each page owns fresh storage: the consumer may retain its rows.
+func (c *sqlCursor) page(ctx context.Context, pageBytes uint32, semanticDirect bool, dst *ReplicatedResponse) (*ReplicatedResponse, bool, error) {
+	cols := len(c.columns)
+	limit := int(pageBytes)
+	var (
+		cells []Cell
+		arena []byte
+		size  int
+		rows  int
+		more  = true
+	)
+	steps := 0
+fill:
+	for {
+		for c.pending.Next() {
+			for col := range cols {
+				cell := c.pending.Cell(col)
+				if cell.IsNull() {
+					cells = append(cells, Cell{Null: true})
+					size++
+					continue
+				}
+				start := len(arena)
+				if payload := cell.Payload(); len(payload) != 0 {
+					arena = append(arena, payload...)
+				} else {
+					arena = cell.AppendJSON(arena)
+				}
+				cells = append(cells, Cell{Bytes: arena[start:len(arena):len(arena)]})
+				size += 5 + len(arena) - start
+			}
+			rows++
+			if size >= limit || rows >= maxRows {
+				break fill
+			}
+		}
+		if steps == sqlCursorStepInputPages {
+			break
+		}
+		cur, ok, err := c.pages.Next(ctx, sqlCursorInputRows)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			more = false
+			c.pending = query.Cursor{}
+			break
+		}
+		c.pending = cur
+		steps++
+	}
+	// A cell arena that grew moved earlier cells' bytes; rebase every slice
+	// onto the final arena.
+	if len(arena) != 0 {
+		off := 0
+		for i := range cells {
+			if !cells[i].Null {
+				n := len(cells[i].Bytes)
+				cells[i].Bytes = arena[off : off+n : off+n]
+				off += n
+			}
+		}
+	}
+	result := &ShardResponse{Kind: ResponseRows, Columns: c.columns}
+	if rows != 0 {
+		result.Rows = make([][]Cell, rows)
+		for r := range rows {
+			result.Rows[r] = cells[r*cols : (r+1)*cols : (r+1)*cols]
+		}
+	}
+	if more {
+		result.CursorID = c.id
+	}
+	if !c.observed.IsEmpty() {
+		result.SetObservedTimestamp(c.observed)
+	}
+	response := ensureReplicatedResponse(dst)
+	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: c.state, ReadApplied: c.readApplied}
+	if semanticDirect {
+		response.sqlResult, response.sqlOwned = result, true
+	} else {
+		var encoded bytes.Buffer
+		if err := EncodeResponse(&encoded, result); err != nil {
+			return nil, false, err
+		}
+		response.Value = encoded.Bytes()
+	}
+	return response, more, nil
+}
+
+// SQLCursorCount reports the open shard cursors after closing idle ones.
+func (server *ReplicatedServer) SQLCursorCount() int {
+	server.cursors.expire()
+	return server.cursors.Len()
+}
+
+// CloseSQLCursors releases every idle shard cursor and its pinned cut.
+func (server *ReplicatedServer) CloseSQLCursors() { server.cursors.closeAll() }
+
+// SetSQLCursorIdle sets how long a cursor may wait for its next page.
+func (server *ReplicatedServer) SetSQLCursorIdle(idle time.Duration) {
+	server.cursors.mu.Lock()
+	server.cursors.idle = idle
+	server.cursors.mu.Unlock()
+}
+
+// SetSQLCursorWholeReply caps the reply a statement may return whole
+// before it continues as a cursor; zero restores the full reply tier.
+func (server *ReplicatedServer) SetSQLCursorWholeReply(bytes int) {
+	server.cursors.wholeReply.Store(int64(bytes))
+}
+
+// CursorEligible reports whether req may be paged through a shard cursor.
+func (r *ShardRequest) CursorEligible() bool {
+	if r == nil || r.Cursor.present() {
+		return false
+	}
+	probe := *r
+	probe.Cursor = SQLCursorRequest{Op: SQLCursorOpen, PageBytes: 1}
+	return validSQLCursorRequest(&probe)
+}
+
+// SQLCursorPages reports the cursor pages served after first pages.
+func (server *ReplicatedServer) SQLCursorPages() uint64 { return server.cursors.pages.Load() }
+
+// sqlCursorContinues reports a first-page failure that paging removes: the
+// result outgrew one page, or a sort, group or join outgrew the working
+// budget that paged operators spill past.
+func sqlCursorContinues(err error) bool {
+	return errors.Is(err, errSQLReadFrameBound) || errors.Is(err, query.ErrResultBudget) ||
+		errors.Is(err, query.ErrIntermediateBudget) || errors.Is(err, query.ErrWorkBudget) ||
+		errors.Is(err, query.ErrAggregateBudget)
+}

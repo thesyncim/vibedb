@@ -741,6 +741,49 @@ type ShardRequest struct {
 	// evaluates SQL with exactly that set. Empty means no extensions and is
 	// absent on the wire.
 	Extensions string `json:",omitempty"`
+	// Cursor pages a read-only SQL result through a shard-side cursor. The
+	// zero value is the ordinary single reply.
+	Cursor SQLCursorRequest `json:",omitempty"`
+}
+
+// SQLCursorOp selects one step of a paged shard read.
+type SQLCursorOp uint8
+
+const (
+	SQLCursorNone SQLCursorOp = iota
+	// SQLCursorOpen runs the statement and returns its first page. A reply
+	// whose cursor ID is nonzero has more pages.
+	SQLCursorOpen
+	// SQLCursorNext returns the next page of an open cursor.
+	SQLCursorNext
+	// SQLCursorClose releases an open cursor early.
+	SQLCursorClose
+)
+
+// SQLCursorRequest is one step of a paged shard read. Next and Close repeat
+// the opening request with ID set, so the shard checks the same statement,
+// fence and principal on every page. PageBytes bounds the encoded rows of
+// one reply; a single row larger than a page travels alone.
+type SQLCursorRequest struct {
+	Op        SQLCursorOp
+	PageBytes uint32
+	ID        uint64
+}
+
+func (c SQLCursorRequest) present() bool { return c.Op != SQLCursorNone }
+
+func (c SQLCursorRequest) canonical() bool {
+	switch c.Op {
+	case SQLCursorNone:
+		return c == SQLCursorRequest{}
+	case SQLCursorOpen:
+		return c.ID == 0 && c.PageBytes != 0
+	case SQLCursorNext:
+		return c.ID != 0 && c.PageBytes != 0
+	case SQLCursorClose:
+		return c.ID != 0
+	}
+	return false
 }
 
 func (r *ShardRequest) mutationCapturePresent() bool {
@@ -1089,6 +1132,11 @@ const (
 	// succeeds by waiting: the history at that timestamp is gone on this
 	// replica.
 	ErrorReadHistoryUnavailable
+	// ErrorCursorLost reports a paged read whose shard cursor is gone: it
+	// expired without progress, or its replica restarted or lost the cursor
+	// in a leadership change. Restarting the statement is safe while no row
+	// of it has been delivered.
+	ErrorCursorLost
 )
 
 // String renders the kind name for diagnostics.
@@ -1140,13 +1188,15 @@ func (k ErrorKind) String() string {
 		return "ReadCutNotClosed"
 	case ErrorReadHistoryUnavailable:
 		return "ReadHistoryUnavailable"
+	case ErrorCursorLost:
+		return "CursorLost"
 	default:
 		return "Invalid"
 	}
 }
 
 // valid reports whether k names a real error member.
-func (k ErrorKind) valid() bool { return k >= ErrorNotOwner && k <= ErrorReadHistoryUnavailable }
+func (k ErrorKind) valid() bool { return k >= ErrorNotOwner && k <= ErrorCursorLost }
 
 // Column is one result column's metadata: its name and a PostgreSQL-style type
 // OID the codec treats as opaque.
@@ -1205,6 +1255,8 @@ type ShardResponse struct {
 	Transaction TransactionReply
 	// Exchange is present only on a successful exchange completion response.
 	Exchange ExchangeReply
+	// CursorID is nonzero on a page of a shard cursor that has more pages.
+	CursorID uint64
 }
 
 // ExchangeReply acknowledges a mailbox command or carries one pull result.

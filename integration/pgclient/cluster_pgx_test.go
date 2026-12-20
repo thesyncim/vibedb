@@ -439,8 +439,11 @@ func startDevCluster(t *testing.T) (string, *processLog) {
 	address := listener.Addr().String()
 	_ = listener.Close()
 
-	cluster := exec.Command(filepath.Join(bin, "vibedb"), "cluster", "dev",
-		"--root", filepath.Join(root, "state"), "--pg-listen", address)
+	clusterArgs := []string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address}
+	// VIBEDB_TEST_CLUSTER_ARGS appends flags, for example the node disk
+	// reserve flags on a nearly full development disk.
+	clusterArgs = append(clusterArgs, strings.Fields(os.Getenv("VIBEDB_TEST_CLUSTER_ARGS"))...)
+	cluster := exec.Command(filepath.Join(bin, "vibedb"), clusterArgs...)
 	output, err := cluster.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
