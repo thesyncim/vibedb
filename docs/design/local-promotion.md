@@ -43,8 +43,8 @@ users, grants and job history.
 - **Columnar tables.** Include `USING columnar` in the matching
   declaration. During [online promotion](online-promotion.md), ordinary
   writes stream incrementally from the first insert. Opening the stream
-  creates files for empty columnar tables. Oversized batches can require
-  a new image.
+  creates files for empty columnar tables. Direct inserts can span batches. A leaf
+  split or a physical rewrite can require a new image.
 - **Declarations.** Each `CREATE TABLE` you pass must state exactly the
   rules of the source table. Promotion compares CHECK constraints, foreign
   keys and each column's DEFAULT, generated expression, identity and

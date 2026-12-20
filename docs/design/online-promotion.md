@@ -30,9 +30,12 @@ reconnect. By default all three voters run on the candidate host. You can
   final cut includes writes made after the last readiness check.
 - Opening the stream creates storage and a journal for each empty
   columnar table. These files stay on disk even if you cancel promotion.
-  The first ordinary insert streams from the original seed. A batch too
-  large for one journal record can still force a fresh image and voter
-  verification.
+  The first ordinary insert streams from the original seed.
+- A direct multi-row `INSERT ... VALUES` can span journal batches.
+  The source [stages the statement](../transactions.md#large-transactions)
+  and sends the committed chunks together. Allow disk space for the
+  staging file. Leaf splits, journal recycling and writes that require
+  a physical rewrite can still force a new image and voter verification.
   Schedule bulk imports separately if repeated reseeding would delay
   cutover. Leave disk space for retained snapshot objects.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).

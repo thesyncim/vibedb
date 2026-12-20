@@ -817,3 +817,60 @@ func TestStagedCommitIneligibleTargetsFailCleanly(t *testing.T) {
 		})
 	}
 }
+
+func TestStagedColumnarStreamCrashAfterFirstChunk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	s, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Exec(ctx, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar"); err != nil {
+		t.Fatal(err)
+	}
+	var tail JournalCursor
+	if err := tail.Stage(ctx, s, filepath.Join(t.TempDir(), "seed")); err != nil {
+		t.Fatal(err)
+	}
+	defer tail.Close()
+	var q strings.Builder
+	q.WriteString("INSERT INTO items (id,kind) VALUES ")
+	for i := range 129 {
+		if i != 0 {
+			q.WriteByte(',')
+		}
+		fmt.Fprintf(&q, "(%d,'row-%d')", i, i)
+	}
+	var image string
+	interrupt := errors.New("stop after first chunk")
+	stagedChunkAppliedHook = func() error {
+		image = copyDatabaseFiles(t, path, t.TempDir())
+		return interrupt
+	}
+	defer func() { stagedChunkAppliedHook = nil }()
+	_, err = s.Exec(ctx, q.String())
+	stagedChunkAppliedHook = nil
+	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, interrupt) {
+		t.Fatalf("interrupted insert: %v", err)
+	}
+	if _, _, _, err := tail.Read(ctx); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("partial cut exposed: %v", err)
+	}
+	recovered := openStagedTestDB(t, image)
+	defer recovered.Close()
+	if got := stagedCount(t, recovered, "SELECT count(*) FROM items"); got != 129 {
+		t.Fatalf("recovered %d rows", got)
+	}
+	if got := stagedCount(t, recovered, "SELECT count(*) FROM items WHERE id = 128 AND kind = 'row-128'"); got != 1 {
+		t.Fatal("missing last row")
+	}
+	if _, err := os.Stat(image + stagedCommitSuffix); !os.IsNotExist(err) {
+		t.Fatalf("stage retained: %v", err)
+	}
+}

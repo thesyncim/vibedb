@@ -197,3 +197,81 @@ func benchmarkFirstMirror(b *testing.B, includeSeed bool) {
 	}
 	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
 }
+
+func columnarValues(first, count int) string {
+	var s strings.Builder
+	s.WriteString("INSERT INTO items (id,kind) VALUES ")
+	for i := range count {
+		if i != 0 {
+			s.WriteByte(',')
+		}
+		fmt.Fprintf(&s, "(%d,'a')", first+i)
+	}
+	return s.String()
+}
+
+func TestColumnarMultiBatchMirror(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, m, _ := streamPair(t, db)
+	prev := p.Position()
+	rows := 0
+	for _, count := range []int{129, 257, 129} {
+		execSQL(t, db, columnarValues(rows, count))
+		pos := step(t, p)
+		if pos.Base != prev.Base || pos.End <= prev.End || step(t, m) != pos {
+			t.Fatalf("lost seed %v -> %v", prev, pos)
+		}
+		checkRows(t, m.root, prev.String(), rows)
+		rows += count
+		prev = pos
+	}
+	checkRows(t, m.root, prev.String(), rows)
+}
+
+// Highly compressible rows can fill the typed row array before filling
+// the leaf's byte budget. Cross that boundary, restore both cuts and
+// verify that the next ordinary insert streams from the resulting cut.
+func TestColumnarMirrorAcrossFullLeaf(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	execSQL(t, db, columnarValues(0, 4097))
+	pos := step(t, p)
+	if step(t, m) != pos {
+		t.Fatal("mirror behind after split")
+	}
+	checkRows(t, m.root, base.String(), 0)
+	checkRows(t, m.root, pos.String(), 4097)
+	execSQL(t, db, columnarValues(4097, 1))
+	next := step(t, p)
+	if next.Base != pos.Base || next.End <= pos.End || step(t, m) != next {
+		t.Fatal("stream did not resume after split")
+	}
+	checkRows(t, m.root, next.String(), 4098)
+}
+
+func BenchmarkColumnarMultiBatchMirror(b *testing.B) {
+	db := openSource(b, "local")
+	execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, m, _ := streamPair(b, db)
+	prev := p.Position()
+	reseeds := 0
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		b.StopTimer()
+		q := columnarValues(i*129, 129)
+		b.StartTimer()
+		execSQL(b, db, q)
+		pos := step(b, p)
+		if step(b, m) != pos {
+			b.Fatal("mirror behind")
+		}
+		if pos.Base != prev.Base {
+			reseeds++
+		}
+		prev = pos
+	}
+	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
+}

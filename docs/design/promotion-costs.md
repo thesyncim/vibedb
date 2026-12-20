@@ -111,3 +111,21 @@ allocated 6.34 MB instead of 8.04 MB. Allocation counts barely changed
 of three interleaved five-iteration runs on the same machine with two
 Go processors. Allocated bytes include temporary buffers and do not
 measure peak RSS.
+
+## Inserts that span journal batches
+
+`BenchmarkColumnarMultiBatchMirror` inserts 129 new rows per statement
+into a columnar table with a numeric primary key and a short text value.
+It times SQL execution and both cursor steps over loopback TLS. It
+excludes statement construction, cursor setup and RF3 provisioning.
+
+| Median per statement | Before (1894bc8c3) | Staged insert |
+| --- | ---: | ---: |
+| Time | 93.2 ms | 32.9 ms |
+| Allocated bytes | 2,541,896 | 274,245 |
+| Allocations | 1,723 | 454 |
+| Replacement seeds | 1 | 0 |
+
+Three interleaved runs used `-benchtime=3x -benchmem -cpu=2` on an
+Apple M4 Max. These short runs fit in one physical leaf. A structural
+split can still replace the seed.

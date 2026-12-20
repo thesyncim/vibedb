@@ -475,6 +475,16 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	ei := 0
 	mi := leaf.mutationAt
 	for ei < len(existingKeys) || mi < leaf.mutationEnd {
+		// Split before appending beyond the typed batch. A trailing
+		// delete that consumes no output row can still finish in place.
+		if len(mergedKeys) == storeio.ColumnarPrimaryLeafMaxRows {
+			nextIsDelete := mi < leaf.mutationEnd && c.batchPrimaryMutations[mi].remove &&
+				(ei == len(existingKeys) || bytes.Compare(c.batchPrimaryMutations[mi].key, existingKeys[ei]) <= 0)
+			if !nextIsDelete {
+				c.primaryLeafSplitRequired.Add(1)
+				return bytes.Clone(mergedKeys[len(mergedKeys)/2]), errBatchLeafFull
+			}
+		}
 		if mi >= leaf.mutationEnd {
 			mergedKeys = append(mergedKeys, existingKeys[ei])
 			if err := mergedBatch.AppendRowFrom(existingBatch, ei); err != nil {
@@ -542,13 +552,6 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	}
 	leaf.docDelta = len(mergedKeys) - len(existingKeys)
 	leaf.finalLen = len(mergedKeys)
-	if len(mergedKeys) > storeio.ColumnarPrimaryLeafMaxRows {
-		c.primaryLeafSplitRequired.Add(1)
-		return append([]byte(nil), mergedKeys[len(mergedKeys)/2]...), errors.Join(
-			ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull,
-		)
-	}
-
 	leaf.frameGen = baseGen + 1
 	var builder storeio.ColumnarPrimaryLeafBuilder
 	image, err := storeio.EncodeBestColumnarPrimaryLeaf(

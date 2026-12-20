@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -594,7 +595,11 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		return nil, true, err
 	}
 	beforeGeneration := t.collection.Generation()
-	err = writeColumnarRows(t, t.collection, keys, batches)
+	if t.columnarCursors.Load() != 0 && numRows > limits.MaxBatchDocuments {
+		err = c.db.stageColumnarInsertLocked(ctx, tree.Table, t, keys, batches)
+	} else {
+		err = writeColumnarRows(t, t.collection, keys, batches)
+	}
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		if !t.conflicts.recordWriteIfNoActive() {
 			t.conflicts.recordBinary(rawBinaryKeys(keys))
@@ -1133,4 +1138,66 @@ func deleteColumnarRows(t *table, keys [][]byte) (int, error) {
 		}
 	}
 	return t.collection.DeleteColumnarKeys(keys)
+}
+
+// An escaped row can be larger than its typed representation. Keep the
+// native path available if the journal cannot represent it before commit.
+var errColumnarStageEncoding = errors.New("columnar row exceeds journal encoding limit")
+
+// stageColumnarInsertLocked runs after the direct VALUES path has checked
+// types, key uniqueness and constraints. Fence one decision before writing
+// any chunk. Recovery replays the same final row images, including a prefix
+// already present in the journal when a process stopped.
+func (d *database) stageColumnarInsertLocked(ctx context.Context, name string, t *table, keys [][]byte, batches []*columnbatch.Batch) error {
+	path := d.stagedCommitPath()
+	err := writeStage(d, path, 32<<10, func(w *stagedWriter) error {
+		w.table(name, t.meta.Storage)
+		var doc []byte
+		var builder storeio.ColumnarPrimaryLeafBuilder
+		one := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(one)
+		i := 0
+		for _, b := range batches {
+			for r := range b.Rows {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				doc = appendColumnarBatchRowJSON(doc[:0], b, r)
+				if len(doc) > t.collection.MaxDocumentBytes() {
+					return errColumnarStageEncoding
+				}
+				// Even a fully split batch must be replayable after the
+				// decision. Verify the single-row physical leaf bound.
+				if err := b.SliceRowsInto(one, r, r+1); err != nil {
+					return err
+				}
+				payload, err := storeio.BuildColumnarPrimaryLeafPayload(keys[i:i+1], one, &builder)
+				if err != nil {
+					return err
+				}
+				if storeio.ColumnarPrimaryLeafExtentClass(len(payload)) > storeio.CommonPrimaryLeafMaxExtentBytes {
+					return durable.ErrDocumentTooLarge
+				}
+				w.put(0, keys[i], doc)
+				if w.err != nil {
+					return w.err
+				}
+				i++
+			}
+		}
+		return ctx.Err()
+	})
+	if err == errColumnarStageEncoding {
+		return t.collection.PutColumnarBatches(keys, batches)
+	}
+	if err != nil {
+		return err
+	}
+	if err := d.applyStagedCommitLocked(path); err != nil {
+		return d.failStagedCommit(err)
+	}
+	if err := d.removeStagedCommitLocked(path); err != nil {
+		return d.failStagedCommit(err)
+	}
+	return nil
 }

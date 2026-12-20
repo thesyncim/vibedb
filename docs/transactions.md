@@ -303,6 +303,16 @@ existing row the transaction rewrites is removed, then the final rows
 are written. This way a transaction that swaps unique values never
 collides partway through. Commits with pending DDL, distributed targets,
 columnar tables or replicated tables keep their single-step bounds.
+
+While a local journal cursor is open, a direct autocommit columnar
+`INSERT ... VALUES` with more rows than one journal batch uses a format
+0 staging file. Each chunk goes through the table journal. A reader
+can see the complete statement only after the last chunk. If apply
+stops early, reopen the database to finish the write before resuming
+promotion. This path requires explicit columns, a single primary key
+and directly encodable scalar values. It excludes `RETURNING`, conflict
+actions, secondary indexes, checks, triggers and foreign keys.
+
 ### Large RF3 transactions
 
 An interactive transaction can touch more than 256 groups. The gateway

@@ -214,6 +214,43 @@ func (t *tx) commitStaged(dirty []commitDirtyTable) error {
 }
 
 func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err error) {
+	return writeStage(d, path, stagedCommitBuffer, func(w *stagedWriter) error {
+		for i := range dirty {
+			state, meta := dirty[i].state, dirty[i].table.meta
+			w.table(dirty[i].name, meta.Storage)
+			index := uint32(i)
+			// Decide from the table as it is now: a unique index created after
+			// BEGIN constrains this apply too.
+			if metaHasUniqueIndex(meta) {
+				for wi := range state.writes.count() {
+					if key, m := state.writes.at(wi); m.existed {
+						w.delete(index, byteview.Bytes(key))
+					}
+				}
+				w.barrier()
+				for wi := range state.writes.count() {
+					if key, entry := state.writes.at(wi); !entry.remove {
+						w.put(index, byteview.Bytes(key), entry.document())
+					}
+				}
+				continue
+			}
+			for wi := range state.writes.count() {
+				key, entry := state.writes.at(wi)
+				switch {
+				case !entry.existed && entry.remove:
+				case entry.remove:
+					w.delete(index, byteview.Bytes(key))
+				default:
+					w.put(index, byteview.Bytes(key), entry.document())
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func writeStage(d *database, path string, size int, emit func(*stagedWriter) error) (err error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("vibedb: create staged transaction: %w", err)
@@ -221,8 +258,8 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 	written := false
 	defer func() {
 		closeErr := file.Close()
-		if err == nil {
-			err = closeErr
+		if err == nil && closeErr != nil {
+			err = d.failStagedCommit(closeErr)
 		}
 		if err != nil && !written {
 			// Nothing durable names this file as committed: its commit
@@ -234,38 +271,10 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 			}
 		}
 	}()
-	w := stagedWriter{buffer: bufio.NewWriterSize(file, stagedCommitBuffer)}
+	w := stagedWriter{buffer: bufio.NewWriterSize(file, size)}
 	w.header()
-	for i := range dirty {
-		state, meta := dirty[i].state, dirty[i].table.meta
-		w.table(dirty[i].name, meta.Storage)
-		index := uint32(i)
-		// Decide from the table as it is now: a unique index created after
-		// BEGIN constrains this apply too.
-		if metaHasUniqueIndex(meta) {
-			for wi := range state.writes.count() {
-				if key, m := state.writes.at(wi); m.existed {
-					w.delete(index, byteview.Bytes(key))
-				}
-			}
-			w.barrier()
-			for wi := range state.writes.count() {
-				if key, entry := state.writes.at(wi); !entry.remove {
-					w.put(index, byteview.Bytes(key), entry.document())
-				}
-			}
-			continue
-		}
-		for wi := range state.writes.count() {
-			key, entry := state.writes.at(wi)
-			switch {
-			case !entry.existed && entry.remove:
-			case entry.remove:
-				w.delete(index, byteview.Bytes(key))
-			default:
-				w.put(index, byteview.Bytes(key), entry.document())
-			}
-		}
+	if err := emit(&w); err != nil {
+		return err
 	}
 	w.commit()
 	if w.err == nil {
@@ -404,7 +413,11 @@ func openStagedReader(path string) (*stagedReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &stagedReader{file: file, buffer: bufio.NewReaderSize(file, stagedCommitBuffer)}, nil
+	size := stagedCommitBuffer
+	if info, err := file.Stat(); err == nil && info.Size() < int64(size) {
+		size = int(info.Size())
+	}
+	return &stagedReader{file: file, buffer: bufio.NewReaderSize(file, size)}, nil
 }
 
 func (r *stagedReader) close() error { return r.file.Close() }
@@ -691,7 +704,10 @@ func (d *database) applyStagedCommitLocked(path string) (err error) {
 				if err := chunk.flush(); err != nil {
 					return err
 				}
-				if !slices.Contains(owned, table) {
+				// Columnar streaming needs every chunk in the table journal.
+				// The catalog write lock hides intermediate generations and
+				// the cursor reads the entire cut as one frame.
+				if !table.isColumnar() && !slices.Contains(owned, table) {
 					if err := table.collection.BeginRedoOwned(); err != nil {
 						return err
 					}
