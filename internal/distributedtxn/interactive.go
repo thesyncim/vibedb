@@ -813,6 +813,18 @@ func (c *InteractiveCoordinator) ResolveIntent(ctx context.Context, groupID uint
 //   - If ABORTED: rolls back intents on all participants.
 //   - If not found: returns TxnDecisionUnknown, nil.
 func (c *InteractiveCoordinator) RecoverTransaction(ctx context.Context, txnID uint64) (TxnDecisionStatus, error) {
+	return c.recoverTransaction(ctx, txnID, nil)
+}
+
+// An observed intent can live outside the recorded participant list after
+// routing changes. Release it using the winning decision before marking
+// the record resolved, even when a commit races an attempted abort.
+type observedIntent struct {
+	group uint64
+	ts    hlc.Timestamp
+}
+
+func (c *InteractiveCoordinator) recoverTransaction(ctx context.Context, txnID uint64, observed *observedIntent) (TxnDecisionStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return TxnDecisionUnknown, err
 	}
@@ -848,18 +860,34 @@ func (c *InteractiveCoordinator) RecoverTransaction(ctx context.Context, txnID u
 		}
 	}
 
-	if rec.Status != TxnDecisionCommitted && rec.Status != TxnDecisionAborted {
-		return rec.Status, ErrCommitOutcomeUnknown
-	}
-	commit := rec.Status == TxnDecisionCommitted
-	if err := c.resolveAllParticipants(ctx, rec.Participants, rec.TxnID, c.releaseTimestamp(rec), commit); err != nil {
+	if err := c.resolveDecision(ctx, rec, observed); err != nil {
 		return rec.Status, err
 	}
-	if commit && !rec.CommitTS.IsEmpty() {
+	if rec.Status == TxnDecisionCommitted && !rec.CommitTS.IsEmpty() {
 		c.cfg.Clock.Absorb(rec.CommitTS)
 	}
-	c.markDecisionResolvedBestEffort(ctx, rec.TxnID)
 	return rec.Status, nil
+}
+
+func (c *InteractiveCoordinator) resolveDecision(ctx context.Context, rec DecisionRecord, observed *observedIntent) error {
+	if rec.Status != TxnDecisionCommitted && rec.Status != TxnDecisionAborted {
+		return ErrCommitOutcomeUnknown
+	}
+	commit := rec.Status == TxnDecisionCommitted
+	ts := c.releaseTimestamp(rec)
+	if err := c.resolveAllParticipants(ctx, rec.Participants, rec.TxnID, ts, commit); err != nil {
+		return err
+	}
+	if observed != nil && !slices.Contains(rec.Participants, observed.group) {
+		if rec.CommitTS.IsEmpty() {
+			ts = observed.ts
+		}
+		if err := c.cfg.Participants.ResolveIntent(ctx, observed.group, rec.TxnID, ts, commit); err != nil {
+			return err
+		}
+	}
+	c.markDecisionResolvedBestEffort(ctx, rec.TxnID)
+	return nil
 }
 
 // A pre-upgrade RF3 commit used an unstamped release. Replay the exact
@@ -1893,21 +1921,8 @@ func (c *InteractiveCoordinator) resolveConflictingIntent(
 	}
 	if rec.Status == TxnDecisionPending {
 		if c.isPendingDecisionExpired(rec) {
-			status, rerr := c.RecoverTransaction(ctx, conflictTxnID)
-			if rerr != nil {
-				return false, rerr
-			}
-			// Ensure groupID itself is resolved even if not present in rec.Participants.
-			if !slices.Contains(rec.Participants, groupID) && status != TxnDecisionUnknown {
-				ts := rec.CommitTS
-				if ts.IsEmpty() {
-					ts = intentTS
-				}
-				if err := c.cfg.Participants.ResolveIntent(ctx, groupID, conflictTxnID, ts, status == TxnDecisionCommitted); err != nil {
-					return false, err
-				}
-			}
-			return true, nil
+			status, err := c.recoverTransaction(ctx, conflictTxnID, &observedIntent{group: groupID, ts: intentTS})
+			return status != TxnDecisionUnknown && err == nil, err
 		}
 		if allowWait && c.cfg.ContentionWaitTimeout > 0 && (selfTxnID == 0 || selfTxnID < conflictTxnID) {
 			if c.waitForInFlightCommit(ctx, conflictTxnID, c.cfg.ContentionWaitTimeout) {
@@ -2711,9 +2726,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 			commitTS = existing.CommitTS
 		}
 		if confirmedAbort {
-			if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-				t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-			}
+			_ = t.coord.resolveDecision(cleanupCtx, decision, nil)
 			t.clearLocalStateLocked()
 			t.state.Store(uint32(txnAborted))
 			t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
@@ -2724,9 +2737,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	// Phase 3: Transaction is durably COMMITTED; resolve intents forward across all participants.
 	// Use WithoutCancel so a late caller timeout cannot leave intents unresolved after commit.
 	resolveCtx := context.WithoutCancel(ctx)
-	if resolveErr := t.coord.resolveAllParticipants(resolveCtx, dirtyGroups, t.id, t.coord.releaseTimestamp(decision), true); resolveErr == nil {
-		t.coord.markDecisionResolvedBestEffort(resolveCtx, t.id)
-	}
+	_ = t.coord.resolveDecision(resolveCtx, decision, nil)
 	t.clearLocalStateLocked()
 	t.state.Store(uint32(txnCommitted))
 	t.coord.releaseRowLocksNotIn(resolveCtx, lockedGroups, dirtyGroups, t.id)
