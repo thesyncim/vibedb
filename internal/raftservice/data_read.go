@@ -99,6 +99,21 @@ type LinearizableDataReadCut struct {
 	state      ServingState
 	generation *ownerGeneration
 	owner      *Owner
+	// parked reports that Park returned the cut's read admission slot.
+	parked bool
+}
+
+// Park returns the cut's pending-read admission slot while keeping its
+// snapshot and serving generation pinned. A cut held across requests, such
+// as a paged cursor's, would otherwise occupy read admission and keep the
+// owner batching reads as though they were concurrent. Close still releases
+// everything else. Park is idempotent.
+func (cut *LinearizableDataReadCut) Park() {
+	if cut == nil || cut.owner == nil || cut.parked {
+		return
+	}
+	cut.parked = true
+	cut.owner.releasePendingRead(1)
 }
 
 // LinearizablePointReadRequest selects the narrow live point-read lane. It
@@ -360,8 +375,10 @@ func (cut *LinearizableDataReadCut) Close() error {
 		err = cut.data.Close()
 	}
 	cut.generation.release()
-	cut.owner.releasePendingRead(1)
-	cut.generation, cut.owner = nil, nil
+	if !cut.parked {
+		cut.owner.releasePendingRead(1)
+	}
+	cut.generation, cut.owner, cut.parked = nil, nil, false
 	cut.source = nil
 	cut.state = ServingState{}
 	return err
