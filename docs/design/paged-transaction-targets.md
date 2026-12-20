@@ -179,6 +179,11 @@ through `ReplicatedShardParticipantStore`:
   recovery read. A conflicting answer, or a resolver that did not stage
   (a restarted gateway), reads `PagesStaged`, `PagesReleased` and the
   revision under the gateway's internal authority and resumes there.
+  If every attempt reports an unavailable leader or an explicit
+  unavailable refusal, a restarted gateway waits and rereads the durable
+  counters. This extra retry window lasts up to five seconds or the
+  caller's deadline, whichever comes first. The decision stays fixed.
+  Ambiguous outcomes and authorization failures end this retry loop.
 - **One group.** The one-round `ApplySingleTarget` is one command, so a
   group whose write set and read checks pass one page leaves the 1PC
   lane before reserving anything (`ErrSingleGroupNeedsTwoPhase`) and

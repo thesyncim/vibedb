@@ -3283,6 +3283,68 @@ func (s *ReplicatedShardParticipantStore) resolveTarget(
 	commitTS hlc.Timestamp,
 	commit bool,
 ) error {
+	if staged != nil {
+		return s.resolveTargetOnce(authCtx, g, groupID, txnID, local, staged, id, commitTS, commit)
+	}
+	// A replacement gateway knows the decision but has no local stage.
+	// Retry from a fresh durable target read, never from an assumed page.
+	return retryDecidedRelease(authCtx, func(ctx context.Context) error {
+		return s.resolveTargetOnce(ctx, g, groupID, txnID, local, nil, id, commitTS, commit)
+	})
+}
+
+// A recovery read can exhaust its immediate RPC attempts before an election
+// settles. Only wait on explicit unavailability. Unknown outcomes, authority
+// failures and stale or malformed evidence must still reach the caller.
+func retryDecidedRelease(ctx context.Context, release func(context.Context) error) error {
+	err := release(ctx)
+	if !transientReleaseFailure(err) {
+		return err
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		if waitErr := waitReplicatedFailoverRetry(retryCtx, attempt); waitErr != nil {
+			return errors.Join(err, waitErr)
+		}
+		if cause := context.Cause(retryCtx); cause != nil {
+			return errors.Join(err, cause)
+		}
+		err = release(retryCtx)
+		if !transientReleaseFailure(err) {
+			return err
+		}
+	}
+}
+
+func transientReleaseFailure(err error) bool {
+	switch e := err.(type) {
+	case *ReplicatedRefusalError:
+		return e.Code == shardservice.ReplicatedRefusalUnavailable && e.Outcome == (raftserve.Outcome{})
+	case interface{ Unwrap() []error }:
+		children := e.Unwrap()
+		for _, child := range children {
+			if !transientReleaseFailure(child) {
+				return false
+			}
+		}
+		return len(children) > 0
+	default:
+		return err == ErrReplicatedLeader
+	}
+}
+
+func (s *ReplicatedShardParticipantStore) resolveTargetOnce(
+	authCtx context.Context,
+	g *replicatedParticipantGroup,
+	groupID uint64,
+	txnID uint64,
+	local bool,
+	staged *replicatedStagedTxn,
+	id distributedtxn.ID,
+	commitTS hlc.Timestamp,
+	commit bool,
+) error {
 	op := distributedtxn.ReplicatedApplyReleaseTarget
 	if !commit {
 		op = distributedtxn.ReplicatedAbortReleaseTarget
