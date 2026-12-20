@@ -252,7 +252,7 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 	// socket: the embedded gateway reaches this server from paths (catalog,
 	// distributed transactions, recovery) that do not all pass a gateway-side
 	// gate, so admission is enforced here, at the one shared entry.
-	if code := server.admitReplicatedResources(&call.Request); code != ReplicatedRefusalNone {
+	if code := server.admitReplicatedCall(&call.Request, call.SQL); code != ReplicatedRefusalNone {
 		lease := acquireReplicatedReplyLease()
 		lease.replyBuf = ReplicatedReply{Response: ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: code,

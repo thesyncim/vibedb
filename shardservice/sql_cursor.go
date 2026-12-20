@@ -232,6 +232,39 @@ func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
 	c.release()
 }
 
+// A refused page is terminal. A second request to close the cursor can
+// hit the same watermark, and an idle server may never see another page.
+// Drop only an idle cursor matching the original owner, fence and SQL.
+// This performs no read, probe or admission on behalf of the caller.
+func (r *sqlCursorRegistry) refusedStep(request *ReplicatedRequest, inner *ShardRequest) {
+	if r.Len() == 0 {
+		return
+	}
+	if inner == nil {
+		if len(request.Query) == 0 {
+			return
+		}
+		inner = acquirePooledShardRequest()
+		defer releasePooledShardRequest(inner)
+		if decodeReplicatedSQLRequestInto(request.Query, inner) != nil {
+			return
+		}
+	}
+	if !inner.Cursor.canonical() || inner.Authority != request.Authority || (inner.Cursor.Op != SQLCursorNext && inner.Cursor.Op != SQLCursorClose) {
+		return
+	}
+	r.remove(request, inner)
+}
+
+// The cancellation flag also trips on memory shedding. Preserve the
+// SQL memory diagnostic before closing the session unbinds that flag.
+func (c *sqlCursor) memoryError(err error) error {
+	if err != nil && c.memory.Shed() && (errors.Is(err, query.ErrCanceled) || errors.Is(err, context.Canceled)) {
+		return nodemem.ErrQueryShed
+	}
+	return err
+}
+
 // remove closes a cursor by ID if it is idle and owned by this principal.
 func (r *sqlCursorRegistry) remove(request *ReplicatedRequest, inner *ShardRequest) {
 	c, err := r.acquire(request, inner)
@@ -304,7 +337,8 @@ func (server *ReplicatedServer) openSQLCursor(
 	// From here on every handled outcome leaves the cut with the cursor,
 	// which releases it on failure.
 	defer func() {
-		if handled && err != nil {
+		if handled && err != nil && c.registry == nil {
+			err = c.memoryError(err)
 			c.release()
 		}
 	}()
@@ -358,6 +392,7 @@ func (server *ReplicatedServer) openSQLCursor(
 	}
 	server.cursors.register(c)
 	response, more, err := c.page(ctx, inner.Cursor.PageBytes, semanticDirect, dst)
+	err = c.memoryError(err)
 	server.cursors.finish(c, err == nil && more)
 	return response, true, err
 }
@@ -385,6 +420,7 @@ func (server *ReplicatedServer) stepSQLCursor(
 	c.cancel.BindDone(nil)
 	server.cursors.pages.Add(1)
 	if err != nil {
+		err = c.memoryError(err)
 		server.cursors.finish(c, false)
 		if replicatedReadSourceGone(ctx, err) {
 			return replicatedReadSourceGoneResponseInto(dst)

@@ -149,6 +149,10 @@ func (server *ReplicatedServer) BindResourceAdmission(admission ReplicatedResour
 // documented on BindResourceAdmission. It returns ReplicatedRefusalNone to
 // admit, else the typed resource refusal to send.
 func (server *ReplicatedServer) admitReplicatedResources(request *ReplicatedRequest) ReplicatedRefusalCode {
+	return server.admitReplicatedCall(request, nil)
+}
+
+func (server *ReplicatedServer) admitReplicatedCall(request *ReplicatedRequest, semantic *ShardRequest) ReplicatedRefusalCode {
 	if server.resources == nil {
 		return ReplicatedRefusalNone
 	}
@@ -167,6 +171,9 @@ func (server *ReplicatedServer) admitReplicatedResources(request *ReplicatedRequ
 		return ReplicatedRefusalNone
 	}
 	server.resourceRejected.Add(1)
+	if request.Operation == ReplicatedQueryLeader {
+		server.cursors.refusedStep(request, semantic)
+	}
 	if errors.Is(err, resourceguard.ErrDiskWatermarkExceeded) {
 		return ReplicatedRefusalDiskPressure
 	}

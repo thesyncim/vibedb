@@ -230,3 +230,23 @@ func TestCommitSingleGroupResourceRefusalIsDefinite(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLCursorStepPreservesMemoryRefusal(t *testing.T) {
+	route, _, states := testReplicatedRouteCommand(t)
+	client := &resourcePressureClient{states: states, refusal: shardservice.ReplicatedRefusalMemoryPressure}
+	executor, err := NewReplicatedExecutor(client, 3, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := route.Replicas[0]
+	pin := &sqlCursorPin{member: endpoint.Member, endpoint: endpoint, fence: states[endpoint.Address].Fence}
+	req := &shardservice.ShardRequest{Authority: serviceauthz.Authority{Node: endpoint.Node, Generation: 1}, SQL: "SELECT 1", ExecutionMode: shardservice.ExecutionReadOnly, Cursor: shardservice.SQLCursorRequest{Op: shardservice.SQLCursorNext, ID: 77, PageBytes: 4096}}
+	size, err := shardservice.RequestFrameBytes(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
+	if !errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded) || errors.Is(err, ErrSQLCursorLost) || client.data != 1 {
+		t.Fatal(err, client.data)
+	}
+}

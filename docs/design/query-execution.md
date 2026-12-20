@@ -188,7 +188,10 @@ runs ahead of the client.
   released any of the statement's rows, so it restarts the statement on a
   new cut.
 - **Release.** The gateway closes a cursor as soon as its consumer stops
-  or its statement is canceled.
+  or its statement is canceled. If a node refuses the next page or the
+  close request under memory pressure, it releases the matching idle
+  cursor and its query charge immediately. The gateway reports memory
+  pressure as `53200`. Client cancellation remains `57014`.
 
 ### Remaining gaps
 

@@ -227,6 +227,9 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 		return nil, nil, ErrSQLCursorLost
 	}
 	response := &reply.Response
+	if validReplicatedTerminalWithoutState(response) && response.Refusal.ResourcePressure() {
+		return nil, nil, replicatedResponseRefusal(response)
+	}
 	if response.Kind != shardservice.ReplicatedQueryResult || reply.SQL == nil ||
 		!validReplicatedResponseState(response) || response.State.Fence.Group != route.Group {
 		return nil, nil, ErrSQLCursorLost
