@@ -20,7 +20,7 @@ import (
 func TestVoterReceiverCrash(t *testing.T) {
 	const env = "VIBEDB_TEST_CRASH_RECEIVER"
 	if root := os.Getenv(env); root != "" {
-		if err := receivePromotionVoter(root, "", 2); err != nil {
+		if err := receivePromotionVoter(root, "", 2, true); err != nil {
 			t.Fatal(err)
 		}
 		return

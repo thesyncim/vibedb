@@ -42,7 +42,7 @@ func runPromotion(args []string) int {
 	binary := fs.String("shard-binary", "", "vibedb-shard executable")
 	cancel := fs.Bool("cancel", false, "cancel an interrupted promotion before cutover")
 	standby := fs.Bool("standby", false, "wait for ownership and resume a retained job")
-	serve := fs.Bool("serve", false, "preflight and serve RF3 under the online supervisor")
+	serve := fs.Bool("serve", false, "serve RF3, keeping an activated receiver alive after disconnect")
 	receive := fs.Int("receive-voter", 0, "private supervised voter input (2 or 3)")
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
@@ -55,10 +55,14 @@ func runPromotion(args []string) int {
 		return usageError(os.Stderr, cmd, "--root is required")
 	}
 	if *receive != 0 {
-		if fs.NFlag() != 3 || *binary == "" || *receive < 2 || *receive > 3 {
-			return usageError(os.Stderr, cmd, "--receive-voter requires --root and --shard-binary only")
+		flags := 3
+		if *serve {
+			flags++
 		}
-		if err := receivePromotionVoter(*root, *binary, *receive); err != nil {
+		if fs.NFlag() != flags || *binary == "" || *receive < 2 || *receive > 3 {
+			return usageError(os.Stderr, cmd, "--receive-voter requires --root and --shard-binary and accepts --serve")
+		}
+		if err := receivePromotionVoter(*root, *binary, *receive, *serve); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

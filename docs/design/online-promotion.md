@@ -115,8 +115,9 @@ their credentials can be retired. A prepared job still requires a ledger
 decision, including when a prior coordinator died immediately after a claim.
 
 A candidate on a different host must use its own empty workspace. Start
-it before release. After one candidate claims ownership, recovery requires
-that winner's disk.
+it before release. After a claim, keep the winner's disk for supervisor recovery.
+[Independently managed voters](promotion-voters.md#keep-serving-after-candidate-loss)
+can continue serving after both activate, even if the candidate disappears.
 
 ### What happens with `--serve`
 

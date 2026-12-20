@@ -6,10 +6,17 @@ Use this option with `cluster promote --serve`. The candidate runs voter 1
 and supervises voters 2 and 3 over private launcher connections. Each
 voter stores its own Raft log and tables. No data directory is shared.
 
-**The supervisor still matters.** Losing a launcher or voter can stop the
-supervised cluster. Losing the supervisor stops its children. Keep the
-candidate workspace and both remote disks for restart. This mode does
-not provide automatic supervisor failover or replacement of a lost disk.
+**Choose who manages the voters after activation.** By default the
+receivers stop when their launcher disconnects. Pass `--serve` to both
+remote **receiver** commands to keep them running independently. Once
+both have saved the activation decision, they can elect a leader and
+serve reads and writes together if the candidate host disappears.
+Clients must reconnect to a surviving endpoint.
+
+This requires two live voters with their original disks and a working
+peer network. Losing the supervisor before both receivers activate can
+still interrupt the move. Keep the candidate workspace for recovery.
+There is no automatic replacement of a lost voter disk.
 
 ## Prepare the hosts
 
@@ -69,6 +76,20 @@ Run the [online promotion command](online-promotion.md) with the same
 workspace path and `--serve`. Preserve placement and listener settings on
 every restart. The receiver flag is for the launcher only.
 
+## Keep serving after candidate loss
+
+For independent operation, add `--serve` to the remote command above.
+The candidate's own `--serve` flag does not change remote process lifetime.
+Run each receiver under a host service manager that keeps it alive if
+the transport disconnects. A remote shell that terminates the process
+group on logout can still take down that voter.
+
+Before activation, a disconnected receiver exits without opening SQL.
+After activation, stopping the candidate no longer shuts down independent
+receivers. Send SIGTERM to each receiver for planned shutdown. It retains
+the workspace lock while running. Stop it before restarting the original
+launcher against that disk. Keep the original local writer fenced.
+
 ## Recovery
 
 Before a voter can campaign, its receiver installs an isolated seed,
@@ -123,7 +144,12 @@ The [CI test](../../scripts/ci/promotion-voters.sh) runs three Linux
 containers on one machine with separate database directories. It applies
 32 columnar updates in four batches to the original seed, writes through
 voter 1 and checks the final source value and new insert through voters
-2 and 3. One arm64 run took 11.801 s to reach all three listeners,
-including 32.17 ms from release to listener readiness. This interval
-excludes the SQL acknowledgement. The test exercises separate filesystems
-and network endpoints on one physical host.
+2 and 3. It kills and removes the entire candidate container, including
+the publisher, ledger and workspace. Voter 2 must then commit another
+insert and voter 3 must read it. This tests independent filesystems and
+network endpoints on one physical host.
+
+In three Linux arm64 runs, release to all three listeners took 33–38 ms.
+After candidate loss, the voter 2 SQL check took 10–370 ms. This includes
+connection, reads, insert and verification and excludes container removal.
+It does not measure continuous client downtime.

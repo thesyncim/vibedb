@@ -337,8 +337,10 @@ vibedb cluster promote --root <dir> [--status | --cancel | --standby]
 `vibedb-shard` executable it supervises. With `--serve`, set
 `VIBEDB_PROMOTION_VOTERS` and `VIBEDB_PROMOTION_LAUNCHER` for
 [three-host placement](../design/promotion-voters.md). The launcher
-uses `cluster promote --receive-voter <2|3> --root <dir> --shard-binary <path>`
-on the designated host over a private authenticated stream.
+uses `cluster promote --receive-voter <2|3> --root <dir> --shard-binary <path> [--serve]`
+on the designated host over a private authenticated stream. Receiver
+`--serve` keeps an activated voter running after the stream closes.
+Use SIGTERM on that host to stop it.
 
 Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
 [live snapshots and promotion](../design/local-promotion.md) to capture

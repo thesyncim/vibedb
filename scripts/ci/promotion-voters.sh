@@ -45,7 +45,7 @@ for i in 2 3; do
     mkfifo root request response status
     read -r root <root
     rc=0
-    /vibedb cluster promote --receive-voter "$1" --root "$root" --shard-binary /shard <request >response || rc=$?
+    /vibedb cluster promote --receive-voter "$1" --serve --root "$root" --shard-binary /shard <request >response || rc=$?
     echo "$rc" >status
     exit "$rc"
   ' -- "$i" >/dev/null
@@ -74,7 +74,16 @@ for i in 2 3; do
   docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=30s | tee "$tmp/node-$i"
   grep -q '^--- PASS: TestCheckRemoteVoterSQL ' "$tmp/node-$i"
 done
-docker exec "$net-1" touch /tmp/voter-verified
-wait "$runner" || { cat "$tmp/results"; exit 1; }
+# Lose the candidate while it is serving. No graceful shutdown, shared
+# workspace, publisher, or ledger survives on the other two hosts.
+docker kill "$net-1" >/dev/null
+if wait "$runner"; then
+  echo "candidate exited before the fault" >&2
+  exit 1
+fi
 cat "$tmp/results"
-grep -q '^--- PASS: TestPromotionRemoteVoters ' "$tmp/results"
+docker rm "$net-1" >/dev/null
+for i in 2 3; do
+  docker exec -e VIBEDB_VERIFY_SURVIVORS=1 -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestCheckRemoteVoterSQL$' -test.v -test.timeout=45s | tee "$tmp/survivor-$i"
+  grep -q '^--- PASS: TestCheckRemoteVoterSQL ' "$tmp/survivor-$i"
+done

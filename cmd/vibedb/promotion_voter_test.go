@@ -181,7 +181,19 @@ func TestCheckRemoteVoterSQL(t *testing.T) {
 	if id != "2" && id != "3" {
 		t.Skip("requires remote promotion test")
 	}
-	checkVoterRows(t, connectVoter(t, id))
+	c := connectVoter(t, id)
+	checkVoterRows(t, c)
+	if os.Getenv("VIBEDB_VERIFY_SURVIVORS") == "1" {
+		if id == "2" {
+			if _, err := c.query("INSERT INTO dev_local (id,kind) VALUES ('survivor','committed')"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows, e := c.query("SELECT kind FROM dev_local WHERE id = 'survivor'")
+		if e != nil || len(rows) != 1 || len(rows[0]) != 1 || (rows[0][0] != "committed" && rows[0][0] != `"committed"`) {
+			t.Fatal(rows, e)
+		}
+	}
 }
 
 func TestVoterHostValidation(t *testing.T) {

@@ -13,10 +13,12 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
@@ -442,7 +444,7 @@ func voterStage(root, id string, number int, manifest [sha256.Size]byte) string 
 	return filepath.Join(filepath.Dir(root), fmt.Sprintf(".voter-install-%x", key))
 }
 
-func receivePromotionVoter(root, binary string, number int) error {
+func receivePromotionVoter(root, binary string, number int, serve bool) error {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
 		return errors.New("expected absolute RF3 voter root")
 	}
@@ -575,28 +577,63 @@ func receivePromotionVoter(root, binary string, number int) error {
 	if _, e = os.Stdout.Write([]byte{'P'}); e != nil {
 		return e
 	}
-	// This command owns stdin for its lifetime. A disconnected supervisor
-	// must retire the private service even after its activation.
+	// Before activation EOF always stops the private shard. Only a durable
+	// active decision can transfer its lifetime to the receiver host.
+	var stop <-chan os.Signal
+	if serve {
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(signals)
+		stop = signals
+		// The supervisor can disappear between gate release and the stdout
+		// acknowledgement. Have Write report EPIPE instead of killing us.
+		brokenPipe := make(chan os.Signal, 1)
+		signal.Notify(brokenPipe, syscall.SIGPIPE)
+		defer signal.Stop(brokenPipe)
+	}
+	// Only the receiver holding the lock may persist activation. An input
+	// goroutine must never publish a job after the receiver has returned.
+	var active dbimage.Job
 	finished := make(chan error, 1)
 	go func() {
-		active, err := readVoterJob(os.Stdin, root)
-		if err == nil {
-			if !voterCanResume(&job, &active) || active.Phase != "active" || active.Pending != "" || active.Completed != 3*len(job.Schemas) {
-				err = errors.New("invalid voter activation")
-			} else if err = savePromotion(active); err == nil {
-				if _, err = gate.Write([]byte{1}); err == nil {
-					_, err = os.Stdout.Write([]byte{'A'})
-				}
-				if err == nil {
-					_, err = voterByte(os.Stdin)
-				}
-			}
-		}
+		var err error
+		active, err = readVoterJob(os.Stdin, root)
 		finished <- err
 	}()
+	stopped := func() error { return fmt.Errorf("voter stopped: %v %s", child.waitError(), child.diagnostics.String()) }
 	select {
+	case <-stop:
+		return nil
 	case <-child.done:
-		return fmt.Errorf("voter stopped: %v %s", child.waitError(), child.diagnostics.String())
+		return stopped()
+	case err := <-finished:
+		if err != nil {
+			return err
+		}
+	}
+	if !voterCanResume(&job, &active) || active.Phase != "active" || active.Pending != "" || active.Completed != 3*len(job.Schemas) {
+		return errors.New("invalid voter activation")
+	}
+	if err := savePromotion(active); err != nil {
+		return err
+	}
+	if _, err := gate.Write([]byte{1}); err != nil {
+		return err
+	}
+	_, ackErr := os.Stdout.Write([]byte{'A'})
+	if !serve {
+		if ackErr != nil {
+			return ackErr
+		}
+		go func() { _, err := voterByte(os.Stdin); finished <- err }()
+	}
+	// A lost acknowledgement cannot undo activation. With --serve the
+	// receiver holds the gate and workspace lock until local shutdown.
+	select {
+	case <-stop:
+		return nil
+	case <-child.done:
+		return stopped()
 	case err := <-finished:
 		if err == io.EOF {
 			return nil
