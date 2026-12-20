@@ -26,11 +26,9 @@ func (o indexDDLOwner) lock(c *Table) {
 		o.group.mu.Lock()
 	}
 	c.writer.Lock()
-	if debugHoldLock != nil { debugHoldLock() }
 }
 
 func (o indexDDLOwner) unlock(c *Table) {
-	if debugHoldUnlock != nil { debugHoldUnlock() }
 	c.writer.Unlock()
 	if o.group != nil {
 		o.group.mu.Unlock()
@@ -174,7 +172,6 @@ func (o indexDDLOwner) relieve(c *Table, err error) error {
 		return err
 	}
 	c.writer.Unlock()
-	if debugRelieve != nil { debugRelieve(err) }
 	checkpointErr := o.group.checkpointWALBackedLocked()
 	c.writer.Lock()
 	if checkpointErr != nil {
@@ -206,16 +203,14 @@ func (o indexDDLOwner) publish(
 	candidate normalizedFileStoreOptions,
 	prepared *primaryExactPrepared,
 	targetID uint32,
+	drop *onlineIndexDrop,
 ) error {
-	err := c.publishOnlineIndexLocked(o, candidate, prepared, targetID)
+	err := c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop)
 	if err == nil || (prepared != nil && prepared.epoch == nil) {
 		return err
 	}
 	if err = o.relieve(c, err); err != nil {
 		return err
 	}
-	return c.publishOnlineIndexLocked(o, candidate, prepared, targetID)
+	return c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop)
 }
-
-var debugHoldLock, debugHoldUnlock func()
-var debugRelieve func(error)

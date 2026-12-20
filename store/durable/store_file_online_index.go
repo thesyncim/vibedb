@@ -295,7 +295,7 @@ func (c *Table) createIndexOwned(
 			return store.IndexInfo{}, err
 		}
 		owner.lock(c)
-		err = owner.publish(c, candidate, nil, targetID)
+		err = owner.publish(c, candidate, nil, targetID, nil)
 		owner.unlock(c)
 		if err != nil {
 			return store.IndexInfo{}, err
@@ -367,7 +367,7 @@ func (c *Table) createIndexOwned(
 			}
 		}
 		if oldTarget >= 0 {
-			err = owner.publish(c, candidate, nil, targetID)
+			err = owner.publish(c, candidate, nil, targetID, nil)
 			owner.unlock(c)
 			if err != nil {
 				return store.IndexInfo{}, err
@@ -430,7 +430,7 @@ func (c *Table) createIndexOwned(
 			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
-		err = owner.publish(c, candidate, &closed, targetID)
+		err = owner.publish(c, candidate, &closed, targetID, nil)
 		if err != nil && closed.epoch != nil {
 			c.recycleUnpublishedOnlineEpochLocked(closed.epoch)
 		}
@@ -548,7 +548,7 @@ func (c *Table) createTinIndexContext(
 	// unchanged, so there may be no exact index at all. Target zero is a
 	// placeholder the publication ignores on the alias lane.
 	owner.lock(c)
-	err = owner.publish(c, candidate, nil, 0)
+	err = owner.publish(c, candidate, nil, 0, nil)
 	owner.unlock(c)
 	if err != nil {
 		return store.IndexInfo{}, err
@@ -857,7 +857,6 @@ func (b *onlineIndexBuild) scanBucket(
 			return onlineIndexBucket{}, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		b.splitKey = append(b.splitKey[:0], key...)
-		if debugWide != nil { debugWide(stripe.Len()) }
 		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
 	overlay := c.primaryUnifiedOverlay
@@ -1351,12 +1350,19 @@ func (c *Table) publishOnlineIndexLocked(
 	candidate normalizedFileStoreOptions,
 	prepared *primaryExactPrepared,
 	targetID uint32,
+	drop *onlineIndexDrop,
 ) (err error) {
 	if err := owner.admitLocked(c); err != nil {
 		return err
 	}
 	if c.closed {
 		return ErrClosed
+	}
+	if drop != nil {
+		if !drop.removes(c.options, candidate) {
+			return store.ErrIndexNotFound
+		}
+		goto catalogChanges
 	}
 	for name := range candidate.indexNameIDs {
 		if _, existed := c.options.indexNameIDs[name]; !existed {
@@ -1380,6 +1386,7 @@ func (c *Table) publishOnlineIndexLocked(
 	return store.ErrIndexExists
 
 catalogAddsName:
+catalogChanges:
 	if err := owner.flushPendingForStructural(c); err != nil {
 		return err
 	}
@@ -1437,9 +1444,16 @@ catalogAddsName:
 			return storeio.ErrInvalidWrite
 		}
 	}
-	exactRoot, err := c.stageOnlineExactRootLocked(
-		tx, state, generation, candidate, prepared, targetID,
-	)
+	var exactRoot storeio.PageRef
+	if drop != nil {
+		exactRoot, err = c.stageDroppedExactRootLocked(
+			tx, state, generation, candidate, drop,
+		)
+	} else {
+		exactRoot, err = c.stageOnlineExactRootLocked(
+			tx, state, generation, candidate, prepared, targetID,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -1481,12 +1495,17 @@ catalogAddsName:
 	nextState.root.PageCatalogDigest = candidate.pageCatalog.Digest()
 	nextState.root.IndexCount = uint32(len(candidate.indexes))
 	nextState.root.IndexCatalogHash = candidate.indexCatalogHash
+	// The published catalog binds declared tin indexes. The root flag
+	// must agree with the catalog or reopen rejects the generation as
+	// corrupt, so dropping the last tin declaration clears it.
 	if len(candidate.tinIndexes) != 0 {
-		// The published catalog binds declared tin indexes. The root flag
-		// must agree with the catalog or reopen rejects the generation as
-		// corrupt; the bit is monotonic because declarations are never
-		// removed.
 		nextState.root.Options |= storeio.StateOptionTinIndexes
+	} else {
+		nextState.root.Options &^= storeio.StateOptionTinIndexes
+	}
+	clearsEpoch := drop != nil && drop.physical >= 0 && len(candidate.indexes) == 0
+	if clearsEpoch && c.primaryEpoch != nil {
+		c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
 	}
 
 	if prepared != nil {
@@ -1555,6 +1574,17 @@ catalogAddsName:
 	c.options.indexNameIDs = candidate.indexNameIDs
 	c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
 	c.options.indexCatalogHash = candidate.indexCatalogHash
+	if clearsEpoch {
+		// The last physical index is gone. A snapshot pinned below this
+		// generation still resolves through the old epoch until the reclaim
+		// floor passes it.
+		if old := c.primaryEpoch; old != nil {
+			c.primaryEpoch = nil
+			c.primaryEpochRetired = append(c.primaryEpochRetired,
+				retiredPrimaryExactEpoch{epoch: old, gen: generation})
+		}
+		c.primaryExactReady.Store(false)
+	}
 	if prepared != nil {
 		c.installPrimaryExactResidentLocked(*prepared)
 		c.primaryExactReady.Store(true)
@@ -1720,8 +1750,12 @@ func (c *Table) stageOnlineCatalogLocked(
 	catalog *storeio.CanonicalPageCatalog,
 ) (storeio.PageRef, error) {
 	count, ok := catalog.SegmentCountFor(uint32(c.options.PageSize))
-	if !ok || count == 0 {
+	if !ok {
 		return storeio.PageRef{}, storeio.ErrInvalidWrite
+	}
+	if count == 0 {
+		// Dropping the last definition leaves no catalog to stage.
+		return storeio.PageRef{}, c.retireOnlineCatalogLocked(state)
 	}
 	// A one-page catalog can consume any best-fit free extent. Multi-page
 	// catalogs are streamed as one contiguous run, so only that uncommon case
@@ -1771,21 +1805,32 @@ func (c *Table) stageOnlineCatalogLocked(
 			return storeio.PageRef{}, err
 		}
 	}
+	if err := c.retireOnlineCatalogLocked(state); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return pages[0].Ref(), nil
+}
+
+// retireOnlineCatalogLocked retires the outgoing catalog run.
+func (c *Table) retireOnlineCatalogLocked(state *fileStoreState) error {
+	if state.root.PageCatalogHead == (storeio.PageRef{}) {
+		return nil
+	}
 	oldCount, ok := c.options.pageCatalog.SegmentCountFor(
 		uint32(c.options.PageSize),
 	)
 	if !ok {
-		return storeio.PageRef{}, storeio.ErrInvalidWrite
+		return storeio.ErrInvalidWrite
 	}
 	for i := 0; i < oldCount; i++ {
 		ref := state.root.PageCatalogHead
 		ref.Offset += uint64(i * c.options.PageSize)
 		ref.LogicalID += uint64(i)
 		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return storeio.PageRef{}, err
+			return err
 		}
 	}
-	return pages[0].Ref(), nil
+	return nil
 }
 
 // The build guard is deliberately absent from every mutation path. It is used
@@ -1794,5 +1839,3 @@ func (c *Table) stageOnlineCatalogLocked(
 func (c *Table) onlineIndexBuilding() bool {
 	return c != nil && c.onlineIndexBuild.Load()
 }
-
-var debugWide func(int)

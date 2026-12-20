@@ -190,9 +190,14 @@ func TestCheckpointGroupCreateMemberIndexCrashBeforeCheckpoint(t *testing.T) {
 	}
 	durableApplied := w.applied
 	definition := store.IndexDefinition{Name: "by_group", Paths: []string{"/group"}}
+	// Crash image (a): mid-build, after the scan partitioned the member's
+	// stripes and the resident base was prepared, before the close.
+	crashMid := t.TempDir()
+	setOnlineIndexHooks(t, func() { copyDirFiles(t, dir, crashMid) }, nil)
 	if _, err := group.CreateMemberIndex(context.Background(), "user", definition); err != nil {
 		t.Fatal(err)
 	}
+	setOnlineIndexHooks(t, nil, nil)
 	// A few applies after the publication; each reuses extents freed since
 	// the last durable root, which the crash image must not depend on.
 	for round := 0; round < 4; round++ {
@@ -225,4 +230,18 @@ func TestCheckpointGroupCreateMemberIndexCrashBeforeCheckpoint(t *testing.T) {
 		t.Fatalf("rebuild after crash: %v", err)
 	}
 	w2.verify(reopened, "by_group")
+
+	for _, image := range []string{crashMid} {
+		_, mid, _, groupMid, cleanupMid := reopenWALBackedTestGroup(t, image, 1<<20)
+		if _, present := mid.declaredIndexInfo(definition); present {
+			t.Fatal("mid-build crash image has the index")
+		}
+		wm := newMemberIndexWorkload(t, nil, mid, groupMid)
+		wm.rows = durableRows
+		if _, err := groupMid.CreateMemberIndex(context.Background(), "user", definition); err != nil {
+			t.Fatalf("rebuild after mid-build crash: %v", err)
+		}
+		wm.verify(mid, "by_group")
+		cleanupMid()
+	}
 }

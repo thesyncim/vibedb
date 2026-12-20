@@ -768,8 +768,8 @@ func sameImmutableInlineConfiguration(
 		left.State.MaxKeyBytes == right.State.MaxKeyBytes &&
 		left.State.InlineValueBytes == right.State.InlineValueBytes &&
 		left.State.MaxDocumentBytes == right.State.MaxDocumentBytes &&
-		left.State.Options&^stateRootMonotonicOptions ==
-			right.State.Options&^stateRootMonotonicOptions &&
+		left.State.Options&^stateRootCatalogOptions ==
+			right.State.Options&^stateRootCatalogOptions &&
 		left.State.IndexMaxDepth == right.State.IndexMaxDepth &&
 		left.State.MaterializationDamageGranule ==
 			right.State.MaterializationDamageGranule
