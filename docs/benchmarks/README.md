@@ -791,3 +791,15 @@ Verify the SQL result is 40 hops and all four shards received requests.
 The client uses a file-backed queue and bitmap with scan pages enabled.
 The timer starts after preparation, initial stream access and page
 buffer reservation. Peak memory includes setup.
+
+## Election during discovery
+
+`BenchmarkDiscoveryDuringElection` in `./gateway` holds one probe open
+until cancellation. Two followers initially name that voter. The next
+probe sees voter 2 as leader in a higher term. The regression test
+exhausted a one-second deadline before follower refresh. With refresh,
+five iterations on an M4 Max using two Go processors averaged 127.45 ms,
+13,470 B and 75 allocations per discovery. This includes the 25 ms
+hedge and 100 ms refresh timers and uses a simulated transport.
+The [Docker checks](../design/promotion-voters.md#timing-survivor-checks)
+exercise real elections and SQL.

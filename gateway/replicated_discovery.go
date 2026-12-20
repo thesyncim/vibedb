@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"math/bits"
 	"sync"
 	"time"
 
@@ -24,8 +25,8 @@ func (executor *ReplicatedExecutor) parallelDiscovery() bool {
 
 // discoverResponsiveLeader hedges read-only discovery after a short head start
 // for the last observed leader. It never submits concurrent proposals. At most
-// the certified RF3 plus its enrolled catalog target are probed, once each;
-// every losing probe is canceled and joined before this call returns.
+// one probe per certified voter or enrolled catalog target is active at
+// once. Every losing probe is canceled and joined before returning.
 func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	ctx context.Context, route ReplicatedRoute, candidates []ReplicatedEndpoint,
 	preferred uint64, capability serviceauthz.Capability, catalog bool,
@@ -44,15 +45,20 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	defer func() { cancel(); workers.Wait() }()
 	results := make(chan observation, len(candidates))
 	var visited uint8
+	var refreshDeadline time.Time
 	pending := 0
 	start := func(index int) {
 		visited |= 1 << index
 		pending++
 		endpoint := candidates[index]
+		timeout := executor.attemptTimeout
+		if !refreshDeadline.IsZero() {
+			timeout = min(timeout, time.Until(refreshDeadline))
+		}
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			attempt, stop := context.WithTimeout(ctx, executor.attemptTimeout)
+			attempt, stop := context.WithTimeout(ctx, timeout)
 			defer stop()
 			started := time.Now()
 			var response *shardservice.ReplicatedResponse
@@ -111,9 +117,10 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	// are not evidence, and a member never seen to miss is still waited for,
 	// so a slow but live leader is not cut off.
 	var answered uint8
-	leaderless, namedLeader := 0, false
+	var followers, leaderless uint8
+	namedLeader := false
 	armSettle := func() bool {
-		if visited != uint8(1<<len(candidates))-1 || namedLeader || 2*leaderless <= len(candidates) {
+		if visited != uint8(1<<len(candidates))-1 || namedLeader || 2*bits.OnesCount8(leaderless) <= len(candidates) {
 			return false
 		}
 		for index := range candidates {
@@ -128,11 +135,38 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 		}
 		return true
 	}
+	// A majority may answer just before electing a replacement. Keep
+	// waiting for the slow voter, but refresh authenticated followers during
+	// that wait. Never retry a refusal or a failed transport here. Bound
+	// traffic and do not give refreshed probes another full attempt budget.
+	refreshLimit := time.Now().Add(executor.attemptTimeout)
+	rounds := 0
+	armed := false
 	for pending > 0 {
+		if !armed && rounds < 5 && visited == uint8(1<<len(candidates))-1 && 2*bits.OnesCount8(followers) > len(candidates) {
+			delay := 100 * time.Millisecond << rounds
+			if time.Until(refreshLimit) > delay {
+				hedge.Reset(delay)
+				armed = true
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, context.Cause(ctx))
 		case <-hedge.C:
+			if armed {
+				armed = false
+				rounds++
+				refreshDeadline = refreshLimit
+				for index := range candidates {
+					if followers&(1<<index) != 0 {
+						answered &^= 1 << index
+						start(index)
+					}
+				}
+				followers, leaderless = 0, 0
+				continue
+			}
 			for index := range candidates {
 				if visited&(1<<index) == 0 {
 					start(index)
@@ -211,8 +245,9 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			} else {
 				joined = errors.Join(joined, errReplicatedLeaderUnobserved)
 			}
+			followers |= 1 << result.index
 			if result.response.State.LeaderID == 0 {
-				leaderless++
+				leaderless |= 1 << result.index
 			} else {
 				namedLeader = true
 			}

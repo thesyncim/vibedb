@@ -157,3 +157,66 @@ func TestReplicatedColdDiscoveryDoesNotWaitForStalledFirstVoter(t *testing.T) {
 		})
 	}
 }
+
+// The old leader loses its network while both followers still name it.
+// Member 2 wins after its first reply. Discovery must observe its new
+// authenticated state without canceling a potentially live old leader early.
+type changingDiscoveryClient struct {
+	states map[string]shardservice.ReplicatedMemberState
+	probes [4]atomic.Int64
+	active atomic.Int64
+}
+
+func (*changingDiscoveryClient) parallelReplicatedDiscovery() {}
+func (c *changingDiscoveryClient) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, _ *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	c.active.Add(1)
+	defer c.active.Add(-1)
+	n := c.probes[ep.Member].Add(1)
+	if ep.Member == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	state := c.states[ep.Address]
+	if n == 1 {
+		state.LeaderID = 1
+	} else {
+		state.Fence.Term++
+	}
+	return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: state}, nil
+}
+
+func TestDiscoveryObservesElectionDuringStalledProbe(t *testing.T) {
+	for _, catalog := range []bool{false, true} {
+		route, _, states := testReplicatedRouteCommand(t)
+		client := &changingDiscoveryClient{states: states}
+		exec, err := NewReplicatedExecutor(client, 1, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ep, state, err := exec.discoverResponsiveLeader(ctx, route, route.Replicas, 1, serviceauthz.CapabilityTopology, catalog)
+		cancel()
+		if err != nil || ep.Member != 2 || state.Fence.Term != 8 || client.active.Load() != 0 || client.probes[1].Load() != 1 {
+			t.Fatalf("catalog=%v member=%d probes=%d active=%d err=%v", catalog, ep.Member, client.probes[1].Load(), client.active.Load(), err)
+		}
+	}
+}
+
+func BenchmarkDiscoveryDuringElection(b *testing.B) {
+	route, _, states := testReplicatedRouteCommand(b)
+	client := &changingDiscoveryClient{states: states}
+	exec, err := NewReplicatedExecutor(client, 1, 5*time.Second)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range client.probes {
+			client.probes[i].Store(0)
+		}
+		ep, _, e := exec.discoverResponsiveLeader(b.Context(), route, route.Replicas, 1, serviceauthz.CapabilityTopology, true)
+		if e != nil || ep.Member != 2 {
+			b.Fatal(ep.Member, e)
+		}
+	}
+}

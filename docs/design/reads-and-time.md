@@ -189,9 +189,14 @@ It should remain zero.
 A discovery sweep can skip waiting for a previous nonresponder if it
 probed every member, a majority reported no leader and nobody named
 one. It still waits for a member with no known miss or one named as
-leader. During an election a request may wait or return
-`ErrReplicatedLeader`. After election a new leader can be found on
-the next sweep.
+leader. If a majority replies as authenticated followers while another
+probe stalls, parallel discovery rechecks those followers after 100 ms.
+The delay doubles for up to five rounds within the original attempt
+budget. A follower can win an election while the old leader remains
+unreachable. Only its own authenticated leadership response can settle
+discovery. Each voter has at most one outstanding probe. These retries
+never send proposals or bypass read authority. An election can still
+return `ErrReplicatedLeader`.
 
 ## Read authority
 

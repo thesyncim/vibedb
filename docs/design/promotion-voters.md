@@ -248,3 +248,21 @@ The `checkpoint` case stages an independent ready ticket and fences the
 source after the final Raft acknowledgement. It kills the supervisor before
 its owner row advances. Both remaining voters must recover the missing
 position, serve the last of 32 columnar updates and verify a new write.
+
+### Timing survivor checks
+
+The test logs connection time (including the SQL handshake), source
+reads and subsequent SQL separately. One Linux arm64 Docker run per
+fault gave these first-survivor times, including the new write and read.
+
+| Supervisor loss | Before follower refresh | With follower refresh |
+| --- | ---: | ---: |
+| After checkpoint | 30 ms | 1,510 ms |
+| After release | 20 ms | 370 ms |
+| After claim | 4,980 ms | 770 ms |
+
+Leader placement and election timing vary between runs. The maximum
+fell in this sample and the median rose. These checks start after
+container removal and cannot establish client downtime or tail latency.
+The controlled [discovery benchmark](../benchmarks/README.md#election-during-discovery)
+isolates a stalled voter.

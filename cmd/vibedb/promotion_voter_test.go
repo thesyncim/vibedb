@@ -215,7 +215,9 @@ func connectVoter(t *testing.T, number string) *devPGConn {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	start := time.Now()
 	c := dialDevPG(t, address)
+	t.Logf("SQL handshake %s", time.Since(start))
 	t.Cleanup(c.close)
 	return c
 }
@@ -237,8 +239,14 @@ func TestCheckRemoteVoterSQL(t *testing.T) {
 	if id != "2" && id != "3" {
 		t.Skip("requires remote promotion test")
 	}
+	start := time.Now()
 	c := connectVoter(t, id)
+	connected := time.Now()
 	checkVoterRows(t, c)
+	checked := time.Now()
+	defer func() {
+		t.Logf("voter %s connect %s, source reads %s, survivor SQL %s", id, connected.Sub(start), checked.Sub(connected), time.Since(checked))
+	}()
 	if os.Getenv("VIBEDB_VERIFY_SURVIVORS") == "1" {
 		if id == "2" {
 			if _, err := c.query("INSERT INTO dev_local (id,kind) VALUES ('survivor','committed')"); err != nil {
