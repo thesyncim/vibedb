@@ -224,11 +224,12 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 		if e != nil || len(b) == 0 {
 			return false, e
 		}
-		if e = c.log.encode(name, off, b); e != nil {
+		if e = c.log.appendRecord(name, off, b); e != nil {
 			c.fault = e
 			c.publish(true)
 			return false, e
 		}
+		c.tail.Advance()
 	} else {
 		ok, e := c.receive(ctx, follow)
 		if e != nil || !ok {
@@ -237,14 +238,11 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 		if c.response == nil {
 			return true, nil
 		} // new base
-	}
-	if e := c.log.append(); e != nil {
-		c.fault = e
-		c.publish(true)
-		return false, e
-	}
-	if c.local != nil {
-		c.tail.Advance()
+		if e := c.log.append(); e != nil {
+			c.fault = e
+			c.publish(true)
+			return false, e
+		}
 	}
 	c.publish(false)
 	return true, nil

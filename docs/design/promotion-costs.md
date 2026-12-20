@@ -360,3 +360,24 @@ other tests ran concurrently. The slowest typed backlog took 1.47 s.
 GOEXPERIMENT=simd go test ./snapshot -cpu=2 -run '^$' \
   -bench '^BenchmarkColumnarSplit(Spill|Mirror)$' -benchmem -benchtime=3x -count=3
 ```
+
+### Publisher frame memory
+
+For payloads of 64 KiB or more the publisher hashes and writes the borrowed
+journal bytes directly. It writes the header, payload and digest in order
+and syncs once before acknowledging the cursor. A short final frame is
+discarded on reopen. A complete frame with a bad checksum stops recovery.
+The mirror still buffers one frame and the physical journal limit still applies.
+
+| Benchmark | Version | Time | Heap bytes allocated | Allocations |
+| --- | --- | ---: | ---: | ---: |
+| ColumnarSplitBacklog | 3a25d4c3b | 17.5 ms | 1,355,872 | 129 |
+| ColumnarSplitBacklog | Direct write | 12.7 ms | 940,805 | 128 |
+| ColumnarSplitSpill | 3a25d4c3b | 1,017 ms | 23,340,245 | 3,108 |
+| ColumnarSplitSpill | Direct write | 991 ms | 22,345,184 | 3,171 |
+
+Same paired setup as above with the benchmark filter changed to
+`^BenchmarkColumnarSplit(Backlog|Spill)$`. Backlog times only publication
+and mirror sync. Spill also times the SQL writes. No run replaced the seed.
+Backlog heap traffic dropped 31%. Spill results varied substantially
+with concurrent tests and showed no consistent allocation count or latency win.

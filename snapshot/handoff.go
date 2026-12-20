@@ -421,10 +421,7 @@ retry:
 	previous := pub.log.pos
 	err := pub.tail.Seal(ctx, pub.local, func(delta []byte) (string, error) {
 		if len(delta) != 0 {
-			if e := pub.log.encode("", 0, delta); e != nil {
-				return "", e
-			}
-			if e := pub.log.append(); e != nil {
+			if e := pub.log.appendRecord("", 0, delta); e != nil {
 				return "", e
 			}
 			// The journal suffix is durable and immutable under the source

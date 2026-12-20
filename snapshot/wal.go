@@ -85,15 +85,22 @@ type walLog struct {
 	buf []byte
 }
 
-func (l *walLog) encode(name string, off uint64, data []byte) error {
+// appendRecord borrows data until the sync completes. Keep a single write
+// for small commits and avoid a second payload-sized buffer on large cuts.
+func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 	size := walHeader + len(name) + len(data) + 32
 	if size > walMax || len(name) > 255 || (name != "" && !validJournal(name)) || len(data) == 0 {
 		return errWAL
 	}
+	large := len(data) >= 64<<10
+	need := size
+	if large {
+		need -= len(data)
+	}
 	if name == "" && cap(l.buf) < 8192 {
 		l.buf = make([]byte, 0, 8192)
 	}
-	l.buf = slices.Grow(l.buf[:0], size)[:size]
+	l.buf = slices.Grow(l.buf[:0], need)[:need]
 	b := l.buf
 	binary.LittleEndian.PutUint32(b, uint32(size))
 	binary.LittleEndian.PutUint32(b[4:], ^uint32(size))
@@ -101,9 +108,32 @@ func (l *walLog) encode(name string, off uint64, data []byte) error {
 	binary.LittleEndian.PutUint64(b[40:48], off)
 	binary.LittleEndian.PutUint16(b[48:], uint16(len(name)))
 	copy(b[walHeader:], name)
-	copy(b[walHeader+len(name):], data)
-	sum := sha256.Sum256(b[:size-32])
-	copy(b[size-32:], sum[:])
+	header := b[:walHeader+len(name)]
+	if !large {
+		copy(b[len(header):], data)
+		sum := sha256.Sum256(b[:size-32])
+		copy(b[size-32:], sum[:])
+		return l.append()
+	}
+
+	h := sha256.New()
+	h.Write(header)
+	h.Write(data)
+	digest := h.Sum(b[len(header):len(header)])
+	// A crash between writes leaves a short final frame. The durable
+	// position advances only after the checksum and the sync succeed.
+	at := l.pos.End
+	for _, part := range [...][]byte{header, data, digest} {
+		if _, err := l.f.WriteAt(part, at); err != nil {
+			return err
+		}
+		at += int64(len(part))
+	}
+	if err := l.f.Sync(); err != nil {
+		return err
+	}
+	l.pos.End = at
+	l.pos.Digest = [32]byte(digest)
 	return nil
 }
 
