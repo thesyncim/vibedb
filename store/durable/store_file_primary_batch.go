@@ -144,8 +144,9 @@ type stagedPrimaryBatch struct {
 	generation      uint64
 	preparedExact   primaryExactPrepared
 	preparedOverlay primaryUnifiedOverlayBatchPrepared
-	overlayDocDelta int
+	overlayCount    uint64
 	tailSplit       *primaryTailSplitStage
+	syncOverlay     bool
 	live            bool
 }
 
@@ -434,11 +435,9 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 		return stagedPrimaryBatch{}, false, nil
 	}
 	for attempt := 0; attempt < primaryOrdinaryOverlayPressureRetries; attempt++ {
-		// A pending packed logical cut is a writer-exclusive barrier: the
-		// concurrent lane left state at the physical fold base, and this
-		// batch must publish against a physical generation. Classify it as
-		// a barrier fold, not overlay-window pressure.
-		if c.packedLogicalCutPending() {
+		// Journaled batches can extend a synchronous point-write cut.
+		// Concurrent buffered writers still need a physical barrier.
+		if c.packedLogicalCutPending() && !c.useSyncPointCut() {
 			if err := c.materializePrimaryParentsLocked(
 				primaryMaterializationBarrier,
 			); err != nil {
@@ -587,7 +586,22 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 	conditional bool,
 ) (staged stagedPrimaryBatch, handled bool, pressure bool, err error) {
-	state := c.state.Load()
+	// Only the physical base escapes to the staged batch. Plan against
+	// the visible generation so point writes and batches see each other.
+	base := c.state.Load()
+	state := base
+	syncOverlay := !conditional && c.useSyncPointCut()
+	var current fileStoreState
+	if syncOverlay {
+		view, ok := c.writerLogicalView()
+		if !ok || view.state == nil {
+			return stagedPrimaryBatch{}, true, false, storeio.ErrGenerationOrder
+		}
+		current = *base
+		current.root.Generation = view.generation
+		current.root.DocumentCount = view.documentCount
+		state = &current
+	}
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
@@ -923,12 +937,9 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	if err := c.validatePrimaryUniqueBatch(); err != nil {
 		return stagedPrimaryBatch{}, true, false, err
 	}
-	if overlayDocDelta != 0 {
-		if _, ok := fileLogicalDocumentCount(
-			state.root.DocumentCount, overlayDocDelta,
-		); !ok {
-			return stagedPrimaryBatch{}, true, false, storeio.ErrInvalidWrite
-		}
+	count, valid := fileLogicalDocumentCount(state.root.DocumentCount, overlayDocDelta)
+	if !valid {
+		return stagedPrimaryBatch{}, true, false, storeio.ErrInvalidWrite
 	}
 	if conditional {
 		if err := c.reservePrimaryUnifiedOverlayRetentionLocked(
@@ -949,7 +960,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			return stagedPrimaryBatch{}, true, false, err
 		}
 	}
-	if c.state.Load() != state {
+	if c.state.Load() != base {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	if conditional {
@@ -984,11 +995,12 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		return stagedPrimaryBatch{}, false, overlay.hasPending(), nil
 	}
 	return stagedPrimaryBatch{
-		state:           state,
+		state:           base,
 		generation:      generation,
 		preparedExact:   preparedExact,
 		preparedOverlay: prepared,
-		overlayDocDelta: overlayDocDelta,
+		overlayCount:    count,
+		syncOverlay:     syncOverlay,
 		live:            true,
 	}, true, false, nil
 }
@@ -1333,6 +1345,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 		state:           state,
 		generation:      generation,
 		preparedOverlay: prepared,
+		overlayCount:    state.root.DocumentCount,
 		live:            true,
 	}, true, nil
 }
@@ -1492,6 +1505,13 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 				return staged, err
 			}
+		}
+	}
+	// The physical planner below cannot absorb a logical suffix because
+	// it assigns generations from the physical root.
+	if c.packedLogicalCutPending() {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return stagedPrimaryBatch{}, err
 		}
 	}
 	c.absorbOverlayOnCOW = false
@@ -3003,14 +3023,14 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	if staged.preparedOverlay.live {
 		nextRoot := state.root
 		nextRoot.Generation = generation
-		if staged.overlayDocDelta != 0 {
-			if nextCount, ok := fileLogicalDocumentCount(
-				state.root.DocumentCount, staged.overlayDocDelta,
-			); ok {
-				nextRoot.DocumentCount = nextCount
-			}
+		nextRoot.DocumentCount = staged.overlayCount
+		var nextState *fileStoreState
+		var cut uint64
+		if staged.syncOverlay {
+			nextState, cut = c.prepareOverlayPublication(state, nextRoot)
+		} else {
+			nextState = c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 		}
-		nextState := c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 		c.beginReaderFence()
 		c.primaryUnifiedOverlay.publishBatch(&staged.preparedOverlay)
 		c.installPrimaryExactResidentLocked(staged.preparedExact)
@@ -3022,8 +3042,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 			}
 		}
 		c.batchOverlayFilledEmpty = c.batchOverlayFilledEmpty[:0]
-		c.pageValidator.update(nextState)
-		c.publishFileState(nextState)
+		c.publishOverlayState(nextState, cut, generation)
 		c.endReaderFence()
 		return
 	}

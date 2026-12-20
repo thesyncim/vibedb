@@ -3,12 +3,14 @@ package durable
 import (
 	"encoding/binary"
 	"os"
+	"strings"
 	"testing"
 )
 
 func syncCutTable(t testing.TB) (*Table, Options, string) {
 	t.Helper()
 	opts := testFileStoreOptions()
+	opts.MaxBatchDocuments = 2
 	opts.Table.Schema = testDurableStoreSchema(t)
 	f, err := os.CreateTemp(t.TempDir(), "sync-cut-*")
 	if err != nil {
@@ -132,5 +134,100 @@ func TestSyncCutConditionalStage(t *testing.T) {
 	defer c.unwindStagedPrimaryBatch(&staged)
 	if !staged.live || staged.generation != before+1 || staged.state.root.DocumentCount != 3 || c.Generation() != before {
 		t.Fatal(staged.live, staged.generation, before, c.Generation())
+	}
+}
+
+func BenchmarkSyncCutBatch(b *testing.B) {
+	c, _, _ := syncCutTable(b)
+	a, z := []byte("a"), []byte("z")
+	doc := []byte(`{"id":1,"profile":{"name":"Ada"}}`)
+	write := func(batch *WriteBatch) error {
+		if err := batch.Put(a, doc); err != nil {
+			return err
+		}
+		return batch.Put(z, doc)
+	}
+	for range 4 {
+		if err := c.updatePrimaryBatchPrivate(write); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := c.updatePrimaryBatchPrivate(write); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if c.Len() != 2 {
+		b.Fatal(c.Len())
+	}
+}
+
+func TestSyncCutMixedBatchCrash(t *testing.T) {
+	c, opts, path := syncCutTable(t)
+	ada := []byte(`{"id":1,"profile":{"name":"Ada"}}`)
+	lin := []byte(`{"id":2,"profile":{"name":"Lin"}}`)
+	for _, k := range []string{"a", "b"} {
+		if _, err := c.Put([]byte(k), ada); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	base := c.state.Load()
+	if _, err := c.Put([]byte("c"), ada); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Update(func(b *WriteBatch) error {
+		if err := b.Put([]byte("a"), lin); err != nil {
+			return err
+		}
+		return b.Put([]byte("d"), lin)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Update(func(b *WriteBatch) error { return b.Put([]byte("b"), lin) }); err != nil {
+		t.Fatal(err)
+	}
+	if c.state.Load() != base || c.Generation() != snap.Generation()+3 || c.Len() != 4 {
+		t.Fatalf("physical root changed=%v generation=%d want %d count=%d", c.state.Load() != base, c.Generation(), snap.Generation()+3, c.Len())
+	}
+	if got, ok, err := snap.AppendRaw(nil, []byte("a")); err != nil || !ok || string(got) != string(ada) || snap.Len() != 2 {
+		t.Fatal(string(got), ok, err, snap.Len())
+	}
+	want := map[string]string{"a": string(lin), "b": string(lin), "c": string(ada), "d": string(lin)}
+	if got := verifyJournalCrashImage(t, opts, captureJournalImage(t, path), []map[string]string{want}, "mixed batch"); got != "recovered" {
+		t.Fatal(got)
+	}
+}
+
+func TestSyncCutBatchFallback(t *testing.T) {
+	c, opts, path := syncCutTable(t)
+	doc := []byte(`{"id":1,"profile":{"name":"Ada"}}`)
+	for _, key := range []string{"a", "b"} {
+		if _, err := c.Put([]byte(key), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Update(func(b *WriteBatch) error { return b.Delete([]byte("a")) }); err != nil {
+		t.Fatal(err)
+	}
+	if c.Len() != 1 || !c.packedLogicalCutPending() {
+		t.Fatal(c.Len(), c.Generation())
+	}
+	before := c.Generation()
+	large := []byte(`{"id":2,"profile":{"name":"` + strings.Repeat("x", 1024) + `"}}`)
+	if err := c.Update(func(b *WriteBatch) error { return b.Put([]byte("c"), large) }); err != nil {
+		t.Fatal(err)
+	}
+	if c.Generation() <= before || c.Len() != 2 {
+		t.Fatal(c.Generation(), before, c.Len())
+	}
+	want := map[string]string{"b": string(doc), "c": string(large)}
+	if got := verifyJournalCrashImage(t, opts, captureJournalImage(t, path), []map[string]string{want}, "overflow after delete"); got != "recovered" {
+		t.Fatal(got)
 	}
 }

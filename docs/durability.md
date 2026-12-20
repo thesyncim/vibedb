@@ -126,8 +126,8 @@ record. Measure the heap cost with
 `go test ./store/durable -run '^$' -bench '^BenchmarkFilePublication$' -benchmem`.
 The rounded allocation count can be zero while bytes per operation are positive.
 
-For eligible synchronous row tables, a point insert, update or delete
-can reuse the physical root. The writer syncs the journal first, then
+On eligible synchronous row tables, point writes and single-table batches
+that fit the in-memory overlay can share a physical root. The writer syncs the journal first, then
 publishes the new generation and the change in row count together in
 one atomic word. The count is relative to the physical root, so a
 replacement after an insert still includes that insert. A snapshot
@@ -138,7 +138,9 @@ This path requires a schema and excludes unique indexes, sealed journals
 and opaque values. A full overlay or a change that cannot fit the packed
 representation still needs a physical publication. Use
 `BenchmarkSyncCutInsert` to measure a short insert burst separately from
-the cost of a physical publication.
+the cost of a physical publication. `BenchmarkSyncCutBatch` measures two
+replacements per sync with a reusable private batch handle. Public callback
+handles and multi-table transactions have separate costs.
 
 ## A transaction across tables
 
