@@ -117,6 +117,10 @@ func (c *conn) execCreateMaterializedView(
 		c.db.mu.RUnlock()
 		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
 	}
+	if _, exists := c.db.catalog.PropertyGraphs[name]; exists {
+		c.db.mu.RUnlock()
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
+	}
 	validated, err := buildViewMeta(
 		ctx, c.exec.Options.Cancel, name, definition.QuerySQL, definition.Columns,
 		c.db.catalog.Views, c.db.tables, definition.QueryPos,
@@ -155,6 +159,9 @@ func (c *conn) execCreateMaterializedView(
 	}
 	if _, exists := c.db.catalog.Views[name]; exists {
 		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
+	}
+	if _, exists := c.db.catalog.PropertyGraphs[name]; exists {
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
 	}
 	if len(c.db.tables)+1 > maxCatalogTables {
 		return nil, fmt.Errorf("%w: maximum is %d", ErrTooManyTables, maxCatalogTables)

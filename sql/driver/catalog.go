@@ -37,6 +37,8 @@ const (
 	maxCatalogViewQueryBytes   = 1 << 20
 	maxCatalogViewColumns      = 1024
 	maxCatalogViewDependencies = 1024
+	maxCatalogPropertyGraphs   = 256
+	maxCatalogPropertyGraphPredicateBytes = 64 << 10
 	maxCatalogSequences        = 512
 	maxCatalogRoles            = 256
 )
@@ -78,6 +80,7 @@ type catalogFile struct {
 	FormatVersion        string                        `json:"format_version,omitempty"`
 	Tables               map[string]*tableMeta         `json:"tables"`
 	Views                map[string]*viewMeta          `json:"views,omitempty"`
+	PropertyGraphs       map[string]*propertyGraphMeta `json:"property_graphs,omitempty"`
 	Sequences            map[string]*sequenceMeta      `json:"sequences,omitempty"`
 	Roles                map[string]*roleMeta          `json:"roles,omitempty"`
 	Grants               map[string]map[string]uint8   `json:"grants,omitempty"`
@@ -104,6 +107,19 @@ type sequenceMeta struct {
 	Generation     uint64 `json:"generation,omitempty"`
 	OwnerTable     string `json:"owner_table,omitempty"`
 	OwnerColumn    string `json:"owner_column,omitempty"`
+}
+
+// propertyGraphMeta is the durable catalog definition of one persistent
+// property graph. It is immutable after publication.
+type propertyGraphMeta struct {
+	Vertices  string `json:"vertices"`
+	Edges     string `json:"edges"`
+	VertexKey string `json:"vertex_key,omitempty"`
+	EdgeKey   string `json:"edge_key,omitempty"`
+	Source    string `json:"source"`
+	Target    string `json:"target"`
+	EdgeAlias string `json:"edge_alias,omitempty"`
+	EdgeWhere string `json:"edge_where,omitempty"`
 }
 
 // viewMeta is immutable after publication. Prepared statements retain its
@@ -338,17 +354,36 @@ var nextCatalogLayoutEpochVersion atomic.Uint64
 // BEGIN. DDL is the cold copy-on-publish boundary: table layouts and the view
 // generation map are rebuilt once and then never mutated. Its separate identity
 // has no counter to wrap and no wall-clock dependency.
+type compiledPersistentGraph struct {
+	graph   *propertyGraph
+	meta    *propertyGraphMeta
+	vTable  *table
+	eTable  *table
+	indexes graphIndexes
+}
+
 type catalogLayoutEpoch struct {
-	fkTriggerTargets map[string]bool
-	identity         *catalogLayoutIdentity
-	version          uint64
-	tables           map[string]transactionTableLayout
-	views            map[string]*viewMeta
+	fkTriggerTargets       map[string]bool
+	identity               *catalogLayoutIdentity
+	version                uint64
+	tables                 map[string]transactionTableLayout
+	views                  map[string]*viewMeta
+	propertyGraphs         map[string]*propertyGraphMeta
+	compiledPropertyGraphs map[string]*compiledPersistentGraph
 }
 
 func newCatalogLayoutEpoch(
 	tables map[string]*table,
 	views map[string]*viewMeta,
+) *catalogLayoutEpoch {
+	return newCatalogLayoutEpochWithGraphs(tables, views, nil, nil)
+}
+
+func newCatalogLayoutEpochWithGraphs(
+	tables map[string]*table,
+	views map[string]*viewMeta,
+	propertyGraphs map[string]*propertyGraphMeta,
+	liveGraphs map[string]*propertyGraph,
 ) *catalogLayoutEpoch {
 	epoch := &catalogLayoutEpoch{
 		identity: new(catalogLayoutIdentity),
@@ -378,6 +413,30 @@ func newCatalogLayoutEpoch(
 		epoch.views = make(map[string]*viewMeta, len(views))
 		for name, meta := range views {
 			epoch.views[name] = meta
+		}
+	}
+	if len(propertyGraphs) != 0 {
+		epoch.propertyGraphs = make(map[string]*propertyGraphMeta, len(propertyGraphs))
+		epoch.compiledPropertyGraphs = make(map[string]*compiledPersistentGraph, len(propertyGraphs))
+		for name, meta := range propertyGraphs {
+			epoch.propertyGraphs[name] = meta
+			p := liveGraphs[name]
+			if p == nil {
+				continue
+			}
+			v, e := tables[p.Vertices], tables[p.Edges]
+			if v == nil || e == nil || v.isColumnar() || e.isColumnar() {
+				continue
+			}
+			if indexes, err := p.check(v.meta, e.meta); err == nil && indexes.source != "" {
+				epoch.compiledPropertyGraphs[name] = &compiledPersistentGraph{
+					graph:   p,
+					meta:    meta,
+					vTable:  v,
+					eTable:  e,
+					indexes: indexes,
+				}
+			}
 		}
 	}
 	return epoch
@@ -427,6 +486,7 @@ type database struct {
 	detachTable      func(*durable.Table) error
 	catalog          catalogFile
 	tables           map[string]*table
+	propertyGraphs   map[string]*propertyGraph
 	seqMu            sync.RWMutex
 	seqPersistMu     sync.Mutex
 	sequences        map[string]*runtimeSequence
@@ -552,7 +612,7 @@ func (d *database) advanceLayoutEpochLocked() {
 			t.meta.invalidateCompiledConstraints()
 		}
 	}
-	d.layoutEpoch.Store(newCatalogLayoutEpoch(d.tables, d.catalog.Views))
+	d.layoutEpoch.Store(newCatalogLayoutEpochWithGraphs(d.tables, d.catalog.Views, d.catalog.PropertyGraphs, d.propertyGraphs))
 }
 
 func openDatabase(path string) (*database, error) {
@@ -612,6 +672,8 @@ func openDatabaseWithShardStorePolicy(
 	}
 	d.layoutEpoch.Store(newCatalogLayoutEpoch(nil, nil))
 	d.catalog.Views = make(map[string]*viewMeta)
+	d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
+	d.propertyGraphs = make(map[string]*propertyGraph)
 	d.catalog.Sequences = make(map[string]*sequenceMeta)
 	d.sequences = make(map[string]*runtimeSequence)
 	opened := false
@@ -651,6 +713,9 @@ func openDatabaseWithShardStorePolicy(
 		}
 		if d.catalog.Views == nil {
 			d.catalog.Views = make(map[string]*viewMeta)
+		}
+		if d.catalog.PropertyGraphs == nil {
+			d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
 		}
 		if d.catalog.Sequences == nil {
 			d.catalog.Sequences = make(map[string]*sequenceMeta)
@@ -974,6 +1039,9 @@ func openDatabaseWithShardStorePolicy(
 		return nil, err
 	}
 	if err := d.loadSequenceCatalog(); err != nil {
+		return nil, err
+	}
+	if err := d.validatePropertyGraphCatalog(); err != nil {
 		return nil, err
 	}
 	if err := d.loadRBACCatalogLocked(); err != nil {
@@ -2101,6 +2169,9 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	if err := checkCatalogViewCount(len(catalog.Views)); err != nil {
 		return maxCatalogBytes + 1, err
 	}
+	if err := checkCatalogPropertyGraphCount(len(catalog.PropertyGraphs)); err != nil {
+		return maxCatalogBytes + 1, err
+	}
 	if err := checkCatalogSequenceCount(len(catalog.Sequences)); err != nil {
 		return maxCatalogBytes + 1, err
 	}
@@ -2300,6 +2371,21 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 					return size, catalogSizeError(size)
 				}
 			}
+		}
+	}
+	for name, meta := range catalog.PropertyGraphs {
+		if !add(encodedJSONStringBytes(name) + 256) {
+			return size, catalogSizeError(size)
+		}
+		if meta == nil {
+			continue
+		}
+		part := encodedJSONStringBytes(meta.Vertices) + encodedJSONStringBytes(meta.Edges) +
+			encodedJSONStringBytes(meta.VertexKey) + encodedJSONStringBytes(meta.EdgeKey) +
+			encodedJSONStringBytes(meta.Source) + encodedJSONStringBytes(meta.Target) +
+			encodedJSONStringBytes(meta.EdgeAlias) + encodedJSONStringBytes(meta.EdgeWhere) + 256
+		if !add(part) {
+			return size, catalogSizeError(size)
 		}
 	}
 	if !add(settingsCatalogSizeBound(catalog.Settings)) {

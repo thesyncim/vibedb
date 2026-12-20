@@ -149,9 +149,11 @@ func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef
 		liveStatsEpoch:                 s.liveStatsEpoch,
 		extensions:                     set,
 		rbac:                           rbac,
+		propertyGraphs:                 s.propertyGraphs,
 	}
 	if generation == s.generation {
 		out.planCache.Store(s.planCache.Load())
+		out.graphPlans.Store(s.graphPlans.Load())
 	} else if s.durableRequestLedgerTopology != nil {
 		// The request-ledger topology is stamped with the generation that
 		// carries it; the ranges themselves are unchanged.
@@ -162,23 +164,29 @@ func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef
 	return out
 }
 
-// inheritCatalogDocuments gives next its predecessor's extension set and
-// role catalog reference when next was assembled without them.
+// inheritCatalogDocuments gives next its predecessor's extension set,
+// role catalog reference, and property graph set when next was assembled
+// without them.
 func inheritCatalogDocuments(current, next *Snapshot) *Snapshot {
 	if next == nil || current == nil {
 		return next
 	}
-	set, rbac := next.extensions, next.rbac
+	set, rbac, graphs := next.extensions, next.rbac, next.propertyGraphs
 	if set == nil && !current.extensions.empty() {
 		set = current.extensions
 	}
 	if rbac == nil && !current.rbac.empty() {
 		rbac = current.rbac
 	}
-	if set == next.extensions && rbac == next.rbac {
+	if graphs == nil && !current.propertyGraphs.empty() {
+		graphs = current.propertyGraphs
+	}
+	if set == next.extensions && rbac == next.rbac && graphs == next.propertyGraphs {
 		return next
 	}
-	return next.withCatalogState(set, rbac, next.generation)
+	out := next.withCatalogState(set, rbac, next.generation)
+	out.propertyGraphs = graphs
+	return out
 }
 
 // ApplyExtensionDDL runs CREATE EXTENSION or DROP EXTENSION as one catalog

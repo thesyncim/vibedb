@@ -699,8 +699,8 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if !c.sessionGraphDDL(tree) {
-		if err := sqlast.RefusePropertyGraphDDL(src, tree); err != nil {
+	if tree.Kind == sqlast.KindCreatePropertyGraph {
+		if _, err := DescribePropertyGraph(tree.CreatePropertyGraph, src); err != nil {
 			return nil, err
 		}
 	}
@@ -913,6 +913,11 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if c.memory != nil {
 		s.tempOp = tree.Kind != sqlast.KindSelect
 		s.hasTempDep = true
+		if len(c.temps.propertyGraphs) != 0 {
+			if err := wrongMemoryPropertyGraphTableTarget(tree, c.temps.propertyGraphs); err != nil {
+				return nil, err
+			}
+		}
 		if len(c.temps.views) != 0 {
 			if err := s.expandMemoryViews(ctx, src); err != nil {
 				return nil, err
@@ -997,6 +1002,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			s.query, err = query.PrepareParsedStatementWithParameterTypes(src, tree.Select, queryParameterTypes)
 		}
 		if err == nil {
+			s.referencesGraph = s.query.ReferencesGraph(anyGraphName)
 			err = c.proveSQLPathComparisonDomains(ctx, src, tree.Select, s.query)
 		}
 		if err == nil && s.query.RequiresCatalog() {

@@ -43,9 +43,10 @@ type txShadowTableMeta struct {
 type txDDLState struct {
 	opCount int
 
-	baseTables    map[string]txDDLBaseTable
-	baseViews     map[string]*viewMeta
-	baseSequences map[string]txDDLBaseSeq
+	baseTables         map[string]txDDLBaseTable
+	baseViews          map[string]*viewMeta
+	basePropertyGraphs map[string]*propertyGraphMeta
+	baseSequences      map[string]txDDLBaseSeq
 
 	tableInfo        map[string]txShadowTableMeta
 	droppedTables    map[string]bool
@@ -55,6 +56,10 @@ type txDDLState struct {
 	viewsCloned  bool
 	createdViews map[string]bool
 	droppedViews map[string]bool
+
+	propertyGraphsCloned  bool
+	createdPropertyGraphs map[string]bool
+	droppedPropertyGraphs map[string]bool
 
 	shadowSequences  map[string]*runtimeSequence
 	droppedSequences map[string]bool
@@ -92,9 +97,10 @@ type txSeqDDLSnapshot struct {
 type txSavepointDDLBackup struct {
 	opCount int
 
-	baseTables    map[string]txDDLBaseTable
-	baseViews     map[string]*viewMeta
-	baseSequences map[string]txDDLBaseSeq
+	baseTables         map[string]txDDLBaseTable
+	baseViews          map[string]*viewMeta
+	basePropertyGraphs map[string]*propertyGraphMeta
+	baseSequences      map[string]txDDLBaseSeq
 
 	tableInfo        map[string]txShadowTableMeta
 	droppedTables    map[string]bool
@@ -106,6 +112,11 @@ type txSavepointDDLBackup struct {
 	createdViews map[string]bool
 	droppedViews map[string]bool
 
+	propertyGraphsCloned  bool
+	propertyGraphs        map[string]*propertyGraphMeta
+	createdPropertyGraphs map[string]bool
+	droppedPropertyGraphs map[string]bool
+
 	shadowSequences  map[string]txSeqDDLSnapshot
 	droppedSequences map[string]bool
 	createdSequences map[string]bool
@@ -116,16 +127,19 @@ type txSavepointDDLBackup struct {
 
 func newTxDDLState() *txDDLState {
 	return &txDDLState{
-		baseTables:       make(map[string]txDDLBaseTable),
-		baseViews:        make(map[string]*viewMeta),
-		baseSequences:    make(map[string]txDDLBaseSeq),
-		tableInfo:        make(map[string]txShadowTableMeta),
-		droppedTables:    make(map[string]bool),
-		droppedOrigNames: make(map[string]bool),
-		droppedCascade:   make(map[string]bool),
-		createdViews:     make(map[string]bool),
-		droppedViews:     make(map[string]bool),
-		shadowSequences:  make(map[string]*runtimeSequence),
+		baseTables:            make(map[string]txDDLBaseTable),
+		baseViews:             make(map[string]*viewMeta),
+		basePropertyGraphs:    make(map[string]*propertyGraphMeta),
+		baseSequences:         make(map[string]txDDLBaseSeq),
+		tableInfo:             make(map[string]txShadowTableMeta),
+		droppedTables:         make(map[string]bool),
+		droppedOrigNames:      make(map[string]bool),
+		droppedCascade:        make(map[string]bool),
+		createdViews:          make(map[string]bool),
+		droppedViews:          make(map[string]bool),
+		createdPropertyGraphs: make(map[string]bool),
+		droppedPropertyGraphs: make(map[string]bool),
+		shadowSequences:       make(map[string]*runtimeSequence),
 		droppedSequences: make(map[string]bool),
 		createdSequences: make(map[string]bool),
 		restartedSeqs:    make(map[string]bool),
@@ -378,17 +392,21 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
 		opCount:          0,
-		baseTables:       make(map[string]txDDLBaseTable),
-		baseViews:        make(map[string]*viewMeta),
-		baseSequences:    make(map[string]txDDLBaseSeq),
-		tableInfo:        make(map[string]txShadowTableMeta),
-		droppedTables:    make(map[string]bool),
-		droppedOrigNames: make(map[string]bool),
-		droppedCascade:   make(map[string]bool),
-		views:            cloneViewMetaMap(t.views),
-		createdViews:     make(map[string]bool),
-		droppedViews:     make(map[string]bool),
-		shadowSequences:  make(map[string]txSeqDDLSnapshot),
+		baseTables:            make(map[string]txDDLBaseTable),
+		baseViews:             make(map[string]*viewMeta),
+		basePropertyGraphs:    make(map[string]*propertyGraphMeta),
+		baseSequences:         make(map[string]txDDLBaseSeq),
+		tableInfo:             make(map[string]txShadowTableMeta),
+		droppedTables:         make(map[string]bool),
+		droppedOrigNames:      make(map[string]bool),
+		droppedCascade:        make(map[string]bool),
+		views:                 cloneViewMetaMap(t.views),
+		createdViews:          make(map[string]bool),
+		droppedViews:          make(map[string]bool),
+		propertyGraphs:        cloneMap(t.propertyGraphs),
+		createdPropertyGraphs: make(map[string]bool),
+		droppedPropertyGraphs: make(map[string]bool),
+		shadowSequences:       make(map[string]txSeqDDLSnapshot),
 		droppedSequences: make(map[string]bool),
 		createdSequences: make(map[string]bool),
 		restartedSeqs:    make(map[string]bool),
@@ -427,13 +445,15 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 	ddl := t.ddl
 	backup := &txSavepointDDLBackup{
-		views:  cloneViewMetaMap(t.views),
-		tables: make(map[string]*txTableDDLSnapshot, len(t.tables)),
+		views:          cloneViewMetaMap(t.views),
+		propertyGraphs: cloneMap(t.propertyGraphs),
+		tables:         make(map[string]*txTableDDLSnapshot, len(t.tables)),
 	}
 	if ddl != nil {
 		backup.opCount = ddl.opCount
 		backup.baseTables = cloneMap(ddl.baseTables)
 		backup.baseViews = cloneMap(ddl.baseViews)
+		backup.basePropertyGraphs = cloneMap(ddl.basePropertyGraphs)
 		backup.baseSequences = cloneMap(ddl.baseSequences)
 		backup.tableInfo = cloneMap(ddl.tableInfo)
 		backup.droppedTables = cloneMap(ddl.droppedTables)
@@ -442,6 +462,9 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.viewsCloned = ddl.viewsCloned
 		backup.createdViews = cloneMap(ddl.createdViews)
 		backup.droppedViews = cloneMap(ddl.droppedViews)
+		backup.propertyGraphsCloned = ddl.propertyGraphsCloned
+		backup.createdPropertyGraphs = cloneMap(ddl.createdPropertyGraphs)
+		backup.droppedPropertyGraphs = cloneMap(ddl.droppedPropertyGraphs)
 		backup.droppedSequences = cloneMap(ddl.droppedSequences)
 		backup.createdSequences = cloneMap(ddl.createdSequences)
 		backup.restartedSeqs = cloneMap(ddl.restartedSeqs)
@@ -462,6 +485,7 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 	} else {
 		backup.baseTables = make(map[string]txDDLBaseTable)
 		backup.baseViews = make(map[string]*viewMeta)
+		backup.basePropertyGraphs = make(map[string]*propertyGraphMeta)
 		backup.baseSequences = make(map[string]txDDLBaseSeq)
 		backup.tableInfo = make(map[string]txShadowTableMeta)
 		backup.droppedTables = make(map[string]bool)
@@ -469,6 +493,8 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.droppedCascade = make(map[string]bool)
 		backup.createdViews = make(map[string]bool)
 		backup.droppedViews = make(map[string]bool)
+		backup.createdPropertyGraphs = make(map[string]bool)
+		backup.droppedPropertyGraphs = make(map[string]bool)
 		backup.shadowSequences = make(map[string]txSeqDDLSnapshot)
 		backup.droppedSequences = make(map[string]bool)
 		backup.createdSequences = make(map[string]bool)
@@ -501,16 +527,20 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 
 	ddl := &txDDLState{
 		opCount:           backup.opCount,
-		baseTables:        cloneMap(backup.baseTables),
-		baseViews:         cloneMap(backup.baseViews),
-		baseSequences:     cloneMap(backup.baseSequences),
-		tableInfo:         cloneMap(backup.tableInfo),
-		droppedTables:     cloneMap(backup.droppedTables),
-		droppedOrigNames:  cloneMap(backup.droppedOrigNames),
-		droppedCascade:    cloneMap(backup.droppedCascade),
-		viewsCloned:       backup.viewsCloned,
-		createdViews:      cloneMap(backup.createdViews),
-		droppedViews:      cloneMap(backup.droppedViews),
+		baseTables:            cloneMap(backup.baseTables),
+		baseViews:             cloneMap(backup.baseViews),
+		basePropertyGraphs:    cloneMap(backup.basePropertyGraphs),
+		baseSequences:         cloneMap(backup.baseSequences),
+		tableInfo:             cloneMap(backup.tableInfo),
+		droppedTables:         cloneMap(backup.droppedTables),
+		droppedOrigNames:      cloneMap(backup.droppedOrigNames),
+		droppedCascade:        cloneMap(backup.droppedCascade),
+		viewsCloned:           backup.viewsCloned,
+		createdViews:          cloneMap(backup.createdViews),
+		droppedViews:          cloneMap(backup.droppedViews),
+		propertyGraphsCloned:  backup.propertyGraphsCloned,
+		createdPropertyGraphs: cloneMap(backup.createdPropertyGraphs),
+		droppedPropertyGraphs: cloneMap(backup.droppedPropertyGraphs),
 		shadowSequences:   make(map[string]*runtimeSequence, len(backup.shadowSequences)),
 		droppedSequences:  cloneMap(backup.droppedSequences),
 		createdSequences:  cloneMap(backup.createdSequences),
@@ -528,6 +558,7 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	}
 	t.ddl = ddl
 	t.views = cloneViewMetaMap(backup.views)
+	t.propertyGraphs = cloneMap(backup.propertyGraphs)
 
 	restoredTables := make(map[string]*txTable, len(backup.tables))
 	for name, snap := range backup.tables {
@@ -691,6 +722,9 @@ func (t *tx) stageCreateTable(
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: relation %q is an ordinary view", ErrTableExists, definition.Name)
+	}
+	if _, exists := t.effectivePropertyGraphsLocked()[definition.Name]; exists {
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.Name)
 	}
 	if err := checkCatalogTableCount(len(effTables) + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", definition.Name, err)
@@ -1149,6 +1183,9 @@ func (t *tx) stageDropTable(
 	if _, isView := t.views[name]; isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
 	}
+	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+		return nil, err
+	}
 	effTables := t.effectiveTablesLocked()
 	tbl, exists := effTables[name]
 	if !exists {
@@ -1167,6 +1204,14 @@ func (t *tx) stageDropTable(
 		)
 	}
 	if !drop.Cascade {
+		if dep := firstDependentPropertyGraph(t.effectivePropertyGraphsLocked(), name); dep != "" {
+			return nil, fmt.Errorf(
+				"%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE",
+				ErrDependentObjects, name, dep,
+			)
+		}
+	}
+	if !drop.Cascade {
 		if childTable, fkName := t.firstReferencingShadowFK(name, effTables, true); childTable != "" {
 			return nil, fmt.Errorf(
 				"%w: table %q is referenced by foreign key constraint %q on table %q; drop the constraint or use DROP TABLE ... CASCADE",
@@ -1183,6 +1228,15 @@ func (t *tx) stageDropTable(
 
 	// If CASCADE, remove referencing foreign keys from shadow copies of child tables.
 	if drop.Cascade {
+		for gName, gMeta := range cloneMap(t.effectivePropertyGraphsLocked()) {
+			if gMeta != nil && (gMeta.Vertices == name || gMeta.Edges == name) {
+				t.recordBasePropertyGraphLocked(gName)
+				graphs := t.ensurePropertyGraphsClonedLocked()
+				delete(graphs, gName)
+				delete(ddl.createdPropertyGraphs, gName)
+				ddl.droppedPropertyGraphs[gName] = true
+			}
+		}
 		for otherName, otherTbl := range effTables {
 			if otherName == name || otherTbl == nil || otherTbl.meta == nil || len(otherTbl.meta.ForeignKeys) == 0 {
 				continue
@@ -1371,6 +1425,9 @@ func (t *tx) stageAlterTable(
 	}
 	if _, isView := t.views[definition.Table]; isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
+	}
+	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+		return nil, err
 	}
 	effTables := t.effectiveTablesLocked()
 	tbl, ok := effTables[definition.Table]
@@ -1817,6 +1874,17 @@ func (t *tx) stageAlterTable(
 		if _, exists := t.views[definition.NewName]; exists {
 			return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
 		}
+		if _, exists := t.effectivePropertyGraphsLocked()[definition.NewName]; exists {
+			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
+		}
+		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, sqlast.AlterRenameTable, "", nextMeta, func(other string) *tableMeta {
+			if ot := effTables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
+			return nil, err
+		}
 		ddl := t.ensureDDLState()
 		t.recordBaseTableLocked(definition.NewName)
 		info, hasInfo := ddl.tableInfo[definition.Table]
@@ -1933,6 +2001,17 @@ func (t *tx) stageAlterTable(
 	if err := t.resolveStagedMutationsContext(ctx, state, rowRewrites); err != nil {
 		return nil, err
 	}
+	switch definition.Action {
+	case sqlast.AlterDropColumn, sqlast.AlterRenameColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
+		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, definition.Action, definition.Field.Path, nextMeta, func(other string) *tableMeta {
+			if ot := effTables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
+			return nil, err
+		}
+	}
 
 	// Apply validated mutations into tx shadow state.
 	ddl := t.ensureDDLState()
@@ -2011,6 +2090,9 @@ func (t *tx) stageCreateIndex(
 	}
 	if _, isView := t.views[definition.Table]; isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
+	}
+	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+		return nil, err
 	}
 	effTables := t.effectiveTablesLocked()
 	tbl, exists := effTables[definition.Table]
@@ -2148,6 +2230,9 @@ func (t *tx) stageDropIndex(
 		if _, isView := t.views[drop.Table]; isView {
 			return nil, wrongViewTableTarget(statement.Tree(), t.views)
 		}
+		if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
+			return nil, err
+		}
 	}
 	tableName, found, err := t.resolveShadowDropIndexLocked(drop)
 	if err != nil {
@@ -2187,6 +2272,20 @@ func (t *tx) stageDropIndex(
 		}
 	}
 
+	for gName, gMeta := range t.effectivePropertyGraphsLocked() {
+		if gMeta != nil && gMeta.Edges == tableName {
+			hasOther := false
+			for _, idx := range remaining {
+				if idx.Method == "" && len(idx.Paths) == 1 && idx.Paths[0] == gMeta.Source {
+					hasOther = true
+					break
+				}
+			}
+			if !hasOther {
+				return nil, fmt.Errorf("%w: cannot drop index %q on table %q because property graph %q requires an exact index on %s", ErrDependentObjects, drop.Name, tableName, gName, gMeta.Source)
+			}
+		}
+	}
 	if err := t.prepareSavepointsForDDL(); err != nil {
 		return nil, err
 	}
@@ -2482,6 +2581,9 @@ func (t *tx) stageCreateView(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 	}
+	if _, exists := t.effectivePropertyGraphsLocked()[name]; exists {
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
+	}
 	if err := checkCatalogViewCount(len(t.views) + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW %q: %w", name, err)
 	}
@@ -2633,6 +2735,10 @@ func (t *tx) stageCreateMaterializedView(
 	if _, exists := t.views[name]; exists {
 		d.mu.RUnlock()
 		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
+	}
+	if _, exists := t.effectivePropertyGraphsLocked()[name]; exists {
+		d.mu.RUnlock()
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
 	}
 	if len(effTables)+1 > maxCatalogTables {
 		d.mu.RUnlock()
@@ -2898,6 +3004,9 @@ func (t *tx) execSequenceDDL(
 		if _, exists := t.views[name]; exists {
 			return nil, fmt.Errorf("%w: relation %q is a view", ErrSequenceExists, name)
 		}
+		if _, exists := t.effectivePropertyGraphsLocked()[name]; exists {
+			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrSequenceExists, name)
+		}
 		meta, err := buildSequenceMetaFromOptions(name, st.Options, "BIGINT", "", "", 1)
 		if err != nil {
 			return nil, err
@@ -2927,6 +3036,9 @@ func (t *tx) execSequenceDDL(
 			}
 		}
 		if !t.effectiveSequenceExistsLocked(name) {
+			if _, isGraph := t.effectivePropertyGraphsLocked()[name]; isGraph {
+				return nil, wrongPropertyGraphObjectType("ALTER SEQUENCE", name, st.Pos)
+			}
 			if st.IfExists {
 				return result{}, nil
 			}
@@ -2980,6 +3092,9 @@ func (t *tx) execSequenceDDL(
 		st := prepared.drop
 		name := st.Name
 		if !t.effectiveSequenceExistsLocked(name) {
+			if _, isGraph := t.effectivePropertyGraphsLocked()[name]; isGraph {
+				return nil, wrongPropertyGraphObjectType("DROP SEQUENCE", name, st.Pos)
+			}
 			if st.IfExists {
 				return result{}, nil
 			}
@@ -3226,6 +3341,11 @@ func (t *tx) commitWithDDL() error {
 			return fmt.Errorf("%w: view %q was modified concurrently", ErrTransactionConflict, name)
 		}
 	}
+	for name, baseGraph := range ddl.basePropertyGraphs {
+		if d.catalog.PropertyGraphs[name] != baseGraph {
+			return fmt.Errorf("%w: property graph %q was modified concurrently", ErrTransactionConflict, name)
+		}
+	}
 	for name, baseSeq := range ddl.baseSequences {
 		curSeq := d.catalog.Sequences[name]
 		if !baseSeq.existed {
@@ -3393,8 +3513,9 @@ func (t *tx) commitWithDDL() error {
 
 	// Check if the entire transaction coalesced to a complete no-op!
 	hasViewChanges := len(ddl.createdViews) > 0 || len(ddl.droppedViews) > 0
+	hasPropertyGraphChanges := len(ddl.createdPropertyGraphs) > 0 || len(ddl.droppedPropertyGraphs) > 0
 	hasSeqChanges := len(ddl.shadowSequences) > 0 || len(ddl.droppedSequences) > 0
-	if len(ddlPlans) == 0 && len(dropOrigNames) == 0 && len(dmlOnlyDirty) == 0 && !hasViewChanges && !hasSeqChanges && t.distributedTarget == nil {
+	if len(ddlPlans) == 0 && len(dropOrigNames) == 0 && len(dmlOnlyDirty) == 0 && !hasViewChanges && !hasPropertyGraphChanges && !hasSeqChanges && t.distributedTarget == nil {
 		return nil
 	}
 
@@ -3563,6 +3684,8 @@ func (t *tx) commitWithDDL() error {
 	savedTables := cloneMap(d.tables)
 	savedCatalogTables := cloneMap(d.catalog.Tables)
 	savedCatalogViews := cloneMap(d.catalog.Views)
+	savedCatalogPropertyGraphs := cloneMap(d.catalog.PropertyGraphs)
+	savedPropertyGraphs := cloneMap(d.propertyGraphs)
 	savedCatalogSeqs := cloneMap(d.catalog.Sequences)
 	savedGrants := cloneCatalogGrants(d.catalog.Grants)
 	previousPending := d.catalogWritePending
@@ -3629,6 +3752,41 @@ func (t *tx) commitWithDDL() error {
 		}
 	}
 
+	// Apply persistent property graphs.
+	if hasPropertyGraphChanges {
+		if d.catalog.PropertyGraphs == nil {
+			d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
+		}
+		if d.propertyGraphs == nil {
+			d.propertyGraphs = make(map[string]*propertyGraph)
+		}
+		for gName := range ddl.droppedPropertyGraphs {
+			delete(d.catalog.PropertyGraphs, gName)
+			delete(d.propertyGraphs, gName)
+		}
+		for gName := range ddl.createdPropertyGraphs {
+			if gm, ok := t.propertyGraphs[gName]; ok && gm != nil {
+				compiled, cErr := compilePropertyGraphFromMeta(gName, gm)
+				if cErr != nil {
+					d.tables = savedTables
+					d.catalog.Tables = savedCatalogTables
+					d.catalog.Views = savedCatalogViews
+					d.catalog.PropertyGraphs = savedCatalogPropertyGraphs
+					d.propertyGraphs = savedPropertyGraphs
+					d.catalog.Sequences = savedCatalogSeqs
+					d.catalog.Grants = savedGrants
+					d.retired = d.retired[:retiredBefore]
+					d.catalogWritePending = previousPending
+					rErr := rollbackTxnLog()
+					discardBuilt()
+					return errors.Join(cErr, rErr)
+				}
+				d.catalog.PropertyGraphs[gName] = gm
+				d.propertyGraphs[gName] = compiled
+			}
+		}
+	}
+
 	// Apply sequences into d.catalog.Sequences.
 	type committedSeqUpdate struct {
 		name      string
@@ -3685,6 +3843,8 @@ func (t *tx) commitWithDDL() error {
 		d.tables = savedTables
 		d.catalog.Tables = savedCatalogTables
 		d.catalog.Views = savedCatalogViews
+		d.catalog.PropertyGraphs = savedCatalogPropertyGraphs
+		d.propertyGraphs = savedPropertyGraphs
 		d.catalog.Sequences = savedCatalogSeqs
 		d.catalog.Grants = savedGrants
 		d.retired = d.retired[:retiredBefore]

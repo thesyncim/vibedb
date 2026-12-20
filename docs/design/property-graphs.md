@@ -52,8 +52,7 @@ For a fixed generation, use a [sealed graph](../api/corpus.md) or
 A live session graph uses one vertex table and one edge table. Both
 have scalar primary keys. Vertex IDs and endpoints are integers from
 0 through 4,294,967,295. A gap in the ID sequence wastes no queue slots.
-Persistent graph names, string vertex IDs and multiple element tables
-remain design work.
+String vertex IDs, labels and multiple element tables remain design work.
 
 ## Storage and execution
 

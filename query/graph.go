@@ -2,12 +2,16 @@ package query
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 )
+
+// ErrUnknownGraph reports that a graph name is absent from the bound catalog.
+var ErrUnknownGraph = errors.New("unknown graph")
 
 // ReferencesGraph reports whether a scalar query names a graph matched by
 // the caller. Names are checked as literals when the program is compiled.
@@ -115,7 +119,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 			return statementScalarValue{}, err
 		}
 		if reader == nil {
-			return statementScalarValue{}, fmt.Errorf("%w: unknown graph %q", ErrScalarType, graphName)
+			return statementScalarValue{}, fmt.Errorf("%w: %w %q", ErrScalarType, ErrUnknownGraph, graphName)
 		}
 	}
 	if reader == nil {

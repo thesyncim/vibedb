@@ -124,6 +124,9 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if err := s.validateDDLViewObjectType(parsed); err != nil {
 		return nil, err
 	}
+	if err := s.validateDDLPropertyGraphObjectType(parsed); err != nil {
+		return nil, err
+	}
 	isOrdinaryViewDDL := (parsed.Kind == sqlast.KindCreateView && parsed.CreateView != nil && !parsed.CreateView.Materialized) ||
 		(parsed.Kind == sqlast.KindDropView && parsed.DropView != nil && !parsed.DropView.Materialized)
 	isSequenceDDL := parsed.Kind == sqlast.KindCreateSequence ||
@@ -131,11 +134,13 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 		parsed.Kind == sqlast.KindDropSequence
 	isExtensionDDL := parsed.Kind == sqlast.KindCreateExtension ||
 		parsed.Kind == sqlast.KindDropExtension
+	isPropertyGraphDDL := parsed.Kind == sqlast.KindCreatePropertyGraph ||
+		parsed.Kind == sqlast.KindDropPropertyGraph
 	isRoutine := routineDDL(parsed.Kind)
 	if isRoutine && s.backend.ProcedureStore == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "distributed routine catalog is not configured")
 	}
-	if !isRoutine && !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil && s.backend.DDLBatch == nil {
+	if !isRoutine && !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && !(isPropertyGraphDDL && s.backend.propertyGraphCatalog != nil) && s.backend.DDL == nil && s.backend.DDLBatch == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
 	table, _ := driver.SchemaJobTarget(parsed)
@@ -179,7 +184,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 		if s.flag.Canceled() {
 			return driver.Result{}, query.ErrCanceled
 		}
-		if p.kind == sqlast.KindCreateExtension || p.kind == sqlast.KindDropExtension || routineDDL(p.kind) || triggerDDL(p.kind) {
+		if p.kind == sqlast.KindCreateExtension || p.kind == sqlast.KindDropExtension || p.kind == sqlast.KindCreatePropertyGraph || p.kind == sqlast.KindDropPropertyGraph || routineDDL(p.kind) || triggerDDL(p.kind) {
 			if s.txReadOnly || (s.distTx != nil && s.distTx.ReadOnly()) {
 				return driver.Result{}, fmt.Errorf("%w: cannot execute %s in a read-only transaction", driver.ErrReadOnlyTransaction, p.kind.String())
 			}
@@ -211,7 +216,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 	if err != nil {
 		return driver.Result{}, err
 	}
-	if routineDDL(p.kind) || triggerDDL(p.kind) {
+	if routineDDL(p.kind) || triggerDDL(p.kind) || p.kind == sqlast.KindCreatePropertyGraph || p.kind == sqlast.KindDropPropertyGraph {
 		if err := s.checkPlanRBAC(ctx, driver.StatementRBACPlan{Superuser: true, Action: p.kind.String()}); err != nil {
 			return driver.Result{}, err
 		}
@@ -305,6 +310,17 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			return driver.Result{}, err
 		}
 		if err := s.executeExtensionDDL(ctx, p.text, &parsed); err != nil {
+			return driver.Result{}, err
+		}
+		return driver.Result{}, nil
+	}
+	if p.kind == sqlast.KindCreatePropertyGraph || p.kind == sqlast.KindDropPropertyGraph {
+		var parser sqlast.Parser
+		var parsed sqlast.Statement
+		if err := parser.ParseStatement(&parsed, p.text); err != nil {
+			return driver.Result{}, err
+		}
+		if err := s.executePropertyGraphDDL(ctx, p.text, &parsed); err != nil {
 			return driver.Result{}, err
 		}
 		return driver.Result{}, nil

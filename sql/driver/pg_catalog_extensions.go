@@ -166,7 +166,34 @@ func BuildVirtualPGCatalogWithExtensions(
 	dbName string,
 	user string,
 ) (*store.Database, query.CatalogFuncProvider, error) {
+	return BuildVirtualPGCatalogWithExtensionsAndGraphs(tables, views, sequences, roles, nil, extMgr, depNames, dbName, user)
+}
+
+// BuildVirtualPGCatalogWithExtensionsAndGraphs extends BuildVirtualPGCatalogWithExtensions
+// with persistent property graphs exposed in pg_catalog.pg_class (relkind = 'g').
+func BuildVirtualPGCatalogWithExtensionsAndGraphs(
+	tables []TableInfo,
+	views []ViewInfo,
+	sequences []SequenceInfo,
+	roles []RoleInfo,
+	propertyGraphs []PropertyGraphInfo,
+	extMgr *ext.Manager,
+	depNames []string,
+	dbName string,
+	user string,
+) (*store.Database, query.CatalogFuncProvider, error) {
 	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
+	if len(propertyGraphs) != 0 {
+		sorted := slices.Clone(propertyGraphs)
+		slices.SortFunc(sorted, func(a, b PropertyGraphInfo) int { return strings.Compare(a.Name, b.Name) })
+		snap.propertyGraphs = make([]pgPropertyGraphRow, len(sorted))
+		for i, pg := range sorted {
+			snap.propertyGraphs[i] = pgPropertyGraphRow{
+				name: pg.Name,
+				oid:  snap.oids.oidFor("propgraph:" + pg.Name),
+			}
+		}
+	}
 	if dbName != "" {
 		snap.dbName = dbName
 	}

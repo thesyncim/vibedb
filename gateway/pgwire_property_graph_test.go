@@ -13,8 +13,9 @@ import (
 )
 
 // TestPostgreSQLDDLRefusesPropertyGraphBeforeDispatch proves the cluster
-// endpoint refuses property graph DDL at Prepare as an unsupported feature,
-// without a statement, a coordinator dispatch, or a query.
+// endpoint refuses unsupported SQL/PGQ property graph clauses at Prepare
+// without a statement, a coordinator dispatch, or a query, while accepting
+// supported persistent CREATE/DROP PROPERTY GRAPH DDL.
 func TestPostgreSQLDDLRefusesPropertyGraphBeforeDispatch(t *testing.T) {
 	executor, transport := newSQLRF3TestExecutor(t)
 	authority := serviceauthz.Authority{Generation: 1}
@@ -35,9 +36,11 @@ func TestPostgreSQLDDLRefusesPropertyGraphBeforeDispatch(t *testing.T) {
 	defer session.Close()
 	for _, tc := range []struct{ sql, reason string }{
 		{`CREATE PROPERTY GRAPH social VERTEX TABLES (employees KEY (id)) EDGE TABLES (` +
+			`employees AS reports_to SOURCE KEY (id) REFERENCES employees DESTINATION KEY (manager_id) REFERENCES employees (id) LABEL COLUMN kind)`,
+			"CREATE PROPERTY GRAPH LABEL and PROPERTIES clauses are not supported"},
+		{`CREATE PROPERTY GRAPH social VERTEX TABLES (employees WHERE id > 0) EDGE TABLES (` +
 			`employees AS reports_to SOURCE KEY (id) REFERENCES employees DESTINATION KEY (manager_id) REFERENCES employees (id))`,
-			"CREATE PROPERTY GRAPH is not supported"},
-		{`DROP PROPERTY GRAPH IF EXISTS social`, "DROP PROPERTY GRAPH is not supported"},
+			"CREATE PROPERTY GRAPH vertex table WHERE filters are not supported"},
 	} {
 		prepared, err := session.Prepare(context.Background(), tc.sql)
 		var unsupported *sqlast.FeatureNotSupportedError
@@ -53,6 +56,27 @@ func TestPostgreSQLDDLRefusesPropertyGraphBeforeDispatch(t *testing.T) {
 	}
 	if len(session.(*postgresSession).statements) != 0 {
 		t.Fatal("refused property graph DDL leaked a session statement")
+	}
+
+	// Supported persistent DDL prepares and dispatches cleanly.
+	for _, validSQL := range []string{
+		`CREATE PROPERTY GRAPH social VERTEX TABLES (employees KEY (id)) EDGE TABLES (` +
+			`employees AS reports_to SOURCE KEY (id) REFERENCES employees DESTINATION KEY (manager_id) REFERENCES employees (id))`,
+		`DROP PROPERTY GRAPH IF EXISTS social`,
+	} {
+		prepared, err := session.Prepare(context.Background(), validSQL)
+		if err != nil {
+			t.Fatalf("Prepare %q failed: %v", validSQL, err)
+		}
+		if _, err := prepared.Exec(context.Background(), nil); err != nil {
+			t.Fatalf("Exec %q failed: %v", validSQL, err)
+		}
+		if err := prepared.Close(); err != nil {
+			t.Fatalf("Close %q failed: %v", validSQL, err)
+		}
+	}
+	if dispatches != 2 {
+		t.Fatalf("dispatches = %d, want 2", dispatches)
 	}
 }
 

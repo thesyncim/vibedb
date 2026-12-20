@@ -181,6 +181,16 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if !ok {
 			return fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
 		}
+		prospective := cloneTableMeta(t.meta)
+		prospective.Schema = schemaMetaFrom(schema)
+		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropColumn, definition.Field.Path, prospective, func(other string) *tableMeta {
+			if ot := d.tables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
+			return err
+		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, "", "", nil,
 			&schemaDDLTransform{dropKey: key}); err != nil {
 			return err
@@ -208,6 +218,16 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
+		prospective := cloneTableMeta(t.meta)
+		prospective.Schema = schemaMetaFrom(schema)
+		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropNotNull, definition.Field.Path, prospective, func(other string) *tableMeta {
+			if ot := d.tables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
+			return err
+		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterSetType:
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
@@ -219,6 +239,16 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return fields, nil
 		})
 		if err != nil || noOp {
+			return err
+		}
+		prospective := cloneTableMeta(t.meta)
+		prospective.Schema = schemaMetaFrom(schema)
+		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterSetType, definition.Field.Path, prospective, func(other string) *tableMeta {
+			if ot := d.tables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
 			return err
 		}
 		exactNumeric := false
@@ -253,6 +283,24 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		oldKey, ok := unescapeTopLevelPointerKey(definition.Field.Path)
 		if !ok {
 			return fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
+		}
+		prospective := cloneTableMeta(t.meta)
+		if prospective.Schema != nil {
+			prospective.Schema = &schemaMeta{Root: prospective.Schema.Root, Fields: slices.Clone(prospective.Schema.Fields)}
+			newPtrCheck := string(appendUpdateColumnPointer(nil, definition.NewName))
+			for i := range prospective.Schema.Fields {
+				if prospective.Schema.Fields[i].Path == definition.Field.Path {
+					prospective.Schema.Fields[i].Path = newPtrCheck
+				}
+			}
+		}
+		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterRenameColumn, definition.Field.Path, prospective, func(other string) *tableMeta {
+			if ot := d.tables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
+			return err
 		}
 		newPtr := string(appendUpdateColumnPointer(nil, definition.NewName))
 		var renamedMeta schemaFieldMeta
@@ -423,6 +471,16 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			next := make([]foreignKeyMeta, 0, len(prev)-1)
 			next = append(next, prev[:idx]...)
 			next = append(next, prev[idx+1:]...)
+			prospective := cloneTableMeta(t.meta)
+			prospective.ForeignKeys = next
+			if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropConstraint, "", prospective, func(other string) *tableMeta {
+				if ot := d.tables[other]; ot != nil {
+					return ot.meta
+				}
+				return nil
+			}, true); err != nil {
+				return err
+			}
 			t.meta.ForeignKeys = next
 			if published, pErr := d.persistCatalogLocked(); pErr != nil {
 				if !published {
@@ -512,6 +570,17 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 	case sqlast.AlterRenameTable:
 		if _, exists := d.tables[definition.NewName]; exists {
 			return fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
+		}
+		if _, exists := d.catalog.PropertyGraphs[definition.NewName]; exists {
+			return fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
+		}
+		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterRenameTable, "", t.meta, func(other string) *tableMeta {
+			if ot := d.tables[other]; ot != nil {
+				return ot.meta
+			}
+			return nil
+		}, true); err != nil {
+			return err
 		}
 		d.tables[definition.NewName] = t
 		delete(d.tables, definition.Table)

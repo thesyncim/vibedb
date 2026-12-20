@@ -1055,6 +1055,12 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			if _, exists := current.Placement(newName); exists {
 				return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrTableExists, newName)
 			}
+			if _, exists := current.PropertyGraph(newName); exists {
+				return nil, false, fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, newName)
+			}
+			if dep := current.DependentPropertyGraph(table); dep != "" {
+				return nil, false, fmt.Errorf("%w: cannot rename table %q because property graph %q depends on it", sqldriver.ErrDependentObjects, table, dep)
+			}
 			for _, other := range declarations {
 				if other.Table == newName {
 					return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrTableExists, newName)
@@ -1619,6 +1625,14 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			return nil, false, ErrSchemaRollout
 		}
 		declarations[i].CreateTable = renderReplicatedCreateTable(ct)
+		if current.HasPropertyGraphs() {
+			switch alt.Action {
+			case sqlast.AlterDropColumn, sqlast.AlterRenameColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
+				if err := checkClusterPropertyGraphsForAlter(current, table, alt, ct, declarations); err != nil {
+					return nil, false, err
+				}
+			}
+		}
 		return declarations, false, nil
 	}
 	return nil, false, ErrSchemaRollout
@@ -2040,6 +2054,23 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 		if dropped.Flags&IndexUnique != 0 && dropped.Lifecycle == IndexReady {
 			if err := checkUniqueIndexDropForeignKeyDependency(current, table, dropped, indexes); err != nil {
 				return nil, false, err
+			}
+		}
+		if current.HasPropertyGraphs() && dropped.Flags&IndexLocal != 0 && dropped.Lifecycle == IndexReady && len(dropped.Paths) == 1 {
+			for _, g := range current.PropertyGraphs() {
+				if g.Edges != table || g.Source != dropped.Paths[0] {
+					continue
+				}
+				hasOther := false
+				for _, idx := range indexes {
+					if idx.Table == table && idx.Flags&IndexLocal != 0 && idx.Lifecycle == IndexReady && len(idx.Paths) == 1 && idx.Paths[0] == g.Source {
+						hasOther = true
+						break
+					}
+				}
+				if !hasOther {
+					return nil, false, fmt.Errorf("%w: cannot drop index %q on table %q because property graph %q requires a ready local exact index on %s", sqldriver.ErrDependentObjects, dropped.Name, table, g.Name, g.Source)
+				}
 			}
 		}
 	case sqlast.KindTruncate:

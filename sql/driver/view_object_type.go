@@ -348,6 +348,14 @@ func (c *conn) validateViewStatementContext(
 		if err := wrongMaterializedViewTxTarget(statement, c.tx.tables); err != nil {
 			return err
 		}
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return err
+		}
+		pgErr := wrongPropertyGraphTableTarget(statement, c.tx.effectivePropertyGraphsLocked())
+		c.db.mu.RUnlock()
+		if pgErr != nil {
+			return pgErr
+		}
 	} else {
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return err
@@ -357,11 +365,53 @@ func (c *conn) validateViewStatementContext(
 		if err := wrongMaterializedViewTableTarget(statement, c.db.tables); err != nil {
 			return err
 		}
+		if err := wrongPropertyGraphTableTarget(statement, c.db.catalog.PropertyGraphs); err != nil {
+			return err
+		}
 	}
 	if err := wrongViewTableTarget(statement, views); err != nil {
 		return err
 	}
 	return rejectUnexpandedDMLViewReferences(source, statement, views)
+}
+
+func wrongDropViewPropertyGraphObjectType(name string, pos int) error {
+	return &wrongObjectTypeError{
+		operation: "DROP VIEW",
+		name:      name,
+		actual:    "property graph",
+		expected:  "view",
+		hint:      "use DROP PROPERTY GRAPH to remove a property graph",
+		pos:       pos,
+	}
+}
+
+func wrongPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraphMeta) error {
+	if len(graphs) == 0 {
+		return nil
+	}
+	target, ok := tableTargetRequiringBaseRelation(statement)
+	if !ok {
+		return nil
+	}
+	if graphs[target.name] != nil {
+		return wrongPropertyGraphObjectType(target.operation, target.name, target.pos)
+	}
+	return nil
+}
+
+func wrongMemoryPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraph) error {
+	if len(graphs) == 0 {
+		return nil
+	}
+	target, ok := tableTargetRequiringBaseRelation(statement)
+	if !ok {
+		return nil
+	}
+	if graphs[target.name] != nil {
+		return wrongPropertyGraphObjectType(target.operation, target.name, target.pos)
+	}
+	return nil
 }
 
 // validateViewTableTargetLocked closes the prepare/execute race. Callers hold
@@ -372,6 +422,9 @@ func (d *database) validateViewTableTargetLocked(statement *sqlast.Statement) er
 		return err
 	}
 	if err := wrongViewTableTarget(statement, d.catalog.Views); err != nil {
+		return err
+	}
+	if err := wrongPropertyGraphTableTarget(statement, d.catalog.PropertyGraphs); err != nil {
 		return err
 	}
 	return rejectReboundPreparedDMLViewReferences(statement, d.catalog.Views)
@@ -389,6 +442,9 @@ func (t *tx) validateViewTableTarget(statement *sqlast.Statement) error {
 		effTables := t.effectiveTablesLocked()
 		err := wrongMaterializedViewTableTarget(statement, effTables)
 		if err == nil {
+			err = wrongPropertyGraphTableTarget(statement, t.effectivePropertyGraphsLocked())
+		}
+		if err == nil {
 			err = rejectReboundPreparedDMLViewReferences(statement, t.views)
 		}
 		t.conn.db.mu.RUnlock()
@@ -397,6 +453,9 @@ func (t *tx) validateViewTableTarget(statement *sqlast.Statement) error {
 	err := wrongMaterializedViewTableTarget(statement, t.conn.db.tables)
 	if err == nil {
 		err = wrongViewTableTarget(statement, t.conn.db.catalog.Views)
+	}
+	if err == nil {
+		err = wrongPropertyGraphTableTarget(statement, t.conn.db.catalog.PropertyGraphs)
 	}
 	if err == nil {
 		err = rejectReboundPreparedDMLViewReferences(statement, t.views)

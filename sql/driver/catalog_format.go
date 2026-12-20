@@ -18,6 +18,9 @@ var catalogFormatMigrations = func() *clusterversion.FormatMigrationRegistry[*ca
 		if c.Views == nil {
 			c.Views = make(map[string]*viewMeta)
 		}
+		if c.PropertyGraphs == nil {
+			c.PropertyGraphs = make(map[string]*propertyGraphMeta)
+		}
 		if c.Sequences == nil {
 			c.Sequences = make(map[string]*sequenceMeta)
 		}

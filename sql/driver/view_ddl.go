@@ -72,6 +72,16 @@ func (c *conn) prepareViewDDL(
 					tree.CreateView.Name, tree.CreateView.Pos, t,
 				)
 			}
+			var effGraphs map[string]*propertyGraphMeta
+			if c.tx != nil && c.tx.ddl != nil {
+				effGraphs = c.tx.effectivePropertyGraphsLocked()
+			} else {
+				effGraphs = c.db.catalog.PropertyGraphs
+			}
+			if _, isGraph := effGraphs[tree.CreateView.Name]; isGraph {
+				c.db.mu.RUnlock()
+				return nil, wrongPropertyGraphObjectType("CREATE OR REPLACE VIEW", tree.CreateView.Name, tree.CreateView.Pos)
+			}
 		}
 		_, err := buildViewMeta(
 			ctx, c.exec.Options.Cancel,
@@ -102,8 +112,18 @@ func (c *conn) prepareViewDDL(
 		}
 		_, viewExists := catalogViews[tree.DropView.Name]
 		tbl, tableExists := catalogTables[tree.DropView.Name]
+		var effGraphs map[string]*propertyGraphMeta
+		if c.tx != nil && c.tx.ddl != nil {
+			effGraphs = c.tx.effectivePropertyGraphsLocked()
+		} else {
+			effGraphs = c.db.catalog.PropertyGraphs
+		}
+		_, graphExists := effGraphs[tree.DropView.Name]
 		c.db.mu.RUnlock()
 		if tree.DropView.Materialized {
+			if graphExists {
+				return nil, wrongPropertyGraphObjectType("DROP MATERIALIZED VIEW", tree.DropView.Name, tree.DropView.Pos)
+			}
 			if viewExists {
 				return nil, wrongDropMaterializedViewObjectType(
 					tree.DropView.Name, tree.DropView.Pos, "view",
@@ -118,6 +138,9 @@ func (c *conn) prepareViewDDL(
 				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, tree.DropView.Name)
 			}
 			return prepared, nil
+		}
+		if graphExists {
+			return nil, wrongDropViewPropertyGraphObjectType(tree.DropView.Name, tree.DropView.Pos)
 		}
 		if tableExists {
 			return nil, wrongDropViewObjectType(
@@ -312,6 +335,9 @@ func (d *database) createViewLocked(
 	if _, exists := d.tables[name]; exists {
 		return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
 	}
+	if _, exists := d.catalog.PropertyGraphs[name]; exists {
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
+	}
 	if _, exists := d.catalog.Views[name]; exists {
 		if definition.IfNotExists {
 			return result{}, nil
@@ -467,6 +493,9 @@ func (d *database) dropViewLocked(
 	}
 	meta, exists := d.catalog.Views[drop.Name]
 	if !exists {
+		if _, isGraph := d.catalog.PropertyGraphs[drop.Name]; isGraph {
+			return nil, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
+		}
 		if tbl, tableExists := d.tables[drop.Name]; tableExists {
 			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
 		}

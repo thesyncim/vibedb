@@ -4027,6 +4027,10 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "CREATE PROCEDURE"...)
 	case sqlast.KindDropProcedure:
 		return append(dst, "DROP PROCEDURE"...)
+	case sqlast.KindCreatePropertyGraph:
+		return append(dst, "CREATE PROPERTY GRAPH"...)
+	case sqlast.KindDropPropertyGraph:
+		return append(dst, "DROP PROPERTY GRAPH"...)
 	case sqlast.KindDo:
 		return append(dst, "DO"...)
 	case sqlast.KindFetch:

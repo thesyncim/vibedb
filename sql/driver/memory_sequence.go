@@ -41,7 +41,7 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		if err := validateCatalogTableName(name); err != nil {
 			return nil, err
 		}
-		if tc.sequences[name] != nil || tc.tables[name] != nil || tc.views[name] != nil {
+		if tc.sequences[name] != nil || tc.tables[name] != nil || tc.views[name] != nil || tc.propertyGraphs[name] != nil {
 			if st.IfNotExists {
 				return result{}, nil
 			}
@@ -64,6 +64,9 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		name := normalizeSequenceName(st.Name)
 		seq := tc.sequences[name]
 		if seq == nil {
+			if tc.propertyGraphs[name] != nil {
+				return nil, wrongPropertyGraphObjectType("ALTER SEQUENCE", name, st.Pos)
+			}
 			if st.IfExists {
 				return result{}, nil
 			}
@@ -98,6 +101,9 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		name := normalizeSequenceName(st.Name)
 		seq := tc.sequences[name]
 		if seq == nil {
+			if tc.propertyGraphs[name] != nil {
+				return nil, wrongPropertyGraphObjectType("DROP SEQUENCE", name, st.Pos)
+			}
 			if st.IfExists {
 				return result{}, nil
 			}

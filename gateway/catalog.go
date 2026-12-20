@@ -122,6 +122,7 @@ type Snapshot struct {
 	catalogLineagePresent     bool
 	planSeed                  maphash.Seed
 	planCache                 atomic.Pointer[preparedPlanCache]
+	graphPlans                atomic.Pointer[cachedPropertyGraphPlans]
 	// liveStatistics and liveStatsEpoch optionally point to the owning
 	// CatalogHolder's lock-free ANALYZE overlay. They are never serialized by
 	// AppendSnapshotDocument so canonical catalog generation digests stay exact.
@@ -137,6 +138,9 @@ type Snapshot struct {
 	// means the snapshot was assembled from parts and inherits its
 	// predecessor's on publication.
 	rbac *catalogRBACRef
+	// propertyGraphs is the persistent property graph set this generation
+	// records, using the same nil-means-inherit rule as extensions.
+	propertyGraphs *catalogPropertyGraphs
 }
 
 // plannerTable is the compact, cache-friendly table directory used only by the
@@ -738,8 +742,10 @@ func snapshotWithLiveStatistics(
 		liveStatsEpoch:                 statsEpoch,
 		extensions:                     snapshot.extensions,
 		rbac:                           snapshot.rbac,
+		propertyGraphs:                 snapshot.propertyGraphs,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
+	out.graphPlans.Store(snapshot.graphPlans.Load())
 	return out
 }
 
@@ -1221,6 +1227,7 @@ type persistedCatalog struct {
 	Lineage          *persistedCatalogLineage               `json:"lineage,omitempty"`
 	Extensions       []persistedCatalogExtension            `json:"extensions,omitempty"`
 	RBAC             *persistedCatalogRBAC                  `json:"rbac,omitempty"`
+	PropertyGraphs   []persistedCatalogPropertyGraph        `json:"property_graphs,omitempty"`
 }
 
 //go:generate go run ../internal/manifestwire/manifestgen catalog
@@ -1253,6 +1260,19 @@ type persistedCatalogRBAC struct {
 type persistedCatalogExtension struct {
 	Name   string `json:"name"`
 	Schema string `json:"schema"`
+}
+
+// persistedCatalogPropertyGraph is one persistent property graph in the catalog document.
+type persistedCatalogPropertyGraph struct {
+	Name      string `json:"name"`
+	Vertices  string `json:"vertices"`
+	Edges     string `json:"edges"`
+	VertexKey string `json:"vertex_key,omitempty"`
+	EdgeKey   string `json:"edge_key,omitempty"`
+	Source    string `json:"source"`
+	Target    string `json:"target"`
+	EdgeAlias string `json:"edge_alias,omitempty"`
+	EdgeWhere string `json:"edge_where,omitempty"`
 }
 
 type persistedDistribution struct {
@@ -1318,9 +1338,10 @@ type persistedCatalogLineage struct {
 func toPersisted(s *Snapshot) persistedCatalog {
 	pc := persistedCatalog{
 		Version: catalogVersion, Generation: s.generation,
-		Lineage:    &persistedCatalogLineage{IndexIDHighWater: s.indexIDHighWater},
-		Extensions: s.persistedExtensions(),
-		RBAC:       s.rbac.persisted(),
+		Lineage:        &persistedCatalogLineage{IndexIDHighWater: s.indexIDHighWater},
+		Extensions:     s.persistedExtensions(),
+		RBAC:           s.rbac.persisted(),
+		PropertyGraphs: s.persistedPropertyGraphs(),
 	}
 	pc.Lineage.ShardGenerationHighWaters = make([]uint64, len(s.shardGenerationHighWaters))
 	for i := range s.shardGenerationHighWaters {
@@ -1772,6 +1793,9 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 		return nil, err
 	}
 	if snapshot.rbac, err = newCatalogRBACRef(pc.RBAC); err != nil {
+		return nil, err
+	}
+	if snapshot.propertyGraphs, err = newCatalogPropertyGraphs(pc.PropertyGraphs); err != nil {
 		return nil, err
 	}
 	snapshot.catalogLineagePresent = true

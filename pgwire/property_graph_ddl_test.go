@@ -11,10 +11,10 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// TestSQLCatalogRefusesPropertyGraphDDL proves the wire protocol reports
-// property graph DDL as SQLSTATE 0A000, positioned at the graph name, over the
-// simple and extended protocols and inside a transaction, and that the catalog
-// file is byte-for-byte unchanged afterwards.
+// TestSQLCatalogRefusesPropertyGraphDDL proves unsupported SQL/PGQ property
+// graph clauses return SQLSTATE 0A000, positioned in src, without rewriting
+// the catalog file, and that persistent CREATE/DROP PROPERTY GRAPH work across
+// connections and restart with exact PostgreSQL command tags and pg_class.
 func TestSQLCatalogRefusesPropertyGraphDDL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	database, err := sqldriver.Open(path)
@@ -38,9 +38,11 @@ func TestSQLCatalogRefusesPropertyGraphDDL(t *testing.T) {
 	c := dial(t, server)
 	c.startup(map[string]string{"user": "tester", "database": "app"})
 	for _, statement := range []string{
-		`CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT)`,
-		`CREATE TABLE links (id TEXT PRIMARY KEY, src_id TEXT, dst_id TEXT, kind TEXT)`,
-		`INSERT INTO people (id, name) VALUES ('p1', 'Ada')`,
+		`CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)`,
+		`CREATE TABLE links (id INTEGER PRIMARY KEY, src_id INTEGER NOT NULL REFERENCES people(id), dst_id INTEGER NOT NULL REFERENCES people(id), kind TEXT)`,
+		`CREATE INDEX links_src ON links(src_id)`,
+		`INSERT INTO people (id, name) VALUES (1, 'Ada'), (2, 'Grace')`,
+		`INSERT INTO links (id, src_id, dst_id, kind) VALUES (10, 1, 2, 'knows')`,
 	} {
 		if msgs := c.query(statement); has(msgs, msgErrorResponse) {
 			t.Fatalf("%s: %s", statement, formatError(find(t, msgs, msgErrorResponse).body))
@@ -51,40 +53,35 @@ func TestSQLCatalogRefusesPropertyGraphDDL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cases := []struct{ sql, reason string }{
-		{`CREATE PROPERTY GRAPH social VERTEX TABLES (people KEY (id)) EDGE TABLES (links AS knows ` +
-			`SOURCE KEY (src_id) REFERENCES people (id) DESTINATION KEY (dst_id) REFERENCES people (id) LABEL COLUMN kind)`,
-			"CREATE PROPERTY GRAPH is not supported"},
-		{`DROP PROPERTY GRAPH IF EXISTS social`, "DROP PROPERTY GRAPH is not supported"},
-	}
-	for _, tc := range cases {
-		check := func(route string, msgs []backendMessage) {
-			t.Helper()
-			fields := expectError(t, msgs, sqlstateFeatureNotSupported)
-			if fields['M'] != tc.reason {
-				t.Fatalf("%s %q reason = %q, want %q", route, tc.sql, fields['M'], tc.reason)
-			}
-			position, err := strconv.Atoi(fields['P'])
-			if err != nil || !strings.HasPrefix(tc.sql[position-1:], "social") {
-				t.Fatalf("%s %q position = %q, want the graph name", route, tc.sql, fields['P'])
-			}
-			if has(msgs, msgCommandComplete) {
-				t.Fatalf("%s %q completed as a command", route, tc.sql)
-			}
+	unsupportedSQL := `CREATE PROPERTY GRAPH social VERTEX TABLES (people KEY (id)) EDGE TABLES (links AS knows ` +
+		`SOURCE KEY (src_id) REFERENCES people (id) DESTINATION KEY (dst_id) REFERENCES people (id) LABEL COLUMN kind)`
+	const reason = "CREATE PROPERTY GRAPH LABEL and PROPERTIES clauses are not supported"
+	check := func(route string, msgs []backendMessage) {
+		t.Helper()
+		fields := expectError(t, msgs, sqlstateFeatureNotSupported)
+		if fields['M'] != reason {
+			t.Fatalf("%s reason = %q, want %q", route, fields['M'], reason)
 		}
-		simple := c.query(tc.sql)
-		check("simple", simple)
-		assertReadyStatus(t, simple, statusIdle)
-		extended := extendedSQL(c, tc.sql, nil)
-		check("extended", extended)
-		assertReadyStatus(t, extended, statusIdle)
-
-		assertReadyStatus(t, c.query("BEGIN"), statusInTx)
-		inTx := c.query(tc.sql)
-		check("transaction", inTx)
-		assertReadyStatus(t, inTx, statusFailedT)
-		assertReadyStatus(t, c.query("ROLLBACK"), statusIdle)
+		position, err := strconv.Atoi(fields['P'])
+		if err != nil || !strings.HasPrefix(unsupportedSQL[position-1:], "LABEL COLUMN") {
+			t.Fatalf("%s position = %q, want LABEL COLUMN", route, fields['P'])
+		}
+		if has(msgs, msgCommandComplete) {
+			t.Fatalf("%s completed as a command", route)
+		}
 	}
+	simple := c.query(unsupportedSQL)
+	check("simple", simple)
+	assertReadyStatus(t, simple, statusIdle)
+	extended := extendedSQL(c, unsupportedSQL, nil)
+	check("extended", extended)
+	assertReadyStatus(t, extended, statusIdle)
+
+	assertReadyStatus(t, c.query("BEGIN"), statusInTx)
+	inTx := c.query(unsupportedSQL)
+	check("transaction", inTx)
+	assertReadyStatus(t, inTx, statusFailedT)
+	assertReadyStatus(t, c.query("ROLLBACK"), statusIdle)
 
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -93,8 +90,32 @@ func TestSQLCatalogRefusesPropertyGraphDDL(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Fatal("refused property graph DDL rewrote the catalog")
 	}
-	rows := rowsOf(t, c.query(`SELECT name FROM people WHERE id = 'p1'`))
-	if len(rows) != 1 || string(rows[0][0]) != `"Ada"` {
-		t.Fatalf("rows after refusals = %q", rows)
+
+	// Persistent CREATE PROPERTY GRAPH succeeds with command tag.
+	createMsgs := c.query(`CREATE PROPERTY GRAPH social VERTEX TABLES (people) EDGE TABLES (links SOURCE KEY (src_id) REFERENCES people DESTINATION KEY (dst_id) REFERENCES people)`)
+	if has(createMsgs, msgErrorResponse) {
+		t.Fatalf("CREATE PROPERTY GRAPH failed: %s", formatError(find(t, createMsgs, msgErrorResponse).body))
+	}
+	if tag := string(bytes.TrimSuffix(find(t, createMsgs, msgCommandComplete).body, []byte{0})); tag != "CREATE PROPERTY GRAPH" {
+		t.Fatalf("command tag = %q, want CREATE PROPERTY GRAPH", tag)
+	}
+
+	// Fresh connection sees persistent graph without CREATE TEMP.
+	c2 := dial(t, server)
+	c2.startup(map[string]string{"user": "tester", "database": "app"})
+	rows := rowsOf(t, c2.query(`SELECT graph_distance('social', 1, 2)`))
+	if len(rows) != 1 || string(rows[0][0]) != "1" {
+		t.Fatalf("fresh conn graph_distance = %q, want 1", rows)
+	}
+	pgRows := rowsOf(t, c2.query(`SELECT relkind FROM pg_catalog.pg_class WHERE relname = 'social'`))
+	if len(pgRows) != 1 || string(pgRows[0][0]) != "g" {
+		t.Fatalf("pg_class relkind = %q, want g", pgRows)
+	}
+	dropMsgs := c2.query(`DROP PROPERTY GRAPH social`)
+	if has(dropMsgs, msgErrorResponse) {
+		t.Fatalf("DROP PROPERTY GRAPH failed: %s", formatError(find(t, dropMsgs, msgErrorResponse).body))
+	}
+	if tag := string(bytes.TrimSuffix(find(t, dropMsgs, msgCommandComplete).body, []byte{0})); tag != "DROP PROPERTY GRAPH" {
+		t.Fatalf("drop command tag = %q, want DROP PROPERTY GRAPH", tag)
 	}
 }

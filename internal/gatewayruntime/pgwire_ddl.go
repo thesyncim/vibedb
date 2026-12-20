@@ -134,9 +134,40 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 			}
 			return refreshDirectory(ctx)
 		}
+		if tree.CreatePropertyGraph != nil || tree.DropPropertyGraph != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			if err = gateway.ApplyPropertyGraphDDL(ctx, authority, tree); err != nil {
+				return err
+			}
+			if refreshDirectory == nil {
+				return errGatewayControlDirectory
+			}
+			return refreshDirectory(ctx)
+		}
 		if tree.DropTable != nil {
 			if schema == nil {
 				return sqlast.NewFeatureNotSupportedError(text, 0, "distributed table retirement is unavailable")
+			}
+			current, readErr := authority.Read(ctx)
+			if readErr != nil {
+				return readErr
+			}
+			if _, isGraph := current.PropertyGraph(tree.DropTable.Table); isGraph {
+				return fmt.Errorf("%w: %q is a property graph, not a table", sqldriver.ErrWrongObjectType, tree.DropTable.Table)
+			}
+			if dep := current.DependentPropertyGraph(tree.DropTable.Table); dep != "" {
+				if !tree.DropTable.Cascade {
+					return fmt.Errorf("%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE", sqldriver.ErrDependentObjects, tree.DropTable.Table, dep)
+				}
+				if err = gateway.DropPropertyGraphsForTable(ctx, authority, tree.DropTable.Table); err != nil {
+					return err
+				}
+				if refreshDirectory != nil {
+					if err = refreshDirectory(ctx); err != nil {
+						return err
+					}
+				}
 			}
 			if err = schema.DropTable(ctx, tree.DropTable.Table, tree.DropTable.IfExists); err != nil {
 				return err
@@ -166,6 +197,9 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 				return refreshDirectory(ctx)
 			}
 			return fmt.Errorf("%w: %s", sqldriver.ErrTableExists, tree.CreateTable.Table)
+		}
+		if _, isGraph := current.PropertyGraph(tree.CreateTable.Table); isGraph {
+			return fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, tree.CreateTable.Table)
 		}
 		if err := gateway.ValidateClusterCreateTableForeignKeys(current, tree.CreateTable); err != nil {
 			return err
@@ -273,6 +307,10 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 						compensate()
 						return fmt.Errorf("%w: %s", sqldriver.ErrTableExists, ct.Table)
 					}
+					if _, isGraph := current.PropertyGraph(ct.Table); isGraph {
+						compensate()
+						return fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, ct.Table)
+					}
 					if err := gateway.ValidateClusterCreateTableForeignKeys(current, ct); err != nil {
 						compensate()
 						return err
@@ -319,6 +357,25 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 				if schema == nil {
 					compensate()
 					return sqlast.NewFeatureNotSupportedError(effective[i], 0, "distributed table retirement is unavailable")
+				}
+				current, readErr := authority.Read(ctx)
+				if readErr != nil {
+					compensate()
+					return readErr
+				}
+				if _, isGraph := current.PropertyGraph(tree.DropTable.Table); isGraph {
+					compensate()
+					return fmt.Errorf("%w: %q is a property graph, not a table", sqldriver.ErrWrongObjectType, tree.DropTable.Table)
+				}
+				if dep := current.DependentPropertyGraph(tree.DropTable.Table); dep != "" {
+					if !tree.DropTable.Cascade {
+						compensate()
+						return fmt.Errorf("%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE", sqldriver.ErrDependentObjects, tree.DropTable.Table, dep)
+					}
+					if err := gateway.DropPropertyGraphsForTable(ctx, authority, tree.DropTable.Table); err != nil {
+						compensate()
+						return err
+					}
 				}
 				if err := schema.DropTable(ctx, tree.DropTable.Table, tree.DropTable.IfExists); err != nil {
 					compensate()

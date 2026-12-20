@@ -30,7 +30,7 @@ CREATE TABLE services (
     destination INTEGER NOT NULL REFERENCES cities(id)
 );
 CREATE INDEX outgoing ON services(origin);
-CREATE TEMP PROPERTY GRAPH rail
+CREATE PROPERTY GRAPH rail
     VERTEX TABLES (cities)
     EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities
                           DESTINATION KEY (destination) REFERENCES cities);
@@ -58,19 +58,23 @@ table gives NULL.
 | `query: scalar numeric range exceeded: graph node ID outside uint32` | An ID argument is negative or above 4,294,967,295. |
 | `query: scalar expression type mismatch: unknown graph "nograph"` | No graph of that name exists in a session that has one. |
 | `query: scalar expression type mismatch: graph_distance requires a bound graph` | The session has no graph, for example after `DROP PROPERTY GRAPH`. |
-| `vibedb: create an exact index on services/origin for outgoing edges` | On a file session, `CREATE TEMP PROPERTY GRAPH` ran before the edge table had an index on its source column. A memory session does not need the index. |
+| `vibedb: create an exact index on services/origin for outgoing edges` | On a file session, `CREATE [TEMP] PROPERTY GRAPH` ran before the edge table had an index on its source column. A memory session does not need the index. |
 
 Both tables need a scalar primary key. Vertex IDs and endpoints must
 be non-null integers from 0 to 4,294,967,295. Local IDs may have gaps.
 Both endpoints need foreign keys to the vertex key. Distinct service
 IDs allow multiple edges between the same cities.
 
-Declare and drop the graph outside a transaction on the same session.
-`DROP PROPERTY GRAPH` removes the name and leaves the rows and indexes
-intact. A file keeps the tables and indexes across restarts. Recreate
-the temporary binding on each new session. Persistent graph DDL, labels,
-vertex filters, composite vertex keys and multiple element
-tables are unsupported.
+`CREATE PROPERTY GRAPH` stores the graph definition persistently in the
+embedded catalog or replicated cluster catalog and exposes it in
+`pg_catalog.pg_class` with `relkind = 'g'`. `CREATE TEMP PROPERTY GRAPH`
+creates a session-scoped binding that shadows a persistent graph of the
+same name and must be declared or dropped outside a transaction.
+`DROP PROPERTY GRAPH` removes the temporary binding first if present,
+otherwise the persistent graph, leaving rows and indexes intact.
+Labels, `PROPERTIES`, vertex filters, `VALID FROM`, `WITH` options,
+composite vertex keys and multiple element tables remain unsupported
+(SQLSTATE `0A000`).
 
 Use a literal graph name and a standalone scalar `SELECT` over one session
 graph. Bind both vertex IDs as usual. In memory or on disk a prepared query

@@ -248,7 +248,16 @@ func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r 
 // Choose service IDs on opposite owners so both probes are necessary.
 func splitServices(t testing.TB, db *SQLSession) (int, int) {
 	t.Helper()
-	e := &db.session.liveGraphs.plan.edge
+	var e *replicatedTableResolvePrep
+	if db.session.liveGraphs != nil && db.session.liveGraphs.plan.edge.manifest != nil {
+		e = &db.session.liveGraphs.plan.edge
+	} else {
+		prep, ok := db.session.backend.Executor.catalog.Current().replicatedTableResolvePrepFor([]byte("services"))
+		if !ok || prep.manifest == nil {
+			t.Fatal("services route unavailable")
+		}
+		e = &prep
+	}
 	var left, right int
 	for n := 1; n <= 256; n++ {
 		v, err := distribution.NewNumber(strconv.Itoa(n))
@@ -477,6 +486,111 @@ func TestLiveRF3Graph(t *testing.T) {
 func BenchmarkLiveRF3Graph(b *testing.B) {
 	db, _ := openLiveGraph(b)
 	liveExec(b, db, liveRail)
+	liveExec(b, db, "INSERT INTO cities (id,label) VALUES (0,'A'),(2,'B'),(3,'C')")
+	left, right := splitServices(b, db)
+	liveExec(b, db, fmt.Sprintf("INSERT INTO services (id,origin,destination) VALUES (%d,0,2),(%d,2,3)", left, right))
+	ctx := b.Context()
+	p, err := db.Prepare(ctx, liveDistance)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	var rows vibedb.Cursor
+	args := []any{0, 3}
+	run := func() {
+		if err := p.QueryInto(ctx, args, &rows); err != nil {
+			b.Fatal(err)
+		}
+		if !rows.Next() {
+			b.Fatal("no row")
+		}
+		if v, ok := rows.Cell(0).Int64(); !ok || v != 2 {
+			b.Fatal(v, ok)
+		}
+		rows.Close()
+	}
+	run()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		run()
+	}
+}
+
+func publishPersistentRail(t testing.TB, holder *CatalogHolder) {
+	t.Helper()
+	cur := holder.Current()
+	set, err := newCatalogPropertyGraphs([]persistedCatalogPropertyGraph{{
+		Name:     "rail",
+		Vertices: "cities",
+		Edges:    "services",
+		Source:   "/origin",
+		Target:   "/destination",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := cur.withCatalogPropertyGraphs(set, cur.Generation()+1)
+	if !holder.Publish(next) {
+		t.Fatal("failed to publish catalog with persistent property graph")
+	}
+}
+
+func TestLiveRF3PersistentPropertyGraph(t *testing.T) {
+	db, holder := openLiveGraph(t)
+	publishPersistentRail(t, holder)
+	liveExec(t, db, "INSERT INTO cities (id,label) VALUES (0,'A'),(2,'B'),(3,'C')")
+	left, right := splitServices(t, db)
+	liveExec(t, db, fmt.Sprintf("INSERT INTO services (id,origin,destination) VALUES (%d,0,2),(%d,2,3)", left, right))
+
+	// Query persistent graph directly without CREATE TEMP.
+	if got := liveQueryRow(t, db, "SELECT graph_distance('rail', 0, 3)"); got != "2|" {
+		t.Fatalf("persistent graph_distance = %s, want 2|", got)
+	}
+	// Shared Snapshot plan cache: second query hits cached liveGraphPlan.
+	snap := holder.Current()
+	if cached := snap.graphPlans.Load(); cached == nil || len(cached.ready) == 0 || !cached.ready[0] {
+		t.Fatal("expected Snapshot.graphPlans cache to be populated after lookup")
+	}
+	// Fresh session sees persistent graph immediately without CREATE TEMP.
+	s2, err := db.session.backend.NewSession(t.Context(), pgwire.SessionIdentity{Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	p, err := s2.Prepare(t.Context(), "SELECT graph_distance('rail', 0, 3)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var rows pgwire.BackendRows
+	if err := p.QueryInto(t.Context(), nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal("missing row from fresh session")
+	}
+	if v, ok := rows.Cell(0).Int64(); !ok || v != 2 {
+		t.Fatalf("fresh session graph_distance = %d,%t, want 2", v, ok)
+	}
+	_ = rows.Close()
+
+	// Creating a TEMP graph in the same session after querying a persistent graph
+	// must not panic on a nil names map, must shadow the persistent graph, and
+	// dropping the TEMP graph must uncover the persistent graph again.
+	liveExec(t, db, `CREATE TEMP PROPERTY GRAPH rail VERTEX TABLES (cities) EDGE TABLES (services WHERE origin = 999 SOURCE KEY (origin) REFERENCES cities DESTINATION KEY (destination) REFERENCES cities)`)
+	if got := liveQueryRow(t, db, "SELECT graph_distance('rail', 0, 3)"); got != "null|" {
+		t.Fatalf("shadowed temp graph_distance = %s, want null|", got)
+	}
+	liveExec(t, db, `DROP PROPERTY GRAPH rail`)
+	if got := liveQueryRow(t, db, "SELECT graph_distance('rail', 0, 3)"); got != "2|" {
+		t.Fatalf("uncovered persistent graph_distance = %s, want 2|", got)
+	}
+}
+
+func BenchmarkLiveRF3PersistentGraph(b *testing.B) {
+	db, holder := openLiveGraph(b)
+	publishPersistentRail(b, holder)
 	liveExec(b, db, "INSERT INTO cities (id,label) VALUES (0,'A'),(2,'B'),(3,'C')")
 	left, right := splitServices(b, db)
 	liveExec(b, db, fmt.Sprintf("INSERT INTO services (id,origin,destination) VALUES (%d,0,2),(%d,2,3)", left, right))

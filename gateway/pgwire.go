@@ -159,7 +159,8 @@ type PostgreSQLBackend struct {
 	extensions     *clusterExtensionManager
 	// extensionCatalog is set on a cluster gateway: enabled extensions are
 	// then replicated catalog state rather than this process's Manager.
-	extensionCatalog *ReplicatedCatalogAuthority
+	extensionCatalog     *ReplicatedCatalogAuthority
+	propertyGraphCatalog *ReplicatedCatalogAuthority
 	statsOnce        sync.Once
 	rbacOnce         sync.Once
 	rbac             *clusterRBACManager
@@ -1329,8 +1330,15 @@ func (s *postgresSession) prepare(
 			generation: catalogGeneration, statsEpoch: statsEpoch, prepared: routing,
 		}
 	}
+	var referencesGraph bool
+	var singleGraphName string
+	if local {
+		referencesGraph, singleGraphName = extractStatementGraphRef(compiled)
+	}
 	statement := &postgresStatement{
 		session: s, compiled: compiled, tree: tree, local: local, cacheText: cacheText,
+		referencesGraph:   referencesGraph,
+		singleGraphName:   singleGraphName,
 		explain:           parsed.Explain,
 		analyze:           parsed.Analyze,
 		paramTypes:        postgresSelectParameterTypes(compiled),
@@ -1444,6 +1452,8 @@ type postgresStatement struct {
 	compiled           *query.Statement
 	tree               *sqlast.SelectStmt
 	local              bool
+	referencesGraph    bool
+	singleGraphName    string
 	txDDLLocal         bool
 	virtualCatalogDeps []string
 	explain            bool
@@ -1579,6 +1589,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	statementCtx := ctx
 	extensionCatalog, _ := s.backend.extensionCatalogSnapshot()
+	var beforeGraphGen uint64
+	if p.local && p.referencesGraph && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+		if snap := s.backend.Executor.catalog.Current(); snap != nil {
+			beforeGraphGen = snap.Generation()
+		}
+	}
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return err
@@ -1595,6 +1611,13 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			// generation: a catalog miss, as an unknown table is. The failed
 			// attempt returned no rows and applied nothing; run the
 			// statement once against the newer generation.
+			s.endStatement()
+			retried = true
+			err = p.QueryInto(statementCtx, args, rows)
+			return
+		}
+		if beforeGraphGen > 0 && errors.Is(err, query.ErrUnknownGraph) &&
+			s.backend.refreshPropertyGraphCatalog(statementCtx, beforeGraphGen) {
 			s.endStatement()
 			retried = true
 			err = p.QueryInto(statementCtx, args, rows)
@@ -1624,7 +1647,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if roleErr != nil {
 			return roleErr
 		}
-		virtualDB, catalogFuncs, dbErr := driver.BuildVirtualPGCatalogWithExtensions(tables, views, sequences, roles, s.queryExtensions(), p.virtualCatalogDeps, "", "")
+		virtualDB, catalogFuncs, dbErr := driver.BuildVirtualPGCatalogWithExtensionsAndGraphs(tables, views, sequences, roles, s.PropertyGraphs(ctx), s.queryExtensions(), p.virtualCatalogDeps, "", "")
 		if dbErr != nil {
 			return dbErr
 		}
@@ -1671,6 +1694,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return nil
 	}
 	if p.local {
+		if p.referencesGraph && s.liveGraphs == nil {
+			s.ensureLiveGraphs()
+		}
 		if p.explain && !p.analyze {
 			plan, err := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
 			if err != nil {

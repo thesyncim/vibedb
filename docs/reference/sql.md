@@ -734,21 +734,21 @@ per tracked key slot.
 
 ### Property graphs
 
-Use `CREATE TEMP PROPERTY GRAPH` to bind a graph to tables for one
-session. The [rail example](../../examples/rail/main.go) runs a prepared
+Use `CREATE PROPERTY GRAPH` to declare a persistent graph stored in the
+embedded catalog or replicated cluster catalog (exposed in
+`pg_catalog.pg_class` with `relkind = 'g'`), or `CREATE TEMP PROPERTY GRAPH`
+to bind a graph to tables for one session. The [rail example](../../examples/rail/main.go) runs a prepared
 distance query as edges change. [Graph queries](../api/sql-graph.md)
 support directed distance, reachability and node counts. On live table
 graphs, [`graph_path`, `graph_edges` and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)
 return stops, services and cost. Declare a row predicate on the edge table
-and optionally pass an exact text filter to the route function. Use `DROP PROPERTY GRAPH` to release a live binding.
+and optionally pass an exact text filter to the route function. Use `DROP PROPERTY GRAPH` to remove a temporary binding or persistent graph.
 For traversal from Go, see the [graph API](../api/corpus.md).
 
-The parser recognizes additional SQL/PGQ syntax for persistent graph
-definitions. This includes element tables with `KEY`, source and destination
-keys with `REFERENCES`, `LABEL`, `DEFAULT LABEL`, `PROPERTIES`, per-element
-`WHERE`, `LABEL COLUMN`, edge `VALID FROM` and trailing `WITH (...)`.
-Creating or dropping a persistent graph returns `0A000` in the embedded
-driver, PostgreSQL wire and RF3.
+The parser recognizes additional SQL/PGQ syntax: multiple element tables,
+`LABEL`, `DEFAULT LABEL`, `PROPERTIES`, vertex `WHERE`, `LABEL COLUMN`,
+edge `VALID FROM` and trailing `WITH (...)`. Those unsupported clauses
+return `0A000` in the embedded driver, PostgreSQL wire and RF3.
 
 ## Procedures and anonymous blocks
 

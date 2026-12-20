@@ -66,6 +66,7 @@ type liveGraphCatalog struct {
 	cached         bool
 	src, dst, hops uint32
 	found          bool
+	rbacReqs       [2]driver.RBACRequirement
 	req            shardservice.ShardRequest
 	ids            [graphwalk.Batch * 4]byte
 	direct         shardservice.DirectSQLTarget
@@ -76,10 +77,9 @@ func (g *liveGraphCatalog) check(ctx context.Context, d driver.SessionGraphDefin
 	if err := g.s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
 		return err
 	}
-	return g.s.checkSelectRBAC(ctx, []driver.RBACRequirement{
-		{Table: d.Vertices, Priv: uint8(sqlast.PrivSelect)},
-		{Table: d.Edges, Priv: uint8(sqlast.PrivSelect)},
-	})
+	g.rbacReqs[0] = driver.RBACRequirement{Table: d.Vertices, Priv: uint8(sqlast.PrivSelect)}
+	g.rbacReqs[1] = driver.RBACRequirement{Table: d.Edges, Priv: uint8(sqlast.PrivSelect)}
+	return g.s.checkSelectRBAC(ctx, g.rbacReqs[:])
 }
 
 func graphColumn(t driver.TableInfo, path string) bool {
@@ -196,35 +196,71 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 }
 
 func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.GraphReader, error) {
-	d, ok := g.names[name]
-	if !ok {
-		return nil, nil
-	}
 	if g.active != "" {
 		if name != g.active {
 			return nil, errors.New("gateway: use one live graph per statement")
 		}
 		return g, nil
 	}
+	d, isTemp := g.names[name]
 	if g.s.state != driver.SessionIdle || g.s.distTx != nil || g.s.readPolicy != shardservice.ReadStrong {
+		if !isTemp {
+			if g.s.backend != nil && g.s.backend.Executor != nil && g.s.backend.Executor.catalog != nil {
+				if _, ok := g.s.backend.Executor.catalog.Current().PropertyGraph(name); !ok {
+					return nil, nil
+				}
+			} else {
+				return nil, nil
+			}
+		}
 		return nil, errors.New("gateway: a live graph requires a strong autocommit read")
-	}
-	if err := g.check(ctx, d); err != nil {
-		return nil, err
 	}
 	g.lease = g.s.backend.Executor.catalog.pinCurrent()
 	snap := g.lease.snapshot
 	if snap == nil {
+		g.lease.release()
+		g.lease = catalogLease{}
 		return nil, ErrNoCatalog
 	}
-	if g.plan.generation != snap.Generation() || g.plan.definition != d {
-		p, err := planLiveGraph(snap, d, g.s.graphBudget())
-		if err != nil {
+	if isTemp {
+		if err := g.check(ctx, d); err != nil {
+			g.lease.release()
+			g.lease = catalogLease{}
 			return nil, err
 		}
-		g.answer.ready = false
-		clear(g.answer.lanes[:])
-		g.plan = p
+		if g.plan.generation != snap.Generation() || g.plan.definition != d {
+			p, err := planLiveGraph(snap, d, g.s.graphBudget())
+			if err != nil {
+				g.lease.release()
+				g.lease = catalogLease{}
+				return nil, err
+			}
+			g.answer.ready = false
+			clear(g.answer.lanes[:])
+			g.plan = p
+		}
+	} else {
+		plan, found, err := snap.cachedLiveGraphPlan(name, g.s.graphBudget())
+		if !found {
+			g.lease.release()
+			g.lease = catalogLease{}
+			return nil, nil
+		}
+		if err != nil {
+			g.lease.release()
+			g.lease = catalogLease{}
+			return nil, err
+		}
+		if err := g.check(ctx, plan.definition); err != nil {
+			g.lease.release()
+			g.lease = catalogLease{}
+			return nil, err
+		}
+		if g.plan.generation != snap.Generation() || g.plan.definition != plan.definition {
+			g.answer.ready = false
+			clear(g.answer.lanes[:])
+			g.plan = plan
+		}
 	}
 	if cap(g.applied) < len(g.plan.groups) {
 		g.applied = make([]uint64, len(g.plan.groups))

@@ -16,17 +16,31 @@ func (s *Session) WithGraphRows(ctx context.Context, name string, fn func(*Graph
 		return s.fail(err)
 	}
 	g := s.conn.sessionGraphs()
-	if g == nil || g.names[name] == nil {
+	var p *propertyGraph
+	if g != nil {
+		p = g.names[name]
+	}
+	if p == nil {
+		var err error
+		p, err = s.conn.lookupPersistentPropertyGraph(ctx, name)
+		if err != nil {
+			return s.fail(err)
+		}
+	}
+	if p == nil {
 		return s.fail(fmt.Errorf("vibedb: unknown session graph %q", name))
 	}
 	if fn == nil {
 		return s.fail(errors.New("vibedb: missing graph row visitor"))
 	}
+	if g == nil {
+		g = s.conn.attachSessionGraphsIfNeeded()
+	}
 	if s.conn.open || g.active != nil {
 		return ErrCursorOpen
 	}
 	defer g.finish()
-	if err := g.pin(ctx, g.names[name], true); err != nil {
+	if err := g.pin(ctx, p, true); err != nil {
 		return s.fail(err)
 	}
 	w := &g.work

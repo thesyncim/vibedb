@@ -43,6 +43,45 @@ func (f *graphPredicate) prepare(key string) error {
 	f.runner = &compiledStmtRunner{stmt: stmt}
 	return nil
 }
+// SplitPropertyGraphPredicate splits a canonical "alias\x00where" predicate.
+func SplitPropertyGraphPredicate(predicate string) (alias, where string) {
+	if predicate == "" {
+		return "", ""
+	}
+	alias, where, _ = strings.Cut(predicate, "\x00")
+	return alias, where
+}
+
+// JoinPropertyGraphPredicate joins an edge alias and WHERE SQL into the
+// canonical "alias\x00where" predicate representation.
+func JoinPropertyGraphPredicate(alias, where string) string {
+	if where == "" {
+		return ""
+	}
+	return alias + "\x00" + where
+}
+
+// ValidatePropertyGraphPredicate parses and compiles a canonical edge predicate
+// without retaining the executor.
+func ValidatePropertyGraphPredicate(predicate string) error {
+	if predicate == "" {
+		return nil
+	}
+	var f graphPredicate
+	err := f.prepare(predicate)
+	f.release()
+	return err
+}
+
+func (f *graphPredicate) release() {
+	if f.runner != nil {
+		f.runner.stmt.Release()
+		f.runner.exec.Release()
+		f.runner = nil
+	}
+	f.key = ""
+}
+
 func (f *graphPredicate) match(doc []byte, budget int64) (bool, error) {
 	r := f.runner
 	r.exec.Options.IntermediateBytes = budget

@@ -198,6 +198,9 @@ func (d *database) createSequenceLocked(
 	if _, exists := d.catalog.Views[name]; exists {
 		return nil, fmt.Errorf("%w: relation %q is a view", ErrSequenceExists, name)
 	}
+	if _, exists := d.catalog.PropertyGraphs[name]; exists {
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrSequenceExists, name)
+	}
 	if err := checkCatalogSequenceCount(len(d.catalog.Sequences) + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE SEQUENCE %q: %w", name, err)
 	}
@@ -249,6 +252,9 @@ func (d *database) alterSequenceLocked(
 	name := normalizeSequenceName(stmt.Name)
 	oldMeta, exists := d.catalog.Sequences[name]
 	if !exists {
+		if _, isGraph := d.catalog.PropertyGraphs[name]; isGraph {
+			return nil, wrongPropertyGraphObjectType("ALTER SEQUENCE", name, stmt.Pos)
+		}
 		if stmt.IfExists {
 			return result{}, nil
 		}
@@ -432,6 +438,9 @@ func (d *database) dropSequenceLocked(
 	name := stmt.Name
 	oldMeta, exists := d.catalog.Sequences[name]
 	if !exists {
+		if _, isGraph := d.catalog.PropertyGraphs[name]; isGraph {
+			return nil, wrongPropertyGraphObjectType("DROP SEQUENCE", name, stmt.Pos)
+		}
 		if stmt.IfExists {
 			return result{}, nil
 		}

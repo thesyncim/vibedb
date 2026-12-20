@@ -52,6 +52,9 @@ func (s *stmt) validateMemoryViews(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := wrongMemoryPropertyGraphTableTarget(s.tree, s.conn.temps.propertyGraphs); err != nil {
+		return err
+	}
 	views := s.conn.temps.views
 	if len(views) == 0 || s.tree.Kind == sqlast.KindSelect {
 		return nil
@@ -84,6 +87,9 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		if tc.views[refresh.Name] != nil {
 			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
 		}
+		if tc.propertyGraphs[refresh.Name] != nil {
+			return nil, wrongPropertyGraphObjectType("REFRESH MATERIALIZED VIEW", refresh.Name, refresh.Pos)
+		}
 		if tbl == nil {
 			return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
 		}
@@ -97,6 +103,9 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 			tbl := tc.tables[drop.Name]
 			if tc.views[drop.Name] != nil {
 				return nil, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "view")
+			}
+			if tc.propertyGraphs[drop.Name] != nil {
+				return nil, wrongPropertyGraphObjectType("DROP MATERIALIZED VIEW", drop.Name, drop.Pos)
 			}
 			if tbl == nil {
 				if drop.IfExists {
@@ -117,6 +126,9 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		if tbl := tc.tables[drop.Name]; tbl != nil {
 			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl.asTableWrapper())
 		}
+		if tc.propertyGraphs[drop.Name] != nil {
+			return nil, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
+		}
 		if tc.views[drop.Name] == nil {
 			if drop.IfExists {
 				return result{}, nil
@@ -136,7 +148,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
 	}
-	if def.Materialized && (tc.tables[name] != nil || tc.views[name] != nil || tc.sequences[name] != nil) {
+	if def.Materialized && (tc.tables[name] != nil || tc.views[name] != nil || tc.sequences[name] != nil || tc.propertyGraphs[name] != nil) {
 		if tbl := tc.tables[name]; tbl != nil && tbl.materialization != nil && def.IfNotExists {
 			return result{}, nil
 		}
@@ -145,7 +157,13 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	if tbl := tc.tables[name]; tbl != nil && def.OrReplace {
 		return nil, wrongCreateOrReplaceViewObjectType(name, def.Pos, tbl.asTableWrapper())
 	}
-	if tc.tables[name] != nil || tc.sequences[name] != nil {
+	if def.OrReplace && tc.propertyGraphs[name] != nil {
+		return nil, wrongPropertyGraphObjectType("CREATE OR REPLACE VIEW", name, def.Pos)
+	}
+	if tc.tables[name] != nil || tc.sequences[name] != nil || tc.propertyGraphs[name] != nil {
+		if tc.propertyGraphs[name] != nil {
+			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
+		}
 		return nil, fmt.Errorf("%w: relation %q already exists", ErrViewExists, name)
 	}
 	replacing := tc.views[name] != nil

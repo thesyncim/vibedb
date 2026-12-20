@@ -263,3 +263,76 @@ func TestRailGraphLongPath(t *testing.T) {
 		t.Fatalf("got %d,%t want %d", n, ok, hops)
 	}
 }
+
+func openPersistentRail(t testing.TB, mode string) vibedb.DB {
+	t.Helper()
+	path := ":memory:"
+	if mode == "file" || mode == "tcp-file" {
+		path = t.TempDir() + "/rail_persistent.vdb"
+	}
+	s, err := vibedb.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var db vibedb.DB = s
+	if mode == "tcp-memory" || mode == "tcp-file" {
+		db = nativeTCP(t, s)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, q := range []string{
+		"CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL)",
+		"CREATE TABLE services (id INTEGER PRIMARY KEY, origin INTEGER NOT NULL REFERENCES cities(id), destination INTEGER NOT NULL REFERENCES cities(id), minutes INTEGER NOT NULL)",
+		"CREATE INDEX outgoing ON services(origin)",
+		`CREATE PROPERTY GRAPH rail
+			VERTEX TABLES (cities KEY (id))
+			EDGE TABLES (services KEY (id)
+				SOURCE KEY (origin) REFERENCES cities (id)
+				DESTINATION KEY (destination) REFERENCES cities (id))`,
+		"INSERT INTO cities (id,name) VALUES (10,'Porto'),(20,'Coimbra'),(30,'Lisbon'),(4294967295,'Island')",
+		"INSERT INTO services (id,origin,destination,minutes) VALUES (1,10,20,75),(2,20,30,100),(3,20,10,75),(4,20,30,50)",
+	} {
+		if _, err := db.Exec(t.Context(), q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	return db
+}
+
+func BenchmarkRailGraphPersistent(b *testing.B) {
+	for _, mode := range []string{"memory", "file", "tcp-memory", "tcp-file"} {
+		b.Run(mode, func(b *testing.B) {
+			db := openPersistentRail(b, mode)
+			ctx := b.Context()
+			p, err := db.Prepare(ctx, railDistance)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer p.Close()
+			var rows vibedb.Cursor
+			args := []any{10, 30}
+			run := func() {
+				if err := p.QueryInto(ctx, args, &rows); err != nil {
+					b.Fatal(err)
+				}
+				if !rows.Next() {
+					b.Fatal("no row")
+				}
+				if n, ok := rows.Cell(0).Int64(); !ok || n != 2 {
+					b.Fatal(n, ok)
+				}
+				if err := rows.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			run()
+			b.ReportAllocs()
+			for b.Loop() {
+				run()
+			}
+		})
+	}
+}

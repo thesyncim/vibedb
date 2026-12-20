@@ -132,6 +132,7 @@ type tx struct {
 	shellsKept           bool
 	tables               map[string]*txTable
 	views                map[string]*viewMeta
+	propertyGraphs       map[string]*propertyGraphMeta
 	layoutEpoch          *catalogLayoutEpoch
 	refreshStates        []*txTable
 	refreshStaged        map[string]*txTable
@@ -196,6 +197,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 		}
 		transaction.layoutEpoch = epoch
 		transaction.views = epoch.views
+		transaction.propertyGraphs = epoch.propertyGraphs
 		if c.temps != nil {
 			c.temps.beginTx(options.ReadOnly)
 		}
@@ -210,6 +212,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 	}
 	transaction.layoutEpoch = c.db.layoutEpoch.Load()
 	transaction.views = transaction.layoutEpoch.views
+	transaction.propertyGraphs = transaction.layoutEpoch.propertyGraphs
 	if names, ok := pinnedReadTables(c.pinnedNames[:0], scope, transaction.layoutEpoch); ok {
 		// A single-statement read pin leases only its executable closure:
 		// the driving table plus the physical dependencies the join
