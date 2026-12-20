@@ -147,7 +147,7 @@ func (l *walLog) restoreGroup(f *os.File, size int, inflater *storeio.ImageInfla
 	if _, err := io.ReadFull(f, l.buf[8:]); err != nil {
 		return err
 	}
-	if [32]byte(l.buf[8:40]) != l.pos.Digest || binary.LittleEndian.Uint64(l.buf[40:]) != 0 || binary.LittleEndian.Uint16(l.buf[48:]) != 0 {
+	if n, ok := l.decodeTarget(l.buf, size); !ok || n != 0 {
 		return errWAL
 	}
 	if l.blocks == nil {

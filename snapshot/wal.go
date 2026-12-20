@@ -80,6 +80,30 @@ var errWAL = errors.New("invalid or discontinuous snapshot WAL")
 const walHeader = 8 + 32 + 8 + 2
 const walMax = walHeader + 255 + int(storeio.RecoveryJournalMaxCapacityBytes) + 32
 
+// A group has no target journal. Its entries each carry their own offset.
+func validWALTarget(size int, off uint64, n int) bool {
+	if n == 0 {
+		return off == 0
+	}
+	return n <= 255 && size <= walMax && off <= 1<<63-1
+}
+
+func (l *walLog) encodeHeader(b []byte, size uint32, off uint64, n int) {
+	_ = b[walHeader-1]
+	binary.LittleEndian.PutUint32(b, size)
+	binary.LittleEndian.PutUint32(b[4:], ^size)
+	copy(b[8:40], l.pos.Digest[:])
+	binary.LittleEndian.PutUint64(b[40:48], off)
+	binary.LittleEndian.PutUint16(b[48:], uint16(n))
+}
+
+// decodeTarget follows readSize. History scans may reuse the first eight
+// bytes separately. The caller validates the name once it has arrived.
+func (l *walLog) decodeTarget(b []byte, size int) (int, bool) {
+	n := int(binary.LittleEndian.Uint16(b[48:]))
+	return n, walHeader+n < size-sha256.Size && [32]byte(b[8:40]) == l.pos.Digest && validWALTarget(size, binary.LittleEndian.Uint64(b[40:]), n)
+}
+
 type walLog struct {
 	f        *os.File
 	pos      Position
@@ -99,7 +123,7 @@ func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 		return l.finishGroup()
 	}
 	size := walHeader + len(name) + len(data) + 32
-	if size <= 0 || uint64(size) > uint64(^uint32(0)) || size > walMax && (name != "" || off != 0) || len(name) > 255 || (name != "" && !validJournal(name)) || len(data) == 0 {
+	if size <= 0 || uint64(size) > uint64(^uint32(0)) || !validWALTarget(size, off, len(name)) || (name != "" && !validJournal(name)) || len(data) == 0 {
 		return errWAL
 	}
 	large := len(data) >= 64<<10
@@ -117,11 +141,7 @@ func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 	}
 	l.buf = slices.Grow(l.buf[:0], need)[:need]
 	b := l.buf
-	binary.LittleEndian.PutUint32(b, uint32(size))
-	binary.LittleEndian.PutUint32(b[4:], ^uint32(size))
-	copy(b[8:40], l.pos.Digest[:])
-	binary.LittleEndian.PutUint64(b[40:48], off)
-	binary.LittleEndian.PutUint16(b[48:], uint16(len(name)))
+	l.encodeHeader(b, uint32(size), off, len(name))
 	copy(b[walHeader:], name)
 	header := b[:walHeader+len(name)]
 	if !large {
@@ -219,8 +239,8 @@ func (l *walLog) readBody(r io.Reader, size int, mode walReadMode) error {
 		return e
 	}
 	b := l.buf
-	n := int(binary.LittleEndian.Uint16(b[48:]))
-	if n > 255 || walHeader+n >= size-32 || (n != 0 && !validJournalBytes(b[walHeader:walHeader+n])) || [32]byte(b[8:40]) != l.pos.Digest || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
+	n, ok := l.decodeTarget(b, size)
+	if !ok || (n != 0 && !validJournalBytes(b[walHeader:walHeader+n])) || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
 		return errWAL
 	}
 	return nil
@@ -234,8 +254,8 @@ func (l *walLog) streamFrame(r io.Reader, size int, mode walReadMode) (err error
 	if _, err = io.ReadFull(r, l.buf[8:walHeader]); err != nil {
 		return err
 	}
-	n := int(binary.LittleEndian.Uint16(l.buf[48:]))
-	if n > 255 || [32]byte(l.buf[8:40]) != l.pos.Digest || size > walMax && (n != 0 || binary.LittleEndian.Uint64(l.buf[40:]) != 0) {
+	n, ok := l.decodeTarget(l.buf, size)
+	if !ok {
 		return errWAL
 	}
 	h := sha256.New()
@@ -543,9 +563,6 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 			}
 		} else {
 			d := storeio.ImageDelta(payload)
-			if off != 0 {
-				return errWAL
-			}
 			for len(d) > 0 {
 				if err := inflater.Apply(&d, patch); err != nil {
 					if errors.Is(err, storeio.ErrJournalGap) {

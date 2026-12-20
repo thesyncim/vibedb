@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"hash"
 )
@@ -26,9 +25,7 @@ func (l *walLog) BeginGroup(payload int, decisions []byte) error {
 	g := l.group
 	g.digest.Reset()
 	size := uint32(payload) + walHeader + sha256.Size
-	binary.LittleEndian.PutUint32(g.header[:], size)
-	binary.LittleEndian.PutUint32(g.header[4:], ^size)
-	copy(g.header[8:], l.pos.Digest[:])
+	l.encodeHeader(g.header[:], size, 0, 0)
 	g.at = l.pos.End
 	g.end = g.at + walHeader + int64(payload)
 	if err := l.WriteGroup(g.header[:]); err != nil {

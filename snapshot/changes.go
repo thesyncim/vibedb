@@ -378,8 +378,8 @@ func (l *walLog) readHistory(b *walBlocks, size int, scratch *imageblock.Block, 
 	if err := b.read(f, h[8:]); err != nil {
 		return err
 	}
-	n := int(binary.LittleEndian.Uint16(h[48:]))
-	if n > 255 || [32]byte(h[8:40]) != l.pos.Digest || size > walMax && (n != 0 || binary.LittleEndian.Uint64(h[40:]) != 0) {
+	n, ok := l.decodeTarget(h, size)
+	if !ok {
 		return errWAL
 	}
 	if n != 0 {
