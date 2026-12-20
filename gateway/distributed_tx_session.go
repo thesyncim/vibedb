@@ -647,6 +647,14 @@ func wrapDistributedTxError(err error) error {
 		}
 		return errors.Join(&driver.LockNotAvailableError{}, err)
 	}
+	// A route drain refuses admission before proposal. A failed vote is
+	// retryable only once the coordinator knows it did not commit.
+	if errors.Is(err, ErrReplicatedRouteGateDraining) {
+		if errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) || errors.Is(err, ErrCommitOutcomeUnknown) {
+			return err
+		}
+		return errors.Join(driver.ErrTransactionConflict, err)
+	}
 	if errors.Is(err, distributedtxn.ErrWriteConflict) ||
 		errors.Is(err, distributedtxn.ErrSerializationFailure) ||
 		errors.Is(err, distributedtxn.ErrTxnRestartRequired) {

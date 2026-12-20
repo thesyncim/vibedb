@@ -449,6 +449,32 @@ func TestDistributedPGWireConflictAndParticipantFailureSQLSTATE(t *testing.T) {
 		}
 	})
 
+	t.Run("RouteDrainDuringPrepare", func(t *testing.T) {
+		h := newDistributedPGWireTestHarness(t)
+		client := openSQLDiagnosticWireSession(t, h.server)
+		drain := &ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalRouteGateDraining}
+		h.adapter.OnStageIntents = func(_ context.Context, groupID uint64, _ uint64, _, _ hlc.Timestamp, _ []distributedtxn.WriteIntent) error {
+			if groupID == h.rightGroup {
+				return drain
+			}
+			return nil
+		}
+		wireRequireOK(t, client.query(t, "BEGIN"), 'T')
+		for _, k := range []string{h.leftKey, h.rightKey} {
+			wireRequireOK(t, client.query(t, fmt.Sprintf("INSERT INTO messages (id, n) VALUES ('%s', 1)", k)), 'T')
+		}
+		if state := wireErrorSQLState(t, client.query(t, "COMMIT")); state != "40001" {
+			t.Fatalf("drained COMMIT SQLSTATE = %q, want 40001", state)
+		}
+		if rows := wireRows(t, client.query(t, "SELECT id FROM messages ORDER BY id")); len(rows) != 0 {
+			t.Fatalf("drain leaked writes: %v", rows)
+		}
+		unknown := wrapDistributedTxError(errors.Join(distributedtxn.ErrCommitOutcomeUnknown, drain))
+		if errors.Is(unknown, driver.ErrTransactionConflict) || !errors.Is(unknown, distributedtxn.ErrCommitOutcomeUnknown) {
+			t.Fatalf("ambiguous outcome became retryable: %v", unknown)
+		}
+	})
+
 	t.Run("ParticipantFailureDuring2PCStageAbortsAllShardsAtomically", func(t *testing.T) {
 		h := newDistributedPGWireTestHarness(t)
 		client := openSQLDiagnosticWireSession(t, h.server)

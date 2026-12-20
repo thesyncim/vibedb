@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 111 non-test Go files that import `unsafe`:
+The root module contains 115 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -75,6 +75,8 @@ internal/replicatedstate/mutation_canonical.go
 internal/replication/completion.go
 internal/replication/types.go
 internal/sparsevec/sealed_v2.go
+internal/spill/anonymous_linux.go
+internal/spill/mmap_unix.go
 internal/storeio/common_primary_leaf.go
 internal/storeio/common_primary_unified_scalar_capacity.go
 internal/storeio/compact_primary_integer_groups.go
@@ -94,6 +96,7 @@ internal/storeio/retired_interval_index.go
 internal/storeio/ring_linux.go
 internal/storeio/sealed_mmap.go
 internal/storeio/sealed_mmap_windows.go
+internal/storeio/txn_identity_unix.go
 internal/storeio/unified_canonical_form.go
 internal/tin/fold_wide.go
 internal/vgraph/layout.go
@@ -125,6 +128,7 @@ query/recursive_fixpoint_storage.go
 query/relation_join.go
 query/relation_runtime.go
 query/relation_spool.go
+query/result.go
 query/result_budget.go
 query/set_kernel.go
 query/set_tree.go

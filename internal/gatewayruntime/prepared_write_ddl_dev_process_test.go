@@ -87,7 +87,13 @@ func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		replicaProcessStop(t, process)
+		// The supervisor gives its children ten seconds to stop before
+		// emitting their diagnostics. Let it finish even after a child exits.
+		stopCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		if err := process.Stop(stopCtx); err != nil {
+			t.Errorf("process cleanup: %v", err)
+		}
 		if t.Failed() {
 			t.Logf("development cluster diagnostics:\n%s", process.Diagnostics())
 		}
