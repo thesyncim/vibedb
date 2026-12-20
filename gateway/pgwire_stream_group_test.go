@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"testing"
@@ -92,9 +93,16 @@ func TestDistributedStreamGroupSpill(t *testing.T) {
 	}
 }
 
-func BenchmarkDistributedStreamGroup(b *testing.B)     { benchmarkDistributedStreamGroup(b, false) }
-func BenchmarkDistributedStreamGroupWarm(b *testing.B) { benchmarkDistributedStreamGroup(b, true) }
-func benchmarkDistributedStreamGroup(b *testing.B, warm bool) {
+func BenchmarkDistributedStreamGroup(b *testing.B) {
+	benchmarkDistributedStreamGroup(b, false, streamedGroupsSQL)
+}
+func BenchmarkDistributedStreamGroupWarm(b *testing.B) {
+	benchmarkDistributedStreamGroup(b, true, streamedGroupsSQL)
+}
+func BenchmarkDistributedStreamDistinct(b *testing.B) {
+	benchmarkDistributedStreamGroup(b, true, "SELECT DISTINCT n FROM messages")
+}
+func benchmarkDistributedStreamGroup(b *testing.B, warm bool, sql string) {
 	for _, mode := range []string{"memory", "spill"} {
 		b.Run(mode, func(b *testing.B) {
 			const n = 257
@@ -102,7 +110,7 @@ func benchmarkDistributedStreamGroup(b *testing.B, warm bool) {
 			if mode == "spill" {
 				s.intermediate = 16 << 10
 			}
-			st, err := s.Prepare(b.Context(), streamedGroupsSQL)
+			st, err := s.Prepare(b.Context(), sql)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -160,5 +168,48 @@ func TestDistributedStreamGroupReuse(t *testing.T) {
 			t.Errorf("budget %d, %g allocs per warmed query", budget, n)
 		}
 		st.Close()
+	}
+}
+
+func TestDistributedStreamDistinctSpill(t *testing.T) {
+	s, _ := prepareStreamSelect(t, 257)
+	ins, err := s.Prepare(t.Context(), "INSERT INTO messages(id,n) VALUES(?,?)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ins.Close()
+	// Duplicates cross input pages and spill runs. Every n occurs five times.
+	for i := range 4 * 257 {
+		if _, err := ins.Exec(t.Context(), []any{fmt.Sprintf("z-%06d", i), int64(i % 257)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.intermediate = 16 << 10
+	s.rows = 1
+	st, err := s.Prepare(t.Context(), "SELECT DISTINCT n FROM messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var rows pgwire.BackendRows
+	rows.AllowStreaming(true)
+	if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if !s.stmtCtxActive {
+		t.Fatal("materialized")
+	}
+	var seen [257]bool
+	count := 0
+	for rows.Next() {
+		k, ok := rows.Cell(0).Int64()
+		if !ok || k < 0 || k >= 257 || seen[k] {
+			t.Fatal(k)
+		}
+		seen[k] = true
+		count++
+	}
+	if err := rows.Close(); err != nil || count != 257 {
+		t.Fatal(err, count)
 	}
 }

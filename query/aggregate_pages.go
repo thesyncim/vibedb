@@ -16,7 +16,7 @@ func (s *Statement) CanPageAggregate() bool {
 		return false
 	}
 	t := s.tree
-	if t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != sqlast.RowLockNone ||
+	if t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !t.DistinctGrouped) || t.LockMode != sqlast.RowLockNone ||
 		len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Query != nil ||
 		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Offset != nil || t.Limit != nil || t.Correlation != nil || s.RequiresCatalog() {
 		return false
@@ -31,7 +31,8 @@ func (s *Statement) CanPageAggregate() bool {
 			return false
 		}
 	}
-	return hasAggregate
+	// Plain DISTINCT is lowered to one group per projected tuple.
+	return hasAggregate || len(t.GroupBy) != 0
 }
 
 // AggregatePages folds one result at a time. Keep the same statement, arguments
@@ -184,7 +185,7 @@ func (a *AggregatePages) Finish(s *Statement, e *Exec, segment *store.Segment, a
 }
 
 func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
-	if (!p.singleRow && !p.grouped) || !p.hasAggregate {
+	if !p.grouped && (!p.singleRow || !p.hasAggregate) {
 		return fmt.Errorf("query: unsupported aggregate plan")
 	}
 	if err := rejectTinMatch(p, "a bare segment"); err != nil {

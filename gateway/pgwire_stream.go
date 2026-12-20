@@ -15,9 +15,19 @@ import (
 // A page boundary must preserve every operator's state. Unsupported plans
 // stay on the ordinary executor, including locking and volatile statements.
 func streamSelectEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bool {
-	if tree == nil || compiled == nil || tree.With != nil || tree.Set != nil || tree.Extensions != nil || tree.Distinct || tree.LockMode != sqlast.RowLockNone ||
+	if tree == nil || compiled == nil || tree.Extensions != nil || (tree.Distinct && !compiled.CanPageAggregate()) || tree.LockMode != sqlast.RowLockNone ||
 		len(tree.From) == 0 || tree.Correlation != nil {
 		return false
+	}
+	if selectUsesFullText(tree) {
+		return false
+	}
+	if tree.Set != nil {
+		arm := 0
+		return tree.With == nil && tree.Set.Tail == nil && streamUnionAll(tree.Set.Root, compiled, &arm)
+	}
+	if tree.With != nil || len(tree.From) == 1 && tree.From[0].Query != nil {
+		return !compiled.RequiresCatalog() && streamProjectionChain(tree)
 	}
 	if compiled.CanPageWindow() {
 		return streamWindowEligible(tree, compiled)
@@ -51,6 +61,50 @@ func streamSelectEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bo
 	return streamPredicate(tree.Where)
 }
 
+func streamUnionAll(x *sqlast.SetExpr, compiled *query.Statement, arm *int) bool {
+	if x == nil || x.Tail != nil {
+		return false
+	}
+	switch x.Kind {
+	case sqlast.SetBinaryExpr:
+		return x.Operation == sqlast.SetUnionAll && streamUnionAll(x.Left, compiled, arm) && streamUnionAll(x.Right, compiled, arm)
+	case sqlast.SetSelectExpr:
+		// Check every source before exposing rows. Otherwise an unsupported
+		// later arm could be mistaken for the end of the stream.
+		table := compiled.UnionPageTable(*arm)
+		*arm++
+		return table != "" && x.Select != nil && streamProjectionChain(x.Select) && x.Select.From[0].Kind == sqlast.RelationTable && x.Select.From[0].Name == table
+	}
+	return false
+}
+
+// A chain of projections and filters commutes with page concatenation.
+// Require a single physical input and exclude operators with global state.
+func streamProjectionChain(t *sqlast.SelectStmt) bool {
+	for t != nil {
+		if len(t.From) != 1 || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != sqlast.RowLockNone || t.Correlation != nil || len(t.Windows)+len(t.GroupBy)+len(t.OrderBy) != 0 || t.Having != nil || t.Offset != nil || t.Limit != nil || !streamPredicate(t.Where) || selectUsesFullText(t) {
+			return false
+		}
+		for _, c := range t.Columns {
+			if c.Path == nil || c.Agg != sqlast.AggNone || c.Scalar != nil || c.Window != nil {
+				return false
+			}
+		}
+		ref := &t.From[0]
+		if t.With != nil {
+			if t.With.Recursive || len(t.With.CTEs) != 1 || ref.Kind != sqlast.RelationCTE || ref.Query != t.With.CTEs[0].Query || t.With.CTEs[0].Materialization == sqlast.CTEMaterialized {
+				return false
+			}
+		} else if ref.Kind == sqlast.RelationTable {
+			return ref.Query == nil
+		} else if ref.Kind != sqlast.RelationDerived {
+			return false
+		}
+		t = ref.Query
+	}
+	return false
+}
+
 func streamPredicate(e *sqlast.Expr) bool {
 	if e == nil {
 		return true
@@ -82,6 +136,7 @@ const streamRetainPageBytes = 256 << 10
 // ReadBatch enforces visibility, intent resolution and read tracking against
 // the original transaction. No worker runs while the consumer is blocked.
 type distributedRowStream struct {
+	unionArm  int
 	scratch   *distributedtxn.ScanScratch
 	ctx       context.Context
 	dtx       *DistributedTxSession
@@ -157,7 +212,14 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 		}
 	}
 	s.ctx, s.dtx, s.ephemeral, s.args, s.snap = ctx, dtx, ephemeral, args, snap
-	if err := s.resetScan(p.tree.From[0].Name); err != nil {
+	table := p.tree.From[0].Name
+	if p.tree.Set != nil {
+		table = p.compiled.UnionPageTable(0)
+	}
+	if len(p.tree.From) == 1 && p.tree.From[0].Query != nil {
+		table = p.compiled.Table()
+	}
+	if err := s.resetScan(table); err != nil {
 		if s.streamBuffers != nil {
 			s.exec.Release()
 		}
@@ -183,7 +245,7 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	}
 	s.exec.Options = opts
 	s.pageKeys = 0
-	if len(p.tree.From) == 1 {
+	if p.tree.Set == nil && len(p.tree.From) == 1 && p.tree.From[0].Query == nil {
 		s.pageKeys = scanPageKeys
 	}
 	// The session's result quota bounds a materialized result. A stream
@@ -218,6 +280,31 @@ func (s *distributedRowStream) NextBatch() (query.Cursor, bool, error) {
 func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 	if s.stmt.compiled == nil {
 		return query.Cursor{}, false, driver.ErrPreparedClosed
+	}
+	if s.stmt.tree.Set != nil {
+		for {
+			ok, err := s.readPage()
+			if err != nil {
+				return query.Cursor{}, false, err
+			}
+			if ok || !s.evaluated {
+				if !ok {
+					s.segment.Reset()
+				}
+				s.evaluated = true
+				cur, err := s.stmt.compiled.RunUnionPage(s.unionArm, &s.exec, query.FromSegment(&s.segment), s.args)
+				return cur, true, err
+			}
+			s.unionArm++
+			table := s.stmt.compiled.UnionPageTable(s.unionArm)
+			if table == "" {
+				return query.Cursor{}, false, nil
+			}
+			if err := s.resetScan(table); err != nil {
+				return query.Cursor{}, false, err
+			}
+			s.evaluated = false
+		}
 	}
 	if s.stmt.compiled.CanPageWindow() {
 		return s.nextWindow()

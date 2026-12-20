@@ -664,7 +664,18 @@ not validate spans yet, so there conflict tracking still grows with the
 number of keys read.
 
 - Simple projections apply filters, `OFFSET` and `LIMIT` across pages.
+- `UNION ALL` streams simple table projections and filters in branch
+  order. All branches use the same read timestamp. Set operations that
+  remove duplicates and set-wide ordering still require materialization.
+- A derived table or a single-use CTE can stream when each level only
+  selects columns and filters rows from one input. Explicitly materialized
+  CTEs and recursive queries stay on the ordinary executor.
 - Ungrouped `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` keep running totals.
+- `SELECT DISTINCT a, b FROM t` uses the same spillable groups as
+  `SELECT a, b FROM t GROUP BY a, b`. Duplicates across input pages
+  collapse before output. This applies to plain column paths on one
+  table without ordering or pagination. Computed expressions and
+  `DISTINCT ON` still use the materialized plan.
 - Simple `GROUP BY` and `HAVING` queries read all input before returning
   pages. When a batch fills, the gateway spills partial groups and merges
   them by key. A second merge restores first-seen order.
