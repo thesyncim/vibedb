@@ -576,6 +576,30 @@ Three runs of three warm iterations on the same machine took 63.99 ms
 at the median with 0 B/op and 0 allocations/op. The checksum list retains
 about 13 KiB for this frame. Heap counters exclude file-backed pages.
 
+### Resuming a change reader
+
+A fresh reader verifies every byte between the base snapshot and the
+requested cursor. It borrows one 64 KiB block, reads transaction marker
+headers and skips decoding rows that the consumer already applied. It
+publishes the recovered marker and cursor together after verifying the
+chain. Resume time still grows with WAL history.
+
+`BenchmarkJournalHistoryCold` creates a reader per iteration on an open
+file containing two synthetic journal entries. The table shows medians
+of three alternating runs of ten iterations on an Apple M4 Max with two
+Go processors. File open, manifest lookup and delivery of new rows are
+outside the timer.
+
+| Applied history | Before (548eec309) | Single pass | B/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 2 MiB | 1.67 ms | 1.19 ms | 2,106,057 → 7,368 | 3 → 1 |
+| 26 MiB | 52.69 ms | 16.46 ms | 13,719,945 → 7,368 | 6 → 1 |
+
+The remaining allocation is the fresh reader. Bytes per operation include
+the cost of filling the scratch pools spread over ten iterations. Timings
+varied under concurrent load. The slowest single-pass 2 MiB run took
+16.94 ms per iteration.
+
 ### Direct mirror writes
 
 `BenchmarkMirrorFrame` reads a 25 MiB frame from a local file with a

@@ -76,27 +76,36 @@ func (b *walBlocks) read(f *os.File, dst []byte) error {
 	return nil
 }
 
+func (b *walBlocks) entryHeader(f *os.File, markerFirst bool) ([]byte, int, error) {
+	const fixed = 21
+	if err := b.read(f, b.header[:fixed]); err != nil {
+		return nil, 0, err
+	}
+	h := b.header[:fixed+int(b.header[0])]
+	if err := b.read(f, h[fixed:]); err != nil {
+		return nil, 0, err
+	}
+	n := int(binary.LittleEndian.Uint32(h[17:]))
+	if n <= 0 || n > storeio.MaxImageDelta || n > b.limit-b.offset {
+		return nil, 0, errWAL
+	}
+	if markerFirst && string(h[fixed:]) == "txn.vtm" && b.offset != walHeader+len(h) {
+		return nil, 0, errWAL
+	}
+	return h, n, nil
+}
+
 // next returns one borrowed entry. The decision prefix stays live while
 // later journals reuse the entry buffer. Raw restore appends can go
 // straight to the private copy in bounded chunks.
 func (b *walBlocks) next(f *os.File, patch func(string, int64, uint64, []byte) error) (storeio.ImageDelta, error) {
 	const fixed = 21
-	if err := b.read(f, b.header[:fixed]); err != nil {
+	h, n, err := b.entryHeader(f, true)
+	if err != nil {
 		return nil, err
-	}
-	h := b.header[:fixed+int(b.header[0])]
-	if err := b.read(f, h[fixed:]); err != nil {
-		return nil, err
-	}
-	n := int(binary.LittleEndian.Uint32(h[17:]))
-	if n <= 0 || n > storeio.MaxImageDelta || n > b.limit-b.offset {
-		return nil, errWAL
 	}
 	dst := &b.entry
 	if string(h[fixed:]) == "txn.vtm" {
-		if b.offset != walHeader+len(h) {
-			return nil, errWAL
-		}
 		dst = &b.marker
 	}
 	off := int64(binary.LittleEndian.Uint64(h[1:]))

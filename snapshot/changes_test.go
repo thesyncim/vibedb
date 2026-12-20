@@ -1,7 +1,9 @@
 package snapshot
 
 import (
+	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -45,10 +47,26 @@ func TestJournalChangesMultiTableResume(t *testing.T) {
 		if e != nil || round == 0 && (puts != 7 || deletes != 1) || round > 0 && puts < 8 {
 			t.Fatal(round, puts, deletes, e)
 		}
+		if round == 0 {
+			for _, end := range []int64{-1, 0} {
+				invalid := from
+				invalid.End = end
+				invalid.Digest[0] ^= 1
+				if e := changes.Visit(m.root, invalid, to, func(_ string, _ []storeio.RecoveryBatchEntry) error {
+					t.Fatal("delivered changes after an invalid starting position")
+					return nil
+				}); e == nil {
+					t.Fatal("accepted invalid starting position", end)
+				}
+			}
+		}
 		bad := to
 		bad.Digest[0] ^= 1
 		if e := changes.Visit(m.root, from, bad, func(_ string, _ []storeio.RecoveryBatchEntry) error { return nil }); e == nil {
 			t.Fatal("accepted incorrect cut")
+		}
+		if e := changes.Visit(m.root, bad, to, func(_ string, _ []storeio.RecoveryBatchEntry) error { return nil }); e == nil {
+			t.Fatal("accepted inconsistent digests for an empty interval")
 		}
 		from = to
 	}
@@ -126,5 +144,60 @@ func TestColumnarSplitResumeChanges(t *testing.T) {
 			checkRows(t, m.root, from.String(), consumed)
 			checkRows(t, m.root, to.String(), 4097)
 		})
+	}
+}
+
+// A cold reader must verify the old chain, but has no reason to deliver
+// the earlier cuts. Use synthetically framed entries without decoding rows.
+func historyFixture(t testing.TB, size int) (*walLog, Position) {
+	t.Helper()
+	w := new(walLog)
+	if err := w.open(t.TempDir(), strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.f.Close() })
+	base := w.pos
+	var frame []byte
+	for _, name := range []string{"a.vjc.rjournal", "b.vjc.rjournal"} {
+		frame = append(frame, byte(len(name)))
+		frame = binary.LittleEndian.AppendUint64(frame, 1024)
+		frame = binary.LittleEndian.AppendUint64(frame, 0)
+		frame = binary.LittleEndian.AppendUint32(frame, uint32(size))
+		frame = append(frame, name...)
+		frame = append(frame, make([]byte, size)...)
+	}
+	if err := w.appendRecord("", 0, frame); err != nil {
+		t.Fatal(err)
+	}
+	return w, base
+}
+
+func BenchmarkJournalHistoryCold(b *testing.B) {
+	for _, size := range []int{1 << 20, 13 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			w, base := historyFixture(b, size)
+			b.SetBytes(w.pos.End)
+			b.ReportAllocs()
+			for b.Loop() {
+				c := JournalChanges{log: walLog{f: w.f, pos: base}}
+				if err := c.visit(w.pos, w.pos, func(string, []storeio.RecoveryBatchEntry) error { return errWAL }); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestJournalHistoryVerifiesSkippedBodies(t *testing.T) {
+	w, base := historyFixture(t, 1<<20)
+	if _, err := w.f.WriteAt([]byte{9}, 3*walBlockSize); err != nil {
+		t.Fatal(err)
+	}
+	c := JournalChanges{log: walLog{f: w.f, pos: base}}
+	if err := c.visit(w.pos, w.pos, func(string, []storeio.RecoveryBatchEntry) error {
+		t.Fatal("delivered history")
+		return nil
+	}); err != errWAL {
+		t.Fatalf("corrupt historical frame: %v", err)
 	}
 }

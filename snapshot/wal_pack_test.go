@@ -170,6 +170,15 @@ func checkPackedCut(t *testing.T, random int) {
 		c.log.f = mirror.log.f
 		t.Setenv("TMPDIR", filepath.Join(root, "missing"))
 	}
+	// A fresh reader resuming at the end must recover the same marker
+	// without materializing either of the already applied journal bodies.
+	cold := JournalChanges{log: walLog{f: c.log.f, pos: base}}
+	if err := cold.visit(w.pos, w.pos, func(string, []storeio.RecoveryBatchEntry) error { return errWAL }); err != nil {
+		t.Fatal(err)
+	}
+	if cold.marker != marker || cap(cold.log.buf) > walBlockSize || cold.log.blocks != nil && cap(cold.log.blocks.entry) != 0 {
+		t.Fatal("wrong marker or retained historical payload", cold.marker, marker, cap(cold.log.buf))
+	}
 	visits := 0
 	if err := c.Visit(root, base, w.pos, func(name string, rows []storeio.RecoveryBatchEntry) error {
 		visits++

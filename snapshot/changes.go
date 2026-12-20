@@ -2,11 +2,13 @@ package snapshot
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"path/filepath"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -91,15 +93,19 @@ func (c *JournalChanges) Close() error {
 }
 
 func (c *JournalChanges) loadMarker(b []byte) error {
+	return updateJournalMarker(&c.marker, b)
+}
+
+func updateJournalMarker(marker *storeio.TxnMarkerHeader, b []byte) error {
 	if len(b) < 1024 {
 		return errWAL
 	}
 	for _, slot := range [][]byte{b[:512], b[512:1024]} {
-		if h, e := storeio.DecodeTxnMarkerHeader(slot); e == nil && h.RecycleCount > c.marker.RecycleCount {
-			c.marker = h
+		if h, e := storeio.DecodeTxnMarkerHeader(slot); e == nil && h.RecycleCount > marker.RecycleCount {
+			*marker = h
 		}
 	}
-	if c.marker.RecycleCount == 0 {
+	if marker.RecycleCount == 0 {
 		return errWAL
 	}
 	return nil
@@ -108,7 +114,7 @@ func (c *JournalChanges) loadMarker(b []byte) error {
 type JournalVisitor func(string, []storeio.RecoveryBatchEntry) error
 
 func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisitor) error {
-	if from.Base != to.Base || from.End > to.End || visit == nil {
+	if from.Base != to.Base || from.End > to.End || from.End == to.End && from != to || visit == nil {
 		return storeio.ErrJournalGap
 	}
 	if c.log.f == nil || c.root != root || c.log.pos != from {
@@ -119,23 +125,28 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 			return e
 		}
 	}
+	return c.visit(from, to, visit)
+}
+
+func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {
 	f := c.log.f
 	var e error
 	if _, e = f.Seek(c.log.pos.End, io.SeekStart); e != nil {
 		return e
+	}
+	if c.log.pos != from {
+		if err := c.resume(from); err != nil {
+			return err
+		}
 	}
 	var decisions storeio.ImageDecisions
 	for c.log.pos.End < to.End {
 		if e = c.log.read(f); e != nil {
 			return e
 		}
-		if c.log.pos.End == from.End && c.log.pos != from {
-			return errWAL
-		}
 		large := c.log.streamed != 0
-		previous := c.log.pos.End
 		c.log.advance()
-		if c.log.pos.End > to.End || previous < from.End && c.log.pos.End > from.End {
+		if c.log.pos.End > to.End {
 			return errWAL
 		}
 		if large {
@@ -158,7 +169,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 						data = data[1024:]
 					}
 					decisions.Reset(data)
-				} else if previous >= from.End && off != 0 {
+				} else if off != 0 {
 					if err = c.deliver(name, data, &decisions, visit); err != nil {
 						return err
 					}
@@ -170,10 +181,8 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 		n := int(binary.LittleEndian.Uint16(b[48:]))
 		payload := b[walHeader+n : len(b)-32]
 		if n != 0 {
-			if previous >= from.End {
-				if e = c.deliver(b[walHeader:walHeader+n], payload, nil, visit); e != nil {
-					return e
-				}
+			if e = c.deliver(b[walHeader:walHeader+n], payload, nil, visit); e != nil {
+				return e
 			}
 			continue
 		}
@@ -193,9 +202,6 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 				data = data[1024:]
 			}
 			decisions.Reset(data)
-		}
-		if previous < from.End {
-			continue
 		}
 		for d := storeio.ImageDelta(payload); len(d) > 0; {
 			name, off, _, data, e := c.inflater.Take(&d)
@@ -239,4 +245,119 @@ func (c *JournalChanges) deliver(name, data []byte, decisions *storeio.ImageDeci
 		return nil
 	}
 	return visit(h.name, rows[:n])
+}
+
+// The pool holds only the hash and fixed-size header scratch. The reader
+// borrows a separate 64 KiB block for the duration of a cold resume.
+var historyReaders = sync.Pool{New: func() any { return &walBlocks{digest: sha256.New()} }}
+
+func (c *JournalChanges) resume(from Position) error {
+	b := historyReaders.Get().(*walBlocks)
+	defer historyReaders.Put(b)
+	scratch := dbimage.BorrowBlock()
+	defer scratch.Release()
+	l := walLog{f: c.log.f, pos: c.log.pos, buf: scratch[:0]}
+	pending := c.marker
+	for l.pos.End < from.End {
+		size, err := l.readSize(l.f)
+		if err != nil {
+			return err
+		}
+		if int64(size) > from.End-l.pos.End {
+			return errWAL
+		}
+		if size > len(scratch) {
+			if err = l.readHistory(b, size, scratch, &pending); err != nil {
+				return err
+			}
+		} else {
+			if err = l.readBody(l.f, size, walPayload); err != nil {
+				return err
+			}
+			if binary.LittleEndian.Uint16(l.buf[48:]) == 0 {
+				for d := storeio.ImageDelta(l.buf[walHeader : size-sha256.Size]); len(d) > 0; {
+					name, off, _, data, err := d.Take()
+					if err != nil {
+						return err
+					}
+					if string(name) == "txn.vtm" && off == 0 {
+						if err = updateJournalMarker(&pending, data); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		l.advance()
+	}
+	if l.pos != from {
+		return errWAL
+	}
+	c.marker, c.log.pos = pending, l.pos
+	return nil
+}
+
+// readHistory hashes a previously applied frame once. Entry boundaries and
+// marker creation headers are the only data needed to resume decoding.
+// Keep the marker private until the trailer verifies.
+func (l *walLog) readHistory(b *walBlocks, size int, scratch *dbimage.Block, pending *storeio.TxnMarkerHeader) error {
+	f := l.f
+	b.offset, b.limit = 8, size-sha256.Size
+	b.digest.Reset()
+	b.digest.Write(l.buf)
+	h := b.header[:walHeader]
+	if err := b.read(f, h[8:]); err != nil {
+		return err
+	}
+	n := int(binary.LittleEndian.Uint16(h[48:]))
+	if n > 255 || [32]byte(h[8:40]) != l.pos.Digest || size > walMax && (n != 0 || binary.LittleEndian.Uint64(h[40:]) != 0) {
+		return errWAL
+	}
+	if n != 0 {
+		if err := b.read(f, b.header[:n]); err != nil {
+			return err
+		}
+		if !validJournalBytes(b.header[:n]) {
+			return errWAL
+		}
+	}
+	for b.offset < b.limit {
+		left := b.limit - b.offset
+		if n == 0 {
+			entry, count, err := b.entryHeader(f, size > walMax)
+			if err != nil {
+				return err
+			}
+			left = count
+			if string(entry[21:]) == "txn.vtm" && binary.LittleEndian.Uint64(entry[1:]) == 0 {
+				raw := scratch[:2*storeio.TxnMarkerHeaderSize]
+				if left < len(raw) {
+					return errWAL
+				}
+				if err = b.read(f, raw); err != nil {
+					return err
+				}
+				if err = updateJournalMarker(pending, raw); err != nil {
+					return err
+				}
+				left -= len(raw)
+			}
+		}
+		for left > 0 {
+			chunk := scratch[:min(left, len(scratch))]
+			if err := b.read(f, chunk); err != nil {
+				return err
+			}
+			left -= len(chunk)
+		}
+	}
+	l.buf = l.buf[:sha256.Size]
+	if _, err := io.ReadFull(f, l.buf); err != nil {
+		return err
+	}
+	if !bytes.Equal(b.digest.Sum(b.header[:0]), l.buf) {
+		return errWAL
+	}
+	l.streamed = size
+	return nil
 }
