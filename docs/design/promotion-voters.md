@@ -166,6 +166,20 @@ the process if the ledger or peer is temporarily unavailable. The
 command cannot replace a lost disk. If neither receiver synced the
 last checkpoint and the ledger lacks it, resume the original supervisor.
 
+### Waiting for SQL after a restart
+
+Before opening SQL, a receiver needs a fresh, authenticated service
+directory. While polling for the first successful read, it gives each
+pinned source 200 ms. After eight seconds the budget doubles each
+second up to ten seconds. This lets a surviving source answer while
+another host is unreachable. The gateway tries the last successful
+source first and checks its certificate, identity and directory revision
+again. One-shot gateway reads keep their usual deadline.
+
+The [read-authority restart quarantine](reads-and-time.md#read-authority)
+still applies. A faster connection cannot shorten a promise made before
+the crash.
+
 ### Standby checkpoint file
 
 Each admitted `--standby` receiver creates `.promotion/receiver` on

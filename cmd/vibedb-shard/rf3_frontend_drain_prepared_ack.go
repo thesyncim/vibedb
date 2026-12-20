@@ -56,20 +56,21 @@ func rf3CanonicalSourcePeerAuthorizer(profile *rafttransport.PeerTLS) func(raftt
 // the committed cut from its replicated authority; no source-cut bytes are
 // accepted from the ACK caller.
 type rf3FrontendDrainPreparedAckCutReader struct {
-	mu                       sync.RWMutex
-	profile                  *rafttransport.PeerTLS
-	transport                *servicetls.Client
-	seeds                    map[rafttransport.NodeID]nodecontrol.BootstrapGatewaySeed
-	canonicalSourceTransport *servicetls.Client
-	canonicalSourceSeeds     map[rafttransport.NodeID]nodecontrol.BootstrapGatewaySeed
-	sourceRosterPath         string
-	sourceFloor              frontenddrain.PreparedAckCutReadFloor
-	trust                    rafttransport.TrustDomain
-	localNode                rafttransport.NodeID
-	localIncarnation         uint64
-	localServiceKey          [sha256.Size]byte
-	readDeadline             rafttransport.DeadlineFunc
-	writeDeadline            rafttransport.DeadlineFunc
+	mu                        sync.RWMutex
+	profile                   *rafttransport.PeerTLS
+	transport                 *servicetls.Client
+	seeds                     map[rafttransport.NodeID]nodecontrol.BootstrapGatewaySeed
+	canonicalSourceTransport  *servicetls.Client
+	canonicalSourceSeeds      map[rafttransport.NodeID]nodecontrol.BootstrapGatewaySeed
+	sourceRosterPath          string
+	physicalHint, gatewayHint rf3SourceHint
+	sourceFloor               frontenddrain.PreparedAckCutReadFloor
+	trust                     rafttransport.TrustDomain
+	localNode                 rafttransport.NodeID
+	localIncarnation          uint64
+	localServiceKey           [sha256.Size]byte
+	readDeadline              rafttransport.DeadlineFunc
+	writeDeadline             rafttransport.DeadlineFunc
 }
 
 // newRF3FrontendDrainPreparedAckCutReaderWithSources keeps gateway-control
@@ -541,11 +542,11 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) ReadFrontendDrainPreparedAck
 
 // readLatestFrontendDrainCut performs one bootstrap/recovery source request.
 // It does not require a drain or bearer grant and tries only the
-// manifest-pinned gateway identities, in deterministic order. The source
+// manifest-pinned identities, preferring the last successful source. The source
 // gateway independently reads its authority cut; no caller-owned cut bytes
 // are accepted on this path.
 func (reader *rf3FrontendDrainPreparedAckCutReader) readLatestFrontendDrainCut(
-	ctx context.Context, query frontenddrain.PreparedAckCutReadRequest,
+	ctx context.Context, query frontenddrain.PreparedAckCutReadRequest, polling bool,
 ) (frontenddrain.PreparedAckCut, error) {
 	if reader == nil || ctx == nil || !query.Valid() || query.Operation != frontenddrain.CutOperationReadLatest ||
 		query.ReceiverNode != reader.localNode || query.ReceiverServiceKeyDigest != reader.localServiceKey {
@@ -570,7 +571,7 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) readLatestFrontendDrainCut(
 	if physicalTransport != nil {
 		cut, readErr := reader.readLatestFrontendDrainCutFrom(
 			ctx, query, physicalTransport, physicalSeeds,
-			rafttransport.TrafficShardControl, true,
+			rafttransport.TrafficShardControl, true, polling,
 		)
 		if readErr == nil {
 			if observeErr := reader.observeCanonicalSourceCut(cut); observeErr != nil {
@@ -583,7 +584,7 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) readLatestFrontendDrainCut(
 	if gatewayTransport != nil {
 		cut, readErr := reader.readLatestFrontendDrainCutFrom(
 			ctx, query, gatewayTransport, gatewaySeeds,
-			rafttransport.TrafficGatewayControl, false,
+			rafttransport.TrafficGatewayControl, false, polling,
 		)
 		if readErr == nil {
 			if observeErr := reader.observeCanonicalSourceCut(cut); observeErr != nil {
@@ -599,12 +600,27 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) readLatestFrontendDrainCut(
 	return frontenddrain.PreparedAckCut{}, lastErr
 }
 
+// A hint orders pinned sources only. It never substitutes for the
+// authenticated read, the service-key check or the retained floor.
+type rf3SourceHint struct {
+	node    rafttransport.NodeID
+	started time.Time
+}
+
+func rf3StartupSourceTimeout(elapsed time.Duration) time.Duration {
+	// Repeated refusals are expected while read-authority promises
+	// expire. Do not spend the backoff budget before elections can run.
+	// Reach the full RPC budget well before the 30s supervisor timeout.
+	shift := min(max(elapsed-8*time.Second, 0)/time.Second, 6)
+	return min(rf3NetworkTimeout, 200*time.Millisecond<<shift)
+}
+
 func (reader *rf3FrontendDrainPreparedAckCutReader) readLatestFrontendDrainCutFrom(
 	ctx context.Context, query frontenddrain.PreparedAckCutReadRequest,
 	transport *servicetls.Client,
 	seeds map[rafttransport.NodeID]nodecontrol.BootstrapGatewaySeed,
 	trafficClass rafttransport.TrafficClass,
-	physicalSource bool,
+	physicalSource, polling bool,
 ) (frontenddrain.PreparedAckCut, error) {
 	if transport == nil || len(seeds) == 0 {
 		return frontenddrain.PreparedAckCut{}, errRF3FrontendDrainPreparedAckReaderUnavailable
@@ -617,27 +633,54 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) readLatestFrontendDrainCutFr
 		return bytes.Compare(left[:], right[:])
 	})
 	var lastErr error
-	sourceKind := "gateway"
+	sourceKind, hint := "gateway", &reader.gatewayHint
 	if physicalSource {
-		sourceKind = "physical"
+		sourceKind, hint = "physical", &reader.physicalHint
+	}
+	reader.mu.Lock()
+	if hint.started.IsZero() {
+		hint.started = time.Now()
+	}
+	preferred, started := hint.node, hint.started
+	reader.mu.Unlock()
+	// Only the retrying receiver loop can use a short initial budget.
+	// One-shot gateway reads retain their complete transport timeout.
+	budget := rf3NetworkTimeout
+	if polling {
+		budget = rf3StartupSourceTimeout(time.Since(started))
+	}
+	if i := slices.Index(keys, preferred); i >= 0 {
+		copy(keys[1:i+1], keys[:i])
+		keys[0] = preferred
+		budget = rf3NetworkTimeout
 	}
 	for _, node := range keys {
+		if ctx.Err() != nil {
+			return frontenddrain.PreparedAckCut{}, errors.Join(lastErr, context.Cause(ctx))
+		}
 		seed := seeds[node]
-		connection, err := transport.Dial(ctx, seed.ControlAddress)
-		if err != nil {
-			lastErr = fmt.Errorf("%s source node=%x address=%s dial: %w", sourceKind, node, seed.ControlAddress,
-				errors.Join(errRF3FrontendDrainPreparedAckReaderUnavailable, err))
-			continue
-		}
-		peer, ok := connection.(rafttransport.PeerConnection)
-		if !ok || peer == nil {
-			_ = connection.Close()
-			lastErr = fmt.Errorf("%s source node=%x address=%s peer connection: %w", sourceKind, node, seed.ControlAddress, errRF3FrontendDrainPreparedAckReaderAuth)
-			continue
-		}
-		cut, readErr := reader.readQueryFromConnectionClass(ctx, peer, seed, query, trafficClass, physicalSource)
-		_ = peer.Close()
+		cut, readErr := func() (frontenddrain.PreparedAckCut, error) {
+			attempt := ctx
+			if budget < rf3NetworkTimeout {
+				var cancel context.CancelFunc
+				attempt, cancel = context.WithTimeout(ctx, budget)
+				defer cancel()
+			}
+			connection, err := transport.Dial(attempt, seed.ControlAddress)
+			if err != nil {
+				return frontenddrain.PreparedAckCut{}, errors.Join(errRF3FrontendDrainPreparedAckReaderUnavailable, err)
+			}
+			defer connection.Close()
+			peer, ok := connection.(rafttransport.PeerConnection)
+			if !ok || peer == nil {
+				return frontenddrain.PreparedAckCut{}, errRF3FrontendDrainPreparedAckReaderAuth
+			}
+			return reader.readQueryFromConnectionClass(attempt, peer, seed, query, trafficClass, physicalSource)
+		}()
 		if readErr == nil {
+			reader.mu.Lock()
+			hint.node = node
+			reader.mu.Unlock()
 			return cut, nil
 		}
 		lastErr = fmt.Errorf("%s source node=%x address=%s traffic=%v: %w", sourceKind, node, seed.ControlAddress, trafficClass, readErr)
@@ -669,7 +712,7 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) ReadLatestFrontendDrainCut(
 		ReceiverNode:             reader.localNode,
 		ReceiverIncarnation:      reader.localIncarnation,
 		ReceiverServiceKeyDigest: reader.localServiceKey,
-	})
+	}, false)
 }
 
 // ReadLatestServiceCut is the canonical terminology used by startup/recovery
@@ -677,7 +720,7 @@ func (reader *rf3FrontendDrainPreparedAckCutReader) ReadLatestFrontendDrainCut(
 func (reader *rf3FrontendDrainPreparedAckCutReader) ReadLatestServiceCut(
 	ctx context.Context, query frontenddrain.ServiceCutReadLatestRequest,
 ) (frontenddrain.ServiceCut, error) {
-	return reader.readLatestFrontendDrainCut(ctx, query)
+	return reader.readLatestFrontendDrainCut(ctx, query, true)
 }
 
 // readFromConnection is kept separate from the servicetls dial so the exact

@@ -4,13 +4,17 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
+	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/servicetls"
 )
 
 type blockingRF3ServiceCutReader struct {
@@ -155,5 +159,58 @@ func TestRF3FrontendDrainServiceCutRefreshStopsWhenDecommissioned(t *testing.T) 
 	}
 	if reader.calls != 1 {
 		t.Fatalf("reader calls=%d want=1 (must stop polling after observing ServiceDecommissioned)", reader.calls)
+	}
+}
+
+func TestRF3StartupStalledSourceLeavesTimeForNextPin(t *testing.T) {
+	fixture, _, _, _ := newRF3FaultWaveTestServer(t, 1, 1, &rf3FaultWaveTestOwner{})
+	seeds := map[rafttransport.NodeID]nodecontrol.BootstrapGatewaySeed{
+		fixture.nodes[1]: {NodeID: fixture.nodes[1], ControlAddress: "stalled"},
+		fixture.nodes[2]: {NodeID: fixture.nodes[2], ControlAddress: "next"},
+	}
+	var calls []string
+	sentinel := errors.New("second source reached")
+	transport, e := servicetls.NewClient(servicetls.ClientOptions{
+		TLS: fixture.profiles[0].WithLocalServiceConnections(), Class: rafttransport.TrafficShardControl,
+		Endpoints:      []servicetls.Endpoint{{Address: "stalled", Node: fixture.nodes[1]}, {Address: "next", Node: fixture.nodes[2]}},
+		MaxConnections: 1, MaxHandshakes: 1, HandshakeDeadline: servicetls.FixedDeadline(time.Second),
+		Dial: func(ctx context.Context, address string) (net.Conn, error) {
+			calls = append(calls, address)
+			if address == "stalled" && len(calls) == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, sentinel
+		},
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer transport.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	reader := new(rf3FrontendDrainPreparedAckCutReader)
+	_, err := reader.readLatestFrontendDrainCutFrom(ctx, frontenddrain.PreparedAckCutReadRequest{}, transport, seeds, rafttransport.TrafficShardControl, true, true)
+	if !errors.Is(err, sentinel) || ctx.Err() != nil || len(calls) != 2 || calls[0] != "stalled" || calls[1] != "next" {
+		t.Fatal(calls, err)
+	}
+	cancel()
+	_, err = reader.readLatestFrontendDrainCutFrom(ctx, frontenddrain.PreparedAckCutReadRequest{}, transport, seeds, rafttransport.TrafficShardControl, true, true)
+	if !errors.Is(err, context.Canceled) || len(calls) != 2 {
+		t.Fatal(calls, err)
+	}
+	reader.physicalHint.node = fixture.nodes[2]
+	_, err = reader.readLatestFrontendDrainCutFrom(t.Context(), frontenddrain.PreparedAckCutReadRequest{}, transport, seeds, rafttransport.TrafficShardControl, true, false)
+	if !errors.Is(err, sentinel) || len(calls) != 4 || calls[2] != "next" || calls[3] != "stalled" {
+		t.Fatal("hint bypassed pins or reordered fallback", calls, err)
+	}
+	if rf3StartupSourceTimeout(7*time.Second) != 200*time.Millisecond {
+		t.Fatal("backoff before restart quarantine expired")
+	}
+	if rf3StartupSourceTimeout(14*time.Second) != rf3NetworkTimeout {
+		t.Fatal("slow networks never receive the full attempt budget")
 	}
 }

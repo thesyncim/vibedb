@@ -291,9 +291,25 @@ write and file sync on each standby advance. Three runs of 100 advances
 on an M4 Max (macOS arm64, two Go processors) measured a median of
 4.006 ms, 0 B/op and 0 allocations/op. The two-slot file uses 4,168
 logical bytes per standby. The benchmark excludes creating the file
-and opening the shard. In a separate Linux arm64 Docker process-loss
-test, restarting both receivers without the supervisor took 11.16 s
-through the first survivor SQL check. See [standby restart](../design/promotion-voters.md#restart-both-standbys-without-the-supervisor).
+and opening the shard.
+
+### SQL after losing the promotion supervisor
+
+After 32 columnar updates, the Linux arm64 Docker test removed the
+supervisor and restarted both receivers from their private disks. The
+separate TLS ledger stayed available. Voter 2 checked the final row and
+committed a new write. Voter 3 then read that write.
+
+| Shard build | Voter 2 SQL check, runs 1–3 | Additional time for voter 3, runs 1–3 |
+| --- | --- | --- |
+| a53669090 | 10.92 s, timeout, timeout | <0.01 s, skipped, skipped |
+| Bounded startup probes | 8.12 s, 8.26 s, 7.72 s | <0.01 s, 9.78 s, <0.01 s |
+
+Both baseline failures logged readiness timeouts. Some runs overlapped
+builds on the same machine. These are sequential test durations on one
+Docker host. Measuring client downtime across physical hosts requires a
+continuous client workload. The restart quarantine is unchanged.
+See [standby restart](../design/promotion-voters.md#restart-both-standbys-without-the-supervisor).
 
 `BenchmarkVoterCheckpoints` decodes 1,024 consecutive 44-byte frames
 from memory and saves the last complete position on EOF. Three runs of
