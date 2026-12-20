@@ -206,8 +206,13 @@ func TestUnifiedSQLSession(t *testing.T) {
 				t.Fatal(err)
 			}
 			abort := errors.New("abort")
-			err = vibedb.WithTx(ctx, db, vibedb.TxOptions{ReadOnly: true}, func(tx vibedb.DB) error { return abort })
-			if !errors.Is(err, abort) || db.State() != driver.SessionIdle {
+			err = vibedb.WithTx(ctx, db, vibedb.TxOptions{ReadOnly: true}, func(tx vibedb.DB) error {
+				if err := tx.QueryInto(ctx, "SELECT graph_node_count()", nil, &rows); err != nil {
+					return err
+				}
+				return abort
+			})
+			if err != abort || db.State() != driver.SessionIdle || rows.Next() {
 				t.Fatal("rollback", err, db.State())
 			}
 			if err := db.QueryInto(ctx, "SELECT graph_node_count()", nil, &rows); err != nil {

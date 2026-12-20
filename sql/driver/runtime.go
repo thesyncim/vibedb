@@ -1199,6 +1199,22 @@ func (p *Prepared) execLocal(ctx context.Context, values []any) (Result, error) 
 	return Result{RowsAffected: affected}, nil
 }
 
+// CloseCursor releases this statement's current result, if any. Rollback
+// uses it to invalidate borrowed rows without retiring a reusable plan.
+func (p *Prepared) CloseCursor() error {
+	if p == nil {
+		return nil
+	}
+	if b := p.backend; b != nil {
+		if b.active != nil {
+			return b.active.Close()
+		}
+	} else if p.session != nil && p.session.current != nil && p.session.current.prepared == p {
+		return p.session.current.Close()
+	}
+	return nil
+}
+
 // Close releases the parsed AST and compiler arenas. If this statement owns the
 // session's live Cursor, that cursor is closed first. Close is idempotent.
 func (p *Prepared) Close() error {
@@ -1207,21 +1223,14 @@ func (p *Prepared) Close() error {
 	}
 	if b := p.backend; b != nil {
 		p.closed = true
-		var err error
-		if b.active != nil {
-			err = b.active.Close()
-		}
+		err := p.CloseCursor()
 		p.backend = nil
 		closeErr := b.Close()
 		b.StatementBackend = nil
 		b.sets = nil
 		return errors.Join(err, closeErr)
 	}
-	var err error
-	if p.session != nil && p.session.current != nil &&
-		p.session.current.prepared == p {
-		err = p.session.current.Close()
-	}
+	err := p.CloseCursor()
 	if p.statement != nil {
 		if closeErr := p.statement.Close(); err == nil {
 			err = closeErr

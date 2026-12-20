@@ -285,11 +285,13 @@ func (s *SQLSession) Rollback(ctx context.Context) error {
 	if s.State() == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
-	if s.current != nil {
-		return driver.ErrCursorOpen
-	}
 	if ctx == nil {
 		return errors.New("vibedb: nil context")
+	}
+	if plan := s.current; plan != nil {
+		if err := plan.handle.CloseCursor(); err != nil {
+			return errors.Join(err, s.session.Rollback(context.WithoutCancel(ctx)))
+		}
 	}
 	return s.session.Rollback(context.WithoutCancel(ctx))
 }

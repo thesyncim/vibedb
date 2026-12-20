@@ -246,6 +246,11 @@ func (r *Remote) Rollback(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		ctx = context.WithoutCancel(ctx)
 	}
+	if plan := r.active; plan != nil {
+		if err := plan.handle.CloseCursor(); err != nil {
+			return errors.Join(err, r.control(ctx, r.send.start(rollbackOp)))
+		}
+	}
 	return r.control(ctx, r.send.start(rollbackOp))
 }
 func (r *Remote) Savepoint(ctx context.Context, name string) error {

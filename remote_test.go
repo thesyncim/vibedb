@@ -540,3 +540,55 @@ func TestRemoteProcedurePartialResults(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeRollbackReleasesOpenCursor(t *testing.T) {
+	for _, mode := range []string{"memory", "file", "tcp"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			path := ":memory:"
+			if mode == "file" {
+				path = t.TempDir() + "/test.vdb"
+			}
+			s, err := vibedb.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var db vibedb.DB = s
+			if mode == "tcp" {
+				db = nativeTCP(t, s)
+			} else {
+				defer s.Close()
+			}
+			if _, err := db.Exec(ctx, "CREATE TABLE r (id INTEGER PRIMARY KEY)"); err != nil {
+				t.Fatal(err)
+			}
+			p, err := db.Prepare(ctx, "SELECT id FROM r")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			rejected := errors.New("reject transaction")
+			var old vibedb.Cursor
+			err = vibedb.WithTx(ctx, db, vibedb.TxOptions{}, func(tx vibedb.DB) error {
+				if _, err := tx.Exec(ctx, "INSERT INTO r (id) VALUES (1)"); err != nil {
+					return err
+				}
+				if err := p.QueryInto(ctx, nil, &old); err != nil {
+					return err
+				}
+				return rejected
+			})
+			if err != rejected || db.State() != driver.SessionIdle || old.Next() {
+				t.Fatalf("rollback: %v state=%v", err, db.State())
+			}
+			var current vibedb.Cursor
+			if err := p.QueryInto(ctx, nil, &current); err != nil {
+				t.Fatal(err)
+			}
+			defer current.Close()
+			if current.Next() {
+				t.Fatal("rolled back row is visible")
+			}
+		})
+	}
+}
