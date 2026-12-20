@@ -46,11 +46,40 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 	s.ack.Store(p.Header.BaseGeneration<<16 | p.Offset/RecoveryJournalMinSectorSize)
 	if s.spilled.Load() {
 		s.mu.Lock()
-		if p.Header.BaseGeneration >= s.through {
-			s.release()
-		}
+		f := s.reclaim(s.ack.Load())
 		s.mu.Unlock()
+		// Final close can wait for filesystem work. Let the next split
+		// proceed once the file is detached.
+		if f != nil {
+			f.Close()
+		}
 	}
+}
+
+// reclaim runs under mu. A frame can finish syncing just after Capture
+// copied its last record. Keep the split boundary for replay, but close
+// the file if the remaining suffix fits in the existing transfer buffer.
+func (s *ImageSplit) reclaim(ack uint64) *os.File {
+	if s.file == nil {
+		return nil
+	}
+	base := ack >> 16
+	if base >= s.through {
+		s.raw = s.raw[:0]
+		return s.detach()
+	}
+	s.trim(base, (ack&0xffff)*RecoveryJournalMinSectorSize)
+	n := s.tail - s.head
+	if n > len(s.raw) {
+		return nil
+	}
+	if n > 0 {
+		if _, err := s.file.ReadAt(s.raw[:n], int64(s.head)); err != nil {
+			return nil // Append will detect missing scratch and request a new seed.
+		}
+	}
+	s.raw = s.raw[:n]
+	return s.detach()
 }
 
 // Capture runs just before the physical split. Never let a retention miss
@@ -111,6 +140,12 @@ func (s *ImageSplit) Capture(r *RecoveryJournal, generation uint64) {
 		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
 	})
 	s.pending = true
+	// An acknowledgement before spilled.Store(true) skipped the mutex.
+	if latest := s.ack.Load(); latest != ack && s.file != nil {
+		if f := s.reclaim(latest); f != nil {
+			f.Close()
+		}
+	}
 }
 
 // Close releases the private spill even if the cursor is cancelled before
@@ -122,12 +157,17 @@ func (s *ImageSplit) Close() {
 	s.mu.Unlock()
 }
 
+func (s *ImageSplit) detach() *os.File {
+	f := s.file
+	s.file = nil
+	s.head, s.tail = 0, 0
+	s.spilled.Store(false)
+	return f
+}
+
 func (s *ImageSplit) release() {
 	if s.file != nil {
-		s.file.Close()
-		s.file = nil
-		s.head, s.tail = 0, 0
-		s.spilled.Store(false)
+		s.detach().Close()
 	}
 }
 
@@ -222,6 +262,8 @@ func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
 	if !s.pending {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.pending = false
 	w := s.windows[len(s.windows)-1]
 	p := r.Position()
@@ -316,10 +358,8 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		}
 		limit := RecoveryPosition{Generation: w.generation, Sequence: w.sequence}
 		if err := appendImageBatches(data[at:stop], p.Generation, limit, &dst); err != nil {
-			if s.file != nil {
-				return dst, ErrJournalGap
-			}
-			return dst, err
+			// A retained range may have moved back from disk.
+			return dst, ErrJournalGap
 		}
 		p.Generation = w.generation + 1
 		at = stop

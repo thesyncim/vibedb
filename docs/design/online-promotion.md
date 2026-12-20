@@ -44,8 +44,11 @@ reconnect. By default all three voters run on the candidate host. You can
 - Budget **1 MiB of retention memory per tracked table**. When records
   and boundaries no longer fit together, the source moves records to a
   private file in the process temporary directory. It unlinks the file
-  before writing data and closes it once the publisher acknowledges the
-  covered splits or the cursor closes. Allow up to 45,043 sectors of
+  before writing data. When an acknowledgement leaves at most 64 KiB
+  pending, the source moves those bytes back to its existing copy buffer
+  and closes the file. This also works when a new split captured the same
+  data during sync. Closing the cursor releases any remaining spill.
+  Allow up to 45,043 sectors of
   512 bytes (about 22 MiB) of temporary disk per spilling table. Frame
   buffers and the SQL writer use additional memory.
 - A missing or damaged scratch file forces a fresh image. Local commits

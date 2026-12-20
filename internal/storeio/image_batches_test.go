@@ -414,3 +414,99 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestImageSplitReclaimBeforeConfirm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unlink of open files")
+	}
+	for _, extra := range []int{0, 1, 2} {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			s, r, p := splitSpillFixture(t)
+			cut := r.Position()
+			replica := p
+			replica.Header.Capacity = 4 << 20
+			var d ImageDelta
+			next, err := s.Append(&d, r, "items", p, replica)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("x"), Value: make([]byte, 48<<10)}}
+			for range extra {
+				if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.Sync(false); err != nil {
+				t.Fatal(err)
+			}
+			gen := r.LiveEndGeneration()
+			s.Capture(r, gen)
+			s.Acknowledge(cut)
+			if (s.file != nil) != (extra == 2) {
+				t.Fatalf("incorrect spill lifetime with %d pending records", extra)
+			}
+			if err := r.Recycle(gen+1, false); err != nil {
+				t.Fatal(err)
+			}
+			s.Confirm(r, gen+1)
+			if _, err := r.AppendBatch(gen+2, entry); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Sync(false); err != nil {
+				t.Fatal(err)
+			}
+			d = d[:0]
+			end, err := s.Append(&d, r, "items", cut, next)
+			if err != nil || end.Sequence != next.Sequence+uint64(extra)+1 || end.Generation != next.Generation+uint64(extra)+1 {
+				t.Fatal(end, err)
+			}
+			s.Acknowledge(r.Position())
+			if s.file != nil {
+				t.Fatal("file still open after catch-up")
+			}
+		})
+	}
+}
+
+// Time acknowledgement and file release without charging spill creation.
+func BenchmarkImageSplitReclaim(b *testing.B) {
+	if runtime.GOOS == "windows" {
+		b.Skip("requires unlink of open files")
+	}
+	dir := b.TempDir()
+	const prefix = 2 << 20
+	for _, n := range []int{0, 64 << 10} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			b.StopTimer()
+			s := ImageSplit{raw: make([]byte, 64<<10), windows: make([]splitWindow, 1), through: 2}
+			p := RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 1}, Offset: prefix}
+			b.ReportAllocs()
+			for range b.N {
+				f, err := os.CreateTemp(dir, "scratch")
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err = os.Remove(f.Name()); err != nil {
+					f.Close()
+					b.Fatal(err)
+				}
+				if _, err = f.WriteAt(s.raw[:cap(s.raw)], prefix); err != nil {
+					f.Close()
+					b.Fatal(err)
+				}
+				s.file = f
+				s.spilled.Store(true)
+				s.raw = s.raw[:cap(s.raw)]
+				s.tail = prefix + n
+				s.windows[0] = splitWindow{base: 1, end: uint64(s.tail)}
+				b.StartTimer()
+				s.Acknowledge(p)
+				b.StopTimer()
+				if s.file != nil || len(s.raw) != n {
+					s.Close()
+					b.Fatal("spill not reclaimed")
+				}
+			}
+		})
+	}
+}
