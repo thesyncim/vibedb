@@ -65,6 +65,7 @@ type Machine struct {
 	mutationPlan       []finalMutation
 	canonicalMutations canonicalMutationScratch
 	commandPlanScratch commandPlanScratch
+	intentScratch      intentWorkspace
 	// admitting is set, under mu, while AdmitCommandAt plans a command, with
 	// admissionClock the proposing leader's commit-clock estimate (zero when
 	// it gave none). Only admitOpenAtCapacity reads them; apply never does.

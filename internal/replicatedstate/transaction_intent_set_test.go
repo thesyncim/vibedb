@@ -75,3 +75,75 @@ func BenchmarkTransactionIntentRelease(b *testing.B) {
 		}
 	}
 }
+
+func TestIntentWorkspaceLifetime(t *testing.T) {
+	var w intentWorkspace
+	for _, count := range []int{256, 4096, 1, 256} {
+		plan := transactionCommandPlan{intentScratch: &w}
+		index := plan.intentRows(count, 1)
+		for i := range count {
+			var key [8]byte
+			binary.LittleEndian.PutUint64(key[:], uint64(i))
+			if n, err := index.remove(&plan, 1, key[:]); err != nil || n == 0 {
+				t.Fatal(i, n, err)
+			}
+		}
+		// Nested ownership may not recycle an outstanding plan.
+		other := transactionCommandPlan{intentScratch: &w}
+		second := other.intentRows(1, 1)
+		if _, err := second.remove(&other, 1, []byte("other")); err != nil {
+			t.Fatal(err)
+		}
+		for i, row := range plan.rows {
+			var key [8]byte
+			binary.LittleEndian.PutUint64(key[:], uint64(i))
+			want, _ := TransactionIntentStorageKey(1, key[:])
+			if !bytes.Equal(row.key, want[:]) {
+				t.Fatal(i)
+			}
+		}
+		plan.rows = plan.rows[:0]
+		w.release()
+		for _, row := range w.rows[:cap(w.rows)] {
+			if row.key != nil || row.value != nil {
+				t.Fatal("retained plan row")
+			}
+		}
+		if cap(w.data) > 64<<10 || cap(w.slots) > 512 || cap(w.rows) > 512 {
+			t.Fatal("oversized retained workspace")
+		}
+	}
+}
+
+func BenchmarkTransactionIntentWorkspace(b *testing.B) {
+	var w intentWorkspace
+	var keys [256][8]byte
+	for i := range keys {
+		binary.LittleEndian.PutUint64(keys[i][:], uint64(i))
+	}
+	b.ReportAllocs()
+	for pass := -1; pass < b.N; pass++ {
+		if pass == 0 {
+			b.ResetTimer()
+		}
+		for _, put := range []bool{true, false} {
+			plan := transactionCommandPlan{intentScratch: &w}
+			index := plan.intentRows(len(keys), 1)
+			for i := range keys {
+				raw := keys[i][:]
+				if put {
+					k, ok, err := index.reserve(plan.rows, 1, raw)
+					if err != nil || !ok {
+						b.Fatal(err)
+					}
+					if err = index.put(&plan, k[:], distributedtxn.ID{1}, 1, raw); err != nil {
+						b.Fatal(err)
+					}
+				} else if _, err := index.remove(&plan, 1, raw); err != nil {
+					b.Fatal(err)
+				}
+			}
+			w.release()
+		}
+	}
+}

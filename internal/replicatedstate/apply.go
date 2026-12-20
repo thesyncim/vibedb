@@ -544,10 +544,11 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		return clonePublication(m.publication), nil
 	}
 	if command.Kind() == replication.CommandTransaction {
+		defer m.intentScratch.release()
 		transactionPlan, planErr := m.planTransactionCommand(
 			command, meta.Index, m.state,
 			systemSnapshot, relationSnapshots,
-			entryCommitClock(m.state.CommitClock, meta), nil,
+			entryCommitClock(m.state.CommitClock, meta), nil, &m.intentScratch,
 		)
 		err = planErr
 		if err != nil {
@@ -1002,9 +1003,10 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		if admissionClock.Less(leaderClock) {
 			admissionClock = leaderClock
 		}
+		defer m.intentScratch.release()
 		transactionPlan, planErr := m.planTransactionCommand(
 			command, m.state.Applied+1, m.state,
-			systemBase, relationSnapshots, admissionClock, &m.commandPlanScratch,
+			systemBase, relationSnapshots, admissionClock, &m.commandPlanScratch, &m.intentScratch,
 		)
 		if planErr != nil {
 			if errors.Is(planErr, ErrAdmissionBound) {

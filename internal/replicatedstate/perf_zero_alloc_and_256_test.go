@@ -191,7 +191,7 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 				txPlan, err := m.planTransactionCommand(
 					cmd, entry.Meta.Index, working,
 					pointSnapshot{overlay: &batch.system}, planningSnapshots,
-					entryCommitClock(working.CommitClock, entry.Meta), &batch.plan, batch.excluded,
+					entryCommitClock(working.CommitClock, entry.Meta), &batch.plan, nil, batch.excluded,
 				)
 				if err != nil {
 					t.Fatal(err)

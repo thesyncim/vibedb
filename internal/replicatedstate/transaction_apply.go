@@ -59,9 +59,10 @@ type transactionStateDelta struct {
 }
 
 type transactionCommandPlan struct {
-	command commandPlan
-	delta   transactionStateDelta
-	rows    []transactionRowMutation
+	intentScratch *intentWorkspace
+	command       commandPlan
+	delta         transactionStateDelta
+	rows          []transactionRowMutation
 	// entryClock is the commit clock the entry applies at; a yes prepare vote
 	// records it as the participant's prepare timestamp.
 	entryClock hlc.Timestamp
@@ -88,6 +89,7 @@ func (m *Machine) planTransactionCommand(
 	relationSnapshots relationPointSnapshots,
 	entryClock hlc.Timestamp,
 	scratch *commandPlanScratch,
+	intents *intentWorkspace,
 	batchExcluded ...map[[transactionControlStorageKeyBytes]byte]struct{},
 ) (transactionCommandPlan, error) {
 	var excluded map[[transactionControlStorageKeyBytes]byte]struct{}
@@ -96,7 +98,7 @@ func (m *Machine) planTransactionCommand(
 	}
 	plan := transactionCommandPlan{command: commandPlan{
 		command: command, dataChainDigest: state.DataChainDigest,
-	}, entryClock: entryClock}
+	}, entryClock: entryClock, intentScratch: intents}
 	if scratch != nil {
 		clear(scratch.transactionRows)
 		scratch.transactionRows = scratch.transactionRows[:0]
@@ -498,13 +500,13 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		targetControl.Operation = distributedtxn.ReplicatedStagePrepareTargetPage
 		targetControl.Page = distributedtxn.TargetPage{Paged: true}
 		targetPlan, err = m.planTargetStagePage(
-			transactionCommandPlan{command: plan.command, entryClock: plan.entryClock}, command,
+			transactionCommandPlan{command: plan.command, entryClock: plan.entryClock, intentScratch: plan.intentScratch}, command,
 			targetControl, TransactionControl{}, false, applied, commandDigest, targetKey,
 			systemSnapshot, relationSnapshots, false,
 		)
 	} else {
 		targetPlan, err = m.planTargetStagePrepared(
-			transactionCommandPlan{command: plan.command, entryClock: plan.entryClock}, command,
+			transactionCommandPlan{command: plan.command, entryClock: plan.entryClock, intentScratch: plan.intentScratch}, command,
 			targetControl, applied, commandDigest, targetKey,
 			systemSnapshot, relationSnapshots,
 		)

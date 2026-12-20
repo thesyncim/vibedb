@@ -59,17 +59,54 @@ func (idx *intentIndex) insert(rows []transactionRowMutation, key []byte, offset
 	}
 }
 
+// One target plan owns this workspace under Machine.mu through admission
+// or synchronous persistence. Batch overlays have a different lifetime and
+// pass nil. Only the initial reservation survives a command. Additional
+// chunks and larger indexes are owned exclusively by the current plan.
+type intentWorkspace struct{ *intentBuffers }
+type intentBuffers struct {
+	rows   []transactionRowMutation
+	slots  []uint32
+	data   []byte
+	active bool
+}
+
+func (w *intentWorkspace) release() {
+	if w.intentBuffers == nil || !w.active {
+		return
+	}
+	// A refused vote can truncate plan.rows or fail partway through staging.
+	// Clear the entire reservation, including any abandoned prefix.
+	clear(w.rows)
+	w.active = false
+}
+
 type intentPlanner struct {
-	index intentIndex
-	tail  []byte
-	left  int
+	workspace *intentWorkspace
+	index     intentIndex
+	tail      []byte
+	left      int
 }
 
 // Page and whole-command transitions own the same row format. Bound the
 // initial row reservation even when thousands of mutations share one key.
 func (p *transactionCommandPlan) intentRows(count, relations int) intentPlanner {
-	p.rows = slices.Grow(p.rows, min(count, 256)+relations+1)
-	return intentPlanner{index: newIntentIndex(count), left: count}
+	n := min(count, 256)
+	rowCount := n + relations + 1
+	w := p.intentScratch
+	if w == nil || w.intentBuffers != nil && w.active || len(p.rows) != 0 {
+		p.rows = slices.Grow(p.rows, rowCount)
+		return intentPlanner{index: newIntentIndex(count), left: count}
+	}
+	if w.intentBuffers == nil {
+		w.intentBuffers = new(intentBuffers)
+	}
+	w.active = true
+	w.rows = slices.Grow(w.rows[:0], rowCount)[:rowCount]
+	p.rows = w.rows[:0:rowCount]
+	w.slots = slices.Grow(w.slots[:0], 2*n)[:2*n]
+	clear(w.slots)
+	return intentPlanner{index: intentIndex{seed: maphash.MakeSeed(), slots: w.slots}, left: count, workspace: w}
 }
 
 func (p *intentPlanner) reserve(rows []transactionRowMutation, relation replication.RelationID, raw []byte) ([transactionIntentKeyBytes]byte, bool, error) {
@@ -92,7 +129,18 @@ func (p *intentPlanner) reserve(rows []transactionRowMutation, relation replicat
 // distinct keys as they arrive, without scanning large command values.
 func (p *intentPlanner) take(n int) []byte {
 	if len(p.tail) < n {
-		p.tail = make([]byte, max(n, min(p.left, 256)*min(n, 256)))
+		size := max(n, min(p.left, 256)*min(n, 256))
+		if w := p.workspace; w != nil && size <= 64<<10 {
+			// A release may reuse a larger preparation buffer, but another
+			// chunk must never overwrite rows already emitted by this plan.
+			if cap(w.data) < size {
+				w.data = make([]byte, size)
+			}
+			p.tail = w.data
+			p.workspace = nil
+		} else {
+			p.tail = make([]byte, size)
+		}
 	}
 	row := p.tail[:n:n]
 	p.tail = p.tail[n:]
