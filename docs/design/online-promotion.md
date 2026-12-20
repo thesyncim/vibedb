@@ -28,9 +28,11 @@ reconnect. By default all three voters run on the candidate host. You can
   deletes on columnar tables use the same durable redo
   stream as row tables. The replicas keep their columnar layout. The
   final cut includes writes made after the last readiness check.
-- Opening the stream creates storage and a journal for each empty
-  columnar table. These files stay on disk even if you cancel promotion.
-  The first ordinary insert streams from the original seed.
+- Opening a live cursor creates storage and a journal for each empty
+  table, including row and columnar tables. This lets the first insert
+  stream from the original seed, even in a multi-table transaction.
+  Budget startup time and disk space for tables that may stay empty.
+  Their files remain on the source if you cancel promotion.
 - A direct multi-row `INSERT ... VALUES` can span journal batches.
   The source [stages the statement](../transactions.md#large-transactions)
   and sends the committed chunks together. Allow disk space for the
@@ -59,8 +61,7 @@ reconnect. By default all three voters run on the candidate host. You can
   The publisher checks the prepare against its decision in the same cut,
   then adjusts both generation numbers in the private frame. The source
   files stay unchanged. Missing or mismatched decisions require a fresh
-  seed. Open all participant tables before seeding. First use of a
-  previously unopened table can change the catalog layout.
+  seed. Adding a table after seeding still changes the catalog layout.
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with

@@ -296,7 +296,6 @@ func checkSplitTransaction(t *testing.T, both bool) {
 		txPair(t, db, -1)
 	} else {
 		execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
-		execSQL(t, db, "INSERT INTO other (id) VALUES (1)")
 	}
 	p, m, _ := streamPair(t, db)
 	base := p.Position()
@@ -339,4 +338,19 @@ func checkSplitTransaction(t *testing.T, both bool) {
 			}
 		}
 	}
+}
+
+func TestFirstRowInsertKeepsSeed(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL)")
+	execSQL(t, db, "CREATE INDEX by_kind ON items (kind)")
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
+	pos := step(t, p)
+	if pos.Base != base.Base || pos.End <= base.End || step(t, m) != pos {
+		t.Fatalf("first insert changed seed or lost mirror: %v -> %v", base, pos)
+	}
+	checkRows(t, m.root, base.String(), 0)
+	checkRows(t, m.root, pos.String(), 1)
 }

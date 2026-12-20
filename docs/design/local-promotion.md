@@ -43,7 +43,7 @@ users, grants and job history.
 - **Columnar tables.** Include `USING columnar` in the matching
   declaration. During [online promotion](online-promotion.md), ordinary
   writes stream incrementally from the first insert. Opening the stream
-  creates files for empty columnar tables. Direct inserts can span batches
+  creates files for all empty tables. Direct inserts can span batches
   and continue across a verified leaf split. A missing journal window
   or an untracked physical rewrite still requires a new image.
 - **Declarations.** Each `CREATE TABLE` you pass must state exactly the

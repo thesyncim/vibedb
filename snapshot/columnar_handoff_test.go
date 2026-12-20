@@ -162,11 +162,16 @@ func (m *mirrorIteration) close() {
 }
 
 func BenchmarkColumnarFirstInsertMirror(b *testing.B) {
-	b.Run("tail", func(b *testing.B) { benchmarkFirstMirror(b, false) })
-	b.Run("with-seed", func(b *testing.B) { benchmarkFirstMirror(b, true) })
+	b.Run("tail", func(b *testing.B) { benchmarkFirstMirror(b, false, " USING columnar") })
+	b.Run("with-seed", func(b *testing.B) { benchmarkFirstMirror(b, true, " USING columnar") })
 }
 
-func benchmarkFirstMirror(b *testing.B, includeSeed bool) {
+func BenchmarkRowFirstInsertMirror(b *testing.B) {
+	b.Run("tail", func(b *testing.B) { benchmarkFirstMirror(b, false, "") })
+	b.Run("with-seed", func(b *testing.B) { benchmarkFirstMirror(b, true, "") })
+}
+
+func benchmarkFirstMirror(b *testing.B, includeSeed bool, storage string) {
 	b.ReportAllocs()
 	reseeds := 0
 	for i := 0; i < b.N; i++ {
@@ -175,7 +180,7 @@ func benchmarkFirstMirror(b *testing.B, includeSeed bool) {
 			t := &mirrorIteration{TB: b}
 			defer t.close()
 			db := openSource(t, "local")
-			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL)"+storage)
 			if includeSeed {
 				b.StartTimer()
 			}

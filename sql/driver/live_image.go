@@ -70,9 +70,9 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	}
 	tables := make([]*durable.Table, 0, len(d.tables))
 	for name, t := range d.tables {
-		// Include empty columnar stores in the initial cut. Otherwise the
+		// Include every empty store in a live cursor’s initial cut. Otherwise the
 		// first insert publishes a new file outside the cursor's journal set.
-		if tail != nil && t.collection == nil && t.isColumnar() {
+		if tail != nil && t.collection == nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}

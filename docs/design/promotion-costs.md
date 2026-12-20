@@ -76,6 +76,27 @@ on an Apple M4 Max took 41.3 ms and 171 allocations per batch using
 `Next`, versus 6.35 ms and 99 allocations using `CatchUp`. These numbers
 cover downloading and syncing the mirror. They exclude Raft apply.
 
+## First insert into an empty row table
+
+Opening a live cursor now creates the files for empty row tables before
+copying the seed. A first insert used to replace the seed in every run.
+It now appends to the original seed in every run. One-off snapshots
+without a cursor still leave empty tables unmaterialized.
+
+| Median per operation | Before (386db4e57) | With empty row stores in the seed |
+| --- | ---: | ---: |
+| Insert and mirror | 154.1 ms | 14.0 ms |
+| Allocations | 2,271 | 122 |
+| Heap bytes allocated | 5,400,602 | 57,904 |
+| Insert and mirror including seed | 246.7 ms | 183.8 ms |
+| Allocations including seed | 4,328 | 3,158 |
+| Heap bytes allocated including seed | 5,719,690 | 5,414,261 |
+
+Run `BenchmarkRowFirstInsertMirror` with the same setup as the columnar
+benchmark below. The row benchmark uses a single table with a primary key.
+The total includes creating and copying the files, even though a table
+that never receives an insert would previously have needed neither.
+
 ## First insert into an empty columnar table
 
 Run `BenchmarkColumnarFirstInsertMirror` in `./snapshot` with
