@@ -245,6 +245,15 @@ func TestJournalCheckpointResume(t *testing.T) {
 	if err := c.VisitCheckpoint(m.root, first, last, &retry, func(string, []storeio.RecoveryBatchEntry) error { return failure }); !errors.Is(err, failure) || retry != saved {
 		t.Fatal("advanced failed cut", err)
 	}
+	if c.log.pos != first || journalCheckpoint(first, c.marker) != saved {
+		t.Fatal("failed visitor advanced the reader")
+	}
+	file := c.log.f
+	count = 0
+	if err := c.VisitCheckpoint(m.root, first, last, &retry, visit); err != nil || count != 2 || c.log.f != file || retry != journalCheckpoint(last, c.marker) {
+		t.Fatal("failed to retry on the existing descriptor", count, err)
+	}
+	retry = saved
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -271,5 +280,31 @@ func BenchmarkJournalCheckpoint(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkJournalVisitorRetry(b *testing.B) {
+	db := twoTableDB(b)
+	p, m, _ := streamPair(b, db)
+	base := p.Position()
+	txPair(b, db, 2)
+	step(b, p)
+	first := step(b, m)
+	txPair(b, db, 3)
+	step(b, p)
+	last := step(b, m)
+	var c JournalChanges
+	defer c.Close()
+	var checkpoint dbimage.JournalCheckpoint
+	if err := c.VisitCheckpoint(m.root, base, first, &checkpoint, func(string, []storeio.RecoveryBatchEntry) error { return nil }); err != nil {
+		b.Fatal(err)
+	}
+	failure := errors.New("visitor retry")
+	reject := func(string, []storeio.RecoveryBatchEntry) error { return failure }
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := c.VisitCheckpoint(m.root, first, last, &checkpoint, reject); err != failure {
+			b.Fatal(err)
+		}
 	}
 }

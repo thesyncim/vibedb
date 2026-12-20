@@ -193,6 +193,11 @@ copies all its chunks in one cut so a restore never exposes part of the
 statement. Once the cursor acknowledges that cut, `Next` can again return
 individual columnar commits.
 
+If a `JournalChanges` visitor rejects a frame, the reader restores the
+starting position and transaction marker together. Retry the full interval.
+Keep visitor effects private until the call succeeds, since earlier rows
+can be delivered again.
+
 The cursor keeps positions per table and reuses record buffers. If the
 next append would make the group exceed 45,043 sectors of 512 bytes,
 the publisher tries to pack completed journal appends in place. It keeps

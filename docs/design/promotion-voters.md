@@ -26,6 +26,8 @@ There is no automatic replacement of a lost voter disk.
   account with a private workspace at the same absolute path on each host.
   The candidate needs space for the source image and all three seed copies.
   Each other host needs space for its voter and incoming seed.
+- Use canonical IPv4 addresses and decimal ports without leading zeros.
+  The manifest validator checks all endpoints against one placement.
 - Pick a distinct private IPv4 address per host and six consecutive TCP
   ports per address. Permit the three hosts to reach one another. Starting
   at the configured port, listeners serve Raft peers, native shard traffic,

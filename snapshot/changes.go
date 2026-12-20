@@ -197,6 +197,16 @@ func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {
 			return err
 		}
 	}
+	// A visitor can reject a cut after earlier frames changed both the
+	// position and the transaction marker. Keep the verified prefix and
+	// open descriptors for retry. The next visit seeks to this position.
+	marker := c.marker
+	complete := false
+	defer func() {
+		if !complete {
+			c.log.pos, c.marker = from, marker
+		}
+	}()
 	var decisions storeio.ImageDecisions
 	for c.log.pos.End < to.End {
 		if e = c.log.read(f); e != nil {
@@ -277,6 +287,7 @@ func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {
 	if c.log.pos != to {
 		return errWAL
 	}
+	complete = true
 	return nil
 }
 func (c *JournalChanges) deliver(name, data []byte, decisions *storeio.ImageDecisions, visit JournalVisitor) error {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -499,7 +500,23 @@ func verifyMember(src sqldriver.ImageTable, name, member string, image dbimage.F
 		if e != nil {
 			return e
 		}
-		return errors.Join(storeio.ValidateInlineSuperblockForRecovery(f, m.Root, make([]byte, m.Root.State.MaxPageSize)), f.Close())
+		return errors.Join(verifyPromotionRoot(f, m.Root), f.Close())
 	}
 	return errors.New("missing promoted table root")
+}
+
+// Validation is synchronous. Borrow the same scratch used by image transfers
+// and never retain an oversized page in the shared pool.
+func verifyPromotionRoot(f *os.File, root storeio.InlineSuperblock) error {
+	size := root.State.MaxPageSize
+	if size > storeio.MaxPhysicalPageSize {
+		return storeio.ErrSuperblockCorrupt
+	}
+	if size > imageblock.Size {
+		return storeio.ValidateInlineSuperblockForRecovery(f, root, make([]byte, size))
+	}
+	block := imageblock.Borrow()
+	err := storeio.ValidateInlineSuperblockForRecovery(f, root, block[:size])
+	block.Release()
+	return err
 }

@@ -30,30 +30,53 @@ import (
 const voterEnv = "VIBEDB_PROMOTION_VOTERS"
 const launchEnv = "VIBEDB_PROMOTION_LAUNCHER"
 
+type voterPlacement [3]netip.AddrPort
+
+// netip accepts zero-padded ports. The manifest uses canonical addresses
+// as identities, so reject aliases before comparing parsed endpoints.
+func canonicalVoterEndpoint(s string) (netip.AddrPort, bool) {
+	addr, err := netip.ParseAddrPort(s)
+	if err != nil || !addr.Addr().Is4() {
+		return netip.AddrPort{}, false
+	}
+	var buf [21]byte
+	return addr, string(addr.AppendTo(buf[:0])) == s
+}
+
 func promotionHosts() ([3]string, error) {
+	hosts, _, err := readVoterPlacement()
+	return hosts, err
+}
+
+func readVoterPlacement() ([3]string, voterPlacement, error) {
 	var hosts [3]string
+	var placement voterPlacement
 	raw := os.Getenv(voterEnv)
 	if raw == "" {
-		return hosts, nil
+		return hosts, placement, nil
 	}
-	parts := strings.Split(raw, ",")
-	if len(parts) != 3 || !filepath.IsAbs(os.Getenv(launchEnv)) {
-		return hosts, errors.New("expected three private voter IP:port pairs and an absolute launcher path")
+	if !filepath.IsAbs(os.Getenv(launchEnv)) {
+		return hosts, placement, errors.New("expected an absolute launcher path")
 	}
-	for i, v := range parts {
-		addr, e := netip.ParseAddrPort(v)
-		if e != nil || !addr.Addr().Is4() || !addr.Addr().IsPrivate() || addr.Port() < 1024 || addr.Port() > 65530 || addr.String() != v {
-			return hosts, errors.New("invalid promotion voter address")
+	for i := range hosts {
+		v, rest, more := strings.Cut(raw, ",")
+		if more != (i < len(hosts)-1) {
+			return hosts, placement, errors.New("expected three private voter IP:port pairs")
 		}
-		for _, p := range hosts[:i] {
-			if netip.MustParseAddrPort(p).Addr() == addr.Addr() {
-				return hosts, errors.New("duplicate promotion voter host")
+		addr, ok := canonicalVoterEndpoint(v)
+		if !ok || !addr.Addr().IsPrivate() || addr.Port() < 1024 || addr.Port() > 65530 {
+			return hosts, placement, errors.New("invalid promotion voter address")
+		}
+		for _, p := range placement[:i] {
+			if p.Addr() == addr.Addr() {
+				return hosts, placement, errors.New("duplicate promotion voter host")
 			}
 		}
-		hosts[i] = v
+		hosts[i], placement[i], raw = v, addr, rest
 	}
-	return hosts, nil
+	return hosts, placement, nil
 }
+
 func voterAddress(base string, offset int) string {
 	addr := netip.MustParseAddrPort(base)
 	return netip.AddrPortFrom(addr.Addr(), addr.Port()+uint16(offset)).String()
@@ -61,25 +84,26 @@ func voterAddress(base string, offset int) string {
 func physicalAddressValidator(root string) func(string) bool {
 	if os.Getenv(voterEnv) != "" {
 		if j, err := dbimage.ReadJob(root); err == nil && j.Online != "" {
-			return validDevPhysicalAddress
+			_, placement, err := readVoterPlacement()
+			if err == nil {
+				return placement.allows
+			}
 		}
 	}
 	return validDevLoopbackAddress
 }
 
-func validDevPhysicalAddress(s string) bool {
+func (placement voterPlacement) allows(s string) bool {
 	if validDevLoopbackAddress(s) {
 		return true
 	}
-	hosts, e := promotionHosts()
-	if e != nil || hosts[0] == "" {
+	addr, ok := canonicalVoterEndpoint(s)
+	if !ok {
 		return false
 	}
-	for _, base := range hosts {
-		for j := range 6 {
-			if voterAddress(base, j) == s {
-				return true
-			}
+	for _, base := range placement {
+		if base.Addr() == addr.Addr() && addr.Port() >= base.Port() && addr.Port()-base.Port() < 6 {
+			return true
 		}
 	}
 	return false

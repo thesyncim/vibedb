@@ -323,7 +323,17 @@ func TestVoterHostValidation(t *testing.T) {
 	if physicalAddressValidator(t.TempDir())("10.1.1.2:2005") {
 		t.Fatal("unrelated cluster admitted private address")
 	}
-	if !validDevPhysicalAddress("10.1.1.2:2005") || validDevPhysicalAddress("10.1.1.2:2006") {
+	_, placement, err := readVoterPlacement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(voterEnv, "10.1.1.1:2000,10.1.1.2:3000,10.1.1.4:2000")
+	for _, invalid := range []string{"10.1.1.2:02005", "10.1.1.2:1999", "10.1.1.2:3000", "10.1.1.4:2000", "10.1.1.2:2006"} {
+		if placement.allows(invalid) {
+			t.Fatal(invalid)
+		}
+	}
+	if !placement.allows("10.1.1.2:2005") || !placement.allows("127.0.0.1:2006") {
 		t.Fatal("voter port bounds")
 	}
 }
@@ -480,4 +490,31 @@ func promotionTestOwner(t *testing.T, root string) string {
 		t.Fatal(job.Phase, e)
 	}
 	return job.ID
+}
+
+func BenchmarkVoterPlacementValidation(b *testing.B) {
+	b.Setenv(launchEnv, "/run/launch")
+	b.Setenv(voterEnv, "10.1.1.1:2000,10.1.1.2:3000,10.1.1.3:65530")
+	hosts, err := promotionHosts()
+	if err != nil {
+		b.Fatal(err)
+	}
+	var listeners [18]string
+	for i, base := range hosts {
+		for offset := range 6 {
+			listeners[i*6+offset] = voterAddress(base, offset)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, placement, err := readVoterPlacement()
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, listener := range listeners {
+			if !placement.allows(listener) {
+				b.Fatal(listener)
+			}
+		}
+	}
 }
