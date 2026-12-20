@@ -431,7 +431,7 @@ func (s *Statement) havingColumn(e *sqlast.Expr) (int, error) {
 			}
 			physical++
 		}
-		s.q.columns = append(s.q.columns, Column{agg: agg, spec: spec, header: spec})
+		s.q.columns = append(s.q.columns, Column{agg: agg, spec: spec, header: spec, argType: pathSQLType(e.Path)})
 		return physical, nil
 	}
 	if e.Column >= 0 {
@@ -444,7 +444,7 @@ func (s *Statement) havingColumn(e *sqlast.Expr) (int, error) {
 			return i, nil
 		}
 	}
-	s.q.columns = append(s.q.columns, Column{agg: agg, spec: spec, header: spec})
+	s.q.columns = append(s.q.columns, Column{agg: agg, spec: spec, header: spec, argType: pathSQLType(e.Path)})
 	return len(s.q.columns) - 1, nil
 }
 

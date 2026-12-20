@@ -1,5 +1,7 @@
 package query
 
+import sqlast "github.com/thesyncim/vibedb/sql"
+
 // A Column is one entry in a SELECT list: either a projection of a JSON path
 // or an aggregate over one. Columns are plain values built by the constructors
 // below and handed to Select; they carry no compiled state until the query
@@ -10,6 +12,10 @@ type Column struct {
 	header          string
 	semanticOnly    bool // validates SQL shape without materializing a value
 	cardinalityOnly bool // emits one payload-free NULL cell per source row
+	// argType is the reduction argument's static SQL type. It fixes the
+	// result type as PostgreSQL does: SUM and AVG of a float are float8,
+	// AVG of an integer or numeric is numeric.
+	argType sqlast.SQLType
 }
 
 // aggKind names a column's reduction, or aggNone for a plain projection.

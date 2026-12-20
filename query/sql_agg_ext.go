@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
-	"math/big"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -31,6 +30,7 @@ type extAggColumnSpec struct {
 	subscript     int // 1-based PostgreSQL array subscript (0 = none)
 	wholeRowCols  []int
 	wholeRowNames []string
+	argType       sqlast.SQLType // the argument path's static type
 }
 
 type extAggOrderSpec struct {
@@ -644,17 +644,16 @@ type extAggElemNode struct {
 // extAggState holds one aggregate accumulator for one group. The zero value is
 // a valid empty accumulator so clear(ext.states) resets all groups in bulk.
 type extAggState struct {
-	count    int64
-	intSum   int64
-	ratSum   *big.Rat
+	count int64
+	// num accumulates SUM and AVG exactly, with the inputs' largest display
+	// scale, exactly as the ordinary aggregate path does.
+	num      aggAcc
 	minCell  Cell
 	maxCell  Cell
 	strHead  uint32 // 1-based index into strNodes; 0 = empty
 	strTail  uint32
 	elemHead uint32 // 1-based index into elemNodes; 0 = empty
 	elemTail uint32
-	hasNum   bool
-	useRat   bool
 	hasMin   bool
 	hasMax   bool
 	boolVal  bool
@@ -692,9 +691,12 @@ type statementExtAgg struct {
 	sortScratch   []uint32
 	finalCells    []Cell
 	surviving     []int32
-	ratScratch    big.Rat
-	ratDivScratch big.Rat
-	result        Result
+	// numeric, numBudget and numLease print SUM and AVG with PostgreSQL's
+	// numeric scale under the execution's AggregateBytes.
+	numeric   sqlScalarDecimal
+	numBudget aggregateBudget
+	numLease  aggregateLease
+	result    Result
 }
 
 func (ext *statementExtAgg) release() {
@@ -1004,6 +1006,7 @@ func prepareExtendedAggregateStatement(
 				}
 			}
 			if !wholeRowHandled && aggPath != nil {
+				spec.argType = aggPath.Type
 				spec.inputCol = len(inputTree.Columns)
 				inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
 			}
@@ -1284,6 +1287,12 @@ func (s *Statement) runExtAggIntoFrame(
 		ext.resetExecution()
 	}
 
+	aggregateBytes, err := normalizeAggregateBytes(e.Options)
+	if err != nil {
+		return Cursor{}, 0, err
+	}
+	ext.numBudget.begin(aggregateBytes)
+	ext.numLease = aggregateLease{}
 	ext.inExec.Options = e.Options
 	ext.inExec.Options.ResultRows = -1
 	inByteLimit := budget.remaining()
@@ -1451,7 +1460,10 @@ func (s *Statement) runExtAggIntoFrame(
 			case sqlast.AggCount:
 				st.count++
 			case sqlast.AggSum, sqlast.AggAvg:
-				ext.accumulateNumber(st, cell)
+				if err := ext.accumulateNumber(st, cell); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
 			case sqlast.AggMin:
 				if !st.hasMin || compareExtAggCells(cell, st.minCell) < 0 {
 					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
@@ -1613,7 +1625,11 @@ func (s *Statement) runExtAggIntoFrame(
 			}
 			st := &ext.states[base+i]
 			beforeArena := len(ext.valArena)
-			row[i] = ext.finalizeState(sp, st)
+			row[i], err = ext.finalizeCell(sp, st)
+			if err != nil {
+				releaseAll()
+				return Cursor{}, 0, err
+			}
 			if added := int64(len(ext.valArena) - beforeArena); added > 0 {
 				if err := reserveExtIntermediate(budget, &charged, "extended aggregate finalized values", added); err != nil {
 					releaseAll()
@@ -1783,83 +1799,61 @@ func (s *Statement) runExtAggIntoFrame(
 	return cur, retained, nil
 }
 
-func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) {
+func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) error {
 	if cell.Type() != TypeNumber {
-		return
+		return nil
 	}
-	if !st.useRat {
-		if iv, ok := cell.Int64(); ok {
-			sum := st.intSum + iv
-			if (iv > 0 && sum < st.intSum) || (iv < 0 && sum > st.intSum) {
-				// Signed int64 overflow: promote to exact big.Rat.
-				st.ratSum = new(big.Rat).SetInt64(st.intSum)
-				st.useRat = true
-				ext.ratScratch.SetInt64(iv)
-				st.ratSum.Add(st.ratSum, &ext.ratScratch)
-			} else {
-				st.intSum = sum
-			}
-			st.count++
-			st.hasNum = true
-			return
+	value := scalar{kind: kindNumber}
+	if cell.raw != nil {
+		value.num, value.raw = cell.raw, cell.raw
+		if iv, ok := parseExactInt64JSON(cell.raw); ok {
+			value.isInt, value.ival = true, iv
 		}
-	}
-	// Exact rational fallback for fractional or out-of-range numbers.
-	if iv, ok := cell.Int64(); ok {
-		ext.ratScratch.SetInt64(iv)
+	} else if iv, ok := cell.Int64(); ok {
+		value.isInt, value.ival = true, iv
 	} else {
-		var scratch [64]byte
-		raw := cell.Payload()
-		if raw == nil {
-			raw = cell.AppendJSON(scratch[:0])
-		}
-		if _, ok := ext.ratScratch.SetString(byteview.String(raw)); !ok {
-			return
-		}
+		var spelled [32]byte
+		value.num = cell.AppendJSON(spelled[:0])
+		value.raw = value.num
+		return st.num.accumulateNumber(aggSum, value, &ext.numBudget)
 	}
-	if !st.useRat {
-		st.ratSum = new(big.Rat)
-		if st.hasNum {
-			st.ratSum.SetInt64(st.intSum)
+	return st.num.accumulateNumber(aggSum, value, &ext.numBudget)
+}
+
+// finalizeCell produces one group's aggregate value. SUM and AVG are
+// numeric, printed with PostgreSQL's scale like every other aggregate path.
+func (ext *statementExtAgg) finalizeCell(sp *extAggColumnSpec, st *extAggState) (Cell, error) {
+	if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && sp.argType.IsFloat() {
+		if !st.num.hasNumber() {
+			return NullCell(), nil
 		}
-		st.useRat = true
+		if err := ext.numeric.loadAcc(&st.num, &ext.numBudget); err != nil {
+			return Cell{}, err
+		}
+		sum, err := ext.numeric.float64Value(&ext.numeric.a, ext.numeric.leftScale)
+		if err != nil {
+			return Cell{}, err
+		}
+		if sp.agg == sqlast.AggAvg {
+			sum /= float64(aggInputCount(&st.num))
+		}
+		return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
 	}
-	st.ratSum.Add(st.ratSum, &ext.ratScratch)
-	st.count++
-	st.hasNum = true
+	if sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg {
+		var cell Cell
+		var err error
+		ext.valArena, cell, err = numericAggregateCell(
+			&ext.numeric, &st.num, sp.agg == sqlast.AggAvg, ext.valArena, &ext.numLease, &ext.numBudget,
+		)
+		return cell, err
+	}
+	return ext.finalizeState(sp, st), nil
 }
 
 func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState) Cell {
 	switch sp.agg {
 	case sqlast.AggCount:
 		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.count)}
-	case sqlast.AggSum:
-		if !st.hasNum {
-			return NullCell()
-		}
-		if !st.useRat {
-			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.intSum)}
-		}
-		return ratToCellInto(st.ratSum, &ext.valArena)
-	case sqlast.AggAvg:
-		if !st.hasNum || st.count == 0 {
-			return NullCell()
-		}
-		if !st.useRat {
-			if st.intSum%st.count == 0 {
-				return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.intSum / st.count)}
-			}
-			const exactFloatIntLimit = int64(1) << 53
-			if st.intSum >= -exactFloatIntLimit && st.intSum <= exactFloatIntLimit && st.count <= exactFloatIntLimit {
-				f := float64(st.intSum) / float64(st.count)
-				return Cell{kind: TypeNumber, word: math.Float64bits(f)}
-			}
-			ext.ratScratch.SetFrac64(st.intSum, st.count)
-			return ratToCellInto(&ext.ratScratch, &ext.valArena)
-		}
-		ext.ratDivScratch.SetInt64(st.count)
-		ext.ratScratch.Quo(st.ratSum, &ext.ratDivScratch)
-		return ratToCellInto(&ext.ratScratch, &ext.valArena)
 	case sqlast.AggMin:
 		if !st.hasMin {
 			return NullCell()
@@ -2301,21 +2295,6 @@ func resolveExtAggIntOperand(op *sqlast.Operand, args []any) (int, error) {
 		}
 	}
 	return 0, nil
-}
-
-func ratToCellInto(r *big.Rat, arena *[]byte) Cell {
-	if r.IsInt() {
-		num := r.Num()
-		if num.IsInt64() {
-			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(num.Int64())}
-		}
-		start := len(*arena)
-		*arena = num.Append(*arena, 10)
-		raw := (*arena)[start:len(*arena):len(*arena)]
-		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
-	}
-	f, _ := r.Float64()
-	return Cell{kind: TypeNumber, word: math.Float64bits(f)}
 }
 
 func compareExtAggCells(a, b Cell) int {

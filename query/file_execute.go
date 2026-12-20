@@ -2343,6 +2343,7 @@ func mergeAggs(
 		}
 		switch columns[i].agg {
 		case aggSum, aggAvg:
+			d.noteScale(s.dscale)
 			if d.flags&aggFlagOverflow == 0 && s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineSum != 0 {
 				if err := d.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
 					return err
@@ -2351,14 +2352,12 @@ func mergeAggs(
 					d.flags |= aggFlagInlineSum
 					d.smallCoeff = s.smallCoeff
 					d.smallScale = s.smallScale
-					d.digits = s.digits
 					d.numN = s.numN
 					continue
 				}
 				if sum, scale, ok := addSmallDecimals(d.smallCoeff, d.smallScale, s.smallCoeff, s.smallScale); ok {
 					d.smallCoeff = sum
 					d.smallScale = scale
-					d.digits = int32(intDigits64(sum))
 					d.numN += s.numN
 					continue
 				}
@@ -2684,6 +2683,7 @@ func appendSpillRow(dst []byte, r fileRow) []byte {
 
 func appendSpillAgg(dst []byte, a aggAcc, numScratch *[]byte) []byte {
 	dst = binary.AppendVarint(dst, int64(a.count))
+	dst = binary.AppendUvarint(dst, uint64(a.dscale))
 	if a.flags&aggFlagOverflow == 0 {
 		if a.flags&aggFlagInlineSum != 0 {
 			dst = append(dst, spillAggModeInline)
@@ -2971,7 +2971,14 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 	if count < 0 || int64(int(count)) != count {
 		return aggAcc{}, fmt.Errorf("%w: negative aggregate count", ErrSpillCorrupt)
 	}
-	out := aggAcc{count: int(count)}
+	dscale, err := d.readUvarint()
+	if err != nil {
+		return aggAcc{}, err
+	}
+	if dscale > math.MaxInt32 {
+		return aggAcc{}, fmt.Errorf("%w: aggregate display scale out of range", ErrSpillCorrupt)
+	}
+	out := aggAcc{count: int(count), dscale: int32(dscale)}
 	mode, err := d.readByte()
 	if err != nil {
 		return aggAcc{}, err
@@ -3004,7 +3011,6 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 		out.numN = int(numN)
 		out.smallCoeff = smallCoeff
 		out.smallScale = smallScale
-		out.digits = int32(intDigits64(smallCoeff))
 		out.flags = aggFlagInlineSum
 		return out, nil
 	case spillAggModeInlineExtreme:

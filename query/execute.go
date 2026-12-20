@@ -245,7 +245,10 @@ type Workspace struct {
 
 	aggregateBudget aggregateBudget
 	aggregateOut    []byte
-	aggregateLease  aggregateLease
+	// numeric is the decimal scratch for exact SUM and AVG output, allocated
+	// on first use so plans without them pay one pointer.
+	numeric        *sqlScalarDecimal
+	aggregateLease aggregateLease
 }
 
 func (w *Workspace) activeHeapWorkBudget() *heapWorkBudget {
@@ -2161,9 +2164,17 @@ func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, groupScal
 		case aggCount:
 			cell = w.countCell(accs[c].count)
 		case aggSum:
-			cell, err = w.exactSumCell(&accs[c])
+			if col.argType.IsFloat() {
+				cell, err = w.floatSumCell(&accs[c], false)
+			} else {
+				cell, err = w.exactSumCell(&accs[c])
+			}
 		case aggAvg:
-			cell, err = w.exactAverageCell(&accs[c])
+			if col.argType.IsFloat() {
+				cell, err = w.floatSumCell(&accs[c], true)
+			} else {
+				cell, err = w.exactAverageCell(&accs[c])
+			}
 		case aggMin, aggMax:
 			cell = accs[c].extremeCell()
 		}

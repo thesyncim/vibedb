@@ -195,8 +195,8 @@ func TestSelectDelegatesFullSQLQuerySurface(t *testing.T) {
 	}
 
 	var (
-		kind                      string
-		count, sum, avg, min, max int64
+		kind, avg            string // AVG is numeric, as in PostgreSQL
+		count, sum, min, max int64
 	)
 	if err := db.QueryRow(`
 		SELECT kind, COUNT(*), SUM(n), AVG(n), MIN(n), MAX(n)
@@ -207,9 +207,9 @@ func TestSelectDelegatesFullSQLQuerySurface(t *testing.T) {
 		LIMIT 1`).Scan(&kind, &count, &sum, &avg, &min, &max); err != nil {
 		t.Fatal(err)
 	}
-	if kind != "x" || count != 2 || sum != 4 || avg != 2 || min != 1 || max != 3 {
+	if kind != "x" || count != 2 || sum != 4 || avg != "2.0000000000000000" || min != 1 || max != 3 {
 		t.Fatalf(
-			"aggregate row = (%q,%d,%d,%d,%d,%d), want (x,2,4,2,1,3)",
+			"aggregate row = (%q,%d,%d,%s,%d,%d), want (x,2,4,2.0000000000000000,1,3)",
 			kind, count, sum, avg, min, max)
 	}
 }

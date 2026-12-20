@@ -1394,6 +1394,7 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 		}
 		s.q.columns = append(s.q.columns, Column{
 			agg: aggKind(dep.agg), spec: dep.spec, header: header,
+			argType: pathSQLType(dep.path),
 		})
 	}
 	semanticAggregate := false

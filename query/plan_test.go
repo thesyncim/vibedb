@@ -58,7 +58,9 @@ func TestPreparedQueryUnifiesBuilderAndSQL(t *testing.T) {
 	want := []OutputColumn{
 		{Header: "bucket", Ordinal: 0, Reduction: ReductionNone, Type: TypeAny},
 		{Header: "count(*)", Ordinal: 1, Reduction: ReductionCount, Type: TypeNumber},
-		{Header: "sum(score)", Ordinal: 2, Reduction: ReductionSum, Type: TypeNumber},
+		// SUM over an untyped path is numeric, as PostgreSQL resolves it.
+		{Header: "sum(score)", Ordinal: 2, Reduction: ReductionSum, Type: TypeNumber,
+			Representation: OutputSQLNumeric},
 	}
 	if len(schema) != len(want) {
 		t.Fatalf("schema length = %d, want %d", len(schema), len(want))

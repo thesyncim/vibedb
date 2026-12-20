@@ -208,11 +208,11 @@ func TestColumnBatchAggregateInt64OverflowExactFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("exact_34_digit_avg_precision", func(t *testing.T) {
+	t.Run("avg_uses_numeric_division_scale", func(t *testing.T) {
 		docs := []string{`{"n":1}`, `{"n":0}`, `{"n":0}`}
 		seg := buildColumnBatchTestSegment(t, docs)
 		got := runSQLSingleRow(t, FromSegment(seg), `SELECT AVG(n) FROM docs`)
-		want := "0." + strings.Repeat("3", averageDigits)
+		want := "0." + strings.Repeat("3", 20) // PostgreSQL 16 avg(1, 0, 0)
 		if got[0] != want {
 			t.Fatalf("AVG(1,0,0) = %s, want %s", got[0], want)
 		}
@@ -539,5 +539,59 @@ func TestColumnBatchAccumulateNonAscendingAndDuplicateSelection(t *testing.T) {
 				t.Fatalf("COUNT = %d, want %d", got, tc.wantCnt)
 			}
 		})
+	}
+}
+
+// TestNumericAggregateScaleAcrossSegmentsAndReuse checks PostgreSQL's SUM
+// and AVG display scale through columnbatch segments, grouped and FILTER
+// aggregation, and an Exec reused for integer input after decimal input:
+// a stale display scale would print 3 as 3.00.
+func TestNumericAggregateScaleAcrossSegmentsAndReuse(t *testing.T) {
+	decimals := buildColumnBatchTestSegment(t, []string{
+		`{"g":1,"n":1.50}`, `{"g":1,"n":2.250}`, `{"g":2,"n":2.25}`,
+	})
+	integers := buildColumnBatchTestSegment(t, []string{
+		`{"g":1,"n":1}`, `{"g":1,"n":2}`, `{"g":2,"n":3}`,
+	})
+	for _, tc := range []struct {
+		sql           string
+		decimal, ints string
+	}{
+		{`SELECT SUM(n), AVG(n) FROM docs`,
+			"6.000|2.0000000000000000", "6|2.0000000000000000"},
+		{`SELECT g, SUM(n), AVG(n) FROM docs GROUP BY g ORDER BY g`,
+			"1|3.750|1.8750000000000000;2|2.25|2.2500000000000000",
+			"1|3|1.5000000000000000;2|3|3.0000000000000000"},
+		{`SELECT SUM(n) FILTER (WHERE g = 1), AVG(n) FILTER (WHERE g = 1) FROM docs`,
+			"3.750|1.8750000000000000", "3|1.5000000000000000"},
+	} {
+		stmt, err := PrepareStatement(tc.sql)
+		if err != nil {
+			t.Fatalf("PrepareStatement(%q): %v", tc.sql, err)
+		}
+		var exec Exec
+		for _, run := range []struct {
+			src  *store.Segment
+			want string
+		}{{decimals, tc.decimal}, {integers, tc.ints}, {decimals, tc.decimal}} {
+			cur, err := stmt.RunInto(&exec, FromSegment(run.src), nil)
+			if err != nil {
+				t.Fatalf("RunInto(%q): %v", tc.sql, err)
+			}
+			width := strings.Count(tc.decimal, "|")/(strings.Count(tc.decimal, ";")+1) + 1
+			var rows []string
+			for _, row := range collectCursorMatrix(t, &cur, width) {
+				var cells []string
+				for _, cell := range row {
+					cells = append(cells, string(cell.JSON()))
+				}
+				rows = append(rows, strings.Join(cells, "|"))
+			}
+			if got := strings.Join(rows, ";"); got != run.want {
+				t.Fatalf("%s = %s, want %s", tc.sql, got, run.want)
+			}
+		}
+		exec.Release()
+		stmt.Release()
 	}
 }

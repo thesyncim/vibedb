@@ -224,12 +224,12 @@ func TestExtAggDecimalsAndExactCompare(t *testing.T) {
 	if f, ok := rows[0][4].Float64(); !ok || f != 100 {
 		t.Fatalf("b MAX got (%v, %v), want 100", f, ok)
 	}
-	// a: sum=13 (exact int!), avg=3.25, min=-0.75, max=10
+	// a: sum=13.00 (numeric keeps the widest input scale), avg=3.25, min=-0.75, max=10
 	if txt, _ := rows[1][0].Text(); txt != "a" {
 		t.Fatalf("row 1 group got %q, want a", txt)
 	}
-	if iv, ok := rows[1][1].Int64(); !ok || iv != 13 {
-		t.Fatalf("a SUM got (%d, %v), want (13, true)", iv, ok)
+	if got := string(rows[1][1].JSON()); got != "13.00" {
+		t.Fatalf("a SUM got %s, want 13.00", got)
 	}
 	if f, ok := rows[1][2].Float64(); !ok || f != 3.25 {
 		t.Fatalf("a AVG got (%v, %v), want 3.25", f, ok)

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -17,20 +18,13 @@ import (
 )
 
 const (
-	// exactAverageDigits matches query/aggregate.go's IEEE 754 decimal128
-	// significant-digit precision for AVG(x).
-	exactAverageDigits = 34
-	// maxFixedAVGJSON matches query/aggregate.go's maxFixedAggregateJSON threshold
-	// before switching from fixed-point to scientific JSON notation.
-	maxFixedAVGJSON = int64(4096)
+// exactAverageDigits matches query/aggregate.go's IEEE 754 decimal128
+// significant-digit precision for AVG(x).
+// maxFixedAVGJSON matches query/aggregate.go's maxFixedAggregateJSON threshold
+// before switching from fixed-point to scientific JSON notation.
 )
 
-var (
-	avgBigOne  = big.NewInt(1)
-	avgBigTwo  = big.NewInt(2)
-	avgBigFive = big.NewInt(5)
-	avgBigTen  = big.NewInt(10)
-)
+var ()
 
 // preparedLimitOffsetPlan holds the compile-once shard SQL rewrite for a
 // multi-shard non-aggregate SELECT carrying OFFSET (with or without LIMIT).
@@ -439,10 +433,8 @@ func finalizeAVGColumnsAndRows(
 	return outCols, rows, nil
 }
 
-// computeExactAVGCell computes exact decimal AVG = SUM / COUNT matching
-// query/aggregate.go's exactAverageCell (exact finite decimal up to 34
-// significant digits, else 34-significant-digit round-half-to-even; fixed-point
-// JSON up to 4096 bytes, else scientific notation).
+// computeExactAVGCell computes AVG = SUM / COUNT exactly as one node's
+// query.Workspace prints it: PostgreSQL's numeric_div with select_div_scale.
 func computeExactAVGCell(
 	sumCell, countCell shardservice.Cell,
 	maxBytes uint64,
@@ -454,7 +446,7 @@ func computeExactAVGCell(
 	if maxBytes != 0 && uint64(len(cntBytes)) > maxBytes {
 		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
 	}
-	cntSmall, cntIsSmall, cntBig, err := parseExactNonNegativeCount(cntBytes)
+	cntSmall, cntIsSmall, _, err := parseExactNonNegativeCount(cntBytes)
 	if err != nil {
 		return shardservice.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
@@ -472,371 +464,21 @@ func computeExactAVGCell(
 		return shardservice.Cell{}, fmt.Errorf("%w: AVG sum state exceeds byte cap", ErrMergeAggregate)
 	}
 
-	// Fast path: int64 sum + uint64 count.
-	if cntIsSmall {
-		if sumInt, ok := parseCanonicalJSONInt64(sumBytes); ok {
-			if sumInt == 0 {
-				return shardservice.Cell{Bytes: []byte{'0'}}, nil
-			}
-			if cntSmall == 1 {
-				out := formatCompactDecimalAVG(sumInt, 0)
-				if maxBytes != 0 && uint64(len(out)) > maxBytes {
-					return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
-				}
-				return shardservice.Cell{Bytes: out}, nil
-			}
-			if coeff, scale, ok := exactCompactDecimalAVG(sumInt, 0, cntSmall); ok {
-				out := formatCompactDecimalAVG(coeff, scale)
-				if maxBytes != 0 && uint64(len(out)) > maxBytes {
-					return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
-				}
-				return shardservice.Cell{Bytes: out}, nil
-			}
-		}
+	// One node prints AVG as numeric_div of the exact sum, at the display
+	// scale its spelling carries, by the count. The merged per-shard SUM
+	// keeps that scale, so the cluster prints the same bytes.
+	budget := int64(math.MaxInt64)
+	if maxBytes != 0 && maxBytes < math.MaxInt64/64 {
+		budget = int64(maxBytes) * 64
 	}
-
-	// General exact decimal path: parse sum as (-1)^neg * coeff * 10^scale.
-	neg, sumCoeff, sumScale, zero, err := parseExactDecimalJSON(sumBytes)
+	out, err := query.AppendNumericAverage(nil, sumBytes, cntBytes, budget)
 	if err != nil {
 		return shardservice.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
-	if zero {
-		return shardservice.Cell{Bytes: []byte{'0'}}, nil
-	}
-
-	// Fast compact finite-decimal path for small decimal sums too.
-	if cntIsSmall && sumCoeff.IsInt64() && sumScale.IsInt64() {
-		sc := sumCoeff.Int64()
-		if neg {
-			sc = -sc
-		}
-		ss := sumScale.Int64()
-		if cntSmall == 1 {
-			out := formatCompactDecimalAVG(sc, ss)
-			if maxBytes != 0 && uint64(len(out)) > maxBytes {
-				return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
-			}
-			return shardservice.Cell{Bytes: out}, nil
-		}
-		if coeff, scale, ok := exactCompactDecimalAVG(sc, ss, cntSmall); ok {
-			out := formatCompactDecimalAVG(coeff, scale)
-			if maxBytes != 0 && uint64(len(out)) > maxBytes {
-				return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
-			}
-			return shardservice.Cell{Bytes: out}, nil
-		}
-	}
-
-	var den *big.Int
-	if cntIsSmall {
-		den = new(big.Int).SetUint64(cntSmall)
-	} else {
-		den = new(big.Int).Set(cntBig)
-	}
-
-	// Reduce |sumCoeff| / den by gcd.
-	var g big.Int
-	g.GCD(nil, nil, sumCoeff, den)
-	num := new(big.Int).Quo(sumCoeff, &g)
-	den.Quo(den, &g)
-
-	// Check whether reduced denominator has only prime factors 2 and 5 (finite decimal).
-	remDen := new(big.Int).Set(den)
-	twos, fives := 0, 0
-	for remDen.Sign() > 0 && remDen.Bit(0) == 0 {
-		remDen.Rsh(remDen, 1)
-		twos++
-	}
-	var mod big.Int
-	for remDen.Cmp(avgBigOne) > 0 {
-		mod.Mod(remDen, avgBigFive)
-		if mod.Sign() != 0 {
-			break
-		}
-		remDen.Quo(remDen, avgBigFive)
-		fives++
-	}
-
-	if remDen.Cmp(avgBigOne) == 0 {
-		scaleDown := max(twos, fives)
-		finiteCoeff := new(big.Int).Set(num)
-		if twos < scaleDown {
-			finiteCoeff.Lsh(finiteCoeff, uint(scaleDown-twos))
-		}
-		if fives < scaleDown {
-			var pow5 big.Int
-			pow5.Exp(avgBigFive, big.NewInt(int64(scaleDown-fives)), nil)
-			finiteCoeff.Mul(finiteCoeff, &pow5)
-		}
-		finiteScale := new(big.Int).Sub(sumScale, big.NewInt(int64(scaleDown)))
-		digits := normalizeBigDecimalUnsigned(finiteCoeff, finiteScale)
-		if len(digits) <= exactAverageDigits {
-			out, err := formatBigDecimalAVG(neg, digits, finiteScale, maxBytes)
-			if err != nil {
-				return shardservice.Cell{}, err
-			}
-			return shardservice.Cell{Bytes: out}, nil
-		}
-	}
-
-	// Non-terminating decimal or finite decimal exceeding 34 significant digits:
-	// compute 34-significant-digit half-even rounded quotient matching query/aggregate.go.
-	numDigits := bigDecimalDigits(num)
-	denDigits := bigDecimalDigits(den)
-	order := numDigits - denDigits
-	var tmp big.Int
-	if order >= 0 {
-		tmp.Exp(avgBigTen, big.NewInt(int64(order)), nil)
-		tmp.Mul(&tmp, den)
-		if num.Cmp(&tmp) < 0 {
-			order--
-		}
-	} else {
-		tmp.Exp(avgBigTen, big.NewInt(int64(-order)), nil)
-		tmp.Mul(&tmp, num)
-		if tmp.Cmp(den) < 0 {
-			order--
-		}
-	}
-
-	shift := exactAverageDigits - 1 - order
-	var q, rem, aux big.Int
-	if shift >= 0 {
-		tmp.Exp(avgBigTen, big.NewInt(int64(shift)), nil)
-		tmp.Mul(&tmp, num)
-		q.QuoRem(&tmp, den, &rem)
-		aux.Lsh(&rem, 1)
-		switch cmp := aux.Cmp(den); {
-		case cmp > 0, cmp == 0 && q.Bit(0) != 0:
-			q.Add(&q, avgBigOne)
-		}
-	} else {
-		tmp.Exp(avgBigTen, big.NewInt(int64(-shift)), nil)
-		tmp.Mul(&tmp, den)
-		q.QuoRem(num, &tmp, &rem)
-		aux.Lsh(&rem, 1)
-		switch cmp := aux.Cmp(&tmp); {
-		case cmp > 0, cmp == 0 && q.Bit(0) != 0:
-			q.Add(&q, avgBigOne)
-		}
-	}
-
-	outScale := new(big.Int).Sub(sumScale, big.NewInt(int64(shift)))
-	digits := normalizeBigDecimalUnsigned(&q, outScale)
-	out, err := formatBigDecimalAVG(neg, digits, outScale, maxBytes)
-	if err != nil {
-		return shardservice.Cell{}, err
+	if maxBytes != 0 && uint64(len(out)) > maxBytes {
+		return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
 	}
 	return shardservice.Cell{Bytes: out}, nil
-}
-
-func exactCompactDecimalAVG(smallCoeff, smallScale int64, count uint64) (int64, int64, bool) {
-	if smallCoeff == 0 {
-		return 0, 0, true
-	}
-	neg := smallCoeff < 0
-	numerator := absUint64FromInt64(smallCoeff)
-	divisor := avgGCDUint64(numerator, count)
-	num := numerator / divisor
-	den := count / divisor
-	twos, fives := 0, 0
-	for den%2 == 0 {
-		den /= 2
-		twos++
-	}
-	for den%5 == 0 {
-		den /= 5
-		fives++
-	}
-	if den != 1 {
-		return 0, 0, false
-	}
-	scaleDown := max(twos, fives)
-	maxMag := uint64(math.MaxInt64)
-	if neg {
-		maxMag = 1 << 63
-	}
-	for i := twos; i < scaleDown; i++ {
-		if num > maxMag/2 {
-			return 0, 0, false
-		}
-		num *= 2
-	}
-	for i := fives; i < scaleDown; i++ {
-		if num > maxMag/5 {
-			return 0, 0, false
-		}
-		num *= 5
-	}
-	newScale, ok := avgCheckedAddInt64(smallScale, -int64(scaleDown))
-	if !ok {
-		return 0, 0, false
-	}
-	var signed int64
-	if neg {
-		if num == 1<<63 {
-			signed = math.MinInt64
-		} else {
-			signed = -int64(num)
-		}
-	} else {
-		signed = int64(num)
-	}
-	return signed, newScale, true
-}
-
-func formatCompactDecimalAVG(coeff, scale int64) []byte {
-	if coeff == 0 {
-		return []byte{'0'}
-	}
-	neg := coeff < 0
-	var zeros int64
-	for coeff%10 == 0 {
-		coeff /= 10
-		zeros++
-	}
-	if newScale, ok := avgCheckedAddInt64(scale, zeros); ok {
-		digits := avgIntDigits64(coeff)
-		if width, fixed := avgFixedJSONWidth(digits, neg, newScale); fixed {
-			dst := make([]byte, 0, width)
-			dst = strconv.AppendInt(dst, coeff, 10)
-			return avgFinishFixedJSON(dst, 0, newScale)
-		}
-		dst := make([]byte, 0, digits+24)
-		dst = strconv.AppendInt(dst, coeff, 10)
-		if newScale != 0 {
-			dst = append(dst, 'e')
-			dst = strconv.AppendInt(dst, newScale, 10)
-		}
-		return dst
-	}
-	// scale + zeros overflowed int64 (both positive).
-	dst := make([]byte, 0, 48)
-	dst = strconv.AppendInt(dst, coeff, 10)
-	dst = append(dst, 'e')
-	dst = strconv.AppendUint(dst, uint64(scale)+uint64(zeros), 10)
-	return dst
-}
-
-func formatBigDecimalAVG(neg bool, unsignedDigits []byte, scale *big.Int, maxBytes uint64) ([]byte, error) {
-	if len(unsignedDigits) == 0 || (len(unsignedDigits) == 1 && unsignedDigits[0] == '0') {
-		return []byte{'0'}, nil
-	}
-	if scale.IsInt64() {
-		sc := scale.Int64()
-		if width, fixed := avgFixedJSONWidth(len(unsignedDigits), neg, sc); fixed {
-			if maxBytes != 0 && uint64(width) > maxBytes {
-				return nil, fmt.Errorf("%w: AVG output exceeds aggregate byte cap", ErrMergeAggregate)
-			}
-			dst := make([]byte, 0, width)
-			if neg {
-				dst = append(dst, '-')
-			}
-			dst = append(dst, unsignedDigits...)
-			return avgFinishFixedJSON(dst, 0, sc), nil
-		}
-	}
-	dst := make([]byte, 0, len(unsignedDigits)+32)
-	if neg {
-		dst = append(dst, '-')
-	}
-	dst = append(dst, unsignedDigits...)
-	if scale.Sign() != 0 {
-		dst = append(dst, 'e')
-		dst = scale.Append(dst, 10)
-	}
-	if maxBytes != 0 && uint64(len(dst)) > maxBytes {
-		return nil, fmt.Errorf("%w: AVG output exceeds aggregate byte cap", ErrMergeAggregate)
-	}
-	return dst, nil
-}
-
-func avgFixedJSONWidth(digits int, negative bool, scale int64) (int64, bool) {
-	sign := int64(0)
-	if negative {
-		sign = 1
-	}
-	width := int64(digits) + sign
-	if scale == math.MinInt64 {
-		return 0, false
-	}
-	switch {
-	case scale >= 0:
-		if scale > math.MaxInt64-width {
-			return 0, false
-		}
-		width += scale
-	case scale > -int64(digits):
-		width++ // decimal point inside coefficient
-	default:
-		zeros := -scale - int64(digits)
-		if zeros > math.MaxInt64-width-2 {
-			return 0, false
-		}
-		width += 2 + zeros
-	}
-	return width, width <= maxFixedAVGJSON
-}
-
-func avgFinishFixedJSON(dst []byte, start int, scale int64) []byte {
-	digitStart := start
-	if dst[digitStart] == '-' {
-		digitStart++
-	}
-	digits := len(dst) - digitStart
-	if scale >= 0 {
-		for range scale {
-			dst = append(dst, '0')
-		}
-		return dst
-	}
-	point := int64(digits) + scale
-	if point > 0 {
-		at := digitStart + int(point)
-		dst = append(dst, 0)
-		copy(dst[at+1:], dst[at:len(dst)-1])
-		dst[at] = '.'
-		return dst
-	}
-	zeros := int(-point)
-	extra := zeros + 2
-	oldEnd := len(dst)
-	for range extra {
-		dst = append(dst, 0)
-	}
-	copy(dst[digitStart+extra:], dst[digitStart:oldEnd])
-	dst[digitStart] = '0'
-	dst[digitStart+1] = '.'
-	for i := 0; i < zeros; i++ {
-		dst[digitStart+2+i] = '0'
-	}
-	return dst
-}
-
-// normalizeBigDecimalUnsigned strips trailing base-10 zeros from unsigned
-// coeff, adds the stripped zero count to scale, and returns the decimal digits.
-func normalizeBigDecimalUnsigned(coeff, scale *big.Int) []byte {
-	if coeff.Sign() == 0 {
-		scale.SetInt64(0)
-		return []byte{'0'}
-	}
-	digits := coeff.Append(nil, 10)
-	end := len(digits)
-	for end > 1 && digits[end-1] == '0' {
-		end--
-	}
-	if stripped := len(digits) - end; stripped > 0 {
-		scale.Add(scale, big.NewInt(int64(stripped)))
-		digits = digits[:end]
-	}
-	return digits
-}
-
-func bigDecimalDigits(v *big.Int) int {
-	if v.Sign() == 0 {
-		return 1
-	}
-	return len(v.Append(nil, 10))
 }
 
 func parseExactNonNegativeCount(b []byte) (uint64, bool, *big.Int, error) {
@@ -890,125 +532,6 @@ func parseCanonicalJSONUint64(b []byte) (uint64, bool) {
 		val = val*10 + d
 	}
 	return val, true
-}
-
-// parseExactDecimalJSON parses a validated JSON number into
-// (-1)^neg * coeff * 10^scale without expanding scientific exponents.
-func parseExactDecimalJSON(b []byte) (neg bool, coeff *big.Int, scale *big.Int, zero bool, err error) {
-	if !vibejson.Valid(b) || len(b) == 0 {
-		return false, nil, nil, false, errors.New("AVG sum state is not a valid JSON number")
-	}
-	i := 0
-	if b[0] == '-' {
-		neg = true
-		i = 1
-	}
-	if i >= len(b) || (b[i] < '0' || b[i] > '9') {
-		return false, nil, nil, false, errors.New("AVG sum state is not numeric")
-	}
-
-	intStart := i
-	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-		i++
-	}
-	intPart := b[intStart:i]
-
-	var fracPart []byte
-	if i < len(b) && b[i] == '.' {
-		i++
-		fracStart := i
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-		fracPart = b[fracStart:i]
-	}
-
-	scale = big.NewInt(-int64(len(fracPart)))
-	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
-		i++
-		expNeg := false
-		if i < len(b) && (b[i] == '+' || b[i] == '-') {
-			expNeg = b[i] == '-'
-			i++
-		}
-		expStart := i
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-		if expStart == i {
-			return false, nil, nil, false, errors.New("AVG sum exponent is malformed")
-		}
-		var exp big.Int
-		if _, ok := exp.SetString(byteview.String(b[expStart:i]), 10); !ok {
-			return false, nil, nil, false, errors.New("AVG sum exponent is malformed")
-		}
-		if expNeg {
-			exp.Neg(&exp)
-		}
-		scale.Add(scale, &exp)
-	}
-	if i != len(b) {
-		return false, nil, nil, false, errors.New("AVG sum state has trailing bytes")
-	}
-
-	digits := make([]byte, 0, len(intPart)+len(fracPart))
-	digits = append(digits, intPart...)
-	digits = append(digits, fracPart...)
-	// Trim leading zeros.
-	start := 0
-	for start < len(digits) && digits[start] == '0' {
-		start++
-	}
-	if start == len(digits) {
-		return false, big.NewInt(0), big.NewInt(0), true, nil
-	}
-	digits = digits[start:]
-	// Trim trailing zeros and fold them into scale.
-	end := len(digits)
-	for end > 1 && digits[end-1] == '0' {
-		end--
-	}
-	if stripped := len(digits) - end; stripped > 0 {
-		scale.Add(scale, big.NewInt(int64(stripped)))
-		digits = digits[:end]
-	}
-	coeff = new(big.Int)
-	if _, ok := coeff.SetString(byteview.String(digits), 10); !ok {
-		return false, nil, nil, false, errors.New("AVG sum coefficient is malformed")
-	}
-	return neg, coeff, scale, false, nil
-}
-
-func absUint64FromInt64(v int64) uint64 {
-	if v >= 0 {
-		return uint64(v)
-	}
-	return uint64(-(v + 1)) + 1
-}
-
-func avgGCDUint64(a, b uint64) uint64 {
-	for b != 0 {
-		a, b = b, a%b
-	}
-	return a
-}
-
-func avgCheckedAddInt64(a, b int64) (int64, bool) {
-	sum := a + b
-	if (a^b) >= 0 && (a^sum) < 0 {
-		return 0, false
-	}
-	return sum, true
-}
-
-func avgIntDigits64(v int64) int {
-	u := absUint64FromInt64(v)
-	digits := 1
-	for u >= 10 {
-		u /= 10
-		digits++
-	}
-	return digits
 }
 
 // --- SQL lexical scanning helpers for shard rewriting ---

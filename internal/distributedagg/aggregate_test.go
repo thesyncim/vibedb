@@ -51,8 +51,9 @@ func TestMergeCellsFiniteDecimalAndNullIdentity(t *testing.T) {
 	sum, err := MergeCells(Sum, []exchange.Cell{
 		testCell(`1.25`), testCell(`2.5`), {Null: true}, testCell(`-0.75`),
 	}, 1<<20)
-	if err != nil || sum.Null || string(sum.Bytes) != "3" {
-		t.Fatalf("SUM = %q/null=%v, %v; want 3", sum.Bytes, sum.Null, err)
+	// PostgreSQL's numeric sum keeps the largest input display scale.
+	if err != nil || sum.Null || string(sum.Bytes) != "3.00" {
+		t.Fatalf("SUM = %q/null=%v, %v; want 3.00", sum.Bytes, sum.Null, err)
 	}
 	empty, err := MergeCells(Sum, []exchange.Cell{{Null: true}}, 1<<20)
 	if err != nil || !empty.Null {
@@ -170,6 +171,28 @@ func BenchmarkMergerAddExistingCountGroup(b *testing.B) {
 	for b.Loop() {
 		if err := merger.Add(row); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestMergeCellsSumKeepsPostgreSQLDisplayScale(t *testing.T) {
+	for _, tc := range []struct {
+		in   []string
+		want string
+	}{
+		{[]string{`1.50`, `2`}, `3.50`},
+		{[]string{`1.0`, `2.0`}, `3.0`},
+		{[]string{`1.25`, `-1.25`}, `0.00`},
+		{[]string{`1e3`, `2`}, `1002`},
+		{[]string{`4`, `5`}, `9`},
+	} {
+		cells := make([]exchange.Cell, len(tc.in))
+		for i, v := range tc.in {
+			cells[i] = testCell(v)
+		}
+		sum, err := MergeCells(Sum, cells, 1<<20)
+		if err != nil || string(sum.Bytes) != tc.want {
+			t.Fatalf("SUM%v = %q, %v; want %s", tc.in, sum.Bytes, err, tc.want)
 		}
 	}
 }

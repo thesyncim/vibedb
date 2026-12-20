@@ -21,7 +21,7 @@ func TestGroupedScalarPredicateStages(t *testing.T) {
 		rows    []string
 	}{
 		{`SELECT COUNT(*) FROM docs WHERE COALESCE(n,0)>0`, nil, []string{"count(*)"}, []string{"3"}},
-		{`SELECT COUNT(*), SUM(n), AVG(n), MIN(n), MAX(n) FROM docs WHERE COALESCE(n,0)>2`, nil, []string{"count(*)", "sum(n)", "avg(n)", "min(n)", "max(n)"}, []string{"2|10|5|3|7"}},
+		{`SELECT COUNT(*), SUM(n), AVG(n), MIN(n), MAX(n) FROM docs WHERE COALESCE(n,0)>2`, nil, []string{"count(*)", "sum(n)", "avg(n)", "min(n)", "max(n)"}, []string{"2|10|5.0000000000000000|3|7"}},
 		{`SELECT COUNT(*), SUM(n) FROM docs WHERE COALESCE(n,0)>100`, nil, []string{"count(*)", "sum(n)"}, []string{"0|null"}},
 		{`SELECT g, COUNT(*) AS total FROM docs WHERE n IS NOT DISTINCT FROM NULL GROUP BY g ORDER BY g`, nil, []string{"g", "total"}, []string{`"b"|1`, `"c"|1`}},
 		{`SELECT DISTINCT g FROM docs WHERE COALESCE(n,0)>0 ORDER BY g`, nil, []string{"g"}, []string{`"a"`, `"b"`}},

@@ -561,7 +561,12 @@ and `EXISTS` subqueries.
 
 `COUNT(*)` counts rows. `COUNT(path)` counts non-null values. Use
 `DISTINCT` or `FILTER (WHERE ...)` with counts, `SUM`, `AVG`, `MIN` and
-`MAX`. Ordinary numeric aggregates use exact decimal arithmetic.
+`MAX`. Result types follow PostgreSQL: `COUNT` is `bigint`, `SUM` of a
+`smallint` or `integer` is `bigint`, and `SUM` and `AVG` of a `double
+precision` are `double precision`. Other `SUM` and `AVG` results are
+`numeric` and exact. `SUM` keeps the largest input scale, so 1.50 and 2.250 sum to
+`3.750`. `AVG` divides the sum by the count as numeric division does:
+`AVG` of 1, 2 and 3 is `2.0000000000000000`.
 
 An aggregate's argument can be an expression, as in `SUM(balance * 2)`,
 `AVG(a - 1)` or `COUNT(DISTINCT a % 2)`. `FILTER`, `DISTINCT` and an

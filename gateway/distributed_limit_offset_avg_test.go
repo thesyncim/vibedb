@@ -1065,6 +1065,8 @@ func TestDistributedAVGWithWorkerRepartitionExchange(t *testing.T) {
 	}
 }
 
+// TestComputeExactAVGCellEdgeCases pins the merged AVG against PostgreSQL
+// 16's numeric division of the merged sum by the merged count.
 func TestComputeExactAVGCellEdgeCases(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1075,16 +1077,16 @@ func TestComputeExactAVGCellEdgeCases(t *testing.T) {
 	}{
 		{"zero_count", shardservice.Cell{Null: true}, shardservice.Cell{Bytes: []byte("0")}, true, ""},
 		{"null_sum_nonzero_count", shardservice.Cell{Null: true}, shardservice.Cell{Bytes: []byte("3")}, true, ""},
-		{"zero_sum", shardservice.Cell{Bytes: []byte("0")}, shardservice.Cell{Bytes: []byte("5")}, false, "0"},
-		{"negative_zero_sum", shardservice.Cell{Bytes: []byte("-0.00")}, shardservice.Cell{Bytes: []byte("3")}, false, "0"},
-		{"exact_int", shardservice.Cell{Bytes: []byte("9")}, shardservice.Cell{Bytes: []byte("3")}, false, "3"},
-		{"finite_decimal", shardservice.Cell{Bytes: []byte("10")}, shardservice.Cell{Bytes: []byte("4")}, false, "2.5"},
-		{"negative_finite", shardservice.Cell{Bytes: []byte("-7")}, shardservice.Cell{Bytes: []byte("2")}, false, "-3.5"},
-		{"repeating_one_third", shardservice.Cell{Bytes: []byte("1")}, shardservice.Cell{Bytes: []byte("3")}, false, "0.3333333333333333333333333333333333"},
-		{"repeating_two_thirds", shardservice.Cell{Bytes: []byte("2")}, shardservice.Cell{Bytes: []byte("3")}, false, "0.6666666666666666666666666666666667"},
+		{"zero_sum", shardservice.Cell{Bytes: []byte("0")}, shardservice.Cell{Bytes: []byte("5")}, false, "0.00000000000000000000"},
+		{"negative_zero_sum", shardservice.Cell{Bytes: []byte("-0.00")}, shardservice.Cell{Bytes: []byte("3")}, false, "0.00000000000000000000"},
+		{"exact_int", shardservice.Cell{Bytes: []byte("9")}, shardservice.Cell{Bytes: []byte("3")}, false, "3.0000000000000000"},
+		{"finite_decimal", shardservice.Cell{Bytes: []byte("10")}, shardservice.Cell{Bytes: []byte("4")}, false, "2.5000000000000000"},
+		{"negative_finite", shardservice.Cell{Bytes: []byte("-7")}, shardservice.Cell{Bytes: []byte("2")}, false, "-3.5000000000000000"},
+		{"repeating_one_third", shardservice.Cell{Bytes: []byte("1")}, shardservice.Cell{Bytes: []byte("3")}, false, "0.33333333333333333333"},
+		{"repeating_two_thirds", shardservice.Cell{Bytes: []byte("2")}, shardservice.Cell{Bytes: []byte("3")}, false, "0.66666666666666666667"},
 		{"min_int64_div_1", shardservice.Cell{Bytes: []byte("-9223372036854775808")}, shardservice.Cell{Bytes: []byte("1")}, false, "-9223372036854775808"},
 		{"min_int64_div_2", shardservice.Cell{Bytes: []byte("-9223372036854775808")}, shardservice.Cell{Bytes: []byte("2")}, false, "-4611686018427387904"},
-		{"scientific_small", shardservice.Cell{Bytes: []byte("4e-20")}, shardservice.Cell{Bytes: []byte("2")}, false, "0.00000000000000000002"},
+		{"scientific_small", shardservice.Cell{Bytes: []byte("4e-20")}, shardservice.Cell{Bytes: []byte("2")}, false, "0.000000000000000000020000000000000000"},
 		{"huge_scientific_exponent", shardservice.Cell{Bytes: []byte("1e10000")}, shardservice.Cell{Bytes: []byte("2")}, false, "5e9999"},
 	}
 	for _, tc := range cases {

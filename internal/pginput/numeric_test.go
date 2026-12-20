@@ -2,6 +2,7 @@ package pginput
 
 import (
 	"errors"
+	"math"
 	"math/big"
 	"strings"
 	"testing"
@@ -122,6 +123,17 @@ func TestDeclaredRadixLimit(t *testing.T) {
 				}
 				limit.Sub(limit, big.NewInt(1))
 			}
+		}
+	}
+}
+
+func TestNumericScaleMatchesPostgreSQLDisplayScale(t *testing.T) {
+	for raw, want := range map[string]int32{
+		"1": 0, "1.50": 2, "-0.000": 3, "15e-1": 1, "1e3": 0, "1.5E+1": 0,
+		"1.25e1": 1, "2.500e-2": 5, "0e999999999999": 0, "1e-99999999999": math.MaxInt32,
+	} {
+		if got := NumericScale([]byte(raw)); got != want {
+			t.Errorf("NumericScale(%s) = %d, want %d", raw, got, want)
 		}
 	}
 }

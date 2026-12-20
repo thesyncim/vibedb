@@ -440,7 +440,6 @@ func (w *integerGroupWorkspace) groupsInto(
 				accs[col].numN = source.count
 				accs[col].smallCoeff = source.sum
 				accs[col].smallScale = 0
-				accs[col].digits = int32(intDigits64(source.sum))
 			}
 		}
 		w.file[id] = fileGroup{
@@ -640,7 +639,6 @@ func (p *plan) runFileIntegerSum(snapshot *durable.Snapshot, e *Exec, memory int
 	a.numN = result.Scanned
 	a.smallCoeff = sum
 	a.smallScale = 0
-	a.digits = int32(intDigits64(sum))
 	if err := prepareResult(&e.Result, p, 1); err != nil {
 		return 0, true, err
 	}

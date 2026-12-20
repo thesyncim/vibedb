@@ -64,7 +64,7 @@ only the first match.
 | --- | --- |
 | Read a nested field or the whole document | `user.name`, `/user/name` (RFC 6901), or the empty path for the root |
 | Count rows or present non-null values | `Count()` or `Count("score")` |
-| Calculate decimal aggregates | `Sum`, `Min` and `Max` are exact. `Avg` rounds to 34 significant digits when it must, so the average of 4, 7 and 30 is `13.66666666666666666666666666666667`. All four skip null and nonnumeric values. |
+| Calculate decimal aggregates | `Sum`, `Min` and `Max` are exact, and `Sum` keeps the largest input scale: 1.50 and 2.250 sum to `3.750`. `Avg` divides as PostgreSQL's numeric does, with at least 16 significant digits and half-away-from-zero rounding, so the average of 4, 7 and 30 is `13.6666666666666667` and the average of 1, 2 and 3 is `2.0000000000000000`. All four skip null and nonnumeric values. |
 | Compare values | `Cmp` with `Eq`, `Ne`, `Lt`, `Le`, `Gt` or `Ge` |
 | Test membership, text or containment | `In`, `Like`, `ILike`, `Contains` (SQL `@>`) or [`Match`](search.md) |
 | Test presence | `Exists` is true for any stored value, including null. `IsNull` is true for null and for a missing path. |
