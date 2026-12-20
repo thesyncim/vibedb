@@ -130,6 +130,44 @@ unknown. Recovery passes and calls without deadlines report a missing
 leader immediately. Lost execution-pin recovery rounds can retry until
 the context ends.
 
+### A lost gateway
+
+An interactive transaction that spans RF3 groups keeps its decision in a
+replicated record in its anchor group, its lowest participant group. The
+gateway does not keep it. The record holds the participant list and a
+lease (`DefaultInteractiveTxnLease`, five seconds by default). The anchor
+leader stamps the lease's expiry from the entry clock. The owning gateway
+renews it from its own staging traffic once a third of the lease has
+passed, so a transaction that keeps working never expires.
+
+When a gateway is lost, no background task finds its transactions. The
+next request that meets the lost transaction settles it inline:
+
+- A read that meets an intent is refused, and the refusal carries the
+  16-byte ID of the intent's transaction. A stage that meets an intent is
+  refused too, and the gateway reads the staged keys to find the owner.
+  Either way, the gateway goes straight to the owner's target, then to
+  its anchor record.
+- Before the lease expires, a push is refused before proposal and
+  leaves no trace. The gateway does not look at that owner again before
+  the expiry.
+- After the lease expires, the push aborts the record. A record that is
+  already committed or aborted rolls forward instead. Each participant
+  target is released at the decision, and then the record retires.
+- When an owner resolves its own transaction, its anchor group may also
+  hold records that no request will meet. At most once per recovery
+  interval per group, the resolving gateway reads one page of the anchor's
+  records from a rotating cursor and settles any that expired.
+
+One owner is settled by one request at a time. Concurrent requests that
+meet the same owner wait for that settle instead of repeating it. The
+record is the durable watermark, so a settle that dies midway resumes on
+the next attempt by any gateway. A target that is already released
+settles as an exact duplicate.
+
+The legacy `vibedb-shard serve` path still keeps a journal and runs a
+periodic recovery pass. It is described below.
+
 ### Memory and admission
 
 The gateway reserves execution memory **before** creating a request.
@@ -183,11 +221,16 @@ covers this.
 | Both groups commit one transaction at one timestamp. | `TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` in [owner_rf3_commit_timestamp_test.go](../../internal/raftservice/owner_rf3_commit_timestamp_test.go) |
 | A prepare that meets another transaction's intent votes no. | `TestTransactionFusedPrepareMeetingForeignIntentVotesNo` in [transaction_intent_conflict_test.go](../../internal/replicatedstate/transaction_intent_conflict_test.go) |
 | The read-only checks hold intents and change no row. | `TestTransactionCheckKindsHoldIntentsAndChangeNoRow` |
+| A read refused by an intent settles that intent's owner directly, and so does a stage. | `TestLiveRF3IntentConflictSettlesOwnerDirectly`, `TestLiveRF3StageConflictSettlesOwnerDirectly` in [distributed_tx_replicated_record_test.go](../../gateway/distributed_tx_replicated_record_test.go) |
+| A lost gateway's record that no request meets is settled when another transaction resolves on the same anchor. | `TestLiveRF3AnchorTouchSettlesLostRecord` |
+| A stalled commit is push-aborted after its lease, and a commit survives the loss of its gateway. | `TestLiveRF3ReplicatedRecordPushAbortsStalledCommit`, `TestLiveRF3ReplicatedRecordCommitSurvivesGatewayLoss` |
+| A recovery pass that finds nothing to settle proposes nothing. | `TestLiveRF3ReplicatedRecordRecoveryIdleProposesNothing` |
 | The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 
 ## Source map
 
 - Codecs & apply: [internal/distributedtxn/replicated_codec.go](../../internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](../../internal/replicatedstate/transaction_apply.go)
 - Interactive 2PC & HLC MVCC: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go), [internal/hlc/clock.go](../../internal/hlc/clock.go)
+- Interactive record & inline recovery: [gateway/replicated_txn_record.go](../../gateway/replicated_txn_record.go), [gateway/replicated_txn_recovery.go](../../gateway/replicated_txn_recovery.go), [gateway/replicated_decision_store.go](../../gateway/replicated_decision_store.go)
 - Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go), [replicated_request_recovery.go](../../gateway/replicated_request_recovery.go)
 - Process tests: [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml), [`owner_rf3_multigroup_transaction_test.go`](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go)
