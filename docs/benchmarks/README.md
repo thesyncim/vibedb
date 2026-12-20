@@ -931,3 +931,25 @@ updates the counters on each proposal. The median of three runs of
 traffic and durable apply. The live RF3 test exercises an interrupted
 700-row abort and checks that a fresh gateway rejects the opposite
 decision after either commit or abort.
+
+### Live RF3 staging and abort
+
+`BenchmarkLiveRF3PagedStageAbort` stages 700 puts on one shard in three
+pages, then aborts them. Each cycle uses a fresh transaction ID and the
+same keys. One warmup cycle and cluster setup are excluded. The client
+and three replicas run on one Mac with TLS, Raft and durable apply.
+Allocation counts include all goroutines in the process.
+
+| Version | Median ms/cycle | Range (ms) | B/cycle | Allocations/cycle |
+| --- | ---: | ---: | ---: | ---: |
+| 7ae90b0f8 | 49.60 | 30.88–57.99 | 5,731,178 | 27,314 |
+| Packed intents and reused key parsing | 35.16 | 31.55–40.70 | 4,173,202 | 9,615 |
+
+Medians of three interleaved runs per build on an M4 Max with SIMD
+enabled. Allocation traffic fell 27% and allocation count fell 65%.
+The timing ranges overlap. These measurements do not establish a
+latency improvement across hosts or measure peak resident memory.
+
+```sh
+GOEXPERIMENT=simd go test ./gateway -run '^$' -cpu=2 -bench '^BenchmarkLiveRF3PagedStageAbort$' -benchtime=100x -count=3 -benchmem
+```

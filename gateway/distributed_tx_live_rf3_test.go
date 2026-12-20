@@ -559,7 +559,7 @@ type liveRF3MultiShardHarness struct {
 	rightGroup uint64
 }
 
-func newLiveRF3MultiShardHarness(t *testing.T) *liveRF3MultiShardHarness {
+func newLiveRF3MultiShardHarness(t testing.TB) *liveRF3MultiShardHarness {
 	t.Helper()
 	tlsAuth := newGatewayTLSAuthority(t)
 	domain := rafttransport.TrustDomain{
@@ -699,7 +699,7 @@ func newLiveRF3MultiShardHarness(t *testing.T) *liveRF3MultiShardHarness {
 	return h
 }
 
-func (h *liveRF3MultiShardHarness) openGatewayStack(t *testing.T) (*ReplicatedShardParticipantStore, *distributedtxn.InteractiveCoordinator, *pgwire.Server) {
+func (h *liveRF3MultiShardHarness) openGatewayStack(t testing.TB) (*ReplicatedShardParticipantStore, *distributedtxn.InteractiveCoordinator, *pgwire.Server) {
 	t.Helper()
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
 		Catalog:           h.holder,

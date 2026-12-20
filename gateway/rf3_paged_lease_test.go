@@ -41,7 +41,9 @@ func TestLiveRF3PagedStageRenewsLeaseFromItsPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const rows = 3000
+	// The two shards stage concurrently. Allow enough pages on the
+	// longer shard to span two leases even with negligible I/O.
+	const rows = 5000
 	var stmt strings.Builder
 	for i := 0; i < rows; i += 500 {
 		stmt.Reset()

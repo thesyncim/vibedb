@@ -1699,10 +1699,31 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
 	seenBuckets := make(map[uint32]struct{}, len(intents)+len(readKeys))
 	scalarKinds := make(map[string]replicatedKeyKind, len(intents))
-	seenRelKeys := make(map[relationBatchKey]struct{}, len(intents)+len(readKeys))
-	writeCounts := make(map[string]int, len(intents))
+	checkKeys := readKeys
+	if txnReads != nil && !txnReads.noLockedChecks {
+		txnReads.forEachLocked(func(key []byte) {
+			if len(checkKeys) == len(readKeys) {
+				checkKeys = make([][]byte, len(readKeys), len(readKeys)+4)
+				copy(checkKeys, readKeys)
+			}
+			checkKeys = append(checkKeys, bytes.Clone(key))
+		})
+	}
+	// Only read assertions need relation deduplication. Deletes also
+	// need multiplicities before an observed miss can become a check.
+	var seenRelKeys map[relationBatchKey]struct{}
+	if len(checkKeys) != 0 {
+		seenRelKeys = make(map[relationBatchKey]struct{}, len(intents)+len(checkKeys))
+	}
+	var writeCounts map[string]int
 	for _, intent := range intents {
-		writeCounts[string(intent.Key)]++
+		if len(checkKeys) != 0 || intent.Op == distributedtxn.WriteOpDelete {
+			writeCounts = make(map[string]int, len(intents))
+			for _, write := range intents {
+				writeCounts[string(write.Key)]++
+			}
+			break
+		}
 	}
 	var (
 		bucketBits     uint8
@@ -1712,6 +1733,12 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		meta           targetMutationBuildMeta
 	)
 
+	// A scalar is consumed by key encoding and routing before the next
+	// iteration. Reuse its index and the last compiled path across the batch.
+	var entries [64]vibejson.IndexEntry
+	var pointer vibejson.CompiledPointer
+	var path string
+	var compiled bool
 	for _, intent := range intents {
 		if isDistributedGlobalIndexKey(intent.Key) {
 			var gidxReads map[string]observedKeySnapshot
@@ -1731,7 +1758,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 			seenBuckets[b32] = struct{}{}
 			byRelation[rel] = append(byRelation[rel], mut)
-			seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}] = struct{}{}
+			if seenRelKeys != nil {
+				seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}] = struct{}{}
+			}
 			totalMutations++
 			estimatedBytes += estimatedMutationWireBytes(mut)
 			if observedCheck {
@@ -1783,7 +1812,15 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			var scalar distribution.Scalar
 			var kind replicatedKeyKind
 			if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 && len(profile.PrimaryKeys) == 1 {
-				sc, _, pkErr := extractDistributedPrimaryKey(intent.Value, profile.PrimaryKeys[0])
+				if !compiled || path != profile.PrimaryKeys[0] {
+					path = profile.PrimaryKeys[0]
+					pointer, err = vibejson.CompilePointer(path)
+					if err != nil {
+						return nil, nil, 0, nil, targetMutationBuildMeta{}, err
+					}
+					compiled = true
+				}
+				sc, _, pkErr := extractScalarKey(intent.Value, path, pointer, entries[:])
 				if pkErr != nil {
 					return nil, nil, 0, nil, targetMutationBuildMeta{}, pkErr
 				}
@@ -1889,7 +1926,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
 		byRelation[profile.Relation] = append(byRelation[profile.Relation], mut)
-		seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(orderedKey)}] = struct{}{}
+		if seenRelKeys != nil {
+			seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(orderedKey)}] = struct{}{}
+		}
 		totalMutations++
 		estimatedBytes += estimatedMutationWireBytes(mut)
 	}
@@ -1901,16 +1940,6 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	// that was also written in this batch is already checked by its write
 	// mutation above and must never be paired with a separate check mutation on
 	// the same key.
-	checkKeys := readKeys
-	if txnReads != nil && !txnReads.noLockedChecks {
-		txnReads.forEachLocked(func(key []byte) {
-			if len(checkKeys) == len(readKeys) {
-				checkKeys = make([][]byte, len(readKeys), len(readKeys)+4)
-				copy(checkKeys, readKeys)
-			}
-			checkKeys = append(checkKeys, bytes.Clone(key))
-		})
-	}
 	if len(checkKeys) > 0 {
 		seenReadKeys := make(map[string]struct{}, len(checkKeys))
 		for _, rk := range checkKeys {

@@ -387,3 +387,36 @@ func TestLiveRF3PagedTargetColdResolveAndNoVote(t *testing.T) {
 		t.Fatalf("rewrite published %d rows, want %d", got, 2*rows)
 	}
 }
+
+// Stage and abort a fresh three-page transaction on the same keys. Include
+// the native client, TLS transport, quorum and durable application.
+func BenchmarkLiveRF3PagedStageAbort(b *testing.B) {
+	h := newLiveRF3MultiShardHarness(b)
+	ctx, err := serviceauthz.WithAuthority(b.Context(), h.userAuth)
+	if err != nil {
+		b.Fatal(err)
+	}
+	keys := discoverShardKeys(b, h, "left", 700)
+	slices.Sort(keys)
+	intents := make([]distributedtxn.WriteIntent, len(keys))
+	for i, k := range keys {
+		intents[i] = distributedtxn.WriteIntent{Op: distributedtxn.WriteOpPut, Key: EncodeDistributedKey("messages", k), Value: []byte(fmt.Sprintf(`{"id":%q,"n":1}`, k))}
+	}
+	clock := hlc.NewClock(nil, 0)
+	var id uint64
+	run := func() {
+		id++
+		read, commit := clock.Now(), clock.Now()
+		if err := h.participants.StageIntents(ctx, h.leftGroup, id, read, commit, intents); err != nil {
+			b.Fatal(err)
+		}
+		if err := h.participants.ResolveIntent(ctx, h.leftGroup, id, commit, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+	run()
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}

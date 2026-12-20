@@ -18,7 +18,7 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func discoverShardKeys(t *testing.T, h *liveRF3MultiShardHarness, targetShard distribution.ShardID, count int) []string {
+func discoverShardKeys(t testing.TB, h *liveRF3MultiShardHarness, targetShard distribution.ShardID, count int) []string {
 	t.Helper()
 	snap := h.holder.Current()
 	dtx, err := h.executor.BeginDistributedTxInto(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))

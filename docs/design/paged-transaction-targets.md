@@ -12,6 +12,12 @@ the participant spill past bounded heaps and stream a large group's
 pages from a scratch file. Each page is still one consensus round of at
 most 256 mutations per table, which bounds throughput, not size.
 
+During staging, each apply plan owns one packed buffer for the page's
+intent keys and records. Its size depends on the number and length of
+keys. Document bodies stay in the mutation payload. Release packs only
+the keys needed for deletion. Each record has its own checksum and
+length, and the on-disk encoding is unchanged.
+
 One RF3 transaction used to change at most 256 rows per table per shard
 group (`replicatedstate.MaxDistinctMutations`), and a `COPY` of 257
 rows into one group failed with `54000`. This design removes that limit

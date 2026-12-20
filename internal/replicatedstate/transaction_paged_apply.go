@@ -204,7 +204,7 @@ func (m *Machine) planTargetStagePage(
 		// this page is durable.
 		finishPlan.systemRows = make([]transactionRowMutation, len(plan.rows))
 		for i, row := range plan.rows[:len(plan.rows)-1] {
-			finishPlan.systemRows[i] = newTransactionDelete(row.key)
+			finishPlan.systemRows[i] = transactionRowMutation{key: row.key, delete: true}
 		}
 		finishPlan.systemRows[len(plan.rows)-1] = plan.rows[len(plan.rows)-1]
 		state, stateErr := m.hypotheticalTransactionState(command, plan)
@@ -234,6 +234,18 @@ func (m *Machine) stageTargetPageRows(
 	}
 	var residentMutation, residentIntent uint64
 	var relationRows, intentRows int64
+	// Own one packed intent arena for this plan. Count only keys, never
+	// reserve space proportional to potentially large document values.
+	total := command.MutationCount() * (transactionIntentKeyBytes + transactionIntentHeaderBytes + recordChecksumLen)
+	sizes := command.RelationBatches()
+	for sizes.Next() {
+		mutations := sizes.Batch().Mutations()
+		for mutations.Next() {
+			total += len(mutations.Mutation().Key)
+		}
+	}
+	arena := make([]byte, 0, total)
+	plan.rows = slices.Grow(plan.rows, command.MutationCount()+command.RelationCount()+1)
 	seen := make(map[[transactionIntentKeyBytes]byte][]byte, command.MutationCount())
 	relations := command.RelationBatches()
 	for relations.Next() {
@@ -276,12 +288,17 @@ func (m *Machine) stageTargetPageRows(
 				// mutations together. Vote no rather than plan it twice.
 				return nil, 0, 0, 0, 0, m.pagedDuplicateKeyResult(batch.Relation), nil
 			}
-			seen[intentKey] = bytes.Clone(view.Key)
-			intentRow, err := AppendTransactionIntent(nil, id, batch.Relation, view.Key)
+			// The map dies before the command view. Durable rows below own
+			// their bytes and cannot append into a neighboring intent.
+			seen[intentKey] = view.Key
+			start := len(arena)
+			arena = append(arena, intentKey[:]...)
+			split := len(arena)
+			arena, err = AppendTransactionIntent(arena, id, batch.Relation, view.Key)
 			if err != nil {
 				return nil, 0, 0, 0, 0, 0, err
 			}
-			plan.rows = append(plan.rows, newTransactionPut(intentKey[:], intentRow))
+			plan.rows = append(plan.rows, transactionRowMutation{key: arena[start:split:split], value: arena[split:len(arena):len(arena)]})
 			intentBytes, _ := TransactionIntentResidentBytes(len(view.Key))
 			residentIntent += intentBytes
 			intentRows++
@@ -403,7 +420,13 @@ func (m *Machine) planTargetReleasePage(
 		existing.AffectedRows += affectedRows
 	}
 	var removedMutation, removedIntent uint64
-	intentKeys := make(map[[transactionIntentKeyBytes]byte]struct{}, 2*replication.MaxRelationsPerBundle)
+	var count int
+	for _, payload := range batches {
+		count += payload.Batch.MutationCount()
+	}
+	plan.rows = slices.Grow(plan.rows, count+len(batches)+1)
+	keys := make([]byte, 0, count*transactionIntentKeyBytes)
+	intentKeys := make(map[[transactionIntentKeyBytes]byte]struct{}, count)
 	for _, payload := range batches {
 		key, n, keyErr := payload.RowKey()
 		if keyErr != nil {
@@ -421,7 +444,9 @@ func (m *Machine) planTargetReleasePage(
 			intentKeys[intentKey] = struct{}{}
 			bytes, _ := TransactionIntentResidentBytes(len(mutation.Key))
 			removedIntent += bytes
-			plan.rows = append(plan.rows, newTransactionDelete(intentKey[:]))
+			start := len(keys)
+			keys = append(keys, intentKey[:]...)
+			plan.rows = append(plan.rows, transactionRowMutation{key: keys[start:len(keys):len(keys)], delete: true})
 		}
 	}
 	if removedMutation > existing.ResidentMutationBytes || removedIntent > existing.ResidentIntentBytes {
