@@ -221,6 +221,56 @@ func TestJournalCoordinatorAndIdentityConflict(t *testing.T) {
 	}
 }
 
+// Each manifest page the owner stages renews the recovery lease, so a slow
+// but progressing owner is never reported expired; once progress stops the
+// lease runs out from the last step.
+func TestJournalManifestProgressRenewsRecoveryLease(t *testing.T) {
+	now := int64(1_000)
+	withJournalClock(t, &now)
+	descriptor, pages := buildManifest(t, 100_000)
+	if len(pages) < 3 {
+		t.Fatalf("manifest pages=%d, want at least 3", len(pages))
+	}
+	j, err := OpenJournal(filepath.Join(t.TempDir(), "transactions.vtj"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	id := journalID(102)
+	targets := make([]TransactionTargetRef, MaxManifestPageTargets)
+	identities := make([]byte, MaxManifestPageTargets*MaxShardIdentityBytes*2)
+	coordinatorRaw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
+		ID: id, State: CoordinatorStaging, Revision: 1,
+		CatalogGeneration: 9, RecoveryLease: 10, Manifest: descriptor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.StageManifestCoordinator(coordinatorRaw); err != nil {
+		t.Fatal(err)
+	}
+	// Every page lands 8ns after the last, inside the 10ns lease, so the
+	// owner outlives several leases without ever expiring.
+	for i, raw := range pages {
+		now += 8
+		if _, expired, err := j.RecoveryExpired(id, 1); err != nil || expired {
+			t.Fatalf("before page %d at %d: expired=%v err=%v", i, now, expired, err)
+		}
+		if _, err := j.StageManifestSegment(id, raw, targets, identities); err != nil {
+			t.Fatalf("stage page %d: %v", i, err)
+		}
+	}
+	last := now
+	now = last + 10
+	if _, expired, err := j.RecoveryExpired(id, 1); err != nil || expired {
+		t.Fatalf("at the lease edge expired=%v err=%v", expired, err)
+	}
+	now = last + 11
+	if _, expired, err := j.RecoveryExpired(id, 1); err != nil || !expired {
+		t.Fatalf("after progress stopped expired=%v err=%v", expired, err)
+	}
+}
+
 func TestJournalSegmentedManifestSealPagedRecovery(t *testing.T) {
 	descriptor, pages := buildManifest(t, 100_000)
 	path := filepath.Join(t.TempDir(), "transactions.vtj")
