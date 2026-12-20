@@ -56,6 +56,7 @@ type SemanticTransport = gateway.ReplicatedRoundTripper
 // durable authority explicitly. DevStaticCatalog and DevPlaintext are the only
 // exceptions and are restricted to loopback development serving.
 type Config struct {
+	AbortLookup func(ReceiptOpener, serviceauthz.Authority) gateway.SplitAbortLookup
 	LocalCommit func(ReceiptOpener) gateway.DirectCommitLookup
 	// When promoting, Open closes Prepared after replicated catalog and
 	// SQL recovery. On Unix it reserves the public ports before readiness,

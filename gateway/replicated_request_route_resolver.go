@@ -8,6 +8,16 @@ import "context"
 // matches the recipe; schema or lineage drift fails closed before proposal.
 type CatalogDurableRequestRouteResolver struct {
 	catalog *CatalogHolder
+	archive SplitAbortLookup
+}
+
+// NewArchivedRequestRouteResolver also permits read-only split receipt lookups.
+func NewArchivedRequestRouteResolver(catalog *CatalogHolder, archive SplitAbortLookup) (*CatalogDurableRequestRouteResolver, error) {
+	r, err := NewCatalogDurableRequestRouteResolver(catalog)
+	if err == nil {
+		r.archive = archive
+	}
+	return r, err
 }
 
 func NewCatalogDurableRequestRouteResolver(

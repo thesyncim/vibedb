@@ -371,7 +371,8 @@ A local voter or archived record must match the authorization, tenant,
 source, schema, issuer lane, sequence and command digest.
 
 Before adopting a child, each voter archives the latest successful direct
-result per lane from the sealed parent. Each record costs 56 bytes. A
+result per lane and eligible abort receipts from the sealed parent.
+Each record costs 56 bytes. A
 remote transfer uses the authenticated split snapshot channel and binds
 the operation, partition plan, admitted plan digest and child. After an
 interruption the voter discards the partial file and restarts from another
@@ -444,8 +445,25 @@ digest, release revision and, for a cancellation fence, target ordinal.
 
 If a split changed the ownership fences but preserved the original group
 and shard incarnation, recovery can still read a prior release or retired
-abort there. It sends no mutation through the changed route. A missing
-record, replacement group or unavailable quorum keeps the request open.
+abort there. It sends no mutation through the changed route.
+
+If the original shard has left the catalog, a certified descendant can
+identify a surviving split archive. The gateway checks the split lineage,
+schema and security fences before it reads that archive. The receipt must
+match the transaction, execution pin and mutation digest.
+
+- A participant receipt also binds the coordinator group, incarnation and
+  allocation. A cancellation fence must match the target ordinal. Recovery
+  uses this evidence only after a durable coordinator abort.
+- A coordinator receipt requires both its released local target and a
+  retired abort at the same cut. It binds the original target count.
+  A staging or committed coordinator cannot supply this proof.
+
+The gateway keeps the request open if it cannot establish a required
+release. This includes missing or torn archives, earlier builds that
+exported only direct writes, paged targets and records reclaimed before
+the split. A split certificate alone cannot establish an outcome.
+
 Recovery continues releasing reachable participants after a durable abort.
 A committed decision cannot be converted to an abort. A new request ID cannot release the old state.
 
@@ -453,6 +471,8 @@ A committed decision cannot be converted to an abort. A new request ID cannot re
 
 | Claim | Test |
 | --- | --- |
+| A split exports a released abort and rejects a prepared or unretired record. | [TestSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
+| The original group has left the catalog and a child voter holds the receipt. | [TestArchivedAbortAfterParentRemoval](../../gateway/replicated_split_abort_test.go) |
 | A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](../../gateway/replicated_request_service_test.go) |
 | The ledger admits exactly the number of requests its byte arithmetic predicts (11,317 bytes each, 5,188 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |
 | Recovery replays a request abandoned before its execution pin. | `TestDurableRequestRecoveryReplaysRequestAbandonedBeforePin` in [replicated_request_recovery_wire_test.go](../../gateway/replicated_request_recovery_wire_test.go) |

@@ -1555,6 +1555,9 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if err := bindRF3EmbeddedGatewayCanonicalRows(preparedGateway, peer, identities); err != nil {
 			return err
 		}
+		preparedGateway.config.AbortLookup = func(open gatewayruntime.ReceiptOpener, authority serviceauthz.Authority) gateway.SplitAbortLookup {
+			return rf3AbortLookup(gate, authority, restoreOperations, adoptedInventory, frontendProfile, open)
+		}
 		preparedGateway.config.LocalCommit = func(open gatewayruntime.ReceiptOpener) gateway.DirectCommitLookup {
 			return rf3DirectCommitLookup(gate, schemaActivator, transportRegistry, restoreOperations, adoptedInventory, frontendProfile, open)
 		}

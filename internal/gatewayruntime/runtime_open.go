@@ -338,7 +338,8 @@ func (runtime *Runtime) open() error {
 			}
 		}
 		var lookup gateway.DirectCommitLookup
-		if config.LocalCommit != nil {
+		var archive gateway.SplitAbortLookup
+		if config.LocalCommit != nil || config.AbortLookup != nil {
 			var open ReceiptOpener
 			if config.ReplicaControlManifestPath != "" {
 				// openReplicaControl installs the shared pool before serving.
@@ -346,11 +347,16 @@ func (runtime *Runtime) open() error {
 					return runtime.controlOpener.openControlEndpointUntil(ctx, endpoint, until)
 				}
 			}
-			lookup = config.LocalCommit(open)
+			if config.LocalCommit != nil {
+				lookup = config.LocalCommit(open)
+			}
+			if config.AbortLookup != nil {
+				archive = config.AbortLookup(open, runtime.config.InternalAuthority)
+			}
 		}
 		runtime.durable, err = newReplicatedDurableRuntime(replicatedDurableRuntimeOptions{
-			LocalCommit: lookup,
-			Planner:     runtime.exec, Catalog: runtime.holder, CatalogControl: runtime.authority,
+			LocalCommit: lookup, AbortLookup: archive,
+			Planner: runtime.exec, Catalog: runtime.holder, CatalogControl: runtime.authority,
 			Replicated: runtime.replicated, Authority: runtime.config.InternalAuthority,
 			AckKey: ackKey, JournalBase: config.CatalogSessionJournal, Logf: config.Logf,
 		})

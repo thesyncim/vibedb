@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -53,5 +54,19 @@ func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator,
 			return rows, true
 		}
 		return inventory.splitCommitReceipt(group, command, manifest)
+	}
+}
+
+func rf3AbortLookup(gate *serviceauthz.Gate, authority serviceauthz.Authority, restored map[raftmember.GroupKey][32]byte, inventory *rf3AdoptedGroupInventory, tls *rafttransport.PeerTLS, open gatewayruntime.ReceiptOpener) gateway.SplitAbortLookup {
+	return func(ctx context.Context, peer gateway.ReplicatedEndpoint, group raftmember.GroupKey, q replicatedstate.SplitReceiptChallenge) (int64, bool) {
+		if _, found := restored[group]; found || ctx.Err() != nil || gate == nil || gate.CheckAuthority(authority, serviceauthz.CapabilityTransactionRecovery) != serviceauthz.DecisionAllow {
+			return 0, false
+		}
+		if peer != (gateway.ReplicatedEndpoint{}) {
+			return remoteReceiptQuery(ctx, tls, open, peer, group, q)
+		}
+		buf := receiptBuffers.Get().(*receiptLookupBuffers)
+		defer receiptBuffers.Put(buf)
+		return inventory.lookupReceipt(group, q, &buf.proof)
 	}
 }

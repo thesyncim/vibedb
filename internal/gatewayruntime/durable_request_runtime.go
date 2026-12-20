@@ -23,6 +23,7 @@ var durableRequestServiceTenant = [...]byte{
 type ReceiptOpener func(context.Context, gateway.ReplicatedEndpoint, time.Time) (rafttransport.PeerConnection, error)
 
 type replicatedDurableRuntimeOptions struct {
+	AbortLookup    gateway.SplitAbortLookup
 	LocalCommit    gateway.DirectCommitLookup
 	Planner        *gateway.Executor
 	Catalog        *gateway.CatalogHolder
@@ -61,7 +62,7 @@ func newReplicatedDurableRuntime(
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}
-	resolver, err := gateway.NewCatalogDurableRequestRouteResolver(options.Catalog)
+	resolver, err := gateway.NewArchivedRequestRouteResolver(options.Catalog, options.AbortLookup)
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}

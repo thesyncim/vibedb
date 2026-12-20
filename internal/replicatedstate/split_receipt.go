@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// One sorted, fixed-width witness per successful direct lane. There are no
+// One sorted, fixed-width witness per successful direct lane or released abort. There are no
 // cached user values or per-key indexes. Each record verifies independently,
 // so a retry needs only a binary search even after the voter is retired.
 const splitReceiptBytes = 16 + 8 + sha256.Size
@@ -86,15 +86,22 @@ func (s *SplitReceiptCut) WriteSplitReceipts(w io.Writer) error {
 		if err != nil || !bytes.Equal(k, want[:]) {
 			return ErrTransactionStateCorrupt
 		}
-		if c.State != uint8(distributedtxn.TargetReleased) || c.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
+		q := SplitReceiptChallenge{Lane: c.ID, Binding: binding, Manifest: s.manifestDigest, Command: c.LastCommandDigest}
+		scalar := uint64(c.AffectedRows)
+		if c.LastOperation != distributedtxn.ReplicatedApplySingleTarget {
+			q, scalar, err = s.abortReceipt(snap, c)
+			if err != nil || q.Lane == (distributedtxn.ID{}) {
+				return err
+			}
+		} else if c.State != uint8(distributedtxn.TargetReleased) ||
 			c.LastResultCode != ResultApplied || !c.AffectedRowsValid || c.AffectedRows < 0 ||
 			c.LastAppliedIndex == 0 || c.LastAppliedIndex > s.state.Applied ||
 			c.Revision == 0 || c.Revision != c.LastExpectedRevision {
 			return nil
 		}
 		copy(record[:16], c.ID[:])
-		binary.LittleEndian.PutUint64(record[16:24], uint64(c.AffectedRows))
-		seal := splitReceiptSeal(&record, binding, s.manifestDigest, c.LastCommandDigest)
+		binary.LittleEndian.PutUint64(record[16:24], scalar)
+		seal := splitReceiptSeal(&record, q.Binding, q.Manifest, q.Command)
 		copy(record[24:], seal[:])
 		n, err := w.Write(record[:])
 		if err == nil && n != len(record) {

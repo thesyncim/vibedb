@@ -337,6 +337,9 @@ func (service *DurableRequestService) abortStuckParticipants(
 	}
 	coordRoute, err := abortRecoveryRoute(ctx, runner.resolver, coordLogical, nil)
 	if err != nil {
+		if errors.Is(err, ErrDurableRequestRouteMismatch) && archivedAbort(ctx, runner.resolver, coordLogical, execution.Recipe, ReplicatedRoute{}, execution.Recipe.Identity.CoordinatorOrdinal) {
+			return nil
+		}
 		return err
 	}
 	id := execution.Recipe.Identity.ID
@@ -478,8 +481,11 @@ func (service *DurableRequestService) abortStuckParticipants(
 		targetRoute, resolveErr := abortRecoveryRoute(ctx, runner.resolver, logical, replicas[used][:])
 		readOnly := !durableRequestRouteMatchesTarget(targetRoute, logical)
 		if resolveErr != nil || readOnly {
-			// After the coordinator has durably aborted, an unreachable participant
-			// can only be omitted if the ledger proves its prepare was never admitted.
+			// After durable abort, a certified split archive can prove a
+			// release. Otherwise require proof prepare was never admitted.
+			if ordinal != execution.Recipe.Identity.CoordinatorOrdinal && errors.Is(resolveErr, ErrDurableRequestRouteMismatch) && archivedAbort(ctx, runner.resolver, logical, execution.Recipe, coordRoute, ordinal) {
+				continue
+			}
 			reader, ok := service.ledger.(durableRequestWaveCutReader)
 			if ok && ordinal != execution.Recipe.Identity.CoordinatorOrdinal {
 				var scratch [requestledger.MaxPendingWaveSteps]requestledger.StepRef
