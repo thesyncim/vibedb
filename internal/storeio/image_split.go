@@ -395,6 +395,9 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		} else {
 			err = appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings)
 		}
+		if err == ErrImageOverflow {
+			return dst, err
+		}
 		if err != nil {
 			// A retained range may have moved back from disk.
 			return dst, ErrJournalGap

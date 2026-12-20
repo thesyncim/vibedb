@@ -132,8 +132,11 @@ type packedAppend struct {
 }
 
 func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) error {
-	if len(name) > 255 || length > RecoveryJournalMaxCapacityBytes || length < imageBlock || len(d)+21+len(name) >= MaxImageDelta {
+	if len(name) > 255 || length > RecoveryJournalMaxCapacityBytes {
 		return ErrJournalGap
+	}
+	if length < imageBlock || len(d)+21+len(name) >= MaxImageDelta {
+		return ErrImageOverflow
 	}
 	a.s = imageStreams.Get().(*imageStream)
 	a.left = length
@@ -161,7 +164,7 @@ func (a *packedAppend) write(raw []byte) error {
 		if len(a.buf) == imageBlock || a.left == 0 && len(raw) == 0 {
 			stored := a.s.compress(a.buf)
 			if len(a.out)+4+len(stored) > MaxImageDelta {
-				return ErrJournalGap
+				return ErrImageOverflow
 			}
 			a.out = binary.LittleEndian.AppendUint32(a.out, uint32(len(stored)))
 			a.out = append(a.out, stored...)
@@ -173,8 +176,11 @@ func (a *packedAppend) write(raw []byte) error {
 
 func (a *packedAppend) finish(d *ImageDelta) error {
 	size := len(a.out) - a.payload
-	if a.left != 0 || uint64(size) >= binary.LittleEndian.Uint64(a.out[a.start+9:]) {
+	if a.left != 0 {
 		return ErrJournalGap
+	}
+	if uint64(size) >= binary.LittleEndian.Uint64(a.out[a.start+9:]) {
+		return ErrImageOverflow
 	}
 	binary.LittleEndian.PutUint32(a.out[a.start+17:], uint32(size))
 	*d = a.out

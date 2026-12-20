@@ -55,9 +55,10 @@ reconnect. By default all three voters run on the candidate host. You can
   buffers and the SQL writer use additional memory.
 - A missing or damaged scratch file forces a fresh image. Local commits
   do not depend on scratch durability. Also allow time for a new seed
-  when a [packed frame](live-snapshots.md#packed-journal-entries),
-  boundary list or mirror journal fills, or another
-  physical rewrite interrupts replay.
+  when a boundary list or mirror journal fills, or another physical
+  rewrite interrupts replay. For [oversized cuts](live-snapshots.md#oversized-cuts)
+  across tables, budget additional temporary disk for the entire frame on
+  each host. Staging that frame can delay writers.
 - Multi-table commits can cross a columnar leaf split on the same seed.
   The publisher checks the prepare against its decision in the same cut,
   then adjusts both generation numbers in the private frame. The source

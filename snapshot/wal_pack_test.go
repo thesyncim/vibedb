@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"io"
 	"math/rand/v2"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,6 +15,12 @@ import (
 )
 
 func TestPackedMultiJournalCut(t *testing.T) {
+	t.Run("both-random", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires unlink while open")
+		}
+		checkPackedCut(t, 2)
+	})
 	t.Run("repeated", func(t *testing.T) { checkPackedCut(t, -1) })
 	t.Run("random-first", func(t *testing.T) { checkPackedCut(t, 0) })
 	t.Run("random-last", func(t *testing.T) { checkPackedCut(t, 1) })
@@ -64,7 +72,7 @@ func checkPackedCut(t *testing.T, random int) {
 		}
 		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, 48<<10)}}
 		for range 256 {
-			if i == random {
+			if i == random || random == 2 {
 				for j := range entry[0].Value {
 					entry[0].Value[j] = byte(rng.Uint32())
 				}
@@ -79,10 +87,17 @@ func checkPackedCut(t *testing.T, random int) {
 		last[name] = bytes.Clone(entry[0].Value)
 		total += r.Position().Offset
 		if err = r.AppendImage(&d, name, p); err != nil {
-			t.Fatal(err)
+			if random != 2 || i != 1 || err != storeio.ErrImageOverflow {
+				t.Fatal(err)
+			}
+			var suffix storeio.ImageDelta
+			if err = r.AppendImage(&suffix, name, p); err != nil {
+				t.Fatal(err)
+			}
+			d = append(d, suffix...)
 		}
 	}
-	if total <= storeio.RecoveryJournalMaxCapacityBytes || len(d) > storeio.MaxImageDelta {
+	if total <= storeio.RecoveryJournalMaxCapacityBytes || (len(d) > storeio.MaxImageDelta) != (random == 2) {
 		t.Fatal("fixture did not cross limit", total, len(d))
 	}
 	if err := d.Finish(); err != nil || random < 0 && len(d) > 1<<20 {
@@ -90,6 +105,26 @@ func checkPackedCut(t *testing.T, random int) {
 	}
 	if err := w.appendRecord("", 0, d); err != nil {
 		t.Fatal(err)
+	}
+	if random == 2 {
+		pub := &Cursor{root: root, pos: w.pos}
+		server := httptest.NewTLSServer(pub.Handler("token"))
+		defer server.Close()
+		peer, err := (Source{URL: server.URL, Token: "token", Client: server.Client()}).peer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mirror := &Cursor{root: t.TempDir(), peer: peer, unlock: func() {}}
+		if err = mirror.log.open(mirror.root, base.Base); err != nil {
+			t.Fatal(err)
+		}
+		defer mirror.Close()
+		if ok, err := mirror.CatchUp(t.Context()); err != nil || !ok || mirror.Position() != w.pos || mirror.log.spool != nil {
+			t.Fatal(ok, err, mirror.Position())
+		}
+		root = mirror.root
+		c.root = root
+		c.log.f = mirror.log.f
 	}
 	visits := 0
 	if err := c.Visit(root, base, w.pos, func(name string, rows []storeio.RecoveryBatchEntry) error {

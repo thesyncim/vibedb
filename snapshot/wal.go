@@ -80,16 +80,18 @@ const walHeader = 8 + 32 + 8 + 2
 const walMax = walHeader + 255 + int(storeio.RecoveryJournalMaxCapacityBytes) + 32
 
 type walLog struct {
-	f   *os.File
-	pos Position
-	buf []byte
+	f       *os.File
+	pos     Position
+	buf     []byte
+	spool   *storeio.ImageSpool
+	scratch []byte
 }
 
 // appendRecord borrows data until the sync completes. Keep a single write
 // for small commits and avoid a second payload-sized buffer on large cuts.
 func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 	size := walHeader + len(name) + len(data) + 32
-	if size > walMax || len(name) > 255 || (name != "" && !validJournal(name)) || len(data) == 0 {
+	if size <= 0 || uint64(size) > uint64(^uint32(0)) || size > walMax && (name != "" || off != 0) || len(name) > 255 || (name != "" && !validJournal(name)) || len(data) == 0 {
 		return errWAL
 	}
 	large := len(data) >= 64<<10
@@ -145,20 +147,76 @@ func validJournalBytes(name []byte) bool {
 	return bytes.HasSuffix(name, []byte(".vjc.rjournal")) && !bytes.ContainsAny(name, "/\\:\x00")
 }
 
+func (l *walLog) releaseSpool() {
+	if l.spool != nil {
+		l.spool.Close()
+		l.spool = nil
+		l.buf, l.scratch = l.scratch, nil
+	}
+}
+
+// Oversized cuts are streamed to unlinked storage before verification.
+// Never allocate from the peer's declared frame length.
+func (l *walLog) readLarge(r io.Reader, size int) error {
+	l.buf = slices.Grow(l.buf, (64<<10)-8)[:64<<10]
+	if _, err := io.ReadFull(r, l.buf[8:walHeader]); err != nil {
+		return err
+	}
+	if [32]byte(l.buf[8:40]) != l.pos.Digest || binary.LittleEndian.Uint64(l.buf[40:]) != 0 || binary.LittleEndian.Uint16(l.buf[48:]) != 0 {
+		return errWAL
+	}
+	s, err := storeio.NewImageSpool()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if l.spool == nil {
+			s.Close()
+		}
+	}()
+	if err = s.WriteAt(l.buf[:walHeader], 0); err != nil {
+		return err
+	}
+	for at := walHeader; at < size; {
+		b := l.buf[:min(len(l.buf), size-at)]
+		if _, err = io.ReadFull(r, b); err != nil {
+			return err
+		}
+		if err = s.WriteAt(b, int64(at)); err != nil {
+			return err
+		}
+		at += len(b)
+	}
+	raw, err := s.Map(size)
+	if err != nil {
+		return err
+	}
+	l.scratch = l.buf[:0]
+	l.buf, l.spool = raw, s
+	return nil
+}
+
 func (l *walLog) read(r io.Reader) error {
+	l.releaseSpool()
 	l.buf = slices.Grow(l.buf[:0], 8)[:8]
 	if _, e := io.ReadFull(r, l.buf); e != nil {
 		return e
 	}
 	size := int(binary.LittleEndian.Uint32(l.buf))
-	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+32 || size > walMax {
+	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+32 {
 		return errWAL
 	}
-	if size > 1024 && cap(l.buf) < size && size <= 8192 {
-		l.buf = slices.Grow(l.buf, 8192-8)
+	var e error
+	if size > walMax {
+		e = l.readLarge(r, size)
+	} else {
+		if size > 1024 && cap(l.buf) < size && size <= 8192 {
+			l.buf = slices.Grow(l.buf, 8192-8)
+		}
+		l.buf = slices.Grow(l.buf, size-8)[:size]
+		_, e = io.ReadFull(r, l.buf[8:])
 	}
-	l.buf = slices.Grow(l.buf, size-8)[:size]
-	if _, e := io.ReadFull(r, l.buf[8:]); e != nil {
+	if e != nil {
 		if e == io.EOF {
 			return io.ErrUnexpectedEOF
 		}
@@ -167,6 +225,7 @@ func (l *walLog) read(r io.Reader) error {
 	b := l.buf
 	n := int(binary.LittleEndian.Uint16(b[48:]))
 	if n > 255 || walHeader+n >= size-32 || (n != 0 && !validJournalBytes(b[walHeader:walHeader+n])) || [32]byte(b[8:40]) != l.pos.Digest || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
+		l.releaseSpool()
 		return errWAL
 	}
 	return nil
@@ -178,6 +237,9 @@ func (l *walLog) advance() {
 }
 
 func (l *walLog) append() error {
+	if l.spool != nil {
+		defer l.releaseSpool()
+	}
 	if _, err := l.f.WriteAt(l.buf, l.pos.End); err != nil {
 		return err
 	}
@@ -256,6 +318,7 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 	}
 	var l walLog
+	defer l.releaseSpool()
 	l.pos, e = ParsePosition(want.Base)
 	if e != nil {
 		return e

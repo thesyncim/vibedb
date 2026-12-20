@@ -171,10 +171,10 @@ The cursor keeps positions per table and reuses record buffers. If the
 next append would make the group exceed 45,043 sectors of 512 bytes,
 the publisher tries to pack completed journal appends in place. It keeps
 the whole cut in one frame. A cut can therefore carry more than 22 MiB
-of original records across several tables. Each individual destination
-journal must still fit. Recycling, schema or job changes and groups that
-still overflow can force a new base snapshot. Reopening the publisher also takes a new
-snapshot. Use cursors at both ends. The snapshot CLI and `Source.Run`
+of original records across several tables. If packing is insufficient,
+the publisher can [stage the cut on disk](#oversized-cuts). Recycling,
+schema or job changes and a full destination journal can still force a
+new base snapshot. Reopening the publisher also takes a new snapshot. Use cursors at both ends. The snapshot CLI and `Source.Run`
 mirror base versions only.
 
 ## Tests that pin this behaviour
@@ -222,7 +222,30 @@ and generation at every split boundary. A retry reads the original bytes
 from memory or the private spill file. Conditional records still need a
 matching decision in the same cut.
 
-A group that does not fit after packing requires a new seed. Each
-destination journal must have room for the decoded records. Restore uses one 64 KiB
+Each destination journal must have room for the decoded records.
+Restore uses one 64 KiB
 decode buffer in addition to the frame. The change reader can retain one
 decoded journal to resolve repeated keys across blocks.
+
+## Oversized cuts
+
+Use matching builds and a temporary directory that supports unlinking an
+open file. Older readers reject frames larger than their journal limit.
+The publisher retries an overflowing group under the same writer locks.
+It stages one table at a time and writes the decision prefix after all
+generation translations. The extra disk I/O can extend the write pause.
+The WAL still contains one frame, with an empty name, offset zero and
+one digest. A receiver verifies the whole frame before acknowledging it.
+A torn final frame rolls back to the previous complete position on reopen.
+
+Allow temporary disk space for the whole cut on the publisher and on
+each receiver or reader, in addition to the WAL itself. The files are
+unlinked before the first write. On Unix they are mapped read-only after
+writing. File-backed pages can contribute to RSS. The receiver reuses
+64 KiB of transfer scratch. Never assume the frame is heap-resident.
+
+The 32-bit frame length includes 82 bytes of framing. Each table append
+and the decision prefix must still fit together after packing. A new
+seed can be necessary if those bounds are exceeded or temporary storage
+is unavailable. A failed transfer must be retried from the last verified
+position.

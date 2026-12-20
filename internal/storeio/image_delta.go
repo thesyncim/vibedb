@@ -29,7 +29,13 @@ func (d *ImageDelta) reserve(name string, off, size, n uint64) ([]byte, error) {
 	}
 	k := 21 + len(name) + int(n)
 	if len(*d)+k > MaxImageDelta {
-		if err := d.compact(); err != nil || len(*d)+k > MaxImageDelta {
+		if err := d.compact(); err != nil {
+			return nil, err
+		}
+		if len(*d)+k > MaxImageDelta {
+			if off == 0 && size != 0 {
+				return nil, ErrImageOverflow
+			}
 			return nil, ErrJournalGap
 		}
 	}

@@ -31,6 +31,7 @@ type JournalCursor struct {
 	order              []*durable.Table
 	marker, nextMarker storeio.MarkerPosition
 	delta              storeio.ImageDelta
+	spool              *storeio.ImageSpool
 }
 
 type columnarImage struct {
@@ -51,6 +52,7 @@ type journalMember struct {
 
 // Close releases the journal write path when the last cursor leaves.
 func (c *JournalCursor) Close() {
+	c.releaseSpool()
 	for i := range c.members {
 		if t := c.members[i].tracked; t != nil {
 			c.members[i].table.StopImageSplits(c.members[i].columnar.split)
@@ -191,6 +193,7 @@ func (c *JournalCursor) checkLocked() error {
 
 // Advance is called only after the copied record has been synced.
 func (c *JournalCursor) Advance() {
+	c.releaseSpool()
 	if c.pending == len(c.members) {
 		for i := range c.members {
 			m := &c.members[i]
@@ -270,6 +273,7 @@ func (c *JournalCursor) seal(ctx context.Context, s *Session, ticket string, per
 				return err
 			}
 			ticket, err = persist(c.delta)
+			c.releaseSpool()
 			if err != nil {
 				return err
 			}
@@ -324,7 +328,37 @@ func (c *JournalCursor) readGroup(ctx context.Context) (string, uint64, []byte, 
 	return "", 0, c.delta, nil
 }
 
+func (c *JournalCursor) releaseSpool() {
+	if c.spool != nil {
+		c.spool.Close()
+		c.spool = nil
+		c.delta = nil
+	}
+}
+
 func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
+	err := c.captureEntries(marker, nil)
+	if err != storeio.ErrImageOverflow {
+		return err
+	}
+	// The first attempt may have translated decisions in its private
+	// buffer. Re-read the marker before rebuilding under the same gates.
+	spool, err := storeio.NewImageSpool()
+	if err != nil {
+		return storeio.ErrJournalGap
+	}
+	if err = c.captureEntries(marker, spool); err != nil {
+		spool.Close()
+		if err == storeio.ErrImageOverflow {
+			return storeio.ErrJournalGap
+		}
+		return err
+	}
+	c.spool = spool
+	return nil
+}
+
+func (c *JournalCursor) captureEntries(marker *storeio.TxnMarker, spool *storeio.ImageSpool) error {
 	c.delta = c.delta[:0]
 	// Stage decisions first so split tables can rebind their own prepare
 	// generations in the same private frame. Publish only the whole cut.
@@ -332,6 +366,8 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 	if err := marker.AppendImage(&c.delta, c.marker); err != nil {
 		return err
 	}
+	prefix := len(c.delta)
+	total := prefix
 	for i := range c.members {
 		m := &c.members[i]
 		m.after = m.table.ImagePosition()
@@ -358,17 +394,42 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 				}
 				return err
 			}
-			continue
-		}
-		if col != nil {
-			col.nextReplica = m.after
-		}
-		if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
-			if m.table.IsColumnar() && e == storeio.ErrJournalGap {
-				return ErrColumnarImageChanged
+		} else {
+			if col != nil {
+				col.nextReplica = m.after
 			}
-			return e
+			if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
+				if m.table.IsColumnar() && e == storeio.ErrJournalGap {
+					return ErrColumnarImageChanged
+				}
+				return e
+			}
+		}
+		if spool != nil {
+			entry := c.delta[prefix:]
+			if uint64(total)+uint64(len(entry)) > uint64(^uint32(0))-82 || len(entry) > int(^uint(0)>>1)-total {
+				return storeio.ErrJournalGap
+			}
+			if err := spool.WriteAt(entry, int64(total)); err != nil {
+				return err
+			}
+			total += len(entry)
+			c.delta = c.delta[:prefix]
 		}
 	}
-	return c.delta.Finish()
+	if spool == nil {
+		return c.delta.Finish()
+	}
+	// Write the decision prefix last, after all generation translations.
+	if prefix != 0 {
+		if err := spool.WriteAt(c.delta, 0); err != nil {
+			return err
+		}
+	}
+	raw, err := spool.Map(total)
+	if err != nil {
+		return err
+	}
+	c.delta = raw
+	return nil
 }

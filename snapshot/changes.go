@@ -119,6 +119,7 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 			return e
 		}
 	}
+	defer c.log.releaseSpool()
 	f := c.log.f
 	var e error
 	if _, e = f.Seek(c.log.pos.End, io.SeekStart); e != nil {

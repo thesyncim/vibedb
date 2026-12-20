@@ -159,6 +159,7 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 		return ok, err // idle, failed, or a new base
 	}
 	defer func() {
+		c.log.releaseSpool()
 		c.response.Close()
 		c.response = nil
 	}()
@@ -225,6 +226,7 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 			return false, e
 		}
 		if e = c.log.appendRecord(name, off, b); e != nil {
+			c.tail.Close()
 			c.fault = e
 			c.publish(true)
 			return false, e

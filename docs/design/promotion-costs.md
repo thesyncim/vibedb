@@ -388,7 +388,8 @@ For payloads of 64 KiB or more the publisher hashes and writes the borrowed
 journal bytes directly. It writes the header, payload and digest in order
 and syncs once before acknowledging the cursor. A short final frame is
 discarded on reopen. A complete frame with a bad checksum stops recovery.
-The mirror still buffers one frame and the physical journal limit still applies.
+The physical journal limit still applies. The mirror can stage oversized
+frames on disk.
 
 | Benchmark | Version | Time | Heap bytes allocated | Allocations |
 | --- | --- | ---: | ---: | ---: |
@@ -419,8 +420,8 @@ covers restoration after one or both participants split.
 with highly repetitive 48 KiB values. The 25,427,968 bytes of journal
 records fit in one 134,201-byte WAL frame. The test compares both restored
 files byte for byte and checks the final write per key. A group this large
-previously exceeded the frame budget. Incompressible values can still
-require a fresh seed.
+previously exceeded the frame budget. Incompressible groups can now
+use [disk staging](live-snapshots.md#oversized-cuts).
 
 `BenchmarkImagePack` copies, packs and decodes a repetitive 1 MiB input
 in memory. The median of three runs on an Apple M4 Max with two Go
@@ -464,3 +465,18 @@ translating generations and packing. They exclude creating the spill,
 warming scratch, syncing the WAL and network transfer. Larger records or
 a cold pool may allocate. `TestPackedSplitReplay` compares the decoded
 journal and decision to ordinary replay and rejects damaged retention.
+
+### Receiving an oversized cut
+
+`TestPackedMultiJournalCut/both-random` transfers two incompressible
+journals through a loopback TLS mirror, checks the change reader and
+compares both restored files with the originals. `TestJournalCursorSpool`
+exercises publisher capture from two durable tables. `TestOversizedWALRecovery`
+covers interrupted reads, checksum corruption and a torn final write.
+
+`BenchmarkOversizedWALReceive` reads a 25 MiB frame from a local file,
+writes temporary storage, verifies the digest and releases the mapping.
+Three runs of three warm iterations on an Apple M4 Max took 38–74 ms
+per frame (57 ms median), 728 B/op and 10 allocations/op. The initial
+64 KiB allocation, network transfer and mirror WAL sync are outside the
+timer. The heap counter excludes mapped pages.
