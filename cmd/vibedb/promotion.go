@@ -59,10 +59,13 @@ func runPromotion(args []string) int {
 		if *serve {
 			flags++
 		}
-		if fs.NFlag() != flags || *binary == "" || *receive < 2 || *receive > 3 {
-			return usageError(os.Stderr, cmd, "--receive-voter requires --root and --shard-binary and accepts --serve")
+		if *ledger != "" && *handoff != "" && *serve {
+			flags += 2
 		}
-		if err := receivePromotionVoter(*root, *binary, *receive, *serve); err != nil {
+		if fs.NFlag() != flags || *binary == "" || *receive < 2 || *receive > 3 {
+			return usageError(os.Stderr, cmd, "--receive-voter requires --root and --shard-binary and accepts --serve [--ledger <address> --handoff <name>]")
+		}
+		if err := receivePromotionVoter(*root, *binary, *receive, *serve, *ledger, *handoff); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

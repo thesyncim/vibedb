@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/snapshot"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -69,4 +70,55 @@ func (l *promotionLedger) claim(ctx context.Context, poll *snapshot.ClaimPoll, h
 		h.Ledger.Close()
 	}
 	return err
+}
+
+// A receiver may lose the activation stream after Raft acknowledged
+// catch-up and the supervisor claimed the cut. Only consult the ledger
+// after preflight. Never mutate a ticket or infer ownership from EOF.
+func recoverVoterActivation(ctx context.Context, job dbimage.Job, addr, name string) (dbimage.Job, error) {
+	l := promotionLedger{dial: promotionLedgerDialer(addr)}
+	h := snapshot.Handoff{Name: name}
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return dbimage.Job{}, ctx.Err()
+			case <-time.After(100 * time.Millisecond << (attempt - 1)):
+			}
+		}
+		err = l.connect(ctx, &h)
+		if err != nil {
+			continue
+		}
+		var pos snapshot.Position
+		pos, err = h.ClaimedPosition(ctx, job.ID)
+		h.Ledger.Close()
+		if err == nil {
+			return voterActivationAt(job, pos)
+		}
+		if errors.Is(err, snapshot.ErrSuperseded) || errors.Is(err, vibedb.ErrRemoteProtocol) {
+			break
+		}
+	}
+	return dbimage.Job{}, errors.Join(errors.New("cannot verify voter activation"), err)
+}
+
+func voterActivationAt(job dbimage.Job, pos snapshot.Position) (dbimage.Job, error) {
+	seed, err := snapshot.ParsePosition(job.Online)
+	if err != nil || seed.Base != pos.Base || pos.End < seed.End || pos.End == seed.End && pos != seed {
+		return dbimage.Job{}, errors.New("claimed position outside voter seed")
+	}
+	if job.CaughtUp != "" {
+		prior, e := snapshot.ParsePosition(job.CaughtUp)
+		if e != nil || prior.Base != pos.Base || prior.End > pos.End || prior.End == pos.End && prior != pos {
+			return dbimage.Job{}, errors.New("claimed position behind voter")
+		}
+	}
+	if pos != seed {
+		job.CaughtUp = pos.String()
+	}
+	job.Pending = ""
+	job.Phase = "active"
+	return job, nil
 }

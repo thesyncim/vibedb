@@ -255,10 +255,13 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 // polls. It never caches a decision. A new session after a disconnect must
 // address the same linearizable ledger. Use from one goroutine at a time.
 type ClaimPoll struct {
-	name   string
-	pos    Position
-	ticket string
-	read   handoffRead
+	// RecordPosition stores a lookup by unique owner before competing for
+	// a released ticket. Independent RF3 voters use it to find the final cut.
+	RecordPosition bool
+	name           string
+	pos            Position
+	ticket         string
+	read           handoffRead
 }
 
 // TryClaim performs the same conditional handoff as Handoff.TryClaim.
@@ -293,6 +296,11 @@ func (poll *ClaimPoll) TryClaim(ctx context.Context, h Handoff, p Position, owne
 		return ErrNotReady
 	}
 	if state == "released" || state == "fenced" {
+		if poll.RecordPosition {
+			if err := h.recordPosition(ctx, owner, p); err != nil {
+				return err
+			}
+		}
 		result, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?", owner, ticket, state)
 		if claimErr == nil && result.RowsAffected == 1 {
 			return nil

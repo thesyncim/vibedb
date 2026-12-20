@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/snapshot"
 )
 
@@ -80,5 +81,30 @@ func TestPromotionReconnectLedger(t *testing.T) {
 	pos.End++
 	if err := l.claim(ctx, &poll, &h, pos, owner); err != snapshot.ErrNotReady || calls != 5 {
 		t.Fatalf("different cut: %v calls=%d", err, calls)
+	}
+}
+
+func TestVoterActivationPosition(t *testing.T) {
+	seed := snapshot.Position{Base: strings.Repeat("a", 64), End: 4, Digest: [32]byte{1}}
+	job := dbimage.Job{ID: strings.Repeat("b", 64), Online: seed.String(), Phase: "prepared", RaftTail: true, Completed: 3, Schemas: []string{"items"}}
+	final := seed
+	final.End = 15
+	final.Digest[0] = 2
+	active, err := voterActivationAt(job, final)
+	if err != nil || !active.Active() || active.CaughtUp != final.String() {
+		t.Fatal(active, err)
+	}
+	for _, bad := range []snapshot.Position{
+		{Base: strings.Repeat("c", 64), End: 15},
+		{Base: seed.Base, End: 3},
+		{Base: seed.Base, End: 4, Digest: [32]byte{2}},
+	} {
+		if _, err := voterActivationAt(job, bad); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	job.CaughtUp = final.String()
+	if _, err := voterActivationAt(job, seed); err == nil {
+		t.Fatal("regressed prior cut")
 	}
 }

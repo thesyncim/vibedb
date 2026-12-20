@@ -14,8 +14,9 @@ serve reads and writes together if the candidate host disappears.
 Clients must reconnect to a surviving endpoint.
 
 This requires two live voters with their original disks and a working
-peer network. Losing the supervisor before both receivers activate can
-still interrupt the move. Keep the candidate workspace for recovery.
+peer network. To survive a crash between the ownership claim and
+delivery of the decision, [configure ledger recovery](#recover-a-missing-activation-decision).
+Keep the candidate workspace for failures before the claim.
 There is no automatic replacement of a lost voter disk.
 
 ## Prepare the hosts
@@ -84,11 +85,39 @@ Run each receiver under a host service manager that keeps it alive if
 the transport disconnects. A remote shell that terminates the process
 group on logout can still take down that voter.
 
-Before activation, a disconnected receiver exits without opening SQL.
+Without ledger recovery, a receiver disconnected before activation exits without opening SQL.
 After activation, stopping the candidate no longer shuts down independent
 receivers. Send SIGTERM to each receiver for planned shutdown. It retains
 the workspace lock while running. Stop it before restarting the original
 launcher against that disk. Keep the original local writer fenced.
+
+## Recover a missing activation decision
+
+Run a linearizable handoff ledger outside the candidate failure domain.
+On **each receiver**, set `VIBEDB_LEDGER_CERT` and `VIBEDB_LEDGER_KEY`
+to host-local credentials with read access to `vibedb_handoffs`. Trust
+the ledger server certificate through the system roots. The launcher
+does not forward the candidate's secrets. Add the following flags to the
+receiver command, using the candidate's ledger and exact handoff name.
+
+```sh
+--serve --ledger control.example.org:8443 --handoff orders-move
+```
+
+If the stream closes after preflight but before delivery of the complete
+activation message, the receiver makes up to five attempts to verify the
+decision over mutual TLS. It checks the original seed and position, saves
+the active job and releases the serving gate. During a leader election
+the gateway retries the authoritative admission read for up to 15 seconds.
+
+Remote promotion adds one ledger insert before the ownership update.
+The row keyed by `rf3/<job ID>` stores the final snapshot position. A
+losing candidate can leave such a row. The receiver reconstructs the
+handoff ticket from the name and position and requires that ticket's
+holder to equal its job ID. It never writes to the ledger. A missing
+claim, a different winner or an unreachable ledger leaves SQL closed.
+Retain both rows for recovery. A broken transport must deliver EOF to
+the receiver. A stalled stream alone does not trigger takeover.
 
 ## Recovery
 
@@ -136,8 +165,7 @@ temporary space for a second copy. If another interruption leaves two
 staging directories, the next attempt keeps the longer prefix for each
 file, including files the retry never reached.
 
-After
-publication the receiver replies with `R` and reuses the installed files,
+After publication the receiver replies with `R` and reuses the installed files,
 even if the supervisor missed the acknowledgement. A prepared voter
 stays closed to SQL until activation.
 
@@ -161,5 +189,13 @@ The `lost-ack` variant withholds both activation replies from the
 supervisor. Once the launchers observe both acknowledgements, the test
 removes the candidate before it opens its SQL gate. The two remaining
 voters must verify the final source rows, commit another insert and read
-it from the other voter. This covers lost replies. If either receiver
-never gets the decision, recover the original supervisor workspace.
+it from the other voter. This covers lost replies. Without ledger
+recovery, a missing decision requires the original supervisor workspace.
+
+The `claimed` test runs a separate, single-node test ledger in a fourth
+container. It kills the supervisor immediately after the ownership update,
+before it saves the active job or sends either activation message. Both
+receivers must recover through the ledger and serve the same SQL checks.
+On Linux arm64 the first survivor check took 5.06 s, 5.01 s and 0.04 s
+in three runs. This test exercises candidate loss with an available ledger.
+It does not cover ledger quorum loss or measure end-to-end outage.

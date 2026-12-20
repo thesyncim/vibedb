@@ -42,7 +42,23 @@ func TestPromotionRemoteVoters(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer db.Close()
-	ctl, e := vibedb.Open(filepath.Join(dir, "control"))
+	var ctl vibedb.DB
+	var control *promotionLedger
+	addr := os.Getenv("VIBEDB_TEST_LEDGER")
+	if addr != "" {
+		l := promotionLedger{dial: promotionLedgerDialer(addr)}
+		var handoff snapshot.Handoff
+		if e = l.connect(ctx, &handoff); e != nil {
+			t.Fatal(e)
+		}
+		ctl = handoff.Ledger
+		if e = l.conn.SetDeadline(time.Now().Add(4 * time.Minute)); e != nil {
+			t.Fatal(e)
+		}
+		control = &promotionLedger{dial: promotionLedgerDialer(addr)}
+	} else {
+		ctl, e = vibedb.Open(filepath.Join(dir, "control"))
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -58,7 +74,7 @@ func TestPromotionRemoteVoters(t *testing.T) {
 	server := httptest.NewTLSServer(pub.Handler("key"))
 	defer server.Close()
 	h := snapshot.Handoff{Name: "voters", Ledger: ctl}
-	p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, schemas: []string{schema}, shard: shard, handoff: h, nodes: &promotionNodes{}}
+	p := onlinePromotion{ledger: control, root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, schemas: []string{schema}, shard: shard, handoff: h, nodes: &promotionNodes{}}
 	defer p.nodes.close()
 	defer func() {
 		if t.Failed() {
@@ -71,6 +87,13 @@ func TestPromotionRemoteVoters(t *testing.T) {
 	initial := pub.Position()
 	updates := 0
 	p.hook = func(phase string) error {
+		if phase == "claimed" && addr != "" {
+			if err := os.WriteFile("/tmp/claimed", nil, 0600); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		if phase == "ready" && cut.IsZero() {
 			// Keep changing an already prepared columnar row across
 			// several readiness rounds. The three voters must follow the

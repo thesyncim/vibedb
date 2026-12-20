@@ -340,7 +340,9 @@ vibedb cluster promote --root <dir> [--status | --cancel | --standby]
 uses `cluster promote --receive-voter <2|3> --root <dir> --shard-binary <path> [--serve]`
 on the designated host over a private authenticated stream. Receiver
 `--serve` keeps an activated voter running after the stream closes.
-Use SIGTERM on that host to stop it.
+Use SIGTERM on that host to stop it. With receiver `--serve`, add both
+`--ledger <tls-address>` and `--handoff <name>` to
+[recover a missing activation decision](../design/promotion-voters.md#recover-a-missing-activation-decision).
 
 Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
 [live snapshots and promotion](../design/local-promotion.md) to capture

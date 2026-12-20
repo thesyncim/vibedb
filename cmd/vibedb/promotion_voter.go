@@ -488,7 +488,7 @@ func voterStage(root, id string, number int, manifest [sha256.Size]byte) string 
 	return filepath.Join(filepath.Dir(root), fmt.Sprintf(".voter-install-%x", key))
 }
 
-func receivePromotionVoter(root, binary string, number int, serve bool) error {
+func receivePromotionVoter(root, binary string, number int, serve bool, ledgerAddr, handoff string) error {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
 		return errors.New("expected absolute RF3 voter root")
 	}
@@ -637,11 +637,16 @@ func receivePromotionVoter(root, binary string, number int, serve bool) error {
 	}
 	// Only the receiver holding the lock may persist activation. An input
 	// goroutine must never publish a job after the receiver has returned.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var active dbimage.Job
 	finished := make(chan error, 1)
 	go func() {
 		var err error
 		active, err = readVoterJob(os.Stdin, root)
+		if serve && ledgerAddr != "" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			active, err = recoverVoterActivation(ctx, job, ledgerAddr, handoff)
+		}
 		finished <- err
 	}()
 	stopped := func() error { return fmt.Errorf("voter stopped: %v %s", child.waitError(), child.diagnostics.String()) }

@@ -12,7 +12,7 @@ tmp=$(mktemp -d)
 image=debian:bookworm-slim
 cleanup() {
   rc=$?
-  for i in 1 2 3; do
+  for i in 1 2 3 control; do
     if (( rc )); then docker logs --tail 30 "$net-$i" || true; fi
     docker rm -f "$net-$i" >/dev/null 2>&1 || true
   done
@@ -48,6 +48,29 @@ exit "$status"
 LAUNCH
 chmod 755 "$tmp/launch"
 common=(--network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
+if [[ $fault == claimed ]]; then
+  mkdir "$tmp/tls"
+  cat >"$tmp/tls/openssl.cnf" <<'CONF'
+[req]
+distinguished_name=subject
+prompt=no
+x509_extensions=ext
+[subject]
+CN=control
+[ext]
+subjectAltName=DNS:control
+basicConstraints=CA:TRUE
+extendedKeyUsage=serverAuth,clientAuth
+CONF
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$tmp/tls/openssl.cnf" -keyout "$tmp/tls/key" -out "$tmp/tls/cert" 2>/dev/null
+  common+=(-v "$tmp/tls:/tls:ro" -e SSL_CERT_FILE=/tls/cert -e VIBEDB_LEDGER_CERT=/tls/cert -e VIBEDB_LEDGER_KEY=/tls/key -e VIBEDB_TEST_LEDGER=control:8443)
+  docker run -d --name "$net-control" --network-alias control "${common[@]}" -v "$test_binary:/test:ro" -e VIBEDB_TEST_CONTROL=1 "$image" /test -test.run '^TestPromotionControlServer$' -test.timeout=5m >/dev/null
+  for ((attempt=0;attempt<50;attempt++)); do
+    if docker exec "$net-control" test -f /tmp/listening; then break; fi
+    sleep .1
+  done
+  docker exec "$net-control" test -f /tmp/listening
+fi
 for i in 2 3; do
   docker volume create "$net-$i" >/dev/null
   docker run -d --name "$net-$i" "${common[@]}" -v "$net-$i:/pipe" -v "$cli:/vibedb:ro" -v "$test_binary:/test:ro" "$image" bash -c '
@@ -56,7 +79,9 @@ for i in 2 3; do
     mkfifo root request response status
     read -r root <root
     rc=0
-    /vibedb cluster promote --receive-voter "$1" --serve --root "$root" --shard-binary /shard <request >response || rc=$?
+    args=()
+    if [[ -n ${VIBEDB_TEST_LEDGER:-} ]]; then args=(--ledger "$VIBEDB_TEST_LEDGER" --handoff voters); fi
+    /vibedb cluster promote --receive-voter "$1" --serve --root "$root" --shard-binary /shard "${args[@]}" <request >response || rc=$?
     echo "$rc" >status
     exit "$rc"
   ' -- "$i" >/dev/null
@@ -77,7 +102,15 @@ docker exec -e VIBEDB_PHYSICAL_TEST_SHARD_BINARY=/shard -e VIBEDB_PROMOTION_LAUN
   "$net-1" /test -test.run '^TestPromotionRemoteVoters$' -test.v -test.timeout=4m >"$tmp/results" 2>&1 &
 runner=$!
 lost=0
-if [[ $fault == lost-ack ]]; then
+if [[ $fault == claimed ]]; then
+  lost=1
+  for ((attempt=0;attempt<240;attempt++)); do
+    if docker exec "$net-1" test -f /tmp/claimed; then break; fi
+    if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
+    sleep .5
+  done
+  docker exec "$net-1" test -f /tmp/claimed
+elif [[ $fault == lost-ack ]]; then
   lost=1
   for i in 2 3; do
     for ((attempt=0;attempt<240;attempt++)); do

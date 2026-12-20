@@ -271,7 +271,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 				pos = next
 			}
 
-			var poll snapshot.ClaimPoll
+			poll := snapshot.ClaimPoll{RecordPosition: p.nodes != nil && p.nodes.remote[0] != nil}
 			claim := func() error {
 				if p.nodes != nil {
 					if e := p.nodes.check(); e != nil {

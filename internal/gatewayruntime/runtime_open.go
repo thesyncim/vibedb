@@ -422,7 +422,24 @@ func (runtime *Runtime) open() error {
 			return fmt.Errorf("listen gateway %q: %w", config.ListenAddress, err)
 		}
 	}
-	if err = runtime.restoreFrontendDrainFromDirectory(runtime.ctx); err != nil {
+	err = runtime.restoreFrontendDrainFromDirectory(runtime.ctx)
+	// The supervisor can be the retiring catalog leader. Keep admission
+	// closed during the election and require a fresh authoritative read.
+	if config.Prepared != nil && errors.Is(err, gateway.ErrReplicatedLeader) {
+		ctx, cancel := context.WithTimeout(runtime.ctx, 15*time.Second)
+		defer cancel()
+		retry := time.NewTicker(50 * time.Millisecond)
+		defer retry.Stop()
+		for errors.Is(err, gateway.ErrReplicatedLeader) {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("restore frontend admission lifecycle: %w", errors.Join(err, ctx.Err()))
+			case <-retry.C:
+				err = runtime.restoreFrontendDrainFromDirectory(ctx)
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("restore frontend admission lifecycle: %w", err)
 	}
 	return nil

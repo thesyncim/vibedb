@@ -118,6 +118,8 @@ A candidate on a different host must use its own empty workspace. Start
 it before release. After a claim, keep the winner's disk for supervisor recovery.
 [Independently managed voters](promotion-voters.md#keep-serving-after-candidate-loss)
 can continue serving after both activate, even if the candidate disappears.
+With [ledger recovery](promotion-voters.md#recover-a-missing-activation-decision),
+they can also finish activation after a committed claim.
 
 ### What happens with `--serve`
 
