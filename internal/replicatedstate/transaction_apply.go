@@ -1372,22 +1372,25 @@ relationLoop:
 		// intents/payloads atomically. A prepare that fits by itself can still
 		// exceed the frozen transaction budget at finish. Refuse before storing
 		// any prepared intent, while retaining the same exact apply limits.
-		finishPlan.systemRows = make([]transactionRowMutation, len(plan.rows))
-		for index, row := range plan.rows[:len(plan.rows)-1] {
-			finishPlan.systemRows[index] = newTransactionDelete(row.key)
-		}
-		// Control encoding is fixed-width apart from the unchanged scope list.
-		finishPlan.systemRows[len(plan.rows)-1] = plan.rows[len(plan.rows)-1]
-		next, stateErr := m.hypotheticalTransactionState(command, plan)
-		if stateErr != nil {
-			return transactionCommandPlan{}, stateErr
-		}
-		next.DataChainDigest = finishPlan.dataChainDigest
-		if err := m.checkTransitionCapacity(next, finishPlan.changes, finishPlan); err != nil {
+		if err := m.checkPreparedRelease(command, plan, finishPlan); err != nil {
 			return transactionCommandPlan{}, err
 		}
 	}
 	return plan, nil
+}
+
+// checkPreparedRelease proves the eventual finish fits before voting yes.
+// The control value has fixed width apart from its unchanged scope list.
+func (m *Machine) checkPreparedRelease(command replication.CommandView, plan transactionCommandPlan, finish commandPlan) error {
+	if len(plan.rows) == 0 {
+		return ErrTransactionStateCorrupt
+	}
+	next, err := m.hypotheticalTransactionState(command, plan)
+	if err != nil {
+		return err
+	}
+	next.DataChainDigest = finish.dataChainDigest
+	return m.checkPlannedCapacity(next, finish.changes, finish, capacityRows{rows: plan.rows, release: true})
 }
 
 func (m *Machine) planTargetTransition(

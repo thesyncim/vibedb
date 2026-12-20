@@ -202,17 +202,7 @@ func (m *Machine) planTargetStagePage(
 		// The page's release publishes its mutations and deletes its rows in
 		// one batch. Refuse now if that batch could not fit, while nothing of
 		// this page is durable.
-		finishPlan.systemRows = make([]transactionRowMutation, len(plan.rows))
-		for i, row := range plan.rows[:len(plan.rows)-1] {
-			finishPlan.systemRows[i] = transactionRowMutation{key: row.key, delete: true}
-		}
-		finishPlan.systemRows[len(plan.rows)-1] = plan.rows[len(plan.rows)-1]
-		state, stateErr := m.hypotheticalTransactionState(command, plan)
-		if stateErr != nil {
-			return transactionCommandPlan{}, stateErr
-		}
-		state.DataChainDigest = finishPlan.dataChainDigest
-		if err := m.checkTransitionCapacity(state, finishPlan.changes, finishPlan); err != nil {
+		if err := m.checkPreparedRelease(command, plan, finishPlan); err != nil {
 			return transactionCommandPlan{}, err
 		}
 	}

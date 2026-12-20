@@ -104,6 +104,11 @@ While A is waiting for B, another transaction trying to reserve the
 same key receives a negative vote. Each group checks its own keys.
 Two transactions that already hold different keys can both lose.
 
+Before voting yes, each participant checks that the eventual release
+fits its transaction budget. It counts the keys needed to delete intents
+and payloads, plus the final control record and user writes. Paged and
+single-command prepares use the same check and reuse the staged keys.
+
 | Apply result | Meaning |
 | --- | --- |
 | `ResultIndexConflict` | A conflicting intent or failed condition blocked the write. |

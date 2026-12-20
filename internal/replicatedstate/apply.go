@@ -991,7 +991,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 			return m.fail(stateErr)
 		}
 		return m.checkTransitionCapacityWithCaptureRows(
-			next, nil, commandPlan{dataChainDigest: next.DataChainDigest}, 0, ledgerPlan.rows,
+			next, nil, commandPlan{dataChainDigest: next.DataChainDigest}, 0, capacityRows{rows: ledgerPlan.rows},
 		)
 	}
 	if command.Kind() == replication.CommandTransaction {
@@ -1050,7 +1050,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		}
 		return m.checkTransitionCapacityWithCaptureRows(
 			next, transactionPlan.command.changes, transactionPlan.command, 0,
-			transactionPlan.rows,
+			capacityRows{rows: transactionPlan.rows},
 		)
 	}
 	m.admitting, m.admissionClock = true, leaderClock
@@ -3151,7 +3151,7 @@ func (m *Machine) persistTransitionRows(
 	}
 	m.stateEncodeBuf = stateEnvelope
 	if err := m.checkTransitionCapacityWithStateBytes(
-		len(stateEnvelope), changes, plan, len(captureRecord), transactionRows,
+		len(stateEnvelope), changes, plan, len(captureRecord), capacityRows{rows: transactionRows},
 	); err != nil {
 		return err
 	}
@@ -3379,6 +3379,18 @@ func (m *Machine) checkTransitionCapacity(
 	changes []finalMutation,
 	plan commandPlan,
 ) error {
+	return m.checkPlannedCapacity(next, changes, plan, capacityRows{rows: plan.systemRows})
+}
+
+// A release replaces the final control and deletes all preceding payload
+// and intent keys. Only admission uses this view. The prepared rows stay
+// immutable and retain their original put values for persistence.
+type capacityRows struct {
+	rows    []transactionRowMutation
+	release bool
+}
+
+func (m *Machine) checkPlannedCapacity(next State, changes []finalMutation, plan commandPlan, rows capacityRows) error {
 	defer m.releaseCaptureChanges()
 	captureBytes := 0
 	if m.shouldCaptureTransition(next) {
@@ -3394,7 +3406,7 @@ func (m *Machine) checkTransitionCapacity(
 		}
 	}
 	return m.checkTransitionCapacityWithCaptureRows(
-		next, changes, plan, captureBytes, plan.systemRows,
+		next, changes, plan, captureBytes, rows,
 	)
 }
 
@@ -3423,7 +3435,7 @@ func (m *Machine) checkTransitionCapacityWithCaptureRows(
 	changes []finalMutation,
 	plan commandPlan,
 	captureBytes int,
-	transactionRows []transactionRowMutation,
+	transactionRows capacityRows,
 ) error {
 	stateEnvelopeBytes, err := m.validatedTransitionStateSize(next)
 	if err != nil {
@@ -3454,7 +3466,7 @@ func (m *Machine) checkTransitionCapacityWithStateBytes(
 	changes []finalMutation,
 	plan commandPlan,
 	captureBytes int,
-	transactionRows []transactionRowMutation,
+	transactionRows capacityRows,
 ) error {
 	if stateEnvelopeBytes < stateHeaderBytes+recordChecksumLen || stateEnvelopeBytes > MaxStateEnvelopeBytes {
 		return ErrAdmissionBound
@@ -3503,8 +3515,12 @@ func (m *Machine) checkTransitionCapacityWithStateBytes(
 		stateBytes += deleteBytes
 		systemDocs += 1 + int(plan.deleteSlots)
 	}
-	for i := range transactionRows {
-		row := &transactionRows[i]
+	for i := range transactionRows.rows {
+		row := transactionRows.rows[i]
+		if transactionRows.release && i < len(transactionRows.rows)-1 {
+			row.value = nil
+			row.delete = true
+		}
 		if len(row.key) == 0 || (!row.delete && (len(row.value) == 0 ||
 			len(row.value) > m.system.Limits.MaxDocumentBytes)) ||
 			stateBytes > math.MaxInt-len(row.key)-len(row.value) {
