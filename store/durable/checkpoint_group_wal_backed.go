@@ -1099,8 +1099,25 @@ func (c *Table) hasPendingWALBackedStateLocked() bool {
 	return state != nil && c.committer != nil && state.root.Generation != c.committer.DurableGeneration()
 }
 
+// memberPublishedPastDurable reports whether a member published a
+// device-silent generation outside a group transition (a snapshot fold, or a
+// catalog publication such as an online index), which leaves the group's
+// transaction counters unchanged but still needs a member flush and a fresh
+// checkpoint.roots. The loads are advisory: such publications hold the group
+// owner, and a racing reader fold is content-equivalent and caught by the next
+// checkpoint.
+func (g *CheckpointGroup) memberPublishedPastDurable() bool {
+	for _, member := range g.members {
+		c := member.collection
+		if state := c.state.Load(); state != nil && state != c.durableState.Load() {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *CheckpointGroup) checkpointWALBackedLocked() error {
-	if g.foldedTxn.Load() == g.txn && g.certTxn.Load() == g.txn {
+	if g.foldedTxn.Load() == g.txn && g.certTxn.Load() == g.txn && !g.memberPublishedPastDurable() {
 		return nil
 	}
 	if g.rootVectorSequence > math.MaxUint64-2 {

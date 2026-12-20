@@ -1539,6 +1539,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
 		if c.primaryTailSplit != nil && !tailCandidate && !indexedTail {
+			if c.deviceSilentStructuralLane() {
+				if err := c.materializePrimaryParentsLocked(
+					primaryMaterializationStructural,
+				); err != nil {
+					return stagedPrimaryBatch{}, err
+				}
+				continue
+			}
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 		}
 		// Validate the complete final image before leaf rendering or structural
@@ -1589,6 +1597,23 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 				if tailErr == nil {
 					return staged, nil
 				}
+				if errors.Is(tailErr, ErrCheckpointGroupPressure) &&
+					c.deviceSilentStructuralLane() {
+					// The deferred tail cannot extend (its anchor is full or a
+					// reservation refuses it). Fold it into real pages without a
+					// durable root and retry; with nothing left to fold, take the
+					// structural splitter, which is also device-silent here.
+					if c.primaryTailSplit != nil || len(c.primaryPendingParents) != 0 {
+						if err := c.materializePrimaryParentsLocked(
+							primaryMaterializationStructural,
+						); err != nil {
+							return stagedPrimaryBatch{}, err
+						}
+					} else {
+						suppressTailOnce = true
+					}
+					continue
+				}
 				if errors.Is(tailErr, ErrCheckpointGroupPressure) {
 					group := c.checkpointGroup.Load()
 					if c.primaryTailSplit == nil &&
@@ -1607,7 +1632,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 				}
 				return stagedPrimaryBatch{}, tailErr
 			}
-			if group := c.checkpointGroup.Load(); group != nil &&
+			if group := c.checkpointGroup.Load(); group != nil && !c.deviceSilentStructuralLane() &&
 				group.visibleTxn.Load() > group.certTxn.Load() {
 				// The failed leaf build has not admitted frames or prepared a
 				// conditional record. Let the owning group certify (or, for
@@ -1661,6 +1686,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			)
 			if tailErr == nil {
 				return staged, nil
+			}
+			if errors.Is(tailErr, ErrCheckpointGroupPressure) && c.deviceSilentStructuralLane() {
+				if err := c.materializePrimaryParentsLocked(
+					primaryMaterializationStructural,
+				); err != nil {
+					return stagedPrimaryBatch{}, err
+				}
+				continue
 			}
 			if errors.Is(tailErr, ErrCheckpointGroupPressure) {
 				c.primaryTailFallbackOnce = true
