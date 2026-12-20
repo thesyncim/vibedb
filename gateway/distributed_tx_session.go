@@ -171,7 +171,7 @@ func DistributedShardGroupID(dist distribution.DistributionName, shard distribut
 }
 
 // ShardParticipantAdapter bridges distributedtxn.ParticipantStore,
-// SingleGroupCommitter, and ParticipantKeyScanner to shard-level MVCC storage
+// SingleGroupCommitter, and key paging to shard-level MVCC storage
 // with optional hooks for shard RPC forwarding, observability, and fault testing.
 type ShardParticipantAdapter struct {
 	Store distributedtxn.ParticipantStore
@@ -285,12 +285,66 @@ func (a *ShardParticipantAdapter) CommitSingleGroup(
 	return a.Store.ResolveIntent(context.WithoutCancel(ctx), groupID, txnID, commitTS, true)
 }
 
-// ScanKeys implements distributedtxn.ParticipantKeyScanner.
-func (a *ShardParticipantAdapter) ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error) {
-	if scanner, ok := a.Store.(distributedtxn.ParticipantKeyScanner); ok {
-		return scanner.ScanKeys(ctx, groupID, prefix)
+// SupportsReadSpans reports whether the wrapped participant validates
+// read spans.
+func (a *ShardParticipantAdapter) SupportsReadSpans() bool {
+	return distributedtxn.CanValidateSpans(a.Store)
+}
+
+// MarkReadSpan implements distributedtxn.ReadSpanValidator.
+func (a *ShardParticipantAdapter) MarkReadSpan(ctx context.Context, groupID uint64, prefix []byte, readTS hlc.Timestamp) error {
+	v, ok := a.Store.(distributedtxn.ReadSpanValidator)
+	if !ok {
+		return fmt.Errorf("gateway: participant store %T does not validate read spans", a.Store)
 	}
-	return nil, fmt.Errorf("gateway: participant store %T does not implement ParticipantKeyScanner", a.Store)
+	return v.MarkReadSpan(ctx, groupID, prefix, readTS)
+}
+
+// ValidateReadSpans implements distributedtxn.ReadSpanValidator.
+func (a *ShardParticipantAdapter) ValidateReadSpans(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	readTS, commitTS hlc.Timestamp,
+	spans distributedtxn.ReadSpanSet,
+) error {
+	v, ok := a.Store.(distributedtxn.ReadSpanValidator)
+	if !ok {
+		return fmt.Errorf("gateway: participant store %T does not validate read spans", a.Store)
+	}
+	return v.ValidateReadSpans(ctx, groupID, txnID, readTS, commitTS, spans)
+}
+
+// CommitSingleGroupSpans implements distributedtxn.SingleGroupSpanCommitter.
+func (a *ShardParticipantAdapter) CommitSingleGroupSpans(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	readTS, commitTS hlc.Timestamp,
+	readKeys [][]byte,
+	spans distributedtxn.ReadSpanSet,
+	intents []distributedtxn.WriteIntent,
+) error {
+	if a.OnCommitSingleGroup != nil {
+		if err := a.OnCommitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, intents); err != nil {
+			return err
+		}
+	}
+	if committer, ok := a.Store.(distributedtxn.SingleGroupSpanCommitter); ok {
+		return committer.CommitSingleGroupSpans(ctx, groupID, txnID, readTS, commitTS, readKeys, spans, intents)
+	}
+	if err := a.Store.StageIntents(ctx, groupID, txnID, readTS, commitTS, intents); err != nil {
+		return err
+	}
+	err := a.Store.ValidateReads(ctx, groupID, txnID, readTS, commitTS, readKeys)
+	if err == nil {
+		err = a.ValidateReadSpans(ctx, groupID, txnID, readTS, commitTS, spans)
+	}
+	if err != nil {
+		_ = a.Store.ResolveIntent(context.WithoutCancel(ctx), groupID, txnID, commitTS, false)
+		return err
+	}
+	return a.Store.ResolveIntent(context.WithoutCancel(ctx), groupID, txnID, commitTS, true)
 }
 
 // SupportsKeyPages reports the capability of the wrapped participant.

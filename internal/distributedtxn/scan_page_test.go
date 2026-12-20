@@ -122,17 +122,10 @@ func BenchmarkScanPrefixPage(b *testing.B) {
 	var scratch ScanScratch
 	var c ScanCursor
 	prefix := []byte("a")
-	for _, name := range []string{"whole", "paged", "first"} {
+	for _, name := range []string{"paged", "first"} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if name == "whole" {
-					keys, err := tx.ScanPrefixKeysInto(ctx, 1, prefix, &scratch)
-					if err != nil || len(keys) != n {
-						b.Fatal(len(keys), err)
-					}
-					continue
-				}
 				c.Reset()
 				count := 0
 				for {

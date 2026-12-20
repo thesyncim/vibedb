@@ -209,8 +209,10 @@ type commitWaiterShard struct {
 // transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
 type InteractiveCoordinator struct {
 	// Bind optional scan capabilities once for the life of the participant.
-	pager         scratchPager
-	pageSupport   interface{ SupportsKeyPages() bool }
+	pager       scratchPager
+	pageSupport interface{ SupportsKeyPages() bool }
+	// spans reports that the participant validates read spans.
+	spans         bool
 	batchReader   ParticipantBatchReader
 	cfg           InteractiveConfig
 	nextTxnID     atomic.Uint64
@@ -260,6 +262,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	}
 	coord.pager, _ = cfg.Participants.(scratchPager)
 	coord.pageSupport, _ = cfg.Participants.(interface{ SupportsKeyPages() bool })
+	coord.spans = CanValidateSpans(cfg.Participants)
 	coord.batchReader, _ = cfg.Participants.(ParticipantBatchReader)
 	coord.backoffJitter.Store(0x9e3779b97f4a7c15)
 	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
@@ -1084,9 +1087,13 @@ type txnGroupState struct {
 	writeMap     keyIndex
 	reads        spillVec[arenaSpan]
 	readMap      keyIndex
-	locks        []stagedRowLock
-	activeLocks  int
-	lockMap      map[string]int
+	// spans holds the merged scanned ranges; spanTail is the span the last
+	// page extended, so a scan's next page merges without a search.
+	spans       spillVec[readSpanRec]
+	spanTail    int
+	locks       []stagedRowLock
+	activeLocks int
+	lockMap     map[string]int
 }
 
 func (g *txnGroupState) reset() {
@@ -1096,6 +1103,8 @@ func (g *txnGroupState) reset() {
 	g.writeMap.reset()
 	g.reads.reset(256)
 	g.readMap.reset()
+	g.spans.reset(16)
+	g.spanTail = 0
 	g.locks = g.locks[:0]
 	g.activeLocks = 0
 	if g.lockMap != nil {
@@ -1568,7 +1577,7 @@ func (t *InteractiveTxn) hasGroupLocked(groupID uint64) bool {
 		return false
 	}
 	g := &t.ws.groups[idx]
-	return g.activeWrites > 0 || g.reads.Len() > 0
+	return g.activeWrites > 0 || g.reads.Len() > 0 || g.spans.Len() > 0
 }
 
 func (t *InteractiveTxn) groupCountLocked() int {
@@ -1577,7 +1586,7 @@ func (t *InteractiveTxn) groupCountLocked() int {
 	}
 	n := 0
 	for i := range t.ws.groups {
-		if t.ws.groups[i].activeWrites > 0 || t.ws.groups[i].reads.Len() > 0 {
+		if t.ws.groups[i].activeWrites > 0 || t.ws.groups[i].reads.Len() > 0 || t.ws.groups[i].spans.Len() > 0 {
 			n++
 		}
 	}
@@ -1676,6 +1685,12 @@ func detachReadImage(dst, value []byte) []byte {
 // ReadInto returns the same detached image as Read, reusing dst for the
 // returned bytes. The buffer must not overlap key or other active reads.
 func (t *InteractiveTxn) ReadInto(ctx context.Context, groupID uint64, key, dst []byte) ([]byte, bool, error) {
+	return t.readInto(ctx, groupID, key, dst, false)
+}
+
+// readInto reads one key. A covered key lies inside a read span recorded
+// by the page that returned it, so it needs no per-key read record.
+func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst []byte, covered bool) ([]byte, bool, error) {
 	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -1756,8 +1771,10 @@ func (t *InteractiveTxn) ReadInto(ctx context.Context, groupID uint64, key, dst 
 		}
 
 		// ReadVisible: record key in readSet for serializable commit validation.
-		if err := t.recordReadLocked(groupID, key); err != nil {
-			return nil, false, err
+		if !covered {
+			if err := t.recordReadLocked(groupID, key); err != nil {
+				return nil, false, err
+			}
 		}
 		t.touchActivityLocked()
 		if !res.Found {
@@ -1858,13 +1875,23 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 }
 
 // ScanScratch belongs to one scan. Pages borrow detached values until the
-// next ReadBatchInto call. Key storage lasts until the next ScanPrefixKeysInto.
+// next ReadBatchInto call. Key storage lasts until the next ScanPrefixPage.
 // No pointers into the transaction or remote responses are retained.
 type ScanScratch struct {
 	token                [16]byte
 	keys, values         [][]byte
 	found                []bool
 	keyArena, valueArena []byte
+	// covered reports that keys is a page of coveredGroup inside a read
+	// span, so reading exactly those keys needs no per-key read record.
+	covered      bool
+	coveredGroup uint64
+}
+
+// coversKeys reports whether keys is the covered page itself.
+func (s *ScanScratch) coversKeys(groupID uint64, keys [][]byte) bool {
+	return s != nil && s.covered && s.coveredGroup == groupID && len(keys) > 0 &&
+		len(keys) <= len(s.keys) && &keys[0] == &s.keys[0]
 }
 
 // Reset drops oversized backing stores and all borrowed key references.
@@ -1875,6 +1902,7 @@ func (s *ScanScratch) Reset() {
 	}
 	clear(s.keys)
 	clear(s.values)
+	s.covered = false
 	s.keys = s.keys[:0]
 	s.values = s.values[:0]
 	s.keyArena = s.keyArena[:0]
@@ -1901,6 +1929,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	if len(keys) == 0 {
 		return nil, nil, nil
 	}
+	covered := scratch.coversKeys(groupID, keys)
 	if len(keys) == 1 && scratch == nil {
 		val, found, err := t.Read(ctx, groupID, keys[0])
 		if err != nil {
@@ -1922,7 +1951,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		clear(founds)
 		if len(keys) == 1 {
 			var err error
-			vals[0], founds[0], err = t.ReadInto(ctx, groupID, keys[0], scratch.valueArena)
+			vals[0], founds[0], err = t.readInto(ctx, groupID, keys[0], scratch.valueArena, covered)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1966,7 +1995,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	}
 	if batchReader == nil || len(remoteKeys) == 1 {
 		for j, idx := range remoteIdx {
-			val, found, err := t.Read(ctx, groupID, remoteKeys[j])
+			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1996,7 +2025,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 			// ReadCut changed concurrently; fall back to Read so all keys observe the current cut.
 			t.mu.Unlock()
 			for j, idx := range remoteIdx {
-				val, found, rerr := t.Read(ctx, groupID, remoteKeys[j])
+				val, found, rerr := t.readInto(ctx, groupID, remoteKeys[j], nil, covered)
 				if rerr != nil {
 					return nil, nil, rerr
 				}
@@ -2035,9 +2064,11 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 				continue
 			}
 			idx := remoteIdx[j]
-			if err := t.recordReadLocked(groupID, remoteKeys[j]); err != nil {
-				t.mu.Unlock()
-				return nil, nil, err
+			if !covered {
+				if err := t.recordReadLocked(groupID, remoteKeys[j]); err != nil {
+					t.mu.Unlock()
+					return nil, nil, err
+				}
 			}
 			if res.Found {
 				vals[idx] = scratch.copyValue(res.Value)
@@ -2048,7 +2079,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 
 		for _, j := range fallback {
 			idx := remoteIdx[j]
-			val, found, err := t.Read(ctx, groupID, remoteKeys[j])
+			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2061,107 +2092,43 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 
 // ScanPrefix returns all live key-value pairs in groupID whose keys begin with
 // prefix, visible at the transaction's global MVCC ReadCut merged with own
-// staged writes. Every candidate key is read through ReadBatch/Read so MVCC
-// visibility, intent resolution, uncertainty restarts, and Serializable
-// read-set tracking are enforced uniformly.
+// staged writes, sorted by key. It pages through ScanPrefixPage, so the scan
+// is recorded as a read span, and every page goes through ReadBatchInto for
+// MVCC visibility, intent resolution and uncertainty restarts. Only the
+// returned rows are held in memory; callers that cannot hold the result
+// page with ScanPrefixPage themselves.
 func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix []byte) ([]KeyValue, error) {
-	dedup, err := t.ScanPrefixKeys(ctx, groupID, prefix)
-	if err != nil || len(dedup) == 0 {
-		return nil, err
-	}
-	vals, founds, err := t.ReadBatch(ctx, groupID, dedup)
-	if err != nil {
-		return nil, err
-	}
-	results := make([]KeyValue, 0, len(dedup))
-	for i, key := range dedup {
-		if founds[i] {
-			results = append(results, KeyValue{Key: bytes.Clone(key), Value: vals[i]})
-		}
-	}
-	return results, nil
-}
-
-// ScanPrefixKeys returns sorted candidate keys including the transaction's
-// staged keys. Callers must still use ReadBatch for MVCC visibility and read
-// tracking, and must not interleave writes while iterating the result.
-func (t *InteractiveTxn) ScanPrefixKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error) {
-	return t.ScanPrefixKeysInto(ctx, groupID, prefix, nil)
-}
-
-// ScanPrefixKeysInto reuses storage for one shard's sorted candidate keys.
-func (t *InteractiveTxn) ScanPrefixKeysInto(ctx context.Context, groupID uint64, prefix []byte, scratch *ScanScratch) ([][]byte, error) {
-	defer t.exitOp(t.enterOp())
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	t.mu.Lock()
-	if err := t.checkActiveLocked(); err != nil {
-		t.mu.Unlock()
-		return nil, err
-	}
-	t.touchActivityLocked()
-	var stagedKeys [][]byte
-	if scratch != nil {
-		clear(scratch.keys)
-		stagedKeys = scratch.keys[:0]
-		scratch.keyArena = scratch.keyArena[:0]
-	}
-	if t.ws != nil {
-		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
-			g := &t.ws.groups[gidx]
-			for i := 0; i < g.writes.Len(); i++ {
-				if !g.writes.At(i).active {
-					continue
-				}
-				k := t.ws.slice(g.writes.At(i).key)
-				if len(prefix) == 0 || bytes.HasPrefix(k, prefix) {
-					if scratch == nil {
-						stagedKeys = append(stagedKeys, bytes.Clone(k))
-					} else {
-						start := len(scratch.keyArena)
-						scratch.keyArena = append(scratch.keyArena, k...)
-						end := len(scratch.keyArena)
-						stagedKeys = append(stagedKeys, scratch.keyArena[start:end:end])
-					}
-				}
-			}
-		}
-	}
-	participants := t.coord.cfg.Participants
-	t.mu.Unlock()
-
-	var remoteKeys [][]byte
-	if scanner, ok := participants.(ParticipantKeyScanner); ok {
-		var err error
-		remoteKeys, err = scanner.ScanKeys(ctx, groupID, prefix)
+	var (
+		c       ScanCursor
+		scratch ScanScratch
+		results []KeyValue
+	)
+	for {
+		keys, done, err := t.ScanPrefixPage(ctx, groupID, prefix, &c, scanPrefixPageKeys, &scratch)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	allKeys := append(stagedKeys, remoteKeys...)
-	if scratch != nil {
-		scratch.keys = allKeys
-	}
-	if len(allKeys) == 0 {
-		return nil, nil
-	}
-	slices.SortFunc(allKeys, bytes.Compare)
-
-	dedup := allKeys[:0]
-	var prev []byte
-	for i, key := range allKeys {
-		if i > 0 && bytes.Equal(prev, key) {
-			continue
+		if len(keys) > 0 {
+			vals, founds, err := t.ReadBatchInto(ctx, groupID, keys, &scratch)
+			if err != nil {
+				return nil, err
+			}
+			for i, key := range keys {
+				if founds[i] {
+					results = append(results, KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(vals[i])})
+				}
+			}
 		}
-		prev = key
-		dedup = append(dedup, key)
+		if done {
+			break
+		}
 	}
-	clear(allKeys[len(dedup):])
-	return dedup, nil
+	slices.SortFunc(results, func(a, b KeyValue) int { return bytes.Compare(a.Key, b.Key) })
+	return results, nil
 }
+
+// scanPrefixPageKeys is ScanPrefix's page size.
+const scanPrefixPageKeys = 1024
 
 // Put stages a key-value write on groupID within the active transaction.
 func (t *InteractiveTxn) Put(ctx context.Context, groupID uint64, key, value []byte) error {
@@ -2547,11 +2514,22 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				ws.readKeysBuf = readKeys
 			}
 
+			var spans ReadSpanSet
+			spanCommitter, _ := t.coord.cfg.Participants.(SingleGroupSpanCommitter)
+			if t.isolation == IsolationSerializable && groupSpanCount(ws, gid) > 0 {
+				spans = groupSpanSet{ws: ws, g: ws.group(gid)}
+			}
+
 			intentRetries := 0
 			tsBumps := 0
 			maxIntentRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 			for {
-				err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents)
+				var err error
+				if spans != nil {
+					err = spanCommitter.CommitSingleGroupSpans(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, spans, intents)
+				} else {
+					err = committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents)
+				}
 				if errors.Is(err, ErrSingleGroupNeedsTwoPhase) {
 					// Nothing was proposed; continue with two-phase commit.
 					break
@@ -2701,7 +2679,7 @@ func (t *InteractiveTxn) fitsSingleGroupLocked(groupID uint64) bool {
 	}
 	n := g.activeWrites
 	if t.isolation == IsolationSerializable {
-		n += g.reads.Len()
+		n += g.reads.Len() + g.spans.Len()
 	}
 	return n <= limit.SingleGroupCapacity()
 }
@@ -2711,7 +2689,14 @@ func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool
 		return true
 	}
 	for i := range t.ws.groups {
-		if t.ws.groups[i].reads.Len() > 0 && t.ws.groups[i].groupID != dirtyGroup {
+		g := &t.ws.groups[i]
+		if g.groupID == dirtyGroup {
+			if _, ok := t.coord.cfg.Participants.(SingleGroupSpanCommitter); !ok && g.spans.Len() > 0 {
+				return false
+			}
+			continue
+		}
+		if g.reads.Len() > 0 || g.spans.Len() > 0 {
 			return false
 		}
 	}
@@ -2893,15 +2878,23 @@ func (t *InteractiveTxn) validateReadsGroupWithRetry(
 	groupID uint64,
 	readKeys [][]byte,
 	reads KeySet,
+	spans ReadSpanSet,
 	commitTS hlc.Timestamp,
 ) error {
 	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 	for attempt := 0; ; attempt++ {
 		var err error
 		if reads != nil {
-			err = t.coord.cfg.Participants.(WriteSetStager).ValidateReadSet(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, reads)
-		} else {
+			if reads.Len() > 0 {
+				err = t.coord.cfg.Participants.(WriteSetStager).ValidateReadSet(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, reads)
+			}
+		} else if len(readKeys) > 0 {
 			err = t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys)
+		}
+		if err == nil && spans != nil {
+			// Spans validate after keys, at the same point after staging,
+			// so a range read conflicts with every concurrent insert.
+			err = t.coord.cfg.Participants.(ReadSpanValidator).ValidateReadSpans(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, spans)
 		}
 		if err == nil {
 			return nil
@@ -2996,7 +2989,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	count := 0
 	for i := range ws.groups {
-		if ws.groups[i].reads.Len() != 0 {
+		if ws.groups[i].reads.Len() != 0 || ws.groups[i].spans.Len() != 0 {
 			count++
 		}
 	}
@@ -3012,13 +3005,17 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	for i := range ws.groups {
 		g := &ws.groups[i]
-		if g.reads.Len() == 0 {
+		if g.reads.Len() == 0 && g.spans.Len() == 0 {
 			continue
 		}
 		var (
 			keys  [][]byte
 			reads KeySet
+			spans ReadSpanSet
 		)
+		if g.spans.Len() != 0 {
+			spans = groupSpanSet{ws: ws, g: g}
+		}
 		if streams {
 			reads = groupKeySet{ws: ws, g: g}
 		} else {
@@ -3030,10 +3027,10 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			keys = ws.readKeysBuf[start:end:end]
 		}
 		if cancel == nil {
-			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, reads, commitTS)
+			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, reads, spans, commitTS)
 		}
 		count--
-		task := participantTask{ctx: ctx, txn: t, ts: commitTS, group: g.groupID, reads: keys, readSet: reads, validate: true, cancel: cancel}
+		task := participantTask{ctx: ctx, txn: t, ts: commitTS, group: g.groupID, reads: keys, readSet: reads, spans: spans, validate: true, cancel: cancel}
 		if err := w.enqueue(task, count == 0); err != nil {
 			return err
 		}
