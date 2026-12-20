@@ -5,7 +5,7 @@ binary=${1:?snapshot.test path required}
 test -x "$binary"
 mode=${2:-snapshot}
 progress=/tmp/repo/CURRENT
-if [[ $mode == wal ]]; then progress=/tmp/progress; fi
+if [[ $mode == wal || $mode == columnar ]]; then progress=/tmp/progress; fi
 work=$(mktemp -d)
 network="vdb-snap-$$-${RANDOM}"
 image=debian:bookworm-slim
@@ -69,8 +69,12 @@ docker kill "$network-two" >/dev/null
 third=$(advance "$second")
 wait_for one "$third"
 echo "first worker published $third after second exited"
-if [[ $mode == wal ]]; then
-  [[ $third == "$first".* && $second == "$first".* ]]
+if [[ $mode == wal || $mode == columnar ]]; then
+  if [[ $mode == wal ]]; then
+    [[ $third == "$first".* && $second == "$first".* ]]
+  else
+    [[ ${first%%.*} != "${second%%.*}" && ${second%%.*} != "${third%%.*}" ]]
+  fi
   docker exec "$network-one" touch /tmp/claim
   docker exec "$network-publisher" touch /tmp/release
   for ((i=0;i<100;i++)); do
@@ -80,8 +84,9 @@ if [[ $mode == wal ]]; then
   docker exec "$network-publisher" test -f /tmp/released
   docker kill "$network-publisher" >/dev/null
   for ((i=0;i<100;i++)); do
-    if docker exec "$network-one" test -f /tmp/active/data.vdb; then break; fi
+    if docker exec "$network-one" test -f /tmp/promoted; then break; fi
     sleep .2
   done
+  docker exec "$network-one" test -f /tmp/promoted
 fi
 docker exec -e VIBEDB_SNAPSHOT_TEST_NODE=verify "$network-one" /snapshot.test -test.run '^TestSnapshotNetworkNode$' -test.v

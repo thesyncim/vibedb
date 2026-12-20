@@ -210,8 +210,10 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 	}
 	owner := string(b)
 	delay := time.Millisecond
+	var poll ClaimPoll
+	var timer *time.Timer
 	for {
-		err = h.TryClaim(ctx, p, owner)
+		err = poll.TryClaim(ctx, h, p, owner)
 		if err == nil {
 			break
 		}
@@ -221,10 +223,16 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 		if err != ErrNotReady {
 			return err
 		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+			defer timer.Stop()
+		} else {
+			timer.Reset(delay)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(delay):
+		case <-timer.C:
 		}
 		delay = min(delay*2, 100*time.Millisecond)
 	}
@@ -239,14 +247,35 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 // Retry ErrNotReady with the same ID. Only a successful claim permits
 // serving writes. A partition or an ambiguous write never grants ownership.
 func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
+	var poll ClaimPoll
+	return poll.TryClaim(ctx, h, p, owner)
+}
+
+// ClaimPoll reuses one candidate's SQL cursor and ticket encoding across
+// polls. It never caches a decision. A new session after a disconnect must
+// address the same linearizable ledger. Use from one goroutine at a time.
+type ClaimPoll struct {
+	name   string
+	pos    Position
+	ticket string
+	read   handoffRead
+}
+
+// TryClaim performs the same conditional handoff as Handoff.TryClaim.
+func (poll *ClaimPoll) TryClaim(ctx context.Context, h Handoff, p Position, owner string) error {
 	if !validSnapshotID(owner) {
 		return errors.New("invalid candidate ID")
 	}
-	ticket, err := h.ticket(p)
-	if err != nil {
-		return err
+	if poll.name != h.Name || poll.pos != p || poll.ticket == "" || h.Ledger == nil {
+		ticket, err := h.ticket(p)
+		if err != nil {
+			return err
+		}
+		poll.name, poll.pos, poll.ticket = h.Name, p, ticket
+		poll.read.args[0] = ticket
 	}
-	state, err := h.state(ctx, ticket)
+	ticket := poll.ticket
+	state, err := poll.read.read(ctx, h.Ledger)
 	if err != nil {
 		return err
 	}
@@ -255,7 +284,7 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 		if insertErr == nil && result.RowsAffected == 1 {
 			return ErrNotReady
 		}
-		state, err = h.state(ctx, ticket)
+		state, err = poll.read.read(ctx, h.Ledger)
 		if err != nil || state == "" {
 			return errors.Join(err, insertErr, ErrNotReady)
 		}
@@ -268,7 +297,7 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 		if claimErr == nil && result.RowsAffected == 1 {
 			return nil
 		}
-		state, err = h.state(ctx, ticket)
+		state, err = poll.read.read(ctx, h.Ledger)
 		if err != nil || state == "released" || state == "fenced" {
 			return errors.Join(err, claimErr, ErrNotReady)
 		}
@@ -312,7 +341,8 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 			}
 		}
 	}
-	// Bound catch-up under sustained traffic. The second pass covers
+retry:
+	// Bound catch-up under sustained row traffic. The second pass covers
 	// changes made while the three voters were provisioned.
 	for i := 0; i < 2; i++ {
 		changed, e := pub.advance(ctx, false, true)
@@ -355,6 +385,13 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 		ticket, e = h.ticket(pub.log.pos)
 		return ticket, e
 	})
+	// The physical image can change between the last ready signal and
+	// acquiring the writer gates. Retry only before persist ran. A failed
+	// fence, even an ambiguous one, must never be retried this way.
+	if err == driver.ErrColumnarImageChanged {
+		pub.step.Unlock()
+		goto retry
+	}
 	if err == nil {
 		pub.fault = os.ErrClosed
 		pub.publish(false)

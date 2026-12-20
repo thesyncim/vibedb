@@ -162,3 +162,38 @@ func TestHandoffSuffixCandidateRegisteredFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func BenchmarkPromotionClaimPoll(b *testing.B) {
+	ctx := b.Context()
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	if err := InitLedger(ctx, db); err != nil {
+		b.Fatal(err)
+	}
+	h := Handoff{"orders", db}
+	pos := Position{Base: strings.Repeat("b", 64), End: 10, Digest: [32]byte{9}}
+	owner := strings.Repeat("e", 64)
+	if err := h.TryClaim(ctx, pos, owner); err != ErrNotReady {
+		b.Fatal(err)
+	}
+	b.Run("fresh", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := h.TryClaim(ctx, pos, owner); err != ErrNotReady {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("reuse", func(b *testing.B) {
+		var poll ClaimPoll
+		if err := poll.TryClaim(ctx, h, pos, owner); err != ErrNotReady {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := poll.TryClaim(ctx, h, pos, owner); err != ErrNotReady {
+				b.Fatal(err)
+			}
+		}
+	})
+}

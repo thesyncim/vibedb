@@ -13,6 +13,10 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+// ErrColumnarImageChanged signals a physical columnar rewrite that has
+// no row journal suffix. No fence or publication has been attempted.
+var ErrColumnarImageChanged = errors.Join(storeio.ErrJournalGap, errors.New("columnar image changed"))
+
 // JournalCursor observes existing local commits without registering a
 // subscriber on the database. Its state is private to one snapshot producer.
 type JournalCursor struct {
@@ -99,7 +103,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 	for i := range c.members {
 		m := &c.members[i]
 		if m.table.Generation() != m.generation {
-			if cut || changed >= 0 {
+			if cut || changed >= 0 || m.table.IsColumnar() {
 				return c.readGroup(ctx)
 			}
 			changed = i
@@ -131,7 +135,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 
 func (c *JournalCursor) checkLocked() error {
 	d := c.db
-	if d.layoutEpoch.Load() != c.epoch || d.bulkLoad || d.catalogWritePending {
+	if d.bulkLoad || d.catalogWritePending {
 		return storeio.ErrJournalGap
 	}
 	rev, err := d.jobs.Store.(*dbjob.FileStore).ImageRevision()
@@ -146,6 +150,34 @@ func (c *JournalCursor) checkLocked() error {
 		if t.collection != nil {
 			n++
 		}
+	}
+	if current := d.layoutEpoch.Load(); current != c.epoch {
+		// The first insert materializes a previously empty columnar table.
+		// There is no journal member for its storage yet. Only accept this
+		// as a reason to take a new image if the original schema survived.
+		if n <= len(c.members) || len(current.tables) != len(c.epoch.tables) {
+			return storeio.ErrJournalGap
+		}
+		added := 0
+		for name, old := range c.epoch.tables {
+			now, ok := current.tables[name]
+			if !ok || now.incarnation != old.incarnation || now.schemaRev != old.schemaRev {
+				return storeio.ErrJournalGap
+			}
+			t := now.incarnation
+			if t.collection != nil && t.isColumnar() {
+				added++
+			}
+		}
+		for i := range c.members {
+			if c.members[i].table.IsColumnar() {
+				added--
+			}
+		}
+		if added == n-len(c.members) {
+			return ErrColumnarImageChanged
+		}
+		return storeio.ErrJournalGap
 	}
 	if n != len(c.members) {
 		return storeio.ErrJournalGap
@@ -292,6 +324,9 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 		m.tableGenerationAtCut = m.table.Generation()
 		if m.after == m.pos && m.tableGenerationAtCut == m.generation {
 			continue
+		}
+		if m.table.IsColumnar() {
+			return ErrColumnarImageChanged
 		}
 		if m.pos.Generation != m.generation || m.after.Generation != m.tableGenerationAtCut {
 			return storeio.ErrJournalGap

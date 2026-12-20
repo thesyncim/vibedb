@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,11 +18,13 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestPromotionOnline(t *testing.T) { testPromotionOnline(t, "") }
+func TestPromotionOnline(t *testing.T) { testPromotionOnline(t, "", false) }
 
-func TestPromotionOnlineRefusesColumnar(t *testing.T) { testPromotionOnline(t, " USING columnar") }
+func TestPromotionOnlineColumnar(t *testing.T) { testPromotionOnline(t, " USING columnar", false) }
 
-func testPromotionOnline(t *testing.T, layout string) {
+func TestPromotionOnlineColumnarRaft(t *testing.T) { testPromotionOnline(t, " USING columnar", true) }
+
+func testPromotionOnline(t *testing.T, layout string, live bool) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		t.Skip("requires vibedb-shard")
@@ -81,15 +82,15 @@ func testPromotionOnline(t *testing.T, layout string) {
 		t.Fatal(err)
 	}
 	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema, extra}, shard: shard}
-	if layout != "" {
-		err = superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
-		if err == nil || !strings.Contains(err.Error(), "requires offline promotion") {
-			t.Fatalf("expected offline-only refusal, got %v", err)
+	if live {
+		p.nodes = &promotionNodes{}
+		defer p.nodes.close()
+	}
+	stopNodes := func() {
+		if live {
+			p.nodes.close()
+			*p.nodes = promotionNodes{}
 		}
-		if _, err := writer.Exec(ctx, "INSERT INTO dev_items (id,kind) VALUES ('still','writable')"); err != nil {
-			t.Fatal(err)
-		}
-		return
 	}
 	interrupted := errors.New("coordinator stopped")
 	wrote, partial := false, false
@@ -106,12 +107,16 @@ func testPromotionOnline(t *testing.T, layout string) {
 	p.hook = func(phase string) error {
 		switch phase {
 		case "seed":
+			if wrote && layout != "" {
+				_, err := writer.Exec(ctx, "UPDATE dev_local SET kind = 'c' WHERE id = 'late'")
+				return err
+			}
 			if !wrote {
 				if err := writer.Begin(ctx, vibedb.TxOptions{}); err != nil {
 					return err
 				}
 				for _, q := range []string{
-					"INSERT INTO dev_local (id,kind) VALUES ('late','c')",
+					"INSERT INTO dev_local (id,kind) VALUES ('late','initial')",
 					"DELETE FROM dev_items WHERE id = 'old'",
 					"INSERT INTO dev_items (id,kind) VALUES ('second','before')",
 				} {
@@ -125,7 +130,17 @@ func testPromotionOnline(t *testing.T, layout string) {
 				if _, err := writer.Exec(ctx, "UPDATE dev_items SET kind = 'after' WHERE id = 'second'"); err != nil {
 					return err
 				}
+				if layout == "" {
+					if _, err := writer.Exec(ctx, "UPDATE dev_local SET kind = 'c' WHERE id = 'late'"); err != nil {
+						return err
+					}
+				}
 				wrote = true
+			}
+		case "advanced":
+			if live && !partial {
+				partial = true
+				return interrupted
 			}
 		case "claimed":
 			return interrupted
@@ -135,8 +150,9 @@ func testPromotionOnline(t *testing.T, layout string) {
 	err = superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
 	if !partial || !errors.Is(err, interrupted) {
 		cancel()
-		t.Fatalf("partial checkpoint: %v", err)
+		t.Fatalf("partial checkpoint: %v, source %v", err, <-finished)
 	}
+	stopNodes()
 	p.afterFirst = nil
 	err = superviseRoot(ctx, p.root, true, func() error { _, e := p.run(ctx); return e })
 	if !errors.Is(err, interrupted) {
@@ -145,6 +161,7 @@ func testPromotionOnline(t *testing.T, layout string) {
 	if e := <-finished; !errors.Is(err, interrupted) || !wrote || e != nil {
 		t.Fatal(err, wrote, e)
 	}
+	stopNodes()
 	server.Close()
 	if _, e := writer.Exec(ctx, "INSERT INTO dev_local (id,kind) VALUES ('old','c')"); e == nil {
 		t.Fatal("old session can write")
@@ -172,6 +189,7 @@ func testPromotionOnline(t *testing.T, layout string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stopNodes()
 	j, err := dbimage.ReadJob(active)
 	if err != nil || j.Phase != "active" || j.Completed != 6 || j.Images["dev_items"].Rows != 1 || j.Images["dev_local"].Rows != 2 || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, err)
@@ -311,7 +329,16 @@ func TestPromotionOnlineExit(t *testing.T) {
 	}
 }
 
-func BenchmarkPromotionOnline(b *testing.B) {
+func BenchmarkPromotionOnline(b *testing.B) { benchmarkPromotionOnline(b, benchmarkSource) }
+
+func BenchmarkPromotionOnlineColumnar(b *testing.B) {
+	benchmarkPromotionOnline(b, func(b *testing.B, dir string) (string, string) {
+		path, schema := columnarSource(b, dir)
+		return fillBenchmarkSource(b, path, schema)
+	})
+}
+
+func benchmarkPromotionOnline(b *testing.B, fixture func(*testing.B, string) (string, string)) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		b.Skip("requires vibedb-shard")
@@ -326,7 +353,7 @@ func BenchmarkPromotionOnline(b *testing.B) {
 			b.Fatal(e)
 		}
 		b.Cleanup(func() { os.RemoveAll(dir) })
-		path, schema := benchmarkSource(b, dir)
+		path, schema := fixture(b, dir)
 		db, e := vibedb.Open(path)
 		if e != nil {
 			b.Fatal(e)

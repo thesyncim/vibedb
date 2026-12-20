@@ -26,7 +26,9 @@ func TestSnapshotNetworkNode(t *testing.T) {
 	}
 	const root = "/tmp/repo"
 	ctx := t.Context()
-	stream := os.Getenv("VIBEDB_WAL_TEST") == "wal"
+	mode := os.Getenv("VIBEDB_WAL_TEST")
+	columnar := mode == "columnar"
+	stream := mode == "wal" || columnar
 	record := func(pos Position) {
 		if e := dbimage.Replace("/tmp/progress", []byte(pos.String())); e != nil {
 			t.Error(e)
@@ -44,6 +46,10 @@ func TestSnapshotNetworkNode(t *testing.T) {
 	case "publisher":
 		s := openSource(t, "local")
 		seed(t, s)
+		if columnar {
+			execSQL(t, s, "CREATE TABLE versions (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+			execSQL(t, s, "INSERT INTO versions (id,kind) VALUES ('v','first')")
+		}
 		if stream {
 			execSQL(t, s, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
 			execSQL(t, s, "INSERT INTO other (id) VALUES (1)")
@@ -79,6 +85,9 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			}
 			if stream {
 				txPair(t, s, i+2)
+				if columnar {
+					execSQL(t, s, []string{"UPDATE versions SET kind = 'second' WHERE id = 'v'", "UPDATE versions SET kind = 'third' WHERE id = 'v'"}[i])
+				}
 				record(step(t, pub))
 			} else {
 				execSQL(t, s, q)
@@ -197,6 +206,17 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer db.Close()
+			if columnar {
+				cur, err := db.Query(ctx, "SELECT id FROM versions WHERE kind = 'third'")
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := cur.Next() && !cur.Next()
+				if err := cur.Close(); err != nil || !found {
+					t.Fatal("missing final columnar image", err)
+				}
+				execSQL(t, db, "UPDATE versions SET kind = 'active' WHERE id = 'v'")
+			}
 			rows, e := db.Query(ctx, "SELECT id FROM other")
 			if e != nil {
 				t.Fatal(e)

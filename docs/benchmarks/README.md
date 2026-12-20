@@ -105,33 +105,71 @@ Run allocation assertions without the race detector.
 
 ### Transaction workspace and recovery
 
-These benchmarks begin a transaction, stage writes and roll back. The
-first varies distinct keys in one group. The second stages one write per
-group. Neither measures SQL, network traffic or a durable commit.
+Begin an interactive transaction, stage writes and roll it back. The
+key benchmark varies distinct keys within one group. The wide benchmark
+writes one key per group. Neither includes SQL, RPC or durable commit.
 
 ```sh
-GOEXPERIMENT=simd GOMAXPROCS=2 go test ./internal/distributedtxn -run '^$' -bench '^Benchmark(InteractiveKeyTracking|WideWorkspace)$' -benchmem -benchtime=350ms -count=3
+GOEXPERIMENT=simd GOMAXPROCS=2 go test ./internal/distributedtxn -run '^$' -bench '^Benchmark(InteractiveKeyTracking|WideWorkspace)$' -benchmem -benchtime=1s
+GOEXPERIMENT=simd go test ./internal/distributedtxn -run '^$' -bench '^BenchmarkInteractiveKeyTrackingWarm$' -benchmem -benchtime=10x -cpu=1
 ```
 
-The table shows medians of three runs per binary on a busy M4 Max using
-Go 1.27. The baseline uses the same benchmark with the workspace from
-`54ff0e95d`. The updated code is `942bbe610`. The host was compiling
-other packages, so use the timings as rough comparisons. The largest
-spill sample ran only once per invocation.
+The first table compares `bd014fca5` with bounded workspace reuse on
+macOS arm64, Apple M4 Max, Go 1.27. Each cell is the median of three
+separate process runs per build. Small cases were flat or slower on this
+busy host. The 65,537-key case had only five to eight iterations per run.
 
-| Staged writes | Time before → after | B/op before → after | Allocations before → after |
+| Staged writes | Time before → after | B/op before → after | Allocations/op before → after |
 | --- | ---: | ---: | ---: |
-| 8 groups | 2.42 → 2.73 µs | 0 → 0 | 0 → 0 |
-| 256 groups | 424 → 85.5 µs | 142,677 → 45 | 265 → 0 |
-| 64 keys | 37.3 → 24.9 µs | 7,468 → 2 | 75 → 0 |
-| 256 keys | 195 → 66.2 µs | 50,662 → 16 | 280 → 0 |
-| 4,096 keys | 4.80 → 1.78 ms | 2,071,928 → 1,865,011 | 4,178 → 42 |
-| 65,537 keys | 1.66 → 1.16 s | 22,564,224 → 20,904,488 | 33,154 → 127 |
+| 8 groups | 810 → 884 ns | 0 → 0 | 0 → 0 |
+| 256 groups | 24.3 → 26.0 µs | 5 → 4 | 0 → 0 |
+| 1,024 groups | 297 → 124 µs | 1,474,249 → 113 | 1,068 → 0 |
+| 64 keys | 5.88 → 5.88 µs | 0 → 0 | 0 → 0 |
+| 256 keys | 21.1 → 22.4 µs | 1 → 0 | 0 → 0 |
+| 4,096 keys | 533 → 317 µs | 1,862,743 → 217 | 41 → 0 |
+| 65,537 keys | 230 → 137 ms | 21,131,867 → 1,032,636 | 129 → 6 |
 
-The eight-group sample was slower. The larger cases avoid allocating
-a string per key and writing the existing index to disk on first spill.
-B/op measures cumulative heap allocation, excluding mapped files. Zero
-allocations with positive bytes means the average rounded down.
+B/op counts heap allocation, excluding mapped files. Zero allocations
+with positive bytes means the average rounded down. To measure a first
+transaction, select one size in a new process with `-benchtime=1x`.
+A single cold run used 761,160 bytes and 45 allocations at 4,096 keys,
+and 9,020,592 bytes and 80 allocations at 65,537 keys.
+
+The second command warms the buffers with three rollbacks. These are
+ten-iteration averages for a single writer. Concurrent transactions
+can require separate buffers. Linux ran inside Docker on the same Mac.
+
+| Platform | Keys | Time/op | B/op | Allocations/op |
+| --- | ---: | ---: | ---: | ---: |
+| macOS arm64 | 4,096 | 275 µs | 0 | 0 |
+| macOS arm64 | 65,537 | 121 ms | 160 | 2 |
+| Linux arm64 | 4,096 | 539 µs | 0 | 0 |
+| Linux arm64 | 65,537 | 112 ms | 0 | 0 |
+
+Linux uses an unnamed inode where the filesystem supports `O_TMPFILE`.
+The fallback creates and immediately unlinks a file. On macOS those
+two path conversions still allocate. Both paths close the descriptor
+on rollback. No scratch file stays open to serve the next benchmark.
+
+### Promotion and ownership recovery
+
+With `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` pointing to the shard executable,
+run `BenchmarkPromotionOnline` and `BenchmarkPromotionOnlineColumnar` in
+`./cmd/vibedb` with `-benchtime=1x -benchmem`. A single cold run per
+storage layout on the same Mac used 10,000 rows, three local processes,
+TLS and no concurrent writes. The memory figures cover the supervisor
+only. Release to activation excludes time spent fencing the source.
+
+| Layout | Total | Release to activation | Heap bytes | Allocations |
+| --- | ---: | ---: | ---: | ---: |
+| Row | 3.19 s | 28.0 ms | 17,091,464 | 14,487 |
+| Columnar | 3.28 s | 24.1 ms | 17,071,560 | 13,322 |
+
+`BenchmarkPromotionClaimPoll` in `./snapshot` measured 543 ns and
+0 B/op with a reused local poll, down from 1,948 ns and 224 B/op.
+`BenchmarkAbortReleaseWitness` in `./gateway` measured 730 ns and
+0 B/op for a catalog lookup and verification of a simulated ReadIndex
+response. Neither includes a network round trip.
 
 For individual recovery steps, run the following command.
 

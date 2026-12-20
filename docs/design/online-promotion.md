@@ -9,7 +9,8 @@ first.
 may serve only after it claims the handoff ticket at the exact final
 journal position it verified, and the source is fenced before that ticket
 is released.
- Install both [cluster binaries](../operations/local-cluster.md).
+
+Install both [cluster binaries](../operations/local-cluster.md).
 Use the [journal publisher](live-snapshots.md#publish-the-journal) and a
 [separate control ledger](writer-handoff.md).
 
@@ -21,8 +22,13 @@ reconnect. For this path, RF3 means three voters on the candidate host.
 
 ### Before you start
 
-- For a source with any columnar table, use [offline promotion](offline-promotion.md).
-  The online candidate refuses the schema before fencing the source.
+- Include `USING columnar` in each columnar table declaration. Row writes
+  stream through the journal. The first insert into an empty columnar table
+  and subsequent page rewrites require a new consistent image. Each
+  candidate replaces its private seed and checks all three voters again while the source stays writable. Allow enough
+  disk for retained snapshot objects. Continuous columnar changes can
+  prevent cutover. Schedule a quiet period for those tables or use
+  [offline promotion](offline-promotion.md).
 - Check the [schema restrictions](local-promotion.md#check-before-you-move). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
   Keep the catalog and journal history stable. A recycled journal or changed schema
   can invalidate the seed. Before fencing, restart a broken transfer with
@@ -62,6 +68,15 @@ variables before running the command.
 
 The ledger endpoint must serve native SQL over TLS 1.3, verify the client
 certificate and authorize the worker. The worker trusts system roots.
+
+A remote candidate can lose the ledger connection during a long seed
+or after the ledger has accepted its claim. The worker reconnects up to
+four times and checks the same ticket with its original candidate ID.
+A poll has a ten-second network deadline. An ambiguous reply alone
+never permits serving. If reconnects fail, restart the same command with
+the same workspace. All addresses behind the ledger endpoint must serve
+one linearizable database.
+
 Add `--serve` to prepare SQL before cutover. Add it from the first
 invocation: a candidate that has a cut pending without it refuses it
 later with `finish static pending promotion without --serve`, and one
@@ -171,6 +186,7 @@ retry after catch-up. Close the cursor after release.
 
 | Claim | Test |
 | --- | --- |
+| A dropped ledger reply after registration or claim is reconciled on a fresh native connection. | `TestPromotionReconnectLedger` in [promotion_ledger_test.go](../../cmd/vibedb/promotion_ledger_test.go) |
 | A candidate seeds, catches up and claims without `--serve`. | `TestPromotionOnline` in [promotion_online_test.go](../../cmd/vibedb/promotion_online_test.go) |
 | A supervisor killed at each stage is replaced and the replacement resumes. | `TestPromotionOnlineExit` |
 | With `--serve`, writes continue on the source until the fence and the first cluster write is acknowledged. | `TestPromotionContinuous` in [promotion_continuous_test.go](../../cmd/vibedb/promotion_continuous_test.go) |
