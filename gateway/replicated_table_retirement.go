@@ -209,7 +209,7 @@ func certifiedTableRetirementTarget(current *Snapshot, retirement replicatedTabl
 	if err != nil {
 		return nil, err
 	}
-	return snapshotWithCatalogLineage(expected, indexHighWater, shardHighWaters), nil
+	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(expected, indexHighWater, shardHighWaters)), nil
 }
 
 func advanceCatalogStateTableRetirement(current, next *Snapshot) (*Snapshot, error) {
@@ -243,7 +243,7 @@ func buildReplicatedTableRetirementCleanupTarget(current *Snapshot) (*Snapshot, 
 	if err != nil {
 		return nil, err
 	}
-	return snapshotWithCatalogLineage(target, current.indexIDHighWater, current.shardGenerationHighWaters), nil
+	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(target, current.indexIDHighWater, current.shardGenerationHighWaters)), nil
 }
 
 func advanceCatalogStateTableRetirementCleanup(current, next *Snapshot) (*Snapshot, error) {

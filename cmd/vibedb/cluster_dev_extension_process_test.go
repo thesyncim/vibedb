@@ -59,7 +59,8 @@ func TestClusterDevExtensionStateIsSharedAndPersistent(t *testing.T) {
 	}
 	start := func() *devSupervisorProcess {
 		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",
-			"--physical-nodes", "3", "--root", root, "--pg-listens", strings.Join(addrs, ","))
+			"--physical-nodes", "3", "--root", root, "--pg-listens", strings.Join(addrs, ","),
+			"--node-disk-hard-reserve-pct", "0", "--node-disk-min-free-bytes", "0")
 	}
 	const distance = `SELECT id, vibe <-> '[1,0,0]' AS d FROM v2 ORDER BY d`
 	// Text arrives JSON-quoted: the endpoint's default JSON result type.

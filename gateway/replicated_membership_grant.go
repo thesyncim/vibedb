@@ -535,7 +535,7 @@ func buildReplicaReplacementPostRemoveTransition(
 	if err != nil {
 		return nil, err
 	}
-	return snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters), nil
+	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters)), nil
 }
 
 func validateReplicaReplacementPostRemoveTransition(

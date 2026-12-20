@@ -28,10 +28,13 @@ const (
 type clusterRBACManager struct {
 	store       driver.RBACStore
 	sharedStore bool
-	hasState    atomic.Bool
-	compiled    atomic.Pointer[driver.CompiledRBAC]
-	refreshMu   sync.Mutex
-	now         func() time.Time
+	// catalog is set on a cluster gateway: roles are replicated catalog
+	// state, and store is unused.
+	catalog   *PostgreSQLBackend
+	hasState  atomic.Bool
+	compiled  atomic.Pointer[driver.CompiledRBAC]
+	refreshMu sync.Mutex
+	now       func() time.Time
 }
 
 func newClusterRBACManager(store driver.RBACStore) *clusterRBACManager {
@@ -51,11 +54,28 @@ func newClusterRBACManager(store driver.RBACStore) *clusterRBACManager {
 	return m
 }
 
+// newCatalogRBACManager follows the role catalog the replicated catalog
+// head publishes. The catalog group is the single authority: there is no
+// local copy to drift from it.
+func newCatalogRBACManager(b *PostgreSQLBackend) *clusterRBACManager {
+	m := &clusterRBACManager{
+		catalog: b,
+		now:     func() time.Time { return time.Now().UTC() },
+	}
+	m.compiled.Store(driver.CompileRBAC(driver.RBACCatalogSnapshot{}))
+	m.hasState.Store(true)
+	return m
+}
+
 func (b *PostgreSQLBackend) rbacManager() *clusterRBACManager {
 	if b == nil {
 		return nil
 	}
 	b.rbacOnce.Do(func() {
+		if b.extensionCatalog != nil && b.Executor != nil && b.Executor.catalog != nil {
+			b.rbac = newCatalogRBACManager(b)
+			return
+		}
 		b.rbac = newClusterRBACManager(b.RBACStore)
 	})
 	return b.rbac
@@ -68,7 +88,7 @@ func (b *PostgreSQLBackend) rbacEnabled() bool {
 	if b == nil {
 		return false
 	}
-	if b.RBACStore != nil {
+	if b.RBACStore != nil || b.extensionCatalog != nil {
 		return true
 	}
 	if b.rbac == nil {
@@ -90,6 +110,9 @@ func (m *clusterRBACManager) currentTime() time.Time {
 func (m *clusterRBACManager) sync(ctx context.Context) (*driver.CompiledRBAC, error) {
 	if m == nil {
 		return nil, nil
+	}
+	if m.catalog != nil {
+		return m.syncCatalog(ctx)
 	}
 	if !m.sharedStore {
 		return m.compiled.Load(), nil
@@ -121,11 +144,58 @@ func (m *clusterRBACManager) sync(ctx context.Context) (*driver.CompiledRBAC, er
 	return compiled, nil
 }
 
+// syncCatalog returns the role catalog the current catalog generation
+// publishes. While the head names the generation already compiled this is
+// two atomic loads; the document is read once each time the head moves.
+func (m *clusterRBACManager) syncCatalog(ctx context.Context) (*driver.CompiledRBAC, error) {
+	head := m.catalog.Executor.catalog.Current()
+	want := head.RBACGeneration()
+	if cur := m.compiled.Load(); cur.Generation() >= want {
+		return cur, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	if cur := m.compiled.Load(); cur.Generation() >= want {
+		return cur, nil
+	}
+	snap, err := m.catalog.extensionCatalog.LoadRBACCatalogFor(ctx, head)
+	if err != nil {
+		return nil, err
+	}
+	compiled := driver.CompileRBAC(snap)
+	m.compiled.Store(compiled)
+	return compiled, nil
+}
+
+// refreshOnMiss makes a cluster gateway observe a newer catalog head after
+// a role, privilege or membership lookup failed, and reports whether the
+// role catalog advanced. A role created or granted on another gateway is
+// then visible here at once; a gateway without a replicated catalog has
+// nothing to refresh. Revocations are not misses: they reach this gateway
+// with its next catalog refresh.
+func (m *clusterRBACManager) refreshOnMiss(ctx context.Context) bool {
+	if m == nil || m.catalog == nil || ctx == nil {
+		return false
+	}
+	before := m.compiled.Load().Generation()
+	current := m.catalog.Executor.catalog.Current()
+	if current == nil || m.catalog.Executor.refreshAfterCatalogMiss(ctx, current.Generation()) != nil {
+		return false
+	}
+	compiled, err := m.syncCatalog(ctx)
+	return err == nil && compiled.Generation() > before
+}
+
 // mutate runs fn against the latest persisted RBACCatalogSnapshot inside a
 // bounded CAS retry loop, updating the local compiled cache immediately on
-// commit.
+// commit. On a cluster gateway the change is published through the DDL
+// owner as a compare-and-swap of the replicated role catalog.
 func (m *clusterRBACManager) mutate(
 	ctx context.Context,
+	actor serviceauthz.Authority,
 	fn func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error),
 ) error {
 	if m == nil {
@@ -133,6 +203,9 @@ func (m *clusterRBACManager) mutate(
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if m.catalog != nil {
+		return m.mutateCatalog(ctx, actor, fn)
 	}
 	for attempt := 0; attempt < rbacCASMaxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -165,6 +238,65 @@ func (m *clusterRBACManager) mutate(
 		return nil
 	}
 	return fmt.Errorf("%w: exceeded %d retries", driver.ErrRBACCASConflict, rbacCASMaxRetries)
+}
+
+func (m *clusterRBACManager) mutateCatalog(
+	ctx context.Context,
+	actor serviceauthz.Authority,
+	fn func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error),
+) error {
+	b := m.catalog
+	for attempt := 0; attempt < rbacCASMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The issuer evaluates against the authoritative role catalog, with
+		// its session's role and database; the owner only sequences.
+		cur, err := b.extensionCatalog.LoadRBACCatalog(ctx)
+		if err != nil {
+			return err
+		}
+		m.publishIfNewer(cur)
+		next, changed, err := fn(cur)
+		if err != nil || !changed {
+			return err
+		}
+		payload, err := EncodeRBACCatalog(next)
+		if err != nil {
+			return err
+		}
+		before := b.Executor.catalog.Current()
+		if b.RBACPublish != nil {
+			err = b.RBACPublish(ctx, actor, cur.Generation, payload)
+		} else {
+			err = ApplyRBACCatalogChange(ctx, b.extensionCatalog, cur.Generation, payload)
+		}
+		if rbacCatalogConflict(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		// Observe the published head before the statement completes, so
+		// this gateway's next statement runs against the new roles.
+		if before != nil {
+			_ = b.Executor.refreshAfterCatalogMiss(ctx, before.Generation())
+		}
+		m.publishIfNewer(next)
+		return nil
+	}
+	return fmt.Errorf("%w: exceeded %d retries", driver.ErrRBACCASConflict, rbacCASMaxRetries)
+}
+
+func rbacCatalogConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRBACCatalogConflict) {
+		return true
+	}
+	var coded interface{ SQLState() string }
+	return errors.As(err, &coded) && coded.SQLState() == "40001"
 }
 
 func (m *clusterRBACManager) publish(snap driver.RBACCatalogSnapshot) {
@@ -224,6 +356,15 @@ func (b *PostgreSQLBackend) SCRAMVerifierLookupWithFallback(
 			mgr := b.rbacManager()
 			ctx, cancel := context.WithTimeout(context.Background(), rbacAuthLookupTimeout)
 			compiled, err := mgr.sync(ctx)
+			if err == nil && compiled != nil && mgr.catalog != nil {
+				// A role created on another gateway is a catalog miss here
+				// until this gateway refreshes. Static users need no refresh.
+				if _, exists := compiled.Role(user); !exists {
+					if _, static := fallbackVerifier(fallback, user); !static && mgr.refreshOnMiss(ctx) {
+						compiled = mgr.compiled.Load()
+					}
+				}
+			}
 			cancel()
 			if err == nil && compiled != nil {
 				if _, exists := compiled.Role(user); exists {
@@ -244,6 +385,13 @@ func (b *PostgreSQLBackend) SCRAMVerifierLookupWithFallback(
 		}
 		return pgwire.Verifier{}, false
 	}
+}
+
+func fallbackVerifier(fallback func(string) (pgwire.Verifier, bool), user string) (pgwire.Verifier, bool) {
+	if fallback == nil {
+		return pgwire.Verifier{}, false
+	}
+	return fallback(user)
 }
 
 // HasLoginRole reports whether user is an active, non-expired LOGIN role in
@@ -324,37 +472,63 @@ func (s *postgresSession) CheckTablePrivilege(ctx context.Context, table string,
 	if s.activeRole == "" {
 		return nil
 	}
-	compiled, err := s.backend.rbacManager().sync(ctx)
+	return s.checkRBAC(ctx, func(compiled *driver.CompiledRBAC) error {
+		return compiled.CheckTablePrivilege(s.activeRole, table, uint8(priv))
+	})
+}
+
+// checkRBAC runs check against the current role catalog. A denial on a
+// cluster gateway is a possible catalog miss: a GRANT made on another
+// gateway that this one has not yet observed. It refreshes once and checks
+// again only when the role catalog advanced.
+func (s *postgresSession) checkRBAC(ctx context.Context, check func(*driver.CompiledRBAC) error) error {
+	mgr := s.backend.rbacManager()
+	compiled, err := mgr.sync(ctx)
 	if err != nil {
 		return err
 	}
-	return compiled.CheckTablePrivilege(s.activeRole, table, uint8(priv))
+	err = check(compiled)
+	if err == nil || mgr.catalog == nil || !rbacCatalogMiss(err) || !mgr.refreshOnMiss(ctx) {
+		return err
+	}
+	return check(mgr.compiled.Load())
+}
+
+// rbacCatalogMiss reports a denial a newer role catalog could lift: missing
+// privilege (42501) or an unknown role (42704).
+func rbacCatalogMiss(err error) bool {
+	var coded interface{ SQLState() string }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	code := coded.SQLState()
+	return code == "42501" || code == "42704"
 }
 
 func (s *postgresSession) checkSelectRBAC(ctx context.Context, checks []driver.RBACRequirement) error {
 	if s == nil || s.activeRole == "" || len(checks) == 0 {
 		return nil
 	}
-	compiled, err := s.backend.rbacManager().sync(ctx)
-	if err != nil {
-		return err
-	}
-	for _, req := range checks {
-		if err := compiled.CheckTablePrivilege(s.activeRole, req.Table, req.Priv); err != nil {
-			return err
+	return s.checkRBAC(ctx, func(compiled *driver.CompiledRBAC) error {
+		for _, req := range checks {
+			if err := compiled.CheckTablePrivilege(s.activeRole, req.Table, req.Priv); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *postgresSession) checkPlanRBAC(ctx context.Context, plan driver.StatementRBACPlan) error {
 	if s == nil || s.activeRole == "" {
 		return nil
 	}
-	compiled, err := s.backend.rbacManager().sync(ctx)
-	if err != nil {
-		return err
-	}
+	return s.checkRBAC(ctx, func(compiled *driver.CompiledRBAC) error {
+		return s.checkPlanRBACWith(compiled, plan)
+	})
+}
+
+func (s *postgresSession) checkPlanRBACWith(compiled *driver.CompiledRBAC, plan driver.StatementRBACPlan) error {
 	if plan.Superuser {
 		if err := compiled.CheckSuperuser(s.activeRole, plan.Action); err != nil {
 			// Permit CREATE TABLE / CREATE VIEW / CREATE SEQUENCE in schema public
@@ -481,11 +655,9 @@ func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (re
 			s.clearWriteCache()
 			return driver.Result{}, nil
 		}
-		compiled, err := mgr.sync(ctx)
-		if err != nil {
-			return driver.Result{}, err
-		}
-		if err := compiled.CanSetRole(s.activeRole, s.loginRole, tree.SetRole.Role); err != nil {
+		if err := s.checkRBAC(ctx, func(compiled *driver.CompiledRBAC) error {
+			return compiled.CanSetRole(s.activeRole, s.loginRole, tree.SetRole.Role)
+		}); err != nil {
 			return driver.Result{}, err
 		}
 		s.activeRole = strings.Clone(tree.SetRole.Role)
@@ -518,7 +690,7 @@ func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (re
 		},
 	}
 
-	err := mgr.mutate(ctx, func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error) {
+	err := mgr.mutate(ctx, s.authority, func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error) {
 		compiled := driver.CompileRBAC(cur)
 		switch tree.Kind {
 		case sqlast.KindCreateRole:
@@ -763,7 +935,7 @@ func (p *postgresRBACStatement) applyPostDDLCleanup(ctx context.Context) {
 		return
 	}
 	mgr := p.session.backend.rbacManager()
-	_ = mgr.mutate(ctx, func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error) {
+	_ = mgr.mutate(ctx, p.session.authority, func(cur driver.RBACCatalogSnapshot) (driver.RBACCatalogSnapshot, bool, error) {
 		if p.cleanup.dropName != "" {
 			next, changed := driver.ApplyRemoveObjectGrants(cur, p.cleanup.kind, p.cleanup.dropName)
 			return next, changed, nil

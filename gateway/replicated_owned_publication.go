@@ -158,7 +158,7 @@ func certifyOwnedPublication(current, next *Snapshot, record groupTransitionReco
 	if err != nil {
 		return nil, err
 	}
-	return snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters), nil
+	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters)), nil
 }
 
 func (authority *ReplicatedCatalogAuthority) publishOwnedGroupTransition(ctx context.Context, publication *groupTransitionPublication, next *Snapshot, grant membershipgrant.Grant) error {

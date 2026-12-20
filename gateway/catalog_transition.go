@@ -433,7 +433,7 @@ func advanceCatalogState(current, next *Snapshot) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return inheritCatalogExtensions(current, state), nil
+	return inheritCatalogDocuments(current, state), nil
 }
 
 func advanceCatalogRouting(current, next *Snapshot) (*Snapshot, error) {
@@ -502,6 +502,7 @@ func snapshotWithCatalogLineage(
 		catalogLineagePresent:          true,
 		planSeed:                       snapshot.planSeed,
 		extensions:                     snapshot.extensions,
+		rbac:                           snapshot.rbac,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
 	return out

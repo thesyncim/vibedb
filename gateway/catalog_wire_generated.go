@@ -40,6 +40,10 @@ func appendWirePersistedCatalog(w *manifestwire.Writer, x *persistedCatalog) {
 	if len(x.Extensions) != 0 {
 		manifestwire.List(w, "\"extensions\":", x.Extensions[:], appendWirePersistedCatalogExtension)
 	}
+	if x.RBAC != nil {
+		w.Key("\"rbac\":")
+		appendWirePersistedCatalogRBAC(w, x.RBAC)
+	}
 	w.Raw("}")
 }
 func appendWirePersistedDistribution(w *manifestwire.Writer, x *persistedDistribution) {
@@ -177,6 +181,13 @@ func appendWirePersistedCatalogExtension(w *manifestwire.Writer, x *persistedCat
 	w.Raw("{")
 	w.Str("\"name\":", x.Name)
 	w.Str("\"schema\":", x.Schema)
+	w.Raw("}")
+}
+func appendWirePersistedCatalogRBAC(w *manifestwire.Writer, x *persistedCatalogRBAC) {
+	w.Raw("{")
+	w.Number("\"generation\":", uint64(x.Generation))
+	w.Number("\"bytes\":", uint64(x.Bytes))
+	w.Str("\"digest\":", x.Digest)
 	w.Raw("}")
 }
 func appendWirePersistedShard(w *manifestwire.Writer, x *persistedShard) {

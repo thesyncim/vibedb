@@ -145,9 +145,11 @@ type Config struct {
 	// with authenticated gateway-control peers automatically attach a
 	// ClusterNotificationBus; standalone gateways leave it nil for zero overhead.
 	NotificationBus pgwire.NotificationBroker
-	// RBACStore optionally provides the durable/replicated CAS store backing
-	// cluster SQL roles and grants. When nil and CatalogSessionJournal is set,
-	// a sibling FileRBACStore (<CatalogSessionJournal>.rbac) is opened.
+	// RBACStore optionally provides the durable CAS store backing SQL
+	// roles and grants on a gateway without a replicated catalog. When nil
+	// and CatalogSessionJournal is set, a sibling FileRBACStore
+	// (<CatalogSessionJournal>.rbac) is opened. A cluster gateway ignores
+	// it: roles live in the replicated catalog.
 	RBACStore sqldriver.RBACStore
 	// Optional HTTP observability endpoint serving /healthz, /readyz,
 	// Prometheus /metrics, /debug/v1/stat_statements, and /debug/v1/stat_activity.
@@ -299,6 +301,7 @@ type Runtime struct {
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
 	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error
+	pgRBACPublish         func(context.Context, serviceauthz.Authority, uint64, []byte) error
 	distDecisions         *gateway.ReplicatedDecisionStore
 	distCoord             *distributedtxn.InteractiveCoordinator
 	distParticipants      *gateway.ReplicatedShardParticipantStore

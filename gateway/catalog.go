@@ -132,6 +132,11 @@ type Snapshot struct {
 	// means the snapshot was assembled from parts and inherits its
 	// predecessor's set on publication.
 	extensions *catalogExtensions
+	// rbac names the role catalog generation this generation publishes. A
+	// decoded catalog document always carries one (possibly empty); nil
+	// means the snapshot was assembled from parts and inherits its
+	// predecessor's on publication.
+	rbac *catalogRBACRef
 }
 
 // plannerTable is the compact, cache-friendly table directory used only by the
@@ -732,6 +737,7 @@ func snapshotWithLiveStatistics(
 		liveStatistics:                 liveStats,
 		liveStatsEpoch:                 statsEpoch,
 		extensions:                     snapshot.extensions,
+		rbac:                           snapshot.rbac,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
 	return out
@@ -1214,6 +1220,7 @@ type persistedCatalog struct {
 	RequestLedger    *persistedDurableRequestLedgerTopology `json:"request_ledger,omitempty"`
 	Lineage          *persistedCatalogLineage               `json:"lineage,omitempty"`
 	Extensions       []persistedCatalogExtension            `json:"extensions,omitempty"`
+	RBAC             *persistedCatalogRBAC                  `json:"rbac,omitempty"`
 }
 
 //go:generate go run ../internal/manifestwire/manifestgen catalog
@@ -1233,6 +1240,13 @@ func marshalBootstrapCatalog(pc *persistedCatalog) ([]byte, error) {
 	w := manifestwire.NewWriter(1024 + min(len(pc.ReplicatedShards), 8)*3072)
 	appendWirePersistedCatalog(&w, pc)
 	return w.Bytes()
+}
+
+// persistedCatalogRBAC is the head's reference to the role catalog document.
+type persistedCatalogRBAC struct {
+	Generation uint64 `json:"generation"`
+	Bytes      uint64 `json:"bytes"`
+	Digest     string `json:"digest"`
 }
 
 // persistedCatalogExtension is one enabled extension in the catalog document.
@@ -1306,6 +1320,7 @@ func toPersisted(s *Snapshot) persistedCatalog {
 		Version: catalogVersion, Generation: s.generation,
 		Lineage:    &persistedCatalogLineage{IndexIDHighWater: s.indexIDHighWater},
 		Extensions: s.persistedExtensions(),
+		RBAC:       s.rbac.persisted(),
 	}
 	pc.Lineage.ShardGenerationHighWaters = make([]uint64, len(s.shardGenerationHighWaters))
 	for i := range s.shardGenerationHighWaters {
@@ -1754,6 +1769,9 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 		return nil, &CatalogError{Reason: "catalog lineage fence is missing"}
 	}
 	if snapshot.extensions, err = newCatalogExtensions(pc.Extensions); err != nil {
+		return nil, err
+	}
+	if snapshot.rbac, err = newCatalogRBACRef(pc.RBAC); err != nil {
 		return nil, err
 	}
 	snapshot.catalogLineagePresent = true

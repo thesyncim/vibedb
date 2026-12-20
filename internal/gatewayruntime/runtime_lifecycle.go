@@ -524,6 +524,9 @@ func (runtime *Runtime) preparePostgreSQL() error {
 	var viewStore gateway.DistributedViewStore
 	var statsStore gateway.DistributedStatisticsStore
 	rbacStore := runtime.config.RBACStore
+	if runtime.authority != nil {
+		rbacStore = nil
+	}
 	if runtime.config.CatalogSessionJournal != "" {
 		viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
 		if err != nil {
@@ -533,7 +536,9 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		if err != nil {
 			return err
 		}
-		if rbacStore == nil {
+		// A cluster gateway keeps roles in the replicated catalog, its
+		// single authority; only a gateway without one keeps a file.
+		if rbacStore == nil && runtime.authority == nil {
 			rbacStore, err = NewFileRBACStore(runtime.config.CatalogSessionJournal + ".rbac")
 			if err != nil {
 				return err
@@ -556,6 +561,7 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		StatsStore:                      statsStore,
 		NotificationBus:                 notifyBus,
 		RBACStore:                       rbacStore,
+		RBACPublish:                     runtime.pgRBACPublish,
 		DDLBatch:                        runtime.pgDDLBatch,
 	}
 	server, err := preparePGServer(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, writer.Write, runtime.pgDDL)

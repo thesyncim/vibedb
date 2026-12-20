@@ -142,6 +142,11 @@ Replacing the key requires a new physical peer record.
   SQL has separate durable roles and table permissions through `CREATE ROLE`,
   `ALTER ROLE`, `DROP ROLE`, `GRANT`, `REVOKE` and `SET ROLE`. Readers use
   immutable permission snapshots. Row-level access rules are unavailable.
+- On a cluster, roles, grants and `ALTER ROLE ... SET` defaults live in
+  the replicated catalog, which every gateway follows. A gateway applies
+  another gateway's `REVOKE` or `DROP ROLE` when it reads the new catalog
+  generation, within about a second; the gateway that ran it applies it
+  at once.
 - Revocation alone leaves open streams connected.
 
 ## Source map

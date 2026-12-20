@@ -113,6 +113,11 @@ type PostgreSQLBackend struct {
 	// first persistent side effect. Return success only after the serving
 	// catalog is durable.
 	DDL func(context.Context, serviceauthz.Authority, string) error
+	// RBACPublish replaces the replicated role catalog at generation
+	// expected with payload, through the DDL owner, on a cluster gateway.
+	// ErrRBACCatalogConflict (or SQLSTATE 40001) means another change won.
+	// Nil publishes through this gateway's own catalog authority.
+	RBACPublish func(ctx context.Context, actor serviceauthz.Authority, expected uint64, payload []byte) error
 	// ProcedureStore is the shared catalog used by distributed CREATE, DROP and CALL.
 	ProcedureStore DistributedProcedureStore
 	// DDLBatch executes an ordered transactional DDL batch serialized under the
@@ -455,6 +460,7 @@ func (s *postgresSession) SetResultLimits(rows int, bytes int64) error {
 	s.rows, s.bytes = rows, bytes
 	return nil
 }
+
 // SetTempFileLimit implements pgwire.BackendSessionTempFileLimit.
 func (s *postgresSession) SetTempFileLimit(bytes int64) error {
 	s.tempFileLimit = bytes
