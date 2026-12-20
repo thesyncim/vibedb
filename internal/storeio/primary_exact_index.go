@@ -610,17 +610,26 @@ func primaryExactCorrupt(what string) error {
 }
 
 // VisitPrimaryLeafPostingRows enumerates one indexed compact stripe in lexical
-// order. Indexed stripes are capped at 256 rows, so the lexical ordinal is the
-// posting slot.
+// order. Dense stripes use rank as the posting slot. Explicit stripes
+// preserve slot IDs when keys change rank.
 func VisitPrimaryLeafPostingRows(
 	page []byte, storeID [16]byte, bucket BucketID,
 	bounds CommonPrimaryLeafBounds, scratch []byte,
 	fn func(slot uint8, key, raw []byte, overflow bool) error,
 ) ([]byte, error) {
-	stripe, err := openPostingStripe(page, storeID, bucket)
+	stripe, err := OpenPostingStripe(page, storeID, bucket)
 	if err != nil {
 		return scratch, err
 	}
+	return stripe.VisitPostingRows(scratch, fn)
+}
+
+// VisitPostingRows visits a validated posting stripe in lexical order.
+func (stripe *CompactPrimaryStripeView) VisitPostingRows(scratch []byte, fn func(uint8, []byte, []byte, bool) error) ([]byte, error) {
+	if stripe == nil || stripe.Len() > CommonPrimaryLeafWideSlots {
+		return scratch, primaryExactCorrupt("compact indexed leaf")
+	}
+	var err error
 	for rank := 0; rank < stripe.Len(); rank++ {
 		slot, ok := stripe.PostingSlot(rank)
 		if !ok {
@@ -634,7 +643,9 @@ func VisitPrimaryLeafPostingRows(
 	return scratch, nil
 }
 
-func openPostingStripe(page []byte, storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, error) {
+// OpenPostingStripe checks the indexed leaf identity and posting slot bound.
+// Its view borrows the admitted page until the caller releases the page.
+func OpenPostingStripe(page []byte, storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, error) {
 	header, headerOK := decodePageHeader(page)
 	if !headerOK || int(header.PageSize) != len(page) ||
 		PageHeaderSize+int(header.PayloadLength)+PageTrailerSize > len(page) {
@@ -662,7 +673,7 @@ func VisitPrimaryLeafSelectedPostingRows(
 	bounds CommonPrimaryLeafBounds, selected [4]uint64, scratch []byte,
 	fn func(slot uint8, key, raw []byte, overflow bool) error,
 ) ([]byte, error) {
-	stripe, err := openPostingStripe(page, storeID, bucket)
+	stripe, err := OpenPostingStripe(page, storeID, bucket)
 	if err != nil {
 		return scratch, err
 	}

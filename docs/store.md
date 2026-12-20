@@ -157,6 +157,11 @@ fails. Check the logical data to determine whether it changed.
 A split on an exact-indexed table checkpoints previously acknowledged
 rows before changing the layout.
 
+When rebuilding a leaf’s exact index, the store allocates posting masks
+only after it finds the first indexed value. Repeated values share a mask.
+If the first 24 rows contain at least 17 distinct values, the store can
+reserve space for the rest of the leaf, up to 256 slots.
+
 For K participating tables, `Database.Update` syncs K conditional
 prepares and one decision in `txn.vtm`. Default transaction limits are
 16 tables, 256 keys and 67,174,400 bytes in total. After

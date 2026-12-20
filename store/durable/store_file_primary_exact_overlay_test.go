@@ -664,3 +664,45 @@ func BenchmarkPrimaryExactProbeMidWindow(b *testing.B) {
 	b.StopTimer()
 	primaryExactBenchmarkRows = primaryExactMaskRows(masks)
 }
+
+func TestExactContributionCardinality(t *testing.T) {
+	c, f, _ := openPrimaryBatchStore(t, primaryExactOverlayTestOptions("/group"))
+	defer f.Close()
+	defer c.Close()
+	for _, terms := range []int{0, 1, 16, 17, 63, 256} {
+		rows := make([]storeio.CommonPrimaryLeafRecord, 256)
+		for i := range rows {
+			rows[i].Slot = uint8(255 - i)
+			rows[i].Value.Inline = []byte(`{}`)
+			if terms > 0 {
+				rows[i].Value.Inline = fmt.Appendf(nil, `{"group":"value-%03d"}`, i%terms)
+			}
+		}
+		live, by, err := c.derivePublishedContribution(nil, 0, storeio.CommonPrimaryLeafBounds{}, rows)
+		if err != nil || len(by) != 1 || len(by[0].index) != terms {
+			t.Fatal(terms, err, by)
+		}
+		if terms == 0 {
+			if by[0].index != nil || by[0].masks != nil || by[0].keyArena != nil {
+				t.Fatal("empty index allocated storage")
+			}
+			continue
+		}
+		var union [4]uint64
+		for term := range by[0].index {
+			masks, ok := by[0].lookup(term)
+			if !ok {
+				t.Fatal("lost term", term)
+			}
+			for q, bits := range masks {
+				if union[q]&bits != 0 {
+					t.Fatal("overlapping masks", terms)
+				}
+				union[q] |= bits
+			}
+		}
+		if union != live || live != ([4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}) {
+			t.Fatal(terms, union, live)
+		}
+	}
+}

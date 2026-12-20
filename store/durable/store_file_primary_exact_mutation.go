@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -89,6 +90,30 @@ type exactBucketIndexContribution struct {
 	keyArena []byte
 }
 
+// Reserve only after observing a term. If the first 17 terms are mostly
+// distinct, grow once toward the stripe's row count. The estimate affects
+// capacity only. Bound speculative key bytes even for very wide values.
+func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
+	const sample = 16
+	n := len(c.masks)
+	if n == 0 {
+		size := min(rows, sample)
+		c.index = make(map[string]uint16, size)
+		c.masks = make([][4]uint64, 0, size)
+		c.keyArena = make([]byte, 0, size*min(64, width))
+		return
+	}
+	if n != sample || seen > 24 || rows <= 2*sample {
+		return
+	}
+	size := min(rows, storeio.CommonPrimaryLeafWideSlots)
+	next := make(map[string]uint16, size)
+	maps.Copy(next, c.index)
+	c.index = next
+	c.masks = slices.Grow(c.masks, size-n)
+	c.keyArena = slices.Grow(c.keyArena, (size-n)*min(64, (len(c.keyArena)+n-1)/n))
+}
+
 func (c exactBucketIndexContribution) lookup(term string) ([4]uint64, bool) {
 	if id, ok := c.index[term]; ok {
 		return c.masks[id], true
@@ -124,13 +149,16 @@ func (c *Table) derivePublishedContribution(
 ) {
 	indexes := c.options.indexes
 	byIndex = make([]exactBucketIndexContribution, len(indexes))
-	for i := range byIndex {
-		byIndex[i] = exactBucketIndexContribution{
-			index:    make(map[string]uint16, 16),
-			masks:    make([][4]uint64, 0, 16),
-			keyArena: make([]byte, 0, 256),
+	var stripe storeio.CompactPrimaryStripeView
+	count := len(rows)
+	if rows == nil {
+		stripe, err = storeio.OpenPostingStripe(leafPage, c.storeID, bucket)
+		if err != nil {
+			return [4]uint64{}, nil, err
 		}
+		count = stripe.Len()
 	}
+	seen := 0
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
 	visit := func(slot uint8, _, raw []byte, overflow bool) error {
@@ -152,6 +180,7 @@ func (c *Table) derivePublishedContribution(
 			c.overflowValueScratch = resolved
 			raw = resolved
 		}
+		seen++
 		quadrant := slot >> 6
 		bit := uint64(1) << uint(slot&63)
 		bucketLive[quadrant] |= bit
@@ -168,6 +197,7 @@ func (c *Table) derivePublishedContribution(
 			contrib := &byIndex[indexID]
 			termID, exists := contrib.index[string(key)]
 			if !exists {
+				contrib.reserveTerm(count, seen, len(key))
 				termID = uint16(len(contrib.masks))
 				start := len(contrib.keyArena)
 				contrib.keyArena = append(contrib.keyArena, key...)
@@ -182,7 +212,7 @@ func (c *Table) derivePublishedContribution(
 		return nil
 	}
 	if rows == nil {
-		_, err = storeio.VisitPrimaryLeafPostingRows(leafPage, c.storeID, bucket, bounds, nil, visit)
+		_, err = stripe.VisitPostingRows(nil, visit)
 	} else {
 		for _, row := range rows {
 			raw := row.Value.Inline
