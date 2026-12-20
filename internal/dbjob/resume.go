@@ -49,7 +49,7 @@ func Consumed(ctx context.Context, token string) error {
 			return false, ErrJobLost
 		}
 		a := &d.Active[i]
-		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator || reclaiming(a.State) || cleaning(a.State) {
+		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator || recoveryOwned(a.State) {
 			return false, ErrJobLost
 		}
 		if a.Checkpoint != token {

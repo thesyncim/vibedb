@@ -290,7 +290,7 @@ func (j *Job) Complete(ctx context.Context, result error) error {
 		if i < 0 {
 			return false, nil
 		}
-		if d.Active[i].Attempt != j.attempt || reclaiming(d.Active[i].State) {
+		if d.Active[i].Attempt != j.attempt || recoveryOwned(d.Active[i].State) {
 			return false, ErrJobLost
 		}
 		d.Active[i].Progress = max(j.Progress, d.Active[i].Progress)
@@ -408,7 +408,7 @@ func Cleared(ctx context.Context) error {
 		if i < 0 {
 			return false, nil
 		}
-		if d.Active[i].Attempt != j.attempt || d.Active[i].Coordinator != r.Coordinator || reclaiming(d.Active[i].State) || d.Active[i].State == "committing" {
+		if d.Active[i].Attempt != j.attempt || d.Active[i].Coordinator != r.Coordinator || recoveryOwned(d.Active[i].State) || d.Active[i].State == "committing" {
 			return false, ErrJobLost
 		}
 		d.Active[i].Checkpoint = ""
@@ -474,7 +474,7 @@ func (j *Job) Report(ctx context.Context, n uint64) error {
 			return false, ErrJobLost
 		}
 		a := &d.Active[i]
-		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator || reclaiming(a.State) {
+		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator || recoveryOwned(a.State) {
 			return false, ErrJobLost
 		}
 		if a.State == "cancelling" {

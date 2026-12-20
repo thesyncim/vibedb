@@ -502,3 +502,64 @@ func TestFileImageRetirement(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 }
+
+func TestSettlementFencesWorkerAndPreviousClaim(t *testing.T) {
+	ctx := t.Context()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f, Coordinator: "a"}
+	jc, j, err := r.Begin(ctx, "alice", "accounts", "ALTER TABLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Seal(jc); err != nil {
+		t.Fatal(err)
+	}
+	if err = TrackBuild(jc, "token", "plan"); err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("lost response")
+	if err = j.Complete(jc, failed); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	if err = j.Complete(jc, nil); !errors.Is(err, ErrJobLost) {
+		t.Fatal("late completion", err)
+	}
+	if err = Cleared(jc); !errors.Is(err, ErrJobLost) {
+		t.Fatal("late cleanup", err)
+	}
+	if err = j.Report(jc, 1); !errors.Is(err, ErrJobLost) {
+		t.Fatal("late progress", err)
+	}
+	get := func() Record {
+		t.Helper()
+		d, _, err := load(ctx, f)
+		if err != nil || len(d.Active) != 1 || d.Active[0].Checkpoint != "token" {
+			t.Fatal(d, err)
+		}
+		return d.Active[0].clone()
+	}
+	err = r.RecoverOne(ctx, get(), func(ctx context.Context, first Record) (bool, error) {
+		err := r.RecoverOne(ctx, get(), func(_ context.Context, second Record) (bool, error) {
+			if second.Attempt <= first.Attempt || second.Pulse != first.Pulse {
+				t.Fatal(first, second)
+			}
+			return false, failed
+		})
+		if !errors.Is(err, failed) {
+			t.Fatal(err)
+		}
+		return true, nil
+	})
+	if !errors.Is(err, ErrJobLost) || get().State != "cleaning_commit" {
+		t.Fatal(err)
+	}
+	if err = r.RecoverOne(ctx, get(), func(_ context.Context, a Record) (bool, error) {
+		if a.State != "recovering_commit" {
+			t.Fatal(a)
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -98,6 +98,11 @@ Read the job again before deciding what to do next.
 | `succeeded` | Verify the result. If the operation belongs to an explicit transaction, that transaction still needs to commit. |
 | `unknown` or no visible record | Inspect the target catalog, imported keys or backup status. Losing the response does not prove that the operation failed. |
 
+Each recovery claim has its own attempt number, even if the same
+coordinator retries cleanup. A stale worker cannot report progress or
+consume a checkpoint after recovery takes ownership. A heartbeat may
+renew a live claim without changing its attempt number.
+
 **Cancellation cannot undo an earlier commit.** A cancelled private index
 build can discard its unpublished data. A chunked import may have committed
 earlier chunks. A backup can leave staged files. Check the

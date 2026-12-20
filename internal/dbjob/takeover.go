@@ -50,6 +50,12 @@ func reclaiming(state string) bool {
 	return state == "recovering" || state == "recovering_cancel" || state == "recovering_commit"
 }
 
+// Settlement and resumption own the job exclusively. A stale worker
+// must not clear the checkpoint or turn a sealed cleanup into a discard.
+func recoveryOwned(state string) bool {
+	return reclaiming(state) || cleaning(state) || state == "resume_pending"
+}
+
 func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bool) error {
 	r := m.Registry
 	raw, err := r.Store.LoadJobs(ctx)
@@ -85,11 +91,11 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 	for index := range d.Active {
 		a := d.Active[(m.cursor+index)%len(d.Active)]
 		if a.Coordinator == r.Coordinator {
-			if !reclaiming(a.State) && !cleaning(a.State) && a.State != "resume_pending" || a.ID == m.Recovering {
+			if !recoveryOwned(a.State) || a.ID == m.Recovering {
 				local = true
 				d.Active[(m.cursor+index)%len(d.Active)].Pulse = d.Revision + 1
 			}
-			if (reclaiming(a.State) || cleaning(a.State) || a.State == "resume_pending") && candidate.ID == 0 {
+			if recoveryOwned(a.State) && candidate.ID == 0 {
 				candidate = a
 			}
 			continue
@@ -125,7 +131,7 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 				changed := false
 				for i := range cur.Active {
 					a := &cur.Active[i]
-					if a.Coordinator == r.Coordinator && (!reclaiming(a.State) && !cleaning(a.State) && a.State != "resume_pending" || a.ID == m.Recovering) {
+					if a.Coordinator == r.Coordinator && (!recoveryOwned(a.State) || a.ID == m.Recovering) {
 						a.Pulse = cur.Revision + 1
 						changed = true
 					}
@@ -178,6 +184,9 @@ func (r *Registry) RecoverOne(ctx context.Context, a Record, discard Settle) err
 		}
 		claim = a
 		claim.Coordinator = r.Coordinator
+		// A pulse may advance during settlement and a coordinator may
+		// reclaim its own work. Fence each claim independently of both.
+		claim.Attempt = d.Revision + 1
 		// Retrying a failed cleanup locally must not extend its lease forever.
 		// A different authorized peer can still take over after jobSilence.
 		if a.Coordinator != r.Coordinator || !reclaiming(a.State) && !cleaning(a.State) {
@@ -210,6 +219,12 @@ func (r *Registry) RecoverOne(ctx context.Context, a Record, discard Settle) err
 				}
 				if cur := d.Active[i]; cur.State != claim.State || cur.Coordinator != r.Coordinator || cur.Attempt != claim.Attempt {
 					return false, nil
+				}
+				// Return an unsuccessful local retry to the exact observed
+				// cleaning record. A peer that already waited jobSilence
+				// can still take over. The next claim gets a fresh revision.
+				if a.State == back && a.Coordinator == r.Coordinator {
+					d.Active[i].Attempt = a.Attempt
 				}
 				d.Active[i].State = back
 				return true, nil
