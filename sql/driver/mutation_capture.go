@@ -139,26 +139,12 @@ func (p *Prepared) CaptureMutationInto(
 			))
 		}
 	}
-	if err := p.session.ready(ctx); err != nil {
-		return p.fail(err)
-	}
-	if p.session.state != SessionIdle || p.session.conn.tx != nil {
-		return p.fail(ErrTransactionActive)
-	}
-	if err := p.statement.checkArgumentCount(len(values)); err != nil {
-		return p.fail(err)
-	}
-	args, err := p.session.conn.runtimeValuesOrdered(p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values)
+	op, err := p.beginCall(ctx, values, true)
 	if err != nil {
 		return p.fail(err)
 	}
-	scope, err := p.session.conn.beginContextCancellation(ctx)
-	if err != nil {
-		clear(args)
-		return p.fail(err)
-	}
-	err = p.statement.captureMutationInto(ctx, args, visit)
-	err = scope.finish(err)
+	defer op.finish(nil)
+	err = op.finish(p.statement.captureMutationInto(ctx, op.args, visit))
 	if err != nil {
 		return p.fail(err)
 	}
@@ -199,28 +185,12 @@ func (p *Prepared) CaptureMutationImagesInto(
 			"vibedb: mutation image capture requires UPDATE, DELETE, or INSERT ON CONFLICT",
 		))
 	}
-	if err := p.session.ready(ctx); err != nil {
-		return p.fail(err)
-	}
-	if p.session.state != SessionIdle || p.session.conn.tx != nil {
-		return p.fail(ErrTransactionActive)
-	}
-	if err := p.statement.checkArgumentCount(len(values)); err != nil {
-		return p.fail(err)
-	}
-	args, err := p.session.conn.runtimeValuesOrdered(
-		p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values,
-	)
+	op, err := p.beginCall(ctx, values, true)
 	if err != nil {
 		return p.fail(err)
 	}
-	scope, err := p.session.conn.beginContextCancellation(ctx)
-	if err != nil {
-		clear(args)
-		return p.fail(err)
-	}
-	err = p.statement.captureMutationImagesInto(ctx, args, visit)
-	err = scope.finish(err)
+	defer op.finish(nil)
+	err = op.finish(p.statement.captureMutationImagesInto(ctx, op.args, visit))
 	if err != nil {
 		return p.fail(err)
 	}

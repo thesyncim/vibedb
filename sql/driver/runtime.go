@@ -325,21 +325,7 @@ func (s *Session) prepare(
 	// generation. A transaction pins its own begin layout, so preparations
 	// made under a transaction are never stamped reusable.
 	layoutBefore := pinnedLayoutToken(s.conn)
-	var statement *stmt
-	var err error
-	if partialAggregate && len(parameterTypes) != 0 {
-		statement, err = s.conn.preparePartialAggregateContextWithParameterTypes(
-			ctx, text, parameterTypes,
-		)
-	} else if partialAggregate {
-		statement, err = s.conn.preparePartialAggregateContext(ctx, text)
-	} else if len(parameterTypes) != 0 {
-		statement, err = s.conn.prepareContextWithParameterTypes(
-			ctx, text, parameterTypes,
-		)
-	} else {
-		statement, err = s.conn.prepareContext(ctx, text)
-	}
+	statement, err := s.conn.prepareContextMode(ctx, text, partialAggregate, parameterTypes)
 	if err != nil {
 		return nil, s.fail(err)
 	}
@@ -1089,6 +1075,56 @@ func (p *Prepared) QueryCandidateKeysInto(
 	return p.queryInto(ctx, values, primaryPaths, keys, dst)
 }
 
+// bindValues expands positional references once for every native producer.
+// A paged producer borrows the bindings until Close.
+func (p *Prepared) bindValues(values []any) ([]any, error) {
+	s := p.statement
+	if err := s.checkArgumentCount(len(values)); err != nil {
+		return nil, err
+	}
+	return p.session.conn.runtimeValuesOrdered(s.paramKinds, s.paramOrder, s.NumInput(), values)
+}
+
+// preparedCall owns the cancellation scope of one synchronous execution.
+// A deferred finish restores the connection even if a visitor panics.
+type preparedCall struct {
+	args  []any
+	scope *contextCancelScope
+	conn  *conn
+}
+
+func (p *Prepared) beginCall(ctx context.Context, values []any, capture bool) (preparedCall, error) {
+	if err := p.session.ready(ctx); err != nil {
+		return preparedCall{}, err
+	}
+	c := p.session.conn
+	if capture && (p.session.state != SessionIdle || c.tx != nil) {
+		return preparedCall{}, ErrTransactionActive
+	}
+	args, err := p.bindValues(values)
+	if err != nil {
+		return preparedCall{}, err
+	}
+	scope, err := c.beginContextCancellation(ctx)
+	if err != nil {
+		clear(args)
+		return preparedCall{}, err
+	}
+	if !capture {
+		c.argsRawValidated = true
+	}
+	return preparedCall{args: args, scope: scope, conn: c}, nil
+}
+
+func (op *preparedCall) finish(err error) error {
+	if op.conn == nil {
+		return err
+	}
+	op.conn.argsRawValidated = false
+	op.conn = nil
+	return op.scope.finish(err)
+}
+
 func (p *Prepared) queryInto(
 	ctx context.Context,
 	values []any,
@@ -1110,16 +1146,12 @@ func (p *Prepared) queryInto(
 	if !dst.closed && dst.rows != nil {
 		return p.fail(ErrCursorOpen)
 	}
-	if err := p.session.ready(ctx); err != nil {
-		return p.fail(err)
-	}
-	if err := p.statement.checkArgumentCount(len(values)); err != nil {
-		return p.fail(err)
-	}
-	args, err := p.session.conn.runtimeValuesOrdered(p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values)
+	op, err := p.beginCall(ctx, values, false)
 	if err != nil {
 		return p.fail(err)
 	}
+	defer op.finish(nil)
+	args := op.args
 	// Large literals can grow the compiler arena well beyond the SQL
 	// text. Charge expanded parameters (including repeated $n references)
 	// before queryRows clears them. The cursor will close an evicted plan.
@@ -1133,24 +1165,8 @@ func (p *Prepared) queryInto(
 			}
 		}
 	}
-	scope, err := p.session.conn.beginContextCancellation(ctx)
-	if err != nil {
-		clear(args)
-		return p.fail(err)
-	}
-	finished := false
-	defer func() {
-		if !finished {
-			// A failed execution must not strand its cancellation watcher with
-			// the session/context graph after a caller aborts the read lease.
-			_ = scope.finish(nil)
-		}
-	}()
-	p.session.conn.argsRawValidated = true
 	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPaths, keys, nil)
-	p.session.conn.argsRawValidated = false
-	finished = true
-	err = scope.finish(err)
+	err = op.finish(err)
 	if err != nil {
 		return p.fail(err)
 	}
@@ -1177,25 +1193,14 @@ func (p *Prepared) execLocal(ctx context.Context, values []any) (Result, error) 
 		return Result{}, p.fail(fmt.Errorf(
 			"vibedb: %s returns rows; use Query", p.Kind()))
 	}
-	if err := p.session.ready(ctx); err != nil {
-		return Result{}, p.fail(err)
-	}
-	if err := p.statement.checkArgumentCount(len(values)); err != nil {
-		return Result{}, p.fail(err)
-	}
-	args, err := p.session.conn.runtimeValuesOrdered(p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values)
+	op, err := p.beginCall(ctx, values, false)
 	if err != nil {
 		return Result{}, p.fail(err)
 	}
-	scope, err := p.session.conn.beginContextCancellation(ctx)
-	if err != nil {
-		clear(args)
-		return Result{}, p.fail(err)
-	}
-	p.session.conn.argsRawValidated = true
+	defer op.finish(nil)
+	args := op.args
 	driverResult, err := p.statement.exec(ctx, args)
-	p.session.conn.argsRawValidated = false
-	err = scope.finish(err)
+	err = op.finish(err)
 	if err != nil {
 		return Result{}, p.fail(err)
 	}

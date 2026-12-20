@@ -82,13 +82,10 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	if !ok {
 		return ErrPagesUnsupported
 	}
-	if err := ctx.Err(); err != nil {
+	if err := p.session.ready(ctx); err != nil {
 		return err
 	}
-	if err := s.checkArgumentCount(len(values)); err != nil {
-		return err
-	}
-	args, err := p.session.conn.runtimeValuesOrdered(s.paramKinds, s.paramOrder, s.NumInput(), values)
+	args, err := p.bindValues(values)
 	if err != nil {
 		return err
 	}
@@ -104,6 +101,7 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 		}
 	}
 	if err != nil {
+		clear(args)
 		dst.prepared, dst.state, dst.args = nil, nil, nil
 		return err
 	}

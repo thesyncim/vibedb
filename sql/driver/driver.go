@@ -529,26 +529,6 @@ func (c *conn) prepareContext(ctx context.Context, src string) (*stmt, error) {
 	return c.prepareContextMode(ctx, src, false, nil)
 }
 
-func (c *conn) prepareContextWithParameterTypes(
-	ctx context.Context,
-	src string,
-	parameterTypes []ParamType,
-) (*stmt, error) {
-	return c.prepareContextMode(ctx, src, false, parameterTypes)
-}
-
-func (c *conn) preparePartialAggregateContext(ctx context.Context, src string) (*stmt, error) {
-	return c.prepareContextMode(ctx, src, true, nil)
-}
-
-func (c *conn) preparePartialAggregateContextWithParameterTypes(
-	ctx context.Context,
-	src string,
-	parameterTypes []ParamType,
-) (*stmt, error) {
-	return c.prepareContextMode(ctx, src, true, parameterTypes)
-}
-
 func queryParameterTypes(
 	parameterTypes []ParamType,
 	paramKinds []ParamKind,
