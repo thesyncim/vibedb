@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func TestTypedRuntimeDDLIndexWriteSelectAndReopen(t *testing.T) {
@@ -919,5 +920,21 @@ func assertRuntimeCount(t *testing.T, prepared *Prepared, key string, want int64
 	}
 	if cursor.Next() {
 		t.Fatal("COUNT returned more than one row")
+	}
+}
+
+func TestSessionFenceError(t *testing.T) {
+	db := new(database)
+	s := Session{conn: &conn{db: db}, state: SessionInTransaction}
+	if got := s.operationError(durable.ErrClosed); got != durable.ErrClosed {
+		t.Fatal(got)
+	}
+	db.closedAtomic.Store(true)
+	if got := s.fail(durable.ErrClosed); got != ErrDatabaseClosed || s.state != SessionFailedTransaction {
+		t.Fatalf("error %v state %v", got, s.state)
+	}
+	joined := errors.Join(durable.ErrClosed, errors.New("sync failed"))
+	if got := s.operationError(joined); got != joined {
+		t.Fatal(got)
 	}
 }

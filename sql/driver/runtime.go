@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -393,7 +394,7 @@ func (s *Session) Begin(ctx context.Context, options TxOptions) error {
 		ReadOnly: options.ReadOnly, Isolation: isolation,
 	}, s.nativeTx); err != nil {
 		s.nativeTx = nil
-		return err
+		return s.operationError(err)
 	}
 	s.state = SessionInTransaction
 	return nil
@@ -450,7 +451,7 @@ func (s *Session) BeginPinnedRead(ctx context.Context, p *Prepared) error {
 	}
 	if err := s.conn.beginPinnedReadTx(ctx, scope, s.nativeTx); err != nil {
 		s.nativeTx = nil
-		return err
+		return s.operationError(err)
 	}
 	s.state = SessionInTransaction
 	return nil
@@ -497,7 +498,10 @@ func (s *Session) Commit(ctx context.Context) error {
 	}
 	err := s.conn.tx.Commit()
 	s.state = SessionIdle
-	return err
+	if err != nil {
+		return s.operationError(err)
+	}
+	return nil
 }
 
 // Savepoint records a named overlay mark in the active transaction.
@@ -660,6 +664,18 @@ func (s *Session) ready(ctx context.Context) error {
 func (s *Session) fail(err error) error {
 	if err != nil && s != nil && s.state == SessionInTransaction {
 		s.state = SessionFailedTransaction
+	}
+	if err != nil {
+		return s.operationError(err)
+	}
+	return nil
+}
+
+// A promotion fence can retire the table between ready and execution.
+// Translate only a bare closure, preserving any compound commit failures.
+func (s *Session) operationError(err error) error {
+	if err == durable.ErrClosed && s != nil && s.conn != nil && s.conn.db != nil && s.conn.db.closedAtomic.Load() {
+		return ErrDatabaseClosed
 	}
 	return err
 }
