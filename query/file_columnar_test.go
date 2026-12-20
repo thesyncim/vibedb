@@ -153,7 +153,14 @@ func TestFileColumnarAggregatesAndFilters(t *testing.T) {
 			gotMinAmt, _ := exec.Result.Columns[3].Cells[0].Int64()
 			gotMaxAmt, _ := exec.Result.Columns[4].Cells[0].Int64()
 			gotAvgAmt, _ := exec.Result.Columns[5].Cells[0].Float64()
-			gotSumPrice, _ := exec.Result.Columns[6].Cells[0].Float64()
+			sumPrice := exec.Result.Columns[6].Cells[0]
+			if _, integer := sumPrice.Int64(); integer {
+				t.Fatal("SUM(float8) returned an integer cell for an integral sum")
+			}
+			gotSumPrice, ok := sumPrice.Float64()
+			if !ok {
+				t.Fatal("SUM(float8) did not return a number")
+			}
 
 			if gotCount != wantCount {
 				t.Fatalf("COUNT(*) = %d, want %d", gotCount, wantCount)

@@ -114,6 +114,7 @@ type resourcePressureClient struct {
 	states  map[string]shardservice.ReplicatedMemberState
 	refusal shardservice.ReplicatedRefusalCode
 	data    int
+	failure error
 }
 
 func (client *resourcePressureClient) DoReplicated(
@@ -127,6 +128,9 @@ func (client *resourcePressureClient) DoReplicated(
 		}, nil
 	}
 	client.data++
+	if client.failure != nil {
+		return nil, client.failure
+	}
 	return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: client.refusal}, nil
 }
 
@@ -247,6 +251,12 @@ func TestSQLCursorStepPreservesMemoryRefusal(t *testing.T) {
 	}
 	_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
 	if !errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded) || errors.Is(err, ErrSQLCursorLost) || client.data != 1 {
+		t.Fatal(err, client.data)
+	}
+
+	client.failure = fmt.Errorf("local admission: %w", resourceguard.ErrMemoryWatermarkExceeded)
+	_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
+	if !errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded) || errors.Is(err, ErrSQLCursorLost) || client.data != 2 {
 		t.Fatal(err, client.data)
 	}
 }

@@ -1049,15 +1049,9 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 	}
 }
 
+// SUM(float8) remains float8 even when the sum is mathematically integral.
+// A cellInteger flag would expose a different driver type for those rows.
 func columnarFloatSumCell(f float64) Cell {
-	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
-		return Cell{kind: TypeNumber, word: math.Float64bits(f)}
-	}
-	var buf [32]byte
-	raw := strconv.AppendFloat(buf[:0], f, 'g', -1, 64)
-	if iv, ok := parseExactInt64Token(raw); ok {
-		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(iv)}
-	}
 	return Cell{kind: TypeNumber, word: math.Float64bits(f)}
 }
 
@@ -1065,22 +1059,6 @@ func columnarFloatSumCell(f float64) Cell {
 // PostgreSQL's avg(float8) answers.
 func columnarFloatAvgCell(sum float64, count int64) Cell {
 	return Cell{kind: TypeNumber, word: math.Float64bits(sum / float64(count))}
-}
-
-func parseExactInt64Token(raw []byte) (int64, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	for _, c := range raw {
-		if c == '.' || c == 'e' || c == 'E' {
-			return 0, false
-		}
-	}
-	iv, err := strconv.ParseInt(byteview.String(raw), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return iv, true
 }
 
 func columnarDecimalCell(unscaled int64, scale int8, r *Result) Cell {

@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftserve"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -220,6 +222,12 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, nil, ctxErr
+		}
+		// A transport can return an admission error directly. Replaying a
+		// shed statement from page one increases pressure on the same node.
+		if isReplicatedResourceRefusal(err) || errors.Is(err, resourceguard.ErrResourceWatermarkExceeded) ||
+			errors.Is(err, nodemem.ErrQueryMemory) || errors.Is(err, nodemem.ErrQueryShed) {
+			return nil, nil, err
 		}
 		return nil, nil, errors.Join(ErrSQLCursorLost, err)
 	}
