@@ -296,6 +296,106 @@ type ReplicatedExecutionPinReadResult struct {
 	Retries     int
 }
 
+// runRecoveryRead keeps discovery, fencing and retries identical for hidden
+// rows and scans. Only an operation-specific validated reply can seed hints.
+func runRecoveryRead[T any](ctx context.Context, executor *ReplicatedExecutor, route ReplicatedRoute,
+	template shardservice.ReplicatedRequest, expected shardservice.ReplicatedResponseKind, minimum uint64,
+	decode func(*shardservice.ReplicatedResponse, int) (T, error)) (T, error) {
+	var zero T
+	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+	defer func() {
+		*req = shardservice.ReplicatedRequest{}
+		replicatedRequestPool.Put(req)
+	}()
+	preferred := route.Replicas[0].Member
+	var joined error
+	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
+		endpoint, state, err := executor.discoverLeader(
+			ctx, route, preferred, template.Capability,
+		)
+		if err != nil {
+			joined = errors.Join(joined, err)
+			if terminalReplicatedDiscoveryError(err) {
+				return zero, joined
+			}
+			preferred = 0
+			continue
+		}
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, template.Capability, leaderCallRead)
+		*req = template
+		req.Fence = state.Fence
+		response, err := executor.doReplicated(callCtx, endpoint, req)
+		watch.finish(err == nil)
+		if err != nil {
+			executor.leaderHints.invalidate(route, endpoint, state)
+			joined = errors.Join(joined, err)
+			preferred = 0
+			continue
+		}
+		if validReplicatedTerminalWithoutState(response) {
+			return zero, replicatedResponseRefusal(response)
+		}
+		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
+			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
+			response.State.Fence.MemberID != endpoint.Member ||
+			response.State.Fence.Command != route.Command {
+			executor.leaderHints.invalidate(route, endpoint, state)
+			joined = errors.Join(joined, ErrReplicatedRoute)
+			preferred = 0
+			continue
+		}
+		switch response.Kind {
+		case expected:
+			if response.ReadApplied < minimum || response.State.Applied < response.ReadApplied {
+				joined = errors.Join(joined, ErrReplicatedRoute)
+				continue
+			}
+			value, err := decode(response, attempt)
+			if err != nil {
+				joined = errors.Join(joined, err)
+				continue
+			}
+			executor.leaderHints.publish(route, endpoint, response.State)
+			return value, nil
+		case shardservice.ReplicatedNotLeader:
+			executor.leaderHints.invalidate(route, endpoint, state)
+			preferred = response.State.LeaderID
+			joined = errors.Join(joined, raftmodel.ErrNotLeader)
+		case shardservice.ReplicatedRefusal:
+			if terminalRecoveryReadRefusal(template.Operation, response.Refusal) {
+				return zero, replicatedResponseRefusal(response)
+			}
+			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
+				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+					return zero, err
+				}
+			}
+			joined = errors.Join(joined, replicatedResponseRefusal(response))
+			preferred = 0
+		default:
+			joined = errors.Join(joined, ErrReplicatedRoute)
+			preferred = 0
+		}
+	}
+	return zero, errors.Join(ErrReplicatedLeader, joined)
+}
+
+func terminalRecoveryReadRefusal(op shardservice.ReplicatedOperation, code shardservice.ReplicatedRefusalCode) bool {
+	switch code {
+	case shardservice.ReplicatedRefusalStaleFence, shardservice.ReplicatedRefusalReadBehind:
+		return true
+	case shardservice.ReplicatedRefusalUnauthorized:
+		return op == shardservice.ReplicatedExecutionPinScan || op == shardservice.ReplicatedOpenRequestScan
+	case shardservice.ReplicatedRefusalReadBufferBound:
+		return op == shardservice.ReplicatedRequestLedgerRead
+	case shardservice.ReplicatedRefusalExecutionPinReadMalformed:
+		return op == shardservice.ReplicatedExecutionPinScan || op == shardservice.ReplicatedExecutionPinRead
+	case shardservice.ReplicatedRefusalRequestLedgerReadMalformed:
+		return op == shardservice.ReplicatedOpenRequestScan || op == shardservice.ReplicatedRequestLedgerRead
+	}
+	return false
+}
+
 // ReadExecutionPin performs one leader ReadIndex-fenced hidden-row lookup.
 // It is the only shipped gateway read that can authorize execution-pin side
 // effects; follower observations are intentionally not representable.
@@ -308,84 +408,23 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 		read.Pin == (executionpin.PinID{}) || read.MinimumApplied == 0 {
 		return ReplicatedExecutionPinReadResult{}, ErrReplicatedRoute
 	}
-	preferred := route.Replicas[0].Member
-	var joined error
-	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
-		endpoint, state, err := executor.discoverLeader(
-			ctx, route, preferred, serviceauthz.CapabilityExecutionPin,
-		)
-		if err != nil {
-			joined = errors.Join(joined, err)
-			if terminalReplicatedDiscoveryError(err) {
-				return ReplicatedExecutionPinReadResult{}, joined
-			}
-			preferred = 0
-			continue
+	return runRecoveryRead(ctx, executor, route, shardservice.ReplicatedRequest{
+		Operation:  shardservice.ReplicatedExecutionPinRead,
+		Capability: serviceauthz.CapabilityExecutionPin,
+		ExecutionPinRead: shardservice.ReplicatedExecutionPinReadRequest{
+			Pin: read.Pin, MinimumApplied: read.MinimumApplied,
+		},
+	}, shardservice.ReplicatedExecutionPinReadResult, read.MinimumApplied, func(response *shardservice.ReplicatedResponse, attempt int) (ReplicatedExecutionPinReadResult, error) {
+		value, openErr := shardservice.OpenReplicatedExecutionPinReadValue(response.Value)
+		if openErr != nil || value.Found && value.Record.PinID != read.Pin {
+			return ReplicatedExecutionPinReadResult{}, errors.Join(openErr, ErrReplicatedRoute)
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityExecutionPin, leaderCallRead)
-		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
-			Operation:  shardservice.ReplicatedExecutionPinRead,
-			Capability: serviceauthz.CapabilityExecutionPin, Fence: state.Fence,
-			ExecutionPinRead: shardservice.ReplicatedExecutionPinReadRequest{
-				Pin: read.Pin, MinimumApplied: read.MinimumApplied,
-			},
-		})
-		watch.finish(err == nil)
-		if err != nil {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, err)
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedExecutionPinReadResult{}, replicatedResponseRefusal(response)
-		}
-		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member ||
-			response.State.Fence.Command != route.Command {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		switch response.Kind {
-		case shardservice.ReplicatedExecutionPinReadResult:
-			value, openErr := shardservice.OpenReplicatedExecutionPinReadValue(response.Value)
-			if openErr != nil || response.ReadApplied < read.MinimumApplied ||
-				response.State.Applied < response.ReadApplied ||
-				value.Found && value.Record.PinID != read.Pin {
-				joined = errors.Join(joined, openErr, ErrReplicatedRoute)
-				continue
-			}
-			executor.leaderHints.publish(route, endpoint, response.State)
-			return ReplicatedExecutionPinReadResult{
-				Applied: response.ReadApplied, Found: value.Found, Record: value.Record,
-				CommitClock: value.CommitClock, State: response.State, Retries: attempt,
-			}, nil
-		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
-		case shardservice.ReplicatedRefusal:
-			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
-				response.Refusal == shardservice.ReplicatedRefusalExecutionPinReadMalformed {
-				return ReplicatedExecutionPinReadResult{}, replicatedResponseRefusal(response)
-			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return ReplicatedExecutionPinReadResult{}, err
-				}
-			}
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
-		default:
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-		}
-	}
-	return ReplicatedExecutionPinReadResult{}, errors.Join(ErrReplicatedLeader, joined)
+
+		return ReplicatedExecutionPinReadResult{
+			Applied: response.ReadApplied, Found: value.Found, Record: value.Record,
+			CommitClock: value.CommitClock, State: response.State, Retries: attempt,
+		}, nil
+	})
 }
 
 // ReplicatedExecutionPinScan requests one page of the active execution pins
@@ -423,87 +462,25 @@ func (executor *ReplicatedExecutor) ScanExecutionPins(
 		return ReplicatedExecutionPinScanResult{}, ErrReplicatedRoute
 	}
 	group := executionpin.ID(route.Group.GroupID)
-	preferred := route.Replicas[0].Member
-	var joined error
-	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
-		endpoint, state, err := executor.discoverLeader(
-			ctx, route, preferred, serviceauthz.CapabilityTransactionRecovery,
-		)
-		if err != nil {
-			joined = errors.Join(joined, err)
-			if terminalReplicatedDiscoveryError(err) {
-				return ReplicatedExecutionPinScanResult{}, joined
-			}
-			preferred = 0
-			continue
+	return runRecoveryRead(ctx, executor, route, shardservice.ReplicatedRequest{
+		Operation:  shardservice.ReplicatedExecutionPinScan,
+		Capability: serviceauthz.CapabilityTransactionRecovery,
+		ExecutionPinScan: shardservice.ReplicatedExecutionPinScanRequest{
+			After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
+		},
+	}, shardservice.ReplicatedExecutionPinScanResult, scan.MinimumApplied, func(response *shardservice.ReplicatedResponse, attempt int) (ReplicatedExecutionPinScanResult, error) {
+		value, openErr := shardservice.OpenReplicatedExecutionPinScanValue(response.Value)
+		if openErr != nil || !replicatedstate.ValidExecutionPinScanPage(
+			group, scan.After, int(scan.Limit), value.Records, value.Next,
+		) {
+			return ReplicatedExecutionPinScanResult{}, errors.Join(openErr, ErrReplicatedRoute)
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
-		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
-			Operation:  shardservice.ReplicatedExecutionPinScan,
-			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
-			ExecutionPinScan: shardservice.ReplicatedExecutionPinScanRequest{
-				After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
-			},
-		})
-		watch.finish(err == nil)
-		if err != nil {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, err)
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedExecutionPinScanResult{}, replicatedResponseRefusal(response)
-		}
-		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member ||
-			response.State.Fence.Command != route.Command {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		switch response.Kind {
-		case shardservice.ReplicatedExecutionPinScanResult:
-			value, openErr := shardservice.OpenReplicatedExecutionPinScanValue(response.Value)
-			if openErr != nil || response.ReadApplied < scan.MinimumApplied ||
-				response.State.Applied < response.ReadApplied ||
-				!replicatedstate.ValidExecutionPinScanPage(
-					group, scan.After, int(scan.Limit), value.Records, value.Next,
-				) {
-				joined = errors.Join(joined, openErr, ErrReplicatedRoute)
-				continue
-			}
-			executor.leaderHints.publish(route, endpoint, response.State)
-			return ReplicatedExecutionPinScanResult{
-				Applied: response.ReadApplied, Records: value.Records, Next: value.Next,
-				State: response.State, Retries: attempt,
-			}, nil
-		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
-		case shardservice.ReplicatedRefusal:
-			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
-				response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
-				response.Refusal == shardservice.ReplicatedRefusalExecutionPinReadMalformed {
-				return ReplicatedExecutionPinScanResult{}, replicatedResponseRefusal(response)
-			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return ReplicatedExecutionPinScanResult{}, err
-				}
-			}
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
-		default:
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-		}
-	}
-	return ReplicatedExecutionPinScanResult{}, errors.Join(ErrReplicatedLeader, joined)
+
+		return ReplicatedExecutionPinScanResult{
+			Applied: response.ReadApplied, Records: value.Records, Next: value.Next,
+			State: response.State, Retries: attempt,
+		}, nil
+	})
 }
 
 // ReplicatedOpenRequestScan requests one page of the open request heads on a
@@ -554,87 +531,25 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 		scan.After != (requestledger.RequestKey{}) && !scan.After.Valid() {
 		return ReplicatedOpenRequestScanResult{}, ErrReplicatedRoute
 	}
-	preferred := route.Replicas[0].Member
-	var joined error
-	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
-		endpoint, state, err := executor.discoverLeader(
-			ctx, route, preferred, serviceauthz.CapabilityTransactionRecovery,
-		)
-		if err != nil {
-			joined = errors.Join(joined, err)
-			if terminalReplicatedDiscoveryError(err) {
-				return ReplicatedOpenRequestScanResult{}, joined
-			}
-			preferred = 0
-			continue
+	return runRecoveryRead(ctx, executor, route, shardservice.ReplicatedRequest{
+		Operation:  shardservice.ReplicatedOpenRequestScan,
+		Capability: serviceauthz.CapabilityTransactionRecovery,
+		OpenRequestScan: shardservice.ReplicatedOpenRequestScanRequest{
+			RangeIdentity: scan.RangeIdentity, After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
+		},
+	}, shardservice.ReplicatedOpenRequestScanResult, scan.MinimumApplied, func(response *shardservice.ReplicatedResponse, attempt int) (ReplicatedOpenRequestScanResult, error) {
+		value, openErr := shardservice.OpenReplicatedOpenRequestScanValue(response.Value)
+		if openErr != nil || !replicatedstate.ValidOpenRequestScanPage(
+			scan.After, int(scan.Limit), value.Requests, value.Next,
+		) {
+			return ReplicatedOpenRequestScanResult{}, errors.Join(openErr, ErrReplicatedRoute)
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
-		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
-			Operation:  shardservice.ReplicatedOpenRequestScan,
-			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
-			OpenRequestScan: shardservice.ReplicatedOpenRequestScanRequest{
-				RangeIdentity: scan.RangeIdentity, After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
-			},
-		})
-		watch.finish(err == nil)
-		if err != nil {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, err)
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedOpenRequestScanResult{}, replicatedResponseRefusal(response)
-		}
-		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member ||
-			response.State.Fence.Command != route.Command {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		switch response.Kind {
-		case shardservice.ReplicatedOpenRequestScanResult:
-			value, openErr := shardservice.OpenReplicatedOpenRequestScanValue(response.Value)
-			if openErr != nil || response.ReadApplied < scan.MinimumApplied ||
-				response.State.Applied < response.ReadApplied ||
-				!replicatedstate.ValidOpenRequestScanPage(
-					scan.After, int(scan.Limit), value.Requests, value.Next,
-				) {
-				joined = errors.Join(joined, openErr, ErrReplicatedRoute)
-				continue
-			}
-			executor.leaderHints.publish(route, endpoint, response.State)
-			return ReplicatedOpenRequestScanResult{
-				Applied: response.ReadApplied, Requests: value.Requests, Next: value.Next,
-				State: response.State, Retries: attempt,
-			}, nil
-		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
-		case shardservice.ReplicatedRefusal:
-			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
-				response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
-				response.Refusal == shardservice.ReplicatedRefusalRequestLedgerReadMalformed {
-				return ReplicatedOpenRequestScanResult{}, replicatedResponseRefusal(response)
-			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return ReplicatedOpenRequestScanResult{}, err
-				}
-			}
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
-		default:
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-		}
-	}
-	return ReplicatedOpenRequestScanResult{}, errors.Join(ErrReplicatedLeader, joined)
+
+		return ReplicatedOpenRequestScanResult{
+			Applied: response.ReadApplied, Requests: value.Requests, Next: value.Next,
+			State: response.State, Retries: attempt,
+		}, nil
+	})
 }
 
 // ValidateExecutionPinFence obtains a fresh leader ReadIndex cut and verifies
@@ -713,89 +628,28 @@ func (executor *ReplicatedExecutor) ReadRequestLedger(
 		replicatedstate.ValidateRequestLedgerReadRequest(stateRead) != nil {
 		return ReplicatedRequestLedgerReadResult{}, ErrReplicatedRoute
 	}
-	preferred := route.Replicas[0].Member
-	var joined error
-	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
-		endpoint, state, err := executor.discoverLeader(ctx, route, preferred,
-			serviceauthz.CapabilityRequestLedger)
-		if err != nil {
-			joined = errors.Join(joined, err)
-			if terminalReplicatedDiscoveryError(err) {
-				return ReplicatedRequestLedgerReadResult{}, joined
-			}
-			preferred = 0
-			continue
-		}
-		wireRead := shardservice.ReplicatedRequestLedgerReadRequest{
+	return runRecoveryRead(ctx, executor, route, shardservice.ReplicatedRequest{
+		Operation:  shardservice.ReplicatedRequestLedgerRead,
+		Capability: serviceauthz.CapabilityRequestLedger,
+		RequestLedgerRead: shardservice.ReplicatedRequestLedgerReadRequest{
 			Key: read.Key, ExpectedRangeIdentity: read.ExpectedRangeIdentity,
 			Kind: read.Kind, Ordinal: read.Ordinal, ContentRoot: read.ContentRoot,
 			MinimumApplied: read.MinimumApplied, MaxBytes: read.MaxBytes,
+		},
+	}, shardservice.ReplicatedRequestLedgerReadResult, read.MinimumApplied, func(response *shardservice.ReplicatedResponse, attempt int) (ReplicatedRequestLedgerReadResult, error) {
+		opened, openErr := shardservice.OpenReplicatedRequestLedgerReadValue(response.Value)
+		if openErr != nil || len(opened.Value) > int(read.MaxBytes) ||
+			(opened.Found && opened.AuthoritativeKind != read.Kind &&
+				opened.AuthoritativeKind != replicatedstate.RequestLedgerReadAck) {
+			return ReplicatedRequestLedgerReadResult{}, errors.Join(openErr, ErrReplicatedRoute)
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityRequestLedger, leaderCallRead)
-		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
-			Operation:  shardservice.ReplicatedRequestLedgerRead,
-			Capability: serviceauthz.CapabilityRequestLedger,
-			Fence:      state.Fence, RequestLedgerRead: wireRead,
-		})
-		watch.finish(err == nil)
-		if err != nil {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, err)
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedRequestLedgerReadResult{}, replicatedResponseRefusal(response)
-		}
-		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member ||
-			response.State.Fence.Command != route.Command {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		switch response.Kind {
-		case shardservice.ReplicatedRequestLedgerReadResult:
-			opened, openErr := shardservice.OpenReplicatedRequestLedgerReadValue(response.Value)
-			if openErr != nil || response.ReadApplied < read.MinimumApplied ||
-				response.State.Applied < response.ReadApplied || len(opened.Value) > int(read.MaxBytes) ||
-				(opened.Found && opened.AuthoritativeKind != read.Kind &&
-					opened.AuthoritativeKind != replicatedstate.RequestLedgerReadAck) {
-				joined = errors.Join(joined, openErr, ErrReplicatedRoute)
-				continue
-			}
-			executor.leaderHints.publish(route, endpoint, response.State)
-			return ReplicatedRequestLedgerReadResult{
-				Applied: response.ReadApplied, Found: opened.Found,
-				AuthoritativeKind: opened.AuthoritativeKind, Value: opened.Value,
-				State: response.State, Retries: attempt,
-			}, nil
-		case shardservice.ReplicatedNotLeader:
-			executor.leaderHints.invalidate(route, endpoint, state)
-			preferred = response.State.LeaderID
-			joined = errors.Join(joined, raftmodel.ErrNotLeader)
-		case shardservice.ReplicatedRefusal:
-			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBufferBound ||
-				response.Refusal == shardservice.ReplicatedRefusalRequestLedgerReadMalformed {
-				return ReplicatedRequestLedgerReadResult{}, replicatedResponseRefusal(response)
-			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return ReplicatedRequestLedgerReadResult{}, err
-				}
-			}
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
-		default:
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-		}
-	}
-	return ReplicatedRequestLedgerReadResult{}, errors.Join(ErrReplicatedLeader, joined)
+
+		return ReplicatedRequestLedgerReadResult{
+			Applied: response.ReadApplied, Found: opened.Found,
+			AuthoritativeKind: opened.AuthoritativeKind, Value: opened.Value,
+			State: response.State, Retries: attempt,
+		}, nil
+	})
 }
 
 type ReplicatedBatchPointRead = replicatedstate.PointRead
