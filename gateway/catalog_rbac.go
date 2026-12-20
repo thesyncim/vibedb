@@ -148,6 +148,32 @@ func (authority *ReplicatedCatalogAuthority) LoadRBACCatalog(ctx context.Context
 	return snap, err
 }
 
+// LoadRBACCatalogFor reads the role catalog for a catalog head that names
+// generation ref. A document at that generation must be exactly the one the
+// head's length and digest record; a newer one was published after head.
+func (authority *ReplicatedCatalogAuthority) LoadRBACCatalogFor(ctx context.Context, head *Snapshot) (driver.RBACCatalogSnapshot, error) {
+	snap, doc, err := authority.loadRBACCatalog(ctx)
+	if err != nil {
+		return driver.RBACCatalogSnapshot{}, err
+	}
+	ref := noCatalogRBAC
+	if head != nil && head.rbac != nil {
+		ref = head.rbac
+	}
+	switch {
+	case snap.Generation < ref.generation:
+		return driver.RBACCatalogSnapshot{}, fmt.Errorf("%w: role catalog generation %d is older than the catalog head's %d",
+			ErrReplicatedCatalog, snap.Generation, ref.generation)
+	case snap.Generation == ref.generation && !ref.empty():
+		payload, _ := openTypedControlPlaneDocument(doc, rbacCatalogDocumentID, maxReplicatedCatalogBytes)
+		if uint64(len(payload)) != ref.bytes || sha256.Sum256(payload) != ref.digest {
+			return driver.RBACCatalogSnapshot{}, fmt.Errorf("%w: role catalog generation %d does not match the catalog head",
+				ErrReplicatedCatalog, snap.Generation)
+		}
+	}
+	return snap, nil
+}
+
 func (authority *ReplicatedCatalogAuthority) loadRBACCatalog(ctx context.Context) (driver.RBACCatalogSnapshot, []byte, error) {
 	result, err := authority.readRaw(ctx, rbacCatalogDocumentKey, uint32(maxReplicatedCatalogBytes))
 	if err != nil || !result.Found {
@@ -193,13 +219,11 @@ func ApplyRBACCatalogChange(ctx context.Context, authority *ReplicatedCatalogAut
 			return ErrRBACCatalogConflict
 		}
 		if head.RBACGeneration() != current.Generation {
-			// The document and the head are written together; a head
-			// that names another generation is older than the read of
-			// the document. Re-read both.
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			continue
+			// The document and the head that references it commit in one
+			// batch, and the head was read first: once the document is
+			// confirmed at expected, any other head is a broken invariant.
+			return fmt.Errorf("%w: catalog head names role catalog generation %d, document is at %d",
+				ErrReplicatedCatalog, head.RBACGeneration(), current.Generation)
 		}
 		var docMutation NativeMutation
 		if currentDoc == nil {

@@ -100,7 +100,7 @@ func BuildReplicaReplacementSetTransition(current *Snapshot, changes []ReplicaRe
 	if err != nil {
 		return nil, err
 	}
-	return snapshotWithCatalogLineage(next, indexes, shards), nil
+	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexes, shards)), nil
 }
 
 func validateReplicaReplacementSet(current, next *Snapshot, grants []membershipgrant.Grant, postRemove bool) (*Snapshot, error) {

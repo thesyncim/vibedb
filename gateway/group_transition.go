@@ -492,7 +492,7 @@ func BuildGroupOwnedShardTransition(
 	if err != nil {
 		return nil, errors.Join(err, ErrGroupTransition)
 	}
-	return snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters), nil
+	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters)), nil
 }
 
 func validPhaseSuccessor(prior, next TransitionPhase) bool {

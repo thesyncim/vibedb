@@ -148,7 +148,8 @@ func (m *clusterRBACManager) sync(ctx context.Context) (*driver.CompiledRBAC, er
 // publishes. While the head names the generation already compiled this is
 // two atomic loads; the document is read once each time the head moves.
 func (m *clusterRBACManager) syncCatalog(ctx context.Context) (*driver.CompiledRBAC, error) {
-	want := m.catalog.Executor.catalog.Current().RBACGeneration()
+	head := m.catalog.Executor.catalog.Current()
+	want := head.RBACGeneration()
 	if cur := m.compiled.Load(); cur.Generation() >= want {
 		return cur, nil
 	}
@@ -160,13 +161,9 @@ func (m *clusterRBACManager) syncCatalog(ctx context.Context) (*driver.CompiledR
 	if cur := m.compiled.Load(); cur.Generation() >= want {
 		return cur, nil
 	}
-	snap, err := m.catalog.extensionCatalog.LoadRBACCatalog(ctx)
+	snap, err := m.catalog.extensionCatalog.LoadRBACCatalogFor(ctx, head)
 	if err != nil {
 		return nil, err
-	}
-	if snap.Generation < want {
-		return nil, fmt.Errorf("%w: role catalog generation %d is older than the catalog head's %d",
-			ErrReplicatedCatalog, snap.Generation, want)
 	}
 	compiled := driver.CompileRBAC(snap)
 	m.compiled.Store(compiled)
