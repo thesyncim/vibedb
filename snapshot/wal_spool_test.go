@@ -2,18 +2,15 @@ package snapshot
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestOversizedWALRecovery(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires unlink while open")
-	}
 	root, id := t.TempDir(), strings.Repeat("b", 64)
 	var w walLog
 	if err := w.open(root, id); err != nil {
@@ -30,15 +27,17 @@ func TestOversizedWALRecovery(t *testing.T) {
 	}
 	n := w.pos.End - prev.End
 	r := walLog{pos: prev}
-	defer r.releaseSpool()
-	if err := r.read(io.NewSectionReader(w.f, prev.End, n-1)); err != io.ErrUnexpectedEOF || r.spool != nil || r.pos != prev {
+	if err := r.read(io.NewSectionReader(w.f, prev.End, n-1)); err != io.ErrUnexpectedEOF || r.pos != prev {
 		t.Fatal("interrupted read", err)
 	}
-	if err := r.read(io.NewSectionReader(w.f, prev.End, n)); err != nil || r.spool == nil || !bytes.Equal(r.buf[walHeader:len(r.buf)-32], data) {
+	if err := r.read(io.NewSectionReader(w.f, prev.End, n)); err != nil || r.blocks == nil {
 		t.Fatal("retry", err)
 	}
 	r.advance()
-	r.releaseSpool()
+	buf := make([]byte, len(data))
+	if err := r.blocks.read(w.f, buf); err != nil || !bytes.Equal(buf, data) {
+		t.Fatal("payload", err)
+	}
 	if r.pos != w.pos {
 		t.Fatal("retry changed digest")
 	}
@@ -46,12 +45,16 @@ func TestOversizedWALRecovery(t *testing.T) {
 	if _, err := w.f.WriteAt([]byte{0}, prev.End+walHeader); err != nil {
 		t.Fatal(err)
 	}
+	r.blocks.offset = walHeader
+	if err := r.blocks.read(w.f, buf[:1]); err != errWAL {
+		t.Fatal("changed block accepted", err)
+	}
 	var bad walLog
 	err := bad.open(root, id)
 	if bad.f != nil {
 		bad.f.Close()
 	}
-	if err != errWAL || bad.spool != nil {
+	if err != errWAL {
 		t.Fatal("corrupt frame", err)
 	}
 	if err := os.Truncate(path, w.pos.End-1); err != nil {
@@ -68,10 +71,7 @@ func TestOversizedWALRecovery(t *testing.T) {
 	}
 }
 
-func BenchmarkOversizedWALReceive(b *testing.B) {
-	if runtime.GOOS == "windows" {
-		b.Skip("requires unlink while open")
-	}
+func BenchmarkOversizedWALRead(b *testing.B) {
 	var w walLog
 	if err := w.open(b.TempDir(), strings.Repeat("c", 64)); err != nil {
 		b.Fatal(err)
@@ -81,18 +81,29 @@ func BenchmarkOversizedWALReceive(b *testing.B) {
 	if err := w.appendRecord("", 0, make([]byte, 25<<20)); err != nil {
 		b.Fatal(err)
 	}
-	b.SetBytes(w.pos.End)
-	b.ReportAllocs()
-	r := walLog{pos: base}
-	if err := r.read(io.NewSectionReader(w.f, 0, w.pos.End)); err != nil {
-		b.Fatal(err)
-	}
-	r.releaseSpool()
-	for b.Loop() {
-		if err := r.read(io.NewSectionReader(w.f, 0, w.pos.End)); err != nil {
+	reader := io.NewSectionReader(w.f, 0, w.pos.End)
+	var r walLog
+	buf := make([]byte, walBlockSize)
+	run := func() {
+		r.pos = base
+		if _, err := reader.Seek(0, 0); err != nil {
 			b.Fatal(err)
 		}
-		r.releaseSpool()
+		if err := r.read(reader); err != nil {
+			b.Fatal(err)
+		}
+		r.advance()
+		for r.blocks.offset < r.blocks.limit {
+			if err := r.blocks.read(w.f, buf[:min(len(buf), r.blocks.limit-r.blocks.offset)]); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	run()
+	b.SetBytes(w.pos.End)
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
 	}
 }
 
@@ -123,7 +134,7 @@ func TestStreamedMirrorTail(t *testing.T) {
 	check := func(want int64) {
 		t.Helper()
 		info, err := dst.f.Stat()
-		if err != nil || info.Size() != want || dst.pos != base || dst.spool != nil {
+		if err != nil || info.Size() != want || dst.pos != base {
 			t.Fatal("unexpected mirror state", want, err, dst.pos)
 		}
 	}
@@ -189,11 +200,8 @@ func BenchmarkMirrorFrame(b *testing.B) {
 	if err := src.appendRecord("", 0, make([]byte, 25<<20)); err != nil {
 		b.Fatal(err)
 	}
-	for _, mode := range []walReadMode{walPayload, walReceive, walVerify} {
+	for _, mode := range []walReadMode{walReceive, walVerify} {
 		b.Run([]string{"spool", "verify", "direct"}[mode], func(b *testing.B) {
-			if mode == walPayload && runtime.GOOS == "windows" {
-				b.Skip("requires unlink while open")
-			}
 			var dst walLog
 			if err := dst.open(b.TempDir(), base.Base); err != nil {
 				b.Fatal(err)
@@ -219,7 +227,6 @@ func BenchmarkMirrorFrame(b *testing.B) {
 					if err := dst.append(); err != nil {
 						b.Fatal(err)
 					}
-					dst.releaseSpool()
 				}
 				if dst.pos != src.pos {
 					b.Fatal(dst.pos)
@@ -232,5 +239,65 @@ func BenchmarkMirrorFrame(b *testing.B) {
 				run()
 			}
 		})
+	}
+}
+
+func TestOversizedRestoreTrailer(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, _, _ := streamPair(t, db)
+	base := p.Position()
+	raw, err := os.ReadFile(filepath.Join(p.root, base.Base+".manifest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := parseSnapshot(base.Base, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reapply an unchanged region so a valid trailer yields a usable database.
+	var frame []byte
+	for name, id := range m.Files {
+		if !validJournal(name) {
+			continue
+		}
+		f, err := os.Open(filepath.Join(p.root, blobName(id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		buf := make([]byte, 32<<10)
+		n, err := f.ReadAt(buf, 1024)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			continue
+		}
+		entry := []byte{byte(len(name))}
+		entry = binary.LittleEndian.AppendUint64(entry, 1024)
+		entry = binary.LittleEndian.AppendUint64(entry, 0)
+		entry = binary.LittleEndian.AppendUint32(entry, uint32(n))
+		entry = append(entry, name...)
+		entry = append(entry, buf[:n]...)
+		frame = bytes.Repeat(entry, 1+walMax/len(entry))
+		break
+	}
+	if err = p.log.appendRecord("", 0, frame); err != nil {
+		t.Fatal(err)
+	}
+	pos := p.log.pos
+	if err = Restore(p.root, pos.String(), filepath.Join(t.TempDir(), "valid")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.log.f.WriteAt([]byte{pos.Digest[31] ^ 1}, pos.End-1); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	if err = Restore(p.root, pos.String(), filepath.Join(parent, "invalid")); err != errWAL {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(parent); err != nil || len(files) != 0 {
+		t.Fatal(files, err)
 	}
 }

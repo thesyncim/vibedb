@@ -159,7 +159,6 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 		return ok, err // idle, failed, or a new base
 	}
 	defer func() {
-		c.log.releaseSpool()
 		c.response.Close()
 		c.response = nil
 	}()

@@ -83,8 +83,7 @@ type walLog struct {
 	f        *os.File
 	pos      Position
 	buf      []byte
-	spool    *storeio.ImageSpool
-	scratch  []byte
+	blocks   *walBlocks
 	streamed int
 }
 
@@ -148,55 +147,6 @@ func validJournalBytes(name []byte) bool {
 	return bytes.HasSuffix(name, []byte(".vjc.rjournal")) && !bytes.ContainsAny(name, "/\\:\x00")
 }
 
-func (l *walLog) releaseSpool() {
-	if l.spool != nil {
-		l.spool.Close()
-		l.spool = nil
-		l.buf, l.scratch = l.scratch, nil
-	}
-}
-
-// Oversized cuts are streamed to unlinked storage before verification.
-// Never allocate from the peer's declared frame length.
-func (l *walLog) readLarge(r io.Reader, size int) error {
-	l.buf = slices.Grow(l.buf, (64<<10)-8)[:64<<10]
-	if _, err := io.ReadFull(r, l.buf[8:walHeader]); err != nil {
-		return err
-	}
-	if [32]byte(l.buf[8:40]) != l.pos.Digest || binary.LittleEndian.Uint64(l.buf[40:]) != 0 || binary.LittleEndian.Uint16(l.buf[48:]) != 0 {
-		return errWAL
-	}
-	s, err := storeio.NewImageSpool()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if l.spool == nil {
-			s.Close()
-		}
-	}()
-	if err = s.WriteAt(l.buf[:walHeader], 0); err != nil {
-		return err
-	}
-	for at := walHeader; at < size; {
-		b := l.buf[:min(len(l.buf), size-at)]
-		if _, err = io.ReadFull(r, b); err != nil {
-			return err
-		}
-		if err = s.WriteAt(b, int64(at)); err != nil {
-			return err
-		}
-		at += len(b)
-	}
-	raw, err := s.Map(size)
-	if err != nil {
-		return err
-	}
-	l.scratch = l.buf[:0]
-	l.buf, l.spool = raw, s
-	return nil
-}
-
 type walReadMode uint8
 
 const (
@@ -210,33 +160,45 @@ var errWALRollback = errors.New("cannot discard incomplete mirror frame")
 func (l *walLog) read(r io.Reader) error { return l.readFrame(r, walPayload) }
 
 func (l *walLog) readFrame(r io.Reader, mode walReadMode) error {
-	l.releaseSpool()
+	size, err := l.readSize(r)
+	if err != nil {
+		return err
+	}
+	return l.readBody(r, size, mode)
+}
+
+func (l *walLog) readSize(r io.Reader) (int, error) {
 	l.streamed = 0
 	l.buf = slices.Grow(l.buf[:0], 8)[:8]
-	if _, e := io.ReadFull(r, l.buf); e != nil {
-		return e
+	if _, err := io.ReadFull(r, l.buf); err != nil {
+		return 0, err
 	}
 	size := int(binary.LittleEndian.Uint32(l.buf))
-	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+32 {
-		return errWAL
+	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+sha256.Size {
+		return 0, errWAL
 	}
-	if size > 64<<10 && mode != walPayload {
-		err := l.streamFrame(r, size, mode == walReceive)
+	return size, nil
+}
+
+func (l *walLog) readBody(r io.Reader, size int, mode walReadMode) error {
+	if size > walMax || size > walBlockSize && mode != walPayload {
+		if mode == walPayload {
+			if l.blocks == nil {
+				l.blocks = new(walBlocks)
+			}
+			l.blocks.reset(l.pos.End, size)
+		}
+		err := l.streamFrame(r, size, mode)
 		if err == io.EOF {
 			return io.ErrUnexpectedEOF
 		}
 		return err
 	}
-	var e error
-	if size > walMax {
-		e = l.readLarge(r, size)
-	} else {
-		if size > 1024 && cap(l.buf) < size && size <= 8192 {
-			l.buf = slices.Grow(l.buf, 8192-8)
-		}
-		l.buf = slices.Grow(l.buf, size-8)[:size]
-		_, e = io.ReadFull(r, l.buf[8:])
+	if size > 1024 && cap(l.buf) < size && size <= 8192 {
+		l.buf = slices.Grow(l.buf, 8192-8)
 	}
+	l.buf = slices.Grow(l.buf, size-8)[:size]
+	_, e := io.ReadFull(r, l.buf[8:])
 	if e != nil {
 		if e == io.EOF {
 			return io.ErrUnexpectedEOF
@@ -246,7 +208,6 @@ func (l *walLog) readFrame(r io.Reader, mode walReadMode) error {
 	b := l.buf
 	n := int(binary.LittleEndian.Uint16(b[48:]))
 	if n > 255 || walHeader+n >= size-32 || (n != 0 && !validJournalBytes(b[walHeader:walHeader+n])) || [32]byte(b[8:40]) != l.pos.Digest || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
-		l.releaseSpool()
 		return errWAL
 	}
 	return nil
@@ -254,7 +215,8 @@ func (l *walLog) readFrame(r io.Reader, mode walReadMode) error {
 
 // streamFrame keeps the final digest out of the WAL until every byte has
 // verified. Before writeFrame a crash can leave only a short final frame.
-func (l *walLog) streamFrame(r io.Reader, size int, receive bool) (err error) {
+func (l *walLog) streamFrame(r io.Reader, size int, mode walReadMode) (err error) {
+	receive := mode == walReceive
 	l.buf = slices.Grow(l.buf, (64<<10)-8)[:64<<10]
 	if _, err = io.ReadFull(r, l.buf[8:walHeader]); err != nil {
 		return err
@@ -287,6 +249,9 @@ func (l *walLog) streamFrame(r io.Reader, size int, receive bool) (err error) {
 			return errWAL
 		}
 		h.Write(block)
+		if mode == walPayload {
+			l.blocks.sums = append(l.blocks.sums, sha256.Sum256(block))
+		}
 		if receive {
 			k, e := l.f.WriteAt(block, l.pos.End+int64(at))
 			written += k
@@ -303,6 +268,9 @@ func (l *walLog) streamFrame(r io.Reader, size int, receive bool) (err error) {
 	var sum [sha256.Size]byte
 	if !bytes.Equal(h.Sum(sum[:0]), l.buf) {
 		return errWAL
+	}
+	if mode == walPayload {
+		l.blocks.buf = l.buf[:walBlockSize]
 	}
 	l.streamed = size
 	return nil
@@ -403,7 +371,6 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 	}
 	var l walLog
-	defer l.releaseSpool()
 	l.pos, e = ParsePosition(want.Base)
 	if e != nil {
 		return e
@@ -415,6 +382,7 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 	}()
 	var target string
+	var fileSize int64
 	patch := func(name string, off int64, size uint64, payload []byte) error {
 		flags := os.O_RDWR
 		if name == "txn.vtm" {
@@ -438,13 +406,15 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 				return e
 			}
 			target = name
-		}
-		if size != 0 && name != "txn.vtm" {
+			// Only this restore owns the private copy and changes its size.
 			info, err := out.Stat()
 			if err != nil {
 				return err
 			}
-			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(info.Size()) || size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
+			fileSize = info.Size()
+		}
+		if size != 0 && name != "txn.vtm" {
+			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(fileSize) || size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
 				return errWAL
 			}
 		}
@@ -452,12 +422,9 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 			if e = out.Truncate(int64(size)); e != nil {
 				return e
 			}
+			fileSize = int64(size)
 		}
-		info, e := out.Stat()
-		if e != nil {
-			return e
-		}
-		if off < 0 || off > info.Size()-int64(len(payload)) {
+		if off < 0 || off > fileSize-int64(len(payload)) {
 			return errWAL
 		}
 		if _, e = out.WriteAt(payload, off); e != nil {
@@ -467,7 +434,20 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 	}
 	var inflater storeio.ImageInflater
 	for l.pos.End < want.End {
-		if e = l.read(f); e != nil {
+		size, err := l.readSize(f)
+		if err != nil {
+			return err
+		}
+		if int64(size) > want.End-l.pos.End {
+			return errWAL
+		}
+		if size > walMax {
+			if err = l.restoreGroup(f, size, &inflater, patch); err != nil {
+				return err
+			}
+			continue
+		}
+		if e = l.readBody(f, size, walPayload); e != nil {
 			return e
 		}
 		b := l.buf

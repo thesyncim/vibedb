@@ -58,9 +58,8 @@ reconnect. By default all three voters run on the candidate host. You can
   when a boundary list or mirror journal fills, or another physical
   rewrite interrupts replay. For [oversized cuts](live-snapshots.md#oversized-cuts)
   across tables, budget temporary disk for the entire frame on the
-  publisher and on hosts restoring or reading changes. Staging that
-  frame can delay writers. A mirror that only receives the WAL needs
-  no extra copy.
+  publisher. Staging that frame can delay writers. Mirrors, restores
+  and change readers need no temporary disk copy of the frame.
 - Multi-table commits can cross a columnar leaf split on the same seed.
   The publisher checks the prepare against its decision in the same cut,
   then adjusts both generation numbers in the private frame. The source

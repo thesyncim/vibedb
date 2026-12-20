@@ -119,7 +119,6 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 			return e
 		}
 	}
-	defer c.log.releaseSpool()
 	f := c.log.f
 	var e error
 	if _, e = f.Seek(c.log.pos.End, io.SeekStart); e != nil {
@@ -133,10 +132,39 @@ func (c *JournalChanges) Visit(root string, from, to Position, visit JournalVisi
 		if c.log.pos.End == from.End && c.log.pos != from {
 			return errWAL
 		}
+		large := c.log.streamed != 0
 		previous := c.log.pos.End
 		c.log.advance()
 		if c.log.pos.End > to.End || previous < from.End && c.log.pos.End > from.End {
 			return errWAL
+		}
+		if large {
+			decisions.Reset(nil)
+			blocks := c.log.blocks
+			for blocks.offset < blocks.limit {
+				d, err := blocks.next(f, nil)
+				if err != nil {
+					return err
+				}
+				name, off, _, data, err := c.inflater.Take(&d)
+				if err != nil {
+					return err
+				}
+				if string(name) == "txn.vtm" {
+					if off == 0 {
+						if err = c.loadMarker(data); err != nil {
+							return err
+						}
+						data = data[1024:]
+					}
+					decisions.Reset(data)
+				} else if previous >= from.End && off != 0 {
+					if err = c.deliver(name, data, &decisions, visit); err != nil {
+						return err
+					}
+				}
+			}
+			continue
 		}
 		b := c.log.buf
 		n := int(binary.LittleEndian.Uint16(b[48:]))

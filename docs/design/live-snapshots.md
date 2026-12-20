@@ -223,8 +223,7 @@ from memory or the private spill file. Conditional records still need a
 matching decision in the same cut.
 
 Each destination journal must have room for the decoded records.
-Restore uses one 64 KiB
-decode buffer in addition to the frame. The change reader can retain one
+For a regular frame, restore uses one additional 64 KiB decode buffer. The change reader can retain one
 decoded journal to resolve repeated keys across blocks.
 
 ## Oversized cuts
@@ -245,10 +244,19 @@ fails, reopen the cursor before retrying. Reopening and handoff verification
 also scan large frames in 64 KiB chunks. Neither requires a temporary
 copy of the frame.
 
-Allow extra temporary disk space for the entire oversized cut on the
-publisher and when restoring or reading changes. Those operations still
-need the frame payload. Temporary files are unlinked before the first
-write and mapped read-only on Unix. File-backed pages can contribute to RSS.
+Only the publisher needs temporary disk space for the entire oversized
+cut. It unlinks the temporary file before writing and maps it read-only
+on Unix. File-backed pages can contribute to RSS.
+
+Restore hashes the frame while patching a private copy. Raw appends use
+64 KiB chunks. A packed entry can require space for one encoded journal.
+If the trailer fails verification, restore discards the private copy
+before opening or publishing the database.
+
+Change callbacks can have external effects, so the reader verifies the
+whole frame first. It saves a 32-byte checksum per 64 KiB block and
+checks each block again as it reads entries from the WAL. Budget memory
+for the decision prefix, one encoded entry and a decoded journal.
 
 The 32-bit frame length includes 82 bytes of framing. Each table append
 and the decision prefix must still fit together after packing. A new

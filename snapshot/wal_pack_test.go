@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -16,9 +15,6 @@ import (
 
 func TestPackedMultiJournalCut(t *testing.T) {
 	t.Run("both-random", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("requires unlink while open")
-		}
 		checkPackedCut(t, 2)
 	})
 	t.Run("repeated", func(t *testing.T) { checkPackedCut(t, -1) })
@@ -41,6 +37,28 @@ func checkPackedCut(t *testing.T, random int) {
 	c.log.f = w.f
 	manifest := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
 	var d storeio.ImageDelta
+	var marker storeio.TxnMarkerHeader
+	if random == 2 {
+		m, err := storeio.CreateTxnMarker(filepath.Join(root, "txn.vtm"), storeio.TxnMarkerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		var refs [2]storeio.TxnTableRef
+		for i := range refs {
+			refs[i] = storeio.TxnTableRef{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PreparedGeneration: 257}
+		}
+		if _, err = m.AppendDecision(1, refs[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err = m.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		marker = m.ImagePosition().Header
+		if err = m.AppendImage(&d, storeio.MarkerPosition{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sources := make(map[string]*os.File)
 	var total uint64
 	for i, name := range []string{"a.vjc.rjournal", "b.vjc.rjournal"} {
@@ -71,13 +89,18 @@ func checkPackedCut(t *testing.T, random int) {
 			t.Fatal(err)
 		}
 		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, 48<<10)}}
-		for range 256 {
+		for j := range 256 {
 			if i == random || random == 2 {
 				for j := range entry[0].Value {
 					entry[0].Value[j] = byte(rng.Uint32())
 				}
 			}
-			if _, err = r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+			if random == 2 && j == 255 {
+				_, err = r.AppendConditionalBatch(r.LiveEndGeneration()+1, marker.MarkerID, marker.Epoch, 1, entry)
+			} else {
+				_, err = r.AppendBatch(r.LiveEndGeneration()+1, entry)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -119,12 +142,13 @@ func checkPackedCut(t *testing.T, random int) {
 			t.Fatal(err)
 		}
 		defer mirror.Close()
-		if ok, err := mirror.CatchUp(t.Context()); err != nil || !ok || mirror.Position() != w.pos || mirror.log.spool != nil {
+		if ok, err := mirror.CatchUp(t.Context()); err != nil || !ok || mirror.Position() != w.pos || mirror.log.blocks != nil {
 			t.Fatal(ok, err, mirror.Position())
 		}
 		root = mirror.root
 		c.root = root
 		c.log.f = mirror.log.f
+		t.Setenv("TMPDIR", filepath.Join(root, "missing"))
 	}
 	visits := 0
 	if err := c.Visit(root, base, w.pos, func(name string, rows []storeio.RecoveryBatchEntry) error {

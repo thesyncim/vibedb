@@ -474,18 +474,29 @@ compares both restored files with the originals. `TestJournalCursorSpool`
 exercises publisher capture from two durable tables. `TestOversizedWALRecovery`
 covers interrupted reads, checksum corruption and a torn final write.
 
-The older `BenchmarkOversizedWALReceive` measures payload staging, still
-used for restore and change delivery. It reads a 25 MiB frame from a local file,
-writes temporary storage, verifies the digest and releases the mapping.
-Three runs of three warm iterations on an Apple M4 Max took 38–74 ms
-per frame (57 ms median), 728 B/op and 10 allocations/op. The initial
-64 KiB allocation, network transfer and mirror WAL sync are outside the
-timer. The heap counter excludes mapped pages.
+### Replaying an oversized cut
+
+`BenchmarkLargeJournalReplay` applies two synthetic 12.5 MiB raw
+appends to existing files. Times include destination syncs and exclude
+database open and logical recovery. These are medians of three runs of
+five iterations per build on an Apple M4 Max with two Go processors.
+
+| Physical replay | Time | B/op | Allocations/op | Temporary frame |
+| --- | ---: | ---: | ---: | ---: |
+| 5f471c78c | 40.11 ms | 68,259 | 30 | 25 MiB |
+| Private copy with inline verification | 27.74 ms | 15,817 | 24 | None |
+
+`BenchmarkOversizedWALRead` measures both verification passes over a
+25 MiB frame with reusable buffers, excluding row decoding and callbacks.
+Three runs of three warm iterations on the same machine took 63.99 ms
+at the median with 0 B/op and 0 allocations/op. The checksum list retains
+about 13 KiB for this frame. Heap counters exclude file-backed pages.
 
 ### Direct mirror writes
 
 `BenchmarkMirrorFrame` reads a 25 MiB frame from a local file with a
-reused reader. The first two cases truncate the destination, write the
+reused reader. The temporary copy baseline was removed after 5f471c78c.
+The first two cases truncate the destination, write the
 frame and sync the WAL. The verification case scans the source only.
 Medians of three runs of five warm iterations on an Apple M4 Max with
 two Go processors exclude network and TLS costs.
