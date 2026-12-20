@@ -313,7 +313,7 @@ func (l *Log) Append(b []byte) (Ref, error) {
 				return Ref{}, l.file.fail(errors.New("record size overflow"))
 			}
 		}
-		if len(l.regions) == math.MaxUint32 {
+		if uint64(len(l.regions)) >= math.MaxUint32 {
 			return Ref{}, l.file.fail(errors.New("too many log regions"))
 		}
 		off, mem, err := l.file.region(size)

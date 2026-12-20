@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"hash/maphash"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibejson"
 )
 
 // The hash join must return exactly what the page-pair join returns, in
@@ -138,5 +140,26 @@ func BenchmarkDistributedStreamEquiJoin(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestStreamHashJoinEscapedKeys(t *testing.T) {
+	var h streamHashJoin
+	h.seeds[0] = maphash.MakeSeed()
+	var side hashJoinSide
+	for _, path := range []string{"/a", "/b"} {
+		p, err := vibejson.CompilePointer(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		side.keys = append(side.keys, p)
+	}
+	var want uint64
+	for i, doc := range []string{`{"a":"café","b":123}`, `{"a":"caf\u00e9","b":"\u003123"}`, `{"a":"café","b":"123"}`} {
+		got, ok, err := h.keyHash(&side, []byte(doc), 0)
+		if err != nil || !ok || i != 0 && got != want {
+			t.Fatal(doc, got, ok, err)
+		}
+		want = got
 	}
 }

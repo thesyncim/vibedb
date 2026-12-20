@@ -1,9 +1,7 @@
 package gateway
 
 import (
-	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"hash/maphash"
 	"math"
@@ -248,20 +246,27 @@ func (h *streamHashJoin) keyHash(side *hashJoinSide, doc []byte, depth int) (uin
 		}
 		switch c := v[0]; {
 		case c == '"':
-			text := v[1 : len(v)-1]
-			if bytes.IndexByte(text, '\\') >= 0 {
-				var decoded string
-				if err := json.Unmarshal(v, &decoded); err != nil {
+			// Reserve the tag and length before decoding directly into
+			// the reusable key. Numeric strings replace this suffix.
+			mark := len(key)
+			key = append(key, 's', 0, 0, 0, 0)
+			if text, clean := raw.StringBytes(); clean {
+				key = append(key, text...)
+			} else {
+				decoded, ok, err := raw.AppendText(key)
+				if err != nil {
 					return 0, false, err
 				}
-				text = []byte(decoded)
+				if !ok {
+					return 0, false, errors.New("invalid hash join string")
+				}
+				key = decoded
 			}
+			text := key[mark+5:]
 			if f, err := strconv.ParseFloat(string(text), 64); err == nil {
-				key = appendHashNumber(key, f)
+				key = appendHashNumber(key[:mark], f)
 			} else {
-				key = append(key, 's')
-				key = binary.LittleEndian.AppendUint32(key, uint32(len(text)))
-				key = append(key, text...)
+				binary.LittleEndian.PutUint32(key[mark+1:], uint32(len(text)))
 			}
 		case c == '-' || c >= '0' && c <= '9':
 			f, err := strconv.ParseFloat(string(v), 64)

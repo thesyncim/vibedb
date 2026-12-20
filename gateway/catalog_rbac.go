@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -104,7 +103,7 @@ func EncodeRBACCatalog(snap driver.RBACCatalogSnapshot) ([]byte, error) {
 	if err := cp.Validate(); err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(cp)
+	raw, err := vibejson.Marshal(&cp)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +124,7 @@ func EncodeRBACCatalog(snap driver.RBACCatalogSnapshot) ([]byte, error) {
 // DecodeRBACCatalog opens a canonical role catalog payload.
 func DecodeRBACCatalog(payload []byte) (driver.RBACCatalogSnapshot, error) {
 	var snap driver.RBACCatalogSnapshot
-	if len(payload) == 0 || len(payload) > maxRBACCatalogPayloadBytes || json.Unmarshal(payload, &snap) != nil {
+	if len(payload) == 0 || len(payload) > maxRBACCatalogPayloadBytes || vibejson.Unmarshal(payload, &snap) != nil {
 		return driver.RBACCatalogSnapshot{}, driver.ErrCorruptRBACState
 	}
 	canonical, err := EncodeRBACCatalog(snap)

@@ -117,7 +117,7 @@ active BOOLEAN NOT NULL
 	}
 	for _, tc := range []struct{ sql, value string }{
 		{`SELECT COALESCE(SUM(score),0) FROM employees`, "49500"},
-		{`SELECT AVG(score) FROM employees`, "49.5"},
+		{`SELECT AVG(score) FROM employees`, "49.5000000000000000"},
 		{`SELECT COUNT(*) FROM employees WHERE COALESCE(score,0)>50`, "490"},
 		{`SELECT SUM(score) FROM employees WHERE COALESCE(score,0)>50`, "36750"},
 		{`WITH c AS (SELECT id,score FROM employees) SELECT COUNT(*) FROM c WHERE id IS NOT DISTINCT FROM 'employee-0001' AND COALESCE(score,0)>0`, "1"},

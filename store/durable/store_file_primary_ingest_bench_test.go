@@ -5,16 +5,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"syscall"
 	"testing"
 	"time"
-)
 
-func processCPU() time.Duration {
-	var u syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
-}
+	"github.com/thesyncim/vibedb/internal/benchstats"
+)
 
 // ingestLetters is a fixed table of pseudo-random letters the generator
 // slices values from.
@@ -97,7 +92,7 @@ func BenchmarkIngestSorted(b *testing.B) {
 		src := &genIngestSource{end: rows, width: width}
 		var rates []float64
 		b.StartTimer()
-		start, cpuStart := time.Now(), processCPU()
+		start, cpuStart := time.Now(), benchstats.ProcessCPU()
 		if err := coll.BeginRedoOwned(); err != nil {
 			b.Fatal(err)
 		}
@@ -136,7 +131,7 @@ func BenchmarkIngestSorted(b *testing.B) {
 		if err := coll.EndRedoOwned(); err != nil {
 			b.Fatal(err)
 		}
-		elapsed, cpu := time.Since(start), processCPU()-cpuStart
+		elapsed, cpu := time.Since(start), benchstats.ProcessCPU()-cpuStart
 		b.StopTimer()
 		device := coll.Stats().DeviceBytes - deviceBefore
 		if err := coll.Close(); err != nil {
@@ -149,7 +144,9 @@ func BenchmarkIngestSorted(b *testing.B) {
 		_ = file.Close()
 		logical := float64(src.bytes)
 		b.ReportMetric(logical/(1<<20)/elapsed.Seconds(), "MiB/s")
-		b.ReportMetric(logical/(1<<20)/cpu.Seconds(), "MiB/cpu-s")
+		if cpu > 0 {
+			b.ReportMetric(logical/(1<<20)/cpu.Seconds(), "MiB/cpu-s")
+		}
 		if len(rates) > 1 {
 			rates = rates[:len(rates)-1] // the short final segment
 		}

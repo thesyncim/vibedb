@@ -58,7 +58,6 @@ type Workspace struct {
 	selected         []int
 	candidates       [][]int
 	candidateUsed    int
-	emptyCandidate   [1]int
 	storeMasks       [][]store.Mask
 	storeMaskUsed    int
 	storeIndexProbes int
@@ -1916,7 +1915,7 @@ func (p *plan) candidateRows(s *store.Segment, w *Workspace) []int {
 		return nil
 	}
 	if rows == nil {
-		return w.emptyCandidate[:0]
+		return []int{} // A non-nil empty set distinguishes an index miss from a full scan.
 	}
 	return rows
 }

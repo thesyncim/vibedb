@@ -8,9 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/benchstats"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -98,10 +98,7 @@ func allocatedBytes(t *testing.T, path string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		return st.Blocks * 512
-	}
-	return info.Size()
+	return benchstats.DiskBytes(info)
 }
 
 func logicalTableBytes(content map[string]string) int64 {

@@ -1,11 +1,14 @@
 package gateway
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 // The catalog head names the role catalog generation it publishes: the
@@ -14,7 +17,7 @@ import (
 func TestCatalogRBACReferencePersistsAndInherits(t *testing.T) {
 	_, _, base := newCatalogAuthorityFixture(t)
 	next, changed, err := driver.ApplyCreateRole(driver.RBACCatalogSnapshot{}, &sqlast.CreateRoleStmt{
-		Name: "reader", Inherit: true, ConnLimit: -1,
+		Name: `reader&<"\>`, Inherit: true, ConnLimit: -1,
 	})
 	if err != nil || !changed {
 		t.Fatalf("ApplyCreateRole: %v %v", changed, err)
@@ -22,6 +25,15 @@ func TestCatalogRBACReferencePersistsAndInherits(t *testing.T) {
 	payload, err := EncodeRBACCatalog(next)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Existing replicated catalogs must keep exactly the same bytes.
+	legacy, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := vibejson.AppendCanonicalize(nil, legacy)
+	if err != nil || !bytes.Equal(payload, want) {
+		t.Fatalf("catalog changed: %s, want %s (%v)", payload, want, err)
 	}
 	decoded, err := DecodeRBACCatalog(payload)
 	if err != nil || decoded.Generation != 1 {

@@ -11,10 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/benchstats"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -231,11 +231,7 @@ func treeBytes(root string) int64 {
 		if info, err := d.Info(); err == nil {
 			// Allocated blocks, not apparent size: stores preallocate and
 			// punch holes.
-			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				n += st.Blocks * 512
-			} else {
-				n += info.Size()
-			}
+			n += benchstats.DiskBytes(info)
 		}
 		return nil
 	})
