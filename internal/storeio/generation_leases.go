@@ -38,15 +38,31 @@ func (o GenerationLeaseOptions) normalized() (GenerationLeaseOptions, error) {
 	return o, nil
 }
 
+// A slot owns its reuse counter. The bottom two bits move from free
+// to reserved to published, then back to free in the next cycle. Keeping
+// the generation separate leaves all 64 bits available to readers.
+const (
+	leasePhaseMask = 3
+	leaseReserved  = 1
+	leasePublished = 2
+)
+
 type generationLeaseSlot struct {
-	word  atomic.Uint64
-	token atomic.Uint64
-	_     [48]byte
+	token      atomic.Uint64
+	generation atomic.Uint64
 }
 
-type generationHighLease struct {
-	generation uint64
-	token      uint64
+// A reservation already blocks reclamation. Until its owner publishes
+// the generation, zero is the conservative floor.
+func (s *generationLeaseSlot) load() (uint64, bool) {
+	switch s.token.Load() & leasePhaseMask {
+	case 0:
+		return 0, false
+	case leasePublished:
+		return s.generation.Load(), true
+	default:
+		return 0, true
+	}
 }
 
 // GenerationLeaseStats is an O(configured lease slots) accounting snapshot.
@@ -68,11 +84,8 @@ const (
 // lifetime independent of Go GC timing and let copy-on-write reclamation prove
 // that no reader can still dereference a retired extent.
 type GenerationLeases struct {
-	slots  []generationLeaseSlot
-	next   atomic.Uint64
-	state  atomic.Uint32
-	highMu sync.Mutex
-	high   []generationHighLease
+	slots []generationLeaseSlot
+	state atomic.Uint32
 }
 
 // NewGenerationLeases allocates the complete fixed lease table.
@@ -92,7 +105,6 @@ type GenerationLease struct {
 	owner *GenerationLeases
 	index uint32
 	token uint64
-	high  bool
 }
 
 // Release stops protecting the generation.
@@ -100,91 +112,40 @@ func (l *GenerationLease) Release() {
 	if l == nil || l.owner == nil {
 		return
 	}
-	owner := l.owner
-	owner.release(l.index, l.token, l.high)
-	l.owner = nil
-	l.token = 0
-	l.high = false
+	// Only this exact published token can advance the slot to free.
+	l.owner.slots[l.index].token.CompareAndSwap(l.token, (l.token|leasePhaseMask)+1)
+	*l = GenerationLease{}
 }
 
-// Acquire protects generation until the returned lease is released. It never
-// grows tracking memory on the normal generation path.
+// Acquire protects generation until the returned lease is released.
 func (l *GenerationLeases) Acquire(generation uint64) (GenerationLease, error) {
-	if l == nil {
+	if l == nil || generationLeaseState(l.state.Load()) != leasesOpen {
 		return GenerationLease{}, ErrGenerationLeasesClosed
 	}
-	if generation >= readEpochActive {
-		return l.acquireHigh(generation)
-	}
-	if generationLeaseState(l.state.Load()) != leasesOpen {
-		return GenerationLease{}, ErrGenerationLeasesClosed
-	}
-	word := generation | readEpochActive
 	n := uint32(len(l.slots))
-	start := epochSlotHint() % n
+	index := epochSlotHint() % n
 	for probe := uint32(0); probe < n; probe++ {
-		index := (start + probe) % n
-		slot := &l.slots[index]
-		if slot.word.CompareAndSwap(0, word) {
-			if generationLeaseState(l.state.Load()) != leasesOpen {
-				slot.word.Store(0)
-				return GenerationLease{}, ErrGenerationLeasesClosed
+		if probe != 0 {
+			index++
+			if index == n {
+				index = 0
 			}
-			token := l.next.Add(1)
-			if token == 0 {
-				token = l.next.Add(1)
-			}
-			slot.token.Store(token)
-			return GenerationLease{owner: l, index: index, token: token}, nil
 		}
+		slot := &l.slots[index]
+		free := slot.token.Load()
+		if free&leasePhaseMask != 0 || !slot.token.CompareAndSwap(free, free+leaseReserved) {
+			continue
+		}
+		if generationLeaseState(l.state.Load()) != leasesOpen {
+			slot.token.Store(free)
+			return GenerationLease{}, ErrGenerationLeasesClosed
+		}
+		token := free + leasePublished
+		slot.generation.Store(generation)
+		slot.token.Store(token)
+		return GenerationLease{owner: l, index: index, token: token}, nil
 	}
 	return GenerationLease{}, ErrLeaseCapacity
-}
-
-func (l *GenerationLeases) acquireHigh(generation uint64) (GenerationLease, error) {
-	l.highMu.Lock()
-	defer l.highMu.Unlock()
-	if generationLeaseState(l.state.Load()) != leasesOpen {
-		return GenerationLease{}, ErrGenerationLeasesClosed
-	}
-	active := uint64(len(l.high))
-	for i := range l.slots {
-		if l.slots[i].word.Load() != 0 {
-			active++
-		}
-	}
-	if active >= uint64(len(l.slots)) {
-		return GenerationLease{}, ErrLeaseCapacity
-	}
-	token := l.next.Add(1)
-	if token == 0 {
-		token = l.next.Add(1)
-	}
-	l.high = append(l.high, generationHighLease{generation: generation, token: token})
-	return GenerationLease{owner: l, token: token, high: true}, nil
-}
-
-func (l *GenerationLeases) release(index uint32, token uint64, high bool) {
-	if high {
-		l.highMu.Lock()
-		for i := range l.high {
-			if l.high[i].token == token {
-				last := len(l.high) - 1
-				l.high[i] = l.high[last]
-				l.high[last] = generationHighLease{}
-				l.high = l.high[:last]
-				break
-			}
-		}
-		l.highMu.Unlock()
-		return
-	}
-	if int(index) < len(l.slots) {
-		slot := &l.slots[index]
-		if slot.token.CompareAndSwap(token, 0) {
-			slot.word.Store(0)
-		}
-	}
 }
 
 // Minimum returns the oldest active generation. If no reader is active it
@@ -195,25 +156,27 @@ func (l *GenerationLeases) Minimum(current uint64) uint64 {
 		return generationSuccessor(current)
 	}
 	minimum := generationSuccessor(current)
-	for i := range l.slots {
-		if word := l.slots[i].word.Load(); word != 0 {
-			if gen := word &^ readEpochActive; gen < minimum {
+	// Most slots are idle. Check a cache line at a time before reading
+	// any generations. A busy line falls back to the same scan as the tail.
+	for slots := l.slots; len(slots) != 0; {
+		n := min(len(slots), 4)
+		if n == 4 && (slots[0].token.Load()|slots[1].token.Load()|
+			slots[2].token.Load()|slots[3].token.Load())&leasePhaseMask == 0 {
+			slots = slots[4:]
+			continue
+		}
+		for i := range n {
+			if gen, active := slots[i].load(); active && gen < minimum {
 				minimum = gen
 			}
 		}
+		slots = slots[n:]
 	}
-	l.highMu.Lock()
-	for i := range l.high {
-		if l.high[i].generation < minimum {
-			minimum = l.high[i].generation
-		}
-	}
-	l.highMu.Unlock()
 	return minimum
 }
 
 // AnyActive reports whether any generation lease is currently held. The
-// result is linearized with Acquire and Release. A caller using a false result
+// scan can race with admission and release. A caller using a false result
 // as a storage-retirement proof must separately prevent a new Acquire until
 // the corresponding root publication is complete.
 func (l *GenerationLeases) AnyActive() bool {
@@ -221,14 +184,11 @@ func (l *GenerationLeases) AnyActive() bool {
 		return false
 	}
 	for i := range l.slots {
-		if l.slots[i].word.Load() != 0 {
+		if l.slots[i].token.Load()&leasePhaseMask != 0 {
 			return true
 		}
 	}
-	l.highMu.Lock()
-	active := len(l.high) != 0
-	l.highMu.Unlock()
-	return active
+	return false
 }
 
 // Stats returns bounded lease usage and the current reclamation floor.
@@ -241,21 +201,11 @@ func (l *GenerationLeases) Stats(current uint64) GenerationLeaseStats {
 		MinimumGeneration: generationSuccessor(current),
 	}
 	for i := range l.slots {
-		if word := l.slots[i].word.Load(); word != 0 {
+		if gen, active := l.slots[i].load(); active {
 			stats.Active++
-			if gen := word &^ readEpochActive; gen < stats.MinimumGeneration {
-				stats.MinimumGeneration = gen
-			}
+			stats.MinimumGeneration = min(stats.MinimumGeneration, gen)
 		}
 	}
-	l.highMu.Lock()
-	for i := range l.high {
-		stats.Active++
-		if l.high[i].generation < stats.MinimumGeneration {
-			stats.MinimumGeneration = l.high[i].generation
-		}
-	}
-	l.highMu.Unlock()
 	return stats
 }
 

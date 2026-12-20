@@ -113,6 +113,11 @@ redo journal and any `.txstage` file together.
 
 ### What a snapshot keeps
 
+Each durable table reserves 16 KiB for 1,024 snapshot slots by default.
+Every generation uses the same pool. When all slots are busy, a new snapshot
+returns a capacity error. Release snapshots promptly to free slots and let
+the writer reclaim old pages.
+
 A snapshot can retain an old generation after the writer publishes another
 one. Each physical publication carries its complete root, file bounds and free-log
 head. These records contain no pointers for the garbage collector to scan.

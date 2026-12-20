@@ -948,3 +948,100 @@ func BenchmarkExtentReclaimerSteadyChurn(b *testing.B) {
 		}
 	}
 }
+
+func TestGenerationLeasesMixedCapacity(t *testing.T) {
+	l, err := NewGenerationLeases(GenerationLeaseOptions{MaxLeases: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, first := range []uint64{0, 1, 1 << 63, ^uint64(0)} {
+		a, err := l.Acquire(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := l.Minimum(^uint64(0)); got != first {
+			t.Fatal(first, got)
+		}
+		b, err := l.Acquire(^uint64(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.Acquire(3); !errors.Is(err, ErrLeaseCapacity) {
+			t.Fatalf("generation %d bypassed lease bound: %v", first, err)
+		}
+		if stats := l.Stats(^uint64(0)); stats.Active != 2 || stats.MinimumGeneration != first {
+			t.Fatal(stats)
+		}
+		a.Release()
+		b.Release()
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		a, e := l.Acquire(^uint64(0))
+		if e != nil {
+			t.Fatal(e)
+		}
+		a.Release()
+	}); n != 0 {
+		t.Fatal(n)
+	}
+}
+
+func BenchmarkSnapshotLeaseTable(b *testing.B) {
+	b.Run("open", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			l, err := NewGenerationLeases(GenerationLeaseOptions{})
+			if err != nil || l == nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	l, err := NewGenerationLeases(GenerationLeaseOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("minimum", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if l.Minimum(1) != 2 {
+				b.Fatal()
+			}
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				a, e := l.Acquire(2)
+				if e != nil {
+					b.Error(e)
+					return
+				}
+				a.Release()
+			}
+		})
+	})
+}
+
+func TestGenerationLeasesReservedFloor(t *testing.T) {
+	l, err := NewGenerationLeases(GenerationLeaseOptions{MaxLeases: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range l.slots {
+		slot := &l.slots[i]
+		slot.token.Store(leaseReserved)
+		if l.Minimum(100) != 0 || !l.AnyActive() || l.Stats(100).Active != 1 {
+			t.Fatalf("unprotected reservation in slot %d", i)
+		}
+		slot.token.Store(0)
+	}
+	l.slots[8].token.Store(leaseReserved)
+	if !errors.Is(l.Close(), ErrLeasesActive) {
+		t.Fatal("closed with a pending reservation")
+	}
+	l.slots[8].token.Store(0)
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
