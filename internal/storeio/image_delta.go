@@ -117,6 +117,17 @@ func (m *TxnMarker) AppendImage(d *ImageDelta, base MarkerPosition) error {
 	return nil
 }
 
+// Growth publishes new header slots without moving any live records.
+// A recycle changes the base sequence and must never pass this test.
+func (r *RecoveryJournal) grewFrom(h RecoveryJournalHeader) bool {
+	if !h.AdaptiveCapacity || h.Capacity >= r.header.Capacity || h.RecycleCount >= r.header.RecycleCount {
+		return false
+	}
+	h.Capacity, h.RecycleCount = r.header.Capacity, r.header.RecycleCount
+	h.InitialCapacity = r.header.InitialCapacity
+	return h == r.header
+}
+
 func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosition) error {
 	if r == nil || r.cursor <= p.Offset || r.hasBufferedBytes.Load() {
 		return ErrJournalGap
@@ -131,18 +142,10 @@ func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosi
 		}
 	}
 	if r.header != p.Header {
-		// Growth publishes new header slots without moving any live records.
-		// Recycle also changes the base sequence and must not pass this test.
-		h := p.Header
-		if !h.AdaptiveCapacity || h.Capacity >= r.header.Capacity || h.RecycleCount >= r.header.RecycleCount {
+		if !r.grewFrom(p.Header) {
 			return ErrJournalGap
 		}
-		h.Capacity, h.RecycleCount = r.header.Capacity, r.header.RecycleCount
-		h.InitialCapacity = r.header.InitialCapacity
-		if h != r.header {
-			return ErrJournalGap
-		}
-		if err := d.add(r.file, name, 0, recoveryJournalRegionStart+h.Capacity, recoveryJournalRegionStart); err != nil {
+		if err := d.add(r.file, name, 0, recoveryJournalRegionStart+r.header.Capacity, recoveryJournalRegionStart); err != nil {
 			return err
 		}
 	}

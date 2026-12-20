@@ -172,7 +172,13 @@ Keep callbacks short. When `Follow` returns, its work has stopped.
 A synchronous single-table journal append normally produces one hash-linked
 frame. A multi-table frame carries the participating appends and their
 decision log together. Several commits can share a frame between observations.
-Only synced frames are served. Journal growth carries the new headers.
+Only synced frames are served.
+
+When a row journal grows, `Next` copies the new header slots with the
+first unread standalone commit. Later commits keep their own restore
+points. A recycled journal has a different history and needs a verified
+checkpoint boundary or a new seed. Multi-table decisions, columnar cuts
+and oversized records can still group writes.
 
 The cursor keeps positions per table and reuses record buffers. If the
 next append would make the group exceed 45,043 sectors of 512 bytes,
@@ -196,6 +202,7 @@ mirror base versions only.
 | A corrupt journal frame is neither accepted nor restored. | `TestJournalCorruption` in [cursor_test.go](../../snapshot/cursor_test.go) |
 | Writes to two tables between observations arrive as one delta on the same base. | `TestJournalMultipleTables` |
 | Each two-table transaction restores with both tables' rows, without a new base. | `TestJournalTransaction` |
+| A growing journal preserves individual row commits across HTTPS restore. | `TestJournalGrowthKeepsCommitPositions` in [cursor_test.go](../../snapshot/cursor_test.go) |
 | A torn catch-up response is not applied. | `TestJournalCatchUpTornResponse` in [catch_up_test.go](../../snapshot/catch_up_test.go) |
 
 See [snapshot](../../snapshot/) for the Go implementation.

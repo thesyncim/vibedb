@@ -354,3 +354,38 @@ func TestFirstRowInsertKeepsSeed(t *testing.T) {
 	checkRows(t, m.root, base.String(), 0)
 	checkRows(t, m.root, pos.String(), 1)
 }
+
+// Grow the journal while the publisher is idle. Both the first standalone
+// commit and its successor must remain independently restorable.
+func TestJournalGrowthKeepsCommitPositions(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	const count = 140
+	for i := range count {
+		kind := "a"
+		if i%2 == 0 {
+			kind = "b"
+		}
+		execSQL(t, db, "UPDATE items SET kind = '"+kind+"' WHERE id = 1")
+	}
+	first := step(t, p)
+	if first.Base != base.Base || first.End-base.End < 1024 {
+		t.Fatal("expected journal growth", first)
+	}
+	second := step(t, p)
+	last := second
+	for i := 2; i < count; i++ {
+		last = step(t, p)
+	}
+	if ok, err := p.Next(t.Context()); ok || err != nil || last.Base != base.Base {
+		t.Fatal(ok, err, last)
+	}
+	if ok, err := m.CatchUp(t.Context()); !ok || err != nil || m.Position() != last {
+		t.Fatal(ok, err, m.Position())
+	}
+	checkRows(t, m.root, first.String(), 0)
+	checkRows(t, m.root, second.String(), 1)
+	checkRows(t, m.root, last.String(), 1)
+}

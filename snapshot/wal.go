@@ -106,7 +106,12 @@ func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 	if large {
 		need -= len(data)
 	}
-	if name == "" && cap(l.buf) < 8192 {
+	// A single append can also carry both growth headers. Keep enough
+	// room for that frame when warming up on small standalone records.
+	if name != "" && cap(l.buf) < need && need <= 2048 {
+		l.buf = make([]byte, 0, 2048)
+	}
+	if name == "" && cap(l.buf) < need && need <= 8192 {
 		l.buf = make([]byte, 0, 8192)
 	}
 	l.buf = slices.Grow(l.buf[:0], need)[:need]

@@ -164,7 +164,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 	if m.pos.Generation != m.generation {
 		return "", 0, nil, storeio.ErrJournalGap
 	}
-	next, raw, e := d.txnLog.ReadImageCommit(m.table, m.pos, &c.reader)
+	next, raw, e := d.txnLog.ReadImageCommit(m.table, m.file, m.pos, &c.reader)
 	if e == storeio.ErrJournalGap {
 		return c.readGroup(ctx)
 	}
@@ -178,6 +178,9 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 		}
 	}
 	c.pending, c.next = changed, next
+	if next.Header != m.pos.Header {
+		return "", 0, raw, nil
+	}
 	return m.file, m.pos.FileOffset(), raw, nil
 }
 

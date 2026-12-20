@@ -49,7 +49,7 @@ func (t *Table) ImagePosition() storeio.RecoveryPosition { return t.journal.Posi
 // ReadImageCommit observes redo under the same lock order as a database
 // snapshot. Only the journal is needed, so leave all deferred index and
 // primary work to its usual owner. Avoid taking unrelated table locks.
-func (l *TxnLog) ReadImageCommit(t *Table, pos storeio.RecoveryPosition, reader *storeio.RecoveryReader) (storeio.RecoveryPosition, []byte, error) {
+func (l *TxnLog) ReadImageCommit(t *Table, name string, pos storeio.RecoveryPosition, reader *storeio.RecoveryReader) (storeio.RecoveryPosition, []byte, error) {
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
 	if l.poison != nil {
@@ -68,7 +68,7 @@ func (l *TxnLog) ReadImageCommit(t *Table, pos storeio.RecoveryPosition, reader 
 	if t.journal == nil || t.journal.LiveEndGeneration() != t.Generation() {
 		return pos, nil, storeio.ErrJournalGap
 	}
-	return t.journal.ReadCommit(pos, reader)
+	return t.journal.ReadCommit(name, pos, reader)
 }
 
 // ImageMarkerPosition requires the enclosing WithImageCut.
