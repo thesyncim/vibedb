@@ -32,28 +32,19 @@ func (e *DurableSQLRequestExecutor) directCommitReceipt(ctx context.Context, req
 	manifest := request.Target.Route.Command.RelationManifestDigest
 	rows, ok := e.localCommit(ctx, view, manifest, ReplicatedEndpoint{})
 	if !ok && split != nil {
-		// Consecutive splits may share voters. Keep a small fixed duplicate
-		// filter, then rely on the request deadline for a large topology.
-		var seen [12][16]byte
-		n := 0
+		var seen receiptPeers
 		split.visitDirectChildren(request.Target.Route, func(peer ReplicatedEndpoint) bool {
 			if ctx.Err() != nil {
 				return true
 			}
-			for _, id := range seen[:n] {
-				if id == peer.Node {
-					return false
-				}
-			}
-			if n < len(seen) {
-				seen[n] = peer.Node
-				n++
+			if !seen.first(peer) {
+				return false
 			}
 			rows, ok = e.localCommit(ctx, view, manifest, peer)
 			return ok
 		})
 	}
-	if !ok || rows < 0 {
+	if !ok || rows < 0 || ctx.Err() != nil {
 		return ReplicatedDirectMutationResult{}, false
 	}
 	return ReplicatedDirectMutationResult{ID: control.ID, Committed: true, ResultCode: replicatedstate.ResultApplied, AffectedRows: rows, Duplicate: true}, true

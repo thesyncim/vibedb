@@ -19,6 +19,27 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+func lostDirectMutation(route ReplicatedRoute) ReplicatedDirectMutation {
+	tenant := []byte("lost-direct-reply")
+	key := requestledger.RequestKey{
+		Scope:        requestledger.ScopeAuthenticated,
+		TenantDigest: requestledger.Digest(sha256.Sum256(tenant)),
+		Principal:    requestledger.PrincipalID{0x51}, Request: requestledger.RequestID{0x61},
+		IssuerEpoch: 7, IssuerSequence: 9, IssuerLane: requestledger.IssuerLane{0x71},
+	}
+	return ReplicatedDirectMutation{
+		Key: key, RequestDigest: replication.Digest{0x81}, Tenant: tenant,
+		Target: ReplicatedTransactionTarget{
+			Route: route, BucketBits: 8,
+			IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}},
+			Batches: []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
+				Kind: replication.MutationPutAbsent, Key: []byte("lost-reply-row"),
+				Value: []byte(`{"id":"lost-reply-row","n":1}`),
+			}}}},
+		},
+	}
+}
+
 func TestReplicatedDirectMutationRecoversLostReplyAcrossOwnershipAndPeerChange(t *testing.T) {
 	route, client, _ := newRouteSessionMachine(t)
 	executor, err := NewReplicatedExecutor(client, 1, time.Second)
@@ -31,24 +52,7 @@ func TestReplicatedDirectMutationRecoversLostReplyAcrossOwnershipAndPeerChange(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenant := []byte("lost-direct-reply")
-	key := requestledger.RequestKey{
-		Scope:        requestledger.ScopeAuthenticated,
-		TenantDigest: requestledger.Digest(sha256.Sum256(tenant)),
-		Principal:    requestledger.PrincipalID{0x51}, Request: requestledger.RequestID{0x61},
-		IssuerEpoch: 7, IssuerSequence: 9, IssuerLane: requestledger.IssuerLane{0x71},
-	}
-	request := ReplicatedDirectMutation{
-		Key: key, RequestDigest: replication.Digest{0x81}, Tenant: tenant,
-		Target: ReplicatedTransactionTarget{
-			Route: route, BucketBits: 8,
-			IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}},
-			Batches: []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
-				Kind: replication.MutationPutAbsent, Key: []byte("lost-reply-row"),
-				Value: []byte(`{"id":"lost-reply-row","n":1}`),
-			}}}},
-		},
-	}
+	request := lostDirectMutation(route)
 	client.hideDirect = true
 	first, err := executor.DirectMutate(ctx, request)
 	if !errors.Is(err, raftservice.ErrOutcomeUnknown) || first.ID != (distributedtxn.ID{}) ||
@@ -588,5 +592,38 @@ func TestReplicatedDirectMultiInt64DeltaConcurrentSameKeyIncrements(t *testing.T
 	if err != nil || !stored.Found || !bytes.Contains(stored.Value, []byte(`"score":16`)) ||
 		!bytes.Contains(stored.Value, []byte(`"total":32`)) || !bytes.Contains(stored.Value, []byte(`"keep":"x"`)) {
 		t.Fatalf("concurrent multi counter=%q found=%v applied=%d err=%v", stored.Value, stored.Found, client.state.Applied, err)
+	}
+}
+
+func TestDirectRecoveryArchivedShardNameReuse(t *testing.T) {
+	r, target, _ := archivedAbortFixtureWithName(t, true)
+	current, ok := r.catalog.Current().ResolveReplicatedRoute(target.Distribution, target.Shard, nil)
+	if !ok {
+		t.Fatal("missing child")
+	}
+	old := current
+	old.Group = target.Group
+	old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest = target.RangeIdentity, target.LineageDigest, target.ForwardingRuleDigest
+	request := lostDirectMutation(old)
+	proof := false
+	lookups := 0
+	// No data executor is installed. A replay on the child is a test failure.
+	e := DurableSQLRequestExecutor{planner: NewExecutor(nil, r.catalog, Options{}), localCommit: func(ctx context.Context, view replication.CommandView, manifest [32]byte, peer ReplicatedEndpoint) (int64, bool) {
+		lookups++
+		if view.GroupID != old.Group.GroupID || manifest != old.Command.RelationManifestDigest {
+			t.Fatal("lost original authority")
+		}
+		return 1, proof && peer.Node == current.Replicas[1].Node
+	}}
+	if !e.RetainsDirectPlan(&DurableSQLDirectPlan{CatalogGeneration: 4, Target: request.Target}) {
+		t.Fatal("discarded prior plan")
+	}
+	if _, _, _, err := e.retryDirectOutcome(t.Context(), request, 4); !errors.Is(err, raftservice.ErrOutcomeUnknown) || lookups != 4 {
+		t.Fatalf("miss: %v, %d lookups", err, lookups)
+	}
+	proof = true
+	gen, _, result, err := e.retryDirectOutcome(t.Context(), request, 4)
+	if err != nil || gen != 5 || !result.Committed || !result.Duplicate || result.AffectedRows != 1 {
+		t.Fatalf("receipt: %+v, %v", result, err)
 	}
 }

@@ -518,7 +518,7 @@ func (executor *DurableSQLRequestExecutor) RetainsDirectPlan(plan *DurableSQLDir
 	old := plan.Target.Route
 	var replicas [ServingReplicaCount]ReplicatedEndpoint
 	current, ok := lease.snapshot.ResolveReplicatedRoute(old.Distribution, old.Shard, replicas[:0])
-	if !ok {
+	if !ok || current.Group != old.Group {
 		return executor.localCommit != nil && lease.snapshot.certifiesDirectSplit(old)
 	}
 	return current.Command.OwnershipEpoch > old.Command.OwnershipEpoch && directMutationRouteAdvanceAllowed(old, current)
@@ -530,7 +530,9 @@ func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
 	if s == nil || !validReplicatedRoute(old) {
 		return false
 	}
-	if _, present := s.replicatedShardAt(old.Distribution, old.Shard); present {
+	// A descendant may reuse the shard name. The original group identity
+	// and a certified path still have to match before reading its receipt.
+	if current, present := s.replicatedShardAt(old.Distribution, old.Shard); present && current.group == old.Group {
 		return false
 	}
 	return s.visitDirectChildren(old, nil)

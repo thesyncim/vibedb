@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 )
@@ -42,7 +43,7 @@ func TestSplitReceiptPath(t *testing.T) {
 	old, leaf := splitReceiptPathFixture(t, 8)
 	o := leaf.splitOrigin
 	hints, ok := o.receiptAuthority(old, &leaf)
-	if !ok || len(hints) != receiptVoterBytes*ServingReplicaCount {
+	if !ok || len(hints) != 7*receiptHopBytes {
 		t.Fatal("missing route proof")
 	}
 	for _, idx := range []int{0, 32, 64, 96, receiptHopBytes + 32, 6*receiptHopBytes + 64} {
@@ -72,7 +73,7 @@ func TestSplitReceiptPath(t *testing.T) {
 		t.Fatal("truncated path")
 	}
 	var s Snapshot
-	s.replicatedReplicas = []ReplicatedEndpoint{{Node: [16]byte(hints[:16]), NodeIncarnation: 0}}
+	s.replicatedReplicas = []ReplicatedEndpoint{{Node: [16]byte(hints[receiptVoterOffset:]), NodeIncarnation: 0}}
 	if s.visitReceiptHolders(hints, func(ReplicatedEndpoint) bool { return true }) {
 		t.Fatal("replaced voter incarnation")
 	}
@@ -90,5 +91,54 @@ func BenchmarkSplitReceiptPath(b *testing.B) {
 			}
 			b.ReportMetric(float64(len(leaf.splitOrigin.receipts.bytes())), "path-B")
 		})
+	}
+}
+
+// Only an intermediate child had the surviving voter. The final leaf
+// certifies the path but no longer runs on that node.
+func intermediateReceiptHolder(t testing.TB) (ReplicatedRoute, replicatedCatalogShard, *Snapshot) {
+	t.Helper()
+	old, leaf := splitReceiptPathFixture(t, 8)
+	s := new(Snapshot)
+	peer := ReplicatedEndpoint{Node: [16]byte{0xfa, 0xab}, NodeIncarnation: 17}
+	s.replicatedReplicas = []ReplicatedEndpoint{peer}
+	at := 4*receiptHopBytes + receiptVoterOffset
+	link := leaf.splitOrigin.receipts.raw[at:]
+	copy(link[:16], peer.Node[:])
+	binary.LittleEndian.PutUint64(link[16:], peer.NodeIncarnation)
+	return old, leaf, s
+}
+
+func TestIntermediateReceiptHolder(t *testing.T) {
+	old, leaf, s := intermediateReceiptHolder(t)
+	path, ok := leaf.splitOrigin.receiptAuthority(old, &leaf)
+	if !ok {
+		t.Fatal("missing proof")
+	}
+	calls := 0
+	visit := func(peer ReplicatedEndpoint) bool {
+		calls++
+		return peer == s.replicatedReplicas[0]
+	}
+	if !s.visitReceiptHolders(path, visit) || calls != 1 {
+		t.Fatal("missed intermediate voter")
+	}
+	if s.visitReceiptHolders(path[5*receiptHopBytes:], visit) || calls != 1 {
+		t.Fatal("searched before certified suffix")
+	}
+	s.replicatedReplicas[0].NodeIncarnation++
+	if s.visitReceiptHolders(path, visit) || calls != 1 {
+		t.Fatal("used replacement incarnation")
+	}
+}
+
+func BenchmarkIntermediateReceiptHolder(b *testing.B) {
+	old, leaf, s := intermediateReceiptHolder(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		path, ok := leaf.splitOrigin.receiptAuthority(old, &leaf)
+		if !ok || !s.visitReceiptHolders(path, func(ReplicatedEndpoint) bool { return true }) {
+			b.Fatal("missing holder")
+		}
 	}
 }

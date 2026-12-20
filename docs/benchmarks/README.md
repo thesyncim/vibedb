@@ -966,3 +966,23 @@ baseline's timing changed between runs.
 
 The median cycle took 19% longer in this sample. Allocations fell 80%
 and allocated bytes fell 15%. Timing varied substantially across runs.
+
+### Finding receipts after successive splits
+
+The gateway can now look for an archived receipt on intermediate voters.
+These medians cover three runs of 100,000 iterations on an Apple M4 Max
+with two Go processors. All measured 0 B/op and 0 allocations/op.
+
+| Gateway operation | Before | After |
+| --- | ---: | ---: |
+| Verify eight split links | 4.42 µs | 3.08 µs |
+| Verify eight links and locate a voter in the fifth generation | unavailable | 2.82 µs |
+| Recover an abort with a simulated child lookup | 1.09 µs | 1.23 µs |
+
+The operations ran separately. Timing varies between samples, and the
+abort path now rechecks the catalog during lookup. These benchmarks
+exclude network latency and disk reads.
+
+```sh
+GOEXPERIMENT=simd go test ./gateway -cpu=2 -run '^$' -bench 'Benchmark(SplitReceiptPath|IntermediateReceiptHolder|ArchivedAbortAfterParentRemoval)$' -benchtime=100000x -benchmem -count=3
+```

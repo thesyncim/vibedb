@@ -94,7 +94,7 @@ func (o *ReplicatedSplitOrigin) InheritReceipts(source ReplicatedShardDescriptor
 // A path by itself cannot certify a receipt, even with a matching group.
 func (o *ReplicatedSplitOrigin) receiptAuthority(old ReplicatedRoute, leaf *replicatedCatalogShard) ([]byte, bool) {
 	r, l, f := old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest
-	var voters []byte
+	var suffix []byte
 	if o.ParentGroup == old.Group {
 		if o.RelationManifestDigest != old.Command.RelationManifestDigest {
 			return nil, false
@@ -111,28 +111,58 @@ func (o *ReplicatedSplitOrigin) receiptAuthority(old ReplicatedRoute, leaf *repl
 		if len(path) == 0 {
 			return nil, false
 		}
-		voters = path[receiptVoterOffset:receiptHopBytes]
+		suffix = path
 		for ; len(path) > 0; path = path[receiptHopBytes:] {
 			hop := ReplicatedSplitOrigin{Operation: [32]byte(path[32:64]), CutoverDigest: [32]byte(path[64:96]), Child: path[receiptChildOffset]}
 			r, l, f = hop.ChildAuthority(r, l, f)
 		}
 	}
 	r, l, f = o.ChildAuthority(r, l, f)
-	return voters, r == leaf.rangeIdentity && l == leaf.lineageDigest && f == leaf.forwardingDigest
+	return suffix, r == leaf.rangeIdentity && l == leaf.lineageDigest && f == leaf.forwardingDigest
 }
 
-func (s *Snapshot) visitReceiptHolders(hints []byte, visit func(ReplicatedEndpoint) bool) bool {
-	for ; len(hints) > 0; hints = hints[receiptVoterBytes:] {
-		id := [16]byte(hints[:16])
-		inc := binary.LittleEndian.Uint64(hints[16:])
-		for _, peer := range s.replicatedReplicas {
-			if peer.Node == id && peer.NodeIncarnation == inc {
-				if visit(peer) {
-					return true
+// The certified suffix starts at the requested parent. Intermediate
+// generations may still hold the only available copy of a receipt.
+func (s *Snapshot) visitReceiptHolders(suffix []byte, visit func(ReplicatedEndpoint) bool) bool {
+	var previous []byte
+	for ; len(suffix) >= receiptHopBytes; suffix = suffix[receiptHopBytes:] {
+		hints := suffix[receiptVoterOffset:receiptHopBytes]
+		if bytes.Equal(previous, hints) {
+			continue
+		}
+		previous = hints
+		for ; len(hints) > 0; hints = hints[receiptVoterBytes:] {
+			id := [16]byte(hints[:16])
+			inc := binary.LittleEndian.Uint64(hints[16:])
+			for _, peer := range s.replicatedReplicas {
+				if peer.Node == id && peer.NodeIncarnation == inc {
+					if visit(peer) {
+						return true
+					}
+					break
 				}
-				break
 			}
 		}
 	}
 	return false
+}
+
+// A bounded duplicate filter avoids repeated RPCs across overlapping
+// voter sets. When full, keep searching without retaining more nodes.
+type receiptPeers struct {
+	nodes [12][16]byte
+	count int
+}
+
+func (p *receiptPeers) first(peer ReplicatedEndpoint) bool {
+	for _, id := range p.nodes[:p.count] {
+		if id == peer.Node {
+			return false
+		}
+	}
+	if p.count < len(p.nodes) {
+		p.nodes[p.count] = peer.Node
+		p.count++
+	}
+	return true
 }

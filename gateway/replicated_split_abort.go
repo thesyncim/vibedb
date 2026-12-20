@@ -21,7 +21,7 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 	if s == nil {
 		return false
 	}
-	if _, present := s.replicatedShardAt(t.Distribution, t.Shard); present {
+	if current, present := s.replicatedShardAt(t.Distribution, t.Shard); present && current.group == t.Group {
 		return false
 	}
 	old := ReplicatedRoute{Group: t.Group, RangeIdentity: t.RangeIdentity, LineageDigest: t.LineageDigest, ForwardingRuleDigest: t.ForwardingRuleDigest}
@@ -55,16 +55,25 @@ func archivedAbort(ctx context.Context, resolver DurableRequestRouteResolver, t 
 			ShardIncarnation: t.Group.ShardIncarnation, GroupID: t.Group.GroupID, Distribution: string(t.Distribution), Shard: string(t.Shard), SchemaGeneration: t.SchemaGeneration,
 			ProtectionEpoch: leaf.command.ProtectionEpoch, ActivePolicyGeneration: leaf.command.ActivePolicyGeneration}
 		q := e.Challenge(b, t.RelationManifestDigest, recipe.Identity.ID)
+		var seen receiptPeers
+		var verified bool
 		visit := func(peer ReplicatedEndpoint) bool {
+			if ctx.Err() != nil || r.catalog.Current() != s {
+				return true // Stop looking without accepting a stale result.
+			}
+			if !seen.first(peer) {
+				return false
+			}
 			scalar, ok := r.archive(ctx, peer, t.Group, q)
-			return ok && (scalar == 0 || scalar == int64(ordinal)+1) && ctx.Err() == nil
+			verified = ok && (scalar == 0 || scalar == int64(ordinal)+1)
+			return verified
 		}
 		if visit(ReplicatedEndpoint{}) || s.visitReceiptHolders(hints, visit) {
-			return true
+			return verified && ctx.Err() == nil && r.catalog.Current() == s
 		}
 		for _, v := range s.replicatedReplicas[leaf.replicaBase : int(leaf.replicaBase)+int(leaf.replicaCount)] {
 			if visit(v) {
-				return true
+				return verified && ctx.Err() == nil && r.catalog.Current() == s
 			}
 		}
 	}

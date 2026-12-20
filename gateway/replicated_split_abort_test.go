@@ -9,10 +9,16 @@ import (
 )
 
 func archivedAbortFixture(t testing.TB) (*CatalogDurableRequestRouteResolver, DurableRequestLogicalTarget, DurableRequestRecipe) {
+	return archivedAbortFixtureWithName(t, false)
+}
+func archivedAbortFixtureWithName(t testing.TB, reuse bool) (*CatalogDurableRequestRouteResolver, DurableRequestLogicalTarget, DurableRequestRecipe) {
 	t.Helper()
 	cfg, endpoints, d := testReplicatedCatalogInput(t)
 	origin := testReplicatedSplitOrigin(cfg, d)
 	target := DurableRequestLogicalTarget{Distribution: d.Distribution, Shard: "gone", Group: origin.ParentGroup, SchemaGeneration: d.Command.SchemaGeneration, RelationManifestDigest: d.Command.RelationManifestDigest, RangeIdentity: d.RangeIdentity, LineageDigest: d.LineageDigest, ForwardingRuleDigest: d.ForwardingRuleDigest, MutationDigest: distributedtxn.Digest{3}}
+	if reuse {
+		target.Shard = d.Shard
+	}
 	d.SplitOrigin = &origin
 	d.RangeIdentity, d.LineageDigest, d.ForwardingRuleDigest = origin.ChildAuthority(target.RangeIdentity, target.LineageDigest, target.ForwardingRuleDigest)
 	snapshot, err := NewSnapshotWithReplicatedMetadata(cfg, endpoints, 5, nil, nil, []ReplicatedShardDescriptor{d})
@@ -66,5 +72,48 @@ func BenchmarkArchivedAbortAfterParentRemoval(b *testing.B) {
 		if !archivedAbort(ctx, r, target, recipe, ReplicatedRoute{}, 0) {
 			b.Fatal("no proof")
 		}
+	}
+}
+
+func TestArchivedAbortRejectsStaleCatalog(t *testing.T) {
+	r, target, recipe := archivedAbortFixture(t)
+	cfg, endpoints, _ := testReplicatedCatalogInput(t)
+	next, err := NewSnapshotWithReplicatedMetadata(cfg, endpoints, 6, nil, nil, r.catalog.Current().ReplicatedShardDescriptors())
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	r.archive = func(context.Context, ReplicatedEndpoint, raftmember.GroupKey, replicatedstate.SplitReceiptChallenge) (int64, bool) {
+		calls++
+		if err := r.catalog.publishNewerChecked(next); err != nil {
+			t.Fatal(err)
+		}
+		return 0, true
+	}
+	if archivedAbort(t.Context(), r, target, recipe, ReplicatedRoute{}, 0) || calls != 1 {
+		t.Fatal("accepted stale authority or retried on stale peers")
+	}
+}
+
+func TestArchivedAbortAfterShardNameReuse(t *testing.T) {
+	r, target, recipe := archivedAbortFixtureWithName(t, true)
+	s := r.catalog.Current()
+	current, ok := s.ResolveReplicatedRoute(target.Distribution, target.Shard, nil)
+	if !ok || current.Group == target.Group {
+		t.Fatal("need a distinct child group")
+	}
+	old := current
+	old.Group = target.Group
+	old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest = target.RangeIdentity, target.LineageDigest, target.ForwardingRuleDigest
+	if !s.certifiesDirectSplit(old) || DirectMutationRecoverableRoute(old, current) {
+		t.Fatal("only receipt lookup should be authorized")
+	}
+	if !archivedAbort(t.Context(), r, target, recipe, ReplicatedRoute{}, 0) {
+		t.Fatal("missing parent receipt")
+	}
+	old.Group.GroupID[0]++
+	target.Group = old.Group
+	if s.certifiesDirectSplit(old) || archivedAbort(t.Context(), r, target, recipe, ReplicatedRoute{}, 0) {
+		t.Fatal("unrelated group")
 	}
 }

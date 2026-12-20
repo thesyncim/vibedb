@@ -365,7 +365,9 @@ Cancellation after the permanent fence requires resuming the transfer.
 Suppose a direct write on A succeeded, the reply was lost and the
 catalog now lists only A's children. Retry with the original identity.
 The gateway looks for a **receipt** proving success. It never submits
-another mutation to a child.
+another mutation to a child. This also applies when a child takes the
+parent’s shard name. The group identity and certified lineage determine
+which receipts can settle the request.
 
 A local voter or archived record must match the authorization, tenant,
 source, schema, issuer lane, sequence and command digest.
@@ -391,7 +393,10 @@ the proof calculation alone, excluding catalog traversal, disk and network.
 
 If the local archive is missing, the gateway can ask surviving archive
 holders and current descendant voters over mutual TLS. It resolves saved
-voter identities against the active catalog, including node incarnation.
+voter identities for every intermediate child from the requested parent
+to the leaf. It only contacts nodes with a matching incarnation in the
+active catalog. If the catalog changes during a lookup, recovery discards
+the result and can retry against the new generation.
 Later splits carry the proof path without copying all earlier archives.
 If no reachable voter has the receipt, or an older catalog lacks a needed
 link, the outcome remains unknown.
@@ -447,7 +452,7 @@ If a split changed the ownership fences but preserved the original group
 and shard incarnation, recovery can still read a prior release or retired
 abort there. It sends no mutation through the changed route.
 
-If the original shard has left the catalog, a certified descendant can
+If the original group has left the catalog, a certified descendant can
 identify a surviving split archive. The gateway checks the split lineage,
 schema and security fences before it reads that archive. The receipt must
 match the transaction, execution pin and mutation digest.
