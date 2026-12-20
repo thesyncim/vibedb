@@ -1109,7 +1109,23 @@ func (c *Table) prepareFoldedPrimaryExact(
 	structural map[storeio.BucketID]*structuralBucketContribution,
 	pending *primaryExactPrepared,
 ) (primaryExactPrepared, error) {
-	epoch := c.primaryEpoch
+	return c.prepareFoldedPrimaryExactOf(
+		c.primaryEpoch, atGen, baseGen, drop, override, structural, pending,
+	)
+}
+
+// prepareFoldedPrimaryExactOf is prepareFoldedPrimaryExact over an explicit
+// source epoch. The online index closing step folds a private, never
+// published epoch through it.
+func (c *Table) prepareFoldedPrimaryExactOf(
+	epoch *primaryExactEpoch,
+	atGen uint64,
+	baseGen uint64,
+	drop func(storeio.BucketID) bool,
+	override *primaryExactBucketOverride,
+	structural map[storeio.BucketID]*structuralBucketContribution,
+	pending *primaryExactPrepared,
+) (primaryExactPrepared, error) {
 	byIndex, live, err := c.resolvePrimaryExactState(
 		epoch, atGen, drop, override, structural, pending,
 	)
@@ -1169,14 +1185,21 @@ type primaryExactFoldPlan struct {
 func (c *Table) prepareDirtyPrimaryExactFold(
 	atGen, baseGen uint64, pending *primaryExactPrepared,
 ) (primaryExactPrepared, error) {
-	epoch := c.primaryEpoch
+	return c.prepareDirtyPrimaryExactFoldOf(c.primaryEpoch, atGen, baseGen, pending)
+}
+
+// prepareDirtyPrimaryExactFoldOf is prepareDirtyPrimaryExactFold over an
+// explicit source epoch.
+func (c *Table) prepareDirtyPrimaryExactFoldOf(
+	epoch *primaryExactEpoch, atGen, baseGen uint64, pending *primaryExactPrepared,
+) (primaryExactPrepared, error) {
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
 		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
 			record := &epoch.tileRecords[recIdx-1]
 			if record.gen <= atGen && record.rebased {
-				return c.prepareFoldedPrimaryExact(
-					atGen, baseGen, nil, nil, nil, pending,
+				return c.prepareFoldedPrimaryExactOf(
+					epoch, atGen, baseGen, nil, nil, nil, pending,
 				)
 			}
 		}
@@ -1264,7 +1287,17 @@ func (c *Table) foldLiveTable(
 		}
 	}
 	c.foldChangedTiles = changed
-	old := epoch.live
+	c.installPatchedLiveTable(epoch.live, fresh, changed)
+	return nil
+}
+
+// installPatchedLiveTable gives fresh an epoch-owned copy of old (nil is
+// empty) with changed patched in: one memcpy plus O(changed) when the table
+// does not need to grow.
+func (c *Table) installPatchedLiveTable(
+	old *primaryLiveTable, fresh *primaryExactEpoch,
+	changed []primaryExactProbeTile,
+) {
 	oldSlots := 0
 	oldCount := 0
 	if old != nil {
@@ -1307,7 +1340,6 @@ func (c *Table) foldLiveTable(
 	for i := range changed {
 		fresh.liveStorage.patch(changed[i].tileID, changed[i].bits)
 	}
-	return nil
 }
 
 // foldDirtyIndex splices one physical index: dirty rule-1 runs are re-cut

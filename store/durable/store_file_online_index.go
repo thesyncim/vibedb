@@ -93,12 +93,22 @@ func (h *onlineIndexTermHeap) pop() int {
 }
 
 type onlineIndexBuild struct {
-	exact           *store.ExactIndex
-	unique          bool
-	buckets         map[storeio.BucketID]onlineIndexBucket
-	nextRank        int
-	overflowScratch []byte
-	valueScratch    []byte
+	exact    *store.ExactIndex
+	unique   bool
+	buckets  map[storeio.BucketID]onlineIndexBucket
+	nextRank int
+	// uniqueOwners names, for a unique build, the one bucket holding each
+	// non-exempt term when validateUnique last succeeded. The closing step
+	// checks only the moved buckets against it.
+	uniqueOwners map[string]storeio.BucketID
+	// uniqueDuplicate is the term a failed validateUnique found on more than
+	// one row, with the rows each bucket held. The closing step decides from
+	// the moved buckets alone whether the duplicate is still current.
+	splitKey            []byte
+	uniqueDuplicate     string
+	uniqueDuplicateRows map[storeio.BucketID]int
+	overflowScratch     []byte
+	valueScratch        []byte
 }
 
 const onlineIndexRouteCheckBudget = 64
@@ -214,10 +224,6 @@ func (c *Table) createIndexContext(
 		c.writer.Unlock()
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
-	if err := c.repartitionPrimaryForExactIndexLocked(ctx); err != nil {
-		c.writer.Unlock()
-		return store.IndexInfo{}, err
-	}
 	candidateOptions := c.options.Options
 	candidateOptions.Indexes = append(
 		slices.Clone(c.options.Indexes), store.IndexDefinition{
@@ -288,62 +294,58 @@ func (c *Table) createIndexContext(
 			map[storeio.BucketID]onlineIndexBucket, routeCount,
 		),
 	}
+	// Scan every bucket once without holding the writer across buckets.
 	for {
 		if err := ctx.Err(); err != nil {
 			return store.IndexInfo{}, err
 		}
 		c.writer.Lock()
-		if err := c.rejectCheckpointGroupOwner(); err != nil {
-			c.writer.Unlock()
-			return store.IndexInfo{}, err
-		}
 		complete, reconcileErr := build.reconcileOneLocked(c)
-		validatedRouter := c.primaryRouter.Load()
+		c.writer.Unlock()
 		if reconcileErr != nil {
-			c.writer.Unlock()
 			return store.IndexInfo{}, reconcileErr
 		}
-		c.writer.Unlock()
-		if !complete {
-			continue
+		if complete {
+			break
 		}
-
-		validatedGeneration, stable := build.matchesStable(
-			c, validatedRouter,
-		)
-		if !stable {
-			continue
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return store.IndexInfo{}, err
 		}
+		var uniqueErr error
 		if unique {
-			if uniqueErr := build.validateUnique(); uniqueErr != nil {
-				c.writer.Lock()
-				stillCurrent := c.primaryRouter.Load() == validatedRouter &&
-					validatedRouter.Generation() == validatedGeneration
-				c.writer.Unlock()
-				if stillCurrent {
-					return store.IndexInfo{}, uniqueErr
-				}
-				continue
-			}
+			uniqueErr = build.validateUnique()
+		}
+		if onlineIndexAfterValidateHook != nil {
+			onlineIndexAfterValidateHook()
 		}
 
+		// Bring the scan current under the writer. The work is proportional
+		// to the buckets that moved since their previous scan.
 		c.writer.Lock()
-		if c.primaryRouter.Load() != validatedRouter ||
-			validatedRouter.Generation() != validatedGeneration {
-			c.writer.Unlock()
-			continue
-		}
 		if err = c.flushPendingForStructural(); err != nil {
 			c.writer.Unlock()
 			return store.IndexInfo{}, err
 		}
-		// A pending-parent checkpoint advances the router and folds the exact
-		// overlay. Reconcile against that new immutable leaf vector before
-		// preparing the cutover epoch.
-		if c.primaryRouter.Load() != validatedRouter ||
-			validatedRouter.Generation() != validatedGeneration {
+		changes, reconcileErr := build.reconcileChangedLocked(c, nil)
+		if reconcileErr != nil {
 			c.writer.Unlock()
+			return store.IndexInfo{}, reconcileErr
+		}
+		if uniqueErr != nil {
+			current := build.duplicateCurrent(changes)
+			c.writer.Unlock()
+			if current {
+				return store.IndexInfo{}, uniqueErr
+			}
 			continue
+		}
+		if unique {
+			if err := build.validateUniqueDelta(changes); err != nil {
+				c.writer.Unlock()
+				return store.IndexInfo{}, err
+			}
 		}
 		if oldTarget >= 0 {
 			err = c.publishOnlineIndexLocked(candidate, nil, targetID)
@@ -369,7 +371,7 @@ func (c *Table) createIndexContext(
 			// this generation so a concurrent fold may retire currentEpoch but
 			// cannot recycle/reset its immutable base while it is being copied.
 			var leaseErr error
-			epochLease, leaseErr = c.leases.Acquire(validatedGeneration)
+			epochLease, leaseErr = c.leases.Acquire(c.state.Load().root.Generation)
 			if leaseErr != nil {
 				c.writer.Unlock()
 				return store.IndexInfo{}, leaseErr
@@ -382,36 +384,42 @@ func (c *Table) createIndexContext(
 			c, currentIndexes, currentEpoch, candidate, targetID, fresh,
 		)
 		epochLease.Release()
+		if err == nil && onlineIndexAfterPrepareHook != nil {
+			onlineIndexAfterPrepareHook()
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			c.writer.Lock()
 			c.recycleUnpublishedOnlineEpochLocked(fresh)
 			c.writer.Unlock()
 			return store.IndexInfo{}, err
 		}
-		if err := ctx.Err(); err != nil {
-			c.writer.Lock()
-			c.recycleUnpublishedOnlineEpochLocked(fresh)
+
+		// Close: fold in what moved while the base was prepared, then
+		// publish. This never retries, so the build terminates at any write
+		// rate.
+		c.writer.Lock()
+		if err = c.flushPendingForStructural(); err != nil {
+			c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
 			c.writer.Unlock()
 			return store.IndexInfo{}, err
 		}
-
-		c.writer.Lock()
-		if c.primaryRouter.Load() == validatedRouter &&
-			validatedRouter.Generation() == validatedGeneration {
-			err = c.publishOnlineIndexLocked(candidate, &prepared, targetID)
+		closed, err := build.closeLocked(c, prepared.epoch, candidate, targetID)
+		if err != nil {
 			c.writer.Unlock()
-			if err != nil {
-				if prepared.epoch != nil {
-					c.writer.Lock()
-					c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
-					c.writer.Unlock()
-				}
-				return store.IndexInfo{}, err
-			}
-			return onlineIndexInfo(definition), nil
+			return store.IndexInfo{}, err
 		}
-		c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
+		err = c.publishOnlineIndexLocked(candidate, &closed, targetID)
+		if err != nil && closed.epoch != nil {
+			c.recycleUnpublishedOnlineEpochLocked(closed.epoch)
+		}
 		c.writer.Unlock()
+		if err != nil {
+			return store.IndexInfo{}, err
+		}
+		return onlineIndexInfo(definition), nil
 	}
 }
 
@@ -688,6 +696,12 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 			continue
 		}
 		bucket, err := b.scanBucket(c, state, router, route)
+		if err == errOnlineIndexWideBucket {
+			// The split replaces the routing vector; the pass continues from
+			// the same rank over the new vector.
+			b.nextRank--
+			return false, c.structuralSplitPrimaryLeaf(b.splitKey)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -791,8 +805,20 @@ func (b *onlineIndexBuild) scanBucket(
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		lease.Header(), lease.Payload(), state.root.StoreID, route.Bucket,
 	)
-	if !ok || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
+	if !ok {
 		return onlineIndexBucket{}, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	if stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
+		// Writes to a table without exact indexes may grow stripes past the
+		// 256-slot geometry postings address. The caller splits this one
+		// under the writer and rescans its halves.
+		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+		key, decoded := stripe.AppendKey(keyScratch[:0], stripe.Len()/2)
+		if !decoded {
+			return onlineIndexBucket{}, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		b.splitKey = append(b.splitKey[:0], key...)
+		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
 	overlay := c.primaryUnifiedOverlay
 	var overlayIndexes [storeio.CommonPrimaryLeafWideSlots]uint16
@@ -1167,7 +1193,9 @@ func (b *onlineIndexBuild) validateUnique() error {
 	for _, bucket := range b.buckets {
 		totalContributions += len(bucket.terms)
 	}
+	owners := make(map[string]storeio.BucketID)
 	if totalContributions == 0 {
+		b.uniqueOwners = owners
 		return nil
 	}
 	allEntries := make([]onlineIndexTermEntry, 0, totalContributions)
@@ -1220,7 +1248,11 @@ func (b *onlineIndexBuild) validateUnique() error {
 		}
 		exempt := containsNull || arity != int(b.exact.N)
 		rows := 0
+		owner := source.bucket
 		for {
+			if !exempt && rows == 0 {
+				owner = source.bucket
+			}
 			if !exempt && rows < 2 {
 				for _, bits := range source.termMasks[source.entries[source.at].termID] {
 					rows += mathbits.OnesCount64(bits)
@@ -1244,12 +1276,17 @@ func (b *onlineIndexBuild) validateUnique() error {
 			source = &heap.sources[sourceID]
 		}
 		if !containsNull && rows > 1 {
+			b.recordDuplicate(key)
 			return fmt.Errorf(
 				"%w: duplicate canonical term",
 				store.ErrUniqueIndexViolation,
 			)
 		}
+		if !exempt && rows == 1 {
+			owners[key] = owner
+		}
 	}
+	b.uniqueOwners = owners
 	return nil
 }
 
@@ -1267,48 +1304,6 @@ func (c *Table) encodeOnlineIndexBuckets(
 		return nil, err
 	}
 	return storeio.AppendIndexTermLeaf(nil, c.storeID, terms)
-}
-
-func (b *onlineIndexBuild) matches(
-	c *Table, router *storeio.ResidentPrimaryRouter,
-) bool {
-	if router == nil || router.Len() != len(b.buckets) {
-		return false
-	}
-	for rank := 0; rank < router.Len(); rank++ {
-		route, ok := router.RouteAtRank(rank)
-		if !ok {
-			return false
-		}
-		bucket, exists := b.buckets[route.Bucket]
-		if !exists || bucket.ref != route.Ref ||
-			bucket.overlayVersion != c.primaryUnifiedOverlay.bucketVersion(
-				route.Bucket, router.Generation(),
-			) {
-			return false
-		}
-	}
-	return true
-}
-
-// matchesStable validates the complete immutable-ref vector without holding
-// the writer. Resident router handles are coherently sampled, and every primary
-// mutation advances its generation; equal generations before and after the
-// walk, plus pointer identity, prove that the vector did not change. The final
-// publication rechecks both under the writer.
-func (b *onlineIndexBuild) matchesStable(
-	c *Table,
-	router *storeio.ResidentPrimaryRouter,
-) (uint64, bool) {
-	if router == nil {
-		return 0, false
-	}
-	before := router.Generation()
-	if !b.matches(c, router) {
-		return 0, false
-	}
-	after := router.Generation()
-	return after, before == after && c.primaryRouter.Load() == router
 }
 
 func (c *Table) publishOnlineIndexLocked(
