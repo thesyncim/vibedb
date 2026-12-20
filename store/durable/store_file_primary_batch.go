@@ -330,7 +330,7 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 	// reader-visible. One kind-3 batch record covers the whole group with one
 	// sync; a device failure poisons and publishes nothing.
 	if err := c.journalBatchBeforePublishLocked(
-		staged.generation, c.batchJournalEntries,
+		staged.generation,
 	); err != nil {
 		c.unwindStagedPrimaryBatch(&staged)
 		return false, 0, err
@@ -346,7 +346,7 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 		// Buffered-visible deposits its already-published batch's redo record
 		// for the shared group sync after the writer is released.
 		target, ackErr := c.journalBatchDepositLocked(
-			staged.generation, c.batchJournalEntries,
+			staged.generation,
 		)
 		if ackErr != nil {
 			return true, 0, ackErr
@@ -961,7 +961,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		// An append window can now outlive the allocated journal. Reserve
 		// the record before overlay admission, while a checkpoint and replan
 		// are still safe. A later append failure poisons the writer.
-		if err := c.ensurePrimaryBatchJournalRoom(c.batchJournalEntries); err != nil {
+		if err := c.ensurePrimaryBatchJournalRoom(); err != nil {
 			return stagedPrimaryBatch{}, true, false, err
 		}
 	}
@@ -2072,6 +2072,7 @@ func (c *Table) preparePrimaryBatchExactOverlayDeltas(
 func (c *Table) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) error {
 	c.batchPrimaryLeaves = c.batchPrimaryLeaves[:0]
 	c.batchPrimaryMutations = c.batchPrimaryMutations[:0]
+	c.batchJournalPlan = storeio.RecoveryBatchPlan{}
 	c.batchJournalEntries = c.batchJournalEntries[:0]
 	c.batchOldRawArena = c.batchOldRawArena[:0]
 	if err := c.canonicalizePrimaryBatchValues(batch); err != nil {
@@ -2344,7 +2345,7 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 	if !conditional && !checkpointOnPressure {
 		// The indexed append lane may neither checkpoint nor grow the
 		// journal between proving the source and admitting its replacement.
-		plan, err := c.journal.PrepareBatch(c.batchJournalEntries)
+		plan, err := c.prepareJournalBatchLocked()
 		if err != nil {
 			return false, err
 		}
@@ -2360,7 +2361,7 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 			)
 		}
 	} else {
-		journalErr = c.ensurePrimaryBatchJournalRoom(c.batchJournalEntries)
+		journalErr = c.ensurePrimaryBatchJournalRoom()
 	}
 	if journalErr != nil {
 		return false, journalErr

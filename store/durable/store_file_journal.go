@@ -1607,34 +1607,35 @@ func (c *Table) journalDepositLocked(
 		return 0, nil
 	}
 	if !c.journal.Fits(len(key), len(value)) {
-		// No room for this record. Checkpoint folds every deferred mutation —
-		// including the one just published — into a durable root and recycles the
-		// journal. The mutation is durable afterwards without its own record.
-		if err := c.checkpointBufferedLocked(); err != nil {
-			return 0, err
-		}
-		c.automaticCheckpoints.Add(1)
-		c.chainAcks.Add(1)
-		return 0, nil
+		return c.checkpointDepositLocked()
 	}
 	before := c.journal.Cursor()
-	if _, err := c.journal.Append(kind, generation, key, value); err != nil {
+	_, err := c.journal.Append(kind, generation, key, value)
+	return c.finishDepositLocked(before, 1, err)
+}
+
+// The checkpoint includes the published mutation, so no sync ticket remains.
+func (c *Table) checkpointDepositLocked() (uint64, error) {
+	if err := c.checkpointBufferedLocked(); err != nil {
+		return 0, err
+	}
+	c.automaticCheckpoints.Add(1)
+	c.chainAcks.Add(1)
+	return 0, nil
+}
+
+func (c *Table) finishDepositLocked(before, mutations uint64, err error) (uint64, error) {
+	if err != nil {
 		if errors.Is(err, storeio.ErrRecoveryJournalFull) {
-			if cpErr := c.checkpointBufferedLocked(); cpErr != nil {
-				return 0, cpErr
-			}
-			c.automaticCheckpoints.Add(1)
-			c.chainAcks.Add(1)
-			return 0, nil
+			return c.checkpointDepositLocked()
 		}
-		// The raw checksummed body may have landed even when padding did not, so
-		// reopen may accept this record. Fail every waiter with unknown outcome.
+		// A checksummed body can survive a failed padding write.
 		poisoned := c.poisonJournalCommitOutcomeUnknown(err)
 		c.journalGroup.fail(poisoned)
 		return 0, poisoned
 	}
 	c.journalAcks.Add(1)
-	return c.journalGroup.depositBump(c.journal.Cursor()-before, 1), nil
+	return c.journalGroup.depositBump(c.journal.Cursor()-before, mutations), nil
 }
 
 // journalBeforePublishLocked is the journal-backed synchronous lane's
@@ -1666,6 +1667,10 @@ func (c *Table) journalBeforePublishLocked(
 	if _, err := c.journal.Append(kind, generation, key, value); err != nil {
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
+	return c.syncBeforePublishLocked(before, 1)
+}
+
+func (c *Table) syncBeforePublishLocked(before, mutations uint64) error {
 	bytes := c.journal.Cursor() - before
 	started := time.Now()
 	if err := c.journal.Sync(c.journalPowerSafe); err != nil {
@@ -1678,7 +1683,7 @@ func (c *Table) journalBeforePublishLocked(
 	c.journalAcks.Add(1)
 	c.journalStrictSyncs.Add(1)
 	c.journalStrictRecords.Add(1)
-	c.journalStrictMutations.Add(1)
+	c.journalStrictMutations.Add(mutations)
 	c.journalStrictBytes.Add(bytes)
 	c.journalStrictSyncNS.observe(syncNS)
 	return nil
@@ -1695,32 +1700,37 @@ func (c *Table) journalBeforePublishLocked(
 // the checksummed body and replay it atomically. It is a no-op for buffered-
 // visible (which journals its batch after publishing), during replay, and while
 // the lane is bypassed (journalBypassed).
-func (c *Table) journalBatchBeforePublishLocked(
-	generation uint64, entries []storeio.RecoveryBatchEntry,
-) error {
+func (c *Table) journalBatchBeforePublishLocked(generation uint64) error {
 	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
 		return nil
 	}
 	before := c.journal.Cursor()
-	if _, err := c.journal.AppendBatch(generation, entries); err != nil {
+	if err := c.appendJournalBatchLocked(generation); err != nil {
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
-	bytes := c.journal.Cursor() - before
-	started := time.Now()
-	if err := c.journal.Sync(c.journalPowerSafe); err != nil {
-		return c.poisonJournalCommitOutcomeUnknown(err)
+	return c.syncBeforePublishLocked(before, uint64(len(c.batchJournalEntries)))
+}
+
+// The writer resets the plan with the entries on every rebuild. Capacity
+// changes leave record sizing intact. The encoder still validates final bytes.
+func (c *Table) prepareJournalBatchLocked() (storeio.RecoveryBatchPlan, error) {
+	if c.batchJournalPlan.PaddedSize() == 0 {
+		plan, err := c.journal.PrepareBatch(c.batchJournalEntries)
+		if err != nil {
+			return plan, err
+		}
+		c.batchJournalPlan = plan
 	}
-	syncNS := uint64(time.Since(started))
-	if recoveryJournalPostSyncHook != nil {
-		recoveryJournalPostSyncHook()
+	return c.batchJournalPlan, nil
+}
+
+func (c *Table) appendJournalBatchLocked(generation uint64) error {
+	plan, err := c.prepareJournalBatchLocked()
+	if err != nil {
+		return err
 	}
-	c.journalAcks.Add(1)
-	c.journalStrictSyncs.Add(1)
-	c.journalStrictRecords.Add(1)
-	c.journalStrictMutations.Add(uint64(len(entries)))
-	c.journalStrictBytes.Add(bytes)
-	c.journalStrictSyncNS.observe(syncNS)
-	return nil
+	_, err = c.journal.AppendPreparedBatch(generation, c.batchJournalEntries, plan)
+	return err
 }
 
 // journalBatchDepositLocked is the buffered-visible lane's batch acknowledgement:
@@ -1733,30 +1743,13 @@ func (c *Table) journalBatchBeforePublishLocked(
 // recycles, after which the batch is durable without its own record (zero ticket
 // returned). The caller holds the writer and has already published the batch's
 // state.
-func (c *Table) journalBatchDepositLocked(
-	generation uint64, entries []storeio.RecoveryBatchEntry,
-) (uint64, error) {
+func (c *Table) journalBatchDepositLocked(generation uint64) (uint64, error) {
 	if !c.bufferedJournalAckLane() || c.journalReplaying {
 		return 0, nil
 	}
 	before := c.journal.Cursor()
-	if _, err := c.journal.AppendBatch(generation, entries); err != nil {
-		if errors.Is(err, storeio.ErrRecoveryJournalFull) {
-			if cpErr := c.checkpointBufferedLocked(); cpErr != nil {
-				return 0, cpErr
-			}
-			c.automaticCheckpoints.Add(1)
-			c.chainAcks.Add(1)
-			return 0, nil
-		}
-		poisoned := c.poisonJournalCommitOutcomeUnknown(err)
-		c.journalGroup.fail(poisoned)
-		return 0, poisoned
-	}
-	c.journalAcks.Add(1)
-	return c.journalGroup.depositBump(
-		c.journal.Cursor()-before, uint64(len(entries)),
-	), nil
+	err := c.appendJournalBatchLocked(generation)
+	return c.finishDepositLocked(before, uint64(len(c.batchJournalEntries)), err)
 }
 
 // ensurePrimaryBatchJournalRoom guarantees the whole batch record fits the
@@ -1766,21 +1759,19 @@ func (c *Table) journalBatchDepositLocked(
 // point-of-no-return append nor the buffered lane's post-publish append can meet
 // a full journal mid-commit. It is a no-op when no journal is configured and
 // while the sync lane is bypassed, which appends no record to make room for.
-func (c *Table) ensurePrimaryBatchJournalRoom(
-	entries []storeio.RecoveryBatchEntry,
-) error {
+func (c *Table) ensurePrimaryBatchJournalRoom() error {
 	if c.journalReplaying || c.journalBypassed() ||
 		!c.bufferedJournalAckLane() && !c.syncJournalLane() {
 		return nil
 	}
-	if c.journal.FitsBatch(entries) {
+	plan, err := c.prepareJournalBatchLocked()
+	if err != nil {
+		return err
+	}
+	if c.journal.PreparedBatchFits(plan) {
 		return nil
 	}
 	if c.bufferedJournalAckLane() {
-		plan, err := c.journal.PrepareBatch(entries)
-		if err != nil {
-			return err
-		}
 		if uint64(plan.PaddedSize()) > c.journal.MaxCapacity() {
 			// The buffered acknowledgement lane publishes before depositing its
 			// kind-3 record. An oversized record deliberately takes that deposit's
@@ -1790,10 +1781,6 @@ func (c *Table) ensurePrimaryBatchJournalRoom(
 		}
 	}
 	if c.syncJournalLane() {
-		plan, err := c.journal.PrepareBatch(entries)
-		if err != nil {
-			return err
-		}
 		if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
 			return err
 		}
@@ -1805,11 +1792,7 @@ func (c *Table) ensurePrimaryBatchJournalRoom(
 		return err
 	}
 	c.automaticCheckpoints.Add(1)
-	if c.syncJournalLane() && !c.journal.FitsBatch(entries) {
-		plan, err := c.journal.PrepareBatch(entries)
-		if err != nil {
-			return err
-		}
+	if c.syncJournalLane() && !c.journal.PreparedBatchFits(plan) {
 		if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
 			return err
 		}

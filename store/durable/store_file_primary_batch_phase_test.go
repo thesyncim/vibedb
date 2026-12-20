@@ -358,7 +358,7 @@ func TestPrimaryBatchPhaseManualRecomposeMatchesUpdate(t *testing.T) {
 		t.Fatalf("stage: %v", err)
 	}
 	if err := coll.journalBatchBeforePublishLocked(
-		staged.generation, coll.batchJournalEntries,
+		staged.generation,
 	); err != nil {
 		coll.unwindStagedPrimaryBatch(&staged)
 		coll.releaseFileWriteBatch(batch)
@@ -380,5 +380,65 @@ func TestPrimaryBatchPhaseManualRecomposeMatchesUpdate(t *testing.T) {
 		if got[k] != v {
 			t.Fatalf("content[%q]=%q, want %q", k, got[k], v)
 		}
+	}
+}
+
+func TestPrimaryBatchJournalPlanRebuilt(t *testing.T) {
+	for _, lane := range primaryBatchLanes() {
+		t.Run(lane.name, func(t *testing.T) {
+			c, f, _ := openPrimaryBatchStore(t, lane.options)
+			defer f.Close()
+			defer c.Close()
+			for _, n := range []int{4, 1, 3, 2} {
+				if err := c.Update(func(b *WriteBatch) error {
+					for i := range n {
+						if err := b.Put([]byte{byte('a' + i)}, []byte{'{', '"', 'n', '"', ':', byte('0' + n), '}'}); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !c.syncJournalLane() && !c.bufferedJournalAckLane() {
+					if c.batchJournalPlan.PaddedSize() != 0 {
+						t.Fatal("volatile batch prepared a journal record")
+					}
+					continue
+				}
+				want, err := c.journal.PrepareBatch(c.batchJournalEntries)
+				if err != nil || c.batchJournalPlan != want {
+					t.Fatal(n, c.batchJournalPlan, want, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkPrimaryBatchJournalSizing(b *testing.B) {
+	c, f, _ := openPrimaryBatchStore(b, syncPrimaryJournalTestOptions())
+	defer f.Close()
+	defer c.Close()
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	for i := range 256 {
+		c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{Kind: storeio.RecoveryRecordKindPut, Key: []byte{byte(i)}, Value: []byte(`{"n":1}`)})
+	}
+	for _, mode := range []string{"rescan", "reuse"} {
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				c.batchJournalPlan = storeio.RecoveryBatchPlan{}
+				if err := c.ensurePrimaryBatchJournalRoom(); err != nil {
+					b.Fatal(err)
+				}
+				if mode == "rescan" {
+					c.batchJournalPlan = storeio.RecoveryBatchPlan{}
+				}
+				if _, err := c.prepareJournalBatchLocked(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

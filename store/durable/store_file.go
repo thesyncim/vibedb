@@ -764,6 +764,7 @@ type Table struct {
 	batchPrimaryLeaves       []primaryBatchLeaf
 	batchPrimaryMutations    []primaryBatchMutation
 	batchJournalEntries      []storeio.RecoveryBatchEntry
+	batchJournalPlan         storeio.RecoveryBatchPlan // Valid only for the current writer-owned entries.
 	batchPrimaryAdmitted     []storeio.PageRef
 	batchPrimaryPrevVolatile []storeio.PageRef
 	// batchPrimaryOverflowVolatile and batchPrimaryOverflowDurable are the old

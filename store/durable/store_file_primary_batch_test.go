@@ -30,7 +30,7 @@ func primaryBatchLanes() []primaryBatchLane {
 }
 
 // openPrimaryBatchStore builds a seeded ordered-primary store and opens it.
-func openPrimaryBatchStore(t *testing.T, options Options) (*Table, *os.File, string) {
+func openPrimaryBatchStore(t testing.TB, options Options) (*Table, *os.File, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
