@@ -207,12 +207,11 @@ func (e *Executor) recoverInlineCoordinator(
 	switch reply.CoordinatorState {
 	case distributedtxn.CoordinatorStaging:
 		if missing != 0 {
-			ready, pulseErr := e.advanceRecoveryPulse(
-				ctx, coordinator, record.ID, reply.Revision, reply.RecoveryPulse,
-				record.RecoveryDeadline, profile,
+			ready, leaseErr := e.recoveryLeaseExpired(
+				ctx, coordinator, record.ID, reply.Revision, profile,
 			)
-			if pulseErr != nil || !ready {
-				return result, errors.Join(pulseErr, ErrRecoveryNotReady)
+			if leaseErr != nil || !ready {
+				return result, errors.Join(leaseErr, ErrRecoveryNotReady)
 			}
 			if err := e.abortTransaction(ctx, record.ID, &targets[0], targets, profile); err != nil {
 				return result, transactionAbortFailure(record.ID, nil, err)
@@ -360,12 +359,11 @@ func (e *Executor) recoverManifestCoordinator(
 	if err != nil {
 		if errors.Is(err, errRecoveryManifestIncomplete) &&
 			reply.CoordinatorState == distributedtxn.CoordinatorStaging {
-			ready, pulseErr := e.advanceRecoveryPulse(
-				ctx, coordinator, record.ID, reply.Revision, reply.RecoveryPulse,
-				record.RecoveryDeadline, profile,
+			ready, leaseErr := e.recoveryLeaseExpired(
+				ctx, coordinator, record.ID, reply.Revision, profile,
 			)
-			if pulseErr != nil || !ready {
-				return result, errors.Join(pulseErr, ErrRecoveryNotReady)
+			if leaseErr != nil || !ready {
+				return result, errors.Join(leaseErr, ErrRecoveryNotReady)
 			}
 			if abortErr := e.abortIncompleteRecoveryManifest(
 				ctx, coordinator, record.ID, profile,
@@ -411,12 +409,11 @@ func (e *Executor) recoverManifestCoordinator(
 	case distributedtxn.CoordinatorStaging:
 		if readSummary.missing != 0 || readSummary.aborted {
 			if readSummary.missing != 0 {
-				ready, pulseErr := e.advanceRecoveryPulse(
-					ctx, coordinator, record.ID, reply.Revision, reply.RecoveryPulse,
-					record.RecoveryDeadline, profile,
+				ready, leaseErr := e.recoveryLeaseExpired(
+					ctx, coordinator, record.ID, reply.Revision, profile,
 				)
-				if pulseErr != nil || !ready {
-					return result, errors.Join(pulseErr, ErrRecoveryNotReady)
+				if leaseErr != nil || !ready {
+					return result, errors.Join(leaseErr, ErrRecoveryNotReady)
 				}
 			}
 			if err := e.abortRecoveryManifest(
@@ -481,39 +478,33 @@ func (e *Executor) recoverManifestCoordinator(
 	return e.retireRecoveredCoordinator(ctx, coordinator, record.ID, 2, result, profile)
 }
 
-func (e *Executor) advanceRecoveryPulse(
+// recoveryLeaseExpired asks the coordinator's shard whether staging
+// coordinator id at revision outlived its recovery lease. The check writes
+// nothing, so a recoverer that finds the lease live leaves no trace and
+// retries on a later pass; an owner that keeps working renews the lease
+// with each step it journals. After expiry the recoverer aborts through the
+// ordinary coordinator transition, which still loses to an owner decision
+// that landed first.
+func (e *Executor) recoveryLeaseExpired(
 	ctx context.Context,
 	coordinator recoveryCoordinator,
 	id distributedtxn.ID,
 	revision uint64,
-	observed uint8,
-	limitValue int64,
 	profile Profile,
 ) (bool, error) {
-	if limitValue <= 0 || limitValue > int64(distributedtxn.MaxRecoveryPulses) ||
-		observed > uint8(limitValue) {
-		return false, ErrTransactionConflict
-	}
-	limit := uint8(limitValue)
-	if observed >= limit {
-		return true, nil
-	}
-	next := observed + 1
 	request := transactionRequest(
-		coordinator.call.req, profile, shardservice.TransactionPulseCoordinator,
+		coordinator.call.req, profile, shardservice.TransactionRecoveryLeaseCoordinator,
 		id, revision, nil,
 	)
-	request.Transaction.RecoveryPulse = next
 	response, err := e.transactionRoundTrip(ctx, coordinator.call.address, request, profile)
 	if err != nil {
 		return false, err
 	}
 	if response.Transaction.ID != id || response.Transaction.Revision != revision ||
-		response.Transaction.CoordinatorState != distributedtxn.CoordinatorStaging ||
-		response.Transaction.RecoveryPulse < next || response.Transaction.RecoveryPulse > limit {
+		response.Transaction.CoordinatorState != distributedtxn.CoordinatorStaging {
 		return false, ErrTransactionConflict
 	}
-	return response.Transaction.RecoveryPulse >= limit, nil
+	return response.Transaction.RecoveryExpired, nil
 }
 
 func manifestTargetCount(descriptor distributedtxn.ManifestDescriptor) int {

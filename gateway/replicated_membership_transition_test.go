@@ -193,7 +193,7 @@ func membershipTransitionSQLFixture(
 	}}
 	executor := &DurableSQLRequestExecutor{
 		planner: planner, data: replicated, requests: service,
-		recoveryPulses: 3, planningLeaseSpan: 64,
+		recoveryLease: time.Second, planningLeaseSpan: 64,
 	}
 	return executor, client, holder, fresh, ledger, pins, topology, key, tenant, queries
 }

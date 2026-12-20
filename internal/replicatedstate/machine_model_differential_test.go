@@ -1293,7 +1293,7 @@ func (d *machineModelDriver) txnBegin(id distributedtxn.ID, key, value string) [
 	}
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: binding.SchemaGeneration, RecoveryLease: 1,
 		Targets: []distributedtxn.TransactionTargetRef{{
 			Distribution:         []byte(binding.Distribution),
 			Shard:                []byte(binding.Shard),

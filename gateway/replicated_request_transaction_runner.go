@@ -950,7 +950,7 @@ func (progress *durableDistributedProgress) beginManifest(
 		record, err := distributedtxn.AppendManifestCoordinator(nil, distributedtxn.ManifestCoordinatorRecord{
 			ID: progress.execution.Recipe.Identity.ID, State: distributedtxn.CoordinatorStaging,
 			Revision: 1, CatalogGeneration: progress.execution.Recipe.CatalogGeneration,
-			RecoveryDeadline: progress.execution.Recipe.Identity.RecoveryDeadline, Manifest: descriptor,
+			RecoveryLease: progress.execution.Recipe.Identity.RecoveryLease, Manifest: descriptor,
 		})
 		if err != nil {
 			return err

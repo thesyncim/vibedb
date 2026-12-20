@@ -60,7 +60,7 @@ func fusedBeginCommand(
 	}
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
 		Targets: []distributedtxn.TransactionTargetRef{{
 			Distribution:         []byte(fixture.binding.Distribution),
 			Shard:                []byte(fixture.binding.Shard),

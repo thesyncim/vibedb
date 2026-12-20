@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -115,7 +114,7 @@ func newReplicatedDurableRuntime(
 	sql, err := gateway.NewDurableSQLRequestExecutor(gateway.DurableSQLRequestExecutorOptions{
 		LocalCommit: bindDirectCommitTenant(options.LocalCommit),
 		Planner:     options.Planner, ReplicatedData: options.Replicated, Requests: requests,
-		RecoveryPulseLimit:   distributedtxn.MaxRecoveryPulses,
+		RecoveryLease:        gateway.DefaultInteractiveTxnLease,
 		PlanningLeaseSpan:    requestledger.MaxPlanningLeaseSpan,
 		SingleTargetFastPath: true,
 	})

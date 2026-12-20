@@ -372,7 +372,7 @@ func appendDurableRequestLogicalHeader(raw []byte, recipeBytes uint64, program D
 	copy(raw[32:48], program.Identity.ID[:])
 	copy(raw[48:56], program.Identity.RetryHome[:])
 	binary.LittleEndian.PutUint64(raw[56:64], program.Identity.CatalogGeneration)
-	binary.LittleEndian.PutUint64(raw[64:72], uint64(program.Identity.RecoveryDeadline))
+	binary.LittleEndian.PutUint64(raw[64:72], uint64(program.Identity.RecoveryLease))
 	binary.LittleEndian.PutUint32(raw[72:76], program.Identity.CoordinatorOrdinal)
 	offset := 80
 	contract := program.Contract

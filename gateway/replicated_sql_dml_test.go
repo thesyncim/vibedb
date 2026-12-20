@@ -856,11 +856,11 @@ func TestRF3DistributedDMLZeroRowShortCircuitNoRaftProposals(t *testing.T) {
 		t.Fatal(err)
 	}
 	durableExec, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
-		Planner:            cluster.planner,
-		ReplicatedData:     cluster.data,
-		Requests:           service,
-		RecoveryPulseLimit: 3,
-		PlanningLeaseSpan:  64,
+		Planner:           cluster.planner,
+		ReplicatedData:    cluster.data,
+		Requests:          service,
+		RecoveryLease:     time.Second,
+		PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -888,12 +888,12 @@ func TestRF3DistributedDMLZeroRowShortCircuitNoRaftProposals(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reqKey := requestledger.RequestKey{
-				Scope:        requestledger.ScopeAuthenticated,
-				Principal:    requestledger.PrincipalID{0x51},
-				Request:      requestledger.RequestID{byte(i + 1)},
-				TenantDigest: requestledger.Digest(sha256.Sum256(tenant)),
-				IssuerEpoch:  1,
-				IssuerLane:   requestledger.IssuerLane{0x52},
+				Scope:          requestledger.ScopeAuthenticated,
+				Principal:      requestledger.PrincipalID{0x51},
+				Request:        requestledger.RequestID{byte(i + 1)},
+				TenantDigest:   requestledger.Digest(sha256.Sum256(tenant)),
+				IssuerEpoch:    1,
+				IssuerLane:     requestledger.IssuerLane{0x52},
 				IssuerSequence: uint64(i + 1),
 			}
 			res, execErr := durableExec.Execute(ctx, reqKey, tenant, []Query{tc.query})
@@ -1264,11 +1264,11 @@ func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	durableExec, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
-		Planner:            cluster.planner,
-		ReplicatedData:     cluster.data,
-		Requests:           service,
-		RecoveryPulseLimit: 3,
-		PlanningLeaseSpan:  64,
+		Planner:           cluster.planner,
+		ReplicatedData:    cluster.data,
+		Requests:          service,
+		RecoveryLease:     time.Second,
+		PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)

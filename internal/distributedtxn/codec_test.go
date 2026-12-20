@@ -24,7 +24,7 @@ func authorityWitness(value string) AuthorityWitness {
 func TestCoordinatorRoundTripAndBorrowing(t *testing.T) {
 	record := CoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1, CatalogGeneration: 9,
-		RecoveryDeadline: 3,
+		RecoveryLease: 3,
 		Targets: []TransactionTargetRef{
 			{Distribution: []byte("docs"), Shard: []byte("-80"), RoutingVersion: 7, AllocationGeneration: 2, OwnershipEpoch: 3, AuthorityWitness: authorityWitness("a"), MutationDigest: digest("a"), State: TargetStaged},
 			{Distribution: []byte("docs"), Shard: []byte("80-"), RoutingVersion: 7, AllocationGeneration: 4, OwnershipEpoch: 5, AuthorityWitness: authorityWitness("b"), MutationDigest: digest("b"), State: TargetStaged},

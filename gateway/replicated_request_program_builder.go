@@ -37,7 +37,7 @@ type DurableRequestLogicalProgramBuild struct {
 	Key                     DurableRequestLedgerKey
 	Tenant                  []byte
 	CatalogGeneration       uint64
-	RecoveryDeadline        int64
+	RecoveryLease           int64
 	PlanningLeaseSpan       uint64
 	PlanningLeaseGeneration uint64
 	PinEpoch                uint64
@@ -60,7 +60,7 @@ func BuildDurableRequestLogicalProgram(
 		!validReplicatedRoute(build.Home.borrowedRoute()) ||
 		len(build.Tenant) == 0 || len(build.Tenant) > replication.MaxIdentityBytes ||
 		requestledger.Digest(sha256.Sum256(build.Tenant)) != build.Key.RequestKey.TenantDigest ||
-		build.CatalogGeneration == 0 || build.RecoveryDeadline <= 0 ||
+		build.CatalogGeneration == 0 || build.RecoveryLease <= 0 ||
 		build.PlanningLeaseSpan == 0 || build.PlanningLeaseSpan > requestledger.MaxPlanningLeaseSpan ||
 		build.PlanningLeaseGeneration == 0 ||
 		build.PinEpoch == 0 || len(build.Targets) == 0 {
@@ -116,7 +116,7 @@ func BuildDurableRequestLogicalProgram(
 	program := DurableRequestLogicalProgram{
 		Identity: ReplicatedTransactionIdentity{
 			CatalogGeneration:  build.CatalogGeneration,
-			RecoveryDeadline:   build.RecoveryDeadline,
+			RecoveryLease:      build.RecoveryLease,
 			CoordinatorOrdinal: 0,
 		},
 		Tenant: bytes.Clone(build.Tenant), KeyDigest: replication.Digest(keyDigest),

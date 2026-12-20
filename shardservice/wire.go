@@ -63,11 +63,13 @@ const (
 	TransactionStageManifestCoordinator
 	TransactionStageManifestSegment
 	TransactionReadManifestSegment
-	TransactionPulseCoordinator
+	// TransactionRecoveryLeaseCoordinator reports whether a staging
+	// coordinator outlived its recovery lease. It writes nothing.
+	TransactionRecoveryLeaseCoordinator
 )
 
 func (op TransactionOperation) valid() bool {
-	return op >= TransactionStageCoordinator && op <= TransactionPulseCoordinator
+	return op >= TransactionStageCoordinator && op <= TransactionRecoveryLeaseCoordinator
 }
 
 func (op TransactionOperation) stages() bool {
@@ -91,10 +93,9 @@ func (op TransactionOperation) readsManifestSegment() bool {
 // operation uses ID and Revision; lookup permits Revision zero, while a state
 // transition requires an exact nonzero revision for compare-and-swap replay.
 type TransactionRequest struct {
-	Operation     TransactionOperation
-	ID            distributedtxn.ID
-	Revision      uint64
-	RecoveryPulse uint8
+	Operation TransactionOperation
+	ID        distributedtxn.ID
+	Revision  uint64
 	// SegmentIndex is populated only by TransactionReadManifestSegment. Stage
 	// requests obtain the canonical index from the checksummed VTM1 page.
 	SegmentIndex uint32
@@ -330,10 +331,13 @@ const (
 // TransactionReply reports the durable state observed after a transaction
 // command. Exactly one typed state is populated according to Role.
 type TransactionReply struct {
-	Role             TransactionRole
-	ID               distributedtxn.ID
-	Revision         uint64
-	RecoveryPulse    uint8
+	Role     TransactionRole
+	ID       distributedtxn.ID
+	Revision uint64
+	// RecoveryExpired answers TransactionRecoveryLeaseCoordinator: the
+	// staging coordinator outlived its recovery lease, so recovery may abort
+	// it. Every other reply leaves it false.
+	RecoveryExpired  bool
 	CoordinatorState distributedtxn.CoordinatorState
 	TargetState      distributedtxn.TargetState
 	RecordKind       TransactionRecordKind
@@ -348,7 +352,7 @@ type TransactionReply struct {
 // Equal compares the fixed state and optional byte-native recovery record.
 func (r TransactionReply) Equal(other TransactionReply) bool {
 	return r.Role == other.Role && r.ID == other.ID && r.Revision == other.Revision &&
-		r.RecoveryPulse == other.RecoveryPulse &&
+		r.RecoveryExpired == other.RecoveryExpired &&
 		r.CoordinatorState == other.CoordinatorState &&
 		r.TargetState == other.TargetState && r.RecordKind == other.RecordKind &&
 		r.SegmentIndex == other.SegmentIndex && bytes.Equal(r.Record, other.Record)

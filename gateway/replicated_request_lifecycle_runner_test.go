@@ -356,7 +356,7 @@ func lifecycleRunnerFixture(t testing.TB) (
 		Key: key, LogicalTarget: logical,
 		Identity: ReplicatedTransactionIdentity{
 			ID: [16]byte{7}, RetryHome: retry, CatalogGeneration: 7,
-			RecoveryDeadline: 1, CoordinatorOrdinal: 0,
+			RecoveryLease: 1, CoordinatorOrdinal: 0,
 		},
 		Tenant: tenant, PinID: head.PinID, CommandEpoch: 1, Step: step,
 		ExecutionPinRoute: physical.Route, ExecutionPinLease: lease,

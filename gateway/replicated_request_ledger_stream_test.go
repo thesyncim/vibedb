@@ -91,7 +91,7 @@ func durableLogicalStreamFixture(
 	}
 	program := DurableRequestLogicalProgram{
 		Identity: ReplicatedTransactionIdentity{
-			CatalogGeneration: 7, RecoveryDeadline: 9_000_000_000,
+			CatalogGeneration: 7, RecoveryLease: 9_000_000_000,
 			CoordinatorOrdinal: uint32(count / 2),
 		},
 		Contract: DurableRequestExecutionContract{
@@ -255,7 +255,7 @@ func TestDurableRequestLogicalPlanRejectsProgramPerturbation(t *testing.T) {
 	for _, mutate := range []func(*DurableRequestLogicalProgram){
 		func(value *DurableRequestLogicalProgram) { value.Tenant[0] ^= 1 },
 		func(value *DurableRequestLogicalProgram) { value.RequestDigest[0] ^= 1 },
-		func(value *DurableRequestLogicalProgram) { value.Identity.RecoveryDeadline++ },
+		func(value *DurableRequestLogicalProgram) { value.Identity.RecoveryLease++ },
 		func(value *DurableRequestLogicalProgram) { value.Identity.RetryHome[0] ^= 1 },
 		func(value *DurableRequestLogicalProgram) { value.Contract.TerminalSummaryDigest[0] ^= 1 },
 		func(value *DurableRequestLogicalProgram) { value.Contract.PlanBuildID[0] ^= 1 },

@@ -121,7 +121,7 @@ func TestDurableSQLMutationPressureCountsFusedAdmissionOnceAcrossRestartedRetry(
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +138,7 @@ func TestDurableSQLMutationPressureCountsFusedAdmissionOnceAcrossRestartedRetry(
 	}
 	executor, err = NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: restartedPlanner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 3, PlanningLeaseSpan: 64,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 64,
 	})
 	if err != nil {
 		t.Fatal(err)

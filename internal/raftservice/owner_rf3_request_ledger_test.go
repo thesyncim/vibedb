@@ -881,7 +881,7 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	}})
 	sql, err := gateway.NewDurableSQLRequestExecutor(gateway.DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: native, Requests: requests,
-		RecoveryPulseLimit: distributedtxn.MaxRecoveryPulses, PlanningLeaseSpan: 128,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 128,
 	})
 	if err != nil {
 		t.Fatal(err)

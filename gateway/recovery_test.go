@@ -102,7 +102,7 @@ func stageRecoveryTransaction(
 	coordinatorRecord, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
 		CatalogGeneration: snapshot.Generation(),
-		RecoveryDeadline:  1, Targets: refs,
+		RecoveryLease:     1, Targets: refs,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +305,7 @@ func newManifestRecoveryFixture(
 	}
 	record, err := distributedtxn.AppendManifestCoordinator(nil, distributedtxn.ManifestCoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: snapshot.Generation(), RecoveryDeadline: deadline,
+		CatalogGeneration: snapshot.Generation(), RecoveryLease: deadline,
 		Manifest: descriptor,
 	})
 	if err != nil {
@@ -340,10 +340,13 @@ func newManifestRecoveryFixture(
 type manifestRecoveryScript struct {
 	mu sync.Mutex
 
-	fixture         manifestRecoveryFixture
-	state           distributedtxn.CoordinatorState
-	revision        uint64
-	recoveryPulse   uint8
+	fixture  manifestRecoveryFixture
+	state    distributedtxn.CoordinatorState
+	revision uint64
+	// leaseChecks counts recovery lease checks; the lease reads expired
+	// from check expireAt on, standing in for the shard's clock.
+	leaseChecks     int
+	expireAt        int
 	missingPage     int
 	reorderFirst    bool
 	dropCommitOnce  bool
@@ -478,24 +481,23 @@ func (s *manifestRecoveryScript) respond(request *shardservice.ShardRequest) *sh
 		return manifestCoordinatorStatus(s.fixture, distributedtxn.CoordinatorCommitted, 2, false)
 	case shardservice.TransactionLookupCoordinator:
 		s.mu.Lock()
-		state, revision, pulse := s.state, s.revision, s.recoveryPulse
+		state, revision := s.state, s.revision
 		s.mu.Unlock()
-		response := manifestCoordinatorStatus(s.fixture, state, revision, true)
-		response.Transaction.RecoveryPulse = pulse
-		return response
-	case shardservice.TransactionPulseCoordinator:
+		return manifestCoordinatorStatus(s.fixture, state, revision, true)
+	case shardservice.TransactionRecoveryLeaseCoordinator:
 		s.mu.Lock()
-		if tx.Revision != s.revision || tx.RecoveryPulse != s.recoveryPulse+1 {
+		if tx.Revision != s.revision || s.state != distributedtxn.CoordinatorStaging {
 			s.mu.Unlock()
 			return shardservice.NewErrorResponse(
-				shardservice.ErrorTransactionConflict, "invalid recovery pulse",
+				shardservice.ErrorTransactionConflict, "stale recovery lease check",
 			)
 		}
-		s.recoveryPulse = tx.RecoveryPulse
-		state, revision, pulse := s.state, s.revision, s.recoveryPulse
+		s.leaseChecks++
+		expired := s.leaseChecks >= s.expireAt
+		state, revision := s.state, s.revision
 		s.mu.Unlock()
 		response := manifestCoordinatorStatus(s.fixture, state, revision, false)
-		response.Transaction.RecoveryPulse = pulse
+		response.Transaction.RecoveryExpired = expired
 		return response
 	case shardservice.TransactionAbortCoordinator:
 		s.mu.Lock()
@@ -593,7 +595,6 @@ func (s *manifestRecoveryScript) coordinatorResponse() recoveryCoordinator {
 	defer s.mu.Unlock()
 	coordinator := s.fixture.coordinator
 	coordinator.response = manifestCoordinatorStatus(s.fixture, s.state, s.revision, true)
-	coordinator.response.Transaction.RecoveryPulse = s.recoveryPulse
 	return coordinator
 }
 
@@ -653,10 +654,11 @@ func TestRecoveryManifestWalk4097UsesBoundedPagedArena(t *testing.T) {
 	script.check(t)
 }
 
-func TestRecoveryManifestMissingPageRequiresLogicalPulsesAcrossRestart(t *testing.T) {
+func TestRecoveryManifestMissingPageWaitsForLeaseExpiryAcrossRestart(t *testing.T) {
 	fixture := newManifestRecoveryFixture(t, 4097, distributedtxn.CoordinatorStaging, 3)
 	script := newManifestRecoveryScript(fixture, distributedtxn.CoordinatorStaging)
 	script.missingPage = 1
+	script.expireAt = 3
 	executor := script.executor()
 	result, err := executor.recoverManifestCoordinator(
 		t.Context(), fixture.snapshot, script.coordinatorResponse(), executor.profileFor(ClassAdmin),
@@ -671,7 +673,7 @@ func TestRecoveryManifestMissingPageRequiresLogicalPulsesAcrossRestart(t *testin
 		t.Context(), fixture.snapshot, script.coordinatorResponse(), executor.profileFor(ClassAdmin),
 	)
 	if !errors.Is(err, ErrRecoveryNotReady) || result.ID != fixture.id {
-		t.Fatalf("second logical pulse result=%+v err=%v", result, err)
+		t.Fatalf("second live lease check result=%+v err=%v", result, err)
 	}
 	script.mu.Lock()
 	script.dropRetireOnce = true

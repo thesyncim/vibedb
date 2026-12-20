@@ -141,7 +141,7 @@ func (reader *durableRequestRecipeStreamReader) resetAndReadHeader() error {
 	copy(reader.Identity.ID[:], recipe[32:48])
 	copy(reader.Identity.RetryHome[:], recipe[48:56])
 	reader.Identity.CatalogGeneration = binary.LittleEndian.Uint64(recipe[56:64])
-	reader.Identity.RecoveryDeadline = int64(binary.LittleEndian.Uint64(recipe[64:72]))
+	reader.Identity.RecoveryLease = int64(binary.LittleEndian.Uint64(recipe[64:72]))
 	reader.Identity.CoordinatorOrdinal = binary.LittleEndian.Uint32(recipe[72:76])
 	offset := 80
 	contract := &reader.Contract
@@ -237,7 +237,7 @@ func validDurableRequestStreamFixedContract(reader durableRequestRecipeStreamRea
 		identity.ID != durableRequestTransactionID(reader.KeyDigest, reader.RequestDigest) ||
 		identity.RetryHome == (replication.RetryHome{}) ||
 		identity.RetryHome != durableRequestRetryHome(reader.KeyDigest, identity.ID) ||
-		identity.CatalogGeneration == 0 || identity.RecoveryDeadline <= 0 ||
+		identity.CatalogGeneration == 0 || identity.RecoveryLease <= 0 ||
 		reader.KeyDigest == (replication.Digest{}) || reader.RequestID == (replication.ID128{}) ||
 		reader.RequestDigest == (replication.Digest{}) ||
 		contract.CatalogGeneration != identity.CatalogGeneration ||

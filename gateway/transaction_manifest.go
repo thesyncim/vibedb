@@ -50,7 +50,7 @@ func stageTransactionCoordinator(
 	manifest, err := distributedtxn.AppendManifestCoordinator(nil, distributedtxn.ManifestCoordinatorRecord{
 		ID: record.ID, State: record.State, Revision: record.Revision,
 		CatalogGeneration: record.CatalogGeneration,
-		RecoveryDeadline:  record.RecoveryDeadline,
+		RecoveryLease:     record.RecoveryLease,
 		Manifest:          descriptor,
 	})
 	if err != nil {

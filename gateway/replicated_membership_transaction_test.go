@@ -68,7 +68,7 @@ func TestMembershipStableTransactionFinishesAcrossLostResponsesAndReopen(t *test
 			}}}}
 			mutationDigest := transactionMutationDigest(batches)
 			payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
-				ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1, CatalogGeneration: 1, RecoveryDeadline: 3,
+				ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1, CatalogGeneration: 1, RecoveryLease: 3,
 				Targets: []distributedtxn.TransactionTargetRef{{Distribution: []byte(route.Distribution), Shard: []byte(route.Shard),
 					RoutingVersion: route.Command.RoutingVersion, AllocationGeneration: route.AllocationGeneration,
 					OwnershipEpoch: route.Command.OwnershipEpoch, AuthorityWitness: replicatedTransactionRouteAuthorityWitness(route, true),

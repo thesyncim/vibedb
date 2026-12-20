@@ -132,7 +132,7 @@ func newSharedTypedLedgerSQLExecutor(
 	}
 	executor, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: data, Requests: service,
-		RecoveryPulseLimit: 1, PlanningLeaseSpan: 1,
+		RecoveryLease: time.Second, PlanningLeaseSpan: 1,
 	})
 	if err != nil {
 		t.Fatal(err)

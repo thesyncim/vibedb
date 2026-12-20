@@ -35,9 +35,9 @@ var transactionMutationDigestDomain = [...]byte{
 var executionPinAuthorityDigestDomain = []byte("vibedb/execution-pin/catalog-authority\x00")
 
 const (
-	transactionCoordinatorEpoch       = uint64(1)
-	transactionTargetEpoch            = uint64(2)
-	transactionCoordinatorPulseTag    = uint64(1) << 62
+	transactionCoordinatorEpoch = uint64(1)
+	transactionTargetEpoch      = uint64(2)
+	// Tag 1<<62 was the retired recovery pulse's sequence slot.
 	transactionCoordinatorDecisionTag = uint64(2) << 62
 	transactionCoordinatorRetireTag   = uint64(3) << 62
 	transactionCoordinatorRevisionMax = uint64(1) << 62
@@ -1338,7 +1338,6 @@ type transactionControlMetadata struct {
 	expectedRevision uint64
 	mutationDigest   distributedtxn.Digest
 	manifestIndex    uint32
-	recoveryPulse    uint8
 	// paged marks a paged target's command. Its header digest is the page
 	// chain root, which no single command's batches hash to; the state
 	// machine extends the chain from each page's own digest instead.
@@ -1353,7 +1352,6 @@ func validatedTransactionControl(raw []byte) (transactionControlMetadata, error)
 		role:             distributedtxn.ReplicatedRole(raw[5]),
 		operation:        distributedtxn.ReplicatedOperation(raw[6]),
 		expectedRevision: binary.LittleEndian.Uint64(raw[24:32]),
-		recoveryPulse:    raw[121],
 	}
 	copy(control.id[:], raw[32:48])
 	copy(control.mutationDigest[:], raw[88:120])
@@ -1423,8 +1421,6 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 			return 0, semantic("transaction coordinator revision")
 		}
 		return transactionCoordinatorDecisionTag | control.expectedRevision, nil
-	case distributedtxn.ReplicatedPulseCoordinator:
-		return transactionCoordinatorPulseTag | uint64(control.recoveryPulse), nil
 	case distributedtxn.ReplicatedRetireCoordinator:
 		if control.expectedRevision >= transactionCoordinatorRevisionMax {
 			return 0, semantic("transaction coordinator revision")

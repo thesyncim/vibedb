@@ -290,8 +290,8 @@ staged before something durable can drive its abort.
   coordinator creation with its own group's prepare. For a paged own
   target it carries page 0 in stage-only form. The coordinator record
   and the staged page 0 become durable in one entry. The later pages and
-  the final prepare follow on the same group. The existing recovery
-  pulses and abort reach a staged own target as they reach a prepared
+  the final prepare follow on the same group. Recovery lease
+  checks and abort reach a staged own target as they reach a prepared
   one.
 - **Other targets.** They are staged only after the coordinator record
   exists, as today. A target that is staged but not prepared is still
@@ -469,11 +469,11 @@ prepare timestamp, keep working.
 ## Compatibility
 
 vibedb is unreleased, so the new operations ship ungated, as
-`ReplicatedPulseCoordinator` did (e5beeb42a): a cluster restarts onto one
+the retired `ReplicatedPulseCoordinator` did (e5beeb42a): a cluster restarts onto one
 binary. There are no old replicas to protect.
 
 - The new operations take the next free codes after
-  `ReplicatedPulseCoordinator` (20, 21, 22). The paged flag is byte 10
+  the retired `ReplicatedPulseCoordinator` slot (20, 21, 22). The paged flag is byte 10
   of the VTRC header; an unpaged command keeps it zero, so its bytes,
   digest and client sequence are unchanged.
 - `TargetReleasing` is appended after `TargetReleased` (value 6).

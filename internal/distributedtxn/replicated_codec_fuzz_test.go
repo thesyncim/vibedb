@@ -21,7 +21,7 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 	descriptor, pages := buildManifest(f, 4)
 	manifestCoordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: descriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: descriptor,
 	})
 	if err != nil {
 		f.Fatal(err)
@@ -36,7 +36,7 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 	wideDescriptor, widePages := buildManifest(f, 4097)
 	wideCoordinator, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: testID(), State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 9, RecoveryDeadline: 100, Manifest: wideDescriptor,
+		CatalogGeneration: 9, RecoveryLease: 100, Manifest: wideDescriptor,
 	})
 	if err != nil {
 		f.Fatal(err)

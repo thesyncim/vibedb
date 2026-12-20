@@ -66,7 +66,7 @@ func assertManifestCreationCorruptionRejected(
 		if err != nil {
 			t.Fatal(err)
 		}
-		record.RecoveryDeadline++
+		record.RecoveryLease++
 		altered, err := distributedtxn.AppendManifestCoordinator(nil, record)
 		if err != nil {
 			t.Fatal(err)

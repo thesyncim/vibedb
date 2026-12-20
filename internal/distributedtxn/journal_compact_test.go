@@ -18,7 +18,7 @@ func TestJournalCompactReclaimsRetiredManifestAndReopensExact(t *testing.T) {
 	coordinatorID := journalID(171)
 	coordinatorRaw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: coordinatorID, State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 11, RecoveryDeadline: 99, Manifest: descriptor,
+		CatalogGeneration: 11, RecoveryLease: 99, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +261,7 @@ func TestJournalCompactMultipleCyclesWithMixedActiveAndPrunedTombstones(t *testi
 	activeCoordID := journalID(61)
 	activeCoordRaw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: activeCoordID, State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 17, RecoveryDeadline: 123, Manifest: descriptor,
+		CatalogGeneration: 17, RecoveryLease: 123, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +377,7 @@ func TestJournalCompactPreservesActiveManifestContinuation(t *testing.T) {
 	id := journalID(231)
 	raw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
 		ID: id, State: CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 17, RecoveryDeadline: 123, Manifest: descriptor,
+		CatalogGeneration: 17, RecoveryLease: 123, Manifest: descriptor,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -444,52 +444,5 @@ func TestJournalCompactPreservesActiveManifestContinuation(t *testing.T) {
 	}
 	if err = reader.Seal(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestJournalCompactPreservesCoordinatorRecoveryPulse(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "transactions.vtj")
-	id := journalID(241)
-	j, err := OpenJournal(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = j.StageCoordinator(journalCoordinator(t, id)); err != nil {
-		t.Fatal(err)
-	}
-	for pulse := uint8(1); pulse <= 2; pulse++ {
-		if _, err = j.PulseCoordinator(id, 1, pulse); err != nil {
-			t.Fatalf("pulse %d: %v", pulse, err)
-		}
-	}
-	wantUsage := j.Usage()
-	if opportunity := j.CompactionOpportunity(); opportunity.CompactedBytes == 0 {
-		t.Fatalf("compaction opportunity = %+v", opportunity)
-	}
-	if err = j.Compact(); err != nil {
-		t.Fatal(err)
-	}
-	if got := j.Usage(); got != wantUsage {
-		t.Fatalf("compacted usage = %+v, want %+v", got, wantUsage)
-	}
-	if err = j.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	j, err = OpenJournal(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer j.Close()
-	status, found := j.CoordinatorStatus(id)
-	if !found || status.Revision != 1 || status.CoordinatorState != CoordinatorStaging ||
-		status.RecoveryPulse != 2 {
-		t.Fatalf("reopened status = %+v, found=%v", status, found)
-	}
-	if got := j.Usage(); got != wantUsage {
-		t.Fatalf("reopened usage = %+v, want %+v", got, wantUsage)
-	}
-	if status, err = j.PulseCoordinator(id, 1, 3); err != nil || status.RecoveryPulse != 3 {
-		t.Fatalf("continued pulse = %+v, %v", status, err)
 	}
 }
