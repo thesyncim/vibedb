@@ -93,7 +93,7 @@ func TestAutocommitStreamWideRelations(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.bytes = 4 << 20
-	for _, sql := range []string{"SELECT v FROM messages WHERE n<501 UNION ALL SELECT v FROM messages WHERE n>=501", "SELECT DISTINCT v FROM messages", "SELECT v FROM (SELECT v FROM messages) AS x", "WITH x AS (SELECT v FROM messages) SELECT v FROM x"} {
+	for _, sql := range []string{"SELECT v FROM messages WHERE n<501 UNION ALL SELECT v FROM messages WHERE n>=501", "SELECT DISTINCT v FROM messages", "SELECT DISTINCT v FROM messages ORDER BY v DESC", "SELECT v FROM (SELECT v FROM messages) AS x", "WITH x AS (SELECT v FROM messages) SELECT v FROM x"} {
 		t.Run(sql, func(t *testing.T) {
 			st, err := s.Prepare(ctx, sql)
 			if err != nil {

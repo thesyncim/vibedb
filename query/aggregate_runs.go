@@ -50,6 +50,11 @@ func (r *groupPageStream) beginBatch() {
 	if b == nil {
 		b = new(groupBatch)
 	}
+	// Group keys determine equality in phase zero. After reduction, each
+	// group has a unique ordinal and the result comparator may order it.
+	if m.phase == 1 {
+		b.heap.order = r.order
+	}
 	m.batch[m.phase] = b
 }
 
@@ -90,7 +95,7 @@ func (b *groupBatch) release(phase int) error {
 	b.used, b.live = 0, 0
 	clear(b.runs[:])
 	clear(b.heads[:])
-	b.heap.items = nil
+	b.heap = groupHeap{}
 	if cap(b.frame) > 4096 {
 		b.frame = nil
 	}
@@ -199,6 +204,7 @@ func (b *groupBatch) promote(m *spillManager) error {
 		}
 	}
 	next := b.next
+	next.heap.order = b.heap.order
 	if err := next.prepare(m.dir); err != nil {
 		return err
 	}

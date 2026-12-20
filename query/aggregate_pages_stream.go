@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 
 	"github.com/thesyncim/vibedb/store"
 )
@@ -14,6 +15,7 @@ import (
 func (a *AggregatePages) EnableGroupSpill() { a.stream = true }
 
 type groupPageStream struct {
+	order   *plan
 	manager spillManager
 	first   uint64
 	target  int64
@@ -67,10 +69,14 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 }
 
 // A key-ordered merge resolves duplicates. Re-key the resulting groups by
-// their first input ordinal for a second bounded sort, preserving the order
+// their unique first input ordinal before sorting by ORDER BY or input order,
+// preserving the order
 // used by the in-memory executor even when the cursor spills.
 func (r *groupPageStream) start(g *pageGroups) error {
 	if r.manager.batch[0] == nil {
+		if r.order != nil {
+			slices.SortFunc(g.groups, r.order.compareFileGroups)
+		}
 		return nil
 	}
 	if err := r.flush(g, nil); err != nil {

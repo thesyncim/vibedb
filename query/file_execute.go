@@ -3513,7 +3513,11 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if err := cancellationError(s.cancel); err != nil {
 		return spillRun{}, err
 	}
-	slices.SortFunc(groups, func(a, b fileGroup) int { return strings.Compare(a.key, b.key) })
+	if b := s.batch[s.phase]; b != nil && b.heap.order != nil {
+		slices.SortFunc(groups, b.heap.order.compareFileGroups)
+	} else {
+		slices.SortFunc(groups, func(a, b fileGroup) int { return strings.Compare(a.key, b.key) })
+	}
 	if err := cancellationError(s.cancel); err != nil {
 		return spillRun{}, err
 	}
@@ -3819,12 +3823,20 @@ func (c *groupCursor) next() error {
 	return err
 }
 
-type groupHeap struct{ items []*groupCursor }
+type groupHeap struct {
+	items []*groupCursor
+	order *plan
+}
 
-func (h groupHeap) Len() int           { return len(h.items) }
-func (h groupHeap) Less(i, j int) bool { return h.items[i].group.key < h.items[j].group.key }
-func (h groupHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
-func (h *groupHeap) Push(x any)        { h.items = append(h.items, x.(*groupCursor)) }
+func (h groupHeap) Len() int { return len(h.items) }
+func (h groupHeap) Less(i, j int) bool {
+	if h.order != nil {
+		return h.order.compareFileGroups(h.items[i].group, h.items[j].group) < 0
+	}
+	return h.items[i].group.key < h.items[j].group.key
+}
+func (h groupHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *groupHeap) Push(x any)   { h.items = append(h.items, x.(*groupCursor)) }
 func (h *groupHeap) Pop() any {
 	n := len(h.items) - 1
 	x := h.items[n]

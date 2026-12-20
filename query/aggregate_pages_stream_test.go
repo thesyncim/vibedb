@@ -438,3 +438,144 @@ func TestPagedDistinctKeyOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestOrderedDistinctPages(t *testing.T) {
+	s, err := PrepareStatement("SELECT DISTINCT g, n FROM docs ORDER BY n DESC, g ASC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	for _, budget := range []int64{0, 1024} {
+		var e Exec
+		e.Options.IntermediateBytes = budget
+		e.Options.SpillDirectory = t.TempDir()
+		var a AggregatePages
+		a.EnableGroupSpill()
+		var seg store.Segment
+		for i := range 512 {
+			if _, err := seg.Append([]byte(fmt.Sprintf(`{"g":%d,"n":%d}`, i/2%128, i%2))); err != nil {
+				t.Fatal(err)
+			}
+			if seg.Len() == 32 {
+				if err := a.Add(s, &e, &seg, nil); err != nil {
+					t.Fatal(err)
+				}
+				seg.Reset()
+			}
+		}
+		seen := 0
+		for {
+			c, ok, err := a.Next(s, &e, &seg, nil, 13)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			for c.Next() {
+				if string(c.Cell(0).JSON()) != fmt.Sprint(seen%128) || string(c.Cell(1).JSON()) != fmt.Sprint(1-seen/128) {
+					t.Fatalf("budget %d row %d got %s %s", budget, seen, c.Cell(0).JSON(), c.Cell(1).JSON())
+				}
+				seen++
+			}
+		}
+		if seen != 256 || (e.Stats.SpillRuns > 0) != (budget != 0) {
+			t.Fatal(seen, e.Stats)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.Release()
+	}
+}
+
+func TestOrderedDistinctTieReuse(t *testing.T) {
+	s, err := PrepareStatement("SELECT DISTINCT g, n FROM docs ORDER BY n DESC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	var e Exec
+	defer e.Release()
+	var a AggregatePages
+	defer a.Close()
+	e.Options.SpillDirectory = t.TempDir()
+	const size = 1152
+	for _, mode := range []string{"quota", "finish", "spill"} {
+		var seg store.Segment
+		if mode != "finish" {
+			a.EnableGroupSpill()
+			e.Options.IntermediateBytes = 512
+		} else {
+			e.Options.IntermediateBytes = 0
+		}
+		e.Options.SpillBytes = 0
+		if mode == "quota" {
+			e.Options.SpillBytes = 4096
+		}
+		for i := range size * 2 {
+			if _, err := seg.Append([]byte(fmt.Sprintf(`{"g":%d,"n":%d}`, size-1-i%size, i%2))); err != nil {
+				t.Fatal(err)
+			}
+			if seg.Len() == 32 {
+				err = a.Add(s, &e, &seg, nil)
+				seg.Reset()
+				if err != nil {
+					break
+				}
+			}
+		}
+		if mode == "quota" {
+			if !errors.Is(err, ErrSpillBudget) {
+				t.Fatal(err)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := 0
+			check := func(c Cursor) {
+				for c.Next() {
+					g, _ := c.Cell(0).Int64()
+					n, _ := c.Cell(1).Int64()
+					if g != int64(size-2-2*(seen%(size/2))+seen/(size/2)) || n != int64(1-seen/(size/2)) {
+						t.Fatalf("%s at %d got %d,%d", mode, seen, g, n)
+					}
+					seen++
+				}
+			}
+			if mode == "finish" {
+				c, err := a.Finish(s, &e, &seg, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(c)
+			} else {
+				for {
+					c, ok, err := a.Next(s, &e, &seg, nil, 19)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !ok {
+						break
+					}
+					check(c)
+				}
+				for _, batch := range a.reader.manager.batch {
+					if batch == nil || batch.next == nil {
+						t.Fatal("missing merge levels")
+					}
+				}
+			}
+			if seen != size {
+				t.Fatal(seen)
+			}
+		}
+		if err = a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if a.grouped != nil && a.grouped.stream.order != nil {
+			t.Fatal("retained order after close")
+		}
+	}
+}

@@ -18,8 +18,13 @@ func (s *Statement) CanPageAggregate() bool {
 	t := s.tree
 	if t.With != nil || t.Set != nil || t.Extensions != nil || (t.Distinct && !t.DistinctGrouped) || t.LockMode != sqlast.RowLockNone ||
 		len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Query != nil ||
-		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Offset != nil || t.Limit != nil || t.Correlation != nil || s.RequiresCatalog() {
+		len(t.Windows) != 0 || len(t.OrderBy) != 0 && !t.DistinctGrouped || t.Offset != nil || t.Limit != nil || t.Correlation != nil || s.RequiresCatalog() {
 		return false
+	}
+	for _, term := range t.OrderBy {
+		if term.Scalar != nil {
+			return false
+		}
 	}
 	hasAggregate := false
 	for _, col := range t.Columns {
@@ -210,6 +215,9 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 			}
 			a.reader = &a.grouped.stream
 			a.reader.target = target
+			if len(p.order) != 0 {
+				a.reader.order = p
+			}
 			// Key-only groups have no accumulator payload in memory or on disk.
 			cols := p.columns
 			if !p.hasAggregate {

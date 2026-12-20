@@ -44,7 +44,7 @@ func streamSelectEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bo
 	if tree.From[0].Kind != sqlast.RelationTable || tree.From[0].Query != nil || compiled.RequiresCatalog() {
 		return false
 	}
-	if len(tree.OrderBy) != 0 {
+	if len(tree.OrderBy) != 0 && !compiled.CanPageAggregate() {
 		return streamOrderEligible(tree, compiled)
 	}
 	if compiled.CanPageAggregate() {
@@ -228,7 +228,7 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	if s.streamBuffers == nil {
 		s.streamBuffers = streamBufferPool.Get().(*streamBuffers)
 	}
-	if len(p.tree.From) == 1 && len(p.tree.OrderBy) == 0 && !p.compiled.CanPageWindow() {
+	if len(p.tree.From) == 1 && (len(p.tree.OrderBy) == 0 || p.compiled.CanPageAggregate()) && !p.compiled.CanPageWindow() {
 		if p.compiled.CanPageAggregate() {
 			s.aggregate = &s.reduction
 			if len(p.tree.GroupBy) != 0 {
@@ -315,7 +315,7 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 	if len(s.stmt.tree.From) > 1 {
 		return s.nextJoin()
 	}
-	if len(s.stmt.tree.OrderBy) > 0 {
+	if len(s.stmt.tree.OrderBy) > 0 && s.aggregate == nil {
 		return s.nextOrder()
 	}
 	if s.aggregate != nil && s.evaluated && len(s.stmt.tree.GroupBy) != 0 {

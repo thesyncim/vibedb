@@ -99,6 +99,10 @@ func BenchmarkDistributedStreamGroup(b *testing.B) {
 func BenchmarkDistributedStreamGroupWarm(b *testing.B) {
 	benchmarkDistributedStreamGroup(b, true, streamedGroupsSQL)
 }
+func BenchmarkDistributedStreamOrderedDistinct(b *testing.B) {
+	benchmarkDistributedStreamGroup(b, true, "SELECT DISTINCT n FROM messages ORDER BY n DESC")
+}
+
 func BenchmarkDistributedStreamDistinct(b *testing.B) {
 	benchmarkDistributedStreamGroup(b, true, "SELECT DISTINCT n FROM messages")
 }
