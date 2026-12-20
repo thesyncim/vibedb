@@ -158,6 +158,13 @@ Outside a transaction, a session can reuse its last direct `SELECT`.
 Identical SQL binds fresh arguments. Use `Prepare` if you alternate
 between queries. See [reuse thresholds](go-sql.md#values-and-limits).
 
+For short `INSERT`, `UPDATE` and `DELETE` calls outside a transaction,
+`Exec` can reuse parser and statement storage. It still parses and checks
+the SQL each time. Use `Prepare` to skip that work on repeated writes.
+Each session keeps at most one write workspace. SQL over 2 KiB bypasses
+reuse, and the session discards parsers whose measured storage exceeds
+64 KiB. These thresholds do not limit statement size.
+
 ## In-memory limits
 
 Memory sessions support joins, views, sequences, transactions and

@@ -138,15 +138,16 @@ type TxOptions struct {
 type Session struct {
 	// Native sessions never expose a driver.Tx handle, so one transaction
 	// shell can serve successive BEGINs without reviving a stale handle.
-	nativeTx   *tx
-	beginCtx   cooperativeContext
-	conn       *conn
-	state      SessionState
-	prepared   map[*Prepared]struct{}
-	current    *Cursor
-	lastRead   *Prepared
-	lastSQL    []byte
-	readCancel *readCancel
+	nativeTx     *tx
+	beginCtx     cooperativeContext
+	conn         *conn
+	state        SessionState
+	prepared     map[*Prepared]struct{}
+	current      *Cursor
+	lastRead     *Prepared
+	lastSQL      []byte
+	readCancel   *readCancel
+	writeScratch *mutationScratch
 }
 
 // State reports the session's transaction/lifecycle state.
@@ -615,6 +616,7 @@ func (s *Session) Close() error {
 		}
 	}
 	s.lastRead, s.lastSQL = nil, nil
+	s.writeScratch = nil
 	for prepared := range s.prepared {
 		if err := prepared.Close(); err != nil {
 			errs = append(errs, err)
@@ -1762,6 +1764,14 @@ func runtimeArgumentBytes(value any) int {
 // Exec runs one statement without rows. Prepare once and use Prepared.Exec
 // in a loop to reuse the compiled statement and argument storage.
 func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, error) {
+	if s != nil && s.state == SessionIdle && len(text) <= 2048 && mutationPrefix(text) {
+		if err := s.ready(ctx); err != nil {
+			return Result{}, s.fail(err)
+		}
+		if c := s.conn; c.db == nil || c.db.wasmFuncs == nil || c.db.wasmFuncs.Count() == 0 {
+			return s.execMutation(ctx, text, args)
+		}
+	}
 	p, err := s.Prepare(ctx, text)
 	if err != nil {
 		return Result{}, err

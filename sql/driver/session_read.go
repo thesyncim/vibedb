@@ -79,14 +79,7 @@ func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, erro
 	// retirement. Failed or non-reusable preparations drop the buffer.
 	owned = append(owned, text...)
 	text = byteview.String(owned)
-	if ctx.Done() != nil || c.exec.Options.Cancel != nil {
-		if s.readCancel == nil {
-			hook := new(readCancel)
-			hook.check = hook.canceled
-			s.readCancel = hook
-		}
-		reuse.hook = s.readCancel
-	}
+	reuse.hook = s.parserHook(ctx)
 	before := pinnedLayoutToken(c)
 	st, err := c.prepareWithParser(ctx, text, false, nil, &reuse)
 	if err != nil {
@@ -134,4 +127,17 @@ func plainTableRead(sel *sqlast.SelectStmt) bool {
 		}
 	}
 	return true
+}
+
+func (s *Session) parserHook(ctx context.Context) *readCancel {
+	c := s.conn
+	if ctx.Done() != nil || c.exec.Options.Cancel != nil {
+		if s.readCancel == nil {
+			hook := new(readCancel)
+			hook.check = hook.canceled
+			s.readCancel = hook
+		}
+		return s.readCancel
+	}
+	return nil
 }

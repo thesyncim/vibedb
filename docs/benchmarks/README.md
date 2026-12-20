@@ -296,6 +296,19 @@ for the lifetime of a candidate. In three separate 1,000-advance runs,
 `BenchmarkRetireClaimPoll/advance` measured a median of 6.295 µs, 0 B/op
 and 0 allocations/op with the poll open.
 
+Short one-off writes can also reuse parser storage. We repeated the
+restart benchmark against 91b5537b6 on the same machine. Each row gives
+the median of three interleaved runs per build.
+
+| Advances per run | Before | With parser reuse | Bytes/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 3,000 | 31.843 µs | 32.162 µs | 44,523 → 28,144 | 183 → 166 |
+| 10,000 | 38.791 µs | 37.672 µs | 44,513 → 28,129 | 183 → 166 |
+
+Allocation traffic fell about 37%. Timing varied in both directions.
+These runs reuse a session across poll restarts. A new process starts
+with empty parser storage.
+
 `BenchmarkVoterJournal` in `./cmd/vibedb` measures a 72-byte slot
 write and file sync on each standby advance. Three runs of 100 advances
 on an M4 Max (macOS arm64, two Go processors) measured a median of
