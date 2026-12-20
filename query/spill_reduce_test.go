@@ -76,7 +76,7 @@ func BenchmarkSpillReductionMetadata(b *testing.B) {
 }
 
 func TestSpillMergedFrameOwnership(t *testing.T) {
-	p := &plan{columns: make([]planColumn, 1), order: []planOrder{{dir: Asc}}}
+	p := &plan{headers: []string{"v"}, columns: make([]planColumn, 1), order: []planOrder{{dir: Asc}}}
 	m := newSpillManager(t.TempDir(), nil, p.columns, 0, nil, -1, nil)
 	defer m.cleanup()
 	var runs []spillRun
@@ -103,13 +103,18 @@ func TestSpillMergedFrameOwnership(t *testing.T) {
 	}
 	var result Result
 	result.beginResultBudget(601, 1<<20)
-	rows, err := m.readMergedRows(p, &result, []spillRun{merged}, -1, nil)
-	if err != nil || len(rows) != 600 {
-		t.Fatal(len(rows), err)
+	if err = m.readMergedRows(p, &result, []spillRun{merged}, 600); err != nil || result.RowCount != 600 {
+		t.Fatal(result.RowCount, err)
 	}
-	for i, row := range rows {
-		if row.ordinal != uint64(i) || row.values[0].sval != value(i) || row.order[0].sval != fmt.Sprintf("%06d", i) {
+	for i, cell := range result.Columns[0].Cells {
+		if v, ok := cell.Text(); !ok || v != value(i) {
 			t.Fatal("overwritten row", i)
+		}
+	}
+	for _, n := range []int{599, 601} {
+		result.beginResultBudget(601, 1<<20)
+		if err := m.readMergedRows(p, &result, []spillRun{merged}, n); err != ErrSpillCorrupt {
+			t.Fatal(n, err)
 		}
 	}
 }

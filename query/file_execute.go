@@ -1275,6 +1275,14 @@ func (p *plan) runFileSnapshotBatched(
 				part.rows = part.rows[:min(len(part.rows), p.limit-orderedRows)]
 				orderedRows += len(part.rows)
 			}
+			if len(p.order) != 0 {
+				if len(part.rows) > math.MaxInt-resultRows {
+					firstErr = e.Result.resultByteBudgetError(math.MaxInt, math.MaxInt64)
+					cancel()
+					return
+				}
+				resultRows += len(part.rows)
+			}
 			rows = append(rows, part.rows...)
 			if orderedLimit && orderedRows == p.limit {
 				limitReached = true
@@ -1486,14 +1494,9 @@ func (p *plan) runFileSnapshotBatched(
 			if err != nil {
 				return result, stats, err
 			}
-			rows, err = spills.readMergedRows(
-				p, &result, rowRuns, p.resultLimit(), rows[:0],
-			)
-			if err != nil {
-				clear(rows)
-				e.file.rows = rows[:0]
-				return result, stats, err
-			}
+			e.file.rows = rows[:0]
+			err = spills.readMergedRows(p, &result, rowRuns, resultRows)
+			return result, stats, err
 		} else if len(p.order) != 0 {
 			if limit := p.resultLimit(); limit >= 0 && limit < len(rows) {
 				top, topErr := topNFuncCancelable(rows, limit, e.Options.Cancel, p.compareFileRows)
@@ -2535,16 +2538,22 @@ func (p *plan) fileRowResultInto(result Result, rows []fileRow, cancel *CancelFl
 		if err := cancellationCheckpoint(cancel, row); err != nil {
 			return result, err
 		}
-		for col := range p.columns {
-			cell := cellFromScalar(rows[row].values[col])
-			if err := result.admitResultCell(cell); err != nil {
-				return result, err
-			}
-			cell = result.ownFileCell(cell)
-			result.Columns[col].Cells[row] = cell
+		if err := result.fillFileRow(row, rows[row]); err != nil {
+			return result, err
 		}
 	}
 	return result, nil
+}
+
+func (result *Result) fillFileRow(row int, src fileRow) error {
+	for col := range result.Columns {
+		cell := cellFromScalar(src.values[col])
+		if err := result.admitResultCell(cell); err != nil {
+			return err
+		}
+		result.Columns[col].Cells[row] = result.ownFileCell(cell)
+	}
+	return nil
 }
 
 func (p *plan) fileGroupResultInto(
@@ -3623,35 +3632,21 @@ func takeSpillSpan[T any](tail *[]T, n, size int) []T {
 	return out
 }
 
-func (c *rowCursor) next() error { return c.advance(nil, false) }
+func (c *rowCursor) next() error { return c.advance(false) }
 
-func (c *rowCursor) advance(dst *spillResultStorage, borrow bool) error {
+func (c *rowCursor) advance(borrow bool) error {
 	frame, err := c.fr.readFrame()
 	if err != nil {
 		return spillDecodeError(err)
 	}
 	cols, order := len(c.p.columns), len(c.p.order)
-	var heads []scalar
-	switch {
-	case borrow:
-		// The merge drained the previous frame before advancing. Its
-		// contiguous scalar headers can now be overwritten.
-		heads = c.row.values[:cols+order]
-	case dst != nil:
-		raw := takeSpillSpan(&dst.frames, len(frame), 16<<10)
-		copy(raw, frame)
-		frame = raw
-		heads = takeSpillSpan(&dst.heads, cols+order, 256)
-	default:
+	if borrow {
+		// The merge consumed the previous frame before advancing.
+		c.row, err = decodeSpillRowInto(frame, c.row.values[:cols+order], cols, order)
+	} else {
 		c.row, err = decodeSpillRow(frame, cols, order)
-		return err
 	}
-	row, err := decodeSpillRowInto(frame, heads, cols, order)
-	if err != nil {
-		return err
-	}
-	c.row = row
-	return nil
+	return err
 }
 
 func spillDecodeError(err error) error {
@@ -3735,7 +3730,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 			_ = f.Close()
 			return spillRun{}, err
 		}
-		if err := c.advance(nil, true); err == nil {
+		if err := c.advance(true); err == nil {
 			heap.Push(h, c)
 		} else if errors.Is(err, io.EOF) {
 			_ = c.file.Close()
@@ -3756,53 +3751,51 @@ func (s *spillManager) reduceRowRuns(p *plan, runs []spillRun) ([]spillRun, erro
 	return s.reduceRuns(runs, func(batch []spillRun) (spillRun, error) { return s.mergeRowRuns(p, batch) })
 }
 
-func (s *spillManager) readMergedRows(
-	p *plan,
-	result *Result,
-	runs []spillRun,
-	limit int,
-	rows []fileRow,
-) ([]fileRow, error) {
+// Own each projected cell before advancing the input. The row count
+// comes from the source batches, never from untrusted spill bytes.
+func (s *spillManager) readMergedRows(p *plan, result *Result, runs []spillRun, count int) error {
 	if err := cancellationError(s.cancel); err != nil {
-		return rows, err
+		return err
+	}
+	n := count
+	if p.hasLimit {
+		n = min(n, p.limit)
+	}
+	if err := prepareResult(result, p, n); err != nil {
+		return err
 	}
 	h, err := openRowHeap(p, runs)
 	if err != nil {
-		return rows, err
+		return err
 	}
 	defer closeRowHeap(h)
-	var storage spillResultStorage
-	var payloadBytes int64
-	for h.Len() != 0 && (limit < 0 || len(rows) < limit) {
-		if err := cancellationCheckpoint(s.cancel, len(rows)); err != nil {
-			return rows, err
+	for i := 0; i < n; i++ {
+		if err := cancellationCheckpoint(s.cancel, i); err != nil {
+			return err
 		}
-		c := heap.Pop(h).(*rowCursor)
-		payload, ok := fileResultPayloadBytes(c.row)
-		if !ok || payloadBytes > int64(^uint64(0)>>1)-payload {
-			_ = c.file.Close()
-			return rows, result.resultByteBudgetError(
-				len(rows)+1, int64(^uint64(0)>>1),
-			)
+		if h.Len() == 0 {
+			return ErrSpillCorrupt
 		}
-		payloadBytes += payload
-		if _, err := result.checkResultBudget(
-			len(p.columns), len(rows)+1, payloadBytes,
-		); err != nil {
-			_ = c.file.Close()
-			return rows, err
+		c := h.items[0]
+		if err := result.fillFileRow(i, c.row); err != nil {
+			return err
 		}
-		rows = append(rows, c.row)
-		if err := c.advance(&storage, false); err == nil {
-			heap.Push(h, c)
+		if i+1 == n && n < count {
+			return nil
+		}
+		if err := c.advance(true); err == nil {
+			heap.Fix(h, 0)
 		} else if errors.Is(err, io.EOF) {
+			heap.Pop(h)
 			_ = c.file.Close()
 		} else {
-			_ = c.file.Close()
-			return rows, err
+			return err
 		}
 	}
-	return rows, nil
+	if n == count && h.Len() != 0 {
+		return ErrSpillCorrupt
+	}
+	return nil
 }
 
 type groupCursor struct {

@@ -181,12 +181,16 @@ the numeric memory reservation for each consumed partial group. A
 `LIMIT` can also discard groups from the result heap. Only groups that
 enter that heap need their keys and values copied out of the input.
 
-The final materialized result owns its values. Small rows share chunks
-of bytes and scalar headers. A large value gets separate storage so it
-does not determine the size of every later chunk. This reduces copying
-during the merge. Once the result owns its cells, the executor clears the temporary row
-and group references. The final result still needs memory for all
-returned rows.
+For an ordered file query the executor counts rows as it consumes the
+source batches. The final merge reserves space for the result columns
+after applying the row limit and checking the budget. It copies projected
+cells straight into those columns before reusing the input frame. Sort
+keys stay with the merge readers. A complete merge rejects a row count
+that differs from the source.
+
+Materialized results still need memory for every returned cell. Grouped
+queries also keep a temporary set of candidate groups until the result
+owns its values. The executor clears those references before returning.
 
 ### Shard cursors
 

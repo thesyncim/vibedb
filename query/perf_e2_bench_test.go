@@ -100,6 +100,7 @@ func BenchmarkExternalSpillCodec(b *testing.B) {
 	b.Run("Rows_WriteAndMerge_10k", func(b *testing.B) {
 		const numRows = 10_000
 		p := &plan{
+			headers: []string{"name", "n", "active"},
 			columns: make([]planColumn, 3),
 			order:   []planOrder{{dir: Asc}},
 		}
@@ -137,12 +138,12 @@ func BenchmarkExternalSpillCodec(b *testing.B) {
 			}
 			var res Result
 			res.beginResultBudget(numRows+1, 64<<20)
-			out, err := sm.readMergedRows(p, &res, []spillRun{merged}, -1, nil)
+			err = sm.readMergedRows(p, &res, []spillRun{merged}, numRows)
 			if err != nil {
 				b.Fatal(err)
 			}
-			if len(out) != numRows {
-				b.Fatalf("merged rows = %d, want %d", len(out), numRows)
+			if res.RowCount != numRows {
+				b.Fatalf("merged rows = %d, want %d", res.RowCount, numRows)
 			}
 			if _, err := sm.cleanup(); err != nil {
 				b.Fatal(err)
