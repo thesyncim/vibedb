@@ -10,6 +10,8 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+
+	"github.com/thesyncim/vibedb/internal/indexio"
 )
 
 const (
@@ -48,32 +50,7 @@ func (cw *countingCRCWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-type countingCRCReader struct {
-	r      *bufio.Reader
-	crcSum uint32
-	n      int64
-	one    [1]byte
-}
-
-func (cr *countingCRCReader) Read(p []byte) (int, error) {
-	n, err := cr.r.Read(p)
-	if n > 0 {
-		cr.n += int64(n)
-		cr.crcSum = crc32.Update(cr.crcSum, crc32cTable, p[:n])
-	}
-	return n, err
-}
-
-func (cr *countingCRCReader) ReadByte() (byte, error) {
-	b, err := cr.r.ReadByte()
-	if err != nil {
-		return 0, err
-	}
-	cr.n++
-	cr.one[0] = b
-	cr.crcSum = crc32.Update(cr.crcSum, crc32cTable, cr.one[:])
-	return b, nil
-}
+type countingCRCReader struct{ indexio.Reader }
 
 func (cr *countingCRCReader) readFull(buf []byte) error {
 	_, err := io.ReadFull(cr, buf)
@@ -506,7 +483,7 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 	}
 
 	br := bufio.NewReaderSize(r, vtrgmIOBufSize)
-	cr := &countingCRCReader{r: br}
+	cr := &countingCRCReader{Reader: indexio.NewReader(br)}
 
 	// Read & verify 64-byte header.
 	var hdr [vtrgmHeaderSize]byte
@@ -801,8 +778,8 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 	}
 
 	// Read & verify 24-byte footer (bypassing body CRC hash!).
-	gotBodyCRC := cr.crcSum
-	bodyAndHeaderBytes := uint64(cr.n)
+	gotBodyCRC := cr.Sum32()
+	bodyAndHeaderBytes := uint64(cr.Count())
 	var footer [vtrgmFooterSize]byte
 	if _, err := io.ReadFull(br, footer[:]); err != nil {
 		return nil, fmt.Errorf("%w: read footer: %v", ErrCorruptFile, err)

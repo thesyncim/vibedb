@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/indexio"
 )
 
 const (
@@ -181,7 +183,8 @@ func ReadRangeIndex(r io.Reader) (*RangeIndex, error) {
 }
 
 func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
-	cr := &countingCRCReader{r: br}
+	reader := indexio.NewReader(br)
+	cr := &reader
 
 	hdr, err := readVRNGHeader(cr)
 	if err != nil {
@@ -197,7 +200,7 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 		return nil, err
 	}
 
-	bodyStart := cr.n
+	bodyStart := cr.Count()
 	nonEmpty := int(hdr.nonEmptyCount)
 	emptyCnt := int(hdr.emptyCount)
 
@@ -210,7 +213,7 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 		// 1. Lowers.
 		var prevLower int32
 		for i := 0; i < nonEmpty; i++ {
-			v, err := readUvarint(cr)
+			v, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read lower[%d]: %v", ErrCorruptFile, i, err)
 			}
@@ -236,7 +239,7 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 
 		// 2. Uppers.
 		for i := 0; i < nonEmpty; i++ {
-			code, err := readUvarint(cr)
+			code, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read upper[%d]: %v", ErrCorruptFile, i, err)
 			}
@@ -250,7 +253,7 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 		// 3. DocIDs.
 		var prevDoc uint64
 		for i := 0; i < nonEmpty; i++ {
-			zz, err := readUvarint(cr)
+			zz, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read docID[%d]: %v", ErrCorruptFile, i, err)
 			}
@@ -278,7 +281,7 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 		idx.emptyDocIDs = make([]uint64, emptyCnt)
 		var prevEmpty uint64
 		for i := 0; i < emptyCnt; i++ {
-			zz, err := readUvarint(cr)
+			zz, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read emptyDocID[%d]: %v", ErrCorruptFile, i, err)
 			}
@@ -292,8 +295,8 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 		}
 	}
 
-	crcVal := cr.sum32()
-	bodyBytes := uint64(cr.n - bodyStart)
+	crcVal := cr.Sum32()
+	bodyBytes := uint64(cr.Count() - bodyStart)
 
 	if err := readAndVerifyVRNGFooter(br, bodyBytes, crcVal); err != nil {
 		return nil, err
@@ -502,7 +505,8 @@ func ReadPartitionedRangeIndex(r io.Reader) (*PartitionedRangeIndex, error) {
 }
 
 func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedRangeIndex, error) {
-	cr := &countingCRCReader{r: br}
+	reader := indexio.NewReader(br)
+	cr := &reader
 
 	hdr, err := readVRNGHeader(cr)
 	if err != nil {
@@ -521,7 +525,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 		return nil, fmt.Errorf("%w: non-zero partitions with zero rows", ErrCorruptFile)
 	}
 
-	bodyStart := cr.n
+	bodyStart := cr.Count()
 	partCount := int(hdr.partCount)
 	nonEmptyCnt := int(hdr.nonEmptyCount)
 	emptyCnt := int(hdr.emptyCount)
@@ -540,11 +544,11 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 		var prevKeyStart, prevKeyLen int
 		var offCursor, emptyCursor uint64
 		for p := 0; p < partCount; p++ {
-			sharedU, err := readUvarint(cr)
+			sharedU, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read shared prefix[%d]: %v", ErrCorruptFile, p, err)
 			}
-			suffixU, err := readUvarint(cr)
+			suffixU, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read suffix len[%d]: %v", ErrCorruptFile, p, err)
 			}
@@ -588,7 +592,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 				}
 			}
 
-			meta, err := readUvarint(cr)
+			meta, err := binary.ReadUvarint(cr)
 			if err != nil {
 				return nil, fmt.Errorf("%w: read part meta[%d]: %v", ErrCorruptFile, p, err)
 			}
@@ -598,7 +602,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 
 			var eCount uint64
 			if hasEmpty {
-				eCount, err = readUvarint(cr)
+				eCount, err = binary.ReadUvarint(cr)
 				if err != nil {
 					return nil, fmt.Errorf("%w: read part emptyCount[%d]: %v", ErrCorruptFile, p, err)
 				}
@@ -662,7 +666,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 			var prevL, prevU int32
 
 			for j := 0; j < cnt; j++ {
-				v, err := readUvarint(cr)
+				v, err := binary.ReadUvarint(cr)
 				if err != nil {
 					return nil, fmt.Errorf("%w: read part[%d].lower[%d]: %v", ErrCorruptFile, p, j, err)
 				}
@@ -690,7 +694,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 					}
 				}
 
-				uCode, err := readUvarint(cr)
+				uCode, err := binary.ReadUvarint(cr)
 				if err != nil {
 					return nil, fmt.Errorf("%w: read part[%d].upper[%d]: %v", ErrCorruptFile, p, j, err)
 				}
@@ -713,7 +717,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 			pm.maxUpper = maxU
 
 			for j := 0; j < cnt; j++ {
-				zz, err := readUvarint(cr)
+				zz, err := binary.ReadUvarint(cr)
 				if err != nil {
 					return nil, fmt.Errorf("%w: read part[%d].docID[%d]: %v", ErrCorruptFile, p, j, err)
 				}
@@ -733,7 +737,7 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 			}
 			eOff := int(pm.emptyOff)
 			for j := 0; j < eCnt; j++ {
-				zz, err := readUvarint(cr)
+				zz, err := binary.ReadUvarint(cr)
 				if err != nil {
 					return nil, fmt.Errorf("%w: read part[%d].emptyDocID[%d]: %v", ErrCorruptFile, p, j, err)
 				}
@@ -748,8 +752,8 @@ func readPartitionedRangeIndex(br *bufio.Reader, knownSize int64) (*PartitionedR
 		idx.rebuildHashTableLocked()
 	}
 
-	crcVal := cr.sum32()
-	bodyBytes := uint64(cr.n - bodyStart)
+	crcVal := cr.Sum32()
+	bodyBytes := uint64(cr.Count() - bodyStart)
 
 	if err := readAndVerifyVRNGFooter(br, bodyBytes, crcVal); err != nil {
 		return nil, err
@@ -802,7 +806,8 @@ func verifyStream(br *bufio.Reader, knownSize int64) error {
 		return err
 	default:
 		// Let header reader report magic/version/CRC errors cleanly if header is corrupt.
-		cr := &countingCRCReader{r: br}
+		reader := indexio.NewReader(br)
+		cr := &reader
 		if _, hdrErr := readVRNGHeader(cr); hdrErr != nil {
 			return hdrErr
 		}
@@ -1090,55 +1095,6 @@ func (c *crcWriter) Write(p []byte) (int, error) {
 		_, _ = c.crc.Write(p[:n])
 	}
 	return n, err
-}
-
-type countingCRCReader struct {
-	r      *bufio.Reader
-	crc    uint32
-	n      int64
-	crcBuf [256]byte
-	crcLen int
-}
-
-func (c *countingCRCReader) flushCRC() {
-	if c.crcLen > 0 {
-		c.crc = crc32.Update(c.crc, vrngCRC32CTable, c.crcBuf[:c.crcLen])
-		c.crcLen = 0
-	}
-}
-
-func (c *countingCRCReader) sum32() uint32 {
-	c.flushCRC()
-	return c.crc
-}
-
-func (c *countingCRCReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	if n > 0 {
-		c.flushCRC()
-		c.crc = crc32.Update(c.crc, vrngCRC32CTable, p[:n])
-		c.n += int64(n)
-	}
-	return n, err
-}
-
-func (c *countingCRCReader) ReadByte() (byte, error) {
-	b, err := c.r.ReadByte()
-	if err != nil {
-		return 0, err
-	}
-	c.crcBuf[c.crcLen] = b
-	c.crcLen++
-	if c.crcLen == len(c.crcBuf) {
-		c.crc = crc32.Update(c.crc, vrngCRC32CTable, c.crcBuf[:])
-		c.crcLen = 0
-	}
-	c.n++
-	return b, nil
-}
-
-func readUvarint(r *countingCRCReader) (uint64, error) {
-	return binary.ReadUvarint(r)
 }
 
 type chunkBuf struct {
