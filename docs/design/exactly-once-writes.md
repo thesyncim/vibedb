@@ -431,15 +431,23 @@ connection and syncs both the file and directory. It excludes source export.
 
 | Reason | What recovery can do |
 | --- | --- |
-| `route_mismatch` | After a confirmed coordinator abort, the ledger can prove that a missing target never received a prepare wave. A pending or previously admitted target still requires resolution. |
+| `route_mismatch` | After a confirmed coordinator abort, the ledger can prove that a missing target never received a prepare wave. For an admitted target, recovery needs proof of release from its original Raft group. |
 | `descriptor_mismatch` | If routing changes during a multi-command manifest, recovery can abort a staging coordinator. It cannot replace the recorded descriptor. |
 | `payload_mismatch` | With a durable first chunk, recovery can restore older serving fences and verify the full payload against its original digest. A missing first chunk or a changed body can still prevent reconstruction. |
 
 If A began the transaction before B was dropped, recovery checks the
 coordinator decision and the ledger's prepare order. It may skip B only
-when B could never have received a prepare. Otherwise it retains the
-request until it can confirm cleanup. A committed decision cannot be
-converted to an abort. A new request ID cannot release the old state.
+when B could never have received a prepare. A conflicting cancellation
+and release are insufficient proof. Recovery reads B through ReadIndex and
+checks the transaction ID, coordinator identity and allocation, mutation
+digest, release revision and, for a cancellation fence, target ordinal.
+
+If a split changed the ownership fences but preserved the original group
+and shard incarnation, recovery can still read a prior release or retired
+abort there. It sends no mutation through the changed route. A missing
+record, replacement group or unavailable quorum keeps the request open.
+Recovery continues releasing reachable participants after a durable abort.
+A committed decision cannot be converted to an abort. A new request ID cannot release the old state.
 
 ## Tests that pin this design
 

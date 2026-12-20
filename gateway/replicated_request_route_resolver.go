@@ -23,6 +23,24 @@ func (resolver *CatalogDurableRequestRouteResolver) ResolveDurableRequestTarget(
 	ctx context.Context,
 	target DurableRequestLogicalTarget,
 ) (ReplicatedRoute, error) {
+	route, err := resolver.resolveRecoveryGroup(ctx, target, nil)
+	if err != nil {
+		return ReplicatedRoute{}, err
+	}
+	if !durableRequestRouteMatchesTarget(route, target) {
+		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
+	}
+	return route, nil
+}
+
+// resolveRecoveryGroup locates the original Raft state machine for a
+// read-only transaction lookup. A retained shard can have new ownership
+// fences after a split. A replacement group cannot attest to its history.
+func (resolver *CatalogDurableRequestRouteResolver) resolveRecoveryGroup(
+	ctx context.Context,
+	target DurableRequestLogicalTarget,
+	dst []ReplicatedEndpoint,
+) (ReplicatedRoute, error) {
 	if resolver == nil || resolver.catalog == nil || ctx == nil {
 		return ReplicatedRoute{}, ErrDurableRequest
 	}
@@ -33,11 +51,12 @@ func (resolver *CatalogDurableRequestRouteResolver) ResolveDurableRequestTarget(
 	if snapshot == nil {
 		return ReplicatedRoute{}, ErrDurableRequestUnavailable
 	}
-	replicas := make([]ReplicatedEndpoint, 0, ServingReplicaCount)
-	route, ok := snapshot.ResolveReplicatedRoute(
-		target.Distribution, target.Shard, replicas,
-	)
-	if !ok || !durableRequestRouteMatchesTarget(route, target) {
+	entry, ok := snapshot.replicatedShardAt(target.Distribution, target.Shard)
+	if !ok || entry.group != target.Group {
+		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
+	}
+	route, ok := snapshot.replicatedRouteFromEntry(entry, dst)
+	if !ok || !validReplicatedRoute(route) {
 		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
 	}
 	return route, nil

@@ -233,6 +233,7 @@ func (reader fakeStuckAbortRecoveryReader) ReadTransactionRecovery(
 	req replicatedstate.TransactionRecoveryReadRequest,
 ) (ReplicatedTransactionRecoveryResult, error) {
 	return ReplicatedTransactionRecoveryResult{
+		Applied: 1, Complete: true,
 		Records: []replicatedstate.TransactionRecoveryRecord{
 			{
 				ID:          req.ID,
@@ -246,9 +247,10 @@ func (reader fakeStuckAbortRecoveryReader) ReadTransactionRecovery(
 }
 
 type fakeStuckAbortProposer struct {
-	fail    distributedtxn.ReplicatedOperation
-	mu      sync.Mutex
-	aborted atomic.Int64
+	conflict bool
+	fail     distributedtxn.ReplicatedOperation
+	mu       sync.Mutex
+	aborted  atomic.Int64
 }
 
 func (proposer *fakeStuckAbortProposer) Propose(_ context.Context, _ ReplicatedRoute, cmd []byte) (ReplicatedResult, error) {
@@ -263,7 +265,11 @@ func (proposer *fakeStuckAbortProposer) Propose(_ context.Context, _ ReplicatedR
 				proposer.aborted.Add(1)
 			}
 			value := transactionOrchestratorResult(ctrl.Role, ctrl.Operation, ctrl.ExpectedRevision+1, -1)
-			return ReplicatedResult{Completion: appendTransactionOrchestratorCompletion(outer, replicatedstate.ResultApplied, value[:], 11)}, nil
+			code := uint32(replicatedstate.ResultApplied)
+			if proposer.conflict && ctrl.Operation == distributedtxn.ReplicatedAbortReleaseTarget {
+				code = replicatedstate.ResultTransactionConflict
+			}
+			return ReplicatedResult{Completion: appendTransactionOrchestratorCompletion(outer, code, value[:], 11)}, nil
 		}
 	}
 	return ReplicatedResult{}, nil
@@ -570,10 +576,16 @@ func TestDurableRequestServiceAbortStuckEndToEnd(t *testing.T) {
 	}
 	proposer.fail = 0
 	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorAborted}
+	proposer.conflict = true
+	if _, _, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch); err == nil ||
+		terminal.calls != 0 || pins.retired.Load() != 0 || ledger.head.NextStepOrdinal != 0 {
+		t.Fatalf("conflicting fences and releases without target evidence must block retirement: %v", err)
+	}
+	proposer.conflict = false
 	runner.resolver = &partitionedAbortResolver{distributedRunnerResolver: distributedRunnerResolver{base: route}}
 	before := proposer.aborted.Load()
 	if _, _, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch); !errors.Is(err, ErrDurableRequestUnavailable) || !errors.Is(err, ErrDurableRequestRouteMismatch) ||
-		proposer.aborted.Load() != before+2 || terminal.calls != 0 || pins.retired.Load() != 0 || ledger.head.NextStepOrdinal != 0 {
+		proposer.aborted.Load() != before+1 || terminal.calls != 0 || pins.retired.Load() != 0 || ledger.head.NextStepOrdinal != 0 {
 		t.Fatalf("unresolved target must hold retirement but allow healthy target release: err=%v releases=%d", err, proposer.aborted.Load()-before)
 	}
 	runner.resolver = distributedRunnerResolver{base: route}
@@ -620,5 +632,110 @@ func TestPrepareNeverAdmitted(t *testing.T) {
 	cut.Head.RequestDigest[0]++
 	if prepareNeverAdmitted(recipe, cut, 2) {
 		t.Fatal("accepted wrong request")
+	}
+}
+
+type abortWitnessReader struct {
+	result ReplicatedTransactionRecoveryResult
+	err    error
+}
+
+func (r *abortWitnessReader) ReadTransactionRecovery(_ context.Context, route ReplicatedRoute, req replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
+	if req.Kind != replicatedstate.TransactionRecoveryLookupTarget || replicatedstate.ValidateTransactionRecoveryReadRequest(req) != nil || !validReplicatedRoute(route) {
+		return ReplicatedTransactionRecoveryResult{}, ErrDurableRequest
+	}
+	return r.result, r.err
+}
+
+func abortWitnessFixture(t testing.TB) (*abortWitnessReader, abortWork, *CatalogDurableRequestRouteResolver, DurableRequestLogicalTarget) {
+	t.Helper()
+	snapshot, topology := testRequestLedgerCatalogSnapshot(t, 5)
+	resolver, err := NewCatalogDurableRequestRouteResolver(NewCatalogHolder(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := topology.Ranges[0].Route
+	old := DurableRequestLogicalTarget{
+		Distribution: want.Distribution, Shard: want.Shard, Group: want.Group,
+		RangeIdentity: want.RangeIdentity, LineageDigest: want.LineageDigest,
+		ForwardingRuleDigest: want.ForwardingRuleDigest, SchemaGeneration: want.Command.SchemaGeneration,
+		RelationManifestDigest: want.Command.RelationManifestDigest,
+	}
+	old.LineageDigest[0]++
+	if _, err := resolver.ResolveDurableRequestTarget(t.Context(), old); !errors.Is(err, ErrDurableRequestRouteMismatch) {
+		t.Fatal("stale mutation route accepted")
+	}
+	route, err := abortRecoveryRoute(t.Context(), resolver, old, nil)
+	if err != nil || !sameReplicatedCatalogRoute(route, want) || durableRequestRouteMatchesTarget(route, old) {
+		t.Fatalf("retained group lookup: %v", err)
+	}
+	old.Group.ShardIncarnation[0]++
+	if _, err := abortRecoveryRoute(t.Context(), resolver, old, nil); !errors.Is(err, ErrDurableRequestRouteMismatch) {
+		t.Fatal("accepted replacement shard")
+	}
+	old.Group = want.Group
+	work := abortWork{route: route, readOnly: true, digest: distributedtxn.Digest{7}, ordinal: 3}
+	return &abortWitnessReader{result: ReplicatedTransactionRecoveryResult{
+		Applied: 44, Complete: true, Records: []replicatedstate.TransactionRecoveryRecord{{
+			ID: distributedtxn.ID{1}, Role: distributedtxn.ReplicatedRoleTarget,
+			State: uint8(distributedtxn.TargetReleased), Revision: 1, CancellationWitness: true, TargetOrdinal: work.ordinal,
+			CoordinatorGroup: route.Group.GroupID, CoordinatorShardIncarnation: route.Group.ShardIncarnation,
+			CoordinatorAllocation: route.AllocationGeneration, MutationDigest: work.digest,
+		}},
+	}}, work, resolver, old
+}
+
+func TestAbortReleaseAfterOwnershipChange(t *testing.T) {
+	reader, work, _, _ := abortWitnessFixture(t)
+	verify := func(want error) {
+		t.Helper()
+		if err := verifyAbortRelease(t.Context(), reader, distributedtxn.ID{1}, work.route, work); !errors.Is(err, want) {
+			t.Fatalf("release evidence error %v, want %v", err, want)
+		}
+	}
+	verify(nil)
+	reader.err = ErrDurableRequestUnavailable
+	verify(ErrDurableRequestUnavailable)
+	reader.err = nil
+	reader.result.Records = reader.result.Records[:0]
+	verify(ErrDurableRequestUnresolved)
+	reader.result.Records = reader.result.Records[:1]
+	r := &reader.result.Records[0]
+	r.TargetOrdinal++
+	verify(ErrDurableRequestConflict)
+	r.TargetOrdinal--
+	r.CancellationWitness = false
+	verify(ErrDurableRequestConflict)
+	r.Revision = 3
+	verify(nil)
+	r.Revision = 4
+	verify(nil)
+	r.AffectedRowsValid = true
+	verify(ErrDurableRequestConflict)
+	r.AffectedRowsValid = false
+	r.MutationDigest[0]++
+	verify(ErrDurableRequestConflict)
+	r.MutationDigest = work.digest
+	r.CoordinatorAllocation++
+	verify(ErrDurableRequestConflict)
+	r.CoordinatorAllocation--
+	r.State = uint8(distributedtxn.TargetPrepared)
+	verify(ErrDurableRequestConflict)
+}
+
+func BenchmarkAbortReleaseWitness(b *testing.B) {
+	reader, work, resolver, old := abortWitnessFixture(b)
+	var replicas [ServingReplicaCount]ReplicatedEndpoint
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		route, err := abortRecoveryRoute(ctx, resolver, old, replicas[:])
+		if err != nil || durableRequestRouteMatchesTarget(route, old) {
+			b.Fatalf("expected read-only route, got %v", err)
+		}
+		work.route = route
+		if err := verifyAbortRelease(ctx, reader, distributedtxn.ID{1}, work.route, work); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

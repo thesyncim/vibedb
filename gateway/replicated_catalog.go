@@ -473,7 +473,11 @@ func (snapshot *Snapshot) ReplicatedRouteAt(index int, dst []ReplicatedEndpoint)
 	if snapshot == nil || index < 0 || index >= len(snapshot.replicatedShards) {
 		return ReplicatedRoute{}, false
 	}
-	entry := snapshot.replicatedShards[index]
+	return snapshot.replicatedRouteFromEntry(snapshot.replicatedShards[index], dst)
+}
+
+// Use catalog-owned names so routes survive a streamed recipe page turn.
+func (snapshot *Snapshot) replicatedRouteFromEntry(entry replicatedCatalogShard, dst []ReplicatedEndpoint) (ReplicatedRoute, bool) {
 	if int(entry.manifest) >= len(snapshot.config.Manifests) ||
 		int(entry.replicaCount) != ServingReplicaCount ||
 		int(entry.replicaBase)+int(entry.replicaCount) > len(snapshot.replicatedReplicas) {

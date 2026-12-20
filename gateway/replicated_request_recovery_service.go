@@ -335,12 +335,9 @@ func (service *DurableRequestService) abortStuckParticipants(
 	if !coordFound || runner.resolver == nil || runner.recovery == nil {
 		return ErrDurableRequestUnavailable
 	}
-	coordRoute, err := runner.resolver.ResolveDurableRequestTarget(ctx, coordLogical)
+	coordRoute, err := abortRecoveryRoute(ctx, runner.resolver, coordLogical, nil)
 	if err != nil {
 		return err
-	}
-	if !durableRequestRouteMatchesTarget(coordRoute, coordLogical) {
-		return ErrDurableRequestRouteMismatch
 	}
 	id := execution.Recipe.Identity.ID
 	read, err := runner.recovery.ReadTransactionRecovery(ctx, coordRoute, replicatedstate.TransactionRecoveryReadRequest{
@@ -349,7 +346,7 @@ func (service *DurableRequestService) abortStuckParticipants(
 	if err != nil {
 		return err
 	}
-	if len(read.Records) != 1 {
+	if !read.Complete || read.Applied == 0 || len(read.Records) != 1 {
 		return ErrDurableRequestUnresolved
 	}
 	record := read.Records[0]
@@ -365,6 +362,11 @@ func (service *DurableRequestService) abortStuckParticipants(
 		// A confirmed abort retirement follows all participant releases.
 		return nil
 	case distributedtxn.CoordinatorStaging, distributedtxn.CoordinatorAborted:
+		// A changed owner may attest to a prior retirement, never authorize
+		// an abort or retirement proposal with a different logical fence.
+		if !durableRequestRouteMatchesTarget(coordRoute, coordLogical) {
+			return ErrDurableRequestRouteMismatch
+		}
 	default:
 		return ErrDurableRequestConflict
 	}
@@ -390,7 +392,7 @@ func (service *DurableRequestService) abortStuckParticipants(
 		}
 		if code != replicatedstate.ResultApplied {
 			if control.Operation == distributedtxn.ReplicatedAbortReleaseTarget && code == replicatedstate.ResultTransactionConflict {
-				return nil
+				return errAbortTargetConflict
 			}
 			return durableRequestParticipantRefusal(code)
 		}
@@ -415,6 +417,9 @@ func (service *DurableRequestService) abortStuckParticipants(
 	// The abort decision is durable. Target fences and releases are now
 	// independent across groups, but strictly ordered inside each target.
 	release := func(work abortWork) error {
+		if work.readOnly {
+			return verifyAbortRelease(ctx, runner.recovery, id, coordRoute, work)
+		}
 		if e := proposeControl(work.route, distributedtxn.ReplicatedCommand{
 			Role:             distributedtxn.ReplicatedRoleTarget,
 			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
@@ -428,7 +433,8 @@ func (service *DurableRequestService) abortStuckParticipants(
 				MutationDigest:              work.digest,
 				TargetOrdinal:               work.ordinal,
 			},
-		}); e != nil {
+		}); e != errAbortTargetConflict {
+			// A successful fence is itself a durable release (revision 1).
 			return e
 		}
 		if e := proposeControl(work.route, distributedtxn.ReplicatedCommand{
@@ -437,14 +443,16 @@ func (service *DurableRequestService) abortStuckParticipants(
 			ID:               execution.Recipe.Identity.ID,
 			ExpectedRevision: 2,
 			PayloadKind:      distributedtxn.ReplicatedPayloadNone,
-		}); e != nil {
+		}); e != errAbortTargetConflict {
 			return e
 		}
-		return nil
+		// A conflict can mean replay, but also a mismatched transaction.
+		return verifyAbortRelease(ctx, runner.recovery, id, coordRoute, work)
 	}
 	// Prevent concurrent proposals from sharing a single statement scratch.
 	defer enterSharedContext(ctx)()
 	var window [4]abortWork
+	var replicas [len(window)][ServingReplicaCount]ReplicatedEndpoint
 	used := 0
 	// After a durable abort, a missing participant must block retirement,
 	// but need not leave independent healthy groups holding their intents.
@@ -456,47 +464,55 @@ func (service *DurableRequestService) abortStuckParticipants(
 		}
 		used = 0
 	}
-	ordinal = 0
+	var seen uint64
 	for execution.Targets.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if seen >= execution.Recipe.TargetCount || seen > 1<<32-1 {
+			return ErrDurableRequestConflict
+		}
+		ordinal := uint32(seen)
+		seen++
 		logical := execution.Targets.Current()
-		targetRoute, resolveErr := runner.resolver.ResolveDurableRequestTarget(ctx, logical)
-		if resolveErr != nil || !durableRequestRouteMatchesTarget(targetRoute, logical) {
+		targetRoute, resolveErr := abortRecoveryRoute(ctx, runner.resolver, logical, replicas[used][:])
+		readOnly := !durableRequestRouteMatchesTarget(targetRoute, logical)
+		if resolveErr != nil || readOnly {
 			// After the coordinator has durably aborted, an unreachable participant
 			// can only be omitted if the ledger proves its prepare was never admitted.
 			reader, ok := service.ledger.(durableRequestWaveCutReader)
 			if ok && ordinal != execution.Recipe.Identity.CoordinatorOrdinal {
 				var scratch [requestledger.MaxPendingWaveSteps]requestledger.StepRef
 				cut, e := reader.ReadWaveCut(ctx, execution.Home, execution.Key.RequestKey, scratch[:])
-				if e != nil {
-					return e
+				if e != nil && resolveErr != nil {
+					resolveErr = errors.Join(resolveErr, e)
 				}
-				if prepareNeverAdmitted(execution.Recipe, cut, ordinal) {
-					ordinal++
+				if e == nil && prepareNeverAdmitted(execution.Recipe, cut, ordinal) {
 					continue
 				}
 			}
+		}
+		if resolveErr != nil {
 			flush()
 			if incomplete == nil {
 				incomplete = errors.Join(resolveErr, ErrDurableRequestRouteMismatch)
 			}
-			ordinal++
 			continue
 		}
-		window[used] = abortWork{route: cloneDurableRequestRoute(targetRoute), ordinal: ordinal, digest: logical.MutationDigest}
+		window[used] = abortWork{route: targetRoute, readOnly: readOnly, ordinal: ordinal, digest: logical.MutationDigest}
 		used++
 		if used == len(window) {
 			flush()
 		}
-		ordinal++
 	}
 
+	flush()
 	if err := execution.Targets.Err(); err != nil {
 		return err
 	}
-	flush()
+	if !execution.Targets.Complete() || seen != execution.Recipe.TargetCount {
+		return ErrDurableRequestUnresolved
+	}
 	if incomplete != nil {
 		return incomplete
 	}
@@ -658,11 +674,59 @@ func (service *DurableRequestService) advanceStuckToAbortTerminal(
 	return head, applied, nil
 }
 
+var errAbortTargetConflict = errors.New("abort target conflict")
+
+func abortRecoveryRoute(ctx context.Context, resolver DurableRequestRouteResolver, target DurableRequestLogicalTarget, dst []ReplicatedEndpoint) (ReplicatedRoute, error) {
+	if catalog, ok := resolver.(*CatalogDurableRequestRouteResolver); ok {
+		return catalog.resolveRecoveryGroup(ctx, target, dst)
+	}
+	route, err := resolver.ResolveDurableRequestTarget(ctx, target)
+	if err != nil {
+		return ReplicatedRoute{}, err
+	}
+	if !durableRequestRouteMatchesTarget(route, target) {
+		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
+	}
+	// Custom resolvers may return views into the current recipe page.
+	return cloneDurableRequestRoute(route), nil
+}
+
+// Only a matching cancellation fence, refused prepare or completed abort
+// proves the participant holds no intents. Absence after a move proves nothing.
+func verifyAbortRelease(ctx context.Context, reader durableDistributedRecoveryReader, id distributedtxn.ID, coord ReplicatedRoute, work abortWork) error {
+	read, err := reader.ReadTransactionRecovery(ctx, work.route, replicatedstate.TransactionRecoveryReadRequest{
+		Kind: replicatedstate.TransactionRecoveryLookupTarget, ID: id,
+		MinimumApplied: 1, MaxRows: 1, MaxBytes: replicatedstate.TransactionRecoverySummaryBytes,
+	})
+	if err != nil {
+		return err
+	}
+	if !read.Complete || read.Applied == 0 || len(read.Records) != 1 {
+		return ErrDurableRequestUnresolved
+	}
+	r := read.Records[0]
+	if r.ID != id || r.Role != distributedtxn.ReplicatedRoleTarget || r.Paged ||
+		r.State != uint8(distributedtxn.TargetReleased) || r.AffectedRowsValid || r.AffectedRows != 0 || !r.CommitTimestamp.IsEmpty() ||
+		r.CoordinatorGroup != coord.Group.GroupID || r.CoordinatorShardIncarnation != coord.Group.ShardIncarnation ||
+		r.CoordinatorAllocation != coord.AllocationGeneration || r.MutationDigest != work.digest {
+		return ErrDurableRequestConflict
+	}
+	if r.CancellationWitness {
+		if r.Revision != 1 || r.TargetOrdinal != work.ordinal {
+			return ErrDurableRequestConflict
+		}
+	} else if r.Revision != 3 && r.Revision != 4 {
+		return ErrDurableRequestConflict
+	}
+	return nil
+}
+
 type abortWork struct {
-	route   ReplicatedRoute
-	digest  distributedtxn.Digest
-	ordinal uint32
-	err     error
+	readOnly bool
+	route    ReplicatedRoute
+	digest   distributedtxn.Digest
+	ordinal  uint32
+	err      error
 }
 
 // All calls finish before a borrowed window is reused or the coordinator
