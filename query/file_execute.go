@@ -3596,12 +3596,49 @@ func openRowCursor(p *plan, run spillRun) (*rowCursor, error) {
 	return c, nil
 }
 
-func (c *rowCursor) next() error {
+// A materialized result owns its frames and scalar headers. Carve them
+// from bounded chunks so a single wide row cannot resize the next chunk.
+type spillRowStorage struct {
+	frames []byte
+	heads  []scalar
+}
+
+func takeSpillSpan[T any](tail *[]T, n, size int) []T {
+	if len(*tail) < n {
+		if n > size {
+			return make([]T, n)
+		}
+		*tail = make([]T, size)
+	}
+	out := (*tail)[:n:n]
+	*tail = (*tail)[n:]
+	return out
+}
+
+func (c *rowCursor) next() error { return c.advance(nil, false) }
+
+func (c *rowCursor) advance(dst *spillRowStorage, borrow bool) error {
 	frame, err := c.fr.readFrame()
 	if err != nil {
 		return spillDecodeError(err)
 	}
-	row, err := decodeSpillRow(frame, len(c.p.columns), len(c.p.order))
+	cols, order := len(c.p.columns), len(c.p.order)
+	var heads []scalar
+	switch {
+	case borrow:
+		// The merge drained the previous frame before advancing. Its
+		// contiguous scalar headers can now be overwritten.
+		heads = c.row.values[:cols+order]
+	case dst != nil:
+		raw := takeSpillSpan(&dst.frames, len(frame), 16<<10)
+		copy(raw, frame)
+		frame = raw
+		heads = takeSpillSpan(&dst.heads, cols+order, 256)
+	default:
+		c.row, err = decodeSpillRow(frame, cols, order)
+		return err
+	}
+	row, err := decodeSpillRowInto(frame, heads, cols, order)
 	if err != nil {
 		return err
 	}
@@ -3672,7 +3709,6 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 		_ = f.Close()
 		return spillRun{}, err
 	}
-	buf := make([]byte, 4, 4096)
 	at := 0
 	for h.Len() != 0 {
 		if err := cancellationCheckpoint(s.cancel, at); err != nil {
@@ -3681,13 +3717,17 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 		}
 		at++
 		c := heap.Pop(h).(*rowCursor)
-		buf = appendSpillRow(buf[:4], c.row)
-		if err := writeSpillFrame(w, buf); err != nil {
+		// The row was validated on input. Forward its original encoding.
+		_, err := w.Write(c.fr.hdr[:])
+		if err == nil {
+			_, err = w.Write(c.fr.buf)
+		}
+		if err != nil {
 			_ = c.file.Close()
 			_ = f.Close()
 			return spillRun{}, err
 		}
-		if err := c.next(); err == nil {
+		if err := c.advance(nil, true); err == nil {
 			heap.Push(h, c)
 		} else if errors.Is(err, io.EOF) {
 			_ = c.file.Close()
@@ -3723,6 +3763,7 @@ func (s *spillManager) readMergedRows(
 		return rows, err
 	}
 	defer closeRowHeap(h)
+	var storage spillRowStorage
 	var payloadBytes int64
 	for h.Len() != 0 && (limit < 0 || len(rows) < limit) {
 		if err := cancellationCheckpoint(s.cancel, len(rows)); err != nil {
@@ -3744,7 +3785,7 @@ func (s *spillManager) readMergedRows(
 			return rows, err
 		}
 		rows = append(rows, c.row)
-		if err := c.next(); err == nil {
+		if err := c.advance(&storage, false); err == nil {
 			heap.Push(h, c)
 		} else if errors.Is(err, io.EOF) {
 			_ = c.file.Close()

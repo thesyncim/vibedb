@@ -167,6 +167,19 @@ uses shard indexes and partial aggregation. If that plan's reply or
 result exceeds its fixed bound, the statement continues on the stream
 before any row reaches the client.
 
+### Merging temporary files
+
+When a file query sorts more rows than fit in memory, it writes sorted
+runs. An intermediate merge keeps one current row per input. It validates
+the row, compares its sort keys and copies the original encoded frame to
+the output before reusing the input buffer. A run left alone at the end
+of a merge pass goes straight to the next pass.
+
+The final materialized result owns its values. Small rows share chunks
+of bytes and scalar headers. A large value gets separate storage so it
+does not determine the size of every later chunk. This reduces copying
+during the merge. The final result still needs memory for all returned rows.
+
 ### Shard cursors
 
 Local procedure cursors and replicated reads share the rules for choosing

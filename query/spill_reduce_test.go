@@ -1,6 +1,8 @@
 package query
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -69,6 +71,45 @@ func BenchmarkSpillReductionMetadata(b *testing.B) {
 		got, err := m.reduceRuns(input, merge)
 		if err != nil || len(got) != 2 || got[0].size != n-1 || got[1].size != 1 {
 			b.Fatal(got, err)
+		}
+	}
+}
+
+func TestSpillMergedFrameOwnership(t *testing.T) {
+	p := &plan{columns: make([]planColumn, 1), order: []planOrder{{dir: Asc}}}
+	m := newSpillManager(t.TempDir(), nil, p.columns, 0, nil, -1, nil)
+	defer m.cleanup()
+	var runs []spillRun
+	value := func(i int) string {
+		if i == 101 {
+			return strings.Repeat("x", 70000)
+		}
+		return fmt.Sprintf("row-%06d", i)
+	}
+	for parity := range 2 {
+		var rows []fileRow
+		for i := parity; i < 600; i += 2 {
+			rows = append(rows, fileRow{ordinal: uint64(i), values: []scalar{{kind: kindString, sval: value(i)}}, order: []scalar{{kind: kindString, sval: fmt.Sprintf("%06d", i)}}})
+		}
+		run, err := m.writeRows(p, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, run)
+	}
+	merged, err := m.mergeRowRuns(p, runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result Result
+	result.beginResultBudget(601, 1<<20)
+	rows, err := m.readMergedRows(p, &result, []spillRun{merged}, -1, nil)
+	if err != nil || len(rows) != 600 {
+		t.Fatal(len(rows), err)
+	}
+	for i, row := range rows {
+		if row.ordinal != uint64(i) || row.values[0].sval != value(i) || row.order[0].sval != fmt.Sprintf("%06d", i) {
+			t.Fatal("overwritten row", i)
 		}
 	}
 }
