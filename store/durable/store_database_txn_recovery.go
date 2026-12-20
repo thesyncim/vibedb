@@ -236,7 +236,7 @@ func preflightAndReplayDatabaseTxnRecovery(
 		return nil
 	}
 	if recovery.decisions != nil {
-		if err := validateTxnDecisionTables(
+		if _, err := validateTxnDecisionTables(
 			recovery.decisions, collections,
 		); err != nil {
 			return err
@@ -440,20 +440,11 @@ func reconcileDatabaseTxnAfterOpens(
 	if recovery.absent || recovery.decisions == nil {
 		return nil
 	}
-	if err := validateTxnDecisionTables(
-		recovery.decisions, collections,
-	); err != nil {
-		return err
-	}
-	discharged := txnDecisionsDischarged(recovery.decisions, collections)
-	holds, err := collectionsHoldConditional(
-		collections,
-		recovery.decisions.MarkerID(),
-		recovery.decisions.Epoch(),
-	)
+	proof, err := validateTxnDecisionTables(recovery.decisions, collections)
 	if err != nil {
 		return err
 	}
+	discharged, holds := proof.discharged, proof.holds
 	directoryHolds := false
 	if discharged && !holds && recovery.log != nil {
 		directoryHolds, err = directoryHoldsAnyConditional(recovery.log.root)
@@ -502,29 +493,59 @@ func reconcileDatabaseTxnAfterOpens(
 	return nil
 }
 
+// Recovery checks the catalog twice, before and after replay. Within one
+// check, prove target coverage and marker retention from the same journal
+// scan. Uncommitted prepares can pin a marker even if every decision retired.
+type txnRecoveryProof struct {
+	discharged bool
+	holds      bool
+}
+
 func validateTxnDecisionTables(
 	decisions *storeio.TxnDecisions, collections []*Table,
-) error {
+) (txnRecoveryProof, error) {
+	proof := txnRecoveryProof{discharged: true}
 	if decisions == nil {
-		return nil
+		return proof, nil
 	}
-	byStore := make(map[[16]byte]*Table, len(collections))
-	preparesByStore := make(
-		map[[16]byte]map[conditionalPrepareIdentity]struct{}, len(collections),
-	)
+	// A single marker and epoch govern this check. Store only the
+	// remaining identity fields, with the first prepare inline.
+	type prepare struct{ txnID, generation uint64 }
+	type participant struct {
+		table    *Table
+		first    prepare
+		hasFirst bool
+		more     map[prepare]struct{}
+	}
+	byStore := make(map[[16]byte]participant, len(collections))
+	markerID, epoch := decisions.MarkerID(), decisions.Epoch()
 	for _, c := range collections {
 		if c == nil {
 			continue
 		}
-		byStore[c.storeID] = c
-		prepares, err := collectionConditionalPrepares(c)
+		entry := participant{table: c}
+		c.writer.Lock()
+		err := visitConditionalPrepares(c, func(id conditionalPrepareIdentity) {
+			if id.markerID != markerID || id.epoch != epoch {
+				return
+			}
+			key := prepare{id.txnID, id.generation}
+			if !entry.hasFirst {
+				entry.first, entry.hasFirst = key, true
+				return
+			}
+			if entry.more == nil {
+				entry.more = make(map[prepare]struct{})
+			}
+			entry.more[key] = struct{}{}
+		})
+		c.writer.Unlock()
 		if err != nil {
-			return err
+			return txnRecoveryProof{}, err
 		}
-		preparesByStore[c.storeID] = prepares
+		byStore[c.storeID] = entry
+		proof.holds = proof.holds || entry.hasFirst
 	}
-	markerID := decisions.MarkerID()
-	epoch := decisions.Epoch()
 	var validationErr error
 	decisions.RangeDecisions(func(
 		txnID uint64, targets []storeio.TxnTableRef) bool {
@@ -532,7 +553,8 @@ func validateTxnDecisionTables(
 			if decisions.Retired(p.StoreID) {
 				continue
 			}
-			c, exists := byStore[p.StoreID]
+			entry, exists := byStore[p.StoreID]
+			c := entry.table
 			if !exists {
 				validationErr = fmt.Errorf(
 					"%w: store %x",
@@ -555,11 +577,12 @@ func validateTxnDecisionTables(
 				c.journal.BaseGeneration() >= p.PreparedGeneration {
 				continue
 			}
-			prepare := conditionalPrepareIdentity{
-				markerID: markerID, epoch: epoch, txnID: txnID,
-				generation: p.PreparedGeneration,
+			proof.discharged = false
+			key := prepare{txnID, p.PreparedGeneration}
+			if entry.hasFirst && entry.first == key {
+				continue
 			}
-			if _, exists := preparesByStore[p.StoreID][prepare]; !exists {
+			if _, exists := entry.more[key]; !exists {
 				validationErr = fmt.Errorf(
 					"%w: store %x journal %x has neither a recycled base covering generation %d nor exact transaction %d prepare at that generation",
 					ErrTransactionTableMissing, p.StoreID, p.JournalID,
@@ -570,7 +593,7 @@ func validateTxnDecisionTables(
 		}
 		return true
 	})
-	return validationErr
+	return proof, validationErr
 }
 
 type conditionalPrepareIdentity struct {
@@ -583,78 +606,29 @@ type conditionalPrepareIdentity struct {
 func collectionConditionalPrepares(
 	c *Table,
 ) (map[conditionalPrepareIdentity]struct{}, error) {
-	prepares := make(map[conditionalPrepareIdentity]struct{})
-	if c == nil || c.journal == nil || c.journal.Cursor() == 0 {
-		return prepares, nil
-	}
-	err := c.journal.Replay(
-		c.journal.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
-			if rec.Kind != storeio.RecoveryRecordKindConditionalBatch {
-				return nil
-			}
-			prepares[conditionalPrepareIdentity{
-				markerID:   rec.Conditional.MarkerID,
-				epoch:      rec.Conditional.MarkerEpoch,
-				txnID:      rec.Conditional.TxnID,
-				generation: rec.Generation,
-			}] = struct{}{}
-			return nil
-		},
-	)
+	var prepares map[conditionalPrepareIdentity]struct{}
+	err := visitConditionalPrepares(c, func(id conditionalPrepareIdentity) {
+		if prepares == nil {
+			prepares = make(map[conditionalPrepareIdentity]struct{})
+		}
+		prepares[id] = struct{}{}
+	})
 	if err != nil {
 		return nil, err
 	}
 	return prepares, nil
 }
 
-func txnDecisionsDischarged(
-	decisions *storeio.TxnDecisions, collections []*Table,
-) bool {
-	if decisions == nil {
-		return true
+func visitConditionalPrepares(c *Table, visit func(conditionalPrepareIdentity)) error {
+	if c == nil || c.journal == nil || c.journal.Cursor() == 0 {
+		return nil
 	}
-	byStore := make(map[[16]byte]*Table, len(collections))
-	for _, c := range collections {
-		byStore[c.storeID] = c
-	}
-	discharged := true
-	decisions.RangeDecisions(func(
-		_ uint64, targets []storeio.TxnTableRef) bool {
-		for _, p := range targets {
-			if decisions.Retired(p.StoreID) {
-				continue
-			}
-			c, exists := byStore[p.StoreID]
-			if !exists {
-				discharged = false
-				return false
-			}
-			if c.journal == nil ||
-				c.journal.BaseGeneration() < p.PreparedGeneration {
-				discharged = false
-				return false
-			}
+	return c.journal.Replay(c.journal.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
+		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
+			visit(conditionalPrepareIdentity{markerID: rec.Conditional.MarkerID, epoch: rec.Conditional.MarkerEpoch, txnID: rec.Conditional.TxnID, generation: rec.Generation})
 		}
-		return true
+		return nil
 	})
-	return discharged
-}
-
-func collectionsHoldConditional(
-	collections []*Table, markerID [16]byte, epoch uint64,
-) (bool, error) {
-	for _, c := range collections {
-		c.writer.Lock()
-		holds, err := c.journalHoldsConditional(markerID, epoch)
-		c.writer.Unlock()
-		if err != nil {
-			return false, err
-		}
-		if holds {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func txnDecisionsNameStore(
@@ -737,20 +711,10 @@ func (d *Database) retireTableBeforeDrop(entry *databaseEntry) error {
 		if errors.Is(err, storeio.ErrTxnMarkerFull) {
 			return err
 		}
-		poisoned := journalCommitOutcomeUnknown(err)
-		log.poison = poisoned
-		for _, collection := range log.registeredTables() {
-			_ = joinCatalogCommitOutcomeUnknown(collection, err)
-		}
-		return poisoned
+		return log.poisonMarkerLocked(err)
 	}
 	if err := log.marker.Sync(); err != nil {
-		poisoned := journalCommitOutcomeUnknown(err)
-		log.poison = poisoned
-		for _, collection := range log.registeredTables() {
-			_ = joinCatalogCommitOutcomeUnknown(collection, err)
-		}
-		return poisoned
+		return log.poisonMarkerLocked(err)
 	}
 	return nil
 }

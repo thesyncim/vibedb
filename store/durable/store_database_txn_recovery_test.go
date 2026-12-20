@@ -984,3 +984,51 @@ func TestOpenTablesWithTransactions(t *testing.T) {
 		t.Fatalf("doc=%q found=%v", doc, found)
 	}
 }
+
+func recoveryProofFixture(t testing.TB, count int) (*storeio.TxnDecisions, []*Table) {
+	t.Helper()
+	db := newTxnTestDatabase(t, "a", "b")
+	for i := range count {
+		value := string([]byte{'{', '"', 'n', '"', ':', byte('0' + i), '}'})
+		mustTxnUpdate2(t, db, "left", value, "right", value)
+	}
+	log := lookupDatabaseTxnLog(db)
+	log.commitMu.Lock()
+	defer log.commitMu.Unlock()
+	decisions, err := rescanTxnLogMarker(log)
+	if err != nil || decisions == nil {
+		t.Fatal(err)
+	}
+	return decisions, log.registeredTables()
+}
+
+func TestTxnRecoveryProof(t *testing.T) {
+	decisions, tables := recoveryProofFixture(t, 3)
+	proof, err := validateTxnDecisionTables(decisions, tables)
+	if err != nil || proof.discharged || !proof.holds {
+		t.Fatal(proof, err)
+	}
+	if _, err := validateTxnDecisionTables(decisions, tables[:1]); !errors.Is(err, ErrTransactionTableMissing) {
+		t.Fatal(err)
+	}
+	for _, table := range tables {
+		if err := table.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proof, err = validateTxnDecisionTables(decisions, tables)
+	if err != nil || !proof.discharged || proof.holds {
+		t.Fatal(proof, err)
+	}
+}
+
+func BenchmarkTxnRecoveryProof(b *testing.B) {
+	decisions, tables := recoveryProofFixture(b, 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		proof, err := validateTxnDecisionTables(decisions, tables)
+		if err != nil || proof.discharged || !proof.holds {
+			b.Fatal(proof, err)
+		}
+	}
+}

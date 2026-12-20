@@ -693,6 +693,17 @@ func (l *TxnLog) unregisterTableLocked(c *Table) {
 	}
 }
 
+// A marker append, sync or recycle can fail after reaching disk. Fence
+// every registered writer until reopen, including tables outside this commit.
+// Snapshot the registry before taking any table's visibility locks.
+func (l *TxnLog) poisonMarkerLocked(cause error) error {
+	l.poison = journalCommitOutcomeUnknown(cause)
+	for _, c := range l.registeredTables() {
+		_ = joinCatalogCommitOutcomeUnknown(c, cause)
+	}
+	return l.poison
+}
+
 func (l *TxnLog) registeredTables() []*Table {
 	l.regMu.Lock()
 	defer l.regMu.Unlock()
@@ -1185,20 +1196,10 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 		// the authenticated record, so reopen may still observe a committed
 		// decision. Treat every unexpected append failure as catalog-wide unknown
 		// outcome; only the fully preflighted capacity refusal is definite.
-		poisoned := journalCommitOutcomeUnknown(appendErr)
-		l.poison = poisoned
-		for _, c := range l.registeredTables() {
-			_ = joinCatalogCommitOutcomeUnknown(c, appendErr)
-		}
-		return poisoned
+		return l.poisonMarkerLocked(appendErr)
 	}
 	if syncErr := l.marker.Sync(); syncErr != nil {
-		poisoned := journalCommitOutcomeUnknown(syncErr)
-		l.poison = poisoned
-		for _, c := range l.registeredTables() {
-			_ = joinCatalogCommitOutcomeUnknown(c, syncErr)
-		}
-		return poisoned
+		return l.poisonMarkerLocked(syncErr)
 	}
 	l.undischarged++
 
@@ -1426,12 +1427,7 @@ func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 		// header. No later decision may be appended through that stale view.
 		// Treat every recycle failure as an unknown catalog-wide outcome and
 		// require a complete reopen/reconciliation before further work.
-		poisoned := journalCommitOutcomeUnknown(recycleErr)
-		l.poison = poisoned
-		for _, c := range l.registeredTables() {
-			_ = joinCatalogCommitOutcomeUnknown(c, recycleErr)
-		}
-		return poisoned
+		return l.poisonMarkerLocked(recycleErr)
 	}
 	l.undischarged = 0
 	return nil
