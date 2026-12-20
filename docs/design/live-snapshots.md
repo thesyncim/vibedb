@@ -176,7 +176,9 @@ Keep callbacks short. When `Follow` returns, its work has stopped.
 A synchronous single-table journal append normally produces one hash-linked
 frame. A multi-table frame carries the participating appends and their
 decision log together. Several commits can share a frame between observations.
-Only synced frames are served.
+Only synced frames are served. If a batch fails to sync, the cursor keeps
+its last durable position and wakes waiting readers. Close and reopen
+the cursor so it can verify the WAL before resuming.
 
 When a row or columnar journal grows, `Next` copies the new header slots with the
 first unread standalone commit. Later commits keep their own restore

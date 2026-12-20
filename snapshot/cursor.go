@@ -164,6 +164,31 @@ func (c *Cursor) Next(ctx context.Context) (bool, error) {
 // together. Later writes belong to a subsequent call. As with Next,
 // use one consumer per cursor.
 func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
+	return c.advance(ctx, false, captureBacklog)
+}
+
+func (c *Cursor) next(ctx context.Context, follow bool) (bool, error) {
+	return c.advance(ctx, follow, captureNext)
+}
+
+func (c *Cursor) closeResponse() {
+	if c.response != nil {
+		c.response.Close()
+		c.response = nil
+	}
+}
+
+// A batch advances log.pos for chain verification before its sync. Never
+// let Close or waiting downstream readers observe an unsynced position.
+func (c *Cursor) failCapture(err error) (bool, error) {
+	c.fault = err
+	c.log.pos = c.Position()
+	c.publish(true)
+	c.closeResponse()
+	return false, err
+}
+
+func (c *Cursor) advance(ctx context.Context, follow bool, mode captureMode) (bool, error) {
 	c.step.Lock()
 	defer c.step.Unlock()
 	if c.unlock == nil {
@@ -176,32 +201,41 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if c.local != nil {
-		return c.captureLocal(ctx, captureBacklog)
+		return c.captureLocal(ctx, mode)
 	}
-	// A previous Next or Follow may have an open, possibly unbounded,
-	// response. Resume exactly at the last durable position.
-	if c.response != nil {
-		c.response.Close()
-		c.response = nil
+	if mode == captureBacklog {
+		// Resume a finite request at the durable cut, even after Follow.
+		c.closeResponse()
 	}
-	ok, err := c.receive(ctx, false)
+	ok, err := c.receive(ctx, follow)
 	if err != nil || !ok || c.response == nil {
-		return ok, err // idle, failed, or a new base
+		return ok, err
 	}
-	defer func() {
-		c.response.Close()
-		c.response = nil
-	}()
+	if mode == captureBacklog {
+		return c.syncResponse(ctx)
+	}
+	if err = c.log.append(); err != nil {
+		return c.failCapture(err)
+	}
+	c.publish(false)
+	return true, nil
+}
+
+func (c *Cursor) syncResponse(ctx context.Context) (bool, error) {
+	var err error
+	defer c.closeResponse()
 	for {
 		if e := c.log.writeFrame(); e != nil {
-			c.fault = e
-			return false, e
+			return c.failCapture(e)
 		}
 		c.log.advance()
 		if err = ctx.Err(); err != nil {
 			break
 		}
-		if err = c.readResponse(); err != nil {
+		if err = c.log.readFrame(c.response, walReceive); err != nil {
+			if errors.Is(err, errWALRollback) {
+				return c.failCapture(err)
+			}
 			if err == io.EOF {
 				err = nil
 			}
@@ -212,49 +246,10 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 	// Publish only after its barrier. A failed disk write or sync requires
 	// reopening the log and validating the chain before any further read.
 	if e := c.log.f.Sync(); e != nil {
-		c.fault = e
-		return false, errors.Join(err, e)
+		return c.failCapture(errors.Join(err, e))
 	}
 	c.publish(false)
 	return true, err
-}
-
-func (c *Cursor) next(ctx context.Context, follow bool) (bool, error) {
-	return c.advance(ctx, follow, false)
-}
-
-func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
-	c.step.Lock()
-	defer c.step.Unlock()
-	if c.unlock == nil {
-		return false, os.ErrClosed
-	}
-	if c.fault != nil {
-		return false, c.fault
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if c.local != nil {
-		if cut {
-			return c.captureLocal(ctx, captureHandoff)
-		}
-		return c.captureLocal(ctx, captureNext)
-	}
-	ok, e := c.receive(ctx, follow)
-	if e != nil || !ok {
-		return false, e
-	}
-	if c.response == nil {
-		return true, nil
-	} // new base
-	if e := c.log.append(); e != nil {
-		c.fault = e
-		c.publish(true)
-		return false, e
-	}
-	c.publish(false)
-	return true, nil
 }
 
 type captureMode uint8
@@ -280,9 +275,7 @@ func (c *Cursor) captureLocal(ctx context.Context, mode captureMode) (bool, erro
 	if e != nil && c.log.staging() {
 		e = c.log.abortGroup(e)
 		if errors.Is(e, errWALRollback) {
-			c.fault = e
-			c.publish(true)
-			return false, e
+			return c.failCapture(e)
 		}
 	}
 	if e == driver.ErrColumnarImageChanged || mode != captureHandoff && errors.Is(e, storeio.ErrJournalGap) {
@@ -296,21 +289,11 @@ func (c *Cursor) captureLocal(ctx context.Context, mode captureMode) (bool, erro
 	}
 	if e = c.log.appendRecord(name, off, b); e != nil {
 		c.tail.Close()
-		c.fault = e
-		c.publish(true)
-		return false, e
+		return c.failCapture(e)
 	}
 	c.tail.Advance()
 	c.publish(false)
 	return true, nil
-}
-
-func (c *Cursor) readResponse() error {
-	err := c.log.readFrame(c.response, walReceive)
-	if errors.Is(err, errWALRollback) {
-		c.fault = err
-	}
-	return err
 }
 
 func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
@@ -354,12 +337,14 @@ func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
 				return false, fmt.Errorf("journal publisher returned %d", resp.StatusCode)
 			}
 		}
-		err := c.readResponse()
+		err := c.log.readFrame(c.response, walReceive)
 		if err == nil {
 			return true, nil
 		}
-		c.response.Close()
-		c.response = nil
+		if errors.Is(err, errWALRollback) {
+			return c.failCapture(err)
+		}
+		c.closeResponse()
 		if fresh && err == io.EOF {
 			if follow {
 				return false, nil
@@ -529,10 +514,7 @@ func (c *Cursor) Follow(ctx context.Context, idle time.Duration, published func(
 	defer func() {
 		cancel()
 		c.step.Lock()
-		if c.response != nil {
-			c.response.Close()
-			c.response = nil
-		}
+		c.closeResponse()
 		c.step.Unlock()
 		c.mu.Lock()
 		c.cancel = nil
@@ -585,10 +567,7 @@ func (c *Cursor) Close() error {
 	if c.unlock == nil {
 		return nil
 	}
-	if c.response != nil {
-		c.response.Close()
-		c.response = nil
-	}
+	c.closeResponse()
 	c.publish(true)
 	var err error
 	if c.log.f != nil {

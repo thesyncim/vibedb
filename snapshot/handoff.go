@@ -397,7 +397,7 @@ retry:
 	// Bound catch-up under sustained row traffic. The second pass covers
 	// changes made while the three voters were provisioned.
 	for i := 0; i < 2; i++ {
-		changed, e := pub.advance(ctx, false, true)
+		changed, e := pub.advance(ctx, false, captureHandoff)
 		if e != nil {
 			return e
 		}

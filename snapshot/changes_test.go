@@ -23,7 +23,7 @@ func TestJournalChangesMultiTableResume(t *testing.T) {
 		}
 		execSQL(t, db, "UPDATE items SET kind='b' WHERE id=2")
 		execSQL(t, db, "DELETE FROM other WHERE id=2")
-		if ok, e := p.advance(t.Context(), false, true); !ok || e != nil {
+		if ok, e := p.advance(t.Context(), false, captureHandoff); !ok || e != nil {
 			t.Fatal(ok, e)
 		}
 		to := step(t, m)

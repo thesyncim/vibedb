@@ -219,3 +219,37 @@ func BenchmarkJournalLocalCatchUp(b *testing.B) {
 		})
 	}
 }
+
+type closeBeforeBarrier struct{ f *os.File }
+
+func (r closeBeforeBarrier) Read([]byte) (int, error) {
+	if err := r.f.Close(); err != nil {
+		return 0, err
+	}
+	return 0, io.EOF
+}
+
+func TestJournalCatchUpFailedBarrier(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, m, _ := streamPair(t, db)
+	base := m.Position()
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
+	step(t, p)
+	if ok, err := m.receive(t.Context(), false); !ok || err != nil || m.response == nil {
+		t.Fatal(ok, err)
+	}
+	m.closeResponse()
+	m.response = io.NopCloser(closeBeforeBarrier{m.log.f})
+	ok, err := m.syncResponse(t.Context())
+	if ok || err == nil || m.Position() != base || !m.stopped || m.response != nil {
+		t.Fatal(ok, err, m.Position())
+	}
+	if ok, retry := m.Next(t.Context()); ok || retry != err {
+		t.Fatal(ok, retry)
+	}
+	_ = m.Close()
+	if m.Position() != base {
+		t.Fatal("close published an unsynced frame")
+	}
+}
