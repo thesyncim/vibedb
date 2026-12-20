@@ -1415,6 +1415,7 @@ catalogAddsName:
 	// NextLogicalID so retirement fences and on-disk segment bounds remain
 	// anchored to the pre-commit state.
 	freeLogState := *state
+	freeLogState.root.detachMetadata()
 	freeLogState.root.PageCatalogHead = catalogHead
 	freeLogState.root.PageCatalogBytes =
 		uint32(candidate.pageCatalog.CanonicalSize())
@@ -1434,6 +1435,7 @@ catalogAddsName:
 		return err
 	}
 	nextState.root.ExactIndexRoot = exactRoot
+	nextState.root.detachMetadata()
 	nextState.root.PageCatalogHead = catalogHead
 	nextState.root.PageCatalogBytes =
 		uint32(candidate.pageCatalog.CanonicalSize())
@@ -1475,13 +1477,13 @@ catalogAddsName:
 		absorbed := c.retirementAbsorbed
 		var extracted []storeio.FreeExtent
 		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
+			nextState.root.full(), nextInline,
 			c.retireRefScratch, c.retireScratch,
 			c.neverDurableRetirementOutput(),
 		)
 		c.retirementAbsorbed = absorbed[:len(extracted)]
 	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
+		err = tx.PublishInline(nextState.root.full(), nextInline)
 	}
 	if err != nil {
 		clear(c.retirementAbsorbed[absorbedStart:])

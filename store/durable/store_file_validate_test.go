@@ -179,11 +179,11 @@ func TestFileStorePageValidatorTracksOnlineIndexHighWater(t *testing.T) {
 	validator := newFileStorePageValidator(pageSize, 0)
 	validator.update(&fileStoreState{
 		fileEnd: fileEnd,
-		root: storeio.StateRoot{
+		root: newFileStateRoot(storeio.StateRoot{
 			Generation:    2,
 			NextLogicalID: nextLogicalID,
 			IndexCount:    0,
-		},
+		}),
 	})
 
 	encodeRoot := func(gen, logical uint64, count int) ([]byte, storeio.PageRef) {
@@ -213,11 +213,11 @@ func TestFileStorePageValidatorTracksOnlineIndexHighWater(t *testing.T) {
 	// Publishing the first online index raises the high-water mark to 1.
 	validator.update(&fileStoreState{
 		fileEnd: fileEnd,
-		root: storeio.StateRoot{
+		root: newFileStateRoot(storeio.StateRoot{
 			Generation:    3,
 			NextLogicalID: nextLogicalID,
 			IndexCount:    1,
-		},
+		}),
 	})
 	if err := validator.validate(root1, ref1); err != nil {
 		t.Fatalf("valid 1-index root rejected after update(1): %v", err)
@@ -231,11 +231,11 @@ func TestFileStorePageValidatorTracksOnlineIndexHighWater(t *testing.T) {
 	// while a 3-index root and a corrupt 0-count root are rejected.
 	validator.update(&fileStoreState{
 		fileEnd: fileEnd,
-		root: storeio.StateRoot{
+		root: newFileStateRoot(storeio.StateRoot{
 			Generation:    4,
 			NextLogicalID: nextLogicalID,
 			IndexCount:    2,
-		},
+		}),
 	})
 	if err := validator.validate(root1, ref1); err != nil {
 		t.Fatalf("historical 1-index root rejected after update(2): %v", err)

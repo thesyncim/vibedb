@@ -1133,7 +1133,7 @@ func TestRetireFreeLogPagesSparesCarriedSegments(t *testing.T) {
 		c.resetFreeDirty()
 		return c
 	}
-	state := &fileStoreState{root: storeio.StateRoot{Generation: 7}}
+	state := &fileStoreState{root: newFileStateRoot(storeio.StateRoot{Generation: 7})}
 
 	// The superseded index and chain pages are placed inside the range of the
 	// segment that is already dirty, so the only segment the fold must rewrite is

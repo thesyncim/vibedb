@@ -33,7 +33,7 @@ func (c *Table) DurableImageIdentity() (ImageIdentity, bool) {
 	return ImageIdentity{
 		storeID: c.storeID, generation: view.generation,
 		checkpoint: checkpoint, documents: view.documentCount,
-		fileEnd: view.state.fileEnd, root: view.state.root,
+		fileEnd: view.state.fileEnd, root: view.state.root.full(),
 	}, true
 }
 

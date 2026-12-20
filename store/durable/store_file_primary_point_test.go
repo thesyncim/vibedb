@@ -235,9 +235,9 @@ func TestFilePrimaryPointRead100K(t *testing.T) {
 		t.Fatal(err)
 	}
 	regions := filePrimaryRegionAccounting(
-		t, primaryFile, primaryRoot,
+		t, primaryFile, primaryRoot.full(),
 	)
-	classCounts := filePrimaryLeafClassCounts(t, primaryFile, primaryRoot)
+	classCounts := filePrimaryLeafClassCounts(t, primaryFile, primaryRoot.full())
 	t.Logf(
 		"100k disk bytes: total=%d leaves=%d anchors=%d "+
 			"tablet_roots=%d locators=%d catalog=%d metadata=%d",
@@ -869,7 +869,7 @@ func TestFilePrimaryPointReadCorruptionFailsClosed(t *testing.T) {
 			root := collection.state.Load().root
 			target := keys[len(keys)/2]
 			refs := locateFilePrimaryCorruptionRefs(
-				t, file, root, target,
+				t, file, root.full(), target,
 			)
 			if err := collection.Close(); err != nil {
 				t.Fatal(err)

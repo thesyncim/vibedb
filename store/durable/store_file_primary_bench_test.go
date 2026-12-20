@@ -160,7 +160,7 @@ func BenchmarkFilePrimaryPointReadUnifiedShape(b *testing.B) {
 	}
 	defer collection.Close()
 	classCounts := filePrimaryLeafClassCounts(
-		b, file, collection.state.Load().root,
+		b, file, collection.state.Load().root.full(),
 	)
 	if classCounts[storeio.CommonPrimaryLeafCompact] == 0 {
 		b.Fatalf("no compact leaves selected; split = %v", classCounts)

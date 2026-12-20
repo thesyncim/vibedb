@@ -12,8 +12,43 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
+// fileStateRoot keeps only fields that change during normal writes inline.
+// The backing catalog is immutable. Metadata changes materialize a complete
+// root and install a new catalog, leaving every pinned reader untouched.
+type fileStateRoot struct {
+	*storeio.StateRoot
+	Generation, DocumentCount, NextLogicalID uint64
+	PrimaryRoot, ExactIndexRoot              storeio.PageRef
+}
+
+func newFileStateRoot(root storeio.StateRoot) fileStateRoot {
+	return fileStateRoot{
+		StateRoot:  &root,
+		Generation: root.Generation, DocumentCount: root.DocumentCount,
+		NextLogicalID: root.NextLogicalID,
+		PrimaryRoot:   root.PrimaryRoot, ExactIndexRoot: root.ExactIndexRoot,
+	}
+}
+
+// detachMetadata must precede edits to any promoted field, including
+// catalog and migration locators, on a private copy of a published root.
+func (r *fileStateRoot) detachMetadata() {
+	base := r.full()
+	r.StateRoot = &base
+}
+
+func (r fileStateRoot) full() storeio.StateRoot {
+	var root storeio.StateRoot
+	if r.StateRoot != nil {
+		root = *r.StateRoot
+	}
+	root.Generation, root.DocumentCount, root.NextLogicalID = r.Generation, r.DocumentCount, r.NextLogicalID
+	root.PrimaryRoot, root.ExactIndexRoot = r.PrimaryRoot, r.ExactIndexRoot
+	return root
+}
+
 type fileStoreState struct {
-	root    storeio.StateRoot
+	root    fileStateRoot
 	fileEnd uint64
 	// freeHead is the newest delta page of the free log, or the zero reference
 	// when the durable free set is empty. The inline root's cumulative free

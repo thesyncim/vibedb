@@ -11,7 +11,7 @@ import (
 
 func durabilityTestState(generation uint64) *fileStoreState {
 	return &fileStoreState{
-		root: storeio.StateRoot{Generation: generation},
+		root: newFileStateRoot(storeio.StateRoot{Generation: generation}),
 	}
 }
 

@@ -1357,13 +1357,13 @@ stageStructuralExactAndState:
 		absorbed := c.retirementAbsorbed
 		var extracted []storeio.FreeExtent
 		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
+			nextState.root.full(), nextInline,
 			c.retireRefScratch, c.retireScratch,
 			c.neverDurableRetirementOutput(),
 		)
 		c.retirementAbsorbed = absorbed[:len(extracted)]
 	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
+		err = tx.PublishInline(nextState.root.full(), nextInline)
 	}
 	if err != nil {
 		clear(c.retirementAbsorbed[absorbedStart:])

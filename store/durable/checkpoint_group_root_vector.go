@@ -520,7 +520,7 @@ func exactRootImageLocked(collection *Table) (storeio.InlineSuperblock, error) {
 		Generation: state.root.Generation,
 		FileEnd:    state.fileEnd,
 		PageSize:   state.root.PageSize,
-		State:      state.root,
+		State:      state.root.full(),
 		FreeDelta:  collection.inlineFree,
 	}, nil
 }

@@ -102,12 +102,12 @@ func (c *Table) canonicalFramePathEligible() bool {
 		(!c.anyActiveReaders() || c.syncJournalLane())
 }
 
-// nextFileState carves an immutable publication from a small pointer-free
+// nextFileState carves an immutable publication from a small
 // slab. The writer consumes each address once. A snapshot can retain an old
 // root indefinitely, so neither the tail reclaimer nor a later fold may
 // overwrite it, even after the physical pages have been recycled.
 func (c *Table) nextFileState(
-	root storeio.StateRoot, fileEnd uint64, freeHead storeio.PageRef,
+	root fileStateRoot, fileEnd uint64, freeHead storeio.PageRef,
 ) *fileStoreState {
 	if len(c.unpublishedStates) == 0 {
 		c.unpublishedStates = make([]fileStoreState, 16)

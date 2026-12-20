@@ -103,7 +103,7 @@ func (c *Table) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState) erro
 	if err != nil {
 		return err
 	}
-	installed, err := onlineMigrationInstalled(state.root, manifest)
+	installed, err := onlineMigrationInstalled(state.root.full(), manifest)
 	if err != nil {
 		return err
 	}
@@ -230,6 +230,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 	nextState := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: state.freeHead}
 	nextState.root.Generation = generation
 	nextState.root.NextLogicalID = tx.NextLogicalID()
+	nextState.root.detachMetadata()
 	nextState.root.MigrationManifestOffset = reservation.Offset
 	// The manifest is durable before the root that names it, so every root
 	// with a locator has a manifest to open. If that root never lands, the
@@ -261,7 +262,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 	}
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	if err := tx.PublishInline(nextState.root, c.inlineFree); err != nil {
+	if err := tx.PublishInline(nextState.root.full(), c.inlineFree); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		return nil, storeio.GenerationMigrationManifest{}, err
@@ -338,7 +339,7 @@ func (c *Table) publishOnlineMigrationReservationLocked(
 	nextState.root.NextLogicalID = tx.NextLogicalID()
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	if err := tx.PublishInline(nextState.root, c.inlineFree); err != nil {
+	if err := tx.PublishInline(nextState.root.full(), c.inlineFree); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		return reservation, 0, err
@@ -456,7 +457,7 @@ func (c *Table) CompactOnline() (OnlineCompactionReport, error) {
 		if err != nil {
 			return total, err
 		}
-		installed, err := onlineMigrationInstalled(state.root, manifest)
+		installed, err := onlineMigrationInstalled(state.root.full(), manifest)
 		if err != nil {
 			return total, err
 		}
@@ -724,7 +725,7 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 			_ = tx.Abort()
 		}
 	}()
-	target := current.root
+	target := current.root.full()
 	target.Generation = generation
 	target.MigrationInstalledGeneration = generation
 	target.PrimaryRoot = build.primary
@@ -767,13 +768,13 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 		return report, c.poisonOnlineMigration("ready manifest", err)
 	}
 
-	nextState := &fileStoreState{root: target, fileEnd: current.fileEnd, freeHead: current.freeHead}
+	nextState := &fileStoreState{root: newFileStateRoot(target), fileEnd: current.fileEnd, freeHead: current.freeHead}
 	if build.epoch != nil {
 		c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
 	}
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	if err := storeio.PublishStagedStateConditional(tx, current.root, target, c.inlineFree, descriptor); err != nil {
+	if err := storeio.PublishStagedStateConditional(tx, current.root.full(), target, c.inlineFree, descriptor); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		return report, c.poisonOnlineMigration("conditional install", fmt.Errorf(
@@ -1553,7 +1554,7 @@ func (c *Table) stageOnlineCompactionRetirementList(
 	build onlineCompactionBuild,
 ) (storeio.GenerationMigrationRetirementListHead, error) {
 	sourceState := &fileStoreState{
-		root: storeio.StateRoot{
+		root: newFileStateRoot(storeio.StateRoot{
 			StoreID:          manifest.StoreID,
 			Generation:       manifest.SourceGeneration,
 			NextLogicalID:    manifest.SourceNextLogicalID,
@@ -1562,7 +1563,7 @@ func (c *Table) stageOnlineCompactionRetirementList(
 			PageCatalogHead:  manifest.SourceCatalogHead,
 			PageCatalogBytes: manifest.SourceCatalogBytes,
 			IndexCount:       manifest.SourceIndexCount,
-		},
+		}),
 		fileEnd: manifest.SourceFileEnd,
 	}
 	return c.stageOnlineCompactionRetirementListForState(

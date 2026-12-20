@@ -330,7 +330,7 @@ func openTable(
 	}
 	freeHead := inline.FreeDelta.ExternalPrev()
 	state := &fileStoreState{
-		root: root, fileEnd: inline.FileEnd,
+		root: newFileStateRoot(root), fileEnd: inline.FileEnd,
 		freeHead: freeHead,
 	}
 	collection.inlineFree = inline.FreeDelta
@@ -598,7 +598,7 @@ func (c *Table) createInitialState() error {
 		return err
 	}
 	c.cache.MarkDurable(1)
-	state := &fileStoreState{root: root, fileEnd: tx.FileEnd()}
+	state := &fileStoreState{root: newFileStateRoot(root), fileEnd: tx.FileEnd()}
 	c.inlineFree = inlineFree
 	c.pageValidator.update(state)
 	c.initializeFileState(state)

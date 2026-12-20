@@ -111,6 +111,20 @@ fails. **Never create an empty replacement.** Keep the catalog, the table
 directory, the [.jobs file](format.md#sql-catalog-and-job-journal), every
 redo journal and any `.txstage` file together.
 
+### What a snapshot keeps
+
+A reader can keep an old generation after the writer publishes another
+one. Ordinary writes share the unchanged catalog metadata and publish a
+new generation, document count, next logical ID, page references and
+file bounds. Changing the catalog or migration metadata creates a private
+copy. Checkpoints still write the complete root to disk.
+
+The writer allocates publication records in groups of 16. Each record
+has one pointer for the garbage collector to scan. To measure this cost
+apart from SQL and disk sync, run
+`go test ./store/durable -run '^$' -bench '^BenchmarkFilePublication$' -benchmem`.
+Read the bytes per operation as well as the rounded allocation count.
+
 ## A transaction across tables
 
 Consider a transfer between two tables. Each table first records its

@@ -3290,13 +3290,13 @@ stageCheckpointExactAndState:
 		absorbed := c.retirementAbsorbed
 		var extracted []storeio.FreeExtent
 		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
+			nextState.root.full(), nextInline,
 			c.retireRefScratch, c.retireScratch,
 			c.neverDurableRetirementOutput(),
 		)
 		c.retirementAbsorbed = absorbed[:len(extracted)]
 	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
+		err = tx.PublishInline(nextState.root.full(), nextInline)
 	}
 	if err != nil {
 		clear(c.retirementAbsorbed[absorbedStart:])
@@ -3695,7 +3695,11 @@ func (c *Table) stagePrimaryState(
 	root.NextLogicalID = tx.NextLogicalID()
 	root.PrimaryRoot = primaryRoot
 	if c.journalID != ([16]byte{}) {
-		root.JournalID = c.journalID
+		if root.JournalID != c.journalID {
+			full := root.full()
+			full.JournalID = c.journalID
+			root = newFileStateRoot(full)
+		}
 	}
 	return c.nextFileState(root, tx.FileEnd(), freeHead), *inlineFree, nil
 }
@@ -3716,14 +3720,14 @@ func (c *Table) publishStagedPrimaryMutation(
 			var err error
 			var extracted []storeio.FreeExtent
 			extracted, err = tx.PublishInlineRetiring(
-				nextState.root, nextInline,
+				nextState.root.full(), nextInline,
 				c.retireRefScratch, c.retireScratch,
 				c.neverDurableRetirementOutput(),
 			)
 			c.retirementAbsorbed = absorbed[:len(extracted)]
 			return err
 		}
-		return tx.PublishInline(nextState.root, nextInline)
+		return tx.PublishInline(nextState.root.full(), nextInline)
 	}
 	if !c.buffered() {
 		if err := publish(false); err != nil {
