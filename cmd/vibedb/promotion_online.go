@@ -249,8 +249,14 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			}
 			owner := job.ID
 			tail := promotionTail{afterFirst: p.afterFirst, job: job, mirror: mirror, hook: p.hook}
+
 			if p.nodes != nil {
-				tail.replicate = func() error { return p.nodes.advance(ctx) }
+				tail.replicate = func(target snapshot.Position) error {
+					if err := p.nodes.advance(ctx); err != nil {
+						return err
+					}
+					return p.nodes.checkpoint(target)
+				}
 			}
 			defer func() { result = errors.Join(result, tail.close()) }()
 			if job.CaughtUp != "" {

@@ -48,7 +48,8 @@ exit "$status"
 LAUNCH
 chmod 755 "$tmp/launch"
 common=(--network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
-if [[ $fault == claimed || $fault == released ]]; then
+if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
+  if [[ $fault == checkpoint ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1 -e VIBEDB_TEST_CHECKPOINT=1); fi
   if [[ $fault == released ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1); fi
   mkdir "$tmp/tls"
   cat >"$tmp/tls/openssl.cnf" <<'CONF'
@@ -104,7 +105,7 @@ docker exec -e VIBEDB_PHYSICAL_TEST_SHARD_BINARY=/shard -e VIBEDB_PROMOTION_LAUN
   "$net-1" /test -test.run '^TestPromotionRemoteVoters$' -test.v -test.timeout=4m >"$tmp/results" 2>&1 &
 runner=$!
 lost=0
-if [[ $fault == claimed || $fault == released ]]; then
+if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
   lost=1
   for ((attempt=0;attempt<240;attempt++)); do
     if docker exec "$net-1" test -f "/tmp/$fault"; then break; fi

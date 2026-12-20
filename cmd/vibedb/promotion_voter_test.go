@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +89,21 @@ func TestPromotionRemoteVoters(t *testing.T) {
 	initial := pub.Position()
 	updates := 0
 	p.hook = func(phase string) error {
+		if phase == "advanced" && updates == 32 && os.Getenv("VIBEDB_TEST_CHECKPOINT") == "1" {
+			// An independent candidate has already made the exact suffix ready.
+			// The source really fences, but our job has not registered this cut.
+			if err := h.TryClaim(ctx, pub.Position(), strings.Repeat("e", 64)); err != snapshot.ErrNotReady {
+				return fmt.Errorf("peer readiness: %v", err)
+			}
+			if err := h.Release(ctx, pub); err != nil {
+				return err
+			}
+			if err := os.WriteFile("/tmp/checkpoint", nil, 0600); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		if phase == "claimed" && addr != "" {
 			if err := os.WriteFile("/tmp/claimed", nil, 0600); err != nil {
 				return err

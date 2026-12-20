@@ -14,7 +14,7 @@ import (
 )
 
 type promotionTail struct {
-	replicate  func() error
+	replicate  func(snapshot.Position) error
 	job        *dbimage.Job
 	mirror     string
 	hook       func(string) error
@@ -138,7 +138,7 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		if !j.RaftTail || j.Pending != to.String() {
 			return errors.New("promotion tail does not match pending cut")
 		}
-		if e := t.replicate(); e != nil {
+		if e := t.replicate(to); e != nil {
 			return e
 		}
 		if t.hook != nil {

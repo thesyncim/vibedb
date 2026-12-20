@@ -320,3 +320,52 @@ func testRetireReadyOnly(t *testing.T, restart bool) {
 		})
 	}
 }
+
+func TestResumeClaimAfterReplicationBeforeRegistration(t *testing.T) {
+	for _, state := range []string{"ready", "released", "fenced", strings.Repeat("c", 64)} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			db := vibedb.OpenMemory()
+			defer db.Close()
+			if e := InitLedger(ctx, db); e != nil {
+				t.Fatal(e)
+			}
+			h := Handoff{Name: "handoff", Ledger: db}
+			owner := strings.Repeat("b", 64)
+			old := Position{Base: strings.Repeat("a", 64), End: 1, Digest: [32]byte{1}}
+			next := old
+			next.End++
+			next.Digest[0]++
+			poll := ClaimPoll{RecordPosition: true, RetireReady: true}
+			defer poll.Close()
+			if e := poll.TryClaim(ctx, h, old, owner); e != ErrNotReady {
+				t.Fatal(e)
+			}
+			ticket, _ := h.ticket(next)
+			if _, e := db.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?,?)", ticket, state); e != nil {
+				t.Fatal(e)
+			}
+			wrong := next
+			wrong.Digest[1]++
+			if _, e := h.ResumeClaim(ctx, owner, wrong); e != ErrNotReady {
+				t.Fatal(e)
+			}
+			got, e := h.ResumeClaim(ctx, owner, next)
+			if state == "ready" || validSnapshotID(state) {
+				if e == nil {
+					t.Fatal("claimed without authority")
+				}
+				if raw, err := h.state(ctx, "rf3/"+owner); err != nil || raw != old.String() {
+					t.Fatal(raw, err)
+				}
+				return
+			}
+			if e != nil || got != next {
+				t.Fatal(got, e)
+			}
+			if got, e = h.ClaimedPosition(ctx, owner); e != nil || got != next {
+				t.Fatal(got, e)
+			}
+		})
+	}
+}

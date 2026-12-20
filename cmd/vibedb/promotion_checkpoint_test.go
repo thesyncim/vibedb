@@ -27,7 +27,7 @@ func TestPromotionRaftCheckpointReplay(t *testing.T) {
 		return j
 	}
 	calls := 0
-	tail := promotionTail{job: &job, replicate: func() error {
+	tail := promotionTail{job: &job, replicate: func(snapshot.Position) error {
 		calls++
 		if pending := current(); pending.Pending == "" || pending.Pending != job.Pending || pending.CaughtUp != job.CaughtUp {
 			t.Fatalf("missing durable replay intent %+v", pending)

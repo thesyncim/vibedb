@@ -135,11 +135,19 @@ but its reply was lost, the missing ticket permits a retry. The position
 update still checks the exact old value. A new seed or a late competing
 candidate can leave older rows behind. There is no time-based expiry.
 
-A ticket still marked `ready`, a
-different winner, a missing final position or an unavailable ledger keeps
-SQL closed. A broken transport must deliver EOF. A stalled stream alone
-does not trigger takeover. If the source fenced a newer suffix that RF3
-had not yet registered, resume the original workspace to finish catch-up.
+If the supervisor dies after a Raft acknowledgement and before advancing
+the owner row, a standby can repair the registration. It needs a complete
+checkpoint from the supervisor, an existing position for the same owner
+and seed, and a source fence or release for that exact checkpoint.
+It conditionally advances the old position, then checks ownership again.
+Recovery leaves the previous ready ticket in place.
+
+A ticket still marked `ready`, a different winner or an unavailable ledger
+keeps SQL closed. The transport must deliver EOF. A stalled stream alone
+does not trigger takeover. If no survivor received the final checkpoint
+and the ledger lacks that position, resume the original workspace.
+Checkpoints live in receiver memory until activation or ledger registration.
+They cannot recover a simultaneous restart of both receivers.
 
 ## Recovery
 
@@ -156,7 +164,16 @@ A damaged or conflicting receipt stops admission. The
 receiver refuses to initialize from an old seed after admission when
 the remote directory is missing. Never delete receipts to force a retry.
 
-The candidate replicates catch-up writes through Raft. Only after claiming
+The candidate replicates catch-up writes through Raft. After each confirmed
+advance it sends both receivers a 44-byte checkpoint on the existing launcher
+stream. The four-byte big-endian marker `0xffffffff` is outside the job length
+range. It precedes an eight-byte big-endian journal end and a 32-byte digest.
+The seed supplies the base. Receivers retain the last complete checkpoint,
+ignore a truncated tail on disconnect and reject regression or conflicting
+digests at the same end. Upgrade the receiver and supervisor together.
+An older receiver will reject the marker as an invalid job size.
+
+Only after claiming
 the exact final cut does the supervisor read and validate the durable
 activation job. It sends the same record to both receivers concurrently.
 The local SQL gate waits for both replies. An independent receiver that
@@ -226,3 +243,8 @@ The `released` case stops the candidate after source release, checks that
 there is no recorded winner, and removes the candidate before its next
 poll. The two standby receivers must finish the claim, read the final
 columnar update and commit and verify a new row.
+
+The `checkpoint` case stages an independent ready ticket and fences the
+source after the final Raft acknowledgement. It kills the supervisor before
+its owner row advances. Both remaining voters must recover the missing
+position, serve the last of 32 columnar updates and verify a new write.

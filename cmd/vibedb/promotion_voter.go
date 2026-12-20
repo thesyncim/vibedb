@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/snapshot"
 )
 
 const voterEnv = "VIBEDB_PROMOTION_VOTERS"
@@ -468,11 +469,77 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 	return syncDevDir(stage)
 }
 
-func readVoterJob(r io.Reader, root string) (dbimage.Job, error) {
-	var n uint32
-	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
-		return dbimage.Job{}, err
+// Outside the job length domain. The seed already binds the stream to
+// one base. Only send after the local shard confirms Raft replication.
+const voterCheckpoint = ^uint32(0)
+
+func (n *promotionNodes) checkpoint(pos snapshot.Position) error {
+	if n.remote[0] == nil {
+		return nil
 	}
+	var frame [44]byte
+	binary.BigEndian.PutUint32(frame[:4], voterCheckpoint)
+	binary.BigEndian.PutUint64(frame[4:12], uint64(pos.End))
+	copy(frame[12:], pos.Digest[:])
+	for _, v := range n.remote {
+		if err := v.send.SetWriteDeadline(time.Now().Add(devReadyTimeout)); err != nil {
+			return err
+		}
+		if _, err := v.send.Write(frame[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readVoterJob(r io.Reader, root string) (dbimage.Job, error) {
+	return readVoterStream(r, root, nil)
+}
+
+func readVoterStream(r io.Reader, root string, prepared *dbimage.Job) (dbimage.Job, error) {
+	var frame [44]byte
+	var last snapshot.Position
+	defer func() {
+		if last.Base != "" && last.End > 0 {
+			prepared.CaughtUp = last.String()
+		}
+	}()
+	for {
+		if _, err := io.ReadFull(r, frame[:4]); err != nil {
+			return dbimage.Job{}, err
+		}
+		n := binary.BigEndian.Uint32(frame[:4])
+		if n == voterCheckpoint && prepared != nil && prepared.Phase == "prepared" && prepared.RaftTail {
+			if _, err := io.ReadFull(r, frame[4:]); err != nil {
+				return dbimage.Job{}, err
+			}
+			if last.Base == "" {
+				var err error
+				last, err = snapshot.ParsePosition(prepared.Online)
+				if err != nil {
+					return dbimage.Job{}, err
+				}
+				if prepared.CaughtUp != "" {
+					prior, e := snapshot.ParsePosition(prepared.CaughtUp)
+					if e != nil || prior.Base != last.Base || prior.End < last.End {
+						return dbimage.Job{}, errors.New("invalid voter checkpoint")
+					}
+					last = prior
+				}
+			}
+			next := snapshot.Position{Base: last.Base, End: int64(binary.BigEndian.Uint64(frame[4:12]))}
+			copy(next.Digest[:], frame[12:])
+			if next.End <= 0 || next.End < last.End || next.End == last.End && next != last {
+				return dbimage.Job{}, errors.New("regressing voter checkpoint")
+			}
+			last = next
+			continue
+		}
+		return decodeVoterFrame(r, root, n)
+	}
+}
+
+func decodeVoterFrame(r io.Reader, root string, n uint32) (dbimage.Job, error) {
 	if n == 0 || n > dbimage.MaxJob {
 		return dbimage.Job{}, errors.New("invalid voter job size")
 	}
@@ -644,9 +711,13 @@ func receivePromotionVoter(root, binary string, number int, recovery voterRecove
 	finished := make(chan error, 1)
 	go func() {
 		var err error
-		active, err = readVoterJob(os.Stdin, root)
+		verified := job
+		active, err = readVoterStream(os.Stdin, root, &verified)
+		if err == nil && verified.CaughtUp != "" && active.CaughtUp != verified.CaughtUp {
+			err = errors.New("activation does not match verified checkpoint")
+		}
 		if serve && recovery.addr != "" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-			active, err = recovery.activation(ctx, job)
+			active, err = recovery.activation(ctx, verified)
 		}
 		finished <- err
 	}()

@@ -13,6 +13,13 @@ func (h Handoff) recordPosition(ctx context.Context, owner string, p Position, r
 	if err != nil || old == value {
 		return err
 	}
+	return h.storePosition(ctx, key, old, value, p, retire)
+}
+
+// Recovery passes a nonempty expected value so a standby can only
+// advance an existing registration, never create one.
+func (h Handoff) storePosition(ctx context.Context, key, old, value string, p Position, retire bool) error {
+	var err error
 	var changed int64
 	if old == "" {
 		result, e := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, ?)", key, value)
@@ -57,7 +64,9 @@ func (h Handoff) ClaimedPosition(ctx context.Context, owner string) (Position, e
 
 // ResumeClaim lets a prepared RF3 voter finish the same owner's interrupted
 // claim. The caller must supply the seed or latest checkpoint it has already
-// verified. This never registers readiness or releases a source.
+// verified. A newer quorum checkpoint can repair a missed
+// registration only when the source has independently fenced its exact
+// ticket. This never registers readiness or releases a source.
 func (h Handoff) ResumeClaim(ctx context.Context, owner string, minimum Position) (Position, error) {
 	if _, err := h.ticket(minimum); err != nil {
 		return Position{}, err
@@ -84,8 +93,27 @@ func (h Handoff) lookupPosition(ctx context.Context, owner string, minimum *Posi
 	if err != nil {
 		return Position{}, err
 	}
-	if minimum != nil && (pos.Base != minimum.Base || pos.End < minimum.End || pos.End == minimum.End && pos != *minimum) {
-		return Position{}, errWAL
+	if minimum != nil {
+		if pos.Base != minimum.Base || pos.End == minimum.End && pos != *minimum {
+			return Position{}, errWAL
+		}
+		if pos.End < minimum.End {
+			ticket, err = h.ticket(*minimum)
+			if err != nil {
+				return Position{}, err
+			}
+			state, e := h.state(ctx, ticket)
+			if e != nil {
+				return Position{}, e
+			}
+			if state != "released" && state != "fenced" && state != owner {
+				return Position{}, checkClaimHolder(state, owner)
+			}
+			if e = h.storePosition(ctx, "rf3/"+owner, raw, minimum.String(), *minimum, false); e != nil {
+				return Position{}, e
+			}
+			pos = *minimum
+		}
 	}
 	read := handoffRead{args: [1]any{ticket}}
 	holder, err := read.read(ctx, h.Ledger)

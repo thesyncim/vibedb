@@ -286,6 +286,12 @@ and 189 allocations/op. Reusing the poll in the same run took 12.529 µs
 with median 0 B/op and 0 allocations/op. Keep a poll for the lifetime
 of a candidate.
 
+`BenchmarkVoterCheckpoints` decodes 1,024 consecutive 44-byte frames
+from memory and saves the last complete position on EOF. Three runs of
+1,000 streams on the M4 Max took a median 15.436 µs per stream, 192 B
+and two allocations per stream. This excludes pipe writes, network
+transport, Raft replication and ledger recovery.
+
 `BenchmarkClaimedPosition` measured a median of 7.43 µs, 656 B/op and
 nine allocations in three Linux arm64 Docker runs. This reads the
 position and verifies the winner against an in-memory ledger. It excludes
