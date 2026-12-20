@@ -334,7 +334,10 @@ func TestColumnarPreparedStreamPreimage(t *testing.T) {
 	}
 	// A stale preimage would revert the first row's kind.
 	execSQL(t, db, "UPDATE items SET note = 'changed' WHERE id = 1")
-	pos := step(t, p)
+	if ok, err := p.CatchUp(ctx); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	pos := p.Position()
 	if pos.Base != base || step(t, m) != pos {
 		t.Fatal("mirror behind")
 	}
@@ -505,4 +508,26 @@ func BenchmarkColumnarSplitSpill(b *testing.B) {
 		db.Close()
 	}
 	b.ReportMetric(float64(reseeds)/float64(b.N), "reseeds/op")
+}
+
+func TestColumnarCommitPositionsAfterStaging(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	execSQL(t, db, columnarValues(1, 257))
+	staged := step(t, p)
+	if ok, err := p.Next(t.Context()); ok || err != nil {
+		t.Fatal("staged statement leaked a chunk", ok, err)
+	}
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (258,'a')")
+	execSQL(t, db, "DELETE FROM items WHERE id=1")
+	first := step(t, p)
+	second := step(t, p)
+	if ok, err := m.CatchUp(t.Context()); !ok || err != nil || m.Position() != second || second.Base != base.Base {
+		t.Fatal(ok, err, m.Position())
+	}
+	checkRows(t, m.root, staged.String(), 257)
+	checkRows(t, m.root, first.String(), 258)
+	checkRows(t, m.root, second.String(), 257)
 }

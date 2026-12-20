@@ -146,7 +146,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 	for i := range c.members {
 		m := &c.members[i]
 		if m.table.Generation() != m.generation {
-			if cut || changed >= 0 || m.table.IsColumnar() {
+			if cut || changed >= 0 || m.tracked != nil && m.generation < m.tracked.columnarStagedThrough {
 				return c.readGroup(ctx)
 			}
 			changed = i

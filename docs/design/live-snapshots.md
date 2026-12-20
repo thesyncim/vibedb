@@ -174,11 +174,16 @@ frame. A multi-table frame carries the participating appends and their
 decision log together. Several commits can share a frame between observations.
 Only synced frames are served.
 
-When a row journal grows, `Next` copies the new header slots with the
+When a row or columnar journal grows, `Next` copies the new header slots with the
 first unread standalone commit. Later commits keep their own restore
 points. A recycled journal has a different history and needs a verified
-checkpoint boundary or a new seed. Multi-table decisions, columnar cuts
+checkpoint boundary or a new seed. Multi-table decisions, split replay
 and oversized records can still group writes.
+
+A staged columnar insert may need several journal records. The publisher
+copies all its chunks in one cut so a restore never exposes part of the
+statement. Once the cursor acknowledges that cut, `Next` can again return
+individual columnar commits.
 
 The cursor keeps positions per table and reuses record buffers. If the
 next append would make the group exceed 45,043 sectors of 512 bytes,

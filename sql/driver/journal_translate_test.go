@@ -475,3 +475,67 @@ func TestRowJournalCheckpointPending(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarCascadeDecisionFault(t *testing.T) {
+	for _, layout := range []string{"", " USING columnar"} {
+		t.Run("parent"+layout, func(t *testing.T) {
+			db, path := openFKTestDB(t)
+			for _, q := range []string{
+				"CREATE TABLE parents (id BIGINT PRIMARY KEY)" + layout,
+				"CREATE TABLE children (id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES parents(id) ON DELETE CASCADE) USING columnar",
+				"INSERT INTO parents (id) VALUES (1)",
+				"INSERT INTO children (id,parent_id) VALUES (2,1)",
+			} {
+				if _, err := db.Exec(q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{Phase: storeio.TxnMarkerFaultCreateFileSync})
+			defer storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{})
+			_, err := db.Exec("DELETE FROM parents WHERE id=1")
+			if err == nil || !storeio.TxnMarkerCreateFaulted() {
+				t.Fatalf("expected decision failure, got %v", err)
+			}
+			assertTableCount(t, db, "parents", 1)
+			assertTableCount(t, db, "children", 1)
+			storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{})
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []int{1, 0} {
+				reopened, err := stdsql.Open("vibedb", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertTableCount(t, reopened, "parents", want)
+				assertTableCount(t, reopened, "children", want)
+				if want == 1 {
+					mustExecFK(t, reopened, "DELETE FROM parents WHERE id=1")
+				}
+				if err = reopened.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkColumnarCascadeDecision(b *testing.B) {
+	s := pagedProcedureSession(b, true, 0)
+	ctx := b.Context()
+	exec := func(q string) {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE parents (id BIGINT PRIMARY KEY)")
+	exec("CREATE TABLE children (id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES parents(id) ON DELETE CASCADE) USING columnar")
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		exec("INSERT INTO parents (id) VALUES (1)")
+		exec("INSERT INTO children (id,parent_id) VALUES (2,1)")
+		b.StartTimer()
+		exec("DELETE FROM parents WHERE id=1")
+	}
+}

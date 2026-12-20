@@ -561,6 +561,9 @@ func (c *stagedChunk) flush() error {
 		return nil
 	}
 	err := c.apply(0, len(c.entries))
+	if err == nil && c.table.isColumnar() {
+		c.table.columnarStagedThrough = c.table.collection.Generation()
+	}
 	c.reset(c.table)
 	if err == nil && stagedChunkAppliedHook != nil {
 		err = stagedChunkAppliedHook()

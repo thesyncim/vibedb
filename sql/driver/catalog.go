@@ -326,6 +326,9 @@ type table struct {
 	schemaRev      uint64
 
 	columnarCursors atomic.Int64
+	// Protected by db.mu. A cursor behind this generation must copy
+	// every chunk of the staged statement in one cut.
+	columnarStagedThrough uint64
 }
 
 // transactionTableLayout is the immutable part of one table incarnation that

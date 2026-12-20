@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -1860,6 +1861,29 @@ func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) 
 	return nil
 }
 
+func applyWideColumnarEdits(t *table, keys []string, edits map[string]*fkPlannedEdit, limitErr error) error {
+	var puts, deletes, docs [][]byte
+	for _, key := range keys {
+		ed := edits[key]
+		if ed.remove {
+			if ed.existed {
+				deletes = append(deletes, byteview.Bytes(key))
+			}
+		} else {
+			puts = append(puts, byteview.Bytes(key))
+			docs = append(docs, ed.newDoc)
+		}
+	}
+	if len(deletes) == 0 {
+		return putColumnarDocs(t, puts, docs)
+	}
+	if len(puts) != 0 {
+		return limitErr
+	}
+	_, err := deleteColumnarRows(t, deletes)
+	return err
+}
+
 // commitAutocommitLocked atomically commits all dirty tables in the plan.
 // Must be called with p.db.mu held for writing and p.tx == nil.
 func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
@@ -1876,7 +1900,8 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 	p.closeSnapshots()
 
 	// Ensure all dirty tables with non-empty edits are materialized.
-	dirty := make([]string, 0, len(p.dirtyTables))
+	var names [8]string
+	dirty := slices.Grow(names[:0], len(p.dirtyTables))
 	for _, name := range p.dirtyTables {
 		if len(p.editOrder[name]) == 0 {
 			continue
@@ -1907,56 +1932,6 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		return nil
 	}
 
-	applyColumnarTableEdits := func(name string, t *table) error {
-		beforeGen := t.collection.Generation()
-		keys := p.editOrder[name]
-		tableEdits := p.edits[name]
-		var delKeys [][]byte
-		var putKeys [][]byte
-		var putDocs [][]byte
-		for _, k := range keys {
-			ed := tableEdits[k]
-			if ed.remove {
-				if !ed.existed {
-					continue
-				}
-				delKeys = append(delKeys, []byte(k))
-			} else {
-				putKeys = append(putKeys, []byte(k))
-				putDocs = append(putDocs, ed.newDoc)
-			}
-		}
-		var err error
-		if len(delKeys) > 0 {
-			_, err = deleteColumnarRows(t, delKeys)
-		}
-		if err == nil && len(putKeys) > 0 {
-			err = putColumnarDocs(t, putKeys, putDocs)
-		}
-		if collectionMutationPublished(t.collection, beforeGen, err) {
-			t.conflicts.recordKeys(keys)
-			p.db.hnswOnFKEditsLocked(name, t, keys, tableEdits)
-			p.db.sidecarsOnFKEditsLocked(name, t, keys, tableEdits)
-		}
-		return mapDurableUniqueConstraintError(err)
-	}
-
-	var nonColumnarDirty []string
-	for _, name := range dirty {
-		t := p.db.tables[name]
-		if t.isColumnar() {
-			if err := applyColumnarTableEdits(name, t); err != nil {
-				return err
-			}
-		} else {
-			nonColumnarDirty = append(nonColumnarDirty, name)
-		}
-	}
-	if len(nonColumnarDirty) == 0 {
-		return nil
-	}
-	dirty = nonColumnarDirty
-
 	if len(dirty) == 1 {
 		name := dirty[0]
 		t := p.db.tables[name]
@@ -1970,17 +1945,23 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 					if !ed.existed {
 						continue
 					}
-					if err := batch.Delete([]byte(k)); err != nil {
+					if err := batch.Delete(byteview.Bytes(k)); err != nil {
 						return err
 					}
 				} else {
-					if err := batch.Put([]byte(k), ed.newDoc); err != nil {
+					if err := batch.Put(byteview.Bytes(k), ed.newDoc); err != nil {
 						return err
 					}
 				}
 			}
 			return nil
 		})
+		// A pure columnar insert/update or delete can exceed the journal
+		// batch limit and still publish one physical root. Never split a
+		// mixed edit into two independent publications.
+		if t.isColumnar() && (errors.Is(err, durable.ErrBatchTooLarge) || errors.Is(err, durable.ErrDocumentTooLarge)) && t.collection.PersistenceError() == nil {
+			err = applyWideColumnarEdits(t, keys, tableEdits, err)
+		}
 		if collectionMutationPublished(t.collection, beforeGen, err) {
 			t.conflicts.recordKeys(keys)
 			p.db.hnswOnFKEditsLocked(name, t, keys, tableEdits)
@@ -1989,57 +1970,40 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		return mapDurableUniqueConstraintError(err)
 	}
 
-	// Multi-table atomic commit via d.txnLog (UpdateTables).
+	// Multi-table atomic commit via the database decision log.
 	if p.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
-	members := make([]durable.NamedTable, 0, len(p.db.tables))
-	for name, t := range p.db.tables {
-		if t.collection == nil {
-			continue
-		}
-		members = append(members, durable.NamedTable{
-			Name: name, Table: t.collection,
-		})
-	}
-	slices.SortFunc(members, func(a, b durable.NamedTable) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	before := make(map[string]uint64, len(dirty))
+	// Every participant, including columnar tables, must prepare before
+	// the shared decision. The log already tracks unrelated tables.
+	slices.Sort(dirty)
+	var local [8]durable.NamedTable
+	var generations [8]uint64
+	members := slices.Grow(local[:0], len(dirty))
+	before := slices.Grow(generations[:0], len(dirty))
 	for _, name := range dirty {
-		before[name] = p.db.tables[name].collection.Generation()
+		c := p.db.tables[name].collection
+		before = append(before, c.Generation())
+		members = append(members, durable.NamedTable{Name: name, Table: c, BatchDocumentsHint: min(len(p.editOrder[name]), c.MaxBatchDocuments())})
 	}
-	err := durable.UpdateTables(
-		p.db.txnLog, members, p.db.txnLimits,
-		func(batch *durable.DatabaseBatch) error {
-			for _, name := range dirty {
-				wb, batchErr := batch.Table(name)
-				if batchErr != nil {
-					return batchErr
-				}
-				tableEdits := p.edits[name]
-				for _, k := range p.editOrder[name] {
-					ed := tableEdits[k]
-					if ed.remove {
-						if !ed.existed {
-							continue
-						}
-						if err := wb.Delete([]byte(k)); err != nil {
-							return err
-						}
-					} else {
-						if err := wb.Put([]byte(k), ed.newDoc); err != nil {
-							return err
-						}
-					}
-				}
+	var i int
+	err := durable.ApplyTableWrites(p.db.txnLog, members, p.db.txnLimits, func(name string) ([]byte, []byte, bool, bool) {
+		keys := p.editOrder[name]
+		for i < len(keys) {
+			k := keys[i]
+			i++
+			ed := p.edits[name][k]
+			if ed.remove && !ed.existed {
+				continue
 			}
-			return nil
-		},
-	)
-	for _, name := range dirty {
+			return byteview.Bytes(k), ed.newDoc, ed.remove, true
+		}
+		i = 0
+		return nil, nil, false, false
+	})
+	for i, name := range dirty {
 		t := p.db.tables[name]
-		if collectionMutationPublished(t.collection, before[name], err) {
+		if collectionMutationPublished(t.collection, before[i], err) {
 			t.conflicts.recordKeys(p.editOrder[name])
 			p.db.hnswOnFKEditsLocked(name, t, p.editOrder[name], p.edits[name])
 			p.db.sidecarsOnFKEditsLocked(name, t, p.editOrder[name], p.edits[name])

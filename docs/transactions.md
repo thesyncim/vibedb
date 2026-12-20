@@ -305,7 +305,9 @@ collides partway through. Commits with pending DDL, distributed targets,
 columnar tables or replicated tables keep their single-step bounds.
 
 A durable transaction that changes a columnar table and another table
-uses a shared commit decision. Only tables receiving writes prepare
+uses a shared commit decision. This includes an autocommit foreign-key
+cascade. For example, deleting a parent in a row table and its children
+in a columnar table succeeds or fails together. Only tables receiving writes prepare
 batches. A distributed participant also writes its transaction record.
 An unrelated table needs no batch, but the decision log still protects
 the whole catalog.
