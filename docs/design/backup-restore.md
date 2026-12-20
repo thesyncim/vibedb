@@ -104,6 +104,12 @@ the format identities before reading artifact data. A mismatch returns
 `clusterbackup.ErrBuildIdentity`. Once verified, the staging directory
 is an independent repository. Restore can continue without the original.
 
+A staged retry must match the complete permit, including the destination
+cluster and incarnation. Finish in-flight restores before upgrading.
+Older staged proofs cover only the restore ID and certificate, so this
+build refuses to continue those operations. Backup files and staging
+permits keep their existing encoding.
+
 The sealed operation fixes the certificate, artifacts, destination schemas,
 policy and generation-1 catalog. The destination needs a different pair of
 cluster ID and incarnation. Reusing the cluster ID with a new incarnation

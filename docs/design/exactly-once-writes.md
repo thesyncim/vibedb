@@ -420,7 +420,10 @@ the proof calculation alone, excluding catalog traversal, disk and network.
 If the local archive is missing, the gateway can ask surviving archive
 holders and current descendant voters over mutual TLS. It resolves saved
 voter identities for every intermediate child from the requested parent
-to the leaf. It only contacts nodes with a matching incarnation in the
+to the leaf. A bounded list skips repeated directory lookups for the same
+node and incarnation along that path. A restarted node has a new
+incarnation and requires a separate lookup. The gateway only contacts
+nodes with a matching incarnation in the
 active catalog. If the catalog changes during a lookup, recovery discards
 the result and can retry against the new generation.
 

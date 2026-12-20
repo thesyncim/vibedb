@@ -62,8 +62,8 @@ func TestLiveRF3ScanFence(t *testing.T) {
 }
 
 func BenchmarkScanFenceValidation(b *testing.B) {
-	before := distributedtxn.ScanFence{Applied: 42}
-	after := distributedtxn.ScanFence{Applied: 44}
+	before := distributedtxn.ScanFence{Applied: 42, Authority: [32]byte{1}}
+	after := distributedtxn.ScanFence{Applied: 44, Authority: before.Authority}
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := checkScanFence(before, after, 2); err != nil {
@@ -92,4 +92,34 @@ func TestScanFenceRejectsUnprovenCuts(t *testing.T) {
 			t.Errorf("%+v got %v", tc, err)
 		}
 	}
+}
+
+func TestScanFenceMissingAuthority(t *testing.T) {
+	f := distributedtxn.ScanFence{Applied: 42}
+	if !errors.Is(checkScanFence(f, f, 0), distributedtxn.ErrSerializationFailure) {
+		t.Fatal("accepted unauthenticated cut")
+	}
+}
+
+func TestScanFenceCatalogPublicationDuringBarrier(t *testing.T) {
+	var s ReplicatedShardParticipantStore
+	old, current := new(Snapshot), new(Snapshot)
+	route := ReplicatedRoute{AllocationGeneration: 1}
+	f := distributedtxn.ScanFence{Applied: 42, Authority: replicatedRouteID(route)}
+	verify := func(routes map[uint64]ReplicatedRoute, accept bool) {
+		t.Helper()
+		s.catalogIndex.Store(&replicatedParticipantCatalogIndex{generation: current.Generation(), routes: routes})
+		got, err := s.finishScanFence(old, current, 1, f)
+		if accept {
+			if err != nil || got != f {
+				t.Fatal(got, err)
+			}
+		} else if !errors.Is(err, distributedtxn.ErrSerializationFailure) || got != (distributedtxn.ScanFence{}) {
+			t.Fatal(got, err)
+		}
+	}
+	verify(map[uint64]ReplicatedRoute{1: route}, true)
+	route.AllocationGeneration++
+	verify(map[uint64]ReplicatedRoute{1: route}, false)
+	verify(nil, false)
 }

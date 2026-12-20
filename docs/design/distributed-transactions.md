@@ -204,7 +204,10 @@ range is therefore a conflict, which closes write skew through phantoms.
 
 RF3 protects serializable scans at group granularity. Before the first
 page, the gateway records the route identity and the leader's committed
-Raft index. The strong page read refuses outstanding shard intents. Even
+Raft index. If the catalog changes during either read barrier, the
+gateway checks the group again. A missing group or changed ownership
+invalidates the scan. An unrelated catalog change alone does not.
+The strong page read refuses outstanding shard intents. Even
 an empty page keeps the fence. Scans keep their per-key checks as well.
 
 A writer with a scan uses two-phase commit. After all write intents are

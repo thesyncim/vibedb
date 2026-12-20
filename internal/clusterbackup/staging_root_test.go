@@ -53,6 +53,26 @@ func TestRestoreStagingRootPublishesPermitLastAndReopensExactArtifacts(t *testin
 	if closeErr := artifact.Close(); readErr != nil || closeErr != nil || !bytes.Equal(got, payloads[1]) {
 		t.Fatalf("artifact=%d read=%v close=%v", len(got), readErr, closeErr)
 	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	permit := stagingPermit(certificate)
+	permit.TargetClusterID = certificate.Groups[0].Group.ClusterID
+	permit.TargetClusterIncarnation = certificate.Groups[0].Group.ClusterIncarnation
+	raw, err := AppendRestoreStagingPermit(nil, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(target, "permit"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if invalid, err := OpenRestoreStagingRoot(target, repositoryLimits()); !errors.Is(err, ErrRestoreStagingRoot) {
+		if invalid != nil {
+			_ = invalid.Close()
+		}
+		t.Fatalf("reopened restore targeting original source: %v", err)
+	}
+
 }
 
 func TestRestoreStagingRootRejectsPartialCorruptAndSymlinkState(t *testing.T) {

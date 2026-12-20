@@ -115,12 +115,31 @@ func TestBackupOperationCatalogLifecycleResumesOutcomeUnknown(t *testing.T) {
 	if err != nil || exported.Cursor[0] != backupStageExported {
 		t.Fatalf("exported=%+v err=%v", exported, err)
 	}
-	wrongPermit := clusterbackup.RestoreStagingPermit{Restore: backupTest32(21),
-		CertificateDigest: backupTest32(99), Groups: 2}
-	if _, err = controller.PublishRestoreStaged(t.Context(), exported, wrongPermit); !errors.Is(err, ErrBackupOperation) {
-		t.Fatalf("wrong certificate admitted err=%v", err)
+	permit := clusterbackup.RestoreStagingPermit{Restore: backupTest32(21), CertificateDigest: certificate.Digest, Groups: 2,
+		CatalogDigest: certificate.CatalogDigest, CatalogGeneration: certificate.CatalogGeneration,
+		TargetClusterID: backupTest16(31), TargetClusterIncarnation: backupTest16(32)}
+	for _, invalidate := range []func(*clusterbackup.RestoreStagingPermit){
+		func(p *clusterbackup.RestoreStagingPermit) { p.CertificateDigest[0]++ },
+		func(p *clusterbackup.RestoreStagingPermit) { p.CatalogDigest[0]++ },
+		func(p *clusterbackup.RestoreStagingPermit) { p.CatalogGeneration++ },
+		func(p *clusterbackup.RestoreStagingPermit) { p.Groups-- },
+		func(p *clusterbackup.RestoreStagingPermit) { p.Restore = [32]byte{} },
+		func(p *clusterbackup.RestoreStagingPermit) { p.TargetClusterID = [16]byte{} },
+		func(p *clusterbackup.RestoreStagingPermit) { p.TargetClusterIncarnation = [16]byte{} },
+	} {
+		wrong := permit
+		invalidate(&wrong)
+		if _, err = controller.PublishRestoreStaged(t.Context(), exported, wrong); !errors.Is(err, ErrBackupOperation) {
+			t.Fatalf("invalid staging permit %+v err=%v", wrong, err)
+		}
 	}
-	permit := clusterbackup.RestoreStagingPermit{Restore: backupTest32(21), CertificateDigest: certificate.Digest, Groups: 2}
+	other := permit
+	other.TargetClusterID[0]++
+	reincarnated := permit
+	reincarnated.TargetClusterIncarnation[0]++
+	if backupRestoreProof(permit) == backupRestoreProof(other) || backupRestoreProof(permit) == backupRestoreProof(reincarnated) {
+		t.Fatal("restore proof ignores destination identity")
+	}
 	staged, err := controller.PublishRestoreStaged(t.Context(), exported, permit)
 	if err != nil || staged.Cursor[0] != backupStageRestoreStaged {
 		t.Fatalf("staged=%+v err=%v", staged, err)

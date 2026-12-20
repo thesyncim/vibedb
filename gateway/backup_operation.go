@@ -210,10 +210,18 @@ func (controller *BackupOperationController) PublishRestoreStaged(ctx context.Co
 	certificateDigest := backupCertificateDigest(record.Cursor)
 	if !controller.authorized() || !validBackupRecord(record, backupStageExported) ||
 		certificateDigest == ([sha256.Size]byte{}) ||
-		permit.CertificateDigest != certificateDigest || permit.Groups != uint32(record.Cursor[1]) {
+		permit.CertificateDigest != certificateDigest || uint64(permit.Groups) != record.Cursor[1] ||
+		permit.CatalogGeneration != record.CatalogGeneration {
+		return ReplicatedOperationRecord{}, ErrBackupOperation
+	}
+	var intent backupOperationIntent
+	if vibejson.Unmarshal(record.Intent, &intent) != nil || !bytes.Equal(intent.CatalogDigest, permit.CatalogDigest[:]) {
 		return ReplicatedOperationRecord{}, ErrBackupOperation
 	}
 	proof := backupRestoreProof(permit)
+	if proof == ([sha256.Size]byte{}) {
+		return ReplicatedOperationRecord{}, ErrBackupOperation
+	}
 	next := record
 	next.Revision++
 	next.Cursor[0] = backupStageRestoreStaged
@@ -225,10 +233,14 @@ func (controller *BackupOperationController) PublishRestoreStaged(ctx context.Co
 }
 
 func backupRestoreProof(permit clusterbackup.RestoreStagingPermit) [sha256.Size]byte {
-	var proofInput [sha256.Size * 2]byte
-	copy(proofInput[:sha256.Size], permit.Restore[:])
-	copy(proofInput[sha256.Size:], permit.CertificateDigest[:])
-	return sha256.Sum256(proofInput[:])
+	// A retry may open a different staging directory. Bind the destination
+	// identity as well as the restore ID and certified source.
+	var buf [clusterbackup.RestoreStagingPermitBytes]byte
+	raw, err := clusterbackup.AppendRestoreStagingPermit(buf[:0], permit)
+	if err != nil {
+		return [sha256.Size]byte{}
+	}
+	return [sha256.Size]byte(raw[len(raw)-sha256.Size:])
 }
 
 func (controller *BackupOperationController) Complete(ctx context.Context, record ReplicatedOperationRecord) (ReplicatedOperationRecord, error) {
@@ -246,7 +258,7 @@ func (controller *BackupOperationController) Complete(ctx context.Context, recor
 
 func validBackupRecord(record ReplicatedOperationRecord, stage uint64) bool {
 	return validReplicatedOperation(record) && record.Kind == ReplicatedOperationBackup &&
-		record.State < ReplicatedOperationComplete && record.Cursor[0] == stage && record.Cursor[1] != 0
+		record.State < ReplicatedOperationComplete && record.Cursor[0] == stage && record.Cursor[1] != 0 && record.Proof != ([sha256.Size]byte{})
 }
 
 func validBackupGroup(group raftmember.GroupKey) bool {

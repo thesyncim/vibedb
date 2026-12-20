@@ -172,3 +172,41 @@ func TestSplitReceiptArchives(t *testing.T) {
 		t.Fatal("inherited across security fence")
 	}
 }
+
+func BenchmarkReceiptHolderRotation(b *testing.B) {
+	_, leaf := splitReceiptPathFixture(b, 32)
+	path := leaf.splitOrigin.receipts.raw
+	// One rotating voter alternates between two placements. Most old
+	// holders have left the directory.
+	for i := 0; i < len(path)/receiptHopBytes; i++ {
+		path[i*receiptHopBytes+receiptVoterOffset] = byte(i%2 + 1)
+	}
+	s := Snapshot{replicatedReplicas: make([]ReplicatedEndpoint, 2048)}
+	b.ReportAllocs()
+	for b.Loop() {
+		if s.visitReceiptHolders(path, func(ReplicatedEndpoint) bool { return false }) {
+			b.Fatal("unexpected proof")
+		}
+	}
+}
+
+func TestReceiptHolderRotation(t *testing.T) {
+	var path [5 * receiptHopBytes]byte
+	var s Snapshot
+	for i, inc := range []uint64{1, 2, 1, 2, 3} {
+		hint := path[i*receiptHopBytes+receiptVoterOffset:]
+		hint[0] = 42
+		binary.LittleEndian.PutUint64(hint[16:], inc)
+	}
+	for _, inc := range []uint64{2, 3} {
+		s.replicatedReplicas = append(s.replicatedReplicas, ReplicatedEndpoint{Node: [16]byte{42}, NodeIncarnation: inc})
+	}
+	calls := 0
+	ok := s.visitReceiptHolders(path[:], func(peer ReplicatedEndpoint) bool {
+		calls++
+		return peer.NodeIncarnation == 3
+	})
+	if !ok || calls != 2 {
+		t.Fatalf("found=%v, probes=%d", ok, calls)
+	}
+}

@@ -30,11 +30,28 @@ type RestoreStagingRoot struct {
 	path       string
 }
 
-func AppendRestoreStagingPermit(dst []byte, permit RestoreStagingPermit) ([]byte, error) {
+func (permit RestoreStagingPermit) valid() bool {
 	if permit.Restore == ([sha256.Size]byte{}) || permit.CertificateDigest == ([sha256.Size]byte{}) ||
 		permit.CatalogGeneration == 0 || permit.CatalogDigest == ([sha256.Size]byte{}) ||
 		permit.TargetClusterID == ([16]byte{}) || permit.TargetClusterIncarnation == ([16]byte{}) ||
 		permit.Groups == 0 {
+		return false
+	}
+	return true
+}
+
+// Both initial staging and reopen must require a distinct destination.
+func (permit RestoreStagingPermit) matches(c Certificate) bool {
+	if !permit.valid() || permit.CertificateDigest != c.Digest || permit.CatalogGeneration != c.CatalogGeneration ||
+		permit.CatalogDigest != c.CatalogDigest || int(permit.Groups) != len(c.Groups) {
+		return false
+	}
+	source := c.Groups[0].Group
+	return permit.TargetClusterID != source.ClusterID || permit.TargetClusterIncarnation != source.ClusterIncarnation
+}
+
+func AppendRestoreStagingPermit(dst []byte, permit RestoreStagingPermit) ([]byte, error) {
+	if !permit.valid() {
 		return dst, ErrRestoreStagingRoot
 	}
 	start := len(dst)
@@ -65,8 +82,8 @@ func OpenRestoreStagingPermit(raw []byte) (RestoreStagingPermit, error) {
 	copy(permit.CatalogDigest[:], raw[80:112])
 	copy(permit.TargetClusterID[:], raw[112:128])
 	copy(permit.TargetClusterIncarnation[:], raw[128:144])
-	if _, err := AppendRestoreStagingPermit(nil, permit); err != nil {
-		return RestoreStagingPermit{}, err
+	if !permit.valid() {
+		return RestoreStagingPermit{}, ErrRestoreStagingRoot
 	}
 	return permit, nil
 }
@@ -120,19 +137,10 @@ func BuildRestoreStagingRoot(ctx context.Context, path string, limits Repository
 	certificate Certificate, permit RestoreStagingPermit, source ArtifactSource,
 ) (*RestoreStagingRoot, error) {
 	if ctx == nil || source == nil || path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path ||
-		permit.CertificateDigest != certificate.Digest || permit.CatalogGeneration != certificate.CatalogGeneration ||
-		permit.CatalogDigest != certificate.CatalogDigest || permit.Groups != uint32(len(certificate.Groups)) {
+		!permit.matches(certificate) {
 		return nil, ErrRestoreStagingRoot
 	}
 	if err := CheckBuildIdentity(certificate); err != nil {
-		return nil, err
-	}
-	if len(certificate.Groups) == 0 ||
-		permit.TargetClusterID == certificate.Groups[0].Group.ClusterID &&
-			permit.TargetClusterIncarnation == certificate.Groups[0].Group.ClusterIncarnation {
-		return nil, ErrRestoreStagingRoot
-	}
-	if _, err := AppendRestoreStagingPermit(nil, permit); err != nil {
 		return nil, err
 	}
 	if cause := context.Cause(ctx); cause != nil {
@@ -211,8 +219,7 @@ func OpenRestoreStagingRoot(path string, limits RepositoryLimits) (*RestoreStagi
 		return nil, err
 	}
 	certificate, err := repository.Certificate(permit.CertificateDigest)
-	if err != nil || certificate.CatalogGeneration != permit.CatalogGeneration ||
-		certificate.CatalogDigest != permit.CatalogDigest || len(certificate.Groups) != int(permit.Groups) {
+	if err != nil || !permit.matches(certificate) {
 		_ = repository.Close()
 		return nil, errors.Join(ErrRestoreStagingRoot, err)
 	}

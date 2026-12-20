@@ -35,7 +35,29 @@ func (s *ReplicatedShardParticipantStore) CaptureScanFence(ctx context.Context, 
 	}
 	f.Authority = replicatedRouteID(route)
 	f.Applied, err = s.executor.replicatedReadBarrier(ctx, route, auth, false)
-	return f, err
+	if err != nil {
+		return distributedtxn.ScanFence{}, err
+	}
+	return s.finishScanFence(snap, s.catalog.Current(), group, f)
+}
+
+func validScanFence(f distributedtxn.ScanFence) bool {
+	return f.Applied != 0 && f.Authority != ([32]byte{})
+}
+
+func (s *ReplicatedShardParticipantStore) finishScanFence(snap, current *Snapshot, group uint64, f distributedtxn.ScanFence) (distributedtxn.ScanFence, error) {
+	if !validScanFence(f) {
+		return distributedtxn.ScanFence{}, distributedtxn.ErrSerializationFailure
+	}
+	// A split can replace the catalog while the old leader answers.
+	// Recheck only on publication, allowing unrelated catalog changes.
+	if current != snap {
+		next, e := s.resolveRoute(current, group)
+		if e != nil || replicatedRouteID(next) != f.Authority {
+			return distributedtxn.ScanFence{}, distributedtxn.ErrSerializationFailure
+		}
+	}
+	return f, nil
 }
 
 // All of this transaction's writes are intent-locked before the second
@@ -43,6 +65,9 @@ func (s *ReplicatedShardParticipantStore) CaptureScanFence(ctx context.Context, 
 // per page. A replicated coordinator begin precedes all prepares. Anything
 // else, including retries and unrelated changes, requires a fresh snapshot.
 func (s *ReplicatedShardParticipantStore) ValidateScanFence(ctx context.Context, group, txn uint64, readTS hlc.Timestamp, before distributedtxn.ScanFence) error {
+	if !validScanFence(before) {
+		return distributedtxn.ErrSerializationFailure
+	}
 	g := s.getOrCreateGroup(group)
 	g.mu.RLock()
 	stale := readTS.Less(g.commitFloor)
@@ -70,7 +95,7 @@ func (s *ReplicatedShardParticipantStore) ValidateScanFence(ctx context.Context,
 }
 
 func checkScanFence(before, after distributedtxn.ScanFence, own uint64) error {
-	if before.Applied == 0 || before.Authority != after.Authority || after.Applied < before.Applied || after.Applied-before.Applied != own {
+	if !validScanFence(before) || before.Authority != after.Authority || after.Applied < before.Applied || after.Applied-before.Applied != own {
 		return distributedtxn.ErrSerializationFailure
 	}
 	return nil

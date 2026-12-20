@@ -126,6 +126,10 @@ func (o *ReplicatedSplitOrigin) receiptAuthority(old ReplicatedRoute, leaf *repl
 // The certified suffix starts at the requested parent. Intermediate
 // generations may still hold the only available copy of a receipt.
 func (s *Snapshot) visitReceiptHolders(suffix []byte, visit func(ReplicatedEndpoint) bool) bool {
+	// The pinned directory is immutable. A miss for one incarnation
+	// remains a miss across all hops in this suffix. Keep this filter
+	// separate so absent voters cannot crowd out the RPC deduplicator.
+	var resolved receiptPeers
 	var previous []byte
 	for ; len(suffix) >= receiptHopBytes; suffix = suffix[receiptHopBytes:] {
 		hints := suffix[receiptVoterOffset:receiptHopBytes]
@@ -136,9 +140,13 @@ func (s *Snapshot) visitReceiptHolders(suffix []byte, visit func(ReplicatedEndpo
 		for ; len(hints) > 0; hints = hints[receiptVoterBytes:] {
 			id := [16]byte(hints[:16])
 			inc := binary.LittleEndian.Uint64(hints[16:])
-			for _, peer := range s.replicatedReplicas {
+			if !resolved.firstIdentity(id, inc) {
+				continue
+			}
+			for i := range s.replicatedReplicas {
+				peer := &s.replicatedReplicas[i]
 				if peer.Node == id && peer.NodeIncarnation == inc {
-					if visit(peer) {
+					if visit(*peer) {
 						return true
 					}
 					break
@@ -172,14 +180,18 @@ type receiptPeers struct {
 }
 
 func (p *receiptPeers) first(peer ReplicatedEndpoint) bool {
+	return p.firstIdentity(peer.Node, peer.NodeIncarnation)
+}
+
+func (p *receiptPeers) firstIdentity(node [16]byte, incarnation uint64) bool {
 	for i, id := range p.nodes[:p.count] {
-		if id == peer.Node && p.incarnations[i] == peer.NodeIncarnation {
+		if id == node && p.incarnations[i] == incarnation {
 			return false
 		}
 	}
 	if p.count < len(p.nodes) {
-		p.nodes[p.count] = peer.Node
-		p.incarnations[p.count] = peer.NodeIncarnation
+		p.nodes[p.count] = node
+		p.incarnations[p.count] = incarnation
 		p.count++
 	}
 	return true
