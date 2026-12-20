@@ -207,11 +207,15 @@ func (v *remoteVoter) seed(c devClusterManifest, i int) error {
 	}
 	receipt := filepath.Join(root, dbimage.Directory, "voter-"+strconv.Itoa(i+1))
 	switch b {
-	case 'S':
+	case 'S', 'C':
 		if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("remote voter disk lost, refusing stale bootstrap")
 		}
-		if e = writeVoterFiles(v.send, root, c, i); e != nil {
+		var offsets io.Reader
+		if b == 'C' {
+			offsets = v.recv
+		}
+		if e = streamVoterFiles(v.send, root, c, i, offsets); e != nil {
 			return e
 		}
 	case 'R':
@@ -259,11 +263,21 @@ func voterCanResume(prior, next *dbimage.Job) bool {
 }
 
 func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) error {
+	return streamVoterFiles(w, root, c, i, nil)
+}
+
+func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, offsets io.Reader) error {
 	node := c.NodeManifests[i]
 	// Cover file bytes as well as the tar headers. The receiver verifies
 	// this trailer before publishing any file or acknowledging installation.
 	digest := sha256.New()
-	t := tar.NewWriter(io.MultiWriter(w, digest))
+	t := voterSeedWriter{}
+	wire := w
+	if offsets != nil {
+		t.retry = &voterSuffix{wire: w, offsets: offsets}
+		wire = t.retry
+	}
+	t.Writer = tar.NewWriter(io.MultiWriter(wire, digest))
 	block := dbimage.BorrowBlock()
 	defer block.Release()
 	buf := block[:]
@@ -272,7 +286,7 @@ func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) erro
 		if e != nil || !voterFileAllowed(name, i+1) {
 			return fmt.Errorf("invalid voter file %s", path)
 		}
-		return writeVoterMember(t, path, filepath.ToSlash(name), buf)
+		return writeVoterMember(&t, path, filepath.ToSlash(name), buf)
 	}
 	// No client keys, other member keys, or the standalone source image.
 	for _, p := range []string{node.Certificate, node.Key, node.GatewayCertificate, node.GatewayKey, c.Roots, c.AuthorizationPolicy, c.DurableAckKey, c.CatalogPath, devPhysicalControlPath(c, i), filepath.Join(root, "initial-node-directory.vibejson"), filepath.Join(root, fmt.Sprintf("catalog-genesis-node-%d.vibejson", i+1))} {
@@ -331,6 +345,7 @@ func voterFileAllowed(name string, number int) bool {
 func readVoterFiles(r io.Reader, stage string, number int) error {
 	digest := sha256.New()
 	tr := tar.NewReader(io.TeeReader(r, digest))
+	retry, _ := r.(*voterPrefix)
 	block := dbimage.BorrowBlock()
 	defer block.Release()
 	buf := block[:]
@@ -360,11 +375,20 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 		if e != nil {
 			return e
 		}
-		_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
+		if retry != nil && h.Size >= voterResumeThreshold {
+			e = retry.offer(name, h.Size)
+		}
+		if e == nil {
+			_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
+		}
 		if e == nil {
 			e = f.Sync()
 		}
-		if e = errors.Join(e, f.Close()); e != nil {
+		e = errors.Join(e, f.Close())
+		if retry != nil {
+			e = errors.Join(e, retry.finish(name, e == nil))
+		}
+		if e != nil {
 			return e
 		}
 	}
@@ -433,22 +457,55 @@ func receivePromotionVoter(root, binary string, number int) error {
 		if job.Phase != "prepared" || job.Pending != "" || job.CaughtUp != "" {
 			return errors.New("missing retained voter state")
 		}
-		// LockRoot excludes concurrent receivers. A killed process cannot
-		// run its deferred cleanup. Reclaim only this installation's private
-		// scratch before requesting bytes, never a published voter directory.
 		stage := voterStage(root, job.ID, number, expected)
-		if e = os.RemoveAll(stage); e != nil {
-			return e
+		previous := stage + ".previous"
+		// Only the locked receiver can rotate these private scratch directories.
+		if info, err := os.Lstat(stage); err == nil {
+			if !info.IsDir() {
+				return errors.New("invalid voter stage")
+			}
+			if e = os.RemoveAll(previous); e != nil {
+				return e
+			}
+			if e = os.Rename(stage, previous); e != nil {
+				return e
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		var input io.Reader = os.Stdin
+		greeting := byte('S')
+		if info, err := os.Lstat(previous); err == nil {
+			if !info.IsDir() {
+				return errors.New("invalid previous voter stage")
+			}
+			old, err := os.OpenRoot(previous)
+			if err != nil {
+				return err
+			}
+			defer old.Close()
+			input = &voterPrefix{wire: os.Stdin, offsets: os.Stdout, previous: old}
+			greeting = 'C'
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 		if e = os.Mkdir(stage, 0700); e != nil {
 			return e
 		}
-		defer os.RemoveAll(stage)
-		if _, e = os.Stdout.Write([]byte{'S'}); e != nil {
+		if _, e = os.Stdout.Write([]byte{greeting}); e != nil {
 			return e
 		}
-		if e = readVoterFiles(os.Stdin, stage, number); e != nil {
-			return e
+		if e = readVoterFiles(input, stage, number); e != nil {
+			if errors.Is(e, io.ErrUnexpectedEOF) || errors.Is(e, io.EOF) {
+				return e
+			}
+			return errors.Join(e, os.RemoveAll(stage), os.RemoveAll(previous))
+		}
+		defer os.RemoveAll(stage)
+		if greeting == 'C' {
+			if e = os.RemoveAll(previous); e != nil {
+				return e
+			}
 		}
 		if e = check(stage); e != nil {
 			return e

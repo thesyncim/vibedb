@@ -94,12 +94,24 @@ recover from a verified backup. Keep the old writer fenced.
 ## Recover an interrupted transfer
 
 Retry with the same workspace, job and voter disks. Before publication,
-the receiver removes its partial copy under the workspace lock and
-requests the full seed again. The staging path depends on the destination,
-job, voter number and manifest digest. Changing any of them leaves the
-old scratch directory untouched. After publication the receiver reuses
-the installed files, even if the supervisor missed the acknowledgement.
-A prepared voter stays closed to SQL until activation.
+the receiver looks for a partial seed identified by the destination, job,
+voter number and manifest digest. Keep these stable across retries.
+
+A fresh receiver requests a full stream with `S`. A retry sends `C` and,
+after each regular file header for at least 64 KiB, replies with an
+eight-byte unsigned big-endian prefix length. Zero requests the entire
+file. The sender rejects offsets beyond the file size and sends only the
+remaining bytes. Both sides hash the complete archive including retained
+bytes. A checksum mismatch discards the bad staging copy and stops
+installation. Retry to fetch a clean seed.
+
+This saves network traffic. Both machines still read the prefix. Allow
+temporary space for a second copy of the largest retained file while
+the receiver builds and syncs its replacement. A second interruption can
+lose progress on files the latest attempt has yet to reach. After
+publication the receiver replies with `R` and reuses the installed files,
+even if the supervisor missed the acknowledgement. A prepared voter
+stays closed to SQL until activation.
 
 ## Verify placement
 

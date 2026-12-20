@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-func writeVoterMember(t *tar.Writer, path, name string, buf []byte) error {
+func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err

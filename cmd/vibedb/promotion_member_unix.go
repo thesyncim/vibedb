@@ -12,7 +12,7 @@ import (
 
 // Stat the descriptor we actually stream. Never follow a substituted credential
 // symlink or block on a FIFO. Avoid poll descriptors and finalizers per member.
-func writeVoterMember(t *tar.Writer, path, name string, buf []byte) error {
+func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
 	const flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Open(path, flags, 0)
 	for err == unix.EINTR {

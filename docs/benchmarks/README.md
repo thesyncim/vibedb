@@ -187,6 +187,18 @@ separate path checks and Go file objects. Three 100-iteration runs ranged
 from 661 to 782 µs. The previous 699 µs sample falls inside that range.
 The benchmark excludes network transfer and receiver disk syncs.
 
+For [interrupted RF3 transfers](../design/promotion-voters.md#recover-an-interrupted-transfer),
+`BenchmarkVoterResumeSender` counts outbound bytes including metadata and
+checksums for a 1 MiB member. Medians of three 100-iteration runs on the
+same Mac include a counting writer and exclude receiver I/O and network
+round trips. The sender reads and hashes the entire file in every case.
+
+| Retained prefix | Bytes sent | Sender time | Allocations/op |
+| --- | ---: | ---: | ---: |
+| None | 1,063,456 | 917 µs | 135 |
+| 512 KiB | 539,168 | 901 µs | 137 |
+| 1 MiB | 14,880 | 979 µs | 137 |
+
 `BenchmarkSnapshotPeer/Cold` fetched a 1 MiB seed in one GET instead of
 three. Allocations fell from 394 to 224 and allocated bytes from 50,055
 to 23,861 per seed. `BenchmarkColumnarIncrementalMirror` averaged 804
