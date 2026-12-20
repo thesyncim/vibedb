@@ -81,3 +81,92 @@ func BenchmarkSplitAbortReceipt(b *testing.B) {
 		}
 	}
 }
+
+func TestPagedSplitAbortReceipt(t *testing.T) {
+	for _, mode := range []string{"prepared", "staging", "refused", "commit", "coordinator", "page-zero"} {
+		t.Run(mode, func(t *testing.T) {
+			f := pagedTestFixture(t)
+			pages := pagedRows("split", 3, 5)
+			if mode == "refused" {
+				pages[1][0].Mutations[0].Key = pages[0][0].Mutations[0].Key
+			}
+			p := newPagedTarget(t, f, transactionCodecID(94), pages)
+			p.remoteCoordinator = mode != "coordinator"
+			stage := p.stage()
+			e := SplitAbortEvidence{Pin: transactionCodecDigest(19), Mutation: p.root, Coordinator: replication.ID128(stage.CoordinatorGroup), Incarnation: f.binding.ShardIncarnation, Allocation: f.binding.AllocationGeneration}
+			if mode == "coordinator" {
+				e = SplitAbortEvidence{Pin: e.Pin, Mutation: p.root, TargetCount: 1}
+			}
+			q := e.Challenge(f.binding, f.machine.manifestDigest, p.id)
+			verify := func(want bool) {
+				t.Helper()
+				cut, err := p.machine.SplitReceiptCut()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cut.Close()
+				var dst bytes.Buffer
+				if err = cut.WriteSplitReceipts(&dst); err != nil {
+					t.Fatal(err)
+				}
+				var proof SplitReceiptProof
+				if _, ok := q.Lookup(bytes.NewReader(dst.Bytes()), int64(dst.Len()), &proof); ok != want || !want && dst.Len() != 0 {
+					t.Fatalf("receipt=%v want=%v state=%+v", ok, want, p.control())
+				}
+				if want {
+					wrong := q
+					wrong.Command[0] ^= 1
+					if _, ok := wrong.Lookup(bytes.NewReader(dst.Bytes()), int64(dst.Len()), &proof); ok {
+						t.Fatal("wrong challenge accepted")
+					}
+				}
+			}
+			switch mode {
+			case "page-zero":
+				holder := newPagedTarget(t, f, transactionCodecID(91), pages)
+				holder.mustApply(holder.stageCommand(0, 0))
+				p.index = holder.index
+				c, _ := p.apply(p.stageCommand(0, 0))
+				if c.ResultCode != ResultIndexConflict {
+					t.Fatal(c.ResultCode)
+				}
+				verify(true)
+				return
+			case "coordinator":
+				p.mustApply(p.beginCommand())
+				p.mustApply(p.stageCommand(1, 1))
+				p.mustApply(p.stageCommand(2, 2))
+				p.mustApply(transactionCompletionCommand(t, f.binding, distributedtxn.ReplicatedCommand{
+					Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedAbortCoordinator, ID: p.id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+				}, nil))
+			case "staging":
+				p.mustApply(p.stageCommand(0, 0))
+				p.mustApply(p.stageCommand(1, 1))
+			case "refused":
+				p.mustApply(p.stageCommand(0, 0))
+				c, _ := p.apply(p.stageCommand(1, 1))
+				if c.ResultCode != ResultIndexConflict {
+					t.Fatal(c.ResultCode)
+				}
+			default:
+				p.stageAll()
+			}
+			verify(false)
+			c := p.control()
+			rev := c.Revision
+			for i := range c.PagesStaged {
+				result := p.mustApply(p.releaseCommand(mode == "commit", i, c.PagesStaged, rev))
+				rev = result.Revision
+				verify(mode != "commit" && mode != "coordinator" && i+1 == c.PagesStaged)
+			}
+			if mode == "coordinator" {
+				p.mustApply(transactionCompletionCommand(t, f.binding, distributedtxn.ReplicatedCommand{
+					Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator, ID: p.id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
+					Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{}),
+				}, nil))
+				verify(true)
+			}
+			requireNoTransactionResidue(t, p.machine)
+		})
+	}
+}

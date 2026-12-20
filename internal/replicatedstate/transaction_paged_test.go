@@ -14,13 +14,14 @@ import (
 
 // pagedTarget drives one paged participant through a machine.
 type pagedTarget struct {
-	t       testing.TB
-	fixture relationBundleFixture
-	machine *Machine
-	id      distributedtxn.ID
-	pages   [][]replication.RelationMutationBatch
-	root    distributedtxn.Digest
-	index   uint64
+	remoteCoordinator bool
+	t                 testing.TB
+	fixture           relationBundleFixture
+	machine           *Machine
+	id                distributedtxn.ID
+	pages             [][]replication.RelationMutationBatch
+	root              distributedtxn.Digest
+	index             uint64
 }
 
 func newPagedTarget(
@@ -46,8 +47,12 @@ func newPagedTarget(
 }
 
 func (p *pagedTarget) stage() distributedtxn.TransactionTargetStage {
+	group := distributedtxn.ID(p.fixture.binding.GroupID)
+	if p.remoteCoordinator {
+		group[0] ^= 1
+	}
 	return distributedtxn.TransactionTargetStage{
-		CoordinatorGroup:            distributedtxn.ID(p.fixture.binding.GroupID),
+		CoordinatorGroup:            group,
 		CoordinatorShardIncarnation: distributedtxn.ID(p.fixture.binding.ShardIncarnation),
 		CoordinatorAllocation:       p.fixture.binding.AllocationGeneration,
 		BucketBits:                  8,
@@ -532,13 +537,8 @@ func TestPagedTargetRecoveryReadReportsProgress(t *testing.T) {
 	}
 }
 
-// A coordinator begin stages its own paged target's page 0 in the same
-// entry. The coordinator cannot commit until the final page votes yes.
-func TestPagedCoordinatorBeginStagesPageZeroAndCommitsAfterVote(t *testing.T) {
-	fixture := pagedTestFixture(t)
-	id := transactionCodecID(107)
-	pages := pagedRows("begin", 3, 20)
-	target := newPagedTarget(t, fixture, id, pages)
+func (target *pagedTarget) beginCommand() []byte {
+	t, fixture, id, pages := target.t, target.fixture, target.id, target.pages
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
 		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryLease: 1,
@@ -560,7 +560,17 @@ func TestPagedCoordinatorBeginStagesPageZeroAndCommitsAfterVote(t *testing.T) {
 		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: payload,
 		Target: target.stage(), Page: distributedtxn.TargetPage{Paged: true},
 	}
-	begin := transactionCompletionCommand(t, fixture.binding, beginControl, pages[0])
+	return transactionCompletionCommand(t, fixture.binding, beginControl, pages[0])
+}
+
+// A coordinator begin stages its own paged target's page 0 in the same
+// entry. The coordinator cannot commit until the final page votes yes.
+func TestPagedCoordinatorBeginStagesPageZeroAndCommitsAfterVote(t *testing.T) {
+	fixture := pagedTestFixture(t)
+	id := transactionCodecID(107)
+	pages := pagedRows("begin", 3, 20)
+	target := newPagedTarget(t, fixture, id, pages)
+	begin := target.beginCommand()
 	if result := target.mustApply(begin); result.Revision != 1 {
 		t.Fatalf("paged begin result = %+v", result)
 	}

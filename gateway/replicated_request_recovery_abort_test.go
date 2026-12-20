@@ -739,3 +739,50 @@ func BenchmarkAbortReleaseWitness(b *testing.B) {
 		}
 	}
 }
+
+func TestPagedAbortReleaseAfterOwnershipChange(t *testing.T) {
+	reader, work, _, _ := abortWitnessFixture(t)
+	r := &reader.result.Records[0]
+	r.Paged = true
+	r.PayloadKind = distributedtxn.ReplicatedPayloadTargetStage
+	r.CancellationWitness = false
+	r.TargetOrdinal = 0
+	r.PagesStaged, r.PagesReleased, r.Revision = 3, 3, 8
+	verify := func(want error) {
+		t.Helper()
+		if err := verifyAbortRelease(t.Context(), reader, distributedtxn.ID{1}, work.route, work); !errors.Is(err, want) {
+			t.Fatalf("err=%v want=%v", err, want)
+		}
+	}
+	verify(nil)
+	r.PagesReleased--
+	verify(ErrDurableRequestConflict)
+	r.PagesReleased++
+	r.Revision = 7
+	verify(nil)
+	r.Revision = 6
+	verify(ErrDurableRequestConflict)
+	r.PagesStaged, r.PagesReleased, r.Revision = 1<<63, 1<<63, 2
+	verify(ErrDurableRequestConflict)
+	r.PagesStaged, r.PagesReleased, r.Revision = 0, 0, 3
+	verify(nil)
+	r.CancellationWitness = true
+	verify(ErrDurableRequestConflict)
+}
+
+func BenchmarkPagedAbortReleaseWitness(b *testing.B) {
+	reader, work, _, _ := abortWitnessFixture(b)
+	r := &reader.result.Records[0]
+	r.Paged = true
+	r.PayloadKind = distributedtxn.ReplicatedPayloadTargetStage
+	r.CancellationWitness = false
+	r.TargetOrdinal = 0
+	r.PagesStaged, r.PagesReleased, r.Revision = 1000000, 1000000, 2000002
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := verifyAbortRelease(ctx, reader, distributedtxn.ID{1}, work.route, work); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

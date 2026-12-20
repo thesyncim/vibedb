@@ -39,15 +39,54 @@ func (e SplitAbortEvidence) Challenge(b Binding, manifest [32]byte, id distribut
 	return q
 }
 
+// PagedAbortReleased verifies terminal progress in a decoded target summary.
+// Callers must also match the transaction, coordinator and mutation identity.
+func (r *TransactionRecoveryRecord) PagedAbortReleased() bool {
+	if !r.Paged || r.Role != distributedtxn.ReplicatedRoleTarget || r.State != uint8(distributedtxn.TargetReleased) ||
+		r.CancellationWitness || r.TargetOrdinal != 0 || r.PayloadKind != distributedtxn.ReplicatedPayloadTargetStage ||
+		r.AffectedRowsValid || r.AffectedRows != 0 || !r.CommitTimestamp.IsEmpty() || r.PagesStaged != r.PagesReleased {
+		return false
+	}
+	n := r.PagesStaged
+	if n == 0 {
+		// A refusal on page zero persists only the vote witness.
+		return r.Revision == 3 && r.PrepareTimestamp.IsEmpty()
+	}
+	// Each staged and released page costs a revision. The final abort
+	// adds one and a completed vote (yes or no) adds one more. Subtract
+	// instead of doubling a page count supplied by a remote peer.
+	if r.Revision <= n || r.Revision-n <= n {
+		return false
+	}
+	extra := r.Revision - n - n
+	if !r.PrepareTimestamp.IsEmpty() {
+		return n >= 2 && extra == 2
+	}
+	return extra == 1 || extra == 2
+}
+
 func (s *SplitReceiptCut) abortReceipt(snap *durable.Snapshot, c TransactionControlView) (SplitReceiptChallenge, uint64, error) {
 	var none SplitReceiptChallenge
-	if c.State != uint8(distributedtxn.TargetReleased) || c.Paged || c.AffectedRowsValid || c.AffectedRows != 0 || !c.CommitTimestamp.IsEmpty() ||
+	if c.State != uint8(distributedtxn.TargetReleased) || c.AffectedRowsValid || c.AffectedRows != 0 || !c.CommitTimestamp.IsEmpty() ||
 		c.LastOperation == distributedtxn.ReplicatedApplySingleTarget || c.LastAppliedIndex == 0 || c.LastAppliedIndex > s.state.Applied ||
 		c.ExecutionPinDigest == (distributedtxn.Digest{}) || c.MutationDigest == (distributedtxn.Digest{}) {
 		return none, 0, nil
 	}
 	var scalar uint64
-	if c.CancellationWitness {
+	if c.Paged {
+		summary := transactionRecoveryRecord(c.TransactionControl)
+		if !summary.PagedAbortReleased() || c.ResidentMutationBytes != 0 || c.ResidentIntentBytes != 0 {
+			return none, 0, nil
+		}
+		if c.PagesStaged == 0 {
+			if c.LastOperation != distributedtxn.ReplicatedStagePrepareTargetPage || c.PrepareResultCode == 0 || c.PrepareResultCode == ResultApplied {
+				return none, 0, nil
+			}
+		} else if c.LastOperation != distributedtxn.ReplicatedAbortReleaseTarget || c.LastResultCode != ResultApplied ||
+			c.LastExpectedRevision != c.Revision-2 || (c.Revision-c.PagesStaged-c.PagesStaged == 2) != (c.PrepareResultCode != 0) {
+			return none, 0, nil
+		}
+	} else if c.CancellationWitness {
 		if c.Revision != 1 {
 			return none, 0, nil
 		}

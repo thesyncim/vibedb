@@ -432,7 +432,7 @@ connection and syncs both the file and directory. It excludes source export.
 
 | Reason | What recovery can do |
 | --- | --- |
-| `route_mismatch` | After a confirmed coordinator abort, the ledger can prove that a missing target never received a prepare wave. For an admitted target, recovery needs proof of release from its original Raft group. |
+| `route_mismatch` | After a confirmed coordinator abort, the ledger can prove that a missing target never received a prepare wave. For an admitted target, recovery needs a matching release from the original group or a certified split archive. |
 | `descriptor_mismatch` | If routing changes during a multi-command manifest, recovery can abort a staging coordinator. It cannot replace the recorded descriptor. |
 | `payload_mismatch` | With a durable first chunk, recovery can restore older serving fences and verify the full payload against its original digest. A missing first chunk or a changed body can still prevent reconstruction. |
 
@@ -459,10 +459,19 @@ match the transaction, execution pin and mutation digest.
   retired abort at the same cut. It binds the original target count.
   A staging or committed coordinator cannot supply this proof.
 
+For a [paged target](paged-transaction-targets.md), recovery checks that
+the target is released, every staged page has been removed and the revision
+matches the stage and release counts. A refusal on the first page leaves a
+vote with no staged pages. The archive exporter also checks the final
+operation and verifies that no mutation or intent bytes remain. It emits
+one receipt per target regardless of page count.
+
 The gateway keeps the request open if it cannot establish a required
-release. This includes missing or torn archives, earlier builds that
-exported only direct writes, paged targets and records reclaimed before
-the split. A split certificate alone cannot establish an outcome.
+release. Examples include missing or torn archives, receipts omitted by
+older exporters and records reclaimed before the split. The expected
+mutation digest must match the page-chain root. Recovery cannot substitute
+a digest of an unpaged batch or finish a partial release from a receipt.
+A split certificate alone cannot establish an outcome.
 
 Recovery continues releasing reachable participants after a durable abort.
 A committed decision cannot be converted to an abort. A new request ID cannot release the old state.
@@ -472,6 +481,7 @@ A committed decision cannot be converted to an abort. A new request ID cannot re
 | Claim | Test |
 | --- | --- |
 | A split exports a released abort and rejects a prepared or unretired record. | [TestSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
+| A paged release produces evidence only after cleanup. A local coordinator must also retire its abort. | [TestPagedSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
 | The original group has left the catalog and a child voter holds the receipt. | [TestArchivedAbortAfterParentRemoval](../../gateway/replicated_split_abort_test.go) |
 | A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](../../gateway/replicated_request_service_test.go) |
 | The ledger admits exactly the number of requests its byte arithmetic predicts (11,317 bytes each, 5,188 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |

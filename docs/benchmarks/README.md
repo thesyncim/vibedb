@@ -905,3 +905,20 @@ launches and deadline setup still allocate. The measured improvement
 is in allocation volume. The timing includes scheduler delays.
 The [Docker checks](../design/promotion-voters.md#timing-survivor-checks)
 exercise real elections and SQL.
+
+
+## Abort recovery after a split
+
+These local checks ran on an M4 Max with two Go processors. Each value
+is the median of three runs of 100,000 operations.
+
+| Benchmark | Time per operation | Bytes allocated | Allocations |
+| --- | ---: | ---: | ---: |
+| `BenchmarkPagedAbortReleaseWitness` | 167.3 ns | 0 | 0 |
+| `BenchmarkArchivedAbortAfterParentRemoval` | 1.582 µs | 0 | 0 |
+| `BenchmarkSplitAbortReceipt` | 157.1 ns | 0 | 0 |
+
+The first benchmark verifies a synthetic summary with one million
+released pages. The second uses a test catalog and a simulated archive
+lookup. The third checks a receipt in memory. None measures staging,
+network round trips, Raft consensus or disk access.

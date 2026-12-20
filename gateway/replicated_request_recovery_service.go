@@ -711,13 +711,17 @@ func verifyAbortRelease(ctx context.Context, reader durableDistributedRecoveryRe
 		return ErrDurableRequestUnresolved
 	}
 	r := read.Records[0]
-	if r.ID != id || r.Role != distributedtxn.ReplicatedRoleTarget || r.Paged ||
+	if r.ID != id || r.Role != distributedtxn.ReplicatedRoleTarget ||
 		r.State != uint8(distributedtxn.TargetReleased) || r.AffectedRowsValid || r.AffectedRows != 0 || !r.CommitTimestamp.IsEmpty() ||
 		r.CoordinatorGroup != coord.Group.GroupID || r.CoordinatorShardIncarnation != coord.Group.ShardIncarnation ||
 		r.CoordinatorAllocation != coord.AllocationGeneration || r.MutationDigest != work.digest {
 		return ErrDurableRequestConflict
 	}
-	if r.CancellationWitness {
+	if r.Paged {
+		if !r.PagedAbortReleased() {
+			return ErrDurableRequestConflict
+		}
+	} else if r.CancellationWitness {
 		if r.Revision != 1 || r.TargetOrdinal != work.ordinal {
 			return ErrDurableRequestConflict
 		}
