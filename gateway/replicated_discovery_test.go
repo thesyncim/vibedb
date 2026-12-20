@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -218,5 +219,41 @@ func BenchmarkDiscoveryDuringElection(b *testing.B) {
 		if e != nil || ep.Member != 2 {
 			b.Fatal(ep.Member, e)
 		}
+	}
+}
+
+type deadlineDiscoveryClient struct {
+	states    map[string]shardservice.ReplicatedMemberState
+	deadlines chan time.Time
+}
+
+func (c *deadlineDiscoveryClient) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, req *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	deadline, _ := ctx.Deadline()
+	c.deadlines <- deadline
+	if ep.Member == 1 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	state := c.states[ep.Address]
+	state.LeaderID = 0
+	return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: state}, nil
+}
+
+func TestDiscoverySharedDeadlineAndFailureEvidence(t *testing.T) {
+	route, _, states := testReplicatedRouteCommand(t)
+	client := &deadlineDiscoveryClient{states: states, deadlines: make(chan time.Time, 3)}
+	exec, err := NewReplicatedExecutor(client, 1, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = exec.discoverResponsiveLeader(t.Context(), route, route.Replicas, 1, serviceauthz.CapabilityTopology, true)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, errReplicatedLeaderUnobserved) || !strings.Contains(err.Error(), "term=7") || !strings.Contains(err.Error(), "member=2") || !strings.Contains(err.Error(), "member=3") {
+		t.Fatalf("missing diagnostic: %v", err)
+	}
+	if len(client.deadlines) != 3 {
+		t.Fatal(len(client.deadlines))
+	}
+	first := <-client.deadlines
+	if first.IsZero() || first != <-client.deadlines || first != <-client.deadlines {
+		t.Fatal("probes did not share deadline")
 	}
 }

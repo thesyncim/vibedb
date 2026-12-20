@@ -23,6 +23,37 @@ func (executor *ReplicatedExecutor) parallelDiscovery() bool {
 	return ok
 }
 
+type discoveryObservation struct {
+	index    int
+	endpoint ReplicatedEndpoint
+	response *shardservice.ReplicatedResponse
+	err      error
+}
+
+// One slot per possible in-flight member lets all workers finish after
+// cancellation, even when the caller has already selected a winner.
+type discoveryScratch struct {
+	workers sync.WaitGroup
+	results chan discoveryObservation
+	hedge   *time.Timer
+}
+
+var discoveryScratchPool = sync.Pool{New: func() any {
+	return &discoveryScratch{results: make(chan discoveryObservation, ServingReplicaCount+1)}
+}}
+
+func (s *discoveryScratch) release(cancel context.CancelFunc) {
+	cancel()
+	s.hedge.Stop()
+	s.workers.Wait()
+	// Once joined, there are no senders. Drop every response and error
+	// reference before making this scratch available to another sweep.
+	for len(s.results) > 0 {
+		<-s.results
+	}
+	discoveryScratchPool.Put(s)
+}
+
 // discoverResponsiveLeader hedges read-only discovery after a short head start
 // for the last observed leader. It never submits concurrent proposals. At most
 // one probe per certified voter or enrolled catalog target is active at
@@ -34,32 +65,22 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	if len(candidates) == 0 || len(candidates) > ServingReplicaCount+1 {
 		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, ErrReplicatedRoute
 	}
-	type observation struct {
-		index    int
-		endpoint ReplicatedEndpoint
-		response *shardservice.ReplicatedResponse
-		err      error
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() { cancel(); workers.Wait() }()
-	results := make(chan observation, len(candidates))
+	// One cancellation tree and one deadline cover the entire sweep,
+	// including refreshes. Wait for worker results on attempt timeout so
+	// the caller retains transport errors and missed-voter observations.
+	attempt, cancel := tightenTimeoutSignal(ctx, executor.attemptTimeout)
+	scratch := discoveryScratchPool.Get().(*discoveryScratch)
+	results := scratch.results
+	defer scratch.release(cancel)
 	var visited uint8
-	var refreshDeadline time.Time
 	pending := 0
 	start := func(index int) {
 		visited |= 1 << index
 		pending++
-		endpoint := candidates[index]
-		timeout := executor.attemptTimeout
-		if !refreshDeadline.IsZero() {
-			timeout = min(timeout, time.Until(refreshDeadline))
-		}
-		workers.Add(1)
+		scratch.workers.Add(1)
 		go func() {
-			defer workers.Done()
-			attempt, stop := context.WithTimeout(ctx, timeout)
-			defer stop()
+			defer scratch.workers.Done()
+			endpoint := candidates[index]
 			started := time.Now()
 			var response *shardservice.ReplicatedResponse
 			var err error
@@ -69,11 +90,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				}); ok {
 					response, err = client.probeCatalog(attempt, route, endpoint)
 				} else {
-					response, err = executor.doReplicated(attempt, endpoint, &shardservice.ReplicatedRequest{
-						Operation: shardservice.ReplicatedProbe, Capability: capability,
-						Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration,
-							Command: route.Command},
-					})
+					response, err = executor.doDiscoveryProbe(attempt, route, endpoint, capability)
 				}
 			} else {
 				response, endpoint, err = executor.probeReplicated(attempt, route, endpoint, capability)
@@ -84,10 +101,10 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			key := replicaHealthKey(route.Group, candidates[index].Member)
 			if err == nil {
 				executor.replicaHealth.answered(key, time.Since(started))
-			} else if ctx.Err() == nil {
+			} else if ctx.Err() == nil && attempt.Err() != context.Canceled {
 				executor.replicaHealth.missed(key)
 			}
-			results <- observation{index, endpoint, response, err}
+			results <- discoveryObservation{index, endpoint, response, err}
 		}()
 	}
 	startNext := func(member uint64) {
@@ -105,9 +122,34 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 		}
 	}
 	startNext(preferred)
-	hedge := time.NewTimer(min(25*time.Millisecond, executor.attemptTimeout))
-	defer hedge.Stop()
+	delay := min(25*time.Millisecond, executor.attemptTimeout)
+	if scratch.hedge == nil {
+		scratch.hedge = time.NewTimer(delay)
+	} else {
+		scratch.hedge.Reset(delay)
+	}
+	hedge := scratch.hedge
 	var joined error
+	// Followers often reply before the winner. Keep only the last
+	// observation per member and format diagnostics only on failure.
+	var follow [ServingReplicaCount + 1]discoveryObservation
+	failure := func(cause error) error {
+		for i := range follow {
+			f := &follow[i]
+			if f.response == nil {
+				continue
+			}
+			if !catalog {
+				joined = errors.Join(joined, errReplicatedLeaderUnobserved)
+				break
+			}
+			joined = errors.Join(joined, catalogProbeResultError(f.endpoint, f.response, errReplicatedLeaderUnobserved))
+		}
+		if joined == nil && cause == nil {
+			cause = errReplicatedLeaderUnobserved
+		}
+		return errors.Join(ErrReplicatedLeader, joined, cause)
+	}
 	// Once every candidate has been probed, a majority of the candidates
 	// answered that they follow no leader, and no answer named one, no leader
 	// can be serving: a sweep then does not wait out the attempt timeout of a
@@ -139,7 +181,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	// waiting for the slow voter, but refresh authenticated followers during
 	// that wait. Never retry a refusal or a failed transport here. Bound
 	// traffic and do not give refreshed probes another full attempt budget.
-	refreshLimit := time.Now().Add(executor.attemptTimeout)
+	refreshLimit, _ := attempt.Deadline()
 	rounds := 0
 	armed := false
 	for pending > 0 {
@@ -152,12 +194,11 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 		}
 		select {
 		case <-ctx.Done():
-			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, context.Cause(ctx))
+			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(context.Cause(ctx))
 		case <-hedge.C:
 			if armed {
 				armed = false
 				rounds++
-				refreshDeadline = refreshLimit
 				for index := range candidates {
 					if followers&(1<<index) != 0 {
 						answered &^= 1 << index
@@ -173,7 +214,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				}
 			}
 			if pending > 0 && answered != 0 && armSettle() {
-				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(errReplicatedLeaderUnobserved)
 			}
 		case result := <-results:
 			pending--
@@ -191,7 +232,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				}
 				startNext(0)
 				if pending > 0 && armSettle() {
-					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(errReplicatedLeaderUnobserved)
 				}
 				continue
 			}
@@ -204,7 +245,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				}
 				startNext(0)
 				if pending > 0 && armSettle() {
-					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(errReplicatedLeaderUnobserved)
 				}
 				continue
 			}
@@ -230,7 +271,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				}
 				startNext(0)
 				if pending > 0 && armSettle() {
-					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(errReplicatedLeaderUnobserved)
 				}
 				continue
 			}
@@ -240,11 +281,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			// An authenticated follower without an observed leader is a
 			// retryable election cut even when another candidate is offline
 			// (including a not-yet-serving enrolled catalog target).
-			if catalog {
-				joined = errors.Join(joined, catalogProbeResultError(result.endpoint, result.response, errReplicatedLeaderUnobserved))
-			} else {
-				joined = errors.Join(joined, errReplicatedLeaderUnobserved)
-			}
+			follow[result.index] = result
 			followers |= 1 << result.index
 			if result.response.State.LeaderID == 0 {
 				leaderless |= 1 << result.index
@@ -253,12 +290,9 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			}
 			startNext(result.response.State.LeaderID)
 			if pending > 0 && armSettle() {
-				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(errReplicatedLeaderUnobserved)
 			}
 		}
 	}
-	if joined == nil {
-		joined = errReplicatedLeaderUnobserved
-	}
-	return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined)
+	return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, failure(nil)
 }

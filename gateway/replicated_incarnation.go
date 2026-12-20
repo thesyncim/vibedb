@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -45,7 +46,12 @@ func (client *AuthenticatedReplicatedClient) probeReplicatedBound(
 	if !validReplicatedRoute(route) || !validAuthenticatedEndpoint(endpoint) {
 		return nil, ErrReplicatedRoute
 	}
-	request := &shardservice.ReplicatedRequest{
+	request := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+	defer func() {
+		*request = shardservice.ReplicatedRequest{}
+		replicatedRequestPool.Put(request)
+	}()
+	*request = shardservice.ReplicatedRequest{
 		Operation: shardservice.ReplicatedProbe, Authority: authority, Capability: capability,
 		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration,
 			Command: route.Command},
@@ -133,19 +139,33 @@ func (executor *ReplicatedExecutor) probeReplicated(ctx context.Context, route R
 		ProbeReplicated(context.Context, ReplicatedRoute, ReplicatedEndpoint, serviceauthz.Capability) (*shardservice.ReplicatedResponse, error)
 	})
 	if !ok {
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
-			Operation: shardservice.ReplicatedProbe, Capability: capability,
-			Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration,
-				Command: route.Command},
-		})
+		response, err := executor.doDiscoveryProbe(ctx, route, endpoint, capability)
 		return response, endpoint, err
 	}
-	attempt, cancel := context.WithTimeout(ctx, executor.attemptTimeout)
-	defer cancel()
+	attempt := ctx
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > executor.attemptTimeout {
+		var cancel context.CancelFunc
+		attempt, cancel = context.WithTimeout(ctx, executor.attemptTimeout)
+		defer cancel()
+	}
 	response, err := observer.ProbeReplicated(attempt, route, endpoint, capability)
 	if err != nil || validReplicatedTerminalWithoutState(response) {
 		return response, endpoint, err
 	}
 	observed, err := bindReplicatedObservation(route, endpoint, response)
 	return response, observed, err
+}
+
+// Use the same synchronous request ownership as the replicated point path.
+// No returned probe state borrows the outbound request.
+func (executor *ReplicatedExecutor) doDiscoveryProbe(ctx context.Context, route ReplicatedRoute, endpoint ReplicatedEndpoint, capability serviceauthz.Capability) (*shardservice.ReplicatedResponse, error) {
+	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+	*req = shardservice.ReplicatedRequest{
+		Operation: shardservice.ReplicatedProbe, Capability: capability,
+		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration, Command: route.Command},
+	}
+	response, err := executor.doReplicated(ctx, endpoint, req)
+	*req = shardservice.ReplicatedRequest{}
+	replicatedRequestPool.Put(req)
+	return response, err
 }

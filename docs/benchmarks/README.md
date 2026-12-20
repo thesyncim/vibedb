@@ -797,9 +797,18 @@ buffer reservation. Peak memory includes setup.
 `BenchmarkDiscoveryDuringElection` in `./gateway` holds one probe open
 until cancellation. Two followers initially name that voter. The next
 probe sees voter 2 as leader in a higher term. The regression test
-exhausted a one-second deadline before follower refresh. With refresh,
-five iterations on an M4 Max using two Go processors averaged 127.45 ms,
-13,470 B and 75 allocations per discovery. This includes the 25 ms
-hedge and 100 ms refresh timers and uses a simulated transport.
+exhausted a one-second deadline before follower refresh. Both builds below refresh
+followers. These are medians of three ten-iteration runs on an M4 Max
+with two Go processors and concurrent builds.
+
+| Discovery during election | Time | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Per-probe deadlines (`b3f4b248c`) | 127.86 ms | 13,392 | 74 |
+| Shared deadline and reused scratch | 131.54 ms | 3,460 | 16 |
+
+The benchmark includes a 25 ms hedge and a 100 ms refresh timer. It uses
+a simulated transport that allocates responses. Pool misses, worker
+launches and deadline setup still allocate. The measured improvement
+is in allocation volume. The timing includes scheduler delays.
 The [Docker checks](../design/promotion-voters.md#timing-survivor-checks)
 exercise real elections and SQL.

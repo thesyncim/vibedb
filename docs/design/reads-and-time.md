@@ -192,7 +192,12 @@ one. It still waits for a member with no known miss or one named as
 leader. If a majority replies as authenticated followers while another
 probe stalls, parallel discovery rechecks those followers after 100 ms.
 The delay doubles for up to five rounds within the original attempt
-budget. A follower can win an election while the old leader remains
+budget. All parallel probes in a sweep share a deadline. The gateway
+cancels outstanding probes and waits for them to exit before reusing
+the result channel. On failure it reports the last authenticated
+follower observation per member alongside transport errors.
+
+A follower can win an election while the old leader remains
 unreachable. Only its own authenticated leadership response can settle
 discovery. Each voter has at most one outstanding probe. These retries
 never send proposals or bypass read authority. An election can still
