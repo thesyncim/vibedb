@@ -264,6 +264,33 @@ To walk the payload, start at byte 40.
    two reserved bytes, u32 template length and u32 combined stream
    length. The template precedes its streams.
 
+### Read a columnar leaf
+
+A [columnar primary leaf](../internal/storeio/columnar_primary_leaf.go)
+stores sorted keys followed by a typed stripe in the same row order.
+
+| Payload bytes | Field |
+| --- | --- |
+| 0–4 | `VCSB` |
+| 4–8 | u8 version 1, zero flags byte, u16 column count |
+| 8–20 | Three u32 values giving row count, key block bytes and stripe bytes |
+| 20–24 | Four reserved zero bytes |
+
+The key block starts at byte 24. Read one little-endian u32 offset per
+16 rows, rounding the number of groups up. Each offset points from the
+start of the key block to a full key encoded as an unsigned varint
+length followed by that many bytes.
+
+For each remaining key in the group, the high nibble of the first byte
+gives the prefix length shared with the previous key. The low nibble
+gives the number of suffix bytes to read. A tag of `0xff` means the two
+lengths follow as unsigned varints. Appending row 17 adds a second
+offset, so the first offset changes from 4 to 8. The encoded bytes of
+the first 16 keys stay unchanged.
+
+Validate the page checksum, strict key order, offsets and stripe counts
+with `OpenColumnarPrimaryLeaf` before using the keys.
+
 ### Split a leaf
 
 A single insert splits a full leaf at its median. For a batch, the writer

@@ -102,6 +102,10 @@ func (c *Table) canonicalFramePathEligible() bool {
 		(!c.anyActiveReaders() || c.syncJournalLane())
 }
 
+// On 64-bit Go, 17 pointer-free 280-byte states fit the same 4864-byte
+// allocation class as 16. Never recycle a slot while a reader may hold it.
+const fileStateSlabEntries = 17
+
 // nextFileState carves an immutable publication from a small pointer-free
 // slab. The writer consumes each address once. A snapshot can retain an old
 // root indefinitely, so neither the tail reclaimer nor a later fold may
@@ -110,7 +114,7 @@ func (c *Table) nextFileState(
 	root storeio.StateRoot, fileEnd uint64, freeHead storeio.PageRef,
 ) *fileStoreState {
 	if len(c.unpublishedStates) == 0 {
-		c.unpublishedStates = make([]fileStoreState, 16)
+		c.unpublishedStates = make([]fileStoreState, fileStateSlabEntries)
 	}
 	next := &c.unpublishedStates[0]
 	c.unpublishedStates = c.unpublishedStates[1:]

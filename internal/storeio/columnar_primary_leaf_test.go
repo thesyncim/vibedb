@@ -340,3 +340,78 @@ func BenchmarkBuildColumnarPrimaryLeafPayload_512(b *testing.B) {
 		}
 	}
 }
+
+func TestColumnarAppendCanonical(t *testing.T) {
+	h := CommonPrimaryLeafHeader{StoreID: [16]byte{1}, Generation: 3, Bucket: 7}
+	var b ColumnarPrimaryLeafBuilder
+	dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	for _, n := range []int{1, 2, 14, 15, 16, 17, 31, 32, 33, 255, 256, 511} {
+		keys, batch := makeTestColumnarBatch(n + 1)
+		for _, prefix := range []string{"", "a-long-shared-prefix-for-extended-tags-"} {
+			for i := range keys {
+				keys[i] = []byte(fmt.Sprintf("%s%08d", prefix, i))
+			}
+			block := encodeColumnarKeyBlock(nil, keys[:n])
+			v := ColumnarPrimaryLeafView{rows: n, cols: len(batch.Cols), keyBlock: block}
+			for _, suffix := range []string{"", "-extra-long-suffix-for-extended-tags"} {
+				keys[n] = []byte(fmt.Sprintf("%s%08d%s", prefix, n, suffix))
+				want, err := EncodeBestColumnarPrimaryLeaf(make([]byte, len(dst)), h, keys, batch, &b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				encode := func() {
+					page, err := v.EncodeAppended(dst, h, keys[n], batch, &b)
+					if err != nil || !bytes.Equal(page, want) {
+						t.Fatalf("prefix %q rows %d error %v", prefix, n, err)
+					}
+				}
+				encode()
+				if a := testing.AllocsPerRun(10, encode); a != 0 {
+					t.Fatalf("append allocated %g", a)
+				}
+			}
+			for _, bad := range [][]byte{nil, keys[0], keys[n-1]} {
+				if _, err := v.EncodeAppended(dst, h, bad, batch, &b); !errors.Is(err, ErrInvalidWrite) {
+					t.Fatal(n, err)
+				}
+			}
+		}
+		columnbatch.PutBatch(batch)
+	}
+}
+
+func BenchmarkColumnarLeafAppend(b *testing.B) {
+	h := CommonPrimaryLeafHeader{StoreID: [16]byte{1}, Generation: 3, Bucket: 7}
+	keys, batch := makeTestColumnarBatch(1025)
+	defer columnbatch.PutBatch(batch)
+	v := ColumnarPrimaryLeafView{rows: 1024, cols: len(batch.Cols), keyBlock: encodeColumnarKeyBlock(nil, keys[:1024])}
+	for _, name := range []string{"decode_rebuild", "append"} {
+		b.Run(name, func(b *testing.B) {
+			var builder ColumnarPrimaryLeafBuilder
+			dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+			heads := make([][]byte, 0, len(keys))
+			var arena []byte
+			encode := func() {
+				var err error
+				if name == "append" {
+					_, err = v.EncodeAppended(dst, h, keys[1024], batch, &builder)
+				} else {
+					var ok bool
+					heads, arena, ok = v.DecodeKeysInto(heads, arena)
+					if !ok {
+						b.Fatal("decode keys")
+					}
+					_, err = EncodeBestColumnarPrimaryLeaf(dst, h, append(heads, keys[1024]), batch, &builder)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			encode()
+			b.ReportAllocs()
+			for b.Loop() {
+				encode()
+			}
+		})
+	}
+}

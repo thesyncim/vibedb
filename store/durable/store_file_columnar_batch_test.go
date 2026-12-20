@@ -574,13 +574,16 @@ func TestColumnarOrderedAppendBitmap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
+	if err := write(63, 63, true); err == nil {
+		t.Fatal("accepted invalid single-row append")
+	}
 	if err := write(63, 66, true); err == nil {
 		t.Fatal("accepted invalid tail")
 	}
 	if found, err := c.ContainsKey(key(63)); err != nil || found {
 		t.Fatal("failed tail published", found, err)
 	}
-	for _, span := range [][2]int{{63, 64}, {64, 67}, {67, 130}} {
+	for _, span := range [][2]int{{63, 64}, {64, 65}, {65, 66}, {66, 67}, {67, 130}} {
 		if err := write(span[0], span[1], false); err != nil {
 			t.Fatal(err)
 		}

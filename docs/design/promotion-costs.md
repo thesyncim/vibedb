@@ -654,3 +654,34 @@ on an Apple M4 Max with SIMD and `GOMAXPROCS=2`, starting from
 The extra tables no longer require batches at commit. Timing varied under
 host load. Both new runs reported zero allocations per operation after
 rounding, but immutable storage publications still consume heap.
+
+## Ordered columnar inserts during catch-up
+
+For one increasing key in a fixed-width columnar leaf, the writer copies
+the admitted key block, extends the last group or starts the next one,
+then encodes the typed values and seals the new page. This preserves the
+[columnar format](../format.md#read-a-columnar-leaf). The encoder test
+compares the whole page with a full rebuild, including the checksum.
+
+On an M4 Max with SIMD and `GOMAXPROCS=2`, two 1,000-iteration runs of
+`BenchmarkColumnarLeafAppend` took 72–73 µs to decode and rebuild 1,024
+existing keys and 45–46 µs to extend the block. Both paths started with
+decoded column values, included stripe encoding and reported zero heap
+allocations after warmup. This test excludes journal sync.
+
+For the durable comparison, each iteration inserts into two tables.
+The table shows two runs of 272 iterations in opposite order against
+`14e073a84`. The two benchmarks measure different intervals.
+
+| Interval | Before B/op | After B/op | Before ms | After ms |
+| --- | ---: | ---: | ---: | ---: |
+| Begin through commit | 1,648–1,675 | 1,413–1,414 | 9.52–11.09 | 11.25–12.47 |
+| Commit only | 1,487–1,496 | 686–691 | 10.57–12.08 | 11.74–11.82 |
+
+Use the full transaction for memory comparisons. Commit publishes a
+new leaf and taking the next snapshot can publish its parent. Both draw
+from one block of immutable states. Packing 17 states instead of 16
+into the same allocator size class changes which phase pays for a new
+block. The full transaction still averaged three allocations and ran
+slower in these samples. The codec improvement alone does not establish
+an end-to-end latency gain.

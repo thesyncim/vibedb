@@ -584,6 +584,14 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	defer scratch.release()
 	existingBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(existingBatch)
+	// A single increasing key can reuse the admitted compressed prefix.
+	// A full leaf falls through to the normal split-key selection path.
+	if leaf.mutationEnd-leaf.mutationAt == 1 && !c.batchPrimaryMutations[leaf.mutationAt].remove {
+		handled, err := c.appendColumnarBatchTail(baseGen, leaf, leafLease, existingBatch, &scratch.builder)
+		if handled || err != nil {
+			return nil, err
+		}
+	}
 	if err := c.decodeColumnarBatchSource(leafLease, leaf.resident.Bucket, scratch, existingBatch); err != nil {
 		return nil, err
 	}
@@ -719,6 +727,67 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
 	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
 	return nil, nil
+}
+
+func (c *Table) appendColumnarBatchTail(
+	baseGen uint64, leaf *primaryBatchLeaf, lease *storeio.PageLease,
+	batch *columnbatch.Batch, builder *storeio.ColumnarPrimaryLeafBuilder,
+) (bool, error) {
+	// Variable-width encodings need normalization. Decline before decoding
+	// so they pay for only the ordinary merge.
+	for _, spec := range c.options.ColumnarCols {
+		switch spec.Type {
+		case columnbatch.TypeBool, columnbatch.TypeFloat64, columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		default:
+			return false, nil
+		}
+	}
+	bucket := leaf.resident.Bucket
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafColumnar {
+		return false, nil
+	}
+	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(lease.Header(), lease.Payload(), c.storeID, bucket)
+	if !ok {
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	n := view.Len()
+	if n == 0 || n >= storeio.ColumnarPrimaryLeafMaxRows {
+		return false, nil
+	}
+	mut := &c.batchPrimaryMutations[leaf.mutationAt]
+	var buf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	last, ok := view.AppendKey(buf[:0], n-1)
+	if !ok {
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if bytes.Compare(mut.key, last) <= 0 {
+		return false, nil
+	}
+	if err := view.DecodeInto(batch); err != nil {
+		return false, err
+	}
+	cols := c.options.ColumnarCols
+	if !canExtendColumnarBatch(batch, cols, n) {
+		return false, nil
+	}
+	if _, err := appendJSONDocumentToColumnarBatch(batch, cols, mut.value, nil); err != nil {
+		return false, err
+	}
+	image, err := view.EncodeAppended(c.primaryLeafScratch, storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: baseGen + 1, Bucket: bucket}, mut.key, batch, builder)
+	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	mut.found = false
+	leaf.initialLen, leaf.finalLen = n, n+1
+	leaf.applied, leaf.docDelta = 1, 1
+	leaf.frameGen = baseGen + 1
+	leaf.imageOffset = len(c.batchPrimaryLeafArena)
+	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
+	leaf.imageLength = len(image)
+	return true, nil
 }
 
 func (c *Table) fitColumnarStructuralLeaf(

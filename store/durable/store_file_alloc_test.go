@@ -6,10 +6,10 @@ import (
 )
 
 // Measure a whole block in one run. AllocsPerRun rounds fractional counts
-// down, which hides the immutable root allocation every 16 publications.
-// A 64-operation block crosses several slab boundaries regardless of the
+// down, which hides the immutable root allocation every 17 publications.
+// A 68-operation block crosses several slab boundaries regardless of the
 // initial cursor. The packed logical-cut lane needs no physical roots.
-const pointAllocationBlock = 64
+const pointAllocationBlock = 68
 
 func TestFileStoreWarmedPointMutationAllocations(t *testing.T) {
 	for _, tc := range []struct {
@@ -20,7 +20,7 @@ func TestFileStoreWarmedPointMutationAllocations(t *testing.T) {
 	}{
 		{name: "buffered-packed", durability: DurabilityBufferedVisible},
 		{name: "async-physical", durability: DurabilityAsyncVisible,
-			putAllocs: pointAllocationBlock / 16, pairAllocs: 2 * pointAllocationBlock / 16},
+			putAllocs: pointAllocationBlock / 17, pairAllocs: 2 * pointAllocationBlock / 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFileStoreWarmedPointMutationAllocations(

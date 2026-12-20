@@ -73,8 +73,12 @@ func BuildColumnarPrimaryLeafPayload(
 	}
 
 	keyBlock := encodeColumnarKeyBlock(builder.keyBlock[:0], keys)
-	builder.keyBlock = keyBlock
+	return builder.buildPayload(keyBlock, batch)
+}
 
+func (builder *ColumnarPrimaryLeafBuilder) buildPayload(keyBlock []byte, batch *columnbatch.Batch) ([]byte, error) {
+	builder.keyBlock = keyBlock
+	rows := batch.Rows
 	stripeData, err := builder.encoder.EncodeBatch(builder.stripeBuf[:0], batch)
 	if err != nil {
 		return nil, fmt.Errorf("%w: columnar stripe encode: %w", ErrInvalidWrite, err)
@@ -123,6 +127,10 @@ func EncodeBestColumnarPrimaryLeaf(
 	if err != nil {
 		return nil, err
 	}
+	return sealColumnarPayload(dst, header, payloadBytes)
+}
+
+func sealColumnarPayload(dst []byte, header CommonPrimaryLeafHeader, payloadBytes []byte) ([]byte, error) {
 	extent := ColumnarPrimaryLeafExtentClass(len(payloadBytes))
 	if extent > CommonPrimaryLeafMaxExtentBytes {
 		return nil, ErrCommonPrimaryLeafFull
@@ -188,36 +196,67 @@ func encodeColumnarKeyBlock(dst []byte, keys [][]byte) []byte {
 		dst = dst[:tableBytes]
 		clear(dst)
 	}
-	var varbuf [binary.MaxVarintLen64]byte
-	for i := range rows {
-		if i%columnarKeyRestartInterval == 0 {
-			block := i / columnarKeyRestartInterval
-			binary.LittleEndian.PutUint32(dst[block*4:], uint32(len(dst)))
-			n := binary.PutUvarint(varbuf[:], uint64(len(keys[i])))
-			dst = append(dst, varbuf[:n]...)
-			dst = append(dst, keys[i]...)
-			continue
-		}
-		prev := keys[i-1]
-		cur := keys[i]
-		shared := 0
-		limit := min(len(prev), len(cur))
-		for shared < limit && prev[shared] == cur[shared] {
-			shared++
-		}
-		suffix := cur[shared:]
-		if shared < 15 && len(suffix) < 15 {
-			dst = append(dst, byte((shared<<4)|len(suffix)))
-		} else {
-			dst = append(dst, 0xff)
-			n := binary.PutUvarint(varbuf[:], uint64(shared))
-			dst = append(dst, varbuf[:n]...)
-			n = binary.PutUvarint(varbuf[:], uint64(len(suffix)))
-			dst = append(dst, varbuf[:n]...)
-		}
-		dst = append(dst, suffix...)
+	var prev []byte
+	for i, key := range keys {
+		dst = appendColumnarKey(dst, i, prev, key)
+		prev = key
 	}
 	return dst
+}
+
+func appendColumnarKey(dst []byte, i int, prev, cur []byte) []byte {
+	if i%columnarKeyRestartInterval == 0 {
+		binary.LittleEndian.PutUint32(dst[i/columnarKeyRestartInterval*4:], uint32(len(dst)))
+		dst = binary.AppendUvarint(dst, uint64(len(cur)))
+		return append(dst, cur...)
+	}
+	shared := 0
+	for shared < min(len(prev), len(cur)) && prev[shared] == cur[shared] {
+		shared++
+	}
+	suffix := cur[shared:]
+	if shared < 15 && len(suffix) < 15 {
+		dst = append(dst, byte(shared<<4|len(suffix)))
+	} else {
+		dst = append(dst, 0xff)
+		dst = binary.AppendUvarint(dst, uint64(shared))
+		dst = binary.AppendUvarint(dst, uint64(len(suffix)))
+	}
+	return append(dst, suffix...)
+}
+
+// EncodeAppended seals the original key sequence followed by key. The
+// caller supplies the complete extended batch. Only the final restart
+// interval needs decoding. Restart offsets are absolute within the block.
+func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeafHeader, key []byte, batch *columnbatch.Batch, b *ColumnarPrimaryLeafBuilder) ([]byte, error) {
+	if b == nil || batch == nil || v.rows <= 0 || v.rows >= ColumnarPrimaryLeafMaxRows || batch.Rows != v.rows+1 || len(batch.Cols) != v.cols || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
+		return nil, ErrInvalidWrite
+	}
+	var buf [CommonPrimaryLeafMaxKeyBytes]byte
+	prev, ok := v.AppendKey(buf[:0], v.rows-1)
+	if !ok {
+		return nil, ErrCommonPrimaryLeafCorrupt
+	}
+	if bytes.Compare(prev, key) >= 0 {
+		return nil, ErrInvalidWrite
+	}
+	block := b.keyBlock[:0]
+	if v.rows%columnarKeyRestartInterval == 0 {
+		table := v.rows / columnarKeyRestartInterval * 4
+		for off := 0; off < table; off += 4 {
+			block = binary.LittleEndian.AppendUint32(block, binary.LittleEndian.Uint32(v.keyBlock[off:])+4)
+		}
+		block = binary.LittleEndian.AppendUint32(block, 0)
+		block = append(block, v.keyBlock[table:]...)
+	} else {
+		block = append(block, v.keyBlock...)
+	}
+	block = appendColumnarKey(block, v.rows, prev, key)
+	payload, err := b.buildPayload(block, batch)
+	if err != nil {
+		return nil, err
+	}
+	return sealColumnarPayload(dst, h, payload)
 }
 
 // ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCSB"
