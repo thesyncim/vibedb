@@ -201,6 +201,14 @@ func validateGatewayForwardDDL(text string) error {
 		return err
 	}
 	switch tree.Kind {
+	case sqlast.KindCreatePropertyGraph:
+		if tree.CreatePropertyGraph != nil && !tree.CreatePropertyGraph.Temporary {
+			return nil
+		}
+	case sqlast.KindDropPropertyGraph:
+		if tree.DropPropertyGraph != nil {
+			return nil
+		}
 	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindCreateIndex,
 		sqlast.KindAlterTable, sqlast.KindDropIndex, sqlast.KindTruncate:
 		if tree.Params() == 0 {
@@ -621,6 +629,14 @@ func gatewayDDLForwardResult(err error) gatewayDDLForwardResponse {
 		response.State = "42710"
 	case errors.Is(err, sqldriver.ErrIndexNotFound):
 		response.State = "42704"
+	case errors.Is(err, sqldriver.ErrWrongObjectType):
+		response.State = "42809"
+	case errors.Is(err, sqldriver.ErrPropertyGraphExists):
+		response.State = "42P07"
+	case errors.Is(err, sqldriver.ErrPropertyGraphNotFound):
+		response.State = "42704"
+	case errors.Is(err, sqldriver.ErrTooManyPropertyGraphs):
+		response.State = "54000"
 	case errors.Is(err, sqldriver.ErrDependentObjects):
 		response.State = "2BP01"
 	case errors.As(err, &unsupported):

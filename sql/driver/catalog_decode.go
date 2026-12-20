@@ -65,7 +65,8 @@ var catalogVibeEncoder = sync.OnceValue(func() vibejson.Encoder[catalogWire] {
 })
 
 var (
-	catalogRootFields          = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version", "settings")
+	catalogRootFields          = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version", "settings", "property_graphs")
+	propertyGraphMetaFields    = vibejson.MakeFieldSet("vertices", "edges", "vertex_key", "edge_key", "source", "target", "edge_alias", "edge_where")
 	roleMetaFields             = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles", "createrole", "no_inherit", "bypassrls", "replication", "connlimit", "password_hash", "valid_until")
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names", "triggers")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
@@ -306,6 +307,10 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 		w = w.RawUnchecked(`,"views":`)
 		w = appendCatalogViews(w, catalog.Views)
 	}
+	if len(catalog.PropertyGraphs) != 0 {
+		w = w.RawUnchecked(`,"property_graphs":`)
+		w = appendCatalogPropertyGraphs(w, catalog.PropertyGraphs)
+	}
 	if len(catalog.Sequences) != 0 {
 		w = w.RawUnchecked(`,"sequences":`)
 		w = appendCatalogSequences(w, catalog.Sequences)
@@ -388,6 +393,47 @@ func appendCatalogViews(w vibejson.TrustedAppender, values map[string]*viewMeta)
 		} else {
 			w = appendViewMeta(w, *values[name])
 		}
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendCatalogPropertyGraphs(w vibejson.TrustedAppender, values map[string]*propertyGraphMeta) vibejson.TrustedAppender {
+	w = w.RawByteUnchecked('{')
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for ordinal, name := range names {
+		if ordinal != 0 {
+			w = w.RawByteUnchecked(',')
+		}
+		w = w.String(name).RawByteUnchecked(':')
+		if values[name] == nil {
+			w = w.RawUnchecked("null")
+		} else {
+			w = appendPropertyGraphMeta(w, *values[name])
+		}
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendPropertyGraphMeta(w vibejson.TrustedAppender, m propertyGraphMeta) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"vertices":`).String(m.Vertices).
+		RawUnchecked(`,"edges":`).String(m.Edges)
+	if m.VertexKey != "" {
+		w = w.RawUnchecked(`,"vertex_key":`).String(m.VertexKey)
+	}
+	if m.EdgeKey != "" {
+		w = w.RawUnchecked(`,"edge_key":`).String(m.EdgeKey)
+	}
+	w = w.RawUnchecked(`,"source":`).String(m.Source).
+		RawUnchecked(`,"target":`).String(m.Target)
+	if m.EdgeAlias != "" {
+		w = w.RawUnchecked(`,"edge_alias":`).String(m.EdgeAlias)
+	}
+	if m.EdgeWhere != "" {
+		w = w.RawUnchecked(`,"edge_where":`).String(m.EdgeWhere)
 	}
 	return w.RawByteUnchecked('}')
 }
@@ -737,6 +783,8 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 			err = decodeCatalogGrants(c, &decoded.Grants)
 		case 12:
 			err = decodeSettingsCatalog(c, &decoded.Settings)
+		case 13:
+			err = decodeCatalogPropertyGraphs(c, &decoded.PropertyGraphs)
 		case 11:
 			var fv string
 			err = c.String(&fv)
@@ -843,6 +891,111 @@ func decodeCatalogViews(c *vibejson.DecodeCursor, dst *map[string]*viewMeta) err
 			return fmt.Errorf("view %q: %w", name, err)
 		}
 		decoded[strings.Clone(name)] = meta
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodeCatalogPropertyGraphs(c *vibejson.DecodeCursor, dst *map[string]*propertyGraphMeta) error {
+	if err := c.BeginObject("SQL catalog property graphs"); err != nil {
+		return errors.New("vibedb: SQL catalog property graphs must be a JSON object")
+	}
+	decoded := make(map[string]*propertyGraphMeta)
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		if _, duplicate := decoded[name]; duplicate {
+			return duplicateCatalogMember("property_graphs", name)
+		}
+		if err := validatePropertyGraphName(name); err != nil {
+			return err
+		}
+		if err := checkCatalogPropertyGraphCount(len(decoded) + 1); err != nil {
+			return err
+		}
+		null, err := c.Null()
+		if err != nil {
+			return err
+		}
+		if null {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q must not be null", name)
+		}
+		meta := new(propertyGraphMeta)
+		if err := decodePropertyGraphMetaVibe(c, meta); err != nil {
+			return fmt.Errorf("property graph %q: %w", name, err)
+		}
+		decoded[strings.Clone(name)] = meta
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMeta) error {
+	if err := c.BeginObject("SQL catalog property graph metadata"); err != nil {
+		return errors.New("vibedb: SQL catalog property graph metadata must be a JSON object")
+	}
+	var decoded propertyGraphMeta
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := propertyGraphMetaFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("property_graph", name)
+		}
+		if err := markCatalogField(&seen, index, "property_graph", name); err != nil {
+			return err
+		}
+		var value string
+		if err := c.String(&value); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			decoded.Vertices = strings.Clone(value)
+		case 1:
+			decoded.Edges = strings.Clone(value)
+		case 2:
+			decoded.VertexKey = strings.Clone(value)
+		case 3:
+			decoded.EdgeKey = strings.Clone(value)
+		case 4:
+			decoded.Source = strings.Clone(value)
+		case 5:
+			decoded.Target = strings.Clone(value)
+		case 6:
+			decoded.EdgeAlias = strings.Clone(value)
+		case 7:
+			decoded.EdgeWhere = strings.Clone(value)
+		}
+	}
+	if seen&(1<<0) == 0 || decoded.Vertices == "" {
+		return errors.New("vibedb: property graph metadata is missing vertices")
+	}
+	if seen&(1<<1) == 0 || decoded.Edges == "" {
+		return errors.New("vibedb: property graph metadata is missing edges")
+	}
+	if seen&(1<<4) == 0 || decoded.Source == "" {
+		return errors.New("vibedb: property graph metadata is missing source")
+	}
+	if seen&(1<<5) == 0 || decoded.Target == "" {
+		return errors.New("vibedb: property graph metadata is missing target")
+	}
+	if (decoded.EdgeAlias == "") != (decoded.EdgeWhere == "") {
+		return errors.New("vibedb: property graph edge_alias and edge_where must both be set or both empty")
+	}
+	if len(JoinPropertyGraphPredicate(decoded.EdgeAlias, decoded.EdgeWhere)) > maxCatalogPropertyGraphPredicateBytes {
+		return fmt.Errorf("vibedb: property graph edge predicate exceeds %d bytes", maxCatalogPropertyGraphPredicateBytes)
 	}
 	*dst = decoded
 	return nil

@@ -503,8 +503,10 @@ func snapshotWithCatalogLineage(
 		planSeed:                       snapshot.planSeed,
 		extensions:                     snapshot.extensions,
 		rbac:                           snapshot.rbac,
+		propertyGraphs:                 snapshot.propertyGraphs,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
+	out.graphPlans.Store(snapshot.graphPlans.Load())
 	return out
 }
 

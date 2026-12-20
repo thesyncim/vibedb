@@ -781,10 +781,10 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.
 			return genesisErr
 		}
 	}
-	if (next.extensions == nil || next.rbac == nil) && currentResult.Found {
+	if (next.extensions == nil || next.rbac == nil || next.propertyGraphs == nil) && currentResult.Found {
 		// A snapshot assembled from parts (a table, index, or topology
-		// step) keeps the extension set and role catalog of the head it
-		// replaces.
+		// step) keeps the extension set, role catalog, and property graph set
+		// of the head it replaces.
 		payload, openErr := openTypedControlPlaneDocument(
 			currentResult.Value, replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes,
 		)

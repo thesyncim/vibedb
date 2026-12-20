@@ -172,11 +172,12 @@ func extractTempRowID(doc []byte) (string, bool) {
 }
 
 type tempCatalogSnapshot struct {
-	extensions *ext.Manager
-	views      map[string]*viewMeta
-	tables     map[string]*tempTable
-	sequences  map[string]*tempSeqState
-	seqGen     uint64
+	extensions     *ext.Manager
+	views          map[string]*viewMeta
+	propertyGraphs map[string]*propertyGraph
+	tables         map[string]*tempTable
+	sequences      map[string]*tempSeqState
+	seqGen         uint64
 }
 
 type tempSavepointFrame struct {
@@ -196,6 +197,7 @@ type tempCatalog struct {
 	extensions      *ext.Manager
 	readSnapshot    store.DatabaseSnapshot
 	views           map[string]*viewMeta
+	propertyGraphs  map[string]*propertyGraph
 	tables          map[string]*tempTable
 	sequences       map[string]*tempSeqState
 	seqGen          uint64
@@ -232,11 +234,12 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 		seqs[k] = v.clone()
 	}
 	return tempCatalogSnapshot{
-		extensions: tc.extensions,
-		views:      maps.Clone(tc.views),
-		tables:     tables,
-		sequences:  seqs,
-		seqGen:     tc.seqGen,
+		extensions:     tc.extensions,
+		views:          maps.Clone(tc.views),
+		propertyGraphs: maps.Clone(tc.propertyGraphs),
+		tables:         tables,
+		sequences:      seqs,
+		seqGen:         tc.seqGen,
 	}
 }
 
@@ -244,6 +247,7 @@ func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	tc.readSnapshot = store.DatabaseSnapshot{}
 	tc.extensions = snap.extensions
 	tc.views = maps.Clone(snap.views)
+	tc.propertyGraphs = maps.Clone(snap.propertyGraphs)
 	tc.tables = make(map[string]*tempTable, len(snap.tables))
 	for k, v := range snap.tables {
 		tc.tables[k] = v.clone()
@@ -490,6 +494,7 @@ func (tc *tempCatalog) discardAll() {
 	tc.recycled = nil
 	tc.spareProjection = nil
 	clear(tc.views)
+	clear(tc.propertyGraphs)
 	clear(tc.sequences)
 	tc.txBase = tempCatalogSnapshot{}
 	tc.savepoints = nil
@@ -1566,7 +1571,7 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE: %w", err)
 	}
-	if tc.tables[name] != nil || c.memory != nil && (tc.sequences[name] != nil || tc.views[name] != nil) {
+	if tc.tables[name] != nil || c.memory != nil && (tc.sequences[name] != nil || tc.views[name] != nil || tc.propertyGraphs[name] != nil) {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
@@ -1816,7 +1821,7 @@ func (c *conn) execCreateTempTableAsSelect(
 	}
 	tc := c.ensureTemps()
 	name, _ := stripPGTempPrefix(ct.Table)
-	if tc.tables[name] != nil || c.memory != nil && (tc.sequences[name] != nil || tc.views[name] != nil) {
+	if tc.tables[name] != nil || c.memory != nil && (tc.sequences[name] != nil || tc.views[name] != nil || tc.propertyGraphs[name] != nil) {
 		if ct.IfNotExists {
 			return result{}, nil
 		}
@@ -1951,6 +1956,9 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 	}
 	tbl, bare, _ := c.temps.lookup(drop.Table)
 	if tbl == nil {
+		if c.memory != nil && c.temps.propertyGraphs[bare] != nil {
+			return nil, wrongPropertyGraphObjectType("DROP TABLE", bare, drop.Pos)
+		}
 		if drop.IfExists {
 			return result{}, nil
 		}
@@ -1958,6 +1966,17 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 	}
 	if err := c.temps.checkViewDependents(bare, false); err != nil {
 		return nil, err
+	}
+	if c.memory != nil && len(c.temps.propertyGraphs) != 0 {
+		if drop.Cascade {
+			for name, p := range c.temps.propertyGraphs {
+				if p != nil && (p.Vertices == bare || p.Edges == bare) {
+					delete(c.temps.propertyGraphs, name)
+				}
+			}
+		} else if dep := firstDependentMemoryPropertyGraph(c.temps.propertyGraphs, bare); dep != "" {
+			return nil, fmt.Errorf("%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE", ErrDependentObjects, bare, dep)
+		}
 	}
 	if tbl.incoming > 0 {
 		if drop.Cascade {
@@ -2175,7 +2194,18 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "temporary tables cannot have foreign keys")
 	}
 	switch def.Action {
-	case sqlast.AlterRenameTable, sqlast.AlterRenameColumn, sqlast.AlterDropColumn, sqlast.AlterSetType:
+	case sqlast.AlterRenameTable, sqlast.AlterRenameColumn, sqlast.AlterDropColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
+		if c.memory != nil && len(c.temps.propertyGraphs) != 0 {
+			if dep := firstDependentMemoryPropertyGraph(c.temps.propertyGraphs, bare); dep != "" {
+				if def.Action == sqlast.AlterRenameTable {
+					return nil, fmt.Errorf("%w: cannot rename table %q because property graph %q depends on it", ErrDependentObjects, bare, dep)
+				}
+				return nil, fmt.Errorf("%w: cannot alter table %q because property graph %q depends on it", ErrDependentObjects, bare, dep)
+			}
+		}
+		if def.Action == sqlast.AlterDropNotNull || def.Action == sqlast.AlterDropConstraint {
+			break
+		}
 		if tbl.incoming > 0 || len(tbl.fks) > 0 {
 			return nil, fmt.Errorf("%w: ALTER would invalidate memory foreign keys", ErrDependentObjects)
 		}
@@ -2419,7 +2449,7 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		if err := validateCatalogTableName(newName); err != nil {
 			return nil, err
 		}
-		if c.temps.tables[newName] != nil || c.memory != nil && (c.temps.sequences[newName] != nil || c.temps.views[newName] != nil) {
+		if c.temps.tables[newName] != nil || c.memory != nil && (c.temps.sequences[newName] != nil || c.temps.views[newName] != nil || c.temps.propertyGraphs[newName] != nil) {
 			return nil, fmt.Errorf("%w: %q", ErrTableExists, newName)
 		}
 		next.name = newName

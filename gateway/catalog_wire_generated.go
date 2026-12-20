@@ -44,6 +44,9 @@ func appendWirePersistedCatalog(w *manifestwire.Writer, x *persistedCatalog) {
 		w.Key("\"rbac\":")
 		appendWirePersistedCatalogRBAC(w, x.RBAC)
 	}
+	if len(x.PropertyGraphs) != 0 {
+		manifestwire.List(w, "\"property_graphs\":", x.PropertyGraphs[:], appendWirePersistedCatalogPropertyGraph)
+	}
 	w.Raw("}")
 }
 func appendWirePersistedDistribution(w *manifestwire.Writer, x *persistedDistribution) {
@@ -188,6 +191,27 @@ func appendWirePersistedCatalogRBAC(w *manifestwire.Writer, x *persistedCatalogR
 	w.Number("\"generation\":", uint64(x.Generation))
 	w.Number("\"bytes\":", uint64(x.Bytes))
 	w.Str("\"digest\":", x.Digest)
+	w.Raw("}")
+}
+func appendWirePersistedCatalogPropertyGraph(w *manifestwire.Writer, x *persistedCatalogPropertyGraph) {
+	w.Raw("{")
+	w.Str("\"name\":", x.Name)
+	w.Str("\"vertices\":", x.Vertices)
+	w.Str("\"edges\":", x.Edges)
+	if x.VertexKey != "" {
+		w.Str("\"vertex_key\":", x.VertexKey)
+	}
+	if x.EdgeKey != "" {
+		w.Str("\"edge_key\":", x.EdgeKey)
+	}
+	w.Str("\"source\":", x.Source)
+	w.Str("\"target\":", x.Target)
+	if x.EdgeAlias != "" {
+		w.Str("\"edge_alias\":", x.EdgeAlias)
+	}
+	if x.EdgeWhere != "" {
+		w.Str("\"edge_where\":", x.EdgeWhere)
+	}
 	w.Raw("}")
 }
 func appendWirePersistedShard(w *manifestwire.Writer, x *persistedShard) {

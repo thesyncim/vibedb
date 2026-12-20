@@ -61,6 +61,7 @@ type stmt struct {
 	returningEpoch     uint64
 	tempOp             bool
 	hasTempDep         bool
+	referencesGraph    bool
 	params             int
 	paramOrder         []int
 	paramInputs        int
@@ -472,11 +473,16 @@ func (s *stmt) queryRowsCandidates(
 		return nil, errors.New("vibedb: statement is closed")
 	}
 	s.conn.applyTrgmExecOptions()
+	isScalarGraphCandidate := s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
+	if s.referencesGraph && isScalarGraphCandidate && (s.conn.exec.Options.Graph == nil || s.conn.exec.Options.Graph.Catalog == nil) &&
+		s.conn.hasPersistentPropertyGraphs() {
+		s.conn.attachSessionGraphsIfNeeded()
+	}
 	if g := s.conn.exec.Options.Graph; g != nil {
 		previous := g.Context
 		g.Context = ctx
 		if catalog, ok := g.Catalog.(*sessionGraphs); ok {
-			catalog.scalar = s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
+			catalog.scalar = isScalarGraphCandidate
 		}
 		defer func() {
 			if catalog, ok := g.Catalog.(*sessionGraphs); ok {
@@ -1898,7 +1904,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		return nil, err
 	}
 	if s.tree != nil && (s.tree.Kind == sqlast.KindCreatePropertyGraph || s.tree.Kind == sqlast.KindDropPropertyGraph) {
-		return s.conn.execSessionGraph(ctx, s.tree)
+		return s.conn.execPropertyGraphDDL(ctx, s.text, s.tree)
 	}
 	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
 		return s.conn.execRBACStatement(ctx, s.tree)

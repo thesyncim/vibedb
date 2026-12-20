@@ -15,12 +15,44 @@ import (
 // graph establishes its own validated read cut, so execute it on its own.
 // Ordinary reads and exported graphs keep the normal transaction policy.
 func (p *postgresStatement) RequiresAutocommit() bool {
-	if !p.local || p.session == nil || p.session.liveGraphs == nil || p.explain && !p.analyze {
+	if !p.local || p.session == nil || !p.referencesGraph || (p.explain && !p.analyze) {
 		return false
 	}
+	if p.singleGraphName != "" {
+		if p.session.liveGraphs != nil {
+			if _, ok := p.session.liveGraphs.names[p.singleGraphName]; ok {
+				return true
+			}
+		}
+		if p.session.backend != nil && p.session.backend.Executor != nil && p.session.backend.Executor.catalog != nil {
+			if _, ok := p.session.backend.Executor.catalog.Current().PropertyGraph(p.singleGraphName); ok {
+				return true
+			}
+		}
+		if p.session.graph != nil {
+			if ng, ok := p.session.graph.(query.NamedGraph); ok && ng.Name == p.singleGraphName {
+				return false
+			}
+		}
+		return p.session.backend != nil && p.session.backend.Executor != nil
+	}
 	return p.compiled.ReferencesGraph(func(name string) bool {
-		_, ok := p.session.liveGraphs.names[name]
-		return ok
+		if p.session.liveGraphs != nil {
+			if _, ok := p.session.liveGraphs.names[name]; ok {
+				return true
+			}
+		}
+		if p.session.backend != nil && p.session.backend.Executor != nil && p.session.backend.Executor.catalog != nil {
+			if _, ok := p.session.backend.Executor.catalog.Current().PropertyGraph(name); ok {
+				return true
+			}
+		}
+		if p.session.graph != nil {
+			if ng, ok := p.session.graph.(query.NamedGraph); ok && ng.Name == name {
+				return false
+			}
+		}
+		return p.session.backend != nil && p.session.backend.Executor != nil
 	})
 }
 
@@ -45,9 +77,9 @@ func (s *postgresSession) liveGraphDDL(t *sqlast.Statement) bool {
 	if t.Kind == sqlast.KindCreatePropertyGraph {
 		return t.CreatePropertyGraph.Temporary
 	}
-	if t.Kind == sqlast.KindDropPropertyGraph && s.liveGraphs != nil && !t.DropPropertyGraph.Cascade {
+	if t.Kind == sqlast.KindDropPropertyGraph && s.liveGraphs != nil && t.DropPropertyGraph != nil {
 		_, ok := s.liveGraphs.names[t.DropPropertyGraph.Name]
-		return ok || t.DropPropertyGraph.IfExists
+		return ok
 	}
 	return false
 }
@@ -113,6 +145,8 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 	create := p.tree.CreatePropertyGraph
 	if g == nil {
 		g = &liveGraphCatalog{s: s, data: transport.Executor, names: make(map[string]driver.SessionGraphDefinition)}
+	} else if g.names == nil {
+		g.names = make(map[string]driver.SessionGraphDefinition)
 	}
 	if _, exists := g.names[create.Name]; exists {
 		if create.IfNotExists {

@@ -186,6 +186,11 @@ type pgCatalogViewSnap struct {
 	meta *viewMeta
 }
 
+type pgPropertyGraphRow struct {
+	name string
+	oid  int64
+}
+
 type pgCatalogSeqSnap struct {
 	owner     string
 	catalog   string
@@ -202,6 +207,7 @@ type pgCatalogSnapshot struct {
 	tables              []pgCatalogTableSnap
 	tableByNam          map[string]*pgCatalogTableSnap
 	views               []pgCatalogViewSnap
+	propertyGraphs      []pgPropertyGraphRow
 	sequences           []pgCatalogSeqSnap
 	roles               []RoleInfo
 	extensions          []ext.PGExtensionRow
@@ -352,6 +358,24 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 			oid:  snap.oids.oidFor("view:" + name),
 			meta: vm,
 		})
+	}
+
+	if len(d.catalog.PropertyGraphs) != 0 {
+		pgNames := make([]string, 0, len(d.catalog.PropertyGraphs))
+		for name := range d.catalog.PropertyGraphs {
+			pgNames = append(pgNames, name)
+		}
+		slices.Sort(pgNames)
+		snap.propertyGraphs = make([]pgPropertyGraphRow, 0, len(pgNames))
+		for _, name := range pgNames {
+			if d.catalog.PropertyGraphs[name] == nil {
+				continue
+			}
+			snap.propertyGraphs = append(snap.propertyGraphs, pgPropertyGraphRow{
+				name: name,
+				oid:  snap.oids.oidFor("propgraph:" + name),
+			})
+		}
 	}
 
 	seqNames := make([]string, 0, len(d.catalog.Sequences))
@@ -909,6 +933,12 @@ func populatePGClass(col *store.Table, snap *pgCatalogSnapshot) error {
 	for i := range snap.sequences {
 		s := &snap.sequences[i]
 		if err := emit(s.oid, s.name, "S", false, true, 3, 0, 1); err != nil {
+			return err
+		}
+	}
+	for i := range snap.propertyGraphs {
+		pg := &snap.propertyGraphs[i]
+		if err := emit(pg.oid, pg.name, "g", false, true, 0, 0, 0); err != nil {
 			return err
 		}
 	}

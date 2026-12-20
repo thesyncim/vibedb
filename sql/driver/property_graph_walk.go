@@ -22,6 +22,7 @@ type graphWalk struct {
 	projection      graphwalk.Projection
 	routing         bool
 	graph           *propertyGraph
+	filter          graphPredicate
 	count           uint32
 	vertices, edges *tempTable
 	indexes         graphIndexes
@@ -103,7 +104,7 @@ func (w *graphWalk) step() error {
 
 func (w *graphWalk) accept(doc []byte) error {
 	if w.graph.Predicate != "" {
-		if ok, err := w.graph.filter.match(doc, w.budget); err != nil || !ok {
+		if ok, err := w.filter.match(doc, w.budget); err != nil || !ok {
 			return err
 		}
 	}

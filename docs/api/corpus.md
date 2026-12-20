@@ -492,6 +492,6 @@ GRAPH_MEMORY=1g VIBEDB_CLUSTER_NODES=2162688 scripts/bench/run-graph-cluster.sh
 The [end-to-end test](../../corpus/facade_test.go) builds a corpus and swaps
 generations. See [snapshot lifetime](../../corpus/snapshot.go),
 [search methods](../../corpus/search.go) and [graph types](../../graph/graph.go).
-For mutable tables use [`CREATE TEMP PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables).
+For mutable tables use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding).
 For a fixed generation, [bind a distance reader](sql-graph.md#query-a-sealed-graph)
-to run SQL over the same graph. Persistent graph DDL remains unsupported.
+to run SQL over the same graph. Labels, multiple element tables, vertex filters, `VALID FROM` and `WITH` options remain unsupported.

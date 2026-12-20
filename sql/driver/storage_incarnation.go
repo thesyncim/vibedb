@@ -346,6 +346,9 @@ func (d *database) truncateTablesLockedContext(
 				pos:       pos,
 			}
 		}
+		if _, isGraph := d.catalog.PropertyGraphs[name]; isGraph {
+			return wrongPropertyGraphObjectType("TRUNCATE", name, pos)
+		}
 		t, ok := d.tables[name]
 		if !ok {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
@@ -548,6 +551,9 @@ func (d *database) dropIndexStorageLockedContext(
 				)
 			}
 		}
+	}
+	if err := d.checkDropIndexPropertyGraphLocked(tableName, indexName); err != nil {
+		return err
 	}
 	return d.replaceTableStorageLockedContext(
 		ctx, tableName, indexes, t.schema, true,

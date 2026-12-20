@@ -528,6 +528,12 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateDuplicateTable, err.Error())
 	case errors.Is(err, sqldriver.ErrViewExists):
 		return newError(sqlstateDuplicateTable, err.Error())
+	case errors.Is(err, sqldriver.ErrPropertyGraphExists):
+		return newError(sqlstateDuplicateTable, err.Error())
+	case errors.Is(err, sqldriver.ErrPropertyGraphNotFound):
+		return newError(sqlstateUndefinedObject, err.Error())
+	case errors.Is(err, sqldriver.ErrTooManyPropertyGraphs):
+		return newError(sqlstateProgramLimitExceeded, err.Error())
 	case errors.Is(err, sqldriver.ErrDependentObjects):
 		return newError(sqlstateDependentObjectsStillExist, err.Error())
 	case errors.Is(err, sqldriver.ErrColumnExists):

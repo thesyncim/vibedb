@@ -530,6 +530,12 @@ func (d *database) dropTableLockedContextJob(
 		)
 	}
 	if !drop.Cascade {
+		if dep := d.firstDependentPropertyGraphLocked(name); dep != "" {
+			return nil, fmt.Errorf(
+				"%w: table %q is required by property graph %q; drop the property graph or use DROP TABLE ... CASCADE",
+				ErrDependentObjects, name, dep,
+			)
+		}
 		if childTable, fkName := d.firstReferencingForeignKeyLocked(name, true); childTable != "" {
 			return nil, fmt.Errorf(
 				"%w: table %q is referenced by foreign key constraint %q on table %q; drop the constraint or use DROP TABLE ... CASCADE",
@@ -575,7 +581,10 @@ func (d *database) dropTableLockedContextJob(
 		}
 	}
 	var savedFKs map[string][]foreignKeyMeta
+	var savedPropGraphMetas map[string]*propertyGraphMeta
+	var savedPropGraphs map[string]*propertyGraph
 	if drop.Cascade {
+		_, savedPropGraphMetas, savedPropGraphs = d.dropDependentPropertyGraphsLocked(name)
 		for otherName, otherTable := range d.tables {
 			if otherName == name || otherTable == nil || otherTable.meta == nil || len(otherTable.meta.ForeignKeys) == 0 {
 				continue
@@ -625,6 +634,14 @@ func (d *database) dropTableLockedContextJob(
 			}
 			for seqName, seqMeta := range ownedSeqMetas {
 				d.catalog.Sequences[seqName] = seqMeta
+			}
+			for gName, gMeta := range savedPropGraphMetas {
+				d.catalog.PropertyGraphs[gName] = gMeta
+			}
+			for gName, gVal := range savedPropGraphs {
+				if gVal != nil {
+					d.propertyGraphs[gName] = gVal
+				}
 			}
 			d.catalog.Tables[name] = meta
 			d.tables[name] = t
@@ -701,6 +718,9 @@ func (d *database) createTableLockedContextJob(
 		return nil, fmt.Errorf(
 			"%w: relation %q is an ordinary view", ErrTableExists, definition.Name,
 		)
+	}
+	if _, exists := d.catalog.PropertyGraphs[definition.Name]; exists {
+		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.Name)
 	}
 	if err := checkCatalogTableCount(len(d.tables) + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w",
