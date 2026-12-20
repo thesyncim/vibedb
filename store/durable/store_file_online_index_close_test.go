@@ -228,3 +228,82 @@ func TestOnlineCreateIndexClosesABucketLargerThanOneWindow(t *testing.T) {
 		}
 	}
 }
+
+// The closing step's unique delta builds on the delta the first catch-up
+// accepted: a term first written before that catch-up and again before the
+// close is a duplicate, and a term whose holder was deleted before the
+// catch-up may be written again before the close.
+func TestOnlineCreateUniqueIndexChecksTheCloseAgainstTheFirstCatchUp(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second func(c *Table) error
+		wantViolation bool
+		wantKeysFor17 int
+	}{
+		{
+			name: "duplicate-across-catch-ups",
+			first: func(c *Table) error {
+				_, err := c.Put([]byte("x000001"), []byte(`{"id":900001}`))
+				return err
+			},
+			second: func(c *Table) error {
+				_, err := c.Put([]byte("y000001"), []byte(`{"id":900001}`))
+				return err
+			},
+			wantViolation: true,
+		},
+		{
+			name: "holder-deleted-then-rewritten",
+			first: func(c *Table) error {
+				_, err := c.Delete([]byte("k000017"))
+				return err
+			},
+			second: func(c *Table) error {
+				_, err := c.Put([]byte("y000017"), []byte(`{"id":17}`))
+				return err
+			},
+			wantKeysFor17: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := onlineIndexCloseFixture(t, 5_000)
+			defer c.Close()
+			var firstDone, secondDone bool
+			prevValidate := onlineIndexAfterValidateHook
+			t.Cleanup(func() { onlineIndexAfterValidateHook = prevValidate })
+			onlineIndexAfterValidateHook = func() {
+				if !firstDone {
+					firstDone = true
+					if err := tc.first(c); err != nil {
+						panic(err)
+					}
+				}
+			}
+			setOnlineIndexHooks(t, func() {
+				if !secondDone {
+					secondDone = true
+					if err := tc.second(c); err != nil {
+						panic(err)
+					}
+				}
+			}, nil)
+			_, err := c.CreateUniqueIndex(store.IndexDefinition{
+				Name: "by_id", Paths: []string{"/id"},
+			})
+			if tc.wantViolation {
+				if !errors.Is(err, store.ErrUniqueIndexViolation) {
+					t.Fatalf("CreateUniqueIndex = %v, want %v", err, store.ErrUniqueIndexViolation)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			needle := primaryExactTestNeedle(t, "17")
+			if keys := primaryExactTestKeys(t, c, "by_id", needle); len(keys) != tc.wantKeysFor17 ||
+				keys[0] != "y000017" {
+				t.Fatalf("id 17 keys = %v", keys)
+			}
+		})
+	}
+}

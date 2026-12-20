@@ -31,13 +31,15 @@ import (
 // fold re-cuts only the dirty leaf runs, so the step costs O(changed buckets'
 // rows + their terms' leaf runs) plus a pointer carry per leaf.
 
-// Test hooks. onlineIndexAfterPrepareHook runs without the writer after the
+// Test hooks. onlineIndexAfterValidateHook runs without the writer after the
+// off-lock unique check; onlineIndexAfterPrepareHook runs without the writer after the
 // base epoch is prepared and before the closing step; onlineIndexCloseHook
 // reports the closing step's moved buckets, overlay-window folds and buckets
 // written across windows.
 var (
-	onlineIndexAfterPrepareHook func()
-	onlineIndexCloseHook        func(changedBuckets, folds, spanning int)
+	onlineIndexAfterValidateHook func()
+	onlineIndexAfterPrepareHook  func()
+	onlineIndexCloseHook         func(changedBuckets, folds, spanning int)
 )
 
 // errOnlineIndexWideBucket reports a stripe wider than the posting geometry;
@@ -66,7 +68,7 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 	if router == nil {
 		return changes, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	retained := 0
+	entry, retained := len(b.buckets), 0
 	for rank := 0; rank < router.Len(); rank++ {
 		route, ok := router.RouteAtRank(rank)
 		if !ok {
@@ -100,7 +102,9 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 			bucket: route.Bucket, before: previous, after: next,
 		})
 	}
-	if retained+countNewBuckets(changes) == len(b.buckets) {
+	// Every bucket the map held at entry and the router still routes was
+	// retained; anything short of that was removed.
+	if retained == entry {
 		return changes, nil
 	}
 	present := make(map[storeio.BucketID]struct{}, router.Len())
@@ -120,16 +124,6 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 	return changes, nil
 }
 
-func countNewBuckets(changes []onlineIndexBucketChange) int {
-	n := 0
-	for i := range changes {
-		if changes[i].before.terms == nil {
-			n++
-		}
-	}
-	return n
-}
-
 // validateUniqueDelta extends a successful validateUnique over the buckets the
 // closing step rescanned. Every non-exempt term held at most one row when the
 // owners map was built; a term's row count now is its rows in the changed
@@ -145,6 +139,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		changed[changes[i].bucket] = struct{}{}
 	}
 	rows := make(map[string]int)
+	holder := make(map[string]storeio.BucketID)
 	for i := range changes {
 		after := &changes[i].after
 		for term, termID := range after.terms {
@@ -154,6 +149,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 			}
 			if count != 0 {
 				rows[term] += count
+				holder[term] = changes[i].bucket
 			}
 		}
 	}
@@ -175,6 +171,22 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if count > 1 {
 			return store.ErrUniqueIndexViolation
 		}
+	}
+	// The moved buckets' terms now name their owners, so a later delta is
+	// checked against the state this one accepted.
+	for i := range changes {
+		for term := range changes[i].before.terms {
+			if b.uniqueOwners[term] == changes[i].bucket {
+				delete(b.uniqueOwners, term)
+			}
+		}
+	}
+	for term := range rows {
+		arity, containsNull, _ := primaryExactTermArityAndNull(byteview.Bytes(term))
+		if containsNull || arity != int(b.exact.N) {
+			continue
+		}
+		b.uniqueOwners[term] = holder[term]
 	}
 	return nil
 }

@@ -317,6 +317,9 @@ func (c *Table) createIndexContext(
 		if unique {
 			uniqueErr = build.validateUnique()
 		}
+		if onlineIndexAfterValidateHook != nil {
+			onlineIndexAfterValidateHook()
+		}
 
 		// Bring the scan current under the writer. The work is proportional
 		// to the buckets that moved since their previous scan.
