@@ -91,6 +91,16 @@ its serving gate. After an interruption rerun the supervisor with the
 original workspace and both original voter disks. If a disk is lost,
 recover from a verified backup. Keep the old writer fenced.
 
+## Recover an interrupted transfer
+
+Retry with the same workspace, job and voter disks. Before publication,
+the receiver removes its partial copy under the workspace lock and
+requests the full seed again. The staging path depends on the destination,
+job, voter number and manifest digest. Changing any of them leaves the
+old scratch directory untouched. After publication the receiver reuses
+the installed files, even if the supervisor missed the acknowledgement.
+A prepared voter stays closed to SQL until activation.
+
 ## Verify placement
 
 The [CI test](../../scripts/ci/promotion-voters.sh) runs three Linux

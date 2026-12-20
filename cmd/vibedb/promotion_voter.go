@@ -398,6 +398,11 @@ func readVoterJob(r io.Reader, root string) (dbimage.Job, error) {
 	return dbimage.DecodeJob(root, b)
 }
 
+func voterStage(root, id string, number int, manifest [sha256.Size]byte) string {
+	key := sha256.Sum256([]byte(root + "\x00" + id + "\x00" + strconv.Itoa(number) + string(manifest[:])))
+	return filepath.Join(filepath.Dir(root), fmt.Sprintf(".voter-install-%x", key))
+}
+
 func receivePromotionVoter(root, binary string, number int) error {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.HasPrefix(filepath.Base(root), "rf3-") {
 		return errors.New("expected absolute RF3 voter root")
@@ -428,14 +433,20 @@ func receivePromotionVoter(root, binary string, number int) error {
 		if job.Phase != "prepared" || job.Pending != "" || job.CaughtUp != "" {
 			return errors.New("missing retained voter state")
 		}
-		if _, e = os.Stdout.Write([]byte{'S'}); e != nil {
+		// LockRoot excludes concurrent receivers. A killed process cannot
+		// run its deferred cleanup. Reclaim only this installation's private
+		// scratch before requesting bytes, never a published voter directory.
+		stage := voterStage(root, job.ID, number, expected)
+		if e = os.RemoveAll(stage); e != nil {
 			return e
 		}
-		stage, e := os.MkdirTemp(parent, ".voter-")
-		if e != nil {
+		if e = os.Mkdir(stage, 0700); e != nil {
 			return e
 		}
 		defer os.RemoveAll(stage)
+		if _, e = os.Stdout.Write([]byte{'S'}); e != nil {
+			return e
+		}
 		if e = readVoterFiles(os.Stdin, stage, number); e != nil {
 			return e
 		}
