@@ -90,6 +90,7 @@ func readReuseColumnBytes[T any](columns [][]T) int64 {
 func (e *Exec) ClearBorrowedViews() {
 	if e != nil {
 		clearExecBorrowedViews(e)
+		e.Result.borrowed = resultBorrow{}
 		e.Workspace.resetMarkBindings()
 	}
 }

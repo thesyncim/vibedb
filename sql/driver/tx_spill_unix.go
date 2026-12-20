@@ -57,13 +57,22 @@ func retireSpillRegion(region []byte) {
 		return
 	}
 	addr := unsafe.Pointer(unsafe.SliceData(region))
-	_, err := unix.MmapPtr(-1, 0, addr, uintptr(len(region)), unix.PROT_READ,
+	prot := unix.PROT_READ
+	if txSpillPoisonRetired {
+		prot = unix.PROT_NONE
+	}
+	_, err := unix.MmapPtr(-1, 0, addr, uintptr(len(region)), prot,
 		unix.MAP_PRIVATE|unix.MAP_ANON|unix.MAP_FIXED)
-	if err != nil {
+	if err != nil || txSpillPoisonRetired {
 		return
 	}
 	releaseSpillAddress(addr, len(region))
 }
+
+// txSpillPoisonRetired, set by tests, makes retired ranges unreadable and
+// never reused, so a view that outlives its mapping faults at once instead of
+// reading zeros or a later mapping's bytes.
+var txSpillPoisonRetired bool
 
 func releaseSpillAddress(addr unsafe.Pointer, length int) {
 	spillAddressPool.Lock()

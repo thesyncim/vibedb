@@ -3,7 +3,9 @@ package query
 import (
 	"math"
 	"strconv"
+	"unsafe"
 
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -63,6 +65,39 @@ type Result struct {
 	tinScores       []float64
 	tinScoresActive bool
 	tinSkipOffset   int
+
+	// borrowed keeps reachable the heap tables whose bytes the cells borrow.
+	// A heap snapshot's documents can live in anonymous mappings that its
+	// owner releases when the garbage collector finds the owner unreachable;
+	// a cell is a pointer the collector cannot trace back to that owner. So
+	// the result itself holds the owner for exactly as long as its cells are
+	// valid: until the next execution into it, or Release.
+	borrowed resultBorrow
+}
+
+// resultBorrow is the part of a Source that result cells may point into.
+// Durable sources copy every cell into Result-owned storage and are never
+// held, so a warm Exec keeps no durable table graph alive.
+type resultBorrow struct {
+	payload unsafe.Pointer
+	heap    store.Snapshot
+	catalog heapCatalog
+}
+
+// borrow records src as the owner of the cells this execution produces.
+func (r *Result) borrow(src Source) {
+	switch src.kind {
+	case sourceSegment, sourceValidatedRaw:
+		r.borrowed = resultBorrow{payload: src.payload}
+	case sourceHeapSnapshot:
+		r.borrowed = resultBorrow{heap: src.heap}
+	case sourceSnapshotOverlay:
+		r.borrowed = resultBorrow{payload: src.payload, heap: src.heap}
+	case sourceDatabase:
+		r.borrowed = resultBorrow{catalog: src.catalog}
+	default:
+		r.borrowed = resultBorrow{}
+	}
 }
 
 // Release drops all storage retained by r. Reusing r through [Query.RunInto]
@@ -85,6 +120,7 @@ func (r *Result) Release() {
 	r.resultBytesUsed = 0
 	r.tinScores = nil
 	r.tinScoresActive = false
+	r.borrowed = resultBorrow{}
 	r.tinSkipOffset = 0
 	r.endRootIntermediate()
 }
