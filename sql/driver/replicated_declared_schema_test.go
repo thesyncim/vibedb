@@ -121,15 +121,11 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 	_, key, valid := employeeValidator(t)
 	for i, value := range [][]byte{valid, []byte(strings.Replace(string(valid), `"score":92`, `"score":"bad"`, 1))} {
 		command := testReplicatedApplyCommand(identity, epoch, uint64(i+2), replication.Mutation{Kind: replication.MutationPut, Key: key, Value: value})
-		admissionErr := claim.AdmitCommand(command)
-		if i == 0 && admissionErr != nil {
-			t.Fatalf("valid document admission: %v", admissionErr)
+		// A type violation is admitted so apply can persist a deterministic
+		// refusal for the request. Only the valid command may change the row.
+		if err := claim.AdmitCommand(command); err != nil {
+			t.Fatalf("admit typed command %d: %v", i, err)
 		}
-		if i == 1 && admissionErr == nil {
-			t.Fatal("invalid declared type passed admission")
-		}
-		// Replay must validate too: another member may have proposed these
-		// bytes, so local pre-admission is not the state machine's authority.
 		if _, err := claim.ApplyNormal(testReplicatedApplyMeta(uint64(i+3)), command); err != nil {
 			t.Fatal(err)
 		}
