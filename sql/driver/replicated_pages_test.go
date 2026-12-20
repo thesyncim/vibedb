@@ -30,6 +30,8 @@ func TestReplicatedPagesMatchMaterialized(t *testing.T) {
 	}{
 		{"SELECT id, source_id FROM docs", false},
 		{"SELECT DISTINCT source_id FROM docs", false},
+		{"SELECT DISTINCT source_id FROM docs ORDER BY source_id", true},
+		{"SELECT DISTINCT source_id, target_id FROM docs ORDER BY target_id DESC, source_id", true},
 		{"SELECT DISTINCT source_id,target_id FROM docs", false},
 		{"SELECT id FROM docs WHERE source_id % 3 = 1", false},
 		{"SELECT id FROM docs LIMIT 40 OFFSET 9", false},
@@ -96,7 +98,7 @@ func TestReplicatedPagesMatchMaterialized(t *testing.T) {
 func TestReplicatedPagesRefusesUnresumableShapes(t *testing.T) {
 	for _, stmt := range []string{
 		"SELECT DISTINCT source_id + 1 FROM docs",
-		"SELECT DISTINCT source_id FROM docs ORDER BY source_id",
+		"SELECT DISTINCT source_id FROM docs ORDER BY source_id OFFSET 1",
 		"SELECT DISTINCT source_id FROM docs LIMIT 1",
 	} {
 		p, _ := partialCursorInput(t, stmt)
