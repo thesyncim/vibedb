@@ -18,6 +18,7 @@ const publisherCheckpoint = ".publisher-v1"
 
 type publisherState struct {
 	Position Position
+	Explicit bool `json:",omitempty"`
 	Cut      driver.JournalResume
 	group    Position // final grouped frame awaiting proof, never persisted
 }
@@ -36,19 +37,19 @@ func (c *Cursor) Checkpoint(ctx context.Context) error {
 	if c.local == nil {
 		return errors.New("publisher checkpoint requires local cursor")
 	}
-	if err := c.checkpoint(ctx); err != nil {
+	if err := c.checkpoint(ctx, true); err != nil {
 		return err
 	}
 	c.tail.KeepColumnarRedo()
 	return nil
 }
 
-func (c *Cursor) checkpoint(ctx context.Context) error {
+func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 	cut, err := c.tail.ResumePoint(ctx)
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(publisherState{Position: c.log.pos, Cut: cut})
+	raw, err := json.Marshal(publisherState{Position: c.log.pos, Cut: cut, Explicit: explicit})
 	if err != nil {
 		return err
 	}
@@ -117,6 +118,9 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 			}
 			return false, err
 		}
+	}
+	if saved.Explicit {
+		c.tail.KeepColumnarRedo()
 	}
 	c.log = log
 	c.tail.SetOverflowWriter(&c.log)

@@ -3,11 +3,12 @@ package storeio
 import (
 	"crypto/sha256"
 	"encoding/binary"
+
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 // imageAnchor is armed only by a checkpoint under the table writer gate.
-// The split path can carry it into the alternating header only if the
-// checkpoint still covers the exact journal at the point of recycling.
+// Recycle extends it through the records that will leave the live window.
 type imageAnchor struct {
 	position   RecoveryPosition
 	proof      [32]byte
@@ -15,8 +16,12 @@ type imageAnchor struct {
 }
 
 func (p RecoveryPosition) imageProof(digest [32]byte) [32]byte {
-	var b [RecoveryJournalHeaderSize + 24 + 32]byte
-	if _, err := EncodeRecoveryJournalHeader(b[:], p.Header); err != nil {
+	// The header encoder returns its destination slice. Borrow that storage
+	// so it need not escape once per table during a cold restart.
+	block := imageblock.Borrow()
+	defer block.Release()
+	b := block[:RecoveryJournalHeaderSize+24+32]
+	if _, err := EncodeRecoveryJournalHeader(b, p.Header); err != nil {
 		return [32]byte{}
 	}
 	tail := b[RecoveryJournalHeaderSize:]
@@ -24,11 +29,46 @@ func (p RecoveryPosition) imageProof(digest [32]byte) [32]byte {
 	binary.LittleEndian.PutUint64(tail[8:], p.Sequence)
 	binary.LittleEndian.PutUint64(tail[16:], p.Generation)
 	copy(tail[24:], digest[:])
-	return sha256.Sum256(b[:])
+	return sha256.Sum256(b)
 }
 
 func (s *ImageSplit) Anchor(p RecoveryPosition, digest [32]byte) {
 	s.anchor = imageAnchor{position: p, proof: p.imageProof(digest)}
+}
+
+// ImageOrigin keeps the proof start across publisher restarts. The live
+// header may have grown since the checkpoint. Keep the original binding
+// and reconstruct the read position only after verifying the live window.
+type ImageOrigin struct {
+	proof                        [32]byte
+	offset, sequence, generation uint64
+}
+
+func (p RecoveryPosition) Origin(digest [32]byte) ImageOrigin {
+	return ImageOrigin{p.imageProof(digest), p.Offset, p.Sequence, p.Generation}
+}
+
+func (p RecoveryPosition) RecycledOrigin() ImageOrigin {
+	return ImageOrigin{p.Header.ImageProof, 0, p.Header.BaseSequence + 1, p.Header.BaseGeneration}
+}
+
+func (s *ImageSplit) ResumeAnchor(h RecoveryJournalHeader, origin ImageOrigin) {
+	s.anchor = imageAnchor{position: RecoveryPosition{Header: h, Generation: origin.generation, Sequence: origin.sequence, Offset: origin.offset}, proof: origin.proof}
+}
+
+// ObserveCommit consumes an already verified ReadCommit result under the
+// source writer gate. An aborted publication is harmless. Resume will
+// require the complete suffix before it accepts a recycled base.
+func (s *ImageSplit) ObserveCommit(from, to RecoveryPosition, raw []byte) {
+	if s.anchor.position != from || s.anchor.proof == ([32]byte{}) || to.Offset <= from.Offset || to.Offset-from.Offset > uint64(len(raw)) {
+		return
+	}
+	data := raw[len(raw)-int(to.Offset-from.Offset):]
+	if len(data) < RecoveryJournalRecordPrefixSize {
+		return
+	}
+	s.anchor.proof = chainRecord(s.anchor.proof, data, binary.LittleEndian.Uint16(data[4:]))
+	s.anchor.position = to
 }
 
 // AfterRecycle verifies that the new base covers exactly the saved cut.
@@ -41,4 +81,88 @@ func (p RecoveryPosition) AfterRecycle(h RecoveryJournalHeader, digest [32]byte)
 		return p, false
 	}
 	return RecoveryPosition{Header: h, Generation: h.BaseGeneration, Sequence: p.Sequence}, true
+}
+
+// chainRecord binds the decision identity, sequence and payload. The
+// generation and checksum differ on the two sides of a structural split.
+// Both sides verify those fields independently before calling this.
+func chainRecord(proof [32]byte, raw []byte, kind uint16) [32]byte {
+	end := RecoveryJournalRecordPrefixSize + int(binary.LittleEndian.Uint32(raw[28:]))
+	if kind == RecoveryRecordKindPut || kind == RecoveryRecordKindDelete {
+		end += int(binary.LittleEndian.Uint32(raw[24:]))
+	}
+	h := sha256.New()
+	h.Write(proof[:])
+	h.Write(raw[:16])
+	h.Write(raw[24:end])
+	return [32]byte(h.Sum(proof[:0]))
+}
+
+// extend reads only the suffix of this window. A miss disables the proof
+// for this recycle without changing the table's commit or sync policy.
+func (a *imageAnchor) extend(r *RecoveryJournal, end RecoveryPosition) bool {
+	p := a.position
+	if a.proof == ([32]byte{}) || !sameImageWindow(p.Header, end.Header) || p.Offset > end.Offset {
+		return false
+	}
+	if p == end {
+		return true
+	}
+	block := imageblock.Borrow()
+	defer block.Release()
+	stream := recoveryRecordStream{file: r.file, capacity: end.Offset, buffer: block[:0]}
+	proof := a.proof
+	for p.Offset < end.Offset {
+		raw, err := stream.imageRecord(p.Offset, p.Header.SectorSize, recoveryJournalRegionStart)
+		if err != nil {
+			return false
+		}
+		rec, n, err := scanRecoveryRecord(raw, p.Header.SectorSize, p.Sequence, nil, true)
+		if err != nil || n != len(raw) || rec.Generation != p.Generation+1 || rec.Kind == RecoveryRecordKindDeltaBatch ||
+			p.Sequence == ^uint64(0) || p.Generation == ^uint64(0) {
+			return false
+		}
+		proof = chainRecord(proof, raw, rec.Kind)
+		p.Offset += uint64(n)
+		p.Sequence++
+		p.Generation++
+	}
+	if p.Sequence != end.Sequence || p.Generation != end.Generation {
+		return false
+	}
+	a.position, a.proof = end, proof
+	return true
+}
+
+// ImageRotation holds one running proof per affected table. A group can
+// straddle the last recycle. Keep its candidate private until all decision
+// participants have been checked.
+type ImageRotation struct {
+	header           RecoveryJournalHeader
+	proof, candidate [32]byte
+	boundary         int
+}
+
+func (p RecoveryPosition) PendingRotation(h RecoveryJournalHeader, digest [32]byte) *ImageRotation {
+	if h.ImageProof == ([32]byte{}) || h.StoreID != p.Header.StoreID || h.JournalID != p.Header.JournalID ||
+		h.SectorSize != p.Header.SectorSize || h.RecycleCount <= p.Header.RecycleCount ||
+		p.Sequence == 0 || h.BaseSequence < p.Sequence || h.BaseSequence == ^uint64(0) ||
+		h.BaseGeneration < p.Generation || h.BaseSequence-p.Sequence >= h.BaseGeneration-p.Generation {
+		return nil
+	}
+	proof := p.imageProof(digest)
+	if proof == ([32]byte{}) {
+		return nil
+	}
+	return &ImageRotation{header: h, proof: proof}
+}
+
+// Advance commits one verified frame. A nil suffix before the boundary
+// means that more historical records are required to prove the new base.
+func (r *ImageRotation) Advance(data []byte) (RecoveryPosition, []byte, bool) {
+	r.proof = r.candidate
+	if r.boundary == 0 {
+		return RecoveryPosition{}, nil, false
+	}
+	return RecoveryPosition{Header: r.header, Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}, data[r.boundary:], true
 }

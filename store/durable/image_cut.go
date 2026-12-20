@@ -76,7 +76,11 @@ func (l *TxnLog) ReadImageCommit(t *Table, name string, pos storeio.RecoveryPosi
 	if t.journal == nil || t.journal.LiveEndGeneration() != t.Generation() {
 		return pos, nil, storeio.ErrJournalGap
 	}
-	return t.journal.ReadCommit(name, pos, reader)
+	next, raw, err := t.journal.ReadCommit(name, pos, reader)
+	if split := t.imageSplit.Load(); split != nil && err == nil {
+		split.ObserveCommit(pos, next, raw)
+	}
+	return next, raw, err
 }
 
 // ImageMarkerPosition requires the enclosing WithImageCut.

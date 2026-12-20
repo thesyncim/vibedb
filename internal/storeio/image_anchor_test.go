@@ -53,8 +53,8 @@ func TestImageProofRecycle(t *testing.T) {
 			h := r.Position().Header
 			got, ok := p.AfterRecycle(h, sum)
 			if mode == "unpublished" {
-				if ok || h.ImageProof != ([32]byte{}) {
-					t.Fatal("unpublished append certified")
+				if ok || p.PendingRotation(h, sum) == nil {
+					t.Fatal("missing suffix must require a WAL proof")
 				}
 				return
 			}
@@ -97,6 +97,112 @@ func TestImageProofHeaderValidation(t *testing.T) {
 		binary.LittleEndian.PutUint32(raw[508:], ^sum)
 		if _, err := DecodeRecoveryJournalHeader(raw[:]); err == nil {
 			t.Fatal(mode)
+		}
+	}
+}
+
+func TestImageProofRejectsDifferentHistory(t *testing.T) {
+	r, p, data := imageBatchFixture(t, 1)
+	var s ImageSplit
+	defer s.Close()
+	s.Acknowledge(p)
+	s.Anchor(p, [32]byte{})
+	end := r.LiveEndGeneration()
+	s.Capture(r, end)
+	if err := r.Recycle(end+1, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Confirm(r, end+1)
+	base := r.Position()
+	state := p.PendingRotation(base.Header, [32]byte{})
+	if state == nil {
+		t.Fatal("missing rotation")
+	}
+	// Generate valid checksums for a different payload at the same sequence.
+	other := append([]byte(nil), data...)
+	other[RecoveryJournalRecordPrefixSize+RecoveryBatchEntryHeaderSize] ^= 1
+	rewriteBatchGeneration(other, p.Generation+1)
+	var g ImageGroup
+	if _, err := g.Journal(p, p.Generation, other, nil); err != nil {
+		t.Fatal("invalid fixture", err)
+	}
+	if _, err := g.Journal(p, p.Generation, other, state); err != ErrJournalGap {
+		t.Fatal("accepted different history", err)
+	}
+	if _, err := g.Journal(p, p.Generation, data, state); err != nil {
+		t.Fatal("failed retry", err)
+	}
+	got, tail, ok := state.Advance(data)
+	if !ok || got != base || len(tail) != 0 {
+		t.Fatal(got, base, len(tail))
+	}
+}
+
+func BenchmarkImageProofExtension(b *testing.B) {
+	r, p, data := imageBatchFixture(b, 256)
+	end := r.Position()
+	var s ImageSplit
+	s.Anchor(p, [32]byte{})
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		a := s.anchor
+		if !a.extend(r, end) {
+			b.Fatal("gap")
+		}
+	}
+}
+
+func TestImageProofObservedCommit(t *testing.T) {
+	r, p, _ := imageBatchFixture(t, 64)
+	var s ImageSplit
+	s.Anchor(p, [32]byte{})
+	want := s.anchor
+	if !want.extend(r, r.Position()) {
+		t.Fatal("failed to scan fixture")
+	}
+	var scratch ImageDelta
+	for p != r.Position() {
+		next, raw, err := r.ReadCommit("items", p, &scratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.ObserveCommit(p, next, raw)
+		s.ObserveCommit(p, next, raw)
+		p = next
+	}
+	if s.anchor != want {
+		t.Fatal("retry changed proof")
+	}
+}
+
+func BenchmarkImageProofObservedCommit(b *testing.B) {
+	r, p, _ := imageBatchFixture(b, 1)
+	var scratch ImageDelta
+	next, raw, err := r.ReadCommit("items", p, &scratch)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var s ImageSplit
+	s.Anchor(p, [32]byte{})
+	start := s.anchor
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		s.anchor = start
+		s.ObserveCommit(p, next, raw)
+		if s.anchor.position != next {
+			b.Fatal("did not consume commit")
+		}
+	}
+}
+
+func BenchmarkImageProofOrigin(b *testing.B) {
+	_, p, _ := imageBatchFixture(b, 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		if p.Origin([32]byte{}).proof == ([32]byte{}) {
+			b.Fatal("no proof")
 		}
 	}
 }

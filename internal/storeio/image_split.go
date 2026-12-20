@@ -147,7 +147,7 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	if r == nil || p.Generation != generation || r.hasBufferedBytes.Load() {
 		return
 	}
-	if s.anchor.position == p && generation+advance >= generation {
+	if generation+advance >= generation && s.anchor.extend(r, p) {
 		s.anchor.generation = generation + advance
 		r.imageAnchor = &s.anchor
 	}
@@ -357,6 +357,9 @@ func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
 	p := r.Position()
 	if generation == s.through && p.Header.BaseGeneration == generation && p.Offset == 0 && p.Sequence == w.sequence {
 		s.confirmed = generation
+		if p.Header.ImageProof != ([32]byte{}) {
+			s.anchor = imageAnchor{position: p, proof: p.Header.ImageProof}
+		}
 	}
 }
 

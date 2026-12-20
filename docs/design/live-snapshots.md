@@ -221,8 +221,9 @@ attempts a final checkpoint but does not report checkpoint errors.
 
 An explicit checkpoint also keeps columnar writes on the redo path after
 the cursor closes. This lasts until another cursor attaches to the table
-or the source database closes. Best-effort close alone does not request
-this behavior.
+or the source database closes. Resuming from an explicit checkpoint
+renews the request, so repeated publisher outages can use the same
+checkpoint. A best-effort checkpoint made by `Close` does not renew it.
 
 Reopen with the same source, name and directory. The publisher checks
 the WAL chain and verifies the catalog, job revision, marker and journal
@@ -238,11 +239,17 @@ marker and journal bytes with the source under the write gates. Several
 transaction groups can follow the same checkpoint, even if the source
 already has newer unpublished writes.
 
-If a split or storage checkpoint recycles exactly the journal window
-saved by the publisher, the new header can carry a [proof of the old
-prefix](../format.md#recovery-journal). A restart can then verify the
-boundary even after a new insert overwrites the old bytes. The proof uses
-the existing header write and sync. Use matching reader and writer builds.
+When a split or storage checkpoint recycles the journal, the header can
+carry a [proof of the discarded records](../format.md#recovery-journal).
+This works across multiple splits, including writes between a publisher
+checkpoint and the first split. The publisher uses records it has already
+read individually. At recycle the writer checks any remaining suffix before
+reusing the record area. The proof uses the existing header write and sync.
+
+On restart, the publisher rebuilds the proof from the WAL. At the last
+recycle boundary it compares the result with the live header, then checks
+the remaining records against the current journal. The boundary can fall
+inside one group. Use matching reader and writer builds.
 
 After a columnar split, checkpoint the publisher once it has caught up.
 The checkpoint records the different source and replica offsets and
@@ -251,11 +258,11 @@ in a private copy of each batch and transaction decision before comparing
 the bytes. The WAL on disk stays unchanged.
 
 A missing or damaged checkpoint or an overwritten prefix without a matching
-proof requires a fresh seed. Examples include another
-rotation that discards the proof or writes between the publisher checkpoint
-and the split that prevent an exact match. Frames larger
-than the native journal frame limit also require a fresh seed. The checkpoint
-file is limited to 4 MiB. WAL corruption still fails the open.
+proof requires a fresh seed. This includes a rotation while no cursor is
+tracking the table, or discarded records that never reached the publisher
+WAL. Frames larger than the native journal frame limit also require a
+fresh seed. The checkpoint file is limited to 4 MiB. WAL corruption still
+fails the open.
 
 ## Tests that pin this behaviour
 
@@ -263,6 +270,7 @@ file is limited to 4 MiB. WAL corruption still fails the open.
 | --- | --- |
 | Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
 | Restart preserves every two-table cut and publishes the outstanding transaction once. | `TestPublisherResumeGroups` |
+| One checkpoint survives repeated splits and two publisher restarts, including a backlog in one frame. | `TestPublisherResumeMultipleRotations` |
 | A split overwrites the saved prefix and a later write arrives while the publisher is closed. | `TestPublisherResumeOverwrittenSplit` |
 | Restart after a columnar split preserves historical cuts and delivers a pending transaction once. | `TestPublisherResumeTranslated` |
 | A missing participant cannot advance the saved cut. | `TestPublisherResumeMissingParticipant` |

@@ -32,6 +32,8 @@ type JournalResume struct {
 type resumeMember struct {
 	Source, Replica storeio.RecoveryPosition
 	Digest          [32]byte
+	rotation        *storeio.ImageRotation
+	origin          storeio.ImageOrigin
 	resumeSuffix
 }
 
@@ -50,11 +52,11 @@ func (p *JournalResume) ExtendCommit(name []byte, off uint64, data []byte) error
 	}
 	var next storeio.RecoveryPosition
 	var err error
-	if m.Source.Generation == m.Replica.Generation {
+	if m.rotation == nil && m.Source.Generation == m.Replica.Generation {
 		next, err = m.Replica.NextCommit(data, m.Replica.Header)
 	} else {
 		var g storeio.ImageGroup
-		next, err = g.Journal(m.Replica, m.Source.Generation, data)
+		next, err = g.Journal(m.Replica, m.Source.Generation, data, m.rotation)
 	}
 	if err != nil || next.Sequence != m.Replica.Sequence+1 {
 		return storeio.ErrJournalGap
@@ -115,7 +117,7 @@ func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 		if size != 0 || off != pos.FileOffset() {
 			return storeio.ErrJournalGap
 		}
-		next, e := g.Journal(pos, m.Source.Generation, data)
+		next, e := g.Journal(pos, m.Source.Generation, data, m.rotation)
 		if e != nil {
 			return e
 		}
@@ -144,6 +146,27 @@ func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 }
 
 func (m *resumeMember) advance(next storeio.RecoveryPosition, data []byte) {
+	if m.rotation != nil {
+		base, tail, ok := m.rotation.Advance(data)
+		if !ok {
+			m.Source.Generation += next.Generation - m.Replica.Generation
+			m.Source.Sequence = next.Sequence
+			m.Replica = next
+			return
+		}
+		m.rotation = nil
+		m.origin = base.RecycledOrigin()
+		m.Digest = [32]byte{}
+		m.Source = base
+		m.Source.Generation += next.Sequence - base.Sequence
+		m.Source.Sequence = next.Sequence
+		m.Source.Offset = uint64(len(tail))
+		if len(tail) > 0 {
+			m.add(0, tail)
+		}
+		m.Replica = next
+		return
+	}
 	m.add(m.Source.Offset, data)
 	if m.Source == m.Replica {
 		m.Source = next
@@ -224,10 +247,16 @@ func (c *JournalCursor) ResumePoint(ctx context.Context) (JournalResume, error) 
 	return p, err
 }
 
-// FollowRotations checks for an exact recycled checkpoint before decoding
-// newer WAL frames. Only Resume can publish these tentative positions.
+// FollowRotations selects the source proof to verify while decoding the WAL.
+// Only Resume can publish the tentative positions.
 func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
 	return p.withSource(ctx, s, func(d *database, _ *dbjob.FileStore) error {
+		for _, m := range p.Tables {
+			if m == nil {
+				return storeio.ErrJournalGap
+			}
+			m.origin = m.Source.Origin(m.Digest)
+		}
 		for name, t := range d.tables {
 			h := t.collection.ImageHeader()
 			if h.ImageProof == ([32]byte{}) {
@@ -239,7 +268,10 @@ func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
 			}
 			if pos, ok := m.Source.AfterRecycle(h, m.Digest); ok {
 				m.Source = pos
+				m.origin = pos.RecycledOrigin()
 				m.Digest = [32]byte{}
+			} else {
+				m.rotation = m.Source.PendingRotation(h, m.Digest)
 			}
 		}
 		return nil
@@ -339,7 +371,7 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		old := resumeMember{Source: m.pos, Replica: m.image.replica}
 		if restore {
 			saved := p.Tables[m.file]
-			if saved == nil {
+			if saved == nil || saved.rotation != nil {
 				return storeio.ErrJournalGap
 			}
 			old = *saved
@@ -375,6 +407,9 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			}
 			m.pos, m.generation, m.image.replica = src, src.Generation, old.Replica
 			m.image.split.Acknowledge(src)
+			if !folded {
+				m.image.split.ResumeAnchor(src.Header, old.origin)
+			}
 		} else {
 			old.Digest = sum
 			m.image.split.Anchor(src, sum)

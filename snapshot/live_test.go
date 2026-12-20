@@ -74,7 +74,7 @@ func checkRows(t testing.TB, root, id string, n int) {
 	if err = cur.Close(); err != nil || count != n {
 		t.Fatal(count, n, err)
 	}
-	execSQL(t, s, "INSERT INTO items (id,kind) VALUES (9999,'clone')")
+	execSQL(t, s, "INSERT INTO items (id,kind) VALUES (99999999,'clone')")
 }
 
 func seed(t testing.TB, s vibedb.DB) {

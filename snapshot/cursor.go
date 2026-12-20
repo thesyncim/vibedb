@@ -576,7 +576,7 @@ func (c *Cursor) Close() error {
 	}
 	if c.local != nil && c.fault == nil && c.log.f != nil {
 		// Best effort only. Explicit Checkpoint reports persistence failures.
-		_ = c.checkpoint(context.Background())
+		_ = c.checkpoint(context.Background(), false)
 	}
 	c.closeResponse()
 	c.publish(true)

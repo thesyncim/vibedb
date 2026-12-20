@@ -386,15 +386,23 @@ in format compatibility checks.
 | 4 | Adaptive redo journal only. Cannot combine with sealed capacity. |
 
 Flag 8 is specific to the redo journal and combines with the capacity
-flags. A writer can set it when recycling the exact window saved by a
-publisher checkpoint. The proof is SHA-256 over the previous encoded
+flags. A checkpointed publisher can carry a proof across journal recycles.
+The initial proof is SHA-256 over the checkpoint's encoded
 512-byte header (including its checksum), the acknowledged region offset,
 next sequence and generation (three little-endian u64s), and the 32-byte
 SHA-256 digest of the acknowledged journal prefix. An empty prefix uses
 32 zero bytes. A flagged proof must be nonzero.
 
-Capacity changes preserve the proof. A change of base replaces or clears
-it in the same header write. Recovery still validates the root, journal
+For each subsequent record through the new base sequence, compute
+`SHA256(previous proof || record[0:16] || record[24:bodyEnd])`.
+Here `bodyEnd` is the offset of the checksum in the record. The sequence,
+operation, conditional transaction identity and payload stay in the hash.
+The source and replica validate the physical generation, checksum and
+padding separately because a structural split can change the generation.
+An empty window preserves the previous proof.
+
+Capacity changes preserve the proof. Recycling without a verified chain
+clears it when the base changes. Recovery still validates the root, journal
 and decisions independently. Older readers reject flag 8, so upgrade all
 readers before using a checkpointed publisher.
 
