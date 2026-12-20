@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 
@@ -29,7 +30,12 @@ func columnarFKProbe(t *table, fk foreignKeyMeta, parent [][]byte) (string, int6
 	return "", 0
 }
 
-func scanColumnarFKChildren(ctx context.Context, t *table, snap *durable.Snapshot, fk foreignKeyMeta, parent [][]byte, matches func([]byte) (bool, error), visit func(string, []byte)) error {
+func (p *fkMutationPlan) scanColumnarFKChildren(
+	ctx context.Context, childName string, t *table, snap *durable.Snapshot,
+	fk foreignKeyMeta, parent [][]byte, matches func([]byte) (bool, error),
+	existsOnly bool, matched *[]fkMatchedRow,
+) error {
+	needKey := !existsOnly || len(p.edits[childName]) > 0 || p.txPendingCount(childName) > 0
 	if snap.Len() == 0 {
 		return nil
 	}
@@ -75,11 +81,20 @@ func scanColumnarFKChildren(ctx context.Context, t *table, snap *durable.Snapsho
 			if !ok {
 				continue
 			}
+			if !needKey {
+				return errFKMatch
+			}
 			key, err := tableDocumentKey(t, doc, maxKeyBytes)
 			if err != nil {
 				return err
 			}
-			visit(key, doc)
+			if p.isKeyShadowed(childName, key) {
+				continue
+			}
+			if existsOnly {
+				return errFKMatch
+			}
+			*matched = append(*matched, fkMatchedRow{key: key, doc: bytes.Clone(doc)})
 		}
 		return nil
 	})

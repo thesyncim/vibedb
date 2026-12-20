@@ -290,7 +290,7 @@ func (p *fkMutationPlan) publishMemoryRows() {
 	}
 }
 
-func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk foreignKeyMeta, tuple []byte) ([]fkMatchedRow, error) {
+func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk foreignKeyMeta, tuple []byte, existsOnly bool) ([]fkMatchedRow, error) {
 	t := p.memory.tables[name]
 	for i := range t.fks {
 		if t.meta.ForeignKeys[i].Name != fk.Name {
@@ -304,11 +304,10 @@ func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk for
 			}
 			key := f.slot(slot).child
 			if !p.isKeyShadowed(name, key) {
-				p.scratch.children = append(p.scratch.children, fkMatchedRow{key: key, doc: t.rows.get(key)})
-				if (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) &&
-					(fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
-					break
+				if existsOnly {
+					return nil, errFKMatch
 				}
+				p.scratch.children = append(p.scratch.children, fkMatchedRow{key: key, doc: t.rows.get(key)})
 			}
 		}
 		return p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)], nil

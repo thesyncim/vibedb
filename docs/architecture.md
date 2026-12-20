@@ -50,6 +50,25 @@ arguments, selects an access path and uses its own working memory.
 Closing a cursor lets the session release the view it was reading.
 See [query execution](design/query-execution.md) for what an index can skip.
 
+### Who owns a cascade
+
+Suppose a child table uses `ON DELETE RESTRICT` and `ON UPDATE CASCADE`.
+A delete needs one visible child to fail. A key change needs all the
+children so it can rewrite them. The [mutation planner](../sql/driver/foreign_key.go)
+makes that choice once per action. Memory tables can follow a reverse
+index. Durable tables can probe an index or scan rows or column batches.
+
+A row in the snapshot may already have changed. The planner checks
+statement edits first, then pending transaction writes, then the
+snapshot. A scan buffer can be reused on the next row, so the planner
+copies any matching durable row it needs to keep.
+
+For a local autocommit cascade, the [commit code](../sql/driver/foreign_key_commit.go)
+validates the final edits and releases read snapshots before writing.
+If the cascade changes multiple durable tables, they share one
+[commit decision](transactions.md). A storage-specific scan never
+publishes an edit on its own.
+
 ## Distributed physical node
 
 A cluster splits ownership across independent Raft groups. Some groups

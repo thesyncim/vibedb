@@ -1150,28 +1150,41 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		return false, nil
 	}
 	foundUnshadowed := false
-	errStop := errors.New("stop")
 	scanErr := snap.RangeMasksRaw(masks, func(key, _ []byte) error {
 		if !p.isKeyShadowed(parentName, string(key)) {
 			foundUnshadowed = true
-			return errStop
+			return errFKMatch
 		}
 		return nil
 	})
-	if scanErr != nil && !errors.Is(scanErr, errStop) {
+	if scanErr != nil && !errors.Is(scanErr, errFKMatch) {
 		return false, scanErr
 	}
 	return foundUnshadowed, nil
 }
 
-// findReferencingChildren returns all live rows in childName whose fk.Columns
+var errFKMatch = errors.New("foreign key match")
+
+// Only rewriting actions need owned child images. Choose the policy for the
+// current operation, even when ON DELETE and ON UPDATE differ.
+func (p *fkMutationPlan) childrenForAction(ctx context.Context, ref referencingFK, vals [][]byte, action string) ([]fkMatchedRow, bool, error) {
+	existsOnly := action == fkActionNoAction || action == fkActionRestrict
+	rows, err := p.scanReferencingChildren(ctx, ref.childTable, ref.fk, vals, existsOnly)
+	if err == errFKMatch {
+		return nil, true, nil
+	}
+	return rows, len(rows) > 0, err
+}
+
+// scanReferencingChildren searches live rows in childName whose fk.Columns
 // match parentRawVals (using PK or exact index on child if available, else scan),
 // observing plan edits + tx overlay + committed snapshot.
-func (p *fkMutationPlan) findReferencingChildren(
+func (p *fkMutationPlan) scanReferencingChildren(
 	ctx context.Context,
 	childName string,
 	fk foreignKeyMeta,
 	parentRawVals [][]byte,
+	existsOnly bool,
 ) ([]fkMatchedRow, error) {
 	childTable, err := p.getTable(childName)
 	if err != nil {
@@ -1204,6 +1217,9 @@ func (p *fkMutationPlan) findReferencingChildren(
 		if err != nil || !present {
 			return nil, err
 		}
+		if existsOnly {
+			return nil, errFKMatch
+		}
 		return []fkMatchedRow{{key: pkStr, doc: bytes.Clone(doc)}}, nil
 	}
 	if p.tx != nil && p.tx.isolation == IsolationSerializable {
@@ -1226,7 +1242,7 @@ func (p *fkMutationPlan) findReferencingChildren(
 	}
 
 	if p.memory != nil {
-		matched, err = p.memoryChildren(ctx, childName, fk, targetTuple)
+		matched, err = p.memoryChildren(ctx, childName, fk, targetTuple, existsOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -1236,13 +1252,28 @@ func (p *fkMutationPlan) findReferencingChildren(
 	if err != nil {
 		return nil, err
 	}
+	visitRow := func(key, doc []byte) error {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		if p.isKeyShadowed(childName, string(key)) {
+			return nil
+		}
+		if !hasIdx {
+			ok, err := docMatches(doc)
+			if !ok || err != nil {
+				return err
+			}
+		}
+		if existsOnly {
+			return errFKMatch
+		}
+		matched = append(matched, fkMatchedRow{key: string(key), doc: bytes.Clone(doc)})
+		return nil
+	}
 	if snap != nil {
 		if childTable.isColumnar() {
-			err := scanColumnarFKChildren(ctx, childTable, snap, fk, parentRawVals, docMatches, func(key string, doc []byte) {
-				if !p.isKeyShadowed(childName, key) {
-					matched = append(matched, fkMatchedRow{key: key, doc: bytes.Clone(doc)})
-				}
-			})
+			err := p.scanColumnarFKChildren(ctx, childName, childTable, snap, fk, parentRawVals, docMatches, existsOnly, &matched)
 			if err != nil {
 				return nil, err
 			}
@@ -1260,39 +1291,12 @@ func (p *fkMutationPlan) findReferencingChildren(
 				return nil, err
 			}
 			if len(masks) > 0 {
-				if err := snap.RangeMasksRaw(masks, func(key, doc []byte) error {
-					if err := contextCheckpoint(ctx); err != nil {
-						return err
-					}
-					kStr := string(key)
-					if p.isKeyShadowed(childName, kStr) {
-						return nil
-					}
-					matched = append(matched, fkMatchedRow{key: kStr, doc: bytes.Clone(doc)})
-					return nil
-				}); err != nil {
+				if err := snap.RangeMasksRaw(masks, visitRow); err != nil {
 					return nil, err
 				}
 			}
-		} else {
-			if err := snap.RangeRaw(func(key, doc []byte) error {
-				if err := contextCheckpoint(ctx); err != nil {
-					return err
-				}
-				if p.isKeyShadowed(childName, string(key)) {
-					return nil
-				}
-				ok, err := docMatches(doc)
-				if err != nil {
-					return err
-				}
-				if ok {
-					matched = append(matched, fkMatchedRow{key: string(key), doc: bytes.Clone(doc)})
-				}
-				return nil
-			}); err != nil {
-				return nil, err
-			}
+		} else if err := snap.RangeRaw(visitRow); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1314,6 +1318,9 @@ func (p *fkMutationPlan) findReferencingChildren(
 				return nil, err
 			}
 			if ok {
+				if existsOnly {
+					return nil, errFKMatch
+				}
 				matched = append(matched, fkMatchedRow{key: k, doc: bytes.Clone(m.document())})
 			}
 		}
@@ -1331,6 +1338,9 @@ func (p *fkMutationPlan) findReferencingChildren(
 				return nil, err
 			}
 			if ok {
+				if existsOnly {
+					return nil, errFKMatch
+				}
 				matched = append(matched, fkMatchedRow{key: k, doc: bytes.Clone(ed.newDoc)})
 			}
 		}
@@ -1372,11 +1382,11 @@ func (p *fkMutationPlan) propagateDelete(
 		if hasNull {
 			continue
 		}
-		children, err := p.findReferencingChildren(ctx, ref.childTable, ref.fk, oldVals)
+		children, found, err := p.childrenForAction(ctx, ref, oldVals, ref.fk.OnDelete)
 		if err != nil {
 			return err
 		}
-		if len(children) == 0 {
+		if !found {
 			continue
 		}
 		switch ref.fk.OnDelete {
@@ -1510,11 +1520,11 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 					continue
 				}
 			}
-			children, err := p.findReferencingChildren(ctx, ref.childTable, ref.fk, oldVals)
+			children, found, err := p.childrenForAction(ctx, ref, oldVals, ref.fk.OnUpdate)
 			if err != nil {
 				return err
 			}
-			if len(children) == 0 {
+			if !found {
 				continue
 			}
 			switch ref.fk.OnUpdate {
@@ -2178,11 +2188,11 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 				if stillExists {
 					continue
 				}
-				children, err := plan.findReferencingChildren(ctx, ref.childTable, ref.fk, oldVals)
+				_, found, err := plan.childrenForAction(ctx, ref, oldVals, fkActionRestrict)
 				if err != nil {
 					return err
 				}
-				if len(children) > 0 {
+				if found {
 					return fkReferencingError(parentName, ref.fk.Name, ref.childTable)
 				}
 			}

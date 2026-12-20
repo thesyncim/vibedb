@@ -312,6 +312,11 @@ batches. A distributed participant also writes its transaction record.
 An unrelated table needs no batch, but the decision log still protects
 the whole catalog.
 
+For a parent delete or key change, the local SQL planner checks the
+action for that operation. With `RESTRICT` or `NO ACTION`, it stops the
+child search at the first visible match. A child already deleted in the
+transaction does not count. A cascade needs every matching child.
+
 A cascade can still scan the entire columnar child table. When a foreign
 key includes an integer column and the parent value is an exact integer
 literal, the scan skips rows with a null or different value before building

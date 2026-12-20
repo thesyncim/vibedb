@@ -33,6 +33,23 @@ func BenchmarkColumnarFKScan(b *testing.B) {
 	plan := newFKMutationPlan(db, nil, nil)
 	defer plan.close()
 	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
+	ref := referencingFK{childTable: "children", fk: fk}
+	for _, lookup := range []string{"0", "4095"} {
+		b.Run("restrict/"+lookup, func(b *testing.B) {
+			vals := [][]byte{[]byte(lookup)}
+			probe := func() {
+				rows, found, err := plan.childrenForAction(ctx, ref, vals, fkActionRestrict)
+				if err != nil || !found || rows != nil {
+					b.Fatal(rows, found, err)
+				}
+			}
+			probe()
+			b.ReportAllocs()
+			for b.Loop() {
+				probe()
+			}
+		})
+	}
 	for _, lookup := range []string{"-1", "4095"} {
 		b.Run(lookup, func(b *testing.B) {
 			vals := [][]byte{[]byte(lookup)}
@@ -41,7 +58,7 @@ func BenchmarkColumnarFKScan(b *testing.B) {
 				want = 1
 			}
 			scan := func() {
-				rows, err := plan.findReferencingChildren(ctx, "children", fk, vals)
+				rows, err := plan.scanReferencingChildren(ctx, "children", fk, vals, false)
 				if err != nil || len(rows) != want {
 					b.Fatal(len(rows), err)
 				}
@@ -78,14 +95,25 @@ func TestColumnarFKScan(t *testing.T) {
 		for _, v := range values {
 			raw = append(raw, []byte(v))
 		}
-		rows, err := plan.findReferencingChildren(ctx, "children", f, raw)
+		rows, err := plan.scanReferencingChildren(ctx, "children", f, raw, false)
 		if err != nil || len(rows) != want {
 			t.Fatalf("%v got %d want %d err %v", values, len(rows), want, err)
 		}
 		return rows
 	}
 	check(fk, 1, "0")
-	check(fk, 2, "-7")
+	ref := referencingFK{childTable: "children", fk: fk}
+	ref.fk.OnDelete = fkActionRestrict
+	ref.fk.OnUpdate = fkActionCascade
+	probe := func(action string, want bool, count int) {
+		t.Helper()
+		rows, found, err := plan.childrenForAction(ctx, ref, [][]byte{[]byte("-7")}, action)
+		if err != nil || found != want || len(rows) != count {
+			t.Fatal(action, found, len(rows), err)
+		}
+	}
+	probe(ref.fk.OnDelete, true, 0)
+	probe(ref.fk.OnUpdate, true, 2)
 	check(fk, 2, "-7.0")
 	check(fk, 0, "9007199254740992")
 	check(fk, 1, "9007199254740993")
@@ -94,10 +122,15 @@ func TestColumnarFKScan(t *testing.T) {
 	check(composite, 1, `"b"`, "-7")
 	plan.recordEdit("children", hit.key, hit.doc, nil, true, true)
 	check(composite, 0, `"a"`, "-7")
-	check(fk, 1, "-7")
+	probe(ref.fk.OnDelete, true, 0)
+	last := check(fk, 1, "-7")[0]
+	plan.recordEdit("children", last.key, last.doc, nil, true, true)
+	probe(ref.fk.OnDelete, false, 0)
+	plan.recordEdit("children", last.key, nil, last.doc, false, true)
+	probe(fkActionNoAction, true, 0)
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := plan.findReferencingChildren(cancelled, "children", fk, [][]byte{[]byte("11")}); !errors.Is(err, context.Canceled) {
+	if _, err := plan.scanReferencingChildren(cancelled, "children", fk, [][]byte{[]byte("11")}, false); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }

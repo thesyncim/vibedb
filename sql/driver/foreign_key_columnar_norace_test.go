@@ -5,7 +5,7 @@ package driver
 import "testing"
 
 // Race builds randomly discard pooled batches.
-func TestColumnarFKMissAllocs(t *testing.T) {
+func TestColumnarFKProbeAllocs(t *testing.T) {
 	s := pagedProcedureSession(t, true, 0)
 	ctx := t.Context()
 	for _, q := range []string{
@@ -23,14 +23,19 @@ func TestColumnarFKMissAllocs(t *testing.T) {
 	defer plan.close()
 	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
 	vals := [][]byte{[]byte("-1")}
+	ref := referencingFK{childTable: "children", fk: fk}
+	hit := [][]byte{[]byte("1")}
 	scan := func() {
-		rows, err := plan.findReferencingChildren(ctx, "children", fk, vals)
+		if rows, found, err := plan.childrenForAction(ctx, ref, hit, fkActionRestrict); err != nil || !found || rows != nil {
+			t.Fatal(found, err)
+		}
+		rows, err := plan.scanReferencingChildren(ctx, "children", fk, vals, false)
 		if err != nil || len(rows) != 0 {
 			t.Fatal(len(rows), err)
 		}
 	}
 	scan()
 	if n := testing.AllocsPerRun(100, scan); n != 0 {
-		t.Fatalf("warmed miss allocated %g times per scan", n)
+		t.Fatalf("warmed miss and existence check allocated %g times per scan", n)
 	}
 }
