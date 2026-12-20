@@ -26,12 +26,12 @@ func (w *columnUpdateScratch) match(_, _ []byte) error { w.matched = true; retur
 // A point update stages only the proposed row. All potentially failing work,
 // including RETURNING, precedes the single publication to the memory table.
 func (c *conn) updateMemoryPoint(
-	ctx context.Context, s *stmt, tbl *tempTable, args []any,
+	ctx context.Context, s *stmt, tbl *tempTable, point *sqlast.Expr, args []any,
 	returning *query.Statement, returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	limits := tempMutationLimits()
 	tree := s.tree.Update
-	keys, row, old, err := c.matchMemoryPoint(s, tbl, tree.Filter.Where, args)
+	keys, row, old, err := c.matchMemoryPoint(s, tbl, point, args)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +154,25 @@ func (c *conn) updateMemoryPoint(
 		c.temps.applyOnCommit()
 	}
 	return result{affected: affected}, nil
+}
+
+// A required primary equality bounds compare-and-set updates to one
+// candidate. Keep scalar expressions, subqueries and runtime path-domain
+// comparisons on the ordinary path. The full filter still runs on a hit.
+func guardedPrimaryPoint(where *sqlast.Expr, primary string) *sqlast.Expr {
+	if where == nil || where.Kind != sqlast.ExprAnd || where.Negated {
+		return nil
+	}
+	var point *sqlast.Expr
+	for _, term := range where.Kids {
+		if term == nil || term.Kind != sqlast.ExprCompare || term.Path == nil || term.RightPath != nil || term.Subquery != nil || term.Negated {
+			return nil
+		}
+		if point == nil && isPrimaryPredicate(term, primary) {
+			point = term
+		}
+	}
+	return point
 }
 
 // matchMemoryPoint uses the primary index to bound the candidate set, then

@@ -166,3 +166,25 @@ func TestMemoryPointUpdatePublication(t *testing.T) {
 	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 21)
 	memoryViewInt(t, s, "SELECT count(*) FROM scores", 2)
 }
+
+func TestMemoryGuardedUpdate(t *testing.T) {
+	s := memoryViewSession(t)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		sql  string
+		want int64
+	}{
+		{"UPDATE scores SET score=11 WHERE id=1 AND score=20", 0},
+		{"UPDATE scores SET score=11 WHERE score=10 AND id=1", 1},
+		{"UPDATE scores SET score=12 WHERE id=1 AND id=2", 0},
+		{"UPDATE scores SET score=12 WHERE id=1 AND score=11", 1},
+		{"UPDATE scores SET score=13 WHERE id=1 OR score=20", 2},
+	} {
+		r, err := s.Exec(ctx, tc.sql)
+		if err != nil || r.RowsAffected != tc.want {
+			t.Fatal(tc.sql, r, err)
+		}
+	}
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 13)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 13)
+}

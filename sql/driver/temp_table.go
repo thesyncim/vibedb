@@ -3143,12 +3143,20 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 
-	if !actions && c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath &&
-		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil {
-		direct := tbl.incoming == 0 && tbl.directFKs() && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper()))
-		parent := tbl.incoming > 0 && len(tbl.fks) == 0 && tbl.rows.columns == nil
-		if direct || parent {
-			return c.updateMemoryPoint(ctx, s, tbl, args, returning, returned)
+	if !actions && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 &&
+		tree.Filter != nil && tree.Filter.Where != nil && len(assignments) > 0 && s.mutation.JoinFilter() == nil {
+		var point *sqlast.Expr
+		if s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && tree.Filter.Where.Kind == sqlast.ExprCompare {
+			point = tree.Filter.Where
+		} else {
+			point = guardedPrimaryPoint(tree.Filter.Where, tbl.meta.PrimaryKey)
+		}
+		if point != nil {
+			direct := tbl.incoming == 0 && tbl.directFKs() && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper()))
+			parent := tbl.incoming > 0 && len(tbl.fks) == 0 && tbl.rows.columns == nil
+			if direct || parent {
+				return c.updateMemoryPoint(ctx, s, tbl, point, args, returning, returned)
+			}
 		}
 	}
 
