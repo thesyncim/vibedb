@@ -246,17 +246,26 @@ func (c *Table) derivePublishedContribution(
 	return bucketLive, byIndex, nil
 }
 
-// primaryExactTermLink is one prepared chain-head publication: head's
+// primaryExactLink is one prepared chain-head publication: head's
 // next-chain was threaded onto entry's current chain during the fallible
 // prepare, and the install stores headIdx with one atomic write.
-type primaryExactTermLink struct {
-	entryIdx uint32 // 1-based index into epoch.termEntries
-	headIdx  uint32 // 1-based index into epoch.termRecords
+type primaryExactLink struct {
+	entryIdx, headIdx uint32
 }
 
-type primaryExactTileLink struct {
-	entryIdx uint32 // 1-based index into epoch.tileEntries
-	headIdx  uint32 // 1-based index into epoch.tileRecords
+// link returns the former head for the immutable record's next field.
+// The new head remains writer-private until publication.
+func linkPrimaryExact(links *[]primaryExactLink, entry, head, published uint32) uint32 {
+	for i := range *links {
+		l := &(*links)[i]
+		if l.entryIdx == entry {
+			old := l.headIdx
+			l.headIdx = head
+			return old
+		}
+	}
+	*links = append(*links, primaryExactLink{entryIdx: entry, headIdx: head})
+	return published
 }
 
 // primaryExactPrepared is a prepared exact-index effect not yet installed.
@@ -276,8 +285,8 @@ type primaryExactPrepared struct {
 	gen    uint64
 	epoch  *primaryExactEpoch
 
-	termLinks        []primaryExactTermLink
-	tileLinks        []primaryExactTileLink
+	termLinks        []primaryExactLink
+	tileLinks        []primaryExactLink
 	termRecordsAdded uint32
 	tileRecordsAdded uint32
 	// Unwind cursors: records are bump-allocated and unreachable until their
@@ -409,26 +418,10 @@ func (c *Table) emitPrimaryExactTermRecord(
 	if !ok {
 		return false
 	}
-	nextIdx := epoch.termEntries[entryIdx-1].head.Load()
-	for i := range prepared.termLinks {
-		if prepared.termLinks[i].entryIdx == entryIdx {
-			nextIdx = prepared.termLinks[i].headIdx
-			break
-		}
-	}
+	nextIdx := linkPrimaryExact(&prepared.termLinks, entryIdx, recIdx, epoch.termEntries[entryIdx-1].head.Load())
 	epoch.termRecords[recIdx-1] = primaryExactTermRecord{
 		next: nextIdx, gen: gen, bits: bits, tileID: tileID,
 	}
-	for i := range prepared.termLinks {
-		if prepared.termLinks[i].entryIdx == entryIdx {
-			prepared.termLinks[i].headIdx = recIdx
-			prepared.termRecordsAdded++
-			return true
-		}
-	}
-	prepared.termLinks = append(prepared.termLinks, primaryExactTermLink{
-		entryIdx: entryIdx, headIdx: recIdx,
-	})
 	prepared.termRecordsAdded++
 	return true
 }
@@ -445,26 +438,10 @@ func (c *Table) emitPrimaryExactTileRecord(
 	if !ok {
 		return false
 	}
-	nextIdx := epoch.tileEntries[entryIdx-1].head.Load()
-	for i := range prepared.tileLinks {
-		if prepared.tileLinks[i].entryIdx == entryIdx {
-			nextIdx = prepared.tileLinks[i].headIdx
-			break
-		}
-	}
+	nextIdx := linkPrimaryExact(&prepared.tileLinks, entryIdx, recIdx, epoch.tileEntries[entryIdx-1].head.Load())
 	epoch.tileRecords[recIdx-1] = primaryExactTileRecord{
-		next: nextIdx, gen: gen, live: live, tileID: tileID, rebased: rebased,
+		next: nextIdx, gen: gen, live: live, rebased: rebased,
 	}
-	for i := range prepared.tileLinks {
-		if prepared.tileLinks[i].entryIdx == entryIdx {
-			prepared.tileLinks[i].headIdx = recIdx
-			prepared.tileRecordsAdded++
-			return true
-		}
-	}
-	prepared.tileLinks = append(prepared.tileLinks, primaryExactTileLink{
-		entryIdx: entryIdx, headIdx: recIdx,
-	})
 	prepared.tileRecordsAdded++
 	return true
 }

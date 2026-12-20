@@ -51,8 +51,7 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 		{"primaryExactTileRecord", reflect.TypeFor[primaryExactTileRecord]()},
 		{"primaryExactTermEntry", reflect.TypeFor[primaryExactTermEntry]()},
 		{"primaryExactTileEntry", reflect.TypeFor[primaryExactTileEntry]()},
-		{"primaryExactTermLink", reflect.TypeFor[primaryExactTermLink]()},
-		{"primaryExactTileLink", reflect.TypeFor[primaryExactTileLink]()},
+		{"primaryExactLink", reflect.TypeFor[primaryExactLink]()},
 	}
 	for _, tc := range zeroPointerTypes {
 		if typeContainsPointer(tc.typ) {
@@ -246,7 +245,6 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 		epoch.tileRecords[tileRecIdx-1] = primaryExactTileRecord{
 			gen:     g,
 			live:    ^uint64(0),
-			tileID:  uint32(k),
 			next:    prevTileHead,
 			rebased: g%32 == 0,
 		}
@@ -585,4 +583,40 @@ func TestExactTermArenaGrowth(t *testing.T) {
 	if epoch.termBytes.Load() != nil || epoch.initialTerms != nil {
 		t.Fatal("retained dropped term storage")
 	}
+}
+
+func TestPrimaryLiveTableAdaptiveGrowth(t *testing.T) {
+	if unsafe.Sizeof(primaryExactTileRecord{}) > 24 {
+		t.Fatal("tile record exceeds 24 bytes")
+	}
+	old := newPrimaryLiveTableWords(map[uint32]uint64{1: 1, 2: 2, 3: 3, 4: 4})
+	var c Table
+	var fresh primaryExactEpoch
+	changes := []primaryExactProbeTile{{tileID: 1, bits: 12}, {tileID: 5, bits: 0}, {tileID: 3, bits: 0}}
+	c.installPatchedLiveTable(old, &fresh, changes)
+	if len(fresh.live.slots) != 8 || fresh.live.word(1) != 12 || fresh.live.word(3) != 0 || old.word(1) != 1 {
+		t.Fatal("unnecessary growth or mutated base")
+	}
+	changes[1].bits = 99
+	c.installPatchedLiveTable(old, &fresh, changes)
+	if len(fresh.live.slots) != 16 || fresh.live.word(5) != 99 || fresh.live.count != 5 {
+		t.Fatal("failed to grow for new tile")
+	}
+}
+
+func BenchmarkPrimaryLiveFoldUpdates(b *testing.B) {
+	old := newPrimaryLiveTableWords(nil)
+	old.slots = make([]primaryLiveTableSlot, 8192)
+	for i := range 4096 {
+		old.insert(uint32(i), 1)
+	}
+	var c Table
+	var fresh primaryExactEpoch
+	change := []primaryExactProbeTile{{tileID: 3000, bits: 2}}
+	c.installPatchedLiveTable(old, &fresh, change)
+	b.ReportAllocs()
+	for b.Loop() {
+		c.installPatchedLiveTable(old, &fresh, change)
+	}
+	b.ReportMetric(float64(cap(fresh.live.slots))*float64(unsafe.Sizeof(primaryLiveTableSlot{})), "slot-B")
 }

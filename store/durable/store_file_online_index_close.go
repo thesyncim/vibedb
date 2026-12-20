@@ -462,7 +462,7 @@ func (e *onlineIndexDeltaEmitter) tile(
 	}
 	entry := &epoch.tileEntries[entryIdx-1]
 	epoch.tileRecords[recIdx-1] = primaryExactTileRecord{
-		next: entry.head.Load(), gen: e.generation, live: live, tileID: tileID,
+		next: entry.head.Load(), gen: e.generation, live: live,
 	}
 	entry.head.Store(recIdx)
 	epoch.tileRecordCount.Add(1)

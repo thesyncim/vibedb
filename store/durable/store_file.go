@@ -265,8 +265,8 @@ type Table struct {
 	// exactTermLinkScratch/exactTileLinkScratch are writer-owned staging for
 	// one mutation's prepared overlay chain heads (fallible prepare,
 	// infallible link at publish).
-	exactTermLinkScratch []primaryExactTermLink
-	exactTileLinkScratch []primaryExactTileLink
+	exactTermLinkScratch []primaryExactLink
+	exactTileLinkScratch []primaryExactLink
 	exactPackWire        []byte
 	quietExactScratch    []primaryExactResident
 	foldLeafBuilder      storeio.IndexTermLeafBuilder

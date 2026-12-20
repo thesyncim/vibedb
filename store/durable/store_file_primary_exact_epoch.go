@@ -113,10 +113,11 @@ type primaryExactTermRecord struct {
 // live slot mask is live as of gen. rebased marks a slot-reassigning rewrite
 // of the owning bucket (workspace or structural rewrite): it voids the fold base's
 // postings for this tile and invalidates older term records.
+// The chain entry owns the tile ID. Repeating it here adds eight bytes
+// per record after alignment.
 type primaryExactTileRecord struct {
 	gen     uint64
 	live    uint64
-	tileID  uint32
 	next    uint32 // 1-based index into primaryExactEpoch.tileRecords; 0 = nil
 	rebased bool
 }
@@ -186,54 +187,32 @@ func primaryExactTermChainHash(routeHash uint64, indexID uint32) uint64 {
 	return routeHash ^ (uint64(indexID)+1)*0x9E3779B97F4A7C15
 }
 
+func primaryLiveSlots(count int) int {
+	size := 8
+	for size/2 < count {
+		size <<= 1
+	}
+	return size
+}
+
 func newPrimaryLiveTable(
 	live map[uint32]*[storeio.TermPostingTileChunks]uint64,
 ) *primaryLiveTable {
-	size := 8
-	for size < 2*len(live) {
-		size <<= 1
-	}
-	table := &primaryLiveTable{
-		slots: make([]primaryLiveTableSlot, size),
-		count: len(live),
-	}
-	mask := uint32(size - 1)
+	table := &primaryLiveTable{slots: make([]primaryLiveTableSlot, primaryLiveSlots(len(live)))}
 	for tileID, tile := range live {
 		var word uint64
 		if tile != nil {
 			word = tile[0]
 		}
-		at := primaryExactTileSlotHash(tileID) & mask
-		for table.slots[at].occupied {
-			at = (at + 1) & mask
-		}
-		table.slots[at] = primaryLiveTableSlot{
-			word: word, tileID: tileID, occupied: true,
-		}
+		table.insert(tileID, word)
 	}
 	return table
 }
 
-func newPrimaryLiveTableWords(
-	live map[uint32]uint64,
-) *primaryLiveTable {
-	size := 8
-	for size < 2*len(live) {
-		size <<= 1
-	}
-	table := &primaryLiveTable{
-		slots: make([]primaryLiveTableSlot, size),
-		count: len(live),
-	}
-	mask := uint32(size - 1)
+func newPrimaryLiveTableWords(live map[uint32]uint64) *primaryLiveTable {
+	table := &primaryLiveTable{slots: make([]primaryLiveTableSlot, primaryLiveSlots(len(live)))}
 	for tileID, word := range live {
-		at := primaryExactTileSlotHash(tileID) & mask
-		for table.slots[at].occupied {
-			at = (at + 1) & mask
-		}
-		table.slots[at] = primaryLiveTableSlot{
-			word: word, tileID: tileID, occupied: true,
-		}
+		table.insert(tileID, word)
 	}
 	return table
 }
@@ -1308,8 +1287,19 @@ func (c *Table) installPatchedLiveTable(
 	if need == 0 {
 		need = 8
 	}
-	for 2*(oldCount+len(changed)) > need {
-		need <<= 1
+	// Overwrites and absent tombstones need no slots. Check only when
+	// the conservative upper bound would force allocation and rehashing.
+	if oldCount+len(changed) > need/2 {
+		count := oldCount
+		for _, tile := range changed {
+			if tile.bits == 0 {
+				continue
+			}
+			if _, present := old.lookupWord(tile.tileID); !present {
+				count++
+			}
+		}
+		need = max(need, primaryLiveSlots(count))
 	}
 	if cap(fresh.liveStorage.slots) < need {
 		fresh.liveStorage.slots = make([]primaryLiveTableSlot, need)
