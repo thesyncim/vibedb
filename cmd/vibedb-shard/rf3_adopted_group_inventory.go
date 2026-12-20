@@ -84,6 +84,10 @@ func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInvento
 	if err = storeio.LockWriter(result.lock); err != nil {
 		return fail(err)
 	}
+	// Only the exclusive inventory owner may discard an interrupted transfer.
+	if err = discardReceiptStage(root); err != nil {
+		return fail(err)
+	}
 	result.templates, err = openRF3DynamicChildTemplateCatalog(manifest)
 	if err != nil {
 		return fail(err)
@@ -234,6 +238,9 @@ func (inventory *rf3AdoptedGroupInventory) Close() error {
 	if inventory == nil {
 		return nil
 	}
+	// Keep the writer lease until the last transfer has closed its stage.
+	inventory.receiptMu.Lock()
+	defer inventory.receiptMu.Unlock()
 	// Close cached archive descriptors after releasing inventory.mu.
 	defer func() {
 		for i := range inventory.readers {

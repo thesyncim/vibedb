@@ -1064,3 +1064,27 @@ The loopback result does not establish a cross-host speedup.
 GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRF3(ChangingReceiptLookup|InheritedReceiptLookup)$' -benchtime=30000x -benchmem -count=3
 GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRemoteSplitReceipt$/^stream$' -benchtime=5000x -benchmem -count=3
 ```
+
+### Retrying an archive publication
+
+The [rewrite benchmark](../../cmd/vibedb-shard/rf3_split_receipts_test.go)
+starts with a published 896 KiB archive of 16,384 records. It compares
+`d41541cb6` with streaming comparison on the same Apple M4 Max. Medians
+cover three interleaved runs of 30 replacements with two Go processors.
+
+| Incoming archive | Before | After | Allocations before → after |
+| --- | ---: | ---: | ---: |
+| Identical | 9.70 ms | 0.157 ms | 26 → 14 |
+| First record changed | 10.23 ms | 9.30 ms | 26 → 25 |
+| Last record changed | 10.10 ms | 10.53 ms | 26 → 25 |
+
+The identical retry preserves the inode and needs no extra archive
+space. It still validates all incoming records and syncs the directory.
+The last-record case rereads the matching prefix. Both changed cases
+still write and sync a complete new file. These measurements exclude
+network transfer. The cold TLS benchmarks vary the first record to
+force a replacement on every iteration.
+
+```sh
+GOEXPERIMENT=simd go test ./cmd/vibedb-shard -cpu=2 -run '^$' -bench '^BenchmarkRF3ArchiveRewrite$' -benchtime=30x -benchmem -count=3
+```

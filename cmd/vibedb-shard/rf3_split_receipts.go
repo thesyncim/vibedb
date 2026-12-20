@@ -119,6 +119,7 @@ func splitReceiptName(group raftmember.GroupKey) string {
 // Check that structure before rename, even when a chunk splits a record.
 // The operation-specific seal is verified later against the caller's challenge.
 type receiptArchiveWriter struct {
+	stage    receiptStage
 	out      *bufio.Writer
 	previous [16]byte
 	partial  replicatedstate.SplitReceiptProof
@@ -168,7 +169,7 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 	return inv.archiveReceiptFile(splitReceiptName(group), inv.reader(group), write)
 }
 
-func (inv *rf3AdoptedGroupInventory) archiveReceiptFile(name string, r *receiptReader, write func(io.Writer) error) error {
+func (inv *rf3AdoptedGroupInventory) archiveReceiptFile(name string, r *receiptReader, write func(io.Writer) error) (err error) {
 	inv.receiptMu.Lock()
 	defer inv.receiptMu.Unlock()
 	inv.mu.Lock()
@@ -177,43 +178,42 @@ func (inv *rf3AdoptedGroupInventory) archiveReceiptFile(name string, r *receiptR
 	if root == nil {
 		return errRF3Serving
 	}
-	tmp := name + ".tmp"
-	if err := root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer root.Remove(tmp)
 	out := receiptArchiveWriters.Get().(*receiptArchiveWriter)
-	out.out.Reset(f)
 	defer func() {
 		out.out.Reset(io.Discard)
-		*out = receiptArchiveWriter{out: out.out}
+		if cleanup := out.stage.close(); cleanup != nil {
+			err = errors.Join(err, cleanup)
+		}
+		out.previous = [16]byte{}
+		out.partial = replicatedstate.SplitReceiptProof{}
+		out.used = 0
 		receiptArchiveWriters.Put(out)
 	}()
-	err = write(out)
-	if err == nil {
-		if out.used != 0 {
-			err = io.ErrUnexpectedEOF
-		} else {
-			err = out.out.Flush()
-		}
+	if err := out.stage.open(root, name); err != nil {
+		return err
 	}
-	if err == nil {
-		err = f.Sync()
+	out.out.Reset(&out.stage)
+	if err = write(out); err != nil {
+		return err
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
+	if out.used != 0 {
+		return io.ErrUnexpectedEOF
+	}
+	if err = out.out.Flush(); err != nil {
+		return err
+	}
+	changed, err := out.stage.finish()
+	if err != nil || !changed {
 		return err
 	}
 	if r != nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 	}
-	if err = root.Rename(tmp, name); err != nil {
+	if err = root.Rename(receiptStageName, name); err != nil {
 		return err
 	}
+	out.stage.temporary = false
 	if r != nil {
 		r.reset()
 	}

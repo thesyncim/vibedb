@@ -385,6 +385,19 @@ the operation, partition plan, admitted plan digest and child. After an
 interruption the voter discards the partial file and restarts from another
 source. It syncs the completed archive before publishing it.
 
+Each inventory writes at most one `split-receipts.tmp` file. After a
+crash the next exclusive owner removes that file and syncs the directory
+before opening the inventory. This requires no scan of archive history.
+Temporary files from older builds with per-archive names are outside
+this cleanup.
+
+A retry compares the incoming records with the published file in 32 KiB
+blocks. An exact match keeps the file and any hard links, then syncs the
+directory to finish a possibly interrupted rename. On the first difference
+the writer copies the matched prefix into a new staging file and writes
+the remaining data there. A change near the end costs a second read of
+most of the old file.
+
 RF3 uses 64 KiB chunks regardless of archive size. For receipt requests
 only, the artifact length field retains the historical value 134217728
 as a wire marker. The offset in the terminal receipt frame gives the
@@ -440,7 +453,7 @@ Completed files survive a restart and can supply the next split without
 the earlier groups. The receiver uses one transfer buffer and one
 temporary file at a time. Budget local disk for the inherited archives
 and transfer time for each missing file. The number of files grows with
-the number of distinct ancestors. There is no automatic archive deletion.
+the number of distinct ancestors. Published archives are never deleted based on age.
 
 If an expected file is missing from every source voter, adoption stops.
 Restore a verified copy on a source voter and retry. An older catalog

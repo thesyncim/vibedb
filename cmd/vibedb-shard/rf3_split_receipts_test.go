@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,7 +62,7 @@ func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("reopened archive %q err=%v", got, err)
 		}
-		if _, err := f.Stat(splitReceiptName(group) + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		if _, err := f.Stat(receiptStageName); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("temporary archive retained %v", err)
 		}
 	}
@@ -113,7 +114,13 @@ func (o splitReceiptTestOpener) OpenSnapshot(ctx context.Context, node rafttrans
 	return splitReceiptTestConn{conn, node}, nil
 }
 
+type receiptBenchmarkGeneration struct {
+	mu    sync.Mutex
+	value uint64
+}
+
 type splitReceiptTestService struct {
+	generation  *receiptBenchmarkGeneration
 	batches     int
 	payload     []byte
 	interrupted bool
@@ -123,6 +130,14 @@ func (s splitReceiptTestService) OpenSplitArtifact(context.Context, splitartifac
 	return nil, splitartifact.ErrUnauthorized
 }
 func (s splitReceiptTestService) WriteSplitReceipts(_ context.Context, _ splitartifact.Identity, w io.Writer) error {
+	// Force real archive replacement on every cold transfer, including
+	// benchmarks that would otherwise send identical synthetic rows.
+	if s.generation != nil {
+		s.generation.mu.Lock()
+		defer s.generation.mu.Unlock()
+		s.generation.value++
+		binary.LittleEndian.PutUint64(s.payload[16:], s.generation.value)
+	}
 	for batch := range max(1, s.batches) {
 		if s.batches > 1 {
 			for i := range len(s.payload) / 56 {
@@ -242,8 +257,9 @@ func benchmarkReceiptArchive(b *testing.B, batches int) {
 	}
 	id := splitartifact.Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: splitartifact.ReceiptStreamMarker}
 	payload := orderedTestReceipts(1024)
+	var generation receiptBenchmarkGeneration
 	deadline := servicetls.FixedDeadline(5 * time.Second)
-	service, err := splitartifact.NewService(splitartifact.ServiceOptions{Source: splitReceiptTestService{payload: payload, batches: batches}, Authorize: func(peer rafttransport.PeerIdentity, got splitartifact.Identity) bool {
+	service, err := splitartifact.NewService(splitartifact.ServiceOptions{Source: splitReceiptTestService{payload: payload, batches: batches, generation: &generation}, Authorize: func(peer rafttransport.PeerIdentity, got splitartifact.Identity) bool {
 		return peer.Node == child && got == id
 	}, ReadDeadline: deadline, WriteDeadline: deadline, MaxConnections: 2, MaxChunkBytes: splitartifact.ReceiptChunkBytes, MaxInflightBytes: 2 * splitartifact.ReceiptChunkBytes})
 	if err != nil {
@@ -293,10 +309,140 @@ func benchmarkReceiptArchive(b *testing.B, batches int) {
 		b.Fatal(err)
 	}
 	want := orderedTestReceipts(1024)
+	generation.mu.Lock()
+	binary.LittleEndian.PutUint64(want[16:], generation.value)
+	generation.mu.Unlock()
 	for i := range 1024 {
 		binary.BigEndian.PutUint64(want[i*56:], uint64((batches-1)*1024+i+1))
 	}
 	if !bytes.Equal(last, want) {
 		b.Fatal("wrong last batch")
+	}
+}
+
+func BenchmarkRF3ArchiveRewrite(b *testing.B) {
+	for _, name := range []string{"same", "first", "last"} {
+		b.Run(name, func(b *testing.B) {
+			inv := receiptHistoryDisk(b, b.TempDir())
+			g := raftmember.GroupKey{GroupID: [16]byte{1}}
+			p := orderedTestReceipts(16384)
+			write := func(w io.Writer) error { _, err := w.Write(p); return err }
+			if err := inv.archiveSplitReceipts(g, write); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(p)))
+			for b.Loop() {
+				switch name {
+				case "first":
+					p[25] ^= 1
+				case "last":
+					p[len(p)-1] ^= 1
+				}
+				if err := inv.archiveSplitReceipts(g, write); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestRF3ArchiveStageRestart(t *testing.T) {
+	inv := testRF3AdoptedInventory(t)
+	manifest := inv.manifest
+	group := raftmember.GroupKey{GroupID: [16]byte{9}}
+	name := splitReceiptName(group)
+	committed := orderedTestReceipts(8)
+	if err := inv.root.WriteFile(name, committed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := inv.root.WriteFile(receiptStageName, orderedTestReceipts(8192), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := openRF3AdoptedGroupInventory(manifest); err == nil {
+		other.Close()
+		t.Fatal("second owner")
+	}
+	if _, err := inv.root.Stat(receiptStageName); err != nil {
+		t.Fatal("second opener removed active stage", err)
+	}
+	if err := inv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openRF3AdoptedGroupInventory(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.root.Stat(receiptStageName); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("orphan stage", err)
+	}
+	if data, err := reopened.root.ReadFile(name); err != nil || !bytes.Equal(data, committed) {
+		t.Fatal("lost published file", err)
+	}
+}
+
+func TestRF3ArchiveRewritePreservesLinks(t *testing.T) {
+	inv := testRF3AdoptedInventory(t)
+	g := raftmember.GroupKey{GroupID: [16]byte{7}}
+	name := splitReceiptName(g)
+	alias := inheritedReceiptName([32]byte{8})
+	publish := func(data []byte) {
+		t.Helper()
+		err := inv.archiveSplitReceipts(g, func(w io.Writer) error {
+			for len(data) > 0 {
+				n := min(4093, len(data))
+				if _, err := w.Write(data[:n]); err != nil {
+					return err
+				}
+				data = data[n:]
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(path string, want []byte) os.FileInfo {
+		t.Helper()
+		got, err := inv.root.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: got %d want %d err=%v", path, len(got), len(want), err)
+		}
+		st, err := inv.root.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	initial := orderedTestReceipts(8192)
+	publish(initial)
+	if err := inv.root.Link(name, alias); err != nil {
+		t.Fatal(err)
+	}
+	original := check(alias, initial)
+	publish(initial)
+	if !os.SameFile(original, check(name, initial)) {
+		t.Fatal("identical retry replaced linked archive")
+	}
+	changed := bytes.Clone(initial)
+	changed[len(changed)-1] ^= 1
+	err := inv.archiveSplitReceipts(g, func(w io.Writer) error {
+		if _, err := w.Write(changed); err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal(err)
+	}
+	if _, err := inv.root.Stat(receiptStageName); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("stage retained", err)
+	}
+	check(name, initial)
+	for _, next := range [][]byte{changed, changed[:56*4000], initial, nil, nil, initial} {
+		publish(next)
+		check(name, next)
+		check(alias, initial)
 	}
 }
