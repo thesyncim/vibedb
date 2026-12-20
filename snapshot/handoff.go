@@ -532,7 +532,7 @@ func (h Handoff) OpenFencedCursor(path, root string) (*Cursor, error) {
 	}
 	defer f.Close()
 	for {
-		err = c.log.read(f)
+		err = c.log.readFrame(f, walVerify)
 		if err == io.EOF {
 			break
 		}

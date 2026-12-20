@@ -474,9 +474,28 @@ compares both restored files with the originals. `TestJournalCursorSpool`
 exercises publisher capture from two durable tables. `TestOversizedWALRecovery`
 covers interrupted reads, checksum corruption and a torn final write.
 
-`BenchmarkOversizedWALReceive` reads a 25 MiB frame from a local file,
+The older `BenchmarkOversizedWALReceive` measures payload staging, still
+used for restore and change delivery. It reads a 25 MiB frame from a local file,
 writes temporary storage, verifies the digest and releases the mapping.
 Three runs of three warm iterations on an Apple M4 Max took 38–74 ms
 per frame (57 ms median), 728 B/op and 10 allocations/op. The initial
 64 KiB allocation, network transfer and mirror WAL sync are outside the
 timer. The heap counter excludes mapped pages.
+
+### Direct mirror writes
+
+`BenchmarkMirrorFrame` reads a 25 MiB frame from a local file with a
+reused reader. The first two cases truncate the destination, write the
+frame and sync the WAL. The verification case scans the source only.
+Medians of three runs of five warm iterations on an Apple M4 Max with
+two Go processors exclude network and TLS costs.
+
+| Path | Time | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Temporary copy then WAL | 34.84 ms | 680 | 9 |
+| Direct to WAL | 23.01 ms | 0 | 0 |
+| Verify only | 10.78 ms | 0 | 0 |
+
+`TestStreamedMirrorTail` interrupts a transfer during the body and
+digest, flips bytes in a named frame, and reopens a mirror that stopped
+after writing the body. The last complete position survives each case.

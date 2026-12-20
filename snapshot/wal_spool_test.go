@@ -95,3 +95,142 @@ func BenchmarkOversizedWALReceive(b *testing.B) {
 		r.releaseSpool()
 	}
 }
+
+func TestStreamedMirrorTail(t *testing.T) {
+	id := strings.Repeat("d", 64)
+	root := t.TempDir()
+	var src, dst walLog
+	for _, p := range []struct {
+		l    *walLog
+		path string
+	}{{&src, t.TempDir()}, {&dst, root}} {
+		if err := p.l.open(p.path, id); err != nil {
+			t.Fatal(err)
+		}
+		defer p.l.f.Close()
+		if err := p.l.appendRecord("", 0, []byte("previous")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := dst.pos
+	if err := src.appendRecord("x.vjc.rjournal", 1024, make([]byte, 192<<10)); err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, src.pos.End-base.End)
+	if _, err := src.f.ReadAt(frame, base.End); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		info, err := dst.f.Stat()
+		if err != nil || info.Size() != want || dst.pos != base || dst.spool != nil {
+			t.Fatal("unexpected mirror state", want, err, dst.pos)
+		}
+	}
+	for _, n := range []int{walHeader, 64 << 10, 128 << 10, len(frame) - 32, len(frame) - 1} {
+		if err := dst.readFrame(bytes.NewReader(frame[:n]), walReceive); err != io.ErrUnexpectedEOF {
+			t.Fatal(n, err)
+		}
+		check(base.End)
+	}
+	for _, i := range []int{8, walHeader, 100 << 10, len(frame) - 1} {
+		frame[i] ^= 1
+		if err := dst.readFrame(bytes.NewReader(frame), walReceive); err != errWAL {
+			t.Fatal(i, err)
+		}
+		check(base.End)
+		frame[i] ^= 1
+	}
+	if err := dst.readFrame(bytes.NewReader(frame), walReceive); err != nil {
+		t.Fatal(err)
+	}
+	check(src.pos.End - 32)
+	// Simulate process loss after verification but before the trailer write.
+	if err := dst.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var resumed walLog
+	if err := resumed.open(root, id); err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.f.Close()
+	if resumed.pos != base {
+		t.Fatal("published incomplete frame")
+	}
+	if err := resumed.readFrame(bytes.NewReader(frame), walReceive); err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.append(); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.pos != src.pos {
+		t.Fatal("lost verified retry")
+	}
+	if err := resumed.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var verified walLog
+	if err := verified.open(root, id); err != nil {
+		t.Fatal(err)
+	}
+	defer verified.f.Close()
+	if verified.pos != src.pos || cap(verified.buf) > 64<<10 {
+		t.Fatal(verified.pos, cap(verified.buf))
+	}
+}
+
+func BenchmarkMirrorFrame(b *testing.B) {
+	var src walLog
+	if err := src.open(b.TempDir(), strings.Repeat("d", 64)); err != nil {
+		b.Fatal(err)
+	}
+	defer src.f.Close()
+	base := src.pos
+	if err := src.appendRecord("", 0, make([]byte, 25<<20)); err != nil {
+		b.Fatal(err)
+	}
+	for _, mode := range []walReadMode{walPayload, walReceive, walVerify} {
+		b.Run([]string{"spool", "verify", "direct"}[mode], func(b *testing.B) {
+			if mode == walPayload && runtime.GOOS == "windows" {
+				b.Skip("requires unlink while open")
+			}
+			var dst walLog
+			if err := dst.open(b.TempDir(), base.Base); err != nil {
+				b.Fatal(err)
+			}
+			defer dst.f.Close()
+			input := io.NewSectionReader(src.f, 0, src.pos.End)
+			run := func() {
+				dst.pos = base
+				if mode != walVerify {
+					if err := dst.f.Truncate(0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if _, err := input.Seek(0, 0); err != nil {
+					b.Fatal(err)
+				}
+				if err := dst.readFrame(input, mode); err != nil {
+					b.Fatal(err)
+				}
+				if mode == walVerify {
+					dst.advance()
+				} else {
+					if err := dst.append(); err != nil {
+						b.Fatal(err)
+					}
+					dst.releaseSpool()
+				}
+				if dst.pos != src.pos {
+					b.Fatal(dst.pos)
+				}
+			}
+			run()
+			b.ReportAllocs()
+			b.SetBytes(src.pos.End)
+			for b.Loop() {
+				run()
+			}
+		})
+	}
+}

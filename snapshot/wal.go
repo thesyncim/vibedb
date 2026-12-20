@@ -80,11 +80,12 @@ const walHeader = 8 + 32 + 8 + 2
 const walMax = walHeader + 255 + int(storeio.RecoveryJournalMaxCapacityBytes) + 32
 
 type walLog struct {
-	f       *os.File
-	pos     Position
-	buf     []byte
-	spool   *storeio.ImageSpool
-	scratch []byte
+	f        *os.File
+	pos      Position
+	buf      []byte
+	spool    *storeio.ImageSpool
+	scratch  []byte
+	streamed int
 }
 
 // appendRecord borrows data until the sync completes. Keep a single write
@@ -196,8 +197,21 @@ func (l *walLog) readLarge(r io.Reader, size int) error {
 	return nil
 }
 
-func (l *walLog) read(r io.Reader) error {
+type walReadMode uint8
+
+const (
+	walPayload walReadMode = iota // restore and change delivery need the bytes
+	walVerify                     // repository reopen and handoff need only the position
+	walReceive                    // mirror writes the body while checking the digest
+)
+
+var errWALRollback = errors.New("cannot discard incomplete mirror frame")
+
+func (l *walLog) read(r io.Reader) error { return l.readFrame(r, walPayload) }
+
+func (l *walLog) readFrame(r io.Reader, mode walReadMode) error {
 	l.releaseSpool()
+	l.streamed = 0
 	l.buf = slices.Grow(l.buf[:0], 8)[:8]
 	if _, e := io.ReadFull(r, l.buf); e != nil {
 		return e
@@ -205,6 +219,13 @@ func (l *walLog) read(r io.Reader) error {
 	size := int(binary.LittleEndian.Uint32(l.buf))
 	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+32 {
 		return errWAL
+	}
+	if size > 64<<10 && mode != walPayload {
+		err := l.streamFrame(r, size, mode == walReceive)
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
 	}
 	var e error
 	if size > walMax {
@@ -231,16 +252,80 @@ func (l *walLog) read(r io.Reader) error {
 	return nil
 }
 
+// streamFrame keeps the final digest out of the WAL until every byte has
+// verified. Before writeFrame a crash can leave only a short final frame.
+func (l *walLog) streamFrame(r io.Reader, size int, receive bool) (err error) {
+	l.buf = slices.Grow(l.buf, (64<<10)-8)[:64<<10]
+	if _, err = io.ReadFull(r, l.buf[8:walHeader]); err != nil {
+		return err
+	}
+	n := int(binary.LittleEndian.Uint16(l.buf[48:]))
+	if n > 255 || [32]byte(l.buf[8:40]) != l.pos.Digest || size > walMax && (n != 0 || binary.LittleEndian.Uint64(l.buf[40:]) != 0) {
+		return errWAL
+	}
+	h := sha256.New()
+	written := 0
+	if receive {
+		defer func() {
+			if err != nil && written != 0 {
+				if e := l.f.Truncate(l.pos.End); e != nil {
+					err = errors.Join(errWALRollback, e, err)
+				}
+			}
+		}()
+	}
+	for at := 0; at < size-32; {
+		block := l.buf[:min(len(l.buf), size-32-at)]
+		start := 0
+		if at == 0 {
+			start = walHeader
+		}
+		if _, err = io.ReadFull(r, block[start:]); err != nil {
+			return err
+		}
+		if at == 0 && n != 0 && !validJournalBytes(block[walHeader:walHeader+n]) {
+			return errWAL
+		}
+		h.Write(block)
+		if receive {
+			k, e := l.f.WriteAt(block, l.pos.End+int64(at))
+			written += k
+			if e != nil {
+				return e
+			}
+		}
+		at += len(block)
+	}
+	l.buf = l.buf[:sha256.Size]
+	if _, err = io.ReadFull(r, l.buf); err != nil {
+		return err
+	}
+	var sum [sha256.Size]byte
+	if !bytes.Equal(h.Sum(sum[:0]), l.buf) {
+		return errWAL
+	}
+	l.streamed = size
+	return nil
+}
+
+// For streamed frames only the authenticated trailer remains to be written.
+func (l *walLog) writeFrame() error {
+	off := l.pos.End
+	if l.streamed != 0 {
+		off += int64(l.streamed - sha256.Size)
+	}
+	_, err := l.f.WriteAt(l.buf, off)
+	return err
+}
+
 func (l *walLog) advance() {
-	l.pos.End += int64(len(l.buf))
+	l.pos.End += int64(max(l.streamed, len(l.buf)))
+	l.streamed = 0
 	l.pos.Digest = [32]byte(l.buf[len(l.buf)-32:])
 }
 
 func (l *walLog) append() error {
-	if l.spool != nil {
-		defer l.releaseSpool()
-	}
-	if _, err := l.f.WriteAt(l.buf, l.pos.End); err != nil {
+	if err := l.writeFrame(); err != nil {
 		return err
 	}
 	if err := l.f.Sync(); err != nil {
@@ -269,7 +354,7 @@ func (l *walLog) open(root, id string) error {
 	}
 	l.f, l.pos = f, pos
 	for {
-		e = l.read(f)
+		e = l.readFrame(f, walVerify)
 		if e == io.EOF {
 			break
 		}

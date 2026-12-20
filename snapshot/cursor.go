@@ -164,7 +164,7 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 		c.response = nil
 	}()
 	for {
-		if _, e := c.log.f.WriteAt(c.log.buf, c.log.pos.End); e != nil {
+		if e := c.log.writeFrame(); e != nil {
 			c.fault = e
 			return false, e
 		}
@@ -172,7 +172,7 @@ func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
 		if err = ctx.Err(); err != nil {
 			break
 		}
-		if err = c.log.read(c.response); err != nil {
+		if err = c.readResponse(); err != nil {
 			if err == io.EOF {
 				err = nil
 			}
@@ -250,6 +250,14 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 	return true, nil
 }
 
+func (c *Cursor) readResponse() error {
+	err := c.log.readFrame(c.response, walReceive)
+	if errors.Is(err, errWALRollback) {
+		c.fault = err
+	}
+	return err
+}
+
 func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
 	for {
 		fresh := c.response == nil
@@ -291,7 +299,7 @@ func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
 				return false, fmt.Errorf("journal publisher returned %d", resp.StatusCode)
 			}
 		}
-		err := c.log.read(c.response)
+		err := c.readResponse()
 		if err == nil {
 			return true, nil
 		}

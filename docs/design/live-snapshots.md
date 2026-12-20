@@ -238,11 +238,17 @@ The WAL still contains one frame, with an empty name, offset zero and
 one digest. A receiver verifies the whole frame before acknowledging it.
 A torn final frame rolls back to the previous complete position on reopen.
 
-Allow temporary disk space for the whole cut on the publisher and on
-each receiver or reader, in addition to the WAL itself. The files are
-unlinked before the first write. On Unix they are mapped read-only after
-writing. File-backed pages can contribute to RSS. The receiver reuses
-64 KiB of transfer scratch. Never assume the frame is heap-resident.
+The mirror streams frames larger than 64 KiB directly into its WAL.
+It hashes the body as it writes and adds the digest only after verification.
+If a transfer fails, it truncates the unfinished tail. If truncation
+fails, reopen the cursor before retrying. Reopening and handoff verification
+also scan large frames in 64 KiB chunks. Neither requires a temporary
+copy of the frame.
+
+Allow extra temporary disk space for the entire oversized cut on the
+publisher and when restoring or reading changes. Those operations still
+need the frame payload. Temporary files are unlinked before the first
+write and mapped read-only on Unix. File-backed pages can contribute to RSS.
 
 The 32-bit frame length includes 82 bytes of framing. Each table append
 and the decision prefix must still fit together after packing. A new
