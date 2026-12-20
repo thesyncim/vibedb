@@ -191,3 +191,23 @@ One longer pair of 500 prepared updates averaged 24,466 bytes and 22
 allocations per update before the change, then 1,072 bytes and 8
 allocations after it. Both wrote 696.5 WAL bytes per update. This run
 used the same two Go processors and loopback TLS connection.
+
+### Prepared columnar point updates
+
+Simple primary-key updates now read the current columnar row directly
+and reuse the connection's assignment scratch. Journal encoding borrows
+a 512-byte buffer. Larger rows can allocate, and the pool discards the
+extra capacity after the batch.
+
+| Per prepared update | Before (0186c1f2f) | With direct lookup |
+| --- | ---: | ---: |
+| Heap bytes | 1,068 | 349 |
+| Reported allocations | 8 | 0 |
+| Time | 12.24 ms | 12.20 ms |
+| WAL bytes | 696.5 | 696.5 |
+
+Medians of three paired runs of `BenchmarkColumnarPreparedStream` on
+an Apple M4 Max with loopback TLS and `-cpu=2 -benchtime=500x -benchmem`.
+The benchmark updates one small row and syncs both copies. Go rounds
+allocations per operation down to an integer. The remaining bytes show
+that some updates still incur heap traffic. The timing ranges overlap.

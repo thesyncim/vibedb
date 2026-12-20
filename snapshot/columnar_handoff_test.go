@@ -309,3 +309,29 @@ func BenchmarkColumnarPreparedStream(b *testing.B) {
 	}
 	b.ReportMetric(float64(p.Position().End-start)/float64(b.N), "WAL-B/op")
 }
+
+func TestColumnarPreparedStreamPreimage(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, note TEXT) USING columnar")
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (1,'b'),(2,'b')")
+	p, m, _ := streamPair(t, db)
+	base := p.Position().Base
+	ctx := t.Context()
+	update, err := db.Prepare(ctx, "UPDATE items SET kind = ? WHERE id = ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Close()
+	for _, id := range []int64{1, 100, 2} {
+		if _, err := update.Exec(ctx, []any{"a", id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A stale preimage would revert the first row's kind.
+	execSQL(t, db, "UPDATE items SET note = 'changed' WHERE id = 1")
+	pos := step(t, p)
+	if pos.Base != base || step(t, m) != pos {
+		t.Fatal("mirror behind")
+	}
+	checkRows(t, m.root, pos.String(), 2)
+}

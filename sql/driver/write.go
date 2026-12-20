@@ -3815,7 +3815,7 @@ func (c *conn) updateLockedReturning(
 	return affectedResult(int64(len(keys))), nil
 }
 
-// readUpdatePoint resolves one equality under the SQL writer lock. AppendRaw
+// readUpdatePoint resolves one equality under the SQL writer lock. Each layout
 // reads the current generation, including journaled replacements. Taking a
 // scan snapshot here would force the previous write to rebuild its parents.
 // The connection owns both the encoded key and preimage through publication.
@@ -3824,7 +3824,7 @@ func (c *conn) readUpdatePoint(ctx context.Context, stmt *query.DMLStatement, t 
 	u := stmt.Tree().Update
 	if u.Filter == nil || u.Filter.Where == nil || u.Filter.Where.Kind != sqlast.ExprCompare ||
 		u.Filter.Where.Negated || u.Limit != nil || len(u.OrderBy) != 0 || stmt.HasUpdateExpressions() ||
-		t.collection == nil || t.isColumnar() || len(t.primaries) > 1 || !isPrimaryPredicate(u.Filter.Where, t.meta.PrimaryKey) ||
+		t.collection == nil || len(t.primaries) > 1 || !isPrimaryPredicate(u.Filter.Where, t.meta.PrimaryKey) ||
 		len(t.meta.ForeignKeys) != 0 || c.db.hasReferencingForeignKeysLocked(stmt.Table()) ||
 		c.db.hnsw != nil && c.db.hnsw.hasTableIndexes(stmt.Table()) ||
 		c.db.rangeIdx != nil && c.db.rangeIdx.hasTableEntries(stmt.Table()) ||
@@ -3842,7 +3842,12 @@ func (c *conn) readUpdatePoint(ctx context.Context, stmt *query.DMLStatement, t 
 		return nil, true, err
 	}
 	var found bool
-	c.pointRaw, found, err = t.collection.AppendRaw(c.pointRaw[:0], byteview.Bytes(keys[0]))
+	key := byteview.Bytes(keys[0])
+	if t.isColumnar() {
+		c.pointRaw, found, err = getColumnarRowJSONFromTable(c.pointRaw[:0], t.collection, key)
+	} else {
+		c.pointRaw, found, err = t.collection.AppendRaw(c.pointRaw[:0], key)
+	}
 	if err != nil || !found {
 		return nil, true, err
 	}

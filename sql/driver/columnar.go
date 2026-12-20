@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -1093,13 +1094,17 @@ func appendColumnarJSONString(dst []byte, raw []byte) []byte {
 	return dst
 }
 
+// Keep only the small encoding buffer. Oversized rows grow a temporary
+// slice that is discarded after the synchronous batch copy.
+var columnarJournalBuffers = sync.Pool{New: func() any { return new([512]byte) }}
+
 // A physical cursor needs replayable redo. While one is active use the
 // existing journaled primary batch path, preserving columnar leaves. A
 // statement larger than one batch retains the original COW publication.
 func writeColumnarRows(t *table, dst *durable.Table, keys [][]byte, batches []*columnbatch.Batch) error {
 	if dst == t.collection && t.columnarCursors.Load() != 0 && len(keys) <= dst.MaxBatchDocuments() {
-		var inline [128]byte
-		doc := inline[:0]
+		buf := columnarJournalBuffers.Get().(*[512]byte)
+		doc := buf[:0]
 		bi, row := 0, 0
 		err := durable.PutBatch(dst, keys, func(key []byte) ([]byte, []byte) {
 			for row == batches[bi].Rows {
@@ -1110,6 +1115,7 @@ func writeColumnarRows(t *table, dst *durable.Table, keys [][]byte, batches []*c
 			row++
 			return key, doc
 		})
+		columnarJournalBuffers.Put(buf)
 		if !errors.Is(err, durable.ErrBatchTooLarge) && !errors.Is(err, durable.ErrDocumentTooLarge) {
 			return err
 		}
