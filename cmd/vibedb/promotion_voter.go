@@ -340,16 +340,20 @@ func voterFileAllowed(name string, number int) bool {
 	return strings.HasPrefix(name, node+string(os.PathSeparator))
 }
 
-func extractVoterFile(path string, tr *tar.Reader, buf []byte) error {
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
+// The sender visits subtrees together. Sync every directory we leave,
+// including implicit parents and empty directories. Re-entering a directory
+// later simply syncs it again. Keep one path instead of walking the seed.
+func moveVoterDirectory(stage, current, next string) error {
+	for current != stage && current != next && !(len(next) > len(current) && next[len(current)] == os.PathSeparator && strings.HasPrefix(next, current)) {
+		if err := syncDevDir(current); err != nil {
+			return err
+		}
+		current = filepath.Dir(current)
 	}
-	_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
-	if e == nil {
-		e = f.Sync()
+	if current != next {
+		return os.MkdirAll(next, 0700)
 	}
-	return errors.Join(e, f.Close())
+	return nil
 }
 
 // Extract into a fresh private staging directory. Never follow links or
@@ -361,6 +365,11 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 	block := dbimage.BorrowBlock()
 	defer block.Release()
 	buf := block[:]
+	stage = filepath.Clean(stage)
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		return err
+	}
+	current := stage
 	for {
 		h, e := tr.Next()
 		if e == io.EOF {
@@ -374,14 +383,18 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 			return errors.New("invalid promotion seed entry")
 		}
 		path := filepath.Join(stage, name)
+		next := filepath.Dir(path)
 		if h.Typeflag == tar.TypeDir {
-			if e = os.MkdirAll(path, 0700); e != nil {
+			next = path
+		}
+		if next != current {
+			if e = moveVoterDirectory(stage, current, next); e != nil {
 				return e
 			}
-			continue
+			current = next
 		}
-		if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
-			return e
+		if h.Typeflag == tar.TypeDir {
+			continue
 		}
 		if retry != nil && h.Size >= voterResumeThreshold {
 			resumed, err := retry.resume(tr, name, path, h.Size, buf)
@@ -403,12 +416,10 @@ func readVoterFiles(r io.Reader, stage string, number int) error {
 	if !bytes.Equal(digest.Sum(actual[:0]), trailer[:]) {
 		return errors.New("promotion voter seed checksum mismatch")
 	}
-	return filepath.WalkDir(stage, func(p string, f fs.DirEntry, e error) error {
-		if e != nil || !f.IsDir() {
-			return e
-		}
-		return syncDevDir(p)
-	})
+	if err := moveVoterDirectory(stage, current, stage); err != nil {
+		return err
+	}
+	return syncDevDir(stage)
 }
 
 func readVoterJob(r io.Reader, root string) (dbimage.Job, error) {

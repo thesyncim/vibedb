@@ -204,10 +204,16 @@ and sync for a seed with an 8 MiB member already on disk. Median results
 from three ten-iteration runs on the same Mac exclude setup, staging
 directory reconciliation and network latency.
 
-| Retained file | Time | B/op | Allocations/op |
-| --- | ---: | ---: | ---: |
-| Shared, copied into staging | 102.66 ms | 49,740 | 438 |
-| Private, moved into staging | 86.82 ms | 43,746 | 434 |
+| Retained file | Directory sync strategy | Time | B/op | Allocations/op |
+| --- | --- | ---: | ---: | ---: |
+| Shared, copied | Final tree walk (`6996d45b8`) | 107.24 ms | 46,213 | 438 |
+| Shared, copied | During extraction | 72.68 ms | 32,804 | 291 |
+| Private, moved | Final tree walk (`6996d45b8`) | 107.92 ms | 46,621 | 435 |
+| Private, moved | During extraction | 71.04 ms | 26,922 | 290 |
+
+The updated receiver also writes new files directly from its transfer
+buffer on Linux and macOS. Timings include disk flushes and vary with
+device load. The private baseline ranged from 89.79 to 119.03 ms.
 
 The private path reused the original file and avoided writing the 8 MiB
 prefix a second time. Small metadata files still require writes and syncs.

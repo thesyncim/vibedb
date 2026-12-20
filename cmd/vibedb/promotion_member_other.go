@@ -4,6 +4,7 @@ package main
 
 import (
 	"archive/tar"
+	"errors"
 	"io"
 	"os"
 )
@@ -39,3 +40,15 @@ func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
 }
 
 func privateVoterFile(os.FileInfo) bool { return false }
+
+func extractVoterFile(path string, tr *tar.Reader, buf []byte) error {
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	_, e = io.CopyBuffer(struct{ io.Writer }{f}, tr, buf)
+	if e == nil {
+		e = f.Sync()
+	}
+	return errors.Join(e, f.Close())
+}

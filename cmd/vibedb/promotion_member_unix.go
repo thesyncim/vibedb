@@ -59,3 +59,53 @@ func privateVoterFile(info os.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	return ok && st.Nlink == 1 && info.Mode() == 0600 && st.Uid == uint32(os.Geteuid())
 }
+
+// Use the transfer block directly. As with the sender, these regular
+// files need no poll descriptor or finalizer.
+func extractVoterFile(path string, tr *tar.Reader, buf []byte) (err error) {
+	const flags = unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	fd, e := unix.Open(path, flags, 0600)
+	for e == unix.EINTR {
+		fd, e = unix.Open(path, flags, 0600)
+	}
+	if e != nil {
+		return &os.PathError{Op: "create", Path: path, Err: e}
+	}
+	defer func() {
+		if e := unix.Close(fd); err == nil && e != nil {
+			err = &os.PathError{Op: "close", Path: path, Err: e}
+		}
+	}()
+	for {
+		n, readErr := tr.Read(buf)
+		for off := 0; off < n; {
+			written, e := unix.Write(fd, buf[off:n])
+			if e == unix.EINTR {
+				continue
+			}
+			if e != nil {
+				return &os.PathError{Op: "write", Path: path, Err: e}
+			}
+			if written == 0 {
+				return io.ErrShortWrite
+			}
+			off += written
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	for {
+		e = syncVoterMember(fd)
+		if e != unix.EINTR {
+			break
+		}
+	}
+	if e != nil {
+		return &os.PathError{Op: "sync", Path: path, Err: e}
+	}
+	return nil
+}
