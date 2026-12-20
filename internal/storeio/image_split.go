@@ -412,54 +412,56 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		if s.file != nil {
 			retained = s.tail - s.head
 		}
-		// An unrelated table can force a group cut just after this table
-		// recycled an already acknowledged journal. Only the source window
-		// changed. Require the exact confirmed boundary before emitting
-		// nothing and preserving the mirror's previous physical position.
-		if end.Sequence == p.Sequence && len(windows) == 1 && retained == 0 &&
-			end.Offset == 0 && end.Generation == p.Generation &&
-			windows[0].end == p.Offset && windows[0].generation == p.Generation &&
-			windows[0].sequence == p.Sequence && p.Header.StoreID == end.Header.StoreID &&
-			p.Header.JournalID == end.Header.JournalID && p.Header.SectorSize == end.Header.SectorSize {
-			return dst, nil
+		if p.Header.StoreID != end.Header.StoreID || p.Header.JournalID != end.Header.JournalID || p.Header.SectorSize != end.Header.SectorSize {
+			return dst, ErrJournalGap
 		}
 		p.Offset = 0
 	}
-	if end.Sequence == p.Sequence || p.Offset > end.Offset || (p.Offset == end.Offset && retained == 0) {
+	if p.Offset > end.Offset {
 		return dst, ErrJournalGap
 	}
 	n := uint64(retained) + end.Offset - p.Offset
-	if err := dst.growImage(d, name, n); err != nil {
-		return dst, err
+	// A confirmed chain can contain only structural changes. Validate
+	// every boundary below, without reserving a replica entry.
+	if (n == 0) != (end.Sequence == p.Sequence) || (n == 0 && len(windows) == 0) {
+		return dst, ErrJournalGap
 	}
-	data, err := d.reserve(name, dst.FileOffset(), 0, n)
+	var data []byte
+	var err error
 	var packed packedAppend
 	frame := *d
-	if err == ErrJournalGap {
-		if err = packed.begin(*d, name, dst.FileOffset(), n); err != nil {
+	if n != 0 {
+		if err := dst.growImage(d, name, n); err != nil {
 			return dst, err
 		}
-		defer imageStreams.Put(packed.s)
-		frame = packed.out[:packed.start]
-	} else if err != nil {
-		return dst, err
-	} else {
-		if retained != 0 {
-			if s.file != nil {
-				if err := readImageSpill(s.file, data[:retained], int64(s.head)); err != nil {
-					return dst, ErrJournalGap
-				}
-			} else {
-				copy(data, s.raw)
+		data, err = d.reserve(name, dst.FileOffset(), 0, n)
+		frame = *d
+		if err == ErrJournalGap {
+			if err = packed.begin(*d, name, dst.FileOffset(), n); err != nil {
+				return dst, err
 			}
-		}
-		if _, err = r.file.ReadAt(data[retained:], int64(p.FileOffset())); err != nil {
+			defer imageStreams.Put(packed.s)
+			frame = packed.out[:packed.start]
+		} else if err != nil {
 			return dst, err
+		} else {
+			if retained != 0 {
+				if s.file != nil {
+					if err := readImageSpill(s.file, data[:retained], int64(s.head)); err != nil {
+						return dst, ErrJournalGap
+					}
+				} else {
+					copy(data, s.raw)
+				}
+			}
+			if _, err = r.file.ReadAt(data[retained:], int64(p.FileOffset())); err != nil {
+				return dst, err
+			}
 		}
 	}
 	// Resolve the marker after reserve, which can move the backing array.
 	var bindings splitBindings
-	if marker.MarkerID != ([16]byte{}) && len(frame) > 0 {
+	if n != 0 && marker.MarkerID != ([16]byte{}) && len(frame) > 0 {
 		frameSize := len(frame)
 		entry, off, _, raw, err := frame.Take()
 		if err != nil {

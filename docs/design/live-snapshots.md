@@ -255,6 +255,11 @@ keeps the generation unchanged. A leaf split adds one generation on the
 source. A retry reads the original bytes from memory or the private spill
 file. Conditional records still need a matching decision in the same cut.
 
+If every row was already acknowledged before a series of checkpoints or
+splits, the publisher advances only the source cursor. It emits no empty
+commit. The next batch continues at the previous replica offset and
+sequence. A missing or unconfirmed boundary still requires a new seed.
+
 Each destination journal must have room for the decoded records.
 For a regular frame, restore uses one additional 64 KiB decode buffer. The change reader can retain one
 decoded journal to resolve repeated keys across blocks.

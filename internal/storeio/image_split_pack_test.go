@@ -381,3 +381,67 @@ func TestWrappedSpillAcknowledgement(t *testing.T) {
 		t.Fatal("lost final sector")
 	}
 }
+
+func acknowledgedSplits(t testing.TB) (*ImageSplit, *RecoveryJournal, RecoveryPosition) {
+	t.Helper()
+	s, r, p := acknowledgedCheckpoint(t)
+	s.Confirm(r, p.Generation)
+	for range 2 {
+		gen := r.LiveEndGeneration()
+		s.Capture(r, gen)
+		if err := r.Recycle(gen+1, false); err != nil {
+			t.Fatal(err)
+		}
+		s.Confirm(r, gen+1)
+	}
+	return s, r, p
+}
+
+func TestImageSplitEmptyChain(t *testing.T) {
+	s, r, p := acknowledgedSplits(t)
+	d := ImageDelta{1, 2, 3}
+	s.windows[1].generation++
+	if _, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{}); err != ErrJournalGap {
+		t.Fatal(err)
+	}
+	s.windows[1].generation--
+	for range 2 {
+		got, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{})
+		if err != nil || got != p || !bytes.Equal(d, []byte{1, 2, 3}) {
+			t.Fatal(got, err, d)
+		}
+	}
+	next := r.Position()
+	s.Acknowledge(next)
+	if _, err := r.AppendBatch(next.Generation+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: []byte("v")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	d = d[:0]
+	got, err := s.Append(&d, r, "items", next, p, TxnMarkerHeader{})
+	if err != nil || got.Sequence != p.Sequence+1 || got.Generation != p.Generation+1 {
+		t.Fatal(got, err)
+	}
+	_, off, _, raw, err := d.Take()
+	if err != nil || off != p.FileOffset() || len(d) != 0 {
+		t.Fatal(off, err)
+	}
+	rec, n, err := scanRecoveryRecord(raw, p.Header.SectorSize, p.Sequence, nil, true)
+	if err != nil || n != len(raw) || rec.Generation != got.Generation {
+		t.Fatal(rec, n, err)
+	}
+}
+
+func BenchmarkImageAcknowledgedSplit(b *testing.B) {
+	s, r, p := acknowledgedSplits(b)
+	var d ImageDelta
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{})
+		if err != nil || got != p || len(d) != 0 {
+			b.Fatal(got, err)
+		}
+	}
+}

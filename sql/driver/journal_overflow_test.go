@@ -67,7 +67,8 @@ func TestJournalCursorSpool(t *testing.T) {
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	check := groupCheck{want: want}
 	c.SetOverflowWriter(&check)
-	if err := c.captureGroup(nil); err != nil || check.written != len(want) || len(c.delta) != 0 || c.spool != nil {
+	c.emptyCut = true // Simulate a previous structural cut.
+	if err := c.captureGroup(nil); err != nil || c.emptyCut || check.written != len(want) || len(c.delta) != 0 || c.spool != nil {
 		t.Fatal(err, check.written, len(want))
 	}
 	c.pending = len(c.members)

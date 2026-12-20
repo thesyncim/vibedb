@@ -33,6 +33,7 @@ type JournalCursor struct {
 	delta              storeio.ImageDelta
 	spool              *storeio.ImageSpool
 	overflow           JournalOverflowWriter
+	emptyCut           bool
 }
 
 type journalImage struct {
@@ -355,6 +356,11 @@ func (c *JournalCursor) readGroup(ctx context.Context) (string, uint64, []byte, 
 		return "", 0, nil, err
 	}
 	c.pending = len(c.members)
+	// A structural cut has no frame to sync. Direct overflow also
+	// returns no bytes, but must wait for the caller's acknowledgement.
+	if c.emptyCut {
+		c.Advance()
+	}
 	return "", 0, c.delta, nil
 }
 
@@ -473,7 +479,9 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 	if err := c.capturePrefix(marker); err != nil {
 		return err
 	}
+	c.emptyCut = false
 	if err := c.captureEntries(nil, false); err != storeio.ErrImageOverflow {
+		c.emptyCut = err == nil && len(c.delta) == 0
 		return err
 	}
 	// A split may have rewritten decisions. Start from the original marker

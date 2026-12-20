@@ -555,3 +555,29 @@ func BenchmarkColumnarCascadeDecision(b *testing.B) {
 		exec("DELETE FROM parents WHERE id=1")
 	}
 }
+
+func TestJournalCursorEmptyGroup(t *testing.T) {
+	ctx := t.Context()
+	s := pagedProcedureSession(t, true, 0)
+	if _, err := s.Exec(ctx, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar"); err != nil {
+		t.Fatal(err)
+	}
+	var c JournalCursor
+	if err := c.Stage(ctx, s, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, _, raw, err := c.readGroup(ctx); err != nil || len(raw) != 0 || c.pending >= 0 {
+		t.Fatal(err, len(raw), c.pending)
+	}
+	if _, err := s.Exec(ctx, "INSERT INTO items VALUES (1,'a')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, raw, err := c.ReadCut(ctx); err != nil || len(raw) == 0 || c.pending < 0 {
+		t.Fatal(err, len(raw), c.pending)
+	}
+	c.Advance()
+	if _, _, raw, err := c.Read(ctx); err != nil || len(raw) != 0 {
+		t.Fatal(err, len(raw))
+	}
+}
