@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
@@ -349,36 +350,89 @@ type JournalOverflowWriter interface {
 // returns an empty delta. The writer records whether BeginGroup ran.
 func (c *JournalCursor) SetOverflowWriter(w JournalOverflowWriter) { c.overflow = w }
 
-// Only unchanged physical layouts have a predictable encoded size.
-// Split translation can change the decision prefix, and packing can
-// change entry lengths. These cuts still need random-access staging.
-func (c *JournalCursor) directSize(prefix int) int {
+func (m *journalMember) translates(after storeio.RecoveryPosition) bool {
+	col := m.columnar
+	return col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != after.Header.BaseGeneration)
+}
+
+// Count ordinary entries from positions. Only translated and individually
+// oversized entries need a trial encoding. Each split updates its own
+// references in the decision prefix, which must precede all journal bytes.
+func (c *JournalCursor) directSize() (int, bool, error) {
+	prefix := len(c.delta)
 	total := uint64(prefix)
+	translated := false
 	for i := range c.members {
 		m := &c.members[i]
 		after := m.table.ImagePosition()
 		if after == m.pos && m.table.Generation() == m.generation {
 			continue
 		}
-		if col := m.columnar; col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != after.Header.BaseGeneration) {
-			return 0
-		}
-		if after.Offset <= m.pos.Offset {
-			return 0
-		}
-		n := after.Offset - m.pos.Offset + uint64(21+len(m.file))
-		if after.Header != m.pos.Header {
-			n += uint64(21 + len(m.file) + 2*storeio.RecoveryJournalHeaderSize)
-		}
-		if n > uint64(storeio.MaxImageDelta) {
-			return 0
+		var n uint64
+		if m.translates(after) {
+			translated = true
+			col := m.columnar
+			if _, err := m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split, c.nextMarker.Header); err != nil {
+				if errors.Is(err, storeio.ErrJournalGap) {
+					err = ErrColumnarImageChanged
+				}
+				return 0, false, err
+			}
+			n = uint64(len(c.delta) - prefix)
+			c.delta = c.delta[:prefix]
+		} else {
+			if after.Offset <= m.pos.Offset {
+				return 0, false, storeio.ErrJournalGap
+			}
+			n = after.Offset - m.pos.Offset + uint64(21+len(m.file))
+			if after.Header != m.pos.Header {
+				n += uint64(21 + len(m.file) + 2*storeio.RecoveryJournalHeaderSize)
+			}
+			if n > uint64(storeio.MaxImageDelta) {
+				entry := c.delta[prefix:prefix]
+				if err := m.table.AppendImage(&entry, m.file, m.pos); err != nil {
+					return 0, false, err
+				}
+				n = uint64(len(entry))
+			}
 		}
 		total += n
 		if total > uint64(^uint32(0))-82 || total > uint64(^uint(0)>>1)-82 {
-			return 0
+			return 0, false, storeio.ErrJournalGap
 		}
 	}
-	return int(total)
+	return int(total), translated, nil
+}
+
+// The first pass resolves decisions under the same writer gates as the
+// second. Reload the original marker for replay so every conditional
+// prepare must match its original generation again.
+func (c *JournalCursor) captureDirect(marker *storeio.TxnMarker) error {
+	size, translated, err := c.directSize()
+	if err != nil {
+		return err
+	}
+	var digest [32]byte
+	if translated {
+		digest = sha256.Sum256(c.delta)
+	}
+	if err = c.overflow.BeginGroup(size, c.delta); err != nil {
+		return err
+	}
+	if translated {
+		if err = c.capturePrefix(marker); err != nil {
+			return err
+		}
+	} else {
+		c.delta = c.delta[:0]
+	}
+	if err = c.captureEntries(nil, true); err != nil {
+		return err
+	}
+	if translated && sha256.Sum256(c.delta) != digest {
+		return storeio.ErrJournalGap
+	}
+	return nil
 }
 
 func (c *JournalCursor) capturePrefix(marker *storeio.TxnMarker) error {
@@ -400,16 +454,12 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 		return err
 	}
 	if c.overflow != nil {
-		if size := c.directSize(len(c.delta)); size != 0 {
-			if err := c.overflow.BeginGroup(size, c.delta); err != nil {
-				return err
-			}
-			c.delta = c.delta[:0]
-			err := c.captureEntries(nil, true)
-			// Do not pin a journal-sized buffer for the lifetime of an idle source.
-			c.delta = nil
-			return err
+		err := c.captureDirect(marker)
+		c.delta = nil
+		if err == storeio.ErrImageOverflow {
+			return storeio.ErrJournalGap
 		}
+		return err
 	}
 	spool, err := storeio.NewImageSpool()
 	if err != nil {
@@ -446,7 +496,7 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 			}
 			return storeio.ErrJournalGap
 		}
-		if col != nil && (col.replica != m.pos || m.pos.Header.BaseGeneration != m.after.Header.BaseGeneration) {
+		if m.translates(m.after) {
 			var err error
 			col.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, col.replica, col.split, c.nextMarker.Header)
 			if err != nil {
@@ -459,18 +509,32 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 			if col != nil {
 				col.nextReplica = m.after
 			}
-			if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
+			// Ordinary appends are independent of split decisions. Give them
+			// the full entry budget even when a large marker precedes them.
+			dst := &c.delta
+			var entry storeio.ImageDelta
+			if direct && prefix != 0 {
+				entry = c.delta[prefix:prefix]
+				dst = &entry
+			}
+			if e := m.table.AppendImage(dst, m.file, m.pos); e != nil {
 				if m.table.IsColumnar() && e == storeio.ErrJournalGap {
 					return ErrColumnarImageChanged
 				}
 				return e
 			}
+			if direct && prefix != 0 {
+				if err := c.overflow.WriteGroup(entry); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		if direct {
-			if err := c.overflow.WriteGroup(c.delta); err != nil {
+			if err := c.overflow.WriteGroup(c.delta[prefix:]); err != nil {
 				return err
 			}
-			c.delta = c.delta[:0]
+			c.delta = c.delta[:prefix]
 		} else if spool != nil {
 			entry := c.delta[prefix:]
 			if uint64(total)+uint64(len(entry)) > uint64(^uint32(0))-82 || len(entry) > int(^uint(0)>>1)-total {
@@ -482,6 +546,9 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 			total += len(entry)
 			c.delta = c.delta[:prefix]
 		}
+	}
+	if direct {
+		return nil
 	}
 	if spool == nil {
 		return c.delta.Finish()

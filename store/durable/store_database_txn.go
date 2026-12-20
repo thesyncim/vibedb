@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -810,7 +811,7 @@ func UpdateTables(
 	if err := checkTxnLimits(limits, len(dirty), totalDocs, totalBytes); err != nil {
 		return err
 	}
-	return log.commitMulti(dirty, ordered, batch.byName, limits)
+	return log.commitMulti(ws, ordered, limits)
 }
 
 func checkTxnLimits(limits TxnLimits, collections, documents int, bytes int64) error {
@@ -942,12 +943,8 @@ var (
 	databaseTxnBeforeRetirementAppendHook func(l *TxnLog)
 )
 
-func (l *TxnLog) commitMulti(
-	dirty []NamedTable,
-	members []NamedTable,
-	byName map[string]*WriteBatch,
-	limits TxnLimits,
-) (err error) {
+func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedTable, limits TxnLimits) (err error) {
+	dirty, byName := ws.dirty, ws.byName
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
 	if l.checkpointGroup != nil || l.checkpointGroupRetired {
@@ -980,27 +977,23 @@ func (l *TxnLog) commitMulti(
 		return err
 	}
 
-	order := make([]*Table, len(dirty))
-	for i := range dirty {
-		order[i] = dirty[i].Table
-	}
-	sortTableSnapshotOrder(order)
-	nameOf := make(map[*Table]string, len(dirty))
-	for i := range dirty {
-		nameOf[dirty[i].Table] = dirty[i].Name
-	}
-
-	for _, c := range order {
+	ws.order = append(ws.order[:0], dirty...)
+	order := ws.order
+	defer clear(order)
+	sortNamedTableSnapshotOrder(order)
+	for i := range order {
+		c := order[i].Table
 		c.writer.Lock()
 	}
 	locked := len(order)
 	defer func() {
 		for i := locked - 1; i >= 0; i-- {
-			order[i].writer.Unlock()
+			order[i].Table.writer.Unlock()
 		}
 	}()
 
-	for _, c := range order {
+	for i := range order {
+		c := order[i].Table
 		if failure := c.PersistenceError(); failure != nil {
 			return failure
 		}
@@ -1009,7 +1002,7 @@ func (l *TxnLog) commitMulti(
 		}
 		if !databaseTxnLaneSupported(c) {
 			return fmt.Errorf(
-				"%w: %s", ErrDatabaseTransactionUnsupportedLane, nameOf[c],
+				"%w: %s", ErrDatabaseTransactionUnsupportedLane, order[i].Name,
 			)
 		}
 	}
@@ -1020,19 +1013,22 @@ func (l *TxnLog) commitMulti(
 		return err
 	}
 
-	staged := make([]stagedPrimaryBatch, len(order))
+	ws.staged = slices.Grow(ws.staged[:0], len(order))[:len(order)]
+	staged := ws.staged
+	defer clear(staged)
 	stagedLive := 0
 	defer func() {
 		if err == nil {
 			return
 		}
 		for i := stagedLive - 1; i >= 0; i-- {
-			order[i].unwindStagedPrimaryBatch(&staged[i])
+			order[i].Table.unwindStagedPrimaryBatch(&staged[i])
 		}
 	}()
 
-	for i, c := range order {
-		wb := byName[nameOf[c]]
+	for i := range order {
+		c := order[i].Table
+		wb := byName[order[i].Name]
 		st, stageErr := c.stagePrimaryBatchConditionalLocked(wb)
 		if stageErr != nil {
 			return stageErr
@@ -1042,13 +1038,13 @@ func (l *TxnLog) commitMulti(
 			// reach commitMulti with a dirty Len()>0 that stages empty, but
 			// refuse closed rather than preparing a hollow record.
 			return fmt.Errorf(
-				"%w: staged empty batch for %q", ErrTxnTable, nameOf[c],
+				"%w: staged empty batch for %q", ErrTxnTable, order[i].Name,
 			)
 		}
 		staged[i] = st
 		stagedLive = i + 1
 		if databaseTxnAfterStageHook != nil {
-			if hookErr := databaseTxnAfterStageHook(i, nameOf[c]); hookErr != nil {
+			if hookErr := databaseTxnAfterStageHook(i, order[i].Name); hookErr != nil {
 				return hookErr
 			}
 		}
@@ -1057,8 +1053,10 @@ func (l *TxnLog) commitMulti(
 	header := l.marker.Header()
 	txnID := l.nextTxnID
 	l.nextTxnID++
-	targets := make([]storeio.TxnTableRef, len(order))
-	for i, c := range order {
+	ws.targets = slices.Grow(ws.targets[:0], len(order))[:len(order)]
+	targets := ws.targets
+	for i := range order {
+		c := order[i].Table
 		if prepErr := c.preparePrimaryBatchConditionalLocked(
 			&staged[i], header.MarkerID, header.Epoch, txnID, false,
 		); prepErr != nil {
@@ -1077,19 +1075,17 @@ func (l *TxnLog) commitMulti(
 	// the barriers, while retaining an acknowledgement from every file. The
 	// decision append remains strictly after every successful return, so a crash
 	// in this window can expose only uncommitted prepared records.
-	prepareSyncErrors := make([]error, len(order))
-	var prepareSyncs sync.WaitGroup
-	prepareSyncs.Add(len(order))
-	for i, c := range order {
-		go func(index int, collection *Table) {
-			defer prepareSyncs.Done()
-			if syncErr := collection.journal.Sync(collection.journalPowerSafe); syncErr != nil {
-				prepareSyncErrors[index] = collection.poisonJournalCommitOutcomeUnknown(syncErr)
-			}
-		}(i, c)
+	ws.prepareErrors = slices.Grow(ws.prepareErrors[:0], len(order))[:len(order)]
+	defer clear(ws.prepareErrors)
+	// Run one drain on the caller. Wait for every other drain even if
+	// this one fails, before unwinding or returning scratch to the pool.
+	ws.prepareSyncs.Add(len(order) - 1)
+	for i := 1; i < len(order); i++ {
+		go ws.syncParticipant(i)
 	}
-	prepareSyncs.Wait()
-	for _, syncErr := range prepareSyncErrors {
+	ws.syncJournal(0)
+	ws.prepareSyncs.Wait()
+	for _, syncErr := range ws.prepareErrors {
 		if syncErr != nil {
 			return syncErr
 		}
@@ -1124,19 +1120,33 @@ func (l *TxnLog) commitMulti(
 	// Publish is infallible by construction: every fallible prepare completed
 	// and the decision is durable. Acquire every gate in snapshot order, flip,
 	// then release gates and writers LIFO.
-	for _, c := range order {
+	for i := range order {
+		c := order[i].Table
 		c.snapshotGate.Lock()
 	}
-	for i, c := range order {
+	for i := range order {
+		c := order[i].Table
 		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
 		c.publishPrimaryBatchGateHeld(staged[i])
 		staged[i].live = false
 	}
 	for i := len(order) - 1; i >= 0; i-- {
-		order[i].snapshotGate.Unlock()
+		order[i].Table.snapshotGate.Unlock()
 	}
 	stagedLive = 0
 	return nil
+}
+
+func (ws *checkpointGroupBatchWorkspace) syncParticipant(i int) {
+	defer ws.prepareSyncs.Done()
+	ws.syncJournal(i)
+}
+
+func (ws *checkpointGroupBatchWorkspace) syncJournal(i int) {
+	c := ws.order[i].Table
+	if err := c.journal.Sync(c.journalPowerSafe); err != nil {
+		ws.prepareErrors[i] = c.poisonJournalCommitOutcomeUnknown(err)
+	}
 }
 
 func (l *TxnLog) verifyRootDirectoryLocked() error {

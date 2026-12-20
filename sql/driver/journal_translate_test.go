@@ -1,0 +1,275 @@
+package driver
+
+import (
+	"bytes"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+func splitGroupFixture(t testing.TB) *JournalCursor {
+	t.Helper()
+	ctx := t.Context()
+	s := pagedProcedureSession(t, true, 0)
+	run := func(query string) {
+		if _, err := s.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"left_items", "right_items"} {
+		run("CREATE TABLE " + name + " (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	}
+	pair := func(id int) {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"left_items", "right_items"} {
+			run(fmt.Sprintf("INSERT INTO %s (id,kind) VALUES (%d,'a')", name, id))
+		}
+		if err := s.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pair(-1)
+	var c JournalCursor
+	if err := c.Stage(ctx, s, filepath.Join(t.TempDir(), "copy.vdb")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	for _, name := range []string{"left_items", "right_items"} {
+		for base := 0; base < 4608; base += 512 {
+			var q strings.Builder
+			fmt.Fprintf(&q, "INSERT INTO %s (id,kind) VALUES ", name)
+			for i := range 512 {
+				if i != 0 {
+					q.WriteByte(',')
+				}
+				fmt.Fprintf(&q, "(%d,'a')", base+i)
+			}
+			run(q.String())
+		}
+	}
+	pair(5000)
+	pair(5001)
+	return &c
+}
+
+func TestDirectSplitDecisions(t *testing.T) {
+	c := splitGroupFixture(t)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	err := c.db.txnLog.WithJournalCut(t.Context(), c.order, func(m *storeio.TxnMarker) error {
+		if err := c.capturePrefix(m); err != nil {
+			return err
+		}
+		original := bytes.Clone(c.delta)
+		if err := c.captureEntries(nil, false); err != nil {
+			return err
+		}
+		if bytes.HasPrefix(c.delta, original) {
+			t.Fatal("no decision rewrite")
+		}
+		want := bytes.Clone(c.delta)
+		for range 2 {
+			if err := c.capturePrefix(m); err != nil {
+				return err
+			}
+			check := groupCheck{want: want}
+			c.SetOverflowWriter(&check)
+			if err := c.captureDirect(m); err != nil {
+				return err
+			}
+			if check.written != len(want) {
+				t.Fatal(check.written, len(want))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestColumnarDecisionFault(t *testing.T) {
+	for _, layout := range []string{"", " USING columnar"} {
+		t.Run("second"+layout, func(t *testing.T) {
+			db := openTestDB(t)
+			for _, q := range []string{"CREATE TABLE a (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE b (id BIGINT PRIMARY KEY)" + layout} {
+				if _, err := db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{Phase: storeio.TxnMarkerFaultCreateFileSync})
+			defer storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{})
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			for _, q := range []string{"INSERT INTO a (id) VALUES (1)", "INSERT INTO b (id) VALUES (1)"} {
+				if _, err := tx.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err == nil || !storeio.TxnMarkerCreateFaulted() {
+				t.Fatal("missing decision fault", err)
+			}
+			assertTableCount(t, db, "a", 0)
+			assertTableCount(t, db, "b", 0)
+		})
+	}
+}
+
+func BenchmarkDirectSplitCapture(b *testing.B) {
+	c := splitGroupFixture(b)
+	err := c.db.txnLog.WithJournalCut(b.Context(), c.order, func(m *storeio.TxnMarker) error {
+		if err := c.captureGroup(m); err != nil {
+			return err
+		}
+		check := groupCheck{want: bytes.Clone(c.delta)}
+		c.SetOverflowWriter(&check)
+		capture := func() error {
+			check.written = 0
+			if err := c.capturePrefix(m); err != nil {
+				return err
+			}
+			return c.captureDirect(m)
+		}
+		if err := capture(); err != nil {
+			return err
+		}
+		b.SetBytes(int64(len(check.want)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := capture(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+}
+
+func TestColumnarDecisionSyncReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	core, err := openDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.close()
+	db := stdsql.OpenDB(&dbConnector{db: core})
+	defer db.Close()
+	for _, q := range []string{"CREATE TABLE a (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE b (id BIGINT PRIMARY KEY)", "INSERT INTO a (id) VALUES (0)", "INSERT INTO b (id) VALUES (0)"} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var fault *storeio.FaultTxnMarker
+	setDatabaseTxnAfterMintHook(t, func(log *durable.TxnLog) {
+		fault = storeio.NewFaultTxnMarker(txnLogMarker(log))
+		fault.Program(storeio.TxnMarkerFaultPlan{Phase: storeio.TxnMarkerFaultSyncError})
+	})
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, q := range []string{"INSERT INTO a (id) VALUES (1)", "INSERT INTO b (id) VALUES (1)"} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); !errors.Is(err, durable.ErrCommitOutcomeUnknown) || fault == nil || !fault.Faulted() {
+		t.Fatal("missing decision sync failure", err)
+	}
+	if _, err = db.Exec("INSERT INTO a (id) VALUES (2)"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatal("unfenced write", err)
+	}
+	db.Close()
+	core.close()
+	reopened, err := stdsql.Open("vibedb", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var count int
+	if err = reopened.QueryRow("SELECT COUNT(*) FROM a").Scan(&count); err != nil || count < 1 || count > 2 {
+		t.Fatal(count, err)
+	}
+	assertTableCount(t, reopened, "b", count)
+}
+
+func TestColumnarMixedMutationOneGeneration(t *testing.T) {
+	s := pagedProcedureSession(t, true, 0)
+	ctx := t.Context()
+	run := func(query string) {
+		if _, err := s.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("CREATE TABLE moves (id BIGINT PRIMARY KEY) USING columnar")
+	run("INSERT INTO moves (id) VALUES (1)")
+	table := s.conn.db.tables["moves"].collection
+	before := table.Generation()
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	run("DELETE FROM moves WHERE id=1")
+	run("INSERT INTO moves (id) VALUES (2)")
+	if err := s.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := table.Generation(); got != before+1 {
+		t.Fatalf("generation %d -> %d", before, got)
+	}
+	rows, err := s.Query(ctx, "SELECT id FROM moves")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("missing replacement")
+	}
+	if id, ok := rows.Cell(0).Int64(); !ok || id != 2 || rows.Next() {
+		t.Fatal(id, ok)
+	}
+}
+
+// Includes statement execution and durable commit. Warm both tables and
+// the decision log before the timed loop.
+func BenchmarkColumnarPairCommit(b *testing.B) {
+	s := pagedProcedureSession(b, true, 0)
+	ctx := b.Context()
+	for _, q := range []string{"CREATE TABLE first_col (id BIGINT PRIMARY KEY) USING columnar", "CREATE TABLE second_col (id BIGINT PRIMARY KEY) USING columnar"} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	insert := func(id int64) {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		for _, q := range []string{"INSERT INTO first_col (id) VALUES (?)", "INSERT INTO second_col (id) VALUES (?)"} {
+			if _, err := s.Exec(ctx, q, id); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := s.Commit(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var id int64
+	insert(id)
+	b.ReportAllocs()
+	for b.Loop() {
+		id++
+		insert(id)
+	}
+}

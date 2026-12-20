@@ -248,11 +248,12 @@ fails, reopen the cursor before retrying. Reopening and handoff verification
 also scan large frames in 64 KiB chunks. Neither requires a temporary
 copy of the frame.
 
-Allow temporary disk space for the whole cut on the publisher when a
-split can rewrite decisions or an entry needs packing to fit by itself.
-The publisher then stages tables before writing the translated decision
-prefix. Its temporary directory must support unlinking an open file.
-The read-only mapping can contribute to RSS.
+For a translated split, the publisher measures the entry and rewrites
+its decision references before starting the frame. It then reads the
+original decisions again and translates each affected table as it writes.
+Both passes must produce the same decision digest. This costs a second
+translation under the writer locks but avoids a temporary copy of the
+whole cut. Retained split history can still spill to disk.
 
 Restore hashes the frame while patching a private copy. Raw appends use
 64 KiB chunks. A packed entry can require space for one encoded journal.
@@ -264,8 +265,8 @@ whole frame first. It saves a 32-byte checksum per 64 KiB block and
 checks each block again as it reads entries from the WAL. Budget memory
 for the decision prefix, one encoded entry and a decoded journal.
 
-The 32-bit frame length includes 82 bytes of framing. On the staging path,
-each append must fit with the decision prefix after packing. A new
+The 32-bit frame length includes 82 bytes of framing. Each translated
+append must fit with the decision prefix after packing. A new
 seed can be necessary if those bounds are exceeded or temporary storage
 is unavailable. A failed transfer must be retried from the last verified
 position.

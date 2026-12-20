@@ -304,6 +304,13 @@ are written. This way a transaction that swaps unique values never
 collides partway through. Commits with pending DDL, distributed targets,
 columnar tables or replicated tables keep their single-step bounds.
 
+A durable transaction that changes a columnar table and another table
+uses a shared commit decision. Each table prepares its changes first.
+A failure before the decision leaves both tables unchanged. If syncing
+the decision fails, the outcome is unknown. Reopen the database to
+recover the decision before retrying. A delete and a put in the same
+columnar table also share one batch.
+
 While a local journal cursor is open, a direct autocommit columnar
 `INSERT ... VALUES` with more rows than one journal batch uses a format
 0 staging file. Each chunk goes through the table journal. A reader

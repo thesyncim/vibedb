@@ -388,8 +388,8 @@ For payloads of 64 KiB or more the publisher hashes and writes the borrowed
 journal bytes directly. It writes the header, payload and digest in order
 and syncs once before acknowledging the cursor. A short final frame is
 discarded on reopen. A complete frame with a bad checksum stops recovery.
-The physical journal limit still applies. The mirror can stage oversized
-frames on disk.
+The physical journal limit still applies. The mirror streams oversized
+frames into its WAL.
 
 | Benchmark | Version | Time | Heap bytes allocated | Allocations |
 | --- | --- | ---: | ---: | ---: |
@@ -421,7 +421,7 @@ with highly repetitive 48 KiB values. The 25,427,968 bytes of journal
 records fit in one 134,201-byte WAL frame. The test compares both restored
 files byte for byte and checks the final write per key. A group this large
 previously exceeded the frame budget. Incompressible groups can now
-use [disk staging](live-snapshots.md#oversized-cuts).
+use [direct WAL streaming](live-snapshots.md#oversized-cuts).
 
 `BenchmarkImagePack` copies, packs and decodes a repetitive 1 MiB input
 in memory. The median of three runs on an Apple M4 Max with two Go
@@ -466,6 +466,22 @@ warming scratch, syncing the WAL and network transfer. Larger records or
 a cold pool may allocate. `TestPackedSplitReplay` compares the decoded
 journal and decision to ordinary replay and rejects damaged retention.
 
+### Committing to two columnar tables
+
+`BenchmarkColumnarPairCommit` runs two parameterized inserts in one
+durable local SQL transaction, one per table. It includes statement
+execution and commit after warming both tables. These are medians of
+three runs of 25 transactions on an Apple M4 Max with two Go processors.
+
+| Commit path | Time | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Separate table writes at 82054ced7 | 20.24 ms | 167,626 | 129 |
+| Shared decision and reusable scratch | 9.68 ms | 22,912 | 83 |
+
+The earlier path could expose a partial transaction after a failure.
+The shared path waits for every prepare sync before writing the decision.
+The timing depends on storage latency and excludes replication.
+
 ### Publishing an oversized cut
 
 `BenchmarkPublisherGroup` writes two prebuilt 12.5 MiB buffers to a
@@ -481,9 +497,17 @@ two Go processors were as follows.
 
 Direct capture hashes entries while holding the writer locks. The table
 does not measure writer latency or the cost of rebuilding the source
-buffer. Split translation still uses staging. `TestJournalCursorSpool`
+buffer. `TestJournalCursorSpool`
 compares both encodings from durable tables. `TestDirectGroupRecovery`
 interrupts a frame between entries and exercises short and excess writes.
+
+`BenchmarkDirectSplitCapture` exercises both passes on two columnar
+tables with 4,608 inserts each followed by two shared transactions.
+On an Apple M4 Max with two Go processors, 100 warm iterations averaged
+224 µs, 0 B/op and 0 allocations/op. The benchmark forces the overflow
+path on a smaller cut, reuses source scratch and compares each entry
+with the ordinary encoding. It excludes the first packing attempt,
+WAL writes, sync and transfer.
 
 ### Receiving an oversized cut
 

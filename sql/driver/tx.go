@@ -129,21 +129,21 @@ type tx struct {
 	// write fence and finish releases again; without this guard every shell
 	// would be kept twice, and the next multi-table transaction would
 	// borrow the same shell for two tables, aliasing their leases.
-	shellsKept           bool
-	tables               map[string]*txTable
-	views                map[string]*viewMeta
-	propertyGraphs       map[string]*propertyGraphMeta
-	layoutEpoch          *catalogLayoutEpoch
-	refreshStates        []*txTable
-	refreshStaged        map[string]*txTable
-	savepoints           []savepointFrame
-	readOnly             bool
-	accessReadOnly       bool // see refusesWrites
-	isolation            IsolationLevel
-	done                 bool
-	staged               []stagedTxMutation
+	shellsKept     bool
+	tables         map[string]*txTable
+	views          map[string]*viewMeta
+	propertyGraphs map[string]*propertyGraphMeta
+	layoutEpoch    *catalogLayoutEpoch
+	refreshStates  []*txTable
+	refreshStaged  map[string]*txTable
+	savepoints     []savepointFrame
+	readOnly       bool
+	accessReadOnly bool // see refusesWrites
+	isolation      IsolationLevel
+	done           bool
+	staged         []stagedTxMutation
 	// spill backs the write sets that outgrew the heap; nil until one does.
-	spill *txSpill
+	spill                *txSpill
 	serialReadKeys       int
 	serialReadBytes      int
 	serialReadRetained   int
@@ -3259,25 +3259,8 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 }
 
 func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
-	var nonColumnar []commitDirtyTable
-	for i := range dirty {
-		if dirty[i].table.isColumnar() {
-			if err := t.commitOneTable(dirty[i].name, dirty[i].table, dirty[i].state); err != nil {
-				return err
-			}
-		} else {
-			nonColumnar = append(nonColumnar, dirty[i])
-		}
-	}
-	if len(nonColumnar) != len(dirty) {
-		if len(nonColumnar) == 0 {
-			return nil
-		}
-		if len(nonColumnar) == 1 && t.distributedTarget == nil {
-			return t.commitOneTable(nonColumnar[0].name, nonColumnar[0].table, nonColumnar[0].state)
-		}
-		dirty = nonColumnar
-	}
+	// Every dirty table, including columnar participants, must prepare
+	// before the shared decision can make any row visible.
 	if t.conn.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
@@ -3635,4 +3618,3 @@ func (c *conn) triggerOld(state *txTable, key string) ([]byte, error) {
 	c.pointRaw = raw
 	return raw, nil
 }
-

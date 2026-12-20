@@ -408,6 +408,8 @@ type checkpointGroupBatchWorkspace struct {
 	order         []NamedTable
 	staged        []stagedPrimaryBatch
 	targets       []storeio.TxnTableRef
+	prepareSyncs  sync.WaitGroup
+	prepareErrors []error
 }
 
 func (workspace *checkpointGroupBatchWorkspace) prepare(
