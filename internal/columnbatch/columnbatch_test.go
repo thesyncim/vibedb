@@ -321,20 +321,20 @@ func TestHashColumn64DeterministicAndComposite(t *testing.T) {
 func TestStripeRoundTripAllEncodingsAndZeroAllocWarmDecode(t *testing.T) {
 	const rows = 517 // non-multiple of 64 to exercise tail bits!
 	specs := []ColSpec{
-		{Name: "seq_id", Type: TypeInt64},               // DeltaFOR (delta mode)
-		{Name: "clustered_fk", Type: TypeInt64},         // DeltaFOR (FOR mode)
-		{Name: "const_i64", Type: TypeInt64},            // Const
-		{Name: "rle_i64", Type: TypeInt64},              // RLE
-		{Name: "extreme_i64", Type: TypeInt64},          // MinInt64/MaxInt64 wrap deltas
-		{Name: "all_null_i64", Type: TypeInt64},         // AllNull
-		{Name: "price", Type: TypeDecimal, Scale: 4},    // Decimal + nulls
-		{Name: "metric", Type: TypeFloat64},             // Float64 + NaN + -0.0 + nulls
-		{Name: "flag", Type: TypeBool},                  // Bool + nulls
-		{Name: "const_bool", Type: TypeBool},            // Const bool
-		{Name: "region", Type: TypeBytes},               // Dict encoded
-		{Name: "const_str", Type: TypeBytes},            // Const bytes
-		{Name: "payload_json", Type: TypeBytes},         // LZ4 encoded JSON
-		{Name: "dyn", Type: TypeDynamic},                // Dynamic heterogeneous
+		{Name: "seq_id", Type: TypeInt64},            // DeltaFOR (delta mode)
+		{Name: "clustered_fk", Type: TypeInt64},      // DeltaFOR (FOR mode)
+		{Name: "const_i64", Type: TypeInt64},         // Const
+		{Name: "rle_i64", Type: TypeInt64},           // RLE
+		{Name: "extreme_i64", Type: TypeInt64},       // MinInt64/MaxInt64 wrap deltas
+		{Name: "all_null_i64", Type: TypeInt64},      // AllNull
+		{Name: "price", Type: TypeDecimal, Scale: 4}, // Decimal + nulls
+		{Name: "metric", Type: TypeFloat64},          // Float64 + NaN + -0.0 + nulls
+		{Name: "flag", Type: TypeBool},               // Bool + nulls
+		{Name: "const_bool", Type: TypeBool},         // Const bool
+		{Name: "region", Type: TypeBytes},            // Dict encoded
+		{Name: "const_str", Type: TypeBytes},         // Const bytes
+		{Name: "payload_json", Type: TypeBytes},      // LZ4 encoded JSON
+		{Name: "dyn", Type: TypeDynamic},             // Dynamic heterogeneous
 	}
 
 	src := GetBatch()
@@ -638,8 +638,8 @@ func TestStripeCraftedValidCRCEdgeCases(t *testing.T) {
 	// 5. EncLZ4 wrapping TypeDynamic with out-of-bounds Words ref must fail closed.
 	{
 		var raw []byte
-		raw = binary.LittleEndian.AppendUint32(raw, 4) // arenaLen = 4
-		raw = append(raw, uint8(DynBytes))             // kind = DynBytes
+		raw = binary.LittleEndian.AppendUint32(raw, 4)             // arenaLen = 4
+		raw = append(raw, uint8(DynBytes))                         // kind = DynBytes
 		raw = binary.LittleEndian.AppendUint64(raw, PackRef(2, 5)) // off=2, len=5 > arenaLen(4)!
 		raw = append(raw, 'a', 'b', 'c', 'd')
 		comp := make([]byte, lz4.CompressBlockBound(len(raw)))
@@ -761,13 +761,13 @@ func TestStripeDeltaFORWithNullsAndDynamicSetNull(t *testing.T) {
 
 func TestStripeCompressionRatioVsJSON(t *testing.T) {
 	type eventRow struct {
-		ID        int64   `json:"id"`
-		Timestamp int64   `json:"ts"`
-		AccountID int64   `json:"account_id"`
-		Region    string  `json:"region"`
-		Status    string  `json:"status"`
-		Amount    int64   `json:"amount_cents"`
-		Active    bool    `json:"active"`
+		ID        int64  `json:"id"`
+		Timestamp int64  `json:"ts"`
+		AccountID int64  `json:"account_id"`
+		Region    string `json:"region"`
+		Status    string `json:"status"`
+		Amount    int64  `json:"amount_cents"`
+		Active    bool   `json:"active"`
 	}
 
 	const rows = MaxBatchRows
@@ -1049,6 +1049,46 @@ func assertBatchesEqual(t *testing.T, want, got *Batch) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestAppendRowForEncodingRepeatedValues(t *testing.T) {
+	var src, dst, decoded, ordinary Batch
+	src.ResetSchema(ColSpec{Name: "v", Type: TypeBytes})
+	for i := 0; i < 256; i++ {
+		if i%29 == 0 {
+			src.Cols[0].AppendNull()
+		} else {
+			src.Cols[0].AppendBytes(bytes.Repeat([]byte{byte(i/32 + 1)}, 128))
+		}
+		src.Rows++
+	}
+	dst.ResetSchemaFrom(&src)
+	ordinary.ResetSchemaFrom(&src)
+	for i := 0; i < src.Rows; i++ {
+		if err := dst.AppendRowForEncoding(&src, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := ordinary.AppendRowFrom(&src, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(dst.Cols[0].Arena) >= len(src.Cols[0].Arena) || len(ordinary.Cols[0].Arena) != len(src.Cols[0].Arena) {
+		t.Fatal("unexpected arena sharing")
+	}
+	clear(src.Cols[0].Arena)
+	raw, err := EncodeBatch(nil, &dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := DecodeBatchInto(&decoded, raw); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < src.Rows; i++ {
+		got, want := &decoded.Cols[0], &ordinary.Cols[0]
+		if got.IsNull(i) != want.IsNull(i) || !got.IsNull(i) && !bytes.Equal(got.Bytes(i), want.Bytes(i)) {
+			t.Fatalf("row %d changed", i)
 		}
 	}
 }

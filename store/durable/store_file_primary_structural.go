@@ -376,6 +376,10 @@ func (c *Table) encodeStructuralLeafExact(tx *storeio.WriteTransaction, generati
 	if err != nil {
 		return storeio.PageRef{}, err
 	}
+	return c.stageFittedStructuralLeaf(tx, bucket, extent, capture)
+}
+
+func (c *Table) stageFittedStructuralLeaf(tx *storeio.WriteTransaction, bucket storeio.BucketID, extent int, capture bool) (storeio.PageRef, error) {
 	if capture {
 		// Capture this re-encoded leaf's exact-index contribution from the fitted
 		// image before the scratch is reused, so the structural transaction can

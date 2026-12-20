@@ -77,7 +77,7 @@ func appendColumnarNode(col *columnbatch.Column, node vibejson.Node, textBuf []b
 					col.Name, len(raw), columnbatch.MaxCellLen, ErrDocumentTooLarge,
 				)
 			}
-			col.AppendBytes(raw)
+			col.AppendBytesForEncoding(raw)
 			return textBuf, nil
 		}
 		var ok bool
@@ -91,7 +91,7 @@ func appendColumnarNode(col *columnbatch.Column, node vibejson.Node, textBuf []b
 				col.Name, len(textBuf), columnbatch.MaxCellLen, ErrDocumentTooLarge,
 			)
 		}
-		col.AppendBytes(textBuf)
+		col.AppendBytesForEncoding(textBuf)
 	case columnbatch.TypeDynamic:
 		raw := node.Raw().Src
 		if len(raw) > columnbatch.MaxCellLen {
@@ -449,6 +449,128 @@ func (s *columnarMergeScratch) release() {
 	columnarMerges.Put(s)
 }
 
+func (c *Table) decodeColumnarBatchSource(leafLease *storeio.PageLease, bucket storeio.BucketID, scratch *columnarMergeScratch, existingBatch *columnbatch.Batch) error {
+	cls := storeio.PrimaryLeafClassPayload(leafLease.Payload())
+	switch cls {
+	case storeio.CommonPrimaryLeafCompact:
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			leafLease.Header(), leafLease.Payload(), c.storeID, bucket,
+		)
+		if !ok {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if stripe.Len() != 0 {
+			return ErrColumnarLeafMismatch
+		}
+	case storeio.CommonPrimaryLeafColumnar:
+		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+			leafLease.Header(), leafLease.Payload(), c.storeID, bucket,
+		)
+		if !ok {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if view.Len() > 0 {
+			var kOK bool
+			scratch.existing, scratch.arena, kOK = view.DecodeKeysInto(scratch.existing, scratch.arena)
+			if !kOK {
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if err := view.DecodeInto(existingBatch); err != nil {
+				return err
+			}
+		}
+	default:
+		return storeio.ErrCommonPrimaryLeafCorrupt
+	}
+
+	return nil
+}
+
+// A structural split redistributes the published rows before retrying the
+// mutation batch. Keep their typed values separate from the pending JSON.
+type columnarSplitRows struct {
+	scratch      *columnarMergeScratch
+	source, work *columnbatch.Batch
+	records      []storeio.CommonPrimaryLeafRecord
+}
+
+var splitRowsPool = sync.Pool{New: func() any { return new(columnarSplitRows) }}
+
+func (s *columnarSplitRows) release() {
+	clear(s.records)
+	s.scratch.release()
+	columnbatch.PutBatch(s.source)
+	columnbatch.PutBatch(s.work)
+	s.scratch, s.source, s.work = nil, nil, nil
+	splitRowsPool.Put(s)
+}
+
+func (c *Table) loadColumnarSplit(s *columnarSplitRows, lease *storeio.PageLease, bucket storeio.BucketID) error {
+	s.scratch = columnarMerges.Get().(*columnarMergeScratch)
+	s.source, s.work = columnbatch.GetBatch(), columnbatch.GetBatch()
+	if err := c.decodeColumnarBatchSource(lease, bucket, s.scratch, s.source); err != nil {
+		return err
+	}
+	keys := s.scratch.existing
+	if cap(s.records) < len(keys) {
+		s.records = make([]storeio.CommonPrimaryLeafRecord, len(keys))
+	}
+	s.records = s.records[:len(keys)]
+	for i, key := range keys {
+		s.records[i].Key = key
+	}
+	return nil
+}
+
+// fit copies unchanged rows directly from the decoded leaf. The merge
+// preserves key order and supplies an inline document for every mutation.
+func (s *columnarSplitRows) fit(c *Table, rows []storeio.CommonPrimaryLeafRecord, generation uint64, bucket storeio.BucketID) (int, error) {
+	if len(rows) > storeio.ColumnarPrimaryLeafMaxRows {
+		return 0, storeio.ErrCommonPrimaryLeafFull
+	}
+	cols := c.options.ColumnarCols
+	batch := s.work
+	batch.ResetSchema(cols...)
+	sc := s.scratch
+	if cap(sc.merged) < len(rows) {
+		sc.merged = make([][]byte, len(rows))
+	}
+	keys := sc.merged[:len(rows)]
+	sc.merged = sc.merged[:max(len(sc.merged), len(rows))]
+	var text []byte
+	at := -1
+	for i, row := range rows {
+		keys[i] = row.Key
+		if row.Value.Inline != nil {
+			var err error
+			text, err = appendJSONDocumentToColumnarBatch(batch, cols, row.Value.Inline, text)
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+		if at < 0 {
+			at = primaryBatchTopologyLowerBound(s.records, 0, row.Key)
+		}
+		for at < len(s.records) && bytes.Compare(s.records[at].Key, row.Key) < 0 {
+			at++
+		}
+		if at == len(s.records) || !bytes.Equal(s.records[at].Key, row.Key) {
+			return 0, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if err := batch.AppendRowForEncoding(s.source, at); err != nil {
+			return 0, err
+		}
+		at++
+	}
+	image, err := storeio.EncodeBestColumnarPrimaryLeaf(
+		c.primaryLeafScratch,
+		storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: generation, Bucket: bucket},
+		keys, batch, &sc.builder,
+	)
+	return len(image), err
+}
+
 func (c *Table) buildColumnarPrimaryBatchLeaf(
 	baseGen uint64,
 	leaf *primaryBatchLeaf,
@@ -459,45 +581,15 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 
 	scratch := columnarMerges.Get().(*columnarMergeScratch)
 	defer scratch.release()
-	var existingKeys [][]byte
 	existingBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(existingBatch)
 	mergedBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(mergedBatch)
 
-	cls := storeio.PrimaryLeafClassPayload(leafLease.Payload())
-	switch cls {
-	case storeio.CommonPrimaryLeafCompact:
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			leafLease.Header(), leafLease.Payload(), c.storeID, leaf.resident.Bucket,
-		)
-		if !ok {
-			return nil, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if stripe.Len() != 0 {
-			return nil, ErrColumnarLeafMismatch
-		}
-	case storeio.CommonPrimaryLeafColumnar:
-		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			leafLease.Header(), leafLease.Payload(), c.storeID, leaf.resident.Bucket,
-		)
-		if !ok {
-			return nil, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if view.Len() > 0 {
-			var kOK bool
-			scratch.existing, scratch.arena, kOK = view.DecodeKeysInto(scratch.existing, scratch.arena)
-			existingKeys = scratch.existing
-			if !kOK {
-				return nil, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if err := view.DecodeInto(existingBatch); err != nil {
-				return nil, err
-			}
-		}
-	default:
-		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	if err := c.decodeColumnarBatchSource(leafLease, leaf.resident.Bucket, scratch, existingBatch); err != nil {
+		return nil, err
 	}
+	existingKeys := scratch.existing
 
 	cols := c.options.ColumnarCols
 	mergedBatch.ResetSchema(cols...)
@@ -525,7 +617,7 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 		}
 		if mi >= leaf.mutationEnd {
 			mergedKeys = append(mergedKeys, existingKeys[ei])
-			if err := mergedBatch.AppendRowFrom(existingBatch, ei); err != nil {
+			if err := mergedBatch.AppendRowForEncoding(existingBatch, ei); err != nil {
 				return nil, err
 			}
 			ei++
@@ -550,7 +642,7 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 		switch {
 		case cmp < 0:
 			mergedKeys = append(mergedKeys, existingKeys[ei])
-			if err := mergedBatch.AppendRowFrom(existingBatch, ei); err != nil {
+			if err := mergedBatch.AppendRowForEncoding(existingBatch, ei); err != nil {
 				return nil, err
 			}
 			ei++
@@ -656,7 +748,7 @@ func (c *Table) fitColumnarStructuralLeaf(
 }
 
 func (c *Table) planColumnarPrimaryBatchTopologyCuts(
-	baseRows, prospective []storeio.CommonPrimaryLeafRecord,
+	split *columnarSplitRows, baseRows, prospective []storeio.CommonPrimaryLeafRecord,
 ) ([][]byte, [][]byte, error) {
 	unionKeys := make([][]byte, 0, len(baseRows)+len(prospective))
 	bi, pi := 0, 0
@@ -689,32 +781,8 @@ func (c *Table) planColumnarPrimaryBatchTopologyCuts(
 		return nil, unionKeys, nil
 	}
 
-	cols := c.options.ColumnarCols
-	batch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(batch)
-	var builder storeio.ColumnarPrimaryLeafBuilder
-	scratch := make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
-	var textBuf []byte
-
 	fits := func(chunk []storeio.CommonPrimaryLeafRecord) (bool, error) {
-		if len(chunk) > storeio.ColumnarPrimaryLeafMaxRows {
-			return false, nil
-		}
-		batch.ResetSchema(cols...)
-		keys := make([][]byte, len(chunk))
-		for i := range chunk {
-			keys[i] = chunk[i].Key
-			var err error
-			textBuf, err = appendJSONDocumentToColumnarBatch(batch, cols, chunk[i].Value.Inline, textBuf)
-			if err != nil {
-				return false, err
-			}
-		}
-		_, err := storeio.EncodeBestColumnarPrimaryLeaf(
-			scratch,
-			storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: 1, Bucket: 0},
-			keys, batch, &builder,
-		)
+		_, err := split.fit(c, chunk, 1, 0)
 		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 			return false, nil
 		}

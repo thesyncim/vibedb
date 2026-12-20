@@ -336,3 +336,27 @@ Medians of three paired runs on an Apple M4 Max with two Go processors
 and three independent fixtures per run. Heap bytes count all allocation
 traffic during the timed work. The [retention budget](online-promotion.md#before-you-start)
 covers only the stored journal ranges and their descriptors.
+
+### Heap traffic during columnar splits
+
+Batch splits now copy unchanged cells directly from the decoded leaf.
+Adjacent identical byte values of at least 16 bytes share a copy while
+the encoder reads them. This leaves the durable format unchanged.
+
+| Workload | Version | Median time | Heap bytes allocated | Allocations |
+| --- | --- | ---: | ---: | ---: |
+| Single split and sync | d48bb2e7b | 36.5 ms | 3,721,672 | 318 |
+| Single split and sync | Typed splits | 33.9 ms | 2,384,480 | 198 |
+| Wide backlog and sync | d48bb2e7b | 983 ms | 46,759,482 | 3,436 |
+| Wide backlog and sync | Typed splits | 940 ms | 23,776,128 | 3,174 |
+
+Three paired runs on the same machine with two Go processors and
+three fixtures per run. Both versions reused the seed every time.
+Heap traffic fell 36% and 49% respectively. These figures measure
+cumulative allocations, not peak RAM. Timing ranges overlapped and
+other tests ran concurrently. The slowest typed backlog took 1.47 s.
+
+```sh
+GOEXPERIMENT=simd go test ./snapshot -cpu=2 -run '^$' \
+  -bench '^BenchmarkColumnarSplit(Spill|Mirror)$' -benchmem -benchtime=3x -count=3
+```

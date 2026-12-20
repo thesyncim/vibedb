@@ -9,6 +9,7 @@
 package columnbatch
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"math/bits"
@@ -123,9 +124,9 @@ type Column struct {
 	Nulls []uint64
 
 	// Typed flat scalar payloads (zero Go pointers per cell):
-	I64   []int64   // TypeInt64, TypeDecimal
-	F64   []float64 // TypeFloat64
-	Bools []uint64  // TypeBool (64-row bitset, 1 = true, 0 = false)
+	I64       []int64   // TypeInt64, TypeDecimal
+	F64       []float64 // TypeFloat64
+	Bools     []uint64  // TypeBool (64-row bitset, 1 = true, 0 = false)
 	Refs      []uint64  // TypeBytes: packed (off << 24) | len into Arena
 	Arena     []byte    // TypeBytes, TypeDynamic: single flat byte arena
 	DictRefs  []uint64  // TypeBytes (EncDict/EncConst): unique dictionary entry refs into Arena
@@ -339,6 +340,19 @@ func (c *Column) AppendBytes(v []byte) {
 	c.Arena = append(c.Arena, v...)
 	c.Refs = append(c.Refs, PackRef(off, len(v)))
 	c.Rows++
+}
+
+// AppendBytesForEncoding lets adjacent equal cells share storage in an
+// immutable encoder input. The first occurrence is always copied.
+func (c *Column) AppendBytesForEncoding(v []byte) {
+	row := c.Rows
+	if row > 0 && len(v) >= 16 && bytes.Equal(c.Bytes(row-1), v) {
+		ref := c.Refs[row-1]
+		c.AppendBytes(nil)
+		c.Refs[row] = ref
+		return
+	}
+	c.AppendBytes(v)
 }
 
 // AppendString appends a non-null string into the flat Arena with zero allocations.
@@ -774,6 +788,16 @@ func (c *Column) AppendFrom(src *Column, row int) error {
 // the same column count and types as src. Validation is performed upfront so an
 // error never leaves b partially mutated.
 func (b *Batch) AppendRowFrom(src *Batch, row int) error {
+	return b.appendRowFrom(src, row, false)
+}
+
+// AppendRowForEncoding copies a typed row into encoder scratch. Equal byte
+// cells may share an arena range within the destination.
+func (b *Batch) AppendRowForEncoding(src *Batch, row int) error {
+	return b.appendRowFrom(src, row, true)
+}
+
+func (b *Batch) appendRowFrom(src *Batch, row int, encoding bool) error {
 	if b == nil || src == nil || row < 0 || row >= src.Rows || len(b.Cols) != len(src.Cols) {
 		return ErrInvalidBatch
 	}
@@ -794,6 +818,10 @@ func (b *Batch) AppendRowFrom(src *Batch, row int) error {
 		}
 	}
 	for i := range b.Cols {
+		if encoding && src.Cols[i].Type == TypeBytes && !src.Cols[i].IsNull(row) {
+			b.Cols[i].AppendBytesForEncoding(src.Cols[i].Bytes(row))
+			continue
+		}
 		if err := b.Cols[i].AppendFrom(&src.Cols[i], row); err != nil {
 			return err
 		}

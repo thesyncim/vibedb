@@ -453,3 +453,81 @@ func BenchmarkColumnarColdCreate(b *testing.B) {
 		}
 	}
 }
+
+func TestColumnarTypedSplitMixedBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "split.vjc")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	opts := Options{Durability: DurabilitySync, MaxBatchDocuments: 128, ColumnarCols: columnarBatchTestCols()}
+	c, err := Create(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ordinary := []byte(`{"id":"long repeated label","seq":42,"score":1.25,"active":true,"meta":{"tags":["x"]}}`)
+	special := []byte(`{"id":"escaped\\string\nvalue","seq":-17,"score":null,"active":false,"meta":null}`)
+	for start := 0; start < 4096; start += 128 {
+		if err := c.Update(func(b *WriteBatch) error {
+			for i := start; i < start+128; i++ {
+				doc := ordinary
+				if i%127 == 0 {
+					doc = special
+				}
+				if err := b.Put([]byte(fmt.Sprintf("%04d", i)), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both prospective ranges contain new rows. The structural generation
+	// must retain the old values until the pending changes publish.
+	if err := c.Update(func(b *WriteBatch) error {
+		if err := b.Delete([]byte("0000")); err != nil {
+			return err
+		}
+		for _, k := range []string{"0001", "0100a", "3000a"} {
+			if err := b.Put([]byte(k), special); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	reopened, err := Open(file, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, key := range []string{"0000", "0001", "0100a", "0127", "2047", "2048", "3000a", "4064", "4095"} {
+		got, found, err := reopened.AppendRaw(nil, []byte(key))
+		if err != nil || found != (key != "0000") {
+			t.Fatal(key, found, err)
+		}
+		want := special
+		switch key {
+		case "2047", "2048", "4095":
+			want = ordinary
+		}
+		if found && !jsonEqualBytes(t, got, want) {
+			t.Fatalf("%s: %s", key, got)
+		}
+	}
+}

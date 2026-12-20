@@ -168,9 +168,13 @@ func (c *Table) preparePrimaryBatchTopology(
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
 
+	var typed *columnarSplitRows
 	var baseRows []storeio.CommonPrimaryLeafRecord
 	if c.isColumnar() {
-		baseRows, err = c.decodeColumnarLeafRecords(&path.leafLease, route.Bucket)
+		typed = splitRowsPool.Get().(*columnarSplitRows)
+		defer typed.release()
+		err = c.loadColumnarSplit(typed, &path.leafLease, route.Bucket)
+		baseRows = typed.records
 		if err != nil {
 			return err
 		}
@@ -223,7 +227,8 @@ func (c *Table) preparePrimaryBatchTopology(
 
 	var cuts, unionKeys [][]byte
 	if c.isColumnar() {
-		cuts, unionKeys, err = c.planColumnarPrimaryBatchTopologyCuts(baseRows, prospective)
+		defer clear(prospective)
+		cuts, unionKeys, err = c.planColumnarPrimaryBatchTopologyCuts(typed, baseRows, prospective)
 	} else {
 		cuts, unionKeys, err = c.planPrimaryBatchTopologyCuts(
 			baseRows, prospective, c.primaryBatchMaintainOverlaySlots(state.root),
@@ -462,10 +467,20 @@ func (c *Table) preparePrimaryBatchTopology(
 				if !bucketOK {
 					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 				}
-				ref, encodeErr := c.encodeStructuralLeafExact(
-					tx, generation, storeio.BucketID(bucketU),
-					baseRows[baseAt:baseEnd], !unchanged,
-				)
+				var ref storeio.PageRef
+				var encodeErr error
+				if typed != nil {
+					var extent int
+					extent, encodeErr = typed.fit(c, baseRows[baseAt:baseEnd], generation, storeio.BucketID(bucketU))
+					if errors.Is(encodeErr, storeio.ErrCommonPrimaryLeafFull) {
+						return nil, nil, nil, errors.Join(ErrPrimaryLeafSplitRequired, encodeErr)
+					}
+					if encodeErr == nil {
+						ref, encodeErr = c.stageFittedStructuralLeaf(tx, storeio.BucketID(bucketU), extent, !unchanged)
+					}
+				} else {
+					ref, encodeErr = c.encodeStructuralLeafExact(tx, generation, storeio.BucketID(bucketU), baseRows[baseAt:baseEnd], !unchanged)
+				}
 				if encodeErr != nil {
 					return nil, nil, nil, encodeErr
 				}
