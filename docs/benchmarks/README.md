@@ -519,6 +519,16 @@ Look at `allocs/batch` and `bytes/batch` after five warmups. One
 allocation across 500 operations rounds down to zero in `allocs/op`.
 Process counters also include other goroutines. [See an example](cursor-results.md#checking-for-occasional-allocations).
 
+CI measures a block of 32 prepared updates on a reopened file with a
+secondary index. It warms five blocks, then counts every byte allocated
+during the next block. At least two of three independent samples must
+report zero bytes and zero allocations. This checks journaled point
+updates. It does not cover splits, checkpointing or replicated writes.
+
+```sh
+GOEXPERIMENT=simd go test . -run '^$' -bench '^BenchmarkDurablePointCommitBlock$' -benchtime=1x -count=3 -cpu=1 -benchmem
+```
+
 ## Native SQL storage and point operations
 
 ```sh

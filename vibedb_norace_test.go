@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/benchalloc"
 )
 
 func TestSessionQueryIntoZeroAlloc(t *testing.T) {
@@ -248,20 +249,41 @@ func TestDurablePointCommitZeroAlloc(t *testing.T) {
 		}
 		return
 	}
+	run := durableCommitBlock(t)
+	// Warm all four label rotations before testing the full commit block.
+	for range 4 {
+		run()
+	}
+	if got := testing.AllocsPerRun(1, run); got != 0 {
+		t.Fatalf("32 journaled replacements allocated %g times", got)
+	}
+}
+
+// One iteration changes all 32 secondary memberships. Report process-wide
+// totals so a single allocation over a rotation cannot round down to zero.
+func BenchmarkDurablePointCommitBlock(b *testing.B) {
+	benchalloc.Run(b, true, durableCommitBlock(b))
+}
+
+func durableCommitBlock(t testing.TB) func() {
 	ctx := t.Context()
 	s := durableScoreTable(t, filepath.Join(t.TempDir(), "scores.vdb"))
-	defer s.Close()
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	p, err := s.Prepare(ctx, "UPDATE scores SET team=?, score=? WHERE id=?")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
+	t.Cleanup(func() { p.Close() })
 	var id, score int64
 	var team string
 	args := []any{&team, &score, &id}
 	labels := [...]string{"blue", "gold", "teal", "pink"}
 	pass := 0
-	run := func() {
+	return func() {
 		pass++
 		for i := range 32 {
 			id = int64(1 + i)
@@ -271,13 +293,6 @@ func TestDurablePointCommitZeroAlloc(t *testing.T) {
 				t.Fatalf("update %d: %v", id, err)
 			}
 		}
-	}
-	// Warm all four label rotations before testing the full commit block.
-	for range len(labels) {
-		run()
-	}
-	if got := testing.AllocsPerRun(1, run); got != 0 {
-		t.Fatalf("32 journaled replacements allocated %g times", got)
 	}
 }
 

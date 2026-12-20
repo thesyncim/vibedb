@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func durableScoreTable(t *testing.T, path string) *vibedb.Session {
+func durableScoreTable(t testing.TB, path string) *vibedb.Session {
 	t.Helper()
 	s, err := vibedb.Open(path)
 	if err != nil {
