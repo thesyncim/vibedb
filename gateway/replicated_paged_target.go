@@ -170,6 +170,10 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 		}
 		control.ExpectedRevision = index
 		control.Page = distributedtxn.TargetPage{Index: index, Paged: true}
+		if index != 0 {
+			// Only page 0 creates the control.
+			control.BeginWall = 0
+		}
 		// A long phase 1 keeps its coordinator lease from its own pages.
 		s.RenewTxnRecordIfDue(ctx, stage.ID)
 		code, result, err := s.proposeTargetPage(ctx, snap, groupID, control, page)
@@ -194,11 +198,12 @@ func (s *ReplicatedShardParticipantStore) stagePagedTarget(
 }
 
 // pagedResolveBase strips a stage command to the fields every release or
-// abort page carries.
+// abort page carries, plus its begin wall, which only an abort fence uses.
 func pagedResolveBase(stage distributedtxn.ReplicatedCommand) distributedtxn.ReplicatedCommand {
 	return distributedtxn.ReplicatedCommand{
 		Role: stage.Role, ID: stage.ID,
 		ControllerEpoch: stage.ControllerEpoch, ExecutionPinDigest: stage.ExecutionPinDigest,
+		BeginWall: stage.BeginWall,
 	}
 }
 
@@ -309,6 +314,7 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 			return true, fmt.Errorf("%w: paged target progress %d/%d", ErrReplicatedTransaction, index, pages)
 		}
 		control := base
+		control.BeginWall = 0
 		control.PayloadKind = distributedtxn.ReplicatedPayloadNone
 		control.ExpectedRevision = record.Revision
 		control.Page = distributedtxn.TargetPage{Index: index, Paged: true}
@@ -364,6 +370,11 @@ func (s *ReplicatedShardParticipantStore) fenceTarget(
 	groupID uint64,
 	base distributedtxn.ReplicatedCommand,
 ) (bool, error) {
+	if base.BeginWall <= 0 {
+		// No begin wall is known: the fence takes this gateway's clock,
+		// once, so every attempt proposes the same bytes.
+		base.BeginWall = s.nowNano()
+	}
 	var last error
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {

@@ -1,0 +1,325 @@
+package replicatedstate
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/replication"
+)
+
+// floorHarness drives one group with wall-stamped entries so begin walls and
+// the entry clock are realistic, and keeps the retention window tiny so
+// retired controls are reclaimed after a few entries.
+type floorHarness struct {
+	t       *testing.T
+	fixture relationBundleFixture
+	machine *Machine
+	next    uint64
+	wall    int64
+}
+
+const floorTestWall = int64(1_900_000_000_000_000_000)
+
+func newFloorHarness(t *testing.T) *floorHarness {
+	t.Helper()
+	fixture := newRelationBundleFixture(t, true)
+	fixture.machine.options.TransactionRetentionWindow = 4
+	return &floorHarness{t: t, fixture: fixture, machine: fixture.machine, next: 3, wall: floorTestWall}
+}
+
+// tick advances the harness clock by one millisecond and returns it.
+func (h *floorHarness) tick() int64 {
+	h.wall += int64(time.Millisecond)
+	return h.wall
+}
+
+func (h *floorHarness) batches(key string) []replication.RelationMutationBatch {
+	return []replication.RelationMutationBatch{{
+		Relation: 1,
+		Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutAbsentOrEqual, Key: []byte(key),
+			Value: []byte(fmt.Sprintf(`{"k":%q}`, key)),
+		}},
+	}}
+}
+
+func (h *floorHarness) stage(id distributedtxn.ID, begin int64, key string) []byte {
+	h.t.Helper()
+	batches := h.batches(key)
+	control := fusedTargetControl(h.t, h.fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches)
+	control.BeginWall = begin
+	return transactionCompletionCommand(h.t, h.fixture.binding, control, batches)
+}
+
+func (h *floorHarness) release(id distributedtxn.ID) []byte {
+	h.t.Helper()
+	return transactionCompletionCommand(h.t, h.fixture.binding,
+		fusedTargetControl(h.t, h.fixture, id, distributedtxn.ReplicatedAbortReleaseTarget, 2, nil), nil)
+}
+
+func (h *floorHarness) fence(id distributedtxn.ID, begin int64) []byte {
+	h.t.Helper()
+	return transactionCompletionCommand(h.t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedAbortReleaseTarget,
+		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage, BeginWall: begin,
+		Target: distributedtxn.TransactionTargetStage{
+			CoordinatorGroup:            distributedtxn.ID(h.fixture.binding.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(h.fixture.binding.ShardIncarnation),
+			CoordinatorAllocation:       h.fixture.binding.AllocationGeneration,
+			MutationDigest:              transactionCodecDigest(77),
+		},
+	}, nil)
+}
+
+// run admits and applies command at the next tick and returns its completion.
+func (h *floorHarness) run(command []byte) (uint32, TransactionCompletionResult) {
+	h.t.Helper()
+	wall := h.tick()
+	if err := h.machine.AdmitCommandAt(command, hlc.Timestamp{WallTime: wall}); err != nil {
+		h.t.Fatalf("admit at %d: %v", h.next, err)
+	}
+	if _, err := h.machine.ApplyNormal(wallStampedMeta(h.next, wall), command); err != nil {
+		h.t.Fatalf("apply at %d: %v", h.next, err)
+	}
+	h.next++
+	completion, result := openTransactionCompletion(h.t, h.machine, command)
+	return completion.ResultCode, result
+}
+
+func (h *floorHarness) mustApply(command []byte) {
+	h.t.Helper()
+	if code, _ := h.run(command); code != ResultApplied {
+		h.t.Fatalf("result %d, want applied", code)
+	}
+}
+
+func (h *floorHarness) controlFound(role distributedtxn.ReplicatedRole, id distributedtxn.ID) bool {
+	h.t.Helper()
+	key, _ := TransactionControlStorageKey(role, id)
+	_, found, err := h.fixture.system.Table.AppendRaw(nil, key[:])
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return found
+}
+
+// churn runs short stage+abort transactions with fresh begin walls until the
+// target control of id is reclaimed.
+func (h *floorHarness) churnUntilReclaimed(id distributedtxn.ID, seed byte) {
+	h.t.Helper()
+	for i := 0; h.controlFound(distributedtxn.ReplicatedRoleTarget, id); i++ {
+		if i > 32 {
+			h.t.Fatalf("target %x never reclaimed", id)
+		}
+		filler := transactionCodecID(seed + byte(i))
+		h.mustApply(h.stage(filler, h.tick(), fmt.Sprintf("churn-%d-%d", seed, i)))
+		h.mustApply(h.release(filler))
+	}
+}
+
+// TestReclaimFloorRefusesLatePrepareAfterReclaim is the Gap 12 fault: a
+// transaction stages and aborts, its control is reclaimed, and then a delayed
+// byte-identical stage of it arrives. Without the floor it would recreate
+// the intent of a transaction that already finished.
+func TestReclaimFloorRefusesLatePrepareAfterReclaim(t *testing.T) {
+	h := newFloorHarness(t)
+	id := transactionCodecID(1)
+	begin := h.tick()
+	late := h.stage(id, begin, "late-prepare")
+	h.mustApply(late)
+	h.mustApply(h.release(id))
+	h.churnUntilReclaimed(id, 0x20)
+	if h.machine.state.TransactionReclaimFloor <= begin {
+		t.Fatalf("floor %d, want above begin %d", h.machine.state.TransactionReclaimFloor, begin)
+	}
+	before := h.machine.state
+	code, result := h.run(late)
+	if code != ResultTransactionReclaimed || result.RevisionValid ||
+		result.Timestamp.WallTime != h.machine.state.TransactionReclaimFloor {
+		t.Fatalf("late stage code=%d result=%+v floor=%d", code, result, h.machine.state.TransactionReclaimFloor)
+	}
+	after := h.machine.state
+	if h.controlFound(distributedtxn.ReplicatedRoleTarget, id) ||
+		after.TransactionControlCount != before.TransactionControlCount ||
+		after.TransactionIntentRows != before.TransactionIntentRows ||
+		after.TransactionPayloadRows != before.TransactionPayloadRows ||
+		after.ActiveTransactionCount != before.ActiveTransactionCount ||
+		after.TransactionResidentBytes != before.TransactionResidentBytes {
+		t.Fatalf("refused stage changed state: before=%+v after=%+v", before, after)
+	}
+	// The floor and the refusal survive a reopen.
+	reopened := reopenRelationBundleFixture(t, h.fixture)
+	if reopened.state.TransactionReclaimFloor != after.TransactionReclaimFloor {
+		t.Fatalf("reopened floor %d, want %d", reopened.state.TransactionReclaimFloor, after.TransactionReclaimFloor)
+	}
+}
+
+// TestReclaimFloorAbortFenceHolds proves the abort fence keeps holding after
+// its witness is reclaimed: the witness carries the begin wall, so reclaiming
+// it raises the floor past the fenced transaction.
+func TestReclaimFloorAbortFenceHolds(t *testing.T) {
+	h := newFloorHarness(t)
+	id := transactionCodecID(2)
+	begin := h.tick()
+	late := h.stage(id, begin, "fenced")
+	h.mustApply(h.fence(id, begin))
+	if !h.controlFound(distributedtxn.ReplicatedRoleTarget, id) {
+		t.Fatal("fence wrote no witness")
+	}
+	// While the witness is retained it refuses the stage itself.
+	if code, _ := h.run(late); code != ResultTransactionConflict {
+		t.Fatalf("stage against witness = %d, want conflict", code)
+	}
+	h.churnUntilReclaimed(id, 0x40)
+	if code, _ := h.run(late); code != ResultTransactionReclaimed {
+		t.Fatalf("stage after witness reclaim = %d, want reclaimed", code)
+	}
+	if h.controlFound(distributedtxn.ReplicatedRoleTarget, id) {
+		t.Fatal("refused stage recreated the target")
+	}
+}
+
+// TestReclaimFloorFenceBelowFloorWritesNothing: a fence whose begin wall is
+// already below the floor needs no witness and settles as applied.
+func TestReclaimFloorFenceBelowFloorWritesNothing(t *testing.T) {
+	h := newFloorHarness(t)
+	oldBegin := h.tick()
+	reclaimed := transactionCodecID(3)
+	h.mustApply(h.stage(reclaimed, h.tick(), "raise"))
+	h.mustApply(h.release(reclaimed))
+	h.churnUntilReclaimed(reclaimed, 0x60)
+	id := transactionCodecID(4)
+	before := h.machine.state.TransactionControlCount
+	code, result := h.run(h.fence(id, oldBegin))
+	if code != ResultApplied || !result.RevisionValid || result.Revision != 1 {
+		t.Fatalf("fence below floor code=%d result=%+v", code, result)
+	}
+	if h.controlFound(distributedtxn.ReplicatedRoleTarget, id) || h.machine.state.TransactionControlCount != before {
+		t.Fatal("fence below floor wrote a witness")
+	}
+	// A late stage of the same transaction is still refused.
+	if code, _ := h.run(h.stage(id, oldBegin, "never")); code != ResultTransactionReclaimed {
+		t.Fatalf("late stage = %d, want reclaimed", code)
+	}
+}
+
+// TestReclaimFloorCoversEveryCreation checks the fused coordinator begin, the
+// interactive begin and a direct apply below the floor, and a direct apply
+// past it.
+func TestReclaimFloorCoversEveryCreation(t *testing.T) {
+	h := newFloorHarness(t)
+	oldBegin := h.tick()
+	reclaimed := transactionCodecID(5)
+	h.mustApply(h.stage(reclaimed, h.tick(), "raise-all"))
+	h.mustApply(h.release(reclaimed))
+	h.churnUntilReclaimed(reclaimed, 0x80)
+
+	fusedID := transactionCodecID(6)
+	fusedBatches := h.batches("fused")
+	fused := fusedLocalBeginControl(t, h.fixture.binding, h.machine.manifestDigest, fusedID, fusedBatches)
+	fused.BeginWall = oldBegin
+	if code, _ := h.run(transactionCompletionCommand(t, h.fixture.binding, fused, fusedBatches)); code != ResultTransactionReclaimed {
+		t.Fatalf("fused begin = %d, want reclaimed", code)
+	}
+	if h.controlFound(distributedtxn.ReplicatedRoleCoordinator, fusedID) || h.controlFound(distributedtxn.ReplicatedRoleTarget, fusedID) {
+		t.Fatal("refused fused begin created a control")
+	}
+
+	interactiveID := transactionCodecID(7)
+	payload, err := distributedtxn.AppendInteractiveCoordinator(nil, distributedtxn.InteractiveCoordinatorRecord{
+		ID: interactiveID, LeaseNanos: interactiveTestLease, Participants: []uint64{4},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interactive := transactionCompletionCommand(t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginInteractiveCoordinator,
+		ID: interactiveID, PayloadKind: distributedtxn.ReplicatedPayloadInteractiveCoordinator, Payload: payload,
+		BeginWall: oldBegin,
+	}, nil)
+	if code, _ := h.run(interactive); code != ResultTransactionReclaimed {
+		t.Fatalf("interactive begin = %d, want reclaimed", code)
+	}
+
+	directID := transactionCodecID(8)
+	directBatches := h.batches("direct")
+	direct := fusedTargetControl(t, h.fixture, directID, distributedtxn.ReplicatedApplySingleTarget, 1, directBatches)
+	direct.BeginWall = oldBegin
+	if code, _ := h.run(transactionCompletionCommand(t, h.fixture.binding, direct, directBatches)); code != ResultTransactionReclaimed {
+		t.Fatalf("direct apply = %d, want reclaimed", code)
+	}
+	lane := fusedTargetControl(t, h.fixture, directID, distributedtxn.ReplicatedApplySingleTarget, 1, directBatches)
+	lane.BeginWall = h.tick()
+	if code, _ := h.run(transactionCompletionCommand(t, h.fixture.binding, lane, directBatches)); code != ResultApplied {
+		t.Fatalf("direct apply past the floor = %d, want applied", code)
+	}
+
+}
+
+func TestReclaimFloorStateCodecRoundTrip(t *testing.T) {
+	h := newFloorHarness(t)
+	state := h.machine.state
+	for _, floor := range []int64{0, 1, floorTestWall} {
+		state.TransactionReclaimFloor = floor
+		encoded, err := AppendState(nil, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := OpenState(encoded)
+		if err != nil || !equalState(decoded, state) {
+			t.Fatalf("floor %d round trip: err=%v decoded=%d", floor, err, decoded.TransactionReclaimFloor)
+		}
+		if want := floor != 0; (len(encoded) > stateEncodingSizeWithoutFloor(t, state)) != want {
+			t.Fatalf("floor %d: extension present=%v", floor, !want)
+		}
+	}
+}
+
+func stateEncodingSizeWithoutFloor(t *testing.T, state State) int {
+	t.Helper()
+	state.TransactionReclaimFloor = 0
+	encoded, err := AppendState(nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(encoded)
+}
+
+// TestReclaimFloorLaneReplayAfterReclaim pins two direct-apply cases. A
+// direct apply that carries a begin wall (an interactive single-group commit)
+// is refused when retried after its control was reclaimed. An issuer-lane
+// direct apply carries none, so the same retry applies again: the known gap
+// that a lane retry outliving its lane control's retention is not fenced.
+func TestReclaimFloorLaneReplayAfterReclaim(t *testing.T) {
+	h := newFloorHarness(t)
+	batches := []replication.RelationMutationBatch{{
+		Relation: 1,
+		Mutations: []replication.Mutation{{
+			Kind: replication.MutationPut, Key: []byte("lane"), Value: []byte(`{"k":"lane"}`),
+		}},
+	}}
+	timedID := transactionCodecID(10)
+	timed := fusedTargetControl(t, h.fixture, timedID, distributedtxn.ReplicatedApplySingleTarget, 1, batches)
+	timed.BeginWall = h.tick()
+	command := transactionCompletionCommand(t, h.fixture.binding, timed, batches)
+	h.mustApply(command)
+	h.churnUntilReclaimed(timedID, 0xa0)
+	if code, result := h.run(command); code != ResultTransactionReclaimed || result.RevisionValid {
+		t.Fatalf("direct replay after reclaim: code=%d result=%+v", code, result)
+	}
+	if h.controlFound(distributedtxn.ReplicatedRoleTarget, timedID) {
+		t.Fatal("refused direct replay recreated its control")
+	}
+
+	laneID := transactionCodecID(11)
+	lane := transactionCompletionCommand(t, h.fixture.binding,
+		fusedTargetControl(t, h.fixture, laneID, distributedtxn.ReplicatedApplySingleTarget, 1, batches), batches)
+	h.mustApply(lane)
+	h.churnUntilReclaimed(laneID, 0xc0)
+	if code, _ := h.run(lane); code != ResultApplied {
+		t.Fatalf("lane replay after reclaim = %d; the lane gap is closed, update this test", code)
+	}
+}

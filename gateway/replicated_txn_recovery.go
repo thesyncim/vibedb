@@ -179,7 +179,7 @@ func (s *ReplicatedShardParticipantStore) settleRecord(
 	commit := record.Status == txnRecordCommitted
 	var joined error
 	for _, group := range record.Participants {
-		if err := s.resolveTargetByID(ctx, group, id, record.CommitTS, commit); err != nil {
+		if err := s.resolveTargetByID(ctx, group, id, record.CommitTS, commit, record.BeginWall); err != nil {
 			joined = errors.Join(joined, err)
 		}
 	}

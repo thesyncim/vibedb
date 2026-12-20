@@ -44,11 +44,11 @@ func TestLiveRF3InteractiveRecordLifecycle(t *testing.T) {
 
 	// Commit path: begin, heartbeat, a refused live push, commit, retire.
 	id := store.deriveTxnID(1)
-	rev, err := store.beginTxnRecord(ctx, anchor, id, participants, 5*time.Second)
+	rev, err := store.beginTxnRecord(ctx, anchor, id, participants, 5*time.Second, txnRecordTestBegin)
 	if err != nil || rev != 1 {
 		t.Fatalf("begin rev=%d err=%v", rev, err)
 	}
-	if again, err := store.beginTxnRecord(ctx, anchor, id, participants, 5*time.Second); err != nil || again != 1 {
+	if again, err := store.beginTxnRecord(ctx, anchor, id, participants, 5*time.Second, txnRecordTestBegin); err != nil || again != 1 {
 		t.Fatalf("duplicate begin rev=%d err=%v", again, err)
 	}
 	state, err := store.lookupTxnRecord(ctx, anchor, id, len(participants), nil)
@@ -105,7 +105,7 @@ func TestLiveRF3InteractiveRecordLifecycle(t *testing.T) {
 	other := newLiveRF3RecordStore(t, h)
 	pushed := store.deriveTxnID(2)
 	const lease = 200 * time.Millisecond
-	if rev, err = store.beginTxnRecord(ctx, anchor, pushed, participants, lease); err != nil || rev != 1 {
+	if rev, err = store.beginTxnRecord(ctx, anchor, pushed, participants, lease, txnRecordTestBegin); err != nil || rev != 1 {
 		t.Fatalf("begin pushed rev=%d err=%v", rev, err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
@@ -138,7 +138,7 @@ func TestLiveRF3InteractiveRecordLifecycle(t *testing.T) {
 	// A paged scan of the anchor reports live interactive records; a retired
 	// record keeps only its retirement summary and is not reported.
 	open := store.deriveTxnID(5)
-	if _, err := store.beginTxnRecord(ctx, anchor, open, participants, 5*time.Second); err != nil {
+	if _, err := store.beginTxnRecord(ctx, anchor, open, participants, 5*time.Second, txnRecordTestBegin); err != nil {
 		t.Fatalf("begin open: %v", err)
 	}
 	seenOpen, seenRetired := 0, 0
@@ -168,14 +168,14 @@ func TestLiveRF3InteractiveRecordLifecycle(t *testing.T) {
 	// absent target, and a commit of an absent target under a committed
 	// record counts as released and reclaimed.
 	absent := other.deriveTxnID(3)
-	if err := other.resolveTargetByID(ctx, h.rightGroup, absent, hlc.Timestamp{}, false); err != nil {
+	if err := other.resolveTargetByID(ctx, h.rightGroup, absent, hlc.Timestamp{}, false, txnRecordTestBegin); err != nil {
 		t.Fatalf("cold abort of an absent target: %v", err)
 	}
 	if record, found, err := other.readTargetRecovery(ctx, h.holder.Current(), h.rightGroup, absent); err != nil || !found ||
 		record.State != uint8(distributedtxn.TargetReleased) {
 		t.Fatalf("abort fence %+v found=%v err=%v", record, found, err)
 	}
-	if err := other.resolveTargetByID(ctx, h.rightGroup, other.deriveTxnID(4), commitTS, true); err != nil {
+	if err := other.resolveTargetByID(ctx, h.rightGroup, other.deriveTxnID(4), commitTS, true, txnRecordTestBegin); err != nil {
 		t.Fatalf("cold commit of an absent target: %v", err)
 	}
 }
@@ -621,3 +621,6 @@ func TestLiveRF3AnchorTouchSettlesLostRecord(t *testing.T) {
 		t.Fatal("the touch ran the all-group scan pass")
 	}
 }
+
+// txnRecordTestBegin is the begin wall the record tests' transactions carry.
+var txnRecordTestBegin = time.Now().UnixNano()

@@ -92,6 +92,13 @@ func OpenTransactionCompletionResult(
 		result.RevisionValid != (result.Revision != 0) {
 		return TransactionCompletionResult{}, ErrCompletionCorrupt
 	}
+	if resultCode == ResultTransactionReclaimed {
+		if result.RevisionValid || result.AffectedRowsValid ||
+			!transactionOperationCanCreate(result.Operation) {
+			return TransactionCompletionResult{}, ErrCompletionCorrupt
+		}
+		return result, nil
+	}
 	if resultCode == ResultStaleFence {
 		if result.AffectedRowsValid {
 			return TransactionCompletionResult{}, ErrCompletionCorrupt
@@ -142,6 +149,10 @@ func transactionCompletionTimestampOperation(operation distributedtxn.Replicated
 }
 
 func transactionCompletionTimestampValid(resultCode uint32, result TransactionCompletionResult) bool {
+	if resultCode == ResultTransactionReclaimed {
+		// The timestamp is the reclaim floor that refused the creation.
+		return result.Timestamp.WallTime > 0 && result.Timestamp.Logical == 0
+	}
 	if result.Timestamp.IsEmpty() {
 		// A yes vote and a commit decision always carry their timestamp.
 		return resultCode != ResultApplied ||
@@ -153,6 +164,21 @@ func transactionCompletionTimestampValid(resultCode uint32, result TransactionCo
 	return resultCode == ResultApplied && (prepare || commit) &&
 		transactionTimestampValid(result.Timestamp) &&
 		(result.Operation != distributedtxn.ReplicatedRetireCoordinator || result.AffectedRowsValid)
+}
+
+// transactionOperationCanCreate reports the operations that can create a
+// control, the only ones the reclaim floor can refuse.
+func transactionOperationCanCreate(operation distributedtxn.ReplicatedOperation) bool {
+	switch operation {
+	case distributedtxn.ReplicatedBeginPrepareCoordinator,
+		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
+		distributedtxn.ReplicatedBeginInteractiveCoordinator,
+		distributedtxn.ReplicatedStagePrepareTarget,
+		distributedtxn.ReplicatedStagePrepareTargetPage,
+		distributedtxn.ReplicatedApplySingleTarget:
+		return true
+	}
+	return false
 }
 
 func transactionOperationCanRejectPrepare(
@@ -196,6 +222,26 @@ func (m *Machine) lookupTransactionCompletionAtSnapshot(
 		return CompletionLookup{}, m.fail(err)
 	}
 	if !found {
+		if code, settled := m.transactionCreationBelowFloor(transaction); settled {
+			// The floor refused this creation, or would refuse it now. A
+			// fence below it holds without a witness and settles as
+			// applied at revision 1; any other creation settles as
+			// reclaimed. Neither persisted a row.
+			control := TransactionControl{LastAppliedIndex: m.state.Applied}
+			if code == ResultApplied {
+				control.Revision = 1
+			}
+			completion, appendErr := m.appendTransactionCompletion(
+				completionScratch[:0], command, transaction, control, code, false,
+			)
+			if appendErr != nil {
+				return CompletionLookup{}, m.fail(appendErr)
+			}
+			key := SessionKey(command.AuthorityClass, command.Tenant, command.ClientID)
+			return CompletionLookup{
+				Key: key, Bytes: completion, AppliedSequence: m.state.Applied,
+			}, nil
+		}
 		if m.mutableBindingMatchesState(command, m.state) {
 			return CompletionLookup{}, ErrCompletionNotFound
 		}
@@ -244,6 +290,31 @@ func (m *Machine) lookupTransactionCompletionAtSnapshot(
 	return CompletionLookup{
 		Key: key, Bytes: completion, AppliedSequence: settlementControl.LastAppliedIndex,
 	}, nil
+}
+
+// transactionCreationBelowFloor reports whether a command whose control is
+// absent is a creation the reclaim floor refuses, and the result it settles
+// with. The floor only rises, so the answer never changes once true.
+func (m *Machine) transactionCreationBelowFloor(
+	transaction distributedtxn.ReplicatedCommandView,
+) (uint32, bool) {
+	command := transaction.Command()
+	fence := command.Operation == distributedtxn.ReplicatedAbortReleaseTarget &&
+		command.ExpectedRevision == 0
+	creation := transactionOperationCanCreate(command.Operation) &&
+		(command.Operation != distributedtxn.ReplicatedStagePrepareTarget || !command.Page.Paged) &&
+		(command.Operation != distributedtxn.ReplicatedStagePrepareTargetPage || command.Page.Index == 0)
+	if !fence && !creation {
+		return 0, false
+	}
+	if command.Operation == distributedtxn.ReplicatedApplySingleTarget && command.BeginWall == 0 ||
+		command.BeginWall >= m.state.TransactionReclaimFloor {
+		return 0, false
+	}
+	if fence {
+		return ResultApplied, true
+	}
+	return ResultTransactionReclaimed, true
 }
 
 func transactionCompletionDisposition(
@@ -669,7 +740,7 @@ func (m *Machine) appendTransactionCompletion(
 	if resultCode != ResultApplied && !transactionRejectedVote(resultCode) &&
 		resultCode != ResultWrongShard && resultCode != ResultIntentBusy &&
 		resultCode != ResultTransactionConflict &&
-		resultCode != ResultStaleFence {
+		resultCode != ResultStaleFence && resultCode != ResultTransactionReclaimed {
 		return dst, ErrCompletionCorrupt
 	}
 	var result [transactionCompletionResultBytes]byte
@@ -691,6 +762,9 @@ func (m *Machine) appendTransactionCompletion(
 			result[2] |= transactionCompletionAffectedRows
 			binary.LittleEndian.PutUint64(result[16:24], uint64(control.AffectedRows))
 		}
+	}
+	if resultCode == ResultTransactionReclaimed {
+		putTransactionTimestamp(result[24:36], hlc.Timestamp{WallTime: m.state.TransactionReclaimFloor})
 	}
 	if exact && resultCode == ResultApplied {
 		prepare, commit := transactionCompletionTimestampOperation(transaction.Operation)

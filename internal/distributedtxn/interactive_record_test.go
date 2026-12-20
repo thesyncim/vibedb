@@ -40,7 +40,7 @@ func TestInteractiveCoordinatorCodesAreFrozen(t *testing.T) {
 			ReplicatedBeginInteractiveCoordinator, ReplicatedHeartbeatInteractiveCoordinator,
 			ReplicatedPushAbortCoordinator, ReplicatedPayloadInteractiveCoordinator)
 	}
-	if MaxInteractiveCoordinatorRecordBytes != MaxReplicatedCommandBytes-172 {
+	if MaxInteractiveCoordinatorRecordBytes != MaxReplicatedCommandBytes-180 {
 		t.Fatalf("interactive record bound %d", MaxInteractiveCoordinatorRecordBytes)
 	}
 }

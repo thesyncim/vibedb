@@ -837,11 +837,11 @@ func TestManifestSegmentSequenceFollowsStrictIdentityBoundary(t *testing.T) {
 }
 
 func TestFusedReplicatedCommandExactMaximum(t *testing.T) {
-	const want = 985376
+	const want = 985384
 	if MaxReplicatedCommandBytes != want {
 		t.Fatalf("max replicated command=%d want=%d", MaxReplicatedCommandBytes, want)
 	}
-	const singleTargetWant = 2220
+	const singleTargetWant = 2228
 	if MaxSingleTargetControlBytes != singleTargetWant {
 		t.Fatalf(
 			"max single-participant control=%d want=%d",

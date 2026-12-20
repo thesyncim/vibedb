@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -254,6 +255,7 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		if err != nil {
 			return DurableRequestTerminalResult{}, err
 		}
+		progress.beginWall = recovered.BeginWall
 		if recovered.CoordinatorDecision == distributedtxn.CoordinatorCommitted {
 			// The decision is durable: every later wave carries the commit
 			// timestamp the coordinator group recorded, never a recomputed one.
@@ -488,6 +490,7 @@ func (progress *durableDistributedProgress) prepare(
 			Operation:   distributedtxn.ReplicatedStagePrepareTarget,
 			ID:          progress.execution.Recipe.Identity.ID,
 			PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
+			BeginWall:   progress.beginWall,
 			Target:      progress.targetStage(logical, coordinatorRoute, uint32(ordinal)),
 		}
 		if first {
@@ -500,11 +503,14 @@ func (progress *durableDistributedProgress) prepare(
 				switch code {
 				case replicatedstate.ResultApplied:
 					return progress.state.notePrepare(value.Timestamp)
-				case replicatedstate.ResultIndexConflict, replicatedstate.ResultWrongShard:
+				case replicatedstate.ResultIndexConflict, replicatedstate.ResultWrongShard,
+					replicatedstate.ResultTransactionReclaimed:
 					// A wrong-shard vote is a group that no longer owns the
 					// wave's keys: a split moved them to a child after the wave
 					// was sealed. The group kept only a vote witness and wrote
-					// nothing, so the request takes the abort branch.
+					// nothing, so the request takes the abort branch. A
+					// reclaimed refusal is a group that reclaimed controls newer
+					// than this begin: it recorded nothing and votes no.
 					progress.state.conflict = true
 					return nil
 				default:
@@ -749,6 +755,7 @@ func (progress *durableDistributedProgress) finish(
 				Operation: distributedtxn.ReplicatedAbortReleaseTarget,
 				ID:        progress.execution.Recipe.Identity.ID, ExpectedRevision: 0,
 				PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
+				BeginWall:   progress.beginWall,
 				Target: distributedtxn.TransactionTargetStage{
 					CoordinatorGroup:            distributedtxn.ID(coordinatorRoute.Group.GroupID),
 					CoordinatorShardIncarnation: distributedtxn.ID(coordinatorRoute.Group.ShardIncarnation),
@@ -890,6 +897,12 @@ type durableDistributedProgress struct {
 	// nextObservation is the head and build state the previous wave's
 	// verified cleanup left for the next ordinal.
 	nextObservation *DurableRequestPayloadObservation
+	// beginWall is the transaction's begin wall: the one its coordinator
+	// begin carried, from the staged wave or the recovered coordinator.
+	// Every participant stage and abort fence carries the same wall, so a
+	// fence never names a begin below its target's and a rebuilt wave keeps
+	// its staged bytes.
+	beginWall int64
 }
 
 func (progress *durableDistributedProgress) measureManifest(
@@ -955,11 +968,17 @@ func (progress *durableDistributedProgress) beginManifest(
 		if err != nil {
 			return err
 		}
+		if progress.beginWall <= 0 {
+			// A staged begin wins over this rebuild, and its settlement
+			// adopts the staged wall (command's Settle).
+			progress.beginWall = time.Now().UnixNano()
+		}
 		control := distributedtxn.ReplicatedCommand{
 			Role:        distributedtxn.ReplicatedRoleCoordinator,
 			Operation:   distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 			ID:          progress.execution.Recipe.Identity.ID,
 			PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator,
+			BeginWall:   progress.beginWall,
 			Payload:     append(record, initial...),
 			Target: progress.targetStage(coordinator, coordinatorRoute,
 				progress.execution.Recipe.Identity.CoordinatorOrdinal),
@@ -1172,6 +1191,14 @@ func (progress *durableDistributedProgress) command(
 		if decodeErr != nil {
 			return 0, nil, decodeErr
 		}
+		if control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator {
+			// The staged begin, not this rebuild's, is the transaction's.
+			staged, beginErr := durableProposalBeginWall(proposal)
+			if beginErr != nil {
+				return 0, nil, beginErr
+			}
+			progress.beginWall = staged
+		}
 		if code == replicatedstate.ResultStaleFence {
 			// A topology step applied between the wave's admission and its
 			// apply. The group recorded nothing for the wave; the next
@@ -1290,6 +1317,20 @@ func (runner *DurableRequestDistributedRunner) openProgress(
 		return requestledger.HeadRecord{}, requestledger.ContinuationRecord{}, err
 	}
 	return cut.Head, cut.Continuation, nil
+}
+
+// durableProposalBeginWall reads the begin wall of a staged transaction
+// command.
+func durableProposalBeginWall(proposal []byte) (int64, error) {
+	command, err := replication.OpenCommand(proposal)
+	if err != nil {
+		return 0, err
+	}
+	view, err := distributedtxn.OpenReplicatedCommand(command.TransactionBytes())
+	if err != nil {
+		return 0, err
+	}
+	return view.Command().BeginWall, nil
 }
 
 func durableDistributedCompletion(

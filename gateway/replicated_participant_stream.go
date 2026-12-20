@@ -576,6 +576,7 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 		ControllerEpoch:    1,
 		ExecutionPinDigest: s.deriveExecutionPinDigest(id),
+		BeginWall:          txnBeginWall(readTS, commitTS),
 		Target: distributedtxn.TransactionTargetStage{
 			CoordinatorGroup:            distributedtxn.ID(coordinator.Group.GroupID),
 			CoordinatorShardIncarnation: distributedtxn.ID(coordinator.Group.ShardIncarnation),
@@ -786,7 +787,7 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 				return validated, ErrReplicatedTransaction
 			}
 			id := readValidatePageID(baseID, first+validated)
-			retry, err := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bits, chunkPages[validated])
+			retry, err := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bits, chunkPages[validated], txnBeginWall(readTS, hlc.Timestamp{}))
 			if err != nil {
 				return validated, err
 			}

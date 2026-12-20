@@ -64,6 +64,7 @@ func (m *Machine) planInteractiveCoordinatorBegin(
 		ID: control.ID, Role: control.Role, State: uint8(distributedtxn.CoordinatorStaging),
 		Revision: 1, PayloadKind: control.PayloadKind,
 		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
+		BeginWall:     control.BeginWall,
 		PayloadDigest: digest, PayloadBytes: uint64(len(stored)),
 		PayloadCount:     uint64(record.ParticipantCount()),
 		CoordinatorGroup: command.GroupID, CoordinatorShardIncarnation: command.ShardIncarnation,

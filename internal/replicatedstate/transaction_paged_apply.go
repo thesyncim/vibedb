@@ -102,6 +102,7 @@ func (m *Machine) planTargetStagePage(
 			State:              uint8(distributedtxn.TargetStaged),
 			ControllerEpoch:    control.ControllerEpoch,
 			ExecutionPinDigest: control.ExecutionPinDigest,
+			BeginWall:          control.BeginWall,
 			PayloadKind:        control.PayloadKind,
 			PayloadDigest:      control.Target.MutationDigest,
 			CoordinatorGroup:   replication.ID128(control.Target.CoordinatorGroup),

@@ -24,7 +24,9 @@ func validatedStateSize(state State) (int, error) {
 // the longest populated extension determines the unique canonical geometry.
 func stateEncodingHeader(state State) int {
 	headerBytes := stateHeaderBytes
-	if state.ExecutionSessionLapseCount != 0 {
+	if state.TransactionReclaimFloor != 0 {
+		headerBytes = stateReclaimFloorHeaderBytes
+	} else if state.ExecutionSessionLapseCount != 0 {
 		headerBytes = stateExecutionSessionHeaderBytes
 	} else if stateHasTransitionRefusal(state) {
 		headerBytes = stateRefusalHeaderBytes

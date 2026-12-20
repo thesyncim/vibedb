@@ -1043,7 +1043,8 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 			transactionPlan.command.resultCode != ResultTransactionConflict &&
 			!transactionRejectedVote(transactionPlan.command.resultCode) &&
 			transactionPlan.command.resultCode != ResultWrongShard &&
-			transactionPlan.command.resultCode != ResultIntentBusy {
+			transactionPlan.command.resultCode != ResultIntentBusy &&
+			transactionPlan.command.resultCode != ResultTransactionReclaimed {
 			return ErrAdmissionBound
 		}
 		next, stateErr := m.hypotheticalTransactionState(command, transactionPlan)
@@ -1249,9 +1250,10 @@ func (m *Machine) nextState(meta raftmodel.ApplyMeta, kind RecordKind, digest [3
 		RelationPlacementDigest:    m.state.RelationPlacementDigest,
 		FenceOriginDigest:          m.state.FenceOriginDigest, FenceApplied: m.state.FenceApplied,
 		HistoricalFenceCount: m.state.HistoricalFenceCount, HistoricalFenceSlots: m.state.HistoricalFenceSlots,
-		UnfencedSessionSlots: m.state.UnfencedSessionSlots,
-		TransitionRefusal:    m.state.TransitionRefusal,
-		CommitClock:          entryCommitClock(m.state.CommitClock, meta),
+		UnfencedSessionSlots:    m.state.UnfencedSessionSlots,
+		TransitionRefusal:       m.state.TransitionRefusal,
+		CommitClock:             entryCommitClock(m.state.CommitClock, meta),
+		TransactionReclaimFloor: m.state.TransactionReclaimFloor,
 	}
 }
 

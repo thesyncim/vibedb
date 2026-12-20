@@ -73,12 +73,12 @@ This estimates how many writes of that size can remain open together.
 | Two-target gateway test | Bytes |
 | --- | ---: |
 | Plan with all target mutations | 1,670 |
-| Largest wave command for this request | 880 |
+| Largest wave command for this request | 888 |
 | Head, open-request record and fixed rows | 8,767 |
-| Total held from Create to Terminal | 11,317 |
+| Total held from Create to Terminal | 11,325 |
 
 The development budget leaves 56 MiB after the cleanup reserve. That fits
-5,188 such requests, as checked by
+5,184 such requests, as checked by
 `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic`. Real waves
 include one target's mutations, intent scopes and up to 15 manifest segments.
 Use the request's largest command rather than charging the full 16 MiB ceiling.

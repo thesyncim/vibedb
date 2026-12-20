@@ -429,6 +429,8 @@ func (service *DurableRequestService) abortStuckParticipants(
 			ID:               execution.Recipe.Identity.ID,
 			ExpectedRevision: 0,
 			PayloadKind:      distributedtxn.ReplicatedPayloadTargetStage,
+			// The coordinator's begin is every participant stage's.
+			BeginWall: record.BeginWall,
 			Target: distributedtxn.TransactionTargetStage{
 				CoordinatorGroup:            distributedtxn.ID(coordRoute.Group.GroupID),
 				CoordinatorShardIncarnation: distributedtxn.ID(coordRoute.Group.ShardIncarnation),

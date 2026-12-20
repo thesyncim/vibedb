@@ -745,6 +745,17 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 	return g
 }
 
+// txnBeginWall is the begin wall an interactive transaction's creating
+// commands carry: its read timestamp's wall, falling back to the commit
+// timestamp's. It is fixed for the transaction, so every retry of one of its
+// commands keeps the same bytes and the same command digest.
+func txnBeginWall(readTS, commitTS hlc.Timestamp) int64 {
+	if readTS.WallTime > 0 {
+		return readTS.WallTime
+	}
+	return max(commitTS.WallTime, 0)
+}
+
 func (s *ReplicatedShardParticipantStore) nowNano() int64 {
 	if s != nil && s.nowFn != nil {
 		return s.nowFn().UnixNano()
@@ -2776,6 +2787,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
+			BeginWall:          txnBeginWall(readTS, commitTS),
 			Target: distributedtxn.TransactionTargetStage{
 				CoordinatorGroup:            distributedtxn.ID(coordinator.Group.GroupID),
 				CoordinatorShardIncarnation: distributedtxn.ID(coordinator.Group.ShardIncarnation),
@@ -2945,6 +2957,12 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				Key:        bytes.Clone(intents[0].Key),
 				ConflictTS: commitTS,
 			}
+		case replicatedstate.ResultTransactionReclaimed:
+			// The group reclaimed controls newer than this transaction's
+			// begin: it cannot prove the ID was never used, so the
+			// transaction retries with a fresh begin.
+			abortLocalStage()
+			return distributedtxn.ErrSerializationFailure
 		case replicatedstate.ResultKeyExists:
 			abortLocalStage()
 			if meta.hasObservedAbsentPut {
@@ -3079,7 +3097,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		refreshed := false
 		for ; validated < len(pages); validated++ {
 			id := readValidatePageID(baseID, validated)
-			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bucketBits, pages[validated])
+			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bucketBits, pages[validated], txnBeginWall(readTS, hlc.Timestamp{}))
 			if pageErr != nil {
 				return pageErr
 			}
@@ -3124,6 +3142,7 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 	scopes []distributedtxn.IntentScope,
 	bucketBits uint8,
 	batches []replication.RelationMutationBatch,
+	beginWall int64,
 ) (bool, error) {
 	pinDigest := s.deriveExecutionPinDigest(id)
 	{
@@ -3139,6 +3158,7 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 			PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
+			BeginWall:          beginWall,
 			Target: distributedtxn.TransactionTargetStage{
 				CoordinatorGroup:            distributedtxn.ID(route.Group.GroupID),
 				CoordinatorShardIncarnation: distributedtxn.ID(route.Group.ShardIncarnation),
@@ -3174,6 +3194,7 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 		case replicatedstate.ResultIntentBusy,
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict,
+			replicatedstate.ResultTransactionReclaimed,
 			replicatedstate.ResultWrongShard:
 			return false, distributedtxn.ErrSerializationFailure
 		default:
@@ -3234,7 +3255,10 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 		}
 	}
 
-	return s.resolveTarget(authCtx, g, groupID, txnID, true, staged, s.deriveTxnID(txnID), commitTS, commit)
+	// A fence for an absent target needs a begin wall no lower than the
+	// transaction's: the staged or decided commit timestamp is one.
+	fenceBegin := cmp.Or(stagedCommitTS(staged), commitTS).WallTime
+	return s.resolveTarget(authCtx, g, groupID, txnID, true, staged, s.deriveTxnID(txnID), commitTS, commit, fenceBegin)
 }
 
 // resolveTargetByID releases the target id on groupID from a durable
@@ -3258,6 +3282,7 @@ func (s *ReplicatedShardParticipantStore) resolveTargetByID(
 	id distributedtxn.ID,
 	commitTS hlc.Timestamp,
 	commit bool,
+	beginWall int64,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -3266,7 +3291,7 @@ func (s *ReplicatedShardParticipantStore) resolveTargetByID(
 	if err != nil {
 		return err
 	}
-	return s.resolveTarget(authCtx, s.getOrCreateGroup(groupID), groupID, 0, false, nil, id, commitTS, commit)
+	return s.resolveTarget(authCtx, s.getOrCreateGroup(groupID), groupID, 0, false, nil, id, commitTS, commit, beginWall)
 }
 
 // resolveTarget releases target id on groupID. local reports that txnID is
@@ -3282,14 +3307,15 @@ func (s *ReplicatedShardParticipantStore) resolveTarget(
 	id distributedtxn.ID,
 	commitTS hlc.Timestamp,
 	commit bool,
+	fenceBegin int64,
 ) error {
 	if staged != nil {
-		return s.resolveTargetOnce(authCtx, g, groupID, txnID, local, staged, id, commitTS, commit)
+		return s.resolveTargetOnce(authCtx, g, groupID, txnID, local, staged, id, commitTS, commit, fenceBegin)
 	}
 	// A replacement gateway knows the decision but has no local stage.
 	// Retry from a fresh durable target read, never from an assumed page.
 	return s.executor.retryDecidedRelease(authCtx, func(ctx context.Context) error {
-		return s.resolveTargetOnce(ctx, g, groupID, txnID, local, nil, id, commitTS, commit)
+		return s.resolveTargetOnce(ctx, g, groupID, txnID, local, nil, id, commitTS, commit, fenceBegin)
 	})
 }
 
@@ -3344,6 +3370,7 @@ func (s *ReplicatedShardParticipantStore) resolveTargetOnce(
 	id distributedtxn.ID,
 	commitTS hlc.Timestamp,
 	commit bool,
+	fenceBegin int64,
 ) error {
 	op := distributedtxn.ReplicatedApplyReleaseTarget
 	if !commit {
@@ -3372,6 +3399,7 @@ func (s *ReplicatedShardParticipantStore) resolveTargetOnce(
 		base := distributedtxn.ReplicatedCommand{
 			Role: distributedtxn.ReplicatedRoleTarget, ID: id,
 			ControllerEpoch: 1, ExecutionPinDigest: pinDigest,
+			BeginWall: max(fenceBegin, 0),
 		}
 		if commit {
 			base.CommitTimestamp = commitTS
@@ -3671,6 +3699,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
+			BeginWall:          txnBeginWall(readTS, commitTS),
 			Target: distributedtxn.TransactionTargetStage{
 				CoordinatorGroup:            distributedtxn.ID(route.Group.GroupID),
 				CoordinatorShardIncarnation: distributedtxn.ID(route.Group.ShardIncarnation),
@@ -3780,6 +3809,14 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		case replicatedstate.ResultUniqueIndexViolation,
 			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
 			return replicatedParticipantDataRefusalForIntents(code, snap, intents)
+		case replicatedstate.ResultTransactionReclaimed:
+			if proposal.Retries > 0 {
+				// An earlier attempt may have applied and been reclaimed
+				// since: the outcome is unknown.
+				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, ErrReplicatedTransaction)
+			}
+			// The only attempt was refused and recorded nothing.
+			return distributedtxn.ErrSerializationFailure
 		default:
 			return fmt.Errorf("%w: unexpected single-group commit result code %d", ErrReplicatedTransaction, code)
 		}
