@@ -242,6 +242,13 @@ state rather than by timestamp:
   range are one contiguous seek. A row key longer than 221 bytes keeps
   its first 221 bytes and adds its SHA-256, so intent keys fit the
   store's 256-byte bound and still seek by range.
+- The gateway builds the checks in bounded memory. It visits the read
+  log once and sends each row inside a span to an external sort that
+  keeps one 4 MiB run in heap and spills sorted runs to a scratch file.
+  Checks are cut while the runs merge, and each row is folded into its
+  check's digest, so no row list is held. Spans are ordered by table and
+  lower bound, so every build yields the same commands and a retry
+  resumes by command number.
 - A check expects at most 1,024 rows, and a command carries at most 64
   checks, so one command's apply work is bounded. Two-phase commit
   applies the checks after its intents are staged, so a span split into
