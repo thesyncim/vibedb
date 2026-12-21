@@ -138,13 +138,13 @@ func (e *Executor) fanoutRepartitionGrouped(
 	inputKey := exchange.Key{Operation: operation, Stage: 1, Attempt: 1}
 	outputKey := exchange.Key{Operation: operation, Stage: 2, Attempt: 1}
 	input, err := newExchangeStage(
-		e.client, pl.calls, inputKey, limits.input, profile.GlobalDeadline, profile.MaxConcurrency,
+		e.client, pl.calls, inputKey, limits.input, profile.leaseBound(), profile.MaxConcurrency,
 	)
 	if err != nil {
 		return nil, err
 	}
 	output, err := newExchangeStage(
-		e.client, pl.calls, outputKey, limits.output, profile.GlobalDeadline, profile.MaxConcurrency,
+		e.client, pl.calls, outputKey, limits.output, profile.leaseBound(), profile.MaxConcurrency,
 	)
 	if err != nil {
 		return nil, err

@@ -122,6 +122,17 @@ type Profile struct {
 	PerShardDeadline time.Duration
 }
 
+// leaseBound is how long shard state that outlives a lost gateway may live:
+// a read fence or an exchange mailbox. It is the operation deadline, but
+// never more than the default one, so a statement without a deadline cannot
+// leave state behind for longer.
+func (p Profile) leaseBound() time.Duration {
+	if p.GlobalDeadline <= 0 || p.GlobalDeadline > defaultGlobalDeadline {
+		return defaultGlobalDeadline
+	}
+	return p.GlobalDeadline
+}
+
 // mutationReadPolicy is the policy carried by writes and by the reads a write
 // issues internally (index maintenance, recovery, backfill). ReadFollower is a
 // standalone-read contract only: a write and its reads always go to the
