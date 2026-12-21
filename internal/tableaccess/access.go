@@ -53,7 +53,9 @@ var ErrStop = errors.New("tableaccess: stop scan")
 type Reader interface {
 	// Get looks up keys and appends each found row to dst, in key order of
 	// the request. found[i] reports whether keys[i] exists; len(found) must
-	// equal len(keys).
+	// equal len(keys). Rows may be lent by the backend: they stay valid
+	// while the reader's snapshot is open and, in a Txn, until the next
+	// write through it. Reset dst before reusing it with another reader.
 	Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error
 	// Scan delivers every row inside span in batches of at most batchRows
 	// (DefaultBatchRows when zero). Rows arrive in key order when Ordered

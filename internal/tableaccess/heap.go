@@ -2,6 +2,7 @@ package tableaccess
 
 import (
 	"context"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
@@ -16,6 +17,7 @@ type HeapReader struct {
 
 	// Scan state, reused so a warmed Scan allocates nothing.
 	visit     func(key string, value vibejson.RawValue) bool
+	visitHeap func(id uint32, chunk *store.Chunk) bool
 	span      Span
 	bounded   bool
 	rows      int
@@ -30,6 +32,7 @@ type HeapReader struct {
 func NewHeapReader(snap store.Snapshot) *HeapReader {
 	r := &HeapReader{snap: snap}
 	r.visit = r.visitRow
+	r.visitHeap = r.visitChunk
 	return r
 }
 
@@ -38,6 +41,9 @@ func (r *HeapReader) Reset(snap store.Snapshot) { r.snap = snap }
 
 func (r *HeapReader) Ordered() bool { return false }
 
+// lends reports that Get and Scan hand out views rather than copies.
+func (r *HeapReader) lends() bool { return true }
+
 func (r *HeapReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
 	for i, key := range keys {
 		if i&255 == 0 {
@@ -45,18 +51,12 @@ func (r *HeapReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, foun
 				return err
 			}
 		}
-		mark := len(dst.data)
-		dst.data = append(dst.data, key...)
-		keyEnd := len(dst.data)
-		data, ok := r.snap.AppendRaw(dst.data, byteview.String(key))
-		if !ok {
-			dst.data = dst.data[:mark]
-			found[i] = false
-			continue
+		raw, ok := r.snap.GetRaw(byteview.String(key))
+		found[i] = ok
+		if ok {
+			// The snapshot is immutable: lend the row instead of copying it.
+			dst.appendBorrowed(key, raw.Src)
 		}
-		dst.data = data
-		dst.ends = append(dst.ends, uint32(keyEnd), uint32(len(dst.data)))
-		found[i] = true
 	}
 	return nil
 }
@@ -69,10 +69,17 @@ func (r *HeapReader) Scan(ctx context.Context, span Span, batchRows int, sink Si
 	r.bounded = span.Lower != nil || span.Upper != nil
 	r.rows = 0
 	r.batch.Reset()
-	if cap(r.batch.views) < 2*batchRows {
-		r.batch.views = make([][]byte, 0, 2*batchRows)
+	if r.bounded {
+		if cap(r.batch.views) < 2*batchRows {
+			r.batch.views = make([][]byte, 0, 2*batchRows)
+		}
+		r.snap.Range(r.visit)
+	} else {
+		if cap(r.batch.views) < 2*batchRows {
+			r.batch.views = make([][]byte, 0, 2*batchRows)
+		}
+		r.snap.EachChunk(r.visitHeap)
 	}
-	r.snap.Range(r.visit)
 	err := r.err
 	if err == nil && r.batch.Len() > 0 {
 		err = sink(&r.batch)
@@ -122,4 +129,28 @@ func (w *HeapWriter) Put(_ context.Context, key, doc []byte) error {
 func (w *HeapWriter) Delete(_ context.Context, key []byte) error {
 	_, err := w.table.Delete(byteview.String(key))
 	return err
+}
+
+// visitChunk lends a chunk's live rows: the chunk loop resolves each key
+// and document view directly, with no per-row callback.
+func (r *HeapReader) visitChunk(_ uint32, chunk *store.Chunk) bool {
+	b := &r.batch
+	for live := chunk.Live; live != 0; live &= live - 1 {
+		slot := bits.TrailingZeros64(live)
+		b.views = append(b.views, byteview.Bytes(chunk.Key(slot)), chunk.Raw(slot))
+		if r.rows++; r.rows < r.batchRows {
+			continue
+		}
+		r.rows = 0
+		if err := r.ctx.Err(); err != nil {
+			r.err = err
+			return false
+		}
+		if err := r.sink(b); err != nil {
+			r.err = err
+			return false
+		}
+		b.Reset()
+	}
+	return true
 }

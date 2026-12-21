@@ -316,8 +316,15 @@ func BenchmarkScan(b *testing.B) {
 			defer closeFn()
 			r := reader()
 			ctx := context.Background()
-			var n int
-			sink := func(batch *RowBatch) error { n += batch.Len(); return nil }
+			var n, bytes int
+			// Touch every key and document, as a real consumer would.
+			sink := func(batch *RowBatch) error {
+				for i := 0; i < batch.Len(); i++ {
+					bytes += len(batch.Key(i)) + len(batch.Doc(i))
+				}
+				n += batch.Len()
+				return nil
+			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

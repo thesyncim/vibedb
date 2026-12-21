@@ -234,11 +234,19 @@ func (r *overlayReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, f
 	if r.writes.Len() == 0 {
 		return r.base.Get(ctx, keys, dst, found)
 	}
+	_, lending := r.base.(interface{ lends() bool })
 	for i, key := range keys {
 		if e, ok := r.writes.lookup(key); ok {
 			found[i] = !e.deleted
 			if !e.deleted {
-				dst.Append(key, r.writes.doc(e))
+				// Match the base's batch mode: a lending base fills dst with
+				// views, so staged rows are lent too (valid until the next
+				// write through this transaction).
+				if lending {
+					dst.appendBorrowed(key, r.writes.doc(e))
+				} else {
+					dst.Append(key, r.writes.doc(e))
+				}
 			}
 			continue
 		}
