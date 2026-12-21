@@ -1382,3 +1382,27 @@ gave these medians against the same revision.
 All samples reported 0 allocs/op and readback recorded no page reloads.
 Individual samples ranged from 0 to 2 B/op, so these runs cannot establish
 zero heap usage on every commit.
+
+### First snapshot copy on a one-bucket table
+
+A one-bucket router now stores its bucket directly. A split builds the
+radix index and a merge back to one bucket releases it. Existing snapshots
+keep their original image. Local ID zero shares an immutable membership
+bitmap. Other local IDs need a private 512-byte bitmap.
+
+Two alternating pairs of `BenchmarkResidentBucketSingleReplace` on macOS
+arm64 compared local ID zero with `0a02d8ba5`.
+
+| Per index replacement | Earlier | Direct |
+| --- | ---: | ---: |
+| Retained index bytes | 2,344 | 80 |
+| Heap bytes | 2,400 | 80 |
+| Allocations | 3 | 1 |
+| Time | 396–779 ns | 20–23 ns |
+
+The index numbers exclude the route cell and fence owned by the tree.
+On Linux arm64, allocation profiles with sampling rate 1 isolated the
+timed loop of `BenchmarkColumnarPinnedRewrite` from table setup. Total
+allocations attributed to router replacement across 4,096 commits fell
+from 2.98 KiB to 0.71 KiB. The first detached router still allocates,
+even when the benchmark rounds down to zero allocations per operation.

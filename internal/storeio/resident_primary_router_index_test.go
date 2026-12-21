@@ -203,3 +203,69 @@ func TestResidentBucketIndexPinnedTabletZero(t *testing.T) {
 		}
 	}
 }
+
+func TestResidentBucketSinglePromotion(t *testing.T) {
+	for _, local := range []uint32{0, 7, 4095} {
+		id, a := residentBucketTestEntry(t, 9, local)
+		_, b := residentBucketTestEntry(t, 9, local)
+		other, c := residentBucketTestEntry(t, 9, local^1)
+		base, err := residentBucketBuild([]residentRouteEntry{a})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(idx *residentBucketIndex, want residentRouteEntry) {
+			t.Helper()
+			got, ok := idx.lookup(id)
+			if !ok || got.cell != want.cell {
+				t.Fatal("lost original bucket")
+			}
+			set, ok := idx.tabletLocals(9)
+			if !ok || !set.contains(local) {
+				t.Fatal("missing local")
+			}
+			if _, ok := idx.tabletLocals(8); ok {
+				t.Fatal("wrong tablet")
+			}
+		}
+		next := base.replaceBucket(id, []residentRouteEntry{b})
+		check(next, b)
+		for _, expanded := range []*residentBucketIndex{base.replaceBucket(id, []residentRouteEntry{b, c}), base.replaceMany([]residentRouteEntry{a}, []residentRouteEntry{b, c})} {
+			check(expanded, b)
+			shrunk, removed := expanded.delete(other)
+			if !removed {
+				t.Fatal("missing sibling")
+			}
+			for _, one := range []*residentBucketIndex{shrunk, expanded.replaceMany([]residentRouteEntry{c}, nil)} {
+				check(one, b)
+				if one.retainedBytes() != base.retainedBytes() {
+					t.Fatal("merge retained radix path")
+				}
+			}
+			if got, ok := expanded.lookup(other); !ok || got.cell != c.cell {
+				t.Fatal("missing split bucket")
+			}
+		}
+		empty, ok := base.delete(id)
+		if !ok || empty.count != 0 || empty.hasMax {
+			t.Fatal("delete single")
+		}
+		check(base, a)
+		if _, ok := base.lookup(other); ok {
+			t.Fatal("split mutated original")
+		}
+	}
+}
+
+func BenchmarkResidentBucketSingleReplace(b *testing.B) {
+	id, a := residentBucketTestEntry(b, 0, 0)
+	_, next := residentBucketTestEntry(b, 0, 0)
+	idx, err := residentBucketBuild([]residentRouteEntry{a})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		idx = idx.replaceBucket(id, []residentRouteEntry{next})
+	}
+	b.ReportMetric(float64(idx.retainedBytes()), "retained-B")
+}

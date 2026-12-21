@@ -10,10 +10,41 @@ import (
 // 32-bit BucketID. Path-copy edits share untouched nodes and route entries.
 type residentBucketIndex struct {
 	root    *residentBucketBranch
+	single  *residentSingleBucket
 	count   int
 	maximum BucketID
 	hasMax  bool
 	bytes   int
+}
+
+// A single leaf needs no radix path. Keep the membership bitmap immutable
+// just like the radix image. The common first local ID shares one bitmap.
+type residentSingleBucket struct {
+	entry  residentRouteEntry
+	locals *residentTabletLocalSet
+}
+
+var firstResidentLocal = func() residentTabletLocalSet {
+	var set residentTabletLocalSet
+	set.words[0] = 1
+	return set
+}()
+
+func singleResidentBucket(bucket BucketID, entry residentRouteEntry) *residentBucketIndex {
+	image := new(struct {
+		index residentBucketIndex
+		one   residentSingleBucket
+	})
+	image.index = residentBucketIndex{single: &image.one, count: 1, maximum: bucket, hasMax: true, bytes: int(unsafe.Sizeof(*image))}
+	image.one.entry = entry
+	_, local, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
+	image.one.locals = &firstResidentLocal
+	if local != 0 {
+		image.one.locals = new(residentTabletLocalSet)
+		image.one.locals.words[local>>6] = uint64(1) << (local & 63)
+		image.index.bytes += int(unsafe.Sizeof(firstResidentLocal))
+	}
+	return &image.index
 }
 
 type residentBucketBranch struct {
@@ -60,6 +91,13 @@ func residentBucketNibble(bucket BucketID, depth uint8) uint8 {
 // the completed immutable image. Input order is irrelevant and duplicates are
 // rejected rather than silently replacing an entry.
 func residentBucketBuild(entries []residentRouteEntry) (*residentBucketIndex, error) {
+	if len(entries) == 1 {
+		bucket, ok := residentBucketEntryID(entries[0])
+		if !ok {
+			return nil, fmt.Errorf("%w: resident bucket entry", ErrInvalidWrite)
+		}
+		return singleResidentBucket(bucket, entries[0]), nil
+	}
 	index := &residentBucketIndex{}
 	if len(entries) == 0 {
 		return index, nil
@@ -105,6 +143,12 @@ func residentBucketBuild(entries []residentRouteEntry) (*residentBucketIndex, er
 }
 
 func (index *residentBucketIndex) lookup(bucket BucketID) (residentRouteEntry, bool) {
+	if index != nil && index.single != nil {
+		if bucket == index.maximum {
+			return index.single.entry, true
+		}
+		return residentRouteEntry{}, false
+	}
 	if index == nil || index.root == nil {
 		return residentRouteEntry{}, false
 	}
@@ -126,6 +170,12 @@ func (index *residentBucketIndex) lookup(bucket BucketID) (residentRouteEntry, b
 }
 
 func (index *residentBucketIndex) tabletLocals(tabletID uint32) (*residentTabletLocalSet, bool) {
+	if index != nil && index.single != nil {
+		if uint32(index.maximum)>>TabletLocalIdentityLocalBits == tabletID {
+			return index.single.locals, true
+		}
+		return nil, false
+	}
 	if index == nil || index.root == nil || tabletID >= TabletLocalIdentityTabletCount {
 		return nil, false
 	}
@@ -146,7 +196,7 @@ func (index *residentBucketIndex) tabletLocals(tabletID uint32) (*residentTablet
 // accounting and the tablet-local membership bitmap stay unchanged.
 func (index *residentBucketIndex) replaceBucket(old BucketID, repl []residentRouteEntry) *residentBucketIndex {
 	if len(repl) > 0 && mustResidentCellBucket(repl[0].cell) == old {
-		if len(repl) == 2 {
+		if len(repl) == 2 && index != nil && index.single == nil {
 			right := mustResidentCellBucket(repl[1].cell)
 			if right != old && right>>4 == old>>4 {
 				if prev, ok := index.lookup(old); ok && len(prev.fence) == len(repl[0].fence) {
@@ -176,8 +226,13 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 	if !ok || entryBucket != bucket {
 		return nil, fmt.Errorf("%w: resident bucket set identity", ErrInvalidWrite)
 	}
-	old, existed := index.lookup(bucket)
-	_ = old
+	if indexCount(index) == 0 || index.count == 1 && index.maximum == bucket {
+		return singleResidentBucket(bucket, entry), nil
+	}
+	if index.single != nil {
+		return residentBucketBuild([]residentRouteEntry{index.single.entry, entry})
+	}
+	_, existed := index.lookup(bucket)
 	// Within tablet zero the five upper radix levels have only
 	// one child. Copy the common spine together without retaining
 	// siblings from unrelated persistent versions.
@@ -279,6 +334,9 @@ func (index *residentBucketIndex) delete(bucket BucketID) (*residentBucketIndex,
 	if _, ok := index.lookup(bucket); !ok {
 		return index, false
 	}
+	if index.single != nil {
+		return &residentBucketIndex{}, true
+	}
 	root := residentBucketDelete(index.root, bucket, 0)
 	next := &residentBucketIndex{root: root, count: index.count - 1, maximum: index.maximum, hasMax: index.hasMax}
 	if next.count == 0 {
@@ -287,7 +345,17 @@ func (index *residentBucketIndex) delete(bucket BucketID) (*residentBucketIndex,
 		next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
 	}
 	next.bytes = residentBucketOwnedBytes(root) + int(unsafe.Sizeof(*next))
-	return next, true
+	return next.compactSingle(), true
+}
+
+// Return to the direct representation after a merge removes the last sibling.
+func (index *residentBucketIndex) compactSingle() *residentBucketIndex {
+	if index.count == 1 {
+		if entry, ok := index.lookup(index.maximum); ok {
+			return singleResidentBucket(index.maximum, entry)
+		}
+	}
+	return index
 }
 
 func residentBucketDelete(node *residentBucketBranch, bucket BucketID, depth uint8) *residentBucketBranch {
@@ -480,6 +548,11 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 			node.leaf.entry[residentBucketNibble(bucket, 7)] = residentRouteEntry{}
 		}
 	}
+	// A singleton has no radix root. Seed the private batch directly.
+	if index != nil && index.single != nil {
+		count = 0
+		edit(index.maximum, index.single.entry, true)
+	}
 	for _, entry := range old {
 		edit(mustResidentCellBucket(entry.cell), residentRouteEntry{}, false)
 	}
@@ -490,7 +563,7 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 	next := &residentBucketIndex{root: root, count: count}
 	next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
 	next.bytes = residentBucketOwnedBytes(root) + int(unsafe.Sizeof(*next))
-	return next
+	return next.compactSingle()
 }
 
 // residentBucketSettle prunes the batch's emptied private nodes and recounts
