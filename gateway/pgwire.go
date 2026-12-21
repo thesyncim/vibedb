@@ -2222,28 +2222,19 @@ func (s *postgresSession) materializeGatewayResult(result *Result, rows *pgwire.
 		materialized.Columns[i] = query.ResultColumn{Header: column.Name, Cells: cells}
 	}
 	cols := len(result.Columns)
-	if cols > 0 && len(result.TypedCells) == len(result.Rows)*cols {
-		for r := range result.Rows {
-			base := r * cols
-			for c := range cols {
-				materialized.Columns[c].Cells[r] = result.TypedCells[base+c]
-			}
+	for r, row := range result.Rows {
+		if len(row) != cols {
+			return ErrMergeSchema
 		}
-	} else {
-		for r, row := range result.Rows {
-			if len(row) != cols {
-				return ErrMergeSchema
-			}
-			for c, cell := range row {
-				if cell.Null {
-					materialized.Columns[c].Cells[r] = query.NullCell()
-				} else {
-					value, err := query.ParseJSONCell(cell.Bytes)
-					if err != nil {
-						return err
-					}
-					materialized.Columns[c].Cells[r] = value
+		for c, cell := range row {
+			if cell.Null {
+				materialized.Columns[c].Cells[r] = query.NullCell()
+			} else {
+				value, err := query.ParseJSONCell(cell.Bytes)
+				if err != nil {
+					return err
 				}
+				materialized.Columns[c].Cells[r] = value
 			}
 		}
 	}

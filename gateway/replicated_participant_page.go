@@ -104,12 +104,12 @@ func (s *ReplicatedShardParticipantStore) ScanKeyPage(ctx context.Context, group
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(scan.resp.Rows) > limit {
+	if len(scan.resp.JSONRows()) > limit {
 		return nil, nil, ErrReplicatedTransaction
 	}
-	page := make([]participantPageKey, 0, min(limit, len(scan.resp.Rows)+32))
+	page := make([]participantPageKey, 0, min(limit, len(scan.resp.JSONRows())+32))
 	last := after
-	for _, row := range scan.resp.Rows {
+	for _, row := range scan.resp.JSONRows() {
 		k, err := participantPageRow(scan.table, len(scan.pkCols), row)
 		if err != nil {
 			return nil, nil, err

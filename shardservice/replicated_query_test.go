@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -345,9 +346,16 @@ func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 		if err := EncodeResponse(&encoded, response); err != nil {
 			t.Fatal(err)
 		}
-		for _, limit := range []int{-1, 0, encoded.Len() - 1, encoded.Len(), encoded.Len() + 1} {
-			if got, want := replicatedSQLResponseFits(response, limit), limit >= encoded.Len(); got != want {
-				t.Fatalf("response %d size %d limit %d fits=%v want=%v", i, encoded.Len(), limit, got, want)
+		// The budget is the smallest admitting limit. It bounds the encoded
+		// frame from above (exactly for error frames), so an admitted
+		// response always fits.
+		budget := sort.Search(maxFrameBody+5, func(limit int) bool { return replicatedSQLResponseFits(response, limit) })
+		if budget < encoded.Len() || (response.Kind == ResponseError && budget != encoded.Len()) {
+			t.Fatalf("response %d size %d budget %d", i, encoded.Len(), budget)
+		}
+		for _, limit := range []int{-1, 0, budget - 1, budget, budget + 1} {
+			if got, want := replicatedSQLResponseFits(response, limit), limit >= budget; got != want {
+				t.Fatalf("response %d budget %d limit %d fits=%v want=%v", i, budget, limit, got, want)
 			}
 		}
 	}

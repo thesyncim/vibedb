@@ -516,11 +516,11 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 					}
 					columnsMu.Unlock()
 				}
-				if len(batch.Rows) == 0 {
+				if len(batch.JSONRows()) == 0 {
 					return nil
 				}
 				// Detach batch cells before handing rows to concurrent reducer goroutines.
-				ownedRows := appendGroupedBatch(nil, batch.Rows)
+				ownedRows := appendGroupedBatch(nil, batch.JSONRows())
 				buckets := make([][][]shardservice.Cell, partitions)
 				for _, row := range ownedRows {
 					if len(row) != len(program) {

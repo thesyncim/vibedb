@@ -101,13 +101,13 @@ func (t *inspectingShardTransport) recordResp(resp *shardservice.ShardResponse) 
 		return
 	}
 	var bytes int64
-	for _, row := range resp.Rows {
+	for _, row := range resp.JSONRows() {
 		for _, cell := range row {
 			bytes += int64(len(cell.Bytes))
 		}
 	}
 	t.cellBytes.Add(bytes)
-	t.rowCount.Add(int64(len(resp.Rows)))
+	t.rowCount.Add(int64(len(resp.JSONRows())))
 }
 
 func (t *inspectingShardTransport) Do(ctx context.Context, addr string, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {

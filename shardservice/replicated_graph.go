@@ -3,6 +3,7 @@ package shardservice
 import (
 	"context"
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/colwire"
 
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -90,16 +91,23 @@ func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.Dat
 	return fencedSQLResult{encoded: frame.encodedBuf}, nil
 }
 
-// Same framing as EncodeResponse, with no row matrix or per-ID cells.
+// Same framing as EncodeResponse, with no row matrix or builder copy: the
+// page is one opaque cell, written as the colwire v1 batch of one row and one
+// CONST string column (header, kind byte, CONST encoding, length, bytes).
 func encodeGraphRow(b, data []byte) []byte {
 	b = append(b, tagResponse, 0, 0, 0, 0, wireVersion, uint8(ResponseRows))
-	b = binary.BigEndian.AppendUint32(b, 1)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(graphColumn)))
+	b = binary.AppendUvarint(b, 1)
+	b = binary.AppendUvarint(b, uint64(len(graphColumn)))
 	b = append(b, graphColumn...)
-	b = binary.BigEndian.AppendUint32(b, graphOID)
-	b = binary.BigEndian.AppendUint32(b, 1)
-	b = append(b, 0)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(data)))
+	b = binary.AppendUvarint(b, graphOID)
+	b = append(b, rowFormOpaque)
+	b = binary.AppendUvarint(b, uint64(len(data)))
+	batchLen := 8 + 1 + 1 + uvarintWidth(uint64(len(data))) + len(data)
+	b = binary.AppendUvarint(b, uint64(batchLen))
+	b = append(b, 0)                                    // npad
+	b = append(b, colwire.Version, 0, 1, 0, 1, 0, 0, 0) // version, flags, cols=1, rows=1
+	b = append(b, 4, 0)                                 // kind STR without NULLs, CONST
+	b = binary.AppendUvarint(b, uint64(len(data)))
 	b = append(b, data...)
 	b = append(b, 0)
 	binary.BigEndian.PutUint32(b[1:5], uint32(len(b)-1))

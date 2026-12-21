@@ -31,7 +31,7 @@ import (
 
 // wireVersion is the first byte of every request and response body. A decoder
 // rejects an unknown version rather than guessing an older or newer layout.
-const wireVersion = 1
+const wireVersion = 2
 
 // TransactionOperation is the closed transaction command set. Ordinary
 // requests leave it at TransactionNone and retain their existing wire shape.
@@ -1236,8 +1236,11 @@ type ShardResponse struct {
 	// byte-for-byte unchanged on all architectures.
 	observedA observedSlotA
 
-	// Columns and Rows are set only for ResponseRows. Every row holds exactly
-	// len(Columns) cells.
+	// Columns and the rows are set only for ResponseRows and ResponseRowBatch.
+	// Rows holds legacy byte cells (opaque values such as documents and
+	// locators, or JSON spellings materialized by JSONRows); Data holds typed
+	// rows. When Data is present it is the row set and Rows is ignored by the
+	// encoder. Every row holds exactly len(Columns) cells.
 	Columns []Column
 	Rows    [][]Cell
 	// RowBatch is present only for ResponseRowBatch. Sequence starts at zero and
@@ -1271,6 +1274,8 @@ type ShardResponse struct {
 	Exchange ExchangeReply
 	// CursorID is nonzero on a page of a shard cursor that has more pages.
 	CursorID uint64
+	// Data holds typed rows (see Rows).
+	Data RowData
 }
 
 // ExchangeReply acknowledges a mailbox command or carries one pull result.

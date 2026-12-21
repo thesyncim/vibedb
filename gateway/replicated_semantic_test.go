@@ -90,7 +90,7 @@ func TestReplicatedNodeClientPhysicalSelectionIdentityAndEncodingStats(t *testin
 	other := endpoint
 	other.Node[0] ^= 0x40 // Address is deliberately identical to the local listener.
 	reply, err := client.DoReplicatedCall(t.Context(), other, &call)
-	if err != nil || reply.SQL == nil || string(reply.SQL.Rows[0][0].Bytes) != `"remote"` {
+	if err != nil || reply.SQL == nil || string(reply.SQL.JSONRows()[0][0].Bytes) != `"remote"` {
 		t.Fatalf("remote reply=%+v err=%v", reply, err)
 	}
 	if owner.probes != 1 || remote.request == nil || len(remote.request.Query) == 0 {

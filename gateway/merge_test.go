@@ -503,7 +503,7 @@ func TestMergeAggregateNullAndMalformedStates(t *testing.T) {
 	}
 
 	bad := aggregateResponse(cell("1"))
-	bad.Rows = append(bad.Rows, []shardservice.Cell{cell("2")})
+	bad.Rows = append(bad.JSONRows(), []shardservice.Cell{cell("2")})
 	if _, _, err := mergeAggregateRows([]*shardservice.ShardResponse{bad}, []sqlast.AggKind{sqlast.AggCount}, nil, 1024); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("malformed aggregate error = %v", err)
 	}

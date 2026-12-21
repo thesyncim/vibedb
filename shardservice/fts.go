@@ -721,6 +721,9 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS GlobalStats: "+err.Error())
 	}
 
+	// Scoring rewrites cells in place on their JSON spelling. Follow-up:
+	// score typed rows and emit typed float score cells instead.
+	resp.JSONRows()
 	n := len(resp.Rows)
 	textCol := int(cfg.TextCol)
 	if n == 0 {

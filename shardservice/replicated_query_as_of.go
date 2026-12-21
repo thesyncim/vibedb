@@ -98,8 +98,8 @@ func executeFencedSQLBudgetAsOf(
 			sem, matErr := materializeSQLReadCursorDirect(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag, frame.directSQL)
 			return fencedSQLResult{semantic: sem}, matErr
 		}
-		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-		return fencedSQLResult{semantic: sem, typed: typed}, matErr
+		sem, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+		return fencedSQLResult{semantic: sem}, matErr
 	}
 	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 	if encErr == nil {

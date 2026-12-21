@@ -781,7 +781,7 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 				}
 				results[i] = resp
 
-				rows := uint64(len(resp.Rows))
+				rows := uint64(len(resp.JSONRows()))
 				b := responseBytes(resp)
 				mu.Lock()
 				totalRows += rows
@@ -941,11 +941,11 @@ func (e *Executor) fanoutFTSStats(
 					return
 				}
 				if resp == nil || resp.Kind != shardservice.ResponseRows ||
-					len(resp.Rows) != 1 || len(resp.Rows[0]) != 1 || resp.Rows[0][0].Null {
+					len(resp.JSONRows()) != 1 || len(resp.Rows[0]) != 1 || resp.Rows[0][0].Null {
 					fail(ErrUnmergeableResult)
 					return
 				}
-				if decErr := scratch.shardStats[i].Decode(resp.Rows[0][0].Bytes); decErr != nil {
+				if decErr := scratch.shardStats[i].Decode(resp.JSONRows()[0][0].Bytes); decErr != nil {
 					fail(decErr)
 					return
 				}
@@ -985,7 +985,7 @@ func mergeFTSTopK(
 ) ([][]shardservice.Cell, error) {
 	total := 0
 	for _, resp := range results {
-		total += len(resp.Rows)
+		total += len(resp.JSONRows())
 	}
 	if total == 0 {
 		return nil, nil
@@ -1004,7 +1004,7 @@ func mergeFTSTopK(
 
 	for s, resp := range results {
 		start := len(scratch.scoredBuf)
-		for r, row := range resp.Rows {
+		for r, row := range resp.JSONRows() {
 			var sc float64
 			if scoreCol >= 0 && scoreCol < len(row) && !row[scoreCol].Null {
 				v, err := strconv.ParseFloat(byteview.String(row[scoreCol].Bytes), 64)
@@ -1046,7 +1046,7 @@ func mergeFTSTopK(
 
 	out := make([][]shardservice.Cell, len(hits))
 	for i, h := range hits {
-		row := results[h.ShardID].Rows[h.Doc]
+		row := results[h.ShardID].JSONRows()[h.Doc]
 		if stripScoreCol {
 			row = stripGatewayCellAt(row, scoreCol)
 		}

@@ -785,20 +785,7 @@ func validateBatchCall(
 // payload bytes are a safe lower bound on the SQL engine's stricter logical
 // ResultBytes accounting.
 func rowBatchSizes(resp *shardservice.ShardResponse) (rows, batchBytes, payload uint64) {
-	rows = uint64(len(resp.Rows))
-	for i := range resp.Rows {
-		for j := range resp.Rows[i] {
-			cell := resp.Rows[i][j]
-			batchBytes++ // null/non-null marker
-			if cell.Null {
-				continue
-			}
-			n := uint64(len(cell.Bytes))
-			batchBytes += 4 + n
-			payload += n
-		}
-	}
-	return rows, batchBytes, payload
+	return uint64(resp.RowCount()), resp.RowFrameBytes(), resp.RowPayloadBytes()
 }
 
 // validateRequestPosition binds a session minimum to the logical shard named

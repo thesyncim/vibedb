@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"io"
 	"slices"
 	"testing"
@@ -913,7 +914,7 @@ func TestDecodeRequestMalformed(t *testing.T) {
 		},
 		{
 			name:  "bad_version",
-			frame: rawFrame(tagRequest, []byte{0x02}),
+			frame: rawFrame(tagRequest, []byte{0x01}),
 			want:  errBadVersion,
 		},
 		{
@@ -1073,8 +1074,13 @@ func TestDecodeResponseMalformed(t *testing.T) {
 				var e encbuf
 				e.u8(wireVersion)
 				e.u8(uint8(ResponseRows))
-				e.u32(0)       // zero columns
-				e.u32(1000000) // but a million rows
+				e.uvarint(0) // zero columns
+				e.u8(rowFormTyped)
+				e.uvarint(0)
+				e.uvarint(9) // but a batch
+				e.u8(0)
+				e.b = append(e.b, colwire.Version, 0, 1, 0, 0x40, 0x42, 0x0f, 0) // one column, a million rows
+				e.u8(0)                                                          // all-NULL column
 				return rawFrame(tagResponse, e.b)
 			}(),
 			want: errRowArity,
@@ -1085,10 +1091,10 @@ func TestDecodeResponseMalformed(t *testing.T) {
 				var e encbuf
 				e.u8(wireVersion)
 				e.u8(uint8(ResponseRows))
-				e.u32(1) // one column
-				e.str("c")
-				e.u32(0)       // its OID
-				e.u32(1000000) // a million rows in a tiny body
+				e.uvarint(1000000) // a million columns in a tiny body
+				e.uvarint(1)
+				e.b = append(e.b, 'c')
+				e.uvarint(0)
 				return rawFrame(tagResponse, e.b)
 			}(),
 			want: errImpossibleCount,

@@ -269,7 +269,7 @@ func TestReplicatedFollowerReadTwoLegs(t *testing.T) {
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	req := followerReadTestRequest(client.route)
 	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
-	if err != nil || result == nil || len(result.Rows) != 1 || string(result.Rows[0][0].Bytes) != `"follower"` {
+	if err != nil || result == nil || len(result.JSONRows()) != 1 || string(result.JSONRows()[0][0].Bytes) != `"follower"` {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -302,7 +302,7 @@ func TestReplicatedFollowerReadFallsBackToLeader(t *testing.T) {
 			defer cancel()
 			result, _, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
 			// A follower-lag condition is never surfaced while a leader answers.
-			if err != nil || result == nil || len(result.Rows) != 1 || string(result.Rows[0][0].Bytes) != `"leader"` {
+			if err != nil || result == nil || len(result.JSONRows()) != 1 || string(result.JSONRows()[0][0].Bytes) != `"leader"` {
 				t.Fatalf("result=%+v err=%v, want the leader's read", result, err)
 			}
 			client.mu.Lock()
@@ -377,7 +377,7 @@ func TestReplicatedFollowerReadRetriesMovedFollowerTermWithSameFloor(t *testing.
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	client.mode = followerTermMovesOnce
 	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-	if err != nil || result == nil || string(result.Rows[0][0].Bytes) != `"follower"` {
+	if err != nil || result == nil || string(result.JSONRows()[0][0].Bytes) != `"follower"` {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -396,7 +396,7 @@ func TestReplicatedFollowerReadBarrierFailureMapping(t *testing.T) {
 		executor, client := newFollowerReadTestExecutor(t, time.Second)
 		client.barrierMovesLeader = 3
 		result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-		if err != nil || result == nil || string(result.Rows[0][0].Bytes) != `"follower"` {
+		if err != nil || result == nil || string(result.JSONRows()[0][0].Bytes) != `"follower"` {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
 		client.mu.Lock()

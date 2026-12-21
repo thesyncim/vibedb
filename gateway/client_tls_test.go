@@ -265,7 +265,7 @@ func TestAuthenticatedShardDialIsBoundedExactAndRotationSafe(t *testing.T) {
 		t.Fatalf("second physical connection err=%v", err)
 	}
 	response, err := RoundTrip(ctx, first, ownedReq("SELECT 1"))
-	if err != nil || response.Kind != shardservice.ResponseRows || len(response.Rows) != 1 {
+	if err != nil || response.Kind != shardservice.ResponseRows || len(response.JSONRows()) != 1 {
 		t.Fatalf("authenticated shard response=%+v err=%v", response, err)
 	}
 	replacement := authority.profile(t, clientIdentity)
@@ -284,7 +284,7 @@ func TestAuthenticatedShardDialIsBoundedExactAndRotationSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	response, err = RoundTrip(ctx, second, ownedReq("SELECT 1"))
-	if err != nil || response.Kind != shardservice.ResponseRows || len(response.Rows) != 1 {
+	if err != nil || response.Kind != shardservice.ResponseRows || len(response.JSONRows()) != 1 {
 		t.Fatalf("rotated shard response=%+v err=%v", response, err)
 	}
 	_ = second.Close()

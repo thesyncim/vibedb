@@ -79,6 +79,7 @@ type cursorStream struct {
 	offset    int
 	remaining int // rows still allowed by LIMIT; -1 for none
 	batch     query.Result
+	held      shardRun // the merge head a heap advance just moved past
 	err       error
 	closed    bool
 }
@@ -162,7 +163,8 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 	}
 	for i, first := range firsts {
 		src := s.sources[i]
-		src.id, src.run.rows = first.CursorID, first.Rows
+		src.id = first.CursorID
+		src.run.setPage(first)
 		src.run.keys = make([]cellValue, len(s.order))
 		e.observeShardTimestamp(first.ObservedTimestamp())
 	}
@@ -212,7 +214,7 @@ func cloneParams(params []shardservice.Param) []shardservice.Param {
 // fill makes src's current page non-empty, pulling pages until one has a
 // row or the cursor ends. It reports whether src has a row.
 func (s *cursorStream) fill(src *cursorSource) (bool, error) {
-	for src.run.pos >= len(src.run.rows) {
+	for src.run.pos >= src.run.count() {
 		if src.id == 0 {
 			return false, nil
 		}
@@ -233,43 +235,47 @@ func (s *cursorStream) fill(src *cursorSource) (bool, error) {
 			src.id = page.CursorID
 			return false, ErrMergeSchema
 		}
-		src.id, src.run.rows, src.run.pos = page.CursorID, page.Rows, 0
+		src.id, src.run.pos = page.CursorID, 0
+		src.run.setPage(page)
 	}
 	return true, nil
 }
 
-// nextRow returns the next merged row, or nil at the end.
-func (s *cursorStream) nextRow() ([]shardservice.Cell, error) {
+// nextRow returns the run holding the next merged row and the row's index
+// in it, or nil at the end.
+func (s *cursorStream) nextRow() (*shardRun, int, error) {
 	if len(s.order) == 0 {
 		for s.next < len(s.sources) {
 			src := s.sources[s.next]
 			ok, err := s.fill(src)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if !ok {
 				s.next++
 				continue
 			}
-			row := src.run.rows[src.run.pos]
+			pos := src.run.pos
 			src.run.pos++
-			return row, nil
+			return &src.run, pos, nil
 		}
-		return nil, nil
+		return nil, 0, nil
 	}
 	if len(s.heap) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	top := s.heap[0]
-	row := top.rows[top.pos]
+	// The row stays readable after fill replaces the page: typed pages are
+	// owned (decoded without a reusable workspace) and only dropped.
+	row, pos := *top, top.pos
 	top.pos++
 	ok, err := s.fill(s.sources[top.idx])
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if ok {
 		if err := top.decode(s.order); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	} else {
 		last := len(s.heap) - 1
@@ -279,11 +285,13 @@ func (s *cursorStream) nextRow() ([]shardservice.Cell, error) {
 	if len(s.heap) > 1 {
 		mergeHeapSiftDown(s.heap, s.order, 0)
 	}
-	return row, nil
+	s.held = row
+	return &s.held, pos, nil
 }
 
 // NextBatch implements pgwire.BatchStream. The returned cursor is valid
-// until the next call.
+// until the next call. Typed shard pages feed the batch's columns directly;
+// only legacy byte rows are parsed.
 func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 	if s.err != nil || s.closed {
 		return query.Cursor{}, false, s.err
@@ -298,31 +306,43 @@ func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 	}
 	rows := 0
 	for rows < sqlStreamBatchRows && s.remaining != 0 {
-		row, err := s.nextRow()
+		run, pos, err := s.nextRow()
 		if err != nil {
 			s.err = err
 			return query.Cursor{}, false, err
 		}
-		if row == nil {
+		if run == nil {
 			break
 		}
 		if s.offset > 0 {
 			s.offset--
 			continue
 		}
-		if len(row) != cols {
-			s.err = ErrMergeSchema
-			return query.Cursor{}, false, s.err
-		}
-		for c, cell := range row {
-			value := query.NullCell()
-			if !cell.Null {
-				if value, err = query.ParseJSONCell(cell.Bytes); err != nil {
-					s.err = err
-					return query.Cursor{}, false, err
-				}
+		if run.page != nil {
+			data := &run.page.Data
+			if data.Cols() != cols {
+				s.err = ErrMergeSchema
+				return query.Cursor{}, false, s.err
 			}
-			s.batch.Columns[c].Cells = append(s.batch.Columns[c].Cells, value)
+			for c := range cols {
+				s.batch.Columns[c].Cells = append(s.batch.Columns[c].Cells, data.Cell(pos, c))
+			}
+		} else {
+			row := run.rows[pos]
+			if len(row) != cols {
+				s.err = ErrMergeSchema
+				return query.Cursor{}, false, s.err
+			}
+			for c, cell := range row {
+				value := query.NullCell()
+				if !cell.Null {
+					if value, err = query.ParseJSONCell(cell.Bytes); err != nil {
+						s.err = err
+						return query.Cursor{}, false, err
+					}
+				}
+				s.batch.Columns[c].Cells = append(s.batch.Columns[c].Cells, value)
+			}
 		}
 		rows++
 		if s.remaining > 0 {
@@ -375,7 +395,7 @@ func newSingleCursorStream(
 		address: call.address, step: *call.req, id: first.CursorID,
 	}
 	src.step.Params = cloneParams(src.step.Params)
-	src.run.rows = first.Rows
+	src.run.setPage(first)
 	s.sources = []*cursorSource{src}
 	return &Result{Kind: shardservice.ResponseRows, ReadCut: call.req.ReadCut,
 		ObservedTimestamp: first.ObservedTimestamp(), Columns: first.Columns, stream: s}

@@ -46,12 +46,10 @@ type ReplicatedCall struct {
 
 // ReplicatedReply is the transport-neutral result envelope. SQL is populated
 // for a query result and is detached from the native response frame before a
-// local reply lease is released. TypedCells carries parallel owned query.Cell
-// values when materialized directly on the fused local path.
+// local reply lease is released. Its rows are typed (SQL.Data) on every path.
 type ReplicatedReply struct {
-	Response   ReplicatedResponse
-	SQL        *ShardResponse
-	TypedCells []query.Cell
+	Response ReplicatedResponse
+	SQL      *ShardResponse
 }
 
 // ReplicatedReplyLease keeps read buffers and the shared admission charge
@@ -309,7 +307,6 @@ func fillSemanticReplyFromExecutedResponse(dst *ReplicatedReply, response *Repli
 		dst.Response = *response
 	}
 	dst.SQL = response.sqlResult
-	dst.TypedCells = response.typedCells
 	if response.Kind != ReplicatedQueryResult || dst.SQL != nil {
 		return nil
 	}
@@ -521,26 +518,9 @@ func cloneReplicatedReply(reply *ReplicatedReply) *ReplicatedReply {
 	clone.Response.Value = slices.Clone(reply.Response.Value)
 	clone.Response.readLease = nil
 	clone.Response.sqlResult = nil
-	clone.Response.typedCells = nil
 	clone.Response.sqlOwned = false
 	clone.SQL = cloneShardResponse(reply.SQL)
 	clone.Response.sqlResult = clone.SQL
-	if len(reply.TypedCells) != 0 {
-		var arenaBytes int64
-		for _, cell := range reply.TypedCells {
-			arenaBytes += query.OwnedCellBytes(cell)
-		}
-		var arena []byte
-		if arenaBytes > 0 {
-			arena = make([]byte, 0, arenaBytes)
-		}
-		typed := make([]query.Cell, len(reply.TypedCells))
-		for i, cell := range reply.TypedCells {
-			typed[i], arena = query.OwnCellInto(arena, cell)
-		}
-		clone.TypedCells = typed
-		clone.Response.typedCells = typed
-	}
 	return &clone
 }
 
@@ -566,6 +546,7 @@ func cloneShardResponse(response *ShardResponse) *ShardResponse {
 			clone.Rows[rowIndex][cellIndex].Bytes = slices.Clone(cell.Bytes)
 		}
 	}
+	clone.Data = cloneRowData(&response.Data)
 	clone.DocumentScan.Next = slices.Clone(response.DocumentScan.Next)
 	clone.Transaction.Record = slices.Clone(response.Transaction.Record)
 	clone.Exchange.Batch.Data = slices.Clone(response.Exchange.Batch.Data)

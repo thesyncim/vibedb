@@ -297,7 +297,7 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 				execution.observations = append(execution.observations, ReplicatedGroupReadObservation{Group: route.Group, RouteID: replicatedRouteID(route), Applied: response.ReadApplied, Retries: retry})
 				execution.mu.Unlock()
 			}
-			return result, reply.TypedCells, true, nil
+			return result, nil, true, nil
 		case shardservice.ReplicatedNotLeader:
 			if !validReplicatedNonterminalResponse(response) {
 				return nil, nil, true, ErrReplicatedRoute

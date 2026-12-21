@@ -24,31 +24,61 @@ func TestDirectSQLTargetPayloadMatchesSocketCells(t *testing.T) {
 		{Header: "v", Cells: []query.Cell{cell(long), cell(`42`), cell(`{"k":[1,true]}`)}},
 	}}
 	names := []string{"id", "v"}
-	socketCursor, err := query.NewResultCursor(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket, _, err := materializeSQLReadCursor(socketCursor, names, MaxReplicatedSQLResultBytes, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var want uint64
-	for _, row := range socket.Rows {
-		for _, c := range row {
-			want += uint64(len(c.Bytes))
+	newCursor := func() query.Cursor {
+		c, err := query.NewResultCursor(result)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	directCursor, err := query.NewResultCursor(result)
-	if err != nil {
-		t.Fatal(err)
+		return c
 	}
 	var materialized query.Result
 	var arena []byte
-	target := &DirectSQLTarget{Result: &materialized, Arena: &arena}
-	if _, err := materializeSQLReadCursorDirect(directCursor, names, MaxReplicatedSQLResultBytes, nil, target); err != nil {
+	direct := &DirectSQLTarget{Result: &materialized, Arena: &arena}
+	if _, err := materializeSQLReadCursorDirect(newCursor(), names, MaxReplicatedSQLResultBytes, nil, direct); err != nil {
 		t.Fatal(err)
 	}
-	if !target.Populated || target.RowCount != 3 || target.PayloadBytes != want || want == 0 {
-		t.Fatalf("direct payload %d rows %d, socket payload %d", target.PayloadBytes, target.RowCount, want)
+	if !direct.Populated || direct.RowCount != 3 || direct.PayloadBytes == 0 {
+		t.Fatalf("direct target = %+v", direct)
 	}
+	check := func(path string, resp *ShardResponse) {
+		t.Helper()
+		var got query.Result
+		var garena []byte
+		target := &DirectSQLTarget{Result: &got, Arena: &garena}
+		if err := target.Materialize(resp); err != nil {
+			t.Fatal(err)
+		}
+		if target.RowCount != direct.RowCount || target.PayloadBytes != direct.PayloadBytes || target.WireBytes != direct.WireBytes {
+			t.Fatalf("%s: rows %d payload %d wire %d, direct rows %d payload %d wire %d", path,
+				target.RowCount, target.PayloadBytes, target.WireBytes, direct.RowCount, direct.PayloadBytes, direct.WireBytes)
+		}
+		for c := range got.Columns {
+			for r := range got.Columns[c].Cells {
+				a, b := got.Columns[c].Cells[r].AppendJSON(nil), materialized.Columns[c].Cells[r].AppendJSON(nil)
+				if string(a) != string(b) {
+					t.Fatalf("%s: cell (%d,%d) = %s, want %s", path, r, c, a, b)
+				}
+			}
+		}
+	}
+	semantic, err := materializeSQLReadCursor(newCursor(), names, MaxReplicatedSQLResultBytes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("in-process semantic", semantic)
+	frame, err := encodeSQLReadCursorInto(nil, newCursor(), names, MaxReplicatedSQLResultBytes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned, err := DecodeReplicatedSQLResponse(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("socket owned", owned)
+	var ws ResponseDecodeWorkspace
+	borrowed, err := DecodeReplicatedSQLResponseInto(frame, &ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("socket workspace", borrowed)
 }

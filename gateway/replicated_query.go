@@ -120,10 +120,10 @@ func (transport *ReplicatedSQLTransport) DoBatches(ctx context.Context, address 
 	var sequence uint32
 	emit := func(page *shardservice.ShardResponse) error {
 		final := page.CursorID == 0
-		if len(page.Rows) == 0 && !final && sequence != 0 {
+		if page.RowCount() == 0 && !final && sequence != 0 {
 			return nil
 		}
-		batch := &shardservice.ShardResponse{Kind: shardservice.ResponseRowBatch, Rows: page.Rows,
+		batch := &shardservice.ShardResponse{Kind: shardservice.ResponseRowBatch, Rows: page.Rows, Data: page.Data,
 			RowBatch: shardservice.RowBatchReply{Sequence: sequence, ColumnCount: uint32(len(columns)), Final: final}}
 		if sequence == 0 {
 			batch.Columns = columns
@@ -252,7 +252,7 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 	if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
 		return nil, nil, ErrReplicatedRoute
 	}
-	return result, reply.TypedCells, nil
+	return result, nil, nil
 }
 
 // replicatedCallPool recycles the ~750 B per-query call shell. QuerySQL
@@ -494,7 +494,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 			if pin != nil && result.CursorID != 0 {
 				pin.member, pin.fence, pin.endpoint = response.State.Fence.MemberID, call.Request.Fence, endpoint
 			}
-			return result, reply.TypedCells, nil
+			return result, nil, nil
 		case shardservice.ReplicatedNotLeader:
 			if !validReplicatedNonterminalResponse(response) {
 				return nil, nil, ErrReplicatedRoute

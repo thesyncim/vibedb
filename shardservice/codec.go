@@ -498,6 +498,42 @@ func (d *deccur) count(elem, max int) int {
 	return int(n)
 }
 
+// uvarintCount reads a uvarint element count, refusing one above max or one
+// whose elements of at least elem bytes cannot fit in the remaining body.
+func (d *deccur) uvarintCount(elem, max int) int {
+	n := d.uvarint()
+	if d.bad() {
+		return 0
+	}
+	if n > uint64(max) || (elem > 0 && n*uint64(elem) > uint64(len(d.b))) {
+		d.fail(errImpossibleCount)
+		return 0
+	}
+	return int(n)
+}
+
+// decodeColumnList reads len(dst) columns; names borrow the body.
+func decodeColumnList(d *deccur, dst []Column) {
+	for i := range dst {
+		l := d.uvarint()
+		if d.bad() {
+			return
+		}
+		if l > uint64(len(d.b)) {
+			d.fail(errTruncated)
+			return
+		}
+		dst[i].Name = byteview.String(d.b[:l])
+		d.b = d.b[l:]
+		oid := d.uvarint()
+		if oid > 0xffffffff {
+			d.fail(errFieldTooLarge)
+			return
+		}
+		dst[i].TypeOID = int32(uint32(oid))
+	}
+}
+
 // end reports whether the body was consumed exactly.
 func (d *deccur) end() error {
 	if d.why != nil {
@@ -513,6 +549,10 @@ func (d *deccur) end() error {
 // messages. Larger frames keep freshly allocated arenas instead of pinning
 // megabytes per connection.
 const maxFrameArenaBytes = 64 << 10
+
+// rowBatchArenaBytes bounds the arena a FrameEncoder keeps between the frames
+// of one row-batch stream: the negotiated batch bound plus encoding slack.
+const rowBatchArenaBytes = int(MaxRowBatchBytes) + 1<<20
 
 // FrameEncoder owns one reusable wire-frame arena for a connection. Owned
 // frames and small borrowed frames flow through one Write; large borrowed
@@ -2563,6 +2603,49 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	if resp == nil {
 		return errors.New("shardservice: EncodeResponse requires a non-nil response")
 	}
+	e := newFrameEncoder(f.arena, responseBodyHint(resp))
+	defer func() {
+		// A row-batch stream keeps its frame arena between batches (one
+		// presized arena per stream instead of one per frame); the final
+		// frame applies the ordinary retention bound.
+		if resp.Kind == ResponseRowBatch && !resp.RowBatch.Final && cap(e.b) <= rowBatchArenaBytes {
+			f.arena = e.b
+			return
+		}
+		f.arena = keepFrameArena(e.b)
+	}()
+	if err := appendResponseBody(&e, 5, resp); err != nil {
+		return err
+	}
+	return writeEncodedFrame(w, tagResponse, e.b)
+}
+
+// encodeResponseFrame encodes resp as one owned frame (header included) in a
+// single presized allocation, for frames that outlive the call (RF3 values).
+func encodeResponseFrame(resp *ShardResponse) ([]byte, error) {
+	e := newFrameEncoder(nil, responseBodyHint(resp))
+	if err := appendResponseBody(&e, 5, resp); err != nil {
+		return nil, err
+	}
+	if len(e.b)-5 > maxFrameBody {
+		return nil, errFrameTooLarge
+	}
+	e.b[0] = tagResponse
+	binary.BigEndian.PutUint32(e.b[1:5], uint32(len(e.b)-1))
+	return e.b, nil
+}
+
+// responseBodyHint sizes a frame arena for resp so large frames are encoded
+// with one allocation and no regrowth copies.
+func responseBodyHint(resp *ShardResponse) int {
+	return estimateShardResponseWireBytes(resp)
+}
+
+// appendResponseBody validates resp and appends its canonical response body
+// to e.b. bodyStart is the offset of the body in e.b, the reference for the
+// row batch alignment. It is the one encoder of the response grammar: socket
+// frames and the in-process SQL result nested in RF3 envelopes share it.
+func appendResponseBody(e *encbuf, bodyStart int, resp *ShardResponse) error {
 	if !resp.Kind.valid() {
 		return errBadEnum
 	}
@@ -2585,12 +2668,9 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	}
 	if resp.Exchange.present() && (resp.Kind != ResponseCompletion || resp.RowsAffected != 0 ||
 		resp.HasReadPosition || resp.DocumentScan.Present ||
-		resp.Transaction.Role != TransactionRoleNone || len(resp.Columns) != 0 || len(resp.Rows) != 0) {
+		resp.Transaction.Role != TransactionRoleNone || len(resp.Columns) != 0 || resp.RowCount() != 0) {
 		return errBadExchange
 	}
-
-	e := newFrameEncoder(f.arena, len(resp.Exchange.Batch.Data))
-	defer func() { f.arena = keepFrameArena(e.b) }()
 	e.u8(wireVersion)
 	e.u8(uint8(resp.Kind))
 	switch resp.Kind {
@@ -2598,35 +2678,15 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		if len(resp.Columns) > maxColumns {
 			return errFieldTooLarge
 		}
-		if len(resp.Rows) > maxRows {
-			return errFieldTooLarge
-		}
-		e.u32(uint32(len(resp.Columns)))
-		for i := range resp.Columns {
-			e.str(resp.Columns[i].Name)
-			e.u32(uint32(resp.Columns[i].TypeOID))
-		}
-		e.u32(uint32(len(resp.Rows)))
-		for i := range resp.Rows {
-			if len(resp.Rows[i]) != len(resp.Columns) {
-				return errRowArity
-			}
-			for j := range resp.Rows[i] {
-				c := resp.Rows[i][j]
-				if c.Null {
-					e.u8(1)
-				} else {
-					e.u8(0)
-					e.bytes(c.Bytes)
-				}
-			}
-		}
+		appendColumns(e, resp.Columns)
+		appendRowsSection(e, resp, len(resp.Columns), maxRows, bodyStart)
 	case ResponseRowBatch:
 		batch := resp.RowBatch
+		rows := resp.RowCount()
 		if batch.ColumnCount == 0 || batch.ColumnCount > maxColumns ||
-			len(resp.Rows) > int(MaxRowBatchRows) ||
-			uint64(len(resp.Rows))*uint64(batch.ColumnCount) > uint64(MaxRowBatchCells) ||
-			(!batch.Final && len(resp.Rows) == 0) {
+			rows > int(MaxRowBatchRows) ||
+			uint64(rows)*uint64(batch.ColumnCount) > uint64(MaxRowBatchCells) ||
+			(!batch.Final && rows == 0) {
 			return errBadRowBatch
 		}
 		if batch.Sequence == 0 {
@@ -2642,28 +2702,11 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		} else {
 			e.u8(0)
 		}
-		e.u32(batch.ColumnCount)
+		e.b = binary.AppendUvarint(e.b, uint64(batch.ColumnCount))
 		if batch.Sequence == 0 {
-			for i := range resp.Columns {
-				e.str(resp.Columns[i].Name)
-				e.u32(uint32(resp.Columns[i].TypeOID))
-			}
+			appendColumnList(e, resp.Columns)
 		}
-		e.u32(uint32(len(resp.Rows)))
-		for i := range resp.Rows {
-			if len(resp.Rows[i]) != int(batch.ColumnCount) {
-				return errRowArity
-			}
-			for j := range resp.Rows[i] {
-				c := resp.Rows[i][j]
-				if c.Null {
-					e.u8(1)
-				} else {
-					e.u8(0)
-					e.bytes(c.Bytes)
-				}
-			}
-		}
+		appendRowsSection(e, resp, int(batch.ColumnCount), int(MaxRowBatchRows), bodyStart)
 	case ResponseCompletion:
 		e.u64(uint64(resp.RowsAffected))
 	case ResponseError:
@@ -2672,6 +2715,9 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		}
 		e.u8(uint8(resp.ErrorKind))
 		e.str(resp.ErrorMessage)
+	}
+	if e.err != nil {
+		return e.err
 	}
 	if err := e.position(resp.HasReadPosition, resp.ReadPosition); err != nil {
 		return err
@@ -2687,11 +2733,11 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	}
 	if resp.Exchange.present() {
 		e.u8(exchangeMarker)
-		encodeExchangeReply(&e, resp.Exchange)
+		encodeExchangeReply(e, resp.Exchange)
 	}
 	if resp.Transaction.Role != TransactionRoleNone {
 		e.u8(transactionMarker)
-		encodeTransactionReply(&e, resp.Transaction)
+		encodeTransactionReply(e, resp.Transaction)
 	}
 	if obs := resp.ObservedTimestamp(); !obs.IsEmpty() {
 		e.u8(observedTimestampMarker)
@@ -2704,10 +2750,46 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		e.u8(sqlCursorMarker)
 		e.u64(resp.CursorID)
 	}
-	if e.err != nil {
-		return e.err
+	return e.err
+}
+
+// appendColumns appends a column count and the column list.
+func appendColumns(e *encbuf, columns []Column) {
+	e.b = binary.AppendUvarint(e.b, uint64(len(columns)))
+	appendColumnList(e, columns)
+}
+
+// appendColumnList appends name_len:uvarint name oid:uvarint per column.
+func appendColumnList(e *encbuf, columns []Column) {
+	for i := range columns {
+		name := columns[i].Name
+		if len(name) > maxFrameBody {
+			e.err = errFieldTooLarge
+			return
+		}
+		e.b = binary.AppendUvarint(e.b, uint64(len(name)))
+		e.b = append(e.b, name...)
+		e.b = binary.AppendUvarint(e.b, uint64(uint32(columns[i].TypeOID)))
 	}
-	return writeEncodedFrame(w, tagResponse, e.b)
+}
+
+// columnListBytes is the encoded size of appendColumnList(columns).
+func columnListBytes(columns []Column) int {
+	n := 0
+	for i := range columns {
+		n += uvarintWidth(uint64(len(columns[i].Name))) + len(columns[i].Name) +
+			uvarintWidth(uint64(uint32(columns[i].TypeOID)))
+	}
+	return n
+}
+
+// columnNamesBytes is the encoded size of a JSON-typed column list of names.
+func columnNamesBytes(names []string) int {
+	n := 0
+	for _, name := range names {
+		n += uvarintWidth(uint64(len(name))) + len(name) + uvarintWidth(pgOIDJSON)
+	}
+	return n
 }
 
 // errRowArity reports a row whose cell count does not match the column count.
@@ -2731,6 +2813,7 @@ type ResponseDecodeWorkspace struct {
 	Columns  []Column
 	Rows     [][]Cell
 	Cells    []Cell
+	rows     rowDecodeWorkspace
 }
 
 // Reset clears pointer references in the workspace while retaining reasonable
@@ -2784,8 +2867,11 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 	}
 	switch kind {
 	case ResponseRows:
-		// Each column occupies at least a 4-byte name length plus a 4-byte OID.
-		nc := d.count(8, maxColumns)
+		// Each column occupies at least a name length and an OID byte.
+		nc := d.uvarintCount(2, maxColumns)
+		if d.bad() {
+			return nil, d.why
+		}
 		if nc > 0 {
 			if ws != nil {
 				if cap(ws.Columns) < nc {
@@ -2797,63 +2883,13 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 			} else {
 				resp.Columns = make([]Column, nc)
 			}
-			for i := 0; i < nc; i++ {
-				resp.Columns[i].Name = byteview.String(d.slice())
-				resp.Columns[i].TypeOID = int32(d.u32())
-			}
+			decodeColumnList(&d, resp.Columns)
 		}
-		// A zero-column result set carries no rows; reject rows without columns
-		// so a tiny frame cannot name an enormous row count.
-		perRow := nc // each cell occupies at least its one-byte null flag
-		nr := d.count(perRow, maxRows)
 		if d.bad() {
 			return nil, d.why
 		}
-		if nc == 0 && nr != 0 {
-			return nil, errRowArity
-		}
-		if nr > 0 {
-			totalCells := nr * nc
-			var cells []Cell
-			if ws != nil {
-				if cap(ws.Rows) < nr {
-					ws.Rows = make([][]Cell, nr)
-				} else {
-					ws.Rows = ws.Rows[:nr]
-				}
-				resp.Rows = ws.Rows
-				if cap(ws.Cells) < totalCells {
-					ws.Cells = make([]Cell, totalCells)
-				} else {
-					ws.Cells = ws.Cells[:totalCells]
-				}
-				cells = ws.Cells
-			} else {
-				resp.Rows = make([][]Cell, nr)
-				// d.count proved that nr*nc fits in the bounded frame. Retain
-				// one cell slab and the owned frame, as for ResponseRowBatch.
-				cells = make([]Cell, totalCells)
-			}
-			for i := 0; i < nr; i++ {
-				start := i * nc
-				row := cells[start : start+nc : start+nc]
-				for j := 0; j < nc; j++ {
-					marker := d.u8()
-					if marker > 1 {
-						return nil, errBadEnum
-					}
-					if marker == 1 {
-						row[j] = Cell{Null: true}
-					} else {
-						payload := d.slice()
-						row[j] = Cell{Bytes: payload[:len(payload):len(payload)]}
-					}
-				}
-				resp.Rows[i] = row
-				if d.bad() {
-					break
-				}
-			}
+		if err := decodeRowsSection(&d, len(body), resp, nc, maxRows, ws); err != nil {
+			return nil, err
 		}
 	case ResponseRowBatch:
 		resp.RowBatch.Sequence = d.u32()
@@ -2862,49 +2898,31 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 			return nil, errBadEnum
 		}
 		resp.RowBatch.Final = final == 1
-		nc32 := d.u32()
-		if nc32 == 0 || nc32 > maxColumns {
+		nc64 := d.uvarint()
+		if d.bad() {
+			return nil, d.why
+		}
+		if nc64 == 0 || nc64 > maxColumns {
 			return nil, errBadRowBatch
 		}
-		nc := int(nc32)
-		resp.RowBatch.ColumnCount = nc32
+		nc := int(nc64)
+		resp.RowBatch.ColumnCount = uint32(nc64)
 		if resp.RowBatch.Sequence == 0 {
+			if nc*2 > len(d.b) {
+				return nil, errImpossibleCount
+			}
 			resp.Columns = make([]Column, nc)
-			for i := range resp.Columns {
-				resp.Columns[i].Name = byteview.String(d.slice())
-				resp.Columns[i].TypeOID = int32(d.u32())
+			decodeColumnList(&d, resp.Columns)
+			if d.bad() {
+				return nil, d.why
 			}
 		}
-		nr := d.count(nc, maxRows)
-		if d.bad() || nr > int(MaxRowBatchRows) ||
-			uint64(nr)*uint64(nc) > uint64(MaxRowBatchCells) ||
-			(!resp.RowBatch.Final && nr == 0) {
+		if err := decodeRowsSection(&d, len(body), resp, nc, int(MaxRowBatchRows), ws); err != nil {
+			return nil, err
+		}
+		nr := resp.RowCount()
+		if uint64(nr)*uint64(nc) > uint64(MaxRowBatchCells) || (!resp.RowBatch.Final && nr == 0) {
 			return nil, errBadRowBatch
-		}
-		if nr != 0 {
-			resp.Rows = make([][]Cell, nr)
-			cells := make([]Cell, nr*nc)
-			for i := range resp.Rows {
-				start := i * nc
-				row := cells[start : start+nc : start+nc]
-				for j := range row {
-					marker := d.u8()
-					if marker > 1 {
-						return nil, errBadEnum
-					}
-					if marker == 1 {
-						row[j] = Cell{Null: true}
-					} else {
-						// The response owns this bounded frame through its cell
-						// slices, avoiding one payload allocation per cell.
-						row[j] = Cell{Bytes: d.slice()}
-					}
-				}
-				resp.Rows[i] = row
-				if d.bad() {
-					break
-				}
-			}
 		}
 	case ResponseCompletion:
 		resp.RowsAffected = int64(d.u64())

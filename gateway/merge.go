@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	queryengine "github.com/thesyncim/vibedb/query"
@@ -176,6 +177,57 @@ func classifyCellInto(c shardservice.Cell, text *[]byte) cellValue {
 	}
 }
 
+// classifyQueryCellInto maps a typed cell to the merge's comparable value
+// with no JSON lexing: integers compare by value, strings by their decoded
+// text (borrowed), and other numbers by their JSON spelling (appended to
+// text). It orders exactly like classifyCellInto over the cell's JSON.
+func classifyQueryCellInto(c queryengine.Cell, text *[]byte) cellValue {
+	switch c.Kind() {
+	case queryengine.TypeBool:
+		v, _ := c.Bool()
+		if v {
+			return cellValue{kind: ckBool, bval: true, valid: true, raw: trueJSON}
+		}
+		return cellValue{kind: ckBool, valid: true, raw: falseJSON}
+	case queryengine.TypeNumber:
+		num := c.Payload()
+		if i, ok := c.Int64(); ok {
+			if num == nil {
+				mark := len(*text)
+				*text = strconv.AppendInt(*text, i, 10)
+				num = (*text)[mark:]
+			}
+			return cellValue{kind: ckNumber, isInt: true, ival: i, num: num, valid: true}
+		}
+		if num == nil {
+			mark := len(*text)
+			*text = c.AppendJSON(*text)
+			num = (*text)[mark:]
+		}
+		v := cellValue{kind: ckNumber, num: num, valid: true}
+		if i, ok := parseCanonicalJSONInt64(num); ok {
+			v.isInt, v.ival = true, i
+		}
+		return v
+	case queryengine.TypeString:
+		b, _ := c.TextBytes()
+		if b == nil {
+			b = []byte{}
+		}
+		return cellValue{kind: ckString, sval: b, valid: true}
+	case queryengine.TypeJSON:
+		raw := c.Payload()
+		return cellValue{kind: ckContainer, raw: raw, valid: true}
+	default:
+		return cellValue{kind: ckNull, valid: true}
+	}
+}
+
+var (
+	trueJSON  = []byte("true")
+	falseJSON = []byte("false")
+)
+
 func parseCanonicalJSONInt64(b []byte) (int64, bool) {
 	if len(b) == 0 {
 		return 0, false
@@ -277,6 +329,9 @@ func compareNumberSpelling(a, b []byte) int {
 // text until the next advance of this shard. idx breaks ties by shard.
 type shardRun struct {
 	rows [][]shardservice.Cell
+	// page, when set, holds the run's rows as typed cells instead of rows
+	// (a cursor stream's current shard page); keys classify without lexing.
+	page *shardservice.ShardResponse
 	keys []cellValue
 	text []byte
 	pos  int
@@ -665,10 +720,10 @@ func mergeRowsWindow(results []*shardservice.ShardResponse, order []OrderKey, of
 	}
 	total := 0
 	for _, resp := range results {
-		if len(resp.Rows) > int(^uint(0)>>1)-total {
+		if len(resp.JSONRows()) > int(^uint(0)>>1)-total {
 			return nil, nil, ErrMergeSchema
 		}
-		total += len(resp.Rows)
+		total += len(resp.JSONRows())
 	}
 	size := total - min(total, offset)
 	if hasLimit {
@@ -680,11 +735,11 @@ func mergeRowsWindow(results []*shardservice.ShardResponse, order []OrderKey, of
 			if len(out) == size {
 				break
 			}
-			if offset >= len(resp.Rows) {
-				offset -= len(resp.Rows)
+			if offset >= len(resp.JSONRows()) {
+				offset -= len(resp.JSONRows())
 				continue
 			}
-			part := resp.Rows[offset:]
+			part := resp.JSONRows()[offset:]
 			offset = 0
 			out = append(out, part[:min(len(part), size-len(out))]...)
 		}
@@ -719,7 +774,7 @@ func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.C
 				return nil, ErrMergeSchema
 			}
 		}
-		for _, row := range resp.Rows {
+		for _, row := range resp.JSONRows() {
 			if len(row) != len(columns) {
 				return nil, ErrMergeSchema
 			}
@@ -744,15 +799,15 @@ func mergeAggregateRows(
 		return nil, nil, ErrMergeSchema
 	}
 	for _, response := range results {
-		if len(response.Rows) != 1 {
-			return nil, nil, fmt.Errorf("%w: shard returned %d aggregate rows, want one", ErrMergeAggregate, len(response.Rows))
+		if len(response.JSONRows()) != 1 {
+			return nil, nil, fmt.Errorf("%w: shard returned %d aggregate rows, want one", ErrMergeAggregate, len(response.JSONRows()))
 		}
 	}
 	row := make([]shardservice.Cell, len(kinds))
 	for column, kind := range kinds {
 		cells := make([]shardservice.Cell, len(results))
 		for shard := range results {
-			cells[shard] = results[shard].Rows[0][column]
+			cells[shard] = results[shard].JSONRows()[0][column]
 		}
 		program, programErr := distributedAggregateKind(kind, extremeOrderAt(orders, column))
 		if programErr != nil || program == distributedagg.None {
@@ -810,14 +865,14 @@ func mergeGroupedAggregateRows(
 	}
 	hint := 0
 	for shard := range results {
-		if len(results[shard].Rows) > hint {
-			hint = len(results[shard].Rows)
+		if len(results[shard].JSONRows()) > hint {
+			hint = len(results[shard].JSONRows())
 		}
 	}
 	merger.reserve(hint)
 	for shard := range results {
-		for row := range results[shard].Rows {
-			if err := merger.add(results[shard].Rows[row]); err != nil {
+		for row := range results[shard].JSONRows() {
+			if err := merger.add(results[shard].JSONRows()[row]); err != nil {
 				return nil, nil, fmt.Errorf("%w: shard %d row %d: %v", ErrMergeAggregate, shard, row, err)
 			}
 		}
@@ -862,7 +917,7 @@ func (m *groupedAggregateMerger) finish() ([][]shardservice.Cell, error) {
 func concatRows(results []*shardservice.ShardResponse, limit int) [][]shardservice.Cell {
 	var out [][]shardservice.Cell
 	for _, resp := range results {
-		out = append(out, resp.Rows...)
+		out = append(out, resp.JSONRows()...)
 		if limit > 0 && len(out) >= limit {
 			return out[:limit]
 		}
@@ -870,9 +925,37 @@ func concatRows(results []*shardservice.ShardResponse, limit int) [][]shardservi
 	return out
 }
 
+// setPage makes resp's rows the run's rows: typed cells when the response
+// holds them, legacy byte rows otherwise.
+func (run *shardRun) setPage(resp *shardservice.ShardResponse) {
+	if resp.Data.Present() {
+		run.page, run.rows = resp, nil
+		return
+	}
+	run.page, run.rows = nil, resp.JSONRows()
+}
+
+// count returns the run's row count.
+func (run *shardRun) count() int {
+	if run.page != nil {
+		return run.page.Data.Rows()
+	}
+	return len(run.rows)
+}
+
 func (run *shardRun) decode(order []OrderKey) error {
-	row := run.rows[run.pos]
 	run.text = run.text[:0]
+	if run.page != nil {
+		for i, key := range order {
+			value := classifyQueryCellInto(run.page.Data.Cell(run.pos, key.Column), &run.text)
+			if !value.valid {
+				return fmt.Errorf("%w: shard %d row %d column %d", ErrMergeValue, run.idx, run.pos, key.Column)
+			}
+			run.keys[i] = value
+		}
+		return nil
+	}
+	row := run.rows[run.pos]
 	for i, key := range order {
 		value := classifyCellInto(row[key.Column], &run.text)
 		if !value.valid {
@@ -888,7 +971,7 @@ func (run *shardRun) decode(order []OrderKey) error {
 func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, offset, size int) ([][]shardservice.Cell, error) {
 	count := 0
 	for _, resp := range results {
-		if len(resp.Rows) > 0 {
+		if len(resp.JSONRows()) > 0 {
 			count++
 		}
 	}
@@ -899,11 +982,11 @@ func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, offset, 
 	state := make([]shardRun, count)
 	keys := make([]cellValue, count*len(order))
 	for i, resp := range results {
-		if len(resp.Rows) == 0 {
+		if len(resp.JSONRows()) == 0 {
 			continue
 		}
 		run := &state[len(runs)]
-		run.idx, run.rows, run.keys = i, resp.Rows, keys[:len(order)]
+		run.idx, run.rows, run.keys = i, resp.JSONRows(), keys[:len(order)]
 		keys = keys[len(order):]
 		if err := run.decode(order); err != nil {
 			return nil, err

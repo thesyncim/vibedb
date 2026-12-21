@@ -71,7 +71,7 @@ func TestShardClientPreservesRuntimeSQLDiagnosticsAndRecovers(t *testing.T) {
 			recovery := ownedReq(`SELECT n FROM docs WHERE id = 'a1'`)
 			recovery.ExecutionMode = shardservice.ExecutionReadOnly
 			response, recoveryErr := client.Do(ctx, "shard-a", recovery)
-			if recoveryErr != nil || len(response.Rows) != 1 || string(response.Rows[0][0].Bytes) != "1" {
+			if recoveryErr != nil || len(response.JSONRows()) != 1 || string(response.JSONRows()[0][0].Bytes) != "1" {
 				t.Fatalf("same client did not recover: response=%+v error=%v", response, recoveryErr)
 			}
 		})

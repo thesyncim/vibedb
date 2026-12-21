@@ -88,7 +88,7 @@ func hedgeTestStaleRead(t *testing.T, executor *ReplicatedExecutor, client *hedg
 	started := time.Now()
 	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
 	elapsed := time.Since(started)
-	if err != nil || result == nil || len(result.Rows) != 1 {
+	if err != nil || result == nil || len(result.JSONRows()) != 1 {
 		t.Fatalf("stale read result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -211,7 +211,7 @@ func TestReplicaReadFollowerPolicyHedges(t *testing.T) {
 	client.set(first, true, 0)
 	started := time.Now()
 	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-	if err != nil || result == nil || string(result.Rows[0][0].Bytes) != `"follower"` || time.Since(started) > hedgeTestBound {
+	if err != nil || result == nil || string(result.JSONRows()[0][0].Bytes) != `"follower"` || time.Since(started) > hedgeTestBound {
 		t.Fatalf("follower read result=%+v err=%v elapsed=%s", result, err, time.Since(started))
 	}
 	if got := executor.ReadServingSnapshot(); got.FollowerProbeHedges != 1 || got.FollowerProbeHedgeWins != 1 || got.FollowerServedFollower != 1 {

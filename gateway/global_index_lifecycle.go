@@ -409,11 +409,11 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					return shardError(resp)
 				}
 				pageResp = resp
-				if len(resp.Rows) == 0 {
+				if len(resp.JSONRows()) == 0 {
 					committed = true
 					break
 				}
-				groups, groupErr := buildReplicatedBackfillGroups(program, baseRoute.Shard, len(pkCols), resp.Rows, unique, &workspace)
+				groups, groupErr := buildReplicatedBackfillGroups(program, baseRoute.Shard, len(pkCols), resp.JSONRows(), unique, &workspace)
 				if groupErr != nil {
 					return groupErr
 				}
@@ -463,7 +463,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					}
 					continue
 				}
-				lastRow := resp.Rows[len(resp.Rows)-1]
+				lastRow := resp.JSONRows()[len(resp.Rows)-1]
 				if len(lastRow) < len(pkCols) {
 					return ErrIndexBackfillTask
 				}
@@ -485,7 +485,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 			if !committed {
 				return ErrReplicatedTransactionConflict
 			}
-			if pageResp == nil || uint64(len(pageResp.Rows)) < pageRows {
+			if pageResp == nil || uint64(len(pageResp.JSONRows())) < pageRows {
 				break
 			}
 			afterParams = nextCursor

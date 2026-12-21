@@ -1,11 +1,11 @@
 package shardservice
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -524,47 +524,58 @@ func sqlCursorTerminal(state ReplicatedMemberState, result *ShardResponse, seman
 		response.sqlResult, response.sqlOwned = result, true
 		return response
 	}
-	var encoded bytes.Buffer
-	if err := EncodeResponse(&encoded, result); err != nil {
+	encoded, err := encodeResponseFrame(result)
+	if err != nil {
 		*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 		return response
 	}
-	response.Value = encoded.Bytes()
+	response.Value = encoded
 	return response
 }
 
-// page fills one reply with whole rows up to pageBytes of cell payload. The
-// first row is always taken, so a row larger than a page travels alone.
-// Each page owns fresh storage: the consumer may retain its rows.
+// page fills one reply with whole rows up to pageBytes of cell payload
+// (CellFrameBytes per cell). The first row is always taken, so a row larger
+// than a page travels alone. Each page owns fresh storage: the consumer may
+// retain its rows. A socket page appends cells straight into a pooled
+// colwire builder that encodes into the frame; an in-process page keeps owned
+// typed cells.
 func (c *sqlCursor) page(ctx context.Context, pageBytes uint32, semanticDirect bool, dst *ReplicatedResponse) (*ReplicatedResponse, bool, error) {
 	cols := len(c.columns)
 	limit := int(pageBytes)
 	var (
-		cells []Cell
-		arena []byte
-		size  int
-		rows  int
-		more  = true
+		cells   []query.Cell
+		arena   []byte
+		builder *colwire.Builder
+		size    int
+		payload uint64
+		rows    int
+		more    = true
 	)
+	if !semanticDirect {
+		builder = rowBuilderPool.Get().(*colwire.Builder)
+		defer rowBuilderPool.Put(builder)
+		builder.Reset(cols)
+	}
 	steps := 0
 fill:
 	for {
 		for c.pending.Next() {
 			for col := range cols {
 				cell := c.pending.Cell(col)
-				if cell.IsNull() {
-					cells = append(cells, Cell{Null: true})
-					size++
+				size += CellFrameBytes(cell)
+				if !cell.IsNull() {
+					payload += uint64(CellPayloadBytes(cell))
+				}
+				if builder != nil {
+					_ = builder.Append(col, cell)
 					continue
 				}
-				start := len(arena)
-				if payload := cell.Payload(); len(payload) != 0 {
-					arena = append(arena, payload...)
-				} else {
-					arena = cell.AppendJSON(arena)
+				if cell.IsNull() || cell.Kind() == query.TypeAny {
+					cells = append(cells, query.NullCell())
+					continue
 				}
-				cells = append(cells, Cell{Bytes: arena[start:len(arena):len(arena)]})
-				size += 5 + len(arena) - start
+				cell, arena = query.OwnCellInto(arena, cell)
+				cells = append(cells, cell)
 			}
 			rows++
 			if size >= limit || rows >= maxRows {
@@ -586,24 +597,11 @@ fill:
 		c.pending = cur
 		steps++
 	}
-	// A cell arena that grew moved earlier cells' bytes; rebase every slice
-	// onto the final arena.
-	if len(arena) != 0 {
-		off := 0
-		for i := range cells {
-			if !cells[i].Null {
-				n := len(cells[i].Bytes)
-				cells[i].Bytes = arena[off : off+n : off+n]
-				off += n
-			}
-		}
-	}
 	result := &ShardResponse{Kind: ResponseRows, Columns: c.columns}
-	if rows != 0 {
-		result.Rows = make([][]Cell, rows)
-		for r := range rows {
-			result.Rows[r] = cells[r*cols : (r+1)*cols : (r+1)*cols]
-		}
+	if builder != nil {
+		result.Data = builderRows(builder, payload)
+	} else {
+		result.Data = RowData{present: true, rows: rows, cols: cols, payload: payload, cells: cells}
 	}
 	if more {
 		result.CursorID = c.id
@@ -616,11 +614,11 @@ fill:
 	if semanticDirect {
 		response.sqlResult, response.sqlOwned = result, true
 	} else {
-		var encoded bytes.Buffer
-		if err := EncodeResponse(&encoded, result); err != nil {
+		encoded, err := encodeResponseFrame(result)
+		if err != nil {
 			return nil, false, err
 		}
-		response.Value = encoded.Bytes()
+		response.Value = encoded
 	}
 	return response, more, nil
 }

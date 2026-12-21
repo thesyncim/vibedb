@@ -71,7 +71,7 @@ func TestAcceptanceEpochAdmissionNoExecution(t *testing.T) {
 
 	// No divergent DELETE ran: the seeded row survives.
 	sel := exec(t, conn, ownedRequest(`SELECT id FROM docs`))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != ResponseRows || len(sel.JSONRows()) != 1 {
 		t.Fatalf("post-refusal SELECT = %+v, want the one surviving row", sel)
 	}
 	if got := cellText(t, sel, 0, 0); got != `"keep"` {
@@ -84,7 +84,7 @@ func TestAcceptanceEpochAdmissionNoExecution(t *testing.T) {
 		t.Fatalf("owned DELETE = %+v, want completion affecting 1 row", del)
 	}
 	empty := exec(t, conn, ownedRequest(`SELECT id FROM docs`))
-	if empty.Kind != ResponseRows || len(empty.Rows) != 0 {
+	if empty.Kind != ResponseRows || len(empty.JSONRows()) != 0 {
 		t.Fatalf("post-delete SELECT = %+v, want zero rows", empty)
 	}
 }
@@ -139,7 +139,7 @@ func TestAcceptanceReadSnapshotPinned(t *testing.T) {
 
 	// A fresh read request observes the committed write.
 	sel := exec(t, conn, ownedRequest(`SELECT id FROM docs ORDER BY id`))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 2 {
+	if sel.Kind != ResponseRows || len(sel.JSONRows()) != 2 {
 		t.Fatalf("post-release SELECT = %+v, want two rows", sel)
 	}
 }
@@ -212,7 +212,7 @@ func TestAcceptanceRestartDrainsInFlight(t *testing.T) {
 	t.Cleanup(func() { _ = srv2.Close() })
 	conn2 := dial(t, srv2)
 	sel := exec(t, conn2, ownedRequest(`SELECT id, name FROM docs`))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != ResponseRows || len(sel.JSONRows()) != 1 {
 		t.Fatalf("post-restart SELECT = %+v, want the persisted row", sel)
 	}
 	if got := cellText(t, sel, 0, 0); got != `"a"` {
@@ -324,7 +324,7 @@ func TestAcceptanceResourceLimits(t *testing.T) {
 		// The connection remains usable within the cap.
 		ok := ownedRequest(`SELECT id FROM docs WHERE id = ?`, StringParam("a"))
 		ok.MaxRows = 1
-		if got := exec(t, conn, ok); got.Kind != ResponseRows || len(got.Rows) != 1 {
+		if got := exec(t, conn, ok); got.Kind != ResponseRows || len(got.JSONRows()) != 1 {
 			t.Fatalf("within-cap SELECT = %+v, want one row", got)
 		}
 	})
@@ -339,7 +339,7 @@ func TestAcceptanceResourceLimits(t *testing.T) {
 		}
 		// The connection remains usable for a bounded query.
 		ok := ownedRequest(`SELECT id FROM docs WHERE id = ?`, StringParam("a"))
-		if got := exec(t, conn, ok); got.Kind != ResponseRows || len(got.Rows) != 1 {
+		if got := exec(t, conn, ok); got.Kind != ResponseRows || len(got.JSONRows()) != 1 {
 			t.Fatalf("post-limit SELECT = %+v, want one row", got)
 		}
 	})
@@ -419,7 +419,7 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 
 	// Valid text is parsed, planned, bound, and executed locally.
 	sel := exec(t, conn, ownedRequest(sql, NumberParam("7")))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != ResponseRows || len(sel.JSONRows()) != 1 {
 		t.Fatalf("re-parsed SELECT = %+v, want one row", sel)
 	}
 	if got := cellText(t, sel, 0, 0); got != `"a"` {

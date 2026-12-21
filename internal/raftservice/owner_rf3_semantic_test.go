@@ -219,11 +219,11 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 	} {
 		call := makePointCall(test.sql, test.id)
 		direct, err := local.DoReplicatedCall(ctx, endpoint, &call)
-		if err != nil || direct.Response.Kind != shardservice.ReplicatedQueryResult || direct.SQL == nil || len(direct.SQL.Rows) != test.rows {
+		if err != nil || direct.Response.Kind != shardservice.ReplicatedQueryResult || direct.SQL == nil || direct.SQL.RowCount() != test.rows {
 			t.Fatalf("local point %s: response=%+v sql=%+v err=%v", test.name, direct.Response, direct.SQL, err)
 		}
 		wire, err := remote.DoReplicatedCall(ctx, endpoint, &call)
-		if err != nil || wire.Response.Kind != shardservice.ReplicatedQueryResult || !reflect.DeepEqual(direct.SQL, wire.SQL) {
+		if err != nil || wire.Response.Kind != shardservice.ReplicatedQueryResult || !sameSQLResult(direct.SQL, wire.SQL) {
 			t.Fatalf("remote point %s: direct=%+v remote=%+v err=%v", test.name, direct, wire, err)
 		}
 	}
@@ -248,17 +248,17 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 			t.Fatal("local SQL crossed a socket or nested result frame")
 		}
 		wire, err := remote.DoReplicatedCall(ctx, endpoint, &call)
-		if err != nil || !reflect.DeepEqual(direct.SQL, wire.SQL) || direct.Response.Kind != wire.Response.Kind || direct.Response.Refusal != wire.Response.Refusal || direct.Response.ReadApplied != wire.Response.ReadApplied {
+		if err != nil || !sameSQLResult(direct.SQL, wire.SQL) || direct.Response.Kind != wire.Response.Kind || direct.Response.Refusal != wire.Response.Refusal || direct.Response.ReadApplied != wire.Response.ReadApplied {
 			t.Fatalf("local/TLS mismatch for %s: direct=%+v remote=%+v err=%v", sql, direct, wire, err)
 		}
-		if direct.SQL != nil && len(direct.SQL.Rows) != 0 && retained == nil {
+		if direct.SQL != nil && direct.SQL.RowCount() != 0 && retained == nil {
 			retained = direct.SQL
 		}
 	}
 	if remote.Stats().Dials == 0 || servers[leader].Stats().SemanticDispatch == 0 {
 		t.Fatal("both transport paths were not exercised")
 	}
-	if retained == nil || string(retained.Rows[0][0].Bytes) != `"a"` || string(retained.Rows[0][1].Bytes) != `""` {
+	if retained == nil || string(retained.JSONRows()[0][0].Bytes) != `"a"` || string(retained.Rows[0][1].Bytes) != `""` {
 		t.Fatalf("retained point result=%+v", retained)
 	}
 	for _, transport := range []gateway.ReplicatedCallRoundTripper{local, remote} {
@@ -324,4 +324,20 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 			t.Fatalf("reply admission leaked: %d", got)
 		}
 	}
+}
+
+// sameSQLResult compares two SQL results by value. The in-process path keeps
+// owned typed cells while the socket path decodes the columnar batch, so the
+// two are compared through their canonical JSON row spelling rather than by
+// representation.
+func sameSQLResult(a, b *shardservice.ShardResponse) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	x, y := *a, *b
+	x.Rows, y.Rows = x.JSONRows(), y.JSONRows()
+	if len(x.Rows) == 0 && len(y.Rows) == 0 {
+		x.Rows, y.Rows = nil, nil
+	}
+	return reflect.DeepEqual(x, y)
 }

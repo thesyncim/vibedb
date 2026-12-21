@@ -15,7 +15,7 @@ func BenchmarkSQLMergeWindow(b *testing.B) {
 	for shard := range 8 {
 		r := rowsOf()
 		for i := range 1024 {
-			r.Rows = append(r.Rows, []shardservice.Cell{cell(strconv.Itoa(i*8 + shard))})
+			r.Rows = append(r.JSONRows(), []shardservice.Cell{cell(strconv.Itoa(i*8 + shard))})
 		}
 		parts = append(parts, r)
 	}
@@ -78,16 +78,16 @@ func TestSQLMergeReusesEscapedHeads(t *testing.T) {
 	right := rowsOf(`"a"`, `"\u0062"`, `"d"`)
 	for i, part := range []*shardservice.ShardResponse{left, right} {
 		part.Columns = append(part.Columns, shardservice.Column{Name: "n"})
-		for j := range part.Rows {
+		for j := range part.JSONRows() {
 			n := 2
 			if i == 0 && j == 1 {
 				n = 1
 			}
-			part.Rows[j] = append(part.Rows[j], cell(strconv.Itoa(n)))
+			part.Rows[j] = append(part.JSONRows()[j], cell(strconv.Itoa(n)))
 		}
 	}
 	_, got, err := mergeRowsWindow([]*shardservice.ShardResponse{left, right}, []OrderKey{{Column: 0}, {Column: 1, Desc: true}}, 0, 0, false)
-	want := [][]shardservice.Cell{left.Rows[0], right.Rows[0], left.Rows[1], right.Rows[1], left.Rows[2], right.Rows[2]}
+	want := [][]shardservice.Cell{left.JSONRows()[0], right.JSONRows()[0], left.JSONRows()[1], right.JSONRows()[1], left.JSONRows()[2], right.JSONRows()[2]}
 	if err != nil || len(got) != len(want) {
 		t.Fatal(got, err)
 	}

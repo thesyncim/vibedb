@@ -33,7 +33,7 @@ func TestDecodeReplicatedSQLResponseIntoZeroAlloc(t *testing.T) {
 	}
 	allocs := testing.AllocsPerRun(200, func() {
 		got, err := DecodeReplicatedSQLResponseInto(frame, &ws)
-		if err != nil || len(got.Rows) != 1 {
+		if err != nil || len(got.JSONRows()) != 1 {
 			t.Fatalf("decode failed: %v", err)
 		}
 	})

@@ -67,14 +67,14 @@ func (t *mutationImageTamperTransport) Do(
 	if err != nil || req == nil || !req.MutationImageCapture || response == nil {
 		return response, err
 	}
-	for i := range response.Rows {
-		if len(response.Rows[i]) != 3 || response.Rows[i][2].Null {
+	for i := range response.JSONRows() {
+		if len(response.JSONRows()[i]) != 3 || response.JSONRows()[i][2].Null {
 			continue
 		}
-		before := response.Rows[i][2].Bytes
+		before := response.JSONRows()[i][2].Bytes
 		after := bytes.Replace(before, []byte(`"n":778`), []byte(`"n":779`), 1)
 		if !bytes.Equal(before, after) {
-			response.Rows[i][2].Bytes = after
+			response.JSONRows()[i][2].Bytes = after
 			t.tampered = true
 		}
 	}
@@ -1050,7 +1050,7 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 		if queryErr != nil {
 			t.Fatalf("read index relation %s: %v", shard.id, queryErr)
 		}
-		for _, row := range response.Rows {
+		for _, row := range response.JSONRows() {
 			if len(row) == 1 && string(row[0].Bytes) == `["`+baseKey+`"]` {
 				foundLocator = true
 			}

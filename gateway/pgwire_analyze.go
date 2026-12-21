@@ -1195,8 +1195,8 @@ func (e *Executor) analyzeShard(
 				result.exactRows = rows
 				cellIdx = 1
 			}
-			if len(resp.Rows) > 0 {
-				row := resp.Rows[0]
+			if len(resp.JSONRows()) > 0 {
+				row := resp.JSONRows()[0]
 				for _, col := range chunk {
 					ca := result.columns[col]
 					ca.hasExactAgg = true
@@ -1241,7 +1241,7 @@ func (e *Executor) analyzeShard(
 			maxBytes,
 		)
 		if scanErr == nil {
-			result.census = uint64(len(scanResp.Rows)) >= result.exactRows
+			result.census = uint64(len(scanResp.JSONRows())) >= result.exactRows
 		} else if !errors.Is(scanErr, ErrResultLimit) {
 			return nil, scanErr
 		}
@@ -1277,13 +1277,13 @@ func (e *Executor) analyzeShard(
 			}
 			projectedDoc = true
 		}
-		result.census = uint64(len(scanResp.Rows)) >= result.exactRows
+		result.census = uint64(len(scanResp.JSONRows())) >= result.exactRows
 	}
 
 	allowDiscovery := !explicitCols && !hasDeclared
 	var scratch []byte
 	if projectedDoc {
-		for _, row := range scanResp.Rows {
+		for _, row := range scanResp.JSONRows() {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1314,7 +1314,7 @@ func (e *Executor) analyzeShard(
 	}
 	seen := make([]uint64, (analyzeMaxDiscoveredColumns+63)/64)
 
-	for rowOrdinal, row := range scanResp.Rows {
+	for rowOrdinal, row := range scanResp.JSONRows() {
 		if rowOrdinal&1023 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1894,10 +1894,10 @@ func buildAnalyzeHistogram(
 // --- JSON & Cell Helpers -----------------------------------------------------
 
 func parseAnalyzeUint64Cell(resp *shardservice.ShardResponse, rowIdx, colIdx int) (uint64, error) {
-	if resp == nil || rowIdx >= len(resp.Rows) || colIdx >= len(resp.Rows[rowIdx]) {
+	if resp == nil || rowIdx >= len(resp.JSONRows()) || colIdx >= len(resp.Rows[rowIdx]) {
 		return 0, nil
 	}
-	cell := resp.Rows[rowIdx][colIdx]
+	cell := resp.JSONRows()[rowIdx][colIdx]
 	if cell.Null || len(cell.Bytes) == 0 {
 		return 0, nil
 	}

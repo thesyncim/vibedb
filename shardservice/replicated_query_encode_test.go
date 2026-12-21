@@ -10,28 +10,43 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// This is the former collectRows + EncodeResponse path, retained as the wire
-// oracle and benchmark comparison for direct cursor encoding.
+// materializeSQLCursor is the collectRows + EncodeResponse path, retained as
+// the wire oracle and benchmark comparison for direct cursor encoding.
 func materializeSQLCursor(cursor query.Cursor, names []string) ([]byte, error) {
 	columns := make([]Column, len(names))
 	for i, name := range names {
 		columns[i] = Column{Name: name, TypeOID: pgOIDJSON}
 	}
-	var rows [][]Cell
+	var cells []query.Cell
+	var arena []byte
 	for cursor.Next() {
-		row := make([]Cell, len(names))
 		for i := range names {
-			cell := cursor.Cell(i)
-			row[i].Null = cell.IsNull()
-			if !cell.IsNull() {
-				row[i].Bytes = cell.AppendJSON(nil)
-			}
+			var cell query.Cell
+			cell, arena = query.OwnCellInto(arena, cursor.Cell(i))
+			cells = append(cells, cell)
 		}
-		rows = append(rows, row)
 	}
 	var encoded bytes.Buffer
-	err := EncodeResponse(&encoded, RowsResponse(columns, rows))
+	err := EncodeResponse(&encoded, &ShardResponse{Kind: ResponseRows, Columns: columns, Data: TypedRows(len(names), cells)})
 	return encoded.Bytes(), err
+}
+
+// sqlReadBudget is the frame budget encodeSQLReadCursorInto charges cursor:
+// the smallest limit that admits it.
+func sqlReadBudget(t testing.TB, cursor query.Cursor, names []string) int {
+	t.Helper()
+	budget, ok := newSQLRowBudget(names, maxFrameBody)
+	if !ok {
+		t.Fatal("names exceed the frame")
+	}
+	for cursor.Next() {
+		for i := range names {
+			if !budget.cell(cursor.Cell(i)) {
+				t.Fatal("cursor exceeds the frame")
+			}
+		}
+	}
+	return budget.size
 }
 
 func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
@@ -68,16 +83,20 @@ func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := encodeSQLReadCursor(cursor, statement.Columns(), len(want), nil)
+			limit := sqlReadBudget(t, cursor, statement.Columns())
+			if limit < len(want) {
+				t.Fatalf("budget %d below the %d-byte frame", limit, len(want))
+			}
+			got, err := encodeSQLReadCursor(cursor, statement.Columns(), limit, nil)
 			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
 				t.Fatalf("wire mismatch: %v\n got %x\nwant %x", err, got, want)
 			}
-			if partial, err := encodeSQLReadCursor(cursor, statement.Columns(), len(want)-1, nil); partial != nil || !errors.Is(err, errSQLReadFrameBound) {
+			if partial, err := encodeSQLReadCursor(cursor, statement.Columns(), limit-1, nil); partial != nil || !errors.Is(err, errSQLReadFrameBound) {
 				t.Fatalf("exact frame bound: bytes=%d err=%v", len(partial), err)
 			}
 			var cancel query.CancelFlag
 			cancel.Cancel()
-			if partial, err := encodeSQLReadCursor(cursor, statement.Columns(), len(want), &cancel); partial != nil || !errors.Is(err, query.ErrCanceled) {
+			if partial, err := encodeSQLReadCursor(cursor, statement.Columns(), limit, &cancel); partial != nil || !errors.Is(err, query.ErrCanceled) {
 				t.Fatalf("cancellation: bytes=%d err=%v", len(partial), err)
 			}
 			// Once encoded, neither source nor execution storage is retained.
@@ -99,15 +118,15 @@ func TestOrdinaryResponseOwnsFrameAndClipsCells(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(raw)
-	for i, row := range got.Rows {
+	for i, row := range got.JSONRows() {
 		if cap(row) != len(row) || cap(row[0].Bytes) != len(row[0].Bytes) ||
-			row[0].Null != want.Rows[i][0].Null || !bytes.Equal(row[0].Bytes, want.Rows[i][0].Bytes) {
+			row[0].Null != want.JSONRows()[i][0].Null || !bytes.Equal(row[0].Bytes, want.JSONRows()[i][0].Bytes) {
 			t.Fatalf("owned row %d: %+v", i, row)
 		}
 	}
-	_ = append(got.Rows[0][0].Bytes, 'x')
-	_ = append(got.Rows[0], Cell{Null: true})
-	if string(got.Rows[1][0].Bytes) != `"second"` {
+	_ = append(got.JSONRows()[0][0].Bytes, 'x')
+	_ = append(got.JSONRows()[0], Cell{Null: true})
+	if string(got.JSONRows()[1][0].Bytes) != `"second"` {
 		t.Fatal("append crossed an ownership boundary")
 	}
 }
@@ -178,11 +197,12 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := encodeSQLReadCursor(cursor, names, len(want), nil)
+			limit := sqlReadBudget(t, cursor, names)
+			got, err := encodeSQLReadCursor(cursor, names, limit, nil)
 			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
 				t.Fatalf("rows=%d mismatch: err=%v len=%d cap=%d want=%d", rows, err, len(got), cap(got), len(want))
 			}
-			if partial, err := encodeSQLReadCursor(cursor, names, len(want)-1, nil); partial != nil || !errors.Is(err, errSQLReadFrameBound) {
+			if partial, err := encodeSQLReadCursor(cursor, names, limit-1, nil); partial != nil || !errors.Is(err, errSQLReadFrameBound) {
 				t.Fatalf("rows=%d exact bound: bytes=%d err=%v", rows, len(partial), err)
 			}
 		}
@@ -194,14 +214,17 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := encodeSQLReadCursor(cursor, nil, 15, nil); got != nil || !errors.Is(err, errSQLReadFrameBound) {
-			t.Fatalf("limit=15: got=%d err=%v", len(got), err)
+		if got, err := encodeSQLReadCursor(cursor, nil, sqlRowsFixedBytes-1, nil); got != nil || !errors.Is(err, errSQLReadFrameBound) {
+			t.Fatalf("limit=%d: got=%d err=%v", sqlRowsFixedBytes-1, len(got), err)
 		}
-		got, err := encodeSQLReadCursor(cursor, nil, 16, nil)
-		if err != nil || len(got) != 16 || cap(got) != 16 {
-			t.Fatalf("limit=16 empty: len=%d cap=%d err=%v", len(got), cap(got), err)
+		got, err := encodeSQLReadCursor(cursor, nil, sqlRowsFixedBytes, nil)
+		if err != nil || len(got) > sqlRowsFixedBytes || cap(got) != len(got) {
+			t.Fatalf("limit=%d empty: len=%d cap=%d err=%v", sqlRowsFixedBytes, len(got), cap(got), err)
 		}
-		tooManyCols := make([]string, maxColumns+1)
+		if decoded, err := DecodeReplicatedSQLResponse(got); err != nil || decoded.RowCount() != 0 || len(decoded.Columns) != 0 {
+			t.Fatalf("empty frame decode: %+v %v", decoded, err)
+		}
+		tooManyCols := make([]string, colwireMaxCols+1)
 		if got, err := encodeSQLReadCursor(cursor, tooManyCols, MaxReplicatedSQLResultBytes, nil); got != nil || !errors.Is(err, errFieldTooLarge) {
 			t.Fatalf("tooManyCols: got=%d err=%v", len(got), err)
 		}
@@ -209,8 +232,8 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 
 	t.Run("oversize_and_cancel_keep_pool_clean", func(t *testing.T) {
 		var docs store.Segment
-		for i := range 2600 {
-			raw := fmt.Sprintf(`{"id":%d,"label":"payload-%06d"}`, i, i)
+		for i := range 8000 {
+			raw := fmt.Sprintf(`{"id":%d,"label":"payload-%06d-%x"}`, i, i, i*2654435761)
 			if _, err := docs.Append([]byte(raw)); err != nil {
 				t.Fatal(err)
 			}

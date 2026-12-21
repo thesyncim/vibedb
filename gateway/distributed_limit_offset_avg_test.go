@@ -42,7 +42,7 @@ func (r *recordingShardTransport) Do(
 	if req.SQL != "" {
 		rows := 0
 		if resp != nil {
-			rows = len(resp.Rows)
+			rows = len(resp.JSONRows())
 		}
 		r.mu.Lock()
 		r.calls = append(r.calls, recordedShardCall{
@@ -66,7 +66,7 @@ func (r *recordingShardTransport) DoBatches(
 	totalRows := 0
 	err := r.base.DoBatches(ctx, address, req, func(batch *shardservice.ShardResponse) error {
 		if batch != nil {
-			totalRows += len(batch.Rows)
+			totalRows += len(batch.JSONRows())
 		}
 		return onBatch(batch)
 	})

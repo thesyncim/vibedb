@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"io"
 	"math"
@@ -557,11 +558,7 @@ func responsePayloadBytes(resp *ShardResponse) uint64 {
 	for i := range resp.Columns {
 		total = saturatingPayloadAdd(total, uint64(len(resp.Columns[i].Name)))
 	}
-	for i := range resp.Rows {
-		for j := range resp.Rows[i] {
-			total = saturatingPayloadAdd(total, uint64(len(resp.Rows[i][j].Bytes)))
-		}
-	}
+	total = saturatingPayloadAdd(total, resp.RowPayloadBytes())
 	total = saturatingPayloadAdd(total, uint64(len(resp.ErrorMessage)))
 	total = saturatingPayloadAdd(total, uint64(len(resp.DocumentScan.Next)))
 	total = saturatingPayloadAdd(total, uint64(len(resp.Transaction.Record)))
@@ -1724,8 +1721,7 @@ func (c *shardConn) executeQuery(
 	}
 	defer cur.Close()
 
-	rows := collectRows(&cur, len(columns))
-	return RowsResponse(columns, rows)
+	return &ShardResponse{Kind: ResponseRows, Columns: columns, Data: collectRows(&cur, len(columns))}
 }
 
 // executeQueryBatches consumes a materialized SQL cursor into independently
@@ -1777,96 +1773,92 @@ func (c *shardConn) executeQueryBatches(
 	return streamCursorBatches(&cur, columns, limits, write)
 }
 
-// streamCursorBatches packs cell JSON into one pre-sized arena per frame. The
-// negotiated capacity prevents growth, so Cell.Bytes can point directly into
-// it without a per-cell allocation or a staging copy.
+// rowCursor is the cursor shape the row encoders read: sqldriver.Cursor and
+// query.Cursor both satisfy it.
+type rowCursor interface {
+	Next() bool
+	Cell(column int) query.Cell
+}
+
+// streamCursorBatches appends cursor cells straight into one reused colwire
+// builder per stream and cuts a frame whenever the next row would exceed the
+// negotiated row, cell or byte bound (charged with CellFrameBytes). The
+// writer encodes the builder directly into its frame arena, so every cell is
+// copied once into the builder and once into the frame, never spelled as
+// JSON.
 func streamCursorBatches(
-	cur *sqldriver.Cursor,
+	cur rowCursor,
 	cols []Column,
 	limits RowBatchRequest,
 	write func(*ShardResponse) error,
 ) error {
 	ncols := len(cols)
-	batchRows := int(limits.BatchRows)
-	if byBytes := int(limits.BatchBytes) / ncols; byBytes < batchRows {
-		batchRows = byBytes
+	if ncols > colwireMaxCols {
+		return write(NewErrorResponse(ErrorResourceLimit,
+			"shardservice: a row batch has too many result columns"))
 	}
-	if byCells := int(MaxRowBatchCells) / ncols; byCells < batchRows {
-		batchRows = byCells
+	builder := rowBuilderPool.Get().(*colwire.Builder)
+	defer rowBuilderPool.Put(builder)
+	builder.Reset(ncols)
+	var rowCells [64]query.Cell
+	row := rowCells[:0]
+	if ncols > len(rowCells) {
+		row = make([]query.Cell, 0, ncols)
 	}
-	if batchRows < 1 {
-		batchRows = 1
-	}
-
-	rows := make([][]Cell, 0, batchRows)
-	cells := make([]Cell, 0, batchRows*ncols)
-	arena := make([]byte, 0, int(limits.BatchBytes))
 	rowDataBytes := 0
+	var payload uint64
 	sequence := uint32(0)
+	resp := ShardResponse{Kind: ResponseRowBatch}
 
 	flush := func(final bool) error {
-		rows = rows[:0]
-		for start := 0; start < len(cells); start += ncols {
-			rows = append(rows, cells[start:start+ncols:start+ncols])
-		}
 		batchCols := []Column(nil)
 		if sequence == 0 {
 			batchCols = cols
 		}
-		resp := &ShardResponse{
-			Kind: ResponseRowBatch, Columns: batchCols, Rows: rows,
+		resp = ShardResponse{
+			Kind: ResponseRowBatch, Columns: batchCols, Data: builderRows(builder, payload),
 			RowBatch: RowBatchReply{
 				Sequence: sequence, ColumnCount: uint32(ncols), Final: final,
 			},
 		}
-		if err := write(resp); err != nil {
+		if err := write(&resp); err != nil {
 			return err
 		}
+		resp = ShardResponse{}
 		sequence++
-		cells = cells[:0]
-		arena = arena[:0]
+		builder.Reset(ncols)
 		rowDataBytes = 0
+		payload = 0
 		return nil
 	}
 
 	for cur.Next() {
 		pendingBytes := 0
+		var pendingPayload uint64
+		row = row[:0]
 		for i := 0; i < ncols; i++ {
 			cell := cur.Cell(i)
-			if cell.IsNull() {
-				pendingBytes++
-				continue
+			row = append(row, cell)
+			pendingBytes += CellFrameBytes(cell)
+			if !cell.IsNull() {
+				pendingPayload += uint64(CellPayloadBytes(cell))
 			}
-			payload := cell.Payload()
-			if payload != nil {
-				pendingBytes += 1 + 4 + len(payload)
-				continue
-			}
-			var scratch [32]byte
-			pendingBytes += 1 + 4 + len(cell.AppendJSON(scratch[:0]))
 		}
 		if pendingBytes > int(limits.BatchBytes) {
 			return write(NewErrorResponse(ErrorResourceLimit,
 				"shardservice: one encoded row exceeds the row-batch byte limit"))
 		}
-		if len(cells) != 0 && (len(cells)/ncols >= int(limits.BatchRows) ||
-			len(cells)+ncols > int(MaxRowBatchCells) ||
+		if n := builder.Rows(); n != 0 && (n >= int(limits.BatchRows) ||
+			(n+1)*ncols > int(MaxRowBatchCells) ||
 			rowDataBytes+pendingBytes > int(limits.BatchBytes)) {
 			if err := flush(false); err != nil {
 				return err
 			}
 		}
-		for i := 0; i < ncols; i++ {
-			cell := cur.Cell(i)
-			if cell.IsNull() {
-				cells = append(cells, Cell{Null: true})
-				continue
-			}
-			start := len(arena)
-			arena = cell.AppendJSON(arena)
-			cells = append(cells, Cell{Bytes: arena[start:len(arena):len(arena)]})
-		}
+		_ = builder.AppendRow(row)
+		clear(row)
 		rowDataBytes += pendingBytes
+		payload += pendingPayload
 	}
 	return flush(true)
 }
@@ -2117,24 +2109,31 @@ func responseColumns(prep *sqldriver.Prepared) []Column {
 	return cols
 }
 
-// collectRows materializes every cursor row into owned wire cells. Each cell's
-// bytes are copied because the cursor's storage is valid only until it closes;
-// the result is already bounded by the session's result limits.
-func collectRows(cur *sqldriver.Cursor, ncols int) [][]Cell {
-	var rows [][]Cell
+// collectRows materializes every cursor row into owned typed cells (one cell
+// slab and one byte arena). The cells are owned because the cursor's storage
+// is valid only until it closes; the result is already bounded by the
+// session's result limits.
+func collectRows(cur *sqldriver.Cursor, ncols int) RowData {
+	var cells []query.Cell
+	var arena []byte
+	var payload uint64
 	for cur.Next() {
-		row := make([]Cell, ncols)
 		for i := 0; i < ncols; i++ {
 			cell := cur.Cell(i)
-			if cell.IsNull() {
-				row[i] = Cell{Null: true}
+			if cell.IsNull() || cell.Kind() == query.TypeAny {
+				cells = append(cells, query.NullCell())
 				continue
 			}
-			row[i] = Cell{Bytes: cell.AppendJSON(nil)}
+			payload += uint64(CellPayloadBytes(cell))
+			cell, arena = query.OwnCellInto(arena, cell)
+			cells = append(cells, cell)
 		}
-		rows = append(rows, row)
 	}
-	return rows
+	d := RowData{present: true, cols: ncols, payload: payload, cells: cells}
+	if ncols > 0 {
+		d.rows = len(cells) / ncols
+	}
+	return d
 }
 
 // runtimeArgs materializes each typed parameter into the standard-library value

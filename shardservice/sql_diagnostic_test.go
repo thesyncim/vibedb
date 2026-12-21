@@ -161,6 +161,7 @@ func TestLegacyResponsesKeepExactWireAndLayout(t *testing.T) {
 		Transaction     TransactionReply
 		Exchange        ExchangeReply
 		CursorID        uint64
+		Data            RowData
 	}
 	if got, want := unsafe.Sizeof(ShardResponse{}), unsafe.Sizeof(legacyShardResponseLayout{}); got != want {
 		t.Fatalf("ShardResponse size = %d, want legacy %d", got, want)

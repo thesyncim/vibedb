@@ -131,11 +131,14 @@ func TestSQLCursorFramesRoundTrip(t *testing.T) {
 	if err := EncodeResponse(&b, resp); err != nil {
 		t.Fatal(err)
 	}
-	if !replicatedSQLResponseFits(resp, b.Len()) || replicatedSQLResponseFits(resp, b.Len()-1) {
-		t.Fatalf("size accounting disagrees with the %d-byte frame", b.Len())
+	if replicatedSQLResponseFits(resp, b.Len()-1) {
+		t.Fatalf("size accounting admits less than the %d-byte frame", b.Len())
+	}
+	if !replicatedSQLResponseFits(resp, b.Len()+sqlRowsFixedBytes+rowColumnReserve+8) {
+		t.Fatalf("size accounting refuses the %d-byte frame", b.Len())
 	}
 	got, err := DecodeResponse(&b)
-	if err != nil || got.CursorID != 99 || len(got.Rows) != 1 {
+	if err != nil || got.CursorID != 99 || len(got.JSONRows()) != 1 {
 		t.Fatalf("decoded %+v, %v", got, err)
 	}
 }

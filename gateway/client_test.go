@@ -108,13 +108,13 @@ func TestClientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SELECT: %v", err)
 	}
-	if sel.Kind != shardservice.ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != shardservice.ResponseRows || len(sel.JSONRows()) != 1 {
 		t.Fatalf("SELECT = %+v, want one row", sel)
 	}
 	if sel.HasReadPosition || !sel.ReadPosition.IsZero() {
 		t.Fatalf("strong read claimed unimplemented applied position %+v", sel.ReadPosition)
 	}
-	if got := string(sel.Rows[0][0].Bytes); got != `"keep"` {
+	if got := string(sel.JSONRows()[0][0].Bytes); got != `"keep"` {
 		t.Fatalf("selected id = %s, want \"keep\"", got)
 	}
 }
@@ -152,8 +152,8 @@ func TestClientBoundedRowBatchesAndConnectionReuse(t *testing.T) {
 		} else if len(batch.Columns) != 0 {
 			t.Fatalf("continuation repeated schema: %+v", batch.Columns)
 		}
-		for i := range batch.Rows {
-			ids = append(ids, string(batch.Rows[i][0].Bytes))
+		for i := range batch.JSONRows() {
+			ids = append(ids, string(batch.JSONRows()[i][0].Bytes))
 		}
 		return nil
 	})
@@ -177,7 +177,7 @@ func TestClientBoundedRowBatchesAndConnectionReuse(t *testing.T) {
 	read := ownedReq(`SELECT id FROM docs WHERE id = ?`, shardservice.StringParam("a"))
 	read.ExecutionMode = shardservice.ExecutionReadOnly
 	resp, err := c.Do(ctx, "shard-a", read)
-	if err != nil || len(resp.Rows) != 1 {
+	if err != nil || len(resp.JSONRows()) != 1 {
 		t.Fatalf("post-stream read = %+v, %v", resp, err)
 	}
 }

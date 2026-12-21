@@ -137,7 +137,7 @@ func TestServerReadStaleClosedTimestampAdmission(t *testing.T) {
 	// ReadCut <= ClosedTimestamp (strictly less) succeeds.
 	req.ReadCut = t1
 	resp := roundTrip(t, conn, req)
-	if resp.Kind != ResponseRows || len(resp.Rows) != 1 {
+	if resp.Kind != ResponseRows || len(resp.JSONRows()) != 1 {
 		t.Fatalf("ReadStale(t1 <= t2) = %+v, want 1 row", resp)
 	}
 	if !resp.ObservedTimestamp().Equal(t1) {
@@ -147,7 +147,7 @@ func TestServerReadStaleClosedTimestampAdmission(t *testing.T) {
 	// ReadCut == ClosedTimestamp succeeds.
 	req.ReadCut = t2
 	resp = roundTrip(t, conn, req)
-	if resp.Kind != ResponseRows || len(resp.Rows) != 1 {
+	if resp.Kind != ResponseRows || len(resp.JSONRows()) != 1 {
 		t.Fatalf("ReadStale(t2 == t2) = %+v, want 1 row", resp)
 	}
 	if !resp.ObservedTimestamp().Equal(t2) {
@@ -157,7 +157,7 @@ func TestServerReadStaleClosedTimestampAdmission(t *testing.T) {
 	// Empty ReadCut uses ClosedTimestamp directly.
 	req.ReadCut = hlc.Timestamp{}
 	resp = roundTrip(t, conn, req)
-	if resp.Kind != ResponseRows || len(resp.Rows) != 1 {
+	if resp.Kind != ResponseRows || len(resp.JSONRows()) != 1 {
 		t.Fatalf("ReadStale(empty) = %+v, want 1 row", resp)
 	}
 	if !resp.ObservedTimestamp().Equal(t2) {
@@ -192,7 +192,7 @@ func TestServerReadSessionCausalOrdering(t *testing.T) {
 	req.ReadCut = remoteCut
 
 	resp1 := roundTrip(t, conn, req)
-	if resp1.Kind != ResponseRows || len(resp1.Rows) != 1 {
+	if resp1.Kind != ResponseRows || len(resp1.JSONRows()) != 1 {
 		t.Fatalf("ReadSession #1 = %+v, want 1 row", resp1)
 	}
 	obs1 := resp1.ObservedTimestamp()
@@ -210,7 +210,7 @@ func TestServerReadSessionCausalOrdering(t *testing.T) {
 	))
 	req.ReadCut = obs1
 	resp2 := roundTrip(t, conn, req)
-	if resp2.Kind != ResponseRows || len(resp2.Rows) != 1 {
+	if resp2.Kind != ResponseRows || len(resp2.JSONRows()) != 1 {
 		t.Fatalf("ReadSession #2 = %+v, want 1 row", resp2)
 	}
 	if got := cellText(t, resp2, 0, 1); got != `11` {
@@ -441,7 +441,7 @@ func TestServerReadPolicyConcurrentRace(t *testing.T) {
 					req.ReadCut = baseTS
 				}
 				resp := roundTrip(t, conn, req)
-				if resp.Kind != ResponseRows || len(resp.Rows) != 1 {
+				if resp.Kind != ResponseRows || len(resp.JSONRows()) != 1 {
 					t.Errorf("goroutine %d iter %d policy %s = %+v, want 1 row", id, iter, req.ReadPolicy, resp)
 					return
 				}

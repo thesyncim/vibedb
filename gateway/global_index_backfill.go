@@ -198,7 +198,7 @@ func (e *Executor) RunGlobalIndexBackfillTask(
 		!response.DocumentScan.Present {
 		return nil, ErrIndexBackfillTask
 	}
-	groups, err := buildBackfillGroups(program, baseTarget, response.Rows)
+	groups, err := buildBackfillGroups(program, baseTarget, response.JSONRows())
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func (e *Executor) RunGlobalIndexBackfillTask(
 	}
 	return &GlobalIndexBackfillResult{
 		Next: append([]byte(nil), response.DocumentScan.Next...),
-		Rows: len(response.Rows), Complete: response.DocumentScan.Complete,
+		Rows: len(response.JSONRows()), Complete: response.DocumentScan.Complete,
 	}, nil
 }
 

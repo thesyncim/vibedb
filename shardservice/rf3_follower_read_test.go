@@ -684,15 +684,15 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 		req, inner = makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, readCut)
 		resp = servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, req, true, inner, true)
 		if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil ||
-			resp.sqlResult.Kind != ResponseRows || len(resp.sqlResult.Rows) != 2 {
+			resp.sqlResult.Kind != ResponseRows || len(resp.sqlResult.JSONRows()) != 2 {
 			t.Fatalf("semantic follower1 ReadStale(%v) = (%+v, sql=%+v), want 2 rows", readCut, resp, resp.sqlResult)
 		}
 		if got := resp.sqlResult.ObservedTimestamp(); got != t1 {
 			t.Fatalf("semantic follower1 ReadStale(%v) ObservedTimestamp = %v, want %v", readCut, got, t1)
 		}
-		if string(resp.sqlResult.Rows[0][0].Bytes) != `"a"` || string(resp.sqlResult.Rows[1][0].Bytes) != `"b"` {
+		if string(resp.sqlResult.JSONRows()[0][0].Bytes) != `"a"` || string(resp.sqlResult.JSONRows()[1][0].Bytes) != `"b"` {
 			t.Fatalf("semantic follower1 rows = [%s, %s], want [\"a\", \"b\"]",
-				resp.sqlResult.Rows[0][0].Bytes, resp.sqlResult.Rows[1][0].Bytes)
+				resp.sqlResult.JSONRows()[0][0].Bytes, resp.sqlResult.JSONRows()[1][0].Bytes)
 		}
 		if resp.readLease != nil {
 			resp.readLease.Release()
@@ -716,7 +716,7 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode wire response: %v", err)
 		}
-		if decoded.Kind != ResponseRows || len(decoded.Rows) != 2 {
+		if decoded.Kind != ResponseRows || len(decoded.JSONRows()) != 2 {
 			t.Fatalf("wire follower1 decoded = %+v, want 2 rows", decoded)
 		}
 		if got := decoded.ObservedTimestamp(); got != t1 {
@@ -756,7 +756,7 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 	oldReq, oldInner := makeReq(follower2, `SELECT id FROM docs ORDER BY id`, ReadStale, t1)
 	oldResp := servers[follower2].executeReplicatedAuthenticatedCallValidated(ctx, oldReq, true, oldInner, true)
 	if oldResp.Kind != ReplicatedQueryResult || oldResp.sqlResult == nil ||
-		oldResp.sqlResult.Kind != ResponseRows || len(oldResp.sqlResult.Rows) != 2 ||
+		oldResp.sqlResult.Kind != ResponseRows || len(oldResp.sqlResult.JSONRows()) != 2 ||
 		oldResp.sqlResult.ObservedTimestamp() != t1 {
 		t.Fatalf("lagging follower2 ReadStale(t1) = (%+v, sql=%+v), want 2 rows @ t1", oldResp, oldResp.sqlResult)
 	}
@@ -768,7 +768,7 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 	f1Req, f1Inner := makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, t2)
 	f1Resp := servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, f1Req, true, f1Inner, true)
 	if f1Resp.Kind != ReplicatedQueryResult || f1Resp.sqlResult == nil ||
-		f1Resp.sqlResult.Kind != ResponseRows || len(f1Resp.sqlResult.Rows) != 4 ||
+		f1Resp.sqlResult.Kind != ResponseRows || len(f1Resp.sqlResult.JSONRows()) != 4 ||
 		f1Resp.sqlResult.ObservedTimestamp() != t2 {
 		t.Fatalf("follower1 ReadStale(t2) = (%+v, sql=%+v), want 4 rows @ t2", f1Resp, f1Resp.sqlResult)
 	}
@@ -787,7 +787,7 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 				r, in := makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, t2)
 				res := servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, r, true, in, true)
 				if res.Kind != ReplicatedQueryResult || res.sqlResult == nil ||
-					res.sqlResult.Kind != ResponseRows || len(res.sqlResult.Rows) != 4 ||
+					res.sqlResult.Kind != ResponseRows || len(res.sqlResult.JSONRows()) != 4 ||
 					res.sqlResult.ObservedTimestamp() != t2 {
 					errCh <- errors.New("unexpected concurrent follower ReadStale result")
 					return
@@ -913,8 +913,8 @@ func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
 			response.sqlResult.Kind != ResponseRows {
 			t.Fatalf("ReadFollower response=%+v sql=%+v, want rows", response, response.sqlResult)
 		}
-		ids := make([]string, len(response.sqlResult.Rows))
-		for i, row := range response.sqlResult.Rows {
+		ids := make([]string, len(response.sqlResult.JSONRows()))
+		for i, row := range response.sqlResult.JSONRows() {
 			ids[i] = string(row[0].Bytes)
 		}
 		if response.readLease != nil {

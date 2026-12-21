@@ -307,7 +307,7 @@ func TestRF3LiveFollowerReadsClosedTimestampAndLaggingIsolation(t *testing.T) {
 		t.Fatalf("follower1 ReadStale(%v) err: %v", t1, err)
 	}
 	if res.Response.Kind != shardservice.ReplicatedQueryResult || res.SQL == nil ||
-		res.SQL.Kind != shardservice.ResponseRows || len(res.SQL.Rows) != 2 {
+		res.SQL.Kind != shardservice.ResponseRows || res.SQL.RowCount() != 2 {
 		t.Fatalf("follower1 ReadStale(%v) = (%+v, sql=%+v), want 2 rows", t1, res.Response, res.SQL)
 	}
 	call = makeFollowerCall(follower1, `SELECT id FROM docs ORDER BY id`, shardservice.ReadStale, hlc.Timestamp{})
@@ -388,7 +388,7 @@ func TestRF3LiveFollowerReadsClosedTimestampAndLaggingIsolation(t *testing.T) {
 		t.Fatalf("lagging follower2 ReadStale(t1) err: %v", err)
 	}
 	if t1Res.Response.Kind != shardservice.ReplicatedQueryResult || t1Res.SQL == nil ||
-		t1Res.SQL.Kind != shardservice.ResponseRows || len(t1Res.SQL.Rows) != 2 {
+		t1Res.SQL.Kind != shardservice.ResponseRows || t1Res.SQL.RowCount() != 2 {
 		t.Fatalf("lagging follower2 ReadStale(t1) = (%+v, sql=%+v), want 2 rows", t1Res.Response, t1Res.SQL)
 	}
 
@@ -399,7 +399,7 @@ func TestRF3LiveFollowerReadsClosedTimestampAndLaggingIsolation(t *testing.T) {
 		t.Fatalf("follower1 ReadStale(t2) err: %v", err)
 	}
 	if f1T2Res.Response.Kind != shardservice.ReplicatedQueryResult || f1T2Res.SQL == nil ||
-		f1T2Res.SQL.Kind != shardservice.ResponseRows || len(f1T2Res.SQL.Rows) != 4 {
+		f1T2Res.SQL.Kind != shardservice.ResponseRows || f1T2Res.SQL.RowCount() != 4 {
 		t.Fatalf("follower1 ReadStale(t2) = (%+v, sql=%+v), want 4 rows", f1T2Res.Response, f1T2Res.SQL)
 	}
 	if owners[leader].readIndexCalls.Load() != 0 || owners[leader].pointReadCalls.Load() != 0 {
@@ -421,7 +421,7 @@ func TestRF3LiveFollowerReadsClosedTimestampAndLaggingIsolation(t *testing.T) {
 		Deadline: 2 * time.Second, MaxRows: 20, MaxResultBytes: 4096,
 	}
 	followerRes, err := executor.QuerySQL(ctx, route, followerQuery)
-	if err != nil || followerRes.Kind != shardservice.ResponseRows || len(followerRes.Rows) != 4 {
+	if err != nil || followerRes.Kind != shardservice.ResponseRows || followerRes.RowCount() != 4 {
 		t.Fatalf("end-to-end ReadFollower = (%+v, %v), want 4 rows", followerRes, err)
 	}
 	if followerQuery.ReadPolicy != shardservice.ReadFollower || followerQuery.ReadAppliedFloor != 0 {
@@ -687,7 +687,7 @@ func TestRF3ReplicatedClosedTimestampAcrossTickAndLeaderChange(t *testing.T) {
 	}
 	requireRows := func(member int, cut hlc.Timestamp, rows int) {
 		t.Helper()
-		if sql := staleRead(member, cut); sql.Kind != shardservice.ResponseRows || len(sql.Rows) != rows {
+		if sql := staleRead(member, cut); sql.Kind != shardservice.ResponseRows || sql.RowCount() != rows {
 			t.Fatalf("member %d ReadStale(%s) = %+v, want %d rows", member, cut, sql, rows)
 		}
 	}

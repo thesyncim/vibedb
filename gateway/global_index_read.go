@@ -290,7 +290,7 @@ func (e *Executor) queryGlobalIndex(
 		}
 		return globalIndexExecution{
 			result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
-			routeKind: baseKind, candidateRows: len(response.Rows),
+			routeKind: baseKind, candidateRows: len(response.JSONRows()),
 		}, nil
 	}
 }
@@ -377,7 +377,7 @@ func (e *Executor) queryGlobalIndexReplicated(
 	}
 	return globalIndexExecution{
 		result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
-		routeKind: baseKind, candidateRows: len(response.Rows),
+		routeKind: baseKind, candidateRows: len(response.JSONRows()),
 	}, nil
 }
 
@@ -546,7 +546,7 @@ func (e *Executor) globalIndexRoundTrip(
 		if err != nil {
 			return nil, err
 		}
-		if err := checkAggregate(profile, uint64(len(response.Rows)), responseBytes(response)); err != nil {
+		if err := checkAggregate(profile, uint64(len(response.JSONRows())), responseBytes(response)); err != nil {
 			return nil, err
 		}
 		return response, nil
@@ -575,11 +575,11 @@ func globalIndexBaseCalls(
 		arena []byte
 		ends  []int
 	}
-	groups := make([]baseGroup, 0, min(len(response.Rows), program.baseManifest.ShardCount()))
+	groups := make([]baseGroup, 0, min(len(response.JSONRows()), program.baseManifest.ShardCount()))
 	positions := make(map[distribution.ShardID]int, cap(groups))
 	var workspace GlobalIndexWorkspace
-	for rowOrdinal := range response.Rows {
-		row := response.Rows[rowOrdinal]
+	for rowOrdinal := range response.JSONRows() {
+		row := response.JSONRows()[rowOrdinal]
 		if len(row) != 1 || row[0].Null || len(row[0].Bytes) == 0 {
 			return nil, nil, fmt.Errorf("%w: row %d", ErrGlobalIndexResult, rowOrdinal)
 		}

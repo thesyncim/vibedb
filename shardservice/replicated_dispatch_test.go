@@ -266,7 +266,7 @@ func TestDetachReplicatedReplyCopiesSQLAndReleasesAdmissionLease(t *testing.T) {
 	}
 	responseBytes[0] = 'X'
 	resultBytes[0] = 'X'
-	if detached.Response.Value[0] == 'X' || detached.SQL.Rows[0][0].Bytes[0] == 'X' {
+	if detached.Response.Value[0] == 'X' || detached.SQL.JSONRows()[0][0].Bytes[0] == 'X' {
 		t.Fatal("detached reply aliases released response storage")
 	}
 	lease.Release()
@@ -572,7 +572,7 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 		t.Fatalf("semantic result lost at socket boundary: %+v %v", wire, err)
 	}
 	decoded, err := DecodeResponse(bytes.NewReader(wire.Value))
-	if err != nil || string(decoded.Rows[0][0].Bytes) != "value" {
+	if err != nil || string(decoded.JSONRows()[0][0].Bytes) != "value" {
 		t.Fatalf("SQL response=%+v err=%v", decoded, err)
 	}
 	lease := &replicatedReplyLease{reply: &ReplicatedReply{Response: response, SQL: result}}
@@ -582,7 +582,7 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 	}
 	errorResult := cloneShardResponse(&ShardResponse{Kind: ResponseError, ErrorKind: ErrorMalformedRequest, ErrorMessage: unsafe.String(&message[0], len(message))})
 	name[0], message[0], value[0] = 'X', 'X', 'X'
-	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(detached.SQL.Rows[0][0].Bytes) != "value" {
+	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(detached.SQL.JSONRows()[0][0].Bytes) != "value" {
 		t.Fatal("detached result aliases released storage")
 	}
 	if err := ValidateReplicatedReply(detached); err != nil {
@@ -621,8 +621,8 @@ func TestSemanticDispatchDecodesDirectSQLFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(reply.Response.Value) != 0 || reply.SQL == nil ||
-		len(reply.SQL.Rows) != 1 || len(reply.SQL.Rows[0]) != 1 ||
-		string(reply.SQL.Rows[0][0].Bytes) != "42" {
+		len(reply.SQL.JSONRows()) != 1 || len(reply.SQL.JSONRows()[0]) != 1 ||
+		string(reply.SQL.JSONRows()[0][0].Bytes) != "42" {
 		t.Fatalf("decoded semantic reply = %+v", reply)
 	}
 	if err := ValidateReplicatedReply(reply); err != nil {

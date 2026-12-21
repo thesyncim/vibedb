@@ -3,6 +3,7 @@ package shardservice
 import (
 	"bytes"
 	"encoding/binary"
+	"reflect"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/graphwalk"
@@ -57,7 +58,18 @@ func TestGraphProbeWire(t *testing.T) {
 	for _, ids := range [][]byte{nil, r.GraphRead.IDs, make([]byte, 4096)} {
 		data := (graphwalk.Page{IDs: bytes.Clone(ids)}).Finish()
 		packed := encodeGraphRow(nil, data)
-		if !bytes.Equal(packed, encodeResponse(t, result.set(data))) {
+		// The hand-rolled frame skips the builder copy; it must decode to
+		// the same response as the ordinary encoder's frame.
+		ordinary, err := DecodeResponse(bytes.NewReader(encodeResponse(t, result.set(data))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hand, err := DecodeResponse(bytes.NewReader(packed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(hand.Columns, ordinary.Columns) || len(hand.Rows) != 1 || len(ordinary.Rows) != 1 ||
+			!bytes.Equal(hand.Rows[0][0].Bytes, ordinary.Rows[0][0].Bytes) || !bytes.Equal(hand.Rows[0][0].Bytes, data) {
 			t.Fatal("graph row differs from ordinary SQL framing")
 		}
 		decoded, err := DecodeResponse(bytes.NewReader(packed))
@@ -68,7 +80,7 @@ func TestGraphProbeWire(t *testing.T) {
 		if err != nil || !bytes.Equal(page.IDs, ids) {
 			t.Fatal(err)
 		}
-		decoded.Rows[0][0].Null = true
+		decoded.JSONRows()[0][0].Null = true
 		if _, err = decoded.GraphPage(); err == nil {
 			t.Fatal("null graph result")
 		}

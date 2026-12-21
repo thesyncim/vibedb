@@ -270,7 +270,6 @@ type Result struct {
 	Kind              shardservice.ResponseKind
 	Columns           []shardservice.Column
 	Rows              [][]shardservice.Cell
-	TypedCells        []query.Cell
 	// stream, when set, carries the rows instead of Rows: a read the
 	// caller asked to stream (withSQLStreamRequest). The caller closes it.
 	stream        *cursorStream
@@ -1515,7 +1514,6 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	opctx, cancel := tightenTimeout(ctx, p.PerShardDeadline)
 	defer cancel()
 	var resp *shardservice.ShardResponse
-	var typedCells []query.Cell
 	var err error
 	// The first page runs on the ordinary path; a larger result continues
 	// through the shard cursor that page opened.
@@ -1528,13 +1526,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		call.req.Cursor.Op, call.req.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
 		defer func() { call.req.Cursor = open }()
 	}
-	if typedClient, ok := e.client.(interface {
-		DoTyped(context.Context, string, *shardservice.ShardRequest) (*shardservice.ShardResponse, []query.Cell, error)
-	}); ok {
-		resp, typedCells, err = typedClient.DoTyped(opctx, call.address, call.req)
-	} else {
-		resp, err = e.client.Do(opctx, call.address, call.req)
-	}
+	resp, err = e.client.Do(opctx, call.address, call.req)
 	if err != nil {
 		return nil, err
 	}
@@ -1544,21 +1536,29 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 			// the cursor instead of collecting the rest here.
 			return newSingleCursorStream(ctx, request, transport, call, pin, resp), nil
 		}
-		whole := &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: resp.Columns, Rows: resp.Rows}
+		whole := &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: resp.Columns, Rows: resp.JSONRows()}
 		whole.SetObservedTimestamp(resp.ObservedTimestamp())
 		err = transport.continueSQLCursor(opctx, call.address, call.req, resp.CursorID, shardPageBytes, len(resp.Columns),
 			func(page *shardservice.ShardResponse) error {
-				whole.Rows = append(whole.Rows, page.Rows...)
+				whole.Rows = append(whole.Rows, page.JSONRows()...)
 				return checkAggregate(p, uint64(len(whole.Rows)), 0)
 			})
 		if err != nil {
 			return nil, err
 		}
-		resp, typedCells = whole, nil
+		resp = whole
 	}
 	obsTS := resp.ObservedTimestamp()
 	e.observeShardTimestamp(obsTS)
 	attempt, hasAttempt := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt)
+	if hasAttempt && attempt.directTarget != nil && !attempt.directTarget.Populated &&
+		resp.Kind == shardservice.ResponseRows && resp.Data.Present() {
+		// The pgwire caller materializes typed cells: decode the shard's
+		// columnar rows straight into its result, column at a time.
+		if err := attempt.directTarget.Materialize(resp); err != nil {
+			return nil, err
+		}
+	}
 	if hasAttempt && attempt.directTarget != nil && attempt.directTarget.Populated {
 		rows := uint64(attempt.directTarget.RowCount)
 		bytes := attempt.directTarget.WireBytes
@@ -1569,7 +1569,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		attempt.result = Result{Kind: resp.Kind, ReadCut: call.req.ReadCut, ObservedTimestamp: obsTS}
 		return &attempt.result, nil
 	}
-	rows := uint64(len(resp.Rows))
+	rows := uint64(resp.RowCount())
 	bytes := responseBytes(resp)
 	if err := checkAggregate(p, rows, bytes); err != nil {
 		return nil, err
@@ -1581,8 +1581,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 			ReadCut:           call.req.ReadCut,
 			ObservedTimestamp: obsTS,
 			Columns:           resp.Columns,
-			Rows:              resp.Rows,
-			TypedCells:        typedCells,
+			Rows:              resp.JSONRows(),
 			RowsAffected:      resp.RowsAffected,
 		}
 		return &attempt.result, nil
@@ -1592,8 +1591,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		ReadCut:           call.req.ReadCut,
 		ObservedTimestamp: obsTS,
 		Columns:           resp.Columns,
-		Rows:              resp.Rows,
-		TypedCells:        typedCells,
+		Rows:              resp.JSONRows(),
 		RowsAffected:      resp.RowsAffected,
 	}, nil
 }
@@ -1621,20 +1619,20 @@ func (e *Executor) captureIndexedMutation(
 			cause: ErrGlobalIndexMaintenanceUnsupported,
 		}
 	}
-	rows := uint64(len(resp.Rows))
+	rows := uint64(len(resp.JSONRows()))
 	resultBytes := responseBytes(resp)
 	if err := checkAggregate(p, rows, resultBytes); err != nil {
 		return err
 	}
-	for i := range resp.Rows {
-		if len(resp.Rows[i]) != 3 {
+	for i := range resp.JSONRows() {
+		if len(resp.JSONRows()[i]) != 3 {
 			return &PlanError{
 				Table: bound.table, Reason: "base shard returned a malformed mutation capture row",
 				cause: ErrGlobalIndexMaintenanceUnsupported,
 			}
 		}
 	}
-	return prepared.bindGlobalIndexCapture(bound, baseCall.target, resp.Rows)
+	return prepared.bindGlobalIndexCapture(bound, baseCall.target, resp.JSONRows())
 }
 
 func validMutationImageCaptureColumns(columns []shardservice.Column) bool {
@@ -1700,7 +1698,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 				obsTS := resp.ObservedTimestamp()
 				e.observeShardTimestamp(obsTS)
 
-				rows := uint64(len(resp.Rows))
+				rows := uint64(len(resp.JSONRows()))
 				b := responseBytes(resp)
 				mu.Lock()
 				if maxObservedTS.Less(obsTS) {
@@ -1903,7 +1901,7 @@ func (e *Executor) fanoutGroupedBatches(
 						goto finished
 					}
 				}
-				batchRows := uint64(len(batch.Rows))
+				batchRows := uint64(len(batch.JSONRows()))
 				batchBytes := responseBytes(batch)
 				if ^uint64(0)-totalRows < batchRows || ^uint64(0)-totalBytes < batchBytes {
 					fail(ErrResultLimit)
@@ -1915,14 +1913,14 @@ func (e *Executor) fanoutGroupedBatches(
 					fail(limitErr)
 					goto finished
 				}
-				for row := range batch.Rows {
+				for row := range batch.JSONRows() {
 					if pl.groupLocal {
-						if len(batch.Rows[row]) != len(pl.aggregates) {
+						if len(batch.JSONRows()[row]) != len(pl.aggregates) {
 							fail(ErrMergeSchema)
 							goto finished
 						}
-						charge := uint64(48 + len(batch.Rows[row])*32)
-						for _, cell := range batch.Rows[row] {
+						charge := uint64(48 + len(batch.JSONRows()[row])*32)
+						for _, cell := range batch.JSONRows()[row] {
 							charge += uint64(len(cell.Bytes))
 						}
 						if disjointBytes > p.MaxAggregateBytes || charge > p.MaxAggregateBytes-disjointBytes {
@@ -1932,16 +1930,16 @@ func (e *Executor) fanoutGroupedBatches(
 						disjointBytes += charge
 						continue
 					}
-					if addErr := merger.add(batch.Rows[row]); addErr != nil {
+					if addErr := merger.add(batch.JSONRows()[row]); addErr != nil {
 						fail(fmt.Errorf("%w: shard %d row %d: %v",
 							ErrMergeAggregate, shard, shardRows+row, addErr))
 						goto finished
 					}
 				}
 				if pl.groupLocal {
-					disjointRows = appendGroupedBatch(disjointRows, batch.Rows)
+					disjointRows = appendGroupedBatch(disjointRows, batch.JSONRows())
 				}
-				shardRows += len(batch.Rows)
+				shardRows += len(batch.JSONRows())
 			case <-opctx.Done():
 				goto finished
 			}
@@ -2010,9 +2008,9 @@ func (e *Executor) doPaged(ctx context.Context, address string, req *shardservic
 	var out *shardservice.ShardResponse
 	err := transport.DoBatches(ctx, address, &paged, func(batch *shardservice.ShardResponse) error {
 		if out == nil {
-			out = &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: batch.Columns, Rows: batch.Rows}
+			out = &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: batch.Columns, Rows: batch.JSONRows()}
 		} else {
-			out.Rows = append(out.Rows, batch.Rows...)
+			out.Rows = append(out.Rows, batch.JSONRows()...)
 		}
 		if obs := batch.ObservedTimestamp(); !obs.IsEmpty() {
 			out.SetObservedTimestamp(obs)
@@ -2088,13 +2086,7 @@ func checkAggregate(p Profile, rows, bytes uint64) error {
 
 // responseBytes sums the encoded cell bytes of a row response.
 func responseBytes(resp *shardservice.ShardResponse) uint64 {
-	var n uint64
-	for _, row := range resp.Rows {
-		for _, c := range row {
-			n += uint64(len(c.Bytes))
-		}
-	}
-	return n
+	return resp.RowPayloadBytes()
 }
 
 // Shard-local groups need ownership, not a second hash table. Batch arenas
