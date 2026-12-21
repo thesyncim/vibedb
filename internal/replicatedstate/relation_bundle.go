@@ -149,29 +149,62 @@ func prepareRelationSchemas(input []RelationTable) ([]relationTable, error) {
 }
 
 func validateBundleTransactionProfile(
-	_ TableTarget,
+	system TableTarget,
 	relations []relationTable,
 	options Options,
 ) error {
+	required, err := requiredBundleTxnLimits(system, relations, options)
+	if err != nil {
+		return err
+	}
+	if options.TxnLimits.MaxTables < required.MaxTables ||
+		options.TxnLimits.MaxDocuments < required.MaxDocuments ||
+		options.TxnLimits.MaxBytes < required.MaxBytes {
+		return ErrInvalidOptions
+	}
+	return nil
+}
+
+// grownBundleTxnLimits returns options' transaction limits raised to what
+// relations require. A metadata-only step that adds a relation grows the
+// bundle past the limits the replica opened with; the requirement is a
+// function of the bundle alone, so every replica raises it identically.
+func grownBundleTxnLimits(system TableTarget, relations []relationTable, options Options) (durable.TxnLimits, error) {
+	required, err := requiredBundleTxnLimits(system, relations, options)
+	if err != nil {
+		return durable.TxnLimits{}, err
+	}
+	limits := options.TxnLimits
+	limits.MaxTables = max(limits.MaxTables, required.MaxTables)
+	limits.MaxDocuments = max(limits.MaxDocuments, required.MaxDocuments)
+	limits.MaxBytes = max(limits.MaxBytes, required.MaxBytes)
+	return limits, nil
+}
+
+func requiredBundleTxnLimits(
+	_ TableTarget,
+	relations []relationTable,
+	options Options,
+) (durable.TxnLimits, error) {
 	reservedCapture := options.TransitionCaptureTarget.Table != nil ||
 		options.TransitionCaptureTarget.Name != ""
 	requiredTables := len(relations) + 1
 	if reservedCapture {
 		requiredTables++
 	}
-	if len(relations) == 0 || options.TxnLimits.MaxTables < requiredTables {
-		return ErrInvalidOptions
+	if len(relations) == 0 {
+		return durable.TxnLimits{}, ErrInvalidOptions
 	}
 	relationDocuments := 0
 	relationBytes := int64(0)
 	for i := range relations {
 		if relationDocuments > math.MaxInt-relations[i].target.Limits.MaxDistinctMutations {
-			return ErrInvalidOptions
+			return durable.TxnLimits{}, ErrInvalidOptions
 		}
 		relationDocuments += relations[i].target.Limits.MaxDistinctMutations
 		limit := int64(relations[i].target.Limits.MaxBatchBytes)
 		if relationBytes > math.MaxInt64-limit {
-			return ErrInvalidOptions
+			return durable.TxnLimits{}, ErrInvalidOptions
 		}
 		relationBytes += limit
 	}
@@ -191,26 +224,24 @@ func validateBundleTransactionProfile(
 		relationDocuments, options.RetryWindow, reservedCapture,
 	)
 	if err != nil {
-		return err
+		return durable.TxnLimits{}, err
 	}
 	requiredBytes := int64(max(releaseSystemBytes, sessionOpenBaseBytes()+executionSessionReclaimBytes(options.RetryWindow)))
 	if int64(hotSystemBytes) > math.MaxInt64-relationBytes {
-		return ErrInvalidOptions
+		return durable.TxnLimits{}, ErrInvalidOptions
 	}
 	requiredBytes = max(requiredBytes, int64(hotSystemBytes)+relationBytes)
 	if reservedCapture {
 		capture := options.TransitionCaptureTarget.Table
 		if capture == nil || capture.MaxBatchBytes() <= 0 ||
 			requiredBytes > math.MaxInt64-int64(capture.MaxBatchBytes()) {
-			return ErrInvalidOptions
+			return durable.TxnLimits{}, ErrInvalidOptions
 		}
 		requiredBytes += int64(capture.MaxBatchBytes())
 	}
-	if options.TxnLimits.MaxDocuments < requiredDocuments ||
-		options.TxnLimits.MaxBytes < requiredBytes {
-		return ErrInvalidOptions
-	}
-	return nil
+	return durable.TxnLimits{
+		MaxTables: requiredTables, MaxDocuments: requiredDocuments, MaxBytes: requiredBytes,
+	}, nil
 }
 
 // RequiredBundleTransactionDocuments returns the exact mutation-slot ceiling
