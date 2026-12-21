@@ -42,29 +42,43 @@ func (a *packedAppend) streamRecord(output *SplitOutput, raw []byte, off uint64)
 			return output.emit(raw)
 		}
 	}
-	if output.Write == nil {
-		// Measuring needs the same entry boundaries, without a payload copy.
-		a.buf = a.buf[:len(a.buf)+len(raw)]
-	} else {
-		a.buf = append(a.buf, raw...)
-	}
+	a.buf = append(a.buf, raw...)
 	return nil
 }
 
 // countImageEntries mirrors streamRecord packing for mixed record sizes.
-// Prefixes determine framing only. Replay validates the payload before
-// publication, including records larger than the read buffer.
-func (s *recoveryRecordStream) countImageEntries(base int64, sector uint32, room, count uint64) (uint64, error) {
-	var entries, free uint64
+// Sizing may rewrite private decision bytes from prepare headers. Replay
+// starts with the original decisions and verifies each complete record.
+// The publisher compares the two decision digests before publication.
+func (s *recoveryRecordStream) countImageEntries(base int64, dst *RecoveryPosition, room, count, source uint64, b *splitBindings) (uint64, error) {
+	var entries, free, index uint64
 	for at := uint64(0); at < s.capacity; {
-		if count == 0 {
+		if index == count {
 			return 0, ErrJournalGap
 		}
-		n, err := s.imageRecordLength(at, sector, base)
+		n, err := s.imageRecordLength(at, dst.Header.SectorSize, base)
 		if err != nil {
 			return 0, err
 		}
-		count--
+		if b.decisions.raw != nil {
+			prefix := s.buffer[at-s.start:]
+			if binary.LittleEndian.Uint16(prefix[4:]) == RecoveryRecordKindConditionalBatch {
+				// Both headers fit in the first sector. Read windows and
+				// record offsets are sector aligned.
+				const need = RecoveryJournalRecordPrefixSize + RecoveryConditionalHeaderSize
+				if len(prefix) < need {
+					return 0, ErrJournalGap
+				}
+				conditional, ok := decodeRecoveryConditionalHeader(prefix[RecoveryJournalRecordPrefixSize:need])
+				rec := RecoveryRecord{Kind: RecoveryRecordKindConditionalBatch, Sequence: dst.Sequence + index, Generation: source + index + 1, Conditional: conditional}
+				if !ok || binary.LittleEndian.Uint64(prefix[8:]) != rec.Sequence ||
+					binary.LittleEndian.Uint64(prefix[16:]) != rec.Generation ||
+					!b.translate(dst.Header, rec, dst.Generation+index+1) {
+					return 0, ErrJournalGap
+				}
+			}
+		}
+		index++
 		size := uint64(n)
 		if size > free {
 			entries++
@@ -73,7 +87,7 @@ func (s *recoveryRecordStream) countImageEntries(base int64, sector uint32, room
 		free -= min(free, size)
 		at += size
 	}
-	if count != 0 {
+	if index != count {
 		return 0, ErrJournalGap
 	}
 	return entries, nil

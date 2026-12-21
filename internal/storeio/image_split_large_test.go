@@ -308,3 +308,63 @@ func TestLargeBatchReplay(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkConditionalCut(b *testing.B) {
+	for _, replay := range []bool{false, true} {
+		name := "size"
+		if replay {
+			name = "size-and-replay"
+		}
+		b.Run(name, func(b *testing.B) {
+			s, r, p, m, seed := largeBatchFixture(b, true)
+			dst := p
+			dst.Generation++
+			d := ImageDelta(bytes.Clone(seed))
+			out := SplitOutput{Write: func([]byte) error { return nil }}
+			if _, err := s.AppendTo(&d, r, "items", p, dst, m, &out); err != nil {
+				b.Fatal(err)
+			}
+			size := out.Size
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(d, seed)
+				var measure SplitOutput
+				if _, err := s.AppendTo(&d, r, "items", p, dst, m, &measure); err != nil || measure.Size != size {
+					b.Fatal(err, measure.Size)
+				}
+				if replay {
+					copy(d, seed)
+					out.Size = 0
+					if _, err := s.AppendTo(&d, r, "items", p, dst, m, &out); err != nil || out.Size != size {
+						b.Fatal(err, out.Size)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestConditionalSizingDefersPayloadValidation(t *testing.T) {
+	s, r, p, marker, seed := largeBatchFixture(t, true)
+	dst := p
+	dst.Generation++
+	// Damage the value beyond the first read window. Sizing can propose
+	// a decision, but replay cannot bind it until the source CRC passes.
+	if _, err := r.file.WriteAt([]byte{1}, int64(p.FileOffset())+1<<20); err != nil {
+		t.Fatal(err)
+	}
+	d := ImageDelta(bytes.Clone(seed))
+	var measure SplitOutput
+	if _, err := s.AppendTo(&d, r, "items", p, dst, marker, &measure); err != nil || bytes.Equal(d, seed) {
+		t.Fatal("missing provisional decision", err)
+	}
+	copy(d, seed)
+	out := SplitOutput{Write: func([]byte) error { return nil }}
+	if _, err := s.AppendTo(&d, r, "items", p, dst, marker, &out); err == nil || !bytes.Equal(d, seed) || out.Size == 0 || out.Size >= measure.Size {
+		t.Fatal("corrupt prepare", err, out.Size, measure.Size)
+	}
+	marker.Epoch++
+	if _, err := s.AppendTo(&d, r, "items", p, dst, marker, &measure); err == nil {
+		t.Fatal("accepted wrong marker epoch")
+	}
+}

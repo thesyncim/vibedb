@@ -726,18 +726,18 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 			}
 		}
 		a.buf = a.s.raw[:0]
+		count := end.Sequence - dst.Sequence
+		if end.Sequence <= dst.Sequence || end.Generation < source || end.Generation-source != count ||
+			count > uint64(length)/RecoveryJournalMinSectorSize || dst.Generation > ^uint64(0)-count {
+			return ErrJournalGap
+		}
+		// Small windows fit one entry. A minimum-sized window has
+		// exactly one sector per record. For wide rows, use individual
+		// entries so sizing never needs to inspect record boundaries.
+		header := uint64(21 + len(a.name))
+		room := uint64(cap(a.buf)) - header
+		var entries uint64
 		if b.decisions.raw == nil {
-			count := end.Sequence - dst.Sequence
-			if end.Sequence <= dst.Sequence || end.Generation < source || end.Generation-source != count ||
-				count > uint64(length)/RecoveryJournalMinSectorSize || dst.Generation > ^uint64(0)-count {
-				return ErrJournalGap
-			}
-			// Small windows fit one entry. A minimum-sized window has
-			// exactly one sector per record. For wide rows, use individual
-			// entries so sizing never needs to inspect record boundaries.
-			header := uint64(21 + len(a.name))
-			room := uint64(cap(a.buf)) - header
-			var entries uint64
 			switch n := uint64(length); {
 			case n <= room:
 				entries = 1
@@ -747,20 +747,20 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 			case n > count*(room/2):
 				entries, individual = count, true
 			}
-			if output.Write == nil {
-				if entries == 0 {
-					var err error
-					entries, err = stream.countImageEntries(base, dst.Header.SectorSize, room, count)
-					if err != nil {
-						return err
-					}
+		}
+		if output.Write == nil {
+			if entries == 0 {
+				var err error
+				entries, err = stream.countImageEntries(base, dst, room, count, source, b)
+				if err != nil {
+					return err
 				}
-				output.Size += uint64(length) + entries*header
-				dst.Offset += uint64(length)
-				dst.Generation += count
-				dst.Sequence = end.Sequence
-				return nil
 			}
+			output.Size += uint64(length) + entries*header
+			dst.Offset += uint64(length)
+			dst.Generation += count
+			dst.Sequence = end.Sequence
+			return nil
 		}
 	}
 	// One private buffer serves all wide records in the window. File

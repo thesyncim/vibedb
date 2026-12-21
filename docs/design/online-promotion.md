@@ -79,8 +79,9 @@ reconnect. By default all three voters run on the candidate host. You can
   when a boundary list or mirror journal fills, or another physical
   rewrite interrupts replay. For [oversized cuts](live-snapshots.md#oversized-cuts)
   within or across tables, the publisher writes one frame directly to the WAL.
-  Splits with transaction decisions need two passes under the writer
-  locks. Many single-table cuts need just one record scan. The source,
+  For splits with transaction decisions, the publisher sizes the frame
+  from record headers and verifies the payload once. Both steps hold the
+  writer locks. The source,
   mirror and restore process need no temporary copy of the whole frame.
 - Multi-table commits can cross a columnar leaf split on the same seed.
   The publisher checks the prepare against its decision in the same cut,

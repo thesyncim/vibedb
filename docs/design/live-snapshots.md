@@ -569,12 +569,13 @@ reads record lengths from their prefixes to count entries. Sizing uses
 the same 64 KiB read buffer even when a record exceeds that size.
 The publisher verifies every record during replay before publishing the frame.
 
-For splits with decisions, the publisher measures the entries and rewrites
-their decision references before starting the frame. It then reads the
-original decisions again and translates each affected table as it writes.
-Both passes must produce the same decision digest. This costs a second
-translation under the writer locks but avoids a temporary copy of the
-whole cut. Retained split history can still spill to disk.
+For splits with decisions, the publisher reads record lengths and prepare
+headers to size the frame and calculate provisional decision references.
+It skips the rest of large values once they extend beyond the read buffer.
+During replay it reloads the original decisions, verifies each full record
+and computes the references again. A checksum failure or a difference
+between the two decision digests aborts the private frame. Both steps
+still hold the writer locks.
 
 When a replica acknowledges all retained splits, the publisher detaches
 journal buffers larger than 64 KiB from that table. Publishers share one
