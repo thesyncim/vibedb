@@ -196,8 +196,12 @@ func (o indexDDLOwner) flushPendingForStructural(c *Table) error {
 	return c.flushPendingForStructural()
 }
 
-// publish is publishOnlineIndexLocked with group pressure relieved once. A
-// failed publication has staged nothing visible and still owns prepared.
+// publish is publishOnlineIndexLocked with group pressure relieved once for a
+// catalog-only publication. A publication carrying a prepared epoch is not
+// retried: staging writes the aborted transaction's page refs into the
+// epoch's leaves, so the build fails cleanly instead (the replicated DDL
+// replays it). The leading flush, the one step that meets pressure in the
+// ordinary case, is already relieved inside publishOnlineIndexLocked.
 func (o indexDDLOwner) publish(
 	c *Table,
 	candidate normalizedFileStoreOptions,
@@ -206,7 +210,7 @@ func (o indexDDLOwner) publish(
 	drop *onlineIndexDrop,
 ) error {
 	err := c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop)
-	if err == nil || (prepared != nil && prepared.epoch == nil) {
+	if err == nil || prepared != nil {
 		return err
 	}
 	if err = o.relieve(c, err); err != nil {

@@ -101,15 +101,19 @@ func TestOnlineDropIndexKeepsRemainingIndexesExact(t *testing.T) {
 	verifyGroups(again, "by_group")
 }
 
-// A member drop is device-silent: a crash before the next group checkpoint
-// reopens the member with the index, and the replayed drop removes it; after
-// a checkpoint the drop survives reopen. Replaying a drop of an absent index
-// succeeds.
+// A member drop is device-silent. Applies after the drop reuse the dropped
+// index's retired extents and may force checkpoints that move the durable
+// cut, so a crash image reopens at some applied index A with the rows at A;
+// if the drop is not yet durable there, the index must still be present and
+// exact at A, which proves its pages were not reused before the checkpoint
+// that made the drop durable. The replayed drop succeeds either way, and a
+// checkpointed drop survives reopen.
 func TestCheckpointGroupDropMemberIndexCrashSweep(t *testing.T) {
 	dir := t.TempDir()
 	sys, user, _, group, cleanup := createWALBackedTestGroup(t, dir, 1<<20)
 	w := newMemberIndexWorkload(t, sys, user, group)
-	for first := 0; first < 4_000; first += 400 {
+	const rows = 6_000
+	for first := 0; first < rows; first += 400 {
 		if err := w.apply(first, 400, func(row int) string { return fmt.Sprintf("g%02d", row%31) }); err != nil {
 			t.Fatal(err)
 		}
@@ -125,8 +129,9 @@ func TestCheckpointGroupDropMemberIndexCrashSweep(t *testing.T) {
 	if err := group.DropMemberIndex(ctx, "user", "by_group"); err != nil {
 		t.Fatalf("DropMemberIndex: %v", err)
 	}
-	for round := 0; round < 4; round++ {
-		if err := w.apply(round*97, 16, func(row int) string { return "late" }); err != nil {
+	dropped := w.applied
+	for round := 0; round < 40; round++ {
+		if err := w.apply((round*151)%rows, 64, func(row int) string { return fmt.Sprintf("late%d", row%7) }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -140,7 +145,7 @@ func TestCheckpointGroupDropMemberIndexCrashSweep(t *testing.T) {
 	}
 	cleanup()
 
-	_, reopened, _, group2, cleanup2 := reopenWALBackedTestGroup(t, dir, 1<<20)
+	_, reopened, _, _, cleanup2 := reopenWALBackedTestGroup(t, dir, 1<<20)
 	if reopened.declaresIndexName("by_group") {
 		t.Fatal("checkpointed drop did not survive reopen")
 	}
@@ -148,10 +153,16 @@ func TestCheckpointGroupDropMemberIndexCrashSweep(t *testing.T) {
 
 	_, crashed, _, group3, cleanup3 := reopenWALBackedTestGroup(t, crash, 1<<20)
 	defer cleanup3()
-	if !crashed.declaresIndexName("by_group") {
-		t.Fatal("drop after the last checkpoint survived the crash")
+	applied := group3.AppliedIndex()
+	check := newMemberIndexWorkload(t, nil, crashed, group3)
+	check.rows = w.rowsAt(applied)
+	present := crashed.declaresIndexName("by_group")
+	t.Logf("crash image: applied %d (dropped at %d), index present %v", applied, dropped, present)
+	if present {
+		check.verify(crashed, "by_group")
+	} else if applied < dropped {
+		t.Fatalf("crash image at applied %d lost the index dropped at %d", applied, dropped)
 	}
-	_ = group2
 	if err := group3.DropMemberIndex(ctx, "user", "by_group"); err != nil {
 		t.Fatalf("drop replay after crash: %v", err)
 	}

@@ -2,6 +2,7 @@ package durable
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -69,7 +70,9 @@ func TestOnlineTinRepartitionFinishesUnderContinuousWrites(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for at := 0; !stop.Load(); at++ {
-			key := keys[(at*7919)%rows]
+			// Insert new keys between existing ones everywhere, so stripes
+			// already behind the cursor grow.
+			key := fmt.Sprintf("%s~%d", keys[(at*7919)%rows], at)
 			start := time.Now()
 			_, err := c.Put([]byte(key), redundantPrimaryDocument(at))
 			if d := time.Since(start); d > time.Duration(maxPut.Load()) {

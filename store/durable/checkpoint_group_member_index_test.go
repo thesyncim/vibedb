@@ -23,6 +23,28 @@ type memberIndexWorkload struct {
 	members []NamedTable
 	applied uint64
 	rows    map[string]string // key -> group value
+	// history records each applied entry's rows, so the expected rows of a
+	// crash image follow from the applied index it reopens at.
+	history []memberIndexEntry
+}
+
+type memberIndexEntry struct {
+	applied uint64
+	rows    map[string]string
+}
+
+// rowsAt returns the rows as of applied index upto.
+func (w *memberIndexWorkload) rowsAt(upto uint64) map[string]string {
+	rows := make(map[string]string)
+	for _, entry := range w.history {
+		if entry.applied > upto {
+			break
+		}
+		for k, g := range entry.rows {
+			rows[k] = g
+		}
+	}
+	return rows
 }
 
 func newMemberIndexWorkload(t *testing.T, sys, user *Table, group *CheckpointGroup) *memberIndexWorkload {
@@ -65,6 +87,7 @@ func (w *memberIndexWorkload) apply(first, n int, value func(row int) string) er
 	for k, g := range staged {
 		w.rows[k] = g
 	}
+	w.history = append(w.history, memberIndexEntry{applied: next, rows: staged})
 	return nil
 }
 
@@ -167,11 +190,15 @@ func TestCheckpointGroupCreateMemberIndexUnderConcurrentApply(t *testing.T) {
 	}
 }
 
-// A crash after the device-silent publication but before a group checkpoint
-// reopens the member at the previous catalog: the index is absent, every row
-// is intact, and the replayed DDL builds it again. Applies after the
-// publication reuse extents the crash image must not depend on.
-func TestCheckpointGroupCreateMemberIndexCrashBeforeCheckpoint(t *testing.T) {
+// Crash images of a member build. (a) Mid-build, after the scan partitioned
+// the member's stripes and the resident base was prepared: the index is
+// absent and every row is intact. (b) After the device-silent publication,
+// with enough applies afterwards that extents freed since the last durable
+// root are reused and pressure checkpoints may move the durable cut: the
+// image reopens at some applied index A, its rows are exactly the rows at A,
+// and the index is either absent (no checkpoint after the publication) or
+// present and exact at A. Either way the replayed DDL succeeds.
+func TestCheckpointGroupCreateMemberIndexCrashSweep(t *testing.T) {
 	dir := t.TempDir()
 	sys, user, _, group, cleanup := createWALBackedTestGroup(t, dir, 1<<20)
 	w := newMemberIndexWorkload(t, sys, user, group)
@@ -184,64 +211,51 @@ func TestCheckpointGroupCreateMemberIndexCrashBeforeCheckpoint(t *testing.T) {
 	if err := group.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	durableRows := make(map[string]string, len(w.rows))
-	for k, v := range w.rows {
-		durableRows[k] = v
-	}
-	durableApplied := w.applied
 	definition := store.IndexDefinition{Name: "by_group", Paths: []string{"/group"}}
-	// Crash image (a): mid-build, after the scan partitioned the member's
-	// stripes and the resident base was prepared, before the close.
 	crashMid := t.TempDir()
 	setOnlineIndexHooks(t, func() { copyDirFiles(t, dir, crashMid) }, nil)
 	if _, err := group.CreateMemberIndex(context.Background(), "user", definition); err != nil {
 		t.Fatal(err)
 	}
 	setOnlineIndexHooks(t, nil, nil)
-	// A few applies after the publication; each reuses extents freed since
-	// the last durable root, which the crash image must not depend on.
-	for round := 0; round < 4; round++ {
-		if err := w.apply((round*151)%rows, 16, func(row int) string { return fmt.Sprintf("x%d", row%5) }); err != nil {
+	published := w.applied
+	for round := 0; round < 40; round++ {
+		if err := w.apply((round*151)%rows, 64, func(row int) string { return fmt.Sprintf("x%d", row%5) }); err != nil {
 			t.Fatal(err)
 		}
 	}
-	crash := t.TempDir()
-	copyDirFiles(t, dir, crash)
+	crashAfter := t.TempDir()
+	copyDirFiles(t, dir, crashAfter)
 	cleanup()
 
-	_, reopened, _, group2, cleanup2 := reopenWALBackedTestGroup(t, crash, 1<<20)
-	defer cleanup2()
-	if got := group2.AppliedIndex(); got != durableApplied {
-		t.Fatalf("crash image applied %d, want %d", got, durableApplied)
-	}
-	if _, present := reopened.declaredIndexInfo(definition); present {
-		t.Fatal("index published after the last checkpoint survived the crash")
-	}
-	w2 := newMemberIndexWorkload(t, nil, reopened, group2)
-	w2.rows = durableRows
-	count := 0
-	if err := reopened.RangeRawCurrent(func(key, value []byte) error { count++; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if count != len(durableRows) {
-		t.Fatalf("crash image rows %d, want %d", count, len(durableRows))
-	}
-	if _, err := group2.CreateMemberIndex(context.Background(), "user", definition); err != nil {
-		t.Fatalf("rebuild after crash: %v", err)
-	}
-	w2.verify(reopened, "by_group")
-
-	for _, image := range []string{crashMid} {
-		_, mid, _, groupMid, cleanupMid := reopenWALBackedTestGroup(t, image, 1<<20)
-		if _, present := mid.declaredIndexInfo(definition); present {
-			t.Fatal("mid-build crash image has the index")
+	for _, image := range []struct {
+		name     string
+		dir      string
+		mayIndex bool
+	}{{"mid-build", crashMid, false}, {"after-publish", crashAfter, true}} {
+		_, reopened, _, reopenedGroup, cleanupImage := reopenWALBackedTestGroup(t, image.dir, 1<<20)
+		applied := reopenedGroup.AppliedIndex()
+		check := newMemberIndexWorkload(t, nil, reopened, reopenedGroup)
+		check.rows = w.rowsAt(applied)
+		count := 0
+		if err := reopened.RangeRawCurrent(func(key, value []byte) error { count++; return nil }); err != nil {
+			t.Fatal(err)
 		}
-		wm := newMemberIndexWorkload(t, nil, mid, groupMid)
-		wm.rows = durableRows
-		if _, err := groupMid.CreateMemberIndex(context.Background(), "user", definition); err != nil {
-			t.Fatalf("rebuild after mid-build crash: %v", err)
+		if count != len(check.rows) {
+			t.Fatalf("%s image at applied %d: %d rows, want %d", image.name, applied, count, len(check.rows))
 		}
-		wm.verify(mid, "by_group")
-		cleanupMid()
+		_, present := reopened.declaredIndexInfo(definition)
+		t.Logf("%s image: applied %d (published at %d), index present %v", image.name, applied, published, present)
+		if present && (!image.mayIndex || applied < published) {
+			t.Fatalf("%s image at applied %d has the index", image.name, applied)
+		}
+		if present {
+			check.verify(reopened, "by_group")
+		}
+		if _, err := reopenedGroup.CreateMemberIndex(context.Background(), "user", definition); err != nil {
+			t.Fatalf("%s: replayed CreateMemberIndex: %v", image.name, err)
+		}
+		check.verify(reopened, "by_group")
+		cleanupImage()
 	}
 }

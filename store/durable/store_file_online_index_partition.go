@@ -8,8 +8,9 @@ import (
 )
 
 // partitionPrimaryLeafForIndex cuts the wide stripe routed by keyBytes
-// straight into leaves of the posting geometry (at most
-// CommonPrimaryLeafWideSlots rows each) in one structural transaction. An
+// straight into leaves of the posting geometry (filled to three quarters of
+// CommonPrimaryLeafWideSlots, leaving room for inserts) in one structural
+// transaction. An
 // online index build meets scan-oriented stripes many times wider than the
 // geometry; halving them takes W/256-1 structural generations per stripe,
 // each a committer cut and a retired source extent, while one partition takes
@@ -92,8 +93,10 @@ func (c *Table) partitionPrimaryLeafForIndex(keyBytes []byte) error {
 					"%w: partition needs at least two rows", storeio.ErrInvalidWrite,
 				)
 			}
-			const slots = storeio.CommonPrimaryLeafWideSlots
-			parts := max(2, (len(rows)+slots-1)/slots)
+			// Cut to three quarters of the geometry: a part at exactly 256
+			// rows would go wide (or split again) on its next insert.
+			const fill = storeio.CommonPrimaryLeafWideSlots * 3 / 4
+			parts := max(2, (len(rows)+fill-1)/fill)
 			for parts < len(rows) && c.splitLeafNeedsMoreParts(rows, parts) {
 				parts++
 			}
