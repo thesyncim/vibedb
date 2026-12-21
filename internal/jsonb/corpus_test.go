@@ -35,7 +35,7 @@ func benchCorpora(n int) []benchCorpus {
 	api := make([]string, n)
 	for i := range api {
 		api[i] = fmt.Sprintf(`{"id":%d,"type":"PushEvent","actor":{"id":%d,"login":"user%d","display_login":"user%d","avatar_url":"https://avatars.example.com/u/%d?"},"repo":{"id":%d,"name":"org%d/repo%d","url":"https://api.example.com/repos/org%d/repo%d"},"payload":{"push_id":%d,"size":%d,"distinct_size":%d,"ref":"refs/heads/main","head":"%016x%016x","commits":[{"sha":"%016x","author":{"name":"Dev %d","email":"dev%d@example.com"},"message":"fix %s in %s","distinct":true}]},"public":true,"created_at":"2026-12-%02dT%02d:%02d:%02dZ"}`,
-			20000000000+r.IntN(1000000), r.IntN(5000000), i%997, i%997, r.IntN(5000000), r.IntN(90000000), r.IntN(500), r.IntN(5000), r.IntN(500), r.IntN(5000),
+			int64(20000000000)+r.Int64N(1000000), r.IntN(5000000), i%997, i%997, r.IntN(5000000), r.IntN(90000000), r.IntN(500), r.IntN(5000), r.IntN(500), r.IntN(5000),
 			r.Int64N(1e10), 1+r.IntN(5), 1+r.IntN(5), r.Uint64(), r.Uint64(), r.Uint64(), r.IntN(300), r.IntN(300),
 			words[r.IntN(len(words))], words[r.IntN(len(words))], 1+r.IntN(28), r.IntN(24), r.IntN(60), r.IntN(60))
 	}

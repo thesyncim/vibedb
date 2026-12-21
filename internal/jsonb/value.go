@@ -303,13 +303,13 @@ func parsePathIndex(p []byte) (int, bool) {
 	if i == len(p) {
 		return 0, false
 	}
-	n := 0
+	n := int64(0)
 	for ; i < len(p); i++ {
 		c := p[i]
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		n = n*10 + int(c-'0')
+		n = n*10 + int64(c-'0')
 		if n > 1<<31 {
 			return 0, false
 		}
@@ -320,7 +320,7 @@ func parsePathIndex(p []byte) (int, bool) {
 	if n > 1<<31-1 || n < -(1<<31) {
 		return 0, false
 	}
-	return n, true
+	return int(n), true
 }
 
 // Exists implements PostgreSQL's ? operator: an object key, or a string
