@@ -277,9 +277,12 @@ as soon as it has found every referenced key.
 
 A statement that writes the rows it is scanning must not see its own
 writes. Otherwise it updates a row twice or reads its new image (the
-Halloween problem). The transaction's staged writes have one write log,
-and a scan therefore fixes a fence when its first page is read: the
-length of that log at that moment. The scan then sees the write set as
+Halloween problem). Inside a savepoint, and the gateway runs every
+statement under one, the transaction's staged writes go to one undo log.
+Log positions count across the whole transaction, including entries
+dropped when the outermost savepoint is released. A scan therefore fixes
+a fence when its first page is read: the position of the next log entry
+at that moment. The scan then sees the write set as
 it was at the fence:
 
 - Each staged version records the log position that wrote it. The log
@@ -301,7 +304,9 @@ it was at the fence:
   records each cut, and the scan checks the cuts made since its last
   page.
   `pgwire` closes portals opened after such a savepoint, so a suspended
-  portal never meets this error.
+  portal never meets this error. A suspended portal that outlives its
+  statement can meet a version whose older log entry was already dropped;
+  it reads the current version, as scans did before fences.
 
 The fence adds eight bytes to each staged write and to each write-log
 entry, and one integer per rollback that cut the log. A scan keeps two

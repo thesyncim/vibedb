@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -165,4 +167,32 @@ func TestDistributedTxStreamedDMLReadSideMemory(t *testing.T) {
 		t.Fatalf("read-side live heap grew %d bytes from 400 to 4000 rows (peak %d vs %d)", grow, small, large)
 	}
 	t.Logf("read-side peak live heap: 400 rows %d B, 4000 rows %d B", small, large)
+}
+
+// scanTxnPrefix reads every live row under prefix in group through the
+// transaction's paged scan and returns their documents.
+func scanTxnPrefix(ctx context.Context, tx *distributedtxn.InteractiveTxn, group uint64, prefix []byte) ([][]byte, error) {
+	var (
+		c       distributedtxn.ScanCursor
+		scratch distributedtxn.ScanScratch
+		docs    [][]byte
+	)
+	for {
+		keys, done, err := tx.ScanPrefixPage(ctx, group, prefix, &c, scanPageKeys, &scratch)
+		if err != nil {
+			return nil, err
+		}
+		vals, found, err := tx.ReadBatchInto(ctx, group, keys, &scratch)
+		if err != nil {
+			return nil, err
+		}
+		for i := range keys {
+			if found[i] {
+				docs = append(docs, bytes.Clone(vals[i]))
+			}
+		}
+		if done {
+			return docs, nil
+		}
+	}
 }
