@@ -27,13 +27,14 @@ func (c *conn) hasTriggerFunctionLocked(name string) bool {
 		}
 		return false
 	}
-	if c.memory != nil {
+	if c.temps != nil {
 		for _, t := range c.temps.tables {
 			if matches(t.meta) {
 				return true
 			}
 		}
-	} else {
+	}
+	if c.memory == nil {
 		for _, t := range c.db.tables {
 			if matches(t.meta) {
 				return true
@@ -59,15 +60,28 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	}
 	var meta *tableMeta
 	d := c.db
-	if c.memory != nil {
-		t := c.lookupTempTable(tableName)
-		if t != nil && t.materialization == nil {
+	// A temporary table, which shadows a durable one of the same name,
+	// keeps its triggers in the session, as a memory session keeps all.
+	temporary := c.memory != nil
+	if t := c.lookupTempTable(tableName); t != nil {
+		temporary = true
+		if t.materialization == nil {
 			meta = t.meta
 		}
-	} else {
-		if c.lookupTempTable(tableName) != nil {
-			return nil, &wasmFuncError{"0A000", "temporary table triggers are unsupported"}
+	}
+	if temporary {
+		if c.memory == nil {
+			// The function catalog of a file session loads under the
+			// database lock.
+			if err := lockContext(ctx, &d.mu); err != nil {
+				return nil, err
+			}
+			defer d.mu.Unlock()
+			if d.closed {
+				return nil, driver.ErrBadConn
+			}
 		}
+	} else {
 		if err := lockContext(ctx, &d.mu); err != nil {
 			return nil, err
 		}
@@ -139,7 +153,7 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 			copy(next[pos+1:], prev[pos:])
 		}
 	}
-	if c.memory != nil {
+	if temporary {
 		meta.Triggers = next
 		meta.invalidateCompiledConstraints()
 		c.temps.epoch++

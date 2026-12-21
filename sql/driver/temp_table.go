@@ -2751,7 +2751,7 @@ func (c *conn) execInsertTemp(
 	statement := triggers.beforeStatement || triggers.afterStatement
 	if actions {
 		if (after || statement) && c.triggerDepth == 0 {
-			tx, err := s.beginMemoryTrigger(tbl)
+			tx, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err
 			}
@@ -3147,7 +3147,7 @@ func (c *conn) execUpdateTemp(
 	statement := actions && !s.mergeAction && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
 	if actions {
 		if (after || statement) && c.triggerDepth == 0 {
-			tx, err := s.beginMemoryTrigger(tbl)
+			tx, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err
 			}
@@ -3459,7 +3459,7 @@ func (c *conn) execDeleteTemp(
 		// Statement effects can write even when the filter matches no rows.
 		c.temps.beforeWrite()
 		if (after || statement) && c.triggerDepth == 0 {
-			mark, err := s.beginMemoryTrigger(tbl)
+			mark, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err
 			}

@@ -167,19 +167,13 @@ func TestInsertSelectBeforeStatementTriggerPrecedesQuery(t *testing.T) {
 			upsertExec(t, db, kind.target+" log(id INT PRIMARY KEY)")
 			upsertExec(t, db, "INSERT INTO src VALUES (1,10)")
 			upsertExec(t, db, "INSERT INTO log VALUES (1)")
-			if kind.target == "CREATE TEMP TABLE" {
-				// Temporary-table triggers are a separate change.
-				return
-			}
 			upsertExec(t, db, upsertAddSource)
 			upsertExec(t, db, upsertDupLog)
-			if kind.target == kind.input {
-				upsertExec(t, db, "CREATE TRIGGER bs BEFORE INSERT ON dst FOR EACH STATEMENT EXECUTE FUNCTION add_source()")
-				upsertExec(t, db, "INSERT INTO dst SELECT id, v FROM src")
-				wantUpsertRows(t, db, "SELECT id, v FROM dst", []string{"1|10"})
-				wantUpsertRows(t, db, "SELECT id, v FROM src", []string{"1|10", "2|20"})
-				upsertExec(t, db, "DROP TRIGGER bs ON dst")
-			}
+			upsertExec(t, db, "CREATE TRIGGER bs BEFORE INSERT ON dst FOR EACH STATEMENT EXECUTE FUNCTION add_source()")
+			upsertExec(t, db, "INSERT INTO dst SELECT id, v FROM src")
+			wantUpsertRows(t, db, "SELECT id, v FROM dst", []string{"1|10"})
+			wantUpsertRows(t, db, "SELECT id, v FROM src", []string{"1|10", "2|20"})
+			upsertExec(t, db, "DROP TRIGGER bs ON dst")
 			upsertExec(t, db, "CREATE TRIGGER bs BEFORE INSERT ON dst FOR EACH STATEMENT EXECUTE FUNCTION dup_log()")
 			q := "INSERT INTO dst SELECT id + 10, 1/(v-10) FROM src WHERE id = 1"
 			_, err := db.Exec(q)
