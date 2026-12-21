@@ -261,9 +261,18 @@ streaming, these were the results:
 | `GROUP BY g ORDER BY g` | `57014` after 5.4 s | `57014` after 5.2 s |
 | Window, joins, `UNION`, `IN (SELECT ...)` | `54000` or `57014` | `54000` or `57014` |
 
-The shapes that still fail are listed below. Inside a read-only
-transaction, statements use the snapshot stream, which these changes do
-not affect.
+The shapes that still fail are listed below.
+
+Inside `BEGIN READ ONLY`, every shape failed with `57014` after 5 to
+15 s. Each snapshot page asks every shard for the next 1,024 primary keys
+after the last one read. A replica that owns only part of the table's
+placement scanned and sorted all its rows for every page and synced each
+sort run to disk, so one page outgrew the 5 s RF3 attempt timeout. Such a
+replica now seeks the primary-key span and drops the keys it does not own,
+and sort runs are never synced. Nine of the thirteen shapes now complete
+in 6 to 27 s. `GROUP BY g ORDER BY g`, both joins and the `IN` subquery
+still fail with `54000`: the gateway's operators exceed a fixed workspace
+or result bound instead of spilling.
 
 ### Remaining gaps
 

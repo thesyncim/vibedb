@@ -850,6 +850,11 @@ func (s *stmt) queryRowsCandidates(
 				if s.primaryRange.coversPredicate {
 					s.conn.fileRange.BindPrimaryPredicate(s.primaryRange.path)
 				}
+				if state.readCut != nil && !state.readCut.FullOwnership() {
+					// A replica owning part of the placement seeks the same
+					// span and drops the keys it does not own.
+					s.conn.fileRange.BindKeyFilter(state)
+				}
 				source = query.FromFileRange(state.snapshot, &s.conn.fileRange)
 			}
 		} else {
@@ -2024,7 +2029,6 @@ func (t *tx) execSavepointStatement(tree *sqlast.Statement) error {
 // choice after the existing transaction checks.
 func (s *stmt) transactionPrimaryRangeEligible(state *txTable) bool {
 	return state != nil && state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
-		(state.readCut == nil || state.readCut.FullOwnership()) &&
 		s.primaryRange != nil && s.primaryRange.path == state.primaryKey
 }
 

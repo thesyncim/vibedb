@@ -439,10 +439,13 @@ func (pool *filePool) flush() error {
 
 // appendRow accumulates one document into the batch under construction and
 // publishes the batch when it reaches either bound.
-func (pool *filePool) appendRow(_, value []byte) error {
+func (pool *filePool) appendRow(key, value []byte) error {
 	if err := cancellationError(pool.job.cancel); err != nil {
 		pool.stopped.Store(true)
 		return err
+	}
+	if !pool.job.scanRange.kept(key) {
+		return nil
 	}
 	if pool.stopped.Load() {
 		return errFileExecutionStopped
