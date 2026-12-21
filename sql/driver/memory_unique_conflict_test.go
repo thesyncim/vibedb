@@ -2,6 +2,7 @@ package driver
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -46,19 +47,56 @@ func TestMemoryCompoundConflictNulls(t *testing.T) {
 	}
 }
 
+// An INSERT checks each row's unique keys against one index of the table it
+// builds for the statement, so its work grows with the rows, not with their
+// square: 4,000 rows into a table with a UNIQUE column used to allocate a map
+// of the whole table per row.
+func TestMemoryUniqueInsertIsLinear(t *testing.T) {
+	db := OpenMemory()
+	defer db.Close()
+	const n = 4000
+	for _, q := range []string{
+		"CREATE TABLE s(id INTEGER PRIMARY KEY, code INTEGER)",
+		"CREATE TABLE u(id INTEGER PRIMARY KEY, code INTEGER UNIQUE)",
+		"INSERT INTO s SELECT g, g FROM generate_series(1, 4000) AS g",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	allocs := testing.AllocsPerRun(2, func() {
+		for _, q := range []string{
+			"DELETE FROM u",
+			"INSERT INTO u SELECT id, code FROM s ON CONFLICT (code) DO NOTHING",
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+	})
+	if perRow := allocs / n; perRow > 100 {
+		t.Fatalf("INSERT ... SELECT of %d rows into a UNIQUE table allocated %.0f times per row", n, perRow)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM u").Scan(&count); err != nil || count != n {
+		t.Fatal(count, err)
+	}
+}
+
+// BenchmarkMemoryUniqueProbe looks up one key of a 10,000-row table.
 func BenchmarkMemoryUniqueProbe(b *testing.B) {
-	idx, err := compileSingleUniqueIndex(&indexMeta{Name: "code", Paths: []string{"/code"}})
-	if err != nil {
+	tbl := &tempTable{name: "u", meta: &tableMeta{Indexes: []indexMeta{{Name: "code", Paths: []string{"/code"}, Unique: true}}}}
+	for i := range 10000 {
+		tbl.rows.insert(fmt.Sprint(i), fmt.Appendf(nil, `{"code":"c%d"}`, i))
+	}
+	var probe memoryUniqueProbe
+	if err := probe.open(b.Context(), tbl); err != nil {
 		b.Fatal(err)
 	}
-	var rows memoryRows
-	rows.insert("one", []byte(`{"code":"first"}`))
-	doc := []byte(`{"code":"last"}`)
-	rows.insert("two", doc)
-	ctx := b.Context()
+	doc := []byte(`{"code":"c9999"}`)
 	b.ReportAllocs()
 	for b.Loop() {
-		if key, ok, err := rows.uniqueConflict(ctx, idx, doc); err != nil || !ok || key != "two" {
+		if key, ok, err := probe.lookup("code", doc); err != nil || !ok || key != "9999" {
 			b.Fatal(key, ok, err)
 		}
 	}

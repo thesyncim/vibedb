@@ -13,7 +13,7 @@ as in `"a1"`.
 
 | Difference | What happens |
 | --- | --- |
-| Upsert target in memory | Name the primary key or a declared unique key. Matching a secondary key in memory scans rows. |
+| Unique keys in memory | An insert into a memory or temporary table with a `UNIQUE` key reads the table's rows once per statement to index that key. A one-row insert still costs time in proportion to the table. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Memory sessions | Role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |

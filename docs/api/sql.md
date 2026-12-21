@@ -246,9 +246,10 @@ commit edits before running a traversal. For a fixed generation,
 
 ## Whole documents, upserts, and null vs missing
 
-For `INSERT ... VALUES`, both memory and file sessions can resolve a
-conflict on a declared unique key. In memory, prefer the primary key for
-frequent updates because a secondary key match scans rows.
+From `VALUES` or a query, both memory and file sessions can resolve a
+conflict on a declared unique key. In memory, each insert statement reads
+the table's rows once to index a secondary unique key, so prefer the
+primary key for frequent one-row upserts on a large table.
 
 Use `INSERT … ON CONFLICT DO UPDATE` to change selected fields or
 `UPDATE … SET "$doc" = ?` to replace the entire row. [Test for

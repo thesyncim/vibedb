@@ -2654,30 +2654,6 @@ func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *
 	return nil
 }
 
-// Probe staged rows so earlier candidates in this statement participate.
-// The two tuple buffers grow only with the widest observed key.
-func (m *memoryRows) uniqueConflict(ctx context.Context, idx compiledUniqueIndex, doc []byte) (string, bool, error) {
-	var needle, scratch [128]byte
-	want, ok, err := appendUniqueTupleKey(needle[:0], doc, idx)
-	if err != nil || !ok {
-		return "", false, err
-	}
-	buf := scratch[:0]
-	for key, row := range m.all {
-		if err := contextCheckpoint(ctx); err != nil {
-			return "", false, err
-		}
-		buf, ok, err = appendUniqueTupleKey(buf[:0], row, idx)
-		if err != nil {
-			return "", false, err
-		}
-		if ok && bytes.Equal(buf, want) {
-			return key, true, nil
-		}
-	}
-	return "", false, nil
-}
-
 func (c *conn) execInsertTemp(
 	ctx context.Context,
 	s *stmt,
@@ -2909,6 +2885,7 @@ func (c *conn) execInsertTemp(
 		defer c.resetInsertKeyRaw()
 	}
 	affected := int64(0)
+	var unique memoryUniqueProbe
 
 	for _, rawDoc := range candidateDocs {
 		if err := contextCheckpoint(ctx); err != nil {
@@ -2945,8 +2922,13 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
+		if hasUnique {
+			if err := unique.open(ctx, staged); err != nil {
+				return nil, err
+			}
+		}
 		if target != nil {
-			matched, found, err := staged.rows.uniqueConflict(ctx, arbiter, doc)
+			matched, found, err := unique.lookup(arbiter.name, doc)
 			if err != nil {
 				return nil, err
 			}
@@ -3008,12 +2990,12 @@ func (c *conn) execInsertTemp(
 						return nil, fmt.Errorf("%w: conflict update changed key from %q to %q", ErrUpdatePrimaryKey, key, newKey)
 					}
 				}
-				key, doc = staged.rows.put(key, updatedDoc)
 				if hasUnique {
-					if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); err != nil {
+					if err := unique.add(staged.name, key, updatedDoc, existing); err != nil {
 						return nil, err
 					}
 				}
+				key, doc = staged.rows.put(key, updatedDoc)
 				if batchSeen != nil {
 					batchSeen[key] = struct{}{}
 				}
@@ -3038,16 +3020,15 @@ func (c *conn) execInsertTemp(
 				return nil, err
 			}
 		}
-		key, docCopy := staged.rows.insert(key, doc)
 		if hasUnique {
-			if uqErr := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); uqErr != nil {
+			if uqErr := unique.add(staged.name, key, doc, nil); uqErr != nil {
 				if tree.OnConflictDoNothing && tree.ConflictTarget == nil && len(tree.ConflictTargets) == 0 {
-					staged.rows.remove(key)
 					continue
 				}
 				return nil, uqErr
 			}
 		}
+		key, docCopy := staged.rows.insert(key, doc)
 		if plannedFK {
 			fkKeys = append(fkKeys, key)
 		} else if len(tbl.fks) > 0 {
