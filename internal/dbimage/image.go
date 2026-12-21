@@ -3,7 +3,6 @@
 package dbimage
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -17,21 +16,14 @@ type File struct {
 	Rows   uint64
 }
 
-func Digest(path string, buf []byte) ([32]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return [32]byte{}, err
+// ReadFile reads bounded, nonempty bootstrap metadata.
+func ReadFile(path string, max int) ([]byte, error) { return ReadInto(path, max, nil) }
+
+func metadataBuffer(dst []byte, n int) []byte {
+	if cap(dst) < n {
+		return make([]byte, n)
 	}
-	if !info.Mode().IsRegular() {
-		return [32]byte{}, errors.New("expected a regular image file")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	h := sha256.New()
-	_, err = io.CopyBuffer(h, struct{ io.Reader }{f}, buf)
-	return [32]byte(h.Sum(nil)), errors.Join(err, f.Close())
+	return dst[:n:n]
 }
 
 // Install never links writable files. A matching destination is reusable

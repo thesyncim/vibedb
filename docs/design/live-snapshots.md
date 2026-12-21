@@ -219,6 +219,12 @@ prefixes while holding the source write gates. Pick a checkpoint interval
 that fits your write latency budget. `Next` does no extra sync. `Close`
 attempts a final checkpoint but does not report checkpoint errors.
 
+On reconnect the publisher checks the checkpoint checksum, the current
+snapshot ID, the manifest checksum and the presence of each regular blob
+file. It reuses one 64 KiB buffer for the metadata reads. A larger manifest
+or checkpoint gets a separate buffer up to the 4 MiB file limit. Reconnect
+does not rehash every blob. Verify a backup by restoring it.
+
 ### Pause publication while the source stays open
 
 Call `Checkpoint` before closing a publisher you intend to resume. After

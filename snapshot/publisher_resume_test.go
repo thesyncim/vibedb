@@ -1,7 +1,9 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -919,4 +921,55 @@ func TestPublisherResumeProcessLossEarlyWriteCaughtUp(t *testing.T) {
 func TestPublisherResumeProcessLossEarlyWriteColumnar(t *testing.T) {
 	t.Setenv("VIBEDB_PUBLISHER_COLUMNAR", "1")
 	TestPublisherResumeProcessLossEarlyWrite(t)
+}
+
+func TestPublisherResumeMetadataScratch(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	dir := t.TempDir()
+	c, err := (Source{Name: "publisher", DB: db}).OpenCursor(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err = c.Checkpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, publisherCheckpoint)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Valid JSON whitespace spans the normal read block. The saved checksum
+	// must remain independent of the manifest and blob path workspace.
+	data := append(bytes.Repeat([]byte(" "), 70<<10), raw[:len(raw)-sha256.Size]...)
+	key := sha256.Sum256(data)
+	if err = os.WriteFile(path, append(data, key[:]...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var saved publisherState
+	if got, ok := c.readPublisherState(&saved); !ok || got != key || saved.Position != c.Position() {
+		t.Fatal("oversized checkpoint", ok)
+	}
+	manifest, err := os.ReadFile(filepath.Join(dir, saved.Position.Base+".manifest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := parseSnapshot(saved.Position.Base, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := filepath.Join(dir, blobName(m.Files["data.vdb"]))
+	if err = os.Rename(blob, blob+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.readPublisherState(new(publisherState)); ok {
+		t.Fatal("accepted missing blob")
+	}
+	if err = os.Symlink(blob+".moved", blob); err != nil {
+		t.Skip(err)
+	}
+	if _, ok := c.readPublisherState(new(publisherState)); ok {
+		t.Fatal("accepted symlink blob")
+	}
 }

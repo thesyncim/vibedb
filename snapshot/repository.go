@@ -8,6 +8,7 @@ package snapshot
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,8 @@ type snapshotManifest struct {
 func bindSnapshotSource(root, src, origin string, every time.Duration) error {
 	path := filepath.Join(root, ".source")
 	digest := sha256.Sum256([]byte(src + "\x00" + origin))
-	raw, err := dbimage.ReadFile(path, 32)
+	var scratch [32]byte
+	raw, err := dbimage.ReadInto(path, len(scratch), scratch[:])
 	if errors.Is(err, os.ErrNotExist) {
 		if every == 0 {
 			return nil
@@ -48,7 +50,8 @@ func bindSnapshotSource(root, src, origin string, every time.Duration) error {
 func initSnapshotRoot(root string) error {
 	marker := filepath.Join(root, ".vibedb-snapshots")
 	const format = "vibedb-snapshots-1"
-	if raw, e := dbimage.ReadFile(marker, 64); errors.Is(e, os.ErrNotExist) {
+	var scratch [64]byte
+	if raw, e := dbimage.ReadInto(marker, len(scratch), scratch[:]); errors.Is(e, os.ErrNotExist) {
 		entries, e := os.ReadDir(root)
 		if e != nil || len(entries) != 1 || entries[0].Name() != dbimage.LockName {
 			return errors.Join(e, errors.New("use a dedicated empty snapshot directory"))
@@ -151,7 +154,10 @@ func validSnapshotID(id string) bool {
 
 func parseSnapshot(id string, data []byte) (snapshotManifest, error) {
 	var m snapshotManifest
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != id {
+	sum := sha256.Sum256(data)
+	var name [64]byte
+	hex.Encode(name[:], sum[:])
+	if string(name[:]) != id {
 		return m, errors.New("snapshot manifest checksum mismatch")
 	}
 	if json.Unmarshal(data, &m) != nil || (m.Version != 1 && m.Version != 2) || m.Files["data.vdb"] == ([32]byte{}) {

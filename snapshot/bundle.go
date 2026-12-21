@@ -30,11 +30,13 @@ func bundleHashes(m snapshotManifest) [][32]byte {
 	return slices.Compact(hashes)
 }
 
+func appendBlobName(dst []byte, h [32]byte) []byte {
+	return append(hex.AppendEncode(dst, h[:]), ".blob"...)
+}
+
 func blobName(h [32]byte) string {
 	var name [64 + len(".blob")]byte
-	hex.Encode(name[:64], h[:])
-	copy(name[64:], ".blob")
-	return string(name[:])
+	return string(appendBlobName(name[:0], h))
 }
 
 // Use the same regular-file check as the individual HTTP handler. Never

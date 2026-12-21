@@ -2,6 +2,7 @@ package dbimage
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -76,4 +77,64 @@ func BenchmarkMetadataComparison(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkImageDigest(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "catalog")
+	data := bytes.Repeat([]byte("table"), 1024)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	buf := make([]byte, 64<<10)
+	want := sha256.Sum256(data)
+	b.ReportAllocs()
+	for b.Loop() {
+		if got, err := Digest(path, buf); err != nil || got != want {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestMetadataScratchAndDigest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "catalog")
+	var scratch [4096]byte
+	for _, size := range []int{0, 1, len(scratch), len(scratch) + 1, 17*len(scratch) + 3} {
+		data := bytes.Repeat([]byte{byte(size)}, size)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Digest(path, scratch[:]); err != nil || got != sha256.Sum256(data) {
+			t.Fatalf("digest length %d: %v", size, err)
+		}
+		if size == 0 {
+			continue
+		}
+		got, err := ReadInto(path, size, scratch[:0])
+		if err != nil || !bytes.Equal(got, data) || (&got[0] == &scratch[0]) != (size <= len(scratch)) || cap(got) != size {
+			t.Fatalf("read length %d: %v", size, err)
+		}
+		if _, err := ReadInto(path, size-1, scratch[:]); !errors.Is(err, ErrInvalidFile) {
+			t.Fatal(err)
+		}
+	}
+	if !IsRegular(path) || IsRegular(dir) {
+		t.Fatal("regular file check")
+	}
+	if _, err := Digest(dir, scratch[:]); err == nil {
+		t.Fatal("accepted directory")
+	}
+	if _, err := Digest(path+".missing", scratch[:]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	link := path + ".link"
+	if err := os.Symlink(path, link); err != nil {
+		t.Skip(err)
+	}
+	if IsRegular(link) {
+		t.Fatal("accepted symlink")
+	}
+	if _, err := Digest(link, scratch[:]); err == nil {
+		t.Fatal("hashed symlink")
+	}
 }

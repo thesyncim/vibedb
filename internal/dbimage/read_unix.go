@@ -4,6 +4,7 @@ package dbimage
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
@@ -11,16 +12,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ReadFile reads bounded bootstrap metadata. These short-lived regular files
-// need neither an os.File finalizer nor a poll descriptor. Open nonblocking
-// so a FIFO in place of the expected manifest cannot stall recovery.
-func ReadFile(path string, max int) ([]byte, error) {
+// ReadInto reuses dst for bounded metadata when it fits. The result
+// aliases dst until the caller finishes decoding it.
+func ReadInto(path string, max int, dst []byte) ([]byte, error) {
 	fd, size, err := openMetadata(path, max)
 	if err != nil {
 		return nil, err
 	}
 	defer unix.Close(fd)
-	raw := make([]byte, size)
+	raw := metadataBuffer(dst, size)
 	if err := readMetadata(fd, path, raw); err != nil {
 		return nil, err
 	}
@@ -50,9 +50,24 @@ func sameFileBytes(path string, raw []byte) bool {
 }
 
 func openMetadata(path string, max int) (int, int, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, size, err := openRegular(path, 0)
+	if err != nil {
+		return -1, 0, err
+	}
+	if size <= 0 || size > int64(max) {
+		unix.Close(fd)
+		return -1, 0, ErrInvalidFile
+	}
+	return fd, int(size), nil
+}
+
+// Check the opened descriptor. O_NONBLOCK prevents a FIFO substituted
+// for a regular file from stalling recovery.
+func openRegular(path string, extra int) (int, int64, error) {
+	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | extra
+	fd, err := unix.Open(path, flags, 0)
 	for err == unix.EINTR {
-		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		fd, err = unix.Open(path, flags, 0)
 	}
 	if err != nil {
 		return -1, 0, &os.PathError{Op: "open", Path: path, Err: err}
@@ -63,11 +78,11 @@ func openMetadata(path string, max int) (int, int, error) {
 		unix.Close(fd)
 		return -1, 0, errors.Join(ErrInvalidFile, &os.PathError{Op: "stat", Path: path, Err: err})
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size <= 0 || st.Size > int64(max) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		unix.Close(fd)
 		return -1, 0, ErrInvalidFile
 	}
-	return fd, int(st.Size), nil
+	return fd, st.Size, nil
 }
 
 func readMetadata(fd int, path string, raw []byte) error {
@@ -85,4 +100,43 @@ func readMetadata(fd int, path string, raw []byte) error {
 		off += n
 	}
 	return nil
+}
+
+// IsRegular rejects missing files, special files and symlinks.
+func IsRegular(path string) bool {
+	var st unix.Stat_t
+	err := unix.Lstat(path, &st)
+	for err == unix.EINTR {
+		err = unix.Lstat(path, &st)
+	}
+	return err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG
+}
+
+// Digest hashes a regular file through one descriptor. The caller owns
+// the source lock. Empty files are valid here, unlike bootstrap metadata.
+func Digest(path string, buf []byte) ([32]byte, error) {
+	fd, _, err := openRegular(path, unix.O_NOFOLLOW)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if len(buf) == 0 {
+		buf = make([]byte, 32<<10)
+	}
+	h := sha256.New()
+	for {
+		n, e := unix.Read(fd, buf)
+		if e == unix.EINTR {
+			continue
+		}
+		if e != nil {
+			return [32]byte{}, errors.Join(&os.PathError{Op: "read", Path: path, Err: e}, unix.Close(fd))
+		}
+		if n == 0 {
+			break
+		}
+		h.Write(buf[:n])
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, unix.Close(fd)
 }

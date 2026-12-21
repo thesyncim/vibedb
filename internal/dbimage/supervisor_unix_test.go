@@ -87,3 +87,68 @@ func TestStandbyRelease(t *testing.T) {
 	}
 	unlock()
 }
+
+func BenchmarkRepositoryLock(b *testing.B) {
+	root := b.TempDir()
+	b.ReportAllocs()
+	for b.Loop() {
+		release, err := LockRoot(root)
+		if err != nil {
+			b.Fatal(err)
+		}
+		release()
+	}
+}
+
+func TestSupervisorRejectsSubstitution(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "nested", "repository")
+	f, err := openSupervisor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err = verifySupervisor(root, f); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(root, LockName)
+	old := name + ".previous"
+	if err = os.Rename(name, old); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(name, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = verifySupervisor(root, f); !errors.Is(err, ErrInvalidFile) {
+		t.Fatal("accepted replacement", err)
+	}
+	if err = os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(old, name); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, e := LockRoot(root); e == nil {
+		unlock()
+		t.Fatal("accepted lock symlink")
+	}
+	if err = os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err = unix.Mkfifo(name, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, e := LockRoot(root); e == nil {
+		unlock()
+		t.Fatal("accepted FIFO")
+	}
+	if err = os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(root, root+".link"); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, e := LockRoot(root + ".link"); e == nil {
+		unlock()
+		t.Fatal("accepted root symlink")
+	}
+}

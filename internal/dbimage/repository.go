@@ -22,34 +22,13 @@ func lockRoot(wait context.Context, path string) (func(), error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return nil, ErrInvalidFile
 	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.Join(ErrInvalidFile, err)
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	if info, err := root.Lstat(LockName); err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.Join(ErrInvalidFile, err)
-	}
-	file, err := root.OpenFile(LockName, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := openSupervisor(path)
 	if err != nil {
 		return nil, err
 	}
 	if wait != nil {
 		if err := waitSupervisor(wait, file); err != nil {
 			return nil, errors.Join(err, file.Close())
-		}
-		// The workspace or lock file could have been replaced while waiting.
-		held, e := file.Stat()
-		named, lookupErr := os.Lstat(filepath.Join(path, LockName))
-		if e != nil || lookupErr != nil || !os.SameFile(held, named) {
-			return nil, errors.Join(ErrInvalidFile, e, lookupErr, file.Close())
 		}
 		if err := wait.Err(); err != nil {
 			return nil, errors.Join(err, file.Close())
@@ -58,7 +37,14 @@ func lockRoot(wait context.Context, path string) (func(), error) {
 	if err := storeio.LockWriter(file); err != nil {
 		return nil, errors.Join(fmt.Errorf("%w: another supervisor owns this directory", ErrInvalidFile), err, file.Close())
 	}
-	return func() { _ = storeio.UnlockWriter(file); _ = file.Close() }, nil
+	release := func() { _ = storeio.UnlockWriter(file); _ = file.Close() }
+	// The named workspace or lock can change while waiting. Verify after
+	// acquiring the lock for both immediate and standby admission.
+	if err := verifySupervisor(path, file); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // A standby must observe release of the kernel lock. A lost heartbeat

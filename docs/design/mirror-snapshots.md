@@ -128,9 +128,12 @@ leave the version unpublished. The next pull reuses verified objects.
 
 Run the repeating command twice against **one directory with reliable
 exclusive locking**. The first owner records the source path or URL.
-The standby polls for ownership every 250 ms. After the owner exits,
-the standby reads the last published version and continues. A partition
-alone cannot transfer ownership. Plan publisher availability separately.
+The standby retries the kernel lock every 25 ms. After acquiring it,
+the worker checks that the directory still names the same lock file,
+then reads the last published version and continues. Keep the directory
+and `.supervisor.lock` in place while workers run. Replacing the lock
+file can create two independent locks. A partition alone cannot transfer
+ownership. Plan publisher availability separately.
 
 ## Coordinate mirrors on independent disks
 

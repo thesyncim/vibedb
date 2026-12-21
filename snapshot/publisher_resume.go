@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -66,40 +67,60 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 	return nil
 }
 
-func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
-	raw, err := dbimage.ReadFile(filepath.Join(c.root, publisherCheckpoint), 4<<20)
+// readPublisherState finishes decoding each file before reusing the block.
+// Only the decoded checkpoint and its checksum survive the handoff to WAL.
+func (c *Cursor) readPublisherState(saved *publisherState) ([32]byte, bool) {
+	block := imageblock.Borrow()
+	defer block.Release()
+	raw, err := dbimage.ReadInto(filepath.Join(c.root, publisherCheckpoint), 4<<20, block[:])
 	if err != nil || len(raw) <= sha256.Size {
-		return false, nil
+		return [32]byte{}, false
 	}
 	n := len(raw) - sha256.Size
-	var saved publisherState
-	if sha256.Sum256(raw[:n]) != [32]byte(raw[n:]) || json.Unmarshal(raw[:n], &saved) != nil {
-		return false, nil
+	key := [32]byte(raw[n:])
+	if sha256.Sum256(raw[:n]) != key || json.Unmarshal(raw[:n], saved) != nil {
+		return [32]byte{}, false
 	}
-	checkpointPos := saved.Position
 	id := saved.Position.Base
-	current, err := dbimage.ReadFile(filepath.Join(c.root, "CURRENT"), 64)
+	current, err := dbimage.ReadInto(filepath.Join(c.root, "CURRENT"), 64, block[:])
 	if err != nil || !validSnapshotID(id) || string(current) != id {
-		return false, nil
+		return [32]byte{}, false
 	}
-	data, err := dbimage.ReadFile(filepath.Join(c.root, id+".manifest"), 4<<20)
+	data, err := dbimage.ReadInto(filepath.Join(c.root, id+".manifest"), 4<<20, block[:])
 	if err != nil {
-		return false, nil
+		return [32]byte{}, false
 	}
 	m, err := parseSnapshot(id, data)
 	if err != nil || m.Version != 2 {
-		return false, nil
+		return [32]byte{}, false
+	}
+	// Blob names contain only the lowercase digest and a fixed extension.
+	prefix := append(block[:0], c.root...)
+	if len(prefix) > 0 && !os.IsPathSeparator(prefix[len(prefix)-1]) {
+		prefix = append(prefix, os.PathSeparator)
 	}
 	for _, sum := range m.Files {
-		if info, e := os.Lstat(filepath.Join(c.root, blobName(sum))); e != nil || !info.Mode().IsRegular() {
-			return false, nil
+		path := appendBlobName(prefix, sum)
+		if !dbimage.IsRegular(string(path)) {
+			return [32]byte{}, false
 		}
 	}
-	if err = saved.Cut.FollowRotations(ctx, c.local); err != nil && !errors.Is(err, storeio.ErrJournalGap) {
+	return key, true
+}
+
+func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
+	var saved publisherState
+	key, ok := c.readPublisherState(&saved)
+	if !ok {
+		return false, nil
+	}
+	checkpointPos := saved.Position
+	id := checkpointPos.Base
+	if err := saved.Cut.FollowRotations(ctx, c.local); err != nil && !errors.Is(err, storeio.ErrJournalGap) {
 		return false, err
 	}
 	var log walLog
-	if err = log.openVerified(c.root, id, Position{}, &saved); err != nil {
+	if err := log.openVerified(c.root, id, Position{}, &saved); err != nil {
 		if log.f != nil {
 			log.f.Close()
 		}
@@ -110,9 +131,9 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if saved.Explicit && log.pos == checkpointPos {
-		saved.Cut.CheckpointKey = [32]byte(raw[n:])
+		saved.Cut.CheckpointKey = key
 	}
-	if err = c.tail.Resume(ctx, c.local, saved.Cut); err != nil {
+	if err := c.tail.Resume(ctx, c.local, saved.Cut); err != nil {
 		log.f.Close()
 		if errors.Is(err, storeio.ErrJournalGap) {
 			return false, nil
@@ -130,7 +151,7 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		}
 	}
 	if saved.Explicit {
-		c.checkpointKey = [32]byte(raw[n:])
+		c.checkpointKey = key
 		c.tail.KeepColumnarRedo()
 	}
 	c.log = log
