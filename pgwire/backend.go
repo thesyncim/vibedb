@@ -198,7 +198,7 @@ type BackendSessionLockTimeoutSetter interface {
 // statements inside an open transaction block so even wire-handled statements
 // such as SELECT 1 or SHOW report expiration promptly.
 type BackendSessionTransactionChecker interface {
-	CheckTransaction() error
+	CheckTransaction(ctx context.Context) error
 }
 
 // BackendSessionTransactionAccessSetter is optionally implemented by a

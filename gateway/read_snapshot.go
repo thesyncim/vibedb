@@ -109,6 +109,9 @@ func (e *Executor) acquireReadFencesOnce(
 	if releaseErr != nil || !onlyReadFenceBusy(errs) {
 		return errors.Join(phaseErr, releaseErr)
 	}
+	// A writer this cut intersects may be a lost gateway's prepared
+	// target, which no retry outwaits: recovery runs here, inline.
+	e.noteLegacyConflict(ctx)
 	return ErrReadFenceBusy
 }
 

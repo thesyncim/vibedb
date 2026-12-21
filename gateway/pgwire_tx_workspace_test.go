@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"testing"
 
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -30,7 +31,7 @@ func TestPGWireDistributedWorkspace(t *testing.T) {
 			t.Fatal("stale transaction state")
 		}
 		previous = id
-		if err := s.distTx.Savepoint("parent"); err != nil {
+		if err := s.distTx.Savepoint(context.Background(), "parent"); err != nil {
 			t.Fatal(err)
 		}
 		inner, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
@@ -43,7 +44,7 @@ func TestPGWireDistributedWorkspace(t *testing.T) {
 		if err := inner.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.distTx.RollbackTo("parent"); err != nil {
+		if err := s.distTx.RollbackTo(context.Background(), "parent"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Rollback(ctx); err != nil {

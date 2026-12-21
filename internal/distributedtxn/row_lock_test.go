@@ -54,7 +54,7 @@ func TestInteractiveTxnRowLocksSavepointCommitRollbackReap(t *testing.T) {
 	if tx1.IsClean() {
 		t.Fatal("tx1 with row locks should not be clean")
 	}
-	if err := tx1.Savepoint("sp1"); err != nil {
+	if err := tx1.Savepoint(context.Background(), "sp1"); err != nil {
 		t.Fatalf("savepoint: %v", err)
 	}
 	res, err = tx1.AcquireRowLocks(ctx, 1, [][]byte{[]byte("k2")}, RowLockStrengthUpdate, RowLockWaitBlock, 0)
@@ -71,7 +71,7 @@ func TestInteractiveTxnRowLocksSavepointCommitRollbackReap(t *testing.T) {
 	}
 
 	// 2. ROLLBACK TO sp1 releases k2 while keeping k1 locked!
-	if err := tx1.RollbackTo("sp1"); err != nil {
+	if err := tx1.RollbackTo(context.Background(), "sp1"); err != nil {
 		t.Fatalf("RollbackTo sp1: %v", err)
 	}
 	if _, err := tx2.AcquireRowLocks(ctx, 1, [][]byte{[]byte("k1")}, RowLockStrengthUpdate, RowLockWaitNoWait, 0); !errors.Is(err, ErrRowLocked) {
@@ -116,7 +116,7 @@ func TestInteractiveTxnRowLocksSavepointCommitRollbackReap(t *testing.T) {
 
 	// 5. Settling an idle-expired transaction on touch releases its locks.
 	*now = now.Add(10 * time.Second)
-	coord.SafeGCTimestamp(0)
+	coord.SafeGCTimestamp(context.Background(), 0)
 	if reaped := coord.ReapedCount(); reaped != 1 {
 		t.Fatalf("reaped = %d, want 1", reaped)
 	}

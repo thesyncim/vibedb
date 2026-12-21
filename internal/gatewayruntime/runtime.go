@@ -252,8 +252,6 @@ type Config struct {
 	BackupMaxDiskBytes        uint64
 	ControllerInterval        time.Duration
 	FrontendDrainGracePeriod  time.Duration
-	DistributedTxnGCInterval  time.Duration
-	DistributedTxnGCRetention time.Duration
 	DistributedTxnIdleTimeout time.Duration
 	// DistributedTxnLease is the lease of an interactive transaction's
 	// replicated record (gateway.DefaultInteractiveTxnLease when zero).
@@ -307,7 +305,6 @@ type Runtime struct {
 	distDecisions         *gateway.ReplicatedDecisionStore
 	distCoord             *distributedtxn.InteractiveCoordinator
 	distParticipants      *gateway.ReplicatedShardParticipantStore
-	distMVCCGCDone        <-chan struct{}
 	ddlForwardTLS         *servicetls.Client
 	ddlForwardOwner       *gatewayDDLForwardOwner
 	observabilityHTTP     *http.Server

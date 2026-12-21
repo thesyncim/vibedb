@@ -58,7 +58,7 @@ func (p *postgresPortal) check(ctx context.Context, args []any) error {
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	if len(args) != 0 {

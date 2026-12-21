@@ -2943,7 +2943,7 @@ func (s *session) execute(p *portal, limit int32) error {
 	if s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction &&
 		stmt.kind != kindCommit && stmt.kind != kindRollback {
 		if checker, ok := s.sql.(BackendSessionTransactionChecker); ok {
-			if err := checker.CheckTransaction(); err != nil {
+			if err := checker.CheckTransaction(s.operationContext()); err != nil {
 				return s.backendError(err, stmt.sql)
 			}
 		}

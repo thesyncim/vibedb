@@ -90,12 +90,6 @@ const (
 	// row locks when the request specifies LeaseTTLMs == 0.
 	DefaultRowLockLeaseTTL = 30 * time.Second
 
-	// MaxRowLockLeaseTTL caps a single row-lock lease duration.
-	MaxRowLockLeaseTTL = 5 * time.Minute
-
-	// MaxRowLockWaitTimeout caps a single blocking lock acquisition wait.
-	MaxRowLockWaitTimeout = 5 * time.Minute
-
 	// MaxRowLocksPerGroup bounds memory per shard group.
 	MaxRowLocksPerGroup = 65536
 
@@ -195,12 +189,6 @@ func ValidateReplicatedRowLockRequest(req ReplicatedRowLockRequest) error {
 		return ErrRowLockInvalid
 	}
 	if len(req.Keys) > MaxReplicatedRowLockKeys {
-		return ErrRowLockInvalid
-	}
-	if time.Duration(req.LeaseTTLMs)*time.Millisecond > MaxRowLockLeaseTTL {
-		return ErrRowLockInvalid
-	}
-	if time.Duration(req.WaitTimeoutMs)*time.Millisecond > MaxRowLockWaitTimeout {
 		return ErrRowLockInvalid
 	}
 	switch req.Action {
@@ -636,11 +624,9 @@ func effectiveLeaseTTL(ms uint32) time.Duration {
 	if ms == 0 {
 		return DefaultRowLockLeaseTTL
 	}
-	d := time.Duration(ms) * time.Millisecond
-	if d > MaxRowLockLeaseTTL {
-		return MaxRowLockLeaseTTL
-	}
-	return d
+	// The holder's lease is its idle window, whatever the gateway set
+	// it to; the wire's millisecond count cannot overflow a Duration.
+	return time.Duration(ms) * time.Millisecond
 }
 
 // ReapExpired sweeps all expired lock owners across all shard groups at now

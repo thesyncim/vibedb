@@ -171,17 +171,17 @@ func TestInteractiveSavepointsMultiShard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if err := tx.Savepoint(""); !errors.Is(err, ErrInvalidSavepoint) {
+	if err := tx.Savepoint(context.Background(), ""); !errors.Is(err, ErrInvalidSavepoint) {
 		t.Fatalf("expected ErrInvalidSavepoint, got %v", err)
 	}
-	if err := tx.RollbackTo("missing"); !errors.Is(err, ErrSavepointNotFound) {
+	if err := tx.RollbackTo(context.Background(), "missing"); !errors.Is(err, ErrSavepointNotFound) {
 		t.Fatalf("expected ErrSavepointNotFound, got %v", err)
 	}
 
 	if err := tx.Put(ctx, 1, []byte("x"), []byte("v1")); err != nil {
 		t.Fatalf("Put v1: %v", err)
 	}
-	if err := tx.Savepoint("sp1"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp1"); err != nil {
 		t.Fatalf("Savepoint sp1: %v", err)
 	}
 	if err := tx.Put(ctx, 1, []byte("x"), []byte("v2")); err != nil {
@@ -190,7 +190,7 @@ func TestInteractiveSavepointsMultiShard(t *testing.T) {
 	if err := tx.Put(ctx, 2, []byte("y"), []byte("y1")); err != nil {
 		t.Fatalf("Put y1: %v", err)
 	}
-	if err := tx.Savepoint("sp2"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp2"); err != nil {
 		t.Fatalf("Savepoint sp2: %v", err)
 	}
 	if err := tx.Delete(ctx, 1, []byte("x")); err != nil {
@@ -201,7 +201,7 @@ func TestInteractiveSavepointsMultiShard(t *testing.T) {
 	}
 
 	// Roll back to sp2: z disappears, x returns to v2, y remains y1.
-	if err := tx.RollbackTo("sp2"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp2"); err != nil {
 		t.Fatalf("RollbackTo sp2: %v", err)
 	}
 	if got, found, err := tx.Read(ctx, 1, []byte("x")); err != nil || !found || string(got) != "v2" {
@@ -215,10 +215,10 @@ func TestInteractiveSavepointsMultiShard(t *testing.T) {
 	}
 
 	// Roll back to sp1: y disappears, x returns to v1, sp2 is discarded.
-	if err := tx.RollbackTo("sp1"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp1"); err != nil {
 		t.Fatalf("RollbackTo sp1: %v", err)
 	}
-	if err := tx.RollbackTo("sp2"); !errors.Is(err, ErrSavepointNotFound) {
+	if err := tx.RollbackTo(context.Background(), "sp2"); !errors.Is(err, ErrSavepointNotFound) {
 		t.Fatalf("expected sp2 to be discarded after RollbackTo sp1, got %v", err)
 	}
 	if got, found, err := tx.Read(ctx, 1, []byte("x")); err != nil || !found || string(got) != "v1" {
@@ -232,16 +232,16 @@ func TestInteractiveSavepointsMultiShard(t *testing.T) {
 	if err := tx.Put(ctx, 4, []byte("w"), []byte("w1")); err != nil {
 		t.Fatalf("Put w1: %v", err)
 	}
-	if err := tx.RollbackTo("sp1"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp1"); err != nil {
 		t.Fatalf("second RollbackTo sp1: %v", err)
 	}
 	if _, found, err := tx.Read(ctx, 4, []byte("w")); err != nil || found {
 		t.Fatalf("after second RollbackTo sp1 w should not exist, found=%v err=%v", found, err)
 	}
-	if err := tx.ReleaseSavepoint("sp1"); err != nil {
+	if err := tx.ReleaseSavepoint(context.Background(), "sp1"); err != nil {
 		t.Fatalf("ReleaseSavepoint sp1: %v", err)
 	}
-	if err := tx.RollbackTo("sp1"); !errors.Is(err, ErrSavepointNotFound) {
+	if err := tx.RollbackTo(context.Background(), "sp1"); !errors.Is(err, ErrSavepointNotFound) {
 		t.Fatalf("expected ErrSavepointNotFound after ReleaseSavepoint, got %v", err)
 	}
 
@@ -675,7 +675,7 @@ func TestInteractiveBoundedLimits(t *testing.T) {
 		t.Fatalf("expected ErrTxnLimitExceeded on MaxBytes, got %v", err)
 	}
 	// Savepoint + add 3rd key -> hits MaxKeys=3 on 4th key -> RollbackTo frees quota.
-	if err := tx.Savepoint("sp"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp"); err != nil {
 		t.Fatalf("Savepoint: %v", err)
 	}
 	if err := tx.Put(ctx, 1, []byte("k3"), []byte("ab")); err != nil {
@@ -684,7 +684,7 @@ func TestInteractiveBoundedLimits(t *testing.T) {
 	if err := tx.Put(ctx, 1, []byte("k4"), []byte("c")); !errors.Is(err, ErrTxnLimitExceeded) {
 		t.Fatalf("expected ErrTxnLimitExceeded on MaxKeys, got %v", err)
 	}
-	if err := tx.RollbackTo("sp"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp"); err != nil {
 		t.Fatalf("RollbackTo: %v", err)
 	}
 	// Quota reclaimed; k4 now succeeds.
@@ -1574,7 +1574,7 @@ func TestInteractiveDuplicateSavepointNamesAndReadRollback(t *testing.T) {
 
 	tx, _ := coord.Begin(ctx)
 	// Outer savepoint "sp".
-	if err := tx.Savepoint("sp"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp"); err != nil {
 		t.Fatalf("outer Savepoint: %v", err)
 	}
 	if val, ok, err := tx.Read(ctx, 1, []byte("k")); err != nil || !ok || string(val) != "base" {
@@ -1585,7 +1585,7 @@ func TestInteractiveDuplicateSavepointNamesAndReadRollback(t *testing.T) {
 	}
 
 	// Inner savepoint with duplicate name "sp" shadows outer "sp".
-	if err := tx.Savepoint("sp"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp"); err != nil {
 		t.Fatalf("inner Savepoint: %v", err)
 	}
 	if err := tx.Delete(ctx, 1, []byte("k")); err != nil {
@@ -1600,7 +1600,7 @@ func TestInteractiveDuplicateSavepointNamesAndReadRollback(t *testing.T) {
 	}
 
 	// RollbackTo inner "sp": restores g1:k to v1 and reclaims g2:other read quota + group 2.
-	if err := tx.RollbackTo("sp"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp"); err != nil {
 		t.Fatalf("RollbackTo inner sp: %v", err)
 	}
 	if val, ok, err := tx.Read(ctx, 1, []byte("k")); err != nil || !ok || string(val) != "v1" {
@@ -1612,11 +1612,11 @@ func TestInteractiveDuplicateSavepointNamesAndReadRollback(t *testing.T) {
 	}
 
 	// Release inner "sp" exposes outer "sp".
-	if err := tx.ReleaseSavepoint("sp"); err != nil {
+	if err := tx.ReleaseSavepoint(context.Background(), "sp"); err != nil {
 		t.Fatalf("ReleaseSavepoint inner sp: %v", err)
 	}
 	// RollbackTo outer "sp" undoes everything back to empty staged state.
-	if err := tx.RollbackTo("sp"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp"); err != nil {
 		t.Fatalf("RollbackTo outer sp: %v", err)
 	}
 	if val, ok, err := tx.Read(ctx, 1, []byte("k")); err != nil || !ok || string(val) != "base" {
@@ -1844,7 +1844,7 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 	if err := tx.Delete(ctx, 1, []byte("t\x00b")); err != nil {
 		t.Fatalf("Delete b: %v", err)
 	}
-	if err := tx.Savepoint("s1"); err != nil {
+	if err := tx.Savepoint(context.Background(), "s1"); err != nil {
 		t.Fatalf("Savepoint: %v", err)
 	}
 	if err := tx.Put(ctx, 1, []byte("t\x00d"), []byte("v4")); err != nil {
@@ -1859,7 +1859,7 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 		t.Fatalf("ScanPrefix before rollback-to = %+v, want [a, c, d]", got)
 	}
 
-	if err := tx.RollbackTo("s1"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "s1"); err != nil {
 		t.Fatalf("RollbackTo: %v", err)
 	}
 	got, err = scanAll(ctx, tx, 1, []byte("t\x00"))
@@ -1918,7 +1918,7 @@ func TestInteractiveWorkspaceSpillsPastItsHeap(t *testing.T) {
 	if tx.ws.sp == nil || len(tx.ws.arena) > wsSpillArenaBytes {
 		t.Fatalf("workspace did not spill: arena %d bytes, spill %v", len(tx.ws.arena), tx.ws.sp != nil)
 	}
-	if err := tx.Savepoint("sp"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp"); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < n; i += 7 {
@@ -1929,7 +1929,7 @@ func TestInteractiveWorkspaceSpillsPastItsHeap(t *testing.T) {
 	if err := tx.Put(ctx, 1, []byte("after-savepoint"), []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.RollbackTo("sp"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp"); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < n; i += 13 {

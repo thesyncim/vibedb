@@ -679,7 +679,7 @@ func (s *postgresSession) execTransactionalDDL(
 		s.MarkFailed()
 		return driver.Result{}, driver.ErrReadOnlyTransaction
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return driver.Result{}, driver.ErrTransactionFailed
 	}
 	var parser sqlast.Parser

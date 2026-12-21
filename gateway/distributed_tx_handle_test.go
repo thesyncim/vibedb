@@ -63,7 +63,7 @@ func TestDistributedTxHandleLifecycle(t *testing.T) {
 	if err := stale.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := stale.Savepoint("stale"); !errors.Is(err, distributedtxn.ErrTxnClosed) {
+	if err := stale.Savepoint(context.Background(), "stale"); !errors.Is(err, distributedtxn.ErrTxnClosed) {
 		t.Fatal(err)
 	}
 	if _, err := stale.ExecSQL(ctx, "INSERT INTO messages(id,n) VALUES ('x',1)", nil); !errors.Is(err, distributedtxn.ErrTxnClosed) {
@@ -115,7 +115,7 @@ func TestDistributedTxHandleConcurrentClose(t *testing.T) {
 		wg.Go(func() {
 			for range 32 {
 				_ = tx.IsClean()
-				_ = tx.Savepoint("x")
+				_ = tx.Savepoint(context.Background(), "x")
 				_ = tx.Rollback(ctx)
 			}
 		})

@@ -163,12 +163,15 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return nil, false, err
+	}
 	clear(s.keys)
 	s.keys = s.keys[:0]
 	s.keyArena = s.keyArena[:0]
 	s.paged, s.covered = false, false
 	t.mu.Lock()
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		t.mu.Unlock()
 		return nil, false, err
 	}
@@ -235,7 +238,7 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 			return nil, false, err
 		}
 		t.mu.Lock()
-		if err := t.checkActiveLocked(); err != nil {
+		if err := t.checkActiveLocked(ctx); err != nil {
 			t.mu.Unlock()
 			return nil, false, err
 		}

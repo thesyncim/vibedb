@@ -385,8 +385,8 @@ func (s *postgresSession) State() driver.SessionState { return s.state }
 // interactive distributed transaction that expired after its idle timeout is
 // settled and surfaced immediately (SQLSTATE 25P03) even for pgwire-handled commands such
 // as SELECT 1 or SHOW.
-func (s *postgresSession) CheckTransaction() error {
-	if s.distTx != nil && s.distTx.Expired() {
+func (s *postgresSession) CheckTransaction(ctx context.Context) error {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	return nil
@@ -808,14 +808,14 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
 	}
 	if s.distTx != nil {
-		if err := s.distTx.Savepoint(name); err != nil {
+		if err := s.distTx.Savepoint(ctx, name); err != nil {
 			return err
 		}
 		if err := s.savepointTempTx(ctx, name); err != nil {
@@ -853,14 +853,14 @@ func (s *postgresSession) ReleaseSavepoint(ctx context.Context, name string) err
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
 	}
 	if s.distTx != nil {
-		if err := s.distTx.ReleaseSavepoint(name); err != nil {
+		if err := s.distTx.ReleaseSavepoint(ctx, name); err != nil {
 			return err
 		}
 		s.releaseSavepointTempTx(ctx, name)
@@ -908,7 +908,7 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 		}
 	}
 	if s.distTx != nil {
-		if err := s.distTx.RollbackTo(name); err != nil {
+		if err := s.distTx.RollbackTo(ctx, name); err != nil {
 			return err
 		}
 		s.rollbackToTempTx(ctx, name)
@@ -1658,7 +1658,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	if s.flag.Canceled() {

@@ -790,7 +790,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state == driver.SessionFailedTransaction {
 		return driver.Result{}, nil, driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return driver.Result{}, nil, distributedtxn.ErrTransactionExpired
 	}
 	// Writes targeting a table created, altered, truncated, or dropped inside

@@ -865,7 +865,7 @@ func (s *DistributedTxSession) execPreparedMerge(
 	if s == nil || s.txn == nil {
 		return mergeExecStats{}, driver.ErrNoTransaction
 	}
-	defer s.txn.ExitStatement(s.txn.EnterStatement())
+	defer endDistributedStatement(ctx, s.txn, s.txn.EnterStatement())
 	if s.readOnly {
 		return mergeExecStats{}, driver.ErrReadOnlyTransaction
 	}
@@ -876,16 +876,16 @@ func (s *DistributedTxSession) execPreparedMerge(
 	if snap == nil {
 		return mergeExecStats{}, ErrNoCatalog
 	}
-	if err := s.txn.Savepoint(distributedStmtSavepointName); err != nil {
+	if err := s.txn.Savepoint(ctx, distributedStmtSavepointName); err != nil {
 		return mergeExecStats{}, wrapDistributedTxError(err)
 	}
 	stats, err := s.execPreparedMergeLocked(ctx, snap, plan, args, execOpts)
 	if err != nil {
-		_ = s.txn.RollbackTo(distributedStmtSavepointName)
-		_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
+		_ = s.txn.RollbackTo(ctx, distributedStmtSavepointName)
+		_ = s.txn.ReleaseSavepoint(ctx, distributedStmtSavepointName)
 		return mergeExecStats{}, err
 	}
-	_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
+	_ = s.txn.ReleaseSavepoint(ctx, distributedStmtSavepointName)
 	return stats, nil
 }
 

@@ -764,3 +764,92 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 		t.Fatalf("concurrent scanSQLCache size = %d > max %d", finalSize, maxParticipantScanSQLCacheEntries)
 	}
 }
+
+// TestParticipantStoreAmortizedGCHonorsCoordinatorHorizon: with no GC
+// ticker, the write path's amortized pass is the store's version GC, and
+// it never prunes below the coordinator's horizon: history an active
+// transaction may read stays, and an empty horizon (a transaction with no
+// read timestamp yet) prunes nothing.
+func TestParticipantStoreAmortizedGCHonorsCoordinatorHorizon(t *testing.T) {
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	oldTS := hlc.Timestamp{WallTime: baseTime.UnixNano()}
+	for _, tc := range []struct {
+		name    string
+		horizon hlc.Timestamp
+		evicted bool
+	}{
+		{"active reader older than the history", hlc.Timestamp{WallTime: oldTS.WallTime - 1}, false},
+		{"no horizon yet", hlc.Timestamp{}, false},
+		{"horizon past the history", hlc.Timestamp{WallTime: oldTS.WallTime + int64(time.Minute)}, true},
+	} {
+		store := &ReplicatedShardParticipantStore{
+			groups:        make(map[uint64]*replicatedParticipantGroup),
+			txnReadMaxAge: 5 * time.Minute,
+			nowFn:         func() time.Time { return baseTime.Add(6 * time.Minute) },
+		}
+		horizon := tc.horizon
+		store.SetGCHorizon(func(time.Duration) hlc.Timestamp { return horizon })
+		g := store.getOrCreateGroup(7)
+		g.mu.Lock()
+		for i := range 5000 {
+			ks := g.getOrCreateKey(EncodeDistributedKey("messages", "old-"+strconv.Itoa(i)))
+			ks.latestCommitted = oldTS
+			ks.lastReadTS = oldTS
+		}
+		g.mu.Unlock()
+		for i := uint64(10000); i < 10000+1024; i++ {
+			store.CleanupTxn(i)
+		}
+		g.mu.RLock()
+		remaining := len(g.keyIdx)
+		g.mu.RUnlock()
+		if evicted := remaining == 0; evicted != tc.evicted {
+			t.Fatalf("%s: remaining keys = %d, want evicted=%v", tc.name, remaining, tc.evicted)
+		}
+	}
+}
+
+// TestParticipantStoreHotKeyHistoryStaysShort: a small group whose one key
+// commits thousands of times never reaches the full-group sweep, which
+// only runs past 4,096 keys. Each commit prunes the written key's chain
+// below the coordinator's horizon instead, so its history stays within
+// what one 1,024-operation horizon refresh lets through. Without a
+// horizon nothing is pruned.
+func TestParticipantStoreHotKeyHistoryStaysShort(t *testing.T) {
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	key := EncodeDistributedKey("messages", "hot")
+	run := func(withHorizon bool) int {
+		var latest atomic.Int64
+		store := &ReplicatedShardParticipantStore{
+			groups:        make(map[uint64]*replicatedParticipantGroup),
+			txnReadMaxAge: 5 * time.Minute,
+			nowFn:         func() time.Time { return baseTime },
+		}
+		if withHorizon {
+			// An active reader trails the newest commit by ten versions.
+			store.SetGCHorizon(func(time.Duration) hlc.Timestamp {
+				return hlc.Timestamp{WallTime: latest.Load() - 10}
+			})
+		}
+		g := store.getOrCreateGroup(7)
+		for i := uint64(1); i <= 5000; i++ {
+			ts := hlc.Timestamp{WallTime: baseTime.UnixNano() + int64(i)}
+			latest.Store(ts.WallTime)
+			g.mu.Lock()
+			g.stagedTxns[i] = &replicatedStagedTxn{txnID: i, intents: []distributedtxn.WriteIntent{
+				{Key: key, Op: distributedtxn.WriteOpPut, Value: []byte(`{"n":1}`)},
+			}}
+			g.mu.Unlock()
+			store.finishResolvedLocal(g, i, ts, true)
+		}
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+		return g.lookupKey(key).chain.Len()
+	}
+	if got := run(true); got > 1024+16 {
+		t.Fatalf("hot key chain = %d versions with a horizon, want at most one refresh's worth", got)
+	}
+	if got := run(false); got < 5000 {
+		t.Fatalf("hot key chain = %d versions without a horizon, want every version kept", got)
+	}
+}

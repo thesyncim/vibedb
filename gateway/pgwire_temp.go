@@ -439,7 +439,7 @@ func (p *gatewayTempDirectStatement) Exec(ctx context.Context, args []any) (driv
 	if s.state == driver.SessionFailedTransaction {
 		return driver.Result{}, driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return driver.Result{}, distributedtxn.ErrTransactionExpired
 	}
 	before := s.tempCatalogEpoch()
@@ -458,7 +458,7 @@ func (p *gatewayTempDirectStatement) QueryInto(ctx context.Context, args []any, 
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	before := s.tempCatalogEpoch()
@@ -653,7 +653,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return distributedtxn.ErrTransactionExpired
 	}
 	if s.flag.Canceled() {
@@ -1048,7 +1048,7 @@ func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retR
 	if s.state == driver.SessionFailedTransaction {
 		return driver.Result{}, driver.ErrTransactionFailed
 	}
-	if s.distTx != nil && s.distTx.Expired() {
+	if s.distTx != nil && s.distTx.Expired(ctx) {
 		return driver.Result{}, distributedtxn.ErrTransactionExpired
 	}
 

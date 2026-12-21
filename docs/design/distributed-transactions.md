@@ -183,8 +183,8 @@ record is the durable watermark, so a settle that dies midway resumes on
 the next attempt by any gateway. A target that is already released
 settles as an exact duplicate.
 
-The legacy `vibedb-shard serve` path still keeps a journal and runs a
-periodic recovery pass. It is described below.
+The legacy `vibedb-shard serve` path still keeps a journal. It has no
+recovery loop either: it is described below.
 
 ### Memory and admission
 
@@ -206,7 +206,14 @@ abort a staged coordinator only after the coordinator's recovery lease
 (`RecoveryLease` in its record) has expired. Each step the owner journals
 renews the lease. The lease check writes nothing, and a reopened journal
 starts a full lease. [The journal test](../../internal/distributedtxn/journal_test.go)
-covers this.
+covers this. The gateway runs one recovery pass when it starts, before
+it serves. After that, a writer whose stage or prepare is refused by an
+overlapping target, or a coherent reader whose read fence meets one,
+runs the pass itself. A pass settles only coordinators whose lease ran
+out, so conflicts run at most one pass per lease. A conflict that arrives
+while a pass is in progress returns without waiting for it.
+`TestLegacyConflictRecoversExpiredCoordinatorInline` in
+[recovery_test.go](../../gateway/recovery_test.go) covers this.
 
 ### Read spans and phantoms
 

@@ -921,13 +921,13 @@ func TestLiveRF3AtomicSSILargeReadSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx5.Savepoint("sp1"); err != nil {
+	if err := tx5.Savepoint(context.Background(), "sp1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := tx5.Read(ctx, h.leftGroup, encodedReads[0]); err != nil || !found {
 		t.Fatalf("tx5 Read(readPKs[0]): found=%v err=%v", found, err)
 	}
-	if err := tx5.RollbackTo("sp1"); err != nil {
+	if err := tx5.RollbackTo(context.Background(), "sp1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx5.Put(ctx, h.leftGroup, encodedWrite, []byte(fmt.Sprintf(`{"id":%q,"n":5}`, writePK))); err != nil {

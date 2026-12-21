@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -1058,34 +1059,66 @@ func (e *Executor) RecoverAll(ctx context.Context) ([]RecoveryResult, error) {
 	return results, errors.Join(errs...)
 }
 
-// RunRecovery periodically scans and redrives active coordinators until ctx is
-// canceled. report receives completed passes and failures; it may be nil.
-func (e *Executor) RunRecovery(
-	ctx context.Context,
-	interval time.Duration,
-	report func([]RecoveryResult, error),
-) {
-	ctx = e.recoveryContext(ctx)
-	if interval <= 0 {
-		interval = 5 * time.Second
+// legacyRecoveryGate drives legacy-journal recovery from the foreground:
+// once when the gateway starts, then from conflicts. No pass can settle a
+// coordinator before its recovery lease (DefaultInteractiveTxnLease, which
+// every legacy coordinator record carries) runs out, so conflicts run at
+// most one pass per lease, and the conflicting caller runs it itself.
+// Concurrent conflicts never wait on or repeat a pass in progress.
+type legacyRecoveryGate struct {
+	running  atomic.Bool
+	lastPass atomic.Int64 // Unix nanoseconds the last pass started
+	started  sync.Once
+}
+
+// RecoverAtStart runs the startup recovery pass, once per executor: it
+// settles the coordinators a lost gateway left whose leases already ran
+// out. One it cannot settle yet is settled by the first conflict that
+// meets its prepared targets after the lease. report receives a pass that
+// resolved something or failed; it may be nil.
+func (e *Executor) RecoverAtStart(ctx context.Context, report func([]RecoveryResult, error)) {
+	if e == nil {
+		return
 	}
-	run := func() {
-		results, err := e.RecoverAll(ctx)
+	e.legacyRecovery.started.Do(func() {
+		e.legacyRecovery.lastPass.Store(time.Now().UnixNano())
+		e.legacyRecovery.running.Store(true)
+		defer e.legacyRecovery.running.Store(false)
+		results, err := e.RecoverAll(e.recoveryContext(ctx))
 		if report != nil && (len(results) != 0 || err != nil) {
 			report(results, err)
 		}
+	})
+}
+
+// noteLegacyConflict runs a recovery pass inline when a legacy transaction
+// or coherent reader met a prepared target, unless a pass ran within the
+// last recovery lease or one is in progress. A pass is a scan of each
+// shard's coordinator index and settles only coordinators whose lease ran
+// out, so a conflict with a live transaction costs no writes. The pass
+// runs under the gateway's internal authority, never the caller's, within
+// the caller's deadline; each shard call keeps its own.
+func (e *Executor) noteLegacyConflict(ctx context.Context) {
+	if e == nil {
+		return
 	}
-	run()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			run()
-		}
+	gate := &e.legacyRecovery
+	now := time.Now().UnixNano()
+	if last := gate.lastPass.Load(); last != 0 && now-last < int64(DefaultInteractiveTxnLease) {
+		return
 	}
+	if !gate.running.CompareAndSwap(false, true) {
+		return
+	}
+	defer gate.running.Store(false)
+	gate.lastPass.Store(now)
+	pass := e.recoveryContext(context.Background())
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		pass, cancel = context.WithDeadline(pass, deadline)
+		defer cancel()
+	}
+	_, _ = e.RecoverAll(pass)
 }
 
 func (e *Executor) recoveryContext(ctx context.Context) context.Context {

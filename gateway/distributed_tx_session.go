@@ -445,10 +445,6 @@ type DistributedTxSession struct {
 	isolation      driver.IsolationLevel
 	lockTimeout    time.Duration
 	savepointNames []string
-
-	renewMu     sync.Mutex
-	renewCancel context.CancelFunc
-	renewDone   chan struct{}
 }
 
 // SetLockTimeout configures the per-statement row-lock wait timeout (PostgreSQL lock_timeout).
@@ -475,10 +471,19 @@ func (s *DistributedTxSession) IsClean() bool {
 	return s != nil && s.txn != nil && s.txn.IsClean()
 }
 
+// endDistributedStatement ends a statement begun with EnterStatement. The
+// idle window restarts here, so this is where the row-lock leases must be
+// seen to cover it: they are renewed inline when due, with no renewal
+// goroutine. An expired transaction is reported by its next call.
+func endDistributedStatement(ctx context.Context, txn *distributedtxn.InteractiveTxn, token uint32) {
+	txn.ExitStatement(token)
+	_ = txn.RenewRowLocksIfDue(ctx)
+}
+
 // Expired reports whether the underlying interactive transaction expired
 // after its idle timeout, settling it inline if its idle window is spent.
-func (s *DistributedTxSession) Expired() bool {
-	return s != nil && s.txn != nil && s.txn.Expired()
+func (s *DistributedTxSession) Expired(ctx context.Context) bool {
+	return s != nil && s.txn != nil && s.txn.Expired(ctx)
 }
 
 // DistributedTxWorkspace stores one transaction. Never copy it after first use.
@@ -543,7 +548,7 @@ func (s *DistributedTxSession) ReadOnly() bool {
 }
 
 // Savepoint creates a named savepoint over all staged multi-shard writes and reads.
-func (s *DistributedTxSession) Savepoint(name string) error {
+func (s *DistributedTxSession) Savepoint(ctx context.Context, name string) error {
 	if s == nil || s.txn == nil {
 		return driver.ErrNoTransaction
 	}
@@ -553,7 +558,7 @@ func (s *DistributedTxSession) Savepoint(name string) error {
 	if len(s.savepointNames) >= maxPostgresSavepoints {
 		return driver.ErrTooManySavepoints
 	}
-	if err := s.txn.Savepoint(name); err != nil {
+	if err := s.txn.Savepoint(ctx, name); err != nil {
 		return wrapDistributedTxError(err)
 	}
 	s.savepointNames = append(s.savepointNames, name)
@@ -562,14 +567,14 @@ func (s *DistributedTxSession) Savepoint(name string) error {
 
 // RollbackTo rolls back staged multi-shard writes and reads to the most recent
 // savepoint with name, keeping that savepoint active.
-func (s *DistributedTxSession) RollbackTo(name string) error {
+func (s *DistributedTxSession) RollbackTo(ctx context.Context, name string) error {
 	if s == nil || s.txn == nil {
 		return driver.ErrNoTransaction
 	}
 	if strings.ContainsRune(name, 0) {
 		return wrapDistributedTxError(distributedtxn.ErrInvalidSavepoint)
 	}
-	if err := s.txn.RollbackTo(name); err != nil {
+	if err := s.txn.RollbackTo(ctx, name); err != nil {
 		return wrapDistributedTxError(err)
 	}
 	for i := len(s.savepointNames) - 1; i >= 0; i-- {
@@ -583,14 +588,14 @@ func (s *DistributedTxSession) RollbackTo(name string) error {
 
 // ReleaseSavepoint destroys the most recent savepoint with name and any nested
 // savepoints created after it without rolling back their changes.
-func (s *DistributedTxSession) ReleaseSavepoint(name string) error {
+func (s *DistributedTxSession) ReleaseSavepoint(ctx context.Context, name string) error {
 	if s == nil || s.txn == nil {
 		return driver.ErrNoTransaction
 	}
 	if strings.ContainsRune(name, 0) {
 		return wrapDistributedTxError(distributedtxn.ErrInvalidSavepoint)
 	}
-	if err := s.txn.ReleaseSavepoint(name); err != nil {
+	if err := s.txn.ReleaseSavepoint(ctx, name); err != nil {
 		return wrapDistributedTxError(err)
 	}
 	for i := len(s.savepointNames) - 1; i >= 0; i-- {
@@ -607,7 +612,6 @@ func (s *DistributedTxSession) Commit(ctx context.Context) (hlc.Timestamp, error
 	if s == nil || s.txn == nil {
 		return hlc.Timestamp{}, driver.ErrNoTransaction
 	}
-	s.stopLeaseRenewer()
 	ts, err := s.txn.Commit(ctx)
 	s.savepointNames = resetSavepointStack(s.savepointNames)
 	if err != nil {
@@ -624,7 +628,6 @@ func (s *DistributedTxSession) Rollback(ctx context.Context) error {
 	if s == nil || s.txn == nil {
 		return nil
 	}
-	s.stopLeaseRenewer()
 	s.savepointNames = resetSavepointStack(s.savepointNames)
 	return wrapDistributedTxError(s.txn.Rollback(ctx))
 }
@@ -726,7 +729,7 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	}
 	// The statement is progress for the coordinator's idle timeout for as
 	// long as it runs, even between transaction calls.
-	defer s.txn.ExitStatement(s.txn.EnterStatement())
+	defer endDistributedStatement(ctx, s.txn, s.txn.EnterStatement())
 	if s.readOnly {
 		return driver.Result{}, nil, driver.ErrReadOnlyTransaction
 	}
@@ -740,7 +743,7 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	if err := distributedTxDMLShape(parsed, text); err != nil {
 		return driver.Result{}, nil, err
 	}
-	if err := s.txn.Savepoint(distributedStmtSavepointName); err != nil {
+	if err := s.txn.Savepoint(ctx, distributedStmtSavepointName); err != nil {
 		return driver.Result{}, nil, wrapDistributedTxError(err)
 	}
 	var (
@@ -759,11 +762,11 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	// A trigger failure can follow writes to several groups. If the
 	// statement savepoint is lost, never leave those writes committable.
 	if execErr != nil {
-		if err := s.txn.RollbackTo(distributedStmtSavepointName); err != nil {
+		if err := s.txn.RollbackTo(ctx, distributedStmtSavepointName); err != nil {
 			return driver.Result{}, nil, errors.Join(execErr, wrapDistributedTxError(err), s.Rollback(context.WithoutCancel(ctx)))
 		}
 	}
-	if err := s.txn.ReleaseSavepoint(distributedStmtSavepointName); err != nil {
+	if err := s.txn.ReleaseSavepoint(ctx, distributedStmtSavepointName); err != nil {
 		return driver.Result{}, nil, errors.Join(execErr, wrapDistributedTxError(err), s.Rollback(context.WithoutCancel(ctx)))
 	}
 	if execErr != nil {
@@ -1942,13 +1945,13 @@ func (s *DistributedTxSession) QueryPrepared(
 	token := txn.EnterStatement()
 	cursor, exec, stats, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
 	if err != nil {
-		txn.ExitStatement(token)
+		endDistributedStatement(ctx, txn, token)
 		return query.Cursor{}, nil, err
 	}
 	var released atomic.Bool
 	exit := func() {
 		if released.CompareAndSwap(false, true) {
-			txn.ExitStatement(token)
+			endDistributedStatement(ctx, txn, token)
 		}
 	}
 	// An old release callback must never recycle a later borrow.

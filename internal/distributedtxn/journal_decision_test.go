@@ -412,10 +412,10 @@ func TestInteractiveCoordinatorSafeGCTimestampClamping(t *testing.T) {
 	}
 
 	// No active txns -> safeTS == now - maxOffset.
-	safe := coord.SafeGCTimestamp(0)
+	safe := coord.SafeGCTimestamp(context.Background(), 0)
 	wantWall := now - int64(maxOffset)
 	if safe.WallTime != wantWall {
-		t.Fatalf("SafeGCTimestamp(0) wall = %d, want %d", safe.WallTime, wantWall)
+		t.Fatalf("SafeGCTimestamp(context.Background(), 0) wall = %d, want %d", safe.WallTime, wantWall)
 	}
 
 	// Open an active snapshot reader at `now`.
@@ -429,7 +429,7 @@ func TestInteractiveCoordinatorSafeGCTimestampClamping(t *testing.T) {
 
 	// Advance clock far ahead; SafeGCTimestamp must stay clamped at tx1.ReadCut().ReadTS.
 	now += int64(5 * time.Second)
-	safeClamped := coord.SafeGCTimestamp(0)
+	safeClamped := coord.SafeGCTimestamp(context.Background(), 0)
 	if tx1.ReadCut().ReadTS.Less(safeClamped) {
 		t.Fatalf("SafeGCTimestamp %v exceeded active txn ReadTS %v", safeClamped, tx1.ReadCut().ReadTS)
 	}
@@ -441,14 +441,14 @@ func TestInteractiveCoordinatorSafeGCTimestampClamping(t *testing.T) {
 	if coord.ActiveTxnCount() != 0 {
 		t.Fatalf("ActiveTxnCount after Rollback = %d, want 0", coord.ActiveTxnCount())
 	}
-	safeAdvanced := coord.SafeGCTimestamp(0)
+	safeAdvanced := coord.SafeGCTimestamp(context.Background(), 0)
 	if safeAdvanced.WallTime != now-int64(maxOffset) {
 		t.Fatalf("SafeGCTimestamp after Rollback wall = %d, want %d", safeAdvanced.WallTime, now-int64(maxOffset))
 	}
 
 	// Huge retention window must not overflow int64.
-	if safeOverflow := coord.SafeGCTimestamp(time.Duration(math.MaxInt64)); !safeOverflow.IsEmpty() {
-		t.Fatalf("SafeGCTimestamp(MaxInt64) = %v, want empty", safeOverflow)
+	if safeOverflow := coord.SafeGCTimestamp(context.Background(), time.Duration(math.MaxInt64)); !safeOverflow.IsEmpty() {
+		t.Fatalf("SafeGCTimestamp(context.Background(), MaxInt64) = %v, want empty", safeOverflow)
 	}
 }
 

@@ -142,13 +142,13 @@ func (t DistributedTx) IsClean() bool {
 	return s.IsClean()
 }
 
-func (t DistributedTx) Expired() bool {
+func (t DistributedTx) Expired(ctx context.Context) bool {
 	s := t.lock()
 	if s == nil {
 		return false
 	}
 	defer t.slot.mu.Unlock()
-	return s.Expired()
+	return s.Expired(ctx)
 }
 
 func (t DistributedTx) ReadCut() hlc.ReadCut {
@@ -160,31 +160,31 @@ func (t DistributedTx) ReadCut() hlc.ReadCut {
 	return s.ReadCut()
 }
 
-func (t DistributedTx) Savepoint(name string) error {
+func (t DistributedTx) Savepoint(ctx context.Context, name string) error {
 	s := t.lock()
 	if s == nil {
 		return distributedtxn.ErrTxnClosed
 	}
 	defer t.slot.mu.Unlock()
-	return s.Savepoint(name)
+	return s.Savepoint(ctx, name)
 }
 
-func (t DistributedTx) ReleaseSavepoint(name string) error {
+func (t DistributedTx) ReleaseSavepoint(ctx context.Context, name string) error {
 	s := t.lock()
 	if s == nil {
 		return distributedtxn.ErrTxnClosed
 	}
 	defer t.slot.mu.Unlock()
-	return s.ReleaseSavepoint(name)
+	return s.ReleaseSavepoint(ctx, name)
 }
 
-func (t DistributedTx) RollbackTo(name string) error {
+func (t DistributedTx) RollbackTo(ctx context.Context, name string) error {
 	s := t.lock()
 	if s == nil {
 		return distributedtxn.ErrTxnClosed
 	}
 	defer t.slot.mu.Unlock()
-	return s.RollbackTo(name)
+	return s.RollbackTo(ctx, name)
 }
 
 func (t DistributedTx) ExecSQL(ctx context.Context, text string, args []any) (driver.Result, error) {

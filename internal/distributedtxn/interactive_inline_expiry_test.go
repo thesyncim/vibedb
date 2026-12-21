@@ -77,7 +77,7 @@ func TestInlineIdleExpirySettledBySafeGCTimestamp(t *testing.T) {
 	readTS := abandoned.ReadCut().ReadTS
 
 	f.advance(3 * time.Second)
-	if safe := f.coord.SafeGCTimestamp(0); readTS.Less(safe) {
+	if safe := f.coord.SafeGCTimestamp(context.Background(), 0); readTS.Less(safe) {
 		t.Fatalf("live transaction: SafeGCTimestamp %v passed its ReadTS %v", safe, readTS)
 	}
 	if f.coord.ReapedCount() != 0 || f.parts.PendingIntentCount(1) != 1 {
@@ -85,12 +85,12 @@ func TestInlineIdleExpirySettledBySafeGCTimestamp(t *testing.T) {
 	}
 
 	f.advance(3 * time.Second) // idle 6s >= 5s
-	safe := f.coord.SafeGCTimestamp(0)
+	safe := f.coord.SafeGCTimestamp(context.Background(), 0)
 	if !readTS.Less(safe) {
 		t.Fatalf("idle-expired transaction still pins SafeGCTimestamp %v at its ReadTS %v", safe, readTS)
 	}
-	if !abandoned.Expired() || f.coord.ReapedCount() != 1 || f.coord.ActiveTxnCount() != 0 {
-		t.Fatalf("expired=%v reaped=%d active=%d, want true/1/0", abandoned.Expired(), f.coord.ReapedCount(), f.coord.ActiveTxnCount())
+	if !abandoned.Expired(context.Background()) || f.coord.ReapedCount() != 1 || f.coord.ActiveTxnCount() != 0 {
+		t.Fatalf("expired=%v reaped=%d active=%d, want true/1/0", abandoned.Expired(context.Background()), f.coord.ReapedCount(), f.coord.ActiveTxnCount())
 	}
 	if n := f.parts.PendingIntentCount(1); n != 0 {
 		t.Fatalf("staged intent of the expired transaction left behind: %d", n)
@@ -121,8 +121,8 @@ func TestInlineIdleExpirySettledByConflictingReader(t *testing.T) {
 	if found {
 		t.Fatalf("read the aborted value %q", val)
 	}
-	if !abandoned.Expired() || f.coord.ReapedCount() != 1 || f.parts.PendingIntentCount(1) != 0 {
-		t.Fatalf("expired=%v reaped=%d intents=%d, want true/1/0", abandoned.Expired(), f.coord.ReapedCount(), f.parts.PendingIntentCount(1))
+	if !abandoned.Expired(context.Background()) || f.coord.ReapedCount() != 1 || f.parts.PendingIntentCount(1) != 0 {
+		t.Fatalf("expired=%v reaped=%d intents=%d, want true/1/0", abandoned.Expired(context.Background()), f.coord.ReapedCount(), f.parts.PendingIntentCount(1))
 	}
 }
 
@@ -147,8 +147,8 @@ func TestInlineIdleExpirySettledByOwnNextStatement(t *testing.T) {
 	if !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("Read after the idle timeout err = %v, want ErrTransactionExpired", err)
 	}
-	if !tx.Expired() || f.coord.ReapedCount() != 1 || f.coord.ActiveTxnCount() != 0 {
-		t.Fatalf("expired=%v reaped=%d active=%d, want true/1/0", tx.Expired(), f.coord.ReapedCount(), f.coord.ActiveTxnCount())
+	if !tx.Expired(context.Background()) || f.coord.ReapedCount() != 1 || f.coord.ActiveTxnCount() != 0 {
+		t.Fatalf("expired=%v reaped=%d active=%d, want true/1/0", tx.Expired(context.Background()), f.coord.ReapedCount(), f.coord.ActiveTxnCount())
 	}
 }
 
@@ -173,8 +173,8 @@ func TestInlineIdleExpiryRowLockRenewalIsNotProgress(t *testing.T) {
 	if _, err := holder.RenewRowLocks(ctx, DefaultRowLockLeaseTTL); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("RenewRowLocks after the idle timeout err = %v, want ErrTransactionExpired", err)
 	}
-	if !holder.Expired() || f.coord.ReapedCount() != 1 {
-		t.Fatalf("expired=%v reaped=%d, want true/1", holder.Expired(), f.coord.ReapedCount())
+	if !holder.Expired(context.Background()) || f.coord.ReapedCount() != 1 {
+		t.Fatalf("expired=%v reaped=%d, want true/1", holder.Expired(context.Background()), f.coord.ReapedCount())
 	}
 	other, err := f.coord.Begin(ctx)
 	if err != nil {
@@ -199,7 +199,7 @@ func TestInlineIdleExpiryStartsNoGoroutine(t *testing.T) {
 	if after := runtime.NumGoroutine(); after > before {
 		t.Fatalf("coordinator started goroutines: %d -> %d", before, after)
 	}
-	f.coord.SafeGCTimestamp(0)
+	f.coord.SafeGCTimestamp(context.Background(), 0)
 	if f.coord.ReapedCount() != 1 {
 		t.Fatalf("touch did not settle: reaped=%d", f.coord.ReapedCount())
 	}
@@ -218,7 +218,7 @@ func TestInlineIdleExpiryTouchDoesNotAllocate(t *testing.T) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	allocs := testing.AllocsPerRun(100, func() {
 		tx.ExitStatement(tx.EnterStatement())
-		_ = f.coord.SafeGCTimestamp(0)
+		_ = f.coord.SafeGCTimestamp(context.Background(), 0)
 		_ = f.coord.ActiveTxnCount()
 	})
 	if allocs != 0 {

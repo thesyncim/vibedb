@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -17,10 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-const (
-	rowLockLeaseRenewInterval = distributedtxn.DefaultRowLockLeaseTTL / 3
-	maxReadCommittedReevals   = 8
-)
+const maxReadCommittedReevals = 8
 
 type lockedTableRef struct {
 	fromIdx    int
@@ -56,7 +52,13 @@ func (s *DistributedTxSession) QueryPreparedLocked(
 	if err != nil {
 		return query.Cursor{}, nil, err
 	}
-	return cursor, func() error { exec.Release(); return nil }, nil
+	return cursor, func() error {
+		exec.Release()
+		// The locks this statement took must cover the idle window that
+		// starts now; renew inline if due.
+		_ = s.txn.RenewRowLocksIfDue(ctx)
+		return nil
+	}, nil
 }
 
 func (s *DistributedTxSession) isRepeatableOrSerializable() bool {
@@ -70,60 +72,6 @@ func (s *DistributedTxSession) recordLockedPreimage(groupID uint64, key []byte, 
 	}
 	if rec, ok := s.coord.Participants().(lockedPreimageRecorder); ok {
 		rec.RecordLockedPreimage(groupID, s.txn.ID(), key, found, val)
-	}
-}
-
-func (s *DistributedTxSession) ensureLeaseRenewerStarted() {
-	if s == nil || s.txn == nil || !s.txn.HasRowLocks() {
-		return
-	}
-	s.renewMu.Lock()
-	if s.renewDone != nil {
-		s.renewMu.Unlock()
-		return
-	}
-	renewCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	s.renewCancel = cancel
-	s.renewDone = done
-	txn := s.txn
-	s.renewMu.Unlock()
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(rowLockLeaseRenewInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-renewCtx.Done():
-				return
-			case <-ticker.C:
-				if !txn.HasRowLocks() {
-					continue
-				}
-				callCtx, callCancel := context.WithTimeout(renewCtx, 5*time.Second)
-				_, _ = txn.RenewRowLocks(callCtx, distributedtxn.DefaultRowLockLeaseTTL)
-				callCancel()
-			}
-		}
-	}()
-}
-
-func (s *DistributedTxSession) stopLeaseRenewer() {
-	if s == nil {
-		return
-	}
-	s.renewMu.Lock()
-	cancel := s.renewCancel
-	done := s.renewDone
-	s.renewCancel = nil
-	s.renewDone = nil
-	s.renewMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
 	}
 }
 
@@ -829,10 +777,6 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				}
 			}
 		}
-	}
-
-	if s.txn.HasRowLocks() {
-		s.ensureLeaseRenewerStarted()
 	}
 
 	// Build final store.Database containing ONLY surviving locked rows (with fresh
