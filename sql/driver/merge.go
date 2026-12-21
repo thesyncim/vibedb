@@ -258,9 +258,6 @@ func (c *conn) resolveMergeRelations(m *sqlast.MergeStmt) (*table, durable.Optio
 		if temp.materialization != nil {
 			return nil, durable.Options{}, false, mergeIntoMaterializedView(m)
 		}
-		if temp.syntheticPK {
-			return nil, durable.Options{}, false, fmt.Errorf("%w: MERGE target %q has no primary key", ErrInvalidTableDefinition, m.TargetTable)
-		}
 		return temp.asTableWrapper(), tempMutationLimits(), c.mergeSourceIsTable(m), nil
 	}
 	if c.memory != nil {

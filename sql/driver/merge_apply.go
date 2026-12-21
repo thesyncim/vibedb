@@ -194,12 +194,16 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 // writeChoice writes the CASE that picks the first WHEN clause of one kind
 // whose condition holds. Its parameters bind in text order.
 func (p *mergePlan) writeChoice(sb *strings.Builder, m *sqlast.MergeStmt, matched bool) {
-	sb.WriteString("CASE")
+	n := 0
 	for i := range m.Clauses {
 		cl := &m.Clauses[i]
 		if cl.Matched != matched {
 			continue
 		}
+		if n == 0 {
+			sb.WriteString("CASE")
+		}
+		n++
 		sb.WriteString(" WHEN ")
 		if cl.ConditionSQL == "" {
 			sb.WriteString("TRUE")
@@ -210,6 +214,10 @@ func (p *mergePlan) writeChoice(sb *strings.Builder, m *sqlast.MergeStmt, matche
 			p.decideArgs = append(p.decideArgs, mergeArgSpan{cl.CondParamBase, cl.CondParamCount})
 		}
 		fmt.Fprintf(sb, " THEN %d", i)
+	}
+	if n == 0 {
+		sb.WriteString("-1")
+		return
 	}
 	sb.WriteString(" ELSE -1 END")
 }
