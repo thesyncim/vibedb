@@ -118,9 +118,9 @@ func CompareExtremeText(o ExtremeOrder, a, b string) int {
 
 // compareExtreme compares value with the accumulator's current extreme
 // under o, parsing the current extreme's key at most once.
-func (n *numberAcc) compareExtreme(o ExtremeOrder, value scalar) int {
+func (n *numberAcc) compareExtreme(o ExtremeOrder, value *scalar) int {
 	if o == ExtremeJSON {
-		return compareScalar(value, n.extreme)
+		return compareScalar(*value, n.extreme)
 	}
 	if o == ExtremeBytes {
 		return cmp.Compare(value.sval, n.extreme.sval)
@@ -169,26 +169,34 @@ func (a *aggAcc) foldExtreme(kind aggKind, o ExtremeOrder, value scalar, count i
 	if err != nil {
 		return err
 	}
-	replace := n.n == 0
-	if !replace {
-		c := n.compareExtreme(o, value)
+	if n.n != 0 {
+		c := n.compareExtreme(o, &value)
 		if kind == aggMin {
 			c = -c
 		}
-		replace = c > 0 || c == 0 && !sameExtremeSpelling(value, n.extreme)
-	}
-	if replace {
-		size := len(value.num)
-		if value.kind == kindString {
-			size = len(value.sval)
-		} else if size == 0 {
-			size = 24
+		if c < 0 || c == 0 && sameExtremeSpelling(value, n.extreme) {
+			n.n += count
+			return nil
 		}
-		if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(size)); err != nil {
-			return err
-		}
-		copyAggregateExtreme(n, value)
 	}
+	return a.replaceExtreme(n, value, count, b)
+}
+
+// replaceExtreme makes value, standing for count more inputs, the
+// accumulator's owned extreme, charging its bytes to the budget.
+//
+//go:noinline
+func (a *aggAcc) replaceExtreme(n *numberAcc, value scalar, count int, b *aggregateBudget) error {
+	size := len(value.num)
+	if value.kind == kindString {
+		size = len(value.sval)
+	} else if size == 0 {
+		size = 24
+	}
+	if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(size)); err != nil {
+		return err
+	}
+	copyAggregateExtreme(n, value)
 	n.n += count
 	return nil
 }

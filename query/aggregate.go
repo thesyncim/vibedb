@@ -409,7 +409,19 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			a.numN++
 			return nil
 		}
-		return a.foldExtreme(kind, ExtremeJSON, value, 1, b)
+		n, err := a.number(b)
+		if err != nil {
+			return err
+		}
+		// Compare in place: this is the per-row path of every non-int64
+		// numeric MIN; only a replacement leaves it.
+		if n.n != 0 {
+			if c := compareScalar(value, n.extreme); c > 0 || c == 0 && sameExtremeSpelling(value, n.extreme) {
+				n.n++
+				return nil
+			}
+		}
+		return a.replaceExtreme(n, value, 1, b)
 	case aggMax:
 		if a.flags&aggFlagOverflow == 0 && isCanonicalInlineInt64(value) {
 			if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(len(value.num))); err != nil {
@@ -422,7 +434,19 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			a.numN++
 			return nil
 		}
-		return a.foldExtreme(kind, ExtremeJSON, value, 1, b)
+		n, err := a.number(b)
+		if err != nil {
+			return err
+		}
+		// Compare in place: this is the per-row path of every non-int64
+		// numeric MAX; only a replacement leaves it.
+		if n.n != 0 {
+			if c := compareScalar(value, n.extreme); c < 0 || c == 0 && sameExtremeSpelling(value, n.extreme) {
+				n.n++
+				return nil
+			}
+		}
+		return a.replaceExtreme(n, value, 1, b)
 	}
 	return nil
 }
