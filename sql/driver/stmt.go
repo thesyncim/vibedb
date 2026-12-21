@@ -17,10 +17,7 @@ import (
 )
 
 type stmt struct {
-	portal *PortalCommand
-	// mergeAction marks a row action of a MERGE. MERGE is one statement and
-	// fires its target's statement triggers itself, once per action type.
-	mergeAction     bool
+	portal          *PortalCommand
 	transitionChild *tableMeta
 	triggerPlan     *localTriggerPlan
 	conn            *conn

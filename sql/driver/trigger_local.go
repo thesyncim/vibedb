@@ -84,9 +84,9 @@ func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
 type localTriggerPlan struct {
 	children   map[*ast.Statement]*transitionChild
 	aggregates *TransitionAggregates
-	// upsertFrames hold an upsert's INSERT and UPDATE transition rows in
-	// fixed slots across executions.
-	upsertFrames [2]*TransitionAggregates
+	// eventFrames hold the transition rows of each event of a multi-event
+	// statement (an upsert, MERGE) in fixed slots across executions.
+	eventFrames [3]*TransitionAggregates
 	steps        map[string]*stmt
 	ctx          context.Context
 	owner        *stmt

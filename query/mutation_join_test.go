@@ -2,7 +2,10 @@ package query
 
 import (
 	"errors"
+	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store"
 )
 
 func prepareKeyedMutation(t testing.TB) (*Statement, Source) {
@@ -82,5 +85,49 @@ func BenchmarkJoinTargetKey(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// MERGE reads its source first and its target through a LEFT JOIN. Each
+// matched target row keeps its own physical key, even when two rows are
+// byte-identical; a null-extended row has none. Rows follow source order.
+func TestRelationKeysOnSecondOperand(t *testing.T) {
+	var db store.Database
+	target, _ := db.CreateTable("t", store.Options{})
+	source, _ := db.CreateTable("src", store.Options{})
+	for _, k := range []string{"k1", "k2"} {
+		if _, err := target.Put(k, []byte(`{"a":1,"v":10}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := target.Put("k3", []byte(`{"a":3,"v":30}`)); err != nil {
+		t.Fatal(err)
+	}
+	for i, doc := range []string{`{"a":9}`, `{"a":1}`, `{"a":3}`} {
+		if _, err := source.Put(string([]byte{0, byte(i)}), []byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := PrepareMutationJoin(`SELECT t.*, s.* FROM src AS s LEFT JOIN t ON t.a = s.a`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Release()
+	var exec Exec
+	defer exec.Release()
+	cur, err := st.RunWithRelationKeysInto(&exec, FromDatabase(db.Snapshot(), "src"), nil, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for cur.Next() {
+		got = append(got, cur.TargetKey()+"|"+string(cur.Cell(1).JSON()))
+	}
+	want := []string{`|{"a":9}`, `k1|{"a":1}`, `k2|{"a":1}`, `k3|{"a":3}`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rows %q, want %q", got, want)
+	}
+	if _, err := st.RunWithRelationKeysInto(&exec, FromDatabase(db.Snapshot(), "src"), nil, "nope"); err == nil {
+		t.Fatal("unknown relation accepted")
 	}
 }
