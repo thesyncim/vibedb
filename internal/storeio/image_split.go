@@ -148,7 +148,7 @@ func splitBoundary(base, baseSeq, start, end, gen, seq uint64) (splitWindow, boo
 }
 
 // Acknowledge publishes a coherent (base generation, offset) pair even
-// when the writer is midway through a split. The journal fits in 45,043
+// when the writer is midway through a split. The journal fits in 51,563
 // sectors and table generations use 48 bits. Fail closed on wider inputs.
 func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 	if p.Header.BaseGeneration >= 1<<48 || p.Offset > RecoveryJournalMaxCapacityBytes || p.Offset%RecoveryJournalMinSectorSize != 0 {

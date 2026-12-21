@@ -395,7 +395,7 @@ in format compatibility checks.
 | 4 | Adaptive redo journal only. Cannot combine with sealed capacity. |
 
 Flag 16 marks an adaptive restore journal whose record region exceeds
-45,043 sectors. It is required above that threshold and invalid below
+51,563 sectors. It is required above that threshold and invalid below
 or at it. The complete file, including both header slots, must fit a
 signed 64-bit offset. The high bit of a WAL entry offset identifies packed
 blocks. An entry cannot extend past the last complete sector. Each record
@@ -532,7 +532,7 @@ match the first frame. Appending adds 200 bytes plus the new records.
 Older readers that expect a single frame may require a fresh seed.
 
 Across all frames the record budget is 512 MiB per table. Each descriptor
-still names a range within one journal window of at most 45,043 sectors
+still names a range within one journal window of at most 51,563 sectors
 of 512 bytes. Older readers can require a new seed for larger archives.
 Readers stream archives larger than 1 MiB plus the 152-byte envelope
 to scratch, with at most 30,720 descriptors in a streamed chain.
