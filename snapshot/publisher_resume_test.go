@@ -1140,3 +1140,74 @@ func TestPublisherResumeRepeatedCrashWithWrites(t *testing.T) {
 	t.Setenv("VIBEDB_REPEAT_WRITES", "1")
 	TestPublisherResumeRepeatedCrash(t)
 }
+
+// Lose both publisher and source, then lose the source again after a
+// new transaction. No graceful close may fold the prepare windows.
+func TestPublisherResumeTransactionCrashes(t *testing.T) {
+	dir := os.Getenv("VIBEDB_PAIR_CRASH_DIR")
+	phase := os.Getenv("VIBEDB_PAIR_CRASH_PHASE")
+	if dir == "" {
+		dir = t.TempDir()
+		for _, stage := range []string{"seed", "write"} {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPublisherResumeTransactionCrashes$")
+			cmd.Env = append(os.Environ(), "VIBEDB_PAIR_CRASH_DIR="+dir, "VIBEDB_PAIR_CRASH_PHASE="+stage)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatal(stage, err, string(out))
+			}
+		}
+	}
+	db, err := vibedb.Open(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if phase == "seed" {
+		seed(t, db)
+		execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+		execSQL(t, db, "INSERT INTO other (id) VALUES (1)")
+		txPair(t, db, 2)
+	}
+	if phase == "write" {
+		txPair(t, db, 5)
+		os.Exit(0)
+	}
+	root := filepath.Join(dir, "repo")
+	p, err := (Source{Name: "pair", DB: db}).OpenCursor(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if phase == "seed" {
+		txPair(t, db, 3)
+		cut := step(t, p)
+		if err = p.Checkpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(dir, "pos"), []byte(cut.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		txPair(t, db, 4)
+		os.Exit(0)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "pos"))
+	if err != nil || p.Position().String() != string(saved) {
+		t.Fatal("lost published group", err, string(saved), p.Position())
+	}
+	base := p.Position().Base
+	// Both outstanding decisions changed both tables. Next publishes
+	// the pending group as one atomic cut.
+	checkPairCut(t, root, p.Position(), 1, 1, 4)
+	for i := 5; i <= 6; i++ {
+		if i == 6 {
+			txPair(t, db, i)
+		}
+		cut := step(t, p)
+		if cut.Base != base {
+			t.Fatal("reseeded", i)
+		}
+		checkPairCut(t, root, cut, 1, 1, int64(i+1))
+	}
+	if ok, err := p.Next(t.Context()); ok || err != nil {
+		t.Fatal("duplicate group", ok, err)
+	}
+}

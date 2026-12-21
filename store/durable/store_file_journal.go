@@ -1038,7 +1038,6 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			logicalGeneration = rec.Generation
 			return nil
 		}
-		keep = false
 		if resolve == nil {
 			return ErrTableInDoubt
 		}
@@ -1057,6 +1056,15 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		)
 		if resolveErr != nil {
 			return resolveErr
+		}
+		// An undecided prepare must be consumed before the marker can
+		// reuse its transaction ID. Covered prepares can represent only
+		// part of a previous sequential replay, so fold them as well.
+		if !committed || rec.Generation <= rootGeneration || certifiedPrefix {
+			keep = false
+		}
+		if firstMulti == 0 {
+			firstMulti = rec.Generation
 		}
 		conditionalOutcomes[rec.Sequence] = committed
 		recycleOutcomes[recoveryConditionalOutcomeIdentity{
@@ -1264,9 +1272,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	}
 	err := c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
 		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
-			// Consumed-on-decode: every decoded kind-4 — applied or skipped —
-			// forces the post-replay fold+recycle so it never survives a
-			// resolver-backed open.
+			// Even a skipped prepare forces recycling. A retained window
+			// contains only committed prepares validated against the marker.
 			applied++
 			committed, ok := conditionalOutcomes[rec.Sequence]
 			if !ok {

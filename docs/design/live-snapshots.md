@@ -301,8 +301,27 @@ Recovery borrows a 64 KiB buffer only when it finds a disagreement.
 It stores complete keys and reuses the space when all differences clear.
 A remaining difference, a full buffer, a read failure or a value larger
 than the 64 KiB row workspace triggers full replay and journal recycling.
-Conditional transactions and delta batches also use the checkpoint and
-recycle path. A full journal still rotates.
+Delta batches use the checkpoint and recycle path. A full journal still
+rotates.
+
+#### Multi-table transactions
+
+When a publisher checkpoint matches the source journals, catalog recovery
+can retain committed prepares newer than each table’s durable root.
+Recovery validates every participant against the decision log and syncs
+the marker once before retaining prepares. Each retained journal is
+synced before writers resume. The marker stays available while a live
+prepare depends on it. A missing decision log still fails recovery.
+
+An undecided prepare must be discarded before its transaction ID can be
+reused. If a journal contains one, or the root already covers a prepare,
+recovery folds and recycles that journal. A publisher may need a new seed.
+Several committed transactions waiting at reconnect can share one atomic
+restore position.
+
+Compare four transactions across two tables with
+`go test ./store/durable -run '^$' -bench '^BenchmarkPublisherTransactionRecovery$' -benchmem`.
+The timed section covers catalog open and recovery, including syncs.
 
 Compare catalog recovery for the same 16 standalone writes with
 `go test ./store/durable -run '^$' -bench '^BenchmarkPublisherReplayWindow$' -benchmem -benchtime=20x`.
@@ -385,6 +404,7 @@ fails the open.
 | --- | --- |
 | Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
 | Restart preserves every two-table cut and publishes the outstanding transaction once. | `TestPublisherResumeGroups` |
+| Two source crashes with a transaction between them preserve the published cut and both tables. | `TestPublisherResumeTransactionCrashes` |
 | Row and columnar sources restart, overwrite unread records and resume without a new seed. | `TestPublisherResumeProcessLossOverwriteUnread` and `TestPublisherResumeProcessLossOverwriteUnreadColumnar` |
 | A damaged retention index forces a safe reseed after overwrite. | `TestPublisherResumeProcessLossTornHint` |
 | A closed publisher catches up after multiple splits, including a reconnect with no poll. | `TestPublisherResumeOfflineSplits` |

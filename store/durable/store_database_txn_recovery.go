@@ -265,6 +265,9 @@ func preflightAndReplayDatabaseTxnRecovery(
 			return err
 		}
 	}
+	// A live prepare can outlast this process. Fence its validated
+	// decision once per catalog before retaining any participant window.
+	markerSynced := false
 	for i, c := range collections {
 		if c == nil || !c.journalEnabled() {
 			continue
@@ -286,6 +289,15 @@ func preflightAndReplayDatabaseTxnRecovery(
 		if i < len(requests) && requests[i].RetainJournal != nil && c.journal.Cursor() != 0 && rootGeneration <= c.journal.LiveEndGeneration() {
 			h := c.journal.Header()
 			keep = requests[i].RetainJournal(h.JournalID, h.BaseGeneration, h.BaseSequence)
+		}
+		if _, hasPrepare := c.journal.LastConditional(); keep && hasPrepare && !markerSynced {
+			if recovery.log == nil || recovery.log.marker == nil {
+				return ErrTransactionLogMissing
+			}
+			if err := recovery.log.marker.Sync(); err != nil {
+				return err
+			}
+			markerSynced = true
 		}
 		if err := c.replayRecoveryJournalResolvedPolicyLocked(
 			rootGeneration, resolve, epoch, false, keep,

@@ -1032,3 +1032,98 @@ func BenchmarkTxnRecoveryProof(b *testing.B) {
 		}
 	}
 }
+
+func publisherTxnRequests(t testing.TB, dir string, retain bool) []TransactionTableOpen {
+	t.Helper()
+	var requests []TransactionTableOpen
+	for _, name := range []string{"a", "b"} {
+		f, err := os.OpenFile(filepath.Join(dir, collectionFilename(t, name)), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := TransactionTableOpen{File: f, Options: txnTestOptions()}
+		if retain {
+			req.RetainJournal = func([16]byte, uint64, uint64) bool { return true }
+		}
+		requests = append(requests, req)
+	}
+	return requests
+}
+
+func TestPublisherStrayPrepareConsumed(t *testing.T) {
+	db, a, b := openTxnDBWithAB(t)
+	marker, err := storeio.CreateTxnMarker(filepath.Join(db.Dir(), txnMarkerFilename), storeio.TxnMarkerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := marker.Header()
+	if err = marker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*Table{a, b} {
+		prepareUnpublishedOn(t, c, h.MarkerID, h.Epoch, 1, "k", `{"n":1}`)
+	}
+	dir := cloneDatabaseDir(t, db.Dir())
+	req := publisherTxnRequests(t, dir, true)
+	for _, r := range req {
+		defer r.File.Close()
+	}
+	tables, log, err := OpenTablesWithTransactions(dir, TxnLogOptions{}, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log != nil {
+		defer log.Close()
+	}
+	for _, c := range tables {
+		defer c.Close()
+		if _, found := c.journal.LastConditional(); found || c.LiveReplayWindow() {
+			t.Fatal("retained undecided prepare")
+		}
+		if _, found := collectionDoc(t, c, "k"); found {
+			t.Fatal("published aborted row")
+		}
+	}
+}
+
+func BenchmarkPublisherTransactionRecovery(b *testing.B) {
+	db := newTxnTestDatabase(b, "a", "b")
+	for i := range 4 {
+		k := string(rune('a' + i))
+		mustTxnUpdate2(b, db, k, `{"n":1}`, k, `{"n":2}`)
+	}
+	for _, mode := range []string{"fold", "retain"} {
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				dir := cloneDatabaseDir(b, db.Dir())
+				req := publisherTxnRequests(b, dir, mode == "retain")
+				b.StartTimer()
+				tables, log, err := OpenTablesWithTransactions(dir, TxnLogOptions{}, req)
+				b.StopTimer()
+				if err != nil {
+					b.Fatal(err)
+				}
+				for i, c := range tables {
+					if c.Len() != 4 || c.LiveReplayWindow() != (mode == "retain") {
+						b.Fatal(i, c.Len(), c.LiveReplayWindow())
+					}
+					if err := c.Close(); err != nil {
+						b.Fatal(err)
+					}
+					if err := req[i].File.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := log.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if err := os.RemoveAll(dir); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+			}
+		})
+	}
+}
