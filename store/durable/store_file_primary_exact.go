@@ -842,8 +842,8 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		overlay = workspace.overlayTiles[:0]
 	}
 	if entryIdx != primaryExactNilIdx {
-		for recIdx := epoch.termEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
-			record := &epoch.termRecords[recIdx-1]
+		for recIdx := epoch.termEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+			record := epoch.termRecords.at(recIdx)
 			if record.gen > atGen {
 				continue
 			}
@@ -970,8 +970,8 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		}
 		if overlayTiles {
 			if tileEntryIdx := epoch.lookupTileEntry(tileID); tileEntryIdx != primaryExactNilIdx {
-				for recIdx := epoch.tileEntries[tileEntryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
-					record := &epoch.tileRecords[recIdx-1]
+				for recIdx := epoch.tileEntries[tileEntryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+					record := epoch.tileRecords.at(recIdx)
 					if record.gen <= atGen {
 						live = record.live
 						break
@@ -1528,8 +1528,8 @@ func primaryExactRangeContains(key, lower, upper []byte) bool {
 func primaryExactEntryVisible(
 	epoch *primaryExactEpoch, entry *primaryExactTermEntry, atGen uint64,
 ) bool {
-	for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
-		if epoch.termRecords[recIdx-1].gen <= atGen {
+	for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+		if epoch.termRecords.at(recIdx).gen <= atGen {
 			return true
 		}
 	}

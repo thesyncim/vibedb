@@ -551,7 +551,7 @@ func TestFilePrimaryIndexedBatchPressureFoldsAllTouchedLeaves(t *testing.T) {
 	// is changed, so the installed read view remains valid while prepare is
 	// forced to discard its partial rebase and build a fresh foreground epoch.
 	oldEpoch.ensureOverlayLocked()
-	oldEpoch.termRecordN = len(oldEpoch.termRecords)
+	oldEpoch.termRecordN = oldEpoch.termRecordCap()
 	if err := coll.Update(func(batch *WriteBatch) error {
 		for i, key := range keys {
 			if err := batch.Put([]byte(key), []byte(fmt.Sprintf(

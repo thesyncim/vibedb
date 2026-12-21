@@ -371,8 +371,8 @@ type primaryExactEpoch struct {
 	tileTable   exactSlots
 	termEntries []primaryExactTermEntry
 	tileEntries []primaryExactTileEntry
-	termRecords []primaryExactTermRecord
-	tileRecords []primaryExactTileRecord
+	termRecords exactRecords[primaryExactTermRecord]
+	tileRecords exactRecords[primaryExactTileRecord]
 	// Grow the byte arena independently of the fixed lookup tables.
 	// An entry's offset never changes. Readers pin the old or the new
 	// immutable prefix by loading one published slice header.
@@ -422,6 +422,34 @@ func (e *primaryExactEpoch) overlayAllocated() bool {
 	return e != nil && e.termTable.slots() != 0
 }
 
+// The writer installs the tail once, before publishing a chain head
+// that points into it. Readers following older heads only access first.
+// Neither segment moves until the epoch is past the reclamation floor.
+const primaryExactInitialRecords = 512
+
+type exactRecords[T any] struct {
+	first, tail []T
+	limit       int
+}
+
+func (r *exactRecords[T]) reserve(n int) bool {
+	if n >= r.limit {
+		return false
+	}
+	if n >= len(r.first) && r.tail == nil {
+		r.tail = make([]T, r.limit-len(r.first))
+	}
+	return true
+}
+
+func (r *exactRecords[T]) at(id uint32) *T {
+	i := id - 1
+	if i < uint32(len(r.first)) {
+		return &r.first[i]
+	}
+	return &r.tail[i-uint32(len(r.first))]
+}
+
 // These arrays share an epoch lifetime. Keep them in one pointer-free
 // allocation and retain the slice bounds used by the admission checks.
 type primaryExactSlabs struct {
@@ -429,8 +457,8 @@ type primaryExactSlabs struct {
 	tileTable   [primaryExactOverlayTileTableSlots / 2]atomic.Uint32
 	termEntries [primaryExactOverlayTermEntryCap]primaryExactTermEntry
 	tileEntries [primaryExactOverlayTileEntryCap]primaryExactTileEntry
-	termRecords [primaryExactOverlayTermRecordCap]primaryExactTermRecord
-	tileRecords [primaryExactOverlayTileRecordCap]primaryExactTileRecord
+	termRecords [primaryExactInitialRecords]primaryExactTermRecord
+	tileRecords [primaryExactInitialRecords]primaryExactTileRecord
 	terms       [primaryExactInitialTermBytes]byte
 }
 
@@ -445,8 +473,8 @@ func (e *primaryExactEpoch) ensureOverlayLocked() {
 	e.tileTable = slab.tileTable[:]
 	e.termEntries = slab.termEntries[:]
 	e.tileEntries = slab.tileEntries[:]
-	e.termRecords = slab.termRecords[:]
-	e.tileRecords = slab.tileRecords[:]
+	e.termRecords = exactRecords[primaryExactTermRecord]{first: slab.termRecords[:], limit: primaryExactOverlayTermRecordCap}
+	e.tileRecords = exactRecords[primaryExactTileRecord]{first: slab.tileRecords[:], limit: primaryExactOverlayTileRecordCap}
 	e.initialTerms = slab.terms[:]
 	e.termBytes.Store(&e.initialTerms)
 }
@@ -456,8 +484,8 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 	e.tileTable = nil
 	e.termEntries = nil
 	e.tileEntries = nil
-	e.termRecords = nil
-	e.tileRecords = nil
+	e.termRecords = exactRecords[primaryExactTermRecord]{}
+	e.tileRecords = exactRecords[primaryExactTileRecord]{}
 	e.termBytes.Store(nil)
 	e.initialTerms = nil
 	e.termEntryN, e.tileEntryN = 0, 0
@@ -469,15 +497,15 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 }
 
 func (e *primaryExactEpoch) termRecordCap() int {
-	if e != nil && len(e.termRecords) != 0 {
-		return len(e.termRecords)
+	if e != nil && e.termRecords.limit != 0 {
+		return e.termRecords.limit
 	}
 	return primaryExactOverlayTermRecordCap
 }
 
 func (e *primaryExactEpoch) tileRecordCap() int {
-	if e != nil && len(e.tileRecords) != 0 {
-		return len(e.tileRecords)
+	if e != nil && e.tileRecords.limit != 0 {
+		return e.tileRecords.limit
 	}
 	return primaryExactOverlayTileRecordCap
 }
@@ -686,7 +714,7 @@ func (e *primaryExactEpoch) reserveTileEntry(
 // mutation's prepare unwinds by restoring the cursor.
 func (e *primaryExactEpoch) allocTermRecord() (uint32, bool) {
 	e.ensureOverlayLocked()
-	if e.termRecordN >= len(e.termRecords) {
+	if !e.termRecords.reserve(e.termRecordN) {
 		return primaryExactNilIdx, false
 	}
 	e.termRecordN++
@@ -695,7 +723,7 @@ func (e *primaryExactEpoch) allocTermRecord() (uint32, bool) {
 
 func (e *primaryExactEpoch) allocTileRecord() (uint32, bool) {
 	e.ensureOverlayLocked()
-	if e.tileRecordN >= len(e.tileRecords) {
+	if !e.tileRecords.reserve(e.tileRecordN) {
 		return primaryExactNilIdx, false
 	}
 	e.tileRecordN++
@@ -710,8 +738,8 @@ func (e *primaryExactEpoch) rebaseFloor(tileID uint32, atGen uint64) uint64 {
 	if entryIdx == primaryExactNilIdx {
 		return 0
 	}
-	for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = e.tileRecords[recIdx-1].next {
-		record := &e.tileRecords[recIdx-1]
+	for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = e.tileRecords.at(recIdx).next {
+		record := e.tileRecords.at(recIdx)
 		if record.gen <= atGen && record.rebased {
 			return record.gen
 		}
@@ -727,8 +755,8 @@ func (e *primaryExactEpoch) resolveLiveWord(
 ) uint64 {
 	if overlayTiles {
 		if entryIdx := e.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
-			for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = e.tileRecords[recIdx-1].next {
-				record := &e.tileRecords[recIdx-1]
+			for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = e.tileRecords.at(recIdx).next {
+				record := e.tileRecords.at(recIdx)
 				if record.gen <= atGen {
 					return record.live
 				}
@@ -903,8 +931,8 @@ func (c *Table) resolvePrimaryExactState(
 		if entryIdx == primaryExactNilIdx {
 			return 0
 		}
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
-			record := &epoch.tileRecords[recIdx-1]
+		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+			record := epoch.tileRecords.at(recIdx)
 			if record.gen <= atGen && record.rebased {
 				return record.gen
 			}
@@ -929,8 +957,8 @@ func (c *Table) resolvePrimaryExactState(
 			if dropTile(entry.tileID) {
 				continue
 			}
-			for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
-				record := &epoch.tileRecords[recIdx-1]
+			for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+				record := epoch.tileRecords.at(recIdx)
 				if record.gen > atGen {
 					continue
 				}
@@ -1022,8 +1050,8 @@ func (c *Table) resolvePrimaryExactState(
 			termBytes := epoch.termBytesFor(entry)
 			var ownedTerm string
 			clear(seenTiles)
-			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
-				record := &epoch.termRecords[recIdx-1]
+			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+				record := epoch.termRecords.at(recIdx)
 				if record.gen > atGen || seenTiles[record.tileID] {
 					continue
 				}
@@ -1193,8 +1221,8 @@ func (c *Table) prepareDirtyPrimaryExactFoldOf(
 ) (primaryExactPrepared, error) {
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
-			record := &epoch.tileRecords[recIdx-1]
+		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+			record := epoch.tileRecords.at(recIdx)
 			if record.gen <= atGen && record.rebased {
 				return c.prepareFoldedPrimaryExactOf(
 					epoch, atGen, baseGen, nil, nil, nil, pending,
@@ -1219,8 +1247,8 @@ func (c *Table) prepareDirtyPrimaryExactFoldOf(
 				continue
 			}
 			has := false
-			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
-				if epoch.termRecords[recIdx-1].gen <= atGen {
+			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+				if epoch.termRecords.at(recIdx).gen <= atGen {
 					has = true
 					break
 				}
@@ -1274,8 +1302,8 @@ func (c *Table) foldLiveTable(
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
 		entry := &epoch.tileEntries[i]
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
-			record := &epoch.tileRecords[recIdx-1]
+		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+			record := epoch.tileRecords.at(recIdx)
 			if record.gen <= atGen {
 				changed = append(changed, primaryExactProbeTile{
 					tileID: entry.tileID, bits: record.live,
@@ -1378,8 +1406,8 @@ func (c *Table) foldDirtyIndex(
 		entry := &epoch.termEntries[entryIdx-1]
 		term := epoch.termBytesFor(entry)
 		lo := len(overlaySlab)
-		for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
-			record := &epoch.termRecords[recIdx-1]
+		for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+			record := epoch.termRecords.at(recIdx)
 			if record.gen > atGen {
 				continue
 			}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,10 +65,20 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 	slabFields := []string{
 		"termTable", "tileTable",
 		"termEntries", "tileEntries",
-		"termRecords", "tileRecords",
+		"termRecords.first", "termRecords.tail",
+		"tileRecords.first", "tileRecords.tail",
 	}
 	for _, fieldName := range slabFields {
-		field, ok := epochType.FieldByName(fieldName)
+		typ := epochType
+		var field reflect.StructField
+		var ok bool
+		for _, part := range strings.Split(fieldName, ".") {
+			field, ok = typ.FieldByName(part)
+			if !ok {
+				break
+			}
+			typ = field.Type
+		}
 		if !ok {
 			t.Fatalf("primaryExactEpoch missing field %q", fieldName)
 		}
@@ -173,7 +184,7 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 	epoch.live = newPrimaryLiveTableWords(live)
 
 	var publishedGen atomic.Uint64
-	const totalWrites = 256
+	const totalWrites = 2 * primaryExactInitialRecords
 	const numReaders = 4
 
 	var wg sync.WaitGroup
@@ -190,8 +201,8 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 					)
 					if entryIdx := epoch.lookupTermEntry(hash, 0, term); entryIdx != primaryExactNilIdx {
 						entry := &epoch.termEntries[entryIdx-1]
-						for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
-							rec := &epoch.termRecords[recIdx-1]
+						for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+							rec := epoch.termRecords.at(recIdx)
 							if rec.gen <= gen && rec.bits == 0 {
 								t.Errorf("reader %d saw zero bits at gen %d", readerID, rec.gen)
 								return
@@ -225,7 +236,7 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 			t.Fatalf("allocTermRecord failed at gen %d", g)
 		}
 		prevHead := epoch.termEntries[entryIdx-1].head.Load()
-		epoch.termRecords[recIdx-1] = primaryExactTermRecord{
+		*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
 			gen:    g,
 			bits:   uint64(1) << (g & 63),
 			tileID: uint32(k),
@@ -243,7 +254,7 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 			t.Fatalf("allocTileRecord failed at gen %d", g)
 		}
 		prevTileHead := epoch.tileEntries[tileEntryIdx-1].head.Load()
-		epoch.tileRecords[tileRecIdx-1] = primaryExactTileRecord{
+		*epoch.tileRecords.at(tileRecIdx) = primaryExactTileRecord{
 			gen:     g,
 			live:    ^uint64(0),
 			next:    prevTileHead,
@@ -294,7 +305,7 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 			if prev != primaryExactNilIdx {
 				t.Fatalf("cycle %d: fresh entry had stale head %d", cycle, prev)
 			}
-			epoch.termRecords[recIdx-1] = primaryExactTermRecord{
+			*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
 				gen:    baseGen + uint64(i),
 				bits:   uint64(1) << (i & 63),
 				tileID: uint32(100*cycle + i),
@@ -662,7 +673,7 @@ func TestStructuralEpochIsolation(t *testing.T) {
 }
 
 func TestExactSlotsCapacityAndWrap(t *testing.T) {
-	if size := unsafe.Sizeof(primaryExactSlabs{}); size > 432<<10 {
+	if size := unsafe.Sizeof(primaryExactSlabs{}); size > 168<<10 {
 		t.Fatalf("overlay grew to %d bytes", size)
 	}
 	e := newPrimaryExactEpoch(1)
@@ -721,5 +732,53 @@ func TestExactSlotsConcurrentPublication(t *testing.T) {
 		if slots.load(uint32(i)) != uint32(i+1) {
 			t.Fatal(i)
 		}
+	}
+}
+
+func TestExactRecordGrowthAndReuse(t *testing.T) {
+	e := newPrimaryExactEpoch(1)
+	e.ensureOverlayLocked()
+	if e.termRecords.tail != nil || e.tileRecords.tail != nil {
+		t.Fatal("eager tail")
+	}
+	fill := func() {
+		e.reset()
+		for i := range primaryExactOverlayTermRecordCap {
+			id, ok := e.allocTermRecord()
+			if !ok || id != uint32(i+1) {
+				t.Fatal(i, id, ok)
+			}
+			*e.termRecords.at(id) = primaryExactTermRecord{gen: uint64(id)}
+		}
+		if _, ok := e.allocTermRecord(); ok {
+			t.Fatal("term overflow")
+		}
+	}
+	fill()
+	if e.tileRecords.tail != nil {
+		t.Fatal("terms grew tile storage")
+	}
+	for i := range primaryExactOverlayTermRecordCap {
+		if e.termRecords.at(uint32(i+1)).gen != uint64(i+1) {
+			t.Fatal(i)
+		}
+	}
+	if n := testing.AllocsPerRun(10, fill); n != 0 {
+		t.Fatal("warmed allocations", n)
+	}
+	for i := range primaryExactOverlayTileRecordCap {
+		id, ok := e.allocTileRecord()
+		if !ok || id != uint32(i+1) {
+			t.Fatal(i, id, ok)
+		}
+		*e.tileRecords.at(id) = primaryExactTileRecord{gen: uint64(id)}
+	}
+	if _, ok := e.allocTileRecord(); ok {
+		t.Fatal("tile overflow")
+	}
+	e.reset()
+	e.dropOverlaySlabs()
+	if e.termRecords.tail != nil || e.tileRecords.tail != nil {
+		t.Fatal("retained tails")
 	}
 }

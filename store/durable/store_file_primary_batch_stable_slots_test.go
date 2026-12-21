@@ -237,7 +237,7 @@ func TestPrimaryBatchStablePressureFallsBackFromEmptyEpoch(t *testing.T) {
 	// needs. The installed view is still empty and valid; this deterministic
 	// seam exercises the bounded structural fallback from an empty epoch.
 	oldEpoch.ensureOverlayLocked()
-	oldEpoch.termRecordN = len(oldEpoch.termRecords) - 4
+	oldEpoch.termRecordN = oldEpoch.termRecordCap() - 4
 	keys := []int{17, 101, 333}
 	if err := collection.Update(func(batch *WriteBatch) error {
 		for _, row := range keys {

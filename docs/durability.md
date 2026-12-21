@@ -162,7 +162,13 @@ private buffers during the split. Larger changes and indexes with pending
 writes use the regular write window. Split planning and online index
 catch-up sort up to 16 combined old and new term entries in stack storage.
 Larger sets grow on demand. The first regular write to a fresh index
-overlay can still allocate a 432 KiB slab on arm64. Each atomic word
+overlay allocates a 168 KiB slab on arm64. It holds the first 512 term
+records and 512 tile records. Crossing either threshold allocates the
+remaining storage for that record type once, without moving records
+visible to snapshots. A full window still has room for 8,192 term records
+and 4,096 tile records. Recycled windows reuse both buffers.
+
+Each atomic word
 holds two 16-bit entry IDs. The writer fills empty slots and readers
 compare the index ID and term bytes to resolve collisions. The overlay
 still holds 4,096 distinct terms and 2,048 tiles. This layout exists

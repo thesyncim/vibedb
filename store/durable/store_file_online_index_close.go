@@ -435,7 +435,7 @@ func (e *onlineIndexDeltaEmitter) terms(
 				return false
 			}
 			entry := &epoch.termEntries[entryIdx-1]
-			epoch.termRecords[recIdx-1] = primaryExactTermRecord{
+			*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
 				next: entry.head.Load(), gen: e.generation,
 				bits: after[quadrant], tileID: uint32(change.bucket)<<2 | quadrant,
 			}
@@ -462,7 +462,7 @@ func (e *onlineIndexDeltaEmitter) tile(
 		return false
 	}
 	entry := &epoch.tileEntries[entryIdx-1]
-	epoch.tileRecords[recIdx-1] = primaryExactTileRecord{
+	*epoch.tileRecords.at(recIdx) = primaryExactTileRecord{
 		next: entry.head.Load(), gen: e.generation, live: live,
 	}
 	entry.head.Store(recIdx)
