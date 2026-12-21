@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -341,16 +340,9 @@ func writeVoterFiles(w io.Writer, root string, c devClusterManifest, i int) erro
 
 func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, offsets io.Reader) error {
 	node := c.NodeManifests[i]
-	// Cover file bytes as well as the tar headers. The receiver verifies
-	// this trailer before publishing any file or acknowledging installation.
-	digest := sha256.New()
-	t := voterSeedWriter{}
-	wire := w
-	if offsets != nil {
-		t.retry = &voterSuffix{wire: w, offsets: offsets}
-		wire = t.retry
-	}
-	t.Writer = tar.NewWriter(io.MultiWriter(wire, digest))
+	session := borrowVoterSeed(w, offsets)
+	defer session.release()
+	t := &session.stream
 	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
@@ -359,7 +351,7 @@ func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, off
 		if e != nil || !voterFileAllowed(name, i+1) {
 			return fmt.Errorf("invalid voter file %s", path)
 		}
-		return writeVoterMember(&t, path, filepath.ToSlash(name), buf)
+		return writeVoterMember(t, path, filepath.ToSlash(name), buf)
 	}
 	// No client keys, other member keys, or the standalone source image.
 	for _, p := range []string{node.Certificate, node.Key, node.GatewayCertificate, node.GatewayKey, c.Roots, c.AuthorizationPolicy, c.DurableAckKey, c.CatalogPath, devPhysicalControlPath(c, i), filepath.Join(root, "initial-node-directory.vibejson"), filepath.Join(root, fmt.Sprintf("catalog-genesis-node-%d.vibejson", i+1))} {
@@ -367,31 +359,11 @@ func streamVoterFiles(w io.Writer, root string, c devClusterManifest, i int, off
 			return e
 		}
 	}
-	err := filepath.WalkDir(filepath.Dir(node.ServeManifest), func(p string, f fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if f.IsDir() {
-			if p == filepath.Dir(node.ServeManifest) {
-				return nil
-			}
-			name, e := filepath.Rel(root, p)
-			if e != nil || !voterFileAllowed(name, i+1) {
-				return fmt.Errorf("invalid voter directory %s", p)
-			}
-			return t.WriteHeader(&tar.Header{Name: filepath.ToSlash(name), Typeflag: tar.TypeDir, Mode: 0700})
-		}
-		return write(p)
-	})
+	err := writeVoterTree(t, root, filepath.Dir(node.ServeManifest), i+1, buf)
 	if err != nil {
 		return err
 	}
-	if err := t.Close(); err != nil {
-		return err
-	}
-	var trailer [sha256.Size]byte
-	_, err = w.Write(digest.Sum(trailer[:0]))
-	return err
+	return session.finish()
 }
 
 // A voter can receive its own node directory, storage and gateway

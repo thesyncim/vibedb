@@ -299,6 +299,13 @@ remaining bytes. Both sides hash the complete archive including retained
 bytes. A checksum mismatch discards the bad staging copy and stops
 installation. Retry to fetch a clean seed.
 
+The sender orders each directory by filename. On Linux and macOS it
+opens children relative to the open directory descriptor, so replacing
+that directory with a symlink cannot redirect a transfer. The sender
+retains the names in each active directory while it streams file contents
+through a 64 KiB buffer. Long names and files of 8 GiB or more use the
+standard Go tar writer. The receiver accepts the same archive format.
+
 Both machines still read the prefix. On Linux and macOS the receiver moves
 a private, single-link file into the new staging directory and appends
 only the suffix. Shared files and systems without link-count checks need

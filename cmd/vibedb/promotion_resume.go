@@ -13,11 +13,6 @@ import (
 // including skipped prefixes, so a stale or damaged prefix cannot publish.
 const voterResumeThreshold = 64 << 10
 
-type voterSeedWriter struct {
-	*tar.Writer
-	retry *voterSuffix
-}
-
 type voterSuffix struct {
 	wire    io.Writer
 	offsets io.Reader
@@ -32,24 +27,6 @@ func (s *voterSuffix) Write(p []byte) (int, error) {
 	}
 	written, err := s.wire.Write(p[n:])
 	return int(n) + written, err
-}
-
-func (w *voterSeedWriter) WriteHeader(h *tar.Header) error {
-	if err := w.Writer.WriteHeader(h); err != nil {
-		return err
-	}
-	if w.retry != nil && h.Size >= voterResumeThreshold {
-		var b [8]byte
-		if _, err := io.ReadFull(w.retry.offsets, b[:]); err != nil {
-			return err
-		}
-		offset := binary.BigEndian.Uint64(b[:])
-		if offset > uint64(h.Size) {
-			return errors.New("invalid voter resume offset")
-		}
-		w.retry.skip = int64(offset)
-	}
-	return nil
 }
 
 // Insert the retained bytes before the network suffix, upstream of both
