@@ -11,13 +11,9 @@ import (
 // triggerShapeSchema fires a BEFORE ROW rewrite, one AFTER ROW log per event
 // and one statement trigger per event and timing. Expected effects were read
 // from PostgreSQL 18 running the same schema.
-func triggerShapeSchema(temp bool) []string {
-	target := "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, u INTEGER UNIQUE)"
-	if temp {
-		target = "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INTEGER, u INTEGER UNIQUE)"
-	}
+func triggerShapeSchema() []string {
 	schema := []string{
-		target,
+		"CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, u INTEGER UNIQUE)",
 		"CREATE TABLE s(id INTEGER PRIMARY KEY, w INTEGER)",
 		"CREATE TABLE ins_log(id INTEGER PRIMARY KEY, v INTEGER)",
 		"CREATE TABLE upd_log(id INTEGER PRIMARY KEY, old_v INTEGER, new_v INTEGER)",
@@ -106,61 +102,30 @@ func triggerShapeState(t *testing.T, db triggerShapeExec) string {
 func TestTriggersFireOnEveryDMLShape(t *testing.T) {
 	cases := []struct {
 		name, sql, returning, state string
-		fileOnly                    bool
 	}{
 		{"computed where", "UPDATE t SET v = v + 1 WHERE id % 2 = 1", "",
-			"1:2002:1 2:1002:2 3:2004:3 | ins  | upd 1:1001:2002 3:1003:2004 | del  | stmt 2,5", false},
+			"1:2002:1 2:1002:2 3:2004:3 | ins  | upd 1:1001:2002 3:1003:2004 | del  | stmt 2,5"},
 		{"update from", "UPDATE t SET v = s.w FROM s WHERE s.id = t.id", "",
-			"1:2002:1 2:1020:2 3:1030:3 | ins  | upd 2:1002:1020 3:2004:1030 | del  | stmt 2,5", false},
+			"1:2002:1 2:1020:2 3:1030:3 | ins  | upd 2:1002:1020 3:2004:1030 | del  | stmt 2,5"},
 		{"delete using", "DELETE FROM t USING s WHERE s.id = t.id AND s.w > 25", "",
-			"1:2002:1 2:1020:2 | ins  | upd  | del 3:1030 | stmt 3,6", false},
+			"1:2002:1 2:1020:2 | ins  | upd  | del 3:1030 | stmt 3,6"},
 		{"subquery where", "DELETE FROM t WHERE id IN (SELECT id FROM s WHERE w = 20)", "",
-			"1:2002:1 | ins  | upd  | del 2:1020 | stmt 3,6", false},
+			"1:2002:1 | ins  | upd  | del 2:1020 | stmt 3,6"},
 		{"insert select", "INSERT INTO t SELECT id + 10, w, id + 10 FROM s RETURNING id, v", "12:1020 13:1030",
-			"1:2002:1 12:1020:12 13:1030:13 | ins 12:1020 13:1030 | upd  | del  | stmt 1,4", false},
+			"1:2002:1 12:1020:12 13:1030:13 | ins 12:1020 13:1030 | upd  | del  | stmt 1,4"},
 		{"upsert primary key", "INSERT INTO t VALUES (1, 5, 1), (4, 40, 4) ON CONFLICT (id) DO UPDATE SET v = excluded.v + t.v RETURNING id, v", "1:4007 4:1040",
-			"1:4007:1 4:1040:4 12:1020:12 13:1030:13 | ins 4:1040 | upd 1:2002:4007 | del  | stmt 1,2,5,4", false},
+			"1:4007:1 4:1040:4 12:1020:12 13:1030:13 | ins 4:1040 | upd 1:2002:4007 | del  | stmt 1,2,5,4"},
 		{"do nothing", "INSERT INTO t VALUES (4, 9, 4) ON CONFLICT DO NOTHING", "",
-			"1:4007:1 4:1040:4 12:1020:12 13:1030:13 | ins  | upd  | del  | stmt 1,4", false},
-		// Memory sessions accept only the primary key as a conflict target
-		// and refuse INSERT ... SELECT ... ON CONFLICT DO UPDATE.
+			"1:4007:1 4:1040:4 12:1020:12 13:1030:13 | ins  | upd  | del  | stmt 1,4"},
 		{"upsert select", "INSERT INTO t SELECT id + 10, w + 1, id + 10 FROM s ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, v", "12:2021 13:2031",
-			"1:4007:1 4:1040:4 12:2021:12 13:2031:13 | ins  | upd 12:1020:2021 13:1030:2031 | del  | stmt 1,2,5,4", true},
+			"1:4007:1 4:1040:4 12:2021:12 13:2031:13 | ins  | upd 12:1020:2021 13:1030:2031 | del  | stmt 1,2,5,4"},
 		{"upsert unique", "INSERT INTO t VALUES (50, 7, 4) ON CONFLICT (u) DO UPDATE SET v = excluded.v RETURNING id, v", "4:2007",
-			"1:4007:1 4:2007:4 12:2021:12 13:2031:13 | ins  | upd 4:1040:2007 | del  | stmt 1,2,5,4", true},
+			"1:4007:1 4:2007:4 12:2021:12 13:2031:13 | ins  | upd 4:1040:2007 | del  | stmt 1,2,5,4"},
 	}
-	for _, mode := range []string{"memory", "memory/transaction", "file", "file/transaction"} {
+	for _, mode := range triggerShapeModes {
 		t.Run(mode, func(t *testing.T) {
-			var db *sql.DB
-			if strings.HasPrefix(mode, "memory") {
-				db = OpenMemory()
-			} else {
-				var err error
-				db, err = sql.Open("vibedb", filepath.Join(t.TempDir(), "shapes.vdb"))
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			defer db.Close()
-			db.SetMaxOpenConns(1)
-			for _, q := range triggerShapeSchema(false) {
-				if _, err := db.Exec(q); err != nil {
-					t.Fatalf("%s: %v", q, err)
-				}
-			}
-			var exec triggerShapeExec = db
-			if strings.HasSuffix(mode, "/transaction") {
-				tx, err := db.Begin()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer tx.Rollback()
-				exec = tx
-			}
+			_, exec := openTriggerShapeDB(t, mode, triggerShapeSchema())
 			for _, tc := range cases {
-				if tc.fileOnly && strings.HasPrefix(mode, "memory") {
-					continue
-				}
 				if tc.returning != "" {
 					if got := triggerShapeRows(t, exec, tc.sql); got != tc.returning {
 						t.Errorf("%s RETURNING = %q, want %q", tc.name, got, tc.returning)
@@ -191,6 +156,14 @@ func openTriggerShapeDB(t *testing.T, mode string, schema []string) (*sql.DB, tr
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
 	for _, q := range schema {
+		// A temporary mode makes the target t, every other table, or
+		// every table temporary in a file session.
+		switch target := strings.HasPrefix(q, "CREATE TABLE t("); {
+		case strings.HasPrefix(mode, "temporary") && target,
+			strings.HasPrefix(mode, "others-temporary") && !target,
+			strings.HasPrefix(mode, "all-temporary"):
+			q = strings.Replace(q, "CREATE TABLE ", "CREATE TEMP TABLE ", 1)
+		}
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -206,7 +179,11 @@ func openTriggerShapeDB(t *testing.T, mode string, schema []string) (*sql.DB, tr
 	return db, tx
 }
 
-var triggerShapeModes = []string{"memory", "memory/transaction", "file", "file/transaction"}
+var triggerShapeModes = []string{
+	"memory", "memory/transaction", "file", "file/transaction",
+	"temporary", "temporary/transaction", "others-temporary", "others-temporary/transaction",
+	"all-temporary", "all-temporary/transaction",
+}
 
 // A statement fires its statement triggers when it selects no rows, fires
 // row triggers once per target row however many join rows select it, and
@@ -231,7 +208,7 @@ func TestTriggerShapesStatementSemantics(t *testing.T) {
 	}
 	for _, mode := range triggerShapeModes {
 		t.Run(mode, func(t *testing.T) {
-			_, exec := openTriggerShapeDB(t, mode, triggerShapeSchema(false))
+			_, exec := openTriggerShapeDB(t, mode, triggerShapeSchema())
 			for _, step := range steps {
 				if step.setup != "" {
 					if _, err := exec.Exec(step.setup); err != nil {
@@ -307,7 +284,7 @@ func TestTriggerShapesTransitionTables(t *testing.T) {
 // A statement whose filter reads a temporary table runs on a durable target
 // as one statement too.
 func TestTriggerShapesReadingTemporaryTables(t *testing.T) {
-	schema := append(triggerShapeSchema(false),
+	schema := append(triggerShapeSchema(),
 		"CREATE TEMP TABLE x(id INTEGER PRIMARY KEY, w INTEGER)",
 		"INSERT INTO x VALUES (1, 100), (2, 200)",
 	)
@@ -413,7 +390,7 @@ func TestTriggerShapesPreparedReexecution(t *testing.T) {
 func TestTriggerShapesJoinedReturning(t *testing.T) {
 	for _, mode := range triggerShapeModes {
 		t.Run(mode, func(t *testing.T) {
-			_, exec := openTriggerShapeDB(t, mode, triggerShapeSchema(false))
+			_, exec := openTriggerShapeDB(t, mode, triggerShapeSchema())
 			for _, step := range []struct{ sql, returning, state string }{
 				{"UPDATE t SET v = s.w FROM s WHERE s.id = t.id RETURNING t.id, t.v, s.w", "2:1020:20 3:1030:30",
 					"1:1001:1 2:1020:2 3:1030:3 | ins  | upd 2:1002:1020 3:1003:1030 | del  | stmt 2,5"},
@@ -451,7 +428,8 @@ func TestTriggerShapesDeleteGuardAndCascade(t *testing.T) {
 		"INSERT INTO parent VALUES (1), (2), (3)",
 		"INSERT INTO child VALUES (10, 1), (20, 2), (30, 3)",
 	}
-	for _, mode := range triggerShapeModes {
+	// A file session's temporary table cannot declare a foreign key.
+	for _, mode := range triggerShapeModes[:4] {
 		t.Run(mode, func(t *testing.T) {
 			_, exec := openTriggerShapeDB(t, mode, schema)
 			for _, q := range []string{

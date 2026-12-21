@@ -14,6 +14,11 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
 - Create triggers in autocommit on a declared row table. Inside a
   transaction, `CREATE TRIGGER` returns `25001`. RF3 requires
   coordinated DDL and, when role checks are enabled, a superuser.
+- A temporary table takes row and statement triggers. They belong to
+  its session, and their actions can write durable or temporary
+  tables. While a trigger uses a function, `DROP FUNCTION` returns
+  `2BP01`. **Known defect:** another session can still drop or replace
+  that function; the trigger keeps the body it was created with.
 - A table accepts up to 128 triggers. Nesting beyond 32 levels aborts
   the statement. Triggers with the same event and timing run in name order.
 - A rewrite can change non-key fields on a table without generated

@@ -90,7 +90,7 @@ func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta,
 			if err != nil {
 				return err
 			}
-			if step.tree.Kind != ast.KindInsert || c.memory == nil && step.tempOp {
+			if step.tree.Kind != ast.KindInsert {
 				step.Close()
 				return errTriggerShape
 			}
@@ -134,11 +134,14 @@ func (p *localTriggerPlan) EndTransitionInsert(insert *ast.Statement) error {
 }
 
 func (c *conn) transitionTarget(name string) (*tableMeta, error) {
-	if c.memory != nil {
-		if t := c.lookupTempTable(name); t != nil {
-			return t.meta, nil
-		}
-	} else if layout, ok := c.tx.tableLayoutAtBegin(name); ok && layout.incarnation != nil {
+	// A temporary table shadows a durable one of the same name.
+	if t := c.lookupTempTable(name); t != nil {
+		return t.meta, nil
+	}
+	if c.memory != nil || c.tx == nil {
+		return nil, ErrTableNotFound
+	}
+	if layout, ok := c.tx.tableLayoutAtBegin(name); ok && layout.incarnation != nil {
 		return layout.incarnation.meta, nil
 	}
 	return nil, ErrTableNotFound

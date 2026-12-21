@@ -105,7 +105,7 @@ func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) 
 		if err != nil {
 			return err
 		}
-		if child.tree.Kind != ast.KindInsert || child.params != len(args) || c.memory == nil && child.tempOp {
+		if child.tree.Kind != ast.KindInsert || child.params != len(args) {
 			child.Close()
 			return errTriggerShape
 		}
@@ -193,6 +193,9 @@ type memoryTriggerTable struct {
 type memoryTriggerMark struct {
 	tables []memoryTriggerTable
 	tx     driver.Tx
+	// durable marks the open transaction of a file session, whose
+	// savepoint also covers its temporary tables.
+	durable bool
 }
 
 func appendOnlyTarget(t *tempTable) bool {
@@ -254,7 +257,7 @@ func (p *localTriggerPlan) addTriggerTargets(meta *tableMeta) bool {
 	return true
 }
 
-func (s *stmt) beginMemoryTrigger(parent *tempTable) (memoryTriggerMark, error) {
+func (s *stmt) beginMemoryTrigger(ctx context.Context, parent *tempTable) (memoryTriggerMark, error) {
 	var m memoryTriggerMark
 	c := s.conn
 	p := s.localTriggers()
@@ -265,6 +268,17 @@ func (s *stmt) beginMemoryTrigger(parent *tempTable) (memoryTriggerMark, error) 
 	}
 	clear(p.marks)
 	p.marks = p.marks[:0]
+	if c.memory == nil {
+		// A trigger on a temporary table of a file session may write
+		// durable tables: its statement needs a transaction.
+		if c.tx != nil {
+			m.durable = true
+			return m, c.tx.savepoint(triggerMark)
+		}
+		tx, err := c.BeginTx(ctx, driver.TxOptions{})
+		m.tx = tx
+		return m, err
+	}
 	if c.temps.inTx {
 		return m, c.temps.savepoint(triggerMark)
 	}
@@ -288,6 +302,9 @@ func (c *conn) finishMemoryTrigger(mark memoryTriggerMark, err error) error {
 	if len(mark.tables) > 0 {
 		c.finishTriggerTables(mark.tables, err != nil)
 		return err
+	}
+	if mark.durable {
+		return finishTriggerMark(c.tx, err)
 	}
 	tx := mark.tx
 	if tx == nil {
