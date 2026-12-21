@@ -59,6 +59,9 @@ type insertSelectStream struct {
 	raw        []byte
 	extractKey func([]byte) (string, error)
 	preMark    map[string]struct{}
+	// arbiter, when set, arbitrates ON CONFLICT on a unique index that is
+	// not the primary key.
+	arbiter *streamArbiter
 
 	// Triggers: the table's actions run BEFORE each row; AFTER ROW events
 	// queue in events and fire once the source is drained. RETURNING rows
@@ -114,10 +117,10 @@ func insertSelectStreamSourceShape(c *conn, target string, plan *insertSelectPla
 // insertSelectStreamable reports whether this INSERT ... SELECT can stream
 // into the transaction. Unique, exclusion and foreign key constraints are
 // checked once the source is drained (validateStreamedConstraints); AFTER
-// ROW triggers and RETURNING replay from spools after that. Unique-index
-// conflict targets, an upsert into a referenced table, RETURNING from a
-// trigger action and targets whose write set cannot spill keep the
-// statement-local path.
+// ROW triggers and RETURNING replay from spools after that; a unique-index
+// conflict target is arbitrated by a streamArbiter. An upsert into a
+// referenced table, RETURNING from a trigger action and targets whose write
+// set cannot spill keep the statement-local path.
 func (t *tx) insertSelectStreamable(
 	statement *query.DMLStatement,
 	prepared *stmt,
@@ -137,7 +140,7 @@ func (t *tx) insertSelectStreamable(
 	if insert == nil || meta == nil {
 		return false
 	}
-	if target, err := resolveInsertConflictTarget(statement.SQL(), insert, meta); err != nil || target != nil {
+	if _, err := resolveInsertConflictTarget(statement.SQL(), insert, meta); err != nil {
 		return false
 	}
 	if insert.OnConflictUpdate != nil {
@@ -209,6 +212,14 @@ func (t *tx) streamInsertSelect(
 		upsert:     statement.Tree().Insert.OnConflictUpdate != nil,
 		actionMeta: actionMeta,
 		afterRows:  triggers != nil && triggers.afterRows,
+	}
+	if target, err := resolveInsertConflictTarget(statement.SQL(), s.insert, s.meta); err != nil {
+		return 0, err
+	} else if target != nil {
+		if s.arbiter, err = t.newStreamArbiter(state, target); err != nil {
+			return 0, err
+		}
+		defer s.arbiter.close()
 	}
 	if s.upsert {
 		s.exec = &query.Exec{Options: c.exec.Options}
@@ -523,7 +534,46 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	}
 	existed := false
 	var existing []byte
-	if previous, present := state.writes.get(key); present {
+	if s.arbiter != nil {
+		ck, cdoc, found, err := s.arbiter.conflict(s.ctx, state, document)
+		if err != nil {
+			return err
+		}
+		switch {
+		case found && !s.upsert:
+			return nil // DO NOTHING
+		case found:
+			key, existing, existed = ck, cdoc, true
+			if previous, present := state.writes.get(key); present {
+				// The arbiter only returns live rows.
+				if s.writtenByStatementLive(key) {
+					return fmt.Errorf(
+						"%w: conflict tuple of key %q appears twice in one SELECT source",
+						ErrUpsertCardinality, key,
+					)
+				}
+				existed = previous.existed
+			}
+		default:
+			// Only the arbiter index is arbitrated: a primary key
+			// conflict is an error.
+			if previous, present := state.writes.get(key); present {
+				if !previous.remove {
+					return s.duplicateKey(key)
+				}
+				existed = previous.existed
+			} else if state.snapshot != nil && !state.truncated {
+				t.trackSerializablePointRead(state, key)
+				found, err := state.snapshot.ContainsKey(byteview.Bytes(key))
+				if err != nil {
+					return err
+				}
+				if found {
+					return s.duplicateKey(key)
+				}
+			}
+		}
+	} else if previous, present := state.writes.get(key); present {
 		if !previous.remove {
 			if !s.upsert {
 				return s.duplicate(key)
@@ -601,6 +651,11 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	if err := t.stageKnown(state, key, document, false, existed); err != nil {
 		return err
 	}
+	if s.arbiter != nil {
+		if err := s.arbiter.written(key, existing, document); err != nil {
+			return err
+		}
+	}
 	s.affected++
 	return nil
 }
@@ -637,6 +692,11 @@ func (s *insertSelectStream) duplicate(key string) error {
 	if s.insert.OnConflictDoNothing {
 		return nil
 	}
+	return s.duplicateKey(key)
+}
+
+// duplicateKey reports a primary key that is already live.
+func (s *insertSelectStream) duplicateKey(key string) error {
 	if s.writtenByStatement(key) {
 		return fmt.Errorf(
 			"%w: %q appears twice in one SELECT source",

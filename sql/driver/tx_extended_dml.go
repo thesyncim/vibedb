@@ -472,8 +472,10 @@ func (t *tx) execTxInsertUniqueConflictContext(
 	if err != nil {
 		return nil, err
 	}
-	if targetUniqueIdx == nil {
-		// Target resolved to PK after refresh — delegate to standard tx path.
+	if targetUniqueIdx == nil ||
+		t.insertSelectStreamable(statement, prepared, state, returning, nil) {
+		// Target resolved to PK after refresh, or an INSERT ... SELECT
+		// that streams with its own arbiter: the standard tx path.
 		return t.execMutationCore(ctx, statement, args, returning, returned, prepared)
 	}
 	conflictUpdate := tree.OnConflictUpdate

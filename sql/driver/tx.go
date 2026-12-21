@@ -1471,7 +1471,13 @@ func (t *tx) execMutationCore(
 	case query.DMLInsert:
 		tree := statement.Tree().Insert
 		if err := validateInsertConflictTarget(statement.SQL(), tree, state.incarnation.meta); err != nil {
-			return nil, err
+			// A streamed INSERT ... SELECT arbitrates a unique index that
+			// is not the primary key itself.
+			index, resolveErr := resolveInsertConflictTarget(statement.SQL(), tree, state.incarnation.meta)
+			if resolveErr != nil || index == nil ||
+				!t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
+				return nil, err
+			}
 		}
 		conflictUpdate := tree.OnConflictUpdate
 		if conflictUpdate != nil {
