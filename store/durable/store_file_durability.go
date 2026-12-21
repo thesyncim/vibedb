@@ -374,3 +374,32 @@ func (c *Table) readerFileStateNoError() *fileStoreState {
 	}
 	return c.visibleState.Load()
 }
+
+// publishColumnarCut installs a synced single-table redo generation. Only
+// a subsequent physical fold can submit a root to the committer. Keep this
+// intermediate view out of the physical durability queue, just as for a
+// packed row overlay. The writer holds snapshotGate and the epoch fence.
+func (c *Table) publishColumnarCut(value fileStoreState) {
+	if c.columnarCuts == nil {
+		c.columnarCuts = new([2]fileStoreState)
+	}
+	next := &c.columnarCuts[0]
+	if next == c.state.Load() {
+		next = &c.columnarCuts[1]
+	}
+	// Snapshots and scans may retain either address. Fall back to immutable
+	// storage until both reader registries drain. Visibility-only observers
+	// finish under visibilityMu before we overwrite a displaced slot.
+	c.visibilityMu.Lock()
+	if c.anyActiveReaders() {
+		next = c.nextFileState(value.root, value.fileEnd, value.freeHead)
+	} else {
+		*next = value
+	}
+	c.pageValidator.update(next)
+	c.state.Store(next)
+	if c.committer.Failure() == nil {
+		c.visibleState.Store(next)
+	}
+	c.visibilityMu.Unlock()
+}

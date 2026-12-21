@@ -444,8 +444,12 @@ func (c *Table) CompactOnline() (OnlineCompactionReport, error) {
 	}
 	c.onlineCompactionWait.Add(1)
 	defer c.onlineCompactionWait.Done()
+	var current fileStoreState
+	if state := c.state.Load(); state != nil {
+		current = *state
+	}
 	c.writer.Unlock()
-	if state := c.state.Load(); state != nil && state.root.MigrationManifestOffset != 0 {
+	if state := &current; state.root.MigrationManifestOffset != 0 {
 		manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
 			c.file, int64(state.root.MigrationManifestOffset),
 		)
@@ -499,9 +503,11 @@ func (c *Table) CompactOnline() (OnlineCompactionReport, error) {
 			if cleanupErr := c.retirePublishedOnlineMigration(); cleanupErr != nil {
 				return report, cleanupErr
 			}
+			c.snapshotGate.RLock()
 			if after := c.state.Load(); after != nil {
 				report.InstalledFileEnd = after.fileEnd
 			}
+			c.snapshotGate.RUnlock()
 			report.DeviceBytes = report.StagingAllocatedBytes + c.Stats().DeviceBytes - deviceBefore
 			return report, nil
 		}

@@ -827,6 +827,10 @@ func (c *Table) Len() uint64 {
 	if c == nil {
 		return 0
 	}
+	if c.isColumnar() && c.synchronous() {
+		c.visibilityMu.Lock()
+		defer c.visibilityMu.Unlock()
+	}
 	return c.visibleLogicalViewNoError().documentCount
 }
 
@@ -834,6 +838,10 @@ func (c *Table) Len() uint64 {
 func (c *Table) Generation() uint64 {
 	if c == nil {
 		return 0
+	}
+	if c.isColumnar() && c.synchronous() {
+		c.visibilityMu.Lock()
+		defer c.visibilityMu.Unlock()
 	}
 	return c.visibleLogicalViewNoError().generation
 }

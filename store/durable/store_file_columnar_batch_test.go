@@ -617,3 +617,127 @@ func TestColumnarOrderedAppendBitmap(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarPublicationLifetime(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "columnar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	opts := Options{Durability: DurabilitySync, ColumnarCols: columnarBatchTestCols()}
+	c, err := Create(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	key := []byte("k")
+	doc := func(i int) []byte {
+		return []byte(fmt.Sprintf(`{"id":"k","seq":%d,"score":null,"active":true,"meta":null}`, i))
+	}
+	put := func(i int) {
+		if err := c.Update(func(b *WriteBatch) error { return b.Put(key, doc(i)) }); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	for i := range 5 {
+		put(i)
+	}
+	if c.columnarCuts == nil {
+		t.Fatal("did not use journal cut")
+	}
+	first := c.state.Load()
+	put(5)
+	if first == c.state.Load() {
+		t.Fatal("overwrote current cut")
+	}
+	put(6)
+	if first != c.state.Load() {
+		t.Fatal("did not reuse displaced slot")
+	}
+	pinned, epoch, ok := c.enterPhysicalReadEpoch()
+	if !ok {
+		t.Fatal("epoch entry")
+	}
+	func() {
+		defer epoch.Exit()
+		before := *pinned
+		for i := 7; i < 11; i++ {
+			put(i)
+		}
+		if *pinned != before {
+			t.Fatal("changed epoch-pinned cut")
+		}
+	}()
+	put(11)
+	snap, err := c.pinSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer snap.Close()
+		before := *snap.state
+		for i := 12; i < 16; i++ {
+			put(i)
+		}
+		if *snap.state != before {
+			t.Fatal("changed snapshot-pinned cut")
+		}
+	}()
+	done := make(chan struct{})
+	stop := make(chan struct{})
+	go func() {
+		defer close(done)
+		var last uint64
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			gen := c.Generation()
+			if gen < last || c.Len() != 1 {
+				t.Error("inconsistent observation")
+				return
+			}
+			last = gen
+			if _, found, err := c.AppendRaw(nil, key); err != nil || !found {
+				t.Error(found, err)
+				return
+			}
+			_ = c.StateMetrics()
+			_, _ = c.DurableImageIdentity()
+		}
+	}()
+	func() {
+		defer func() { close(stop); <-done }()
+		for i := 16; i < 80; i++ {
+			put(i)
+		}
+	}()
+	put(80)
+	// Recover the synced journal with the original physical root, before
+	// Flush can turn the volatile parent pointers into a new checkpoint.
+	crashed := reopenJournalImage(t, opts, captureJournalImage(t, f.Name()))
+	if raw, found, err := crashed.AppendRaw(nil, key); err != nil || !found || !jsonEqualBytes(t, raw, doc(80)) {
+		t.Fatal(string(raw), found, err)
+	}
+	gen := c.Generation()
+	if err = c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if c.DurableGeneration() < gen {
+		t.Fatal("checkpoint behind", gen, c.DurableGeneration())
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	raw, found, err := reopened.AppendRaw(nil, key)
+	if err != nil || !found || !jsonEqualBytes(t, raw, doc(80)) {
+		t.Fatal(string(raw), found, err)
+	}
+}

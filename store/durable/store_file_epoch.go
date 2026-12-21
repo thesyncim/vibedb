@@ -9,6 +9,26 @@ import "github.com/thesyncim/vibedb/internal/storeio"
 func (c *Table) enterPhysicalReadEpoch() (
 	*fileStoreState, storeio.ReadEpoch, bool,
 ) {
+	if c.isColumnar() && c.synchronous() {
+		// Pin before dereferencing a reusable columnar publication. The
+		// validator is an atomic hint only. Reject a mismatched generation.
+		if c.pageValidator == nil {
+			return nil, storeio.ReadEpoch{}, false
+		}
+		gen := c.pageValidator.generation.Load()
+		epoch, ok := c.readEpochs.Enter(gen)
+		if !ok {
+			return nil, storeio.ReadEpoch{}, false
+		}
+		if !c.readEpochs.Diverted() {
+			state, err := c.readerFileState()
+			if err == nil && state != nil && state.root.Generation == gen {
+				return state, epoch, true
+			}
+		}
+		epoch.Exit()
+		return nil, storeio.ReadEpoch{}, false
+	}
 	state, err := c.readerFileState()
 	if err != nil || state == nil {
 		return nil, storeio.ReadEpoch{}, false

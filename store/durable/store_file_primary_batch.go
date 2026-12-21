@@ -147,6 +147,7 @@ type stagedPrimaryBatch struct {
 	overlayCount    uint64
 	tailSplit       *primaryTailSplitStage
 	syncOverlay     bool
+	columnarCut     bool
 	live            bool
 }
 
@@ -3010,6 +3011,8 @@ func (c *Table) unadmitPrimaryBatchLeaves() {
 // the fence takes the gated slow path against the new root.
 func (c *Table) publishPrimaryBatch(staged stagedPrimaryBatch) {
 	c.snapshotGate.Lock()
+	staged.columnarCut = c.isColumnar() && c.syncJournalLane() && !c.journalReplaying && !c.journalBypass &&
+		c.checkpointGroup.Load() == nil && !c.onlineIndexBuild.Load() && staged.state.root.IndexCount == 0
 	c.publishPrimaryBatchGateHeld(staged)
 	c.snapshotGate.Unlock()
 }
@@ -3064,7 +3067,10 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	nextRoot.Generation = generation
 	nextRoot.NextLogicalID = c.batchPrimaryNextLogicalID
 	nextRoot.DocumentCount = uint64(int64(state.root.DocumentCount) + int64(totalDelta))
-	nextState := c.nextFileState(nextRoot, c.batchPrimaryFileEnd, state.freeHead)
+	var nextState *fileStoreState
+	if !staged.columnarCut {
+		nextState = c.nextFileState(nextRoot, c.batchPrimaryFileEnd, state.freeHead)
+	}
 
 	c.batchPrimaryPrevVolatile = c.batchPrimaryPrevVolatile[:0]
 	for i := range c.batchPrimaryLeaves {
@@ -3092,8 +3098,12 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		router.UpdateLeaf(leaf.resident, leaf.nextLeaf, generation)
 	}
 	c.installPrimaryExactResidentLocked(preparedExact)
-	c.pageValidator.update(nextState)
-	c.publishFileState(nextState)
+	if staged.columnarCut {
+		c.publishColumnarCut(fileStoreState{root: nextRoot, fileEnd: c.batchPrimaryFileEnd, freeHead: state.freeHead})
+	} else {
+		c.pageValidator.update(nextState)
+		c.publishFileState(nextState)
+	}
 	if c.absorbOverlayOnCOW {
 		// The absorbed records end at the generation this batch built on, and
 		// this batch's own rows supersede them in the leaves it just routed. A

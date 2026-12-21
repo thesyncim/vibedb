@@ -421,6 +421,7 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 		c.pendingHead, c.pendingCount = 0, 0
 		c.visibilityMu.Unlock()
 		c.unpublishedStates = nil
+		c.columnarCuts = nil
 		c.primaryCheckpointBase = nil
 		c.closePhase = closePhaseCommitter
 	}
