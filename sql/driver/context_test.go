@@ -1008,3 +1008,37 @@ func TestRequestCancellationBorrowsDone(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestContextCancellationModes(t *testing.T) {
+	var flag query.CancelFlag
+	wrapped := cooperativeContext{context.Background(), &flag}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{
+		{"background", context.Background(), false},
+		{"todo", context.TODO(), false},
+		{"without cancellation", context.WithoutCancel(ctx), false},
+		{"done", ctx, true},
+		{"cooperative value", wrapped, true},
+		{"cooperative pointer", &wrapped, true},
+	} {
+		if got := contextCanCancel(tc.ctx); got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	flag.Cancel()
+	for _, c := range []context.Context{wrapped, &wrapped} {
+		var mu sync.RWMutex
+		if err := rlockContext(c, &mu); !errors.Is(err, query.ErrCanceled) {
+			t.Fatalf("canceled %T: %v", c, err)
+		}
+		if !mu.TryLock() {
+			t.Fatal("canceled read left lock held")
+		}
+		mu.Unlock()
+	}
+}

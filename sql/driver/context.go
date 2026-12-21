@@ -42,8 +42,6 @@ func (c cooperativeContext) Err() error {
 	return nil
 }
 
-func (cooperativeContext) hasCooperativeCancellation() bool { return true }
-
 func withCooperativeCancellation(
 	ctx context.Context,
 	flag *query.CancelFlag,
@@ -54,16 +52,17 @@ func withCooperativeCancellation(
 	return cooperativeContext{Context: ctx, flag: flag}
 }
 
-type cooperativeCancellationContext interface {
-	hasCooperativeCancellation() bool
-}
-
+// A cooperative flag can interrupt a wait even when Done is nil.
+// Match both the by-value wrapper and the connection-owned pointer directly.
+// An interface assertion here can allocate a runtime assertion cache during
+// an otherwise allocation-free sequence of background queries.
 func contextCanCancel(ctx context.Context) bool {
-	if ctx.Done() != nil {
+	switch ctx.(type) {
+	case cooperativeContext, *cooperativeContext:
 		return true
+	default:
+		return ctx.Done() != nil
 	}
-	cooperative, ok := ctx.(cooperativeCancellationContext)
-	return ok && cooperative.hasCooperativeCancellation()
 }
 
 func contextCancellationError(ctx context.Context) error {

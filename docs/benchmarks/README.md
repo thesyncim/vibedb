@@ -1524,3 +1524,18 @@ Host load varied substantially. Shared-seek ranges spanned 10.15–39.50 µs
 and SQLite ranges spanned 5.84–39.07 µs. The full sum has no range
 boundary and illustrates the timing variation. The Go range loop recorded
 one 48-byte allocation per 40,000 queries in both versions.
+
+### Tracking the 48-byte range allocation
+
+A Go allocation profile with sampling rate 1 traced the single 48-byte
+allocation in the longer range loop to the SQL driver's cancellation
+interface assertion. The driver now checks its cooperative wrapper by
+concrete type, including the pointer form used by reusable statements.
+Other contexts still use their Done channel.
+
+On macOS arm64 with Go 1.27.0, SIMD and two Go processors, the unprofiled
+`eb6a52283` binary reproduced one 48-byte allocation in 40,000 ranges.
+Three fresh processes with the change reopened the same ordered database.
+Each reported zero mallocs and zero allocated bytes across the timed
+40,000 ranges, 40,000 joins and 500 sums with `DENSE_LONG=1`. The counters
+exclude preparation and warm-up. These measurements cover reads only.
