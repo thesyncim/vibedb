@@ -260,6 +260,17 @@ func (c *Committer) mergeManualBatchLocked(
 		previous.root.pendingFlags&pendingWriteSuperseded == 0 {
 		return false
 	}
+	// The merged descriptor stays within one batch's page bound; past it the
+	// batch takes its own slot and later generations merge into that one.
+	liveCount := 0
+	for index := range previous.pages {
+		if previous.pages[index].pendingFlags&pendingWriteSuperseded == 0 {
+			liveCount++
+		}
+	}
+	if liveCount+len(batch.pages) > c.options.MaxPagesPerBatch {
+		return false
+	}
 	live := previous.pages[:0]
 	for _, write := range previous.pages {
 		if write.pendingFlags&pendingWriteSuperseded == 0 {
