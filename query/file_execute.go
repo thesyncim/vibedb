@@ -745,7 +745,11 @@ func (p *plan) runFileInto(
 	if rangeSource != nil && p.requiresSQLDomainScan() {
 		// A native primary range is an optimization hint over the complete
 		// snapshot, not a semantic source boundary. Runtime SQL operator
-		// resolution must see domains outside that range.
+		// resolution must see domains outside that range. Ownership is a
+		// boundary: a filtered span falls back to the filtered snapshot.
+		if rangeSource.keep.filter != nil {
+			return p.runFileOverlayInto(e, snapshot, &rangeSource.keep)
+		}
 		rangeSource = nil
 	}
 	if rangeSource != nil {
@@ -3402,10 +3406,7 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 		_ = f.Close()
 		return spillRun{}, err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return spillRun{}, err
-	}
+	// A run is scratch that dies with the statement: it is never synced.
 	info, err := f.Stat()
 	if closeErr := f.Close(); err == nil {
 		err = closeErr

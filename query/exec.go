@@ -242,6 +242,9 @@ type FileRangeSource struct {
 	lower          []byte
 	upper          []byte
 	lowerExclusive bool
+	// keep, when set, drops keys outside the reader's ownership. A replica
+	// that owns part of a table's placement reads its span through it.
+	keep FileFilterSource
 }
 
 // NewFileRangeSource returns a holder bound to one native ordered-primary span.
@@ -257,7 +260,20 @@ func (s *FileRangeSource) Bind(lower, upper []byte, lowerExclusive bool) {
 		s.lower, s.upper, s.lowerExclusive = lower, upper, lowerExclusive
 		s.orderedPath = ""
 		s.predicatePath = ""
+		s.keep = FileFilterSource{}
 	}
+}
+
+// BindKeyFilter restricts the span to the keys filter keeps. Bind clears it.
+func (s *FileRangeSource) BindKeyFilter(filter FileKeyFilter) {
+	if s != nil {
+		s.keep = FileFilterSource{filter: filter}
+	}
+}
+
+// kept reports whether key survives the span's key filter.
+func (s *FileRangeSource) kept(key []byte) bool {
+	return s == nil || s.keep.filter == nil || s.keep.filter.Keep(key)
 }
 
 // BindPrimaryOrder certifies that the snapshot's native keys encode this unique

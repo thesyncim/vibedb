@@ -20,6 +20,8 @@ var errFileSmallDeclined = errors.New("query: small candidate batch exceeded byt
 // candidate set fits in one batch, so its ordinary sort remains authoritative.
 // Large candidate documents decline before evaluation and use the spill path.
 type fileSmallScan struct {
+	// span filters keys by ownership while a range scan runs.
+	span    *FileRangeSource
 	work    Workspace
 	docs    store.Segment
 	slots   [1]fileSlot
@@ -103,7 +105,10 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 	if err := prepareResult(&e.Result, p, 0); err != nil {
 		return true, err
 	}
-	if ordered && masks == nil {
+	s.span = span
+	defer func() { s.span = nil }()
+	if ordered && masks == nil && (span == nil || span.keep.filter == nil) {
+		// The projected reader sees no keys, so a filtered span skips it.
 		if handled, runErr := s.tryFileProjected(snapshot, span, opts, &s.stats); handled {
 			return true, runErr
 		}
@@ -231,9 +236,12 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 	return err
 }
 
-func (s *fileSmallScan) appendRow(_, value []byte) error {
+func (s *fileSmallScan) appendRow(key, value []byte) error {
 	if err := s.work.checkCanceled(); err != nil {
 		return err
+	}
+	if !s.span.kept(key) {
+		return nil
 	}
 	// A secondary candidate batch must fit as a whole because its storage order
 	// need not agree with ORDER BY. Preserve the general executor for large rows.
