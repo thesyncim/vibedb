@@ -507,6 +507,9 @@ func assertInsertSelectExactMemoryBoundary(
 }
 
 func TestInsertSelectIntermediateBudgetOwnsNestedRootAndAtomicStaging(t *testing.T) {
+	// A streamed statement stages into the write set, not a budgeted
+	// statement-local copy; this pins the statement-local accounting.
+	pinStatementLocalInsertSelect(t)
 	for _, transaction := range []bool{false, true} {
 		name := "autocommit"
 		prefix := "memory_auto_"

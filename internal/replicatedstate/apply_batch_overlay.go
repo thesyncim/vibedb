@@ -45,7 +45,13 @@ type logicalOverlay struct {
 	arena   []byte
 	probe   []byte
 	order   []int
-	undo    []logicalOverlayUndo
+	// ranked is every entry in key order, built on the first ranged read
+	// after the entry set changes and reused until the next change, so a
+	// command's many range checks seek it by binary search instead of each
+	// sorting the overlay.
+	ranked      []int
+	rankedValid bool
+	undo        []logicalOverlayUndo
 
 	netDocuments int
 	netBytes     int
@@ -108,6 +114,7 @@ func (o *logicalOverlay) resetContents() {
 	o.arena = o.arena[:0]
 	o.probe = o.probe[:0]
 	o.order = o.order[:0]
+	o.ranked, o.rankedValid = o.ranked[:0], false
 	o.undo = o.undo[:0]
 	o.netDocuments = 0
 	o.netBytes = 0
@@ -127,6 +134,9 @@ func (o *logicalOverlay) release() {
 	}
 	if coldOrder {
 		o.order = nil
+	}
+	if cap(o.ranked) > maxNormalBatchRetainedOverlayEntries {
+		o.ranked = nil
 	}
 	if coldUndo {
 		o.undo = nil
@@ -159,6 +169,7 @@ func (o *logicalOverlay) rollback(mark logicalOverlayMark) {
 	}
 	o.undo = o.undo[:mark.undo]
 	o.entries = o.entries[:mark.entries]
+	o.rankedValid = false
 	o.arena = o.arena[:mark.arena]
 	o.netDocuments = mark.netDocuments
 	o.netBytes = mark.netBytes
@@ -312,6 +323,7 @@ func (o *logicalOverlay) recordResolved(
 			}
 		}
 		o.entries = append(o.entries, entry)
+		o.rankedValid = false
 		index = len(o.entries) - 1
 		o.slots[slot] = uint32(index + 1)
 	} else {
@@ -392,6 +404,25 @@ func (o *logicalOverlay) sorted(matching func(*logicalOverlayEntry) bool) []int 
 		return bytes.Compare(o.key(&o.entries[left]), o.key(&o.entries[right]))
 	})
 	return o.order
+}
+
+// rankedFrom returns the entries at or above lower in key order. The slice
+// is valid until the entry set next changes.
+func (o *logicalOverlay) rankedFrom(lower []byte) []int {
+	if !o.rankedValid {
+		o.ranked = o.ranked[:0]
+		for index := range o.entries {
+			o.ranked = append(o.ranked, index)
+		}
+		slices.SortFunc(o.ranked, func(left, right int) int {
+			return bytes.Compare(o.key(&o.entries[left]), o.key(&o.entries[right]))
+		})
+		o.rankedValid = true
+	}
+	start, _ := slices.BinarySearchFunc(o.ranked, lower, func(index int, target []byte) int {
+		return bytes.Compare(o.key(&o.entries[index]), target)
+	})
+	return o.ranked[start:]
 }
 
 func (o *logicalOverlay) rangePrefixRaw(

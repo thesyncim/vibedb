@@ -1157,12 +1157,29 @@ type ReplicatedRefusalError struct {
 	// IntentOwner names the transaction whose intent refused a read
 	// (ReplicatedRefusalReadIntentActive); zero when the shard named none.
 	IntentOwner distributedtxn.ID
+	// LockHolderTag is the owner tag of the row-lock holder a row-lock or
+	// deadlock refusal names in IntentOwner.
+	LockHolderTag uint64
 }
 
 // replicatedResponseRefusal preserves one refusal response, with the intent
 // owner an intent-active refusal names.
 func replicatedResponseRefusal(response *shardservice.ReplicatedResponse) *ReplicatedRefusalError {
-	return &ReplicatedRefusalError{Code: response.Refusal, IntentOwner: response.IntentOwner}
+	return &ReplicatedRefusalError{Code: response.Refusal, IntentOwner: response.IntentOwner,
+		LockHolderTag: response.LockHolderTag}
+}
+
+// replicatedRowLockHolder returns the holder a row-lock or deadlock refusal
+// names, with its owner tag.
+func replicatedRowLockHolder(err error) (distributedtxn.ID, uint64, bool) {
+	var refusal *ReplicatedRefusalError
+	if err == nil || !errors.As(err, &refusal) ||
+		refusal.Code != shardservice.ReplicatedRefusalRowLocked &&
+			refusal.Code != shardservice.ReplicatedRefusalDeadlock ||
+		refusal.IntentOwner == (distributedtxn.ID{}) {
+		return distributedtxn.ID{}, 0, false
+	}
+	return refusal.IntentOwner, refusal.LockHolderTag, true
 }
 
 // replicatedIntentOwner returns the transaction whose intent refused the

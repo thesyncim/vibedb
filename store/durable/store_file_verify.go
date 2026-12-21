@@ -43,11 +43,14 @@ type VerifyFinding struct {
 type VerifyReport struct {
 	// RootSlot is the selected inline superblock slot, or -1 when no valid root
 	// could be selected (in which case Findings carries the reason).
-	RootSlot    int
-	Generation  uint64
-	FileEnd     uint64
-	Documents   int
-	FreeExtents int
+	RootSlot   int
+	Generation uint64
+	FileEnd    uint64
+	// StagingBytes is the size of an online index build's reserved region
+	// the root still names; opening the store releases it.
+	StagingBytes uint64
+	Documents    int
+	FreeExtents  int
 	// PageCounts records how many pages of each kind the walk validated.
 	PageCounts map[string]int
 	// IndexCheck states whether the exact-index posting cross-check ran:
@@ -138,6 +141,7 @@ func Verify(file *os.File) (VerifyReport, error) {
 	}
 	report.RootSlot = slot
 	report.Generation = root.Generation
+	report.StagingBytes = root.StagingRegion.Length
 	report.FileEnd = inline.FileEnd
 
 	w := &verifyWalker{

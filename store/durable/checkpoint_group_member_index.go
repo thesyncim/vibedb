@@ -221,13 +221,14 @@ func (o indexDDLOwner) publish(
 	prepared *primaryExactPrepared,
 	targetID uint32,
 	drop *onlineIndexDrop,
+	staging *onlineIndexStaging,
 ) error {
-	err := c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop)
+	err := c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop, staging)
 	if err == nil || prepared != nil {
 		return err
 	}
 	if err = o.relieve(c, err); err != nil {
 		return err
 	}
-	return c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop)
+	return c.publishOnlineIndexLocked(o, candidate, prepared, targetID, drop, staging)
 }

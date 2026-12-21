@@ -3,6 +3,7 @@ package storeio
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"io"
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
@@ -12,37 +13,103 @@ import (
 // A chain consists of one complete VSP1 image and zero or more single
 // window VSP1 extensions. Only the last verified header may authorize it.
 type archiveReader struct {
-	file *os.File
-	raw  []byte
-	size int
+	file  *os.File
+	raw   []byte
+	size  int
+	start int
+	block []byte
 }
 
-func (a archiveReader) read(dst []byte, off int) bool {
-	if off < 0 || len(dst) > a.size-off {
-		return false
+// view borrows bytes until the next call. Keep short reads bounded by
+// the actual bytes returned, even if the file shrank after its size check.
+func (a *archiveReader) view(off, n int) []byte {
+	if off < 0 || n < 0 || off > a.size-n {
+		return nil
 	}
 	if a.file == nil {
-		copy(dst, a.raw[off:])
-		return true
+		return a.raw[off : off+n]
 	}
-	_, err := a.file.ReadAt(dst, int64(off))
-	return err == nil
+	at := off - a.start
+	if at < 0 || at > len(a.block)-n {
+		a.start = off
+		got, err := a.file.ReadAt(a.block[:min(cap(a.block), a.size-off)], int64(off))
+		a.block = a.block[:got]
+		if got < n || (err != nil && err != io.EOF) {
+			return nil
+		}
+		at = 0
+	}
+	return a.block[at : at+n]
+}
+
+// archiveOutput coalesces small extensions while the scratch file is
+// private. Full blocks and a lone payload need no additional buffer.
+type archiveOutput struct {
+	block   *imageblock.Block
+	used    int
+	written int
+}
+
+func (o *archiveOutput) write(dst *spill.Scratch, data []byte) bool {
+	if _, err := dst.WriteAt(data, int64(o.written)); err != nil {
+		return false
+	}
+	o.written += len(data)
+	return true
+}
+
+func (o *archiveOutput) append(dst *spill.Scratch, data []byte, last bool) bool {
+	if len(data) > imageblock.Size-o.used {
+		if !o.write(dst, o.block[:o.used]) {
+			return false
+		}
+		o.used = 0
+	}
+	if len(data) == imageblock.Size || (o.used == 0 && last) {
+		return o.write(dst, data)
+	}
+	if o.block == nil {
+		o.block = imageblock.Borrow()
+	}
+	o.used += copy(o.block[o.used:], data)
+	return true
+}
+
+// finish publishes only bytes covered by verified checksums. A torn frame
+// can leave unverified bytes in either the pending buffer or private file.
+// The caller exposes only [0,total) even when more bytes reached disk.
+func (o *archiveOutput) finish(dst *spill.Scratch, total int) bool {
+	if o.block != nil {
+		defer o.block.Release()
+	}
+	return total <= o.written || o.write(dst, o.block[:total-o.written])
 }
 
 // scan keeps the first binding and descriptors, advancing the proof only
 // after the entire next window verifies. A partial tail is never published.
 func (a archiveReader) scan(dst *spill.Scratch, windows *archiveWindows) (prefix [archiveHeader + 48]byte, total, valid int) {
+	var out archiveOutput
+	if dst != nil {
+		defer func() {
+			if !out.finish(dst, total) {
+				valid, total = 0, 0
+			}
+		}()
+	}
 	var accepted int
 	if a.size > SplitArchiveFileLimit {
 		return
 	}
-	block := imageblock.Borrow()
-	defer block.Release()
+	if a.file != nil {
+		block := imageblock.Borrow()
+		defer block.Release()
+		a.block = block[:0]
+	}
 	var hdr [archiveHeader]byte
 	var sum [sha256.Size]byte
 	digest := sha256.New()
 	for valid < a.size {
-		if !a.read(hdr[:], valid) || string(hdr[:4]) != "VSP1" {
+		if copy(hdr[:], a.view(valid, len(hdr))) != len(hdr) || string(hdr[:4]) != "VSP1" {
 			return
 		}
 		count := binary.LittleEndian.Uint32(hdr[4:])
@@ -70,8 +137,8 @@ func (a archiveReader) scan(dst *spill.Scratch, windows *archiveWindows) (prefix
 		// Hash exact wire bytes before reusing the transfer block. A hint
 		// needs only the initial boundary and the latest verified header.
 		for at := start; at < end; {
-			chunk := block[:min(end-at, len(block)/48*48)]
-			if !a.read(chunk, at) {
+			chunk := a.view(at, min(end-at, imageblock.Size/48*48))
+			if chunk == nil {
 				return
 			}
 			digest.Write(chunk)
@@ -98,13 +165,13 @@ func (a archiveReader) scan(dst *spill.Scratch, windows *archiveWindows) (prefix
 			return
 		}
 		for pos := 0; pos < n; {
-			chunk := block[:min(n-pos, len(block))]
-			if !a.read(chunk, end+pos) {
+			chunk := a.view(end+pos, min(n-pos, imageblock.Size))
+			if chunk == nil {
 				return
 			}
 			digest.Write(chunk)
 			if dst != nil {
-				if _, err := dst.WriteAt(chunk, int64(total+pos)); err != nil {
+				if !out.append(dst, chunk, end+n+sha256.Size == a.size) {
 					return prefix, 0, 0
 				}
 			} else if windows != nil {
@@ -112,7 +179,8 @@ func (a archiveReader) scan(dst *spill.Scratch, windows *archiveWindows) (prefix
 			}
 			pos += len(chunk)
 		}
-		if !a.read(sum[:], end+n) || sum != [32]byte(digest.Sum(block[:0])) {
+		want := a.view(end+n, sha256.Size)
+		if want == nil || [32]byte(want) != [32]byte(digest.Sum(sum[:0])) {
 			return
 		}
 		accepted += int(count)

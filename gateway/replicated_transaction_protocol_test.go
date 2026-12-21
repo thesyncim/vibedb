@@ -56,7 +56,7 @@ func appendTransactionOrchestratorCompletion(
 	result []byte,
 	applied uint64,
 ) []byte {
-	if resultCode != replicatedstate.ResultApplied && len(result) == 36 {
+	if resultCode != replicatedstate.ResultApplied && resultCode != replicatedstate.ResultTransactionReclaimed && len(result) == 36 {
 		// Only an applied vote or decision reports a timestamp.
 		result = append([]byte(nil), result...)
 		clear(result[24:36])
