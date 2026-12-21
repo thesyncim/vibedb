@@ -250,9 +250,15 @@ state rather than by timestamp:
   lower bound, so every build yields the same commands and a retry
   resumes by command number.
 - Checks are packed into commands by apply work, not by count. A
-  command's checks may cost the shard 16,384 rows visited: each check
-  costs one, for its seeks and the row past its range, plus its
-  expected rows. A span is cut wherever a command fills. One command's
+  command's checks may cost the shard 16,384 rows visited. Each check
+  costs 64 rows of fixed work plus its expected rows. The fixed work
+  covers its two seeks, each decoding up to a leaf, and the row past its
+  range; 64 is the shard's measured ratio of per-check to per-row cost.
+  So a command of small checks applies no slower than one large check.
+  The shard gathers the command's own written keys once per command,
+  and seeks the apply batch's overlay through one cached key order, so a
+  check's fixed cost does not grow with the command or the batch. A
+  span is cut wherever a command fills. One command's
   apply time is bounded, and nothing else is: there is no limit on
   checks per command, rows per check or commands per transaction. The
   payload's check count is a canonical uvarint, bounded only by the

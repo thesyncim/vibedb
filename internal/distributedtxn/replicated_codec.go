@@ -1073,12 +1073,33 @@ func allZero(raw []byte) bool {
 // create a control (a creation or a direct apply) and on an interactive
 // record heartbeat, which may raise the record's begin. Every other command
 // carries zero. The value is never negative.
+//
+// An abort-side transition (a coordinator abort, retirement or manifest
+// segment append, or a target abort release) may carry the begin of a
+// transaction whose creation the group refused at its reclaim floor. Its
+// control can then never exist, so the group settles the transition as
+// applied without writing anything (see replicatedstate).
 func replicatedBeginWallValid(operation ReplicatedOperation, creation bool, beginWall int64) bool {
 	if creation || operation == ReplicatedApplySingleTarget ||
-		operation == ReplicatedHeartbeatInteractiveCoordinator {
+		operation == ReplicatedHeartbeatInteractiveCoordinator ||
+		ReplicatedOperationSettlesBelowFloor(operation) {
 		return beginWall >= 0
 	}
 	return beginWall == 0
+}
+
+// ReplicatedOperationSettlesBelowFloor reports the abort-side transitions
+// that settle as applied, writing nothing, on an absent control whose
+// carried begin is below the group's reclaim floor: no creation of that
+// control can ever apply, so the transaction holds nothing there and cannot
+// commit through it.
+func ReplicatedOperationSettlesBelowFloor(operation ReplicatedOperation) bool {
+	switch operation {
+	case ReplicatedAbortCoordinator, ReplicatedRetireCoordinator,
+		ReplicatedAppendManifestSegments, ReplicatedAbortReleaseTarget:
+		return true
+	}
+	return false
 }
 
 func replicatedOperationShape(operation ReplicatedOperation) (

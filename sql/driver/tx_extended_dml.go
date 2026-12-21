@@ -397,6 +397,50 @@ func (t *tx) execTxJoinMutation(
 	return t.commitTxExtendedStagedTail(ctx, prepared, tableName, state, staged, returning, returned, &joined, triggersIf(actions, &triggers), &images)
 }
 
+// admitStagedMutations checks that one statement's staged rows keep the
+// table's transaction write set within its document and byte limits.
+func (t *tx) admitStagedMutations(tableName string, state *txTable, staged []stagedTxMutation) error {
+	limits := state.limits
+	limit := limits.MaxBatchDocuments
+	distinct := state.highWaterKeys
+	if distinct < state.writes.count() {
+		distinct = state.writes.count()
+	}
+	for _, mutation := range staged {
+		if _, present := state.writes.get(mutation.key); !present {
+			distinct++
+		}
+	}
+	if distinct > limit {
+		return fmt.Errorf(
+			"%w: statement would bring table %q to %d distinct keys, limit %d: %w",
+			ErrTransactionTooLarge, tableName, distinct, limit, durable.ErrBatchTooLarge,
+		)
+	}
+	stagedBytes := state.highWaterBytes
+	if stagedBytes < state.stagedBytes {
+		stagedBytes = state.stagedBytes
+	}
+	probeBytes := state.stagedBytes
+	for _, mutation := range staged {
+		if previous, ok := state.writes.get(mutation.key); ok {
+			probeBytes -= len(mutation.key) + len(previous.document())
+		}
+		probeBytes += len(mutation.key) + len(mutation.document)
+		if probeBytes > stagedBytes {
+			stagedBytes = probeBytes
+		}
+		if stagedBytes > limits.MaxBatchBytes {
+			return fmt.Errorf(
+				"%w: statement would stage %d key/document bytes for table %q, limit %d: %w",
+				ErrTransactionTooLarge, stagedBytes, tableName,
+				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+			)
+		}
+	}
+	return nil
+}
+
 func triggersIf(actions bool, triggers *dmlTriggers) *dmlTriggers {
 	if !actions {
 		return nil
@@ -873,43 +917,8 @@ func (t *tx) commitTxExtendedStagedTail(
 	images *txTriggerImages,
 ) (_ sqldriver.Result, resultErr error) {
 	statement := prepared.mutation
-	limits := state.limits
-	limit := limits.MaxBatchDocuments
-	distinct := state.highWaterKeys
-	if distinct < state.writes.count() {
-		distinct = state.writes.count()
-	}
-	for _, mutation := range staged {
-		if _, present := state.writes.get(mutation.key); !present {
-			distinct++
-		}
-	}
-	if distinct > limit {
-		return nil, fmt.Errorf(
-			"%w: statement would bring table %q to %d distinct keys, limit %d: %w",
-			ErrTransactionTooLarge, tableName, distinct, limit, durable.ErrBatchTooLarge,
-		)
-	}
-	stagedBytes := state.highWaterBytes
-	if stagedBytes < state.stagedBytes {
-		stagedBytes = state.stagedBytes
-	}
-	probeBytes := state.stagedBytes
-	for _, mutation := range staged {
-		if previous, ok := state.writes.get(mutation.key); ok {
-			probeBytes -= len(mutation.key) + len(previous.document())
-		}
-		probeBytes += len(mutation.key) + len(mutation.document)
-		if probeBytes > stagedBytes {
-			stagedBytes = probeBytes
-		}
-		if stagedBytes > limits.MaxBatchBytes {
-			return nil, fmt.Errorf(
-				"%w: statement would stage %d key/document bytes for table %q, limit %d: %w",
-				ErrTransactionTooLarge, stagedBytes, tableName,
-				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-			)
-		}
+	if err := t.admitStagedMutations(tableName, state, staged); err != nil {
+		return nil, err
 	}
 	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
 		return nil, err

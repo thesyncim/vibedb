@@ -295,7 +295,7 @@ func (c *Table) createIndexOwned(
 			return store.IndexInfo{}, err
 		}
 		owner.lock(c)
-		err = owner.publish(c, candidate, nil, targetID, nil)
+		err = owner.publish(c, candidate, nil, targetID, nil, nil)
 		owner.unlock(c)
 		if err != nil {
 			return store.IndexInfo{}, err
@@ -371,7 +371,7 @@ func (c *Table) createIndexOwned(
 			}
 		}
 		if oldTarget >= 0 {
-			err = owner.publish(c, candidate, nil, targetID, nil)
+			err = owner.publish(c, candidate, nil, targetID, nil, nil)
 			owner.unlock(c)
 			if err != nil {
 				return store.IndexInfo{}, err
@@ -419,6 +419,20 @@ func (c *Table) createIndexOwned(
 			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
+		// Write the base's packs into a reserved region without the writer,
+		// so the publication stages only what the closing fold re-cuts.
+		staging, err := c.stageOnlineIndexOffWriter(owner, prepared.epoch, targetID)
+		if err == nil && onlineIndexAfterStageHook != nil {
+			if err = onlineIndexAfterStageHook(); err != nil {
+				err = errors.Join(err, c.abandonOnlineIndexStaging(owner, staging))
+			}
+		}
+		if err != nil {
+			owner.lock(c)
+			c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
+			owner.unlock(c)
+			return store.IndexInfo{}, err
+		}
 
 		// Close: fold in what moved while the base was prepared, then
 		// publish. This never retries, so the build terminates at any write
@@ -427,20 +441,20 @@ func (c *Table) createIndexOwned(
 		if err = owner.flushPendingForStructural(c); err != nil {
 			c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
 			owner.unlock(c)
-			return store.IndexInfo{}, err
+			return store.IndexInfo{}, errors.Join(err, c.abandonOnlineIndexStaging(owner, staging))
 		}
 		closed, err := build.closeLocked(c, prepared.epoch, candidate, targetID)
 		if err != nil {
 			owner.unlock(c)
-			return store.IndexInfo{}, err
+			return store.IndexInfo{}, errors.Join(err, c.abandonOnlineIndexStaging(owner, staging))
 		}
-		err = owner.publish(c, candidate, &closed, targetID, nil)
+		err = owner.publish(c, candidate, &closed, targetID, nil, staging)
 		if err != nil && closed.epoch != nil {
 			c.recycleUnpublishedOnlineEpochLocked(closed.epoch)
 		}
 		owner.unlock(c)
 		if err != nil {
-			return store.IndexInfo{}, err
+			return store.IndexInfo{}, errors.Join(err, c.abandonOnlineIndexStaging(owner, staging))
 		}
 		return onlineIndexInfo(definition), nil
 	}
@@ -552,7 +566,7 @@ func (c *Table) createTinIndexContext(
 	// unchanged, so there may be no exact index at all. Target zero is a
 	// placeholder the publication ignores on the alias lane.
 	owner.lock(c)
-	err = owner.publish(c, candidate, nil, 0, nil)
+	err = owner.publish(c, candidate, nil, 0, nil, nil)
 	owner.unlock(c)
 	if err != nil {
 		return store.IndexInfo{}, err
@@ -1358,6 +1372,7 @@ func (c *Table) publishOnlineIndexLocked(
 	prepared *primaryExactPrepared,
 	targetID uint32,
 	drop *onlineIndexDrop,
+	staging *onlineIndexStaging,
 ) (err error) {
 	if err := owner.admitLocked(c); err != nil {
 		return err
@@ -1470,6 +1485,15 @@ catalogChanges:
 	if err != nil {
 		return err
 	}
+	// The published index references the staged packs the closing fold kept;
+	// the rest of the region, or a region no build owns, retires now.
+	var targetLeaves []primaryExactLeaf
+	if prepared != nil && drop == nil && int(targetID) < len(prepared.epoch.exact) {
+		targetLeaves = prepared.epoch.exact[targetID].leaves
+	}
+	if err := c.retireStagingLeftoversLocked(state, staging, targetLeaves); err != nil {
+		return err
+	}
 	// stageOnlineCatalogLocked has already retired the outgoing catalog run
 	// into c.retireScratch and staged the replacement run at catalogHead.
 	// Evaluate free-log fold protection and tail-trim floors against the
@@ -1502,6 +1526,7 @@ catalogChanges:
 	nextState.root.PageCatalogDigest = candidate.pageCatalog.Digest()
 	nextState.root.IndexCount = uint32(len(candidate.indexes))
 	nextState.root.IndexCatalogHash = candidate.indexCatalogHash
+	nextState.root.StagingRegion = storeio.FreeExtent{}
 	// The published catalog binds declared tin indexes. The root flag
 	// must agree with the catalog or reopen rejects the generation as
 	// corrupt, so dropping the last tin declaration clears it.

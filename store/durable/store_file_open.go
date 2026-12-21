@@ -401,6 +401,13 @@ func openTable(
 	if len(collection.options.tinIndexes) != 0 && file.Name() != "" {
 		collection.setTinSidecarPath(tinSidecarPath(file.Name()))
 	}
+	if !cfg.checkpointGroupRecovery {
+		// A WAL-backed group releases its members' regions once it owns them.
+		if err := collection.releaseStagingRegionAtOpen(indexDDLOwner{}); err != nil {
+			_ = collection.closeResources()
+			return nil, err
+		}
+	}
 	return collection, nil
 }
 
