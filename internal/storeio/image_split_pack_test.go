@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"runtime"
@@ -484,7 +485,10 @@ func BenchmarkImageAcknowledgedSplit(b *testing.B) {
 	}
 }
 
-func BenchmarkStreamSplitReplay(b *testing.B) {
+func BenchmarkMeasureSplitReplay(b *testing.B) { benchmarkSplitReplay(b, true) }
+func BenchmarkStreamSplitReplay(b *testing.B)  { benchmarkSplitReplay(b, false) }
+
+func benchmarkSplitReplay(b *testing.B, sizing bool) {
 	s, r, p := splitPackFixture(b, true)
 	replica := p
 	replica.Header.Capacity = 4 << 20
@@ -497,11 +501,60 @@ func BenchmarkStreamSplitReplay(b *testing.B) {
 	b.SetBytes(int64(end.Offset - replica.Offset))
 	b.ReportAllocs()
 	sink := SplitOutput{Write: func([]byte) error { return nil }}
+	if sizing {
+		sink.Write = nil
+	}
 	for b.Loop() {
 		sink.Size = 0
 		next, err := s.AppendTo(&d, r, "items", p, replica, TxnMarkerHeader{}, &sink)
 		if err != nil || next != end || sink.Size != measure.Size {
 			b.Fatal(next, err)
 		}
+	}
+}
+
+func TestSplitSizingAndVerification(t *testing.T) {
+	for _, width := range []int{0, 1024, 48000} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			r, p, _ := imageBatchFixture(t, 1)
+			s := new(ImageSplit)
+			defer s.Close()
+			s.Acknowledge(p)
+			value := make([]byte, width)
+			var last uint64
+			for i := 0; i < 160 && r.Position().Offset < 512<<10; i++ {
+				last = r.Position().Offset - p.Offset
+				if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: value}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.Sync(false); err != nil {
+				t.Fatal(err)
+			}
+			g := r.LiveEndGeneration()
+			s.Capture(r, g)
+			if err := r.Recycle(g+1, false); err != nil {
+				t.Fatal(err)
+			}
+			s.Confirm(r, g+1)
+			var d ImageDelta
+			run := func(out *SplitOutput) (RecoveryPosition, error) {
+				return s.AppendTo(&d, r, "items", p, p, TxnMarkerHeader{}, out)
+			}
+			var measure SplitOutput
+			end, err := run(&measure)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var written uint64
+			sink := SplitOutput{Write: func(raw []byte) error { written += uint64(len(raw)); return nil }}
+			if next, err := run(&sink); err != nil || next != end || written != measure.Size || written == 0 {
+				t.Fatal(next, end, written, measure.Size, err)
+			}
+			s.raw[last] ^= 1
+			if _, err := run(&sink); err == nil {
+				t.Fatal("accepted corrupt final record")
+			}
+		})
 	}
 }

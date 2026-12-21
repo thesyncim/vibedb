@@ -707,6 +707,7 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 // splitWindow translates one record at a time in private read scratch.
 // In-memory retention must remain byte-identical for a retry.
 func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
+	individual := false
 	if a.stream != nil && length > 0 {
 		growth := ImageDelta(a.s.raw[:0])
 		if err := dst.growImage(&growth, a.name, uint64(length)); err != nil {
@@ -718,6 +719,35 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 			}
 		}
 		a.buf = a.s.raw[:0]
+		if b.decisions.raw == nil {
+			count := end.Sequence - dst.Sequence
+			if end.Sequence <= dst.Sequence || end.Generation < source || end.Generation-source != count ||
+				count > uint64(length)/RecoveryJournalMinSectorSize || dst.Generation > ^uint64(0)-count {
+				return ErrJournalGap
+			}
+			// Small windows fit one entry. A minimum-sized window has
+			// exactly one sector per record. For wide rows, use individual
+			// entries so sizing never needs to inspect record boundaries.
+			header := uint64(21 + len(a.name))
+			room := uint64(cap(a.buf)) - header
+			var entries uint64
+			switch n := uint64(length); {
+			case n <= room:
+				entries = 1
+			case n == count*RecoveryJournalMinSectorSize:
+				per := room / RecoveryJournalMinSectorSize
+				entries = (count + per - 1) / per
+			case n > count*(room/2):
+				entries, individual = count, true
+			}
+			if entries != 0 && a.stream.Write == nil {
+				a.stream.Size += uint64(length) + entries*header
+				dst.Offset += uint64(length)
+				dst.Generation += count
+				dst.Sequence = end.Sequence
+				return nil
+			}
+		}
 	}
 	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.s.read[:0]}
 	if file == nil && scratch == nil {
@@ -741,6 +771,9 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 		}
 		if a.stream != nil {
 			err = a.streamRecord(raw, dst.FileOffset()-uint64(len(raw)))
+			if err == nil && individual && len(a.buf) != 0 {
+				err = a.flushRecords()
+			}
 		} else {
 			err = a.write(raw)
 		}

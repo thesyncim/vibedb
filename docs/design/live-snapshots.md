@@ -553,7 +553,13 @@ larger read buffer. Change callbacks can see several batches for one
 table in WAL order. Apply repeated keys in that order and keep the result
 private until the complete frame succeeds.
 
-For a translated split, the publisher measures the entries and rewrites
+Without transaction decisions, the publisher can size a window from its
+byte and record counts if it fits one block, every record occupies one
+sector, or records average more than half a block of usable space. Wide
+windows use one entry per record. Other windows require a sizing scan.
+The publisher verifies every record during replay before publishing the frame.
+
+For splits with decisions, the publisher measures the entries and rewrites
 their decision references before starting the frame. It then reads the
 original decisions again and translates each affected table as it writes.
 Both passes must produce the same decision digest. This costs a second
