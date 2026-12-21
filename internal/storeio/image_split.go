@@ -14,6 +14,10 @@ import (
 
 const splitRetentionBytes = 1 << 20
 
+// Reserve no disk up front. Keep a wrapped tail plus one journal window
+// representable by int on 32-bit systems. Individual entries stay bounded.
+const splitSpillBytes = 512 << 20
+
 // Only recycle detached, pointer-free storage. A writer may still hold
 // the closed tracker, so the tracker itself must retain its identity.
 type firstWindows [2]splitWindow
@@ -337,7 +341,7 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int, scanned 
 			_, err := src.ReadAt(s.raw[old:], int64(recoveryJournalRegionStart+start))
 			return err == nil
 		}
-		if old+n > MaxImageDelta {
+		if old+n > splitSpillBytes {
 			return false
 		}
 		f, err := spill.OpenScratch("")
@@ -357,15 +361,15 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int, scanned 
 	if n == 0 {
 		return true
 	}
-	if s.tail-s.head+n > MaxImageDelta {
+	if s.tail-s.head+n > splitSpillBytes {
 		return false
 	}
 	block := imageblock.Borrow()
 	defer block.Release()
 	for n > 0 {
 		// Wrap into acknowledged space without copying the live suffix.
-		at := s.tail % MaxImageDelta
-		buf := block[:min(n, len(block), MaxImageDelta-at)]
+		at := s.tail % splitSpillBytes
+		buf := block[:min(n, len(block), splitSpillBytes-at)]
 		if _, err := src.ReadAt(buf, int64(recoveryJournalRegionStart+start)); err != nil {
 			return false
 		}
@@ -383,8 +387,8 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int, scanned 
 // A record may span the end of the file. The caller bounds the request
 // by the live interval, which is at most one revolution.
 func readImageSpill(f *spill.Scratch, dst []byte, off int64) error {
-	at := int(off % int64(MaxImageDelta))
-	if first := MaxImageDelta - at; len(dst) > first {
+	at := int(off % int64(splitSpillBytes))
+	if first := splitSpillBytes - at; len(dst) > first {
 		if _, err := f.ReadAt(dst[:first], int64(at)); err != nil {
 			return err
 		}
@@ -410,9 +414,9 @@ func (s *ImageSplit) trim(base, offset uint64) {
 			s.windows[0].start = offset
 			if s.file != nil {
 				s.head += skip
-				if s.head >= MaxImageDelta {
-					s.head -= MaxImageDelta
-					s.tail -= MaxImageDelta
+				if s.head >= splitSpillBytes {
+					s.head -= splitSpillBytes
+					s.tail -= splitSpillBytes
 				}
 			} else if skip != 0 {
 				s.raw = s.raw[:copy(s.raw, s.raw[skip:])]
@@ -548,6 +552,12 @@ func (dst RecoveryPosition) TranslateCommit(d *ImageDelta, name string, from, to
 // source sequence numbers but count only actual batches on the replica.
 // Conditional prepares require a matching decision in this same cut.
 func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader) (RecoveryPosition, error) {
+	return s.AppendTo(d, r, name, p, dst, marker, nil)
+}
+
+// AppendTo can emit a translated cut in record-aligned entries. The caller
+// keeps all entries private until the complete frame has been verified.
+func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader, output *SplitOutput) (RecoveryPosition, error) {
 	end := r.Position()
 	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence < p.Sequence {
 		return dst, ErrJournalGap
@@ -581,7 +591,18 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 	var err error
 	var packed packedAppend
 	frame := *d
-	if n != 0 {
+	if output != nil && n != 0 {
+		if len(name) > 255 {
+			return dst, ErrJournalGap
+		}
+		packed.s = imageStreams.Get().(*imageStream)
+		defer imageStreams.Put(packed.s)
+		packed.out = frame
+		packed.stream = output
+		packed.name = name
+	} else if n > RecoveryJournalMaxCapacityBytes {
+		return dst, ErrImageOverflow
+	} else if n != 0 {
 		if err := dst.growImage(d, name, n); err != nil {
 			return dst, err
 		}
@@ -649,10 +670,10 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		} else {
 			err = appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings)
 		}
-		if err == ErrImageOverflow {
-			return dst, err
-		}
 		if err != nil {
+			if output != nil || err == ErrImageOverflow {
+				return dst, err
+			}
 			// A retained range may have moved back from disk.
 			return dst, ErrJournalGap
 		}
@@ -672,6 +693,9 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 		if err = packed.splitWindow(r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
 			return dst, err
 		}
+		if output != nil {
+			return dst, nil
+		}
 		return dst, packed.finish(d)
 	}
 	if err := appendImageBatches(data[retained:], p.Generation, end, &dst, &bindings); err != nil {
@@ -683,6 +707,18 @@ func (s *ImageSplit) Append(d *ImageDelta, r *RecoveryJournal, name string, p, d
 // splitWindow translates one record at a time in private read scratch.
 // In-memory retention must remain byte-identical for a retry.
 func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
+	if a.stream != nil && length > 0 {
+		growth := ImageDelta(a.s.raw[:0])
+		if err := dst.growImage(&growth, a.name, uint64(length)); err != nil {
+			return err
+		}
+		if len(growth) > 0 {
+			if err := a.stream.emit(growth); err != nil {
+				return err
+			}
+		}
+		a.buf = a.s.raw[:0]
+	}
 	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.s.read[:0]}
 	if file == nil && scratch == nil {
 		stream.buffer = memory
@@ -703,7 +739,12 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 		if err = appendImageBatches(raw, source, limit, dst, b); err != nil {
 			return err
 		}
-		if err = a.write(raw); err != nil {
+		if a.stream != nil {
+			err = a.streamRecord(raw, dst.FileOffset()-uint64(len(raw)))
+		} else {
+			err = a.write(raw)
+		}
+		if err != nil {
 			return err
 		}
 		at += uint64(len(raw))
@@ -711,6 +752,9 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 	}
 	if dst.Sequence != end.Sequence || source != end.Generation {
 		return ErrJournalGap
+	}
+	if a.stream != nil && len(a.buf) > 0 {
+		return a.flushRecords()
 	}
 	return nil
 }

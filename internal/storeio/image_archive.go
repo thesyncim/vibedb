@@ -13,7 +13,7 @@ const SplitArchiveLimit = splitRetentionBytes + archiveHeader + sha256.Size
 
 // SplitArchiveFileLimit also accommodates a complete scratch ring.
 const maxArchiveWindows = (splitRetentionBytes - imageblock.Size) / 48
-const SplitArchiveFileLimit = MaxImageDelta + maxArchiveWindows*(archiveHeader+48+sha256.Size)
+const SplitArchiveFileLimit = splitSpillBytes + maxArchiveWindows*(archiveHeader+48+sha256.Size)
 const archiveHeader = 120
 
 // AppendSplitArchive runs under the table writer gate. Only a parked

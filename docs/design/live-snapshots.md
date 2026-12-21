@@ -244,7 +244,7 @@ an explicit checkpoint, a clean `Close` leaves the source tracking splits
 and writing columnar redo. The source keeps the unpublished rows from
 recycled journals, with up to 1 MiB of retention buffers per table and
 temporary spill for larger backlogs. The total retained data per table
-cannot exceed one maximum journal window (about 22 MiB).
+can span multiple journal windows, up to 512 MiB.
 
 The same checkpoint and WAL tip can reclaim that history. Reopening and
 closing before the first poll keeps the backlog available. Call `Next`
@@ -427,8 +427,8 @@ records against the new header’s proof. It replaces the archive before
 admitting writers. This repair requires an empty new window and intact
 records from the prior window.
 
-The archive can hold up to one journal window of records per table
-(45,043 sectors of 512 bytes, about 22 MiB). Above the 1 MiB memory
+The archive can hold up to 512 MiB of records per table across
+multiple rotations. Above the 1 MiB memory
 budget, the source streams the retained records in 64 KiB chunks.
 A restart copies them into a new unlinked scratch file and verifies
 the entire checksum before use. Allow disk space for the scratch file,
@@ -546,8 +546,15 @@ fails, reopen the cursor before retrying. Reopening and handoff verification
 also scan large frames in 64 KiB chunks. Neither requires a temporary
 copy of the frame.
 
-For a translated split, the publisher measures the entry and rewrites
-its decision references before starting the frame. It then reads the
+When one table exceeds the journal window, the publisher divides the
+backlog into record-aligned entries in the same frame. It fills a 64 KiB
+block at a time. A larger record gets its own entry and may require a
+larger read buffer. Change callbacks can see several batches for one
+table in WAL order. Apply repeated keys in that order and keep the result
+private until the complete frame succeeds.
+
+For a translated split, the publisher measures the entries and rewrites
+their decision references before starting the frame. It then reads the
 original decisions again and translates each affected table as it writes.
 Both passes must produce the same decision digest. This costs a second
 translation under the writer locks but avoids a temporary copy of the
@@ -564,7 +571,8 @@ A spill uses an unlinked file as a circular buffer. Once the WAL syncs
 a prefix, the next capture can reuse those bytes without moving the
 remaining records. The publisher borrows a 64 KiB transfer block only
 during the copy. Once at most 64 KiB of history remains, acknowledgement
-can copy that suffix into memory and close the file. The spill holds up to 45,043 sectors per table.
+can copy that suffix into memory and close the file. The spill grows on
+demand up to 512 MiB per table.
 
 The restore journal accumulates changes since the seed, including changes
 the mirror already acknowledged. For adaptive tables it can grow past
@@ -584,8 +592,8 @@ whole frame first. It saves a 32-byte checksum per 64 KiB block and
 checks each block again as it reads entries from the WAL. Budget memory
 for the decision prefix, one encoded entry and a decoded journal.
 
-The 32-bit frame length includes 82 bytes of framing. Each translated
-append must fit with the decision prefix after packing. A new
+The 32-bit frame length includes 82 bytes of framing. Each individual
+record still has to fit the ordinary 45,043-sector journal profile. A new
 seed can be necessary if those bounds are exceeded or temporary storage
 is unavailable. A failed transfer must be retried from the last verified
 position.

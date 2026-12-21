@@ -577,20 +577,23 @@ func BenchmarkColumnarPostSplitNext(b *testing.B) {
 	b.ReportMetric(float64(p.Position().End-base.End)/float64(b.N), "WAL-B/op")
 }
 
+func wideColumnarInsert(first int) string {
+	q := strings.Replace(columnarValues(first, 512), "id,kind", "id,kind,pad", 1)
+	return strings.ReplaceAll(q, "'a')", "'a','"+strings.Repeat("x", 1024)+"')")
+}
+
 func TestColumnarMirrorBeyondJournalWindow(t *testing.T) {
 	db := openSource(t, "local")
 	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
 	p, m, _ := streamPair(t, db)
 	base := p.Position().Base
-	pad := strings.Repeat("x", 1024)
 	var pos Position
 	var changes JournalChanges
 	defer changes.Close()
 	from := p.Position()
 	for i := range 24 {
 		for batch := range 2 {
-			q := strings.Replace(columnarValues(i*1024+batch*512, 512), "id,kind", "id,kind,pad", 1)
-			execSQL(t, db, strings.ReplaceAll(q, "'a')", "'a','"+pad+"')"))
+			execSQL(t, db, wideColumnarInsert(i*1024+batch*512))
 		}
 		pos = step(t, p)
 		if pos.Base != base || step(t, m) != pos {
@@ -629,4 +632,43 @@ func TestColumnarMirrorBeyondJournalWindow(t *testing.T) {
 		t.Fatal("lost original seed on resume")
 	}
 	checkRows(t, root, after.String(), 24577)
+}
+
+func TestColumnarUnpublishedBeyondJournalWindow(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkLargeColumnarCut(t, false) })
+	t.Run("spool", func(t *testing.T) { checkLargeColumnarCut(t, true) })
+}
+
+func checkLargeColumnarCut(t *testing.T, spool bool) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
+	p, m, _ := streamPair(t, db)
+	if spool {
+		p.tail.SetOverflowWriter(nil)
+	}
+	seed := p.Position()
+	const batches = 52
+	for i := range batches {
+		execSQL(t, db, wideColumnarInsert(i*512))
+	}
+	pos := step(t, p)
+	if pos.Base != seed.Base || pos.End-seed.End <= int64(storeio.MaxImageDelta) {
+		t.Fatalf("expected one oversized frame on original seed, got %v after %v", pos, seed)
+	}
+	if got := step(t, m); got != pos {
+		t.Fatal("mirror behind", got, pos)
+	}
+	var changes JournalChanges
+	defer changes.Close()
+	count := 0
+	if err := changes.Visit(m.root, seed, pos, func(_ string, rows []storeio.RecoveryBatchEntry) error { count += len(rows); return nil }); err != nil || count != batches*512 {
+		t.Fatal(count, err)
+	}
+	checkRows(t, m.root, pos.String(), batches*512)
+	execSQL(t, db, columnarValues(batches*512, 1))
+	next := step(t, p)
+	if next.Base != seed.Base || step(t, m) != next {
+		t.Fatal("failed to resume after spill", next)
+	}
+	checkRows(t, m.root, next.String(), batches*512+1)
 }

@@ -1222,6 +1222,10 @@ func TestPublisherResumeCrashAcrossColumnarSplit(t *testing.T) {
 	t.Run("immediate", func(t *testing.T) { resumeAcrossColumnarSplit(t, 0, false) })
 	t.Run("writers-first", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808, false) })
 	t.Run("second-crash", func(t *testing.T) { resumeAcrossColumnarSplit(t, restartBacklog, true) })
+	t.Run("large-archive", func(t *testing.T) {
+		t.Setenv("VIBEDB_SPLIT_WIDE", "1")
+		resumeAcrossColumnarSplit(t, restartBacklog, true)
+	})
 }
 
 func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
@@ -1252,14 +1256,23 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 	if writer {
 		ahead = restartBacklog
 	}
+	wide := os.Getenv("VIBEDB_SPLIT_WIDE") == "1"
 	if child && !writer {
-		execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+		if wide {
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
+		} else {
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+		}
 	}
 
 	// Let ordinary writers reuse the previous window before reattachment.
 	if writer || (!child && !twice) {
 		for i := 0; i < ahead; i += 512 {
-			execSQL(t, db, columnarValues(4097+i, min(512, ahead-i)))
+			if wide {
+				execSQL(t, db, wideColumnarInsert(4097+i))
+			} else {
+				execSQL(t, db, columnarValues(4097+i, min(512, ahead-i)))
+			}
 		}
 	}
 	if writer {
@@ -1307,7 +1320,7 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 		if err != nil || len(files) != 1 {
 			t.Fatal("missing recovery file", files, err)
 		}
-		if info, err := os.Stat(files[0]); err != nil || info.Size() <= storeio.SplitArchiveLimit {
+		if info, err := os.Stat(files[0]); err != nil || info.Size() <= storeio.SplitArchiveLimit || wide && info.Size() <= int64(storeio.MaxImageDelta) {
 			t.Fatal("expected spilled restart", info, err)
 		}
 		if err = p.Checkpoint(t.Context()); err != nil {

@@ -125,6 +125,8 @@ var imageStreams = sync.Pool{New: func() any { return new(imageStream) }}
 // packedAppend keeps the frame length private until all records and
 // boundary positions have been verified. Blocks can span split windows.
 type packedAppend struct {
+	stream         *SplitOutput
+	name           string
 	s              *imageStream
 	out            ImageDelta
 	start, payload int

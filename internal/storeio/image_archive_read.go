@@ -70,7 +70,7 @@ func (a archiveReader) scan(dst *spill.Scratch, compact bool) (prefix []byte, to
 		n := 0
 		for d := added; len(d) > 0; d = d[48:] {
 			lo, hi := u(d[16:]), u(d[24:])
-			if hi < lo || hi > RecoveryJournalMaxCapacityBytes || hi-lo > uint64(MaxImageDelta-total-n) {
+			if hi < lo || hi > RecoveryJournalMaxCapacityBytes || hi-lo > uint64(splitSpillBytes-total-n) {
 				return
 			}
 			n += int(hi - lo)

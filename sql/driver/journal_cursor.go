@@ -440,14 +440,14 @@ func (c *JournalCursor) directSize() (int, bool, error) {
 		if m.translates(after) {
 			translated = true
 			image := m.image
-			if _, err := m.table.AppendSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header); err != nil {
+			var out storeio.SplitOutput
+			if _, err := m.table.StreamSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header, &out); err != nil {
 				if m.table.IsColumnar() && errors.Is(err, storeio.ErrJournalGap) {
 					err = ErrColumnarImageChanged
 				}
 				return 0, false, err
 			}
-			n = uint64(len(c.delta) - prefix)
-			c.delta = c.delta[:prefix]
+			n = out.Size
 		} else {
 			if after.Offset <= m.pos.Offset {
 				return 0, false, storeio.ErrJournalGap
@@ -546,6 +546,33 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 	return nil
 }
 
+// streamTranslated writes complete records under the same gates as directSize.
+// A mapped spool reserves its decision prefix until every translation succeeds.
+func (c *JournalCursor) streamTranslated(m *journalMember, spool *storeio.ImageSpool, start int) (int, error) {
+	at := start
+	var out storeio.SplitOutput
+	if spool == nil {
+		out.Write = c.overflow.WriteGroup
+	} else {
+		out.Write = func(raw []byte) error {
+			if uint64(at)+uint64(len(raw)) > uint64(^uint32(0))-82 || len(raw) > int(^uint(0)>>1)-at {
+				return storeio.ErrJournalGap
+			}
+			if err := spool.WriteAt(raw, int64(at)); err != nil {
+				return err
+			}
+			at += len(raw)
+			return nil
+		}
+	}
+	image := m.image
+	next, err := m.table.StreamSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header, &out)
+	if err == nil {
+		image.nextReplica = next
+	}
+	return at, err
+}
+
 func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) error {
 	prefix := len(c.delta)
 	total := prefix
@@ -568,7 +595,14 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 		}
 		if m.translates(m.after) {
 			var err error
-			image.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header)
+			if direct || spool != nil {
+				total, err = c.streamTranslated(m, spool, total)
+				if err == nil {
+					continue
+				}
+			} else {
+				image.nextReplica, err = m.table.AppendSplitImage(&c.delta, m.file, m.pos, image.replica, image.split, c.nextMarker.Header)
+			}
 			if err != nil {
 				if m.table.IsColumnar() && errors.Is(err, storeio.ErrJournalGap) {
 					return ErrColumnarImageChanged

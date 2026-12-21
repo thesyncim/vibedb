@@ -160,10 +160,15 @@ func (t *Table) StopImageSplits(s *storeio.ImageSplit) {
 
 // AppendSplitImage requires WithJournalCut.
 func (t *Table) AppendSplitImage(d *storeio.ImageDelta, name string, p, replica storeio.RecoveryPosition, s *storeio.ImageSplit, marker storeio.TxnMarkerHeader) (storeio.RecoveryPosition, error) {
-	if t.imageSplit.Load() != s {
+	return t.StreamSplitImage(d, name, p, replica, s, marker, nil)
+}
+
+// StreamSplitImage requires WithJournalCut. Only a complete group may be published.
+func (t *Table) StreamSplitImage(d *storeio.ImageDelta, name string, p, replica storeio.RecoveryPosition, s *storeio.ImageSplit, marker storeio.TxnMarkerHeader, out *storeio.SplitOutput) (storeio.RecoveryPosition, error) {
+	if s == nil || t.imageSplit.Load() != s {
 		return replica, storeio.ErrJournalGap
 	}
-	return s.Append(d, t.journal, name, p, replica, marker)
+	return s.AppendTo(d, t.journal, name, p, replica, marker, out)
 }
 
 // RecoverImageRotation requires WithJournalCut.

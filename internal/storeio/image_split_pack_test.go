@@ -97,6 +97,40 @@ func TestPackedSplitReplay(t *testing.T) {
 			if err != nil || got != want {
 				t.Fatal(got, want, err)
 			}
+			// A failed transfer must leave retention intact for both passes.
+			fail := seed()
+			sink := SplitOutput{Write: func([]byte) error { return os.ErrClosed }}
+			if _, err := s.AppendTo(&fail, r, "items", p, replica, marker, &sink); err != os.ErrClosed {
+				t.Fatal("lost sink failure", err)
+			}
+			measure, emit := seed(), seed()
+			var count SplitOutput
+			end, err := s.AppendTo(&measure, r, "items", p, replica, marker, &count)
+			if err != nil || end != want {
+				t.Fatal("size pass", end, err)
+			}
+			var blocks ImageDelta
+			sink = SplitOutput{Write: func(raw []byte) error { blocks = append(blocks, raw...); return nil }}
+			end, err = s.AppendTo(&emit, r, "items", p, replica, marker, &sink)
+			if err != nil || end != want || count.Size != uint64(len(blocks)) || !bytes.Equal(emit, measure) || !bytes.Equal(emit, plain[:len(emit)]) {
+				t.Fatal("translated decision mismatch", err)
+			}
+			reference := plain[len(emit):]
+			_, at, _, body, err := reference.Take()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for len(blocks) > 0 {
+				name, off, size, part, err := blocks.Take()
+				if err != nil || string(name) != "items" || off != at || size != 0 || !bytes.HasPrefix(body, part) {
+					t.Fatal("bad streamed entry", off, at, err)
+				}
+				at += uint64(len(part))
+				body = body[len(part):]
+			}
+			if len(body) != 0 {
+				t.Fatal("missing records")
+			}
 			var z ImageInflater
 			for i := range 2 {
 				if i == 1 {
@@ -117,7 +151,7 @@ func TestPackedSplitReplay(t *testing.T) {
 				t.Fatal("trailing data")
 			}
 			if s.file != nil {
-				if err := s.file.Truncate(int64((s.tail - 1) % MaxImageDelta)); err != nil {
+				if err := s.file.Truncate(int64((s.tail - 1) % splitSpillBytes)); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -337,7 +371,7 @@ func wrapImageSpill(t *testing.T, s *ImageSplit) {
 	if _, err = src.WriteAt(raw, recoveryJournalRegionStart); err != nil {
 		t.Fatal(err)
 	}
-	s.head = MaxImageDelta - 512
+	s.head = splitSpillBytes - 512
 	s.tail = s.head + 512
 	if _, err = s.file.WriteAt(raw[:512], int64(s.head)); err != nil {
 		t.Fatal(err)
@@ -345,12 +379,16 @@ func wrapImageSpill(t *testing.T, s *ImageSplit) {
 	if !s.retain(src, 512, uint64(n), splitRetentionBytes, nil) {
 		t.Fatal("failed to reuse acknowledged prefix")
 	}
-	if s.tail-s.head != n || s.tail <= MaxImageDelta {
+	if s.tail-s.head != n || s.tail <= splitSpillBytes {
 		t.Fatal(s.head, s.tail)
 	}
-	if s.retain(src, 0, uint64(MaxImageDelta-n+1), splitRetentionBytes, nil) {
+	// Simulate a full ring without provisioning half a GiB of test data.
+	tail := s.tail
+	s.tail = s.head + splitSpillBytes
+	if s.retain(src, 0, 512, splitRetentionBytes, nil) {
 		t.Fatal("overwrote live suffix")
 	}
+	s.tail = tail
 }
 
 func TestWrappedSpillAcknowledgement(t *testing.T) {
@@ -368,7 +406,7 @@ func TestWrappedSpillAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: w.base}, Offset: w.start})
-	if s.file == nil || s.head >= MaxImageDelta || s.tail-s.head != n {
+	if s.file == nil || s.head >= splitSpillBytes || s.tail-s.head != n {
 		t.Fatal(s.head, s.tail, n)
 	}
 	after := make([]byte, n)
@@ -442,6 +480,28 @@ func BenchmarkImageAcknowledgedSplit(b *testing.B) {
 		got, err := s.Append(&d, r, "items", p, p, TxnMarkerHeader{})
 		if err != nil || got != p || len(d) != 0 {
 			b.Fatal(got, err)
+		}
+	}
+}
+
+func BenchmarkStreamSplitReplay(b *testing.B) {
+	s, r, p := splitPackFixture(b, true)
+	replica := p
+	replica.Header.Capacity = 4 << 20
+	var d ImageDelta
+	var measure SplitOutput
+	end, err := s.AppendTo(&d, r, "items", p, replica, TxnMarkerHeader{}, &measure)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(end.Offset - replica.Offset))
+	b.ReportAllocs()
+	sink := SplitOutput{Write: func([]byte) error { return nil }}
+	for b.Loop() {
+		sink.Size = 0
+		next, err := s.AppendTo(&d, r, "items", p, replica, TxnMarkerHeader{}, &sink)
+		if err != nil || next != end || sink.Size != measure.Size {
+			b.Fatal(next, err)
 		}
 	}
 }

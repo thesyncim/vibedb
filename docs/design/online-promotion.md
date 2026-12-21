@@ -72,14 +72,13 @@ reconnect. By default all three voters run on the candidate host. You can
   the source moves the suffix back to memory and closes the file.
   This also works when a new split captured the same data during sync.
   Closing the cursor releases any remaining spill.
-  Allow up to 45,043 sectors of
-  512 bytes (about 22 MiB) of temporary disk per spilling table. Frame
+  Allow up to 512 MiB of temporary disk per spilling table. Frame
   buffers and the SQL writer use additional memory.
 - A missing or damaged scratch file forces a fresh image. Local commits
   do not depend on scratch durability. Also allow time for a new seed
   when a boundary list or mirror journal fills, or another physical
   rewrite interrupts replay. For [oversized cuts](live-snapshots.md#oversized-cuts)
-  across tables, the publisher writes the frame directly to the WAL.
+  within or across tables, the publisher writes one frame directly to the WAL.
   Split translation takes two passes under the writer locks. The source,
   mirror and restore process need no temporary copy of the whole frame.
 - Multi-table commits can cross a columnar leaf split on the same seed.

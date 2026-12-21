@@ -522,7 +522,9 @@ generation and sequence. Its retention key and store and journal IDs must
 match the first frame. Appending adds 200 bytes plus the new records.
 Older readers that expect a single frame may require a fresh seed.
 
-Across all frames the record budget is 45,043 sectors of 512 bytes.
+Across all frames the record budget is 512 MiB per table. Each descriptor
+still names a range within one journal window of at most 45,043 sectors
+of 512 bytes. Older readers can require a new seed for larger archives.
 Readers stream archives larger than 1 MiB plus the 152-byte envelope
 to scratch, with at most 20,480 descriptors in a streamed chain.
 

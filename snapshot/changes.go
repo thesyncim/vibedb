@@ -16,7 +16,8 @@ import (
 )
 
 // JournalChanges retains decoder scratch for one immutable base. Visit
-// borrows the final per-key writes of each journal in each complete frame.
+// borrows batches in WAL order. Each batch contains the last write per key
+// in that entry. A large frame can deliver multiple batches for one table.
 // The visitor must keep changes private until the entire cut verifies.
 type JournalChanges struct {
 	root     string

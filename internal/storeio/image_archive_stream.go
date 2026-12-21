@@ -18,7 +18,7 @@ func (s *ImageSplit) HasArchiveSpill() bool {
 func (s *ImageSplit) WriteArchiveSpill(f *os.File, h RecoveryJournalHeader, buf []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file == nil || s.tail <= s.head || s.tail-s.head > MaxImageDelta || len(buf) == 0 || !s.archiveReady(h) {
+	if s.file == nil || s.tail <= s.head || s.tail-s.head > splitSpillBytes || len(buf) == 0 || !s.archiveReady(h) {
 		return ErrJournalGap
 	}
 	prefix := s.archivePrefix(buf[:0], h, s.windows)
