@@ -1449,7 +1449,17 @@ type clusterSequenceSession struct {
 	lastval int64
 }
 
-var _ query.SequenceProvider = (*clusterSequenceSession)(nil)
+var _ driver.ClusterIdentitySource = (*clusterSequenceSession)(nil)
+
+// ClusterIdentityGenerator returns the ID generator that SERIAL and
+// IDENTITY columns draw from, so session-scoped evaluation keeps them on
+// the same allocator as autocommit writes.
+func (s *clusterSequenceSession) ClusterIdentityGenerator() *driver.ClusterIDGenerator {
+	if s == nil || s.session == nil || s.session.backend == nil || s.session.backend.Executor == nil {
+		return nil
+	}
+	return s.session.backend.Executor.clusterIDGen()
+}
 
 func (s *clusterSequenceSession) NextVal(rawName string) (int64, error) {
 	if s == nil || s.mgr == nil {

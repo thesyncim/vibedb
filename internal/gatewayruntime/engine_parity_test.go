@@ -145,13 +145,11 @@ var engineParityScenarios = []engineParityScenario{
 		schema: []string{
 			`CREATE TABLE {p}items (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER)`,
 			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
+			`CREATE TABLE {p}audit (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
+			`CREATE SEQUENCE {p}log_ids`,
+			`CREATE TABLE {p}statement_log (id BIGINT PRIMARY KEY DEFAULT nextval('{p}log_ids'), op TEXT)`,
 		},
 		script: engineParityTriggerScript,
-		known: map[string]string{
-			"merge-insert-with-trigger": "the cluster refuses MERGE into a table with row triggers outside an interactive transaction (0A000)",
-			"merge-update-with-trigger": "the cluster refuses MERGE into a table with row triggers outside an interactive transaction (0A000)",
-			"state":                     "follows the refused cluster MERGEs",
-		},
 	},
 	{
 		name: "savepoints",
@@ -237,11 +235,17 @@ var engineParitySequenceScript = []engineParityStatement{
 	{"sequence-default-table", `CREATE TABLE {p}tickets (id BIGINT PRIMARY KEY DEFAULT nextval('{p}order_ids'), note TEXT)`},
 	{"sequence-default-insert", `INSERT INTO {p}tickets (note) VALUES ('a'), ('b') RETURNING id, note`},
 	{"sequence-state", `SELECT id, item_id, amount FROM {p}orders ORDER BY id`},
+	{"serial-table", `CREATE TABLE {p}serials (id SERIAL PRIMARY KEY, note TEXT)`},
+	{"serial-begin", `BEGIN`},
+	{"serial-insert-in-tx", `INSERT INTO {p}serials (note) VALUES ('x') RETURNING note`},
+	{"serial-merge-in-tx", `MERGE INTO {p}serials t USING (SELECT 'y' AS note) s ON t.note = s.note WHEN NOT MATCHED THEN INSERT (note) VALUES (s.note)`},
+	{"serial-commit", `COMMIT`},
+	{"serial-state", `SELECT count(DISTINCT id), count(*) FROM {p}serials`},
 }
 
 var engineParityTriggerScript = []engineParityStatement{
 	{"seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('{K0}', 'a', 1), ('{K4}', 'b', 2)`},
-	{"cross-table-function", `CREATE FUNCTION {p}orders_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE {p}items SET qty = qty + NEW.amount WHERE id = NEW.item_id; RETURN NEW; END $$`},
+	{"cross-table-function", `CREATE FUNCTION {p}orders_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO {p}audit (id, item_id, amount) VALUES (NEW.id, NEW.item_id, NEW.amount); RETURN NEW; END $$`},
 	{"clamp-function", `CREATE FUNCTION {p}orders_clamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.amount > 50 THEN NEW.amount := 50; END IF; RETURN NEW; END $$`},
 	{"before-trigger-create", `CREATE TRIGGER {p}orders_before_insert BEFORE INSERT ON {p}orders FOR EACH ROW EXECUTE FUNCTION {p}orders_clamp()`},
 	{"before-trigger-insert", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('t1', '{K0}', 70), ('t2', '{K4}', 20) RETURNING id, amount`},
@@ -249,6 +253,16 @@ var engineParityTriggerScript = []engineParityStatement{
 	{"merge-insert-with-trigger", `MERGE INTO {p}orders t USING (SELECT 't4' AS id, '{K4}' AS item_id, 99 AS amount) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, item_id, amount) VALUES (s.id, s.item_id, s.amount)`},
 	{"merge-update-with-trigger", `MERGE INTO {p}orders t USING {p}items s ON t.item_id = s.id WHEN MATCHED THEN UPDATE SET amount = t.amount + 1`},
 	{"state", `SELECT id, item_id, amount FROM {p}orders ORDER BY id`},
+	{"after-trigger-create", `CREATE TRIGGER {p}orders_after_write AFTER INSERT ON {p}orders FOR EACH ROW EXECUTE FUNCTION {p}orders_audit()`},
+	{"statement-function", `CREATE FUNCTION {p}orders_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO {p}statement_log (op) VALUES (TG_OP); RETURN NULL; END $$`},
+	{"statement-trigger-create", `CREATE TRIGGER {p}orders_statements AFTER INSERT OR UPDATE OR DELETE ON {p}orders FOR EACH STATEMENT EXECUTE FUNCTION {p}orders_count()`},
+	{"merge-upsert-with-triggers", `MERGE INTO {p}orders t USING (SELECT 't1' AS id, '{K0}' AS item_id, 5 AS amount UNION ALL SELECT 't5', '{K0}', 80) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET amount = s.amount WHEN NOT MATCHED THEN INSERT (id, item_id, amount) VALUES (s.id, s.item_id, s.amount)`},
+	{"merge-returning-with-triggers", `MERGE INTO {p}orders t USING (SELECT 't6' AS id, '{K4}' AS item_id, 7 AS amount) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, item_id, amount) VALUES (s.id, s.item_id, s.amount) RETURNING t.id, t.amount`},
+	{"merge-delete-with-triggers", `MERGE INTO {p}orders t USING (SELECT 't2' AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE`},
+	{"merge-no-source-rows", `MERGE INTO {p}orders t USING (SELECT 'zz' AS id WHERE false) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, item_id, amount) VALUES (s.id, '{K0}', 1)`},
+	{"orders-after-merges", `SELECT id, item_id, amount FROM {p}orders ORDER BY id`},
+	{"audit-after-merges", `SELECT id, item_id, amount FROM {p}audit ORDER BY id`},
+	{"statement-log-after-merges", `SELECT op, count(*) FROM {p}statement_log GROUP BY op ORDER BY op`},
 }
 
 var engineParitySavepointScript = []engineParityStatement{

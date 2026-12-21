@@ -807,8 +807,11 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 	// 2. Standalone MERGE: prefer an ephemeral DistributedTxSession for atomic
 	//    multi-shard 1PC/2PC commits unless the target table has a global index
 	//    (or DistributedTxn is not configured) and Write is configured.
+	//    Triggers run only inside a DistributedTxSession, so a target with
+	//    trigger actions always takes that path.
 	useStandaloneWrite := s.backend.DistributedTxn == nil ||
-		(s.backend.Write != nil && snap.tableHasGlobalIndex(p.plan.merge.TargetTable))
+		(s.backend.Write != nil && snap.tableHasGlobalIndex(p.plan.merge.TargetTable) &&
+			!snap.declaredTableConstraints(p.plan.merge.TargetTable).HasRowActions())
 	if !useStandaloneWrite {
 		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 		if err != nil {
@@ -895,6 +898,79 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 ) (mergeExecStats, error) {
 	m := plan.merge
 	table := m.TargetTable
+	constraints := snap.declaredTableConstraints(table)
+
+	// 0. BEFORE statement triggers fire once per action type the WHEN
+	//    clauses name, in INSERT, UPDATE, DELETE order, like the local engine.
+	statementEvents, err := mergeStatementTriggerEvents(constraints, m)
+	if err != nil {
+		return mergeExecStats{}, err
+	}
+	if len(statementEvents) > 0 {
+		base := s.batch
+		defer func() {
+			for s.batch != base {
+				popTransitionBatch(&s.batch)
+			}
+		}()
+	}
+	for _, event := range statementEvents {
+		if err := s.runStatementTriggers(ctx, snap, constraints, event, false, nil); err != nil {
+			return mergeExecStats{}, err
+		}
+	}
+	stats, err := s.execMergeRowsLocked(ctx, snap, plan, constraints, args, execOpts)
+	if err != nil {
+		return mergeExecStats{}, err
+	}
+	for i := len(statementEvents) - 1; i >= 0; i-- {
+		if err := s.runStatementTriggers(ctx, snap, constraints, statementEvents[i], true, nil); err != nil {
+			return mergeExecStats{}, err
+		}
+	}
+	return stats, nil
+}
+
+// mergeStatementTriggerEvents lists the trigger events of the action types
+// MERGE's WHEN clauses name that have statement triggers. Transition tables
+// are refused, matching the local engine.
+func mergeStatementTriggerEvents(c *driver.ClusterTableConstraints, m *sqlast.MergeStmt) ([]sqlast.TriggerEvent, error) {
+	var named sqlast.TriggerEvent
+	for i := range m.Clauses {
+		switch m.Clauses[i].Action {
+		case sqlast.MergeActionInsert:
+			named |= sqlast.TriggerInsert
+		case sqlast.MergeActionUpdate:
+			named |= sqlast.TriggerUpdate
+		case sqlast.MergeActionDelete:
+			named |= sqlast.TriggerDelete
+		}
+	}
+	var out []sqlast.TriggerEvent
+	for _, event := range [...]sqlast.TriggerEvent{sqlast.TriggerInsert, sqlast.TriggerUpdate, sqlast.TriggerDelete} {
+		if named&event == 0 {
+			continue
+		}
+		if c.HasTransitionAggregates(event) {
+			return nil, sqlast.NewFeatureNotSupportedError("", -1,
+				"MERGE into a table whose triggers reference transition tables is not supported")
+		}
+		if c.HasStatementTriggers(event) {
+			out = append(out, event)
+		}
+	}
+	return out, nil
+}
+
+func (s *DistributedTxSession) execMergeRowsLocked(
+	ctx context.Context,
+	snap *Snapshot,
+	plan *preparedMergePlan,
+	constraints *driver.ClusterTableConstraints,
+	args []any,
+	execOpts query.ExecOptions,
+) (mergeExecStats, error) {
+	table := plan.merge.TargetTable
 
 	// 1. Materialize target snapshot as of the start of MERGE (seeing uncommitted tx writes).
 	targetRows, err := s.collectTableRows(ctx, snap, table)
@@ -912,7 +988,7 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 	}
 
 	// 3. Evaluate MERGE plan in memory against snapshot.
-	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)}, plan, targetRows, sourceDocs, args, execOpts)
+	eval, err := evaluateClusterMerge(ctx, snap, sqlExprEnv(ctx, s.executor.clusterIDGen()), plan, targetRows, sourceDocs, args, execOpts, true)
 	if err != nil {
 		return mergeExecStats{}, err
 	}
@@ -975,7 +1051,6 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 	}
 
 	// 5. Enforce outgoing and incoming FOREIGN KEY constraints inside s.txn.
-	constraints := snap.declaredTableConstraints(table)
 	if len(constraints.ForeignKeys()) != 0 && len(eval.writtenDocs) > 0 {
 		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, eval.writtenDocs); err != nil {
 			return mergeExecStats{}, err
@@ -989,6 +1064,25 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 		}
 		if len(eval.parentUpdates) > 0 {
 			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, eval.parentUpdates, 0); err != nil {
+				return mergeExecStats{}, err
+			}
+		}
+	}
+
+	// 6. AFTER row triggers see every staged image, in action order.
+	if constraints.HasRowActions() {
+		for i := range eval.actions {
+			act := &eval.actions[i]
+			var err error
+			switch act.op {
+			case mergeRowInsert:
+				err = s.observeAfterTriggerImages(ctx, snap, constraints, act.newDoc, nil, sqlast.TriggerInsert, nil)
+			case mergeRowUpdate:
+				err = s.observeAfterTriggerImages(ctx, snap, constraints, act.newDoc, act.oldDoc, sqlast.TriggerUpdate, nil)
+			case mergeRowDelete:
+				err = s.observeAfterTriggerImages(ctx, snap, constraints, nil, act.oldDoc, sqlast.TriggerDelete, nil)
+			}
+			if err != nil {
 				return mergeExecStats{}, err
 			}
 		}
@@ -1102,7 +1196,7 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	}
 
 	// 3. Evaluate MERGE plan in memory (cardinality, defaults, generated, schema/NOT NULL, CHECK, PK, UNIQUE).
-	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.backend.Executor.clusterIDGen(), Clock: p.session.clock.current}, p.plan, targetRows, sourceDocs, args, execOpts)
+	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.backend.Executor.clusterIDGen(), Clock: p.session.clock.current}, p.plan, targetRows, sourceDocs, args, execOpts, false)
 	if err != nil {
 		return mergeExecStats{}, err
 	}
@@ -1562,12 +1656,14 @@ func evaluateClusterMerge(
 	sourceDocs [][]byte,
 	args []any,
 	execOpts query.ExecOptions,
+	rowTriggers bool,
 ) (*mergeEvalResult, error) {
 	m := plan.merge
 	table := m.TargetTable
 	pkPointers, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
 	constraints := snap.declaredTableConstraints(table)
-	if constraints.HasRowActions() {
+	rowActions := constraints.HasRowActions()
+	if rowActions && !rowTriggers {
 		return nil, errTriggerNeedsInteractive
 	}
 	schema := snap.declaredTableSchema(table)
@@ -1706,6 +1802,11 @@ func evaluateClusterMerge(
 						if pkErr != nil {
 							return nil, pkErr
 						}
+						if rowActions {
+							if _, trErr := constraints.BeforeImages(nil, targetRow.doc, sqlast.TriggerDelete, maxDocBytes); trErr != nil {
+								return nil, trErr
+							}
+						}
 						delete(liveDocsByPK, targetCanonPK)
 						out.actions = append(out.actions, mergeRowAction{
 							op:           mergeRowDelete,
@@ -1745,6 +1846,11 @@ func evaluateClusterMerge(
 						newDoc, updErr = vibejson.AppendCanonicalize(nil, newDoc)
 						if updErr != nil {
 							return nil, updErr
+						}
+						if rowActions {
+							if newDoc, updErr = constraints.BeforeImages(newDoc, targetRow.doc, sqlast.TriggerUpdate, maxDocBytes); updErr != nil {
+								return nil, updErr
+							}
 						}
 						if err := validateClusterDocumentSchema(schema, newDoc); err != nil {
 							return nil, err
@@ -1837,6 +1943,11 @@ func evaluateClusterMerge(
 				doc, insErr = vibejson.AppendCanonicalize(nil, doc)
 				if insErr != nil {
 					return nil, insErr
+				}
+				if rowActions {
+					if doc, insErr = constraints.BeforeRow(doc, sqlast.TriggerInsert, maxDocBytes); insErr != nil {
+						return nil, insErr
+					}
 				}
 				if len(doc) > maxDocBytes {
 					return nil, durable.ErrDocumentTooLarge

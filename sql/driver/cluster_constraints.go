@@ -430,6 +430,13 @@ func lookupClusterSequenceProvider(idGen *ClusterIDGenerator) query.SequenceProv
 	return provider
 }
 
+// ClusterIdentitySource is a session-scoped sequence provider that also
+// names the cluster ID generator backing SERIAL and IDENTITY columns.
+type ClusterIdentitySource interface {
+	query.SequenceProvider
+	ClusterIdentityGenerator() *ClusterIDGenerator
+}
+
 type clusterSeqDispatchProvider struct {
 	identitySeqs map[string]struct{}
 	idGen        query.SequenceProvider
@@ -468,17 +475,31 @@ func (p *clusterSeqDispatchProvider) LastVal() (int64, error) {
 }
 
 func (c *ClusterTableConstraints) resolveSequenceProvider(env ExprEnv) ExprEnv {
-	if !c.hasSeqDefault {
-		return env
-	}
-	idGen, ok := env.Sequences.(*ClusterIDGenerator)
-	if !ok || idGen == nil {
-		return env
-	}
-	env.Sequences = &clusterSeqDispatchProvider{
-		identitySeqs: c.identitySeqs,
-		idGen:        idGen,
-		sequences:    lookupClusterSequenceProvider(idGen),
+	switch seq := env.Sequences.(type) {
+	case *ClusterIDGenerator:
+		// The ID generator serves identity columns by itself; only explicit
+		// nextval(...) defaults need the named-sequence provider.
+		if seq == nil || !c.hasSeqDefault {
+			return env
+		}
+		env.Sequences = &clusterSeqDispatchProvider{
+			identitySeqs: c.identitySeqs,
+			idGen:        seq,
+			sequences:    lookupClusterSequenceProvider(seq),
+		}
+	case ClusterIdentitySource:
+		// A session-scoped provider owns named sequences (and currval and
+		// lastval); SERIAL and IDENTITY columns still draw from the
+		// cluster's ID generator, exactly as autocommit statements do.
+		idGen := seq.ClusterIdentityGenerator()
+		if idGen == nil || len(c.identitySeqs) == 0 {
+			return env
+		}
+		env.Sequences = &clusterSeqDispatchProvider{
+			identitySeqs: c.identitySeqs,
+			idGen:        idGen,
+			sequences:    seq,
+		}
 	}
 	return env
 }
