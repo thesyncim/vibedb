@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -397,5 +399,46 @@ func BenchmarkPublishExactRootVector(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		publish()
+	}
+}
+
+// Publishing a vector whose bank exceeds an image block reuses the
+// checkpoint's own encode and readback buffers: steady-state checkpoints of a
+// large group allocate nothing.
+func TestPublishExactRootVectorLargeBankAllocatesNothing(t *testing.T) {
+	c, err := OpenExactRootVectorCheckpoint(filepath.Join(t.TempDir(), ExactRootVectorFilename), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	v := exactRootVectorTestVector(t, 4)
+	v.Members = v.Members[:0]
+	for rank := range 24 {
+		v.Members = append(v.Members, exactRootVectorTestMember(t, byte(rank+1), 4))
+	}
+	slices.SortFunc(v.Members, func(left, right RootVectorMember) int {
+		return bytes.Compare(left.NameDigest[:], right.NameDigest[:])
+	})
+	if bank, err := storeio.RootVectorBankBytes(len(v.Members)); err != nil || bank <= imageblock.Size {
+		t.Fatalf("bank %d bytes (%v), want more than an image block", bank, err)
+	}
+	var scratch ExactRootVectorScratch
+	publish := func() {
+		for i := range v.Members {
+			m := &v.Members[i]
+			m.Root.Generation++
+			m.Root.State.Generation = m.Root.Generation
+		}
+		if err := c.Publish(v); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c.ReadInto(&scratch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish()
+	publish()
+	if allocs := testing.AllocsPerRun(20, publish); allocs != 0 {
+		t.Fatalf("publish allocated %.1f times per checkpoint, want 0", allocs)
 	}
 }

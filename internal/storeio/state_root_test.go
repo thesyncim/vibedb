@@ -167,6 +167,37 @@ func TestStateRootMigrationManifestLocatorRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStateRootStagingRegionRoundTrip(t *testing.T) {
+	root, fileEnd := testStateRoot(11)
+	region := FreeExtent{Offset: fileEnd, Length: 3 * uint64(root.PageSize)}
+	fileEnd += region.Length
+	root.StagingRegion = region
+	page := make([]byte, testSuperblockPageSize)
+	encoded, err := encodeTestStateRootPayload(page, root, fileEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeTestStateRootPayload(encoded, root, fileEnd)
+	if err != nil || decoded.StagingRegion != region {
+		t.Fatalf("staging region = (%+v,%v), want %+v", decoded.StagingRegion, err, region)
+	}
+	pageSize := uint64(root.PageSize)
+	for name, invalid := range map[string]FreeExtent{
+		"empty":      {Offset: region.Offset},
+		"unaligned":  {Offset: region.Offset + 1, Length: pageSize},
+		"ragged":     {Offset: region.Offset, Length: pageSize + 1},
+		"past-end":   {Offset: region.Offset, Length: region.Length + pageSize},
+		"generation": {Offset: region.Offset, Length: pageSize, RetiredGeneration: 1},
+		"layout":     {Offset: 0, Length: pageSize},
+	} {
+		bad := root
+		bad.StagingRegion = invalid
+		if _, err := encodeTestStateRootPayload(page, bad, fileEnd); !errors.Is(err, ErrInvalidWrite) {
+			t.Fatalf("%s staging region error = %v, want %v", name, err, ErrInvalidWrite)
+		}
+	}
+}
+
 func TestStateRootPrimaryRootRoundTrip(t *testing.T) {
 	want, fileEnd := testStateRoot(11)
 	page := make([]byte, testSuperblockPageSize)

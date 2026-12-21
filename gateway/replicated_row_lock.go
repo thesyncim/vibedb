@@ -176,7 +176,7 @@ func (executor *ReplicatedExecutor) RowLock(
 				// Leader's definitive row-lock refusal; keep leader hint and return immediately.
 				executor.leaderHints.publish(route, endpoint, response.State)
 				return shardservice.ReplicatedRowLockResultValue{}, response.State,
-					&ReplicatedRefusalError{Code: response.Refusal}
+					replicatedResponseRefusal(response)
 			case shardservice.ReplicatedRefusalStaleFence:
 				executor.leaderHints.invalidate(route, endpoint, state)
 				preferred = 0

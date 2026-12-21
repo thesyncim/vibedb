@@ -125,7 +125,7 @@ The slot number alone tells you nothing about recency.
 | 24–40 | u64 generation and its u64 complement |
 | 40–48 | u64 logical file end |
 | 48–96 | Reserved space with the 16-byte store ID at 72–88 |
-| 96–608 | [State root](../internal/storeio/state_root.go), including row count, primary and exact-index references, journal identity and migration state |
+| 96–608 | [State root](../internal/storeio/state_root.go), including row count, primary and exact-index references, journal identity, migration state and an online index build's staging region |
 | 608–4088 | Inline free-space changes and zero fill |
 | 4088–4096 | Checksum pair over bytes 0–4088 |
 

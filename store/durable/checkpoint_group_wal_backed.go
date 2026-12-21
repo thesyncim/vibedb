@@ -827,6 +827,13 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		return abort(collections, err)
 	}
 	log.commitMu.Unlock()
+	// A crash during an online index build can leave a member root naming
+	// its staging region; nothing durable references it, so release it.
+	for _, member := range members {
+		if err := member.collection.releaseStagingRegionAtOpen(indexDDLOwner{group: group}); err != nil {
+			return abort(collections, err)
+		}
+	}
 	return collections, log, group, nil
 }
 

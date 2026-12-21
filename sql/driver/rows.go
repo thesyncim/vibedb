@@ -26,6 +26,8 @@ type rows struct {
 	schema         []query.OutputColumn
 	schemaOK       bool
 	closed         bool
+	// more yields the cursors after cursor, for a streamed RETURNING.
+	more *insertReturning
 }
 
 var (
@@ -60,6 +62,10 @@ func (r *rows) Close() error {
 		return nil
 	}
 	r.closed = true
+	if r.more != nil {
+		r.more.close()
+		r.more = nil
+	}
 	r.pendingPortals, r.resultColumns = nil, nil
 	var err error
 	if r.snapshot != nil {
@@ -92,8 +98,22 @@ func (r *rows) Close() error {
 }
 
 func (r *rows) Next(dest []sqldriver.Value) error {
-	if r.closed || !r.cursor.Next() {
+	if r.closed {
 		return io.EOF
+	}
+	for !r.cursor.Next() {
+		if r.more == nil {
+			return io.EOF
+		}
+		ok, err := r.more.next(&r.cursor)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			r.more.close()
+			r.more = nil
+			return io.EOF
+		}
 	}
 	r.scratch = r.scratch[:0]
 	var tsCols []sqlast.TimestampTypeKind
@@ -208,6 +228,10 @@ func (c *conn) resetRows(
 	r.schema = r.schema[:0]
 	r.schemaOK = false
 	r.closed = false
+	if r.more != nil {
+		r.more.close()
+	}
+	r.more, c.returningStream = c.returningStream, nil
 	return r
 }
 

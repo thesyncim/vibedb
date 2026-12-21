@@ -63,28 +63,34 @@ func (p *txTriggerImages) event(i int, statement ast.TriggerEvent) ast.TriggerEv
 }
 
 // dmlTriggers is one statement's trigger work, shared by every row selector:
-// key and join-selected UPDATE and DELETE, INSERT from VALUES or a query, and
-// INSERT ... ON CONFLICT DO UPDATE. An upsert performs INSERT and UPDATE, so
-// as in PostgreSQL it fires the BEFORE statement triggers of both events in
-// that order, each row's triggers for the event that wrote it, and the AFTER
-// statement triggers in the reverse order. Each event keeps its own
-// transition rows.
+// key and join-selected UPDATE and DELETE, INSERT from VALUES or a query,
+// INSERT ... ON CONFLICT DO UPDATE and MERGE. A statement that performs
+// several events (an upsert: INSERT and UPDATE; MERGE: each action type its
+// WHEN clauses name, in INSERT, UPDATE, DELETE order) fires, as PostgreSQL
+// does, the BEFORE statement triggers of every event in that order, each
+// row's triggers for the event that wrote it, and the AFTER statement
+// triggers in the reverse order. Each event keeps its own transition rows.
 type dmlTriggers struct {
 	owner  *stmt
 	meta   *tableMeta
-	events [2]ast.TriggerEvent
+	events [3]ast.TriggerEvent
 	n      int
 
 	beforeStatement, afterStatement, afterRows bool
 }
 
 func newDMLTriggers(owner *stmt, meta *tableMeta, event ast.TriggerEvent, upsert bool) dmlTriggers {
-	d := dmlTriggers{owner: owner, meta: meta, n: 1}
-	d.events[0] = event
 	if upsert {
-		d.events[1] = ast.TriggerUpdate
-		d.n = 2
+		return newEventTriggers(owner, meta, event, ast.TriggerUpdate)
 	}
+	return newEventTriggers(owner, meta, event)
+}
+
+// newEventTriggers selects the trigger work of a statement that performs
+// events, in firing order.
+func newEventTriggers(owner *stmt, meta *tableMeta, events ...ast.TriggerEvent) dmlTriggers {
+	d := dmlTriggers{owner: owner, meta: meta}
+	d.n = copy(d.events[:], events)
 	nested := owner.transitionChild != nil
 	for _, e := range d.events[:d.n] {
 		for i := range meta.Triggers {
@@ -111,24 +117,21 @@ func newDMLTriggers(owner *stmt, meta *tableMeta, event ast.TriggerEvent, upsert
 			}
 		}
 	}
-	if owner.mergeAction {
-		d.beforeStatement, d.afterStatement = false, false
-	}
 	return d
 }
 
 // frame selects the transition frame of event i. A single-event statement
-// keeps using the plan's own frame; an upsert gives each event a fixed slot,
-// so a failed execution can never leave the two events sharing one.
+// keeps using the plan's own frame; a multi-event statement gives each event
+// a fixed slot, so a failed execution can never leave two events sharing one.
 func (d *dmlTriggers) frame(p *localTriggerPlan, i int) {
 	if d.n > 1 {
-		p.aggregates = p.upsertFrames[i]
+		p.aggregates = p.eventFrames[i]
 	}
 }
 
 func (d *dmlTriggers) keep(p *localTriggerPlan, i int) {
 	if d.n > 1 {
-		p.upsertFrames[i] = p.aggregates
+		p.eventFrames[i] = p.aggregates
 	}
 }
 
@@ -154,8 +157,8 @@ func (d *dmlTriggers) fireBefore(ctx context.Context) error {
 func (d *dmlTriggers) fireRow(ctx context.Context, doc, old []byte, event ast.TriggerEvent) error {
 	if d.beforeStatement {
 		i := 0
-		if event == d.events[1] {
-			i = 1
+		for i < d.n-1 && d.events[i] != event {
+			i++
 		}
 		d.frame(d.owner.localTriggers(), i)
 	}
@@ -277,9 +280,6 @@ func (c *conn) durableDependencies(deps []physicalDependency) []physicalDependen
 // selected no rows on a durable table: PostgreSQL fires them for every
 // statement. It runs in the open transaction or in its own.
 func (c *conn) fireStatementTriggersAlone(ctx context.Context, s *stmt, table string, event ast.TriggerEvent) (err error) {
-	if s.mergeAction {
-		return nil
-	}
 	if err := rlockContext(ctx, &c.db.mu); err != nil {
 		return err
 	}

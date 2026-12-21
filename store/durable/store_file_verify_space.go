@@ -21,10 +21,11 @@ const (
 	spaceFree
 	spaceFreeLog
 	spaceMigration
+	spaceStaging
 )
 
 func (o spaceOwner) String() string {
-	return [...]string{"layout prefix", "reachable", "free", "free-log", "migration-owned"}[o]
+	return [...]string{"layout prefix", "reachable", "free", "free-log", "migration-owned", "index staging"}[o]
 }
 
 type ownedExtent struct {
@@ -35,8 +36,8 @@ type ownedExtent struct {
 // checkSpaceAccounting proves that every byte of the file between the start
 // and the root's file end has exactly one owner: the fixed layout prefix, a
 // page reachable from the root, the durable free set (fenced extents
-// included), a page of the free log itself, or an online migration the root
-// still names. A byte with no owner is a "leak": space the store can no
+// included), a page of the free log itself, an online migration the root
+// still names, or the index staging region the root names. A byte with no owner is a "leak": space the store can no
 // longer reach or reuse. A byte with two owners of different classes is an
 // "overlap": for example a free extent or a migration's list entry over a
 // live page, which a later allocation or retirement would overwrite.
@@ -74,6 +75,9 @@ func (w *verifyWalker) checkSpaceAccounting() {
 	for _, extent := range owned {
 		add(extent.Offset, extent.Length, spaceMigration)
 	}
+	// An online index build's reserved region is named by the root and owned
+	// by it until the publication or the next open releases it.
+	add(w.root.StagingRegion.Offset, w.root.StagingRegion.Length, spaceStaging)
 	slices.SortFunc(extents, func(a, b ownedExtent) int {
 		return cmp.Or(cmp.Compare(a.offset, b.offset), cmp.Compare(a.owner, b.owner))
 	})
@@ -84,7 +88,7 @@ func (w *verifyWalker) checkSpaceAccounting() {
 		leakedBytes += end - offset
 		if leaks <= verifySpaceFindingLimit {
 			w.fail("leak", offset, 0,
-				"[%d,%d) is neither reachable, free, free-log, nor owned by a migration%s",
+				"[%d,%d) is neither reachable, free, free-log, nor owned by a migration or index staging%s",
 				offset, end, w.describePageAt(offset))
 		}
 	}

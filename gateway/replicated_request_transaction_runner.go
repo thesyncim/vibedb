@@ -120,6 +120,14 @@ type durableDistributedState struct {
 	// aborted outcome; the fixed terminal cursor does not carry it.
 	refusal  uint32
 	affected int64
+	// refusedBegin is the begin wall of a coordinator begin that the
+	// coordinator group refused at its reclaim floor, or zero. The group
+	// recorded nothing, and no creation with that begin can ever apply
+	// there, so the request takes the abort branch with no coordinator: each
+	// later coordinator transition carries this begin and the group settles
+	// it as applied without a witness. It rides the progress cursor because
+	// no coordinator record holds it.
+	refusedBegin int64
 	// prepareMax is the largest prepare timestamp of the participants outside
 	// the coordinator group; the commit decision carries it. commitTS is the
 	// commit timestamp the coordinator group recorded with the decision, which
@@ -248,7 +256,11 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 	if err != nil {
 		return DurableRequestTerminalResult{}, err
 	}
-	if head.NextStepOrdinal != 0 {
+	if head.NextStepOrdinal != 0 && state.refusedBegin != 0 {
+		// The coordinator group refused the begin at its floor: there is no
+		// coordinator to recover. Every later wave carries the refused begin.
+		progress.beginWall = state.refusedBegin
+	} else if head.NextStepOrdinal != 0 {
 		stage = "manifest recovery"
 		var recovered replicatedstate.TransactionRecoveryRecord
 		descriptor, recovered, err = runner.recoverManifestDescriptor(ctx, execution, coordinatorRoute)
@@ -697,6 +709,13 @@ func (progress *durableDistributedProgress) decide(
 		ID: progress.execution.Recipe.Identity.ID, ExpectedRevision: decisionRevision,
 		PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}
+	if progress.state.refusedBegin != 0 {
+		if branch != durableDistributedAborted {
+			return ErrDurableRequestConflict
+		}
+		// No coordinator exists: the abort settles below the floor.
+		control.BeginWall = progress.state.refusedBegin
+	}
 	if branch == durableDistributedCommitted {
 		// Only replicated prepare timestamps feed the decision, the same set
 		// on the first attempt and on any recovery, so a rebuilt decision has
@@ -782,6 +801,13 @@ func (progress *durableDistributedProgress) finish(
 			ID: progress.execution.Recipe.Identity.ID, ExpectedRevision: 2,
 			PayloadKind: distributedtxn.ReplicatedPayloadNone,
 		}
+		if progress.state.branch == durableDistributedAborted {
+			// A fence below the target group's floor settled without a
+			// witness, leaving no target to release. The release carries the
+			// begin, so the group settles it the same way instead of
+			// answering a conflict it can retain no completion for.
+			release.BeginWall = progress.beginWall
+		}
 		if progress.state.branch == durableDistributedCommitted {
 			// A multi-group commit never publishes without the decision's
 			// timestamp.
@@ -839,6 +865,7 @@ func (progress *durableDistributedProgress) retire(
 		Operation: distributedtxn.ReplicatedRetireCoordinator,
 		ID:        progress.execution.Recipe.Identity.ID, ExpectedRevision: decisionRevision + 1,
 		PayloadKind: distributedtxn.ReplicatedPayloadRetirement, Payload: payload,
+		BeginWall: progress.state.refusedBegin,
 	}
 	_, err = progress.command(ctx, coordinator, route, control, nil,
 		func(code uint32, value replicatedstate.TransactionCompletionResult) error {
@@ -989,6 +1016,17 @@ func (progress *durableDistributedProgress) beginManifest(
 					progress.state.conflict = true
 					return nil
 				}
+				if code == replicatedstate.ResultTransactionReclaimed {
+					// The floor passed the staged begin: the group created
+					// nothing and never will for these bytes. Abort without a
+					// coordinator (refusedBegin).
+					if progress.beginWall <= 0 {
+						return ErrDurableRequestConflict
+					}
+					progress.state.conflict = true
+					progress.state.refusedBegin = progress.beginWall
+					return nil
+				}
 				if replicatedstate.ResultDataRefusal(code) {
 					progress.state.recordRefusal(code)
 					return nil
@@ -1015,6 +1053,7 @@ func (progress *durableDistributedProgress) beginManifest(
 			ID:               progress.execution.Recipe.Identity.ID,
 			ExpectedRevision: uint64(sequence.FirstIndex()),
 			PayloadKind:      distributedtxn.ReplicatedPayloadManifestSegments, Payload: pack,
+			BeginWall: progress.state.refusedBegin,
 		}
 		_, err = progress.command(ctx, coordinator, coordinatorRoute, control, nil,
 			func(code uint32, _ replicatedstate.TransactionCompletionResult) error {
@@ -1361,6 +1400,7 @@ func appendDurableDistributedState(dst []byte, state durableDistributedState) []
 	}
 	binary.LittleEndian.PutUint32(out[10:14], state.refusal)
 	binary.LittleEndian.PutUint64(out[16:24], uint64(state.affected))
+	binary.LittleEndian.PutUint64(out[24:32], uint64(state.refusedBegin))
 	return dst
 }
 
@@ -1377,16 +1417,18 @@ func openDurableDistributedState(raw []byte) (durableDistributedState, error) {
 		return durableDistributedState{}, nil
 	}
 	if len(raw) != durableDistributedCursorBytes || !bytes.Equal(raw[:8], durableDistributedCursorMagic[:]) ||
-		raw[8] > durableDistributedAborted || raw[9] > 1 || !allZero(raw[14:16]) || !allZero(raw[24:]) {
+		raw[8] > durableDistributedAborted || raw[9] > 1 || !allZero(raw[14:16]) {
 		return durableDistributedState{}, ErrDurableRequestConflict
 	}
 	state := durableDistributedState{
 		branch: raw[8], conflict: raw[9] == 1,
-		refusal:  binary.LittleEndian.Uint32(raw[10:14]),
-		affected: int64(binary.LittleEndian.Uint64(raw[16:24])),
+		refusal:      binary.LittleEndian.Uint32(raw[10:14]),
+		affected:     int64(binary.LittleEndian.Uint64(raw[16:24])),
+		refusedBegin: int64(binary.LittleEndian.Uint64(raw[24:32])),
 	}
 	if state.affected < 0 || state.branch == durableDistributedAborted && state.affected != 0 ||
-		state.refusal != 0 && (!replicatedstate.ResultDataRefusal(state.refusal) || !state.conflict) {
+		state.refusal != 0 && (!replicatedstate.ResultDataRefusal(state.refusal) || !state.conflict) ||
+		state.refusedBegin < 0 || state.refusedBegin != 0 && (!state.conflict || state.branch == durableDistributedCommitted) {
 		return durableDistributedState{}, ErrDurableRequestConflict
 	}
 	return state, nil
