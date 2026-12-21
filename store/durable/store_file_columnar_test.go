@@ -2263,3 +2263,53 @@ func TestColumnarPinnedRouterRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarPinnedCleanFrameReuse(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "clean.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	keys, b := buildColumnarTestBatch(0, 50)
+	defer columnbatch.PutBatch(b)
+	write := func() {
+		b.Cols[1].I64[0]++
+		if err := table.PutColumnarBatch(keys, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	write()
+	snap, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	old := b.Cols[1].I64[0]
+	dst := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(dst)
+	read := func() {
+		found, err := snap.GetColumnarInto(keys[0], []int{1}, dst)
+		if err != nil || !found || dst.Cols[0].Int64(0) != old {
+			t.Fatalf("old row found=%v err=%v", found, err)
+		}
+	}
+	read()
+	initial := table.cache.Stats()
+	for range 24 {
+		write()
+	}
+	after := table.cache.Stats()
+	if after.ReadyFrames > initial.ReadyFrames+4 {
+		t.Fatalf("retained superseded frames: %d -> %d", initial.ReadyFrames, after.ReadyFrames)
+	}
+	read()
+	if table.cache.Stats().PageReads <= after.PageReads {
+		t.Fatal("expected a reload from the snapshot's durable root")
+	}
+	if found, err := table.GetColumnarInto(keys[0], []int{1}, dst); err != nil || !found || dst.Cols[0].Int64(0) != b.Cols[1].I64[0] {
+		t.Fatalf("live row found=%v err=%v", found, err)
+	}
+}

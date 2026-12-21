@@ -1484,6 +1484,20 @@ stageStructuralExactAndState:
 	}
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
+	// A reader may still need the old version on disk. Drop only clean,
+	// unpinned cache entries after opening the gate. The retirement queue
+	// continues protecting the physical extents until the last reader exits.
+	if !retiring && edits != nil && c.syncJournalLane() && c.checkpointGroup.Load() == nil {
+		// The writer's path still pins the superseded leaf and its parents.
+		// All borrowed routes have been consumed. Other leases remain intact.
+		path.Release()
+		durable := c.committer.DurableGeneration()
+		for _, ref := range c.retireRefScratch {
+			if ref.Generation <= durable {
+				c.cache.Invalidate(ref)
+			}
+		}
+	}
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline

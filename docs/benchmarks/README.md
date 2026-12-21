@@ -1306,3 +1306,28 @@ The latency samples overlap. A separate 4,096-commit pinned run used
 98 B/op. Its heap profile attributed 384 KiB to page-cache frame blocks.
 The directory grows on demand, so the cost depends on cache occupancy
 and how long readers retain old pages.
+
+### Reclaiming cache frames during pinned rewrites
+
+A snapshot keeps the physical pages for its generation alive. It does
+not need every intermediate version in RAM. After publishing a synchronous
+journal-backed columnar rewrite, the writer releases its own page leases
+and asks the cache to evict superseded, durable versions. Dirty pages and
+pages still in use stay resident. Reading an evicted version through an
+old snapshot can now require disk I/O. Disk reclamation still waits for
+the reader and recovery fences.
+
+Four alternating pairs of 512 commits on Linux arm64 tmpfs compared
+the same benchmarks against `5dcb62d03`. Results are medians.
+
+| Rows and readers | Earlier heap | New heap | Earlier time | New time |
+| --- | ---: | ---: | ---: | ---: |
+| 50, snapshot refreshed every 32 commits | 101.5 B/op | 6 B/op | 57.2 µs | 58.0 µs |
+| 50, no reader | 5 B/op | 5 B/op | 68.7 µs | 62.1 µs |
+| 1,024, no reader | 0 B/op | 0 B/op | 432 µs | 417 µs |
+
+The pinned samples ranged from 5 to 16 B/op. Timings overlapped.
+Repeating the 4,096-commit pinned profile reduced the measured heap
+from 98 to 2 B/op. The earlier 384 KiB of frame block growth disappeared.
+`TestColumnarPinnedCleanFrameReuse` verifies that the cache stays
+bounded during 24 replacements and the old row reloads from disk.
