@@ -145,9 +145,9 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		}
 	}
 	if !child && os.Getenv("VIBEDB_REPEAT_OPEN") != "" {
-		for range 2 {
+		for i := range 2 {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPublisherResumeProcessLoss$")
-			cmd.Env = append(os.Environ(), "VIBEDB_PUBLISHER_LOSS_TEST="+dir, "VIBEDB_OPEN_ONLY=1")
+			cmd.Env = append(os.Environ(), "VIBEDB_PUBLISHER_LOSS_TEST="+dir, "VIBEDB_OPEN_ONLY="+string(rune('1'+i)))
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatal(err, string(out))
 			}
@@ -171,6 +171,22 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	}
 	defer db.Close()
 	if child && os.Getenv("VIBEDB_OPEN_ONLY") != "" {
+		if os.Getenv("VIBEDB_REPEAT_WRITES") != "" {
+			first := 16
+			if os.Getenv("VIBEDB_OPEN_ONLY") == "1" {
+				execSQL(t, db, "UPDATE items SET kind='b' WHERE id=5")
+				execSQL(t, db, "DELETE FROM items WHERE id=6")
+			} else {
+				first = 24
+				execSQL(t, db, "UPDATE items SET kind='a' WHERE id=5")
+				execSQL(t, db, "INSERT INTO items (id,kind) VALUES (6,'a')")
+			}
+			for i := first; i < first+8; i++ {
+				if _, err := db.Exec(t.Context(), "INSERT INTO items (id,kind) VALUES (?,'a')", i); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 		os.Exit(0)
 	}
 	if child {
@@ -254,10 +270,30 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 			t.Fatal("lost recovered suffix", base, next)
 		}
 		count := 5
+		if os.Getenv("VIBEDB_REPEAT_WRITES") != "" {
+			count += 16
+		}
 		if early {
 			count++
 			if os.Getenv("VIBEDB_PUBLISHER_OVERWRITE") != "" {
 				count += 8
+			}
+		}
+		// The original journal stays live. Publish exactly one frame for
+		// each standalone commit, including writes across source restarts.
+		checkRows(t, root, next.String(), 4)
+		frames := count - 3
+		if os.Getenv("VIBEDB_REPEAT_WRITES") != "" {
+			frames += 4
+		}
+		for frame := 2; frame <= frames; frame++ {
+			prev := next
+			next = step(t, p)
+			if next.Base != base.Base || next.End <= prev.End {
+				t.Fatal("lost journal continuity", prev, next)
+			}
+			if frame == 4 && os.Getenv("VIBEDB_REPEAT_WRITES") != "" {
+				checkRows(t, root, next.String(), 3)
 			}
 		}
 		checkRows(t, root, next.String(), count)
@@ -1098,4 +1134,9 @@ func TestPublisherResumeRepeatedCrash(t *testing.T) {
 	t.Setenv("VIBEDB_REPEAT_OPEN", "1")
 	t.Run("row", TestPublisherResumeProcessLossOverwriteUnread)
 	t.Run("columnar", TestPublisherResumeProcessLossOverwriteUnreadColumnar)
+}
+
+func TestPublisherResumeRepeatedCrashWithWrites(t *testing.T) {
+	t.Setenv("VIBEDB_REPEAT_WRITES", "1")
+	TestPublisherResumeRepeatedCrash(t)
 }

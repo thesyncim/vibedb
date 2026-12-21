@@ -401,3 +401,11 @@ func (r *RecoveryJournal) BindReplayFold() { r.foldOnReplay = true }
 func (r *RecoveryJournal) IsReplayFold() bool {
 	return r.openedEnd != 0 && r.header.ImageProof != [32]byte{} && r.header.ImageProof == r.openedProof
 }
+
+// KeepReplayWindow leaves the accepted journal live for ordinary appends.
+func (r *RecoveryJournal) KeepReplayWindow() { r.foldOnReplay = false }
+
+// LiveReplayWindow is meaningful only during catalog open, before writers.
+func (r *RecoveryJournal) LiveReplayWindow() bool {
+	return r != nil && r.openedEnd != 0 && r.cursor == r.openedEnd
+}

@@ -265,49 +265,52 @@ records still prove the exact folded generation and sequence.
 
 ### Reconnect after a source crash
 
-Reopen the publisher as soon as possible. Writers can restart first. A
-checkpoint now saves a proof of the published records in each eligible
-journal. Recovery hashes the records it accepts at database open. On
-reconnect the publisher extends the checkpoint proof through its WAL and
-any unread records still on disk, then compares it with the opening hash.
-A mismatch forces a fresh seed. Older checkpoints still need the original
-bytes for verification.
+Writers can restart before the publisher. For standalone row and columnar
+commits, a matching retention index lets the source keep the original
+journal open through repeated crashes. Recovery validates and replays
+the records, then syncs the journal once before admitting writers. New
+commits append after the recovered records. No extra file or per-commit
+sync is required.
 
-For example, suppose commits 1–3 reached the publisher and commits 4–5
-reached only the database. On source restart, the retention index tells
-recovery which journal bytes to save before writers start. Even if new
-writes overwrite commits 4–5, the publisher can still send them once,
-followed by the newer writes. Recovery checks the combined history against
-the opening hash before publishing anything.
+Suppose commits 1–3 reached the publisher and commits 4–5 reached only
+the database. The source restarts, accepts commits 6–7 and crashes again.
+If the window stays live, the publisher can resume at 3 and send commits
+4–7 in order. Use `Next` for one restore position per standalone commit
+or `CatchUp` for a single position covering the backlog.
+
+This trades faster recovery and continued publication for replaying the
+window again on the next crash. It only applies when the durable root is
+still at the journal base and replay reconstructs the exact final generation
+without a pressure checkpoint. Conditional transactions and delta batches
+use the usual checkpoint and recycle path. The journal still rotates under
+normal capacity pressure.
+
+Compare catalog recovery for the same 16 standalone writes with
+`go test ./store/durable -run '^$' -bench '^BenchmarkPublisherReplayWindow$' -benchmem -benchtime=20x`.
+The benchmark times opening and replay, including durability barriers.
+It excludes SQL startup, retention index lookup, setup and teardown.
+
+#### When recovery recycles the journal
+
+Recovery may fold records into the durable root and reuse their space.
+An explicit checkpoint saves a proof of published records. On reconnect
+the publisher extends it through the WAL and unread records, then checks
+it against the proof from recovery. Older checkpoints need the original
+bytes. A mismatched proof requires a fresh seed.
 
 The source keeps one index for the latest seed. When copying a journal,
 recovery may retain up to 64 KiB of extra bytes per table. It discards
-that prefix before verifying the unread records. A running source still
-requires the exact checkpoint checksum to hand off a parked cursor.
-Without a matching index, writes can still overwrite published bytes. Overwriting an unread
-record then requires a fresh seed. A damaged index never prevents the
-database from opening.
+that prefix before verifying unread records. Small backlogs reuse buffers
+for 1 KiB of records and two window descriptors. Larger backlogs can spill
+to an unlinked file under the same limits as live splits. Acknowledging
+the recovered window or closing its tracker releases that file.
 
-This covers standalone row and columnar writes. Local columnar tables
-that replayed an atomic journal window keep using redo until the next
-cursor takes over. A physical rewrite without redo still needs a new seed.
-The proof adds no commit sync and changes no database file format.
-
-Recovery uses the same per-table memory budget as a live split. Small
-backlogs reuse buffers for 1 KiB of records and two window descriptors.
-Larger backlogs can spill to an unlinked file. Acknowledging the recovered
-window releases that file. Closing the tracker also releases it.
-
-If the source crashes again before accepting more writes, it can recover
-the same backlog on the next open. With a matching retention index,
-recovery scans the previous window up to the recorded sequence and
-checks the result against the proof saved at the first recovery. It can
-then preserve those rows before admitting new writers. This works across
-repeated opens while both journal headers and the records remain intact.
-
-The saved rows themselves belong to the running process. A crash after
-new writes overwrite unpublished rows, another rotation or a truncated
-journal can still require a fresh seed.
+If the source crashes again before accepting more writes, recovery can
+verify the previous window against the proof in the new header. Both
+headers and the records must remain intact. Once a recycled window is
+overwritten, only the running process has the saved rows. A further crash
+before publication can then require a fresh seed. A damaged or missing
+retention index never prevents the database from opening.
 
 ### Verify WAL after a checkpoint
 

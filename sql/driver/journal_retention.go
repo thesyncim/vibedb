@@ -76,10 +76,22 @@ func (c *JournalCursor) PinResume(p *JournalResume, key [32]byte) error {
 	return dbimage.Replace(filepath.Join(c.db.dataDir, retentionName), append(raw, sum[:]...))
 }
 
-func (d *database) preservePublisherWindows(opened []catalogTableOpen) {
-	block := imageblock.Borrow()
-	defer block.Release()
-	raw, err := dbimage.ReadInto(filepath.Join(d.dataDir, retentionName), retentionLimit, block[:])
+// Read at most once per catalog open, and only for a replay candidate.
+type startupRetention struct {
+	dir    string
+	loaded bool
+	block  *imageblock.Block
+	key    [32]byte
+	index  retentionIndex
+}
+
+func (s *startupRetention) load() {
+	if s.loaded {
+		return
+	}
+	s.loaded = true
+	s.block = imageblock.Borrow()
+	raw, err := dbimage.ReadInto(filepath.Join(s.dir, retentionName), retentionLimit, s.block[:])
 	if err != nil || len(raw) < 64+retentionEntry || (len(raw)-64)%retentionEntry != 0 {
 		return
 	}
@@ -91,22 +103,44 @@ func (d *database) preservePublisherWindows(opened []catalogTableOpen) {
 	if key == [32]byte{} {
 		return
 	}
-	index := retentionIndex(raw[32:n])
+	s.key = key
+	s.index = raw[32:n]
+}
+
+func (s *startupRetention) release() {
+	if s.block != nil {
+		s.block.Release()
+	}
+	*s = startupRetention{}
+}
+
+func (s *startupRetention) lookup(id [16]byte) []byte {
+	s.load()
+	index := s.index
+	i := sort.Search(index.Len(), func(i int) bool { return bytes.Compare(index.at(i)[:16], id[:]) >= 0 })
+	if i == index.Len() || [16]byte(index.at(i)[:16]) != id {
+		return nil
+	}
+	return index.at(i)
+}
+
+func (s *startupRetention) matches(id [16]byte, base, seq uint64) bool {
+	row := s.lookup(id)
+	return row != nil && binary.LittleEndian.Uint64(row[16:]) == base && binary.LittleEndian.Uint64(row[24:]) == seq
+}
+
+func (s *startupRetention) preservePublisherWindows(opened []catalogTableOpen) {
 	for _, entry := range opened {
 		if entry.table == nil || !entry.table.collection.CanRecoverFold() {
 			continue
 		}
 		t := entry.table.collection
 		h := t.ImagePosition().Header
-		i := sort.Search(index.Len(), func(i int) bool { return bytes.Compare(index.at(i)[:16], h.JournalID[:]) >= 0 })
-		if i == index.Len() {
+		row := s.lookup(h.JournalID)
+		if row == nil {
 			continue
 		}
-		row := index.at(i)
-		if [16]byte(row[:16]) != h.JournalID {
-			continue
-		}
-		t.PreserveImageFold(key, binary.LittleEndian.Uint64(row[16:]), binary.LittleEndian.Uint64(row[24:]), binary.LittleEndian.Uint64(row[32:]))
+		t.PreserveImageFold(s.key, binary.LittleEndian.Uint64(row[16:]), binary.LittleEndian.Uint64(row[24:]), binary.LittleEndian.Uint64(row[32:]))
 		if t.HasRecoveredImage() && entry.table.isColumnar() {
 			entry.table.columnarCursors.Or(keepColumnarRedo)
 		}

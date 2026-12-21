@@ -55,6 +55,9 @@ type databaseTxnRecovery struct {
 type TransactionTableOpen struct {
 	File    *os.File
 	Options Options
+	// RetainJournal is an optional startup hint for a local publisher.
+	// It cannot bypass replay, affect transaction decisions or pin capacity.
+	RetainJournal func(id [16]byte, base, sequence uint64) bool
 }
 
 // checkpointGroupGenericCatalogAfterPrecheckHook is a package-test seam for
@@ -159,7 +162,7 @@ func OpenTablesWithTransactions(
 		seenStores[collection.storeID] = i
 	}
 	if err := preflightAndReplayDatabaseTxnRecovery(
-		recovery, collections,
+		recovery, collections, requests,
 	); err != nil {
 		return abort(collections, err)
 	}
@@ -230,7 +233,7 @@ func validateTransactionTableRequests(
 // been validated against the complete opened catalog.
 func preflightAndReplayDatabaseTxnRecovery(
 	recovery *databaseTxnRecovery,
-	collections []*Table,
+	collections []*Table, requests []TransactionTableOpen,
 ) error {
 	if recovery == nil {
 		return nil
@@ -265,7 +268,7 @@ func preflightAndReplayDatabaseTxnRecovery(
 			return err
 		}
 	}
-	for _, c := range collections {
+	for i, c := range collections {
 		if c == nil || !c.journalEnabled() {
 			continue
 		}
@@ -285,8 +288,13 @@ func preflightAndReplayDatabaseTxnRecovery(
 			)
 			epoch = recovery.decisions.Epoch()
 		}
-		if err := c.replayRecoveryJournalResolvedLocked(
-			rootGeneration, resolve, epoch,
+		keep := false
+		if i < len(requests) && requests[i].RetainJournal != nil && c.journal.Cursor() != 0 && rootGeneration == c.journal.BaseGeneration() {
+			h := c.journal.Header()
+			keep = requests[i].RetainJournal(h.JournalID, h.BaseGeneration, h.BaseSequence)
+		}
+		if err := c.replayRecoveryJournalResolvedPolicyLocked(
+			rootGeneration, resolve, epoch, false, keep,
 		); err != nil {
 			return err
 		}

@@ -352,7 +352,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		return nil, abortDatabaseOpen(d, txnRecovery, err)
 	}
 	if err := preflightAndReplayDatabaseTxnRecovery(
-		txnRecovery, opened,
+		txnRecovery, opened, nil,
 	); err != nil {
 		return nil, abortDatabaseOpen(d, txnRecovery, err)
 	}

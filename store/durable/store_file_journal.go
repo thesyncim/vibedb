@@ -851,7 +851,7 @@ func (c *Table) replayRecoveryJournalResolvedLocked(
 	markerEpoch uint64,
 ) error {
 	return c.replayRecoveryJournalResolvedPolicyLocked(
-		rootGeneration, resolve, markerEpoch, false,
+		rootGeneration, resolve, markerEpoch, false, false,
 	)
 }
 
@@ -861,7 +861,7 @@ func (c *Table) replayRecoveryJournalCertifiedPrefixLocked(
 	markerEpoch uint64,
 ) error {
 	return c.replayRecoveryJournalResolvedPolicyLocked(
-		rootGeneration, resolve, markerEpoch, true,
+		rootGeneration, resolve, markerEpoch, true, false,
 	)
 }
 
@@ -869,7 +869,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
-	certifiedPrefix bool,
+	certifiedPrefix, keep bool,
 ) error {
 	c.journalReplaying = true
 	defer func() { c.journalReplaying = false }()
@@ -899,6 +899,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// pressure-checkpointed the table.
 	if err := c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
 		if rec.Kind == storeio.RecoveryRecordKindDeltaBatch {
+			keep = false
 			if certifiedPrefix {
 				return fmt.Errorf(
 					"%w: certified-prefix journal contains a delta record",
@@ -925,6 +926,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			logicalGeneration = rec.Generation
 			return nil
 		}
+		keep = false
 		if resolve == nil {
 			return ErrTableInDoubt
 		}
@@ -1217,6 +1219,19 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	})
 	if err != nil {
 		return err
+	}
+	// Only retain a complete standalone window with an untouched root.
+	// Replay has reconstructed the same logical state as the normal write
+	// path. The next append can continue at the validated durable tail.
+	if keep && c.syncJournalLane() && c.committer.DurableGeneration() == rootGeneration &&
+		c.Generation() == logicalGeneration && logicalGeneration == c.journal.LiveEndGeneration() {
+		// Open may have accepted a complete record left in the OS cache
+		// before its writer synced. Fence the window before exposing it.
+		if err := c.journal.Sync(c.journalPowerSafe); err != nil {
+			return err
+		}
+		c.journal.KeepReplayWindow()
+		return nil
 	}
 	// Cursor was non-zero on entry, so Replay validated at least one record.
 	// Fold and recycle even when every delta entry was already covered or every

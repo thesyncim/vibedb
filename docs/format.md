@@ -473,7 +473,8 @@ Decode only from the verified checkpoint offset. Entries are sorted by
 journal ID. The last 32 bytes are SHA-256 over all preceding bytes.
 
 A single table costs 104 bytes. The reader rejects files larger than
-4 MiB. The index is a hint for copying records before reuse. Only verified
+4 MiB. A matching journal ID, base generation and base sequence let recovery
+keep an eligible standalone window live or copy records before reuse. Only verified
 journal records and publisher proofs can authorize replay. See
 [reconnecting after a crash](design/live-snapshots.md#reconnect-after-a-source-crash).
 

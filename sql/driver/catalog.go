@@ -1292,6 +1292,17 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			SealedCapacity: true, PortableCapacity: true,
 		}
 	}
+	var retention startupRetention
+	defer retention.release()
+	if d.catalog.ReplicatedApply == nil && d.catalog.ReplicatedShardStore == nil && len(requests) > 0 {
+		retention.dir = d.dataDir
+		match := retention.matches
+		for i := range requests {
+			if opened[i].table != nil {
+				requests[i].RetainJournal = match
+			}
+		}
+	}
 	var collections []*durable.Table
 	var txnLog *durable.TxnLog
 	var checkpointGroup *durable.CheckpointGroup
@@ -1396,15 +1407,15 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		entry.table.collection = collection
 		// After a crash the publisher may reconnect after ordinary SQL
 		// writers. Preserve the journal path for recovered columnar redo.
-		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil && collection.CanRecoverFold() {
-			recoveredImage = true
-			if entry.table.isColumnar() && collection.HasRecoveredImage() {
+		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil {
+			recoveredImage = recoveredImage || collection.CanRecoverFold()
+			if entry.table.isColumnar() && (collection.HasRecoveredImage() || collection.LiveReplayWindow()) {
 				entry.table.columnarCursors.Or(keepColumnarRedo)
 			}
 		}
 	}
-	if recoveredImage {
-		d.preservePublisherWindows(opened)
+	if recoveredImage && retention.dir != "" {
+		retention.preservePublisherWindows(opened)
 	}
 	d.txnLog = txnLog
 	d.checkpointGroup = checkpointGroup

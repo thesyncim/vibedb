@@ -191,3 +191,6 @@ func (t *Table) PreserveImageFold(key [32]byte, base, seq, offset uint64) {
 	}
 	s.Close()
 }
+
+// LiveReplayWindow reports replayed redo still available to a publisher at open.
+func (t *Table) LiveReplayWindow() bool { return t.journal.LiveReplayWindow() }
