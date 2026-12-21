@@ -502,9 +502,14 @@ window's base generation and base sequence. The second pair gives its
 start and exclusive end offsets in the record area. The last pair gives
 the generation and next sequence at the end of the window.
 
-The concatenated record ranges follow the descriptors. Together they
-occupy at most 1 MiB including descriptors. The final 32 bytes are SHA-256
-of all preceding bytes. The checksum detects damage. To authorize replay,
+The concatenated record ranges follow the descriptors. The final 32 bytes
+are SHA-256 of all preceding bytes. Writers store at most 45,043 sectors
+of 512 bytes of record data. When descriptors and records exceed 1 MiB,
+readers stream the records to scratch and allow at most 20,480 descriptors.
+The byte layout stays the same. Older readers limited to 1 MiB of descriptors
+and records may need a fresh seed for a larger archive.
+
+The checksum detects damage. To authorize replay,
 the publisher must also match the checkpoint, validate record sequences
 and generations, and reconstruct the live journal proof.
 

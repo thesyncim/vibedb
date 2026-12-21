@@ -253,8 +253,9 @@ Another publisher replacing the tracker or closing the source table
 releases it. A cursor that never called `Checkpoint` releases its tracker
 on close.
 
-The temporary history belongs to the running source process. It cannot
-replace a backup or survive a source crash.
+Temporary spill files disappear when the source process exits. Recovery
+can still use the journal and any [split archive](../format.md#split-archive)
+written after a previous restart. Keep a separate backup.
 
 ### Verify the restart
 
@@ -415,9 +416,15 @@ records against the new header’s proof. It replaces the archive before
 admitting writers. This repair requires an empty new window and intact
 records from the prior window.
 
-The archive holds up to 1 MiB of records and window descriptors per table.
-More than one missing rotation, overwritten records, a spill beyond that
-budget or a failed archive write can still require a fresh seed. The table
+The archive can hold up to one journal window of records per table
+(45,043 sectors of 512 bytes, about 22 MiB). Above the 1 MiB memory
+budget, the source streams the retained records in 64 KiB chunks.
+A restart copies them into a new unlinked scratch file and verifies
+the entire checksum before use. Allow disk space for the scratch file,
+the previous archive and its replacement during rotation.
+
+More than one missing rotation, overwritten records, an oversized backlog
+or a failed archive write can still require a fresh seed. The table
 recovers independently.
 
 An adaptive journal keeps its grown capacity when shrinking at a split
@@ -451,7 +458,7 @@ fails the open.
 | A stale checkpoint cannot claim a newer backlog. | `TestPublisherResumeOfflineStaleCheckpoint` |
 | One checkpoint survives repeated splits and two publisher restarts, including a backlog in one frame. | `TestPublisherResumeMultipleRotations` |
 | A split overwrites the saved prefix and a later write arrives while the publisher is closed. | `TestPublisherResumeOverwrittenSplit` |
-| The source exits at a columnar split, restarts, accepts 7,808 more rows and exits again. Reconnect delivers the backlog once on the same seed and checkpoint removes the archive. | `TestPublisherResumeCrashAcrossColumnarSplit` |
+| The source exits at a columnar split, restarts, accepts 26,624 more rows and exits again. Reconnect delivers the backlog once on the same seed and checkpoint removes the archive. | `TestPublisherResumeCrashAcrossColumnarSplit` |
 | Restart after a columnar split preserves historical cuts and delivers a pending transaction once. | `TestPublisherResumeTranslated` |
 | A missing participant cannot advance the saved cut. | `TestPublisherResumeMissingParticipant` |
 | A save from a file, memory or remote source restores with the same rows, and a save inside an open transaction fails and leaves `CURRENT` unchanged. | `TestSnapshotLive` in [live_test.go](../../snapshot/live_test.go) |

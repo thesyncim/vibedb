@@ -1212,6 +1212,8 @@ func TestPublisherResumeTransactionCrashes(t *testing.T) {
 	}
 }
 
+const restartBacklog = 26624
+
 func TestPublisherResumeCrashAcrossColumnarSplit(t *testing.T) {
 	if os.Getenv("VIBEDB_CRASH_SPLIT_DIR") != "" {
 		resumeAcrossColumnarSplit(t, 0, false)
@@ -1219,7 +1221,7 @@ func TestPublisherResumeCrashAcrossColumnarSplit(t *testing.T) {
 	}
 	t.Run("immediate", func(t *testing.T) { resumeAcrossColumnarSplit(t, 0, false) })
 	t.Run("writers-first", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808, false) })
-	t.Run("second-crash", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808, true) })
+	t.Run("second-crash", func(t *testing.T) { resumeAcrossColumnarSplit(t, restartBacklog, true) })
 }
 
 func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
@@ -1248,7 +1250,7 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 	defer db.Close()
 	writer := os.Getenv("VIBEDB_SPLIT_WRITER") == "1"
 	if writer {
-		ahead = 7808
+		ahead = restartBacklog
 	}
 	if child && !writer {
 		execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
@@ -1304,6 +1306,9 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 		files, err := filepath.Glob(filepath.Join(dir, "db.tables", "*.vjc.vsplit"))
 		if err != nil || len(files) != 1 {
 			t.Fatal("missing recovery file", files, err)
+		}
+		if info, err := os.Stat(files[0]); err != nil || info.Size() <= storeio.SplitArchiveLimit {
+			t.Fatal("expected spilled restart", info, err)
 		}
 		if err = p.Checkpoint(t.Context()); err != nil {
 			t.Fatal(err)

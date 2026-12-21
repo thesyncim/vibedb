@@ -127,7 +127,7 @@ func BenchmarkPublisherSplitArchive(b *testing.B) {
 			table.saveSplitArchive(&parked[i])
 			i ^= 1
 		}
-		raw := table.splitArchive()
+		raw, _ := table.splitArchive(nil)
 		if _, _, ok := storeio.SplitArchiveBase(raw, r.Header()); !ok || raw[8] != byte((i^1)+1) {
 			b.Fatal("archive missing")
 		}
@@ -144,10 +144,162 @@ func BenchmarkPublisherSplitArchive(b *testing.B) {
 	b.Run("read", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			raw := table.splitArchive()
+			raw, _ := table.splitArchive(nil)
 			if _, _, ok := storeio.SplitArchiveBase(raw, r.Header()); !ok {
 				b.Fatal("invalid")
 			}
 		}
 	})
+}
+
+func spilledArchiveFixture(t testing.TB) (*Table, storeio.RecoveryPosition, [32]byte) {
+	t.Helper()
+	table, p := splitArchiveFixture(t)
+	key := [32]byte{1}
+	if !table.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
+		t.Fatal("initial retention")
+	}
+	s := table.imageSplit.Load()
+	t.Cleanup(s.Close)
+	j := table.journal
+	entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("late"), Value: make([]byte, 48<<10)}}
+	for range 3 {
+		for range 12 {
+			if _, err := j.AppendBatch(j.LiveEndGeneration()+1, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := j.Sync(false); err != nil {
+			t.Fatal(err)
+		}
+		gen := j.LiveEndGeneration()
+		s.Capture(j, gen)
+		if err := j.Recycle(gen+1, false); err != nil {
+			t.Fatal(err)
+		}
+		table.confirmImageSplit(s, gen+1)
+	}
+	info, err := os.Stat(table.file.Name() + SplitArchiveSuffix)
+	if err != nil || info.Size() <= storeio.SplitArchiveLimit {
+		t.Fatal("expected spilled history", info, err)
+	}
+	return table, p, key
+}
+
+func TestPublisherSpilledArchive(t *testing.T) {
+	table, p, key := spilledArchiveFixture(t)
+	j := table.journal
+	if b, q, ok := table.splitArchiveBase(j.Header()); !ok || b != p.Header.BaseGeneration || q != p.Header.BaseSequence {
+		t.Fatal("missing startup hint")
+	}
+	restored := Table{file: table.file, journal: j}
+	if !restored.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
+		t.Fatal("missing history")
+	}
+	s := restored.imageSplit.Load()
+	defer s.Close()
+	var buf [64 << 10]byte
+	if !s.HasArchiveSpill() || !s.Claim(key, key) || !s.RecoverRotation(j, p, p.PendingRotation(j.Header(), [32]byte{}), buf[:]) {
+		t.Fatal("invalid spilled proof")
+	}
+	path := table.file.Name() + SplitArchiveSuffix
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.WriteAt([]byte{0xff}, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	damaged := Table{file: table.file, journal: j}
+	if _, _, ok := damaged.splitArchiveBase(j.Header()); ok || damaged.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
+		t.Fatal("corrupt archive accepted")
+	}
+	s.Acknowledge(j.Position())
+	restored.ReleaseSplitArchive(s, j.Header().BaseGeneration)
+	if _, err = os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("archive not removed", err)
+	}
+}
+
+func BenchmarkPublisherSpilledArchive(b *testing.B) {
+	table, p, key := spilledArchiveFixture(b)
+	// Keep the original file open so its inode cannot be reused between iterations.
+	original, err := os.Open(table.file.Name() + SplitArchiveSuffix)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer original.Close()
+	info, err := original.Stat()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("save", func(b *testing.B) {
+		b.SetBytes(info.Size())
+		b.ReportAllocs()
+		s := table.imageSplit.Load()
+		for b.Loop() {
+			table.saveSplitArchive(s)
+		}
+		after, err := os.Stat(table.file.Name() + SplitArchiveSuffix)
+		if err != nil || os.SameFile(info, after) || after.Size() != info.Size() {
+			b.Fatal("no replacement", err)
+		}
+	})
+	b.Run("restore", func(b *testing.B) {
+		b.SetBytes(info.Size())
+		b.ReportAllocs()
+		for b.Loop() {
+			var s storeio.ImageSplit
+			ok, current := table.loadSplitArchive(&s, key, p.Header.BaseGeneration, p.Header.BaseSequence, 0)
+			if !ok || !current {
+				b.Fatal("failed restore")
+			}
+			s.Close()
+		}
+	})
+}
+
+func TestPublisherSpilledArchiveRepair(t *testing.T) {
+	table, p, key := spilledArchiveFixture(t)
+	j := table.journal
+	s := table.imageSplit.Load()
+	if _, err := j.AppendBatch(j.LiveEndGeneration()+1, []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("next"), Value: []byte("x")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	gen := j.LiveEndGeneration()
+	s.Capture(j, gen)
+	if err := j.Recycle(gen+1, false); err != nil {
+		t.Fatal(err)
+	}
+	path := table.file.Name()
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r, err := storeio.OpenRecoveryJournal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	next := Table{file: f, journal: r}
+	if !next.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
+		t.Fatal("lost spill")
+	}
+	recovered := next.imageSplit.Load()
+	defer recovered.Close()
+	if _, _, ok := next.splitArchiveBase(r.Header()); !ok {
+		t.Fatal("archive not repaired")
+	}
+	var buf [64 << 10]byte
+	if !recovered.RecoverRotation(r, p, p.PendingRotation(r.Header(), [32]byte{}), buf[:]) {
+		t.Fatal("broken proof")
+	}
 }

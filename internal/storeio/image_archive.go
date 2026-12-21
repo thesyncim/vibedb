@@ -7,9 +7,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
-// SplitArchiveLimit bounds a restart aid to the in-memory retention
-// budget plus its envelope. Spilled histories remain process-local.
+// SplitArchiveLimit is the largest archive decoded entirely in memory.
+// Larger files use the same format and stream the record payload.
 const SplitArchiveLimit = splitRetentionBytes + archiveHeader + sha256.Size
+
+// SplitArchiveFileLimit also accommodates a complete scratch ring.
+const SplitArchiveFileLimit = SplitArchiveLimit + MaxImageDelta
 const archiveHeader = 120
 
 // AppendSplitArchive runs under the table writer gate. Only a parked
@@ -17,7 +20,7 @@ const archiveHeader = 120
 func (s *ImageSplit) AppendSplitArchive(dst []byte, h RecoveryJournalHeader) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.startup || s.parked == [32]byte{} || len(s.windows) == 0 || s.file != nil || s.confirmed != h.BaseGeneration || h.ImageProof == [32]byte{} || s.anchor.proof != h.ImageProof {
+	if s.file != nil || !s.archiveReady(h) {
 		return nil
 	}
 	size := archiveHeader + len(s.windows)*48 + len(s.raw) + sha256.Size
@@ -27,6 +30,18 @@ func (s *ImageSplit) AppendSplitArchive(dst []byte, h RecoveryJournalHeader) []b
 	if cap(dst) < size {
 		dst = make([]byte, 0, size)
 	}
+	dst = s.archivePrefix(dst, h)
+	dst = append(dst, s.raw...)
+	sum := sha256.Sum256(dst)
+	return append(dst, sum[:]...)
+}
+
+func (s *ImageSplit) archiveReady(h RecoveryJournalHeader) bool {
+	return !s.closed && s.startup && s.parked != [32]byte{} && len(s.windows) > 0 &&
+		s.confirmed == h.BaseGeneration && h.ImageProof != [32]byte{} && s.anchor.proof == h.ImageProof
+}
+
+func (s *ImageSplit) archivePrefix(dst []byte, h RecoveryJournalHeader) []byte {
 	s.archive.Store(true)
 	dst = append(dst[:0], "VSP1"...)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.windows)))
@@ -41,23 +56,28 @@ func (s *ImageSplit) AppendSplitArchive(dst []byte, h RecoveryJournalHeader) []b
 			dst = binary.LittleEndian.AppendUint64(dst, v)
 		}
 	}
-	dst = append(dst, s.raw...)
-	sum := sha256.Sum256(dst)
-	return append(dst, sum[:]...)
+	return dst
 }
 
 // SplitArchiveBase is a retention hint only. The caller must still
 // perform normal journal recovery, including all transaction decisions.
 func SplitArchiveBase(raw []byte, h RecoveryJournalHeader) (uint64, uint64, bool) {
-	if len(raw) < archiveHeader+48+sha256.Size || len(raw) > SplitArchiveLimit || string(raw[:4]) != "VSP1" ||
-		[16]byte(raw[40:56]) != h.StoreID || [16]byte(raw[56:72]) != h.JournalID ||
-		binary.LittleEndian.Uint64(raw[72:]) != h.BaseGeneration || binary.LittleEndian.Uint64(raw[80:]) != h.BaseSequence ||
-		h.ImageProof == [32]byte{} || [32]byte(raw[88:120]) != h.ImageProof {
+	if len(raw) < archiveHeader+48+sha256.Size || len(raw) > SplitArchiveLimit {
 		return 0, 0, false
 	}
 	n := len(raw) - 32
 	count := binary.LittleEndian.Uint32(raw[4:])
 	if count == 0 || count > uint32((n-archiveHeader)/48) || sha256.Sum256(raw[:n]) != [32]byte(raw[n:]) {
+		return 0, 0, false
+	}
+	return archiveBase(raw, h)
+}
+
+func archiveBase(raw []byte, h RecoveryJournalHeader) (uint64, uint64, bool) {
+	if len(raw) < archiveHeader+48 || string(raw[:4]) != "VSP1" ||
+		[16]byte(raw[40:56]) != h.StoreID || [16]byte(raw[56:72]) != h.JournalID ||
+		binary.LittleEndian.Uint64(raw[72:]) != h.BaseGeneration || binary.LittleEndian.Uint64(raw[80:]) != h.BaseSequence ||
+		h.ImageProof == [32]byte{} || [32]byte(raw[88:120]) != h.ImageProof {
 		return 0, 0, false
 	}
 	return binary.LittleEndian.Uint64(raw[archiveHeader:]), binary.LittleEndian.Uint64(raw[archiveHeader+8:]), true
@@ -72,7 +92,15 @@ func (s *ImageSplit) RestoreSplitArchive(raw []byte, h RecoveryJournalHeader, ke
 	}
 	count := int(binary.LittleEndian.Uint32(raw[4:]))
 	payload := raw[archiveHeader+count*48 : len(raw)-32]
-	left := uint64(len(payload))
+	if !s.restoreWindows(raw, h, count, len(payload)) {
+		return false
+	}
+	s.raw = payload[:len(payload):len(payload)]
+	return true
+}
+
+func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, size int) bool {
+	left := uint64(size)
 	var windows []splitWindow
 	var slot *firstWindows
 	if count <= len(firstWindows{}) {
@@ -105,13 +133,12 @@ func (s *ImageSplit) RestoreSplitArchive(raw []byte, h RecoveryJournalHeader, ke
 	}
 	slot = nil
 	s.windows = windows
-	s.raw = payload[:len(payload):len(payload)]
 	s.confirmed = h.BaseGeneration
 	s.through = h.BaseGeneration
 	s.anchor = imageAnchor{position: h.windowStart(), proof: h.ImageProof}
 	s.startup = true
 	s.archive.Store(true)
-	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: b}, Offset: windows[0].start})
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: windows[0].base}, Offset: windows[0].start})
 	s.reclaimable.Store(true)
 	return true
 }
@@ -138,6 +165,10 @@ func (s *ImageSplit) RecoverSplitArchive(raw []byte, r *RecoveryJournal, key [32
 	if !ok || !s.RestoreSplitArchive(raw, prior, key, base, seq) {
 		return false
 	}
+	return s.extendArchive(r, prior)
+}
+
+func (s *ImageSplit) extendArchive(r *RecoveryJournal, prior RecoveryJournalHeader) bool {
 	block := imageblock.Borrow()
 	defer block.Release()
 	return s.retainRotation(r, prior.windowStart(), prior.ImageProof, block[:])

@@ -140,3 +140,16 @@ func Digest(path string, buf []byte) ([32]byte, error) {
 	h.Sum(sum[:0])
 	return sum, unix.Close(fd)
 }
+
+// OpenRegular opens a bounded, seekable file for streaming recovery.
+func OpenRegular(path string, max int) (*os.File, int, error) {
+	fd, size, err := openRegular(path, unix.O_NOFOLLOW)
+	if err != nil {
+		return nil, 0, err
+	}
+	if size <= 0 || size > int64(max) {
+		unix.Close(fd)
+		return nil, 0, ErrInvalidFile
+	}
+	return os.NewFile(uintptr(fd), path), int(size), nil
+}

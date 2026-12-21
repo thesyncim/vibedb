@@ -138,3 +138,29 @@ func TestMetadataScratchAndDigest(t *testing.T) {
 		t.Fatal("hashed symlink")
 	}
 }
+
+func TestReplaceStreamFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "archive")
+	if err := Replace(path, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("source truncated")
+	err := ReplaceStream(path, func(f *os.File) error {
+		if _, err := f.Write([]byte("partial")); err != nil {
+			return err
+		}
+		return failed
+	})
+	if !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatal("temporary replacement leaked", entries, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "original" {
+		t.Fatal("prior archive lost", err)
+	}
+}

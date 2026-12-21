@@ -53,3 +53,20 @@ func IsRegular(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode().IsRegular()
 }
+
+// OpenRegular opens a bounded, seekable file for streaming recovery.
+func OpenRegular(path string, max int) (*os.File, int, error) {
+	if !IsRegular(path) {
+		return nil, 0, ErrInvalidFile
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(max) {
+		f.Close()
+		return nil, 0, errors.Join(err, ErrInvalidFile)
+	}
+	return f, int(info.Size()), nil
+}

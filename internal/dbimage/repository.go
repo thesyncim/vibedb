@@ -80,6 +80,12 @@ func Replace(path string, raw []byte) error {
 	if len(raw) > 0 && len(raw) <= 4<<20 && sameFileBytes(path, raw) {
 		return nil
 	}
+	return ReplaceStream(path, func(f *os.File) error { _, err := f.Write(raw); return err })
+}
+
+// ReplaceStream publishes a complete file after the writer and file sync
+// succeed. Failed writes leave the previous version reachable.
+func ReplaceStream(path string, write func(*os.File) error) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".table-provision-*")
 	if err != nil {
 		return err
@@ -89,8 +95,10 @@ func Replace(path string, raw []byte) error {
 			_ = os.Remove(file.Name())
 		}
 	}()
-	_, writeErr := file.Write(raw)
-	err = errors.Join(writeErr, file.Sync(), file.Close())
+	if err := write(file); err != nil {
+		return errors.Join(err, file.Close())
+	}
+	err = errors.Join(file.Sync(), file.Close())
 	if err != nil {
 		return err
 	}
