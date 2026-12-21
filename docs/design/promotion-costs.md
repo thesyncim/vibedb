@@ -856,3 +856,29 @@ allocation profile of 5,000 small restores attributed the remaining
 384-byte allocation to the fresh tracker itself. A writer can hold a
 reference after close, so its identity cannot safely be recycled merely
 because the publisher released it.
+
+### Restarting after many small extensions
+
+File recovery reads ahead in 64 KiB blocks. When a chain contains
+small payloads, restore borrows a second 64 KiB block to combine writes
+to private scratch. Only complete, checksum-verified frames count toward
+the recovered length. A failed final write rejects the restore.
+
+The table reports median times from three paired runs of 40 operations
+per build on an M4 Max with two Go processors. The baseline was
+`ac6399792`. `BenchmarkSmallFrameArchive` uses 2,048 frames with
+one 512-byte sector each. `BenchmarkSplitBacklogArchive` uses one
+frame containing 30,720 descriptors.
+
+| Archive and operation | Before | After | Median heap B/op before → after |
+| --- | ---: | ---: | ---: |
+| Many frames, position check | 3.437 ms | 0.585 ms | 0 → 0 |
+| Many frames, restore | 7.645 ms | 0.944 ms | 131,621 → 133,259 |
+| One frame, position check | 0.857 ms | 0.929 ms | 0 → 0 |
+| One frame, restore | 1.177 ms | 1.182 ms | 983,584 → 983,584 |
+
+The extra output block costs about 1,638 bytes per operation when its
+first allocation is spread across 40 restores. The many-frame restore
+still averaged 13 allocations per operation. The single-frame position
+check was slower in this sample. These timings exclude journal replay
+and RF3 startup.
