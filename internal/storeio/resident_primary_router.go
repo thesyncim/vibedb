@@ -42,6 +42,9 @@ type ResidentPrimaryRouter struct {
 	// this tablet. Other structural operations share cells with older trees.
 	replacedAt     uint64
 	replacedTablet uint32
+	// The serialized writer can retain one displaced image. Only the
+	// replaced tablet differs. All other cells are shared between the two.
+	previous *ResidentPrimaryRouter
 }
 
 // buildSearchKeys remains a staging-fixture compatibility hook. The
@@ -794,13 +797,32 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 	return next, nil
 }
 
-// TabletPrivateSince returns the generation that detached all routing
+// TabletPrivateSince is writer-only. It returns the generation that detached all routing
 // cells of this tablet from older trees. Zero means no such proof.
 func (r *ResidentPrimaryRouter) TabletPrivateSince(tablet uint32) uint64 {
 	if r == nil || r.replacedTablet != tablet {
 		return 0
 	}
 	return r.replacedAt
+}
+
+// PreviousTabletRouter is writer-only. The caller must fence readers of
+// the displaced image before publishing changes to it.
+func (r *ResidentPrimaryRouter) PreviousTabletRouter(tablet uint32) *ResidentPrimaryRouter {
+	if r.TabletPrivateSince(tablet) == 0 {
+		return nil
+	}
+	return r.previous
+}
+
+// RotateTabletRouter installs a single-tablet replacement with unchanged
+// boundaries. Call only after admission, while snapshot acquisition is
+// fenced. Sever the old link first so rotations never form a chain.
+func (r *ResidentPrimaryRouter) RotateTabletRouter(old *ResidentPrimaryRouter, tablet uint32) {
+	old.previous = nil
+	r.previous = old
+	r.replacedAt = r.Generation()
+	r.replacedTablet = tablet
 }
 
 func residentTabletLocalCount(set *residentTabletLocalSet) int {

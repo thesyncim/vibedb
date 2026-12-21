@@ -2196,3 +2196,70 @@ func TestColumnarPinnedRouterGenerations(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarPinnedRouterRotation(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "rotate.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	for i := range 12 {
+		keys, b := buildColumnarTestBatch(i*1024, 1024)
+		err := table.PutColumnarBatch(keys, b)
+		columnbatch.PutBatch(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := table.primaryRouter.Load()
+	if original.Len() < 3 {
+		t.Fatalf("fixture has only %d leaves", original.Len())
+	}
+	ids := [2]int{0, 12287}
+	want := [2]int64{1, 288}
+	var snap Snapshot
+	defer snap.Close()
+	dst := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(dst)
+	var alternate *storeio.ResidentPrimaryRouter
+	for round := range 6 {
+		if err := table.SnapshotInto(&snap); err != nil {
+			t.Fatal(err)
+		}
+		pinned := snap.primaryRouter
+		before := want
+		// Reuse a router that missed both edits from the previous round.
+		// The second leaf must be current even before this round edits it.
+		for i, id := range ids {
+			keys, b := buildColumnarTestBatch(id, 1)
+			want[i]++
+			b.Cols[1].I64[0] = want[i]
+			err := table.PutColumnarBatch(keys, b)
+			columnbatch.PutBatch(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := table.primaryRouter.Load()
+			if round == 0 && i == 0 {
+				alternate = live
+			}
+			if live == pinned || (round%2 == 0 && live != alternate) || (round%2 == 1 && live != original) {
+				t.Fatalf("unexpected router at round %d edit %d", round, i)
+			}
+			if pinned.Generation() != snap.Generation() {
+				t.Fatal("modified pinned router")
+			}
+			for j, probe := range ids {
+				key := []byte(fmt.Sprintf("row:%08d", probe))
+				if found, err := table.GetColumnarInto(key, []int{1}, dst); err != nil || !found || dst.Cols[0].Int64(0) != want[j] {
+					t.Fatalf("live row %d round %d edit %d: %v", probe, round, i, err)
+				}
+				if found, err := snap.GetColumnarInto(key, []int{1}, dst); err != nil || !found || dst.Cols[0].Int64(0) != before[j] {
+					t.Fatalf("snapshot row %d round %d edit %d: %v", probe, round, i, err)
+				}
+			}
+		}
+	}
+}

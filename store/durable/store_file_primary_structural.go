@@ -868,6 +868,18 @@ func (c *Table) columnarRoutesPrivate(tablet uint32) bool {
 	return since != 0 && !c.leases.AnyAtOrAfter(since)
 }
 
+// A previous router stopped being visible when the current router was
+// installed. Only leases older than that installation can retain it. Direct
+// reads can have an unconfirmed pin, so any active epoch vetoes rotation.
+func (c *Table) previousColumnarRouter(tablet uint32) *storeio.ResidentPrimaryRouter {
+	current := c.primaryRouter.Load()
+	previous := current.PreviousTabletRouter(tablet)
+	if previous == nil || c.readEpochs.AnyActive() || c.leases.Minimum(current.Generation()) < current.TabletPrivateSince(tablet) {
+		return nil
+	}
+	return previous
+}
+
 func (c *Table) commitPrimaryStructuralWithCountDelta(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
@@ -961,11 +973,22 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		return ErrPrimaryMacroSplitRequired
 	}
 	var updates storeio.TabletUpdates
-	var reuse bool
-	if !isLocalized && macro == nil && edits != nil && (!c.anyActiveReaders() || c.columnarRoutesPrivate(tabletID)) {
-		updates, reuse = edits.prepare(c.primaryRouter.Load(), tabletID, generation)
+	var stable, reuse, rotate bool
+	if !isLocalized && macro == nil && edits != nil {
+		updates, stable = edits.prepare(c.primaryRouter.Load(), tabletID, generation)
+		reuse = stable && (!c.anyActiveReaders() || c.columnarRoutesPrivate(tabletID))
+		if stable && !reuse && c.syncJournalLane() {
+			if previous := c.previousColumnarRouter(tabletID); previous != nil {
+				// The spare may be several rewrites behind. Validate and refresh
+				// every handle, even when this particular edit was sparse.
+				updates, rotate = previous.PrepareTabletUpdates(tabletID, finalLeaves, generation)
+				if rotate {
+					nextRouter = previous
+				}
+			}
+		}
 	}
-	if !isLocalized && !reuse {
+	if !isLocalized && !reuse && !rotate {
 		tablets := []storeio.ResidentPrimaryTabletReplacement{{
 			TabletID: tabletID,
 			Leaves:   finalLeaves,
@@ -1398,7 +1421,8 @@ stageStructuralExactAndState:
 	c.beginReaderFence()
 	retiring := !c.anyActiveReaders()
 	// A reader may have acquired the previous root during staging.
-	if reuse && !retiring && !c.columnarRoutesPrivate(tabletID) {
+	if (reuse && !retiring && !c.columnarRoutesPrivate(tabletID)) || (rotate && c.previousColumnarRouter(tabletID) != nextRouter) {
+		rotate = false
 		reuse = false
 		nextRouter, err = c.primaryRouter.Load().ReplaceTablets(tabletID, []storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: finalLeaves}}, generation)
 		if err != nil {
@@ -1444,9 +1468,13 @@ stageStructuralExactAndState:
 		nextState = c.nextFileState(value.root, value.fileEnd, value.freeHead)
 	}
 	c.pageValidator.update(nextState)
-	if reuse {
+	if reuse || rotate {
 		updates.Publish()
-	} else if nextRouter != nil {
+	}
+	if nextRouter != nil {
+		if stable && c.syncJournalLane() {
+			nextRouter.RotateTabletRouter(c.primaryRouter.Load(), tabletID)
+		}
 		c.primaryRouter.Store(nextRouter)
 	}
 	c.publishFileState(nextState)

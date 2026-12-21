@@ -1258,7 +1258,7 @@ fallback. Asynchronous writes and checkpoint groups keep their existing
 physical publication paths.
 
 On a synchronous journal-backed table, the first edit after a snapshot
-copies the affected tablet's routing entries. Later edits can update those
+detaches the affected tablet's routing entries. Later edits can update those
 entries while every snapshot predates that copy. The writer checks again
 under the publication fence. Shared entries in other tablets and the
 rules for retiring disk pages remain unchanged.
@@ -1266,7 +1266,7 @@ rules for retiring disk pages remain unchanged.
 Run `go test ./store/durable -run '^$' -bench '^BenchmarkColumnarPinnedRewrite$' -benchmem -benchtime=512x`.
 The benchmark replaces 50 rows per synchronous commit and refreshes the
 snapshot through `SnapshotInto` every 32 commits. The timer includes
-snapshot acquisition and the first copy after each refresh.
+snapshot acquisition and any routing copies needed after each refresh.
 
 Four alternating pairs on Linux arm64 tmpfs with two Go processors
 compared the same benchmark against `021129d0d`. Each run used 512
@@ -1279,6 +1279,30 @@ commits. The table shows medians.
 | 1,024, no reader | 0 B/op | 0 B/op | 531 µs | 523 µs |
 
 Pinned writes used 94.4% less heap. Their reported allocation count
-fell from 9 to 0 per operation after rounding. Refreshing the snapshot
-still incurs a routing copy. Without readers, individual runs measured
+fell from 9 to 0 per operation after rounding. That version copied routing entries
+after each snapshot refresh. Without readers, individual runs measured
 0–10 B/op across both versions. Timing varied widely across pairs.
+
+### Reusing the previous router
+
+The writer keeps one previous routing image when a snapshot forces
+a copy of a tablet with unchanged boundaries. Other tablets share
+their routing entries. After older snapshots release the previous
+image, the writer can reuse it for the same tablet. It checks every
+reference because the image may have missed several sparse edits.
+A direct reader, an older snapshot or a changed layout can still force
+a copy. The disk page retirement rules are unchanged.
+
+Four alternating pairs of 512 commits on Linux arm64 tmpfs compared
+the same workloads against `96db15b87`. Times and bytes are medians.
+
+| Rows and readers | Earlier heap | New heap | Earlier time | New time |
+| --- | ---: | ---: | ---: | ---: |
+| 50, snapshot refreshed every 32 commits | 190 B/op | 102 B/op | 35.2 µs | 33.7 µs |
+| 50, no reader | 0 B/op | 0 B/op | 38.5 µs | 37.0 µs |
+| 1,024, no reader | 0 B/op | 0 B/op | 274 µs | 270 µs |
+
+The latency samples overlap. A separate 4,096-commit pinned run used
+98 B/op. Its heap profile attributed 384 KiB to page-cache frame blocks.
+The directory grows on demand, so the cost depends on cache occupancy
+and how long readers retain old pages.
