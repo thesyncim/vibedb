@@ -120,6 +120,7 @@ second=$reply
 await_value 3 progress "^${second//./[.]}$"
 expect 2 progress "$first"
 expect 2 promoted pending
+grep -F "retried interrupted frame on original seed" "$evidence/guest-1.log"
 echo "healthy mirror reached $second while guest 2 stayed at base"
 "$vm" heal
 await_value 2 progress "^${second//./[.]}$"
@@ -137,4 +138,5 @@ stop_guest 1
 await_value 2 promoted '^ok$'
 expect 2 verify ok
 grep -q '^--- PASS: TestSnapshotNetworkNode' "$evidence/guest-2.log"
+grep -F "verified rotated journals and post-handoff write" "$evidence/guest-2.log"
 echo "verified ledger handoff, replay and a new write after publisher exit"

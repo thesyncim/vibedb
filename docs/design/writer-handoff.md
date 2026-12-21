@@ -60,12 +60,16 @@ The workflow generates credentials per run and uploads only test logs.
 
 The test drops packets in both directions for one mirror. It checks that
 the isolated mirror stays at its last complete position while the other
-receives a two-table transaction and 32 prepared columnar updates.
-Each update must advance the WAL on the original seed. After healing
-the link, the test waits for both mirrors to agree, stops one mirror
-and repeats the writes. It requests a fenced handoff, stops the publisher
-after release and checks the final row and columnar values. The promoted
-database must accept writes to both layouts.
+receives a two-table transaction. The publisher then stages an oversized
+frame with 26,624 wide rows. Before it can send the body, another table
+receives 5,120 wide rows and rotates its journal. The publisher must discard
+the partial frame, retry exactly once and keep the original seed.
+
+The publisher runs 32 prepared columnar updates before the link heals
+and 32 more after both mirrors agree and one stops. Each update must
+advance the WAL on the original seed. After a fenced handoff and publisher
+exit, the promoted database must return both sets of wide rows, preserve
+writes on either side of the rotation and accept new writes to both layouts.
 
 The workflow runs on every push to `main`, on pull requests that touch
 `snapshot/`, `internal/dbimage/`, `internal/storeio/`, `internal/columnbatch/`,

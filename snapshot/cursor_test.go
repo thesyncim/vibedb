@@ -481,21 +481,9 @@ func TestBorrowedJournalRotationWhilePublishing(t *testing.T) {
 	}
 	txPair(t, db, 50000)
 	execSQL(t, db, "INSERT INTO third (id) VALUES (50000)")
-	attempts := 0
-	p.tail.SetOverflowWriter(&stalledGroup{&p.log, func() error {
-		attempts++
-		if attempts <= 2 {
-			table := []string{"other", "third"}[attempts-1]
-			for i := range 10 {
-				execSQL(t, db, strings.Replace(wideColumnarInsert(i*512), "items", table, 1))
-			}
-		}
-		return nil
-	}})
-	pos := step(t, p)
-	p.tail.SetOverflowWriter(&p.log)
-	if attempts != 3 || pos.Base != seed.Base || step(t, m) != pos {
-		t.Fatal("expected two retries on original seed", attempts, pos, seed)
+	pos := publishWithRotations(t, db, p, "other", "third")
+	if pos.Base != seed.Base || step(t, m) != pos {
+		t.Fatal("expected two retries on original seed", pos, seed)
 	}
 	var changes JournalChanges
 	defer changes.Close()
@@ -536,4 +524,28 @@ func TestBorrowedJournalRotationWhilePublishing(t *testing.T) {
 			t.Fatal(tc.name, n, tc.rows, err)
 		}
 	}
+}
+
+// Rotate a different borrowed journal on each attempt after the WAL
+// header is staged. Only the complete retry may become visible.
+func publishWithRotations(t *testing.T, db vibedb.DB, p *Cursor, tables ...string) Position {
+	t.Helper()
+	attempts := 0
+	p.tail.SetOverflowWriter(&stalledGroup{&p.log, func() error {
+		attempts++
+		if attempts <= len(tables) {
+			table := tables[attempts-1]
+			for i := range 10 {
+				execSQL(t, db, strings.Replace(wideColumnarInsert(i*512), "items", table, 1))
+			}
+		}
+		return nil
+	}})
+	defer p.tail.SetOverflowWriter(&p.log)
+	pos := step(t, p)
+
+	if attempts != len(tables)+1 {
+		t.Fatalf("got %d publication attempts, want %d", attempts, len(tables)+1)
+	}
+	return pos
 }

@@ -48,6 +48,9 @@ func TestSnapshotNetworkNode(t *testing.T) {
 		seed(t, s)
 		if columnar {
 			execSQL(t, s, "CREATE TABLE versions (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+			for _, table := range []string{"bulk", "rotating"} {
+				execSQL(t, s, "CREATE TABLE "+table+" (id BIGINT PRIMARY KEY, kind TEXT, pad TEXT) USING columnar")
+			}
 			execSQL(t, s, "INSERT INTO versions (id,kind) VALUES ('v','first')")
 		}
 		if stream {
@@ -88,6 +91,21 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				txPair(t, s, i+2)
 				pos := step(t, pub)
 				if columnar {
+					if i == 0 {
+						for batch := range 52 {
+							execSQL(t, s, strings.Replace(wideColumnarInsert(batch*512), "items", "bulk", 1))
+						}
+						execSQL(t, s, "INSERT INTO rotating (id,kind) VALUES (50000,'before')")
+						before := pos
+						pos = publishWithRotations(t, s, pub, "rotating")
+						if pos.Base != base || pos.End <= before.End {
+							t.Fatal("rotation lost original seed", before, pos)
+						}
+						t.Logf("retried interrupted frame on original seed, WAL advanced %d bytes", pos.End-before.End)
+					} else {
+						execSQL(t, s, "INSERT INTO rotating (id,kind) VALUES (50001,'after')")
+						pos = step(t, pub)
+					}
 					update, err := s.Prepare(ctx, "UPDATE versions SET kind = ? WHERE id = 'v'")
 					if err != nil {
 						t.Fatal(err)
@@ -230,6 +248,29 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			}
 			defer db.Close()
 			if columnar {
+				for _, check := range []struct {
+					query string
+					want  int
+				}{
+					{"SELECT id FROM bulk WHERE kind = 'a'", 52 * 512},
+					{"SELECT id FROM rotating WHERE kind = 'a'", 10 * 512},
+					{"SELECT id FROM rotating WHERE kind = 'before' AND id = 50000", 1},
+					{"SELECT id FROM rotating WHERE kind = 'after' AND id = 50001", 1},
+				} {
+					rows, err := db.Query(ctx, check.query)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n := 0
+					for rows.Next() {
+						n++
+					}
+					if err := rows.Close(); err != nil || n != check.want {
+						t.Fatal(check.query, n, check.want, err)
+					}
+				}
+				execSQL(t, db, "INSERT INTO rotating (id,kind) VALUES (50002,'active')")
+				t.Log("verified rotated journals and post-handoff write")
 				cur, err := db.Query(ctx, "SELECT id FROM versions WHERE kind = 'third'")
 				if err != nil {
 					t.Fatal(err)
