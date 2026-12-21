@@ -25,7 +25,7 @@ func (v Value) Kind() Kind {
 		case tagFalse, tagTrue:
 			return Bool
 		}
-	case tagSmallInt, tagInt, tagDecimal:
+	case tagSmallInt, tagInt, tagDecimal, tagScaled:
 		return Number
 	case tagShortStr, tagString:
 		return String
@@ -77,10 +77,14 @@ func (v Value) Float64() (float64, bool) {
 		return 0, false
 	}
 	n := decodeNumber(v)
-	if n.isInt {
+	if n.isInt && n.iscale == 0 {
 		return float64(n.i), true
 	}
 	var buf [64]byte
+	if n.isInt {
+		f, err := strconv.ParseFloat(string(appendScaledText(buf[:0], n.i, n.iscale)), 64)
+		return f, err == nil
+	}
 	f, err := strconv.ParseFloat(string(appendNumberSci(buf[:0], n)), 64)
 	return f, err == nil
 }
