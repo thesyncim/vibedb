@@ -2026,7 +2026,7 @@ func (t *tx) commitTxStagedWithFK(
 	ctx context.Context,
 	tableName string,
 	state *txTable,
-	staged []stagedTxMutation, owner *stmt,
+	staged []stagedTxMutation, moved []txRowMove, owner *stmt,
 ) (bool, error) {
 	if len(staged) == 0 {
 		return false, nil
@@ -2053,8 +2053,28 @@ func (t *tx) commitTxStagedWithFK(
 
 	var deletedDocs [][]byte
 	var updatedRows []fkRowUpdate
+	nextMove := 0
 	for i := range staged {
 		st := &staged[i]
+		if nextMove < len(moved) && moved[nextMove].index == i {
+			// A primary-key change: the old key goes away and the row
+			// appears at its new key. Referencing rows see an UPDATE, so
+			// ON UPDATE actions and NO ACTION checks apply, not ON DELETE.
+			from := moved[nextMove].from
+			nextMove++
+			oldDoc, existed, err := plan.effectiveDoc(tableName, from)
+			if err != nil {
+				return true, err
+			}
+			if !existed {
+				return true, ErrTransactionConflict
+			}
+			oldDoc = bytes.Clone(oldDoc)
+			plan.recordEdit(tableName, from, oldDoc, nil, true, true)
+			plan.recordEdit(tableName, st.key, nil, st.document, false, false)
+			updatedRows = append(updatedRows, fkRowUpdate{oldDoc: oldDoc, newDoc: st.document})
+			continue
+		}
 		oldDoc, existed, err := plan.effectiveDoc(tableName, st.key)
 		if err != nil {
 			return true, err

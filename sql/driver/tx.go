@@ -44,6 +44,14 @@ type stagedTxMutation struct {
 	existed  bool
 }
 
+// txRowMove records that staged[index] is an UPDATE that changed the
+// primary key: it puts the row at its new key and from must be removed.
+// Kept beside staged so the common entry does not grow.
+type txRowMove struct {
+	index int
+	from  string
+}
+
 type insertSelectStageAccount struct {
 	budget          insertSelectIntermediateBudget
 	sourceRootBytes int64
@@ -1447,6 +1455,7 @@ func (t *tx) execMutationCore(
 		work = new(txDMLWork)
 	}
 	staged := work.staged[:0]
+	var moved []txRowMove
 	var insertSourceAccount insertSelectStageAccount
 	defer func() {
 		clear(staged)
@@ -1750,6 +1759,10 @@ func (t *tx) execMutationCore(
 			cancellable := contextCanCancel(ctx)
 			prospectiveBytes := state.stagedBytes
 			peakBytes := max(state.highWaterBytes, prospectiveBytes)
+			var (
+				moveLive  map[string]bool
+				moveProbe []byte
+			)
 			for _, key := range keys {
 				if cancellable {
 					if err := contextCheckpoint(ctx); err != nil {
@@ -1833,11 +1846,42 @@ func (t *tx) execMutationCore(
 						return nil, err
 					}
 					if key != newKey {
-						t.conn.pointRaw = scratch
-						return nil, fmt.Errorf(
-							"%w: replacement key %q does not match selected key %q",
-							ErrUpdatePrimaryKey, newKey, key,
-						)
+						// The row moves to newKey. Like PostgreSQL's immediate
+						// primary-key check, rows move in scan order and a new
+						// key still live at that point is a duplicate.
+						if moveLive == nil {
+							moveLive = make(map[string]bool, 4)
+						}
+						moveLive[key] = false
+						live, tracked := moveLive[newKey]
+						if !tracked {
+							var found bool
+							moveProbe, found, err = state.appendRaw(moveProbe[:0], newKey)
+							if err != nil {
+								t.conn.pointRaw = scratch
+								return nil, err
+							}
+							live = found
+						}
+						if live {
+							t.conn.pointRaw = scratch
+							return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
+						}
+						newKey = strings.Clone(newKey)
+						moveLive[newKey] = true
+						prospectiveBytes += len(newKey) + len(document)
+						peakBytes = max(peakBytes, prospectiveBytes)
+						if peakBytes > limits.MaxBatchBytes {
+							t.conn.pointRaw = scratch
+							return nil, fmt.Errorf(
+								"%w: UPDATE would stage %d key/document bytes for table %q, limit %d: %w",
+								ErrTransactionTooLarge, peakBytes, tableName,
+								limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+							)
+						}
+						moved = append(moved, txRowMove{index: len(staged), from: key})
+						staged = append(staged, stagedTxMutation{key: newKey, document: document})
+						continue
 					}
 				}
 				if previous, ok := state.writes.get(key); ok {
@@ -2002,12 +2046,23 @@ func (t *tx) execMutationCore(
 		return nil, fmt.Errorf("vibedb: unsupported transaction statement %s", statement.Kind())
 	}
 
+	// storage is what the write set receives: a moved row also removes its
+	// old key. staged keeps one entry per affected row for triggers and
+	// RETURNING.
+	storage := staged
+	if len(moved) > 0 {
+		storage = make([]stagedTxMutation, 0, len(staged)+len(moved))
+		for _, mv := range moved {
+			storage = append(storage, stagedTxMutation{key: mv.from, remove: true})
+		}
+		storage = append(storage, staged...)
+	}
 	limit := limits.MaxBatchDocuments
 	distinct := state.highWaterKeys
 	if distinct < state.writes.count() {
 		distinct = state.writes.count()
 	}
-	for _, mutation := range staged {
+	for _, mutation := range storage {
 		if _, present := state.writes.get(mutation.key); !present {
 			distinct++
 		}
@@ -2022,7 +2077,7 @@ func (t *tx) execMutationCore(
 		stagedBytes = state.stagedBytes
 	}
 	probeBytes := state.stagedBytes
-	for _, mutation := range staged {
+	for _, mutation := range storage {
 		if previous, ok := state.writes.get(mutation.key); ok {
 			probeBytes -= len(mutation.key) + len(previous.document())
 		}
@@ -2038,13 +2093,13 @@ func (t *tx) execMutationCore(
 			)
 		}
 	}
-	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
+	if err := t.resolveStagedMutationsContext(ctx, state, storage); err != nil {
 		return nil, err
 	}
-	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
+	if err := validateTransactionUniqueStatement(ctx, state, storage); err != nil {
 		return nil, err
 	}
-	if err := t.conn.db.validateTxExcludeLocked(tableName, state, staged); err != nil {
+	if err := t.conn.db.validateTxExcludeLocked(tableName, state, storage); err != nil {
 		return nil, err
 	}
 	after = after && len(staged) > 0
@@ -2056,10 +2111,10 @@ func (t *tx) execMutationCore(
 		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
 	}
 	if applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, prepared); err != nil {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, prepared); err != nil {
 			return nil, err
 		} else if !handled {
-			if err := t.applyResolvedMutations(state, staged); err != nil {
+			if err := t.applyResolvedMutations(state, storage); err != nil {
 				return nil, err
 			}
 		}
@@ -2142,10 +2197,10 @@ func (t *tx) execMutationCore(
 		return nil, err
 	}
 	if !applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, prepared); err != nil {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, prepared); err != nil {
 			return nil, err
 		} else if !handled {
-			if err := t.applyResolvedMutations(state, staged); err != nil {
+			if err := t.applyResolvedMutations(state, storage); err != nil {
 				return nil, err
 			}
 		}
