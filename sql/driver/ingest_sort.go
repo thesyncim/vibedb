@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/spill"
@@ -95,7 +96,7 @@ func (s *ingestSorter) add(key, payload []byte) error {
 			return err
 		}
 	}
-	if len(s.arena)+n > 1<<32-1 {
+	if uint64(len(s.arena))+uint64(n) > math.MaxUint32 {
 		return s.fail(errors.New("vibedb: ingest sort record is too large"))
 	}
 	s.offs = append(s.offs, uint32(len(s.arena)))
