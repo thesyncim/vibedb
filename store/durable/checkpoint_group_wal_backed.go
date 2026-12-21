@@ -19,12 +19,15 @@ import (
 
 const (
 	defaultWALBackedCheckpointEvery uint64 = 4096
-	// walBackedPostCheckpointTailReclaimRounds bounds how many same-cut
-	// physical tail-reclaim and root-vector refresh passes a single
-	// Checkpoint() may execute after advancing exactRootRecoveryFloor unpins
-	// substantial trailing free space (e.g. after range-split prune or bulk
-	// deletes). Normal steady-state checkpoints perform zero extra passes.
-	walBackedPostCheckpointTailReclaimRounds = 2
+	// defaultWALBackedCheckpointBytes is the default per-member budget of
+	// superseded copy-on-write bytes a WAL-backed group lets accumulate
+	// between durable roots. It bounds both the space those pages hold and the
+	// work (and so the latency) of the checkpoint that releases them.
+	defaultWALBackedCheckpointBytes uint64 = 4 << 20
+	// walBackedLogicalBudgetFactor scales CheckpointBytes into the group's
+	// logical-bytes budget, which bounds the WAL suffix a crash replays even
+	// when updates supersede few pages (for example in-place overlay edits).
+	walBackedLogicalBudgetFactor = 8
 )
 
 var (
@@ -899,14 +902,21 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return ErrCheckpointGroupSequence
 	}
 
-	checkpointDue := g.txn-g.certTxn.Load() >= g.opts.CheckpointEvery
-	if checkpointDue {
+	if g.txn-g.certTxn.Load() >= g.opts.CheckpointEvery {
 		before := g.physicalCheckpoints.Load()
 		if err := g.checkpointWALBackedLocked(); err != nil {
 			return err
 		}
 		if g.physicalCheckpoints.Load() != before {
 			g.periodicCheckpoints.Add(1)
+		}
+	} else if g.walBackedBudgetExceededLocked() {
+		before := g.physicalCheckpoints.Load()
+		if err := g.checkpointWALBackedLocked(); err != nil {
+			return err
+		}
+		if g.physicalCheckpoints.Load() != before {
+			g.budgetCheckpoints.Add(1)
 		}
 	}
 
@@ -934,6 +944,9 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return err
 	}
 
+	for _, member := range dirty {
+		member.Table.walBackedSupersededBeforeUpdate = member.Table.walBackedSupersededBytes()
+	}
 	certificationRetry := false
 	pressureRetry := false
 	for attempt := 0; attempt < 3; attempt++ {
@@ -972,6 +985,10 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 				g.txn++
 				g.applied = update.lastApplied
 				g.updates.Add(1)
+				g.walBackedLogicalBytes += uint64(totalBytes)
+				for _, member := range dirty {
+					member.Table.noteWALBackedUpdateSuperseded()
+				}
 			}
 			return err
 		}
@@ -1082,7 +1099,103 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 		order[i].Table.snapshotGate.Unlock()
 	}
 	stagedLive = 0
+	// The transition is published. Remove the leaves it emptied and merge the
+	// ones it left underfilled now, while their routes are hot, instead of at
+	// the next checkpoint. Both are content-preserving structural generations
+	// on the device-silent lane: the next checkpoint persists them, and a crash
+	// before it replays the WAL, whose deletes record and reclaim the same
+	// leaves again.
+	for i := range order {
+		order[i].Table.reclaimPrimaryLeavesInlineLocked()
+	}
 	return nil
+}
+
+// reclaimPrimaryLeavesInlineLocked removes the primary leaves the preceding
+// publication emptied and merges the ones it left underfilled, each bounded by
+// its per-fold budget. It runs only on the device-silent structural lane, so
+// neither publishes a durable root or certifies the owning group. Failures are
+// best-effort, exactly as at a fold: the published transition stays intact.
+// The caller holds writer.
+func (c *Table) reclaimPrimaryLeavesInlineLocked() {
+	if c.closed || c.primaryStructuralActive || !c.deviceSilentStructuralLane() {
+		return
+	}
+	if c.primaryEmptyCount > 0 {
+		c.reclaimEmptyPrimaryLeavesLocked()
+	}
+	if c.primaryUnderfilledCount > 0 {
+		c.mergeUnderfilledPrimaryLeavesLocked()
+	}
+}
+
+// walBackedBudgetExceededLocked reports whether the group should checkpoint
+// before admitting the next update: the logical bytes applied since the last
+// checkpoint reached the logical budget, or a member reached half of a
+// bounded staging resource or its superseded-bytes budget. Checking at half
+// leaves the other half for the update itself (one transition can publish
+// several structural generations), so the bounded staging never refuses a
+// publication and the group never takes a pressure checkpoint mid-update.
+// Every check reads a maintained counter; none walks pages.
+func (g *CheckpointGroup) walBackedBudgetExceededLocked() bool {
+	if g.walBackedLogicalBytes >= g.opts.CheckpointBytes*walBackedLogicalBudgetFactor {
+		return true
+	}
+	for _, member := range g.members {
+		if member.collection.walBackedBudgetExceeded(g.opts.CheckpointBytes) {
+			return true
+		}
+	}
+	return false
+}
+
+// walBackedBudgetExceeded is one member's share of
+// walBackedBudgetExceededLocked. Superseded bytes are the bytes retired since
+// the member's last durable root: exactly the extents that root's recovery
+// floor still fences from reuse. Extents an open snapshot pins across a
+// checkpoint are not counted again, so a long reader cannot cause a storm of
+// checkpoints that free nothing.
+func (c *Table) walBackedBudgetExceeded(budget uint64) bool {
+	if c == nil || c.closed || c.committer == nil || c.cache == nil || c.reclaimer == nil {
+		return false
+	}
+	if queued, slots := c.committer.QueueWindow(); slots != 0 && 2*queued >= slots {
+		return true
+	}
+	if dirty, capacity := c.cache.DirtyWindow(); capacity != 0 && 2*dirty >= capacity {
+		return true
+	}
+	if retired := c.reclaimer.Stats(); retired.Capacity != 0 && 2*retired.Pending >= retired.Capacity {
+		return true
+	}
+	superseded := c.walBackedSupersededBytes()
+	return superseded >= budget || c.walBackedSupersededPerUpdate >= budget-superseded
+}
+
+// walBackedSupersededBytes is the space this member has superseded since its
+// last durable root: the bytes retired since then, which that root's recovery
+// floor fences from reuse until the next checkpoint. A fold retires the base
+// pages of every leaf it re-places at once, so the count advances in steps of
+// at most one fold (bounded by the pending-parent budget). Dirty page-cache
+// bytes are deliberately not counted: they include new data and frame-class
+// reservations, which are not amplification.
+func (c *Table) walBackedSupersededBytes() uint64 {
+	if c.reclaimer == nil {
+		return 0
+	}
+	return c.reclaimer.Stats().RetiredBytes - c.walBackedRetiredBaseline.Load()
+}
+
+// noteWALBackedUpdateSuperseded folds the superseded bytes the update just added
+// into a decaying peak per update. walBackedBudgetExceeded adds it
+// to the superseded bytes, so the group checkpoints before the update that
+// would cross the budget rather than after it.
+func (c *Table) noteWALBackedUpdateSuperseded() {
+	var delta uint64
+	if now := c.walBackedSupersededBytes(); now > c.walBackedSupersededBeforeUpdate {
+		delta = now - c.walBackedSupersededBeforeUpdate
+	}
+	c.walBackedSupersededPerUpdate = max(delta, c.walBackedSupersededPerUpdate-c.walBackedSupersededPerUpdate/8)
 }
 
 func (c *Table) hasPendingWALBackedStateLocked() bool {
@@ -1129,6 +1242,11 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 
 	g.walBackedCheckpointing.Store(true)
 	defer g.walBackedCheckpointing.Store(false)
+	for _, member := range g.members {
+		if superseded := member.collection.walBackedSupersededBytes(); superseded > g.peakSupersededBytes.Load() {
+			g.peakSupersededBytes.Store(superseded)
+		}
+	}
 
 	g.log.commitMu.Lock()
 	defer g.log.commitMu.Unlock()
@@ -1153,29 +1271,10 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 		return err
 	}
 
-	// Advancing exactRootRecoveryFloor above may have just unpinned substantial
-	// retired space (e.g. after range-split retained prune or bulk deletes).
-	// Perform up to walBackedPostCheckpointTailReclaimRounds bounded same-cut
-	// tail-reclaim and root-vector refreshes so disk space is ftruncated promptly
-	// without waiting for unrelated future writes.
-	if walBackedCheckpointAfterMemberFlushHook == nil {
-		for range walBackedPostCheckpointTailReclaimRounds {
-			if g.rootVectorSequence > math.MaxUint64-2 {
-				break
-			}
-			advanced, reclaimErr := g.reclaimWALBackedMemberTailsLocked()
-			if reclaimErr != nil {
-				return g.poisonLocked(reclaimErr)
-			}
-			if !advanced {
-				break
-			}
-			if err := g.publishWALBackedRootsLocked(order, scratch); err != nil {
-				return err
-			}
-		}
+	for _, c := range order {
+		c.walBackedRetiredBaseline.Store(c.reclaimer.Stats().RetiredBytes)
 	}
-
+	g.walBackedLogicalBytes = 0
 	g.foldedTxn.Store(g.txn)
 	g.certTxn.Store(g.txn)
 	g.certApplied.Store(g.applied)
@@ -1185,12 +1284,27 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	return nil
 }
 
-// Use the same publication and readback checks after the initial fold and
-// every tail reclaim. A valid older bank can survive a torn publication.
+// Publish the folded members' roots and read them back. A valid older bank can
+// survive a torn publication.
 // Never certify the new cut or release its predecessor on that evidence.
 func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *ExactRootVectorScratch) error {
 	for _, c := range order {
 		c.writer.Lock()
+	}
+	// A member image pairs durableState's root with the writer-current free
+	// lineage, so every member must be durable at its published cut. A reader
+	// fold may have published device-silently since the member flush; flush
+	// it now, under the held writers, so nothing publishes in between.
+	for _, c := range order {
+		if !c.hasPendingWALBackedStateLocked() {
+			continue
+		}
+		if err := c.checkpointBufferedLocked(); err != nil {
+			for i := len(order) - 1; i >= 0; i-- {
+				order[i].writer.Unlock()
+			}
+			return g.poisonLocked(err)
+		}
 	}
 	vector, err := appendWALBackedRootsLocked(scratch.outgoing, g.members, g.rootVectorSequence+1, walBackedCut(g.walGroupID, g.walLineage, g.applied))
 	for i := len(order) - 1; i >= 0; i-- {
@@ -1238,30 +1352,6 @@ func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
 		}
 	}
 	return nil
-}
-
-func (g *CheckpointGroup) reclaimWALBackedMemberTailsLocked() (bool, error) {
-	var anyAdvanced bool
-	for _, member := range g.members {
-		c := member.collection
-		c.writer.Lock()
-		if c.hasWALBackedTailReclaimWorkLocked() {
-			var beforeGen uint64
-			if ds := c.durableState.Load(); ds != nil {
-				beforeGen = ds.root.Generation
-			}
-			c.reclaimTrailingSpaceLocked()
-			if failure := c.PersistenceError(); failure != nil {
-				c.writer.Unlock()
-				return false, failure
-			}
-			if ds := c.durableState.Load(); ds != nil && ds.root.Generation > beforeGen {
-				anyAdvanced = true
-			}
-		}
-		c.writer.Unlock()
-	}
-	return anyAdvanced, nil
 }
 
 func checkpointGroupMembersForWALBackedAdopt(

@@ -149,8 +149,17 @@ func isExactCheckpointGroupCertificationRequired(err error) bool {
 type CheckpointGroupOptions struct {
 	// BootstrapTable is the sole verified image allowed at WAL cut zero.
 	// Leave nil for all ordinary creates and recovery.
-	BootstrapTable        *Table
-	CheckpointEvery       uint64
+	BootstrapTable  *Table
+	CheckpointEvery uint64
+	// CheckpointBytes is a WAL-backed group's byte budget. The group
+	// checkpoints before an update once any member holds this many bytes of
+	// copy-on-write pages superseded since its last durable root (they stay
+	// fenced from reuse until the next exact-root vector), or once the group
+	// has applied CheckpointBytes*walBackedLogicalBudgetFactor logical bytes
+	// since its last checkpoint. It also checkpoints at half of any member's
+	// committer queue or dirty page-cache window, so the bounded staging
+	// never refuses a publication. Zero selects 4 MiB.
+	CheckpointBytes       uint64
 	BufferedJournalWrites bool
 	OverlaySlotGeometry   bool
 	// WALBacked disables per-member .rjournal redo sidecars and txn.vtm
@@ -209,6 +218,12 @@ func (o CheckpointGroupOptions) normalized() (CheckpointGroupOptions, error) {
 	if o.CheckpointEvery == math.MaxUint64 {
 		return CheckpointGroupOptions{}, ErrCheckpointGroupSequence
 	}
+	if o.CheckpointBytes == 0 {
+		o.CheckpointBytes = defaultWALBackedCheckpointBytes
+	}
+	if o.CheckpointBytes > math.MaxUint64/walBackedLogicalBudgetFactor {
+		return CheckpointGroupOptions{}, ErrCheckpointGroupSequence
+	}
 	return o, nil
 }
 
@@ -262,6 +277,13 @@ type CheckpointGroupStats struct {
 	ExplicitCheckpoints uint64
 	PeriodicCheckpoints uint64
 	PressureCheckpoints uint64
+	// BudgetCheckpoints counts WAL-backed checkpoints taken before an update
+	// because a member reached its byte budget or half of its bounded staging.
+	BudgetCheckpoints uint64
+	// PeakSupersededBytes is the most copy-on-write bytes any WAL-backed
+	// member had superseded since its previous durable root when a checkpoint
+	// began: the peak space the byte budget let accumulate.
+	PeakSupersededBytes uint64
 	MarkerCheckpoints   uint64
 }
 
@@ -392,7 +414,13 @@ type CheckpointGroup struct {
 	explicitCheckpoints atomic.Uint64
 	periodicCheckpoints atomic.Uint64
 	pressureCheckpoints atomic.Uint64
+	budgetCheckpoints   atomic.Uint64
+	peakSupersededBytes atomic.Uint64
 	markerCheckpoints   atomic.Uint64
+	// walBackedLogicalBytes counts logical bytes applied since the last
+	// WAL-backed checkpoint (the replay a crash would cost). It is protected
+	// by mu.
+	walBackedLogicalBytes uint64
 }
 
 // checkpointGroupBatchWorkspace is protected by CheckpointGroup.mu. Fixed
@@ -1613,6 +1641,8 @@ func (g *CheckpointGroup) Stats() CheckpointGroupStats {
 		ExplicitCheckpoints: g.explicitCheckpoints.Load(),
 		PeriodicCheckpoints: g.periodicCheckpoints.Load(),
 		PressureCheckpoints: g.pressureCheckpoints.Load(),
+		BudgetCheckpoints:   g.budgetCheckpoints.Load(),
+		PeakSupersededBytes: g.peakSupersededBytes.Load(),
 		MarkerCheckpoints:   g.markerCheckpoints.Load(),
 	}
 }

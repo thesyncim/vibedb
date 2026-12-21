@@ -305,6 +305,9 @@ type ExtentReclaimerStats struct {
 	Pending       uint64
 	PendingBytes  uint64
 	OldestRetired uint64
+	// RetiredBytes is the monotonic total of bytes ever retired. Its growth
+	// between two points is the copy-on-write space superseded in between.
+	RetiredBytes uint64
 }
 
 // Small pending sets are cheaper to validate with one contiguous scan than by
@@ -321,6 +324,7 @@ type ExtentReclaimer struct {
 	pending      []FreeExtent
 	pendingHead  int
 	pendingBytes uint64
+	retiredBytes uint64
 	limit        int
 	intervals    retiredIntervalIndex
 	indexed      bool
@@ -428,6 +432,7 @@ func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
 		r.compactPendingLocked(1)
 		r.pending = append(r.pending, extent)
 		r.pendingBytes += extent.Length
+		r.retiredBytes += extent.Length
 		return nil
 	}
 	if r.indexed && r.intervals.len() != len(pending) ||
@@ -470,6 +475,7 @@ func (r *ExtentReclaimer) RetireBatch(extents []FreeExtent) error {
 	start := len(r.pending)
 	r.pending = append(r.pending, extents...)
 	r.pendingBytes += addedBytes
+	r.retiredBytes += addedBytes
 	added := r.pending[start:]
 	if len(added) > 1 && !reclamationGenerationOrdered(added) {
 		slices.SortStableFunc(added, compareReclamationGeneration)
@@ -945,7 +951,7 @@ func (r *ExtentReclaimer) Stats() ExtentReclaimerStats {
 	pending := r.activePendingLocked()
 	stats := ExtentReclaimerStats{
 		Capacity: uint64(r.limit), Pending: uint64(len(pending)),
-		PendingBytes: r.pendingBytes,
+		PendingBytes: r.pendingBytes, RetiredBytes: r.retiredBytes,
 	}
 	if len(pending) != 0 {
 		stats.OldestRetired = pending[0].RetiredGeneration

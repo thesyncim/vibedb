@@ -922,6 +922,17 @@ func (c *Committer) settleFrameFence(cache *PageCache) error {
 	return nil
 }
 
+// QueueWindow reports the published generations awaiting persistence and the
+// fixed slot count that bounds them. A manual-checkpoint committer refuses a
+// publication once the window is full, so an owner that checkpoints at half
+// the window never sees that refusal.
+func (c *Committer) QueueWindow() (queued, slots uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	return c.tail.Load() - c.head.Load(), uint64(len(c.pending))
+}
+
 // StagingCapacityBytes reports the remaining fixed Device arena. Transaction
 // data pages are staged in PageCache and are intentionally excluded.
 func (c *Committer) StagingCapacityBytes() uint64 {
