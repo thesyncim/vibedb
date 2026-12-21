@@ -157,6 +157,10 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 // valid but semantically mixed bank is rejected before any root image is
 // returned.
 func DecodeRootVectorBank(src []byte) (RootVector, error) {
+	return decodeRootVectorBank(src, nil)
+}
+
+func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, error) {
 	if len(src) < RootVectorBankHeaderBytes+RootVectorBankChecksum {
 		return RootVector{}, fmt.Errorf("%w: short bank", ErrRootVectorCorrupt)
 	}
@@ -185,13 +189,16 @@ func DecodeRootVectorBank(src []byte) (RootVector, error) {
 	if !allZero(src[contentEnd:]) {
 		return RootVector{}, fmt.Errorf("%w: noncanonical bank padding", ErrRootVectorCorrupt)
 	}
+	if cap(members) < memberCount {
+		members = make([]RootVectorMember, memberCount)
+	}
 	vector := RootVector{
 		Sequence: binary.LittleEndian.Uint64(src[rootVectorSequenceOffset : rootVectorSequenceOffset+8]),
 		Cut: RootVectorCut{
 			Applied: binary.LittleEndian.Uint64(src[rootVectorAppliedOffset : rootVectorAppliedOffset+8]),
 			Term:    binary.LittleEndian.Uint64(src[rootVectorTermOffset : rootVectorTermOffset+8]),
 		},
-		Members: make([]RootVectorMember, memberCount),
+		Members: members[:memberCount:memberCount],
 	}
 	copy(vector.Cut.EntryDigest[:], src[rootVectorEntryDigestOffset:rootVectorEntryDigestOffset+sha256.Size])
 	copy(vector.Cut.Lineage[:], src[rootVectorLineageOffset:rootVectorLineageOffset+sha256.Size])
@@ -229,13 +236,34 @@ func DecodeRootVectorBank(src []byte) (RootVector, error) {
 	return vector, nil
 }
 
+// RootVectorScratch holds both independent decodes and the retention floors.
+// Results borrow this storage until the next use. Never share a live scratch.
+type RootVectorScratch struct {
+	members [2][]RootVectorMember
+	floors  []RootVectorMemberFloor
+}
+
+func (s *RootVectorScratch) decode(slot int, src []byte) (RootVector, error) {
+	v, err := decodeRootVectorBank(src, s.members[slot])
+	if err == nil && cap(s.members[slot]) < len(v.Members) {
+		s.members[slot] = v.Members
+	}
+	return v, err
+}
+
 // SelectRootVectorBanks independently validates both complete banks and picks
 // the newest compatible one. A torn newer bank is simply unavailable and the
 // older complete bank is returned. Two complete banks with a foreign identity,
 // a sequence gap, or a same-sequence disagreement fail closed.
 func SelectRootVectorBanks(first, second []byte) (RootVector, int, error) {
-	left, leftErr := DecodeRootVectorBank(first)
-	right, rightErr := DecodeRootVectorBank(second)
+	var scratch RootVectorScratch
+	return scratch.Select(first, second)
+}
+
+// Select returns the same choice as SelectRootVectorBanks in reusable storage.
+func (s *RootVectorScratch) Select(first, second []byte) (RootVector, int, error) {
+	left, leftErr := s.decode(0, first)
+	right, rightErr := s.decode(1, second)
 	return selectDecodedRootVectors(left, leftErr, right, rightErr)
 }
 
@@ -286,19 +314,23 @@ func selectDecodedRootVectors(left RootVector, leftErr error, right RootVector, 
 	return right, 1, nil
 }
 
-// InspectRootVectorBanks derives the selected vector, retention floors and
+// Inspect derives the selected vector, retention floors and
 // convergence from one validation of each bank. A torn peer contributes no
 // floors and cannot prove convergence. Selection checks member identity and
 // order before the two sets of roots can be compared by ordinal.
-func InspectRootVectorBanks(first, second []byte) (RootVector, []RootVectorMemberFloor, int, bool, error) {
-	left, leftErr := DecodeRootVectorBank(first)
-	right, rightErr := DecodeRootVectorBank(second)
+func (s *RootVectorScratch) Inspect(first, second []byte) (RootVector, []RootVectorMemberFloor, int, bool, error) {
+	left, leftErr := s.decode(0, first)
+	right, rightErr := s.decode(1, second)
 	selected, slot, err := selectDecodedRootVectors(left, leftErr, right, rightErr)
 	if err != nil {
 		return RootVector{}, nil, -1, false, err
 	}
 	both := leftErr == nil && rightErr == nil
-	floors := make([]RootVectorMemberFloor, len(selected.Members))
+	n := len(selected.Members)
+	if cap(s.floors) < n {
+		s.floors = make([]RootVectorMemberFloor, n)
+	}
+	floors := s.floors[:n:n]
 	for i, m := range selected.Members {
 		floor := RootVectorMemberFloor{NameDigest: m.NameDigest, StoreID: m.StoreID, Generation: m.Root.Generation, MaxFileEnd: m.Root.FileEnd}
 		if both {

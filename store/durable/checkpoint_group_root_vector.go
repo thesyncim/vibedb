@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -163,50 +164,66 @@ func ReadExactRootVector(path string) (RootVector, error) {
 		return RootVector{}, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	size, err := verifyRootVectorEntry(file, path, nil)
 	if err != nil {
 		return RootVector{}, err
 	}
-	entry, err := os.Lstat(path)
-	if err != nil {
-		return RootVector{}, err
-	}
-	if !info.Mode().IsRegular() || !entry.Mode().IsRegular() || !os.SameFile(info, entry) {
-		return RootVector{}, fmt.Errorf("%w: sidecar entry identity", storeio.ErrRootVectorCorrupt)
-	}
-	if info.Size() == 0 {
+	if size == 0 {
 		return RootVector{}, storeio.ErrRootVectorMissing
 	}
 	minimumBank, _ := storeio.RootVectorBankBytes(1)
 	maximumBank, _ := storeio.RootVectorBankBytes(storeio.RootVectorMaxMembers)
-	bankBytes := info.Size() / 2
-	if info.Size()%2 != 0 || bankBytes < int64(minimumBank) || bankBytes > int64(maximumBank) ||
+	bankBytes := size / 2
+	if size%2 != 0 || bankBytes < int64(minimumBank) || bankBytes > int64(maximumBank) ||
 		bankBytes%storeio.InlineSuperblockSize != 0 {
-		return RootVector{}, fmt.Errorf("%w: file size %d", storeio.ErrRootVectorCorrupt, info.Size())
+		return RootVector{}, fmt.Errorf("%w: file size %d", storeio.ErrRootVectorCorrupt, size)
 	}
-	vector, _, _, _, err := readRootVectorPair(file, int(bankBytes), false)
+	scratch := borrowRootReader()
+	defer scratch.release()
+	vector, _, _, _, err := scratch.readPair(file, int(bankBytes), false)
+	vector.Members = slices.Clone(vector.Members)
 	return vector, err
 }
 
-// Keep the read contiguous for observers racing a checkpoint. Decoding
-// copies all selected roots, so the byte lease ends before the caller
-// receives the vector. Large memberships use exact, unretained storage.
-func readRootVectorPair(file *os.File, bankBytes int, inspect bool) (RootVector, []RootVectorMemberFloor, int, bool, error) {
-	var banks []byte
-	if 2*bankBytes <= imageblock.Size {
-		block := imageblock.Borrow()
-		defer block.Release()
-		banks = block[:2*bankBytes]
-	} else {
-		banks = make([]byte, 2*bankBytes)
+// ExactRootVectorScratch reuses bank bytes and decoded roots. Its zero value
+// is ready to use. Do not copy it after first use or use it concurrently.
+type ExactRootVectorScratch struct {
+	banks    []byte
+	decoded  storeio.RootVectorScratch
+	outgoing []RootVectorMember
+}
+
+var rootReaders scratchlease.Pool[ExactRootVectorScratch]
+
+func borrowRootReader() *ExactRootVectorScratch {
+	if s := rootReaders.Get(); s != nil {
+		return s
 	}
+	return new(ExactRootVectorScratch)
+}
+
+func (s *ExactRootVectorScratch) release() {
+	// Keep the shared pool bounded to small memberships. Explicit callers
+	// can reuse storage up to the format maximum without involving the pool.
+	if cap(s.banks) <= imageblock.Size && cap(s.outgoing) < imageblock.Size/(2*storeio.RootVectorRootBytes) {
+		rootReaders.Put(s)
+	}
+}
+
+// Keep the read contiguous for observers racing a checkpoint.
+func (s *ExactRootVectorScratch) readPair(file *os.File, bankBytes int, inspect bool) (RootVector, []RootVectorMemberFloor, int, bool, error) {
+	size := 2 * bankBytes
+	if cap(s.banks) < size {
+		s.banks = make([]byte, size)
+	}
+	banks := s.banks[:size]
 	if err := readFullAt(file, banks, 0); err != nil {
 		return RootVector{}, nil, -1, false, err
 	}
 	if inspect {
-		return storeio.InspectRootVectorBanks(banks[:bankBytes], banks[bankBytes:])
+		return s.decoded.Inspect(banks[:bankBytes], banks[bankBytes:])
 	}
-	vector, slot, err := storeio.SelectRootVectorBanks(banks[:bankBytes], banks[bankBytes:])
+	vector, slot, err := s.decoded.Select(banks[:bankBytes], banks[bankBytes:])
 	return vector, nil, slot, false, err
 }
 
@@ -240,12 +257,26 @@ func (c *ExactRootVectorCheckpoint) Close() error {
 // Read selects the newest complete compatible bank and returns the retained
 // generation floor for every member across all still-selectable banks.
 func (c *ExactRootVectorCheckpoint) Read() (RootVector, []RootVectorMemberFloor, error) {
+	scratch := borrowRootReader()
+	defer scratch.release()
+	v, floors, err := c.ReadInto(scratch)
+	v.Members = slices.Clone(v.Members)
+	return v, slices.Clone(floors), err
+}
+
+// ReadInto validates the same banks as Read. The returned members and floors
+// are valid until scratch is reused. Use Read for independently owned results.
+func (c *ExactRootVectorCheckpoint) ReadInto(scratch *ExactRootVectorScratch) (RootVector, []RootVectorMemberFloor, error) {
 	if c == nil {
 		return RootVector{}, nil, ErrExactRootVectorClosed
 	}
+	if scratch == nil {
+		return RootVector{}, nil, errors.New("vibedb: nil exact-root scratch")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.readLocked()
+	v, floors, _, _, err := c.readSelectedLocked(scratch)
+	return v, floors, err
 }
 
 // Publish captures a complete vector in both banks. The first write leaves the
@@ -301,7 +332,9 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	if c.bankBytes == 0 {
 		return c.writeInitialBanksLocked(vector, buf)
 	}
-	current, _, currentSlot, converged, err := c.readSelectedLocked()
+	scratch := borrowRootReader()
+	defer scratch.release()
+	current, _, currentSlot, converged, err := c.readSelectedLocked(scratch)
 	if err != nil {
 		if !errors.Is(err, storeio.ErrRootVectorMissing) {
 			return err
@@ -477,7 +510,9 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 		return ExactRootVectorCapture{}, err
 	}
 	defer checkpoint.Close()
-	previous, _, previousErr := checkpoint.Read()
+	scratch := borrowRootReader()
+	defer scratch.release()
+	previous, _, previousErr := checkpoint.ReadInto(scratch)
 	if previousErr != nil && !errors.Is(previousErr, storeio.ErrRootVectorMissing) {
 		return ExactRootVectorCapture{}, previousErr
 	}
@@ -551,12 +586,7 @@ func exactRootImageLocked(collection *Table) (storeio.InlineSuperblock, error) {
 // must already be empty because this foundation selects a folded root while
 // leaving the production journal protocol authoritative.
 
-func (c *ExactRootVectorCheckpoint) readLocked() (RootVector, []RootVectorMemberFloor, error) {
-	vector, floors, _, _, err := c.readSelectedLocked()
-	return vector, floors, err
-}
-
-func (c *ExactRootVectorCheckpoint) readSelectedLocked() (RootVector, []RootVectorMemberFloor, int, bool, error) {
+func (c *ExactRootVectorCheckpoint) readSelectedLocked(scratch *ExactRootVectorScratch) (RootVector, []RootVectorMemberFloor, int, bool, error) {
 	if c.closed || c.file == nil {
 		return RootVector{}, nil, -1, false, ErrExactRootVectorClosed
 	}
@@ -575,7 +605,7 @@ func (c *ExactRootVectorCheckpoint) readSelectedLocked() (RootVector, []RootVect
 	if fileSize != int64(c.bankBytes*2) {
 		return RootVector{}, nil, -1, false, fmt.Errorf("%w: file changed size", storeio.ErrRootVectorCorrupt)
 	}
-	vector, floors, slot, converged, err := readRootVectorPair(c.file, c.bankBytes, true)
+	vector, floors, slot, converged, err := scratch.readPair(c.file, c.bankBytes, true)
 	if err != nil {
 		return RootVector{}, nil, -1, false, err
 	}
@@ -684,7 +714,7 @@ func (c *ExactRootVectorCheckpoint) proveEntryLocked() (int64, error) {
 	if c == nil || c.file == nil || c.fileInfo == nil {
 		return 0, ErrExactRootVectorClosed
 	}
-	return c.verifySidecar()
+	return verifyRootVectorEntry(c.file, c.path, c.fileInfo)
 }
 
 func (c *ExactRootVectorCheckpoint) setBankGeometryLocked(fileBytes int64) error {

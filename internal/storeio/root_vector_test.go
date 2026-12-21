@@ -72,7 +72,7 @@ func TestRootVectorBankRoundTripAndTornFallback(t *testing.T) {
 	}
 	for slot, bank := range [][]byte{first, second} {
 		bank[RootVectorBankHeaderBytes+RootVectorMemberBytes] ^= 0x40
-		surviving, floors, picked, converged, err := InspectRootVectorBanks(first, second)
+		surviving, floors, picked, converged, err := new(RootVectorScratch).Inspect(first, second)
 		if err != nil || picked != 1-slot || converged || len(floors) != len(vector.Members) {
 			t.Fatalf("torn slot %d picked=%d converged=%t: %v", slot, picked, converged, err)
 		}
@@ -117,7 +117,7 @@ func TestRootVectorBothBanksAdvanceAndRetainFloors(t *testing.T) {
 	if slot != 1 || selected.Members[0].Root.Generation != 8 {
 		t.Fatalf("selected slot=%d generation=%d", slot, selected.Members[0].Root.Generation)
 	}
-	_, floors, picked, converged, err := InspectRootVectorBanks(first, second)
+	_, floors, picked, converged, err := new(RootVectorScratch).Inspect(first, second)
 	if picked != slot || converged {
 		t.Fatalf("picked %d converged %t", picked, converged)
 	}

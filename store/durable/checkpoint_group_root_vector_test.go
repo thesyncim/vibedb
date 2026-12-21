@@ -266,6 +266,31 @@ func BenchmarkReadExactRootVector(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+	b.Run("reuse", func(b *testing.B) {
+		var scratch ExactRootVectorScratch
+		if _, _, err := owner.ReadInto(&scratch); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			got, floors, err := owner.ReadInto(&scratch)
+			if err != nil || len(floors) != 2 || got.Sequence != 4 {
+				b.Fatalf("sequence=%d err=%v", got.Sequence, err)
+			}
+		}
+	})
+	b.Run("unchanged", func(b *testing.B) {
+		v := exactRootVectorTestVector(b, 8)
+		if err := owner.Publish(v); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := owner.Publish(v); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run("owner", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -284,4 +309,93 @@ func BenchmarkReadExactRootVector(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestExactRootVectorScratchOwnership(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ExactRootVectorFilename)
+	c, err := OpenExactRootVectorCheckpoint(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var scratch ExactRootVectorScratch
+	if _, _, err := c.ReadInto(nil); err == nil {
+		t.Fatal("nil scratch accepted")
+	}
+	if _, _, err := c.ReadInto(&scratch); !errors.Is(err, storeio.ErrRootVectorMissing) {
+		t.Fatal(err)
+	}
+	first := exactRootVectorTestVector(t, 4)
+	if err := c.Publish(first); err != nil {
+		t.Fatal(err)
+	}
+	owned, floors, err := c.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, err := ReadExactRootVector(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []uint64{8, 12, 16} {
+		want := exactRootVectorTestVector(t, g)
+		if err := c.Publish(want); err != nil {
+			t.Fatal(err)
+		}
+		got, f, err := c.ReadInto(&scratch)
+		if err != nil || !storeio.RootVectorSameContent(want, got) || len(f) != 2 || f[0].Generation != g {
+			t.Fatalf("generation %d: %v", g, err)
+		}
+	}
+	if !storeio.RootVectorSameContent(first, owned) || !storeio.RootVectorSameContent(first, observer) || floors[0].Generation != 4 {
+		t.Fatal("owned results changed after reuse")
+	}
+	original := path + ".original"
+	if err := os.Rename(path, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.ReadInto(&scratch); !errors.Is(err, storeio.ErrRootVectorCorrupt) {
+		t.Fatalf("replacement accepted: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, path); err == nil {
+		if _, _, err := c.ReadInto(&scratch); !errors.Is(err, storeio.ErrRootVectorCorrupt) {
+			t.Fatalf("symlink accepted: %v", err)
+		}
+	}
+}
+
+func BenchmarkPublishExactRootVector(b *testing.B) {
+	c, err := OpenExactRootVectorCheckpoint(filepath.Join(b.TempDir(), ExactRootVectorFilename), 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	v := exactRootVectorTestVector(b, 4)
+	var scratch ExactRootVectorScratch
+	publish := func() {
+		for i := range v.Members {
+			m := &v.Members[i]
+			m.Root.Generation++
+			m.Root.State.Generation = m.Root.Generation
+		}
+		if err := c.Publish(v); err != nil {
+			b.Fatal(err)
+		}
+		selected, floors, err := c.ReadInto(&scratch)
+		if err != nil || len(floors) != 2 || floors[0].Generation != v.Members[0].Root.Generation || !storeio.RootVectorSameContent(selected, v) {
+			b.Fatalf("publish readback: %v", err)
+		}
+	}
+	publish()
+	publish()
+	b.ReportAllocs()
+	for b.Loop() {
+		publish()
+	}
 }

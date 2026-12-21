@@ -292,6 +292,15 @@ and consecutive publications before choosing the newer cut. It keeps the
 oldest generation and largest file extent needed by either bank. Both must
 agree on the logical cut and all member roots to prove convergence.
 
+After a WAL-backed checkpoint or tail reclaim, the group reads back the
+selected cut and compares it with the roots it published before releasing
+old pages. Finding only an older valid cut stops the group.
+
+Use `ExactRootVectorCheckpoint.Read` for an independent copy. For repeated
+checks, pass an `ExactRootVectorScratch` to `ReadInto`. The member and floor
+slices are valid until the next use of that scratch. Each concurrent reader
+needs its own scratch.
+
 An ordinary read can see an applied change without forcing a sync.
 A scan or snapshot may combine deferred changes into pages in memory.
 Even if it appends pages to a file, no durable root points to those pages

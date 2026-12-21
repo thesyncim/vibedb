@@ -142,7 +142,11 @@ func buildWALBackedRootVectorLocked(
 	sequence uint64,
 	cut RootVectorCut,
 ) (RootVector, error) {
-	vectorMembers := make([]RootVectorMember, len(members))
+	return appendWALBackedRootsLocked(nil, members, sequence, cut)
+}
+
+func appendWALBackedRootsLocked(dst []RootVectorMember, members []checkpointGroupMember, sequence uint64, cut RootVectorCut) (RootVector, error) {
+	vectorMembers := slices.Grow(dst[:0], len(members))[:len(members)]
 	for i, member := range members {
 		image, err := exactRootImageLocked(member.collection)
 		if err != nil {
@@ -1134,37 +1138,20 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	}
 
 	// Capture every member's durable root image under writer locks in snapshot order.
-	order := make([]*Table, len(g.members))
+	if len(g.members) > storeio.RootVectorMaxMembers {
+		return g.poisonLocked(storeio.ErrRootVectorMember)
+	}
+	var tables [storeio.RootVectorMaxMembers]*Table
+	order := tables[:len(g.members)]
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
 	sortTableSnapshotOrder(order)
-	for _, c := range order {
-		c.writer.Lock()
+	scratch := borrowRootReader()
+	defer scratch.release()
+	if err := g.publishWALBackedRootsLocked(order, scratch); err != nil {
+		return err
 	}
-	vector, err := buildWALBackedRootVectorLocked(
-		g.members,
-		g.rootVectorSequence+1,
-		walBackedCut(g.walGroupID, g.walLineage, g.applied),
-	)
-	for i := len(order) - 1; i >= 0; i-- {
-		order[i].writer.Unlock()
-	}
-	if err != nil {
-		return g.poisonLocked(err)
-	}
-
-	if err := g.rootVectorCheckpoint.Publish(vector); err != nil {
-		return g.poisonLocked(journalCommitOutcomeUnknown(err))
-	}
-	selected, floors, err := g.rootVectorCheckpoint.Read()
-	if err != nil {
-		return g.poisonLocked(journalCommitOutcomeUnknown(err))
-	}
-	if err := g.applyWALBackedFloorsAndTruncateLocked(order, floors); err != nil {
-		return g.poisonLocked(err)
-	}
-	g.rootVectorSequence = selected.Sequence
 
 	// Advancing exactRootRecoveryFloor above may have just unpinned substantial
 	// retired space (e.g. after range-split retained prune or bulk deletes).
@@ -1183,31 +1170,9 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 			if !advanced {
 				break
 			}
-			for _, c := range order {
-				c.writer.Lock()
+			if err := g.publishWALBackedRootsLocked(order, scratch); err != nil {
+				return err
 			}
-			nextVector, vecErr := buildWALBackedRootVectorLocked(
-				g.members,
-				g.rootVectorSequence+1,
-				walBackedCut(g.walGroupID, g.walLineage, g.applied),
-			)
-			for i := len(order) - 1; i >= 0; i-- {
-				order[i].writer.Unlock()
-			}
-			if vecErr != nil {
-				return g.poisonLocked(vecErr)
-			}
-			if err := g.rootVectorCheckpoint.Publish(nextVector); err != nil {
-				return g.poisonLocked(journalCommitOutcomeUnknown(err))
-			}
-			selected, floors, err = g.rootVectorCheckpoint.Read()
-			if err != nil {
-				return g.poisonLocked(journalCommitOutcomeUnknown(err))
-			}
-			if err := g.applyWALBackedFloorsAndTruncateLocked(order, floors); err != nil {
-				return g.poisonLocked(err)
-			}
-			g.rootVectorSequence = selected.Sequence
 		}
 	}
 
@@ -1217,6 +1182,38 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	g.certificateSyncs.Add(1)
 	g.barrierSyncs.Add(1)
 	g.checkpoints.Add(1)
+	return nil
+}
+
+// Use the same publication and readback checks after the initial fold and
+// every tail reclaim. A valid older bank can survive a torn publication.
+// Never certify the new cut or release its predecessor on that evidence.
+func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *ExactRootVectorScratch) error {
+	for _, c := range order {
+		c.writer.Lock()
+	}
+	vector, err := appendWALBackedRootsLocked(scratch.outgoing, g.members, g.rootVectorSequence+1, walBackedCut(g.walGroupID, g.walLineage, g.applied))
+	for i := len(order) - 1; i >= 0; i-- {
+		order[i].writer.Unlock()
+	}
+	if err != nil {
+		return g.poisonLocked(err)
+	}
+	scratch.outgoing = vector.Members
+	if err := g.rootVectorCheckpoint.Publish(vector); err != nil {
+		return g.poisonLocked(journalCommitOutcomeUnknown(err))
+	}
+	selected, floors, err := g.rootVectorCheckpoint.ReadInto(scratch)
+	if err != nil {
+		return g.poisonLocked(journalCommitOutcomeUnknown(err))
+	}
+	if !storeio.RootVectorSameContent(selected, vector) {
+		return g.poisonLocked(journalCommitOutcomeUnknown(storeio.ErrRootVectorCorrupt))
+	}
+	if err := g.applyWALBackedFloorsAndTruncateLocked(order, floors); err != nil {
+		return g.poisonLocked(err)
+	}
+	g.rootVectorSequence = selected.Sequence
 	return nil
 }
 
