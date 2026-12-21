@@ -1837,6 +1837,10 @@ func (v *CompactPrimaryStripeView) FirstRankFrom(key []byte) int {
 	if v == nil {
 		return 0
 	}
+	if v.key.kind == compactStreamFront {
+		rank, _ := v.frontLowerBound(key)
+		return max(0, rank)
+	}
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
 	lo, hi := 0, v.rows
 	for lo < hi {
@@ -2085,7 +2089,8 @@ func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
 		return v.key.findPrefixInteger(key)
 	}
 	if v.key.kind == compactStreamFront {
-		return v.findFrontKey(key)
+		rank, exact := v.frontLowerBound(key)
+		return max(0, rank), exact
 	}
 	switch v.key.kind {
 	case compactStreamDelta, compactStreamDeltaPack, compactStreamAlphabet:
@@ -2112,22 +2117,25 @@ func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
 	return lo, ok && bytes.Equal(candidate, key)
 }
 
-func (v *CompactPrimaryStripeView) findFrontKey(key []byte) (int, bool) {
+// frontLowerBound searches restart heads, then compares only suffixes in
+// one block. It returns the insertion rank, exact match and a negative rank
+// for malformed input. No reconstructed key escapes or needs scratch.
+func (v *CompactPrimaryStripeView) frontLowerBound(key []byte) (int, bool) {
 	data := v.key.data
 	numBlocks := (v.rows + compactStreamRestart - 1) / compactStreamRestart
 	if numBlocks*4 > len(data) {
-		return 0, false
+		return -1, false
 	}
 	loBlock, hiBlock := 0, numBlocks
 	for loBlock < hiBlock {
 		midBlock := int(uint(loBlock+hiBlock) >> 1)
 		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
 		if cursor < 0 || cursor >= len(data) {
-			return 0, false
+			return -1, false
 		}
 		length, n, ok := readCompactUvarint(data[cursor:])
 		if !ok || length > uint64(len(data)-cursor-n) {
-			return 0, false
+			return -1, false
 		}
 		head := data[cursor+n : cursor+n+int(length)]
 		cmp := bytes.Compare(head, key)
@@ -2147,23 +2155,23 @@ func (v *CompactPrimaryStripeView) findFrontKey(key []byte) (int, bool) {
 	rowStart := block * compactStreamRestart
 	rowEnd := min(rowStart+compactStreamRestart, v.rows)
 	if rowStart+1 >= rowEnd {
-		return 0, false
+		return rowEnd, false
 	}
 	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
 	if cursor < 0 || cursor >= len(data) {
-		return 0, false
+		return -1, false
 	}
 	length, n, ok := readCompactUvarint(data[cursor:])
 	if !ok || length > uint64(len(data)-cursor-n) {
-		return 0, false
+		return -1, false
 	}
 	cursor += n
-	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
-	candidate := append(scratch[:0], data[cursor:cursor+int(length)]...)
+	previousLen := int(length)
+	matched := compactCommonPrefix(data[cursor:cursor+previousLen], key)
 	cursor += int(length)
 	for row := rowStart + 1; row < rowEnd; row++ {
 		if cursor >= len(data) {
-			return 0, false
+			return -1, false
 		}
 		packed := data[cursor]
 		cursor++
@@ -2171,33 +2179,41 @@ func (v *CompactPrimaryStripeView) findFrontKey(key []byte) (int, bool) {
 		if packed == 0xff {
 			p, pn, ok := readCompactUvarint(data[cursor:])
 			if !ok {
-				return 0, false
+				return -1, false
 			}
 			cursor += pn
 			s, sn, ok := readCompactUvarint(data[cursor:])
 			if !ok {
-				return 0, false
+				return -1, false
 			}
 			cursor += sn
 			if p > uint64(^uint(0)>>1) || s > uint64(^uint(0)>>1) {
-				return 0, false
+				return -1, false
 			}
 			prefix, suffix = int(p), int(s)
 		}
-		if prefix > len(candidate) || suffix > len(data)-cursor {
-			return 0, false
+		if prefix > previousLen || suffix > len(data)-cursor {
+			return -1, false
 		}
-		candidate = append(candidate[:prefix], data[cursor:cursor+suffix]...)
+		previousLen = prefix + suffix
+		tail := data[cursor : cursor+suffix]
 		cursor += suffix
-		cmp := bytes.Compare(candidate, key)
-		if cmp == 0 {
-			return row, true
+		// The previous key was smaller. If the copied prefix includes
+		// its first differing byte, this key must also be smaller.
+		if prefix > matched {
+			continue
 		}
-		if cmp > 0 {
-			return 0, false
+		rest := key[prefix:]
+		same := compactCommonPrefix(tail, rest)
+		if same == len(rest) {
+			return row, same == len(tail)
 		}
+		if same < len(tail) && tail[same] > rest[same] {
+			return row, false
+		}
+		matched = prefix + same
 	}
-	return 0, false
+	return rowEnd, false
 }
 
 func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {

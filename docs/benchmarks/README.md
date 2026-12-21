@@ -1495,3 +1495,32 @@ Arbitrary values, wider results and joins with multiple matches may have
 different costs. The join timings overlap. Each VibeDB range sample
 recorded one 48-byte allocation across 40,000 calls. The new join and sum
 loops recorded none.
+
+### Seeking front-compressed primary keys
+
+Point lookup and both range boundaries now search the first key of each
+candidate block, then walk at most 63 suffixes in one block. The search
+tracks how many bytes matched the previous key. When the next key copies
+the first mismatching byte, it can skip the suffix comparison. This needs
+no additional index, reconstructed keys or change to the disk format.
+
+On the M4 Max, three alternating pairs of `BenchmarkFrontSeekBounds`
+measured both ends of a 128-row range within 256 front-compressed keys.
+The median fell from 5,115 ns at `53b415dd7` to 428 ns. Both reported
+0 B/op and 0 allocs/op.
+
+[SQL samples in execution order](compact-seek.csv) use the longer dense
+workload above with eight runs per binary. Each engine reopened its
+ordered database. The experimental version added a separate loop for
+linear projections. It showed no consistent gain and was dropped.
+
+| Median per query | Baseline | Shared seek | SQLite 3.51.0 |
+| --- | ---: | ---: | ---: |
+| 128-row primary range | 20.43 µs | 11.48 µs | 12.49 µs |
+| Primary self-join | 18.52 µs | 11.70 µs | 17.41 µs |
+| Full sum | 126.98 µs | 104.74 µs | 603.49 µs |
+
+Host load varied substantially. Shared-seek ranges spanned 10.15–39.50 µs
+and SQLite ranges spanned 5.84–39.07 µs. The full sum has no range
+boundary and illustrates the timing variation. The Go range loop recorded
+one 48-byte allocation per 40,000 queries in both versions.

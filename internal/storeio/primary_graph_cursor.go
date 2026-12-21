@@ -639,6 +639,13 @@ func (c *PrimaryGraphCursor) upperRankFromCurrent(upper []byte) (int, error) {
 	if c.row >= rows {
 		return rows, nil
 	}
+	if c.leaf.key.kind == compactStreamFront {
+		rank, _ := c.leaf.frontLowerBound(upper)
+		if rank < 0 {
+			return 0, ErrCommonPrimaryLeafCorrupt
+		}
+		return max(c.row, rank), nil
+	}
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
 	lo, hi := c.row, rows
 	for step := 1; ; step = min(step*2, rows-c.row) {

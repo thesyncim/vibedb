@@ -262,3 +262,55 @@ func TestCompactProjectionResolverNeverGrowsFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestLinearProjectionCursorResume(t *testing.T) {
+	records := make([]CommonPrimaryLeafRecord, 128)
+	for i := range records {
+		records[i] = CommonPrimaryLeafRecord{Key: fmt.Appendf(nil, "k%03d", i), Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"score":%d}`, 999-i)}}
+	}
+	view := compactProjectionTestView(t, records)
+	f, err := NewUnifiedProjectionFilter([][]byte{[]byte("/score")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta [1]UnifiedProjectionShapeWorkspace
+	var streams [1]UnifiedProjectionStreamWorkspace
+	var fields [1]UnifiedProjectionField
+	var seen [1]int
+	var scratch [128]byte
+	if !prepareUnifiedProjectionShape(&view, 0, f.resolvers, &meta[0], streams[:], scratch[:0]) {
+		t.Fatal("missing shape")
+	}
+	if _, _, ok := streams[0].view.barePrefixIntegerArithmetic(); !ok {
+		t.Fatalf("expected linear stream, got %d", streams[0].view.kind)
+	}
+	c := PrimaryGraphCursor{leaf: view, row: 29, upper: []byte("k099"), depth: 1}
+	defer c.Close()
+	fail := errors.New("stop")
+	next := 29
+	for _, limit := range []int{32, 1, 37} {
+		var progress UnifiedProjectionProgress
+		count := 0
+		ok, stopped, _, err := c.VisitProjected(f, &progress, seen[:], meta[:], streams[:], fields[:], scratch[:0], limit, func(row uint64, got []UnifiedProjectionField) error {
+			if row != uint64(count) || got[0].Kind != UnifiedProjectionFieldInteger || got[0].Integer != int64(999-next) {
+				t.Fatalf("row=%d value=%v", row, got)
+			}
+			if limit == 1 {
+				return fail
+			}
+			next++
+			count++
+			return nil
+		})
+		if limit == 1 {
+			if ok || stopped || !errors.Is(err, fail) || progress != (UnifiedProjectionProgress{}) || c.row != next {
+				t.Fatal("error advanced cursor", err, progress)
+			}
+		} else if !ok || !stopped || err != nil || progress.NativeMatched != limit || progress.Matched != limit || progress.Scanned != limit || c.row != next {
+			t.Fatal(err, progress, c.row)
+		}
+		if !reflect.ValueOf(streams).IsZero() || !reflect.ValueOf(fields).IsZero() {
+			t.Fatal("retained projection workspace")
+		}
+	}
+}

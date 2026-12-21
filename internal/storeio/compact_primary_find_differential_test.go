@@ -453,3 +453,55 @@ func FuzzCompactPrimaryFindKey(f *testing.F) {
 		compactFindCheckLeaf(t, "fuzz", false, keys, needle)
 	})
 }
+
+func frontSeekFixture(t testing.TB, keys [][]byte) CompactPrimaryStripeView {
+	t.Helper()
+	raw, err := encodeCompactFront(keys).appendBinary(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := openCompactStream(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return CompactPrimaryStripeView{key: stream, rows: len(keys)}
+}
+
+func TestFrontSeekAcrossRestartBlocks(t *testing.T) {
+	var keys [][]byte
+	for i := range 129 {
+		key := fmt.Appendf(nil, "a-long-shared-prefix/%03d/%c", i/4, 'a'+2*(i%4))
+		keys = append(keys, key)
+	}
+	view := frontSeekFixture(t, keys)
+	for _, key := range keys {
+		for _, needle := range [][]byte{key, key[:len(key)-1], append(slices.Clone(key), 0xff), nil, []byte("z")} {
+			compactFindCheck(t, "front", &view, keys, needle)
+			want, _ := slices.BinarySearchFunc(keys, needle, bytes.Compare)
+			for _, start := range []int{0, 1, 63, 64, 65, 127, 128, 129} {
+				cursor := PrimaryGraphCursor{leaf: view, row: start}
+				if got, err := cursor.upperRankFromCurrent(needle); err != nil || got != max(start, want) {
+					t.Fatalf("upper %q from %d: got %d,%v want %d", needle, start, got, err, max(start, want))
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkFrontSeekBounds(b *testing.B) {
+	keys := make([][]byte, 256)
+	for i := range keys {
+		keys[i] = fmt.Appendf(nil, "key/%06d", i)
+	}
+	cursor := PrimaryGraphCursor{leaf: frontSeekFixture(b, keys)}
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		cursor.row = cursor.leaf.FirstRankFrom(keys[i])
+		end, err := cursor.upperRankFromCurrent(keys[i+128])
+		if err != nil || cursor.row != i || end != i+128 {
+			b.Fatal(i, end, err)
+		}
+		i = (i + 1) & 127
+	}
+}
