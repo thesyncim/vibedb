@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb"
 )
@@ -388,4 +389,81 @@ func TestJournalGrowthKeepsCommitPositions(t *testing.T) {
 	checkRows(t, m.root, first.String(), 0)
 	checkRows(t, m.root, second.String(), 1)
 	checkRows(t, m.root, last.String(), 1)
+}
+
+func TestOversizedTransactionWhilePublishing(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		t.Run(fmt.Sprintf("two-spills=%t", both), func(t *testing.T) {
+			db := openSource(t, "local")
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
+			if both {
+				execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY, kind TEXT, pad TEXT) USING columnar")
+			} else {
+				execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+			}
+			p, m, _ := streamPair(t, db)
+			seed := p.Position()
+			for i := range 52 {
+				execSQL(t, db, wideColumnarInsert(i*512))
+				if both && i < 10 {
+					execSQL(t, db, strings.Replace(wideColumnarInsert(i*512), "items", "other", 1))
+				}
+			}
+			txPair(t, db, 50000)
+			called := false
+			p.tail.SetOverflowWriter(&stalledGroup{&p.log, func() error {
+				called = true
+				done := make(chan error, 1)
+				go func() {
+					ctx := t.Context()
+					err := db.Begin(ctx, vibedb.TxOptions{})
+					if err == nil {
+						_, err = db.Exec(ctx, "INSERT INTO items (id,kind) VALUES (50001,'a')")
+					}
+					if err == nil {
+						_, err = db.Exec(ctx, "INSERT INTO other (id) VALUES (50001)")
+					}
+					if err == nil {
+						err = db.Commit(ctx)
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					return err
+				case <-time.After(15 * time.Second):
+					return fmt.Errorf("transaction blocked by publisher")
+				}
+			}})
+			for pass := range 2 {
+				pos := step(t, p)
+				p.tail.SetOverflowWriter(&p.log)
+				if !called || pos.Base != seed.Base || step(t, m) != pos {
+					t.Fatal("expected pinned transaction on original seed", pos)
+				}
+				dst := filepath.Join(t.TempDir(), "copy")
+				if err := Restore(m.root, pos.String(), dst); err != nil {
+					t.Fatal(err)
+				}
+				restored, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer restored.Close()
+				for _, table := range []string{"items", "other"} {
+					rows, err := restored.Query(t.Context(), "SELECT id FROM "+table+" WHERE id >= 50000")
+					if err != nil {
+						t.Fatal(err)
+					}
+					count := 0
+					for rows.Next() {
+						count++
+					}
+					if err = rows.Close(); err != nil || count != pass+1 {
+						t.Fatal(table, count, err)
+					}
+				}
+			}
+		})
+	}
 }

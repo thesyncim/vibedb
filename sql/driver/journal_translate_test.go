@@ -13,7 +13,8 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func splitGroupFixture(t testing.TB) *JournalCursor {
+func splitGroupFixture(t testing.TB) *JournalCursor { return splitGroupWidth(t, 1) }
+func splitGroupWidth(t testing.TB, width int) *JournalCursor {
 	t.Helper()
 	ctx := t.Context()
 	s := pagedProcedureSession(t, true, 0)
@@ -43,6 +44,7 @@ func splitGroupFixture(t testing.TB) *JournalCursor {
 	}
 	t.Cleanup(c.Close)
 	for _, name := range []string{"left_items", "right_items"} {
+		value := strings.Repeat("a", width)
 		for base := 0; base < 4608; base += 512 {
 			var q strings.Builder
 			fmt.Fprintf(&q, "INSERT INTO %s (id,kind) VALUES ", name)
@@ -50,7 +52,7 @@ func splitGroupFixture(t testing.TB) *JournalCursor {
 				if i != 0 {
 					q.WriteByte(',')
 				}
-				fmt.Fprintf(&q, "(%d,'a')", base+i)
+				fmt.Fprintf(&q, "(%d,'%s')", base+i, value)
 			}
 			run(q.String())
 		}
@@ -62,7 +64,6 @@ func splitGroupFixture(t testing.TB) *JournalCursor {
 
 func TestDirectSplitDecisions(t *testing.T) {
 	c := splitGroupFixture(t)
-	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	err := c.db.txnLog.WithJournalCut(t.Context(), c.order, func(m *storeio.TxnMarker) error {
 		if err := c.capturePrefix(m); err != nil {
 			return err
@@ -74,7 +75,17 @@ func TestDirectSplitDecisions(t *testing.T) {
 		if bytes.HasPrefix(c.delta, original) {
 			t.Fatal("no decision rewrite")
 		}
-		want := bytes.Clone(c.delta)
+		buffered := bytes.Clone(c.delta)
+		want, err := spooledReference(c, m)
+		if err != nil {
+			return err
+		}
+		// A direct frame splits long appends into record-aligned entries.
+		// Require identical decision and growth headers, offsets and data.
+		if err := compareJournalFrames(buffered, want); err != nil {
+			return err
+		}
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 		for range 2 {
 			if err := c.capturePrefix(m); err != nil {
 				return err
@@ -128,10 +139,11 @@ func TestColumnarDecisionFault(t *testing.T) {
 func BenchmarkDirectSplitCapture(b *testing.B) {
 	c := splitGroupFixture(b)
 	err := c.db.txnLog.WithJournalCut(b.Context(), c.order, func(m *storeio.TxnMarker) error {
-		if err := c.captureGroup(m); err != nil {
+		want, err := spooledReference(c, m)
+		if err != nil {
 			return err
 		}
-		check := groupCheck{want: bytes.Clone(c.delta)}
+		check := groupCheck{want: want}
 		c.SetOverflowWriter(&check)
 		capture := func() error {
 			check.written = 0
@@ -567,7 +579,7 @@ func TestJournalCursorEmptyGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, _, raw, err := c.readGroup(ctx, nil); err != nil || len(raw) != 0 || c.pending >= 0 {
+	if _, _, raw, err := c.readGroup(ctx); err != nil || len(raw) != 0 || c.pending >= 0 {
 		t.Fatal(err, len(raw), c.pending)
 	}
 	if _, err := s.Exec(ctx, "INSERT INTO items VALUES (1,'a')"); err != nil {
@@ -580,4 +592,138 @@ func TestJournalCursorEmptyGroup(t *testing.T) {
 	if _, _, raw, err := c.Read(ctx); err != nil || len(raw) != 0 {
 		t.Fatal(err, len(raw))
 	}
+}
+
+type captureGroupBytes []byte
+
+func (g *captureGroupBytes) BeginGroup(n int, prefix []byte) error {
+	*g = append((*g)[:0], prefix...)
+	return nil
+}
+func (g *captureGroupBytes) WriteGroup(raw []byte) error {
+	*g = append(*g, raw...)
+	return nil
+}
+
+func TestPinnedGroupMatchesDirect(t *testing.T) {
+	c := splitGroupWidth(t, 1024)
+	var want captureGroupBytes
+	c.SetOverflowWriter(&want)
+	err := c.db.txnLog.WithJournalCut(t.Context(), c.order, func(m *storeio.TxnMarker) error {
+		if err := c.capturePrefix(m); err != nil {
+			return err
+		}
+		return c.captureDirect(m)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		err = c.db.txnLog.WithJournalCut(t.Context(), c.order, func(m *storeio.TxnMarker) error {
+			if err := c.capturePrefix(m); err != nil {
+				return err
+			}
+			if !c.pinGroup() {
+				t.Fatal("expected pinned group")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := groupCheck{want: want}
+		if i == 0 {
+			check.want = bytes.Clone(want)
+			check.want[len(want)-1] ^= 1
+		}
+		c.SetOverflowWriter(&check)
+		err = c.writePinned()
+		c.releasePins()
+		if i == 0 && err == nil || i == 1 && (err != nil || check.written != len(want)) {
+			t.Fatal(i, err, check.written, len(want))
+		}
+	}
+}
+
+func BenchmarkJournalGroupReplay(b *testing.B) {
+	c := splitGroupWidth(b, 1024)
+	var w captureGroupBytes
+	c.SetOverflowWriter(&w)
+	for _, mode := range []string{"locked", "pin-only", "pin-and-replay"} {
+		b.Run(mode, func(b *testing.B) {
+			ctx := b.Context()
+			capture := func(m *storeio.TxnMarker) error {
+				if err := c.capturePrefix(m); err != nil {
+					return err
+				}
+				if mode == "locked" {
+					return c.captureDirect(m)
+				}
+				if !c.pinGroup() {
+					b.Fatal("expected pinned group")
+				}
+				return nil
+			}
+			run := func() {
+				if err := c.db.txnLog.WithJournalCut(ctx, c.order, capture); err != nil {
+					b.Fatal(err)
+				}
+				if mode != "locked" {
+					var err error
+					if mode != "pin-only" {
+						err = c.writePinned()
+					}
+					c.releasePins()
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			run()
+			b.ReportAllocs()
+			if mode != "pin-only" {
+				b.SetBytes(int64(len(w)))
+			}
+			for b.Loop() {
+				run()
+			}
+		})
+	}
+}
+
+func spooledReference(c *JournalCursor, m *storeio.TxnMarker) ([]byte, error) {
+	if err := c.capturePrefix(m); err != nil {
+		return nil, err
+	}
+	spool, err := storeio.NewImageSpool()
+	if err != nil {
+		return nil, err
+	}
+	defer spool.Close()
+	if err := c.captureEntries(spool, false); err != nil {
+		return nil, err
+	}
+	raw := bytes.Clone(c.delta)
+	c.delta = nil
+	return raw, nil
+}
+func compareJournalFrames(whole, stream storeio.ImageDelta) error {
+	for len(whole) > 0 {
+		name, off, size, data, err := whole.Take()
+		if err != nil {
+			return err
+		}
+		for len(data) > 0 {
+			key, start, growth, part, err := stream.Take()
+			if err != nil || !bytes.Equal(key, name) || start != off || growth != size || len(part) == 0 || !bytes.HasPrefix(data, part) || (size != 0 || string(name) == "txn.vtm") && len(part) != len(data) {
+				return errors.New("streamed journal differs from buffered cut")
+			}
+			off += uint64(len(part))
+			data = data[len(part):]
+		}
+	}
+	if len(stream) != 0 {
+		return errors.New("extra streamed entries")
+	}
+	return nil
 }

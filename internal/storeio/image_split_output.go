@@ -100,3 +100,14 @@ func (a *packedAppend) startEntry(off uint64) {
 	binary.LittleEndian.PutUint64(a.buf[9:], 0)
 	copy(a.buf[21:], a.name)
 }
+
+func (a *packedAppend) streamGrowth(output *SplitOutput, dst *RecoveryPosition, n uint64) error {
+	growth := ImageDelta(a.raw[:0])
+	if err := dst.growImage(&growth, a.name, n); err != nil {
+		return err
+	}
+	if len(growth) != 0 {
+		return output.emit(growth)
+	}
+	return nil
+}

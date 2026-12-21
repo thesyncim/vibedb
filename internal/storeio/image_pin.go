@@ -86,12 +86,19 @@ func (pin *SplitPin) Release() {
 	splitLeases.Release(v)
 }
 
+func (pin *SplitPin) Active() bool { return pin.lease != nil }
+
 // Stream reads only the pinned spill, never the active recovery journal.
 func (pin *SplitPin) Stream(name string, from, dst RecoveryPosition, out *SplitOutput) (RecoveryPosition, error) {
+	var d ImageDelta
+	return pin.StreamGroup(&d, name, from, dst, TxnMarkerHeader{}, out)
+}
+
+// StreamGroup translates references in the caller's private decision prefix.
+func (pin *SplitPin) StreamGroup(d *ImageDelta, name string, from, dst RecoveryPosition, marker TxnMarkerHeader, out *SplitOutput) (RecoveryPosition, error) {
 	v := pin.lease
 	if v == nil || out == nil || from != v.from || from.Sequence != dst.Sequence || from.Sequence > v.end.Sequence {
 		return dst, ErrJournalGap
 	}
-	var d ImageDelta
-	return pin.owner.appendWindow(&d, nil, name, from, dst, TxnMarkerHeader{}, out, v.end, v)
+	return pin.owner.appendWindow(d, nil, name, from, dst, marker, out, v.end, v)
 }

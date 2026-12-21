@@ -532,21 +532,25 @@ can write it directly to the WAL. It writes the digest only after every
 entry passes validation and the length matches. A failed capture
 truncates the unfinished tail.
 
-When only one table changed and the cut has no transaction decisions,
-the publisher can reuse an existing split spill. It copies the active
-journal suffix into unused ring space while holding the writer locks.
-Then it releases the catalog, transaction and table locks before sizing,
-verifying and writing the frame. Ordinary appends can commit during
-replay and appear in a later frame. Replay holds an immutable range
-prefix and reserves the suffix immediately before the ring head.
+The publisher freezes all table positions and transaction decisions under
+one set of writer locks. For each eligible split spill it copies the active
+journal suffix into unused ring space. It stages the remaining table
+entries in memory. Once the cut is stable it releases the catalog,
+transaction and table locks. It then sizes and replays the pinned spills,
+writing the decision prefix first and the journals in filename order.
+Concurrent commits appear in a later frame.
+
+Replay holds an immutable range prefix and reserves the suffix immediately
+before the ring head.
 Splits and checkpoints append at the tail while replay reads the earlier
 ranges. If the tail reaches the reservation, the writer drops its history
 and continues. The current frame can finish, but the next cut may need
 a new seed. A detached spill closes when replay releases its last reader.
 
-If the ring lacks space, the publisher keeps the writer locks through
-replay. Multi-table cuts, spool output and the final handoff fence also
-retain those locks.
+If no spill can be pinned, or the remaining entries and two copies of
+the decisions exceed the in-memory frame limit, the publisher keeps
+the writer locks through replay. Spool output and the final handoff
+fence also retain those locks.
 
 The WAL still contains one frame, with an empty name, offset zero and
 one digest. A receiver verifies the whole frame before acknowledging it.
@@ -589,8 +593,9 @@ headers to size the frame and calculate provisional decision references.
 It skips the rest of large values once they extend beyond the read buffer.
 During replay it reloads the original decisions, verifies each full record
 and computes the references again. A checksum failure or a difference
-between the two decision digests aborts the private frame. Both steps
-still hold the writer locks.
+between the two decision digests aborts the private frame. For pinned
+cuts both passes use the private decision copy, including any references
+already translated while staging smaller tables.
 
 When a replica acknowledges all retained splits, the publisher detaches
 journal buffers larger than 64 KiB from that table. Publishers share one

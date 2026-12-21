@@ -639,6 +639,13 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 		defer packed.release()
 		packed.out = frame
 		packed.name = name
+		// Match buffered replay's final capacity and recycle count. A
+		// larger backlog still grows one journal window at a time.
+		if n <= RecoveryJournalMaxCapacityBytes {
+			if err := packed.streamGrowth(output, &dst, n); err != nil {
+				return dst, err
+			}
+		}
 	} else if n > RecoveryJournalMaxCapacityBytes {
 		return dst, ErrImageOverflow
 	} else if n != 0 {
@@ -757,14 +764,8 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 	}
 	individual := false
 	if output != nil && length > 0 {
-		growth := ImageDelta(a.raw[:0])
-		if err := dst.growImage(&growth, a.name, uint64(length)); err != nil {
+		if err := a.streamGrowth(output, dst, uint64(length)); err != nil {
 			return err
-		}
-		if len(growth) > 0 {
-			if err := output.emit(growth); err != nil {
-				return err
-			}
 		}
 		a.buf = a.raw[:0]
 		count := end.Sequence - dst.Sequence
