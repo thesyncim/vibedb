@@ -232,7 +232,7 @@ func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, base int64)
 	}
 	b := s.buffer[at-s.start:]
 	n, ok := imageRecordSize(b, sector)
-	if !ok || n <= 0 || uint64(n) > s.capacity-at {
+	if !ok || n <= 0 || uint64(n) > min(s.capacity-at, RecoveryJournalMaxCapacityBytes) {
 		return nil, ErrJournalGap
 	}
 	if n > len(b) {
@@ -268,7 +268,7 @@ func (z *ImageInflater) take(d *ImageDelta, patch func(string, int64, uint64, []
 		return
 	}
 	off &^= packedImageOffset
-	if off < recoveryJournalRegionStart || string(name) == "txn.vtm" || size > RecoveryJournalMaxCapacityBytes || uint64(len(data)) >= size || off+size > recoveryJournalRegionStart+RecoveryJournalMaxCapacityBytes {
+	if off < recoveryJournalRegionStart || string(name) == "txn.vtm" || size > RecoveryJournalMaxCapacityBytes || uint64(len(data)) >= size || off > recoveryJournalRegionStart+ReplicaJournalMaxBytes-size {
 		return nil, 0, 0, nil, ErrJournalGap
 	}
 	need := int(size)

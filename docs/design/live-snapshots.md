@@ -564,9 +564,14 @@ A spill uses an unlinked file as a circular buffer. Once the WAL syncs
 a prefix, the next capture can reuse those bytes without moving the
 remaining records. The publisher borrows a 64 KiB transfer block only
 during the copy. Once at most 64 KiB of history remains, acknowledgement
-can copy that suffix into memory and close the file. The spill and the
-destination journal each have a separate 45,043-sector limit. Reclaiming
-spill space does not extend the destination journal.
+can copy that suffix into memory and close the file. The spill holds up to 45,043 sectors per table.
+
+The restore journal accumulates changes since the seed, including changes
+the mirror already acknowledged. For adaptive tables it can grow past
+the source's working capacity in 1 MiB increments. Allow up to just under
+2 GiB per table on the restore volume. A clean close after replay reclaims
+the extra space. Fixed journals keep their original size. When the restore
+journal fills, the publisher needs a new seed.
 
 Restore hashes the frame while patching a private copy. Raw appends use
 64 KiB chunks. A packed entry can require space for one encoded journal.

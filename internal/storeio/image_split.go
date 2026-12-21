@@ -454,15 +454,24 @@ func sameImageWindow(a, b RecoveryJournalHeader) bool {
 // growImage emits the two destination header slots before any record that
 // exceeds its current capacity. The source may grow at a different cut.
 func (dst *RecoveryPosition) growImage(d *ImageDelta, name string, n uint64) error {
-	if dst.Offset > RecoveryJournalMaxCapacityBytes || n > RecoveryJournalMaxCapacityBytes-dst.Offset {
+	if dst.Offset > ReplicaJournalMaxBytes || n > ReplicaJournalMaxBytes-dst.Offset || n > RecoveryJournalMaxCapacityBytes {
 		return ErrJournalGap
 	}
 	h := &dst.Header
 	if dst.Offset+n > h.Capacity {
-		if !h.AdaptiveCapacity || dst.Offset+n > h.MaxCapacity || h.RecycleCount == ^uint64(0) {
+		if !h.AdaptiveCapacity || h.RecycleCount == ^uint64(0) {
 			return ErrJournalGap
 		}
-		h.Capacity = min(h.MaxCapacity, max(h.Capacity*2, dst.Offset+n))
+		need := dst.Offset + n
+		if need <= h.MaxCapacity {
+			h.Capacity = min(h.MaxCapacity, max(h.Capacity*2, need))
+		} else {
+			// The source can recycle repeatedly while the replica retains
+			// its original base. Grow the restore file in bounded increments
+			// without changing the table's ordinary working capacity.
+			const step = 1 << 20
+			h.Capacity = min(ReplicaJournalMaxBytes, (need+step-1)&^(step-1))
+		}
 		h.RecycleCount++
 		hdr, err := d.reserve(name, 0, recoveryJournalRegionStart+h.Capacity, recoveryJournalRegionStart)
 		if err != nil {

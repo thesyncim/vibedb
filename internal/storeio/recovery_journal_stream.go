@@ -39,7 +39,7 @@ func (s *recoveryRecordStream) open(file *os.File, capacity uint64) error {
 	if err != nil {
 		return err
 	}
-	if capacity > RecoveryJournalMaxCapacityBytes ||
+	if capacity > ReplicaJournalMaxBytes ||
 		size < int64(recoveryJournalRegionStart)+int64(capacity) {
 		return io.ErrUnexpectedEOF
 	}
@@ -85,7 +85,7 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 		batchEnd := uint64(probeSize) + uint64(binary.LittleEndian.Uint32(prefix[28:32]))
 		standaloneEnd := batchEnd + uint64(binary.LittleEndian.Uint32(prefix[24:28]))
 		for _, end := range [...]uint64{batchEnd, standaloneEnd} {
-			if end <= remaining && end > needed {
+			if end <= min(remaining, RecoveryJournalMaxCapacityBytes) && end > needed {
 				needed = end
 			}
 		}

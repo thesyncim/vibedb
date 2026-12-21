@@ -522,8 +522,16 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 			target.size = info.Size()
 		}
 		if size != 0 && name != "txn.vtm" {
-			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(target.size) || size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
+			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(target.size) || size > storeio.ReplicaJournalMaxBytes+uint64(len(payload)) {
 				return errWAL
+			}
+			if size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
+				const slot = storeio.RecoveryJournalHeaderSize
+				h, err := storeio.DecodeRecoveryJournalHeader(payload[:slot])
+				if err != nil || h.Capacity+2*slot != size || !bytes.Equal(payload[:slot], payload[slot:]) ||
+					size-uint64(target.size) > storeio.RecoveryJournalMaxCapacityBytes+(1<<20) {
+					return errWAL
+				}
 			}
 		}
 		if size != 0 {

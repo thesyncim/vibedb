@@ -87,13 +87,18 @@ const (
 	// append cannot rewrite an already-synced earlier record.
 	RecoveryJournalMinSectorSize = 512
 	// RecoveryJournalMaxCapacityBytes is the authoritative upper bound for the
-	// preallocated record region and the buffer read by recovery. The maximum
+	// ordinary record region and any individual record read by recovery. The maximum
 	// transaction profile stores a 16 MiB command, 15,104 exact intent rows
 	// (256 per relation), relation/control/manifest framing, and 15,182 entry headers. The cross-
 	// package profile test derives this exact sector count from the codecs.
 	// Individual owners still seal only their configured document budget;
 	// this hard parsing ceiling is not the default allocation size.
 	RecoveryJournalMaxCapacityBytes = uint64(45043) * RecoveryJournalMinSectorSize
+
+	// ReplicaJournalMaxBytes bounds the cumulative records in a translated
+	// restore file. Keep the entire file addressable by a signed 32-bit int.
+	// Ordinary writes and individual recovery records retain their own bound.
+	ReplicaJournalMaxBytes = uint64(1<<31 - recoveryJournalRegionStart - RecoveryJournalMinSectorSize)
 
 	// RecoveryJournalFormat is the sole admitted recovery-journal grammar.
 	RecoveryJournalFormat = uint32(0)
@@ -122,6 +127,7 @@ const (
 	recoveryJournalFlagPortableCapacity = uint32(1 << 1)
 	recoveryJournalFlagAdaptiveCapacity = uint32(1 << 2)
 	recoveryJournalFlagImageProof       = uint32(1 << 3)
+	recoveryJournalFlagExtendedImage    = uint32(1 << 4)
 
 	// RecordKindPut marks a same-size inline value replacement.
 	recoveryRecordKindPut = uint16(1)
@@ -647,7 +653,7 @@ func validateRecoveryJournalHeader(h RecoveryJournalHeader) error {
 	}
 	sector := uint64(h.SectorSize)
 	if h.Capacity == 0 ||
-		h.Capacity > RecoveryJournalMaxCapacityBytes ||
+		h.Capacity > ReplicaJournalMaxBytes || (!h.AdaptiveCapacity && h.Capacity > RecoveryJournalMaxCapacityBytes) ||
 		h.Capacity%sector != 0 {
 		return fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
 	}
@@ -712,6 +718,9 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 	}
 	if h.AdaptiveCapacity {
 		flags |= recoveryJournalFlagAdaptiveCapacity
+		if h.Capacity > RecoveryJournalMaxCapacityBytes {
+			flags |= recoveryJournalFlagExtendedImage
+		}
 	}
 	if h.ImageProof != ([32]byte{}) {
 		flags |= recoveryJournalFlagImageProof
@@ -760,7 +769,10 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	h.Capacity = binary.LittleEndian.Uint64(src[72:80])
 	h.RecycleCount = binary.LittleEndian.Uint64(src[80:88])
 	flags := binary.LittleEndian.Uint32(src[88:92])
-	if flags&^(recoveryJournalFlagSealedCapacity|recoveryJournalFlagPortableCapacity|recoveryJournalFlagAdaptiveCapacity|recoveryJournalFlagImageProof) != 0 {
+	const allowed = recoveryJournalFlagSealedCapacity | recoveryJournalFlagPortableCapacity |
+		recoveryJournalFlagAdaptiveCapacity | recoveryJournalFlagImageProof | recoveryJournalFlagExtendedImage
+	extended := flags&recoveryJournalFlagExtendedImage != 0
+	if flags&^allowed != 0 || extended != (h.Capacity > RecoveryJournalMaxCapacityBytes) {
 		return RecoveryJournalHeader{}, fmt.Errorf("%w: header flags", ErrRecoveryJournalCorrupt)
 	}
 	h.SealedCapacity = flags&recoveryJournalFlagSealedCapacity != 0
@@ -2038,7 +2050,7 @@ func (rj *RecoveryJournal) capacityLimit() uint64 {
 	if rj.header.AdaptiveCapacity && rj.header.MaxCapacity > rj.header.Capacity {
 		return rj.header.MaxCapacity
 	}
-	return rj.header.Capacity
+	return min(rj.header.Capacity, RecoveryJournalMaxCapacityBytes)
 }
 
 func (rj *RecoveryJournal) ensureAppendCapacity(end uint64) error {
@@ -2543,7 +2555,7 @@ func (rj *RecoveryJournal) PreparedBatchFitsAllocated(plan RecoveryBatchPlan) bo
 	end, ok := checkedSizeAdd(
 		rj.cursor, uint64(plan.padded), ^uint64(0),
 	)
-	return ok && end <= rj.header.Capacity
+	return ok && end <= min(rj.header.Capacity, RecoveryJournalMaxCapacityBytes)
 }
 
 // EnsureAdaptiveCapacityForBatch pre-grows an AdaptiveCapacity journal to the

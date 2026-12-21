@@ -385,6 +385,13 @@ in format compatibility checks.
 | 3 | Sealed, portable allocation. Portable requires the seal bit. |
 | 4 | Adaptive redo journal only. Cannot combine with sealed capacity. |
 
+Flag 16 marks an adaptive restore journal whose record region exceeds
+45,043 sectors. It is required above that threshold and invalid below
+or at it. The largest extended file is 2 GiB minus one 512-byte sector,
+including both header slots. Each record still fits the ordinary journal
+limit. Restore checks both copies of an extended growth header before
+resizing. Readers without flag 16 support reject extended journals.
+
 Flag 8 is specific to the redo journal and combines with the capacity
 flags. A checkpointed publisher can carry a proof across journal recycles.
 The initial proof is SHA-256 over the checkpoint's encoded

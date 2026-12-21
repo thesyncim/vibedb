@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -565,4 +566,58 @@ func BenchmarkColumnarPostSplitNext(b *testing.B) {
 		i++
 	}
 	b.ReportMetric(float64(p.Position().End-base.End)/float64(b.N), "WAL-B/op")
+}
+
+func TestColumnarMirrorBeyondJournalWindow(t *testing.T) {
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
+	p, m, _ := streamPair(t, db)
+	base := p.Position().Base
+	pad := strings.Repeat("x", 1024)
+	var pos Position
+	var changes JournalChanges
+	defer changes.Close()
+	from := p.Position()
+	for i := range 24 {
+		for batch := range 2 {
+			q := strings.Replace(columnarValues(i*1024+batch*512, 512), "id,kind", "id,kind,pad", 1)
+			execSQL(t, db, strings.ReplaceAll(q, "'a')", "'a','"+pad+"')"))
+		}
+		pos = step(t, p)
+		if pos.Base != base || step(t, m) != pos {
+			t.Fatalf("lost original seed after %d rows (offset %d)", (i+1)*1024, pos.End)
+		}
+		count := 0
+		err := changes.Visit(m.root, from, pos, func(_ string, rows []storeio.RecoveryBatchEntry) error { count += len(rows); return nil })
+		if err != nil || count != 1024 {
+			t.Fatal(i, count, err)
+		}
+		from = pos
+	}
+	if pos.End <= 23<<20 {
+		t.Fatal("fixture too small", pos)
+	}
+	checkRows(t, m.root, pos.String(), 24*1024)
+
+	root := p.root
+	if err := p.Checkpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := (Source{Name: "test", DB: db}).OpenCursor(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	if resumed.Position() != pos {
+		t.Fatal("resume changed position", resumed.Position(), pos)
+	}
+	execSQL(t, db, columnarValues(24576, 1))
+	after := step(t, resumed)
+	if after.Base != base {
+		t.Fatal("lost original seed on resume")
+	}
+	checkRows(t, root, after.String(), 24577)
 }
