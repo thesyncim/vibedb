@@ -61,6 +61,19 @@ const (
 	RowLockWaitSkipLocked RowLockWaitMode = 2
 )
 
+// RowLockHolderError is a refused acquire (ErrRowLocked or
+// ErrDeadlockDetected) whose blocking holder the participant proved is a
+// transaction of this coordinator: Local is its transaction ID. The waiter
+// settles that holder inline if its idle window is spent, and acquires
+// again, instead of waiting out the holder's lease. errors.Is matches Err.
+type RowLockHolderError struct {
+	Local uint64
+	Err   error
+}
+
+func (e *RowLockHolderError) Error() string { return e.Err.Error() }
+func (e *RowLockHolderError) Unwrap() error { return e.Err }
+
 // DefaultRowLockLeaseTTL is the default shard-leader lock lease duration.
 const DefaultRowLockLeaseTTL = 30 * time.Second
 
@@ -220,15 +233,42 @@ func (t *InteractiveTxn) AcquireRowLocks(
 	hasPriorLocks := t.lockKeys > 0
 	t.mu.Unlock()
 
-	res, err := locker.AcquireRowLocks(ctx, groupID, txnID, ownerTS, RowLockAcquireRequest{
-		Keys:          keys,
-		Strength:      strength,
-		WaitMode:      waitMode,
-		HasPriorLocks: hasPriorLocks,
-		LeaseTTL:      DefaultRowLockLeaseTTL,
-		WaitTimeout:   waitTimeout,
-	})
-	if err != nil {
+	// A blocking acquire first probes without waiting when idle expiry can
+	// settle a holder of ours: a refusal names the holder, and one this
+	// coordinator owns that sat idle past its timeout is settled here, so
+	// the acquire never parks behind an abandoned transaction. A live
+	// holder costs the one probe, then the acquire parks as asked.
+	probe := waitMode == RowLockWaitBlock && t.coord.idleExpiryEnabled()
+	var (
+		res RowLockResult
+		err error
+	)
+	for {
+		mode := waitMode
+		if probe {
+			mode = RowLockWaitNoWait
+		}
+		res, err = locker.AcquireRowLocks(ctx, groupID, txnID, ownerTS, RowLockAcquireRequest{
+			Keys:          keys,
+			Strength:      strength,
+			WaitMode:      mode,
+			HasPriorLocks: hasPriorLocks,
+			LeaseTTL:      DefaultRowLockLeaseTTL,
+			WaitTimeout:   waitTimeout,
+		})
+		if err == nil {
+			break
+		}
+		var holder *RowLockHolderError
+		if errors.As(err, &holder) && holder.Local != txnID &&
+			t.coord.settleIdleExpiredOwner(ctx, holder.Local) {
+			// Each settle unregisters one transaction, so this terminates.
+			continue
+		}
+		if probe && errors.Is(err, ErrRowLocked) {
+			probe = false
+			continue
+		}
 		return RowLockResult{}, err
 	}
 	if res.AcquiredCount == 0 {
@@ -900,6 +940,9 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 
 		if req.WaitMode == RowLockWaitNoWait {
 			lt.mu.Unlock()
+			if len(conflictHolders) != 0 {
+				return RowLockResult{}, &RowLockHolderError{Local: conflictHolders[0].txnID, Err: ErrRowLocked}
+			}
 			return RowLockResult{}, ErrRowLocked
 		}
 
