@@ -63,6 +63,12 @@ func TestSegmentedTabletRouterBytePackedAnchorLayout(t *testing.T) {
 		}
 		globalByID[entry.LocalID] = entry
 	}
+	layout, err := PlanTabletLayout(leaves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned := make([]GlobalTabletCatalogLocatorEntry, len(leaves))
+	layout.fillOrderedLocators(planned)
 	for rank, first, page := 0, 0, 0; rank < len(leaves); rank++ {
 		if rank == ends[page] {
 			first = rank
@@ -74,6 +80,9 @@ func TestSegmentedTabletRouterBytePackedAnchorLayout(t *testing.T) {
 			t.Fatalf("rank=%d route=%+v", rank, route)
 		}
 		entry := globalByID[leaf.LocalID]
+		if planned[rank] != entry {
+			t.Fatalf("rank %d planned %+v, encoded %+v", rank, planned[rank], entry)
+		}
 		if entry.PageID != route.PageID || entry.RowSlot != route.RowSlot ||
 			entry.State != GlobalTabletCatalogLocatorLive {
 			t.Fatalf("rank=%d global entry=%+v route=%+v", rank, entry, route)

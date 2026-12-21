@@ -318,7 +318,8 @@ func PromotePrimaryLeavesToCatalog(
 	}
 	sink := transactionPrimaryGraphSink{tx: tx}
 	const tabletID = uint32(0)
-	_, anchorPagesCount, err := PlanSegmentedTabletRouterAnchors(leaves)
+	layout, err := PlanTabletLayout(leaves)
+	anchorPagesCount := layout.PageCount()
 	if err != nil {
 		return PageRef{}, err
 	}
@@ -366,8 +367,8 @@ func PromotePrimaryLeavesToCatalog(
 		Generation: sink.BuildGeneration(),
 		AnchorKind: PagePrimaryAnchor, LeafKind: PagePrimaryLeaf,
 	}
-	if _, _, _, _, err := EncodeSegmentedTabletRouter(
-		rawRoot, rawLocator, rawAnchors, header, anchorRefs, leaves,
+	if _, _, _, _, err := layout.Encode(
+		rawRoot, rawLocator, rawAnchors, header, anchorRefs,
 	); err != nil {
 		return PageRef{}, err
 	}
@@ -883,24 +884,14 @@ func buildPrimaryTablets(
 				LocalID: localID, Fence: fences[rank],
 				Ref: tabletLeaves[rank].ref,
 			}
-			locatorEntries[rank] = GlobalTabletCatalogLocatorEntry{
-				LocalID: localID,
-				PageID:  uint8(rank / SegmentedTabletRouterRowsPerPage),
-				RowSlot: uint8(rank % SegmentedTabletRouterRowsPerPage),
-				State:   GlobalTabletCatalogLocatorLive,
-			}
 		}
 
-		ends, pageCount, err := PlanSegmentedTabletRouterAnchors(routerLeaves)
+		layout, err := PlanTabletLayout(routerLeaves)
 		if err != nil {
 			return nil, err
 		}
-		for pageID, first := 0, 0; pageID < pageCount; pageID++ {
-			for rank := first; rank < ends[pageID]; rank++ {
-				locatorEntries[rank].PageID, locatorEntries[rank].RowSlot = uint8(pageID), uint8(rank-first)
-			}
-			first = ends[pageID]
-		}
+		layout.fillOrderedLocators(locatorEntries)
+		pageCount := layout.PageCount()
 		anchorPages := make([]PrimaryGraphBuildPage, pageCount)
 		anchorRefs := make([]PageRef, pageCount)
 		for pageID := range pageCount {
@@ -942,8 +933,8 @@ func buildPrimaryTablets(
 			Generation: sink.BuildGeneration(),
 			AnchorKind: PagePrimaryAnchor, LeafKind: PagePrimaryLeaf,
 		}
-		if _, _, _, _, err := EncodeSegmentedTabletRouter(
-			rawRoot, rawLocator, rawAnchors, header, anchorRefs, routerLeaves,
+		if _, _, _, _, err := layout.Encode(
+			rawRoot, rawLocator, rawAnchors, header, anchorRefs,
 		); err != nil {
 			return nil, err
 		}

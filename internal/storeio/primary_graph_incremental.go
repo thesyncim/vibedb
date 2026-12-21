@@ -193,24 +193,14 @@ func stagePrimaryTabletWindow(
 		routerLeaves[rank] = SegmentedTabletRouterLeaf{
 			LocalID: localID, Fence: fences[rank], Ref: leaves[rank].ref,
 		}
-		locatorEntries[rank] = GlobalTabletCatalogLocatorEntry{
-			LocalID: localID,
-			PageID:  uint8(rank / SegmentedTabletRouterRowsPerPage),
-			RowSlot: uint8(rank % SegmentedTabletRouterRowsPerPage),
-			State:   GlobalTabletCatalogLocatorLive,
-		}
 	}
 
-	ends, pageCount, err := PlanSegmentedTabletRouterAnchors(routerLeaves)
+	layout, err := PlanTabletLayout(routerLeaves)
 	if err != nil {
 		return primaryCatalogChild{}, err
 	}
-	for pageID, first := 0, 0; pageID < pageCount; pageID++ {
-		for rank := first; rank < ends[pageID]; rank++ {
-			locatorEntries[rank].PageID, locatorEntries[rank].RowSlot = uint8(pageID), uint8(rank-first)
-		}
-		first = ends[pageID]
-	}
+	layout.fillOrderedLocators(locatorEntries)
+	pageCount := layout.PageCount()
 	if contiguous, ok := sink.(interface{ EnsureContiguousBuildBytes(uint64) error }); ok {
 		need := uint64(pageCount)*uint64(SegmentedTabletRouterAnchorPageBytes) +
 			uint64(GlobalTabletCatalogLocatorBytes) +
@@ -269,8 +259,8 @@ func stagePrimaryTabletWindow(
 		Generation: sink.BuildGeneration(),
 		AnchorKind: PagePrimaryAnchor, LeafKind: PagePrimaryLeaf,
 	}
-	if _, _, _, _, err := EncodeSegmentedTabletRouter(
-		rawRoot, rawLocator, rawAnchors, header, anchorRefs, routerLeaves,
+	if _, _, _, _, err := layout.Encode(
+		rawRoot, rawLocator, rawAnchors, header, anchorRefs,
 	); err != nil {
 		return primaryCatalogChild{}, err
 	}

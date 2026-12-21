@@ -1267,6 +1267,7 @@ var errColumnarChunkTooLarge = errors.New("vibedb: columnar chunk too large for 
 // copy untouched leaves in order. A replacement must pair each retired page
 // with its original slot. A split or removal invalidates that correspondence.
 type columnarStage struct {
+	layout  storeio.TabletLayout
 	current []structuralLeaf
 	leaves  []storeio.SegmentedTabletRouterLeaf
 	retired []storeio.PageRef
@@ -1649,7 +1650,8 @@ func (c *Table) putColumnarTabletLocked(
 	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
 		return storeio.ErrTooManyPages
 	}
-	_, pageCount, planErr := storeio.PlanSegmentedTabletRouterAnchors(newLeaves)
+	layout, planErr := storeio.PlanTabletLayout(newLeaves)
+	pageCount := layout.PageCount()
 	if planErr != nil {
 		if errors.Is(planErr, storeio.ErrSegmentedTabletRouterNoSpace) &&
 			len(inKeys) > 1 && len(stagedImages) > len(current) {
@@ -1667,7 +1669,7 @@ func (c *Table) putColumnarTabletLocked(
 		return storeio.ErrTooManyPages
 	}
 
-	plan := columnarStage{current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
+	plan := columnarStage{layout: layout, current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
 	return c.commitPrimaryStructuralWithCountDelta(
 		state, path, structuralSplit, totalInserted, w.page[:],
 		&plan, plan.stage,
@@ -2541,7 +2543,8 @@ func (c *Table) deleteColumnarTabletLocked(
 		newLeaves[0].Fence = nil
 	}
 
-	_, pageCount, planErr := storeio.PlanSegmentedTabletRouterAnchors(newLeaves)
+	layout, planErr := storeio.PlanTabletLayout(newLeaves)
+	pageCount := layout.PageCount()
 	if planErr != nil {
 		return 0, planErr
 	}
@@ -2552,7 +2555,7 @@ func (c *Table) deleteColumnarTabletLocked(
 		return 0, storeio.ErrTooManyPages
 	}
 
-	plan := columnarStage{current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
+	plan := columnarStage{layout: layout, current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
 	err = c.commitPrimaryStructuralWithCountDelta(
 		state, path, structuralEmptyReclaim, -int64(totalDeleted), w.page[:],
 		&plan, plan.stage,

@@ -1191,3 +1191,31 @@ the opposite order from the previous pair.
 
 The 50-row median rose by 6.3% and the 1,024-row median fell by 3.5%.
 The samples overlap for both sizes. All runs used 282–288 B/op.
+
+### Planning and encoding tablet pages
+
+Run `go test ./internal/storeio -run '^$' -bench '^BenchmarkTabletLayoutCommit$' -benchmem -count 3 -benchtime=300ms`.
+A columnar commit needs the number of anchor pages before it reserves
+space. It can reuse those page boundaries when staging and encoding
+because assigning physical references leaves the keys and local IDs
+unchanged. The encoder checks the final references before publication.
+
+The benchmark varies the number of planning passes and uses the same
+encoder in both cases. It includes the root, locator and anchor pages,
+with no disk I/O. Medians on an M4 Max with two Go processors follow.
+
+| Leaves | Three passes | One pass | Heap per operation, both |
+| ---: | ---: | ---: | ---: |
+| 1 | 2.89 µs | 2.93 µs | 0 B |
+| 256 | 124 µs | 70.4 µs | 0 B |
+| 4,096 | 2.82 ms | 1.58 ms | 0 B |
+
+The single-leaf samples overlap. For larger tablets the median time
+fell by about 44%. Each rewrite still encodes all anchor pages.
+
+Four alternating pairs of 1,000 full rewrites on Linux arm64 tmpfs
+compared this change against `603fff1a7`. The 50-row median went from
+26.7 to 25.9 µs and the 1,024-row median from 196 to 191 µs. The samples
+overlap. Full operations used 282–288 B/op. A separate macOS heap
+profile traced recurring allocations to the immutable state records
+created by `nextFileState` for publication.

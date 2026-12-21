@@ -424,7 +424,8 @@ func (c *Table) stageNewPrimaryTablet(
 	if tx == nil || len(leaves) == 0 || len(leaves[0].Fence) != 0 {
 		return storeio.PageRef{}, 0, storeio.ErrInvalidWrite
 	}
-	_, pageCount, layoutErr := storeio.PlanSegmentedTabletRouterAnchors(leaves)
+	layout, layoutErr := storeio.PlanTabletLayout(leaves)
+	pageCount := layout.PageCount()
 	if layoutErr != nil {
 		return storeio.PageRef{}, 0, layoutErr
 	}
@@ -482,13 +483,13 @@ func (c *Table) stageNewPrimaryTablet(
 	rawAnchors := make(
 		[]byte, pageCount*storeio.SegmentedTabletRouterAnchorPageBytes,
 	)
-	if _, _, _, _, err := storeio.EncodeSegmentedTabletRouter(
+	if _, _, _, _, err := layout.Encode(
 		rawRoot, rawLocator, rawAnchors,
 		storeio.SegmentedTabletRouterHeader{
 			StoreID: c.storeID, TabletID: tabletID, Generation: generation,
 			AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
 		},
-		anchorRefs, leaves,
+		anchorRefs,
 	); err != nil {
 		return storeio.PageRef{}, 0, err
 	}
@@ -929,12 +930,19 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	if !isLocalized && (len(finalLeaves) == 0 || len(finalLeaves[0].Fence) != 0) {
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
+	var layout *storeio.TabletLayout
 	pageCount := 0
 	if !isLocalized {
-		_, pageCount, err = storeio.PlanSegmentedTabletRouterAnchors(finalLeaves)
-		if err != nil {
-			return err
+		if edits != nil {
+			layout = &edits.layout
+		} else {
+			planned, planErr := storeio.PlanTabletLayout(finalLeaves)
+			if planErr != nil {
+				return planErr
+			}
+			layout = &planned
 		}
+		pageCount = layout.PageCount()
 	}
 	if !isLocalized && (pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages) {
 		c.primaryMacroSplitRequired.Add(1)
@@ -1213,8 +1221,8 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 			rawRoot = routerScratch[:storeio.SegmentedTabletRouterRootBytes:storeio.SegmentedTabletRouterRootBytes]
 			rawLocator := routerScratch[storeio.SegmentedTabletRouterRootBytes:locatorEnd:locatorEnd]
 			rawAnchors := routerScratch[locatorEnd:n:n]
-			if _, _, _, _, err := storeio.EncodeSegmentedTabletRouter(
-				rawRoot, rawLocator, rawAnchors, header, anchorRefs, finalLeaves,
+			if _, _, _, _, err := layout.Encode(
+				rawRoot, rawLocator, rawAnchors, header, anchorRefs,
 			); err != nil {
 				return err
 			}

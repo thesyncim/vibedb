@@ -1026,3 +1026,80 @@ func FuzzOpenSegmentedTabletRouter(f *testing.F) {
 		_, _ = OpenSegmentedTabletRouter(root, locator, pages)
 	})
 }
+
+func TestTabletLayoutStagedReferences(t *testing.T) {
+	header, leaves, refs := segmentedTabletRouterTestInputs(t, SegmentedTabletRouterRowsPerPage+1)
+	root := make([]byte, SegmentedTabletRouterRootBytes)
+	locator := make([]byte, SegmentedTabletRouterLocatorBytes)
+	pages := make([]byte, len(refs)*SegmentedTabletRouterAnchorPageBytes)
+	if _, _, _, _, err := EncodeSegmentedTabletRouter(root, locator, pages, header, refs, leaves); err != nil {
+		t.Fatal(err)
+	}
+	expected := append(append(bytes.Clone(root), locator...), pages...)
+	last := &leaves[len(leaves)-1]
+	original := last.Ref
+	last.Ref = PageRef{}
+	plan, err := PlanTabletLayout(leaves)
+	if err != nil || plan.PageCount() != len(refs) {
+		t.Fatalf("plan %d: %v", plan.PageCount(), err)
+	}
+	encode := func() error {
+		_, _, _, _, err := plan.Encode(root, locator, pages, header, refs)
+		return err
+	}
+	if err := encode(); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("unstaged reference: %v", err)
+	}
+	last.Ref = original
+	last.Ref.Generation = header.Generation + 1
+	if err := encode(); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("future reference: %v", err)
+	}
+	last.Ref = original
+	clear(root)
+	clear(locator)
+	clear(pages)
+	if err := encode(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(expected, append(append(bytes.Clone(root), locator...), pages...)) {
+		t.Fatal("staged encoding differs")
+	}
+	if _, err := OpenSegmentedTabletRouter(root, locator, pages); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkTabletLayoutCommit(b *testing.B) {
+	for _, n := range []int{1, 256, 4096} {
+		header, leaves, refs := segmentedTabletRouterTestInputs(b, n)
+		root := make([]byte, SegmentedTabletRouterRootBytes)
+		locator := make([]byte, SegmentedTabletRouterLocatorBytes)
+		pages := make([]byte, len(refs)*SegmentedTabletRouterAnchorPageBytes)
+		for _, repeat := range []bool{true, false} {
+			name := "once"
+			if repeat {
+				name = "three"
+			}
+			b.Run(fmt.Sprintf("%d/%s", n, name), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if repeat {
+						for range 2 {
+							if _, count, err := PlanSegmentedTabletRouterAnchors(leaves); err != nil || count != len(refs) {
+								b.Fatalf("count %d: %v", count, err)
+							}
+						}
+					}
+					plan, err := PlanTabletLayout(leaves)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if _, _, _, _, err := plan.Encode(root, locator, pages, header, refs); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}

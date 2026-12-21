@@ -303,6 +303,49 @@ func segmentedTabletRouterCompareFences(
 	return left.length() - right.length()
 }
 
+// TabletLayout borrows the ordered leaves through encoding. A writer may fill
+// in page references after allocation. Local IDs and fences must stay fixed.
+type TabletLayout struct {
+	leaves []SegmentedTabletRouterLeaf
+	ends   [SegmentedTabletRouterMaxPages]int
+	count  int
+}
+
+// PlanTabletLayout computes the anchor boundaries once for budgeting,
+// allocation and encoding. The zero value cannot encode a tablet.
+func PlanTabletLayout(leaves []SegmentedTabletRouterLeaf) (TabletLayout, error) {
+	ends, count, err := PlanSegmentedTabletRouterAnchors(leaves)
+	if err != nil {
+		return TabletLayout{}, err
+	}
+	return TabletLayout{leaves: leaves, ends: ends, count: count}, nil
+}
+
+func (l *TabletLayout) PageCount() int { return l.count }
+
+// Both bulk builders assign local IDs in lexical order. Derive their
+// coordinates from the actual page breaks, including short anchor pages.
+func (l *TabletLayout) fillOrderedLocators(dst []GlobalTabletCatalogLocatorEntry) {
+	first := 0
+	for page, end := range l.ends[:l.count] {
+		for rank := first; rank < end; rank++ {
+			dst[rank] = GlobalTabletCatalogLocatorEntry{LocalID: l.leaves[rank].LocalID, PageID: uint8(page), RowSlot: uint8(rank - first), State: GlobalTabletCatalogLocatorLive}
+		}
+		first = end
+	}
+}
+
+// The locator and anchor ID arrays both use 0xffff for an empty slot.
+func fillEmptyTabletIDs(dst []byte) {
+	for len(dst) >= 8 {
+		binary.LittleEndian.PutUint64(dst, ^uint64(0))
+		dst = dst[8:]
+	}
+	for i := range dst {
+		dst[i] = 0xff
+	}
+}
+
 // EncodeSegmentedTabletRouter builds the complete initial tablet. pageDst
 // must contain one 8 KiB slice per required page, contiguously. anchorRefs are
 // in lexical page order and become stable page IDs 0..pageCount-1.
@@ -312,6 +355,20 @@ func EncodeSegmentedTabletRouter(
 	anchorRefs []PageRef,
 	leaves []SegmentedTabletRouterLeaf,
 ) (root, locator, pages []byte, pageCount int, err error) {
+	layout, err := PlanTabletLayout(leaves)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	return layout.Encode(rootDst, locatorDst, pageDst, header, anchorRefs)
+}
+
+// Encode checks the final references and writes the planned tablet.
+func (l *TabletLayout) Encode(
+	rootDst, locatorDst, pageDst []byte,
+	header SegmentedTabletRouterHeader,
+	anchorRefs []PageRef,
+) (root, locator, pages []byte, pageCount int, err error) {
+	leaves := l.leaves
 	if len(rootDst) < SegmentedTabletRouterRootBytes ||
 		len(locatorDst) < SegmentedTabletRouterLocatorBytes ||
 		header.StoreID == ([16]byte{}) ||
@@ -326,10 +383,7 @@ func EncodeSegmentedTabletRouter(
 			"%w: segmented router identity or geometry", ErrInvalidWrite,
 		)
 	}
-	ends, pageCount, err := PlanSegmentedTabletRouterAnchors(leaves)
-	if err != nil {
-		return nil, nil, nil, 0, err
-	}
+	ends, pageCount := &l.ends, l.count
 	if len(anchorRefs) != pageCount ||
 		len(pageDst) < pageCount*SegmentedTabletRouterAnchorPageBytes {
 		return nil, nil, nil, 0, fmt.Errorf(
@@ -342,9 +396,7 @@ func EncodeSegmentedTabletRouter(
 		)
 	}
 	locator = locatorDst[:SegmentedTabletRouterLocatorBytes]
-	for at := range locator {
-		locator[at] = 0xff
-	}
+	fillEmptyTabletIDs(locator)
 	var previous []byte
 	pageID, pageFirst := 0, 0
 	for rank, leaf := range leaves {
@@ -1477,9 +1529,7 @@ func segmentedTabletRouterEncodeAnchor(
 		return nil, fmt.Errorf("%w: anchor common envelope", err)
 	}
 	binary.LittleEndian.PutUint16(payload[0:2], uint16(count))
-	for at := segmentedTabletRouterAnchorLocalIDsAt; at < segmentedTabletRouterAnchorHandlesAt; at++ {
-		image[at] = 0xff
-	}
+	fillEmptyTabletIDs(image[segmentedTabletRouterAnchorLocalIDsAt:segmentedTabletRouterAnchorHandlesAt])
 	firstFence := fenceAt(0)
 	common := firstFence.length()
 	for rank := 1; rank < count; rank++ {
