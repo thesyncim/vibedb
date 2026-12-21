@@ -580,6 +580,12 @@ func (r *statementScalar) finalizeUnknownScalarOutput(
 		switch expr.Value.Kind {
 		case sqlast.OperandString:
 			node.representation = OutputSQLText
+		case sqlast.OperandNumber:
+			// PostgreSQL types a numeric constant by its spelling: int4 when
+			// it fits, then int8, else numeric.
+			node.representation = numericRepresentation(sqlast.ScalarType(expr))
+		case sqlast.OperandBool:
+			node.representation = OutputSQLBool
 		case sqlast.OperandParam:
 			if s != nil {
 				node.representation = parameterTypeOutputRepresentation(
