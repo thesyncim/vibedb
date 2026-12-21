@@ -827,11 +827,7 @@ func (c *Table) Len() uint64 {
 	if c == nil {
 		return 0
 	}
-	if c.isColumnar() && c.synchronous() {
-		c.visibilityMu.Lock()
-		defer c.visibilityMu.Unlock()
-	}
-	return c.visibleLogicalViewNoError().documentCount
+	return c.observeLogicalView(true).documentCount
 }
 
 // Generation returns the current reader-visible generation.
@@ -839,11 +835,7 @@ func (c *Table) Generation() uint64 {
 	if c == nil {
 		return 0
 	}
-	if c.isColumnar() && c.synchronous() {
-		c.visibilityMu.Lock()
-		defer c.visibilityMu.Unlock()
-	}
-	return c.visibleLogicalViewNoError().generation
+	return c.observeLogicalView(true).generation
 }
 
 // StateMetrics is one coherent, constant-size observation of reader-visible

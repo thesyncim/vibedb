@@ -1982,3 +1982,151 @@ func TestColumnarRewriteSparsePublication(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarPhysicalPublicationLifetime(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "publication.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	keys, b := buildColumnarTestBatch(0, 50)
+	defer columnbatch.PutBatch(b)
+	write := func() {
+		b.Cols[1].I64[0]++
+		if err := table.PutColumnarBatch(keys, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	checkReuse := func() {
+		write()
+		first := table.state.Load()
+		if !table.reusableColumnarState(first) {
+			t.Fatal("expected reusable state")
+		}
+		before := *first
+		write()
+		if table.state.Load() == first || *first != before {
+			t.Fatal("overwrote current root")
+		}
+		write()
+		if table.state.Load() != first || first.root.Generation <= before.root.Generation {
+			t.Fatal("displaced root was not reused")
+		}
+	}
+	checkReuse()
+	func() {
+		view, epoch, ok := table.enterReadEpoch()
+		if !ok {
+			t.Fatal("epoch entry")
+		}
+		defer epoch.Exit()
+		before := *view.state
+		for range 3 {
+			write()
+		}
+		if before != *view.state {
+			t.Fatal("changed epoch-pinned record")
+		}
+	}()
+	checkReuse()
+	func() {
+		snap, err := table.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		before := *snap.state
+		for range 3 {
+			write()
+		}
+		if before != *snap.state {
+			t.Fatal("changed snapshot record")
+		}
+	}()
+	checkReuse()
+}
+
+func TestColumnarPhysicalPublicationObservers(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "observer.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	keys, b := buildColumnarTestBatch(0, 50)
+	defer columnbatch.PutBatch(b)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var last uint64
+		for !stop.Load() {
+			gen, n := table.Generation(), table.Len()
+			if gen < last || (n != 0 && n != 50) {
+				t.Errorf("observer saw generation %d after %d, rows %d", gen, last, n)
+				return
+			}
+			last = gen
+			if view, epoch, ok := table.enterReadEpoch(); ok {
+				before := *view.state
+				_ = table.StateMetrics()
+				after := *view.state
+				epoch.Exit()
+				if before != after {
+					t.Error("unstable record")
+					return
+				}
+			}
+		}
+	}()
+	defer func() { stop.Store(true); wg.Wait() }()
+	for range 24 {
+		b.Cols[1].I64[0]++
+		if err := table.PutColumnarBatch(keys, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A writer can have no registered readers while a queued callback, an older
+// durable watermark or a checkpoint still owns one of the two publications.
+func TestColumnarPhysicalPublicationOwners(t *testing.T) {
+	var table Table
+	slots := new([2]fileStoreState)
+	slots[0].root.Generation = 1
+	slots[1].root.Generation = 2
+	table.columnarCuts.Store(slots)
+	table.state.Store(&slots[1])
+	before := *slots
+	next := fileStoreState{}
+	next.root.Generation = 3
+	check := func(owner string) {
+		t.Helper()
+		got := table.columnarStateLocked(next)
+		if *slots != before || table.reusableColumnarState(got) || *got != next {
+			t.Fatalf("overwrote %s", owner)
+		}
+	}
+	table.visibleState.Store(&slots[0])
+	check("visible root")
+	table.visibleState.Store(&slots[1])
+	table.durableState.Store(&slots[0])
+	check("durable root")
+	table.durableState.Store(&slots[1])
+	table.primaryCheckpointBase = &slots[0]
+	check("checkpoint")
+	table.primaryCheckpointBase = nil
+	table.pendingVisible = []*fileStoreState{&slots[0]}
+	table.pendingCount = 1
+	check("pending callback")
+	table.pendingCount = 0
+	table.pendingVisible[0] = nil
+	if got := table.columnarStateLocked(next); got != &slots[0] || *got != next {
+		t.Fatal("unowned root was not reused")
+	}
+}

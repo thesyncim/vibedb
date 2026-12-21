@@ -3700,8 +3700,23 @@ func (c *Table) stagePrimaryState(
 	inlineFree *storeio.InlineFreeDelta,
 	documentCount uint64,
 ) (*fileStoreState, storeio.InlineFreeDelta, error) {
+	value, err := c.primaryStateValue(tx, old, generation, primaryRoot, freeHead, inlineFree, documentCount)
+	if err != nil {
+		return nil, storeio.InlineFreeDelta{}, err
+	}
+	return c.nextFileState(value.root, value.fileEnd, value.freeHead), *inlineFree, nil
+}
+
+func (c *Table) primaryStateValue(
+	tx *storeio.WriteTransaction,
+	old *fileStoreState,
+	generation uint64,
+	primaryRoot, freeHead storeio.PageRef,
+	inlineFree *storeio.InlineFreeDelta,
+	documentCount uint64,
+) (fileStoreState, error) {
 	if inlineFree == nil || inlineFree.ExternalPrev() != freeHead {
-		return nil, storeio.InlineFreeDelta{},
+		return fileStoreState{},
 			storeio.ErrFreeLogCorrupt
 	}
 	root := old.root
@@ -3712,7 +3727,7 @@ func (c *Table) stagePrimaryState(
 	if c.journalID != ([16]byte{}) {
 		root.JournalID = c.journalID
 	}
-	return c.nextFileState(root, tx.FileEnd(), freeHead), *inlineFree, nil
+	return fileStoreState{root: root, fileEnd: tx.FileEnd(), freeHead: freeHead}, nil
 }
 
 func (c *Table) publishStagedPrimaryMutation(

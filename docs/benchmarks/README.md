@@ -1219,3 +1219,34 @@ compared this change against `603fff1a7`. The 50-row median went from
 overlap. Full operations used 282–288 B/op. A separate macOS heap
 profile traced recurring allocations to the immutable state records
 created by `nextFileState` for publication.
+
+### Reusing physical columnar publication records
+
+The earlier measurements used a new immutable record for every physical
+commit. Synchronous columnar writes now alternate between two records
+when the previous one is safe to overwrite. This includes direct
+`PutColumnarBatch` calls on a table created without a column schema.
+The durability barriers and on-disk format are unchanged.
+
+Run `BenchmarkColumnarTabletRewrite` as above with three repetitions.
+The Linux arm64 tmpfs runs used 500 commits each. The macOS M4 Max
+runs used 100 commits each on disk. Both used two Go processors.
+
+| Platform | Rows | Earlier heap | New median | New range | Median time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux | 50 | 282 B/op | 0 B/op | 0 B/op | 34.9 µs |
+| Linux | 1,024 | 282 B/op | 0 B/op | 0–10 B/op | 240 µs |
+| macOS | 50 | 318 B/op | 1 B/op | 1 B/op | 42.1 ms |
+| macOS | 1,024 | 291 B/op | 0 B/op | 0–15 B/op | 50.7 ms |
+
+The earlier macOS measurements used 50 commits per run. These are
+separate runs under varying load. Use them to identify recurring heap
+costs, not to infer a change in disk latency. A separate Linux run with
+heap profiling enabled averaged 1 B/op across 3,000 commits of 1,024
+rows. The repeated allocation of blocks of 17 state records disappeared.
+The benchmark still rounds byte counts and does not prove zero heap.
+
+The writer falls back to immutable records while readers or queued
+durability callbacks retain state. It also excludes records that still
+name the writer, visible, durable or checkpoint root. Checkpoint groups
+and asynchronous physical writes keep their existing publication paths.

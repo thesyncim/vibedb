@@ -644,7 +644,7 @@ func TestColumnarPublicationLifetime(t *testing.T) {
 	for i := range 5 {
 		put(i)
 	}
-	if c.columnarCuts == nil {
+	if c.columnarCuts.Load() == nil {
 		t.Fatal("did not use journal cut")
 	}
 	first := c.state.Load()

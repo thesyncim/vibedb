@@ -1363,7 +1363,7 @@ stageStructuralExactAndState:
 			nextDocCount -= dec
 		}
 	}
-	nextState, nextInline, err := c.stagePrimaryState(
+	value, err := c.primaryStateValue(
 		tx, state, generation, catalogResult.root,
 		freeLog.head, freeLog.inline,
 		nextDocCount,
@@ -1371,8 +1371,9 @@ stageStructuralExactAndState:
 	if err != nil {
 		return err
 	}
+	nextInline := *freeLog.inline
 	if preparedExact.active {
-		nextState.root.ExactIndexRoot = exactRoot
+		value.root.ExactIndexRoot = exactRoot
 	}
 	if err := c.reserveFileRetirements(); err != nil {
 		return fmt.Errorf(
@@ -1400,13 +1401,13 @@ stageStructuralExactAndState:
 		absorbed := c.retirementAbsorbed
 		var extracted []storeio.FreeExtent
 		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
+			value.root, nextInline,
 			c.retireRefScratch, c.retireScratch,
 			c.neverDurableRetirementOutput(),
 		)
 		c.retirementAbsorbed = absorbed[:len(extracted)]
 	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
+		err = tx.PublishInline(value.root, nextInline)
 	}
 	if err != nil {
 		clear(c.retirementAbsorbed[absorbedStart:])
@@ -1421,6 +1422,14 @@ stageStructuralExactAndState:
 	if c.absorbOverlayOnStructural {
 		c.primaryUnifiedOverlay.markFolded(generation, retiring)
 		c.absorbOverlayOnStructural = false
+	}
+	var nextState *fileStoreState
+	if edits != nil && c.synchronous() && retiring && c.checkpointGroup.Load() == nil {
+		c.visibilityMu.Lock()
+		nextState = c.columnarStateLocked(value)
+		c.visibilityMu.Unlock()
+	} else {
+		nextState = c.nextFileState(value.root, value.fileEnd, value.freeHead)
 	}
 	c.pageValidator.update(nextState)
 	if reuse {

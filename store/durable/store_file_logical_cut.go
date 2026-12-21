@@ -172,33 +172,30 @@ func (c *Table) visibleLogicalView() (fileLogicalView, error) {
 	}
 }
 
-// sampleVisiblePackedLogicalView is the first half of packed direct epoch
-// entry. Its caller has already selected the active packed lane. It omits
-// the state-cut-state retry because enterReadEpoch performs the stronger check
-// after publishing its generation slot: exact physical pointer and exact raw
-// cut must both still match. Avoiding a redundant pointer load keeps the packed
-// point-read tax to the one cut load its semantics require.
-func (c *Table) sampleVisiblePackedLogicalView() (fileLogicalView, error) {
-	state, err := c.readerFileState()
-	if err != nil {
-		return fileLogicalView{}, err
-	}
-	view, ok := fileLogicalViewOfPacked(state, c.logicalCut.Load())
-	if !ok {
-		return fileLogicalView{}, storeio.ErrGenerationOrder
-	}
-	return view, nil
+func (c *Table) visibleLogicalViewNoError() fileLogicalView {
+	return c.observeLogicalView(false)
 }
 
-func (c *Table) visibleLogicalViewNoError() fileLogicalView {
+// Len and Generation can run without a lease or writer lock. When either
+// samples a reusable slot, resample under visibilityMu and only return
+// scalar fields. Other callers already hold visibilityMu or the writer.
+func (c *Table) observeLogicalView(guard bool) fileLogicalView {
 	if c == nil {
 		return fileLogicalView{}
 	}
-	if !c.packedLogicalCutEnabled() {
-		return filePhysicalView(c.readerFileStateNoError())
-	}
+	packed := c.packedLogicalCutEnabled()
 	for {
 		state := c.readerFileStateNoError()
+		if guard && c.reusableColumnarState(state) {
+			c.visibilityMu.Lock()
+			view := c.visibleLogicalViewNoError()
+			c.visibilityMu.Unlock()
+			view.state = nil
+			return view
+		}
+		if !packed {
+			return filePhysicalView(state)
+		}
 		if fileLogicalViewAfterStateLoadHook != nil {
 			fileLogicalViewAfterStateLoadHook()
 		}

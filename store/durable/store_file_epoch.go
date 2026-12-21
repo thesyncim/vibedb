@@ -9,29 +9,12 @@ import "github.com/thesyncim/vibedb/internal/storeio"
 func (c *Table) enterPhysicalReadEpoch() (
 	*fileStoreState, storeio.ReadEpoch, bool,
 ) {
-	if c.isColumnar() && c.synchronous() {
-		// Pin before dereferencing a reusable columnar publication. The
-		// validator is an atomic hint only. Reject a mismatched generation.
-		if c.pageValidator == nil {
-			return nil, storeio.ReadEpoch{}, false
-		}
-		gen := c.pageValidator.generation.Load()
-		epoch, ok := c.readEpochs.Enter(gen)
-		if !ok {
-			return nil, storeio.ReadEpoch{}, false
-		}
-		if !c.readEpochs.Diverted() {
-			state, err := c.readerFileState()
-			if err == nil && state != nil && state.root.Generation == gen {
-				return state, epoch, true
-			}
-		}
-		epoch.Exit()
-		return nil, storeio.ReadEpoch{}, false
-	}
 	state, err := c.readerFileState()
 	if err != nil || state == nil {
 		return nil, storeio.ReadEpoch{}, false
+	}
+	if c.reusableColumnarState(state) {
+		return c.pinColumnarState()
 	}
 	epoch, ok := c.readEpochs.Enter(state.root.Generation)
 	if !ok {
@@ -42,6 +25,27 @@ func (c *Table) enterPhysicalReadEpoch() (
 		return nil, storeio.ReadEpoch{}, false
 	}
 	return state, epoch, true
+}
+
+// Claim a generation before dereferencing a reusable record. A displaced
+// slot can cycle back to the same address, so resample after registration.
+func (c *Table) pinColumnarState() (*fileStoreState, storeio.ReadEpoch, bool) {
+	if c.pageValidator == nil {
+		return nil, storeio.ReadEpoch{}, false
+	}
+	gen := c.pageValidator.generation.Load()
+	epoch, ok := c.readEpochs.Enter(gen)
+	if !ok {
+		return nil, storeio.ReadEpoch{}, false
+	}
+	if !c.readEpochs.Diverted() {
+		state, err := c.readerFileState()
+		if err == nil && state != nil && state.root.Generation == gen {
+			return state, epoch, true
+		}
+	}
+	epoch.Exit()
+	return nil, storeio.ReadEpoch{}, false
 }
 
 // enterReadEpoch is the direct-read fast path's entry: it selects the visible
@@ -79,13 +83,31 @@ func (c *Table) enterReadEpoch() (
 func (c *Table) enterPackedReadEpoch() (
 	fileLogicalView, storeio.ReadEpoch, bool,
 ) {
-	view, err := c.sampleVisiblePackedLogicalView()
-	if err != nil || view.state == nil {
+	state, err := c.readerFileState()
+	if err != nil || state == nil {
 		return fileLogicalView{}, storeio.ReadEpoch{}, false
 	}
-	epoch, ok := c.readEpochs.Enter(view.retentionGeneration())
-	if !ok {
+	// A reusable address needs a pin before sampling the physical fields.
+	// Immutable states can use the sampled generation to claim their slot.
+	var epoch storeio.ReadEpoch
+	var ok bool
+	reusable := c.reusableColumnarState(state)
+	if reusable {
+		state, epoch, ok = c.pinColumnarState()
+		if !ok {
+			return fileLogicalView{}, storeio.ReadEpoch{}, false
+		}
+	}
+	view, valid := fileLogicalViewOfPacked(state, c.logicalCut.Load())
+	if !valid {
+		epoch.Exit()
 		return fileLogicalView{}, storeio.ReadEpoch{}, false
+	}
+	if !reusable {
+		epoch, ok = c.readEpochs.Enter(view.retentionGeneration())
+		if !ok {
+			return fileLogicalView{}, storeio.ReadEpoch{}, false
+		}
 	}
 	// Order matters and mirrors the writer: a fence is raised before the
 	// writer's slot scan, and a new state/cut is published before a reclaim scan.

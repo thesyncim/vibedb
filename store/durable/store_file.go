@@ -170,7 +170,7 @@ type Table struct {
 	// Only the writer consumes this unused tail. Readers may keep published
 	// entries alive beyond the lifetime of a physical generation.
 	unpublishedStates []fileStoreState
-	columnarCuts      *[2]fileStoreState
+	columnarCuts      atomic.Pointer[[2]fileStoreState]
 	// state and visibleState are the newest published physical roots. On the
 	// packed buffered lane logicalCut may lead those roots while mutations live
 	// only in the resident overlay. Readers sample the physical pointer and cut

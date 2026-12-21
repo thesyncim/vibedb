@@ -375,27 +375,43 @@ func (c *Table) readerFileStateNoError() *fileStoreState {
 	return c.visibleState.Load()
 }
 
+// A direct columnar batch can be the first columnar operation on an
+// otherwise ordinary table. Load the slot registry AFTER sampling the state
+// pointer, before reading any field. Registration precedes first publication.
+func (c *Table) reusableColumnarState(state *fileStoreState) bool {
+	slots := c.columnarCuts.Load()
+	return slots != nil && (state == &slots[0] || state == &slots[1])
+}
+
+// columnarStateLocked is called under the writer, snapshot gate, reader
+// fence and visibility mutex. Readers can retain either displaced address.
+// A pending durability callback also owns the records in its queue.
+func (c *Table) columnarStateLocked(value fileStoreState) *fileStoreState {
+	if c.pendingCount == 0 && !c.anyActiveReaders() {
+		slots := c.columnarCuts.Load()
+		if slots == nil {
+			slots = new([2]fileStoreState)
+			c.columnarCuts.Store(slots)
+		}
+		for i := range slots {
+			next := &slots[i]
+			if next == c.state.Load() || next == c.visibleState.Load() || next == c.durableState.Load() || next == c.primaryCheckpointBase {
+				continue
+			}
+			*next = value
+			return next
+		}
+	}
+	return c.nextFileState(value.root, value.fileEnd, value.freeHead)
+}
+
 // publishColumnarCut installs a synced single-table redo generation. Only
 // a subsequent physical fold can submit a root to the committer. Keep this
 // intermediate view out of the physical durability queue, just as for a
 // packed row overlay. The writer holds snapshotGate and the epoch fence.
 func (c *Table) publishColumnarCut(value fileStoreState) {
-	if c.columnarCuts == nil {
-		c.columnarCuts = new([2]fileStoreState)
-	}
-	next := &c.columnarCuts[0]
-	if next == c.state.Load() {
-		next = &c.columnarCuts[1]
-	}
-	// Snapshots and scans may retain either address. Fall back to immutable
-	// storage until both reader registries drain. Visibility-only observers
-	// finish under visibilityMu before we overwrite a displaced slot.
 	c.visibilityMu.Lock()
-	if c.anyActiveReaders() {
-		next = c.nextFileState(value.root, value.fileEnd, value.freeHead)
-	} else {
-		*next = value
-	}
+	next := c.columnarStateLocked(value)
 	c.pageValidator.update(next)
 	c.state.Store(next)
 	if c.committer.Failure() == nil {
