@@ -394,11 +394,16 @@ the remaining records against the current journal. The boundary can fall
 inside one group. Use matching reader and writer builds.
 
 If the source crashes after one split, the publisher can recover commits
-that never reached its WAL. The previous journal header must still match
-the checkpoint, and new writes must stop short of overwriting the first
-unread record. The publisher checks each sequence and generation, then
-compares the reconstructed proof with the current header before replay.
-A second rotation or an overwritten suffix can require a fresh seed.
+that never reached its WAL. At database open, a matching retention index
+lets the source save the unread part of the previous journal before
+writers reuse it. Writers can then cross more splits while the publisher
+is offline. On reconnect the publisher trims the saved bytes to the exact
+checkpoint, checks every record and split boundary, and compares the
+reconstructed proof with the live header before replay.
+
+The previous header and unread records must still exist at database open.
+A second rotation before recovery, or another crash after writers overwrite
+the saved suffix, can require a fresh seed. The retained copy is temporary.
 
 An adaptive journal keeps its grown capacity when shrinking at a split
 would truncate unread records. The configured maximum still applies.

@@ -82,7 +82,7 @@ type ImageSplit struct {
 	ack       atomic.Uint64
 	anchor    imageAnchor
 	pending   bool
-	startup   bool // anchor holds the predecessor header saved at open
+	startup   bool // retention captured at catalog open
 	windows   []splitWindow
 	raw       []byte
 	confirmed uint64
@@ -175,7 +175,7 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	if s.closed {
 		return
 	}
-	s.startup = false
+	s.startup = s.startup && s.anchor.proof != [32]byte{}
 	last := s.confirmed
 	s.confirmed = 0
 	s.pending = false

@@ -275,7 +275,7 @@ func BenchmarkImageParkedHistory(b *testing.B) {
 	}
 }
 
-func BenchmarkImageRotationRecovery(b *testing.B) {
+func rotationFixture(b testing.TB) (*RecoveryJournal, RecoveryPosition, *ImageRotation) {
 	r, p, _ := imageBatchFixture(b, 1)
 	var s ImageSplit
 	s.Acknowledge(p)
@@ -287,7 +287,42 @@ func BenchmarkImageRotationRecovery(b *testing.B) {
 	}
 	s.Confirm(r, gen+1)
 	s.Close()
-	rotation := p.PendingRotation(r.Header(), [32]byte{})
+	return r, p, p.PendingRotation(r.Header(), [32]byte{})
+}
+
+func TestImageStartupSplitProof(t *testing.T) {
+	r, p, rotation := rotationFixture(t)
+	var s ImageSplit
+	defer s.Close()
+	if s.PreserveFold(r, p.Header.BaseGeneration+1, p.Header.BaseSequence, 0) || !s.PreserveFold(r, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
+		t.Fatal("incorrect split hint match")
+	}
+	var buf [64 << 10]byte
+	s.raw[0] ^= 1
+	if s.RecoverRotation(r, p, rotation, buf[:]) {
+		t.Fatal("accepted corrupt startup history")
+	}
+	s.raw[0] ^= 1
+	if !s.RecoverRotation(r, p, rotation, buf[:]) {
+		t.Fatal("rejected intact history")
+	}
+}
+
+func BenchmarkImageStartupSplit(b *testing.B) {
+	r, p, rotation := rotationFixture(b)
+	var buf [64 << 10]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		var s ImageSplit
+		if !s.PreserveFold(r, p.Header.BaseGeneration, p.Header.BaseSequence, 0) || !s.RecoverRotation(r, p, rotation, buf[:]) {
+			b.Fatal("lost startup split")
+		}
+		s.Close()
+	}
+}
+
+func BenchmarkImageRotationRecovery(b *testing.B) {
+	r, p, rotation := rotationFixture(b)
 	var buf [64 << 10]byte
 	b.ReportAllocs()
 	for b.Loop() {

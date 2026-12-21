@@ -140,8 +140,8 @@ func (s *startupRetention) preservePublisherWindows(opened []catalogTableOpen) {
 		if row == nil {
 			continue
 		}
-		t.PreserveImageFold(s.key, binary.LittleEndian.Uint64(row[16:]), binary.LittleEndian.Uint64(row[24:]), binary.LittleEndian.Uint64(row[32:]))
-		if t.HasRecoveredImage() && entry.table.isColumnar() {
+		parked := t.PreserveImageFold(s.key, binary.LittleEndian.Uint64(row[16:]), binary.LittleEndian.Uint64(row[24:]), binary.LittleEndian.Uint64(row[32:]))
+		if (parked || t.HasRecoveredImage()) && entry.table.isColumnar() {
 			entry.table.columnarCursors.Or(keepColumnarRedo)
 		}
 	}

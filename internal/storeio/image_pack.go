@@ -231,12 +231,7 @@ func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, base int64)
 		}
 	}
 	b := s.buffer[at-s.start:]
-	body := uint64(binary.LittleEndian.Uint32(b[28:]))
-	switch binary.LittleEndian.Uint16(b[4:]) {
-	case RecoveryRecordKindPut, RecoveryRecordKindDelete:
-		body += uint64(binary.LittleEndian.Uint32(b[24:]))
-	}
-	n, ok := checkedRecoveryPadRaw(sector, RecoveryJournalRecordPrefixSize+body+RecoveryJournalRecordTrailerSize)
+	n, ok := imageRecordSize(b, sector)
 	if !ok || n <= 0 || uint64(n) > s.capacity-at {
 		return nil, ErrJournalGap
 	}
@@ -320,4 +315,13 @@ func (z *ImageInflater) take(d *ImageDelta, patch func(string, int64, uint64, []
 		return nil, 0, 0, nil, nil
 	}
 	return name, off, 0, z.raw, nil
+}
+
+func imageRecordSize(b []byte, sector uint32) (int, bool) {
+	body := uint64(binary.LittleEndian.Uint32(b[28:]))
+	switch binary.LittleEndian.Uint16(b[4:]) {
+	case RecoveryRecordKindPut, RecoveryRecordKindDelete:
+		body += uint64(binary.LittleEndian.Uint32(b[24:]))
+	}
+	return checkedRecoveryPadRaw(sector, RecoveryJournalRecordPrefixSize+body+RecoveryJournalRecordTrailerSize)
 }
