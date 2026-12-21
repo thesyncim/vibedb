@@ -159,6 +159,15 @@ A cluster `SELECT` runs on one of two paths.
      for two-table equi-joins, and page replay for other joins;
    - paged windows.
 
+   A transaction's scan page is a leader SQL read too. It carries the
+   remaining `statement_timeout`, or no deadline, and the shard bounds
+   its execution against that. The RF3 attempt timeout (5 s by default)
+   covers only transport and admission around the read. A page that is
+   still making progress on a loaded shard is therefore never cut at a
+   fixed age and retried from the start. The read is still abandoned
+   when its connection fails or when another member proves a newer
+   leadership term.
+
    The stream retains only its current page and operator state, so its
    result has no row or byte cap. A read-only transaction keeps no read
    set.

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -232,5 +233,76 @@ func TestLiveRF3ScanAndReadsTrackNoKeyStates(t *testing.T) {
 	}
 	if logged != 5 {
 		t.Fatalf("read log holds %d observations, want 5", logged)
+	}
+}
+
+// slowSQLReadClient delays every leader SQL read by delay before sending
+// it, as a loaded shard would, and forwards everything else unchanged.
+type slowSQLReadClient struct {
+	inner ReplicatedRoundTripper
+	delay time.Duration
+}
+
+func (c slowSQLReadClient) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, request *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	return c.inner.DoReplicated(ctx, endpoint, request)
+}
+
+func (c slowSQLReadClient) DoReplicatedCall(ctx context.Context, endpoint ReplicatedEndpoint, call *shardservice.ReplicatedCall) (*shardservice.ReplicatedReply, error) {
+	if call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader {
+		select {
+		case <-time.After(c.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if semantic, ok := c.inner.(ReplicatedCallRoundTripper); ok {
+		return semantic.DoReplicatedCall(ctx, endpoint, call)
+	}
+	return doRemoteReplicatedCall(ctx, c.inner, endpoint, call)
+}
+
+// TestLiveRF3ParticipantPageOutlivesTheAttemptTimeout: a transaction's scan
+// page is a shard SQL read bounded by the statement's deadline
+// (statement_timeout), not by the RF3 attempt timeout, which bounds only
+// transport and admission. Every page here takes four times the attempt
+// timeout, as on a loaded shard; it must still complete with and without a
+// statement deadline, and a statement deadline shorter than the page still
+// ends it.
+func TestLiveRF3ParticipantPageOutlivesTheAttemptTimeout(t *testing.T) {
+	c := newLiveRF3AlterCluster(t, "CREATE TABLE items(id TEXT PRIMARY KEY,qty INTEGER)", "CREATE TABLE orders(id TEXT PRIMARY KEY,qty INTEGER)")
+	sess := openSQLDiagnosticWireSession(t, c.server)
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		wireRequireOK(t, wireQueryWithTimeout(t, sess, "INSERT INTO orders(id,qty) VALUES ('"+key+"',1)", 30*time.Second), 'I')
+	}
+	const attempt = 250 * time.Millisecond
+	slow, err := NewReplicatedExecutor(slowSQLReadClient{inner: c.replicated.client, delay: 4 * attempt}, 2, attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{Catalog: c.holder, Executor: slow, Authority: c.userAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shards, err := new(DistributedTxSession).tableShards(c.holder.Current(), "orders")
+	if err != nil || len(shards) != 1 {
+		t.Fatalf("%v %v", shards, err)
+	}
+	group := shards[0].groupID
+	prefix := EncodeDistributedTablePrefix("orders")
+
+	keys, _, err := store.ScanKeyPage(t.Context(), group, prefix, nil, 16)
+	if err != nil || len(keys) != 5 {
+		t.Fatalf("slow page without a statement deadline: %d keys, %v", len(keys), err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	keys, _, err = store.ScanKeyPage(ctx, group, prefix, nil, 16)
+	if err != nil || len(keys) != 5 {
+		t.Fatalf("slow page under a 30 s statement deadline: %d keys, %v", len(keys), err)
+	}
+	short, cancelShort := context.WithTimeout(t.Context(), 2*attempt)
+	defer cancelShort()
+	if _, _, err := store.ScanKeyPage(short, group, prefix, nil, 16); err == nil {
+		t.Fatal("a page longer than its statement deadline succeeded")
 	}
 }

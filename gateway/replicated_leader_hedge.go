@@ -191,7 +191,17 @@ func (executor *ReplicatedExecutor) watchLeaderCall(
 	ctx context.Context, route ReplicatedRoute, state shardservice.ReplicatedMemberState,
 	capability serviceauthz.Capability, class leaderCallClass,
 ) (context.Context, *leaderWatch) {
-	callCtx, release := attemptTimeoutContext(ctx, executor.attemptTimeout, class.abortable())
+	return executor.watchLeaderCallFor(ctx, route, state, capability, class, executor.attemptTimeout)
+}
+
+// watchLeaderCallFor is watchLeaderCall with the request's own attempt
+// bound, for a request whose execution the shard bounds by a deadline it
+// carries (sqlAttemptTimeout).
+func (executor *ReplicatedExecutor) watchLeaderCallFor(
+	ctx context.Context, route ReplicatedRoute, state shardservice.ReplicatedMemberState,
+	capability serviceauthz.Capability, class leaderCallClass, timeout time.Duration,
+) (context.Context, *leaderWatch) {
+	callCtx, release := attemptTimeoutContext(ctx, timeout, class.abortable())
 	ewma, _ := executor.replicaHealth.health(leaderHealthKey(route.Group, state.Fence.MemberID, class))
 	watch := executor.getLeaderWatch()
 	watch.executor, watch.parent, watch.route, watch.hinted = executor, ctx, route, state
