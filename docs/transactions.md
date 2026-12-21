@@ -364,7 +364,8 @@ write buffers can retain up to 4.25 MiB on 64-bit machines. One shared directory
 writers can each use their own workspace.
 
 A participant streams a large group's pages from a separate file
-and caches the state of 65,536 keys per group, evicting older ones. A snapshot older than a
+and caches the state of up to 65,536 written or locked keys per group, evicting older
+ones. Reads and scans add no cached state. A snapshot older than a
 streamed commit restarts instead of reading history the gateway did
 not keep. Each page is one consensus round, so a large commit takes
 time in proportion to its size. Expiry follows progress, not age: the

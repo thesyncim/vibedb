@@ -660,9 +660,10 @@ original read timestamp. Staged writes shadow the stored values.
 The gateway stops requesting pages when the consumer closes the result.
 In a read-write serializable transaction over a participant that
 validates [read spans](../design/distributed-transactions.md#read-spans-and-phantoms),
-a scan adds one span to the read set, not one entry per key. RF3 does
-not validate spans yet, so there conflict tracking still grows with the
-number of keys read.
+a scan adds one span to the read set, not one entry per key. On RF3 the
+gateway's participant still keeps a digest of each row the scan read,
+which it spills to disk past 32,768 rows, to build the span's range
+checks.
 
 - Simple projections apply filters, `OFFSET` and `LIMIT` across pages.
 - `UNION ALL` streams simple table projections and filters in branch

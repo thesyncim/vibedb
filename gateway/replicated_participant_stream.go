@@ -437,6 +437,7 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		s.RenewTxnRecordIfDue(ctx, id)
 		g.mu.Lock()
 		err := checkLocalWritesLocked(snap, g, groupID, txnID, readTS, intents)
+		g.markTxnWritesLocked(txnID, intents)
 		if reads != nil {
 			// A long stage must not look idle to the stale-read sweeper.
 			reads.lastAccess = s.nowNano()
@@ -787,7 +788,7 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 				return validated, ErrReplicatedTransaction
 			}
 			id := readValidatePageID(baseID, first+validated)
-			retry, err := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bits, chunkPages[validated], txnBeginWall(readTS, hlc.Timestamp{}))
+			retry, err := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bits, chunkPages[validated], txnBeginWall(readTS, hlc.Timestamp{}), nil)
 			if err != nil {
 				return validated, err
 			}

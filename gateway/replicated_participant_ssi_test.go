@@ -20,26 +20,32 @@ import (
 
 func discoverShardKeys(t testing.TB, h *liveRF3MultiShardHarness, targetShard distribution.ShardID, count int) []string {
 	t.Helper()
+	return discoverRoutedKeys(t, h, targetShard, fmt.Sprintf("ssi-%s", targetShard), count)
+}
+
+// discoverRoutedKeys returns count primary keys named name-NNNN that route
+// to shard.
+func discoverRoutedKeys(t testing.TB, h *liveRF3MultiShardHarness, shard distribution.ShardID, name string, count int) []string {
+	t.Helper()
 	snap := h.holder.Current()
 	dtx, err := h.executor.BeginDistributedTxInto(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
-		t.Fatalf("BeginDistributedTx: %v", err)
+		t.Fatal(err)
 	}
 	defer func() { _ = dtx.Rollback(context.Background()) }()
-
 	keys := make([]string, 0, count)
 	for i := 0; len(keys) < count && i < count*20; i++ {
-		k := fmt.Sprintf("ssi-%s-%04d", targetShard, i)
-		_, shard, routeErr := dtx.routeTableScalar(snap, "messages", distribution.NewString(k))
-		if routeErr != nil {
-			t.Fatalf("routeTableScalar(%s): %v", k, routeErr)
+		k := fmt.Sprintf("%s-%04d", name, i)
+		_, got, err := dtx.routeTableScalar(snap, "messages", distribution.NewString(k))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if shard == targetShard {
+		if got == shard {
 			keys = append(keys, k)
 		}
 	}
 	if len(keys) < count {
-		t.Fatalf("discovered only %d/%d keys for shard %s", len(keys), count, targetShard)
+		t.Fatalf("discovered only %d/%d keys for shard %s", len(keys), count, shard)
 	}
 	return keys
 }
