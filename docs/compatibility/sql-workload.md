@@ -44,8 +44,8 @@ For a negative test, try `ON CONFLICT (name)`. No key makes `name`
 unique, and the statement is rejected before it runs.
 
 Both modes should accept `ON CONFLICT (email)` and reject
-`ON CONFLICT (name)`. In memory, matching a secondary unique key
-can require scanning rows.
+`ON CONFLICT (name)`. In memory, each insert statement reads the
+table's rows once to index a secondary unique key.
 
 `ON CONFLICT (id)` works in both. The [tracked case](../../internal/conformance/sql_workload.go)
 called `non_primary_key_conflict_target` checks this situation with an
