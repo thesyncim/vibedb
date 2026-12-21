@@ -11,6 +11,8 @@
 //	     uvarint digit count, digits packed two per byte (high nibble
 //	     first). The value is ±0.d1d2…dn × 10^point shown with scale
 //	     fraction digits; d1 and dn are nonzero; zero has no digits.
+//	0x8s scaled integer: zigzag uvarint m, the value m × 10^-s shown with
+//	     s fraction digits, 1 <= s <= 15
 //	0x4n string of n < 16 bytes, then the bytes
 //	0x50 string: uvarint length, then the bytes
 //	0x6w array: uvarint count, count end offsets of w-code width, elements
@@ -26,9 +28,10 @@
 // the enclosing buffer) delimit it.
 //
 // Strings are unescaped UTF-8 without NUL. A number that is an integer
-// shown without a fraction and fits int64 is always an integer tag, and an
-// integer tag always uses the fewest bytes, so a valid encoding of a
-// document is unique.
+// shown without a fraction and fits int64 is always an integer tag, a
+// number with 1 to 15 fraction digits whose scaled value fits int64 is
+// always a scaled integer, an integer tag always uses the fewest bytes, so
+// a valid encoding of a document is unique.
 package jsonb
 
 import "errors"
@@ -44,6 +47,9 @@ const (
 	tagString   = 0x50
 	tagArray    = 0x60
 	tagObject   = 0x70
+	tagScaled   = 0x80
+
+	maxScaledScale = 15
 )
 
 // Kind is a JSON value kind.

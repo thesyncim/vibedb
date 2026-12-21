@@ -53,6 +53,10 @@ func validValue(b []byte) bool {
 		return intSize(v) == len(b)
 	case tagDecimal:
 		return tag == tagDecimal && validDecimal(b)
+	case tagScaled:
+		scale := int(tag & 0x0f)
+		_, k, ok := uvarint(b[1:])
+		return scale != 0 && ok && 1+k == len(b)
 	case tagShortStr:
 		return len(b) == 1+int(tag&0x0f) && validString(b[1:])
 	case tagString:
@@ -65,9 +69,9 @@ func validValue(b []byte) bool {
 		}
 		return validString(b[1+k:])
 	case tagArray:
-		return validArray(b)
+		return validArrayWith(b, nil)
 	case tagObject:
-		return validObject(b)
+		return validObjectWith(b, nil)
 	}
 	return false
 }
@@ -109,7 +113,8 @@ func validDecimal(b []byte) bool {
 		}
 	}
 	if nd == 0 {
-		return !neg && point == 0 && scale > 0 // a zero with no fraction is the integer 0
+		// Zero with up to 15 fraction digits is a scaled integer.
+		return !neg && point == 0 && scale > maxScaledScale
 	}
 	v := numView{neg: neg, point: int(point), scale: int(scale), n: nd, packed: packed}
 	if v.digit(0) == 0 || v.digit(nd-1) == 0 {
@@ -118,21 +123,21 @@ func validDecimal(b []byte) bool {
 	if point > maxWeightDigits || int64(nd)-point > int64(scale) {
 		return false
 	}
-	// The integer form is mandatory when it applies.
-	if scale == 0 && point <= 19 {
+	// The integer and scaled forms are mandatory when they apply.
+	if scale <= maxScaledScale && int64(point)+int64(scale) <= 19 {
 		var digits [20]byte
 		for i := 0; i < nd; i++ {
 			digits[i] = '0' + v.digit(i)
 		}
-		d := decimal{neg: neg, point: int(point), digits: digits[:nd]}
-		if _, ok := d.int64Value(); ok {
+		d := decimal{neg: neg, point: int(point), scale: int(scale), digits: digits[:nd]}
+		if _, ok := d.mantissa(); ok {
 			return false
 		}
 	}
 	return true
 }
 
-func validArray(b []byte) bool {
+func validArrayWith(b []byte, d *Dict) bool {
 	code := b[0] & 0x0f
 	if code > 3 {
 		return false
@@ -157,7 +162,7 @@ func validArray(b []byte) bool {
 		if end <= prev || end > size {
 			return false
 		}
-		if !validValue(b[data+prev : data+end]) {
+		if !validKeyedValue(b[data+prev:data+end], d) {
 			return false
 		}
 		prev = end
@@ -165,7 +170,7 @@ func validArray(b []byte) bool {
 	return prev == size
 }
 
-func validObject(b []byte) bool {
+func validObjectWith(b []byte, d *Dict) bool {
 	code := b[0] & 0x0f
 	if code > 3 {
 		return false
@@ -204,7 +209,7 @@ func validObject(b []byte) bool {
 		if !validString(key) || (i > 0 && keyCompare(prevKey, key) >= 0) {
 			return false
 		}
-		if !validValue(b[vals+vprev : vals+vend]) {
+		if !validKeyedValue(b[vals+vprev:vals+vend], d) {
 			return false
 		}
 		prevKey, kprev, vprev = key, kend, vend

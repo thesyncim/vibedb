@@ -128,17 +128,32 @@ func (d decimal) int64Value() (int64, bool) {
 	if d.scale != 0 {
 		return 0, false
 	}
+	return d.mantissa()
+}
+
+// scaledValue reports d × 10^scale when the scale is 1 to 15 and it fits an
+// int64: the scaled-integer form.
+func (d decimal) scaledValue() (int64, bool) {
+	if d.scale < 1 || d.scale > maxScaledScale {
+		return 0, false
+	}
+	return d.mantissa()
+}
+
+// mantissa returns d × 10^scale as an int64 when it fits.
+func (d decimal) mantissa() (int64, bool) {
 	if len(d.digits) == 0 {
 		return 0, true
 	}
-	if d.point < len(d.digits) || d.point > 19 {
+	total := d.point + d.scale // digits in the mantissa
+	if total < len(d.digits) || total > 19 {
 		return 0, false
 	}
 	var u uint64
 	for _, c := range d.digits {
 		u = u*10 + uint64(c-'0')
 	}
-	for k := len(d.digits); k < d.point; k++ {
+	for k := len(d.digits); k < total; k++ {
 		hi, lo := bits.Mul64(u, 10)
 		if hi != 0 {
 			return 0, false
@@ -161,6 +176,9 @@ func (d decimal) int64Value() (int64, bool) {
 func numberSize(d decimal) int {
 	if v, ok := d.int64Value(); ok {
 		return intSize(v)
+	}
+	if m, ok := d.scaledValue(); ok {
+		return 1 + uvarintLen(zigzag(m))
 	}
 	return 1 + uvarintLen(uint64(d.scale)<<1) + uvarintLen(zigzag(int64(d.point))) +
 		uvarintLen(uint64(len(d.digits))) + (len(d.digits)+1)/2
@@ -185,6 +203,10 @@ func intBytes(v int64) int {
 func appendNumber(dst []byte, d decimal) []byte {
 	if v, ok := d.int64Value(); ok {
 		return appendInt(dst, v)
+	}
+	if m, ok := d.scaledValue(); ok {
+		dst = append(dst, tagScaled|byte(d.scale))
+		return binary.AppendUvarint(dst, zigzag(m))
 	}
 	sign := uint64(0)
 	if d.neg {
@@ -224,11 +246,13 @@ func uvarintLen(u uint64) int {
 	return (bits.Len64(u|1) + 6) / 7
 }
 
-// numView is a decoded number from a value: either an integer or a packed
-// decimal whose digits are nibbles.
+// numView is a decoded number from a value: either an integer i shown with
+// iscale fraction digits (i × 10^-iscale), or a packed decimal whose digits
+// are nibbles.
 type numView struct {
 	isInt  bool
 	i      int64
+	iscale int
 	neg    bool
 	point  int
 	scale  int
@@ -258,6 +282,9 @@ func decodeNumber(b []byte) numView {
 		}
 		shift := 64 - 8*n
 		return numView{isInt: true, i: int64(u<<shift) >> shift}
+	case tagScaled:
+		u, _ := binary.Uvarint(b[1:])
+		return numView{isInt: true, i: unzigzag(u), iscale: int(tag & 0x0f)}
 	}
 	p := 1
 	hdr, k := binary.Uvarint(b[p:])
@@ -289,7 +316,7 @@ func (v numView) digitsOf(buf *[20]byte) (neg bool, point int, digits []byte) {
 		u /= 10
 	}
 	digits = buf[k:]
-	point = len(digits)
+	point = len(digits) - v.iscale
 	for len(digits) > 0 && digits[len(digits)-1] == '0' {
 		digits = digits[:len(digits)-1]
 	}
@@ -324,7 +351,7 @@ func (v numView) source(buf *[20]byte) (neg bool, point int, src digitSource) {
 
 // compareNumbers orders two numbers by value, ignoring display scale.
 func compareNumbers(a, b numView) int {
-	if a.isInt && b.isInt {
+	if a.isInt && b.isInt && a.iscale == b.iscale {
 		switch {
 		case a.i < b.i:
 			return -1
@@ -384,7 +411,10 @@ func sign(neg, zero bool) int {
 // appendNumberText writes PostgreSQL's numeric_out spelling.
 func appendNumberText(dst []byte, v numView) []byte {
 	if v.isInt {
-		return appendIntText(dst, v.i)
+		if v.iscale == 0 {
+			return appendIntText(dst, v.i)
+		}
+		return appendScaledText(dst, v.i, v.iscale)
 	}
 	if v.neg && v.n > 0 {
 		dst = append(dst, '-')
@@ -432,4 +462,25 @@ func appendIntText(dst []byte, i int64) []byte {
 		}
 	}
 	return append(dst, buf[k:]...)
+}
+
+// appendScaledText writes m × 10^-scale with exactly scale fraction digits.
+func appendScaledText(dst []byte, m int64, scale int) []byte {
+	var buf [24]byte
+	u := uint64(m)
+	if m < 0 {
+		dst = append(dst, '-')
+		u = -u
+	}
+	k := len(buf)
+	for u > 0 || len(buf)-k <= scale {
+		k--
+		buf[k] = byte('0' + u%10)
+		u /= 10
+	}
+	digits := buf[k:]
+	point := len(digits) - scale
+	dst = append(dst, digits[:point]...)
+	dst = append(dst, '.')
+	return append(dst, digits[point:]...)
 }

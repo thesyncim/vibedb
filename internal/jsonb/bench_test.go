@@ -53,6 +53,7 @@ func BenchmarkEncode(b *testing.B) {
 			}
 			b.ReportMetric(float64(s.textB)/float64(len(s.text)), "text-B/doc")
 			b.ReportMetric(float64(s.binB)/float64(len(s.bin)), "bin-B/doc")
+			b.ReportMetric(float64(keyedVectorBytes(b, s.bin))/float64(len(s.bin)), "keyed-B/doc")
 		})
 	}
 }
@@ -159,3 +160,23 @@ func BenchmarkContains(b *testing.B) {
 }
 
 func parsePathIndexString(p string) (int, bool) { return parsePathIndex([]byte(p)) }
+
+// keyedVectorBytes is the size of the vector's values with keys moved to
+// one shared dictionary, the dictionary included.
+func keyedVectorBytes(tb testing.TB, vals []Value) int {
+	var keys [][]byte
+	for _, v := range vals {
+		keys = CollectKeys(keys, v)
+	}
+	d := NewDict(keys)
+	size := len(d.AppendBinary(nil))
+	var buf []byte
+	for _, v := range vals {
+		var err error
+		if buf, err = AppendKeyed(buf[:0], v, d); err != nil {
+			tb.Fatal(err)
+		}
+		size += len(buf)
+	}
+	return size
+}

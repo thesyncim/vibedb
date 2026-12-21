@@ -165,6 +165,15 @@ func stringSize(n int) int {
 func (e *Encoder) parseString(i int) (int, int, error) {
 	s := e.src
 	start := i
+	// Skip eight plain ASCII bytes at a time: no quote, backslash, control
+	// byte or non-ASCII byte among them.
+	for i+8 <= len(s) {
+		x := binary.LittleEndian.Uint64(s[i:])
+		if specialBytes(x) != 0 {
+			break
+		}
+		i += 8
+	}
 	for i < len(s) {
 		c := s[i]
 		if c == '"' {
@@ -271,6 +280,19 @@ func (e *Encoder) parseEscaped(start, i int) (int, int, error) {
 		}
 	}
 	return 0, i, errSyntax
+}
+
+const (
+	lsb = 0x0101010101010101
+	msb = 0x8080808080808080
+)
+
+// specialBytes is nonzero when any byte of x is '"', '\\', below 0x20 or
+// at least 0x80.
+func specialBytes(x uint64) uint64 {
+	q := x ^ (lsb * '"')
+	b := x ^ (lsb * '\\')
+	return ((q-lsb)&^q | (b-lsb)&^b | (x-lsb*0x20)&^x | x) & msb
 }
 
 func hex4(s []byte, i int) (rune, bool) {

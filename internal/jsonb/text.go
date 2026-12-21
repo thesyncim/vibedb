@@ -18,7 +18,7 @@ func (v Value) AppendText(dst []byte) []byte {
 		case tagTrue:
 			return append(dst, "true"...)
 		}
-	case tagSmallInt, tagInt, tagDecimal:
+	case tagSmallInt, tagInt, tagDecimal, tagScaled:
 		return appendNumberText(dst, decodeNumber(v))
 	case tagShortStr, tagString:
 		s, _ := v.Str()
@@ -80,7 +80,7 @@ func (v Value) TextLen() int {
 		case tagFalse:
 			return 5
 		}
-	case tagSmallInt, tagInt:
+	case tagSmallInt, tagInt, tagScaled:
 		return len(appendNumberText(buf[:0], decodeNumber(v)))
 	case tagDecimal:
 		n := decodeNumber(v)
