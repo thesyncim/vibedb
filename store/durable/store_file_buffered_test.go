@@ -628,8 +628,7 @@ func TestFileStoreBufferedVisibleNeverDurableReusePlateausAndReopens(t *testing.
 			t.Fatalf("cycle %d Put: %v", cycle, err)
 		}
 		// An admitted Snapshot materializes the current overlay without
-		// authorizing a physical checkpoint. Bounded staging pressure may force a
-		// later foreground checkpoint; closing each snapshot before the next
+		// authorizing a physical checkpoint; closing each snapshot before the next
 		// mutation gives every intervening publication the exact no-reader
 		// supersession proof.
 		snapshot, err := collection.Snapshot()
@@ -676,8 +675,13 @@ func TestFileStoreBufferedVisibleNeverDurableReusePlateausAndReopens(t *testing.
 	if stats.SupersededPageWrites == 0 {
 		t.Fatalf("materialized churn superseded no queued page writes: %+v", stats)
 	}
-	if forced := collection.Stats().AutomaticCheckpoints; forced == 0 {
-		t.Fatal("bounded snapshot churn forced no observable checkpoint")
+	// Each materialized generation merges into the one descriptor awaiting a
+	// checkpoint, so snapshot churn never exhausts the committer queue.
+	if stats.MergedGenerations == 0 || stats.QueuedGenerations > 1 {
+		t.Fatalf("snapshot churn did not share one committer descriptor: %+v", stats)
+	}
+	if forced := collection.Stats().AutomaticCheckpoints; forced != 0 {
+		t.Fatalf("bounded snapshot churn forced %d checkpoints", forced)
 	}
 	if err := flushPhysicalForTest(collection); err != nil {
 		t.Fatal(err)
