@@ -655,6 +655,7 @@ func (s *stmt) queryRowsCandidates(
 			}
 		}
 		if err != nil {
+			s.conn.dropReturningStream()
 			return nil, err
 		}
 		s.conn.open = true

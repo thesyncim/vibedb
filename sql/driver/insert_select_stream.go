@@ -1,7 +1,9 @@
 package driver
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -44,6 +47,27 @@ type insertSelectStream struct {
 	cancellable bool
 	placement   *placementBinding
 	route       insertPreflightState
+
+	// ON CONFLICT DO UPDATE: the statement, its full arguments, an executor
+	// of its own (the source cursor lives in the connection's), the store
+	// image of a conflicting row, and the keys the write set held before
+	// the mark when it is still on the heap.
+	statement  *query.DMLStatement
+	args       []any
+	upsert     bool
+	exec       *query.Exec
+	raw        []byte
+	extractKey func([]byte) (string, error)
+	preMark    map[string]struct{}
+
+	// Triggers: the table's actions run BEFORE each row; AFTER ROW events
+	// queue in events and fire once the source is drained. RETURNING rows
+	// queue in returning.
+	actionMeta *tableMeta
+	afterRows  bool
+	events     *ingestSpool
+	returning  *ingestSpool
+	eventHead  [5]byte
 }
 
 // insertSelectPageStmt returns the source as a SELECT statement the paged
@@ -89,9 +113,11 @@ func insertSelectStreamSourceShape(c *conn, target string, plan *insertSelectPla
 
 // insertSelectStreamable reports whether this INSERT ... SELECT can stream
 // into the transaction. Unique, exclusion and foreign key constraints are
-// checked once the source is drained (validateStreamedConstraints). Triggers,
-// RETURNING, ON CONFLICT DO UPDATE and targets whose write set cannot spill
-// keep the statement-local path.
+// checked once the source is drained (validateStreamedConstraints); AFTER
+// ROW triggers and RETURNING replay from spools after that. Unique-index
+// conflict targets, an upsert into a referenced table, RETURNING from a
+// trigger action and targets whose write set cannot spill keep the
+// statement-local path.
 func (t *tx) insertSelectStreamable(
 	statement *query.DMLStatement,
 	prepared *stmt,
@@ -99,7 +125,8 @@ func (t *tx) insertSelectStreamable(
 	returning *query.Statement,
 	actionMeta *tableMeta,
 ) bool {
-	if !insertSelectStreaming || prepared == nil || prepared.insertSource == nil || returning != nil || actionMeta != nil ||
+	if !insertSelectStreaming || prepared == nil || prepared.insertSource == nil ||
+		returning != nil && t.conn.triggerDepth > 0 ||
 		!txSpillSupported || t.ddl != nil || len(t.savepoints) >= maxSavepointFrames ||
 		state == nil || state.incarnation == nil || state.readCut != nil || state.pointBacked ||
 		!stagedCommitEligible(state.incarnation) {
@@ -107,11 +134,20 @@ func (t *tx) insertSelectStreamable(
 	}
 	insert := statement.Tree().Insert
 	meta := state.incarnation.meta
-	if insert == nil || insert.OnConflictUpdate != nil || meta == nil || hasTriggerActions(meta) {
+	if insert == nil || meta == nil {
 		return false
 	}
 	if target, err := resolveInsertConflictTarget(statement.SQL(), insert, meta); err != nil || target != nil {
 		return false
+	}
+	if insert.OnConflictUpdate != nil {
+		// An update of referenced columns cascades to child rows.
+		t.conn.db.mu.RLock()
+		incoming := t.conn.db.hasReferencingForeignKeysLocked(insert.Table)
+		t.conn.db.mu.RUnlock()
+		if incoming {
+			return false
+		}
 	}
 	plan := prepared.insertSource
 	if !insertSelectStreamSourceShape(t.conn, insert.Table, plan) {
@@ -135,6 +171,10 @@ func (t *tx) streamInsertSelect(
 	args []any,
 	state *txTable,
 	plan *insertSelectPlan,
+	triggers *dmlTriggers,
+	actionMeta *tableMeta,
+	returning *query.Statement,
+	returned *query.Cursor,
 ) (affected int64, err error) {
 	if err := t.spillFailure(); err != nil {
 		return 0, err
@@ -146,6 +186,7 @@ func (t *tx) streamInsertSelect(
 	defer func() { err = finishStatementMark(t, insertStreamMark, err) }()
 	frame := &t.savepoints[len(t.savepoints)-1]
 	c := t.conn
+	fullArgs := args
 	if n := plan.statement.NumParams(); len(args) > n {
 		args = args[:n]
 	}
@@ -157,7 +198,42 @@ func (t *tx) streamInsertSelect(
 		budget:      insertSelectIntermediateBudget{limit: -1},
 		cancellable: ctx.Done() != nil,
 		placement:   c.clusterBinding(statement.Tree().Insert.Table),
+		statement:   statement, args: fullArgs,
+		upsert:     statement.Tree().Insert.OnConflictUpdate != nil,
+		actionMeta: actionMeta,
+		afterRows:  triggers != nil && triggers.afterRows,
 	}
+	if s.upsert {
+		s.exec = &query.Exec{Options: c.exec.Options}
+		if !isSyntheticRowID(state.primaryKey) {
+			s.extractKey = func(doc []byte) (string, error) {
+				return tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
+			}
+		}
+	}
+	spillLimit := c.exec.Options.SpillBytes
+	if s.afterRows {
+		s.events = new(ingestSpool)
+		s.events.reset(spillLimit)
+	}
+	var stream *insertReturning
+	if returning != nil {
+		if returned == nil {
+			return 0, errors.New("vibedb: internal RETURNING cursor is nil")
+		}
+		stream = &insertReturning{stmt: returning, exec: query.Exec{Options: c.exec.Options}}
+		stream.spool.reset(spillLimit)
+		s.returning = &stream.spool
+	}
+	events := s.events
+	defer func() {
+		if events != nil {
+			events.close()
+		}
+		if stream != nil && err != nil {
+			stream.close()
+		}
+	}()
 	defer func() {
 		rowDoc := s.rowDoc
 		if cap(rowDoc) > 64<<10 {
@@ -187,7 +263,114 @@ func (t *tx) streamInsertSelect(
 	if err := t.validateStreamedConstraints(ctx, state, s.mark); err != nil {
 		return 0, err
 	}
-	return s.affected, nil
+	// Trigger actions may run statements, including another streamed
+	// INSERT ... SELECT that reuses s; keep what is still needed.
+	affected = s.affected
+	if events != nil {
+		if err := fireStreamedRowEvents(ctx, triggers, events); err != nil {
+			return 0, err
+		}
+	}
+	if triggers != nil {
+		if err := triggers.fireAfter(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if stream != nil {
+		if err := stream.spool.rewind(); err != nil {
+			return 0, err
+		}
+		if _, err := stream.next(returned); err != nil {
+			return 0, err
+		}
+		c.returningStream = stream
+	}
+	return affected, nil
+}
+
+// dropReturningStream discards a RETURNING remainder that no rows took.
+func (c *conn) dropReturningStream() {
+	if c.returningStream != nil {
+		c.returningStream.close()
+		c.returningStream = nil
+	}
+}
+
+// fireStreamedRowEvents replays a streamed statement's queued AFTER ROW
+// events in source order, as PostgreSQL fires its queued events at the end
+// of the statement. A record is event | old length u32 | old | new.
+func fireStreamedRowEvents(ctx context.Context, triggers *dmlTriggers, events *ingestSpool) error {
+	if err := events.rewind(); err != nil {
+		return err
+	}
+	for {
+		rec, ok, err := events.next()
+		if err != nil || !ok {
+			return err
+		}
+		event := sqlast.TriggerEvent(rec[0])
+		n := binary.LittleEndian.Uint32(rec[1:5])
+		var old []byte
+		if n > 0 {
+			old = rec[5 : 5+n]
+		}
+		// A trigger action may run statements on this connection; the
+		// record must outlive them.
+		doc := bytes.Clone(rec[5+n:])
+		old = bytes.Clone(old)
+		if err := triggers.fireRow(ctx, doc, old, event); err != nil {
+			return err
+		}
+	}
+}
+
+// insertReturning streams a streamed statement's RETURNING rows to the
+// client: the final rows queue in spool while the statement runs, and each
+// call to next projects the next bounded chunk of them on an executor of
+// its own, so the client reads any number of rows in bounded memory.
+type insertReturning struct {
+	stmt  *query.Statement
+	exec  query.Exec
+	seg   store.Segment
+	spool ingestSpool
+}
+
+// insertReturningChunk bounds the rows of one RETURNING chunk.
+const insertReturningChunk = 1024
+
+// insertReturningChunkBytes bounds the document bytes of one chunk.
+const insertReturningChunkBytes = 4 << 20
+
+// next projects the next chunk into cursor. It reports false when no rows
+// remain.
+func (r *insertReturning) next(cursor *query.Cursor) (bool, error) {
+	r.seg.Reset()
+	rows, bytes := 0, 0
+	for rows < insertReturningChunk && bytes < insertReturningChunkBytes {
+		doc, ok, err := r.spool.next()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			break
+		}
+		if _, err := r.seg.Append(doc); err != nil {
+			return false, err
+		}
+		rows++
+		bytes += len(doc)
+	}
+	cur, err := r.stmt.RunInto(&r.exec, query.FromSegment(&r.seg), nil)
+	if err != nil {
+		return false, err
+	}
+	*cursor = cur
+	return rows > 0, nil
+}
+
+func (r *insertReturning) close() {
+	r.spool.close()
+	r.seg.Reset()
 }
 
 // validateStreamedConstraints checks, once a streamed statement's rows are
@@ -271,6 +454,12 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	if err != nil {
 		return err
 	}
+	if s.actionMeta != nil {
+		document, err = rewriteTriggerRow(s.actionMeta, document, false, limits.MaxDocumentBytes)
+		if err != nil {
+			return err
+		}
+	}
 	if err := validateAfterBeforeRow(s.meta, document, c.sqlClock()); err != nil {
 		return err
 	}
@@ -302,22 +491,55 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		return err
 	}
 	existed := false
+	var existing []byte
 	if previous, present := state.writes.get(key); present {
 		if !previous.remove {
-			return s.duplicate(key)
+			if !s.upsert {
+				return s.duplicate(key)
+			}
+			if s.writtenByStatementLive(key) {
+				return fmt.Errorf(
+					"%w: candidate key %q appears twice in one SELECT source",
+					ErrUpsertCardinality, key,
+				)
+			}
+			existing = previous.document()
 		}
 		existed = previous.existed
 	} else {
 		t.trackSerializablePointRead(state, key)
 		if state.snapshot != nil && !state.truncated {
-			found, err := state.snapshot.ContainsKey(byteview.Bytes(key))
-			if err != nil {
-				return err
-			}
-			if found {
-				return s.duplicate(key)
+			if s.upsert {
+				var found bool
+				s.raw, found, err = snapshotAppendRawForTable(state.incarnation, state.snapshot, s.raw[:0], byteview.Bytes(key))
+				if err != nil {
+					return err
+				}
+				if found {
+					existing, existed = s.raw, true
+				}
+			} else {
+				found, err := state.snapshot.ContainsKey(byteview.Bytes(key))
+				if err != nil {
+					return err
+				}
+				if found {
+					return s.duplicate(key)
+				}
 			}
 		}
+	}
+	event := sqlast.TriggerInsert
+	if existing != nil {
+		final, matched, err := c.resolveConflictUpdateDocumentWith(
+			s.exec, s.statement, s.insert.Table, key, existing, document, s.args,
+			state.schema, s.meta, limits, &state.validationTape, s.extractKey,
+			s.actionMeta != nil,
+		)
+		if err != nil || !matched {
+			return err
+		}
+		document, event = final, sqlast.TriggerUpdate
 	}
 	if state.writes.count() >= limits.MaxBatchDocuments && !existed {
 		return fmt.Errorf(
@@ -333,11 +555,48 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 			ErrTransactionTooLarge, limits.MaxBatchBytes, s.insert.Table, durable.ErrBatchTooLarge,
 		)
 	}
+	if s.events != nil {
+		s.eventHead[0] = byte(event)
+		binary.LittleEndian.PutUint32(s.eventHead[1:], uint32(len(existing)))
+		if err := s.events.add(s.eventHead[:], existing, document); err != nil {
+			return err
+		}
+	}
+	if s.returning != nil {
+		if err := s.returning.add(document); err != nil {
+			return err
+		}
+	}
 	if err := t.stageKnown(state, key, document, false, existed); err != nil {
 		return err
 	}
 	s.affected++
 	return nil
+}
+
+// writtenByStatementLive reports whether a key that is live in the write set
+// was written after the statement mark: an upsert may touch each key once.
+func (s *insertSelectStream) writtenByStatementLive(key string) bool {
+	if _, ok := s.mark.undo[key]; ok {
+		return true
+	}
+	w := &s.state.writes
+	if w.spill != nil {
+		ordinal, _, ok := w.spill.find(key, w.spill.hash(key))
+		return ok && ordinal >= uint64(s.mark.orderLen)
+	}
+	if s.mark.orderLen == 0 {
+		return true
+	}
+	if s.preMark == nil {
+		// The heap set is bounded by the spill threshold.
+		s.preMark = make(map[string]struct{}, s.mark.orderLen)
+		for _, k := range w.order[:s.mark.orderLen] {
+			s.preMark[k] = struct{}{}
+		}
+	}
+	_, before := s.preMark[key]
+	return !before
 }
 
 // duplicate classifies a key that is already live: skipped under ON CONFLICT
@@ -385,8 +644,7 @@ func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) b
 	}
 	insert := m.Tree().Insert
 	t := d.tables[m.Table()]
-	if insert == nil || insert.OnConflictUpdate != nil || t == nil || t.meta == nil ||
-		!stagedCommitEligible(t) || hasTriggerActions(t.meta) {
+	if insert == nil || t == nil || t.meta == nil || !stagedCommitEligible(t) {
 		return false
 	}
 	return insertSelectStreamSourceShape(c, m.Table(), prepared.insertSource)

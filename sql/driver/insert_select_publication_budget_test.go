@@ -186,6 +186,9 @@ func TestRunInsertSelectReturningSharesAndTranslatesExactBudget(t *testing.T) {
 }
 
 func TestInsertSelectReturningPublicationBudgetIsAtomic(t *testing.T) {
+	// A streamed RETURNING is projected in bounded chunks and has no
+	// statement-wide budget; this pins the statement-local accounting.
+	pinStatementLocalInsertSelect(t)
 	for _, transaction := range []bool{false, true} {
 		name := "autocommit"
 		if transaction {
