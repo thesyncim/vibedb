@@ -913,7 +913,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		if g.physicalCheckpoints.Load() != before {
 			g.periodicCheckpoints.Add(1)
 		}
-	} else if g.walBackedBudgetExceededLocked() {
+	} else if g.walBackedBudgetExceededLocked(members) {
 		before := g.physicalCheckpoints.Load()
 		if err := g.checkpointWALBackedLocked(); err != nil {
 			return err
@@ -1140,12 +1140,16 @@ func (c *Table) reclaimPrimaryLeavesInlineLocked() {
 // several structural generations), so the bounded staging never refuses a
 // publication and the group never takes a pressure checkpoint mid-update.
 // Every check reads a maintained counter; none walks pages.
-func (g *CheckpointGroup) walBackedBudgetExceededLocked() bool {
+func (g *CheckpointGroup) walBackedBudgetExceededLocked(members []NamedTable) bool {
 	if g.walBackedLogicalBytes >= g.opts.CheckpointBytes*walBackedLogicalBudgetFactor {
 		return true
 	}
-	for _, member := range g.members {
-		if member.collection.walBackedBudgetExceeded(g.opts.CheckpointBytes) {
+	// Only the update's own members: a member's windows grow only under
+	// group-held work, and every such step (an update naming it, an index
+	// build's checkpointIfDue) checks the member it touches. The check costs
+	// the update's width, not the group's.
+	for _, member := range members {
+		if member.Table.walBackedBudgetExceeded(g.opts.CheckpointBytes) {
 			return true
 		}
 	}
@@ -1246,8 +1250,8 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	return g.finishWALBackedMembershipLocked(departed)
 }
 
-// memberIntentsSettledByCut reports whether some intent's member no longer
-// pends at the certified cut, so the intent file can be trimmed.
+// memberIntentsSettledByCut reports whether the member intents hold more
+// entries than pending members, so some can be settled.
 func (g *CheckpointGroup) memberIntentsSettledByCut() bool {
 	if len(g.memberIntents) == 0 {
 		return false
@@ -1258,7 +1262,7 @@ func (g *CheckpointGroup) memberIntentsSettledByCut() bool {
 			pending++
 		}
 	}
-	return pending < len(g.memberIntents)
+	return pending != len(g.memberIntents)
 }
 
 func (g *CheckpointGroup) foldWALBackedLocked() ([]checkpointGroupMember, error) {

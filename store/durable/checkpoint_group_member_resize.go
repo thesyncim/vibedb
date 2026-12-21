@@ -288,13 +288,13 @@ func (g *CheckpointGroup) settleWALBackedMembershipLocked() []checkpointGroupMem
 		return nil
 	}
 	if len(departed) != 0 {
-		next := g.members[:0]
+		// A fresh slice: callers may still hold the previous one.
+		next := make([]checkpointGroupMember, 0, len(g.members)-len(departed))
 		for _, m := range g.members {
 			if m.leftAt == 0 || m.leftAt > cut {
 				next = append(next, m)
 			}
 		}
-		clear(g.members[len(next):])
 		g.members = next
 		g.namedMembers = checkpointNamedMembers(next)
 		for _, m := range departed {
@@ -308,50 +308,69 @@ func (g *CheckpointGroup) settleWALBackedMembershipLocked() []checkpointGroupMem
 	return departed
 }
 
-// finishWALBackedMembershipLocked closes and unlinks departed members, then
-// trims the intents every settled member no longer needs. The caller holds
-// g.mu only.
+// finishWALBackedMembershipLocked closes departed members, then settles the
+// member intents: an intent whose member joined is dropped, and so is one
+// whose file belongs to no member once that file is unlinked (a departed
+// member, or an add that failed after linking). An unlink that fails keeps
+// its intent for the next checkpoint or open; nothing here fails the caller,
+// whose vector is already published. The caller holds g.mu only.
 func (g *CheckpointGroup) finishWALBackedMembershipLocked(departed []checkpointGroupMember) error {
 	if len(departed) != 0 && memberDepartureTestHook != nil {
 		memberDepartureTestHook()
 	}
-	var errs []error
-	unlinked := false
 	for _, m := range departed {
-		c := m.collection
-		path := c.file.Name()
-		file := c.file
-		errs = append(errs, c.Close())
+		// The member's content is dead; a close error (a lingering reader)
+		// does not keep its file, which the unlink below removes.
+		file := m.collection.file
+		_ = m.collection.Close()
 		_ = file.Close()
-		for _, name := range []string{filepath.Base(path), filepath.Base(RecoveryJournalPath(path))} {
+	}
+	g.settleMemberIntentsLocked()
+	return nil
+}
+
+// settleMemberIntentsLocked drops every intent no longer needed, unlinking
+// the files of intents that name no member. The caller holds g.mu.
+func (g *CheckpointGroup) settleMemberIntentsLocked() {
+	if len(g.memberIntents) == 0 {
+		return
+	}
+	keep := make([]checkpointMemberIntent, 0, len(g.memberIntents))
+	unlinked := false
+	for _, intent := range g.memberIntents {
+		index := slices.IndexFunc(g.members, func(m checkpointGroupMember) bool { return m.storeID == intent.storeID })
+		if index >= 0 {
+			if m := g.members[index]; m.joinedAt != 0 || m.leftAt != 0 {
+				keep = append(keep, intent)
+			}
+			continue
+		}
+		if slices.ContainsFunc(g.members, func(m checkpointGroupMember) bool {
+			return m.collection.file != nil && filepath.Base(m.collection.file.Name()) == intent.base
+		}) {
+			continue // a later member reuses the name; this intent is stale
+		}
+		failed := false
+		for _, name := range []string{intent.base, filepath.Base(RecoveryJournalPath(intent.base))} {
 			if err := g.log.root.Remove(name); err == nil {
 				unlinked = true
 			} else if !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, err)
+				failed = true
 			}
 		}
-	}
-	if unlinked {
-		errs = append(errs, syncTxnLogDirectory(g.log.root))
-	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
-	// Keep only intents whose member is still pending (joining or leaving).
-	keep := g.memberIntents[:0]
-	for _, intent := range g.memberIntents {
-		if slices.ContainsFunc(g.members, func(m checkpointGroupMember) bool {
-			return m.storeID == intent.storeID && (m.joinedAt != 0 || m.leftAt != 0)
-		}) {
+		if failed {
 			keep = append(keep, intent)
 		}
 	}
-	if len(keep) == len(g.memberIntents) {
-		return nil
+	if unlinked && syncTxnLogDirectory(g.log.root) != nil {
+		return // keep every intent until an unlink is known durable
 	}
-	clear(g.memberIntents[len(keep):])
-	g.memberIntents = keep
-	return writeCheckpointMemberIntents(g.log, keep)
+	if len(keep) == len(g.memberIntents) {
+		return
+	}
+	if writeCheckpointMemberIntents(g.log, keep) == nil {
+		g.memberIntents = keep
+	}
 }
 
 // AddMemberAt grows the WAL-backed group by one fresh empty member at the
@@ -409,18 +428,41 @@ func (g *CheckpointGroup) AddMemberAt(
 	}
 	base := filepath.Base(path)
 	path = filepath.Join(g.log.dir, base)
+	nameDigest := sha256.Sum256([]byte(name))
+	departing := func() (bool, error) {
+		for _, m := range g.members {
+			if m.nameDigest != nameDigest && filepath.Base(m.collection.file.Name()) != base {
+				continue
+			}
+			if m.leftAt == 0 {
+				return false, fmt.Errorf("%w: member path %q already in use", ErrCheckpointGroupOwned, base)
+			}
+			return true, nil
+		}
+		return false, nil
+	}
+	// A departing member keeps its name and file until a checkpoint at or
+	// past its leave settles it. When its leave is already applied, settle it
+	// now, so re-adding the name or path at a later index succeeds whatever
+	// the local checkpoint timing; at the leave's own index it cannot.
+	if pending, err := departing(); err != nil {
+		return nil, nil, err
+	} else if pending {
+		if err := g.checkpointWALBackedLocked(); err != nil {
+			return nil, nil, err
+		}
+		if pending, err = departing(); err != nil {
+			return nil, nil, err
+		} else if pending {
+			return nil, nil, fmt.Errorf("%w: member %q leaves at this index", ErrCheckpointGroupOwned, name)
+		}
+	}
 	if _, statErr := g.log.root.Lstat(base); statErr == nil {
 		return nil, nil, fmt.Errorf("%w: member %q already exists on disk", ErrTxnTable, base)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, nil, statErr
 	}
-	nameDigest := sha256.Sum256([]byte(name))
-	for _, m := range g.members {
-		if m.nameDigest == nameDigest {
-			// A departing member keeps its name until a checkpoint settles it.
-			return nil, nil, fmt.Errorf("%w: member name %q still departing", ErrCheckpointGroupOwned, name)
-		}
-	}
+	adopt := g.opts.WALBackedAdoptExisting
 
 	staging := memberStagingName(base)
 	removeStaging := func() {
@@ -439,8 +481,15 @@ func (g *CheckpointGroup) AddMemberAt(
 		return nil, nil, err
 	}
 	storeID := created.storeID
-	if err := errors.Join(created.Close(), stagingFile.Close()); err != nil {
+	supported := walBackedCheckpointLaneSupported(created)
+	if adopt {
+		supported = walBackedAdoptableMember(created)
+	}
+	if err := errors.Join(created.Close(), stagingFile.Close()); err != nil || !supported {
 		removeStaging()
+		if err == nil {
+			err = fmt.Errorf("%w: member %q is not a journal-less buffered table", ErrDatabaseTransactionUnsupportedLane, name)
+		}
 		return nil, nil, err
 	}
 	intents := append(slices.Clone(g.memberIntents), checkpointMemberIntent{storeID: storeID, base: base})
@@ -458,15 +507,25 @@ func (g *CheckpointGroup) AddMemberAt(
 			return nil, nil, err
 		}
 	}
+	// After the link, a failure unlinks the member file again; should that
+	// fail too, the intent lets the next checkpoint or open remove it.
+	unlink := func() {
+		_ = g.log.root.Remove(base)
+		_ = g.log.root.Remove(filepath.Base(RecoveryJournalPath(path)))
+		_ = syncTxnLogDirectory(g.log.root)
+	}
 	if err := g.log.root.Rename(staging, base); err != nil {
 		removeStaging()
+		unlink()
 		return nil, nil, err
 	}
 	if err := syncTxnLogDirectory(g.log.root); err != nil {
-		return nil, nil, journalCommitOutcomeUnknown(err)
+		unlink()
+		return nil, nil, err
 	}
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
+		unlink()
 		return nil, nil, err
 	}
 	openOpts := options
@@ -474,15 +533,19 @@ func (g *CheckpointGroup) AddMemberAt(
 	c, err := openTable(file, openOpts, collectionOpenConfig{checkpointGroupRecovery: true})
 	if err != nil {
 		_ = file.Close()
+		unlink()
 		return nil, nil, err
 	}
 	fail := func(err error) (*os.File, *Table, error) {
 		_ = c.Close()
 		_ = file.Close()
+		unlink()
 		return nil, nil, err
 	}
-	if !walBackedCheckpointLaneSupported(c) {
-		return fail(fmt.Errorf("%w: member %q is not a journal-less buffered table", ErrDatabaseTransactionUnsupportedLane, name))
+	if adopt {
+		if err := adoptTableForWALBackedLocked(c); err != nil {
+			return fail(err)
+		}
 	}
 	for _, m := range g.members {
 		if m.storeID == c.storeID || (c.journalID != ([16]byte{}) && m.journalID == c.journalID) {

@@ -172,7 +172,7 @@ func openResizeGroup(t *testing.T, dir string, candidates []string, rows map[str
 		requests = append(requests, TransactionTableOpen{File: f, Options: resizeTestOptions(name)})
 	}
 	tables, log, group, err := OpenTablesWithWALBackedCheckpointGroup(dir, TxnLogOptions{}, requests, names,
-		CheckpointGroupOptions{CheckpointEvery: 1 << 20})
+		CheckpointGroupOptions{CheckpointEvery: 1 << 20, CheckpointBytes: testWALBackedCheckpointBytes})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -218,6 +218,18 @@ func cloneResizeRows(rows map[string]map[string]string) map[string]map[string]st
 // the old 60-member bank, reopens with every member, shrinks, and reopens
 // again with the departed members' files gone. Neither change checkpoints.
 func TestCheckpointGroupGrowPastSixtyMembersAndShrink(t *testing.T) {
+	t.Run("explicit-checkpoints", func(t *testing.T) { testGrowPastSixtyAndShrink(t, false) })
+	// A tiny byte budget makes the checkpoints inside updates publish and
+	// settle every join and leave.
+	t.Run("budget-checkpoints", func(t *testing.T) {
+		saved := testWALBackedCheckpointBytes
+		testWALBackedCheckpointBytes = 1
+		defer func() { testWALBackedCheckpointBytes = saved }()
+		testGrowPastSixtyAndShrink(t, true)
+	})
+}
+
+func testGrowPastSixtyAndShrink(t *testing.T, budget bool) {
 	dir := t.TempDir()
 	r := newResizeGroup(t, dir)
 	const members = 70
@@ -225,8 +237,10 @@ func TestCheckpointGroupGrowPastSixtyMembersAndShrink(t *testing.T) {
 	for i := range members {
 		r.add(resizeTestMemberName(i))
 	}
-	if got := r.group.Stats().Checkpoints; got != before {
+	if got := r.group.Stats().Checkpoints; !budget && got != before {
 		t.Fatalf("growing checkpointed %d times", got-before)
+	} else if budget && r.group.Stats().BudgetCheckpoints == 0 {
+		t.Fatal("tiny budget took no budget checkpoint")
 	}
 	r.verify()
 	rows := cloneResizeRows(r.rows)
@@ -241,9 +255,19 @@ func TestCheckpointGroupGrowPastSixtyMembersAndShrink(t *testing.T) {
 	for i := range 10 {
 		r.remove(resizeTestMemberName(i))
 	}
-	for i := range 10 {
-		if _, err := os.Stat(r.path(resizeTestMemberName(i))); err != nil {
-			t.Fatalf("departing member file gone before its checkpoint: %v", err)
+	if budget {
+		// The next update's budget checkpoint publishes past every leave.
+		r.apply(r.applied()+1, nil)
+		for i := range 10 {
+			if _, err := os.Stat(r.path(resizeTestMemberName(i))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("budget checkpoints left departed member %d: %v", i, err)
+			}
+		}
+	} else {
+		for i := range 10 {
+			if _, err := os.Stat(r.path(resizeTestMemberName(i))); err != nil {
+				t.Fatalf("departing member file gone before its checkpoint: %v", err)
+			}
 		}
 	}
 	r.verify()
@@ -361,4 +385,129 @@ func TestCheckpointGroupMemberResizeCrashImages(t *testing.T) {
 		}
 		re.close()
 	}
+}
+
+// Failed and conflicting adds leave nothing behind, and a name and path can
+// rejoin at the index after they left, without any checkpoint in between.
+func TestCheckpointGroupMemberResizeEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	r := newResizeGroup(t, dir)
+	r.add("m000")
+	before := r.group.Stats().Checkpoints
+
+	// A member the lane cannot hold is refused before anything is linked;
+	// the same index then admits a valid one.
+	next := r.applied() + 1
+	bad := resizeTestOptions("m001")
+	bad.Durability = DurabilitySync
+	if _, _, err := r.group.AddMemberAt(next, "m001", r.path("m001"), bad); err == nil {
+		t.Fatal("sync member admitted into the WAL-backed lane")
+	}
+	if _, err := os.Stat(r.path("m001")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused add left its file: %v", err)
+	}
+	// An add at the wrong index is refused deterministically.
+	if _, _, err := r.group.AddMemberAt(next+1, "m001", r.path("m001"), resizeTestOptions("m001")); !errors.Is(err, ErrCheckpointGroupSequence) {
+		t.Fatalf("add ahead of the index = %v", err)
+	}
+	r.add("m001")
+
+	// Leave and rejoin the same name and path at consecutive indexes.
+	r.remove("m000")
+	r.add("m000")
+	// Leaving and joining at one index is refused.
+	next = r.applied() + 1
+	if err := r.group.RemoveMemberAt(next, "m001"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.group.AddMemberAt(next, "m001", r.path("m001"), resizeTestOptions("m001")); !errors.Is(err, ErrCheckpointGroupOwned) {
+		t.Fatalf("rejoin at the leaving index = %v", err)
+	}
+	delete(r.tables, "m001")
+	delete(r.rows, "m001")
+	r.apply(next, nil)
+	t.Logf("checkpoints taken by rejoin: %d", r.group.Stats().Checkpoints-before)
+	r.verify()
+	rows := cloneResizeRows(r.rows)
+	r.close()
+
+	r = openResizeGroup(t, dir, []string{"system", "user", "m000", "m001"}, rows)
+	defer r.close()
+	if r.tables["m001"] != nil || r.tables["m000"] == nil {
+		t.Fatalf("reopened members %v", len(r.tables))
+	}
+	r.verify()
+	if len(r.rows["m000"]) != 1 {
+		t.Fatalf("rejoined m000 kept %d rows of its previous incarnation", len(r.rows["m000"]))
+	}
+}
+
+// The replicated driver opens its WAL-backed groups in adopt-existing mode,
+// whose members are created journal-backed and adopted on join.
+func TestCheckpointGroupMemberResizeAdoptExisting(t *testing.T) {
+	dir := t.TempDir()
+	syncOpts := Options{Durability: DurabilitySync, OpaqueValues: true}
+	sysFile, err := os.OpenFile(filepath.Join(dir, "system.vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys, err := Create(sysFile, syncOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := NewCheckpointGroup(log, []NamedTable{{Name: "system", Table: sys}},
+		CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &resizeGroup{t: t, dir: dir, group: group, log: log,
+		tables: map[string]*Table{"system": sys}, files: []*os.File{sysFile},
+		rows: make(map[string]map[string]string)}
+	addSync := func(name string) {
+		next := r.applied() + 1
+		file, c, err := r.group.AddMemberAt(next, name, r.path(name), syncOpts)
+		if err != nil {
+			t.Fatalf("adopt add %s: %v", name, err)
+		}
+		r.tables[name], r.files = c, append(r.files, file)
+		r.apply(next, map[string]string{name: "row-" + name})
+	}
+	for i := range 3 {
+		addSync(resizeTestMemberName(i))
+	}
+	r.remove(resizeTestMemberName(1))
+	r.verify()
+	rows := cloneResizeRows(r.rows)
+	r.close()
+
+	var files []*os.File
+	var requests []TransactionTableOpen
+	names := []string{"system", "m000", "m002"}
+	for _, name := range names {
+		f, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+		requests = append(requests, TransactionTableOpen{File: f, Options: syncOpts})
+	}
+	tables, log2, group2, err := OpenTablesWithCheckpointGroup(dir, TxnLogOptions{}, requests, names, CheckpointGroupOptions{WALBacked: true, WALBackedAdoptExisting: true})
+	if err != nil {
+		t.Fatalf("adopt reopen: %v", err)
+	}
+	r = &resizeGroup{t: t, dir: dir, group: group2, log: log2, tables: map[string]*Table{}, files: files, rows: rows}
+	for i, name := range names {
+		r.tables[name] = tables[i]
+	}
+	defer r.close()
+	if _, err := os.Stat(r.path("m001")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("departed adopt member file: %v", err)
+	}
+	r.verify()
+	addSync("m003")
+	r.verify()
 }
