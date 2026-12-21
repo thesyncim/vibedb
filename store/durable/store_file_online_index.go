@@ -315,6 +315,10 @@ func (c *Table) createIndexOwned(
 			return store.IndexInfo{}, err
 		}
 		owner.lock(c)
+		if err := owner.checkpointIfDue(c); err != nil {
+			owner.unlock(c)
+			return store.IndexInfo{}, err
+		}
 		complete, reconcileErr := build.reconcileOneLocked(c)
 		if reconcileErr != nil {
 			// The bucket is visited again after the group checkpoint.
@@ -660,6 +664,9 @@ func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 		}
 		// The cursor stays at the partitioned stripe's lower fence: its first
 		// part keeps that fence, and a partial partition is revisited.
+		if err := owner.checkpointIfDue(c); err != nil {
+			return err
+		}
 		if err := c.partitionPrimaryLeafForIndex(splitKey); err != nil {
 			if err = owner.relieve(c, err); err != nil {
 				return err

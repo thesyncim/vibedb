@@ -183,6 +183,19 @@ func (o indexDDLOwner) relieve(c *Table, err error) error {
 	return o.admitLocked(c)
 }
 
+// checkpointIfDue runs the group checkpoint ahead of a build step once the
+// member has used half of a checkpoint window (committer queue, dirty cache,
+// retired extents or the byte budget), the same rule group updates follow,
+// so the build's structural cuts rarely meet a full window and force a
+// checkpoint from inside a hold. The caller holds the group mutex and the
+// member writer.
+func (o indexDDLOwner) checkpointIfDue(c *Table) error {
+	if o.group == nil || !c.walBackedBudgetExceeded(o.group.opts.CheckpointBytes) {
+		return nil
+	}
+	return o.relieve(c, ErrCheckpointGroupPressure)
+}
+
 // flushPendingForStructural is c.flushPendingForStructural with group
 // pressure relieved once.
 func (o indexDDLOwner) flushPendingForStructural(c *Table) error {
