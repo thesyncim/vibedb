@@ -2349,6 +2349,7 @@ func (s *postgresSession) execEphemeralInsert(
 		if encErr != nil {
 			return nil, encErr
 		}
+		encoder.BindExpressions(text, seqProv)
 		for i := range insert.Rows {
 			doc, rowErr := encoder.Encode(&insert.Rows[i], args, defaultClusterEphemeralDocBytes)
 			if rowErr != nil {

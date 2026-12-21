@@ -121,10 +121,25 @@ func (s ReplicatedSequenceStore) SwapSequence(ctx context.Context, name string, 
 			old = current
 		}
 	} else {
-		var err error
-		if old, err = encodeSequenceDocument(*prior, false); err != nil {
+		// Compare against the bytes the catalog holds, not a re-encoding of
+		// prior: the replicated catalog stores documents in canonical form,
+		// so a re-encoded record never matches its digest and every
+		// reservation would report a conflict.
+		current, err := s.Authority.LoadProcedure(ctx, key)
+		if err != nil {
 			return stored, false, err
 		}
+		if current == nil {
+			return stored, false, nil
+		}
+		rec, dropped, err := decodeSequenceDocument(name, current)
+		if err != nil {
+			return stored, false, err
+		}
+		if dropped || rec != *prior {
+			return rec, false, nil
+		}
+		old = current
 	}
 	var raw []byte
 	var err error

@@ -112,6 +112,10 @@ type statementContext struct {
 	authAuthority serviceauthz.Authority
 	hasAttempt    bool
 	attempt       replicatedSQLAttempt
+	// sequences is the session's sequence provider, so every expression the
+	// statement evaluates (SELECT lists, INSERT VALUES, defaults, MERGE)
+	// draws from the same sequences and sees the same currval.
+	sequences query.SequenceProvider
 
 	// attempts[:depth] are the pushed attempt contexts, innermost last. A
 	// slot holds a never-canceled attempt for reuse; a canceled attempt is
@@ -470,6 +474,11 @@ func (c *statementContext) Value(key any) any {
 	if key == (query.ClockContextKey{}) {
 		c.mu.Unlock()
 		return &c.clock
+	}
+	if key == (statementSequencesKey{}) && c.sequences != nil {
+		sequences := c.sequences
+		c.mu.Unlock()
+		return sequences
 	}
 	authCtx := c.authCtx
 	parent := c.parent

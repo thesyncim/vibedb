@@ -508,6 +508,11 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 		s.stmtCtx = &statementContext{}
 	}
 	s.stmtCtx.clock = s.stampStatementClock(parent)
+	if sequences := s.sequenceSession(); sequences != nil {
+		s.stmtCtx.sequences = sequences
+	} else {
+		s.stmtCtx.sequences = nil
+	}
 	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
 	if err != nil {
 		return nil, err
