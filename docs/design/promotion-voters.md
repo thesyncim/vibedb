@@ -426,3 +426,15 @@ fell in this sample and the median rose. These checks start after
 container removal and cannot establish client downtime or tail latency.
 The controlled [discovery benchmark](../benchmarks/README.md#election-during-discovery)
 isolates a stalled voter.
+
+A read sent to the former leader can outlive an election. When a probe
+finds a leader in a higher term for the same group and allocation, the
+gateway can cancel the old read and retry within the original deadline.
+This also works when the caller's deadline is shorter than the gateway's
+attempt timeout. The gateway still checks the new leader's read authority.
+It never uses this signal to cancel a proposal.
+
+To isolate that case, run `go test ./gateway -run TestLeaderHedgeRespectsShorterCallerDeadline`.
+The test freezes the former leader and elects its successor before the
+read. In Docker, where election and network recovery overlap, post-removal
+reads can still take about five seconds.

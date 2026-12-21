@@ -1449,6 +1449,12 @@ func (e *Executor) dispatch(ctx context.Context, pl *plan, p Profile) (*Result, 
 // keeps the exact same cancellation instant with no timer, no propagation
 // linkage, and a no-op deferred cancel.
 func tightenTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return attemptTimeoutContext(ctx, d, false)
+}
+
+// An independently abortable call needs its own cancellation signal even
+// when the caller already supplies the tighter deadline.
+func attemptTimeoutContext(ctx context.Context, d time.Duration, independent bool) (context.Context, context.CancelFunc) {
 	if d <= 0 {
 		// Preserve WithTimeout's already-expired semantics exactly: a
 		// non-positive fence must report done even when the parent is live.
@@ -1456,11 +1462,14 @@ func tightenTimeout(ctx context.Context, d time.Duration) (context.Context, cont
 	}
 	switch c := ctx.(type) {
 	case *statementContext:
-		return c.pushAttempt(nil, d)
+		return c.pushAttempt(nil, d, independent)
 	case *statementAttemptContext:
-		return c.stmt.pushAttempt(c, d)
+		return c.stmt.pushAttempt(c, d, independent)
 	}
 	if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(d)) {
+		if independent {
+			return context.WithCancel(ctx)
+		}
 		return ctx, noopCancel
 	}
 	return context.WithTimeout(ctx, d)

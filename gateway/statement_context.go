@@ -361,7 +361,7 @@ func (c *statementContext) releaseAttemptLocked(level int) {
 // statement itself (parent == nil) or one of its pushed attempts. The result
 // is a pooled attempt context when parent is the innermost pushed context of
 // an exclusive statement, and a standard context.WithTimeout otherwise.
-func (c *statementContext) pushAttempt(parent *statementAttemptContext, d time.Duration) (context.Context, context.CancelFunc) {
+func (c *statementContext) pushAttempt(parent *statementAttemptContext, d time.Duration, independent bool) (context.Context, context.CancelFunc) {
 	var parentCtx context.Context = c
 	level := 0
 	if parent != nil {
@@ -387,7 +387,8 @@ func (c *statementContext) pushAttempt(parent *statementAttemptContext, d time.D
 	}
 	now := time.Now()
 	target := now.Add(d)
-	if parentHasDeadline && !parentDeadline.After(target) {
+	inherit := parentHasDeadline && !parentDeadline.After(target)
+	if inherit && !independent {
 		c.mu.Unlock()
 		return parentCtx, noopCancel
 	}
@@ -404,7 +405,10 @@ func (c *statementContext) pushAttempt(parent *statementAttemptContext, d time.D
 	a.pushed = true
 	a.deadline = target
 	c.depth = level + 1
-	if a.timer == nil {
+	if inherit {
+		// Parent cancellation already reaches every pushed child.
+		a.deadline = parentDeadline
+	} else if a.timer == nil {
 		a.timer = time.AfterFunc(d, a.onTimeoutFn)
 	} else {
 		a.timer.Reset(d)

@@ -342,3 +342,15 @@ func TestLeaderWatchDrainsBeforeRouteReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestLeaderHedgeRespectsShorterCallerDeadline(t *testing.T) {
+	executor, client := newLeaderHedgeTestExecutor(t, 5*time.Second)
+	client.freeze(client.leader)
+	client.elect(1, 4)
+	ctx, cancel := context.WithTimeout(followerReadContext(t), 2*time.Second)
+	defer cancel()
+	result, _, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
+	if err != nil || result == nil || ctx.Err() != nil {
+		t.Fatalf("read failed after election: %v, caller: %v", err, ctx.Err())
+	}
+}

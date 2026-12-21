@@ -231,3 +231,51 @@ func TestStatementContextDerivedWatcherAcrossInnerTimeouts(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestStatementContextAbortWithInheritedDeadline(t *testing.T) {
+	sc := &statementContext{}
+	defer sc.close()
+	ctx, err := sc.arm(context.Background(), statementContextTestAuthority(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, stop := tightenTimeout(ctx, time.Minute)
+	defer stop()
+	want, _ := outer.Deadline()
+	child, release := attemptTimeoutContext(outer, time.Hour, true)
+	a, ok := child.(*statementAttemptContext)
+	if !ok || child == outer || a.timer != nil {
+		t.Fatal("expected reusable child without another timer")
+	}
+	if got, ok := child.Deadline(); !ok || !got.Equal(want) {
+		t.Fatalf("deadline %v want %v", got, want)
+	}
+	a.abort(errLeaderSuperseded)
+	release()
+	requireLive(t, "parent after leader change", outer)
+	retry, finish := attemptTimeoutContext(outer, time.Hour, true)
+	defer finish()
+	requireLive(t, "retry", retry)
+	outer.(*statementAttemptContext).abort(context.Canceled)
+	if retry.Err() != context.Canceled || child.Err() != errLeaderSuperseded {
+		t.Fatalf("retry %v, previous %v", retry.Err(), child.Err())
+	}
+}
+
+func BenchmarkStatementInheritedAttempt(b *testing.B) {
+	sc := &statementContext{}
+	defer sc.close()
+	ctx, err := sc.arm(context.Background(), statementContextTestAuthority(), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	outer, stop := tightenTimeout(ctx, time.Minute)
+	defer stop()
+	_, release := attemptTimeoutContext(outer, time.Hour, true)
+	release()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, release := attemptTimeoutContext(outer, time.Hour, true)
+		release()
+	}
+}

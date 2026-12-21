@@ -150,8 +150,7 @@ type leaderWatch struct {
 	started    time.Time
 	// release ends the request's attempt context. An abortable request is
 	// aborted through attempt (a pooled statement attempt) or, for other
-	// contexts, through release itself; neither when the caller's own
-	// deadline is tighter than the attempt timeout and bounds it already.
+	// contexts, through release itself. The caller stays live for retry.
 	release   context.CancelFunc
 	attempt   *statementAttemptContext
 	abortable bool
@@ -192,7 +191,7 @@ func (executor *ReplicatedExecutor) watchLeaderCall(
 	ctx context.Context, route ReplicatedRoute, state shardservice.ReplicatedMemberState,
 	capability serviceauthz.Capability, class leaderCallClass,
 ) (context.Context, *leaderWatch) {
-	callCtx, release := tightenTimeout(ctx, executor.attemptTimeout)
+	callCtx, release := attemptTimeoutContext(ctx, executor.attemptTimeout, class.abortable())
 	ewma, _ := executor.replicaHealth.health(leaderHealthKey(route.Group, state.Fence.MemberID, class))
 	watch := executor.getLeaderWatch()
 	watch.executor, watch.parent, watch.route, watch.hinted = executor, ctx, route, state
