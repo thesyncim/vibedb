@@ -172,7 +172,7 @@ func (p *postgresCall) QueryInto(ctx context.Context, args []any, rows *pgwire.B
 		o.closeRows = o.release
 	}
 	s := p.session
-	o.exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Extensions: s.queryExtensions()}
+	o.exec.Options = query.ExecOptions{Clock: p.session.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Extensions: s.queryExtensions()}
 	if _, err := p.execute(ctx, args, &o.exec); err != nil {
 		_ = o.release()
 		return err

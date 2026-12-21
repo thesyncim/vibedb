@@ -74,7 +74,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			return nil, nil, err
 		}
 		patched, err = applyUpdateAssignmentDefaults(
-			patched, assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession,
+			patched, assignments, t.meta, limits.MaxDocumentBytes, c.exprEnv(&c.seqSession),
 		)
 		if err != nil {
 			return nil, nil, err
@@ -92,7 +92,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		if err := validateDocument(t.schema, patched, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, nil, err
 		}
-		if err := validateCheckConstraints(t.meta, patched); err != nil {
+		if err := validateCheckConstraints(t.meta, patched, c.sqlClock()); err != nil {
 			return nil, nil, err
 		}
 		routeScratch, err = c.routeUpdateInto(statement, args, patched, routeScratch[:0])

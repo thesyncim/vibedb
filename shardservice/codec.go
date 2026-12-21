@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -72,6 +73,9 @@ const (
 	graphEdgeMarker       = 0xee
 	extensionsMarker      = 0xef
 	sqlCursorMarker       = 0xf0
+	// sqlClockMarker carries the statement's SQL clock (query.Clock) as two
+	// u64 microsecond instants, transaction then statement.
+	sqlClockMarker = 0xf1
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -169,6 +173,15 @@ var errBadPartialAggregate = errors.New("shardservice: frame carries an invalid 
 
 var errBadRowBatch = errors.New("shardservice: frame carries an invalid row batch")
 var errBadSQLCursor = errors.New("shardservice: frame carries an invalid SQL cursor step")
+
+var errBadSQLClock = errors.New("shardservice: frame carries an invalid SQL clock")
+
+// validSQLClock admits the absent (zero) clock or one that names both
+// instants. Their order is not checked: both are wall-clock readings, and
+// a clock step between them must not make a statement unservable.
+func validSQLClock(clock query.Clock) bool {
+	return clock == (query.Clock{}) || (clock.Transaction > 0 && clock.Statement > 0)
+}
 
 // validSQLCursorRequest admits a cursor step only on an ordinary read-only
 // SQL statement; every other lane has its own paging or none.
@@ -953,6 +966,9 @@ func ValidateRequest(req *ShardRequest) error {
 	if req.Extensions != "" && req.SQL == "" {
 		return errBadExtensions
 	}
+	if !validSQLClock(req.SQLClock) {
+		return errBadSQLClock
+	}
 	if !validSQLCursorRequest(req) {
 		return errBadSQLCursor
 	}
@@ -1334,6 +1350,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	}
 	if req.Cursor.present() {
 		if err := add(1 + 1 + 4 + 8 + 8 + 8); err != nil {
+			return 0, err
+		}
+	}
+	if req.SQLClock != (query.Clock{}) {
+		if err := add(1 + 8 + 8); err != nil {
 			return 0, err
 		}
 	}
@@ -2037,6 +2058,11 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u64(uint64(req.Cursor.WorkMemBytes))
 		e.u64(uint64(req.Cursor.TempFileLimitBytes))
 	}
+	if req.SQLClock != (query.Clock{}) {
+		e.u8(sqlClockMarker)
+		e.u64(uint64(req.SQLClock.Transaction))
+		e.u64(uint64(req.SQLClock.Statement))
+	}
 	return e.err
 }
 
@@ -2434,6 +2460,16 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		}
 	} else {
 		req.Cursor = SQLCursorRequest{}
+	}
+	if len(d.b) != 0 && d.b[0] == sqlClockMarker {
+		d.u8()
+		req.SQLClock.Transaction = int64(d.u64())
+		req.SQLClock.Statement = int64(d.u64())
+		if d.bad() || req.SQLClock == (query.Clock{}) || !validSQLClock(req.SQLClock) {
+			return errBadSQLClock
+		}
+	} else {
+		req.SQLClock = query.Clock{}
 	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture

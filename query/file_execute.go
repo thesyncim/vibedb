@@ -89,6 +89,10 @@ type ExecOptions struct {
 	// CatalogFuncs evaluates PostgreSQL session and catalog introspection
 	// functions against the caller's live catalog metadata when present.
 	CatalogFuncs CatalogFuncProvider
+	// Clock is the transaction and statement start the SQL date/time value
+	// functions report. The zero value pins the current time once per
+	// top-level execution; see [Clock].
+	Clock Clock
 	// Extensions evaluates enabled built-in ext/ scalar extension functions
 	// (uuid-ossp, pgcrypto, pg_trgm, citext, vector, pg_stat_statements).
 	Extensions *ext.Manager

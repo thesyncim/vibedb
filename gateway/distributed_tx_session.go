@@ -1094,7 +1094,7 @@ func (s *DistributedTxSession) execInsertRows(
 			}
 			needsCanonical := false
 			if hasDefaults {
-				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 				if rowErr != nil {
 					return driver.Result{}, nil, rowErr
 				}
@@ -1129,7 +1129,7 @@ func (s *DistributedTxSession) execInsertRows(
 				}
 			}
 			if constraints.HasChecks() {
-				if chkErr := constraints.ValidateCheck(doc); chkErr != nil {
+				if chkErr := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); chkErr != nil {
 					return driver.Result{}, nil, chkErr
 				}
 			}
@@ -1146,7 +1146,7 @@ func (s *DistributedTxSession) execInsertRows(
 				return driver.Result{}, nil, rowErr
 			}
 			if constraints.HasDefaults() {
-				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 				if rowErr != nil {
 					return driver.Result{}, nil, rowErr
 				}
@@ -1172,7 +1172,7 @@ func (s *DistributedTxSession) execInsertRows(
 				}
 			}
 			if constraints.HasChecks() {
-				if chkErr := constraints.ValidateCheck(doc); chkErr != nil {
+				if chkErr := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); chkErr != nil {
 					return driver.Result{}, nil, chkErr
 				}
 			}
@@ -1396,7 +1396,7 @@ func (s *DistributedTxSession) execInsertRows(
 	} else if insert.OnConflictUpdate != nil {
 		var exprExec *query.Exec
 		if dml != nil && dml.HasConflictUpdateExpressions() {
-			exprExec = &query.Exec{}
+			exprExec = &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
 			defer exprExec.Release()
 		}
 		touchedPKs := make(map[string]struct{}, len(preparedRows))
@@ -1464,7 +1464,7 @@ func (s *DistributedTxSession) execInsertRows(
 				updatedDoc, matched, matErr := materializeInteractiveConflictUpdate(
 					dml, exprExec, insert.OnConflictUpdate,
 					existingDoc, r.doc, args, maxDocBytes,
-					constraints, s.executor.clusterIDGen(),
+					constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
 				)
 				if matErr != nil {
 					return driver.Result{}, nil, matErr
@@ -1642,7 +1642,7 @@ func (s *DistributedTxSession) execUpdateRows(
 
 		var exprExec *query.Exec
 		if dml.HasUpdateExpressions() {
-			exprExec = &query.Exec{}
+			exprExec = &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
 			defer exprExec.Release()
 		}
 
@@ -1655,9 +1655,9 @@ func (s *DistributedTxSession) execUpdateRows(
 			case len(update.Assignments) == 0:
 				doc, docErr = dml.Document(update.Doc, args)
 			case exprExec != nil:
-				doc, docErr = driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+				doc, docErr = driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 			default:
-				doc, docErr = driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+				doc, docErr = driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 			}
 			if docErr != nil {
 				return docErr
@@ -1689,7 +1689,7 @@ func (s *DistributedTxSession) execUpdateRows(
 				}
 			}
 			if constraints.HasChecks() {
-				if chkErr := constraints.ValidateCheck(newDoc); chkErr != nil {
+				if chkErr := constraints.ValidateCheck(newDoc, sqlClockFrom(ctx)); chkErr != nil {
 					return chkErr
 				}
 			}
@@ -1862,6 +1862,7 @@ func filterDistributedCandidates(
 	dml *query.DMLStatement,
 	candidates []distributedCandidateRow,
 	args []any,
+	clock query.Clock,
 ) ([]distributedCandidateRow, error) {
 	if !dml.ScansEveryDocument() {
 		return candidates, nil
@@ -1870,7 +1871,7 @@ func filterDistributedCandidates(
 	for _, c := range candidates {
 		byPK[c.pk] = c
 	}
-	exec := &query.Exec{}
+	exec := &query.Exec{Options: query.ExecOptions{Clock: clock}}
 	defer exec.Release()
 	matched := make([]distributedCandidateRow, 0, len(candidates))
 	f, err := dml.Filter(exec, args, func(key, _ []byte) error {
@@ -2014,6 +2015,9 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	args []any,
 	execOpts query.ExecOptions,
 ) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
+	if execOpts.Clock == (query.Clock{}) {
+		execOpts.Clock = sqlClockFrom(ctx)
+	}
 	if tree != nil && tree.LockMode != sqlast.RowLockNone {
 		return s.queryPreparedLockedIntoExec(ctx, compiled, tree, args, execOpts)
 	}

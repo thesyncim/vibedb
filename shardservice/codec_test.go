@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -105,6 +106,22 @@ func TestRequestRoundTrip(t *testing.T) {
 				Deadline:             5 * time.Second,
 				MaxResultBytes:       1 << 20,
 				MaxRows:              1000,
+			},
+		},
+		{
+			name: "sql_clock",
+			req: &ShardRequest{
+				SQL:      "SELECT now(), statement_timestamp()",
+				SQLClock: query.Clock{Transaction: 1_766_300_000_000_000, Statement: 1_766_300_000_250_000},
+			},
+		},
+		{
+			// Wall-clock readings may step backwards between BEGIN and a
+			// later statement; the frame still carries them.
+			name: "sql_clock_stepped_back",
+			req: &ShardRequest{
+				SQL:      "SELECT now()",
+				SQLClock: query.Clock{Transaction: 1_766_300_000_250_000, Statement: 1_766_300_000_000_000},
 			},
 		},
 		{
@@ -1113,6 +1130,13 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeRequest(io.Discard, &ShardRequest{Deadline: -1})
 			},
 			want: errNegativeDuration,
+		},
+		{
+			name: "half_sql_clock",
+			enc: func() error {
+				return EncodeRequest(io.Discard, &ShardRequest{SQL: "SELECT now()", SQLClock: query.Clock{Statement: 1}})
+			},
+			want: errBadSQLClock,
 		},
 		{
 			name: "bad_read_policy",

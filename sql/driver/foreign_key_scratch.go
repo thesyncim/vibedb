@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
@@ -47,9 +46,9 @@ type fkPlanScratch struct {
 	wrappers []*table
 }
 
-func newFKMutationPlan(db *database, transaction *tx, seqProvider query.SequenceProvider) *fkMutationPlan {
+func newFKMutationPlan(db *database, transaction *tx, env ExprEnv) *fkMutationPlan {
 	p := fkPlans.Get().(*fkMutationPlan)
-	p.db, p.tx, p.seqProvider = db, transaction, seqProvider
+	p.db, p.tx, p.env = db, transaction, env
 	return p
 }
 
@@ -186,7 +185,7 @@ func (p *fkMutationPlan) close() {
 	}
 	clear(p.insertTape[:cap(p.insertTape)])
 	p.triggerOwner, p.memoryConn, p.memory, p.actions = nil, nil, nil, nil
-	p.db, p.tx, p.seqProvider = nil, nil, nil
+	p.db, p.tx, p.env = nil, nil, ExprEnv{}
 	fkPlans.Put(p)
 }
 

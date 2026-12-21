@@ -1376,6 +1376,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		return fencedSQLResult{}, extErr
 	}
 	options := query.ExecOptions{
+		Clock:  req.SQLClock,
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
@@ -1522,6 +1523,7 @@ func executeFencedSQLPointBudget(
 		return fencedSQLResult{}, extErr
 	}
 	options := query.ExecOptions{
+		Clock:  req.SQLClock,
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,

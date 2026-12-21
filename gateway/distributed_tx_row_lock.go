@@ -267,6 +267,9 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	args []any,
 	execOpts query.ExecOptions,
 ) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
+	if execOpts.Clock == (query.Clock{}) {
+		execOpts.Clock = sqlClockFrom(ctx)
+	}
 	if s == nil || s.txn == nil {
 		return query.Cursor{}, nil, distributedTxQueryStats{}, driver.ErrNoTransaction
 	}

@@ -115,7 +115,7 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 	if insert.Source.Params < len(sourceArgs) {
 		sourceArgs = args[:insert.Source.Params]
 	}
-	cursor, release, err := s.QueryPrepared(ctx, sourceStmt, insert.Source, sourceArgs, query.ExecOptions{})
+	cursor, release, err := s.QueryPrepared(ctx, sourceStmt, insert.Source, sourceArgs, query.ExecOptions{Clock: sqlClockFrom(ctx)})
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 			}
 		}
 		if constraints.HasDefaults() {
-			raw, err = constraints.ApplyDefaultsWithIdentity(raw, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+			raw, err = constraints.ApplyDefaultsWithIdentity(raw, maxDocBytes, insert.Overriding, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 			if err != nil {
 				return nil, err
 			}
@@ -205,7 +205,7 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 			}
 		}
 		if constraints.HasChecks() {
-			if err := constraints.ValidateCheck(doc); err != nil {
+			if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
 				return nil, err
 			}
 		}
@@ -228,7 +228,7 @@ func materializeInteractiveConflictUpdate(
 	args []any,
 	maxDocBytes int,
 	constraints *driver.ClusterTableConstraints,
-	seqProvider query.SequenceProvider,
+	env driver.ExprEnv,
 ) (updatedDoc []byte, matched bool, err error) {
 	if action == nil {
 		return nil, false, errors.New("gateway: missing ON CONFLICT DO UPDATE action")
@@ -286,13 +286,13 @@ func materializeInteractiveConflictUpdate(
 				}
 			case a.Value.Kind == sqlast.OperandDefault:
 				var defErr error
-				val, defErr = resolveInteractiveDefaultJSON(a.Column, maxDocBytes, constraints, seqProvider)
+				val, defErr = resolveInteractiveDefaultJSON(a.Column, maxDocBytes, constraints, env)
 				if defErr != nil {
 					return nil, false, defErr
 				}
 			default:
 				var encErr error
-				val, encErr = resolveInteractiveDirectAssignmentJSON(*a, args, maxDocBytes, constraints)
+				val, encErr = resolveInteractiveDirectAssignmentJSON(*a, args, maxDocBytes, constraints, env.Clock)
 				if encErr != nil {
 					return nil, false, encErr
 				}
@@ -332,7 +332,7 @@ func materializeInteractiveConflictUpdate(
 		}
 	}
 	if constraints.HasChecks() {
-		if err := constraints.ValidateCheck(doc); err != nil {
+		if err := constraints.ValidateCheck(doc, env.Clock); err != nil {
 			return nil, false, err
 		}
 	}
@@ -438,7 +438,7 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 	}
 	defer compiled.Release()
 
-	cursor, release, err := s.QueryPrepared(ctx, compiled, &proj, args, query.ExecOptions{})
+	cursor, release, err := s.QueryPrepared(ctx, compiled, &proj, args, query.ExecOptions{Clock: sqlClockFrom(ctx)})
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +500,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 	}
 	defer compiled.Release()
 
-	cursor, release, err := s.QueryPrepared(ctx, compiled, &proj, args, query.ExecOptions{})
+	cursor, release, err := s.QueryPrepared(ctx, compiled, &proj, args, query.ExecOptions{Clock: sqlClockFrom(ctx)})
 	if err != nil {
 		return nil, err
 	}
@@ -529,7 +529,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			var val []byte
 			if a.Value.Kind == sqlast.OperandDefault {
 				var defErr error
-				val, defErr = resolveInteractiveDefaultJSON(a.Column, maxDocBytes, constraints, s.executor.clusterIDGen())
+				val, defErr = resolveInteractiveDefaultJSON(a.Column, maxDocBytes, constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 				if defErr != nil {
 					return nil, defErr
 				}
@@ -587,7 +587,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			}
 		}
 		if constraints.HasChecks() {
-			if checkErr := constraints.ValidateCheck(newDoc); checkErr != nil {
+			if checkErr := constraints.ValidateCheck(newDoc, sqlClockFrom(ctx)); checkErr != nil {
 				return nil, checkErr
 			}
 		}
@@ -771,12 +771,12 @@ func resolveInteractiveDefaultJSON(
 	column string,
 	maxBytes int,
 	constraints *driver.ClusterTableConstraints,
-	seqProvider query.SequenceProvider,
+	env driver.ExprEnv,
 ) ([]byte, error) {
 	patched, err := driver.ApplyColumnAssignmentsWithDefaults(
 		[]byte("{}"),
 		[]sqlast.UpdateAssignment{{Column: column, Value: sqlast.Operand{Kind: sqlast.OperandDefault}}},
-		nil, maxBytes, constraints, seqProvider,
+		nil, maxBytes, constraints, env,
 	)
 	if err != nil {
 		return nil, err
@@ -789,11 +789,12 @@ func resolveInteractiveDirectAssignmentJSON(
 	args []any,
 	maxBytes int,
 	constraints *driver.ClusterTableConstraints,
+	clock query.Clock,
 ) ([]byte, error) {
 	patched, err := driver.ApplyColumnAssignmentsWithDefaults(
 		[]byte("{}"),
 		[]sqlast.UpdateAssignment{assignment},
-		args, maxBytes, constraints, nil,
+		args, maxBytes, constraints, driver.ExprEnv{Clock: clock},
 	)
 	if err != nil {
 		return nil, err

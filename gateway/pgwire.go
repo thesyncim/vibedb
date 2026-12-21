@@ -321,6 +321,7 @@ type postgresSession struct {
 	seqSession          *clusterSequenceSession
 	tempSession         *driver.Session
 	tempSavepointNames  []string
+	clock               sessionClock
 	// readPolicy is the session's pgwire read policy, ReadStrong, ReadFollower,
 	// or ReadStale, and staleness its vibedb.read_staleness. They reach only
 	// the per-execute profile of a standalone SELECT, never a shared Executor
@@ -506,6 +507,7 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 	if s.stmtCtx == nil {
 		s.stmtCtx = &statementContext{}
 	}
+	s.stmtCtx.clock = s.stampStatementClock(parent)
 	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
 	if err != nil {
 		return nil, err
@@ -592,6 +594,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 		}
 		dtx.SetLockTimeout(s.lockTimeout)
 		s.distTx = dtx
+		s.beginTransactionClock()
 		s.txReadOnly, s.txBeganReadOnly = options.ReadOnly, options.ReadOnly
 		s.txWrites = s.txWrites[:0]
 		s.savepoints = s.savepoints[:0]
@@ -616,6 +619,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	if err := s.beginTempTx(ctx, options); err != nil {
 		return err
 	}
+	s.beginTransactionClock()
 	s.state = driver.SessionInTransaction
 	return nil
 }
@@ -1728,7 +1732,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions(), CatalogFuncs: catalogFuncs}}
+		exec := &query.Exec{Options: query.ExecOptions{Clock: p.session.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions(), CatalogFuncs: catalogFuncs}}
 		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
 		if runErr != nil {
 			exec.Release()
@@ -1774,7 +1778,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 				s.scalarExec = new(query.Exec)
 			}
 			exec := s.scalarExec
-			exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Sequences: s.sequenceSession(), Extensions: s.queryExtensions()}
+			exec.Options = query.ExecOptions{Clock: p.session.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Sequences: s.sequenceSession(), Extensions: s.queryExtensions()}
 			if s.graph != nil || s.liveGraphs != nil {
 				s.scalarGraph = query.GraphBinding{Reader: s.graph, Context: ctx}
 				if s.liveGraphs != nil {
@@ -1790,7 +1794,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(cursor, nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions()}}
+		exec := &query.Exec{Options: query.ExecOptions{Clock: p.session.clock.current, Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, SpillBytes: s.tempFileLimit, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions()}}
 		if s.liveGraphs != nil {
 			exec.Options.Graph = &query.GraphBinding{Reader: s.graph, Catalog: s.liveGraphs, Context: ctx}
 		}
@@ -1837,6 +1841,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			ephemeral = true
 		}
 		execOpts := query.ExecOptions{
+			Clock:             p.session.clock.current,
 			Cancel:            s.flag,
 			Memory:            s.statementMemory(),
 			ResultRows:        s.rows,
@@ -2065,6 +2070,7 @@ func (s *postgresSession) streamAfterBound(ctx context.Context, p *postgresState
 	}
 	dtx.SetLockTimeout(s.lockTimeout)
 	stream, err := p.newRowStream(ctx, dtx, true, args, query.ExecOptions{
+		Clock:             s.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
 		IntermediateBytes: s.intermediate,

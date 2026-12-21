@@ -744,6 +744,12 @@ type ShardRequest struct {
 	// Cursor pages a read-only SQL result through a shard-side cursor. The
 	// zero value is the ordinary single reply.
 	Cursor SQLCursorRequest `json:",omitempty"`
+	// SQLClock is the transaction and statement start of the gateway
+	// statement this request serves. The shard evaluates now(),
+	// statement_timestamp() and the other SQL date/time value functions with
+	// it, never with its own clock, so every shard of one statement reports
+	// the same instants. The zero value is absent on the wire.
+	SQLClock query.Clock `json:",omitempty"`
 }
 
 // SQLCursorOp selects one step of a paged shard read.

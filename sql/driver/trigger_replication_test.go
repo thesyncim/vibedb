@@ -46,7 +46,7 @@ func TestReplicatedTriggerLifecycle(t *testing.T) {
 	}
 	v, key, value := employeeValidator(t)
 	invalid := bytes.Replace(value, []byte(`"score":92`), []byte(`"score":-1`), 1)
-	if err := c.ValidateCheck(invalid); err == nil || err.Error() != tr.Message {
+	if err := c.ValidateCheck(invalid, query.Clock{}); err == nil || err.Error() != tr.Message {
 		t.Fatalf("gateway: %v", err)
 	}
 	m := &tableMeta{Schema: schemaMetaFrom(v.schema)}

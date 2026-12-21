@@ -343,7 +343,7 @@ func (t *tx) execTxJoinMutation(
 			return nil, err
 		}
 		patched, err = applyUpdateAssignmentDefaults(
-			patched, assignments, txMeta, limits.MaxDocumentBytes, &t.conn.seqSession,
+			patched, assignments, txMeta, limits.MaxDocumentBytes, t.conn.exprEnv(&t.conn.seqSession),
 		)
 		if err != nil {
 			return nil, err
@@ -368,7 +368,7 @@ func (t *tx) execTxJoinMutation(
 		); err != nil {
 			return nil, err
 		}
-		if err := validateAfterBeforeRow(txMeta, patched); err != nil {
+		if err := validateAfterBeforeRow(txMeta, patched, t.conn.sqlClock()); err != nil {
 			return nil, err
 		}
 		routeScratch, err = t.conn.routeUpdateInto(statement, args, patched, routeScratch[:0])
@@ -506,7 +506,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 				document = bytes.Clone(cell.Payload())
 			}
 			document, err = applyColumnDefaultsAndIdentityOnly(
-				document, txMeta, limits.MaxDocumentBytes, tree.Overriding, &t.conn.seqSession,
+				document, txMeta, limits.MaxDocumentBytes, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession),
 			)
 			if err != nil {
 				return nil, err
@@ -529,7 +529,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 				return nil, err
 			}
 			if txMeta != nil {
-				if err := validateAfterBeforeRow(txMeta, document); err != nil {
+				if err := validateAfterBeforeRow(txMeta, document, t.conn.sqlClock()); err != nil {
 					return nil, err
 				}
 			}
@@ -578,7 +578,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			}
 			document, key, err := resolveInsertRow(
 				statement, tree, &tree.Rows[i], args,
-				txMeta, state.primary, limits, &t.conn.seqSession,
+				txMeta, state.primary, limits, t.conn.exprEnv(&t.conn.seqSession),
 			)
 			if err == nil && state.incarnation != nil && len(state.incarnation.primaries) > 1 {
 				key, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
@@ -597,7 +597,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			); err != nil {
 				return nil, err
 			}
-			if err := validateAfterBeforeRow(txMeta, document); err != nil {
+			if err := validateAfterBeforeRow(txMeta, document, t.conn.sqlClock()); err != nil {
 				return nil, err
 			}
 			if _, dupPK := seenPK[key]; dupPK {

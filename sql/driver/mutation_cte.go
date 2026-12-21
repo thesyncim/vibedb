@@ -272,6 +272,8 @@ func directReturningCTE(sel *sqlast.SelectStmt, cols []string) bool {
 // expanded in exact lexical '?' order) into a standalone NamedValue slice so
 // nested sub-statement preparations/executions cannot alias c.args.
 func (s *stmt) queryMutationCTEArgs(ctx context.Context, args []any) (*rows, error) {
+	s.conn.enterStatement(ctx)
+	defer s.conn.leaveStatement()
 	if s.returningCTE != nil && s.conn.temps.epoch == s.returningEpoch {
 		return s.returningCTE.queryRows(ctx, args)
 	}

@@ -120,6 +120,10 @@ type statementContext struct {
 	depth    int
 
 	ws *statementWorkspace
+
+	// clock is the statement's SQL clock (sqlClockFrom). The session sets it
+	// before arm and nothing changes it while the statement runs.
+	clock query.Clock
 }
 
 // statementAttemptContext is a pushed attempt deadline under a
@@ -462,6 +466,10 @@ func (c *statementContext) Value(key any) any {
 	if key == (replicatedSQLSnapshotKey{}) && c.hasAttempt {
 		c.mu.Unlock()
 		return &c.attempt
+	}
+	if key == (query.ClockContextKey{}) {
+		c.mu.Unlock()
+		return &c.clock
 	}
 	authCtx := c.authCtx
 	parent := c.parent

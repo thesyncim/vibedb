@@ -30,7 +30,7 @@ func BenchmarkColumnarFKScan(b *testing.B) {
 	db := s.conn.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	plan := newFKMutationPlan(db, nil, nil)
+	plan := newFKMutationPlan(db, nil, ExprEnv{})
 	defer plan.close()
 	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
 	ref := referencingFK{childTable: "children", fk: fk}
@@ -86,7 +86,7 @@ func TestColumnarFKScan(t *testing.T) {
 	db := s.conn.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	plan := newFKMutationPlan(db, nil, nil)
+	plan := newFKMutationPlan(db, nil, ExprEnv{})
 	defer plan.close()
 	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
 	check := func(f foreignKeyMeta, want int, values ...string) []fkMatchedRow {

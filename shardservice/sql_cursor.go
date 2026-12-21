@@ -414,6 +414,7 @@ func (server *ReplicatedServer) openSQLCursor(
 		working = limit
 	}
 	options := query.ExecOptions{
+		Clock:  inner.SQLClock,
 		Cancel: &c.cancel, ResultRows: -1, ResultBytes: -1,
 		MemoryBytes: sqlCursorWorkingBytes, IntermediateBytes: working, AggregateBytes: working,
 		SpillBytes: inner.Cursor.TempFileLimitBytes, Extensions: extensions,

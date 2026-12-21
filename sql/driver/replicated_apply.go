@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/query"
 	"math"
 	"os"
 	"path/filepath"
@@ -1568,7 +1569,7 @@ func (v *replicatedSQLMutationValidator) validatePut(key, value []byte, owned di
 		}
 	}
 	if v.meta != nil && len(v.meta.Checks)+len(v.meta.Triggers) != 0 {
-		if err := validateRowChecks(v.meta, value, fireTriggers && !hasTriggerActions(v.meta)); err != nil {
+		if err := validateRowChecks(v.meta, value, fireTriggers && !hasTriggerActions(v.meta), query.Clock{}); err != nil {
 			if errors.Is(err, ErrCheckViolation) {
 				return replicatedstate.MutationValidationType
 			}

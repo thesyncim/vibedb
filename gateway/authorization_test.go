@@ -18,7 +18,8 @@ func TestForwardedShardRequestCarriesExactContextAuthorityWithoutMutatingInput(t
 		t.Fatal(err)
 	}
 	original := &shardservice.ShardRequest{ExecutionMode: shardservice.ExecutionReadOnly}
-	forwarded := forwardedShardRequest(ctx, original)
+	var scratch shardservice.ShardRequest
+	forwarded := forwardShardRequest(ctx, original, &scratch)
 	if forwarded == original || forwarded.Authority != authority ||
 		original.Authority != (serviceauthz.Authority{}) {
 		t.Fatalf("forwarded=%+v original=%+v", forwarded.Authority, original.Authority)

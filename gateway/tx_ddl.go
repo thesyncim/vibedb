@@ -1364,7 +1364,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		for _, k := range nt.order {
 			doc := nt.rows[k]
 			if backfillDefault {
-				updated, err := constraints.ApplyDefaults(doc, defaultClusterEphemeralDocBytes)
+				updated, err := constraints.ApplyDefaultsWithIdentity(doc, defaultClusterEphemeralDocBytes, sqlast.InsertOverridingNone, driver.ExprEnv{Clock: s.clock.current})
 				if err != nil {
 					return driver.Result{}, err
 				}
@@ -1377,7 +1377,7 @@ func (s *postgresSession) stageClusterAlterTable(
 				}
 			}
 			if constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc); err != nil {
+				if err := constraints.ValidateCheck(doc, s.clock.current); err != nil {
 					return driver.Result{}, err
 				}
 			}
@@ -2158,6 +2158,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		driving = refs[0]
 	}
 	exec := &query.Exec{Options: query.ExecOptions{
+		Clock:             s.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
 		ResultRows:        s.rows,
@@ -2196,6 +2197,7 @@ func (s *postgresSession) fetchTableDocsForShadowQuery(ctx context.Context, tabl
 		}
 		defer compiled.Release()
 		cursor, release, err := s.distTx.QueryPrepared(ctx, compiled, parsed.Select, nil, query.ExecOptions{
+			Clock:  s.clock.current,
 			Cancel: s.flag, ResultRows: s.rows, ResultBytes: s.bytes, Extensions: s.queryExtensions(),
 		})
 		if err != nil {
@@ -2339,7 +2341,7 @@ func (s *postgresSession) execEphemeralInsert(
 	defer dml.Release()
 
 	constraints := target.constraints
-	seqProv := s.sequenceSession()
+	seqProv := driver.ExprEnv{Sequences: s.sequenceSession(), Clock: s.clock.current}
 	var docs [][]byte
 	switch {
 	case len(insert.Columns) > 0:
@@ -2368,7 +2370,7 @@ func (s *postgresSession) execEphemeralInsert(
 				}
 			}
 			if constraints != nil && constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc); err != nil {
+				if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
 					return nil, err
 				}
 			}
@@ -2399,7 +2401,7 @@ func (s *postgresSession) execEphemeralInsert(
 				}
 			}
 			if constraints != nil && constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc); err != nil {
+				if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
 					return nil, err
 				}
 			}
@@ -2499,7 +2501,7 @@ func (s *postgresSession) execEphemeralUpdate(
 	for _, pk := range target.order {
 		candidates = append(candidates, distributedCandidateRow{pk: pk, doc: target.rows[pk]})
 	}
-	matched, err := filterDistributedCandidates(dml, candidates, args)
+	matched, err := filterDistributedCandidates(dml, candidates, args, s.clock.current)
 	if err != nil {
 		return nil, err
 	}
@@ -2509,10 +2511,10 @@ func (s *postgresSession) execEphemeralUpdate(
 
 	var exprExec *query.Exec
 	if dml.HasUpdateExpressions() {
-		exprExec = &query.Exec{}
+		exprExec = &query.Exec{Options: query.ExecOptions{Clock: s.clock.current}}
 		defer exprExec.Release()
 	}
-	seqProv := s.sequenceSession()
+	seqProv := driver.ExprEnv{Sequences: s.sequenceSession(), Clock: s.clock.current}
 	stage := target.clone()
 	var returningDocs [][]byte
 	for _, row := range matched {
@@ -2561,7 +2563,7 @@ func (s *postgresSession) execEphemeralUpdate(
 			}
 		}
 		if constraints != nil && constraints.HasChecks() {
-			if err := constraints.ValidateCheck(newDoc); err != nil {
+			if err := constraints.ValidateCheck(newDoc, sqlClockFrom(ctx)); err != nil {
 				return nil, err
 			}
 		}
@@ -2627,7 +2629,7 @@ func (s *postgresSession) execEphemeralDelete(
 	for _, pk := range target.order {
 		candidates = append(candidates, distributedCandidateRow{pk: pk, doc: target.rows[pk]})
 	}
-	matched, err := filterDistributedCandidates(dml, candidates, args)
+	matched, err := filterDistributedCandidates(dml, candidates, args, s.clock.current)
 	if err != nil {
 		return nil, err
 	}

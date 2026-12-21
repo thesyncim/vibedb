@@ -1496,6 +1496,9 @@ func (s *Statement) RunInto(e *Exec, src Source, args []any) (Cursor, error) {
 	if e == nil {
 		return Cursor{}, fmt.Errorf("query: RunInto requires a non-nil Exec")
 	}
+	if restore, pinned := pinExecClock(e); pinned {
+		defer func() { e.Options.Clock = restore }()
+	}
 	e.bindNodeMemory()
 	// An invalid statement-wide option is still an execution attempt. Match
 	// Query.RunInto's destination contract by invalidating the prior result and
@@ -1560,6 +1563,9 @@ func (s *Statement) RunIntermediateInto(
 		return Cursor{}, 0, fmt.Errorf(
 			"query: RunIntermediateInto requires a non-nil Exec",
 		)
+	}
+	if restore, pinned := pinExecClock(e); pinned {
+		defer func() { e.Options.Clock = restore }()
 	}
 	e.bindNodeMemory()
 	// Match RunInto's failed-attempt contract before validating either budget.

@@ -369,6 +369,7 @@ func (c *conn) runMergeInternal(
 
 	var exec query.Exec
 	exec.Options.Sequences = &c.seqSession
+	exec.Options.Clock = c.sqlClock()
 	defer exec.Release()
 
 	affectedTargetKeys := make(map[string]struct{})

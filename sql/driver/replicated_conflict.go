@@ -315,7 +315,7 @@ func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, pro
 		}
 		return candidate, true, replicatedstate.MutationValidationAccept
 	}
-	value, matched, err := materializeConflictUpdateWithMeta(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes, v.meta, nil)
+	value, matched, err := materializeConflictUpdateWithMeta(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes, v.meta, ExprEnv{})
 	if err == nil && matched && v.meta != nil {
 		value, err = applyGeneratedColumns(value, v.meta, v.maxDocumentBytes, false)
 	}

@@ -872,7 +872,7 @@ type fkMutationPlan struct {
 	memory       *tempCatalog
 	db           *database
 	tx           *tx // nil in autocommit
-	seqProvider  query.SequenceProvider
+	env          ExprEnv
 	snapshots    map[string]*durable.Snapshot
 	edits        map[string]map[string]*fkPlannedEdit
 	editOrder    map[string][]string
@@ -1437,7 +1437,7 @@ func (p *fkMutationPlan) propagateDelete(
 			if err != nil {
 				return err
 			}
-			defVals, err := evaluateForeignKeyColumnDefaults(childTable.meta, ref.fk.Columns, limits.MaxDocumentBytes, p.seqProvider)
+			defVals, err := evaluateForeignKeyColumnDefaults(childTable.meta, ref.fk.Columns, limits.MaxDocumentBytes, p.env)
 			if err != nil {
 				return err
 			}
@@ -1571,7 +1571,7 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 				if err != nil {
 					return err
 				}
-				defVals, err := evaluateForeignKeyColumnDefaults(childTable.meta, ref.fk.Columns, limits.MaxDocumentBytes, p.seqProvider)
+				defVals, err := evaluateForeignKeyColumnDefaults(childTable.meta, ref.fk.Columns, limits.MaxDocumentBytes, p.env)
 				if err != nil {
 					return err
 				}
@@ -1658,7 +1658,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err := validateDocument(childTable.schema, patched, limits.MaxDocumentBytes, &p.insertTape); err != nil {
 				return err
 			}
-			if err := validateAfterBeforeRow(childTable.meta, patched); err != nil {
+			if err := validateAfterBeforeRow(childTable.meta, patched, p.env.Clock); err != nil {
 				return err
 			}
 			newKey := child.key
@@ -1870,7 +1870,7 @@ func evaluateForeignKeyColumnDefaults(
 	meta *tableMeta,
 	cols []string,
 	maxDocumentBytes int,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([][]byte, error) {
 	out := make([][]byte, len(cols))
 	for i, colPtr := range cols {
@@ -1887,7 +1887,7 @@ func evaluateForeignKeyColumnDefaults(
 			out[i] = []byte("null")
 			continue
 		}
-		val, err := evalDefaultExpressionJSON(defaultSQL, maxDocumentBytes, seqProvider)
+		val, err := evalDefaultExpressionJSON(defaultSQL, maxDocumentBytes, env)
 		if err != nil {
 			return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", colPtr, err)
 		}
@@ -1935,7 +1935,7 @@ func (c *conn) commitUpdateWithFKAutocommitLocked(
 	if !hasOutgoing && !hasIncoming {
 		return false, nil
 	}
-	plan := newFKMutationPlan(c.db, nil, &c.seqSession)
+	plan := newFKMutationPlan(c.db, nil, c.exprEnv(&c.seqSession))
 	defer plan.close()
 
 	snap, err := plan.getSnapshot(tableName)
@@ -1976,7 +1976,7 @@ func (c *conn) commitDeleteWithFKAutocommitLocked(
 	if len(keys) == 0 || !c.db.hasReferencingForeignKeysLocked(tableName) {
 		return false, 0, nil
 	}
-	plan := newFKMutationPlan(c.db, nil, &c.seqSession)
+	plan := newFKMutationPlan(c.db, nil, c.exprEnv(&c.seqSession))
 	defer plan.close()
 
 	snap, err := plan.getSnapshot(tableName)
@@ -2043,7 +2043,7 @@ func (t *tx) commitTxStagedWithFK(
 	t.conn.db.mu.RLock()
 	defer t.conn.db.mu.RUnlock()
 
-	plan := newFKMutationPlan(t.conn.db, t, &t.conn.seqSession)
+	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv(&t.conn.seqSession))
 	plan.triggerOwner = owner
 	defer plan.close()
 
@@ -2106,7 +2106,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 
 	// Build a commit-time plan (tx == nil) observing live committed snapshots
 	// overlaid with this transaction's final pending writes across all dirty tables.
-	plan := newFKMutationPlan(db, nil, &t.conn.seqSession)
+	plan := newFKMutationPlan(db, nil, t.conn.exprEnv(&t.conn.seqSession))
 	defer plan.close()
 
 	for i := range dirty {

@@ -74,7 +74,7 @@ func TestClusterTableConstraintsSerialAndIdentityEnforcement(t *testing.T) {
 	if !serialC.HasIdentity() || !serialC.HasAutoValueFor("/id") {
 		t.Fatalf("expected HasIdentity and HasAutoValueFor(/id)")
 	}
-	doc, err := serialC.ApplyDefaultsWithIdentity([]byte(`{"name":"bolt"}`), 64<<10, vibesql.InsertOverridingNone, gen)
+	doc, err := serialC.ApplyDefaultsWithIdentity([]byte(`{"name":"bolt"}`), 64<<10, vibesql.InsertOverridingNone, ExprEnv{Sequences: gen})
 	if err != nil {
 		t.Fatalf("ApplyDefaultsWithIdentity(SERIAL): %v", err)
 	}
@@ -87,10 +87,10 @@ func TestClusterTableConstraintsSerialAndIdentityEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileClusterTableConstraints(ALWAYS): %v", err)
 	}
-	if _, err := alwaysC.ApplyDefaultsWithIdentity([]byte(`{"id":99,"msg":"hi"}`), 64<<10, vibesql.InsertOverridingNone, gen); !errors.Is(err, ErrIdentityAlwaysViolation) {
+	if _, err := alwaysC.ApplyDefaultsWithIdentity([]byte(`{"id":99,"msg":"hi"}`), 64<<10, vibesql.InsertOverridingNone, ExprEnv{Sequences: gen}); !errors.Is(err, ErrIdentityAlwaysViolation) {
 		t.Fatalf("explicit override without OVERRIDING SYSTEM VALUE err = %v, want ErrIdentityAlwaysViolation", err)
 	}
-	overridden, err := alwaysC.ApplyDefaultsWithIdentity([]byte(`{"id":99,"msg":"hi"}`), 64<<10, vibesql.InsertOverridingSystemValue, gen)
+	overridden, err := alwaysC.ApplyDefaultsWithIdentity([]byte(`{"id":99,"msg":"hi"}`), 64<<10, vibesql.InsertOverridingSystemValue, ExprEnv{Sequences: gen})
 	if err != nil || !strings.Contains(string(overridden), `"id":99`) {
 		t.Fatalf("OVERRIDING SYSTEM VALUE = (%s, %v), want id=99", overridden, err)
 	}

@@ -1648,7 +1648,7 @@ func (c *conn) insertLocked(
 			flatBufPtr,
 			keyBufPtr,
 			statement, tree, &tree.Rows[i], args,
-			t.meta, t.primary, limits, &c.seqSession,
+			t.meta, t.primary, limits, c.exprEnv(&c.seqSession),
 			c.argsRawValidated,
 		)
 		if err == nil && len(t.primaries) > 1 {
@@ -1657,7 +1657,7 @@ func (c *conn) insertLocked(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateCheckConstraints(t.meta, document); err != nil {
+		if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
 			return nil, err
 		}
 		if tree.HasConflictAction() {
@@ -1970,13 +1970,13 @@ func (c *conn) insertSelectLocked(
 			document = cell.Payload()
 		}
 		document, err = applyColumnDefaultsAndIdentity(
-			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, &c.seqSession,
+			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, c.exprEnv(&c.seqSession),
 		)
 		if err != nil {
 			c.pointRaw = conflictScratch
 			return nil, err
 		}
-		if err := validateCheckConstraints(t.meta, document); err != nil {
+		if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
 			c.pointRaw = conflictScratch
 			return nil, err
 		}
@@ -2606,9 +2606,9 @@ func resolveInsertRow(
 	meta *tableMeta,
 	primary vibejson.CompiledPointer,
 	limits durable.Options,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, string, error) {
-	return resolveInsertRowInto(nil, statement, insert, row, args, meta, primary, limits, seqProvider, false)
+	return resolveInsertRowInto(nil, statement, insert, row, args, meta, primary, limits, env, false)
 }
 
 func resolveInsertRowInto(
@@ -2620,11 +2620,11 @@ func resolveInsertRowInto(
 	meta *tableMeta,
 	primary vibejson.CompiledPointer,
 	limits durable.Options,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 	rawValidated bool,
 ) ([]byte, string, error) {
 	return resolveInsertRowIntoWithKeyBuf(
-		bufPtr, nil, statement, insert, row, args, meta, primary, limits, seqProvider, rawValidated,
+		bufPtr, nil, statement, insert, row, args, meta, primary, limits, env, rawValidated,
 	)
 }
 
@@ -2638,7 +2638,7 @@ func resolveInsertRowIntoWithKeyBuf(
 	meta *tableMeta,
 	primary vibejson.CompiledPointer,
 	limits durable.Options,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 	rawValidated bool,
 ) ([]byte, string, error) {
 	var document []byte
@@ -2647,7 +2647,7 @@ func resolveInsertRowIntoWithKeyBuf(
 		document, err = operandDocument(statement, row.Values[0], args)
 	} else if len(row.Exprs) > 0 {
 		document, err = encodeFlatInsertDocumentWithExprs(
-			statement.SQL(), insert, row, args, limits.MaxDocumentBytes, seqProvider, meta,
+			statement.SQL(), insert, row, args, limits.MaxDocumentBytes, env, meta,
 		)
 	} else if bufPtr != nil {
 		start := len(*bufPtr)
@@ -2678,7 +2678,7 @@ func resolveInsertRowIntoWithKeyBuf(
 		return nil, "", err
 	}
 	document, err = applyColumnDefaultsAndIdentity(
-		document, meta, limits.MaxDocumentBytes, insert.Overriding, seqProvider,
+		document, meta, limits.MaxDocumentBytes, insert.Overriding, env,
 	)
 	if err != nil {
 		return nil, "", err
@@ -2763,7 +2763,7 @@ func encodeFlatInsertDocumentWithExprs(
 	row *sqlast.InsertRow,
 	args []any,
 	maxDocumentBytes int,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 	meta *tableMeta,
 ) ([]byte, error) {
 	if len(insert.Columns) != len(row.Values) {
@@ -2779,7 +2779,7 @@ func encodeFlatInsertDocumentWithExprs(
 		}
 	}
 	var evalExec query.Exec
-	evalExec.Options.Sequences = seqProvider
+	env.bind(&evalExec.Options)
 	var evalCursor query.Cursor
 	if len(cols) > 0 {
 		sel := &sqlast.SelectStmt{Columns: cols, Params: len(args)}
@@ -3695,7 +3695,7 @@ func (c *conn) updateLockedReturning(
 		return nil, err
 	}
 	if len(keys) > 0 {
-		if err := validateCheckConstraints(t.meta, document); err != nil {
+		if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
 			return nil, err
 		}
 	}
@@ -3938,7 +3938,7 @@ func (c *conn) updateColumnsLockedReturning(
 				if c.pointUpdate == nil {
 					c.pointUpdate = new(columnUpdateScratch)
 				}
-				document, err = applyColumnAssignmentsInto(c.pointUpdate, c.pointRaw, nil, assignments, args, nil, limits.MaxDocumentBytes, t.meta, &c.seqSession)
+				document, err = applyColumnAssignmentsInto(c.pointUpdate, c.pointRaw, nil, assignments, args, nil, limits.MaxDocumentBytes, t.meta, c.exprEnv(&c.seqSession))
 				if cap(c.pointUpdate.tape) > 16<<10 {
 					c.pointUpdate.tape = nil
 				}
@@ -3955,7 +3955,7 @@ func (c *conn) updateColumnsLockedReturning(
 				}
 				document, err = materializeColumnAssignmentsWithMeta(
 					statement, &c.exec, c.pointRaw, assignments, args,
-					limits.MaxDocumentBytes, t.meta, &c.seqSession,
+					limits.MaxDocumentBytes, t.meta, c.exprEnv(&c.seqSession),
 				)
 			}
 			if err != nil {
@@ -3970,7 +3970,7 @@ func (c *conn) updateColumnsLockedReturning(
 			); err != nil {
 				return nil, err
 			}
-			if err := validateCheckConstraints(t.meta, document); err != nil {
+			if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
 				return nil, err
 			}
 			if err := c.routeUpdate(statement, args, document); err != nil {

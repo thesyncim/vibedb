@@ -23,12 +23,12 @@ import (
 // coordinator before emitting a digest-guarded replacement. Existing values
 // remain raw JSON bytes; only assigned scalars are encoded.
 func ApplyColumnAssignments(document []byte, assignments []sqlast.UpdateAssignment, args []any, maxBytes int) ([]byte, error) {
-	return applyColumnAssignments(document, nil, assignments, args, nil, maxBytes, nil, nil)
+	return applyColumnAssignments(document, nil, assignments, args, nil, maxBytes, nil, ExprEnv{})
 }
 
 // ApplyColumnAssignmentsWithDefaults materializes a declared-column UPDATE over
 // one canonical document, evaluating any `col = DEFAULT` assignments against
-// constraints (and optional seqProvider for SERIAL/IDENTITY columns) before
+// constraints (and optional env for SERIAL/IDENTITY columns) before
 // falling back to JSON null when a column has no declared DEFAULT.
 func ApplyColumnAssignmentsWithDefaults(
 	document []byte,
@@ -36,13 +36,13 @@ func ApplyColumnAssignmentsWithDefaults(
 	args []any,
 	maxBytes int,
 	constraints *ClusterTableConstraints,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	var meta *tableMeta
 	if constraints != nil {
 		meta = constraints.meta
 	}
-	return applyColumnAssignments(document, nil, assignments, args, nil, maxBytes, meta, seqProvider)
+	return applyColumnAssignments(document, nil, assignments, args, nil, maxBytes, meta, env)
 }
 
 // applyColumnAssignmentsWithExpressions materializes an ordinary declared-
@@ -57,10 +57,10 @@ func applyColumnAssignmentsWithExpressions(
 	evaluated *query.Cursor,
 	maxBytes int,
 	meta *tableMeta,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	return applyColumnAssignments(
-		document, nil, assignments, args, evaluated, maxBytes, meta, seqProvider,
+		document, nil, assignments, args, evaluated, maxBytes, meta, env,
 	)
 }
 
@@ -72,7 +72,7 @@ func materializeColumnAssignments(
 	args []any,
 	maxBytes int,
 ) ([]byte, error) {
-	return materializeColumnAssignmentsWithMeta(statement, exec, document, assignments, args, maxBytes, nil, nil)
+	return materializeColumnAssignmentsWithMeta(statement, exec, document, assignments, args, maxBytes, nil, ExprEnv{})
 }
 
 func materializeColumnAssignmentsWithMeta(
@@ -83,10 +83,10 @@ func materializeColumnAssignmentsWithMeta(
 	args []any,
 	maxBytes int,
 	meta *tableMeta,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if statement == nil || !statement.HasUpdateExpressions() {
-		return applyColumnAssignments(document, nil, assignments, args, nil, maxBytes, meta, seqProvider)
+		return applyColumnAssignments(document, nil, assignments, args, nil, maxBytes, meta, env)
 	}
 	cursor, err := statement.EvaluateUpdateExpressions(
 		exec, document, args, maxBytes,
@@ -95,7 +95,7 @@ func materializeColumnAssignmentsWithMeta(
 		return nil, err
 	}
 	return applyColumnAssignmentsWithExpressions(
-		document, assignments, args, &cursor, maxBytes, meta, seqProvider,
+		document, assignments, args, &cursor, maxBytes, meta, env,
 	)
 }
 
@@ -117,12 +117,12 @@ func MaterializePreparedUpdateAssignments(
 	args []any,
 	maxBytes int,
 ) ([]byte, error) {
-	return MaterializePreparedUpdateAssignmentsWithDefaults(statement, exec, document, args, maxBytes, nil, nil)
+	return MaterializePreparedUpdateAssignmentsWithDefaults(statement, exec, document, args, maxBytes, nil, ExprEnv{})
 }
 
 // MaterializePreparedUpdateAssignmentsWithDefaults behaves like
 // MaterializePreparedUpdateAssignments while also evaluating any `col = DEFAULT`
-// assignments against constraints (and optional seqProvider).
+// assignments against constraints (and optional env).
 func MaterializePreparedUpdateAssignmentsWithDefaults(
 	statement *query.DMLStatement,
 	exec *query.Exec,
@@ -130,7 +130,7 @@ func MaterializePreparedUpdateAssignmentsWithDefaults(
 	args []any,
 	maxBytes int,
 	constraints *ClusterTableConstraints,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if statement == nil || statement.Tree() == nil ||
 		statement.Tree().Kind != sqlast.KindUpdate ||
@@ -143,7 +143,7 @@ func MaterializePreparedUpdateAssignmentsWithDefaults(
 	}
 	return materializeColumnAssignmentsWithMeta(
 		statement, exec, document,
-		statement.Tree().Update.Assignments, args, maxBytes, meta, seqProvider,
+		statement.Tree().Update.Assignments, args, maxBytes, meta, env,
 	)
 }
 
@@ -157,7 +157,7 @@ func materializeConflictUpdate(
 	args []any,
 	maxBytes int,
 ) ([]byte, bool, error) {
-	return materializeConflictUpdateWithMeta(statement, exec, document, excluded, args, maxBytes, nil, nil)
+	return materializeConflictUpdateWithMeta(statement, exec, document, excluded, args, maxBytes, nil, ExprEnv{})
 }
 
 func materializeConflictUpdateWithMeta(
@@ -167,7 +167,7 @@ func materializeConflictUpdateWithMeta(
 	args []any,
 	maxBytes int,
 	meta *tableMeta,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, bool, error) {
 	if statement == nil || statement.Tree().Insert == nil || statement.Tree().Insert.OnConflictUpdate == nil {
 		return nil, false, errors.New("vibedb: expected a prepared conflict action")
@@ -189,7 +189,7 @@ func materializeConflictUpdateWithMeta(
 	if action.WholeDocument() {
 		return excluded, true, nil
 	}
-	value, err := applyColumnAssignments(document, excluded, action.Assignments, args, evaluated, maxBytes, meta, seqProvider)
+	value, err := applyColumnAssignments(document, excluded, action.Assignments, args, evaluated, maxBytes, meta, env)
 	return value, true, err
 }
 
@@ -220,7 +220,7 @@ func (c *conn) resolveConflictUpdateDocument(
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := materializeConflictUpdateWithMeta(
 		statement, &c.exec, existingDoc, candidateDoc, args,
-		limits.MaxDocumentBytes, meta, &c.seqSession,
+		limits.MaxDocumentBytes, meta, c.exprEnv(&c.seqSession),
 	)
 	if err != nil {
 		return nil, false, err
@@ -255,13 +255,13 @@ func (c *conn) resolveConflictUpdateDocument(
 		return nil, false, err
 	}
 	if rowActions {
-		if err := validateAfterBeforeRow(meta, finalDoc); err != nil {
+		if err := validateAfterBeforeRow(meta, finalDoc, c.sqlClock()); err != nil {
 			return nil, false, err
 		}
 	} else if meta != nil {
 		// A table with row actions reaches here only from a statement that
 		// runs them; any other caller is refused rather than skip them.
-		if err := validateCheckConstraints(meta, finalDoc); err != nil {
+		if err := validateCheckConstraints(meta, finalDoc, c.sqlClock()); err != nil {
 			return nil, false, err
 		}
 	}
@@ -312,7 +312,7 @@ func ApplyColumnAssignmentsWithExcluded(
 	args []any,
 	maxBytes int,
 ) ([]byte, error) {
-	return applyColumnAssignments(document, excluded, assignments, args, nil, maxBytes, nil, nil)
+	return applyColumnAssignments(document, excluded, assignments, args, nil, maxBytes, nil, ExprEnv{})
 }
 
 func applyColumnAssignments(
@@ -323,9 +323,9 @@ func applyColumnAssignments(
 	evaluated *query.Cursor,
 	maxBytes int,
 	meta *tableMeta,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
-	return applyColumnAssignmentsInto(nil, document, excluded, assignments, args, evaluated, maxBytes, meta, seqProvider)
+	return applyColumnAssignmentsInto(nil, document, excluded, assignments, args, evaluated, maxBytes, meta, env)
 }
 
 // A non-nil scratch borrows the result until the next point update.
@@ -338,7 +338,7 @@ func applyColumnAssignmentsInto(
 	evaluated *query.Cursor,
 	maxBytes int,
 	meta *tableMeta,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if len(assignments) == 0 {
 		return nil, errors.New("vibedb: column UPDATE has no assignments")
@@ -433,7 +433,7 @@ func applyColumnAssignmentsInto(
 			hasExcluded = true
 		} else if assignments[i].Value.Kind == sqlast.OperandDefault {
 			var err error
-			value, err = resolveUpdateAssignmentDefault(meta, assignments[i].Column, maxBytes, seqProvider)
+			value, err = resolveUpdateAssignmentDefault(meta, assignments[i].Column, maxBytes, env)
 			if err != nil {
 				return nil, err
 			}
@@ -1065,7 +1065,7 @@ func resolveUpdateAssignmentDefault(
 	meta *tableMeta,
 	column string,
 	maxBytes int,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if meta == nil || meta.Schema == nil {
 		return jsonNullBytes, nil
@@ -1080,17 +1080,17 @@ func resolveUpdateAssignmentDefault(
 			return jsonNullBytes, nil
 		}
 		if f.Identity != "" && f.IdentitySequence != "" {
-			if seqProvider == nil {
+			if env.Sequences == nil {
 				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", column)
 			}
-			v, err := seqProvider.NextVal(f.IdentitySequence)
+			v, err := env.Sequences.NextVal(f.IdentitySequence)
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", column, err)
 			}
 			return strconv.AppendInt(nil, v, 10), nil
 		}
 		if f.DefaultSQL != "" {
-			val, err := evalDefaultExpressionJSONForMeta(meta, column, f.DefaultSQL, maxBytes, seqProvider)
+			val, err := evalDefaultExpressionJSONForMeta(meta, column, f.DefaultSQL, maxBytes, env)
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", column, err)
 			}

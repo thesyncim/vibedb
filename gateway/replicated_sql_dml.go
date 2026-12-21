@@ -401,7 +401,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 			return 0, matErr
 		}
 		if constraints.HasDefaults() {
-			doc, matErr = constraints.ApplyDefaultsWithIdentity(doc, maxBytes, insert.Overriding, executor.clusterIDGen())
+			doc, matErr = constraints.ApplyDefaultsWithIdentity(doc, maxBytes, insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 			if matErr != nil {
 				return 0, matErr
 			}

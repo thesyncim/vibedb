@@ -308,6 +308,7 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
+	clock            statementClock
 	portals          PortalRegistry
 	triggerScratch   []byte
 	triggerFrame     *triggerVMFrame
@@ -1275,6 +1276,7 @@ func (c *conn) beginDriverTx(ctx context.Context, options sqldriver.TxOptions, s
 			return nil, ErrTransactionActive
 		}
 		c.temps.beginMemoryTx(options.ReadOnly)
+		c.beginTransactionClock()
 		return &memoryTx{catalog: c.temps}, nil
 	}
 	transaction, err := c.beginTxInto(ctx, options, nil, spare)
@@ -1282,6 +1284,7 @@ func (c *conn) beginDriverTx(ctx context.Context, options sqldriver.TxOptions, s
 		return nil, err
 	}
 	c.tx = transaction
+	c.beginTransactionClock()
 	return transaction, nil
 }
 

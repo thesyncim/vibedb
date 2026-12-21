@@ -1350,7 +1350,7 @@ func (t *tx) validateVisibleRowsForForeignKeyLocked(ctx context.Context, childNa
 	if err != nil {
 		return err
 	}
-	plan := newFKMutationPlan(t.conn.db, t, &t.conn.seqSession)
+	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv(&t.conn.seqSession))
 	defer plan.close()
 	var raw [store.MaxIndexColumns][]byte
 	rows := 0
@@ -1561,7 +1561,7 @@ func (t *tx) stageAlterTable(
 			if err := validateDocument(nextSchema, candidateDoc, state.limits.MaxDocumentBytes, &tape); err != nil {
 				return err
 			}
-			return validateCheckConstraints(nextMeta, candidateDoc)
+			return validateCheckConstraints(nextMeta, candidateDoc, t.conn.sqlClock())
 		}); err != nil {
 			return nil, err
 		}
@@ -1816,7 +1816,7 @@ func (t *tx) stageAlterTable(
 				nextMeta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
 				nextMeta.invalidateCompiledConstraints()
 				if err := visitVisibleTxRows(state, func(_ string, doc []byte) error {
-					return validateCheckConstraints(nextMeta, doc)
+					return validateCheckConstraints(nextMeta, doc, t.conn.sqlClock())
 				}); err != nil {
 					return nil, err
 				}

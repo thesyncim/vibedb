@@ -360,7 +360,8 @@ func (c *Client) Do(ctx context.Context, address string, req *shardservice.Shard
 			return nil, err
 		}
 	}
-	resp, err := roundTrip(ctx, conn, forwardedShardRequest(ctx, req), &enc)
+	var forwarded shardservice.ShardRequest
+	resp, err := roundTrip(ctx, conn, forwardShardRequest(ctx, req, &forwarded), &enc)
 	if ctx.Err() == nil && roundTripKeepsStream(err) {
 		c.put(address, conn, enc)
 	} else {
@@ -400,7 +401,8 @@ func (c *Client) DoBatches(
 			return err
 		}
 	}
-	err = roundTripBatches(ctx, conn, forwardedShardRequest(ctx, req), consume, &enc)
+	var forwarded shardservice.ShardRequest
+	err = roundTripBatches(ctx, conn, forwardShardRequest(ctx, req, &forwarded), consume, &enc)
 	if ctx.Err() == nil && roundTripKeepsStream(err) {
 		c.put(address, conn, enc)
 	} else {
@@ -409,17 +411,30 @@ func (c *Client) DoBatches(
 	return err
 }
 
-func forwardedShardRequest(
+// forwardShardRequest returns request as this gateway forwards it: carrying
+// the caller's authority and the statement's SQL clock. When either differs
+// from request it fills scratch (which the caller can keep on its stack)
+// and returns it; request itself is never modified.
+func forwardShardRequest(
 	ctx context.Context,
-	request *shardservice.ShardRequest,
+	request, scratch *shardservice.ShardRequest,
 ) *shardservice.ShardRequest {
+	if request == nil {
+		return nil
+	}
 	authority, ok := serviceauthz.FromContext(ctx)
-	if !ok || request == nil {
+	clock := sqlClockFrom(ctx)
+	if !ok && clock == request.SQLClock {
 		return request
 	}
-	forwarded := *request
-	forwarded.Authority = authority
-	return &forwarded
+	*scratch = *request
+	if ok {
+		scratch.Authority = authority
+	}
+	// The shard evaluates the statement's date/time value functions with
+	// the gateway statement's clock, never its own.
+	scratch.SQLClock = clock
+	return scratch
 }
 
 // roundTripKeepsStream reports errors produced only after a whole response

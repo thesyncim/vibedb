@@ -59,6 +59,7 @@ func executeFencedSQLBudgetAsOf(
 	flag.BindDone(ctx.Done())
 	defer flag.BindDone(nil)
 	options := query.ExecOptions{
+		Clock:  req.SQLClock,
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,

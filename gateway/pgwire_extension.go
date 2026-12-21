@@ -414,6 +414,7 @@ func (b *PostgreSQLBackend) QueryExtensionSQL(ctx context.Context, sqlText strin
 
 	exec := &query.Exec{
 		Options: query.ExecOptions{
+			Clock:      sqlClockFrom(ctx),
 			Workers:    1,
 			Extensions: b.ExtensionManager(),
 		},

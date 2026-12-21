@@ -402,6 +402,9 @@ func (c *shardConn) handleAdmitted(req *ShardRequest, write func(*ShardResponse)
 	if err := c.ensureSession(); err != nil {
 		return write(classifyError(err))
 	}
+	// The session evaluates the request's SQL with the gateway statement's
+	// clock. A request without one leaves the session stamping its own.
+	c.sess.SetClock(req.SQLClock)
 	if req.Transaction.Operation != TransactionNone {
 		if req.GlobalIndexLookup.present() || req.PrimaryKeyRead.present() || req.mutationCapturePresent() ||
 			req.DocumentScan.present() || req.FTSStats.present() || req.FTSGlobalScore.present() {
