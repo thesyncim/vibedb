@@ -43,10 +43,9 @@ func newTestLifecycleRuntime(t *testing.T, journalPath string, clientID replicat
 	auth.Node[0] = 7
 	return &Runtime{
 		config: Config{
-			CatalogSessionJournal:    journalPath,
-			CatalogClientID:          clientID,
-			InternalAuthority:        auth,
-			DistributedTxnGCInterval: 10 * time.Millisecond,
+			CatalogSessionJournal: journalPath,
+			CatalogClientID:       clientID,
+			InternalAuthority:     auth,
 		},
 		exec:       exec,
 		holder:     holder,
@@ -69,9 +68,6 @@ func TestGatewayRuntimeDistributedTxnReplicatedDecisionsAndGCLifecycle(t *testin
 	if rt.distDecisions == nil {
 		t.Fatal("expected the replicated decision store")
 	}
-	if rt.distMVCCGCDone == nil {
-		t.Fatal("expected periodic MVCC GC goroutine to be started")
-	}
 	// Decisions live in replicated records: no gateway-local journal.
 	if _, err := os.Stat(journalBase + ".txn-decisions"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("gateway-local decision journal stat err=%v, want not exist", err)
@@ -81,15 +77,12 @@ func TestGatewayRuntimeDistributedTxnReplicatedDecisionsAndGCLifecycle(t *testin
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	// Let the periodic MVCC GC ticker fire several times while tx is active and after rollback.
-	time.Sleep(35 * time.Millisecond)
 	if coord.ActiveTxnCount() != 1 {
 		t.Fatalf("ActiveTxnCount = %d, want 1", coord.ActiveTxnCount())
 	}
 	if err := tx.Rollback(context.Background()); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	time.Sleep(35 * time.Millisecond)
 
 	rt.cancel()
 	rt.waitOptionalServices()
@@ -107,11 +100,6 @@ func TestGatewayRuntimeDistributedTxnEphemeralLifecycle(t *testing.T) {
 	if coord == nil || rt.distDecisions == nil {
 		t.Fatal("expected non-nil coordinator and decision store")
 	}
-	if rt.distMVCCGCDone == nil {
-		t.Fatal("expected MVCC GC loop to run even in ephemeral mode")
-	}
-
-	time.Sleep(25 * time.Millisecond)
 	rt.cancel()
 	rt.waitOptionalServices()
 	if err := rt.closeResources(); err != nil {
@@ -194,7 +182,7 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 	readTS := tx.ReadCut().ReadTS
 
 	time.Sleep(80 * time.Millisecond)
-	if !tx.Expired() {
+	if !tx.Expired(context.Background()) {
 		t.Fatal("expected tx.Expired() == true after the idle timeout")
 	}
 	if coord.ReapedCount() != 1 || coord.ActiveTxnCount() != 0 {
@@ -206,11 +194,12 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 
 	// SafeGCTimestamp is no longer pinned by the expired transaction's ReadTS.
 	time.Sleep(20 * time.Millisecond)
-	if safe := coord.SafeGCTimestamp(0); !safe.IsEmpty() && safe.Less(readTS) {
+	if safe := coord.SafeGCTimestamp(context.Background(), 0); !safe.IsEmpty() && safe.Less(readTS) {
 		t.Fatalf("SafeGCTimestamp %v stayed below expired ReadTS %v", safe, readTS)
 	}
 
-	// Clean shutdown joins the MVCC GC goroutine with zero leaks.
+	// MVCC GC runs on the write path, so shutdown has no goroutine to
+	// join and leaks nothing.
 	rt.cancel()
 	rt.waitOptionalServices()
 	if err := rt.closeResources(); err != nil {

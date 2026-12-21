@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -102,7 +103,7 @@ func TestLiveRF3RowLockWaiterSettlesIdleExpiredHolder(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("waiter waited %v behind an abandoned holder", elapsed)
 	}
-	if !holder.Expired() {
+	if !holder.Expired(context.Background()) {
 		t.Fatal("holder not settled")
 	}
 	_ = waiter.Rollback(ctx)

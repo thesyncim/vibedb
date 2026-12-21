@@ -902,3 +902,50 @@ func TestRecoveryManifestRouteIndexFencesCatalogCoordinates(t *testing.T) {
 		}
 	}
 }
+
+// TestLegacyConflictRecoversExpiredCoordinatorInline: with no recovery
+// loop, a writer that meets a lost gateway's prepared targets runs the
+// recovery pass itself. The conflicting attempt fails retryably and the
+// retry finds the rows free; while a pass ran within the last recovery
+// lease, conflicts run none.
+func TestLegacyConflictRecoversExpiredCoordinatorInline(t *testing.T) {
+	cluster := newE2ECluster(t)
+	snapshot := cluster.snapshot(t, 13)
+	key1 := cluster.freshKeysForShard(t, cluster.shards[1].id, 1)[0]
+	key3 := cluster.freshKeysForShard(t, cluster.shards[3].id, 1)[0]
+	stageRecoveryTransaction(t, NewExecutor(cluster.client, NewCatalogHolder(snapshot), Options{}), snapshot, []Query{
+		{SQL: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, Params: []shardservice.Param{
+			shardservice.StringParam(key1), shardservice.NumberParam("701"),
+		}, Class: ClassInteractive},
+		{SQL: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, Params: []shardservice.Param{
+			shardservice.StringParam(key3), shardservice.NumberParam("702"),
+		}, Class: ClassInteractive},
+	}, recoveryTestID(81), 1, false)
+	write := []Query{
+		{SQL: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, Params: []shardservice.Param{
+			shardservice.StringParam(key1), shardservice.NumberParam("711"),
+		}, Class: ClassInteractive},
+		{SQL: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, Params: []shardservice.Param{
+			shardservice.StringParam(key3), shardservice.NumberParam("712"),
+		}, Class: ClassInteractive},
+	}
+
+	// A pass ran within the lease: the conflict runs none and stays.
+	gated := NewExecutor(cluster.client, NewCatalogHolder(snapshot), Options{})
+	gated.legacyRecovery.lastPass.Store(time.Now().UnixNano())
+	for range 2 {
+		if _, err := gated.ExecBatch(context.Background(), write); !errors.Is(err, ErrTransactionConflict) {
+			t.Fatalf("gated write err = %v, want ErrTransactionConflict", err)
+		}
+	}
+
+	writer := NewExecutor(cluster.client, NewCatalogHolder(snapshot), Options{})
+	if _, err := writer.ExecBatch(context.Background(), write); !errors.Is(err, ErrTransactionConflict) {
+		t.Fatalf("first write err = %v, want the retryable conflict that ran recovery", err)
+	}
+	if _, err := writer.ExecBatch(context.Background(), write); err != nil {
+		t.Fatalf("retry after inline recovery: %v", err)
+	}
+	cluster.verifyInserted(t, key1, 711)
+	cluster.verifyInserted(t, key3, 712)
+}

@@ -56,7 +56,7 @@ func TestRowLockWaiterSettlesIdleExpiredHolder(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("mode %d: acquire waited %v for an abandoned holder", mode, elapsed)
 		}
-		if !holder.Expired() {
+		if !holder.Expired(context.Background()) {
 			t.Fatalf("mode %d: holder not settled", mode)
 		}
 	}

@@ -952,6 +952,12 @@ func (e *Executor) visitTargetPhase(
 		}
 	}
 	wait.Wait()
+	if firstErr != nil && errors.Is(firstErr, ErrTransactionConflict) &&
+		(operation == shardservice.TransactionStageTarget || operation == shardservice.TransactionPrepareTarget) {
+		// A shard refused this target for an overlapping prepared one,
+		// which may belong to a lost gateway: recovery runs here, inline.
+		e.noteLegacyConflict(ctx)
+	}
 	return firstErr
 }
 

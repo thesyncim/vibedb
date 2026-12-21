@@ -470,7 +470,7 @@ func TestLiveRF3MVCCGCWithActiveSnapshotReaders(t *testing.T) {
 	wall.Add(int64(2 * time.Second))
 
 	// Run GC while snapReader is still active: safeTS must stay bounded <= snapReader.ReadTS.
-	safeWhileActive := coord.SafeGCTimestamp(0)
+	safeWhileActive := coord.SafeGCTimestamp(context.Background(), 0)
 	if snapReader.ReadCut().ReadTS.Less(safeWhileActive) {
 		t.Fatalf("SafeGCTimestamp %v exceeded active reader ReadTS %v", safeWhileActive, snapReader.ReadCut().ReadTS)
 	}
@@ -493,7 +493,7 @@ func TestLiveRF3MVCCGCWithActiveSnapshotReaders(t *testing.T) {
 	}
 
 	// Now that no active reader holds the old snapshot, GC must prune superseded versions (v1 & v2).
-	safeAfterClose := coord.SafeGCTimestamp(0)
+	safeAfterClose := coord.SafeGCTimestamp(context.Background(), 0)
 	pruned := store.GC(safeAfterClose)
 	if pruned < 4 {
 		t.Fatalf("GC pruned = %d versions, want >= 4 (v1+v2 across 2 shards)", pruned)

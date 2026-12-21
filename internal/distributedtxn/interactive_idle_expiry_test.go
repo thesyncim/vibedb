@@ -163,9 +163,9 @@ func TestInteractiveIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 
 	// The GC horizon itself settles tx1, the only expired transaction, and
 	// moves past its ReadTS in the same call.
-	safeAfterTx1 := coord.SafeGCTimestamp(0)
-	if coord.ActiveTxnCount() != 1 || coord.ReapedCount() != 1 || !tx1.Expired() {
-		t.Fatalf("active=%d reaped=%d tx1 expired=%v, want 1/1/true", coord.ActiveTxnCount(), coord.ReapedCount(), tx1.Expired())
+	safeAfterTx1 := coord.SafeGCTimestamp(context.Background(), 0)
+	if coord.ActiveTxnCount() != 1 || coord.ReapedCount() != 1 || !tx1.Expired(context.Background()) {
+		t.Fatalf("active=%d reaped=%d tx1 expired=%v, want 1/1/true", coord.ActiveTxnCount(), coord.ReapedCount(), tx1.Expired(context.Background()))
 	}
 	if !tx1.ReadCut().ReadTS.Less(safeAfterTx1) {
 		t.Fatalf("after reaping tx1: SafeGCTimestamp %v did not advance past tx1 ReadTS %v", safeAfterTx1, tx1.ReadCut().ReadTS)
@@ -183,7 +183,7 @@ func TestInteractiveIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 	if coord.ActiveTxnCount() != 0 || coord.ReapedCount() != 2 {
 		t.Fatalf("active=%d reaped=%d, want 0/2", coord.ActiveTxnCount(), coord.ReapedCount())
 	}
-	safeFinal := coord.SafeGCTimestamp(0)
+	safeFinal := coord.SafeGCTimestamp(context.Background(), 0)
 	wantWall := hlcWall.Load() - int64(maxOffset)
 	if safeFinal.WallTime != wantWall {
 		t.Fatalf("SafeGCTimestamp after reaping all = %d, want %d", safeFinal.WallTime, wantWall)
@@ -241,16 +241,16 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 
 	// T+11s: Savepoint, Delete, RollbackTo, ReleaseSavepoint, ReadBatch, ScanPrefix all refresh activity.
 	now = wall.Advance(3 * time.Second)
-	if err := tx.Savepoint("sp1"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp1"); err != nil {
 		t.Fatalf("Savepoint at T+11s: %v", err)
 	}
 	if err := tx.Delete(ctx, 1, []byte("k1")); err != nil {
 		t.Fatalf("Delete at T+11s: %v", err)
 	}
-	if err := tx.RollbackTo("sp1"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "sp1"); err != nil {
 		t.Fatalf("RollbackTo at T+11s: %v", err)
 	}
-	if err := tx.ReleaseSavepoint("sp1"); err != nil {
+	if err := tx.ReleaseSavepoint(context.Background(), "sp1"); err != nil {
 		t.Fatalf("ReleaseSavepoint at T+11s: %v", err)
 	}
 	if _, _, err := tx.ReadBatch(ctx, 1, [][]byte{[]byte("k1"), []byte("k2")}); err != nil {
@@ -268,7 +268,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 
 	// Nil receiver methods must be safe no-ops.
 	var nilCoord *InteractiveCoordinator
-	if nilCoord.ReapedCount() != 0 || !nilCoord.SafeGCTimestamp(0).IsEmpty() {
+	if nilCoord.ReapedCount() != 0 || !nilCoord.SafeGCTimestamp(context.Background(), 0).IsEmpty() {
 		t.Fatal("nil coordinator methods did not return zero values")
 	}
 
@@ -324,7 +324,7 @@ func TestInteractiveIdleExpiryLateOperationsReturnErrTransactionExpired(t *testi
 	if err := tx.Put(ctx, 2, []byte("k2"), []byte("v2")); err != nil {
 		t.Fatalf("Put g2: %v", err)
 	}
-	if err := tx.Savepoint("sp"); err != nil {
+	if err := tx.Savepoint(context.Background(), "sp"); err != nil {
 		t.Fatalf("Savepoint: %v", err)
 	}
 	// Also stage an intent on group 1 for tx.ID() to verify participant abort cleanup.
@@ -365,13 +365,13 @@ func TestInteractiveIdleExpiryLateOperationsReturnErrTransactionExpired(t *testi
 	if err := tx.Delete(ctx, 1, []byte("k1")); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("late Delete err = %v, want ErrTransactionExpired", err)
 	}
-	if err := tx.Savepoint("sp2"); !errors.Is(err, ErrTransactionExpired) {
+	if err := tx.Savepoint(context.Background(), "sp2"); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("late Savepoint err = %v, want ErrTransactionExpired", err)
 	}
-	if err := tx.RollbackTo("sp"); !errors.Is(err, ErrTransactionExpired) {
+	if err := tx.RollbackTo(context.Background(), "sp"); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("late RollbackTo err = %v, want ErrTransactionExpired", err)
 	}
-	if err := tx.ReleaseSavepoint("sp"); !errors.Is(err, ErrTransactionExpired) {
+	if err := tx.ReleaseSavepoint(context.Background(), "sp"); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("late ReleaseSavepoint err = %v, want ErrTransactionExpired", err)
 	}
 	if _, err := tx.Commit(ctx); !errors.Is(err, ErrTransactionExpired) {
@@ -542,7 +542,7 @@ func TestInteractiveIdleExpiryConcurrentRaceCommitPutReadRollback(t *testing.T) 
 			defer wg.Done()
 			<-start
 			for range 4 {
-				coord.SafeGCTimestamp(0)
+				coord.SafeGCTimestamp(context.Background(), 0)
 				for j := range outcomes {
 					coord.settleIdleExpiredOwner(ctx, outcomes[j].txnID)
 				}
@@ -726,7 +726,7 @@ func TestInteractiveIdleExpiryAndRollbackInvokeParticipantTxnCleaner(t *testing.
 	if err != nil {
 		t.Fatalf("Begin Idle: %v", err)
 	}
-	if txIdle.Expired() {
+	if txIdle.Expired(context.Background()) {
 		t.Fatal("fresh txn reported Expired() == true")
 	}
 	if _, _, err := txIdle.Read(ctx, 1, []byte("k1")); err != nil {
@@ -738,7 +738,7 @@ func TestInteractiveIdleExpiryAndRollbackInvokeParticipantTxnCleaner(t *testing.
 	if got := settleByTouch(coord); got != 1 {
 		t.Fatalf("touch = %d, want 1", got)
 	}
-	if !txIdle.Expired() {
+	if !txIdle.Expired(context.Background()) {
 		t.Fatal("reaped txn reported Expired() == false")
 	}
 	if parts.cleanedCount(txIdle.ID()) != 1 {
@@ -778,7 +778,7 @@ func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 			t.Fatalf("touch during running statement = %d, want 0", n)
 		}
 		// No other touch expires it mid-statement either.
-		if coord.settleIdleExpiredOwner(ctx, tx.ID()) || coord.ActiveTxnCount() != 1 || tx.Expired() {
+		if coord.settleIdleExpiredOwner(ctx, tx.ID()) || coord.ActiveTxnCount() != 1 || tx.Expired(context.Background()) {
 			t.Fatal("a conflict probe, the active count or the owner expired a running statement")
 		}
 		if _, err := tx.RenewRowLocks(ctx, DefaultRowLockLeaseTTL); err != nil {
@@ -809,7 +809,7 @@ func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 // every idle-expired transaction inline, and returns how many it settled.
 func settleByTouch(c *InteractiveCoordinator) int {
 	before := c.ReapedCount()
-	c.SafeGCTimestamp(0)
+	c.SafeGCTimestamp(context.Background(), 0)
 	return int(c.ReapedCount() - before)
 }
 
@@ -849,11 +849,11 @@ func TestInteractiveIdleExpiryOwnerTouchRacesGCSettle(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			coord.SafeGCTimestamp(0)
+			coord.SafeGCTimestamp(context.Background(), 0)
 		}()
 		go func() {
 			defer wg.Done()
-			if !tx.Expired() {
+			if !tx.Expired(context.Background()) {
 				t.Error("owner did not see its idle-expired transaction expired")
 			}
 		}()

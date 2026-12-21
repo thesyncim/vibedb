@@ -217,13 +217,16 @@ func (t *InteractiveTxn) AcquireRowLocks(
 	if len(keys) == 0 {
 		return RowLockResult{OwnerActive: true}, nil
 	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return RowLockResult{}, err
+	}
 	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
 	if !ok {
 		return RowLockResult{}, errors.New("participant store does not support distributed row locks")
 	}
 
 	t.mu.Lock()
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		t.mu.Unlock()
 		return RowLockResult{}, err
 	}
@@ -239,6 +242,11 @@ func (t *InteractiveTxn) AcquireRowLocks(
 	// the acquire never parks behind an abandoned transaction. A live
 	// holder costs the one probe, then the acquire parks as asked.
 	probe := waitMode == RowLockWaitBlock && t.coord.idleExpiryEnabled()
+	leaseTTL := t.coord.rowLockLeaseTTL()
+	var userDeadline time.Time
+	if waitMode == RowLockWaitBlock && waitTimeout > 0 {
+		userDeadline = t.coord.now().Add(waitTimeout)
+	}
 	var (
 		res RowLockResult
 		err error
@@ -248,15 +256,25 @@ func (t *InteractiveTxn) AcquireRowLocks(
 		if probe {
 			mode = RowLockWaitNoWait
 		}
+		wait, parkBounded := waitTimeout, false
+		if mode == RowLockWaitBlock {
+			if wait, parkBounded, err = t.rowLockParkBound(ctx, userDeadline, hasPriorLocks); err != nil {
+				return RowLockResult{}, err
+			}
+		}
+		sent := t.coord.now()
 		res, err = locker.AcquireRowLocks(ctx, groupID, txnID, ownerTS, RowLockAcquireRequest{
 			Keys:          keys,
 			Strength:      strength,
 			WaitMode:      mode,
 			HasPriorLocks: hasPriorLocks,
-			LeaseTTL:      DefaultRowLockLeaseTTL,
-			WaitTimeout:   waitTimeout,
+			LeaseTTL:      leaseTTL,
+			WaitTimeout:   wait,
 		})
 		if err == nil {
+			if res.AcquiredCount > 0 && (!hasPriorLocks || t.lockLeaseUntil.Load() == 0) {
+				t.lockLeaseUntil.Store(sent.Add(leaseTTL).UnixNano())
+			}
 			break
 		}
 		var holder *RowLockHolderError
@@ -269,6 +287,11 @@ func (t *InteractiveTxn) AcquireRowLocks(
 			probe = false
 			continue
 		}
+		if parkBounded && errors.Is(err, ErrRowLocked) && !errors.Is(err, ErrDeadlockDetected) {
+			// The park ended at this transaction's own renewal point, not
+			// at the caller's lock timeout: renew and park again.
+			continue
+		}
 		return RowLockResult{}, err
 	}
 	if res.AcquiredCount == 0 {
@@ -276,7 +299,7 @@ func (t *InteractiveTxn) AcquireRowLocks(
 	}
 
 	t.mu.Lock()
-	if activeErr := t.checkActiveLocked(); activeErr != nil {
+	if activeErr := t.checkActiveLocked(ctx); activeErr != nil {
 		t.mu.Unlock()
 		// Transaction closed or expired while waiting for locks; immediately release.
 		toRelease := make([][]byte, 0, res.AcquiredCount)
@@ -363,7 +386,7 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 	}
 
 	t.mu.Lock()
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		t.mu.Unlock()
 		return err
 	}
@@ -409,6 +432,114 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 	return locker.ReleaseRowLocks(context.WithoutCancel(ctx), groupID, txnID, toRelease)
 }
 
+// rowLockLeaseWindow is how long a row lock must outlive the holder's last
+// activity: the idle timeout, after which the transaction is expired
+// anyway, or DefaultRowLockLeaseTTL when idle expiry is off. A holder whose
+// gateway died is freed once it passes, by the shard's waiters, inline.
+func (c *InteractiveCoordinator) rowLockLeaseWindow() time.Duration {
+	if c.cfg.IdleTimeout > 0 {
+		return c.cfg.IdleTimeout
+	}
+	return DefaultRowLockLeaseTTL
+}
+
+// rowLockLeaseTTL is the lease each acquire and renewal asks for: the
+// window plus a quarter, so a renewal is due once per quarter window of
+// activity and never per statement.
+func (c *InteractiveCoordinator) rowLockLeaseTTL() time.Duration {
+	w := c.rowLockLeaseWindow()
+	return w + w/4
+}
+
+// RenewRowLocksIfDue renews this transaction's row-lock leases inline when
+// what is left of the shortest one no longer covers a full lease window
+// from now. Callers touch it at the end of each statement, where the idle
+// window restarts, and at the start of each read, scan page and lock call,
+// so a lock outlives the holder's idle window with no timer: there is no
+// renewal goroutine. It is one atomic load for a transaction without
+// locks, and a clock read when nothing is due; only a due renewal
+// allocates.
+//
+// A shard that no longer holds a lock (its lease lapsed, or a new leader
+// dropped the lock table) is not an error here, as it never was for the
+// renewal goroutine this replaces: commit checks each locked row's
+// preimage by digest, so a row another transaction changed meanwhile
+// fails the commit with a serialization failure.
+func (t *InteractiveTxn) RenewRowLocksIfDue(ctx context.Context) error {
+	if t == nil {
+		return nil
+	}
+	until := t.lockLeaseUntil.Load()
+	if until == 0 {
+		return nil
+	}
+	c := t.coord
+	if c == nil {
+		return nil
+	}
+	if until-c.now().UnixNano() > int64(c.rowLockLeaseWindow()) {
+		return nil
+	}
+	return t.renewRowLocksNow(ctx)
+}
+
+// renewRowLocksNow renews every locked group's lease. It ignores the
+// caller's cancellation, since a statement that ends canceled still holds
+// its transaction's locks, and gives up after a quarter window: the next
+// touch finds the renewal due again.
+func (t *InteractiveTxn) renewRowLocksNow(ctx context.Context) error {
+	c := t.coord
+	ttl := c.rowLockLeaseTTL()
+	ctx, cancel := context.WithTimeout(settleContext(ctx), c.rowLockLeaseWindow()/4)
+	defer cancel()
+	sent := c.now()
+	if _, err := t.RenewRowLocks(ctx, ttl); err != nil {
+		if errors.Is(err, ErrTransactionExpired) {
+			return err
+		}
+		return nil
+	}
+	for {
+		cur := t.lockLeaseUntil.Load()
+		if cur == 0 || t.lockLeaseUntil.CompareAndSwap(cur, sent.Add(ttl).UnixNano()) {
+			return nil
+		}
+	}
+}
+
+// rowLockParkBound returns how long a blocking acquire may park. A waiter
+// that already holds locks must renew them before its own lease runs
+// out, so its park ends at its renewal point (parkBounded) when that comes
+// before the caller's deadline; the acquire then renews and parks again.
+// A deadline, not a poll: a waiter whose holder releases first is woken by
+// the shard at once.
+func (t *InteractiveTxn) rowLockParkBound(
+	ctx context.Context,
+	userDeadline time.Time,
+	hasPriorLocks bool,
+) (wait time.Duration, parkBounded bool, err error) {
+	now := t.coord.now()
+	if !userDeadline.IsZero() {
+		wait = max(userDeadline.Sub(now), time.Millisecond)
+	}
+	if !hasPriorLocks {
+		return wait, false, nil
+	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return 0, false, err
+	}
+	until := t.lockLeaseUntil.Load()
+	if until == 0 {
+		return wait, false, nil
+	}
+	renewIn := time.Duration(until-now.UnixNano()) - t.coord.rowLockLeaseWindow()
+	renewIn = max(renewIn, time.Millisecond)
+	if wait == 0 || renewIn < wait {
+		return renewIn, true, nil
+	}
+	return wait, false, nil
+}
+
 // RenewRowLocks refreshes row-lock leases across all shard groups currently locked
 // by this transaction. Returns false if any locked shard reports the lease was lost.
 // Renewal keeps locks alive but is not progress: it never restarts the idle
@@ -428,7 +559,7 @@ func (t *InteractiveTxn) RenewRowLocks(ctx context.Context, leaseTTL time.Durati
 		t.mu.Unlock()
 		return true, nil
 	}
-	if err := t.checkActiveLocked(); errors.Is(err, ErrTransactionExpired) {
+	if err := t.checkActiveLocked(ctx); errors.Is(err, ErrTransactionExpired) {
 		t.mu.Unlock()
 		return false, err
 	}
@@ -476,7 +607,7 @@ func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
 		t.mu.Unlock()
 		return true, nil
 	}
-	if err := t.checkActiveLocked(); errors.Is(err, ErrTransactionExpired) {
+	if err := t.checkActiveLocked(ctx); errors.Is(err, ErrTransactionExpired) {
 		t.mu.Unlock()
 		return false, err
 	}
@@ -1198,8 +1329,11 @@ func (t *InteractiveTxn) ReadLatest(ctx context.Context, groupID uint64, key []b
 	if err := ctx.Err(); err != nil {
 		return nil, false, hlc.Timestamp{}, err
 	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return nil, false, hlc.Timestamp{}, err
+	}
 	t.mu.Lock()
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		t.mu.Unlock()
 		return nil, false, hlc.Timestamp{}, err
 	}

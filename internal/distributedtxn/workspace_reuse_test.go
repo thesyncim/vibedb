@@ -1,6 +1,7 @@
 package distributedtxn
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -65,7 +66,7 @@ func TestWritePrefixIsolation(t *testing.T) {
 				if tx.ws.writeLog.Len() != 0 {
 					t.Fatal("unneeded undo")
 				}
-				check(tx.Savepoint("before"))
+				check(tx.Savepoint(context.Background(), "before"))
 			}
 			binary.LittleEndian.PutUint64(k[:], uint64(i))
 			check(tx.Put(ctx, 1, k[:], []byte{byte(epoch)}))
@@ -76,8 +77,8 @@ func TestWritePrefixIsolation(t *testing.T) {
 			binary.LittleEndian.PutUint64(k[:], uint64(i))
 			check(other.Put(ctx, 1, k[:], []byte{42}))
 		}
-		check(tx.RollbackTo("before"))
-		check(tx.ReleaseSavepoint("before"))
+		check(tx.RollbackTo(context.Background(), "before"))
+		check(tx.ReleaseSavepoint(context.Background(), "before"))
 		for _, i := range []int{0, 199, 200, 399, 4095} {
 			binary.LittleEndian.PutUint64(k[:], uint64(i))
 			v, ok, err := tx.Read(ctx, 1, k[:])

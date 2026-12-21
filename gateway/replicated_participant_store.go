@@ -141,6 +141,7 @@ type ReplicatedShardParticipantStore struct {
 	// txnRecords publishes the anchor group of each interactive
 	// transaction whose decision lives in a replicated record.
 	txnRecords atomic.Pointer[ReplicatedDecisionStore]
+	gcHorizon  atomic.Pointer[func(time.Duration) hlc.Timestamp]
 	// recoveryInterval bounds how often intent conflicts run an inline
 	// recovery pass (recoveryGate).
 	recoveryInterval time.Duration
@@ -456,6 +457,19 @@ type replicatedParticipantGroup struct {
 	resolvedHead  int
 	resolvedCount int
 	gcCounter     uint64
+	// gcCutoff is the coordinator's GC horizon as of this group's last
+	// amortized pass: every commit prunes the written key's chain below
+	// it, so a hot key's history stays short with no ticker. It only
+	// trails the true horizon, which is safe.
+	gcCutoff hlc.Timestamp
+}
+
+// pruneChainLocked drops the versions of ks no active transaction can
+// read: those older than the newest one at or below gcCutoff.
+func (g *replicatedParticipantGroup) pruneChainLocked(ks *replicatedMVCCKeyState) {
+	if !g.gcCutoff.IsEmpty() && ks.chain.Len() > 1 {
+		ks.chain.GC(g.gcCutoff)
+	}
 }
 
 func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
@@ -945,6 +959,18 @@ func (s *ReplicatedShardParticipantStore) deriveDomainTxnID(domain string, txnID
 		id[0] = 1
 	}
 	return id
+}
+
+// SetGCHorizon gives the store the coordinator's MVCC GC horizon, which
+// must not settle or call back into the store: the store calls it with a
+// group lock held, from the write path, every 1024 operations of a group.
+// That amortized pass is the store's only version GC; there is no ticker.
+func (s *ReplicatedShardParticipantStore) SetGCHorizon(horizon func(retention time.Duration) hlc.Timestamp) {
+	if horizon == nil {
+		s.gcHorizon.Store(nil)
+		return
+	}
+	s.gcHorizon.Store(&horizon)
 }
 
 func (s *ReplicatedShardParticipantStore) setTxnRecords(records *ReplicatedDecisionStore) {
@@ -3669,6 +3695,7 @@ func (s *ReplicatedShardParticipantStore) finishResolvedLocal(
 				} else {
 					ks.chain.Delete(ts)
 				}
+				g.pruneChainLocked(ks)
 				g.indexHistory(ks, true)
 				if ks.latestCommitted.Less(ts) {
 					ks.latestCommitted = ts
@@ -3925,6 +3952,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 				} else {
 					ks.chain.Delete(commitTS)
 				}
+				g.pruneChainLocked(ks)
 				g.indexHistory(ks, true)
 				if ks.latestCommitted.Less(commitTS) {
 					ks.latestCommitted = commitTS
@@ -4087,14 +4115,24 @@ func (s *ReplicatedShardParticipantStore) maybeAmortizedGCLocked(g *replicatedPa
 	if g.gcCounter&1023 != 0 {
 		return
 	}
+	if horizon := s.gcHorizon.Load(); horizon != nil {
+		g.gcCutoff = (*horizon)(0)
+	}
 	needKeyGC := len(g.keyIdx) > participantKeyCompactMinSlots || cap(g.keyStates) > participantKeyCompactMinSlots
 	needTxnReadGC := len(g.txnReads) > 0
 	if !needKeyGC && !needTxnReadGC {
 		return
 	}
 	nowNano := s.nowNano()
+	cutoff := hlc.Timestamp{WallTime: nowNano - defaultParticipantMVCCRetention.Nanoseconds()}
+	if horizon := s.gcHorizon.Load(); horizon != nil && needKeyGC {
+		// History an active transaction may still read stays: the
+		// coordinator's horizon is at or below every active ReadTS, and
+		// empty while one has none yet.
+		cutoff = (*horizon)(defaultParticipantMVCCRetention)
+		needKeyGC = !cutoff.IsEmpty()
+	}
 	if needKeyGC {
-		cutoff := hlc.Timestamp{WallTime: nowNano - defaultParticipantMVCCRetention.Nanoseconds()}
 		for kstr, idx := range g.keyIdx {
 			ks := &g.keyStates[idx]
 			ks.chain.GC(cutoff)

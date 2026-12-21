@@ -377,14 +377,39 @@ window open however long they run, even between transaction calls, and
 each restarts it when it ends. Renewing row-lock leases keeps the locks
 but does not restart the window. There is no total-lifetime limit.
 
+A row lock (`SELECT ... FOR UPDATE` or `SHARE`) has a lease of the idle
+timeout plus a quarter. With idle expiry off, the lease is 30 seconds
+plus a quarter. No timer renews it. The transaction renews it inline
+when a statement ends and when a read, scan or lock call starts, but
+only once what is left no longer covers a full idle window. That is at
+most one renewal per quarter window of activity, and none per
+statement. A lock therefore outlives its holder's idle window. When the
+holder's gateway is lost, its waiters take the lock once the lease runs
+out. A waiter that already holds locks parks only until its own renewal
+is due. It then renews and parks again, so its own locks never lapse
+while it waits. A lock can still be lost: its lease lapses, or a new
+leader drops the lock table. This is not reported at once. Commit checks
+each locked row's preimage by digest, so a row that another transaction
+changed meanwhile fails the commit with `40001`. With idle expiry off, a
+transaction that holds locks and stays idle for longer than the lease
+can therefore lose them to a waiter.
+
 No background task enforces the timeout. The first operation that meets
 an expired transaction aborts it inline, releasing its row locks and
 any staged intents:
 - the transaction's own next statement, which then fails with SQLSTATE
   `25P03`;
-- the MVCC garbage collector's horizon computation, so an abandoned
-  transaction never holds back garbage collection;
-- another transaction on the same gateway that meets its intent.
+- a later `BEGIN` on the same gateway. Each one checks the slot its new
+  transaction joins, and transaction IDs visit every slot in turn, so an
+  abandoned transaction does not hold back garbage collection;
+- another transaction on the same gateway that meets its intent or
+  waits on its row lock.
+
+Garbage collection of the gateway's cached MVCC history has no ticker
+either. Every commit prunes the history of the keys it wrote. The cutoff
+is the oldest read timestamp of an active transaction, refreshed on every
+1,024th operation on the group. A group that tracks more than 4,096 keys
+also sweeps all of them on that operation.
 
 An expired transaction is not counted as active. An abandoned
 transaction of another gateway is settled by the replicated record's

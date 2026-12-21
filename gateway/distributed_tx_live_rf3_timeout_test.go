@@ -127,7 +127,7 @@ func TestLiveRF3IdleExpiryClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *tes
 		t.Fatalf("idle transaction settled without a touch: ReapedCount = %d", coord.ReapedCount())
 	}
 	time.Sleep(30 * time.Millisecond)
-	if safe := coord.SafeGCTimestamp(0); safe.IsEmpty() || safe.Less(readTS) {
+	if safe := coord.SafeGCTimestamp(context.Background(), 0); safe.IsEmpty() || safe.Less(readTS) {
 		t.Fatalf("SafeGCTimestamp after RF3 idle expiry = %v, want >= %v", safe, readTS)
 	}
 	if coord.ReapedCount() != 1 || coord.ActiveTxnCount() != 0 ||

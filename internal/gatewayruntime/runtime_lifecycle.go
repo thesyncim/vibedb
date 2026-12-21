@@ -17,8 +17,6 @@ import (
 )
 
 const (
-	defaultDistributedTxnGCInterval = 5 * time.Second
-
 	// DefaultDistributedTxnIdleTimeout is the safe production default for
 	// InteractiveCoordinator.IdleTimeout when Config.DistributedTxnIdleTimeout
 	// is zero. It ensures abandoned interactive transactions cannot hold
@@ -301,28 +299,9 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 			report.Records, report.Live, err)
 	}
 
-	gcInterval := runtime.config.DistributedTxnGCInterval
-	if gcInterval <= 0 {
-		gcInterval = defaultDistributedTxnGCInterval
-	}
-	gcRetention := runtime.config.DistributedTxnGCRetention
-	gcDone := make(chan struct{})
-	runtime.distMVCCGCDone = gcDone
-	go func() {
-		defer close(gcDone)
-		ticker := time.NewTicker(gcInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runtime.ctx.Done():
-				return
-			case <-ticker.C:
-				if safeTS := distCoord.SafeGCTimestamp(gcRetention); !safeTS.IsEmpty() {
-					participantStore.GC(safeTS)
-				}
-			}
-		}
-	}()
+	// MVCC version GC is amortized on the store's write path, bounded by
+	// the coordinator's horizon: no GC ticker.
+	participantStore.SetGCHorizon(distCoord.GCHorizon)
 
 	return distCoord, nil
 }
@@ -384,9 +363,6 @@ func (runtime *Runtime) waitOptionalServices() {
 	}
 	if bus := runtime.notifyBus.Swap(nil); bus != nil {
 		runtime.setDrainError(bus.Close())
-	}
-	if runtime.distMVCCGCDone != nil {
-		<-runtime.distMVCCGCDone
 	}
 	if runtime.observabilityHTTP != nil {
 		if err := stopGatewayObservabilityHTTP(runtime.observabilityHTTP, runtime.observabilityDone); err != nil {

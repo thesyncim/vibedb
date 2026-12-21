@@ -137,6 +137,9 @@ type Executor struct {
 	planMu    sync.Mutex
 	planCache map[string]executorPlanEntry
 	planOrder []string
+	// legacyRecovery runs legacy-journal recovery passes in the
+	// foreground: at start and from conflicts.
+	legacyRecovery legacyRecoveryGate
 }
 
 // NewExecutor returns an executor that dispatches through client and pins

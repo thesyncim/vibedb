@@ -100,7 +100,7 @@ func TestBeginIntoIdleExpirySettleRace(t *testing.T) {
 		if err := coord.BeginInto(t.Context(), BeginOptions{}, &dst); err != nil {
 			t.Fatal(err)
 		}
-		if coord == other && dst.Expired() {
+		if coord == other && dst.Expired(context.Background()) {
 			t.Fatal("stale reaper expired reused transaction")
 		}
 		if err := dst.Rollback(t.Context()); err != nil {

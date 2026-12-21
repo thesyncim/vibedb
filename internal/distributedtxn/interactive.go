@@ -346,6 +346,46 @@ func (c *InteractiveCoordinator) settleIdleExpired(ctx context.Context, tx *Inte
 	return true
 }
 
+// settleContext is the context an irreversible settle runs under: ctx's
+// values (authority, tracing) without its cancellation, since a fenced
+// transaction must still release what it holds when the statement that
+// met its expiry is canceled.
+func settleContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
+// settleIdleExpiredInShard settles at most one idle-expired transaction of
+// the active shard that transaction id is about to join. Begin calls it,
+// and IDs are sequential, so the stream of new transactions visits every
+// shard in turn: an abandoned transaction that no owner touch or conflict
+// meets is settled by later traffic, with no reaper. A shard holding one
+// transaction costs one compare; the scan stops at the first victim.
+func (c *InteractiveCoordinator) settleIdleExpiredInShard(ctx context.Context, id uint64) {
+	if !c.idleExpiryEnabled() {
+		return
+	}
+	shard := &c.activeShards[id&(activeTxnShards-1)]
+	now := c.now()
+	var (
+		victim   *InteractiveTxn
+		victimID uint64
+	)
+	shard.mu.Lock()
+	for txnID, entry := range shard.entries {
+		if entry.txn != nil && c.idleExpiredAt(entry.txn, now) {
+			victim, victimID = entry.txn, txnID
+			break
+		}
+	}
+	shard.mu.Unlock()
+	if victim != nil {
+		c.settleIdleExpired(settleContext(ctx), victim, victimID, now)
+	}
+}
+
 // settleIdleExpiredOwner settles the local transaction txnID if it is
 // idle-expired, so a conflicting transaction does not wait on an abandoned
 // one. A transaction of another gateway is never in this map; recovery
@@ -598,11 +638,25 @@ func (c *InteractiveCoordinator) cleanupParticipantTxn(txnID uint64) {
 // SafeGCTimestamp computes the highest HLC timestamp that is safe for MVCC
 // version garbage collection: no newer than the closed timestamp
 // (now - maxOffset - retentionWindow) and bounded at or below the minimum
-// ReadTS of all currently active transactions. It settles, inline, every
-// idle-expired transaction it meets, so an abandoned transaction never pins
-// the horizon.
+// ReadTS of all currently active transactions. It settles, inline and
+// under ctx's values (its cancellation is ignored, since a fence is
+// irreversible), every idle-expired transaction it meets, so an abandoned
+// transaction never pins the horizon.
 // Returns an empty Timestamp when no safe horizon can be established yet.
-func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) hlc.Timestamp {
+func (c *InteractiveCoordinator) SafeGCTimestamp(ctx context.Context, retentionWindow time.Duration) hlc.Timestamp {
+	return c.gcHorizon(ctx, retentionWindow, true)
+}
+
+// GCHorizon is SafeGCTimestamp without settling: an idle-expired
+// transaction pins the horizon until its owner, a conflicting transaction
+// or a later Begin settles it. It takes only the coordinator's own short
+// shard locks and calls nothing else, so a participant store may call it
+// while holding its own locks, from its write path.
+func (c *InteractiveCoordinator) GCHorizon(retentionWindow time.Duration) hlc.Timestamp {
+	return c.gcHorizon(nil, retentionWindow, false)
+}
+
+func (c *InteractiveCoordinator) gcHorizon(ctx context.Context, retentionWindow time.Duration, settle bool) hlc.Timestamp {
 	if c == nil || c.cfg.Clock == nil {
 		return hlc.Timestamp{}
 	}
@@ -631,7 +685,7 @@ func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) 
 	// here, inline, and excluded only once settled: GC is irreversible, so a
 	// transaction this call cannot fence keeps pinning. Settling runs even
 	// when no horizon can be established.
-	expiry := c.idleExpiryEnabled()
+	expiry := settle && c.idleExpiryEnabled()
 	var wall time.Time
 	if expiry {
 		wall = c.now()
@@ -657,7 +711,7 @@ func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) 
 			if victim == nil {
 				break
 			}
-			if c.settleIdleExpired(context.Background(), victim, victimID, wall) {
+			if c.settleIdleExpired(settleContext(ctx), victim, victimID, wall) {
 				// Rescan: the settle removed one entry, so this terminates.
 				continue
 			}
@@ -715,6 +769,8 @@ func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOption
 	if dst == nil {
 		return ErrInvalidConfig
 	}
+	id := c.nextTxnID.Add(1)
+	c.settleIdleExpiredInShard(ctx, id)
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
 	if dst.coord != nil {
@@ -733,13 +789,14 @@ func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOption
 	}
 	dst.startedAt = c.now()
 	dst.coord = c
-	dst.id = c.nextTxnID.Add(1)
+	dst.id = id
 	dst.isolation = iso
 	dst.readOnly = opts.ReadOnly
 	dst.maxWriteKeys, dst.maxWriteBytes = opts.MaxWriteKeys, opts.MaxWriteBytes
 	dst.readCut = cut
 	dst.maxConflictTS = hlc.Timestamp{}
 	dst.lastActivityOffsetNS.Store(0)
+	dst.lockLeaseUntil.Store(0)
 	dst.inFlight.Store(dst.id << 32)
 	dst.state.Store(uint32(txnActive))
 	c.registerActive(dst.id, dst, cut.ReadTS)
@@ -1389,6 +1446,11 @@ type InteractiveTxn struct {
 	maxConflictTS        hlc.Timestamp
 	startedAt            time.Time
 	lastActivityOffsetNS atomic.Int64
+	// lockLeaseUntil is when the shortest row-lock lease this transaction
+	// holds ends, in Unix nanoseconds of the coordinator clock, taken
+	// before the request that granted it, or 0 when it holds none. See
+	// RenewRowLocksIfDue.
+	lockLeaseUntil atomic.Int64
 	// inFlight packs the transaction generation (high 32 bits, from the
 	// ID) with the number of operations and statements in progress (low 31
 	// bits) and inFlightIdleExpired. The idle timeout measures only time
@@ -1433,7 +1495,7 @@ func (t *InteractiveTxn) DetachCompleted() bool {
 // spent is settled here, inline, so the owner's next statement sees the
 // expiry before doing anything. While the window is open it costs one
 // atomic load, or a clock read and a compare when nothing is in flight.
-func (t *InteractiveTxn) Expired() bool {
+func (t *InteractiveTxn) Expired(ctx context.Context) bool {
 	if t == nil {
 		return false
 	}
@@ -1451,19 +1513,19 @@ func (t *InteractiveTxn) Expired() bool {
 	defer t.mu.Unlock()
 	if txnLifecycleState(t.state.Load()) == txnActive && t.idleExpiredLocked() {
 		dirty, locked := t.coord.fenceExpiredLocked(t)
-		t.coord.releaseExpired(context.Background(), t.id, dirty, locked)
+		t.coord.releaseExpired(settleContext(ctx), t.id, dirty, locked)
 	}
 	return txnLifecycleState(t.state.Load()) == txnExpired
 }
 
-func (t *InteractiveTxn) checkActiveLocked() error {
+func (t *InteractiveTxn) checkActiveLocked(ctx context.Context) error {
 	switch txnLifecycleState(t.state.Load()) {
 	case txnActive:
 		if t.idleExpiredLocked() {
 			// The owner met its own expiry: settle it inline. t.mu is
 			// held, so no other caller can fence it meanwhile.
 			dirty, locked := t.coord.fenceExpiredLocked(t)
-			t.coord.releaseExpired(context.Background(), t.id, dirty, locked)
+			t.coord.releaseExpired(settleContext(ctx), t.id, dirty, locked)
 			return ErrTransactionExpired
 		}
 		// A workspace whose scratch file failed is rollback-only.
@@ -1805,11 +1867,14 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return nil, false, err
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		return nil, false, err
 	}
 	t.touchActivityLocked()
@@ -2018,6 +2083,9 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return nil, nil, err
+	}
 	if len(keys) == 0 {
 		return nil, nil, nil
 	}
@@ -2059,7 +2127,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	}
 
 	t.mu.Lock()
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		t.mu.Unlock()
 		return nil, nil, err
 	}
@@ -2116,7 +2184,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		}
 		var fallback []int
 		t.mu.Lock()
-		if err := t.checkActiveLocked(); err != nil {
+		if err := t.checkActiveLocked(ctx); err != nil {
 			t.mu.Unlock()
 			return nil, nil, err
 		}
@@ -2195,7 +2263,7 @@ func (t *InteractiveTxn) Put(ctx context.Context, groupID uint64, key, value []b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return t.stageLocalWrite(groupID, WriteOpPut, key, value)
+	return t.stageLocalWrite(ctx, groupID, WriteOpPut, key, value)
 }
 
 // Delete stages a key deletion (tombstone) on groupID within the active transaction.
@@ -2203,14 +2271,14 @@ func (t *InteractiveTxn) Delete(ctx context.Context, groupID uint64, key []byte)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return t.stageLocalWrite(groupID, WriteOpDelete, key, nil)
+	return t.stageLocalWrite(ctx, groupID, WriteOpDelete, key, nil)
 }
 
-func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value []byte) error {
+func (t *InteractiveTxn) stageLocalWrite(ctx context.Context, groupID uint64, op WriteOp, key, value []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		return err
 	}
 	if t.readOnly {
@@ -2319,14 +2387,14 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 
 // Savepoint creates a named savepoint over the transaction's multi-shard staged
 // writes and read set. Duplicate names shadow earlier savepoints per SQL semantics.
-func (t *InteractiveTxn) Savepoint(name string) error {
+func (t *InteractiveTxn) Savepoint(ctx context.Context, name string) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		return err
 	}
 	t.touchActivityLocked()
@@ -2343,14 +2411,14 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 // RollbackTo rolls back all staged writes and reads performed after the most
 // recent savepoint with the given name. The named savepoint itself remains active
 // while any nested savepoints created after it are discarded.
-func (t *InteractiveTxn) RollbackTo(name string) error {
+func (t *InteractiveTxn) RollbackTo(ctx context.Context, name string) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		return err
 	}
 	t.touchActivityLocked()
@@ -2428,7 +2496,7 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 		if locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker); ok {
 			t.mu.Unlock()
 			for _, batch := range releaseBatches {
-				_ = locker.ReleaseRowLocks(context.Background(), batch.groupID, txnID, batch.keys)
+				_ = locker.ReleaseRowLocks(settleContext(ctx), batch.groupID, txnID, batch.keys)
 			}
 			t.mu.Lock()
 		}
@@ -2438,14 +2506,14 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 
 // ReleaseSavepoint destroys the most recent savepoint with the given name and
 // any nested savepoints created after it without rolling back their changes.
-func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
+func (t *InteractiveTxn) ReleaseSavepoint(ctx context.Context, name string) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		return err
 	}
 	t.touchActivityLocked()
@@ -2509,6 +2577,7 @@ func (t *InteractiveTxn) clearLocalStateLocked() {
 	t.writeKeys = 0
 	t.readKeys = 0
 	t.lockKeys = 0
+	t.lockLeaseUntil.Store(0)
 	t.writeBytes = 0
 }
 
@@ -2535,7 +2604,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		t.coord.cleanupParticipantTxn(t.id)
 		return hlc.Timestamp{}, spillErr
 	}
-	if err := t.checkActiveLocked(); err != nil {
+	if err := t.checkActiveLocked(ctx); err != nil {
 		return hlc.Timestamp{}, err
 	}
 	t.state.Store(uint32(txnCommitting))

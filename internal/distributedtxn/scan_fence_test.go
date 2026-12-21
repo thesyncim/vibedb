@@ -1,6 +1,7 @@
 package distributedtxn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -57,13 +58,13 @@ func TestScanPrefixPageFenceHidesWritesStagedMidScan(t *testing.T) {
 
 	// Statements run under a savepoint whose release drops the write log,
 	// as the gateway's statement savepoint does.
-	if err := tx.Savepoint("earlier"); err != nil {
+	if err := tx.Savepoint(context.Background(), "earlier"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.ReleaseSavepoint("earlier"); err != nil {
+	if err := tx.ReleaseSavepoint(context.Background(), "earlier"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Savepoint("statement"); err != nil {
+	if err := tx.Savepoint(context.Background(), "statement"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -131,7 +132,7 @@ func TestScanPrefixPageFenceHidesWritesStagedMidScan(t *testing.T) {
 		}
 	}
 
-	if err := tx.ReleaseSavepoint("statement"); err != nil {
+	if err := tx.ReleaseSavepoint(context.Background(), "statement"); err != nil {
 		t.Fatal(err)
 	}
 	// A new scan fences afresh and sees the statement's writes.
@@ -180,7 +181,7 @@ func TestScanPrefixPageFenceRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if err := tx.Savepoint("before"); err != nil {
+	if err := tx.Savepoint(context.Background(), "before"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Put(ctx, 1, []byte("t/own"), []byte("v")); err != nil {
@@ -191,7 +192,7 @@ func TestScanPrefixPageFenceRollback(t *testing.T) {
 	if _, _, err := tx.ScanPrefixPage(ctx, 1, []byte("t/"), &c, 1, &scratch); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.RollbackTo("before"); err != nil {
+	if err := tx.RollbackTo(context.Background(), "before"); err != nil {
 		t.Fatal(err)
 	}
 	// New writes regrow the log past the fence; their positions must not

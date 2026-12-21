@@ -1099,7 +1099,7 @@ func serveGatewayDurableData(
 	logf func(string, ...any),
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
-	recoveryDone := startGatewayRecovery(ctx, exec, logf)
+	recoverGatewayAtStart(ctx, exec, logf)
 	// Closing the listener when ctx is done unblocks a blocked Accept, so a
 	// signal shuts the loop down without a poll.
 	stopListener := context.AfterFunc(ctx, func() { _ = listener.Close() })
@@ -1109,7 +1109,6 @@ func serveGatewayDurableData(
 		cancel()
 		_ = listener.Close()
 		wg.Wait()
-		<-recoveryDone
 		stopListener()
 	}()
 	for {
@@ -1135,24 +1134,23 @@ func serveGatewayDurableData(
 	}
 }
 
-func startGatewayRecovery(
+// recoverGatewayAtStart runs the one startup recovery pass of the legacy
+// journal path in the foreground, before the gateway serves. Later
+// recovery is driven by conflicts (gateway.Executor.noteLegacyConflict);
+// there is no recovery loop.
+func recoverGatewayAtStart(
 	ctx context.Context,
 	exec *gateway.Executor,
 	logf func(string, ...any),
-) <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		exec.RunRecovery(ctx, 5*time.Second, func(results []gateway.RecoveryResult, err error) {
-			if err != nil {
-				logf("gateway: transaction recovery: %v", err)
-			}
-			if len(results) != 0 {
-				logf("gateway: transaction recovery resolved %d coordinator(s)", len(results))
-			}
-		})
-	}()
-	return done
+) {
+	exec.RecoverAtStart(ctx, func(results []gateway.RecoveryResult, err error) {
+		if err != nil {
+			logf("gateway: transaction recovery: %v", err)
+		}
+		if len(results) != 0 {
+			logf("gateway: transaction recovery resolved %d coordinator(s)", len(results))
+		}
+	})
 }
 
 func serveAuthenticatedGatewayDurableData(
@@ -1166,11 +1164,8 @@ func serveAuthenticatedGatewayDurableData(
 	logf func(string, ...any),
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
-	recoveryDone := startGatewayRecovery(ctx, exec, logf)
-	defer func() {
-		cancel()
-		<-recoveryDone
-	}()
+	recoverGatewayAtStart(ctx, exec, logf)
+	defer cancel()
 	servingListener := &gatewayCancellationListener{Listener: listener, ctx: ctx, cancel: cancel}
 	err := capability.ServeAuthorizedClients(ctx, servingListener, limits,
 		func(ctx context.Context, connection net.Conn) {
