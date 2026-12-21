@@ -170,11 +170,10 @@ func stageAggregateResults(
 			}
 		}
 		if sub := expr.Subquery(); sub != nil {
-			if selectTreeCorrelated(sub) {
-				return nil, sqlast.NewFeatureNotSupportedError(text, expr.Pos,
-					"a correlated subquery over grouped rows cannot share an expression with a DISTINCT, FILTER or ordered aggregate")
+			if !selectTreeCorrelated(sub) {
+				return expr, nil
 			}
-			return expr, nil
+			return retargetCorrelatedScalarSubquery(text, expr, stagePath)
 		}
 		out := *expr
 		out.Path = stagePath(expr.Path)
@@ -423,4 +422,55 @@ func predicateExtendedAggregatePos(expr *sqlast.Expr) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// retargetCorrelatedScalarSubquery returns a correlated scalar or EXISTS
+// value subquery whose outer references read a staged relation: each
+// reference to the statement being staged reads the column mapPath gives
+// the path. A value subquery passes its outer values as arguments, so only
+// the binding (where the enclosing statement reads each value) changes; the
+// references inside keep their binding slots. A deeper subquery that reads
+// the staged statement two or more levels up is refused.
+func retargetCorrelatedScalarSubquery(
+	text string,
+	expr *sqlast.ScalarExpr,
+	mapPath func(*sqlast.PathExpr) *sqlast.PathExpr,
+) (*sqlast.ScalarExpr, error) {
+	sub := expr.Subquery()
+	var deep *sqlast.CorrelationBinding
+	_ = sqlast.WalkSelectStatements(sub, func(s *sqlast.SelectStmt) error {
+		if s == sub || s.Correlation == nil {
+			return nil
+		}
+		for i := range s.Correlation.Bindings {
+			if s.Correlation.Bindings[i].Depth > 1 && deep == nil {
+				deep = &s.Correlation.Bindings[i]
+			}
+		}
+		return nil
+	})
+	if deep != nil {
+		return nil, sqlast.NewFeatureNotSupportedError(text, deep.Pos,
+			"a subquery two levels inside a grouped statement cannot read its rows when an aggregate needs a staged input")
+	}
+	retargeted := *sub
+	if sub.Correlation != nil {
+		spec := *sub.Correlation
+		spec.Bindings = append([]sqlast.CorrelationBinding(nil), sub.Correlation.Bindings...)
+		for i := range spec.Bindings {
+			binding := &spec.Bindings[i]
+			if binding.Depth != 1 {
+				continue
+			}
+			staged := mapPath(&sqlast.PathExpr{Source: binding.Source, Segments: binding.Segments, Pos: binding.Pos})
+			binding.Source, binding.Segments = staged.Source, staged.Segments
+		}
+		retargeted.Correlation = &spec
+	}
+	predicate := *expr.Whens[0].Predicate
+	predicate.Subquery = &retargeted
+	out := *expr
+	out.Whens = append([]sqlast.ScalarWhen(nil), expr.Whens...)
+	out.Whens[0].Predicate = &predicate
+	return &out, nil
 }

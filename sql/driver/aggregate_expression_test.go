@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -36,42 +37,75 @@ func TestExpressionsOverExtendedAggregates(t *testing.T) {
 		{"SELECT g, COUNT(*) + 0 FROM a GROUP BY g HAVING COUNT(DISTINCT s) > 1 ORDER BY g", "g|?column? ; 1|3 ; 2|2"},
 		{"SELECT g, (SELECT MAX(id) FROM a) - COUNT(DISTINCT v) FROM a GROUP BY g ORDER BY g", "g|?column? ; 1|3 ; 2|4"},
 	} {
-		rows, err := db.Query(tc.query)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.query, err)
+		if got := aggregateTranscript(t, db, tc.query); got != tc.want {
+			t.Errorf("%s:\ngot  %s\nwant %s", tc.query, got, tc.want)
 		}
-		cols, err := rows.Columns()
-		if err != nil {
+	}
+}
+
+// aggregateTranscript renders a query's header and rows as psql -A does,
+// rows separated by " ; " and NULL spelled out.
+func aggregateTranscript(t *testing.T, db *sql.DB, query string) string {
+	t.Helper()
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{strings.Join(cols, "|")}
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
 			t.Fatal(err)
 		}
-		lines := []string{strings.Join(cols, "|")}
-		for rows.Next() {
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range vals {
-				ptrs[i] = &vals[i]
+		cells := make([]string, len(vals))
+		for i, v := range vals {
+			switch v := v.(type) {
+			case nil:
+				cells[i] = "NULL"
+			case []byte:
+				cells[i] = string(v)
+			default:
+				cells[i] = fmt.Sprint(v)
 			}
-			if err := rows.Scan(ptrs...); err != nil {
-				t.Fatal(err)
-			}
-			cells := make([]string, len(vals))
-			for i, v := range vals {
-				switch v := v.(type) {
-				case nil:
-					cells[i] = "NULL"
-				case []byte:
-					cells[i] = string(v)
-				default:
-					cells[i] = fmt.Sprint(v)
-				}
-			}
-			lines = append(lines, strings.Join(cells, "|"))
 		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("%s: %v", tc.query, err)
+		lines = append(lines, strings.Join(cells, "|"))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	rows.Close()
+	return strings.Join(lines, " ; ")
+}
+
+// A correlated value subquery over the group's key shares a statement with
+// an aggregate over an expression or an expression over an extended
+// aggregate. Every result is PostgreSQL 16's.
+func TestCorrelatedSubqueryBesideStagedAggregates(t *testing.T) {
+	db := openTestDB(t)
+	for _, s := range []string{
+		"CREATE TABLE a(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, s TEXT)",
+		"INSERT INTO a VALUES (1,1,10,'x'),(2,1,20,'y'),(3,2,30,'x'),(4,2,NULL,'z'),(5,1,10,'x')",
+		"CREATE TABLE b2(id INTEGER PRIMARY KEY, aid INTEGER, w INTEGER)",
+		"INSERT INTO b2 VALUES (1,1,5),(2,1,6),(3,3,7),(4,2,1)",
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(s, err)
 		}
-		rows.Close()
-		if got := strings.Join(lines, " ; "); got != tc.want {
+	}
+	for _, tc := range []struct{ query, want string }{
+		{"SELECT g, (SELECT COUNT(*) FROM b2 WHERE b2.aid = a.g) AS n, SUM(v * 2) FROM a GROUP BY g ORDER BY g", "g|n|sum ; 1|2|80 ; 2|1|60"},
+		{"SELECT g, (SELECT MAX(w) FROM b2 WHERE b2.aid = a.g) + COUNT(DISTINCT s) AS m FROM a GROUP BY g ORDER BY g", "g|m ; 1|8 ; 2|3"},
+		{"SELECT g, EXISTS (SELECT 1 FROM b2 WHERE b2.aid = a.g AND b2.w > 5) AS e, SUM(v + 1) FROM a GROUP BY g ORDER BY g", "g|e|sum ; 1|true|43 ; 2|false|31"},
+	} {
+		if got := aggregateTranscript(t, db, tc.query); got != tc.want {
 			t.Errorf("%s:\ngot  %s\nwant %s", tc.query, got, tc.want)
 		}
 	}

@@ -133,6 +133,9 @@ func stageAggregateArguments(
 		if expr == nil {
 			return nil, nil
 		}
+		if sub := expr.Subquery(); sub != nil && selectTreeCorrelated(sub) {
+			return retargetCorrelatedScalarSubquery(text, expr, mapPath)
+		}
 		out := *expr
 		if expr.Kind == sqlast.ScalarAggregate && expr.Left != nil {
 			arg := expr.Left

@@ -649,10 +649,12 @@ ordered input apply to the computed value. An argument under `FILTER` is
 evaluated only for rows the filter keeps, so `COUNT(12 / b) FILTER (WHERE
 b <> 0)` never divides by zero. An expression can also read any aggregate's
 result, as in `COUNT(DISTINCT a) + 1`, `STRING_AGG(s, ',' ORDER BY id) ||
-'!'` or `HAVING SUM(v) FILTER (WHERE v > 0) * 2 > 10`. One shape still
-returns `0A000`: a correlated subquery over grouped rows in the same
-statement as an aggregate over an expression or an expression over a
-`DISTINCT`, `FILTER` or ordered aggregate.
+'!'` or `HAVING SUM(v) FILTER (WHERE v > 0) * 2 > 10`, and a correlated
+scalar or `EXISTS` subquery in the select list can read the group's keys
+beside them. Two shapes in a statement with such an aggregate still return
+`0A000`: a correlated subquery inside a condition, such as `CASE WHEN
+EXISTS (...)`, and a subquery that reads the grouped rows from two levels
+down.
 
 ```sql
 SELECT SUM(doubled) FROM (SELECT balance * 2 AS doubled FROM accounts) AS q;
