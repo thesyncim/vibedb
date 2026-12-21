@@ -84,11 +84,34 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				}
 			}
 			if stream {
+				base := pub.Position().Base
 				txPair(t, s, i+2)
+				pos := step(t, pub)
 				if columnar {
-					execSQL(t, s, []string{"UPDATE versions SET kind = 'second' WHERE id = 'v'", "UPDATE versions SET kind = 'third' WHERE id = 'v'"}[i])
+					update, err := s.Prepare(ctx, "UPDATE versions SET kind = ? WHERE id = 'v'")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for n := range 32 {
+						kind := []string{"even", "odd"}[n%2]
+						if n == 31 {
+							kind = []string{"second", "third"}[i]
+						}
+						if _, err = update.Exec(ctx, []any{kind}); err != nil {
+							t.Fatal(err)
+						}
+						next := step(t, pub)
+						if next.Base != base || next.End <= pos.End {
+							t.Fatal("columnar stream lost its seed or stalled", pos, next)
+						}
+						pos = next
+					}
+					if err = update.Close(); err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("round %d synced 32 columnar commits through %s", i+1, pos.String())
 				}
-				record(step(t, pub))
+				record(pos)
 			} else {
 				execSQL(t, s, q)
 				if _, err := src.Save(ctx, root); err != nil {

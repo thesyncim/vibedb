@@ -17,7 +17,7 @@ ip link set lo up
 ip link set eth0 up
 ip addr add "192.0.2.$((id+1))/24" dev eth0
 mount -t ext4 /dev/vda /tmp
-export SSL_CERT_FILE=/auth/publisher.crt VIBEDB_WAL_TEST=wal VIBEDB_SNAPSHOT_TEST_NODE="$role"
+export SSL_CERT_FILE=/auth/publisher.crt VIBEDB_WAL_TEST=columnar VIBEDB_SNAPSHOT_TEST_NODE="$role"
 export GOMAXPROCS=1
 /test -test.run '^TestSnapshotNetworkNode$' -test.v -test.timeout=12m </dev/null &
 node=$!

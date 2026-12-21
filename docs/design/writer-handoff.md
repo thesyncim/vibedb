@@ -60,15 +60,17 @@ The workflow generates credentials per run and uploads only test logs.
 
 The test drops packets in both directions for one mirror. It checks that
 the isolated mirror stays at its last complete position while the other
-receives a transaction. After healing the link, the test waits for both
-mirrors to agree, stops one mirror and commits another transaction. It then
-requests a fenced handoff, stops the publisher after release and verifies
-replay and a new write on the promoted database.
+receives a two-table transaction and 32 prepared columnar updates.
+Each update must advance the WAL on the original seed. After healing
+the link, the test waits for both mirrors to agree, stops one mirror
+and repeats the writes. It requests a fenced handoff, stops the publisher
+after release and checks the final row and columnar values. The promoted
+database must accept writes to both layouts.
 
 The workflow runs on every push to `main`, on pull requests that touch
-`snapshot/`, `internal/dbimage/` or its scripts, and on manual dispatch.
-The evidence includes four
-distinct kernel boot IDs, packet-drop counters and journal positions.
+`snapshot/`, `internal/dbimage/`, `internal/storeio/`, `internal/columnbatch/`,
+`store/durable/`, `sql/driver/` or the workflow scripts, and on manual dispatch.
+The evidence includes four distinct kernel boot IDs, packet-drop counters and journal positions.
 This checks a planned handoff on independent virtual hosts. It does not
 simulate independent physical machine failures or qualify RF3 election
 latency.

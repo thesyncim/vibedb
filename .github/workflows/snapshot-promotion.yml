@@ -7,6 +7,10 @@ on:
       - 'scripts/ci/snapshot-*.sh'
       - 'snapshot/**'
       - 'internal/dbimage/**'
+      - 'internal/storeio/**'
+      - 'internal/columnbatch/**'
+      - 'store/durable/**'
+      - 'sql/driver/**'
   push:
     branches: [main]
   workflow_dispatch:
