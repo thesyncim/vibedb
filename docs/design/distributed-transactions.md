@@ -249,11 +249,18 @@ state rather than by timestamp:
   check's digest, so no row list is held. Spans are ordered by table and
   lower bound, so every build yields the same commands and a retry
   resumes by command number.
-- A check expects at most 1,024 rows, and a command carries at most 64
-  checks, so one command's apply work is bounded. Two-phase commit
-  applies the checks after its intents are staged, so a span split into
-  several commands still validates at a serializable point. One-phase
-  commit carries every check in its single command, or commits in two
+- Checks are packed into commands by apply work, not by count. A
+  command's checks may cost the shard 16,384 rows visited: each check
+  costs one, for its seeks and the row past its range, plus its
+  expected rows. A span is cut wherever a command fills. One command's
+  apply time is bounded, and nothing else is: there is no limit on
+  checks per command, rows per check or commands per transaction. The
+  payload's check count is a canonical uvarint, bounded only by the
+  control body's byte limit.
+- Two-phase commit applies the checks after its intents are staged, so
+  a span split into several commands still validates at a serializable
+  point. One-phase commit carries every check in its single command
+  when they fit one command's work, or commits in two
   phases.
 - The check compares state, so RF3 needs no read-timestamp mark: an
   insert at or below the read timestamp still changes the range's rows.

@@ -3724,28 +3724,22 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			for i := range intents {
 				writes[string(intents[i].Key)] = struct{}{}
 			}
-			var batch rangeCheckBatch
+			var onePhase rangeCheckOnePhase
 			checkErr := s.streamRangeChecks(snap, route, g, txnReads, spans, id,
 				func(key []byte, _ observedKeySnapshot) bool {
 					_, ok := writes[string(key)]
 					return ok
-				},
-				func(check distributedtxn.RangeCheck) error {
-					if batch.len() == distributedtxn.MaxRangeChecks {
-						return errRangeChecksStop
-					}
-					batch.add(check)
-					return nil
-				})
+				}, &onePhase)
 			if errors.Is(checkErr, errRangeChecksStop) {
-				// One command cannot carry every check atomically.
+				// The checks exceed one command's work: they cannot all
+				// apply atomically with the commit.
 				handOff = true
 				return distributedtxn.ErrSingleGroupNeedsTwoPhase
 			}
 			if checkErr != nil {
 				return checkErr
 			}
-			if rangeChecks, checkErr = batch.encode(); checkErr != nil {
+			if rangeChecks, checkErr = onePhase.batch.encode(); checkErr != nil {
 				return checkErr
 			}
 			// A failed range check is a read conflict.

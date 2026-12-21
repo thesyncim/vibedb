@@ -247,7 +247,9 @@ func rangeCheckCount(payload []byte) int {
 }
 
 // transactionPayloadRelationCount is the number of distinct relations a
-// single-target apply writes or checks.
+// single-target apply writes or checks. A payload may carry any number of
+// checks, so relations are deduplicated in a bitmap over the 16-bit
+// relation space: O(checks + batches), no allocation.
 func transactionPayloadRelationCount(command replication.CommandView, payload []byte) uint16 {
 	count := uint16(command.RelationCount())
 	if len(payload) == 0 {
@@ -257,26 +259,19 @@ func transactionPayloadRelationCount(command replication.CommandView, payload []
 	if err != nil {
 		return count
 	}
-	var seen [distributedtxn.MaxRangeChecks]uint16
-	unique := 0
-	for checks.Next() {
-		relation := checks.Check().Relation
-		if commandWritesRelation(command, replication.RelationID(relation)) ||
-			slices.Contains(seen[:unique], relation) {
-			continue
-		}
-		seen[unique] = relation
-		unique++
-	}
-	return count + uint16(unique)
-}
-
-func commandWritesRelation(command replication.CommandView, relation replication.RelationID) bool {
+	var seen [1 << 16 / 64]uint64
 	batches := command.RelationBatches()
 	for batches.Next() {
-		if batches.Batch().Relation == relation {
-			return true
-		}
+		relation := uint16(batches.Batch().Relation)
+		seen[relation/64] |= 1 << (relation % 64)
 	}
-	return false
+	for checks.Next() {
+		relation := checks.Check().Relation
+		if seen[relation/64]&(1<<(relation%64)) != 0 {
+			continue
+		}
+		seen[relation/64] |= 1 << (relation % 64)
+		count++
+	}
+	return count
 }
