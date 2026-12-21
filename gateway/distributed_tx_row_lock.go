@@ -382,15 +382,14 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		for _, sh := range shards {
 			touchedGroups[sh.groupID] = struct{}{}
 		}
-		rows, scanErr := s.scanTable(ctx, snap, table)
+		scanErr := s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
+			r = r.clone()
+			rowMap[r.pk] = r
+			_, putErr := col.Put(r.pk, r.doc)
+			return putErr
+		})
 		if scanErr != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, scanErr
-		}
-		for _, r := range rows {
-			rowMap[r.pk] = r
-			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
-				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
-			}
 		}
 	}
 

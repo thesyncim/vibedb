@@ -256,7 +256,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	if _, _, err := tx.ReadBatch(ctx, 1, [][]byte{[]byte("k1"), []byte("k2")}); err != nil {
 		t.Fatalf("ReadBatch at T+11s: %v", err)
 	}
-	if _, err := tx.ScanPrefix(ctx, 1, []byte("k")); err != nil {
+	if _, err := scanAll(ctx, tx, 1, []byte("k")); err != nil {
 		t.Fatalf("ScanPrefix at T+11s: %v", err)
 	}
 	if !tx.LastActivityAt().Equal(now) {
@@ -356,7 +356,7 @@ func TestInteractiveIdleExpiryLateOperationsReturnErrTransactionExpired(t *testi
 	if _, _, err := tx.ReadBatch(ctx, 1, [][]byte{[]byte("k1"), []byte("k2")}); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("late ReadBatch err = %v, want ErrTransactionExpired", err)
 	}
-	if _, err := tx.ScanPrefix(ctx, 1, []byte("k")); !errors.Is(err, ErrTransactionExpired) {
+	if _, err := scanAll(ctx, tx, 1, []byte("k")); !errors.Is(err, ErrTransactionExpired) {
 		t.Fatalf("late ScanPrefix err = %v, want ErrTransactionExpired", err)
 	}
 	if err := tx.Put(ctx, 1, []byte("k3"), []byte("v3")); !errors.Is(err, ErrTransactionExpired) {

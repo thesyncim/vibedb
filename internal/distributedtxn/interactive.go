@@ -1119,6 +1119,10 @@ type stagedWrite struct {
 	active bool
 	key    arenaSpan
 	value  arenaSpan
+	// seq is the write-log position that staged this version. The log entry
+	// there holds the version it replaced, so a scan fenced at log position
+	// f finds the version it must see by following prev while seq >= f.
+	seq int
 }
 
 func (w stagedWrite) byteSize() int64 {
@@ -1184,17 +1188,21 @@ func (g *txnGroupState) reset() {
 }
 
 type txnWorkspace struct {
-	fences          []ScanFence
-	wide            *wideDirectory
-	prefix          *writePrefix
-	spareSpill      *wsSpill
-	arena           []byte
-	groups          []txnGroupState
-	groupIndex      map[uint64]int
-	writeLog        spillVec[writeLogEntry]
-	readLog         spillVec[readLogEntry]
-	lockLog         []lockLogEntry
-	savepoints      []savepointEntry
+	fences     []ScanFence
+	wide       *wideDirectory
+	prefix     *writePrefix
+	spareSpill *wsSpill
+	arena      []byte
+	groups     []txnGroupState
+	groupIndex map[uint64]int
+	writeLog   spillVec[writeLogEntry]
+	readLog    spillVec[readLogEntry]
+	lockLog    []lockLogEntry
+	savepoints []savepointEntry
+	// logCuts lists, in order, the write-log lengths rollbacks cut the log
+	// back to. A scan compares the cuts made since it last looked against
+	// its fence, which a cut followed by new writes would otherwise reuse.
+	logCuts         []int
 	intentsBuf      []WriteIntent
 	readKeysBuf     [][]byte
 	participantsBuf []uint64
@@ -1247,6 +1255,12 @@ func (ws *txnWorkspace) reset() {
 		ws.lockLog = nil
 	} else {
 		ws.lockLog = ws.lockLog[:0]
+	}
+	ws.logBase = 0
+	if cap(ws.logCuts) > 32 {
+		ws.logCuts = nil
+	} else {
+		ws.logCuts = ws.logCuts[:0]
 	}
 	clear(ws.savepoints)
 	if cap(ws.savepoints) > 32 {
@@ -1776,12 +1790,13 @@ func detachReadImage(dst, value []byte) []byte {
 // ReadInto returns the same detached image as Read, reusing dst for the
 // returned bytes. The buffer must not overlap key or other active reads.
 func (t *InteractiveTxn) ReadInto(ctx context.Context, groupID uint64, key, dst []byte) ([]byte, bool, error) {
-	return t.readInto(ctx, groupID, key, dst, false)
+	return t.readInto(ctx, groupID, key, dst, false, noFence)
 }
 
 // readInto reads one key. A covered key lies inside a read span recorded
-// by the page that returned it, so it needs no per-key read record.
-func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst []byte, covered bool) ([]byte, bool, error) {
+// by the page that returned it, so it needs no per-key read record. A
+// fence other than noFence hides staged versions written at or after it.
+func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst []byte, covered bool, fence int) ([]byte, bool, error) {
 	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -1798,9 +1813,7 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	// 1. Read-your-writes: check local staged buffer first.
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
-			g := &t.ws.groups[gidx]
-			if widx := t.ws.findWrite(g, key); widx >= 0 {
-				staged := g.writes.At(widx)
+			if staged, ok := t.ws.stagedVersion(&t.ws.groups[gidx], key, fence); ok {
 				if staged.op == WriteOpDelete {
 					return nil, false, nil
 				}
@@ -1939,12 +1952,6 @@ func (t *InteractiveTxn) bumpConflictTSLocked(ts hlc.Timestamp) {
 	}
 }
 
-// KeyValue holds a single key-value pair returned by InteractiveTxn.ScanPrefix.
-type KeyValue struct {
-	Key   []byte
-	Value []byte
-}
-
 // ReadBatch reads keys from groupID under the transaction's global MVCC
 // ReadCut, using ParticipantBatchReader when supported to avoid N+1 point RPCs.
 // Any key hitting an intent conflict or uncertainty restart falls back to Read.
@@ -1960,15 +1967,18 @@ type ScanScratch struct {
 	keys, values         [][]byte
 	found                []bool
 	keyArena, valueArena []byte
-	// covered reports that keys is a page of coveredGroup inside a read
-	// span, so reading exactly those keys needs no per-key read record.
-	covered      bool
-	coveredGroup uint64
+	// paged reports that keys is the latest page of pageGroup, scanned at
+	// write-log fence. covered additionally reports that the page lies inside
+	// a recorded read span, so reading its keys needs no per-key record.
+	paged     bool
+	covered   bool
+	pageGroup uint64
+	fence     int
 }
 
-// coversKeys reports whether keys is the covered page itself.
-func (s *ScanScratch) coversKeys(groupID uint64, keys [][]byte) bool {
-	return s != nil && s.covered && s.coveredGroup == groupID && len(keys) > 0 &&
+// pageOf reports whether keys is (a prefix of) the scratch's current page.
+func (s *ScanScratch) pageOf(groupID uint64, keys [][]byte) bool {
+	return s != nil && s.paged && s.pageGroup == groupID && len(keys) > 0 &&
 		len(keys) <= len(s.keys) && &keys[0] == &s.keys[0]
 }
 
@@ -1980,7 +1990,7 @@ func (s *ScanScratch) Reset() {
 	}
 	clear(s.keys)
 	clear(s.values)
-	s.covered = false
+	s.paged, s.covered = false, false
 	s.keys = s.keys[:0]
 	s.values = s.values[:0]
 	s.keyArena = s.keyArena[:0]
@@ -2007,7 +2017,13 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	if len(keys) == 0 {
 		return nil, nil, nil
 	}
-	covered := scratch.coversKeys(groupID, keys)
+	// A page is read as its scan's fence saw the write set: staged versions
+	// written after the fence are invisible, so a statement that rewrites
+	// the rows it scans never reads its own output.
+	fence, covered := noFence, false
+	if scratch.pageOf(groupID, keys) {
+		fence, covered = scratch.fence, scratch.covered
+	}
 	if len(keys) == 1 && scratch == nil {
 		val, found, err := t.Read(ctx, groupID, keys[0])
 		if err != nil {
@@ -2029,7 +2045,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		clear(founds)
 		if len(keys) == 1 {
 			var err error
-			vals[0], founds[0], err = t.readInto(ctx, groupID, keys[0], scratch.valueArena, covered)
+			vals[0], founds[0], err = t.readInto(ctx, groupID, keys[0], scratch.valueArena, covered, fence)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2046,18 +2062,20 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	t.touchActivityLocked()
 	var remoteIdx []int
 	var remoteKeys [][]byte
+	var g *txnGroupState
+	if t.ws != nil {
+		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+			g = &t.ws.groups[gidx]
+		}
+	}
 	for i, key := range keys {
-		if t.ws != nil {
-			if gidx := t.ws.findGroup(groupID); gidx >= 0 {
-				g := &t.ws.groups[gidx]
-				if widx := t.ws.findWrite(g, key); widx >= 0 {
-					staged := g.writes.At(widx)
-					if staged.op != WriteOpDelete {
-						vals[i] = scratch.copyValue(t.ws.slice(staged.value))
-						founds[i] = true
-					}
-					continue
+		if g != nil {
+			if staged, ok := t.ws.stagedVersion(g, key, fence); ok {
+				if staged.op != WriteOpDelete {
+					vals[i] = scratch.copyValue(t.ws.slice(staged.value))
+					founds[i] = true
 				}
+				continue
 			}
 		}
 		remoteIdx = append(remoteIdx, i)
@@ -2073,7 +2091,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	}
 	if batchReader == nil || len(remoteKeys) == 1 {
 		for j, idx := range remoteIdx {
-			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered)
+			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered, fence)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2103,7 +2121,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 			// ReadCut changed concurrently; fall back to Read so all keys observe the current cut.
 			t.mu.Unlock()
 			for j, idx := range remoteIdx {
-				val, found, rerr := t.readInto(ctx, groupID, remoteKeys[j], nil, covered)
+				val, found, rerr := t.readInto(ctx, groupID, remoteKeys[j], nil, covered, fence)
 				if rerr != nil {
 					return nil, nil, rerr
 				}
@@ -2157,7 +2175,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 
 		for _, j := range fallback {
 			idx := remoteIdx[j]
-			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered)
+			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered, fence)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2167,46 +2185,6 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		return vals, founds, nil
 	}
 }
-
-// ScanPrefix returns all live key-value pairs in groupID whose keys begin with
-// prefix, visible at the transaction's global MVCC ReadCut merged with own
-// staged writes, sorted by key. It pages through ScanPrefixPage, so the scan
-// is recorded as a read span, and every page goes through ReadBatchInto for
-// MVCC visibility, intent resolution and uncertainty restarts. Only the
-// returned rows are held in memory; callers that cannot hold the result
-// page with ScanPrefixPage themselves.
-func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix []byte) ([]KeyValue, error) {
-	var (
-		c       ScanCursor
-		scratch ScanScratch
-		results []KeyValue
-	)
-	for {
-		keys, done, err := t.ScanPrefixPage(ctx, groupID, prefix, &c, scanPrefixPageKeys, &scratch)
-		if err != nil {
-			return nil, err
-		}
-		if len(keys) > 0 {
-			vals, founds, err := t.ReadBatchInto(ctx, groupID, keys, &scratch)
-			if err != nil {
-				return nil, err
-			}
-			for i, key := range keys {
-				if founds[i] {
-					results = append(results, KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(vals[i])})
-				}
-			}
-		}
-		if done {
-			break
-		}
-	}
-	slices.SortFunc(results, func(a, b KeyValue) int { return bytes.Compare(a.Key, b.Key) })
-	return results, nil
-}
-
-// scanPrefixPageKeys is ScanPrefix's page size.
-const scanPrefixPageKeys = 1024
 
 // Put stages a key-value write on groupID within the active transaction.
 func (t *InteractiveTxn) Put(ctx context.Context, groupID uint64, key, value []byte) error {
@@ -2291,6 +2269,7 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 	next := stagedWrite{
 		op:     op,
 		active: true,
+		seq:    ws.logPos(),
 	}
 	var err error
 	if existed {
@@ -2407,6 +2386,9 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 			t.writeBytes -= cur.byteSize()
 		}
 	}
+	if ws.writeLog.Len() > sp.writeLogLen {
+		ws.logCuts = append(ws.logCuts, ws.logBase+sp.writeLogLen)
+	}
 	ws.writeLog.Truncate(sp.writeLogLen)
 
 	// Undo tracked reads back to sp.readLogLen.
@@ -2477,6 +2459,7 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	clear(ws.savepoints[idx:])
 	ws.savepoints = ws.savepoints[:idx]
 	if idx == 0 {
+		ws.logBase += ws.writeLog.Len()
 		ws.writeLog.Truncate(0)
 		ws.readLog.Truncate(0)
 	}

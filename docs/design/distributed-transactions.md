@@ -266,6 +266,61 @@ records concurrent guarded inserts as a history and checks it with
 `histcheck.CheckSerializable`, which looks for cycles in the direct
 serialization graph, including predicate anti-dependencies.
 
+### Statement scans and the write fence
+
+A cluster `UPDATE` or `DELETE` reads its table one page at a time and
+stages each matching row as soon as it reads it. It keeps only the
+current page, so its read side uses the same memory for any table size.
+FOREIGN KEY checks on the referenced table and the scans that find child
+rows for referential actions stream the same way. A parent check stops
+as soon as it has found every referenced key.
+
+A statement that writes the rows it is scanning must not see its own
+writes. Otherwise it updates a row twice or reads its new image (the
+Halloween problem). The transaction's staged writes have one write log,
+and a scan therefore fixes a fence when its first page is read: the
+length of that log at that moment. The scan then sees the write set as
+it was at the fence:
+
+- Each staged version records the log position that wrote it. The log
+  entry at that position holds the version it replaced. A fenced read
+  follows that chain back to the last version written before the fence,
+  usually in a single step. A version created after the fence hides
+  nothing, so the scan reads the committed row.
+- Staged rows are listed after the participant's keys. A group appends
+  its writes in log order, so the listing stops at the first write
+  created after the fence and never reaches rows the statement itself
+  inserted.
+- One fence covers every shard of the scan: `ScanCursor.NextGroup`
+  keeps it, and `Reset` starts a new scan with a new fence. Referential
+  actions that run after the last row start new scans, so they see the
+  statement's writes.
+- A rollback that cuts the write log below the fence fails the scan
+  instead of reading a write set that no longer holds what it fenced,
+  even after new writes regrow the log past the fence. The workspace
+  records each cut, and the scan checks the cuts made since its last
+  page.
+  `pgwire` closes portals opened after such a savepoint, so a suspended
+  portal never meets this error.
+
+The fence adds eight bytes to each staged write and to each write-log
+entry, and one integer per rollback that cut the log. A scan keeps two
+integers.
+
+Work that must see the whole statement still keeps what it needs, and
+only when the table has that feature: global index claims, which wait
+until every old entry is released so rows can swap unique values; new
+images for outgoing FOREIGN KEY checks; old and new images for
+referential actions and `AFTER ROW` triggers; and `RETURNING` rows.
+These stay on the heap and grow with the rows the statement changes,
+which for an unfiltered statement is every row.
+
+**Known limits:** `UPDATE` and `DELETE` with a join, a subquery, `ORDER
+BY` or `LIMIT`, `SELECT ... FOR UPDATE` and `MERGE` still load the tables
+they read into memory before they evaluate. They need a streaming or
+spilling executor, which they do not have yet. The per-statement images
+listed above do not spill to scratch files yet either.
+
 ## Limitations
 
 - Inside an explicit PostgreSQL transaction, an unsupported statement
@@ -302,6 +357,8 @@ serialization graph, including predicate anti-dependencies.
 | A stalled commit is push-aborted after its lease, and a commit survives the loss of its gateway. | `TestLiveRF3ReplicatedRecordPushAbortsStalledCommit`, `TestLiveRF3ReplicatedRecordCommitSurvivesGatewayLoss` |
 | A recovery pass that finds nothing to settle proposes nothing. | `TestLiveRF3ReplicatedRecordRecoveryIdleProposesNothing` |
 | An insert into a range another transaction scanned conflicts at commit, so the phantom write skew has no committed cycle. | `TestInteractivePhantomWriteSkewIsSerializable` and `TestInteractivePhantomWriteSkewConcurrentHistory` in [read_span_test.go](../../internal/distributedtxn/read_span_test.go) |
+| A scan fenced at its first page visits each row once and reads it as it was before the statement, while the statement rewrites, deletes and inserts rows between pages in the scanned group and in later ones. | `TestScanPrefixPageFenceHidesWritesStagedMidScan` and `TestScanPrefixPageFenceRollback` in [scan_fence_test.go](../../internal/distributedtxn/scan_fence_test.go) |
+| A cluster `UPDATE` or `DELETE` changes each row once across pages, and its read side does not grow with the table. | `TestDistributedTxStreamedUpdateDeleteTouchEachRowOnce` and `TestDistributedTxStreamedDMLReadSideMemory` in [distributed_tx_stream_dml_test.go](../../gateway/distributed_tx_stream_dml_test.go) |
 | The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 
 ## Source map

@@ -888,26 +888,34 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 		if err != nil {
 			return fmt.Errorf("%w: invalid referenced columns on table %q: %v", sqldriver.ErrForeignKeyViolation, fk.RefTable, err)
 		}
-		parentRows, scanErr := s.scanTable(ctx, snap, fk.RefTable)
-		if scanErr != nil {
+		// Stream the parent table, crossing off each referenced tuple as it
+		// is found, and stop once none is missing.
+		missing := make(map[string]struct{}, len(distinct))
+		for _, key := range distinct {
+			missing[key] = struct{}{}
+		}
+		scanErr := s.forEachTableRow(ctx, snap, fk.RefTable, func(row distributedCandidateRow) error {
+			tup, ok, extErr := extractScalarTuple(row.doc, refPtrs)
+			if extErr != nil || !ok {
+				return nil
+			}
+			if key, kErr := canonicalScalarTupleKey(tup); kErr == nil {
+				delete(missing, key)
+				if len(missing) == 0 {
+					return errStopTableScan
+				}
+			}
+			return nil
+		})
+		if scanErr != nil && !errors.Is(scanErr, errStopTableScan) {
 			var catErr *CatalogError
 			if errors.As(scanErr, &catErr) || isCatalogTableNotFound(scanErr) {
 				return fmt.Errorf("%w: referenced table %q: %v", sqldriver.ErrForeignKeyViolation, fk.RefTable, scanErr)
 			}
 			return scanErr
 		}
-		found := make(map[string]struct{}, len(parentRows))
-		for _, row := range parentRows {
-			tup, ok, extErr := extractScalarTuple(row.doc, refPtrs)
-			if extErr != nil || !ok {
-				continue
-			}
-			if key, kErr := canonicalScalarTupleKey(tup); kErr == nil {
-				found[key] = struct{}{}
-			}
-		}
 		for i, key := range distinct {
-			if _, ok := found[key]; !ok {
+			if _, ok := missing[key]; ok {
 				return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
 					sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, formatScalarTuple(tuples[i]))
 			}
@@ -959,24 +967,25 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		if err != nil {
 			return err
 		}
-		childPKPtrs, childPKCols, childMaxDoc := s.tableMeta(snap, ref.childTable)
-		candidates, err := s.selectDMLCandidates(ctx, snap, ref.childTable, childPKPtrs, childPKCols, nil, nil)
-		if err != nil {
-			return err
-		}
+		childPKPtrs, _, childMaxDoc := s.tableMeta(snap, ref.childTable)
+		// One streamed pass over the child table per statement; only the
+		// referencing rows are kept.
 		var matched []distributedCandidateRow
-		for _, row := range candidates {
+		if err := s.forEachTableRow(ctx, snap, ref.childTable, func(row distributedCandidateRow) error {
 			tup, found, extErr := extractScalarTuple(row.doc, childPtrs)
 			if extErr != nil || !found {
-				continue
+				return nil
 			}
 			key, kErr := canonicalScalarTupleKey(tup)
 			if kErr != nil {
-				continue
+				return nil
 			}
 			if _, hit := deletedSet[key]; hit {
-				matched = append(matched, row)
+				matched = append(matched, row.clone())
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		if len(matched) == 0 {
 			continue
@@ -1139,28 +1148,27 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		if err != nil {
 			return err
 		}
-		childPKPtrs, childPKCols, childMaxDoc := s.tableMeta(snap, ref.childTable)
-		candidates, err := s.selectDMLCandidates(ctx, snap, ref.childTable, childPKPtrs, childPKCols, nil, nil)
-		if err != nil {
-			return err
-		}
+		childPKPtrs, _, childMaxDoc := s.tableMeta(snap, ref.childTable)
 		type matchedChildUpdate struct {
 			row    distributedCandidateRow
 			change parentRefChange
 		}
 		var matched []matchedChildUpdate
-		for _, row := range candidates {
+		if err := s.forEachTableRow(ctx, snap, ref.childTable, func(row distributedCandidateRow) error {
 			tup, found, extErr := extractScalarTuple(row.doc, childPtrs)
 			if extErr != nil || !found {
-				continue
+				return nil
 			}
 			key, kErr := canonicalScalarTupleKey(tup)
 			if kErr != nil {
-				continue
+				return nil
 			}
 			if change, hit := changes[key]; hit {
-				matched = append(matched, matchedChildUpdate{row: row, change: change})
+				matched = append(matched, matchedChildUpdate{row: row.clone(), change: change})
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		if len(matched) == 0 {
 			continue
