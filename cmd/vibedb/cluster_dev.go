@@ -39,6 +39,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/loopbackport"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -161,20 +162,28 @@ func newDevReadAuthority(enabled bool) *devReadAuthority {
 	if !enabled {
 		return nil
 	}
+	return devAuthorityForVersion(raftauthority.RF3PolicyVersion)
+}
+
+func devAuthorityForVersion(version uint32) *devReadAuthority {
+	grant := raftauthority.RF3GrantMillis(version)
+	if grant == 0 {
+		return nil
+	}
 	return &devReadAuthority{
-		Enabled: true, FeatureVersion: 1, PolicyVersion: 1,
-		MaxGrantMillis: 5000, ClockRatePPM: 100000, RoundingMarginMillis: 1,
+		Enabled: true, FeatureVersion: 1, PolicyVersion: version,
+		MaxGrantMillis: grant, ClockRatePPM: 100000, RoundingMarginMillis: 1,
 		Voters: []uint64{1, 2, 3},
 		Capabilities: []devReadAuthorityCapability{
-			{MemberID: 1, PolicyVersion: 1, Enabled: true},
-			{MemberID: 2, PolicyVersion: 1, Enabled: true},
-			{MemberID: 3, PolicyVersion: 1, Enabled: true},
+			{MemberID: 1, PolicyVersion: version, Enabled: true},
+			{MemberID: 2, PolicyVersion: version, Enabled: true},
+			{MemberID: 3, PolicyVersion: version, Enabled: true},
 		},
 	}
 }
 
 func validDevReadAuthority(config devReadAuthority) bool {
-	want := newDevReadAuthority(true)
+	want := devAuthorityForVersion(config.PolicyVersion)
 	if want == nil || config.Enabled != want.Enabled || config.FeatureVersion != want.FeatureVersion ||
 		config.PolicyVersion != want.PolicyVersion || config.MaxGrantMillis != want.MaxGrantMillis ||
 		config.ClockRatePPM != want.ClockRatePPM || config.RoundingMarginMillis != want.RoundingMarginMillis ||

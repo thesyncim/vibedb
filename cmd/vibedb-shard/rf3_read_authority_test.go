@@ -16,6 +16,9 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+const rf3ReadAuthorityPolicyVersion = raftauthority.RF3PolicyVersion
+const rf3ReadAuthorityMaxGrant = 500 * time.Millisecond
+
 func testRF3ReadAuthorityConfig() *rf3ManifestReadAuthority {
 	return &rf3ManifestReadAuthority{
 		Enabled: true, FeatureVersion: rf3ReadAuthorityFeatureVersion,
@@ -384,5 +387,45 @@ func TestRF3ReadAuthorityIncarnationCacheExpiresWithCheckedClock(t *testing.T) {
 	rawClock.Set(5 * time.Second)
 	if incarnation, ok, err := cache.Lookup(group, 2); !errors.Is(err, raftauthority.ErrClockRollback) || ok || incarnation != 0 {
 		t.Fatalf("Lookup on clock rollback = (%d, %v, %v), want (0, false, ErrClockRollback)", incarnation, ok, err)
+	}
+}
+
+func TestRF3ReadAuthorityVersionedPromises(t *testing.T) {
+	config := testRF3ReadAuthorityConfig()
+	fresh, err := config.rf3Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	usable, err := fresh.UsableDuration()
+	if err != nil || usable != 408090909*time.Nanosecond {
+		t.Fatalf("usable %s %v", usable, err)
+	}
+	quarantine, err := fresh.QuarantineDuration()
+	if err != nil || quarantine != 612111112*time.Nanosecond {
+		t.Fatalf("quarantine %s %v", quarantine, err)
+	}
+	config.PolicyVersion = 1
+	for i := range config.Capabilities {
+		config.Capabilities[i].PolicyVersion = 1
+	}
+	if _, err := config.rf3Policy(); err == nil {
+		t.Fatal("shortened legacy promise accepted")
+	}
+	config.MaxGrantMillis = 5000
+	legacy, err := config.rf3Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]raftauthority.ReadAuthorityPolicy{{legacy, fresh}, {fresh, legacy}} {
+		root := t.TempDir()
+		if err := ensureRF3ReadAuthorityState(root, pair[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureRF3ReadAuthorityState(root, pair[1]); !errors.Is(err, errRF3ReadAuthorityDowngrade) {
+			t.Fatalf("policy change accepted: %v", err)
+		}
+		if err := ensureRF3ReadAuthorityState(root, pair[0]); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -895,6 +895,21 @@ The client uses a file-backed queue and bitmap with scan pages enabled.
 The timer starts after preparation, initial stream access and page
 buffer reservation. Peak memory includes setup.
 
+## Read authority overhead
+
+Run `go test ./internal/raftauthority ./internal/raftservice -run '^$' -bench 'BenchmarkAuthorityRenewal|BenchmarkLinearizablePointReadCutAuthorityFastInto4KiB' -benchmem -count=3`.
+On an M4 Max with two Go processors, median local renewal took 1.27 µs
+and a 4 KiB read under an existing authority token took 188 ns. Both
+reported 0 B/op and 0 allocs/op. The renewal fixture grants two votes
+in process. The read fixture copies from a fixed buffer and checks the
+fence without retaining per-read history. Neither measures network or
+storage latency.
+
+The leader can start renewal after three quarters of its usable window.
+Under continuous demand that threshold falls from about 3.07 s to 306 ms
+with [policy 2](../design/reads-and-time.md#read-authority). Budget for
+more renewal traffic when comparing healthy reads with failover speed.
+
 ## Election during discovery
 
 `BenchmarkDiscoveryDuringElection` in `./gateway` holds one probe open

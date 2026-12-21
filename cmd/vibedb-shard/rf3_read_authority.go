@@ -25,8 +25,6 @@ import (
 
 const (
 	rf3ReadAuthorityFeatureVersion = uint32(1)
-	rf3ReadAuthorityPolicyVersion  = uint32(1)
-	rf3ReadAuthorityMaxGrant       = 5 * time.Second
 	rf3ReadAuthorityClockRatePPM   = uint32(100_000)
 	rf3ReadAuthorityMargin         = time.Millisecond
 	rf3ReadAuthorityMarkerBytes    = 8 << 10
@@ -67,7 +65,6 @@ func (config *rf3ManifestReadAuthority) rf3Policy() (raftauthority.ReadAuthority
 		return raftauthority.ReadAuthorityPolicy{}, nil
 	}
 	if !config.Enabled || config.FeatureVersion != rf3ReadAuthorityFeatureVersion ||
-		config.PolicyVersion != rf3ReadAuthorityPolicyVersion ||
 		config.MaxGrantMillis == 0 || config.RoundingMarginMillis == 0 {
 		return raftauthority.ReadAuthorityPolicy{}, errRF3ReadAuthority
 	}
@@ -75,11 +72,10 @@ func (config *rf3ManifestReadAuthority) rf3Policy() (raftauthority.ReadAuthority
 		config.RoundingMarginMillis > uint64((24*time.Hour)/time.Millisecond) {
 		return raftauthority.ReadAuthorityPolicy{}, errRF3ReadAuthority
 	}
-	if config.MaxGrantMillis != uint64(rf3ReadAuthorityMaxGrant/time.Millisecond) ||
+	if config.MaxGrantMillis != raftauthority.RF3GrantMillis(config.PolicyVersion) ||
 		config.ClockRatePPM != rf3ReadAuthorityClockRatePPM ||
 		config.RoundingMarginMillis != uint64(rf3ReadAuthorityMargin/time.Millisecond) {
-		// Feature version 1 has one qualified deployment contract. A future
-		// contract must use a new policy version and an explicit migration.
+		// The version fixes the grant, drift and margin as one contract.
 		return raftauthority.ReadAuthorityPolicy{}, errRF3ReadAuthority
 	}
 	policy := raftauthority.ReadAuthorityPolicy{
@@ -476,16 +472,16 @@ const (
 // responses. Runtime callbacks are read-only and never dial or call an Owner;
 // a miss simply keeps ReadIndex as the safe path.
 type rf3ReadAuthorityIncarnationCache struct {
-	mu             sync.RWMutex
-	values         map[rf3ReadAuthorityCacheKey]rf3ReadAuthorityCacheValue
-	targets        map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityProbeTarget
-	registrations  map[uint64]rf3ReadAuthorityRegistration
-	groups         map[raftmember.GroupKey]uint64
-	nodeAddresses  map[rafttransport.NodeID]string
-	localNode      rafttransport.NodeID
-	nextGeneration uint64
-	closed         bool
-	connections    map[rafttransport.NodeID]*rf3ReadAuthorityProbeConnection
+	mu               sync.RWMutex
+	values           map[rf3ReadAuthorityCacheKey]rf3ReadAuthorityCacheValue
+	targets          map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityProbeTarget
+	registrations    map[uint64]rf3ReadAuthorityRegistration
+	groups           map[raftmember.GroupKey]uint64
+	nodeAddresses    map[rafttransport.NodeID]string
+	localNode        rafttransport.NodeID
+	nextGeneration   uint64
+	closed           bool
+	connections      map[rafttransport.NodeID]*rf3ReadAuthorityProbeConnection
 	profile          *rafttransport.PeerTLS
 	authority        serviceauthz.Authority
 	ttl              time.Duration

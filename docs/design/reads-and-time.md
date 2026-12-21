@@ -221,12 +221,24 @@ sequenceDiagram
     H->>H: serve locally until StartAt + D·(1-ρ)/(1+ρ) - margin
 ```
 
-Fresh Linux RF3 clusters use a five-second promise, 10% drift bound
-and one-millisecond margin. That leaves about 4.09 seconds of usable
-authority and a restart quarantine of about 6.11 seconds. A crash can
-delay election by the remaining promise, up to five seconds. An
-elapsed-clock rollback disables authority for that owner. Other
-platforms use `ReadIndex`.
+Fresh physical RF3 clusters on qualified Linux hosts use policy 2.
+Both versions assume a 10% clock-rate bound and a one-millisecond margin.
+
+| Policy | Voter promise | Usable authority | Restart quarantine |
+| --- | ---: | ---: | ---: |
+| 1 (retained) | 5 s | 4.089 s | 6.113 s |
+| 2 (fresh) | 500 ms | 408 ms | 612.12 ms |
+
+Usable times are rounded down and quarantine times up. After a crash,
+voters wait out any live promise before participating in an election.
+Election, network and client retry time add to that wait. Shorter grants
+require more frequent renewal during sustained reads. If authority expires,
+the leader needs a fresh proof or a quorum read through `ReadIndex`.
+
+Restart with the recorded policy. Editing the grant or version in a
+manifest invalidates the voter marker. Older binaries that only understand
+policy 1 cannot serve policy 2. Clock rollback disables authority for that
+owner. Platforms without a qualified elapsed clock use `ReadIndex`.
 
 ### Leadership transfer
 

@@ -861,11 +861,17 @@ func (h *concurrentAuthorityBenchHost) TryValidateReadAuthorityToken(
 func newConcurrentAuthorityFastCut(
 	t testing.TB,
 	payload []byte,
-) (*readAuthorityOwnerFixture, *LinearizablePointReadCut) {
+) (*readAuthorityOwnerFixture, *LinearizablePointReadCut, *zeroAllocAuthorityPointSource) {
 	t.Helper()
 	fixture := newReadAuthorityOwnerFixture(t)
 	fixture.owner.host = &concurrentAuthorityBenchHost{authorityTestHost: fixture.host}
-	fixture.source.point.Value = payload
+	// The general test source appends every minimum index to a trace.
+	// Keep that unbounded test history out of the measured read path.
+	src := &zeroAllocAuthorityPointSource{result: fixture.source.point}
+	src.result.Value = payload
+	member := fixture.owner.members[fixture.group]
+	member.read = src
+	fixture.owner.members[fixture.group] = member
 	var cut LinearizablePointReadCut
 	if err := fixture.owner.ReadLinearizablePointInto(t.Context(), LinearizablePointReadRequest{
 		Fence: fixture.fence, Capability: serviceauthz.CapabilityDataRead,
@@ -879,7 +885,7 @@ func newConcurrentAuthorityFastCut(
 		fixture.close()
 		t.Fatal("expected authorityFast cut")
 	}
-	return &fixture, &cut
+	return &fixture, &cut, src
 }
 
 func BenchmarkLinearizablePointReadCutAuthorityFastInto4KiB(b *testing.B) {
@@ -887,7 +893,7 @@ func BenchmarkLinearizablePointReadCutAuthorityFastInto4KiB(b *testing.B) {
 	for i := range payload {
 		payload[i] = byte('a' + i%26)
 	}
-	fixture, cut := newConcurrentAuthorityFastCut(b, payload)
+	fixture, cut, _ := newConcurrentAuthorityFastCut(b, payload)
 	defer func() {
 		_ = cut.Close()
 		fixture.close()
@@ -938,28 +944,8 @@ func TestLinearizablePointReadCutAuthorityFastScratchReuseAndFailureSafety(t *te
 	for i := range payload {
 		payload[i] = byte('A' + i%26)
 	}
-	fixture := newReadAuthorityOwnerFixture(t)
+	fixture, cut, src := newConcurrentAuthorityFastCut(t, payload)
 	defer fixture.close()
-
-	src := &zeroAllocAuthorityPointSource{
-		result: replicatedstate.PointReadResult{
-			Fence: testLinearizablePointSnapshotFence(fixture.fence, 19),
-			Found: true,
-			Value: payload,
-		},
-	}
-	member := fixture.owner.members[fixture.group]
-	member.read = src
-	fixture.owner.members[fixture.group] = member
-	fixture.owner.host = &concurrentAuthorityBenchHost{authorityTestHost: fixture.host}
-
-	var cut LinearizablePointReadCut
-	if err := fixture.owner.ReadLinearizablePointInto(t.Context(), LinearizablePointReadRequest{
-		Fence: fixture.fence, Capability: serviceauthz.CapabilityDataRead,
-	}, &cut); err != nil {
-		t.Fatalf("ReadLinearizablePointInto: %v", err)
-	}
-	<-fixture.handled
 	defer func() { _ = cut.Close() }()
 
 	ctx := t.Context()

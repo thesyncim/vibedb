@@ -128,9 +128,9 @@ grant on Linux's suspend-aware clock. In the authority case, look for
 `validated authority read` before isolation and after each of two failovers.
 The test requires the leader's successful authority counter to increase
 and the returned index to cover the last acknowledged write. It also
-checks that the isolated former leader refuses the read. The shorter
-test grant affects election time. Do not extrapolate these timings to
-a cluster using five-second grants.
+checks that the isolated former leader refuses the read. The test grant differs from both deployed
+[grant durations](../design/reads-and-time.md). Compare election times
+only across runs using the same policy.
 
 Six `guest-graph` jobs measure [repeated routes, filter changes and fresh searches](../benchmarks/README.md#compare-the-airport-trip)
 on healthy guests with the same two read policies. Use the partition

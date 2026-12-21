@@ -38,9 +38,10 @@ Two reachable voters out of three can elect a leader and commit. At
 two, the group cannot tolerate another failure. Below two, restore
 quorum or restore a backup. Never manufacture membership. The
 [quorum table](node-failure.md#quorum-impact) gives the action for each
-count. With read authority enabled, a leader crash can delay election by
-up to five seconds, the longest grant a leader can hold, while promises
-expire.
+count. With read authority enabled, the remaining voter promise can
+delay election by up to 500 ms on fresh clusters or five seconds on
+[policy 1 clusters](../design/reads-and-time.md). Restarting preserves the
+recorded policy.
 
 Every group runs with pre-vote and quorum checks on, so a partitioned
 voter cannot force an election and a leader that loses its majority steps

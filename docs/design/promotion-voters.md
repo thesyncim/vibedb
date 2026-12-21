@@ -436,5 +436,14 @@ It never uses this signal to cancel a proposal.
 
 To isolate that case, run `go test ./gateway -run TestLeaderHedgeRespectsShorterCallerDeadline`.
 The test freezes the former leader and elects its successor before the
-read. In Docker, where election and network recovery overlap, post-removal
-reads can still take about five seconds.
+read. The [read authority policy](reads-and-time.md#read-authority) also
+affects when voters can elect a successor.
+
+In four Linux arm64 Docker runs per policy, the slowest source read
+after candidate removal took 5.03 s with policy 1 and 1.56 s with policy 2.
+Each set alternated delayed checkpoint and delayed release twice.
+The removed candidate does not always lead the data group. In a separate
+traced policy 2 run, both survivors initially named the removed leader,
+then voter 3 won a new term about 282 ms after the first survivor read
+started. The read completed in 358 ms. These are observations on one
+Docker host, not a bound on recovery across machines.

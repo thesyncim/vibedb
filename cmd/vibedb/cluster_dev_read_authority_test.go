@@ -352,3 +352,20 @@ func TestDevPhysicalReadAuthorityManifestReconciliationSupportsMultipleTables(t 
 		})
 	}
 }
+
+func TestDevReadAuthorityRetainsOriginalGrant(t *testing.T) {
+	useDevReadAuthorityClock(t, func() (raftauthority.ElapsedClock, error) { return devReadAuthorityTestClock{}, nil })
+	config := newDevReadAuthority(true)
+	if config.PolicyVersion != 2 || config.MaxGrantMillis != 500 {
+		t.Fatalf("fresh policy: %+v", config)
+	}
+	old := devAuthorityForVersion(1)
+	retained := &devClusterManifest{ReadAuthority: old}
+	if _, err := resolveDevReadAuthority(devClusterOptions{}, retained); err != nil || old.MaxGrantMillis != 5000 || retained.ReadAuthority != old {
+		t.Fatalf("retained policy: %+v %v", retained.ReadAuthority, err)
+	}
+	old.MaxGrantMillis = 500
+	if validDevReadAuthority(*old) {
+		t.Fatal("shortened v1 promise accepted")
+	}
+}
