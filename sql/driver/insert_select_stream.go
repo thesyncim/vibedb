@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -20,6 +21,9 @@ const insertStreamMark = "\x00vibedb_insert_stream"
 // insertSelectStreaming lets tests pin the statement-local path, which still
 // serves statements that cannot stream.
 var insertSelectStreaming = true
+
+// insertSelectStreamed counts streamed statements, for tests.
+var insertSelectStreamed atomic.Int64
 
 // insertSelectStream pages an INSERT ... SELECT source through the same
 // producers as a procedure cursor and writes each row straight into the
@@ -38,6 +42,8 @@ type insertSelectStream struct {
 	row         int
 	affected    int64
 	cancellable bool
+	placement   *placementBinding
+	route       insertPreflightState
 }
 
 // insertSelectPageStmt returns the source as a SELECT statement the paged
@@ -82,10 +88,10 @@ func insertSelectStreamSourceShape(c *conn, target string, plan *insertSelectPla
 }
 
 // insertSelectStreamable reports whether this INSERT ... SELECT can stream
-// into the transaction. Statements whose checks need every row at once
-// (unique and exclusion constraints, foreign keys, triggers, RETURNING,
-// ON CONFLICT DO UPDATE) and targets whose write set cannot spill keep the
-// statement-local path.
+// into the transaction. Unique, exclusion and foreign key constraints are
+// checked once the source is drained (validateStreamedConstraints). Triggers,
+// RETURNING, ON CONFLICT DO UPDATE and targets whose write set cannot spill
+// keep the statement-local path.
 func (t *tx) insertSelectStreamable(
 	statement *query.DMLStatement,
 	prepared *stmt,
@@ -96,19 +102,15 @@ func (t *tx) insertSelectStreamable(
 	if !insertSelectStreaming || prepared == nil || prepared.insertSource == nil || returning != nil || actionMeta != nil ||
 		!txSpillSupported || t.ddl != nil || len(t.savepoints) >= maxSavepointFrames ||
 		state == nil || state.incarnation == nil || state.readCut != nil || state.pointBacked ||
-		!stagedCommitEligible(state.incarnation) || len(state.uniqueIndexes) != 0 {
+		!stagedCommitEligible(state.incarnation) {
 		return false
 	}
 	insert := statement.Tree().Insert
 	meta := state.incarnation.meta
-	if insert == nil || insert.OnConflictUpdate != nil || meta == nil || len(meta.ForeignKeys) != 0 ||
-		hasTriggerActions(meta) || t.conn.clusterBinding(insert.Table) != nil {
+	if insert == nil || insert.OnConflictUpdate != nil || meta == nil || hasTriggerActions(meta) {
 		return false
 	}
 	if target, err := resolveInsertConflictTarget(statement.SQL(), insert, meta); err != nil || target != nil {
-		return false
-	}
-	if d := t.conn.db; d.rangeIdx != nil && d.rangeIdx.hasExcludes(insert.Table) {
 		return false
 	}
 	plan := prepared.insertSource
@@ -140,6 +142,7 @@ func (t *tx) streamInsertSelect(
 	if err := t.savepoint(insertStreamMark); err != nil {
 		return 0, err
 	}
+	insertSelectStreamed.Add(1)
 	defer func() { err = finishStatementMark(t, insertStreamMark, err) }()
 	frame := &t.savepoints[len(t.savepoints)-1]
 	c := t.conn
@@ -153,13 +156,14 @@ func (t *tx) streamInsertSelect(
 		mark: frame.tables[state.name], rowDoc: s.rowDoc[:0],
 		budget:      insertSelectIntermediateBudget{limit: -1},
 		cancellable: ctx.Done() != nil,
+		placement:   c.clusterBinding(statement.Tree().Insert.Table),
 	}
 	defer func() {
 		rowDoc := s.rowDoc
 		if cap(rowDoc) > 64<<10 {
 			rowDoc = nil
 		}
-		*s = insertSelectStream{rowDoc: rowDoc[:0]}
+		*s = insertSelectStream{rowDoc: rowDoc[:0], route: insertPreflightState{text: s.route.text[:0]}}
 		c.resetInsertKeyRaw()
 	}()
 	if s.mark == nil {
@@ -180,7 +184,47 @@ func (t *tx) streamInsertSelect(
 	if err != nil {
 		return 0, err
 	}
+	if err := t.validateStreamedConstraints(ctx, state, s.mark); err != nil {
+		return 0, err
+	}
 	return s.affected, nil
+}
+
+// validateStreamedConstraints checks, once a streamed statement's rows are
+// all in the write set, the constraints that need every row: unique and
+// exclusion constraints and outgoing foreign keys. Each check sorts the
+// statement's rows externally, so memory stays bounded. A failure rolls the
+// statement back to mark.
+func (t *tx) validateStreamedConstraints(ctx context.Context, state *txTable, mark *savepointTableMark) error {
+	c := t.conn
+	meta := state.incarnation.meta
+	spillLimit := c.exec.Options.SpillBytes
+	if len(state.uniqueIndexes) != 0 {
+		snap := state.snapshot
+		if state.truncated {
+			snap = nil
+		}
+		if err := validateUniqueRun(ctx, &uniqueRunScope{
+			state: state, indexes: state.uniqueIndexes, table: state.incarnation,
+			snap: snap, mark: mark, sorter: &c.ingestSort, spillLimit: spillLimit,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := c.db.validateTxExcludeLocked(state.name, state, nil); err != nil {
+		return err
+	}
+	if len(meta.ForeignKeys) != 0 {
+		c.db.mu.RLock()
+		plan := newFKMutationPlan(c.db, t, c.exprEnv(&c.seqSession))
+		err := validateForeignKeyRun(ctx, plan, state.name, meta, &state.writes, mark, &c.ingestSort, spillLimit)
+		plan.close()
+		c.db.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func finishStatementMark(t *tx, name string, err error) error {
@@ -219,6 +263,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		}
 		document = cell.Payload()
 	}
+	row := s.row
 	s.row++
 	document, err := applyColumnDefaultsAndIdentity(
 		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(&c.seqSession),
@@ -228,6 +273,11 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	}
 	if err := validateAfterBeforeRow(s.meta, document, c.sqlClock()); err != nil {
 		return err
+	}
+	if s.placement != nil {
+		if err := s.route.add(s.placement, document, row); err != nil {
+			return err
+		}
 	}
 	s.budget.used = 0
 	if err := validateDocumentWithIntermediateBudget(
@@ -336,11 +386,7 @@ func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) b
 	insert := m.Tree().Insert
 	t := d.tables[m.Table()]
 	if insert == nil || insert.OnConflictUpdate != nil || t == nil || t.meta == nil ||
-		!stagedCommitEligible(t) || len(t.meta.ForeignKeys) != 0 ||
-		len(cloneUniqueIndexMeta(t.meta.Indexes)) != 0 || c.clusterBinding(m.Table()) != nil {
-		return false
-	}
-	if d.rangeIdx != nil && d.rangeIdx.hasExcludes(m.Table()) {
+		!stagedCommitEligible(t) || hasTriggerActions(t.meta) {
 		return false
 	}
 	return insertSelectStreamSourceShape(c, m.Table(), prepared.insertSource)
