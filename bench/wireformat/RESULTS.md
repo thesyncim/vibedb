@@ -8,6 +8,7 @@ with load average 54-170, so compare rows of one run, not runs.
 - JSON rows: the shard result grammar of today (null flag, length, JSON spelling per cell) and the gateway's per-cell parse.
 - colwire: internal/colwire. Encode takes the query cells a shard cursor yields. "cells" builds a result cell per value; "views" reads every value through the typed views.
 - Arrow IPC (arrow/go v15) and ClickHouse Native (ch-go v0.74, block codec) get already-typed Go values. Their natural types are int64, decimal(18,2), timestamp seconds, bool, dictionary/LowCardinality strings for few distinct values, and strings. Decode reads every value through their accessors.
+- jsondoc was measured in a later run than the other shapes, at load average about 170. Arrow and ClickHouse carry the documents as strings. colwire+shred (Options.Shred) splits them into nested columns; its views read those columns as typed vectors, and its cells render each document back to text.
 - B/row covers one batch. It includes Arrow's schema message, and no format's column names.
 
 | shape | format | B/row | enc cpu-ns/row | dec cpu-ns/row | enc allocs | dec allocs |
@@ -62,13 +63,17 @@ with load average 54-170, so compare rows of one run, not runs.
 | lowcard    | arrow ipc+zstd       |    1.42 |    570.4 |     56.9 |   8463 |    180 |
 | lowcard    | clickhouse+lz4       |    1.99 |     34.5 |     33.4 |      0 |   8205 |
 | lowcard    | clickhouse+zstd      |    0.90 |     47.9 |     97.2 |      0 |   8228 |
-| jsondoc    | json rows (today)    |  127.20 |     19.1 |    125.7 |      0 |      0 |
-| jsondoc    | colwire (cells)      |  105.48 |     68.7 |     24.1 |      0 |      0 |
-| jsondoc    | colwire (views)      |  105.48 |     69.8 |     21.7 |      0 |      0 |
-| jsondoc    | colwire+lz4 (cells)  |   32.07 |    246.1 |     38.0 |      0 |      0 |
-| jsondoc    | colwire+lz4 (views)  |   32.07 |    232.0 |     36.0 |      0 |      0 |
-| jsondoc    | arrow ipc            |  118.66 |    185.5 |     81.6 |   4263 |    103 |
-| jsondoc    | arrow ipc+lz4        |   41.91 |    367.2 |     94.8 |   4297 |    129 |
-| jsondoc    | arrow ipc+zstd       |   26.09 |   1547.3 |    633.3 |   4353 |    162 |
-| jsondoc    | clickhouse+lz4       |   37.85 |    249.7 |     92.1 |      0 |   4110 |
-| jsondoc    | clickhouse+zstd      |   23.74 |    489.9 |    213.3 |      0 |   4135 |
+| jsondoc    | json rows (today)    |  127.20 |     38.1 |    199.9 |      0 |      0 |
+| jsondoc    | colwire (cells)      |  105.48 |    123.6 |     38.1 |      0 |      0 |
+| jsondoc    | colwire (views)      |  105.48 |    114.8 |     37.0 |      0 |      0 |
+| jsondoc    | colwire+lz4 (cells)  |   32.07 |    431.5 |     68.7 |      0 |      0 |
+| jsondoc    | colwire+lz4 (views)  |   32.07 |    425.3 |     56.8 |      0 |      0 |
+| jsondoc    | colwire+shred (cells) |    8.59 |    732.4 |    251.3 |      0 |      0 |
+| jsondoc    | colwire+shred (views) |    8.59 |    712.2 |     56.9 |      0 |      0 |
+| jsondoc    | colwire+shred+lz4 (cells) |    8.59 |    718.3 |    241.3 |      0 |      0 |
+| jsondoc    | colwire+shred+lz4 (views) |    8.59 |    664.0 |     52.1 |      0 |      0 |
+| jsondoc    | arrow ipc            |  118.66 |    229.2 |    124.4 |   4263 |    103 |
+| jsondoc    | arrow ipc+lz4        |   41.91 |    569.8 |    139.5 |   4297 |    129 |
+| jsondoc    | arrow ipc+zstd       |   26.09 |   2969.0 |    901.3 |   4353 |    162 |
+| jsondoc    | clickhouse+lz4       |   37.85 |    432.2 |    253.9 |      0 |   4110 |
+| jsondoc    | clickhouse+zstd      |   23.74 |   1102.9 |    413.1 |      0 |   4134 |

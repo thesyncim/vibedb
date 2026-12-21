@@ -69,9 +69,9 @@ func validValue(b []byte, depth int) bool {
 		}
 		return validString(b[1+k:])
 	case tagArray:
-		return validArrayWith(b, nil, depth)
+		return validArray(b, depth)
 	case tagObject:
-		return validObjectWith(b, nil, depth)
+		return validObject(b, depth)
 	}
 	return false
 }
@@ -137,7 +137,7 @@ func validDecimal(b []byte) bool {
 	return true
 }
 
-func validArrayWith(b []byte, d *Dict, depth int) bool {
+func validArray(b []byte, depth int) bool {
 	if depth <= 0 {
 		return false
 	}
@@ -165,7 +165,7 @@ func validArrayWith(b []byte, d *Dict, depth int) bool {
 		if end <= prev || end > size {
 			return false
 		}
-		if !validKeyedValue(b[data+prev:data+end], d, depth-1) {
+		if !validValue(b[data+prev:data+end], depth-1) {
 			return false
 		}
 		prev = end
@@ -173,7 +173,7 @@ func validArrayWith(b []byte, d *Dict, depth int) bool {
 	return prev == size
 }
 
-func validObjectWith(b []byte, d *Dict, depth int) bool {
+func validObject(b []byte, depth int) bool {
 	if depth <= 0 {
 		return false
 	}
@@ -215,7 +215,7 @@ func validObjectWith(b []byte, d *Dict, depth int) bool {
 		if !validString(key) || (i > 0 && keyCompare(prevKey, key) >= 0) {
 			return false
 		}
-		if !validKeyedValue(b[vals+vprev:vals+vend], d, depth-1) {
+		if !validValue(b[vals+vprev:vals+vend], depth-1) {
 			return false
 		}
 		prevKey, kprev, vprev = key, kend, vend

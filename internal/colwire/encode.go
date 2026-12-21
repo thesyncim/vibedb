@@ -30,16 +30,17 @@
 //	                    laid out as plain, vector of codes
 //	          template: u8 length, template bytes, u8 chunk count, then per
 //	                    chunk u8 digit count and vector of chunk values
-//	spelled = vector of lengths, section of JSON spellings (numbers and
-//	          strings the typed sets cannot hold exactly)
-//	json    = vector of lengths, section of JSON object/array values
+//	spelled = vector of lengths, section of JSON spellings (values the
+//	          typed sets cannot hold exactly)
+//	json    = node of shredded object/array values (see appendNode), or
+//	          their text: u8 2, vector of lengths, section
 //
-//	vector  = u8 mode, then FOR (varint base, u8 width, packed offsets),
+//	vector  = u8 mode, then FOR (mode 0-64 is the width: varint base, packed offsets),
 //	          delta (varint first, varint min step, u8 width, packed steps),
 //	          or RLE (uvarint runs, plain vector of values, plain vector of
 //	          run lengths minus one)
-//	section = u8 mode (0 stored, 1 LZ4), uvarint length, [uvarint stored
-//	          length], bytes
+//	section = u8 mode (0 stored, 1 LZ4), [uvarint compressed length], bytes;
+//	          the uncompressed length follows from the vectors before it
 //
 // Plain strings keep one quote between neighbours, so every string's exact
 // JSON spelling, quotes included, is a view of the received buffer. Template
@@ -94,20 +95,20 @@ const (
 // ErrCorrupt reports a batch that does not follow the format.
 var ErrCorrupt = errors.New("colwire: malformed batch")
 
-// JSONCodec maps object and array cells to the bytes their column carries and
-// back. A nil codec keeps each value's exact JSON spelling.
-type JSONCodec interface {
-	AppendWire(dst []byte, cell query.Cell) []byte
-	Cell(wire []byte) (query.Cell, error)
-}
-
 // Options selects optional encodings.
 type Options struct {
 	// LZ4 compresses a string, spelled, or JSON section of at least 256 bytes
 	// when that saves an eighth of it. It trades encode time for bytes.
 	LZ4 bool
-	// JSON encodes object and array values; nil keeps their JSON spelling.
-	JSON JSONCodec
+	// Shred splits object and array values into nested columns where that is
+	// smaller than their JSON text. It trades encode time, a parse per value,
+	// for bytes and for reading paths as typed columns. Without it a batch
+	// carries the text; a Decoder reads both.
+	Shred bool
+	// Stream keeps the keys and shapes of shredded values across batches, so a
+	// batch carries only those its predecessors did not. One Decoder must
+	// then read every batch of the encoder in order. Reset starts a stream.
+	Stream bool
 }
 
 type colBuilder struct {
@@ -126,8 +127,8 @@ type colBuilder struct {
 	strMaxLen int
 	spellLens []int64
 	spellData []byte
-	jsonLens  []int64
-	jsonData  []byte
+	node      *jsonNode // object and array values
+	text      *jsonText // the same values as text, top level columns only
 }
 
 // note records one non-null value of kind k. The per-row kind vector exists
@@ -174,8 +175,13 @@ func (b *colBuilder) reset() {
 	b.strMaxLen = 0
 	b.spellLens = b.spellLens[:0]
 	b.spellData = b.spellData[:0]
-	b.jsonLens = b.jsonLens[:0]
-	b.jsonData = b.jsonData[:0]
+	if b.node != nil {
+		b.node.reset()
+	}
+	if b.text != nil {
+		b.text.lens = b.text.lens[:0]
+		b.text.data = b.text.data[:0]
+	}
 }
 
 // Encoder accumulates rows column by column and appends them as one batch.
@@ -203,6 +209,10 @@ type Encoder struct {
 	lz4          lz4.Compressor
 	lz4Buf       []byte
 	seed         maphash.Seed
+	shredder     shredder
+	marks        []nodeMark
+	invested     int // catalog bytes the reader keeps from this column
+	jsonBuf      []byte
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
@@ -222,6 +232,9 @@ func (e *Encoder) Reset(columns int) {
 	e.cols = e.cols[:columns]
 	for i := range e.cols {
 		e.cols[i].reset()
+		if e.opts.Stream {
+			e.cols[i].node, e.cols[i].text = nil, nil
+		}
 	}
 	e.rows = 0
 	e.bound = batchOverhead(columns)
@@ -254,28 +267,32 @@ func (e *Encoder) Bound() int { return e.bound + (e.rows*len(e.cols)+7)/8 }
 func (e *Encoder) EndRow() { e.rows++ }
 
 // AppendNull adds a NULL to column col of the current row.
-func (e *Encoder) AppendNull(col int) {
-	b := &e.cols[col]
-	w := e.rows >> 6
+func (e *Encoder) AppendNull(col int) { e.addNull(&e.cols[col]) }
+
+// AppendInt64 adds an integer to column col of the current row.
+func (e *Encoder) AppendInt64(col int, v int64) { e.addInt64(&e.cols[col], v) }
+
+// AppendBool adds a boolean to column col of the current row.
+func (e *Encoder) AppendBool(col int, v bool) { e.addBool(&e.cols[col], v) }
+
+func (e *Encoder) addNull(b *colBuilder) {
+	row := b.nullCount + b.nonNull
+	w := row >> 6
 	for len(b.nulls) <= w {
 		b.nulls = append(b.nulls, 0)
 	}
-	b.nulls[w] |= 1 << (uint(e.rows) & 63)
+	b.nulls[w] |= 1 << (uint(row) & 63)
 	b.nullCount++
 	e.bound++
 }
 
-// AppendInt64 adds an integer to column col of the current row.
-func (e *Encoder) AppendInt64(col int, v int64) {
-	b := &e.cols[col]
+func (e *Encoder) addInt64(b *colBuilder, v int64) {
 	b.note(kindInt)
 	b.ints = append(b.ints, v)
 	e.bound += 10
 }
 
-// AppendBool adds a boolean to column col of the current row.
-func (e *Encoder) AppendBool(col int, v bool) {
-	b := &e.cols[col]
+func (e *Encoder) addBool(b *colBuilder, v bool) {
 	b.note(kindBool)
 	x := int64(0)
 	if v {
@@ -285,8 +302,16 @@ func (e *Encoder) AppendBool(col int, v bool) {
 	e.bound += 2
 }
 
+func (e *Encoder) addDecimal(b *colBuilder, mantissa int64, scale int) {
+	b.note(kindDecimal)
+	b.scales = append(b.scales, int64(scale))
+	b.mantissas = append(b.mantissas, mantissa)
+	e.bound += 12
+}
+
 // AppendCell adds c to column col of the current row.
 func (e *Encoder) AppendCell(col int, c query.Cell) {
+	b := &e.cols[col]
 	switch c.Kind() {
 	case query.TypeNull:
 		e.AppendNull(col)
@@ -300,7 +325,7 @@ func (e *Encoder) AppendCell(col int, c query.Cell) {
 				e.AppendInt64(col, v)
 				return
 			}
-			e.appendSpelled(col, raw)
+			e.addSpelled(b, raw)
 			return
 		}
 		if raw == nil {
@@ -308,17 +333,13 @@ func (e *Encoder) AppendCell(col int, c query.Cell) {
 			raw = e.spell
 		}
 		if m, scale, ok := parseDecimal(raw); ok {
-			b := &e.cols[col]
-			b.note(kindDecimal)
-			b.scales = append(b.scales, int64(scale))
-			b.mantissas = append(b.mantissas, m)
-			e.bound += 12
+			e.addDecimal(b, m, scale)
 			return
 		}
-		e.appendSpelled(col, raw)
+		e.addSpelled(b, raw)
 	case query.TypeString:
 		if raw, ok := c.CleanSpelling(); ok {
-			e.appendString(col, raw)
+			e.addString(b, raw)
 			return
 		}
 		raw := c.Payload()
@@ -328,33 +349,45 @@ func (e *Encoder) AppendCell(col int, c query.Cell) {
 		}
 		n := len(raw)
 		if n >= 2 && raw[0] == '"' && raw[n-1] == '"' && bytes.IndexByte(raw[1:n-1], '\\') < 0 {
-			e.appendString(col, raw)
+			e.addString(b, raw)
 			return
 		}
-		e.appendSpelled(col, raw)
+		e.addSpelled(b, raw)
 	default:
 		raw := c.Payload()
 		if len(raw) == 0 || (raw[0] != '{' && raw[0] != '[') {
-			e.appendSpelled(col, c.AppendJSON(e.spell[:0]))
+			e.addSpelled(b, c.AppendJSON(e.spell[:0]))
 			return
 		}
-		b := &e.cols[col]
-		b.note(kindJSON)
-		start := len(b.jsonData)
-		if e.opts.JSON != nil {
-			b.jsonData = e.opts.JSON.AppendWire(b.jsonData, c)
-		} else {
-			b.jsonData = append(b.jsonData, raw...)
-		}
-		n := len(b.jsonData) - start
-		b.jsonLens = append(b.jsonLens, int64(n))
-		e.bound += n + 6
+		e.addJSON(b, raw)
 	}
 }
 
-// appendString adds a string whose spelling raw has no escape sequence.
-func (e *Encoder) appendString(col int, raw []byte) {
-	b := &e.cols[col]
+// AppendSpelling adds the value whose JSON spelling is raw to column col of
+// the current row, for callers that hold stored JSON rather than cells.
+func (e *Encoder) AppendSpelling(col int, raw []byte) { e.addSpelling(&e.cols[col], raw) }
+
+func (e *Encoder) addSpelling(b *colBuilder, raw []byte) {
+	switch raw[0] {
+	case 'n':
+		e.addNull(b)
+	case 't', 'f':
+		e.addBool(b, raw[0] == 't')
+	case '"':
+		if bytes.IndexByte(raw, '\\') < 0 {
+			e.addString(b, raw)
+		} else {
+			e.addSpelled(b, raw)
+		}
+	case '{', '[':
+		e.addJSON(b, raw)
+	default:
+		e.addNumber(b, raw)
+	}
+}
+
+// addString adds a string whose spelling raw has no escape sequence.
+func (e *Encoder) addString(b *colBuilder, raw []byte) {
 	b.note(kindString)
 	n := len(raw) - 2
 	b.strLens = append(b.strLens, int64(n))
@@ -364,8 +397,7 @@ func (e *Encoder) appendString(col int, raw []byte) {
 	e.bound += n + 6
 }
 
-func (e *Encoder) appendSpelled(col int, raw []byte) {
-	b := &e.cols[col]
+func (e *Encoder) addSpelled(b *colBuilder, raw []byte) {
 	b.note(kindSpelled)
 	b.spellLens = append(b.spellLens, int64(len(raw)))
 	b.spellData = append(b.spellData, raw...)
@@ -451,7 +483,7 @@ func (e *Encoder) AppendBatch(dst []byte) []byte {
 	dst = binary.AppendUvarint(dst, uint64(e.rows))
 	dst = binary.AppendUvarint(dst, uint64(len(e.cols)))
 	for i := range e.cols {
-		dst = e.appendColumn(dst, &e.cols[i])
+		dst = e.appendColumn(dst, &e.cols[i], e.rows)
 		e.cols[i].reset()
 	}
 	body := dst[head+batchHeader:]
@@ -462,8 +494,7 @@ func (e *Encoder) AppendBatch(dst []byte) []byte {
 	return dst
 }
 
-func (e *Encoder) appendColumn(dst []byte, b *colBuilder) []byte {
-	rows := e.rows
+func (e *Encoder) appendColumn(dst []byte, b *colBuilder, rows int) []byte {
 	nullMode := byte(nullNone)
 	switch {
 	case rows != 0 && b.nullCount == rows:
@@ -505,9 +536,11 @@ func (e *Encoder) appendColumn(dst []byte, b *colBuilder) []byte {
 		dst = e.appendVec(dst, b.spellLens)
 		dst = e.appendSection(dst, b.spellData)
 	}
-	if len(b.jsonLens) != 0 {
-		dst = e.appendVec(dst, b.jsonLens)
-		dst = e.appendSection(dst, b.jsonData)
+	if b.mask&(1<<kindJSON) != 0 {
+		if b.text != nil {
+			return e.appendJSON(dst, b)
+		}
+		return e.appendNode(dst, b.node)
 	}
 	return dst
 }
@@ -529,16 +562,14 @@ func (e *Encoder) appendSection(dst, data []byte) []byte {
 		if err == nil && n > 0 && n <= len(data)-len(data)/8 {
 			dst = append(dst, sectionLZ4)
 			dst = binary.AppendUvarint(dst, uint64(n))
-			dst = binary.AppendUvarint(dst, uint64(len(data)))
 			return append(dst, e.lz4Buf[:n]...)
 		}
 	}
 	dst = append(dst, sectionStored)
-	dst = binary.AppendUvarint(dst, uint64(len(data)))
 	return append(dst, data...)
 }
 
-func storedSectionSize(n int) int { return 1 + uvarintLen(uint64(n)) + n }
+func storedSectionSize(n int) int { return 1 + n }
 
 // appendStrings picks the smallest of the plain, dictionary, and template
 // layouts for the column's strings.
