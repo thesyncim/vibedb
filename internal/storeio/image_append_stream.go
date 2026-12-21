@@ -2,9 +2,15 @@ package storeio
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
 )
+
+// ErrImageReused means a borrowed range changed during replay. Discard
+// the private frame and retry from the acknowledged cut. Retained split
+// history may still cover it.
+var ErrImageReused = fmt.Errorf("borrowed journal range was reused: %w", ErrJournalGap)
 
 // ImageRange borrows a committed append prefix. The publisher must discard
 // the private frame if physical journal reuse overlaps the read.
@@ -83,11 +89,11 @@ func (v *ImageRange) SizePacked(p, end RecoveryPosition, header []byte) (uint64,
 	n := 0
 	for at := uint64(0); at < length; at += imageBlock {
 		if v.epoch != v.journal.imageEpoch.Load() {
-			return 0, ErrJournalGap
+			return 0, ErrImageReused
 		}
 		raw := b[:min(length-at, imageBlock)]
 		if _, err := v.journal.file.ReadAt(raw, int64(p.FileOffset()+at)); err != nil {
-			return 0, err
+			return 0, v.readError(err)
 		}
 		n += 4 + len(compressor.compress(raw))
 	}
@@ -123,10 +129,22 @@ func (v ImageRange) pack(p, end RecoveryPosition, write func([]byte) error) (int
 	return a.encoded, nil
 }
 
+// Prefer the retry signal when a concurrent recycle caused a short
+// read or invalid record. Never mask errors from the destination writer.
+func (v ImageRange) readError(err error) error {
+	if v.epoch != v.journal.imageEpoch.Load() {
+		return ErrImageReused
+	}
+	return err
+}
+
 func (v ImageRange) stream(p, end RecoveryPosition, write func([]byte) error) error {
 	r := v.journal
-	if r == nil || v.epoch != r.imageEpoch.Load() || end.Offset <= p.Offset || end.Offset > end.Header.Capacity {
+	if r == nil || end.Offset <= p.Offset || end.Offset > end.Header.Capacity {
 		return ErrJournalGap
+	}
+	if v.epoch != r.imageEpoch.Load() {
+		return ErrImageReused
 	}
 	block := imageblock.Borrow()
 	defer block.Release()
@@ -136,11 +154,11 @@ func (v ImageRange) stream(p, end RecoveryPosition, write func([]byte) error) er
 	for p.Offset < end.Offset {
 		n, err := stream.imageRecordLength(p.Offset, p.Header.SectorSize, recoveryJournalRegionStart)
 		if err != nil {
-			return err
+			return v.readError(err)
 		}
 		_, err = stream.imageRecordBody(p.Offset, recoveryJournalRegionStart, n, &wide)
 		if err != nil {
-			return err
+			return v.readError(err)
 		}
 		// Send complete records together so narrow rows do not turn
 		// into a write syscall per sector.
@@ -149,10 +167,10 @@ func (v ImageRange) stream(p, end RecoveryPosition, write func([]byte) error) er
 		for {
 			_, got, err := scanRecoveryRecord(window[used:used+n], p.Header.SectorSize, p.Sequence, nil, true)
 			if err != nil {
-				return err
+				return v.readError(err)
 			}
 			if got != n {
-				return ErrJournalGap
+				return v.readError(ErrJournalGap)
 			}
 			used += n
 			p.Sequence++
@@ -170,10 +188,10 @@ func (v ImageRange) stream(p, end RecoveryPosition, write func([]byte) error) er
 		}
 		p.Offset += uint64(used)
 		if v.epoch != r.imageEpoch.Load() {
-			return ErrJournalGap
+			return ErrImageReused
 		}
 	}
-	if p.Sequence != end.Sequence || v.epoch != r.imageEpoch.Load() {
+	if p.Sequence != end.Sequence {
 		return ErrJournalGap
 	}
 	return nil

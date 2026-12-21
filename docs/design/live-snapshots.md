@@ -537,8 +537,12 @@ For ordinary appends it copies the headers and borrows the committed
 journal prefix. When ordinary appends exceed the frame buffer it can
 skip building a trial frame and check compression savings after releasing
 the writers. Replay verifies record checksums and sequence numbers.
-Concurrent appends belong to the next frame. Recycling, shrinking or
-closing a borrowed journal invalidates the read and can require a new seed.
+Concurrent appends belong to the next frame. When a borrowed journal rotates, the publisher
+truncates the unfinished WAL frame and retries from the last acknowledged
+position. Each affected journal gets one retry at that position. If the
+same journal invalidates replay twice or retained history no longer covers
+the position, a new seed may be necessary. A failed truncation stops
+publication until the cursor reopens.
 
 For each eligible split spill the publisher copies the active suffix into
 unused ring space. Headers and other translated entries share a 64 KiB

@@ -40,6 +40,7 @@ type JournalCursor struct {
 }
 
 type journalImage struct {
+	retried              bool
 	body                 storeio.ImageRange
 	pin                  storeio.SplitPin
 	stagedEnd            int
@@ -272,6 +273,7 @@ func (c *JournalCursor) Advance() {
 			m := &c.members[i]
 			m.pos = m.after
 			if image := m.image; image != nil {
+				image.retried = false
 				image.replica = image.nextReplica
 				image.split.Acknowledge(m.pos)
 			}
@@ -284,6 +286,7 @@ func (c *JournalCursor) Advance() {
 	m := &c.members[c.pending]
 	m.pos, m.generation = c.next, c.next.Generation
 	if m.image != nil {
+		m.image.retried = false
 		m.image.replica = m.image.nextReplica
 		m.image.split.Acknowledge(c.next)
 	}

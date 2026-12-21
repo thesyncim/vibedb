@@ -77,7 +77,7 @@ func TestImageRangeReuse(t *testing.T) {
 				if err != nil || !bytes.Equal(got, want) || calls != 2 {
 					t.Fatal(err, calls, len(got), len(want))
 				}
-			} else if err == nil || mode != "corrupt" && !errors.Is(err, ErrJournalGap) {
+			} else if err == nil || (mode != "corrupt") != errors.Is(err, ErrImageReused) {
 				t.Fatal(mode, err)
 			}
 		})

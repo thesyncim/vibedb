@@ -276,15 +276,26 @@ func (c *Cursor) captureLocal(ctx context.Context, mode captureMode) (bool, erro
 	var off uint64
 	var b []byte
 	var e error
-	if mode != captureNext {
-		name, off, b, e = c.tail.ReadCut(ctx)
-	} else {
-		name, off, b, e = c.tail.Read(ctx)
-	}
-	if e != nil && c.log.staging() {
-		e = c.log.abortGroup(e)
-		if errors.Is(e, errWALRollback) {
-			return c.failCapture(e)
+	// A rotation can invalidate a borrowed prefix after the writer
+	// gates open. The driver allows one retry per affected journal.
+	// Always truncate a partial frame before starting another one.
+	for {
+		if mode != captureNext {
+			name, off, b, e = c.tail.ReadCut(ctx)
+		} else {
+			name, off, b, e = c.tail.Read(ctx)
+		}
+		if e != nil && c.log.staging() {
+			e = c.log.abortGroup(e)
+			if errors.Is(e, errWALRollback) {
+				return c.failCapture(e)
+			}
+		}
+		if e != storeio.ErrImageReused {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 	}
 	if e == driver.ErrColumnarImageChanged || mode != captureHandoff && errors.Is(e, storeio.ErrJournalGap) {

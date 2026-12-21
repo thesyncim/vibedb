@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func streamPair(t testing.TB, s vibedb.DB) (*Cursor, *Cursor, Source) {
@@ -465,5 +466,74 @@ func TestOversizedTransactionWhilePublishing(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBorrowedJournalRotationWhilePublishing(t *testing.T) {
+	db := openSource(t, "local")
+	for _, table := range []string{"items", "other", "third"} {
+		execSQL(t, db, "CREATE TABLE "+table+" (id BIGINT PRIMARY KEY, kind TEXT, pad TEXT) USING columnar")
+	}
+	p, m, _ := streamPair(t, db)
+	seed := p.Position()
+	for i := range 52 {
+		execSQL(t, db, wideColumnarInsert(i*512))
+	}
+	txPair(t, db, 50000)
+	execSQL(t, db, "INSERT INTO third (id) VALUES (50000)")
+	attempts := 0
+	p.tail.SetOverflowWriter(&stalledGroup{&p.log, func() error {
+		attempts++
+		if attempts <= 2 {
+			table := []string{"other", "third"}[attempts-1]
+			for i := range 10 {
+				execSQL(t, db, strings.Replace(wideColumnarInsert(i*512), "items", table, 1))
+			}
+		}
+		return nil
+	}})
+	pos := step(t, p)
+	p.tail.SetOverflowWriter(&p.log)
+	if attempts != 3 || pos.Base != seed.Base || step(t, m) != pos {
+		t.Fatal("expected two retries on original seed", attempts, pos, seed)
+	}
+	var changes JournalChanges
+	defer changes.Close()
+	count := 0
+	if err := changes.Visit(m.root, seed, pos, func(_ string, rows []storeio.RecoveryBatchEntry) error { count += len(rows); return nil }); err != nil || count != 72*512+3 {
+		t.Fatal("unexpected replay", count, err)
+	}
+	if ok, err := p.Next(t.Context()); err != nil || ok {
+		t.Fatal("duplicate cut", ok, err)
+	}
+	txPair(t, db, 50001)
+	next := step(t, p)
+	if next.Base != seed.Base || step(t, m) != next {
+		t.Fatal("resume", next)
+	}
+	dst := filepath.Join(t.TempDir(), "copy")
+	if err := Restore(m.root, next.String(), dst); err != nil {
+		t.Fatal(err)
+	}
+	clone, err := vibedb.Open(filepath.Join(dst, "data.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clone.Close()
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{{"items", 52*512 + 2}, {"other", 10*512 + 2}, {"third", 10*512 + 1}} {
+		rows, err := clone.Query(t.Context(), "SELECT id FROM "+tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if err := rows.Close(); err != nil || n != tc.rows {
+			t.Fatal(tc.name, n, tc.rows, err)
+		}
 	}
 }

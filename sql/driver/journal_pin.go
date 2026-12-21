@@ -98,6 +98,19 @@ func (c *JournalCursor) releasePins() {
 	}
 }
 
+// Each borrowed journal may force one new cut per acknowledged position.
+// After a split the next cut uses translated history for that journal.
+// A second invalidation of the same range cannot keep replay spinning.
+func (im *journalImage) rangeError(err error) error {
+	if err == storeio.ErrImageReused {
+		if im.retried {
+			return storeio.ErrJournalGap
+		}
+		im.retried = true
+	}
+	return err
+}
+
 // Both passes start with the same decision bytes, including translations
 // made while freezing small tables. Emit entries in stable filename order.
 func (c *JournalCursor) writePinned() error {
@@ -122,7 +135,7 @@ func (c *JournalCursor) writePinned() error {
 				var err error
 				length, err = im.body.SizePacked(m.pos, m.after, header)
 				if err != nil {
-					return err
+					return im.rangeError(err)
 				}
 			}
 			bodies += length
@@ -186,7 +199,7 @@ func (c *JournalCursor) writePinned() error {
 			at = im.stagedEnd
 			if im.body.Active() {
 				if err := im.body.Stream(m.pos, m.after, out.Write); err != nil {
-					return err
+					return im.rangeError(err)
 				}
 			}
 		}

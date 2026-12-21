@@ -242,3 +242,23 @@ func TestJournalStageBeyondFrame(t *testing.T) {
 		t.Fatal("incomplete spill replay")
 	}
 }
+
+func TestJournalRangeRetryBudget(t *testing.T) {
+	var split storeio.ImageSplit
+	im := journalImage{split: &split}
+	c := JournalCursor{members: []journalMember{{image: &im}}}
+	for _, pending := range []int{0, 1, 0} {
+		if im.rangeError(os.ErrClosed) != os.ErrClosed {
+			t.Fatal("masked output failure")
+		}
+		if im.rangeError(storeio.ErrImageReused) != storeio.ErrImageReused {
+			t.Fatal("missing first retry")
+		}
+		c.releasePins()
+		if im.rangeError(storeio.ErrImageReused) != storeio.ErrJournalGap {
+			t.Fatal("unbounded retry")
+		}
+		c.pending = pending
+		c.Advance()
+	}
+}
