@@ -285,15 +285,22 @@ If the window stays live, the publisher can resume at 3 and send commits
 or `CatchUp` for a single position covering the backlog.
 
 This trades faster recovery and continued publication for replaying the
-window again on the next crash. It only applies when the durable root is
-still at the journal base and replay reconstructs the exact final generation
-without a pressure checkpoint. Conditional transactions and delta batches
-use the usual checkpoint and recycle path. The journal still rotates under
-normal capacity pressure.
+uncheckpointed suffix again on the next crash. A pressure checkpoint can
+cover a prefix of individual puts and deletes. Recovery skips those
+generations and keeps the original bytes for the publisher when replay
+reaches the exact journal tail.
+
+If the durable root covers a batch, it may contain only part of that
+batch after recovery with smaller buffers. Recovery then finishes the
+batch and recycles the journal. Conditional transactions and delta batches
+also use the checkpoint and recycle path. A full journal still rotates.
 
 Compare catalog recovery for the same 16 standalone writes with
 `go test ./store/durable -run '^$' -bench '^BenchmarkPublisherReplayWindow$' -benchmem -benchtime=20x`.
 The benchmark times opening and replay, including durability barriers.
+The two `prefix` cases checkpoint the first eight of 16 puts while
+preserving the journal. Compare `prefix-fold` with `prefix-retain` to
+measure the cost of recycling that window.
 It excludes SQL startup, retention index lookup, setup and teardown.
 On systems with memory mapping, each durable table reserves 192 KiB in
 its existing writer arena for decoding, editing and encoding leaves.

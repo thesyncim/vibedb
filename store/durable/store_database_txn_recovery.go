@@ -283,7 +283,7 @@ func preflightAndReplayDatabaseTxnRecovery(
 			epoch = recovery.decisions.Epoch()
 		}
 		keep := false
-		if i < len(requests) && requests[i].RetainJournal != nil && c.journal.Cursor() != 0 && rootGeneration == c.journal.BaseGeneration() {
+		if i < len(requests) && requests[i].RetainJournal != nil && c.journal.Cursor() != 0 && rootGeneration <= c.journal.LiveEndGeneration() {
 			h := c.journal.Header()
 			keep = requests[i].RetainJournal(h.JournalID, h.BaseGeneration, h.BaseSequence)
 		}

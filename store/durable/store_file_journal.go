@@ -889,6 +889,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	replayAfter := c.journal.BaseGeneration()
 	conditionalOutcomes := make(map[uint64]bool)
 	recycleOutcomes := make(map[recoveryConditionalOutcomeIdentity]bool)
+	var firstBatch uint64
 	logicalGeneration := replayAfter
 	abortedSuffix := false
 	// Resolve the whole atomic window and simulate its decision-aware generation
@@ -922,6 +923,9 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 					"%w: certified-prefix journal contains record kind %d",
 					storeio.ErrRecoveryJournalRecord, rec.Kind,
 				)
+			}
+			if rec.Kind == storeio.RecoveryRecordKindBatch && firstBatch == 0 {
+				firstBatch = rec.Generation
 			}
 			logicalGeneration = rec.Generation
 			return nil
@@ -1220,10 +1224,13 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	if err != nil {
 		return err
 	}
-	// Only retain a complete standalone window with an untouched root.
-	// Replay has reconstructed the same logical state as the normal write
-	// path. The next append can continue at the validated durable tail.
-	if keep && c.syncJournalLane() && c.committer.DurableGeneration() == rootGeneration &&
+	// A durable point prefix is safe to skip again after another crash.
+	// A covered batch can be a private checkpoint of a partial replay
+	// under smaller admission limits. Fold that window before admitting
+	// writers, including when replay itself advanced the physical root.
+	durable := c.committer.DurableGeneration()
+	if keep && c.syncJournalLane() && durable >= rootGeneration && durable <= logicalGeneration &&
+		(firstBatch == 0 || durable < firstBatch) &&
 		c.Generation() == logicalGeneration && logicalGeneration == c.journal.LiveEndGeneration() {
 		// Open may have accepted a complete record left in the OS cache
 		// before its writer synced. Fence the window before exposing it.
