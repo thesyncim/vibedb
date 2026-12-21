@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -126,7 +125,7 @@ func (b *PostgreSQLBackend) followCatalogViews(ctx context.Context, objects *cat
 			return err
 		}
 		var info driver.ViewInfo
-		if err := json.Unmarshal(payload, &info); err != nil || info.Name != ref.name {
+		if err := vibejson.Unmarshal(payload, &info); err != nil || info.Name != ref.name {
 			return errors.Join(ErrReplicatedCatalog, err)
 		}
 		set[ref.name], digests[ref.name] = info, ref.digest
@@ -168,7 +167,7 @@ func (b *PostgreSQLBackend) followCatalogStatistics(ctx context.Context, objects
 			return err
 		}
 		var stats TableStatistics
-		if err := json.Unmarshal(payload, &stats); err != nil || stats.Table != ref.name {
+		if err := vibejson.Unmarshal(payload, &stats); err != nil || stats.Table != ref.name {
 			return errors.Join(ErrReplicatedCatalog, err)
 		}
 		updates, digests = append(updates, stats), append(digests, ref.digest)
@@ -243,8 +242,8 @@ func catalogObjectConflict(err error) bool {
 	return errors.As(err, &coded) && coded.SQLState() == "40001"
 }
 
-func canonicalJSON(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
+func canonicalJSON[T any](v T) ([]byte, error) {
+	raw, err := vibejson.Marshal(&v)
 	if err != nil {
 		return nil, err
 	}
