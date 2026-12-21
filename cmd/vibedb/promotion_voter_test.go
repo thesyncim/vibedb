@@ -97,6 +97,7 @@ func TestPromotionRemoteVoters(t *testing.T) {
 			}
 			for {
 				if _, err := os.Stat("/tmp/allow-release"); err == nil {
+					t.Logf("release-start-ns %d", time.Now().UnixNano())
 					break
 				} else if !os.IsNotExist(err) {
 					return err
@@ -310,6 +311,39 @@ func TestRemoteVoterFenced(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// The Linux containers share a host clock. Start sampling before the
+// publisher releases, independent of how long candidate removal takes.
+func TestRemoteVoterFirstRead(t *testing.T) {
+	id := os.Getenv("VIBEDB_VERIFY_NODE")
+	if id != "2" && id != "3" {
+		t.Skip("requires remote promotion test")
+	}
+	addr := "127.0.0.1:2543" + id
+	if err := os.WriteFile("/tmp/sampling", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c := dialDevPG(t, addr)
+	defer c.close()
+	rows, err := c.query("SELECT kind FROM dev_local WHERE id = 'a'")
+	end := time.Now()
+	if err != nil || len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "v32" && rows[0][0] != `"v32"` {
+		t.Fatal(rows, err)
+	}
+	t.Logf("first-read-ns %d", end.UnixNano())
 }
 
 func TestCheckRemoteVoterSQL(t *testing.T) {

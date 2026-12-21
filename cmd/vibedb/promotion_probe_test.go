@@ -218,3 +218,36 @@ func TestVoterProbeNoRegistration(t *testing.T) {
 		t.Fatal(active, err)
 	}
 }
+
+func TestVoterReleasePollBackoff(t *testing.T) {
+	for _, tc := range []struct{ elapsed, want time.Duration }{
+		{0, 100 * time.Millisecond}, {15 * time.Second, 500 * time.Millisecond}, {time.Minute, 2 * time.Second},
+	} {
+		if got := releasePollDelay(tc.elapsed); got != tc.want {
+			t.Fatal(tc.elapsed, got)
+		}
+	}
+	var probe voterProbe
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := probe.wait(ctx, time.Hour); err != context.Canceled {
+		t.Fatal(err)
+	}
+	timer := probe.retry
+	if err := probe.wait(t.Context(), 0); err != nil || timer != probe.retry {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkVoterReleaseTimer(b *testing.B) {
+	var probe voterProbe
+	if err := probe.wait(b.Context(), 0); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := probe.wait(b.Context(), 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

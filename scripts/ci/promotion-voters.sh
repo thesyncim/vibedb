@@ -148,6 +148,15 @@ if (( delayed )); then
     docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestRemoteVoterFenced$' -test.v -test.timeout=10s | tee "$tmp/blocked-$i"
     grep -q '^--- PASS: TestRemoteVoterFenced ' "$tmp/blocked-$i"
   done
+  for i in 2 3; do
+    docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestRemoteVoterFirstRead$' -test.v -test.timeout=40s >"$tmp/read-$i" 2>&1 &
+    sampler[$i]=$!
+    for ((attempt=0;attempt<50;attempt++)); do
+      if docker exec "$net-$i" test -f /tmp/sampling; then break; fi
+      sleep .1
+    done
+    docker exec "$net-$i" test -f /tmp/sampling
+  done
   docker exec "$net-1" touch /tmp/allow-release
 fi
 if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
@@ -223,6 +232,16 @@ if wait "$runner"; then
 fi
 cat "$tmp/results"
 docker rm "$net-1" >/dev/null
+if (( delayed )); then
+  start=$(awk '/release-start-ns/ {print $NF}' "$tmp/results")
+  [[ $start =~ ^[0-9]+$ ]]
+  for i in 2 3; do
+    if ! wait "${sampler[$i]}"; then cat "$tmp/read-$i"; exit 1; fi
+    end=$(awk '/first-read-ns/ {print $NF}' "$tmp/read-$i")
+    [[ $end =~ ^[0-9]+$ && $end -gt $start ]]
+    echo "voter $i release to first verified SQL read: $(((end-start)/1000)) us"
+  done
+fi
 if (( restart )); then
   for i in 2 3; do docker exec "$net-$i" touch /pipe/recover; done
 fi

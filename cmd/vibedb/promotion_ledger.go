@@ -89,6 +89,7 @@ type voterRecovery struct {
 // A standby owns at most one authenticated session while waiting. Only a
 // clean not-ready result permits reuse. No ownership decision is cached.
 type voterProbe struct {
+	retry      *time.Timer
 	ledger     promotionLedger
 	handoff    snapshot.Handoff
 	standby    bool
@@ -99,6 +100,33 @@ type voterProbe struct {
 
 func (r voterRecovery) newProbe() voterProbe {
 	return voterProbe{ledger: promotionLedger{dial: promotionLedgerDialer(r.addr)}, handoff: snapshot.Handoff{Name: r.name}, standby: r.standby}
+}
+
+func (r *voterProbe) wait(ctx context.Context, delay time.Duration) error {
+	if r.retry == nil {
+		r.retry = time.NewTimer(delay)
+	} else {
+		r.retry.Reset(delay)
+	}
+	select {
+	case <-ctx.Done():
+		r.retry.Stop()
+		return ctx.Err()
+	case <-r.retry.C:
+		return nil
+	}
+}
+
+// Stay responsive during an active handoff. Bound idle ledger traffic
+// once the operator has left a prepared source waiting for release.
+func releasePollDelay(elapsed time.Duration) time.Duration {
+	if elapsed < 15*time.Second {
+		return 100 * time.Millisecond
+	}
+	if elapsed < time.Minute {
+		return 500 * time.Millisecond
+	}
+	return 2 * time.Second
 }
 
 func (r *voterProbe) close() {
@@ -115,12 +143,7 @@ func (r *voterProbe) close() {
 // A missing registration still frees the workspace for supervisor recovery.
 func (r *voterProbe) recover(ctx context.Context, job dbimage.Job) (dbimage.Job, error) {
 	attempts := 5
-	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
+	start := time.Now()
 	for {
 		active, err := r.activation(ctx, job, attempts)
 		if err == nil || !r.standby || errors.Is(err, snapshot.ErrSuperseded) || errors.Is(err, vibedb.ErrRemoteProtocol) {
@@ -129,7 +152,9 @@ func (r *voterProbe) recover(ctx context.Context, job dbimage.Job) (dbimage.Job,
 		if ctx.Err() != nil {
 			return dbimage.Job{}, ctx.Err()
 		}
+		delay := 2 * time.Second
 		if errors.Is(err, snapshot.ErrNotReady) && r.poll.AwaitingRelease() {
+			delay = releasePollDelay(time.Since(start))
 			attempts = 1
 		} else {
 			var op *net.OpError
@@ -138,15 +163,8 @@ func (r *voterProbe) recover(ctx context.Context, job dbimage.Job) (dbimage.Job,
 			}
 			attempts = 5
 		}
-		if timer == nil {
-			timer = time.NewTimer(2 * time.Second)
-		} else {
-			timer.Reset(2 * time.Second)
-		}
-		select {
-		case <-ctx.Done():
-			return dbimage.Job{}, ctx.Err()
-		case <-timer.C:
+		if err := r.wait(ctx, delay); err != nil {
+			return dbimage.Job{}, err
 		}
 	}
 }
@@ -192,10 +210,12 @@ func (r *voterProbe) activation(ctx context.Context, job dbimage.Job, attempts i
 	var err error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return dbimage.Job{}, ctx.Err()
-			case <-time.After(100 * time.Millisecond << (attempt - 1)):
+			delay := 100 * time.Millisecond << (attempt - 1)
+			if r.standby && err == snapshot.ErrNotReady && r.poll.AwaitingRelease() {
+				delay = 100 * time.Millisecond
+			}
+			if e := r.wait(ctx, delay); e != nil {
+				return dbimage.Job{}, e
 			}
 		}
 		if l.conn != nil {

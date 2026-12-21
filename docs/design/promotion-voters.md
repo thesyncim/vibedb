@@ -176,8 +176,10 @@ the workspace locked until connectivity returns. Stop the receiver to
 give the workspace back to a supervisor during a prolonged outage.
 
 If the ticket for the standby’s exact synced checkpoint says `ready`, a
-prepared standby keeps the workspace and polls every two seconds after
-the initial five attempts. Its owner row must contain that checkpoint or
+prepared standby keeps the workspace. It waits 100 ms between checks
+for the first 15 seconds after recovery begins, 500 ms until one minute,
+then two seconds. Both wait periods and transport retries use a single
+reusable timer per standby. Its owner row must contain that checkpoint or
 an earlier position on the same seed. An earlier position stays unchanged
 until the source fences or releases the exact checkpoint. SQL stays closed. A later
 fence or release lets the standby compete for ownership. Stop the receiver
@@ -323,6 +325,14 @@ Both voters must keep SQL closed for longer than the initial retry window.
 The source then releases the exact position and the candidate container
 is removed. The surviving voters must serve and replicate a new write
 without a receiver restart.
+
+The `delayed` and `delayed-checkpoint` tests start one SQL probe per
+survivor before release. Both containers share the host clock. The timer
+starts immediately before the publisher calls `Release` and ends when the
+probe reads the final columnar value over PostgreSQL. It includes a 5 ms
+listener polling interval, connection setup and the query. The separate
+write test runs after candidate removal. The first read can precede
+removal, so measure election recovery separately.
 
 The `claimed` test runs a separate, single-node test ledger in a fourth
 container. It kills the supervisor immediately after the ownership update,
