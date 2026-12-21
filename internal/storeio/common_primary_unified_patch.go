@@ -20,9 +20,14 @@ var (
 // CommonPrimaryUnifiedReplacement is one final same-key overlay value offered
 // to the native class-5 checkpoint patcher. Key and Value are borrowed for the
 // call; Slot is the posting-stable slot already owned by the key.
+//
+// Stamp is the row's new version. It must be nonzero exactly when the leaf is
+// a stamped compact stripe; a same-value rewrite with a new stamp still
+// patches the stamp section.
 type CommonPrimaryUnifiedReplacement struct {
 	Key         []byte
 	Value       []byte
+	Stamp       RowStamp
 	ScalarPatch CommonPrimaryUnifiedScalarPatch
 	Slot        uint8
 }
@@ -540,6 +545,13 @@ func (v *CommonPrimaryUnifiedLeafView) patchPlanStableReplacements(
 	if v == nil || builder == nil || len(replacements) == 0 ||
 		len(replacements) > v.env.Len() {
 		return nil, false, nil
+	}
+	// A unified leaf stores no stamps; a stamped replacement declines to the
+	// planner, which refuses it rather than drop the version.
+	for i := range replacements {
+		if !replacements[i].Stamp.IsZero() {
+			return nil, false, nil
+		}
 	}
 	if strictScalar && (cap(builder.rows) < len(replacements) ||
 		cap(builder.heap) == 0) {

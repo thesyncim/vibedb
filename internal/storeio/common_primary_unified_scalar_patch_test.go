@@ -114,8 +114,11 @@ func TestUnifiedScalarPatchCertificateWidthChangeAndExact(t *testing.T) {
 	if got := unsafe.Sizeof(CommonPrimaryUnifiedScalarPatch{}); got != 6 {
 		t.Fatalf("certificate size = %d, want 6", got)
 	}
-	if got := unsafe.Sizeof(CommonPrimaryUnifiedReplacement{}); got != 56 {
-		t.Fatalf("replacement size = %d, want 56", got)
+	if got := unsafe.Sizeof(CommonPrimaryUnifiedReplacement{}); got != 72 {
+		t.Fatalf("replacement size = %d, want 72", got)
+	}
+	if got := unsafe.Sizeof(CommonPrimaryLeafRecord{}); got != 96 {
+		t.Fatalf("leaf record size = %d, want 96", got)
 	}
 	f := newUnifiedScalarPatchFixture(t)
 
