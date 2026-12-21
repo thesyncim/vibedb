@@ -68,7 +68,8 @@ func rf3ScanObserved(ctx context.Context, tx *distributedtxn.InteractiveTxn, gro
 			if !found[i] {
 				continue
 			}
-			k := rf3HistKey(group, strings.TrimPrefix(string(key), string(prefix)))
+			_, pk, _ := DecodeDistributedKey(key)
+			k := rf3HistKey(group, pk)
 			sc.Observed = append(sc.Observed, histcheck.Observation{Key: k, Value: k})
 		}
 		if done {

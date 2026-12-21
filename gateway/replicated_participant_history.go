@@ -1,10 +1,9 @@
 package gateway
 
 import (
-	"bytes"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // An intrusive AVL directory over intents and committed versions. The key
@@ -16,18 +15,14 @@ type historyNode struct {
 	child [2]uint32
 }
 
-func (ks *replicatedMVCCKeyState) historyOrder(dst []byte) []byte {
-	_, pk, _ := strings.Cut(ks.history.key, "\x00")
-	if len(pk) > 0 && pk[0] == 0 {
-		return append(dst, pk[1:]...)
+// historyOrder is the orderedkey tuple of a row key: the bytes after table,
+// NUL, NUL. It borrows the key.
+func (ks *replicatedMVCCKeyState) historyOrder() string {
+	_, order, _ := strings.Cut(ks.history.key, "\x00")
+	if len(order) > 0 && order[0] == 0 {
+		return order[1:]
 	}
-	if ks.scalarKind != replicatedKeyKindString {
-		if b, ok := orderedkey.AppendNumberString(dst, pk, orderedkey.Ascending); ok {
-			return b
-		}
-	}
-	b, _ := orderedkey.AppendStringString(dst, pk, orderedkey.Ascending)
-	return b
+	return order
 }
 
 func (g *replicatedParticipantGroup) height(id uint32) uint8 {
@@ -79,9 +74,9 @@ func (g *replicatedParticipantGroup) takeHistoryMin(id uint32) (uint32, uint32) 
 	return g.balanceHistory(id), first
 }
 
-// A node is inserted when it has height zero and removed otherwise.
-// Raw bytes break ties between equivalent numeric spellings.
-func (g *replicatedParticipantGroup) toggleHistory(root, id uint32, table string, order []byte) uint32 {
+// A node is inserted when it has height zero and removed otherwise. Nodes
+// order by raw key: table, NUL, NUL, tuple sorts as (table, tuple).
+func (g *replicatedParticipantGroup) toggleHistory(root, id uint32) uint32 {
 	ks := &g.keyStates[id-1]
 	if root == 0 {
 		ks.historyHeight = 1
@@ -100,23 +95,11 @@ func (g *replicatedParticipantGroup) toggleHistory(root, id uint32, table string
 		return g.balanceHistory(successor)
 	}
 	other := &g.keyStates[root-1]
-	name, _, _ := strings.Cut(other.history.key, "\x00")
-	cmp := strings.Compare(table, name)
-	if cmp == 0 {
-		b := other.historyOrder(g.pageOrder[:0])
-		if cap(b) <= 1024 {
-			g.pageOrder = b[:0]
-		}
-		cmp = bytes.Compare(order, b)
-		if cmp == 0 {
-			cmp = strings.Compare(ks.history.key, other.history.key)
-		}
-	}
 	side := 0
-	if cmp > 0 {
+	if ks.history.key > other.history.key {
 		side = 1
 	}
-	other.history.child[side] = g.toggleHistory(other.history.child[side], id, table, order)
+	other.history.child[side] = g.toggleHistory(other.history.child[side], id)
 	return g.balanceHistory(root)
 }
 
@@ -128,25 +111,7 @@ func (g *replicatedParticipantGroup) indexHistory(ks *replicatedMVCCKeyState, pr
 	if !ok || table == "" {
 		return
 	}
-	order := ks.historyOrder(g.historyScratch[:0])
-	if cap(order) <= 1024 {
-		g.historyScratch = order[:0]
-	}
-	g.historyRoot = g.toggleHistory(g.historyRoot, g.keyIdx[ks.history.key]+1, table, order)
-}
-
-func (g *replicatedParticipantGroup) setScalarKind(ks *replicatedMVCCKeyState, kind replicatedKeyKind) {
-	if kind == ks.scalarKind {
-		return
-	}
-	indexed := ks.historyHeight != 0
-	if indexed {
-		g.indexHistory(ks, false)
-	}
-	ks.scalarKind = kind
-	if indexed {
-		g.indexHistory(ks, true)
-	}
+	g.historyRoot = g.toggleHistory(g.historyRoot, g.keyIdx[ks.history.key]+1)
 }
 
 func (g *replicatedParticipantGroup) remapHistory(states []replicatedMVCCKeyState, index map[string]uint32) {
@@ -182,11 +147,7 @@ func (g *replicatedParticipantGroup) seekHistory(prefix string, after []byte) hi
 		}
 		if strings.HasPrefix(key, prefix) {
 			if len(after) > 0 {
-				b := ks.historyOrder(g.historyScratch[:0])
-				if cap(b) <= 1024 {
-					g.historyScratch = b[:0]
-				}
-				if bytes.Compare(b, after) <= 0 {
+				if ks.historyOrder() <= byteview.String(after) {
 					id = ks.history.child[1]
 					continue
 				}

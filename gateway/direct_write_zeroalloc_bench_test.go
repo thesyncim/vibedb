@@ -440,7 +440,7 @@ func BenchmarkParticipantStore(b *testing.B) {
 		nowNano := time.Now().UnixNano()
 		var txnID uint64 = 1
 		// Warm txnReadLog pool.
-		g.recordTxnReadLocked(txnID, keys[0], true, val, replicatedKeyKindString, nowNano)
+		g.recordTxnReadLocked(txnID, keys[0], true, val, nowNano)
 		releaseTxnReadLog(g.takeTxnReadsLocked(txnID))
 
 		b.ReportAllocs()
@@ -448,7 +448,7 @@ func BenchmarkParticipantStore(b *testing.B) {
 		for b.Loop() {
 			txnID++
 			for _, k := range keys {
-				g.recordTxnReadLocked(txnID, k, true, val, replicatedKeyKindString, nowNano)
+				g.recordTxnReadLocked(txnID, k, true, val, nowNano)
 			}
 			for _, k := range keys {
 				if _, ok := g.txnReadLocked(txnID, k); !ok {

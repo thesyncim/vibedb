@@ -464,12 +464,12 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			}
 		}
 		g.mu.RUnlock()
-		batches, scopes, bits, _, meta, err := s.buildTargetMutations(snap, groupID, route, intents, nil, reads, g, preImages)
+		batches, scopes, bits, meta, err := s.buildTargetMutations(snap, intents, nil, reads, preImages)
 		if err != nil {
 			return err
 		}
 		if len(meta.fallbackReadKeys) > 0 {
-			if err := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, reads); err != nil {
+			if err := s.validateFallbackReadKeys(authCtx, groupID, meta.fallbackReadKeys, reads); err != nil {
 				return err
 			}
 		}
@@ -510,12 +510,12 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			if len(keys) == 0 {
 				return nil
 			}
-			batches, scopes, bits, _, meta, err := s.buildTargetMutations(snap, groupID, route, nil, keys, reads, g, nil)
+			batches, scopes, bits, meta, err := s.buildTargetMutations(snap, nil, keys, reads, nil)
 			if err != nil {
 				return err
 			}
 			if len(meta.fallbackReadKeys) > 0 {
-				if err := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, reads); err != nil {
+				if err := s.validateFallbackReadKeys(authCtx, groupID, meta.fallbackReadKeys, reads); err != nil {
 					return err
 				}
 			}
@@ -786,12 +786,12 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 		if err != nil {
 			return validated, err
 		}
-		batches, scopes, bits, _, meta, err := s.buildTargetMutations(snap, groupID, route, nil, remote, reads, g, nil)
+		batches, scopes, bits, meta, err := s.buildTargetMutations(snap, nil, remote, reads, nil)
 		if err != nil {
 			return validated, err
 		}
 		if len(meta.fallbackReadKeys) > 0 {
-			if err := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, reads); err != nil {
+			if err := s.validateFallbackReadKeys(authCtx, groupID, meta.fallbackReadKeys, reads); err != nil {
 				return validated, err
 			}
 		}

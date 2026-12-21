@@ -51,9 +51,9 @@ func mapReplicatedRowLockError(err error) error {
 	return err
 }
 
-func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
+func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, nowNano int64) {
 	l.lastAccess = nowNano
-	snap := makeObservedKeySnapshot(found, val, scalarKind)
+	snap := makeObservedKeySnapshot(found, val)
 	snap.locked = true
 	if l.spill != nil {
 		l.spill.put(key, snap, true)
@@ -61,9 +61,6 @@ func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, sc
 	}
 	if l.index != nil {
 		if idx, ok := l.index[string(key)]; ok {
-			if snap.scalarKind == replicatedKeyKindUnknown {
-				snap.scalarKind = l.entries[idx].obs.scalarKind
-			}
 			l.entries[idx].obs = snap
 			return
 		}
@@ -71,9 +68,6 @@ func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, sc
 		for i := range l.entries {
 			e := &l.entries[i]
 			if int(e.keyLen) == len(key) && string(l.keyBuf[e.keyOff:e.keyOff+e.keyLen]) == string(key) {
-				if snap.scalarKind == replicatedKeyKindUnknown {
-					snap.scalarKind = e.obs.scalarKind
-				}
 				e.obs = snap
 				return
 			}
@@ -146,10 +140,6 @@ func (s *ReplicatedShardParticipantStore) RecordLockedPreimage(groupID uint64, t
 	g := s.getOrCreateGroup(groupID)
 	nowNano := s.nowNano()
 	g.mu.Lock()
-	var scalarKind replicatedKeyKind
-	if ks := g.lookupKey(key); ks != nil {
-		scalarKind = ks.scalarKind
-	}
 	if g.txnReads == nil {
 		g.txnReads = make(map[uint64]*txnReadLog)
 	}
@@ -162,7 +152,7 @@ func (s *ReplicatedShardParticipantStore) RecordLockedPreimage(groupID uint64, t
 			g.txnReadsHighWater = len(g.txnReads)
 		}
 	}
-	reads.recordLockedPreimage(key, found, val, scalarKind, nowNano)
+	reads.recordLockedPreimage(key, found, val, nowNano)
 	g.mu.Unlock()
 }
 
@@ -190,72 +180,20 @@ func toWireRowLockWaitMode(w distributedtxn.RowLockWaitMode) shardservice.RowLoc
 	}
 }
 
-func (s *ReplicatedShardParticipantStore) encodeRowLockKeys(
-	authCtx context.Context,
-	snap *Snapshot,
-	groupID uint64,
-	route ReplicatedRoute,
-	g *replicatedParticipantGroup,
-	txnID uint64,
-	keys [][]byte,
-) ([]shardservice.ReplicatedRowLockKey, error) {
+func (s *ReplicatedShardParticipantStore) encodeRowLockKeys(snap *Snapshot, keys [][]byte) ([]shardservice.ReplicatedRowLockKey, error) {
 	out := make([]shardservice.ReplicatedRowLockKey, len(keys))
 	for i, key := range keys {
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(key)
+		table, orderedKey, ok := splitDistributedKey(key)
 		if !ok {
 			return nil, fmt.Errorf("gateway: invalid distributed row-lock key %q", key)
 		}
-		profile, spec, manifest, err := s.resolveTableProfile(snap, table)
+		profile, _, _, err := s.resolveTableProfile(snap, table)
 		if err != nil {
 			return nil, err
 		}
-		if isOrdered {
-			out[i] = shardservice.ReplicatedRowLockKey{
-				Relation: profile.Relation,
-				Key:      bytes.Clone(raw),
-			}
-			continue
-		}
-		pk := string(raw)
-		var hint replicatedKeyKind
-		g.mu.RLock()
-		if obs, hasObs := g.txnReadLocked(txnID, key); hasObs {
-			hint = obs.scalarKind
-		}
-		if hint == replicatedKeyKindUnknown {
-			if ks := g.lookupKey(key); ks != nil {
-				hint = ks.scalarKind
-			}
-		}
-		g.mu.RUnlock()
-
-		primary, fallback, scErr := s.resolveScalarForKey(spec, manifest, route, pk, hint)
-		if scErr != nil {
-			return nil, scErr
-		}
-		scalar := primary
-		if fallback != nil {
-			// Disambiguate numeric-looking PK against actual shard storage once and cache scalarKind.
-			_, discovered, readErr := s.readPointFromShard(authCtx, groupID, table, pk, nil, hint)
-			if readErr == nil && discovered != replicatedKeyKindUnknown {
-				g.mu.Lock()
-				ks := g.getOrCreateKey(key)
-				g.setScalarKind(ks, discovered)
-				g.mu.Unlock()
-				if discovered == replicatedKeyKindString {
-					scalar = *fallback
-				} else {
-					scalar = primary
-				}
-			}
-		}
-		orderedKey, keyErr := encodeOrderedScalarKey(scalar)
-		if keyErr != nil {
-			return nil, keyErr
-		}
 		out[i] = shardservice.ReplicatedRowLockKey{
 			Relation: profile.Relation,
-			Key:      orderedKey,
+			Key:      bytes.Clone(orderedKey),
 		}
 	}
 	return out, nil
@@ -297,7 +235,6 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 	if snap == nil {
 		return distributedtxn.RowLockResult{}, ErrNoCatalog
 	}
-	g := s.getOrCreateGroup(groupID)
 	ownerID := shardservice.RowLockOwnerID(s.deriveTxnID(txnID))
 	wireOwnerTS := uint64(ownerTS.WallTime)
 	if wireOwnerTS == 0 {
@@ -335,7 +272,7 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 				chunkErr = routeErr
 				break
 			}
-			wireKeys, encErr := s.encodeRowLockKeys(authCtx, snap, groupID, route, g, txnID, chunk)
+			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
 			if encErr != nil {
 				chunkErr = encErr
 				break
@@ -460,7 +397,7 @@ func (s *ReplicatedShardParticipantStore) ReleaseRowLocks(
 				chunkErr = routeErr
 				break
 			}
-			wireKeys, encErr := s.encodeRowLockKeys(releaseCtx, snap, groupID, route, g, txnID, chunk)
+			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
 			if encErr != nil {
 				chunkErr = encErr
 				break
@@ -551,7 +488,6 @@ func (s *ReplicatedShardParticipantStore) VerifyRowLocks(
 	if snap == nil {
 		return distributedtxn.RowLockResult{}, ErrNoCatalog
 	}
-	g := s.getOrCreateGroup(groupID)
 	ownerID := shardservice.RowLockOwnerID(s.deriveTxnID(txnID))
 	bitmap := make([]byte, (len(keys)+7)/8)
 	totalVerified := 0
@@ -596,7 +532,7 @@ func (s *ReplicatedShardParticipantStore) VerifyRowLocks(
 				chunkErr = routeErr
 				break
 			}
-			wireKeys, encErr := s.encodeRowLockKeys(authCtx, snap, groupID, route, g, txnID, chunk)
+			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
 			if encErr != nil {
 				chunkErr = encErr
 				break

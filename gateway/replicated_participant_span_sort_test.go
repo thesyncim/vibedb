@@ -47,7 +47,7 @@ func collectRangeChecks(t *testing.T, s *ReplicatedShardParticipantStore, snap *
 		commands = append(commands, checks)
 		return nil
 	})
-	if err := s.streamRangeChecks(snap, ReplicatedRoute{}, g, reads, spans, owner, written, packer); err != nil {
+	if err := s.streamRangeChecks(snap, reads, spans, owner, written, packer); err != nil {
 		t.Fatal(err)
 	}
 	if err := packer.finish(); err != nil {
@@ -168,7 +168,7 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 		order := []byte(fmt.Sprintf("k%07d", i))
 		value := []byte(fmt.Sprintf("v%d", i*7))
 		key := EncodeDistributedOrderedKey(table, order)
-		reads.record(key, true, value, replicatedKeyKindUnknown, 1)
+		reads.record(key, true, value, 1)
 		if i%1000 == 3 {
 			written[string(key)] = true
 			continue
@@ -196,7 +196,7 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	checks := 0
-	if err := s.streamRangeChecks(snap, ReplicatedRoute{}, g, reads, spans, owner, isWritten, countingRangeCheckSink{&checks}); err != nil {
+	if err := s.streamRangeChecks(snap, reads, spans, owner, isWritten, countingRangeCheckSink{&checks}); err != nil {
 		t.Fatal(err)
 	}
 	runtime.ReadMemStats(&after)
@@ -244,13 +244,13 @@ func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 		// Disjoint, non-touching spans (a%04d0, a%04d1], one row each.
 		order := []byte(fmt.Sprintf("a%04d1", i))
 		rows[string(order)] = []byte{byte(i)}
-		reads.record(EncodeDistributedOrderedKey(table, order), true, rows[string(order)], replicatedKeyKindUnknown, 1)
+		reads.record(EncodeDistributedOrderedKey(table, order), true, rows[string(order)], 1)
 		spans = append(spans, distributedtxn.ReadSpan{Prefix: prefix, After: []byte(fmt.Sprintf("a%04d0", i)), Through: order})
 	}
 	for i := 0; i < 40_000; i++ {
 		order := []byte(fmt.Sprintf("b%06d", i))
 		rows[string(order)] = []byte(fmt.Sprintf("v%d", i))
-		reads.record(EncodeDistributedOrderedKey(table, order), true, rows[string(order)], replicatedKeyKindUnknown, 1)
+		reads.record(EncodeDistributedOrderedKey(table, order), true, rows[string(order)], 1)
 	}
 	spans = append(spans, distributedtxn.ReadSpan{Prefix: prefix, After: []byte("b")})
 	owner := distributedtxn.ID{3}

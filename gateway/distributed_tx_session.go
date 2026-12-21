@@ -32,20 +32,25 @@ const (
 	distributedStmtSavepointName  = "\x00stmt"
 )
 
-// EncodeDistributedKey encodes (table, primaryKey) into a canonical byte key
-// scoped to the table namespace within a shard group.
+// EncodeDistributedKey encodes the row key of a single-column string primary
+// key. Every primary key is stored as table, NUL, NUL, then the typed
+// orderedkey tuple the memory and file engines use, so a key alone names its
+// row and its shard.
 func EncodeDistributedKey(table, pk string) []byte {
-	key := make([]byte, len(table)+1+len(pk))
-	copy(key, table)
-	key[len(table)] = 0
-	copy(key[len(table)+1:], pk)
-	return key
+	ordered, _ := orderedkey.AppendStringString(nil, pk, orderedkey.Ascending)
+	return EncodeDistributedOrderedKey(table, ordered)
 }
 
-// EncodeDistributedOrderedKey encodes (table, orderedKey) for composite primary
-// keys using a leading NUL sentinel after the table separator so it never
-// collides with single-column string keys while staying inside
-// EncodeDistributedTablePrefix(table).
+// EncodeDistributedNumberKey encodes the row key of a single-column numeric
+// primary key spelled as number.
+func EncodeDistributedNumberKey(table, number string) []byte {
+	ordered, _ := orderedkey.AppendNumberString(nil, number, orderedkey.Ascending)
+	return EncodeDistributedOrderedKey(table, ordered)
+}
+
+// EncodeDistributedOrderedKey encodes (table, orderedKey), where orderedKey is
+// the orderedkey tuple of the row's primary key. The NUL after the table
+// separator keeps every row key inside EncodeDistributedTablePrefix(table).
 func EncodeDistributedOrderedKey(table string, orderedKey []byte) []byte {
 	key := make([]byte, len(table)+2+len(orderedKey))
 	copy(key, table)
@@ -63,35 +68,32 @@ func EncodeDistributedTablePrefix(table string) []byte {
 	return prefix
 }
 
-// DecodeDistributedKey splits an encoded distributed key back into (table, pk).
+// DecodeDistributedKey splits an encoded row key into its table and, for a
+// single-column primary key, the key's text (a string or a number's canonical
+// spelling). A composite key reports ok with an empty pk.
 func DecodeDistributedKey(encoded []byte) (table, pk string, ok bool) {
-	sep := bytes.IndexByte(encoded, 0)
-	if sep <= 0 || sep+1 >= len(encoded) {
+	name, raw, ok := splitDistributedKey(encoded)
+	if !ok {
 		return "", "", false
 	}
-	return string(encoded[:sep]), string(encoded[sep+1:]), true
+	comp, text, next, err := orderedkey.DecodeComponent(nil, raw, 0)
+	if err != nil {
+		return "", "", false
+	}
+	if next == len(raw) {
+		pk = string(text[comp.PayloadStart:comp.PayloadEnd])
+	}
+	return strings.Clone(name), pk, true
 }
 
-// DecodeDistributedKeyAny splits an encoded distributed key into (table, raw, isOrdered).
-// When isOrdered is true, raw holds canonical orderedkey bytes for a composite key.
-func DecodeDistributedKeyAny(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
-	table, raw, isOrdered, ok = splitDistributedKey(encoded)
-	return strings.Clone(table), raw, isOrdered, ok
-}
-
-// Both results borrow encoded until the caller reuses its buffer.
-func splitDistributedKey(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
+// splitDistributedKey splits table, NUL, NUL, tuple. Both results borrow
+// encoded until the caller reuses its buffer.
+func splitDistributedKey(encoded []byte) (table string, orderedKey []byte, ok bool) {
 	sep := bytes.IndexByte(encoded, 0)
-	if sep <= 0 || sep+1 >= len(encoded) {
-		return "", nil, false, false
+	if sep <= 0 || sep+2 >= len(encoded) || encoded[sep+1] != 0 {
+		return "", nil, false
 	}
-	if encoded[sep+1] == 0 {
-		if sep+2 >= len(encoded) {
-			return "", nil, false, false
-		}
-		return byteview.String(encoded[:sep]), encoded[sep+2:], true, true
-	}
-	return byteview.String(encoded[:sep]), encoded[sep+1:], false, true
+	return byteview.String(encoded[:sep]), encoded[sep+2:], true
 }
 
 func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {
@@ -104,13 +106,9 @@ func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {
 }
 
 func encodeTableDistributedKey(table string, scalars []distribution.Scalar, orderedKey []byte) ([]byte, string, error) {
-	if len(scalars) == 1 {
-		pkStr, ok := scalarToDistributedPKString(scalars[0])
-		if !ok {
-			return nil, "", ErrReplicatedTransaction
-		}
-		return EncodeDistributedKey(table, pkStr), pkStr, nil
-	}
+	// Every primary key, single-column included, is stored in the one typed
+	// orderedkey encoding the memory and file engines use, so a key alone
+	// names its row and its shard.
 	if len(orderedKey) == 0 {
 		var err error
 		orderedKey, err = encodeOrderedTupleKey(scalars)
@@ -1203,7 +1201,7 @@ func (s *DistributedTxSession) execInsertRows(
 			if err := scratch.bind(pkPointers[0]); err != nil {
 				return driver.Result{}, nil, err
 			}
-			scalar, pk, err := extractScalarKey(doc, scratch.path, scratch.pointer, scratch.entries[:])
+			scalar, _, err := extractScalarKey(doc, scratch.path, scratch.pointer, scratch.entries[:])
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
@@ -1212,9 +1210,15 @@ func (s *DistributedTxSession) execInsertRows(
 				return driver.Result{}, nil, err
 			}
 			key := append(scratch.key[:0], table...)
-			key = append(key, 0)
-			key = append(key, pk...)
+			key = append(key, 0, 0)
+			var tuple [1]distribution.Scalar
+			tuple[0] = scalar
+			key, ok := appendReplicatedSQLTupleKey(key, tuple[:])
+			if !ok {
+				return driver.Result{}, nil, ErrReplicatedTransaction
+			}
 			scratch.key = key[:0]
+			pk := byteview.String(key[len(table)+1:])
 			preparedRows = append(preparedRows, preparedInsertRow{groupID: group, key: key, pk: pk, doc: doc})
 			continue
 		}
@@ -2347,11 +2351,16 @@ func extractExactPKTupleFromExpr(expr *sqlast.Expr, pkCols []string, args []any)
 		return nil, nil, "", false
 	}
 	if len(pkCols) == 1 {
-		scalar, pkStr, ok := extractExactPKFromExpr(expr, pkCols[0], args)
+		scalar, _, ok := extractExactPKFromExpr(expr, pkCols[0], args)
 		if !ok {
 			return nil, nil, "", false
 		}
-		return []distribution.Scalar{scalar}, nil, pkStr, true
+		scalars := []distribution.Scalar{scalar}
+		orderedKey, err := encodeOrderedTupleKey(scalars)
+		if err != nil {
+			return nil, nil, "", false
+		}
+		return scalars, orderedKey, "\x00" + string(orderedKey), true
 	}
 	scalars := make([]distribution.Scalar, len(pkCols))
 	found := make([]bool, len(pkCols))
@@ -2533,11 +2542,16 @@ func extractDistributedPrimaryTuple(doc []byte, pkPointers []string) ([]distribu
 		return nil, nil, "", fmt.Errorf("gateway: invalid primary key arity %d", len(pkPointers))
 	}
 	if len(pkPointers) == 1 {
-		sc, pkStr, err := extractDistributedPrimaryKey(doc, pkPointers[0])
+		sc, _, err := extractDistributedPrimaryKey(doc, pkPointers[0])
 		if err != nil {
 			return nil, nil, "", err
 		}
-		return []distribution.Scalar{sc}, nil, pkStr, nil
+		scalars := []distribution.Scalar{sc}
+		orderedKey, keyErr := encodeOrderedTupleKey(scalars)
+		if keyErr != nil {
+			return nil, nil, "", keyErr
+		}
+		return scalars, orderedKey, "\x00" + string(orderedKey), nil
 	}
 	entries := make([]vibejson.IndexEntry, 64)
 	idx, err := vibejson.BuildIndex(doc, entries)
