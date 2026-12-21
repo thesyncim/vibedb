@@ -2412,7 +2412,7 @@ func (c *conn) mutationReturningCoreContext(
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return cursor, err
 	}
-	if !d.closed && c.triggerTargetLocked(statement) {
+	if !d.closed && (c.triggerTargetLocked(statement) || c.streamInsertTargetLocked(statement, prepared)) {
 		d.mu.Unlock()
 		_, err := c.triggerAutocommit(ctx, statement, args, prepared, returning, &cursor)
 		return cursor, err

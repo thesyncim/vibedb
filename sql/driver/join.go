@@ -335,58 +335,70 @@ func (c *conn) materializeTransactionJoinSource(
 					dependency.name, dependency.pos, true,
 				)
 			}
-			if state.snapshot != nil && !state.truncated {
-				if state.incarnation.isColumnar() {
-					if err := scanColumnarSnapshotDocs(state.snapshot, func(document []byte) error {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-						key, keyErr := tableDocumentKey(state.incarnation, document, state.limits.MaxKeyBytes)
-						if keyErr != nil {
-							return keyErr
-						}
-						if shadowed := state.writes.has(key); shadowed {
-							return nil
-						}
-						keyBytes := []byte(key)
-						if !state.Keep(keyBytes) {
-							return nil
-						}
-						return visit(dependency.name, keyBytes, document)
-					}); err != nil {
-						return err
-					}
-				} else if err := state.snapshot.RangeRaw(func(key, document []byte) error {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					if shadowed := state.writes.has(string(key)); shadowed {
-						return nil
-					}
-					if !state.Keep(key) {
-						return nil
-					}
-					return visit(dependency.name, key, document)
-				}); err != nil {
-					return err
-				}
-			}
-			for wi := range state.writes.count() {
-				key, mutation := state.writes.at(wi)
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if mutation.remove {
-					continue
-				}
-				if err := visit(dependency.name, []byte(key), mutation.document()); err != nil {
-					return err
-				}
+			if err := transaction.rangeVisible(ctx, state, func(key, document []byte) error {
+				return visit(dependency.name, key, document)
+			}); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
 	return c.materializeJoinRows(dependencies, driving, rows)
+}
+
+// rangeVisible visits every row of state the transaction sees, with its
+// physical key: the snapshot rows it has not overwritten, then its own live
+// writes.
+func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit func(key, document []byte) error) error {
+	if state.snapshot != nil && !state.truncated {
+		if state.incarnation.isColumnar() {
+			if err := scanColumnarSnapshotDocs(state.snapshot, func(document []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				key, keyErr := tableDocumentKey(state.incarnation, document, state.limits.MaxKeyBytes)
+				if keyErr != nil {
+					return keyErr
+				}
+				if shadowed := state.writes.has(key); shadowed {
+					return nil
+				}
+				keyBytes := []byte(key)
+				if !state.Keep(keyBytes) {
+					return nil
+				}
+				return visit(keyBytes, document)
+			}); err != nil {
+				return err
+			}
+		} else if err := state.snapshot.RangeRaw(func(key, document []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if shadowed := state.writes.has(string(key)); shadowed {
+				return nil
+			}
+			if !state.Keep(key) {
+				return nil
+			}
+			return visit(key, document)
+		}); err != nil {
+			return err
+		}
+	}
+	for wi := range state.writes.count() {
+		key, mutation := state.writes.at(wi)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if mutation.remove {
+			continue
+		}
+		if err := visit([]byte(key), mutation.document()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *conn) materializeJoinRows(

@@ -229,7 +229,7 @@ func (m *Machine) lookupTransactionCompletionAtSnapshot(
 			// reclaimed. Neither persisted a row.
 			control := TransactionControl{LastAppliedIndex: m.state.Applied}
 			if code == ResultApplied {
-				control.Revision = 1
+				control.Revision = transaction.Command().ExpectedRevision + 1
 			}
 			completion, appendErr := m.appendTransactionCompletion(
 				completionScratch[:0], command, transaction, control, code, false,
@@ -299,6 +299,9 @@ func (m *Machine) transactionCreationBelowFloor(
 	transaction distributedtxn.ReplicatedCommandView,
 ) (uint32, bool) {
 	command := transaction.Command()
+	if transactionAbsentSettlesBelowFloor(command, m.state.TransactionReclaimFloor) {
+		return ResultApplied, true
+	}
 	fence := command.Operation == distributedtxn.ReplicatedAbortReleaseTarget &&
 		command.ExpectedRevision == 0
 	creation := transactionOperationCanCreate(command.Operation) &&
@@ -314,6 +317,37 @@ func (m *Machine) transactionCreationBelowFloor(
 		return ResultApplied, true
 	}
 	return ResultTransactionReclaimed, true
+}
+
+// transactionAbsentSettlesBelowFloor reports whether an abort-side
+// transition on an absent control settles as applied without writing
+// anything: it carries a begin, and the begin is below the reclaim floor.
+//
+// Every creation of that control is refused at the floor, and the floor only
+// rises, so the control is gone for good: never created, or reclaimed after
+// it retired. Either way the transaction holds nothing in this group and can
+// never commit through it, which is what an abort, an abort release, a
+// manifest append of an aborting transaction and an aborted retirement
+// establish. A retirement that carries a commit summary never settles here:
+// a reclaimed coordinator may have committed, and the group no longer knows.
+//
+// Only a sender that saw the transaction's creation refused at a floor
+// carries a begin on these transitions (the durable request runner); a zero
+// begin carries none, so an ordinary transition racing a reclaim keeps its
+// conflict.
+func transactionAbsentSettlesBelowFloor(command distributedtxn.ReplicatedCommand, floor int64) bool {
+	if command.BeginWall <= 0 || command.BeginWall >= floor || command.ExpectedRevision == 0 ||
+		!distributedtxn.ReplicatedOperationSettlesBelowFloor(command.Operation) {
+		return false
+	}
+	switch command.Operation {
+	case distributedtxn.ReplicatedAbortReleaseTarget:
+		return !command.Page.Paged
+	case distributedtxn.ReplicatedRetireCoordinator:
+		summary, err := distributedtxn.OpenReplicatedRetirementSummary(command.Payload)
+		return err == nil && !summary.AffectedRowsValid
+	}
+	return true
 }
 
 func transactionCompletionDisposition(
