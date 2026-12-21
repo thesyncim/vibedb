@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -1174,16 +1175,23 @@ func (c *Table) walBackedBudgetExceeded(budget uint64) bool {
 		return false
 	}
 	if queued, slots := c.committer.QueueWindow(); slots != 0 && 2*queued >= slots {
+		dbgTrig[0].Add(1)
 		return true
 	}
 	if dirty, capacity := c.cache.DirtyWindow(); capacity != 0 && 2*dirty >= capacity {
+		dbgTrig[1].Add(1)
 		return true
 	}
 	if retired := c.reclaimer.Stats(); retired.Capacity != 0 && 2*retired.Pending >= retired.Capacity {
+		dbgTrig[2].Add(1)
 		return true
 	}
 	superseded := c.walBackedSupersededBytes()
-	return superseded >= budget || c.walBackedSupersededPerUpdate >= budget-superseded
+	if superseded >= budget || c.walBackedSupersededPerUpdate >= budget-superseded {
+		dbgTrig[3].Add(1)
+		return true
+	}
+	return false
 }
 
 // walBackedSupersededBytes is the space this member has superseded since its
@@ -1193,6 +1201,8 @@ func (c *Table) walBackedBudgetExceeded(budget uint64) bool {
 // at most one fold (bounded by the pending-parent budget). Dirty page-cache
 // bytes are deliberately not counted: they include new data and frame-class
 // reservations, which are not amplification.
+var dbgTrig [8]atomic.Uint64
+
 func (c *Table) walBackedSupersededBytes() uint64 {
 	if c.reclaimer == nil {
 		return 0

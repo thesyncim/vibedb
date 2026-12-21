@@ -48,7 +48,7 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 	)
 
 	dir := t.TempDir()
-	sys, user, _, group, cleanup := createWALBackedTestGroup(t, dir, 1024)
+	sys, user, _, group, cleanup := createWALBackedTestGroupQueue(t, dir, 1024, loopEnvInt(t, "VIBEDB_STORE_LOOP_QUEUE", 64))
 	defer cleanup()
 	userPath := filepath.Join(dir, "user.vjc")
 	members := []NamedTable{{Name: "system", Table: sys}, {Name: "user", Table: user}}
@@ -178,6 +178,11 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 				loopMillis(loopQuantile(allGaps, 0.999)), loopMillis(allGaps[len(allGaps)-1]),
 				gs.Checkpoints, gs.PressureCheckpoints, float64(gs.Checkpoints)/float64(idx),
 				float64(device)/float64(max(written, 1)), peakAmp, peakPending, gs)
+			t.Logf("dbg trig queue=%d dirty=%d retired=%d superseded=%d | overlay folds=%d barrier=%d pressure=%d ckptfold=%d splits=%d empties=%d merges=%d matbatches=%d",
+				dbgTrig[0].Load(), dbgTrig[1].Load(), dbgTrig[2].Load(), dbgTrig[3].Load(),
+				us.PrimaryOverlayFolds, us.PrimaryOverlayBarrierFolds, us.PrimaryOverlayPressureFolds, us.PrimaryOverlayCheckpointFolds,
+				us.PrimaryLeafSplits, us.PrimaryEmptyReclaims, us.PrimaryLeafMerges, us.MaterializedBatches)
+			t.Logf("dbg gens published=%d durable=%d devc=%d committed=%d superseded pages=%d", us.PublishedGeneration, us.DurableGeneration, us.DeviceCommits, us.CommittedBatches, us.SupersededRootWrites)
 			if gs.PressureCheckpoints != 0 {
 				t.Errorf("%d pressure checkpoints; the byte budget must checkpoint first", gs.PressureCheckpoints)
 			}
