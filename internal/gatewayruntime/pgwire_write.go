@@ -720,6 +720,9 @@ func (w *postgresDurableWriter) writeFresh(ctx context.Context, authority servic
 	if _, err := rand.Read(identity.RequestID[:]); err != nil {
 		return nil, err
 	}
+	// The begin is stamped once here and persisted with the identity, so
+	// every retry and restart replays the same request bytes.
+	gateway.StampNewRequestID((*requestledger.RequestID)(&identity.RequestID))
 	if !validDurableExecBatchIdentity(identity) {
 		return nil, errInvalidDurableRequestAdapter
 	}

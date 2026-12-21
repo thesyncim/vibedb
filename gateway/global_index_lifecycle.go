@@ -337,6 +337,8 @@ func ExecuteReplicatedGlobalIndexBackfill(
 		_, _ = h.Write(payloadDigest[:])
 		sum := h.Sum(nil)
 		copy(reqID[:], sum[:16])
+		// Each key is issued exactly once, so it takes a fresh begin.
+		StampNewRequestID(&reqID)
 		return requestledger.RequestKey{
 			Scope:          requestledger.ScopeLocalInstall,
 			Principal:      principal,

@@ -122,7 +122,9 @@ func (r *Runtime) runPrivateTail() error {
 				}
 				seq++
 				key.IssuerSequence = seq
-				copy(key.Request[:], lane[:])
+				// The begin prefix is stamped fresh for each sequence, which is
+				// issued exactly once; the lane and sequence fill the rest.
+				gateway.StampNewRequestID(&key.Request)
 				binary.LittleEndian.PutUint64(key.Request[8:], seq)
 				result, err := r.replicated.DirectMutate(ctx, gateway.ReplicatedDirectMutation{Key: key, Tenant: tenant, RequestDigest: replication.Digest(sum), Target: target})
 				clear(mutations)

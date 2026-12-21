@@ -3,9 +3,11 @@ package gatewayruntime
 import (
 	"context"
 	"encoding/hex"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -15,7 +17,8 @@ func structuredExecBatchIdentity(request *serveRequest) (durableExecBatchIdentit
 	}
 	if request.wireIdentitySet {
 		if request.IssuerLane != "" || request.IssuerAuthenticator != "" ||
-			!validDurableExecBatchIdentity(request.wireIdentity) {
+			!validDurableExecBatchIdentity(request.wireIdentity) ||
+			!admittedRequestBegin(request.wireIdentity) {
 			return durableExecBatchIdentity{}, false
 		}
 		return request.wireIdentity, true
@@ -33,10 +36,19 @@ func structuredExecBatchIdentity(request *serveRequest) (durableExecBatchIdentit
 		decodeLowerFixedHex(request.InstallationID, identity.Reference.Installation[:]) != nil ||
 		decodeLowerFixedHex(request.GrantDigest, identity.Reference.GrantDigest[:]) != nil ||
 		request.IssuerLane != "" || request.IssuerAuthenticator != "" ||
-		!validDurableExecBatchIdentity(identity) {
+		!validDurableExecBatchIdentity(identity) || !admittedRequestBegin(identity) {
 		return durableExecBatchIdentity{}, false
 	}
 	return identity, true
+}
+
+// admittedRequestBegin bounds the begin a client stamped into its request ID
+// (see requestledger.RequestID) to this gateway's clock plus the maximum
+// offset, so no client can push a group's reclaim floor into the future.
+func admittedRequestBegin(identity durableExecBatchIdentity) bool {
+	return gateway.ValidIssuedRequestBegin(
+		requestledger.RequestID(identity.RequestID).BeginWall(), time.Now(),
+	)
 }
 
 func decodeLowerFixedHex(encoded string, destination []byte) error {

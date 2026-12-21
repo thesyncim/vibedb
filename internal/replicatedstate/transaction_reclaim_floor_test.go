@@ -288,19 +288,24 @@ func stateEncodingSizeWithoutFloor(t *testing.T, state State) int {
 	return len(encoded)
 }
 
-// TestReclaimFloorLaneReplayAfterReclaim pins two direct-apply cases. A
-// direct apply that carries a begin wall (an interactive single-group commit)
-// is refused when retried after its control was reclaimed. An issuer-lane
-// direct apply carries none, so the same retry applies again: the known gap
-// that a lane retry outliving its lane control's retention is not fenced.
+// TestReclaimFloorLaneReplayAfterReclaim covers direct applies retried after
+// their control was reclaimed. An interactive single-group commit and an
+// issuer-lane request both carry a begin (a lane request's is stamped into
+// its request ID at first issue), so both retries are refused. A lane control
+// serves every sequence of its lane and keeps the largest begin applied
+// through it, so reclaiming it fences the replay of every sequence it served,
+// while a new request issued above the floor still applies exactly once.
 func TestReclaimFloorLaneReplayAfterReclaim(t *testing.T) {
 	h := newFloorHarness(t)
-	batches := []replication.RelationMutationBatch{{
-		Relation: 1,
-		Mutations: []replication.Mutation{{
-			Kind: replication.MutationPut, Key: []byte("lane"), Value: []byte(`{"k":"lane"}`),
-		}},
-	}}
+	laneBatches := func(key string) []replication.RelationMutationBatch {
+		return []replication.RelationMutationBatch{{
+			Relation: 1,
+			Mutations: []replication.Mutation{{
+				Kind: replication.MutationPut, Key: []byte(key), Value: []byte(fmt.Sprintf(`{"k":%q}`, key)),
+			}},
+		}}
+	}
+	batches := laneBatches("timed")
 	timedID := transactionCodecID(10)
 	timed := fusedTargetControl(t, h.fixture, timedID, distributedtxn.ReplicatedApplySingleTarget, 1, batches)
 	timed.BeginWall = h.tick()
@@ -315,11 +320,40 @@ func TestReclaimFloorLaneReplayAfterReclaim(t *testing.T) {
 	}
 
 	laneID := transactionCodecID(11)
-	lane := transactionCompletionCommand(t, h.fixture.binding,
-		fusedTargetControl(t, h.fixture, laneID, distributedtxn.ReplicatedApplySingleTarget, 1, batches), batches)
-	h.mustApply(lane)
+	laneRequest := func(sequence uint64, begin int64, key string) []byte {
+		t.Helper()
+		requestBatches := laneBatches(key)
+		control := fusedTargetControl(t, h.fixture, laneID, distributedtxn.ReplicatedApplySingleTarget, sequence, requestBatches)
+		control.BeginWall = begin
+		return transactionCompletionCommand(t, h.fixture.binding, control, requestBatches)
+	}
+	first := laneRequest(1, h.tick(), "lane-1")
+	h.mustApply(first)
+	// The second sequence carries the larger begin; the lane control must
+	// keep it, or the floor would pass only the first sequence's begin.
+	second := laneRequest(2, h.tick()+int64(time.Second), "lane-2")
+	h.mustApply(second)
 	h.churnUntilReclaimed(laneID, 0xc0)
-	if code, _ := h.run(lane); code != ResultApplied {
-		t.Fatalf("lane replay after reclaim = %d; the lane gap is closed, update this test", code)
+	for sequence, replay := range [][]byte{first, second} {
+		code, result := h.run(replay)
+		if code != ResultTransactionReclaimed || result.RevisionValid || result.AffectedRowsValid {
+			t.Fatalf("lane sequence %d replay after reclaim: code=%d result=%+v", sequence+1, code, result)
+		}
+		if result.Timestamp.WallTime != h.machine.state.TransactionReclaimFloor {
+			t.Fatalf("refusal floor %d, want %d", result.Timestamp.WallTime, h.machine.state.TransactionReclaimFloor)
+		}
+		if h.controlFound(distributedtxn.ReplicatedRoleTarget, laneID) {
+			t.Fatalf("refused lane sequence %d replay recreated its lane control", sequence+1)
+		}
+	}
+	// A new request is issued with a begin at or above the floor that
+	// refused the replays, and applies once.
+	third := laneRequest(3, max(h.tick(), h.machine.state.TransactionReclaimFloor), "lane-3")
+	code, result := h.run(third)
+	if code != ResultApplied || !result.AffectedRowsValid || result.AffectedRows != 1 {
+		t.Fatalf("fresh lane request: code=%d result=%+v", code, result)
+	}
+	if code, result := h.run(third); code != ResultApplied || result.AffectedRows != 1 {
+		t.Fatalf("fresh lane request retry: code=%d result=%+v", code, result)
 	}
 }

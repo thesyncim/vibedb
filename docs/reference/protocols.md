@@ -83,7 +83,11 @@ For a durable RF3 batch, preserve the identity across retries.
    lane ordinal and grant digest.
 2. Persist the encoded `exec_batch` before sending it. The identity fields
    are `request_id`, `installation_id`, `issuer_epoch`, `lane_ordinal`,
-   `grant_digest` and `issuer_sequence`.
+   `grant_digest` and `issuer_sequence`. The first 16 hex digits of
+   `request_id` are the request's begin time, in Unix nanoseconds, taken
+   once when the request is first issued. The rest is random. The gateway
+   rejects a zero begin, and a begin more than its maximum clock offset
+   (500 ms) ahead of its own clock.
 3. If the result is `outcome_unknown`, replay the exact bytes with the
    original identity. Issuing a fresh request can apply the change twice.
    A reply cannot report both `committed` and `outcome_unknown`.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -34,7 +35,7 @@ type durableExecBatchExecuteResult struct {
 }
 
 func validDurableExecBatchIdentity(identity durableExecBatchIdentity) bool {
-	return identity.RequestID != (replication.ID128{}) &&
+	return requestledger.RequestID(identity.RequestID).BeginWall() > 0 &&
 		identity.Reference.Installation != (replication.ID128{}) &&
 		identity.Reference.Epoch != 0 &&
 		identity.Reference.LaneOrdinal < gateway.MaxReplicatedIssuerLanes &&

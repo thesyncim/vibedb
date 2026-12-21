@@ -24,6 +24,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -313,6 +314,7 @@ func (p *postgresDirectPool) identity(ctx context.Context, slot *postgresDirectS
 	} else if _, err := rand.Read(id.RequestID[:]); err != nil {
 		return id, err
 	}
+	gateway.StampNewRequestID((*requestledger.RequestID)(&id.RequestID))
 	if !validDurableExecBatchIdentity(id) {
 		return id, errInvalidDurableRequestAdapter
 	}
@@ -733,8 +735,11 @@ func postgresDirectRecoveryRefused(err error) bool {
 
 func postgresDirectAbortRetry(err error) bool {
 	code, ok := gateway.DurableSQLAbortResultCode(err)
+	// A reclaimed refusal recorded nothing; the statement is re-planned under
+	// a new identity whose begin clears the floor that refused it.
 	return ok && (code == replicatedstate.ResultIntentBusy ||
-		code == replicatedstate.ResultTransactionConflict)
+		code == replicatedstate.ResultTransactionConflict ||
+		code == replicatedstate.ResultTransactionReclaimed)
 }
 
 func postgresDirectPreAdmissionRetry(err error) bool {
