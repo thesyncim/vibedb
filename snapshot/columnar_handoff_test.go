@@ -286,6 +286,15 @@ func BenchmarkColumnarMultiBatchMirror(b *testing.B) {
 // established TLS stream. The separate polling benchmark opens a request
 // for every cut and compiles its SQL each time.
 func BenchmarkColumnarPreparedStream(b *testing.B) {
+	benchmarkColumnarPreparedMirror(b, true)
+}
+
+// Use identical SQL and durability barriers to isolate per-request HTTP costs.
+func BenchmarkColumnarPreparedPoll(b *testing.B) {
+	benchmarkColumnarPreparedMirror(b, false)
+}
+
+func benchmarkColumnarPreparedMirror(b *testing.B, follow bool) {
 	db := openSource(b, "local")
 	execSQL(b, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
 	execSQL(b, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
@@ -303,7 +312,7 @@ func BenchmarkColumnarPreparedStream(b *testing.B) {
 			b.Fatal(err)
 		}
 		pos := step(b, p)
-		if ok, err := m.next(ctx, true); err != nil || !ok || pos.Base != base.Base || pos != m.Position() {
+		if ok, err := m.next(ctx, follow); err != nil || !ok || pos.Base != base.Base || pos != m.Position() {
 			b.Fatalf("stream %v %v %v", pos, ok, err)
 		}
 	}

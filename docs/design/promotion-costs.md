@@ -199,9 +199,12 @@ contention.
 
 ## Replicating a single columnar update
 
-Both benchmarks update one row and wait for the local publisher and
+These benchmarks update one row and wait for the local publisher and
 loopback TLS mirror to sync. `BenchmarkColumnarPreparedStream` prepares
 the statement once and keeps one response open after a warmup write.
+`BenchmarkColumnarPreparedPoll` uses the same prepared update and warmup,
+then requests a finite response for each cut. Compare these two to measure
+the cost of polling with SQL preparation held constant.
 `BenchmarkColumnarIncrementalMirror` submits SQL text and polls the
 publisher over HTTPS for each cut.
 
