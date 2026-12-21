@@ -1144,28 +1144,50 @@ buffer, up to 64 KiB of staged images and three batches capped at
 drops decoded key arenas above 128 KiB. At most eight idle workspaces
 survive across tables.
 
-The first version of the router optimization used in the measurements
-above handled up to eight leaves. The writer now validates the complete
-tablet, up to 4,096 leaves, using one bucket lookup and consecutive tree
-positions. If the bucket order and boundaries match, it updates changed
-references after durable admission. It checks again for readers under
-the publication fence. A pinned snapshot keeps the original router while
-the writer publishes a copy. Layout changes and larger staging buffers
-can still allocate.
+The measurements above used the original eight-leaf router optimization.
+The writer now supports tablets up to 4,096 leaves. Inserts and deletes
+share one staging loop that writes only the encoded replacements. When
+every replacement matches its retired page, local ID and boundary, the
+writer validates the span between the first and last edit. It checks for
+readers again under the publication fence before changing references.
+A pinned snapshot keeps the original router while the writer publishes
+a copy. Layout changes and larger staging buffers can still allocate.
 
 ### Resident tablet routing
 
-Run `go test ./internal/storeio -run '^$' -bench '^BenchmarkResidentTabletUpdates$' -benchmem -count 3 -benchtime=200ms`.
-Each iteration changes one reference in the middle of a tablet. The
-timer includes validation and publication. It excludes page encoding,
-storage, and snapshot acquisition. Medians on the same M4 Max follow.
+Run `go test ./internal/storeio -run '^$' -bench '^BenchmarkResidentTablet(Updates|SparseRange)$' -benchmem -count 3 -benchtime=200ms`.
+Each iteration changes one reference in the middle of a tablet. Both
+benchmarks validate the routing information and publish the update.
+The full check starts with a complete tablet. The sparse check also
+knows which position changed. Medians on an M4 Max with two Go
+processors follow.
 
-| Leaves | Time per update | Heap per update |
+| Leaves | Full check | Sparse check | Heap per update, both |
+| ---: | ---: | ---: | ---: |
+| 1 | 287 ns | 382 ns | 0 B |
+| 8 | 553 ns | 473 ns | 0 B |
+| 129 | 7.34 µs | 552 ns | 0 B |
+| 4,096 | 305 µs | 811 ns | 0 B |
+
+Single-leaf tablets use the full check. Widely separated edits still
+require validating the intervening positions. These timings exclude
+building the leaf list, planning anchors, encoding pages, storage and
+snapshot acquisition. A full commit still traverses tablet metadata.
+
+With sparse routing enabled, repeating the Linux tmpfs rewrite benchmark
+above gave 78.7 µs for 50 rows and 586 µs for 1,024 rows. Both medians
+were 282 B/op. These small rewrites were slower in this run than the
+earlier 67.8 µs and 519 µs measurements. The router microbenchmark
+does not establish an end-to-end speedup.
+
+For a closer comparison, four alternating pairs of 1,000 commits on
+the same Linux arm64 tmpfs gave the following medians. Each pair used
+the opposite order from the previous pair.
+
+| Rows | Baseline `daa9f03a3` | Sparse routing |
 | ---: | ---: | ---: |
-| 1 | 227 ns | 0 B |
-| 8 | 470 ns | 0 B |
-| 129 | 3.88 µs | 0 B |
-| 4,096 | 160 µs | 0 B |
+| 50 | 34.5 µs | 36.7 µs |
+| 1,024 | 259 µs | 250 µs |
 
-Validation still visits every leaf. Publication visits only the range
-from the first changed reference through the last.
+The 50-row median rose by 6.3% and the 1,024-row median fell by 3.5%.
+The samples overlap for both sizes. All runs used 282–288 B/op.

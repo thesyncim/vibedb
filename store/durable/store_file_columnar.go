@@ -1263,11 +1263,62 @@ func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
 // per-tablet key chunk rather than macro-splitting an under-filled tablet.
 var errColumnarChunkTooLarge = errors.New("vibedb: columnar chunk too large for single tablet transaction")
 
+// columnarStage owns the ordered edits for one tablet. Both put and delete
+// copy untouched leaves in order. A replacement must pair each retired page
+// with its original slot. A split or removal invalidates that correspondence.
+type columnarStage struct {
+	current []structuralLeaf
+	leaves  []storeio.SegmentedTabletRouterLeaf
+	retired []storeio.PageRef
+	images  []columnarEncodedLeaf
+}
+
+func (p *columnarStage) stage(tx *storeio.WriteTransaction) ([]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef, *primaryLocalizedLeafSplit, error) {
+	last := -1
+	for _, enc := range p.images {
+		i := enc.position
+		logicalID, ok := storeio.CommonPrimaryLeafLogicalID(enc.bucket)
+		if !ok || i <= last || i >= len(p.leaves) || p.leaves[i].LocalID != enc.localID || p.leaves[i].Ref != (storeio.PageRef{}) {
+			return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		last = i
+		page, err := tx.Allocate(storeio.PagePrimaryLeaf, uint32(len(enc.image)), logicalID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		copy(page.Bytes(), enc.image)
+		if err := page.Stage(); err != nil {
+			return nil, nil, nil, err
+		}
+		p.leaves[i].Ref = page.Ref()
+	}
+	return p.leaves, p.retired, nil, nil
+}
+
+func (p *columnarStage) prepare(router *storeio.ResidentPrimaryRouter, tablet uint32, generation uint64) (storeio.TabletUpdates, bool) {
+	if len(p.images) == 0 || len(p.current) != len(p.leaves) || len(p.retired) != len(p.images) {
+		return storeio.TabletUpdates{}, false
+	}
+	first := p.images[0].position
+	end := p.images[len(p.images)-1].position + 1
+	if end-first == len(p.leaves) {
+		return router.PrepareTabletUpdates(tablet, p.leaves, generation)
+	}
+	for j, enc := range p.images {
+		old := p.current[enc.position]
+		if old.ref != p.retired[j] || old.localID != enc.localID || !bytes.Equal(old.fence, enc.fence) {
+			return storeio.TabletUpdates{}, false
+		}
+	}
+	return router.PrepareTabletRange(tablet, p.leaves, first, end, generation)
+}
+
 type columnarEncodedLeaf struct {
-	bucket  storeio.BucketID
-	localID uint16
-	fence   []byte
-	image   []byte
+	position int
+	bucket   storeio.BucketID
+	localID  uint16
+	fence    []byte
+	image    []byte
 }
 
 // A tablet rewrite owns one workspace through staging. Encoded leaves and
@@ -1547,6 +1598,7 @@ func (c *Table) putColumnarTabletLocked(
 			}
 			totalInserted += int64(inserted)
 			for _, enc := range encoded {
+				enc.position = len(newLeaves)
 				stagedImages = append(stagedImages, enc)
 				newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
 					LocalID: enc.localID,
@@ -1574,6 +1626,7 @@ func (c *Table) putColumnarTabletLocked(
 			totalInserted += int64(inserted)
 			retiredLeaves = append(retiredLeaves, leaf.ref)
 			for _, enc := range encoded {
+				enc.position = len(newLeaves)
 				stagedImages = append(stagedImages, enc)
 				// Placeholder Ref; filled in during stage(tx).
 				newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
@@ -1614,39 +1667,10 @@ func (c *Table) putColumnarTabletLocked(
 		return storeio.ErrTooManyPages
 	}
 
+	plan := columnarStage{current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
 	return c.commitPrimaryStructuralWithCountDelta(
 		state, path, structuralSplit, totalInserted, w.page[:],
-		func(tx *storeio.WriteTransaction) (
-			[]storeio.SegmentedTabletRouterLeaf,
-			[]storeio.PageRef,
-			*primaryLocalizedLeafSplit,
-			error,
-		) {
-			stagedIdx := 0
-			for i := range newLeaves {
-				if newLeaves[i].Ref != (storeio.PageRef{}) {
-					continue
-				}
-				enc := stagedImages[stagedIdx]
-				stagedIdx++
-				logicalID, ok := storeio.CommonPrimaryLeafLogicalID(enc.bucket)
-				if !ok {
-					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
-				}
-				txPage, err := tx.Allocate(
-					storeio.PagePrimaryLeaf, uint32(len(enc.image)), logicalID,
-				)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				copy(txPage.Bytes(), enc.image)
-				if err := txPage.Stage(); err != nil {
-					return nil, nil, nil, err
-				}
-				newLeaves[i].Ref = txPage.Ref()
-			}
-			return newLeaves, retiredLeaves, nil, nil
-		},
+		&plan, plan.stage,
 	)
 }
 
@@ -2472,6 +2496,7 @@ func (c *Table) deleteColumnarTabletLocked(
 			return 0, err
 		}
 		for _, enc := range encoded {
+			enc.position = len(newLeaves)
 			stagedImages = append(stagedImages, enc)
 			newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
 				LocalID: enc.localID,
@@ -2527,39 +2552,10 @@ func (c *Table) deleteColumnarTabletLocked(
 		return 0, storeio.ErrTooManyPages
 	}
 
+	plan := columnarStage{current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
 	err = c.commitPrimaryStructuralWithCountDelta(
 		state, path, structuralEmptyReclaim, -int64(totalDeleted), w.page[:],
-		func(tx *storeio.WriteTransaction) (
-			[]storeio.SegmentedTabletRouterLeaf,
-			[]storeio.PageRef,
-			*primaryLocalizedLeafSplit,
-			error,
-		) {
-			stagedIdx := 0
-			for i := range newLeaves {
-				if newLeaves[i].Ref != (storeio.PageRef{}) {
-					continue
-				}
-				enc := stagedImages[stagedIdx]
-				stagedIdx++
-				logicalID, ok := storeio.CommonPrimaryLeafLogicalID(enc.bucket)
-				if !ok {
-					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
-				}
-				txPage, err := tx.Allocate(
-					storeio.PagePrimaryLeaf, uint32(len(enc.image)), logicalID,
-				)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				copy(txPage.Bytes(), enc.image)
-				if err := txPage.Stage(); err != nil {
-					return nil, nil, nil, err
-				}
-				newLeaves[i].Ref = txPage.Ref()
-			}
-			return newLeaves, retiredLeaves, nil, nil
-		},
+		&plan, plan.stage,
 	)
 	if err != nil {
 		return 0, err

@@ -410,6 +410,15 @@ type TabletUpdates struct {
 // Only the first bucket needs a radix lookup. Consecutive ranks must match
 // all remaining buckets and local floors, including across tree blocks.
 func (r *ResidentPrimaryRouter) PrepareTabletUpdates(tablet uint32, leaves []SegmentedTabletRouterLeaf, generation uint64) (TabletUpdates, bool) {
+	return r.PrepareTabletRange(tablet, leaves, 0, len(leaves), generation)
+}
+
+// PrepareTabletRange validates [first,end) within a complete tablet. The
+// writer must have copied the prefix and suffix unchanged from this root.
+func (r *ResidentPrimaryRouter) PrepareTabletRange(tablet uint32, leaves []SegmentedTabletRouterLeaf, first, end int, generation uint64) (TabletUpdates, bool) {
+	if first < 0 || first >= end || end > len(leaves) {
+		return TabletUpdates{}, false
+	}
 	if r == nil || r.tree == nil || r.buckets == nil || len(leaves) == 0 || generation <= r.Generation() || generation >= 1<<48 || len(leaves[0].Fence) != 0 {
 		return TabletUpdates{}, false
 	}
@@ -417,19 +426,21 @@ func (r *ResidentPrimaryRouter) PrepareTabletUpdates(tablet uint32, leaves []Seg
 	if !ok || residentTabletLocalCount(locals) != len(leaves) {
 		return TabletUpdates{}, false
 	}
-	var start int
-	firstChange, end := 0, 0
-	for i, leaf := range leaves {
+	base, ok := MakeTabletLocalIdentityBucket(tablet, uint32(leaves[0].LocalID))
+	if !ok {
+		return TabletUpdates{}, false
+	}
+	head, ok := r.ResolveBucketID(BucketID(base))
+	if !ok {
+		return TabletUpdates{}, false
+	}
+	start := int(head.rank)
+	firstChange, limit := 0, 0
+	for i := first; i < end; i++ {
+		leaf := leaves[i]
 		bucket, made := MakeTabletLocalIdentityBucket(tablet, uint32(leaf.LocalID))
 		if !made || segmentedTabletRouterValidateLeafRef(leaf.Ref, BucketID(bucket), PagePrimaryLeaf, generation) != nil {
 			return TabletUpdates{}, false
-		}
-		if i == 0 {
-			first, found := r.ResolveBucketID(BucketID(bucket))
-			if !found {
-				return TabletUpdates{}, false
-			}
-			start = int(first.rank)
 		}
 		entry, found := r.tree.at(start + i)
 		if !found || (i > 0 && !bytes.Equal(leaf.Fence, entry.fence)) {
@@ -440,13 +451,13 @@ func (r *ResidentPrimaryRouter) PrepareTabletUpdates(tablet uint32, leaves []Seg
 			return TabletUpdates{}, false
 		}
 		if route.Ref != leaf.Ref {
-			if end == 0 {
+			if limit == 0 {
 				firstChange = i
 			}
-			end = i + 1
+			limit = i + 1
 		}
 	}
-	return TabletUpdates{router: r, leaves: leaves[firstChange:end], generation: generation, start: start + firstChange}, true
+	return TabletUpdates{router: r, leaves: leaves[firstChange:limit], generation: generation, start: start + firstChange}, true
 }
 
 // Publish installs a validated tablet after admission with readers fenced.

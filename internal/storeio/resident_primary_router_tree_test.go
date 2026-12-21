@@ -220,3 +220,52 @@ func BenchmarkResidentTabletUpdates(b *testing.B) {
 		})
 	}
 }
+
+func TestResidentPrimaryRouterSparseRange(t *testing.T) {
+	r, leaves := wideTabletUpdates(t, TabletLocalIdentityLocalCount)
+	for _, bounds := range [][2]int{{-1, 1}, {1, 1}, {2, 1}, {0, len(leaves) + 1}} {
+		if _, ok := r.PrepareTabletRange(1, leaves, bounds[0], bounds[1], 2); ok {
+			t.Fatalf("invalid range %v", bounds)
+		}
+	}
+	for j, i := range []int{0, residentRouteBlockSize - 1, len(leaves) - 1} {
+		gen := uint64(j + 2)
+		leaves[i].Ref.Generation = gen
+		floor := leaves[i].Fence
+		leaves[i].Fence = []byte("wrong")
+		if _, ok := r.PrepareTabletRange(1, leaves, i, i+1, gen); ok {
+			t.Fatal("moved fence accepted")
+		}
+		leaves[i].Fence = floor
+		u, ok := r.PrepareTabletRange(1, leaves, i, i+1, gen)
+		if !ok || len(u.leaves) != 1 || u.start != i+1 {
+			t.Fatalf("range at %d", i)
+		}
+		u.Publish()
+	}
+	for i, leaf := range leaves {
+		route, ok := r.RouteAtRank(i + 1)
+		if !ok || route.Ref != leaf.Ref {
+			t.Fatalf("mismatch at %d", i)
+		}
+	}
+}
+
+func BenchmarkResidentTabletSparseRange(b *testing.B) {
+	for _, count := range []int{1, 8, 129, TabletLocalIdentityLocalCount} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			r, leaves := wideTabletUpdates(b, count)
+			i := count / 2
+			b.ReportAllocs()
+			for b.Loop() {
+				gen := r.Generation() + 1
+				leaves[i].Ref.Generation = gen
+				u, ok := r.PrepareTabletRange(1, leaves, i, i+1, gen)
+				if !ok {
+					b.Fatal("prepare")
+				}
+				u.Publish()
+			}
+		})
+	}
+}

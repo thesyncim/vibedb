@@ -852,7 +852,7 @@ func (c *Table) commitPrimaryStructural(
 	kind primaryStructuralKind,
 	stage structuralLeafStager,
 ) error {
-	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, nil, stage)
+	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, nil, nil, stage)
 }
 
 func (c *Table) commitPrimaryStructuralWithCountDelta(
@@ -861,6 +861,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	kind primaryStructuralKind,
 	docCountDelta int64,
 	routerScratch []byte,
+	edits *columnarStage,
 	stage structuralLeafStager,
 ) (err error) {
 	silent := c.deviceSilentStructuralLane()
@@ -941,8 +942,8 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}
 	var updates storeio.TabletUpdates
 	var reuse bool
-	if !isLocalized && macro == nil && routerScratch != nil && !c.anyActiveReaders() {
-		updates, reuse = c.primaryRouter.Load().PrepareTabletUpdates(tabletID, finalLeaves, generation)
+	if !isLocalized && macro == nil && edits != nil && !c.anyActiveReaders() {
+		updates, reuse = edits.prepare(c.primaryRouter.Load(), tabletID, generation)
 	}
 	if !isLocalized && !reuse {
 		tablets := []storeio.ResidentPrimaryTabletReplacement{{

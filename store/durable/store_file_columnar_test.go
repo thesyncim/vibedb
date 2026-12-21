@@ -1924,3 +1924,61 @@ func TestColumnarRewriteRouterLifetime(t *testing.T) {
 		t.Fatal("rewrite modified pinned router")
 	}
 }
+
+func TestColumnarRewriteSparsePublication(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "sparse.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	for i := range 12 {
+		keys, b := buildColumnarTestBatch(i*1024, 1024)
+		err := table.PutColumnarBatch(keys, b)
+		columnbatch.PutBatch(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := table.primaryRouter.Load()
+	if r.Len() < 3 {
+		t.Fatalf("fixture has only %d leaves", r.Len())
+	}
+	keys, b := buildColumnarTestBatch(6144, 1)
+	defer columnbatch.PutBatch(b)
+	b.Cols[1].I64[0]++
+	refs := make([]storeio.PageRef, r.Len())
+	for step := range 2 {
+		for i := range refs {
+			route, _ := r.RouteAtRank(i)
+			refs[i] = route.Ref
+		}
+		if step == 0 {
+			if err := table.PutColumnarBatch(keys, b); err != nil {
+				t.Fatal(err)
+			}
+		} else if n, err := table.DeleteColumnarKeys(keys); err != nil || n != 1 {
+			t.Fatalf("delete %d %v", n, err)
+		}
+		if table.primaryRouter.Load() != r {
+			t.Fatal("sparse edit rebuilt router")
+		}
+		changed := 0
+		for i, ref := range refs {
+			route, _ := r.RouteAtRank(i)
+			if route.Ref != ref {
+				changed++
+				if i == 0 || i == len(refs)-1 {
+					t.Fatalf("expected interior edit at step %d, got %d of %d", step, i, len(refs))
+				}
+				if route.Ref.Generation != r.Generation() {
+					t.Fatal("stale generation")
+				}
+			}
+		}
+		if changed != 1 {
+			t.Fatalf("step %d changed %d references", step, changed)
+		}
+	}
+}
