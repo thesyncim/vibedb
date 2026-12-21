@@ -3271,9 +3271,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	if table.isColumnar() {
 		err = commitColumnarTxTable(table, state)
 	} else {
-		err = collection.Update(func(batch *durable.WriteBatch) error {
-			return fillWriteBatchFromTxTable(batch, state)
-		})
+		err = state.applyWrites(collection)
 	}
 	if collectionMutationPublished(collection, beforeGeneration, err) {
 		table.conflicts.recordTransaction(state)
@@ -3321,17 +3319,8 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 					return target.id[:], target.document, false, true
 				}
 			} else {
-				state := dirty[di].state
-				for wi < state.writes.count() {
-					key, entry := state.writes.at(wi)
-					wi++
-					if entry.remove {
-						if !entry.existed {
-							continue
-						}
-						return byteview.Bytes(key), nil, true, true
-					}
-					return byteview.Bytes(key), entry.document(), false, true
+				if key, value, remove, ok := dirty[di].state.writes.nextWrite(&wi); ok {
+					return key, value, remove, true
 				}
 				di++
 			}
@@ -3351,24 +3340,28 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	return transactionBatchError(err)
 }
 
-func fillWriteBatchFromTxTable(batch *durable.WriteBatch, state *txTable) error {
-	for wi := range state.writes.count() {
-		key, entry := state.writes.at(wi)
-		// INSERT followed by DELETE in one transaction is a net no-op for a key
-		// absent at its first statement observation. Do not make another
-		// transaction conflict with an event that was never published.
-		if !entry.existed && entry.remove {
-			continue
-		}
+func (state *txTable) applyWrites(table *durable.Table) error {
+	var pos int
+	return table.ApplyWrites(func() ([]byte, []byte, bool, bool) {
+		return state.writes.nextWrite(&pos)
+	})
+}
+
+// An insert followed by a delete of a previously absent key has no
+// published effect. Skip it consistently for single and multi-table commits.
+func (w *txWriteSet) nextWrite(pos *int) (key, value []byte, remove, ok bool) {
+	for *pos < w.count() {
+		k, entry := w.at(*pos)
+		*pos++
 		if entry.remove {
-			if err := batch.Delete(byteview.Bytes(key)); err != nil {
-				return transactionBatchError(err)
+			if !entry.existed {
+				continue
 			}
-		} else if err := batch.Put(byteview.Bytes(key), entry.document()); err != nil {
-			return transactionBatchError(err)
+			return byteview.Bytes(k), nil, true, true
 		}
+		return byteview.Bytes(k), entry.document(), false, true
 	}
-	return nil
+	return nil, nil, false, false
 }
 
 // validateWriteSet enforces optimistic concurrency: every key the transaction

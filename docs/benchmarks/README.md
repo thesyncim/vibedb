@@ -1585,3 +1585,22 @@ descriptor storage still allocated. These counts do not measure latency.
 The connection can reuse up to 256 mutation entries per retained table
 and up to 64 KiB of row buffers in that pool. A buffer over 2 KiB skips
 the pool. Duplicate checks reuse a cleared map for 9–128 input rows.
+
+### Heap allocations during grouped commits
+
+With `DENSE_ALLOCS=1`, the dense grouped benchmark also samples the
+process heap immediately before and after each explicit commit. A fresh
+database starts each run. The counters include other runtime activity
+during those calls. They exclude argument preparation, begin and execution.
+
+| M4 Max run order | Commit calls | Allocations | Heap bytes allocated | Calls with zero allocations |
+| --- | ---: | ---: | ---: | ---: |
+| 623ffa739 | 256 | 1,542 | 3,130,824 | 0 |
+| Private batch | 256 | 1,284 | 3,128,816 | 190 |
+| Private batch | 256 | 1,288 | 3,129,040 | 189 |
+| 623ffa739 | 256 | 1,540 | 3,130,696 | 0 |
+
+SQL streams puts and deletes into a private batch. A public
+`Table.Update` callback can retain a handle, so it still receives a
+fresh one that expires when the callback returns. Avoiding that small
+object leaves almost all of the allocated bytes to address.

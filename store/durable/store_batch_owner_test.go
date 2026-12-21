@@ -537,3 +537,63 @@ func TestPrivateUpdateReusesBatchOwnerWithoutAllocation(t *testing.T) {
 }
 
 var errBatchOwnerCallback = errors.New("batch owner callback failure")
+
+func TestApplyWritesBorrowedRowsAndAtomicFailure(t *testing.T) {
+	c, _ := openBatchTable(t, testBatchOptions(2))
+	key := []byte("a")
+	doc := []byte(`{"v":1}`)
+	write := func(n int) error {
+		i := 0
+		return c.ApplyWrites(func() ([]byte, []byte, bool, bool) {
+			key[0] = 'a' + byte(i)
+			doc[5] = '1' + byte(i)
+			i++
+			return key, doc, false, i <= n
+		})
+	}
+	if err := write(3); !errors.Is(err, ErrBatchTooLarge) || c.Len() != 0 {
+		t.Fatalf("overflow returned %v with %d visible rows", err, c.Len())
+	}
+	if err := write(2); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{"a": `{"v":1}`, "b": `{"v":2}`} {
+		if got, found, err := c.AppendRaw(nil, []byte(k)); err != nil || !found || string(got) != want {
+			t.Fatalf("%s = %s, found %t, err %v", k, got, found, err)
+		}
+	}
+	i := 0
+	if err := c.ApplyWrites(func() ([]byte, []byte, bool, bool) {
+		i++
+		if i == 1 {
+			return []byte("a"), nil, true, true
+		}
+		return []byte("b"), []byte(`{"v":3}`), false, i == 2
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := c.AppendRaw(nil, []byte("b")); c.Len() != 1 || err != nil || !found || string(got) != `{"v":3}` {
+		t.Fatalf("mixed batch left %d rows, b = %s, found %t, err %v", c.Len(), got, found, err)
+	}
+}
+
+func TestApplyWritesReusesPrivateHandle(t *testing.T) {
+	c, _ := openBatchTable(t, testBatchOptions(2))
+	var retained *WriteBatch
+	if err := c.Update(func(b *WriteBatch) error { retained = b; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	next := func() ([]byte, []byte, bool, bool) {
+		if retained.owned() {
+			panic("public batch reactivated")
+		}
+		return nil, nil, false, false
+	}
+	if got := testing.AllocsPerRun(100, func() {
+		if err := c.ApplyWrites(next); err != nil {
+			panic(err)
+		}
+	}); got != 0 {
+		t.Fatalf("empty iterator allocated %v times", got)
+	}
+}

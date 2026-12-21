@@ -855,20 +855,10 @@ func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*
 
 	if next != nil {
 		for i, m := range ordered {
-			w := ws.batches[i]
-			for {
-				key, value, remove, ok := next(m.Name)
-				if !ok {
-					break
-				}
-				if remove {
-					err = w.Delete(key)
-				} else {
-					err = w.Put(key, value)
-				}
-				if err != nil {
-					return err
-				}
+			if err := ws.batches[i].collectWrites(func() ([]byte, []byte, bool, bool) {
+				return next(m.Name)
+			}); err != nil {
+				return err
 			}
 		}
 	} else if err := fn(batch); err != nil {

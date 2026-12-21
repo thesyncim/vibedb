@@ -72,6 +72,7 @@ func main() {
 		measure := os.Getenv("DENSE_ALLOCS") == "1"
 		var before, after runtime.MemStats
 		var mallocs, allocated, zero uint64
+		var commitMallocs, commitBytes, commitZero uint64
 		start := time.Now()
 		for i := 1; i <= n; i += batch {
 			if grouped && (i-1)%64 == 0 {
@@ -95,7 +96,18 @@ func main() {
 			}
 			must(err)
 			if grouped && (i+batch-1)%64 == 0 {
+				if measure {
+					runtime.ReadMemStats(&before)
+				}
 				must(db.Commit(ctx))
+				if measure {
+					runtime.ReadMemStats(&after)
+					commitMallocs += after.Mallocs - before.Mallocs
+					commitBytes += after.TotalAlloc - before.TotalAlloc
+					if after.Mallocs == before.Mallocs {
+						commitZero++
+					}
+				}
 			}
 			if int(res.RowsAffected) != batch {
 				panic(i)
@@ -103,6 +115,9 @@ func main() {
 		}
 		if measure {
 			fmt.Printf("exec %d calls %d mallocs %d bytes %d zero-alloc calls\n", n/batch, mallocs, allocated, zero)
+			if grouped {
+				fmt.Printf("commit %d calls %d mallocs %d bytes %d zero-alloc calls\n", n/64, commitMallocs, commitBytes, commitZero)
+			}
 		} else {
 			fmt.Println("load", time.Since(start))
 		}

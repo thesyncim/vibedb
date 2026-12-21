@@ -942,9 +942,7 @@ func commitColumnarTxTable(table *table, state *txTable) error {
 	}
 	// A delete and a put must share one durable publication point.
 	if len(delKeys) > 0 && len(putKeys) > 0 {
-		return table.collection.Update(func(batch *durable.WriteBatch) error {
-			return fillWriteBatchFromTxTable(batch, state)
-		})
+		return state.applyWrites(table.collection)
 	}
 	if len(delKeys) > 0 {
 		if _, err := deleteColumnarRows(table, delKeys); err != nil {

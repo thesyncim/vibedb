@@ -343,6 +343,34 @@ func (c *Table) Update(fn func(*WriteBatch) error) (err error) {
 	return c.updatePrimaryBatch(fn)
 }
 
+// ApplyWrites atomically applies puts and deletes from next until ok is
+// false. The iterator must not reenter the table. Key and value are borrowed
+// until the next call. The private batch handle never escapes to the caller.
+func (c *Table) ApplyWrites(next func() (key, value []byte, remove, ok bool)) error {
+	if next == nil {
+		return errors.New("vibedb: ApplyWrites requires an iterator")
+	}
+	return c.updatePrimaryBatchPrivate(func(b *WriteBatch) error {
+		return b.collectWrites(next)
+	})
+}
+
+func (b *WriteBatch) collectWrites(next func() ([]byte, []byte, bool, bool)) error {
+	for {
+		key, value, remove, ok := next()
+		if !ok {
+			return nil
+		}
+		if remove {
+			if err := b.Delete(key); err != nil {
+				return err
+			}
+		} else if err := b.Put(key, value); err != nil {
+			return err
+		}
+	}
+}
+
 // PutBatch copies a slice of rows into one atomic write. The extractor
 // never receives the private batch handle and must not reenter the table.
 func PutBatch[T any](c *Table, rows []T, extract func(T) ([]byte, []byte)) error {
