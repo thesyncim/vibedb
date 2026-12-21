@@ -643,7 +643,7 @@ func (e *encoder) appendBvec(dst []byte, acc *bytesAcc, kind uint8, depth int) [
 	}
 	var ls ivStats
 	plainCost := 1 + estimateStats(lens, &ls) + total
-	if ls.mn == ls.mx && n >= 2 && allEqual(refs) {
+	if ls.mn == ls.mx && n >= 2 && (acc.dictLive() && len(acc.dvals) == 1 || allEqual(refs)) {
 		dst = append(dst, encConst)
 		dst = appendUvarint(dst, uint64(len(refs[0])))
 		return append(dst, refs[0]...)
@@ -657,8 +657,28 @@ func (e *encoder) appendBvec(dst []byte, acc *bytesAcc, kind uint8, depth int) [
 	if tmplOK {
 		best = tmplCost
 	}
-	nd, dictData, ok := e.bytesDict(L, refs, best)
-	if ok {
+	if acc.dictLive() {
+		// The builder already deduplicated these values; apply bytesDict's
+		// give-up rules so the choice matches a fresh pass.
+		nd, dictData := len(acc.dvals), acc.dbytes
+		if nd <= max(n/2, 1) && dictData < best {
+			dlens := grow64(L.dict, nd)
+			for i, v := range acc.dvals {
+				dlens[i] = int64(len(v))
+			}
+			L.dict = dlens
+			c := 1 + uvarintLen(uint64(nd)) + estimateStats(dlens, &L.sd) + dictData + 2 + packedLen(n, bitWidth(uint64(nd-1)))
+			if c < best {
+				dst = append(dst, encDict)
+				dst = appendUvarint(dst, uint64(nd))
+				dst = e.appendIvecStats(dst, dlens, depth+1, &L.sd)
+				for _, v := range acc.dvals {
+					dst = append(dst, v...)
+				}
+				return e.appendCodes(dst, acc.codes, depth+1)
+			}
+		}
+	} else if nd, dictData, ok := e.bytesDict(L, refs, best); ok {
 		dlens := grow64(L.dict, nd)
 		for i, idx := range L.dictIdx {
 			dlens[i] = int64(len(refs[idx]))

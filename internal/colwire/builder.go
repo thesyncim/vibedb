@@ -45,6 +45,9 @@ func (b *Builder) SetBorrow(borrow bool) {
 	for i := range b.cols {
 		for j := range b.cols[i].bv {
 			b.cols[i].bv[j].borrow = borrow
+			if borrow {
+				b.cols[i].bv[j].kill()
+			}
 		}
 	}
 }
@@ -77,7 +80,32 @@ type bytesAcc struct {
 	slab   []byte   // slab being filled (len = bytes used)
 	slabs  [][]byte // every slab; slabs[k] for k < si hold their used bytes
 	si     int
+
+	// Incremental dictionary over copied values of at most 16 bytes: a
+	// repeat stores a view of the first copy and its code instead of
+	// copying again, and the encoder reuses the codes. It dies (dead) on the
+	// first longer value or when the values look unique, using the same
+	// give-up rules as the encoder's bytesDict, so the encoded output is
+	// identical either way.
+	dead       bool
+	dbytes     int      // sum of dictionary value lengths
+	dvals      []string // dictionary values in first-occurrence order
+	codes      []int64  // code per value, parallel to refs
+	dt         *accDict
+	pendingVal bool
 }
+
+type accDict struct {
+	hc     [accDictSlots]uint32 // len<<24 | code+1 (0 empty)
+	k0, k1 [accDictSlots]uint64
+}
+
+// accDictMax bounds the incremental dictionary; larger dictionaries are
+// still found by the encoder's own pass.
+const (
+	accDictMax   = 128
+	accDictSlots = 2 * accDictMax
+)
 
 const (
 	slabMin = 4 << 10
@@ -92,13 +120,74 @@ func (a *bytesAcc) pushString(s string) {
 		a.refs = append(a.refs, s)
 		return
 	}
+	if !a.dead {
+		if len(s) > 16 {
+			a.kill()
+		} else if a.dictPush(s) {
+			return
+		}
+	}
 	if cap(a.slab)-len(a.slab) < len(s) {
 		a.nextSlab(len(s))
 	}
 	a.copied++
 	n := len(a.slab)
 	a.slab = append(a.slab, s...)
-	a.refs = append(a.refs, byteview.String(a.slab[n:len(a.slab):len(a.slab)]))
+	v := byteview.String(a.slab[n:len(a.slab):len(a.slab)])
+	a.refs = append(a.refs, v)
+	if a.pendingVal {
+		a.dvals[len(a.dvals)-1] = v
+		a.pendingVal = false
+	}
+}
+
+// dictPush looks s (at most 16 bytes) up in the incremental dictionary. On
+// a hit it records the code and a view of the stored copy and reports true.
+// On a miss it records the new code and reports false (the caller copies s,
+// which becomes the entry's stored value), or kills the dictionary.
+func (a *bytesAcc) dictPush(s string) bool {
+	t := a.dt
+	if t == nil {
+		t = new(accDict)
+		a.dt = t
+	}
+	ln := uint32(len(s))
+	w0, w1 := wordsUpTo16(stringBytes(s))
+	slot := mixWords(w0^uint64(ln)<<56, w1) & (accDictSlots - 1)
+	tag := ln << 24
+	for {
+		c := t.hc[slot]
+		if c == 0 {
+			break
+		}
+		if c&^(1<<24-1) == tag && t.k0[slot] == w0 && t.k1[slot] == w1 {
+			code := c&(1<<24-1) - 1
+			a.codes = append(a.codes, int64(code))
+			a.refs = append(a.refs, a.dvals[code])
+			return true
+		}
+		slot = (slot + 1) & (accDictSlots - 1)
+	}
+	nd, i := len(a.dvals), len(a.refs)
+	if nd >= accDictMax || (i >= 64 && nd*4 > i*3) {
+		a.kill()
+		return false
+	}
+	t.hc[slot] = tag | uint32(nd+1)
+	t.k0[slot], t.k1[slot] = w0, w1
+	a.codes = append(a.codes, int64(nd))
+	a.dbytes += len(s)
+	// The stored copy is appended by the caller; fix up dvals there.
+	a.dvals = append(a.dvals, "")
+	a.pendingVal = true
+	return false
+}
+
+func (a *bytesAcc) kill() {
+	a.dead = true
+	if a.dt != nil {
+		clear(a.dt.hc[:])
+	}
 }
 
 // nextSlab moves to the next retained slab with room for need bytes,
@@ -128,6 +217,15 @@ func (a *bytesAcc) reset() {
 	}
 	a.refs = a.refs[:0]
 	a.total, a.copied, a.si, a.slab = 0, 0, 0, nil
+	if !a.dead && a.dt != nil {
+		clear(a.dt.hc[:])
+	}
+	a.dead, a.dbytes, a.dvals, a.codes = a.borrow, 0, a.dvals[:0], a.codes[:0]
+}
+
+// dictLive reports whether the incremental dictionary covers every value.
+func (a *bytesAcc) dictLive() bool {
+	return !a.dead && !a.borrow && len(a.codes) == len(a.refs) && len(a.refs) != 0
 }
 
 func (c *colBuilder) reset() {

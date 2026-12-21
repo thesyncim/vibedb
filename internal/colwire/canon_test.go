@@ -2,6 +2,7 @@ package colwire
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"strconv"
@@ -64,5 +65,36 @@ func TestBuilderNumberFidelity(t *testing.T) {
 	check(cells)
 	for _, c := range cells {
 		check([]query.Cell{c, c, c})
+	}
+}
+
+// TestIncrementalStringDict covers the builder's at-append string dictionary:
+// its output must match the encoder's own dictionary pass (roundTrip checks
+// copying and borrowing builders byte for byte) at every give-up point.
+func TestIncrementalStringDict(t *testing.T) {
+	short := func(i int) string { return fmt.Sprintf("v%03d", i) }
+	cases := map[string]func(i int) string{
+		"few":         func(i int) string { return short(i % 5) },
+		"constant":    func(int) string { return "constant-tenant" },
+		"len16":       func(i int) string { return fmt.Sprintf("%016d", i%3) },
+		"max":         func(i int) string { return short(i % accDictMax) },
+		"overflow":    func(i int) string { return short(i % (accDictMax + 1)) },
+		"unique":      func(i int) string { return short(i) },
+		"late_long":   func(i int) string { return map[bool]string{true: "a-much-longer-value", false: short(i % 3)}[i == 900] },
+		"half":        func(i int) string { return short(i / 2) },
+		"empty_mixed": func(i int) string { return []string{"", "a", ""}[i%3] },
+	}
+	for name, gen := range cases {
+		for _, rows := range []int{1, 2, 3, 63, 64, 65, 200, 1000} {
+			src := make([]query.Cell, rows)
+			for i := range src {
+				if name != "constant" && i%17 == 16 {
+					src[i] = query.NullCell()
+					continue
+				}
+				src[i] = mustCell(t, strconv.Quote(gen(i)))
+			}
+			roundTrip(t, src, rows, 1, Options{Compression: CompressNone})
+		}
 	}
 }
