@@ -1878,3 +1878,64 @@ func staleSequence(err error) *sequenceStaleError {
 	}
 	return nil
 }
+
+// lazySessionSequences is the session's sequence provider for one
+// statement; it opens the session's sequence state only when an expression
+// first draws a sequence.
+type lazySessionSequences struct{ session *postgresSession }
+
+var _ query.SequenceProvider = (*lazySessionSequences)(nil)
+
+func (l *lazySessionSequences) provider() (*clusterSequenceSession, error) {
+	if l == nil || l.session == nil {
+		return nil, driver.ErrSequenceNotFound
+	}
+	seq := l.session.sequenceSession()
+	if seq == nil {
+		return nil, driver.ErrSequenceNotFound
+	}
+	return seq, nil
+}
+
+func (l *lazySessionSequences) NextVal(name string) (int64, error) {
+	seq, err := l.provider()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q", err, name)
+	}
+	return seq.NextVal(name)
+}
+
+func (l *lazySessionSequences) CurrVal(name string) (int64, error) {
+	seq, err := l.provider()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q", err, name)
+	}
+	return seq.CurrVal(name)
+}
+
+func (l *lazySessionSequences) SetVal(name string, value int64, isCalled bool) (int64, error) {
+	seq, err := l.provider()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q", err, name)
+	}
+	return seq.SetVal(name, value, isCalled)
+}
+
+func (l *lazySessionSequences) LastVal() (int64, error) {
+	seq, err := l.provider()
+	if err != nil {
+		return 0, err
+	}
+	return seq.LastVal()
+}
+
+var _ driver.ClusterIdentitySource = (*lazySessionSequences)(nil)
+
+// ClusterIdentityGenerator lets SERIAL and IDENTITY columns draw from the
+// cluster ID generator without opening the session's sequence state.
+func (l *lazySessionSequences) ClusterIdentityGenerator() *driver.ClusterIDGenerator {
+	if l == nil || l.session == nil || l.session.backend == nil || l.session.backend.Executor == nil {
+		return nil
+	}
+	return l.session.backend.Executor.clusterIDGen()
+}
