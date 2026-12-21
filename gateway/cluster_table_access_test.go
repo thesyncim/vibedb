@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -18,15 +19,24 @@ import (
 type countingParticipants struct {
 	*ShardParticipantAdapter
 	points, batches, pages atomic.Int64
+	latency                time.Duration // simulated network round trip
+}
+
+func (c *countingParticipants) wait() {
+	if c.latency > 0 {
+		time.Sleep(c.latency)
+	}
 }
 
 func (c *countingParticipants) ReadMVCC(ctx context.Context, groupID uint64, key []byte, cut hlc.ReadCut, txnID uint64) (distributedtxn.ParticipantReadResult, error) {
 	c.points.Add(1)
+	c.wait()
 	return c.ShardParticipantAdapter.ReadMVCC(ctx, groupID, key, cut, txnID)
 }
 
 func (c *countingParticipants) ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, txnID uint64) ([]distributedtxn.ParticipantReadResult, error) {
 	c.batches.Add(1)
+	c.wait()
 	out := make([]distributedtxn.ParticipantReadResult, len(keys))
 	for i, key := range keys {
 		res, err := c.ShardParticipantAdapter.ReadMVCC(ctx, groupID, key, cut, txnID)
@@ -40,6 +50,7 @@ func (c *countingParticipants) ReadMVCCBatch(ctx context.Context, groupID uint64
 
 func (c *countingParticipants) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, scratch *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
 	c.pages.Add(1)
+	c.wait()
 	return c.ShardParticipantAdapter.ScanKeyPageInto(ctx, groupID, prefix, after, limit, scratch)
 }
 
@@ -336,4 +347,66 @@ func TestClusterTableAccessTxn(t *testing.T) {
 	if _, err := open().Reader("missing"); err != tableaccess.ErrUnknownTable {
 		t.Fatalf("unknown table: %v", err)
 	}
+}
+
+// BenchmarkClusterTableAccessScan compares the contract scan, which reads all
+// shards' pages in parallel rounds, with the serial shard-after-shard table
+// walk, under a simulated 200us network round trip.
+func BenchmarkClusterTableAccessScan(b *testing.B) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(&testing.T{})
+	var ws DistributedTxWorkspace
+	s, table := h.begin(b, &ws)
+	const n = 2048
+	for i := range n {
+		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	h.parts.latency = 200 * time.Microsecond
+	report := func(b *testing.B, rows int) {
+		if rows != n {
+			b.Fatalf("scanned %d rows, want %d", rows, n)
+		}
+		trips := h.parts.batches.Load() + h.parts.points.Load() + h.parts.pages.Load()
+		b.ReportMetric(float64(trips)/float64(b.N), "roundtrips/op")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+	}
+	b.Run("contract-parallel", func(b *testing.B) {
+		s, table := h.begin(b, &ws)
+		defer s.Rollback(ctx)
+		h.parts.reset()
+		rows := 0
+		b.ReportAllocs()
+		for b.Loop() {
+			rows = 0
+			if err := table.Scan(ctx, tableaccess.Span{}, 0, func(batch *tableaccess.RowBatch) error {
+				rows += batch.Len()
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		report(b, rows)
+	})
+	b.Run("serial-table-walk", func(b *testing.B) {
+		s, _ := h.begin(b, &ws)
+		defer s.Rollback(ctx)
+		h.parts.reset()
+		rows := 0
+		b.ReportAllocs()
+		for b.Loop() {
+			rows = 0
+			if err := s.forEachTableRow(ctx, h.snap, "items", func(distributedCandidateRow) error {
+				rows++
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		report(b, rows)
+	})
 }
