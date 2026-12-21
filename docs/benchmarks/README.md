@@ -1631,3 +1631,23 @@ checkpoints triggered during statement execution.
 Split preparation still allocated 126 objects in each profile. The page
 cache directory and exact-index buffers remain major cold costs. These
 measurements describe cumulative heap allocation, not resident memory.
+
+### Indexed split fence storage
+
+The indexed tail writer now reserves 512 bytes for fence keys on its
+first split. Each new split writes beyond the published keys. A failed
+attempt leaves that boundary unchanged. Long keys can use separate storage.
+Checkpointing releases the full buffer for reuse. Reader snapshots continue
+to own their routing data independently.
+
+Two profiled pairs of the dense grouped load on the M4 Max gave these
+counts. Each run used a fresh database and 256 commits.
+
+| Build | Allocations during commit | Heap bytes allocated during commit |
+| --- | ---: | ---: |
+| dba16f91d | 1,273 and 1,275 | 2,601,688 and 2,602,552 |
+| Reused fence keys | 1,155 and 1,154 | 2,591,904 and 2,591,856 |
+
+In the first pair, the split preparation function itself went from 126
+allocations to two. Both grew the leaf image buffer. The immutable router
+and bucket index still allocate when a split publishes new routes.

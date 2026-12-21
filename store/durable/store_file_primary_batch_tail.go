@@ -775,11 +775,19 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	if c.primaryTailSplit != nil {
 		prefix = c.primaryTailSplit.leaves[:len(c.primaryTailSplit.leaves)-1]
 	}
+	var lineage *primaryTailSplitLineage
+	var space tailFenceSpace
+	if c.primaryExactActive() {
+		lineage = c.nextIndexedTail()
+		space = c.indexedTailScratch.unusedFences(c.primaryTailSplit)
+	} else {
+		lineage = new(primaryTailSplitLineage)
+	}
 	var floors [2][]byte
 	newFloors := slices.Grow(floors[:0], newFloorCount)[:newFloorCount]
 	if c.primaryTailSplit == nil {
 		floor, floorOK := path.anchor.AppendFenceAt(
-			make([]byte, 0, storeio.CommonPrimaryLeafMaxKeyBytes), anchorCount-1,
+			space.take(storeio.CommonPrimaryLeafMaxKeyBytes)[:0], anchorCount-1,
 		)
 		if !floorOK || len(floor) > storeio.CommonPrimaryLeafMaxKeyBytes {
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
@@ -798,7 +806,7 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 			return stagedPrimaryBatch{}, storeio.ErrInvalidWrite
 		}
 		floor, floorErr := storeio.ShortestPrimaryFence(
-			make([]byte, len(cut)), unionKeys[position-1], cut,
+			space.take(len(cut)), unionKeys[position-1], cut,
 		)
 		if floorErr != nil {
 			return stagedPrimaryBatch{}, floorErr
@@ -825,12 +833,6 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
 
-	var lineage *primaryTailSplitLineage
-	if c.primaryExactActive() {
-		lineage = c.nextIndexedTail()
-	} else {
-		lineage = new(primaryTailSplitLineage)
-	}
 	newLeaves := slices.Grow(lineage.leaves[:0], len(prefix)+len(newFloors))
 	newLeaves = append(newLeaves, prefix...)
 	zone := source.leafRoute.Zone
@@ -1259,10 +1261,39 @@ func (c *Table) primaryTailBatchCandidate(
 const indexedTailLimit = 16
 
 type indexedTailScratch struct {
+	fences  [2 * storeio.CommonPrimaryLeafMaxKeyBytes]byte
 	lineage [2]primaryTailSplitLineage
 	leaves  [2][indexedTailLimit]primaryTailSplitLeaf
 	stage   primaryTailSplitStage
 	retired [1]storeio.PageRef
+}
+
+// A split keeps all prior floors and adds one on the right. Both lineage
+// slots share this append-only prefix. Derive the unused suffix from the
+// published leaves so a failed attempt consumes nothing. The reader router
+// owns its own copy, so checkpointing releases the whole prefix.
+type tailFenceSpace []byte
+
+func (s *indexedTailScratch) unusedFences(current *primaryTailSplitLineage) tailFenceSpace {
+	free := s.fences[:]
+	if current != nil {
+		for _, leaf := range current.leaves {
+			if cap(leaf.localFloor) >= len(free) {
+				return nil
+			}
+			free = free[cap(leaf.localFloor):]
+		}
+	}
+	return free
+}
+
+func (space *tailFenceSpace) take(n int) []byte {
+	free := *space
+	if len(free) < n {
+		return make([]byte, n)
+	}
+	*space = free[n:]
+	return free[:n:n]
 }
 
 func (c *Table) nextIndexedTail() *primaryTailSplitLineage {

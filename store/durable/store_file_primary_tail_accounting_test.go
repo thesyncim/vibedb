@@ -154,3 +154,59 @@ func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 		}
 	})
 }
+
+func TestPrimaryTailFenceRetryAndExhaustion(t *testing.T) {
+	var table Table
+	first := table.nextIndexedTail()
+	s := table.indexedTailScratch
+	space := s.unusedFences(nil)
+	left := space.take(len(s.fences) / 2)
+	right := space.take(8)
+	copy(left, "a")
+	copy(right, "b")
+	first.leaves = append(first.leaves, primaryTailSplitLeaf{localFloor: left[:1]}, primaryTailSplitLeaf{localFloor: right[:1]})
+	table.primaryTailSplit = first
+
+	// Simulate abandoning a staged split, then publishing its retry.
+	attempt := s.unusedFences(first)
+	abandoned := attempt.take(8)
+	copy(abandoned, "x")
+	next := table.nextIndexedTail()
+	next.leaves = append(next.leaves, first.leaves...)
+	retry := s.unusedFences(first)
+	added := retry.take(8)
+	if &added[0] != &abandoned[0] {
+		t.Fatal("abandoned split consumed fence space")
+	}
+	copy(added, "c")
+	next.leaves = append(next.leaves, primaryTailSplitLeaf{localFloor: added[:1]})
+	table.primaryTailSplit = next
+
+	// Recycle the original descriptor slot. Existing bytes must survive
+	// even when a long key requires a separate backing array.
+	table.nextIndexedTail()
+	free := s.unusedFences(next)
+	if len(free) != len(s.fences)/2-16 {
+		t.Fatalf("remaining space %d ignored reserved capacity", len(free))
+	}
+	large := free.take(len(free) + 1)
+	clear(large)
+	for i, leaf := range next.leaves {
+		if leaf.localFloor[0] != byte('a'+i) {
+			t.Fatalf("floor %d changed to %q", i, leaf.localFloor)
+		}
+	}
+	table.primaryTailSplit = nil
+	if got := testing.AllocsPerRun(100, func() {
+		fresh := s.unusedFences(table.primaryTailSplit)
+		for range 2 {
+			b := fresh.take(len(s.fences) / 2)
+			if cap(b) != len(b) {
+				t.Fatal("fence can grow into adjacent key")
+			}
+			clear(b)
+		}
+	}); got != 0 {
+		t.Fatalf("fresh fence pair allocated %v times", got)
+	}
+}
