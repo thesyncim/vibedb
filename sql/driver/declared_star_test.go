@@ -349,9 +349,10 @@ func TestDeclaredReturningRowAssignments(t *testing.T) {
 			const fromValues = "UPDATE tally AS t SET z=v.i FROM (VALUES(100,9),(105,7)) AS v(i,j) WHERE t.a=v.j RETURNING t.*"
 			rows, err = db.QueryContext(ctx, fromValues)
 			check(fromValues, rows, err, 1, 100, 9)
-			// A fractional expression must not be truncated or leave a partial insert.
-			if _, err := db.ExecContext(ctx, "INSERT INTO tally SELECT id+2,z,a+0.5,label FROM tally"); err == nil {
-				t.Fatal("accepted a fraction for an integer column")
+			// A value outside the integer column's width must not leave a
+			// partial insert (PostgreSQL: 22003 integer out of range).
+			if _, err := db.ExecContext(ctx, "INSERT INTO tally SELECT id+2,z,a+3000000000,label FROM tally"); err == nil {
+				t.Fatal("accepted an int8 value for an integer column")
 			}
 			var count int
 			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tally").Scan(&count); err != nil || count != 1 {

@@ -26,7 +26,9 @@ func TestDatabaseSQLScalarDirectPreparedMetadataTransactionAndRecovery(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(types) != 2 || types[0].DatabaseTypeName() != "NUMERIC" ||
+	// NUMBER is a double precision column, and double precision + integer
+	// is double precision in PostgreSQL.
+	if len(types) != 2 || types[0].DatabaseTypeName() != "DOUBLE PRECISION" ||
 		types[1].DatabaseTypeName() != "TEXT" {
 		t.Fatalf("scalar database/sql types = %v/%v", types[0].DatabaseTypeName(), types[1].DatabaseTypeName())
 	}

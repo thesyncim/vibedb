@@ -282,8 +282,10 @@ func TestSQLDriverMultiRowInsertIsAtomic(t *testing.T) {
 			`{"id":"valid","n":1}`,
 			`{"id":"invalid","n":"wrong"}`,
 		)
-		if !errors.Is(err, store.ErrSchemaViolation) {
-			t.Fatalf("invalid first INSERT = %v, want ErrSchemaViolation", err)
+		// int4in rejects 'wrong': 22P02, as PostgreSQL reports it.
+		var coded interface{ SQLState() string }
+		if !errors.As(err, &coded) || coded.SQLState() != "22P02" {
+			t.Fatalf("invalid first INSERT = %v, want 22P02", err)
 		}
 		assertSurfaceCount(t, db, `SELECT COUNT(*) FROM docs`, 0)
 
