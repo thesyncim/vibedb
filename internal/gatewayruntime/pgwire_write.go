@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -548,7 +549,36 @@ func (w *postgresDurableWriter) write(ctx context.Context, authority serviceauth
 	if _, ok := w.service.(postgresModeDurableService); ok {
 		mode = gateway.DurableSQLDirectOnly
 	}
-	result, err := w.attempt(ctx, authority, q, &mode)
+	result, err := w.admitted(ctx, authority, q, &mode)
+	// A request a group refused because its reclaim floor passed the
+	// request's begin aborted having written nothing anywhere, and its
+	// outcome is acknowledged (no recipe is retained). Re-plan it under a
+	// new identity, whose fresh begin clears that floor, as the single-group
+	// path does; the client sees one statement.
+	for aborted := 1; aborted < maxReclaimedWriteRetries && postgresWriteReclaimed(err) &&
+		w.poison == nil && w.record.Query == nil && ctx.Err() == nil; aborted++ {
+		result, err = w.admitted(ctx, authority, q, &mode)
+	}
+	return result, err
+}
+
+// maxReclaimedWriteRetries bounds how many floor-refused attempts one
+// statement makes, matching the direct pool's aborted-write bound: each
+// attempt takes a newer begin, so only a floor raised again between
+// attempts refuses the next.
+const maxReclaimedWriteRetries = 8
+
+// postgresWriteReclaimed reports a durable abort whose only refusal was a
+// group's reclaim floor passing the request's begin.
+func postgresWriteReclaimed(err error) bool {
+	code, ok := gateway.DurableSQLAbortResultCode(err)
+	return ok && code == replicatedstate.ResultTransactionReclaimed
+}
+
+// admitted runs the statement once under a new identity, retrying refusals
+// that prove nothing was admitted.
+func (w *postgresDurableWriter) admitted(ctx context.Context, authority serviceauthz.Authority, q gateway.Query, mode *gateway.DurableSQLExecutionMode) (*gateway.Result, error) {
+	result, err := w.attempt(ctx, authority, q, mode)
 	// A membership or ownership transition refuses the prepared fence before
 	// Raft admits the command, so the sequence was not consumed. Replicas fence
 	// the old route as soon as the transition applies, which precedes the
@@ -591,7 +621,7 @@ func (w *postgresDurableWriter) write(ctx context.Context, authority serviceauth
 				return nil, w.outcomeError(id, errors.Join(err, dropErr), false)
 			}
 		}
-		result, err = w.attempt(ctx, authority, q, &mode)
+		result, err = w.attempt(ctx, authority, q, mode)
 	}
 	return result, err
 }

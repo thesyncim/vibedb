@@ -522,7 +522,12 @@ func (progress *durableDistributedProgress) prepare(
 					// was sealed. The group kept only a vote witness and wrote
 					// nothing, so the request takes the abort branch. A
 					// reclaimed refusal is a group that reclaimed controls newer
-					// than this begin: it recorded nothing and votes no.
+					// than this begin: it recorded nothing and votes no, and the
+					// refusal is kept so the statement re-plans under a new begin.
+					if code == replicatedstate.ResultTransactionReclaimed {
+						progress.state.recordRefusal(code)
+						return nil
+					}
 					progress.state.conflict = true
 					return nil
 				default:
@@ -1023,7 +1028,7 @@ func (progress *durableDistributedProgress) beginManifest(
 					if progress.beginWall <= 0 {
 						return ErrDurableRequestConflict
 					}
-					progress.state.conflict = true
+					progress.state.recordRefusal(code)
 					progress.state.refusedBegin = progress.beginWall
 					return nil
 				}
@@ -1412,6 +1417,13 @@ func (state *durableDistributedState) recordRefusal(code uint32) {
 	}
 }
 
+// durableDistributedAbortRefusal reports a refusal the abort branch keeps
+// for the statement: a data refusal, or a reclaim-floor refusal, which the
+// statement answers by re-planning under a new begin.
+func durableDistributedAbortRefusal(code uint32) bool {
+	return replicatedstate.ResultDataRefusal(code) || code == replicatedstate.ResultTransactionReclaimed
+}
+
 func openDurableDistributedState(raw []byte) (durableDistributedState, error) {
 	if len(raw) == 0 {
 		return durableDistributedState{}, nil
@@ -1427,7 +1439,7 @@ func openDurableDistributedState(raw []byte) (durableDistributedState, error) {
 		refusedBegin: int64(binary.LittleEndian.Uint64(raw[24:32])),
 	}
 	if state.affected < 0 || state.branch == durableDistributedAborted && state.affected != 0 ||
-		state.refusal != 0 && (!replicatedstate.ResultDataRefusal(state.refusal) || !state.conflict) ||
+		state.refusal != 0 && (!durableDistributedAbortRefusal(state.refusal) || !state.conflict) ||
 		state.refusedBegin < 0 || state.refusedBegin != 0 && (!state.conflict || state.branch == durableDistributedCommitted) {
 		return durableDistributedState{}, ErrDurableRequestConflict
 	}

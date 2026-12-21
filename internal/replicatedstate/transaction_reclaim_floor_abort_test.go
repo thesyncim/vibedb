@@ -127,3 +127,43 @@ func TestReclaimFloorBeginOnlyOnAbortTransitions(t *testing.T) {
 		t.Fatal("commit with a begin encoded")
 	}
 }
+
+// TestReclaimFloorSettlesRefusedRequestManifestAppend: a request whose
+// coordinator begin the floor refused may still have manifest segments to
+// append when it aborts (a manifest larger than one command). Each append
+// carries the refused begin and settles as applied on the absent
+// coordinator, writing nothing, so the fixed wave sequence reaches the
+// abort. An append with no begin, or with one at the floor, settles
+// nothing.
+func TestReclaimFloorSettlesRefusedRequestManifestAppend(t *testing.T) {
+	h := newFloorHarness(t)
+	oldBegin := h.tick()
+	reclaimed := transactionCodecID(3)
+	h.mustApply(h.stage(reclaimed, h.tick(), "raise"))
+	h.mustApply(h.release(reclaimed))
+	h.churnUntilReclaimed(reclaimed, 0x60)
+	floor := h.machine.state.TransactionReclaimFloor
+	if floor <= oldBegin {
+		t.Fatalf("floor %d, want above begin %d", floor, oldBegin)
+	}
+	page := transactionCompletionManifestPage(t)
+	appendAt := func(id distributedtxn.ID, begin int64) []byte {
+		return transactionCompletionCommand(t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+			Role:      distributedtxn.ReplicatedRoleCoordinator,
+			Operation: distributedtxn.ReplicatedAppendManifestSegments, ID: id,
+			ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadManifestSegments,
+			Payload: page.Raw, BeginWall: begin,
+		}, nil)
+	}
+	id := transactionCodecID(4)
+	before := h.machine.state.TransactionControlCount
+	if code, _ := h.run(appendAt(id, oldBegin)); code != ResultApplied {
+		t.Fatalf("append below the floor = %d, want applied", code)
+	}
+	if h.controlFound(distributedtxn.ReplicatedRoleCoordinator, id) || h.machine.state.TransactionControlCount != before {
+		t.Fatal("the append below the floor wrote a control")
+	}
+	other := transactionCodecID(5)
+	h.runUnsettled(appendAt(other, 0))
+	h.runUnsettled(appendAt(other, floor))
+}
