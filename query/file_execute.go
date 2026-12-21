@@ -2284,10 +2284,14 @@ func appendArena(arena, src []byte) ([]byte, []byte) {
 //
 // The previous constant here was 48 for both, which under-charged a scalar by
 // 40 bytes and made a spill trigger at roughly twice its configured target.
+//
+// Each size is the 32-bit layout plus the extra bytes 64-bit words and
+// alignment add; wordIs64 is 1 on a 64-bit target and 0 otherwise.
 const (
-	scalarStructBytes  = 88
-	fileRowStructBytes = 56
-	aggAccStructBytes  = 64
+	wordIs64           = bits.UintSize / 64
+	scalarStructBytes  = 48 + 40*wordIs64
+	fileRowStructBytes = 32 + 24*wordIs64
+	aggAccStructBytes  = 52 + (64-52)*wordIs64
 )
 
 // scalarBytes is the retained size of one detached scalar: the struct itself

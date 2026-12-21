@@ -6,11 +6,16 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"unsafe"
 )
 
 func TestSetTree386SizingAndRowOverflow(t *testing.T) {
-	if got := setTreeControlRetainedBytes(math.MaxInt, math.MaxInt); got != math.MaxInt64 {
-		t.Fatalf("control bytes = %d, want MaxInt64", got)
+	// A 32-bit int never wraps the int64 byte count.
+	perNode := int64(3*unsafe.Sizeof(int(0)) + unsafe.Sizeof(uint8(0)))
+	perSlot := int64(unsafe.Sizeof(setTreeSlot{}) + unsafe.Sizeof(int(0)))
+	want := int64(math.MaxInt)*perNode + int64(math.MaxInt)*perSlot
+	if got := setTreeControlRetainedBytes(math.MaxInt, math.MaxInt); got != want {
+		t.Fatalf("control bytes = %d, want %d", got, want)
 	}
 	var executor SetTreeExecutor
 	executor.totalRows = math.MaxInt64
