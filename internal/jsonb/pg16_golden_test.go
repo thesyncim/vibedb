@@ -328,6 +328,8 @@ func errorClass(err error) string {
 		return "ERROR 22003"
 	case ErrUnicode:
 		return "ERROR 22P05"
+	case ErrDepth:
+		return "ERROR 54001"
 	}
 	return "ERROR 22P02"
 }

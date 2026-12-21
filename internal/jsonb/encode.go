@@ -36,6 +36,11 @@ type node struct {
 // reused across calls, so steady-state encoding allocates nothing beyond
 // growing dst. An Encoder is not safe for concurrent use.
 type Encoder struct {
+	// MaxDepth bounds nesting (54001 beyond it); zero means
+	// DefaultMaxDepth.
+	MaxDepth int
+
+	depth  int
 	src    []byte
 	nodes  []node
 	digits []byte
@@ -56,6 +61,7 @@ func (e *Encoder) Encode(dst, src []byte) ([]byte, error) {
 	e.strs = e.strs[:0]
 	e.memb = e.memb[:0]
 	e.perm = e.perm[:0]
+	e.depth = 0
 	i := skipSpace(src, 0)
 	i, err := e.parseValue(i)
 	if err != nil {
@@ -315,7 +321,23 @@ func hex4(s []byte, i int) (rune, bool) {
 	return r, true
 }
 
+func (e *Encoder) enter() error {
+	e.depth++
+	limit := e.MaxDepth
+	if limit <= 0 {
+		limit = DefaultMaxDepth
+	}
+	if e.depth > limit {
+		return errDepth
+	}
+	return nil
+}
+
 func (e *Encoder) parseArray(i int) (int, error) {
+	if err := e.enter(); err != nil {
+		return i, err
+	}
+	defer func() { e.depth-- }()
 	idx := len(e.nodes)
 	e.nodes = append(e.nodes, node{kind: nArray})
 	i = skipSpace(e.src, i)
@@ -366,6 +388,10 @@ func (e *Encoder) key(k int32) []byte {
 }
 
 func (e *Encoder) parseObject(i int) (int, error) {
+	if err := e.enter(); err != nil {
+		return i, err
+	}
+	defer func() { e.depth-- }()
 	idx := len(e.nodes)
 	e.nodes = append(e.nodes, node{kind: nObject})
 	base := len(e.memb)

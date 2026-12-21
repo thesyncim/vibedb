@@ -11,7 +11,7 @@ import (
 // form. It is the trust boundary: bytes read from a wire or a file pass
 // Validate before any accessor sees them. It allocates nothing.
 func Validate(b []byte) error {
-	if !validValue(b) {
+	if !validValue(b, DefaultMaxDepth) {
 		return errCorrupt
 	}
 	return nil
@@ -34,7 +34,7 @@ func validString(s []byte) bool {
 	return utf8.Valid(s)
 }
 
-func validValue(b []byte) bool {
+func validValue(b []byte, depth int) bool {
 	if len(b) == 0 {
 		return false
 	}
@@ -69,9 +69,9 @@ func validValue(b []byte) bool {
 		}
 		return validString(b[1+k:])
 	case tagArray:
-		return validArrayWith(b, nil)
+		return validArrayWith(b, nil, depth)
 	case tagObject:
-		return validObjectWith(b, nil)
+		return validObjectWith(b, nil, depth)
 	}
 	return false
 }
@@ -137,7 +137,10 @@ func validDecimal(b []byte) bool {
 	return true
 }
 
-func validArrayWith(b []byte, d *Dict) bool {
+func validArrayWith(b []byte, d *Dict, depth int) bool {
+	if depth <= 0 {
+		return false
+	}
 	code := b[0] & 0x0f
 	if code > 3 {
 		return false
@@ -162,7 +165,7 @@ func validArrayWith(b []byte, d *Dict) bool {
 		if end <= prev || end > size {
 			return false
 		}
-		if !validKeyedValue(b[data+prev:data+end], d) {
+		if !validKeyedValue(b[data+prev:data+end], d, depth-1) {
 			return false
 		}
 		prev = end
@@ -170,7 +173,10 @@ func validArrayWith(b []byte, d *Dict) bool {
 	return prev == size
 }
 
-func validObjectWith(b []byte, d *Dict) bool {
+func validObjectWith(b []byte, d *Dict, depth int) bool {
+	if depth <= 0 {
+		return false
+	}
 	code := b[0] & 0x0f
 	if code > 3 {
 		return false
@@ -209,7 +215,7 @@ func validObjectWith(b []byte, d *Dict) bool {
 		if !validString(key) || (i > 0 && keyCompare(prevKey, key) >= 0) {
 			return false
 		}
-		if !validKeyedValue(b[vals+vprev:vals+vend], d) {
+		if !validKeyedValue(b[vals+vprev:vals+vend], d, depth-1) {
 			return false
 		}
 		prevKey, kprev, vprev = key, kend, vend

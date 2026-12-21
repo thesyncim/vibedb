@@ -89,7 +89,17 @@ var (
 	errNUL          = errors.New("jsonb: unsupported Unicode escape sequence")
 	errSurrogate    = errors.New("jsonb: invalid Unicode surrogate pair")
 	errCorrupt      = errors.New("jsonb: corrupt value")
+	errDepth        = errors.New("jsonb: stack depth limit exceeded")
 )
+
+// DefaultMaxDepth is the nesting depth Encode and Validate accept when no
+// other bound is set. PostgreSQL 16 with its default max_stack_depth (2 MB)
+// rejects jsonb input between about 14,500 (objects) and 16,400 (arrays)
+// levels with SQLSTATE 54001; this bound approximates that setting, and
+// Encoder.MaxDepth carries a session's own. Every traversal recurses once
+// per level, so the bound is also what keeps a hostile document from
+// exhausting the goroutine stack.
+const DefaultMaxDepth = 16384
 
 // ErrSyntax, ErrNumericRange and ErrUnicode classify Encode failures as
 // PostgreSQL reports them: 22P02, 22003 and 22P05.
@@ -99,6 +109,7 @@ var (
 	ErrUnicode      = errNUL
 	ErrSurrogate    = errSurrogate
 	ErrCorrupt      = errCorrupt
+	ErrDepth        = errDepth
 )
 
 func widthOf(code byte) int { return 1 << code }

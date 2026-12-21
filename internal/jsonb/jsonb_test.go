@@ -158,3 +158,36 @@ func FuzzDecode(f *testing.F) {
 		_, _ = v.Float64()
 	})
 }
+
+// TestDepthBound checks that hostile nesting fails with 54001's error
+// instead of exhausting the stack, on encode and on validation.
+func TestDepthBound(t *testing.T) {
+	deep := append(bytes.Repeat([]byte("["), 16<<20), bytes.Repeat([]byte("]"), 16<<20)...)
+	if _, err := Encode(nil, deep); err != ErrDepth {
+		t.Fatalf("16 Mi levels: %v", err)
+	}
+	ok := append(bytes.Repeat([]byte(`{"a":`), DefaultMaxDepth), '1')
+	ok = append(ok, bytes.Repeat([]byte("}"), DefaultMaxDepth)...)
+	v, err := Encode(nil, ok)
+	if err != nil {
+		t.Fatalf("%d levels: %v", DefaultMaxDepth, err)
+	}
+	if Validate(v) != nil || len(Value(v).AppendText(nil)) == 0 {
+		t.Fatal("maximal depth does not validate")
+	}
+	e := Encoder{MaxDepth: 3}
+	if _, err := e.Encode(nil, []byte("[[[[1]]]]")); err != ErrDepth {
+		t.Fatalf("MaxDepth 3: %v", err)
+	}
+	// One more level than the bound, built by hand, fails validation.
+	b := []byte{0x10}
+	for i := 0; i <= DefaultMaxDepth; i++ {
+		inner := b
+		b = append([]byte{tagArray | widthCode(len(inner)), 1}, make([]byte, widthOf(widthCode(len(inner))))...)
+		putOffset(b[2:], widthOf(widthCode(len(inner))), len(inner))
+		b = append(b, inner...)
+	}
+	if Validate(b) == nil {
+		t.Fatal("over-deep value validated")
+	}
+}

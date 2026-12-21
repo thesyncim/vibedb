@@ -479,29 +479,32 @@ func (k Keyed) AppendUnquoted(dst []byte) []byte {
 
 // ValidateKeyed is Validate for values whose objects may reference d.
 func ValidateKeyed(b []byte, d *Dict) error {
-	if !validKeyedValue(b, d) {
+	if !validKeyedValue(b, d, DefaultMaxDepth) {
 		return errCorrupt
 	}
 	return nil
 }
 
-func validKeyedValue(b []byte, d *Dict) bool {
+func validKeyedValue(b []byte, d *Dict, depth int) bool {
 	if len(b) == 0 {
 		return false
 	}
 	switch b[0] & 0xf0 {
 	case tagKeyed:
-		return validKeyedObject(b, d)
+		return validKeyedObject(b, d, depth)
 	case tagArray:
-		return validArrayWith(b, d)
+		return validArrayWith(b, d, depth)
 	case tagObject:
 		// Inside a keyed value every object is keyed.
-		return d == nil && validObjectWith(b, d)
+		return d == nil && validObjectWith(b, d, depth)
 	}
-	return validValue(b)
+	return validValue(b, depth)
 }
 
-func validKeyedObject(b []byte, d *Dict) bool {
+func validKeyedObject(b []byte, d *Dict, depth int) bool {
+	if depth <= 0 {
+		return false
+	}
 	icode := b[0] >> 2 & 0x03
 	if d == nil || icode > 2 {
 		return false
@@ -523,7 +526,7 @@ func validKeyedObject(b []byte, d *Dict) bool {
 		id := readOffset(b[l.ids+i*l.iw:], l.iw)
 		end := readOffset(b[l.table+i*l.w:], l.w)
 		if id <= prevID || id >= d.Len() || end <= prev || end > size ||
-			!validKeyedValue(b[l.data+prev:l.data+end], d) {
+			!validKeyedValue(b[l.data+prev:l.data+end], d, depth-1) {
 			return false
 		}
 		maxID, prevID, prev = id, id, end
