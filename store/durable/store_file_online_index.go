@@ -169,11 +169,20 @@ func (c *Table) createIndexContext(
 	definition store.IndexDefinition,
 	unique bool,
 ) (store.IndexInfo, error) {
+	return c.createIndexOwned(ctx, indexDDLOwner{}, definition, unique)
+}
+
+func (c *Table) createIndexOwned(
+	ctx context.Context,
+	owner indexDDLOwner,
+	definition store.IndexDefinition,
+	unique bool,
+) (store.IndexInfo, error) {
 	definition.Unique = unique
 	if c == nil {
 		return store.IndexInfo{}, ErrClosed
 	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	if err := owner.admit(c); err != nil {
 		return store.IndexInfo{}, err
 	}
 	if ctx == nil {
@@ -189,20 +198,20 @@ func (c *Table) createIndexContext(
 	// keeps the exact pipeline from ever compiling a tin definition as
 	// exact.
 	if definition.Kind == store.IndexTin {
-		return c.createTinIndexContext(ctx, definition)
+		return c.createTinIndexContext(ctx, owner, definition)
 	}
 	if !c.onlineIndexBuild.CompareAndSwap(false, true) {
 		return store.IndexInfo{}, ErrIndexBuildInProgress
 	}
 	defer c.onlineIndexBuild.Store(false)
 
-	c.writer.Lock()
+	owner.lock(c)
 	if c.closed {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, ErrClosed
 	}
 	if c.options.OpaqueValues {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, fmt.Errorf(
 			"%w: opaque values do not support JSON indexes",
 			ErrPrimaryCutoverUnsupported,
@@ -215,13 +224,19 @@ func (c *Table) createIndexContext(
 	// The repartitioner can then split the wide leaf into the exact index's
 	// 256-slot geometry before any bucket is captured.
 	if c.packedLogicalCutPending() || c.primaryUnifiedOverlay.hasPending() {
-		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
-			c.writer.Unlock()
+		err := c.materializePrimaryOverlayPressureLocked()
+		if err != nil {
+			if err = owner.relieve(c, err); err == nil {
+				err = c.materializePrimaryOverlayPressureLocked()
+			}
+		}
+		if err != nil {
+			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
 	}
 	if _, exists := c.options.indexNameIDs[definition.Name]; exists {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
 	candidateOptions := c.options.Options
@@ -239,7 +254,7 @@ func (c *Table) createIndexContext(
 	)
 	candidate, err := candidateOptions.normalized()
 	if err != nil {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, err
 	}
 	// The committer and fixed free-space arenas were constructed with the
@@ -247,7 +262,7 @@ func (c *Table) createIndexContext(
 	// indexed mutations fit below that ceiling; retaining it avoids pretending
 	// that immutable process resources grew with the catalog.
 	if candidate.singleDocumentTransactionPages > c.options.maxTransactionPages {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, fmt.Errorf(
 			"%w: existing transaction arena cannot admit this index",
 			ErrPrimaryCutoverUnsupported,
@@ -266,11 +281,11 @@ func (c *Table) createIndexContext(
 	oldTarget := exactIndexID(c.options.indexes, target)
 	router := c.primaryRouter.Load()
 	if router == nil {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, storeio.ErrSegmentedTabletRouterCorrupt
 	}
 	routeCount := router.Len()
-	c.writer.Unlock()
+	owner.unlock(c)
 
 	if oldTarget >= 0 && !unique {
 		// A differently named index over the same ordered path vector is a
@@ -279,9 +294,9 @@ func (c *Table) createIndexContext(
 		if err := ctx.Err(); err != nil {
 			return store.IndexInfo{}, err
 		}
-		c.writer.Lock()
-		err = c.publishOnlineIndexLocked(candidate, nil, targetID)
-		c.writer.Unlock()
+		owner.lock(c)
+		err = owner.publish(c, candidate, nil, targetID, nil)
+		owner.unlock(c)
 		if err != nil {
 			return store.IndexInfo{}, err
 		}
@@ -299,9 +314,17 @@ func (c *Table) createIndexContext(
 		if err := ctx.Err(); err != nil {
 			return store.IndexInfo{}, err
 		}
-		c.writer.Lock()
+		owner.lock(c)
+		if err := owner.checkpointIfDue(c); err != nil {
+			owner.unlock(c)
+			return store.IndexInfo{}, err
+		}
 		complete, reconcileErr := build.reconcileOneLocked(c)
-		c.writer.Unlock()
+		if reconcileErr != nil {
+			// The bucket is visited again after the group checkpoint.
+			reconcileErr = owner.relieve(c, reconcileErr)
+		}
+		owner.unlock(c)
 		if reconcileErr != nil {
 			return store.IndexInfo{}, reconcileErr
 		}
@@ -323,19 +346,19 @@ func (c *Table) createIndexContext(
 
 		// Bring the scan current under the writer. The work is proportional
 		// to the buckets that moved since their previous scan.
-		c.writer.Lock()
-		if err = c.flushPendingForStructural(); err != nil {
-			c.writer.Unlock()
+		owner.lock(c)
+		if err = owner.flushPendingForStructural(c); err != nil {
+			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
 		changes, reconcileErr := build.reconcileChangedLocked(c, nil)
 		if reconcileErr != nil {
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, reconcileErr
 		}
 		if uniqueErr != nil {
 			current := build.duplicateCurrent(changes)
-			c.writer.Unlock()
+			owner.unlock(c)
 			if current {
 				return store.IndexInfo{}, uniqueErr
 			}
@@ -343,26 +366,26 @@ func (c *Table) createIndexContext(
 		}
 		if unique {
 			if err := build.validateUniqueDelta(changes); err != nil {
-				c.writer.Unlock()
+				owner.unlock(c)
 				return store.IndexInfo{}, err
 			}
 		}
 		if oldTarget >= 0 {
-			err = c.publishOnlineIndexLocked(candidate, nil, targetID)
-			c.writer.Unlock()
+			err = owner.publish(c, candidate, nil, targetID, nil)
+			owner.unlock(c)
 			if err != nil {
 				return store.IndexInfo{}, err
 			}
 			return onlineIndexInfo(definition), nil
 		}
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
 		currentIndexes := c.options.indexes
 		currentEpoch := c.primaryEpoch
 		if currentEpoch != nil && !currentEpoch.overlayEmpty() {
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, storeio.ErrPrimaryExactIndexCorrupt
 		}
 		var epochLease storeio.GenerationLease
@@ -373,12 +396,12 @@ func (c *Table) createIndexContext(
 			var leaseErr error
 			epochLease, leaseErr = c.leases.Acquire(c.state.Load().root.Generation)
 			if leaseErr != nil {
-				c.writer.Unlock()
+				owner.unlock(c)
 				return store.IndexInfo{}, leaseErr
 			}
 		}
 		fresh := c.takePrimaryExactEpochLocked(len(candidate.indexes))
-		c.writer.Unlock()
+		owner.unlock(c)
 
 		prepared, err := build.prepareResident(
 			c, currentIndexes, currentEpoch, candidate, targetID, fresh,
@@ -391,31 +414,31 @@ func (c *Table) createIndexContext(
 			err = ctx.Err()
 		}
 		if err != nil {
-			c.writer.Lock()
+			owner.lock(c)
 			c.recycleUnpublishedOnlineEpochLocked(fresh)
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
 
 		// Close: fold in what moved while the base was prepared, then
 		// publish. This never retries, so the build terminates at any write
 		// rate.
-		c.writer.Lock()
-		if err = c.flushPendingForStructural(); err != nil {
+		owner.lock(c)
+		if err = owner.flushPendingForStructural(c); err != nil {
 			c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
 		closed, err := build.closeLocked(c, prepared.epoch, candidate, targetID)
 		if err != nil {
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, err
 		}
-		err = c.publishOnlineIndexLocked(candidate, &closed, targetID)
+		err = owner.publish(c, candidate, &closed, targetID, nil)
 		if err != nil && closed.epoch != nil {
 			c.recycleUnpublishedOnlineEpochLocked(closed.epoch)
 		}
-		c.writer.Unlock()
+		owner.unlock(c)
 		if err != nil {
 			return store.IndexInfo{}, err
 		}
@@ -432,12 +455,13 @@ func (c *Table) createIndexContext(
 // readers, so a concurrent query never observes a half-declared index.
 func (c *Table) createTinIndexContext(
 	ctx context.Context,
+	owner indexDDLOwner,
 	definition store.IndexDefinition,
 ) (store.IndexInfo, error) {
 	if c == nil {
 		return store.IndexInfo{}, ErrClosed
 	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	if err := owner.admit(c); err != nil {
 		return store.IndexInfo{}, err
 	}
 	if ctx == nil {
@@ -456,25 +480,25 @@ func (c *Table) createTinIndexContext(
 	}
 	defer c.onlineIndexBuild.Store(false)
 
-	c.writer.Lock()
+	owner.lock(c)
 	if c.closed {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, ErrClosed
 	}
 	if c.options.OpaqueValues {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, fmt.Errorf(
 			"%w: opaque values do not support JSON indexes",
 			ErrPrimaryCutoverUnsupported,
 		)
 	}
 	if _, exists := c.options.indexNameIDs[definition.Name]; exists {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
 	for _, existing := range c.options.tinIndexes {
 		if existing.Name == definition.Name {
-			c.writer.Unlock()
+			owner.unlock(c)
 			return store.IndexInfo{}, store.ErrIndexExists
 		}
 	}
@@ -483,8 +507,8 @@ func (c *Table) createTinIndexContext(
 	// like the exact online build below. Without it a tin-only table
 	// keeps arbitrarily wide leaves its probes could never address, and
 	// every query would decline to the full scan.
-	if err := c.repartitionPrimaryForExactIndexLocked(ctx); err != nil {
-		c.writer.Unlock()
+	if err := c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner); err != nil {
+		owner.unlock(c)
 		return store.IndexInfo{}, err
 	}
 	// Re-normalization rebuilds the canonical catalog from Indexes alone,
@@ -503,14 +527,14 @@ func (c *Table) createTinIndexContext(
 	)
 	candidate, err := candidateOptions.normalized()
 	if err != nil {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, err
 	}
 	// The published catalog is one catalog-only transaction: it fits below
 	// the exact-build ceiling by construction, but the arena guards still
 	// apply — a table that cannot admit its own catalog cannot grow one.
 	if candidate.singleDocumentTransactionPages > c.options.maxTransactionPages {
-		c.writer.Unlock()
+		owner.unlock(c)
 		return store.IndexInfo{}, fmt.Errorf(
 			"%w: existing transaction arena cannot admit this index",
 			ErrPrimaryCutoverUnsupported,
@@ -520,16 +544,16 @@ func (c *Table) createTinIndexContext(
 	candidate.singleDocumentFreeFoldLimit =
 		c.options.singleDocumentFreeFoldLimit
 	candidate.freeFoldLimit = c.options.freeFoldLimit
-	c.writer.Unlock()
+	owner.unlock(c)
 	if err := ctx.Err(); err != nil {
 		return store.IndexInfo{}, err
 	}
 	// Alias-only publication names no exact target: the exact set is
 	// unchanged, so there may be no exact index at all. Target zero is a
 	// placeholder the publication ignores on the alias lane.
-	c.writer.Lock()
-	err = c.publishOnlineIndexLocked(candidate, nil, 0)
-	c.writer.Unlock()
+	owner.lock(c)
+	err = owner.publish(c, candidate, nil, 0, nil)
+	owner.unlock(c)
 	if err != nil {
 		return store.IndexInfo{}, err
 	}
@@ -553,33 +577,46 @@ func tinDeclaredIndexInfo(definition store.IndexDefinition) store.IndexInfo {
 // repartitionPrimaryForExactIndexLocked converts scan-oriented unindexed
 // stripes into the exact index's 256-slot geometry. The caller holds writer on
 // entry and return, but each slice releases it before cancellation checks and
-// does at most onlineIndexRouteCheckBudget leaf checks and one structural split.
-// Any concurrent router publication invalidates the scan cursor. No mutation
-// hook or steady-state capture is needed to validate the final leaf vector.
+// does at most onlineIndexRouteCheckBudget leaf checks and one structural
+// partition. The pass walks forward by key, not by rank: a partition or a
+// concurrent split replaces the routing vector and shifts every later rank,
+// but the keys already verified stay behind the cursor, so the pass finishes
+// after one visit per leaf plus one per partition at any write rate.
 func (c *Table) repartitionPrimaryForExactIndexLocked(ctx context.Context) error {
-	var verifiedRouter *storeio.ResidentPrimaryRouter
-	var verifiedGeneration uint64
-	rank := 0
+	return c.repartitionPrimaryForExactIndexOwnedLocked(ctx, indexDDLOwner{})
+}
+
+func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
+	ctx context.Context,
+	owner indexDDLOwner,
+) error {
+	// cursor is the lower fence of the first leaf not yet verified; nil is
+	// the table floor.
+	var cursor []byte
 	for {
-		c.writer.Unlock()
+		owner.unlock(c)
 		err := ctx.Err()
-		c.writer.Lock()
+		owner.lock(c)
 		if err != nil {
 			return err
 		}
 		if c.closed {
 			return ErrClosed
 		}
-		if err := c.rejectCheckpointGroupOwner(); err != nil {
+		if err := owner.admit(c); err != nil {
 			return err
 		}
 		router := c.primaryRouter.Load()
 		if router == nil {
 			return storeio.ErrSegmentedTabletRouterCorrupt
 		}
-		if router != verifiedRouter || router.Generation() != verifiedGeneration {
-			rank = 0
-			verifiedRouter, verifiedGeneration = router, router.Generation()
+		rank := 0
+		if cursor != nil {
+			route, ok := router.Route(cursor)
+			if !ok {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			rank = route.Rank()
 		}
 		var splitKey []byte
 		for checked := 0; rank < router.Len() && checked < onlineIndexRouteCheckBudget; checked++ {
@@ -608,24 +645,33 @@ func (c *Table) repartitionPrimaryForExactIndexLocked(ctx context.Context) error
 					return storeio.ErrCommonPrimaryLeafCorrupt
 				}
 				splitKey = append(splitKey, key...)
-			}
-			lease.Release()
-			rank++
-			if splitKey != nil {
+				lease.Release()
 				break
 			}
+			lease.Release()
+			upper, more := router.UpperFence(route)
+			if !more {
+				return nil
+			}
+			cursor = append(cursor[:0], upper...)
+			rank++
 		}
 		if splitKey == nil {
-			if rank == router.Len() {
+			if rank >= router.Len() {
 				return nil
 			}
 			continue
 		}
-		if err := c.structuralSplitPrimaryLeaf(splitKey); err != nil {
+		// The cursor stays at the partitioned stripe's lower fence: its first
+		// part keeps that fence, and a partial partition is revisited.
+		if err := owner.checkpointIfDue(c); err != nil {
 			return err
 		}
-		// A split replaces the routing vector; revalidate it on the next slice.
-		verifiedRouter = nil
+		if err := c.partitionPrimaryLeafForIndex(splitKey); err != nil {
+			if err = owner.relieve(c, err); err != nil {
+				return err
+			}
+		}
 	}
 }
 
@@ -700,7 +746,7 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 			// The split replaces the routing vector; the pass continues from
 			// the same rank over the new vector.
 			b.nextRank--
-			return false, c.structuralSplitPrimaryLeaf(b.splitKey)
+			return false, c.partitionPrimaryLeafForIndex(b.splitKey)
 		}
 		if err != nil {
 			return false, err
@@ -1307,15 +1353,23 @@ func (c *Table) encodeOnlineIndexBuckets(
 }
 
 func (c *Table) publishOnlineIndexLocked(
+	owner indexDDLOwner,
 	candidate normalizedFileStoreOptions,
 	prepared *primaryExactPrepared,
 	targetID uint32,
+	drop *onlineIndexDrop,
 ) (err error) {
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	if err := owner.admitLocked(c); err != nil {
 		return err
 	}
 	if c.closed {
 		return ErrClosed
+	}
+	if drop != nil {
+		if !drop.removes(c.options, candidate) {
+			return store.ErrIndexNotFound
+		}
+		goto catalogChanges
 	}
 	for name := range candidate.indexNameIDs {
 		if _, existed := c.options.indexNameIDs[name]; !existed {
@@ -1339,7 +1393,8 @@ func (c *Table) publishOnlineIndexLocked(
 	return store.ErrIndexExists
 
 catalogAddsName:
-	if err := c.flushPendingForStructural(); err != nil {
+catalogChanges:
+	if err := owner.flushPendingForStructural(c); err != nil {
 		return err
 	}
 	state := c.state.Load()
@@ -1396,9 +1451,16 @@ catalogAddsName:
 			return storeio.ErrInvalidWrite
 		}
 	}
-	exactRoot, err := c.stageOnlineExactRootLocked(
-		tx, state, generation, candidate, prepared, targetID,
-	)
+	var exactRoot storeio.PageRef
+	if drop != nil {
+		exactRoot, err = c.stageDroppedExactRootLocked(
+			tx, state, generation, candidate, drop,
+		)
+	} else {
+		exactRoot, err = c.stageOnlineExactRootLocked(
+			tx, state, generation, candidate, prepared, targetID,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -1440,12 +1502,17 @@ catalogAddsName:
 	nextState.root.PageCatalogDigest = candidate.pageCatalog.Digest()
 	nextState.root.IndexCount = uint32(len(candidate.indexes))
 	nextState.root.IndexCatalogHash = candidate.indexCatalogHash
+	// The published catalog binds declared tin indexes. The root flag
+	// must agree with the catalog or reopen rejects the generation as
+	// corrupt, so dropping the last tin declaration clears it.
 	if len(candidate.tinIndexes) != 0 {
-		// The published catalog binds declared tin indexes. The root flag
-		// must agree with the catalog or reopen rejects the generation as
-		// corrupt; the bit is monotonic because declarations are never
-		// removed.
 		nextState.root.Options |= storeio.StateOptionTinIndexes
+	} else {
+		nextState.root.Options &^= storeio.StateOptionTinIndexes
+	}
+	clearsEpoch := drop != nil && drop.physical >= 0 && len(candidate.indexes) == 0
+	if clearsEpoch && c.primaryEpoch != nil {
+		c.primaryEpochRetired = slices.Grow(c.primaryEpochRetired, 1)
 	}
 
 	if prepared != nil {
@@ -1514,6 +1581,17 @@ catalogAddsName:
 	c.options.indexNameIDs = candidate.indexNameIDs
 	c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
 	c.options.indexCatalogHash = candidate.indexCatalogHash
+	if clearsEpoch {
+		// The last physical index is gone. A snapshot pinned below this
+		// generation still resolves through the old epoch until the reclaim
+		// floor passes it.
+		if old := c.primaryEpoch; old != nil {
+			c.primaryEpoch = nil
+			c.primaryEpochRetired = append(c.primaryEpochRetired,
+				retiredPrimaryExactEpoch{epoch: old, gen: generation})
+		}
+		c.primaryExactReady.Store(false)
+	}
 	if prepared != nil {
 		c.installPrimaryExactResidentLocked(*prepared)
 		c.primaryExactReady.Store(true)
@@ -1548,6 +1626,15 @@ catalogAddsName:
 		}
 	}
 
+	if owner.group != nil {
+		// A WAL-backed member's catalog publication is an ordinary
+		// device-silent generation: the next group checkpoint flushes it and
+		// names it in checkpoint.roots. Until then the retired extents stay
+		// fenced by effectiveRecoveryFloor, and a crash reopens the previous
+		// catalog, where the replicated DDL builds the index again.
+		c.primaryCheckpointBase = nextState
+		return nil
+	}
 	if c.deferredCanonicalLane() {
 		return c.flushPublishedPhysicalLocked()
 	}
@@ -1670,8 +1757,12 @@ func (c *Table) stageOnlineCatalogLocked(
 	catalog *storeio.CanonicalPageCatalog,
 ) (storeio.PageRef, error) {
 	count, ok := catalog.SegmentCountFor(uint32(c.options.PageSize))
-	if !ok || count == 0 {
+	if !ok {
 		return storeio.PageRef{}, storeio.ErrInvalidWrite
+	}
+	if count == 0 {
+		// Dropping the last definition leaves no catalog to stage.
+		return storeio.PageRef{}, c.retireOnlineCatalogLocked(state)
 	}
 	// A one-page catalog can consume any best-fit free extent. Multi-page
 	// catalogs are streamed as one contiguous run, so only that uncommon case
@@ -1721,21 +1812,32 @@ func (c *Table) stageOnlineCatalogLocked(
 			return storeio.PageRef{}, err
 		}
 	}
+	if err := c.retireOnlineCatalogLocked(state); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return pages[0].Ref(), nil
+}
+
+// retireOnlineCatalogLocked retires the outgoing catalog run.
+func (c *Table) retireOnlineCatalogLocked(state *fileStoreState) error {
+	if state.root.PageCatalogHead == (storeio.PageRef{}) {
+		return nil
+	}
 	oldCount, ok := c.options.pageCatalog.SegmentCountFor(
 		uint32(c.options.PageSize),
 	)
 	if !ok {
-		return storeio.PageRef{}, storeio.ErrInvalidWrite
+		return storeio.ErrInvalidWrite
 	}
 	for i := 0; i < oldCount; i++ {
 		ref := state.root.PageCatalogHead
 		ref.Offset += uint64(i * c.options.PageSize)
 		ref.LogicalID += uint64(i)
 		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return storeio.PageRef{}, err
+			return err
 		}
 	}
-	return pages[0].Ref(), nil
+	return nil
 }
 
 // The build guard is deliberately absent from every mutation path. It is used

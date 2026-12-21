@@ -89,7 +89,7 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 			// Split under the writer and restart over the new vector: only
 			// buckets written since their last scan can be wide, so the
 			// restarts are bounded by the writes, and none interleave here.
-			if err := c.structuralSplitPrimaryLeaf(b.splitKey); err != nil {
+			if err := c.partitionPrimaryLeafForIndex(b.splitKey); err != nil {
 				return changes, err
 			}
 			return b.reconcileChangedLocked(c, changes)
