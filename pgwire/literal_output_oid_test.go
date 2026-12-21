@@ -33,3 +33,39 @@ func TestLiteralOutputTypesMatchPostgreSQL(t *testing.T) {
 		}
 	}
 }
+
+// TestFixedSelectIntegerLiteralTypes pins the FROM-less literal SELECT the
+// wire shim answers itself: an integer constant is int4 when it fits, then
+// int8, else numeric, printed without leading zeros, with binary encodings
+// for each.
+func TestFixedSelectIntegerLiteralTypes(t *testing.T) {
+	c := connectSQLCatalog(t)
+	const q = `SELECT 007, 2147483648, 99999999999999999999, 1, 2`
+	msgs := c.query(q)
+	requireWireOK(t, msgs)
+	desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+	row := decodeDataRow(t, find(t, msgs, msgDataRow).body)
+	wantOID := []int32{oidInt4, oidInt8, oidNumeric, oidInt4, oidInt4}
+	wantText := []string{"7", "2147483648", "99999999999999999999", "1", "2"}
+	for i := range wantOID {
+		if desc[i].oid != wantOID[i] || string(row[i]) != wantText[i] {
+			t.Fatalf("col[%d] = %d %q, want %d %q", i, desc[i].oid, row[i], wantOID[i], wantText[i])
+		}
+	}
+
+	c.send(msgParse, parseMsg("", `SELECT 7, 99999999999999999999`))
+	c.send(msgBind, bindMsg("", "", nil, nil, []int16{formatBinary}))
+	c.send(msgExecute, executeMsg("", 0))
+	c.send(msgSync, nil)
+	msgs = c.until(msgReadyForQuery)
+	requireWireOK(t, msgs)
+	row = decodeDataRow(t, find(t, msgs, msgDataRow).body)
+	if got := string(row[0]); got != "\x00\x00\x00\x07" {
+		t.Fatalf("binary int4 = %x", row[0])
+	}
+	// numeric 99999999999999999999: five base-10000 digits of 9999, weight 4, dscale 0.
+	want := []byte{0, 5, 0, 4, 0, 0, 0, 0, 0x27, 0x0f, 0x27, 0x0f, 0x27, 0x0f, 0x27, 0x0f, 0x27, 0x0f}
+	if string(row[1]) != string(want) {
+		t.Fatalf("binary numeric = %x, want %x", row[1], want)
+	}
+}
