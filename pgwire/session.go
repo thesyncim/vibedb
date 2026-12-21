@@ -2405,6 +2405,9 @@ func (s *session) prepare(
 			}
 		}
 		p.set, p.tag = cmd, "SET"
+		if kind == kindReset {
+			p.tag = "RESET"
+		}
 		return p, nil
 
 	case kindShow:

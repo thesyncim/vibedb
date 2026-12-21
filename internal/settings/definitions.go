@@ -38,6 +38,8 @@ var definitions = []Setting{
 		Category: catClientStatement, Short: "Sets the default table access method for new tables."},
 	{Name: "default_tablespace", Kind: KindString, Context: ContextUser,
 		Category: catClientStatement, Short: "Sets the default tablespace to create tables and indexes in."},
+	{Name: "default_transaction_deferrable", Kind: KindBool, Context: ContextUser, Default: "off",
+		Category: catClientStatement, Short: "Sets the default deferrable status of new transactions."},
 	{Name: "default_transaction_isolation", Kind: KindEnum, Context: ContextUser, Default: "read committed",
 		Enum:     []string{"serializable", "repeatable read", "read committed", "read uncommitted"},
 		Category: catClientStatement, Short: "Sets the transaction isolation level of each new transaction."},

@@ -69,7 +69,7 @@ func TestIdleSessionTimeoutServerDefaultShowAndReset(t *testing.T) {
 	if got := commandTagOf(t, c.query(`SET idle_session_timeout = 0`)); got != "SET" {
 		t.Fatalf("SET idle_session_timeout = 0: %q", got)
 	}
-	if got := commandTagOf(t, c.query(`RESET idle_session_timeout`)); got != "SET" && got != "RESET" {
+	if got := commandTagOf(t, c.query(`RESET idle_session_timeout`)); got != "RESET" {
 		t.Fatalf("RESET idle_session_timeout: %q", got)
 	}
 	if got := rowsOf(t, c.query(`SHOW idle_session_timeout`)); len(got) != 1 || string(got[0][0]) != "2000ms" {

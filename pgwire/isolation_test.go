@@ -60,7 +60,12 @@ func TestPGWireIsolationModeRefusalAndReadOnly(t *testing.T) {
 	assertReadyStatus(t, write, statusFailedT)
 	assertReadyStatus(t, requireQueryReady(t, c, `ROLLBACK`), statusIdle)
 
-	unsupported := c.query(`BEGIN ISOLATION LEVEL READ UNCOMMITTED`)
-	expectError(t, unsupported, sqlstateFeatureNotSupported)
-	assertReadyStatus(t, unsupported, statusIdle)
+	// As in PostgreSQL, READ UNCOMMITTED runs as READ COMMITTED but keeps
+	// its own name.
+	assertReadyStatus(t, requireQueryReady(t, c,
+		`BEGIN ISOLATION LEVEL READ UNCOMMITTED`), statusInTx)
+	if rows := rowsOf(t, c.query(`SHOW transaction_isolation`)); len(rows) != 1 || string(rows[0][0]) != "read uncommitted" {
+		t.Fatalf("SHOW transaction_isolation = %v, want read uncommitted", rows)
+	}
+	assertReadyStatus(t, requireQueryReady(t, c, `ROLLBACK`), statusIdle)
 }
