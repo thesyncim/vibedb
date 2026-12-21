@@ -207,13 +207,22 @@ func newWALBackedCheckpointGroup(
 	options CheckpointGroupOptions,
 	seed *CheckpointGroupSeed,
 ) (*CheckpointGroup, error) {
-	if seed != nil {
-		return nil, fmt.Errorf(
-			"%w: seeded activation is not supported for WAL-backed checkpoint groups",
-			ErrCheckpointGroupSequence,
-		)
-	}
 	adoptExisting := options.WALBackedAdoptExisting
+	// A seed is an imported cut: the members already hold the durable image
+	// of seed.Applied (a received snapshot), witnessed by exact generations,
+	// and the first root vector names that image at that cut. Activation is
+	// the one vector publication; there is no pending seed interval.
+	var imported uint64
+	if seed != nil {
+		applied, _, _, err := checkpointGroupSeedProfile(*seed)
+		if err != nil {
+			return nil, err
+		}
+		if !adoptExisting {
+			return nil, fmt.Errorf("%w: an imported WAL-backed cut adopts its members", ErrCheckpointGroupSequence)
+		}
+		imported = applied
+	}
 	var ordered []checkpointGroupMember
 	var err error
 	if adoptExisting {
@@ -229,6 +238,11 @@ func newWALBackedCheckpointGroup(
 	}
 	if err := log.validateTablesForMode(members, true, adoptExisting); err != nil {
 		return nil, err
+	}
+	if seed != nil {
+		if err := foldImportedWALBackedMembers(ordered, seed.Images); err != nil {
+			return nil, err
+		}
 	}
 	if checkpointGroupAfterInitialValidationHook != nil {
 		checkpointGroupAfterInitialValidationHook()
@@ -298,7 +312,8 @@ func newWALBackedCheckpointGroup(
 				ErrDatabaseTransactionUnsupportedLane, member.name,
 			)
 		}
-		if member.collection.Len() != 0 && (!adoptExisting || member.collection != options.BootstrapTable) {
+		if member.collection.Len() != 0 && (!adoptExisting || member.collection != options.BootstrapTable) &&
+			!importedWALBackedImage(member.collection, seed) {
 			return nil, fmt.Errorf(
 				"%w: missing root vector beside non-empty member %q",
 				ErrCheckpointGroupCorrupt, member.name,
@@ -325,7 +340,7 @@ func newWALBackedCheckpointGroup(
 		return nil, err
 	}
 	initialVector, err := buildWALBackedRootVectorLocked(
-		ordered, 1, walBackedCut(groupID, lineage, 0),
+		ordered, 1, walBackedCut(groupID, lineage, imported),
 	)
 	if err != nil {
 		return nil, errors.Join(err, rv.Close())
@@ -382,12 +397,58 @@ func newWALBackedCheckpointGroup(
 		walGroupID:           groupID,
 		walLineage:           lineage,
 		rootVectorSequence:   selected.Sequence,
+		applied:              imported,
+		txn:                  imported,
 	}
+	group.certApplied.Store(imported)
+	group.certTxn.Store(imported)
+	group.foldedTxn.Store(imported)
+	group.visibleApplied.Store(imported)
+	group.visibleTxn.Store(imported)
 	for _, collection := range order {
 		collection.checkpointGroup.Store(group)
 	}
 	log.checkpointGroup = group
 	return group, nil
+}
+
+// foldImportedWALBackedMembers makes every imported member's image durable
+// in its own root before the first vector names it: the received rows were
+// staged through ordinary single-table writes, and adoption discards any
+// recovery journal. A witness must name a member, at most once.
+func foldImportedWALBackedMembers(members []checkpointGroupMember, images []CheckpointGroupSeedImage) error {
+	for i, image := range images {
+		if image.Table == nil || image.Generation == 0 ||
+			!slices.ContainsFunc(members, func(m checkpointGroupMember) bool { return m.collection == image.Table }) ||
+			slices.ContainsFunc(images[:i], func(prior CheckpointGroupSeedImage) bool { return prior.Table == image.Table }) {
+			return fmt.Errorf("%w: imported image witness", ErrCheckpointGroupSeedChanged)
+		}
+	}
+	for _, member := range members {
+		member.collection.writer.Lock()
+		pending := member.collection.journal == nil || member.collection.journal.Cursor() != 0
+		member.collection.writer.Unlock()
+		if pending {
+			if err := member.collection.Flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// importedWALBackedImage reports whether seed witnesses c's exact current
+// image. The caller holds c's writer.
+func importedWALBackedImage(c *Table, seed *CheckpointGroupSeed) bool {
+	if seed == nil {
+		return false
+	}
+	for _, image := range seed.Images {
+		if image.Table == c {
+			return image.Generation == c.Generation()
+		}
+	}
+	return false
 }
 
 // OpenTablesWithWALBackedCheckpointGroup reopens a fixed table set

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -27,6 +29,9 @@ const (
 	replicatedSnapshotStageAfterSeed
 	replicatedSnapshotStageAfterMachineOpen
 	replicatedSnapshotStageAfterSnapshotInstall
+	// replicatedSnapshotStageAfterActivatedState is the WAL-backed cut after
+	// the activated State row is written and before the root vector exists.
+	replicatedSnapshotStageAfterActivatedState
 )
 
 func replicatedSnapshotStageFault(point replicatedSnapshotStageFaultPoint) error {
@@ -71,15 +76,23 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if core.checkpointGroup == nil {
 		return activation, false, nil
 	}
-	seedApplied, seeded := core.checkpointGroup.SeedAppliedIndex()
-	if !seeded || seedApplied != manifest.State.Applied {
-		return activation, false, fmt.Errorf(
-			"%w: durable seed cut %d/%d seeded=%v",
-			ErrReplicatedSnapshotStageProof, seedApplied, manifest.State.Applied, seeded,
-		)
-	}
-	if core.checkpointGroup.SeedActivationPending() {
-		return activation, false, nil
+	if core.checkpointGroup.IsWALBacked() {
+		// A WAL-backed install activates in its first root vector publication;
+		// the machine's State proves below that it is this artifact's.
+		if !applyOptions.WALBacked {
+			return activation, false, fmt.Errorf("%w: WAL-backed group under legacy apply options", ErrReplicatedSnapshotStageProof)
+		}
+	} else {
+		seedApplied, seeded := core.checkpointGroup.SeedAppliedIndex()
+		if !seeded || seedApplied != manifest.State.Applied {
+			return activation, false, fmt.Errorf(
+				"%w: durable seed cut %d/%d seeded=%v",
+				ErrReplicatedSnapshotStageProof, seedApplied, manifest.State.Applied, seeded,
+			)
+		}
+		if core.checkpointGroup.SeedActivationPending() {
+			return activation, false, nil
+		}
 	}
 	if core.catalog.ReplicatedShardStore == nil ||
 		!core.catalog.ReplicatedShardStore.Equal(expected) ||
@@ -193,6 +206,9 @@ type ReplicatedSnapshotStage struct {
 	snapshotBase *pb.Snapshot
 	activation   ReplicatedChildActivation
 	state        replicatedSnapshotStageState
+	// walBacked installs into the WAL-backed lane: activation is the one
+	// publication of the group's first root vector at the artifact's cut.
+	walBacked bool
 }
 
 // OpenReplicatedSnapshotStage creates or resumes the sole non-serving snapshot
@@ -330,7 +346,7 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	manifest = ownedReplicatedSnapshotManifest(manifest)
 	claim := &ReplicatedSnapshotStage{owner: connector, database: core, table: t,
 		base: expected, identity: identity,
-		expected: manifest, stage: stage}
+		expected: manifest, stage: stage, walBacked: applyOptions.WALBacked}
 	core.replicatedSnapshotStageClaim = claim
 	core.replicatedSeedPending = true
 	connector.exclusive = true
@@ -495,8 +511,27 @@ func (s *ReplicatedSnapshotStage) Activate(
 		if err != nil {
 			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
 		}
-		s.seedEnvelope = s.stage.AppendSeedEnvelope(s.seedEnvelope[:0])
-		s.seedKey = s.stage.AppendSeedKey(s.seedKey[:0])
+		if s.walBacked {
+			s.seedKey, s.seedEnvelope, err = s.stage.WriteActivatedState(s.snapshotBase)
+			if err != nil {
+				return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
+			}
+			if err = replicatedSnapshotStageFault(replicatedSnapshotStageAfterActivatedState); err != nil {
+				return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
+			}
+		} else {
+			s.seedEnvelope = s.stage.AppendSeedEnvelope(s.seedEnvelope[:0])
+			s.seedKey = s.stage.AppendSeedKey(s.seedKey[:0])
+		}
+		s.state = snapshotStageCandidateProved
+	} else if s.state < snapshotStageCandidateProved && core.checkpointGroup.IsWALBacked() {
+		if !s.walBacked {
+			return ReplicatedChildActivation{}, fmt.Errorf("%w: WAL-backed group under a legacy stage", ErrReplicatedSnapshotStageProof)
+		}
+		s.seedKey, s.seedEnvelope, err = s.stage.AppendRecoveredActivatedState(nil, nil, s.snapshotBase)
+		if err != nil || !core.checkpointGroup.Owns(members) {
+			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
+		}
 		s.state = snapshotStageCandidateProved
 	} else if s.state < snapshotStageCandidateProved {
 		s.seedKey, s.seedEnvelope, err = s.stage.AppendRecoveredSeed(
@@ -522,8 +557,14 @@ func (s *ReplicatedSnapshotStage) Activate(
 		Images:   seedImages,
 	}
 	if core.checkpointGroup == nil {
+		groupOptions := durable.CheckpointGroupOptions{}
+		if s.walBacked {
+			groupOptions = durable.CheckpointGroupOptions{
+				WALBacked: true, WALBackedAdoptExisting: true, OverlaySlotGeometry: true,
+			}
+		}
 		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(
-			core.txnLog, members, seed, durable.CheckpointGroupOptions{},
+			core.txnLog, members, seed, groupOptions,
 		)
 		if err != nil || !core.checkpointGroup.Owns(members) {
 			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
@@ -628,4 +669,13 @@ func (s *ReplicatedSnapshotStage) Close() error {
 	core.mu.Unlock()
 	connector.mu.Unlock()
 	return connector.release()
+}
+
+// hasExactRootVector reports whether the data directory holds a WAL-backed
+// group's root vector. Beside a snapshot target it means the install already
+// activated: the vector is its one activation step, so the target reopens
+// as an ordinary WAL-backed group.
+func (d *database) hasExactRootVector() bool {
+	_, err := os.Lstat(filepath.Join(d.dataDir, durable.ExactRootVectorFilename))
+	return err == nil
 }

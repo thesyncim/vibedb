@@ -607,6 +607,77 @@ func (s *SnapshotArtifactStage) AppendRecoveredSeed(
 	return append(keyDst, stateKey...), append(envelopeDst, encoded...), nil
 }
 
+// activatedState is the State an activated replica of the artifact serves:
+// the artifact's State bound to snapshotBase, the certificate built from the
+// same manifest.
+func (s *SnapshotArtifactStage) activatedStateLocked(snapshotBase *pb.Snapshot) ([]byte, error) {
+	certificate, err := OpenSnapshotBase(snapshotBase)
+	if err != nil {
+		return nil, errors.Join(ErrSnapshotStage, err)
+	}
+	if !equalSnapshotArtifactManifest(certificate.Manifest, s.expected) ||
+		!equalState(certificate.Manifest.State, s.expected.State) {
+		return nil, fmt.Errorf("%w: snapshot base certifies another artifact", ErrSnapshotStage)
+	}
+	state := cloneState(s.expected.State)
+	state.SnapshotBaseDigest = certificate.Digest
+	return AppendState(nil, state)
+}
+
+// WriteActivatedState writes the activated State row into the stage's own
+// system table, after OpenCandidate proved the image. A WAL-backed replica
+// activates in one durable step, the first root vector naming this image, so
+// the row the machine reopens on must already be the activated one; the
+// candidate proof ignores SnapshotBaseDigest, so a crash before that vector
+// resumes through OpenCandidate again. It returns the State key and envelope.
+func (s *SnapshotArtifactStage) WriteActivatedState(snapshotBase *pb.Snapshot) (key, envelope []byte, err error) {
+	if s == nil {
+		return nil, nil, ErrSnapshotStage
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.complete || !s.opened {
+		return nil, nil, ErrSnapshotStageIncomplete
+	}
+	envelope, err = s.activatedStateLocked(snapshotBase)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.system.Table.Update(func(batch *durable.WriteBatch) error {
+		return batch.Put(stateKey, envelope)
+	}); err != nil {
+		return nil, nil, err
+	}
+	return append([]byte(nil), stateKey...), envelope, nil
+}
+
+// AppendRecoveredActivatedState is the crash-resume counterpart of
+// WriteActivatedState once the WAL-backed group exists: its root vector
+// authenticates the members, and the system table must hold exactly the
+// activated State row.
+func (s *SnapshotArtifactStage) AppendRecoveredActivatedState(
+	keyDst, envelopeDst []byte, snapshotBase *pb.Snapshot,
+) (key, envelope []byte, err error) {
+	if s == nil {
+		return keyDst, envelopeDst, ErrSnapshotStage
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.complete {
+		return keyDst, envelopeDst, ErrSnapshotStageIncomplete
+	}
+	want, err := s.activatedStateLocked(snapshotBase)
+	if err != nil {
+		return keyDst, envelopeDst, err
+	}
+	got, found, err := s.system.Table.AppendRaw(nil, stateKey)
+	if err != nil || !found || !bytes.Equal(got, want) {
+		return keyDst, envelopeDst, errors.Join(
+			fmt.Errorf("%w: recovered activated State row", ErrSnapshotStage), err)
+	}
+	return append(keyDst, stateKey...), append(envelopeDst, want...), nil
+}
+
 func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 	wantSystemRows, systemRowsOK := stateSystemRowCount(expected.State)
 	if err := validateState(expected.State); err != nil ||

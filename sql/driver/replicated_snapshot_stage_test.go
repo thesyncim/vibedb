@@ -335,6 +335,15 @@ func newReplicatedSnapshotStageSourceFixture(t *testing.T, capture bool, schema 
 	*ReplicatedSnapshotStage, *Database, *pb.Snapshot, []byte, []byte,
 ) {
 	t.Helper()
+	return newReplicatedSnapshotStageFixtureWith(t, capture, testReplicatedApplyOptions(), schema...)
+}
+
+// newReplicatedSnapshotStageFixtureWith is the fixture with explicit apply
+// options for the source and the receiving stage.
+func newReplicatedSnapshotStageFixtureWith(t *testing.T, capture bool, options ReplicatedApplyOptions, schema ...string) (
+	*ReplicatedSnapshotStage, *Database, *pb.Snapshot, []byte, []byte,
+) {
+	t.Helper()
 	_, source, sourceBinding, _ := prepareReplicatedTestRoot(t, "snapshot-source", false)
 	t.Cleanup(func() { _ = source.Close() })
 	addSchema := func(database *Database) {
@@ -356,7 +365,7 @@ func newReplicatedSnapshotStageSourceFixture(t *testing.T, capture bool, schema 
 	addSchema(source)
 	sourceIdentity := requireReplicatedShardStoreBind(t, source, sourceBinding, "docs")
 	bootstrap := snapshotStageBootstrap()
-	apply, _, err := source.OpenReplicatedApply(sourceIdentity, bootstrap, testReplicatedApplyOptions())
+	apply, _, err := source.OpenReplicatedApply(sourceIdentity, bootstrap, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +410,7 @@ func newReplicatedSnapshotStageSourceFixture(t *testing.T, capture bool, schema 
 	targetBinding.StoreID[0]++
 	targetIdentity := requireReplicatedShardStoreBind(t, target, targetBinding, "docs")
 	stage, _, err := target.OpenReplicatedSnapshotStage(targetIdentity, manifest, nil,
-		testReplicatedApplyOptions(), replicatedstate.SnapshotArtifactStageOptions{})
+		options, replicatedstate.SnapshotArtifactStageOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

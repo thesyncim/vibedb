@@ -1392,7 +1392,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 					d.schemaMembership, d.schemaCheckpointAuthority,
 					durable.CheckpointGroupOptions{},
 				)
-		} else if d.replicatedSnapshotRecovery {
+		} else if d.replicatedSnapshotRecovery && !d.hasExactRootVector() {
 			collections, txnLog, checkpointGroup, err =
 				durable.OpenTablesWithSnapshotCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
@@ -1406,7 +1406,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			if errors.Is(err, durable.ErrCheckpointGroupSeedChanged) {
 				err = errors.Join(ErrReplicatedSnapshotStageProof, err)
 			}
-		} else if d.replicatedSeedRecovery {
+		} else if d.replicatedSeedRecovery && !d.replicatedSnapshotRecovery {
 			collections, txnLog, checkpointGroup, err =
 				durable.OpenTablesWithSeededCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
