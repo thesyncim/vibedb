@@ -219,6 +219,10 @@ func validateDevReadAuthorityRaw(raw []byte, expected *devReadAuthority) error {
 		}
 		return errors.Join(errDevCluster, err)
 	}
+	return validateDevReadAuthorityFields(fields, expected)
+}
+
+func validateDevReadAuthorityFields(fields map[string]json.RawMessage, expected *devReadAuthority) error {
 	encoded, present := fields["read_authority"]
 	if !present {
 		if expected == nil {

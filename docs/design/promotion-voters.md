@@ -240,6 +240,13 @@ created before checkpoint support need a supervised start first.
 
 ## Recovery
 
+The launcher compares each prepared group with its entry in the node's
+serving manifest. The entry must match byte for byte at the recorded
+position. Reordering entries or editing JSON by hand can block recovery.
+The launcher rejects duplicate top-level fields, including names written
+with equivalent JSON escapes. It reads group entries directly from the
+manifest buffer and only rewrites the inventory when membership changes.
+
 Before a voter can campaign, its receiver installs an isolated seed,
 verifies the SHA-256 checksum over the entire transfer, checks the serving
 manifest, syncs its files and publishes the directory.

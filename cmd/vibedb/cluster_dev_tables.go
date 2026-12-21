@@ -586,40 +586,28 @@ func composeDevGroupManifest(paths []string) ([]byte, error) {
 		return nil, errDevCluster
 	}
 	var process map[string]json.RawMessage
-	var bundles []json.RawMessage
+	bundles := make([]json.RawMessage, 0, len(paths))
 	for i, path := range paths {
 		raw, err := readDevFile(path, 4<<20)
 		if err != nil {
 			return nil, err
 		}
-		var source map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &source); err != nil {
+		source, err := devManifestFields(raw, nil)
+		if err != nil {
 			return nil, err
 		}
-		var split map[string]json.RawMessage
-		if err := json.Unmarshal(source["split_control"], &split); err != nil {
+		split, err := devManifestFields(source["split_control"], nil)
+		if err != nil {
 			return nil, err
 		}
-		bundle := make(map[string]json.RawMessage)
-		for _, key := range []string{"wal", "sql", "route", "members"} {
-			if len(source[key]) == 0 {
-				return nil, errDevCluster
-			}
-			bundle[key] = source[key]
-			delete(source, key)
-		}
-		bundle["child_registry"] = split["child_registry"]
-		if len(bundle["child_registry"]) == 0 {
-			return nil, errDevCluster
-		}
-		bundleRaw, err := orderedDevManifestObject(bundle, []string{"wal", "sql", "route", "child_registry", "members"})
+		bundleRaw, err := devGroupBundle(source, split)
 		if err != nil {
 			return nil, err
 		}
 		bundles = append(bundles, bundleRaw)
 		if i == 0 {
-			var registry map[string]json.RawMessage
-			if err := json.Unmarshal(split["child_registry"], &registry); err != nil {
+			registry, err := devManifestFields(split["child_registry"], nil)
+			if err != nil {
 				return nil, err
 			}
 			split["max_operations"] = registry["max_operations"]
@@ -653,12 +641,18 @@ func orderedDevManifestObject(fields map[string]json.RawMessage, order []string)
 	if len(fields) != len(order) {
 		return nil, errDevCluster
 	}
-	result := []byte{'{'}
-	for i, key := range order {
+	size := 2 + max(0, len(order)-1)
+	for _, key := range order {
 		value, ok := fields[key]
 		if !ok || len(value) == 0 {
 			return nil, errDevCluster
 		}
+		size += len(key) + 3 + len(value)
+	}
+	result := make([]byte, 1, size)
+	result[0] = '{'
+	for i, key := range order {
+		value := fields[key]
 		if i > 0 {
 			result = append(result, ',')
 		}

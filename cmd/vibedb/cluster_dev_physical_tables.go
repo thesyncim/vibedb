@@ -1052,34 +1052,28 @@ func reconcileDevPhysicalNodeGroup(member devClusterMember, appendMissing bool, 
 	if err != nil {
 		return fmt.Errorf("%w: node serving manifest read: %v", errDevCluster, err)
 	}
-	var source, groupSource map[string]json.RawMessage
-	if err := json.Unmarshal(nodeRaw, &source); err != nil {
+	var groups []json.RawMessage
+	source, err := devManifestFields(nodeRaw, &groups)
+	if err != nil {
 		return fmt.Errorf("%w: node serving manifest decode: %v", errDevCluster, err)
 	}
-	if err := validateDevReadAuthorityRaw(nodeRaw, expected); err != nil {
+	if err := validateDevReadAuthorityFields(source, expected); err != nil {
 		return fmt.Errorf("%w: node serving read authority: %v", errDevCluster, err)
 	}
-	if err := validateDevReadAuthorityRaw(groupRaw, expected); err != nil {
-		return fmt.Errorf("%w: group serving read authority: %v", errDevCluster, err)
-	}
-	if err := json.Unmarshal(groupRaw, &groupSource); err != nil {
+	groupSource, err := devManifestFields(groupRaw, nil)
+	if err != nil {
 		return fmt.Errorf("%w: group serving manifest decode: %v", errDevCluster, err)
 	}
-	var split map[string]json.RawMessage
-	if err := json.Unmarshal(groupSource["split_control"], &split); err != nil || len(split["child_registry"]) == 0 {
+	if err := validateDevReadAuthorityFields(groupSource, expected); err != nil {
+		return fmt.Errorf("%w: group serving read authority: %v", errDevCluster, err)
+	}
+	split, err := devManifestFields(groupSource["split_control"], nil)
+	if err != nil {
 		return fmt.Errorf("%w: group split-control child registry", errDevCluster)
 	}
-	bundle := map[string]json.RawMessage{"child_registry": split["child_registry"]}
-	for _, key := range []string{"wal", "sql", "route", "members"} {
-		bundle[key] = groupSource[key]
-	}
-	bundleRaw, err := orderedDevManifestObject(bundle, []string{"wal", "sql", "route", "child_registry", "members"})
+	bundleRaw, err := devGroupBundle(groupSource, split)
 	if err != nil {
 		return err
-	}
-	var groups []json.RawMessage
-	if err := json.Unmarshal(source["groups"], &groups); err != nil || len(groups) == 0 {
-		return fmt.Errorf("%w: node group inventory", errDevCluster)
 	}
 	ordinal, err := devPhysicalGroupOrdinal(filepath.Dir(member.ServeManifest), member.GroupRoot)
 	if err != nil {
@@ -1248,13 +1242,10 @@ func withdrawDevPhysicalNodeGroup(serveManifest string, ordinal int) error {
 	if err != nil {
 		return fmt.Errorf("%w: node serving manifest read: %v", errDevCluster, err)
 	}
-	var source map[string]json.RawMessage
-	if err := json.Unmarshal(nodeRaw, &source); err != nil {
-		return fmt.Errorf("%w: node serving manifest decode: %v", errDevCluster, err)
-	}
 	var groups []json.RawMessage
-	if err := json.Unmarshal(source["groups"], &groups); err != nil || len(groups) == 0 {
-		return fmt.Errorf("%w: node group inventory", errDevCluster)
+	source, err := devManifestFields(nodeRaw, &groups)
+	if err != nil {
+		return fmt.Errorf("%w: node serving manifest decode: %v", errDevCluster, err)
 	}
 	switch {
 	case ordinal >= len(groups):

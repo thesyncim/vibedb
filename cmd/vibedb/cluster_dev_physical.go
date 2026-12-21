@@ -770,8 +770,8 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	if err != nil {
 		return err
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	fields, err := devManifestFields(raw, nil)
+	if err != nil {
 		return err
 	}
 	input, err := node.readPlan()
@@ -799,8 +799,8 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	); err != nil {
 		return fmt.Errorf("physical node %d: %w", index+1, err)
 	}
-	var replica map[string]json.RawMessage
-	if err := json.Unmarshal(fields["replica_control"], &replica); err != nil {
+	replica, err := devManifestFields(fields["replica_control"], nil)
+	if err != nil {
 		return err
 	}
 	for field, path := range map[string]string{
