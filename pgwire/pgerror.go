@@ -614,6 +614,11 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	if errors.As(err, &invalidText) {
 		return newError(sqlstateInvalidTextRepresentation, invalidText.Msg)
 	}
+	var undefinedType *sqlast.UndefinedTypeError
+	if errors.As(err, &undefinedType) {
+		return newError(sqlstateUndefinedObject, undefinedType.Msg).
+			withHint(undefinedType.SQLHint())
+	}
 	var cannotCoerce *sqlast.CannotCoerceError
 	if errors.As(err, &cannotCoerce) {
 		return newError(sqlstateCannotCoerce, cannotCoerce.Msg)

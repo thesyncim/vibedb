@@ -28,8 +28,8 @@ func TestUndeclaredParameterIsTextInStringContexts(t *testing.T) {
 		{"function result", `SELECT n FROM terms WHERE upper(proc) = $1`, "9810772", oidText, []string{"7"}},
 		{"projected function", `SELECT upper($1)`, "123", oidText, []string{"123"}},
 		{"like pattern", `SELECT n FROM terms WHERE proc LIKE $1`, "9810772", oidText, []string{"7"}},
-		// A numeric column keeps the spelled-number rule.
-		{"integer column", `SELECT stem FROM terms WHERE n = $1`, "8", 0, []string{"abc"}},
+		// An integer column gives the parameter its declared width.
+		{"integer column", `SELECT stem FROM terms WHERE n = $1`, "8", oidInt4, []string{"abc"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c.send(msgParse, parseMsg("", test.sql))

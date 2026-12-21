@@ -93,23 +93,14 @@ func parseExactInt64(raw []byte) (int64, bool) {
 // evalIntegerBinary applies an integer-typed + - * / % with PostgreSQL's
 // int2/int4/int8 operator semantics: / truncates toward zero, % takes the
 // dividend's sign, a zero divisor is 22012, and a bounded result outside the
-// static result type is 22003. ok is false only for the unbounded INTEGER
-// domain when an operand or the result leaves int64; the caller then takes
-// the exact arbitrary-width integer path.
-func evalIntegerBinary(node *statementScalarNode, left, right scalar) (v int64, ok bool, err error) {
-	bounded := node.sqlType.IsBoundedInteger()
+// static result type is 22003.
+func evalIntegerBinary(node *statementScalarNode, left, right scalar) (int64, error) {
 	a, okA := scalarInt64(left)
 	b, okB := scalarInt64(right)
 	if !okA || !okB {
-		if !bounded {
-			if okB && b == 0 && (node.op == sqlast.ScalarDivide || node.op == sqlast.ScalarModulo) {
-				return 0, false, &ScalarDivisionByZeroError{Pos: node.pos}
-			}
-			return 0, false, nil
-		}
-		return 0, false, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
+		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 	}
-	ok = true
+	v, ok := int64(0), true
 	switch node.op {
 	case sqlast.ScalarAdd:
 		v, ok = checkedAddInt64(a, b)
@@ -119,7 +110,7 @@ func evalIntegerBinary(node *statementScalarNode, left, right scalar) (v int64, 
 		v, ok = checkedMulInt64(a, b)
 	case sqlast.ScalarDivide:
 		if b == 0 {
-			return 0, false, &ScalarDivisionByZeroError{Pos: node.pos}
+			return 0, &ScalarDivisionByZeroError{Pos: node.pos}
 		}
 		if b == -1 {
 			v, ok = checkedSubInt64(0, a)
@@ -128,22 +119,18 @@ func evalIntegerBinary(node *statementScalarNode, left, right scalar) (v int64, 
 		}
 	case sqlast.ScalarModulo:
 		if b == 0 {
-			return 0, false, &ScalarDivisionByZeroError{Pos: node.pos}
+			return 0, &ScalarDivisionByZeroError{Pos: node.pos}
 		}
 		if b != -1 {
 			v = a % b
 		}
 	default:
-		return 0, false, fmt.Errorf("query: invalid integer operation %d", node.op)
+		return 0, fmt.Errorf("query: invalid integer operation %d", node.op)
 	}
 	if !ok {
-		if !bounded {
-			return 0, false, nil
-		}
-		return 0, false, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
+		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 	}
-	v, err = checkIntegerRange(node, v)
-	return v, err == nil, err
+	return checkIntegerRange(node, v)
 }
 
 // evalIntegerNegate is unary minus/plus over a bounded integer type.
@@ -163,7 +150,7 @@ func evalIntegerNegate(node *statementScalarNode, operand scalar) (int64, error)
 }
 
 func checkIntegerRange(node *statementScalarNode, v int64) (int64, error) {
-	if !node.sqlType.IsBoundedInteger() {
+	if !node.sqlType.IsInteger() {
 		return v, nil
 	}
 	lo, hi := node.sqlType.IntegerBounds()
@@ -324,9 +311,6 @@ func coerceIntegerParameter(node *statementScalarNode) error {
 	case kindNumber:
 		n, ok := scalarInt64(value)
 		if !ok {
-			if node.sqlType == sqlast.SQLTypeInteger && isWholeNumber(value.num) {
-				return nil
-			}
 			if !isWholeNumber(value.num) {
 				return &ScalarInvalidTextError{Pos: node.pos, Target: upperTypeName(node.sqlType)}
 			}
@@ -351,4 +335,16 @@ func isWholeNumber(raw []byte) bool {
 		return !d.weight.neg
 	}
 	return d.weight.compact >= int64(len(d.intDigits)+len(d.fracDigits)-1)
+}
+
+// RoundNumberToInt64 is PostgreSQL's numeric-to-integer assignment cast over
+// an exact JSON number: an integer-valued number is exact, a fraction rounds
+// to the nearest integer with ties away from zero. ok is false outside int64.
+// Only a number with a fraction or an exponent reaches the decimal path.
+func RoundNumberToInt64(raw []byte) (int64, bool) {
+	if v, ok := parseExactInt64JSON(raw); ok {
+		return v, true
+	}
+	var d sqlScalarDecimal
+	return d.roundToInt64(raw, false)
 }

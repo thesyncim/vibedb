@@ -12,6 +12,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // typedColumnKind names a declared column type whose text input PostgreSQL
@@ -29,6 +31,12 @@ const (
 	typedUUID
 	typedBytea
 	typedVector
+	// The integer widths: a number is assigned by PostgreSQL's numeric cast
+	// (ties away from zero) and text by the integer input function, and the
+	// value must fit the declared width (22003).
+	typedInt2
+	typedInt4
+	typedInt8
 )
 
 var typedColumnLabels = [...]string{
@@ -41,6 +49,9 @@ var typedColumnLabels = [...]string{
 	typedUUID:        "uuid",
 	typedBytea:       "bytea",
 	typedVector:      "vector",
+	typedInt2:        "smallint",
+	typedInt4:        "integer",
+	typedInt8:        "bigint",
 }
 
 // typedColumn is one top-level column with a typed input function.
@@ -72,6 +83,12 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 		return typedUUID, 0
 	case strings.EqualFold(sqlType, "BYTEA"):
 		return typedBytea, 0
+	case strings.EqualFold(sqlType, "SMALLINT"):
+		return typedInt2, 0
+	case strings.EqualFold(sqlType, "INTEGER"):
+		return typedInt4, 0
+	case strings.EqualFold(sqlType, "BIGINT"):
+		return typedInt8, 0
 	}
 	if dim, ok := vectorSQLTypeDim(sqlType); ok {
 		return typedVector, dim
@@ -233,6 +250,16 @@ func coerceTypedColumns(document []byte, meta *tableMeta, maxDocumentBytes int) 
 		if col == nil || bytes.Equal(val.Src, jsonNullBytes) {
 			continue
 		}
+		if col.kind >= typedInt2 {
+			out, changed, err := assignInteger(col, val.Src, &val, textScratch[:0], outScratch[:0])
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				patches = append(patches, jsonObjectPatch{column: col.key, value: append([]byte(nil), out...)})
+			}
+			continue
+		}
 		if col.kind == typedVector {
 			out, changed, err := canonicalVector(col, val.Src, vecScratch[:0], outScratch[:0])
 			if err != nil {
@@ -363,4 +390,127 @@ func canonicalVector(col *typedColumn, src []byte, vec []float32, dst []byte) ([
 	}
 	dst = append(dst, ']')
 	return dst, isString || !bytes.Equal(dst, src), nil
+}
+
+// integerBits is the declared width of an integer column kind.
+func (k typedColumnKind) integerBits() int {
+	switch k {
+	case typedInt2:
+		return 16
+	case typedInt4:
+		return 32
+	}
+	return 64
+}
+
+func integerRangeError(col *typedColumn) error {
+	return &columnInputError{code: "22003", msg: typedColumnLabels[col.kind] + " out of range"}
+}
+
+// assignInteger is PostgreSQL's assignment of a value to an int2, int4 or
+// int8 column. A JSON integer that fits is stored as written, so the common
+// write patches nothing and allocates nothing. A number with a fraction or
+// exponent rounds ties away from zero (the numeric-to-integer cast), and a
+// string goes through the integer input function (int2in/int4in/int8in).
+// Any other JSON kind is left to the schema check.
+func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
+	bits := col.kind.integerBits()
+	lo, hi := int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
+	switch {
+	case len(src) == 0:
+		return nil, false, nil
+	case src[0] == '-' || src[0] >= '0' && src[0] <= '9':
+		if v, exact := parsePlainJSONInt(src); exact {
+			if v < lo || v > hi {
+				return nil, false, integerRangeError(col)
+			}
+			return nil, false, nil
+		}
+		v, ok := query.RoundNumberToInt64(src)
+		if !ok || v < lo || v > hi {
+			return nil, false, integerRangeError(col)
+		}
+		return strconv.AppendInt(dst, v, 10), true, nil
+	case src[0] == '"':
+		text, clean := val.StringBytes()
+		if !clean {
+			decoded, ok, err := val.AppendText(textBuf)
+			if err != nil || !ok {
+				return nil, false, typedSyntaxError(col)
+			}
+			text = decoded
+		}
+		v, err := pginput.Integer(byteview.String(text), bits, nil)
+		switch err {
+		case nil:
+		case pginput.ErrIntegerRange:
+			return nil, false, integerRangeError(col)
+		default:
+			return nil, false, typedSyntaxError(col)
+		}
+		return strconv.AppendInt(dst, v, 10), true, nil
+	}
+	return nil, false, nil
+}
+
+// parsePlainJSONInt parses a JSON number written as an optionally negative
+// run of digits that fits int64. exact is false for a fraction, an exponent,
+// or a magnitude past int64, which take the rounding path.
+func parsePlainJSONInt(src []byte) (v int64, exact bool) {
+	i, neg := 0, false
+	if src[0] == '-' {
+		neg, i = true, 1
+	}
+	if i == len(src) || len(src)-i > 19 {
+		return 0, false
+	}
+	var mag uint64
+	for ; i < len(src); i++ {
+		c := src[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		mag = mag*10 + uint64(c-'0')
+	}
+	if neg {
+		if mag > 1<<63 {
+			return 0, false
+		}
+		return -int64(mag), true
+	}
+	if mag > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(mag), true
+}
+
+// typedAssignmentChanged reports whether a column's typed input function
+// differs between two layouts of one table, as ALTER COLUMN ... TYPE between
+// integer widths or from text to a date/time type does. Every existing row
+// must then be assigned to the new type again: a value that no longer fits
+// is 22003 and text is parsed, exactly as on INSERT.
+func typedAssignmentChanged(before, after *tableMeta) bool {
+	if after == nil || after.Schema == nil {
+		return false
+	}
+	for i := range after.Schema.Fields {
+		f := &after.Schema.Fields[i]
+		kind, dim := classifyTypedSQLType(f.SQLType)
+		if kind == typedNone {
+			continue
+		}
+		prevKind, prevDim := typedNone, 0
+		if before != nil && before.Schema != nil {
+			for j := range before.Schema.Fields {
+				if before.Schema.Fields[j].Path == f.Path {
+					prevKind, prevDim = classifyTypedSQLType(before.Schema.Fields[j].SQLType)
+					break
+				}
+			}
+		}
+		if kind != prevKind || dim != prevDim {
+			return true
+		}
+	}
+	return false
 }

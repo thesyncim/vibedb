@@ -387,6 +387,12 @@ func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 		return pgBuiltinTypes[15] // timestamptz (1184)
 	case "NUMERIC":
 		return pgBuiltinTypes[16] // numeric (1700)
+	case "SMALLINT":
+		return pgBuiltinTypes[4] // int2 (21)
+	case "INTEGER":
+		return pgBuiltinTypes[5] // int4 (23)
+	case "BIGINT":
+		return pgBuiltinTypes[3] // int8 (20)
 	case "UUID":
 		return pgBuiltinTypes[17] // uuid (2950)
 	case "BYTEA":

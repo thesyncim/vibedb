@@ -704,7 +704,7 @@ func TestCopyFromStdinBatchedForeignKeysAndExactLineDiagnostics(t *testing.T) {
 			fmt.Fprintf(&badTypeData, "%d\t1\n", i)
 		}
 	}
-	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN`, badTypeData.String(), sqlstateInvalidTextRepresentation, "COPY children, line 19")
+	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN`, badTypeData.String(), sqlstateInvalidTextRepresentation, `COPY children, line 19, column id: "not_an_int"`)
 
 	// 5. Explicit BEGIN + SAVEPOINT + failing batched COPY (line 15) + ROLLBACK TO + COMMIT.
 	requireWireOK(t, c.query(`BEGIN`))

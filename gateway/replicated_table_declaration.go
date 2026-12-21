@@ -92,7 +92,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 				Path:          ptr,
 				Types:         column.Type,
 				Required:      column.Required,
-				SQLType:       column.SQLType,
+				SQLType:       sqlast.ClusterColumnSQLType(&column),
 				DefaultSQL:    column.DefaultSQL,
 				GeneratedExpr: column.GeneratedSQL,
 			}

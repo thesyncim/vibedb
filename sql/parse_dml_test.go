@@ -291,8 +291,8 @@ func runDMLRejections(t *testing.T, cases []dmlRejection) {
 				t.Errorf("ParseStatement(%q) reported offset %d, want %d (message: %s)",
 					tc.src, parseErr.Pos, tc.pos, parseErr.Msg)
 			}
-			if !strings.Contains(parseErr.Msg, tc.want) {
-				t.Errorf("ParseStatement(%q) said %q, want it to mention %q", tc.src, parseErr.Msg, tc.want)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("ParseStatement(%q) said %q, want it to mention %q", tc.src, err.Error(), tc.want)
 			}
 		})
 	}
@@ -583,7 +583,7 @@ func TestRejectsDefinitionsTheEngineCannotEnforce(t *testing.T) {
 		{"NVARCHAR", `CREATE TABLE t (a NVARCHAR)`, -1, "omitted-length semantics"},
 		{"RECORD", `CREATE TABLE t (a RECORD)`, -1, "declared field shape"},
 		{"STRUCT", `CREATE TABLE t (a STRUCT)`, -1, "declared field shape"},
-		{"an unknown type", `CREATE TABLE t (a WIDGET)`, -1, "unknown type"},
+		{"an unknown type", `CREATE TABLE t (a WIDGET)`, -1, `type "widget" does not exist`},
 		{"a column with no type", `CREATE TABLE t (a)`, -1, "expected a column type"},
 		{"an empty column list", `CREATE TABLE t ()`, -1, "may not be empty"},
 		{"a duplicate column", `CREATE TABLE t (a STRING, a NUMBER)`, -1, "declared twice"},

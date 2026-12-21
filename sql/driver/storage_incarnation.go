@@ -687,7 +687,8 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	}
 	if old.collection != nil {
 		if err := d.buildReplacementStorageWithGeneratedLocked(
-			ctx, name, old, candidate, copyDocuments, addedGeneratedExpr != "", transform,
+			ctx, name, old, candidate, copyDocuments,
+			addedGeneratedExpr != "" || typedAssignmentChanged(old.meta, candidate.meta), transform,
 		); err != nil {
 			return err
 		}

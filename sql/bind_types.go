@@ -490,6 +490,14 @@ func ScalarType(e *ScalarExpr) SQLType {
 	case ScalarPredicate:
 		return SQLTypeBool
 	case ScalarFunc:
+		if e.Value.Text == "abs" && len(e.Whens) == 1 {
+			// abs is defined per numeric type (int2abs, int4abs, int8abs,
+			// numeric_abs, float4abs, float8abs) and keeps its argument's.
+			if t := ScalarType(e.Whens[0].Result); t.IsNumeric() {
+				return t
+			}
+			return SQLTypeUnknown
+		}
 		return funcType(e.Value.Text)
 	}
 	return SQLTypeUnknown

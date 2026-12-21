@@ -3,12 +3,14 @@ package pgwire
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -1043,6 +1045,14 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 			}
 			val, convErr := convertCopyFieldSlot(raw, colInfos[i], &batchSlots[base+i])
 			if convErr != nil {
+				// A typed input function's own SQLSTATE and message (22003
+				// out of range, 22P02 syntax) stand as PostgreSQL reports
+				// them, with the line in CONTEXT.
+				var typed *pgError
+				if errors.As(convErr, &typed) {
+					return newError(typed.code, typed.message).
+						withWhere(fmt.Sprintf("COPY %s, line %d, column %s: %q", cmd.table, lineNum, cols[i], raw))
+				}
 				return newError(sqlstateInvalidTextRepresentation,
 					fmt.Sprintf("COPY line %d, column %s: %v", lineNum, cols[i], convErr)).
 					withWhere(fmt.Sprintf("COPY %s, line %d", cmd.table, lineNum))
@@ -1656,9 +1666,24 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 	t := col.Types &^ sqlast.TypeNull
 	switch t {
 	case sqlast.TypeInteger:
-		v, err := strconv.ParseInt(byteview.String(raw), 10, 64)
-		if err != nil {
-			return nil, err
+		// int2in/int4in/int8in for the declared width; an undeclared
+		// width is int8.
+		bits, name := 64, "bigint"
+		switch sqldriver.ColumnSQLType(col) {
+		case sqlast.SQLTypeInt2:
+			bits, name = 16, "smallint"
+		case sqlast.SQLTypeInt4:
+			bits, name = 32, "integer"
+		}
+		v, err := pginput.Integer(byteview.String(raw), bits, nil)
+		switch err {
+		case nil:
+		case pginput.ErrIntegerRange:
+			return nil, newError(sqlstateNumericValueOutOfRange,
+				fmt.Sprintf("value %q is out of range for type %s", raw, name))
+		default:
+			return nil, newError(sqlstateInvalidTextRepresentation,
+				fmt.Sprintf("invalid input syntax for type %s: %q", name, raw))
 		}
 		slot.i64 = v
 		return &slot.i64, nil

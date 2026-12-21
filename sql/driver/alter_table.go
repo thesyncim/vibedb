@@ -120,11 +120,13 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				addedGeneratedPath = colPtr
 				addedGeneratedExpr = alt.Column.GeneratedSQL
 			}
-			if alt.Column.ExactNumeric {
+			if alt.Column.ExactNumeric || alt.Column.SQLType != "" {
+				exactNumeric, sqlType := alt.Column.ExactNumeric, alt.Column.SQLType
 				mutateAddedMeta = func(sm *schemaMeta) {
 					for i := range sm.Fields {
 						if sm.Fields[i].Path == colPtr {
-							sm.Fields[i].ExactNumeric = true
+							sm.Fields[i].ExactNumeric = exactNumeric
+							sm.Fields[i].SQLType = sqlType
 							break
 						}
 					}
@@ -726,6 +728,10 @@ func (d *database) attachAddedColumnMetadataLocked(
 			}
 			if col.ExactNumeric {
 				t.meta.Schema.Fields[i].ExactNumeric = true
+				changed = true
+			}
+			if col.SQLType != "" && t.meta.Schema.Fields[i].SQLType != col.SQLType {
+				t.meta.Schema.Fields[i].SQLType = col.SQLType
 				changed = true
 			}
 			if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {

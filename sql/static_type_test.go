@@ -29,7 +29,7 @@ func TestArithmeticTypeFollowsPostgreSQLOperators(t *testing.T) {
 		{SQLTypeInt2, SQLTypeInt2, SQLTypeInt2},
 		{SQLTypeInt2, SQLTypeInt4, SQLTypeInt4},
 		{SQLTypeInt4, SQLTypeInt8, SQLTypeInt8},
-		{SQLTypeInt4, SQLTypeInteger, SQLTypeInteger},
+		{SQLTypeInt2, SQLTypeInt8, SQLTypeInt8},
 		{SQLTypeInt4, SQLTypeNumeric, SQLTypeNumeric},
 		{SQLTypeNumeric, SQLTypeFloat8, SQLTypeFloat8},
 		{SQLTypeFloat4, SQLTypeFloat4, SQLTypeFloat4},
@@ -51,13 +51,13 @@ func TestBindColumnTypesPropagatesThroughDerivedTablesAndCTEs(t *testing.T) {
 	BindColumnTypes(stmt.Select, func(table, pointer string) SQLType {
 		switch table + pointer {
 		case "t/a", "u/b":
-			return SQLTypeInteger
+			return SQLTypeInt4
 		case "t/d":
 			return SQLTypeNumeric
 		}
 		return SQLTypeUnknown
 	})
-	want := []SQLType{SQLTypeInteger, SQLTypeInteger, SQLTypeNumeric}
+	want := []SQLType{SQLTypeInt4, SQLTypeInt4, SQLTypeNumeric}
 	for i, col := range stmt.Select.Columns {
 		if got := ResultColumnType(&col); got != want[i] {
 			t.Errorf("column %d type = %v, want %v", i, got, want[i])

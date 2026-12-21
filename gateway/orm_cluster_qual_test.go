@@ -560,12 +560,13 @@ func TestORMClusterUpsertReturningTypedParamsAndSavepointRecovery(t *testing.T) 
 	descMsgs := sqlDiagnosticProtocolMessages(t, c.conn, c.reader)
 	wireRequireOK(t, descMsgs, 'I')
 	gotParamOIDs := decodeWireParamOIDs(t, descMsgs)
-	wantParamOIDs := []int32{0, 25, 25, 16, 0, 3802, 1184, 2950, 17}
+	// id is IDENTITY, which a cluster table makes bigint; balance is int4.
+	wantParamOIDs := []int32{20, 25, 25, 16, 23, 3802, 1184, 2950, 17}
 	if !slices.Equal(gotParamOIDs, wantParamOIDs) {
 		t.Fatalf("cluster Describe ParameterDescription = %v, want %v", gotParamOIDs, wantParamOIDs)
 	}
 	gotRetOIDs := decodeWireRowDescOIDs(t, descMsgs)
-	wantRetOIDs := []int32{20, 25, 25, 16, 20, 3802, 1184, 2950, 17}
+	wantRetOIDs := []int32{20, 25, 25, 16, 23, 3802, 1184, 2950, 17}
 	if !slices.Equal(gotRetOIDs, wantRetOIDs) {
 		t.Fatalf("cluster RETURNING RowDescription OIDs = %v, want %v", gotRetOIDs, wantRetOIDs)
 	}
