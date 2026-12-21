@@ -117,10 +117,13 @@ var errScanFenceRolledBack = errors.New("distributedtxn: a rollback removed writ
 func (ws *txnWorkspace) fencedVersion(w stagedWrite, fence int) (stagedWrite, bool) {
 	for w.active && w.seq >= fence {
 		if w.seq < ws.logBase {
-			// Releasing the outermost savepoint dropped the log entries
-			// that held older versions. Only a scan that outlives its
-			// statement (a suspended portal) gets here; it reads the
-			// current version, as scans did before fences.
+			// The entry that held the older version is gone: it was
+			// dropped when the outermost savepoint was released, or the
+			// write ran outside any savepoint and was never logged. A
+			// statement scan never gets here, because the gateway runs
+			// every statement under a savepoint; a scan that outlives its
+			// statement (a suspended portal) reads the current version,
+			// as scans did before fences.
 			return w, true
 		}
 		e := ws.writeLog.At(w.seq - ws.logBase)

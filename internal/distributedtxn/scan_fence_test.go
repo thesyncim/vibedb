@@ -55,6 +55,18 @@ func TestScanPrefixPageFenceHidesWritesStagedMidScan(t *testing.T) {
 	stage(1, "t/1-own", "own-twice") // overwritten in place before the scan
 	want["t/1-own"] = "own-twice"
 
+	// Statements run under a savepoint whose release drops the write log,
+	// as the gateway's statement savepoint does.
+	if err := tx.Savepoint("earlier"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.ReleaseSavepoint("earlier"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Savepoint("statement"); err != nil {
+		t.Fatal(err)
+	}
+
 	got := map[string]string{}
 	var (
 		c       ScanCursor
@@ -119,6 +131,9 @@ func TestScanPrefixPageFenceHidesWritesStagedMidScan(t *testing.T) {
 		}
 	}
 
+	if err := tx.ReleaseSavepoint("statement"); err != nil {
+		t.Fatal(err)
+	}
 	// A new scan fences afresh and sees the statement's writes.
 	c.Reset()
 	after := 0

@@ -1199,9 +1199,13 @@ type txnWorkspace struct {
 	readLog    spillVec[readLogEntry]
 	lockLog    []lockLogEntry
 	savepoints []savepointEntry
-	// logCuts lists, in order, the write-log lengths rollbacks cut the log
-	// back to. A scan compares the cuts made since it last looked against
-	// its fence, which a cut followed by new writes would otherwise reuse.
+	// logBase counts write-log entries dropped when the outermost savepoint
+	// was released, so logBase+i is entry i's position for the whole
+	// transaction. Staged versions and scan fences use these positions.
+	logBase int
+	// logCuts lists, in order, the positions rollbacks cut the log back to.
+	// A scan compares the cuts made since it last looked against its fence,
+	// which a cut followed by new writes would otherwise reuse.
 	logCuts         []int
 	intentsBuf      []WriteIntent
 	readKeysBuf     [][]byte
@@ -2300,6 +2304,9 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 	t.writeBytes = newBytes
 	// Full rollback discards the workspace. Only savepoints replay undo.
 	if len(ws.savepoints) == 0 {
+		// The log is empty outside savepoints. Count the write as a
+		// dropped entry so every staged version keeps a distinct position.
+		ws.logBase++
 		return nil
 	}
 	return ws.writeLog.Append(ws, writeLogEntry{
