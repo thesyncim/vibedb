@@ -120,7 +120,7 @@ func widthCode(maxOffset int) byte {
 		return 0
 	case maxOffset < 1<<16:
 		return 1
-	case maxOffset < 1<<32:
+	case uint64(maxOffset) < 1<<32:
 		return 2
 	}
 	return 3
