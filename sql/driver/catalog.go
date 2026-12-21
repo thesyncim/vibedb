@@ -578,7 +578,12 @@ type database struct {
 	replicatedApplyTable   *durable.Table
 	replicatedCaptureFile  *os.File
 	replicatedCaptureTable *durable.Table
-	replicatedApplyClaim   *ReplicatedApply
+	// replicatedRelationDirectory lists the relations metadata-only manifest
+	// steps added (durable, replica-local); replicatedRelations are the ones
+	// whose storage is open, in the order the steps added them.
+	replicatedRelationDirectory []replicatedAddedRelation
+	replicatedRelations         []replicatedOpenRelation
+	replicatedApplyClaim        *ReplicatedApply
 	// replicatedChildStageClaim exclusively owns the sole user table
 	// while a certified split child is received and converted in place into
 	// replicated apply. It is never a SQL or serving capability.
@@ -1185,6 +1190,8 @@ type catalogTableOpen struct {
 	apply       bool
 	capture     bool
 	distributed bool
+	// relation is 1 + the relation-directory index of an added relation.
+	relation int
 }
 
 func (d *database) openCatalogTablesWithTransactionsLocked(openOptions ReplicatedOpenOptions) error {
@@ -1266,6 +1273,40 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 				File: captureFile, Options: replicatedCaptureDurableOptions(meta.CaptureLimits),
 			})
 		}
+		// Open exactly the added relations the durable membership names. An
+		// entry it does not name belongs to a step past the recovered cut:
+		// the step re-applies and creates the member again, and the group
+		// settles any file its interrupted first attempt left behind.
+		directory, err := readReplicatedRelationDirectory(d.dataDir)
+		if err != nil {
+			return abortFiles(err)
+		}
+		d.replicatedRelationDirectory = directory
+		names := make([]string, len(directory))
+		for i := range directory {
+			names[i] = directory[i].Name
+		}
+		var named []bool
+		if len(names) != 0 {
+			if _, named, err = durable.CheckpointGroupNamesMembers(d.dataDir, names); err != nil {
+				return abortFiles(err)
+			}
+		}
+		for i := range directory {
+			entry := &directory[i]
+			if i >= len(named) || !named[i] {
+				continue
+			}
+			file, err := os.OpenFile(d.replicatedRelationPath(entry.Storage), os.O_RDWR, 0)
+			if err != nil {
+				return abortFiles(fmt.Errorf("%w: added relation %q storage: %w",
+					ErrReplicatedApplyMismatch, entry.Name, err))
+			}
+			opened = append(opened, catalogTableOpen{file: file, relation: i + 1})
+			requests = append(requests, durable.TransactionTableOpen{
+				File: file, Options: entry.durableOptions(),
+			})
+		}
 	}
 	names := make([]string, 0, len(d.tables))
 	for name := range d.tables {
@@ -1333,6 +1374,8 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 				groupNames[i] = replicatedstate.SystemTableName
 			case entry.capture:
 				groupNames[i] = replicatedstate.TransitionCaptureTableName
+			case entry.relation != 0:
+				groupNames[i] = d.replicatedRelationDirectory[entry.relation-1].Name
 			case entry.name != "":
 				groupNames[i] = entry.name
 			default:
@@ -1419,6 +1462,12 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		if entry.capture {
 			d.replicatedCaptureFile = entry.file
 			d.replicatedCaptureTable = collection
+			continue
+		}
+		if entry.relation != 0 {
+			d.replicatedRelations = append(d.replicatedRelations, replicatedOpenRelation{
+				entry: d.replicatedRelationDirectory[entry.relation-1], file: entry.file, table: collection,
+			})
 			continue
 		}
 		entry.table.file = entry.file
@@ -2843,6 +2892,17 @@ func (d *database) closeWithPolicy(terminal bool) error {
 			retryable = true
 		}
 	}
+	for i := range d.replicatedRelations {
+		if d.replicatedRelations[i].table != nil {
+			closeErr, completed := d.collectionCloseState(d.replicatedRelations[i].table)
+			result = errors.Join(result, closeErr)
+			if completed {
+				d.replicatedRelations[i].table = nil
+			} else {
+				retryable = true
+			}
+		}
+	}
 	if d.distributedTxnTable != nil {
 		closeErr, completed := d.collectionCloseState(d.distributedTxnTable)
 		result = errors.Join(result, closeErr)
@@ -2889,6 +2949,12 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		result = errors.Join(result, d.replicatedCaptureFile.Close())
 		d.replicatedCaptureFile = nil
 	}
+	for i := range d.replicatedRelations {
+		if d.replicatedRelations[i].file != nil {
+			result = errors.Join(result, d.replicatedRelations[i].file.Close())
+		}
+	}
+	d.replicatedRelations = nil
 	if d.distributedTxnFile != nil {
 		result = errors.Join(result, d.distributedTxnFile.Close())
 		d.distributedTxnFile = nil

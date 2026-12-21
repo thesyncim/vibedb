@@ -41,6 +41,7 @@ func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentit
 		TransitionCaptureTarget:  captureTarget,
 		TransitionCaptureFactory: a.splitCaptureFactory(base),
 		SplitCaptureHeader:       rangesplit.RecognizesSourceCaptureHeader,
+		RelationStorage:          a,
 	})
 }
 
@@ -56,7 +57,7 @@ func (a *ReplicatedApply) splitCaptureFactory(
 			return nil, errors.Join(err, replicatedstate.ErrSplitCaptureActivation)
 		}
 		if err := validateReplicatedSplitRelations(
-			base, partitioner, replicatedstate.ErrSplitCaptureActivation,
+			a.database.replicatedBundleIdentityLocked(base), partitioner, replicatedstate.ErrSplitCaptureActivation,
 		); err != nil {
 			return nil, err
 		}

@@ -20,45 +20,66 @@ func CheckpointGroupHasMember(dir, name string) (hasSidecar bool, hasMember bool
 	if dir == "" || name == "" {
 		return false, false, nil
 	}
+	hasSidecar, named, err := CheckpointGroupNamesMembers(dir, []string{name})
+	if err != nil || !hasSidecar {
+		return hasSidecar, false, err
+	}
+	return true, named[0], nil
+}
+
+// CheckpointGroupNamesMembers is CheckpointGroupHasMember for several names
+// with one sidecar read: named[i] reports whether the durable membership
+// includes names[i].
+func CheckpointGroupNamesMembers(dir string, names []string) (hasSidecar bool, named []bool, err error) {
+	if dir == "" {
+		return false, nil, nil
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, false, nil
+			return false, nil, nil
 		}
-		return false, false, err
+		return false, nil, err
 	}
 	defer func() { _ = root.Close() }()
 
-	digest := sha256.Sum256([]byte(name))
+	digests := make([][sha256.Size]byte, len(names))
+	for i := range names {
+		digests[i] = sha256.Sum256([]byte(names[i]))
+	}
+	named = make([]bool, len(names))
+	mark := func(digest [sha256.Size]byte) {
+		for i := range digests {
+			if digests[i] == digest {
+				named[i] = true
+			}
+		}
+	}
 	log := &TxnLog{root: root}
 	file, cert, certErr := openCheckpointGroupCertificateFlags(log, os.O_RDONLY)
 	if certErr == nil {
 		_ = file.Close()
 		for _, member := range cert.members {
-			if member.nameDigest == digest {
-				return true, true, nil
-			}
+			mark(member.nameDigest)
 		}
-		return true, false, nil
+		return true, named, nil
 	}
 	if !errors.Is(certErr, os.ErrNotExist) {
-		return true, false, certErr
+		return true, nil, certErr
 	}
 	if _, statErr := root.Lstat(ExactRootVectorFilename); errors.Is(statErr, os.ErrNotExist) {
-		return false, false, nil
+		return false, nil, nil
 	} else if statErr != nil {
-		return false, false, statErr
+		return false, nil, statErr
 	}
 	vector, rvErr := ReadExactRootVector(filepath.Join(dir, ExactRootVectorFilename))
 	if rvErr != nil {
-		return true, false, rvErr
+		return true, nil, rvErr
 	}
 	for _, member := range vector.Members {
-		if member.NameDigest == digest {
-			return true, true, nil
-		}
+		mark(member.NameDigest)
 	}
-	return true, false, nil
+	return true, named, nil
 }
 
 // CreateAndAddMember atomically creates a fresh empty table inside the

@@ -969,6 +969,15 @@ func replicatedApplyRelations(
 			return nil, ErrReplicatedApplyMismatch
 		}
 	}
+	// Added relations follow the base relations in the order their steps
+	// added them, which is the overlay's slot order.
+	for i := range database.replicatedRelations {
+		slot := len(base.Relations) + i + 1
+		if slot > replication.MaxRelationsPerBundle {
+			return nil, ErrReplicatedApplyMismatch
+		}
+		result = append(result, database.replicatedRelations[i].relationTable(uint16(slot), apply.Placement.Range))
+	}
 	return result, nil
 }
 
@@ -985,7 +994,7 @@ func replicatedApplyCheckpointMembers(
 		len(base.Relations) != int(base.RelationCount) {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	capacity := int(base.RelationCount) + 1
+	capacity := int(base.RelationCount) + 1 + len(database.replicatedRelations)
 	if database.replicatedCaptureTable != nil {
 		capacity++
 	}
@@ -1003,6 +1012,11 @@ func replicatedApplyCheckpointMembers(
 		}
 		members = append(members, durable.NamedTable{
 			Name: relation.Table, Table: table.collection,
+		})
+	}
+	for i := range database.replicatedRelations {
+		members = append(members, durable.NamedTable{
+			Name: database.replicatedRelations[i].entry.Name, Table: database.replicatedRelations[i].table,
 		})
 	}
 	if database.replicatedCaptureTable != nil {
@@ -1928,7 +1942,8 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 		return nil, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
 	if err := validateReplicatedSplitRelations(
-		*a.database.catalog.ReplicatedShardStore, partitioner, ErrReplicatedApplyMismatch,
+		a.database.replicatedBundleIdentityLocked(*a.database.catalog.ReplicatedShardStore),
+		partitioner, ErrReplicatedApplyMismatch,
 	); err != nil {
 		return nil, err
 	}
