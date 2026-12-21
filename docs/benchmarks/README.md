@@ -1563,3 +1563,25 @@ argument preparation and transaction control. RSS covers the process.
 The host was busy. These two pairs show a reduction in allocation volume
 and a 24 KiB increase in table length for this workload. Each journal was
 5 KiB. The table length excludes the catalog and any sparse-file savings.
+
+### Prepared inserts inside a transaction
+
+Run the dense Go benchmark with `DENSE_ALLOCS=1` and `grouped` on a
+fresh database. It samples process heap counters around 1,024 calls to
+`Exec`, each inserting 16 rows. Four calls share one transaction. Argument
+boxing, begin and commit are outside these counters. Work triggered by
+statement snapshot refresh, including checkpoints, is inside them.
+
+| Build | Allocations in Exec | Calls with zero allocations |
+| --- | ---: | ---: |
+| 39158bf23 | 36,694 and 36,621 | 0 and 0 |
+| Reused rows and duplicate checks | 988 and 922 | 850 and 863 |
+
+Both pairs used the allocation profiler on an M4 Max. In the first pair,
+allocations for staged mutation objects fell from 16,384 to 64 and row
+buffer allocations fell from 16,384 to 73. Split checkpoints and batch
+descriptor storage still allocated. These counts do not measure latency.
+
+The connection can reuse up to 256 mutation entries per retained table
+and up to 64 KiB of row buffers in that pool. A buffer over 2 KiB skips
+the pool. Duplicate checks reuse a cleared map for 9–128 input rows.

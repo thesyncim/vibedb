@@ -235,11 +235,7 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 	if state == nil || mark == nil {
 		return nil
 	}
-	if err := state.writes.truncate(mark.orderLen, func(m *txMutation) {
-		if m.reusableMutation() && len(state.reusable) < 32 {
-			state.reusable = append(state.reusable, m)
-		}
-	}); err != nil {
+	if err := state.writes.truncate(mark.orderLen, state.reusable.put); err != nil {
 		return err
 	}
 	for key, previous := range mark.undo {

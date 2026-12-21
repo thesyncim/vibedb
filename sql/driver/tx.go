@@ -34,10 +34,6 @@ type txMutation struct {
 // write to this entry or the end of the transaction, whichever comes first.
 func (m *txMutation) document() []byte { return m.bytes }
 
-// reusableMutation reports whether a finished entry's buffer is small enough
-// to recycle into a later transaction.
-func (m *txMutation) reusableMutation() bool { return m != nil && cap(m.bytes) <= 2048 }
-
 // stagedTxMutation is one statement-local mutation. existed is resolved for
 // every new pending key before any entry is applied, so a failed snapshot read
 // cannot leave half of one SQL statement visible in the transaction overlay.
@@ -60,11 +56,12 @@ type primaryMutationGuard struct {
 }
 
 type txDMLWork struct {
+	seen        map[string]struct{}
 	staged      []stagedTxMutation
 	batch, keys []byte
 }
 type txTable struct {
-	reusable        []*txMutation
+	reusable        mutationPool
 	work            *txDMLWork
 	readCut         *replicatedstate.DataReadCut
 	readRelation    replication.RelationID
@@ -1447,6 +1444,7 @@ func (t *tx) execMutationCore(
 	var insertSourceAccount insertSelectStageAccount
 	defer func() {
 		clear(staged)
+		clear(work.seen)
 		if cap(staged) <= 128 && cap(work.batch) <= 32<<10 && cap(work.keys) <= 8<<10 {
 			work.staged = staged[:0]
 			work.batch = work.batch[:0]
@@ -1515,7 +1513,18 @@ func (t *tx) execMutationCore(
 				remainingDocuments, durable.ErrBatchTooLarge,
 			)
 		}
-		seen := make(map[string]struct{}, len(tree.Rows))
+		// Small maps stay on the stack. Reuse larger duplicate checks only
+		// within the same retention bound as staged rows. The deferred
+		// clear releases borrowed keys on errors and successful statements.
+		var seen map[string]struct{}
+		if n := len(tree.Rows); n > 8 && n <= 128 {
+			if work.seen == nil {
+				work.seen = make(map[string]struct{}, n)
+			}
+			seen = work.seen
+		} else {
+			seen = make(map[string]struct{}, n)
+		}
 		scratch := t.conn.pointRaw[:0]
 		prospectiveBytes := state.stagedBytes
 		peakBytes := max(state.highWaterBytes, prospectiveBytes)
@@ -2877,13 +2886,7 @@ func (t *tx) stageKnown(
 	entry, present := state.writes.entry(key)
 	if !present {
 		key = state.ownMutationKey(key)
-		if n := len(state.reusable); n > 0 {
-			entry = state.reusable[n-1]
-			state.reusable[n-1] = nil
-			state.reusable = state.reusable[:n-1]
-		} else {
-			entry = new(txMutation)
-		}
+		entry = state.reusable.take()
 		entry.existed, entry.conflictRevision = existed, state.statementRevision
 		state.writes.insert(key, entry)
 	} else {
@@ -2948,7 +2951,7 @@ func (t *tx) maybeSpill(state *txTable, incoming int) error {
 		delta += rowDelta(m)
 	}
 	w.pending, w.order, w.spill, w.delta = nil, nil, set, delta
-	state.reusable = nil
+	state.reusable = mutationPool{}
 	return nil
 }
 
@@ -3540,7 +3543,7 @@ func (c *conn) keepTable(spare *txTable) {
 		return
 	}
 	// One large batch must not pin its overlay on an idle connection.
-	if spare.highWaterBytes > 64<<10 || spare.highWaterKeys > 256 || cap(spare.keyChunk) > 64<<10 || cap(spare.existenceScratch) > 64<<10 || cap(spare.validationTape) > 4096 {
+	if spare.highWaterBytes > 64<<10 || spare.highWaterKeys > maxReusableMutations || cap(spare.keyChunk) > 64<<10 || cap(spare.existenceScratch) > 64<<10 || cap(spare.validationTape) > 4096 {
 		return
 	}
 	c.tableSpare = append(c.tableSpare, spare)

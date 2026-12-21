@@ -121,18 +121,47 @@ func (w *txWriteSet) lenDelta() int64 {
 	return delta
 }
 
-// recycle appends up to 32 small entries of a finished set to reusable. A
-// large set recycles nothing: walking it would cost more than it saves.
-func (w *txWriteSet) recycle(reusable []*txMutation) []*txMutation {
-	if len(w.pending) > 32 {
-		return reusable
+// Keep at most the table shell's key count and 64 KiB of row buffers.
+// Charge capacity so a short overwrite cannot hide a large allocation.
+const (
+	maxReusableMutations = 256
+	maxReusableRowBytes  = 64 << 10
+)
+
+type mutationPool struct {
+	entries  []*txMutation
+	retained int
+}
+
+func (p *mutationPool) put(m *txMutation) {
+	if m == nil || len(p.entries) >= maxReusableMutations || cap(m.bytes) > 2048 ||
+		cap(m.bytes) > maxReusableRowBytes-p.retained {
+		return
 	}
-	for _, m := range w.pending {
-		if m.reusableMutation() && len(reusable) < 32 {
-			reusable = append(reusable, m)
+	p.retained += cap(m.bytes)
+	p.entries = append(p.entries, m)
+}
+
+func (p *mutationPool) take() *txMutation {
+	n := len(p.entries)
+	if n == 0 {
+		return new(txMutation)
+	}
+	m := p.entries[n-1]
+	p.entries[n-1] = nil
+	p.entries = p.entries[:n-1]
+	p.retained -= cap(m.bytes)
+	return m
+}
+
+// Reverse insertion order pairs repeated batches with their original buffers.
+func (w *txWriteSet) recycle(pool mutationPool) mutationPool {
+	if len(w.order) <= maxReusableMutations {
+		for i := len(w.order) - 1; i >= 0; i-- {
+			pool.put(w.pending[w.order[i]])
 		}
 	}
-	return reusable
+	return pool
 }
 
 // reset empties the set for a new transaction, keeping its storage. A set
