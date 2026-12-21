@@ -484,7 +484,8 @@ A local source can save pending journal records in `<table>.vjc.vsplit`
 while waiting for a publisher to reconnect. Treat this file as table data.
 It is an optional cache. A missing file never prevents database recovery.
 
-Offsets are zero-based. Integers are unsigned and little-endian.
+The file contains one or more frames. Offsets are relative to the start
+of each frame. Integers are unsigned and little-endian.
 
 | Offset | Contents |
 | --- | --- |
@@ -502,16 +503,25 @@ window's base generation and base sequence. The second pair gives its
 start and exclusive end offsets in the record area. The last pair gives
 the generation and next sequence at the end of the window.
 
-The concatenated record ranges follow the descriptors. The final 32 bytes
-are SHA-256 of all preceding bytes. Writers store at most 45,043 sectors
-of 512 bytes of record data. When descriptors and records exceed 1 MiB,
-readers stream the records to scratch and allow at most 20,480 descriptors.
-The byte layout stays the same. Older readers limited to 1 MiB of descriptors
-and records may need a fresh seed for a larger archive.
+The record ranges follow in descriptor order. Sum the differences between
+end and start offsets to get the payload length. Each frame ends with
+SHA-256 over that frame’s header, descriptors and payload.
 
-The checksum detects damage. To authorize replay,
-the publisher must also match the checkpoint, validate record sequences
-and generations, and reconstruct the live journal proof.
+The first frame can contain several windows. Every appended frame contains
+one window starting at offset zero, with the previous frame’s ending base
+generation and sequence. Its retention key and store and journal IDs must
+match the first frame. Appending adds 200 bytes plus the new records.
+Older readers that expect a single frame may require a fresh seed.
+
+Across all frames the record budget is 45,043 sectors of 512 bytes.
+Readers stream archives larger than 1 MiB plus the 152-byte envelope
+to scratch, with at most 20,480 descriptors in a streamed chain.
+
+A partial final frame cannot authorize replay. The publisher must match
+the checkpoint, validate record sequences and generations, and reconstruct
+the live journal proof. If the last complete frame matches the preceding
+journal header, [restart recovery](design/live-snapshots.md#reconnect-after-a-source-crash)
+can repair one missing rotation from intact records.
 
 ### Replay a record
 

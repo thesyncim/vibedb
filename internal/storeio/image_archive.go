@@ -12,7 +12,8 @@ import (
 const SplitArchiveLimit = splitRetentionBytes + archiveHeader + sha256.Size
 
 // SplitArchiveFileLimit also accommodates a complete scratch ring.
-const SplitArchiveFileLimit = SplitArchiveLimit + MaxImageDelta
+const maxArchiveWindows = (splitRetentionBytes - imageblock.Size) / 48
+const SplitArchiveFileLimit = MaxImageDelta + maxArchiveWindows*(archiveHeader+48+sha256.Size)
 const archiveHeader = 120
 
 // AppendSplitArchive runs under the table writer gate. Only a parked
@@ -30,7 +31,7 @@ func (s *ImageSplit) AppendSplitArchive(dst []byte, h RecoveryJournalHeader) []b
 	if cap(dst) < size {
 		dst = make([]byte, 0, size)
 	}
-	dst = s.archivePrefix(dst, h)
+	dst = s.archivePrefix(dst, h, s.windows)
 	dst = append(dst, s.raw...)
 	sum := sha256.Sum256(dst)
 	return append(dst, sum[:]...)
@@ -41,17 +42,17 @@ func (s *ImageSplit) archiveReady(h RecoveryJournalHeader) bool {
 		s.confirmed == h.BaseGeneration && h.ImageProof != [32]byte{} && s.anchor.proof == h.ImageProof
 }
 
-func (s *ImageSplit) archivePrefix(dst []byte, h RecoveryJournalHeader) []byte {
-	s.archive.Store(true)
+func (s *ImageSplit) archivePrefix(dst []byte, h RecoveryJournalHeader, windows []splitWindow) []byte {
+	s.archive.Store(1)
 	dst = append(dst[:0], "VSP1"...)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.windows)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(windows)))
 	dst = append(dst, s.parked[:]...)
 	dst = append(dst, h.StoreID[:]...)
 	dst = append(dst, h.JournalID[:]...)
 	dst = binary.LittleEndian.AppendUint64(dst, h.BaseGeneration)
 	dst = binary.LittleEndian.AppendUint64(dst, h.BaseSequence)
 	dst = append(dst, h.ImageProof[:]...)
-	for _, w := range s.windows {
+	for _, w := range windows {
 		for _, v := range [...]uint64{w.base, w.baseSequence, w.start, w.end, w.generation, w.sequence} {
 			dst = binary.LittleEndian.AppendUint64(dst, v)
 		}
@@ -62,12 +63,22 @@ func (s *ImageSplit) archivePrefix(dst []byte, h RecoveryJournalHeader) []byte {
 // SplitArchiveBase is a retention hint only. The caller must still
 // perform normal journal recovery, including all transaction decisions.
 func SplitArchiveBase(raw []byte, h RecoveryJournalHeader) (uint64, uint64, bool) {
+	if b, q, ok := singleArchiveBase(raw, h); ok {
+		return b, q, true
+	}
+	return archiveReader{raw: raw, size: len(raw)}.base(h)
+}
+
+func singleArchiveBase(raw []byte, h RecoveryJournalHeader) (uint64, uint64, bool) {
 	if len(raw) < archiveHeader+48+sha256.Size || len(raw) > SplitArchiveLimit {
 		return 0, 0, false
 	}
 	n := len(raw) - 32
 	count := binary.LittleEndian.Uint32(raw[4:])
-	if count == 0 || count > uint32((n-archiveHeader)/48) || sha256.Sum256(raw[:n]) != [32]byte(raw[n:]) {
+	if count == 0 || count > uint32((n-archiveHeader)/48) {
+		return 0, 0, false
+	}
+	if sha256.Sum256(raw[:n]) != [32]byte(raw[n:]) {
 		return 0, 0, false
 	}
 	return archiveBase(raw, h)
@@ -86,7 +97,7 @@ func archiveBase(raw []byte, h RecoveryJournalHeader) (uint64, uint64, bool) {
 // RestoreSplitArchive initializes a private tracker before admitting writers.
 // RecoverRotation verifies the chain from the exact publisher checkpoint.
 func (s *ImageSplit) RestoreSplitArchive(raw []byte, h RecoveryJournalHeader, key [32]byte, base, seq uint64) bool {
-	b, q, ok := SplitArchiveBase(raw, h)
+	b, q, ok := singleArchiveBase(raw, h)
 	if !ok || b != base || q != seq || key == [32]byte{} || [32]byte(raw[8:40]) != key || h.SectorSize == 0 {
 		return false
 	}
@@ -96,6 +107,7 @@ func (s *ImageSplit) RestoreSplitArchive(raw []byte, h RecoveryJournalHeader, ke
 		return false
 	}
 	s.raw = payload[:len(payload):len(payload)]
+	s.RecordArchive(len(raw))
 	return true
 }
 
@@ -137,7 +149,7 @@ func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, 
 	s.through = h.BaseGeneration
 	s.anchor = imageAnchor{position: h.windowStart(), proof: h.ImageProof}
 	s.startup = true
-	s.archive.Store(true)
+	s.archive.Store(1)
 	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: windows[0].base}, Offset: windows[0].start})
 	s.reclaimable.Store(true)
 	return true
@@ -146,28 +158,16 @@ func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, 
 // TakeArchive permits cleanup only after a durable publisher checkpoint
 // covers the last saved rotation.
 func (s *ImageSplit) TakeArchive(base uint64) bool {
-	if !s.archive.Load() {
+	if s.archive.Load() == 0 {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.startup && s.through <= base && s.archive.Swap(false)
+	return !s.startup && s.through <= base && s.archive.Swap(0) != 0
 }
 
-// RecoverSplitArchive bridges a crash after the journal header synced but
-// before the parked archive was replaced. No writer could have reused the
-// record area at that point. On failure discard the private tracker.
-func (s *ImageSplit) RecoverSplitArchive(raw []byte, r *RecoveryJournal, key [32]byte, base, seq uint64) bool {
-	if len(raw) == 0 || r == nil || r.cursor != 0 || r.header.ImageProof == [32]byte{} {
-		return false
-	}
-	prior, ok := r.PreviousImageWindow()
-	if !ok || !s.RestoreSplitArchive(raw, prior, key, base, seq) {
-		return false
-	}
-	return s.extendArchive(r, prior)
-}
-
+// A crash can leave the journal exactly one rotation ahead of the
+// last complete archive frame. Verify the untouched window before use.
 func (s *ImageSplit) extendArchive(r *RecoveryJournal, prior RecoveryJournalHeader) bool {
 	block := imageblock.Borrow()
 	defer block.Release()

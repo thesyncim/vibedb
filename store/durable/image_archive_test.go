@@ -2,6 +2,7 @@ package durable
 
 import (
 	"os"
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -242,7 +243,7 @@ func BenchmarkPublisherSpilledArchive(b *testing.B) {
 			table.saveSplitArchive(s)
 		}
 		after, err := os.Stat(table.file.Name() + SplitArchiveSuffix)
-		if err != nil || os.SameFile(info, after) || after.Size() != info.Size() {
+		if err != nil || os.SameFile(info, after) || after.Size() > info.Size() {
 			b.Fatal("no replacement", err)
 		}
 	})
@@ -301,5 +302,120 @@ func TestPublisherSpilledArchiveRepair(t *testing.T) {
 	var buf [64 << 10]byte
 	if !recovered.RecoverRotation(r, p, p.PendingRotation(r.Header(), [32]byte{}), buf[:]) {
 		t.Fatal("broken proof")
+	}
+}
+
+func nextArchiveWindow(t testing.TB, table *Table, s *storeio.ImageSplit, entry []storeio.RecoveryBatchEntry) int {
+	t.Helper()
+	j := table.journal
+	if _, err := j.AppendBatch(j.LiveEndGeneration()+1, entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	n := int(j.Cursor())
+	gen := j.LiveEndGeneration()
+	s.Capture(j, gen)
+	if err := j.Recycle(gen+1, false); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Confirm(j, gen+1) {
+		t.Fatal("not parked")
+	}
+	return n
+}
+
+func TestPublisherArchiveAppend(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("uses atomic replacement on this platform")
+	}
+	table, p := splitArchiveFixture(t)
+	key := [32]byte{3}
+	if !table.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
+		t.Fatal("no archive")
+	}
+	s := table.imageSplit.Load()
+	defer s.Close()
+	before := s.ArchiveSize()
+	n := nextArchiveWindow(t, table, s, []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("late"), Value: make([]byte, 8192)}})
+	if !table.appendSplitArchive(s) {
+		t.Fatal("append failed")
+	}
+	path := table.file.Name() + SplitArchiveSuffix
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) != before+n+200 {
+		t.Fatal("wrong extension", len(raw), err)
+	}
+	j := table.journal
+	for _, cut := range []int{before, before + 1, before + 167, before + 200, len(raw) - 1, len(raw)} {
+		var a storeio.ImageSplit
+		ok, current := a.RestoreArchiveChain(nil, append([]byte(nil), raw[:cut]...), cut, j, key, p.Header.BaseGeneration, p.Header.BaseSequence)
+		if !ok || current != (cut == len(raw)) {
+			t.Fatal("wrong recovery decision", cut, ok, current)
+		}
+		var buf [64 << 10]byte
+		if !a.RecoverRotation(j, p, p.PendingRotation(j.Header(), [32]byte{}), buf[:]) {
+			t.Fatal("lost proof", cut)
+		}
+		a.Close()
+	}
+	if err = os.Truncate(path, int64(before+1)); err != nil {
+		t.Fatal(err)
+	}
+	nextArchiveWindow(t, table, s, []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("more"), Value: []byte("x")}})
+	if table.appendSplitArchive(s) {
+		t.Fatal("extended unexpected size")
+	}
+	table.saveSplitArchive(s)
+	if _, _, ok := table.splitArchiveBase(j.Header()); !ok {
+		t.Fatal("failed replacement fallback")
+	}
+}
+
+// Time only archive persistence, using identical 32 KiB windows after
+// a 1.8 MB spill. Reset the fixture before reaching the journal bound.
+func BenchmarkPublisherArchiveGrowth(b *testing.B) {
+	for _, mode := range []string{"append", "replace"} {
+		b.Run(mode, func(b *testing.B) {
+			if mode == "append" && runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+				b.Skip("atomic replacement only")
+			}
+			entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("growth"), Value: make([]byte, 32700)}}
+			var table *Table
+			var s *storeio.ImageSplit
+			var written int64
+			i := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				if i%256 == 0 {
+					if table != nil {
+						s.Close()
+						table.journal.Close()
+						table.file.Close()
+					}
+					table, _, _ = spilledArchiveFixture(b)
+					s = table.imageSplit.Load()
+				}
+				i++
+				nextArchiveWindow(b, table, s, entry)
+				before := s.ArchiveSize()
+				b.StartTimer()
+				if mode == "append" {
+					if !table.appendSplitArchive(s) {
+						b.Fatal("append")
+					}
+					written += int64(s.ArchiveSize() - before)
+				} else {
+					table.saveSplitArchive(s)
+					if s.ArchiveSize() <= 1 {
+						b.Fatal("replace")
+					}
+					written += int64(s.ArchiveSize())
+				}
+			}
+			b.ReportMetric(float64(written)/float64(b.N), "file-B/op")
+		})
 	}
 }

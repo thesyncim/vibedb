@@ -81,7 +81,7 @@ func (s *ImageSplit) dropRaw() {
 type ImageSplit struct {
 	ack       atomic.Uint64
 	anchor    imageAnchor
-	archive   atomic.Bool
+	archive   atomic.Uint32 // 0 absent, 1 cleanup only, otherwise synced size
 	pending   bool
 	startup   bool // retention captured at catalog open
 	windows   []splitWindow

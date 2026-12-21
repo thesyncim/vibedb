@@ -70,3 +70,6 @@ func OpenRegular(path string, max int) (*os.File, int, error) {
 	}
 	return f, int(info.Size()), nil
 }
+
+// Use atomic replacement where the platform lacks the checked append path.
+func OpenAppend(path string, size int) (*os.File, error) { return nil, ErrInvalidFile }

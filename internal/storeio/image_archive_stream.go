@@ -1,12 +1,9 @@
 package storeio
 
 import (
+	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"os"
-
-	"github.com/thesyncim/vibedb/internal/imageblock"
-	"github.com/thesyncim/vibedb/internal/spill"
 )
 
 // HasArchiveSpill is a hint only. WriteArchiveSpill checks ownership again.
@@ -24,128 +21,75 @@ func (s *ImageSplit) WriteArchiveSpill(f *os.File, h RecoveryJournalHeader, buf 
 	if s.file == nil || s.tail <= s.head || s.tail-s.head > MaxImageDelta || len(buf) == 0 || !s.archiveReady(h) {
 		return ErrJournalGap
 	}
-	prefix := s.archivePrefix(buf[:0], h)
+	prefix := s.archivePrefix(buf[:0], h, s.windows)
 	if len(prefix) == 0 || len(prefix) > archiveHeader+splitRetentionBytes {
 		return ErrJournalGap
 	}
+	return s.writeArchiveRange(f, prefix, buf, s.tail-s.head)
+}
+
+func (s *ImageSplit) writeArchiveRange(f *os.File, prefix, buf []byte, n int) error {
 	digest := sha256.New()
 	digest.Write(prefix)
 	if _, err := f.Write(prefix); err != nil {
 		return err
 	}
-	for at := s.head; at < s.tail; {
-		chunk := buf[:min(len(buf), s.tail-at)]
-		if err := readImageSpill(s.file, chunk, int64(at)); err != nil {
+	if s.file == nil {
+		if n > len(s.raw) {
+			return ErrJournalGap
+		}
+		data := s.raw[len(s.raw)-n:]
+		digest.Write(data)
+		if _, err := f.Write(data); err != nil {
 			return err
 		}
-		digest.Write(chunk)
-		if _, err := f.Write(chunk); err != nil {
-			return err
+	} else {
+		if n > s.tail-s.head {
+			return ErrJournalGap
 		}
-		at += len(chunk)
+		for at := s.tail - n; at < s.tail; {
+			chunk := buf[:min(len(buf), s.tail-at)]
+			if err := readImageSpill(s.file, chunk, int64(at)); err != nil {
+				return err
+			}
+			digest.Write(chunk)
+			if _, err := f.Write(chunk); err != nil {
+				return err
+			}
+			at += len(chunk)
+		}
 	}
 	_, err := f.Write(digest.Sum(buf[:0]))
 	return err
 }
 
-// readArchiveSpill checks the entire checksum before exposing any records.
-// Hints only need the first descriptor. A restore owns all descriptors and
-// an unlinked scratch file, never a payload-sized Go slice.
-func readArchiveSpill(f *os.File, size int, dst *spill.Scratch) ([]byte, int, bool) {
-	if size <= SplitArchiveLimit || size > SplitArchiveFileLimit {
-		return nil, 0, false
-	}
-	block := imageblock.Borrow()
-	defer block.Release()
-	var first [archiveHeader + 48]byte
-	if _, err := f.ReadAt(first[:], 0); err != nil || string(first[:4]) != "VSP1" {
-		return nil, 0, false
-	}
-	count := binary.LittleEndian.Uint32(first[4:])
-	if count == 0 || count > uint32((splitRetentionBytes-imageblock.Size)/48) {
-		return nil, 0, false
-	}
-	start := archiveHeader + int(count)*48
-	payload := size - start - sha256.Size
-	if payload <= 0 || payload > MaxImageDelta {
-		return nil, 0, false
-	}
-	digest := sha256.New()
-	prefix := first[:]
-	if dst != nil && len(prefix) < start {
-		prefix = make([]byte, start)
-		copy(prefix, first[:])
-		if _, err := f.ReadAt(prefix[len(first):], int64(len(first))); err != nil {
-			return nil, 0, false
-		}
-	}
-	digest.Write(prefix)
-	for at := len(prefix); at < size-sha256.Size; {
-		chunk := block[:min(len(block), size-sha256.Size-at)]
-		if _, err := f.ReadAt(chunk, int64(at)); err != nil {
-			return nil, 0, false
-		}
-		digest.Write(chunk)
-		if dst != nil {
-			if _, err := dst.WriteAt(chunk, int64(at-start)); err != nil {
-				return nil, 0, false
-			}
-		}
-		at += len(chunk)
-	}
-	var sum [sha256.Size]byte
-	if _, err := f.ReadAt(sum[:], int64(size-len(sum))); err != nil || sum != [32]byte(digest.Sum(block[:0])) {
-		return nil, 0, false
-	}
-	return prefix, payload, true
-}
+// RecordArchive enables incremental writes only after a successful sync
+// or a verified restore. A failed append forces an atomic replacement.
+func (s *ImageSplit) RecordArchive(size int) { s.archive.Store(uint32(size)) }
+func (s *ImageSplit) ArchiveSize() int       { return int(s.archive.Load()) }
 
-func SplitArchiveFileBase(f *os.File, size int, h RecoveryJournalHeader) (uint64, uint64, bool) {
-	prefix, _, ok := readArchiveSpill(f, size, nil)
-	if !ok {
-		return 0, 0, false
+// AppendArchiveWindow runs under the table writer gate. f must be a
+// private regular file opened for append with the expected synced size.
+func (s *ImageSplit) AppendArchiveWindow(f *os.File, h RecoveryJournalHeader, buf []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	size := s.ArchiveSize()
+	if size <= 1 || !s.archiveReady(h) || len(s.windows) < 2 || len(buf) < archiveHeader+48 {
+		return 0, ErrJournalGap
 	}
-	return archiveBase(prefix, h)
-}
-
-// RestoreArchiveSpill returns whether a usable chain was loaded and whether
-// it already matches the current header (no replacement needed).
-func (s *ImageSplit) RestoreArchiveSpill(f *os.File, size int, r *RecoveryJournal, key [32]byte, base, seq uint64) (bool, bool) {
-	tmp, err := spill.OpenScratch("")
-	if err != nil {
-		return false, false
+	w := s.windows[len(s.windows)-1]
+	n := int(w.end - w.start)
+	next := size + archiveHeader + 48 + n + sha256.Size
+	if w.start != 0 || n <= 0 || next > SplitArchiveFileLimit {
+		return 0, ErrJournalGap
 	}
-	adopted := false
-	defer func() {
-		if !adopted {
-			tmp.Close()
-		}
-	}()
-	prefix, n, ok := readArchiveSpill(f, size, &tmp)
-	if !ok || key == [32]byte{} || [32]byte(prefix[8:40]) != key {
-		return false, false
+	var id [72]byte
+	if _, err := f.ReadAt(id[:], 0); err != nil || string(id[:4]) != "VSP1" || !bytes.Equal(id[8:40], s.parked[:]) || [16]byte(id[40:56]) != h.StoreID || [16]byte(id[56:]) != h.JournalID {
+		return 0, ErrJournalGap
 	}
-	h := r.Header()
-	b, q, current := archiveBase(prefix, h)
-	if !current {
-		if r.cursor != 0 {
-			return false, false
-		}
-		h, ok = r.PreviousImageWindow()
-		if !ok {
-			return false, false
-		}
-		b, q, ok = archiveBase(prefix, h)
-		if !ok {
-			return false, false
-		}
+	prefix := s.archivePrefix(buf[:0], h, s.windows[len(s.windows)-1:])
+	if err := s.writeArchiveRange(f, prefix, buf, n); err != nil {
+		return 0, err
 	}
-	if b != base || q != seq || h.SectorSize == 0 || !s.restoreWindows(prefix, h, (len(prefix)-archiveHeader)/48, n) {
-		return false, false
-	}
-	s.scratch = tmp
-	s.file = &s.scratch
-	s.tail = n
-	adopted = true
-	return current || s.extendArchive(r, h), current
+	return next, nil
 }

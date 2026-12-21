@@ -140,7 +140,7 @@ func TestImageInterruptedSplitArchive(t *testing.T) {
 			}
 			var s ImageSplit
 			defer s.Close()
-			ok := s.RecoverSplitArchive(raw, j, key, p.Header.BaseGeneration, p.Header.BaseSequence)
+			ok, _ := s.RestoreArchiveChain(nil, raw, len(raw), j, key, p.Header.BaseGeneration, p.Header.BaseSequence)
 			if mode == "damaged" || mode == "overwritten" {
 				if ok {
 					t.Fatal("accepted invalid window")
@@ -171,7 +171,7 @@ func BenchmarkImageInterruptedSplitArchive(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		var s ImageSplit
-		if !s.RecoverSplitArchive(append([]byte(nil), raw...), r, key, p.Header.BaseGeneration, p.Header.BaseSequence) {
+		if ok, _ := s.RestoreArchiveChain(nil, append([]byte(nil), raw...), len(raw), r, key, p.Header.BaseGeneration, p.Header.BaseSequence); !ok {
 			b.Fatal("repair failed")
 		}
 		s.Close()

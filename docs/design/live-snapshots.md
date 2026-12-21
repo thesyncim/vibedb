@@ -404,13 +404,18 @@ reconstructed proof with the live header before replay.
 
 The first restart needs the previous header and unread records. To survive
 another crash, the source saves that history in a [split archive](../format.md#split-archive)
-beside the table. While the publisher is offline, each confirmed rotation
-of that recovered table replaces the archive and syncs the file and
-directory. This adds latency at rotation. Ordinary appends do no archive I/O.
-After catching up, explicitly checkpoint the publisher to remove the file.
+beside the table. While the publisher is offline, Linux and macOS append
+the newly rotated records and 200 bytes of metadata to that archive and
+sync the file. Ordinary row appends do no archive I/O.
 
-If the process exits after syncing the journal header but before replacing
-the archive, the next open can repair a one-rotation gap. The source matches
+If the file size or identity changes, or a checked append fails, the
+source attempts an atomic replacement and syncs the directory. Other
+platforms always use replacement. After catching up, explicitly checkpoint
+the publisher to remove the file.
+
+If the process exits after syncing the journal header but before finishing
+the archive write, the next open can repair a one-rotation gap. It ignores
+an incomplete final frame. The source matches
 the old archive against the previous journal header and checks the missing
 records against the new header’s proof. It replaces the archive before
 admitting writers. This repair requires an empty new window and intact

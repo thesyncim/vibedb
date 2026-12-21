@@ -43,18 +43,47 @@ func (t *Table) loadSplitArchive(s *storeio.ImageSplit, key [32]byte, base, seq,
 		f, n, openErr := dbimage.OpenRegular(t.file.Name()+SplitArchiveSuffix, storeio.SplitArchiveFileLimit)
 		if openErr == nil {
 			defer f.Close()
-			if ok, current := s.RestoreArchiveSpill(f, n, t.journal, key, base, seq); ok || s.HasArchiveSpill() {
+			if ok, current := s.RestoreArchiveChain(f, nil, n, t.journal, key, base, seq); ok || s.HasArchiveSpill() {
 				return ok, current
 			}
 		}
 	}
-	return s.PreserveFold(t.journal, base, seq, offset) || s.RecoverSplitArchive(raw, t.journal, key, base, seq), false
+	if len(raw) > 0 {
+		if ok, current := s.RestoreArchiveChain(nil, raw, len(raw), t.journal, key, base, seq); ok {
+			return true, current
+		}
+	}
+	return s.PreserveFold(t.journal, base, seq, offset), false
 }
 
 func (t *Table) confirmImageSplit(s *storeio.ImageSplit, generation uint64) {
-	if s.Confirm(t.journal, generation) {
+	if s.Confirm(t.journal, generation) && !t.appendSplitArchive(s) {
+		// If even replacement fails, never append past the missing window.
+		s.RecordArchive(1)
 		t.saveSplitArchive(s)
 	}
+}
+
+func (t *Table) appendSplitArchive(s *storeio.ImageSplit) bool {
+	size := s.ArchiveSize()
+	if size <= 1 {
+		return false
+	}
+	f, err := dbimage.OpenAppend(t.file.Name()+SplitArchiveSuffix, size)
+	if err != nil {
+		return false
+	}
+	block := imageblock.Borrow()
+	next, err := s.AppendArchiveWindow(f, t.journal.Header(), block[:])
+	block.Release()
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		return false
+	}
+	s.RecordArchive(next)
+	return true
 }
 
 func (t *Table) saveSplitArchive(s *storeio.ImageSplit) {
@@ -63,11 +92,22 @@ func (t *Table) saveSplitArchive(s *storeio.ImageSplit) {
 	if raw := s.AppendSplitArchive(block[:0], t.journal.Header()); len(raw) != 0 {
 		// A failed optional cache write can require reseeding, but can never
 		// change the outcome of an already committed table operation.
-		_ = dbimage.Replace(t.file.Name()+SplitArchiveSuffix, raw)
+		if dbimage.Replace(t.file.Name()+SplitArchiveSuffix, raw) == nil {
+			s.RecordArchive(len(raw))
+		}
 	} else if s.HasArchiveSpill() {
-		_ = dbimage.ReplaceStream(t.file.Name()+SplitArchiveSuffix, func(f *os.File) error {
-			return s.WriteArchiveSpill(f, t.journal.Header(), block[:])
+		var size int64
+		err := dbimage.ReplaceStream(t.file.Name()+SplitArchiveSuffix, func(f *os.File) error {
+			if err := s.WriteArchiveSpill(f, t.journal.Header(), block[:]); err != nil {
+				return err
+			}
+			var err error
+			size, err = f.Seek(0, 1)
+			return err
 		})
+		if err == nil {
+			s.RecordArchive(int(size))
+		}
 	}
 }
 

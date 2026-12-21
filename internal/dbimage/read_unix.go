@@ -153,3 +153,18 @@ func OpenRegular(path string, max int) (*os.File, int, error) {
 	}
 	return os.NewFile(uintptr(fd), path), int(size), nil
 }
+
+// OpenAppend opens only an existing, singly linked regular file. Never
+// append through a symlink or a hard link to another database file.
+func OpenAppend(path string, size int) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size != int64(size) {
+		unix.Close(fd)
+		return nil, ErrInvalidFile
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
