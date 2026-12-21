@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -128,12 +127,7 @@ func TestCompactOnlineAbandonCrashAtEveryCommit(t *testing.T) {
 				(phase == storeio.FaultAfterBarrier || phase == storeio.FaultENOSPCRoot) && commit%3 != 0 {
 				continue
 			}
-			label := fmt.Sprintf("commit%d/phase%d", commit, phase)
-			crashed, _, fired := onlineRetireCrashPass(t, image, fixture.options(), storeio.FaultPlan{Commit: commit, Phase: phase})
-			if !fired {
-				t.Fatalf("%s: fault never fired", label)
-			}
-			resumeAfterRetirementCrash(t, label, crashed, fixture, want, rowRange(fixture.rows)[:100])
+			checkRetirementCrash(t, image, fixture, storeio.FaultPlan{Commit: commit, Phase: phase}, want, rowRange(fixture.rows)[:100])
 		}
 	}
 }

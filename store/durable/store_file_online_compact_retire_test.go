@@ -331,6 +331,20 @@ func onlineRetireCrashPass(
 	return captureJournalImage(t, path), fc.device.Commits(), fc.device.Faulted()
 }
 
+// Each crash and recovery creates two store images. Run serially and
+// release their files before injecting the next fault.
+func checkRetirementCrash(t *testing.T, image journalCrashImage, fixture retireFixture, plan storeio.FaultPlan, want map[string]string, rewrite []int) {
+	t.Helper()
+	label := fmt.Sprintf("commit%d/phase%d", plan.Commit, plan.Phase)
+	t.Run(label, func(t *testing.T) {
+		crashed, _, fired := onlineRetireCrashPass(t, image, fixture.options(), plan)
+		if !fired {
+			t.Fatal("fault never fired")
+		}
+		resumeAfterRetirementCrash(t, label, crashed, fixture, want, rewrite)
+	})
+}
+
 // resumeAfterRetirementCrash reopens one crash image, rewrites rows so
 // checkpoints draw on the free list the crash left, resumes the compaction,
 // and checks the result.
@@ -423,14 +437,7 @@ func TestCompactOnlineRetirementCrashAtEveryCommit(t *testing.T) {
 			rewrite := rowRange(lane.fixture.rows)[:300]
 			for _, phase := range lane.phases {
 				for commit := range commits {
-					label := fmt.Sprintf("commit%d/phase%d", commit, phase)
-					crashed, _, fired := onlineRetireCrashPass(t, image, lane.fixture.options(), storeio.FaultPlan{
-						Commit: commit, Phase: phase,
-					})
-					if !fired {
-						t.Fatalf("%s: fault never fired", label)
-					}
-					resumeAfterRetirementCrash(t, label, crashed, lane.fixture, want, rewrite)
+					checkRetirementCrash(t, image, lane.fixture, storeio.FaultPlan{Commit: commit, Phase: phase}, want, rewrite)
 				}
 			}
 		})
