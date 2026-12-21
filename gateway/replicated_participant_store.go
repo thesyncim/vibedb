@@ -1595,6 +1595,12 @@ func (s *ReplicatedShardParticipantStore) scanParticipant(ctx context.Context, g
 			MaxRows:              uint64(s.maxScanRows),
 			MaxResultBytes:       uint64(s.maxScanBytes),
 		}
+		// A page runs against the statement's deadline (statement_timeout),
+		// or none, like a routed read: the shard bounds its execution, and
+		// the attempt timeout bounds only transport and admission around
+		// it, so a page still making progress on a loaded shard is never
+		// cut at a fixed age and retried from the start.
+		req.Deadline, _ = statementDeadline(ctx)
 		if limit > 0 {
 			if err := bindParticipantPage(req, table, pkCols, after, limit); err != nil {
 				return participantScan{}, err

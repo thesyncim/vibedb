@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -442,6 +443,20 @@ func semanticReplyFromWireInto(
 	return reply, nil
 }
 
+// sqlAttemptTimeout bounds one attempt of a leader SQL read. The attempt
+// timeout bounds transport and admission. A read that carries its own
+// execution deadline (statement_timeout, or the unbounded sentinel) is
+// bounded by the shard against that deadline, so the attempt adds it:
+// cutting the read at the transport timeout would cancel a statement still
+// making progress on a loaded shard and retry it from the start.
+func (executor *ReplicatedExecutor) sqlAttemptTimeout(req *shardservice.ShardRequest) time.Duration {
+	timeout := executor.attemptTimeout
+	if req != nil && req.Deadline > 0 && timeout > 0 {
+		timeout += req.Deadline
+	}
+	return timeout
+}
+
 // doReplicatedCall is the retry executor's semantic counterpart to
 // doReplicated. It applies the authenticated authority from context to both
 // envelopes and preserves the per-attempt timeout.
@@ -454,23 +469,17 @@ func (executor *ReplicatedExecutor) doReplicatedCall(
 	isLocalSyncSQLRead := isLocalNodeClient && endpoint.Node == nodeClient.localNode &&
 		call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader
 	attemptCtx := ctx
+	timeout := executor.attemptTimeout
+	if call.Request.Operation == shardservice.ReplicatedQueryLeader {
+		timeout = executor.sqlAttemptTimeout(call.SQL)
+	}
 	if !isLocalSyncSQLRead || executor.attemptTimeout <= 0 {
-		// The attempt timeout bounds transport and admission. A SQL read
-		// that carries its own execution deadline is bounded by the shard
-		// against that deadline; cutting it at the transport timeout would
-		// cancel a statement that is still making progress and retry it
-		// from the start on another attempt.
-		timeout := executor.attemptTimeout
-		if call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader &&
-			call.SQL.Deadline > 0 && timeout > 0 {
-			timeout += call.SQL.Deadline
-		}
 		var cancel context.CancelFunc
 		attemptCtx, cancel = tightenTimeout(ctx, timeout)
 		defer cancel()
 	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		attemptCtx, cancel = tightenTimeout(ctx, executor.attemptTimeout)
+		attemptCtx, cancel = tightenTimeout(ctx, timeout)
 		defer cancel()
 	}
 	// Attempts are sequential and no transport mutates the call (the server
