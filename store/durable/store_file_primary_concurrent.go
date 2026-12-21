@@ -772,6 +772,12 @@ func (c *Table) tryConcurrentPrimaryPut(
 			route.Bucket, storeio.ErrCommonPrimaryLeafCorrupt,
 		)
 	}
+	if leaf.HasStamps() {
+		// The overlay record carries no row stamp: a versioned leaf takes
+		// the copy-on-write path, which keeps every row's version.
+		leafLease.Release()
+		return false, false, nil
+	}
 	baseRank, baseFound := leaf.FindKey(key)
 	largeUnindexed := leaf.Len() > storeio.CommonPrimaryLeafWideSlots ||
 		!baseFound && leaf.Len() == storeio.CommonPrimaryLeafWideSlots
@@ -1059,6 +1065,12 @@ func (c *Table) tryConcurrentPrimaryDelete(
 	if !ok {
 		leafLease.Release()
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if leaf.HasStamps() {
+		// The overlay record carries no row stamp: a versioned leaf takes
+		// the copy-on-write path, which keeps every row's version.
+		leafLease.Release()
+		return false, false, nil
 	}
 	largeUnindexed := leaf.Len() > storeio.CommonPrimaryLeafWideSlots
 	baseRank, baseFound := leaf.FindKey(key)

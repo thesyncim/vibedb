@@ -28,6 +28,7 @@ type primaryGraphCatalogPathEntry struct {
 // single-owner, must not be copied after first use, and should be closed when
 // iteration stops early.
 type PrimaryGraphCursor struct {
+	stampSink  *RowStamp
 	cache      *PageCache
 	root       PageRef
 	bounds     GlobalTabletCatalogBounds
@@ -706,6 +707,22 @@ func (c *PrimaryGraphCursor) visitAllInline(
 	}
 }
 
+// SetStampSink makes every base-row delivery also store that row's stamp in
+// *sink: before a visit callback runs, and before an overflow row returns.
+// An unstamped leaf stores the zero stamp. Nil, the default, stores nothing.
+// The sink costs two fixed-width decodes a row and allocates nothing.
+func (c *PrimaryGraphCursor) SetStampSink(sink *RowStamp) {
+	if c != nil {
+		c.stampSink = sink
+	}
+}
+
+func (c *PrimaryGraphCursor) sinkStamp(row int) {
+	if c.stampSink != nil {
+		*c.stampSink, _ = c.leaf.StampAt(row)
+	}
+}
+
 // DrainedRows is the number of rows in the leaves an unbounded
 // VisitInline/VisitInlineDecoded drain has finished. After a drain of a
 // cursor opened without bounds completes, it is every row the graph holds.
@@ -738,6 +755,7 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 			if !ok {
 				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 			}
+			c.sinkStamp(c.row)
 			c.row++
 			if err := fn(c.spliceScratch, nil); err != nil {
 				return nil, PageRef{}, err
@@ -756,6 +774,7 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 			if !ok {
 				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 			}
+			c.sinkStamp(c.row)
 			c.row++
 			return c.spliceScratch, ref, nil
 		}
@@ -798,6 +817,7 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 		} else {
 			c.spliceScratch = buf
 		}
+		c.sinkStamp(c.row)
 		c.row++
 		if err := fn(buf[start:keyEnd:keyEnd], buf[keyEnd:]); err != nil {
 			return nil, PageRef{}, err

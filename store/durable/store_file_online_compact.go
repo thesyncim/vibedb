@@ -1199,7 +1199,7 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 	byBucket := make(map[storeio.BucketID][]dirtyMutation)
 	var bucketOrder []storeio.BucketID
 	for _, key := range dirtyKeys {
-		val, found, lookupErr := c.resolvePrimaryGraphPageWalkAdmitted(nil, current, key, nil)
+		val, found, lookupErr := c.resolvePrimaryGraphPageWalkAdmitted(nil, current, key, nil, nil)
 		if lookupErr != nil {
 			return nil, false, lookupErr
 		}

@@ -680,6 +680,12 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			lease.Release()
 			return stagedPrimaryBatch{}, true, false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
+		if stripe.HasStamps() {
+			// A versioned leaf takes the copy-on-write lane: the overlay
+			// record carries no row stamp.
+			lease.Release()
+			return stagedPrimaryBatch{}, false, false, nil
+		}
 		if stripe.Len() > storeio.CommonPrimaryLeafWideSlots &&
 			primarySlotGeometryMaintained(state.root) {
 			lease.Release()
@@ -1092,7 +1098,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 			lease.Release()
 			return stagedPrimaryBatch{}, false, nil
 		}
-		if stripe.HasOverflowRows() {
+		if stripe.HasOverflowRows() || stripe.HasStamps() {
 			lease.Release()
 			return stagedPrimaryBatch{}, false, nil
 		}

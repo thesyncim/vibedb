@@ -42,7 +42,7 @@ func (c *Table) resolvePrimaryGraph(
 		return c.resolvePrimaryGraphPageWalk(dst, state, key)
 	}
 	dst, found, superseded, err := c.resolvePrimaryGraphRouted(
-		dst, state, state.root.Generation, keyBytes, router, nil,
+		dst, state, state.root.Generation, keyBytes, router, nil, nil,
 	)
 	if superseded {
 		// The serialized writer advanced the router after the generation check
@@ -90,6 +90,7 @@ func (c *Table) resolvePrimaryGraphRouted(
 	keyBytes []byte,
 	router *storeio.ResidentPrimaryRouter,
 	admission ReadAdmission,
+	stamp *storeio.RowStamp,
 ) (out []byte, found bool, superseded bool, err error) {
 	route, ok := router.Route(keyBytes)
 	if !ok {
@@ -125,7 +126,7 @@ func (c *Table) resolvePrimaryGraphRouted(
 			NextLogicalID:     state.root.NextLogicalID,
 			AllocationQuantum: state.root.PageSize,
 		},
-		admission,
+		admission, stamp,
 	)
 	leafLease.Release()
 	return dst, found, false, err
@@ -196,6 +197,7 @@ func (c *Table) resolvePrimaryGraphLive(
 	generation uint64,
 	key []byte,
 	admission ReadAdmission,
+	stamp *storeio.RowStamp,
 ) (out []byte, found bool, superseded bool, err error) {
 	if c == nil || state == nil ||
 		state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -208,13 +210,13 @@ func (c *Table) resolvePrimaryGraphLive(
 	router := c.primaryRouter.Load()
 	if router == nil ||
 		router.Generation() < generation {
-		out, found, err = c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, admission)
+		out, found, err = c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, admission, stamp)
 		return out, found, false, err
 	}
 	if router.Generation() != generation {
 		return dst, false, true, nil
 	}
-	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router, admission)
+	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router, admission, stamp)
 }
 
 func (c *Table) containsPrimaryGraphLive(
@@ -251,6 +253,7 @@ func (c *Table) appendPrimaryLeafValue(
 	keyBytes []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
 	admission ReadAdmission,
+	stamp *storeio.RowStamp,
 ) ([]byte, bool, error) {
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
 		return c.appendColumnarLeafValue(dst, lease, storeID, bucket, keyBytes, admission)
@@ -265,6 +268,9 @@ func (c *Table) appendPrimaryLeafValue(
 	rank, found := stripe.FindKey(keyBytes)
 	if !found {
 		return dst, false, nil
+	}
+	if stamp != nil {
+		*stamp, _ = stripe.StampAt(rank)
 	}
 	if ref, overflow := stripe.OverflowRef(rank); overflow {
 		out, _, overflowErr := c.appendPrimaryOverflowValueWithReserve(
@@ -367,7 +373,7 @@ func (c *Table) resolvePrimaryGraphPageWalk(
 	state *fileStoreState,
 	key []byte,
 ) ([]byte, bool, error) {
-	return c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, nil)
+	return c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, nil, nil)
 }
 
 func (c *Table) resolvePrimaryGraphPageWalkAdmitted(
@@ -375,6 +381,7 @@ func (c *Table) resolvePrimaryGraphPageWalkAdmitted(
 	state *fileStoreState,
 	key []byte,
 	admission ReadAdmission,
+	stamp *storeio.RowStamp,
 ) ([]byte, bool, error) {
 	lookup, ok, err := c.acquirePrimaryLeafPageWalk(state, key)
 	if err != nil || !ok {
@@ -382,7 +389,7 @@ func (c *Table) resolvePrimaryGraphPageWalkAdmitted(
 	}
 	dst, found, err := c.appendPrimaryLeafValue(
 		dst, &lookup.lease, lookup.storeID, lookup.bucket,
-		lookup.hash, key, lookup.bounds, admission,
+		lookup.hash, key, lookup.bounds, admission, stamp,
 	)
 	lookup.lease.Release()
 	return dst, found, err

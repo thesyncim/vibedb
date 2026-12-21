@@ -16,6 +16,12 @@ import (
 // identities and the buffered context without formatting each split.
 var (
 	errPrimaryLeafCapacity  = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
+	// errUnstampedPutIntoStampedLeaf refuses a point Put into a leaf of
+	// versioned rows: the row would lose its version. Versioned rows are
+	// written with WriteBatch.PutStamped or Table.PutStamped.
+	errUnstampedPutIntoStampedLeaf = fmt.Errorf(
+		"%w: unstamped put into a stamped leaf", storeio.ErrPrimaryLeafStampUnsupported,
+	)
 	errBufferedLeafCapacity = fmt.Errorf("prepare buffered compact primary leaf: %w", errPrimaryLeafCapacity)
 )
 
@@ -212,7 +218,7 @@ func (c *Table) acquirePrimaryPath(
 		if !admitMutation {
 			return nil
 		}
-		path.leaf, err = storeio.AdmittedPrimaryLeafForMutationWithScratch(
+		path.leaf, err = storeio.AdmittedPrimaryLeafForMutationUnstamped(
 			path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
 			storeio.CommonPrimaryLeafBounds{
 				FileEnd:           state.fileEnd,
@@ -322,7 +328,7 @@ func (c *Table) acquirePrimaryPath(
 	if !admitMutation {
 		return nil
 	}
-	path.leaf, err = storeio.AdmittedPrimaryLeafForMutationWithScratch(
+	path.leaf, err = storeio.AdmittedPrimaryLeafForMutationUnstamped(
 		path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
 		storeio.CommonPrimaryLeafBounds{
 			FileEnd:           state.fileEnd,
@@ -999,7 +1005,7 @@ retryAfterUnifiedFold:
 			}
 			canonicalReady = true
 		}
-		leaf, workspaceErr := storeio.AdmittedPrimaryLeafForMutationWithScratch(
+		leaf, workspaceErr := storeio.AdmittedPrimaryLeafForMutationUnstamped(
 			leafLease.Page(), c.storeID, resident.Bucket,
 			storeio.CommonPrimaryLeafBounds{
 				FileEnd:           state.fileEnd,
@@ -1318,7 +1324,7 @@ retryAfterUnifiedDeleteFold:
 		if acquireErr != nil {
 			return false, acquireErr
 		}
-		leaf, workspaceErr := storeio.AdmittedPrimaryLeafForMutationWithScratch(
+		leaf, workspaceErr := storeio.AdmittedPrimaryLeafForMutationUnstamped(
 			leafLease.Page(), c.storeID, resident.Bucket,
 			storeio.CommonPrimaryLeafBounds{
 				FileEnd:           state.fileEnd,
@@ -1843,8 +1849,8 @@ func (c *Table) cowPrimaryMutation(
 		}
 		value = storeio.CommonPrimaryLeafValue{Overflow: firstRef}
 		leafBounds = c.primaryMutationLeafBounds(tx)
-		releaf, admitErr := storeio.AdmittedPrimaryLeafForMutation(
-			path.leafLease.Page(), c.storeID, path.leafRoute.Bucket, leafBounds,
+		releaf, admitErr := storeio.AdmittedPrimaryLeafForMutationUnstamped(
+			path.leafLease.Page(), c.storeID, path.leafRoute.Bucket, leafBounds, nil,
 		)
 		if admitErr != nil {
 			return storeio.PageRef{}, false, false, admitErr
@@ -3462,6 +3468,11 @@ func (c *Table) preparePrimaryLeafMutation(
 		if !ok {
 			return nil, 0, 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
+		if stripe.HasStamps() {
+			// A point Put carries no stamp, and the patch and the
+			// same-value clone below would keep the row's old version.
+			return nil, 0, 0, errUnstampedPutIntoStampedLeaf
+		}
 		rank, exists := stripe.FindKey(key)
 		if !exists {
 			return nil, 0, 0, storeio.ErrCommonPrimaryLeafNotFound
@@ -3525,6 +3536,13 @@ rebuild:
 		count++
 	}
 	rows := appendLeafRecords(slices.Grow(c.structuralRows[:0], count), &path.leaf)
+	stamped, err := c.rejoinPrimaryMutationStamps(path, rows)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if stamped && !deleting {
+		return nil, 0, 0, errUnstampedPutIntoStampedLeaf
+	}
 	at := len(rows)
 	for rank := range rows {
 		order := bytes.Compare(rows[rank].Key, key)
@@ -3818,4 +3836,47 @@ func (c *Table) publishStagedPrimaryMutation(
 	// a stale durableState's. See primaryCheckpointBase.
 	c.primaryCheckpointBase = nextState
 	return nil
+}
+
+// rejoinPrimaryMutationStamps restores the row stamps that the point-mutation
+// workspace dropped. path.leaf holds the compact source's rows in key order,
+// so the source's rank r is rows[r]. It reports whether the source is stamped.
+func (c *Table) rejoinPrimaryMutationStamps(
+	path *filePrimaryMutationPath,
+	rows []storeio.CommonPrimaryLeafRecord,
+) (bool, error) {
+	var (
+		stripe storeio.CompactPrimaryStripeView
+		ok     bool
+	)
+	switch {
+	case len(path.compactSource) != 0:
+		stripe, ok = storeio.AdmittedCompactPrimaryStripe(
+			path.compactSource, c.storeID, path.leaf.Header().Bucket,
+		)
+	case len(path.leafLease.Page()) != 0 &&
+		storeio.PrimaryLeafClass(path.leafLease.Page()) == storeio.CommonPrimaryLeafCompact:
+		stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
+			path.leafLease.Header(), path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
+		)
+	default:
+		return false, nil
+	}
+	if !ok {
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if !stripe.HasStamps() {
+		return false, nil
+	}
+	if stripe.Len() != len(rows) {
+		return true, fmt.Errorf(
+			"%w: stamped workspace has %d rows, source %d",
+			storeio.ErrCommonPrimaryLeafCorrupt, len(rows), stripe.Len(),
+		)
+	}
+	for rank := range rows {
+		stamp, _ := stripe.StampAt(rank)
+		rows[rank].SetStamp(stamp)
+	}
+	return true, nil
 }

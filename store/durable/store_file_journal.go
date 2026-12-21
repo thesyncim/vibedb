@@ -940,14 +940,18 @@ func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, val
 	if len(value) > len(c.primaryLeafScratch) {
 		return false
 	}
-	raw, found, err := c.AppendRawAdmitted(c.primaryLeafScratch[:0], key, recoveryLeafAdmission{})
+	var stamp storeio.RowStamp
+	raw, found, err := c.appendRaw(c.primaryLeafScratch[:0], key, recoveryLeafAdmission{}, &stamp)
 	if err != nil {
 		return false
 	}
 	var match bool
 	switch kind {
 	case storeio.RecoveryRecordKindPut:
-		match = found && bytes.Equal(raw, value)
+		match = found && stamp.IsZero() && bytes.Equal(raw, value)
+	case storeio.RecoveryRecordKindStampedPut:
+		want, row, ok := storeio.RecoveryBatchEntry{Kind: kind, Key: key, Value: value}.StampedValue()
+		match = ok && found && stamp == want && bytes.Equal(raw, row)
 	case storeio.RecoveryRecordKindDelete:
 		match = !found
 	default:

@@ -116,7 +116,22 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 	bounds CommonPrimaryLeafBounds,
 	scratch *PrimaryLeafMutationScratch,
 ) (CommonPrimaryLeafView, error) {
-	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, nil)
+	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, nil, false)
+}
+
+// AdmittedPrimaryLeafForMutationUnstamped is AdmittedPrimaryLeafForMutation-
+// WithScratch that also admits a stamped stripe, rendering its rows without
+// their stamps. The caller restores them before it re-encodes: the workspace
+// keeps the stripe's rows in key order, so rank r of the stripe is rank r of
+// the workspace until the caller edits it.
+func AdmittedPrimaryLeafForMutationUnstamped(
+	page []byte,
+	seed [16]byte,
+	bucket BucketID,
+	bounds CommonPrimaryLeafBounds,
+	scratch *PrimaryLeafMutationScratch,
+) (CommonPrimaryLeafView, error) {
+	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, nil, true)
 }
 
 // PrimaryLeafSlotStamps carries the row stamps of a stamped compact stripe
@@ -144,7 +159,7 @@ func AdmittedPrimaryLeafForMutationStamped(
 	if stamps == nil {
 		return CommonPrimaryLeafView{}, fmt.Errorf("%w: nil slot stamps", ErrInvalidWrite)
 	}
-	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, stamps)
+	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, stamps, false)
 }
 
 func admittedPrimaryLeafForMutation(
@@ -154,6 +169,7 @@ func admittedPrimaryLeafForMutation(
 	bounds CommonPrimaryLeafBounds,
 	scratch *PrimaryLeafMutationScratch,
 	stamps *PrimaryLeafSlotStamps,
+	dropStamps bool,
 ) (CommonPrimaryLeafView, error) {
 	header, headerOK := decodePageHeader(page)
 	if !headerOK {
@@ -181,7 +197,7 @@ func admittedPrimaryLeafForMutation(
 	}
 	if stamps != nil {
 		*stamps = PrimaryLeafSlotStamps{Stamped: stripe.HasStamps()}
-	} else if stripe.HasStamps() {
+	} else if stripe.HasStamps() && !dropStamps {
 		return CommonPrimaryLeafView{}, fmt.Errorf(
 			"%w: %w: stamped stripe in a mutation workspace", ErrInvalidWrite, ErrPrimaryLeafStampUnsupported,
 		)
@@ -214,6 +230,11 @@ func admittedPrimaryLeafForMutation(
 				Key: key, Value: value,
 				StampWall: stamp.Wall, StampLogical: stamp.Logical,
 			}
+		}
+	}
+	if dropStamps && stripe.HasStamps() {
+		for i := range records {
+			records[i].SetStamp(RowStamp{})
 		}
 	}
 	for _, attempt := range [...]struct {

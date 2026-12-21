@@ -198,6 +198,8 @@ type Snapshot struct {
 	// scanAccumulate, when set for one scan, receives inline rows appended
 	// to its tail instead of the splice scratch.
 	scanAccumulate *[]byte
+	// scanStamps, when set, receives each delivered base row's stamp.
+	scanStamps *storeio.RowStamp
 	// rangeLowerScratch holds the immediate lexical successor of an exclusive
 	// lower bound. Retaining it avoids a wrapper callback and boxed captures
 	// while preserving allocation-free warmed bounded scans.
@@ -597,7 +599,7 @@ var liveReadLeasedPinnedHook func(int)
 // to it would un-see acknowledged mutations that are visible only through the
 // router (see resolvePrimaryGraphLive).
 func (c *Table) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
-	return c.appendRaw(dst, key, nil)
+	return c.appendRaw(dst, key, nil, nil)
 }
 
 // AppendRawAdmitted is AppendRaw with a response-memory admission step. Once
@@ -608,11 +610,11 @@ func (c *Table) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 func (c *Table) AppendRawAdmitted(
 	dst []byte, key []byte, admission ReadAdmission,
 ) ([]byte, bool, error) {
-	return c.appendRaw(dst, key, admission)
+	return c.appendRaw(dst, key, admission, nil)
 }
 
 func (c *Table) appendRaw(
-	dst []byte, key []byte, admission ReadAdmission,
+	dst []byte, key []byte, admission ReadAdmission, stamp *storeio.RowStamp,
 ) ([]byte, bool, error) {
 	if c == nil {
 		return dst, false, ErrClosed
@@ -624,14 +626,14 @@ func (c *Table) appendRaw(
 				break
 			}
 			out, found, superseded, err := c.resolvePrimaryGraphLive(
-				dst, state, state.root.Generation, key, admission,
+				dst, state, state.root.Generation, key, admission, stamp,
 			)
 			epoch.Exit()
 			if !superseded {
 				return out, found, err
 			}
 		}
-		return c.appendRawLeased(dst, key, admission)
+		return c.appendRawLeased(dst, key, admission, stamp)
 	}
 	for range liveReadSupersededRetries {
 		view, epoch, ok := c.enterPackedReadEpoch()
@@ -639,14 +641,14 @@ func (c *Table) appendRaw(
 			break
 		}
 		out, found, superseded, err := c.resolvePrimaryGraphLive(
-			dst, view.state, view.generation, key, admission,
+			dst, view.state, view.generation, key, admission, stamp,
 		)
 		epoch.Exit()
 		if !superseded {
 			return out, found, err
 		}
 	}
-	return c.appendRawLeased(dst, key, admission)
+	return c.appendRawLeased(dst, key, admission, stamp)
 }
 
 // ContainsKey reports whether key exists at the current reader-visible cut
@@ -693,7 +695,7 @@ func (c *Table) ContainsKey(key []byte) (bool, error) {
 // readers here exactly because this path blocks on the snapshot gate until the
 // writer's decision window closes.
 func (c *Table) appendRawLeased(
-	dst []byte, key []byte, admission ReadAdmission,
+	dst []byte, key []byte, admission ReadAdmission, stamp *storeio.RowStamp,
 ) ([]byte, bool, error) {
 	for attempt := range liveReadSupersededRetries {
 		c.snapshotGate.RLock()
@@ -714,7 +716,7 @@ func (c *Table) appendRawLeased(
 			liveReadLeasedPinnedHook(attempt)
 		}
 		out, ok, superseded, err := c.resolvePrimaryGraphLive(
-			dst, view.state, view.generation, key, admission,
+			dst, view.state, view.generation, key, admission, stamp,
 		)
 		lease.Release()
 		if !superseded {
@@ -747,7 +749,7 @@ func (c *Table) appendRawLeased(
 		return dst, false, publicReaderLeaseError(err)
 	}
 	out, ok, superseded, err := c.resolvePrimaryGraphLive(
-		dst, view.state, view.generation, key, admission,
+		dst, view.state, view.generation, key, admission, stamp,
 	)
 	c.snapshotGate.RUnlock()
 	lease.Release()

@@ -310,7 +310,7 @@ func TestPackedLogicalCutLeasedReadTerminalWriterFence(t *testing.T) {
 		calls++
 	}
 	t.Cleanup(func() { liveReadLeasedPinnedHook = previous })
-	got, found, err := collection.appendRawLeased(nil, key, nil)
+	got, found, err := collection.appendRawLeased(nil, key, nil, nil)
 	if hookErr != nil {
 		t.Fatal(hookErr)
 	}

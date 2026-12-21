@@ -40,7 +40,7 @@ func (c *Table) RangeRawCurrentBuffer(
 	scratch []byte,
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
-	return c.rangeRawCurrentFrom(nil, scratch, fn)
+	return c.rangeRawCurrentFrom(nil, scratch, fn, nil)
 }
 
 // RangeFromRawCurrentBuffer is RangeRawCurrentBuffer starting at the first
@@ -53,19 +53,20 @@ func (c *Table) RangeFromRawCurrentBuffer(
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
 	if len(lower) == 0 || fn == nil {
-		return c.rangeRawCurrentFrom(nil, scratch, fn)
+		return c.rangeRawCurrentFrom(nil, scratch, fn, nil)
 	}
 	return c.rangeRawCurrentFrom(lower, scratch, func(key, value []byte) error {
 		if bytes.Compare(key, lower) < 0 {
 			return nil
 		}
 		return fn(key, value)
-	})
+	}, nil)
 }
 
 func (c *Table) rangeRawCurrentFrom(
 	lower, scratch []byte,
 	fn func(key, value []byte) error,
+	stamps *storeio.RowStamp,
 ) ([]byte, error) {
 	if c == nil {
 		return scratch, ErrClosed
@@ -90,6 +91,7 @@ func (c *Table) rangeRawCurrentFrom(
 			return scratch, snapshotErr
 		}
 		defer snapshot.Close()
+		snapshot.scanStamps = stamps
 		if len(lower) != 0 {
 			return snapshot.RangeBoundsRawBuffer(lower, nil, scratch, false, fn)
 		}
@@ -119,7 +121,7 @@ func (c *Table) rangeRawCurrentFrom(
 		}
 	}
 	defer pin.release()
-	return c.rangeRawCurrentAt(view, &captured, lower, scratch, fn)
+	return c.rangeRawCurrentAt(view, &captured, lower, scratch, fn, stamps)
 }
 
 // primaryCurrentScanOverlayCapture mirrors the overlay's fixed open-addressed
@@ -301,6 +303,7 @@ func (c *Table) rangeRawCurrentAt(
 	seek []byte,
 	scratch []byte,
 	fn func(key, value []byte) error,
+	stamps *storeio.RowStamp,
 ) ([]byte, error) {
 	if c.isColumnar() {
 		return c.rangeColumnarPrimaryGraphBuffer(view.state, view.generation, seek, nil, nil, scratch, fn)
@@ -323,6 +326,7 @@ func (c *Table) rangeRawCurrentAt(
 	}
 	bounded := len(seek) != 0
 	defer cursor.Close()
+	cursor.SetStampSink(stamps)
 	if view.generation == state.root.PrimaryRoot.Generation {
 		cursor.AdoptSpliceScratch(scratch)
 		for {
@@ -494,6 +498,10 @@ func (c *Table) rangeRawCurrentAt(
 				leafVisible++
 			}
 			value := overlay.arena[record.valueOff:uint32(valueEnd64):uint32(valueEnd64)]
+			if stamps != nil {
+				// An overlay record carries no stamp yet.
+				*stamps = storeio.RowStamp{}
+			}
 			if err = fn(key, value); err != nil {
 				return scratch, err
 			}
@@ -896,6 +904,7 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 	// splice buffer when the callback receives the resolved value.
 	cursor.AdoptSpliceScratch(s.scanSpliceScratch)
 	cursor.AccumulateInto(s.scanAccumulate)
+	cursor.SetStampSink(s.scanStamps)
 	// The fused drain stops at each out-of-line row and returns its key and chain
 	// head; the resolved value is reassembled into one reused buffer and delivered
 	// to fn exactly like an inline value, then the drain is re-entered. Passing fn

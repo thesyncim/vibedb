@@ -153,7 +153,8 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 	for i := range entries {
 		kind := entries[i].Kind
 		if kind != storeio.RecoveryRecordKindPut &&
-			kind != storeio.RecoveryRecordKindDelete {
+			kind != storeio.RecoveryRecordKindDelete &&
+			kind != storeio.RecoveryRecordKindStampedPut {
 			return fmt.Errorf(
 				"%w: unknown replay kind %d",
 				storeio.ErrRecoveryJournalRecord, kind,
@@ -181,8 +182,15 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 			if entry.Kind == storeio.RecoveryRecordKindDelete {
 				continue
 			}
+			value := entry.Value
+			if entry.Kind == storeio.RecoveryRecordKindStampedPut {
+				var ok bool
+				if _, value, ok = entry.StampedValue(); !ok {
+					return fmt.Errorf("%w: stamped batch entry", storeio.ErrRecoveryJournalRecord)
+				}
+			}
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
-				canonical[:0], components[:], exact, entry.Value,
+				canonical[:0], components[:], exact, value,
 			)
 			if termErr != nil {
 				return termErr
