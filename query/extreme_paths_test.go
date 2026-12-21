@@ -17,7 +17,7 @@ import (
 func TestTypedExtremesAcrossWorkers(t *testing.T) {
 	const rows = 20_000
 	seg := &store.Segment{ShapeTapes: true, Options: document.IndexOptions{HashKeys: true}}
-	type want struct{ minName, maxName, maxIv string }
+	type want struct{ minName, maxName, maxIv, tie string }
 	expect := make(map[int]*want)
 	for i := range rows {
 		g := i % 7
@@ -27,7 +27,12 @@ func TestTypedExtremesAcrossWorkers(t *testing.T) {
 		if i == 12345 {
 			iv = "3 days"
 		}
-		doc := fmt.Sprintf(`{"id":%d,"g":%d,"name":%q,"iv":%q,"b":true}`, i, g, name, iv)
+		// Equal intervals in two spellings: MIN keeps the later input.
+		tie := "1 day"
+		if i%2 == 1 {
+			tie = "24:00:00"
+		}
+		doc := fmt.Sprintf(`{"id":%d,"g":%d,"name":%q,"iv":%q,"t":%q,"b":true}`, i, g, name, iv, tie)
 		if _, err := seg.Append([]byte(doc)); err != nil {
 			t.Fatal(err)
 		}
@@ -37,16 +42,17 @@ func TestTypedExtremesAcrossWorkers(t *testing.T) {
 			expect[g] = w
 		}
 		w.minName, w.maxName = min(w.minName, name), max(w.maxName, name)
+		w.tie = tie
 		if iv == "3 days" {
 			w.maxIv = iv
 		}
 	}
-	types := map[string]sqlast.SQLType{"/g": sqlast.SQLTypeInt8, "/name": sqlast.SQLTypeText, "/iv": sqlast.SQLTypeInterval, "/b": sqlast.SQLTypeBool}
-	const q = `SELECT g, MIN(name), MAX(name), MAX(iv) FROM docs GROUP BY g ORDER BY g`
+	types := map[string]sqlast.SQLType{"/g": sqlast.SQLTypeInt8, "/name": sqlast.SQLTypeText, "/iv": sqlast.SQLTypeInterval, "/t": sqlast.SQLTypeInterval, "/b": sqlast.SQLTypeBool}
+	const q = `SELECT g, MIN(name), MAX(name), MAX(iv), MIN(t) FROM docs GROUP BY g ORDER BY g`
 	var wantRows [][]string
 	for g := range 7 {
 		w := expect[g]
-		wantRows = append(wantRows, []string{fmt.Sprint(g), fmt.Sprintf("%q", w.minName), fmt.Sprintf("%q", w.maxName), fmt.Sprintf("%q", w.maxIv)})
+		wantRows = append(wantRows, []string{fmt.Sprint(g), fmt.Sprintf("%q", w.minName), fmt.Sprintf("%q", w.maxName), fmt.Sprintf("%q", w.maxIv), fmt.Sprintf("%q", w.tie)})
 	}
 	for _, workers := range []int{1, 4} {
 		tree, err := sqlast.Parse(q)
@@ -67,7 +73,7 @@ func TestTypedExtremesAcrossWorkers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := collectCursorJSONRows(cur, 4)
+		got := collectCursorJSONRows(cur, 5)
 		exec.Release()
 		stmt.Release()
 		if !reflect.DeepEqual(got, wantRows) {

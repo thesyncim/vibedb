@@ -17,7 +17,9 @@ import (
 //
 // Timestamps scan as time.Time through database/sql, so they print in
 // RFC 3339 rather than PostgreSQL's text form.
-func minMaxTypedDB(t *testing.T) *sql.DB {
+func minMaxTypedDB(t *testing.T) *sql.DB { return minMaxTypedDBUsing(t, "") }
+
+func minMaxTypedDBUsing(t *testing.T, using string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("vibedb", ":memory:")
 	if err != nil {
@@ -26,7 +28,7 @@ func minMaxTypedDB(t *testing.T) *sql.DB {
 	t.Cleanup(func() { db.Close() })
 	mustExec(t, db, `CREATE TABLE e (id INTEGER PRIMARY KEY, g INTEGER, s TEXT,
 		ts TIMESTAMP, tz TIMESTAMPTZ, d DATE, tm TIME, ttz TIMETZ, iv INTERVAL,
-		n NUMERIC, f DOUBLE PRECISION, bo BOOLEAN, u UUID, b BYTEA)`)
+		n NUMERIC, f DOUBLE PRECISION, bo BOOLEAN, u UUID, b BYTEA)`+using)
 	mustExec(t, db, `INSERT INTO e VALUES
 		(1,1,'B','2024-01-02 03:04:05.5','2024-01-02 03:04:05+00','2024-01-02','03:04:05','10:00:00+02','1 day',1.5,0.5,true,'00000000-0000-0000-0000-000000000002','\x0102'),
 		(2,1,'a','2023-12-31 23:59:59','2024-01-02 05:04:05+03','2023-12-31','23:59:59.25','09:00:00+01','25 hours',20,1.5,false,'00000000-0000-0000-0000-000000000001','\x01'),
@@ -43,7 +45,12 @@ func minMaxTypedDB(t *testing.T) *sql.DB {
 // span. Of equal values PostgreSQL keeps the later input: 1 day and
 // 24:00:00 tie, and 1.5 and 1.50 tie.
 func TestMinMaxTypedMatchesPostgreSQL(t *testing.T) {
-	db := minMaxTypedDB(t)
+	for _, using := range []string{"", " USING columnar"} {
+		t.Run("engine"+using, func(t *testing.T) { testMinMaxTyped(t, minMaxTypedDBUsing(t, using)) })
+	}
+}
+
+func testMinMaxTyped(t *testing.T, db *sql.DB) {
 	for _, tc := range []struct{ q, want string }{
 		{`SELECT min(s), max(s), min(ts), max(ts), min(tz), max(tz), min(d), max(d) FROM e`,
 			"B|é|1900-06-01T12:00:00Z|2024-01-02T03:04:05.5Z|1999-01-01T00:00:00Z|2024-01-02T03:04:05Z|1999-01-01|infinity"},

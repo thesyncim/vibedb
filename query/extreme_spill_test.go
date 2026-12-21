@@ -16,6 +16,7 @@ func TestSpillGroupTypedExtremes(t *testing.T) {
 		{agg: aggNone},
 		{agg: aggMin, argType: sqlast.SQLTypeText},
 		{agg: aggMax, argType: sqlast.SQLTypeInterval},
+		{agg: aggMin, argType: sqlast.SQLTypeInterval},
 	}
 	var budget aggregateBudget
 	budget.begin(defaultAggregateBytes)
@@ -26,7 +27,7 @@ func TestSpillGroupTypedExtremes(t *testing.T) {
 		var groups []fileGroup
 		for i := range 200 {
 			key := fmt.Sprintf("%05d", i)
-			g := fileGroup{key: key, scalars: []scalar{{kind: kindString, sval: key}}, accs: make([]aggAcc, 3), first: uint64(i), bytes: 128}
+			g := fileGroup{key: key, scalars: []scalar{{kind: kindString, sval: key}}, accs: make([]aggAcc, 4), first: uint64(i), bytes: 128}
 			text := fmt.Sprintf("b%03d", i)
 			interval := "2 days"
 			if side == 1 {
@@ -39,6 +40,11 @@ func TestSpillGroupTypedExtremes(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := g.accs[2].foldExtreme(aggMax, ExtremeInterval, scalar{kind: kindString, sval: interval}, 1, &budget); err != nil {
+				t.Fatal(err)
+			}
+			// Equal values: the later run's spelling wins the merge.
+			tie := [2]string{"1 day", "24:00:00"}[side]
+			if err := g.accs[3].foldExtreme(aggMin, ExtremeInterval, scalar{kind: kindString, sval: tie}, 1, &budget); err != nil {
 				t.Fatal(err)
 			}
 			groups = append(groups, g)
@@ -68,6 +74,9 @@ func TestSpillGroupTypedExtremes(t *testing.T) {
 		}
 		if maximum.sval != "2 days" || maxCount != 2 {
 			t.Fatalf("group %d MAX = %q over %d inputs", i, maximum.sval, maxCount)
+		}
+		if tie, _ := g.accs[3].extremeScalar(); tie.sval != "24:00:00" {
+			t.Fatalf("group %d tied MIN = %q, want the later 24:00:00", i, tie.sval)
 		}
 	}
 }
