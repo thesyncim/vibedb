@@ -168,6 +168,14 @@ type distributedRunnerWaves struct {
 	// pinDigest is the execution-pin binding every command of the request
 	// must carry; the first wave fixes it.
 	pinDigest distributedtxn.Digest
+	// beginFloor, when set, is the coordinator group's reclaim floor, above
+	// the request's begin: the group refuses the coordinator begin, keeps
+	// no coordinator, and answers a coordinator transition only when it
+	// carries a begin below the floor, as the state machine does. Any other
+	// transition on the absent coordinator gets no completion.
+	beginFloor int64
+	// stopAt fails the wave at that ordinal once, before it applies.
+	stopAt uint64
 }
 
 func (waves *distributedRunnerWaves) ReadTransactionRecovery(_ context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
@@ -210,6 +218,44 @@ func (waves *distributedRunnerWaves) ReadTransactionRecovery(_ context.Context, 
 	return ReplicatedTransactionRecoveryResult{Complete: true, Records: []replicatedstate.TransactionRecoveryRecord{record}}, nil
 }
 
+// belowFloorCoordinator answers a coordinator wave on a group whose reclaim
+// floor passed the request's begin.
+func (waves *distributedRunnerWaves) belowFloorCoordinator(
+	wave DurableRequestWave,
+	command replication.CommandView,
+	control distributedtxn.ReplicatedCommand,
+) (DurableRequestWaveResult, error) {
+	var result [36]byte
+	code := uint32(replicatedstate.ResultApplied)
+	switch {
+	case control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator:
+		if control.BeginWall >= waves.beginFloor {
+			return DurableRequestWaveResult{}, errors.New("begin above the floor")
+		}
+		code = replicatedstate.ResultTransactionReclaimed
+		result[0], result[1] = byte(control.Role), byte(control.Operation)
+		binary.LittleEndian.PutUint64(result[24:32], uint64(waves.beginFloor))
+	case control.Operation != distributedtxn.ReplicatedCommitCoordinator &&
+		control.BeginWall > 0 && control.BeginWall < waves.beginFloor:
+		result = transactionOrchestratorResult(control.Role, control.Operation, control.ExpectedRevision+1, -1)
+	default:
+		return DurableRequestWaveResult{}, replicatedstate.ErrCompletionNotFound
+	}
+	observation := appendTransactionOrchestratorCompletion(command, code, result[:], wave.Ordinal+1)
+	transition, cursor, err := wave.Settle(wave.Command, observation)
+	if err != nil {
+		return DurableRequestWaveResult{}, err
+	}
+	waves.ledger.head.NextStepOrdinal = wave.Ordinal + 1
+	waves.ledger.head.Revision++
+	waves.ledger.continuation = requestledger.ContinuationRecord{
+		Revision: waves.ledger.head.Revision, SettledOrdinal: wave.Ordinal,
+		TransitionTag: transition, Cursor: bytes.Clone(cursor), Observation: bytes.Clone(observation),
+	}
+	waves.controls = append(waves.controls, control)
+	return DurableRequestWaveResult{}, nil
+}
+
 func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave DurableRequestWave) (DurableRequestWaveResult, error) {
 	if waves.admissionError != nil {
 		waves.admissionCommands = append(waves.admissionCommands, bytes.Clone(wave.Command))
@@ -236,6 +282,13 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 		return DurableRequestWaveResult{}, fmt.Errorf("transaction command lacks exact execution-pin fence")
 	}
 	waves.pinDigest = control.ExecutionPinDigest
+	if waves.stopAt != 0 && wave.Ordinal == waves.stopAt {
+		waves.stopAt = 0
+		return DurableRequestWaveResult{}, errLifecycleRunnerFault
+	}
+	if waves.beginFloor != 0 && control.Role == distributedtxn.ReplicatedRoleCoordinator {
+		return waves.belowFloorCoordinator(wave, command, control)
+	}
 	if control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator {
 		coordinator, _, openErr := distributedtxn.OpenReplicatedManifestStart(control.Payload)
 		if openErr != nil {
