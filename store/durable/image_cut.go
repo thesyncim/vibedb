@@ -209,3 +209,9 @@ func (t *Table) PreserveImageFold(key [32]byte, base, seq, offset uint64) bool {
 
 // LiveReplayWindow reports replayed redo still available to a publisher at open.
 func (t *Table) LiveReplayWindow() bool { return t.journal.LiveReplayWindow() }
+
+// PinSplitImage requires WithJournalCut. Release a successful pin before
+// acquiring any writer gates again.
+func (t *Table) PinSplitImage(s *storeio.ImageSplit, from storeio.RecoveryPosition, pin *storeio.SplitPin) bool {
+	return s != nil && t.imageSplit.Load() == s && s.Pin(t.journal, from, pin)
+}

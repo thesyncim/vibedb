@@ -566,14 +566,20 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence < p.Sequence {
 		return dst, ErrJournalGap
 	}
+	return s.appendWindow(d, r, name, p, dst, marker, output, end, false)
+}
+
+func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader, output *SplitOutput, end RecoveryPosition, pinned bool) (RecoveryPosition, error) {
 	if dst.Header.StoreID != end.Header.StoreID || dst.Header.JournalID != end.Header.JournalID || dst.Header.SectorSize != end.Header.SectorSize {
 		return dst, ErrJournalGap
 	}
 	var retained int
 	var windows []splitWindow
 	if !sameImageWindow(p.Header, end.Header) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		if !pinned {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+		}
 		var ok bool
 		retained, ok = s.retainedLocked(p, end)
 		if !ok {
@@ -693,7 +699,12 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 		return dst, ErrJournalGap
 	}
 	if packed.s != nil {
-		if err = packed.splitWindow(output, r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
+		if pinned {
+			err = packed.splitWindow(output, nil, s.file, int64(s.tail), nil, int(n)-retained, p.Generation, end, &dst, &bindings)
+		} else {
+			err = packed.splitWindow(output, r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings)
+		}
+		if err != nil {
 			return dst, err
 		}
 		if output != nil {

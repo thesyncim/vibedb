@@ -639,6 +639,18 @@ func TestColumnarUnpublishedBeyondJournalWindow(t *testing.T) {
 	t.Run("spool", func(t *testing.T) { checkLargeColumnarCut(t, true) })
 }
 
+type stalledGroup struct {
+	*walLog
+	write func() error
+}
+
+func (g *stalledGroup) BeginGroup(size int, decisions []byte) error {
+	if err := g.walLog.BeginGroup(size, decisions); err != nil {
+		return err
+	}
+	return g.write()
+}
+
 func checkLargeColumnarCut(t *testing.T, spool bool) {
 	db := openSource(t, "local")
 	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
@@ -651,7 +663,22 @@ func checkLargeColumnarCut(t *testing.T, spool bool) {
 	for i := range batches {
 		execSQL(t, db, wideColumnarInsert(i*512))
 	}
+	if !spool {
+		// Commit on the same table while the publisher cannot write a
+		// single body byte. The commit belongs only to the next frame.
+		p.tail.SetOverflowWriter(&stalledGroup{&p.log, func() error {
+			done := make(chan error, 1)
+			go func() { _, err := db.Exec(t.Context(), columnarValues(batches*512, 1)); done <- err }()
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("writer blocked by oversized frame")
+			}
+		}})
+	}
 	pos := step(t, p)
+	p.tail.SetOverflowWriter(&p.log)
 	if pos.Base != seed.Base || pos.End-seed.End <= int64(storeio.MaxImageDelta) {
 		t.Fatalf("expected one oversized frame on original seed, got %v after %v", pos, seed)
 	}
@@ -665,7 +692,9 @@ func checkLargeColumnarCut(t *testing.T, spool bool) {
 		t.Fatal(count, err)
 	}
 	checkRows(t, m.root, pos.String(), batches*512)
-	execSQL(t, db, columnarValues(batches*512, 1))
+	if spool {
+		execSQL(t, db, columnarValues(batches*512, 1))
+	}
 	next := step(t, p)
 	if next.Base != seed.Base || step(t, m) != next {
 		t.Fatal("failed to resume after spill", next)

@@ -567,7 +567,7 @@ func TestJournalCursorEmptyGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, _, raw, err := c.readGroup(ctx); err != nil || len(raw) != 0 || c.pending >= 0 {
+	if _, _, raw, err := c.readGroup(ctx, nil); err != nil || len(raw) != 0 || c.pending >= 0 {
 		t.Fatal(err, len(raw), c.pending)
 	}
 	if _, err := s.Exec(ctx, "INSERT INTO items VALUES (1,'a')"); err != nil {

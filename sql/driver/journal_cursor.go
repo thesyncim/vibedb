@@ -148,6 +148,22 @@ func (c *JournalCursor) ReadCut(ctx context.Context) (string, uint64, []byte, er
 }
 
 func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset uint64, data []byte, err error) {
+	var pin journalPin
+	file, offset, data, err = c.readLocked(ctx, cut, &pin)
+	if pin.member == nil {
+		return
+	}
+	defer pin.cut.Release()
+	if err == nil {
+		err = pin.write(c.overflow)
+		if err == nil {
+			c.pending = len(c.members)
+		}
+	}
+	return
+}
+
+func (c *JournalCursor) readLocked(ctx context.Context, cut bool, pin *journalPin) (file string, offset uint64, data []byte, err error) {
 	d := c.db
 	if d == nil {
 		return "", 0, nil, ErrDatabaseClosed
@@ -173,7 +189,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 		m := &c.members[i]
 		if m.table.Generation() != m.generation {
 			if cut || changed >= 0 || m.tracked != nil && m.generation < m.tracked.columnarStagedThrough {
-				return c.readGroup(ctx)
+				return c.readGroup(ctx, pin)
 			}
 			changed = i
 		}
@@ -187,7 +203,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 	}
 	next, raw, e := d.txnLog.ReadImageCommit(m.table, m.file, m.pos, &c.delta)
 	if e == storeio.ErrJournalGap {
-		return c.readGroup(ctx)
+		return c.readGroup(ctx, pin)
 	}
 	if e != nil {
 		return "", 0, nil, e
@@ -195,7 +211,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 	// Check the other tables after the selected commit was observed.
 	for i := range c.members {
 		if i != changed && c.members[i].table.Generation() != c.members[i].generation {
-			return c.readGroup(ctx)
+			return c.readGroup(ctx, pin)
 		}
 	}
 	replica := m.pos
@@ -205,7 +221,7 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 		if replica != m.pos {
 			replicaNext, raw, e = replica.TranslateCommit(&c.delta, m.file, m.pos, next, raw)
 			if errors.Is(e, storeio.ErrJournalGap) || errors.Is(e, storeio.ErrImageOverflow) {
-				return c.readGroup(ctx)
+				return c.readGroup(ctx, pin)
 			}
 			if e != nil {
 				return "", 0, nil, e
@@ -384,9 +400,11 @@ func HandoffTicket(path string) (string, error) {
 	return ticket, syncDirectory(filepath.Dir(path))
 }
 
-func (c *JournalCursor) readGroup(ctx context.Context) (string, uint64, []byte, error) {
-	err := c.db.txnLog.WithJournalCut(ctx, c.order, c.captureGroup)
-	if err != nil {
+func (c *JournalCursor) readGroup(ctx context.Context, pin *journalPin) (string, uint64, []byte, error) {
+	err := c.db.txnLog.WithJournalCut(ctx, c.order, func(marker *storeio.TxnMarker) error {
+		return c.captureGroupOrPin(marker, pin)
+	})
+	if err != nil || pin != nil && pin.member != nil {
 		return "", 0, nil, err
 	}
 	c.pending = len(c.members)
@@ -406,7 +424,7 @@ func (c *JournalCursor) releaseSpool() {
 	}
 }
 
-// JournalOverflowWriter stages a single oversized frame under writer gates.
+// JournalOverflowWriter stages a single oversized frame. It must not call SQL.
 // The owner must discard partial writes on error and sync before Advance.
 // All slices are borrowed only for the duration of a call.
 type JournalOverflowWriter interface {
@@ -510,6 +528,10 @@ func (c *JournalCursor) capturePrefix(marker *storeio.TxnMarker) error {
 }
 
 func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
+	return c.captureGroupOrPin(marker, nil)
+}
+
+func (c *JournalCursor) captureGroupOrPin(marker *storeio.TxnMarker, pin *journalPin) error {
 	if err := c.capturePrefix(marker); err != nil {
 		return err
 	}
@@ -524,6 +546,10 @@ func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
 		return err
 	}
 	if c.overflow != nil {
+		if pin != nil && len(c.delta) == 0 && c.pinSingleSplit(pin) {
+			c.delta = nil
+			return nil
+		}
 		err := c.captureDirect(marker)
 		c.delta = nil
 		if err == storeio.ErrImageOverflow {
@@ -668,5 +694,61 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 		return err
 	}
 	c.delta = raw
+	return nil
+}
+
+type journalPin struct {
+	member *journalMember
+	cut    storeio.SplitPin
+}
+
+// The first attempt may have stopped before visiting the last table.
+// Freeze every member's position before allowing any writer to advance.
+func (c *JournalCursor) pinSingleSplit(pin *journalPin) bool {
+	var changed *journalMember
+	for i := range c.members {
+		m := &c.members[i]
+		m.after = m.table.ImagePosition()
+		m.tableGenerationAtCut = m.table.Generation()
+		if m.image != nil {
+			m.image.nextReplica = m.image.replica
+		}
+		if m.after == m.pos && m.tableGenerationAtCut == m.generation {
+			continue
+		}
+		if changed != nil || !m.translates(m.after) || m.pos.Generation != m.generation || m.after.Generation != m.tableGenerationAtCut {
+			return false
+		}
+		changed = m
+	}
+	if changed == nil || !changed.table.PinSplitImage(changed.image.split, changed.pos, &pin.cut) {
+		return false
+	}
+	pin.member = changed
+	return true
+}
+
+func (p *journalPin) write(w JournalOverflowWriter) error {
+	m := p.member
+	var size storeio.SplitOutput
+	end, err := p.cut.Stream(m.file, m.pos, m.image.replica, &size)
+	if err != nil {
+		return err
+	}
+	if size.Size == 0 || size.Size > uint64(^uint32(0))-82 || size.Size > uint64(^uint(0)>>1)-82 {
+		return storeio.ErrJournalGap
+	}
+	if err = w.BeginGroup(int(size.Size), nil); err != nil {
+		return err
+	}
+	out := storeio.SplitOutput{Write: w.WriteGroup}
+	next, err := p.cut.Stream(m.file, m.pos, m.image.replica, &out)
+	if err != nil {
+		return err
+	}
+	if next != end || out.Size != size.Size {
+		return storeio.ErrJournalGap
+	}
+	m.image.nextReplica = next
 	return nil
 }

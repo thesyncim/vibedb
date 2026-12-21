@@ -527,13 +527,22 @@ decoded journal to resolve repeated keys across blocks.
 ## Oversized cuts
 
 Use matching builds. Older readers reject frames larger than their
-journal limit. When packing cannot fit the group in memory, the publisher
-retries under the same writer locks. For ordinary appends and journal
-growth it computes the final length from the journal positions and writes
-the decision prefix and each table directly to the WAL. The digest stays
-unwritten until every entry passes validation and the length matches.
-A failed capture truncates the unfinished tail. These writes and hashing
-can extend the writer pause.
+journal limit. When a group exceeds the in-memory limit, the publisher
+can write it directly to the WAL. It writes the digest only after every
+entry passes validation and the length matches. A failed capture
+truncates the unfinished tail.
+
+When only one table changed and the cut has no transaction decisions,
+the publisher can reuse an existing split spill. It copies the active
+journal suffix into unused ring space while holding the writer locks.
+Then it releases the catalog, transaction and table locks before sizing,
+verifying and writing the frame. Ordinary appends can commit during
+replay and appear in a later frame. A split or checkpoint that needs the
+same spill waits until replay finishes.
+
+If the ring lacks space, the publisher keeps the writer locks through
+replay. Multi-table cuts, spool output and the final handoff fence also
+retain those locks.
 
 The WAL still contains one frame, with an empty name, offset zero and
 one digest. A receiver verifies the whole frame before acknowledging it.
