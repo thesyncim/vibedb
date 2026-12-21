@@ -194,6 +194,39 @@ func (s *ReplicatedShardParticipantStore) heartbeatTxnRecord(
 	}
 }
 
+// raiseTxnRecordBegin heartbeats a staging record at revision rev with
+// begin wall begin, raising the record's begin to at least it, and returns
+// the new revision. errTxnRecordDecided reports a record that has left
+// Staging.
+func (s *ReplicatedShardParticipantStore) raiseTxnRecordBegin(
+	ctx context.Context,
+	anchor uint64,
+	id distributedtxn.ID,
+	rev uint64,
+	participants int,
+	begin int64,
+) (uint64, error) {
+	control := s.txnRecordControl(id, distributedtxn.ReplicatedHeartbeatInteractiveCoordinator, rev)
+	control.BeginWall = begin
+	code, result, propErr := s.proposeTxnRecord(ctx, anchor, control)
+	if propErr == nil && code == replicatedstate.ResultApplied {
+		return result.Revision, nil
+	}
+	state, readErr := s.lookupTxnRecord(ctx, anchor, id, participants, nil)
+	switch {
+	case readErr != nil:
+		return rev, errors.Join(errTxnRecordUnknown, propErr, readErr)
+	case !state.Found || state.Status != txnRecordPending:
+		return rev, errTxnRecordDecided
+	case state.Revision != rev && state.BeginWall >= begin:
+		// Only the owner heartbeats: a newer staging revision carrying this
+		// begin is this raise having applied with its acknowledgment lost.
+		return state.Revision, nil
+	default:
+		return rev, errors.Join(errTxnRecordUnknown, propErr, txnRecordCodeError(code))
+	}
+}
+
 // decideTxnRecord moves a staging record to Committed (at commitTS) or
 // Aborted. It returns the decided revision. ErrDecisionConflict reports
 // that the record was decided the other way first. A revision moved by a

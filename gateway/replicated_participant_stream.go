@@ -577,7 +577,6 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 		ControllerEpoch:    1,
 		ExecutionPinDigest: s.deriveExecutionPinDigest(id),
-		BeginWall:          txnBeginWall(readTS, commitTS),
 		Target: distributedtxn.TransactionTargetStage{
 			CoordinatorGroup:            distributedtxn.ID(coordinator.Group.GroupID),
 			CoordinatorShardIncarnation: distributedtxn.ID(coordinator.Group.ShardIncarnation),
@@ -587,7 +586,26 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			MutationDigest:              pages.root(),
 		},
 	}
-	code, vote, progress, stageErr := s.stagePagedTarget(authCtx, snap, groupID, control, pages.count(), pages.page)
+	var (
+		code     uint32
+		vote     replicatedstate.TransactionCompletionResult
+		progress pagedTargetProgress
+		stageErr error
+	)
+	for attempt := 0; ; attempt++ {
+		control.BeginWall = s.txnCreationBegin(id, commitTS)
+		code, vote, progress, stageErr = s.stagePagedTarget(authCtx, snap, groupID, control, pages.count(), pages.page)
+		if stageErr != nil || code != replicatedstate.ResultTransactionReclaimed || attempt == defaultMaxRetries {
+			break
+		}
+		// Page 0 was refused by the group's reclaim floor and wrote nothing:
+		// a staging transaction raises its begin and stages again.
+		reissue, settleErr := s.settleReclaimedCreation(ctx, id, vote.Timestamp.WallTime, groupID, firstKey)
+		if !reissue {
+			unstaged()
+			return settleErr
+		}
+	}
 	retain := func(prepareTS hlc.Timestamp) {
 		g.mu.Lock()
 		g.stagedTxns[txnID] = &replicatedStagedTxn{
@@ -631,6 +649,8 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		replicatedstate.ResultIndexConflict,
 		replicatedstate.ResultTransactionConflict:
 		return &distributedtxn.WriteConflictError{GroupID: groupID, Key: firstKey, ConflictTS: commitTS}
+	case replicatedstate.ResultTransactionReclaimed:
+		return distributedtxn.ErrSerializationFailure
 	case replicatedstate.ResultKeyExists:
 		if observedAbsnt {
 			return &distributedtxn.WriteConflictError{GroupID: groupID, Key: firstKey, ConflictTS: commitTS}
@@ -693,7 +713,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSet(
 			off += n
 		}
 		s.RenewTxnRecordIfDue(ctx, recordID)
-		n, err := s.validateReadChunk(authCtx, g, groupID, txnID, readTS, chunk, baseID, applied)
+		n, err := s.validateReadChunk(authCtx, g, groupID, txnID, readTS, commitTS, chunk, baseID, applied)
 		applied += n
 		chunk, arena = chunk[:0], arena[:0]
 		return err
@@ -721,7 +741,7 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 	authCtx context.Context,
 	g *replicatedParticipantGroup,
 	groupID, txnID uint64,
-	readTS hlc.Timestamp,
+	readTS, commitTS hlc.Timestamp,
 	keys [][]byte,
 	baseID distributedtxn.ID,
 	first int,
@@ -787,8 +807,7 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 			if first+validated == math.MaxInt {
 				return validated, ErrReplicatedTransaction
 			}
-			id := readValidatePageID(baseID, first+validated)
-			retry, err := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bits, chunkPages[validated], txnBeginWall(readTS, hlc.Timestamp{}), nil)
+			retry, err := s.validateReadPage(authCtx, &snap, groupID, route, s.deriveTxnID(txnID), baseID, first+validated, commitTS, scopes, bits, chunkPages[validated], nil)
 			if err != nil {
 				return validated, err
 			}
