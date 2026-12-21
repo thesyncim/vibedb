@@ -246,7 +246,10 @@ func (r *ResidentPrimaryRouter) buildPersistentTree() {
 	}
 	r.tree = residentTreeRoot(leaves)
 	r.treeBytes = r.tree.bytes
-	r.buckets, _ = residentBucketBuild(r.treeEntries())
+	r.buckets = denseRouteBuckets(r.tree)
+	if r.buckets == nil {
+		r.buckets, _ = residentBucketBuild(r.treeEntries())
+	}
 	r.refreshTreeFloor()
 }
 
@@ -353,11 +356,11 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 		old[i], _ = r.tree.at(rank + i)
 	}
 	root := residentTreeRoot(replaceResidentTreeRange(r.tree, rank, remove, repl))
-	buckets := r.buckets
-	if remove == 1 {
-		buckets = buckets.replaceBucket(mustResidentCellBucket(old[0].cell), repl)
-	} else {
-		buckets = buckets.replaceMany(old, repl)
+	buckets := denseRouteBuckets(root)
+	if buckets == nil && remove == 1 {
+		buckets = r.buckets.replaceBucket(mustResidentCellBucket(old[0].cell), repl)
+	} else if buckets == nil {
+		buckets = r.buckets.replaceMany(old, repl)
 	}
 	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, buckets: buckets}
 	if root != nil {
@@ -451,7 +454,10 @@ func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRoute
 		next = new(ResidentPrimaryRouter)
 		root = residentTreeRoot(replaceResidentTree(r.tree, rank, repl))
 	}
-	next.buckets = r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
+	next.buckets = denseRouteBuckets(root)
+	if next.buckets == nil {
+		next.buckets = r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
+	}
 	next.storeID, next.tree, next.treeBytes = r.storeID, root, root.bytes
 	next.generation.Store(generation)
 	next.refreshTreeFloor()

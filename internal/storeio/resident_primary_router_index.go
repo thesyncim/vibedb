@@ -6,15 +6,71 @@ import (
 	"unsafe"
 )
 
-// residentBucketIndex is an immutable fixed-depth radix index over the full
-// 32-bit BucketID. Path-copy edits share untouched nodes and route entries.
+// residentBucketIndex maps stable IDs to immutable entries. Singletons and
+// consecutive single blocks use direct lookup. Other layouts use a fixed-depth
+// radix tree whose path-copy edits share untouched nodes and route entries.
 type residentBucketIndex struct {
 	root    *residentBucketBranch
 	single  *residentSingleBucket
+	dense   *residentDenseBuckets
 	count   int
 	maximum BucketID
 	hasMax  bool
-	bytes   int
+}
+
+// A single route block with IDs 0..n-1 in lexical order already is
+// the bucket directory. Borrow its immutable entries for the same lifetime.
+// Never retain a larger tree through a bucket edit.
+type residentDenseBuckets struct {
+	index   residentBucketIndex
+	entries []residentRouteEntry
+	locals  residentTabletLocalSet
+}
+
+func denseRouteBuckets(root *residentRouteNode) *residentBucketIndex {
+	if root == nil || len(root.leaves) < 2 || len(root.leaves) > residentRouteBlockSize {
+		return nil
+	}
+	for i, entry := range root.leaves {
+		if entry.cell == nil || mustResidentCellBucket(entry.cell) != BucketID(i) {
+			return nil
+		}
+	}
+	n := len(root.leaves)
+	d := &residentDenseBuckets{entries: root.leaves}
+	d.index = residentBucketIndex{dense: d, count: n, maximum: BucketID(n - 1), hasMax: true}
+	for i := 0; i < n; i += 64 {
+		d.locals.words[i/64] = ^uint64(0) >> max(0, i+64-n)
+	}
+	return &d.index
+}
+
+// Seed a private radix batch in 16-entry chunks when an edit leaves
+// the dense representation. Tag the new nodes so the edit can update
+// them directly, without copying a second path.
+func (d *residentDenseBuckets) seed(batch *residentBucketBatch) *residentBucketBranch {
+	image := new(struct {
+		spine  [6]residentBucketBranch
+		locals residentTabletLocalSet
+	})
+	image.locals = d.locals
+	for i := range image.spine {
+		image.spine[i].owner = batch
+		if i > 0 {
+			image.spine[i-1].child[0] = &image.spine[i]
+		}
+	}
+	image.spine[5].locals = &image.locals
+	parent := &residentBucketBranch{owner: batch}
+	image.spine[5].child[0] = parent
+	for i := 0; i < len(d.entries); i += 16 {
+		node := newResidentBucketTerminal(nil)
+		node.owner = batch
+		n := copy(node.leaf.entry[:], d.entries[i:])
+		node.leaf.present = ^uint16(0) >> (16 - n)
+		parent.child[i/16] = node
+	}
+	return &image.spine[0]
 }
 
 // A single leaf needs no radix path. Keep the membership bitmap immutable
@@ -40,14 +96,13 @@ func singleResidentBucket(bucket BucketID, entry residentRouteEntry) *residentBu
 }
 
 func (image *residentSingleIndex) init(bucket BucketID, entry residentRouteEntry) *residentBucketIndex {
-	image.index = residentBucketIndex{single: &image.one, count: 1, maximum: bucket, hasMax: true, bytes: int(unsafe.Sizeof(*image))}
+	image.index = residentBucketIndex{single: &image.one, count: 1, maximum: bucket, hasMax: true}
 	image.one.entries[0] = entry
 	_, local, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
 	image.one.locals = &firstResidentLocal
 	if local != 0 {
 		image.one.locals = new(residentTabletLocalSet)
 		image.one.locals.words[local>>6] = uint64(1) << (local & 63)
-		image.index.bytes += int(unsafe.Sizeof(firstResidentLocal))
 	}
 	return &image.index
 }
@@ -143,11 +198,17 @@ func residentBucketBuild(entries []residentRouteEntry) (*residentBucketIndex, er
 			index.maximum, index.hasMax = bucket, true
 		}
 	}
-	index.bytes = residentBucketFinalizeBytes(index.root) + int(unsafe.Sizeof(*index))
+	residentBucketFinalizeBytes(index.root)
 	return index, nil
 }
 
 func (index *residentBucketIndex) lookup(bucket BucketID) (residentRouteEntry, bool) {
+	if index != nil && index.dense != nil {
+		if bucket > index.maximum {
+			return residentRouteEntry{}, false
+		}
+		return index.dense.entries[bucket], true
+	}
 	if index != nil && index.single != nil {
 		if bucket == index.maximum {
 			return index.single.entries[0], true
@@ -175,6 +236,12 @@ func (index *residentBucketIndex) lookup(bucket BucketID) (residentRouteEntry, b
 }
 
 func (index *residentBucketIndex) tabletLocals(tabletID uint32) (*residentTabletLocalSet, bool) {
+	if index != nil && index.dense != nil {
+		if tabletID != 0 {
+			return nil, false
+		}
+		return &index.dense.locals, true
+	}
 	if index != nil && index.single != nil {
 		if uint32(index.maximum)>>TabletLocalIdentityLocalBits == tabletID {
 			return index.single.locals, true
@@ -200,6 +267,12 @@ func (index *residentBucketIndex) tabletLocals(tabletID uint32) (*residentTablet
 // Only replace an existing entry with the same fence size so subtree byte
 // accounting and the tablet-local membership bitmap stay unchanged.
 func (index *residentBucketIndex) replaceBucket(old BucketID, repl []residentRouteEntry) *residentBucketIndex {
+	if index != nil && index.dense != nil {
+		if prev, ok := index.lookup(old); ok {
+			return index.replaceMany([]residentRouteEntry{prev}, repl)
+		}
+		return index.replaceMany(nil, repl)
+	}
 	if len(repl) > 0 && mustResidentCellBucket(repl[0].cell) == old {
 		if len(repl) == 2 && index != nil && index.single == nil {
 			right := mustResidentCellBucket(repl[1].cell)
@@ -233,6 +306,9 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 	}
 	if indexCount(index) == 0 || index.count == 1 && index.maximum == bucket {
 		return singleResidentBucket(bucket, entry), nil
+	}
+	if index.dense != nil {
+		return index.replaceMany(nil, []residentRouteEntry{entry}), nil
 	}
 	if index.single != nil {
 		return residentBucketBuild([]residentRouteEntry{index.single.entries[0], entry})
@@ -276,7 +352,6 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 	if !existed {
 		next.count++
 	}
-	next.bytes = residentBucketOwnedBytes(root) + int(unsafe.Sizeof(*next))
 	return next, nil
 }
 
@@ -293,22 +368,27 @@ func indexCount(index *residentBucketIndex) int {
 	return index.count
 }
 
+// A terminal branch and its leaf always have the same lifetime.
+func newResidentBucketTerminal(node *residentBucketBranch) *residentBucketBranch {
+	pair := new(struct {
+		branch residentBucketBranch
+		leaf   residentBucketLeaf
+	})
+	if node != nil && node.leaf != nil {
+		pair.leaf = *node.leaf
+	}
+	pair.branch.leaf = &pair.leaf
+	return &pair.branch
+}
+
 func residentBucketSet(node *residentBucketBranch, bucket BucketID, entry residentRouteEntry, depth uint8) *residentBucketBranch {
-	// A terminal branch and its leaf always have the same lifetime.
 	if depth == 7 {
-		pair := new(struct {
-			branch residentBucketBranch
-			leaf   residentBucketLeaf
-		})
-		if node != nil && node.leaf != nil {
-			pair.leaf = *node.leaf
-		}
+		next := newResidentBucketTerminal(node)
 		slot := residentBucketNibble(bucket, 7)
-		pair.leaf.present |= uint16(1) << slot
-		pair.leaf.entry[slot] = entry
-		pair.branch.leaf = &pair.leaf
-		residentBucketRecountBytes(&pair.branch)
-		return &pair.branch
+		next.leaf.present |= uint16(1) << slot
+		next.leaf.entry[slot] = entry
+		residentBucketRecountBytes(next)
+		return next
 	}
 	var locals *residentTabletLocalSet
 	if depth == 5 {
@@ -336,8 +416,12 @@ func fillResidentBucketBranch(next, node *residentBucketBranch, bucket BucketID,
 }
 
 func (index *residentBucketIndex) delete(bucket BucketID) (*residentBucketIndex, bool) {
-	if _, ok := index.lookup(bucket); !ok {
+	prev, ok := index.lookup(bucket)
+	if !ok {
 		return index, false
+	}
+	if index.dense != nil {
+		return index.replaceMany([]residentRouteEntry{prev}, nil), true
 	}
 	if index.single != nil {
 		return &residentBucketIndex{}, true
@@ -349,7 +433,6 @@ func (index *residentBucketIndex) delete(bucket BucketID) (*residentBucketIndex,
 	} else if bucket == index.maximum {
 		next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
 	}
-	next.bytes = residentBucketOwnedBytes(root) + int(unsafe.Sizeof(*next))
 	return next.compactSingle(), true
 }
 
@@ -445,7 +528,22 @@ func (index *residentBucketIndex) retainedBytes() int {
 	if index == nil {
 		return 0
 	}
-	return index.bytes
+	// The radix root already tracks its subtree. Direct images share
+	// the route block or include their only entry in the image.
+	if index.dense != nil {
+		return int(unsafe.Sizeof(*index.dense))
+	}
+	if index.single != nil {
+		size := int(unsafe.Sizeof(residentSingleIndex{}))
+		if index.single.locals != &firstResidentLocal {
+			size += int(unsafe.Sizeof(firstResidentLocal))
+		}
+		return size
+	}
+	if index.root == nil {
+		return 0
+	}
+	return int(unsafe.Sizeof(*index)) + residentBucketOwnedBytes(index.root)
 }
 
 func residentBucketOwnedBytes(node *residentBucketBranch) int {
@@ -508,7 +606,12 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 		}
 		return next
 	}
-	root := own(indexRoot(index))
+	var root *residentBucketBranch
+	if index != nil && index.dense != nil {
+		root = index.dense.seed(batch)
+	} else {
+		root = own(indexRoot(index))
+	}
 	count := indexCount(index)
 	edit := func(bucket BucketID, entry residentRouteEntry, insert bool) {
 		node := root
@@ -567,7 +670,6 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 	root = residentBucketSettle(root, batch)
 	next := &residentBucketIndex{root: root, count: count}
 	next.maximum, next.hasMax = residentBucketMaximum(root, 0, 0)
-	next.bytes = residentBucketOwnedBytes(root) + int(unsafe.Sizeof(*next))
 	return next.compactSingle()
 }
 

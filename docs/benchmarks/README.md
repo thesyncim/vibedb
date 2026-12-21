@@ -1385,9 +1385,9 @@ zero heap usage on every commit.
 
 ### First snapshot copy on a one-bucket table
 
-A one-bucket router now stores its bucket directly. A split builds the
-radix index and a merge back to one bucket releases it. Existing snapshots
-keep their original image. Local ID zero shares an immutable membership
+A one-bucket router stores its bucket directly. A split can keep direct
+lookup when the new IDs match their lexical ranks. A merge back to one
+bucket releases the larger index. Existing snapshots keep their original image. Local ID zero shares an immutable membership
 bitmap. Other local IDs need a private 512-byte bitmap.
 
 Two alternating pairs of `BenchmarkResidentBucketSingleReplace` on macOS
@@ -1651,3 +1651,33 @@ counts. Each run used a fresh database and 256 commits.
 In the first pair, the split preparation function itself went from 126
 allocations to two. Both grew the leaf image buffer. The immutable router
 and bucket index still allocate when a split publishes new routes.
+
+### Bucket lookup in a single route block
+
+When a block holds 2–128 leaves with bucket IDs starting at zero in
+lexical order, the ID is the rank. The router uses the block itself for
+lookup and keeps a bitmap of occupied IDs. Each published router retains
+its original mapping. A sparse edit or a split beyond the block expands
+the mapping into a radix tree in the same private batch as the edit.
+
+`BenchmarkResidentRouterAppendSplit` measures a rightmost split from a
+fixed starting image. The 128-leaf case pays for conversion on every
+iteration. An ascending load crosses that boundary once.
+
+| Starting leaves | CPU ns/split before → after | Heap B/split before → after | Allocations before → after |
+| ---: | ---: | ---: | ---: |
+| 8 | 1,288 → 743 | 3,688 → 1,928 | 8 → 6 |
+| 64 | 2,892 → 1,647 | 9,000 → 4,840 | 11 → 6 |
+| 127 | 3,028 → 2,656 | 9,160 → 7,400 | 8 → 6 |
+| 128 | 5,504 → 8,480 | 16,528 → 19,848 | 23 → 31 |
+| 4,095 | 5,496 → 5,487 | 10,216 → 10,216 | 24 → 24 |
+
+The baseline was `386b20344`. On an M4 Max with GOMAXPROCS=1, each
+sample ran 100,000 splits in a separate process. CPU time is the median
+of three runs per binary, using child user plus system time divided by
+the iteration count. It includes process startup and fixture setup.
+Wall-clock measurements varied too widely under load to estimate latency.
+
+Two fresh dense SQL loads recorded 1,006 and 1,007 allocations across
+256 commits, down from 1,150 and 1,159. Heap allocation fell from
+2.59 MB to 2.47 MB. All four runs had 190 allocation-free commits.

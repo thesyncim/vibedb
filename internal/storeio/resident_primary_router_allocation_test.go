@@ -40,6 +40,9 @@ func residentPrimaryRouterAllocationFixture(
 		t.Fatalf("build bucket index: %v", err)
 	}
 	tree := buildResidentRouteTree(entries)
+	if direct := denseRouteBuckets(tree); direct != nil {
+		index = direct
+	}
 	router := &ResidentPrimaryRouter{
 		storeID: [16]byte{0x72, 0x6f, 0x75, 0x74, 0x65, 0x72},
 		tree:    tree, treeBytes: tree.bytes, buckets: index,
@@ -239,5 +242,83 @@ func TestResidentPrimaryRouterCopyTabletLocalIDs(t *testing.T) {
 	}
 	if router.CopyTabletLocalIDs(0, nil) {
 		t.Fatal("CopyTabletLocalIDs accepted a nil destination")
+	}
+}
+
+func BenchmarkResidentRouterAppendSplit(b *testing.B) {
+	for _, n := range []int{8, 64, 127, 128, 4095} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			r := residentPrimaryRouterAllocationFixture(b, n, 8)
+			source, _ := r.RouteAtRank(n - 1)
+			l, rref := source.Ref, source.Ref
+			l.Generation, rref.Generation = 101, 101
+			l.Offset += 1 << 30
+			rref.Offset = l.Offset + 4096
+			id := source.Bucket + 1
+			rref.LogicalID, _ = CommonPrimaryLeafLogicalID(id)
+			fence := fmt.Appendf(nil, "%08d", n)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				next, err := r.SplitLeaf(source, l, id, fence, rref, 101)
+				if err != nil || next.Len() != n+1 {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestResidentDenseRouterTransitions(t *testing.T) {
+	for _, n := range []int{2, 63, 64, 65, 127, 128} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			r := residentPrimaryRouterAllocationFixture(t, n, 8)
+			if r.buckets.dense == nil {
+				t.Fatal("dense fixture missed direct lookup")
+			}
+			check := func(router *ResidentPrimaryRouter) {
+				t.Helper()
+				var ids [TabletLocalIdentityLocalCount / 64]uint64
+				if !router.CopyTabletLocalIDs(0, &ids) {
+					t.Fatal("missing local IDs")
+				}
+				for i := range router.Len() {
+					want, ok := router.RouteAtRank(i)
+					got, found := router.ResolveBucketID(want.Bucket)
+					if !ok || !found || got != want {
+						t.Fatalf("rank %d: bucket lookup disagrees with tree", i)
+					}
+					word, bit := want.Bucket/64, uint64(1)<<(want.Bucket%64)
+					if ids[word]&bit == 0 {
+						t.Fatalf("absent bucket %d", want.Bucket)
+					}
+					ids[word] &^= bit
+				}
+				if ids != [TabletLocalIdentityLocalCount / 64]uint64{} || router.CopyTabletLocalIDs(1, &ids) {
+					t.Fatal("unexpected bucket membership")
+				}
+			}
+			check(r)
+			source, _ := r.RouteAtRank(n - 1)
+			left, right := source.Ref, source.Ref
+			left.Generation, right.Generation = 101, 101
+			left.Offset += 1 << 30
+			right.Offset = left.Offset + 4096
+			for _, id := range []BucketID{BucketID(n), BucketID(n + 5)} {
+				right.LogicalID, _ = CommonPrimaryLeafLogicalID(id)
+				next, err := r.SplitLeaf(source, left, id, []byte("z"), right, 101)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (next.buckets.dense != nil) != (int(id) == n && n < residentRouteBlockSize) {
+					t.Fatal("wrong representation")
+				}
+				check(next)
+				check(r)
+				if _, ok := r.ResolveBucketID(id); ok {
+					t.Fatal("old image gained a bucket")
+				}
+			}
+		})
 	}
 }

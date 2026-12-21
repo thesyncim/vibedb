@@ -53,7 +53,7 @@ func TestResidentBucketReplaceManyMatchesRebuild(t *testing.T) {
 			t.Fatal(err)
 		}
 		if index.count != built.count || index.hasMax != built.hasMax || index.maximum != built.maximum ||
-			index.bytes != built.bytes {
+			index.retainedBytes() != built.retainedBytes() {
 			t.Fatalf("round %d: batched %+v, rebuilt %+v", round, *index, *built)
 		}
 	}

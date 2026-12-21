@@ -336,8 +336,8 @@ func (r *ResidentPrimaryRouter) RouteAtRank(rank int) (ResidentPrimaryRoute, boo
 	return residentCellRoute(entry, rank, 0)
 }
 
-// ResolveBucketID returns the leaf route for one stable BucketID through the
-// immutable radix index, then derives its current lexical rank from the tree.
+// ResolveBucketID maps a stable BucketID to its current lexical rank.
+// Consecutive IDs in a single block already encode that rank.
 func (r *ResidentPrimaryRouter) ResolveBucketID(
 	bucket BucketID,
 ) (ResidentPrimaryRoute, bool) {
@@ -348,6 +348,9 @@ func (r *ResidentPrimaryRouter) ResolveBucketID(
 		entry, ok := r.buckets.lookup(bucket)
 		if !ok {
 			return ResidentPrimaryRoute{}, false
+		}
+		if r.buckets.dense != nil {
+			return residentCellRoute(entry, int(bucket), 0)
 		}
 		_, rank, ok := r.tree.floor(entry.fence)
 		if !ok {
@@ -1020,6 +1023,17 @@ func (r *ResidentPrimaryRouter) SplitLeafPartitionAllocationUpperBound(
 	if indexPathBytes != 0 && indexOps > limit/indexPathBytes ||
 		!add(indexOps*indexPathBytes) {
 		return 0, false
+	}
+
+	// A sparse edit or the first block split expands the dense directory
+	// into seven shared branch levels and one terminal per 16 entries.
+	if r.buckets != nil && r.buckets.dense != nil {
+		terminals := uint64((r.buckets.count + 15) / 16)
+		if !mulAdd(7+terminals, unsafe.Sizeof(residentBucketBranch{})) ||
+			!mulAdd(terminals, unsafe.Sizeof(residentBucketLeaf{})) ||
+			!add(uint64(unsafe.Sizeof(residentTabletLocalSet{}))) {
+			return 0, false
+		}
 	}
 
 	// The new route cells and entry/fence headers are distinct from the old
