@@ -54,9 +54,13 @@ const (
 	// that installed the active migration's target, zero before that.
 	stateRootMigrationInstalledOffset = stateRootMigrationManifestEnd
 	stateRootMigrationInstalledEnd    = stateRootMigrationInstalledOffset + 8
+	// stateRootStagingOffset locates the page-aligned region a schema build
+	// reserved inside FileEnd for pages it writes without the writer.
+	stateRootStagingOffset = stateRootMigrationInstalledEnd
+	stateRootStagingEnd    = stateRootStagingOffset + 16
 	// stateRootReservedOffset begins the zero-filled suffix described on
 	// StateRootPayloadSize.
-	stateRootReservedOffset = stateRootMigrationInstalledEnd
+	stateRootReservedOffset = stateRootStagingEnd
 )
 
 // State-root option bits are durable equivalents of Store construction
@@ -190,6 +194,13 @@ type StateRoot struct {
 	// MigrationManifestOffset clears it, so it is durable evidence of the
 	// install that later writes cannot erase. Zero means not installed.
 	MigrationInstalledGeneration uint64
+	// StagingRegion is the extent an online index build reserved inside
+	// FileEnd to write its pages without holding the writer. It is neither
+	// reachable nor free: the root that publishes the index clears it and
+	// retires whatever the index does not reference, and a store reopened
+	// with it set releases the whole region, since nothing durable can
+	// reference it. Zero length means no reservation.
+	StagingRegion FreeExtent
 }
 
 // encodeStateRootPayload writes the identity-free StateRoot body shared by the
@@ -257,6 +268,14 @@ func encodeStateRootPayload(payload []byte, root StateRoot) {
 		payload[stateRootMigrationInstalledOffset:stateRootMigrationInstalledEnd],
 		root.MigrationInstalledGeneration,
 	)
+	binary.LittleEndian.PutUint64(
+		payload[stateRootStagingOffset:stateRootStagingOffset+8],
+		root.StagingRegion.Offset,
+	)
+	binary.LittleEndian.PutUint64(
+		payload[stateRootStagingOffset+8:stateRootStagingEnd],
+		root.StagingRegion.Length,
+	)
 }
 
 // decodeStateRootPayload decodes the identity-free StateRoot body shared by
@@ -319,6 +338,14 @@ func decodeStateRootPayload(
 		MigrationInstalledGeneration: binary.LittleEndian.Uint64(
 			payload[stateRootMigrationInstalledOffset:stateRootMigrationInstalledEnd],
 		),
+		StagingRegion: FreeExtent{
+			Offset: binary.LittleEndian.Uint64(
+				payload[stateRootStagingOffset : stateRootStagingOffset+8],
+			),
+			Length: binary.LittleEndian.Uint64(
+				payload[stateRootStagingOffset+8 : stateRootStagingEnd],
+			),
+		},
 	}
 	copy(root.JournalID[:], payload[stateRootJournalIDOffset:stateRootJournalIDEnd])
 	copy(
@@ -394,6 +421,13 @@ func validateStateRoot(root StateRoot, fileEnd uint64) error {
 	if root.MigrationInstalledGeneration != 0 &&
 		(root.MigrationManifestOffset == 0 || root.MigrationInstalledGeneration > root.Generation) {
 		return fmt.Errorf("%w: migration install marker", ErrInvalidWrite)
+	}
+	if staging := root.StagingRegion; staging != (FreeExtent{}) &&
+		(staging.Length == 0 || staging.RetiredGeneration != 0 ||
+			staging.Offset < layout.DataStart ||
+			staging.Offset%pageSize != 0 || staging.Length%pageSize != 0 ||
+			staging.Offset > fileEnd || staging.Length > fileEnd-staging.Offset) {
+		return fmt.Errorf("%w: staging region", ErrInvalidWrite)
 	}
 	if root.PhysicalCapacityBytes != 0 &&
 		(root.JournalID != ([16]byte{}) || materializationEnabled) {
