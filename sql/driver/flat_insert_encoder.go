@@ -14,6 +14,19 @@ type FlatInsertEncoder struct {
 	insert   *sqlast.InsertStmt
 	ordinals []uint32
 	keyBytes uint64
+	// src and env evaluate VALUES items that are expressions (nextval(...),
+	// 'a' || $1, now()) through the same evaluator the local runtime uses.
+	src string
+	env ExprEnv
+}
+
+// BindExpressions supplies the statement text and the environment (session
+// sequences and statement clock) for rows whose VALUES items are
+// expressions. Without it such a row is refused.
+func (e *FlatInsertEncoder) BindExpressions(src string, env ExprEnv) {
+	if e != nil {
+		e.src, e.env = src, env
+	}
 }
 
 // PrepareFlatInsertEncoder uses the target schema to interpret SQL literals
@@ -57,6 +70,16 @@ func (e *FlatInsertEncoder) Encode(row *sqlast.InsertRow, args []any, maxBytes i
 func (e *FlatInsertEncoder) EncodeInto(dst []byte, row *sqlast.InsertRow, args []any, maxBytes int) ([]byte, error) {
 	if e == nil || row == nil {
 		return dst, errors.New("vibedb: invalid flat INSERT encoder")
+	}
+	if len(row.Exprs) > 0 {
+		if e.src == "" {
+			return dst, errors.New("vibedb: INSERT VALUES expressions need the statement's evaluation environment")
+		}
+		document, err := encodeFlatInsertDocumentWithExprs(e.src, e.insert, row, args, maxBytes, e.env, e.meta)
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, document...), nil
 	}
 	return encodeFlatInsertDocumentInto(dst, e.ordinals, e.keyBytes, e.insert, row, args, maxBytes, false, e.meta)
 }

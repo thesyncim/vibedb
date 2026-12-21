@@ -139,13 +139,6 @@ var engineParityScenarios = []engineParityScenario{
 			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
 		},
 		script: engineParitySequenceScript,
-		known: map[string]string{
-			"sequence-next":          "two nextval calls in one cluster statement fail with 40001 (sequence store version conflict)",
-			"sequence-insert-values": "nextval inside INSERT VALUES is XX000 on the cluster (flat INSERT accepts only scalars and placeholders)",
-			"sequence-insert-amount": "nextval inside INSERT VALUES is XX000 on the cluster (flat INSERT accepts only scalars and placeholders)",
-			"sequence-currval":       "follows sequence-next and the inserts: the cluster session never drew a value",
-			"sequence-state":         "follows the failed cluster inserts",
-		},
 	},
 	{
 		name: "triggers",
@@ -237,6 +230,7 @@ var engineParitySequenceScript = []engineParityStatement{
 	{"sequence-insert-amount", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('s1', 'x', nextval('{p}order_ids')) RETURNING id, amount`},
 	{"sequence-currval", `SELECT currval('{p}order_ids')`},
 	{"sequence-default-table", `CREATE TABLE {p}tickets (id BIGINT PRIMARY KEY DEFAULT nextval('{p}order_ids'), note TEXT)`},
+	{"sequence-default-insert", `INSERT INTO {p}tickets (note) VALUES ('a'), ('b') RETURNING id, note`},
 	{"sequence-state", `SELECT id, item_id, amount FROM {p}orders ORDER BY id`},
 }
 

@@ -734,6 +734,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				if encodeErr != nil {
 					return nil, true, encodeErr
 				}
+				encoder.BindExpressions(queries[index].SQL, sqlExprEnv(ctx, executor.clusterIDGen()))
 				if len(insert.Rows) > 1 {
 					bound.insertDocs = make([][]byte, len(insert.Rows))
 				}

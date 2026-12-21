@@ -319,6 +319,7 @@ type postgresSession struct {
 	txDDL               *sessionDDLState
 	ddlSavepoints       []sessionDDLSavepoint
 	seqSession          *clusterSequenceSession
+	seqLazy             lazySessionSequences
 	tempSession         *driver.Session
 	tempSavepointNames  []string
 	clock               sessionClock
@@ -508,6 +509,10 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 		s.stmtCtx = &statementContext{}
 	}
 	s.stmtCtx.clock = s.stampStatementClock(parent)
+	// The sequence session is opened on first use: most statements never
+	// draw a sequence, and opening it may load the sequence catalog.
+	s.seqLazy.session = s
+	s.stmtCtx.sequences = &s.seqLazy
 	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
 	if err != nil {
 		return nil, err

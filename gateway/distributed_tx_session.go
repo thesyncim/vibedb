@@ -1060,6 +1060,7 @@ func (s *DistributedTxSession) execInsertRows(
 			docs = make([][]byte, 0, len(insert.Rows))
 		}
 		encoder := driver.NewFlatInsertEncoder(fields, insert, constraints)
+		encoder.BindExpressions(text, sqlExprEnv(ctx, s.executor.clusterIDGen()))
 		hasDefaults := constraints.HasDefaults()
 		var docArena []byte
 		if len(insert.Rows) > 1 {

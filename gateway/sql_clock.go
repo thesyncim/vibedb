@@ -54,3 +54,20 @@ func (s *postgresSession) stampStatementClock(parent context.Context) query.Cloc
 	}
 	return s.clock.current
 }
+
+// statementSequencesKey is the context key under which a statement context
+// carries its session's sequence provider.
+type statementSequencesKey struct{}
+
+// sqlExprEnv is the evaluation environment of the statement ctx serves: its
+// clock and, when the statement runs in a PostgreSQL session, that session's
+// sequences. Outside a session it returns fallback as the sequence provider.
+func sqlExprEnv(ctx context.Context, fallback query.SequenceProvider) driver.ExprEnv {
+	env := driver.ExprEnv{Sequences: fallback, Clock: sqlClockFrom(ctx)}
+	if ctx != nil {
+		if sequences, ok := ctx.Value(statementSequencesKey{}).(query.SequenceProvider); ok && sequences != nil {
+			env.Sequences = sequences
+		}
+	}
+	return env
+}
