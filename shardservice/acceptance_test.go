@@ -355,7 +355,7 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 	reqFields := structFieldNames(reflect.TypeOf(ShardRequest{}))
 	assertFieldSet(t, "ShardRequest", reqFields, map[string]bool{
 		"Authority": true, "Cursor": true, "Extensions": true,
-		"SQL":       true, "Params": true, "ParamTypes": true, "Distribution": true, "Shard": true,
+		"SQL": true, "Params": true, "ParamTypes": true, "Distribution": true, "Shard": true,
 		"AllocationGeneration": true, "RoutingVersion": true, "OwnershipEpoch": true,
 		"HasMinPosition": true, "MinPosition": true, "ReadPolicy": true, "ReadCut": true, "ReadAsOf": true,
 		"ReadAppliedFloor": true,
@@ -368,6 +368,9 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		"RowBatch": true, "Exchange": true,
 		"Transaction": true,
 		"FTSStats":    true, "FTSGlobalScore": true,
+		// The statement's transaction and statement instants, which now()
+		// and statement_timestamp() report on the shard.
+		"SQLClock": true,
 	})
 	assertNoPlanField(t, "ShardRequest", reqFields)
 	probeFields := structFieldNames(reflect.TypeOf(ShardRequest{}.GraphRead))
