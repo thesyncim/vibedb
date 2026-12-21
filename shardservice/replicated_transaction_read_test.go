@@ -297,6 +297,31 @@ func TestReplicatedTransactionRecoveryPagedProgressRoundTripAndMalformed(t *test
 	}); !errors.Is(err, ErrReplicatedWire) {
 		t.Fatalf("unpaged releasing record error=%v", err)
 	}
+	// An applying paged release carries the running row count of the pages
+	// it already released, still invalid until the final page. Recovery must
+	// be able to read such a target back, or a gateway that crashed between
+	// release pages could never settle it.
+	partial := record
+	partial.AffectedRows = 256
+	encoded, err = AppendReplicatedTransactionReadValue(nil, ReplicatedTransactionReadValue{
+		Kind: ReplicatedTransactionLookupTarget, Complete: true,
+		Records: []replicatedstate.TransactionRecoveryRecord{partial},
+	})
+	if err != nil {
+		t.Fatalf("partially released target: %v", err)
+	}
+	opened, err = OpenReplicatedTransactionReadValueInto(encoded, arena[:0])
+	if err != nil || len(opened.Records) != 1 || opened.Records[0].AffectedRows != 256 ||
+		opened.Records[0].AffectedRowsValid {
+		t.Fatalf("opened partially released=%+v err=%v", opened, err)
+	}
+	partial.AffectedRowsValid = true
+	if _, err := AppendReplicatedTransactionReadValue(nil, ReplicatedTransactionReadValue{
+		Kind: ReplicatedTransactionLookupTarget, Complete: true,
+		Records: []replicatedstate.TransactionRecoveryRecord{partial},
+	}); !errors.Is(err, ErrReplicatedWire) {
+		t.Fatalf("releasing record with final row count error=%v", err)
+	}
 }
 
 func TestReplicatedTransactionRecoveryRetiredAffectedRowsRoundTripAndMalformed(t *testing.T) {

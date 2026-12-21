@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -195,43 +196,45 @@ func TestSnapshotNetworkNode(t *testing.T) {
 		}
 	case "mirror":
 		if stream {
-			src := Source{URL: "https://publisher:8443", Token: token}
-			for {
-				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				m, e := src.OpenCursor(ctx, root)
-				if e == nil {
-					record(m.Position())
-					e = m.Follow(ctx, time.Millisecond, record)
-					m.Close()
+			src := Source{URL: "https://publisher:8443", Token: token,
+				Client: stallClient(http.DefaultTransport.(*http.Transport).Clone(), 2*time.Second)}
+			claimed := func() bool { _, err := os.Stat("/tmp/claim"); return err == nil }
+			follow, claim := context.WithCancel(t.Context())
+			defer claim()
+			go func() {
+				for !claimed() {
+					select {
+					case <-follow.Done():
+						return
+					case <-time.After(50 * time.Millisecond):
+					}
 				}
-				cancel()
-				if _, err := os.Stat("/tmp/claim"); err == nil {
-					b, err := os.ReadFile("/tmp/progress")
-					if err != nil {
-						t.Fatal(err)
-					}
-					pos, err := ParsePosition(string(b))
-					if err != nil {
-						t.Fatal(err)
-					}
-					ctl, err := controlSession(t.Context())
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer ctl.Close()
-					if err = (Handoff{"transfer", ctl}).Promote(t.Context(), root, pos, "/tmp/active"); err != nil {
-						t.Fatal(err)
-					}
-					if err = os.WriteFile("/tmp/promoted", nil, 0600); err != nil {
-						t.Fatal(err)
-					}
-					select {}
-				}
-				if e != nil {
-					t.Log(e)
-				}
-				time.Sleep(100 * time.Millisecond)
+				claim()
+			}()
+			followMirror(follow, src, root, record, t.Log)
+			if !claimed() {
+				return
 			}
+			b, err := os.ReadFile("/tmp/progress")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, err := ParsePosition(string(b))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctl, err := controlSession(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctl.Close()
+			if err = (Handoff{"transfer", ctl}).Promote(t.Context(), root, pos, "/tmp/active"); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile("/tmp/promoted", nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {}
 		}
 		for {
 			if e := mirrorOnce(ctx, root, token); e != nil {
@@ -297,6 +300,63 @@ func TestSnapshotNetworkNode(t *testing.T) {
 	default:
 		t.Fatal("unknown test node")
 	}
+}
+
+// followMirror keeps an HTTPS mirror following until ctx ends. Bound the
+// client by stalls (stallClient), never by a deadline on the whole attempt:
+// one large frame can outlast any fixed deadline on a slow host, and a frame
+// cancelled midway is discarded and restarts from the same cut every time.
+func followMirror(ctx context.Context, src Source, root string, record func(Position), logf func(...any)) {
+	for ctx.Err() == nil {
+		m, e := src.OpenCursor(ctx, root)
+		if e == nil {
+			record(m.Position())
+			e = m.Follow(ctx, time.Millisecond, record)
+			m.Close()
+		}
+		if e != nil && ctx.Err() == nil {
+			logf(e)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// stallClient fails a dial, read or write that makes no progress for d, so a
+// partitioned publisher is detected quickly while a long frame keeps streaming.
+func stallClient(transport *http.Transport, d time.Duration) *http.Client {
+	dialer := net.Dialer{Timeout: d}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return stallConn{conn, d}, nil
+	}
+	transport.TLSHandshakeTimeout = d
+	transport.ResponseHeaderTimeout = d
+	return &http.Client{Transport: transport}
+}
+
+type stallConn struct {
+	net.Conn
+	stall time.Duration
+}
+
+func (c stallConn) Read(b []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(c.stall)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(b)
+}
+
+func (c stallConn) Write(b []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(c.stall)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(b)
 }
 
 func mirrorOnce(parent context.Context, root, token string) error {

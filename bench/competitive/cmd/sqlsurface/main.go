@@ -271,7 +271,7 @@ func openClient(cfg config, dir string) (sqlClient, func(), error) {
 }
 
 func createSchema(ctx context.Context, client sqlClient, engine string) error {
-	statements := []string{"CREATE TABLE docs (id STRING PRIMARY KEY, grp STRING NOT NULL)", "CREATE INDEX docs_by_grp ON docs(grp)"}
+	statements := []string{"CREATE TABLE docs (id STRING PRIMARY KEY, grp STRING NOT NULL, value INT NOT NULL, pad STRING NOT NULL)", "CREATE INDEX docs_by_grp ON docs(grp)"}
 	if engine == "sqlite" {
 		statements = []string{"CREATE TABLE docs (id TEXT PRIMARY KEY, grp TEXT NOT NULL, doc BLOB NOT NULL) WITHOUT ROWID", "CREATE INDEX docs_by_grp ON docs(grp)"}
 	}
