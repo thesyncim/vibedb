@@ -56,9 +56,9 @@ type Collector struct {
 
 	// Reusable per-publish scratch buffers eliminate O(N) Sketch and node-index
 	// heap churn on every rotation at 500-range scale.
-	scratchSketch   autosplit.Sketch
-	nodeByEndpoint  map[distribution.EndpointID]int
-	nodeByIdentity  map[rafttransport.NodeID]int
+	scratchSketch  autosplit.Sketch
+	nodeByEndpoint map[distribution.EndpointID]int
+	nodeByIdentity map[rafttransport.NodeID]int
 }
 
 func NewCollector(

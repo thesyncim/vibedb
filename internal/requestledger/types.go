@@ -54,6 +54,7 @@ const (
 )
 
 type PrincipalID [16]byte
+
 // RequestID is the caller's request nonce. An issuer-lane request ID is time
 // ordered: its first eight bytes are the issuer's begin wall, nanoseconds
 // since the Unix epoch, big-endian, stamped once when the request is first

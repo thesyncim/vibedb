@@ -43,8 +43,8 @@ func runObjectStoreConformanceSuite(t *testing.T, newStore func(t *testing.T) Ob
 
 		// Put and Get.
 		items := map[string][]byte{
-			"wal/002.wal":    []byte("segment-two"),
-			"wal/001.wal":    []byte("segment-one-longer"),
+			"wal/002.wal":     []byte("segment-two"),
+			"wal/001.wal":     []byte("segment-one-longer"),
 			"backups/b1.json": []byte(`{"id":"b1"}`),
 			"blobs/sha256/aa": {},
 		}

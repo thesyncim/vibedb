@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	columnarMaxTopNLimit        = 65536
-	columnarParallelMinRows     = 8192
-	columnarDenseMaxSpan        = 262144
-	columnarDenseMergeMin       = 4096
-	columnarPartMergeMinRows    = 1024
-	columnarLocalDenseMaxSlots  = 4096
+	columnarMaxTopNLimit       = 65536
+	columnarParallelMinRows    = 8192
+	columnarDenseMaxSpan       = 262144
+	columnarDenseMergeMin      = 4096
+	columnarPartMergeMinRows   = 1024
+	columnarLocalDenseMaxSlots = 4096
 )
 
 var (
@@ -156,31 +156,31 @@ func (w *fileColumnarWorker) release() {
 // fileColumnarScratch owns reusable buffers for direct "VCSB" columnar scans,
 // keeping warm executions at 0 allocs/op.
 type fileColumnarScratch struct {
-	batch       columnbatch.Batch
+	batch           columnbatch.Batch
 	projectionIndex []projectionSlot
-	projCols    []int
-	valToBatch  []int
-	numToBatch  []int
-	pred        columnarPredScratch
-	hashes      []uint64
-	aggs        []columnarAggState
-	aggOps      []columnarAggOp
-	groups      columnarGroupTable
-	dense       columnarDenseTable
-	sparse      columnarSparseTable
-	localDense  columnarLocalDenseScratch
-	sparseParts []columnarSparseTable
-	mergeParts  []columnarGroupTable
-	groupOrder     []int
-	partOrder      []uint64
-	compactPostBuf []compactPostEntry
-	topN           columnarTopNHeap
-	workers     []fileColumnarWorker
-	mergeWG     sync.WaitGroup
-	mergeOKs    [64]bool
-	cachedNames []string
-	fallbackSeg store.Segment
-	rowJSON     []byte
+	projCols        []int
+	valToBatch      []int
+	numToBatch      []int
+	pred            columnarPredScratch
+	hashes          []uint64
+	aggs            []columnarAggState
+	aggOps          []columnarAggOp
+	groups          columnarGroupTable
+	dense           columnarDenseTable
+	sparse          columnarSparseTable
+	localDense      columnarLocalDenseScratch
+	sparseParts     []columnarSparseTable
+	mergeParts      []columnarGroupTable
+	groupOrder      []int
+	partOrder       []uint64
+	compactPostBuf  []compactPostEntry
+	topN            columnarTopNHeap
+	workers         []fileColumnarWorker
+	mergeWG         sync.WaitGroup
+	mergeOKs        [64]bool
+	cachedNames     []string
+	fallbackSeg     store.Segment
+	rowJSON         []byte
 }
 
 func (s *fileColumnarScratch) release() {

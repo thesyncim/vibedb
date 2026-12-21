@@ -18,13 +18,13 @@ import (
 )
 
 const (
-	defaultShardOTLPServiceName    = "vibedb-shard"
-	shardObsReadHeaderTimeout      = 5 * time.Second
-	shardObsReadTimeout            = 10 * time.Second
-	shardObsWriteTimeout           = 10 * time.Second
-	shardObsIdleTimeout            = 30 * time.Second
-	shardObsMaxHeaderBytes         = 8 << 10
-	shardObsShutdownTimeout        = 5 * time.Second
+	defaultShardOTLPServiceName = "vibedb-shard"
+	shardObsReadHeaderTimeout   = 5 * time.Second
+	shardObsReadTimeout         = 10 * time.Second
+	shardObsWriteTimeout        = 10 * time.Second
+	shardObsIdleTimeout         = 30 * time.Second
+	shardObsMaxHeaderBytes      = 8 << 10
+	shardObsShutdownTimeout     = 5 * time.Second
 )
 
 // rf3ShardObservabilityConfig configures standalone shard HTTP observability

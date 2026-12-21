@@ -82,7 +82,9 @@ type refreshDedupPreparedAckOpener struct {
 
 type preparedAckTimeoutError struct{}
 
-func (preparedAckTimeoutError) Error() string   { return "read tcp 127.0.0.1:1->127.0.0.1:2: i/o timeout" }
+func (preparedAckTimeoutError) Error() string {
+	return "read tcp 127.0.0.1:1->127.0.0.1:2: i/o timeout"
+}
 func (preparedAckTimeoutError) Timeout() bool   { return true }
 func (preparedAckTimeoutError) Temporary() bool { return true }
 

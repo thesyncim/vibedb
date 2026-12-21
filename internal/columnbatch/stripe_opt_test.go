@@ -661,8 +661,8 @@ func TestDictFilterBytesEQAndPrefixParity(t *testing.T) {
 	{
 		const rows = 16
 		var p []byte
-		p = binary.LittleEndian.AppendUint32(p, 3)  // dictCount
-		p = binary.LittleEndian.AppendUint32(p, 9)  // dictArenaLen: "dup"+"xyz"+"dup"
+		p = binary.LittleEndian.AppendUint32(p, 3) // dictCount
+		p = binary.LittleEndian.AppendUint32(p, 9) // dictArenaLen: "dup"+"xyz"+"dup"
 		p = binary.LittleEndian.AppendUint32(p, 3)
 		p = binary.LittleEndian.AppendUint32(p, 3)
 		p = binary.LittleEndian.AppendUint32(p, 3)

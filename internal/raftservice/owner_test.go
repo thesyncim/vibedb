@@ -767,8 +767,8 @@ func TestOwnerRejectsBeforeSerializedHostLaneStarts(t *testing.T) {
 
 func TestOwnerPendingProposalBudgetIsIndependentAndReclaimable(t *testing.T) {
 	owner := &Owner{
-		limits:  Limits{MaxPendingProposalItems: 2, MaxPendingProposalBytes: 7},
-		state: ownerRunning,
+		limits: Limits{MaxPendingProposalItems: 2, MaxPendingProposalBytes: 7},
+		state:  ownerRunning,
 	}
 	if err := owner.reservePendingProposal(4); err != nil {
 		t.Fatal(err)

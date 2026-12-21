@@ -61,25 +61,25 @@ type rangeCatalogFile struct {
 }
 
 type rangeIndexEntry struct {
-	mu           sync.RWMutex
-	meta         rangeIndexMeta
-	vrngPath     string
-	mapPath      string
-	partPtrs     []vibejson.CompiledPointer
-	rangePtr     vibejson.CompiledPointer
-	hasRangePtr  bool
-	wherePool    *compiledStmtPool
-	rangeIdx     *rangeidx.RangeIndex
-	partIdx      *rangeidx.PartitionedRangeIndex
-	nextDocID    uint64
-	docIDToKey   []string // 1-based docID -> storage key
-	docIDToPart  []string // 1-based docID -> partition key (for exclude deletes/updates)
-	keyToDocID   map[string]uint64
-	partBuf      []byte
-	strBuf       []byte
-	overlapBuf   []uint64
-	dirty        bool
-	dirtyOps     int
+	mu          sync.RWMutex
+	meta        rangeIndexMeta
+	vrngPath    string
+	mapPath     string
+	partPtrs    []vibejson.CompiledPointer
+	rangePtr    vibejson.CompiledPointer
+	hasRangePtr bool
+	wherePool   *compiledStmtPool
+	rangeIdx    *rangeidx.RangeIndex
+	partIdx     *rangeidx.PartitionedRangeIndex
+	nextDocID   uint64
+	docIDToKey  []string // 1-based docID -> storage key
+	docIDToPart []string // 1-based docID -> partition key (for exclude deletes/updates)
+	keyToDocID  map[string]uint64
+	partBuf     []byte
+	strBuf      []byte
+	overlapBuf  []uint64
+	dirty       bool
+	dirtyOps    int
 }
 
 type rangeRegistry struct {

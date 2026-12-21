@@ -331,4 +331,3 @@ func TestLexSimplexJoinMaterializationAndPlans(t *testing.T) {
 		}
 	}
 }
-

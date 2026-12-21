@@ -56,7 +56,7 @@ func newSharedBarrierFixture(t testing.TB) *sharedBarrierFixture {
 		MemberID: 1, LeaderID: 1, Term: 2, Commit: 7, Applied: 7,
 	}}
 	owner := &Owner{
-		host:    host,
+		host:  host,
 		state: ownerRunning, ingress: make(chan ownerRequest, 16), done: make(chan struct{}),
 		members: map[raftmember.GroupKey]ownerMember{group: {
 			identity:   raftmember.RuntimeIdentity{Group: group, AllocationGeneration: 1, MemberID: 1, StoreID: [16]byte{1}, NodeIncarnation: 1},

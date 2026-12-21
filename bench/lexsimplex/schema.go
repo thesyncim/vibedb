@@ -837,7 +837,7 @@ func LexSimplexPG16ProbeCatalog() []ProbeCase {
 		},
 		{
 			ID: "q-unnest-multi-arg", Category: CatQuery, Name: "Query: Multi-argument unnest(arr1, arr2) AS u(tok, expr)",
-			SQL:      `SELECT u.tok, u.expr FROM unnest(ARRAY['sinal','promessa'], ARRAY['sinal:*','promess:*']) AS u(tok, expr)`,
+			SQL: `SELECT u.tok, u.expr FROM unnest(ARRAY['sinal','promessa'], ARRAY['sinal:*','promess:*']) AS u(tok, expr)`,
 		},
 		{
 			ID: "q-array-containment", Category: CatQuery, Name: "Query: Array containment (cited_articles @> ARRAY['CC:art_442'])",
@@ -854,7 +854,7 @@ func LexSimplexPG16ProbeCatalog() []ProbeCase {
 		},
 		{
 			ID: "q-generate-series", Category: CatQuery, Name: "Query: generate_series(2, 8) set-returning function (word split recovery)",
-			SQL:      `SELECT pos FROM generate_series(2, 8) AS pos`,
+			SQL: `SELECT pos FROM generate_series(2, 8) AS pos`,
 		},
 		{
 			ID: "q-vector-cosine-hnsw", Category: CatQuery, Name: "Query: pgvector cosine distance (<=>) + ::vector cast",

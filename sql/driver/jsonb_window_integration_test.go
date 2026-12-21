@@ -95,7 +95,7 @@ func TestDatabaseSQLJSONBOperatorsAndWindowFunctionsEndToEnd(t *testing.T) {
 		t.Fatalf("window query: %v", err)
 	}
 	type winRow struct {
-		id, uname                                              string
+		id, uname                                             string
 		rn, rnk, drnk, prevAmt, nextAmt, runSum, deptSum, tot int64
 	}
 	var got []winRow

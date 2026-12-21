@@ -69,12 +69,12 @@ func TestConcurrencyOracleBankTransferConservation(t *testing.T) {
 	}
 
 	const (
-		numAccounts     = 8
-		initialBalance  = int64(1000)
-		initialSum      = numAccounts * initialBalance
-		numWorkers      = 10
-		txsPerWorker    = 25
-		numAuditors     = 2
+		numAccounts    = 8
+		initialBalance = int64(1000)
+		initialSum     = numAccounts * initialBalance
+		numWorkers     = 10
+		txsPerWorker   = 25
+		numAuditors    = 2
 	)
 
 	for id := 1; id <= numAccounts; id++ {
@@ -385,13 +385,13 @@ func TestConcurrencyOracleJobQueueSkipLockedStress(t *testing.T) {
 	defer cancel()
 
 	var (
-		mu             sync.Mutex
-		claimedBy      = make(map[int]int, numJobs)
-		deletedCount   atomic.Int64
-		updatedCount   atomic.Int64
-		abortedClaims  atomic.Int64
-		errOnce        sync.Once
-		firstErr       error
+		mu            sync.Mutex
+		claimedBy     = make(map[int]int, numJobs)
+		deletedCount  atomic.Int64
+		updatedCount  atomic.Int64
+		abortedClaims atomic.Int64
+		errOnce       sync.Once
+		firstErr      error
 	)
 	recordErr := func(err error) {
 		errOnce.Do(func() {

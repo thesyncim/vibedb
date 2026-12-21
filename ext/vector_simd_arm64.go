@@ -125,13 +125,13 @@ func innerProductF32NEON(a, b []float32) float64 {
 	acc3 := archsimd.BroadcastFloat32x4(0)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		acc0 = archsimd.LoadFloat32x4(a[i : i+4]).MulAdd(archsimd.LoadFloat32x4(b[i : i+4]), acc0)
-		acc1 = archsimd.LoadFloat32x4(a[i+4 : i+8]).MulAdd(archsimd.LoadFloat32x4(b[i+4 : i+8]), acc1)
-		acc2 = archsimd.LoadFloat32x4(a[i+8 : i+12]).MulAdd(archsimd.LoadFloat32x4(b[i+8 : i+12]), acc2)
-		acc3 = archsimd.LoadFloat32x4(a[i+12 : i+16]).MulAdd(archsimd.LoadFloat32x4(b[i+12 : i+16]), acc3)
+		acc0 = archsimd.LoadFloat32x4(a[i:i+4]).MulAdd(archsimd.LoadFloat32x4(b[i:i+4]), acc0)
+		acc1 = archsimd.LoadFloat32x4(a[i+4:i+8]).MulAdd(archsimd.LoadFloat32x4(b[i+4:i+8]), acc1)
+		acc2 = archsimd.LoadFloat32x4(a[i+8:i+12]).MulAdd(archsimd.LoadFloat32x4(b[i+8:i+12]), acc2)
+		acc3 = archsimd.LoadFloat32x4(a[i+12:i+16]).MulAdd(archsimd.LoadFloat32x4(b[i+12:i+16]), acc3)
 	}
 	for ; i+4 <= n; i += 4 {
-		acc0 = archsimd.LoadFloat32x4(a[i : i+4]).MulAdd(archsimd.LoadFloat32x4(b[i : i+4]), acc0)
+		acc0 = archsimd.LoadFloat32x4(a[i:i+4]).MulAdd(archsimd.LoadFloat32x4(b[i:i+4]), acc0)
 	}
 	sum := sumF32x4ToF64(acc0) + sumF32x4ToF64(acc1) + sumF32x4ToF64(acc2) + sumF32x4ToF64(acc3)
 	for ; i < n; i++ {
@@ -281,11 +281,11 @@ func innerProductF64NEON(a, b []float64) float64 {
 	acc1 := archsimd.BroadcastFloat64x2(0)
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		acc0 = archsimd.LoadFloat64x2(a[i : i+2]).MulAdd(archsimd.LoadFloat64x2(b[i : i+2]), acc0)
-		acc1 = archsimd.LoadFloat64x2(a[i+2 : i+4]).MulAdd(archsimd.LoadFloat64x2(b[i+2 : i+4]), acc1)
+		acc0 = archsimd.LoadFloat64x2(a[i:i+2]).MulAdd(archsimd.LoadFloat64x2(b[i:i+2]), acc0)
+		acc1 = archsimd.LoadFloat64x2(a[i+2:i+4]).MulAdd(archsimd.LoadFloat64x2(b[i+2:i+4]), acc1)
 	}
 	for ; i+2 <= n; i += 2 {
-		acc0 = archsimd.LoadFloat64x2(a[i : i+2]).MulAdd(archsimd.LoadFloat64x2(b[i : i+2]), acc0)
+		acc0 = archsimd.LoadFloat64x2(a[i:i+2]).MulAdd(archsimd.LoadFloat64x2(b[i:i+2]), acc0)
 	}
 	sum := sumF64x2(acc0) + sumF64x2(acc1)
 	for ; i < n; i++ {

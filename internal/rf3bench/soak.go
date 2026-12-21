@@ -38,28 +38,28 @@ var (
 
 // SoakConfig configures a deterministic multi-range RF3 chaos & endurance soak run.
 type SoakConfig struct {
-	Duration           time.Duration `json:"duration"`
-	Warmup             time.Duration `json:"warmup"`
-	InitialRanges      int           `json:"initial_ranges"`
-	MaxRanges          int           `json:"max_ranges"`
-	Workers            int           `json:"workers"`
-	Accounts           int           `json:"accounts"`
-	Customers          int           `json:"customers"`
-	InitialBalance     int64         `json:"initial_balance"`
-	Seed               uint64        `json:"seed"`
-	FaultInterval      time.Duration `json:"fault_interval"`
-	SplitInterval      time.Duration `json:"split_interval"`
-	BackupInterval     time.Duration `json:"backup_interval"`
-	InvariantInterval  time.Duration `json:"invariant_interval"`
-	SampleInterval     time.Duration `json:"sample_interval"`
-	RecoveryTimeout    time.Duration `json:"recovery_timeout"`
-	MaxGoroutineGrowth int           `json:"max_goroutine_growth"`
-	MaxHeapGrowthBytes uint64        `json:"max_heap_growth_bytes"`
+	Duration             time.Duration `json:"duration"`
+	Warmup               time.Duration `json:"warmup"`
+	InitialRanges        int           `json:"initial_ranges"`
+	MaxRanges            int           `json:"max_ranges"`
+	Workers              int           `json:"workers"`
+	Accounts             int           `json:"accounts"`
+	Customers            int           `json:"customers"`
+	InitialBalance       int64         `json:"initial_balance"`
+	Seed                 uint64        `json:"seed"`
+	FaultInterval        time.Duration `json:"fault_interval"`
+	SplitInterval        time.Duration `json:"split_interval"`
+	BackupInterval       time.Duration `json:"backup_interval"`
+	InvariantInterval    time.Duration `json:"invariant_interval"`
+	SampleInterval       time.Duration `json:"sample_interval"`
+	RecoveryTimeout      time.Duration `json:"recovery_timeout"`
+	MaxGoroutineGrowth   int           `json:"max_goroutine_growth"`
+	MaxHeapGrowthBytes   uint64        `json:"max_heap_growth_bytes"`
 	MaxDiskGrowthBytes   uint64        `json:"max_disk_growth_bytes"`
 	MaxDiskAmpRatio      float64       `json:"max_disk_amp_ratio,omitempty"`
 	StopAfterFaultEvents int           `json:"stop_after_fault_events,omitempty"`
 	FailFast             bool          `json:"fail_fast"`
-	EnabledFaults      []FaultKind   `json:"enabled_faults"`
+	EnabledFaults        []FaultKind   `json:"enabled_faults"`
 }
 
 // DefaultSoakConfig returns a sane endurance soak configuration.

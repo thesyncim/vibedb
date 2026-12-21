@@ -173,17 +173,17 @@ func dirSizeBytes(root string) int64 {
 }
 
 type loadReport struct {
-	Rows                    int64   `json:"rows"`
-	BatchSize               int     `json:"batch_size"`
-	Method                  string  `json:"method"`
-	ElapsedNS               int64   `json:"elapsed_ns"`
-	RowsPerSec              float64 `json:"rows_per_sec"`
-	DiskBytesAfterLoad      int64   `json:"disk_bytes_after_load"`
-	BytesPerRowAfterLoad    float64 `json:"bytes_per_row_after_load"`
-	DiskBytesAfterSettle    int64   `json:"disk_bytes_after_settle,omitempty"`
-	BytesPerRowAfterSettle  float64 `json:"bytes_per_row_after_settle,omitempty"`
-	SettleElapsedNS         int64   `json:"settle_elapsed_ns,omitempty"`
-	IO                      ioDelta `json:"io"`
+	Rows                   int64   `json:"rows"`
+	BatchSize              int     `json:"batch_size"`
+	Method                 string  `json:"method"`
+	ElapsedNS              int64   `json:"elapsed_ns"`
+	RowsPerSec             float64 `json:"rows_per_sec"`
+	DiskBytesAfterLoad     int64   `json:"disk_bytes_after_load"`
+	BytesPerRowAfterLoad   float64 `json:"bytes_per_row_after_load"`
+	DiskBytesAfterSettle   int64   `json:"disk_bytes_after_settle,omitempty"`
+	BytesPerRowAfterSettle float64 `json:"bytes_per_row_after_settle,omitempty"`
+	SettleElapsedNS        int64   `json:"settle_elapsed_ns,omitempty"`
+	IO                     ioDelta `json:"io"`
 }
 
 type queryReport struct {

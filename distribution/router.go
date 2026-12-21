@@ -12,10 +12,10 @@ import (
 // calls, so it is not safe for concurrent use: use one Router per goroutine. The
 // manifest it reads remains safe to share.
 type Router struct {
-	codec TupleCodec
-	dom   []canonSet // per-ordinal deduplicated finite domains for the chosen prefix
-	combo []Scalar   // current Cartesian combination
-	idx   []int      // Cartesian odometer
+	codec    TupleCodec
+	dom      []canonSet // per-ordinal deduplicated finite domains for the chosen prefix
+	combo    []Scalar   // current Cartesian combination
+	idx      []int      // Cartesian odometer
 	dest     DestinationSet
 	hits     []int // selected shard indices
 	tupleBuf []byte

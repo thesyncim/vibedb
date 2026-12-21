@@ -1509,7 +1509,7 @@ func validNativeTextIdentity(value string) bool {
 }
 
 var (
-	nativeFingerprintDomain           = []byte("vibedb/gateway/native-command\x00")
+	nativeFingerprintDomain       = []byte("vibedb/gateway/native-command\x00")
 	nativeTopologyAuthorityMarker = []byte{byte(replication.CommandAuthorityTopology)}
 )
 

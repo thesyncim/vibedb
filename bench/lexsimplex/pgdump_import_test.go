@@ -31,14 +31,14 @@ import (
 // per-table SHA-256 content hashes, and planted query targets for verifying
 // 100% fidelity after importing a generated PostgreSQL 16 pg_dump.
 type PGDumpManifest struct {
-	RowCounts     map[string]int
-	TableSHA256   map[string]string
-	MaxIDByTable  map[string]int64
-	TotalRows     int
-	TargetDenseID int64
-	TargetDenseQ  string
+	RowCounts      map[string]int
+	TableSHA256    map[string]string
+	MaxIDByTable   map[string]int64
+	TotalRows      int
+	TargetDenseID  int64
+	TargetDenseQ   string
 	TargetSparseID int64
-	TargetSparseQ string
+	TargetSparseQ  string
 }
 
 // GenerateLexSimplexPGDump writes a 100% verbatim PostgreSQL 16 pg_dump file
@@ -89,10 +89,10 @@ func generateLexSimplexPGDump(w io.Writer, cfg ScaleConfig, useInserts bool) (*P
 	numCases := max(10, cfg.Diplomas/2)
 
 	manifest := &PGDumpManifest{
-		RowCounts:     make(map[string]int, 7),
-		TableSHA256:   make(map[string]string, 7),
-		MaxIDByTable:  make(map[string]int64, 4),
-		TargetDenseID: 1,
+		RowCounts:      make(map[string]int, 7),
+		TableSHA256:    make(map[string]string, 7),
+		MaxIDByTable:   make(map[string]int64, 4),
+		TargetDenseID:  1,
 		TargetSparseID: 2,
 	}
 	if cfg.Articles < 2 {

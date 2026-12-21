@@ -66,12 +66,12 @@ func TestPackRoundTripWidths(t *testing.T) {
 // (wide position gaps).
 func sealedCorpusDocs() map[DocID]string {
 	docs := map[DocID]string{
-		1:     "fuji apple juicy red pie",
-		2:     "apple fuji pie",
-		3:     "apple apple apple banana",
-		4:     "lazy dog sleeps all day",
-		5:     "security critical threat level",
-		10000: "sparse apple orchard",
+		1:       "fuji apple juicy red pie",
+		2:       "apple fuji pie",
+		3:       "apple apple apple banana",
+		4:       "lazy dog sleeps all day",
+		5:       "security critical threat level",
+		10000:   "sparse apple orchard",
 		1 << 20: "wider apple gap",
 		1 << 30: "widest apple delta",
 	}
@@ -301,7 +301,7 @@ func benchmarkMatchTerm(b *testing.B, ix *Index, term string) {
 	_ = out
 }
 
-func BenchmarkMatchTermOpen(b *testing.B) { benchmarkMatchTerm(b, sealedBenchIndex(false), "common") }
+func BenchmarkMatchTermOpen(b *testing.B)   { benchmarkMatchTerm(b, sealedBenchIndex(false), "common") }
 func BenchmarkMatchTermSealed(b *testing.B) { benchmarkMatchTerm(b, sealedBenchIndex(true), "common") }
 
 func benchmarkScoreTerm(b *testing.B, ix *Index, term string) {
@@ -329,8 +329,12 @@ func benchmarkScoreTopK(b *testing.B, ix *Index, term string, topK int) {
 	_ = out
 }
 
-func BenchmarkScoreTop10Open(b *testing.B)   { benchmarkScoreTopK(b, sealedBenchIndex(false), "common", 10) }
-func BenchmarkScoreTop10Sealed(b *testing.B) { benchmarkScoreTopK(b, sealedBenchIndex(true), "common", 10) }
+func BenchmarkScoreTop10Open(b *testing.B) {
+	benchmarkScoreTopK(b, sealedBenchIndex(false), "common", 10)
+}
+func BenchmarkScoreTop10Sealed(b *testing.B) {
+	benchmarkScoreTopK(b, sealedBenchIndex(true), "common", 10)
+}
 func BenchmarkScoreTop10_20kOpen(b *testing.B) {
 	benchmarkScoreTopK(b, skewedBenchIndex(false), "common", 10)
 }

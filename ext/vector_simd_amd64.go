@@ -124,11 +124,11 @@ func innerProductF32AVX2(a, b []float32) float64 {
 	acc1 := archsimd.BroadcastFloat32x8(0)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		acc0 = archsimd.LoadFloat32x8(a[i : i+8]).MulAdd(archsimd.LoadFloat32x8(b[i : i+8]), acc0)
-		acc1 = archsimd.LoadFloat32x8(a[i+8 : i+16]).MulAdd(archsimd.LoadFloat32x8(b[i+8 : i+16]), acc1)
+		acc0 = archsimd.LoadFloat32x8(a[i:i+8]).MulAdd(archsimd.LoadFloat32x8(b[i:i+8]), acc0)
+		acc1 = archsimd.LoadFloat32x8(a[i+8:i+16]).MulAdd(archsimd.LoadFloat32x8(b[i+8:i+16]), acc1)
 	}
 	for ; i+8 <= n; i += 8 {
-		acc0 = archsimd.LoadFloat32x8(a[i : i+8]).MulAdd(archsimd.LoadFloat32x8(b[i : i+8]), acc0)
+		acc0 = archsimd.LoadFloat32x8(a[i:i+8]).MulAdd(archsimd.LoadFloat32x8(b[i:i+8]), acc0)
 	}
 	sum := sumF32x8ToF64(acc0) + sumF32x8ToF64(acc1)
 	for ; i < n; i++ {
@@ -278,11 +278,11 @@ func innerProductF64AVX2(a, b []float64) float64 {
 	acc1 := archsimd.BroadcastFloat64x4(0)
 	i := 0
 	for ; i+8 <= n; i += 8 {
-		acc0 = archsimd.LoadFloat64x4(a[i : i+4]).MulAdd(archsimd.LoadFloat64x4(b[i : i+4]), acc0)
-		acc1 = archsimd.LoadFloat64x4(a[i+4 : i+8]).MulAdd(archsimd.LoadFloat64x4(b[i+4 : i+8]), acc1)
+		acc0 = archsimd.LoadFloat64x4(a[i:i+4]).MulAdd(archsimd.LoadFloat64x4(b[i:i+4]), acc0)
+		acc1 = archsimd.LoadFloat64x4(a[i+4:i+8]).MulAdd(archsimd.LoadFloat64x4(b[i+4:i+8]), acc1)
 	}
 	for ; i+4 <= n; i += 4 {
-		acc0 = archsimd.LoadFloat64x4(a[i : i+4]).MulAdd(archsimd.LoadFloat64x4(b[i : i+4]), acc0)
+		acc0 = archsimd.LoadFloat64x4(a[i:i+4]).MulAdd(archsimd.LoadFloat64x4(b[i:i+4]), acc0)
 	}
 	sum := sumF64x4(acc0) + sumF64x4(acc1)
 	for ; i < n; i++ {

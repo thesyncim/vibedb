@@ -3,8 +3,8 @@ package storeio
 import (
 	"bytes"
 	"encoding/binary"
-	"math/bits"
 	"errors"
+	"math/bits"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/benchcorpus"

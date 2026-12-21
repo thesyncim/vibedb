@@ -70,6 +70,17 @@ jobs:
           scope: repository-contracts
       - name: Validate workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+      - name: Reject Go files that gofmt would change
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "${unformatted}" ]; then
+            echo "gofmt -l reports files that are not formatted:" >&2
+            echo "${unformatted}" >&2
+            echo "Run: gofmt -w \$(gofmt -l .)" >&2
+            exit 1
+          fi
       - name: Validate test shard selection
         run: python3 -m unittest discover -s scripts/ci -p '*_test.py'
       - name: Reject stale generated contracts

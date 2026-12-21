@@ -44,7 +44,7 @@ func TestCanonicalTuplePrefixLenFailsClosed(t *testing.T) {
 		{tagString, 'x', 0x00, 0x01}, // invalid escape byte
 		{tagNumber},                  // missing sign byte
 		{tagNumber, 0x99},            // invalid sign byte
-		{tagNumber, 0x30, 0x81, 0x01, 0x01, 0x00}, // leading-zero base-100 pair
+		{tagNumber, 0x30, 0x81, 0x01, 0x01, 0x00},       // leading-zero base-100 pair
 		{tagNumber, 0x30, 0x81, 0x01, 0x0b, 0x01, 0x00}, // trailing-zero base-100 pair
 		{tagNumber, 0x30, 0x81, 0x01, 0x0b},             // unterminated number
 		append(append([]byte(nil), valid...), byte(0xff)),

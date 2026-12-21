@@ -89,12 +89,12 @@ type localTriggerPlan struct {
 	// eventFrames hold the transition rows of each event of a multi-event
 	// statement (an upsert, MERGE) in fixed slots across executions.
 	eventFrames [3]*TransitionAggregates
-	steps        map[string]*stmt
-	ctx          context.Context
-	owner        *stmt
-	callback     triggerEmitter
-	marks        []memoryTriggerTable
-	exception    *triggerExceptionMarks
+	steps       map[string]*stmt
+	ctx         context.Context
+	owner       *stmt
+	callback    triggerEmitter
+	marks       []memoryTriggerTable
+	exception   *triggerExceptionMarks
 }
 
 func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) error {

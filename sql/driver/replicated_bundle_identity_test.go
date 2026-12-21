@@ -217,7 +217,9 @@ func TestBindReplicatedShardStoreBundleIdentityRejectsBeforeMaterialization(t *t
 		{"foreign_shard", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) {
 			i.Binding.Shard += "-foreign"
 		}},
-		{"primary_key", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) { i.UserPrimaryKeys = []string{"/other"} }},
+		{"primary_key", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) {
+			i.UserPrimaryKeys = []string{"/other"}
+		}},
 		{"local_index", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) {
 			i.Relations[0].LocalIndexDigest[0] ^= 1
 		}},

@@ -229,13 +229,13 @@ func TestDecodeRejectsNonCanonicalDigits(t *testing.T) {
 		return append(key, 0)
 	}
 	for _, pairs := range [][]byte{
-		{1},      // pair 00 (leading & trailing zero)
-		{2},      // pair 01 (leading zero)
-		{10},     // pair 09 (leading zero)
-		{1, 11},  // leading pair 00
-		{11, 1},  // trailing pair 00
-		{101},    // pair > 99 (out of base-100 range)
-		{255},    // out of range
+		{1},     // pair 00 (leading & trailing zero)
+		{2},     // pair 01 (leading zero)
+		{10},    // pair 09 (leading zero)
+		{1, 11}, // leading pair 00
+		{11, 1}, // trailing pair 00
+		{101},   // pair > 99 (out of base-100 range)
+		{255},   // out of range
 	} {
 		if _, _, _, err := DecodeComponent(nil, build(pairs...), 0); err == nil {
 			t.Fatalf("accepted non-canonical pairs %v", pairs)

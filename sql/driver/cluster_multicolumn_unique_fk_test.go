@@ -213,9 +213,9 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 					},
 				},
 				ReplicatedShardStore: &ReplicatedShardStoreIdentity{
-					UserTable:      "items",
+					UserTable:       "items",
 					UserPrimaryKeys: []string{"/id"},
-					RelationCount:  1,
+					RelationCount:   1,
 					Relations: []ReplicatedShardRelationIdentity{{
 						Relation: 1,
 						Kind:     ReplicatedShardRelationJSON,
