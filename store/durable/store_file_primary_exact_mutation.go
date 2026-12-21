@@ -612,9 +612,10 @@ func (c *Table) emitAbsoluteExactTermRecord(
 // unionSortedExactDiffTerms lists every term present on either side of a
 // bucket-contribution diff in byte order, so diff emission is deterministic.
 func unionSortedExactDiffTerms(
+	scratch []string,
 	finalTerms, baseTerms map[string]uint16,
 ) []string {
-	union := make([]string, 0, len(finalTerms)+len(baseTerms))
+	union := slices.Grow(scratch[:0], len(finalTerms)+len(baseTerms))
 	for term := range finalTerms {
 		union = append(union, term)
 	}
@@ -843,7 +844,8 @@ func (c *Table) emitExactContributionDiff(
 		if indexID < len(baseByIndex) {
 			baseContrib = baseByIndex[indexID]
 		}
-		for _, term := range unionSortedExactDiffTerms(finalContrib.index, baseContrib.index) {
+		var terms [16]string
+		for _, term := range unionSortedExactDiffTerms(terms[:0], finalContrib.index, baseContrib.index) {
 			finalMasks, _ := finalContrib.lookup(term)
 			baseMasks, _ := baseContrib.lookup(term)
 			for quadrant := uint32(0); quadrant < 4; quadrant++ {

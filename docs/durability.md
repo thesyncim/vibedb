@@ -159,7 +159,10 @@ to include leaf splits in the longer run. Read `bytes/batch` and
 When a new key reaches a full leaf, the writer checks the row count before
 copying records. For a clean index, it stages small changes in reusable
 private buffers during the split. Larger changes and indexes with pending
-writes use the regular write window. Splits can still allocate.
+writes use the regular write window. Split planning and online index
+catch-up sort up to 16 combined old and new term entries in stack storage.
+Larger sets grow on demand. The first regular write to a fresh index
+overlay can still allocate a 512 KiB slab on arm64.
 
 `BenchmarkFileStorePutDurabilitySync` includes worker startup and
 growing write buffers. Each writer reuses its key and document storage.

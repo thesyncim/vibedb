@@ -12,6 +12,13 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
+// Leaf capacity is a normal handoff to split planning. Keep both error
+// identities and the buffered context without formatting each split.
+var (
+	errPrimaryLeafCapacity  = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
+	errBufferedLeafCapacity = fmt.Errorf("prepare buffered compact primary leaf: %w", errPrimaryLeafCapacity)
+)
+
 // filePrimaryPendingParentLimit is the compile-time ceiling for one buffered
 // primary fold. Each table selects a runtime prefix of this bound from its
 // descriptor and resident-byte budgets; keeping the arrays fixed preserves
@@ -1571,6 +1578,9 @@ func (c *Table) cowBufferedPrimaryMutation(
 	)
 	if prepareErr != nil {
 		c.unadmitPrimaryMutationFrames()
+		if prepareErr == errPrimaryLeafCapacity {
+			return storeio.PageRef{}, false, false, errBufferedLeafCapacity
+		}
 		return storeio.PageRef{}, false, false, fmt.Errorf(
 			"prepare buffered compact primary leaf: %w", prepareErr,
 		)
@@ -3509,10 +3519,7 @@ rebuild:
 		}
 		if count >= rowLimit {
 			c.primaryLeafSplitRequired.Add(1)
-			return nil, 0, 0, errors.Join(
-				ErrPrimaryLeafSplitRequired,
-				storeio.ErrCommonPrimaryLeafFull,
-			)
+			return nil, 0, 0, errPrimaryLeafCapacity
 		}
 		count++
 	}
@@ -3561,10 +3568,7 @@ rebuild:
 	)
 	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 		c.primaryLeafSplitRequired.Add(1)
-		return nil, 0, 0, errors.Join(
-			ErrPrimaryLeafSplitRequired,
-			storeio.ErrCommonPrimaryLeafFull,
-		)
+		return nil, 0, 0, errPrimaryLeafCapacity
 	}
 	if err != nil {
 		return nil, 0, 0, err

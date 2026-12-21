@@ -405,7 +405,8 @@ func (e *onlineIndexDeltaEmitter) terms(
 	epoch *primaryExactEpoch, change *onlineIndexBucketChange, resume bool,
 ) bool {
 	at := 0
-	for _, term := range unionSortedExactDiffTerms(change.after.terms, change.before.terms) {
+	var terms [16]string
+	for _, term := range unionSortedExactDiffTerms(terms[:0], change.after.terms, change.before.terms) {
 		var before, after [4]uint64
 		if id, ok := change.before.terms[term]; ok {
 			before = change.before.termMasks[id]
