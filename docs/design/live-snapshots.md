@@ -549,7 +549,10 @@ copy of the frame.
 When one table exceeds the journal window, the publisher divides the
 backlog into record-aligned entries in the same frame. It fills a 64 KiB
 block at a time. A larger record gets its own entry and may require a
-larger read buffer. Change callbacks can see several batches for one
+larger read buffer. Replay reuses that buffer across records in the
+window. Buffers up to 1 MiB can return to the shared split pool.
+Larger buffers are released at the end of the window. Cold or concurrent
+replays can still allocate. Change callbacks can see several batches for one
 table in WAL order. Apply repeated keys in that order and keep the result
 private until the complete frame succeeds.
 

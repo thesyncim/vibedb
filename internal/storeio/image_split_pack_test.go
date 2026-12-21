@@ -559,7 +559,13 @@ func TestSplitSizingAndVerification(t *testing.T) {
 	}
 }
 
-func BenchmarkMixedSplitSizing(b *testing.B) {
+func BenchmarkMixedSplitSizing(b *testing.B) { benchmarkMixedSplit(b, false, false, false) }
+func BenchmarkMixedSplitReplay(b *testing.B) {
+	b.Run("same", func(b *testing.B) { benchmarkMixedSplit(b, true, false, false) })
+	b.Run("translated", func(b *testing.B) { benchmarkMixedSplit(b, true, true, false) })
+	b.Run("file", func(b *testing.B) { benchmarkMixedSplit(b, true, true, true) })
+}
+func benchmarkMixedSplit(b *testing.B, replay, translated, file bool) {
 	r, p, _ := imageBatchFixture(b, 1)
 	s := new(ImageSplit)
 	defer s.Close()
@@ -577,25 +583,83 @@ func BenchmarkMixedSplitSizing(b *testing.B) {
 	if err := r.Sync(false); err != nil {
 		b.Fatal(err)
 	}
-	g := r.LiveEndGeneration()
-	s.Capture(r, g)
-	if err := r.Recycle(g+1, false); err != nil {
-		b.Fatal(err)
+	if !file {
+		g := r.LiveEndGeneration()
+		s.Capture(r, g)
+		if err := r.Recycle(g+1, false); err != nil {
+			b.Fatal(err)
+		}
+		s.Confirm(r, g+1)
 	}
-	s.Confirm(r, g+1)
+	dst := p
+	if translated {
+		dst.Generation++
+	}
 	var d ImageDelta
 	sink := SplitOutput{Write: func([]byte) error { return nil }}
-	end, err := s.AppendTo(&d, r, "items", p, p, TxnMarkerHeader{}, &sink)
+	end, err := s.AppendTo(&d, r, "items", p, dst, TxnMarkerHeader{}, &sink)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
 		var measure SplitOutput
-		next, err := s.AppendTo(&d, r, "items", p, p, TxnMarkerHeader{}, &measure)
+		if replay {
+			measure.Write = sink.Write
+		}
+		next, err := s.AppendTo(&d, r, "items", p, dst, TxnMarkerHeader{}, &measure)
 		if err != nil || next != end || measure.Size != sink.Size {
 			b.Fatal(next, err, measure.Size, sink.Size)
 		}
 	}
 	b.ReportMetric(float64(sink.Size), "WAL-B/op")
+}
+
+func TestWideSplitRetry(t *testing.T) {
+	r, p, _ := imageBatchFixture(t, 1)
+	s := new(ImageSplit)
+	defer s.Close()
+	s.Acknowledge(p)
+	for _, n := range []int{72, 1, 160, 1, 94} {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: bytes.Repeat([]byte{byte(n)}, n<<10)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	run := func(translate, fail bool) []byte {
+		t.Helper()
+		dst := p
+		if translate {
+			dst.Generation++
+		}
+		var d ImageDelta
+		var got []byte
+		out := SplitOutput{Write: func(raw []byte) error {
+			if fail && len(raw) > imageBlock {
+				clear(raw)
+				return os.ErrClosed
+			}
+			got = append(got, raw...)
+			return nil
+		}}
+		_, err := s.AppendTo(&d, r, "items", p, dst, TxnMarkerHeader{}, &out)
+		if fail && err != os.ErrClosed || !fail && err != nil {
+			t.Fatalf("fail=%v error=%v", fail, err)
+		}
+		return got
+	}
+	plain, translated := run(false, false), run(true, false)
+	g := r.LiveEndGeneration()
+	s.Capture(r, g)
+	if err := r.Recycle(g+1, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Confirm(r, g+1)
+	run(false, true)
+	run(true, true)
+	if !bytes.Equal(plain, run(false, false)) || !bytes.Equal(translated, run(true, false)) {
+		t.Fatal("retry changed journal bytes")
+	}
 }

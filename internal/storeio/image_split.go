@@ -69,6 +69,10 @@ func borrowSplit(size, capacity, limit int) []byte {
 func (s *ImageSplit) dropRaw() {
 	raw := s.raw
 	s.raw = nil
+	releaseSplit(raw)
+}
+
+func releaseSplit(raw []byte) {
 	if cap(raw) == len(firstRecords{}) {
 		smallRecords.Release((*firstRecords)(raw[:cap(raw)]))
 		return
@@ -759,13 +763,23 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 			}
 		}
 	}
+	// One private buffer serves all wide records in the window. File
+	// reads and retained-memory translation never share a source.
+	var wide splitRecordBuffer
+	defer wide.release()
 	for at := uint64(0); at < stream.capacity; {
-		raw, err := stream.imageRecord(at, dst.Header.SectorSize, base)
+		raw, err := stream.imageRecordWithBuffer(at, dst.Header.SectorSize, base, &wide)
 		if err != nil {
 			return err
 		}
-		if file == nil && scratch == nil {
-			raw = append(a.s.read[:0], raw...)
+		if file == nil && scratch == nil && (source != dst.Generation || (output != nil && len(raw) > imageBlock-21-len(a.name))) {
+			// Translation writes the generation and checksum. Also isolate
+			// oversized bodies passed directly to the sink.
+			buf := a.s.read[:]
+			if len(raw) > len(buf) {
+				buf = wide.reserve(len(raw))
+			}
+			raw = append(buf[:0], raw...)
 		}
 		// Appending the previous block may have moved the marker.
 		if b.decisions.raw != nil {
@@ -884,4 +898,25 @@ func (b *splitBindings) translate(h RecoveryJournalHeader, rec RecoveryRecord, g
 		}
 	}
 	return false
+}
+
+// splitRecordBuffer borrows the existing large split slot. Exceptional
+// records above the retention budget live only for this replay window.
+type splitRecordBuffer []byte
+
+func (b *splitRecordBuffer) reserve(n int) []byte {
+	if cap(*b) < n {
+		if n > splitRetentionBytes {
+			*b = make([]byte, n)
+		} else {
+			*b = borrowSplit(n, n, splitRetentionBytes)
+		}
+	}
+	return (*b)[:n]
+}
+
+func (b *splitRecordBuffer) release() {
+	if cap(*b) > 0 && cap(*b) <= splitRetentionBytes {
+		releaseSplit(*b)
+	}
 }
