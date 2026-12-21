@@ -1040,6 +1040,9 @@ func encodeCommonPrimaryUnifiedLeaf(
 		!logicalOK || !commonPrimaryLeafValidateBounds(bounds) {
 		return nil, fmt.Errorf("%w: unified leaf identity/class/bounds", ErrInvalidWrite)
 	}
+	if stampedPrimaryRecords(records) {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidWrite, ErrPrimaryLeafStampUnsupported)
+	}
 	if extent == CommonPrimaryLeafNarrowBytes &&
 		len(records) > unifiedNarrowExtentMaxRows {
 		return nil, fmt.Errorf("%w: unified 4 KiB checkpoint bound", ErrInvalidWrite)

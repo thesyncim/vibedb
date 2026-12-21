@@ -22,7 +22,7 @@ import (
 func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 	replacements []CommonPrimaryUnifiedReplacement,
 ) (payload int, ok bool, err error) {
-	if v == nil || len(v.payload) == 0 || len(replacements) == 0 ||
+	if v == nil || v.stamped || len(v.payload) == 0 || len(replacements) == 0 ||
 		v.shapeCount == 0 {
 		return 0, false, nil
 	}
@@ -163,7 +163,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	slot uint8,
 	patch CommonPrimaryUnifiedScalarPatch,
 ) (shape, hole int, ok bool, err error) {
-	if v == nil || len(key) == 0 || !patch.valid() {
+	if v == nil || v.stamped || len(key) == 0 || !patch.valid() {
 		return 0, 0, false, nil
 	}
 	rank, found := v.FindKey(key)

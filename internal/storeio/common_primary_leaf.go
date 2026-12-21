@@ -162,7 +162,43 @@ type CommonPrimaryLeafRecord struct {
 	Slot  uint8
 	Key   []byte
 	Value CommonPrimaryLeafValue
+	// Stamp is the row's version, or zero for an unversioned row. Only the
+	// compact stripe stores stamps; every other leaf class refuses a
+	// stamped record rather than drop its version.
+	Stamp RowStamp
 }
+
+// RowStamp is the version of one stored row: the hybrid-logical commit clock
+// of the replicated entry that last wrote it. The zero stamp means the row
+// carries no version. A stamped compact stripe stores every row's stamp as
+// fixed-width deltas from the leaf's smallest wall time and logical counter,
+// so a leaf of rows written together costs a few bits per row and one row's
+// stamp is read in O(1) without decoding its neighbours.
+type RowStamp struct {
+	Wall    int64
+	Logical int32
+}
+
+// ErrPrimaryLeafStampUnsupported refuses a stamped record in a leaf class
+// that stores no stamps.
+var ErrPrimaryLeafStampUnsupported = errors.New("storeio: primary leaf class stores no row stamps")
+
+// stampedPrimaryRecords reports whether any record carries a stamp.
+func stampedPrimaryRecords(records []CommonPrimaryLeafRecord) bool {
+	for i := range records {
+		if !records[i].Stamp.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+// IsZero reports whether s is the absent stamp.
+func (s RowStamp) IsZero() bool { return s.Wall == 0 && s.Logical == 0 }
+
+// valid reports whether s is a storable stamp: zero, or a non-negative wall
+// time and logical counter with at least one of them set.
+func (s RowStamp) valid() bool { return s.Wall >= 0 && s.Logical >= 0 }
 
 // CommonPrimaryLeafRow is one key/value pair yielded by iteration, without the
 // stable slot readers do not need. Both fields borrow the page image.
@@ -572,6 +608,9 @@ func EncodeCommonPrimaryLeaf(
 		seed == ([16]byte{}) || len(records) > class.slots() || !logicalOK ||
 		!commonPrimaryLeafValidateBounds(bounds) {
 		return nil, fmt.Errorf("%w: primary leaf identity/class/bounds", ErrInvalidWrite)
+	}
+	if stampedPrimaryRecords(records) {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidWrite, ErrPrimaryLeafStampUnsupported)
 	}
 	layout := commonPrimaryLeafLayoutFor(class, len(records), extent)
 	heapEnd := layout.heapStart
