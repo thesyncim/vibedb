@@ -141,7 +141,11 @@ func newTableResources(
 	refsAt, _, bOK := layout.appendRegion(retireScratchCapacity, unsafe.Sizeof(storeio.PageRef{}), unsafe.Alignof(storeio.PageRef{}))
 	editsAt, _, cOK := layout.appendRegion(options.maxTransactionPages, unsafe.Sizeof(storeio.ReuseEdit{}), unsafe.Alignof(storeio.ReuseEdit{}))
 	deltasAt, _, dOK := layout.appendRegion(deltaCount, unsafe.Sizeof(storeio.FreeDelta{}), unsafe.Alignof(storeio.FreeDelta{}))
-	if !ok || !deltaOK || !aOK || !bOK || !cOK || !dOK || layout.bytes > math.MaxInt {
+	// Leaf rendering, raw mutation and compact encoding overlap. Reserve
+	// disjoint byte ranges in the writer arena and leave unused pages cold.
+	const leafExtent = storeio.CommonPrimaryLeafMaxExtentBytes
+	leafAt, _, leafOK := layout.appendRegion(3*leafExtent, 1, 64)
+	if !ok || !deltaOK || !aOK || !bOK || !cOK || !dOK || !leafOK || layout.bytes > math.MaxInt {
 		_ = leases.Close()
 		_ = cache.Close()
 		if readFile != file {
@@ -203,6 +207,7 @@ func newTableResources(
 		}
 		return nil, err
 	}
+	leafStorage := fileFreeScratchSlice[byte](reusableBlock.Bytes(), leafAt, 3*leafExtent)
 	var ownedRead *os.File
 	if readFile != file {
 		ownedRead = readFile
@@ -304,13 +309,15 @@ func newTableResources(
 		leases: leases, readEpochs: readEpochs, reclaimer: reclaimer,
 		// A fold retires the whole superseded chain on top of the commit's own
 		// retirements, so the scratch reserves both.
-		retireScratch:    fileFreeScratchSlice[storeio.FreeExtent](reusableBlock.Bytes(), retireAt, uintptr(retireScratchCapacity))[:0],
-		retireRefScratch: fileFreeScratchSlice[storeio.PageRef](reusableBlock.Bytes(), refsAt, uintptr(retireScratchCapacity))[:0],
-		reusable:         reusableArena[:0],
-		reuseJournal:     fileFreeScratchSlice[storeio.ReuseEdit](reusableBlock.Bytes(), editsAt, uintptr(options.maxTransactionPages))[:0],
-		reusableBlock:    reusableBlock,
-		freeExtentMaxima: freeExtentMaxima,
-		pageValidator:    pageValidator,
+		retireScratch:              fileFreeScratchSlice[storeio.FreeExtent](reusableBlock.Bytes(), retireAt, uintptr(retireScratchCapacity))[:0],
+		retireRefScratch:           fileFreeScratchSlice[storeio.PageRef](reusableBlock.Bytes(), refsAt, uintptr(retireScratchCapacity))[:0],
+		reusable:                   reusableArena[:0],
+		reuseJournal:               fileFreeScratchSlice[storeio.ReuseEdit](reusableBlock.Bytes(), editsAt, uintptr(options.maxTransactionPages))[:0],
+		reusableBlock:              reusableBlock,
+		primaryLeafScratch:         leafStorage[:leafExtent:leafExtent],
+		primaryLeafMutationScratch: storeio.NewPrimaryLeafMutationScratchIn(leafStorage[leafExtent:]),
+		freeExtentMaxima:           freeExtentMaxima,
+		pageValidator:              pageValidator,
 
 		freeSegments:    make([]storeio.FreeSegment, 0, maxFreeSegments),
 		freeNewSegments: make([]storeio.FreeSegment, 0, maxFreeSegments),

@@ -791,13 +791,6 @@ func withOpenedPrimaryCatalogNode(
 // path (publishing an empty primary root), so both reach an identically wired
 // table. The writer must be held and the table not yet reachable.
 func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
-	// Structural mutation renders compact VCS1 into an owned raw workspace before
-	// re-encoding compact VCS1. Large inline rows can require the full 64 KiB
-	// transient extent, so the retained scratch covers that ceiling.
-	c.primaryLeafScratch = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
-	c.primaryLeafMutationScratch = storeio.NewPrimaryLeafMutationScratch(
-		storeio.CommonPrimaryLeafMaxExtentBytes,
-	)
 	c.primaryUnifiedBuilder = storeio.NewUnifiedPrimaryLeafBuilder()
 	if err := c.primaryUnifiedBuilder.SetOpaqueValues(
 		c.options.OpaqueValues,

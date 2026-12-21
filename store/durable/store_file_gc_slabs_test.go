@@ -782,3 +782,16 @@ func TestExactRecordGrowthAndReuse(t *testing.T) {
 		t.Fatal("retained tails")
 	}
 }
+
+func TestPrimaryLeafWorkspaceClose(t *testing.T) {
+	c, _ := openBatchTable(t, Options{Durability: DurabilitySync})
+	if cap(c.primaryLeafScratch) != storeio.CommonPrimaryLeafMaxExtentBytes || c.primaryLeafMutationScratch == nil {
+		t.Fatal("missing leaf storage")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c.primaryLeafScratch != nil || c.primaryLeafMutationScratch != nil || c.primaryNativeFoldContexts != nil || c.reusableBlock != nil {
+		t.Fatal("retained leaf workspace after close")
+	}
+}

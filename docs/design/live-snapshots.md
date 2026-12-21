@@ -289,6 +289,11 @@ Compare catalog recovery for the same 16 standalone writes with
 `go test ./store/durable -run '^$' -bench '^BenchmarkPublisherReplayWindow$' -benchmem -benchtime=20x`.
 The benchmark times opening and replay, including durability barriers.
 It excludes SQL startup, retention index lookup, setup and teardown.
+On systems with memory mapping, each durable table reserves 192 KiB in
+its existing writer arena for decoding, editing and encoding leaves.
+The operating system backs those pages as replay touches them. Go's
+`B/op` excludes mapped memory. Measure process RSS separately to assess
+the cost of reopening many tables.
 
 #### When recovery recycles the journal
 

@@ -17,11 +17,22 @@ func NewPrimaryLeafMutationScratch(maxExtent int) *PrimaryLeafMutationScratch {
 	if maxExtent < CommonPrimaryLeafWideBytes {
 		maxExtent = CommonPrimaryLeafWideBytes
 	}
+	return NewPrimaryLeafMutationScratchIn(make([]byte, 2*maxExtent))
+}
+
+// NewPrimaryLeafMutationScratchIn borrows two equally sized buffers until
+// the last rendered view is released. Decoding can grow the first buffer
+// without writing into the page being assembled in the second.
+func NewPrimaryLeafMutationScratchIn(storage []byte) *PrimaryLeafMutationScratch {
+	maxExtent := len(storage) / 2
+	if maxExtent < CommonPrimaryLeafWideBytes || len(storage)%2 != 0 {
+		panic("storeio: invalid primary mutation workspace")
+	}
 	// Only the largest stripes need the full row budget. Keep a wide leaf
 	// ready and grow to the high-water mark of the stripes actually edited.
 	s := &PrimaryLeafMutationScratch{
-		heap: make([]byte, 0, maxExtent),
-		page: make([]byte, maxExtent),
+		heap: storage[:0:maxExtent],
+		page: storage[maxExtent:len(storage):len(storage)],
 	}
 	s.grow(CommonPrimaryLeafWideSlots)
 	return s
