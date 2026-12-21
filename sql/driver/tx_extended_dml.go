@@ -103,13 +103,11 @@ func (t *tx) isSecondaryUniqueConflictTarget(source string, tree *sqlast.InsertS
 	return err == nil && idx != nil
 }
 
-// prepareTxExtendedMutation begins an extended mutation. A mutation whose
-// filter also reads temporary tables passes temporary; those relations are
-// outside the transaction view.
+// prepareTxExtendedMutation begins an extended mutation. Temporary tables
+// the statement reads are outside the transaction view.
 func (t *tx) prepareTxExtendedMutation(
 	ctx context.Context,
 	prepared *stmt,
-	temporary bool,
 ) (string, *txTable, error) {
 	statement := prepared.mutation
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
@@ -131,10 +129,7 @@ func (t *tx) prepareTxExtendedMutation(
 	if err := t.validateViewTableTarget(statement.Tree()); err != nil {
 		return "", nil, err
 	}
-	dependencies := prepared.dependencies
-	if temporary {
-		dependencies = t.conn.durableDependencies(dependencies)
-	}
+	dependencies := t.conn.durableDependencies(prepared.dependencies)
 	if err := t.beginMutationStatementOver(ctx, statement, prepared, dependencies); err != nil {
 		return "", nil, err
 	}
@@ -195,7 +190,7 @@ func (t *tx) execTxJoinMutation(
 	rows joinedRows,
 ) (_ sqldriver.Result, resultErr error) {
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
-	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared, rows != nil)
+	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared)
 	if err != nil {
 		return nil, err
 	}
@@ -417,7 +412,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 	returned *query.Cursor,
 ) (_ sqldriver.Result, resultErr error) {
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
-	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared, false)
+	tableName, state, err := t.prepareTxExtendedMutation(ctx, prepared)
 	if err != nil {
 		return nil, err
 	}

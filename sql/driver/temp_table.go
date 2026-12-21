@@ -2693,6 +2693,50 @@ func (c *conn) execInsertTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
+	limits := tempMutationLimits()
+	seqProv := c.activeSeqProvider()
+
+	// Name resolution and conflict-action checks precede every trigger, as
+	// PostgreSQL resolves them while planning.
+	var arbiter compiledUniqueIndex
+	target, targetErr := resolveInsertConflictTarget(s.mutation.SQL(), tree, tbl.meta)
+	if targetErr != nil {
+		return nil, targetErr
+	}
+	if target != nil {
+		var err error
+		arbiter, err = compileSingleUniqueIndex(target)
+		if err != nil {
+			return nil, err
+		}
+	} else if tbl.syntheticPK && (tree.ConflictTarget != nil || len(tree.ConflictTargets) > 0) {
+		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a declared key")
+	}
+	conflictUpdate := tree.OnConflictUpdate
+	if conflictUpdate != nil {
+		if err := validateUpsertConflictAction(
+			tbl.name, mutationTargetRelation(tree.Table, tree.Alias), tbl.meta, conflictUpdate,
+		); err != nil {
+			return nil, err
+		}
+		if err := validateColumnAssignmentBindings(conflictUpdate.Assignments, args); err != nil {
+			return nil, err
+		}
+		if err := s.mutation.ValidateConflictUpdateExpressionBindings(args); err != nil {
+			return nil, err
+		}
+	}
+	// The query reads the tables as the statement found them. Writes by a
+	// BEFORE STATEMENT trigger, which runs before the scan, stay invisible
+	// to it, as in PostgreSQL.
+	var source query.Source
+	if s.insertSource != nil {
+		var err error
+		if source, err = c.snapshotInsertSource(ctx, s.insertSource); err != nil {
+			return nil, err
+		}
+	}
+
 	c.temps.beforeWrite()
 	actions := hasTriggerActions(tbl.meta)
 	var triggers dmlTriggers
@@ -2716,42 +2760,10 @@ func (c *conn) execInsertTemp(
 		if err := triggers.fireBefore(ctx); err != nil {
 			return nil, err
 		}
-	}
-	limits := tempMutationLimits()
-	seqProv := c.activeSeqProvider()
-
-	var arbiter compiledUniqueIndex
-	target, targetErr := resolveInsertConflictTarget(s.mutation.SQL(), tree, tbl.meta)
-	if targetErr != nil {
-		return nil, targetErr
-	}
-	if target != nil {
-		var err error
-		arbiter, err = compileSingleUniqueIndex(target)
-		if err != nil {
-			return nil, err
-		}
-	} else if tbl.syntheticPK && (tree.ConflictTarget != nil || len(tree.ConflictTargets) > 0) {
-		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a declared key")
-	}
-	conflictUpdate := tree.OnConflictUpdate
-	if s.insertSource != nil && conflictUpdate != nil {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			s.mutation.SQL(), tree.Pos,
-			"INSERT ... SELECT ... ON CONFLICT DO UPDATE is not supported for temporary tables",
-		)
-	}
-	if conflictUpdate != nil {
-		if err := validateUpsertConflictAction(
-			tbl.name, mutationTargetRelation(tree.Table, tree.Alias), tbl.meta, conflictUpdate,
-		); err != nil {
-			return nil, err
-		}
-		if err := validateColumnAssignmentBindings(conflictUpdate.Assignments, args); err != nil {
-			return nil, err
-		}
-		if err := s.mutation.ValidateConflictUpdateExpressionBindings(args); err != nil {
-			return nil, err
+		// A BEFORE STATEMENT action may have written this table and
+		// published a new version of it.
+		if tbl, _, _ = c.temps.lookup(tree.Table); tbl == nil {
+			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 		}
 	}
 
@@ -2768,22 +2780,6 @@ func (c *conn) execInsertTemp(
 	// Collect candidate documents from either INSERT ... SELECT or VALUES.
 	var candidateDocs [][]byte
 	if s.insertSource != nil {
-		deps := s.insertSource.dependencies
-		if len(deps) == 0 && s.insertSource.tree != nil {
-			deps = selectExecutablePhysicalDependencies(s.insertSource.tree)
-		}
-		memDB, err := c.buildMixedStoreDB(ctx, deps, "")
-		if err != nil {
-			return nil, err
-		}
-		driving := s.insertSource.statement.Table()
-		if driving == "" && len(deps) > 0 {
-			driving = deps[0].name
-		}
-		var source query.Source
-		if len(deps) > 0 {
-			source = query.FromDatabase(memDB.Snapshot(), driving)
-		}
 		srcArgs := args
 		if n := s.insertSource.statement.NumParams(); len(srcArgs) > n {
 			srcArgs = srcArgs[:n]
@@ -3672,6 +3668,33 @@ func (c *conn) matchTempFilterKeys(
 
 // --- Hybrid DML in Embedded sql/driver (permanent target + temp source) ------
 
+// snapshotInsertSource captures the tables an INSERT ... SELECT reads from
+// temporary tables, beside the transaction view of the durable ones. The
+// returned source keeps that state while the statement's own triggers write.
+func (c *conn) snapshotInsertSource(ctx context.Context, plan *insertSelectPlan) (query.Source, error) {
+	deps := plan.dependencies
+	if len(deps) == 0 && plan.tree != nil {
+		deps = selectExecutablePhysicalDependencies(plan.tree)
+	}
+	if len(deps) == 0 {
+		return query.Source{}, nil
+	}
+	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	if err != nil {
+		return query.Source{}, err
+	}
+	driving := plan.statement.Table()
+	if driving == "" {
+		driving = deps[0].name
+	}
+	return query.FromDatabase(memDB.Snapshot(), driving), nil
+}
+
+// execInsertPermFromTemp runs an INSERT into a durable table whose query
+// reads temporary tables. It is the durable INSERT ... SELECT in every
+// respect, conflict arbiter, conflict action, triggers and RETURNING
+// included; only the query reads a snapshot taken before the statement's
+// BEFORE STATEMENT triggers fire.
 func (c *conn) execInsertPermFromTemp(
 	ctx context.Context,
 	s *stmt,
@@ -3685,120 +3708,46 @@ func (c *conn) execInsertPermFromTemp(
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
-	tree := s.tree.Insert
-	if tree.OnConflictUpdate != nil {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			s.mutation.SQL(), tree.Pos,
-			"INSERT ... SELECT ... ON CONFLICT DO UPDATE from temporary tables is not supported",
-		)
-	}
 	if s.insertSource == nil {
 		return nil, errors.New("vibedb: expected INSERT ... SELECT source")
 	}
-	deps := s.insertSource.dependencies
-	if len(deps) == 0 && s.insertSource.tree != nil {
-		deps = selectExecutablePhysicalDependencies(s.insertSource.tree)
-	}
-	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
-	if err != nil {
-		return nil, err
-	}
-	driving := s.insertSource.statement.Table()
-	if driving == "" && len(deps) > 0 {
-		driving = deps[0].name
-	}
-	var src query.Source
-	if len(deps) > 0 {
-		src = query.FromDatabase(memDB.Snapshot(), driving)
-	}
-	srcArgs := args
-	if n := s.insertSource.statement.NumParams(); len(srcArgs) > n {
-		srcArgs = srcArgs[:n]
-	}
-	srcCur, err := s.insertSource.statement.RunInto(&c.exec, src, srcArgs)
-	if err != nil {
-		return nil, err
-	}
-
-	var docs []any
-	rowIdx := 0
-	for srcCur.Next() {
-		var docBytes []byte
-		if len(s.insertSource.fields) > 0 {
-			docBytes = s.insertSource.appendRow(nil, &srcCur, tempMutationLimits().MaxDocumentBytes)
-		} else {
-			cell := srcCur.Cell(0)
-			if cell.Kind() != query.TypeJSON {
-				return nil, &query.InsertSelectShapeError{
-					Pos: insertSelectOutputPosition(tree), Columns: 1,
-					Type: cell.Kind(), Row: rowIdx,
-				}
-			}
-			docBytes = append([]byte(nil), cell.Payload()...)
-		}
-		docs = append(docs, docBytes)
-		rowIdx++
-	}
-	if len(docs) == 0 {
-		if err := c.fireStatementTriggersAlone(ctx, s, tree.Table, sqlast.TriggerInsert); err != nil {
-			return nil, err
-		}
-		if returning != nil && returned != nil {
-			c.pointDocs.Reset()
-			cur, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-			if err != nil {
-				return nil, err
-			}
-			*returned = cur
-		}
-		return result{affected: 0}, nil
-	}
-
-	// Build a parameterized whole-document INSERT INTO perm VALUES (?), ...
-	var sb strings.Builder
-	sb.WriteString("INSERT INTO ")
-	sb.WriteString(quoteSQLIdent(tree.Table))
-	sb.WriteString(" VALUES ")
-	for i := range docs {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteString("(?)")
-	}
-	if tree.OnConflictDoNothing {
-		sb.WriteString(" ON CONFLICT DO NOTHING")
-	}
-	if returning != nil {
-		// Reconstruct RETURNING clause from original SQL if present.
-		if idx := findSQLReturningClause(s.mutation.SQL()); idx >= 0 {
-			sb.WriteByte(' ')
-			sb.WriteString(strings.TrimSuffix(strings.TrimSpace(s.mutation.SQL()[idx:]), ";"))
-		}
-	}
-
-	insStmt, err := c.prepareContext(ctx, sb.String())
-	if err != nil {
-		return nil, err
-	}
-	defer insStmt.Close()
-
-	if returning != nil {
-		var cur query.Cursor
-		if c.tx != nil {
-			cur, err = c.tx.execPreparedMutationReturningContext(ctx, insStmt, docs)
-		} else {
-			cur, err = c.preparedMutationReturningContext(ctx, insStmt, docs)
-		}
-		if err != nil {
-			return nil, err
-		}
-		*returned = cur
-		return result{affected: int64(len(docs))}, nil
-	}
 	if c.tx != nil {
-		return c.tx.execPreparedMutationContext(ctx, insStmt, docs)
+		return c.execInsertPermFromTempTx(ctx, s, args, returning, returned)
 	}
-	return c.execPreparedMutationContext(ctx, insStmt, docs)
+	tx, err := c.BeginTx(ctx, sqldriver.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.execInsertPermFromTempTx(ctx, s, args, returning, returned)
+	if err != nil {
+		return nil, errors.Join(err, tx.Rollback())
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *conn) execInsertPermFromTempTx(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	source, err := c.snapshotInsertSource(ctx, s.insertSource)
+	if err != nil {
+		return nil, err
+	}
+	plan := s.insertSource
+	prev := plan.snapshot
+	plan.snapshot = &source
+	defer func() { plan.snapshot = prev }()
+	res, handled, err := c.tx.tryExecExtendedMutationCore(ctx, s, args, returning, returned)
+	if !handled {
+		res, err = c.tx.execMutationCore(ctx, s.mutation, args, returning, returned, s)
+	}
+	return res, err
 }
 
 func (c *conn) execPermUpdateWithTempDep(
@@ -4099,63 +4048,6 @@ func rawValueToGoScalar(v vibejson.RawValue) (any, error) {
 		return nil, fmt.Errorf("vibedb: non-scalar primary key value %s", v.Kind())
 	}
 }
-
-func findSQLReturningClause(sqlText string) int {
-	upper := strings.ToUpper(sqlText)
-	depth := 0
-	inSingle, inDouble := false, false
-	for i := 0; i < len(upper); i++ {
-		ch := upper[i]
-		if inSingle {
-			if ch == '\'' {
-				if i+1 < len(upper) && upper[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if ch == '"' {
-				if i+1 < len(upper) && upper[i+1] == '"' {
-					i++
-					continue
-				}
-				inDouble = false
-			}
-			continue
-		}
-		switch ch {
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '(':
-			depth++
-		case ')':
-			if depth > 0 {
-				depth--
-			}
-		default:
-			if depth == 0 && strings.HasPrefix(upper[i:], "RETURNING") {
-				prevOK := i == 0 || !isIdentByte(upper[i-1])
-				after := i + len("RETURNING")
-				nextOK := after >= len(upper) || !isIdentByte(upper[after])
-				if prevOK && nextOK {
-					return i
-				}
-			}
-		}
-	}
-	return -1
-}
-
-func isIdentByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-// --- Standalone In-Memory Temp Session (for cluster gateway) -----------------
 
 // NewTempSession creates an isolated, purely in-memory Session for
 // session-scoped temporary tables with zero disk, lock-file, or Raft overhead.

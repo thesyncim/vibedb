@@ -216,6 +216,13 @@ Every write form fires the target's triggers: `INSERT ... SELECT`,
 a computed expression such as `id % 7 = 1`. A row that several join rows
 select is written once and fires its row triggers once.
 
+In `INSERT ... SELECT`, the `BEFORE` statement triggers run before the
+query, so an error they raise comes first. A query over memory or
+temporary tables reads them as the statement found them, without the
+rows those triggers wrote, as in PostgreSQL. **Known defect:** a query
+over a durable table also sees the rows the `BEFORE` statement triggers
+wrote to it.
+
 `INSERT ... ON CONFLICT DO UPDATE` performs an insert and an update, and
 fires triggers in the same order as PostgreSQL:
 
