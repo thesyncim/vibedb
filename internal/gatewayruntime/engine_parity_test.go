@@ -123,7 +123,9 @@ var engineParityScenarios = []engineParityScenario{
 		},
 		script: engineParityConstraintScript,
 		known: map[string]string{
-			"err-fk-update-parent-key": "a referenced primary-key change is 23503 on memory, 0A000 on file, and XX000 with a routing message on the cluster",
+			"err-fk-update-parent-key":      "a referenced primary-key change is 23503 on memory, 0A000 on file, and XX000 with a routing message on the cluster",
+			"update-unreferenced-key":       "memory moves the row like PostgreSQL; file refuses with 0A000 and the cluster with XX000",
+			"update-unreferenced-key-state": "follows the primary-key update",
 		},
 	},
 	{
@@ -294,6 +296,10 @@ var engineParityConstraintScript = []engineParityStatement{
 	{"err-fk-insert", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o9', 'missing', 1)`},
 	{"err-fk-delete-parent", `DELETE FROM {p}items WHERE id = '{K5}'`},
 	{"err-fk-update-parent-key", `UPDATE {p}items SET id = 'renamed' WHERE id = '{K1}'`},
+	{"pk-move-seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('free-1', 'z', 9)`},
+	{"update-unreferenced-key", `UPDATE {p}items SET id = 'free-2' WHERE id = 'free-1'`},
+	{"update-unreferenced-key-state", `SELECT id FROM {p}items WHERE grp = 'z'`},
+	{"pk-move-cleanup", `DELETE FROM {p}items WHERE grp = 'z'`},
 	{"delete-unreferenced-parent", `DELETE FROM {p}items WHERE id = '{K0}'`},
 	{"err-not-null-order", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o8', '{K1}', NULL)`},
 	{"state-items", `SELECT * FROM {p}items ORDER BY id`},
