@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/splitcapture"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -334,5 +335,66 @@ func TestManifestTransitionFloorRisesAndNeverFalls(t *testing.T) {
 		Index: second, Floor: g,
 	}); err == nil {
 		t.Fatal("a falling floor was prepared")
+	}
+}
+
+// TestManifestTransitionRefusesUnderAnActiveSplitCapture applies a step while
+// a split capture is active. The capture binds the source's schema generation
+// and manifest, so every replica refuses the step deterministically and the
+// bundle, binding and capture stay as they were.
+func TestManifestTransitionRefusesUnderAnActiveSplitCapture(t *testing.T) {
+	f := newCapturedRelationBundleFixture(t)
+	captures := 0
+	f.machine.options.TransitionCaptureFactory = func(SplitCaptureActivation) (TransitionCapture, error) {
+		captures++
+		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}, nil
+	}
+	prototype := commandValue(f.binding, 1)
+	prototype.AuthorityClass = replication.CommandAuthorityTopology
+	prototype.ClientID = id128(99)
+	_, _, epoch := applySessionOpen(t, f.machine, 3, prototype)
+	state := cloneState(f.machine.state)
+	body, err := splitcapture.AppendCommand(nil, splitcapture.Command{
+		Operation: [32]byte{1}, PlanDigest: [32]byte{2}, PartitionerDigest: [32]byte{3},
+		RelationManifestDigest: [32]byte{4}, LineageDigest: [32]byte{5},
+		BindingDigest: SplitCaptureBindingDigest(state.Binding), PriorEntryDigest: state.LastEntryDigest,
+		PriorDataChainDigest: state.DataChainDigest, PriorApplied: state.Applied, PriorTerm: state.LastTerm,
+		SourceGeneration: state.Binding.RouteGeneration, SchemaGeneration: state.Binding.SchemaGeneration,
+		Spec: []byte("portable"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activate := prototype
+	activate.Kind = replication.CommandSplitCaptureActivate
+	activate.ClientEpoch = epoch
+	activate.ClientSequence = 2
+	activate.Batches = nil
+	activate.SplitCaptureActivation = body
+	activate.Fingerprint = sha256.Sum256([]byte("activate"))
+	if _, err := f.machine.ApplyNormal(normalMeta(4), encodeCommand(t, activate)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.machine.SplitCaptureActivation(); !ok || captures != 1 {
+		t.Fatalf("split capture not active: captures=%d", captures)
+	}
+
+	step := manifestStep(t, f.machine, ManifestAddLocalIndex, manifestTestIndex)
+	if err := f.machine.AdmitCommand(step); err == nil {
+		t.Fatal("a step under an active split capture was admitted")
+	}
+	binding, manifest, contract := f.machine.binding, f.machine.manifestDigest, f.machine.applyContract
+	if _, err := f.machine.ApplyNormal(normalMeta(5), step); err != nil {
+		t.Fatalf("refused step poisoned the machine: %v", err)
+	}
+	if f.machine.state.LastKind != RecordTransitionRefused ||
+		f.machine.state.TransitionRefusal.Reason != TransitionRefusedActiveSplit {
+		t.Fatalf("step under split capture = kind %d reason %d", f.machine.state.LastKind, f.machine.state.TransitionRefusal.Reason)
+	}
+	if f.machine.binding != binding || f.machine.manifestDigest != manifest || f.machine.applyContract != contract {
+		t.Fatal("a refused step changed the bundle")
+	}
+	if _, ok := f.machine.SplitCaptureActivation(); !ok || captures != 1 {
+		t.Fatalf("refusal disturbed the split capture: captures=%d", captures)
 	}
 }
