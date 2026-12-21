@@ -291,11 +291,16 @@ those generations and keeps the original bytes for the publisher when
 replay reaches the exact journal tail.
 
 A process recovering with smaller buffers can checkpoint part of a
-multi-entry batch. If the root lands exactly on the first such batch,
-recovery checks each put and delete against that root, one row at a time.
-It keeps the window only if every value matches and every deleted key is
-absent. A mismatch, a value larger than the 64 KiB workspace or a root
-past that batch requires full batch replay and journal recycling.
+multi-entry batch. From the first such batch through the checkpoint,
+recovery compares each put and delete with the root, one row at a time.
+It remembers keys that disagree. A later matching update or delete
+clears the key. For example, if two batches write different values to
+the same key, only the last value must match.
+
+Recovery borrows a 64 KiB buffer only when it finds a disagreement.
+It stores complete keys and reuses the space when all differences clear.
+A remaining difference, a full buffer, a read failure or a value larger
+than the 64 KiB row workspace triggers full replay and journal recycling.
 Conditional transactions and delta batches also use the checkpoint and
 recycle path. A full journal still rotates.
 
@@ -306,7 +311,9 @@ The two `prefix` cases checkpoint the first eight of 16 puts while
 preserving the journal. Compare `prefix-fold` with `prefix-retain` to
 measure the cost of recycling that window. The `batch-fold` and
 `batch-retain` cases checkpoint seven single-entry batches followed by
-one two-entry batch, with eight more batches left to replay.
+one two-entry batch, with eight more batches left to replay. The
+`overlap` cases overwrite the same extra key in each of the first eight
+batches.
 It excludes SQL startup, retention index lookup, setup and teardown.
 On systems with memory mapping, each durable table reserves 192 KiB in
 its existing writer arena for decoding, editing and encoding leaves.

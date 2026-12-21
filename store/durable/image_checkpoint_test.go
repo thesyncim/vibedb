@@ -1,9 +1,11 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/storeio"
+	"fmt"
 	"os"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestColumnarImageCheckpoint(t *testing.T) {
@@ -64,11 +66,12 @@ func TestParkedImageReleasedOnTableClose(t *testing.T) {
 // Compare identical standalone journals. Exclude file creation, writes and
 // teardown so the measurement includes only catalog recovery and its fences.
 func BenchmarkPublisherReplayWindow(b *testing.B) {
-	for _, mode := range []string{"fold", "retain", "prefix-fold", "prefix-retain", "batch-fold", "batch-retain"} {
+	for _, mode := range []string{"fold", "retain", "prefix-fold", "prefix-retain", "batch-fold", "batch-retain", "overlap-fold", "overlap-retain"} {
 		b.Run(mode, func(b *testing.B) {
 			prefix := mode == "prefix-fold" || mode == "prefix-retain"
-			batch := mode == "batch-fold" || mode == "batch-retain"
-			retain := mode == "retain" || mode == "prefix-retain" || mode == "batch-retain"
+			overlap := mode == "overlap-fold" || mode == "overlap-retain"
+			batch := overlap || mode == "batch-fold" || mode == "batch-retain"
+			retain := mode == "overlap-retain" || mode == "retain" || mode == "prefix-retain" || mode == "batch-retain"
 			b.ReportAllocs()
 			for b.Loop() {
 				b.StopTimer()
@@ -93,7 +96,11 @@ func BenchmarkPublisherReplayWindow(b *testing.B) {
 						continue
 					}
 					if err = c.Update(func(w *WriteBatch) error {
-						if batch && i == 7 {
+						if overlap && i < 8 {
+							if err := w.Put([]byte("extra"), []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
+								return err
+							}
+						} else if batch && i == 7 {
 							if err := w.Put([]byte("extra"), []byte(`{"n":2}`)); err != nil {
 								return err
 							}
@@ -166,7 +173,7 @@ func checkpointPublisherPrefix(t testing.TB, c *Table) {
 // journal. A single-entry batch is indivisible. A multi-entry batch
 // at the root must match every entry before recovery may skip it.
 func TestPublisherReplayPressurePrefix(t *testing.T) {
-	for _, name := range []string{"point", "single", "multi", "partial"} {
+	for _, name := range []string{"point", "single", "multi", "overlap", "partial"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			f, err := os.Create(dir + "/" + collectionFilename(t, "items"))
@@ -190,17 +197,28 @@ func TestPublisherReplayPressurePrefix(t *testing.T) {
 				}
 			}
 			switch name {
-			case "single", "multi":
+			case "single", "multi", "overlap":
 				if err := c.Update(func(w *WriteBatch) error {
 					if err := w.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
 						return err
 					}
-					if name == "multi" {
+					if name != "single" {
 						return w.Put([]byte("z"), []byte(`{"n":2}`))
 					}
 					return nil
 				}); err != nil {
 					t.Fatal(err)
+				}
+				if name == "overlap" {
+					if err := c.Update(func(w *WriteBatch) error {
+						if err := w.Delete([]byte("z")); err != nil {
+							return err
+						}
+						return w.Put([]byte("a"), []byte(`{"n":3}`))
+					}); err != nil {
+						t.Fatal(err)
+					}
+					put("a")
 				}
 			case "partial":
 				// Model a smaller process checkpointing just the first row
@@ -251,6 +269,11 @@ func TestPublisherReplayPressurePrefix(t *testing.T) {
 						t.Fatal(i, k, string(v), ok, err)
 					}
 				}
+				if name == "overlap" {
+					if _, ok, err := c.AppendRaw(nil, []byte("z")); ok || err != nil {
+						t.Fatal("deleted row visible", ok, err)
+					}
+				}
 				if name == "multi" || name == "partial" {
 					if v, ok, err := c.AppendRaw(nil, []byte("z")); err != nil || !ok || string(v) != `{"n":2}` {
 						t.Fatal("missing second entry", i, string(v), ok, err)
@@ -282,15 +305,63 @@ func TestPublisherBatchRootVerification(t *testing.T) {
 		{Kind: storeio.RecoveryRecordKindPut, Key: []byte("a"), Value: []byte(`{"n":1}`)},
 		{Kind: storeio.RecoveryRecordKindDelete, Key: []byte("z")},
 	}
-	if !c.recoveryBatchMatchesRoot(entries) {
+	matches := func(entries []storeio.RecoveryBatchEntry) bool {
+		var d recoveryDifferences
+		defer d.release()
+		for _, e := range entries {
+			if !c.verifyCoveredEntry(&d, e.Kind, e.Key, e.Value) {
+				return false
+			}
+		}
+		return d.count == 0
+	}
+	if !matches(entries) {
 		t.Fatal("matching batch rejected")
 	}
 	entries[1].Key = []byte("a")
-	if c.recoveryBatchMatchesRoot(entries[1:]) {
+	if matches(entries[1:]) {
 		t.Fatal("surviving delete accepted")
 	}
 	entries[0].Value = []byte(`{"n":2}`)
-	if c.recoveryBatchMatchesRoot(entries[:1]) {
+	if matches(entries[:1]) {
 		t.Fatal("wrong value accepted")
+	}
+}
+
+func TestRecoveryDifferencesCollisionAndCapacity(t *testing.T) {
+	var d recoveryDifferences
+	defer d.release()
+	run := func() {
+		// Force collisions, a repeated mismatch and removal from the
+		// middle of the chain. Replay reuses the input bytes.
+		key := [1]byte{'a'}
+		for _, k := range []byte("abcb") {
+			key[0] = k
+			if !d.observe(0, key[:], false) {
+				t.Fatal("unexpected pressure")
+			}
+		}
+		if d.count != 3 {
+			t.Fatal(d.count)
+		}
+		for i, k := range []byte("bac") {
+			key[0] = k
+			if !d.observe(0, key[:], true) || d.count != 2-i {
+				t.Fatal(k, d.count)
+			}
+		}
+		if d.used != 0 {
+			t.Fatal("space not reclaimed")
+		}
+	}
+	if n := testing.AllocsPerRun(100, run); n != 0 {
+		t.Fatal(n)
+	}
+	full := make([]byte, len(d.data)-4)
+	if !d.observe(0, full, false) || d.observe(1, []byte("x"), false) || d.count != 1 {
+		t.Fatal("capacity")
+	}
+	if !d.observe(0, full, true) || d.count != 0 {
+		t.Fatal("lost key on overflow")
 	}
 }

@@ -3,12 +3,14 @@ package durable
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
 )
@@ -872,32 +874,89 @@ func (recoveryLeafAdmission) AdmitRead(n int) bool {
 	return n <= storeio.CommonPrimaryLeafMaxExtentBytes
 }
 
-// Recovery is private and no pending write has been applied at this cut.
-// Compare one row at a time in the writer buffer. An oversized value,
-// absent put, surviving delete or read failure takes the usual replay path.
-func (c *Table) recoveryBatchMatchesRoot(entries []storeio.RecoveryBatchEntry) bool {
-	for _, entry := range entries {
-		if len(entry.Value) > len(c.primaryLeafScratch) {
-			return false
-		}
-		raw, found, err := c.AppendRawAdmitted(c.primaryLeafScratch[:0], entry.Key, recoveryLeafAdmission{})
-		if err != nil {
-			return false
-		}
-		switch entry.Kind {
-		case storeio.RecoveryRecordKindPut:
-			if !found || !bytes.Equal(raw, entry.Value) {
-				return false
-			}
-		case storeio.RecoveryRecordKindDelete:
-			if found {
-				return false
-			}
-		default:
-			return false
-		}
+// A covered write can differ from the root when another covered write
+// superseded it. Track only unresolved keys until the end of the prefix.
+// Bucket heads and links are one-based byte offsets into a borrowed block.
+// Each node holds a two-byte link, a two-byte length and the full key.
+// Hash collisions never establish equality. Exhaustion forces full replay.
+type recoveryDifferences struct {
+	heads       [256]uint16
+	data        *imageblock.Block
+	used, count int
+}
+
+func (d *recoveryDifferences) release() {
+	if d.data != nil {
+		d.data.Release()
+		d.data = nil
 	}
+}
+
+func (d *recoveryDifferences) observe(hash uint64, key []byte, match bool) bool {
+	bucket := byte(hash)
+	prev := -1
+	for link := d.heads[bucket]; link != 0; {
+		at := int(link) - 1
+		node := d.data[at:]
+		next := binary.LittleEndian.Uint16(node)
+		n := int(binary.LittleEndian.Uint16(node[2:]))
+		if bytes.Equal(node[4:4+n], key) {
+			if match {
+				if prev < 0 {
+					d.heads[bucket] = next
+				} else {
+					binary.LittleEndian.PutUint16(d.data[prev:], next)
+				}
+				d.count--
+				if d.count == 0 {
+					d.used = 0
+				}
+			}
+			return true
+		}
+		prev, link = at, next
+	}
+	if match {
+		return true
+	}
+	if len(key) > imageblock.Size-d.used-4 {
+		return false
+	}
+	if d.data == nil {
+		d.data = imageblock.Borrow()
+	}
+	node := d.data[d.used:]
+	binary.LittleEndian.PutUint16(node, d.heads[bucket])
+	binary.LittleEndian.PutUint16(node[2:], uint16(len(key)))
+	copy(node[4:], key)
+	d.heads[bucket] = uint16(d.used + 1)
+	d.used += 4 + len(key)
+	d.count++
 	return true
+}
+
+// Read only the original root, before replay applies any pending write.
+func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, value []byte) bool {
+	if len(value) > len(c.primaryLeafScratch) {
+		return false
+	}
+	raw, found, err := c.AppendRawAdmitted(c.primaryLeafScratch[:0], key, recoveryLeafAdmission{})
+	if err != nil {
+		return false
+	}
+	var match bool
+	switch kind {
+	case storeio.RecoveryRecordKindPut:
+		match = found && bytes.Equal(raw, value)
+	case storeio.RecoveryRecordKindDelete:
+		match = !found
+	default:
+		return false
+	}
+	if match && d.count == 0 {
+		return true
+	}
+	return d.observe(storeio.KeyHashBytes(c.storeID, key), key, match)
 }
 
 func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
@@ -925,6 +984,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	conditionalOutcomes := make(map[uint64]bool)
 	recycleOutcomes := make(map[recoveryConditionalOutcomeIdentity]bool)
 	var firstMulti uint64
+	var differences recoveryDifferences
+	defer differences.release()
 	logicalGeneration := replayAfter
 	abortedSuffix := false
 	// Resolve the whole atomic window and simulate its decision-aware generation
@@ -961,6 +1022,18 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			}
 			if rec.Kind == storeio.RecoveryRecordKindBatch && len(rec.Entries) > 1 && firstMulti == 0 {
 				firstMulti = rec.Generation
+			}
+			if keep && firstMulti != 0 && rec.Generation <= rootGeneration {
+				if rec.Kind == storeio.RecoveryRecordKindBatch {
+					for _, entry := range rec.Entries {
+						if !c.verifyCoveredEntry(&differences, entry.Kind, entry.Key, entry.Value) {
+							keep = false
+							break
+						}
+					}
+				} else {
+					keep = c.verifyCoveredEntry(&differences, rec.Kind, rec.Key, rec.Value)
+				}
 			}
 			logicalGeneration = rec.Generation
 			return nil
@@ -1011,12 +1084,10 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		return err
 	}
 	applied := 0
-	// Only the first multi-entry batch can be checked at its own
-	// generation. An earlier partial batch can shift every later root.
-	if firstMulti != 0 && rootGeneration > firstMulti {
-		keep = false
-	}
-	verifiedMulti := false
+	// Only a fully verified prefix may be skipped. An unmatched key
+	// can indicate a checkpoint in the middle of sequential replay.
+	keep = keep && differences.count == 0
+	differences.release()
 	// Inspect the complete live suffix from the journal's own base. Atomic
 	// records use idempotent logical set/delete replay, while kind-5 delta batches
 	// authenticate their consecutive-generation semantics and skip exactly the
@@ -1219,18 +1290,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		}
 		if rec.Generation <= rootGeneration && !replayCoveredAtomicSuffix {
 			if rec.Kind == storeio.RecoveryRecordKindBatch {
-				// A single entry has no intermediate checkpoint. For a
-				// larger record, compare its entire effect at the exact root
-				// before skipping it. Never skip after a partial replay.
 				if keep {
-					if len(rec.Entries) == 1 {
-						return nil
-					}
-					if rec.Generation == rootGeneration && rec.Generation == firstMulti && c.recoveryBatchMatchesRoot(rec.Entries) {
-						verifiedMulti = true
-						return nil
-					}
-					keep = false
+					return nil
 				}
 				// The recovered root may be a checkpoint of only a prefix of this
 				// one-generation batch. Reapply it atomically, then preserve journal
@@ -1282,7 +1343,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// the verified prefix. Fold before exposing any such ambiguous batch.
 	durable := c.committer.DurableGeneration()
 	if keep && c.syncJournalLane() && durable >= rootGeneration && durable <= logicalGeneration &&
-		(firstMulti == 0 || durable < firstMulti || verifiedMulti && durable == firstMulti) &&
+		(firstMulti == 0 || durable < firstMulti || durable == rootGeneration) &&
 		c.Generation() == logicalGeneration && logicalGeneration == c.journal.LiveEndGeneration() {
 		// Open may have accepted a complete record left in the OS cache
 		// before its writer synced. Fence the window before exposing it.
