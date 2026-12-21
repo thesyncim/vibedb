@@ -1231,9 +1231,9 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 	defer stop()
 
 	scanner := bufio.NewScanner(conn)
-	// The buffer grows on demand; only a role catalog forwarding command
+	// The buffer grows on demand; only a catalog forwarding command
 	// may use the larger bound, checked below.
-	scanner.Buffer(make([]byte, 4096), max(maxServeRequestBytes, maxGatewayRBACForwardRequest))
+	scanner.Buffer(make([]byte, 4096), max(maxServeRequestBytes, maxGatewayCatalogForwardRequest))
 	writer := vibejson.NewWriter(conn)
 	var nativeRequest nativeDataWireRequest
 	var nativeResponseScratch nativeDataResponseScratch
@@ -1241,7 +1241,7 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 	var requestScratch serveRequestDecodeScratch
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		if exactOperationCandidate(line, []byte(`"rbac_forward"`)) {
+		if exactOperationCandidate(line, []byte(`"rbac_forward"`)) || exactOperationCandidate(line, []byte(`"object_forward"`)) {
 			owner, _ := ctx.Value(gatewayDDLForwardContextKey{}).(*gatewayDDLForwardOwner)
 			serveGatewayDDLForward(ctx, conn, owner, line)
 			return

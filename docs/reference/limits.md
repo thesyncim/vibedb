@@ -36,8 +36,8 @@ remove catalog values, and `DROP ROLE` removes that role's values.
 
 Catalog values are read once, when a session starts. A change applies
 to sessions that start afterwards. On a cluster the values sit in the
-gateway's role catalog, next to its session journal, so gateways that
-share that catalog and restarted gateways use the same values. On an
+replicated role catalog, so every gateway and every restarted gateway
+uses the same values. On an
 embedded file catalog they are stored in the catalog file. A memory
 session refuses `ALTER ... SET` with `0A000`. An embedded catalog has
 no database name, so `ALTER DATABASE ... SET` returns `42704` there.
@@ -374,6 +374,7 @@ the combined 50,000-row allowance if all rows are returned.
 | Active execution pins | 1,048,576 per ledger-home group (`MaxActiveExecutionPins`), one per pin session | hard |
 | Unused pin session | 120 s after Open on the home group's commit clock | invariant |
 | Cluster role catalog (roles, memberships, grants, default privileges, `ALTER SYSTEM` / `ALTER DATABASE` / `ALTER ROLE ... SET` defaults) | one replicated value: 4 MiB less its 32-byte envelope, in canonical JSON. A change that would exceed it fails with `54000` | hard |
+| Cluster view or table statistics (one `CREATE VIEW` definition, or one table's `ANALYZE` result) | one replicated value each: 4 MiB in canonical JSON. A view or statistics document that would exceed it fails with `54000`. The catalog head lists each one by name in about 150 bytes, beside the tables, within the head's own 4 MiB value | hard |
 
 ### Connections, movement and backups
 

@@ -164,6 +164,18 @@ other addresses when they read the new catalog generation: within about
 a second while they can reach the catalog group. The address that ran
 the statement applies it at once.
 
+Views and `ANALYZE` statistics are cluster catalog state as well. A view
+created on one address can be queried on every address at once: a
+statement that names a relation the address has not seen re-reads the
+catalog before it fails with `42P01`. `CREATE VIEW` of a name another
+address already used fails with `42P07`, `DROP VIEW` applies on every
+address, and both survive a restart. A table cannot take a view's name,
+nor a view a table's: either fails with `42P07` on every address. Each
+view, and each table's statistics, is its own catalog value of at most
+4 MiB; the catalog head lists them, as it lists tables. `ANALYZE` on one address gives every
+address its planner statistics as soon as that address reads the new
+catalog generation, and `DROP TABLE` removes them.
+
 ## 4. Stop everything and restart
 
 1. Leave `psql` with `\q`.

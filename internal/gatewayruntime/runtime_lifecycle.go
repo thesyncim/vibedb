@@ -527,7 +527,9 @@ func (runtime *Runtime) preparePostgreSQL() error {
 	if runtime.authority != nil {
 		rbacStore = nil
 	}
-	if runtime.config.CatalogSessionJournal != "" {
+	if runtime.config.CatalogSessionJournal != "" && runtime.authority == nil {
+		// A cluster gateway keeps views and statistics as replicated
+		// catalog objects; only a gateway without a catalog keeps files.
 		viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
 		if err != nil {
 			return err
@@ -562,6 +564,7 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		NotificationBus:                 notifyBus,
 		RBACStore:                       rbacStore,
 		RBACPublish:                     runtime.pgRBACPublish,
+		CatalogObjectPublish:            runtime.pgObjectPublish,
 		DDLBatch:                        runtime.pgDDLBatch,
 	}
 	server, err := preparePGServer(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, writer.Write, runtime.pgDDL)

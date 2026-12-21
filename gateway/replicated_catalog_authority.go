@@ -781,7 +781,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.
 			return genesisErr
 		}
 	}
-	if (next.extensions == nil || next.rbac == nil || next.propertyGraphs == nil) && currentResult.Found {
+	if (next.extensions == nil || next.rbac == nil || next.propertyGraphs == nil || next.objects == nil) && currentResult.Found {
 		// A snapshot assembled from parts (a table, index, or topology
 		// step) keeps the extension set, role catalog, and property graph set
 		// of the head it replaces.

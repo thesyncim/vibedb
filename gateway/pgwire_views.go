@@ -517,6 +517,20 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 	return nil
 }
 
+// applyCatalog installs the views a newer catalog head lists: set replaces
+// or adds, dropped removes.
+func (r *distributedViewRegistry) applyCatalog(set map[string]driver.ViewInfo, dropped map[string][sha256.Size]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name, info := range set {
+		r.views[name] = cloneViewInfo(info)
+	}
+	for name := range dropped {
+		delete(r.views, name)
+	}
+	r.generation++
+}
+
 func (r *distributedViewRegistry) hasAny() bool {
 	if r == nil {
 		return false

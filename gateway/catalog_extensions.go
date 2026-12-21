@@ -113,12 +113,12 @@ func (s *Snapshot) persistedExtensions() []persistedCatalogExtension {
 // withCatalogExtensions returns a shallow copy of s recording set at
 // generation.
 func (s *Snapshot) withCatalogExtensions(set *catalogExtensions, generation uint64) *Snapshot {
-	return s.withCatalogState(set, s.rbac, generation)
+	return s.withCatalogState(set, s.rbac, s.objects, generation)
 }
 
 // withCatalogState returns a shallow copy of s at generation recording the
 // extension set and role catalog reference.
-func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef, generation uint64) *Snapshot {
+func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef, objects *catalogObjects, generation uint64) *Snapshot {
 	out := &Snapshot{
 		config:                         s.config,
 		endpoints:                      s.endpoints,
@@ -150,6 +150,7 @@ func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef
 		extensions:                     set,
 		rbac:                           rbac,
 		propertyGraphs:                 s.propertyGraphs,
+		objects:                        objects,
 	}
 	if generation == s.generation {
 		out.planCache.Store(s.planCache.Load())
@@ -165,13 +166,13 @@ func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef
 }
 
 // inheritCatalogDocuments gives next its predecessor's extension set,
-// role catalog reference, and property graph set when next was assembled
-// without them.
+// role catalog reference, property graph set and object list when next
+// was assembled without them.
 func inheritCatalogDocuments(current, next *Snapshot) *Snapshot {
 	if next == nil || current == nil {
 		return next
 	}
-	set, rbac, graphs := next.extensions, next.rbac, next.propertyGraphs
+	set, rbac, graphs, objects := next.extensions, next.rbac, next.propertyGraphs, next.objects
 	if set == nil && !current.extensions.empty() {
 		set = current.extensions
 	}
@@ -181,10 +182,13 @@ func inheritCatalogDocuments(current, next *Snapshot) *Snapshot {
 	if graphs == nil && !current.propertyGraphs.empty() {
 		graphs = current.propertyGraphs
 	}
-	if set == next.extensions && rbac == next.rbac && graphs == next.propertyGraphs {
+	if objects == nil && !current.objects.empty() {
+		objects = current.objects
+	}
+	if set == next.extensions && rbac == next.rbac && graphs == next.propertyGraphs && objects == next.objects {
 		return next
 	}
-	out := next.withCatalogState(set, rbac, next.generation)
+	out := next.withCatalogState(set, rbac, objects, next.generation)
 	out.propertyGraphs = graphs
 	return out
 }

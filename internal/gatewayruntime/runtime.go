@@ -303,6 +303,7 @@ type Runtime struct {
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
 	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error
 	pgRBACPublish         func(context.Context, serviceauthz.Authority, uint64, []byte) error
+	pgObjectPublish       func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error
 	distDecisions         *gateway.ReplicatedDecisionStore
 	distCoord             *distributedtxn.InteractiveCoordinator
 	distParticipants      *gateway.ReplicatedShardParticipantStore

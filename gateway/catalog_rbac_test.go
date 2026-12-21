@@ -58,7 +58,7 @@ func TestCatalogRBACReferencePersistsAndInherits(t *testing.T) {
 
 	// A table step assembles its snapshot from parts and inherits the
 	// reference rather than dropping every role.
-	assembled := base.withCatalogState(base.extensions, nil, opened.Generation()+1)
+	assembled := base.withCatalogState(base.extensions, nil, base.objects, opened.Generation()+1)
 	if inherited := inheritCatalogDocuments(opened, assembled); inherited.RBACGeneration() != 1 {
 		t.Fatal("assembled snapshot did not inherit the role catalog reference")
 	}

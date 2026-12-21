@@ -504,6 +504,7 @@ func snapshotWithCatalogLineage(
 		extensions:                     snapshot.extensions,
 		rbac:                           snapshot.rbac,
 		propertyGraphs:                 snapshot.propertyGraphs,
+		objects:                        snapshot.objects,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
 	out.graphPlans.Store(snapshot.graphPlans.Load())

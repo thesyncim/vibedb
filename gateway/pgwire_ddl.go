@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -252,13 +253,17 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			return driver.Result{}, err
 		}
 		if p.kind == sqlast.KindRefreshMaterializedView {
-			return p.execRefreshMaterializedView(ctx, parsed.RefreshMaterializedView)
+			return s.retryAfterViewMiss(ctx, func() (driver.Result, error) {
+				return p.execRefreshMaterializedView(ctx, parsed.RefreshMaterializedView)
+			})
 		}
 		if p.kind == sqlast.KindCreateView && parsed.CreateView != nil && parsed.CreateView.Materialized {
 			return p.execCreateMaterializedView(ctx, parsed.CreateView)
 		}
 		if p.kind == sqlast.KindDropView && parsed.DropView != nil && parsed.DropView.Materialized {
-			return p.execDropMaterializedView(ctx, parsed.DropView)
+			return s.retryAfterViewMiss(ctx, func() (driver.Result, error) {
+				return p.execDropMaterializedView(ctx, parsed.DropView)
+			})
 		}
 		hasTable := s.hasUserClusterTable
 		if p.kind == sqlast.KindCreateView {
@@ -270,11 +275,27 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 					return driver.Result{}, err
 				}
 			}
-			if err := reg.createView(parsed.CreateView, p.text, hasTable); err != nil {
+			err := reg.createView(parsed.CreateView, p.text, hasTable)
+			if catalogObjectConflict(err) {
+				// Another gateway changed the view first: decide again
+				// against the newer catalog, as PostgreSQL would after
+				// waiting for that transaction.
+				s.backend.refreshCatalogObjects(ctx)
+				err = reg.createView(parsed.CreateView, p.text, hasTable)
+			}
+			if err != nil {
 				return driver.Result{}, err
 			}
 		} else {
-			if err := s.backend.viewRegistry().dropView(parsed.DropView, hasTable); err != nil {
+			reg := s.backend.viewRegistry()
+			err := reg.dropView(parsed.DropView, hasTable)
+			if catalogObjectConflict(err) || errors.Is(err, driver.ErrViewNotFound) && s.backend.catalogObjectsFollowed() {
+				// A view another gateway created or dropped first: decide
+				// against the newer catalog before refusing.
+				s.backend.refreshCatalogObjects(ctx)
+				err = reg.dropView(parsed.DropView, hasTable)
+			}
+			if err != nil {
 				return driver.Result{}, err
 			}
 		}
@@ -582,4 +603,21 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 		affected = res.RowsAffected
 	}
 	return driver.Result{RowsAffected: affected}, nil
+}
+
+// retryAfterViewMiss runs a materialized view statement once more against
+// the newest catalog when it named a view another gateway created after
+// this gateway last read the catalog.
+func (s *postgresSession) retryAfterViewMiss(ctx context.Context, run func() (driver.Result, error)) (driver.Result, error) {
+	result, err := run()
+	if err == nil || !s.backend.catalogObjectsFollowed() ||
+		!errors.Is(err, driver.ErrMaterializedViewNotFound) && !errors.Is(err, driver.ErrViewNotFound) {
+		return result, err
+	}
+	before := s.backend.viewRegistry().currentGeneration()
+	s.backend.refreshCatalogObjects(ctx)
+	if s.backend.viewRegistry().currentGeneration() == before {
+		return result, err
+	}
+	return run()
 }

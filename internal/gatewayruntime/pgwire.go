@@ -70,7 +70,10 @@ type PGEndpointOptions struct {
 	// RBACPublish publishes role catalog changes through the DDL owner
 	// on a cluster gateway.
 	RBACPublish func(context.Context, serviceauthz.Authority, uint64, []byte) error
-	DDLBatch    func(context.Context, serviceauthz.Authority, uint64, []string) error
+	// CatalogObjectPublish publishes view and statistics changes through
+	// the DDL owner on a cluster gateway.
+	CatalogObjectPublish func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error
+	DDLBatch             func(context.Context, serviceauthz.Authority, uint64, []string) error
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -152,15 +155,16 @@ func preparePGServer(
 	}
 
 	backend := &gateway.PostgreSQLBackend{
-		Executor:        executor,
-		Write:           write,
-		DDLBatch:        opts.DDLBatch,
-		DistributedTxn:  opts.DistributedTxn,
-		ViewStore:       opts.ViewStore,
-		StatsStore:      opts.StatsStore,
-		NotificationBus: opts.NotificationBus,
-		RBACStore:       opts.RBACStore,
-		RBACPublish:     opts.RBACPublish,
+		Executor:             executor,
+		Write:                write,
+		DDLBatch:             opts.DDLBatch,
+		DistributedTxn:       opts.DistributedTxn,
+		ViewStore:            opts.ViewStore,
+		StatsStore:           opts.StatsStore,
+		NotificationBus:      opts.NotificationBus,
+		RBACStore:            opts.RBACStore,
+		RBACPublish:          opts.RBACPublish,
+		CatalogObjectPublish: opts.CatalogObjectPublish,
 	}
 	backend.UseSchemaJobs(opts.JobAuthority, opts.JobSettle)
 	if len(ddl) == 1 {
