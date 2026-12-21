@@ -2096,6 +2096,17 @@ func (s *ScanScratch) Reset() {
 	s.valueArena = s.valueArena[:0]
 }
 
+// Clear drops every borrowed key reference and keeps all capacity, for a
+// scratch its owner reuses scan after scan.
+func (s *ScanScratch) Clear() {
+	clear(s.keys)
+	clear(s.values)
+	clear(s.remoteKeys)
+	s.paged, s.covered = false, false
+	s.keys, s.values, s.remoteKeys = s.keys[:0], s.values[:0], s.remoteKeys[:0]
+	s.keyArena, s.valueArena = s.keyArena[:0], s.valueArena[:0]
+}
+
 func (s *ScanScratch) copyValue(value []byte) []byte {
 	if s == nil || len(value) == 0 {
 		return bytes.Clone(value)

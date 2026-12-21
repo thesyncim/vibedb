@@ -37,8 +37,12 @@ type clusterTable struct {
 	getCtx   context.Context
 	readSlot func(int) // t.readGroup, bound once so fan-out never allocates
 
-	pages tablePages
-	scan  clusterScan
+	scan       clusterScan
+	shardScans []clusterShardScan
+	liveScans  []int  // shardScans slots still being read this round
+	scanPrefix []byte // table, NUL
+	scanCtx    context.Context
+	fetchSlot  func(int) // t.fetchShard, bound once
 }
 
 // clusterGetGroup is one shard's share of a Get.
@@ -65,6 +69,7 @@ var (
 func newClusterTable(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table string) (*clusterTable, error) {
 	t := &clusterTable{}
 	t.readSlot = t.readGroup
+	t.fetchSlot = t.fetchShard
 	if err := t.reset(txn, snap, table); err != nil {
 		return nil, err
 	}
@@ -204,56 +209,124 @@ func (g *clusterGetGroup) position(i int) int {
 	return lo
 }
 
-// Scan reads every shard of the table a page at a time. A page's documents
-// are lent to the sink, so a row is copied only when the sink keeps it.
+// Scan reads all shards of the table in rounds. Each round fetches the next
+// page of every unfinished shard in parallel, a key page and one batched
+// value read per shard, so a round costs the slowest shard's round trip, not
+// the sum. Then the round's rows go to the sink, shard by shard. A page's
+// documents are lent to the sink, so a row is copied only when the sink keeps
+// it.
+//
+// Every shard's first page is fetched before the sink first runs, so each
+// shard's cursor is fenced before any write the sink stages: the scan sees
+// every row once, as it was when the scan began.
 func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, batchRows int, sink tableaccess.Sink) error {
 	if batchRows <= 0 {
 		batchRows = tableaccess.DefaultBatchRows
 	}
-	p := &t.pages
-	p.txn = t.txn
-	p.prefix = append(p.prefix[:0], t.prefix[:len(t.prefix)-1]...)
-	p.shards = t.shards // next only reslices it
-	p.cursor.Reset()
-	if p.scratch == nil {
-		p.scratch = scanScratchPool.Get().(*distributedtxn.ScanScratch)
+	n := len(t.shards)
+	if cap(t.shardScans) < n {
+		t.shardScans = make([]clusterShardScan, n)
 	}
-	defer p.close()
+	scans := t.shardScans[:n]
+	for i := range scans {
+		sc := &scans[i]
+		sc.group, sc.done, sc.err = t.shards[i].groupID, false, nil
+		sc.cursor.Reset()
+	}
+	t.scanPrefix = append(t.scanPrefix[:0], t.prefix[:len(t.prefix)-1]...)
+	t.scanCtx = ctx
+	defer func() {
+		t.scanCtx = nil
+		for i := range scans {
+			scans[i].release()
+		}
+	}()
 	b := &t.scan.batch
 	b.Reset()
 	defer b.Reset()
 	for {
-		ok, err := p.next(ctx)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		for i := range p.keys {
-			key, doc, live := p.row(i)
-			if !live || len(key) < len(t.prefix) || key[len(t.prefix)-1] != 0 {
-				continue
+		t.liveScans = t.liveScans[:0]
+		for i := range scans {
+			if !scans[i].done {
+				t.liveScans = append(t.liveScans, i)
 			}
-			key = key[len(t.prefix):]
-			if !span.Contains(key) {
-				continue
+		}
+		live := len(t.liveScans)
+		if live == 0 {
+			return nil
+		}
+		if live == 1 {
+			t.fetchShard(0)
+		} else {
+			distributedtxn.VisitParticipants(live, t.fetchSlot)
+		}
+		for _, i := range t.liveScans {
+			sc := &scans[i]
+			if sc.err != nil {
+				return wrapDistributedTxError(sc.err)
 			}
-			tableaccess.AppendBorrowed(b, key, doc)
-			if b.Len() >= batchRows {
+			for j, key := range sc.keys {
+				if !sc.found[j] || len(key) <= len(t.prefix) || key[len(t.prefix)-1] != 0 {
+					continue
+				}
+				key = key[len(t.prefix):]
+				if !span.Contains(key) {
+					continue
+				}
+				tableaccess.AppendBorrowed(b, key, sc.docs[j])
+				if b.Len() >= batchRows {
+					if err := t.flush(ctx, sink); err != nil {
+						return stopped(err)
+					}
+				}
+			}
+			// The page's rows are borrowed only until its shard's next page.
+			if b.Len() > 0 {
 				if err := t.flush(ctx, sink); err != nil {
 					return stopped(err)
 				}
 			}
 		}
-		// The page's rows are borrowed only until the next page.
-		if b.Len() > 0 {
-			if err := t.flush(ctx, sink); err != nil {
-				return stopped(err)
-			}
+	}
+}
+
+// clusterShardScan is one shard's cursor and current page within a Scan.
+type clusterShardScan struct {
+	group   uint64
+	cursor  distributedtxn.ScanCursor
+	scratch distributedtxn.ScanScratch
+	keys    [][]byte
+	docs    [][]byte
+	found   []bool
+	done    bool
+	err     error
+}
+
+func (sc *clusterShardScan) release() {
+	sc.keys, sc.docs, sc.found = nil, nil, nil
+	sc.scratch.Clear()
+}
+
+// fetchShard reads live shard slot i's next non-empty page, or marks it done.
+func (t *clusterTable) fetchShard(i int) {
+	sc := &t.shardScans[t.liveScans[i]]
+	sc.keys, sc.docs, sc.found = nil, nil, nil
+	for {
+		keys, done, err := t.txn.ScanPrefixPage(t.scanCtx, sc.group, t.scanPrefix, &sc.cursor, dmlScanPageKeys, &sc.scratch)
+		if err != nil {
+			sc.err = err
+			return
+		}
+		sc.done = done
+		if len(keys) != 0 {
+			sc.keys = keys
+			sc.docs, sc.found, sc.err = t.txn.ReadBatchInto(t.scanCtx, sc.group, keys, &sc.scratch)
+			return
+		}
+		if done {
+			return
 		}
 	}
-	return nil
 }
 
 func (t *clusterTable) flush(ctx context.Context, sink tableaccess.Sink) error {
