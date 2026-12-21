@@ -5,13 +5,22 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/benchalloc"
 )
 
 func syncCutTable(t testing.TB) (*Table, Options, string) {
 	t.Helper()
+	return syncCutTableProfile(t, true)
+}
+
+func syncCutTableProfile(t testing.TB, schema bool) (*Table, Options, string) {
+	t.Helper()
 	opts := testFileStoreOptions()
 	opts.MaxBatchDocuments = 2
-	opts.Table.Schema = testDurableStoreSchema(t)
+	if schema {
+		opts.Table.Schema = testDurableStoreSchema(t)
+	}
 	f, err := os.CreateTemp(t.TempDir(), "sync-cut-*")
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +62,12 @@ func BenchmarkSyncCutInsert(b *testing.B) {
 }
 
 func TestSyncCutCountCrashAndSnapshot(t *testing.T) {
-	c, opts, path := syncCutTable(t)
+	t.Run("schema", func(t *testing.T) { checkSyncCutCrash(t, true) })
+	t.Run("schemaless", func(t *testing.T) { checkSyncCutCrash(t, false) })
+}
+
+func checkSyncCutCrash(t *testing.T, schema bool) {
+	c, opts, path := syncCutTableProfile(t, schema)
 	doc := []byte(`{"id":1,"profile":{"name":"Ada"}}`)
 	put := func(k string, created bool) {
 		if got, err := c.Put([]byte(k), doc); err != nil || got != created {
@@ -230,4 +244,42 @@ func TestSyncCutBatchFallback(t *testing.T) {
 	if got := verifyJournalCrashImage(t, opts, captureJournalImage(t, path), []map[string]string{want}, "overflow after delete"); got != "recovered" {
 		t.Fatal(got)
 	}
+}
+
+func TestSchemalessSyncCutAllocs(t *testing.T) {
+	c, _, _ := syncCutTableProfile(t, false)
+	var key [32]byte
+	var doc [128]byte
+	var i int64 = 100
+	insert := func() {
+		k, v := benchWriterInput(key[:0], doc[:0], i)
+		if created, err := c.Put(k, v); err != nil || !created {
+			t.Fatal(i, created, err)
+		}
+		i++
+	}
+	for range 4 {
+		insert()
+	}
+	base := c.state.Load()
+	if n := testing.AllocsPerRun(32, insert); n != 0 {
+		t.Fatalf("warm synchronous inserts allocated %g times per op", n)
+	}
+	if c.state.Load() != base || c.Len() != uint64(i-100) {
+		t.Fatal("unexpected physical publication or count", c.Len())
+	}
+}
+
+func BenchmarkSchemalessSyncCutInsert(b *testing.B) {
+	c, _, _ := syncCutTableProfile(b, false)
+	var key [32]byte
+	var doc [128]byte
+	var i int64 = 100
+	benchalloc.Run(b, true, func() {
+		k, v := benchWriterInput(key[:0], doc[:0], i)
+		if created, err := c.Put(k, v); err != nil || !created {
+			b.Fatal(i, created, err)
+		}
+		i++
+	})
 }

@@ -600,9 +600,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		if !ok || view.state == nil {
 			return stagedPrimaryBatch{}, true, false, storeio.ErrGenerationOrder
 		}
-		current = *base
-		current.root.Generation = view.generation
-		current.root.DocumentCount = view.documentCount
+		current = view.planningState()
 		state = &current
 	}
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {

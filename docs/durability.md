@@ -134,13 +134,21 @@ replacement after an insert still includes that insert. A snapshot
 folds pending changes into a new physical root. Readers holding the old
 root keep their view.
 
-This path requires a schema and excludes unique indexes, sealed journals
-and opaque values. A full overlay or a change that cannot fit the packed
+Unindexed row tables can use this path with or without a schema.
+Schemaless tables with exact indexes keep the physical publication path
+so a split can commit the pending changes and new topology together.
+Unique indexes, sealed journals, opaque values and columnar tables
+also use physical publication. A full overlay or a change that cannot fit the packed
 representation still needs a physical publication. Use
 `BenchmarkSyncCutInsert` to measure a short insert burst separately from
 the cost of a physical publication. `BenchmarkSyncCutBatch` measures two
 replacements per sync with a reusable private batch handle. Public callback
 handles and multi-table transactions have separate costs.
+
+For schemaless writes, run `BenchmarkSchemalessSyncCutInsert` with
+`-benchtime=32x` to see unrounded bytes and allocations across a warmed
+burst. `BenchmarkFileStorePutDurabilitySync` includes worker startup and
+growing write buffers. Each writer reuses its key and document storage.
 
 ### How write batches use memory
 

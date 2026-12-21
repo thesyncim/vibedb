@@ -2,11 +2,37 @@ package durable
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// Match the original formatted input without allocating strings or boxing
+// integer arguments in the timed loop.
+func benchWriterInput(key, doc []byte, i int64) ([]byte, []byte) {
+	keyBuf := append(key, "key-"...)
+	for threshold := int64(100000000); threshold > i && threshold > 1; threshold /= 10 {
+		keyBuf = append(keyBuf, '0')
+	}
+	keyBuf = strconv.AppendInt(keyBuf, i, 10)
+	value := strconv.AppendInt(append(doc, `{"id":`...), i, 10)
+	value = strconv.AppendInt(append(value, `,"name":"row-`...), i, 10)
+	value = strconv.AppendInt(append(value, `","score":`...), i%97, 10)
+	value = append(value, `.5,"tag":"benchmark"}`...)
+	return keyBuf, value
+}
+func TestBenchWriterInput(t *testing.T) {
+	var key [32]byte
+	var doc [128]byte
+	for _, i := range []int{0, 1, 9, 10, 99, 255, 256, 999999999, 1000000000} {
+		k, v := benchWriterInput(key[:0], doc[:0], int64(i))
+		if string(k) != fmt.Sprintf("key-%09d", i) || string(v) != string(benchDocument(i)) {
+			t.Fatal(i, string(k), string(v))
+		}
+	}
+}
 
 // runTableWriters drives exactly writers concurrent Put loops over b.N
 // operations. It does not use RunParallel, because SetParallelism multiplies by
@@ -22,14 +48,15 @@ func runTableWriters(b *testing.B, collection *Table, writers int) {
 		group.Go(func() {
 			// Per-goroutine reused key scratch: unique keys, no per-op key
 			// allocation in the timed loop (Put borrows the key).
-			var keyBuf []byte
+			var key [32]byte
+			var doc [128]byte
 			for {
 				i := next.Add(1) - 1
 				if i >= limit {
 					return
 				}
-				keyBuf = fmt.Appendf(keyBuf[:0], "key-%09d", i)
-				if _, err := collection.Put(keyBuf, benchDocument(int(i))); err != nil {
+				keyBuf, value := benchWriterInput(key[:0], doc[:0], i)
+				if _, err := collection.Put(keyBuf, value); err != nil {
 					b.Error(err)
 					return
 				}

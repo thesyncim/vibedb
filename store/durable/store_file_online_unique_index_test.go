@@ -174,7 +174,8 @@ func onlineUniqueCollisionScanWitness(
 	t *testing.T, c *Table, definition store.IndexDefinition,
 ) (int, [4]uint64, error) {
 	t.Helper()
-	state := c.state.Load()
+	view := c.visibleLogicalViewNoError()
+	state := view.state
 	router := c.primaryRouter.Load()
 	if state == nil || router == nil || router.Len() != 1 {
 		return 0, [4]uint64{}, fmt.Errorf("state/router/routes unavailable")
@@ -197,7 +198,8 @@ func onlineUniqueCollisionScanWitness(
 		exact: candidate.indexes[targetID], unique: true,
 		buckets: make(map[storeio.BucketID]onlineIndexBucket, 1),
 	}
-	bucket, err := build.scanBucket(c, state, router, route)
+	current := view.planningState()
+	bucket, err := build.scanBucket(c, &current, router, route)
 	if err != nil {
 		return 0, [4]uint64{}, err
 	}
@@ -224,7 +226,8 @@ func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Table) {
 	t.Helper()
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	state := c.state.Load()
+	view := c.visibleLogicalViewNoError()
+	state := view.state
 	router := c.primaryRouter.Load()
 	if state == nil || router == nil || router.Len() != 1 {
 		t.Fatalf("collision witness state/router = (%v,%v) routes=%d",
@@ -255,7 +258,7 @@ func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Table) {
 	}
 	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
 	count, err := c.primaryUnifiedOverlay.latestBucketRecords(
-		&indexes, route.Bucket, state.root.Generation,
+		&indexes, route.Bucket, view.generation,
 	)
 	if err != nil || count != 1 {
 		t.Fatalf("collision witness overlay = (count=%d err=%v)", count, err)

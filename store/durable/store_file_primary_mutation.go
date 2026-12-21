@@ -747,9 +747,7 @@ func (c *Table) mutateOnSyncCut(key, src []byte, canonicalReady, deleting bool) 
 	if !ok || view.state == nil {
 		return false, false, storeio.ErrGenerationOrder
 	}
-	current := *view.state
-	current.root.Generation = view.generation
-	current.root.DocumentCount = view.documentCount
+	current := view.planningState()
 	route, err := c.currentPrimaryResidentRoute(&current, key)
 	if err != nil {
 		return false, false, err

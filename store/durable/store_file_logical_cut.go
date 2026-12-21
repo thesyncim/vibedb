@@ -250,3 +250,13 @@ func (c *Table) resetPackedLogicalCut(state *fileStoreState) {
 	}
 	c.logicalCut.Store(cut)
 }
+
+// planningState returns a private copy for writer-side routing and lookup.
+// A pending cut has already advanced the router beyond the physical root.
+// Never publish this temporary view or use it for reclamation.
+func (v fileLogicalView) planningState() fileStoreState {
+	current := *v.state
+	current.root.Generation = v.generation
+	current.root.DocumentCount = v.documentCount
+	return current
+}

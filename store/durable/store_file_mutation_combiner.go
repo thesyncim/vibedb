@@ -393,11 +393,15 @@ func (c *Table) validatePrimaryMutationRequest(
 // Put/Delete result semantics, and this avoids taking a reader lease while the
 // Update callback already owns c.writer.
 func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+	view, valid := c.writerLogicalView()
+	if !valid {
+		return false, storeio.ErrGenerationOrder
+	}
+	if view.state == nil || view.state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return false, ErrClosed
 	}
-	route, err := c.currentPrimaryResidentRoute(state, key)
+	state := view.planningState()
+	route, err := c.currentPrimaryResidentRoute(&state, key)
 	if err != nil {
 		return false, err
 	}

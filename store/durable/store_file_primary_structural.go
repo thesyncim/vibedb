@@ -1894,11 +1894,15 @@ func (c *Table) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 // primaryLeafEmpty checks the resident compact image plus its pending overlay
 // without flushing. Most deletes leave a non-empty leaf and stop here.
 func (c *Table) primaryLeafEmpty(keyBytes []byte) (bool, error) {
-	state := c.state.Load()
-	if state == nil {
+	logical, valid := c.writerLogicalView()
+	if !valid {
+		return false, storeio.ErrGenerationOrder
+	}
+	if logical.state == nil {
 		return false, ErrClosed
 	}
-	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
+	state := logical.planningState()
+	route, err := c.currentPrimaryResidentRoute(&state, keyBytes)
 	if err != nil {
 		return false, nil
 	}

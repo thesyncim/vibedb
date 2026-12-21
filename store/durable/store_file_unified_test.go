@@ -284,8 +284,8 @@ func TestUnifiedPrimaryOverlayReplaceFold(t *testing.T) {
 			len(unified.primaryPendingParents),
 		)
 	}
-	state = unified.state.Load()
-	overlaidRoute, err := unified.currentPrimaryResidentRoute(state, key)
+	live := unified.visibleLogicalViewNoError().planningState()
+	overlaidRoute, err := unified.currentPrimaryResidentRoute(&live, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +351,7 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 	}
 	defer oldSnapshot.Close()
 
-	initialCount := unified.state.Load().root.DocumentCount
+	initialCount := unified.Len()
 	growingKey := []byte(keys[0])
 	deletedKey := []byte(keys[1])
 	insertedKey := []byte(keys[0] + "+")
@@ -391,12 +391,12 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 	if !unified.primaryUnifiedOverlay.hasPending() {
 		t.Fatal("delete did not enter class-5 overlay")
 	}
-	beforeNoopGeneration := unified.state.Load().root.Generation
+	beforeNoopGeneration := unified.Generation()
 	deleted, err = unified.Delete(deletedKey)
 	if err != nil || deleted {
 		t.Fatalf("second Delete = deleted %v, err %v", deleted, err)
 	}
-	if got := unified.state.Load().root.Generation; got != beforeNoopGeneration {
+	if got := unified.Generation(); got != beforeNoopGeneration {
 		t.Fatalf("absent delete advanced generation: %d -> %d",
 			beforeNoopGeneration, got)
 	}
@@ -406,19 +406,20 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 	if got := len(unified.primaryPendingParents); got != 0 {
 		t.Fatalf("overlay mutations created %d structural parents", got)
 	}
-	if got := unified.state.Load().root.DocumentCount; got != initialCount {
+	if got := unified.Len(); got != initialCount {
 		t.Fatalf("document count = %d, want %d", got, initialCount)
 	}
 
+	live := unified.visibleLogicalViewNoError().planningState()
 	insertRoute, err := unified.currentPrimaryResidentRoute(
-		unified.state.Load(), insertedKey,
+		&live, insertedKey,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, disposition, insertedSlot := unified.primaryUnifiedOverlay.lookup(
 		insertRoute.Bucket, insertRoute.Hash, insertedKey,
-		unified.state.Load().root.Generation,
+		unified.Generation(),
 	)
 	if disposition != primaryUnifiedOverlayValue {
 		t.Fatalf("insert overlay disposition = %v", disposition)
