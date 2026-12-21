@@ -822,7 +822,10 @@ func classifyReplicatedBackfillMutateOutcome(
 	}
 	if res.ResultCode == replicatedstate.ResultIndexConflict ||
 		res.ResultCode == replicatedstate.ResultIntentBusy ||
-		res.ResultCode == replicatedstate.ResultTransactionConflict {
+		res.ResultCode == replicatedstate.ResultTransactionConflict ||
+		// Below the group's reclaim floor: the chunk's conditional puts are
+		// idempotent, so it is retried under a freshly stamped key either way.
+		res.ResultCode == replicatedstate.ResultTransactionReclaimed {
 		return ErrReplicatedTransactionConflict
 	}
 	if err != nil {

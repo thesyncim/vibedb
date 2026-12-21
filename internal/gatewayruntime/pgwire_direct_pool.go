@@ -415,6 +415,14 @@ func (p *postgresDirectPool) resolve(ctx context.Context, slot *postgresDirectSl
 			slot.clearPending()
 			return nil, err
 		}
+		if errors.Is(err, gateway.ErrReplicatedRequestReclaimed) {
+			// The group's reclaim floor passed this request's begin after an
+			// unknown outcome: every later attempt is refused the same way,
+			// so the outcome can never be learned. The identity is abandoned
+			// at once instead of re-driven until the settle horizon.
+			slot.clearPending()
+			return nil, postgresDirectUnknown(pending.identity.RequestID, err)
+		}
 		pending.unknown = true
 		return nil, postgresDirectUnknown(pending.identity.RequestID, err)
 	}

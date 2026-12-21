@@ -120,13 +120,24 @@ func (r *Runtime) runPrivateTail() error {
 				if err != nil {
 					return err
 				}
-				seq++
-				key.IssuerSequence = seq
-				// The begin prefix is stamped fresh for each sequence, which is
-				// issued exactly once; the lane and sequence fill the rest.
-				gateway.StampNewRequestID(&key.Request)
-				binary.LittleEndian.PutUint64(key.Request[8:], seq)
-				result, err := r.replicated.DirectMutate(ctx, gateway.ReplicatedDirectMutation{Key: key, Tenant: tenant, RequestDigest: replication.Digest(sum), Target: target})
+				var result gateway.ReplicatedDirectMutationResult
+				for {
+					seq++
+					key.IssuerSequence = seq
+					// The begin prefix is stamped fresh for each sequence, which
+					// is issued exactly once; the lane and sequence fill the rest.
+					gateway.StampNewRequestID(&key.Request)
+					binary.LittleEndian.PutUint64(key.Request[8:], seq)
+					result, err = r.replicated.DirectMutate(ctx, gateway.ReplicatedDirectMutation{Key: key, Tenant: tenant, RequestDigest: replication.Digest(sum), Target: target})
+					// A begin below the group's reclaim floor is refused; the
+					// stamp clock has absorbed that floor, so the batch is issued
+					// again under the next sequence. Reapplying the batch in
+					// place is harmless: it replays the same journal rows before
+					// any later batch.
+					if result.ResultCode != replicatedstate.ResultTransactionReclaimed || ctx.Err() != nil {
+						break
+					}
+				}
 				clear(mutations)
 				if err != nil || !result.Committed || result.ResultCode != replicatedstate.ResultApplied {
 					return errors.Join(fmt.Errorf("promotion group %v result %d", target.Route.Group.GroupID, result.ResultCode), err)
