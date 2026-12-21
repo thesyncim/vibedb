@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/distribution"
 	"io"
 	"os"
 
@@ -142,7 +143,10 @@ func (a *ReplicatedApply) CaptureWALBase(
 		core.mu.Unlock()
 		return nil, ErrReplicatedApplyMismatch
 	}
-	requiredWorkspaceBytes, err := walBaseRequiredWorkspaceBytes(*base, a.identity)
+	// The cut's manifest names every relation the bundle holds, including
+	// those metadata-only steps added after the catalog was written.
+	bundle := core.replicatedBundleIdentityLocked(*base)
+	requiredWorkspaceBytes, err := walBaseRequiredWorkspaceBytes(bundle, a.identity)
 	if err != nil {
 		core.mu.Unlock()
 		return nil, err
@@ -212,7 +216,7 @@ func (a *ReplicatedApply) CaptureWALBase(
 		manifest.State.Applied != applied ||
 		manifest.TargetChunkBytes != replicatedstate.DefaultSnapshotArtifactChunkBytes ||
 		!equalWALBaseManifest(
-			manifest, *base, cut.Fence().RelationManifestDigest,
+			manifest, bundle, cut.Fence().RelationManifestDigest,
 		) {
 		return nil, ErrWALBasePreparation
 	}
@@ -454,7 +458,7 @@ func (a *ReplicatedApply) SettleGenerationActivation(
 	base := core.catalog.ReplicatedShardStore
 	if group == nil || base == nil || base.RelationCount == 0 ||
 		!walBaseManifestMatchesMachine(a, certificate.Manifest, *base) ||
-		certificate.Manifest.State.Binding != replicatedStateBindingAt(*base, a.identity.Placement.Range) {
+		!walBaseBindingMatches(certificate.Manifest.State.Binding, *base, a.identity.Placement.Range) {
 		return ErrReplicatedApplyMismatch
 	}
 	if a.walBaseState != walBaseSelectPending {
@@ -508,7 +512,7 @@ func (a *ReplicatedApply) LatchGenerationActivation(
 	base := core.catalog.ReplicatedShardStore
 	if core.checkpointGroup == nil || base == nil || base.RelationCount == 0 ||
 		!walBaseManifestMatchesMachine(a, certificate.Manifest, *base) ||
-		certificate.Manifest.State.Binding != replicatedStateBindingAt(*base, a.identity.Placement.Range) ||
+		!walBaseBindingMatches(certificate.Manifest.State.Binding, *base, a.identity.Placement.Range) ||
 		a.machine.Applied() != certificate.Manifest.State.Applied {
 		return ErrReplicatedApplyMismatch
 	}
@@ -704,6 +708,21 @@ func equalWALBaseManifest(
 	return manifest.RelationManifestDigest == machineDigest
 }
 
+// walBaseBindingMatches binds a certificate to this store. A metadata-only
+// manifest step advances the machine's schema generation past the catalog's,
+// so the certificate may name any generation from the catalog's on; the
+// caller's manifest-digest check pins it to the machine's current one.
+func walBaseBindingMatches(
+	certified replicatedstate.Binding, base ReplicatedShardStoreIdentity, owned distribution.KeyRange,
+) bool {
+	want := replicatedStateBindingAt(base, owned)
+	if certified.SchemaGeneration < want.SchemaGeneration {
+		return false
+	}
+	want.SchemaGeneration = certified.SchemaGeneration
+	return certified == want
+}
+
 func walBaseManifestMatchesMachine(
 	apply *ReplicatedApply,
 	manifest replicatedstate.SnapshotArtifactManifest,
@@ -713,5 +732,5 @@ func walBaseManifestMatchesMachine(
 		return false
 	}
 	digest, err := apply.machine.RelationManifestDigest()
-	return err == nil && equalWALBaseManifest(manifest, base, digest)
+	return err == nil && equalWALBaseManifest(manifest, apply.database.replicatedBundleIdentityLocked(base), digest)
 }
