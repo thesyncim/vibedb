@@ -762,3 +762,31 @@ zero in the repeated runs. A cold pool or concurrent borrowers can still
 allocate. Acknowledgement times varied, and both the empty and largest cases
 were slower. The empty case bypasses the changed code. The measurement
 covers reclaim only, excluding transaction commits and RF3 setup.
+
+### Releasing temporary files on macOS
+
+Closing an unlinked scratch file accounted for most of the time in the
+64 KiB case above. On macOS, the final owner now truncates a written
+scratch file before closing it. A pinned replay keeps ownership until
+release. If truncation fails, close still runs. This applies only to
+disposable, unmapped scratch files. The source journal, mirror WAL and
+durable archives keep their existing sync and close paths.
+
+These medians compare three alternating runs per binary on an M4 Max,
+100 operations per size and two Go processors. The baseline is
+`191afbfd4`. All 12 new acknowledgement samples reported 0 B/op and
+0 allocs/op.
+
+| Remaining bytes | Previous acknowledgement | After change |
+| ---: | ---: | ---: |
+| 0 | 11.75 µs | 16.80 µs |
+| 512 | 928.09 µs | 151.52 µs |
+| 16,384 | 954.19 µs | 76.06 µs |
+| 65,536 | 971.85 µs | 112.55 µs |
+
+The empty fixture writes no data and skips truncation. Its median rose,
+with overlapping samples. Each nonempty size improved in every pair.
+In a separate 64 KiB fixture, `BenchmarkSplitReleasePhases` measured
+24.50 → 18.57 µs under the split mutex and 859.77 → 87.78 µs releasing
+the detached file after unlocking. These timings describe publisher
+acknowledgements, not end-to-end promotion or transaction commit times.
