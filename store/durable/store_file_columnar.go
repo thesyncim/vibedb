@@ -1273,12 +1273,16 @@ type columnarEncodedLeaf struct {
 // A tablet rewrite owns one workspace through staging. Encoded leaves and
 // fences outlive individual encode attempts and keep their own storage.
 type columnarRewrite struct {
-	builder         storeio.ColumnarPrimaryLeafBuilder
-	staged          []byte
-	router          primaryBatchSplitScratch
-	decoded, output [][]byte
-	arena           []byte
-	page            [storeio.CommonPrimaryLeafMaxExtentBytes]byte
+	batches                       [3]columnbatch.Batch
+	retired                       [8]storeio.PageRef
+	leaves                        [8]storeio.SegmentedTabletRouterLeaf
+	stagedLeaves, merged, encoded [8]columnarEncodedLeaf
+	builder                       storeio.ColumnarPrimaryLeafBuilder
+	staged                        []byte
+	router                        primaryBatchSplitScratch
+	decoded, output               [][]byte
+	arena                         []byte
+	page                          [storeio.CommonPrimaryLeafMaxExtentBytes]byte
 }
 
 var columnarRewrites scratchlease.Pool[columnarRewrite]
@@ -1322,6 +1326,13 @@ func (w *columnarRewrite) stage(page []byte) []byte {
 }
 
 func (w *columnarRewrite) reset() {
+	for i := range w.batches {
+		w.batches[i].ResetWorkspace(512<<10, i == 0)
+	}
+	clear(w.leaves[:])
+	clear(w.stagedLeaves[:])
+	clear(w.merged[:])
+	clear(w.encoded[:])
 	clear(w.router.leaves)
 	w.staged = w.staged[:0]
 	// Merge may fill the whole capacity even if the last chunk was empty.
@@ -1373,9 +1384,9 @@ func (c *Table) putColumnarTabletLocked(
 	}
 	var (
 		totalInserted int64
-		retiredLeaves []storeio.PageRef
-		newLeaves     []storeio.SegmentedTabletRouterLeaf
-		stagedImages  []columnarEncodedLeaf
+		retiredLeaves = w.retired[:0]
+		newLeaves     = w.leaves[:0]
+		stagedImages  = w.stagedLeaves[:0]
 		splitAllocs   int
 	)
 	allocLocalID := func() (uint16, storeio.BucketID, error) {
@@ -1415,12 +1426,7 @@ func (c *Table) putColumnarTabletLocked(
 		ranges[lIdx].end = kIdx
 	}
 
-	existingBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(existingBatch)
-	mergedBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(mergedBatch)
-	splitBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(splitBatch)
+	existingBatch, mergedBatch, splitBatch := &w.batches[0], &w.batches[1], &w.batches[2]
 
 	for lIdx, leaf := range current {
 		r := ranges[lIdx]
@@ -1821,7 +1827,7 @@ func mergeAndEncodeColumnarLeaf(
 	w *columnarRewrite,
 	hintRows *int,
 ) ([]columnarEncodedLeaf, int, error) {
-	var out []columnarEncodedLeaf
+	out := w.merged[:0]
 	var prevLastKey []byte
 	inserted := 0
 
@@ -1894,7 +1900,7 @@ func mergeAndEncodeColumnarLeaf(
 			return err
 		}
 		out = append(out, encoded...)
-		prevLastKey = append(prevLastKey[:0], chunkKeys[len(chunkKeys)-1]...)
+		// The final flush has no successor that needs a fence.
 		chunkKeys = chunkKeys[:0]
 		chunkBatch.ResetSchemaFrom(inSrc.schema)
 		return nil
@@ -2107,12 +2113,13 @@ func encodeColumnarLeavesFitting(
 	)
 	if err == nil {
 		img := w.stage(page)
-		return []columnarEncodedLeaf{{
+		w.encoded[0] = columnarEncodedLeaf{
 			bucket:  firstBucket,
 			localID: firstLocalID,
 			fence:   firstFence,
 			image:   img,
-		}}, nil
+		}
+		return w.encoded[:1], nil
 	}
 	if !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 		return nil, err
@@ -2122,7 +2129,7 @@ func encodeColumnarLeavesFitting(
 	}
 
 	// Greedily pack maximal prefixes that fit within 64 KiB.
-	var out []columnarEncodedLeaf
+	out := w.encoded[:0]
 	start := 0
 	for start < len(keys) {
 		var (
@@ -2344,18 +2351,13 @@ func (c *Table) deleteColumnarTabletLocked(
 		ranges[lIdx].end = kIdx
 	}
 
-	existingBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(existingBatch)
-	keptBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(keptBatch)
-	splitBatch := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(splitBatch)
+	existingBatch, keptBatch, splitBatch := &w.batches[0], &w.batches[1], &w.batches[2]
 
 	var (
 		totalDeleted  int
-		retiredLeaves []storeio.PageRef
-		newLeaves     []storeio.SegmentedTabletRouterLeaf
-		stagedImages  []columnarEncodedLeaf
+		retiredLeaves = w.retired[:0]
+		newLeaves     = w.leaves[:0]
+		stagedImages  = w.stagedLeaves[:0]
 	)
 
 	for lIdx, leaf := range current {

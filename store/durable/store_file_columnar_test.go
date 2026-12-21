@@ -1887,3 +1887,40 @@ func TestColumnarOrderNestedOffsets(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarRewriteRouterLifetime(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "router.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	keys, batch := buildColumnarTestBatch(0, 1024)
+	defer columnbatch.PutBatch(batch)
+	write := func() {
+		batch.Cols[1].I64[0]++
+		if err := table.PutColumnarBatch(keys, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	router := table.primaryRouter.Load()
+	generation := router.Generation()
+	write()
+	if table.primaryRouter.Load() != router || router.Generation() <= generation {
+		t.Fatal("unobserved rewrite rebuilt router or failed to advance generation")
+	}
+	snapshot, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	generation = router.Generation()
+	before, _ := router.RouteAtRank(0)
+	write()
+	after, _ := router.RouteAtRank(0)
+	if table.primaryRouter.Load() == router || router.Generation() != generation || before.Ref != after.Ref {
+		t.Fatal("rewrite modified pinned router")
+	}
+}

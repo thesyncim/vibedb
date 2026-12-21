@@ -431,7 +431,11 @@ func (c *Table) stageNewPrimaryTablet(
 	if pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages {
 		return storeio.PageRef{}, 0, ErrPrimaryMacroSplitRequired
 	}
-	anchorPages := make([]storeio.TransactionPage, pageCount)
+	var smallPages [4]storeio.TransactionPage
+	anchorPages := smallPages[:]
+	if pageCount > len(anchorPages) {
+		anchorPages = make([]storeio.TransactionPage, pageCount)
+	}
 	anchorRefs := make([]storeio.PageRef, pageCount)
 	for pageID := range pageCount {
 		logicalID, ok := storeio.GlobalTabletCatalogAnchorLogicalID(
@@ -935,7 +939,11 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		c.primaryMacroSplitRequired.Add(1)
 		return ErrPrimaryMacroSplitRequired
 	}
-	if !isLocalized {
+	var updates [8]storeio.ResidentPrimaryRoute
+	router := c.primaryRouter.Load()
+	reuse := !isLocalized && macro == nil && routerScratch != nil && !c.anyActiveReaders() &&
+		router.PrepareTabletUpdates(tabletID, finalLeaves, generation, updates[:])
+	if !isLocalized && !reuse {
 		tablets := []storeio.ResidentPrimaryTabletReplacement{{
 			TabletID: tabletID,
 			Leaves:   finalLeaves,
@@ -1155,7 +1163,11 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 				}
 				oldAnchorRefs[route.PageID] = route.Ref
 			}
-			anchorPages := make([]storeio.TransactionPage, pageCount)
+			var smallPages [4]storeio.TransactionPage
+			anchorPages := smallPages[:]
+			if pageCount > len(anchorPages) {
+				anchorPages = make([]storeio.TransactionPage, pageCount)
+			}
 			anchorRefs := make([]storeio.PageRef, pageCount)
 			for pageID := 0; pageID < pageCount; pageID++ {
 				logicalID, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
@@ -1211,8 +1223,9 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 					return err
 				}
 			}
-			locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntries(
-				rawLocator, finalLeaves,
+			var entries [8]storeio.GlobalTabletCatalogLocatorEntry
+			locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntriesInto(
+				entries[:0], rawLocator, finalLeaves,
 			)
 			if err != nil {
 				return err
@@ -1361,6 +1374,17 @@ stageStructuralExactAndState:
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	retiring := !c.anyActiveReaders()
+	// A reader may have acquired the previous root during staging.
+	if reuse && !retiring {
+		reuse = false
+		nextRouter, err = router.ReplaceTablets(tabletID, []storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: finalLeaves}}, generation)
+		if err != nil {
+			c.endReaderFence()
+			c.snapshotGate.Unlock()
+			return err
+		}
+	}
+
 	absorbedStart := len(c.retirementAbsorbed)
 	if retiring {
 		absorbed := c.retirementAbsorbed
@@ -1389,7 +1413,11 @@ stageStructuralExactAndState:
 		c.absorbOverlayOnStructural = false
 	}
 	c.pageValidator.update(nextState)
-	if nextRouter != nil {
+	if reuse {
+		for i, leaf := range finalLeaves {
+			router.UpdateLeaf(updates[i], leaf.Ref, generation)
+		}
+	} else if nextRouter != nil {
 		c.primaryRouter.Store(nextRouter)
 	}
 	c.publishFileState(nextState)

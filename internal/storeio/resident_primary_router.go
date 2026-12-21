@@ -397,6 +397,36 @@ func (r *ResidentPrimaryRouter) Generation() uint64 {
 	return r.generation.Load()
 }
 
+// PrepareTabletUpdates verifies that leaves cover the exact resident
+// tablet in rank order, with every bucket and routing boundary unchanged.
+// A serialized writer may then use UpdateLeaf for each handle after durable
+// admission, while readers are fenced. A false result requires path copying.
+func (r *ResidentPrimaryRouter) PrepareTabletUpdates(tablet uint32, leaves []SegmentedTabletRouterLeaf, generation uint64, dst []ResidentPrimaryRoute) bool {
+	if r == nil || r.tree == nil || r.buckets == nil || len(leaves) == 0 || len(dst) < len(leaves) || generation >= 1<<48 || len(leaves[0].Fence) != 0 {
+		return false
+	}
+	locals, ok := r.buckets.tabletLocals(tablet)
+	if !ok || residentTabletLocalCount(locals) != len(leaves) {
+		return false
+	}
+	for i, leaf := range leaves {
+		bucket, made := MakeTabletLocalIdentityBucket(tablet, uint32(leaf.LocalID))
+		if !made || segmentedTabletRouterValidateLeafRef(leaf.Ref, BucketID(bucket), PagePrimaryLeaf, generation) != nil {
+			return false
+		}
+		route, floor, found := r.ResolveBucketFloor(BucketID(bucket))
+		if !found || !r.CanUpdateLeaf(route, leaf.Ref, generation) {
+			return false
+		}
+		// The first local fence is empty even for a nonempty global floor.
+		if i > 0 && (route.rank != dst[i-1].rank+1 || !bytes.Equal(leaf.Fence, floor)) {
+			return false
+		}
+		dst[i] = route
+	}
+	return true
+}
+
 // CanUpdateLeaf validates one serialized-writer, non-structural handle update
 // before the corresponding write transaction is published.
 func (r *ResidentPrimaryRouter) CanUpdateLeaf(

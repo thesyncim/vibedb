@@ -1122,19 +1122,30 @@ alternating six-column batches. Setup, input generation and the first
 two writes are outside the timer. The benchmark includes synchronous
 storage and excludes SQL compilation, replication and network transfer.
 
-| Rows per commit | Previous B/op | Current B/op | Previous allocs/op | Current allocs/op |
+| Rows per commit | Before workspace reuse | First pass | Current | Allocations/op across the three versions |
 | ---: | ---: | ---: | ---: | ---: |
-| 50 | 265,504 | 3,994 | 73 | 17 |
-| 1,024 | 629,721 | 9,501 | 102 | 19 |
+| 50 | 265,504 B/op | 3,994 B/op | 318 B/op | 73 → 17 → 0 |
+| 1,024 | 629,721 B/op | 9,501 B/op | 291 B/op | 102 → 19 → 0 |
 
-These are medians of three alternating runs against `3764be819` on an
-M4 Max with two Go processors. Concurrent disk activity made timings
-variable. Across both sizes, runs ranged from 38 to 78 ms per commit.
-Use an idle disk for latency comparisons.
+These are medians of three runs on an M4 Max with two Go processors.
+The first two columns of measurements come from alternating runs of
+`3764be819` and `66e506b0c`. The current runs measured 45.7 and 68.5 ms
+per commit respectively. Concurrent disk activity varied across runs,
+so these timings cannot establish a speedup.
 
-Updates and deletes borrow the same workspace. Each workspace keeps
-one 64 KiB encode buffer, up to 64 KiB of staged images, key references
-for two batches and bounded codec and router buffers. Release clears
-the key references and drops decoded key arenas above 128 KiB. At most
-eight idle workspaces survive across tables. Larger splits can still
-allocate additional staging space until the transaction finishes.
+On Linux arm64 with tmpfs, three runs of 500 commits measured 67.8 µs
+and 519 µs respectively. Both used 282 B/op. This measures the CPU and
+memory path without physical disk latency. Go rounds down allocations
+per operation, so a displayed zero still allows periodic heap growth.
+
+Updates and deletes share a workspace. Each retains one 64 KiB encode
+buffer, up to 64 KiB of staged images and three batches capped at
+512 KiB of payload each. Release clears borrowed names and keys and
+drops decoded key arenas above 128 KiB. At most eight idle workspaces
+survive across tables.
+
+For up to eight leaves with unchanged routing boundaries and bucket
+order, the writer can update the resident router after durable admission.
+It checks again for readers under the publication fence. A pinned snapshot
+keeps its original router while the writer publishes a copy. Larger
+rewrites and changes to the routing layout can also allocate.

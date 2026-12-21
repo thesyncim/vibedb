@@ -664,6 +664,38 @@ func (b *Batch) Reset() {
 	}
 }
 
+// ResetWorkspace detaches borrowed column names and selections, including
+// columns hidden by a narrower schema. Bound the total retained payload of
+// an exclusively owned codec batch independently of its compressed size.
+// Only a dedicated decoder may retain its own copied schema names.
+func (b *Batch) ResetWorkspace(maxBytes int, decoded bool) {
+	if cap(b.Cols) > 64 {
+		*b = Batch{}
+		return
+	}
+	remaining := maxBytes - cap(b.scratch) - 4*cap(b.dictIndices)
+	if remaining < 0 {
+		*b = Batch{}
+		return
+	}
+	b.Cols = b.Cols[:cap(b.Cols)]
+	for i := range b.Cols {
+		c := &b.Cols[i]
+		if decoded {
+			remaining -= len(c.Name)
+		} else {
+			c.Name = ""
+		}
+		remaining -= cap(c.Arena) + cap(c.Kinds) + 4*cap(c.DictCodes) + 8*(cap(c.Nulls)+cap(c.I64)+cap(c.F64)+cap(c.Bools)+cap(c.Refs)+cap(c.DictRefs)+cap(c.Words))
+		if remaining < 0 {
+			*b = Batch{}
+			return
+		}
+	}
+	b.Reset()
+	b.Cols = b.Cols[:0]
+}
+
 // ResetSchema configures the batch to match specs, reusing existing Column
 // backing buffers when available.
 func (b *Batch) ResetSchema(specs ...ColSpec) {

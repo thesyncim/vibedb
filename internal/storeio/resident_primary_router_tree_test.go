@@ -82,3 +82,35 @@ func TestResidentPrimaryRouterReplaceTabletsRejectsFloorMoveAndExistingTablet(t 
 		t.Fatal("accepted disconnected existing tablet")
 	}
 }
+
+func TestResidentPrimaryRouterPrepareTabletUpdates(t *testing.T) {
+	r := residentPrimaryRouterGenerationTestFixture(t)
+	var routes [3]ResidentPrimaryRoute
+	var leaves [3]SegmentedTabletRouterLeaf
+	for i := range leaves {
+		old, _ := r.RouteAtRank(i)
+		leaves[i] = SegmentedTabletRouterLeaf{LocalID: uint16(old.Bucket), Fence: r.fence(i), Ref: old.Ref}
+		leaves[i].Ref.Generation = 101
+	}
+	if !r.PrepareTabletUpdates(0, leaves[:], 101, routes[:]) {
+		t.Fatal("unchanged boundaries rejected")
+	}
+	if r.PrepareTabletUpdates(0, leaves[:2], 101, routes[:]) || r.PrepareTabletUpdates(0, leaves[:], 101, routes[:2]) || r.PrepareTabletUpdates(0, leaves[:], 100, routes[:]) {
+		t.Fatal("partial or stale update accepted")
+	}
+	for _, change := range []func(*[3]SegmentedTabletRouterLeaf){
+		func(l *[3]SegmentedTabletRouterLeaf) { l[1].Fence = []byte("n") },
+		func(l *[3]SegmentedTabletRouterLeaf) { l[2] = l[1] },
+		func(l *[3]SegmentedTabletRouterLeaf) { l[2].Ref.Generation++ },
+		func(l *[3]SegmentedTabletRouterLeaf) { l[2].Ref.LogicalID++ },
+	} {
+		bad := leaves
+		change(&bad)
+		if r.PrepareTabletUpdates(0, bad[:], 101, routes[:]) {
+			t.Fatal("invalid update accepted")
+		}
+	}
+	if r.Generation() != 100 {
+		t.Fatal("preflight changed visible generation")
+	}
+}

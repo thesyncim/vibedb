@@ -1031,7 +1031,14 @@ func (c *Table) preflightPrimaryBatchTopologyCapacity(
 // Reuse one anchor's leaf descriptors and flattened fences while the writer
 // holds the mutation path. Wider routers retain the general allocation path.
 func (c *Table) enumerateRewriteLeaves(path *filePrimaryMutationPath, scratch *primaryBatchSplitScratch) ([]structuralLeaf, error) {
-	if !path.directLeaf && path.tablet.AnchorCount() == 1 {
+	if path.directLeaf {
+		if cap(scratch.leaves) == 0 {
+			scratch.leaves = make([]structuralLeaf, 1)
+		}
+		scratch.leaves[0] = structuralLeaf{bucket: path.leafRoute.Bucket, ref: path.leafRoute.Ref}
+		return scratch.leaves[:1], nil
+	}
+	if path.tablet.AnchorCount() == 1 {
 		count := path.anchor.Count()
 		if cap(scratch.leaves) < count {
 			scratch.leaves = make([]structuralLeaf, min(storeio.SegmentedTabletRouterRowsPerPage, max(16, count*2)))

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"unsafe"
 )
@@ -203,6 +204,12 @@ func BuildGlobalTabletCatalogLocatorEntries(
 	locator []byte,
 	leaves []SegmentedTabletRouterLeaf,
 ) ([]GlobalTabletCatalogLocatorEntry, error) {
+	return BuildGlobalTabletCatalogLocatorEntriesInto(nil, locator, leaves)
+}
+
+// BuildGlobalTabletCatalogLocatorEntriesInto reuses dst for the sorted locator
+// entries. The caller may reuse the buffer after encoding the locator page.
+func BuildGlobalTabletCatalogLocatorEntriesInto(dst []GlobalTabletCatalogLocatorEntry, locator []byte, leaves []SegmentedTabletRouterLeaf) ([]GlobalTabletCatalogLocatorEntry, error) {
 	if len(locator) != SegmentedTabletRouterLocatorBytes || len(leaves) == 0 ||
 		len(leaves) > TabletLocalIdentityLocalCount {
 		return nil, fmt.Errorf(
@@ -210,7 +217,7 @@ func BuildGlobalTabletCatalogLocatorEntries(
 		)
 	}
 
-	entries := make([]GlobalTabletCatalogLocatorEntry, len(leaves))
+	entries := slices.Grow(dst[:0], len(leaves))[:len(leaves)]
 	var used [TabletLocalIdentityLocalCount / 64]uint64
 	for rank, leaf := range leaves {
 		if leaf.LocalID >= TabletLocalIdentityLocalCount {
@@ -241,8 +248,8 @@ func BuildGlobalTabletCatalogLocatorEntries(
 			State:   GlobalTabletCatalogLocatorLive,
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].LocalID < entries[j].LocalID
+	slices.SortFunc(entries, func(a, b GlobalTabletCatalogLocatorEntry) int {
+		return int(a.LocalID) - int(b.LocalID)
 	})
 	return entries, nil
 }
