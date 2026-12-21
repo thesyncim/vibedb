@@ -169,12 +169,15 @@ func (s *session) finishExtendedBatch() error {
 		case sqldriver.SessionFailedTransaction:
 			err = s.sql.Rollback(s.operationContext())
 			s.discardTxNotifications()
+			s.restoreTxParams(true)
 		case sqldriver.SessionInTransaction:
 			err = s.sql.Commit(s.operationContext())
 			if err == nil {
 				s.commitTxNotifications()
+				s.restoreTxParams(false)
 			} else {
 				s.discardTxNotifications()
+				s.restoreTxParams(true)
 			}
 		}
 		if err != nil {
@@ -938,10 +941,9 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 			s.extendedSQL = true
 			return nil
 		}
-		if err := s.sql.Begin(s.operationContext(), sqldriver.TxOptions{}); err != nil {
+		if err := s.beginImplicitTransaction(); err != nil {
 			return asPGErrorIn(err, stmt.sql)
 		}
-		s.transactionIsolation = sqldriver.IsolationDefault
 		s.implicitExtended = true
 	}
 	s.extendedSQL = true
