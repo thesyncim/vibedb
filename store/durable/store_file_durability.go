@@ -376,14 +376,18 @@ func (c *Table) readerFileStateNoError() *fileStoreState {
 }
 
 // Two rotating records plus one for a retained snapshot or durable base.
-type columnarPublications [3]fileStoreState
+type columnarPublications struct {
+	roots [3]fileStoreState
+	// Writer-only eviction hints. These references never pin a cache frame.
+	retained [8]storeio.PageRef
+}
 
 // A direct columnar batch can be the first columnar operation on an
 // otherwise ordinary table. Load the slot registry AFTER sampling the state
 // pointer, before reading any field. Registration precedes first publication.
 func (c *Table) reusableColumnarState(state *fileStoreState) bool {
 	slots := c.columnarCuts.Load()
-	return slots != nil && (state == &slots[0] || state == &slots[1] || state == &slots[2])
+	return slots != nil && (state == &slots.roots[0] || state == &slots.roots[1] || state == &slots.roots[2])
 }
 
 // A durability callback owns every record still in the publication ring.
@@ -408,8 +412,8 @@ func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileSto
 			slots = new(columnarPublications)
 			c.columnarCuts.Store(slots)
 		}
-		for i := range slots {
-			next := &slots[i]
+		for i := range slots.roots {
+			next := &slots.roots[i]
 			if next == c.state.Load() || next == c.visibleState.Load() || next == c.durableState.Load() || next == c.primaryCheckpointBase || c.pendingColumnarState(next) {
 				continue
 			}

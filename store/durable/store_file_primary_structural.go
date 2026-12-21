@@ -1491,12 +1491,8 @@ stageStructuralExactAndState:
 		// The writer's path still pins the superseded leaf and its parents.
 		// All borrowed routes have been consumed. Other leases remain intact.
 		path.Release()
-		durable := c.committer.DurableGeneration()
-		for _, ref := range c.retireRefScratch {
-			if ref.Generation <= durable {
-				c.cache.Invalidate(ref)
-			}
-		}
+		// Reusing the router already proved no lease holds this root.
+		c.trimColumnarFrames(!reuse && c.leases.Pins(generation-1))
 	}
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
@@ -2509,4 +2505,32 @@ func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 		return false, commitErr
 	}
 	return true, nil
+}
+
+// Keep a small window of replaced pages warm for the newest snapshot.
+// Intermediate writes still shed clean frames immediately. Older snapshots
+// can reload from disk under the normal extent retirement rules.
+func (c *Table) trimColumnarFrames(keepPrevious bool) {
+	durable := c.committer.DurableGeneration()
+	var keep []storeio.PageRef
+	if pub := c.columnarCuts.Load(); pub != nil && keepPrevious {
+		for i, ref := range pub.retained {
+			if ref.Generation == 0 {
+				break
+			}
+			c.cache.Invalidate(ref)
+			pub.retained[i] = storeio.PageRef{}
+		}
+		keep = pub.retained[:0]
+	}
+	for _, ref := range c.retireRefScratch {
+		if ref.Generation > durable {
+			continue
+		}
+		if len(keep) < cap(keep) {
+			keep = append(keep, ref)
+			continue
+		}
+		c.cache.Invalidate(ref)
+	}
 }

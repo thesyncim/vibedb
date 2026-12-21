@@ -2100,7 +2100,8 @@ func TestColumnarPhysicalPublicationObservers(t *testing.T) {
 // durable watermark or a checkpoint still owns one of the publications.
 func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	var table Table
-	slots := new(columnarPublications)
+	pub := new(columnarPublications)
+	slots := &pub.roots
 	slots[2].root.Generation = 7
 	leases, err := storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{MaxLeases: 1})
 	if err != nil {
@@ -2114,7 +2115,7 @@ func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	defer pin.Release()
 	slots[0].root.Generation = 1
 	slots[1].root.Generation = 2
-	table.columnarCuts.Store(slots)
+	table.columnarCuts.Store(pub)
 	table.state.Store(&slots[1])
 	before := *slots
 	next := fileStoreState{}
@@ -2306,7 +2307,25 @@ func TestColumnarPinnedCleanFrameReuse(t *testing.T) {
 		t.Fatalf("retained superseded frames: %d -> %d", initial.ReadyFrames, after.ReadyFrames)
 	}
 	read()
-	if table.cache.Stats().PageReads <= after.PageReads {
+	if table.cache.Stats().PageReads != after.PageReads {
+		t.Fatal("warm snapshot reread a page")
+	}
+	newer, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newer.Close()
+	want := b.Cols[1].I64[0]
+	write()
+	before := table.cache.Stats().PageReads
+	if found, err := newer.GetColumnarInto(keys[0], []int{1}, dst); err != nil || !found || dst.Cols[0].Int64(0) != want {
+		t.Fatalf("newer snapshot found=%v err=%v", found, err)
+	}
+	if table.cache.Stats().PageReads != before {
+		t.Fatal("newer snapshot reread a page")
+	}
+	read()
+	if table.cache.Stats().PageReads <= before {
 		t.Fatal("expected a reload from the snapshot's durable root")
 	}
 	if found, err := table.GetColumnarInto(keys[0], []int{1}, dst); err != nil || !found || dst.Cols[0].Int64(0) != b.Cols[1].I64[0] {

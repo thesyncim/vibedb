@@ -1331,3 +1331,28 @@ Repeating the 4,096-commit pinned profile reduced the measured heap
 from 98 to 2 B/op. The earlier 384 KiB of frame block growth disappeared.
 `TestColumnarPinnedCleanFrameReuse` verifies that the cache stays
 bounded during 24 replacements and the old row reloads from disk.
+
+### Snapshot readback during rewrites
+
+`BenchmarkColumnarSnapshotReadback` reads the first row after each
+50-row rewrite and checks its value against the snapshot taken at the
+start of each block of 32 commits. The counter measures cache page
+loads across the entire block. It does not measure physical device I/O.
+
+When a snapshot holds the outgoing root, the writer skips immediate
+eviction for up to eight replaced pages. They still compete for ordinary
+cache space. The next such replacement retires the previous hints.
+`TestColumnarPinnedCleanFrameReuse` keeps both snapshots open and checks
+that the newer row stays warm and the older row reloads correctly.
+
+Four alternating pairs of 512 commits on Linux arm64 tmpfs against
+`6d53e4c8e` gave these medians. Every readback run went from one page
+load per snapshot to zero. Readback time increased 6.2% on this setup.
+The timing ranges overlap, so a latency win remains unproven.
+
+| Workload | Earlier time | New time | Earlier B/op | New B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Snapshot readback | 58.7 µs | 62.4 µs | 11 | 5.5 |
+| Pinned rewrite | 63.2 µs | 63.1 µs | 6 | 5 |
+| 50 rows, no reader | 63.9 µs | 68.6 µs | 0 | 0 |
+| 1,024 rows, no reader | 499.2 µs | 505.8 µs | 0 | 0 |
