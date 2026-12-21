@@ -72,6 +72,15 @@ const (
 	OutputSQLInt2
 	OutputSQLInt4
 	OutputSQLNumeric
+	// The declared date/time types MIN and MAX keep. Cells are TypeString
+	// holding the type's PostgreSQL output form (timestamps in the stored
+	// fixed-width UTC form, which adapters print in the session's style).
+	OutputSQLTimestamp
+	OutputSQLTimestampTZ
+	OutputSQLDate
+	OutputSQLTime
+	OutputSQLTimeTZ
+	OutputSQLInterval
 )
 
 // IsSQLNumber reports every representation whose cells are SQL numbers.
@@ -147,8 +156,12 @@ func (q *Query) AppendSchema(dst []OutputColumn) []OutputColumn {
 			Reduction: Reduction(col.agg),
 			Type:      valueType,
 		}
-		if col.agg == aggSum || col.agg == aggAvg {
+		switch col.agg {
+		case aggSum, aggAvg:
 			out.Representation = aggregateRepresentation(col.agg == aggAvg, col.argType)
+		case aggMin, aggMax:
+			out.Representation = extremeRepresentation(col.argType)
+			out.Type = extremeValueType(col.argType)
 		}
 		dst = append(dst, out)
 	}

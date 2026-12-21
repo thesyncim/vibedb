@@ -992,8 +992,10 @@ func (s *Statement) AppendSchema(dst []OutputColumn) []OutputColumn {
 				col.Representation = aggregateRepresentation(true, sp.argType)
 			case sqlast.AggMin:
 				col.Reduction = ReductionMin
+				col.Representation = extremeRepresentation(sp.argType)
 			case sqlast.AggMax:
 				col.Reduction = ReductionMax
+				col.Representation = extremeRepresentation(sp.argType)
 			case sqlast.AggStringAgg:
 				col.Type = TypeString
 			case sqlast.AggBoolAnd, sqlast.AggBoolOr:

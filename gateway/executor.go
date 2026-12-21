@@ -1736,7 +1736,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 	if len(pl.aggregates) != 0 {
 		if len(pl.groupKeys) != 0 {
 			columns, rows, err = mergeGroupedAggregateRows(
-				results, pl.aggregates, pl.groupKeys, p.MaxAggregateBytes,
+				results, pl.aggregates, pl.extremeOrders, pl.groupKeys, p.MaxAggregateBytes,
 			)
 			if err == nil && pl.avg != nil {
 				columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
@@ -1747,7 +1747,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 				)
 			}
 		} else {
-			columns, rows, err = mergeAggregateRows(results, pl.aggregates, p.MaxAggregateBytes)
+			columns, rows, err = mergeAggregateRows(results, pl.aggregates, pl.extremeOrders, p.MaxAggregateBytes)
 			if err == nil && pl.avg != nil {
 				columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
 			}
@@ -1795,7 +1795,7 @@ func (e *Executor) fanoutGroupedBatches(
 	var disjointRows [][]shardservice.Cell
 	var disjointBytes uint64
 	if !pl.groupLocal {
-		merger, err = newGroupedAggregateMerger(pl.aggregates, pl.groupKeys, p.MaxAggregateBytes)
+		merger, err = newGroupedAggregateMerger(pl.aggregates, pl.extremeOrders, pl.groupKeys, p.MaxAggregateBytes)
 		if err != nil {
 			return nil, err
 		}

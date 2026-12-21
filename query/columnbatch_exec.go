@@ -1011,6 +1011,12 @@ func (p *plan) accumulateColumnBatch(
 			}
 
 		case aggMin, aggMax:
+			if col.num < 0 {
+				if err := foldTextExtremes(&accs[c], col, ctx, selected, dense, rowCount, budget, cancel); err != nil {
+					return err
+				}
+				continue
+			}
 			nc := &ctx.nums[col.num]
 			if nc.denseInt && (dense || strictlyAscending) {
 				ok, err := minMaxInt64ColumnBatch(&accs[c], col.agg, nc, selected, dense, budget, cbSel, cancel)
@@ -1051,6 +1057,51 @@ func (p *plan) accumulateColumnBatch(
 		}
 	}
 	return w.checkCanceled()
+}
+
+// foldTextExtremes folds a typed text, date/time or interval MIN or MAX
+// over the batch's selected rows.
+func foldTextExtremes(
+	acc *aggAcc,
+	col planColumn,
+	ctx *execCtx,
+	selected []int,
+	dense bool,
+	rowCount int,
+	budget *aggregateBudget,
+	cancel *CancelFlag,
+) error {
+	if col.value < 0 {
+		return nil
+	}
+	if denseCols := ctx.denseColsSlice(); col.value < len(denseCols) && denseCols[col.value].valid {
+		return nil // a dense int64 column holds no strings
+	}
+	vals := ctx.values[col.value]
+	order := ExtremeOrderOf(col.argType)
+	fold := func(i, row int) error {
+		if err := cancellationCheckpoint(cancel, i); err != nil {
+			return err
+		}
+		if vals[row].kind != kindString {
+			return nil
+		}
+		return acc.foldExtreme(col.agg, order, vals[row], 1, budget)
+	}
+	if dense {
+		for row := 0; row < rowCount; row++ {
+			if err := fold(row, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i, row := range selected {
+		if err := fold(i, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func countNonNullColumnBatch(

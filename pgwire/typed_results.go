@@ -41,6 +41,10 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 		return typeDate, true
 	case "TIME":
 		return typeTime, true
+	case "TIMETZ":
+		return typeTimetz, true
+	case "INTERVAL":
+		return typeInterval, true
 	case "UUID":
 		return typeUUID, true
 	case "BYTEA":
@@ -85,6 +89,8 @@ func nativeTypedCellWireSize(cell query.Cell, oid int32, format int16) (int, err
 		return timestampCellWireSize(cell, format, false)
 	case oidTimestamptz:
 		return timestampCellWireSize(cell, format, true)
+	case oidInterval, oidTimetz:
+		return textOrFixedCellWireSize(cell, format, oid)
 	default:
 		return 0, newError(sqlstateInternalError, "unhandled native column type")
 	}
@@ -106,6 +112,8 @@ func appendNativeTypedCell(dst []byte, cell query.Cell, oid int32, format int16,
 		return appendTimestampCell(dst, cell, format, rem, false)
 	case oidTimestamptz:
 		return appendTimestampCell(dst, cell, format, rem, true)
+	case oidInterval, oidTimetz:
+		return appendTextOrFixedCell(dst, cell, format, rem, oid)
 	default:
 		return dst, rem, newError(sqlstateInternalError, "unhandled native column type")
 	}

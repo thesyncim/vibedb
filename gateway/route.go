@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"github.com/thesyncim/vibedb/query"
 	"slices"
 	"sync"
 
@@ -70,14 +71,16 @@ type plan struct {
 	offset       int
 	hasLimit     bool
 	aggregates   []sqlast.AggKind
-	groupKeys    []int
-	aggHeaders   []string
-	repartition  bool
-	groupLocal   bool
-	fts          *boundFTSPlan
-	avg          *preparedAVGPlan
-	physical     *queryplanner.Plan
-	planning     queryplanner.OptimizerStatistics
+	// extremeOrders orders each MIN or MAX column's states (planner).
+	extremeOrders []query.ExtremeOrder
+	groupKeys     []int
+	aggHeaders    []string
+	repartition   bool
+	groupLocal    bool
+	fts           *boundFTSPlan
+	avg           *preparedAVGPlan
+	physical      *queryplanner.Plan
+	planning      queryplanner.OptimizerStatistics
 }
 
 var planPool = sync.Pool{New: func() any { return &plan{} }}
@@ -325,6 +328,7 @@ func (e *Executor) routeContextCached(
 	pl.offset = bound.offset
 	pl.hasLimit = bound.hasLimit
 	pl.aggregates = bound.aggregates
+	pl.extremeOrders = bound.extremeOrders
 	pl.groupKeys = bound.groupKeys
 	pl.aggHeaders = bound.aggHeaders
 	pl.repartition = physicalPlanContains(physical, queryplanner.OpRepartition)

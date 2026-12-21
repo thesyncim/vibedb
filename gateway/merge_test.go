@@ -116,7 +116,7 @@ func BenchmarkMergeGroupedPartialAggregates1K(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(inputBytes)
 	for b.Loop() {
-		_, rows, err := mergeGroupedAggregateRows(results, kinds, []int{0}, 64<<20)
+		_, rows, err := mergeGroupedAggregateRows(results, kinds, nil, []int{0}, 64<<20)
 		if err != nil || len(rows) != groups {
 			b.Fatalf("merge = %d rows, %v", len(rows), err)
 		}
@@ -271,7 +271,7 @@ func TestMergeAggregateRowsExact(t *testing.T) {
 	}
 	columns, rows, err := mergeAggregateRows(results, []sqlast.AggKind{
 		sqlast.AggCount, sqlast.AggSum, sqlast.AggMin, sqlast.AggMax,
-	}, 1<<20)
+	}, nil, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestMergeGroupedAggregateRowsExactCanonicalKeys(t *testing.T) {
 	kinds := []sqlast.AggKind{
 		sqlast.AggNone, sqlast.AggCount, sqlast.AggSum, sqlast.AggMin, sqlast.AggMax,
 	}
-	columns, rows, err := mergeGroupedAggregateRows(results, kinds, []int{0}, 1<<20)
+	columns, rows, err := mergeGroupedAggregateRows(results, kinds, nil, []int{0}, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestMergeGroupedAggregateRowsAdmissionAndMalformedKey(t *testing.T) {
 		Rows: [][]shardservice.Cell{{cell("1x"), cell("1")}},
 	}
 	if _, _, err := mergeGroupedAggregateRows(
-		[]*shardservice.ShardResponse{malformed}, kinds, []int{0}, 1<<20,
+		[]*shardservice.ShardResponse{malformed}, kinds, nil, []int{0}, 1<<20,
 	); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("malformed grouped key error = %v, want ErrMergeAggregate", err)
 	}
@@ -349,13 +349,13 @@ func TestMergeGroupedAggregateRowsAdmissionAndMalformedKey(t *testing.T) {
 		Rows: [][]shardservice.Cell{{cell(`"large-group-key"`), cell("1")}},
 	}
 	if _, _, err := mergeGroupedAggregateRows(
-		[]*shardservice.ShardResponse{valid}, kinds, []int{0}, 1,
+		[]*shardservice.ShardResponse{valid}, kinds, nil, []int{0}, 1,
 	); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("grouped state cap error = %v, want ErrMergeAggregate", err)
 	}
 
 	if _, _, err := mergeGroupedAggregateRows(
-		[]*shardservice.ShardResponse{valid}, kinds, []int{1}, 1<<20,
+		[]*shardservice.ShardResponse{valid}, kinds, nil, []int{1}, 1<<20,
 	); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("invalid grouped program error = %v, want ErrMergeAggregate", err)
 	}
@@ -376,7 +376,7 @@ func TestMergeGroupedAggregateIntegerPromotionAndKeyOnlyDedup(t *testing.T) {
 		},
 	}
 	_, rows, err := mergeGroupedAggregateRows(results,
-		[]sqlast.AggKind{sqlast.AggNone, sqlast.AggCount, sqlast.AggSum},
+		[]sqlast.AggKind{sqlast.AggNone, sqlast.AggCount, sqlast.AggSum}, nil,
 		[]int{0}, 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -394,7 +394,7 @@ func TestMergeGroupedAggregateIntegerPromotionAndKeyOnlyDedup(t *testing.T) {
 			Rows: [][]shardservice.Cell{{cell("1e0")}}},
 	}
 	_, rows, err = mergeGroupedAggregateRows(
-		keyOnly, []sqlast.AggKind{sqlast.AggNone}, []int{0}, 1<<20,
+		keyOnly, []sqlast.AggKind{sqlast.AggNone}, nil, []int{0}, 1<<20,
 	)
 	if err != nil || len(rows) != 1 || string(rows[0][0].Bytes) != "1" {
 		t.Fatalf("key-only grouped dedup = %+v, %v", rows, err)
@@ -403,7 +403,7 @@ func TestMergeGroupedAggregateIntegerPromotionAndKeyOnlyDedup(t *testing.T) {
 
 func TestGroupedAggregateMergerOwnsStreamedInputs(t *testing.T) {
 	merger, err := newGroupedAggregateMerger(
-		[]sqlast.AggKind{sqlast.AggNone, sqlast.AggMin}, []int{0}, 1<<20,
+		[]sqlast.AggKind{sqlast.AggNone, sqlast.AggMin}, nil, []int{0}, 1<<20,
 	)
 	if err != nil {
 		t.Fatalf("newGroupedAggregateMerger: %v", err)
@@ -492,7 +492,7 @@ func TestMergeAggregateNullAndMalformedStates(t *testing.T) {
 	}
 	_, rows, err := mergeAggregateRows(nulls, []sqlast.AggKind{
 		sqlast.AggCount, sqlast.AggSum, sqlast.AggMin, sqlast.AggMax,
-	}, 1024)
+	}, nil, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestMergeAggregateNullAndMalformedStates(t *testing.T) {
 
 	bad := aggregateResponse(cell("1"))
 	bad.Rows = append(bad.Rows, []shardservice.Cell{cell("2")})
-	if _, _, err := mergeAggregateRows([]*shardservice.ShardResponse{bad}, []sqlast.AggKind{sqlast.AggCount}, 1024); !errors.Is(err, ErrMergeAggregate) {
+	if _, _, err := mergeAggregateRows([]*shardservice.ShardResponse{bad}, []sqlast.AggKind{sqlast.AggCount}, nil, 1024); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("malformed aggregate error = %v", err)
 	}
 	malformedExtrema := []*shardservice.ShardResponse{
@@ -512,7 +512,7 @@ func TestMergeAggregateNullAndMalformedStates(t *testing.T) {
 	}
 	if _, _, err := mergeAggregateRows(malformedExtrema, []sqlast.AggKind{
 		sqlast.AggCount, sqlast.AggSum, sqlast.AggMin, sqlast.AggMax,
-	}, 1024); !errors.Is(err, ErrMergeAggregate) {
+	}, nil, 1024); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("malformed extrema error = %v, want ErrMergeAggregate", err)
 	}
 	malformedNumber := []*shardservice.ShardResponse{
@@ -520,7 +520,7 @@ func TestMergeAggregateNullAndMalformedStates(t *testing.T) {
 	}
 	if _, _, err := mergeAggregateRows(malformedNumber, []sqlast.AggKind{
 		sqlast.AggCount, sqlast.AggSum, sqlast.AggMin, sqlast.AggMax,
-	}, 1024); !errors.Is(err, ErrMergeAggregate) {
+	}, nil, 1024); !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("malformed numeric extrema error = %v, want ErrMergeAggregate", err)
 	}
 }
@@ -531,7 +531,7 @@ func TestMergeSumRejectsExponentExpansionBeforeBigArithmetic(t *testing.T) {
 		aggregateResponse(cell("1"), cell("-1e1000000000")),
 	}
 	_, _, err := mergeAggregateRows(results,
-		[]sqlast.AggKind{sqlast.AggCount, sqlast.AggSum}, 1024)
+		[]sqlast.AggKind{sqlast.AggCount, sqlast.AggSum}, nil, 1024)
 	if !errors.Is(err, ErrMergeAggregate) {
 		t.Fatalf("merge error = %v, want ErrMergeAggregate", err)
 	}

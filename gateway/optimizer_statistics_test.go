@@ -324,7 +324,7 @@ func BenchmarkGroupedLocalityFinalization(b *testing.B) {
 						b.Fatal(len(out))
 					}
 				} else {
-					merger, err := newGroupedAggregateMerger([]sqlast.AggKind{sqlast.AggNone, sqlast.AggCount}, []int{0}, 256<<20)
+					merger, err := newGroupedAggregateMerger([]sqlast.AggKind{sqlast.AggNone, sqlast.AggCount}, nil, []int{0}, 256<<20)
 					if err != nil {
 						b.Fatal(err)
 					}

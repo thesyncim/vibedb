@@ -7,7 +7,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/exchange"
 	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
-	vibejson "github.com/thesyncim/vibejson"
 )
 
 var nullJSON = [...]byte{'n', 'u', 'l', 'l'}
@@ -165,7 +164,7 @@ func (m *Merger) Reserve(groupsHint int) {
 			if cap(m.sums[column]) < groupsHint {
 				m.sums[column] = make([]exactSum, 0, groupsHint)
 			}
-		case Min, Max:
+		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
 			if cap(m.extrema[column]) < groupsHint {
 				m.extrema[column] = make([]extreme, 0, groupsHint)
 			}
@@ -229,8 +228,9 @@ func (m *Merger) Add(row []exchange.Cell) error {
 			if err := m.growState(previous, m.sums[column][group].retainedBytes()); err != nil {
 				return err
 			}
-		case Min, Max:
-			if err := m.addExtreme(&m.extrema[column][group], cell, kind == Max); err != nil {
+		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
+			_, maximum, order := kind.Extreme()
+			if err := m.addExtreme(&m.extrema[column][group], cell, maximum, order); err != nil {
 				return err
 			}
 		default:
@@ -269,46 +269,34 @@ func (m *Merger) addGroup(row []exchange.Cell, keyBytes int) error {
 			m.counts[column] = append(m.counts[column], exactCount{})
 		case Sum:
 			m.sums[column] = append(m.sums[column], exactSum{})
-		case Min, Max:
+		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
 			m.extrema[column] = append(m.extrema[column], extreme{})
 		}
 	}
 	return nil
 }
 
-func (m *Merger) addExtreme(state *extreme, cell exchange.Cell, maximum bool) error {
+func (m *Merger) addExtreme(state *extreme, cell exchange.Cell, maximum bool, order queryengine.ExtremeOrder) error {
 	if cell.Null {
 		return nil
 	}
-	spelling := trimJSONSpace(cell.Bytes)
-	ival, isInt := parseCanonicalInt64(spelling)
-	if !isInt {
-		if !vibejson.Valid(spelling) || len(spelling) == 0 ||
-			(spelling[0] != '-' && (spelling[0] < '0' || spelling[0] > '9')) {
-			return fmt.Errorf("%w: MIN/MAX state is not numeric", ErrAggregate)
-		}
+	in, scratch, err := parseExtreme(cell, order, m.numberScratch)
+	m.numberScratch = scratch
+	if err != nil {
+		return err
 	}
-	replace := !state.set
-	if state.set {
-		if isInt && state.isInt {
-			if maximum {
-				replace = ival > state.ival
-			} else {
-				replace = ival < state.ival
-			}
-		} else {
-			comparison := queryengine.CompareValidatedJSONNumbers(spelling, state.number)
-			replace = (maximum && comparison > 0) || (!maximum && comparison < 0)
-		}
-	}
-	if !replace {
+	if !state.replaces(in, maximum, order) {
 		return nil
 	}
-	if err := m.charge(uint64(len(cell.Bytes))); err != nil {
+	if err := m.charge(uint64(len(cell.Bytes) + len(in.text))); err != nil {
 		return err
 	}
 	owned := exchange.Cell{Bytes: m.input.appendBytes(cell.Bytes)}
-	state.cell, state.number, state.ival, state.isInt, state.set = owned, trimJSONSpace(owned.Bytes), ival, isInt, true
+	state.cell, state.number, state.ival, state.isInt, state.set = owned, trimJSONSpace(owned.Bytes), in.ival, in.isInt, true
+	state.text = nil
+	if order.Textual() {
+		state.text = m.input.appendBytes(in.text)
+	}
 	return nil
 }
 
@@ -358,7 +346,7 @@ func (m *Merger) Finish() ([][]exchange.Cell, error) {
 					}
 					*cell = exchange.Cell{Bytes: spelling}
 				}
-			case Min, Max:
+			case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
 				state := &m.extrema[column][group]
 				if state.set {
 					*cell = state.cell

@@ -132,7 +132,7 @@ func (e *Executor) queryGlobalIndex(
 				cause: ErrDistributedPlanUnsupported,
 			}
 		}
-		plan := &plan{aggregates: bound.aggregates, groupKeys: bound.groupKeys,
+		plan := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
 			aggHeaders: bound.aggHeaders}
 		if len(bound.aggregates) != 0 {
 			return globalIndexExecution{result: emptyAggregateResult(plan)}, nil
@@ -244,7 +244,7 @@ func (e *Executor) queryGlobalIndex(
 					cause: ErrDistributedPlanUnsupported,
 				}
 			}
-			plan := &plan{aggregates: bound.aggregates, groupKeys: bound.groupKeys,
+			plan := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
 				aggHeaders: bound.aggHeaders}
 			result := &Result{Kind: shardservice.ResponseRows}
 			if len(bound.aggregates) != 0 {
@@ -272,7 +272,7 @@ func (e *Executor) queryGlobalIndex(
 		basePlan := &plan{
 			calls: baseCalls, order: bound.order, limit: bound.limit,
 			offset: bound.offset, hasLimit: bound.hasLimit,
-			aggregates: bound.aggregates, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
+			aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
 		}
 		var result *Result
 		var queryErr error
@@ -348,7 +348,7 @@ func (e *Executor) queryGlobalIndexReplicated(
 				cause: ErrDistributedPlanUnsupported,
 			}
 		}
-		pl := &plan{aggregates: bound.aggregates, groupKeys: bound.groupKeys,
+		pl := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
 			aggHeaders: bound.aggHeaders}
 		result := &Result{Kind: shardservice.ResponseRows}
 		if len(bound.aggregates) != 0 {
@@ -362,7 +362,7 @@ func (e *Executor) queryGlobalIndexReplicated(
 	basePlan := &plan{
 		calls: baseCalls, order: bound.order, limit: bound.limit,
 		offset: bound.offset, hasLimit: bound.hasLimit,
-		aggregates: bound.aggregates, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
+		aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
 		readCut: staleCut,
 	}
 	var result *Result

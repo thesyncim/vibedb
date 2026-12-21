@@ -263,8 +263,8 @@ type planGroupPostOrder struct {
 type planColumn struct {
 	agg     aggKind
 	argType sqlast.SQLType // static argument type; float SUM and AVG answer float8
-	value   int            // scalar-column index for a projection or COUNT(path); -1 for COUNT(*)
-	num     int            // numeric-column index for SUM/AVG/MIN/MAX; -1 otherwise
+	value   int            // scalar-column index for a projection, COUNT(path) or a textual MIN/MAX; -1 otherwise
+	num     int            // numeric-column index for SUM/AVG and numeric MIN/MAX; -1 otherwise
 	slot    int            // for a grouped projection, its position in groupCols; -1 otherwise
 }
 
@@ -468,11 +468,21 @@ func (c *compiler) buildPlan(q *Query, p *plan) error {
 			if col.semanticOnly {
 				continue
 			}
-			idx, err := c.addPath(numReg, col.spec)
-			if err != nil {
-				return err
+			if (col.agg == aggMin || col.agg == aggMax) && ExtremeOrderOf(col.argType).Textual() {
+				// A typed text, date/time or interval argument folds whole
+				// scalars; the numeric registry would drop its strings.
+				idx, err := c.addPath(values, col.spec)
+				if err != nil {
+					return err
+				}
+				pc.value = idx
+			} else {
+				idx, err := c.addPath(numReg, col.spec)
+				if err != nil {
+					return err
+				}
+				pc.num = idx
 			}
-			pc.num = idx
 		}
 		p.headers = append(p.headers, col.header)
 		p.columns = append(p.columns, pc)

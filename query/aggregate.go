@@ -192,8 +192,13 @@ type numberAcc struct {
 	n       int
 	sum     decimalSum
 	average decimalSum
+	// extreme is the MIN or MAX so far. Its bytes live in owned, never in
+	// the batch or spill page it came from (see copyAggregateExtreme).
 	extreme scalar
 	owned   []byte
+	// key caches the parsed ordering key of a timetz or interval extreme.
+	key   extremeKey
+	keyOK bool
 }
 
 // decimalSum is coefficient × 10^scale. The compact form covers the ordinary
@@ -241,6 +246,7 @@ func (a *numberAcc) reset() {
 	a.n = 0
 	a.extreme = scalar{}
 	a.owned = a.owned[:0]
+	a.keyOK = false
 	a.sum.reset()
 	a.average.reset()
 }
@@ -403,18 +409,7 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			a.numN++
 			return nil
 		}
-		n, err := a.number(b)
-		if err != nil {
-			return err
-		}
-		if n.n == 0 || compareScalar(value, n.extreme) < 0 {
-			if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(len(value.num))); err != nil {
-				return err
-			}
-			n.extreme = value
-		}
-		n.n++
-		return nil
+		return a.foldExtreme(kind, ExtremeJSON, value, 1, b)
 	case aggMax:
 		if a.flags&aggFlagOverflow == 0 && isCanonicalInlineInt64(value) {
 			if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(len(value.num))); err != nil {
@@ -427,18 +422,7 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 			a.numN++
 			return nil
 		}
-		n, err := a.number(b)
-		if err != nil {
-			return err
-		}
-		if n.n == 0 || compareScalar(value, n.extreme) > 0 {
-			if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(len(value.num))); err != nil {
-				return err
-			}
-			n.extreme = value
-		}
-		n.n++
-		return nil
+		return a.foldExtreme(kind, ExtremeJSON, value, 1, b)
 	}
 	return nil
 }
@@ -645,39 +629,6 @@ func (s *decimalSum) addCompact(
 	s.termCoeff.SetInt64(smallCoeff)
 	s.termScale.SetInt64(smallScale)
 	return s.addBigTerm(lease, budget)
-}
-
-func detachAggregateExtremes(accs []aggAcc, columns []planColumn) {
-	for i := range accs {
-		if columns[i].agg != aggMin && columns[i].agg != aggMax {
-			continue
-		}
-		n := accs[i].num
-		if n == nil || n.n == 0 {
-			continue
-		}
-		if len(n.extreme.num) == 0 {
-			if !n.extreme.isInt {
-				continue
-			}
-			n.owned = strconv.AppendInt(n.owned[:0], n.extreme.ival, 10)
-		} else {
-			n.owned = append(n.owned[:0], n.extreme.num...)
-		}
-		n.extreme.num = n.owned
-		n.extreme.raw = n.owned
-	}
-}
-
-func copyAggregateExtreme(dst *numberAcc, src scalar) {
-	if len(src.num) == 0 && src.isInt {
-		dst.owned = strconv.AppendInt(dst.owned[:0], src.ival, 10)
-	} else {
-		dst.owned = append(dst.owned[:0], src.num...)
-	}
-	dst.extreme = src
-	dst.extreme.num = dst.owned
-	dst.extreme.raw = dst.owned
 }
 
 func (s *decimalSum) parseBigTerm(

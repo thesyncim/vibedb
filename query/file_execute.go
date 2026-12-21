@@ -1831,10 +1831,6 @@ func (p *plan) makeFilePartial(
 	default:
 		return p.makeFileRowsPartial(part, selected, ctx, batch, slot, arena, mode, w)
 	}
-	for i := range part.groups {
-		detachAggregateExtremes(part.groups[i].accs, p.columns)
-	}
-	detachAggregateExtremes(part.accs, p.columns)
 	return part
 }
 
@@ -2385,92 +2381,10 @@ func mergeAggs(
 				}
 				dn.n += s.num.n
 			}
-		case aggMin:
-			if s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineExtreme != 0 {
-				if d.flags&aggFlagOverflow == 0 {
-					if err := d.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
-						return err
-					}
-					if d.flags&aggFlagInlineExtreme == 0 || s.smallCoeff < d.smallCoeff {
-						d.smallCoeff = s.smallCoeff
-						d.flags |= aggFlagInlineExtreme
-					}
-					d.numN += s.numN
-					continue
-				}
-				dn, err := d.number(budget)
-				if err != nil {
-					return err
-				}
-				cand := scalar{kind: kindNumber, isInt: true, ival: s.smallCoeff}
-				if dn.n == 0 || compareScalar(cand, dn.extreme) < 0 {
-					if err := d.lease.reserve(budget, aggregateAccBaseBytes+24); err != nil {
-						return err
-					}
-					copyAggregateExtreme(dn, cand)
-				}
-				dn.n += s.numN
-				continue
-			}
-			if s.num == nil {
-				continue
-			}
-			dn, err := d.number(budget)
-			if err != nil {
+		case aggMin, aggMax:
+			if err := d.mergeExtreme(columns[i].agg, ExtremeOrderOf(columns[i].argType), &s, budget); err != nil {
 				return err
 			}
-			if dn.n == 0 || compareScalar(s.num.extreme, dn.extreme) < 0 {
-				if err := d.lease.reserve(
-					budget, aggregateAccBaseBytes+int64(len(s.num.extreme.num)),
-				); err != nil {
-					return err
-				}
-				copyAggregateExtreme(dn, s.num.extreme)
-			}
-			dn.n += s.num.n
-		case aggMax:
-			if s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineExtreme != 0 {
-				if d.flags&aggFlagOverflow == 0 {
-					if err := d.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
-						return err
-					}
-					if d.flags&aggFlagInlineExtreme == 0 || s.smallCoeff > d.smallCoeff {
-						d.smallCoeff = s.smallCoeff
-						d.flags |= aggFlagInlineExtreme
-					}
-					d.numN += s.numN
-					continue
-				}
-				dn, err := d.number(budget)
-				if err != nil {
-					return err
-				}
-				cand := scalar{kind: kindNumber, isInt: true, ival: s.smallCoeff}
-				if dn.n == 0 || compareScalar(cand, dn.extreme) > 0 {
-					if err := d.lease.reserve(budget, aggregateAccBaseBytes+24); err != nil {
-						return err
-					}
-					copyAggregateExtreme(dn, cand)
-				}
-				dn.n += s.numN
-				continue
-			}
-			if s.num == nil {
-				continue
-			}
-			dn, err := d.number(budget)
-			if err != nil {
-				return err
-			}
-			if dn.n == 0 || compareScalar(s.num.extreme, dn.extreme) > 0 {
-				if err := d.lease.reserve(
-					budget, aggregateAccBaseBytes+int64(len(s.num.extreme.num)),
-				); err != nil {
-					return err
-				}
-				copyAggregateExtreme(dn, s.num.extreme)
-			}
-			dn.n += s.num.n
 		}
 	}
 	return nil
@@ -3102,18 +3016,22 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 		if err != nil {
 			return aggAcc{}, err
 		}
-		if (kind == aggMin || kind == aggMax) && numN > 0 && extreme.kind != kindNumber {
-			return aggAcc{}, fmt.Errorf("%w: non-numeric extreme for min/max aggregate", ErrSpillCorrupt)
+		if (kind == aggMin || kind == aggMax) && numN > 0 && extreme.kind != kindNumber && extreme.kind != kindString {
+			return aggAcc{}, fmt.Errorf("%w: min/max extreme of kind %d", ErrSpillCorrupt, extreme.kind)
 		}
 		payload := saturatedBytes(int64(len(coeffBytes)), int64(len(scaleBytes)))
-		payload = saturatedBytes(payload, int64(len(extreme.num)))
+		payload = saturatedBytes(payload, int64(len(extreme.num)+len(extreme.sval)))
 		payload = saturatedBytes(payload, 32)
 		need := saturatedBytes(aggregateAccBaseBytes, saturatedProduct(8, payload))
 		if err := out.lease.reserve(budget, need); err != nil {
 			return aggAcc{}, err
 		}
 		out.flags = aggFlagOverflow
-		out.num = &numberAcc{n: int(numN), extreme: extreme}
+		out.num = &numberAcc{n: int(numN)}
+		if kind == aggMin || kind == aggMax {
+			// The decoded extreme borrows the spill frame; the state owns a copy.
+			copyAggregateExtreme(out.num, extreme)
+		}
 		if !sumSet {
 			return out, nil
 		}
@@ -3607,7 +3525,7 @@ type spillResultStorage struct {
 }
 
 // Keep only the selected result, independently of the input frame. An
-// overflow accumulator owns its number, but its extremum can alias the frame.
+// overflow accumulator owns its number and its extremum.
 func (s *spillResultStorage) ownGroup(g fileGroup, columns []planColumn) fileGroup {
 	key := takeSpillSpan(&s.frames, len(g.key), 16<<10)
 	copy(key, g.key)
@@ -3620,7 +3538,6 @@ func (s *spillResultStorage) ownGroup(g fileGroup, columns []planColumn) fileGro
 	g.scalars = heads
 	accs := takeSpillSpan(&s.accs, len(g.accs), 256)
 	copy(accs, g.accs)
-	detachAggregateExtremes(accs, columns)
 	g.accs = accs
 	return g
 }

@@ -288,9 +288,6 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	if err := p.accumulateColumnBatch(a.accs, ctx, selected, dense, &w.aggregateBudget, w); err != nil {
 		return err
 	}
-	// Non-inline MIN and MAX can borrow the input token. They must survive
-	// both segment reuse and a subsequent extraction into the same workspace.
-	detachAggregateExtremes(a.accs, p.columns)
 	return nil
 }
 
@@ -379,7 +376,6 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			if err := p.accumulate(accs, ctx, row, &w.aggregateBudget); err != nil {
 				return err
 			}
-			detachAggregateExtremes(accs, p.columns)
 		}
 		if r != nil && (g.bytes >= r.target || p.hasAggregate && w.aggregateBudget.used.Load() >= w.aggregateBudget.limit/2) {
 			if err := r.flush(g, budget); err != nil {

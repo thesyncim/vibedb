@@ -336,6 +336,48 @@ func aggregateRepresentation(average bool, arg sqlast.SQLType) OutputRepresentat
 	return numericRepresentation(t)
 }
 
+// extremeRepresentation publishes MIN or MAX with its argument's type, as
+// PostgreSQL's min and max return it. A schemaless argument stays JSON.
+func extremeRepresentation(arg sqlast.SQLType) OutputRepresentation {
+	switch arg {
+	case sqlast.SQLTypeUnknown:
+		return OutputJSON
+	case sqlast.SQLTypeFloat4, sqlast.SQLTypeFloat8:
+		return OutputSQLFloat8
+	case sqlast.SQLTypeText:
+		return OutputSQLText
+	case sqlast.SQLTypeBool:
+		return OutputSQLBool
+	case sqlast.SQLTypeTimestamp:
+		return OutputSQLTimestamp
+	case sqlast.SQLTypeTimestampTZ:
+		return OutputSQLTimestampTZ
+	case sqlast.SQLTypeDate:
+		return OutputSQLDate
+	case sqlast.SQLTypeTime:
+		return OutputSQLTime
+	case sqlast.SQLTypeTimeTZ:
+		return OutputSQLTimeTZ
+	case sqlast.SQLTypeInterval:
+		return OutputSQLInterval
+	}
+	if arg.IsNumeric() {
+		return numericRepresentation(arg)
+	}
+	return OutputJSON
+}
+
+// extremeValueType is the cell kind MIN or MAX produces over arg.
+func extremeValueType(arg sqlast.SQLType) ValueType {
+	switch {
+	case arg == sqlast.SQLTypeUnknown:
+		return TypeNumber
+	case ExtremeOrderOf(arg).Textual():
+		return TypeString
+	}
+	return TypeNumber
+}
+
 // aggInputCount is the number of SUM or AVG inputs an accumulator holds.
 func aggInputCount(a *aggAcc) int {
 	if a.flags&aggFlagOverflow != 0 {

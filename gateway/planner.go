@@ -77,6 +77,7 @@ type PreparedPlan struct {
 	limit           *sqlast.Operand
 	offset          *sqlast.Operand
 	aggregates      []sqlast.AggKind
+	extremeOrders   []query.ExtremeOrder // per aggregate column; see distributedExtremeOrders
 	groupKeys       []int
 	aggHeaders      []string
 	params          int
@@ -157,6 +158,7 @@ type BoundPlan struct {
 	offset          int
 	hasLimit        bool
 	aggregates      []sqlast.AggKind
+	extremeOrders   []query.ExtremeOrder
 	groupKeys       []int
 	aggHeaders      []string
 	globalIndex     *boundGlobalIndexRead
@@ -287,6 +289,9 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	}
 	selectStmt := plan.statement.Select
 	plan.params = plan.statement.Params()
+	if err := sqlast.BindColumnTypesWithResolver(selectStmt, gatewayColumnResolver{snapshot: s}); err != nil {
+		return nil, err
+	}
 	if err := validatePlanPhysicalTables(s, selectStmt, make(map[*sqlast.SelectStmt]struct{})); err != nil {
 		return nil, err
 	}
@@ -384,6 +389,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	}
 	plan.aggregates, plan.groupKeys, plan.aggHeaders, plan.avg, plan.multiReason =
 		planDistributedAggregates(selectStmt, sqlText, plan.multiReason)
+	plan.extremeOrders = distributedExtremeOrders(selectStmt, len(plan.aggregates))
 	plan.limit = selectStmt.Limit
 	plan.offset = selectStmt.Offset
 	if selectStmt.Offset != nil && len(plan.aggregates) == 0 && len(plan.groupKeys) == 0 && plan.fts == nil {
@@ -502,7 +508,7 @@ func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *
 		statConstraints: statConstraints, statPaths: p.statPaths, groupPaths: p.groupPaths, groupLocal: p.groupLocal,
 		distribution: p.distribution, constraints: constraints,
 		order: p.order, limit: limit, offset: offset, hasLimit: p.limit != nil,
-		aggregates: p.aggregates, groupKeys: p.groupKeys,
+		aggregates: p.aggregates, extremeOrders: p.extremeOrders, groupKeys: p.groupKeys,
 		aggHeaders:  p.aggHeaders,
 		globalIndex: globalIndex, globalEmpty: globalEmpty,
 		fts:         boundFTS,
@@ -803,6 +809,27 @@ func multiShardSemanticBoundary(
 		}
 	}
 	return reason
+}
+
+// distributedExtremeOrders is the ordering of each distributed aggregate
+// column: a MIN or MAX takes its argument's, so the exchange merges typed
+// text, date/time and interval states as the shards ordered them. Columns
+// a distributed AVG appends are COUNTs.
+func distributedExtremeOrders(stmt *sqlast.SelectStmt, width int) []query.ExtremeOrder {
+	if width == 0 {
+		return nil
+	}
+	orders := make([]query.ExtremeOrder, width)
+	for i := range stmt.Columns {
+		if i >= width {
+			break
+		}
+		column := &stmt.Columns[i]
+		if (column.Agg == sqlast.AggMin || column.Agg == sqlast.AggMax) && column.Path != nil {
+			orders[i] = query.ExtremeOrderOf(column.Path.Type)
+		}
+	}
+	return orders
 }
 
 // planDistributedAggregates recognizes the algebraic aggregate subset whose

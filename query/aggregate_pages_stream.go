@@ -240,8 +240,8 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 }
 
 // appendMerged detaches one result from a reader whose frame and headers
-// are overwritten on advance. Non-inline numeric accumulators transfer
-// ownership, except extrema whose text may still point into the frame.
+// are overwritten on advance. Non-inline accumulators, extrema included,
+// own their bytes and transfer with the copy.
 func (g *pageGroups) appendMerged(src fileGroup, key string, cols []planColumn) error {
 	dst := src
 	dst.key = key
@@ -262,7 +262,6 @@ func (g *pageGroups) appendMerged(src fileGroup, key string, cols []planColumn) 
 		return err
 	}
 	copy(dst.accs, src.accs)
-	detachAggregateExtremes(dst.accs, cols)
 	g.groups = append(g.groups, dst)
 	return nil
 }
