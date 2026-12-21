@@ -310,3 +310,79 @@ func BenchmarkResidentTabletDetach(b *testing.B) {
 		residentPrimaryRouterScalingSink = next
 	}
 }
+
+func TestResidentRouteSplitCopiesEditOnce(t *testing.T) {
+	entries := make([]residentRouteEntry, residentRouteBlockSize)
+	for i := range entries {
+		entries[i] = residentRouteEntry{cell: new(residentRouteCell), fence: []byte{byte(i), 0}}
+	}
+	root := newResidentRouteLeaf(entries)
+	for _, rank := range []int{0, 1, 63, 64, 65, 127} {
+		for _, size := range []int{1, 2, 3, 129, 257} {
+			repl := make([]residentRouteEntry, size)
+			for i := range repl {
+				repl[i] = residentRouteEntry{cell: new(residentRouteCell), fence: []byte{byte(rank), byte(i >> 8), byte(i)}}
+			}
+			want := append([]residentRouteEntry(nil), entries[:rank]...)
+			want = append(want, repl...)
+			want = append(want, entries[rank+1:]...)
+			tree := replaceResidentTreeRange(root, rank, 1, repl)
+			clear(repl)
+			if tree.total != len(want) {
+				t.Fatalf("rank %d size %d: total %d", rank, size, tree.total)
+			}
+			for i, entry := range want {
+				got, ok := tree.at(i)
+				found, pos, valid := tree.floor(entry.fence)
+				if !ok || !valid || pos != i || found.cell != entry.cell || got.cell != entry.cell {
+					t.Fatalf("rank %d size %d: mismatched entry %d", rank, size, i)
+				}
+			}
+			for i, entry := range entries {
+				if root.leaves[i].cell != entry.cell {
+					t.Fatalf("source changed at %d", i)
+				}
+			}
+		}
+	}
+}
+
+func TestResidentRouteConsecutiveSplitsPreserveSnapshots(t *testing.T) {
+	r := residentPrimaryRouterAllocationFixture(t, residentRouteBlockSize, 8)
+	var held []*ResidentPrimaryRouter
+	for n := r.Len(); n < 2*residentRouteBlockSize+2; n++ {
+		held = append(held, r)
+		last, ok := r.RouteAtRank(n - 1)
+		if !ok {
+			t.Fatal("missing last route")
+		}
+		left, right := last.Ref, last.Ref
+		gen := r.Generation() + 1
+		left.Generation, right.Generation = gen, gen
+		left.Offset += 8192
+		right.Offset = left.Offset + 4096
+		right.LogicalID, _ = CommonPrimaryLeafLogicalID(BucketID(n))
+		key := fmt.Appendf(nil, "%08d", n)
+		next, err := r.SplitLeaf(last, left, BucketID(n), key, right, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(key)
+		r = next
+	}
+	for i, old := range held {
+		count := i + residentRouteBlockSize
+		if old.Len() != count || old.Generation() != uint64(100+i) {
+			t.Fatalf("snapshot %d changed", i)
+		}
+		if _, ok := old.ResolveBucketID(BucketID(count)); ok {
+			t.Fatalf("snapshot %d gained a later entry", i)
+		}
+		for j := range count {
+			route, ok := old.ResolveBucketID(BucketID(j))
+			if !ok || route.Rank() != j || route.Ref.Generation > old.Generation() || string(old.fence(j)) != fmt.Sprintf("%08d", j) {
+				t.Fatalf("snapshot %d lost route %d", i, j)
+			}
+		}
+	}
+}

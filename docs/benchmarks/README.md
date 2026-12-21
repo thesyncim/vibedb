@@ -1681,3 +1681,34 @@ Wall-clock measurements varied too widely under load to estimate latency.
 Two fresh dense SQL loads recorded 1,006 and 1,007 allocations across
 256 commits, down from 1,150 and 1,159. Heap allocation fell from
 2.59 MB to 2.47 MB. All four runs had 190 allocation-free commits.
+
+### Growing past one route block
+
+A split now copies the prefix, replacement rows and suffix directly into
+their destination blocks. Each half owns its search keys, so a later
+edit can replace either half without keeping its sibling alive. Nodes
+also shed two construction-only slice headers and an unused packed key.
+
+These paired measurements compare `0f83ee747` with that change using
+`BenchmarkResidentRouterAppendSplit` on an M4 Max. CPU figures include
+process setup and are medians of three runs of 50,000 splits per size
+with GOMAXPROCS=1. Compare within each row. Host load differed from the
+earlier runs. Each starting tree is built independently, so the rows
+describe individual splits, not elapsed time for one growing database.
+
+| Starting leaves | CPU ns/split before → after | Heap B/split before → after | Allocations before → after |
+| ---: | ---: | ---: | ---: |
+| 8 | 1,640 → 1,587 | 1,928 → 1,800 | 6 → 6 |
+| 64 | 3,270 → 3,064 | 4,840 → 4,584 | 6 → 6 |
+| 127 | 5,086 → 5,222 | 7,400 → 7,144 | 6 → 6 |
+| 128 | 14,446 → 10,056 | 19,848 → 14,912 | 31 → 21 |
+| 129 | 2,531 → 2,503 | 3,416 → 3,328 | 16 → 12 |
+| 130 | 2,595 → 2,621 | 3,456 → 3,368 | 16 → 12 |
+| 191 | 4,508 → 4,100 | 6,152 → 6,144 | 16 → 10 |
+| 192 | 5,676 → 5,105 | 8,616 → 8,544 | 19 → 13 |
+| 193 | 4,197 → 3,777 | 6,216 → 6,128 | 16 → 12 |
+| 4,095 | 7,893 → 7,732 | 10,216 → 10,104 | 24 → 22 |
+
+The conversion at 128 leaves still costs more than an ordinary split.
+At 127 and 130 leaves the CPU medians increased slightly and individual
+sample ranges overlapped. All ten sizes used less heap per split.

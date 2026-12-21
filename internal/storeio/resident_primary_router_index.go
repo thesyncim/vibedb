@@ -681,6 +681,9 @@ func residentBucketSettle(node *residentBucketBranch, batch *residentBucketBatch
 	}
 	empty := true
 	for i, child := range node.child {
+		if child == nil {
+			continue
+		}
 		node.child[i] = residentBucketSettle(child, batch)
 		if node.child[i] != nil {
 			empty = false

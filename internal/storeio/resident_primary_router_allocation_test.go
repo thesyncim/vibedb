@@ -246,7 +246,7 @@ func TestResidentPrimaryRouterCopyTabletLocalIDs(t *testing.T) {
 }
 
 func BenchmarkResidentRouterAppendSplit(b *testing.B) {
-	for _, n := range []int{8, 64, 127, 128, 4095} {
+	for _, n := range []int{8, 64, 127, 128, 129, 130, 191, 192, 193, 4095} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			r := residentPrimaryRouterAllocationFixture(b, n, 8)
 			source, _ := r.RouteAtRank(n - 1)
