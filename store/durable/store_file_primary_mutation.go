@@ -3499,7 +3499,24 @@ func (c *Table) preparePrimaryLeafMutation(
 	}
 
 rebuild:
-	rows := appendLeafRecords(c.structuralRows[:0], &path.leaf)
+	// A new key cannot fit a full leaf. Avoid copying all its borrowed
+	// records before sending the writer through structural split planning.
+	count := path.leaf.Len()
+	if !found && !deleting {
+		rowLimit := storeio.CommonPrimaryLeafWideSlots
+		if largeUnindexed {
+			rowLimit = storeio.CompactPrimaryStripeMaxRows
+		}
+		if count >= rowLimit {
+			c.primaryLeafSplitRequired.Add(1)
+			return nil, 0, 0, errors.Join(
+				ErrPrimaryLeafSplitRequired,
+				storeio.ErrCommonPrimaryLeafFull,
+			)
+		}
+		count++
+	}
+	rows := appendLeafRecords(slices.Grow(c.structuralRows[:0], count), &path.leaf)
 	at := len(rows)
 	for rank := range rows {
 		order := bytes.Compare(rows[rank].Key, key)
@@ -3523,17 +3540,6 @@ rebuild:
 		}
 		rows[at].Value = value
 	default:
-		rowLimit := storeio.CommonPrimaryLeafWideSlots
-		if largeUnindexed {
-			rowLimit = storeio.CompactPrimaryStripeMaxRows
-		}
-		if len(rows) >= rowLimit {
-			c.primaryLeafSplitRequired.Add(1)
-			return nil, 0, 0, errors.Join(
-				ErrPrimaryLeafSplitRequired,
-				storeio.ErrCommonPrimaryLeafFull,
-			)
-		}
 		rows = append(rows, storeio.CommonPrimaryLeafRecord{})
 		copy(rows[at+1:], rows[at:])
 		rows[at] = storeio.CommonPrimaryLeafRecord{Key: key, Value: value}

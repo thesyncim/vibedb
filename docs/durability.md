@@ -152,7 +152,16 @@ handles and multi-table transactions have separate costs.
 For schemaless writes, run `BenchmarkSchemalessSyncCutInsert` with
 `-benchtime=32x` to see unrounded bytes and allocations across a warmed
 burst. `BenchmarkIndexedSyncCutInsert` measures the same input with a
-non-unique index on `tag`. `BenchmarkFileStorePutDurabilitySync` includes worker startup and
+non-unique index on `tag`. Compare `-benchtime=128x` with `-benchtime=512x`
+to include leaf splits in the longer run. Read `bytes/batch` and
+`allocs/batch`. Per-insert rounding hides occasional allocations.
+
+When a new key reaches a full leaf, the writer checks the row count before
+copying records. For a clean index, it stages small changes in reusable
+private buffers during the split. Larger changes and indexes with pending
+writes use the regular write window. Splits can still allocate.
+
+`BenchmarkFileStorePutDurabilitySync` includes worker startup and
 growing write buffers. Each writer reuses its key and document storage.
 
 ### How write batches use memory

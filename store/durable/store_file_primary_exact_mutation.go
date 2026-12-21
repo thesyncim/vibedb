@@ -6,7 +6,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -1421,6 +1423,56 @@ func (c *Table) recordStructuralRemovedBucketLocked(
 	c.structuralExactRemoved = append(c.structuralExactRemoved, bucket)
 }
 
+// A structural fold over a clean base has no published overlay to
+// consult. Stage its differences privately instead of allocating a full
+// write window on the epoch that is about to retire. The common two-leaf
+// split fits here. Larger diffs keep the ordinary admission path.
+type structuralExactSlabs struct {
+	termTable   [2048]atomic.Uint32
+	tileTable   [64]atomic.Uint32
+	termEntries [512]primaryExactTermEntry
+	tileEntries [16]primaryExactTileEntry
+	termRecords [512]primaryExactTermRecord
+	tileRecords [16]primaryExactTileRecord
+	terms       [primaryExactInitialTermBytes]byte
+}
+
+var structuralEpochs scratchlease.Pool[primaryExactEpoch]
+
+func structuralEpoch(base *primaryExactEpoch, cost exactDiffCost) *primaryExactEpoch {
+	if base.overlayAllocated() || !base.overlayEmpty() {
+		return nil
+	}
+	var size *structuralExactSlabs
+	if !cost.fitsExactWindowRoom(exactDiffCost{
+		terms: len(size.termEntries), tiles: len(size.tileEntries),
+		termRecords: len(size.termRecords), tileRecords: len(size.tileRecords), termBytes: len(size.terms),
+	}) {
+		return nil
+	}
+	e := structuralEpochs.Get()
+	if e == nil {
+		slab := new(structuralExactSlabs)
+		e = &primaryExactEpoch{
+			termTable: slab.termTable[:], tileTable: slab.tileTable[:],
+			termEntries: slab.termEntries[:], tileEntries: slab.tileEntries[:],
+			termRecords: slab.termRecords[:], tileRecords: slab.tileRecords[:],
+			initialTerms: slab.terms[:],
+		}
+		e.termBytes.Store(&e.initialTerms)
+		e.hydrated.Store(true)
+	}
+	e.exact, e.live, e.baseGen = base.exact, base.live, base.baseGen
+	return e
+}
+
+func releaseStructuralEpoch(e *primaryExactEpoch) {
+	// Detach borrowed immutable leaves before reset clears owned slices.
+	e.exact = nil
+	e.reset()
+	structuralEpochs.Put(e)
+}
+
 // prepareStructuralExactDirtyLocked folds a structural transaction whose
 // stager captured every affected bucket's old contribution: it publishes
 // absolute overlay records for the old→new diff of every affected bucket and
@@ -1437,8 +1489,8 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 	generation uint64,
 ) (prepared primaryExactPrepared, ok bool, err error) {
 	epoch := c.primaryEpoch
-	affected := make([]storeio.BucketID, 0,
-		len(c.structuralExactReencoded)+len(c.structuralExactRemoved))
+	var buckets [8]storeio.BucketID
+	affected := slices.Grow(buckets[:0], len(c.structuralExactReencoded)+len(c.structuralExactRemoved))
 	for bucket := range c.structuralExactReencoded {
 		affected = append(affected, bucket)
 	}
@@ -1488,6 +1540,10 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 	if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
 		return primaryExactPrepared{}, false, nil
 	}
+	if scratch := structuralEpoch(epoch, cost); scratch != nil {
+		defer releaseStructuralEpoch(scratch)
+		epoch = scratch
+	}
 	for _, bucket := range affected {
 		var oldLive [4]uint64
 		var oldByIndex []exactBucketIndexContribution
@@ -1507,8 +1563,8 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 			return primaryExactPrepared{}, false, nil
 		}
 	}
-	folded, err := c.prepareDirtyPrimaryExactFold(
-		generation, generation, &prepared,
+	folded, err := c.prepareDirtyPrimaryExactFoldOf(
+		epoch, generation, generation, &prepared,
 	)
 	if err != nil {
 		c.unwindPrimaryExactPrepared(&prepared)

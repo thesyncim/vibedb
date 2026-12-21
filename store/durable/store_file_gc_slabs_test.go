@@ -46,6 +46,7 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 		{"journalDeltaDesc", reflect.TypeFor[journalDeltaDesc]()},
 		{"primaryLiveTableSlot", reflect.TypeFor[primaryLiveTableSlot]()},
 		{"primaryExactSlabs", reflect.TypeFor[primaryExactSlabs]()},
+		{"structuralExactSlabs", reflect.TypeFor[structuralExactSlabs]()},
 		{"fileStoreState", reflect.TypeFor[fileStoreState]()},
 		{"primaryExactTermRecord", reflect.TypeFor[primaryExactTermRecord]()},
 		{"primaryExactTileRecord", reflect.TypeFor[primaryExactTileRecord]()},
@@ -619,4 +620,43 @@ func BenchmarkPrimaryLiveFoldUpdates(b *testing.B) {
 		c.installPatchedLiveTable(old, &fresh, change)
 	}
 	b.ReportMetric(float64(cap(fresh.live.slots))*float64(unsafe.Sizeof(primaryLiveTableSlot{})), "slot-B")
+}
+
+func TestStructuralEpochIsolation(t *testing.T) {
+	base := newPrimaryExactEpoch(1)
+	base.baseGen = 17
+	base.live = &base.liveStorage
+	base.exact[0].leaves = []primaryExactLeaf{{firstKey: []byte("original")}}
+	cost := exactDiffCost{terms: 512, termRecords: 512, tiles: 16, tileRecords: 16, termBytes: primaryExactInitialTermBytes}
+	large := cost
+	large.termRecords++
+	if structuralEpoch(base, large) != nil {
+		t.Fatal("oversized diff accepted")
+	}
+	run := func() {
+		e := structuralEpoch(base, cost)
+		if e == nil || e == base || e.live != base.live || e.baseGen != 17 || e.termEntryN != 0 || e.tileEntryN != 0 {
+			t.Fatal("invalid staging epoch")
+		}
+		if e.lookupTermEntry(1, 0, []byte("k")) != 0 || e.lookupTileEntry(7) != 0 {
+			t.Fatal("stale entries")
+		}
+		if _, ok := e.reserveTermEntry(1, 0, []byte("k")); !ok {
+			t.Fatal("term")
+		}
+		if _, ok := e.reserveTileEntry(7); !ok {
+			t.Fatal("tile")
+		}
+		releaseStructuralEpoch(e)
+		if base.overlayAllocated() || string(base.exact[0].leaves[0].firstKey) != "original" {
+			t.Fatal("changed published epoch")
+		}
+	}
+	if n := testing.AllocsPerRun(25, run); n != 0 {
+		t.Fatal("warm structural workspace allocations", n)
+	}
+	base.ensureOverlayLocked()
+	if structuralEpoch(base, cost) != nil {
+		t.Fatal("borrowed over active workspace")
+	}
 }

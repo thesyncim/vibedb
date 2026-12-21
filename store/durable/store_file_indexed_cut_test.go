@@ -79,3 +79,44 @@ func TestIndexedSyncCutExpansion(t *testing.T) {
 		t.Fatal("stale postings", keys)
 	}
 }
+
+func TestIndexedFullLeafReplaceDelete(t *testing.T) {
+	c, _ := openBatchTable(t, indexedCutOptions())
+	var key [32]byte
+	var doc [128]byte
+	const rows = 256
+	for i := int64(100); i < 100+rows; i++ {
+		k, v := benchWriterInput(key[:0], doc[:0], i)
+		if created, err := c.Put(k, v); err != nil || !created {
+			t.Fatal(i, created, err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	k, _ := benchWriterInput(key[:0], doc[:0], 100)
+	if created, err := c.Put(k, []byte(`{"tag":"changed"}`)); err != nil || created {
+		t.Fatal(created, err)
+	}
+	k, _ = benchWriterInput(key[:0], doc[:0], 101)
+	if deleted, err := c.Delete(k); err != nil || !deleted {
+		t.Fatal(deleted, err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(100); i <= 101; i++ {
+		k, v := benchWriterInput(key[:0], doc[:0], i)
+		if got, ok, err := snap.AppendRaw(nil, k); err != nil || !ok || string(got) != string(v) {
+			t.Fatal(i, string(got), ok, err)
+		}
+	}
+	if keys := primaryExactTestKeys(t, c, "tag", primaryExactTestNeedle(t, `"benchmark"`)); len(keys) != rows-2 {
+		t.Fatal(len(keys))
+	}
+}
