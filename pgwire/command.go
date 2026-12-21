@@ -2049,12 +2049,6 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		if alias, ok := parseAlias(&s); ok {
 			col.name = alias
 		}
-		if col.value != nil && col.typ.oid == oidInt8 {
-			if _, err := strconv.ParseInt(*col.value, 10, 64); err != nil {
-				return fixedResult{}, true, newError(sqlstateNumericValueOutOfRange,
-					"integer literal is outside the PostgreSQL int8 range")
-			}
-		}
 		if len(cols) >= maxResultColumns {
 			return fixedResult{}, true, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"a SELECT list may hold at most %d columns", maxResultColumns))
@@ -2097,11 +2091,38 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 	}, true, nil
 }
 
+// integerLiteral types a decimal integer constant the way PostgreSQL's
+// lexer does: int4 when it fits, then int8, else numeric. Its text is the
+// value's output form, without leading zeros.
+func integerLiteral(digits string) (string, columnType) {
+	i := 0
+	for i < len(digits)-1 && digits[i] == '0' {
+		i++
+	}
+	digits = digits[i:]
+	n, err := strconv.ParseInt(digits, 10, 64)
+	switch {
+	case err != nil:
+		return digits, typeNumeric
+	case n <= math.MaxInt32:
+		return digits, typeInt4
+	default:
+		return digits, typeInt8
+	}
+}
+
 // parseShimItem recognizes one select-list item.
 func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	if n, ok := s.number(); ok {
-		v := n
-		return shimColumn{name: "?column?", value: &v, typ: typeInt8}, true
+		// Only a plain decimal integer is the shim's. A digit run that
+		// continues as a word, a fraction or an exponent (0x10, 1_000, 1.5,
+		// 1e3, 1abc) belongs to the SQL lexer, which spells it exactly as
+		// PostgreSQL does.
+		if s.pos < len(s.src) && (isWordByte(s.src[s.pos]) || s.src[s.pos] == '.') {
+			return shimColumn{}, false
+		}
+		v, typ := integerLiteral(n)
+		return shimColumn{name: "?column?", value: &v, typ: typ}, true
 	}
 	if str, ok := s.quoted(); ok {
 		v := str

@@ -390,12 +390,15 @@ func TestLiteralSelectCompatibilityShimIsBounded(t *testing.T) {
 	}
 }
 
-func TestLiteralSelectCompatibilityShimRejectsInt8Overflow(t *testing.T) {
+// PostgreSQL types an integer constant past int8 as numeric, not an error.
+func TestLiteralSelectCompatibilityShimTypesWideIntegerNumeric(t *testing.T) {
 	c := connect(t)
 	msgs := c.query(`SELECT 9223372036854775808`)
-	expectError(t, msgs, sqlstateNumericValueOutOfRange)
-	if has(msgs, msgRowDescription) || has(msgs, msgDataRow) {
-		t.Fatal("an out-of-range fixed int8 emitted partial metadata or data")
+	requireWireOK(t, msgs)
+	desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+	row := decodeDataRow(t, find(t, msgs, msgDataRow).body)
+	if desc[0].oid != oidNumeric || string(row[0]) != "9223372036854775808" {
+		t.Fatalf("SELECT 9223372036854775808 = %d %q, want numeric", desc[0].oid, row[0])
 	}
 }
 
