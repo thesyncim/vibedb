@@ -56,12 +56,12 @@ type Machine struct {
 	// manifestFloor is the lowest command schema generation still admissible
 	// while manifestFloorSet: the generation a run of metadata-only manifest
 	// steps started from. See schemaGenerationAdmissible.
-	manifestFloor      uint64
-	manifestFloorSet   bool
+	manifestFloor    uint64
+	manifestFloorSet bool
 	// manifestBase is the schema generation the run of metadata-only steps
 	// started from (the last full schema image), while manifestFloorSet. A
 	// caller's catalog of any generation of the run may reopen it.
-	manifestBase uint64
+	manifestBase       uint64
 	members            []durable.NamedTable
 	distribution       []byte
 	shard              []byte
