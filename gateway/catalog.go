@@ -141,6 +141,11 @@ type Snapshot struct {
 	// propertyGraphs is the persistent property graph set this generation
 	// records, using the same nil-means-inherit rule as extensions.
 	propertyGraphs *catalogPropertyGraphs
+	// objects lists the views and ANALYZE statistics this generation
+	// publishes. A decoded catalog document always carries a list (possibly
+	// empty); nil means the snapshot was assembled from parts and inherits
+	// its predecessor's on publication.
+	objects *catalogObjects
 }
 
 // plannerTable is the compact, cache-friendly table directory used only by the
@@ -743,6 +748,7 @@ func snapshotWithLiveStatistics(
 		extensions:                     snapshot.extensions,
 		rbac:                           snapshot.rbac,
 		propertyGraphs:                 snapshot.propertyGraphs,
+		objects:                        snapshot.objects,
 	}
 	out.planCache.Store(snapshot.planCache.Load())
 	out.graphPlans.Store(snapshot.graphPlans.Load())
@@ -1228,6 +1234,7 @@ type persistedCatalog struct {
 	Extensions       []persistedCatalogExtension            `json:"extensions,omitempty"`
 	RBAC             *persistedCatalogRBAC                  `json:"rbac,omitempty"`
 	PropertyGraphs   []persistedCatalogPropertyGraph        `json:"property_graphs,omitempty"`
+	Objects          []persistedCatalogObject               `json:"objects,omitempty"`
 }
 
 //go:generate go run ../internal/manifestwire/manifestgen catalog
@@ -1254,6 +1261,14 @@ type persistedCatalogRBAC struct {
 	Generation uint64 `json:"generation"`
 	Bytes      uint64 `json:"bytes"`
 	Digest     string `json:"digest"`
+}
+
+// persistedCatalogObject lists one view or table's statistics document.
+type persistedCatalogObject struct {
+	Kind   string `json:"kind"`
+	Name   string `json:"name"`
+	Bytes  uint64 `json:"bytes"`
+	Digest string `json:"digest"`
 }
 
 // persistedCatalogExtension is one enabled extension in the catalog document.
@@ -1342,6 +1357,7 @@ func toPersisted(s *Snapshot) persistedCatalog {
 		Extensions:     s.persistedExtensions(),
 		RBAC:           s.rbac.persisted(),
 		PropertyGraphs: s.persistedPropertyGraphs(),
+		Objects:        s.persistedObjects(),
 	}
 	pc.Lineage.ShardGenerationHighWaters = make([]uint64, len(s.shardGenerationHighWaters))
 	for i := range s.shardGenerationHighWaters {
@@ -1796,6 +1812,9 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 		return nil, err
 	}
 	if snapshot.propertyGraphs, err = newCatalogPropertyGraphs(pc.PropertyGraphs); err != nil {
+		return nil, err
+	}
+	if snapshot.objects, err = newCatalogObjects(pc.Objects); err != nil {
 		return nil, err
 	}
 	snapshot.catalogLineagePresent = true

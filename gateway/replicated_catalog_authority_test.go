@@ -1563,6 +1563,8 @@ func (client *catalogAuthorityClient) apply(command replication.CommandView) uin
 			key := string(mutation.Key)
 			current, found := staged[key]
 			switch mutation.Kind {
+			case replication.MutationPut:
+				staged[key] = append([]byte(nil), mutation.Value...)
 			case replication.MutationPutAbsentOrEqual:
 				if found && !bytes.Equal(current, mutation.Value) {
 					return replicatedstate.ResultIndexConflict

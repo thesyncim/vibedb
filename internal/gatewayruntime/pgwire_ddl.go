@@ -30,6 +30,7 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 	func(context.Context, serviceauthz.Authority, string) error,
 	func(context.Context, serviceauthz.Authority, uint64, []string) error,
 	func(context.Context, serviceauthz.Authority, uint64, []byte) error,
+	func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error,
 ) {
 	var mu sync.Mutex
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -173,6 +174,15 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 				return err
 			}
 			dropTableCleanup(ctx, tree.DropTable.Table, text)
+			// The table's ANALYZE statistics go with it. CREATE TABLE of
+			// the name deletes any that a failure here leaves behind.
+			if authority == nil {
+				return nil
+			}
+			if statsErr := gateway.DropCatalogTableStatistics(ctx, authority, tree.DropTable.Table); statsErr != nil {
+				fmt.Fprintf(os.Stderr, "committed DROP TABLE statistics removal deferred table=%q: %v\n",
+					tree.DropTable.Table, statsErr)
+			}
 			return nil
 		}
 		if tree.CreateTable == nil {
@@ -202,6 +212,9 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 			return fmt.Errorf("%w: relation %q is a property graph", sqldriver.ErrTableExists, tree.CreateTable.Table)
 		}
 		if err := gateway.ValidateClusterCreateTableForeignKeys(current, tree.CreateTable); err != nil {
+			return err
+		}
+		if err := gateway.PrepareCatalogTable(ctx, authority, tree.CreateTable.Table); err != nil {
 			return err
 		}
 		if err := gateway.SealSchemaJob(ctx); err != nil {
@@ -421,7 +434,25 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		return refreshDirectory(ctx)
 	}
 
-	return runSingle, runBatch, runRBAC
+	// Views and ANALYZE statistics are catalog objects the issuing gateway
+	// computed; the owner sequences them like role catalog changes.
+	runObjects := func(ctx context.Context, principal serviceauthz.Authority, kind string, changes []gateway.CatalogObjectChange) error {
+		var err error
+		if ctx, err = serviceauthz.WithAuthority(ctx, principal); err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err = gateway.ApplyCatalogObjectChanges(ctx, authority, kind, changes); err != nil {
+			return err
+		}
+		if refreshDirectory == nil {
+			return errGatewayControlDirectory
+		}
+		return refreshDirectory(ctx)
+	}
+
+	return runSingle, runBatch, runRBAC, runObjects
 }
 
 // openGatewayDDLProvision selects the explicit bundle grammar when the

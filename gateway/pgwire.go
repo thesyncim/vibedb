@@ -118,6 +118,10 @@ type PostgreSQLBackend struct {
 	// ErrRBACCatalogConflict (or SQLSTATE 40001) means another change won.
 	// Nil publishes through this gateway's own catalog authority.
 	RBACPublish func(ctx context.Context, actor serviceauthz.Authority, expected uint64, payload []byte) error
+	// CatalogObjectPublish applies view or statistics object changes
+	// through the DDL owner on a cluster gateway. Nil applies them through
+	// this gateway's own catalog authority.
+	CatalogObjectPublish func(ctx context.Context, actor serviceauthz.Authority, kind string, changes []CatalogObjectChange) error
 	// ProcedureStore is the shared catalog used by distributed CREATE, DROP and CALL.
 	ProcedureStore DistributedProcedureStore
 	// DDLBatch executes an ordered transactional DDL batch serialized under the
@@ -161,9 +165,11 @@ type PostgreSQLBackend struct {
 	// then replicated catalog state rather than this process's Manager.
 	extensionCatalog     *ReplicatedCatalogAuthority
 	propertyGraphCatalog *ReplicatedCatalogAuthority
-	statsOnce            sync.Once
-	rbacOnce             sync.Once
-	rbac                 *clusterRBACManager
+	// objects follows the views and statistics the catalog head lists.
+	objects   catalogObjectFollower
+	statsOnce sync.Once
+	rbacOnce  sync.Once
+	rbac      *clusterRBACManager
 }
 
 // NotificationBroker implements pgwire.BackendNotificationBroker so
@@ -202,6 +208,7 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 	// first INSERT after a gateway restart.
 	b.sequenceManager()
 	b.loadPersistedStatistics()
+	b.syncCatalogObjects()
 	loginRole, activeRole, rbacErr := b.initSessionRole(ctx, identity.User)
 	if rbacErr != nil {
 		return nil, rbacErr
@@ -476,6 +483,7 @@ func (s *postgresSession) SetIntermediateLimit(bytes int64) error {
 	return nil
 }
 func (s *postgresSession) beginStatement(parent context.Context) (context.Context, error) {
+	s.backend.syncCatalogObjects()
 	if s.stmtCtx == nil {
 		s.stmtCtx = &statementContext{}
 	}
@@ -1101,6 +1109,32 @@ func (s *postgresSession) Prepare(ctx context.Context, text string) (pgwire.Back
 	return s.prepare(ctx, text, nil)
 }
 
+// prepareFollowingCatalog prepares against the views and statistics the
+// current catalog head lists. A relation another gateway just created as a
+// view is a catalog miss: refresh once and prepare again.
+func (s *postgresSession) prepareFollowingCatalog(ctx context.Context, text string, parameterTypes []driver.ParamType) (pgwire.BackendStatement, error) {
+	b := s.backend
+	b.syncCatalogObjects()
+	stmt, err := s.prepareStatement(ctx, text, parameterTypes)
+	if err == nil || !b.catalogObjectsFollowed() || !undefinedRelation(err) {
+		return stmt, err
+	}
+	before := b.viewRegistry().currentGeneration()
+	b.refreshCatalogObjects(ctx)
+	if b.viewRegistry().currentGeneration() == before {
+		return stmt, err
+	}
+	return s.prepareStatement(ctx, text, parameterTypes)
+}
+
+func undefinedRelation(err error) bool {
+	if errors.Is(err, ErrTableNotPlaced) {
+		return true
+	}
+	var coded interface{ SQLState() string }
+	return errors.As(err, &coded) && coded.SQLState() == "42P01"
+}
+
 func (s *postgresSession) PrepareWithParameterTypes(
 	ctx context.Context,
 	text string,
@@ -1110,6 +1144,14 @@ func (s *postgresSession) PrepareWithParameterTypes(
 }
 
 func (s *postgresSession) prepare(
+	ctx context.Context,
+	text string,
+	parameterTypes []driver.ParamType,
+) (pgwire.BackendStatement, error) {
+	return s.prepareFollowingCatalog(ctx, text, parameterTypes)
+}
+
+func (s *postgresSession) prepareStatement(
 	ctx context.Context,
 	text string,
 	parameterTypes []driver.ParamType,

@@ -19,46 +19,7 @@ func TestClusterDevRoleCatalogIsSharedAndSurvivesGatewayLoss(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the vibedb binaries and runs a three-node development cluster")
 	}
-	goTool, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go tool not on PATH")
-	}
-	bin := t.TempDir()
-	for _, target := range []struct{ out, pkg string }{
-		{"vibedb", "."},
-		{"vibedb-shard-real", "../vibedb-shard"},
-	} {
-		build := exec.Command(goTool, "build", "-o", filepath.Join(bin, target.out), target.pkg)
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("go build %s: %v\n%s", target.pkg, err, out)
-		}
-	}
-	wrapper := "#!/bin/sh\nif [ \"$1\" = serve-node ]; then exec '" + filepath.Join(bin, "vibedb-shard-real") +
-		"' \"$@\" -disk-hard-reserve-pct 0 -disk-min-free-bytes 0; fi\n" +
-		"exec '" + filepath.Join(bin, "vibedb-shard-real") + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "vibedb-shard"), []byte(wrapper), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.MkdirTemp("/tmp", "vdbrole")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	root = filepath.Join(root, "r")
-	addrs := make([]string, 3)
-	for i := range addrs {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addrs[i] = listener.Addr().String()
-		_ = listener.Close()
-	}
-	start := func() *devSupervisorProcess {
-		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",
-			"--physical-nodes", "3", "--root", root, "--pg-listens", strings.Join(addrs, ","),
-			"--node-disk-hard-reserve-pct", "0", "--node-disk-min-free-bytes", "0")
-	}
+	start, addrs, root := newDevCatalogCluster(t, "vdbrole")
 	run := func(t *testing.T, gateway int, statements ...string) {
 		t.Helper()
 		conn := dialDevPG(t, addrs[gateway])
@@ -173,4 +134,51 @@ func TestClusterDevRoleCatalogIsSharedAndSurvivesGatewayLoss(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
+}
+
+// newDevCatalogCluster builds the binaries and returns a starter for a
+// three-gateway development cluster with the nodes' disk reserve off.
+func newDevCatalogCluster(t *testing.T, prefix string) (func() *devSupervisorProcess, []string, string) {
+	t.Helper()
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go tool not on PATH")
+	}
+	bin := t.TempDir()
+	for _, target := range []struct{ out, pkg string }{
+		{"vibedb", "."},
+		{"vibedb-shard-real", "../vibedb-shard"},
+	} {
+		build := exec.Command(goTool, "build", "-o", filepath.Join(bin, target.out), target.pkg)
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("go build %s: %v\n%s", target.pkg, err, out)
+		}
+	}
+	wrapper := "#!/bin/sh\nif [ \"$1\" = serve-node ]; then exec '" + filepath.Join(bin, "vibedb-shard-real") +
+		"' \"$@\" -disk-hard-reserve-pct 0 -disk-min-free-bytes 0; fi\n" +
+		"exec '" + filepath.Join(bin, "vibedb-shard-real") + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "vibedb-shard"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	root = filepath.Join(root, "r")
+	addrs := make([]string, 3)
+	for i := range addrs {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addrs[i] = listener.Addr().String()
+		_ = listener.Close()
+	}
+	start := func() *devSupervisorProcess {
+		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",
+			"--physical-nodes", "3", "--root", root, "--pg-listens", strings.Join(addrs, ","),
+			"--node-disk-hard-reserve-pct", "0", "--node-disk-min-free-bytes", "0")
+	}
+	return start, addrs, root
 }

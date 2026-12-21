@@ -93,7 +93,7 @@ func (s *Snapshot) RBACGeneration() uint64 {
 
 // withCatalogRBAC returns a shallow copy of s publishing ref at generation.
 func (s *Snapshot) withCatalogRBAC(ref *catalogRBACRef, generation uint64) *Snapshot {
-	return s.withCatalogState(s.extensions, ref, generation)
+	return s.withCatalogState(s.extensions, ref, s.objects, generation)
 }
 
 // EncodeRBACCatalog renders snap as the canonical role catalog payload.

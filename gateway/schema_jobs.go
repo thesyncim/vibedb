@@ -36,6 +36,13 @@ func (b *PostgreSQLBackend) UseSchemaJobs(a *ReplicatedCatalogAuthority, settle 
 		b.ProcedureStore = a
 		b.extensionCatalog = a
 		b.propertyGraphCatalog = a
+		// Views and ANALYZE statistics are catalog objects on a cluster.
+		if b.ViewStore == nil {
+			b.ViewStore = catalogViewStore{b: b}
+		}
+		if b.StatsStore == nil {
+			b.StatsStore = catalogStatisticsStore{b: b}
+		}
 		if b.SequenceStore == nil {
 			// Sequences share the catalog group so every gateway hands out
 			// disjoint values and a lost node cannot rewind one.

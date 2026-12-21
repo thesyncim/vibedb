@@ -47,6 +47,9 @@ func appendWirePersistedCatalog(w *manifestwire.Writer, x *persistedCatalog) {
 	if len(x.PropertyGraphs) != 0 {
 		manifestwire.List(w, "\"property_graphs\":", x.PropertyGraphs[:], appendWirePersistedCatalogPropertyGraph)
 	}
+	if len(x.Objects) != 0 {
+		manifestwire.List(w, "\"objects\":", x.Objects[:], appendWirePersistedCatalogObject)
+	}
 	w.Raw("}")
 }
 func appendWirePersistedDistribution(w *manifestwire.Writer, x *persistedDistribution) {
@@ -212,6 +215,14 @@ func appendWirePersistedCatalogPropertyGraph(w *manifestwire.Writer, x *persiste
 	if x.EdgeWhere != "" {
 		w.Str("\"edge_where\":", x.EdgeWhere)
 	}
+	w.Raw("}")
+}
+func appendWirePersistedCatalogObject(w *manifestwire.Writer, x *persistedCatalogObject) {
+	w.Raw("{")
+	w.Str("\"kind\":", x.Kind)
+	w.Str("\"name\":", x.Name)
+	w.Number("\"bytes\":", uint64(x.Bytes))
+	w.Str("\"digest\":", x.Digest)
 	w.Raw("}")
 }
 func appendWirePersistedShard(w *manifestwire.Writer, x *persistedShard) {

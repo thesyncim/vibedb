@@ -267,6 +267,7 @@ func (s *Snapshot) withCatalogPropertyGraphs(set *catalogPropertyGraphs, generat
 		extensions:                     s.extensions,
 		rbac:                           s.rbac,
 		propertyGraphs:                 set,
+		objects:                        s.objects,
 	}
 	if generation == s.generation {
 		out.planCache.Store(s.planCache.Load())
