@@ -477,6 +477,9 @@ func prepareTreeInCorrelationContext(
 	if err != nil {
 		return nil, err
 	}
+	if staged, err = stageAggregateResults(src, staged, correlation); err != nil {
+		return nil, err
+	}
 	tree = staged
 	if len(tree.DistinctOnExprs()) > 0 || selectNeedsOutputDistinct(tree) {
 		return prepareDistinctOnStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes)
