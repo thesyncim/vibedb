@@ -772,11 +772,27 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				default:
 					return newError(sqlstateInternalError, "invalid fixed search path")
 				}
+			case oidInt4:
+				n = 4
+				if _, err := strconv.ParseInt(*v, 10, 32); err != nil {
+					return newError(sqlstateInternalError,
+						"a fixed column declared int4 does not contain an int32")
+				}
 			case oidInt8:
 				n = 8
 				if _, err := strconv.ParseInt(*v, 10, 64); err != nil {
 					return newError(sqlstateInternalError,
 						"a fixed column declared int8 does not contain an int64")
+				}
+			case oidNumeric:
+				spec, err := parsePGNumericSpec(*v)
+				if err != nil {
+					return newError(sqlstateInternalError,
+						"a fixed column declared numeric does not contain a number")
+				}
+				n = 8
+				if !spec.isNaN && !spec.isZero {
+					n = spec.wireLen
 				}
 			case oidFloat8:
 				n = 8
@@ -830,10 +846,22 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				w.int32(6)
 				w.rawString("public")
 				continue
+			case oidInt4:
+				n, _ := strconv.ParseInt(*v, 10, 32)
+				w.int32(4)
+				w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(n))
+				continue
 			case oidInt8:
 				n, _ := strconv.ParseInt(*v, 10, 64)
 				w.int32(8)
 				w.buf = appendUint64(w.buf, uint64(n))
+				continue
+			case oidNumeric:
+				spec, _ := parsePGNumericSpec(*v)
+				lenPos := len(w.buf)
+				w.int32(0)
+				w.buf = appendPGNumericBinarySpec(w.buf, spec)
+				binary.BigEndian.PutUint32(w.buf[lenPos:], uint32(len(w.buf)-lenPos-4))
 				continue
 			case oidFloat8:
 				f, _ := strconv.ParseFloat(*v, 64)
