@@ -102,6 +102,7 @@ type ImageSplit struct {
 	closed      bool
 	parked      [32]byte
 	reclaimable atomic.Bool
+	pin         *splitLease
 	scratch     spill.Scratch
 	file        *spill.Scratch
 	// Logical interval [head,tail). Only head is normalized after trim.
@@ -139,6 +140,10 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 // copied its last record. Keep the split boundary for replay, but close
 // the file if the remaining suffix fits in one transfer block.
 func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
+	if s.pin != nil {
+		s.pin.reclaim = true
+		return spill.Scratch{}
+	}
 	base := ack >> 16
 	if s.file == nil {
 		if base >= s.through {
@@ -304,6 +309,13 @@ func (s *ImageSplit) Close() {
 
 func (s *ImageSplit) detach() spill.Scratch {
 	f := s.scratch
+	if s.pin != nil {
+		// The reader owns the old descriptor and range prefix. A new
+		// chain must not reuse the array from its first element.
+		s.dropWindows()
+		s.pin = nil
+		f = spill.Scratch{}
+	}
 	s.scratch = spill.Scratch{}
 	s.file = nil
 	s.head, s.tail = 0, 0
@@ -365,14 +377,26 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int, scanned 
 	if n == 0 {
 		return true
 	}
-	if s.tail-s.head+n > splitSpillBytes {
+	limitAt := s.head + splitSpillBytes
+	if s.pin != nil {
+		limitAt = s.pin.suffix
+	}
+	if s.tail+n > limitAt || !s.writeSpill(src, start, n, s.tail) {
 		return false
+	}
+	s.tail += n
+	return true
+}
+
+func (s *ImageSplit) writeSpill(src *os.File, start uint64, n, offset int) bool {
+	if n == 0 {
+		return true
 	}
 	block := imageblock.Borrow()
 	defer block.Release()
 	for n > 0 {
 		// Wrap into acknowledged space without copying the live suffix.
-		at := s.tail % splitSpillBytes
+		at := offset % splitSpillBytes
 		buf := block[:min(n, len(block), splitSpillBytes-at)]
 		if _, err := src.ReadAt(buf, int64(recoveryJournalRegionStart+start)); err != nil {
 			return false
@@ -380,7 +404,7 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int, scanned 
 		if _, err := s.file.WriteAt(buf, int64(at)); err != nil {
 			return false
 		}
-		s.tail += len(buf)
+		offset += len(buf)
 		start += uint64(len(buf))
 		n -= len(buf)
 	}
@@ -405,6 +429,10 @@ func readImageSpill(f *spill.Scratch, dst []byte, off int64) error {
 
 // trim drops only prefixes that the external WAL has already synced.
 func (s *ImageSplit) trim(base, offset uint64) {
+	// The pinned head fixes the ring wrap boundary and range prefix.
+	if s.pin != nil {
+		return
+	}
 	skip := 0
 	for i, w := range s.windows {
 		if w.base == base {
@@ -566,26 +594,28 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 	if r == nil || r.hasBufferedBytes.Load() || dst.Sequence != p.Sequence || end.Sequence < p.Sequence {
 		return dst, ErrJournalGap
 	}
-	return s.appendWindow(d, r, name, p, dst, marker, output, end, false)
+	return s.appendWindow(d, r, name, p, dst, marker, output, end, nil)
 }
 
-func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader, output *SplitOutput, end RecoveryPosition, pinned bool) (RecoveryPosition, error) {
+func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string, p, dst RecoveryPosition, marker TxnMarkerHeader, output *SplitOutput, end RecoveryPosition, pin *splitLease) (RecoveryPosition, error) {
 	if dst.Header.StoreID != end.Header.StoreID || dst.Header.JournalID != end.Header.JournalID || dst.Header.SectorSize != end.Header.SectorSize {
 		return dst, ErrJournalGap
 	}
-	var retained int
+	var retained, head int
 	var windows []splitWindow
-	if !sameImageWindow(p.Header, end.Header) {
-		if !pinned {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-		}
+	var file *spill.Scratch
+	if pin != nil {
+		retained, head, windows, file = pin.tail-pin.head, pin.head, pin.windows, &pin.file
+		p.Offset = 0
+	} else if !sameImageWindow(p.Header, end.Header) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		var ok bool
 		retained, ok = s.retainedLocked(p, end)
 		if !ok {
 			return dst, ErrJournalGap
 		}
-		windows = s.windows
+		head, windows, file = s.head, s.windows, s.file
 		p.Offset = 0
 	}
 	if p.Offset > end.Offset {
@@ -605,8 +635,8 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 		if len(name) > 255 {
 			return dst, ErrJournalGap
 		}
-		packed.s = imageStreams.Get().(*imageStream)
-		defer imageStreams.Put(packed.s)
+		packed.borrowBlocks()
+		defer packed.release()
 		packed.out = frame
 		packed.name = name
 	} else if n > RecoveryJournalMaxCapacityBytes {
@@ -621,14 +651,14 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 			if err = packed.begin(*d, name, dst.FileOffset(), n); err != nil {
 				return dst, err
 			}
-			defer imageStreams.Put(packed.s)
+			defer packed.release()
 			frame = packed.out[:packed.start]
 		} else if err != nil {
 			return dst, err
 		} else {
 			if retained != 0 {
-				if s.file != nil {
-					if err := readImageSpill(s.file, data[:retained], int64(s.head)); err != nil {
+				if file != nil {
+					if err := readImageSpill(file, data[:retained], int64(head)); err != nil {
 						return dst, ErrJournalGap
 					}
 				} else {
@@ -670,12 +700,12 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 			return dst, ErrJournalGap
 		}
 		limit := RecoveryPosition{Generation: w.generation, Sequence: w.sequence}
-		if packed.s != nil {
+		if packed.read != nil {
 			var memory []byte
-			if s.file == nil {
+			if file == nil {
 				memory = s.raw[at:stop]
 			}
-			err = packed.splitWindow(output, nil, s.file, int64(s.head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
+			err = packed.splitWindow(output, nil, file, int64(head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
 		} else {
 			err = appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings)
 		}
@@ -698,9 +728,9 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 	if at != retained {
 		return dst, ErrJournalGap
 	}
-	if packed.s != nil {
-		if pinned {
-			err = packed.splitWindow(output, nil, s.file, int64(s.tail), nil, int(n)-retained, p.Generation, end, &dst, &bindings)
+	if packed.read != nil {
+		if pin != nil {
+			err = packed.splitWindow(output, nil, file, int64(pin.suffix), nil, int(n)-retained, p.Generation, end, &dst, &bindings)
 		} else {
 			err = packed.splitWindow(output, r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings)
 		}
@@ -721,13 +751,13 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 // splitWindow translates one record at a time in private read scratch.
 // In-memory retention must remain byte-identical for a retry.
 func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *spill.Scratch, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
-	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.s.read[:0]}
+	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.read[:0]}
 	if file == nil && scratch == nil {
 		stream.buffer = memory
 	}
 	individual := false
 	if output != nil && length > 0 {
-		growth := ImageDelta(a.s.raw[:0])
+		growth := ImageDelta(a.raw[:0])
 		if err := dst.growImage(&growth, a.name, uint64(length)); err != nil {
 			return err
 		}
@@ -736,7 +766,7 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 				return err
 			}
 		}
-		a.buf = a.s.raw[:0]
+		a.buf = a.raw[:0]
 		count := end.Sequence - dst.Sequence
 		if end.Sequence <= dst.Sequence || end.Generation < source || end.Generation-source != count ||
 			count > uint64(length)/RecoveryJournalMinSectorSize || dst.Generation > ^uint64(0)-count {
@@ -802,7 +832,7 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 		if file == nil && scratch == nil && (source != dst.Generation || (output != nil && len(raw) > imageBlock-21-len(a.name))) {
 			// Translation writes the generation and checksum. Also isolate
 			// oversized bodies passed directly to the sink.
-			buf := a.s.read[:]
+			buf := a.read[:]
 			if len(raw) > len(buf) {
 				buf = wide.reserve(len(raw))
 			}

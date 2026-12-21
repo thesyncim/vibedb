@@ -112,25 +112,31 @@ func (p *imagePacker) compress(block []byte) []byte {
 	return block
 }
 
-// When earlier entries cannot shrink enough, verify the next journal
-// record by record and append its packed bytes directly to the frame.
-type imageStream struct {
-	imagePacker
-	raw  [imageBlock]byte
-	read [imageBlock]byte
-}
-
-var imageStreams = sync.Pool{New: func() any { return new(imageStream) }}
-
 // packedAppend keeps the frame length private until all records and
 // boundary positions have been verified. Blocks can span split windows.
 type packedAppend struct {
 	name           string
-	s              *imageStream
+	packer         *imagePacker
+	raw, read      *imageblock.Block
 	out            ImageDelta
 	start, payload int
 	buf            []byte
 	left           uint64
+}
+
+// Direct replay needs only transfer blocks. Borrow the compressor
+// separately when an in-memory frame actually needs packing.
+func (a *packedAppend) borrowBlocks() {
+	a.raw = imageblock.Borrow()
+	a.read = imageblock.Borrow()
+}
+
+func (a *packedAppend) release() {
+	if a.packer != nil {
+		imagePackers.Put(a.packer)
+	}
+	a.read.Release()
+	a.raw.Release()
 }
 
 func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) error {
@@ -140,9 +146,10 @@ func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) erro
 	if length < imageBlock || len(d)+21+len(name) >= MaxImageDelta {
 		return ErrImageOverflow
 	}
-	a.s = imageStreams.Get().(*imageStream)
+	a.borrowBlocks()
+	a.packer = imagePackers.Get().(*imagePacker)
 	a.left = length
-	a.buf = a.s.raw[:0]
+	a.buf = a.raw[:0]
 	a.start = len(d)
 	a.payload = len(d) + 21 + len(name)
 	a.out = slices.Grow(d, 21+len(name))[:a.payload]
@@ -164,7 +171,7 @@ func (a *packedAppend) write(raw []byte) error {
 		a.buf = append(a.buf, raw[:k]...)
 		raw = raw[k:]
 		if len(a.buf) == imageBlock || a.left == 0 && len(raw) == 0 {
-			stored := a.s.compress(a.buf)
+			stored := a.packer.compress(a.buf)
 			if len(a.out)+4+len(stored) > MaxImageDelta {
 				return ErrImageOverflow
 			}
@@ -194,8 +201,8 @@ func (r *RecoveryJournal) appendPacked(d *ImageDelta, name string, p RecoveryPos
 	if err := a.begin(*d, name, p.FileOffset(), r.cursor-p.Offset); err != nil {
 		return err
 	}
-	defer imageStreams.Put(a.s)
-	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: a.s.read[:0]}
+	defer a.release()
+	stream := recoveryRecordStream{file: r.file, capacity: r.cursor, buffer: a.read[:0]}
 	for p.Offset < r.cursor {
 		raw, err := stream.imageRecord(p.Offset, r.header.SectorSize, int64(recoveryJournalRegionStart))
 		if err != nil {

@@ -1,18 +1,35 @@
 package storeio
 
+import (
+	"github.com/thesyncim/vibedb/internal/scratchlease"
+	"github.com/thesyncim/vibedb/internal/spill"
+)
+
 // SplitPin keeps an oversized journal cut readable after the writer gates
-// are released. While pinned, only the split mutex is held. Never acquire
-// a table or catalog lock before releasing the pin.
+// are released. A pin has one reader and must be released before reuse.
 type SplitPin struct {
-	s   *ImageSplit
-	end RecoveryPosition
+	owner *ImageSplit
+	lease *splitLease
 }
 
-// Pin requires the table writer. Copy only the live suffix into free ring
-// space. Keep the logical tail unchanged so retries and later rotations
-// see exactly the original retained history, even after a short write.
+// The reader borrows the spill until Release. The writer may detach it,
+// in which case the reader takes responsibility for the final close.
+type splitLease struct {
+	from, end          RecoveryPosition
+	file               spill.Scratch
+	head, tail, suffix int
+	windows            []splitWindow
+	inline             firstWindows
+	reclaim            bool // protected by owner.mu
+}
+
+var splitLeases scratchlease.WithFirst[splitLease]
+
+// Pin requires the table writer. The suffix grows backwards from the head
+// into free space. Rotations append forwards from the tail. Neither range
+// can be reused until Release, even if the writer drops its history.
 func (s *ImageSplit) Pin(r *RecoveryJournal, from RecoveryPosition, pin *SplitPin) bool {
-	if r == nil || r.hasBufferedBytes.Load() || pin.s != nil {
+	if r == nil || r.hasBufferedBytes.Load() || pin.lease != nil {
 		return false
 	}
 	end := r.Position()
@@ -20,33 +37,61 @@ func (s *ImageSplit) Pin(r *RecoveryJournal, from RecoveryPosition, pin *SplitPi
 		return false
 	}
 	s.mu.Lock()
-	if s.file != nil {
-		if _, ok := s.retainedLocked(from, end); ok {
-			tail := s.tail
-			ok = s.retain(r.file, 0, end.Offset, 0, nil)
-			s.tail = tail
-			if ok {
-				pin.s, pin.end = s, end
-				return true
-			}
-		}
+	defer s.mu.Unlock()
+	if s.file == nil || s.pin != nil {
+		return false
 	}
-	s.mu.Unlock()
-	return false
+	retained, ok := s.retainedLocked(from, end)
+	if !ok || end.Offset > uint64(splitSpillBytes-retained) {
+		return false
+	}
+	suffix := s.head + splitSpillBytes - int(end.Offset)
+	if !s.writeSpill(r.file, 0, int(end.Offset), suffix) {
+		return false
+	}
+	v := splitLeases.Acquire()
+	v.from, v.end = from, end
+	v.head, v.tail, v.suffix = s.head, s.tail, suffix
+	v.file = *s.file
+	// The two-entry array can return to its pool during rotation. Larger
+	// arrays are append-only until Release allows trim to move the head.
+	if cap(s.windows) == len(firstWindows{}) {
+		v.windows = append(v.inline[:0], s.windows...)
+	} else {
+		v.windows = s.windows[:len(s.windows):len(s.windows)]
+	}
+	s.pin = v
+	pin.owner, pin.lease = s, v
+	return true
 }
 
 func (pin *SplitPin) Release() {
-	if pin.s != nil {
-		pin.s.mu.Unlock()
-		pin.s = nil
+	s, v := pin.owner, pin.lease
+	if v == nil {
+		return
 	}
+	s.mu.Lock()
+	var closeFile spill.Scratch
+	if s.pin != v {
+		closeFile = v.file
+	} else {
+		s.pin = nil
+		if v.reclaim {
+			closeFile = s.reclaim(s.ack.Load())
+		}
+	}
+	s.mu.Unlock()
+	closeFile.Close()
+	pin.owner, pin.lease = nil, nil
+	splitLeases.Release(v)
 }
 
 // Stream reads only the pinned spill, never the active recovery journal.
 func (pin *SplitPin) Stream(name string, from, dst RecoveryPosition, out *SplitOutput) (RecoveryPosition, error) {
-	if pin.s == nil || out == nil || from.Sequence != dst.Sequence || from.Sequence > pin.end.Sequence || sameImageWindow(from.Header, pin.end.Header) {
+	v := pin.lease
+	if v == nil || out == nil || from != v.from || from.Sequence != dst.Sequence || from.Sequence > v.end.Sequence {
 		return dst, ErrJournalGap
 	}
 	var d ImageDelta
-	return pin.s.appendWindow(&d, nil, name, from, dst, TxnMarkerHeader{}, out, pin.end, true)
+	return pin.owner.appendWindow(&d, nil, name, from, dst, TxnMarkerHeader{}, out, v.end, v)
 }

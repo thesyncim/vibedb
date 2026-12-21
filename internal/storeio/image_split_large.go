@@ -35,7 +35,7 @@ func (a *packedAppend) streamLargeBatch(out *SplitOutput, s *recoveryRecordStrea
 		body := entries.body
 		data := block[:min(k, body-pos)]
 		skip := max(0, entries.start-pos)
-		if err := entries.consume(s, a.s.raw[:], data[skip:], base+int64(at)+int64(pos+skip)); err != nil {
+		if err := entries.consume(s, a.raw[:], data[skip:], base+int64(at)+int64(pos+skip)); err != nil {
 			return err
 		}
 		original = extendImageCRC(original, data)

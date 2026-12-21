@@ -663,16 +663,27 @@ func checkLargeColumnarCut(t *testing.T, spool bool) {
 	for i := range batches {
 		execSQL(t, db, wideColumnarInsert(i*512))
 	}
+	const more = 8
+	extraRows := 1
 	if !spool {
+		extraRows = more * 512
 		// Commit on the same table while the publisher cannot write a
 		// single body byte. The commit belongs only to the next frame.
 		p.tail.SetOverflowWriter(&stalledGroup{&p.log, func() error {
 			done := make(chan error, 1)
-			go func() { _, err := db.Exec(t.Context(), columnarValues(batches*512, 1)); done <- err }()
+			go func() {
+				for i := range more {
+					if _, err := db.Exec(t.Context(), wideColumnarInsert((batches+i)*512)); err != nil {
+						done <- err
+						return
+					}
+				}
+				done <- nil
+			}()
 			select {
 			case err := <-done:
 				return err
-			case <-time.After(5 * time.Second):
+			case <-time.After(30 * time.Second):
 				return fmt.Errorf("writer blocked by oversized frame")
 			}
 		}})
@@ -699,5 +710,5 @@ func checkLargeColumnarCut(t *testing.T, spool bool) {
 	if next.Base != seed.Base || step(t, m) != next {
 		t.Fatal("failed to resume after spill", next)
 	}
-	checkRows(t, m.root, next.String(), batches*512+1)
+	checkRows(t, m.root, next.String(), batches*512+extraRows)
 }

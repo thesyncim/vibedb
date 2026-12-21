@@ -537,8 +537,12 @@ the publisher can reuse an existing split spill. It copies the active
 journal suffix into unused ring space while holding the writer locks.
 Then it releases the catalog, transaction and table locks before sizing,
 verifying and writing the frame. Ordinary appends can commit during
-replay and appear in a later frame. A split or checkpoint that needs the
-same spill waits until replay finishes.
+replay and appear in a later frame. Replay holds an immutable range
+prefix and reserves the suffix immediately before the ring head.
+Splits and checkpoints append at the tail while replay reads the earlier
+ranges. If the tail reaches the reservation, the writer drops its history
+and continues. The current frame can finish, but the next cut may need
+a new seed. A detached spill closes when replay releases its last reader.
 
 If the ring lacks space, the publisher keeps the writer locks through
 replay. Multi-table cuts, spool output and the final handoff fence also
@@ -559,8 +563,10 @@ When one table exceeds the journal window, the publisher divides the
 backlog into record-aligned entries in the same frame. It fills a 64 KiB
 block at a time. A larger record gets its own entry. Direct replay reads
 file-backed batches and conditional prepares in blocks of at most 64 KiB.
-It checks key order across blocks. When the previous key exceeds 64 KiB,
-replay rereads the portions needed for comparison from the locked source.
+It borrows two reusable blocks for reading and framing. Only packed
+in-memory frames need a compression buffer. Direct replay checks key
+order across blocks. When the previous key exceeds 64 KiB,
+replay rereads the portions needed for comparison from the pinned spill or locked journal.
 Replay verifies the source checksum before translating a prepare’s decision.
 The frame stays private until all checks pass.
 
