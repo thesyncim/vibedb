@@ -3,7 +3,9 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
+	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -87,22 +89,21 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 	baseID := s.deriveDomainTxnID("read-span-validate", txnID)
 	written := func(_ []byte, obs observedKeySnapshot) bool { return obs.written }
 	// validated counts commands already applied, so a refresh retry
-	// resumes after them.
+	// rebuilds the same check sequence and resumes after them.
 	validated := 0
+	var batch rangeCheckBatch
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
 			return routeErr
 		}
-		checks, buildErr := s.buildRangeChecks(snap, route, g, reads, spans, owner, written)
-		if buildErr != nil {
-			return buildErr
-		}
-		refreshed := false
-		for ; validated*distributedtxn.MaxRangeChecks < len(checks); validated++ {
-			start := validated * distributedtxn.MaxRangeChecks
-			end := min(start+distributedtxn.MaxRangeChecks, len(checks))
-			payload, encErr := distributedtxn.AppendRangeChecks(nil, checks[start:end])
+		command := 0
+		send := func() error {
+			defer batch.reset()
+			if command++; command <= validated {
+				return nil
+			}
+			payload, encErr := batch.encode()
 			if encErr != nil {
 				return encErr
 			}
@@ -112,15 +113,75 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 				return pageErr
 			}
 			if retry {
-				refreshed = true
-				break
+				return errRangeChecksRefresh
 			}
-		}
-		if !refreshed {
+			validated++
 			return nil
+		}
+		batch.reset()
+		err := s.streamRangeChecks(snap, route, g, reads, spans, owner, written, func(check distributedtxn.RangeCheck) error {
+			batch.add(check)
+			if batch.len() == distributedtxn.MaxRangeChecks {
+				return send()
+			}
+			return nil
+		})
+		if err == nil && batch.len() != 0 {
+			err = send()
+		}
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, errRangeChecksRefresh):
+			continue
+		default:
+			return err
 		}
 	}
 	return ErrStaleGeneration
+}
+
+// errRangeChecksRefresh restarts span validation on a refreshed route.
+var errRangeChecksRefresh = errors.New("gateway: range checks need a refreshed route")
+
+// rangeCheckBatch owns the checks of one command: bounds are copied into
+// one arena, so the stream that produced them may reuse its buffers.
+type rangeCheckBatch struct {
+	checks []distributedtxn.RangeCheck
+	arena  []byte
+	ends   []int
+}
+
+func (b *rangeCheckBatch) len() int { return len(b.checks) }
+
+func (b *rangeCheckBatch) reset() {
+	b.checks, b.arena, b.ends = b.checks[:0], b.arena[:0], b.ends[:0]
+}
+
+func (b *rangeCheckBatch) add(check distributedtxn.RangeCheck) {
+	b.arena = append(b.arena, check.After...)
+	b.ends = append(b.ends, len(b.arena))
+	b.arena = append(b.arena, check.Through...)
+	b.ends = append(b.ends, len(b.arena))
+	b.checks = append(b.checks, check)
+}
+
+// encode resolves the copied bounds and returns the command payload.
+func (b *rangeCheckBatch) encode() ([]byte, error) {
+	start := 0
+	bound := func(end int) []byte {
+		v := b.arena[start:end:end]
+		start = end
+		if len(v) == 0 {
+			return nil
+		}
+		return v
+	}
+	for i := range b.checks {
+		b.checks[i].After = bound(b.ends[2*i])
+		b.checks[i].Through = bound(b.ends[2*i+1])
+	}
+	return distributedtxn.AppendRangeChecks(nil, b.checks)
 }
 
 // CommitSingleGroupSpans implements distributedtxn.SingleGroupSpanCommitter:
@@ -139,24 +200,29 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroupSpans(
 	return s.commitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, spans, intents)
 }
 
-// spanRows is one span's expected rows while range checks are built.
-type spanRows struct {
+// readSpanBounds is one span while range checks are built.
+type readSpanBounds struct {
+	table          string
 	relation       replication.RelationID
 	after, through []byte
-	rows           []spanRow
 }
 
-type spanRow struct {
-	order  []byte
-	length uint64
-	hash   [32]byte
-}
+// errRangeChecksStop ends a range-check stream early; it is not an error.
+var errRangeChecksStop = errors.New("gateway: stop range checks")
 
-// buildRangeChecks turns spans into range checks: each span's observed
-// present rows, except the keys written reports, sorted and cut into
-// checks of at most maxRangeCheckRows rows. Work is O(E log S) over E
-// observations and S spans, plus sorting the rows inside spans.
-func (s *ReplicatedShardParticipantStore) buildRangeChecks(
+// streamRangeChecks turns spans into range checks and hands them to emit in
+// a deterministic order: spans by (table, lower bound), each span's
+// observed present rows, except the keys written reports, in key order,
+// cut into checks of at most maxRangeCheckRows rows. A check's bounds are
+// valid during emit only.
+//
+// Memory is bounded whatever the spans hold: the read log is visited once
+// and each in-span row goes to a sorter that keeps one run of
+// spanRowSortRunBytes in heap and spills sorted runs to a scratch file;
+// checks are cut while the runs merge, folding each row into the check's
+// digest, so no row list is ever held. Work is O(E log S) over E
+// observations and S spans, plus the external sort of the rows in spans.
+func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 	snap *Snapshot,
 	route ReplicatedRoute,
 	g *replicatedParticipantGroup,
@@ -164,17 +230,20 @@ func (s *ReplicatedShardParticipantStore) buildRangeChecks(
 	spans distributedtxn.ReadSpanSet,
 	owner distributedtxn.ID,
 	written func(key []byte, obs observedKeySnapshot) bool,
-) ([]distributedtxn.RangeCheck, error) {
+	emit func(distributedtxn.RangeCheck) error,
+) error {
 	if err := reads.err(); err != nil {
-		return nil, err
+		return err
 	}
 	type tableSpans struct {
 		relation replication.RelationID
 		spec     distribution.DistributionSpec
 		manifest *distribution.Manifest
-		spans    []spanRows
+		// lo and hi delimit the table's spans in bounds once sorted.
+		lo, hi int
 	}
 	tables := make(map[string]*tableSpans, 1)
+	var bounds []readSpanBounds
 	err := spans.Range(func(span distributedtxn.ReadSpan) error {
 		table := string(bytes.TrimSuffix(span.Prefix, []byte{0}))
 		if table == "" || len(span.Prefix) != len(table)+1 {
@@ -189,7 +258,8 @@ func (s *ReplicatedShardParticipantStore) buildRangeChecks(
 			ts = &tableSpans{relation: profile.Relation, spec: spec, manifest: manifest}
 			tables[table] = ts
 		}
-		ts.spans = append(ts.spans, spanRows{
+		bounds = append(bounds, readSpanBounds{
+			table:    table,
 			relation: ts.relation,
 			after:    bytes.Clone(span.After),
 			through:  bytes.Clone(span.Through),
@@ -197,23 +267,35 @@ func (s *ReplicatedShardParticipantStore) buildRangeChecks(
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, ts := range tables {
-		// Spans of one prefix never overlap, so they sort by lower bound.
-		slices.SortFunc(ts.spans, func(a, b spanRows) int {
-			if a.after == nil || b.after == nil {
-				return boolCompare(a.after != nil, b.after != nil)
-			}
-			return bytes.Compare(a.after, b.after)
-		})
+	// Spans of one prefix never overlap, so they sort by lower bound; the
+	// table name orders the groups, so the check sequence is the same on
+	// every build and a retry can resume by command ordinal.
+	slices.SortFunc(bounds, func(a, b readSpanBounds) int {
+		if c := strings.Compare(a.table, b.table); c != 0 {
+			return c
+		}
+		if a.after == nil || b.after == nil {
+			return boolCompare(a.after != nil, b.after != nil)
+		}
+		return bytes.Compare(a.after, b.after)
+	})
+	for i := range bounds {
+		ts := tables[bounds[i].table]
+		if i == 0 || bounds[i-1].table != bounds[i].table {
+			ts.lo = i
+		}
+		ts.hi = i + 1
 	}
+	sorter := spanRowSorter{dir: s.scratchDir}
+	defer sorter.close()
 	var orderBuf [replication.MaxMutationKeyBytes]byte
 	err = reads.forEach(func(key []byte, obs observedKeySnapshot) error {
 		if !obs.found || written(key, obs) || isDistributedGlobalIndexKey(key) {
 			return nil
 		}
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(key)
+		table, raw, isOrdered, ok := splitDistributedKey(key)
 		if !ok {
 			return nil
 		}
@@ -247,7 +329,8 @@ func (s *ReplicatedShardParticipantStore) buildRangeChecks(
 		}
 		// The last span whose lower bound is below order is the only one
 		// that can hold it.
-		i, _ := slices.BinarySearchFunc(ts.spans, order, func(sp spanRows, o []byte) int {
+		tableBounds := bounds[ts.lo:ts.hi]
+		i, _ := slices.BinarySearchFunc(tableBounds, order, func(sp readSpanBounds, o []byte) int {
 			if sp.after == nil {
 				return -1
 			}
@@ -256,43 +339,70 @@ func (s *ReplicatedShardParticipantStore) buildRangeChecks(
 		if i == 0 {
 			return nil
 		}
-		sp := &ts.spans[i-1]
+		sp := &tableBounds[i-1]
 		if sp.after != nil && bytes.Compare(order, sp.after) <= 0 ||
 			sp.through != nil && bytes.Compare(order, sp.through) > 0 {
 			return nil
 		}
-		sp.rows = append(sp.rows, spanRow{order: bytes.Clone(order), length: obs.length, hash: obs.hash})
+		return sorter.add(spanRowRecord{span: uint32(ts.lo + i - 1), order: order, length: obs.length, hash: obs.hash})
+	})
+	if err != nil {
+		return err
+	}
+	// Cut checks while the rows stream out in (span, order) order. last is
+	// the last row folded into the open check; low owns the lower bound of
+	// a check that continues a cut span. They are separate buffers because
+	// the open check's After aliases low while last moves on.
+	var (
+		check     distributedtxn.RangeCheck
+		span      = -1
+		rows      int
+		last, low []byte
+	)
+	advance := func(to int) error {
+		for span < to {
+			if span >= 0 {
+				check.Through = bounds[span].through
+				if err := emit(check); err != nil {
+					return err
+				}
+			}
+			span++
+			sp := &bounds[span]
+			check = distributedtxn.RangeCheck{Relation: uint16(sp.relation), Owner: owner, After: sp.after}
+			rows = 0
+		}
+		return nil
+	}
+	err = sorter.forEach(func(r spanRowRecord) error {
+		if err := advance(int(r.span)); err != nil {
+			return err
+		}
+		if rows == maxRangeCheckRows {
+			check.Through = last
+			if err := emit(check); err != nil {
+				return err
+			}
+			low = append(low[:0], last...)
+			check = distributedtxn.RangeCheck{Relation: check.Relation, Owner: owner, After: low}
+			rows = 0
+		}
+		check.Rows.AddRow(r.order, r.length, r.hash)
+		last = append(last[:0], r.order...)
+		rows++
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var checks []distributedtxn.RangeCheck
-	for _, ts := range tables {
-		for i := range ts.spans {
-			sp := &ts.spans[i]
-			slices.SortFunc(sp.rows, func(a, b spanRow) int { return bytes.Compare(a.order, b.order) })
-			after := sp.after
-			for start := 0; ; start += maxRangeCheckRows {
-				end := min(start+maxRangeCheckRows, len(sp.rows))
-				check := distributedtxn.RangeCheck{
-					Relation: uint16(sp.relation), Owner: owner, After: after, Through: sp.through,
-				}
-				if end < len(sp.rows) {
-					check.Through = sp.rows[end-1].order
-				}
-				for _, row := range sp.rows[start:end] {
-					check.Rows.AddRow(row.order, row.length, row.hash)
-				}
-				checks = append(checks, check)
-				if end == len(sp.rows) {
-					break
-				}
-				after = check.Through
-			}
-		}
+	if err := advance(len(bounds) - 1); err != nil {
+		return err
 	}
-	return checks, nil
+	if span < 0 {
+		return nil
+	}
+	check.Through = bounds[span].through
+	return emit(check)
 }
 
 func boolCompare(a, b bool) int {
