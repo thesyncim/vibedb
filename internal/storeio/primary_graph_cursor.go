@@ -53,6 +53,9 @@ type PrimaryGraphCursor struct {
 	shapeSeen   [primaryGraphSequentialShapeSlots]uint8
 
 	spliceScratch []byte
+	// accumulate, when set, receives inline rows appended to its tail so a
+	// caller can keep them without a second copy.
+	accumulate *[]byte
 
 	// drainedRows counts the rows of every leaf an unbounded drain
 	// (visitAllInline) finished, so a full scan can check it against the
@@ -756,27 +759,31 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 			c.row++
 			return c.spliceScratch, ref, nil
 		}
+		// Rows are reconstructed into the splice scratch, or appended to the
+		// caller's accumulation buffer so a batch reader keeps them without
+		// a second copy.
+		buf := c.spliceScratch[:0]
+		if c.accumulate != nil {
+			buf = *c.accumulate
+		}
+		start := len(buf)
 		var ok bool
 		if decoder == nil {
-			c.spliceScratch, ok = c.leaf.AppendKey(c.spliceScratch[:0], c.row)
+			buf, ok = c.leaf.AppendKey(buf, c.row)
 		} else {
-			c.spliceScratch, ok = decoder.appendKey(
-				c.spliceScratch[:0], &c.leaf, c.leafBucket, c.row,
-			)
+			buf, ok = decoder.appendKey(buf, &c.leaf, c.leafBucket, c.row)
 		}
 		if !ok {
 			return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 		}
-		keyEnd := len(c.spliceScratch)
+		keyEnd := len(buf)
 		shape := c.leaf.rowShape(c.row)
 		ordinal := c.sequentialShapeOrdinal(c.row, shape)
 		if decoder == nil {
-			c.spliceScratch, ok = c.leaf.appendValueOrdinal(
-				c.spliceScratch, c.row, shape, ordinal,
-			)
+			buf, ok = c.leaf.appendValueOrdinal(buf, c.row, shape, ordinal)
 		} else {
-			c.spliceScratch, ok = decoder.appendValue(
-				c.spliceScratch, &c.leaf, c.leafBucket,
+			buf, ok = decoder.appendValue(
+				buf, &c.leaf, c.leafBucket,
 				c.row, shape, ordinal,
 			)
 		}
@@ -786,13 +793,24 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 				ErrCommonPrimaryLeafCorrupt, c.leafBucket, c.row, shape, ordinal,
 			)
 		}
+		if c.accumulate != nil {
+			*c.accumulate = buf
+		} else {
+			c.spliceScratch = buf
+		}
 		c.row++
-		if err := fn(c.spliceScratch[:keyEnd], c.spliceScratch[keyEnd:]); err != nil {
+		if err := fn(buf[start:keyEnd:keyEnd], buf[keyEnd:]); err != nil {
 			return nil, PageRef{}, err
 		}
 	}
 	return nil, PageRef{}, nil
 }
+
+// AccumulateInto makes inline scan rows append to *dst instead of a
+// per-row scratch: each callback's key and value are the last bytes of
+// *dst, which the caller may truncate between rows. Nil restores the
+// per-row scratch.
+func (c *PrimaryGraphCursor) AccumulateInto(dst *[]byte) { c.accumulate = dst }
 
 func (c *PrimaryGraphCursor) advanceLeaf() error {
 	c.leafLease.Release()

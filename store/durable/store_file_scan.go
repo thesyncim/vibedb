@@ -704,6 +704,42 @@ func (s *Snapshot) RangeBoundsRawBuffer(
 	return s.rangePrimaryGraphBuffer(lower, upper, nil, scratch, fn)
 }
 
+// RangeBoundsRawInto is [Snapshot.RangeBoundsRawBuffer] (inclusive lower,
+// exclusive upper, either may be empty) that decodes each inline row onto
+// the tail of *dst, so a caller that keeps rows stores them without a
+// second copy: when fn runs, key and value are the last bytes of *dst. The
+// caller may truncate *dst between rows. Overflow and columnar rows are
+// delivered from scratch instead and leave *dst unchanged.
+func (s *Snapshot) RangeBoundsRawInto(
+	lower, upper []byte,
+	dst *[]byte,
+	scratch []byte,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return scratch, ErrClosed
+	}
+	s.scanAccumulate = dst
+	defer func() { s.scanAccumulate = nil }()
+	if len(lower) == 0 && len(upper) == 0 {
+		s.collection.snapshotFullScanCalls.Add(1)
+	}
+	return s.rangeBoundsRawBuffer(lower, upper, scratch, fn)
+}
+
+func (s *Snapshot) rangeBoundsRawBuffer(
+	lower, upper, scratch []byte,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
+	if fn == nil || len(lower) != 0 && len(upper) != 0 && bytes.Compare(lower, upper) >= 0 {
+		return scratch, nil
+	}
+	if len(lower) == 0 && len(upper) == 0 {
+		return s.rangeRawBuffer(scratch, fn)
+	}
+	return s.rangePrimaryGraphBuffer(lower, upper, nil, scratch, fn)
+}
+
 func (s *Snapshot) exclusiveRangeLower(lower []byte, exclusive bool) []byte {
 	if !exclusive || len(lower) == 0 {
 		return lower
@@ -859,6 +895,7 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 	// overflow-value scratch: the cursor's borrowed key may still reference the
 	// splice buffer when the callback receives the resolved value.
 	cursor.AdoptSpliceScratch(s.scanSpliceScratch)
+	cursor.AccumulateInto(s.scanAccumulate)
 	// The fused drain stops at each out-of-line row and returns its key and chain
 	// head; the resolved value is reassembled into one reused buffer and delivered
 	// to fn exactly like an inline value, then the drain is re-entered. Passing fn

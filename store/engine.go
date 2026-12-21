@@ -1369,3 +1369,16 @@ func (c *Table) Get(key string) (vibejson.Index, bool) {
 	snap, _ := c.Snapshot()
 	return snap.Get(key)
 }
+
+// EachChunk visits the snapshot's materialized chunks in id order until fn
+// returns false. A chunk is immutable for the snapshot's life, so a batch
+// reader may hand out its rows by slot instead of copying them.
+func (s Snapshot) EachChunk(fn func(id uint32, chunk *Chunk) bool) {
+	if s.state == nil {
+		return
+	}
+	s.state.Chunks.Each(fn)
+}
+
+// Raw returns the document in slot, borrowed from the chunk.
+func (c *Chunk) Raw(slot int) []byte { return c.Docs.RawAt(int(c.Ord[slot])) }
