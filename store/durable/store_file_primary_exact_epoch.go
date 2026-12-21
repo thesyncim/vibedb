@@ -94,6 +94,26 @@ type primaryExactLazyInit struct {
 	bounds storeio.PrimaryExactIndexBounds
 }
 
+// exactSlots packs two one-based entry IDs into each atomic word. Only
+// the exclusive writer fills empty slots, so a plain load/store preserves
+// the adjacent slot. Readers can observe either complete word. Clearing
+// requires the same reader exclusion as resetting the rest of the epoch.
+type exactSlots []atomic.Uint32
+
+const (
+	_ uint16 = primaryExactOverlayTermEntryCap
+	_ uint16 = primaryExactOverlayTileEntryCap
+)
+
+func (s exactSlots) slots() int { return len(s) * 2 }
+func (s exactSlots) load(at uint32) uint32 {
+	return uint32(uint16(s[at>>1].Load() >> ((at & 1) * 16)))
+}
+func (s exactSlots) fill(at, id uint32) {
+	word := &s[at>>1]
+	word.Store(word.Load() | id<<((at&1)*16))
+}
+
 // primaryExactNilIdx is the 0 sentinel for 1-based slab indices in
 // primaryExactEpoch. Using 1-based uint32 indices lets zero-initialized tables
 // and chain heads represent empty/nil with zero Go pointers in every slab.
@@ -127,7 +147,6 @@ type primaryExactTileRecord struct {
 // newest-first record chain head. head is atomic because probes walk chains
 // with no lock while the writer prepends under the publish fence.
 type primaryExactTermEntry struct {
-	hash    uint64
 	termOff uint32
 	termLen uint32
 	indexID uint32
@@ -348,8 +367,8 @@ type primaryExactEpoch struct {
 	// once published; termBytes interns each distinct term's canonical bytes
 	// exactly once per window. Cursors are writer-private (readers navigate
 	// only through the atomic uint32 tables and heads).
-	termTable   []atomic.Uint32
-	tileTable   []atomic.Uint32
+	termTable   exactSlots
+	tileTable   exactSlots
 	termEntries []primaryExactTermEntry
 	tileEntries []primaryExactTileEntry
 	termRecords []primaryExactTermRecord
@@ -400,14 +419,14 @@ func newPrimaryExactEpoch(indexCount int) *primaryExactEpoch {
 }
 
 func (e *primaryExactEpoch) overlayAllocated() bool {
-	return e != nil && len(e.termTable) != 0
+	return e != nil && e.termTable.slots() != 0
 }
 
 // These arrays share an epoch lifetime. Keep them in one pointer-free
 // allocation and retain the slice bounds used by the admission checks.
 type primaryExactSlabs struct {
-	termTable   [primaryExactOverlayTermTableSlots]atomic.Uint32
-	tileTable   [primaryExactOverlayTileTableSlots]atomic.Uint32
+	termTable   [primaryExactOverlayTermTableSlots / 2]atomic.Uint32
+	tileTable   [primaryExactOverlayTileTableSlots / 2]atomic.Uint32
 	termEntries [primaryExactOverlayTermEntryCap]primaryExactTermEntry
 	tileEntries [primaryExactOverlayTileEntryCap]primaryExactTileEntry
 	termRecords [primaryExactOverlayTermRecordCap]primaryExactTermRecord
@@ -418,7 +437,7 @@ type primaryExactSlabs struct {
 // Readers gate access on the published record counts. Initialize the slice
 // headers under the writer lock before publishing any entry or record.
 func (e *primaryExactEpoch) ensureOverlayLocked() {
-	if len(e.termTable) != 0 {
+	if e.termTable.slots() != 0 {
 		return
 	}
 	slab := new(primaryExactSlabs)
@@ -478,15 +497,15 @@ func (e *primaryExactEpoch) tileEntryCap() int {
 }
 
 func (e *primaryExactEpoch) termTableCap() int {
-	if e != nil && len(e.termTable) != 0 {
-		return len(e.termTable)
+	if e != nil && e.termTable.slots() != 0 {
+		return e.termTable.slots()
 	}
 	return primaryExactOverlayTermTableSlots
 }
 
 func (e *primaryExactEpoch) tileTableCap() int {
-	if e != nil && len(e.tileTable) != 0 {
-		return len(e.tileTable)
+	if e != nil && e.tileTable.slots() != 0 {
+		return e.tileTable.slots()
 	}
 	return primaryExactOverlayTileTableSlots
 }
@@ -531,7 +550,7 @@ func (e *primaryExactEpoch) reset() {
 	e.baseGen = 0
 	e.lazy = nil
 	e.hydrated.Store(true)
-	if len(e.termTable) != 0 {
+	if e.termTable.slots() != 0 {
 		clear(e.termTable)
 		clear(e.tileTable)
 		clear(e.termEntries[:e.termEntryN])
@@ -565,17 +584,17 @@ func (e *primaryExactEpoch) termBytesFor(
 func (e *primaryExactEpoch) lookupTermEntry(
 	hash uint64, indexID uint32, term []byte,
 ) uint32 {
-	if len(e.termTable) == 0 {
+	if e.termTable.slots() == 0 {
 		return primaryExactNilIdx
 	}
-	mask := uint64(len(e.termTable) - 1)
-	for at := hash & mask; ; at = (at + 1) & mask {
-		idx := e.termTable[at].Load()
+	mask := uint32(e.termTable.slots() - 1)
+	for at := uint32(hash) & mask; ; at = (at + 1) & mask {
+		idx := e.termTable.load(at)
 		if idx == primaryExactNilIdx {
 			return primaryExactNilIdx
 		}
 		entry := &e.termEntries[idx-1]
-		if entry.hash == hash && entry.indexID == indexID &&
+		if entry.indexID == indexID &&
 			int(entry.termLen) == len(term) &&
 			bytes.Equal(e.termBytesFor(entry), term) {
 			return idx
@@ -586,12 +605,12 @@ func (e *primaryExactEpoch) lookupTermEntry(
 func (e *primaryExactEpoch) lookupTileEntry(
 	tileID uint32,
 ) uint32 {
-	if len(e.tileTable) == 0 {
+	if e.tileTable.slots() == 0 {
 		return primaryExactNilIdx
 	}
-	mask := uint32(len(e.tileTable) - 1)
+	mask := uint32(e.tileTable.slots() - 1)
 	for at := primaryExactTileSlotHash(tileID) & mask; ; at = (at + 1) & mask {
-		idx := e.tileTable[at].Load()
+		idx := e.tileTable.load(at)
 		if idx == primaryExactNilIdx {
 			return primaryExactNilIdx
 		}
@@ -615,7 +634,7 @@ func (e *primaryExactEpoch) reserveTermEntry(
 		return idx, true
 	}
 	if e.termEntryN >= len(e.termEntries) ||
-		e.termEntryN >= len(e.termTable)/4 ||
+		e.termEntryN >= e.termTable.slots()/4 ||
 		len(term) > primaryExactOverlayTermBytesCap-e.termBytesN {
 		return primaryExactNilIdx, false
 	}
@@ -625,15 +644,15 @@ func (e *primaryExactEpoch) reserveTermEntry(
 	off := e.termBytesN
 	e.internTerm(term)
 	*entry = primaryExactTermEntry{
-		hash: hash, termOff: uint32(off),
+		termOff: uint32(off),
 		termLen: uint32(len(term)), indexID: indexID,
 	}
-	mask := uint64(len(e.termTable) - 1)
-	at := hash & mask
-	for e.termTable[at].Load() != primaryExactNilIdx {
+	mask := uint32(e.termTable.slots() - 1)
+	at := uint32(hash) & mask
+	for e.termTable.load(at) != primaryExactNilIdx {
 		at = (at + 1) & mask
 	}
-	e.termTable[at].Store(entryIdx)
+	e.termTable.fill(at, entryIdx)
 	return entryIdx, true
 }
 
@@ -645,7 +664,7 @@ func (e *primaryExactEpoch) reserveTileEntry(
 		return idx, true
 	}
 	if e.tileEntryN >= len(e.tileEntries) ||
-		e.tileEntryN >= len(e.tileTable)/4 {
+		e.tileEntryN >= e.tileTable.slots()/4 {
 		return primaryExactNilIdx, false
 	}
 	entryIdx = uint32(e.tileEntryN + 1)
@@ -653,12 +672,12 @@ func (e *primaryExactEpoch) reserveTileEntry(
 	e.tileEntryN++
 	e.tileEntryCount.Store(uint32(e.tileEntryN))
 	*entry = primaryExactTileEntry{tileID: tileID}
-	mask := uint32(len(e.tileTable) - 1)
+	mask := uint32(e.tileTable.slots() - 1)
 	at := primaryExactTileSlotHash(tileID) & mask
-	for e.tileTable[at].Load() != primaryExactNilIdx {
+	for e.tileTable.load(at) != primaryExactNilIdx {
 		at = (at + 1) & mask
 	}
-	e.tileTable[at].Store(entryIdx)
+	e.tileTable.fill(at, entryIdx)
 	return entryIdx, true
 }
 

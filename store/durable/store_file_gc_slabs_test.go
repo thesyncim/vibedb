@@ -660,3 +660,66 @@ func TestStructuralEpochIsolation(t *testing.T) {
 		t.Fatal("borrowed over active workspace")
 	}
 }
+
+func TestExactSlotsCapacityAndWrap(t *testing.T) {
+	if size := unsafe.Sizeof(primaryExactSlabs{}); size > 432<<10 {
+		t.Fatalf("overlay grew to %d bytes", size)
+	}
+	e := newPrimaryExactEpoch(1)
+	// Force pairs of equal-length terms into adjacent slots, including
+	// a collision at the final slot that must wrap back to slot zero.
+	for i := range primaryExactOverlayTermEntryCap {
+		hash := uint64((2*(i/2) + primaryExactOverlayTermTableSlots - 1) % primaryExactOverlayTermTableSlots)
+		term := []byte{byte(i), byte(i >> 8)}
+		if id, ok := e.reserveTermEntry(hash, 0, term); !ok || id != uint32(i+1) {
+			t.Fatal(i, id, ok)
+		}
+	}
+	for i := range primaryExactOverlayTileEntryCap {
+		if id, ok := e.reserveTileEntry(uint32(i)); !ok || id != uint32(i+1) {
+			t.Fatal(i, id, ok)
+		}
+	}
+	for i := range primaryExactOverlayTermEntryCap {
+		hash := uint64((2*(i/2) + primaryExactOverlayTermTableSlots - 1) % primaryExactOverlayTermTableSlots)
+		term := []byte{byte(i), byte(i >> 8)}
+		if id := e.lookupTermEntry(hash, 0, term); id != uint32(i+1) {
+			t.Fatal(i, id)
+		}
+		if id := e.lookupTermEntry(hash, 1, term); id != 0 {
+			t.Fatal("wrong index", i, id)
+		}
+	}
+	for i := range primaryExactOverlayTileEntryCap {
+		if id := e.lookupTileEntry(uint32(i)); id != uint32(i+1) {
+			t.Fatal(i, id)
+		}
+	}
+	e.reset()
+	if e.lookupTileEntry(0) != 0 || e.lookupTermEntry(primaryExactOverlayTermTableSlots-1, 0, []byte{0, 0}) != 0 {
+		t.Fatal("stale slots after reset")
+	}
+}
+
+func TestExactSlotsConcurrentPublication(t *testing.T) {
+	slots := make(exactSlots, 1024)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := uint32(0); i < uint32(slots.slots()); i += 2 {
+			slots.fill(i+1, i+2)
+			slots.fill(i, i+1)
+		}
+	}()
+	for i := uint32(0); i < uint32(slots.slots()); i += 2 {
+		if slots.load(i) != 0 && slots.load(i+1) != i+2 {
+			t.Fatal("lost adjacent slot", i)
+		}
+	}
+	<-done
+	for i := range slots.slots() {
+		if slots.load(uint32(i)) != uint32(i+1) {
+			t.Fatal(i)
+		}
+	}
+}

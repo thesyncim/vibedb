@@ -162,7 +162,11 @@ private buffers during the split. Larger changes and indexes with pending
 writes use the regular write window. Split planning and online index
 catch-up sort up to 16 combined old and new term entries in stack storage.
 Larger sets grow on demand. The first regular write to a fresh index
-overlay can still allocate a 512 KiB slab on arm64.
+overlay can still allocate a 432 KiB slab on arm64. Each atomic word
+holds two 16-bit entry IDs. The writer fills empty slots and readers
+compare the index ID and term bytes to resolve collisions. The overlay
+still holds 4,096 distinct terms and 2,048 tiles. This layout exists
+only in memory and leaves the journal and checkpoint formats unchanged.
 
 `BenchmarkFileStorePutDurabilitySync` includes worker startup and
 growing write buffers. Each writer reuses its key and document storage.

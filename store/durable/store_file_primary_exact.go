@@ -1418,8 +1418,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		// its bounded slots is race-free. Base-backed entries were already resolved
 		// above and are skipped to avoid duplicate physical work.
 		if epoch.termRecordCount.Load() != 0 {
-			for slot := range epoch.termTable {
-				entryIdx := epoch.termTable[slot].Load()
+			for slot := range epoch.termTable.slots() {
+				entryIdx := epoch.termTable.load(uint32(slot))
 				if entryIdx == primaryExactNilIdx {
 					continue
 				}

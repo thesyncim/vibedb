@@ -1430,8 +1430,8 @@ func (c *Table) recordStructuralRemovedBucketLocked(
 // write window on the epoch that is about to retire. The common two-leaf
 // split fits here. Larger diffs keep the ordinary admission path.
 type structuralExactSlabs struct {
-	termTable   [2048]atomic.Uint32
-	tileTable   [64]atomic.Uint32
+	termTable   [1024]atomic.Uint32
+	tileTable   [32]atomic.Uint32
 	termEntries [512]primaryExactTermEntry
 	tileEntries [16]primaryExactTileEntry
 	termRecords [512]primaryExactTermRecord
