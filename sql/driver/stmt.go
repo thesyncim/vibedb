@@ -1986,6 +1986,13 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		}
 		return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 	}
+	if s.conn.updateAssignsPrimaryKey(s.mutation) {
+		// A primary-key change removes one key and writes another; the
+		// transaction write set stages both atomically.
+		return s.conn.inImplicitTx(ctx, func() (sqldriver.Result, error) {
+			return s.conn.tx.execPreparedMutationContext(ctx, s, args)
+		})
+	}
 	res, err := s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
 	if err != nil && errors.Is(err, durable.ErrBatchTooLarge) && s.stagedAutocommitEligible(catalogJobID) {
 		return s.execStagedAutocommit(ctx, args)
@@ -2053,4 +2060,56 @@ func (c *conn) execSavepointTree(tree *sqlast.Statement) error {
 		return ErrNoTransaction
 	}
 	return c.tx.execSavepointStatement(tree)
+}
+
+// updateAssignsPrimaryKey reports whether statement is an UPDATE that assigns
+// a primary-key column of a durable table.
+func (c *conn) updateAssignsPrimaryKey(statement *query.DMLStatement) bool {
+	if statement == nil || statement.Kind() != query.DMLUpdate || c.db == nil {
+		return false
+	}
+	assignments := statement.Tree().Update.Assignments
+	if len(assignments) == 0 {
+		return false
+	}
+	c.db.mu.RLock()
+	t := c.db.tables[statement.Table()]
+	var meta *tableMeta
+	if t != nil {
+		meta = t.meta
+	}
+	c.db.mu.RUnlock()
+	if meta == nil || isSyntheticRowID(meta.PrimaryKey) {
+		return false
+	}
+	var buf [64]byte
+	for i := range assignments {
+		ptr := appendUpdateColumnPointer(buf[:0], assignments[i].Column)
+		if string(ptr) == meta.PrimaryKey {
+			return true
+		}
+		for _, pk := range meta.PrimaryKeys {
+			if string(ptr) == pk {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inImplicitTx runs one autocommit statement inside its own transaction.
+func (c *conn) inImplicitTx(ctx context.Context, run func() (sqldriver.Result, error)) (sqldriver.Result, error) {
+	txn, err := c.BeginTx(ctx, sqldriver.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	res, err := run()
+	if err != nil {
+		_ = txn.Rollback()
+		return nil, err
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
 }

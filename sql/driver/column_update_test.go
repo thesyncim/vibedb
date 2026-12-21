@@ -258,8 +258,9 @@ func TestDeclaredColumnUpdateMultiRowPreservesRowsIndexesAndAtomicity(t *testing
 	_, err = db.Exec(`
 		UPDATE docs SET state = 'broken', id = 'a'
 		WHERE grp = 'g' ORDER BY id LIMIT 2`)
-	if !errors.Is(err, ErrUpdatePrimaryKey) {
-		t.Fatalf("multi-row primary-key error = %v, want ErrUpdatePrimaryKey", err)
+	// Row a keeps its key; row b would move onto a, which is still live.
+	if !errors.Is(err, ErrDuplicatePrimaryKey) {
+		t.Fatalf("multi-row primary-key error = %v, want ErrDuplicatePrimaryKey", err)
 	}
 	rows, err = db.Query(`SELECT id, state FROM docs WHERE grp = 'g' ORDER BY id`)
 	if err != nil {
@@ -454,8 +455,12 @@ func TestDeclaredColumnUpdatePreflight(t *testing.T) {
 	); err == nil || !strings.Contains(err.Error(), "valid UTF-8") {
 		t.Fatalf("invalid UTF-8 assignment error = %v", err)
 	}
-	if _, err := db.Exec(`UPDATE docs SET id = ? WHERE id = ?`, "b", "a"); !errors.Is(err, ErrUpdatePrimaryKey) {
-		t.Fatalf("primary-key assignment error = %v, want ErrUpdatePrimaryKey", err)
+	// A primary-key assignment moves the row; move it back.
+	if _, err := db.Exec(`UPDATE docs SET id = ? WHERE id = ?`, "b", "a"); err != nil {
+		t.Fatalf("primary-key move = %v", err)
+	}
+	if _, err := db.Exec(`UPDATE docs SET id = ? WHERE id = ?`, "a", "b"); err != nil {
+		t.Fatalf("primary-key move back = %v", err)
 	}
 	if _, err := db.Exec(`UPDATE docs SET state = 7 WHERE id = 'a'`); !errors.Is(err, store.ErrSchemaViolation) {
 		t.Fatalf("wrong-type assignment error = %v, want ErrSchemaViolation", err)

@@ -322,7 +322,7 @@ func TestUpdateExpressionsMaintainSecondaryAndUniqueIndexPostimages(t *testing.T
 	}
 }
 
-func TestUpdateExpressionPrimaryKeyIsImmutableAtomically(t *testing.T) {
+func TestUpdateExpressionPrimaryKeyMovesRow(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(`CREATE TABLE update_expression_pk (` +
 		`id STRING PRIMARY KEY, n INTEGER NOT NULL)`); err != nil {
@@ -334,20 +334,21 @@ func TestUpdateExpressionPrimaryKeyIsImmutableAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := db.Exec(`
+	// Like PostgreSQL, a computed primary-key assignment moves the row.
+	if _, err := db.Exec(`
 		UPDATE update_expression_pk
 		SET id = id || '-moved', n = n + 1
-		WHERE id = 'a'`)
-	if !errors.Is(err, ErrUpdatePrimaryKey) {
-		t.Fatalf("computed primary-key move = %v, want ErrUpdatePrimaryKey", err)
+		WHERE id = 'a'`); err != nil {
+		t.Fatalf("computed primary-key move = %v", err)
 	}
 	var id string
 	var n int64
-	if err := db.QueryRow(`SELECT id, n FROM update_expression_pk`).Scan(&id, &n); err != nil {
+	var count int
+	if err := db.QueryRow(`SELECT id, n, (SELECT COUNT(*) FROM update_expression_pk) FROM update_expression_pk`).Scan(&id, &n, &count); err != nil {
 		t.Fatal(err)
 	}
-	if id != "a" || n != 1 {
-		t.Fatalf("row after primary-key refusal = (%q,%d), want (a,1)", id, n)
+	if id != "a-moved" || n != 2 || count != 1 {
+		t.Fatalf("row after primary-key move = (%q,%d) of %d rows, want (a-moved,2) of 1", id, n, count)
 	}
 }
 
