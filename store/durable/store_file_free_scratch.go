@@ -232,3 +232,27 @@ func (layout *fileFreeScratchLayout) appendRegion(count int, size, alignment uin
 	layout.bytes = at + uintptr(count)*size
 	return at, uintptr(count), true
 }
+
+type writerElement interface {
+	storeio.FreeSegment | storeio.FreeExtent | storeio.PageRef | storeio.ReuseEdit | storeio.FreeDelta | [2]uint64 | bool
+}
+
+// Writer regions share the lifetime of the table's reusable extent block.
+// Only pointer-free elements can live in this demand-paged allocation.
+type writerRegion[T writerElement] struct {
+	at, count uintptr
+}
+
+func reserveWriterRegion[T writerElement](layout *fileFreeScratchLayout, count int) writerRegion[T] {
+	var v T
+	at, n, ok := layout.appendRegion(count, unsafe.Sizeof(v), unsafe.Alignof(v))
+	if !ok {
+		// Poison the layout so the final MaxInt check rejects the whole plan.
+		layout.bytes = ^uintptr(0)
+	}
+	return writerRegion[T]{at, n}
+}
+
+func (r writerRegion[T]) empty(arena []byte) []T {
+	return fileFreeScratchSlice[T](arena, r.at, r.count)[:0]
+}

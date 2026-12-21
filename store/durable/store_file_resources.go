@@ -137,15 +137,36 @@ func newTableResources(
 	metaBytes, ok := checkedFileFreeScratchSum(reusableMetadataBytes, retiredExtentArenaBytes, retiredIntervalIndexBytes)
 	layout := fileFreeScratchLayout{bytes: uintptr(metaBytes)}
 	deltaCount, deltaOK := checkedFileFreeScratchSum(freePendingCapacity, options.maxTransactionPages, retireScratchCapacity)
-	retireAt, _, aOK := layout.appendRegion(retireScratchCapacity, unsafe.Sizeof(storeio.FreeExtent{}), unsafe.Alignof(storeio.FreeExtent{}))
-	refsAt, _, bOK := layout.appendRegion(retireScratchCapacity, unsafe.Sizeof(storeio.PageRef{}), unsafe.Alignof(storeio.PageRef{}))
-	editsAt, _, cOK := layout.appendRegion(options.maxTransactionPages, unsafe.Sizeof(storeio.ReuseEdit{}), unsafe.Alignof(storeio.ReuseEdit{}))
-	deltasAt, _, dOK := layout.appendRegion(deltaCount, unsafe.Sizeof(storeio.FreeDelta{}), unsafe.Alignof(storeio.FreeDelta{}))
+	retireScratch := reserveWriterRegion[storeio.FreeExtent](&layout, retireScratchCapacity)
+	retireRefScratch := reserveWriterRegion[storeio.PageRef](&layout, retireScratchCapacity)
+	reuseJournal := reserveWriterRegion[storeio.ReuseEdit](&layout, options.maxTransactionPages)
+	freeDeltas := reserveWriterRegion[storeio.FreeDelta](&layout, deltaCount)
+	indexPerPage := storeio.FreeIndexRecordCapacity(uint32(options.PageSize))
+	maxFreeSegments := storeio.FreeLogMaxIndexPages * indexPerPage
+	freeSegments := reserveWriterRegion[storeio.FreeSegment](&layout, maxFreeSegments)
+	freeNewSegments := reserveWriterRegion[storeio.FreeSegment](&layout, maxFreeSegments)
+	freeIndexPages := reserveWriterRegion[storeio.PageRef](&layout, storeio.FreeLogMaxIndexPages)
+	freeNewIndex := reserveWriterRegion[storeio.PageRef](&layout, storeio.FreeLogMaxIndexPages)
+	freeDeltaPages := reserveWriterRegion[storeio.PageRef](&layout, storeio.FreeLogMaxChainPages)
+	freeNewDelta := reserveWriterRegion[storeio.PageRef](&layout, storeio.FreeLogMaxDeltaPages)
+	freeDirty := reserveWriterRegion[bool](&layout, maxFreeSegments)
+	freeNamed := reserveWriterRegion[bool](&layout, maxFreeSegments)
+	freeResident := reserveWriterRegion[bool](&layout, maxFreeSegments)
+	freeReadBack := reserveWriterRegion[bool](&layout, maxFreeSegments)
+	freeNewResident := reserveWriterRegion[bool](&layout, maxFreeSegments)
+	freeRetired := reserveWriterRegion[bool](&layout, maxFreeSegments)
+	freePending := reserveWriterRegion[storeio.FreeDelta](&layout, freePendingCapacity)
+	freeSpill := reserveWriterRegion[storeio.FreeDelta](&layout, storeio.InlineFreeDeltaCapacity)
+	freeFoldEdits := reserveWriterRegion[storeio.FreeDelta](&layout, freeFoldEditCapacity(options.freeFoldLimit))
+	freeFoldEditsNext := reserveWriterRegion[storeio.FreeDelta](&layout, freeFoldEditCapacity(options.freeFoldLimit))
+	freeNonResidentRanges := reserveWriterRegion[[2]uint64](&layout, maxFreeSegments)
+	freeReclaimed := reserveWriterRegion[storeio.FreeExtent](&layout, freeReclaimBatch)
+	retirementAbsorbed := reserveWriterRegion[storeio.FreeExtent](&layout, freeReclaimBatch)
 	// Leaf rendering, raw mutation and compact encoding overlap. Reserve
 	// disjoint byte ranges in the writer arena and leave unused pages cold.
 	const leafExtent = storeio.CommonPrimaryLeafMaxExtentBytes
 	leafAt, _, leafOK := layout.appendRegion(3*leafExtent, 1, 64)
-	if !ok || !deltaOK || !aOK || !bOK || !cOK || !dOK || !leafOK || layout.bytes > math.MaxInt {
+	if !ok || !deltaOK || !leafOK || layout.bytes > math.MaxInt {
 		_ = leases.Close()
 		_ = cache.Close()
 		if readFile != file {
@@ -207,7 +228,8 @@ func newTableResources(
 		}
 		return nil, err
 	}
-	leafStorage := fileFreeScratchSlice[byte](reusableBlock.Bytes(), leafAt, 3*leafExtent)
+	arena := reusableBlock.Bytes()
+	leafStorage := fileFreeScratchSlice[byte](arena, leafAt, 3*leafExtent)
 	var ownedRead *os.File
 	if readFile != file {
 		ownedRead = readFile
@@ -219,7 +241,6 @@ func newTableResources(
 	pageSize := uint32(options.PageSize)
 	deltaPerPage := storeio.FreeDeltaRecordCapacity(pageSize)
 	imagePerPage := storeio.FreeImageRecordCapacity(pageSize)
-	indexPerPage := storeio.FreeIndexRecordCapacity(pageSize)
 	// The free set is capped at what the segment index can name, not at what one
 	// image rewrite can hold. That is the whole change: the old cap was
 	// FreeLogMaxImagePages*imagePerPage — sixteen pages, about 2,700 extents,
@@ -251,7 +272,6 @@ func newTableResources(
 	// read a large one. The floor of four is so that a fresh store, whose whole
 	// free set is a handful of segments, behaves exactly as it did before.
 	freeResidentBudget := max(4, freeSetLimit/imagePerPage)
-	maxFreeSegments := storeio.FreeLogMaxIndexPages * indexPerPage
 	freeFencedCapacity, freeImageScratchCapacity, ok :=
 		checkedFileFreeScratchCounts(
 			options.freeFoldLimit,
@@ -309,45 +329,43 @@ func newTableResources(
 		leases: leases, readEpochs: readEpochs, reclaimer: reclaimer,
 		// A fold retires the whole superseded chain on top of the commit's own
 		// retirements, so the scratch reserves both.
-		retireScratch:              fileFreeScratchSlice[storeio.FreeExtent](reusableBlock.Bytes(), retireAt, uintptr(retireScratchCapacity))[:0],
-		retireRefScratch:           fileFreeScratchSlice[storeio.PageRef](reusableBlock.Bytes(), refsAt, uintptr(retireScratchCapacity))[:0],
+		retireScratch:              retireScratch.empty(arena),
+		retireRefScratch:           retireRefScratch.empty(arena),
 		reusable:                   reusableArena[:0],
-		reuseJournal:               fileFreeScratchSlice[storeio.ReuseEdit](reusableBlock.Bytes(), editsAt, uintptr(options.maxTransactionPages))[:0],
+		reuseJournal:               reuseJournal.empty(arena),
 		reusableBlock:              reusableBlock,
 		primaryLeafScratch:         leafStorage[:leafExtent:leafExtent],
 		primaryLeafMutationScratch: storeio.NewPrimaryLeafMutationScratchIn(leafStorage[leafExtent:]),
 		freeExtentMaxima:           freeExtentMaxima,
 		pageValidator:              pageValidator,
 
-		freeSegments:    make([]storeio.FreeSegment, 0, maxFreeSegments),
-		freeNewSegments: make([]storeio.FreeSegment, 0, maxFreeSegments),
-		freeIndexPages:  make([]storeio.PageRef, 0, storeio.FreeLogMaxIndexPages),
-		freeNewIndex:    make([]storeio.PageRef, 0, storeio.FreeLogMaxIndexPages),
-		freeDeltaPages:  make([]storeio.PageRef, 0, storeio.FreeLogMaxChainPages),
-		freeNewDelta:    make([]storeio.PageRef, 0, storeio.FreeLogMaxDeltaPages),
-		freeDirty:       make([]bool, 0, maxFreeSegments),
-		freeNamed:       make([]bool, 0, maxFreeSegments),
-		freeResident:    make([]bool, 0, maxFreeSegments),
-		freeReadBack:    make([]bool, 0, maxFreeSegments),
-		freeNewResident: make([]bool, 0, maxFreeSegments),
-		freeRetired:     make([]bool, 0, maxFreeSegments),
-		freeFoldPages:   make([]storeio.TransactionPage, 0, options.freeFoldLimit),
+		freeSegments:    freeSegments.empty(arena),
+		freeNewSegments: freeNewSegments.empty(arena),
+		freeIndexPages:  freeIndexPages.empty(arena),
+		freeNewIndex:    freeNewIndex.empty(arena),
+		freeDeltaPages:  freeDeltaPages.empty(arena),
+		freeNewDelta:    freeNewDelta.empty(arena),
+		freeDirty:       freeDirty.empty(arena),
+		freeNamed:       freeNamed.empty(arena),
+		freeResident:    freeResident.empty(arena),
+		freeReadBack:    freeReadBack.empty(arena),
+		freeNewResident: freeNewResident.empty(arena),
+		freeRetired:     freeRetired.empty(arena),
 		freeDirtyAll:    true,
 		// A normal reclaim pulse retains every possible coalescing edit until the
 		// commit selects a delta append or segmented fold. The separate delta
 		// scratch also holds the transaction's reuse journal and complete
 		// retirement set, so this decision allocates nothing on the Go heap.
-		freePending: make([]storeio.FreeDelta, 0, freePendingCapacity),
-		freeDeltas:  fileFreeScratchSlice[storeio.FreeDelta](reusableBlock.Bytes(), deltasAt, uintptr(deltaCount))[:0],
-		freeSpill: make([]storeio.FreeDelta, 0,
-			storeio.InlineFreeDeltaCapacity),
+		freePending: freePending.empty(arena),
+		freeDeltas:  freeDeltas.empty(arena),
+		freeSpill:   freeSpill.empty(arena),
 		// A fold allocates at most its reserve of segment, index, and delta
 		// pages, and each allocation states at most a delete and a set.
-		freeFoldEdits:         make([]storeio.FreeDelta, 0, freeFoldEditCapacity(options.freeFoldLimit)),
-		freeFoldEditsNext:     make([]storeio.FreeDelta, 0, freeFoldEditCapacity(options.freeFoldLimit)),
-		freeNonResidentRanges: make([][2]uint64, 0, storeio.FreeLogMaxIndexPages*indexPerPage),
-		freeReclaimed:         make([]storeio.FreeExtent, 0, freeReclaimBatch),
-		retirementAbsorbed:    make([]storeio.FreeExtent, 0, freeReclaimBatch),
+		freeFoldEdits:         freeFoldEdits.empty(arena),
+		freeFoldEditsNext:     freeFoldEditsNext.empty(arena),
+		freeNonResidentRanges: freeNonResidentRanges.empty(arena),
+		freeReclaimed:         freeReclaimed.empty(arena),
+		retirementAbsorbed:    retirementAbsorbed.empty(arena),
 		// The free-log fold arena (freeScratchBlock -> freeFenced,
 		// freeImageScratch, freeFoldRanges, freeFoldOrder) and freeAllocMark are
 		// materialized lazily on the first free-log fold, segment promotion,

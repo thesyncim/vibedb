@@ -1297,21 +1297,12 @@ func (c *Table) freeSegmentProtected(
 func (c *Table) writeFreeSegments(
 	tx *storeio.WriteTransaction, plan freeFoldPlan, live []storeio.FreeExtent,
 ) error {
-	pages := c.freeFoldPages[:0]
-	defer func() {
-		clear(pages)
-		c.freeFoldPages = pages[:0]
-	}()
-	for range plan.rebuilt {
-		page, err := tx.AllocateLow(storeio.PageFreeImage, uint32(c.options.PageSize), 0)
-		if err != nil {
-			return err
-		}
-		pages = append(pages, page)
-	}
+	// The plan lists fresh segments in allocation order. Their extents
+	// come from the frozen pre-fold image and already fit the file. Encode
+	// and stage each page immediately. The delta chain records all reuse.
 	c.freeNewSegments = c.freeNewSegments[:0]
 	c.freeNewResident = c.freeNewResident[:0]
-	for orderRank, slot := range plan.order {
+	for _, slot := range plan.order {
 		if !slot.fresh {
 			c.freeNewSegments = append(c.freeNewSegments, slot.carried)
 			// A carried segment keeps whatever residency it had. Carrying is
@@ -1321,7 +1312,10 @@ func (c *Table) writeFreeSegments(
 		}
 		span := plan.rebuilt[slot.rebuilt]
 		extents := live[span[0]:span[1]]
-		page := pages[slot.rebuilt]
+		page, err := tx.AllocateLow(storeio.PageFreeImage, uint32(c.options.PageSize), 0)
+		if err != nil {
+			return err
+		}
 		if _, err := storeio.EncodeFreeImagePage(page.Bytes(), storeio.FreeLogHeader{
 			StoreID: c.storeID, Generation: tx.Generation(),
 			LogicalID: page.Ref().LogicalID, PageSize: page.Ref().Length,
@@ -1339,7 +1333,7 @@ func (c *Table) writeFreeSegments(
 			Ref: page.Ref(), FirstOffset: extents[0].Offset,
 			LargestFree: largest, Count: uint32(len(extents)),
 		})
-		c.freeNewResident = append(c.freeNewResident, plan.order[orderRank].resident)
+		c.freeNewResident = append(c.freeNewResident, slot.resident)
 	}
 	return nil
 }

@@ -473,6 +473,13 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 		c.primaryLeafScratch, c.primaryLeafMutationScratch = nil, nil
 		c.primaryNativeFoldContexts = nil
 		c.retireScratch, c.retireRefScratch, c.reuseJournal, c.freeDeltas = nil, nil, nil, nil
+		c.freeSegments, c.freeNewSegments, c.freeIndexPages = nil, nil, nil
+		c.freeNewIndex, c.freeDeltaPages, c.freeNewDelta = nil, nil, nil
+		c.freeDirty, c.freeNamed, c.freeResident = nil, nil, nil
+		c.freeReadBack, c.freeNewResident, c.freeRetired = nil, nil, nil
+		c.freePending, c.freeSpill, c.freeFoldEdits = nil, nil, nil
+		c.freeFoldEditsNext, c.freeNonResidentRanges, c.freeReclaimed = nil, nil, nil
+		c.retirementAbsorbed = nil
 		c.reusable = nil
 		c.freeExtentIndex = storeio.FreeExtentIndex{}
 		c.freeExtentMaxima = nil

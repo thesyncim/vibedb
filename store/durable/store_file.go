@@ -715,7 +715,6 @@ type Table struct {
 	freeReplayFolds uint64
 	freeFoldRanges  [][2]int
 	freeFoldOrder   []freeFoldSlot
-	freeFoldPages   []storeio.TransactionPage
 	// freeFoldEdits are the allocations the last fold made from the free set
 	// after it had cut its segment pages, so they postdate those pages. A
 	// page read back from disk is combined with them before anything trusts
@@ -1097,6 +1096,11 @@ type Stats struct {
 	OldestSnapshotGeneration     uint64
 	OldestSnapshotAgeGenerations uint64
 	RetiredExtentCapacity        uint64
+	// WriterScratchCapacityBytes covers the fixed transaction, free-log and
+	// leaf workspaces sharing the extent block, including alignment padding.
+	// External bytes are reserved outside the heap and may be nonresident.
+	WriterScratchCapacityBytes uint64
+	WriterScratchExternalBytes uint64
 	// ReusableCapacityBytes is the fixed pointer-free extent arena. Common
 	// Unix platforms keep it outside the Go heap.
 	ReusableCapacityBytes uint64

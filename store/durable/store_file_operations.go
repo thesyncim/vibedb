@@ -1079,7 +1079,11 @@ func (c *Table) Stats() Stats {
 				c.options.MaxRetiredExtents,
 			),
 		)
+		stats.WriterScratchCapacityBytes = uint64(c.reusableBlock.Len()) -
+			stats.ReusableCapacityBytes - stats.ReusableIndexBytes -
+			stats.RetiredIntervalIndexBytes - stats.RetiredExtentArenaBytes
 		if c.reusableBlock.OutsideHeap() {
+			stats.WriterScratchExternalBytes = stats.WriterScratchCapacityBytes
 			stats.ReusableExternalBytes = stats.ReusableCapacityBytes
 			stats.ReusableIndexExternalBytes = stats.ReusableIndexBytes
 			stats.RetiredIntervalIndexExternalBytes =

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -739,5 +741,42 @@ func TestColumnarPublicationLifetime(t *testing.T) {
 	raw, found, err := reopened.AppendRaw(nil, key)
 	if err != nil || !found || !jsonEqualBytes(t, raw, doc(80)) {
 		t.Fatal(string(raw), found, err)
+	}
+}
+
+// BenchmarkIdleColumnarTables samples live memory with 32 tables open at once.
+// Run with -benchtime=1x in a fresh process for comparable RSS deltas.
+func BenchmarkIdleColumnarTables(b *testing.B) {
+	const count = 32
+	opts := Options{Durability: DurabilitySync, ColumnarCols: columnarBatchTestCols()}
+	for b.Loop() {
+		func() {
+			dir := b.TempDir()
+			var before, after runtime.MemStats
+			debug.FreeOSMemory()
+			runtime.ReadMemStats(&before)
+			rss := fileStoreScaleProcessUsage().rss
+			var reserved int
+			for range count {
+				f, err := os.CreateTemp(dir, "columnar")
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer f.Close()
+				c, err := Create(f, opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer c.Close()
+				reserved += c.reusableBlock.Len()
+			}
+			debug.FreeOSMemory()
+			runtime.ReadMemStats(&after)
+			b.ReportMetric(float64(reserved)/count, "writer-block-B/table")
+			b.ReportMetric(float64(fileStoreScaleDelta(after.HeapAlloc, before.HeapAlloc))/count, "live-heap-B/table")
+			if rss > 0 {
+				b.ReportMetric(float64(fileStoreScaleDelta(fileStoreScaleProcessUsage().rss, rss))/count, "rss-B/table")
+			}
+		}()
 	}
 }

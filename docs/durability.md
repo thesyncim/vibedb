@@ -183,6 +183,23 @@ preparing a checkpoint also considers the records it is about to publish.
 `BenchmarkFileStorePutDurabilitySync` includes worker startup and
 growing write buffers. Each writer reuses its key and document storage.
 
+### How much memory a writer reserves
+
+Each durable table reserves one block for extent tracking, free-space
+metadata and temporary writer buffers. On Linux and macOS the OS backs
+pages as the writer touches them. A free-space fold stages one rebuilt page
+at a time. Closing the table releases the block after readers and I/O drain.
+
+`Table.Stats().WriterScratchCapacityBytes` measures the fixed writer buffers,
+including alignment padding. `WriterScratchExternalBytes` is the part outside
+the Go heap. These counters measure capacity. Use process RSS to check
+resident memory. The separate `FreeScratchCapacityBytes` counter tracks
+the fold planner, which grows on demand.
+
+To compare idle tables, run `BenchmarkIdleColumnarTables` in a fresh Linux
+process with `-benchtime=1x`. It opens 32 tables and reports per-table live
+heap, RSS growth and the full writer block reservation.
+
 ### How write batches use memory
 
 A batch copies keys and values into its own storage. Through eight keys it

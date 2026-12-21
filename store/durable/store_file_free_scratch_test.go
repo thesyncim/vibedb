@@ -3,6 +3,7 @@ package durable
 import (
 	"math"
 	"os"
+	"reflect"
 	"testing"
 	"unsafe"
 
@@ -121,5 +122,73 @@ func TestFileStoreReportsExternalFreeScratchCapacity(t *testing.T) {
 		stats.FreeScratchExternalBytes != stats.FreeScratchCapacityBytes {
 		t.Fatalf("external free scratch = %d, want %d",
 			stats.FreeScratchExternalBytes, stats.FreeScratchCapacityBytes)
+	}
+}
+
+func TestFileWriterArena(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "writer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c, err := Create(f, testFileStoreOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	block := c.reusableBlock
+	stats := c.Stats()
+	if stats.WriterScratchCapacityBytes == 0 || stats.WriterScratchCapacityBytes+stats.ReusableCapacityBytes+stats.ReusableIndexBytes+stats.RetiredExtentArenaBytes+stats.RetiredIntervalIndexBytes != uint64(block.Len()) {
+		t.Fatal("writer reservation missing from stats")
+	}
+	if block.OutsideHeap() && stats.WriterScratchCapacityBytes != stats.WriterScratchExternalBytes {
+		t.Fatal("external writer bytes not reported")
+	}
+	fields := []string{"retireScratch", "retireRefScratch", "reuseJournal", "freeDeltas", "freeSegments", "freeNewSegments", "freeIndexPages", "freeNewIndex", "freeDeltaPages", "freeNewDelta", "freeDirty", "freeNamed", "freeResident", "freeReadBack", "freeNewResident", "freeRetired", "freePending", "freeSpill", "freeFoldEdits", "freeFoldEditsNext", "freeNonResidentRanges", "freeReclaimed", "retirementAbsorbed"}
+	var scalar func(reflect.Type)
+	scalar = func(typ reflect.Type) {
+		switch typ.Kind() {
+		case reflect.Array:
+			scalar(typ.Elem())
+		case reflect.Struct:
+			for i := range typ.NumField() {
+				scalar(typ.Field(i).Type)
+			}
+		case reflect.Bool, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		default:
+			t.Fatalf("unexpected writer field type %s", typ)
+		}
+	}
+	table := reflect.ValueOf(c).Elem()
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(block.Bytes())))
+	end := base
+	for _, name := range fields {
+		view := table.FieldByName(name)
+		typ := view.Type().Elem()
+		scalar(typ)
+		start := view.Pointer()
+		if view.Cap() == 0 || start%uintptr(typ.Align()) != 0 || start < end {
+			t.Fatalf("%s is empty, misaligned or overlapping", name)
+		}
+		end = start + uintptr(view.Cap())*typ.Size()
+	}
+	if end > uintptr(unsafe.Pointer(unsafe.SliceData(c.primaryLeafScratch))) || end > base+uintptr(block.Len()) {
+		t.Fatal("writer regions extend beyond reserved bytes")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range fields {
+		if !table.FieldByName(name).IsNil() {
+			t.Fatalf("%s retained after close", name)
+		}
+	}
+	if block.Len() != 0 {
+		t.Fatal("writer block still mapped")
+	}
+	layout := fileFreeScratchLayout{bytes: math.MaxInt}
+	reserveWriterRegion[storeio.FreeExtent](&layout, math.MaxInt)
+	if layout.bytes <= math.MaxInt {
+		t.Fatal("accepted oversized writer layout")
 	}
 }
