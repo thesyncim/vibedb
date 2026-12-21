@@ -463,6 +463,23 @@ func (s *postgresSession) MarkFailed() {
 	}
 }
 func (s *postgresSession) SetCancelFlag(flag *query.CancelFlag) error { s.flag = flag; return nil }
+
+// statementDeadline is the execution budget of a routed read: what remains
+// of the statement's own deadline (statement_timeout), or none. A streamed
+// result runs as long as its client keeps reading; no fixed age cuts it.
+func statementDeadline(ctx context.Context) (global, perShard time.Duration) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return unboundedStatementDeadline, unboundedStatementDeadline
+	}
+	remaining := max(time.Until(deadline), time.Nanosecond)
+	return remaining, remaining
+}
+
+// unboundedStatementDeadline stands for "no deadline" in a profile, whose
+// zero selects a default: about 146 years, far from overflowing time.Time.
+const unboundedStatementDeadline = time.Duration(1 << 62)
+
 func (s *postgresSession) SetResultLimits(rows int, bytes int64) error {
 	if (rows != -1 && rows <= 0) || (bytes != -1 && bytes <= 0) {
 		return ErrResultLimit
@@ -1925,9 +1942,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 16)
 	profile.WorkMemBytes, profile.TempFileLimitBytes = max(s.intermediate, -1), max(s.tempFileLimit, -1)
-	if profile.PerShardDeadline > 0 && (profile.GlobalDeadline <= 0 || profile.PerShardDeadline < profile.GlobalDeadline) {
-		profile.GlobalDeadline = profile.PerShardDeadline
-	}
+	profile.GlobalDeadline, profile.PerShardDeadline = statementDeadline(ctx)
 	if s.rows > 0 {
 		profile.MaxAggregateRows = min(profile.MaxAggregateRows, uint64(s.rows))
 		profile.PerShardRows = min(profile.PerShardRows, profile.MaxAggregateRows)

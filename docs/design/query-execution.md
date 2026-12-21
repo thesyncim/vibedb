@@ -147,7 +147,9 @@ A cluster `SELECT` runs on one of two paths.
    joins and nested statements. A reply that outgrows its tier continues
    as a [shard cursor](#shard-cursors). Each RPC attempt is
    bounded by the statement's execution deadline plus the transport
-   timeout.
+   timeout. Over `pgwire`, that deadline is what remains of
+   `statement_timeout`. Without one, a read has no deadline and streams
+   for as long as its client keeps reading.
 2. **Snapshot stream.** A read-only transaction reads at one read cut
    across every shard, and the gateway pages rows through the local
    operators:
