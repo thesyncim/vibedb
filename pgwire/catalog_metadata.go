@@ -57,14 +57,14 @@ type catalogTableMeta struct {
 // catalogSequenceMeta holds sequence metadata for pg_catalog.pg_sequences and
 // information_schema.sequences.
 type catalogSequenceMeta struct {
-	Name        string
-	DataType    string // "smallint", "integer", "bigint"
-	StartValue  int64
-	MinValue    int64
-	MaxValue    int64
-	IncrementBy int64
-	Cycle       bool
-	CacheSize   int64
+	Name           string
+	DataType       string // "smallint", "integer", "bigint"
+	StartValue     int64
+	MinValue       int64
+	MaxValue       int64
+	IncrementBy    int64
+	Cycle          bool
+	CacheSize      int64
 	HasLast        bool
 	LastValue      int64
 	restarted      bool
@@ -153,10 +153,10 @@ func (r *catalogMetadataRegistry) snapshot() *catalogMetadataSnapshot {
 	}
 	for name, tm := range r.tables {
 		cp := catalogTableMeta{
-			PrimaryKey: slices.Clone(tm.PrimaryKey),
-			Columns:    make(map[string]catalogColumnMeta, len(tm.Columns)),
-			Uniques:    make([]catalogUniqueMeta, len(tm.Uniques)),
-			Checks:     slices.Clone(tm.Checks),
+			PrimaryKey:  slices.Clone(tm.PrimaryKey),
+			Columns:     make(map[string]catalogColumnMeta, len(tm.Columns)),
+			Uniques:     make([]catalogUniqueMeta, len(tm.Uniques)),
+			Checks:      slices.Clone(tm.Checks),
 			ForeignKeys: make([]catalogForeignKeyMeta, len(tm.ForeignKeys)),
 		}
 		for col, cm := range tm.Columns {

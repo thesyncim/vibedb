@@ -134,11 +134,11 @@ func TestCatalogForeignKeysAndConstraintsVirtualViews(t *testing.T) {
 		ORDER BY constraint_name
 	`)
 	wantTC := map[string]string{
-		"fk_cat_orders_pkey":           "PRIMARY KEY",
-		"fk_cat_orders_user_id_fkey":   "FOREIGN KEY",
+		"fk_cat_orders_pkey":            "PRIMARY KEY",
+		"fk_cat_orders_user_id_fkey":    "FOREIGN KEY",
 		"fk_cat_orders_user_email_fkey": "FOREIGN KEY",
-		"fk_cat_orders_custom_fk":      "FOREIGN KEY",
-		"fk_cat_orders_amount_check":   "CHECK",
+		"fk_cat_orders_custom_fk":       "FOREIGN KEY",
+		"fk_cat_orders_amount_check":    "CHECK",
 	}
 	if len(tcRows) != len(wantTC) {
 		t.Fatalf("table_constraints(fk_cat_orders) = %v, want %d rows (%v)", tcRows, len(wantTC), wantTC)
