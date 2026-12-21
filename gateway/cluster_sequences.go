@@ -1449,7 +1449,17 @@ type clusterSequenceSession struct {
 	lastval int64
 }
 
-var _ query.SequenceProvider = (*clusterSequenceSession)(nil)
+var _ driver.ClusterIdentitySource = (*clusterSequenceSession)(nil)
+
+// ClusterIdentityGenerator returns the ID generator that SERIAL and
+// IDENTITY columns draw from, so session-scoped evaluation keeps them on
+// the same allocator as autocommit writes.
+func (s *clusterSequenceSession) ClusterIdentityGenerator() *driver.ClusterIDGenerator {
+	if s == nil || s.session == nil || s.session.backend == nil || s.session.backend.Executor == nil {
+		return nil
+	}
+	return s.session.backend.Executor.clusterIDGen()
+}
 
 func (s *clusterSequenceSession) NextVal(rawName string) (int64, error) {
 	if s == nil || s.mgr == nil {
@@ -1917,4 +1927,15 @@ func (l *lazySessionSequences) LastVal() (int64, error) {
 		return 0, err
 	}
 	return seq.LastVal()
+}
+
+var _ driver.ClusterIdentitySource = (*lazySessionSequences)(nil)
+
+// ClusterIdentityGenerator lets SERIAL and IDENTITY columns draw from the
+// cluster ID generator without opening the session's sequence state.
+func (l *lazySessionSequences) ClusterIdentityGenerator() *driver.ClusterIDGenerator {
+	if l == nil || l.session == nil || l.session.backend == nil || l.session.backend.Executor == nil {
+		return nil
+	}
+	return l.session.backend.Executor.clusterIDGen()
 }

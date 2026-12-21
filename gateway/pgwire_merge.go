@@ -1030,7 +1030,7 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 	}
 
 	// 3. Evaluate MERGE plan in memory against snapshot.
-	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)}, plan, targetRows, sourceDocs, args, execOpts)
+	eval, err := evaluateClusterMerge(ctx, snap, sqlExprEnv(ctx, s.executor.clusterIDGen()), plan, targetRows, sourceDocs, args, execOpts)
 	if err != nil {
 		return mergeExecStats{}, nil, err
 	}
