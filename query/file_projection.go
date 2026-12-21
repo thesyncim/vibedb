@@ -1101,7 +1101,11 @@ func (s *fileSmallScan) tryFileProjected(
 		}
 		return accepted, nil
 	}
-	projected, scratch, err := snapshot.FilterProjectedRangeWithMatchScratch(
+	var batch storeio.IntegerProjectionVisitor
+	if covered && filterCount == 0 && fieldCount == 1 && len(s.projectionOutput) == 1 && s.projectionOutput[0] == 0 && len(s.p.columns) == 1 {
+		batch = s.projectIntegerBlock
+	}
+	projected, scratch, err := snapshot.FilterProjectedRangeWithIntegerBatch(
 		s.projection,
 		filterCount, span.lower, span.upper, span.lowerExclusive,
 		s.projectionShapes, s.projectionShape, s.projectionStream,
@@ -1132,7 +1136,7 @@ func (s *fileSmallScan) tryFileProjected(
 			return s.projectionFallback, nil
 		},
 		s.p.fileStreamLimit(),
-		match, visit, fallback,
+		match, visit, fallback, batch,
 	)
 	s.projectionValues = scratch
 	if err != nil {
@@ -1203,4 +1207,39 @@ func (s *fileSmallScan) releaseFileProjection() {
 	s.projectionTextReserved = 0
 	s.projectionLateTextReserved = 0
 	s.projectionFallbackReserved = 0
+}
+
+// projectIntegerBlock charges the same decimal payload as the scalar path.
+// A failed budget check replays the block one row at a time to preserve the
+// first offending row and the error reported to the caller.
+func (s *fileSmallScan) projectIntegerBlock(values [64]int64, n int) (bool, error) {
+	if err := cancellationCheckpoint(s.work.cancel, 0); err != nil {
+		return false, err
+	}
+	r := &s.e.Result
+	cells := r.Columns[0].Cells
+	if cap(cells)-len(cells) < n || r.node.res != nil || r.rootIntermediateActive {
+		return false, nil
+	}
+	var digits int64
+	for _, value := range values[:n] {
+		digits += int64(intDigits64(value))
+		if value < 0 {
+			digits++
+		}
+	}
+	next := saturatedBytes(s.payload, digits)
+	required, err := r.checkResultBudget(1, r.RowCount+n, next)
+	if err != nil {
+		return false, nil
+	}
+	out := cells[len(cells) : len(cells)+n]
+	for i, value := range values[:n] {
+		out[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(value)}
+	}
+	r.Columns[0].Cells = cells[:len(cells)+n]
+	r.RowCount += n
+	r.resultBytesUsed = required
+	s.payload = next
+	return true, nil
 }

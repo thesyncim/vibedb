@@ -1738,3 +1738,32 @@ of four adjacent range pairs. The last sample also took 337 µs per join
 and 2.39 ms per sum. All samples are included. The sum uses a separate
 path and its variation illustrates the noise in this run. Both Go builds
 recorded zero heap bytes across their timed query loops.
+
+### Delivering integer blocks to SQL
+
+The primary range reader can now send up to 64 packed integers to SQL
+per call. With space already available in the result column, SQL charges
+the block's exact decimal payload once and fills the cells in place.
+A block that exceeds the budget goes through scalar admission to report
+the first failing row. Cold growth, shared intermediate budgets and node
+reservations also keep scalar admission.
+
+The first four mixed-query runs were noisy. Range times reached 41 ms
+per thousand queries on the baseline and 70 ms on the new build. To
+isolate the range, we ran the dense programs with only the first entry
+in the queries loop and 200,000 timed repetitions instead of 40,000.
+Each process reopened an ordered indexed database with 16,384 rows,
+warmed the statement twice and verified every count and sum.
+
+| Median per 128-row range | 815f9dbbc | Block delivery | SQLite |
+| --- | ---: | ---: | ---: |
+| Wall time | 7.78 µs | 6.68 µs | 5.96 µs |
+| Process CPU | 7.80 µs | 6.69 µs | 5.93 µs |
+
+Each engine ran six times on the M4 Max in all six orders with two Go
+processors. CPU includes process startup and shutdown. Wall time measures
+the query loop alone. Both VibeDB builds recorded zero heap bytes across
+1.2 million timed ranges each. Block delivery won five of six pairs
+against the previous build. Its slowest sample took 32.61 µs per range.
+SQLite was faster in all six rounds. This comparison covers a single
+integer column with no remaining predicate after primary key selection.

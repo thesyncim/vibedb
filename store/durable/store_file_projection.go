@@ -103,6 +103,29 @@ func (s *Snapshot) FilterProjectedRangeWithMatchScratch(
 	visit func(row uint64, fields []storeio.UnifiedProjectionField) error,
 	fallback func(row uint64, raw []byte) (bool, error),
 ) (result ProjectedRangeResult, scratch []byte, err error) {
+	return s.FilterProjectedRangeWithIntegerBatch(f, filterCount, lower, upper, lowerExclusive, shapeSeen, shapeWork, streamWork, fields, valueScratch, fallbackScratch, fallbackReserve, limit, match, visit, fallback, nil)
+}
+
+// FilterProjectedRangeWithIntegerBatch allows a single integer projection to
+// deliver complete restart blocks. Other rows still use visit or fallback.
+func (s *Snapshot) FilterProjectedRangeWithIntegerBatch(
+	f *ProjectionFilter,
+	filterCount int,
+	lower, upper []byte,
+	lowerExclusive bool,
+	shapeSeen []int,
+	shapeWork []storeio.UnifiedProjectionShapeWorkspace,
+	streamWork []storeio.UnifiedProjectionStreamWorkspace,
+	fields []storeio.UnifiedProjectionField,
+	valueScratch []byte,
+	fallbackScratch *[]byte,
+	fallbackReserve func(required int64) ([]byte, error),
+	limit int,
+	match func(row uint64, fields []storeio.UnifiedProjectionField) (bool, error),
+	visit func(row uint64, fields []storeio.UnifiedProjectionField) error,
+	fallback func(row uint64, raw []byte) (bool, error),
+	batch storeio.IntegerProjectionVisitor,
+) (result ProjectedRangeResult, scratch []byte, err error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return ProjectedRangeResult{}, valueScratch, ErrClosed
 	}
@@ -238,10 +261,7 @@ func (s *Snapshot) FilterProjectedRangeWithMatchScratch(
 	}
 	supported, stopped, valueScratch, err := cursor.VisitProjectedMatchWithReserve(
 		f.inner, &progress, filterCount, shapeSeen, shapeWork, streamWork,
-		fields, valueScratch, limit, match,
-		func(row uint64, values []storeio.UnifiedProjectionField) error {
-			return visit(row, values)
-		}, wrappedFallback, reserve,
+		fields, valueScratch, limit, match, visit, wrappedFallback, reserve, batch,
 	)
 	if err != nil {
 		return ProjectedRangeResult{}, valueScratch, err

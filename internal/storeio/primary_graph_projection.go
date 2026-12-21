@@ -93,7 +93,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatch(
 ) (supported, stopped bool, scratch []byte, err error) {
 	return c.VisitProjectedMatchWithReserve(
 		f, progress, filterCount, shapeSeen, shapeWork, streamWork,
-		fields, valueScratch, limit, match, visit, fallback, nil,
+		fields, valueScratch, limit, match, visit, fallback, nil, nil,
 	)
 }
 
@@ -115,6 +115,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 	visit func(row uint64, fields []UnifiedProjectionField) error,
 	fallback func(row uint64, raw []byte, overflow PageRef) (bool, error),
 	reserveFallback func(required int) ([]byte, error),
+	batch IntegerProjectionVisitor,
 ) (supported, stopped bool, scratch []byte, err error) {
 	clearViews := func() {
 		clear(streamWork)
@@ -262,7 +263,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 				meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
 				valueScratch = valueScratch[:0]
 				start := c.row
-				stopped, err = c.visitPackedProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit)
+				stopped, err = c.visitPackedProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit, batch)
 				shapeSeen[0] = c.row - start
 				if err != nil {
 					return false, false, valueScratch, err
@@ -515,10 +516,18 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 	return true, stopAtLimit && end < v.rows, valueScratch, nil
 }
 
+// IntegerProjectionVisitor accepts a prefix of n projected integers as one
+// unit. Returning false without an error requests ordinary scalar delivery.
+// Passing the block by value keeps it off the heap across package boundaries.
+type IntegerProjectionVisitor func(values [compactStreamRestart]int64, n int) (bool, error)
+
 // visitPackedProjection leaves the first undecodable row for the ordinary
 // projection fallback. seed validates the full packed extent before any read.
-func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, limit int, p *UnifiedProjectionProgress, fields []UnifiedProjectionField, visit func(uint64, []UnifiedProjectionField) error) (bool, error) {
+func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, limit int, p *UnifiedProjectionProgress, fields []UnifiedProjectionField, visit func(uint64, []UnifiedProjectionField) error, batch IntegerProjectionVisitor) (bool, error) {
 	for c.row < end {
+		if limit > 0 && p.Matched >= limit {
+			return true, nil
+		}
 		var block compactProjectionSequentialState
 		if !block.seed(v, c.row) {
 			return false, nil
@@ -526,6 +535,11 @@ func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, li
 		data := v.data[block.cursor:]
 		value := block.value
 		stop := min(end, block.next+compactStreamRestart)
+		if limit > 0 && limit-p.Matched < stop-c.row {
+			stop = c.row + (limit - p.Matched)
+		}
+		var values [compactStreamRestart]int64
+		start := c.row
 		for row := block.next; row < stop; row++ {
 			if row != block.next {
 				u := compactReadBits(data, (row-block.next-1)*block.width, block.width)
@@ -538,6 +552,10 @@ func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, li
 			if row < c.row {
 				continue
 			}
+			if batch != nil {
+				values[row-start] = value
+				continue
+			}
 			fields[0] = UnifiedProjectionField{Kind: UnifiedProjectionFieldInteger, Integer: value}
 			if err := visit(uint64(p.Scanned), fields); err != nil {
 				return false, err
@@ -546,6 +564,26 @@ func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, li
 			p.Scanned++
 			p.Matched++
 			p.NativeMatched++
+			if limit > 0 && p.Matched >= limit {
+				return true, nil
+			}
+		}
+		if batch != nil {
+			n := stop - start
+			ok, err := batch(values, n)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				// Retry this block through the scalar callback. No row has
+				// been published yet.
+				batch = nil
+				continue
+			}
+			c.row = stop
+			p.Scanned += n
+			p.Matched += n
+			p.NativeMatched += n
 			if limit > 0 && p.Matched >= limit {
 				return true, nil
 			}
