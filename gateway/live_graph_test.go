@@ -24,8 +24,8 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
-const liveCities = "CREATE TABLE cities (id INTEGER PRIMARY KEY, label TEXT)"
-const liveEdges = "CREATE TABLE services (id INTEGER PRIMARY KEY, origin INTEGER NOT NULL REFERENCES cities(id), destination INTEGER NOT NULL REFERENCES cities(id))"
+const liveCities = "CREATE TABLE cities (id BIGINT PRIMARY KEY, label TEXT)"
+const liveEdges = "CREATE TABLE services (id BIGINT PRIMARY KEY, origin BIGINT NOT NULL REFERENCES cities(id), destination BIGINT NOT NULL REFERENCES cities(id))"
 const liveRail = "CREATE TEMP PROPERTY GRAPH rail VERTEX TABLES (cities) EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities DESTINATION KEY (destination) REFERENCES cities)"
 const liveDistance = "SELECT graph_distance('rail', ?, ?)"
 
@@ -169,7 +169,7 @@ func openGraphCatalog(t testing.TB, edgeDDL string, authority bool, adjacency []
 			cfg.Placements = append(cfg.Placements, placement)
 			indexes = append(indexes, IndexDescriptor{IndexID: 302, Incarnation: 1, Table: "services", Name: "adjacency", Relation: "services__adjacency",
 				Paths: []string{"/origin"}, LocatorPaths: adjacency, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady})
-			declarations = append(declarations, ReplicatedTableDeclaration{Table: "services__adjacency", CreateTable: "CREATE TABLE services__adjacency (origin INTEGER PRIMARY KEY)"})
+			declarations = append(declarations, ReplicatedTableDeclaration{Table: "services__adjacency", CreateTable: "CREATE TABLE services__adjacency (origin BIGINT PRIMARY KEY)"})
 		} else {
 			// Online DDL places the relation with the edge table.
 			placement.Colocated = true
