@@ -459,6 +459,32 @@ func (rows *BackendRows) Close() error {
 	return nil
 }
 
+// NewSessionBackend serves each connection from a session that newSession
+// opens, so an engine without a [sqldriver.Database] (an isolated memory
+// session, for instance) speaks the same protocol path as an embedded file
+// database. newSession owns the session's catalog; the returned session is
+// closed with the connection.
+func NewSessionBackend(newSession func(context.Context, SessionIdentity) (*sqldriver.Session, error)) Backend {
+	if newSession == nil {
+		return nil
+	}
+	return sessionFactoryBackend(newSession)
+}
+
+type sessionFactoryBackend func(context.Context, SessionIdentity) (*sqldriver.Session, error)
+
+func (backend sessionFactoryBackend) NewSession(ctx context.Context, identity SessionIdentity) (BackendSession, error) {
+	session, err := backend(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
+	if session == nil {
+		return nil, errors.New("pgwire: session factory returned a nil session")
+	}
+	session.BindJobOwner(identity.User)
+	return &embeddedSession{session}, nil
+}
+
 type embeddedBackend struct {
 	database *sqldriver.Database
 	graph    func(SessionIdentity) query.GraphReader
