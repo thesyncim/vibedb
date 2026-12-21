@@ -272,9 +272,13 @@ func OpenBundle(
 	if err := txnLog.ValidateTables(prepared.members); err != nil {
 		return nil, fmt.Errorf("%w: transaction-log bundle binding: %w", ErrInvalidTable, err)
 	}
-	if err := validateBundleTransactionProfile(system, relations, options); err != nil {
+	// The bundle, not the caller, decides the transaction profile: a
+	// metadata-only step may have grown it past the limits the caller
+	// persisted when the replica was provisioned.
+	if options.TxnLimits, err = grownBundleTxnLimits(system, relations, options); err != nil {
 		return nil, fmt.Errorf("%w: bundle transaction profile", err)
 	}
+	prepared.options.TxnLimits = options.TxnLimits
 	binding, system = prepared.binding, prepared.system
 	userName := prepared.userName
 	bootstrapDigest := prepared.bootstrapDigest

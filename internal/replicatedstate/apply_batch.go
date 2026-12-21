@@ -309,7 +309,7 @@ func (m *Machine) applyNormalBatch(
 	}
 	first := entries[0]
 	if first.Meta.Type != pb.EntryNormal || IsOwnershipTransition(first.Data) ||
-		IsSchemaTransition(first.Data) {
+		IsSchemaTransition(first.Data) || IsManifestTransition(first.Data) {
 		return 0, raftmodel.Publication{}, nil
 	}
 	if !m.initialized {
@@ -386,8 +386,10 @@ func (m *Machine) applyNormalBatch(
 	for index := range entries {
 		entry := entries[index]
 		meta, data := entry.Meta, entry.Data
+		// A manifest step changes the bundle (and may grow the group), so
+		// it is a singleton boundary like a schema transition.
 		if meta.Type != pb.EntryNormal || IsOwnershipTransition(data) ||
-			IsSchemaTransition(data) {
+			IsSchemaTransition(data) || IsManifestTransition(data) {
 			break
 		}
 		if meta.Term == 0 || meta.Term == math.MaxUint64 {

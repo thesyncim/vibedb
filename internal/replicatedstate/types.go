@@ -501,10 +501,9 @@ type Options struct {
 	// transition, checkpoint and catalog proofs remain mandatory. A mismatch
 	// fails closed instead of performing a surprise scan under the write fence.
 	SchemaImageAudit *SchemaImageAudit
-	// RelationStorage creates and removes the storage of relations that
-	// metadata-only manifest steps add to or drop from the bundle. A machine
-	// without it refuses no step but fails on applying one that adds or drops
-	// a relation.
+	// RelationStorage creates the storage of relations that metadata-only
+	// manifest steps add to the bundle. A machine without it refuses no step
+	// but fails on applying one that adds a relation.
 	RelationStorage RelationStorage
 }
 
@@ -520,18 +519,15 @@ type ManifestRelation struct {
 }
 
 // RelationStorage is the replica-local storage of relations that
-// metadata-only manifest steps add and drop. The machine calls it while
-// applying the step at index applied, before the step's group update, so a
-// WAL-backed group records the change at exactly that index
-// (CheckpointGroup.AddMemberAt / RemoveMemberAt). Both calls must be
-// replay-safe: applying the same index again after a crash repeats them.
+// metadata-only manifest steps add. The machine calls it while applying the
+// step at index applied, before the step's group update, so a WAL-backed
+// group records the change at exactly that index
+// (CheckpointGroup.AddMemberAt). The call must be replay-safe: applying the
+// same index again after a crash repeats it.
 type RelationStorage interface {
 	// CreateRelation creates the empty storage of relation and returns its
 	// target, validated against relation by the machine.
 	CreateRelation(applied uint64, relation ManifestRelation) (TableTarget, error)
-	// DropRelation removes the storage of the named relation. Nothing writes
-	// the relation after the call.
-	DropRelation(applied uint64, name string) error
 }
 
 // SchemaSourceRecoveryProof binds the original catalog preparation to its

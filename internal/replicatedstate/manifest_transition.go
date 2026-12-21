@@ -43,11 +43,6 @@ const (
 	// never name the new slot, so every admissible generation keeps its
 	// meaning and the floor may stay.
 	ManifestAddRelation
-	// ManifestDropRelation removes a global-index relation. Later relations
-	// move down one slot, so a command planned before the step could name a
-	// different relation after it: the step raises the floor to its own
-	// generation, and is therefore refused while any transaction is active.
-	ManifestDropRelation
 )
 
 const (
@@ -102,9 +97,7 @@ type ManifestTransition struct {
 	Target ManifestRelation
 }
 
-func (op ManifestOp) relationStep() bool {
-	return op == ManifestAddRelation || op == ManifestDropRelation
-}
+func (op ManifestOp) relationStep() bool { return op == ManifestAddRelation }
 
 // ToSchemaGeneration is the generation the step publishes.
 func (t ManifestTransition) ToSchemaGeneration() uint64 { return t.FromSchemaGeneration + 1 }
@@ -134,9 +127,7 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 	}
 	if t.Op.relationStep() {
 		total = manifestTransitionHeaderBytes + len(t.Target.Name) + recordChecksumLen
-		if t.Op == ManifestAddRelation {
-			total += manifestRelationBlockBytes
-		}
+		total += manifestRelationBlockBytes
 	}
 	if total > MaxManifestTransitionBytes {
 		return dst, fmt.Errorf("%w: record bound", ErrManifestTransition)
@@ -168,10 +159,8 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 	if t.Op.relationStep() {
 		binary.LittleEndian.PutUint16(frame[224:226], uint16(len(t.Target.Name)))
 		cursor += copy(frame[cursor:], t.Target.Name)
-		if t.Op == ManifestAddRelation {
-			putManifestRelationBlock(frame[cursor:cursor+manifestRelationBlockBytes], t.Target)
-			cursor += manifestRelationBlockBytes
-		}
+		putManifestRelationBlock(frame[cursor:cursor+manifestRelationBlockBytes], t.Target)
+		cursor += manifestRelationBlockBytes
 	}
 	cursor += copy(frame[cursor:], t.Index.Name)
 	for _, path := range t.Index.Paths {
@@ -223,13 +212,11 @@ func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
 	if t.Op.relationStep() {
 		t.Target.Name = string(body[:nameBytes])
 		body = body[nameBytes:]
-		if t.Op == ManifestAddRelation {
-			if len(body) < manifestRelationBlockBytes {
-				return ManifestTransitionView{}, fmt.Errorf("%w: relation descriptor", ErrManifestTransition)
-			}
-			readManifestRelationBlock(body[:manifestRelationBlockBytes], &t.Target)
-			body = body[manifestRelationBlockBytes:]
+		if len(body) < manifestRelationBlockBytes {
+			return ManifestTransitionView{}, fmt.Errorf("%w: relation descriptor", ErrManifestTransition)
 		}
+		readManifestRelationBlock(body[:manifestRelationBlockBytes], &t.Target)
+		body = body[manifestRelationBlockBytes:]
 		nameBytes = 0
 	}
 	t.Index.Name = string(body[:nameBytes])
@@ -258,11 +245,11 @@ func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
 }
 
 func validateManifestTransition(t ManifestTransition) error {
-	if t.Op < ManifestAddLocalIndex || t.Op > ManifestDropRelation ||
+	if t.Op < ManifestAddLocalIndex || t.Op > ManifestAddRelation ||
 		t.Relation == 0 || int(t.Relation) > replication.MaxRelationsPerBundle ||
 		t.FromBinding == ([sha256.Size]byte{}) ||
 		t.FromSchemaGeneration == 0 || t.FromSchemaGeneration == math.MaxUint64 ||
-		t.Floor == 0 || t.Floor > t.FromSchemaGeneration && t.Op != ManifestDropRelation ||
+		t.Floor == 0 || t.Floor > t.FromSchemaGeneration ||
 		t.FromManifest == ([sha256.Size]byte{}) || t.ToManifest == ([sha256.Size]byte{}) ||
 		t.FromManifest == t.ToManifest ||
 		t.FromApplyContract == ([sha256.Size]byte{}) || t.ToApplyContract == ([sha256.Size]byte{}) ||
@@ -293,22 +280,13 @@ func validateManifestTransition(t ManifestTransition) error {
 }
 
 // validateManifestRelationStep checks a relation step's own fields. The
-// dropped relation's slot and the added relation's slot are checked against
-// the live bundle when the step applies.
+// added relation's slot is checked against the live bundle when the step
+// applies.
 func validateManifestRelationStep(t ManifestTransition) error {
 	r := t.Target
 	if len(t.Index.Name) != 0 || len(t.Index.Paths) != 0 || t.Index.Kind != 0 || t.Index.Unique ||
 		r.Kind != RelationGlobalIndex || !validManifestRelationName(r.Name) {
 		return ErrManifestTransition
-	}
-	if t.Op == ManifestDropRelation {
-		// Slots move down, so no generation before the step stays
-		// admissible after it.
-		if t.Floor != t.ToSchemaGeneration() || r.GlobalIndex != (GlobalIndexProfile{}) ||
-			r.ValidationDigest != ([sha256.Size]byte{}) || r.Limits != (TableLimits{}) {
-			return ErrManifestTransition
-		}
-		return nil
 	}
 	if t.Relation == 1 {
 		return ErrManifestTransition
@@ -447,6 +425,13 @@ func (m *Machine) manifestTransitionOutcome(t ManifestTransitionView) (manifestC
 		return manifestCandidate{}, TransitionRefusedManifest,
 			fmt.Errorf("%w: target manifest or apply contract", ErrManifestTransition)
 	}
+	// The overlay row describes the whole bundle; one that would not fit the
+	// system table is refused here, by every replica alike, instead of
+	// failing each at the same index.
+	if size := manifestOverlaySize(manifestOverlayFor(candidate, m.manifestRunBase(), t.ToSchemaGeneration())); size > m.system.Limits.MaxDocumentBytes {
+		return manifestCandidate{}, TransitionRefusedManifest,
+			fmt.Errorf("%w: manifest overlay of %d bytes exceeds the system document bound", ErrManifestTransition, size)
+	}
 	return candidate, TransitionRefusedNone, nil
 }
 
@@ -511,8 +496,7 @@ func (m *Machine) deriveManifestLocalIndexes(t ManifestTransition) ([]relationTa
 }
 
 // deriveManifestRelations is the bundle a relation step publishes. An added
-// relation takes the next slot and has no storage until the step applies; a
-// dropped relation's later slots move down one.
+// relation takes the next slot and has no storage until the step applies.
 func (m *Machine) deriveManifestRelations(t ManifestTransition) ([]relationTable, error) {
 	switch t.Op {
 	case ManifestAddRelation:
@@ -530,17 +514,6 @@ func (m *Machine) deriveManifestRelations(t ManifestTransition) ([]relationTable
 			id: spec.Relation, kind: spec.Kind, name: strings.Clone(spec.Name),
 			target: spec.Target, globalIndex: spec.GlobalIndex,
 		}), nil
-	case ManifestDropRelation:
-		ordinal := int(t.Relation) - 1
-		if ordinal <= 0 || ordinal >= len(m.relations) ||
-			m.relations[ordinal].kind != t.Target.Kind || m.relations[ordinal].name != t.Target.Name {
-			return nil, fmt.Errorf("%w: relation %d is not %q", ErrManifestTransition, t.Relation, t.Target.Name)
-		}
-		relations := slices.Delete(slices.Clone(m.relations), ordinal, ordinal+1)
-		for i := ordinal; i < len(relations); i++ {
-			relations[i].id = replication.RelationID(i + 1)
-		}
-		return relations, nil
 	default:
 		return nil, ErrManifestTransition
 	}
@@ -580,9 +553,6 @@ func (m *Machine) PrepareManifestTransition(t ManifestTransition) (ManifestTrans
 	t.FromApplyContract = m.applyContract
 	if t.Floor == 0 {
 		t.Floor = m.lowestAdmissibleSchemaGeneration()
-		if t.Op == ManifestDropRelation {
-			t.Floor = t.ToSchemaGeneration()
-		}
 	}
 	candidate, err := m.deriveManifestCandidate(t)
 	if err != nil {
@@ -700,6 +670,9 @@ func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) 
 		}
 	}
 	dst = append(dst, make([]byte, recordChecksumLen)...)
+	if len(dst)-start != manifestOverlaySize(overlay) {
+		panic("replicatedstate: manifest overlay size diverged")
+	}
 	sealRecord(dst[start:], manifestOverlayChecksumDomain)
 	return dst, nil
 }
@@ -804,6 +777,22 @@ func openManifestOverlay(data []byte) (manifestOverlay, error) {
 		return manifestOverlay{}, fmt.Errorf("%w: overlay trailing bytes", ErrManifestTransition)
 	}
 	return overlay, nil
+}
+
+// manifestOverlaySize is the encoded size of overlay.
+func manifestOverlaySize(overlay manifestOverlay) int {
+	size := manifestOverlayHeaderBytes + recordChecksumLen
+	for i := range overlay.relations {
+		relation := &overlay.relations[i]
+		size += 1 + 2 + len(relation.Name) + manifestRelationBlockBytes + 2
+		for _, index := range relation.indexes {
+			size += 1 + 2 + len(index.Name) + 2
+			for _, path := range index.Paths {
+				size += 2 + len(path)
+			}
+		}
+	}
+	return size
 }
 
 func manifestOverlayFor(candidate manifestCandidate, base, generation uint64) manifestOverlay {
@@ -951,15 +940,12 @@ func (m *Machine) applyManifestTransitionLocked(
 	return clonePublication(m.publication), nil
 }
 
-// applyManifestRelationStorage creates the storage of an added relation, or
-// removes a dropped one, and binds the candidate to it.
+// applyManifestRelationStorage creates the storage of an added relation and
+// binds the candidate to it.
 func (m *Machine) applyManifestRelationStorage(applied uint64, t ManifestTransition, candidate *manifestCandidate) error {
 	storage := m.options.RelationStorage
 	if storage == nil {
 		return fmt.Errorf("%w: no relation storage for a relation step", ErrInvalidOptions)
-	}
-	if t.Op == ManifestDropRelation {
-		return storage.DropRelation(applied, t.Target.Name)
 	}
 	target, err := storage.CreateRelation(applied, t.Target)
 	if err != nil {
@@ -1004,8 +990,9 @@ func (m *Machine) manifestBundleMembers(relations []relationTable) ([]durable.Na
 	if target := m.reservedCaptureTarget; target.Table != nil || target.Name != "" {
 		members = append(members, durable.NamedTable{Name: target.Name, Table: target.Table})
 	}
-	// The group, not this list, is the authority on membership: a dropped
-	// member stays in it until a checkpoint's cut passes its departure.
+	if m.checkpointGroup != nil && !m.checkpointGroup.Owns(members) {
+		return nil, durable.TxnLimits{}, fmt.Errorf("%w: checkpoint-group bundle ownership", ErrInvalidOptions)
+	}
 	if err := m.txnLog.ValidateTables(members); err != nil {
 		return nil, durable.TxnLimits{}, fmt.Errorf("%w: transaction-log bundle binding: %w", ErrInvalidTable, err)
 	}

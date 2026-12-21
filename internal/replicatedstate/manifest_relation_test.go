@@ -1,13 +1,15 @@
 package replicatedstate
 
 import (
+	"bytes"
 	"crypto/sha256"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -18,7 +20,6 @@ type relationStepStorage struct {
 	group   *durable.CheckpointGroup
 	dir     string
 	created int
-	dropped int
 }
 
 func relationStepTableOptions() durable.Options {
@@ -42,6 +43,27 @@ func relationStepLimits(t testing.TB) TableLimits {
 	return targetOf(probe).Limits
 }
 
+// placementValidator enables the relation's placement accumulator, so the
+// placement digest covers the added relation.
+type placementValidator struct{ acceptAllMutationValidator }
+
+func (placementValidator) GlobalIndexPlacementPoint(key []byte) (distribution.KeyspacePoint, bool) {
+	var point distribution.KeyspacePoint
+	copy(point[:], key)
+	return point, true
+}
+
+func (placementValidator) GlobalIndexPlacementRange() distribution.KeyRange {
+	return distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}
+}
+
+func indexTargetOf(table *durable.Table, name string) TableTarget {
+	target := targetOf(table)
+	target.ValidationDigest = sha256.Sum256([]byte(name))
+	target.Validator = placementValidator{}
+	return target
+}
+
 func (s *relationStepStorage) CreateRelation(applied uint64, relation ManifestRelation) (TableTarget, error) {
 	s.created++
 	_, table, err := s.group.AddMemberAt(
@@ -50,14 +72,7 @@ func (s *relationStepStorage) CreateRelation(applied uint64, relation ManifestRe
 	if err != nil {
 		return TableTarget{}, err
 	}
-	target := targetOf(table)
-	target.ValidationDigest = relation.ValidationDigest
-	return target, nil
-}
-
-func (s *relationStepStorage) DropRelation(applied uint64, name string) error {
-	s.dropped++
-	return s.group.RemoveMemberAt(applied, name)
+	return indexTargetOf(table, relation.Name), nil
 }
 
 type relationStepFixture struct {
@@ -143,11 +158,11 @@ func openRelationStepFixture(t *testing.T, dir string, fresh bool, relations []s
 		if i != 0 {
 			specs[i].Kind = RelationGlobalIndex
 			specs[i].GlobalIndex = testGlobalIndexProfile(90+uint64(len(name)), 1, 1, true)
-			specs[i].Target.ValidationDigest = sha256.Sum256([]byte(name))
+			specs[i].Target = indexTargetOf(tables[i+1], name)
 		}
 	}
 	options := Options{
-		TxnLimits:   durable.TxnLimits{MaxTables: len(names), MaxDocuments: 256, MaxBytes: 64 << 20},
+		TxnLimits:   durable.TxnLimits{MaxTables: 2, MaxDocuments: 128, MaxBytes: 64 << 20},
 		MaxSessions: 128, RetryWindow: 8, CheckpointGroup: group, RelationStorage: storage,
 	}
 	binding := testBinding()
@@ -210,10 +225,10 @@ func relationPut(t *testing.T, binding Binding, generation, sequence uint64, rel
 	return encodeCommand(t, command)
 }
 
-func addedIndexRelation(t *testing.T) ManifestRelation {
+func addedIndexRelation(t *testing.T, name string) ManifestRelation {
 	return ManifestRelation{
-		Name: "idx", Kind: RelationGlobalIndex, GlobalIndex: testGlobalIndexProfile(93, 1, 1, true),
-		ValidationDigest: sha256.Sum256([]byte("idx")), Limits: relationStepLimits(t),
+		Name: name, Kind: RelationGlobalIndex, GlobalIndex: testGlobalIndexProfile(90+uint64(len(name)), 1, 1, true),
+		ValidationDigest: sha256.Sum256([]byte(name)), Limits: relationStepLimits(t),
 	}
 }
 
@@ -228,59 +243,41 @@ func applyRelationStepLog(t *testing.T, m *Machine, log [][]byte) {
 
 func TestManifestRelationStepCodecRoundTrip(t *testing.T) {
 	f := openRelationStepFixture(t, t.TempDir(), true, []string{"base"})
-	for _, step := range []struct {
-		op       ManifestOp
-		relation replication.RelationID
-		target   ManifestRelation
-	}{
-		{ManifestAddRelation, 2, addedIndexRelation(t)},
+	target := addedIndexRelation(t, "idx")
+	encoded := relationStep(t, f.machine, ManifestAddRelation, 2, target)
+	view, err := OpenManifestTransition(encoded)
+	if err != nil || view.Target != target || view.Op != ManifestAddRelation || view.Relation != 2 {
+		t.Fatalf("round trip = %+v, %v", view.ManifestTransition, err)
+	}
+	for i := range encoded {
+		corrupt := slices.Clone(encoded)
+		corrupt[i] ^= 0x40
+		if _, err := OpenManifestTransition(corrupt); err == nil {
+			t.Fatalf("flipped byte %d accepted", i)
+		}
+	}
+	for _, bad := range []ManifestTransition{
+		{Op: ManifestAddRelation, Relation: 3, Target: target},
+		{Op: ManifestAddRelation, Relation: 2, Target: ManifestRelation{Name: "base", Kind: RelationGlobalIndex,
+			GlobalIndex: target.GlobalIndex, ValidationDigest: target.ValidationDigest, Limits: target.Limits}},
+		{Op: ManifestAddRelation, Relation: 2, Target: ManifestRelation{Name: "json", Kind: RelationJSON,
+			ValidationDigest: target.ValidationDigest, Limits: target.Limits}},
+		{Op: ManifestAddLocalIndex, Relation: 1, Index: manifestTestIndex, Target: target},
 	} {
-		encoded := relationStep(t, f.machine, step.op, step.relation, step.target)
-		view, err := OpenManifestTransition(encoded)
-		if err != nil || view.Target != step.target || view.Op != step.op || view.Relation != step.relation {
-			t.Fatalf("round trip = %+v, %v", view.ManifestTransition, err)
+		bad.OperationDigest = sha256.Sum256([]byte("bad"))
+		if _, err := f.machine.PrepareManifestTransition(bad); err == nil {
+			t.Fatalf("prepared %+v", bad)
 		}
-		for i := range encoded {
-			corrupt := slices.Clone(encoded)
-			corrupt[i] ^= 0x40
-			if _, err := OpenManifestTransition(corrupt); err == nil {
-				t.Fatalf("flipped byte %d accepted", i)
-			}
-		}
-	}
-	// The added slot is the next one; a dropped one names the relation the
-	// proposer saw and raises the floor to the step's own generation.
-	if _, err := f.machine.PrepareManifestTransition(ManifestTransition{
-		OperationDigest: sha256.Sum256([]byte("x")), Op: ManifestAddRelation, Relation: 3, Target: addedIndexRelation(t),
-	}); err == nil {
-		t.Fatal("an add past the next slot was prepared")
-	}
-	if _, err := f.machine.PrepareManifestTransition(ManifestTransition{
-		OperationDigest: sha256.Sum256([]byte("x")), Op: ManifestDropRelation, Relation: 1,
-		Target: ManifestRelation{Name: "base", Kind: RelationGlobalIndex},
-	}); err == nil {
-		t.Fatal("dropping the user relation was prepared")
-	}
-	bad := ManifestTransition{
-		FromBinding: [32]byte{1}, FromSchemaGeneration: 10, FromManifest: [32]byte{1}, ToManifest: [32]byte{2},
-		FromApplyContract: [32]byte{1}, ToApplyContract: [32]byte{2}, OperationDigest: [32]byte{1},
-		Floor: 10, Op: ManifestDropRelation, Relation: 2, Target: ManifestRelation{Name: "idx", Kind: RelationGlobalIndex},
-	}
-	if _, err := AppendManifestTransition(nil, bad); !errors.Is(err, ErrManifestTransition) {
-		t.Fatalf("a drop that keeps the floor encoded: %v", err)
-	}
-	bad.Floor = 11
-	if _, err := AppendManifestTransition(nil, bad); err != nil {
-		t.Fatalf("a drop raising the floor to its generation: %v", err)
 	}
 }
 
-// TestManifestRelationStepAddsAndDropsAGroupMember pins that adding and
-// dropping a global-index relation is a metadata-only step: the relation's
-// member joins (leaves) the WAL-backed group at exactly the step's index,
-// every replica derives the same state, and a recovery at any cut opens the
-// members its replicated state names and replays to the same state.
-func TestManifestRelationStepAddsAndDropsAGroupMember(t *testing.T) {
+// TestManifestRelationStepAddsAGroupMember pins that adding a global-index
+// relation is a metadata-only step: its member joins the WAL-backed group at
+// exactly the step's index, every replica derives the same state through
+// either apply entry point, and a recovery at any cut opens the members its
+// replicated state names (in any order, with the limits it was provisioned
+// with) and replays to the same state.
+func TestManifestRelationStepAddsAGroupMember(t *testing.T) {
 	replicas := []relationStepFixture{
 		openRelationStepFixture(t, t.TempDir(), true, []string{"base"}),
 		openRelationStepFixture(t, t.TempDir(), true, []string{"base"}),
@@ -296,36 +293,76 @@ func TestManifestRelationStepAddsAndDropsAGroupMember(t *testing.T) {
 	}
 	g := replicas[0].binding.SchemaGeneration
 	leader := replicas[0].machine
-	add := relationStep(t, leader, ManifestAddRelation, 2, addedIndexRelation(t))
+	add := relationStep(t, leader, ManifestAddRelation, 2, addedIndexRelation(t, "idx"))
 	if err := leader.AdmitCommand(add); err != nil {
 		t.Fatalf("admit add: %v", err)
 	}
+	b := replicas[0].binding
 	log := [][]byte{
+		relationPut(t, b, g, 1, 1, "before", `{"v":0}`),
 		add,
-		relationPut(t, replicas[0].binding, g, 1, 1, "old-gen", `{"v":1}`),
-		relationPut(t, replicas[0].binding, g+1, 2, 2, "\x91\x01a", `["doc"]`),
+		relationPut(t, b, g, 2, 1, "old-gen", `{"v":1}`),
+		relationPut(t, b, g+1, 3, 2, "\x91\x01a", `["doc"]`),
+	}
+	// One replica applies singly, the other through the batch lane, which
+	// must cut its run at the step so the member joins at exactly its index.
+	applyRelationStepLog(t, replicas[0].machine, log)
+	// A crash image before any checkpoint reaches the add.
+	early := copyRelationStepDir(t, replicas[0].dir)
+	batched := replicas[1].machine
+	for next := 0; next < len(log); {
+		entries := make([]raftmodel.NormalApply, 0, len(log)-next)
+		for i := next; i < len(log); i++ {
+			entries = append(entries, raftmodel.NormalApply{Meta: normalMeta(batched.Applied() + uint64(i-next) + 1), Data: log[i]})
+		}
+		applied, _, err := batched.ApplyNormalBatch(entries, make([][32]byte, len(entries)))
+		if err != nil {
+			t.Fatalf("batch at %d: %v", batched.Applied()+1, err)
+		}
+		if applied == 0 {
+			// A singleton boundary: the caller applies the head alone.
+			if !IsManifestTransition(entries[0].Data) {
+				t.Fatalf("batch refused a non-boundary head at %d", batched.Applied()+1)
+			}
+			applyRelationStepLog(t, batched, [][]byte{entries[0].Data})
+			applied = 1
+		}
+		next += applied
 	}
 	for _, r := range replicas {
-		applyRelationStepLog(t, r.machine, log)
 		m := r.machine
 		if r.storage.created != 1 || len(m.relations) != 2 || m.relations[1].name != "idx" ||
 			m.relations[1].target.Table == nil || m.relations[1].target.Table.Len() != 1 {
-			t.Fatalf("after add: created=%d relations=%d write=%d", r.storage.created, len(m.relations), bundleCompletionResult(t, m, log[2]))
+			t.Fatalf("after add: created=%d relations=%d", r.storage.created, len(m.relations))
 		}
 		if floor, current := m.AdmissibleSchemaGenerations(); floor != g || current != g+1 {
 			t.Fatalf("admissible after add = [%d,%d]", floor, current)
 		}
-		for i := 1; i < len(log); i++ {
+		for i := range log {
+			if log[i][0] == add[0] && bytes.Equal(log[i], add) {
+				continue
+			}
 			if code := bundleCompletionResult(t, m, log[i]); code != ResultApplied {
 				t.Fatalf("write %d = %d", i, code)
 			}
 		}
-		if m.options.TxnLimits.MaxTables != 3 {
-			t.Fatalf("transaction tables = %d, want 3", m.options.TxnLimits.MaxTables)
+		if m.options.TxnLimits.MaxTables != 3 || m.options.TxnLimits.MaxDocuments < 132 {
+			t.Fatalf("transaction limits = %+v", m.options.TxnLimits)
+		}
+		if m.state.RelationPlacementDigest == ([32]byte{}) {
+			t.Fatal("the added relation is outside the placement digest")
+		}
+		read, err := m.PointReadInto(2, []byte("\x91\x01a"), m.Applied(), m.relations[1].target.Limits.MaxDocumentBytes, nil)
+		if err != nil || !read.Found || string(read.Value) != `["doc"]` || read.Fence.RelationManifestDigest != m.manifestDigest {
+			t.Fatalf("point read of the added relation = %+v, %v", read, err)
+		}
+		if _, _, err := m.BuildBundleSnapshotBase(); err != nil {
+			t.Fatalf("snapshot base after the add: %v", err)
 		}
 	}
 	if replicas[0].machine.Published().DataChainDigest != replicas[1].machine.Published().DataChainDigest ||
-		replicas[0].machine.state.RelationPlacementDigest != replicas[1].machine.state.RelationPlacementDigest {
+		replicas[0].machine.state.RelationPlacementDigest != replicas[1].machine.state.RelationPlacementDigest ||
+		replicas[0].machine.applyContract != replicas[1].machine.applyContract {
 		t.Fatal("replicas diverged after the add")
 	}
 
@@ -338,9 +375,9 @@ func TestManifestRelationStepAddsAndDropsAGroupMember(t *testing.T) {
 	}
 	log = append(log, add)
 
-	// Crash before any checkpoint reaches the add: the recovery cut does not
-	// name the member, its file is removed, and replay recreates it.
-	early := copyRelationStepDir(t, f.dir)
+	// Recovery from the image taken before any checkpoint reached the add:
+	// the cut does not name the member, its file is removed, and replay
+	// recreates it.
 	reopened := openRelationStepFixture(t, early, false, []string{"base"})
 	if reopened.machine.Applied() != 2 {
 		t.Fatalf("early recovery applied %d", reopened.machine.Applied())
@@ -350,12 +387,15 @@ func TestManifestRelationStepAddsAndDropsAGroupMember(t *testing.T) {
 	}
 	applyRelationStepLog(t, reopened.machine, log)
 	if reopened.machine.Published().DataChainDigest != f.machine.Published().DataChainDigest ||
-		reopened.machine.applyContract != f.machine.applyContract {
+		reopened.machine.applyContract != f.machine.applyContract ||
+		reopened.machine.state.RelationPlacementDigest != f.machine.state.RelationPlacementDigest {
 		t.Fatal("replay after an early crash diverged")
 	}
 
-	// After a checkpoint the cut names the member: the opener opens it, in
-	// any slot order, and the overlay rebinds the slots.
+	// A second relation, then a checkpoint: the cut names both members. The
+	// opener lists them in another order; the overlay rebinds the slots.
+	second := relationStep(t, f.machine, ManifestAddRelation, 3, addedIndexRelation(t, "idx2"))
+	applyRelationStepLog(t, f.machine, [][]byte{second, relationPut(t, b, g, 4, 3, "\x91\x01b", `["doc"]`)})
 	if err := f.group.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
@@ -363,72 +403,20 @@ func TestManifestRelationStepAddsAndDropsAGroupMember(t *testing.T) {
 	if _, err := OpenBundle(f.binding, testBootstrap(), f.machine.system,
 		[]RelationTable{{Relation: 1, Kind: RelationJSON, Name: "base", Target: f.machine.relations[0].target}},
 		f.machine.txnLog, f.options); err == nil {
-		t.Fatal("opening without a relation the cut names succeeded")
+		t.Fatal("opening without the relations the cut names succeeded")
 	}
-	reopened = openRelationStepFixture(t, late, false, []string{"base", "idx"})
+	reopened = openRelationStepFixture(t, late, false, []string{"base", "idx2", "idx"})
 	if reopened.machine.Applied() != f.machine.Applied() ||
 		reopened.machine.manifestDigest != f.machine.manifestDigest ||
+		reopened.machine.applyContract != f.machine.applyContract ||
 		reopened.machine.Published().DataChainDigest != f.machine.Published().DataChainDigest ||
-		reopened.machine.state.RelationPlacementDigest != f.machine.state.RelationPlacementDigest {
-		t.Fatal("reopen after the add did not restore the bundle")
+		reopened.machine.state.RelationPlacementDigest != f.machine.state.RelationPlacementDigest ||
+		reopened.machine.relations[1].name != "idx" || reopened.machine.relations[2].name != "idx2" {
+		t.Fatal("reopen after the adds did not restore the bundle")
 	}
-
-	// Drop: slots move, so the floor rises to the step's generation and an
-	// earlier generation is stale afterwards.
-	drop := relationStep(t, f.machine, ManifestDropRelation, 2, ManifestRelation{Name: "idx", Kind: RelationGlobalIndex})
-	applyRelationStepLog(t, f.machine, [][]byte{drop})
-	if f.storage.dropped != 1 || len(f.machine.relations) != 1 || f.machine.state.LastKind != RecordManifest {
-		t.Fatalf("after drop: dropped=%d relations=%d kind=%d", f.storage.dropped, len(f.machine.relations), f.machine.state.LastKind)
-	}
-	if floor, current := f.machine.AdmissibleSchemaGenerations(); floor != g+2 || current != g+2 {
-		t.Fatalf("admissible after drop = [%d,%d]", floor, current)
-	}
-	stale := relationPut(t, f.binding, g+1, 3, 1, "stale", `{"v":3}`)
-	current := relationPut(t, f.binding, g+2, 4, 1, "current", `{"v":4}`)
-	applyRelationStepLog(t, f.machine, [][]byte{stale, current})
-	if bundleCompletionResult(t, f.machine, stale) != ResultStaleFence ||
-		bundleCompletionResult(t, f.machine, current) != ResultApplied {
-		t.Fatal("generations after the drop")
-	}
-	if err := f.group.Checkpoint(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(f.dir, "idx.vdb")); !os.IsNotExist(err) {
-		t.Fatalf("dropped member file survived the checkpoint: %v", err)
-	}
-	reopened = openRelationStepFixture(t, copyRelationStepDir(t, f.dir), false, []string{"base"})
-	if reopened.machine.Applied() != f.machine.Applied() ||
-		reopened.machine.Published().DataChainDigest != f.machine.Published().DataChainDigest {
-		t.Fatal("reopen after the drop did not restore the bundle")
-	}
-	if floor, current := reopened.machine.AdmissibleSchemaGenerations(); floor != g+2 || current != g+2 {
-		t.Fatalf("reopened admissible after drop = [%d,%d]", floor, current)
-	}
-}
-
-// TestManifestRelationDropRefusesUnderActiveTransactions pins that the floor
-// raise of a drop is refused deterministically, without touching storage,
-// while the state records an active transaction.
-func TestManifestRelationDropRefusesUnderActiveTransactions(t *testing.T) {
-	f := openRelationStepFixture(t, t.TempDir(), true, []string{"base"})
-	if _, err := f.machine.InstallSnapshot(testBootstrap()); err != nil {
-		t.Fatal(err)
-	}
-	applySessionOpen(t, f.machine, 2, commandValue(f.binding, 1))
-	applyRelationStepLog(t, f.machine, [][]byte{relationStep(t, f.machine, ManifestAddRelation, 2, addedIndexRelation(t))})
-	drop := relationStep(t, f.machine, ManifestDropRelation, 2, ManifestRelation{Name: "idx", Kind: RelationGlobalIndex})
-	view, err := OpenManifestTransition(drop)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.machine.state.ActiveTransactionCount = 1
-	_, reason, err := f.machine.manifestTransitionOutcome(view)
-	f.machine.state.ActiveTransactionCount = 0
-	if reason != TransitionRefusedActiveTransactions || err == nil {
-		t.Fatalf("drop under an active transaction = reason %d, %v", reason, err)
-	}
-	applyRelationStepLog(t, f.machine, [][]byte{drop})
-	if f.machine.state.LastKind != RecordManifest || f.storage.dropped != 1 {
-		t.Fatalf("drop after the transaction = kind %d", f.machine.state.LastKind)
+	read, err := reopened.machine.PointReadInto(3, []byte("\x91\x01b"), reopened.machine.Applied(),
+		reopened.machine.relations[2].target.Limits.MaxDocumentBytes, nil)
+	if err != nil || !read.Found {
+		t.Fatalf("reopened read of the second relation = %+v, %v", read, err)
 	}
 }
