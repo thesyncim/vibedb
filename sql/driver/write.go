@@ -42,6 +42,8 @@ type insertSelectPlan struct {
 	// snapshot, during one execution whose query reads temporary tables,
 	// is that query's source.
 	snapshot *query.Source
+	// page is the source as a pageable SELECT, built on first streamed use.
+	page *stmt
 }
 
 type insertSelectField struct {
@@ -403,7 +405,7 @@ func (c *conn) execMutationCoreContext(
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	if !d.closed && c.triggerTargetLocked(statement) {
+	if !d.closed && (c.triggerTargetLocked(statement) || c.streamInsertTargetLocked(statement, prepared)) {
 		d.mu.Unlock()
 		return c.triggerAutocommit(ctx, statement, args, prepared, nil, nil)
 	}

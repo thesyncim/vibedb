@@ -205,6 +205,7 @@ func TestInsertSelectOverflowTargetSourceUsesStatementSnapshot(t *testing.T) {
 }
 
 func TestInsertSelectOverflowFailuresPublishNothing(t *testing.T) {
+	pinStatementLocalInsertSelect(t)
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "insert-select-overflow-failures.vdb")
 	database, session := openInsertSelectOverflowRuntime(t, path)

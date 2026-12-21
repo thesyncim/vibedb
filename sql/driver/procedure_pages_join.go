@@ -12,7 +12,8 @@ import (
 // Only independent pages may be projected separately. Outer joins
 // additionally need a complete probe of the opposite side before emitting
 // a missing row. Keep global operators on their ordinary plans.
-func (s *stmt) pageJoinEligible(memory bool) bool {
+// pageJoinShape checks the syntax alone, before any input is resolved.
+func (s *stmt) pageJoinShape() bool {
 	if s.tree == nil || s.tree.Kind != ast.KindSelect || s.views != nil || s.query == nil || s.explain {
 		return false
 	}
@@ -37,6 +38,17 @@ func (s *stmt) pageJoinEligible(memory bool) bool {
 		if f.Kind != ast.RelationTable || f.Query != nil || f.Lateral != nil || f.On != nil && !pageCursorPredicate(f.On.Expr) {
 			return false
 		}
+	}
+	return true
+}
+
+func (s *stmt) pageJoinEligible(memory bool) bool {
+	if !s.pageJoinShape() {
+		return false
+	}
+	t := s.tree.Select
+	for i := range t.From {
+		f := &t.From[i]
 		if memory {
 			tbl, _, _ := s.conn.temps.lookup(f.Name)
 			if tbl == nil || tbl.meta.isUnpopulatedMatView() {

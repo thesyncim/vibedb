@@ -36,8 +36,14 @@ func finishTriggerMark(mark triggerSavepoint, err error) error {
 // Resolve the target again inside the transaction. Concurrent schema changes
 // either select the new binding or invalidate the transaction at commit.
 func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStatement, args []any, prepared *stmt, returning *query.Statement, returned *query.Cursor) (driver.Result, error) {
-	tx, err := c.BeginTx(ctx, driver.TxOptions{})
+	// The implicit transaction reuses one connection-owned shell, so a
+	// warm autocommit statement allocates nothing to open it.
+	if c.implicitTx == nil {
+		c.implicitTx = new(tx)
+	}
+	tx, err := c.beginDriverTx(ctx, driver.TxOptions{}, c.implicitTx)
 	if err != nil {
+		c.implicitTx = nil
 		return nil, err
 	}
 	// Join-selected UPDATE and DELETE and secondary-unique upserts run on
