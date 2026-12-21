@@ -35,7 +35,10 @@ type joinOnScalarProgram struct {
 	depText   []byte
 	evalArena []byte
 	aggBudget aggregateBudget
-	bound     bool
+	// aggLimit bounds one pair's exact-decimal arithmetic: the statement's
+	// AggregateBytes (runStage sets it).
+	aggLimit int64
+	bound    bool
 }
 
 func isJoinOnScalarExpr(expr *sqlast.Expr) bool {
@@ -228,7 +231,7 @@ func (j *statementRelationJoin) evalJoinOnScalarExpr(
 	}
 	prog.depText = prog.depText[:0]
 	prog.evalArena = prog.evalArena[:0]
-	prog.aggBudget = aggregateBudget{}
+	prog.aggBudget.begin(prog.aggLimit)
 	for i := range prog.deps {
 		dep := &prog.deps[i]
 		prepared := dep.prepared
