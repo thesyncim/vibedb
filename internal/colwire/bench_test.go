@@ -172,13 +172,16 @@ func BenchmarkWire(b *testing.B) {
 			reportPerRow(b, len(buf))
 		})
 		for _, mode := range []struct {
-			name string
-			opts Options
+			name   string
+			opts   Options
+			borrow bool
 		}{
-			{"colwire", Options{Compression: CompressNone}},
-			{"colwire_lz4", Options{CompressThreshold: 1, MinCompressSavingPct: 1}},
+			{"colwire", Options{Compression: CompressNone}, false},
+			{"colwire_borrow", Options{Compression: CompressNone}, true},
+			{"colwire_lz4", Options{CompressThreshold: 1, MinCompressSavingPct: 1}, false},
 		} {
 			var bld Builder
+			bld.SetBorrow(mode.borrow)
 			encode := func(dst []byte) []byte {
 				bld.Reset(d.cols)
 				for r := 0; r < benchRows; r++ {

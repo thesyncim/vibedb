@@ -45,3 +45,6 @@ func textViewsSpelling(text string, raw []byte) bool {
 	return n == len(text)+2 && n >= 2 && raw[0] == '"' && raw[n-1] == '"' &&
 		(n == 2 || unsafe.StringData(text) == &raw[1])
 }
+
+// stringBytes views s as a byte slice that must not be modified.
+func stringBytes(s string) []byte { return unsafe.Slice(unsafe.StringData(s), len(s)) }

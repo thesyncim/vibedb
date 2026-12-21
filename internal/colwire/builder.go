@@ -14,16 +14,39 @@ import (
 
 // Builder accumulates rows column by column and encodes them as one batch. A
 // Builder is reusable: Reset keeps every internal buffer, so after warm-up
-// appending and encoding batches of a stable shape allocates nothing. Values
-// are copied in on Append, so source cells may be released immediately.
+// appending and encoding batches of a stable shape allocates nothing. By
+// default variable-width values are copied in on Append, so source cells may
+// be released immediately; see SetBorrow for the zero-copy mode.
 // A Builder is not safe for concurrent use.
 type Builder struct {
-	cols  []colBuilder
-	ncols int
-	enc   encoder
-	lz    lz4.Compressor
-	zbuf  []byte
-	tmp   []byte
+	cols    []colBuilder
+	ncols   int
+	borrow  bool
+	pending [][]query.Cell // borrowed rows not yet split into columns
+	enc     encoder
+	lz      lz4.Compressor
+	zbuf    []byte
+	tmp     []byte
+}
+
+// SetBorrow selects whether later Append and AppendRow calls borrow instead
+// of copy. A borrowing AppendRow keeps the cells slice itself, and every
+// Append keeps the cells' variable-width bytes (string text, JSON and
+// exact-number spellings): both must stay valid and unmodified until the
+// Builder is Reset. In exchange the builder copies nothing: AppendRow is a
+// slice append, rows are split into columns by one tight loop per column
+// when the batch is encoded, and each value is read in place while choosing
+// encodings and copied exactly once, straight into the output (or not at
+// all when a dictionary, template, or constant encodes it). The setting
+// persists across Reset and may change between appends.
+func (b *Builder) SetBorrow(borrow bool) {
+	b.flush()
+	b.borrow = borrow
+	for i := range b.cols {
+		for j := range b.cols[i].bv {
+			b.cols[i].bv[j].borrow = borrow
+		}
+	}
 }
 
 // colBuilder holds one column's dense per-kind vectors plus its null bitmap.
@@ -42,19 +65,69 @@ type colBuilder struct {
 	bv     [4]bytesAcc // kindStr, kindStrRaw, kindNumText, kindJSON
 }
 
+// bytesAcc holds one column's values of one bytes kind as string views in row
+// order. Copied values live in the accumulator's slabs: chunks that never
+// move once written (so views stay valid while later values arrive) and are
+// kept across batches. Borrowed values view the caller's memory.
 type bytesAcc struct {
-	data []byte
-	ends []uint32
+	refs   []string
+	total  int // sum of len(refs[i])
+	copied int // values copied into slabs (all of them unless borrowing)
+	borrow bool
+	slab   []byte   // slab being filled (len = bytes used)
+	slabs  [][]byte // every slab; slabs[k] for k < si hold their used bytes
+	si     int
 }
 
-func (a *bytesAcc) push(b []byte) {
-	a.data = append(a.data, b...)
-	a.ends = append(a.ends, uint32(len(a.data)))
-}
+const (
+	slabMin = 4 << 10
+	slabMax = 1 << 20
+)
+
+func (a *bytesAcc) push(b []byte) { a.pushString(byteview.String(b)) }
 
 func (a *bytesAcc) pushString(s string) {
-	a.data = append(a.data, s...)
-	a.ends = append(a.ends, uint32(len(a.data)))
+	a.total += len(s)
+	if a.borrow {
+		a.refs = append(a.refs, s)
+		return
+	}
+	if cap(a.slab)-len(a.slab) < len(s) {
+		a.nextSlab(len(s))
+	}
+	a.copied++
+	n := len(a.slab)
+	a.slab = append(a.slab, s...)
+	a.refs = append(a.refs, byteview.String(a.slab[n:len(a.slab):len(a.slab)]))
+}
+
+// nextSlab moves to the next retained slab with room for need bytes,
+// allocating one (doubling, up to slabMax, or need) when none is left.
+func (a *bytesAcc) nextSlab(need int) {
+	if a.slab != nil {
+		a.slabs[a.si] = a.slab // keep its used length for appendAll
+		a.si++
+	}
+	for a.si < len(a.slabs) && cap(a.slabs[a.si]) < need {
+		a.slabs[a.si] = a.slabs[a.si][:0] // skipped: holds nothing
+		a.si++
+	}
+	if a.si == len(a.slabs) {
+		size := slabMin
+		if k := len(a.slabs); k > 0 {
+			size = min(2*cap(a.slabs[k-1]), slabMax)
+		}
+		a.slabs = append(a.slabs, make([]byte, 0, max(size, need)))
+	}
+	a.slab = a.slabs[a.si][:0]
+}
+
+func (a *bytesAcc) reset() {
+	if a.borrow {
+		clear(a.refs) // do not keep borrowed memory reachable
+	}
+	a.refs = a.refs[:0]
+	a.total, a.copied, a.si, a.slab = 0, 0, 0, nil
 }
 
 func (c *colBuilder) reset() {
@@ -65,8 +138,7 @@ func (c *colBuilder) reset() {
 	c.floats = c.floats[:0]
 	c.bools = c.bools[:0]
 	for i := range c.bv {
-		c.bv[i].data = c.bv[i].data[:0]
-		c.bv[i].ends = c.bv[i].ends[:0]
+		c.bv[i].reset()
 	}
 }
 
@@ -80,8 +152,14 @@ func (b *Builder) Reset(ncols int) {
 	}
 	b.cols = b.cols[:ncols]
 	b.ncols = ncols
+	clear(b.pending)
+	b.pending = b.pending[:0]
 	for i := range b.cols {
-		b.cols[i].reset()
+		c := &b.cols[i]
+		c.reset()
+		for j := range c.bv {
+			c.bv[j].borrow = b.borrow
+		}
 	}
 }
 
@@ -94,13 +172,39 @@ func (b *Builder) Rows() int {
 	if b.ncols == 0 {
 		return 0
 	}
-	return b.cols[0].n
+	return b.cols[0].n + len(b.pending)
+}
+
+// flush splits the pending borrowed rows into the column builders, one
+// column at a time over row tiles sized so a tile's cells (row-major, read
+// once per column) stay in L2.
+// cellBytes approximates sizeof(query.Cell) for tile sizing only.
+const cellBytes = 56
+
+func (b *Builder) flush() {
+	if len(b.pending) == 0 {
+		return
+	}
+	const tileBytes = 128 << 10
+	tile := min(max(tileBytes/(max(b.ncols, 1)*cellBytes), 32), 1024)
+	for t := 0; t < len(b.pending); t += tile {
+		rows := b.pending[t:min(t+tile, len(b.pending))]
+		for i := range b.cols {
+			b.cols[i].appendRows(rows, i, &b.tmp)
+		}
+	}
+	clear(b.pending)
+	b.pending = b.pending[:0]
 }
 
 // AppendRow appends one row; len(cells) must equal Cols().
 func (b *Builder) AppendRow(cells []query.Cell) error {
 	if len(cells) != b.ncols {
 		return ErrShape
+	}
+	if b.borrow {
+		b.pending = append(b.pending, cells)
+		return nil
 	}
 	cols := b.cols[:len(cells)]
 	for i := range cells {
@@ -155,6 +259,7 @@ func (b *Builder) Append(col int, c query.Cell) error {
 	if uint(col) >= uint(b.ncols) {
 		return ErrShape
 	}
+	b.flush()
 	b.cols[col].append(&c, &b.tmp)
 	return nil
 }
@@ -204,6 +309,144 @@ func (c *colBuilder) pushBool(v bool) {
 		c.bools[c.nbool>>6] |= 1 << (uint(c.nbool) & 63)
 	}
 	c.nbool++
+}
+
+// appendRows appends column col of every row. Runs of cells that fit the
+// column's single kind so far go through per-kind loops that keep the
+// destination vector in registers; anything else (a first or new kind, a
+// spelling that needs checking) takes the general per-cell path.
+func (c *colBuilder) appendRows(rows [][]query.Cell, col int, tmp *[]byte) {
+	for i := 0; i < len(rows); {
+		switch c.mask {
+		case 1 << kindInt:
+			i = c.intRun(rows, col, i)
+		case 1 << kindStr:
+			i = c.strRun(rows, col, i)
+		case 1 << kindFloat:
+			i = c.floatRun(rows, col, i)
+		case 1 << kindBool:
+			i = c.boolRun(rows, col, i)
+		case 1 << kindJSON:
+			i = c.jsonRun(rows, col, i)
+		case 0:
+			i = c.nullRun(rows, col, i)
+		}
+		if i < len(rows) {
+			c.append(&rows[i][col], tmp)
+			i++
+		}
+	}
+}
+
+func (c *colBuilder) intRun(rows [][]query.Cell, col, i int) int {
+	ints, n := c.ints, c.n
+	for ; i < len(rows); i++ {
+		cell := &rows[i][col]
+		v, ok := cell.CanonicalInt64()
+		if !ok {
+			if !cell.IsNull() {
+				break
+			}
+			c.appendNull(n)
+		} else {
+			ints = append(ints, v)
+		}
+		n++
+	}
+	c.ints, c.n = ints, n
+	return i
+}
+
+func (c *colBuilder) floatRun(rows [][]query.Cell, col, i int) int {
+	floats, n := c.floats, c.n
+	for ; i < len(rows); i++ {
+		cell := &rows[i][col]
+		f, ok := cell.CanonicalFloat64()
+		if !ok {
+			if !cell.IsNull() {
+				break
+			}
+			c.appendNull(n)
+		} else {
+			floats = append(floats, f)
+		}
+		n++
+	}
+	c.floats, c.n = floats, n
+	return i
+}
+
+// strRun is only entered while borrowing (a copying builder never defers
+// rows), so values are views.
+func (c *colBuilder) strRun(rows [][]query.Cell, col, i int) int {
+	a := &c.bv[0]
+	refs, total, n := a.refs, a.total, c.n
+	for ; i < len(rows); i++ {
+		cell := &rows[i][col]
+		text, ok := cell.CanonicalText()
+		if !ok {
+			if !cell.IsNull() {
+				break
+			}
+			c.appendNull(n)
+		} else {
+			refs = append(refs, text)
+			total += len(text)
+		}
+		n++
+	}
+	a.refs, a.total, c.n = refs, total, n
+	return i
+}
+
+func (c *colBuilder) boolRun(rows [][]query.Cell, col, i int) int {
+	n := c.n
+	for ; i < len(rows); i++ {
+		cell := &rows[i][col]
+		v, ok := cell.Bool()
+		if !ok {
+			if !cell.IsNull() {
+				break
+			}
+			c.appendNull(n)
+		} else {
+			c.pushBool(v)
+		}
+		n++
+	}
+	c.n = n
+	return i
+}
+
+func (c *colBuilder) jsonRun(rows [][]query.Cell, col, i int) int {
+	a := &c.bv[kindJSON-kindStr]
+	refs, total, n := a.refs, a.total, c.n
+	for ; i < len(rows); i++ {
+		cell := &rows[i][col]
+		if cell.Kind() != query.TypeJSON {
+			if !cell.IsNull() {
+				break
+			}
+			c.appendNull(n)
+		} else {
+			raw := byteview.String(cell.Payload())
+			refs = append(refs, raw)
+			total += len(raw)
+		}
+		n++
+	}
+	a.refs, a.total, c.n = refs, total, n
+	return i
+}
+
+func (c *colBuilder) nullRun(rows [][]query.Cell, col, i int) int {
+	n := c.n
+	for ; i < len(rows) && rows[i][col].IsNull(); i++ {
+		c.appendNull(n)
+		n++
+	}
+	c.n = n
+	return i
 }
 
 // appendNull marks row NULL. The bitmap grows lazily (words past its length
@@ -373,14 +616,15 @@ var pow10 = [...]float64{1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
 // size for the rows appended so far (before compression). Callers use it to
 // cut batches below Options.MaxBytes.
 func (b *Builder) EncodedSizeHint() int {
+	b.flush()
 	n := headerSize
 	for i := range b.cols {
 		c := &b.cols[i]
 		n += 8 + bitmapLen(c.n) + len(c.tags)
 		n += 16 + 8*len(c.ints) + 16 + 8*len(c.floats) + 8 + c.nbool/8
 		for j := range c.bv {
-			if len(c.bv[j].ends) != 0 {
-				n += 16 + len(c.bv[j].data) + 4*len(c.bv[j].ends)
+			if len(c.bv[j].refs) != 0 {
+				n += 16 + c.bv[j].total + 4*len(c.bv[j].refs)
 			}
 		}
 	}
@@ -390,6 +634,7 @@ func (b *Builder) EncodedSizeHint() int {
 // AppendBatch encodes the accumulated rows as one batch appended to dst. It
 // does not reset the Builder. On error dst is returned unchanged in length.
 func (b *Builder) AppendBatch(dst []byte, opts Options) ([]byte, error) {
+	b.flush()
 	maxRows := orDefault(opts.MaxRows, DefaultMaxRows)
 	maxCols := min(orDefault(opts.MaxCols, DefaultMaxCols), maxColsFormat)
 	maxBytes := orDefault(opts.MaxBytes, DefaultMaxBytes)
@@ -405,9 +650,6 @@ func (b *Builder) AppendBatch(dst []byte, opts Options) ([]byte, error) {
 		}
 		for c.nnull > 0 && len(c.nulls) < nw {
 			c.nulls = append(c.nulls, 0)
-		}
-		for j := range c.bv {
-			c.bv[j].data = withSlack(c.bv[j].data)
 		}
 	}
 	start := len(dst)

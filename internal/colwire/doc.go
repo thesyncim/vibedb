@@ -13,6 +13,8 @@
 //	var b colwire.Builder           // reusable; zero allocations in steady state
 //	b.Reset(ncols)
 //	for ... { b.AppendRow(cells) }  // or b.Append(col, cell); cells are copied
+//	                                // (b.SetBorrow(true): zero-copy, cells and
+//	                                // their bytes must stay valid until Reset)
 //	// b.Rows() / b.EncodedSizeHint() let the caller cut batches early
 //	out, err := b.AppendBatch(out[:0], colwire.Options{...})
 //
@@ -165,6 +167,17 @@
 // text, but it forces a decode copy per string, ~20-40 ns, versus borrowing
 // in place), JSON key shredding/dictionaries for object columns (LZ4 already
 // recovers most of the key repetition on large batches), zstd (flag value 2 is
-// reserved), a borrowed-input Builder mode that avoids the copy into the
-// builder, and SIMD unpack kernels.
+// reserved), and SIMD unpack kernels (the encoder's integer statistics pass
+// already has an AVX-512 kernel under GOEXPERIMENT=simd).
+//
+// # Encode fast paths
+//
+// Classification never parses a value twice when the cell says how it was
+// spelled: query cells built from JSON carry a canonical/non-canonical flag
+// (decided once at parse time by internal/numspell, an exact 128-bit
+// shortest-round-trip check), so AppendRow routes canonical ints, floats and
+// strings straight into typed lanes. Cells without the flag fall back to the
+// exact check here. Strings are copied into never-moving slabs (or borrowed
+// with SetBorrow), and dictionary, template and RLE statistics are gathered
+// once and shared by the cost model.
 package colwire

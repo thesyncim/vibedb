@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
@@ -149,6 +150,27 @@ func roundTrip(t *testing.T, src []query.Cell, rows, cols int, opts Options) []b
 		t.Fatalf("EncodedSizeHint %d < encoded %d", hint, len(buf))
 	}
 	verify(t, buf, src, rows, cols)
+	// Borrowing, and switching modes row by row, must not change a byte.
+	for mode := 0; mode < 2; mode++ {
+		var bb Builder
+		bb.SetBorrow(true)
+		bb.Reset(cols)
+		for r := 0; r < rows; r++ {
+			if mode == 1 {
+				bb.SetBorrow(r%2 == 0)
+			}
+			if err := bb.AppendRow(src[r*cols : (r+1)*cols]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := bb.AppendBatch(nil, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, buf) {
+			t.Fatalf("borrow mode %d encodes differently", mode)
+		}
+	}
 	return buf
 }
 
@@ -532,6 +554,56 @@ func TestSwarDigits8(t *testing.T) {
 		binary.LittleEndian.PutUint64(b[:], swarDigits8(x))
 		if want := fmt.Sprintf("%08d", x); string(b[:]) != want {
 			t.Fatalf("%d: %q want %q", x, b[:], want)
+		}
+	}
+}
+
+// TestBuilderCopiesValues checks the default copy semantics: the source
+// bytes may be overwritten right after Append, across many slabs.
+func TestBuilderCopiesValues(t *testing.T) {
+	const rows = 3000
+	var b Builder
+	for batch := 0; batch < 3; batch++ {
+		b.Reset(2)
+		var want []string
+		var srcs [][]byte
+		for r := 0; r < rows; r++ {
+			text := strings.Repeat(string(rune('a'+r%26)), 1+(r*7+batch)%40)
+			if r%500 == 0 {
+				text = strings.Repeat("x", 3*slabMin) // larger than a slab
+			}
+			raw := []byte(strconv.Quote(text))
+			c, err := query.ParseJSONCell(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := []byte(fmt.Sprintf(`{"r":%d}`, r))
+			if err := b.AppendRow([]query.Cell{c, query.JSONValueCell(doc)}); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, string(raw), string(doc))
+			srcs = append(srcs, raw, doc)
+		}
+		for _, s := range srcs {
+			for i := range s {
+				s[i] = '#'
+			}
+		}
+		buf, err := b.AppendBatch(nil, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ws Workspace
+		bt, err := ParseBatch(buf, &ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for r := 0; r < rows; r++ {
+			for c := 0; c < 2; c++ {
+				if got := string(bt.AppendJSON(r, c, nil)); got != want[2*r+c] {
+					t.Fatalf("batch %d row %d col %d: %q, want %q", batch, r, c, got, want[2*r+c])
+				}
+			}
 		}
 	}
 }
