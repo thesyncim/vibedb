@@ -104,6 +104,13 @@ func (c *Table) effectiveRecoveryFloor(current uint64) uint64 {
 	if exact := c.exactRootRecoveryFloor.Load(); exact != 0 && exact < floor {
 		floor = exact
 	}
+	return min(floor, c.readerFloor(current))
+}
+
+// readerFloor protects process-local state. Recovery roots retain disk
+// extents independently and cannot refer to Go objects after reopen.
+func (c *Table) readerFloor(current uint64) uint64 {
+	floor := current
 	if c.leases != nil {
 		if reader := c.leases.Minimum(current); reader < floor {
 			floor = reader

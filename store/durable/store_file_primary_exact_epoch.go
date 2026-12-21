@@ -802,13 +802,12 @@ type retiredPrimaryExactEpoch struct {
 	gen   uint64
 }
 
-// primaryExactReclaimFloor is the same floor extents reclaim under
-// (invariant 6): min(active leases, active read epochs,
-// oldestRecoveryGeneration). Epoch-slot point reads never touch postings,
-// but including them costs one recycle deferral and keeps one floor story.
+// Snapshot capture pairs the epoch with a reader lease under snapshotGate.
+// A fallback root can still name the disk pages, but recovery reconstructs
+// its own resident index. Only readers can retain this in-memory overlay.
 func (c *Table) primaryExactReclaimFloor() uint64 {
 	current := c.visibleLogicalViewNoError().generation
-	return c.effectiveRecoveryFloor(current)
+	return c.readerFloor(current)
 }
 
 // returnPrimaryExactEpochLocked resets epoch and either returns it to the
@@ -851,7 +850,7 @@ func (c *Table) recyclePrimaryExactEpochsLocked() {
 
 // takePrimaryExactEpochLocked returns a recycled epoch or allocates one.
 // Steady-state fold cycles run off the pool (a retired epoch recycles as
-// soon as the floor passes, one checkpoint later with no pinned Snapshot),
+// soon as the floor passes, one generation later with no pinned Snapshot),
 // so overlay storage reaches 0 allocs/fold once warm; a fresh allocation
 // happens only under a long-pinned Snapshot, which already pins retired
 // extents by the same documented remedy. Per-index leaf slice capacity is

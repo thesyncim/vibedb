@@ -1539,3 +1539,27 @@ Three fresh processes with the change reopened the same ordered database.
 Each reported zero mallocs and zero allocated bytes across the timed
 40,000 ranges, 40,000 joins and 500 sums with `DENSE_LONG=1`. The counters
 exclude preparation and warm-up. These measurements cover reads only.
+
+### Reusing exact-index buffers between checkpoints
+
+A snapshot keeps the in-memory index it captured. Recovery rebuilds its
+index from disk. Retired buffers can therefore return to the two-slot pool
+once readers have passed their generation, even while the old recovery
+root still protects its pages. This also reduces how often the batch writer
+falls back to a physical split because the pool is exhausted.
+
+On an M4 Max with GOMAXPROCS=2, the dense grouped load inserted 16,384
+rows in 256 transactions. Each run used a fresh database. The harness
+sampled runtime.ReadMemStats around the whole insert loop, including
+argument preparation and transaction control. RSS covers the process.
+
+| Run order | Load | Heap bytes allocated | Allocations | Peak RSS | Table file length |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9e984a49f | 9.54 s | 36,011,328 | 85,290 | 34.0 MiB | 472 KiB |
+| Reader floor | 5.08 s | 9,671,768 | 82,713 | 31.6 MiB | 496 KiB |
+| Reader floor | 4.32 s | 10,847,904 | 82,746 | 32.0 MiB | 496 KiB |
+| 9e984a49f | 9.59 s | 38,625,008 | 85,167 | 33.8 MiB | 472 KiB |
+
+The host was busy. These two pairs show a reduction in allocation volume
+and a 24 KiB increase in table length for this workload. Each journal was
+5 KiB. The table length excludes the catalog and any sparse-file savings.

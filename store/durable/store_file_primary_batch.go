@@ -368,7 +368,7 @@ func (c *Table) stagePrimaryBatchLocked(
 	batch *WriteBatch,
 ) (stagedPrimaryBatch, error) {
 	// Repeated snapshots can seal every batch without advancing the
-	// durable recovery floor. If those folds have exhausted the epoch
+	// reader floor. If those folds have exhausted the epoch
 	// reuse pool, let the next split advance the physical root. A single
 	// continuous append window can still extend its existing lineage.
 	if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained &&

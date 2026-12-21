@@ -101,3 +101,45 @@ func TestEffectiveRecoveryFloorIncludesExactRootBanksAndReaders(t *testing.T) {
 		t.Fatal("clearExactRootRecoveryFloor did not clear protected FileEnd")
 	}
 }
+
+func TestPrimaryEpochReusesOverlayOnlyAfterReadersLeave(t *testing.T) {
+	leases, err := storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{MaxLeases: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Table{leases: leases, readEpochs: storeio.NewReadEpochs()}
+	state := new(fileStoreState)
+	state.root.Generation = 12
+	c.visibleState.Store(state)
+	if err := c.installExactRootRecoveryFloor(5); err != nil {
+		t.Fatal(err)
+	}
+	old := newPrimaryExactEpoch(1)
+	old.ensureOverlayLocked()
+	old.baseGen = 6
+	c.primaryEpochRetired = []retiredPrimaryExactEpoch{{epoch: old, gen: 10}}
+	lease, err := leases.Acquire(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.recyclePrimaryExactEpochsLocked()
+	if old.baseGen != 6 {
+		t.Fatal("snapshot lost its resident index")
+	}
+	reader, ok := c.readEpochs.Enter(9)
+	if !ok {
+		t.Fatal("enter read epoch")
+	}
+	lease.Release()
+	c.recyclePrimaryExactEpochsLocked()
+	if old.baseGen != 6 {
+		t.Fatal("recycled during direct read")
+	}
+	reader.Exit()
+	if got := c.takePrimaryExactEpochLocked(1); got != old || got.baseGen != 0 || !got.overlayAllocated() {
+		t.Fatal("expected a reset epoch with warm overlay")
+	}
+	if got := c.effectiveRecoveryFloor(12); got != 5 {
+		t.Fatalf("disk reclaim floor advanced to %d", got)
+	}
+}
