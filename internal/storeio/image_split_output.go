@@ -18,16 +18,16 @@ func (o *SplitOutput) emit(raw []byte) error {
 	return nil
 }
 
-func (a *packedAppend) flushRecords() error {
+func (a *packedAppend) flushRecords(output *SplitOutput) error {
 	binary.LittleEndian.PutUint32(a.buf[17:], uint32(len(a.buf)-21-len(a.name)))
-	err := a.stream.emit(a.buf)
+	err := output.emit(a.buf)
 	a.buf = a.buf[:0]
 	return err
 }
 
-func (a *packedAppend) streamRecord(raw []byte, off uint64) error {
+func (a *packedAppend) streamRecord(output *SplitOutput, raw []byte, off uint64) error {
 	if len(a.buf) > 0 && len(raw) > cap(a.buf)-len(a.buf) {
-		if err := a.flushRecords(); err != nil {
+		if err := a.flushRecords(output); err != nil {
 			return err
 		}
 	}
@@ -39,18 +39,46 @@ func (a *packedAppend) streamRecord(raw []byte, off uint64) error {
 		copy(a.buf[21:], a.name)
 		if len(raw) > cap(a.buf)-len(a.buf) {
 			binary.LittleEndian.PutUint32(a.buf[17:], uint32(len(raw)))
-			if err := a.stream.emit(a.buf); err != nil {
+			if err := output.emit(a.buf); err != nil {
 				return err
 			}
 			a.buf = a.buf[:0]
-			return a.stream.emit(raw)
+			return output.emit(raw)
 		}
 	}
-	if a.stream.Write == nil {
+	if output.Write == nil {
 		// Measuring needs the same entry boundaries, without a payload copy.
 		a.buf = a.buf[:len(a.buf)+len(raw)]
 	} else {
 		a.buf = append(a.buf, raw...)
 	}
 	return nil
+}
+
+// countImageEntries mirrors streamRecord packing for mixed record sizes.
+// Prefixes determine framing only. Replay validates the payload before
+// publication, including records larger than the read buffer.
+func (s *recoveryRecordStream) countImageEntries(base int64, sector uint32, room, count uint64) (uint64, error) {
+	var entries, free uint64
+	for at := uint64(0); at < s.capacity; {
+		if count == 0 {
+			return 0, ErrJournalGap
+		}
+		n, err := s.imageRecordLength(at, sector, base)
+		if err != nil {
+			return 0, err
+		}
+		count--
+		size := uint64(n)
+		if size > free {
+			entries++
+			free = room
+		}
+		free -= min(free, size)
+		at += size
+	}
+	if count != 0 {
+		return 0, ErrJournalGap
+	}
+	return entries, nil
 }

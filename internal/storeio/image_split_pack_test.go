@@ -558,3 +558,44 @@ func TestSplitSizingAndVerification(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkMixedSplitSizing(b *testing.B) {
+	r, p, _ := imageBatchFixture(b, 1)
+	s := new(ImageSplit)
+	defer s.Close()
+	s.Acknowledge(p)
+	value := make([]byte, 96<<10)
+	for i := 0; i < 64; i++ {
+		size := 1024 * (i % 8)
+		if i%16 == 0 {
+			size = len(value)
+		}
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: value[:size]}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := r.Sync(false); err != nil {
+		b.Fatal(err)
+	}
+	g := r.LiveEndGeneration()
+	s.Capture(r, g)
+	if err := r.Recycle(g+1, false); err != nil {
+		b.Fatal(err)
+	}
+	s.Confirm(r, g+1)
+	var d ImageDelta
+	sink := SplitOutput{Write: func([]byte) error { return nil }}
+	end, err := s.AppendTo(&d, r, "items", p, p, TxnMarkerHeader{}, &sink)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		var measure SplitOutput
+		next, err := s.AppendTo(&d, r, "items", p, p, TxnMarkerHeader{}, &measure)
+		if err != nil || next != end || measure.Size != sink.Size {
+			b.Fatal(next, err, measure.Size, sink.Size)
+		}
+	}
+	b.ReportMetric(float64(sink.Size), "WAL-B/op")
+}

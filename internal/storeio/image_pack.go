@@ -125,7 +125,6 @@ var imageStreams = sync.Pool{New: func() any { return new(imageStream) }}
 // packedAppend keeps the frame length private until all records and
 // boundary positions have been verified. Blocks can span split windows.
 type packedAppend struct {
-	stream         *SplitOutput
 	name           string
 	s              *imageStream
 	out            ImageDelta
@@ -223,20 +222,29 @@ func (r *RecoveryJournal) appendPacked(d *ImageDelta, name string, p RecoveryPos
 
 // Size only the candidate read from the prefix. The normal scanner
 // authenticates the whole record, including its sequence, before use.
-func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, base int64) ([]byte, error) {
+func (s *recoveryRecordStream) imageRecordLength(at uint64, sector uint32, base int64) (int, error) {
 	if s.capacity-at < RecoveryJournalRecordPrefixSize {
-		return nil, ErrJournalGap
+		return 0, ErrJournalGap
 	}
 	if at-s.start+RecoveryJournalRecordPrefixSize > uint64(len(s.buffer)) {
 		if err := s.fillFrom(at, RecoveryJournalRecordPrefixSize, base); err != nil {
-			return nil, err
+			return 0, err
 		}
 	}
 	b := s.buffer[at-s.start:]
 	n, ok := imageRecordSize(b, sector)
 	if !ok || n <= 0 || uint64(n) > min(s.capacity-at, RecoveryJournalMaxCapacityBytes) {
-		return nil, ErrJournalGap
+		return 0, ErrJournalGap
 	}
+	return n, nil
+}
+
+func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, base int64) ([]byte, error) {
+	n, err := s.imageRecordLength(at, sector, base)
+	if err != nil {
+		return nil, err
+	}
+	b := s.buffer[at-s.start:]
 	if n > len(b) {
 		if err := s.fillFrom(at, n, base); err != nil {
 			return nil, err

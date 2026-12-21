@@ -598,7 +598,6 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 		packed.s = imageStreams.Get().(*imageStream)
 		defer imageStreams.Put(packed.s)
 		packed.out = frame
-		packed.stream = output
 		packed.name = name
 	} else if n > RecoveryJournalMaxCapacityBytes {
 		return dst, ErrImageOverflow
@@ -666,7 +665,7 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 			if s.file == nil {
 				memory = s.raw[at:stop]
 			}
-			err = packed.splitWindow(nil, s.file, int64(s.head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
+			err = packed.splitWindow(output, nil, s.file, int64(s.head+at), memory, stop-at, p.Generation, limit, &dst, &bindings)
 		} else {
 			err = appendImageBatches(data[at:stop], p.Generation, limit, &dst, &bindings)
 		}
@@ -690,7 +689,7 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 		return dst, ErrJournalGap
 	}
 	if packed.s != nil {
-		if err = packed.splitWindow(r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
+		if err = packed.splitWindow(output, r.file, nil, int64(p.FileOffset()), nil, int(n)-retained, p.Generation, end, &dst, &bindings); err != nil {
 			return dst, err
 		}
 		if output != nil {
@@ -706,15 +705,19 @@ func (s *ImageSplit) AppendTo(d *ImageDelta, r *RecoveryJournal, name string, p,
 
 // splitWindow translates one record at a time in private read scratch.
 // In-memory retention must remain byte-identical for a retry.
-func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
+func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *spill.Scratch, base int64, memory []byte, length int, source uint64, end RecoveryPosition, dst *RecoveryPosition, b *splitBindings) error {
+	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.s.read[:0]}
+	if file == nil && scratch == nil {
+		stream.buffer = memory
+	}
 	individual := false
-	if a.stream != nil && length > 0 {
+	if output != nil && length > 0 {
 		growth := ImageDelta(a.s.raw[:0])
 		if err := dst.growImage(&growth, a.name, uint64(length)); err != nil {
 			return err
 		}
 		if len(growth) > 0 {
-			if err := a.stream.emit(growth); err != nil {
+			if err := output.emit(growth); err != nil {
 				return err
 			}
 		}
@@ -740,18 +743,21 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 			case n > count*(room/2):
 				entries, individual = count, true
 			}
-			if entries != 0 && a.stream.Write == nil {
-				a.stream.Size += uint64(length) + entries*header
+			if output.Write == nil {
+				if entries == 0 {
+					var err error
+					entries, err = stream.countImageEntries(base, dst.Header.SectorSize, room, count)
+					if err != nil {
+						return err
+					}
+				}
+				output.Size += uint64(length) + entries*header
 				dst.Offset += uint64(length)
 				dst.Generation += count
 				dst.Sequence = end.Sequence
 				return nil
 			}
 		}
-	}
-	stream := recoveryRecordStream{file: file, scratch: scratch, capacity: uint64(length), buffer: a.s.read[:0]}
-	if file == nil && scratch == nil {
-		stream.buffer = memory
 	}
 	for at := uint64(0); at < stream.capacity; {
 		raw, err := stream.imageRecord(at, dst.Header.SectorSize, base)
@@ -769,10 +775,10 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 		if err = appendImageBatches(raw, source, limit, dst, b); err != nil {
 			return err
 		}
-		if a.stream != nil {
-			err = a.streamRecord(raw, dst.FileOffset()-uint64(len(raw)))
+		if output != nil {
+			err = a.streamRecord(output, raw, dst.FileOffset()-uint64(len(raw)))
 			if err == nil && individual && len(a.buf) != 0 {
-				err = a.flushRecords()
+				err = a.flushRecords(output)
 			}
 		} else {
 			err = a.write(raw)
@@ -786,8 +792,8 @@ func (a *packedAppend) splitWindow(file *os.File, scratch *spill.Scratch, base i
 	if dst.Sequence != end.Sequence || source != end.Generation {
 		return ErrJournalGap
 	}
-	if a.stream != nil && len(a.buf) > 0 {
-		return a.flushRecords()
+	if output != nil && len(a.buf) > 0 {
+		return a.flushRecords(output)
 	}
 	return nil
 }

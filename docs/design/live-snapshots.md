@@ -556,7 +556,9 @@ private until the complete frame succeeds.
 Without transaction decisions, the publisher can size a window from its
 byte and record counts if it fits one block, every record occupies one
 sector, or records average more than half a block of usable space. Wide
-windows use one entry per record. Other windows require a sizing scan.
+windows use one entry per record. For mixed sizes the publisher
+reads record lengths from their prefixes to count entries. Sizing uses
+the same 64 KiB read buffer even when a record exceeds that size.
 The publisher verifies every record during replay before publishing the frame.
 
 For splits with decisions, the publisher measures the entries and rewrites
