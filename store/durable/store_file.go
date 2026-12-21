@@ -310,6 +310,7 @@ type Table struct {
 	structuralExactOld      map[storeio.BucketID]*structuralBucketContribution
 	structuralExactOldReady bool
 	structuralScratch       *structuralPostingScratch
+	structuralExactStream   *exactStreamScratch
 	readFile                *os.File
 	writeFile               *os.File
 	directRead              bool

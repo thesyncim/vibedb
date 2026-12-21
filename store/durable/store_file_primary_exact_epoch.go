@@ -1443,66 +1443,34 @@ func (c *Table) foldDirtyIndex(
 			entryIdx: entryIdx, term: term,
 			routeHash: storeio.IndexTermRouteHash(c.storeID, term),
 			overlayLo: lo, overlayHi: len(overlaySlab),
-			homeLeaf: -1, pieceLo: -1, pieceHi: -1,
 		}
-		if len(leaves) != 0 {
-			plan.homeLeaf = primaryExactLeafAt(leaves, term, 0)
-			scan := plan.homeLeaf
-			if scan < 0 {
-				scan = 0
-			}
-			for at := scan; at < len(leaves) && at <= scan+1; at++ {
-				if bytes.Equal(leaves[at].firstKey, term) {
-					plan.pieceLo = at
-					break
-				}
-			}
-			if plan.pieceLo >= 0 {
-				plan.pieceHi = plan.pieceLo
-				for plan.pieceHi < len(leaves) &&
-					bytes.Equal(leaves[plan.pieceHi].firstKey, term) {
-					plan.pieceHi++
-				}
-				plan.giantBefore = leaves[plan.pieceLo].piece
-			}
-		}
-		baseCount, err := c.foldBaseTermPostingCount(leaves, &plan)
-		if err != nil {
+		if err := c.classifyFoldPlan(leaves, &plan, overlaySlab, budget); err != nil {
 			return nil, err
 		}
-		mergedCount := baseCount
-		for at := plan.overlayLo; at < plan.overlayHi; at++ {
-			baseBits, bitsErr := c.foldBaseTermTileBits(
-				leaves, &plan, overlaySlab[at].tileID,
-			)
-			if bitsErr != nil {
-				return nil, bitsErr
-			}
-			if baseBits != 0 && overlaySlab[at].bits == 0 {
-				mergedCount--
-			} else if baseBits == 0 && overlaySlab[at].bits != 0 {
-				mergedCount++
-				plan.newPostings++
-			}
-		}
-		plan.presentNow = mergedCount > 0
-		plan.giantNow = storeio.IndexTermLeafGiant(
-			storeio.IndexTermLeafEstimateChunk0TermBytes(
-				len(term), mergedCount,
-			), budget,
-		)
-		plan.stripePatch = plan.giantBefore && plan.giantNow
 		plans = append(plans, plan)
 	}
 	c.foldTileScratch = overlaySlab
 	c.foldPlanScratch = plans
 	defer clear(plans)
+	return c.foldDirtyPlans(fresh, leaves, plans, overlaySlab, budget, out)
+}
 
+// foldDirtyPlans splices one physical index from its classified touched
+// terms: plans in ascending term order, each naming its absolute overlay
+// tiles in overlaySlab (ascending tile order; zero bits remove the posting).
+func (c *Table) foldDirtyPlans(
+	fresh *primaryExactEpoch,
+	leaves []primaryExactLeaf,
+	plans []primaryExactFoldPlan,
+	overlaySlab []primaryExactProbeTile,
+	budget int,
+	out []primaryExactLeaf,
+) ([]primaryExactLeaf, error) {
 	if len(leaves) == 0 {
 		// Empty base: the whole index is one dirty run built from overlay
 		// content alone.
 		return c.foldRebuildRange(
-			epoch, fresh, leaves, 0, 0, plans, overlaySlab, budget, out,
+			fresh, leaves, 0, 0, plans, overlaySlab, budget, out,
 		)
 	}
 
@@ -1555,9 +1523,17 @@ func (c *Table) foldDirtyIndex(
 	}
 
 	// Splice: walk runs in order; carry clean runs (patching still-giant
-	// touched stripes in place), re-cut dirty ones.
-	for runAt := range runs {
+	// touched stripes in place), re-cut dirty ones. Consecutive dirty runs
+	// re-cut as one range: the wall between them may have fallen, and the
+	// cutter must then continue the left run's last leaf into the right
+	// run's terms exactly as a cut of the whole content would.
+	for runAt := 0; runAt < len(runs); runAt++ {
 		runStart := runs[runAt]
+		if dirty[runAt] {
+			for runAt+1 < len(runs) && dirty[runAt+1] {
+				runAt++
+			}
+		}
 		runEnd := len(leaves)
 		if runAt+1 < len(runs) {
 			runEnd = runs[runAt+1]
@@ -1565,7 +1541,7 @@ func (c *Table) foldDirtyIndex(
 		if !dirty[runAt] {
 			var err error
 			out, err = c.foldCarryRun(
-				epoch, fresh, leaves, runStart, runEnd, plans, overlaySlab,
+				fresh, leaves, runStart, runEnd, plans, overlaySlab,
 				budget, out,
 			)
 			if err != nil {
@@ -1575,7 +1551,7 @@ func (c *Table) foldDirtyIndex(
 		}
 		var err error
 		out, err = c.foldRebuildRange(
-			epoch, fresh, leaves, runStart, runEnd, plans, overlaySlab,
+			fresh, leaves, runStart, runEnd, plans, overlaySlab,
 			budget, out,
 		)
 		if err != nil {
@@ -1583,6 +1559,65 @@ func (c *Table) foldDirtyIndex(
 		}
 	}
 	return out, nil
+}
+
+// classifyFoldPlan locates plan's term in the fold base and derives its
+// merged posting count and giant status. plan.term, routeHash and the overlay
+// range must be set.
+func (c *Table) classifyFoldPlan(
+	leaves []primaryExactLeaf, plan *primaryExactFoldPlan,
+	overlaySlab []primaryExactProbeTile, budget int,
+) error {
+	plan.homeLeaf, plan.pieceLo, plan.pieceHi = -1, -1, -1
+	term := plan.term
+	if len(leaves) != 0 {
+		plan.homeLeaf = primaryExactLeafAt(leaves, term, 0)
+		scan := plan.homeLeaf
+		if scan < 0 {
+			scan = 0
+		}
+		for at := scan; at < len(leaves) && at <= scan+1; at++ {
+			if bytes.Equal(leaves[at].firstKey, term) {
+				plan.pieceLo = at
+				break
+			}
+		}
+		if plan.pieceLo >= 0 {
+			plan.pieceHi = plan.pieceLo
+			for plan.pieceHi < len(leaves) &&
+				bytes.Equal(leaves[plan.pieceHi].firstKey, term) {
+				plan.pieceHi++
+			}
+			plan.giantBefore = leaves[plan.pieceLo].piece
+		}
+	}
+	baseCount, err := c.foldBaseTermPostingCount(leaves, plan)
+	if err != nil {
+		return err
+	}
+	mergedCount := baseCount
+	for at := plan.overlayLo; at < plan.overlayHi; at++ {
+		baseBits, bitsErr := c.foldBaseTermTileBits(
+			leaves, plan, overlaySlab[at].tileID,
+		)
+		if bitsErr != nil {
+			return bitsErr
+		}
+		if baseBits != 0 && overlaySlab[at].bits == 0 {
+			mergedCount--
+		} else if baseBits == 0 && overlaySlab[at].bits != 0 {
+			mergedCount++
+			plan.newPostings++
+		}
+	}
+	plan.presentNow = mergedCount > 0
+	plan.giantNow = storeio.IndexTermLeafGiant(
+		storeio.IndexTermLeafEstimateChunk0TermBytes(
+			len(term), mergedCount,
+		), budget,
+	)
+	plan.stripePatch = plan.giantBefore && plan.giantNow
+	return nil
 }
 
 // foldBaseTermPostingCount counts the term's base tile-postings: the sum of
@@ -1664,7 +1699,7 @@ func (c *Table) foldBaseTermTileBits(
 // keep their encoded bytes and durable refs; only rebuilt stripe pieces are
 // fresh.
 func (c *Table) foldCarryRun(
-	epoch, fresh *primaryExactEpoch,
+	fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
 	runStart, runEnd int,
 	plans []primaryExactFoldPlan,
@@ -1685,7 +1720,7 @@ func (c *Table) foldCarryRun(
 		}
 		var err error
 		out, err = c.foldPatchGiantTerm(
-			epoch, fresh, leaves, plan, overlaySlab, budget, out,
+			fresh, leaves, plan, overlaySlab, budget, out,
 		)
 		if err != nil {
 			return nil, err
@@ -1716,7 +1751,7 @@ func foldStripePlanFor(
 // and re-cut through the same rule-2/rule-3 path the full cutter uses, so
 // the piece set matches a from-scratch cut of the merged term byte for byte.
 func (c *Table) foldPatchGiantTerm(
-	epoch, fresh *primaryExactEpoch,
+	fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
 	plan *primaryExactFoldPlan,
 	overlaySlab []primaryExactProbeTile,
@@ -1869,7 +1904,7 @@ func (c *Table) foldPatchGiantTerm(
 // [runStart, runEnd) merged with every touched term in the run's key range,
 // streamed through the shared cutter and encoded fresh.
 func (c *Table) foldRebuildRange(
-	epoch, fresh *primaryExactEpoch,
+	fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
 	runStart, runEnd int,
 	plans []primaryExactFoldPlan,

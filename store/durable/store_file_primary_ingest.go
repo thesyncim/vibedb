@@ -36,9 +36,18 @@ import (
 // between: every published generation holds a prefix of the run, and replay
 // is an upsert.
 //
-// Tables with exact or full-text indexes, columnar tables, opaque checkpoint
-// group members and tables whose leaves keep 256-slot geometry are refused
-// with ErrIngestUnsupported; their callers use Update.
+// Exact (secondary and unique) indexes are maintained in the same generation
+// as the leaves: a step captures the old contribution of every leaf it
+// rewrites or moves and the new one of every leaf it writes, and the
+// structural commit splices the sorted difference into the term leaves
+// (store_file_primary_ingest_index.go). An indexed table keeps 256-slot leaf
+// geometry, so its output leaves hold at most 256 rows. Uniqueness is the
+// caller's contract: the run's final image must satisfy every unique index,
+// as a staged commit's validated write set does; intermediate generations of
+// one call may hold a value on two keys while it moves between them.
+//
+// Tables with full-text indexes, columnar tables and opaque checkpoint group
+// members are refused with ErrIngestUnsupported; their callers use Update.
 
 // IngestSource yields the mutations of a sorted run in strictly ascending key
 // order. key and value are borrowed only until the next call.
@@ -131,6 +140,9 @@ type ingestWorkspace struct {
 	arena   []byte
 	records []storeio.CommonPrimaryLeafRecord
 	hint    int
+	// rows is the most rows one output leaf holds: 256 when the table keeps
+	// stable posting slots.
+	rows int
 
 	// Per step.
 	final      []storeio.SegmentedTabletRouterLeaf
@@ -181,8 +193,7 @@ func (c *Table) ingestSupportedLocked() error {
 	}
 	switch {
 	case c.isColumnar(), c.checkpointGroup.Load() != nil,
-		primarySlotGeometryMaintained(state.root), c.primaryExactActive(),
-		len(c.options.uniqueIndexIDs) != 0,
+		state.root.Options&storeio.StateOptionTinIndexes != 0,
 		c.options.PageSize != 4096,
 		c.options.MaxPageSize < storeio.CommonPrimaryLeafMaxExtentBytes:
 		return ErrIngestUnsupported
@@ -218,6 +229,14 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		c.ingest = ws
 	}
 	ws.reset(src)
+	if primarySlotGeometryMaintained(c.state.Load().root) {
+		ws.rows = storeio.CommonPrimaryLeafWideSlots
+	}
+	if c.primaryExactActive() {
+		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+			return IngestStats{}, err
+		}
+	}
 	defer func() { ws.src = nil }()
 	if err := c.ingestAdvance(ws, true); err != nil {
 		return ws.stats, err
@@ -310,6 +329,7 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
 	ws.hint = 0
 	ws.limit = ingestTabletLeafLimit
+	ws.rows = storeio.CompactPrimaryStripeMaxRows
 }
 
 // ingestAdvance reads the next source row into head, validating and
@@ -409,6 +429,9 @@ func (c *Table) ingestStep(ws *ingestWorkspace) error {
 		) {
 			ws.tx = tx
 			defer func() { ws.tx = nil }()
+			// Every bucket this step rewrites captures its old
+			// contribution; every other bucket it writes is new.
+			c.structuralExactOldReady = c.primaryExactActive()
 			if err := c.ingestStage(ws, path.directLeaf, current, start, tabletUpper); err != nil {
 				return nil, nil, nil, err
 			}
@@ -542,7 +565,7 @@ func (c *Table) ingestLeaf(
 	// key. A full leaf whose range only receives rows past its last key is
 	// kept, and the rows start new leaves after it.
 	carried := len(ws.spans) != 0
-	full := rows*2 >= storeio.CompactPrimaryStripeMaxRows ||
+	full := rows*2 >= ws.rows ||
 		leaf.ref.Length >= ingestFullLeafBytes
 	if carried || rows != 0 && full && bytes.Compare(ws.headKey, maxKey) > 0 {
 		lease.Release()
@@ -550,6 +573,19 @@ func (c *Table) ingestLeaf(
 		ws.prevMax = append(ws.prevMax[:0], maxKey...)
 		ws.nextFence, ws.firstOut = nil, false
 		return c.ingestAppendRange(ws, upper)
+	}
+	bounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd: ws.state.fileEnd, NextLogicalID: ws.state.root.NextLogicalID,
+		AllocationQuantum: uint32(c.options.PageSize),
+	}
+	if c.primaryExactActive() {
+		// The leaf's postings leave with it; the first output leaf, which
+		// takes over its identity, contributes the new ones.
+		if err := c.captureStructuralOldLocked(leaf.bucket, lease.Page(), bounds); err != nil {
+			lease.Release()
+			return false, err
+		}
+		c.recordStructuralRemovedBucketLocked(leaf.bucket)
 	}
 	old, err := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
 	lease.Release()
@@ -563,10 +599,6 @@ func (c *Table) ingestLeaf(
 	ws.nextFence, ws.firstOut = leaf.fence, true
 	if tabletFirst {
 		ws.nextFence = nil
-	}
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd: ws.state.fileEnd, NextLogicalID: ws.state.root.NextLogicalID,
-		AllocationQuantum: uint32(c.options.PageSize),
 	}
 	oi := 0
 	for {
@@ -726,11 +758,11 @@ func (ws *ingestWorkspace) windowBytes() int {
 // final is set.
 func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 	for len(ws.spans) != 0 {
-		if !final && len(ws.spans) < storeio.CompactPrimaryStripeMaxRows &&
+		if !final && len(ws.spans) < ws.rows &&
 			(ws.windowBytes() < 4*storeio.CommonPrimaryLeafMaxExtentBytes || len(ws.spans) < ws.probeAt) {
 			return nil
 		}
-		window := min(len(ws.spans), storeio.CompactPrimaryStripeMaxRows)
+		window := min(len(ws.spans), ws.rows)
 		ws.records = ws.records[:0]
 		for i := range window {
 			s := ws.spans[i]
@@ -747,7 +779,7 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 		if err != nil {
 			return err
 		}
-		if n == window && !final && window < storeio.CompactPrimaryStripeMaxRows {
+		if n == window && !final && window < ws.rows {
 			// Everything fits: wait for more rows unless the window is
 			// already as large as a leaf can be.
 			if ws.windowBytes() < 16*storeio.CommonPrimaryLeafMaxExtentBytes {
@@ -887,6 +919,12 @@ func (c *Table) ingestEncode(ws *ingestWorkspace, bucket storeio.BucketID, rows 
 		if err != nil {
 			return storeio.PageRef{}, err
 		}
+		if err := c.accumulateStructuralLeafLocked(bucket, image, storeio.CommonPrimaryLeafBounds{
+			FileEnd: ws.tx.FileEnd(), NextLogicalID: ws.tx.NextLogicalID(),
+			AllocationQuantum: uint32(c.options.PageSize),
+		}); err != nil {
+			return storeio.PageRef{}, err
+		}
 		logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
 		if !ok {
 			return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafCorrupt
@@ -901,7 +939,7 @@ func (c *Table) ingestEncode(ws *ingestWorkspace, bucket storeio.BucketID, rows 
 		}
 		return page.Ref(), nil
 	}
-	ref, err := c.encodeStructuralLeafExact(ws.tx, ws.generation, bucket, rows, false)
+	ref, err := c.encodeStructuralLeafExact(ws.tx, ws.generation, bucket, rows, true)
 	if err != nil && !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 		return storeio.PageRef{}, fmt.Errorf("vibedb: ingest leaf: %w", err)
 	}
@@ -973,6 +1011,19 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 					if err != nil {
 						return nil, nil, nil, err
 					}
+					bounds := storeio.CommonPrimaryLeafBounds{
+						FileEnd: tx.FileEnd(), NextLogicalID: tx.NextLogicalID(),
+						AllocationQuantum: uint32(c.options.PageSize),
+					}
+					if c.primaryExactActive() {
+						// Postings name the bucket: they move with the leaf.
+						if err := c.captureStructuralOldLocked(source.bucket, lease.Page(), bounds); err != nil {
+							lease.Release()
+							return nil, nil, nil, err
+						}
+						c.recordStructuralRemovedBucketLocked(source.bucket)
+						c.structuralExactOldReady = true
+					}
 					page, err := tx.Allocate(storeio.PagePrimaryLeaf, source.ref.Length, logicalID)
 					if err == nil {
 						_, err = storeio.RebucketCompactPrimaryLeaf(
@@ -980,6 +1031,9 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 						)
 					}
 					lease.Release()
+					if err == nil {
+						err = c.accumulateStructuralLeafLocked(storeio.BucketID(bucketU), page.Bytes(), bounds)
+					}
 					if err == nil {
 						err = page.Stage()
 					}

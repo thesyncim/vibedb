@@ -3,6 +3,7 @@ package durable
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -253,22 +254,154 @@ func TestIngestSortedRejectsDisorder(t *testing.T) {
 	}
 }
 
-func TestIngestSortedRefusesIndexedTables(t *testing.T) {
+func ingestIndexedOptions() Options {
 	options := ingestTestOptions()
-	options.Indexes = []store.IndexDefinition{{Name: "v", Paths: []string{"/v"}}}
-	coll, file, _ := newIngestTable(t, options)
-	defer file.Close()
-	defer coll.Close()
-	if coll.CanIngestSorted() {
-		t.Fatal("indexed table accepted ingest")
+	options.Indexes = []store.IndexDefinition{
+		{Name: "i", Paths: []string{"/i"}, Unique: true},
+		{Name: "p", Paths: []string{"/p"}},
+		{Name: "g", Paths: []string{"/g"}},
 	}
-	if _, err := coll.IngestSorted(&sliceIngestSource{}); !errors.Is(err, ErrIngestUnsupported) {
-		t.Fatalf("err = %v", err)
+	return options
+}
+
+// ingestIndexedValue carries a unique /i, a near-unique /p and a /g shared by
+// many rows, so one term spans many tiles.
+func ingestIndexedValue(r *rand.Rand, i, u, width int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"g":%d,"i":%d,"p":"`, i%7, u)
+	for b.Len() < width {
+		b.WriteByte(byte('a' + r.Intn(26)))
+	}
+	b.WriteString(`"}`)
+	return b.String()
+}
+
+// TestIngestSortedIndexed ingests into a table with unique and secondary
+// indexes: inserts, replacements that change indexed values, deletes,
+// appends, tablet moves, and a unique value that moves between keys across
+// steps. After every run the resident index must be byte-identical to a
+// rebuild from the graph, with no structural rebuild taken.
+func TestIngestSortedIndexed(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		leaves, move, limit int
+		window              bool
+	}{
+		{name: "default"},
+		{name: "small-steps", leaves: 3, move: 2, limit: 6},
+		{name: "small-steps-nomove", leaves: 3, move: 2, limit: 1000},
+		{name: "redo-owned-small-steps", leaves: 2, move: 3, limit: 5, window: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.leaves != 0 {
+				defer func(a, b, c int) {
+					ingestLeavesPerGeneration, ingestMoveLeavesPerGeneration, ingestTabletLeafLimit = a, b, c
+				}(ingestLeavesPerGeneration, ingestMoveLeavesPerGeneration, ingestTabletLeafLimit)
+				ingestLeavesPerGeneration, ingestMoveLeavesPerGeneration, ingestTabletLeafLimit = tc.leaves, tc.move, tc.limit
+			}
+			options := ingestIndexedOptions()
+			coll, file, _ := newIngestTable(t, options)
+			defer file.Close()
+			if !coll.CanIngestSorted() {
+				t.Fatal("indexed table refuses ingest")
+			}
+			r := rand.New(rand.NewSource(5))
+			model := map[string]string{}
+			// unique[k] is the /i value of key k; a fresh value per write
+			// keeps /i unique.
+			next := 1
+			for i := 0; i < 2000; i += 2 {
+				v := ingestIndexedValue(r, i, next, 120)
+				next++
+				if _, err := coll.Put([]byte(ingestKey(i)), []byte(v)); err != nil {
+					t.Fatal(err)
+				}
+				model[ingestKey(i)] = v
+			}
+			if tc.window {
+				if err := coll.BeginRedoOwned(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rebuilds := coll.primaryExactStructuralRebuilds.Load()
+			var moved uint64
+			for round, shape := range []struct{ span, n, width int }{
+				{4000, 1800, 150}, {4000, 2500, 260}, {15000, 5000, 90}, {15000, 2500, 150},
+			} {
+				keys := map[int]bool{}
+				for len(keys) < shape.n {
+					keys[r.Intn(shape.span)] = true
+				}
+				order := make([]int, 0, len(keys))
+				for k := range keys {
+					order = append(order, k)
+				}
+				slices.Sort(order)
+				var rows []ingestRow
+				for _, k := range order {
+					key := ingestKey(k)
+					if _, ok := model[key]; ok && r.Intn(4) == 0 {
+						rows = append(rows, ingestRow{key: key, remove: true})
+						delete(model, key)
+						continue
+					}
+					v := ingestIndexedValue(r, k, next, shape.width)
+					next++
+					rows = append(rows, ingestRow{key: key, value: v})
+					model[key] = v
+				}
+				stats, err := coll.IngestSorted(&sliceIngestSource{rows: rows})
+				if err != nil {
+					t.Fatalf("round %d: %v", round, err)
+				}
+				moved += stats.LeavesMoved
+				checkIngestContent(t, coll, model)
+				assertFoldMatchesRebuild(t, coll, fmt.Sprintf("round %d", round))
+			}
+			// Move one unique value from the last key to the first: the
+			// first step frees nothing yet holds the value twice until the
+			// last step rewrites the donor.
+			keys := slices.Sorted(maps.Keys(model))
+			first, last := keys[0], keys[len(keys)-1]
+			donor := model[last]
+			model[first] = donor
+			model[last] = ingestIndexedValue(r, 1, next, 100)
+			swap := []ingestRow{{key: first, value: donor}, {key: last, value: model[last]}}
+			if _, err := coll.IngestSorted(&sliceIngestSource{rows: swap}); err != nil {
+				t.Fatalf("swap: %v", err)
+			}
+			checkIngestContent(t, coll, model)
+			assertFoldMatchesRebuild(t, coll, "swap")
+			if got := coll.primaryExactStructuralRebuilds.Load(); got != rebuilds {
+				t.Fatalf("ingest took %d structural index rebuilds", got-rebuilds)
+			}
+			if tc.leaves != 0 && tc.limit < 100 && moved == 0 {
+				t.Fatal("small steps never moved a tablet suffix")
+			}
+			if tc.window {
+				if err := coll.EndRedoOwned(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := coll.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if report, err := Verify(file); err != nil {
+				t.Fatalf("verify: %v %+v", err, report)
+			}
+			reopened, err := Open(file, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			checkIngestContent(t, reopened, model)
+			assertFoldMatchesRebuild(t, reopened, "reopened")
+		})
 	}
 }
 
 // ingestCrashGroups is a crash workload: each group is one sorted run.
-func ingestCrashGroups() ([][]ingestRow, []map[string]string) {
+func ingestCrashGroups(inline bool) ([][]ingestRow, []map[string]string) {
 	r := rand.New(rand.NewSource(11))
 	model := map[string]string{}
 	var groups [][]ingestRow
@@ -277,6 +410,9 @@ func ingestCrashGroups() ([][]ingestRow, []map[string]string) {
 		{400, 120, 200, 0}, {400, 150, 300, 6}, {900, 200, 120, 0},
 	} {
 		_ = g
+		if inline {
+			shape.wide = 0
+		}
 		rows := buildIngestRun(r, model, shape.span, shape.n, shape.width, shape.wide)
 		groups = append(groups, rows)
 	}
@@ -288,6 +424,13 @@ func ingestCrashGroups() ([][]ingestRow, []map[string]string) {
 // ingest at every write point. Each reopen must hold the content after a
 // whole prefix of the run, never a torn or mixed state, or fail closed.
 func TestIngestSortedCrashSweep(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testIngestSortedCrashSweep(t, false) })
+	// An indexed table publishes its term leaves in the same generations:
+	// every recovered image's index must match its graph.
+	t.Run("indexed", func(t *testing.T) { testIngestSortedCrashSweep(t, true) })
+}
+
+func testIngestSortedCrashSweep(t *testing.T, indexed bool) {
 	defer func(a, b, c int) {
 		ingestLeavesPerGeneration, ingestMoveLeavesPerGeneration, ingestTabletLeafLimit = a, b, c
 	}(ingestLeavesPerGeneration, ingestMoveLeavesPerGeneration, ingestTabletLeafLimit)
@@ -297,7 +440,17 @@ func TestIngestSortedCrashSweep(t *testing.T) {
 	options.CommitCoalesce = 0
 	options.MaxRetiredExtents = 4096
 	options.MaxSnapshotLeases = 64
-	groups, _ := ingestCrashGroups()
+	if indexed {
+		options.Indexes = []store.IndexDefinition{
+			{Name: "i", Paths: []string{"/i"}, Unique: true},
+			{Name: "p", Paths: []string{"/p"}},
+		}
+		journalCrashRecoveredCheck = func(t *testing.T, coll *Table, label string) {
+			assertFoldMatchesRebuild(t, coll, label)
+		}
+		defer func() { journalCrashRecoveredCheck = nil }()
+	}
+	groups, _ := ingestCrashGroups(indexed)
 	// Every row prefix of every group is a legal recovered state.
 	var states []map[string]string
 	covers := []int{0}

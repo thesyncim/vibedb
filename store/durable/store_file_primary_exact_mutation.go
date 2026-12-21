@@ -1602,6 +1602,15 @@ func (c *Table) prepareStructuralExactLocked(
 		} else if ok {
 			return prepared, nil
 		}
+		// Too large for the overlay window: splice the captured diff
+		// straight into the fold.
+		if prepared, ok, err := c.prepareStructuralExactStreamLocked(
+			generation,
+		); err != nil {
+			return primaryExactPrepared{}, err
+		} else if ok {
+			return prepared, nil
+		}
 	}
 	c.primaryExactStructuralRebuilds.Add(1)
 	affected := make(map[storeio.BucketID]bool)
