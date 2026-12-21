@@ -1,0 +1,752 @@
+// Package colwire is the cluster's columnar result batch format: the bytes a
+// shard sends the gateway for SQL result rows and that exchange producers send
+// their consumers.
+//
+// A batch is self-delimiting and carries no column names; a stream sends its
+// schema once. Each column picks its encodings per batch from what it holds,
+// so a column the SQL layer types as JSON still travels as packed integers
+// when every value in the batch is an integer.
+//
+// Layout (integers little-endian, varints as encoding/binary):
+//
+//	batch   = u32 body length, u32 CRC-32C of body, body
+//	body    = uvarint rows, uvarint columns, column*
+//	column  = u8 shape, [null bitmap], [kind vector], value set per kind
+//	shape   = bits 0-1 null mode (0 none, 1 bitmap, 2 all null),
+//	          bits 2-7 mask of the value kinds present among non-null rows
+//	bitmap  = ceil(rows/8) bytes, bit r set when row r is NULL
+//	kinds   = vector over non-null rows, present only when the mask has two
+//	          or more kinds
+//
+// Value sets, each over the rows of that kind in row order:
+//
+//	bool    = vector of 0/1
+//	int     = vector of values
+//	decimal = vector of scales, vector of mantissas: value mantissa/10^scale,
+//	          spelled with exactly scale fraction digits
+//	string  = u8 mode, then
+//	          plain:    vector of lengths, section '"' s0 '"' s1 '"' ... '"'
+//	          dict:     uvarint size, vector of entry lengths, entry section
+//	                    laid out as plain, vector of codes
+//	          template: u8 length, template bytes, u8 chunk count, then per
+//	                    chunk u8 digit count and vector of chunk values
+//	spelled = vector of lengths, section of JSON spellings (numbers and
+//	          strings the typed sets cannot hold exactly)
+//	json    = vector of lengths, section of JSON object/array values
+//
+//	vector  = u8 mode, then FOR (varint base, u8 width, packed offsets),
+//	          delta (varint first, varint min step, u8 width, packed steps),
+//	          or RLE (uvarint runs, plain vector of values, plain vector of
+//	          run lengths minus one)
+//	section = u8 mode (0 stored, 1 LZ4), uvarint length, [uvarint stored
+//	          length], bytes
+//
+// Plain strings keep one quote between neighbours, so every string's exact
+// JSON spelling, quotes included, is a view of the received buffer. Template
+// strings hold fixed-pattern values such as ISO timestamps: the bytes common
+// to every value once, and the digit positions as integers.
+package colwire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"hash/maphash"
+	"math/bits"
+
+	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/query"
+)
+
+// Value kinds; a kind's mask bit is 1<<kind.
+const (
+	kindBool = iota
+	kindInt
+	kindDecimal
+	kindString
+	kindSpelled
+	kindJSON
+	kindCount
+)
+
+const (
+	nullNone   = 0
+	nullBitmap = 1
+	nullAll    = 2
+
+	strPlain    = 0
+	strDict     = 1
+	strTemplate = 2
+
+	sectionStored = 0
+	sectionLZ4    = 1
+
+	// maxDecimalDigits keeps every decimal mantissa below 2^53, where
+	// mantissa/10^scale is the correctly rounded float64 of its spelling.
+	maxDecimalDigits = 16
+	maxDecimalScale  = 22
+	maxTemplateLen   = 255
+	templateChunk    = 18
+	lz4MinSection    = 256
+)
+
+// ErrCorrupt reports a batch that does not follow the format.
+var ErrCorrupt = errors.New("colwire: malformed batch")
+
+// JSONCodec maps object and array cells to the bytes their column carries and
+// back. A nil codec keeps each value's exact JSON spelling.
+type JSONCodec interface {
+	AppendWire(dst []byte, cell query.Cell) []byte
+	Cell(wire []byte) (query.Cell, error)
+}
+
+// Options selects optional encodings.
+type Options struct {
+	// LZ4 compresses a string, spelled, or JSON section of at least 256 bytes
+	// when that saves an eighth of it. It trades encode time for bytes.
+	LZ4 bool
+	// JSON encodes object and array values; nil keeps their JSON spelling.
+	JSON JSONCodec
+}
+
+type colBuilder struct {
+	nulls     []uint64
+	nullCount int
+	mask      uint8
+	kinds     []uint8 // per non-null row, only once two kinds appear
+	nonNull   int
+	bools     []int64
+	ints      []int64
+	scales    []int64
+	mantissas []int64
+	strLens   []int64
+	strData   []byte // '"' s0 '"' s1 '"' ...
+	strMinLen int
+	strMaxLen int
+	spellLens []int64
+	spellData []byte
+	jsonLens  []int64
+	jsonData  []byte
+}
+
+// note records one non-null value of kind k. The per-row kind vector exists
+// only once a second kind appears.
+func (b *colBuilder) note(k uint8) {
+	if b.mask == 1<<k {
+		b.nonNull++
+		return
+	}
+	b.noteSlow(k)
+}
+
+func (b *colBuilder) noteSlow(k uint8) {
+	if b.mask == 0 {
+		b.mask = 1 << k
+		b.nonNull = 1
+		return
+	}
+	if bits.OnesCount8(b.mask) == 1 {
+		single := uint8(bits.TrailingZeros8(b.mask))
+		b.kinds = b.kinds[:0]
+		for range b.nonNull {
+			b.kinds = append(b.kinds, single)
+		}
+	}
+	b.kinds = append(b.kinds, k)
+	b.mask |= 1 << k
+	b.nonNull++
+}
+
+func (b *colBuilder) reset() {
+	b.nonNull = 0
+	clear(b.nulls)
+	b.nullCount = 0
+	b.mask = 0
+	b.kinds = b.kinds[:0]
+	b.bools = b.bools[:0]
+	b.ints = b.ints[:0]
+	b.scales = b.scales[:0]
+	b.mantissas = b.mantissas[:0]
+	b.strLens = b.strLens[:0]
+	b.strData = append(b.strData[:0], '"')
+	b.strMinLen = 1 << 30
+	b.strMaxLen = 0
+	b.spellLens = b.spellLens[:0]
+	b.spellData = b.spellData[:0]
+	b.jsonLens = b.jsonLens[:0]
+	b.jsonData = b.jsonData[:0]
+}
+
+// Encoder accumulates rows column by column and appends them as one batch.
+// It is reusable and allocates nothing once its buffers reach the batch size.
+type Encoder struct {
+	opts  Options
+	cols  []colBuilder
+	rows  int
+	bound int
+
+	spell    []byte
+	runVals  []int64
+	runLens  []int64
+	tmpInts  []int64
+	codes    []int64
+	dictLens []int64
+	dictData []byte
+	dictOffs []uint32
+	table    []uint32
+	chunks   [][]int64
+	// Plans computed while sizing the string layouts, reused when writing.
+	chunkPlans   []vecPlan
+	dictLensPlan vecPlan
+	codesPlan    vecPlan
+	lz4          lz4.Compressor
+	lz4Buf       []byte
+	seed         maphash.Seed
+}
+
+// NewEncoder returns an encoder for batches of columns columns.
+func NewEncoder(columns int, opts Options) *Encoder {
+	e := &Encoder{opts: opts, seed: maphash.MakeSeed()}
+	e.Reset(columns)
+	return e
+}
+
+// Reset discards buffered rows and sets the column count.
+func (e *Encoder) Reset(columns int) {
+	if cap(e.cols) < columns {
+		next := make([]colBuilder, columns)
+		copy(next, e.cols[:cap(e.cols)])
+		e.cols = next
+	}
+	e.cols = e.cols[:columns]
+	for i := range e.cols {
+		e.cols[i].reset()
+	}
+	e.rows = 0
+	e.bound = batchOverhead(columns)
+}
+
+func batchOverhead(columns int) int {
+	return batchHeader + 2*binary.MaxVarintLen64 + columns*columnOverhead
+}
+
+// batchHeader is the u32 body length and the u32 CRC-32C of the body.
+const batchHeader = 8
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// columnOverhead bounds one column's fixed bytes: shape, null bitmap
+// remainder, and the headers of every vector and section it can carry.
+const columnOverhead = 160
+
+// Rows reports the buffered row count.
+func (e *Encoder) Rows() int { return e.rows }
+
+// Columns reports the column count.
+func (e *Encoder) Columns() int { return len(e.cols) }
+
+// Bound reports an upper bound on the bytes AppendBatch would append now.
+func (e *Encoder) Bound() int { return e.bound + (e.rows*len(e.cols)+7)/8 }
+
+// EndRow completes the current row. Every column must have received exactly
+// one cell since the previous EndRow.
+func (e *Encoder) EndRow() { e.rows++ }
+
+// AppendNull adds a NULL to column col of the current row.
+func (e *Encoder) AppendNull(col int) {
+	b := &e.cols[col]
+	w := e.rows >> 6
+	for len(b.nulls) <= w {
+		b.nulls = append(b.nulls, 0)
+	}
+	b.nulls[w] |= 1 << (uint(e.rows) & 63)
+	b.nullCount++
+	e.bound++
+}
+
+// AppendInt64 adds an integer to column col of the current row.
+func (e *Encoder) AppendInt64(col int, v int64) {
+	b := &e.cols[col]
+	b.note(kindInt)
+	b.ints = append(b.ints, v)
+	e.bound += 10
+}
+
+// AppendBool adds a boolean to column col of the current row.
+func (e *Encoder) AppendBool(col int, v bool) {
+	b := &e.cols[col]
+	b.note(kindBool)
+	x := int64(0)
+	if v {
+		x = 1
+	}
+	b.bools = append(b.bools, x)
+	e.bound += 2
+}
+
+// AppendCell adds c to column col of the current row.
+func (e *Encoder) AppendCell(col int, c query.Cell) {
+	switch c.Kind() {
+	case query.TypeNull:
+		e.AppendNull(col)
+	case query.TypeBool:
+		v, _ := c.Bool()
+		e.AppendBool(col, v)
+	case query.TypeNumber:
+		raw := c.Payload()
+		if v, ok := c.Int64(); ok {
+			if raw == nil || canonicalInt(raw, v) {
+				e.AppendInt64(col, v)
+				return
+			}
+			e.appendSpelled(col, raw)
+			return
+		}
+		if raw == nil {
+			e.spell = c.AppendJSON(e.spell[:0])
+			raw = e.spell
+		}
+		if m, scale, ok := parseDecimal(raw); ok {
+			b := &e.cols[col]
+			b.note(kindDecimal)
+			b.scales = append(b.scales, int64(scale))
+			b.mantissas = append(b.mantissas, m)
+			e.bound += 12
+			return
+		}
+		e.appendSpelled(col, raw)
+	case query.TypeString:
+		if raw, ok := c.CleanSpelling(); ok {
+			e.appendString(col, raw)
+			return
+		}
+		raw := c.Payload()
+		if raw == nil {
+			e.spell = c.AppendJSON(e.spell[:0])
+			raw = e.spell
+		}
+		n := len(raw)
+		if n >= 2 && raw[0] == '"' && raw[n-1] == '"' && bytes.IndexByte(raw[1:n-1], '\\') < 0 {
+			e.appendString(col, raw)
+			return
+		}
+		e.appendSpelled(col, raw)
+	default:
+		raw := c.Payload()
+		if len(raw) == 0 || (raw[0] != '{' && raw[0] != '[') {
+			e.appendSpelled(col, c.AppendJSON(e.spell[:0]))
+			return
+		}
+		b := &e.cols[col]
+		b.note(kindJSON)
+		start := len(b.jsonData)
+		if e.opts.JSON != nil {
+			b.jsonData = e.opts.JSON.AppendWire(b.jsonData, c)
+		} else {
+			b.jsonData = append(b.jsonData, raw...)
+		}
+		n := len(b.jsonData) - start
+		b.jsonLens = append(b.jsonLens, int64(n))
+		e.bound += n + 6
+	}
+}
+
+// appendString adds a string whose spelling raw has no escape sequence.
+func (e *Encoder) appendString(col int, raw []byte) {
+	b := &e.cols[col]
+	b.note(kindString)
+	n := len(raw) - 2
+	b.strLens = append(b.strLens, int64(n))
+	b.strData = append(b.strData, raw[1:]...)
+	b.strMinLen = min(b.strMinLen, n)
+	b.strMaxLen = max(b.strMaxLen, n)
+	e.bound += n + 6
+}
+
+func (e *Encoder) appendSpelled(col int, raw []byte) {
+	b := &e.cols[col]
+	b.note(kindSpelled)
+	b.spellLens = append(b.spellLens, int64(len(raw)))
+	b.spellData = append(b.spellData, raw...)
+	e.bound += len(raw) + 6
+}
+
+// canonicalInt reports whether raw, the JSON integer spelling of v, is v's
+// canonical decimal spelling. JSON integers admit no leading zeros or plus
+// sign, so only the length can differ: "-0".
+func canonicalInt(raw []byte, v int64) bool {
+	u := uint64(v)
+	n := 0
+	if v < 0 {
+		u = -u
+		n = 1
+	}
+	return len(raw) == n+decimalDigits(u)
+}
+
+var pow10u64 = [...]uint64{1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+	1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19}
+
+func decimalDigits(u uint64) int {
+	if u < 10 {
+		return 1
+	}
+	d := (bits.Len64(u|1)*1233)>>12 + 1
+	if u < pow10u64[d-1] {
+		d--
+	}
+	return d
+}
+
+// parseDecimal splits a JSON number spelled -?(0|[1-9]d*).d+ into a mantissa
+// and scale when the value is exactly mantissa/10^scale and the spelling is
+// the one formatDecimal rebuilds.
+func parseDecimal(raw []byte) (int64, int, bool) {
+	i := 0
+	negative := false
+	if len(raw) != 0 && raw[0] == '-' {
+		negative = true
+		i = 1
+	}
+	if i >= len(raw) || raw[i]-'0' > 9 || (raw[i] == '0' && i+1 < len(raw) && raw[i+1] != '.') {
+		return 0, 0, false
+	}
+	var u uint64
+	digits := 0
+	dot := -1
+	for ; i < len(raw); i++ {
+		c := raw[i]
+		if d := c - '0'; d <= 9 {
+			if u != 0 || d != 0 {
+				digits++
+			}
+			if digits > maxDecimalDigits {
+				return 0, 0, false
+			}
+			u = u*10 + uint64(d)
+			continue
+		}
+		if c != '.' || dot >= 0 {
+			return 0, 0, false
+		}
+		dot = i
+	}
+	scale := len(raw) - dot - 1
+	if dot < 0 || scale == 0 || scale > maxDecimalScale || u >= 1<<53 || (negative && u == 0) {
+		return 0, 0, false
+	}
+	m := int64(u)
+	if negative {
+		m = -m
+	}
+	return m, scale, true
+}
+
+// AppendBatch appends the buffered rows as one batch and resets the encoder
+// for the next batch of the same columns.
+func (e *Encoder) AppendBatch(dst []byte) []byte {
+	head := len(dst)
+	dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)
+	dst = binary.AppendUvarint(dst, uint64(e.rows))
+	dst = binary.AppendUvarint(dst, uint64(len(e.cols)))
+	for i := range e.cols {
+		dst = e.appendColumn(dst, &e.cols[i])
+		e.cols[i].reset()
+	}
+	body := dst[head+batchHeader:]
+	binary.LittleEndian.PutUint32(dst[head:], uint32(len(body)))
+	binary.LittleEndian.PutUint32(dst[head+4:], crc32.Checksum(body, castagnoli))
+	e.rows = 0
+	e.bound = batchOverhead(len(e.cols))
+	return dst
+}
+
+func (e *Encoder) appendColumn(dst []byte, b *colBuilder) []byte {
+	rows := e.rows
+	nullMode := byte(nullNone)
+	switch {
+	case rows != 0 && b.nullCount == rows:
+		return append(dst, nullAll)
+	case b.nullCount != 0:
+		nullMode = nullBitmap
+	}
+	dst = append(dst, nullMode|b.mask<<2)
+	if nullMode == nullBitmap {
+		for len(b.nulls) < (rows+63)/64 {
+			b.nulls = append(b.nulls, 0)
+		}
+		n := (rows + 7) / 8
+		for i := 0; i < n; i++ {
+			dst = append(dst, byte(b.nulls[i>>3]>>(uint(i&7)*8)))
+		}
+	}
+	if bits.OnesCount8(b.mask) > 1 {
+		kinds := e.ints64(len(b.kinds))
+		for i, k := range b.kinds {
+			kinds[i] = int64(k)
+		}
+		dst = e.appendVec(dst, kinds)
+	}
+	if len(b.bools) != 0 {
+		dst = e.appendVec(dst, b.bools)
+	}
+	if len(b.ints) != 0 {
+		dst = e.appendVec(dst, b.ints)
+	}
+	if len(b.mantissas) != 0 {
+		dst = e.appendVec(dst, b.scales)
+		dst = e.appendVec(dst, b.mantissas)
+	}
+	if len(b.strLens) != 0 {
+		dst = e.appendStrings(dst, b)
+	}
+	if len(b.spellLens) != 0 {
+		dst = e.appendVec(dst, b.spellLens)
+		dst = e.appendSection(dst, b.spellData)
+	}
+	if len(b.jsonLens) != 0 {
+		dst = e.appendVec(dst, b.jsonLens)
+		dst = e.appendSection(dst, b.jsonData)
+	}
+	return dst
+}
+
+func (e *Encoder) ints64(n int) []int64 {
+	if cap(e.tmpInts) < n {
+		e.tmpInts = make([]int64, n)
+	}
+	return e.tmpInts[:n]
+}
+
+func (e *Encoder) appendSection(dst, data []byte) []byte {
+	if e.opts.LZ4 && len(data) >= lz4MinSection {
+		need := lz4.CompressBlockBound(len(data))
+		if cap(e.lz4Buf) < need {
+			e.lz4Buf = make([]byte, need)
+		}
+		n, err := e.lz4.CompressBlock(data, e.lz4Buf[:need])
+		if err == nil && n > 0 && n <= len(data)-len(data)/8 {
+			dst = append(dst, sectionLZ4)
+			dst = binary.AppendUvarint(dst, uint64(n))
+			dst = binary.AppendUvarint(dst, uint64(len(data)))
+			return append(dst, e.lz4Buf[:n]...)
+		}
+	}
+	dst = append(dst, sectionStored)
+	dst = binary.AppendUvarint(dst, uint64(len(data)))
+	return append(dst, data...)
+}
+
+func storedSectionSize(n int) int { return 1 + uvarintLen(uint64(n)) + n }
+
+// appendStrings picks the smallest of the plain, dictionary, and template
+// layouts for the column's strings.
+func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
+	count := len(b.strLens)
+	lensPlan := e.planVec(b.strLens)
+	plain := 1 + lensPlan.size + storedSectionSize(len(b.strData))
+	best, mode := plain, strPlain
+	if b.strMinLen == b.strMaxLen && b.strMinLen != 0 && b.strMinLen <= maxTemplateLen && count >= 8 {
+		if size, ok := e.buildTemplate(b); ok && size < best {
+			best, mode = size, strTemplate
+		}
+	}
+	dictSize, dictOK := e.buildDict(b, best)
+	if dictOK && dictSize < best {
+		mode = strDict
+	}
+	switch mode {
+	case strTemplate:
+		return e.appendTemplate(dst, b)
+	case strDict:
+		dst = append(dst, strDict)
+		dst = binary.AppendUvarint(dst, uint64(len(e.dictLens)))
+		dst = e.appendPlanned(dst, e.dictLens, &e.dictLensPlan)
+		dst = e.appendSection(dst, e.dictData)
+		return e.appendPlanned(dst, e.codes[:count], &e.codesPlan)
+	default:
+		dst = append(dst, strPlain)
+		dst = e.appendPlanned(dst, b.strLens, &lensPlan)
+		return e.appendSection(dst, b.strData)
+	}
+}
+
+// buildDict fills e.dictLens, e.dictData, and e.codes and reports the
+// dictionary layout's size. It gives up once the dictionary cannot beat
+// limit bytes or a sample shows the strings rarely repeat.
+func (e *Encoder) buildDict(b *colBuilder, limit int) (int, bool) {
+	count := len(b.strLens)
+	if count < 4 {
+		return 0, false
+	}
+	slots := 1 << bits.Len(uint(count*2))
+	if cap(e.table) < slots {
+		e.table = make([]uint32, slots)
+	}
+	table := e.table[:slots]
+	clear(table)
+	mask := uint32(slots - 1)
+	if cap(e.codes) < count {
+		e.codes = make([]int64, count)
+	}
+	codes := e.codes[:count]
+	e.dictLens = e.dictLens[:0]
+	e.dictOffs = e.dictOffs[:0]
+	e.dictData = append(e.dictData[:0], '"')
+	data := b.strData
+	sample := min(count, 128)
+	dictBytes := 0
+	pos := 1
+	for i, l := range b.strLens {
+		s := data[pos : pos+int(l)]
+		pos += int(l) + 1
+		h := uint32(maphash.Bytes(e.seed, s))
+		slot := h & mask
+		for {
+			idx := table[slot]
+			if idx == 0 {
+				id := len(e.dictLens)
+				table[slot] = uint32(id + 1)
+				e.dictOffs = append(e.dictOffs, uint32(len(e.dictData)))
+				e.dictLens = append(e.dictLens, l)
+				e.dictData = append(e.dictData, s...)
+				e.dictData = append(e.dictData, '"')
+				dictBytes += int(l) + 1
+				codes[i] = int64(id)
+				break
+			}
+			id := int(idx - 1)
+			off := e.dictOffs[id]
+			if int(e.dictLens[id]) == len(s) && bytes.Equal(e.dictData[off:off+uint32(len(s))], s) {
+				codes[i] = int64(id)
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+		distinct := len(e.dictLens)
+		if i+1 == sample && distinct*4 > sample*3 {
+			return 0, false
+		}
+		// Entry bytes alone already lose: codes cost at least one bit each.
+		if dictBytes+(i+1)/8 >= limit {
+			return 0, false
+		}
+	}
+	e.dictLensPlan = e.planVec(e.dictLens)
+	e.codesPlan = e.planVec(codes)
+	size := 1 + uvarintLen(uint64(len(e.dictLens))) + e.dictLensPlan.size +
+		storedSectionSize(len(e.dictData)) + e.codesPlan.size
+	return size, true
+}
+
+// buildTemplate checks that every string shares one byte pattern apart from
+// digit positions, fills e.chunks with the digits as integers, and reports
+// the template layout's size.
+func (e *Encoder) buildTemplate(b *colBuilder) (int, bool) {
+	count := len(b.strLens)
+	width := b.strMinLen
+	data := b.strData
+	tmpl := data[1 : 1+width]
+	var digitPos [maxTemplateLen]uint8
+	nd := 0
+	for p := 0; p < width; p++ {
+		if tmpl[p]-'0' <= 9 {
+			digitPos[nd] = uint8(p)
+			nd++
+		}
+	}
+	if nd == 0 {
+		return 0, false
+	}
+	nchunks := (nd + templateChunk - 1) / templateChunk
+	for len(e.chunks) < nchunks {
+		e.chunks = append(e.chunks, nil)
+		e.chunkPlans = append(e.chunkPlans, vecPlan{})
+	}
+	for c := 0; c < nchunks; c++ {
+		if cap(e.chunks[c]) < count {
+			e.chunks[c] = make([]int64, count)
+		}
+		e.chunks[c] = e.chunks[c][:count]
+	}
+	var litPos [maxTemplateLen]uint8
+	nl := 0
+	for p := 0; p < width; p++ {
+		if tmpl[p]-'0' > 9 {
+			litPos[nl] = uint8(p)
+			nl++
+		}
+	}
+	lits := litPos[:nl]
+	digs := digitPos[:nd]
+	var digits [maxTemplateLen + 8]byte
+	stride := width + 1
+	for i := 0; i < count; i++ {
+		s := data[1+i*stride : 1+i*stride+width]
+		for _, p := range lits {
+			if s[p] != tmpl[p] {
+				return 0, false
+			}
+		}
+		var bad byte
+		for j, p := range digs {
+			d := s[p] - '0'
+			if d > 9 {
+				bad = 1
+			}
+			digits[j] = d
+		}
+		if bad != 0 {
+			return 0, false
+		}
+		for c := 0; c < nchunks; c++ {
+			e.chunks[c][i] = parseDigits(digits[c*templateChunk : min(nd, (c+1)*templateChunk)])
+		}
+	}
+	size := 3 + width
+	for c := 0; c < nchunks; c++ {
+		e.chunkPlans[c] = e.planVec(e.chunks[c])
+		size += 1 + e.chunkPlans[c].size
+	}
+	return size, true
+}
+
+// parseDigits reads digit values (0-9, most significant first) as one
+// integer, eight at a time.
+func parseDigits(d []byte) int64 {
+	var v uint64
+	for len(d) >= 8 {
+		w := binary.LittleEndian.Uint64(d)
+		w = (w*10 + w>>8) & 0x00FF00FF00FF00FF
+		w = (w*100 + w>>16) & 0x0000FFFF0000FFFF
+		w = (w*10000 + w>>32) & 0xFFFFFFFF
+		v = v*100000000 + w
+		d = d[8:]
+	}
+	for _, x := range d {
+		v = v*10 + uint64(x)
+	}
+	return int64(v)
+}
+
+func (e *Encoder) appendTemplate(dst []byte, b *colBuilder) []byte {
+	width := b.strMinLen
+	nd := 0
+	tmpl := b.strData[1 : 1+width]
+	for _, c := range tmpl {
+		if c-'0' <= 9 {
+			nd++
+		}
+	}
+	nchunks := (nd + templateChunk - 1) / templateChunk
+	dst = append(dst, strTemplate, byte(width))
+	dst = append(dst, tmpl...)
+	dst = append(dst, byte(nchunks))
+	for c := 0; c < nchunks; c++ {
+		digits := min(templateChunk, nd-c*templateChunk)
+		dst = append(dst, byte(digits))
+		dst = e.appendPlanned(dst, e.chunks[c], &e.chunkPlans[c])
+	}
+	return dst
+}
