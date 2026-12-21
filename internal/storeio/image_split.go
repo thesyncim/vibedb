@@ -12,6 +12,25 @@ import (
 )
 
 const splitRetentionBytes = 1 << 20
+const splitWindowBytes = 6 * 8
+
+// Only shrink after a large backlog. Small bursts should not cause repeated
+// growth and reclamation on every rotation.
+func (s *ImageSplit) largeHistory() bool {
+	return cap(s.windows) > imageblock.Size/splitWindowBytes
+}
+
+// The caller holds mu and has excluded pinned readers. Copy the remaining
+// boundaries into the ordinary two-slot lease so the next capture can use
+// the full retention budget again.
+func (s *ImageSplit) keepWindows(from int) {
+	live := s.windows[from:]
+	if len(live) <= len(firstWindows{}) && s.largeHistory() {
+		s.windows = append(smallWindows.Acquire()[:0], live...)
+	} else if from != 0 {
+		s.windows = s.windows[:copy(s.windows, live)]
+	}
+}
 
 // Reserve no disk up front. Keep a wrapped tail plus one journal window
 // representable by int on 32-bit systems. Individual entries stay bounded.
@@ -144,6 +163,10 @@ func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
 		return spill.Scratch{}
 	}
 	base := ack >> 16
+	if base >= s.through && s.largeHistory() && len(s.windows) > 0 {
+		// Confirm can still need the last sequence after the WAL sync.
+		s.keepWindows(len(s.windows) - 1)
+	}
 	if s.file == nil {
 		if base >= s.through {
 			s.dropRaw()
@@ -217,7 +240,11 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	if base == p.Header.BaseGeneration {
 		s.release()
 		s.raw = s.raw[:0]
-		s.windows = s.windows[:0]
+		if s.largeHistory() {
+			s.dropWindows()
+		} else {
+			s.windows = s.windows[:0]
+		}
 		start = offset
 	} else {
 		if last == 0 || last != p.Header.BaseGeneration || len(s.windows) == 0 || s.windows[len(s.windows)-1].sequence != p.Header.BaseSequence+1 {
@@ -247,11 +274,10 @@ func (s *ImageSplit) saveScannedWindow(file *os.File, start uint64, p RecoveryPo
 	if start > p.Offset {
 		return false
 	}
-	const windowBytes = 6 * 8
 	if cap(s.windows) == 0 {
 		s.windows = smallWindows.Acquire()[:0]
 	} else if len(s.windows) == cap(s.windows) {
-		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-imageblock.Size)/windowBytes)
+		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-imageblock.Size)/splitWindowBytes)
 		if n <= len(s.windows) {
 			s.release()
 			return false
@@ -261,10 +287,13 @@ func (s *ImageSplit) saveScannedWindow(file *os.File, start uint64, p RecoveryPo
 		s.dropWindows()
 		s.windows = w
 	}
-	limit := splitRetentionBytes - cap(s.windows)*windowBytes
+	limit := splitRetentionBytes - cap(s.windows)*splitWindowBytes
 	if !s.retain(file, start, p.Offset, limit, scanned) {
 		s.release()
 		return false
+	}
+	if s.largeHistory() {
+		s.reclaimable.Store(true)
 	}
 	s.through = through
 	s.windows = append(s.windows, splitWindow{
@@ -323,7 +352,7 @@ func (s *ImageSplit) detach() spill.Scratch {
 	s.scratch = spill.Scratch{}
 	s.file = nil
 	s.head, s.tail = 0, 0
-	s.reclaimable.Store(false)
+	s.reclaimable.Store(s.largeHistory())
 	return f
 }
 
@@ -444,9 +473,7 @@ func (s *ImageSplit) trim(base, offset uint64) {
 				return
 			}
 			skip += int(offset - w.start)
-			if i != 0 {
-				s.windows = s.windows[:copy(s.windows, s.windows[i:])]
-			}
+			s.keepWindows(i)
 			s.windows[0].start = offset
 			if s.file != nil {
 				s.head += skip

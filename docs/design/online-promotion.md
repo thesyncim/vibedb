@@ -73,6 +73,9 @@ reconnect. By default all three voters run on the candidate host. You can
   It closes the file only after reading the entire suffix. A short read
   returns the buffer and leaves the spill available for retry.
   This also works when a new split captured the same data during sync.
+  Once the publisher catches up, a boundary array larger than 64 KiB
+  shrinks to two slots. A pinned replay defers this until release.
+  The next burst can use the recovered memory before spilling again.
   Closing the cursor releases any remaining spill.
   Allow up to 512 MiB of temporary disk per spilling table. Frame
   buffers and the SQL writer use additional memory.

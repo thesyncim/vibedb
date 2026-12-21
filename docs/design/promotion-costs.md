@@ -790,3 +790,22 @@ In a separate 64 KiB fixture, `BenchmarkSplitReleasePhases` measured
 24.50 → 18.57 µs under the split mutex and 859.77 → 87.78 µs releasing
 the detached file after unlocking. These timings describe publisher
 acknowledgements, not end-to-end promotion or transaction commit times.
+
+### Split boundaries after catch-up
+
+After 20,480 structural rotations with no intervening records, a table
+at `16e57e6f2` retained 983,040 bytes of boundary capacity after the
+publisher caught up. That left 64 KiB of its 1 MiB budget for records.
+The next 128 KiB burst required a temporary file.
+
+`BenchmarkSplitBacklogCatchup` measures the backing array capacity
+after acknowledgement. The tracker now retains 96 bytes for two slots.
+It keeps the final boundary so a rotation awaiting confirmation can
+still check its sequence. Partial trimming also shrinks a large array
+when at most two boundaries survive. A replay pin defers both operations.
+
+These figures describe reachable boundary storage per table. They exclude
+journal bytes, pool capacity, and the cost of building the backlog.
+The limit of 20,480 simultaneous boundaries is unchanged. The regression
+test disables temporary storage and checks that the next 128 KiB burst
+stays in memory.
