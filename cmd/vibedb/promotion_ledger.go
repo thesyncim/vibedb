@@ -110,23 +110,43 @@ func (r *voterProbe) close() {
 	}
 }
 
-// On launcher loss only transport failures extend the original retry
-// window. A reachable ledger without a decision must release the workspace
-// for the supervisor to resume. Never replay a mutation on its own.
+// A prepared standby may outlive the supervisor before source release.
+// Keep checking while the exact local checkpoint is registered and ready.
+// A missing registration still frees the workspace for supervisor recovery.
 func (r *voterProbe) recover(ctx context.Context, job dbimage.Job) (dbimage.Job, error) {
+	attempts := 5
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
-		active, err := r.activation(ctx, job, 5)
+		active, err := r.activation(ctx, job, attempts)
 		if err == nil || !r.standby || errors.Is(err, snapshot.ErrSuperseded) || errors.Is(err, vibedb.ErrRemoteProtocol) {
 			return active, err
 		}
-		var op *net.OpError
-		if !errors.As(err, &op) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return active, err
+		if ctx.Err() != nil {
+			return dbimage.Job{}, ctx.Err()
+		}
+		if errors.Is(err, snapshot.ErrNotReady) && r.poll.AwaitingRelease() {
+			attempts = 1
+		} else {
+			var op *net.OpError
+			if !errors.As(err, &op) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return active, err
+			}
+			attempts = 5
+		}
+		if timer == nil {
+			timer = time.NewTimer(2 * time.Second)
+		} else {
+			timer.Reset(2 * time.Second)
 		}
 		select {
 		case <-ctx.Done():
 			return dbimage.Job{}, ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-timer.C:
 		}
 	}
 }

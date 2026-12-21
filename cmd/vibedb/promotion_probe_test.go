@@ -165,10 +165,56 @@ func TestVoterProbePartition(t *testing.T) {
 
 func TestVoterProbeNoFence(t *testing.T) {
 	probe, job, _, calls := probeFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
 	defer cancel()
 	active, err := probe.recover(ctx, job)
-	if !errors.Is(err, snapshot.ErrNotReady) || active.Active() || *calls != 1 {
+	if !errors.Is(err, context.DeadlineExceeded) || active.Active() || *calls != 1 {
 		t.Fatal(*calls, active, err)
+	}
+}
+
+// Each exact checkpoint poll reads the registration and its ticket.
+// Release on the sixth poll, beyond the original launcher-loss window.
+type lateRelease struct {
+	vibedb.DB
+	reads int
+}
+
+func (l *lateRelease) QueryInto(ctx context.Context, q string, args []any, rows *vibedb.Cursor) error {
+	l.reads++
+	if l.reads == 11 {
+		if _, err := l.Exec(ctx, "UPDATE vibedb_handoffs SET holder = 'released' WHERE holder = 'ready'"); err != nil {
+			return err
+		}
+	}
+	return l.DB.QueryInto(ctx, q, args, rows)
+}
+
+func TestVoterProbeDelayedRelease(t *testing.T) {
+	probe, job, _, calls := probeFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := probe.ledger.connect(ctx, &probe.handoff); err != nil {
+		t.Fatal(err)
+	}
+	l := &lateRelease{DB: probe.handoff.Ledger}
+	probe.handoff.Ledger = l
+	active, err := probe.recover(ctx, job)
+	if err != nil || !active.Active() || active.ID != job.ID || *calls != 1 || l.reads < 12 {
+		t.Fatal(active, err, *calls, l.reads)
+	}
+}
+
+func TestVoterProbeNoRegistration(t *testing.T) {
+	probe, job, _, _ := probeFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	if _, err := probe.activation(ctx, job, 1); err != snapshot.ErrNotReady || !probe.poll.AwaitingRelease() {
+		t.Fatal(err)
+	}
+	job.ID = strings.Repeat("c", 64)
+	active, err := probe.recover(ctx, job)
+	if !errors.Is(err, snapshot.ErrNotReady) || active.Active() || probe.poll.AwaitingRelease() {
+		t.Fatal(active, err)
 	}
 }

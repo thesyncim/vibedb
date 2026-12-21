@@ -328,6 +328,7 @@ jobs:
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" split
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" claimed
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" released
+          bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" delayed
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" checkpoint
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" restart
           bash scripts/ci/promotion-voters.sh "${RUNNER_TEMP}/voter.test" "${RUNNER_TEMP}/voter-cli" "${RUNNER_TEMP}/voter-shard" stalled

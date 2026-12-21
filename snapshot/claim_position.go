@@ -75,9 +75,17 @@ func (h Handoff) ResumeClaim(ctx context.Context, owner string, minimum Position
 }
 
 type claimLookup struct {
+	awaiting                 bool
 	name, owner, raw, ticket string
 	minimum                  Position
 	positionRead, ticketRead handoffRead
+}
+
+// AwaitingRelease reports whether the last ResumeClaim found a ready
+// ticket at the exact local checkpoint. This is a polling hint only.
+// It never grants ownership or permits a receiver to serve.
+func (poll *ClaimPoll) AwaitingRelease() bool {
+	return poll.lookup != nil && poll.lookup.awaiting
 }
 
 // ResumeClaim performs Handoff.ResumeClaim using reusable lookup storage.
@@ -85,6 +93,9 @@ type claimLookup struct {
 // poll after the final check to release the scratch.
 func (poll *ClaimPoll) ResumeClaim(ctx context.Context, h Handoff, owner string, minimum Position) (Position, error) {
 	r := poll.lookup
+	if r != nil {
+		r.awaiting = false
+	}
 	if r == nil || r.name != h.Name || r.owner != owner || r.minimum != minimum || h.Ledger == nil {
 		ticket, err := h.ticket(minimum)
 		if err != nil {
@@ -119,7 +130,7 @@ func (h Handoff) lookupPosition(ctx context.Context, owner string, minimum *Posi
 		return Position{}, ErrNotReady
 	}
 	if lookup != nil && raw == lookup.raw {
-		return h.resolvePosition(ctx, owner, lookup.minimum, lookup.ticket, &lookup.ticketRead, true)
+		return h.resolvePosition(ctx, owner, lookup.minimum, lookup.ticket, &lookup.ticketRead, true, lookup)
 	}
 	pos, err := ParsePosition(raw)
 	if err != nil {
@@ -152,13 +163,16 @@ func (h Handoff) lookupPosition(ctx context.Context, owner string, minimum *Posi
 		}
 	}
 	read := handoffRead{args: [1]any{ticket}}
-	return h.resolvePosition(ctx, owner, pos, ticket, &read, minimum != nil)
+	return h.resolvePosition(ctx, owner, pos, ticket, &read, minimum != nil, nil)
 }
 
-func (h Handoff) resolvePosition(ctx context.Context, owner string, pos Position, ticket string, read *handoffRead, claim bool) (Position, error) {
+func (h Handoff) resolvePosition(ctx context.Context, owner string, pos Position, ticket string, read *handoffRead, claim bool, lookup *claimLookup) (Position, error) {
 	holder, err := read.readMatching(ctx, h.Ledger, owner)
 	if err != nil {
 		return Position{}, err
+	}
+	if lookup != nil {
+		lookup.awaiting = holder == "ready"
 	}
 	if claim && (holder == "released" || holder == "fenced") {
 		err = h.claimReleased(ctx, read, ticket, holder, owner)

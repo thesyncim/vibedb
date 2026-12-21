@@ -7,6 +7,8 @@ cli=${2:?path to Linux vibedb}
 shard=${3:?path to Linux vibedb-shard}
 for binary in "$test_binary" "$cli" "$shard"; do test -x "$binary"; done
 fault=${4:-active}
+delayed=0
+if [[ $fault == delayed ]]; then fault=released; delayed=1; fi
 partition=0
 if [[ $fault == partition ]]; then fault=checkpoint; partition=1; fi
 stalled=0
@@ -38,6 +40,7 @@ printf '%s\n' "$2" >root
 exec 3<&0
 cat <&3 >request &
 sender=$!
+echo "$sender" >sender
 trap 'kill "$sender" 2>/dev/null || true' EXIT
 if test -f drop-ack; then
   exec 4<response
@@ -54,7 +57,7 @@ read -r status <status
 exit "$status"
 LAUNCH
 chmod 755 "$tmp/launch"
-common=(-e VIBEDB_TEST_VOTER_FAULT="$fault" -e VIBEDB_STALLED="$stalled" --network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
+common=(-e VIBEDB_DELAY_RELEASE="$delayed" -e VIBEDB_TEST_VOTER_FAULT="$fault" -e VIBEDB_STALLED="$stalled" --network "$net" --cap-drop=ALL --security-opt=no-new-privileges -v "$shard:/shard:ro")
 if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
   if [[ $fault == checkpoint ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1 -e VIBEDB_TEST_CHECKPOINT=1); fi
   if [[ $fault == released ]]; then common+=(-e VIBEDB_TEST_PRECLAIM=1); fi
@@ -128,6 +131,24 @@ docker exec -e VIBEDB_PHYSICAL_TEST_SHARD_BINARY=/shard -e VIBEDB_PROMOTION_LAUN
   "$net-1" /test -test.run '^TestPromotionRemoteVoters$' -test.v -test.timeout=4m >"$tmp/results" 2>&1 &
 runner=$!
 lost=0
+if (( delayed )); then
+  # The test embeds the publisher and coordinator in one process. Stop
+  # delivery to both voters while the source still owns its writer lease.
+  for ((attempt=0;attempt<240;attempt++)); do
+    if docker exec "$net-1" test -f /tmp/await-release; then break; fi
+    if ! kill -0 "$runner" 2>/dev/null; then cat "$tmp/results"; exit 1; fi
+    sleep .5
+  done
+  docker exec "$net-1" test -f /tmp/await-release
+  for i in 2 3; do
+    docker exec "$net-1" bash -ec 'kill -KILL "$(cat /pipe"$1"/sender)"' -- "$i"
+  done
+  for i in 2 3; do
+    docker exec -e VIBEDB_VERIFY_NODE="$i" "$net-$i" /test -test.run '^TestRemoteVoterFenced$' -test.v -test.timeout=10s | tee "$tmp/blocked-$i"
+    grep -q '^--- PASS: TestRemoteVoterFenced ' "$tmp/blocked-$i"
+  done
+  docker exec "$net-1" touch /tmp/allow-release
+fi
 if [[ $fault == claimed || $fault == released || $fault == checkpoint ]]; then
   lost=1
   for ((attempt=0;attempt<240;attempt++)); do

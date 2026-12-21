@@ -115,7 +115,7 @@ the gateway retries the authoritative admission read for up to 15 seconds.
 
 With these flags the receiver can only confirm an existing claim. Add
 `--standby` to **both receiver commands** to let either one finish the
-claim if the supervisor dies after source release. Give these receivers
+claim even if the supervisor disconnects before source release. Give these receivers
 SELECT and UPDATE access to `vibedb_handoffs`. Each uses the original
 candidate's job ID. The source alone can fence or release its position.
 
@@ -175,8 +175,14 @@ it waits two seconds and repeats the group of attempts. This can keep
 the workspace locked until connectivity returns. Stop the receiver to
 give the workspace back to a supervisor during a prolonged outage.
 
-A reachable ledger with no decision still ends recovery after five
-attempts. A different winner or a protocol error stops recovery immediately.
+If the ledger still lists the standby’s exact synced checkpoint and the
+ticket says `ready`, a prepared standby keeps the workspace and polls every
+two seconds after the initial five attempts. SQL stays closed. A later
+fence or release lets the standby compete for ownership. Stop the receiver
+before resuming the supervisor on that disk if you abandon the handoff.
+
+A missing registration or a different checkpoint cannot extend the wait.
+A different winner or a protocol error stops recovery immediately.
 Receivers without `--standby` retain the five-attempt limit.
 
 ## Restart both standbys without the supervisor
@@ -309,6 +315,12 @@ removes the candidate before it opens its SQL gate. The two remaining
 voters must verify the final source rows, commit another insert and read
 it from the other voter. This covers lost replies. Without ledger
 recovery, a missing decision requires the original supervisor workspace.
+
+The `delayed` test cuts both launcher streams after the final registration.
+Both voters must keep SQL closed for longer than the initial retry window.
+The source then releases the exact position and the candidate container
+is removed. The surviving voters must serve and replicate a new write
+without a receiver restart.
 
 The `claimed` test runs a separate, single-node test ledger in a fourth
 container. It kills the supervisor immediately after the ownership update,

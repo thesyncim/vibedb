@@ -155,12 +155,30 @@ func TestPromotionRemoteVoters(t *testing.T) {
 				}
 				return nil
 			}
+			delayed := os.Getenv("VIBEDB_DELAY_RELEASE") == "1"
+			if delayed {
+				if err := os.WriteFile("/tmp/await-release", nil, 0600); err != nil {
+					return err
+				}
+				for {
+					if _, err := os.Stat("/tmp/allow-release"); err == nil {
+						break
+					} else if !os.IsNotExist(err) {
+						return err
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+			}
 			cut = time.Now()
 			if err := h.Release(ctx, pub); err != nil {
 				return err
 			}
 			if os.Getenv("VIBEDB_TEST_PRECLAIM") == "1" {
-				if _, err := h.ClaimedPosition(ctx, promotionTestOwner(t, p.root)); !errors.Is(err, snapshot.ErrNotReady) {
+				if _, err := h.ClaimedPosition(ctx, promotionTestOwner(t, p.root)); !delayed && !errors.Is(err, snapshot.ErrNotReady) {
 					return fmt.Errorf("expected unclaimed release, got %v", err)
 				}
 				if err := os.WriteFile("/tmp/released", nil, 0600); err != nil {
