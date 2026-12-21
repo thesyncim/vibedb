@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
 )
@@ -23,8 +24,12 @@ const (
 	RootVectorMemberBytes     = 64
 	RootVectorRootBytes       = InlineSuperblockSize
 	RootVectorBankChecksum    = sha256.Size
-	RootVectorMaxMembers      = 60
 	RootVectorFormat          = uint16(1)
+	// RootVectorMaxMembers is the encoding's own bound, not a policy: the
+	// largest member count whose page-aligned bank size still fits the
+	// header's 32-bit bank-size field.
+	RootVectorMaxMembers = (math.MaxUint32&^(InlineSuperblockSize-1) - RootVectorBankHeaderBytes) /
+		(RootVectorMemberBytes + RootVectorRootBytes)
 )
 
 var rootVectorMagic = [8]byte{'V', 'I', 'B', 'E', 'R', 'V', 'C', 0}
@@ -125,7 +130,7 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 	binary.LittleEndian.PutUint16(dst[8:10], RootVectorFormat)
 	binary.LittleEndian.PutUint16(dst[10:12], RootVectorBankHeaderBytes)
 	binary.LittleEndian.PutUint32(dst[rootVectorBankBytesOffset:rootVectorBankBytesOffset+4], uint32(bankBytes))
-	binary.LittleEndian.PutUint16(dst[rootVectorMemberCountOffset:rootVectorMemberCountOffset+2], uint16(len(vector.Members)))
+	binary.LittleEndian.PutUint32(dst[rootVectorMemberCountOffset:rootVectorMemberCountOffset+4], uint32(len(vector.Members)))
 	binary.LittleEndian.PutUint64(dst[rootVectorSequenceOffset:rootVectorSequenceOffset+8], vector.Sequence)
 	binary.LittleEndian.PutUint64(dst[rootVectorAppliedOffset:rootVectorAppliedOffset+8], vector.Cut.Applied)
 	binary.LittleEndian.PutUint64(dst[rootVectorTermOffset:rootVectorTermOffset+8], vector.Cut.Term)
@@ -169,7 +174,7 @@ func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, e
 		binary.LittleEndian.Uint16(src[10:12]) != RootVectorBankHeaderBytes {
 		return RootVector{}, fmt.Errorf("%w: magic/version/header", ErrRootVectorCorrupt)
 	}
-	memberCount := int(binary.LittleEndian.Uint16(src[rootVectorMemberCountOffset : rootVectorMemberCountOffset+2]))
+	memberCount := int(binary.LittleEndian.Uint32(src[rootVectorMemberCountOffset : rootVectorMemberCountOffset+4]))
 	bankBytes, err := RootVectorBankBytes(memberCount)
 	if err != nil {
 		return RootVector{}, err
@@ -182,7 +187,7 @@ func decodeRootVectorBank(src []byte, members []RootVectorMember) (RootVector, e
 	if !bytes.Equal(storedChecksum, checksum[:]) {
 		return RootVector{}, fmt.Errorf("%w: bank checksum", ErrRootVectorCorrupt)
 	}
-	if !allZero(src[18:20]) || !allZero(src[rootVectorReservedOffset:RootVectorBankHeaderBytes]) {
+	if !allZero(src[rootVectorReservedOffset:RootVectorBankHeaderBytes]) {
 		return RootVector{}, fmt.Errorf("%w: reserved header bytes", ErrRootVectorCorrupt)
 	}
 	contentEnd := rootVectorDescriptorOffset + memberCount*(RootVectorMemberBytes+RootVectorRootBytes)

@@ -7,13 +7,12 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
-
-	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestRootVectorReadIntoAllocations(t *testing.T) {
 	var scratch ExactRootVectorScratch
-	for _, count := range []int{2, storeio.RootVectorMaxMembers, 1} {
+	// 200: past the old 60-member bank.
+	for _, count := range []int{2, 200, 1} {
 		path := filepath.Join(t.TempDir(), ExactRootVectorFilename)
 		c, err := OpenExactRootVectorCheckpoint(path, 0)
 		if err != nil {

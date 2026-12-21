@@ -324,6 +324,12 @@ type checkpointGroupMember struct {
 	collection *Table
 	storeID    [16]byte
 	journalID  [16]byte
+	// joinedAt and leftAt are the replicated indexes at which a WAL-backed
+	// member joins or leaves the group (zero: none pending). A root vector at
+	// cut names the member iff joinedAt <= cut < leftAt; checkpoints settle
+	// both once a published cut reaches them.
+	joinedAt uint64
+	leftAt   uint64
 }
 
 type checkpointGroupCertificate struct {
@@ -356,14 +362,21 @@ type CheckpointGroup struct {
 	// tests. It is nil in production; see SetCertificateSyncForTesting.
 	certificateSync atomic.Pointer[func(*os.File) error]
 
-	log          *TxnLog
-	members      []checkpointGroupMember
-	namedMembers []NamedTable
-	byName       map[string]*Table
-	opts         CheckpointGroupOptions
-	file         *os.File
-	fileInfo     os.FileInfo
-	batch        checkpointGroupBatchWorkspace
+	log     *TxnLog
+	members []checkpointGroupMember
+	// walBackedOrder and walBackedVector are checkpointWALBackedLocked's
+	// reusable snapshot-order and published-member buffers; guarded by mu.
+	walBackedOrder  []*Table
+	walBackedVector []checkpointGroupMember
+	// memberIntents mirrors the durable member-intent file: the files of
+	// members whose join or leave no published vector has settled yet.
+	memberIntents []checkpointMemberIntent
+	namedMembers  []NamedTable
+	byName        map[string]*Table
+	opts          CheckpointGroupOptions
+	file          *os.File
+	fileInfo      os.FileInfo
+	batch         checkpointGroupBatchWorkspace
 
 	walBacked              bool
 	walBackedCheckpointing atomic.Bool

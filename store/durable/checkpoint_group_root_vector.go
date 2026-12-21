@@ -135,12 +135,13 @@ func openExactRootVectorCheckpoint(path string, memberCount int, exclusive bool)
 			return nil, fmt.Errorf("%w: member count or bank size", storeio.ErrRootVectorMember)
 		}
 	} else {
-		for candidate := 1; candidate <= storeio.RootVectorMaxMembers; candidate++ {
-			candidateBytes, sizeErr := storeio.RootVectorBankBytes(candidate)
-			if sizeErr == nil && candidateBytes == checkpoint.bankBytes {
-				checkpoint.memberCount = candidate
-				break
-			}
+		// Each member adds more than a page, so the bank size names exactly
+		// one member count.
+		candidate := (checkpoint.bankBytes - storeio.RootVectorBankHeaderBytes) /
+			(storeio.RootVectorMemberBytes + storeio.RootVectorRootBytes)
+		if candidateBytes, sizeErr := storeio.RootVectorBankBytes(candidate); sizeErr == nil &&
+			candidateBytes == checkpoint.bankBytes {
+			checkpoint.memberCount = candidate
 		}
 		if checkpoint.memberCount == 0 {
 			closeFile()

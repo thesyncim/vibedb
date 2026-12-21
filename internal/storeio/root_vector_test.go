@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"crypto/sha256"
+	"math"
 	"slices"
 	"testing"
 )
@@ -214,19 +215,26 @@ func TestRootVectorKeepsLeafOverflowAndFreeMetadata(t *testing.T) {
 	}
 }
 
-func TestRootVectorMaximumMemberBankKeepsFinalRoot(t *testing.T) {
+func TestRootVectorWideBankKeepsFinalRoot(t *testing.T) {
+	// 300 members: well past the old fixed bank of 60, and wide enough that
+	// the member count needs more than one byte.
+	const members = 300
 	vector := rootVectorTestFixture(t, 1, 2)
-	vector.Members = make([]RootVectorMember, RootVectorMaxMembers)
+	vector.Members = make([]RootVectorMember, members)
 	for index := range vector.Members {
-		vector.Members[index] = rootVectorTestMember(t, byte(index+1), uint64(index+1))
+		member := rootVectorTestMember(t, byte(index%250+1), uint64(index+1))
+		member.StoreID[15] = byte(index / 250)
+		member.JournalID[15] = byte(index / 250)
+		member.NameDigest = sha256.Sum256(member.StoreID[:])
+		member.Root.StoreID = member.StoreID
+		member.Root.State.StoreID = member.StoreID
+		member.Root.State.JournalID = member.JournalID
+		vector.Members[index] = member
 	}
 	slices.SortFunc(vector.Members, compareRootVectorMembers)
 	bankBytes, err := RootVectorBankBytes(len(vector.Members))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if bankBytes*2 != 499712 {
-		t.Fatalf("maximum vector bytes = %d, want 499712", bankBytes*2)
 	}
 	encoded := make([]byte, bankBytes)
 	if _, err := EncodeRootVectorBank(encoded, vector); err != nil {
@@ -236,10 +244,23 @@ func TestRootVectorMaximumMemberBankKeepsFinalRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(decoded.Members) != members {
+		t.Fatalf("decoded %d members, want %d", len(decoded.Members), members)
+	}
 	last := len(vector.Members) - 1
 	if decoded.Members[last].Root.Generation != vector.Members[last].Root.Generation ||
 		decoded.Members[last].Root.State != vector.Members[last].Root.State {
-		t.Fatal("maximum-member checksum damaged final complete root")
+		t.Fatal("wide bank checksum damaged final complete root")
+	}
+}
+
+func TestRootVectorMemberBoundIsTheBankSizeField(t *testing.T) {
+	bank, err := RootVectorBankBytes(RootVectorMaxMembers)
+	if err != nil || bank <= 0 || uint64(bank) > math.MaxUint32 {
+		t.Fatalf("largest bank = %d, %v", bank, err)
+	}
+	if _, err := RootVectorBankBytes(RootVectorMaxMembers + 1); err == nil {
+		t.Fatal("bank past the 32-bit size field accepted")
 	}
 }
 
