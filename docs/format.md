@@ -478,6 +478,36 @@ keep an eligible standalone window live or copy records before reuse. Only verif
 journal records and publisher proofs can authorize replay. See
 [reconnecting after a crash](design/live-snapshots.md#reconnect-after-a-source-crash).
 
+### Split archive
+
+A local source can save pending journal records in `<table>.vjc.vsplit`
+while waiting for a publisher to reconnect. Treat this file as table data.
+It is an optional cache. A missing file never prevents database recovery.
+
+Offsets are zero-based. Integers are unsigned and little-endian.
+
+| Offset | Contents |
+| --- | --- |
+| 0 | Four ASCII bytes `VSP1` |
+| 4 | Window count, u32 |
+| 8 | Retention key, 32 bytes |
+| 40 | Store ID, 16 bytes |
+| 56 | Journal ID, 16 bytes |
+| 72 | Current base generation and sequence, two u64s |
+| 88 | Current journal proof, 32 bytes |
+| 120 | Window descriptors in replay order, 48 bytes each |
+
+Each descriptor contains six u64s in order. The first pair gives the
+window's base generation and base sequence. The second pair gives its
+start and exclusive end offsets in the record area. The last pair gives
+the generation and next sequence at the end of the window.
+
+The concatenated record ranges follow the descriptors. Together they
+occupy at most 1 MiB including descriptors. The final 32 bytes are SHA-256
+of all preceding bytes. The checksum detects damage. To authorize replay,
+the publisher must also match the checkpoint, validate record sequences
+and generations, and reconstruct the live journal proof.
+
 ### Replay a record
 
 Each sector-aligned record begins with `VRED`, a u16 kind, two zero

@@ -81,6 +81,7 @@ func (s *ImageSplit) dropRaw() {
 type ImageSplit struct {
 	ack       atomic.Uint64
 	anchor    imageAnchor
+	archive   atomic.Bool
 	pending   bool
 	startup   bool // retention captured at catalog open
 	windows   []splitWindow
@@ -421,15 +422,15 @@ func (s *ImageSplit) trim(base, offset uint64) {
 }
 
 // Confirm binds the chain to the expected checkpoint or split generation.
-func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
+func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) bool {
 	if !s.pending {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pending = false
 	if s.closed {
-		return
+		return false
 	}
 	w := s.windows[len(s.windows)-1]
 	p := r.Position()
@@ -437,8 +438,10 @@ func (s *ImageSplit) Confirm(r *RecoveryJournal, generation uint64) {
 		s.confirmed = generation
 		if p.Header.ImageProof != ([32]byte{}) {
 			s.anchor = imageAnchor{position: p, proof: p.Header.ImageProof}
+			return s.startup
 		}
 	}
+	return false
 }
 
 func sameImageWindow(a, b RecoveryJournalHeader) bool {

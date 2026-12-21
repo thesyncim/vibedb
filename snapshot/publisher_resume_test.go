@@ -1214,22 +1214,31 @@ func TestPublisherResumeTransactionCrashes(t *testing.T) {
 
 func TestPublisherResumeCrashAcrossColumnarSplit(t *testing.T) {
 	if os.Getenv("VIBEDB_CRASH_SPLIT_DIR") != "" {
-		resumeAcrossColumnarSplit(t, 0)
+		resumeAcrossColumnarSplit(t, 0, false)
 		return
 	}
-	t.Run("immediate", func(t *testing.T) { resumeAcrossColumnarSplit(t, 0) })
-	t.Run("writers-first", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808) })
+	t.Run("immediate", func(t *testing.T) { resumeAcrossColumnarSplit(t, 0, false) })
+	t.Run("writers-first", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808, false) })
+	t.Run("second-crash", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808, true) })
 }
 
-func resumeAcrossColumnarSplit(t *testing.T, ahead int) {
+func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 	dir := os.Getenv("VIBEDB_CRASH_SPLIT_DIR")
 	child := dir != ""
 	if !child {
 		dir = t.TempDir()
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPublisherResumeCrashAcrossColumnarSplit$")
-		cmd.Env = append(os.Environ(), "VIBEDB_CRASH_SPLIT_DIR="+dir)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatal(err, string(out))
+		for phase := 0; phase <= 1; phase++ {
+			if phase == 1 && !twice {
+				break
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPublisherResumeCrashAcrossColumnarSplit$")
+			cmd.Env = append(os.Environ(), "VIBEDB_CRASH_SPLIT_DIR="+dir)
+			if phase == 1 {
+				cmd.Env = append(cmd.Env, "VIBEDB_SPLIT_WRITER=1")
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
 		}
 	}
 	db, err := vibedb.Open(filepath.Join(dir, "db"))
@@ -1237,15 +1246,22 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if child {
+	writer := os.Getenv("VIBEDB_SPLIT_WRITER") == "1"
+	if writer {
+		ahead = 7808
+	}
+	if child && !writer {
 		execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
 	}
 
 	// Let ordinary writers reuse the previous window before reattachment.
-	if !child {
+	if writer || (!child && !twice) {
 		for i := 0; i < ahead; i += 512 {
 			execSQL(t, db, columnarValues(4097+i, min(512, ahead-i)))
 		}
+	}
+	if writer {
+		os.Exit(0)
 	}
 	root := filepath.Join(dir, "repo")
 	p, err := (Source{Name: "split", DB: db}).OpenCursor(t.Context(), root)
@@ -1283,6 +1299,18 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int) {
 	last := step(t, p)
 	if last.Base != before.Base {
 		t.Fatal("lost continuity")
+	}
+	if twice {
+		files, err := filepath.Glob(filepath.Join(dir, "db.tables", "*.vjc.vsplit"))
+		if err != nil || len(files) != 1 {
+			t.Fatal("missing recovery file", files, err)
+		}
+		if err = p.Checkpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(files[0]); !os.IsNotExist(err) {
+			t.Fatal("recovery file still present", err)
+		}
 	}
 	checkRows(t, root, last.String(), 4098+ahead)
 }

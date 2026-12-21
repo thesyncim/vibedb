@@ -191,7 +191,11 @@ func (t *Table) CanRecoverFold() bool { return t.journal.CanRecoverFold() }
 // PreserveImageFold runs during catalog open, before admitting writers.
 func (t *Table) PreserveImageFold(key [32]byte, base, seq, offset uint64) bool {
 	s := new(storeio.ImageSplit)
-	if s.PreserveFold(t.journal, base, seq, offset) && s.Park(key) && t.imageSplit.CompareAndSwap(nil, s) {
+	restored := s.RestoreSplitArchive(t.splitArchive(), t.journal.Header(), key, base, seq)
+	if (restored || s.PreserveFold(t.journal, base, seq, offset)) && s.Park(key) && t.imageSplit.CompareAndSwap(nil, s) {
+		if !restored {
+			t.saveSplitArchive(s)
+		}
 		return true
 	}
 	s.Close()

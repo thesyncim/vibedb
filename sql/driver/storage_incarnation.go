@@ -134,6 +134,7 @@ func (d *database) recoverOrphanedTableStorage(protected map[string]string) erro
 		}
 		if protectJournal {
 			protectedNames[base+".rjournal"] = struct{}{}
+			protectedNames[base+durable.SplitArchiveSuffix] = struct{}{}
 		}
 	}
 	removed := false
@@ -183,6 +184,9 @@ func (d *database) recoverOrphanedTableStorage(protected map[string]string) erro
 }
 
 func managedStorageName(name string) bool {
+	if base, ok := strings.CutSuffix(name, ".vjc"+durable.SplitArchiveSuffix); ok {
+		return storageIdentityValid(base)
+	}
 	name = strings.TrimSuffix(name, ".rjournal")
 	if strings.HasSuffix(name, ".vjc") {
 		return storageIdentityValid(strings.TrimSuffix(name, ".vjc"))

@@ -557,7 +557,7 @@ func (c *Table) preparePrimaryBatchTopology(
 	if err != nil {
 		c.absorbOverlayOnStructural = false
 	} else if capture != nil {
-		capture.Confirm(c.journal, generation)
+		c.confirmImageSplit(capture, generation)
 	}
 	return err
 }

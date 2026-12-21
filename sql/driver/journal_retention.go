@@ -73,7 +73,15 @@ func (c *JournalCursor) PinResume(p *JournalResume, key [32]byte) error {
 		sort.Sort(retentionIndex(raw[32:]))
 	}
 	sum := sha256.Sum256(raw)
-	return dbimage.Replace(filepath.Join(c.db.dataDir, retentionName), append(raw, sum[:]...))
+	if err := dbimage.Replace(filepath.Join(c.db.dataDir, retentionName), append(raw, sum[:]...)); err != nil {
+		return err
+	}
+	for _, m := range c.members {
+		if saved := p.Tables[m.file]; saved != nil && saved.PrefixProof != [32]byte{} {
+			m.table.ReleaseSplitArchive(m.image.split, saved.Source.Header.BaseGeneration)
+		}
+	}
+	return nil
 }
 
 // Read at most once per catalog open, and only for a replay candidate.

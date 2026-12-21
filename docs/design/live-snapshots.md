@@ -401,9 +401,17 @@ is offline. On reconnect the publisher trims the saved bytes to the exact
 checkpoint, checks every record and split boundary, and compares the
 reconstructed proof with the live header before replay.
 
-The previous header and unread records must still exist at database open.
-A second rotation before recovery, or another crash after writers overwrite
-the saved suffix, can require a fresh seed. The retained copy is temporary.
+The first restart needs the previous header and unread records. To survive
+another crash, the source saves that history in a [split archive](../format.md#split-archive)
+beside the table. While the publisher is offline, each confirmed rotation
+of that recovered table replaces the archive and syncs the file and
+directory. This adds latency at rotation. Ordinary appends do no archive I/O.
+After catching up, explicitly checkpoint the publisher to remove the file.
+
+The archive holds up to 1 MiB of records and window descriptors per table.
+A second rotation before the first restart, a spill beyond that budget,
+a failed archive write or a crash between journal rotation and archive
+replacement can still require a fresh seed. The table recovers independently.
 
 An adaptive journal keeps its grown capacity when shrinking at a split
 would truncate unread records. The configured maximum still applies.
@@ -436,7 +444,7 @@ fails the open.
 | A stale checkpoint cannot claim a newer backlog. | `TestPublisherResumeOfflineStaleCheckpoint` |
 | One checkpoint survives repeated splits and two publisher restarts, including a backlog in one frame. | `TestPublisherResumeMultipleRotations` |
 | A split overwrites the saved prefix and a later write arrives while the publisher is closed. | `TestPublisherResumeOverwrittenSplit` |
-| The source exits with unpublished columnar writes across a split. Restart delivers the backlog once and continues on the same seed. | `TestPublisherResumeCrashAcrossColumnarSplit` |
+| The source exits at a columnar split, restarts, accepts 7,808 more rows and exits again. Reconnect delivers the backlog once on the same seed and checkpoint removes the archive. | `TestPublisherResumeCrashAcrossColumnarSplit` |
 | Restart after a columnar split preserves historical cuts and delivers a pending transaction once. | `TestPublisherResumeTranslated` |
 | A missing participant cannot advance the saved cut. | `TestPublisherResumeMissingParticipant` |
 | A save from a file, memory or remote source restores with the same rows, and a save inside an open transaction fails and leaves `CURRENT` unchanged. | `TestSnapshotLive` in [live_test.go](../../snapshot/live_test.go) |

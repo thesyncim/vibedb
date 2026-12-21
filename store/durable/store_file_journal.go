@@ -1489,7 +1489,7 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 		c.journal.Recycle(baseGeneration, c.journalPowerSafe),
 	)
 	if capture != nil && err == nil {
-		capture.Confirm(c.journal, baseGeneration)
+		c.confirmImageSplit(capture, baseGeneration)
 	}
 	return err
 }

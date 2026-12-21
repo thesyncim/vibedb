@@ -1,0 +1,126 @@
+package storeio
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+)
+
+// SplitArchiveLimit bounds a restart aid to the in-memory retention
+// budget plus its envelope. Spilled histories remain process-local.
+const SplitArchiveLimit = splitRetentionBytes + archiveHeader + sha256.Size
+const archiveHeader = 120
+
+// AppendSplitArchive runs under the table writer gate. Only a parked
+// startup tracker has a seed binding and no active publisher.
+func (s *ImageSplit) AppendSplitArchive(dst []byte, h RecoveryJournalHeader) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.startup || s.parked == [32]byte{} || len(s.windows) == 0 || s.file != nil || s.confirmed != h.BaseGeneration || h.ImageProof == [32]byte{} || s.anchor.proof != h.ImageProof {
+		return nil
+	}
+	size := archiveHeader + len(s.windows)*48 + len(s.raw) + sha256.Size
+	if size > SplitArchiveLimit {
+		return nil
+	}
+	if cap(dst) < size {
+		dst = make([]byte, 0, size)
+	}
+	s.archive.Store(true)
+	dst = append(dst[:0], "VSP1"...)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.windows)))
+	dst = append(dst, s.parked[:]...)
+	dst = append(dst, h.StoreID[:]...)
+	dst = append(dst, h.JournalID[:]...)
+	dst = binary.LittleEndian.AppendUint64(dst, h.BaseGeneration)
+	dst = binary.LittleEndian.AppendUint64(dst, h.BaseSequence)
+	dst = append(dst, h.ImageProof[:]...)
+	for _, w := range s.windows {
+		for _, v := range [...]uint64{w.base, w.baseSequence, w.start, w.end, w.generation, w.sequence} {
+			dst = binary.LittleEndian.AppendUint64(dst, v)
+		}
+	}
+	dst = append(dst, s.raw...)
+	sum := sha256.Sum256(dst)
+	return append(dst, sum[:]...)
+}
+
+// SplitArchiveBase is a retention hint only. The caller must still
+// perform normal journal recovery, including all transaction decisions.
+func SplitArchiveBase(raw []byte, h RecoveryJournalHeader) (uint64, uint64, bool) {
+	if len(raw) < archiveHeader+48+sha256.Size || len(raw) > SplitArchiveLimit || string(raw[:4]) != "VSP1" ||
+		[16]byte(raw[40:56]) != h.StoreID || [16]byte(raw[56:72]) != h.JournalID ||
+		binary.LittleEndian.Uint64(raw[72:]) != h.BaseGeneration || binary.LittleEndian.Uint64(raw[80:]) != h.BaseSequence ||
+		h.ImageProof == [32]byte{} || [32]byte(raw[88:120]) != h.ImageProof {
+		return 0, 0, false
+	}
+	n := len(raw) - 32
+	count := binary.LittleEndian.Uint32(raw[4:])
+	if count == 0 || count > uint32((n-archiveHeader)/48) || sha256.Sum256(raw[:n]) != [32]byte(raw[n:]) {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint64(raw[archiveHeader:]), binary.LittleEndian.Uint64(raw[archiveHeader+8:]), true
+}
+
+// RestoreSplitArchive initializes a private tracker before admitting writers.
+// RecoverRotation verifies the chain from the exact publisher checkpoint.
+func (s *ImageSplit) RestoreSplitArchive(raw []byte, h RecoveryJournalHeader, key [32]byte, base, seq uint64) bool {
+	b, q, ok := SplitArchiveBase(raw, h)
+	if !ok || b != base || q != seq || key == [32]byte{} || [32]byte(raw[8:40]) != key || h.SectorSize == 0 {
+		return false
+	}
+	count := int(binary.LittleEndian.Uint32(raw[4:]))
+	payload := raw[archiveHeader+count*48 : len(raw)-32]
+	left := uint64(len(payload))
+	var windows []splitWindow
+	var slot *firstWindows
+	if count <= len(firstWindows{}) {
+		slot = smallWindows.Acquire()
+		windows = slot[:count]
+		defer func() {
+			if slot != nil {
+				smallWindows.Release(slot)
+			}
+		}()
+	} else {
+		windows = make([]splitWindow, count)
+	}
+	for i := range windows {
+		p := raw[archiveHeader+i*48:]
+		u := binary.LittleEndian.Uint64
+		w := splitWindow{u(p), u(p[8:]), u(p[16:]), u(p[24:]), u(p[32:]), u(p[40:])}
+		if w.start > w.end || w.end > RecoveryJournalMaxCapacityBytes || w.end-w.start > left ||
+			w.start%uint64(h.SectorSize) != 0 || w.end%uint64(h.SectorSize) != 0 ||
+			w.base == 0 || w.base >= h.BaseGeneration || w.sequence == 0 || w.sequence-1 > h.BaseSequence ||
+			w.generation < w.base || w.generation > h.BaseGeneration || w.sequence <= w.baseSequence ||
+			w.sequence-1-w.baseSequence != w.generation-w.base {
+			return false
+		}
+		left -= w.end - w.start
+		windows[i] = w
+	}
+	if left != 0 || windows[count-1].sequence-1 != h.BaseSequence {
+		return false
+	}
+	slot = nil
+	s.windows = windows
+	s.raw = payload[:len(payload):len(payload)]
+	s.confirmed = h.BaseGeneration
+	s.through = h.BaseGeneration
+	s.anchor = imageAnchor{position: h.windowStart(), proof: h.ImageProof}
+	s.startup = true
+	s.archive.Store(true)
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: b}, Offset: windows[0].start})
+	s.reclaimable.Store(true)
+	return true
+}
+
+// TakeArchive permits cleanup only after a durable publisher checkpoint
+// covers the last saved rotation.
+func (s *ImageSplit) TakeArchive(base uint64) bool {
+	if !s.archive.Load() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.startup && s.through <= base && s.archive.Swap(false)
+}
