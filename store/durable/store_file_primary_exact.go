@@ -830,6 +830,9 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		return dst, nil
 	}
 
+	// Stable-slot writes update liveness without invalidating older
+	// postings. Avoid walking every tile chain twice in that case.
+	checkRebase := overlayTiles && epoch.mayHaveRebase.Load()
 	// Mid-window merged path. Overlay contributions collect into workspace
 	// scratch as one sorted-insert-dedup pass: the chain is newest-first, so
 	// the first record ≤ G per tile wins and a later hit on an already
@@ -842,8 +845,9 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		overlay = workspace.overlayTiles[:0]
 	}
 	if entryIdx != primaryExactNilIdx {
-		for recIdx := epoch.termEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+		for recIdx := epoch.termEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; {
 			record := epoch.termRecords.at(recIdx)
+			recIdx = record.next
 			if record.gen > atGen {
 				continue
 			}
@@ -860,7 +864,7 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 				continue // a newer record for this tile is already collected
 			}
 			recordBits := record.bits
-			if overlayTiles &&
+			if checkRebase &&
 				record.gen < epoch.rebaseFloor(record.tileID, atGen) {
 				recordBits = 0 // pre-rebase record: superseded slot assignment
 			}
@@ -904,7 +908,7 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 				if mask.Chunk != 0 || mask.Bits == 0 {
 					return dst, storeio.ErrPrimaryExactIndexCorrupt
 				}
-				if overlayTiles && epoch.rebaseFloor(tileID, atGen) != 0 {
+				if checkRebase && epoch.rebaseFloor(tileID, atGen) != 0 {
 					// Rebased bucket: base postings void; the rebase group's
 					// absolute records are the only truth for its tiles.
 					continue
@@ -970,8 +974,9 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		}
 		if overlayTiles {
 			if tileEntryIdx := epoch.lookupTileEntry(tileID); tileEntryIdx != primaryExactNilIdx {
-				for recIdx := epoch.tileEntries[tileEntryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+				for recIdx := epoch.tileEntries[tileEntryIdx-1].head.Load(); recIdx != primaryExactNilIdx; {
 					record := epoch.tileRecords.at(recIdx)
+					recIdx = record.next
 					if record.gen <= atGen {
 						live = record.live
 						break

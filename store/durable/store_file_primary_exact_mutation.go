@@ -444,6 +444,9 @@ func (c *Table) emitPrimaryExactTileRecord(
 	*epoch.tileRecords.at(recIdx) = primaryExactTileRecord{
 		next: nextIdx, gen: gen, live: live, rebased: rebased,
 	}
+	if rebased {
+		epoch.mayHaveRebase.Store(true)
+	}
 	prepared.tileRecordsAdded++
 	return true
 }
@@ -471,20 +474,17 @@ func (c *Table) resolvePrimaryExactTermTileBitsPrepared(
 	tileID uint32,
 ) (uint64, error) {
 	rebase := uint64(0)
-	if entryIdx := epoch.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
-		for recIdx := pendingTileHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
-			record := epoch.tileRecords.at(recIdx)
-			if record.rebased {
-				rebase = record.gen
-				break
-			}
+	if epoch.mayHaveRebase.Load() {
+		if entryIdx := epoch.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
+			rebase = epoch.rebaseFrom(pendingTileHead(epoch, prepared, entryIdx), ^uint64(0))
 		}
 	}
 	if entryIdx := epoch.lookupTermEntry(
 		chainHash, indexID, keyRecord.Canonical,
 	); entryIdx != primaryExactNilIdx {
-		for recIdx := pendingTermHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+		for recIdx := pendingTermHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; {
 			record := epoch.termRecords.at(recIdx)
+			recIdx = record.next
 			if record.tileID != tileID {
 				continue
 			}

@@ -174,6 +174,12 @@ compare the index ID and term bytes to resolve collisions. The overlay
 still holds 4,096 distinct terms and 2,048 tiles. This layout exists
 only in memory and leaves the journal and checkpoint formats unchanged.
 
+As long as writes preserve row slots, lookups and checkpoint folds can
+skip checking whether a rewrite invalidated older index entries. Before a
+rewrite can reassign slots, the writer enables that check for the rest
+of the window. Readers apply it at their snapshot generation. A writer
+preparing a checkpoint also considers the records it is about to publish.
+
 `BenchmarkFileStorePutDurabilitySync` includes worker startup and
 growing write buffers. Each writer reuses its key and document storage.
 

@@ -390,7 +390,10 @@ type primaryExactEpoch struct {
 	// whole overlay cost of the post-fold probe gate.
 	termRecordCount atomic.Uint32
 	tileRecordCount atomic.Uint32
-	tileEntryCount  atomic.Uint32
+	// Set before any rebase can be linked. An aborted prepare can
+	// leave a conservative true until the epoch is recycled.
+	mayHaveRebase  atomic.Bool
+	tileEntryCount atomic.Uint32
 
 	// liveStorage is the epoch-owned backing for the flat live table a dirty
 	// fold clones into: the previous epoch's slots are copied verbatim and
@@ -493,6 +496,7 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 	e.termBytesN = 0
 	e.termRecordCount.Store(0)
 	e.tileRecordCount.Store(0)
+	e.mayHaveRebase.Store(false)
 	e.tileEntryCount.Store(0)
 }
 
@@ -589,6 +593,7 @@ func (e *primaryExactEpoch) reset() {
 	e.termBytesN = 0
 	e.termRecordCount.Store(0)
 	e.tileRecordCount.Store(0)
+	e.mayHaveRebase.Store(false)
 	e.tileEntryCount.Store(0)
 	clear(e.liveStorage.slots)
 	e.liveStorage.count = 0
@@ -738,8 +743,15 @@ func (e *primaryExactEpoch) rebaseFloor(tileID uint32, atGen uint64) uint64 {
 	if entryIdx == primaryExactNilIdx {
 		return 0
 	}
-	for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = e.tileRecords.at(recIdx).next {
+	return e.rebaseFrom(e.tileEntries[entryIdx-1].head.Load(), atGen)
+}
+
+// rebaseFrom accepts a published or prepared head. Only the writer
+// may supply a head containing uncommitted records.
+func (e *primaryExactEpoch) rebaseFrom(recIdx uint32, atGen uint64) uint64 {
+	for recIdx != primaryExactNilIdx {
 		record := e.tileRecords.at(recIdx)
+		recIdx = record.next
 		if record.gen <= atGen && record.rebased {
 			return record.gen
 		}
@@ -755,8 +767,9 @@ func (e *primaryExactEpoch) resolveLiveWord(
 ) uint64 {
 	if overlayTiles {
 		if entryIdx := e.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
-			for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = e.tileRecords.at(recIdx).next {
+			for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; {
 				record := e.tileRecords.at(recIdx)
+				recIdx = record.next
 				if record.gen <= atGen {
 					return record.live
 				}
@@ -926,18 +939,16 @@ func (c *Table) resolvePrimaryExactState(
 	dropTile := func(tileID uint32) bool {
 		return drop != nil && drop(primaryExactTileBucket(tileID))
 	}
+	checkRebase := epoch.mayHaveRebase.Load()
 	rebaseFloorAt := func(tileID uint32) uint64 {
+		if !checkRebase {
+			return 0
+		}
 		entryIdx := epoch.lookupTileEntry(tileID)
 		if entryIdx == primaryExactNilIdx {
 			return 0
 		}
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
-			record := epoch.tileRecords.at(recIdx)
-			if record.gen <= atGen && record.rebased {
-				return record.gen
-			}
-		}
-		return 0
+		return epoch.rebaseFrom(pendingTileHead(epoch, pending, entryIdx), atGen)
 	}
 
 	// Liveness: flat table, minus dropped tiles, overlaid with the newest
@@ -957,8 +968,9 @@ func (c *Table) resolvePrimaryExactState(
 			if dropTile(entry.tileID) {
 				continue
 			}
-			for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+			for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
 				record := epoch.tileRecords.at(recIdx)
+				recIdx = record.next
 				if record.gen > atGen {
 					continue
 				}
@@ -1050,8 +1062,9 @@ func (c *Table) resolvePrimaryExactState(
 			termBytes := epoch.termBytesFor(entry)
 			var ownedTerm string
 			clear(seenTiles)
-			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
 				record := epoch.termRecords.at(recIdx)
+				recIdx = record.next
 				if record.gen > atGen || seenTiles[record.tileID] {
 					continue
 				}
@@ -1219,14 +1232,10 @@ func (c *Table) prepareDirtyPrimaryExactFold(
 func (c *Table) prepareDirtyPrimaryExactFoldOf(
 	epoch *primaryExactEpoch, atGen, baseGen uint64, pending *primaryExactPrepared,
 ) (primaryExactPrepared, error) {
-	for i := 0; i < epoch.tileEntryN; i++ {
-		entryIdx := uint32(i + 1)
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
-			record := epoch.tileRecords.at(recIdx)
-			if record.gen <= atGen && record.rebased {
-				return c.prepareFoldedPrimaryExactOf(
-					epoch, atGen, baseGen, nil, nil, nil, pending,
-				)
+	if epoch.mayHaveRebase.Load() {
+		for i := range epoch.tileEntryN {
+			if epoch.rebaseFrom(pendingTileHead(epoch, pending, uint32(i+1)), atGen) != 0 {
+				return c.prepareFoldedPrimaryExactOf(epoch, atGen, baseGen, nil, nil, nil, pending)
 			}
 		}
 	}
@@ -1302,8 +1311,9 @@ func (c *Table) foldLiveTable(
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
 		entry := &epoch.tileEntries[i]
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords.at(recIdx).next {
+		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
 			record := epoch.tileRecords.at(recIdx)
+			recIdx = record.next
 			if record.gen <= atGen {
 				changed = append(changed, primaryExactProbeTile{
 					tileID: entry.tileID, bits: record.live,
@@ -1406,8 +1416,9 @@ func (c *Table) foldDirtyIndex(
 		entry := &epoch.termEntries[entryIdx-1]
 		term := epoch.termBytesFor(entry)
 		lo := len(overlaySlab)
-		for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
+		for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
 			record := epoch.termRecords.at(recIdx)
+			recIdx = record.next
 			if record.gen > atGen {
 				continue
 			}

@@ -749,3 +749,35 @@ func TestStructuralPostingScratchOwnership(t *testing.T) {
 		t.Fatal("stale workspace after index change")
 	}
 }
+
+func TestExactRebaseVisibilityAcrossRecordGrowth(t *testing.T) {
+	e := newPrimaryExactEpoch(1)
+	c := &Table{primaryEpoch: e}
+	const first = primaryExactInitialRecords + 1
+	for gen := uint64(1); gen <= first+1; gen++ {
+		prepared := primaryExactPrepared{active: true}
+		if !c.emitPrimaryExactTileRecord(e, &prepared, 7, gen, gen, gen == first) {
+			t.Fatal(gen)
+		}
+		if e.mayHaveRebase.Load() != (gen >= first) {
+			t.Fatal("rebase guard before publication", gen)
+		}
+		c.installPrimaryExactResidentLocked(prepared)
+	}
+	for _, gen := range []uint64{first - 1, first, first + 1} {
+		want := uint64(first)
+		if gen < first {
+			want = 0
+		}
+		if got := e.rebaseFloor(7, gen); got != want {
+			t.Fatal(gen, got, want)
+		}
+		if got := e.resolveLiveWord(7, gen, true); got != gen {
+			t.Fatal(gen, got)
+		}
+	}
+	e.reset()
+	if e.mayHaveRebase.Load() {
+		t.Fatal("recycled epoch retained rebase guard")
+	}
+}
