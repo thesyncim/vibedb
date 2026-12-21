@@ -77,7 +77,11 @@ func formats(s cw.Shape, cells [][]query.Cell, typed []Column) []format {
 	for _, mode := range []struct {
 		name string
 		opts colwire.Options
-	}{{"colwire", colwire.Options{}}, {"colwire+lz4", colwire.Options{LZ4: true}}} {
+	}{{"colwire", colwire.Options{}}, {"colwire+lz4", colwire.Options{LZ4: true}},
+		{"colwire+shred", colwire.Options{Shred: true}}, {"colwire+shred+lz4", colwire.Options{Shred: true, LZ4: true}}} {
+		if mode.opts.Shred && s.Name != "jsondoc" {
+			continue // no other shape has objects
+		}
 		enc := colwire.NewEncoder(s.Cols, mode.opts)
 		var buf []byte
 		var dec colwire.Decoder
@@ -173,10 +177,14 @@ func touchViews(d *colwire.Decoder) int64 {
 		for _, x := range m {
 			sum += x
 		}
-		for _, s := range []*colwire.Strings{v.Strings(), v.JSON(), v.Spelled()} {
+		for _, s := range []*colwire.Strings{v.Strings(), v.Spelled()} {
 			for i := 0; i < s.Len(); i++ {
 				sum += int64(len(s.At(i)))
 			}
+		}
+		// Decode already unpacked every nested column.
+		if j := v.JSON(); j != nil {
+			sum += int64(j.Len())
 		}
 	}
 	return sum

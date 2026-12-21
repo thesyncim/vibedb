@@ -11,9 +11,10 @@ import (
 // kinds, dictionary codes, decimal scales, template digits) is one vector of
 // a count the surrounding structure already fixes.
 const (
-	vecFOR   = 0 // varint base, u8 width, values-base packed
-	vecDelta = 1 // varint first, varint minimum step, u8 width, steps-minimum packed
-	vecRLE   = 2 // uvarint runs, vector of run values, vector of run lengths-1
+	// Mode bytes 0 to 64 are frame of reference at that width: varint base,
+	// values-base packed.
+	vecDelta = 65 // varint first, varint minimum step, u8 width, steps-minimum packed
+	vecRLE   = 66 // uvarint runs, vector of run values, vector of run lengths-1
 )
 
 func varintLen(v int64) int {
@@ -63,7 +64,7 @@ func statVec(vals []int64) vecStats {
 	}
 	s := vecStats{min: lo, max: hi, minStep: stepLo, maxStep: stepHi, runs: n - same}
 	s.forBits = bits.Len64(uint64(s.max) - uint64(s.min))
-	s.forSize = 2 + varintLen(s.min) + columnbatch.PackedByteLen(n, s.forBits)
+	s.forSize = 1 + varintLen(s.min) + columnbatch.PackedByteLen(n, s.forBits)
 	if n > 1 {
 		s.stepBits = bits.Len64(uint64(s.maxStep) - uint64(s.minStep))
 		s.deltaSize = 2 + varintLen(first) + varintLen(s.minStep) + columnbatch.PackedByteLen(n-1, s.stepBits)
@@ -127,9 +128,8 @@ func appendPlainVec(dst []byte, vals []int64, s *vecStats) []byte {
 		dst = append(dst, byte(s.stepBits))
 		return columnbatch.PackDeltaInt64(dst, vals, s.minStep, s.stepBits)
 	}
-	dst = append(dst, vecFOR)
-	dst = binary.AppendVarint(dst, s.min)
 	dst = append(dst, byte(s.forBits))
+	dst = binary.AppendVarint(dst, s.min)
 	return columnbatch.PackFORInt64(dst, vals, s.min, s.forBits)
 }
 
@@ -178,7 +178,10 @@ func (d *Decoder) readVec(r *reader, n int) []int64 {
 		if r.bad {
 			return nil
 		}
-		out := d.takeInts(n)
+		out := d.takeInts(r, n)
+		if r.bad {
+			return nil
+		}
 		at := 0
 		for i, v := range runVals {
 			length := runLens[i]
@@ -210,11 +213,11 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 	if r.bad {
 		return nil
 	}
-	switch mode {
-	case vecFOR:
+	switch {
+	case mode <= 64:
 		base := r.varint()
-		bw := int(r.u8())
-		if r.bad || bw > 64 {
+		bw := int(mode)
+		if r.bad {
 			r.bad = true
 			return nil
 		}
@@ -222,10 +225,13 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 		if r.bad {
 			return nil
 		}
-		out := d.takeInts(n)
+		out := d.takeInts(r, n)
+		if r.bad {
+			return nil
+		}
 		columnbatch.UnpackFORInt64(out, packed, base, bw)
 		return out
-	case vecDelta:
+	case mode == vecDelta:
 		first := r.varint()
 		minStep := r.varint()
 		bw := int(r.u8())
@@ -237,7 +243,10 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 		if r.bad {
 			return nil
 		}
-		out := d.takeInts(n)
+		out := d.takeInts(r, n)
+		if r.bad {
+			return nil
+		}
 		columnbatch.UnpackDeltaInt64(out, packed, first, minStep, bw)
 		return out
 	default:

@@ -71,15 +71,18 @@ func (r *reader) bytes(n int) []byte {
 // and while the batch bytes are unchanged. A Decoder is reusable and
 // allocates nothing once its buffers reach the batch size.
 type Decoder struct {
-	// JSON decodes object and array values; nil reads their JSON spelling.
-	JSON JSONCodec
 	// MaxRows, when nonzero, refuses batches of more rows.
 	MaxRows int
+	// MaxBytes, when nonzero, refuses batches whose decoded vectors and
+	// texts need more memory. Constant vectors and nested arrays make a
+	// small batch decode to a large one, so set it for untrusted input.
+	MaxBytes int
 
 	rows  int
 	cols  []View
 	ints  []int64
 	used  int
+	spent int // bytes of MaxBytes used by this batch
 	arena []byte
 	text  []byte
 	kind  []query.Cell
@@ -102,7 +105,12 @@ type View struct {
 	mantissas []int64
 	strs      Strings
 	spelled   Strings
-	json      Strings
+	json      *JSONColumn // retained across batches; set when counts[kindJSON] != 0
+
+	// Position of the next value append renders, per kind.
+	at   [kindCount]int
+	next int
+	seen int
 
 	cells []query.Cell
 	built bool
@@ -171,8 +179,28 @@ func (v *View) Decimals() (mantissas, scales []int64) { return v.mantissas, v.sc
 // Strings returns the JSON string values' contents.
 func (v *View) Strings() *Strings { return &v.strs }
 
-// JSON returns the object and array values.
-func (v *View) JSON() *Strings { return &v.json }
+// JSON returns the object and array values, or nil when there is none.
+func (v *View) JSON() *JSONColumn {
+	if v.counts[kindJSON] == 0 {
+		return nil
+	}
+	return v.json
+}
+
+// Rows reports the column's row count.
+func (v *View) Rows() int { return v.rows }
+
+// reset clears v for a new batch of rows, keeping its buffers.
+func (v *View) reset(rows int) { *v = View{rows: rows, cells: v.cells[:0], json: v.json} }
+
+// release drops every reference into the batch, keeping buffers.
+func (v *View) release() {
+	clear(v.cells[:cap(v.cells)])
+	v.reset(0)
+	if v.json != nil {
+		v.json.release()
+	}
+}
 
 // Spelled returns the values kept as JSON spellings.
 func (v *View) Spelled() *Strings { return &v.spelled }
@@ -192,6 +220,9 @@ func (d *Decoder) Decode(src []byte) ([]byte, error) {
 	}
 	if err := d.decodeBody(body); err != nil {
 		d.Release()
+		for i := range d.cols[:cap(d.cols)] {
+			d.cols[:cap(d.cols)][i].json = nil // a failed stream cannot resume
+		}
 		return nil, err
 	}
 	return src[batchHeader+int(size):], nil
@@ -202,10 +233,7 @@ func (d *Decoder) Decode(src []byte) ([]byte, error) {
 // cells from the batch are invalid afterwards.
 func (d *Decoder) Release() {
 	for i := range d.cols[:cap(d.cols)] {
-		v := &d.cols[:cap(d.cols)][i]
-		clear(v.cells[:cap(v.cells)])
-		cells := v.cells[:0]
-		*v = View{cells: cells}
+		d.cols[:cap(d.cols)][i].release()
 	}
 	clear(d.kind[:cap(d.kind)])
 	clear(d.dict[:cap(d.dict)])
@@ -226,6 +254,7 @@ func (d *Decoder) decodeBody(src []byte) error {
 	d.arena = d.arena[:0]
 	d.text = d.text[:0]
 	d.used = 0
+	d.spent = 0
 	if cap(d.cols) < int(ncols) {
 		next := make([]View, ncols)
 		copy(next, d.cols[:cap(d.cols)])
@@ -234,9 +263,8 @@ func (d *Decoder) decodeBody(src []byte) error {
 	d.cols = d.cols[:ncols]
 	for i := range d.cols {
 		v := &d.cols[i]
-		cells := v.cells[:0]
-		*v = View{rows: d.rows, cells: cells}
-		if err := d.decodeColumn(&r, v); err != nil {
+		v.reset(d.rows)
+		if err := d.decodeColumn(&r, v, 0); err != nil {
 			return err
 		}
 	}
@@ -246,9 +274,23 @@ func (d *Decoder) decodeBody(src []byte) error {
 	return nil
 }
 
-func (d *Decoder) takeInts(n int) []int64 {
+// spend counts n decoded bytes against MaxBytes and fails r beyond it.
+func (d *Decoder) spend(r *reader, n int) bool {
+	if n < 0 || (d.MaxBytes > 0 && n > d.MaxBytes-d.spent) {
+		r.bad = true
+		return false
+	}
+	d.spent += n
+	return true
+}
+
+func (d *Decoder) takeInts(r *reader, n int) []int64 {
+	if n > maxInt/16 || !d.spend(r, 8*n) {
+		r.bad = true
+		return nil
+	}
 	if len(d.ints)-d.used < n {
-		d.ints = make([]int64, max(2*len(d.ints), d.used+n, 1024))
+		d.ints = make([]int64, max(2*len(d.ints), n, 1024))
 		d.used = 0
 	}
 	out := d.ints[d.used : d.used+n : d.used+n]
@@ -264,7 +306,7 @@ func (d *Decoder) reserve(n int) {
 	}
 }
 
-func (d *Decoder) decodeColumn(r *reader, v *View) error {
+func (d *Decoder) decodeColumn(r *reader, v *View, depth int) error {
 	rows := v.rows
 	shape := r.u8()
 	nullMode := shape & 3
@@ -361,7 +403,7 @@ func (d *Decoder) decodeColumn(r *reader, v *View) error {
 		}
 	}
 	if n := v.counts[kindJSON]; n != 0 {
-		if err := d.readVarlen(r, &v.json, n); err != nil {
+		if err := d.readNode(r, v, n, depth); err != nil {
 			return err
 		}
 	}
@@ -371,29 +413,24 @@ func (d *Decoder) decodeColumn(r *reader, v *View) error {
 	return nil
 }
 
-// readSection returns a section's bytes, decompressing into the arena.
-func (d *Decoder) readSection(r *reader) []byte {
-	mode := r.u8()
-	n := int(r.uvarint())
-	if r.bad || n < 0 {
-		r.bad = true
-		return nil
-	}
-	switch mode {
+// readSection returns a section of the given uncompressed size,
+// decompressing into the arena.
+func (d *Decoder) readSection(r *reader, size int) []byte {
+	switch r.u8() {
 	case sectionStored:
-		return r.bytes(n)
+		return r.bytes(size)
 	case sectionLZ4:
-		stored := r.uvarint()
-		src := r.bytes(n)
-		if r.bad || stored > uint64(n)*255+16 {
+		n := r.uvarint()
+		if r.bad || n > uint64(len(r.b)-r.off) || uint64(size) > n*255+16 || !d.spend(r, size) {
 			r.bad = true
 			return nil
 		}
-		d.reserve(int(stored))
+		src := r.bytes(int(n))
+		d.reserve(size)
 		start := len(d.arena)
-		dst := d.arena[start : start+int(stored)]
+		dst := d.arena[start : start+size]
 		got, err := lz4.UncompressBlock(src, dst)
-		if err != nil || got != int(stored) {
+		if err != nil || got != size {
 			r.bad = true
 			return nil
 		}
@@ -403,6 +440,20 @@ func (d *Decoder) readSection(r *reader) []byte {
 		r.bad = true
 		return nil
 	}
+}
+
+// totalLength sums lengths, failing r when one is negative or the sum plus
+// extra leaves the address space.
+func totalLength(r *reader, lens []int64, extra int) int {
+	total := int64(extra)
+	for _, l := range lens {
+		if l < 0 || l > int64(maxInt/2)-total {
+			r.bad = true
+			return 0
+		}
+		total += l
+	}
+	return int(total)
 }
 
 // quotedEnds turns lengths into end offsets over data laid out
@@ -432,7 +483,7 @@ func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
 	switch r.u8() {
 	case strPlain:
 		lens := d.readVec(r, n)
-		data := d.readSection(r)
+		data := d.readSection(r, totalLength(r, lens, n+1))
 		if r.bad || !quotedEnds(lens, data) {
 			return ErrCorrupt
 		}
@@ -444,7 +495,7 @@ func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
 			return ErrCorrupt
 		}
 		lens := d.readVec(r, int(size))
-		data := d.readSection(r)
+		data := d.readSection(r, totalLength(r, lens, int(size)+1))
 		if r.bad || !quotedEnds(lens, data) {
 			return ErrCorrupt
 		}
@@ -488,6 +539,9 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 		return ErrCorrupt
 	}
 	stride := width + 1
+	if n > maxInt/512 || !d.spend(r, n*stride+1) {
+		return ErrCorrupt
+	}
 	d.reserve(n*stride + 1)
 	base := len(d.arena)
 	d.arena = d.arena[:base+n*stride+1]
@@ -538,7 +592,7 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 // readVarlen reads n values cut by lengths, with no separators.
 func (d *Decoder) readVarlen(r *reader, s *Strings, n int) error {
 	lens := d.readVec(r, n)
-	data := d.readSection(r)
+	data := d.readSection(r, totalLength(r, lens, 0))
 	if r.bad {
 		return ErrCorrupt
 	}
@@ -637,7 +691,7 @@ func (d *Decoder) buildCells(v *View, cells []query.Cell) error {
 		case kindSpelled:
 			err = d.spelledCells(&v.spelled, seg)
 		case kindJSON:
-			err = d.jsonCells(&v.json, seg)
+			err = d.jsonCells(v, seg)
 		}
 		if err != nil {
 			return err
@@ -749,23 +803,27 @@ func (d *Decoder) spelledCells(s *Strings, out []query.Cell) error {
 	return nil
 }
 
-func (d *Decoder) jsonCells(s *Strings, out []query.Cell) error {
-	start := 0
-	for i, end := range s.ends {
-		v := s.data[start:end:end]
-		start = int(end)
-		if d.JSON != nil {
-			cell, err := d.JSON.Cell(v)
-			if err != nil {
-				return err
-			}
-			out[i] = cell
-			continue
+func (d *Decoder) jsonCells(v *View, out []query.Cell) error {
+	if text, ok := v.json.Text(); ok {
+		for i := range out {
+			out[i] = query.JSONValueCell(text.At(i))
 		}
-		if v[0] != '{' && v[0] != '[' {
+		return nil
+	}
+	v.rewind()
+	limit := maxInt
+	if d.MaxBytes > 0 {
+		limit = len(d.text) + d.MaxBytes - d.spent
+	}
+	first := len(d.text)
+	for i := range out {
+		start := len(d.text)
+		d.text = v.json.appendNext(d.text, limit)
+		if len(d.text) > limit {
 			return ErrCorrupt
 		}
-		out[i] = query.JSONValueCell(v)
+		out[i] = query.JSONValueCell(d.text[start:len(d.text):len(d.text)])
 	}
+	d.spent += len(d.text) - first
 	return nil
 }

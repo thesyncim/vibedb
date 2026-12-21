@@ -217,7 +217,7 @@ func FuzzDecode(f *testing.F) {
 		f.Add(batch[batchHeader:])
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		dec := Decoder{MaxRows: 1 << 16}
+		dec := Decoder{MaxRows: 1 << 16, MaxBytes: 1 << 24}
 		for _, src := range [][]byte{data} {
 			if _, err := dec.Decode(src); err == nil {
 				for c := 0; c < dec.Columns(); c++ {
