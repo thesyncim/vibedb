@@ -271,13 +271,24 @@ To walk the payload, start at byte 40.
    length. The template precedes its streams.
 6. If flag bit 1 is set, every row has a version stamp, and a stamp
    section ends the payload. It starts with a 16-byte header: i64 base
-   wall time, i32 base logical counter, u8 wall width, u8 logical width
-   and two zero bytes. Then come one wall delta per row of wall width
-   bits, rounded up to whole bytes, and one logical delta per row of
-   logical width bits, also rounded up. Bits are packed low bit first.
-   A row's stamp is the base plus its deltas. A leaf whose rows were all
-   written by one entry stores only the header. No other leaf class
-   stores stamps, and a writer refuses to put a stamped row into one.
+   wall time, i32 base logical counter, u8 wall width, u8 logical width,
+   u8 mode and u8 index width. Bits are packed low bit first, and each
+   run of values is rounded up to whole bytes.
+   - Mode 0 (direct): one wall delta per row of wall width bits, then
+     one logical delta per row of logical width bits. The index width
+     is zero.
+   - Mode 1 (dictionary): a u16 entry count of at least 2, then one wall
+     delta and one logical delta per entry, then one entry index per row
+     of index width bits (the bit length of the count minus one).
+     Entries are the distinct stamps in ascending order.
+
+   A stamp is the base plus its deltas. A writer computes both modes and
+   keeps the smaller, choosing direct on a tie. A leaf whose rows were all
+   written by one entry stores only the header. Rows written hours apart
+   by a few entries cost a few bits each in dictionary mode, instead of
+   about 6 bytes each in direct mode. A writer that patches existing rows
+   re-encodes only this section. No other leaf class stores stamps, and
+   a writer refuses to put a stamped row into one.
 
 ### Read a columnar leaf
 

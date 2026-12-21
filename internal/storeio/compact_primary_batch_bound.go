@@ -18,11 +18,13 @@ import (
 // charges that factor as well. The trailing summary section is charged at its
 // complete 4 KiB ceiling whenever summaries exist. A caller must compare the
 // returned value with the compact leaf payload limit before publishing an
-// overlay record; a false result declines the row-overlay lane.
+// overlay record; a false result declines the row-overlay lane. A stamped
+// stripe's stamp section is charged at its direct-mode ceiling of 63 wall and
+// 31 logical bits a row, which bounds any later restamp.
 func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 	replacements []CommonPrimaryUnifiedReplacement,
 ) (payload int, ok bool, err error) {
-	if v == nil || v.stamped || len(v.payload) == 0 || len(replacements) == 0 ||
+	if v == nil || len(v.payload) == 0 || len(replacements) == 0 ||
 		v.shapeCount == 0 {
 		return 0, false, nil
 	}
@@ -48,6 +50,9 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 			if !slotOK || admittedSlot != replacement.Slot {
 				return 0, false, nil
 			}
+		}
+		if replacement.Stamp.IsZero() == v.stamped || !replacement.Stamp.valid() {
+			return 0, false, nil
 		}
 		if replacement.ScalarPatch.exact() {
 			base, decoded := v.AppendValue(nil, rank)
@@ -150,6 +155,15 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		}
 		payload += CompactPrimarySummaryMaxBytes - len(v.summaryRaw)
 	}
+	if v.stamped {
+		// Later batches bound by this value restamp rows too, and a new stamp
+		// can widen the section to its direct-mode ceiling.
+		ceiling := compactPrimaryStampSectionCeiling(v.rows)
+		if payload > int(^uint(0)>>1)-ceiling+v.stampBytes {
+			return 0, false, nil
+		}
+		payload += max(0, ceiling-v.stampBytes)
+	}
 	return payload, true, nil
 }
 
@@ -163,7 +177,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	slot uint8,
 	patch CommonPrimaryUnifiedScalarPatch,
 ) (shape, hole int, ok bool, err error) {
-	if v == nil || v.stamped || len(key) == 0 || !patch.valid() {
+	if v == nil || len(key) == 0 || !patch.valid() {
 		return 0, 0, false, nil
 	}
 	rank, found := v.FindKey(key)

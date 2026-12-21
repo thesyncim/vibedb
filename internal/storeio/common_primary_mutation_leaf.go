@@ -105,13 +105,55 @@ func AdmittedPrimaryLeafForMutation(
 
 // AdmittedPrimaryLeafForMutationWithScratch renders a compact stripe into an
 // owned raw mutation workspace. The returned bytes never alias the admitted
-// durable page, so callers must copy-on-write.
+// durable page, so callers must copy-on-write. A stamped stripe is refused
+// with ErrPrimaryLeafStampUnsupported: the common workspace stores no stamps,
+// so a caller that re-encodes it from its records would drop every row's
+// version. Such callers use AdmittedPrimaryLeafForMutationStamped.
 func AdmittedPrimaryLeafForMutationWithScratch(
 	page []byte,
 	seed [16]byte,
 	bucket BucketID,
 	bounds CommonPrimaryLeafBounds,
 	scratch *PrimaryLeafMutationScratch,
+) (CommonPrimaryLeafView, error) {
+	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, nil)
+}
+
+// PrimaryLeafSlotStamps carries the row stamps of a stamped compact stripe
+// across a common mutation workspace, which stores none. BySlot is indexed by
+// the workspace's stable slot, so it stays correct while rows are inserted,
+// replaced or deleted in place; a caller sets the stamp of every slot it
+// writes and rejoins BySlot[record.Slot] onto each record before re-encoding
+// the stripe.
+type PrimaryLeafSlotStamps struct {
+	Stamped bool
+	BySlot  [CommonPrimaryLeafWideSlots]RowStamp
+}
+
+// AdmittedPrimaryLeafForMutationStamped is AdmittedPrimaryLeafForMutation-
+// WithScratch for callers that carry stamps: it fills stamps (cleared first)
+// with the stripe's row stamps by slot and admits stamped stripes.
+func AdmittedPrimaryLeafForMutationStamped(
+	page []byte,
+	seed [16]byte,
+	bucket BucketID,
+	bounds CommonPrimaryLeafBounds,
+	scratch *PrimaryLeafMutationScratch,
+	stamps *PrimaryLeafSlotStamps,
+) (CommonPrimaryLeafView, error) {
+	if stamps == nil {
+		return CommonPrimaryLeafView{}, fmt.Errorf("%w: nil slot stamps", ErrInvalidWrite)
+	}
+	return admittedPrimaryLeafForMutation(page, seed, bucket, bounds, scratch, stamps)
+}
+
+func admittedPrimaryLeafForMutation(
+	page []byte,
+	seed [16]byte,
+	bucket BucketID,
+	bounds CommonPrimaryLeafBounds,
+	scratch *PrimaryLeafMutationScratch,
+	stamps *PrimaryLeafSlotStamps,
 ) (CommonPrimaryLeafView, error) {
 	header, headerOK := decodePageHeader(page)
 	if !headerOK {
@@ -135,6 +177,13 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 	if !ok {
 		return CommonPrimaryLeafView{}, fmt.Errorf(
 			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
+		)
+	}
+	if stamps != nil {
+		*stamps = PrimaryLeafSlotStamps{Stamped: stripe.HasStamps()}
+	} else if stripe.HasStamps() {
+		return CommonPrimaryLeafView{}, fmt.Errorf(
+			"%w: %w: stamped stripe in a mutation workspace", ErrInvalidWrite, ErrPrimaryLeafStampUnsupported,
 		)
 	}
 	var records []CommonPrimaryLeafRecord
@@ -162,7 +211,8 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 			}
 			stamp, _ := stripe.StampAt(row)
 			records[row] = CommonPrimaryLeafRecord{
-				Key: key, Value: value, Stamp: stamp,
+				Key: key, Value: value,
+				StampWall: stamp.Wall, StampLogical: stamp.Logical,
 			}
 		}
 	}
@@ -188,6 +238,13 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 			}
 			return CommonPrimaryLeafView{}, err
 		}
+		if stamps != nil && stamps.Stamped {
+			// Placement assigned the slots; move each stamp beside its slot.
+			for i := range records {
+				stamps.BySlot[records[i].Slot] = records[i].Stamp()
+				records[i].SetStamp(RowStamp{})
+			}
+		}
 		var dst []byte
 		if scratch == nil {
 			dst = make([]byte, attempt.pageSize)
@@ -207,6 +264,13 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 		); err != nil {
 			if errors.Is(err, ErrCommonPrimaryLeafNeedsWide) ||
 				errors.Is(err, ErrCommonPrimaryLeafFull) {
+				if stamps != nil && stamps.Stamped {
+					// The next attempt places again: put the stamps back.
+					for i := range records {
+						records[i].SetStamp(stamps.BySlot[records[i].Slot])
+					}
+					stamps.BySlot = [CommonPrimaryLeafWideSlots]RowStamp{}
+				}
 				continue
 			}
 			return CommonPrimaryLeafView{}, err

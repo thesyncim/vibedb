@@ -158,14 +158,28 @@ func DecodePrimaryOverflowRef(raw []byte) PageRef {
 // the build-and-mutate spelling: the slot is authoritative so an update or
 // delete lands on the same physical slot the key already occupies. Key and
 // Value.Inline are borrowed until the encoder returns.
+//
+// The row's version (see RowStamp) is split across StampLogical, which sits in
+// the padding after Slot, and StampWall at the end, so the record stays 96
+// bytes; Stamp and SetStamp read and write it as one value. Only the compact
+// stripe stores stamps; every other leaf class refuses a stamped record rather
+// than drop its version.
 type CommonPrimaryLeafRecord struct {
-	Slot  uint8
-	Key   []byte
-	Value CommonPrimaryLeafValue
-	// Stamp is the row's version, or zero for an unversioned row. Only the
-	// compact stripe stores stamps; every other leaf class refuses a
-	// stamped record rather than drop its version.
-	Stamp RowStamp
+	Slot         uint8
+	StampLogical int32
+	Key          []byte
+	Value        CommonPrimaryLeafValue
+	StampWall    int64
+}
+
+// Stamp returns the record's row version, zero when unversioned.
+func (r *CommonPrimaryLeafRecord) Stamp() RowStamp {
+	return RowStamp{Wall: r.StampWall, Logical: r.StampLogical}
+}
+
+// SetStamp sets the record's row version.
+func (r *CommonPrimaryLeafRecord) SetStamp(stamp RowStamp) {
+	r.StampWall, r.StampLogical = stamp.Wall, stamp.Logical
 }
 
 // RowStamp is the version of one stored row: the hybrid-logical commit clock
@@ -186,7 +200,7 @@ var ErrPrimaryLeafStampUnsupported = errors.New("storeio: primary leaf class sto
 // stampedPrimaryRecords reports whether any record carries a stamp.
 func stampedPrimaryRecords(records []CommonPrimaryLeafRecord) bool {
 	for i := range records {
-		if !records[i].Stamp.IsZero() {
+		if records[i].StampWall != 0 || records[i].StampLogical != 0 {
 			return true
 		}
 	}
