@@ -150,7 +150,9 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 		space := float64(alloc) / float64(max(logical, 1))
 		wamp := float64(device-lastDevice) / float64(max(written-lastWritten, 1))
 		pending := float64(us.PendingRetiredBytes) / float64(max(logical, 1))
-		if elapsed := now.Sub(start); elapsed > duration/4 {
+		// The data file holds only checkpointed images; until the first
+		// checkpoint the WAL holds every row, so its allocation says nothing.
+		if elapsed := now.Sub(start); elapsed > duration/4 && gs.Checkpoints > 0 {
 			peakAmp = max(peakAmp, space)
 			peakPending = max(peakPending, pending)
 			if elapsed <= duration/2 {
