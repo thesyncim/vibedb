@@ -52,3 +52,14 @@ func extractVoterFile(path string, tr *tar.Reader, buf []byte) error {
 	}
 	return errors.Join(e, f.Close())
 }
+
+func writeDevExclusive(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, werr := file.Write(data)
+	serr := file.Sync()
+	cerr := file.Close()
+	return errors.Join(werr, serr, cerr)
+}

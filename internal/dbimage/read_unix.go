@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,15 +32,16 @@ func ReadInto(path string, max int, dst []byte) ([]byte, error) {
 // Compare from the same descriptor used to check the length. Replacing
 // bootstrap metadata never needs two full copies of the manifest in RAM.
 func sameFileBytes(path string, raw []byte) bool {
-	fd, size, err := openMetadata(path, len(raw))
+	fd, size, err := openRegular(path, unix.O_NOFOLLOW)
 	if err != nil {
 		return false
 	}
 	defer unix.Close(fd)
-	if size != len(raw) {
+	if size != int64(len(raw)) || size == 0 {
 		return false
 	}
-	var buf [8192]byte
+	buf := imageblock.Borrow()
+	defer buf.Release()
 	for len(raw) > 0 {
 		n := min(len(raw), len(buf))
 		if readMetadata(fd, path, buf[:n]) != nil || !bytes.Equal(buf[:n], raw[:n]) {
@@ -65,10 +68,7 @@ func openMetadata(path string, max int) (int, int, error) {
 // for a regular file from stalling recovery.
 func openRegular(path string, extra int) (int, int64, error) {
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | extra
-	fd, err := unix.Open(path, flags, 0)
-	for err == unix.EINTR {
-		fd, err = unix.Open(path, flags, 0)
-	}
+	fd, err := storeio.OpenAt(unix.AT_FDCWD, path, "", flags, 0)
 	if err != nil {
 		return -1, 0, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -105,10 +105,7 @@ func readMetadata(fd int, path string, raw []byte) error {
 // IsRegular rejects missing files, special files and symlinks.
 func IsRegular(path string) bool {
 	var st unix.Stat_t
-	err := unix.Lstat(path, &st)
-	for err == unix.EINTR {
-		err = unix.Lstat(path, &st)
-	}
+	err := storeio.StatAt(unix.AT_FDCWD, path, &st, unix.AT_SYMLINK_NOFOLLOW)
 	return err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG
 }
 
@@ -120,7 +117,9 @@ func Digest(path string, buf []byte) ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	if len(buf) == 0 {
-		buf = make([]byte, 32<<10)
+		block := imageblock.Borrow()
+		defer block.Release()
+		buf = block[:]
 	}
 	h := sha256.New()
 	for {

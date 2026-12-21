@@ -6,9 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,25 +18,12 @@ func markerDirectory(root *os.Root) *os.File {
 	return dir
 }
 
-// Use caller-owned storage for both the NUL-terminated name and stat.
-// Unsupported paths and syscall errors take the portable path so callers
-// still receive the original os.PathError and closed-handle diagnostics.
-func markerStatAt(fd uintptr, path string, flags int, st *unix.Stat_t) bool {
-	var name [1024]byte
-	if len(path) == 0 || len(path) >= len(name) || strings.IndexByte(path, 0) >= 0 {
-		return false
-	}
-	copy(name[:], path)
-	_, _, errno := syscall.Syscall6(markerFstatat, fd, uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(st)), uintptr(flags), 0, 0)
-	return errno == 0
-}
-
 func (m *TxnMarker) matchesEntry(file *os.File, name string) bool {
 	if m.directory == nil || name == "." || name == ".." || name == "/" {
 		return false
 	}
 	var entry unix.Stat_t
-	ok := markerStatAt(m.directory.Fd(), name, unix.AT_SYMLINK_NOFOLLOW, &entry)
+	ok := StatAt(int(m.directory.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW) == nil
 	runtime.KeepAlive(m.directory)
 	if !ok || entry.Mode&unix.S_IFMT != unix.S_IFREG {
 		return false
@@ -59,16 +44,14 @@ func (m *TxnMarker) matchesTable(file *os.File) bool {
 		return false
 	}
 	var dir unix.Stat_t
-	cwd := int(unix.AT_FDCWD)
-	return markerStatAt(uintptr(cwd), filepath.Dir(file.Name()), 0, &dir) && dir.Dev == id.Dev && dir.Ino == id.Ino && m.matchesEntry(file, filepath.Base(file.Name()))
+	return StatAt(unix.AT_FDCWD, filepath.Dir(file.Name()), &dir, 0) == nil && dir.Dev == id.Dev && dir.Ino == id.Ino && m.matchesEntry(file, filepath.Base(file.Name()))
 }
 
 // RegularEntryIdentity inspects a live path without following its final
 // symlink. False asks the caller to use the portable check and diagnostics.
 func RegularEntryIdentity(path string) (dev, ino uint64, ok bool) {
 	var entry unix.Stat_t
-	cwd := int(unix.AT_FDCWD)
-	if !markerStatAt(uintptr(cwd), path, unix.AT_SYMLINK_NOFOLLOW, &entry) || entry.Mode&unix.S_IFMT != unix.S_IFREG {
+	if StatAt(unix.AT_FDCWD, path, &entry, unix.AT_SYMLINK_NOFOLLOW) != nil || entry.Mode&unix.S_IFMT != unix.S_IFREG {
 		return 0, 0, false
 	}
 	return uint64(entry.Dev), uint64(entry.Ino), true

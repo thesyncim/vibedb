@@ -28,6 +28,9 @@ func ReadInto(path string, max int, dst []byte) ([]byte, error) {
 }
 
 func sameFileBytes(path string, raw []byte) bool {
+	if !IsRegular(path) {
+		return false
+	}
 	previous, err := ReadFile(path, len(raw))
 	return err == nil && bytes.Equal(previous, raw)
 }

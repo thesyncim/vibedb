@@ -205,7 +205,7 @@ func runClusterInitOperator(arguments []string) int {
 		return 1
 	}
 	profilePath := filepath.Join(outDir, "operator-profile.vibejson")
-	if err := writeDevExclusive(profilePath, profileRaw, 0o600); err != nil {
+	if err := writeDevExclusive(profilePath, profileRaw); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster init-operator: write profile: %v\n", err)
 		return 1
 	}
@@ -353,7 +353,7 @@ func runClusterInitNode(arguments []string) int {
 		return 1
 	}
 	keyMaterialPath := filepath.Join(outDir, "node-log.key")
-	if err := writeDevExclusive(keyMaterialPath, keyMaterial, 0o600); err != nil {
+	if err := writeDevExclusive(keyMaterialPath, keyMaterial); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster init-node: write node-log key: %v\n", err)
 		return 1
 	}
@@ -423,7 +423,7 @@ func runClusterInitNode(arguments []string) int {
 		return 1
 	}
 	prepPath := filepath.Join(outDir, "prepare-node.vibejson")
-	if err := writeDevExclusive(prepPath, prepRaw, 0o600); err != nil {
+	if err := writeDevExclusive(prepPath, prepRaw); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster init-node: write prepare manifest: %v\n", err)
 		return 1
 	}
@@ -453,7 +453,7 @@ func runClusterInitNode(arguments []string) int {
 		return 1
 	}
 	descPath := filepath.Join(outDir, "node-descriptor.vibejson")
-	if err := writeDevExclusive(descPath, descRaw, 0o600); err != nil {
+	if err := writeDevExclusive(descPath, descRaw); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster init-node: write node descriptor: %v\n", err)
 		return 1
 	}
@@ -633,10 +633,10 @@ func mintScaleLeafCertificate(
 	if err != nil {
 		return replication.Digest{}, err
 	}
-	if err := writeDevExclusive(certOutPath, leafPEM, 0o600); err != nil {
+	if err := writeDevExclusive(certOutPath, leafPEM); err != nil {
 		return replication.Digest{}, err
 	}
-	if err := writeDevExclusive(keyOutPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}), 0o600); err != nil {
+	if err := writeDevExclusive(keyOutPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})); err != nil {
 		return replication.Digest{}, err
 	}
 	pubDER, err := x509.MarshalPKIXPublicKey(&leafKey.PublicKey)

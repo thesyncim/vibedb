@@ -908,7 +908,7 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 	var durableAckKeyHex [sha256.Size * 2]byte
 	hex.Encode(durableAckKeyHex[:], durableAckKey[:])
 	clear(durableAckKey[:])
-	if err := writeDevExclusive(durableAckKeyPath, durableAckKeyHex[:], 0o600); err != nil {
+	if err := writeDevExclusive(durableAckKeyPath, durableAckKeyHex[:]); err != nil {
 		clear(durableAckKeyHex[:])
 		return devClusterManifest{}, err
 	}
@@ -918,7 +918,7 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 	if _, err := io.ReadFull(cryptorand.Reader, keyMaterial); err != nil {
 		return devClusterManifest{}, err
 	}
-	if err := writeDevExclusive(keySource, keyMaterial, 0o600); err != nil {
+	if err := writeDevExclusive(keySource, keyMaterial); err != nil {
 		return devClusterManifest{}, err
 	}
 	clear(keyMaterial)
@@ -985,7 +985,7 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 			if e != nil {
 				return m, e
 			}
-			if e = writeDevExclusive(prepPath, raw, 0o600); e != nil {
+			if e = writeDevExclusive(prepPath, raw); e != nil {
 				return m, e
 			}
 			(*role.members)[i] = devClusterMember{Member: uint64(i + 1), Node: role.prepareMembers[i].NodeID, Store: hex.EncodeToString(stores[identityIndex][:]), Peer: ports[base], Native: ports[base+1], Snapshot: ports[base+2], Control: ports[base+3], ServeManifest: filepath.Join(memberRoot, "serve-rf3.vibejson")}
@@ -1003,7 +1003,7 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 	if err != nil {
 		return m, err
 	}
-	if err = writeDevExclusive(manifestPath, raw, 0o600); err != nil {
+	if err = writeDevExclusive(manifestPath, raw); err != nil {
 		return m, err
 	}
 	if err = syncDevDir(options.root); err != nil {
@@ -2291,7 +2291,7 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 	}
 	roots := filepath.Join(root, "roots.pem")
 	rootsPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	if err = writeDevExclusive(roots, rootsPEM, 0o600); err != nil {
+	if err = writeDevExclusive(roots, rootsPEM); err != nil {
 		return nil, "", err
 	}
 	// Every leaf uses the same subject and validity window. Only the
@@ -2340,7 +2340,7 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 		if e != nil {
 			return nil, "", e
 		}
-		if e = writeDevExclusive(certPath, certPEM, 0o600); e != nil {
+		if e = writeDevExclusive(certPath, certPEM); e != nil {
 			return nil, "", e
 		}
 		private.Reset()
@@ -2348,7 +2348,7 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 			return nil, "", e
 		}
 		keyPEM := private.Bytes()
-		if e = writeDevExclusive(keyPath, keyPEM, 0o600); e != nil {
+		if e = writeDevExclusive(keyPath, keyPEM); e != nil {
 			return nil, "", e
 		}
 		if issued != nil {
@@ -2388,7 +2388,7 @@ func writeDevPolicy(path string, nodes []rafttransport.NodeID, client rafttransp
 	if err != nil {
 		return err
 	}
-	return writeDevExclusive(path, raw, 0o600)
+	return writeDevExclusive(path, raw)
 }
 
 func writeDevHotShardCapacity(
@@ -2420,7 +2420,7 @@ func writeDevHotShardCapacity(
 	if err != nil {
 		return errors.Join(errDevCluster, err)
 	}
-	return writeDevExclusive(path, raw, 0o600)
+	return writeDevExclusive(path, raw)
 }
 
 func writeDevReplicaControl(path string, cluster devClusterManifest) error {
@@ -2432,7 +2432,7 @@ func writeDevReplicaControl(path string, cluster devClusterManifest) error {
 	if err != nil {
 		return err
 	}
-	return writeDevExclusive(path, raw, 0o600)
+	return writeDevExclusive(path, raw)
 }
 
 func devReplicaControlConfig(cluster devClusterManifest) (devReplicaControlManifest, error) {
@@ -2834,16 +2834,6 @@ func runDevCommand(binary string, args ...string) error {
 		return errors.Join(err, errors.New(diagnostic.String()))
 	}
 	return nil
-}
-func writeDevExclusive(path string, data []byte, mode os.FileMode) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-	if err != nil {
-		return err
-	}
-	_, werr := file.Write(data)
-	serr := file.Sync()
-	cerr := file.Close()
-	return errors.Join(werr, serr, cerr)
 }
 func readDevFile(path string, limit int) ([]byte, error) {
 	data, err := dbimage.ReadFile(path, limit)

@@ -86,7 +86,7 @@ func writeDevPhysicalPolicy(path string, storage, gateways []rafttransport.NodeI
 	if err != nil {
 		return err
 	}
-	return writeDevExclusive(path, raw, 0o600)
+	return writeDevExclusive(path, raw)
 }
 
 func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string) (devClusterManifest, error) {
@@ -215,7 +215,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	ackHex := make([]byte, hex.EncodedLen(len(ack)))
 	hex.Encode(ackHex, ack[:])
 	clear(ack[:])
-	if err := writeDevExclusive(ackPath, ackHex, 0o600); err != nil {
+	if err := writeDevExclusive(ackPath, ackHex); err != nil {
 		clear(ackHex)
 		return devClusterManifest{}, err
 	}
@@ -225,7 +225,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	if _, err := io.ReadFull(cryptorand.Reader, keyMaterial); err != nil {
 		return devClusterManifest{}, err
 	}
-	if err := writeDevExclusive(keySource, keyMaterial, 0o600); err != nil {
+	if err := writeDevExclusive(keySource, keyMaterial); err != nil {
 		clear(keyMaterial)
 		return devClusterManifest{}, err
 	}
@@ -417,7 +417,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	if err != nil {
 		return devClusterManifest{}, err
 	}
-	if err := writeDevExclusive(manifestPath, raw, 0o600); err != nil {
+	if err := writeDevExclusive(manifestPath, raw); err != nil {
 		return devClusterManifest{}, err
 	}
 	if err := syncDevDir(options.root); err != nil {

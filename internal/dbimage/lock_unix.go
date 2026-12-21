@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
 )
 
@@ -15,23 +16,23 @@ import (
 // follow a substituted link or register a nonregular file as a writer.
 func openSupervisor(path string) (*os.File, error) {
 	const flags = unix.O_DIRECTORY | unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	dir, err := unix.Open(path, flags, 0)
+	dir, err := storeio.OpenAt(unix.AT_FDCWD, path, "", flags, 0)
 	if err == unix.ENOENT {
 		if err = os.MkdirAll(path, 0700); err != nil {
 			return nil, err
 		}
-		dir, err = unix.Open(path, flags, 0)
+		dir, err = storeio.OpenAt(unix.AT_FDCWD, path, "", flags, 0)
 	}
 	if err != nil {
 		return nil, errors.Join(ErrInvalidFile, &os.PathError{Op: "open", Path: path, Err: err})
 	}
 	defer unix.Close(dir)
 	var st unix.Stat_t
-	err = unix.Fstatat(dir, LockName, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err = storeio.StatAt(dir, LockName, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG || err != nil && err != unix.ENOENT {
 		return nil, errors.Join(ErrInvalidFile, err)
 	}
-	fd, err := unix.Openat(dir, LockName, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
+	fd, err := storeio.OpenAt(dir, LockName, "", unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: filepath.Join(path, LockName), Err: err}
 	}
@@ -51,7 +52,7 @@ func verifySupervisor(path string, file *os.File) error {
 	err := unix.Fstat(int(file.Fd()), &held)
 	runtime.KeepAlive(file)
 	if err == nil {
-		err = unix.Lstat(filepath.Join(path, LockName), &named)
+		err = storeio.StatAt(unix.AT_FDCWD, filepath.Join(path, LockName), &named, unix.AT_SYMLINK_NOFOLLOW)
 	}
 	if err != nil || held.Dev != named.Dev || held.Ino != named.Ino {
 		return errors.Join(ErrInvalidFile, err)

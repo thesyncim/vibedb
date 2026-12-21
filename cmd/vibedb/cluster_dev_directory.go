@@ -104,7 +104,7 @@ func writeDevInitialNodeDirectory(cluster devClusterManifest, issued map[string]
 	if err != nil {
 		return err
 	}
-	if err := writeDevExclusive(path, raw, 0600); err != nil {
+	if err := writeDevExclusive(path, raw); err != nil {
 		return err
 	}
 	if proof := cluster.genesisProof; proof != nil {

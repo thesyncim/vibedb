@@ -675,7 +675,7 @@ func writeDevFileOnce(path string, raw []byte) error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return writeDevExclusive(path, raw, 0o600)
+	return writeDevExclusive(path, raw)
 }
 
 func replaceDevFile(path string, data []byte) error { return dbimage.Replace(path, data) }

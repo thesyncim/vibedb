@@ -164,3 +164,28 @@ func TestReplaceStreamFailure(t *testing.T) {
 		t.Fatal("prior archive lost", err)
 	}
 }
+
+func TestReplaceIdenticalSymlinkPublishesRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "manifest")
+	raw := []byte("identical")
+	if err := os.WriteFile(target, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if err := Replace(link, raw); err != nil {
+		t.Fatal(err)
+	}
+	if !IsRegular(link) {
+		t.Fatal("replacement retained symlink")
+	}
+	if err := os.WriteFile(target, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(link); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("replacement followed target: %q %v", got, err)
+	}
+}

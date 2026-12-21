@@ -247,6 +247,12 @@ The launcher rejects duplicate top-level fields, including names written
 with equivalent JSON escapes. It reads group entries directly from the
 manifest buffer and only rewrites the inventory when membership changes.
 
+On Linux and macOS, the launcher creates credentials and extracts seed files
+with exclusive creation and owner-only permissions. Each file is synced
+before the operation returns success. A pre-existing file or symlink blocks
+creation. When replacing a manifest, the launcher can skip an identical
+regular file. An identical symlink target still requires replacing the link.
+
 Before a voter can campaign, its receiver installs an isolated seed,
 verifies the SHA-256 checksum over the entire transfer, checks the serving
 manifest, syncs its files and publishes the directory.

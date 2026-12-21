@@ -4,10 +4,12 @@ package main
 
 import (
 	"archive/tar"
+	"errors"
 	"io"
 	"os"
 	"syscall"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
 )
 
@@ -15,10 +17,7 @@ import (
 // symlink or block on a FIFO. Avoid poll descriptors and finalizers per member.
 func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
 	const flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	fd, err := unix.Open(path, flags, 0)
-	for err == unix.EINTR {
-		fd, err = unix.Open(path, flags, 0)
-	}
+	fd, err := storeio.OpenAt(unix.AT_FDCWD, path, "", flags, 0)
 	if err != nil {
 		return &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -60,43 +59,21 @@ func privateVoterFile(info os.FileInfo) bool {
 	return ok && st.Nlink == 1 && info.Mode() == 0600 && st.Uid == uint32(os.Geteuid())
 }
 
-// Use the transfer block directly. As with the sender, these regular
-// files need no poll descriptor or finalizer.
-func extractVoterFile(path string, tr *tar.Reader, buf []byte) (err error) {
-	const flags = unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW
-	fd, e := unix.Open(path, flags, 0600)
-	for e == unix.EINTR {
-		fd, e = unix.Open(path, flags, 0600)
-	}
+// Credentials and extracted seed members use one exclusive file creation
+// and durability path. The caller publishes the parent directory separately.
+func writePrivateFile(path string, write func(storeio.FDWriter) error) (err error) {
+	const flags = unix.O_CREAT | unix.O_EXCL | unix.O_WRONLY | unix.O_NOFOLLOW
+	fd, e := storeio.OpenAt(unix.AT_FDCWD, path, "", flags, 0600)
 	if e != nil {
 		return &os.PathError{Op: "create", Path: path, Err: e}
 	}
 	defer func() {
-		if e := unix.Close(fd); err == nil && e != nil {
-			err = &os.PathError{Op: "close", Path: path, Err: e}
+		if e := unix.Close(fd); e != nil {
+			err = errors.Join(err, &os.PathError{Op: "close", Path: path, Err: e})
 		}
 	}()
-	for {
-		n, readErr := tr.Read(buf)
-		for off := 0; off < n; {
-			written, e := unix.Write(fd, buf[off:n])
-			if e == unix.EINTR {
-				continue
-			}
-			if e != nil {
-				return &os.PathError{Op: "write", Path: path, Err: e}
-			}
-			if written == 0 {
-				return io.ErrShortWrite
-			}
-			off += written
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return readErr
-		}
+	if err := write(storeio.FDWriter(fd)); err != nil {
+		return &os.PathError{Op: "write", Path: path, Err: err}
 	}
 	for {
 		e = syncVoterMember(fd)
@@ -108,4 +85,28 @@ func extractVoterFile(path string, tr *tar.Reader, buf []byte) (err error) {
 		return &os.PathError{Op: "sync", Path: path, Err: e}
 	}
 	return nil
+}
+
+func writeDevExclusive(path string, data []byte) error {
+	return writePrivateFile(path, func(out storeio.FDWriter) error {
+		_, err := out.Write(data)
+		return err
+	})
+}
+
+func extractVoterFile(path string, tr *tar.Reader, buf []byte) error {
+	return writePrivateFile(path, func(out storeio.FDWriter) error {
+		for {
+			n, err := tr.Read(buf)
+			if _, e := out.Write(buf[:n]); e != nil {
+				return e
+			}
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	})
 }
