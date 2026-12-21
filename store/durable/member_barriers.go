@@ -147,17 +147,11 @@ func (op memberOperation) run(i int) memberResult {
 		if !c.hasPendingWALBackedStateLocked() {
 			return memberResult{}
 		}
+		// Leaf removals and merges already ran inline after each transition
+		// (reclaimPrimaryLeavesInlineLocked). Nothing may publish between this
+		// flush and the root-vector capture.
 		if err := c.checkpointBufferedLocked(); err != nil {
 			return memberResult{err: err, poison: true}
-		}
-		if !c.closed && !c.primaryStructuralActive {
-			if c.primaryEmptyCount > 0 {
-				c.reclaimEmptyPrimaryLeavesLocked()
-			}
-			if c.primaryUnderfilledCount > 0 {
-				c.mergeUnderfilledPrimaryLeavesLocked()
-			}
-			c.reclaimTrailingSpaceLocked()
 		}
 	default:
 		panic("unknown checkpoint phase")

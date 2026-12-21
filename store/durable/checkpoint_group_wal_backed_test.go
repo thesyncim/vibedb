@@ -69,6 +69,10 @@ func copyDirFiles(t *testing.T, src, dst string) {
 	}
 }
 
+// testWALBackedCheckpointBytes is the CheckpointBytes the WAL-backed test
+// group helpers pass; zero selects the default budget.
+var testWALBackedCheckpointBytes uint64
+
 func createWALBackedTestGroup(
 	t *testing.T,
 	dir string,
@@ -134,6 +138,7 @@ func createWALBackedTestGroupQueue(t *testing.T, dir string, checkpointEvery uin
 	}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
 		CheckpointEvery: checkpointEvery,
+		CheckpointBytes: testWALBackedCheckpointBytes,
 		WALBacked:       true,
 	})
 	if err != nil {
@@ -195,7 +200,7 @@ func reopenWALBackedTestGroup(
 			{File: userFile, Options: userOpts},
 		},
 		[]string{"system", "user"},
-		CheckpointGroupOptions{CheckpointEvery: checkpointEvery},
+		CheckpointGroupOptions{CheckpointEvery: checkpointEvery, CheckpointBytes: testWALBackedCheckpointBytes},
 	)
 	if err != nil {
 		_ = sysFile.Close()

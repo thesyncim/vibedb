@@ -275,27 +275,6 @@ func (c *Table) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
 	return false
 }
 
-func (c *Table) hasWALBackedTailReclaimWorkLocked() bool {
-	if c == nil || c.closed || c.journalReplaying || c.file == nil || c.committer == nil ||
-		c.onlineMigrationObserver != nil || c.primaryStructuralActive ||
-		c.options.PhysicalCapacityBytes != 0 ||
-		c.options.MaterializationDamageGranule != 0 ||
-		!c.exactRootTailReclaimEnabled() ||
-		c.leases.AnyActive() || c.readEpochs.AnyActive() {
-		return false
-	}
-	state := c.state.Load()
-	if state == nil || state.root.MigrationManifestOffset != 0 {
-		return false
-	}
-	if c.shouldAdvanceTailReclaimLocked(state) {
-		return true
-	}
-	return c.freeNonResident == 0 &&
-		state.root.PrimaryRoot != (storeio.PageRef{}) &&
-		tailRelocateThresholdMet(c.totalReusableBytesLocked(), state.fileEnd)
-}
-
 // reclaimTrailingSpaceLocked performs at most two bounded passes of
 // O(1) metadata-only root advances at a checkpoint boundary when bulk deletes
 // or churn left substantial unpinned space at the file tail. No background

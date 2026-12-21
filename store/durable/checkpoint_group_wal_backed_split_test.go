@@ -426,7 +426,10 @@ func TestCheckpointGroupWALBackedSplitQueuePressure(t *testing.T) {
 			t.Fatalf("update %d: applied %d", idx, group.AppliedIndex())
 		}
 	}
-	if stats := group.Stats(); stats.PressureCheckpoints == 0 || stats.Updates != updates || stats.TransactionHighWater != updates {
+	// The byte budget checkpoints at half the two-slot queue, so most
+	// checkpoints are budget checkpoints; a split that still exhausts the
+	// queue mid-update takes the pressure path.
+	if stats := group.Stats(); stats.PressureCheckpoints+stats.BudgetCheckpoints == 0 || stats.Updates != updates || stats.TransactionHighWater != updates {
 		t.Fatalf("unexpected checkpoint stats: %+v", stats)
 	}
 	wantSys, wantUser := snapshotTableContent(t, sys), snapshotTableContent(t, user)

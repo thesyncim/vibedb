@@ -681,8 +681,17 @@ type Table struct {
 	// inlineFree is writer-only durable free-log lineage. Snapshots never need
 	// it, so keeping its fixed record arena off fileStoreState avoids copying a
 	// multi-kilobyte value into every tiny published state object.
-	inlineFree     storeio.InlineFreeDelta
-	nextInlineFree storeio.InlineFreeDelta
+	inlineFree storeio.InlineFreeDelta
+	// walBackedRetiredBaseline is the reclaimer's cumulative retired bytes
+	// at this member's last WAL-backed checkpoint; see walBackedBudgetExceeded.
+	walBackedRetiredBaseline atomic.Uint64
+	// walBackedSupersededBeforeUpdate and walBackedSupersededPerUpdate are
+	// owned by the WAL-backed group update path (under the group mutex): the
+	// superseded bytes when the current update began, and a decaying peak of
+	// superseded bytes added per update.
+	walBackedSupersededBeforeUpdate uint64
+	walBackedSupersededPerUpdate    uint64
+	nextInlineFree                  storeio.InlineFreeDelta
 
 	// Durable free-set bookkeeping. freeSegments is the published segment index;
 	// freeIndexPages and freeDeltaPages are the pages the published index and
