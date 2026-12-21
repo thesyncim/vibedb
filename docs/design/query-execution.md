@@ -236,6 +236,34 @@ runs ahead of the client.
   Close and error replies carry the same replica state as the pinned
   read. If the cursor is gone and the replica cannot confirm the
   original serving fence, it reports the source as unavailable.
+- **Streaming to the client.** When the client can take rows in batches,
+  a scatter read that the gateway only concatenates or merges by
+  `ORDER BY` returns a stream: each batch holds 1,024 merged rows, and a
+  shard's next page is requested only when the merge has used up its
+  current one. A single-shard read streams once its first reply shows
+  more pages, so a point read pays nothing extra.
+
+### Probe results
+
+`TestClusterLargeQueryProbe` loads 120,000 rows into `big` and 50,000
+into `dim` on a three-node development cluster, then runs each shape as
+an autocommit statement over `pgwire`. Before shard cursors and
+streaming, these were the results:
+
+| Shape | Before | After |
+| --- | --- | --- |
+| `SELECT id, v FROM big` | `57014` after 5.9 s | 120,000 rows in 1.0 s |
+| `... WHERE g >= 0` | `57014` after 5.5 s | 120,000 rows in 1.1 s |
+| `... ORDER BY v` | `57014` after 6.4 s | 120,000 rows in 2.7 s |
+| `... ORDER BY v LIMIT 10` | 10 rows in 634 ms | 10 rows in 238 ms |
+| `SELECT g, count(*) ... GROUP BY g` | `57014` after 5.1 s | 50,000 rows in 2.5 s |
+| `SELECT DISTINCT g FROM big` | `57014` after 5.0 s | 50,000 rows in 1.3 s |
+| `GROUP BY g ORDER BY g` | `57014` after 5.4 s | `57014` after 5.2 s |
+| Window, joins, `UNION`, `IN (SELECT ...)` | `54000` or `57014` | `54000` or `57014` |
+
+The shapes that still fail are listed below. Inside a read-only
+transaction, statements use the snapshot stream, which these changes do
+not affect.
 
 ### Remaining gaps
 
@@ -243,11 +271,14 @@ These gaps keep cluster execution from being bounded by memory alone.
 Each was measured by `TestClusterLargeQueryProbe` in
 [integration/pgclient](../../integration/pgclient/cluster_bigquery_probe_test.go).
 
-- **Merged results are not streamed.** Shard replies arrive in cursor
-  pages, but the gateway still collects the merged result under its row
-  and byte caps before it returns rows. A larger result falls back to the
+- **Some merged results are still collected.** Aggregates, groups,
+  `DISTINCT` and full-text plans still collect the merged result under
+  the gateway's row and byte caps. A larger result falls back to the
   snapshot stream, which ships whole documents and filters at the
   gateway.
+- **Mid-stream failover is not resumed.** If a replica that holds a
+  cursor stops after rows have reached the client, the statement fails
+  with `40001`.
 - **Some shapes do not stream.** `DISTINCT`, set operations, subqueries
   and CTEs run only on the coordinator, which copies every input relation
   into gateway memory.

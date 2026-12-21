@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -230,6 +231,124 @@ func TestReplicatedSQLCursorFrameRefusalClosesPin(t *testing.T) {
 		for _, server := range g.servers {
 			if n := server.SQLCursorCount(); n != 0 {
 				t.Fatalf("shard %s kept %d cursors after frame refusal", g.shard, n)
+			}
+		}
+	}
+}
+
+// A routed read asked to stream returns its merged shard cursor pages as
+// batches: the same rows, in the same order, as the materialized result.
+// Closing a stream early releases every shard cursor.
+func TestReplicatedSQLCursorStreamsMergedPages(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	const rows = 600
+	seedCursorRows(t, h, rows)
+	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := shardPageBytes
+	shardPageBytes = 512
+	t.Cleanup(func() { shardPageBytes = saved })
+	render := func(cells []query.Cell) string {
+		var b strings.Builder
+		for _, cell := range cells {
+			b.Write(cell.AppendJSON(nil))
+			b.WriteByte('|')
+		}
+		return b.String()
+	}
+	for _, shape := range []string{
+		`SELECT id, n, v FROM messages`,
+		`SELECT id FROM messages WHERE n % 5 = 2`,
+		`SELECT id, n FROM messages ORDER BY n DESC, id`,
+		`SELECT id FROM messages ORDER BY id LIMIT 33 OFFSET 7`,
+	} {
+		q := Query{SQL: shape, Class: ClassBatch}
+		base, err := h.executor.Query(ctx, q)
+		if err != nil || base.stream != nil {
+			t.Fatalf("%s: materialized %v (stream %v)", shape, err, base != nil && base.stream != nil)
+		}
+		var want []string
+		for _, row := range base.Rows {
+			cells := make([]query.Cell, len(row))
+			for i, cell := range row {
+				cells[i] = query.NullCell()
+				if !cell.Null {
+					cells[i], _ = query.ParseJSONCell(cell.Bytes)
+				}
+			}
+			want = append(want, render(cells))
+		}
+		res, err := h.executor.Query(withSQLStreamRequest(ctx), q)
+		if err != nil || res.stream == nil {
+			t.Fatalf("%s: stream %v", shape, err)
+		}
+		var got []string
+		for {
+			batch, ok, err := res.stream.NextBatch()
+			if err != nil {
+				t.Fatalf("%s: %v", shape, err)
+			}
+			if !ok {
+				break
+			}
+			cells := make([]query.Cell, len(res.Columns))
+			for batch.Next() {
+				for i := range cells {
+					cells[i] = batch.Cell(i)
+				}
+				got = append(got, render(cells))
+			}
+		}
+		_ = res.stream.Close()
+		if !strings.Contains(shape, "ORDER BY") {
+			slices.Sort(got)
+			slices.Sort(want)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: streamed %d rows, want %d", shape, len(got), len(want))
+		}
+	}
+	// A coordinator statement reads its inputs whole even when its caller
+	// streams: only a statement's own routed read may stream.
+	for _, shape := range []string{
+		`SELECT id FROM messages WHERE n = 3 UNION SELECT id FROM messages WHERE n = 4`,
+		`SELECT id FROM messages WHERE id IN (SELECT id FROM messages WHERE n = 3)`,
+	} {
+		want, err := h.executor.Query(ctx, Query{SQL: shape, Class: ClassBatch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := h.executor.Query(withSQLStreamRequest(ctx), Query{SQL: shape, Class: ClassBatch})
+		if err != nil || got.stream != nil || len(got.Rows) != len(want.Rows) || len(want.Rows) == 0 {
+			t.Fatalf("%s: %v rows with stream request, want %d (%v)", shape, len(got.Rows), len(want.Rows), err)
+		}
+	}
+	savedBatch := sqlStreamBatchRows
+	sqlStreamBatchRows = 10
+	t.Cleanup(func() { sqlStreamBatchRows = savedBatch })
+	res, err := h.executor.Query(withSQLStreamRequest(ctx), Query{SQL: `SELECT id, v FROM messages ORDER BY v`, Class: ClassBatch})
+	if err != nil || res.stream == nil {
+		t.Fatalf("early close stream: %v", err)
+	}
+	if _, ok, err := res.stream.NextBatch(); !ok || err != nil {
+		t.Fatalf("first batch: %v %v", ok, err)
+	}
+	open := 0
+	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
+		for _, server := range g.servers {
+			open += server.SQLCursorCount()
+		}
+	}
+	if open == 0 {
+		t.Fatal("no shard cursor was open mid-stream")
+	}
+	_ = res.stream.Close()
+	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
+		for _, server := range g.servers {
+			if n := server.SQLCursorCount(); n != 0 {
+				t.Fatalf("shard %s kept %d cursors after the stream closed", g.shard, n)
 			}
 		}
 	}
