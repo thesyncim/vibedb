@@ -53,7 +53,7 @@ type session struct {
 	clockCtx query.ClockContext
 	clock    sessionClock
 	r        *reader
-	w           *writer
+	w        *writer
 
 	// pid and secret are the backend key a cancel request names this session
 	// by. See session.cancel.
@@ -193,8 +193,8 @@ type session struct {
 	// mode. Both are what SHOW reports; neither changes execution.
 	transactionUncommitted bool
 	transactionDeferrable  bool
-	txSavedParams       map[string]string
-	txLocalParams       map[string]string
+	txSavedParams          map[string]string
+	txLocalParams          map[string]string
 	// txParamUndo journals every parameter change of the open block, oldest
 	// first, so ROLLBACK TO can revert the changes made after its savepoint
 	// (each savepoint records the journal length it was created at).
