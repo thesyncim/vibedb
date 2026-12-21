@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -42,6 +43,7 @@ type clusterTable struct {
 	liveScans  []int  // shardScans slots still being read this round
 	scanPrefix []byte // table, NUL
 	scanCtx    context.Context
+	scanShard  int       // t.shards slot of the batch the sink holds
 	fetchSlot  func(int) // t.fetchShard, bound once
 }
 
@@ -59,6 +61,8 @@ type clusterGetGroup struct {
 type clusterScan struct {
 	batch     tableaccess.RowBatch
 	batchRows int
+	push      *tableaccess.Pushdown
+	eval      tableaccess.PushEval
 }
 
 var (
@@ -219,7 +223,7 @@ func (g *clusterGetGroup) position(i int) int {
 // Every shard's first page is fetched before the sink first runs, so each
 // shard's cursor is fenced before any write the sink stages: the scan sees
 // every row once, as it was when the scan began.
-func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, batchRows int, sink tableaccess.Sink) error {
+func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, push *tableaccess.Pushdown, batchRows int, sink tableaccess.Sink) error {
 	if batchRows <= 0 {
 		batchRows = tableaccess.DefaultBatchRows
 	}
@@ -234,9 +238,9 @@ func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, batchRow
 		sc.cursor.Reset()
 	}
 	t.scanPrefix = append(t.scanPrefix[:0], t.prefix[:len(t.prefix)-1]...)
-	t.scanCtx = ctx
+	t.scanCtx, t.scan.push = ctx, push
 	defer func() {
-		t.scanCtx = nil
+		t.scanCtx, t.scan.push = nil, nil
 		for i := range scans {
 			scans[i].release()
 		}
@@ -262,6 +266,7 @@ func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, batchRow
 		}
 		for _, i := range t.liveScans {
 			sc := &scans[i]
+			t.scanShard = i
 			if sc.err != nil {
 				return wrapDistributedTxError(sc.err)
 			}
@@ -333,10 +338,53 @@ func (t *clusterTable) flush(ctx context.Context, sink tableaccess.Sink) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := sink(&t.scan.batch)
-	t.scan.batch.Reset()
+	b := &t.scan.batch
+	err := t.scan.eval.Apply(t.scan.push, b, 0)
+	if err == nil && b.Len() > 0 {
+		err = sink(b)
+	}
+	b.Reset()
 	return err
 }
+
+// scanTable visits every row of table the transaction sees, through the
+// table access scan: all shards a page at a time in parallel rounds, push
+// evaluated before rows reach fn. fn receives each batch with the group and
+// the t.shards position of the shard it came from; keys are contract keys
+// (the stored key without the table prefix). The batch is borrowed until fn
+// returns, and fn may stage writes: the scan does not see them.
+func (s *DistributedTxSession) scanTable(
+	ctx context.Context,
+	snap *Snapshot,
+	table string,
+	push *tableaccess.Pushdown,
+	fn func(group uint64, shard int, b *tableaccess.RowBatch) error,
+) error {
+	t := scanTablePool.Get().(*clusterTable)
+	shards, err := tableShardsInto(snap, table, t.shards[:0])
+	if err != nil {
+		return err
+	}
+	t.txn, t.shards = s.txn, shards
+	t.prefix = append(append(t.prefix[:0], table...), 0, 0)
+	err = t.Scan(ctx, tableaccess.Span{}, push, 0, func(b *tableaccess.RowBatch) error {
+		return fn(t.shards[t.scanShard].groupID, t.scanShard, b)
+	})
+	// Scan has dropped every borrowed row, and a scan fn started took its own
+	// table, so only capacity is kept.
+	t.txn = nil
+	clear(t.shards)
+	scanTablePool.Put(t)
+	return err
+}
+
+// scanTablePool holds scanTable's page buffers between statements: a scan
+// holds a page per shard, which is too much to grow anew for each one.
+var scanTablePool = sync.Pool{New: func() any {
+	t := new(clusterTable)
+	t.fetchSlot = t.fetchShard
+	return t
+}}
 
 func stopped(err error) error {
 	if err == tableaccess.ErrStop {

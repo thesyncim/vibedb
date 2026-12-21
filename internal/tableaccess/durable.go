@@ -20,6 +20,8 @@ type DurableReader struct {
 	fill      func(dst []byte) ([]byte, bool, error)
 	fillKey   []byte
 	scratch   []byte // overflow reconstruction, reused across scans
+	push      *Pushdown
+	eval      PushEval
 }
 
 // NewDurableReader reads snap.
@@ -59,20 +61,20 @@ func (r *DurableReader) fillRow(dst []byte) ([]byte, bool, error) {
 	return r.snap.AppendRaw(dst, r.fillKey)
 }
 
-func (r *DurableReader) Scan(ctx context.Context, span Span, batchRows int, sink Sink) error {
+func (r *DurableReader) Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error {
 	if batchRows <= 0 {
 		batchRows = DefaultBatchRows
 	}
-	r.batchRows, r.sink, r.ctx = batchRows, sink, ctx
+	r.batchRows, r.sink, r.ctx, r.push = batchRows, sink, ctx, push
 	r.batch.Reset()
 	// The snapshot decodes inline rows straight onto the batch buffer, so a
 	// kept row is written once; visitRow only records its offsets.
 	scratch, err := r.snap.RangeBoundsRawInto(span.Lower, span.Upper, &r.batch.data, r.scratch[:0], r.visit)
 	r.scratch = scratch[:0]
 	if err == nil && r.batch.Len() > 0 {
-		err = sink(&r.batch)
+		err = r.flush()
 	}
-	r.sink, r.ctx = nil, nil
+	r.sink, r.ctx, r.push = nil, nil, nil
 	r.batch.Reset()
 	if err == ErrStop {
 		return nil
@@ -96,11 +98,24 @@ func (r *DurableReader) visitRow(key, value []byte) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.sink(&r.batch); err != nil {
+	if err := r.flush(); err != nil {
 		return err
 	}
 	r.batch.Reset()
 	return nil
+}
+
+// flush applies the pushdown to the pending batch, which the snapshot
+// decoded straight into the batch buffer, and hands the survivors to the
+// sink. Rejected rows drop out by offset; no surviving row is copied again.
+func (r *DurableReader) flush() error {
+	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
+		return err
+	}
+	if r.batch.Len() == 0 {
+		return nil
+	}
+	return r.sink(&r.batch)
 }
 
 // DurableWriter writes a durable table directly; each call publishes one
