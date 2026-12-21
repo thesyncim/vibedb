@@ -30,25 +30,34 @@ func (s *ImageSplit) dropWindows() {
 	}
 }
 
-// Keep one large idle buffer across all publishers. Never wait for
+// Keep one idle buffer per size class across all publishers. Never wait for
 // another table while holding the split lock.
-var idleSplit struct {
+type splitBuffer struct {
 	sync.Mutex
 	raw []byte
+}
+
+var mediumSplit, largeSplit splitBuffer
+
+func idleSplit(capacity int) *splitBuffer {
+	if capacity <= imageblock.Size {
+		return &mediumSplit
+	}
+	return &largeSplit
 }
 
 func borrowSplit(size, capacity, limit int) []byte {
 	if capacity <= len(firstRecords{}) && limit >= len(firstRecords{}) {
 		return smallRecords.Acquire()[:size]
 	}
-	if size > imageblock.Size && idleSplit.TryLock() {
-		raw := idleSplit.raw
-		if cap(raw) >= size && cap(raw) <= limit {
-			idleSplit.raw = nil
-			idleSplit.Unlock()
+	if idle := idleSplit(capacity); idle.TryLock() {
+		raw := idle.raw
+		if cap(raw) >= size && cap(raw) <= min(limit, 2*capacity) {
+			idle.raw = nil
+			idle.Unlock()
 			return raw[:size]
 		}
-		idleSplit.Unlock()
+		idle.Unlock()
 	}
 	return make([]byte, size, capacity)
 }
@@ -60,9 +69,9 @@ func (s *ImageSplit) dropRaw() {
 		smallRecords.Release((*firstRecords)(raw[:cap(raw)]))
 		return
 	}
-	if cap(raw) > imageblock.Size && idleSplit.TryLock() {
-		idleSplit.raw = raw[:0]
-		idleSplit.Unlock()
+	if idle := idleSplit(cap(raw)); cap(raw) > len(firstRecords{}) && idle.TryLock() {
+		idle.raw = raw[:0]
+		idle.Unlock()
 	}
 }
 
@@ -211,6 +220,10 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 // saveWindow is shared by live rotation and post-recovery reattachment.
 // The caller holds s.mu and confirms the new base before exposing it.
 func (s *ImageSplit) saveWindow(file *os.File, start uint64, p RecoveryPosition, through uint64) bool {
+	return s.saveScannedWindow(file, start, p, through, nil)
+}
+
+func (s *ImageSplit) saveScannedWindow(file *os.File, start uint64, p RecoveryPosition, through uint64, scanned []byte) bool {
 	if start > p.Offset {
 		return false
 	}
@@ -229,7 +242,7 @@ func (s *ImageSplit) saveWindow(file *os.File, start uint64, p RecoveryPosition,
 		s.windows = w
 	}
 	limit := splitRetentionBytes - cap(s.windows)*windowBytes
-	if !s.retain(file, start, p.Offset, limit) {
+	if !s.retain(file, start, p.Offset, limit, scanned) {
 		s.release()
 		return false
 	}
@@ -297,7 +310,7 @@ func (s *ImageSplit) release() {
 // retain copies only unacknowledged bytes. Scratch is disposable and
 // unlinked before writing any table data. The source journal remains the
 // authority until the split commits. An I/O error invalidates this chain.
-func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
+func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int, scanned []byte) bool {
 	if end-start > uint64(MaxImageDelta) {
 		return false
 	}
@@ -314,7 +327,8 @@ func (s *ImageSplit) retain(src *os.File, start, end uint64, limit int) bool {
 			} else {
 				s.raw = s.raw[:old+n]
 			}
-			if n == 0 {
+			if len(scanned) >= n {
+				copy(s.raw[old:], scanned[:n])
 				return true
 			}
 			_, err := src.ReadAt(s.raw[old:], int64(recoveryJournalRegionStart+start))

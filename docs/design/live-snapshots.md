@@ -517,7 +517,10 @@ whole cut. Retained split history can still spill to disk.
 
 When a replica acknowledges all retained splits, the publisher detaches
 journal buffers larger than 64 KiB from that table. Publishers share one
-idle buffer of at most 1 MiB. Concurrent captures own separate buffers.
+idle buffer of at most 1 MiB and one of at most 64 KiB for shorter
+suffixes, in addition to the small record pool. Concurrent captures own
+separate buffers. If the unread suffix fits in the verification window,
+recovery copies the verified bytes directly without a second file read.
 
 A spill uses an unlinked file as a circular buffer. Once the WAL syncs
 a prefix, the next capture can reuse those bytes without moving the

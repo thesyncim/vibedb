@@ -143,6 +143,11 @@ func (a *imageAnchor) scan(r *RecoveryJournal, end RecoveryPosition, digest *[32
 // A recovered header records the final sequence but not the old byte
 // offset. In that case end.Offset is a hard upper bound on the scan.
 func (a *imageAnchor) scanTo(r *RecoveryJournal, end RecoveryPosition, digest *[32]byte, exact bool) bool {
+	stream := recoveryRecordStream{file: r.file, capacity: end.Offset}
+	return a.scanStream(&stream, end, digest, exact)
+}
+
+func (a *imageAnchor) scanStream(stream *recoveryRecordStream, end RecoveryPosition, digest *[32]byte, exact bool) bool {
 	p := a.position
 	if a.proof == ([32]byte{}) || !sameImageWindow(p.Header, end.Header) || p.Offset > end.Offset {
 		return false
@@ -150,9 +155,11 @@ func (a *imageAnchor) scanTo(r *RecoveryJournal, end RecoveryPosition, digest *[
 	if p == end {
 		return true
 	}
-	block := imageblock.Borrow()
-	defer block.Release()
-	stream := recoveryRecordStream{file: r.file, capacity: end.Offset, buffer: block[:0]}
+	if cap(stream.buffer) == 0 {
+		block := imageblock.Borrow()
+		defer block.Release()
+		stream.buffer = block[:0]
+	}
 	h := sha256.New()
 	proof := a.proof
 	for p.Offset < end.Offset && p.Sequence < end.Sequence {
@@ -259,10 +266,16 @@ func (s *ImageSplit) RecoverRotation(j *RecoveryJournal, from RecoveryPosition, 
 	start.Header = h
 	a := imageAnchor{position: start, proof: rotation.proof}
 	limit := RecoveryPosition{Header: h, Offset: min(h.Capacity, end.Header.Capacity), Generation: from.Generation + count, Sequence: end.Header.BaseSequence + 1}
-	if !a.scanTo(j, limit, nil, false) || a.proof != end.Header.ImageProof {
+	stream := recoveryRecordStream{file: j.file, capacity: limit.Offset, buffer: buf[:0]}
+	if !a.scanStream(&stream, limit, nil, false) || a.proof != end.Header.ImageProof {
 		return false
 	}
-	if !s.saveWindow(j.file, from.Offset, a.position, end.Header.BaseGeneration) {
+	// Reuse the verified read-ahead when the suffix fits in one window.
+	var scanned []byte
+	if stream.start == from.Offset {
+		scanned = stream.buffer
+	}
+	if !s.saveScannedWindow(j.file, from.Offset, a.position, end.Header.BaseGeneration, scanned) {
 		return false
 	}
 	s.confirmed = end.Header.BaseGeneration

@@ -67,6 +67,7 @@ func TestImageProofRecycle(t *testing.T) {
 				if !recovered.RecoverRotation(r, p, p.PendingRotation(h, sum), buf[:]) {
 					t.Fatal("lost intact unread suffix")
 				}
+				clear(buf[:]) // Retention must own its bytes after verification.
 				var delta ImageDelta
 				next, err := recovered.Append(&delta, r, "items", p, p, TxnMarkerHeader{})
 				if err != nil || next.Sequence != r.Position().Sequence || next.Generation != p.Generation+2 {
@@ -326,6 +327,12 @@ func TestImageRotationReclaimsOnClose(t *testing.T) {
 	s.Confirm(r, gen+1)
 	if r.Capacity() < used {
 		t.Fatal("truncated pending records")
+	}
+	var recovered ImageSplit
+	defer recovered.Close()
+	var buf [64 << 10]byte
+	if !recovered.RecoverRotation(r, p, p.PendingRotation(r.Header(), [32]byte{}), buf[:]) || uint64(len(recovered.raw)) != used {
+		t.Fatal("failed to restore a suffix larger than the read window")
 	}
 	if err := r.RecycleForClose(gen+1, false); err != nil {
 		t.Fatal(err)

@@ -601,7 +601,7 @@ func BenchmarkImageSplitRepeatedSpill(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(n)
 	for b.Loop() {
-		if !s.retain(src, 0, n, splitRetentionBytes) {
+		if !s.retain(src, 0, n, splitRetentionBytes, nil) {
 			b.Fatal("retain")
 		}
 		s.through = 2
@@ -678,7 +678,7 @@ func BenchmarkImageSplitMemoryReuse(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(n)
 	benchalloc.Run(b, true, func() {
-		if !s.retain(src, 0, n, splitRetentionBytes) {
+		if !s.retain(src, 0, n, splitRetentionBytes, nil) {
 			b.Fatal("retain")
 		}
 		s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 2}})

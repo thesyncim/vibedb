@@ -342,13 +342,13 @@ func wrapImageSpill(t *testing.T, s *ImageSplit) {
 	if _, err = s.file.WriteAt(raw[:512], int64(s.head)); err != nil {
 		t.Fatal(err)
 	}
-	if !s.retain(src, 512, uint64(n), splitRetentionBytes) {
+	if !s.retain(src, 512, uint64(n), splitRetentionBytes, nil) {
 		t.Fatal("failed to reuse acknowledged prefix")
 	}
 	if s.tail-s.head != n || s.tail <= MaxImageDelta {
 		t.Fatal(s.head, s.tail)
 	}
-	if s.retain(src, 0, uint64(MaxImageDelta-n+1), splitRetentionBytes) {
+	if s.retain(src, 0, uint64(MaxImageDelta-n+1), splitRetentionBytes, nil) {
 		t.Fatal("overwrote live suffix")
 	}
 }
