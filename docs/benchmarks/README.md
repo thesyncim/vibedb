@@ -1416,3 +1416,53 @@ its own lifetime so a later split can share it. On macOS arm64 the first
 replacement went from 720 B and seven allocations at `3edf9fbf8` to 688 B
 and two allocations. This benchmark forces a new image each time. It
 measures a different cost from repeated writes that rotate two images.
+
+### SQLite comparison on a busy M4 Max
+
+[All 36 samples](sqlite-dense.csv) use the [dense workload](#high-cardinality-secondary-index-and-process-memory)
+at `aa4802d8c` with Go 1.27.0, SIMD enabled, six Go processors and
+SQLite 3.51.0 through its native C API on macOS. Two passes alternated
+engine order across three runs per key order. Each load inserted 16,384
+rows in 256 durable transactions. No extra SQLite sync was added.
+
+Other builds ran during sampling. Indexed loads took 1.58–5.97 s for
+VibeDB and 0.28–2.34 s for SQLite. Treat timings as observations under
+contention. Small differences need an idle-host rerun. These SQL
+measurements do not exercise distributed consensus or isolate the effect
+of the columnar router changes.
+
+Median indexed file sizes in KiB after close include all files in each
+fresh database directory. Logical size counts sparse regions. Allocated
+size sums filesystem blocks.
+
+| Secondary key order | VibeDB logical | SQLite logical | VibeDB allocated | SQLite allocated |
+| --- | ---: | ---: | ---: | ---: |
+| Ordered | 449.91 | 504 | 428 | 504 |
+| Permuted | 457.91 | 504 | 424 | 504 |
+| Random | 505.91 | 500 | 416 | 500 |
+
+With random keys, the secondary index added 252.05 KiB of logical length
+in VibeDB and 220 KiB in SQLite. Grouping four inserts per transaction
+raised the random-key VibeDB file to 579.91 KiB versus SQLite's 500 KiB.
+Both used a median of 508 KiB of allocated blocks for that grouped case.
+
+Medians below pool all 18 samples per engine. RSS includes process startup.
+
+| Operation | VibeDB | SQLite |
+| --- | ---: | ---: |
+| Unindexed load | 3.212 s | 0.455 s |
+| Indexed load | 2.453 s | 0.673 s |
+| Grouped indexed load | 6.525 s | 0.611 s |
+| Primary lookup | 5.39 µs | 4.80 µs |
+| Team lookup | 6.63 µs | 7.85 µs |
+| 128-row range | 39.62 µs | 15.30 µs |
+| 128-row self-join | 32.47 µs | 20.14 µs |
+| Full sum | 2.305 ms | 0.844 ms |
+| Idle peak RSS | 16.20 MiB | 1.31 MiB |
+| Indexed load peak RSS | 32.91 MiB | 2.69 MiB |
+| Point read peak RSS | 24.09 MiB | 2.42 MiB |
+
+The CSV sums process-wide Go allocation deltas across the timed read and
+query loops. One sum loop recorded one 48-byte allocation. All other
+loops recorded zero. SQLite has no matching Go counters. Load allocations
+were outside this measurement.
