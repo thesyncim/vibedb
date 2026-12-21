@@ -6,7 +6,7 @@ are for commit `dc545b1`. This page is the change map for replacing that
 grammar with a columnar typed batch format. The baseline numbers come from
 `shardservice/wire_baseline_bench_test.go`.
 
-## The current grammar
+## The v1 grammar (replaced by wire v2, below)
 
 `ResponseRows` (kind 1): `u32 ncols`, then per column `u32 len + name + u32 OID`
 (always 114, `pgOIDJSON`, `shardservice/execute.go:74`), then `u32 nrows`, then
@@ -22,7 +22,88 @@ A cell is `exchange.Cell{Null bool; Bytes []byte}`
 (`shardservice/wire.go:1226`). The gateway's `Result.Rows [][]shardservice.Cell`
 (`gateway/executor.go:269`) is the in-memory form of that grammar.
 
-## Baseline (4096 rows; medians of `-count=3 -benchtime=2s`, 4-core Xeon 2.3 GHz)
+## Wire v2: columnar result rows
+
+`wireVersion` is 2. Result rows travel as one `internal/colwire` batch per
+frame instead of per-cell JSON text.
+
+- `ResponseRows`: `ncols:uvarint (name_len:uvarint name oid:uvarint)*`, then
+  the rows section, then the unchanged trailers.
+- `ResponseRowBatch`: `seq:u32 final:u8 ncols:uvarint`, the column list only
+  when `seq == 0`, then the rows section.
+- Rows section: `form:u8 payload:uvarint batchLen:uvarint npad:u8 pad batch`.
+  Form 0 is a typed colwire batch. Form 1 carries opaque byte cells (locator,
+  primary key, documents, FTS stats blob) as a colwire string column whose
+  values are the cell bytes, never re-parsed. `batchLen` 0 means no rows.
+  `npad` aligns the batch to 8 bytes within the frame body when the batch is
+  at least 256 bytes. `payload` is the shard's logical cell charge, so the
+  gateway's admission verdict on a socket reply equals the in-process one.
+
+One size rule is shared by every encoder, materializer and admission check
+(`shardservice/rowdata.go`): a cell's payload is 0 for NULL, 1 for a bool,
+`max(8, len(spelling))` for a number, the text length for a string, and the
+raw length for JSON. A cell's frame charge is 1 for NULL and `5 + payload`
+otherwise, plus `rowColumnReserve` (256) per column and a 45-byte fixed
+header. These are upper bounds on the encoded frame, so an admitted result
+always fits its limit. They are no longer exact frame sizes.
+
+`ShardResponse.Data` (`RowData`) holds the rows in one of three forms: a
+colwire builder (encode side), a parsed batch that borrows the decode
+workspace, or owned row-major `query.Cell`s. Typed access:
+
+- `ShardResponse.TypedColumn(col, dst []query.Cell) ([]query.Cell, error)` and
+  `RowData.DecodeColumn(col, dst)` decode one column into a reused slice.
+  A batch-oriented table-access reader can hand colwire columns through this
+  without a row-major copy.
+- `RowData.Cell(row, col)` gives random access.
+- `DirectSQLTarget.Materialize(resp)` fills the pgwire `query.Result` column
+  at a time and owns only variable-width bytes when the batch is borrowed.
+- `ShardResponse.JSONRows()` is the single legacy bridge. It materializes
+  `Rows` once, in one arena, for consumers that still read JSON cells.
+
+### After (wire v2, 4096 rows, `-benchtime=1s`, same 4-core Xeon 2.3 GHz)
+
+ns per row; allocs per op in parentheses where not zero. "decode typed" is
+frame decode plus `DirectSQLTarget.Materialize`; "decode rowbatch" is
+row-batch frame decode plus `TypedColumn` over every column.
+
+| dataset | B/row v1 to v2 | encode (RF3 cursor) v1 to v2 | encode (row batch) v1 to v2 | decode v1 to v2 typed | decode rowbatch v1 to v2 |
+| --- | --- | --- | --- | --- | --- |
+| ids_ints | 34.3 to 5.5 | 28.4 to 72.8 | 128.8 (20) to 118.7 (3) | 82.0 to 14.1 | 128.0 (3) to 8.2 (1) |
+| orders | 103.5 to 15.5 | 69.7 to 292.3 | 317.9 (42) to 349.9 (3) | 245.1 to 142.4 | 309.5 (5) to 37.0 (1) |
+| docs | 122.1 to 31.5 | 23.8 to 238.3 | 179.4 (44) to 276.7 (3) | 136.8 to 78.0 | 180.8 (5) to 41.5 (1) |
+| wide_mixed | 177.5 to 33.5 | 136.4 to 510.0 | 543.2 (65) to 743.2 (6) | 568.1 to 239.5 | 687.7 (7) to 69.6 (1) |
+
+Frames are 3.9 to 6.7 times smaller and typed decode is 1.7 to 15.6 times
+faster. Shard-side encode costs more CPU than spelling JSON, because the
+colwire builder stages every cell, collects column statistics, chooses an
+encoding, and tries LZ4 on bodies of 64 KiB or more. Profiles put that time in
+`colwire.(*Builder).Append`, number canonicalization, float formatting and LZ4
+(about 12 percent on wide_mixed). The builder internals are a separate
+workstream.
+
+### Still on the JSON bridge (follow-ups)
+
+Each of these calls `ShardResponse.JSONRows()` and reads JSON cells:
+
+- `gateway/executor.go`: multi-shard `fanout`, `fanoutGroupedBatches`,
+  `doPaged`, paged-cursor accumulation in `single`, and
+  `captureIndexedMutation`.
+- `gateway/merge.go`: `mergeRowsWindow`, `validateRowResults`,
+  `mergeAggregateRows`, `mergeGroupedAggregateRows`, `concatRows`, `kwayMerge`
+  and legacy pages in `shardRun.setPage`. `cursorStream` and `shardRun.decode`
+  read typed pages directly.
+- `gateway/distributed_fts.go`, `gateway/exchange_grouped.go`,
+  `gateway/global_index_backfill.go`, `gateway/global_index_lifecycle.go`,
+  `gateway/global_index_read.go`, `gateway/pgwire_analyze.go`,
+  `gateway/replicated_participant_page.go`, and
+  `gateway/schema_ddl_preflight.go`.
+- `shardservice/fts.go` `applyFTSGlobalScore`: scoring still parses and
+  formats JSON cells.
+- The repartition exchange (VBXB) is unchanged: `executeRepartition`,
+  `pushReducedRows` and `internal/exchange`. Section 5 has the details.
+
+## v1 baseline (4096 rows; medians of `-count=3 -benchtime=2s`, 4-core Xeon 2.3 GHz)
 
 The table lists ns per row and B per row. Decode means frame decode plus the
 gateway's `ParseJSONCell`.
