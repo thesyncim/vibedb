@@ -427,7 +427,7 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
 ) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	if len(requests) != len(names) || len(requests) == 0 ||
-		len(requests) > checkpointGroupMaxMembers {
+		len(requests) > storeio.RootVectorMaxMembers {
 		return nil, nil, nil, fmt.Errorf(
 			"%w: checkpoint request/name membership", ErrTxnTable,
 		)
@@ -557,6 +557,9 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		if membershipRecord.source == checkpointMembershipSourceDigest(sourceCert) {
 			transitioningMembership = true
 		}
+	}
+	if err := settleCheckpointMemberIntents(log, vector.Members); err != nil {
+		return nil, nil, nil, errors.Join(err, rv.Close(), log.Close())
 	}
 	if !transitioningMembership && (len(vector.Members) != len(requests) || len(floors) != len(requests)) {
 		return nil, nil, nil, errors.Join(
@@ -910,7 +913,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		if g.physicalCheckpoints.Load() != before {
 			g.periodicCheckpoints.Add(1)
 		}
-	} else if g.walBackedBudgetExceededLocked() {
+	} else if g.walBackedBudgetExceededLocked(members) {
 		before := g.physicalCheckpoints.Load()
 		if err := g.checkpointWALBackedLocked(); err != nil {
 			return err
@@ -1137,12 +1140,16 @@ func (c *Table) reclaimPrimaryLeavesInlineLocked() {
 // several structural generations), so the bounded staging never refuses a
 // publication and the group never takes a pressure checkpoint mid-update.
 // Every check reads a maintained counter; none walks pages.
-func (g *CheckpointGroup) walBackedBudgetExceededLocked() bool {
+func (g *CheckpointGroup) walBackedBudgetExceededLocked(members []NamedTable) bool {
 	if g.walBackedLogicalBytes >= g.opts.CheckpointBytes*walBackedLogicalBudgetFactor {
 		return true
 	}
-	for _, member := range g.members {
-		if member.collection.walBackedBudgetExceeded(g.opts.CheckpointBytes) {
+	// Only the update's own members: a member's windows grow only under
+	// group-held work, and every such step (an update naming it, an index
+	// build's checkpointIfDue) checks the member it touches. The check costs
+	// the update's width, not the group's.
+	for _, member := range members {
+		if member.Table.walBackedBudgetExceeded(g.opts.CheckpointBytes) {
 			return true
 		}
 	}
@@ -1233,11 +1240,37 @@ func (g *CheckpointGroup) memberPublishedPastDurable() bool {
 }
 
 func (g *CheckpointGroup) checkpointWALBackedLocked() error {
-	if g.foldedTxn.Load() == g.txn && g.certTxn.Load() == g.txn && !g.memberPublishedPastDurable() {
+	departed, err := g.foldWALBackedLocked()
+	if err != nil {
+		return err
+	}
+	if len(departed) == 0 && !g.memberIntentsSettledByCut() {
 		return nil
 	}
+	return g.finishWALBackedMembershipLocked(departed)
+}
+
+// memberIntentsSettledByCut reports whether the member intents hold more
+// entries than pending members, so some can be settled.
+func (g *CheckpointGroup) memberIntentsSettledByCut() bool {
+	if len(g.memberIntents) == 0 {
+		return false
+	}
+	pending := 0
+	for _, m := range g.members {
+		if m.joinedAt != 0 || m.leftAt != 0 {
+			pending++
+		}
+	}
+	return pending != len(g.memberIntents)
+}
+
+func (g *CheckpointGroup) foldWALBackedLocked() ([]checkpointGroupMember, error) {
+	if g.foldedTxn.Load() == g.txn && g.certTxn.Load() == g.txn && !g.memberPublishedPastDurable() {
+		return nil, nil
+	}
 	if g.rootVectorSequence > math.MaxUint64-2 {
-		return ErrCheckpointGroupSequence
+		return nil, ErrCheckpointGroupSequence
 	}
 
 	g.walBackedCheckpointing.Store(true)
@@ -1252,15 +1285,17 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	defer g.log.commitMu.Unlock()
 
 	if err := g.log.runBarriersLocked(memberOperation{group: g, phase: foldWAL}); err != nil {
-		return err
+		return nil, err
 	}
 
 	// Capture every member's durable root image under writer locks in snapshot order.
 	if len(g.members) > storeio.RootVectorMaxMembers {
-		return g.poisonLocked(storeio.ErrRootVectorMember)
+		return nil, g.poisonLocked(storeio.ErrRootVectorMember)
 	}
-	var tables [storeio.RootVectorMaxMembers]*Table
-	order := tables[:len(g.members)]
+	// The order buffer lives on the group and grows with membership, so a
+	// steady-state checkpoint allocates nothing whatever the member count.
+	order := slices.Grow(g.walBackedOrder[:0], len(g.members))[:len(g.members)]
+	g.walBackedOrder = order
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
@@ -1268,7 +1303,7 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	scratch := borrowRootReader()
 	defer scratch.release()
 	if err := g.publishWALBackedRootsLocked(order, scratch); err != nil {
-		return err
+		return nil, err
 	}
 
 	for _, c := range order {
@@ -1281,32 +1316,46 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	g.certificateSyncs.Add(1)
 	g.barrierSyncs.Add(1)
 	g.checkpoints.Add(1)
-	return nil
+	return g.settleWALBackedMembershipLocked(), nil
 }
 
 // Publish the folded members' roots and read them back. A valid older bank can
 // survive a torn publication.
 // Never certify the new cut or release its predecessor on that evidence.
-func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *ExactRootVectorScratch) error {
-	for _, c := range order {
-		c.writer.Lock()
-	}
-	// A member image pairs durableState's root with the writer-current free
-	// lineage, so every member must be durable at its published cut. A reader
-	// fold may have published device-silently since the member flush; flush
-	// it now, under the held writers, so nothing publishes in between.
+// reflushWALBackedPendingLocked makes every member durable at the cut about to
+// be published. A member image pairs durableState's root with the
+// writer-current free lineage, and a reader fold may have published
+// device-silently since the member flush; flushing here, under the writers the
+// caller holds, leaves nothing able to publish in between.
+func reflushWALBackedPendingLocked(order []*Table) error {
 	for _, c := range order {
 		if !c.hasPendingWALBackedStateLocked() {
 			continue
 		}
 		if err := c.checkpointBufferedLocked(); err != nil {
-			for i := len(order) - 1; i >= 0; i-- {
-				order[i].writer.Unlock()
-			}
-			return g.poisonLocked(err)
+			return err
 		}
 	}
-	vector, err := appendWALBackedRootsLocked(scratch.outgoing, g.members, g.rootVectorSequence+1, walBackedCut(g.walGroupID, g.walLineage, g.applied))
+	return nil
+}
+
+func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *ExactRootVectorScratch) error {
+	for _, c := range order {
+		c.writer.Lock()
+	}
+	if err := reflushWALBackedPendingLocked(order); err != nil {
+		for i := len(order) - 1; i >= 0; i-- {
+			order[i].writer.Unlock()
+		}
+		return g.poisonLocked(err)
+	}
+	// Members joining or leaving at a later index than the cut stay out of
+	// (or in) this vector; see AddMemberAt.
+	published := walBackedVectorMembers(g.walBackedVector, g.members, g.applied)
+	if len(published) != len(g.members) {
+		g.walBackedVector = published
+	}
+	vector, err := appendWALBackedRootsLocked(scratch.outgoing, published, g.rootVectorSequence+1, walBackedCut(g.walGroupID, g.walLineage, g.applied))
 	for i := len(order) - 1; i >= 0; i-- {
 		order[i].writer.Unlock()
 	}
@@ -1314,7 +1363,18 @@ func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *E
 		return g.poisonLocked(err)
 	}
 	scratch.outgoing = vector.Members
-	if err := g.rootVectorCheckpoint.Publish(vector); err != nil {
+	if walBackedMembershipCrossesCut(g.members, g.applied) {
+		// The published membership changes at this cut. A bank pair proves
+		// one member identity (and its geometry follows the count), so the
+		// vector goes to a replacement file renamed over the current one.
+		rvPath := filepath.Join(g.log.dir, ExactRootVectorFilename)
+		next, replaceErr := replaceExactRootVectorAtomic(g.log, g.rootVectorCheckpoint, rvPath, vector)
+		if replaceErr != nil {
+			g.rootVectorCheckpoint = nil
+			return g.poisonLocked(journalCommitOutcomeUnknown(replaceErr))
+		}
+		g.rootVectorCheckpoint = next
+	} else if err := g.rootVectorCheckpoint.Publish(vector); err != nil {
 		return g.poisonLocked(journalCommitOutcomeUnknown(err))
 	}
 	selected, floors, err := g.rootVectorCheckpoint.ReadInto(scratch)
@@ -1324,7 +1384,7 @@ func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *E
 	if !storeio.RootVectorSameContent(selected, vector) {
 		return g.poisonLocked(journalCommitOutcomeUnknown(storeio.ErrRootVectorCorrupt))
 	}
-	if err := g.applyWALBackedFloorsAndTruncateLocked(order, floors); err != nil {
+	if err := g.applyWALBackedFloorsAndTruncateLocked(order, published, floors); err != nil {
 		return g.poisonLocked(err)
 	}
 	g.rootVectorSequence = selected.Sequence
@@ -1333,6 +1393,7 @@ func (g *CheckpointGroup) publishWALBackedRootsLocked(order []*Table, scratch *E
 
 func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
 	order []*Table,
+	published []checkpointGroupMember,
 	floors []RootVectorMemberFloor,
 ) error {
 	for _, c := range order {
@@ -1343,7 +1404,7 @@ func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
 			order[i].writer.Unlock()
 		}
 	}()
-	if err := installWALBackedMemberFloors(g.members, floors); err != nil {
+	if err := installWALBackedMemberFloors(published, floors); err != nil {
 		return err
 	}
 	for _, c := range order {
@@ -1354,17 +1415,27 @@ func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
 	return nil
 }
 
+// checkpointGroupMemberLimit is the member count the group's recovery format
+// can name: the root-vector bank's own encoding bound for a WAL-backed group,
+// and the fixed legacy certificate otherwise.
+func checkpointGroupMemberLimit(walBacked bool) int {
+	if walBacked {
+		return storeio.RootVectorMaxMembers
+	}
+	return checkpointGroupMaxMembers
+}
+
 func checkpointGroupMembersForWALBackedAdopt(
 	members []NamedTable,
 ) ([]checkpointGroupMember, error) {
-	if len(members) == 0 || len(members) > checkpointGroupMaxMembers {
+	if len(members) == 0 || len(members) > storeio.RootVectorMaxMembers {
 		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
 	}
 	validated, err := validateTxnMembers(members)
 	if err != nil {
 		return nil, err
 	}
-	if len(validated) == 0 || len(validated) > checkpointGroupMaxMembers {
+	if len(validated) == 0 || len(validated) > storeio.RootVectorMaxMembers {
 		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(validated))
 	}
 	slices.SortFunc(validated, func(a, b NamedTable) int {
@@ -1539,14 +1610,15 @@ func checkpointGroupMembersForMode(
 	members []NamedTable,
 	walBacked bool,
 ) ([]checkpointGroupMember, error) {
-	if len(members) == 0 || len(members) > checkpointGroupMaxMembers {
+	limit := checkpointGroupMemberLimit(walBacked)
+	if len(members) == 0 || len(members) > limit {
 		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
 	}
 	validated, err := validateTxnMembers(members)
 	if err != nil {
 		return nil, err
 	}
-	if len(validated) == 0 || len(validated) > checkpointGroupMaxMembers {
+	if len(validated) == 0 || len(validated) > limit {
 		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(validated))
 	}
 	slices.SortFunc(validated, func(a, b NamedTable) int {

@@ -87,7 +87,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 	if g.byName[name] != nil {
 		return nil, nil, fmt.Errorf("%w: member %q already exists", ErrCheckpointGroupOwned, name)
 	}
-	if len(g.members)+1 > checkpointGroupMaxMembers {
+	if len(g.members)+1 > checkpointGroupMemberLimit(g.walBacked) {
 		return nil, nil, fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnTable)
 	}
 	if g.log == nil || g.log.root == nil || g.log.dir == "" {
@@ -233,7 +233,7 @@ func (g *CheckpointGroup) AddMember(member NamedTable) error {
 		}
 		return fmt.Errorf("%w: member %q already owned by another handle", ErrCheckpointGroupOwned, member.Name)
 	}
-	if len(g.members)+1 > checkpointGroupMaxMembers {
+	if len(g.members)+1 > checkpointGroupMemberLimit(g.walBacked) {
 		return fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnTable)
 	}
 	if g.walBacked {
@@ -329,9 +329,15 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedTable) error {
 	if err := validateCheckpointGroupDirectoryMembership(g.log, nextMembers); err != nil {
 		return err
 	}
+	if err := reflushWALBackedPendingLocked(order); err != nil {
+		return g.poisonLocked(err)
+	}
 
+	// Members joining or leaving at a later index stay out of (or in) the
+	// vector until a checkpoint's cut reaches that index.
+	vectorMembers := walBackedVectorMembers(nil, nextMembers, g.applied)
 	nextVector, err := buildWALBackedRootVectorLocked(
-		nextMembers,
+		vectorMembers,
 		g.rootVectorSequence+1,
 		walBackedCut(g.walGroupID, g.walLineage, g.applied),
 	)
@@ -355,12 +361,14 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedTable) error {
 	if err != nil {
 		return g.poisonLocked(journalCommitOutcomeUnknown(err))
 	}
-	if err := installWALBackedMemberFloors(nextMembers, floors); err != nil {
+	if err := installWALBackedMemberFloors(vectorMembers, floors); err != nil {
 		return g.poisonLocked(err)
 	}
 
 	g.log.registerTableLocked(c)
 	c.checkpointGroup.Store(g)
+	// The new member's budget window starts at the add, not at zero.
+	c.walBackedRetiredBaseline.Store(c.reclaimer.Stats().RetiredBytes)
 	g.rootVectorSequence = selected.Sequence
 	g.members = nextMembers
 	g.namedMembers = checkpointNamedMembers(nextMembers)
