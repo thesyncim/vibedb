@@ -244,7 +244,7 @@ func evalClusterAddedColumnDefault(column *sqlast.ColumnDef, maxBytes int) ([]by
 	if maxBytes <= 0 {
 		maxBytes = 64 * 1024
 	}
-	return evalDefaultExpressionJSON(defaultSQL, maxBytes, nil)
+	return evalDefaultExpressionJSON(defaultSQL, maxBytes, ExprEnv{})
 }
 
 // RewriteJSONDocumentAddDefaultColumn injects top-level key colKey with raw
@@ -446,12 +446,12 @@ func ValidateAlterTypeDefaultCompatibility(defaultSQL string, newType sqlast.JSO
 	if staticVal, ok := parseStaticDefaultLiteralJSON(trimmed); ok {
 		raw = staticVal
 	} else {
-		var seqProvider query.SequenceProvider
+		var env ExprEnv
 		if containsSQLFuncCall(strings.ToLower(trimmed), "nextval") {
-			seqProvider = dryRunSequenceProvider{}
+			env.Sequences = dryRunSequenceProvider{}
 		}
 		var err error
-		raw, err = evalDefaultExpressionJSON(trimmed, 64*1024, seqProvider)
+		raw, err = evalDefaultExpressionJSON(trimmed, 64*1024, env)
 		if err != nil {
 			return fmt.Errorf("%w: default expression %s cannot be evaluated for column type %s: %v",
 				query.ErrScalarType, trimmed, newKind.String(), err)

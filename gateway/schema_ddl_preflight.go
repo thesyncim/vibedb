@@ -269,7 +269,7 @@ func validateReplicatedAlterTypeData(
 						return convErr
 					}
 					if targetConstraints != nil {
-						if chkErr := targetConstraints.ValidateCheck(converted); chkErr != nil {
+						if chkErr := targetConstraints.ValidateCheck(converted, sqlClockFrom(ctx)); chkErr != nil {
 							return chkErr
 						}
 					}

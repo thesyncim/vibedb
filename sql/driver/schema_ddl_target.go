@@ -1125,7 +1125,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 			return rewriteErr
 		}
 		if checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := validateRowChecks(checkMeta, doc, false); err != nil {
+			if err := validateRowChecks(checkMeta, doc, false, query.Clock{}); err != nil {
 				return err
 			}
 		}

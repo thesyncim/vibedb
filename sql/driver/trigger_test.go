@@ -3,6 +3,7 @@ package driver
 import (
 	"database/sql"
 	"errors"
+	"github.com/thesyncim/vibedb/query"
 	"path/filepath"
 	"testing"
 )
@@ -92,13 +93,13 @@ func BenchmarkTriggerValidator(b *testing.B) {
 				m.Triggers = []triggerMeta{{Predicate: `"amount" < 0`, Message: "negative amount"}}
 			}
 			doc := []byte(`{"id":1,"amount":42}`)
-			if err := validateCheckConstraints(m, doc); err != nil {
+			if err := validateCheckConstraints(m, doc, query.Clock{}); err != nil {
 				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if err := validateCheckConstraints(m, doc); err != nil {
+				if err := validateCheckConstraints(m, doc, query.Clock{}); err != nil {
 					b.Fatal(err)
 				}
 			}

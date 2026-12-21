@@ -382,7 +382,7 @@ func (c *ClusterTableConstraints) ValidateSchema(document []byte, maxDocumentByt
 // ApplyDefaults injects declared column DEFAULT values and computes GENERATED
 // ALWAYS AS (...) STORED columns into document on INSERT.
 func (c *ClusterTableConstraints) ApplyDefaults(document []byte, maxDocumentBytes int) ([]byte, error) {
-	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, vibesql.InsertOverridingNone, nil)
+	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, vibesql.InsertOverridingNone, ExprEnv{})
 }
 
 var (
@@ -467,34 +467,35 @@ func (p *clusterSeqDispatchProvider) LastVal() (int64, error) {
 	return 0, fmt.Errorf("%w: lastval is not yet defined in this session", ErrSequenceStateNotInitialized)
 }
 
-func (c *ClusterTableConstraints) resolveSequenceProvider(seqProvider query.SequenceProvider) query.SequenceProvider {
+func (c *ClusterTableConstraints) resolveSequenceProvider(env ExprEnv) ExprEnv {
 	if !c.hasSeqDefault {
-		return seqProvider
+		return env
 	}
-	idGen, ok := seqProvider.(*ClusterIDGenerator)
+	idGen, ok := env.Sequences.(*ClusterIDGenerator)
 	if !ok || idGen == nil {
-		return seqProvider
+		return env
 	}
-	return &clusterSeqDispatchProvider{
+	env.Sequences = &clusterSeqDispatchProvider{
 		identitySeqs: c.identitySeqs,
 		idGen:        idGen,
 		sequences:    lookupClusterSequenceProvider(idGen),
 	}
+	return env
 }
 
 // ApplyDefaultsWithIdentity injects DEFAULT, SERIAL/IDENTITY (using
-// seqProvider), and GENERATED ALWAYS AS (...) STORED values on INSERT,
+// env), and GENERATED ALWAYS AS (...) STORED values on INSERT,
 // enforcing OVERRIDING SYSTEM VALUE on GENERATED ALWAYS AS IDENTITY columns.
 func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 	document []byte,
 	maxDocumentBytes int,
 	overriding vibesql.InsertOverriding,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols && !c.hasTypedCols) {
 		return document, nil
 	}
-	resolved := c.resolveSequenceProvider(seqProvider)
+	resolved := c.resolveSequenceProvider(env)
 	return applyColumnDefaultsAndIdentity(document, c.meta, maxDocumentBytes, overriding, resolved)
 }
 
@@ -523,12 +524,12 @@ func (c *ClusterTableConstraints) ValidateUpdateAssignments(assignments []vibesq
 
 // ValidateCheck evaluates every declared CHECK constraint against document,
 // returning ErrCheckViolation (SQLSTATE 23514) when any predicate evaluates to
-// FALSE.
-func (c *ClusterTableConstraints) ValidateCheck(document []byte) error {
+// FALSE. clock is the statement's SQL clock.
+func (c *ClusterTableConstraints) ValidateCheck(document []byte, clock query.Clock) error {
 	if c == nil || !c.hasCheck {
 		return nil
 	}
-	return validateAfterBeforeRow(c.meta, document)
+	return validateAfterBeforeRow(c.meta, document, clock)
 }
 
 type dryRunSequenceProvider struct{}
@@ -596,11 +597,11 @@ func validateClusterDefaultExpression(text string, pos int, column *vibesql.Colu
 	if _, ok := parseStaticDefaultLiteralJSON(defaultSQL); ok {
 		return nil
 	}
-	var seqProvider query.SequenceProvider
+	var env ExprEnv
 	if containsSQLFuncCall(lower, "nextval") {
-		seqProvider = dryRunSequenceProvider{}
+		env.Sequences = dryRunSequenceProvider{}
 	}
-	if _, err := evalDefaultExpressionJSON(defaultSQL, 64*1024, seqProvider); err != nil {
+	if _, err := evalDefaultExpressionJSON(defaultSQL, 64*1024, env); err != nil {
 		return refuse("column DEFAULT (" + defaultSQL + ") is not supported on the cluster endpoint: " + err.Error())
 	}
 	return nil

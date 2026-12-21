@@ -126,6 +126,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	reader.conn.db = a.database
 	reader.conn.directWritesFenced = true
 	reader.conn.exec.Options = options
+	reader.conn.adoptClock(options.Clock)
 	transaction := &tx{
 		conn:        &reader.conn,
 		readOnly:    true,

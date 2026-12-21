@@ -2586,7 +2586,7 @@ func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.Schema
 
 func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) error {
 	var tape []vibejson.IndexEntry
-	seqProv := c.activeSeqProvider()
+	seqProv := c.exprEnv(c.activeSeqProvider())
 	for k, doc := range tbl.rows.all {
 		var err error
 		doc, err = applyColumnDefaultsAndIdentityOnly(doc, tbl.meta, limits.MaxDocumentBytes, sqlast.InsertOverridingNone, seqProv)
@@ -2600,7 +2600,7 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 		if err := validateDocument(tbl.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
 			return err
 		}
-		if err := validateCheckConstraints(tbl.meta, doc); err != nil {
+		if err := validateCheckConstraints(tbl.meta, doc, c.sqlClock()); err != nil {
 			return err
 		}
 		tbl.rows.put(k, doc)
@@ -2670,7 +2670,7 @@ func (c *conn) execInsertTemp(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
 	limits := tempMutationLimits()
-	seqProv := c.activeSeqProvider()
+	seqProv := c.exprEnv(c.activeSeqProvider())
 
 	// Name resolution and conflict-action checks precede every trigger, as
 	// PostgreSQL resolves them while planning.
@@ -2904,7 +2904,7 @@ func (c *conn) execInsertTemp(
 		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, err
 		}
-		if err := validateAfterBeforeRow(staged.meta, doc); err != nil {
+		if err := validateAfterBeforeRow(staged.meta, doc, c.sqlClock()); err != nil {
 			return nil, err
 		}
 		var key string
@@ -2974,7 +2974,7 @@ func (c *conn) execInsertTemp(
 				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 					return nil, err
 				}
-				if err := validateAfterBeforeRow(staged.meta, updatedDoc); err != nil {
+				if err := validateAfterBeforeRow(staged.meta, updatedDoc, c.sqlClock()); err != nil {
 					return nil, err
 				}
 				var old []byte
@@ -3151,7 +3151,7 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 	limits := tempMutationLimits()
-	seqProv := c.activeSeqProvider()
+	seqProv := c.exprEnv(c.activeSeqProvider())
 	assignments := tree.Assignments
 	if len(assignments) != 0 {
 		if err := validateDeclaredColumnAssignments(tbl.name, tbl.meta, assignments); err != nil {
@@ -3324,7 +3324,7 @@ func (c *conn) execUpdateTemp(
 		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
 			return nil, err
 		}
-		if err := validateAfterBeforeRow(staged.meta, doc); err != nil {
+		if err := validateAfterBeforeRow(staged.meta, doc, c.sqlClock()); err != nil {
 			return nil, err
 		}
 		changedKey := cand.oldKey
@@ -4054,6 +4054,7 @@ func (s *Session) beginTempOnly(options TxOptions) error {
 	} else {
 		s.conn.ensureTemps().beginTx(options.ReadOnly)
 	}
+	s.conn.beginTransactionClock()
 	s.state = SessionInTransaction
 	return nil
 }

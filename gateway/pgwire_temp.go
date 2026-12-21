@@ -728,6 +728,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		}
 	}
 	exec := &query.Exec{Options: query.ExecOptions{
+		Clock:             p.session.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
 		ResultRows:        s.rows,
@@ -815,6 +816,7 @@ func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName
 			ephemeral = true
 		}
 		execOpts := query.ExecOptions{
+			Clock:             s.clock.current,
 			Cancel:            s.flag,
 			Memory:            s.statementMemory(),
 			ResultRows:        s.rows,

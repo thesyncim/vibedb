@@ -462,6 +462,7 @@ func evalCoordinatorRowsWithStats(
 	var exec query.Exec
 	defer exec.Release()
 	exec.Options.Cancel = cancel
+	exec.Options.Clock = sqlClockFrom(ctx)
 	if memory != nil {
 		exec.Options.Memory = memory
 	}

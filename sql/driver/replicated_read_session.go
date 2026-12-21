@@ -123,6 +123,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	reader.conn.db = a.database
 	reader.conn.directWritesFenced = true
 	reader.conn.exec.Options = options
+	reader.conn.adoptClock(options.Clock)
 	transaction.conn = &reader.conn
 	reader.conn.tx = transaction
 	reader.session = Session{
@@ -208,6 +209,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	reader.conn.db = a.database
 	reader.conn.directWritesFenced = true
 	reader.conn.exec.Options = options
+	reader.conn.adoptClock(options.Clock)
 	transaction.conn = &reader.conn
 	reader.conn.tx = transaction
 	reader.session = Session{

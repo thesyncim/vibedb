@@ -151,7 +151,7 @@ func (s *DistributedTxSession) forEachDMLTarget(
 		key    []byte
 	)
 	if dml != nil && dml.ScansEveryDocument() {
-		exec := &query.Exec{}
+		exec := &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
 		defer exec.Release()
 		var err error
 		// The filter batches rows and reports matches when it flushes; the

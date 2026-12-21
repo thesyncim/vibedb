@@ -382,7 +382,7 @@ func (s *stmt) captureUniqueInsertConflictImagesLocked(
 		}
 		document, key, err := resolveInsertRow(
 			statement, tree, &tree.Rows[i], args,
-			t.meta, t.primary, limits, &c.seqSession,
+			t.meta, t.primary, limits, c.exprEnv(&c.seqSession),
 		)
 		if err == nil && len(t.primaries) > 1 {
 			key, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
@@ -393,7 +393,7 @@ func (s *stmt) captureUniqueInsertConflictImagesLocked(
 		if err := validateDocument(t.schema, document, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return err
 		}
-		if err := validateCheckConstraints(t.meta, document); err != nil {
+		if err := validateCheckConstraints(t.meta, document, s.conn.sqlClock()); err != nil {
 			return err
 		}
 		if _, dupPK := seenPK[key]; dupPK {

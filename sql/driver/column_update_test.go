@@ -525,7 +525,7 @@ func TestApplyColumnAssignmentsWithDefaults(t *testing.T) {
 		nil,
 		1<<20,
 		constraints,
-		nil,
+		ExprEnv{},
 	)
 	if err != nil {
 		t.Fatalf("ApplyColumnAssignmentsWithDefaults: %v", err)
@@ -555,7 +555,7 @@ func TestApplyColumnAssignmentsWithDefaults(t *testing.T) {
 	defer dml.Release()
 	var exec query.Exec
 	defer exec.Release()
-	mixed, err := MaterializePreparedUpdateAssignmentsWithDefaults(dml, &exec, doc, nil, 1<<20, constraints, nil)
+	mixed, err := MaterializePreparedUpdateAssignmentsWithDefaults(dml, &exec, doc, nil, 1<<20, constraints, ExprEnv{})
 	if err != nil {
 		t.Fatalf("MaterializePreparedUpdateAssignmentsWithDefaults: %v", err)
 	}

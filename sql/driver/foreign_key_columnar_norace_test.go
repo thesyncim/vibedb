@@ -19,7 +19,7 @@ func TestColumnarFKProbeAllocs(t *testing.T) {
 	db := s.conn.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	plan := newFKMutationPlan(db, nil, nil)
+	plan := newFKMutationPlan(db, nil, ExprEnv{})
 	defer plan.close()
 	fk := foreignKeyMeta{Columns: []string{"/parent_id"}}
 	vals := [][]byte{[]byte("-1")}

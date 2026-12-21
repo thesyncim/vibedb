@@ -645,6 +645,7 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		}
 	}
 	exec := &query.Exec{Options: query.ExecOptions{
+		Clock:             p.session.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
 		ResultRows:        s.rows,
@@ -774,6 +775,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 	defer s.endStatement()
 
 	execOpts := query.ExecOptions{
+		Clock:             p.session.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
 		ResultRows:        s.rows,
@@ -842,7 +844,7 @@ func (s *DistributedTxSession) execMergeSQL(
 		return driver.Result{}, nil, err
 	}
 	defer plan.release()
-	stats, err := s.execPreparedMergeLocked(ctx, snap, plan, args, query.ExecOptions{})
+	stats, err := s.execPreparedMergeLocked(ctx, snap, plan, args, query.ExecOptions{Clock: sqlClockFrom(ctx)})
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -910,7 +912,7 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 	}
 
 	// 3. Evaluate MERGE plan in memory against snapshot.
-	eval, err := evaluateClusterMerge(ctx, snap, s.executor.clusterIDGen(), plan, targetRows, sourceDocs, args, execOpts)
+	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)}, plan, targetRows, sourceDocs, args, execOpts)
 	if err != nil {
 		return mergeExecStats{}, err
 	}
@@ -1100,7 +1102,7 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	}
 
 	// 3. Evaluate MERGE plan in memory (cardinality, defaults, generated, schema/NOT NULL, CHECK, PK, UNIQUE).
-	eval, err := evaluateClusterMerge(ctx, snap, s.backend.Executor.clusterIDGen(), p.plan, targetRows, sourceDocs, args, execOpts)
+	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.backend.Executor.clusterIDGen(), Clock: p.session.clock.current}, p.plan, targetRows, sourceDocs, args, execOpts)
 	if err != nil {
 		return mergeExecStats{}, err
 	}
@@ -1554,7 +1556,7 @@ type mergeEvalResult struct {
 func evaluateClusterMerge(
 	ctx context.Context,
 	snap *Snapshot,
-	idGen query.SequenceProvider,
+	env driver.ExprEnv,
 	plan *preparedMergePlan,
 	targetRows []distributedCandidateRow,
 	sourceDocs [][]byte,
@@ -1604,7 +1606,8 @@ func evaluateClusterMerge(
 
 	var exec query.Exec
 	exec.Options = execOpts
-	exec.Options.Sequences = idGen
+	exec.Options.Sequences = env.Sequences
+	exec.Options.Clock = env.Clock
 	defer exec.Release()
 
 	affectedTargetKeys := make(map[string]struct{})
@@ -1728,7 +1731,7 @@ func evaluateClusterMerge(
 						}
 						affectedTargetKeys[targetCanonPK] = struct{}{}
 						newDoc, updErr := materializeClusterMergeUpdateDoc(
-							&exec, pairSrc, targetRow.doc, cl, pc, args, maxDocBytes, constraints, idGen,
+							&exec, pairSrc, targetRow.doc, cl, pc, args, maxDocBytes, constraints, env,
 						)
 						if updErr != nil {
 							return nil, updErr
@@ -1747,7 +1750,7 @@ func evaluateClusterMerge(
 							return nil, err
 						}
 						if constraints.HasChecks() {
-							if err := constraints.ValidateCheck(newDoc); err != nil {
+							if err := constraints.ValidateCheck(newDoc, sqlClockFrom(ctx)); err != nil {
 								return nil, err
 							}
 						}
@@ -1826,7 +1829,7 @@ func evaluateClusterMerge(
 					return nil, insErr
 				}
 				if constraints.HasDefaults() {
-					doc, insErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, sqlast.InsertOverridingNone, idGen)
+					doc, insErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, sqlast.InsertOverridingNone, env)
 					if insErr != nil {
 						return nil, insErr
 					}
@@ -1842,7 +1845,7 @@ func evaluateClusterMerge(
 					return nil, err
 				}
 				if constraints.HasChecks() {
-					if err := constraints.ValidateCheck(doc); err != nil {
+					if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
 						return nil, err
 					}
 				}
@@ -1895,10 +1898,10 @@ func materializeClusterMergeUpdateDoc(
 	args []any,
 	maxDocBytes int,
 	constraints *driver.ClusterTableConstraints,
-	idGen query.SequenceProvider,
+	env driver.ExprEnv,
 ) ([]byte, error) {
 	if pc.projStmt == nil {
-		return driver.ApplyColumnAssignmentsWithDefaults(targetDoc, pc.synthUpdates, nil, maxDocBytes, constraints, idGen)
+		return driver.ApplyColumnAssignmentsWithDefaults(targetDoc, pc.synthUpdates, nil, maxDocBytes, constraints, env)
 	}
 	actArgs := sliceMergeArgs(args, cl.ActionParamBase, cl.ActionParamCount)
 	pcur, perr := pc.projStmt.RunInto(exec, pairSrc, actArgs)
@@ -1920,7 +1923,7 @@ func materializeClusterMergeUpdateDoc(
 		evalArgs[vi] = mergeCellToGoValue(cell, maxDocBytes)
 	}
 	if !hasComplex {
-		return driver.ApplyColumnAssignmentsWithDefaults(targetDoc, pc.synthUpdates, evalArgs, maxDocBytes, constraints, idGen)
+		return driver.ApplyColumnAssignmentsWithDefaults(targetDoc, pc.synthUpdates, evalArgs, maxDocBytes, constraints, env)
 	}
 
 	// Apply DEFAULT and scalar assignments first, then patch JSON object/array fields.
@@ -1954,7 +1957,7 @@ func materializeClusterMergeUpdateDoc(
 	doc := targetDoc
 	var err error
 	if len(scalarAssigns) > 0 {
-		doc, err = driver.ApplyColumnAssignmentsWithDefaults(doc, scalarAssigns, scalarArgs, maxDocBytes, constraints, idGen)
+		doc, err = driver.ApplyColumnAssignmentsWithDefaults(doc, scalarAssigns, scalarArgs, maxDocBytes, constraints, env)
 		if err != nil {
 			return nil, err
 		}

@@ -290,11 +290,11 @@ func parseStaticDefaultLiteralJSON(defaultSQL string) ([]byte, bool) {
 func (df *compiledDefaultField) evalInto(
 	dst []byte,
 	maxDocumentBytes int,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, []byte, error) {
 	if df.isIdentitySeqDefault {
-		if seqProvider != nil {
-			v, seqErr := seqProvider.NextVal(df.identitySeq)
+		if env.Sequences != nil {
+			v, seqErr := env.Sequences.NextVal(df.identitySeq)
 			if seqErr != nil {
 				return dst, nil, seqErr
 			}
@@ -302,7 +302,7 @@ func (df *compiledDefaultField) evalInto(
 			dst = strconv.AppendInt(dst, v, 10)
 			return dst, dst[start:], nil
 		}
-		val, err := evalDefaultExpressionJSON(df.defaultSQL, maxDocumentBytes, nil)
+		val, err := evalDefaultExpressionJSON(df.defaultSQL, maxDocumentBytes, ExprEnv{Clock: env.Clock})
 		if err != nil {
 			return dst, nil, err
 		}
@@ -317,7 +317,7 @@ func (df *compiledDefaultField) evalInto(
 	if err != nil {
 		return dst, nil, err
 	}
-	r.exec.Options.Sequences = seqProvider
+	env.bind(&r.exec.Options)
 	cur, runErr := r.stmt.RunInto(&r.exec, query.Source{}, nil)
 	if runErr != nil {
 		df.runner.release(r)
@@ -372,7 +372,7 @@ func applyColumnDefaults(
 	maxDocumentBytes int,
 ) ([]byte, error) {
 	return applyColumnDefaultsAndIdentity(
-		document, meta, maxDocumentBytes, sqlast.InsertOverridingNone, nil,
+		document, meta, maxDocumentBytes, sqlast.InsertOverridingNone, ExprEnv{},
 	)
 }
 
@@ -381,17 +381,17 @@ func applyColumnDefaultsAndIdentity(
 	meta *tableMeta,
 	maxDocumentBytes int,
 	overriding sqlast.InsertOverriding,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	doc, err := applyColumnDefaultsAndIdentityOnly(
-		document, meta, maxDocumentBytes, overriding, seqProvider,
+		document, meta, maxDocumentBytes, overriding, env,
 	)
 	if err != nil {
 		return nil, err
 	}
 	var extMgr *ext.Manager
 	var customFuncs *wasmFuncRegistry
-	if css, ok := seqProvider.(*connSeqSession); ok && css.db != nil {
+	if css, ok := env.Sequences.(*connSeqSession); ok && css.db != nil {
 		extMgr = css.db.extensions
 		customFuncs = css.db.wasmFuncs
 	}
@@ -403,7 +403,7 @@ func applyColumnDefaultsAndIdentityOnly(
 	meta *tableMeta,
 	maxDocumentBytes int,
 	overriding sqlast.InsertOverriding,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
 		return document, nil
@@ -518,10 +518,10 @@ func applyColumnDefaultsAndIdentityOnly(
 		}
 		df := &defs[i]
 		if df.identity != "" && df.identitySeq != "" {
-			if seqProvider == nil {
+			if env.Sequences == nil {
 				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", df.key)
 			}
-			v, seqErr := seqProvider.NextVal(df.identitySeq)
+			v, seqErr := env.Sequences.NextVal(df.identitySeq)
 			if seqErr != nil {
 				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", df.key, seqErr)
 			}
@@ -531,8 +531,8 @@ func applyColumnDefaultsAndIdentityOnly(
 			slots[i].value = valScratch[start:]
 			continue
 		}
-		if df.isIdentitySeqDefault && seqProvider != nil {
-			v, seqErr := seqProvider.NextVal(df.identitySeq)
+		if df.isIdentitySeqDefault && env.Sequences != nil {
+			v, seqErr := env.Sequences.NextVal(df.identitySeq)
 			if seqErr != nil {
 				return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", df.key, seqErr)
 			}
@@ -549,7 +549,7 @@ func applyColumnDefaultsAndIdentityOnly(
 		ensureValScratch()
 		var val []byte
 		var evalErr error
-		valScratch, val, evalErr = df.evalInto(valScratch, maxDocumentBytes, seqProvider)
+		valScratch, val, evalErr = df.evalInto(valScratch, maxDocumentBytes, env)
 		if evalErr != nil {
 			return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", df.key, evalErr)
 		}
@@ -673,14 +673,14 @@ func rewriteJSONObjectWithSlots(
 	return out, nil
 }
 
-func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, seqProvider query.SequenceProvider) ([]byte, error) {
+func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {
 	stmt, err := query.PrepareStatement("SELECT " + defaultSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.Release()
 	var exec query.Exec
-	exec.Options.Sequences = seqProvider
+	env.bind(&exec.Options)
 	defer exec.Release()
 	cur, err := stmt.RunInto(&exec, query.Source{}, nil)
 	if err != nil {
@@ -704,43 +704,45 @@ func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, seqProvi
 	return cp, nil
 }
 
-func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, maxDocumentBytes int, seqProvider query.SequenceProvider) ([]byte, error) {
+func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {
 	if meta != nil {
 		if cc := meta.compiledConstraintsFor(); cc != nil {
 			for i := range cc.defaults {
 				df := &cc.defaults[i]
 				if df.key == key && df.defaultSQL == defaultSQL {
 					var buf []byte
-					_, val, err := df.evalInto(buf, maxDocumentBytes, seqProvider)
+					_, val, err := df.evalInto(buf, maxDocumentBytes, env)
 					return val, err
 				}
 			}
 		}
 	}
-	return evalDefaultExpressionJSON(defaultSQL, maxDocumentBytes, seqProvider)
+	return evalDefaultExpressionJSON(defaultSQL, maxDocumentBytes, env)
 }
 
 // validateCheckConstraints evaluates every declared CHECK constraint against
 // document using the native compiled predicate engine. Per SQL 3-valued logic,
 // TRUE and NULL pass; only FALSE violates the CHECK constraint.
-func validateCheckConstraints(meta *tableMeta, document []byte) error {
+func validateCheckConstraints(meta *tableMeta, document []byte, clock query.Clock) error {
 	// Generic mutation paths have no transaction context for row programs.
 	// Never silently skip a rewrite or an audit write.
 	if hasTriggerActions(meta) {
 		return errTriggerShape
 	}
-	return validateRowChecks(meta, document, true)
+	return validateRowChecks(meta, document, true, clock)
 }
 
 // A statement with row actions has already run every BEFORE trigger in name
 // order. Rechecking an earlier predicate against a later rewrite is incorrect.
-func validateAfterBeforeRow(meta *tableMeta, document []byte) error {
-	return validateRowChecks(meta, document, !hasTriggerActions(meta))
+func validateAfterBeforeRow(meta *tableMeta, document []byte, clock query.Clock) error {
+	return validateRowChecks(meta, document, !hasTriggerActions(meta), clock)
 }
 
 // A schema shadow contains old rows and writes committed before publication.
 // BEFORE triggers apply only to mutations under the published schema.
-func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool) error {
+// clock is the statement's SQL clock, so now() in a CHECK reads the
+// transaction start like every other expression of the statement.
+func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, clock query.Clock) error {
 	if meta == nil || len(meta.Checks)+len(meta.Triggers) == 0 {
 		return nil
 	}
@@ -766,8 +768,10 @@ func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool) erro
 		}
 		r.rawSrc.Bind(document)
 		src := query.FromValidatedRaw(&r.rawSrc)
+		r.exec.Options.Clock = clock
 		cur, runErr := r.stmt.RunInto(&r.exec, src, nil)
 		violated := runErr == nil && cur.Next()
+		r.exec.Options.Clock = query.Clock{}
 		check.runner.release(r)
 		if runErr != nil {
 			return fmt.Errorf("vibedb: evaluate CHECK (%s): %w", check.sql, runErr)

@@ -606,7 +606,7 @@ func (s *stmt) captureMutationImagesInto(
 				}
 				replacement, materializeErr := materializeColumnAssignmentsWithMeta(
 					s.mutation, &s.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes, t.meta, &s.conn.seqSession,
+					limits.MaxDocumentBytes, t.meta, s.conn.exprEnv(&s.conn.seqSession),
 				)
 				if materializeErr != nil {
 					return materializeErr
@@ -629,7 +629,7 @@ func (s *stmt) captureMutationImagesInto(
 				); err != nil {
 					return err
 				}
-				if err := validateCheckConstraints(t.meta, replacement); err != nil {
+				if err := validateCheckConstraints(t.meta, replacement, s.conn.sqlClock()); err != nil {
 					return err
 				}
 				routeScratch, err = s.conn.routeUpdateInto(
@@ -920,7 +920,7 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		}
 		document, key, err := resolveInsertRow(
 			statement, tree, &tree.Rows[i], args,
-			t.meta, t.primary, limits, &c.seqSession,
+			t.meta, t.primary, limits, c.exprEnv(&c.seqSession),
 		)
 		if err == nil && len(t.primaries) > 1 {
 			key, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
@@ -931,7 +931,7 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		if err := validateDocument(t.schema, document, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return err
 		}
-		if err := validateCheckConstraints(t.meta, document); err != nil {
+		if err := validateCheckConstraints(t.meta, document, s.conn.sqlClock()); err != nil {
 			return err
 		}
 		if _, duplicate := seen[key]; duplicate {
@@ -1027,7 +1027,7 @@ func (s *stmt) captureInsertConflictImagesLocked(
 			})
 			continue
 		}
-		finalDoc, err = applyUpdateAssignmentDefaults(finalDoc, conflictUpdate.Assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
+		finalDoc, err = applyUpdateAssignmentDefaults(finalDoc, conflictUpdate.Assignments, t.meta, limits.MaxDocumentBytes, c.exprEnv(&c.seqSession))
 		if err != nil {
 			return err
 		}
@@ -1038,7 +1038,7 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		if err := validateDocument(t.schema, finalDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return err
 		}
-		if err := validateCheckConstraints(t.meta, finalDoc); err != nil {
+		if err := validateCheckConstraints(t.meta, finalDoc, s.conn.sqlClock()); err != nil {
 			return err
 		}
 		if err := c.checkUpsertShardKeyImmutable(tree.Table, scratch, finalDoc); err != nil {

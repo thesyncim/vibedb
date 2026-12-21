@@ -472,6 +472,8 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	s.conn.enterStatement(ctx)
+	defer s.conn.leaveStatement()
 	s.conn.applyTrgmExecOptions()
 	isScalarGraphCandidate := s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
 	if s.referencesGraph && isScalarGraphCandidate && (s.conn.exec.Options.Graph == nil || s.conn.exec.Options.Graph.Catalog == nil) &&
@@ -1830,6 +1832,8 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	s.conn.enterStatement(ctx)
+	defer s.conn.leaveStatement()
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, err
 	}

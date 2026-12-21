@@ -289,6 +289,11 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	if executor == nil || executor.client == nil || ctx == nil || req == nil || !validReplicatedRoute(route) {
 		return nil, nil, ErrReplicatedRoute
 	}
+	// A plan-owned shell outlives the statement, so the statement's SQL clock
+	// is stamped for this dispatch only, like the extension image.
+	planned := req.SQLClock
+	req.SQLClock = sqlClockFrom(ctx)
+	defer func() { req.SQLClock = planned }()
 	// A live graph continuation already has this group's quorum-confirmed
 	// index. Send it to the leader with that floor and check the returned
 	// index for exact equality in liveGraphCatalog.read.

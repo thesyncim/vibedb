@@ -1602,7 +1602,7 @@ func (s *DistributedTxSession) finishCascadedUpdates(ctx context.Context, snap *
 			}
 		}
 		if c.HasChecks() {
-			if err := c.ValidateCheck(doc); err != nil {
+			if err := c.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
 				return err
 			}
 		}

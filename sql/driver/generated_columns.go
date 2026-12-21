@@ -800,7 +800,7 @@ func applyUpdateAssignmentDefaults(
 	assignments []sqlast.UpdateAssignment,
 	meta *tableMeta,
 	maxDocumentBytes int,
-	seqProvider query.SequenceProvider,
+	env ExprEnv,
 ) ([]byte, error) {
 	if meta == nil || meta.Schema == nil || len(assignments) == 0 {
 		return document, nil
@@ -821,10 +821,10 @@ func applyUpdateAssignmentDefaults(
 				break
 			}
 			if f.Identity != "" && f.IdentitySequence != "" {
-				if seqProvider == nil {
+				if env.Sequences == nil {
 					return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", assignments[i].Column)
 				}
-				v, err := seqProvider.NextVal(f.IdentitySequence)
+				v, err := env.Sequences.NextVal(f.IdentitySequence)
 				if err != nil {
 					return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", assignments[i].Column, err)
 				}
@@ -835,7 +835,7 @@ func applyUpdateAssignmentDefaults(
 				break
 			}
 			if f.DefaultSQL != "" {
-				val, err := evalDefaultExpressionJSONForMeta(meta, assignments[i].Column, f.DefaultSQL, maxDocumentBytes, seqProvider)
+				val, err := evalDefaultExpressionJSONForMeta(meta, assignments[i].Column, f.DefaultSQL, maxDocumentBytes, env)
 				if err != nil {
 					return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", assignments[i].Column, err)
 				}

@@ -149,12 +149,21 @@ func (r *statementScalar) evalFunc(
 			wrote = true
 		}
 		return arenaStringValue(arena, start), nil
-	case "now", "clock_timestamp", "statement_timestamp":
+	case "now", "transaction_timestamp", "statement_timestamp", "clock_timestamp":
 		if argc != 0 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes no arguments", ErrScalarType, name)
 		}
+		var at time.Time
+		switch name {
+		case "statement_timestamp":
+			at = microsTime(r.clock.Statement)
+		case "clock_timestamp":
+			at = time.Now()
+		default:
+			at = microsTime(r.clock.Transaction)
+		}
 		start := len(*arena)
-		*arena = appendCanonicalTimestampUTC(*arena, time.Now())
+		*arena = appendCanonicalTimestampUTC(*arena, at)
 		return arenaStringValue(arena, start), nil
 	case "current_timestamp", "localtimestamp", "current_time", "localtime":
 		now, err := r.sqlValueFuncNow(name, argIdx)
@@ -179,7 +188,7 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: current_date takes no arguments", ErrScalarType)
 		}
 		start := len(*arena)
-		*arena = time.Now().UTC().AppendFormat(*arena, "2006-01-02")
+		*arena = microsTime(r.clock.Transaction).AppendFormat(*arena, "2006-01-02")
 		return arenaStringValue(arena, start), nil
 	case "gen_random_uuid":
 		if extMgr := r.extManager(); extMgr != nil && extMgr.IsEnabled("pgcrypto") {
@@ -4195,12 +4204,12 @@ func formatPGType(oid, typmod int64) string {
 	}
 }
 
-// sqlValueFuncNow reads the clock for CURRENT_TIME, CURRENT_TIMESTAMP,
-// LOCALTIME and LOCALTIMESTAMP, rounded to the optional precision the way
-// PostgreSQL's AdjustTimestampForTypmod rounds: half away from zero, with
-// precisions above 6 reduced to microseconds.
+// sqlValueFuncNow returns the transaction start for CURRENT_TIME,
+// CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP, rounded to the optional
+// precision the way PostgreSQL's AdjustTimestampForTypmod rounds: half away
+// from zero, with precisions above 6 reduced to microseconds.
 func (r *statementScalar) sqlValueFuncNow(name string, argIdx []int32) (time.Time, error) {
-	now := time.Now().UTC()
+	now := microsTime(r.clock.Transaction)
 	switch len(argIdx) {
 	case 0:
 		return now.Truncate(time.Microsecond), nil

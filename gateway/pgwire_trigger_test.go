@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibedb/query"
 	"testing"
 	"time"
 
@@ -26,13 +27,13 @@ func BenchmarkGatewayTriggerValidation(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	if err := compiled.ValidateCheck([]byte(`{"id":"a","qty":-1}`)); err == nil {
+	if err := compiled.ValidateCheck([]byte(`{"id":"a","qty":-1}`), query.Clock{}); err == nil {
 		b.Fatal("invalid row accepted")
 	}
 	row := []byte(`{"id":"a","qty":12}`)
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := compiled.ValidateCheck(row); err != nil {
+		if err := compiled.ValidateCheck(row, query.Clock{}); err != nil {
 			b.Fatal(err)
 		}
 	}

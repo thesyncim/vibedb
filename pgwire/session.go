@@ -48,7 +48,11 @@ type session struct {
 	// continuation provider. It is captured after pgwire admission and reused
 	// for every backend operation, including an idle session's next query.
 	baseContext context.Context
-	r           *reader
+	// clockCtx is baseContext with the current statement's SQL clock
+	// (sql_clock.go); baseContext points at it once the session is built.
+	clockCtx query.ClockContext
+	clock    sessionClock
+	r        *reader
 	w           *writer
 
 	// pid and secret are the backend key a cancel request names this session
@@ -303,6 +307,7 @@ const directPreparedCacheMaxEntries = 32
 // time, so its cache needs no lock.
 type directExecWork struct {
 	ctx      context.Context
+	clock    query.Clock
 	timeout  time.Duration
 	text     string
 	rawSQL   string
@@ -326,6 +331,7 @@ type directPooledSession struct {
 	detachedArgs  []any
 	detachedSlots []boundValueSlot
 	detachedBuf   []byte
+	clockCtx      query.ClockContext
 	resKind       sqlast.Kind
 	resRows       int64
 	resErr        error
@@ -349,9 +355,10 @@ func (p *directPooledSession) workerLoop() {
 		p.resKind = 0
 		p.resRows = 0
 		p.resErr = nil
-		execCtx := job.ctx
-		if execCtx == nil {
-			execCtx = context.Background()
+		var execCtx context.Context = &p.clockCtx
+		p.clockCtx.Context, p.clockCtx.Clock = job.ctx, job.clock
+		if job.ctx == nil {
+			p.clockCtx.Context = context.Background()
 		}
 		var cancelTimeout context.CancelFunc
 		if job.timeout > 0 {
@@ -795,6 +802,8 @@ func newSession(s *Server, conn net.Conn) *session {
 		readStaleness:        DefaultReadStaleness,
 		appliedReadStaleness: DefaultReadStaleness,
 	}
+	session.clockCtx.Context = session.baseContext
+	session.baseContext = &session.clockCtx
 	session.setTransport(conn)
 	session.bindCancellationCheck()
 	return session
@@ -1900,6 +1909,17 @@ func (s *session) dispatch(tag byte, body []byte) error {
 			code = sqlstateFeatureNotSupported
 		}
 		return s.die(fatal(code, err.Error()))
+	}
+	switch tag {
+	case msgQuery:
+		// A Query is its own implicit transaction unless a block is open.
+		s.endImplicitTransaction()
+		s.stampMessage()
+		defer s.endImplicitTransaction()
+	case msgParse, msgBind, msgExecute:
+		s.stampMessage()
+	case msgSync:
+		defer s.endImplicitTransaction()
 	}
 	switch tag {
 	case msgTerminate:
@@ -3049,6 +3069,7 @@ func (s *session) executeTransaction(stmt *prepared) error {
 			s.transactionIsolation = txOpts.Isolation
 			s.transactionReadOnly = txOpts.ReadOnly
 			s.transactionUsed = false
+			s.beginBlockClock()
 		}
 	case kindCommit:
 		s.closeRuntimePortals()
@@ -3071,12 +3092,14 @@ func (s *session) executeTransaction(stmt *prepared) error {
 			s.discardTxNotifications()
 		}
 		s.implicitExtended = false
+		s.endBlockClock()
 	case kindRollback:
 		s.closeRuntimePortals()
 		err = s.sql.Rollback(s.operationContext())
 		s.restoreTxParams(true)
 		s.discardTxNotifications()
 		s.implicitExtended = false
+		s.endBlockClock()
 	}
 	pendingCancel := s.takeCancel()
 	if err != nil {
@@ -3705,6 +3728,7 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	// stmt.sql is the original client text, kept only for error messages.
 	pooled.workCh <- directExecWork{
 		ctx:      s.ensureDirectPipelineContext(),
+		clock:    s.clockCtx.Clock,
 		timeout:  s.statementTimeout,
 		text:     stmt.lowered,
 		rawSQL:   stmt.sql,

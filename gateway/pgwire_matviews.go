@@ -409,6 +409,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 			)
 		}
 		exec := &query.Exec{Options: query.ExecOptions{
+			Clock:             s.clock.current,
 			Cancel:            s.flag,
 			Memory:            s.statementMemory(),
 			ResultRows:        s.rows,
@@ -444,6 +445,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 			return nil, err
 		}
 		cursor, release, queryErr := dtx.QueryPrepared(ctx, compiled, parsed.Select, nil, query.ExecOptions{
+			Clock:             s.clock.current,
 			Cancel:            s.flag,
 			Memory:            s.statementMemory(),
 			ResultRows:        s.rows,

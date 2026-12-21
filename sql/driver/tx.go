@@ -1552,7 +1552,7 @@ func (t *tx) execMutationCore(
 			document, key, err := resolveInsertRowIntoWithKeyBuf(
 				&work.batch, &work.keys,
 				statement, tree, &tree.Rows[i], args,
-				txTableMeta, state.primary, limits, &t.conn.seqSession,
+				txTableMeta, state.primary, limits, t.conn.exprEnv(&t.conn.seqSession),
 				t.conn.argsRawValidated,
 			)
 			if err != nil {
@@ -1576,7 +1576,7 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 			}
-			if err := validateAfterBeforeRow(txTableMeta, document); err != nil {
+			if err := validateAfterBeforeRow(txTableMeta, document, t.conn.sqlClock()); err != nil {
 				return nil, err
 			}
 			if err := validateDocument(
@@ -1753,7 +1753,7 @@ func (t *tx) execMutationCore(
 				}
 				document, err := materializeColumnAssignmentsWithMeta(
 					statement, &t.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes, updateMeta, &t.conn.seqSession,
+					limits.MaxDocumentBytes, updateMeta, t.conn.exprEnv(&t.conn.seqSession),
 				)
 				if err != nil {
 					t.conn.pointRaw = scratch
@@ -1789,7 +1789,7 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 				if state.incarnation != nil && state.incarnation.meta != nil {
-					if err := validateAfterBeforeRow(state.incarnation.meta, document); err != nil {
+					if err := validateAfterBeforeRow(state.incarnation.meta, document, t.conn.sqlClock()); err != nil {
 						t.conn.pointRaw = scratch
 						return nil, err
 					}
@@ -1896,7 +1896,7 @@ func (t *tx) execMutationCore(
 				if err := validateDocument(state.schema, rewritten, limits.MaxDocumentBytes, &state.validationTape); err != nil {
 					return nil, err
 				}
-				if err := validateAfterBeforeRow(actionMeta, rewritten); err != nil {
+				if err := validateAfterBeforeRow(actionMeta, rewritten, t.conn.sqlClock()); err != nil {
 					return nil, err
 				}
 				if err := t.conn.routeUpdate(statement, args, rewritten); err != nil {
@@ -1924,7 +1924,7 @@ func (t *tx) execMutationCore(
 			}
 		}
 		if len(keys) > 0 && state.incarnation != nil {
-			if err := validateAfterBeforeRow(state.incarnation.meta, document); err != nil {
+			if err := validateAfterBeforeRow(state.incarnation.meta, document, t.conn.sqlClock()); err != nil {
 				return nil, err
 			}
 		}
@@ -2249,7 +2249,7 @@ func (t *tx) stageInsertSelect(
 			document = cell.Payload()
 		}
 		document, err = applyColumnDefaultsAndIdentity(
-			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, &c.seqSession,
+			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(&c.seqSession),
 		)
 		if err != nil {
 			c.pointRaw = scratch
@@ -2263,7 +2263,7 @@ func (t *tx) stageInsertSelect(
 			}
 		}
 		if txTableMeta != nil {
-			if err := validateAfterBeforeRow(txTableMeta, document); err != nil {
+			if err := validateAfterBeforeRow(txTableMeta, document, t.conn.sqlClock()); err != nil {
 				c.pointRaw = scratch
 				return dst, err
 			}

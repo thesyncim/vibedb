@@ -709,15 +709,15 @@ func TestCompiledConstraintsConcurrent(t *testing.T) {
 					t.Errorf("applyColumnDefaults: %v", err)
 					return
 				}
-				if err := validateCheckConstraints(meta, out); err != nil {
+				if err := validateCheckConstraints(meta, out, query.Clock{}); err != nil {
 					t.Errorf("validateCheckConstraints(defaulted): %v", err)
 					return
 				}
-				if err := validateCheckConstraints(meta, validDoc); err != nil {
+				if err := validateCheckConstraints(meta, validDoc, query.Clock{}); err != nil {
 					t.Errorf("validateCheckConstraints(valid): %v", err)
 					return
 				}
-				if err := validateCheckConstraints(meta, invalidDoc); !errors.Is(err, ErrCheckViolation) {
+				if err := validateCheckConstraints(meta, invalidDoc, query.Clock{}); !errors.Is(err, ErrCheckViolation) {
 					t.Errorf("validateCheckConstraints(invalid) = %v, want ErrCheckViolation", err)
 					return
 				}
@@ -763,7 +763,7 @@ func TestCompiledDefaultSerialAndCanonicalNumbers(t *testing.T) {
 		},
 	}
 	seq := &stubSeqProvider{next: 10}
-	val, err := evalDefaultExpressionJSONForMeta(serialMeta, "id", "nextval('items_id_seq')", 64*1024, seq)
+	val, err := evalDefaultExpressionJSONForMeta(serialMeta, "id", "nextval('items_id_seq')", 64*1024, ExprEnv{Sequences: seq})
 	if err != nil {
 		t.Fatalf("evalDefaultExpressionJSONForMeta(SERIAL): %v", err)
 	}
@@ -774,7 +774,7 @@ func TestCompiledDefaultSerialAndCanonicalNumbers(t *testing.T) {
 	// Bug 2: Static numeric literals must match evalDefaultExpressionJSON canonicalization.
 	cases := []string{"-0", "0.0", "1.0", "1.00", "1.50", "42", "-7", "3.14"}
 	for _, sqlExpr := range cases {
-		want, err := evalDefaultExpressionJSON(sqlExpr, 64*1024, nil)
+		want, err := evalDefaultExpressionJSON(sqlExpr, 64*1024, ExprEnv{})
 		if err != nil {
 			t.Fatalf("evalDefaultExpressionJSON(%q): %v", sqlExpr, err)
 		}
@@ -785,7 +785,7 @@ func TestCompiledDefaultSerialAndCanonicalNumbers(t *testing.T) {
 				},
 			},
 		}
-		got, err := evalDefaultExpressionJSONForMeta(meta, "v", sqlExpr, 64*1024, nil)
+		got, err := evalDefaultExpressionJSONForMeta(meta, "v", sqlExpr, 64*1024, ExprEnv{})
 		if err != nil {
 			t.Fatalf("evalDefaultExpressionJSONForMeta(%q): %v", sqlExpr, err)
 		}
@@ -825,12 +825,12 @@ func BenchmarkValidateCheckConstraints(b *testing.B) {
 	}
 	doc := []byte(`{"id":42,"status":"active","balance":100,"credit_limit":500}`)
 	// Warm the compiled CHECK runner once.
-	if err := validateCheckConstraints(meta, doc); err != nil {
+	if err := validateCheckConstraints(meta, doc, query.Clock{}); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := validateCheckConstraints(meta, doc); err != nil {
+		if err := validateCheckConstraints(meta, doc, query.Clock{}); err != nil {
 			b.Fatal(err)
 		}
 	}

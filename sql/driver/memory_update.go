@@ -64,7 +64,7 @@ func (c *conn) updateMemoryPoint(
 			}
 			evaluated = &cur
 		}
-		seq := c.activeSeqProvider()
+		seq := c.exprEnv(c.activeSeqProvider())
 		doc, err = applyColumnAssignmentsInto(w, old, nil, tree.Assignments, args, evaluated, maxBytes, tbl.meta, seq)
 		if err != nil {
 			return nil, err
@@ -80,7 +80,7 @@ func (c *conn) updateMemoryPoint(
 		if err = validateDocument(tbl.schema, doc, maxBytes, &w.tape); err != nil {
 			return nil, err
 		}
-		if err = validateCheckConstraints(tbl.meta, doc); err != nil {
+		if err = validateCheckConstraints(tbl.meta, doc, c.sqlClock()); err != nil {
 			return nil, err
 		}
 		defer c.resetInsertKeyRaw()

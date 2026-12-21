@@ -130,11 +130,25 @@ but leaves out the rejected value. A `[]byte` argument for a `BYTEA` column
 is read as bytea text input, as PostgreSQL reads a text-format parameter.
 A `JSONB` column accepts any JSON value and preserves the written JSON text.
 
-Functions such as `now()`, `current_date`, timestamp arithmetic with
-`INTERVAL` and `to_timestamp(seconds)` interpret or produce timestamps at
-evaluation time. The last takes seconds since midnight UTC on January 1,
-1970, rounds to microseconds and covers years 1–9999. The two-argument
-`to_timestamp(text, text)` form returns `42804`.
+The current-time functions follow PostgreSQL. `now()`,
+`transaction_timestamp()`, `current_timestamp`, `localtimestamp`,
+`current_time`, `localtime` and `current_date` return the start of the
+current transaction, the same value in every statement of a transaction
+block and wherever the statement evaluates them: a column `DEFAULT`, a
+`CHECK`, a trigger's statements, `INSERT ... SELECT`, `UPDATE`, `MERGE`,
+`RETURNING` and subqueries. Outside a block each statement is its own
+transaction. `statement_timestamp()` is the start of the current
+statement. Over the PostgreSQL wire protocol that is the arrival of the
+`Query` or `Execute` message, so the statements of one simple-query message
+share it, and an extended-protocol transaction starts at its first `Parse`.
+`clock_timestamp()` reads the clock each time it is called. The same
+holds for embedded, server and RF3 cluster databases: the gateway sends
+each statement's clock to the shards that evaluate it.
+
+Timestamp arithmetic with `INTERVAL` and `to_timestamp(seconds)` work on
+these values. `to_timestamp(seconds)` takes seconds since midnight UTC on
+January 1, 1970, rounds to microseconds and covers years 1–9999. The
+two-argument `to_timestamp(text, text)` form returns `42804`.
 
 | Expression | Result |
 | --- | --- |

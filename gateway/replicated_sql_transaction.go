@@ -713,6 +713,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					prepared.statement.Insert.Returning != nil) {
 				updateExec := &query.Exec{}
 				updateExec.Options.Cancel = &expressionCancel
+				updateExec.Options.Clock = sqlClockFrom(ctx)
 				statements[index].updateExec = updateExec
 			}
 		}
@@ -743,7 +744,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 						return nil, true, encodeErr
 					}
 					if constraints.HasDefaults() {
-						document, encodeErr = constraints.ApplyDefaultsWithIdentity(document, maxBytes, insert.Overriding, executor.clusterIDGen())
+						document, encodeErr = constraints.ApplyDefaultsWithIdentity(document, maxBytes, insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 						if encodeErr != nil {
 							return nil, true, encodeErr
 						}
@@ -785,7 +786,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				if len(bound.insertDocs) > 0 {
 					for row := range bound.insertDocs {
 						maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-						document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDocs[row], maxBytes, prepared.statement.Insert.Overriding, executor.clusterIDGen())
+						document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDocs[row], maxBytes, prepared.statement.Insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 						if defErr != nil {
 							return nil, true, defErr
 						}
@@ -798,7 +799,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					}
 				} else if len(bound.insertDoc) > 0 {
 					maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-					document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDoc, maxBytes, prepared.statement.Insert.Overriding, executor.clusterIDGen())
+					document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDoc, maxBytes, prepared.statement.Insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
 					if defErr != nil {
 						return nil, true, defErr
 					}
@@ -1084,7 +1085,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					}
 				}
 				if constraints.HasChecks() {
-					if checkErr := constraints.ValidateCheck(document); checkErr != nil {
+					if checkErr := constraints.ValidateCheck(document, sqlClockFrom(ctx)); checkErr != nil {
 						return nil, true, checkErr
 					}
 				}
@@ -1197,7 +1198,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 						updatedDoc, matched, matErr := materializeInteractiveConflictUpdate(
 							statement.assignmentExpression, statement.updateExec, insert.OnConflictUpdate,
 							oldDocument, document, statement.conflictArgs, int(statement.profile.MaxDocumentBytes),
-							constraints, executor.clusterIDGen(),
+							constraints, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
 						)
 						if matErr != nil {
 							return nil, true, matErr
@@ -1294,7 +1295,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 								statement.assignmentExpression, statement.updateExec,
 								oldDocument, statement.bound.updateArgs,
 								int(statement.profile.MaxDocumentBytes),
-								constraints, executor.clusterIDGen(),
+								constraints, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
 							)
 							if err == nil && constraints.HasGenerated() {
 								document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
@@ -1309,7 +1310,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 							document, err = sqldriver.ApplyColumnAssignmentsWithDefaults(
 								oldDocument, statement.bound.updateAssignments,
 								statement.bound.updateArgs, int(statement.profile.MaxDocumentBytes),
-								constraints, executor.clusterIDGen(),
+								constraints, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
 							)
 							if err == nil && constraints.HasGenerated() {
 								document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
