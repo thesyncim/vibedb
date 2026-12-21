@@ -56,8 +56,12 @@ type Machine struct {
 	// manifestFloor is the lowest command schema generation still admissible
 	// while manifestFloorSet: the generation a run of metadata-only manifest
 	// steps started from. See schemaGenerationAdmissible.
-	manifestFloor      uint64
-	manifestFloorSet   bool
+	manifestFloor    uint64
+	manifestFloorSet bool
+	// manifestBase is the schema generation the run of metadata-only steps
+	// started from (the last full schema image), while manifestFloorSet. A
+	// caller's catalog of any generation of the run may reopen it.
+	manifestBase       uint64
 	members            []durable.NamedTable
 	distribution       []byte
 	shard              []byte
@@ -268,9 +272,13 @@ func OpenBundle(
 	if err := txnLog.ValidateTables(prepared.members); err != nil {
 		return nil, fmt.Errorf("%w: transaction-log bundle binding: %w", ErrInvalidTable, err)
 	}
-	if err := validateBundleTransactionProfile(system, relations, options); err != nil {
+	// The bundle, not the caller, decides the transaction profile: a
+	// metadata-only step may have grown it past the limits the caller
+	// persisted when the replica was provisioned.
+	if options.TxnLimits, err = grownBundleTxnLimits(system, relations, options); err != nil {
 		return nil, fmt.Errorf("%w: bundle transaction profile", err)
 	}
+	prepared.options.TxnLimits = options.TxnLimits
 	binding, system = prepared.binding, prepared.system
 	userName := prepared.userName
 	bootstrapDigest := prepared.bootstrapDigest

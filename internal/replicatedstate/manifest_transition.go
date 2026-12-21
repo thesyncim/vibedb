@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/systemkey"
@@ -34,17 +37,26 @@ const (
 	ManifestAddLocalIndex ManifestOp = iota + 1
 	// ManifestDropLocalIndex retires a declared local index.
 	ManifestDropLocalIndex
+	// ManifestAddRelation appends an empty global-index relation to the
+	// bundle. Its storage is created while applying the step
+	// (RelationStorage.CreateRelation). Commands planned before the step
+	// never name the new slot, so every admissible generation keeps its
+	// meaning and the floor may stay.
+	ManifestAddRelation
 )
 
 const (
-	manifestTransitionFormat      uint16 = 0
+	manifestTransitionFormat      uint16 = 1
 	manifestTransitionHeaderBytes        = 240
+	// manifestRelationBlockBytes is the fixed descriptor of an added
+	// relation: global-index profile, validation digest and limits.
+	manifestRelationBlockBytes = 32 + sha256.Size + 32
 	// MaxManifestTransitionBytes bounds one encoded record: it always fits in
 	// one replicated command.
 	MaxManifestTransitionBytes = replication.MaxCommandBytes
 
-	manifestOverlayFormat      uint16 = 0
-	manifestOverlayHeaderBytes        = 56
+	manifestOverlayFormat      uint16 = 1
+	manifestOverlayHeaderBytes        = 64
 )
 
 var (
@@ -78,8 +90,14 @@ type ManifestTransition struct {
 	OperationDigest [sha256.Size]byte
 	Op              ManifestOp
 	Relation        replication.RelationID
-	Index           store.IndexDefinition
+	// Index is the local index a local-index step adds or drops.
+	Index store.IndexDefinition
+	// Target is the relation a relation step adds (complete) or drops (Name
+	// and Kind, binding the slot to the relation the proposer saw).
+	Target ManifestRelation
 }
+
+func (op ManifestOp) relationStep() bool { return op == ManifestAddRelation }
 
 // ToSchemaGeneration is the generation the step publishes.
 func (t ManifestTransition) ToSchemaGeneration() uint64 { return t.FromSchemaGeneration + 1 }
@@ -107,6 +125,10 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 	for _, path := range t.Index.Paths {
 		total += 2 + len(path)
 	}
+	if t.Op.relationStep() {
+		total = manifestTransitionHeaderBytes + len(t.Target.Name) + recordChecksumLen
+		total += manifestRelationBlockBytes
+	}
 	if total > MaxManifestTransitionBytes {
 		return dst, fmt.Errorf("%w: record bound", ErrManifestTransition)
 	}
@@ -119,6 +141,9 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
 	frame[16] = byte(t.Op)
 	frame[17] = byte(t.Index.Kind)
+	if t.Op.relationStep() {
+		frame[17] = byte(t.Target.Kind)
+	}
 	binary.LittleEndian.PutUint16(frame[18:20], uint16(t.Relation))
 	copy(frame[24:56], t.FromBinding[:])
 	binary.LittleEndian.PutUint64(frame[56:64], t.FromSchemaGeneration)
@@ -131,6 +156,12 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 	binary.LittleEndian.PutUint16(frame[226:228], uint16(len(t.Index.Paths)))
 	binary.LittleEndian.PutUint64(frame[228:236], t.Floor)
 	cursor := manifestTransitionHeaderBytes
+	if t.Op.relationStep() {
+		binary.LittleEndian.PutUint16(frame[224:226], uint16(len(t.Target.Name)))
+		cursor += copy(frame[cursor:], t.Target.Name)
+		putManifestRelationBlock(frame[cursor:cursor+manifestRelationBlockBytes], t.Target)
+		cursor += manifestRelationBlockBytes
+	}
 	cursor += copy(frame[cursor:], t.Index.Name)
 	for _, path := range t.Index.Paths {
 		binary.LittleEndian.PutUint16(frame[cursor:cursor+2], uint16(len(path)))
@@ -158,7 +189,11 @@ func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
 	view := ManifestTransitionView{raw: data}
 	t := &view.ManifestTransition
 	t.Op = ManifestOp(data[16])
-	t.Index.Kind = store.IndexKind(data[17])
+	if t.Op.relationStep() {
+		t.Target.Kind = RelationKind(data[17])
+	} else {
+		t.Index.Kind = store.IndexKind(data[17])
+	}
 	t.Relation = replication.RelationID(binary.LittleEndian.Uint16(data[18:20]))
 	copy(t.FromBinding[:], data[24:56])
 	t.FromSchemaGeneration = binary.LittleEndian.Uint64(data[56:64])
@@ -173,6 +208,16 @@ func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
 	body := data[manifestTransitionHeaderBytes : len(data)-recordChecksumLen]
 	if nameBytes > len(body) {
 		return ManifestTransitionView{}, fmt.Errorf("%w: index name", ErrManifestTransition)
+	}
+	if t.Op.relationStep() {
+		t.Target.Name = string(body[:nameBytes])
+		body = body[nameBytes:]
+		if len(body) < manifestRelationBlockBytes {
+			return ManifestTransitionView{}, fmt.Errorf("%w: relation descriptor", ErrManifestTransition)
+		}
+		readManifestRelationBlock(body[:manifestRelationBlockBytes], &t.Target)
+		body = body[manifestRelationBlockBytes:]
+		nameBytes = 0
 	}
 	t.Index.Name = string(body[:nameBytes])
 	body = body[nameBytes:]
@@ -200,7 +245,7 @@ func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
 }
 
 func validateManifestTransition(t ManifestTransition) error {
-	if (t.Op != ManifestAddLocalIndex && t.Op != ManifestDropLocalIndex) ||
+	if t.Op < ManifestAddLocalIndex || t.Op > ManifestAddRelation ||
 		t.Relation == 0 || int(t.Relation) > replication.MaxRelationsPerBundle ||
 		t.FromBinding == ([sha256.Size]byte{}) ||
 		t.FromSchemaGeneration == 0 || t.FromSchemaGeneration == math.MaxUint64 ||
@@ -211,6 +256,12 @@ func validateManifestTransition(t ManifestTransition) error {
 		t.FromApplyContract == t.ToApplyContract ||
 		t.OperationDigest == ([sha256.Size]byte{}) ||
 		len(t.Index.Name) > math.MaxUint16 || len(t.Index.Paths) > math.MaxUint16 {
+		return ErrManifestTransition
+	}
+	if t.Op.relationStep() {
+		return validateManifestRelationStep(t)
+	}
+	if t.Target != (ManifestRelation{}) {
 		return ErrManifestTransition
 	}
 	for _, path := range t.Index.Paths {
@@ -226,6 +277,97 @@ func validateManifestTransition(t ManifestTransition) error {
 		return errors.Join(ErrManifestTransition, err)
 	}
 	return nil
+}
+
+// validateManifestRelationStep checks a relation step's own fields. The
+// added relation's slot is checked against the live bundle when the step
+// applies.
+func validateManifestRelationStep(t ManifestTransition) error {
+	r := t.Target
+	if len(t.Index.Name) != 0 || len(t.Index.Paths) != 0 || t.Index.Kind != 0 || t.Index.Unique ||
+		r.Kind != RelationGlobalIndex || !validManifestRelationName(r.Name) {
+		return ErrManifestTransition
+	}
+	if t.Relation == 1 {
+		return ErrManifestTransition
+	}
+	if err := validateRelationSchema(r.relationTable(t.Relation)); err != nil {
+		return errors.Join(ErrManifestTransition, err)
+	}
+	return nil
+}
+
+func validManifestRelationName(name string) bool {
+	return name != "" && len(name) <= replication.MaxIdentityBytes && len(name) <= math.MaxUint16 &&
+		utf8.ValidString(name) && strings.IndexByte(name, 0) < 0 && name != systemTableName
+}
+
+// relationTable is the bundle slot r describes, without storage.
+func (r ManifestRelation) relationTable(id replication.RelationID) RelationTable {
+	return RelationTable{
+		Relation: id, Kind: r.Kind, Name: r.Name, GlobalIndex: r.GlobalIndex,
+		Target: TableTarget{
+			Validation: ValidationDeterministicMutation, ValidationDigest: r.ValidationDigest, Limits: r.Limits,
+		},
+	}
+}
+
+func putManifestRelationBlock(dst []byte, r ManifestRelation) {
+	putGlobalIndexProfile(dst[0:32], r.GlobalIndex)
+	copy(dst[32:64], r.ValidationDigest[:])
+	putTableLimits(dst[64:96], r.Limits)
+}
+
+func readManifestRelationBlock(src []byte, r *ManifestRelation) {
+	r.GlobalIndex = readGlobalIndexProfile(src[0:32])
+	copy(r.ValidationDigest[:], src[32:64])
+	r.Limits = readTableLimits(src[64:96])
+}
+
+func putGlobalIndexProfile(dst []byte, p GlobalIndexProfile) {
+	binary.LittleEndian.PutUint64(dst[0:8], p.IndexID)
+	binary.LittleEndian.PutUint64(dst[8:16], p.Incarnation)
+	dst[16] = p.LocatorCount
+	if p.Unique {
+		dst[17] = 1
+	}
+	dst[18] = byte(p.KeyEncoding)
+	dst[19] = p.KeyArity
+	binary.LittleEndian.PutUint32(dst[20:24], uint32(p.TupleVersion))
+	binary.LittleEndian.PutUint32(dst[24:28], uint32(p.MapperVersion))
+	dst[28] = p.BucketBits
+}
+
+func readGlobalIndexProfile(src []byte) GlobalIndexProfile {
+	return GlobalIndexProfile{
+		IndexID: binary.LittleEndian.Uint64(src[0:8]), Incarnation: binary.LittleEndian.Uint64(src[8:16]),
+		LocatorCount: src[16], Unique: src[17] != 0, KeyEncoding: GlobalIndexKeyEncoding(src[18]),
+		KeyArity:      src[19],
+		TupleVersion:  distribution.TupleVersion(binary.LittleEndian.Uint32(src[20:24])),
+		MapperVersion: distribution.MapperVersion(binary.LittleEndian.Uint32(src[24:28])),
+		BucketBits:    src[28],
+	}
+}
+
+func putTableLimits(dst []byte, l TableLimits) {
+	binary.LittleEndian.PutUint64(dst[0:8], uint64(l.MaxKeyBytes))
+	binary.LittleEndian.PutUint64(dst[8:16], uint64(l.MaxDocumentBytes))
+	binary.LittleEndian.PutUint64(dst[16:24], uint64(l.MaxDistinctMutations))
+	binary.LittleEndian.PutUint64(dst[24:32], uint64(l.MaxBatchBytes))
+}
+
+func readTableLimits(src []byte) TableLimits {
+	limit := func(raw []byte) int {
+		v := binary.LittleEndian.Uint64(raw)
+		if v > math.MaxInt {
+			return -1
+		}
+		return int(v)
+	}
+	return TableLimits{
+		MaxKeyBytes: limit(src[0:8]), MaxDocumentBytes: limit(src[8:16]),
+		MaxDistinctMutations: limit(src[16:24]), MaxBatchBytes: limit(src[24:32]),
+	}
 }
 
 func manifestTransitionDataChain(previous [sha256.Size]byte, t ManifestTransitionView) [sha256.Size]byte {
@@ -283,6 +425,13 @@ func (m *Machine) manifestTransitionOutcome(t ManifestTransitionView) (manifestC
 		return manifestCandidate{}, TransitionRefusedManifest,
 			fmt.Errorf("%w: target manifest or apply contract", ErrManifestTransition)
 	}
+	// The overlay row describes the whole bundle; one that would not fit the
+	// system table is refused here, by every replica alike, instead of
+	// failing each at the same index.
+	if size := manifestOverlaySize(manifestOverlayFor(candidate, m.manifestRunBase(), t.ToSchemaGeneration())); size > m.system.Limits.MaxDocumentBytes {
+		return manifestCandidate{}, TransitionRefusedManifest,
+			fmt.Errorf("%w: manifest overlay of %d bytes exceeds the system document bound", ErrManifestTransition, size)
+	}
 	return candidate, TransitionRefusedNone, nil
 }
 
@@ -290,36 +439,16 @@ func (m *Machine) manifestTransitionOutcome(t ManifestTransitionView) (manifestC
 // bundle. Relation handles, validators and placement accumulators are shared:
 // only the local index declarations and the digests change.
 func (m *Machine) deriveManifestCandidate(t ManifestTransition) (manifestCandidate, error) {
-	ordinal := int(t.Relation) - 1
-	if ordinal < 0 || ordinal >= len(m.relations) || m.relations[ordinal].kind != RelationJSON {
-		return manifestCandidate{}, fmt.Errorf("%w: relation %d", ErrManifestTransition, t.Relation)
+	var relations []relationTable
+	var err error
+	if t.Op.relationStep() {
+		relations, err = m.deriveManifestRelations(t)
+	} else {
+		relations, err = m.deriveManifestLocalIndexes(t)
 	}
-	current := m.relations[ordinal].localIndexes
-	at := slices.IndexFunc(current, func(index store.IndexDefinition) bool { return index.Name == t.Index.Name })
-	var indexes []store.IndexDefinition
-	switch t.Op {
-	case ManifestAddLocalIndex:
-		if at >= 0 {
-			return manifestCandidate{}, fmt.Errorf("%w: index %q exists", ErrManifestTransition, t.Index.Name)
-		}
-		var err error
-		indexes, err = canonicalLocalIndexes(append(slices.Clone(current), t.Index))
-		if err != nil {
-			return manifestCandidate{}, errors.Join(ErrManifestTransition, err)
-		}
-	case ManifestDropLocalIndex:
-		if at < 0 || current[at].Kind != t.Index.Kind || !slices.Equal(current[at].Paths, t.Index.Paths) {
-			return manifestCandidate{}, fmt.Errorf("%w: index %q is not declared", ErrManifestTransition, t.Index.Name)
-		}
-		indexes = slices.Delete(slices.Clone(current), at, at+1)
-		if len(indexes) == 0 {
-			indexes = nil
-		}
-	default:
-		return manifestCandidate{}, ErrManifestTransition
+	if err != nil {
+		return manifestCandidate{}, err
 	}
-	relations := slices.Clone(m.relations)
-	relations[ordinal].localIndexes = indexes
 	candidate, err := m.sealManifestCandidate(t.ToSchemaGeneration(), relations)
 	if err != nil {
 		return manifestCandidate{}, err
@@ -330,6 +459,64 @@ func (m *Machine) deriveManifestCandidate(t ManifestTransition) (manifestCandida
 	}
 	candidate.floor = t.Floor
 	return candidate, nil
+}
+
+func (m *Machine) deriveManifestLocalIndexes(t ManifestTransition) ([]relationTable, error) {
+	ordinal := int(t.Relation) - 1
+	if ordinal < 0 || ordinal >= len(m.relations) || m.relations[ordinal].kind != RelationJSON {
+		return nil, fmt.Errorf("%w: relation %d", ErrManifestTransition, t.Relation)
+	}
+	current := m.relations[ordinal].localIndexes
+	at := slices.IndexFunc(current, func(index store.IndexDefinition) bool { return index.Name == t.Index.Name })
+	var indexes []store.IndexDefinition
+	switch t.Op {
+	case ManifestAddLocalIndex:
+		if at >= 0 {
+			return nil, fmt.Errorf("%w: index %q exists", ErrManifestTransition, t.Index.Name)
+		}
+		var err error
+		indexes, err = canonicalLocalIndexes(append(slices.Clone(current), t.Index))
+		if err != nil {
+			return nil, errors.Join(ErrManifestTransition, err)
+		}
+	case ManifestDropLocalIndex:
+		if at < 0 || current[at].Kind != t.Index.Kind || !slices.Equal(current[at].Paths, t.Index.Paths) {
+			return nil, fmt.Errorf("%w: index %q is not declared", ErrManifestTransition, t.Index.Name)
+		}
+		indexes = slices.Delete(slices.Clone(current), at, at+1)
+		if len(indexes) == 0 {
+			indexes = nil
+		}
+	default:
+		return nil, ErrManifestTransition
+	}
+	relations := slices.Clone(m.relations)
+	relations[ordinal].localIndexes = indexes
+	return relations, nil
+}
+
+// deriveManifestRelations is the bundle a relation step publishes. An added
+// relation takes the next slot and has no storage until the step applies.
+func (m *Machine) deriveManifestRelations(t ManifestTransition) ([]relationTable, error) {
+	switch t.Op {
+	case ManifestAddRelation:
+		if int(t.Relation) != len(m.relations)+1 {
+			return nil, fmt.Errorf("%w: added relation slot %d", ErrManifestTransition, t.Relation)
+		}
+		for i := range m.relations {
+			if m.relations[i].name == t.Target.Name {
+				return nil, fmt.Errorf("%w: relation %q exists", ErrManifestTransition, t.Target.Name)
+			}
+		}
+		spec := t.Target.relationTable(t.Relation)
+		relations := slices.Clone(m.relations)
+		return append(relations, relationTable{
+			id: spec.Relation, kind: spec.Kind, name: strings.Clone(spec.Name),
+			target: spec.Target, globalIndex: spec.GlobalIndex,
+		}), nil
+	default:
+		return nil, ErrManifestTransition
+	}
 }
 
 func (m *Machine) sealManifestCandidate(generation uint64, relations []relationTable) (manifestCandidate, error) {
@@ -422,34 +609,50 @@ func (m *Machine) schemaGenerationAdmissible(generation uint64) bool {
 
 // manifestOverlay is the durable, self-describing relation manifest a
 // metadata-only step published. It is one hidden system row, rewritten only
-// by manifest steps, so reopen and snapshot restore derive the live manifest
-// without consulting any external catalog.
+// by manifest steps, so reopen and snapshot restore derive the live bundle
+// (its relations, their slots and their local indexes) without consulting
+// any external catalog.
 type manifestOverlay struct {
+	base       uint64
 	floor      uint64
 	generation uint64
 	manifest   [sha256.Size]byte
-	indexes    [][]store.IndexDefinition
+	relations  []overlayRelation
+}
+
+type overlayRelation struct {
+	ManifestRelation
+	indexes []store.IndexDefinition
 }
 
 func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) {
-	if overlay.floor == 0 || overlay.generation <= overlay.floor ||
-		len(overlay.indexes) == 0 || len(overlay.indexes) > replication.MaxRelationsPerBundle {
+	if overlay.base == 0 || overlay.base >= overlay.generation ||
+		overlay.floor == 0 || overlay.generation < overlay.floor ||
+		len(overlay.relations) == 0 || len(overlay.relations) > replication.MaxRelationsPerBundle {
 		return dst, ErrManifestTransition
 	}
 	start := len(dst)
 	dst = append(dst, make([]byte, manifestOverlayHeaderBytes)...)
 	frame := dst[start:]
 	binary.LittleEndian.PutUint16(frame[0:2], manifestOverlayFormat)
-	binary.LittleEndian.PutUint16(frame[2:4], uint16(len(overlay.indexes)))
+	binary.LittleEndian.PutUint16(frame[2:4], uint16(len(overlay.relations)))
 	binary.LittleEndian.PutUint64(frame[8:16], overlay.floor)
 	binary.LittleEndian.PutUint64(frame[16:24], overlay.generation)
 	copy(frame[24:56], overlay.manifest[:])
-	for _, indexes := range overlay.indexes {
-		if len(indexes) > math.MaxUint16 {
+	binary.LittleEndian.PutUint64(frame[56:64], overlay.base)
+	for i := range overlay.relations {
+		relation := &overlay.relations[i]
+		if !validManifestRelationName(relation.Name) || len(relation.indexes) > math.MaxUint16 {
 			return dst[:start], ErrManifestTransition
 		}
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(indexes)))
-		for _, index := range indexes {
+		dst = append(dst, byte(relation.Kind))
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(relation.Name)))
+		dst = append(dst, relation.Name...)
+		at := len(dst)
+		dst = append(dst, make([]byte, manifestRelationBlockBytes)...)
+		putManifestRelationBlock(dst[at:], relation.ManifestRelation)
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(relation.indexes)))
+		for _, index := range relation.indexes {
 			if len(index.Name) > math.MaxUint16 || len(index.Paths) > math.MaxUint16 {
 				return dst[:start], ErrManifestTransition
 			}
@@ -467,6 +670,9 @@ func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) 
 		}
 	}
 	dst = append(dst, make([]byte, recordChecksumLen)...)
+	if len(dst)-start != manifestOverlaySize(overlay) {
+		panic("replicatedstate: manifest overlay size diverged")
+	}
 	sealRecord(dst[start:], manifestOverlayChecksumDomain)
 	return dst, nil
 }
@@ -482,8 +688,10 @@ func openManifestOverlay(data []byte) (manifestOverlay, error) {
 		generation: binary.LittleEndian.Uint64(data[16:24]),
 	}
 	copy(overlay.manifest[:], data[24:56])
+	overlay.base = binary.LittleEndian.Uint64(data[56:64])
 	count := int(binary.LittleEndian.Uint16(data[2:4]))
-	if overlay.floor == 0 || overlay.generation <= overlay.floor ||
+	if overlay.base == 0 || overlay.base >= overlay.generation ||
+		overlay.floor == 0 || overlay.generation < overlay.floor ||
 		count == 0 || count > replication.MaxRelationsPerBundle {
 		return manifestOverlay{}, fmt.Errorf("%w: overlay header", ErrManifestTransition)
 	}
@@ -503,12 +711,23 @@ func openManifestOverlay(data []byte) (manifestOverlay, error) {
 		}
 		return int(binary.LittleEndian.Uint16(raw)), true
 	}
-	overlay.indexes = make([][]store.IndexDefinition, count)
-	for relation := range overlay.indexes {
-		n, ok := u16()
-		if !ok {
-			return manifestOverlay{}, fmt.Errorf("%w: overlay relation", ErrManifestTransition)
+	malformed := fmt.Errorf("%w: overlay relation", ErrManifestTransition)
+	overlay.relations = make([]overlayRelation, count)
+	for ordinal := range overlay.relations {
+		relation := &overlay.relations[ordinal]
+		kind, ok := take(1)
+		nameBytes, nameOK := u16()
+		if !ok || !nameOK {
+			return manifestOverlay{}, malformed
 		}
+		name, ok := take(nameBytes)
+		block, blockOK := take(manifestRelationBlockBytes)
+		n, countOK := u16()
+		if !ok || !blockOK || !countOK {
+			return manifestOverlay{}, malformed
+		}
+		relation.Kind, relation.Name = RelationKind(kind[0]), string(name)
+		readManifestRelationBlock(block, &relation.ManifestRelation)
 		var declared []store.IndexDefinition
 		for range n {
 			kind, ok := take(1)
@@ -542,7 +761,17 @@ func openManifestOverlay(data []byte) (manifestOverlay, error) {
 				return manifestOverlay{}, fmt.Errorf("%w: overlay is not canonical", ErrManifestTransition)
 			}
 		}
-		overlay.indexes[relation] = canonical
+		relation.indexes = canonical
+		spec := relation.relationTable(replication.RelationID(ordinal + 1))
+		spec.LocalIndexes = canonical
+		if !validManifestRelationName(relation.Name) || validateRelationSchema(spec) != nil {
+			return manifestOverlay{}, malformed
+		}
+		for prior := range ordinal {
+			if overlay.relations[prior].Name == relation.Name {
+				return manifestOverlay{}, malformed
+			}
+		}
 	}
 	if len(body) != 0 {
 		return manifestOverlay{}, fmt.Errorf("%w: overlay trailing bytes", ErrManifestTransition)
@@ -550,13 +779,36 @@ func openManifestOverlay(data []byte) (manifestOverlay, error) {
 	return overlay, nil
 }
 
-func manifestOverlayFor(candidate manifestCandidate, generation uint64) manifestOverlay {
+// manifestOverlaySize is the encoded size of overlay.
+func manifestOverlaySize(overlay manifestOverlay) int {
+	size := manifestOverlayHeaderBytes + recordChecksumLen
+	for i := range overlay.relations {
+		relation := &overlay.relations[i]
+		size += 1 + 2 + len(relation.Name) + manifestRelationBlockBytes + 2
+		for _, index := range relation.indexes {
+			size += 1 + 2 + len(index.Name) + 2
+			for _, path := range index.Paths {
+				size += 2 + len(path)
+			}
+		}
+	}
+	return size
+}
+
+func manifestOverlayFor(candidate manifestCandidate, base, generation uint64) manifestOverlay {
 	overlay := manifestOverlay{
-		floor: candidate.floor, generation: generation, manifest: candidate.manifest,
-		indexes: make([][]store.IndexDefinition, len(candidate.relations)),
+		base: base, floor: candidate.floor, generation: generation, manifest: candidate.manifest,
+		relations: make([]overlayRelation, len(candidate.relations)),
 	}
 	for i := range candidate.relations {
-		overlay.indexes[i] = candidate.relations[i].localIndexes
+		relation := &candidate.relations[i]
+		overlay.relations[i] = overlayRelation{
+			ManifestRelation: ManifestRelation{
+				Name: relation.name, Kind: relation.kind, GlobalIndex: relation.globalIndex,
+				ValidationDigest: relation.target.ValidationDigest, Limits: relation.target.Limits,
+			},
+			indexes: relation.localIndexes,
+		}
 	}
 	return overlay
 }
@@ -595,7 +847,7 @@ func (m *Machine) manifestTransitionState(
 	transition ManifestTransitionView,
 	candidate manifestCandidate,
 ) (State, []transactionRowMutation, error) {
-	row, err := appendManifestOverlay(nil, manifestOverlayFor(candidate, transition.ToSchemaGeneration()))
+	row, err := appendManifestOverlay(nil, manifestOverlayFor(candidate, m.manifestRunBase(), transition.ToSchemaGeneration()))
 	if err != nil {
 		return State{}, nil, err
 	}
@@ -651,20 +903,101 @@ func (m *Machine) applyManifestTransitionLocked(
 	if outcomeErr != nil {
 		return raftmodel.Publication{}, m.fail(outcomeErr)
 	}
+	base := m.manifestRunBase()
 	next, rows, err := m.manifestTransitionState(meta, digest, transition, candidate)
+	if err != nil {
+		return raftmodel.Publication{}, m.fail(err)
+	}
+	// A relation step changes the group's members while applying this index,
+	// before its update, so the group records the change at exactly it.
+	// Failing here is replica-local (I/O, space), never a refusal.
+	if transition.Op.relationStep() {
+		if err := m.applyManifestRelationStorage(meta.Index, transition.ManifestTransition, &candidate); err != nil {
+			return raftmodel.Publication{}, m.fail(err)
+		}
+	}
+	members, limits, err := m.manifestBundleMembers(candidate.relations)
 	if err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
 	// persistTransitionRows derives the placement digest from the live
 	// bundle, so the candidate is installed first and restored on failure.
 	priorRelations, priorManifest, priorContract := m.relations, m.manifestDigest, m.applyContract
+	priorMembers, priorLimits := m.members, m.options.TxnLimits
 	m.relations, m.manifestDigest, m.applyContract = candidate.relations, candidate.manifest, candidate.contract
+	m.members, m.options.TxnLimits = members, limits
 	if err := m.persistTransitionRows(next, nil, commandPlan{}, rows); err != nil {
 		m.relations, m.manifestDigest, m.applyContract = priorRelations, priorManifest, priorContract
+		m.members, m.options.TxnLimits = priorMembers, priorLimits
 		return raftmodel.Publication{}, m.fail(err)
 	}
+	if transition.Op.relationStep() {
+		// The opened image no longer describes the bundle.
+		m.openedImageDigest, m.openedImageApplied = [sha256.Size]byte{}, 0
+	}
+	m.manifestBase = base
 	m.manifestFloor, m.manifestFloorSet = candidate.floor, true
 	return clonePublication(m.publication), nil
+}
+
+// applyManifestRelationStorage creates the storage of an added relation and
+// binds the candidate to it.
+func (m *Machine) applyManifestRelationStorage(applied uint64, t ManifestTransition, candidate *manifestCandidate) error {
+	storage := m.options.RelationStorage
+	if storage == nil {
+		return fmt.Errorf("%w: no relation storage for a relation step", ErrInvalidOptions)
+	}
+	target, err := storage.CreateRelation(applied, t.Target)
+	if err != nil {
+		return err
+	}
+	added := &candidate.relations[len(candidate.relations)-1]
+	spec := t.Target.relationTable(added.id)
+	spec.Target.Table, spec.Target.Validator = target.Table, target.Validator
+	spec.Target.ObserveMutationAttempt = target.ObserveMutationAttempt
+	if target.Validation != spec.Target.Validation || target.ValidationDigest != spec.Target.ValidationDigest ||
+		target.Limits != spec.Target.Limits {
+		return fmt.Errorf("%w: created relation %q differs from its declaration", ErrSchemaProfile, t.Target.Name)
+	}
+	if err := validateRelationTarget(spec); err != nil {
+		return fmt.Errorf("created relation %q: %w", t.Target.Name, err)
+	}
+	if target.Table.Len() != 0 {
+		return fmt.Errorf("%w: created relation %q is not empty", ErrStateCorrupt, t.Target.Name)
+	}
+	added.target = spec.Target
+	placementValidator, enabled := target.Validator.(GlobalIndexPlacementValidator)
+	placementRange := m.binding.OwnedRange
+	if enabled {
+		placementRange = placementValidator.GlobalIndexPlacementRange()
+		if !placementRange.Valid() {
+			return ErrSchemaProfile
+		}
+	}
+	added.placement = newRelationPlacementAccumulator(placementRange, enabled)
+	return nil
+}
+
+// manifestBundleMembers is the group membership and transaction profile of
+// a candidate bundle: the system table, every relation, then the reserved
+// capture target.
+func (m *Machine) manifestBundleMembers(relations []relationTable) ([]durable.NamedTable, durable.TxnLimits, error) {
+	members := make([]durable.NamedTable, 0, len(relations)+2)
+	members = append(members, durable.NamedTable{Name: systemTableName, Table: m.system.Table})
+	for i := range relations {
+		members = append(members, durable.NamedTable{Name: relations[i].name, Table: relations[i].target.Table})
+	}
+	if target := m.reservedCaptureTarget; target.Table != nil || target.Name != "" {
+		members = append(members, durable.NamedTable{Name: target.Name, Table: target.Table})
+	}
+	if m.checkpointGroup != nil && !m.checkpointGroup.Owns(members) {
+		return nil, durable.TxnLimits{}, fmt.Errorf("%w: checkpoint-group bundle ownership", ErrInvalidOptions)
+	}
+	if err := m.txnLog.ValidateTables(members); err != nil {
+		return nil, durable.TxnLimits{}, fmt.Errorf("%w: transaction-log bundle binding: %w", ErrInvalidTable, err)
+	}
+	limits, err := grownBundleTxnLimits(m.system, relations, m.options)
+	return members, limits, err
 }
 
 // adoptManifestOverlay makes reopen self-describing after a metadata-only
@@ -701,16 +1034,16 @@ func (m *Machine) adoptManifestOverlay(system *durable.Snapshot, binding *Bindin
 	switch {
 	case overlay.generation < generation:
 		return false, nil
-	case overlay.generation > generation || len(overlay.indexes) != len(m.relations) ||
-		binding.SchemaGeneration < overlay.floor || binding.SchemaGeneration > generation:
+	case overlay.generation > generation || len(overlay.relations) != len(m.relations) ||
+		binding.SchemaGeneration < overlay.base || binding.SchemaGeneration > generation:
 		return false, fmt.Errorf("%w: manifest overlay generation", ErrStateCorrupt)
 	}
-	relations := slices.Clone(m.relations)
-	for i := range relations {
-		if relations[i].kind != RelationJSON && len(overlay.indexes[i]) != 0 {
-			return false, fmt.Errorf("%w: manifest overlay relation kind", ErrStateCorrupt)
-		}
-		relations[i].localIndexes = overlay.indexes[i]
+	relations, err := overlayBundle(m.relations, overlay)
+	if err != nil {
+		return false, err
+	}
+	if relations[0].name != m.userName {
+		return false, fmt.Errorf("%w: manifest overlay user relation", ErrStateCorrupt)
 	}
 	candidate, err := m.sealManifestCandidate(generation, relations)
 	if err != nil {
@@ -720,9 +1053,44 @@ func (m *Machine) adoptManifestOverlay(system *durable.Snapshot, binding *Bindin
 		return false, fmt.Errorf("%w: manifest overlay digest", ErrStateCorrupt)
 	}
 	m.relations, m.manifestDigest, m.applyContract = candidate.relations, candidate.manifest, candidate.contract
-	m.manifestFloor, m.manifestFloorSet = overlay.floor, true
+	m.manifestFloor, m.manifestFloorSet, m.manifestBase = overlay.floor, true, overlay.base
 	binding.SchemaGeneration = generation
 	return true, nil
+}
+
+// overlayBundle binds the overlay's relations, in the overlay's slots, to the
+// caller's opened relations. The caller names its relations in any slot
+// order, but must open exactly the overlay's set: the relations a recovery at
+// this cut has (a WAL-backed group's root vector names exactly their
+// members), each with the descriptor the overlay records.
+func overlayBundle(opened []relationTable, overlay manifestOverlay) ([]relationTable, error) {
+	relations := make([]relationTable, len(overlay.relations))
+	for i := range overlay.relations {
+		want := &overlay.relations[i]
+		at := slices.IndexFunc(opened, func(r relationTable) bool { return r.name == want.Name })
+		if at < 0 {
+			return nil, fmt.Errorf("%w: manifest overlay relation %q is not open", ErrStateCorrupt, want.Name)
+		}
+		got := opened[at]
+		if got.kind != want.Kind || got.globalIndex != want.GlobalIndex ||
+			got.target.Validation != ValidationDeterministicMutation ||
+			got.target.ValidationDigest != want.ValidationDigest || got.target.Limits != want.Limits {
+			return nil, fmt.Errorf("%w: manifest overlay relation %q descriptor", ErrStateCorrupt, want.Name)
+		}
+		got.id = replication.RelationID(i + 1)
+		got.localIndexes = want.indexes
+		relations[i] = got
+	}
+	return relations, nil
+}
+
+// manifestRunBase is the generation the current run of metadata-only steps
+// started from.
+func (m *Machine) manifestRunBase() uint64 {
+	if m.manifestFloorSet {
+		return m.manifestBase
+	}
+	return m.binding.SchemaGeneration
 }
 
 func (m *Machine) lowestAdmissibleSchemaGeneration() uint64 {
