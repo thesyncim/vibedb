@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 // The recovery journal is a bounded redo log kept in a SEPARATE preallocated
@@ -213,6 +215,8 @@ var (
 	// swallowed by scanTail and Replay.
 	errRecoveryJournalTruncatableTail = errors.New("vibedb: truncatable recovery journal tail")
 )
+
+var errRecoveryTailMagic = recoveryJournalTailError("magic")
 
 func recoveryJournalTailError(reason string) error {
 	return fmt.Errorf(
@@ -940,7 +944,7 @@ func scanRecoveryRecord(src []byte, sectorSize uint32, expectedSequence uint64, 
 				"checksum-valid non-current record domain",
 			)
 		}
-		return RecoveryRecord{}, 0, recoveryJournalTailError("magic")
+		return RecoveryRecord{}, 0, errRecoveryTailMagic
 	}
 	kind := binary.LittleEndian.Uint16(src[4:6])
 	if kind == recoveryRecordKindBatch ||
@@ -1287,11 +1291,11 @@ func recoveryRecordFamilyForKind(kind uint16) (recoveryRecordFamily, bool) {
 	}
 }
 
-func recoveryRecordBuildsAfterBase(rec RecoveryRecord, baseGeneration uint64) bool {
+func recoveryRecordBuildsAfterBase(rec RecoveryRecord, count, baseGeneration uint64) bool {
 	if rec.Kind != recoveryRecordKindDeltaBatch {
 		return rec.Generation > baseGeneration
 	}
-	count := uint64(len(rec.Entries))
+
 	return count != 0 && rec.Generation >= count &&
 		rec.Generation-count >= baseGeneration
 }
@@ -1308,13 +1312,13 @@ func nextRecoveryRecordFamily(
 
 func validateRecoveryRecordInWindow(
 	rec RecoveryRecord,
-	baseGeneration uint64,
+	count, baseGeneration uint64,
 	current recoveryRecordFamily,
 	deltaEndGeneration uint64,
 	atomicLastGeneration uint64,
 	atomicLastKind uint16,
 ) (recoveryRecordFamily, uint64, uint64, uint16, error) {
-	if !recoveryRecordBuildsAfterBase(rec, baseGeneration) {
+	if !recoveryRecordBuildsAfterBase(rec, count, baseGeneration) {
 		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryJournalSemanticError(
 			"record generation does not build beyond journal base",
 		)
@@ -1350,7 +1354,7 @@ func validateRecoveryRecordInWindow(
 	if current == recoveryRecordFamilyDelta {
 		chainEnd = deltaEndGeneration
 	}
-	count := uint64(len(rec.Entries))
+
 	firstGeneration := rec.Generation - count + 1
 	if chainEnd == ^uint64(0) || firstGeneration != chainEnd+1 {
 		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryJournalSemanticError(
@@ -1364,14 +1368,14 @@ func (rj *RecoveryJournal) validateAppendRecord(
 	rec RecoveryRecord,
 ) (recoveryRecordFamily, uint64, uint64, uint16, recoveryConditionalChain, error) {
 	if err := validateRecoveryRecord(rec); err != nil ||
-		!recoveryRecordBuildsAfterBase(rec, rj.header.BaseGeneration) {
+		!recoveryRecordBuildsAfterBase(rec, uint64(len(rec.Entries)), rj.header.BaseGeneration) {
 		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryConditionalChain{}, fmt.Errorf(
 			"%w: record does not build beyond journal base", ErrInvalidWrite,
 		)
 	}
 	next, deltaEnd, atomicLastGeneration, atomicLastKind, err :=
 		validateRecoveryRecordInWindow(
-			rec, rj.header.BaseGeneration, rj.family, rj.deltaEndGeneration,
+			rec, uint64(len(rec.Entries)), rj.header.BaseGeneration, rj.family, rj.deltaEndGeneration,
 			rj.atomicLastGeneration, rj.atomicLastKind,
 		)
 	if err != nil {
@@ -1392,6 +1396,9 @@ func (rj *RecoveryJournal) validateAppendRecord(
 // table's serialized writer and is not safe for concurrent use, exactly
 // like the durability device it complements.
 type RecoveryJournal struct {
+	// Only the opening scan sets this witness. It never advances on write.
+	openedProof [32]byte
+	openedEnd   uint64
 	imageAnchor *imageAnchor
 	file        *os.File
 	header      RecoveryJournalHeader
@@ -2103,6 +2110,7 @@ func writeRecoveryJournalFull(
 // leaving the cursor and next sequence positioned to overwrite it. A
 // checksum-authenticated semantic error is returned and fails Open closed.
 func (rj *RecoveryJournal) scanTail() error {
+	rj.openedEnd = 0
 	rj.cursor = 0
 	rj.nextSequence = rj.header.BaseSequence + 1
 	rj.family = recoveryRecordFamilyEmpty
@@ -2128,7 +2136,11 @@ func (rj *RecoveryJournal) scanTail() error {
 	if [probeSize]byte(prefix) == [probeSize]byte{} {
 		return nil
 	}
-	var stream recoveryRecordStream
+	// Hash before borrowing read-ahead so both phases share one block.
+	rj.openedProof = rj.header.windowStart().imageProof([32]byte{})
+	block := imageblock.Borrow()
+	defer block.Release()
+	stream := recoveryRecordStream{buffer: block[:0], prefix: prefix, discard: true}
 	return rj.walkRecords(&stream, true, 0, nil)
 }
 
@@ -2150,17 +2162,20 @@ func (rj *RecoveryJournal) walkRecords(stream *recoveryRecordStream, restoreCurs
 			cursor, rj.header.SectorSize, sequence,
 		)
 		if err != nil {
-			if errors.Is(err, errRecoveryJournalTruncatableTail) {
+			if err == errRecoveryTailMagic || errors.Is(err, errRecoveryJournalTruncatableTail) {
 				break
 			}
 			return err
 		}
-		if err := validateRecoveryRecord(rec); err != nil {
-			return err
+		// The decoder validates every entry, including canonical order. Only
+		// delta records need the authenticated count for generation checks.
+		var count uint64
+		if rec.Kind == recoveryRecordKindDeltaBatch {
+			count = uint64(binary.LittleEndian.Uint32(stream.raw[24:28]))
 		}
 		family, deltaEndGeneration, atomicLastGeneration, atomicLastKind, err =
 			validateRecoveryRecordInWindow(
-				rec, rj.header.BaseGeneration, family, deltaEndGeneration,
+				rec, count, rj.header.BaseGeneration, family, deltaEndGeneration,
 				atomicLastGeneration, atomicLastKind,
 			)
 		if err != nil {
@@ -2172,6 +2187,12 @@ func (rj *RecoveryJournal) walkRecords(stream *recoveryRecordStream, restoreCurs
 		}
 		if cursor+uint64(padded) > rj.header.Capacity {
 			break
+		}
+		if restoreCursor && family == recoveryRecordFamilyAtomic {
+			// Bind the exact sequence and payload while the accepted record is
+			// still in read-ahead. There is no second read or on-disk change.
+			rj.openedProof = chainRecord(rj.openedProof, stream.raw, rec.Kind)
+			rj.openedEnd = cursor + uint64(padded)
 		}
 		if !restoreCursor && rec.Generation > baseGeneration {
 			if err := fn(rec); err != nil {

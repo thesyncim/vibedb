@@ -147,7 +147,12 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	}
 	defer db.Close()
 	if child {
-		seed(t, db)
+		if os.Getenv("VIBEDB_PUBLISHER_COLUMNAR") != "" {
+			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (1,'a')")
+		} else {
+			seed(t, db)
+		}
 	}
 	src := Source{Name: "publisher", DB: db}
 	root := filepath.Join(dir, "repo")
@@ -166,6 +171,10 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (4,'a')")
 			pos = step(t, p)
 		}
+		if os.Getenv("VIBEDB_PUBLISHER_PENDING") != "" {
+			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (5,'a')")
+			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (6,'a')")
+		}
 		if err = os.WriteFile(filepath.Join(dir, "pos"), []byte(pos.String()), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -177,6 +186,25 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	}
 	if p.Position().String() != string(raw) {
 		t.Fatal("reseeded after crash", string(raw), p.Position())
+	}
+	if os.Getenv("VIBEDB_PUBLISHER_PENDING") != "" {
+		base := p.Position()
+		checkRows(t, root, base.String(), 3)
+		next := step(t, p)
+		if next.Base != base.Base || next.End <= base.End {
+			t.Fatal("lost recovered suffix", base, next)
+		}
+		checkRows(t, root, next.String(), 5)
+		if ok, err := p.Next(t.Context()); ok || err != nil {
+			t.Fatal("duplicate append", ok, err)
+		}
+		execSQL(t, db, "INSERT INTO items (id,kind) VALUES (3,'a')")
+		last := step(t, p)
+		if last.Base != base.Base || last.End <= next.End {
+			t.Fatal("lost post-recovery write", last)
+		}
+		checkRows(t, root, last.String(), 6)
+		return
 	}
 	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (3,'a')")
 	base := p.Position()
@@ -855,4 +883,15 @@ func BenchmarkPublisherResumeOffline(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestPublisherResumeProcessLossPending(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_SUFFIX", "1")
+	t.Setenv("VIBEDB_PUBLISHER_PENDING", "1")
+	TestPublisherResumeProcessLoss(t)
+}
+
+func TestPublisherResumeProcessLossPendingColumnar(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_COLUMNAR", "1")
+	TestPublisherResumeProcessLossPending(t)
 }

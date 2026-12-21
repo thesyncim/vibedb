@@ -165,3 +165,9 @@ func (t *Table) AppendSplitImage(d *storeio.ImageDelta, name string, p, replica 
 	}
 	return s.Append(d, t.journal, name, p, replica, marker)
 }
+
+// RecoverImageFold requires WithJournalCut. Only the current owner can
+// retain bytes from the journal window folded during source recovery.
+func (t *Table) RecoverImageFold(s *storeio.ImageSplit, from storeio.RecoveryPosition, buf []byte) bool {
+	return t.imageSplit.Load() == s && s.RecoverFold(t.journal, from, buf)
+}

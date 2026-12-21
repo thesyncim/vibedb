@@ -16,23 +16,25 @@ const recoveryReadWindowBytes = 64 << 10
 // This buffer is separate from append scratch: replay callbacks cannot overwrite
 // the record they are consuming by using the journal's append workspace.
 type recoveryRecordStream struct {
+	raw      []byte // authenticated record and any remaining read-ahead
+	discard  bool   // opening validates entries without materializing them
 	file     *os.File
 	scratch  *spill.Scratch
 	capacity uint64
 	start    uint64
 	buffer   []byte
-	prefix   [RecoveryJournalRecordPrefixSize + RecoveryJournalRecordTrailerSize]byte
+	prefix   []byte
 }
 
 func (s *recoveryRecordStream) open(file *os.File, capacity uint64) error {
 	// Preserve the full-region reader's refusal of a physically truncated file,
 	// including an unused truncated suffix, before exposing any replay records.
-	info, err := file.Stat()
+	size, err := FileSize(file)
 	if err != nil {
 		return err
 	}
 	if capacity > RecoveryJournalMaxCapacityBytes ||
-		info.Size() < int64(recoveryJournalRegionStart)+int64(capacity) {
+		size < int64(recoveryJournalRegionStart)+int64(capacity) {
 		return io.ErrUnexpectedEOF
 	}
 	s.file, s.capacity = file, capacity
@@ -45,8 +47,12 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 	if cursor >= s.start && cursor-s.start <= uint64(len(s.buffer)) {
 		prefix = s.buffer[int(cursor-s.start):]
 	}
-	minimum := min(uint64(len(s.prefix)), remaining)
+	const probeSize = RecoveryJournalRecordPrefixSize + RecoveryJournalRecordTrailerSize
+	minimum := min(uint64(probeSize), remaining)
 	if uint64(len(prefix)) < minimum {
+		if cap(s.prefix) < probeSize {
+			s.prefix = make([]byte, probeSize)
+		}
 		prefix = s.prefix[:int(minimum)]
 		if _, err := readFullAt(s.file, prefix, int64(recoveryJournalRegionStart)+int64(cursor)); err != nil {
 			return RecoveryRecord{}, 0, err
@@ -61,7 +67,7 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 		// An endpoint beyond the physical region cannot authenticate: clamping
 		// it to remaining would read and allocate the whole unused journal on
 		// arbitrary stale/torn length words, without gaining checksum evidence.
-		batchEnd := uint64(len(s.prefix)) + uint64(binary.LittleEndian.Uint32(prefix[28:32]))
+		batchEnd := uint64(probeSize) + uint64(binary.LittleEndian.Uint32(prefix[28:32]))
 		standaloneEnd := batchEnd + uint64(binary.LittleEndian.Uint32(prefix[24:28]))
 		for _, end := range [...]uint64{batchEnd, standaloneEnd} {
 			if end <= remaining && end > needed {
@@ -70,12 +76,14 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 		}
 	}
 	if uint64(len(prefix)) >= needed {
-		return DecodeRecoveryRecord(prefix, sector, sequence)
+		s.raw = prefix
+		return scanRecoveryRecord(prefix, sector, sequence, nil, s.discard)
 	}
 	if err := s.fill(cursor, int(needed)); err != nil {
 		return RecoveryRecord{}, 0, err
 	}
-	return DecodeRecoveryRecord(s.buffer, sector, sequence)
+	s.raw = s.buffer
+	return scanRecoveryRecord(s.buffer, sector, sequence, nil, s.discard)
 }
 
 func (s *recoveryRecordStream) fill(cursor uint64, needed int) error {

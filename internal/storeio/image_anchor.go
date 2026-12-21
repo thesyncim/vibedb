@@ -202,3 +202,42 @@ func (s *ImageSplit) VerifyRetention(from, end RecoveryPosition, r *ImageRotatio
 	}
 	return seq == r.header.BaseSequence+1 && proof == r.header.ImageProof
 }
+
+func (h RecoveryJournalHeader) windowStart() RecoveryPosition {
+	return RecoveryPosition{Header: h, Sequence: h.BaseSequence + 1, Generation: h.BaseGeneration}
+}
+
+// RecoverFold reattaches an unpublished suffix after a source restart.
+// Only the immediate predecessor can still occupy the unused record area.
+// The publisher verifies its own prefix separately. Never let a substituted
+// record with valid framing become the next published commit.
+func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, buf []byte) bool {
+	if r == nil || r.cursor != 0 || r.openedEnd <= from.Offset || r.openedEnd > r.header.Capacity ||
+		r.nextSequence <= from.Sequence || r.header.BaseGeneration <= from.Generation ||
+		r.nextSequence-from.Sequence != r.header.BaseGeneration-from.Generation ||
+		len(buf) < RecoveryJournalHeaderSize {
+		return false
+	}
+	if _, err := readFullAt(r.file, buf[:RecoveryJournalHeaderSize], int64(r.headerSlot^1)*RecoveryJournalHeaderSize); err != nil {
+		return false
+	}
+	h, err := DecodeRecoveryJournalHeader(buf)
+	if err != nil || h.RecycleCount+1 != r.header.RecycleCount ||
+		(h != from.Header && !h.GrewFrom(from.Header)) || h.StoreID != r.header.StoreID ||
+		h.JournalID != r.header.JournalID || h.SectorSize != r.header.SectorSize || r.openedEnd > h.Capacity {
+		return false
+	}
+	end := RecoveryPosition{Header: h, Offset: r.openedEnd, Generation: r.header.BaseGeneration, Sequence: r.nextSequence}
+	start := h.windowStart()
+	a := imageAnchor{position: start, proof: start.imageProof([32]byte{})}
+	if !a.extend(r, end) || a.proof != r.openedProof {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || len(s.windows) != 0 || !s.saveWindow(r.file, from.Offset, end, end.Generation) {
+		return false
+	}
+	s.confirmed = end.Generation
+	return true
+}

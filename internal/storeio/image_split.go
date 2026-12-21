@@ -170,36 +170,45 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 		// An acknowledgement may have overtaken the oldest saved ranges.
 		s.trim(base, offset)
 	}
-	if start > p.Offset {
+	if !s.saveWindow(r.file, start, p, generation+advance) {
 		return
 	}
-	const windowBytes = 6 * 8
-	if len(s.windows) == cap(s.windows) {
-		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-imageblock.Size)/windowBytes)
-		if n <= len(s.windows) {
-			s.release()
-			return
-		}
-		w := make([]splitWindow, len(s.windows), n)
-		copy(w, s.windows)
-		s.windows = w
-	}
-	limit := splitRetentionBytes - cap(s.windows)*windowBytes
-	if !s.retain(r.file, start, p.Offset, limit) {
-		s.release()
-		return
-	}
-	s.through = generation + advance
-	s.windows = append(s.windows, splitWindow{
-		base: p.Header.BaseGeneration, baseSequence: p.Header.BaseSequence,
-		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
-	})
 	s.pending = true
 	// An acknowledgement before reclaimable.Store(true) skipped the mutex.
 	if latest := s.ack.Load(); latest != ack && s.reclaimable.Load() {
 		f := s.reclaim(latest)
 		f.Close()
 	}
+}
+
+// saveWindow is shared by live rotation and post-recovery reattachment.
+// The caller holds s.mu and confirms the new base before exposing it.
+func (s *ImageSplit) saveWindow(file *os.File, start uint64, p RecoveryPosition, through uint64) bool {
+	if start > p.Offset {
+		return false
+	}
+	const windowBytes = 6 * 8
+	if len(s.windows) == cap(s.windows) {
+		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-imageblock.Size)/windowBytes)
+		if n <= len(s.windows) {
+			s.release()
+			return false
+		}
+		w := make([]splitWindow, len(s.windows), n)
+		copy(w, s.windows)
+		s.windows = w
+	}
+	limit := splitRetentionBytes - cap(s.windows)*windowBytes
+	if !s.retain(file, start, p.Offset, limit) {
+		s.release()
+		return false
+	}
+	s.through = through
+	s.windows = append(s.windows, splitWindow{
+		base: p.Header.BaseGeneration, baseSequence: p.Header.BaseSequence,
+		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
+	})
+	return true
 }
 
 // Park transfers retention to the open source table. No cursor, session,

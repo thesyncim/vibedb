@@ -399,8 +399,12 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		if restore && !folded && pos.Header.GrewFrom(src.Header) {
 			src.Header = pos.Header
 		}
+		recovered := false
 		if !folded && (src.Header != pos.Header || src.Offset > pos.Offset) {
-			return storeio.ErrJournalGap
+			if !restore || !m.table.RecoverImageFold(m.image.split, src, block[:]) {
+				return storeio.ErrJournalGap
+			}
+			recovered = true
 		}
 		path := filepath.Join(d.dataDir, m.file)
 		sum, err := old.verify(path, src.FileOffset()-src.Offset, src.Offset, block[:])
@@ -416,7 +420,7 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			}
 			m.pos, m.generation, m.image.replica = src, src.Generation, old.Replica
 			m.image.split.Acknowledge(src)
-			if !folded {
+			if !folded && !recovered {
 				m.image.split.ResumeAnchor(src.Header, old.origin)
 			}
 		} else {

@@ -245,6 +245,18 @@ the WAL chain and verifies the catalog, job revision, marker and journal
 prefixes. A single recovery rotation is acceptable when the retained
 records still prove the exact folded generation and sequence.
 
+If the source process died before the publisher read the last few commits,
+reopen the publisher **before accepting new writes**. During database open,
+recovery hashes the records it accepts. The publisher can then verify the
+previous journal against that hash and retain just the missing records.
+The next poll publishes them from the existing WAL position. This works
+for standalone writes to row and columnar tables. It adds no commit sync
+and changes no file format.
+
+This recovery path needs the immediately preceding journal window intact.
+Another rotation, a truncated window or a write that reuses its space can
+force a fresh seed. A hash cannot reconstruct missing rows.
+
 If the publisher crashed after writing more WAL, it can reuse the seed
 when each subsequent standalone commit matches the source bytes and
 sequence. This includes journal capacity increases. For multi-table writes,
