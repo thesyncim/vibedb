@@ -11,6 +11,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 const (
@@ -234,6 +236,10 @@ func DecodeRootVectorBank(src []byte) (RootVector, error) {
 func SelectRootVectorBanks(first, second []byte) (RootVector, int, error) {
 	left, leftErr := DecodeRootVectorBank(first)
 	right, rightErr := DecodeRootVectorBank(second)
+	return selectDecodedRootVectors(left, leftErr, right, rightErr)
+}
+
+func selectDecodedRootVectors(left RootVector, leftErr error, right RootVector, rightErr error) (RootVector, int, error) {
 	if leftErr != nil && rightErr != nil {
 		return RootVector{}, -1, errors.Join(ErrRootVectorMissing, leftErr, rightErr)
 	}
@@ -253,11 +259,11 @@ func SelectRootVectorBanks(first, second []byte) (RootVector, int, error) {
 		!rootVectorSequenceMatchesSlot(right.Sequence, 1) {
 		return RootVector{}, -1, ErrRootVectorSequence
 	}
-	if !rootVectorSameIdentity(left, right) {
+	if !RootVectorSameIdentity(left, right) {
 		return RootVector{}, -1, ErrRootVectorIdentity
 	}
 	if left.Sequence == right.Sequence {
-		if !rootVectorSameContent(left, right) {
+		if !RootVectorSameContent(left, right) {
 			return RootVector{}, -1, ErrRootVectorSequence
 		}
 		return left, 0, nil
@@ -280,68 +286,28 @@ func SelectRootVectorBanks(first, second []byte) (RootVector, int, error) {
 	return right, 1, nil
 }
 
-// RootVectorMemberFloors computes the retained generation floor for each
-// member across all independently valid selectable banks. Both banks must
-// carry the same fixed identity; a torn bank is ignored as unavailable.
-func RootVectorMemberFloors(first, second []byte) ([]RootVectorMemberFloor, error) {
+// InspectRootVectorBanks derives the selected vector, retention floors and
+// convergence from one validation of each bank. A torn peer contributes no
+// floors and cannot prove convergence. Selection checks member identity and
+// order before the two sets of roots can be compared by ordinal.
+func InspectRootVectorBanks(first, second []byte) (RootVector, []RootVectorMemberFloor, int, bool, error) {
 	left, leftErr := DecodeRootVectorBank(first)
 	right, rightErr := DecodeRootVectorBank(second)
-	if leftErr != nil && rightErr != nil {
-		return nil, errors.Join(ErrRootVectorMissing, leftErr, rightErr)
+	selected, slot, err := selectDecodedRootVectors(left, leftErr, right, rightErr)
+	if err != nil {
+		return RootVector{}, nil, -1, false, err
 	}
-	var vectors []RootVector
-	if leftErr == nil {
-		vectors = append(vectors, left)
-	}
-	if rightErr == nil {
-		vectors = append(vectors, right)
-	}
-	if len(vectors) == 2 && !rootVectorSameIdentity(vectors[0], vectors[1]) {
-		return nil, ErrRootVectorIdentity
-	}
-	if len(vectors) == 2 {
-		if _, _, err := SelectRootVectorBanks(first, second); err != nil {
-			return nil, err
+	both := leftErr == nil && rightErr == nil
+	floors := make([]RootVectorMemberFloor, len(selected.Members))
+	for i, m := range selected.Members {
+		floor := RootVectorMemberFloor{NameDigest: m.NameDigest, StoreID: m.StoreID, Generation: m.Root.Generation, MaxFileEnd: m.Root.FileEnd}
+		if both {
+			floor.Generation = min(left.Members[i].Root.Generation, right.Members[i].Root.Generation)
+			floor.MaxFileEnd = max(left.Members[i].Root.FileEnd, right.Members[i].Root.FileEnd)
 		}
+		floors[i] = floor
 	}
-	result := make([]RootVectorMemberFloor, len(vectors[0].Members))
-	for i, member := range vectors[0].Members {
-		result[i] = RootVectorMemberFloor{
-			NameDigest: member.NameDigest,
-			StoreID:    member.StoreID,
-			Generation: member.Root.Generation,
-			MaxFileEnd: member.Root.FileEnd,
-		}
-	}
-	if len(vectors) == 2 {
-		for i, member := range vectors[1].Members {
-			if member.NameDigest != result[i].NameDigest || member.StoreID != result[i].StoreID {
-				return nil, ErrRootVectorIdentity
-			}
-			if member.Root.Generation < result[i].Generation {
-				result[i].Generation = member.Root.Generation
-			}
-			if member.Root.FileEnd > result[i].MaxFileEnd {
-				result[i].MaxFileEnd = member.Root.FileEnd
-			}
-		}
-	}
-	return result, nil
-}
-
-// RootVectorBanksConverged reports whether both independently valid banks name
-// the same complete logical cut and exact member roots. Different publication
-// sequences are expected; any invalid or incompatible pair returns its error.
-func RootVectorBanksConverged(first, second []byte) (bool, error) {
-	if _, _, err := SelectRootVectorBanks(first, second); err != nil {
-		return false, err
-	}
-	left, leftErr := DecodeRootVectorBank(first)
-	right, rightErr := DecodeRootVectorBank(second)
-	if leftErr != nil || rightErr != nil {
-		return false, nil
-	}
-	return rootVectorSameContent(left, right), nil
+	return selected, floors, slot, both && RootVectorSameContent(left, right), nil
 }
 
 func validateRootVectorHeader(vector RootVector) error {
@@ -437,6 +403,11 @@ func rootVectorRootsCommitment(vector RootVector, encoded []byte) [sha256.Size]b
 	_, _ = h.Write(vector.Cut.Lineage[:])
 	_, _ = h.Write(vector.Cut.GroupID[:])
 	var image []byte
+	if encoded == nil {
+		block := imageblock.Borrow()
+		defer block.Release()
+		image = block[:RootVectorRootBytes]
+	}
 	for i, member := range vector.Members {
 		_, _ = h.Write(member.NameDigest[:])
 		_, _ = h.Write(member.StoreID[:])
@@ -447,9 +418,6 @@ func rootVectorRootsCommitment(vector RootVector, encoded []byte) [sha256.Size]b
 			start := rootVectorDescriptorOffset + len(vector.Members)*RootVectorMemberBytes + i*RootVectorRootBytes
 			_, _ = h.Write(encoded[start : start+RootVectorRootBytes])
 			continue
-		}
-		if image == nil {
-			image = make([]byte, RootVectorRootBytes)
 		}
 		if _, err := EncodeInlineSuperblock(image[:], member.Root); err != nil {
 			// validateRootVector has already checked the root. A zero image here
@@ -483,7 +451,7 @@ func rootVectorSequenceMatchesSlot(sequence uint64, slot int) bool {
 // both banks remain selectable. Same-cut physical refreshes are allowed, but a
 // Raft cut, term, or member root generation may never move backwards.
 func ValidateRootVectorSuccessor(older, newer RootVector) error {
-	if !rootVectorSameIdentity(older, newer) {
+	if !RootVectorSameIdentity(older, newer) {
 		return ErrRootVectorIdentity
 	}
 	if newer.Cut.Applied < older.Cut.Applied || newer.Cut.Term < older.Cut.Term {
@@ -501,7 +469,8 @@ func ValidateRootVectorSuccessor(older, newer RootVector) error {
 	return nil
 }
 
-func rootVectorSameIdentity(left, right RootVector) bool {
+// RootVectorSameIdentity checks group lineage and ordered member identities.
+func RootVectorSameIdentity(left, right RootVector) bool {
 	if left.Cut.GroupID != right.Cut.GroupID || left.Cut.Lineage != right.Cut.Lineage ||
 		len(left.Members) != len(right.Members) {
 		return false
@@ -516,13 +485,17 @@ func rootVectorSameIdentity(left, right RootVector) bool {
 	return true
 }
 
-func rootVectorSameContent(left, right RootVector) bool {
-	if !rootVectorSameIdentity(left, right) || left.Cut.Applied != right.Cut.Applied ||
+// RootVectorSameContent compares the logical cut and canonical member images,
+// ignoring the bank publication sequence.
+func RootVectorSameContent(left, right RootVector) bool {
+	if !RootVectorSameIdentity(left, right) || left.Cut.Applied != right.Cut.Applied ||
 		left.Cut.Term != right.Cut.Term || left.Cut.EntryDigest != right.Cut.EntryDigest {
 		return false
 	}
+	block := imageblock.Borrow()
+	defer block.Release()
+	l, r := block[:RootVectorRootBytes], block[RootVectorRootBytes:2*RootVectorRootBytes]
 	for i := range left.Members {
-		var l, r [RootVectorRootBytes]byte
 		if _, err := EncodeInlineSuperblock(l[:], left.Members[i].Root); err != nil {
 			return false
 		}

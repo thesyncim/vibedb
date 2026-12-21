@@ -159,7 +159,7 @@ func TestReadExactRootVectorDoesNotClaimWriterLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read beside the owning writer: %v", err)
 		}
-		if got.Sequence != want.Sequence || !rootVectorContentEqual(got, want) {
+		if got.Sequence != want.Sequence || !storeio.RootVectorSameContent(got, want) {
 			t.Fatalf("read sequence=%d, owner selected %d", got.Sequence, want.Sequence)
 		}
 	}
@@ -252,4 +252,36 @@ func TestRootVectorReplacementAfterTornSecondBank(t *testing.T) {
 	if err != nil || got.Sequence != 3 {
 		t.Fatalf("selected sequence %d: %v", got.Sequence, err)
 	}
+}
+
+func BenchmarkReadExactRootVector(b *testing.B) {
+	path := filepath.Join(b.TempDir(), ExactRootVectorFilename)
+	owner, err := OpenExactRootVectorCheckpoint(path, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer owner.Close()
+	for _, generation := range []uint64{4, 8} {
+		if err := owner.Publish(exactRootVectorTestVector(b, generation)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Run("owner", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got, floors, err := owner.Read()
+			if err != nil || len(floors) != 2 || got.Sequence != 4 {
+				b.Fatalf("sequence=%d err=%v", got.Sequence, err)
+			}
+		}
+	})
+	b.Run("observer", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got, err := ReadExactRootVector(path)
+			if err != nil || got.Sequence != 4 {
+				b.Fatalf("sequence=%d err=%v", got.Sequence, err)
+			}
+		}
+	})
 }

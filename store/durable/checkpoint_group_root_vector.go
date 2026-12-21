@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -183,12 +184,30 @@ func ReadExactRootVector(path string) (RootVector, error) {
 		bankBytes%storeio.InlineSuperblockSize != 0 {
 		return RootVector{}, fmt.Errorf("%w: file size %d", storeio.ErrRootVectorCorrupt, info.Size())
 	}
-	banks := make([]byte, info.Size())
-	if err := readFullAt(file, banks, 0); err != nil {
-		return RootVector{}, err
-	}
-	vector, _, err := storeio.SelectRootVectorBanks(banks[:bankBytes], banks[bankBytes:])
+	vector, _, _, _, err := readRootVectorPair(file, int(bankBytes), false)
 	return vector, err
+}
+
+// Keep the read contiguous for observers racing a checkpoint. Decoding
+// copies all selected roots, so the byte lease ends before the caller
+// receives the vector. Large memberships use exact, unretained storage.
+func readRootVectorPair(file *os.File, bankBytes int, inspect bool) (RootVector, []RootVectorMemberFloor, int, bool, error) {
+	var banks []byte
+	if 2*bankBytes <= imageblock.Size {
+		block := imageblock.Borrow()
+		defer block.Release()
+		banks = block[:2*bankBytes]
+	} else {
+		banks = make([]byte, 2*bankBytes)
+	}
+	if err := readFullAt(file, banks, 0); err != nil {
+		return RootVector{}, nil, -1, false, err
+	}
+	if inspect {
+		return storeio.InspectRootVectorBanks(banks[:bankBytes], banks[bankBytes:])
+	}
+	vector, slot, err := storeio.SelectRootVectorBanks(banks[:bankBytes], banks[bankBytes:])
+	return vector, nil, slot, false, err
 }
 
 // Path returns the sidecar path.
@@ -229,9 +248,6 @@ func (c *ExactRootVectorCheckpoint) Read() (RootVector, []RootVectorMemberFloor,
 	return c.readLocked()
 }
 
-// Bound retained scratch to small checkpoints. Larger banks are transient.
-var rootBankPool = sync.Pool{New: func() any { return new([4 * storeio.InlineSuperblockSize]byte) }}
-
 // Publish captures a complete vector in both banks. The first write leaves the
 // previous complete bank untouched; the second write is the same vector at the
 // next sequence. If power fails after either write, SelectRootVectorBanks still
@@ -262,9 +278,9 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	// writes, including the first bank of a new or replacement checkpoint.
 	vector.Sequence = initialSequence
 	var buf []byte
-	if bankBytes <= 4*storeio.InlineSuperblockSize {
-		block := rootBankPool.Get().(*[4 * storeio.InlineSuperblockSize]byte)
-		defer rootBankPool.Put(block)
+	if bankBytes <= imageblock.Size {
+		block := imageblock.Borrow()
+		defer block.Release()
 		buf = block[:bankBytes]
 	} else {
 		buf = make([]byte, bankBytes)
@@ -300,11 +316,10 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 		c.parentDirty = true
 		return c.writeInitialBanksLocked(vector, buf)
 	}
-	if current.Cut.GroupID != vector.Cut.GroupID || current.Cut.Lineage != vector.Cut.Lineage ||
-		!rootVectorMembersSameIdentity(current, vector) {
+	if !storeio.RootVectorSameIdentity(current, vector) {
 		return storeio.ErrRootVectorIdentity
 	}
-	if rootVectorContentEqual(current, vector) && converged {
+	if storeio.RootVectorSameContent(current, vector) && converged {
 		return nil
 	}
 	if err := storeio.ValidateRootVectorSuccessor(current, vector); err != nil {
@@ -501,7 +516,7 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 			)
 		}
 	}
-	changed := previousErr != nil || !rootVectorContentEqual(previous, selected)
+	changed := previousErr != nil || !storeio.RootVectorSameContent(previous, selected)
 	return ExactRootVectorCapture{Vector: selected, Floors: floors, Changed: changed}, nil
 }
 
@@ -560,23 +575,7 @@ func (c *ExactRootVectorCheckpoint) readSelectedLocked() (RootVector, []RootVect
 	if fileSize != int64(c.bankBytes*2) {
 		return RootVector{}, nil, -1, false, fmt.Errorf("%w: file changed size", storeio.ErrRootVectorCorrupt)
 	}
-	first := make([]byte, c.bankBytes)
-	second := make([]byte, c.bankBytes)
-	if err := readFullAt(c.file, first, 0); err != nil {
-		return RootVector{}, nil, -1, false, err
-	}
-	if err := readFullAt(c.file, second, int64(c.bankBytes)); err != nil {
-		return RootVector{}, nil, -1, false, err
-	}
-	vector, slot, err := storeio.SelectRootVectorBanks(first, second)
-	if err != nil {
-		return RootVector{}, nil, -1, false, err
-	}
-	floors, err := storeio.RootVectorMemberFloors(first, second)
-	if err != nil {
-		return RootVector{}, nil, -1, false, err
-	}
-	converged, err := storeio.RootVectorBanksConverged(first, second)
+	vector, floors, slot, converged, err := readRootVectorPair(c.file, c.bankBytes, true)
 	if err != nil {
 		return RootVector{}, nil, -1, false, err
 	}
@@ -728,45 +727,6 @@ func (c *ExactRootVectorCheckpoint) zeroFilledLocked() (bool, error) {
 		offset += int64(len(chunk))
 	}
 	return true, nil
-}
-
-func rootVectorContentEqual(left, right RootVector) bool {
-	if left.Cut != right.Cut || !rootVectorMembersSameIdentity(left, right) {
-		return false
-	}
-	for i := range left.Members {
-		if left.Members[i].NameDigest != right.Members[i].NameDigest ||
-			left.Members[i].StoreID != right.Members[i].StoreID ||
-			left.Members[i].JournalID != right.Members[i].JournalID {
-			return false
-		}
-		leftImage := make([]byte, storeio.RootVectorRootBytes)
-		rightImage := make([]byte, storeio.RootVectorRootBytes)
-		if _, err := storeio.EncodeInlineSuperblock(leftImage, left.Members[i].Root); err != nil {
-			return false
-		}
-		if _, err := storeio.EncodeInlineSuperblock(rightImage, right.Members[i].Root); err != nil {
-			return false
-		}
-		if string(leftImage) != string(rightImage) {
-			return false
-		}
-	}
-	return true
-}
-
-func rootVectorMembersSameIdentity(left, right RootVector) bool {
-	if len(left.Members) != len(right.Members) {
-		return false
-	}
-	for i := range left.Members {
-		if left.Members[i].NameDigest != right.Members[i].NameDigest ||
-			left.Members[i].StoreID != right.Members[i].StoreID ||
-			left.Members[i].JournalID != right.Members[i].JournalID {
-			return false
-		}
-	}
-	return true
 }
 
 func readFullAt(file *os.File, dst []byte, offset int64) error {

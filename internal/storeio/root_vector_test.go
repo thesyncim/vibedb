@@ -58,7 +58,7 @@ func TestRootVectorBankRoundTripAndTornFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rootVectorSameContent(vector, decoded) {
+	if !RootVectorSameContent(vector, decoded) {
 		t.Fatal("decoded vector changed content")
 	}
 	newer := vector
@@ -70,12 +70,25 @@ func TestRootVectorBankRoundTripAndTornFallback(t *testing.T) {
 	if _, err := EncodeRootVectorBank(second, newer); err != nil {
 		t.Fatal(err)
 	}
+	for slot, bank := range [][]byte{first, second} {
+		bank[RootVectorBankHeaderBytes+RootVectorMemberBytes] ^= 0x40
+		surviving, floors, picked, converged, err := InspectRootVectorBanks(first, second)
+		if err != nil || picked != 1-slot || converged || len(floors) != len(vector.Members) {
+			t.Fatalf("torn slot %d picked=%d converged=%t: %v", slot, picked, converged, err)
+		}
+		for i, m := range surviving.Members {
+			if floors[i].Generation != m.Root.Generation || floors[i].MaxFileEnd != m.Root.FileEnd {
+				t.Fatal("torn bank influenced retention")
+			}
+		}
+		bank[RootVectorBankHeaderBytes+RootVectorMemberBytes] ^= 0x40
+	}
 	second[RootVectorBankHeaderBytes+RootVectorMemberBytes] ^= 0x40
 	selected, slot, err := SelectRootVectorBanks(first, second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slot != 0 || !rootVectorSameContent(selected, vector) {
+	if slot != 0 || !RootVectorSameContent(selected, vector) {
 		t.Fatalf("torn newest selected slot=%d vector=%+v", slot, selected)
 	}
 }
@@ -104,7 +117,10 @@ func TestRootVectorBothBanksAdvanceAndRetainFloors(t *testing.T) {
 	if slot != 1 || selected.Members[0].Root.Generation != 8 {
 		t.Fatalf("selected slot=%d generation=%d", slot, selected.Members[0].Root.Generation)
 	}
-	floors, err := RootVectorMemberFloors(first, second)
+	_, floors, picked, converged, err := InspectRootVectorBanks(first, second)
+	if picked != slot || converged {
+		t.Fatalf("picked %d converged %t", picked, converged)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

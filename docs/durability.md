@@ -285,6 +285,13 @@ Replicated apply publishes transactions in memory. A group certificate
 (`checkpoint.vgc`) or exact-root vector (`checkpoint.roots`) selects
 the durable starting point. Recovery replays later Raft entries.
 
+For an exact-root checkpoint, the reader validates both banks independently.
+If one bank is torn, only the surviving bank determines which pages to retain.
+When both are valid, the reader checks that they describe the same members
+and consecutive publications before choosing the newer cut. It keeps the
+oldest generation and largest file extent needed by either bank. Both must
+agree on the logical cut and all member roots to prove convergence.
+
 An ordinary read can see an applied change without forcing a sync.
 A scan or snapshot may combine deferred changes into pages in memory.
 Even if it appends pages to a file, no durable root points to those pages
