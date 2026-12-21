@@ -251,6 +251,28 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		clear(shapeWork[:shapeCount])
 		clear(streamWork[:shapeCount*fieldCount])
 
+		// In a uniform stripe physical rank equals stream ordinal. Resolve the
+		// projection once, then consume packed deltas one restart at a time.
+		if shapeCount == 1 && len(c.leaf.overflow) == 0 && fieldCount == 1 && match == nil && c.row < leafLimit {
+			meta := &shapeWork[0]
+			meta.prepared = true
+			meta.unsupported = !prepareUnifiedProjectionShape(&c.leaf, 0, f.resolvers, meta, streamWork[:1], valueScratch)
+			stream := &streamWork[0]
+			if !meta.unsupported && stream.hole != UnifiedHoleAbsent && stream.view.kind == compactStreamDeltaPack &&
+				meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
+				valueScratch = valueScratch[:0]
+				start := c.row
+				stopped, err = c.visitPackedProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit)
+				shapeSeen[0] = c.row - start
+				if err != nil {
+					return false, false, valueScratch, err
+				}
+				if stopped {
+					return true, true, valueScratch, nil
+				}
+			}
+		}
+
 		for c.row < leafLimit {
 			row := c.row
 			ordinal := uint64(progress.Scanned)
@@ -491,4 +513,43 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 		}
 	}
 	return true, stopAtLimit && end < v.rows, valueScratch, nil
+}
+
+// visitPackedProjection leaves the first undecodable row for the ordinary
+// projection fallback. seed validates the full packed extent before any read.
+func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, limit int, p *UnifiedProjectionProgress, fields []UnifiedProjectionField, visit func(uint64, []UnifiedProjectionField) error) (bool, error) {
+	for c.row < end {
+		var block compactProjectionSequentialState
+		if !block.seed(v, c.row) {
+			return false, nil
+		}
+		data := v.data[block.cursor:]
+		value := block.value
+		stop := min(end, block.next+compactStreamRestart)
+		for row := block.next; row < stop; row++ {
+			if row != block.next {
+				u := compactReadBits(data, (row-block.next-1)*block.width, block.width)
+				var ok bool
+				value, ok = unifiedCheckedIntegerAdd(value, int64(u>>1)^-int64(u&1))
+				if !ok {
+					return false, nil
+				}
+			}
+			if row < c.row {
+				continue
+			}
+			fields[0] = UnifiedProjectionField{Kind: UnifiedProjectionFieldInteger, Integer: value}
+			if err := visit(uint64(p.Scanned), fields); err != nil {
+				return false, err
+			}
+			c.row++
+			p.Scanned++
+			p.Matched++
+			p.NativeMatched++
+			if limit > 0 && p.Matched >= limit {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }

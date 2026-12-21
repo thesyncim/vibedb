@@ -1712,3 +1712,29 @@ describe individual splits, not elapsed time for one growing database.
 The conversion at 128 leaves still costs more than an ordinary split.
 At 127 and 130 leaves the CPU medians increased slightly and individual
 sample ranges overlapped. All ten sizes used less heap per split.
+
+### Packed integer ranges
+
+For a single projected delta-packed integer on a uniform leaf without
+overflow or a residual filter, the primary cursor now checks the packed
+extent once per 64-row restart block. It still checks each addition for
+overflow and calls the visitor for each returned value. Other layouts use
+the general decoder. No persistent index or batch buffer is required.
+
+Four runs per binary on an M4 Max used the ordered indexed dense workload
+with `DENSE_LONG=1`, two Go processors and the same database for both
+VibeDB builds. Every execution checked the row count and sum. Median
+microseconds per query follow.
+
+| Query | 6d48e934a | Block decoder | SQLite |
+| --- | ---: | ---: | ---: |
+| 128-row range | 23.04 | 16.62 | 12.24 |
+| Primary self-join | 21.21 | 18.49 | 19.26 |
+| Full sum | 176.21 | 199.69 | 778.15 |
+
+The host was busy. Ranges spanned 14.07–29.56 µs before, 12.50–43.34 µs
+after and 10.56–13.51 µs on SQLite. The new build was faster in three
+of four adjacent range pairs. The last sample also took 337 µs per join
+and 2.39 ms per sum. All samples are included. The sum uses a separate
+path and its variation illustrates the noise in this run. Both Go builds
+recorded zero heap bytes across their timed query loops.

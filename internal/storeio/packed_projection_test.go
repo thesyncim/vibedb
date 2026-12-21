@@ -1,0 +1,67 @@
+package storeio
+
+import (
+	"errors"
+	"testing"
+)
+
+func TestPackedProjectionResume(t *testing.T) {
+	var scratch compactStreamScratch
+	var values [139]int64
+	for i := range values {
+		values[i] = int64(i%13) - 6
+	}
+	e := scratch.encodeDeltaPack(0, values[:])
+	v := compactStreamView{kind: e.kind, count: e.count, data: e.data}
+	var fields [1]UnifiedProjectionField
+	for start := range values {
+		c := PrimaryGraphCursor{row: start}
+		p := UnifiedProjectionProgress{}
+		next := start
+		visit := func(i uint64, f []UnifiedProjectionField) error {
+			if int(i) != next-start || f[0].Kind != UnifiedProjectionFieldInteger || f[0].Integer != values[next] {
+				t.Fatalf("row %d ordinal %d field %v", next, i, f[0])
+			}
+			next++
+			return nil
+		}
+		for _, limit := range []int{1, 32, 65, -1} {
+			stopped, err := c.visitPackedProjection(&v, len(values), limit, &p, fields[:], visit)
+			want := len(values)
+			if limit > 0 {
+				want = min(want, start+limit)
+			}
+			n := want - start
+			if err != nil || next != want || c.row != want || stopped != (limit == n) || p != (UnifiedProjectionProgress{Scanned: n, Matched: n, NativeMatched: n}) {
+				t.Fatalf("start %d limit %d row %d progress %+v stopped %v err %v", start, limit, c.row, p, stopped, err)
+			}
+			if !stopped {
+				break
+			}
+		}
+	}
+}
+
+func TestPackedProjectionStopsBeforeBadRow(t *testing.T) {
+	var scratch compactStreamScratch
+	var values [70]int64
+	e := scratch.encodeDeltaPack(0, values[:])
+	v := compactStreamView{kind: e.kind, count: e.count, data: e.data[:len(e.data)-1]}
+	var c PrimaryGraphCursor
+	var p UnifiedProjectionProgress
+	var fields [1]UnifiedProjectionField
+	failure := errors.New("visitor stopped")
+	visit := func(i uint64, _ []UnifiedProjectionField) error {
+		if i == 17 {
+			return failure
+		}
+		return nil
+	}
+	if _, err := c.visitPackedProjection(&v, len(values), -1, &p, fields[:], visit); err != failure || c.row != 17 {
+		t.Fatalf("row %d err %v", c.row, err)
+	}
+	stopped, err := c.visitPackedProjection(&v, len(values), -1, &p, fields[:], func(uint64, []UnifiedProjectionField) error { return nil })
+	if stopped || err != nil || c.row != 64 || p.Scanned != 64 {
+		t.Fatalf("truncated block row %d progress %+v err %v", c.row, p, err)
+	}
+}
