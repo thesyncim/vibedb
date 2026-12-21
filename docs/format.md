@@ -572,7 +572,12 @@ bytes, u64 sequence and u64 generation. The last eight bytes of the
 | 5 delta batch | Entry count and body length | Entries for consecutive generations |
 
 Each entry has u16 kind, two reserved bytes, u32 key length, u32 value
-length and the key and value. A single checksum pair follows the body.
+length and the key and value. An entry's kind is 1 put, 2 delete or 6
+stamped put. A stamped put writes a versioned row, and kind 6 is valid
+only inside a batch. Its value starts with the 12-byte row stamp (i64 wall
+time and i32 logical counter, both non-negative and not both zero),
+followed by the non-empty row value. A reader that does not carry stamps
+rejects kind 6 as unknown. A single checksum pair follows the body.
 It covers prefix and body. Alignment padding follows the checksum.
 For example, a three-byte key and five-byte value in a standalone put
 occupy 48 bytes including framing, or 512 bytes after sector alignment
