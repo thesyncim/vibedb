@@ -47,7 +47,7 @@ func TestDurableRequestRunnerAbortsBeginRefusedAtFloor(t *testing.T) {
 		t.Fatalf("resumed drive: %v", err)
 	}
 	if terminal.plan.Outcome != requestledger.OutcomeAborted || terminal.plan.AffectedRowsValid ||
-		result.AbortRefusal != 0 || ledger.head.NextStepOrdinal != 11 {
+		result.AbortRefusal != replicatedstate.ResultTransactionReclaimed || ledger.head.NextStepOrdinal != 11 {
 		t.Fatalf("terminal=%+v waves=%d refusal=%d", terminal.plan, ledger.head.NextStepOrdinal, result.AbortRefusal)
 	}
 	var begin int64
@@ -86,5 +86,44 @@ func TestDurableDistributedStateCursorCarriesRefusedBegin(t *testing.T) {
 			t.Fatalf("cursor %+v opened", bad)
 		}
 	}
-	_ = replicatedstate.ResultTransactionReclaimed
+}
+
+// TestDurableRequestRunnerBeginRefusedAtFloorResumesFromEveryWave interrupts
+// the floor-refused request before each of its waves in turn, including
+// right after the first participant prepares, and resumes it from the
+// progress cursor alone. Every resume reaches the same aborted terminal,
+// which keeps the reclaimed refusal so the statement is re-planned.
+func TestDurableRequestRunnerBeginRefusedAtFloorResumesFromEveryWave(t *testing.T) {
+	for stopAt := uint64(1); stopAt < 11; stopAt++ {
+		execution := typedExecutionFixture(t)
+		execution.Recipe.Contract.CommitFinalWaveCount, execution.Recipe.Contract.AbortFinalWaveCount = 8, 11
+		commitCursor, abortCursor := []byte("terminal-commit"), []byte("terminal-abort")
+		execution.Recipe.Contract.CommitTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.CommitTransitionTag, commitCursor))
+		execution.Recipe.Contract.AbortTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.AbortTransitionTag, abortCursor))
+		_, head, route := lifecycleRunnerFixture(t)
+		execution, release := bindTypedExecutionPin(t, execution, route)
+		head.NextStepOrdinal, head.Revision = 0, 1
+		ledger := &distributedRunnerLedger{head: head}
+		waves := &distributedRunnerWaves{ledger: ledger, beginFloor: time.Now().Add(time.Hour).UnixNano(), stopAt: stopAt}
+		terminal := &distributedRunnerTerminal{}
+		authority := DurableRequestTerminalAuthority{CommitCursor: commitCursor, AbortCursor: abortCursor, AckToken: requestledger.AckToken{1}, Release: release}
+		runner, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves, distributedRunnerPayloads{}, terminal, distributedRunnerAuthority{value: authority})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = runner.RunTyped(t.Context(), execution); !errors.Is(err, errLifecycleRunnerFault) {
+			t.Fatalf("stop %d: interrupted drive err=%v", stopAt, err)
+		}
+		if ledger.head.NextStepOrdinal != stopAt {
+			t.Fatalf("stop %d: interrupted at ordinal %d", stopAt, ledger.head.NextStepOrdinal)
+		}
+		result, err := runner.RunTyped(t.Context(), execution)
+		if err != nil {
+			t.Fatalf("stop %d: resumed drive: %v", stopAt, err)
+		}
+		if terminal.plan.Outcome != requestledger.OutcomeAborted || terminal.plan.AffectedRowsValid ||
+			result.AbortRefusal != replicatedstate.ResultTransactionReclaimed || ledger.head.NextStepOrdinal != 11 {
+			t.Fatalf("stop %d: terminal=%+v waves=%d refusal=%d", stopAt, terminal.plan, ledger.head.NextStepOrdinal, result.AbortRefusal)
+		}
+	}
 }
