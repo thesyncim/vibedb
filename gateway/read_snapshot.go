@@ -182,7 +182,7 @@ func (e *Executor) readFencePhase(
 				if operation == shardservice.TransactionAcquireReadFence {
 					request.BucketBits = calls[i].req.BucketBits
 					request.AccessScopes = calls[i].req.AccessScopes
-					request.Deadline = profile.GlobalDeadline
+					request.Deadline = profile.leaseBound()
 				}
 				_, errs[i] = e.transactionRoundTrip(ctx, calls[i].address, request, profile)
 			}

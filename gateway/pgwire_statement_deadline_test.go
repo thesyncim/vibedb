@@ -32,3 +32,17 @@ func TestStatementDeadlineFollowsStatementTimeout(t *testing.T) {
 		t.Fatal("profile defaults replaced the unbounded deadline")
 	}
 }
+
+// Shard state that outlives a lost gateway keeps a bounded lease even when
+// the statement has no deadline.
+func TestProfileLeaseBoundStaysFinite(t *testing.T) {
+	for _, tc := range []struct{ global, want time.Duration }{
+		{unboundedStatementDeadline, defaultGlobalDeadline},
+		{0, defaultGlobalDeadline},
+		{time.Second, time.Second},
+	} {
+		if got := (Profile{GlobalDeadline: tc.global}).leaseBound(); got != tc.want {
+			t.Fatalf("lease for %v = %v, want %v", tc.global, got, tc.want)
+		}
+	}
+}
