@@ -216,28 +216,48 @@ func classifyCancelable(
 type transactionMode struct {
 	readOnly  bool
 	isolation sqldriver.IsolationLevel
-	// uncommitted records ISOLATION LEVEL READ UNCOMMITTED and deferrable a
-	// [NOT] DEFERRABLE mode. Neither is provided, but SET TRANSACTION must
-	// report PostgreSQL's transaction-state errors before refusing them, so
-	// the parser records them and each statement refuses them itself.
+	// uncommitted labels ISOLATION LEVEL READ UNCOMMITTED. As in PostgreSQL
+	// it runs as READ COMMITTED (isolation holds that), but it is a level of
+	// its own for SHOW transaction_isolation and for SET TRANSACTION's
+	// "before any query" check.
 	uncommitted bool
-	deferrable  bool
+	// accessSet records that the list named READ ONLY or READ WRITE: BEGIN
+	// READ WRITE overrides default_transaction_read_only = on.
+	accessSet bool
+	// deferrableSet records that the list named [NOT] DEFERRABLE, and
+	// deferrable which one.
+	deferrableSet bool
+	deferrable    bool
 }
 
-// refuseUnprovidedModes is the 0A000 for a mode list naming READ UNCOMMITTED
-// or [NOT] DEFERRABLE.
-func refuseUnprovidedModes(mode transactionMode) error {
-	if mode.uncommitted {
-		return newError(sqlstateFeatureNotSupported,
-			"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+// isolationName is a transaction's isolation level as SHOW
+// transaction_isolation spells it.
+func isolationName(level sqldriver.IsolationLevel, uncommitted bool) string {
+	switch {
+	case uncommitted:
+		return "read uncommitted"
+	case level == sqldriver.IsolationRepeatableRead:
+		return "repeatable read"
+	case level == sqldriver.IsolationSerializable:
+		return "serializable"
 	}
-	if mode.deferrable {
-		return newError(sqlstateFeatureNotSupported,
-			"unsupported transaction mode").
-			withHint("supported access modes are READ ONLY and READ WRITE; " +
-				"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+	return "read committed"
+}
+
+// parseIsolationName reads an isolation level as default_transaction_isolation
+// and transaction_isolation spell it.
+func parseIsolationName(value string) (level sqldriver.IsolationLevel, uncommitted, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(strings.Trim(value, "'\""))) {
+	case "read uncommitted":
+		return sqldriver.IsolationReadCommitted, true, true
+	case "read committed":
+		return sqldriver.IsolationReadCommitted, false, true
+	case "repeatable read":
+		return sqldriver.IsolationRepeatableRead, false, true
+	case "serializable":
+		return sqldriver.IsolationSerializable, false, true
 	}
-	return nil
+	return sqldriver.IsolationDefault, false, false
 }
 
 // parseTransactionCommand admits the transaction grammar implemented by the
@@ -273,9 +293,6 @@ func parseTransactionCommandCancelable(
 		if _, _, err := parseTransactionModes(&s, &mode, "BEGIN"); err != nil {
 			return transactionMode{}, err
 		}
-		if err := refuseUnprovidedModes(mode); err != nil {
-			return transactionMode{}, err
-		}
 		return mode, nil
 	case kindCommit:
 		if next := s.peekWord(); strings.EqualFold(next, "WORK") ||
@@ -304,7 +321,8 @@ func parseTransactionCommandCancelable(
 // SET TRANSACTION, and SET SESSION CHARACTERISTICS AS TRANSACTION through the
 // end of the statement. It reports which modes were named, so a SET can change
 // only those. The accepted modes are exactly BEGIN's: every statement that
-// sets a transaction mode admits the same set.
+// sets a transaction mode admits the same set. As in PostgreSQL's grammar the
+// commas are optional and a mode named again replaces the earlier one.
 func parseTransactionModes(s *scanner, mode *transactionMode, statement string) (seenIsolation, seenAccess bool, err error) {
 	afterComma := false
 	for {
@@ -319,26 +337,28 @@ func parseTransactionModes(s *scanner, mode *transactionMode, statement string) 
 		case strings.EqualFold(next, "READ"):
 			s.word()
 			access := s.word()
-			if seenAccess || (!strings.EqualFold(access, "ONLY") &&
-				!strings.EqualFold(access, "WRITE")) {
+			if !strings.EqualFold(access, "ONLY") && !strings.EqualFold(access, "WRITE") {
 				return false, false, newError(sqlstateSyntaxError,
-					"READ must be followed once by ONLY or WRITE")
+					"READ must be followed by ONLY or WRITE")
 			}
 			seenAccess = true
+			mode.accessSet = true
 			mode.readOnly = strings.EqualFold(access, "ONLY")
 			afterComma = s.symbol(',')
 		case strings.EqualFold(next, "ISOLATION"):
 			s.word()
-			if seenIsolation || !strings.EqualFold(s.word(), "LEVEL") {
+			if !strings.EqualFold(s.word(), "LEVEL") {
 				return false, false, newError(sqlstateSyntaxError,
-					"ISOLATION must be followed once by LEVEL and an isolation mode")
+					"ISOLATION must be followed by LEVEL and an isolation mode")
 			}
+			mode.uncommitted = false
 			switch level := s.word(); {
 			case strings.EqualFold(level, "READ"):
 				switch next := s.word(); {
 				case strings.EqualFold(next, "COMMITTED"):
 					mode.isolation = sqldriver.IsolationReadCommitted
 				case strings.EqualFold(next, "UNCOMMITTED"):
+					mode.isolation = sqldriver.IsolationReadCommitted
 					mode.uncommitted = true
 				default:
 					return false, false, newError(sqlstateSyntaxError,
@@ -353,8 +373,8 @@ func parseTransactionModes(s *scanner, mode *transactionMode, statement string) 
 			case strings.EqualFold(level, "SERIALIZABLE"):
 				mode.isolation = sqldriver.IsolationSerializable
 			default:
-				return false, false, newError(sqlstateFeatureNotSupported,
-					"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+				return false, false, newError(sqlstateSyntaxError,
+					"ISOLATION LEVEL must be followed by READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, or SERIALIZABLE")
 			}
 			seenIsolation = true
 			afterComma = s.symbol(',')
@@ -364,17 +384,12 @@ func parseTransactionModes(s *scanner, mode *transactionMode, statement string) 
 				return false, false, newError(sqlstateSyntaxError,
 					"NOT must be followed by DEFERRABLE")
 			}
-			if mode.deferrable {
-				return false, false, newError(sqlstateSyntaxError,
-					"conflicting or redundant DEFERRABLE options")
-			}
-			mode.deferrable = true
+			mode.deferrableSet = true
+			mode.deferrable = !strings.EqualFold(next, "NOT")
 			afterComma = s.symbol(',')
 		default:
-			return false, false, newError(sqlstateFeatureNotSupported,
-				"unsupported transaction mode").
-				withHint("supported access modes are READ ONLY and READ WRITE; " +
-					"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+			return false, false, newError(sqlstateSyntaxError,
+				"malformed "+statement+" transaction mode")
 		}
 	}
 }
@@ -1181,6 +1196,10 @@ var parameters = map[string]*parameter{
 		initial: "off", check: requireBoolGUC,
 		why: "applied to BEGIN statements that do not specify READ ONLY or READ WRITE",
 	},
+	"default_transaction_deferrable": {
+		initial: "off", check: requireBoolGUC,
+		why: "applied to BEGIN statements that do not specify DEFERRABLE or NOT DEFERRABLE",
+	},
 	"client_min_messages": {
 		initial: "notice",
 		why:     "advisory client message severity threshold",
@@ -1414,8 +1433,7 @@ func parsePGDurationMillis(v string) (int64, error) {
 }
 
 func requireIsolationGUC(v string) error {
-	switch strings.ToLower(strings.TrimSpace(strings.Trim(v, "'\""))) {
-	case "read committed", "repeatable read", "serializable":
+	if _, _, ok := parseIsolationName(v); ok {
 		return nil
 	}
 	return fmt.Errorf("unsupported default_transaction_isolation %q", v)
@@ -1484,6 +1502,9 @@ type setCommand struct {
 	reset bool
 	// all marks RESET ALL.
 	all bool
+	// args is the number of comma-separated arguments the value spells.
+	// Only a list parameter (settings.FlagListInput) takes more than one.
+	args int
 	// transaction is set for SET TRANSACTION and SET SESSION CHARACTERISTICS
 	// AS TRANSACTION, which name transaction modes rather than a parameter.
 	transaction *setTransaction
@@ -1522,17 +1543,8 @@ func parseSetTransactionModes(s *scanner, session bool) (setCommand, error) {
 	if err != nil {
 		return setCommand{}, err
 	}
-	if !isolation && !access && !cmd.mode.deferrable {
+	if !isolation && !access && !cmd.mode.deferrableSet {
 		return setCommand{}, newError(sqlstateSyntaxError, statement+" requires a transaction mode")
-	}
-	if session {
-		// The session form changes defaults with no transaction state to
-		// check, so an unprovided mode is refused at once. SET TRANSACTION
-		// refuses it only after the open block's state checks, as
-		// PostgreSQL reports those first.
-		if err := refuseUnprovidedModes(cmd.mode); err != nil {
-			return setCommand{}, err
-		}
 	}
 	cmd.isolation, cmd.access = isolation, access
 	return setCommand{transaction: cmd}, nil
@@ -1562,16 +1574,9 @@ func transactionParameterSet(cmd setCommand) (result setCommand, ok bool, err er
 	switch name {
 	case "transaction_isolation":
 		tx.isolation = true
-		switch strings.ToLower(value) {
-		case "read committed":
-			tx.mode.isolation = sqldriver.IsolationReadCommitted
-		case "repeatable read":
-			tx.mode.isolation = sqldriver.IsolationRepeatableRead
-		case "serializable":
-			tx.mode.isolation = sqldriver.IsolationSerializable
-		case "read uncommitted":
-			tx.mode.uncommitted = true
-		default:
+		level, uncommitted, ok := parseIsolationName(value)
+		tx.mode.isolation, tx.mode.uncommitted = level, uncommitted
+		if !ok {
 			return setCommand{}, true, newError(sqlstateInvalidParameterValue,
 				fmt.Sprintf("invalid value for parameter %q: %q", name, value)).
 				withHint("Available values: serializable, repeatable read, read committed, read uncommitted.")
@@ -1585,7 +1590,7 @@ func transactionParameterSet(cmd setCommand) (result setCommand, ok bool, err er
 		if name == "transaction_read_only" {
 			tx.access, tx.mode.readOnly = true, on
 		} else {
-			tx.mode.deferrable = true
+			tx.mode.deferrableSet, tx.mode.deferrable = true, on
 		}
 	}
 	return setCommand{transaction: tx}, true, nil
@@ -1734,11 +1739,43 @@ func parseSetCancelable(
 	if strings.EqualFold(value, "DEFAULT") {
 		return setCommand{name: name, local: local, reset: true}, nil
 	}
+	args, err := countSetArgs(value, check)
+	if err != nil {
+		return setCommand{}, err
+	}
 	value, err = unquoteCancelable(value, check)
 	if err != nil {
 		return setCommand{}, err
 	}
-	return setCommand{name: name, value: value, local: local}, nil
+	return setCommand{name: name, value: value, local: local, args: args}, nil
+}
+
+// countSetArgs counts the comma-separated arguments of a SET value, outside
+// single-quoted strings and double-quoted identifiers.
+func countSetArgs(value string, check func() error) (int, error) {
+	args, next := 1, 0
+	var quote byte
+	for i := 0; i < len(value); i++ {
+		if err := cancellationAt(check, i, &next); err != nil {
+			return 0, err
+		}
+		c := value[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				if i+1 < len(value) && value[i+1] == quote {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == ',':
+			args++
+		}
+	}
+	return args, nil
 }
 
 // parseReset decodes "RESET name" and "RESET ALL".

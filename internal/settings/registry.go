@@ -194,6 +194,10 @@ const (
 	FlagLimit
 	// FlagNoShowAll hides a setting from SHOW ALL and pg_settings.
 	FlagNoShowAll
+	// FlagListInput marks a setting whose SET value may be a list
+	// (PostgreSQL's GUC_LIST_INPUT); SET gives any other setting exactly
+	// one argument.
+	FlagListInput
 )
 
 // Setting describes one run-time setting.

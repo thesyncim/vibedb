@@ -50,16 +50,10 @@ func TestSetTransactionModesMatchBegin(t *testing.T) {
 	expectError(t, c.query(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`), sqlstateActiveSQLTransaction)
 	execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
 
-	for _, refused := range []string{
-		`SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED`,
-		`SET TRANSACTION DEFERRABLE`,
-		`SET TRANSACTION SNAPSHOT '00000003-0000001B-1'`,
-		`SET SESSION CHARACTERISTICS AS TRANSACTION NOT DEFERRABLE`,
-	} {
-		execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
-		expectError(t, c.query(refused), sqlstateFeatureNotSupported)
-		execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
-	}
+	// No snapshot is ever exported, so importing one is refused.
+	execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
+	expectError(t, c.query(`SET TRANSACTION SNAPSHOT '00000003-0000001B-1'`), sqlstateFeatureNotSupported)
+	execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
 
 	execSimpleExpectTag(t, c, `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, "SET")
 	if got := show("default_transaction_isolation"); got != "repeatable read" {

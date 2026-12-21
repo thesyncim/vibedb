@@ -438,3 +438,18 @@ func (s *session) evalSettingCall(setConfig bool, args []*string) (*string, erro
 	}
 	return s.currentSetting(*args[0], missingOK)
 }
+
+// boolParam reads a Boolean run-time parameter, already validated when it
+// was set, as PostgreSQL's parse_bool does.
+func (s *session) boolParam(name string) bool {
+	on, _ := parseBoolSetting(strings.TrimSpace(strings.Trim(s.params[name], "'\"")))
+	return on
+}
+
+// boolSetting is a Boolean parameter value as SHOW spells it.
+func boolSetting(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
+}
