@@ -383,11 +383,24 @@ plus a quarter. No timer renews it. The transaction renews it inline
 when a statement ends and when a read, scan or lock call starts, but
 only once what is left no longer covers a full idle window. That is at
 most one renewal per quarter window of activity, and none per
-statement. A lock therefore outlives its holder's idle window. When the
-holder's gateway is lost, its waiters take the lock once the lease runs
-out. A waiter that already holds locks parks only until its own renewal
+statement. A lock therefore outlives its holder's idle window.
+
+The shard names the holder when it refuses a lock, so a waiter does not
+wait out the lease of a holder that is gone:
+- A holder on the same gateway that sat idle past its timeout is aborted
+  by the waiter at once. A waiter already parked behind a live holder
+  parks only until that holder's idle window would end, then checks it
+  again.
+- A holder on another gateway that also wrote rows has a transaction
+  record. The waiter parks until the record's lease runs out, then
+  settles the record as recovery would and releases the holder's locks.
+- A holder that only locked rows and whose gateway is lost has no
+  record. Its waiters take the lock once the lock lease runs out.
+
+A waiter that already holds locks parks only until its own renewal
 is due. It then renews and parks again, so its own locks never lapse
-while it waits. A lock can still be lost: its lease lapses, or a new
+while it waits. None of these parks polls: each ends at a deadline the
+waiter already knows, or as soon as the holder releases. A lock can still be lost: its lease lapses, or a new
 leader drops the lock table. This is not reported at once. Commit checks
 each locked row's preimage by digest, so a row that another transaction
 changed meanwhile fails the commit with `40001`. With idle expiry off, a

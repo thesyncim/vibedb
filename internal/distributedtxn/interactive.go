@@ -386,6 +386,32 @@ func (c *InteractiveCoordinator) settleIdleExpiredInShard(ctx context.Context, i
 	}
 }
 
+// idleDeadlineOf returns when the local transaction txnID would
+// idle-expire if it stays as it is: its last activity plus the idle
+// timeout, or a full idle timeout from now while it has work in flight
+// (its window cannot end before that work does). Zero when idle expiry is
+// off or txnID is not an active transaction of this coordinator.
+func (c *InteractiveCoordinator) idleDeadlineOf(txnID uint64) time.Time {
+	if !c.idleExpiryEnabled() || txnID == 0 {
+		return time.Time{}
+	}
+	shard := &c.activeShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	entry := shard.first
+	if shard.id != txnID {
+		entry = shard.txns[txnID]
+	}
+	shard.mu.Unlock()
+	tx := entry.txn
+	if tx == nil {
+		return time.Time{}
+	}
+	if uint32(tx.inFlight.Load())&inFlightCountMask != 0 {
+		return c.now().Add(c.cfg.IdleTimeout)
+	}
+	return tx.startedAt.Add(time.Duration(tx.lastActivityOffsetNS.Load()) + c.cfg.IdleTimeout)
+}
+
 // settleIdleExpiredOwner settles the local transaction txnID if it is
 // idle-expired, so a conflicting transaction does not wait on an abandoned
 // one. A transaction of another gateway is never in this map; recovery

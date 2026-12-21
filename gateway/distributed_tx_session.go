@@ -397,6 +397,19 @@ func (a *ShardParticipantAdapter) ReleaseRowLocks(
 	return nil
 }
 
+// SettleRowLockHolder forwards a remote holder settle when the wrapped
+// store supports it.
+func (a *ShardParticipantAdapter) SettleRowLockHolder(
+	ctx context.Context,
+	groupID uint64,
+	holder distributedtxn.ID,
+) (bool, time.Time) {
+	if settler, ok := a.Store.(distributedtxn.RowLockHolderSettler); ok {
+		return settler.SettleRowLockHolder(ctx, groupID, holder)
+	}
+	return false, time.Time{}
+}
+
 // RenewRowLocks forwards distributed row-lock lease renewal to the wrapped store.
 func (a *ShardParticipantAdapter) RenewRowLocks(
 	ctx context.Context,

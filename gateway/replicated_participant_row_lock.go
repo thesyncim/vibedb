@@ -295,11 +295,14 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 					continue
 				}
 				chunkErr = mapReplicatedRowLockError(rpcErr)
-				if holder, tag, ok := replicatedRowLockHolder(rpcErr); ok && tag != 0 &&
-					s.deriveTxnID(tag) == holder {
-					// The holder's ID re-derives from its tag under this
-					// gateway's salt: it is a transaction of ours.
-					chunkErr = &distributedtxn.RowLockHolderError{Local: tag, Err: chunkErr}
+				if holder, tag, ok := replicatedRowLockHolder(rpcErr); ok {
+					if tag != 0 && s.deriveTxnID(tag) == holder {
+						// The holder's ID re-derives from its tag under this
+						// gateway's salt: it is a transaction of ours.
+						chunkErr = &distributedtxn.RowLockHolderError{Local: tag, Err: chunkErr}
+					} else {
+						chunkErr = &distributedtxn.RowLockHolderError{Remote: holder, Err: chunkErr}
+					}
 				}
 				break
 			}
@@ -365,25 +368,7 @@ func (s *ReplicatedShardParticipantStore) ReleaseRowLocks(
 	ownerID := shardservice.RowLockOwnerID(s.deriveTxnID(txnID))
 
 	if len(keys) == 0 {
-		for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-			route, routeErr := s.resolveRoute(snap, groupID)
-			if routeErr != nil {
-				return routeErr
-			}
-			_, _, rpcErr := s.executor.RowLock(releaseCtx, route, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
-				Action:  shardservice.RowLockActionRelease,
-				OwnerID: ownerID,
-			})
-			if rpcErr == nil {
-				return nil
-			}
-			if next, ok := s.maybeRefresh(releaseCtx, snap, rpcErr); ok {
-				snap = next
-				continue
-			}
-			return rpcErr
-		}
-		return ErrStaleGeneration
+		return s.releaseOwnerLocks(releaseCtx, snap, groupID, ownerID)
 	}
 
 	g = s.getOrCreateGroup(groupID)
@@ -577,4 +562,50 @@ func (s *ReplicatedShardParticipantStore) VerifyRowLocks(
 		AcquiredCount: totalVerified,
 		AcquiredMask:  bitmap,
 	}, nil
+}
+
+// releaseRowLockOwner releases every row lock ownerID holds on groupID,
+// under the gateway's internal authority and ignoring the caller's
+// cancellation.
+func (s *ReplicatedShardParticipantStore) releaseRowLockOwner(
+	ctx context.Context,
+	groupID uint64,
+	ownerID shardservice.RowLockOwnerID,
+) error {
+	releaseCtx, err := s.withAuthority(context.WithoutCancel(ctx))
+	if err != nil {
+		return err
+	}
+	snap := s.catalog.Current()
+	if snap == nil {
+		return nil
+	}
+	return s.releaseOwnerLocks(releaseCtx, snap, groupID, ownerID)
+}
+
+func (s *ReplicatedShardParticipantStore) releaseOwnerLocks(
+	releaseCtx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	ownerID shardservice.RowLockOwnerID,
+) error {
+	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
+		route, routeErr := s.resolveRoute(snap, groupID)
+		if routeErr != nil {
+			return routeErr
+		}
+		_, _, rpcErr := s.executor.RowLock(releaseCtx, route, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
+			Action:  shardservice.RowLockActionRelease,
+			OwnerID: ownerID,
+		})
+		if rpcErr == nil {
+			return nil
+		}
+		if next, ok := s.maybeRefresh(releaseCtx, snap, rpcErr); ok {
+			snap = next
+			continue
+		}
+		return rpcErr
+	}
+	return ErrStaleGeneration
 }
