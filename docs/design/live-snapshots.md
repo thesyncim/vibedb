@@ -548,13 +548,16 @@ copy of the frame.
 
 When one table exceeds the journal window, the publisher divides the
 backlog into record-aligned entries in the same frame. It fills a 64 KiB
-block at a time. A larger record gets its own entry. For ordinary
-single-row batches over 1 MiB, direct replay reads and checksums 64 KiB
-at a time, keeping the frame private until the final checksum matches.
-Multi-row batches and conditional prepares can still require a record-sized
-buffer. Replay reuses that buffer across records in the window. Buffers up to 1 MiB can return to the shared split pool.
-Larger buffers are released at the end of the window. Cold or concurrent
-replays can still allocate. Change callbacks can see several batches for one
+block at a time. A larger record gets its own entry. Direct replay reads
+file-backed batches and conditional prepares in blocks of at most 64 KiB.
+It checks key order across blocks. When the previous key exceeds 64 KiB,
+replay rereads the portions needed for comparison from the locked source.
+Replay verifies the source checksum before translating a prepare’s decision.
+The frame stays private until all checks pass.
+
+In-memory split history uses a private buffer for oversized records so
+failed writes leave the original bytes intact. Cold or concurrent replays
+can still allocate. Change callbacks can see several batches for one
 table in WAL order. Apply repeated keys in that order and keep the result
 private until the complete frame succeeds.
 

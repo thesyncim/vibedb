@@ -772,10 +772,11 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 		if err != nil {
 			return err
 		}
-		if output != nil && n > splitRetentionBytes && (file != nil || scratch != nil) {
+		if output != nil && n > imageBlock && (file != nil || scratch != nil) {
 			prefix := stream.buffer[at-stream.start:]
-			if binary.LittleEndian.Uint16(prefix[4:]) == RecoveryRecordKindBatch && binary.LittleEndian.Uint32(prefix[24:]) == 1 {
-				if err := a.streamLargeRow(output, &stream, at, base, n, source, dst); err != nil {
+			kind := binary.LittleEndian.Uint16(prefix[4:])
+			if kind == RecoveryRecordKindBatch || kind == RecoveryRecordKindConditionalBatch {
+				if err := a.streamLargeBatch(output, &stream, at, base, n, source, dst, b); err != nil {
 					return err
 				}
 				source++

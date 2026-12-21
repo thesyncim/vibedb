@@ -149,9 +149,162 @@ func TestLargeRowHeaderParity(t *testing.T) {
 		if _, _, err := scanRecoveryRecord(raw, p.Header.SectorSize, p.Sequence+1, nil, true); err == nil {
 			t.Fatal("scanner accepted", at)
 		}
-		if largeRowBody(raw, n, p.Generation+1, p.Sequence+1) != 0 {
+		var entries splitEntries
+		if entries.begin(raw, n, p.Generation+1, p.Sequence+1) && entries.consume(nil, make([]byte, imageBlock), raw[entries.start:entries.body], 0) == nil && entries.complete() {
 			t.Fatal("stream accepted", at)
 		}
 		raw[at] ^= 1
+	}
+}
+
+func largeBatchFixture(t testing.TB, conditional bool) (*ImageSplit, *RecoveryJournal, RecoveryPosition, TxnMarkerHeader, ImageDelta) {
+	s, r, p := largeSplitFixture(t, 10)
+	// Split an entry header across blocks and compare keys longer than a block.
+	entries := []RecoveryBatchEntry{
+		{Kind: RecoveryRecordKindPut, Key: []byte("a"), Value: make([]byte, imageBlock-49)},
+		{Kind: RecoveryRecordKindPut, Key: append(bytes.Repeat([]byte("b"), imageBlock+15), 1), Value: make([]byte, 1<<20)},
+		{Kind: RecoveryRecordKindPut, Key: append(bytes.Repeat([]byte("b"), imageBlock+15), 2), Value: make([]byte, 600<<10)},
+		{Kind: RecoveryRecordKindPut, Key: []byte("c")},
+	}
+	var marker TxnMarkerHeader
+	var seed ImageDelta
+	g := r.LiveEndGeneration() + 1
+	if conditional {
+		marker = TxnMarkerHeader{MarkerID: [16]byte{9}, Epoch: 1}
+		if _, err := r.AppendConditionalBatch(g, marker.MarkerID, 1, 1, entries); err != nil {
+			t.Fatal(err)
+		}
+		raw := make([]byte, 8192)
+		n, err := encodeTxnDecisionRecord(raw, 1, 1, []TxnTableRef{{StoreID: p.Header.StoreID, JournalID: p.Header.JournalID, PreparedGeneration: g}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := seed.reserve("txn.vtm", txnMarkerRegionStart, 0, uint64(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(buf, raw[:n])
+	} else if _, err := r.AppendBatch(g, entries); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	return s, r, p, marker, seed
+}
+
+func BenchmarkLargeBatchReplay(b *testing.B) {
+	for _, conditional := range []bool{false, true} {
+		name := "ordinary"
+		if conditional {
+			name = "conditional"
+		}
+		b.Run(name, func(b *testing.B) {
+			s, r, p, m, seed := largeBatchFixture(b, conditional)
+			dst := p
+			dst.Generation++
+			d := ImageDelta(bytes.Clone(seed))
+			out := SplitOutput{Write: func([]byte) error { return nil }}
+			if _, err := s.AppendTo(&d, r, "items", p, dst, m, &out); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(d, seed)
+				out.Size = 0
+				if _, err := s.AppendTo(&d, r, "items", p, dst, m, &out); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(out.Size), "WAL-B/op")
+		})
+	}
+}
+
+func TestLargeBatchReplay(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		s, r, p, m, seed := largeBatchFixture(t, conditional)
+		dst := p
+		dst.Generation++
+		reference := ImageDelta(bytes.Clone(seed))
+		want, err := s.Append(&reference, r, "items", p, dst, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tail := reference[len(seed):]
+		_, _, _, expected, err := tail.Take()
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify := func() {
+			t.Helper()
+			var got ImageDelta
+			d := ImageDelta(bytes.Clone(seed))
+			var measure SplitOutput
+			if _, err := s.AppendTo(&d, r, "items", p, dst, m, &measure); err != nil || !bytes.Equal(d, reference[:len(seed)]) {
+				t.Fatal("sizing decision", err)
+			}
+			copy(d, seed)
+			out := SplitOutput{Write: func(block []byte) error {
+				if len(block) > imageBlock {
+					t.Fatal("oversized write", len(block))
+				}
+				got = append(got, block...)
+				return nil
+			}}
+			end, err := s.AppendTo(&d, r, "items", p, dst, m, &out)
+			if err != nil || end != want || out.Size != measure.Size || !bytes.Equal(d, reference[:len(seed)]) {
+				t.Fatal("replay", err, end, want)
+			}
+			at := 0
+			for len(got) > 0 {
+				name, off, _, raw, err := got.Take()
+				if err != nil || string(name) != "items" || off != dst.FileOffset()+uint64(at) || !bytes.Equal(raw, expected[at:at+len(raw)]) {
+					t.Fatal(at, err)
+				}
+				at += len(raw)
+			}
+			if at != len(expected) {
+				t.Fatal(at)
+			}
+		}
+		verify()
+		discard := SplitOutput{Write: func([]byte) error { return nil }}
+		if conditional {
+			var missing ImageDelta
+			if _, err := s.AppendTo(&missing, r, "items", p, dst, m, &discard); err == nil {
+				t.Fatal("accepted missing decision")
+			}
+			if runtime.GOOS != "windows" {
+				g := r.LiveEndGeneration()
+				s.Capture(r, g)
+				if err := r.Recycle(g+1, false); err != nil {
+					t.Fatal(err)
+				}
+				s.Confirm(r, g+1)
+				wrapImageSpill(t, s)
+				verify()
+			}
+			continue
+		}
+		// The last byte distinguishes two keys with a common prefix over 64 KiB.
+		const start = 3 * RecoveryJournalMinSectorSize
+		batch := expected[start:]
+		rec, _, err := scanRecoveryRecord(batch, p.Header.SectorSize, p.Sequence+3, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := rec.Entries[2].Key
+		for _, last := range []byte{1, 0} {
+			key[len(key)-1] = last
+			rewriteBatchGeneration(batch, r.LiveEndGeneration())
+			if _, err := r.file.WriteAt(batch, int64(p.FileOffset()+start)); err != nil {
+				t.Fatal(err)
+			}
+			var d ImageDelta
+			if _, err := s.AppendTo(&d, r, "items", p, dst, m, &discard); err == nil {
+				t.Fatal("accepted duplicate or descending key", last)
+			}
+		}
 	}
 }
