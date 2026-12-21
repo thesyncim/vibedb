@@ -75,7 +75,7 @@ func makeGroupedExchangeLimits(profile Profile, partitions int, columns int) (gr
 
 func distributedAggregateProgram(
 	kinds []sqlast.AggKind,
-	orders []query.ExtremeOrder,
+	orders []aggregateArg,
 	groupKeys []int,
 ) ([]distributedagg.Kind, []uint16, error) {
 	program := make([]distributedagg.Kind, len(kinds))
@@ -96,21 +96,33 @@ func distributedAggregateProgram(
 	return program, keys, nil
 }
 
-// extremeOrderAt is column i's MIN/MAX ordering; numbers when unplanned.
-func extremeOrderAt(orders []query.ExtremeOrder, i int) query.ExtremeOrder {
+// aggregateArg is what merging a distributed aggregate's shard states needs
+// of its argument's type: the MIN/MAX ordering, and whether SUM adds float8s
+// (PostgreSQL's float8pl) rather than exact numerics.
+type aggregateArg struct {
+	order  query.ExtremeOrder
+	float8 bool
+}
+
+// extremeOrderAt is column i's argument; exact numbers when unplanned.
+func extremeOrderAt(orders []aggregateArg, i int) aggregateArg {
 	if i < len(orders) {
 		return orders[i]
 	}
-	return query.ExtremeJSON
+	return aggregateArg{order: query.ExtremeJSON}
 }
 
-func distributedAggregateKind(kind sqlast.AggKind, order query.ExtremeOrder) (distributedagg.Kind, error) {
+func distributedAggregateKind(kind sqlast.AggKind, arg aggregateArg) (distributedagg.Kind, error) {
+	order := arg.order
 	switch kind {
 	case sqlast.AggNone:
 		return distributedagg.None, nil
 	case sqlast.AggCount:
 		return distributedagg.Count, nil
 	case sqlast.AggSum:
+		if arg.float8 {
+			return distributedagg.SumFloat8, nil
+		}
 		return distributedagg.Sum, nil
 	case sqlast.AggMin:
 		return distributedagg.ExtremeKind(false, order), nil

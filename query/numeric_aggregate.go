@@ -242,24 +242,65 @@ func scalarDisplayScale(value scalar) int32 {
 	return numericDisplayScale(value.num)
 }
 
-// floatSumCell is sum(float8) or avg(float8): the sum as a double, divided
-// by the count for AVG, so the answer is a float8 with float8's shortest
-// output, as PostgreSQL's float8 aggregates answer.
+// accumulateFloat adds one float8 SUM or AVG input as PostgreSQL's float8pl
+// and float8_accum do: in double precision, in input order, so
+// sum(0.1, 0.2) is 0.30000000000000004. A finite sum that rounds to
+// infinity is 22003, as float8pl reports it.
+func (a *aggAcc) accumulateFloat(value scalar) error {
+	f, err := scalarFloat8(value)
+	if err != nil {
+		return err
+	}
+	return a.addFloat(f, 1)
+}
+
+// addFloat folds n inputs summing to f into a float8 SUM or AVG state.
+func (a *aggAcc) addFloat(f float64, n int) error {
+	if a.flags&aggFlagFloat8 != 0 {
+		prev := math.Float64frombits(uint64(a.smallCoeff))
+		sum := prev + f
+		if math.IsInf(sum, 0) && !math.IsInf(prev, 0) && !math.IsInf(f, 0) {
+			return ErrFloat8Overflow
+		}
+		f = sum
+	}
+	a.flags |= aggFlagFloat8
+	a.smallCoeff = int64(math.Float64bits(f))
+	a.numN += n
+	return nil
+}
+
+// ErrFloat8Overflow is float8 arithmetic past the double range: PostgreSQL's
+// float_overflow_error, 22003.
+var ErrFloat8Overflow error = float8OverflowError{}
+
+type float8OverflowError struct{}
+
+func (float8OverflowError) Error() string { return "value out of range: overflow" }
+func (float8OverflowError) Unwrap() error { return ErrScalarNumericRange }
+
+// scalarFloat8 is a number input as a double: float8in of its spelling.
+func scalarFloat8(value scalar) (float64, error) {
+	if value.isInt {
+		return float64(value.ival), nil
+	}
+	f, err := strconv.ParseFloat(byteview.String(value.num), 64)
+	if err != nil && !math.IsInf(f, 0) {
+		return 0, err
+	}
+	return f, nil
+}
+
+// floatSumCell is sum(float8) or avg(float8): the double sum, divided by the
+// count for AVG, so the answer is a float8 with float8's shortest output, as
+// PostgreSQL's float8 aggregates answer.
 func (w *Workspace) floatSumCell(a *aggAcc, average bool) (Cell, error) {
-	if !a.hasNumber() {
+	if a.flags&aggFlagFloat8 == 0 || a.numN == 0 {
 		return nullCell(), nil
 	}
-	n := aggInputCount(a)
-	d := w.decimal()
-	if err := d.loadAcc(a, &w.aggregateBudget); err != nil {
-		return Cell{}, err
-	}
-	sum, err := d.float64Value(&d.a, d.leftScale)
-	if err != nil {
-		return Cell{}, err
-	}
+	sum := math.Float64frombits(uint64(a.smallCoeff))
 	if average {
-		sum /= float64(n)
+		sum /= float64(a.numN)
 	}
 	return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
 }

@@ -103,6 +103,8 @@ func numericRepresentation(t sqlast.SQLType) OutputRepresentation {
 		return OutputSQLInt8
 	case sqlast.SQLTypeNumeric:
 		return OutputSQLNumeric
+	case sqlast.SQLTypeFloat4, sqlast.SQLTypeFloat8:
+		return OutputSQLFloat8
 	default:
 		return OutputSQLNumber
 	}

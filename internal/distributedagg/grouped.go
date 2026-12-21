@@ -53,6 +53,12 @@ func (a *outputArena) appendSumInteger(value *exactSum) []byte {
 	return a.current[start:len(a.current):len(a.current)]
 }
 
+func (a *outputArena) appendFloat8(value *float8Sum) []byte {
+	start := a.reserve(24) // the longest shortest-form double, -2.2250738585072014e-308
+	a.current = value.appendTo(a.current)
+	return a.current[start:len(a.current):len(a.current)]
+}
+
 func (a *outputArena) appendRat(value *exactSum, maxBytes uint64) ([]byte, error) {
 	start := a.reserve(64 + int(value.dscale))
 	rational := &a.rational
@@ -87,6 +93,7 @@ type Merger struct {
 	width     int
 	counts    [][]exactCount
 	sums      [][]exactSum
+	floatSums [][]float8Sum
 	extrema   [][]extreme
 
 	interner      store.KeyInterner
@@ -120,7 +127,8 @@ func NewMerger(kinds []Kind, groupKeys []uint16, maxBytes uint64) (*Merger, erro
 	return &Merger{
 		kinds: append([]Kind(nil), kinds...), groupKeys: append([]uint16(nil), groupKeys...),
 		maxBytes: maxBytes, counts: make([][]exactCount, len(kinds)),
-		sums: make([][]exactSum, len(kinds)), extrema: make([][]extreme, len(kinds)),
+		sums: make([][]exactSum, len(kinds)), floatSums: make([][]float8Sum, len(kinds)),
+		extrema: make([][]extreme, len(kinds)),
 	}, nil
 }
 
@@ -163,6 +171,10 @@ func (m *Merger) Reserve(groupsHint int) {
 		case Sum:
 			if cap(m.sums[column]) < groupsHint {
 				m.sums[column] = make([]exactSum, 0, groupsHint)
+			}
+		case SumFloat8:
+			if cap(m.floatSums[column]) < groupsHint {
+				m.floatSums[column] = make([]float8Sum, 0, groupsHint)
 			}
 		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
 			if cap(m.extrema[column]) < groupsHint {
@@ -218,6 +230,10 @@ func (m *Merger) Add(row []exchange.Cell) error {
 			if err := m.growState(previous, m.counts[column][group].retainedBytes()); err != nil {
 				return err
 			}
+		case SumFloat8:
+			if err := m.floatSums[column][group].add(cell); err != nil {
+				return err
+			}
 		case Sum:
 			previous := m.sums[column][group].retainedBytes()
 			var err error
@@ -269,6 +285,8 @@ func (m *Merger) addGroup(row []exchange.Cell, keyBytes int) error {
 			m.counts[column] = append(m.counts[column], exactCount{})
 		case Sum:
 			m.sums[column] = append(m.sums[column], exactSum{})
+		case SumFloat8:
+			m.floatSums[column] = append(m.floatSums[column], float8Sum{})
 		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
 			m.extrema[column] = append(m.extrema[column], extreme{})
 		}
@@ -333,6 +351,13 @@ func (m *Merger) Finish() ([][]exchange.Cell, error) {
 			case None:
 			case Count:
 				*cell = exchange.Cell{Bytes: m.output.appendCount(&m.counts[column][group])}
+			case SumFloat8:
+				state := &m.floatSums[column][group]
+				if !state.set {
+					*cell = exchange.Cell{Null: true}
+				} else {
+					*cell = exchange.Cell{Bytes: m.output.appendFloat8(state)}
+				}
 			case Sum:
 				state := &m.sums[column][group]
 				if !state.set {

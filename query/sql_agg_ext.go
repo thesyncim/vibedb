@@ -1460,7 +1460,14 @@ func (s *Statement) runExtAggIntoFrame(
 			case sqlast.AggCount:
 				st.count++
 			case sqlast.AggSum, sqlast.AggAvg:
-				if err := ext.accumulateNumber(st, cell); err != nil {
+				if sp.argType.IsFloat() {
+					if f, ok := cell.Float64(); ok {
+						err = st.num.addFloat(f, 1)
+					}
+				} else {
+					err = ext.accumulateNumber(st, cell)
+				}
+				if err != nil {
 					releaseAll()
 					return Cursor{}, 0, err
 				}
@@ -1824,18 +1831,12 @@ func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) error {
 // numeric, printed with PostgreSQL's scale like every other aggregate path.
 func (ext *statementExtAgg) finalizeCell(sp *extAggColumnSpec, st *extAggState) (Cell, error) {
 	if (sp.agg == sqlast.AggSum || sp.agg == sqlast.AggAvg) && sp.argType.IsFloat() {
-		if !st.num.hasNumber() {
+		if st.num.flags&aggFlagFloat8 == 0 || st.num.numN == 0 {
 			return NullCell(), nil
 		}
-		if err := ext.numeric.loadAcc(&st.num, &ext.numBudget); err != nil {
-			return Cell{}, err
-		}
-		sum, err := ext.numeric.float64Value(&ext.numeric.a, ext.numeric.leftScale)
-		if err != nil {
-			return Cell{}, err
-		}
+		sum := math.Float64frombits(uint64(st.num.smallCoeff))
 		if sp.agg == sqlast.AggAvg {
-			sum /= float64(aggInputCount(&st.num))
+			sum /= float64(st.num.numN)
 		}
 		return Cell{kind: TypeNumber, word: math.Float64bits(sum)}, nil
 	}

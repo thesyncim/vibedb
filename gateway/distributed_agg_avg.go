@@ -206,6 +206,9 @@ type avgSlot struct {
 	outputCol int
 	sumCol    int
 	countCol  int
+	// float8 marks AVG over float8: float8_avg divides the double sum by
+	// the count, and the answer is float8.
+	float8 bool
 }
 
 // preparedAVGPlan holds the compile-once metadata for lowering distributed
@@ -297,6 +300,7 @@ func planDistributedAVG(
 			outputCol: i,
 			sumCol:    i,
 			countCol:  outWidth + slotIdx,
+			float8:    col.Path.Type.IsFloat(),
 		})
 	}
 	if len(slots) == 0 {
@@ -415,7 +419,11 @@ func finalizeAVGColumnsAndRows(
 			return nil, nil, ErrMergeSchema
 		}
 		for _, slot := range avg.slots {
-			cell, err := computeExactAVGCell(row[slot.sumCol], row[slot.countCol], maxBytes)
+			compute := computeExactAVGCell
+			if slot.float8 {
+				compute = computeFloat8AVGCell
+			}
+			cell, err := compute(row[slot.sumCol], row[slot.countCol], maxBytes)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -479,6 +487,34 @@ func computeExactAVGCell(
 		return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
 	}
 	return shardservice.Cell{Bytes: out}, nil
+}
+
+// computeFloat8AVGCell is AVG over float8 as one node's float8_avg answers:
+// the double SUM divided by the count, spelled as a float8 cell.
+func computeFloat8AVGCell(sumCell, countCell shardservice.Cell, maxBytes uint64) (shardservice.Cell, error) {
+	if countCell.Null {
+		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
+	}
+	cntBytes := bytes.TrimSpace(countCell.Bytes)
+	if maxBytes != 0 && uint64(len(cntBytes)) > maxBytes {
+		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
+	}
+	count, small, wide, err := parseExactNonNegativeCount(cntBytes)
+	if err != nil {
+		return shardservice.Cell{}, errors.Join(ErrMergeAggregate, err)
+	}
+	if (small && count == 0) || sumCell.Null {
+		return shardservice.Cell{Null: true}, nil
+	}
+	sum, err := strconv.ParseFloat(string(bytes.TrimSpace(sumCell.Bytes)), 64)
+	if err != nil && !math.IsInf(sum, 0) {
+		return shardservice.Cell{}, fmt.Errorf("%w: float8 AVG sum state is not a number", ErrMergeAggregate)
+	}
+	n := float64(count)
+	if !small {
+		n, _ = new(big.Float).SetInt(wide).Float64()
+	}
+	return shardservice.Cell{Bytes: strconv.AppendFloat(nil, sum/n, 'g', -1, 64)}, nil
 }
 
 func parseExactNonNegativeCount(b []byte) (uint64, bool, *big.Int, error) {

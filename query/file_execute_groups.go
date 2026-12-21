@@ -67,7 +67,7 @@ func (p *plan) integerGroupsPlan() (integerGroupsPlan, bool) {
 			}
 		case aggSum:
 			hasAggregate = true
-			if column.num < 0 || column.num >= len(p.numPaths) {
+			if column.num < 0 || column.num >= len(p.numPaths) || column.argType.IsFloat() {
 				return integerGroupsPlan{}, false
 			}
 			sum := p.numPaths[column.num]
@@ -586,7 +586,7 @@ func (p *plan) runDirectFileIntegerGroups(
 // building groups. Discard partial progress on a mixed stream or overflow
 // and let the decimal executor handle the entire snapshot.
 func (p *plan) runFileIntegerSum(snapshot *durable.Snapshot, e *Exec, memory int64) (int64, bool, error) {
-	if !p.singleRow || p.grouped || p.where != nil || len(p.columns) != 1 || p.columns[0].agg != aggSum ||
+	if !p.singleRow || p.grouped || p.where != nil || len(p.columns) != 1 || p.columns[0].agg != aggSum || p.columns[0].argType.IsFloat() ||
 		p.runtimeSQLPaths || p.requiresSQLDomainScan() || snapshot.Len() == 0 || snapshot.Len() > uint64(integerGroupMaxInt()) || p.hasLimit && p.limit == 0 {
 		return 0, false, nil
 	}

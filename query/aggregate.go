@@ -124,6 +124,9 @@ const (
 	aggFlagInlineSum uint8 = 1 << iota
 	aggFlagOverflow
 	aggFlagInlineExtreme
+	// aggFlagFloat8 marks a float8 SUM or AVG: smallCoeff holds the
+	// running double's bits and numN the input count.
+	aggFlagFloat8
 )
 
 // isCanonicalInlineInt64 reports whether value is an exact int64 whose JSON
