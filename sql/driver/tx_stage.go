@@ -572,7 +572,7 @@ func (d *database) openTxStage(path string) (stage *txStage, committed bool, err
 	if err != nil {
 		return nil, false, err
 	}
-	sp := &txSpill{path: path, file: file, keep: true}
+	sp := &txSpill{path: path, file: file, keep: true, reopened: true}
 	defer func() {
 		if stage == nil {
 			_ = sp.close()
@@ -869,8 +869,9 @@ func (d *database) applyStageLocked(s *txStage) error {
 	return nil
 }
 
-// stageEntry returns entry i for apply after checking it against its region
-// and its checksum. key and doc point into the mapping.
+// stageEntry returns entry i for apply after checking it against its region,
+// and, for a stage reopened by recovery, against its checksum. key and doc
+// point into the mapping.
 func (w *txSpillSet) stageEntry(i uint64) (key, doc []byte, remove, existed bool, err error) {
 	e := w.entry(i)
 	if e.region >= uint64(len(w.data)) {
@@ -884,7 +885,7 @@ func (w *txSpillSet) stageEntry(i uint64) (key, doc []byte, remove, existed bool
 	}
 	key, doc = mem[e.off:keyEnd:keyEnd], mem[keyEnd:docEnd:docEnd]
 	w.sp.touch(uint64(e.keyLen) + e.docLen)
-	if w.spillImageSum(byteview.String(key), doc, e.flags) != e.sum {
+	if w.sp.reopened && w.spillImageSum(byteview.String(key), doc, e.flags) != e.sum {
 		return nil, nil, false, false, fmt.Errorf("%w: entry %d checksum", errStagedCommitCorrupt, i)
 	}
 	return key, doc, e.flags&txSpillFlagRemove != 0, e.flags&txSpillFlagExisted != 0, nil

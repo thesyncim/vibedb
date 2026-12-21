@@ -112,6 +112,11 @@ type txSpill struct {
 	// keep is set once the file is a committed stage: closing it then
 	// leaves the file for apply or recovery to remove.
 	keep bool
+	// reopened is set for a stage mapped from disk by recovery: its entries
+	// are checked against the checksums sealed when they were written. A
+	// live commit applies the images this process wrote and sealed, so it
+	// never re-reads them to check.
+	reopened bool
 }
 
 func txSpillPath(catalog string) string {
