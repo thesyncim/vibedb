@@ -293,7 +293,7 @@ func TestImageSplitLateAcknowledgement(t *testing.T) {
 	s.Acknowledge(cut)
 	d = d[:0]
 	next, err := s.Append(&d, r, "items", cut, replica, TxnMarkerHeader{})
-	if err != nil || next.Generation != replica.Generation+3 || next.Sequence != cut.Sequence+3 || len(s.windows) != 2 || s.windows[0].start != cut.Offset {
+	if err != nil || next.Generation != replica.Generation+3 || next.Sequence != cut.Sequence+3 || len(s.windows) != 2 || uint64(s.windows[0].start) != cut.Offset {
 		t.Fatal(next, err, s.windows)
 	}
 	s.windows[1].base++
@@ -360,7 +360,7 @@ func TestImageSplitRetentionBudget(t *testing.T) {
 				}
 				return
 			}
-			if s.file == nil || s.tail < splitRetentionBytes || cap(s.raw)+cap(s.windows)*48 > splitRetentionBytes {
+			if s.file == nil || s.tail < splitRetentionBytes || cap(s.raw)+cap(s.windows)*splitWindowBytes > splitRetentionBytes {
 				t.Fatal("spill budget", s.tail, cap(s.raw))
 			}
 			f := s.file
@@ -510,7 +510,7 @@ func BenchmarkImageSplitReclaim(b *testing.B) {
 				// retain drops the in-memory prefix once the spill owns it.
 				s.dropRaw()
 				s.tail = prefix + n
-				s.windows[0] = splitWindow{base: 1, end: uint64(s.tail)}
+				s.windows[0] = splitWindow{base: 1, end: uint32(s.tail)}
 				b.StartTimer()
 				s.Acknowledge(p)
 				b.StopTimer()

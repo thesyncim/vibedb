@@ -10,29 +10,44 @@ import (
 func (s *ImageSplit) HasArchiveSpill() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.file != nil && !s.closed && s.startup
+	return !s.closed && s.startup && (s.file != nil || len(s.windows)*48+len(s.raw) > splitRetentionBytes)
 }
 
-// WriteArchiveSpill serializes the live interval of the scratch ring in
-// logical order. The caller publishes the temporary file only on success.
+// WriteArchiveSpill streams both disk-backed history and in-memory
+// history whose expanded VSP1 descriptors exceed the inline archive limit.
 func (s *ImageSplit) WriteArchiveSpill(f *os.File, h RecoveryJournalHeader, buf []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file == nil || s.tail <= s.head || s.tail-s.head > splitSpillBytes || len(buf) == 0 || !s.archiveReady(h) {
+	if len(buf) < archiveHeader || len(s.windows) > maxArchiveWindows || !s.archiveReady(h) {
 		return ErrJournalGap
 	}
-	prefix := s.archivePrefix(buf[:0], h, s.windows)
-	if len(prefix) == 0 || len(prefix) > archiveHeader+splitRetentionBytes {
+	n := len(s.raw)
+	if s.file != nil {
+		n = s.tail - s.head
+	}
+	if n < 0 || n > splitSpillBytes {
 		return ErrJournalGap
 	}
-	return writeArchiveRange(s, f, prefix, buf, s.tail-s.head)
+	prefix := s.archiveHeader(buf[:0], h, len(s.windows))
+	return writeArchiveRange(s, f, prefix, buf, n, s.windows)
 }
 
-func writeArchiveRange[W io.Writer](s *ImageSplit, f W, prefix, buf []byte, n int) error {
+func writeArchiveRange[W io.Writer](s *ImageSplit, f W, prefix, buf []byte, n int, windows []splitWindow) error {
 	digest := sha256.New()
 	digest.Write(prefix)
 	if _, err := f.Write(prefix); err != nil {
 		return err
+	}
+	// The prefix has already been consumed. Reuse its buffer for complete
+	// descriptors, then for payload reads and the digest.
+	for len(windows) > 0 {
+		count := min(len(windows), len(buf)/48)
+		chunk := appendArchiveWindows(buf[:0], windows[:count])
+		digest.Write(chunk)
+		if _, err := f.Write(chunk); err != nil {
+			return err
+		}
+		windows = windows[count:]
 	}
 	if s.file == nil {
 		if n > len(s.raw) {

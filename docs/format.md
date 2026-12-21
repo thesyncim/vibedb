@@ -526,7 +526,11 @@ Across all frames the record budget is 512 MiB per table. Each descriptor
 still names a range within one journal window of at most 45,043 sectors
 of 512 bytes. Older readers can require a new seed for larger archives.
 Readers stream archives larger than 1 MiB plus the 152-byte envelope
-to scratch, with at most 20,480 descriptors in a streamed chain.
+to scratch, with at most 30,720 descriptors in a streamed chain.
+The on-disk fields are unchanged. Before narrowing physical offsets
+in memory, readers check the journal capacity and verify that the
+generation difference equals the next sequence minus one minus the
+base sequence. Mirror offsets are independent and remain 64-bit.
 
 A partial final frame cannot authorize replay. The publisher must match
 the checkpoint, validate record sequences and generations, and reconstruct

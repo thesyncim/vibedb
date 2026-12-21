@@ -806,6 +806,27 @@ when at most two boundaries survive. A replay pin defers both operations.
 
 These figures describe reachable boundary storage per table. They exclude
 journal bytes, pool capacity, and the cost of building the backlog.
-The limit of 20,480 simultaneous boundaries is unchanged. The regression
+At that revision the limit was 20,480 simultaneous boundaries. The regression
 test disables temporary storage and checks that the next 128 KiB burst
 stays in memory.
+
+### More boundaries in the same budget
+
+The live tracker now uses 32 bytes per boundary, down from 48. A physical
+journal offset fits in 32 bits. The reader validates both offsets before
+conversion and checks that sequence and generation advanced together.
+That lets the tracker reconstruct the base sequence when writing an
+archive. The durable descriptor still occupies 48 bytes.
+
+With 64 KiB reserved for records, 1 MiB now holds 30,720 boundaries per
+table, up from 20,480. A larger pending chain can still require a new
+seed. A full restart test streams the descriptors and journal payload
+through a 257-byte write buffer, restores the chain, checks the proof
+and compares the replayed records byte for byte. It also checks that a
+missing checksum byte prevents acceptance.
+
+On the M4 Max, 100 iterations of `BenchmarkSplitBacklogCatchup` retained
+64 bytes per table after catch-up and reported 0 B/op and 0 allocs/op.
+That benchmark reuses the full backlog. In the separate small
+`BenchmarkImageSplitArchive` fixture, encoding into a reusable buffer
+reported 0 B/op. Restoring a fresh tracker took 384 B and one allocation.

@@ -222,7 +222,7 @@ func TestImageRecoverFoldOwnership(t *testing.T) {
 	}
 	old.Close()
 	other.Close()
-	if len(current.windows) != 1 || current.windows[0].start != p.Offset || !bytes.Equal(current.raw, expected) {
+	if len(current.windows) != 1 || uint64(current.windows[0].start) != p.Offset || !bytes.Equal(current.raw, expected) {
 		t.Fatal("publisher storage aliased")
 	}
 }

@@ -406,7 +406,7 @@ func TestWrappedSpillAcknowledgement(t *testing.T) {
 	if err := readImageSpill(s.file, before, int64(s.tail-n)); err != nil {
 		t.Fatal(err)
 	}
-	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: w.base}, Offset: w.start})
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: w.base}, Offset: uint64(w.start)})
 	if s.file == nil || s.head >= splitSpillBytes || s.tail-s.head != n {
 		t.Fatal(s.head, s.tail, n)
 	}
@@ -415,7 +415,7 @@ func TestWrappedSpillAcknowledgement(t *testing.T) {
 		t.Fatal("suffix changed", err)
 	}
 	last := s.windows[len(s.windows)-1]
-	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: last.base}, Offset: last.end - 512})
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: last.base}, Offset: uint64(last.end) - 512})
 	if s.file != nil || !bytes.Equal(s.raw, before[n-512:]) {
 		t.Fatal("lost final sector")
 	}

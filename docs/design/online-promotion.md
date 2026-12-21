@@ -77,6 +77,10 @@ reconnect. By default all three voters run on the candidate host. You can
   shrinks to two slots. A pinned replay defers this until release.
   The next burst can use the recovered memory before spilling again.
   Closing the cursor releases any remaining spill.
+  Each table can retain up to 30,720 split or checkpoint boundaries.
+  This limit applies even when the record payload is small. A restart
+  can temporarily use another 1.41 MiB for a full set of archive
+  descriptors, plus decoding and transfer buffers.
   Allow up to 512 MiB of temporary disk per spilling table. Frame
   buffers and the SQL writer use additional memory.
 - A missing or damaged scratch file forces a fresh image. Local commits

@@ -86,7 +86,7 @@ func (s *ImageSplit) writeArchiveWindow(fd FDWriter, h RecoveryJournalHeader, si
 		if _, err := fd.Write(block[:next-size]); err != nil {
 			return 0
 		}
-	} else if writeArchiveRange(s, fd, prefix, block[:], n) != nil {
+	} else if writeArchiveRange(s, fd, prefix, block[:], n, nil) != nil {
 		return 0
 	}
 	return next

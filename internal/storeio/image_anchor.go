@@ -310,15 +310,15 @@ func (s *ImageSplit) verifyRetained(from, end RecoveryPosition, proof [32]byte, 
 	var at uint64
 	for i, w := range s.windows {
 		if i > 0 {
-			if w.baseSequence != seq-1 || w.start != 0 || w.base < gen || w.base-gen > 1 {
+			if w.baseSequence() != seq-1 || w.start != 0 || w.base < gen || w.base-gen > 1 {
 				return false
 			}
 			gen = w.base
 		}
-		if w.end < w.start || w.end-w.start > stream.capacity-at {
+		if w.end < w.start || uint64(w.end-w.start) > stream.capacity-at {
 			return false
 		}
-		stop := at + w.end - w.start
+		stop := at + uint64(w.end-w.start)
 		for at < stop {
 			raw, err := stream.imageRecord(at, from.Header.SectorSize, int64(s.head))
 			if err != nil || uint64(len(raw)) > stop-at {

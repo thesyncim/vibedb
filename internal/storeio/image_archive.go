@@ -12,7 +12,7 @@ import (
 const SplitArchiveLimit = splitRetentionBytes + archiveHeader + sha256.Size
 
 // SplitArchiveFileLimit also accommodates a complete scratch ring.
-const maxArchiveWindows = (splitRetentionBytes - imageblock.Size) / 48
+const maxArchiveWindows = (splitRetentionBytes - imageblock.Size) / splitWindowBytes
 const SplitArchiveFileLimit = splitSpillBytes + maxArchiveWindows*(archiveHeader+48+sha256.Size)
 const archiveHeader = 120
 
@@ -43,17 +43,25 @@ func (s *ImageSplit) archiveReady(h RecoveryJournalHeader) bool {
 }
 
 func (s *ImageSplit) archivePrefix(dst []byte, h RecoveryJournalHeader, windows []splitWindow) []byte {
+	return appendArchiveWindows(s.archiveHeader(dst, h, len(windows)), windows)
+}
+
+func (s *ImageSplit) archiveHeader(dst []byte, h RecoveryJournalHeader, count int) []byte {
 	s.archive.Store(1)
 	dst = append(dst[:0], "VSP1"...)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(windows)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(count))
 	dst = append(dst, s.parked[:]...)
 	dst = append(dst, h.StoreID[:]...)
 	dst = append(dst, h.JournalID[:]...)
 	dst = binary.LittleEndian.AppendUint64(dst, h.BaseGeneration)
 	dst = binary.LittleEndian.AppendUint64(dst, h.BaseSequence)
 	dst = append(dst, h.ImageProof[:]...)
+	return dst
+}
+
+func appendArchiveWindows(dst []byte, windows []splitWindow) []byte {
 	for _, w := range windows {
-		for _, v := range [...]uint64{w.base, w.baseSequence, w.start, w.end, w.generation, w.sequence} {
+		for _, v := range [...]uint64{w.base, w.baseSequence(), uint64(w.start), uint64(w.end), w.generation, w.sequence} {
 			dst = binary.LittleEndian.AppendUint64(dst, v)
 		}
 	}
@@ -129,15 +137,12 @@ func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, 
 	for i := range windows {
 		p := raw[archiveHeader+i*48:]
 		u := binary.LittleEndian.Uint64
-		w := splitWindow{u(p), u(p[8:]), u(p[16:]), u(p[24:]), u(p[32:]), u(p[40:])}
-		if w.start > w.end || w.end > RecoveryJournalMaxCapacityBytes || w.end-w.start > left ||
-			w.start%uint64(h.SectorSize) != 0 || w.end%uint64(h.SectorSize) != 0 ||
-			w.base == 0 || w.base >= h.BaseGeneration || w.sequence == 0 || w.sequence-1 > h.BaseSequence ||
-			w.generation < w.base || w.generation > h.BaseGeneration || w.sequence <= w.baseSequence ||
-			w.sequence-1-w.baseSequence != w.generation-w.base {
+		w, ok := splitBoundary(u(p), u(p[8:]), u(p[16:]), u(p[24:]), u(p[32:]), u(p[40:]))
+		if !ok || uint64(w.end-w.start) > left || w.start%h.SectorSize != 0 || w.end%h.SectorSize != 0 ||
+			w.base == 0 || w.base >= h.BaseGeneration || w.sequence-1 > h.BaseSequence || w.generation > h.BaseGeneration {
 			return false
 		}
-		left -= w.end - w.start
+		left -= uint64(w.end - w.start)
 		windows[i] = w
 	}
 	if left != 0 || windows[count-1].sequence-1 != h.BaseSequence {
@@ -150,7 +155,7 @@ func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, 
 	s.anchor = imageAnchor{position: h.windowStart(), proof: h.ImageProof}
 	s.startup = true
 	s.archive.Store(1)
-	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: windows[0].base}, Offset: windows[0].start})
+	s.Acknowledge(RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: windows[0].base}, Offset: uint64(windows[0].start)})
 	s.reclaimable.Store(true)
 	return true
 }

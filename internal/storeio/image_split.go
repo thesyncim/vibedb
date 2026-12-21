@@ -12,7 +12,7 @@ import (
 )
 
 const splitRetentionBytes = 1 << 20
-const splitWindowBytes = 6 * 8
+const splitWindowBytes = 3*8 + 2*4
 
 // Only shrink after a large backlog. Small bursts should not cause repeated
 // growth and reclamation on every rotation.
@@ -130,9 +130,21 @@ type ImageSplit struct {
 }
 
 type splitWindow struct {
-	base, baseSequence   uint64
-	start, end           uint64 // physical record offsets within this window
-	generation, sequence uint64 // position immediately before the split
+	base, generation, sequence uint64
+	start, end                 uint32 // physical journal offsets only, never translated mirror offsets
+}
+
+// Each record advances generation and sequence together. Check this identity
+// at both admission points before discarding the redundant base sequence.
+func (w splitWindow) baseSequence() uint64 {
+	return w.sequence - 1 - (w.generation - w.base)
+}
+
+func splitBoundary(base, baseSeq, start, end, gen, seq uint64) (splitWindow, bool) {
+	if start > end || end > RecoveryJournalMaxCapacityBytes || gen < base || seq <= baseSeq || seq-1-baseSeq != gen-base {
+		return splitWindow{}, false
+	}
+	return splitWindow{base: base, generation: gen, sequence: seq, start: uint32(start), end: uint32(end)}, true
 }
 
 // Acknowledge publishes a coherent (base generation, offset) pair even
@@ -271,7 +283,8 @@ func (s *ImageSplit) saveWindow(file *os.File, start uint64, p RecoveryPosition,
 }
 
 func (s *ImageSplit) saveScannedWindow(file *os.File, start uint64, p RecoveryPosition, through uint64, scanned []byte) bool {
-	if start > p.Offset {
+	w, ok := splitBoundary(p.Header.BaseGeneration, p.Header.BaseSequence, start, p.Offset, p.Generation, p.Sequence)
+	if !ok {
 		return false
 	}
 	if cap(s.windows) == 0 {
@@ -296,10 +309,7 @@ func (s *ImageSplit) saveScannedWindow(file *os.File, start uint64, p RecoveryPo
 		s.reclaimable.Store(true)
 	}
 	s.through = through
-	s.windows = append(s.windows, splitWindow{
-		base: p.Header.BaseGeneration, baseSequence: p.Header.BaseSequence,
-		start: start, end: p.Offset, generation: p.Generation, sequence: p.Sequence,
-	})
+	s.windows = append(s.windows, w)
 	return true
 }
 
@@ -469,12 +479,12 @@ func (s *ImageSplit) trim(base, offset uint64) {
 	skip := 0
 	for i, w := range s.windows {
 		if w.base == base {
-			if offset < w.start || offset > w.end {
+			if offset < uint64(w.start) || offset > uint64(w.end) {
 				return
 			}
-			skip += int(offset - w.start)
+			skip += int(offset - uint64(w.start))
 			s.keepWindows(i)
-			s.windows[0].start = offset
+			s.windows[0].start = uint32(offset)
 			if s.file != nil {
 				s.head += skip
 				if s.head >= splitSpillBytes {
@@ -561,7 +571,7 @@ func (s *ImageSplit) retainedLocked(p, end RecoveryPosition) (int, bool) {
 	}
 	s.trim(p.Header.BaseGeneration, p.Offset)
 	w := s.windows
-	if len(w) == 0 || w[0].start != p.Offset || w[0].base != p.Header.BaseGeneration || w[0].baseSequence != p.Header.BaseSequence || w[len(w)-1].sequence != end.Header.BaseSequence+1 {
+	if len(w) == 0 || uint64(w[0].start) != p.Offset || w[0].base != p.Header.BaseGeneration || w[0].baseSequence() != p.Header.BaseSequence || w[len(w)-1].sequence != end.Header.BaseSequence+1 {
 		return 0, false
 	}
 	if s.file != nil {
@@ -730,7 +740,7 @@ func (s *ImageSplit) appendWindow(d *ImageDelta, r *RecoveryJournal, name string
 	}
 	at := 0
 	for i, w := range windows {
-		if i > 0 && (w.base != p.Generation || w.baseSequence+1 != dst.Sequence || w.start != 0) {
+		if i > 0 && (w.base != p.Generation || w.baseSequence()+1 != dst.Sequence || w.start != 0) {
 			return dst, ErrJournalGap
 		}
 		stop := at + int(w.end-w.start)

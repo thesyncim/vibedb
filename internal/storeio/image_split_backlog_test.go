@@ -1,6 +1,9 @@
 package storeio
 
 import (
+	"os"
+	"runtime"
+	"slices"
 	"testing"
 	"unsafe"
 )
@@ -107,5 +110,89 @@ func TestSplitBacklogPinnedRelease(t *testing.T) {
 	pin.Release()
 	if cap(s.windows) > len(firstWindows{}) || s.file != nil {
 		t.Fatal("retained history after release")
+	}
+}
+
+func TestSplitBacklogStreamedArchive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unlink of open files")
+	}
+	var s, restored ImageSplit
+	defer s.Close()
+	defer restored.Close()
+	if unsafe.Sizeof(splitWindow{}) != splitWindowBytes || maxArchiveWindows != 30720 {
+		t.Fatal("unexpected boundary budget")
+	}
+	source, from, records := imageBatchFixture(t, 1)
+	end := source.Position()
+	if !s.saveWindow(source.file, 0, end, end.Generation+1) {
+		t.Fatal("initial records")
+	}
+	h := end.Header
+	h.BaseGeneration = end.Generation + 1
+	h.BaseSequence = end.Sequence - 1
+	for i := 1; i < maxArchiveWindows; i++ {
+		if !s.saveWindow(nil, 0, h.windowStart(), h.BaseGeneration+1) {
+			t.Fatal("rotation", i)
+		}
+		h.BaseGeneration++
+	}
+	_, proof, ok := source.ImagePrefix(end)
+	if !ok {
+		t.Fatal("source proof")
+	}
+	h.ImageProof = proof
+	key := [32]byte{2}
+	s.confirmed = h.BaseGeneration
+	s.anchor.proof = h.ImageProof
+	s.startup = true
+	if !s.Park(key) || s.AppendSplitArchive(nil, h) != nil || !s.HasArchiveSpill() {
+		t.Fatal("expected streaming archive")
+	}
+	f, err := os.CreateTemp(t.TempDir(), "history")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var buf [257]byte
+	if err = s.WriteArchiveSpill(f, h, buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() != int64(archiveHeader+48*maxArchiveWindows+len(records)+32) {
+		t.Fatal(st.Size())
+	}
+	r := &RecoveryJournal{file: source.file, header: h, nextSequence: h.BaseSequence + 1}
+	if ok, current := restored.RestoreArchiveChain(f, nil, int(st.Size()), r, key, 1, 0); !ok || !current || !slices.Equal(s.windows, restored.windows) {
+		t.Fatal("failed large restart", ok, current)
+	}
+	if !restored.verifyRetained(from, r.Position(), from.imageProof([32]byte{}), h.BaseSequence, h.ImageProof, make([]byte, 64<<10)) {
+		t.Fatal("lost proof")
+	}
+	var delta ImageDelta
+	next, err := restored.Append(&delta, r, "items", from, from, TxnMarkerHeader{})
+	if err != nil || next != end {
+		t.Fatal("replay", next, end, err)
+	}
+	_, _, _, data, err := delta.Take()
+	if err != nil || !slices.Equal(data, records) {
+		t.Fatal("journal payload changed", err)
+	}
+	if err = f.Truncate(st.Size() - 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := SplitArchiveFileBase(f, int(st.Size()-1), h); ok {
+		t.Fatal("accepted torn archive")
+	}
+}
+
+func TestSplitBoundaryValidation(t *testing.T) {
+	for _, args := range [][6]uint64{{1, 1, 0, 1 << 32, 2, 3}, {1, 1, 1 << 32, 1 << 32, 1, 2}, {1, 1, 0, 0, 2, 2}, {1, 1, 0, 0, 0, 1}, {1, 1, 0, 0, 1, 0}} {
+		if _, ok := splitBoundary(args[0], args[1], args[2], args[3], args[4], args[5]); ok {
+			t.Fatal("accepted invalid boundary", args)
+		}
 	}
 }

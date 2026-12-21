@@ -34,7 +34,7 @@ func BenchmarkSplitReleasePhases(b *testing.B) {
 		}
 		s.dropRaw()
 		s.tail = prefix + len(data)
-		s.windows[0] = splitWindow{base: 1, end: uint64(s.tail)}
+		s.windows[0] = splitWindow{base: 1, end: uint32(s.tail)}
 		start := time.Now()
 		s.mu.Lock()
 		detached := s.reclaim(1<<16 | prefix/RecoveryJournalMinSectorSize)
