@@ -15,7 +15,7 @@ import (
 // Leaf capacity is a normal handoff to split planning. Keep both error
 // identities and the buffered context without formatting each split.
 var (
-	errPrimaryLeafCapacity  = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
+	errPrimaryLeafCapacity = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
 	// errUnstampedPutIntoStampedLeaf refuses a point Put into a leaf of
 	// versioned rows: the row would lose its version. Versioned rows are
 	// written with WriteBatch.PutStamped or Table.PutStamped.
