@@ -475,7 +475,7 @@ func loadOrCreateRequest(ctx context.Context, mode, path string, wire *qualifica
 				grant.InstallationID == installation && grant.IssuerEpoch == 1 && grant.LaneOrdinal == 0 &&
 				len(grant.GrantDigest) == 64 {
 				request, marshalErr := vibejson.Marshal(&execBatchRequest{Op: "exec_batch",
-					RequestID: "91000000000000000000000000000000", InstallationID: installation,
+					RequestID: qualifyRequestID(), InstallationID: installation,
 					IssuerEpoch: 1, LaneOrdinal: 0, GrantDigest: grant.GrantDigest, IssuerSequence: 1,
 					Class: "interactive", Statements: []qualifyStatement{{SQL: "INSERT INTO documents VALUES (?)",
 						Params: []qualifyParam{{Kind: "document", Text: `{"id":"kind-proof"}`}}}}})
@@ -630,4 +630,10 @@ func writeExclusive(path string, raw []byte) error {
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	return errors.Join(writeErr, syncErr, closeErr)
+}
+
+// qualifyRequestID returns a request ID whose first eight bytes are the begin
+// wall, stamped once: the request is written to disk and replayed verbatim.
+func qualifyRequestID() string {
+	return fmt.Sprintf("%016x9100000000000000", time.Now().UnixNano())
 }

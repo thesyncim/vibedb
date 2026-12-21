@@ -307,8 +307,7 @@ func (m *Machine) transactionCreationBelowFloor(
 	if !fence && !creation {
 		return 0, false
 	}
-	if command.Operation == distributedtxn.ReplicatedApplySingleTarget && command.BeginWall == 0 ||
-		command.BeginWall >= m.state.TransactionReclaimFloor {
+	if command.BeginWall >= m.state.TransactionReclaimFloor {
 		return 0, false
 	}
 	if fence {

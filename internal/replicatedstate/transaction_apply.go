@@ -335,19 +335,16 @@ const ResultTransactionReclaimed uint32 = 22
 // transactionBeginBelowFloor reports that a command that would create a
 // control carries a begin wall below the group's reclaim floor.
 //
-// An issuer-lane direct apply carries begin wall zero and is exempt: its
-// command bytes are rebuilt from the request key alone, which holds no time,
-// so it has no durable begin to carry. Its lane control dedupes retries while
-// retained; a retry that arrives after the lane control was reclaimed is not
-// fenced (see TestReclaimFloorLaneReplayAfterReclaim).
+// Every creation carries a begin, an issuer-lane direct apply included: its
+// begin is stamped into the request ID when the request is first issued, so
+// a lane retry that outlives its lane control's retention is refused here
+// rather than applied a second time. A lane control keeps the largest begin
+// applied through it, so reclaiming it fences every request it served.
 //
 // A begin wall is a gateway's clock reading and is compared only with other
 // begin walls: the group's own entry clock plays no part, so a group whose
 // clock lags refuses nothing an honest gateway sends.
 func transactionBeginBelowFloor(control distributedtxn.ReplicatedCommand, state State) bool {
-	if control.Operation == distributedtxn.ReplicatedApplySingleTarget && control.BeginWall == 0 {
-		return false
-	}
 	return control.BeginWall < state.TransactionReclaimFloor
 }
 

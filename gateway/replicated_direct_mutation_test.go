@@ -122,7 +122,7 @@ func TestReplicatedDirectMutationDiscoversStillServingRetiringSource(t *testing.
 	request := ReplicatedDirectMutation{
 		Key: requestledger.RequestKey{
 			Scope: requestledger.ScopeAuthenticated, TenantDigest: requestledger.Digest(sha256.Sum256([]byte("transition"))),
-			Principal: requestledger.PrincipalID{0x81}, Request: requestledger.RequestID{0x82},
+			Principal: requestledger.PrincipalID{0x81}, Request: requestledger.RequestID{0x42},
 			IssuerEpoch: 1, IssuerSequence: 1, IssuerLane: requestledger.IssuerLane{0x83},
 		},
 		RequestDigest: replication.Digest{0x84}, Tenant: []byte("transition"),
@@ -412,7 +412,7 @@ func TestReplicatedDirectMutationPropagatesRetainedIntentBusy(t *testing.T) {
 	key := requestledger.RequestKey{
 		Scope:        requestledger.ScopeAuthenticated,
 		TenantDigest: requestledger.Digest(sha256.Sum256(tenant)),
-		Principal:    requestledger.PrincipalID{0xa1}, Request: requestledger.RequestID{0xa2},
+		Principal:    requestledger.PrincipalID{0xa1}, Request: requestledger.RequestID{0x22},
 		IssuerEpoch: 7, IssuerSequence: 1, IssuerLane: requestledger.IssuerLane{0xa3},
 	}
 	request := ReplicatedDirectMutation{

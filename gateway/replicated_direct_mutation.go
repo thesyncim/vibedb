@@ -21,8 +21,10 @@ const directMutationFingerprintDomain = "vibedb/direct-mutation/fingerprint\x00"
 
 // ReplicatedDirectMutation is the single-group write contract. The caller has
 // already routed and lowered its complete logical operation to canonical native
-// relation batches. RequestKey carries a serialized issuer-lane sequence;
-// RequestDigest binds that sequence to the exact caller request.
+// relation batches. RequestKey carries a serialized issuer-lane sequence and,
+// in its request ID, the begin wall stamped when the request was first issued
+// (see requestledger.RequestID); RequestDigest binds that sequence to the
+// exact caller request.
 type ReplicatedDirectMutation struct {
 	Key           requestledger.RequestKey
 	RequestDigest replication.Digest
@@ -44,7 +46,17 @@ type ReplicatedDirectMutationResult struct {
 	ResultCode   uint32
 	Retries      int
 	Duplicate    bool
+	// ReclaimFloor is the group's reclaim floor when it refused the request
+	// with ResultTransactionReclaimed, and zero otherwise.
+	ReclaimFloor int64
 }
+
+// ErrReplicatedRequestReclaimed reports that a group refused an issuer-lane
+// request because its begin is below the group's reclaim floor. Joined with
+// ErrReplicatedTransactionConflict the refusal is definite and the work may be
+// reissued under a new request ID; joined with ErrCommitOutcomeUnknown an
+// earlier attempt may have applied.
+var ErrReplicatedRequestReclaimed = errors.New("gateway: issuer-lane request begins below the group's reclaim floor")
 
 const (
 	directMutationFingerprintHeaderBytes = len(directMutationFingerprintDomain) + sha256.Size + sha256.Size
@@ -139,6 +151,26 @@ func (executor *ReplicatedExecutor) directMutate(
 		return ReplicatedDirectMutationResult{}, err
 	}
 	code, completion, err := durableDistributedCompletion(command, control, proposal.Completion)
+	if err == nil && code == replicatedstate.ResultTransactionReclaimed {
+		// The request's begin is below the group's reclaim floor, so the group
+		// refused it and wrote nothing. The next request this process issues
+		// begins at or above that floor.
+		observeRequestReclaimFloor(completion.Timestamp.WallTime)
+		result := ReplicatedDirectMutationResult{
+			ID: control.ID, Applied: proposal.Outcome.CompletionAppliedSequence,
+			Commit: proposal.State.Commit, Checkpoint: proposal.State.CheckpointApplied,
+			ResultCode: code, Retries: proposal.Retries, ReclaimFloor: completion.Timestamp.WallTime,
+		}
+		if priorUnknown || proposal.Retries > 0 {
+			// An earlier attempt of this request may have applied and had its
+			// lane control reclaimed since: the outcome is unknown, and the
+			// request must not be reissued under a new identity.
+			return result, errors.Join(ErrReplicatedRequestReclaimed, ErrCommitOutcomeUnknown)
+		}
+		// The only attempt was refused: nothing applied, and the caller may
+		// reissue the work under a new request ID.
+		return result, errors.Join(ErrReplicatedRequestReclaimed, ErrReplicatedTransactionConflict)
+	}
 	revisionMatches := completion.Revision == request.Key.IssuerSequence
 	if code == replicatedstate.ResultTransactionConflict {
 		revisionMatches = completion.Revision >= request.Key.IssuerSequence
@@ -189,6 +221,7 @@ func appendReplicatedDirectMutationCommandPrepared(
 	target := request.Target
 	if !request.Key.Valid() || request.Key.IssuerEpoch == 0 ||
 		request.Key.IssuerSequence == 0 || request.Key.IssuerLane == (requestledger.IssuerLane{}) ||
+		request.Key.Request.BeginWall() <= 0 ||
 		request.RequestDigest == (replication.Digest{}) ||
 		len(request.Tenant) == 0 || len(request.Tenant) > replication.MaxIdentityBytes ||
 		requestledger.Digest(sha256.Sum256(request.Tenant)) != request.Key.TenantDigest ||
@@ -219,6 +252,9 @@ func appendReplicatedDirectMutationCommandPrepared(
 		Role:      distributedtxn.ReplicatedRoleTarget,
 		Operation: distributedtxn.ReplicatedApplySingleTarget,
 		ID:        id, ExpectedRevision: request.Key.IssuerSequence,
+		// The begin was stamped into the request ID at first issue, so every
+		// rebuild of this request carries the same begin.
+		BeginWall:          request.Key.Request.BeginWall(),
 		PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 		ControllerEpoch:    request.Key.IssuerEpoch,
 		ExecutionPinDigest: directMutationAuthorityDigest(requestledger.Digest(laneHome)),

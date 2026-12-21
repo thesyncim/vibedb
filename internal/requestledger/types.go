@@ -54,7 +54,29 @@ const (
 )
 
 type PrincipalID [16]byte
+// RequestID is the caller's request nonce. An issuer-lane request ID is time
+// ordered: its first eight bytes are the issuer's begin wall, nanoseconds
+// since the Unix epoch, big-endian, stamped once when the request is first
+// issued; the remaining eight bytes are caller entropy. Because the begin is
+// part of the identity, every retry, replan, and restart of the request
+// rebuilds byte-identical commands, and a group whose reclaim floor has
+// passed the begin can refuse a retry that outlived its lane control.
 type RequestID [16]byte
+
+// RequestIDBeginBytes is the begin-wall prefix of an issuer-lane RequestID.
+const RequestIDBeginBytes = 8
+
+// BeginWall returns the begin wall stamped into an issuer-lane request ID. It
+// is positive for a well-formed ID; zero or negative means no valid begin.
+func (id RequestID) BeginWall() int64 {
+	return int64(binary.BigEndian.Uint64(id[:RequestIDBeginBytes]))
+}
+
+// StampRequestIDBegin writes beginWall into the begin prefix of id and leaves
+// its entropy bytes as they are.
+func StampRequestIDBegin(id *RequestID, beginWall int64) {
+	binary.BigEndian.PutUint64(id[:RequestIDBeginBytes], uint64(beginWall))
+}
 
 // PinID is the compact request-ledger label used in lifecycle rows. It is not
 // executionpin.PinID: the latter is a full 32-byte identity derived from the
