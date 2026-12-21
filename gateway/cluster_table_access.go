@@ -1,0 +1,351 @@
+package gateway
+
+import (
+	"context"
+
+	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
+)
+
+// clusterTable reads and writes one table through a distributed transaction
+// under the table access contract. A contract key is the row's orderedkey
+// tuple, the same bytes the memory and file engines key rows by; the stored
+// cluster key is the table prefix followed by that tuple, so translating
+// between them is one prefix.
+//
+// Round trips are the cost that matters here. Get groups its keys by shard
+// and issues one batched read per shard, fanned out in parallel; a scan reads
+// each shard a page at a time with one key page and one batched value read
+// per page. Writes are staged in the transaction and travel at commit.
+type clusterTable struct {
+	txn    *distributedtxn.InteractiveTxn
+	prefix []byte // table, NUL, NUL
+
+	arity    int
+	bits     uint8
+	manifest *distribution.Manifest
+	shards   []distributedShardTarget
+
+	routeKey []byte
+
+	// Get scratch, kept across calls so a warmed Get allocates nothing.
+	rowArena []byte
+	rowEnds  []int
+	slots    []int // request index -> group slot
+	groups   []clusterGetGroup
+	getCtx   context.Context
+	readSlot func(int) // t.readGroup, bound once so fan-out never allocates
+
+	pages tablePages
+	scan  clusterScan
+}
+
+// clusterGetGroup is one shard's share of a Get.
+type clusterGetGroup struct {
+	group   uint64
+	idx     []int
+	keys    [][]byte
+	docs    [][]byte
+	found   []bool
+	err     error
+	scratch distributedtxn.ScanScratch
+}
+
+type clusterScan struct {
+	batch     tableaccess.RowBatch
+	batchRows int
+}
+
+var (
+	_ tableaccess.Reader = (*clusterTable)(nil)
+	_ tableaccess.Writer = (*clusterTable)(nil)
+)
+
+func newClusterTable(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table string) (*clusterTable, error) {
+	t := &clusterTable{}
+	t.readSlot = t.readGroup
+	if err := t.reset(txn, snap, table); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// reset points t at another transaction or catalog generation and keeps
+// its buffers.
+func (t *clusterTable) reset(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table string) error {
+	_, spec, manifest, ok := snap.plannerTableFor(table)
+	if !ok || manifest == nil {
+		return tableaccess.ErrUnknownTable
+	}
+	shards, err := tableShardsInto(snap, table, t.shards)
+	if err != nil {
+		return err
+	}
+	t.txn = txn
+	t.prefix = append(append(t.prefix[:0], table...), 0, 0)
+	t.arity, t.bits, t.manifest, t.shards = spec.Arity, spec.EffectiveBucketBits(), manifest, shards
+	return nil
+}
+
+// route maps a contract key to its shard group.
+func (t *clusterTable) route(key []byte) (uint64, error) {
+	point, err := pointForOrderedCompositeKey(key, t.arity, t.bits)
+	if err != nil {
+		return 0, err
+	}
+	target, ok := t.manifest.ResolvePointTarget(point)
+	if !ok {
+		return 0, &CatalogError{Reason: "primary key did not resolve to a shard"}
+	}
+	for i := range t.shards {
+		if t.shards[i].shard == target.Shard {
+			return t.shards[i].groupID, nil
+		}
+	}
+	return 0, &CatalogError{Reason: "primary key resolved to a shard outside the table"}
+}
+
+// rowKey builds the stored key of a contract key in a reused buffer.
+func (t *clusterTable) rowKey(key []byte) []byte {
+	t.routeKey = append(append(t.routeKey[:0], t.prefix...), key...)
+	return t.routeKey
+}
+
+func (t *clusterTable) Ordered() bool { return false }
+
+func (t *clusterTable) Get(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	for i := range t.groups {
+		g := &t.groups[i]
+		g.idx, g.keys = g.idx[:0], g.keys[:0]
+	}
+	active := 0
+	t.rowArena, t.rowEnds = t.rowArena[:0], t.rowEnds[:0]
+	t.slots = t.slots[:0]
+	for _, key := range keys {
+		group, err := t.route(key)
+		if err != nil {
+			return err
+		}
+		slot := -1
+		for j := 0; j < active; j++ {
+			if t.groups[j].group == group {
+				slot = j
+				break
+			}
+		}
+		if slot < 0 {
+			if active == len(t.groups) {
+				t.groups = append(t.groups, clusterGetGroup{})
+			}
+			slot = active
+			t.groups[slot].group = group
+			active++
+		}
+		t.rowArena = append(append(t.rowArena, t.prefix...), key...)
+		t.rowEnds = append(t.rowEnds, len(t.rowArena))
+		t.slots = append(t.slots, slot)
+	}
+	// The arena is stable now: slice the stored keys out of it.
+	start := 0
+	for i, end := range t.rowEnds {
+		g := &t.groups[t.slots[i]]
+		g.idx = append(g.idx, i)
+		g.keys = append(g.keys, t.rowArena[start:end:end])
+		start = end
+	}
+	groups := t.groups[:active]
+	t.getCtx = ctx
+	if active == 1 {
+		t.readGroup(0)
+	} else {
+		distributedtxn.VisitParticipants(active, t.readSlot)
+	}
+	t.getCtx = nil
+	for i := range groups {
+		if err := groups[i].err; err != nil {
+			return wrapDistributedTxError(err)
+		}
+	}
+	// Rows go back in request order.
+	for i := range keys {
+		g := &groups[t.slots[i]]
+		at := g.position(i)
+		found[i] = g.found[at]
+		if found[i] {
+			dst.Append(keys[i], g.docs[at])
+		}
+	}
+	return nil
+}
+
+// readGroup issues group slot i's one batched read.
+func (t *clusterTable) readGroup(i int) {
+	g := &t.groups[i]
+	g.docs, g.found, g.err = t.txn.ReadBatchInto(t.getCtx, g.group, g.keys, &g.scratch)
+}
+
+// position finds request index i among the group's keys. Requests arrive in
+// increasing index order, so a moving cursor would do; the group sizes are
+// small enough that a scan from the last hit is as fast.
+func (g *clusterGetGroup) position(i int) int {
+	lo, hi := 0, len(g.idx)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if g.idx[mid] < i {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// Scan reads every shard of the table a page at a time. A page's documents
+// are lent to the sink, so a row is copied only when the sink keeps it.
+func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, batchRows int, sink tableaccess.Sink) error {
+	if batchRows <= 0 {
+		batchRows = tableaccess.DefaultBatchRows
+	}
+	p := &t.pages
+	p.txn = t.txn
+	p.prefix = append(p.prefix[:0], t.prefix[:len(t.prefix)-1]...)
+	p.shards = t.shards // next only reslices it
+	p.cursor.Reset()
+	if p.scratch == nil {
+		p.scratch = scanScratchPool.Get().(*distributedtxn.ScanScratch)
+	}
+	defer p.close()
+	b := &t.scan.batch
+	b.Reset()
+	defer b.Reset()
+	for {
+		ok, err := p.next(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		for i := range p.keys {
+			key, doc, live := p.row(i)
+			if !live || len(key) < len(t.prefix) || key[len(t.prefix)-1] != 0 {
+				continue
+			}
+			key = key[len(t.prefix):]
+			if !span.Contains(key) {
+				continue
+			}
+			tableaccess.AppendBorrowed(b, key, doc)
+			if b.Len() >= batchRows {
+				if err := t.flush(ctx, sink); err != nil {
+					return stopped(err)
+				}
+			}
+		}
+		// The page's rows are borrowed only until the next page.
+		if b.Len() > 0 {
+			if err := t.flush(ctx, sink); err != nil {
+				return stopped(err)
+			}
+		}
+	}
+	return nil
+}
+
+func (t *clusterTable) flush(ctx context.Context, sink tableaccess.Sink) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := sink(&t.scan.batch)
+	t.scan.batch.Reset()
+	return err
+}
+
+func stopped(err error) error {
+	if err == tableaccess.ErrStop {
+		return nil
+	}
+	return err
+}
+
+func (t *clusterTable) Put(ctx context.Context, key, doc []byte) error {
+	group, err := t.route(key)
+	if err != nil {
+		return err
+	}
+	return wrapDistributedTxError(t.txn.Put(ctx, group, t.rowKey(key), doc))
+}
+
+func (t *clusterTable) Delete(ctx context.Context, key []byte) error {
+	group, err := t.route(key)
+	if err != nil {
+		return err
+	}
+	return wrapDistributedTxError(t.txn.Delete(ctx, group, t.rowKey(key)))
+}
+
+// clusterTxn is the table access contract's transaction over one
+// distributed transaction. Tables are opened once and reused, so a statement
+// that touches a table repeatedly pays its catalog lookup once.
+type clusterTxn struct {
+	session *DistributedTxSession
+	snap    *Snapshot
+	tables  []*clusterTable
+	names   []string
+	done    bool
+}
+
+var _ tableaccess.Txn = (*clusterTxn)(nil)
+
+// TableAccess returns the contract view of s at the catalog generation snap.
+func (s *DistributedTxSession) TableAccess(snap *Snapshot) tableaccess.Txn {
+	return &clusterTxn{session: s, snap: snap}
+}
+
+func (x *clusterTxn) open(table string) (*clusterTable, error) {
+	if x.done {
+		return nil, tableaccess.ErrTxnDone
+	}
+	for i, name := range x.names {
+		if name == table {
+			return x.tables[i], nil
+		}
+	}
+	t, err := newClusterTable(x.session.txn, x.snap, table)
+	if err != nil {
+		return nil, err
+	}
+	x.names = append(x.names, table)
+	x.tables = append(x.tables, t)
+	return t, nil
+}
+
+func (x *clusterTxn) Reader(table string) (tableaccess.Reader, error) { return x.open(table) }
+
+func (x *clusterTxn) Writer(table string) (tableaccess.Writer, error) {
+	if x.session.ReadOnly() {
+		return nil, tableaccess.ErrReadOnly
+	}
+	return x.open(table)
+}
+
+func (x *clusterTxn) Commit(ctx context.Context) error {
+	if x.done {
+		return tableaccess.ErrTxnDone
+	}
+	x.done = true
+	_, err := x.session.Commit(ctx)
+	return err
+}
+
+func (x *clusterTxn) Rollback() error {
+	if x.done {
+		return tableaccess.ErrTxnDone
+	}
+	x.done = true
+	return x.session.Rollback(context.Background())
+}

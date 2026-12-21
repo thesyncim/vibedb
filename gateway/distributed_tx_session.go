@@ -119,45 +119,15 @@ func encodeTableDistributedKey(table string, scalars []distribution.Scalar, orde
 	return EncodeDistributedOrderedKey(table, orderedKey), "\x00" + string(orderedKey), nil
 }
 
+// pointForOrderedCompositeKey routes a row's orderedkey tuple. The tuple is
+// already the placement mapper's canonical encoding, so routing hashes the
+// key bytes in place: no decode, no scalars, no allocation.
 func pointForOrderedCompositeKey(orderedKey []byte, arity int, bucketBits uint8) (distribution.KeyspacePoint, error) {
-	if arity < 1 || arity > distribution.KeyspaceWidth || len(orderedKey) == 0 {
+	point, consumed, ok := distribution.NativePointForEncodedTuplePrefix(orderedKey, arity, bucketBits)
+	if !ok || consumed != len(orderedKey) {
 		return distribution.KeyspacePoint{}, ErrReplicatedTransaction
 	}
-	var (
-		scalars   [distribution.KeyspaceWidth]distribution.Scalar
-		decodeBuf [256]byte
-	)
-	decoded := decodeBuf[:0]
-	offset := 0
-	for i := 0; i < arity; i++ {
-		if offset >= len(orderedKey) {
-			return distribution.KeyspacePoint{}, ErrReplicatedTransaction
-		}
-		comp, nextDecoded, nextOff, err := orderedkey.DecodeComponent(decoded, orderedKey, offset)
-		decoded = nextDecoded
-		if err != nil || comp.Descending || comp.Kind == orderedkey.KindNull {
-			return distribution.KeyspacePoint{}, ErrReplicatedTransaction
-		}
-		payload := decoded[comp.PayloadStart:comp.PayloadEnd]
-		switch comp.Kind {
-		case orderedkey.KindString:
-			scalars[i] = distribution.NewString(byteview.String(payload))
-		case orderedkey.KindNumber:
-			sc, numErr := distribution.NewNumber(byteview.String(payload))
-			if numErr != nil {
-				return distribution.KeyspacePoint{}, numErr
-			}
-			scalars[i] = sc
-		default:
-			return distribution.KeyspacePoint{}, ErrReplicatedTransaction
-		}
-		offset = nextOff
-	}
-	if offset != len(orderedKey) {
-		return distribution.KeyspacePoint{}, ErrReplicatedTransaction
-	}
-	mapper := distribution.NewNativeMapperWithBucketBits(arity, bucketBits)
-	return mapper.PointFor(scalars[:arity])
+	return point, nil
 }
 
 // DistributedShardGroupID maps a (distribution, shard) pair deterministically to
