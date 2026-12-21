@@ -202,10 +202,11 @@ func (d *CompactPrimaryScanDecoder) appendKey(
 		}
 		out, ok = d.keyState.appendValue(dst, &d.key, row)
 	}
-	if !ok || len(out) > len(d.keyPrior) {
+	// dst may already hold earlier rows: only the appended key is prior.
+	if !ok || len(out)-len(dst) > len(d.keyPrior) {
 		return dst, false
 	}
-	copy(d.keyPrior[:], out)
+	copy(d.keyPrior[:], out[len(dst):])
 	return out, true
 }
 

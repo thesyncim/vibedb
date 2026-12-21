@@ -62,6 +62,21 @@ func (b *RowBatch) AppendString(key string, doc []byte) {
 	b.off = append(b.off, start, mid, uint32(len(b.data)))
 }
 
+// adoptTail records a row whose key and document a backend already wrote
+// as the last bytes of the batch buffer: key data[start:mid], document
+// data[mid:]. It copies nothing.
+func (b *RowBatch) adoptTail(start, mid int) {
+	b.off = append(b.off, uint32(start), uint32(mid), uint32(len(b.data)))
+}
+
+// tail returns where the next row starts in the batch buffer.
+func (b *RowBatch) tail() int {
+	if len(b.off) == 0 {
+		return 0
+	}
+	return int(b.off[len(b.off)-1])
+}
+
 // appendBorrowed adds a row the batch does not own. The caller guarantees
 // key and doc stay valid and unchanged until the batch is Reset.
 func (b *RowBatch) appendBorrowed(key, doc []byte) {

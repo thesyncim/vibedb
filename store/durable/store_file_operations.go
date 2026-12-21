@@ -195,6 +195,9 @@ type Snapshot struct {
 	// forever. The mask scan already threads its reconstruction buffer through
 	// caller-owned scratch; this gives the full scan the same retention.
 	scanSpliceScratch []byte
+	// scanAccumulate, when set for one scan, receives inline rows appended
+	// to its tail instead of the splice scratch.
+	scanAccumulate *[]byte
 	// rangeLowerScratch holds the immediate lexical successor of an exclusive
 	// lower bound. Retaining it avoids a wrapper callback and boxed captures
 	// while preserving allocation-free warmed bounded scans.

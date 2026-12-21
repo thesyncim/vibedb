@@ -65,7 +65,9 @@ func (r *DurableReader) Scan(ctx context.Context, span Span, batchRows int, sink
 	}
 	r.batchRows, r.sink, r.ctx = batchRows, sink, ctx
 	r.batch.Reset()
-	scratch, err := r.snap.RangeBoundsRawBuffer(span.Lower, span.Upper, r.scratch[:0], false, r.visit)
+	// The snapshot decodes inline rows straight onto the batch buffer, so a
+	// kept row is written once; visitRow only records its offsets.
+	scratch, err := r.snap.RangeBoundsRawInto(span.Lower, span.Upper, &r.batch.data, r.scratch[:0], r.visit)
 	r.scratch = scratch[:0]
 	if err == nil && r.batch.Len() > 0 {
 		err = sink(&r.batch)
@@ -79,7 +81,15 @@ func (r *DurableReader) Scan(ctx context.Context, span Span, batchRows int, sink
 }
 
 func (r *DurableReader) visitRow(key, value []byte) error {
-	r.batch.Append(key, value)
+	b := &r.batch
+	if start := b.tail(); len(key) != 0 && len(b.data)-start == len(key)+len(value) &&
+		&b.data[start] == &key[0] {
+		b.adoptTail(start, start+len(key))
+	} else {
+		// Overflow rows and backends that do not decode in place.
+		b.data = b.data[:start]
+		b.Append(key, value)
+	}
 	if r.batch.Len() < r.batchRows {
 		return nil
 	}
