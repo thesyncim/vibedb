@@ -87,3 +87,93 @@ func BenchmarkImageSplitArchive(b *testing.B) {
 		}
 	})
 }
+
+// Stop after the new journal header is durable, before Confirm can
+// replace the archive. The old record area is still intact.
+func interruptedArchive(t testing.TB, split bool) (*RecoveryJournal, RecoveryPosition, []byte, [32]byte) {
+	t.Helper()
+	s, r, p, _, key := parkedSplitFixture(t)
+	raw := s.AppendSplitArchive(nil, r.Header())
+	for i := 0; i < 3; i++ {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("late"), Value: []byte("record")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	gen := r.LiveEndGeneration()
+	if split {
+		s.Capture(r, gen)
+		gen++
+	} else {
+		s.CaptureCheckpoint(r, gen)
+	}
+	if err := r.Recycle(gen, false); err != nil {
+		t.Fatal(err)
+	}
+	return r, p, raw, key
+}
+
+func TestImageInterruptedSplitArchive(t *testing.T) {
+	for _, mode := range []string{"split", "checkpoint", "damaged", "overwritten"} {
+		t.Run(mode, func(t *testing.T) {
+			r, p, raw, key := interruptedArchive(t, mode != "checkpoint")
+			path := r.file.Name()
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j := reopenTestJournal(t, path)
+			defer j.Close()
+			if mode == "damaged" {
+				if _, err := j.file.WriteAt([]byte{0}, recoveryJournalRegionStart); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "overwritten" {
+				if _, err := j.AppendBatch(j.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("new"), Value: []byte("value")}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := j.Sync(false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var s ImageSplit
+			defer s.Close()
+			ok := s.RecoverSplitArchive(raw, j, key, p.Header.BaseGeneration, p.Header.BaseSequence)
+			if mode == "damaged" || mode == "overwritten" {
+				if ok {
+					t.Fatal("accepted invalid window")
+				}
+				return
+			}
+			if !ok || len(s.windows) != 2 || !s.Park(key) {
+				t.Fatal("missing history")
+			}
+			updated := s.AppendSplitArchive(nil, j.Header())
+			var next ImageSplit
+			defer next.Close()
+			var buf [64 << 10]byte
+			if !next.RestoreSplitArchive(updated, j.Header(), key, p.Header.BaseGeneration, p.Header.BaseSequence) || !next.RecoverRotation(j, p, p.PendingRotation(j.Header(), [32]byte{}), buf[:]) {
+				t.Fatal("lost proof after archive repair")
+			}
+			var d ImageDelta
+			got, err := next.Append(&d, j, "items", p, p, TxnMarkerHeader{})
+			if err != nil || got.Sequence != j.Position().Sequence || got.Generation != p.Generation+6 {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
+func BenchmarkImageInterruptedSplitArchive(b *testing.B) {
+	r, p, raw, key := interruptedArchive(b, true)
+	b.ReportAllocs()
+	for b.Loop() {
+		var s ImageSplit
+		if !s.RecoverSplitArchive(append([]byte(nil), raw...), r, key, p.Header.BaseGeneration, p.Header.BaseSequence) {
+			b.Fatal("repair failed")
+		}
+		s.Close()
+	}
+}

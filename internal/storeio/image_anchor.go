@@ -254,24 +254,30 @@ func (s *ImageSplit) RecoverRotation(j *RecoveryJournal, from RecoveryPosition, 
 		s.startup = false
 		return true
 	}
-	if j.cursor > from.Offset || j.hasBufferedBytes.Load() || from.Sequence == 0 || end.Header.BaseSequence < from.Sequence || end.Header.BaseSequence == ^uint64(0) {
-		return false
-	}
 	h, ok := j.foldedHeader(buf)
 	if !ok || (h != from.Header && !h.GrewFrom(from.Header)) {
 		return false
 	}
-	// A checkpoint consumes no generation. A structural split consumes one.
-	count := end.Header.BaseSequence + 1 - from.Sequence
-	if end.Header.BaseGeneration < from.Generation || end.Header.BaseGeneration-from.Generation < count || end.Header.BaseGeneration-from.Generation-count > 1 {
+	from.Header = h
+	return s.retainRotation(j, from, rotation.proof, buf)
+}
+
+// retainRotation appends one authenticated physical window to a private
+// or locked tracker. The caller has matched the inactive journal header.
+func (s *ImageSplit) retainRotation(j *RecoveryJournal, from RecoveryPosition, proof [32]byte, buf []byte) bool {
+	h, end := from.Header, j.header
+	if j.cursor > from.Offset || j.hasBufferedBytes.Load() || from.Sequence == 0 || end.BaseSequence < from.Sequence || end.BaseSequence == ^uint64(0) {
 		return false
 	}
-	start := from
-	start.Header = h
-	a := imageAnchor{position: start, proof: rotation.proof}
-	limit := RecoveryPosition{Header: h, Offset: min(h.Capacity, end.Header.Capacity), Generation: from.Generation + count, Sequence: end.Header.BaseSequence + 1}
+	// A checkpoint consumes no generation. A structural split consumes one.
+	count := end.BaseSequence + 1 - from.Sequence
+	if end.BaseGeneration < from.Generation || end.BaseGeneration-from.Generation < count || end.BaseGeneration-from.Generation-count > 1 {
+		return false
+	}
+	a := imageAnchor{position: from, proof: proof}
+	limit := RecoveryPosition{Header: h, Offset: min(h.Capacity, end.Capacity), Generation: from.Generation + count, Sequence: end.BaseSequence + 1}
 	stream := recoveryRecordStream{file: j.file, capacity: limit.Offset, buffer: buf[:0]}
-	if !a.scanStream(&stream, limit, nil, false) || a.proof != end.Header.ImageProof {
+	if !a.scanStream(&stream, limit, nil, false) || a.proof != end.ImageProof {
 		return false
 	}
 	// Reuse the verified read-ahead when the suffix fits in one window.
@@ -279,12 +285,12 @@ func (s *ImageSplit) RecoverRotation(j *RecoveryJournal, from RecoveryPosition, 
 	if stream.start == from.Offset {
 		scanned = stream.buffer
 	}
-	if !s.saveScannedWindow(j.file, from.Offset, a.position, end.Header.BaseGeneration, scanned) {
+	if !s.saveScannedWindow(j.file, from.Offset, a.position, end.BaseGeneration, scanned) {
 		return false
 	}
-	s.confirmed = end.Header.BaseGeneration
+	s.confirmed = end.BaseGeneration
 	s.reclaimable.Store(true)
-	s.anchor = imageAnchor{position: end.Header.windowStart(), proof: end.Header.ImageProof}
+	s.anchor = imageAnchor{position: end.windowStart(), proof: end.ImageProof}
 	return true
 }
 

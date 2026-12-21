@@ -190,7 +190,9 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	}
 	ack := s.ack.Load()
 	base, offset := ack>>16, (ack&0xffff)*RecoveryJournalMinSectorSize
-	s.anchor.unread = base == p.Header.BaseGeneration && offset < p.Offset
+	// A parked archive can lag the synced journal by one rotation.
+	// Keep that entire window readable until the replacement is durable.
+	s.anchor.unread = (s.startup && base != 0 && base < p.Header.BaseGeneration) || (base == p.Header.BaseGeneration && offset < p.Offset)
 	if base == 0 {
 		return
 	}

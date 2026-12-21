@@ -3,6 +3,8 @@ package storeio
 import (
 	"crypto/sha256"
 	"encoding/binary"
+
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 // SplitArchiveLimit bounds a restart aid to the in-memory retention
@@ -123,4 +125,20 @@ func (s *ImageSplit) TakeArchive(base uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return !s.startup && s.through <= base && s.archive.Swap(false)
+}
+
+// RecoverSplitArchive bridges a crash after the journal header synced but
+// before the parked archive was replaced. No writer could have reused the
+// record area at that point. On failure discard the private tracker.
+func (s *ImageSplit) RecoverSplitArchive(raw []byte, r *RecoveryJournal, key [32]byte, base, seq uint64) bool {
+	if len(raw) == 0 || r == nil || r.cursor != 0 || r.header.ImageProof == [32]byte{} {
+		return false
+	}
+	prior, ok := r.PreviousImageWindow()
+	if !ok || !s.RestoreSplitArchive(raw, prior, key, base, seq) {
+		return false
+	}
+	block := imageblock.Borrow()
+	defer block.Release()
+	return s.retainRotation(r, prior.windowStart(), prior.ImageProof, block[:])
 }

@@ -408,10 +408,17 @@ of that recovered table replaces the archive and syncs the file and
 directory. This adds latency at rotation. Ordinary appends do no archive I/O.
 After catching up, explicitly checkpoint the publisher to remove the file.
 
+If the process exits after syncing the journal header but before replacing
+the archive, the next open can repair a one-rotation gap. The source matches
+the old archive against the previous journal header and checks the missing
+records against the new header’s proof. It replaces the archive before
+admitting writers. This repair requires an empty new window and intact
+records from the prior window.
+
 The archive holds up to 1 MiB of records and window descriptors per table.
-A second rotation before the first restart, a spill beyond that budget,
-a failed archive write or a crash between journal rotation and archive
-replacement can still require a fresh seed. The table recovers independently.
+More than one missing rotation, overwritten records, a spill beyond that
+budget or a failed archive write can still require a fresh seed. The table
+recovers independently.
 
 An adaptive journal keeps its grown capacity when shrinking at a split
 would truncate unread records. The configured maximum still applies.
