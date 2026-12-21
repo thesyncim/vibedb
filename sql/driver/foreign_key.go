@@ -873,6 +873,10 @@ type fkMutationPlan struct {
 	db           *database
 	tx           *tx // nil in autocommit
 	env          ExprEnv
+	// commitWrites, at commit (tx nil), holds the committing transaction's
+	// final write sets, which overlay the live store like a tx's pending
+	// writes do.
+	commitWrites map[string]*txWriteSet
 	snapshots    map[string]*durable.Snapshot
 	edits        map[string]map[string]*fkPlannedEdit
 	editOrder    map[string][]string
@@ -912,7 +916,7 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 
 func (p *fkMutationPlan) txPending(tableName string) *txWriteSet {
 	if p.tx == nil {
-		return nil
+		return p.commitWrites[tableName]
 	}
 	st := p.tx.tables[tableName]
 	if st == nil {
@@ -2106,22 +2110,24 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 
 	// Build a commit-time plan (tx == nil) observing live committed snapshots
 	// overlaid with this transaction's final pending writes across all dirty tables.
+	// The write sets overlay the live store directly; no per-row plan edit
+	// is built, so a write set of any size is checked in bounded memory.
 	plan := newFKMutationPlan(db, nil, t.conn.exprEnv(&t.conn.seqSession))
 	defer plan.close()
-
+	plan.commitWrites = make(map[string]*txWriteSet, len(dirty))
 	for i := range dirty {
-		name := dirty[i].name
-		st := dirty[i].state
-		for wi := range st.writes.count() {
-			key, m := st.writes.at(wi)
-			plan.recordEdit(name, key, nil, m.document(), m.remove, true)
-		}
+		plan.commitWrites[dirty[i].name] = &dirty[i].state.writes
 	}
 
 	ctx := context.Background()
 	// 1. Validate all outgoing FKs on every dirty table's non-removed rows.
-	if err := plan.validateAllFinalOutgoingFKs(ctx); err != nil {
-		return err
+	for i := range dirty {
+		if err := validateForeignKeyRun(
+			ctx, plan, dirty[i].name, dirty[i].table.meta, &dirty[i].state.writes, nil,
+			&t.conn.ingestSort, t.conn.exec.Options.SpillBytes,
+		); err != nil {
+			return err
+		}
 	}
 
 	// 2. Validate all incoming FKs for every dirty table whose committed rows
