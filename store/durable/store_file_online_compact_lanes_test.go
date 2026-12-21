@@ -298,6 +298,21 @@ func TestCompactOnlineLaneCrashMatrix(t *testing.T) {
 				t.Fatalf("probe: commits=%d manifest writes=%d fired=%v", commits, writes, fired)
 			}
 			t.Logf("probe: %d device commits, %d manifest writes", commits, writes)
+			// A crash image and its recovered copy are private to one fault.
+			// Keep only the seed across iterations. Count selected cases so
+			// focused subtest runs check the same coverage threshold.
+			check := func(label string, plan storeio.FaultPlan, manifest storeio.GenerationMigrationManifestFaultPlan, attempted, fired *int) {
+				t.Run(label, func(t *testing.T) {
+					*attempted++
+					crashed, _, _, ok := laneCrashPass(t, image, fixture, plan, manifest)
+					// Async commits may coalesce before a late fault ordinal.
+					// Validate the recovered contents even on a clean pass.
+					if ok {
+						*fired++
+					}
+					checkLaneRecovery(t, label, crashed, fixture, want)
+				})
+			}
 			var phases []storeio.FaultPhase
 			if deviceFaults {
 				phases = []storeio.FaultPhase{storeio.FaultAfterBarrier, storeio.FaultAfterRootWrite}
@@ -306,21 +321,13 @@ func TestCompactOnlineLaneCrashMatrix(t *testing.T) {
 				phases = append(phases, storeio.FaultTornRoot, storeio.FaultENOSPCRoot)
 			}
 			for _, phase := range phases {
-				fired := 0
+				attempted, fired := 0, 0
 				for commit := range commits {
 					label := fmt.Sprintf("commit%d/phase%d", commit, phase)
-					crashed, _, _, ok := laneCrashPass(t, image, fixture,
-						storeio.FaultPlan{Commit: commit, Phase: phase}, storeio.GenerationMigrationManifestFaultPlan{})
-					// Unwaited writes coalesce into a varying number of
-					// commits, so a late ordinal may not be reached; that pass
-					// is a clean run and is still checked.
-					if ok {
-						fired++
-					}
-					checkLaneRecovery(t, label, crashed, fixture, want)
+					check(label, storeio.FaultPlan{Commit: commit, Phase: phase}, storeio.GenerationMigrationManifestFaultPlan{}, &attempted, &fired)
 				}
-				if fired < commits*9/10 {
-					t.Fatalf("phase %d fired at %d of %d commits", phase, fired, commits)
+				if fired < attempted*9/10 {
+					t.Fatalf("phase %d fired at %d of %d commits", phase, fired, attempted)
 				}
 			}
 			modes := []storeio.GenerationMigrationManifestFaultMode{
@@ -329,18 +336,13 @@ func TestCompactOnlineLaneCrashMatrix(t *testing.T) {
 				storeio.GenerationMigrationManifestFaultLanded,
 			}
 			for _, mode := range modes {
-				fired := 0
+				attempted, fired := 0, 0
 				for write := range writes {
 					label := fmt.Sprintf("manifest%d/mode%d", write, mode)
-					crashed, _, _, ok := laneCrashPass(t, image, fixture, storeio.FaultPlan{},
-						storeio.GenerationMigrationManifestFaultPlan{Write: write, Mode: mode})
-					if ok {
-						fired++
-					}
-					checkLaneRecovery(t, label, crashed, fixture, want)
+					check(label, storeio.FaultPlan{}, storeio.GenerationMigrationManifestFaultPlan{Write: write, Mode: mode}, &attempted, &fired)
 				}
-				if fired < writes*9/10 {
-					t.Fatalf("mode %d fired at %d of %d manifest writes", mode, fired, writes)
+				if fired < attempted*9/10 {
+					t.Fatalf("mode %d fired at %d of %d manifest writes", mode, fired, attempted)
 				}
 			}
 		})
