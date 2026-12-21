@@ -300,6 +300,9 @@ func (s *ImageSplit) PreserveFold(r *RecoveryJournal, base, seq, offset uint64) 
 	// Keep its verified identity in the inactive anchor until the next cut.
 	s.anchor = imageAnchor{position: end}
 	s.startup = true
+	// A rounded retention floor can keep already published bytes alive.
+	// Release even a small startup buffer once its window is acknowledged.
+	s.reclaimable.Store(true)
 	return true
 }
 

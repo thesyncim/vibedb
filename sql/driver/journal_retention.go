@@ -11,11 +11,21 @@ import (
 	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
-// The source only needs the checkpoint key and offsets. Keep paths,
+// The source only needs the snapshot identity and offset bounds. Keep paths,
 // credentials and row data out of this optional startup index.
 const retentionName = ".publisher-retention-v1"
 const retentionEntry = 16 + 3*8
 const retentionLimit = 4 << 20
+
+// Keep the index stable while a publisher advances through a block. The
+// lower bound may be inside a record. Recovery trims to the authenticated
+// checkpoint boundary before decoding the retained suffix.
+func retentionFloor(offset uint64, sector uint32) uint64 {
+	if sector == 0 || imageblock.Size%sector != 0 {
+		return offset
+	}
+	return offset - offset%imageblock.Size
+}
 
 type retentionIndex []byte
 
@@ -54,12 +64,14 @@ func (c *JournalCursor) PinResume(p *JournalResume, key [32]byte) error {
 		raw = append(raw, h.JournalID[:]...)
 		raw = binary.LittleEndian.AppendUint64(raw, h.BaseGeneration)
 		raw = binary.LittleEndian.AppendUint64(raw, h.BaseSequence)
-		raw = binary.LittleEndian.AppendUint64(raw, m.Source.Offset)
+		raw = binary.LittleEndian.AppendUint64(raw, retentionFloor(m.Source.Offset, h.SectorSize))
 	}
 	if len(raw) == 32 {
 		return nil
 	}
-	sort.Sort(retentionIndex(raw[32:]))
+	if len(raw) > 32+retentionEntry {
+		sort.Sort(retentionIndex(raw[32:]))
+	}
 	sum := sha256.Sum256(raw)
 	return dbimage.Replace(filepath.Join(c.db.dataDir, retentionName), append(raw, sum[:]...))
 }

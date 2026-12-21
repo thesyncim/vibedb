@@ -137,13 +137,13 @@ func (t *Table) RetireImageWriter() { t.closed = true }
 // TrackImageSplits enables bounded retention for the newest image
 // cursor. Older cursors can still fall back to a fresh image at a gap.
 func (t *Table) TrackImageSplits() *storeio.ImageSplit {
-	return t.ResumeImageSplits([32]byte{})
+	return t.ResumeImageSplits([32]byte{}, [32]byte{})
 }
 
 // ResumeImageSplits runs under the table writer gate. A different
 // checkpoint or an active owner starts with empty retention.
-func (t *Table) ResumeImageSplits(key [32]byte) *storeio.ImageSplit {
-	if old := t.imageSplit.Load(); old != nil && old.Claim(key) {
+func (t *Table) ResumeImageSplits(key, seed [32]byte) *storeio.ImageSplit {
+	if old := t.imageSplit.Load(); old != nil && old.Claim(key, seed) {
 		return old
 	}
 	s := new(storeio.ImageSplit)

@@ -213,7 +213,7 @@ func TestImageParkedHistory(t *testing.T) {
 		t.Fatal("expected spill")
 	}
 	key := [32]byte{1}
-	if !s.Park(key) || s.Claim([32]byte{2}) || !s.Claim(key) || s.Claim(key) {
+	if !s.Park(key) || s.Claim([32]byte{2}, key) || !s.Claim(key, [32]byte{}) || s.Claim(key, [32]byte{}) {
 		t.Fatal("checkpoint ownership")
 	}
 	end := r.Position()
@@ -229,7 +229,7 @@ func TestImageParkedHistory(t *testing.T) {
 		t.Fatal("accepted corrupt spill")
 	}
 	s.Close()
-	if s.file != nil || s.Park(key) || s.Claim(key) {
+	if s.file != nil || s.Park(key) || s.Claim(key, [32]byte{}) {
 		t.Fatal("closed retention still usable")
 	}
 }

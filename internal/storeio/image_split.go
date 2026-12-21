@@ -252,10 +252,12 @@ func (s *ImageSplit) Park(key [32]byte) bool {
 	return true
 }
 
-func (s *ImageSplit) Claim(key [32]byte) bool {
+// Claim accepts the shared seed key only for history captured at
+// database open. Existing exact-key startup indexes remain readable.
+func (s *ImageSplit) Claim(key, seed [32]byte) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || key == ([32]byte{}) || s.parked != key {
+	if s.closed || key == ([32]byte{}) || s.parked == ([32]byte{}) || (s.parked != key && (!s.startup || s.parked != seed)) {
 		return false
 	}
 	s.parked = [32]byte{}

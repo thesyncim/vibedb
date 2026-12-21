@@ -218,10 +218,13 @@ in `.publisher-v1` under the publisher root. It reads the retained journal
 prefixes while holding the source write gates. Pick a checkpoint interval
 that fits your write latency budget. For eligible journals, an explicit
 checkpoint also saves a small [retention index](../format.md#publisher-retention-index)
-in the source tables directory. Updating it syncs the file and directory
+in the source tables directory. The publisher records exact offsets.
+The source rounds them down to 64 KiB boundaries so checkpoints in the
+same block can reuse the index. Crossing a boundary, rotating a journal
+or changing the seed updates the index and syncs its file and directory
 after releasing the writer gates. Ordinary commits and `Next` do no extra
 sync. `Close` attempts a final checkpoint but does not report errors.
-Measure both file replacements on the target filesystem with
+Measure checkpoint latency on the target filesystem with
 `go test ./snapshot -run '^$' -bench '^BenchmarkPublisherExplicitCheckpoint$' -benchmem`.
 The benchmark advances the WAL between checkpoints and excludes that
 write from the timed interval.
@@ -275,8 +278,11 @@ writes overwrite commits 4–5, the publisher can still send them once,
 followed by the newer writes. Recovery checks the combined history against
 the opening hash before publishing anything.
 
-Only the latest explicit checkpoint has a source index. Without a matching
-index, writes can still overwrite published bytes. Overwriting an unread
+The source keeps one index for the latest seed. When copying a journal,
+recovery may retain up to 64 KiB of extra bytes per table. It discards
+that prefix before verifying the unread records. A running source still
+requires the exact checkpoint checksum to hand off a parked cursor.
+Without a matching index, writes can still overwrite published bytes. Overwriting an unread
 record then requires a fresh seed. A damaged index never prevents the
 database from opening.
 

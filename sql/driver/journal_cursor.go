@@ -118,7 +118,7 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore, resume *Journa
 			image.split = t.collection.TrackImageSplits()
 			image.split.Acknowledge(pos)
 		} else {
-			image.split = t.collection.ResumeImageSplits(resume.CheckpointKey)
+			image.split = t.collection.ResumeImageSplits(resume.CheckpointKey, resume.RetentionKey)
 		}
 		if t.isColumnar() {
 			tracked = t

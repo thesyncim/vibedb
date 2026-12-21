@@ -21,6 +21,7 @@ import (
 // the exact journal prefixes that were already acknowledged.
 type JournalResume struct {
 	CheckpointKey [32]byte `json:"-"`
+	RetentionKey  [32]byte `json:"-"`
 	Revision      uint64
 	Metadata      [3][32]byte
 	Marker        storeio.MarkerPosition

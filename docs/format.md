@@ -419,11 +419,17 @@ the checkpoint and requires no new journal flag.
 ### Publisher retention index
 
 An explicit local checkpoint writes `.publisher-retention-v1` under the
-source tables directory. The file begins with the 32-byte checksum of
-the publisher checkpoint. Each subsequent 40-byte entry contains the
-16-byte journal ID and three little-endian u64 values for the base
-generation, base sequence and acknowledged byte offset. Entries are sorted
-by journal ID. The last 32 bytes are SHA-256 over all preceding bytes.
+source tables directory. The first 32 bytes are SHA-256 over the ASCII
+string `publisher-retention-v1`, one zero byte and the 64 lowercase hex
+characters of the base snapshot ID. Older indexes used the checksum of
+the exact checkpoint. Recovery accepts either key for startup retention.
+
+Each 40-byte entry contains the 16-byte journal ID and three little-endian
+u64 values for the base generation, base sequence and earliest byte to
+copy. Writers round the checkpoint offset down to a 64 KiB boundary when
+the sector size divides 64 KiB. This lower bound can fall inside a record.
+Decode only from the verified checkpoint offset. Entries are sorted by
+journal ID. The last 32 bytes are SHA-256 over all preceding bytes.
 
 A single table costs 104 bytes. The reader rejects files larger than
 4 MiB. The index is a hint for copying records before reuse. Only verified

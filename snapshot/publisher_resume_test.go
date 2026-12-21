@@ -195,6 +195,20 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		if os.Getenv("VIBEDB_PUBLISHER_SUFFIX") != "" {
 			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (4,'a')")
 			pos = step(t, p)
+			if os.Getenv("VIBEDB_PUBLISHER_RECHECKPOINT") != "" {
+				path := filepath.Join(dir, "db.tables", ".publisher-retention-v1")
+				before, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = p.Checkpoint(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatal("rewrote unchanged source index", err)
+				}
+			}
 		}
 		if os.Getenv("VIBEDB_PUBLISHER_PENDING") != "" {
 			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (5,'a')")
@@ -1038,4 +1052,9 @@ func BenchmarkPublisherExplicitCheckpoint(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestPublisherResumeProcessLossRepeatedCheckpoint(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_RECHECKPOINT", "1")
+	TestPublisherResumeProcessLossOverwriteUnread(t)
 }

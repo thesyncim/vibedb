@@ -408,3 +408,43 @@ func BenchmarkPreserveFoldBeforeOverwrite(b *testing.B) {
 		s.Close()
 	}
 }
+
+func TestPreserveFoldInsidePublishedRecord(t *testing.T) {
+	r, p, _ := imageBatchFixture(t, 1)
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("big"), Value: make([]byte, 40<<10)}}
+	for range 2 {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from := r.Position()
+	if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	_, proof, ok := r.ImagePrefix(from)
+	if !ok || from.Offset <= imageblock.Size || from.Offset >= 2*imageblock.Size {
+		t.Fatal("invalid fixture")
+	}
+	r = reopenFold(t, r)
+	var s ImageSplit
+	defer s.Close()
+	if !s.PreserveFold(r, p.Header.BaseGeneration, p.Header.BaseSequence, imageblock.Size) {
+		t.Fatal("no retention")
+	}
+	// The copied prefix starts inside a value and has no record header.
+	if len(s.raw) == 0 {
+		t.Fatal("no retained bytes")
+	}
+	s.raw[0] ^= 1
+	var buf [RecoveryJournalHeaderSize]byte
+	if !s.RecoverFold(r, from, proof, buf[:]) || uint64(len(s.raw)) != r.openedEnd-from.Offset {
+		t.Fatal("prefix was not trimmed before verification")
+	}
+	s.Acknowledge(r.Position())
+	if cap(s.raw) != 0 || s.reclaimable.Load() {
+		t.Fatal("startup buffer retained after acknowledgement")
+	}
+}

@@ -17,6 +17,13 @@ import (
 
 const publisherCheckpoint = ".publisher-v1"
 
+// Separate startup retention from live ownership. The source index is
+// shared by checkpoints of one seed. Live handoff still needs the exact
+// checkpoint checksum, and neither key substitutes for WAL verification.
+func retentionKey(id string) [32]byte {
+	return sha256.Sum256([]byte("publisher-retention-v1\x00" + id))
+}
+
 type publisherState struct {
 	Position Position
 	Explicit bool `json:",omitempty"`
@@ -62,7 +69,7 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 		return err
 	}
 	if explicit {
-		if err := c.tail.PinResume(&cut, digest); err != nil {
+		if err := c.tail.PinResume(&cut, retentionKey(c.log.pos.Base)); err != nil {
 			return err
 		}
 		c.checkpointKey = digest
@@ -135,6 +142,7 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 	}
 	if saved.Explicit && log.pos == saved.Position {
 		saved.Cut.CheckpointKey = key
+		saved.Cut.RetentionKey = retentionKey(id)
 	}
 	if err := c.tail.Resume(ctx, c.local, saved.Cut); err != nil {
 		log.f.Close()
