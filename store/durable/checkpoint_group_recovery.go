@@ -571,11 +571,10 @@ func validateMissingCheckpointGroupActivation(
 			)
 		}
 		if snapshotTarget {
-			_, txnID, _, journalErr := journalConditionalIdentity(collection.journal)
-			if journalErr != nil || txnID != 0 {
+			if _, found := collection.journal.LastConditional(); found {
 				return errors.Join(
 					fmt.Errorf("%w: snapshot member %d has transactional journal state", ErrCheckpointGroupCorrupt, i),
-					journalErr, cleanup(collections),
+					cleanup(collections),
 				)
 			}
 		}

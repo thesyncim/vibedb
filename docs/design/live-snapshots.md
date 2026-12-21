@@ -260,7 +260,13 @@ replace a backup or survive a source crash.
 
 Reopen with the same source, name and directory. The publisher checks
 the WAL chain and verifies the catalog, job revision, marker and journal
-prefixes. A single recovery rotation is acceptable when the retained
+prefixes. The opening scan records the last transaction prepare in each journal.
+When the transaction log is missing, recovery uses that information to
+identify affected tables without a separate scan. A prepare alone cannot
+prove a commit. Recovery still validates every member before applying
+any changes and rejects a missing decision log for a live prepare.
+
+A single recovery rotation is acceptable when the retained
 records still prove the exact folded generation and sequence.
 
 ### Reconnect after a source crash

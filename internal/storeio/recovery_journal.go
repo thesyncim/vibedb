@@ -1589,6 +1589,24 @@ func (i *RecoveryJournalInspection) BaseGeneration() uint64 {
 	return i.journal.BaseGeneration()
 }
 
+// LastConditional returns the last prepare in the accepted window.
+// Opening validates that all prepares share a marker and epoch and have
+// increasing IDs. This summary carries no commit decision.
+func (rj *RecoveryJournal) LastConditional() (RecoveryConditionalHeader, bool) {
+	if rj == nil || !rj.conditionalChain.set {
+		return RecoveryConditionalHeader{}, false
+	}
+	chain := rj.conditionalChain
+	return RecoveryConditionalHeader{MarkerID: chain.markerID, MarkerEpoch: chain.epoch, TxnID: chain.lastTxn}, true
+}
+
+func (i *RecoveryJournalInspection) LastConditional() (RecoveryConditionalHeader, bool) {
+	if i == nil {
+		return RecoveryConditionalHeader{}, false
+	}
+	return i.journal.LastConditional()
+}
+
 func (i *RecoveryJournalInspection) Replay(
 	afterGeneration uint64,
 	apply func(RecoveryRecord) error,

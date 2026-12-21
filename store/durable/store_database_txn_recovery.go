@@ -253,11 +253,8 @@ func preflightAndReplayDatabaseTxnRecovery(
 		var epoch uint64
 		if recovery.absent {
 			resolve = absentLogResolver()
-			if _, _, observedEpoch, err := journalConditionalIdentity(c.journal); err != nil {
-				return err
-			} else {
-				epoch = observedEpoch
-			}
+			last, _ := c.journal.LastConditional()
+			epoch = last.MarkerEpoch
 		} else {
 			resolve = targetBindingResolver(
 				recovery.decisions, c.storeID, c.journalID,
@@ -277,11 +274,8 @@ func preflightAndReplayDatabaseTxnRecovery(
 		var epoch uint64
 		if recovery.absent {
 			resolve = absentLogResolver()
-			if _, _, observedEpoch, err := journalConditionalIdentity(c.journal); err != nil {
-				return err
-			} else {
-				epoch = observedEpoch
-			}
+			last, _ := c.journal.LastConditional()
+			epoch = last.MarkerEpoch
 		} else {
 			resolve = targetBindingResolver(
 				recovery.decisions, c.storeID, c.journalID,
@@ -300,23 +294,6 @@ func preflightAndReplayDatabaseTxnRecovery(
 		}
 	}
 	return nil
-}
-
-func journalConditionalIdentity(
-	journal *storeio.RecoveryJournal,
-) (markerID [16]byte, txnID, epoch uint64, err error) {
-	if journal == nil || journal.Cursor() == 0 {
-		return markerID, 0, 0, nil
-	}
-	err = journal.Replay(journal.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
-		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
-			markerID = rec.Conditional.MarkerID
-			txnID = rec.Conditional.TxnID
-			epoch = rec.Conditional.MarkerEpoch
-		}
-		return nil
-	})
-	return markerID, txnID, epoch, err
 }
 
 func loadDatabaseTxnRecovery(
@@ -940,18 +917,8 @@ func journalConditionalBinding(
 		// RecoveryJournalInspection owns and closes file after a successful open.
 		err = errors.Join(err, journal.Close())
 	}()
-	if journal.Cursor() == 0 {
-		return false, [16]byte{}, 0, nil
-	}
-	err = journal.Replay(journal.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
-		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
-			holds = true
-			markerID = rec.Conditional.MarkerID
-			epoch = rec.Conditional.MarkerEpoch
-		}
-		return nil
-	})
-	return holds, markerID, epoch, err
+	last, found := journal.LastConditional()
+	return found, last.MarkerID, last.MarkerEpoch, nil
 }
 
 // peekTableConditionalEpoch returns a kind-4 MarkerEpoch from the

@@ -481,6 +481,10 @@ func TestRecoveryConditionalBatchTornTailPrefixSweep(t *testing.T) {
 			})
 			return nil
 		})
+		last, found := opened.LastConditional()
+		if found != (len(got) == 2) || found && last != conditional {
+			t.Fatalf("prefix %d summary (%+v, %v) disagrees with %d replayed records", n, last, found, len(got))
+		}
 		_ = opened.Close()
 		if replayErr != nil {
 			t.Fatalf("prefix %d replay: %v", n, replayErr)
@@ -530,6 +534,9 @@ func TestRecoveryConditionalBatchRecycleDropsStaleSequence(t *testing.T) {
 	if err := rj.Recycle(2, true); err != nil {
 		t.Fatalf("Recycle: %v", err)
 	}
+	if _, found := rj.LastConditional(); found {
+		t.Fatal("recycle retained a stale prepare")
+	}
 	if rj.Cursor() != 0 {
 		t.Fatalf("cursor after recycle = %d, want 0", rj.Cursor())
 	}
@@ -548,6 +555,22 @@ func TestRecoveryConditionalBatchRecycleDropsStaleSequence(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspection, err := InspectRecoveryJournal(file)
+	if err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	last, found := inspection.LastConditional()
+	if err := inspection.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !found || last != conditional {
+		t.Fatalf("inspection binding %+v, want %+v", last, conditional)
+	}
 	rj = reopenTestJournal(t, path)
 	defer rj.Close()
 	recs := replayConditionalAll(t, rj, 2)
