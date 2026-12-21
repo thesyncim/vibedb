@@ -1928,3 +1928,14 @@ func (l *lazySessionSequences) LastVal() (int64, error) {
 	}
 	return seq.LastVal()
 }
+
+var _ driver.ClusterIdentitySource = (*lazySessionSequences)(nil)
+
+// ClusterIdentityGenerator lets SERIAL and IDENTITY columns draw from the
+// cluster ID generator without opening the session's sequence state.
+func (l *lazySessionSequences) ClusterIdentityGenerator() *driver.ClusterIDGenerator {
+	if l == nil || l.session == nil || l.session.backend == nil || l.session.backend.Executor == nil {
+		return nil
+	}
+	return l.session.backend.Executor.clusterIDGen()
+}
