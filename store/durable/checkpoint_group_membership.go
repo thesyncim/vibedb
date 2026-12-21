@@ -9,23 +9,54 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // A membership transition is deliberately a separate, two-slot certificate.
 // checkpoint.vgc remains the sole authority for the serving membership until
 // the catalog has published the target generation.  This file only proves that
 // the target was prepared from an exact, fully checkpointed source cut.
+//
+// The file is two equal slots. A slot holds one certificate (its header,
+// members and checksum) followed by zero fill; its size is a multiple of
+// checkpointMembershipSlotAlign large enough for the certificate. A
+// certificate that outgrows the file's slots replaces the file atomically with
+// larger ones, carrying the newest prior certificate, so membership size is
+// bounded only by the root vector's encoding.
 const (
-	checkpointMembershipFilename              = "checkpoint-membership.vgm"
-	checkpointMembershipFormat         uint16 = 0
-	checkpointMembershipSlotBytes             = 8192
-	checkpointMembershipSlots                 = 2
-	checkpointMembershipFileBytes             = checkpointMembershipSlotBytes * checkpointMembershipSlots
-	checkpointMembershipHeaderBytes           = 304
-	checkpointMembershipMemberBytes           = 104
-	checkpointMembershipChecksumOffset        = checkpointMembershipSlotBytes - sha256.Size
-	checkpointMembershipMaxMembers            = (checkpointMembershipChecksumOffset - checkpointMembershipHeaderBytes) / checkpointMembershipMemberBytes
+	checkpointMembershipFilename            = "checkpoint-membership.vgm"
+	checkpointMembershipTempFilename        = checkpointMembershipFilename + ".tmp"
+	checkpointMembershipFormat       uint16 = 0
+	checkpointMembershipSlotAlign           = 4096
+	checkpointMembershipSlots               = 2
+	checkpointMembershipHeaderBytes         = 304
+	checkpointMembershipMemberBytes         = 104
+	checkpointMembershipMaxMembers          = storeio.RootVectorMaxMembers
 )
+
+// checkpointMembershipCertificateBytes is the encoded size of a certificate
+// with count members, checksum included.
+func checkpointMembershipCertificateBytes(count int) int {
+	return checkpointMembershipHeaderBytes + count*checkpointMembershipMemberBytes + sha256.Size
+}
+
+// checkpointMembershipSlotBytes is the smallest slot holding a certificate
+// of the given encoded size.
+func checkpointMembershipSlotBytes(certificateBytes int) int {
+	return (certificateBytes + checkpointMembershipSlotAlign - 1) &^ (checkpointMembershipSlotAlign - 1)
+}
+
+// checkpointMembershipFileSlotBytes validates a certificate file's size and
+// returns its slot size.
+func checkpointMembershipFileSlotBytes(size int64) (int, error) {
+	maxSlot := checkpointMembershipSlotBytes(checkpointMembershipCertificateBytes(checkpointMembershipMaxMembers))
+	if size <= 0 || size%(checkpointMembershipSlots*checkpointMembershipSlotAlign) != 0 ||
+		size/checkpointMembershipSlots > int64(maxSlot) {
+		return 0, ErrCheckpointMembershipTransition
+	}
+	return int(size / checkpointMembershipSlots), nil
+}
 
 var checkpointMembershipMagic = [8]byte{'V', 'I', 'B', 'E', 'C', 'P', 'M', 0}
 var checkpointMembershipDigestDomain = []byte("vibedb/checkpoint-membership/format-0\x00")
@@ -472,11 +503,12 @@ func encodeCheckpointMembershipCertificate(c checkpointMembershipCertificate) ([
 		c.commandDigest == ([sha256.Size]byte{}) || c.applied == 0 {
 		return nil, ErrCheckpointMembershipTransition
 	}
-	buf := make([]byte, checkpointMembershipSlotBytes)
+	buf := make([]byte, checkpointMembershipCertificateBytes(len(c.members)))
+	checksumOffset := len(buf) - sha256.Size
 	copy(buf[:8], checkpointMembershipMagic[:])
 	binary.LittleEndian.PutUint16(buf[8:10], checkpointMembershipFormat)
 	binary.LittleEndian.PutUint16(buf[10:12], checkpointMembershipHeaderBytes)
-	binary.LittleEndian.PutUint16(buf[12:14], uint16(len(c.members)))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(len(c.members)))
 	binary.LittleEndian.PutUint64(buf[16:24], c.sequence)
 	binary.LittleEndian.PutUint64(buf[24:32], c.sourceSequence)
 	binary.LittleEndian.PutUint64(buf[32:40], c.applied)
@@ -500,28 +532,22 @@ func encodeCheckpointMembershipCertificate(c checkpointMembershipCertificate) ([
 	}
 	h := sha256.New()
 	_, _ = h.Write(checkpointMembershipDigestDomain)
-	_, _ = h.Write(buf[:checkpointMembershipChecksumOffset])
-	copy(buf[checkpointMembershipChecksumOffset:], h.Sum(nil))
+	_, _ = h.Write(buf[:checksumOffset])
+	copy(buf[checksumOffset:], h.Sum(nil))
 	return buf, nil
 }
 
+// decodeCheckpointMembershipCertificate opens one slot: a canonical
+// certificate followed only by zero fill.
 func decodeCheckpointMembershipCertificate(buf []byte) (checkpointMembershipCertificate, error) {
-	if len(buf) != checkpointMembershipSlotBytes ||
-		!slices.Equal(buf[:8], checkpointMembershipMagic[:]) ||
+	size, ok := checkpointMembershipChecksummed(buf)
+	if !ok || !slices.Equal(buf[:8], checkpointMembershipMagic[:]) ||
 		binary.LittleEndian.Uint16(buf[8:10]) != checkpointMembershipFormat ||
-		binary.LittleEndian.Uint16(buf[10:12]) != checkpointMembershipHeaderBytes {
+		binary.LittleEndian.Uint16(buf[10:12]) != checkpointMembershipHeaderBytes ||
+		slices.ContainsFunc(buf[size:], func(b byte) bool { return b != 0 }) {
 		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
 	}
-	h := sha256.New()
-	_, _ = h.Write(checkpointMembershipDigestDomain)
-	_, _ = h.Write(buf[:checkpointMembershipChecksumOffset])
-	if !slices.Equal(buf[checkpointMembershipChecksumOffset:], h.Sum(nil)) {
-		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
-	}
-	count := int(binary.LittleEndian.Uint16(buf[12:14]))
-	if count == 0 || count > checkpointMembershipMaxMembers {
-		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
-	}
+	count := int(binary.LittleEndian.Uint32(buf[12:16]))
 	c := checkpointMembershipCertificate{
 		sequence:       binary.LittleEndian.Uint64(buf[16:24]),
 		sourceSequence: binary.LittleEndian.Uint64(buf[24:32]),
@@ -547,7 +573,7 @@ func decodeCheckpointMembershipCertificate(buf []byte) (checkpointMembershipCert
 		c.members[i].generation = binary.LittleEndian.Uint64(buf[off+96 : off+104])
 	}
 	canonical, err := encodeCheckpointMembershipCertificate(c)
-	if err != nil || !slices.Equal(canonical, buf) {
+	if err != nil || !slices.Equal(canonical, buf[:size]) {
 		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
 	}
 	return c, nil
@@ -561,51 +587,69 @@ func writeCheckpointMembershipCertificate(
 	}
 	path := checkpointMembershipFilename
 	info, statErr := log.root.Lstat(path)
-	created := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !created {
+	if errors.Is(statErr, os.ErrNotExist) {
+		encoded, err := encodeCheckpointMembershipCertificate(c)
+		if err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
+		if err := replaceCheckpointMembershipFile(log, encoded, c.sequence, nil, 0); err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
+		return checkpointMembershipWitness(c), nil
+	}
+	if statErr != nil {
 		return CheckpointMembershipWitness{}, statErr
 	}
-	flags := os.O_RDWR
-	if created {
-		flags |= os.O_CREATE | os.O_EXCL
-	}
-	file, err := log.root.OpenFile(path, flags, 0o600)
+	file, err := log.root.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
 	defer file.Close()
-	if opened, statErr := file.Stat(); statErr != nil {
-		return CheckpointMembershipWitness{}, statErr
-	} else if !opened.Mode().IsRegular() || (!created && !os.SameFile(info, opened)) {
-		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
-	} else if opened.Size() != 0 && opened.Size() != checkpointMembershipFileBytes {
+	opened, err := file.Stat()
+	if err != nil {
+		return CheckpointMembershipWitness{}, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
-	if created {
-		if err := file.Truncate(checkpointMembershipFileBytes); err != nil {
-			return CheckpointMembershipWitness{}, err
-		}
+	slotBytes, err := checkpointMembershipFileSlotBytes(opened.Size())
+	if err != nil {
+		return CheckpointMembershipWitness{}, err
 	}
-	if !created {
-		prior, openErr := readCheckpointMembershipFile(file)
-		if openErr != nil {
-			return CheckpointMembershipWitness{}, openErr
-		}
-		if prior.source == c.source && prior.target == c.target &&
-			prior.authorization == c.authorization && prior.prepared == c.prepared &&
-			prior.commandDigest == c.commandDigest {
-			return checkpointMembershipWitness(prior), nil
-		}
-		c.sequence = prior.sequence + 1
-		if c.sequence == 0 {
-			return CheckpointMembershipWitness{}, ErrCheckpointGroupSequence
-		}
+	prior, err := readCheckpointMembershipFile(file)
+	if err != nil {
+		return CheckpointMembershipWitness{}, err
+	}
+	if prior.source == c.source && prior.target == c.target &&
+		prior.authorization == c.authorization && prior.prepared == c.prepared &&
+		prior.commandDigest == c.commandDigest {
+		return checkpointMembershipWitness(prior), nil
+	}
+	c.sequence = prior.sequence + 1
+	if c.sequence == 0 {
+		return CheckpointMembershipWitness{}, ErrCheckpointGroupSequence
 	}
 	encoded, err := encodeCheckpointMembershipCertificate(c)
 	if err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
-	if _, err := file.WriteAt(encoded, int64(c.sequence%checkpointMembershipSlots)*checkpointMembershipSlotBytes); err != nil {
+	if len(encoded) > slotBytes {
+		// The certificate outgrows the file's slots: replace the file with
+		// larger ones holding the newest prior certificate and this one.
+		priorEncoded, err := encodeCheckpointMembershipCertificate(prior)
+		if err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
+		if err := replaceCheckpointMembershipFile(log, encoded, c.sequence, priorEncoded, prior.sequence); err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
+		return checkpointMembershipWitness(c), nil
+	}
+	// The whole slot is written so the zero fill after a smaller
+	// certificate is canonical.
+	slot := make([]byte, slotBytes)
+	copy(slot, encoded)
+	if _, err := file.WriteAt(slot, int64(c.sequence%checkpointMembershipSlots)*int64(slotBytes)); err != nil {
 		return CheckpointMembershipWitness{}, journalCommitOutcomeUnknown(err)
 	}
 	if checkpointGroupFaultHook != nil {
@@ -621,17 +665,59 @@ func writeCheckpointMembershipCertificate(
 			return CheckpointMembershipWitness{}, err
 		}
 	}
-	if created {
-		if err := syncTxnLogDirectory(log.root); err != nil {
-			return CheckpointMembershipWitness{}, journalCommitOutcomeUnknown(err)
+	return checkpointMembershipWitness(c), nil
+}
+
+// replaceCheckpointMembershipFile publishes a certificate file whose slots fit
+// encoded: a temporary file holding encoded (and prior, when given) in their
+// sequence slots is synced, renamed over the current file and the directory is
+// synced. A crash leaves either the previous file or the new one.
+func replaceCheckpointMembershipFile(
+	log *TxnLog, encoded []byte, sequence uint64, prior []byte, priorSequence uint64,
+) error {
+	slotBytes := checkpointMembershipSlotBytes(len(encoded))
+	image := make([]byte, checkpointMembershipSlots*slotBytes)
+	copy(image[int(sequence%checkpointMembershipSlots)*slotBytes:], encoded)
+	if prior != nil {
+		if len(prior) > slotBytes || priorSequence%checkpointMembershipSlots == sequence%checkpointMembershipSlots {
+			return ErrCheckpointMembershipTransition
 		}
-		if checkpointGroupFaultHook != nil {
-			if err := checkpointGroupFaultHook(checkpointGroupAfterMembershipDirectorySync); err != nil {
-				return CheckpointMembershipWitness{}, err
-			}
+		copy(image[int(priorSequence%checkpointMembershipSlots)*slotBytes:], prior)
+	}
+	if err := log.root.Remove(checkpointMembershipTempFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := log.root.OpenFile(checkpointMembershipTempFilename, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.WriteAt(image, 0)
+	if writeErr == nil && checkpointGroupFaultHook != nil {
+		writeErr = checkpointGroupFaultHook(checkpointGroupAfterMembershipWrite)
+	}
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return errors.Join(err, log.root.Remove(checkpointMembershipTempFilename))
+	}
+	if checkpointGroupFaultHook != nil {
+		if err := checkpointGroupFaultHook(checkpointGroupAfterMembershipSync); err != nil {
+			return err
 		}
 	}
-	return checkpointMembershipWitness(c), nil
+	if err := log.root.Rename(checkpointMembershipTempFilename, checkpointMembershipFilename); err != nil {
+		return journalCommitOutcomeUnknown(err)
+	}
+	if err := syncTxnLogDirectory(log.root); err != nil {
+		return journalCommitOutcomeUnknown(err)
+	}
+	if checkpointGroupFaultHook != nil {
+		if err := checkpointGroupFaultHook(checkpointGroupAfterMembershipDirectorySync); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func openCheckpointMembershipCertificate(log *TxnLog) (checkpointMembershipCertificate, error) {
@@ -642,7 +728,7 @@ func openCheckpointMembershipCertificate(log *TxnLog) (checkpointMembershipCerti
 	if err != nil {
 		return checkpointMembershipCertificate{}, err
 	}
-	if !info.Mode().IsRegular() || info.Size() != checkpointMembershipFileBytes {
+	if !info.Mode().IsRegular() {
 		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
 	}
 	file, err := log.root.OpenFile(checkpointMembershipFilename, os.O_RDONLY, 0)
@@ -665,10 +751,19 @@ func checkpointMembershipWitness(c checkpointMembershipCertificate) CheckpointMe
 }
 
 func readCheckpointMembershipFile(file *os.File) (checkpointMembershipCertificate, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return checkpointMembershipCertificate{}, err
+	}
+	slotBytes, err := checkpointMembershipFileSlotBytes(info.Size())
+	if err != nil {
+		return checkpointMembershipCertificate{}, err
+	}
 	valid := make([]checkpointMembershipCertificate, 0, checkpointMembershipSlots)
+	buf := make([]byte, slotBytes)
 	for slot := 0; slot < checkpointMembershipSlots; slot++ {
-		buf := make([]byte, checkpointMembershipSlotBytes)
-		_, err := file.ReadAt(buf, int64(slot*checkpointMembershipSlotBytes))
+		clear(buf)
+		_, err := file.ReadAt(buf, int64(slot*slotBytes))
 		if err != nil && !errors.Is(err, io.EOF) {
 			return checkpointMembershipCertificate{}, err
 		}
@@ -724,11 +819,25 @@ func checkpointMembershipFinalizedAdvance(previous, selected checkpointMembershi
 }
 
 func checkpointMembershipChecksumValid(buf []byte) bool {
-	if len(buf) != checkpointMembershipSlotBytes {
-		return false
+	_, ok := checkpointMembershipChecksummed(buf)
+	return ok
+}
+
+// checkpointMembershipChecksummed reports the size of the certificate a slot
+// holds when its checksum matches. The member count locating the checksum is
+// trusted only once the checksum it locates verifies.
+func checkpointMembershipChecksummed(buf []byte) (int, bool) {
+	if len(buf) < checkpointMembershipCertificateBytes(1) {
+		return 0, false
 	}
+	count := uint64(binary.LittleEndian.Uint32(buf[12:16]))
+	if count == 0 || count > checkpointMembershipMaxMembers ||
+		uint64(checkpointMembershipCertificateBytes(int(count))) > uint64(len(buf)) {
+		return 0, false
+	}
+	size := checkpointMembershipCertificateBytes(int(count))
 	h := sha256.New()
 	_, _ = h.Write(checkpointMembershipDigestDomain)
-	_, _ = h.Write(buf[:checkpointMembershipChecksumOffset])
-	return slices.Equal(buf[checkpointMembershipChecksumOffset:], h.Sum(nil))
+	_, _ = h.Write(buf[:size-sha256.Size])
+	return size, slices.Equal(buf[size-sha256.Size:size], h.Sum(nil))
 }

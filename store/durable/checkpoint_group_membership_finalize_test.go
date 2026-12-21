@@ -67,7 +67,7 @@ func TestCheckpointMembershipFinalizeExactSuccessorAndSilentRetry(t *testing.T) 
 		t.Fatal(err)
 	}
 	rawAfter, err := os.ReadFile(filepath.Join(dir, checkpointMembershipFilename))
-	if err != nil || group.Stats() != before || !slices.Equal(rawBefore, rawAfter) || len(rawAfter) != checkpointMembershipFileBytes {
+	if err != nil || group.Stats() != before || !slices.Equal(rawBefore, rawAfter) {
 		t.Fatal("retry rewrote or grew fixed certificate", err)
 	}
 	wrong := command
@@ -200,7 +200,7 @@ func TestCheckpointMembershipFinalizationTornSlotRecoversPreparedWitness(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, writeErr := file.WriteAt([]byte{0xff}, int64((witness.Sequence+1)%checkpointMembershipSlots)*checkpointMembershipSlotBytes)
+	_, writeErr := file.WriteAt([]byte{0xff}, int64((witness.Sequence+1)%checkpointMembershipSlots)*checkpointMembershipTestSlotBytes(t, file))
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		t.Fatal(err)
 	}
