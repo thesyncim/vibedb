@@ -38,6 +38,10 @@ type ResidentPrimaryRouter struct {
 	floorEntry      residentRouteEntry
 	firstRealFence  []byte
 	firstRealPacked uint64
+	// Only a complete replacement creates fresh cells for every leaf of
+	// this tablet. Other structural operations share cells with older trees.
+	replacedAt     uint64
+	replacedTablet uint32
 }
 
 // buildSearchKeys remains a staging-fixture compatibility hook. The
@@ -782,8 +786,21 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 		return nil, fmt.Errorf("%w: resident replacement bounds", ErrInvalidWrite)
 	}
 	next := r.replacePersistentRange(start, end-start+1, repl, generation)
+	if len(tablets) == 1 && tablets[0].TabletID == oldTabletID {
+		next.replacedAt = generation
+		next.replacedTablet = oldTabletID
+	}
 	next.buildNS = time.Since(started).Nanoseconds()
 	return next, nil
+}
+
+// TabletPrivateSince returns the generation that detached all routing
+// cells of this tablet from older trees. Zero means no such proof.
+func (r *ResidentPrimaryRouter) TabletPrivateSince(tablet uint32) uint64 {
+	if r == nil || r.replacedTablet != tablet {
+		return 0
+	}
+	return r.replacedAt
 }
 
 func residentTabletLocalCount(set *residentTabletLocalSet) int {

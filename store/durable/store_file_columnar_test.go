@@ -2039,8 +2039,11 @@ func TestColumnarPhysicalPublicationLifetime(t *testing.T) {
 		}
 		defer snap.Close()
 		before := *snap.state
-		for range 3 {
+		for range 5 {
 			write()
+			if !table.reusableColumnarState(table.state.Load()) {
+				t.Fatal("one pinned snapshot forced immutable roots")
+			}
 		}
 		if before != *snap.state {
 			t.Fatal("changed snapshot record")
@@ -2094,10 +2097,21 @@ func TestColumnarPhysicalPublicationObservers(t *testing.T) {
 }
 
 // A writer can have no registered readers while a queued callback, an older
-// durable watermark or a checkpoint still owns one of the two publications.
+// durable watermark or a checkpoint still owns one of the publications.
 func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	var table Table
-	slots := new([2]fileStoreState)
+	slots := new(columnarPublications)
+	slots[2].root.Generation = 7
+	leases, err := storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{MaxLeases: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.leases = leases
+	pin, err := leases.Acquire(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Release()
 	slots[0].root.Generation = 1
 	slots[1].root.Generation = 2
 	table.columnarCuts.Store(slots)
@@ -2107,7 +2121,7 @@ func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	next.root.Generation = 3
 	check := func(owner string) {
 		t.Helper()
-		got := table.columnarStateLocked(next)
+		got := table.columnarStateLocked(next, false)
 		if *slots != before || table.reusableColumnarState(got) || *got != next {
 			t.Fatalf("overwrote %s", owner)
 		}
@@ -2121,12 +2135,64 @@ func TestColumnarPhysicalPublicationOwners(t *testing.T) {
 	table.primaryCheckpointBase = &slots[0]
 	check("checkpoint")
 	table.primaryCheckpointBase = nil
-	table.pendingVisible = []*fileStoreState{&slots[0]}
-	table.pendingCount = 1
+	table.pendingVisible = []*fileStoreState{&slots[0], nil, nil, &slots[1]}
+	table.pendingHead = 3
+	table.pendingCount = 2
 	check("pending callback")
-	table.pendingCount = 0
-	table.pendingVisible[0] = nil
-	if got := table.columnarStateLocked(next); got != &slots[0] || *got != next {
+	table.pendingCount = 1
+	if got := table.columnarStateLocked(next, false); got != &slots[0] || *got != next {
 		t.Fatal("unowned root was not reused")
+	}
+}
+
+func TestColumnarPinnedRouterGenerations(t *testing.T) {
+	f := openTestColumnarFile(t, filepath.Join(t.TempDir(), "pinned.vdb"))
+	defer f.Close()
+	table, err := Create(f, Options{Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	keys, b := buildColumnarTestBatch(0, 50)
+	defer columnbatch.PutBatch(b)
+	write := func() {
+		b.Cols[1].I64[0]++
+		if err := table.PutColumnarBatch(keys, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	snapshots := [2]*Snapshot{}
+	values := [2]int64{}
+	for i := range snapshots {
+		snap, err := table.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		snapshots[i] = snap
+		values[i] = b.Cols[1].I64[0]
+		write()
+		detached := table.primaryRouter.Load()
+		if detached == snap.primaryRouter {
+			t.Fatal("modified a pinned router")
+		}
+		for range 4 {
+			write()
+			if table.primaryRouter.Load() != detached {
+				t.Fatal("rebuilt a private tablet")
+			}
+		}
+	}
+	dst := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(dst)
+	for i, snap := range snapshots {
+		if snap.primaryRouter.Generation() != snap.Generation() {
+			t.Fatal("advanced pinned router")
+		}
+		found, err := snap.GetColumnarInto(keys[0], []int{1}, dst)
+		if err != nil || !found || dst.Cols[0].Int64(0) != values[i] {
+			t.Fatalf("snapshot %d: found=%t err=%v", i, found, err)
+		}
 	}
 }

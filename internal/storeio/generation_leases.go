@@ -175,6 +175,22 @@ func (l *GenerationLeases) Minimum(current uint64) uint64 {
 	return minimum
 }
 
+// Pins reports whether a lease can still refer to this exact generation.
+// An unpublished reservation protects every generation. The caller must
+// prevent new admissions until reuse completes. This check is for records
+// owned by one generation, never for pages shared across generations.
+func (l *GenerationLeases) Pins(generation uint64) bool {
+	if l == nil {
+		return false
+	}
+	for i := range l.slots {
+		if gen, active := l.slots[i].load(); active && (gen == 0 || gen == generation) {
+			return true
+		}
+	}
+	return false
+}
+
 // AnyActive reports whether any generation lease is currently held. The
 // scan can race with admission and release. A caller using a false result
 // as a storage-retirement proof must separately prevent a new Acquire until
@@ -185,6 +201,21 @@ func (l *GenerationLeases) AnyActive() bool {
 	}
 	for i := range l.slots {
 		if l.slots[i].token.Load()&leasePhaseMask != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AnyAtOrAfter reports whether a reader could hold objects created at
+// generation or later. A reservation without a generation blocks reuse.
+// As with Pins, a negative result needs an admission fence through reuse.
+func (l *GenerationLeases) AnyAtOrAfter(generation uint64) bool {
+	if l == nil {
+		return false
+	}
+	for i := range l.slots {
+		if gen, active := l.slots[i].load(); active && (gen == 0 || gen >= generation) {
 			return true
 		}
 	}

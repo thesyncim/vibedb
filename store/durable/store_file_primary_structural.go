@@ -856,6 +856,18 @@ func (c *Table) commitPrimaryStructural(
 	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, nil, nil, stage)
 }
 
+// A synced journal publishes the new root and router under one snapshot
+// gate. A lease older than a complete tablet replacement cannot reference
+// its fresh cells. Other tablets can still share cells with that snapshot.
+// This proof never permits page retirement. Recheck under the reader fence.
+func (c *Table) columnarRoutesPrivate(tablet uint32) bool {
+	if !c.syncJournalLane() || c.readEpochs.AnyActive() {
+		return false
+	}
+	since := c.primaryRouter.Load().TabletPrivateSince(tablet)
+	return since != 0 && !c.leases.AnyAtOrAfter(since)
+}
+
 func (c *Table) commitPrimaryStructuralWithCountDelta(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
@@ -950,7 +962,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}
 	var updates storeio.TabletUpdates
 	var reuse bool
-	if !isLocalized && macro == nil && edits != nil && !c.anyActiveReaders() {
+	if !isLocalized && macro == nil && edits != nil && (!c.anyActiveReaders() || c.columnarRoutesPrivate(tabletID)) {
 		updates, reuse = edits.prepare(c.primaryRouter.Load(), tabletID, generation)
 	}
 	if !isLocalized && !reuse {
@@ -1386,7 +1398,7 @@ stageStructuralExactAndState:
 	c.beginReaderFence()
 	retiring := !c.anyActiveReaders()
 	// A reader may have acquired the previous root during staging.
-	if reuse && !retiring {
+	if reuse && !retiring && !c.columnarRoutesPrivate(tabletID) {
 		reuse = false
 		nextRouter, err = c.primaryRouter.Load().ReplaceTablets(tabletID, []storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: finalLeaves}}, generation)
 		if err != nil {
@@ -1424,9 +1436,9 @@ stageStructuralExactAndState:
 		c.absorbOverlayOnStructural = false
 	}
 	var nextState *fileStoreState
-	if edits != nil && c.synchronous() && retiring && c.checkpointGroup.Load() == nil {
+	if edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
 		c.visibilityMu.Lock()
-		nextState = c.columnarStateLocked(value)
+		nextState = c.columnarStateLocked(value, retiring)
 		c.visibilityMu.Unlock()
 	} else {
 		nextState = c.nextFileState(value.root, value.fileEnd, value.freeHead)

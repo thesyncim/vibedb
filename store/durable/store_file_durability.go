@@ -375,27 +375,45 @@ func (c *Table) readerFileStateNoError() *fileStoreState {
 	return c.visibleState.Load()
 }
 
+// Two rotating records plus one for a retained snapshot or durable base.
+type columnarPublications [3]fileStoreState
+
 // A direct columnar batch can be the first columnar operation on an
 // otherwise ordinary table. Load the slot registry AFTER sampling the state
 // pointer, before reading any field. Registration precedes first publication.
 func (c *Table) reusableColumnarState(state *fileStoreState) bool {
 	slots := c.columnarCuts.Load()
-	return slots != nil && (state == &slots[0] || state == &slots[1])
+	return slots != nil && (state == &slots[0] || state == &slots[1] || state == &slots[2])
 }
 
-// columnarStateLocked is called under the writer, snapshot gate, reader
-// fence and visibility mutex. Readers can retain either displaced address.
-// A pending durability callback also owns the records in its queue.
-func (c *Table) columnarStateLocked(value fileStoreState) *fileStoreState {
-	if c.pendingCount == 0 && !c.anyActiveReaders() {
+// A durability callback owns every record still in the publication ring.
+// The caller holds visibilityMu. Only the live interval is authoritative.
+func (c *Table) pendingColumnarState(candidate *fileStoreState) bool {
+	for i := range c.pendingCount {
+		if c.pendingVisible[(c.pendingHead+i)&(len(c.pendingVisible)-1)] == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+// The writer holds the snapshot gate, reader fence and visibility mutex.
+// Leases name the exact physical root. Direct readers may be validating a
+// generation hint, so any active epoch still excludes all reusable records.
+// drained is the result of the structural writer's fenced registry scan.
+func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileStoreState {
+	if drained || !c.readEpochs.AnyActive() {
 		slots := c.columnarCuts.Load()
 		if slots == nil {
-			slots = new([2]fileStoreState)
+			slots = new(columnarPublications)
 			c.columnarCuts.Store(slots)
 		}
 		for i := range slots {
 			next := &slots[i]
-			if next == c.state.Load() || next == c.visibleState.Load() || next == c.durableState.Load() || next == c.primaryCheckpointBase {
+			if next == c.state.Load() || next == c.visibleState.Load() || next == c.durableState.Load() || next == c.primaryCheckpointBase || c.pendingColumnarState(next) {
+				continue
+			}
+			if !drained && c.leases.Pins(next.root.Generation) {
 				continue
 			}
 			*next = value
@@ -411,7 +429,7 @@ func (c *Table) columnarStateLocked(value fileStoreState) *fileStoreState {
 // packed row overlay. The writer holds snapshotGate and the epoch fence.
 func (c *Table) publishColumnarCut(value fileStoreState) {
 	c.visibilityMu.Lock()
-	next := c.columnarStateLocked(value)
+	next := c.columnarStateLocked(value, false)
 	c.pageValidator.update(next)
 	c.state.Store(next)
 	if c.committer.Failure() == nil {

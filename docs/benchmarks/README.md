@@ -1223,7 +1223,7 @@ created by `nextFileState` for publication.
 ### Reusing physical columnar publication records
 
 The earlier measurements used a new immutable record for every physical
-commit. Synchronous columnar writes now alternate between two records
+commit. The first reuse implementation alternated between two records
 when the previous one is safe to overwrite. This includes direct
 `PutColumnarBatch` calls on a table created without a column schema.
 The durability barriers and on-disk format are unchanged.
@@ -1246,7 +1246,39 @@ heap profiling enabled averaged 1 B/op across 3,000 commits of 1,024
 rows. The repeated allocation of blocks of 17 state records disappeared.
 The benchmark still rounds byte counts and does not prove zero heap.
 
-The writer falls back to immutable records while readers or queued
-durability callbacks retain state. It also excludes records that still
-name the writer, visible, durable or checkpoint root. Checkpoint groups
-and asynchronous physical writes keep their existing publication paths.
+### Rewrites with a pinned snapshot
+
+The writer now keeps three publication records per active columnar
+table. One can remain pinned while the other two alternate. The extra
+record holds 280 bytes of state on 64-bit Go. A lease protects its exact
+physical generation. The writer also checks the live portion of the
+durability queue and the current, visible, durable and checkpoint roots.
+An active direct read or three occupied records still require an immutable
+fallback. Asynchronous writes and checkpoint groups keep their existing
+physical publication paths.
+
+On a synchronous journal-backed table, the first edit after a snapshot
+copies the affected tablet's routing entries. Later edits can update those
+entries while every snapshot predates that copy. The writer checks again
+under the publication fence. Shared entries in other tablets and the
+rules for retiring disk pages remain unchanged.
+
+Run `go test ./store/durable -run '^$' -bench '^BenchmarkColumnarPinnedRewrite$' -benchmem -benchtime=512x`.
+The benchmark replaces 50 rows per synchronous commit and refreshes the
+snapshot through `SnapshotInto` every 32 commits. The timer includes
+snapshot acquisition and the first copy after each refresh.
+
+Four alternating pairs on Linux arm64 tmpfs with two Go processors
+compared the same benchmark against `021129d0d`. Each run used 512
+commits. The table shows medians.
+
+| Rows and readers | Earlier heap | New heap | Earlier time | New time |
+| --- | ---: | ---: | ---: | ---: |
+| 50, snapshot refreshed every 32 commits | 3,409 B/op | 190 B/op | 66.7 µs | 54.7 µs |
+| 50, no reader | 0 B/op | 5 B/op | 64.9 µs | 62.2 µs |
+| 1,024, no reader | 0 B/op | 0 B/op | 531 µs | 523 µs |
+
+Pinned writes used 94.4% less heap. Their reported allocation count
+fell from 9 to 0 per operation after rounding. Refreshing the snapshot
+still incurs a routing copy. Without readers, individual runs measured
+0–10 B/op across both versions. Timing varied widely across pairs.

@@ -1045,3 +1045,28 @@ func TestGenerationLeasesReservedFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGenerationLeasesPinExactRecord(t *testing.T) {
+	leases, err := NewGenerationLeases(GenerationLeaseOptions{MaxLeases: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := leases.Acquire(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !leases.AnyAtOrAfter(41) || !leases.AnyAtOrAfter(42) || leases.AnyAtOrAfter(43) {
+		t.Fatal("incorrect generation threshold")
+	}
+	if !leases.Pins(42) || leases.Pins(43) || leases.Pins(41) {
+		t.Fatal("incorrect exact generation pin")
+	}
+	pin.Release()
+	if leases.Pins(42) {
+		t.Fatal("released record pinned")
+	}
+	leases.slots[0].token.Store(leaseReserved)
+	if !leases.Pins(42) || !leases.Pins(43) || !leases.AnyAtOrAfter(43) {
+		t.Fatal("ignored unpublished reservation")
+	}
+}
