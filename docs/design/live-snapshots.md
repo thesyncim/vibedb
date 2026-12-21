@@ -201,9 +201,9 @@ Keep visitor effects private until the call succeeds, since earlier rows
 can be delivered again.
 
 The cursor keeps positions per table and reuses record buffers. If the
-next append would make the group exceed 45,043 sectors of 512 bytes,
+next append would make the group exceed 51,563 sectors of 512 bytes,
 the publisher tries to pack completed journal appends in place. It keeps
-the whole cut in one frame. A cut can therefore carry more than 22 MiB
+the whole cut in one frame. A cut can therefore carry more than 25 MiB
 of original records across several tables. If packing is insufficient,
 the publisher can [stream the cut to the WAL](#oversized-cuts). Recycling,
 schema or job changes and a full destination journal can still force a
@@ -641,7 +641,7 @@ checks each block again as it reads entries from the WAL. Budget memory
 for the decision prefix, one encoded entry and a decoded journal.
 
 The 32-bit frame length includes 82 bytes of framing. Each individual
-record still has to fit the ordinary 45,043-sector journal profile. A new
+record still has to fit the ordinary 51,563-sector journal profile. A new
 seed can be necessary if those bounds are exceeded or temporary storage
 is unavailable. A failed transfer must be retried from the last verified
 position.

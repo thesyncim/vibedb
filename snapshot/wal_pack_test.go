@@ -23,6 +23,9 @@ func TestPackedMultiJournalCut(t *testing.T) {
 }
 
 func checkPackedCut(t *testing.T, random int) {
+	// Two journals of batches 48 KiB each must together exceed the ordinary
+	// journal ceiling (51,563 sectors), so each journal holds 288 batches.
+	const batches = 288
 	root, dir := t.TempDir(), t.TempDir()
 	rng := rand.New(rand.NewPCG(1234, 5678))
 	last := make(map[string][]byte)
@@ -46,7 +49,7 @@ func checkPackedCut(t *testing.T, random int) {
 		defer m.Close()
 		var refs [2]storeio.TxnTableRef
 		for i := range refs {
-			refs[i] = storeio.TxnTableRef{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PreparedGeneration: 257}
+			refs[i] = storeio.TxnTableRef{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PreparedGeneration: batches + 1}
 		}
 		if _, err = m.AppendDecision(1, refs[:]); err != nil {
 			t.Fatal(err)
@@ -68,7 +71,7 @@ func checkPackedCut(t *testing.T, random int) {
 		}
 		defer f.Close()
 		sources[name] = f
-		h := storeio.RecoveryJournalHeader{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PageSize: 4096, SectorSize: storeio.RecoveryJournalMinSectorSize, BaseGeneration: 1, Capacity: 13 << 20}
+		h := storeio.RecoveryJournalHeader{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PageSize: 4096, SectorSize: storeio.RecoveryJournalMinSectorSize, BaseGeneration: 1, Capacity: 15 << 20}
 		r, err := storeio.CreateRecoveryJournal(f, h)
 		if err != nil {
 			t.Fatal(err)
@@ -89,13 +92,13 @@ func checkPackedCut(t *testing.T, random int) {
 			t.Fatal(err)
 		}
 		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, 48<<10)}}
-		for j := range 256 {
+		for j := range batches {
 			if i == random || random == 2 {
 				for j := range entry[0].Value {
 					entry[0].Value[j] = byte(rng.Uint32())
 				}
 			}
-			if random == 2 && j == 255 {
+			if random == 2 && j == batches-1 {
 				_, err = r.AppendConditionalBatch(r.LiveEndGeneration()+1, marker.MarkerID, marker.Epoch, 1, entry)
 			} else {
 				_, err = r.AppendBatch(r.LiveEndGeneration()+1, entry)

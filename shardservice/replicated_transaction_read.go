@@ -448,6 +448,11 @@ func validReplicatedTargetAffectedRows(
 	switch state {
 	case distributedtxn.TargetReleased:
 		return record.AffectedRowsValid || record.AffectedRows == 0
+	case distributedtxn.TargetReleasing:
+		// An applying paged release accumulates the rows of the pages it
+		// already released; the count becomes valid only when the final page
+		// releases the target. An aborting release keeps zero.
+		return !record.AffectedRowsValid && record.AffectedRows >= 0
 	default:
 		return !record.AffectedRowsValid && record.AffectedRows == 0
 	}
