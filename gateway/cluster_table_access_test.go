@@ -1,0 +1,339 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/sql/driver"
+)
+
+// countingParticipants counts participant round trips: one per point read,
+// batched read and key page.
+type countingParticipants struct {
+	*ShardParticipantAdapter
+	points, batches, pages atomic.Int64
+}
+
+func (c *countingParticipants) ReadMVCC(ctx context.Context, groupID uint64, key []byte, cut hlc.ReadCut, txnID uint64) (distributedtxn.ParticipantReadResult, error) {
+	c.points.Add(1)
+	return c.ShardParticipantAdapter.ReadMVCC(ctx, groupID, key, cut, txnID)
+}
+
+func (c *countingParticipants) ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, txnID uint64) ([]distributedtxn.ParticipantReadResult, error) {
+	c.batches.Add(1)
+	out := make([]distributedtxn.ParticipantReadResult, len(keys))
+	for i, key := range keys {
+		res, err := c.ShardParticipantAdapter.ReadMVCC(ctx, groupID, key, cut, txnID)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+func (c *countingParticipants) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, scratch *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
+	c.pages.Add(1)
+	return c.ShardParticipantAdapter.ScanKeyPageInto(ctx, groupID, prefix, after, limit, scratch)
+}
+
+func (c *countingParticipants) reset() { c.points.Store(0); c.batches.Store(0); c.pages.Store(0) }
+
+type clusterAccessHarness struct {
+	exec  *Executor
+	snap  *Snapshot
+	coord *distributedtxn.InteractiveCoordinator
+	parts *countingParticipants
+}
+
+func newClusterAccessHarness(t *testing.T) *clusterAccessHarness {
+	t.Helper()
+	exec, snap := buildFKTestSnapshot(t, []struct {
+		name string
+		ddl  string
+	}{{"items", `CREATE TABLE items (id TEXT PRIMARY KEY, n INTEGER)`}}, false)
+	parts := &countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock:        hlc.NewClock(nil, 0),
+		Decisions:    distributedtxn.NewMemoryDecisionStore(),
+		Participants: parts,
+		Isolation:    distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &clusterAccessHarness{exec: exec, snap: snap, coord: coord, parts: parts}
+}
+
+func (h *clusterAccessHarness) begin(t testing.TB, ws *DistributedTxWorkspace) (*DistributedTxSession, *clusterTable) {
+	t.Helper()
+	s, err := h.exec.BeginDistributedTxInto(context.Background(), h.coord, driver.TxOptions{}, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := newClusterTable(s.txn, h.snap, "items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, table
+}
+
+func itemKey(i int) []byte {
+	k, _ := orderedkey.AppendStringString(nil, fmt.Sprintf("k%04d", i), orderedkey.Ascending)
+	return k
+}
+
+func itemDoc(i int) []byte { return []byte(fmt.Sprintf(`{"id":"k%04d","n":%d}`, i, i)) }
+
+func TestClusterTableAccessContract(t *testing.T) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(t)
+	const rows = 200
+	var ws DistributedTxWorkspace
+	s, table := h.begin(t, &ws)
+	for i := range rows {
+		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	s, table = h.begin(t, &ws)
+	keys := make([][]byte, rows+1)
+	for i := range rows {
+		keys[i] = itemKey(i)
+	}
+	keys[rows] = itemKey(rows + 7) // missing
+	found := make([]bool, len(keys))
+	var batch tableaccess.RowBatch
+	h.parts.reset()
+	if err := table.Get(ctx, keys, &batch, found); err != nil {
+		t.Fatal(err)
+	}
+	if batch.Len() != rows || found[rows] {
+		t.Fatalf("Get found %d rows, missing key found=%v", batch.Len(), found[rows])
+	}
+	for i := range rows {
+		if !found[i] || string(batch.Key(i)) != string(keys[i]) || string(batch.Doc(i)) != string(itemDoc(i)) {
+			t.Fatalf("row %d: found=%v key=%q doc=%s", i, found[i], batch.Key(i), batch.Doc(i))
+		}
+	}
+	shards := int64(len(table.shards))
+	if got := h.parts.batches.Load(); got > shards || h.parts.points.Load() != 0 {
+		t.Fatalf("Get of %d keys took %d batched and %d point reads over %d shards, want at most one batch per shard",
+			len(keys), got, h.parts.points.Load(), shards)
+	}
+	t.Logf("Get %d keys: %d round trips over %d shards", len(keys), h.parts.batches.Load()+h.parts.points.Load(), shards)
+
+	// Own writes are visible to the scan; deleted rows are not.
+	for i := 0; i < rows; i += 2 {
+		if err := table.Delete(ctx, itemKey(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := table.Put(ctx, itemKey(rows+1), itemDoc(rows+1)); err != nil {
+		t.Fatal(err)
+	}
+	h.parts.reset()
+	seen := map[string]string{}
+	err := table.Scan(ctx, tableaccess.Span{}, 16, func(b *tableaccess.RowBatch) error {
+		if b.Len() > 16 {
+			t.Fatalf("batch of %d rows, want at most 16", b.Len())
+		}
+		for i := range b.Len() {
+			seen[string(b.Key(i))] = string(b.Doc(i))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != rows/2+1 {
+		t.Fatalf("scan saw %d rows, want %d", len(seen), rows/2+1)
+	}
+	for i := 1; i < rows; i += 2 {
+		if seen[string(itemKey(i))] != string(itemDoc(i)) {
+			t.Fatalf("scan missed row %d", i)
+		}
+	}
+	if seen[string(itemKey(rows+1))] != string(itemDoc(rows+1)) {
+		t.Fatal("scan missed the transaction's own insert")
+	}
+	t.Logf("scan: %d key pages, %d batched reads, %d point reads", h.parts.pages.Load(), h.parts.batches.Load(), h.parts.points.Load())
+
+	// A bounded span and an early stop.
+	n := 0
+	span := tableaccess.Span{Lower: itemKey(51), Upper: itemKey(61)}
+	if err := table.Scan(ctx, span, 0, func(b *tableaccess.RowBatch) error {
+		for i := range b.Len() {
+			if !span.Contains(b.Key(i)) {
+				t.Fatalf("row %q outside span", b.Key(i))
+			}
+		}
+		n += b.Len()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 {
+		t.Fatalf("span scan saw %d rows, want 5", n)
+	}
+	if err := table.Scan(ctx, tableaccess.Span{}, 1, func(*tableaccess.RowBatch) error { return tableaccess.ErrStop }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClusterTableAccessWarmedGetAllocations(t *testing.T) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(t)
+	var ws DistributedTxWorkspace
+	s, table := h.begin(t, &ws)
+	for i := range 64 {
+		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, table = h.begin(t, &ws)
+	defer s.Rollback(ctx)
+	keys := make([][]byte, 64)
+	for i := range keys {
+		keys[i] = itemKey(i)
+	}
+	found := make([]bool, len(keys))
+	var batch tableaccess.RowBatch
+	get := func() {
+		batch.Reset()
+		if err := table.Get(ctx, keys, &batch, found); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get()
+	// The adapter's own work is allocation-free; what remains is the
+	// transaction's read path and the test participant store.
+	t.Logf("warmed Get of %d keys: %.0f allocs", len(keys), testing.AllocsPerRun(20, get))
+}
+
+func BenchmarkClusterTableAccessGet(b *testing.B) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(&testing.T{})
+	var ws DistributedTxWorkspace
+	s, table := h.begin(b, &ws)
+	const n = 256
+	for i := range n {
+		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	keys := make([][]byte, n)
+	rowKeys := make([][]byte, n)
+	groups := make([]uint64, n)
+	for i := range keys {
+		keys[i] = itemKey(i)
+		rowKeys[i] = append(append([]byte(nil), table.prefix...), keys[i]...)
+		groups[i], _ = table.route(keys[i])
+	}
+	found := make([]bool, n)
+	var batch tableaccess.RowBatch
+	b.Run("contract", func(b *testing.B) {
+		s, table := h.begin(b, &ws)
+		defer s.Rollback(ctx)
+		h.parts.reset()
+		b.ReportAllocs()
+		for b.Loop() {
+			batch.Reset()
+			if err := table.Get(ctx, keys, &batch, found); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(h.parts.batches.Load()+h.parts.points.Load())/float64(b.N), "roundtrips/op")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/key")
+	})
+	b.Run("per-key-read", func(b *testing.B) {
+		s, _ := h.begin(b, &ws)
+		defer s.Rollback(ctx)
+		h.parts.reset()
+		b.ReportAllocs()
+		for b.Loop() {
+			for i := range rowKeys {
+				if _, _, err := s.txn.Read(ctx, groups[i], rowKeys[i]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		b.ReportMetric(float64(h.parts.batches.Load()+h.parts.points.Load())/float64(b.N), "roundtrips/op")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/key")
+	})
+}
+
+func TestClusterTableAccessTxn(t *testing.T) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(t)
+	open := func() tableaccess.Txn {
+		s, err := h.exec.BeginDistributedTxInto(ctx, h.coord, driver.TxOptions{}, new(DistributedTxWorkspace))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.TableAccess(h.snap)
+	}
+	count := func(x tableaccess.Txn) int {
+		r, err := x.Reader("items")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		if err := r.Scan(ctx, tableaccess.Span{}, 0, func(b *tableaccess.RowBatch) error { n += b.Len(); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	x := open()
+	w, err := x.Writer("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		if err := w.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := x.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Reader("items"); err != tableaccess.ErrTxnDone {
+		t.Fatalf("Reader after Commit: %v", err)
+	}
+	x = open()
+	w, _ = x.Writer("items")
+	if err := w.Delete(ctx, itemKey(0)); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(x); n != 9 {
+		t.Fatalf("own delete: %d rows, want 9", n)
+	}
+	if err := x.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(open()); n != 10 {
+		t.Fatalf("after rollback: %d rows, want 10", n)
+	}
+	if _, err := open().Reader("missing"); err != tableaccess.ErrUnknownTable {
+		t.Fatalf("unknown table: %v", err)
+	}
+}

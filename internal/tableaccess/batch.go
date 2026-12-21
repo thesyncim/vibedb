@@ -83,6 +83,12 @@ func (b *RowBatch) appendBorrowed(key, doc []byte) {
 	b.views = append(b.views, key, doc)
 }
 
+// AppendBorrowed adds a row the batch does not own, for backends outside
+// this package. The caller guarantees key and doc stay valid and unchanged
+// until the batch is Reset. A batch holds either borrowed or owned rows,
+// never both.
+func AppendBorrowed(b *RowBatch, key, doc []byte) { b.appendBorrowed(key, doc) }
+
 // appendKeyed appends key and then lets fill append the row's document
 // directly into the batch buffer, so a backend that can copy out of its
 // pages writes the document exactly once. A row fill reports missing is

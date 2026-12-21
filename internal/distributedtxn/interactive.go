@@ -2043,6 +2043,10 @@ type ScanScratch struct {
 	covered   bool
 	pageGroup uint64
 	fence     int
+	// remoteIdx and remoteKeys hold a batched read's keys that missed the
+	// write set, reused so a warmed batched read does not allocate them.
+	remoteIdx  []int
+	remoteKeys [][]byte
 }
 
 // pageOf reports whether keys is (a prefix of) the scratch's current page.
@@ -2134,6 +2138,14 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	t.touchActivityLocked()
 	var remoteIdx []int
 	var remoteKeys [][]byte
+	if scratch != nil {
+		clear(scratch.remoteKeys)
+		remoteIdx, remoteKeys = scratch.remoteIdx[:0], scratch.remoteKeys[:0]
+		defer func() {
+			clear(remoteKeys)
+			scratch.remoteIdx, scratch.remoteKeys = remoteIdx[:0], remoteKeys[:0]
+		}()
+	}
 	var g *txnGroupState
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
