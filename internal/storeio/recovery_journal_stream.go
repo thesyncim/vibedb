@@ -111,7 +111,7 @@ func (s *recoveryRecordStream) fillFrom(cursor uint64, needed int, base int64) e
 		retained = s.buffer[int(cursor-s.start):]
 	}
 	if cap(s.buffer) < needed {
-		next := make([]byte, min(int(s.capacity), max(recoveryReadWindowBytes, needed)))
+		next := make([]byte, int(min(s.capacity, uint64(max(recoveryReadWindowBytes, needed)))))
 		copy(next, retained)
 		s.buffer = next[:len(retained)]
 	} else {
@@ -121,7 +121,7 @@ func (s *recoveryRecordStream) fillFrom(cursor uint64, needed int, base int64) e
 	s.start = cursor
 	// Reused storage may be much larger than this record. Keep read-ahead tied
 	// to current work, not the largest record encountered by an earlier replay.
-	end := min(cap(s.buffer), max(recoveryReadWindowBytes, needed), int(s.capacity-cursor))
+	end := int(min(s.capacity-cursor, uint64(min(cap(s.buffer), max(recoveryReadWindowBytes, needed)))))
 	previous := len(s.buffer)
 	s.buffer = s.buffer[:end]
 	off := base + int64(cursor) + int64(previous)

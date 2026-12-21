@@ -568,10 +568,11 @@ can copy that suffix into memory and close the file. The spill holds up to 45,04
 
 The restore journal accumulates changes since the seed, including changes
 the mirror already acknowledged. For adaptive tables it can grow past
-the source's working capacity in 1 MiB increments. Allow up to just under
-2 GiB per table on the restore volume. A clean close after replay reclaims
-the extra space. Fixed journals keep their original size. When the restore
-journal fills, the publisher needs a new seed.
+the source's working capacity in 1 MiB increments. Budget disk for the uncompressed redo since the seed,
+even when the WAL transfers compressed blocks. Adaptive growth uses signed
+64-bit file offsets. The filesystem and available disk may impose smaller
+limits. A clean close after replay reclaims the extra space. Fixed journals
+keep their original size and require a new seed when full.
 
 Restore hashes the frame while patching a private copy. Raw appends use
 64 KiB chunks. A packed entry can require space for one encoded journal.

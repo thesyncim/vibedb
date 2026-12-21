@@ -83,3 +83,55 @@ func BenchmarkExtendedImageGrowth(b *testing.B) {
 		}
 	}
 }
+
+// A sparse file exercises high offsets without writing a multi-GiB journal.
+func TestExtendedImageWideOffsets(t *testing.T) {
+	r, _ := createTestAdaptiveJournal(t, 0, 2<<20)
+	defer r.Close()
+	p := r.Position()
+	const high = uint64(4 << 30)
+	p.Header.Capacity = high
+	p.Offset = high
+	var d ImageDelta
+	if err := p.growImage(&d, "items", 512); err != nil {
+		t.Fatal(err)
+	}
+	_, _, size, slots, err := d.Take()
+	if err != nil || size != high+(1<<20)+recoveryJournalRegionStart {
+		t.Fatal(size, err)
+	}
+	h, err := DecodeRecoveryJournalHeader(slots)
+	if err != nil || h != p.Header {
+		t.Fatal(h, err)
+	}
+	if err = r.file.Truncate(int64(size)); err != nil {
+		t.Fatal(err)
+	}
+	var sector [512]byte
+	if _, err = EncodeRecoveryRecord(sector[:], 512, RecoveryRecord{Sequence: 1, Generation: 2, Kind: RecoveryRecordKindPut, Key: []byte("high"), Value: []byte("value")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.file.WriteAt(sector[:], int64(p.FileOffset())); err != nil {
+		t.Fatal(err)
+	}
+	var stream recoveryRecordStream
+	if err = stream.open(r.file, h.Capacity); err != nil {
+		t.Fatal(err)
+	}
+	rec, n, err := stream.record(high, 512, 1)
+	if err != nil || n != 512 || string(rec.Key) != "high" || string(rec.Value) != "value" || cap(stream.buffer) > recoveryReadWindowBytes {
+		t.Fatal(n, cap(stream.buffer), err)
+	}
+	// A forged length must not expand the read window to the file size.
+	binary.LittleEndian.PutUint32(sector[28:], 1<<31)
+	if _, err = r.file.WriteAt(sector[:], recoveryJournalRegionStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = stream.record(0, 512, 1); err == nil || cap(stream.buffer) > recoveryReadWindowBytes {
+		t.Fatal(cap(stream.buffer), err)
+	}
+	h.Capacity = ReplicaJournalMaxBytes + 512
+	if _, err = EncodeRecoveryJournalHeader(slots, h); err == nil {
+		t.Fatal("accepted file size beyond signed offsets")
+	}
+}

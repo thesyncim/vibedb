@@ -96,9 +96,10 @@ const (
 	RecoveryJournalMaxCapacityBytes = uint64(45043) * RecoveryJournalMinSectorSize
 
 	// ReplicaJournalMaxBytes bounds the cumulative records in a translated
-	// restore file. Keep the entire file addressable by a signed 32-bit int.
+	// restore file. The packed offset tag uses bit 63, so the complete file
+	// must fit a signed file offset. Only read windows need to fit an int.
 	// Ordinary writes and individual recovery records retain their own bound.
-	ReplicaJournalMaxBytes = uint64(1<<31 - recoveryJournalRegionStart - RecoveryJournalMinSectorSize)
+	ReplicaJournalMaxBytes = uint64(1<<63 - recoveryJournalRegionStart - RecoveryJournalMinSectorSize)
 
 	// RecoveryJournalFormat is the sole admitted recovery-journal grammar.
 	RecoveryJournalFormat = uint32(0)

@@ -10,7 +10,8 @@ import (
 func TestImagePackMixedBlocks(t *testing.T) {
 	var d ImageDelta
 	const size = 3*imageBlock + 17
-	raw, err := d.reserve("test.vjc.rjournal", recoveryJournalRegionStart, 0, size)
+	const start = 1<<32 + recoveryJournalRegionStart
+	raw, err := d.reserve("test.vjc.rjournal", start, 0, size)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +24,7 @@ func TestImagePackMixedBlocks(t *testing.T) {
 		t.Fatal(len(d), err)
 	}
 	var z ImageInflater
-	for _, fault := range []string{"none", "oversize", "zero-block", "trailing", "short", "offset"} {
+	for _, fault := range []string{"none", "oversize", "zero-block", "trailing", "short", "offset", "overflow"} {
 		test := ImageDelta(bytes.Clone(d))
 		switch fault {
 		case "oversize":
@@ -36,12 +37,14 @@ func TestImagePackMixedBlocks(t *testing.T) {
 		case "short":
 			test = test[:len(test)-1]
 			binary.LittleEndian.PutUint32(test[17:], binary.LittleEndian.Uint32(test[17:])-1)
+		case "overflow":
+			binary.LittleEndian.PutUint64(test[1:], packedImageOffset|(recoveryJournalRegionStart+ReplicaJournalMaxBytes-size+1))
 		case "offset":
 			binary.LittleEndian.PutUint64(test[1:], packedImageOffset|1)
 		}
-		_, _, _, got, err := z.Take(&test)
+		_, off, _, got, err := z.Take(&test)
 		if fault == "none" {
-			if err != nil || !bytes.Equal(got, want) {
+			if err != nil || off != start || !bytes.Equal(got, want) {
 				t.Fatal("wrong content", err)
 			}
 		} else if err == nil {

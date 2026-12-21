@@ -387,10 +387,12 @@ in format compatibility checks.
 
 Flag 16 marks an adaptive restore journal whose record region exceeds
 45,043 sectors. It is required above that threshold and invalid below
-or at it. The largest extended file is 2 GiB minus one 512-byte sector,
-including both header slots. Each record still fits the ordinary journal
-limit. Restore checks both copies of an extended growth header before
-resizing. Readers without flag 16 support reject extended journals.
+or at it. The complete file, including both header slots, must fit a
+signed 64-bit offset. The high bit of a WAL entry offset identifies packed
+blocks. An entry cannot extend past the last complete sector. Each record
+still fits the ordinary journal limit. Restore checks both copies of an
+extended growth header before resizing. Readers without flag 16 support
+reject extended journals.
 
 Flag 8 is specific to the redo journal and combines with the capacity
 flags. A checkpointed publisher can carry a proof across journal recycles.
