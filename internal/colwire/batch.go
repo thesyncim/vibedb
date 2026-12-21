@@ -122,7 +122,7 @@ func (b *Batch) DecodeColumn(col int, dst []query.Cell) []query.Cell {
 // rowTile is the row-major decode tile: a multiple of 64 so tiles start on
 // null-bitmap word boundaries, small enough that a tile of a wide row stays
 // in L1/L2 while every column writes into it.
-const rowTile = 128
+const rowTile = 256
 
 // DecodeRowMajor decodes the whole batch into dst[:Rows()*Cols()] in
 // row-major order (cell (r, c) at r*Cols()+c), reusing dst's capacity. Cells
@@ -155,142 +155,220 @@ func (b *Batch) DecodeRowMajorOwned(dst []query.Cell, arena []byte) ([]query.Cel
 }
 
 // fill writes rows [r0, r1) of the column to dst[k], dst[k+stride], ....
+// r0 must be a multiple of 64. Each value shape has its own small loop.
 func (c *colState) fill(dst []query.Cell, k, stride, r0, r1 int) {
-	null := query.NullCell()
 	if c.allNull {
-		for r := r0; r < r1; r++ {
-			dst[k] = null
-			k += stride
-		}
+		fillNull(dst, k, stride, r1-r0)
 		return
 	}
-	nulls := c.nulls
 	j := r0
-	if nulls != nil {
-		j = int(c.rank[r0>>6]) // r0 is a multiple of 64
+	if c.nulls != nil {
+		j = int(c.rank[r0>>6])
 	}
 	if c.nchild != 1 {
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = c.child[c.tags[j]].at(int(c.idx[j]))
-				j++
-			}
-			k += stride
-		}
+		c.fillMixed(dst, k, stride, r0, r1, j)
 		return
 	}
 	v := &c.child[0]
+	nulls := c.nulls
 	switch v.mode {
 	case modeConst:
-		cst := v.cst
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = cst
-			}
-			k += stride
-		}
-		return
+		fillConst(dst, k, stride, r0, r1, nulls, v.cst)
 	case modeDict:
-		dict, codes := v.dict, v.codes
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = dict[codes[j]]
-				j++
-			}
-			k += stride
-		}
-		return
+		fillDict(dst, k, stride, r0, r1, j, nulls, v.dict, v.codes)
 	case modeCells:
-		cells := v.cells
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = cells[j]
-				j++
+		fillDict(dst, k, stride, r0, r1, j, nulls, v.cells, nil)
+	default:
+		switch v.kind {
+		case kindInt:
+			fillInt(dst, k, stride, r0, r1, j, nulls, v.ints)
+		case kindFloat:
+			fillFloat(dst, k, stride, r0, r1, j, nulls, v.floats)
+		case kindBool:
+			fillBool(dst, k, stride, r0, r1, j, nulls, v.bits)
+		case kindStr:
+			fillStr(dst, k, stride, r0, r1, j, nulls, v.offs, v.data)
+		default:
+			fillJSON(dst, k, stride, r0, r1, j, nulls, v.offs, v.data)
+		}
+	}
+}
+
+func isNullRow(nulls []uint64, r int) bool { return nulls[r>>6]>>(uint(r)&63)&1 != 0 }
+
+func fillNull(dst []query.Cell, k, stride, n int) {
+	null := query.NullCell()
+	for ; n > 0; n-- {
+		dst[k] = null
+		k += stride
+	}
+}
+
+func fillConst(dst []query.Cell, k, stride, r0, r1 int, nulls []uint64, cst query.Cell) {
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if nulls != nil && isNullRow(nulls, r) {
+			dst[k] = null
+		} else {
+			dst[k] = cst
+		}
+		k += stride
+	}
+}
+
+// fillDict copies dict[codes[j]] (or dict[j] when codes is nil).
+func fillDict(dst []query.Cell, k, stride, r0, r1, j int, nulls []uint64, dict []query.Cell, codes []int64) {
+	if nulls == nil {
+		if codes == nil {
+			for _, c := range dict[j : j+r1-r0] {
+				dst[k] = c
+				k += stride
 			}
+			return
+		}
+		for _, code := range codes[j : j+r1-r0] {
+			dst[k] = dict[code]
 			k += stride
 		}
 		return
 	}
-	switch v.kind {
-	case kindInt:
-		ints := v.ints
-		if nulls == nil {
-			ints = ints[r0:r1]
-			for _, x := range ints {
-				dst[k] = query.Int64Cell(x)
-				k += stride
-			}
-			return
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if isNullRow(nulls, r) {
+			dst[k] = null
+		} else if codes == nil {
+			dst[k] = dict[j]
+			j++
+		} else {
+			dst[k] = dict[codes[j]]
+			j++
 		}
-		for r := r0; r < r1; r++ {
-			if nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = query.Int64Cell(ints[j])
-				j++
-			}
+		k += stride
+	}
+}
+
+func fillInt(dst []query.Cell, k, stride, r0, r1, j int, nulls []uint64, ints []int64) {
+	if nulls == nil {
+		for _, x := range ints[j : j+r1-r0] {
+			dst[k] = query.Int64Cell(x)
 			k += stride
 		}
-	case kindFloat:
-		fs := v.floats
-		if nulls == nil {
-			fs = fs[r0:r1]
-			for _, x := range fs {
-				dst[k] = query.Float64Cell(x)
-				k += stride
-			}
-			return
+		return
+	}
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if isNullRow(nulls, r) {
+			dst[k] = null
+		} else {
+			dst[k] = query.Int64Cell(ints[j])
+			j++
 		}
-		for r := r0; r < r1; r++ {
-			if nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = query.Float64Cell(fs[j])
-				j++
-			}
+		k += stride
+	}
+}
+
+func fillFloat(dst []query.Cell, k, stride, r0, r1, j int, nulls []uint64, fs []float64) {
+	if nulls == nil {
+		for _, x := range fs[j : j+r1-r0] {
+			dst[k] = query.Float64Cell(x)
 			k += stride
 		}
-	case kindBool:
-		bm := v.bits
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
+		return
+	}
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if isNullRow(nulls, r) {
+			dst[k] = null
+		} else {
+			dst[k] = query.Float64Cell(fs[j])
+			j++
+		}
+		k += stride
+	}
+}
+
+func fillBool(dst []query.Cell, k, stride, r0, r1, j int, nulls []uint64, bm []byte) {
+	t, f := query.BoolCell(true), query.BoolCell(false)
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if nulls != nil && isNullRow(nulls, r) {
+			dst[k] = null
+		} else {
+			if bm[j>>3]>>(uint(j)&7)&1 != 0 {
+				dst[k] = t
 			} else {
-				dst[k] = query.BoolCell(bm[j>>3]>>(uint(j)&7)&1 != 0)
-				j++
+				dst[k] = f
 			}
+			j++
+		}
+		k += stride
+	}
+}
+
+func fillStr(dst []query.Cell, k, stride, r0, r1, j int, nulls []uint64, offs []uint32, data []byte) {
+	if nulls == nil {
+		o := offs[j : j+r1-r0+1]
+		for i := 0; i+1 < len(o); i++ {
+			dst[k] = query.StringCell(byteview.String(data[o[i]:o[i+1]]))
 			k += stride
 		}
-	case kindStr:
-		offs, data := v.offs, v.data
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				dst[k] = query.StringCell(byteview.String(data[offs[j]:offs[j+1]]))
-				j++
-			}
-			k += stride
+		return
+	}
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if isNullRow(nulls, r) {
+			dst[k] = null
+		} else {
+			dst[k] = query.StringCell(byteview.String(data[offs[j]:offs[j+1]]))
+			j++
 		}
-	default: // kindJSON
-		offs, data := v.offs, v.data
-		for r := r0; r < r1; r++ {
-			if nulls != nil && nulls[r>>6]>>(uint(r)&63)&1 != 0 {
-				dst[k] = null
-			} else {
-				o0, o1 := offs[j], offs[j+1]
-				dst[k] = query.JSONValueCell(data[o0:o1:o1])
-				j++
-			}
-			k += stride
+		k += stride
+	}
+}
+
+func fillJSON(dst []query.Cell, k, stride, r0, r1, j int, nulls []uint64, offs []uint32, data []byte) {
+	null := query.NullCell()
+	for r := r0; r < r1; r++ {
+		if nulls != nil && isNullRow(nulls, r) {
+			dst[k] = null
+		} else {
+			o0, o1 := offs[j], offs[j+1]
+			dst[k] = query.JSONValueCell(data[o0:o1:o1])
+			j++
 		}
+		k += stride
+	}
+}
+
+func (c *colState) fillMixed(dst []query.Cell, k, stride, r0, r1, j int) {
+	nulls := c.nulls
+	null := query.NullCell()
+	tags, idx := c.tags, c.idx
+	for r := r0; r < r1; r++ {
+		if nulls != nil && isNullRow(nulls, r) {
+			dst[k] = null
+			k += stride
+			continue
+		}
+		ch := &c.child[tags[j]]
+		i := int(idx[j])
+		j++
+		switch {
+		case ch.mode == modeConst:
+			dst[k] = ch.cst
+		case ch.mode == modeDict:
+			dst[k] = ch.dict[ch.codes[i]]
+		case ch.mode == modeCells:
+			dst[k] = ch.cells[i]
+		case ch.kind == kindInt:
+			dst[k] = query.Int64Cell(ch.ints[i])
+		case ch.kind == kindFloat:
+			dst[k] = query.Float64Cell(ch.floats[i])
+		case ch.kind == kindStr:
+			dst[k] = query.StringCell(byteview.String(ch.data[ch.offs[i]:ch.offs[i+1]]))
+		default:
+			dst[k] = ch.at(i)
+		}
+		k += stride
 	}
 }
