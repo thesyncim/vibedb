@@ -154,11 +154,6 @@ var engineParityScenarios = []engineParityScenario{
 			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
 		},
 		script: engineParityTriggerScript,
-		known: map[string]string{
-			"merge-insert-with-trigger": "the cluster refuses MERGE into a table with row triggers outside an interactive transaction (0A000)",
-			"merge-update-with-trigger": "the cluster refuses MERGE into a table with row triggers outside an interactive transaction (0A000)",
-			"state":                     "follows the refused cluster MERGEs",
-		},
 	},
 	{
 		name: "savepoints",
