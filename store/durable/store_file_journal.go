@@ -986,6 +986,31 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	var firstMulti uint64
 	var differences recoveryDifferences
 	defer differences.release()
+	// Only committed effects participate in the comparison. From the
+	// first prepare or multi-entry write onward a pressure checkpoint
+	// can cover a partial transaction. Include subsequent point writes
+	// so an overwrite can resolve an earlier difference.
+	verifyPrefix := func(rec storeio.RecoveryRecord) {
+		if !keep {
+			return
+		}
+		if firstMulti == 0 && (rec.Kind == storeio.RecoveryRecordKindConditionalBatch || len(rec.Entries) > 1) {
+			firstMulti = rec.Generation
+		}
+		if firstMulti == 0 || rec.Generation > rootGeneration {
+			return
+		}
+		if rec.Kind == storeio.RecoveryRecordKindPut || rec.Kind == storeio.RecoveryRecordKindDelete {
+			keep = c.verifyCoveredEntry(&differences, rec.Kind, rec.Key, rec.Value)
+			return
+		}
+		for _, entry := range rec.Entries {
+			if !c.verifyCoveredEntry(&differences, entry.Kind, entry.Key, entry.Value) {
+				keep = false
+				return
+			}
+		}
+	}
 	logicalGeneration := replayAfter
 	abortedSuffix := false
 	// Resolve the whole atomic window and simulate its decision-aware generation
@@ -1020,21 +1045,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 					storeio.ErrRecoveryJournalRecord, rec.Kind,
 				)
 			}
-			if rec.Kind == storeio.RecoveryRecordKindBatch && len(rec.Entries) > 1 && firstMulti == 0 {
-				firstMulti = rec.Generation
-			}
-			if keep && firstMulti != 0 && rec.Generation <= rootGeneration {
-				if rec.Kind == storeio.RecoveryRecordKindBatch {
-					for _, entry := range rec.Entries {
-						if !c.verifyCoveredEntry(&differences, entry.Kind, entry.Key, entry.Value) {
-							keep = false
-							break
-						}
-					}
-				} else {
-					keep = c.verifyCoveredEntry(&differences, rec.Kind, rec.Key, rec.Value)
-				}
-			}
+			verifyPrefix(rec)
 			logicalGeneration = rec.Generation
 			return nil
 		}
@@ -1057,14 +1068,12 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		if resolveErr != nil {
 			return resolveErr
 		}
-		// An undecided prepare must be consumed before the marker can
-		// reuse its transaction ID. Covered prepares can represent only
-		// part of a previous sequential replay, so fold them as well.
-		if !committed || rec.Generation <= rootGeneration || certifiedPrefix {
+		// Never carry an undecided prepare into a new writer session:
+		// the marker can reuse its transaction ID.
+		if !committed || certifiedPrefix {
 			keep = false
-		}
-		if firstMulti == 0 {
-			firstMulti = rec.Generation
+		} else {
+			verifyPrefix(rec)
 		}
 		conditionalOutcomes[rec.Sequence] = committed
 		recycleOutcomes[recoveryConditionalOutcomeIdentity{
@@ -1272,8 +1281,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	}
 	err := c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
 		if rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
-			// Even a skipped prepare forces recycling. A retained window
-			// contains only committed prepares validated against the marker.
+			// Even a presumed abort counts as consumed for recycling.
 			applied++
 			committed, ok := conditionalOutcomes[rec.Sequence]
 			if !ok {
@@ -1287,6 +1295,9 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 				return nil
 			}
 			if rec.Generation <= rootGeneration {
+				if keep {
+					return nil
+				}
 				// The root may cover only a sequential replay prefix. Reapply the
 				// complete committed batch and every later covered record in order.
 				replayCoveredAtomicSuffix = true

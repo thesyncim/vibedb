@@ -307,20 +307,28 @@ rotates.
 #### Multi-table transactions
 
 When a publisher checkpoint matches the source journals, catalog recovery
-can retain committed prepares newer than each table’s durable root.
+can retain committed prepares even if only some tables reached a
+checkpoint. For each table it compares the checkpointed writes against
+the durable rows using the same bounded check as for ordinary batches.
+It replays later commits in order. A generation number alone cannot
+prove a prepare was applied in full.
+
 Recovery validates every participant against the decision log and syncs
 the marker once before retaining prepares. Each retained journal is
 synced before writers resume. The marker stays available while a live
 prepare depends on it. A missing decision log still fails recovery.
 
 An undecided prepare must be discarded before its transaction ID can be
-reused. If a journal contains one, or the root already covers a prepare,
-recovery folds and recycles that journal. A publisher may need a new seed.
+reused. If a journal contains one, or a checkpointed prepare fails
+verification, recovery replays and recycles that journal. Other participants
+can retain their verified history. A publisher may need a new seed.
 Several committed transactions waiting at reconnect can share one atomic
 restore position.
 
 Compare four transactions across two tables with
-`go test ./store/durable -run '^$' -bench '^BenchmarkPublisherTransactionRecovery$' -benchmem`.
+`go test ./store/durable -run '^$' -bench '^BenchmarkPublisher(Checkpointed)?TransactionRecovery$' -benchmem`.
+The checkpointed case writes the first two transactions to one table’s
+durable root and leaves the other table’s root unchanged.
 The timed section covers catalog open and recovery, including syncs.
 
 Compare catalog recovery for the same 16 standalone writes with
@@ -404,6 +412,7 @@ fails the open.
 | --- | --- |
 | Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
 | Restart preserves every two-table cut and publishes the outstanding transaction once. | `TestPublisherResumeGroups` |
+| A complete participant checkpoint retains history. A partial checkpoint recovers missing rows across two opens. | `TestPublisherCheckpointedPrepare` in [store_database_txn_recovery_test.go](../../store/durable/store_database_txn_recovery_test.go) |
 | Two source crashes with a transaction between them preserve the published cut and both tables. | `TestPublisherResumeTransactionCrashes` |
 | Row and columnar sources restart, overwrite unread records and resume without a new seed. | `TestPublisherResumeProcessLossOverwriteUnread` and `TestPublisherResumeProcessLossOverwriteUnreadColumnar` |
 | A damaged retention index forces a safe reseed after overwrite. | `TestPublisherResumeProcessLossTornHint` |

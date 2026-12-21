@@ -1092,6 +1092,26 @@ func BenchmarkPublisherTransactionRecovery(b *testing.B) {
 		k := string(rune('a' + i))
 		mustTxnUpdate2(b, db, k, `{"n":1}`, k, `{"n":2}`)
 	}
+	benchmarkPublisherTxnCatalog(b, db)
+}
+
+func BenchmarkPublisherCheckpointedTransactionRecovery(b *testing.B) {
+	db := newTxnTestDatabase(b, "a", "b")
+	a, ok := db.Table("a")
+	if !ok {
+		b.Fatal("missing participant")
+	}
+	for i := range 4 {
+		k := string(rune('a' + i))
+		mustTxnUpdate2(b, db, k, `{"n":1}`, k, `{"n":2}`)
+		if i == 1 {
+			checkpointPublisherPrefix(b, a)
+		}
+	}
+	benchmarkPublisherTxnCatalog(b, db)
+}
+
+func benchmarkPublisherTxnCatalog(b *testing.B, db *Database) {
 	for _, mode := range []string{"fold", "retain"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
@@ -1123,6 +1143,94 @@ func BenchmarkPublisherTransactionRecovery(b *testing.B) {
 					b.Fatal(err)
 				}
 				b.StartTimer()
+			}
+		})
+	}
+}
+
+// Both participants are committed, but only A checkpointed during
+// private replay. A smaller opener may have made only its first row durable.
+func TestPublisherCheckpointedPrepare(t *testing.T) {
+	for _, name := range []string{"complete", "partial"} {
+		t.Run(name, func(t *testing.T) {
+			db, a, b := openTxnDBWithAB(t)
+			marker, err := storeio.CreateTxnMarker(filepath.Join(db.Dir(), txnMarkerFilename), storeio.TxnMarkerOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := marker.Header()
+			entries := []storeio.RecoveryBatchEntry{
+				{Kind: storeio.RecoveryRecordKindPut, Key: []byte("a"), Value: []byte(`{"n":1}`)},
+				{Kind: storeio.RecoveryRecordKindPut, Key: []byte("z"), Value: []byte(`{"n":2}`)},
+			}
+			gen := a.Generation() + 1
+			if _, err = a.journal.AppendConditionalBatch(gen, h.MarkerID, h.Epoch, 1, entries); err != nil {
+				t.Fatal(err)
+			}
+			if err = a.journal.Sync(a.journalPowerSafe); err != nil {
+				t.Fatal(err)
+			}
+			other := prepareUnpublishedOn(t, b, h.MarkerID, h.Epoch, 1, "k", `{"n":3}`)
+			if _, err = marker.AppendDecision(1, []storeio.TxnTableRef{
+				{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: gen},
+				{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: other},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err = marker.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err = marker.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a.journalReplaying = true
+			err = a.Update(func(w *WriteBatch) error {
+				for i, e := range entries {
+					if i == 1 && name == "partial" {
+						break
+					}
+					if err := w.Put(e.Key, e.Value); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			a.journalReplaying = false
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpointPublisherPrefix(t, a)
+			if a.committer.DurableGeneration() != gen {
+				t.Fatal("wrong root generation")
+			}
+			dir := cloneDatabaseDir(t, db.Dir())
+			for i := range 2 {
+				req := publisherTxnRequests(t, dir, true)
+				for _, r := range req {
+					defer r.File.Close()
+				}
+				tables, log, err := OpenTablesWithTransactions(dir, TxnLogOptions{}, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer log.Close()
+				for _, c := range tables {
+					defer c.Close()
+				}
+				if tables[0].LiveReplayWindow() != (name == "complete") || !tables[1].LiveReplayWindow() {
+					t.Fatal("unexpected retained windows", i, tables[0].LiveReplayWindow(), tables[1].LiveReplayWindow())
+				}
+				for _, e := range entries {
+					if v, ok := collectionDoc(t, tables[0], string(e.Key)); !ok || v != string(e.Value) {
+						t.Fatal(i, v, ok)
+					}
+				}
+				if v, ok := collectionDoc(t, tables[1], "k"); !ok || v != `{"n":3}` {
+					t.Fatal(i, v, ok)
+				}
+				if i == 0 {
+					dir = cloneDatabaseDir(t, dir)
+				}
 			}
 		})
 	}
