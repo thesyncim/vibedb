@@ -642,7 +642,10 @@ func TestAuthenticatedReplicatedClientCloseWakesWaiterAndRefusesReuse(t *testing
 		t.Fatal(err)
 	}
 	waiting := make(chan error, 1)
-	go func() { _, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(2), false); waiting <- err }()
+	go func() {
+		_, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(2), false)
+		waiting <- err
+	}()
 	for client.Stats().Waiters != 1 {
 		time.Sleep(time.Millisecond)
 	}

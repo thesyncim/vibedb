@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	binFlagFloat16    uint8 = 1 << 0
-	binKnownFlagMask  uint8 = binFlagFloat16
+	binFlagFloat16   uint8 = 1 << 0
+	binKnownFlagMask uint8 = binFlagFloat16
 )
 
 // ParseInto parses PostgreSQL pgvector's 1-based sparsevec text representation

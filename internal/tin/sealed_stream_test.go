@@ -633,10 +633,19 @@ func TestSealedStreamCorruptBlocksAndOffsets(t *testing.T) {
 		{"rows=0", func(b []byte) { b[alphaMetaOff+8] = 0 }},
 		{"rows=129", func(b []byte) { b[alphaMetaOff+8] = 129 }},
 		{"idW=33", func(b []byte) { b[alphaMetaOff+9] = 33 }},
-		{"idW=0_nonzero_words", func(b []byte) { b[alphaMetaOff+9] = 0; binary.LittleEndian.PutUint16(b[alphaMetaOff+14:alphaMetaOff+16], 1) }},
+		{"idW=0_nonzero_words", func(b []byte) {
+			b[alphaMetaOff+9] = 0
+			binary.LittleEndian.PutUint16(b[alphaMetaOff+14:alphaMetaOff+16], 1)
+		}},
 		{"cntW=33", func(b []byte) { b[alphaMetaOff+10] = 33 }},
-		{"cntW=0_nonzero_words", func(b []byte) { b[alphaMetaOff+10] = 0; binary.LittleEndian.PutUint16(b[alphaMetaOff+16:alphaMetaOff+18], 1) }},
-		{"cntsWords=0_with_cntW", func(b []byte) { b[alphaMetaOff+10] = 2; binary.LittleEndian.PutUint16(b[alphaMetaOff+16:alphaMetaOff+18], 0) }},
+		{"cntW=0_nonzero_words", func(b []byte) {
+			b[alphaMetaOff+10] = 0
+			binary.LittleEndian.PutUint16(b[alphaMetaOff+16:alphaMetaOff+18], 1)
+		}},
+		{"cntsWords=0_with_cntW", func(b []byte) {
+			b[alphaMetaOff+10] = 2
+			binary.LittleEndian.PutUint16(b[alphaMetaOff+16:alphaMetaOff+18], 0)
+		}},
 		{"payloadRelOff=OOB", func(b []byte) { binary.LittleEndian.PutUint32(b[alphaMetaOff+28:alphaMetaOff+32], 0xFFFFFFF0) }},
 		{"payloadCRC_mismatch", func(b []byte) { b[alphaMetaOff+36] ^= 0xFF }},
 	}

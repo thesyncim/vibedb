@@ -476,13 +476,13 @@ func TestDistributedLimitOffsetPushdownParityAndRowReduction(t *testing.T) {
 	env := newThreeShardParityEnv(t, rows, nil)
 
 	cases := []struct {
-		name           string
-		sql            string
-		params         []shardservice.Param
-		paramTypes     []sqldriver.ParamType
+		name            string
+		sql             string
+		params          []shardservice.Param
+		paramTypes      []sqldriver.ParamType
 		wantMaxPerShard int // >= 0 asserts every shard returns <= wantMaxPerShard rows
-		wantPushed     bool
-		wantNoOffset   bool
+		wantPushed      bool
+		wantNoOffset    bool
 	}{
 		{
 			name:            "order_asc_limit_offset",
@@ -754,12 +754,12 @@ func TestDistributedAVGPushdownParityAndRewrite(t *testing.T) {
 	env := newThreeShardParityEnv(t, rows, nil)
 
 	cases := []struct {
-		name           string
-		sql            string
-		params         []shardservice.Param
-		paramTypes     []sqldriver.ParamType
-		wantPushed     bool
-		wantShards     int
+		name            string
+		sql             string
+		params          []shardservice.Param
+		paramTypes      []sqldriver.ParamType
+		wantPushed      bool
+		wantShards      int
 		wantMaxPerShard int // >= 0 checks bounded shard rows (1 for ungrouped, etc.)
 	}{
 		{

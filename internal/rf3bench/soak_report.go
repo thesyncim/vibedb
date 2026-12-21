@@ -113,19 +113,19 @@ type LeakEvaluation struct {
 
 // SoakReport is the complete structured evidence record of a multi-range chaos soak run.
 type SoakReport struct {
-	SchemaVersion        int                `json:"schema_version"`
-	StartedAt            time.Time          `json:"started_at"`
-	FinishedAt           time.Time          `json:"finished_at"`
-	ElapsedMS            int64              `json:"elapsed_ms"`
-	GoVersion            string             `json:"go_version"`
-	GOOS                 string             `json:"goos"`
-	GOARCH               string             `json:"goarch"`
-	GOMAXPROCS           int                `json:"gomaxprocs"`
-	Config               SoakConfig         `json:"config"`
-	InitialRanges        int                `json:"initial_ranges"`
-	FinalRanges          int                `json:"final_ranges"`
-	InitialByTable       map[string]int     `json:"initial_ranges_by_table,omitempty"`
-	FinalByTable         map[string]int     `json:"final_ranges_by_table,omitempty"`
+	SchemaVersion        int                 `json:"schema_version"`
+	StartedAt            time.Time           `json:"started_at"`
+	FinishedAt           time.Time           `json:"finished_at"`
+	ElapsedMS            int64               `json:"elapsed_ms"`
+	GoVersion            string              `json:"go_version"`
+	GOOS                 string              `json:"goos"`
+	GOARCH               string              `json:"goarch"`
+	GOMAXPROCS           int                 `json:"gomaxprocs"`
+	Config               SoakConfig          `json:"config"`
+	InitialRanges        int                 `json:"initial_ranges"`
+	FinalRanges          int                 `json:"final_ranges"`
+	InitialByTable       map[string]int      `json:"initial_ranges_by_table,omitempty"`
+	FinalByTable         map[string]int      `json:"final_ranges_by_table,omitempty"`
 	TotalOps             uint64              `json:"total_ops"`
 	CommittedTransfers   uint64              `json:"committed_transfers"`
 	AbortedConflicts     uint64              `json:"aborted_conflicts"`

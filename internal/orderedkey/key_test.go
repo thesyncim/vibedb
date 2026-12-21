@@ -240,11 +240,11 @@ func TestBase100PackedSizesAndOrder(t *testing.T) {
 		wantSize int
 	}{
 		{"0", 2},
-		{"1", 6},                       // tag + sign + exp(2) + 1 pair + term
-		{"42", 6},                      // 2 digits -> 1 pair (was 7 bytes)
-		{"1234567", 9},                 // 7 digits -> 4 pairs (was 12 bytes)
-		{"9223372036854775807", 15},    // 19 digits -> 10 pairs (was 24 bytes)
-		{"-9223372036854775808", 15},   // 19 digits -> 10 pairs (was 24 bytes)
+		{"1", 6},                     // tag + sign + exp(2) + 1 pair + term
+		{"42", 6},                    // 2 digits -> 1 pair (was 7 bytes)
+		{"1234567", 9},               // 7 digits -> 4 pairs (was 12 bytes)
+		{"9223372036854775807", 15},  // 19 digits -> 10 pairs (was 24 bytes)
+		{"-9223372036854775808", 15}, // 19 digits -> 10 pairs (was 24 bytes)
 		{"1" + string(bytes.Repeat([]byte{'2'}, 98)) + "3", 55}, // 100 digits -> 50 pairs (was 105 bytes)
 	}
 	for _, tc := range sizeCases {

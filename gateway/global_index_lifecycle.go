@@ -254,10 +254,10 @@ type replicatedBackfillEntry struct {
 }
 
 type replicatedBackfillGroup struct {
-	target     distribution.Target
-	baseBits   uint8
-	indexBits  uint8
-	entries    []replicatedBackfillEntry
+	target    distribution.Target
+	baseBits  uint8
+	indexBits uint8
+	entries   []replicatedBackfillEntry
 }
 
 // ExecuteReplicatedGlobalIndexBackfill performs Stage-2 distributed backfill

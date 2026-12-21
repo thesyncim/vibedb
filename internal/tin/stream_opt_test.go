@@ -569,9 +569,9 @@ func TestWriteLayeredStreamRawPassthroughExactBitEquivalence(t *testing.T) {
 				denseRank: true,
 			},
 			{
-				name:    "clustered_middle_dead_dense_remap",
-				killIDs: []DocID{idAt(300), idAt(301), idAt(302), idAt(303)},
-				addDocs: map[DocID]string{idAt(300): "common rewritten300", idAt(800) + 5: "common appended"},
+				name:      "clustered_middle_dead_dense_remap",
+				killIDs:   []DocID{idAt(300), idAt(301), idAt(302), idAt(303)},
+				addDocs:   map[DocID]string{idAt(300): "common rewritten300", idAt(800) + 5: "common appended"},
 				denseRank: true,
 			},
 			{

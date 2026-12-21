@@ -78,12 +78,12 @@ func (snapshot ReplicatedControlDirectorySnapshot) Valid() bool {
 // atomic.Pointer so all readers operate completely lock-free with zero sorting
 // or map iteration on the read hot path.
 type replicatedControlDirectoryState struct {
-	revision                     uint64
-	catalogGeneration            uint64
-	nodes                        []NodeRecord
-	shardControlEndpoints        []ReplicatedEndpoint
-	gatewayControlEndpoints      []GatewayControlDirectoryEndpoint
-	gatewayControlEndpointsHist  []GatewayControlDirectoryEndpoint
+	revision                    uint64
+	catalogGeneration           uint64
+	nodes                       []NodeRecord
+	shardControlEndpoints       []ReplicatedEndpoint
+	gatewayControlEndpoints     []GatewayControlDirectoryEndpoint
+	gatewayControlEndpointsHist []GatewayControlDirectoryEndpoint
 }
 
 // ReplicatedControlDirectory is a monotonic in-process view of the

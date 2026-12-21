@@ -82,9 +82,9 @@ func TestPgvectorTextSyntaxAndRoundTrip(t *testing.T) {
 	badInputs := []string{
 		"",
 		"{1:1.0}",
-		"{0:1.0}/10",        // 0 is invalid in 1-based pgvector syntax
-		"{11:1.0}/10",       // index > dim
-		"{2:1.0,2:2.0}/10",  // duplicate index
+		"{0:1.0}/10",       // 0 is invalid in 1-based pgvector syntax
+		"{11:1.0}/10",      // index > dim
+		"{2:1.0,2:2.0}/10", // duplicate index
 		"{2:1.0,5:1.0,2:0}/10",
 		"{1:NaN}/10",
 		"{1:Inf}/10",

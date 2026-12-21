@@ -192,18 +192,18 @@ type Hit struct {
 
 // Stats reports runtime size and memory accounting for a SparseIndex.
 type Stats struct {
-	Dim            uint32
-	Quantization   Quantization
-	TotalDocs      int
-	LiveDocs       int
-	DeletedDocs    int
-	ActiveTerms    int
-	TotalPostings  int64
-	TotalBlocks    int64
-	PostingBytes   int64
-	MetadataBytes  int64
-	EstimatedRAM   int64
-	HasNegative    bool
+	Dim           uint32
+	Quantization  Quantization
+	TotalDocs     int
+	LiveDocs      int
+	DeletedDocs   int
+	ActiveTerms   int
+	TotalPostings int64
+	TotalBlocks   int64
+	PostingBytes  int64
+	MetadataBytes int64
+	EstimatedRAM  int64
+	HasNegative   bool
 }
 
 // Sentinel errors returned by sparsevec parsing, codec, index, and persistence.

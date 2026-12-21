@@ -1,12 +1,12 @@
 package pitr
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
-	"bytes"
 	"sort"
 	"strings"
 	"sync"

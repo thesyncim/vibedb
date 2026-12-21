@@ -273,13 +273,13 @@ func (st *txStageTable) orderAt(p uint64) uint64 {
 // txStageSource feeds one table's committed rows to IngestSorted in sorted
 // order, from position pos, stopping after limit bytes so apply can fence.
 type txStageSource struct {
-	st          *txStageTable
-	pos, mark   uint64
-	bytes       uint64
-	markBytes   uint64
-	limit       uint64
-	saved       uint64
-	savedBytes  uint64
+	st         *txStageTable
+	pos, mark  uint64
+	bytes      uint64
+	markBytes  uint64
+	limit      uint64
+	saved      uint64
+	savedBytes uint64
 }
 
 func (src *txStageSource) Next() (key, value []byte, remove, ok bool, err error) {

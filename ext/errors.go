@@ -19,16 +19,16 @@ const (
 
 // Sentinel errors for extension lifecycle and evaluation failures.
 var (
-	ErrExtensionNotAvailable  = errors.New("extension is not available")
-	ErrExtensionExists        = errors.New("extension already exists")
-	ErrExtensionNotFound      = errors.New("extension does not exist")
-	ErrDependentExtensions    = errors.New("cannot drop extension because other extensions depend on it")
-	ErrDependencyCycle        = errors.New("extension dependency cycle detected")
+	ErrExtensionNotAvailable   = errors.New("extension is not available")
+	ErrExtensionExists         = errors.New("extension already exists")
+	ErrExtensionNotFound       = errors.New("extension does not exist")
+	ErrDependentExtensions     = errors.New("cannot drop extension because other extensions depend on it")
+	ErrDependencyCycle         = errors.New("extension dependency cycle detected")
 	ErrInvalidExtensionVersion = errors.New("extension version is not available")
-	ErrInvalidExtensionName   = errors.New("invalid extension name")
-	ErrInvalidArgument        = errors.New("invalid extension function argument")
-	ErrDimensionMismatch      = errors.New("different vector dimensions")
-	ErrFunctionNotFound       = errors.New("extension function does not exist")
+	ErrInvalidExtensionName    = errors.New("invalid extension name")
+	ErrInvalidArgument         = errors.New("invalid extension function argument")
+	ErrDimensionMismatch       = errors.New("different vector dimensions")
+	ErrFunctionNotFound        = errors.New("extension function does not exist")
 )
 
 // Error is a structured extension error carrying a PostgreSQL SQLSTATE code

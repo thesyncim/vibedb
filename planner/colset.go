@@ -315,18 +315,18 @@ func SingletonRel(idx int) RelMask {
 	return RelMask(1) << uint(idx)
 }
 
-func (m RelMask) Contains(idx int) bool     { return m&(RelMask(1)<<uint(idx)) != 0 }
-func (m RelMask) Add(idx int) RelMask       { return m | (RelMask(1) << uint(idx)) }
-func (m RelMask) Remove(idx int) RelMask    { return m &^ (RelMask(1) << uint(idx)) }
-func (m RelMask) Union(o RelMask) RelMask   { return m | o }
+func (m RelMask) Contains(idx int) bool       { return m&(RelMask(1)<<uint(idx)) != 0 }
+func (m RelMask) Add(idx int) RelMask         { return m | (RelMask(1) << uint(idx)) }
+func (m RelMask) Remove(idx int) RelMask      { return m &^ (RelMask(1) << uint(idx)) }
+func (m RelMask) Union(o RelMask) RelMask     { return m | o }
 func (m RelMask) Intersect(o RelMask) RelMask { return m & o }
-func (m RelMask) Diff(o RelMask) RelMask    { return m &^ o }
-func (m RelMask) SubsetOf(o RelMask) bool   { return m&^o == 0 }
-func (m RelMask) Overlaps(o RelMask) bool   { return m&o != 0 }
-func (m RelMask) Empty() bool               { return m == 0 }
-func (m RelMask) Count() int                { return bits.OnesCount64(uint64(m)) }
-func (m RelMask) LowestBit() int            { return bits.TrailingZeros64(uint64(m)) }
-func (m RelMask) HighestBit() int           { return 63 - bits.LeadingZeros64(uint64(m)) }
+func (m RelMask) Diff(o RelMask) RelMask      { return m &^ o }
+func (m RelMask) SubsetOf(o RelMask) bool     { return m&^o == 0 }
+func (m RelMask) Overlaps(o RelMask) bool     { return m&o != 0 }
+func (m RelMask) Empty() bool                 { return m == 0 }
+func (m RelMask) Count() int                  { return bits.OnesCount64(uint64(m)) }
+func (m RelMask) LowestBit() int              { return bits.TrailingZeros64(uint64(m)) }
+func (m RelMask) HighestBit() int             { return 63 - bits.LeadingZeros64(uint64(m)) }
 
 // LowestBitMask returns a RelMask containing only the lowest set bit of m.
 func (m RelMask) LowestBitMask() RelMask { return m & (-m) }

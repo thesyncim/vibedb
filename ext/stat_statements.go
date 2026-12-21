@@ -12,22 +12,22 @@ const nsPerMS = 1e6
 // converting internal nanosecond timings into milliseconds (float64) just like
 // PostgreSQL 13+ pg_stat_statements.
 type StatStatementRow struct {
-	QueryID         int64
-	DBName          string
-	UserName        string
-	Query           string
-	Calls           int64
-	Errors          int64
-	TotalExecTimeMS float64
-	MinExecTimeMS   float64
-	MaxExecTimeMS   float64
-	MeanExecTimeMS  float64
+	QueryID          int64
+	DBName           string
+	UserName         string
+	Query            string
+	Calls            int64
+	Errors           int64
+	TotalExecTimeMS  float64
+	MinExecTimeMS    float64
+	MaxExecTimeMS    float64
+	MeanExecTimeMS   float64
 	StdDevExecTimeMS float64
-	Rows            int64
-	SharedBlksHit   int64
-	SharedBlksRead  int64
-	TempBlksWritten int64
-	LastSeenAt      time.Time
+	Rows             int64
+	SharedBlksHit    int64
+	SharedBlksRead   int64
+	TempBlksWritten  int64
+	LastSeenAt       time.Time
 }
 
 var pgStatStatementsColumns = []TableColumn{

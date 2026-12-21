@@ -52,7 +52,7 @@ func NewRF3RetainedPruneProposerForPlan(
 	return NewRF3RetainedPruneProposer(RF3RetainedPruneProposerOptions{
 		Operation: plan.operation, Session: session, Relation: 1,
 		Relations: plan.IndexRelations(),
-		MaxKeys: maxKeys, MaxKeyBytes: maxKeyBytes,
+		MaxKeys:   maxKeys, MaxKeyBytes: maxKeyBytes,
 		Certificate: *observed.Certificate, RetainedRange: plan.children[plan.retained].Range,
 	})
 }

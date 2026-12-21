@@ -270,7 +270,7 @@ func TestIntraBucketHistogramRangeAndNullAndUnboundSelectivity(t *testing.T) {
 	// 7. SQL `x = NULL` MUST return exact 0.0 in estimatePredListSelectivity & DeriveProperties.
 	scan := &RelNode{
 		Op: OpLogicalScan, Table: "orders", Columns: []ColumnID{1},
-		ColNames: map[ColumnID]string{1: "/status"},
+		ColNames:   map[ColumnID]string{1: "/status"},
 		TableStats: ordStat, HasTableStats: true,
 	}
 	nullFilter := &RelNode{
@@ -841,7 +841,7 @@ func TestNullableUniqueKeyAndSimplifyGroupByConstantLastKey(t *testing.T) {
 	nullableScan := &RelNode{
 		Op: OpLogicalScan, Table: "users", Columns: []ColumnID{1, 2},
 		UniqueKeys: [][]ColumnID{{1}}, // NOT in NotNullCols!
-		EstRows: 1000, RowBytes: 64,
+		EstRows:    1000, RowBytes: 64,
 	}
 	distinct := &RelNode{Op: OpLogicalDistinct, Columns: []ColumnID{1, 2}, Children: []*RelNode{nullableScan}}
 	optDist := OptimizeAggregates(distinct)
@@ -919,14 +919,14 @@ func TestFoldSortDistributedLimitBroadcastPredLimitedScanAndPKSelfJoin(t *testin
 		// Case 1: Mismatched HasPushedLim / PushedLimit.
 		s1 := &RelNode{
 			Op: OpLogicalScan, Table: "users", Columns: []ColumnID{1, 2},
-			ColNames: map[ColumnID]string{1: "id", 2: "name"},
+			ColNames:   map[ColumnID]string{1: "id", 2: "name"},
 			UniqueKeys: [][]ColumnID{{1}}, NotNullCols: NewColSet(1),
 			HasPushedLim: true, PushedLimit: 10,
 			EstRows: 1000, RowBytes: 64,
 		}
 		s2 := &RelNode{
 			Op: OpLogicalScan, Table: "users", Columns: []ColumnID{3, 4},
-			ColNames: map[ColumnID]string{3: "id", 4: "name"},
+			ColNames:   map[ColumnID]string{3: "id", 4: "name"},
 			UniqueKeys: [][]ColumnID{{3}}, NotNullCols: NewColSet(3),
 			EstRows: 1000, RowBytes: 64,
 		}
@@ -941,13 +941,13 @@ func TestFoldSortDistributedLimitBroadcastPredLimitedScanAndPKSelfJoin(t *testin
 		// Case 2: Left scan had col 2 ("name") pruned out of l.Columns while r.Columns needs col 4 ("name").
 		s1Pruned := &RelNode{
 			Op: OpLogicalScan, Table: "users", Columns: []ColumnID{1}, // col 2 missing from Columns!
-			ColNames: map[ColumnID]string{1: "id", 2: "name"},
+			ColNames:   map[ColumnID]string{1: "id", 2: "name"},
 			UniqueKeys: [][]ColumnID{{1}}, NotNullCols: NewColSet(1),
 			EstRows: 1000, RowBytes: 64,
 		}
 		s2Full := &RelNode{
 			Op: OpLogicalScan, Table: "users", Columns: []ColumnID{3, 4},
-			ColNames: map[ColumnID]string{3: "id", 4: "name"},
+			ColNames:   map[ColumnID]string{3: "id", 4: "name"},
 			UniqueKeys: [][]ColumnID{{3}}, NotNullCols: NewColSet(3),
 			EstRows: 1000, RowBytes: 64,
 		}

@@ -49,8 +49,8 @@ func civilToDays(y, m, d int) int32 {
 	if m <= 2 {
 		mp = m + 9
 	}
-	doy := (153*mp+2)/5 + d - 1                // [0, 365]
-	doe := yoe*365 + yoe/4 - yoe/100 + doy     // [0, 146096]
+	doy := (153*mp+2)/5 + d - 1            // [0, 365]
+	doe := yoe*365 + yoe/4 - yoe/100 + doy // [0, 146096]
 	return int32(era*146097 + doe - 719468)
 }
 
@@ -61,12 +61,12 @@ func daysToCivil(z int32) (y, m, d int) {
 	if zz < 0 && zz%146097 != 0 {
 		era--
 	}
-	doe := zz - era*146097                                     // [0, 146096]
-	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365     // [0, 399]
+	doe := zz - era*146097                                 // [0, 146096]
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365 // [0, 399]
 	yr := yoe + era*400
-	doy := doe - (365*yoe + yoe/4 - yoe/100)                   // [0, 365]
-	mp := (5*doy + 2) / 153                                    // [0, 11]
-	day := doy - (153*mp+2)/5 + 1                              // [1, 31]
+	doy := doe - (365*yoe + yoe/4 - yoe/100) // [0, 365]
+	mp := (5*doy + 2) / 153                  // [0, 11]
+	day := doy - (153*mp+2)/5 + 1            // [1, 31]
 	mon := mp + 3
 	if mp >= 10 {
 		mon = mp - 9

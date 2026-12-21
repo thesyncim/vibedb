@@ -43,6 +43,7 @@ func (f *graphPredicate) prepare(key string) error {
 	f.runner = &compiledStmtRunner{stmt: stmt}
 	return nil
 }
+
 // SplitPropertyGraphPredicate splits a canonical "alias\x00where" predicate.
 func SplitPropertyGraphPredicate(predicate string) (alias, where string) {
 	if predicate == "" {

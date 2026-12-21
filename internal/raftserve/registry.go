@@ -422,11 +422,11 @@ func NewRegistry(limits Limits) (*Registry, error) {
 		return registry, nil
 	}
 	type validatedShardPlan struct {
-		limits         Limits
-		completion     int
-		tenant         int
-		table          int
-		groupTable     int
+		limits     Limits
+		completion int
+		tenant     int
+		table      int
+		groupTable int
 	}
 	var plans [maxRegistryShards]validatedShardPlan
 	for index := 0; index < shardCount; index++ {

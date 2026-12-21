@@ -308,35 +308,35 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
-	clock            statementClock
-	portals          PortalRegistry
-	triggerScratch   []byte
-	triggerFrame     *triggerVMFrame
-	triggerDepth     uint8
-	requestCancel    contextCancelScope
-	memory           *memoryConnector
-	db               *database
-	exec             query.Exec
-	args             []any
-	runtimeArgs      []any
-	pointDocs        store.Segment
-	pointSource      query.ValidatedRawSource
-	pointRead        *replicatedPointExecution
-	pointRaw         []byte
-	pointUpdate      *columnUpdateScratch
-	pointKeyRaw      []byte
-	pointKeyEnds     []int
-	pointKeys        []string
-	fileRange        query.FileRangeSource
-	matchKeys        []string
-	insertSeeds      []seedDocument
-	insertKeyRaw     []byte
-	insertSeen       map[string]struct{}
-	insertStream     insertSelectStream
-	ingestSort       ingestSorter
+	clock          statementClock
+	portals        PortalRegistry
+	triggerScratch []byte
+	triggerFrame   *triggerVMFrame
+	triggerDepth   uint8
+	requestCancel  contextCancelScope
+	memory         *memoryConnector
+	db             *database
+	exec           query.Exec
+	args           []any
+	runtimeArgs    []any
+	pointDocs      store.Segment
+	pointSource    query.ValidatedRawSource
+	pointRead      *replicatedPointExecution
+	pointRaw       []byte
+	pointUpdate    *columnUpdateScratch
+	pointKeyRaw    []byte
+	pointKeyEnds   []int
+	pointKeys      []string
+	fileRange      query.FileRangeSource
+	matchKeys      []string
+	insertSeeds    []seedDocument
+	insertKeyRaw   []byte
+	insertSeen     map[string]struct{}
+	insertStream   insertSelectStream
+	ingestSort     ingestSorter
 	// returningStream is a streamed statement's RETURNING remainder, handed
 	// to the rows that the statement's caller builds next.
-	returningStream *insertReturning
+	returningStream  *insertReturning
 	insertPages      *localCursorPages
 	implicitTx       *tx
 	insertTape       []vibejson.IndexEntry

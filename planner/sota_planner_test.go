@@ -540,13 +540,13 @@ func TestLogicalTransformSubqueryDecorrelationAndSelfJoinAndSortElimination(t *t
 	// 5. Redundant PK self-join elimination.
 	s1 := &RelNode{
 		Op: OpLogicalScan, Table: "users", Columns: []ColumnID{1, 2},
-		ColNames: map[ColumnID]string{1: "id", 2: "name"},
+		ColNames:   map[ColumnID]string{1: "id", 2: "name"},
 		UniqueKeys: [][]ColumnID{{1}}, NotNullCols: NewColSet(1),
 		EstRows: 1000, RowBytes: 64,
 	}
 	s2 := &RelNode{
 		Op: OpLogicalScan, Table: "users", Columns: []ColumnID{3, 4},
-		ColNames: map[ColumnID]string{3: "id", 4: "name"},
+		ColNames:   map[ColumnID]string{3: "id", 4: "name"},
 		UniqueKeys: [][]ColumnID{{3}}, NotNullCols: NewColSet(3),
 		EstRows: 1000, RowBytes: 64,
 	}

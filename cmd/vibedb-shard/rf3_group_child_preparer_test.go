@@ -51,8 +51,10 @@ func TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths(t *testing
 			t.Fatalf("selected=%d want=%d registry=%+v ok=%t", selected, index, registry, ok)
 		}
 		for name, change := range map[string]func(*splitcontroller.ChildReplicaTarget){
-			"table":        func(target *splitcontroller.ChildReplicaTarget) { target.SQL.UserTable = "other" },
-			"placement":    func(target *splitcontroller.ChildReplicaTarget) { target.Apply.Placement.ShardKeys = []string{"/other"} },
+			"table": func(target *splitcontroller.ChildReplicaTarget) { target.SQL.UserTable = "other" },
+			"placement": func(target *splitcontroller.ChildReplicaTarget) {
+				target.Apply.Placement.ShardKeys = []string{"/other"}
+			},
 			"distribution": func(target *splitcontroller.ChildReplicaTarget) { target.SQL.Binding.Distribution = "other" },
 			"runtime path": func(target *splitcontroller.ChildReplicaTarget) { target.RuntimeRoot += "-other" },
 			"wal path":     func(target *splitcontroller.ChildReplicaTarget) { target.WALPath += "-other" },

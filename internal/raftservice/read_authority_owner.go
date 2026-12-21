@@ -135,7 +135,7 @@ func (owner *Owner) validateReadAuthority(
 	}
 	request := ownerRequest{
 		kind: requestReadAuthorityValidate, group: fence.Group, fence: fence,
-		authorityToken: token,
+		authorityToken:      token,
 		authorityGeneration: generation, authorityPermit: permit,
 	}
 	_, err := owner.enqueue(ctx, request)

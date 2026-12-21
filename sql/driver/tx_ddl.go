@@ -140,9 +140,9 @@ func newTxDDLState() *txDDLState {
 		createdPropertyGraphs: make(map[string]bool),
 		droppedPropertyGraphs: make(map[string]bool),
 		shadowSequences:       make(map[string]*runtimeSequence),
-		droppedSequences: make(map[string]bool),
-		createdSequences: make(map[string]bool),
-		restartedSeqs:    make(map[string]bool),
+		droppedSequences:      make(map[string]bool),
+		createdSequences:      make(map[string]bool),
+		restartedSeqs:         make(map[string]bool),
 	}
 }
 
@@ -391,7 +391,7 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
-		opCount:          0,
+		opCount:               0,
 		baseTables:            make(map[string]txDDLBaseTable),
 		baseViews:             make(map[string]*viewMeta),
 		basePropertyGraphs:    make(map[string]*propertyGraphMeta),
@@ -407,10 +407,10 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 		createdPropertyGraphs: make(map[string]bool),
 		droppedPropertyGraphs: make(map[string]bool),
 		shadowSequences:       make(map[string]txSeqDDLSnapshot),
-		droppedSequences: make(map[string]bool),
-		createdSequences: make(map[string]bool),
-		restartedSeqs:    make(map[string]bool),
-		tables:           make(map[string]*txTableDDLSnapshot, len(t.tables)),
+		droppedSequences:      make(map[string]bool),
+		createdSequences:      make(map[string]bool),
+		restartedSeqs:         make(map[string]bool),
+		tables:                make(map[string]*txTableDDLSnapshot, len(t.tables)),
 	}
 	for name, state := range t.tables {
 		if state == nil {
@@ -526,7 +526,7 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	}
 
 	ddl := &txDDLState{
-		opCount:           backup.opCount,
+		opCount:               backup.opCount,
 		baseTables:            cloneMap(backup.baseTables),
 		baseViews:             cloneMap(backup.baseViews),
 		basePropertyGraphs:    cloneMap(backup.basePropertyGraphs),
@@ -541,11 +541,11 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 		propertyGraphsCloned:  backup.propertyGraphsCloned,
 		createdPropertyGraphs: cloneMap(backup.createdPropertyGraphs),
 		droppedPropertyGraphs: cloneMap(backup.droppedPropertyGraphs),
-		shadowSequences:   make(map[string]*runtimeSequence, len(backup.shadowSequences)),
-		droppedSequences:  cloneMap(backup.droppedSequences),
-		createdSequences:  cloneMap(backup.createdSequences),
-		restartedSeqs:     cloneMap(backup.restartedSeqs),
-		retainedSnapshots: retained,
+		shadowSequences:       make(map[string]*runtimeSequence, len(backup.shadowSequences)),
+		droppedSequences:      cloneMap(backup.droppedSequences),
+		createdSequences:      cloneMap(backup.createdSequences),
+		restartedSeqs:         cloneMap(backup.restartedSeqs),
+		retainedSnapshots:     retained,
 	}
 	for name, sq := range backup.shadowSequences {
 		ddl.shadowSequences[name] = &runtimeSequence{
