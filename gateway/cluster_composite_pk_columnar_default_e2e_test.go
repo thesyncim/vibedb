@@ -239,14 +239,23 @@ func TestLiveRF3CompositePrimaryKey2ColEndToEnd(t *testing.T) {
 		t.Fatalf("prefix+range scan dst >= %d = %v (count=%d), want %d", cutoff, rows, len(rows), wantCount)
 	}
 
-	// 6. UPDATE non-PK column succeeds; UPDATE changing a PK column is refused.
+	// 6. UPDATE non-PK column succeeds; UPDATE changing a PK column moves the row.
 	wireRequireOK(t, q(fmt.Sprintf(`UPDATE edges SET label = 'L1-MOD', weight = 42 WHERE src = 'alpha' AND dst = %d`, l1)), 'I')
 	rows = wireRows(t, q(fmt.Sprintf(`SELECT label, weight FROM edges WHERE src = 'alpha' AND dst = %d`, l1)))
 	if len(rows) != 1 || rows[0][0] != `"L1-MOD"` || rows[0][1] != "42" {
 		t.Fatalf("after UPDATE = %v, want [[\"L1-MOD\" 42]]", rows)
 	}
-	if errFields := sqlDiagnosticErrorFields(t, q(fmt.Sprintf(`UPDATE edges SET dst = 8888 WHERE src = 'alpha' AND dst = %d`, l1))); errFields['C'] == "" {
-		t.Fatal("UPDATE modifying composite PK column succeeded, want refusal")
+	// A primary-key change moves the row (possibly to another shard), like
+	// PostgreSQL; moving it back restores the original key.
+	wireRequireOK(t, q(fmt.Sprintf(`UPDATE edges SET dst = 8888 WHERE src = 'alpha' AND dst = %d`, l1)), 'I')
+	rows = wireRows(t, q(`SELECT label FROM edges WHERE src = 'alpha' AND dst = 8888`))
+	if len(rows) != 1 || rows[0][0] != `"L1-MOD"` {
+		t.Fatalf("after primary-key move = %v, want [[\"L1-MOD\"]]", rows)
+	}
+	wireRequireOK(t, q(fmt.Sprintf(`UPDATE edges SET dst = %d WHERE src = 'alpha' AND dst = 8888`, l1)), 'I')
+	rows = wireRows(t, q(`SELECT dst FROM edges WHERE src = 'alpha' AND dst = 8888`))
+	if len(rows) != 0 {
+		t.Fatalf("moved-back key 8888 still present: %v", rows)
 	}
 
 	// 7. ON CONFLICT (src, dst) DO NOTHING and DO UPDATE.
