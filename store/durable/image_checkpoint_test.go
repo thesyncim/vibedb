@@ -64,10 +64,11 @@ func TestParkedImageReleasedOnTableClose(t *testing.T) {
 // Compare identical standalone journals. Exclude file creation, writes and
 // teardown so the measurement includes only catalog recovery and its fences.
 func BenchmarkPublisherReplayWindow(b *testing.B) {
-	for _, mode := range []string{"fold", "retain", "prefix-fold", "prefix-retain"} {
+	for _, mode := range []string{"fold", "retain", "prefix-fold", "prefix-retain", "batch-fold", "batch-retain"} {
 		b.Run(mode, func(b *testing.B) {
 			prefix := mode == "prefix-fold" || mode == "prefix-retain"
-			retain := mode == "retain" || mode == "prefix-retain"
+			batch := mode == "batch-fold" || mode == "batch-retain"
+			retain := mode == "retain" || mode == "prefix-retain" || mode == "batch-retain"
 			b.ReportAllocs()
 			for b.Loop() {
 				b.StopTimer()
@@ -82,16 +83,23 @@ func BenchmarkPublisherReplayWindow(b *testing.B) {
 					b.Fatal(err)
 				}
 				for i := range 16 {
+					if (prefix || batch) && i == 8 {
+						checkpointPublisherPrefix(b, c)
+					}
 					if prefix {
-						if i == 8 {
-							checkpointPublisherPrefix(b, c)
-						}
 						if _, err = c.Put([]byte{byte('a' + i)}, []byte(`{"n":1}`)); err != nil {
 							b.Fatal(err)
 						}
 						continue
 					}
-					if err = c.Update(func(w *WriteBatch) error { return w.Put([]byte{byte('a' + i)}, []byte(`{"n":1}`)) }); err != nil {
+					if err = c.Update(func(w *WriteBatch) error {
+						if batch && i == 7 {
+							if err := w.Put([]byte("extra"), []byte(`{"n":2}`)); err != nil {
+								return err
+							}
+						}
+						return w.Put([]byte{byte('a' + i)}, []byte(`{"n":1}`))
+					}); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -114,7 +122,11 @@ func BenchmarkPublisherReplayWindow(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if tables[0].Generation() != pos.Generation || tables[0].LiveReplayWindow() != retain {
+				// Full replay of covered puts can advance the physical generation.
+				if batch && tables[0].Len() != 17 {
+					b.Fatal("incomplete batch", tables[0].Len())
+				}
+				if (!(batch && !retain) && tables[0].Generation() != pos.Generation) || tables[0].LiveReplayWindow() != retain {
 					b.Fatal("unexpected recovered window", tables[0].ImagePosition(), pos)
 				}
 				if err = tables[0].Close(); err != nil {
@@ -151,13 +163,10 @@ func checkpointPublisherPrefix(t testing.TB, c *Table) {
 }
 
 // A crash can leave a pressure checkpoint partway through an intact
-// journal. Only whole point generations can be skipped unconditionally.
+// journal. A single-entry batch is indivisible. A multi-entry batch
+// at the root must match every entry before recovery may skip it.
 func TestPublisherReplayPressurePrefix(t *testing.T) {
-	for _, batch := range []bool{false, true} {
-		name := "point"
-		if batch {
-			name = "batch"
-		}
+	for _, name := range []string{"point", "single", "multi", "partial"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			f, err := os.Create(dir + "/" + collectionFilename(t, "items"))
@@ -180,11 +189,36 @@ func TestPublisherReplayPressurePrefix(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if batch {
-				if err := c.Update(func(w *WriteBatch) error { return w.Put([]byte("a"), []byte(`{"n":1}`)) }); err != nil {
+			switch name {
+			case "single", "multi":
+				if err := c.Update(func(w *WriteBatch) error {
+					if err := w.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
+						return err
+					}
+					if name == "multi" {
+						return w.Put([]byte("z"), []byte(`{"n":2}`))
+					}
+					return nil
+				}); err != nil {
 					t.Fatal(err)
 				}
-			} else {
+			case "partial":
+				// Model a smaller process checkpointing just the first row
+				// of a two-entry record during sequential recovery.
+				entries := []storeio.RecoveryBatchEntry{
+					{Kind: storeio.RecoveryRecordKindPut, Key: []byte("a"), Value: []byte(`{"n":1}`)},
+					{Kind: storeio.RecoveryRecordKindPut, Key: []byte("z"), Value: []byte(`{"n":2}`)},
+				}
+				if _, err := c.journal.AppendBatch(c.Generation()+1, entries); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.journal.Sync(c.journalPowerSafe); err != nil {
+					t.Fatal(err)
+				}
+				c.journalReplaying = true
+				put("a")
+				c.journalReplaying = false
+			default:
 				put("a")
 			}
 			base := c.ImagePosition().Header
@@ -209,7 +243,7 @@ func TestPublisherReplayPressurePrefix(t *testing.T) {
 					defer log.Close()
 				}
 				c = tables[0]
-				if c.LiveReplayWindow() == batch {
+				if c.LiveReplayWindow() == (name == "partial") {
 					t.Fatalf("restart %d live=%v pos=%+v", i, c.LiveReplayWindow(), c.ImagePosition())
 				}
 				for _, k := range []string{"a", "b", "c"}[:2+i] {
@@ -217,7 +251,12 @@ func TestPublisherReplayPressurePrefix(t *testing.T) {
 						t.Fatal(i, k, string(v), ok, err)
 					}
 				}
-				if batch {
+				if name == "multi" || name == "partial" {
+					if v, ok, err := c.AppendRaw(nil, []byte("z")); err != nil || !ok || string(v) != `{"n":2}` {
+						t.Fatal("missing second entry", i, string(v), ok, err)
+					}
+				}
+				if name == "partial" {
 					return
 				}
 				if got := c.ImagePosition(); got.Offset != pos.Offset || got.Generation != pos.Generation || got.Header.BaseSequence != base.BaseSequence {
@@ -228,5 +267,30 @@ func TestPublisherReplayPressurePrefix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPublisherBatchRootVerification(t *testing.T) {
+	c, _ := openBatchTable(t, Options{Durability: DurabilitySync})
+	if _, err := c.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	entries := []storeio.RecoveryBatchEntry{
+		{Kind: storeio.RecoveryRecordKindPut, Key: []byte("a"), Value: []byte(`{"n":1}`)},
+		{Kind: storeio.RecoveryRecordKindDelete, Key: []byte("z")},
+	}
+	if !c.recoveryBatchMatchesRoot(entries) {
+		t.Fatal("matching batch rejected")
+	}
+	entries[1].Key = []byte("a")
+	if c.recoveryBatchMatchesRoot(entries[1:]) {
+		t.Fatal("surviving delete accepted")
+	}
+	entries[0].Value = []byte(`{"n":2}`)
+	if c.recoveryBatchMatchesRoot(entries[:1]) {
+		t.Fatal("wrong value accepted")
 	}
 }

@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -865,6 +866,40 @@ func (c *Table) replayRecoveryJournalCertifiedPrefixLocked(
 	)
 }
 
+type recoveryLeafAdmission struct{}
+
+func (recoveryLeafAdmission) AdmitRead(n int) bool {
+	return n <= storeio.CommonPrimaryLeafMaxExtentBytes
+}
+
+// Recovery is private and no pending write has been applied at this cut.
+// Compare one row at a time in the writer buffer. An oversized value,
+// absent put, surviving delete or read failure takes the usual replay path.
+func (c *Table) recoveryBatchMatchesRoot(entries []storeio.RecoveryBatchEntry) bool {
+	for _, entry := range entries {
+		if len(entry.Value) > len(c.primaryLeafScratch) {
+			return false
+		}
+		raw, found, err := c.AppendRawAdmitted(c.primaryLeafScratch[:0], entry.Key, recoveryLeafAdmission{})
+		if err != nil {
+			return false
+		}
+		switch entry.Kind {
+		case storeio.RecoveryRecordKindPut:
+			if !found || !bytes.Equal(raw, entry.Value) {
+				return false
+			}
+		case storeio.RecoveryRecordKindDelete:
+			if found {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
@@ -889,7 +924,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	replayAfter := c.journal.BaseGeneration()
 	conditionalOutcomes := make(map[uint64]bool)
 	recycleOutcomes := make(map[recoveryConditionalOutcomeIdentity]bool)
-	var firstBatch uint64
+	var firstMulti uint64
 	logicalGeneration := replayAfter
 	abortedSuffix := false
 	// Resolve the whole atomic window and simulate its decision-aware generation
@@ -924,8 +959,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 					storeio.ErrRecoveryJournalRecord, rec.Kind,
 				)
 			}
-			if rec.Kind == storeio.RecoveryRecordKindBatch && firstBatch == 0 {
-				firstBatch = rec.Generation
+			if rec.Kind == storeio.RecoveryRecordKindBatch && len(rec.Entries) > 1 && firstMulti == 0 {
+				firstMulti = rec.Generation
 			}
 			logicalGeneration = rec.Generation
 			return nil
@@ -976,6 +1011,12 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		return err
 	}
 	applied := 0
+	// Only the first multi-entry batch can be checked at its own
+	// generation. An earlier partial batch can shift every later root.
+	if firstMulti != 0 && rootGeneration > firstMulti {
+		keep = false
+	}
+	verifiedMulti := false
 	// Inspect the complete live suffix from the journal's own base. Atomic
 	// records use idempotent logical set/delete replay, while kind-5 delta batches
 	// authenticate their consecutive-generation semantics and skip exactly the
@@ -1178,6 +1219,19 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		}
 		if rec.Generation <= rootGeneration && !replayCoveredAtomicSuffix {
 			if rec.Kind == storeio.RecoveryRecordKindBatch {
+				// A single entry has no intermediate checkpoint. For a
+				// larger record, compare its entire effect at the exact root
+				// before skipping it. Never skip after a partial replay.
+				if keep {
+					if len(rec.Entries) == 1 {
+						return nil
+					}
+					if rec.Generation == rootGeneration && rec.Generation == firstMulti && c.recoveryBatchMatchesRoot(rec.Entries) {
+						verifiedMulti = true
+						return nil
+					}
+					keep = false
+				}
 				// The recovered root may be a checkpoint of only a prefix of this
 				// one-generation batch. Reapply it atomically, then preserve journal
 				// order for every later covered record.
@@ -1224,13 +1278,11 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	if err != nil {
 		return err
 	}
-	// A durable point prefix is safe to skip again after another crash.
-	// A covered batch can be a private checkpoint of a partial replay
-	// under smaller admission limits. Fold that window before admitting
-	// writers, including when replay itself advanced the physical root.
+	// A pressure checkpoint during replay can advance the root beyond
+	// the verified prefix. Fold before exposing any such ambiguous batch.
 	durable := c.committer.DurableGeneration()
 	if keep && c.syncJournalLane() && durable >= rootGeneration && durable <= logicalGeneration &&
-		(firstBatch == 0 || durable < firstBatch) &&
+		(firstMulti == 0 || durable < firstMulti || verifiedMulti && durable == firstMulti) &&
 		c.Generation() == logicalGeneration && logicalGeneration == c.journal.LiveEndGeneration() {
 		// Open may have accepted a complete record left in the OS cache
 		// before its writer synced. Fence the window before exposing it.
