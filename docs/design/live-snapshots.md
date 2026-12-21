@@ -216,8 +216,15 @@ After draining the backlog, call `publisher.Checkpoint(ctx)` and check its
 error. It saves the source journal positions and the matching WAL position
 in `.publisher-v1` under the publisher root. It reads the retained journal
 prefixes while holding the source write gates. Pick a checkpoint interval
-that fits your write latency budget. `Next` does no extra sync. `Close`
-attempts a final checkpoint but does not report checkpoint errors.
+that fits your write latency budget. For eligible journals, an explicit
+checkpoint also saves a small [retention index](../format.md#publisher-retention-index)
+in the source tables directory. Updating it syncs the file and directory
+after releasing the writer gates. Ordinary commits and `Next` do no extra
+sync. `Close` attempts a final checkpoint but does not report errors.
+Measure both file replacements on the target filesystem with
+`go test ./snapshot -run '^$' -bench '^BenchmarkPublisherExplicitCheckpoint$' -benchmem`.
+The benchmark advances the WAL between checkpoints and excludes that
+write from the timed interval.
 
 On reconnect the publisher checks the checkpoint checksum, the current
 snapshot ID, the manifest checksum and the presence of each regular blob
@@ -262,10 +269,16 @@ A mismatch forces a fresh seed. Older checkpoints still need the original
 bytes for verification.
 
 For example, suppose commits 1–3 reached the publisher and commits 4–5
-reached only the database. After restart a writer can reuse the space
-occupied by commits 1–3. The next poll sends 4–5 and the new write. If
-the new write reaches commit 4, the publisher needs a fresh seed. When
-every old commit was published, none of the old record bytes are needed.
+reached only the database. On source restart, the retention index tells
+recovery which journal bytes to save before writers start. Even if new
+writes overwrite commits 4–5, the publisher can still send them once,
+followed by the newer writes. Recovery checks the combined history against
+the opening hash before publishing anything.
+
+Only the latest explicit checkpoint has a source index. Without a matching
+index, writes can still overwrite published bytes. Overwriting an unread
+record then requires a fresh seed. A damaged index never prevents the
+database from opening.
 
 This covers standalone row and columnar writes. Local columnar tables
 that replayed an atomic journal window keep using redo until the next
@@ -277,8 +290,9 @@ backlogs reuse buffers for 1 KiB of records and two window descriptors.
 Larger backlogs can spill to an unlinked file. Acknowledging the recovered
 window releases that file. Closing the tracker also releases it.
 
-This recovery path needs the immediately preceding journal header. Another
-rotation, journal shrinkage or loss of unpublished bytes can force a fresh
+The previous journal window must still be readable when the database
+opens. The saved rows belong to that process. A second crash before
+publication, a further rotation or a truncated journal can force a fresh
 seed.
 
 ### Verify WAL after a checkpoint
@@ -323,6 +337,8 @@ fails the open.
 | --- | --- |
 | Restart preserves the published history through journal growth and delivers the next commit once. | `TestPublisherResumeSuffix` in [publisher_resume_test.go](../../snapshot/publisher_resume_test.go) |
 | Restart preserves every two-table cut and publishes the outstanding transaction once. | `TestPublisherResumeGroups` |
+| Row and columnar sources restart, overwrite unread records and resume without a new seed. | `TestPublisherResumeProcessLossOverwriteUnread` and `TestPublisherResumeProcessLossOverwriteUnreadColumnar` |
+| A damaged retention index forces a safe reseed after overwrite. | `TestPublisherResumeProcessLossTornHint` |
 | A closed publisher catches up after multiple splits, including a reconnect with no poll. | `TestPublisherResumeOfflineSplits` |
 | A stale checkpoint cannot claim a newer backlog. | `TestPublisherResumeOfflineStaleCheckpoint` |
 | One checkpoint survives repeated splits and two publisher restarts, including a backlog in one frame. | `TestPublisherResumeMultipleRotations` |

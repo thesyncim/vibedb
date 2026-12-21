@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/benchalloc"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
 func foldedJournal(t testing.TB) (*RecoveryJournal, RecoveryPosition, []byte) {
@@ -318,4 +319,92 @@ func BenchmarkImageRecoverFoldOverwrite(b *testing.B) {
 			b.Fatal("missing suffix")
 		}
 	})
+}
+
+func TestPreserveFoldBeforeOverwrite(t *testing.T) {
+	for _, mode := range []string{"intact", "stale", "corrupt", "bad-proof", "spill"} {
+		t.Run(mode, func(t *testing.T) {
+			r, p, data := imageBatchFixture(t, 1)
+			if mode == "spill" {
+				if err := r.GrowCapacity(2<<20, false); err != nil {
+					t.Fatal(err)
+				}
+				p.Header = r.Header()
+				value := make([]byte, 48<<10)
+				for range 24 {
+					if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("big"), Value: value}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := r.Sync(false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			from, err := p.NextCommit(data[:512], p.Header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, proof, ok := r.ImagePrefix(from)
+			if !ok {
+				t.Fatal("checkpoint")
+			}
+			r = reopenFold(t, r)
+			var s ImageSplit
+			defer s.Close()
+			base := from.Header.BaseGeneration
+			if mode == "stale" {
+				base++
+			}
+			if kept := s.PreserveFold(r, base, from.Header.BaseSequence, from.Offset); kept != (mode != "stale") {
+				t.Fatal("retained", kept)
+			}
+			if mode == "stale" {
+				return
+			}
+			if (s.file != nil) != (mode == "spill") {
+				t.Fatal("spill", s.file != nil)
+			}
+			if mode == "corrupt" {
+				s.raw[RecoveryJournalRecordPrefixSize+RecoveryBatchEntryHeaderSize] ^= 1
+				rewriteBatchGeneration(s.raw, from.Generation+1)
+			}
+			if mode == "bad-proof" {
+				proof[0] ^= 1
+			}
+			for range 4 {
+				if _, err = r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("new"), Value: []byte("replace")}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = r.Sync(false); err != nil {
+				t.Fatal(err)
+			}
+			var buf [imageblock.Size]byte
+			if got := s.RecoverFold(r, from, proof, buf[:]); got != (mode == "intact" || mode == "spill") {
+				t.Fatal("recovered", got)
+			}
+		})
+	}
+}
+
+func BenchmarkPreserveFoldBeforeOverwrite(b *testing.B) {
+	r, p, data := imageBatchFixture(b, 1)
+	from, err := p.NextCommit(data[:512], p.Header)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, proof, ok := r.ImagePrefix(from)
+	if !ok {
+		b.Fatal("no proof")
+	}
+	r = reopenFold(b, r)
+	var buf [RecoveryJournalHeaderSize]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		var s ImageSplit
+		if !s.PreserveFold(r, from.Header.BaseGeneration, from.Header.BaseSequence, from.Offset) || !s.RecoverFold(r, from, proof, buf[:]) {
+			b.Fatal("missing suffix")
+		}
+		s.Close()
+	}
 }

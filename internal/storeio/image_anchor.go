@@ -33,6 +33,7 @@ func (p RecoveryPosition) imageProof(digest [32]byte) [32]byte {
 }
 
 func (s *ImageSplit) Anchor(p RecoveryPosition, digest [32]byte) {
+	s.startup = false
 	s.anchor = imageAnchor{position: p, proof: p.imageProof(digest)}
 }
 
@@ -53,6 +54,7 @@ func (p RecoveryPosition) RecycledOrigin() ImageOrigin {
 }
 
 func (s *ImageSplit) ResumeAnchor(h RecoveryJournalHeader, origin ImageOrigin) {
+	s.startup = false
 	s.anchor = imageAnchor{position: RecoveryPosition{Header: h, Generation: origin.generation, Sequence: origin.sequence, Offset: origin.offset}, proof: origin.proof}
 }
 
@@ -216,6 +218,12 @@ func (s *ImageSplit) VerifyRetention(from, end RecoveryPosition, r *ImageRotatio
 	if r == nil || (r.header != end.Header && !end.Header.GrewFrom(r.header)) {
 		return false
 	}
+	return s.verifyRetained(from, end, r.proof, r.header.BaseSequence, r.header.ImageProof, buf, false)
+}
+
+// The writer gate and s.mu protect the saved window. A startup fold has
+// no structural generation changes, so verify every generation too.
+func (s *ImageSplit) verifyRetained(from, end RecoveryPosition, proof [32]byte, last uint64, want [32]byte, buf []byte, startup bool) bool {
 	n, ok := s.retainedLocked(from, end)
 	if !ok || n <= 0 {
 		return false
@@ -225,7 +233,6 @@ func (s *ImageSplit) VerifyRetention(from, end RecoveryPosition, r *ImageRotatio
 		stream.scratch = s.file
 		stream.buffer = buf[:0]
 	}
-	proof := r.proof
 	seq := from.Sequence
 	for at := uint64(0); at < stream.capacity; {
 		raw, err := stream.imageRecord(at, from.Header.SectorSize, int64(s.head))
@@ -233,14 +240,17 @@ func (s *ImageSplit) VerifyRetention(from, end RecoveryPosition, r *ImageRotatio
 			return false
 		}
 		rec, k, err := scanRecoveryRecord(raw, from.Header.SectorSize, seq, nil, true)
-		if err != nil || k != len(raw) || seq > r.header.BaseSequence || rec.Kind == RecoveryRecordKindDeltaBatch {
+		if err != nil || k != len(raw) || seq > last || rec.Kind == RecoveryRecordKindDeltaBatch {
+			return false
+		}
+		if startup && rec.Generation != from.Generation+(seq-from.Sequence)+1 {
 			return false
 		}
 		proof = chainRecord(proof, raw, rec.Kind)
 		at += uint64(k)
 		seq++
 	}
-	return seq == r.header.BaseSequence+1 && proof == r.header.ImageProof
+	return seq == last+1 && proof == want
 }
 
 func (h RecoveryJournalHeader) windowStart() RecoveryPosition {
@@ -253,27 +263,80 @@ func (r *RecoveryJournal) HasRecoveredImage() bool {
 	return r != nil && r.openedEnd != 0 && r.cursor == 0 && r.openedEnd <= r.header.Capacity
 }
 
-// RecoverFold permits newer writes to cover acknowledged bytes only.
+// A hint can outlive its journal window. Check both header slots before
+// reserving memory or spill space and again before a publisher can resume.
+func (r *RecoveryJournal) foldedHeader(buf []byte) (RecoveryJournalHeader, bool) {
+	if len(buf) < RecoveryJournalHeaderSize {
+		return RecoveryJournalHeader{}, false
+	}
+	if _, err := readFullAt(r.file, buf[:RecoveryJournalHeaderSize], int64(r.headerSlot^1)*RecoveryJournalHeaderSize); err != nil {
+		return RecoveryJournalHeader{}, false
+	}
+	h, err := DecodeRecoveryJournalHeader(buf)
+	return h, err == nil && h.RecycleCount < r.header.RecycleCount && h.RecycleCount+1 == r.header.RecycleCount &&
+		h.StoreID == r.header.StoreID && h.JournalID == r.header.JournalID && h.SectorSize == r.header.SectorSize && r.openedEnd <= h.Capacity
+}
+
+// PreserveFold saves the previous journal suffix before the first writer
+// can overwrite it. A checkpoint hint is never evidence of a commit.
+// RecoverFold must authenticate the retained records before publication.
+func (s *ImageSplit) PreserveFold(r *RecoveryJournal, base, seq, offset uint64) bool {
+	if !r.HasRecoveredImage() || base == 0 || base >= r.header.BaseGeneration || seq >= r.header.BaseSequence || offset >= r.openedEnd || offset%uint64(r.header.SectorSize) != 0 || r.header.BaseSequence == ^uint64(0) {
+		return false
+	}
+	h, ok := r.foldedHeader(r.scratch)
+	if !ok || h.BaseGeneration != base || h.BaseSequence != seq {
+		return false
+	}
+	end := RecoveryPosition{Header: h, Offset: r.openedEnd, Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}
+	s.Acknowledge(RecoveryPosition{Header: h, Offset: offset})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || len(s.windows) != 0 || !s.saveWindow(r.file, offset, end, end.Generation) {
+		return false
+	}
+	s.confirmed = end.Generation
+	// Growth may reuse the old header slot before the publisher returns.
+	// Keep its verified identity in the inactive anchor until the next cut.
+	s.anchor = imageAnchor{position: end}
+	s.startup = true
+	return true
+}
+
+// RecoverFold permits writes over unpublished bytes only with verified retention.
 // A nonempty live window requires a checkpoint proof, even if the old
 // generation and sequence happen to match.
 func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, proof [32]byte, buf []byte) bool {
 	if r == nil || r.openedEnd == 0 || r.openedEnd < from.Offset || r.openedEnd > r.header.Capacity ||
 		r.header.BaseSequence == ^uint64(0) || r.header.BaseSequence+1 < from.Sequence || r.header.BaseGeneration < from.Generation ||
 		r.header.BaseSequence+1-from.Sequence != r.header.BaseGeneration-from.Generation ||
-		(r.cursor != 0 && (proof == [32]byte{} || (r.cursor > from.Offset && r.openedEnd != from.Offset))) ||
-		len(buf) < RecoveryJournalHeaderSize {
+		(r.cursor != 0 && proof == [32]byte{}) {
 		return false
 	}
-	if _, err := readFullAt(r.file, buf[:RecoveryJournalHeaderSize], int64(r.headerSlot^1)*RecoveryJournalHeaderSize); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return false
 	}
-	h, err := DecodeRecoveryJournalHeader(buf)
-	if err != nil || h.RecycleCount+1 != r.header.RecycleCount ||
-		(h != from.Header && !h.GrewFrom(from.Header)) || h.StoreID != r.header.StoreID ||
-		h.JournalID != r.header.JournalID || h.SectorSize != r.header.SectorSize || r.openedEnd > h.Capacity {
-		return false
+	h := s.anchor.position.Header
+	if s.startup {
+		if h != from.Header && !h.GrewFrom(from.Header) {
+			return false
+		}
+		if from.Offset < r.openedEnd {
+			return proof != [32]byte{} && s.verifyRetained(from, r.Position(), proof, r.header.BaseSequence, r.openedProof, buf, true)
+		}
+	} else {
+		var ok bool
+		h, ok = r.foldedHeader(buf)
+		if !ok || (h != from.Header && !h.GrewFrom(from.Header)) {
+			return false
+		}
 	}
 	end := RecoveryPosition{Header: h, Offset: r.openedEnd, Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}
+	if r.cursor > from.Offset && r.openedEnd != from.Offset {
+		return false
+	}
 	start := h.windowStart()
 	if r.cursor != 0 {
 		start = from
@@ -288,9 +351,7 @@ func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, proo
 	if from.Offset == end.Offset {
 		return r.cursor != 0 && from.Sequence == end.Sequence && from.Generation == end.Generation
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || len(s.windows) != 0 || !s.saveWindow(r.file, from.Offset, end, end.Generation) {
+	if !s.saveWindow(r.file, from.Offset, end, end.Generation) {
 		return false
 	}
 	s.confirmed = end.Generation

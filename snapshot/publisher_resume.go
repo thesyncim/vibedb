@@ -62,6 +62,9 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 		return err
 	}
 	if explicit {
+		if err := c.tail.PinResume(&cut, digest); err != nil {
+			return err
+		}
 		c.checkpointKey = digest
 	}
 	return nil
@@ -130,7 +133,7 @@ func (c *Cursor) resumePublisher(ctx context.Context) (bool, error) {
 		log.f.Close()
 		return false, nil
 	}
-	if saved.Explicit && log.pos == checkpointPos {
+	if saved.Explicit && log.pos == saved.Position {
 		saved.Cut.CheckpointKey = key
 	}
 	if err := c.tail.Resume(ctx, c.local, saved.Cut); err != nil {

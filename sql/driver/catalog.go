@@ -1373,6 +1373,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 	// Transfer every successful batch-open resource before the first fallible
 	// profile or catalog-mirror validation. Failed-open teardown then owns the
 	// complete set and cannot leak a later table or the transaction log.
+	var recoveredImage bool
 	for i := range opened {
 		entry := opened[i]
 		collection := collections[i]
@@ -1395,9 +1396,15 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		entry.table.collection = collection
 		// After a crash the publisher may reconnect after ordinary SQL
 		// writers. Preserve the journal path for recovered columnar redo.
-		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil && entry.table.isColumnar() && collection.HasRecoveredImage() {
-			entry.table.columnarCursors.Or(keepColumnarRedo)
+		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil && collection.HasRecoveredImage() {
+			recoveredImage = true
+			if entry.table.isColumnar() {
+				entry.table.columnarCursors.Or(keepColumnarRedo)
+			}
 		}
+	}
+	if recoveredImage {
+		d.preservePublisherWindows(opened)
 	}
 	d.txnLog = txnLog
 	d.checkpointGroup = checkpointGroup

@@ -179,3 +179,12 @@ func (t *Table) ImagePrefix(p storeio.RecoveryPosition) ([32]byte, [32]byte, boo
 
 // HasRecoveredImage is for catalog initialization before writers start.
 func (t *Table) HasRecoveredImage() bool { return t.journal.HasRecoveredImage() }
+
+// PreserveImageFold runs during catalog open, before admitting writers.
+func (t *Table) PreserveImageFold(key [32]byte, base, seq, offset uint64) {
+	s := new(storeio.ImageSplit)
+	if s.PreserveFold(t.journal, base, seq, offset) && s.Park(key) && t.imageSplit.CompareAndSwap(nil, s) {
+		return
+	}
+	s.Close()
+}

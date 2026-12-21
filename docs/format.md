@@ -416,6 +416,20 @@ chain through the last accepted atomic record. The publisher can verify
 by extending its saved chain to that point. This field lives only in
 the checkpoint and requires no new journal flag.
 
+### Publisher retention index
+
+An explicit local checkpoint writes `.publisher-retention-v1` under the
+source tables directory. The file begins with the 32-byte checksum of
+the publisher checkpoint. Each subsequent 40-byte entry contains the
+16-byte journal ID and three little-endian u64 values for the base
+generation, base sequence and acknowledged byte offset. Entries are sorted
+by journal ID. The last 32 bytes are SHA-256 over all preceding bytes.
+
+A single table costs 104 bytes. The reader rejects files larger than
+4 MiB. The index is a hint for copying records before reuse. Only verified
+journal records and publisher proofs can authorize replay. See
+[reconnecting after a crash](design/live-snapshots.md#reconnect-after-a-source-crash).
+
 ### Replay a record
 
 Each sector-aligned record begins with `VRED`, a u16 kind, two zero

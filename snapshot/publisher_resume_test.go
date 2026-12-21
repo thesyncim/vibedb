@@ -143,6 +143,18 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 			t.Fatal(err, string(out))
 		}
 	}
+	torn := !child && os.Getenv("VIBEDB_PUBLISHER_TORN_HINT") != ""
+	if torn {
+		hint := filepath.Join(dir, "db.tables", ".publisher-retention-v1")
+		raw, err := os.ReadFile(hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[len(raw)-1] ^= 1
+		if err = os.WriteFile(hint, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	db, err := vibedb.Open(filepath.Join(dir, "db"))
 	if err != nil {
 		t.Fatal(err)
@@ -161,6 +173,13 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	early := !child && os.Getenv("VIBEDB_PUBLISHER_EARLY") != ""
 	if early {
 		execSQL(t, db, "INSERT INTO items (id,kind) VALUES (7,'a')")
+		if os.Getenv("VIBEDB_PUBLISHER_OVERWRITE") != "" {
+			for i := 8; i <= 15; i++ {
+				if _, err := db.Exec(t.Context(), "INSERT INTO items (id,kind) VALUES (?,'a')", i); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 	p, err := src.OpenCursor(t.Context(), root)
 	if err != nil {
@@ -190,6 +209,13 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if torn {
+		if p.Position().String() == string(raw) {
+			t.Fatal("unverified hint used")
+		}
+		checkRows(t, root, p.Position().String(), 14)
+		return
+	}
 	if p.Position().String() != string(raw) {
 		t.Fatal("reseeded after crash", string(raw), p.Position())
 	}
@@ -203,6 +229,9 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		count := 5
 		if early {
 			count++
+			if os.Getenv("VIBEDB_PUBLISHER_OVERWRITE") != "" {
+				count += 8
+			}
 		}
 		checkRows(t, root, next.String(), count)
 		if ok, err := p.Next(t.Context()); ok || err != nil {
@@ -971,5 +1000,42 @@ func TestPublisherResumeMetadataScratch(t *testing.T) {
 	}
 	if _, ok := c.readPublisherState(new(publisherState)); ok {
 		t.Fatal("accepted symlink blob")
+	}
+}
+
+func TestPublisherResumeProcessLossOverwriteUnread(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_OVERWRITE", "1")
+	TestPublisherResumeProcessLossEarlyWrite(t)
+}
+
+func TestPublisherResumeProcessLossOverwriteUnreadColumnar(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_COLUMNAR", "1")
+	TestPublisherResumeProcessLossOverwriteUnread(t)
+}
+
+func TestPublisherResumeProcessLossTornHint(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_TORN_HINT", "1")
+	TestPublisherResumeProcessLossOverwriteUnread(t)
+}
+
+func BenchmarkPublisherExplicitCheckpoint(b *testing.B) {
+	db := openSource(b, "local")
+	seed(b, db)
+	c, err := (Source{Name: "publisher", DB: db}).OpenCursor(b.Context(), b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	b.ReportAllocs()
+	for i := 2; b.Loop(); i++ {
+		b.StopTimer()
+		if _, err := db.Exec(b.Context(), "INSERT INTO items (id,kind) VALUES (?,'a')", i); err != nil {
+			b.Fatal(err)
+		}
+		step(b, c)
+		b.StartTimer()
+		if err = c.Checkpoint(b.Context()); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
