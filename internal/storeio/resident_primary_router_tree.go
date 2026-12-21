@@ -328,6 +328,26 @@ func replaceResidentTreeRange(root *residentRouteNode, rank, remove int, repl []
 }
 
 func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []residentRouteEntry, generation uint64) *ResidentPrimaryRouter {
+	// A whole-tree replacement with one leaf has no surviving branches.
+	// Pack the immutable image together. The cell remains independent because
+	// a later structural edit may share it after the rest of this image dies.
+	if rank == 0 && remove == r.Len() && len(repl) == 1 {
+		image := new(struct {
+			router ResidentPrimaryRouter
+			node   residentRouteNode
+			index  residentSingleIndex
+			keys   [1]uint64
+		})
+		image.node.searchKeys = image.keys[:]
+		next := &image.router
+		next.storeID = r.storeID
+		next.buckets = image.index.init(mustResidentCellBucket(repl[0].cell), repl[0])
+		next.tree = initOwnedResidentRouteLeaf(&image.node, image.index.one.entries[:])
+		next.treeBytes = next.tree.bytes
+		next.generation.Store(generation)
+		next.refreshTreeFloor()
+		return next
+	}
 	old := make([]residentRouteEntry, remove)
 	for i := range old {
 		old[i], _ = r.tree.at(rank + i)

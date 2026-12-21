@@ -724,25 +724,28 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 		return nil, fmt.Errorf("%w: resident tablet missing", ErrInvalidWrite)
 	}
 	start, end := r.Len(), -1
-	for local := uint32(0); local < TabletLocalIdentityLocalCount; local++ {
-		if !locals.contains(local) {
-			continue
+	count := 0
+	for i := range locals.words {
+		for word := locals.words[i]; word != 0; word &= word - 1 {
+			local := uint32(i*64 + bits.TrailingZeros64(word))
+			count++
+			bucket, _ := MakeTabletLocalIdentityBucket(oldTabletID, local)
+			entry, found := r.buckets.lookup(BucketID(bucket))
+			if !found {
+				return nil, fmt.Errorf("%w: resident tablet index", ErrInvalidWrite)
+			}
+			_, rank, found := r.tree.floor(entry.fence)
+			if !found {
+				return nil, fmt.Errorf("%w: resident tablet rank", ErrInvalidWrite)
+			}
+			start, end = min(start, rank), max(end, rank)
 		}
-		bucket, _ := MakeTabletLocalIdentityBucket(oldTabletID, local)
-		entry, found := r.buckets.lookup(BucketID(bucket))
-		if !found {
-			return nil, fmt.Errorf("%w: resident tablet index", ErrInvalidWrite)
-		}
-		_, rank, found := r.tree.floor(entry.fence)
-		if !found {
-			return nil, fmt.Errorf("%w: resident tablet rank", ErrInvalidWrite)
-		}
-		start, end = min(start, rank), max(end, rank)
 	}
-	if end < start || end-start+1 != residentTabletLocalCount(locals) {
+	if end < start || end-start+1 != count {
 		return nil, fmt.Errorf("%w: resident tablet range", ErrInvalidWrite)
 	}
-	repl := make([]residentRouteEntry, 0)
+	var first [1]residentRouteEntry
+	repl := first[:0]
 	seenTablets := make(map[uint32]struct{}, len(tablets))
 	seenBuckets := make(map[BucketID]struct{})
 	for _, tablet := range tablets {

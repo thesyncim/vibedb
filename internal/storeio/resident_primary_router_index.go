@@ -20,8 +20,8 @@ type residentBucketIndex struct {
 // A single leaf needs no radix path. Keep the membership bitmap immutable
 // just like the radix image. The common first local ID shares one bitmap.
 type residentSingleBucket struct {
-	entry  residentRouteEntry
-	locals *residentTabletLocalSet
+	entries [1]residentRouteEntry
+	locals  *residentTabletLocalSet
 }
 
 var firstResidentLocal = func() residentTabletLocalSet {
@@ -30,13 +30,18 @@ var firstResidentLocal = func() residentTabletLocalSet {
 	return set
 }()
 
+type residentSingleIndex struct {
+	index residentBucketIndex
+	one   residentSingleBucket
+}
+
 func singleResidentBucket(bucket BucketID, entry residentRouteEntry) *residentBucketIndex {
-	image := new(struct {
-		index residentBucketIndex
-		one   residentSingleBucket
-	})
+	return new(residentSingleIndex).init(bucket, entry)
+}
+
+func (image *residentSingleIndex) init(bucket BucketID, entry residentRouteEntry) *residentBucketIndex {
 	image.index = residentBucketIndex{single: &image.one, count: 1, maximum: bucket, hasMax: true, bytes: int(unsafe.Sizeof(*image))}
-	image.one.entry = entry
+	image.one.entries[0] = entry
 	_, local, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
 	image.one.locals = &firstResidentLocal
 	if local != 0 {
@@ -145,7 +150,7 @@ func residentBucketBuild(entries []residentRouteEntry) (*residentBucketIndex, er
 func (index *residentBucketIndex) lookup(bucket BucketID) (residentRouteEntry, bool) {
 	if index != nil && index.single != nil {
 		if bucket == index.maximum {
-			return index.single.entry, true
+			return index.single.entries[0], true
 		}
 		return residentRouteEntry{}, false
 	}
@@ -230,7 +235,7 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 		return singleResidentBucket(bucket, entry), nil
 	}
 	if index.single != nil {
-		return residentBucketBuild([]residentRouteEntry{index.single.entry, entry})
+		return residentBucketBuild([]residentRouteEntry{index.single.entries[0], entry})
 	}
 	_, existed := index.lookup(bucket)
 	// Within tablet zero the five upper radix levels have only
@@ -551,7 +556,7 @@ func (index *residentBucketIndex) replaceMany(old, repl []residentRouteEntry) *r
 	// A singleton has no radix root. Seed the private batch directly.
 	if index != nil && index.single != nil {
 		count = 0
-		edit(index.maximum, index.single.entry, true)
+		edit(index.maximum, index.single.entries[0], true)
 	}
 	for _, entry := range old {
 		edit(mustResidentCellBucket(entry.cell), residentRouteEntry{}, false)

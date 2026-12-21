@@ -269,3 +269,44 @@ func BenchmarkResidentTabletSparseRange(b *testing.B) {
 		})
 	}
 }
+
+func TestResidentTabletSparseReplacement(t *testing.T) {
+	r := residentPrimaryRouterScalingFixture(t, 1)
+	old, _ := r.RouteAtRank(0)
+	for i, local := range []uint16{4095, 64, 63, 0} {
+		bucket, _ := MakeTabletLocalIdentityBucket(0, uint32(local))
+		logical, _ := CommonPrimaryLeafLogicalID(BucketID(bucket))
+		ref := old.Ref
+		ref.Generation = uint64(101 + i)
+		ref.LogicalID = logical
+		ref.Offset += uint64(i+1) * 4096
+		next, err := r.ReplaceTablets(0, []ResidentPrimaryTabletReplacement{{TabletID: 0, Leaves: []SegmentedTabletRouterLeaf{{LocalID: local, Ref: ref}}}}, ref.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := next.RouteAtRank(0); !ok || got.Ref != ref || got.Bucket != BucketID(bucket) {
+			t.Fatalf("new route %+v", got)
+		}
+		if got, ok := r.RouteAtRank(0); !ok || got.Ref != old.Ref {
+			t.Fatal("old route changed")
+		}
+		r = next
+		old, _ = r.RouteAtRank(0)
+	}
+}
+
+func BenchmarkResidentTabletDetach(b *testing.B) {
+	r := residentPrimaryRouterScalingFixture(b, 1)
+	old, _ := r.RouteAtRank(0)
+	ref := old.Ref
+	ref.Generation++
+	tablets := []ResidentPrimaryTabletReplacement{{TabletID: 0, Leaves: []SegmentedTabletRouterLeaf{{Ref: ref}}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		next, err := r.ReplaceTablets(0, tablets, ref.Generation)
+		if err != nil {
+			b.Fatal(err)
+		}
+		residentPrimaryRouterScalingSink = next
+	}
+}

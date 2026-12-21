@@ -1406,3 +1406,13 @@ timed loop of `BenchmarkColumnarPinnedRewrite` from table setup. Total
 allocations attributed to router replacement across 4,096 commits fell
 from 2.98 KiB to 0.71 KiB. The first detached router still allocates,
 even when the benchmark rounds down to zero allocations per operation.
+
+### Replacing a sparse tablet
+
+`BenchmarkResidentTabletDetach` replaces a single leaf while the previous
+router remains readable. The replacement walks set bits in the membership
+bitmap and stores the tree, index and router together. The page handle has
+its own lifetime so a later split can share it. On macOS arm64 the first
+replacement went from 720 B and seven allocations at `3edf9fbf8` to 688 B
+and two allocations. This benchmark forces a new image each time. It
+measures a different cost from repeated writes that rotate two images.
