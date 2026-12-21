@@ -713,6 +713,7 @@ func TestInsertSelectResultLimitAndPrimaryKeyErrorsAreAtomic(t *testing.T) {
 }
 
 func TestInsertSelectSourceAndStagingShareIntermediateBudget(t *testing.T) {
+	pinStatementLocalInsertSelect(t)
 	ctx := context.Background()
 	database, session := openRuntimeSession(t)
 	defer database.Close()

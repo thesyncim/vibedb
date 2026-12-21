@@ -346,8 +346,12 @@ type transactionTableLayout struct {
 	schema        *store.Schema
 	uniqueIndexes []indexMeta
 	limits        durable.Options
-	limitsErr     error
-	schemaRev     uint64
+	// batchDocuments and batchBytes are one durable batch's capacity,
+	// before staging widens limits.
+	batchDocuments int
+	batchBytes     int
+	limitsErr      error
+	schemaRev      uint64
 }
 
 // catalogLayoutIdentity can outlive its epoch without retaining the catalog.
@@ -404,16 +408,18 @@ func newCatalogLayoutEpochWithGraphs(
 				epoch.addCascadeParents(tables, table)
 			}
 			epoch.tables[name] = transactionTableLayout{
-				name:          name,
-				incarnation:   table,
-				primaryKey:    table.meta.PrimaryKey,
-				primaryKeys:   table.meta.PrimaryKeys,
-				primary:       table.primary,
-				schema:        table.schema,
-				uniqueIndexes: cloneUniqueIndexMeta(table.meta.Indexes),
-				limits:        stagedTransactionLimits(table, limits),
-				limitsErr:     err,
-				schemaRev:     table.schemaRev,
+				name:           name,
+				incarnation:    table,
+				primaryKey:     table.meta.PrimaryKey,
+				primaryKeys:    table.meta.PrimaryKeys,
+				primary:        table.primary,
+				schema:         table.schema,
+				uniqueIndexes:  cloneUniqueIndexMeta(table.meta.Indexes),
+				limits:         stagedTransactionLimits(table, limits),
+				batchDocuments: limits.MaxBatchDocuments,
+				batchBytes:     limits.MaxBatchBytes,
+				limitsErr:      err,
+				schemaRev:      table.schemaRev,
 			}
 		}
 	}

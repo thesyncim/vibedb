@@ -68,6 +68,8 @@ type cursorPageRun struct {
 	mem             *memoryRows
 	disk            *txTable
 	portal          *procedurePortal
+	sink            pageRowSink
+	sinkRows        int64
 	limit, metadata int64
 	pageBytes       int
 	oversized       bool
@@ -114,8 +116,33 @@ func (q *localCursorPages) Close() error {
 
 var errEndCursorPages = errors.New("end of cursor pages")
 
+// pageRowSink consumes each output row of a paged source. The cursor's
+// cells are valid only during the call.
+type pageRowSink interface {
+	consume(*query.Cursor) error
+}
+
 func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) error {
 	q.portal, q.limit, q.metadata = p, limit, metadata
+	return q.drainRows()
+}
+
+// drainInto pages the source through sink instead of a procedure portal.
+func (q *localCursorPages) drainInto(sink pageRowSink) error {
+	q.sink = sink
+	return q.drainRows()
+}
+
+// noRows reports whether nothing has been emitted yet, so an empty input
+// still produces its one-page result (an aggregate over no rows).
+func (q *localCursorPages) noRows() bool {
+	if q.sink != nil {
+		return q.sinkRows == 0
+	}
+	return q.portal.rowCount == 0
+}
+
+func (q *localCursorPages) drainRows() error {
 	e := &q.step.conn.exec
 	// Defaults protect materialized results. A scrollable cursor has its
 	// own spill-backed store. Preserve explicitly configured result quotas.
@@ -158,7 +185,7 @@ func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) erro
 		}
 		return err
 	}
-	if q.segment.Len() > 0 || p.rowCount == 0 {
+	if q.segment.Len() > 0 || q.noRows() {
 		if err := q.flush(); err != nil {
 			return err
 		}
@@ -310,6 +337,15 @@ func (q *localCursorPages) flush() error {
 }
 func (q *localCursorPages) emit(c query.Cursor) error {
 	q.Cursor = c
+	if q.sink != nil {
+		for q.Next() {
+			if err := q.sink.consume(&q.Cursor); err != nil {
+				return err
+			}
+			q.sinkRows++
+		}
+		return nil
+	}
 	for q.Next() {
 		if err := q.portal.appendRow(q, q.limit, q.metadata); err != nil {
 			return err

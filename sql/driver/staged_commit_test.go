@@ -172,6 +172,7 @@ func TestStagedCommitUniqueSwapAcrossChunks(t *testing.T) {
 // a crash would, and verifies that the database refuses service and that a
 // reopen finishes the whole transaction.
 func TestStagedCommitRollsForwardAfterInterruptedApply(t *testing.T) {
+	pinHeapStagedCommit(t)
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	db := openStagedTestDB(t, path)
 	if _, err := db.Exec("CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
@@ -581,6 +582,7 @@ func TestStagedCommitCrashImagesRollForward(t *testing.T) {
 // TestStagedCommitFullTextIndexAfterRollForward checks that a derived index
 // built at open reflects a rolled-forward transaction.
 func TestStagedCommitFullTextIndexAfterRollForward(t *testing.T) {
+	pinHeapStagedCommit(t)
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	db := openStagedTestDB(t, path)
 	defer db.Close()
@@ -873,4 +875,12 @@ func TestStagedColumnarStreamCrashAfterFirstChunk(t *testing.T) {
 	if _, err := os.Stat(image + stagedCommitSuffix); !os.IsNotExist(err) {
 		t.Fatalf("stage retained: %v", err)
 	}
+}
+
+// pinHeapStagedCommit keeps write sets past one durable batch on the heap,
+// so a test exercises the staging-file commit and its chunk hooks.
+func pinHeapStagedCommit(t testing.TB) {
+	t.Helper()
+	txSpillPastBatch = false
+	t.Cleanup(func() { txSpillPastBatch = true })
 }

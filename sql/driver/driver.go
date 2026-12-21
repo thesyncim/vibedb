@@ -331,6 +331,9 @@ type conn struct {
 	insertSeeds      []seedDocument
 	insertKeyRaw     []byte
 	insertSeen       map[string]struct{}
+	insertStream     insertSelectStream
+	insertPages      *localCursorPages
+	implicitTx       *tx
 	insertTape       []vibejson.IndexEntry
 	flatInsertBuf    []byte
 	argsRawValidated bool

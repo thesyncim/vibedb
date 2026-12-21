@@ -559,6 +559,7 @@ func TestInsertSelectIntermediateBudgetOwnsNestedRootAndAtomicStaging(t *testing
 }
 
 func TestInsertSelectAdmissionPrecedesScratchGrowthAndPublication(t *testing.T) {
+	pinStatementLocalInsertSelect(t)
 	_, session := openInsertSelectMemorySession(t)
 	execInsertSelectMemorySQL(t, session,
 		`CREATE TABLE memory_admission_source (id STRING PRIMARY KEY)`,

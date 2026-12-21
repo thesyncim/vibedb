@@ -76,16 +76,20 @@ type txTable struct {
 	// detached document (or an explicit miss) and deliberately has no durable
 	// snapshot. appendRaw is the only physical lookup used by candidate-key
 	// execution, so the exact key is the complete source boundary.
-	pointBacked        bool
-	pointKey           string
-	pointDocument      []byte
-	pointFound         bool
-	primaryKey         string
-	primaryKeys        []string
-	primary            vibejson.CompiledPointer
-	schema             *store.Schema
-	uniqueIndexes      []indexMeta
-	limits             durable.Options
+	pointBacked   bool
+	pointKey      string
+	pointDocument []byte
+	pointFound    bool
+	primaryKey    string
+	primaryKeys   []string
+	primary       vibejson.CompiledPointer
+	schema        *store.Schema
+	uniqueIndexes []indexMeta
+	limits        durable.Options
+	// batchDocuments and batchBytes are one durable batch's capacity. A
+	// write set past it spills, so that it commits through sorted ingest.
+	batchDocuments     int
+	batchBytes         int
 	conflicts          *txConflictClock
 	conflictRevision   uint64
 	statementRevision  uint64
@@ -396,6 +400,8 @@ func resetTableState(
 		schema:           layout.schema,
 		uniqueIndexes:    layout.uniqueIndexes,
 		limits:           layout.limits,
+		batchDocuments:   layout.batchDocuments,
+		batchBytes:       layout.batchBytes,
 		snapshot:         snapshot,
 		refreshSnapshot:  refreshSnapshot,
 		writes:           writes,
@@ -1475,6 +1481,13 @@ func (t *tx) execMutationCore(
 			if err := statement.ValidateConflictUpdateExpressionBindings(args); err != nil {
 				return nil, err
 			}
+		}
+		if !beforeStatement && t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
+			affected, err := t.streamInsertSelect(ctx, statement, args, state, prepared.insertSource)
+			if err != nil {
+				return nil, err
+			}
+			return result{affected: affected}, nil
 		}
 		if prepared != nil && prepared.insertSource != nil {
 			var err error
@@ -2918,6 +2931,10 @@ func (t *tx) spillFailure() error {
 	return nil
 }
 
+// txSpillPastBatch lets tests pin the heap staging-file commit, which
+// still serves targets whose write set cannot spill.
+var txSpillPastBatch = true
+
 // maybeSpill moves state's write set to disk once its estimated heap
 // footprint, including the incoming bytes, passes txSpillThreshold. Only tables
 // that commit through a staging file spill: every other target keeps its
@@ -2928,9 +2945,20 @@ func (t *tx) maybeSpill(state *txTable, incoming int) error {
 		state.readCut != nil || state.pointBacked || !stagedCommitEligible(state.incarnation) {
 		return nil
 	}
-	if state.stagedBytes+incoming+txSpillHeapBytesPerKey*(w.count()+1) <= txSpillThreshold {
+	// A set larger than one durable batch would commit through chunked
+	// batch updates; spilled, it commits through sorted ingest.
+	overBatch := txSpillPastBatch && state.batchDocuments > 0 &&
+		(w.count() >= state.batchDocuments || state.stagedBytes > state.batchBytes-incoming)
+	if !overBatch && state.stagedBytes+incoming+txSpillHeapBytesPerKey*(w.count()+1) <= txSpillThreshold {
 		return nil
 	}
+	return t.spillWrites(state)
+}
+
+// spillWrites moves state's heap write set into the transaction's spill
+// file. The caller has checked that the set can spill.
+func (t *tx) spillWrites(state *txTable) error {
+	w := &state.writes
 	if t.spill == nil {
 		spill, err := openTxSpill(t.conn.db.path)
 		if err != nil {
