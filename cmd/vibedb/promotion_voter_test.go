@@ -89,12 +89,36 @@ func TestPromotionRemoteVoters(t *testing.T) {
 	var cut time.Time
 	initial := pub.Position()
 	updates := 0
+	delayed := os.Getenv("VIBEDB_DELAY_RELEASE") == "1"
+	awaitRelease := func() error {
+		if delayed {
+			if err := os.WriteFile("/tmp/await-release", nil, 0600); err != nil {
+				return err
+			}
+			for {
+				if _, err := os.Stat("/tmp/allow-release"); err == nil {
+					break
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		}
+		return nil
+	}
 	p.hook = func(phase string) error {
 		if phase == "advanced" && updates == 32 && os.Getenv("VIBEDB_TEST_CHECKPOINT") == "1" {
 			// An independent candidate has already made the exact suffix ready.
 			// The source really fences, but our job has not registered this cut.
 			if err := h.TryClaim(ctx, pub.Position(), strings.Repeat("e", 64)); err != snapshot.ErrNotReady {
 				return fmt.Errorf("peer readiness: %v", err)
+			}
+			if err := awaitRelease(); err != nil {
+				return err
 			}
 			if err := h.Release(ctx, pub); err != nil {
 				return err
@@ -155,23 +179,8 @@ func TestPromotionRemoteVoters(t *testing.T) {
 				}
 				return nil
 			}
-			delayed := os.Getenv("VIBEDB_DELAY_RELEASE") == "1"
-			if delayed {
-				if err := os.WriteFile("/tmp/await-release", nil, 0600); err != nil {
-					return err
-				}
-				for {
-					if _, err := os.Stat("/tmp/allow-release"); err == nil {
-						break
-					} else if !os.IsNotExist(err) {
-						return err
-					}
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(100 * time.Millisecond):
-					}
-				}
+			if err := awaitRelease(); err != nil {
+				return err
 			}
 			cut = time.Now()
 			if err := h.Release(ctx, pub); err != nil {

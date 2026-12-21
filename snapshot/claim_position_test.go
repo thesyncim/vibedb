@@ -423,3 +423,65 @@ func TestResumePollRereadsPositionAndHolder(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestResumePollBeforeRegistration(t *testing.T) {
+	ctx := t.Context()
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	if err := InitLedger(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	h := Handoff{Name: "move", Ledger: db}
+	owner := strings.Repeat("b", 64)
+	old := Position{Base: strings.Repeat("a", 64), End: 4, Digest: [32]byte{1}}
+	next := old
+	next.End++
+	next.Digest[0]++
+	writer := ClaimPoll{RecordPosition: true}
+	defer writer.Close()
+	if err := writer.TryClaim(ctx, h, old, owner); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	var reader ClaimPoll
+	defer reader.Close()
+	check := func() {
+		if _, err := reader.ResumeClaim(ctx, h, owner, next); err != ErrNotReady || !reader.AwaitingRelease() {
+			t.Fatal("not waiting", err)
+		}
+	}
+	if _, err := reader.ResumeClaim(ctx, h, owner, next); err != ErrNotReady || reader.AwaitingRelease() {
+		t.Fatal("missing ticket", err)
+	}
+	if err := h.TryClaim(ctx, next, strings.Repeat("c", 64)); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	check()
+	if n := testing.AllocsPerRun(100, check); n != 0 {
+		t.Fatal("pending repair allocations", n)
+	}
+	key := "rf3/" + owner
+	if got, err := h.state(ctx, key); err != nil || got != old.String() {
+		t.Fatal("premature registration", got, err)
+	}
+	wrong := next
+	wrong.Digest[1]++
+	set := func(key, value string) {
+		if _, err := db.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ?", value, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(key, wrong.String())
+	if _, err := reader.ResumeClaim(ctx, h, owner, next); err != errWAL || reader.AwaitingRelease() {
+		t.Fatal("conflict", err)
+	}
+	set(key, old.String())
+	check()
+	ticket, _ := h.ticket(next)
+	set(ticket, "released")
+	if got, err := reader.ResumeClaim(ctx, h, owner, next); err != nil || got != next || reader.AwaitingRelease() {
+		t.Fatal(got, err)
+	}
+	if got, err := h.ClaimedPosition(ctx, owner); err != nil || got != next {
+		t.Fatal(got, err)
+	}
+}

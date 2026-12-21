@@ -104,23 +104,23 @@ func TestVoterProbeReconnect(t *testing.T) {
 }
 
 func BenchmarkVoterLedgerProbe(b *testing.B) {
-	for _, mode := range []string{"redial", "reuse", "warm", "checkpoint"} {
+	for _, mode := range []string{"redial", "reuse", "warm", "checkpoint", "ahead"} {
 		b.Run(mode, func(b *testing.B) {
 			probe, job, db, calls := probeFixture(b)
 			pos, err := snapshot.ParsePosition(job.Online)
 			if err != nil {
 				b.Fatal(err)
 			}
-			if mode == "checkpoint" {
+			if mode == "checkpoint" || mode == "ahead" {
 				pos.End = 512
 				pos.Digest[0]++
-				writer := snapshot.ClaimPoll{RecordPosition: true}
+				writer := snapshot.ClaimPoll{RecordPosition: mode == "checkpoint"}
 				defer writer.Close()
 				if err := writer.TryClaim(b.Context(), snapshot.Handoff{Name: "move", Ledger: db}, pos, job.ID); err != snapshot.ErrNotReady {
 					b.Fatal(err)
 				}
 			}
-			if mode == "warm" || mode == "checkpoint" {
+			if mode == "warm" || mode == "checkpoint" || mode == "ahead" {
 				if _, err = probe.idle(b.Context(), job, pos); err != snapshot.ErrNotReady {
 					b.Fatal(err)
 				}

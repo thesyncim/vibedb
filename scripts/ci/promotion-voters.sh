@@ -8,6 +8,7 @@ shard=${3:?path to Linux vibedb-shard}
 for binary in "$test_binary" "$cli" "$shard"; do test -x "$binary"; done
 fault=${4:-active}
 delayed=0
+if [[ $fault == delayed-checkpoint ]]; then fault=checkpoint; delayed=1; fi
 if [[ $fault == delayed ]]; then fault=released; delayed=1; fi
 partition=0
 if [[ $fault == partition ]]; then fault=checkpoint; partition=1; fi

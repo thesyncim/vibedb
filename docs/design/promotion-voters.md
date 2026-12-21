@@ -175,13 +175,15 @@ it waits two seconds and repeats the group of attempts. This can keep
 the workspace locked until connectivity returns. Stop the receiver to
 give the workspace back to a supervisor during a prolonged outage.
 
-If the ledger still lists the standby’s exact synced checkpoint and the
-ticket says `ready`, a prepared standby keeps the workspace and polls every
-two seconds after the initial five attempts. SQL stays closed. A later
+If the ticket for the standby’s exact synced checkpoint says `ready`, a
+prepared standby keeps the workspace and polls every two seconds after
+the initial five attempts. Its owner row must contain that checkpoint or
+an earlier position on the same seed. An earlier position stays unchanged
+until the source fences or releases the exact checkpoint. SQL stays closed. A later
 fence or release lets the standby compete for ownership. Stop the receiver
 before resuming the supervisor on that disk if you abandon the handoff.
 
-A missing registration or a different checkpoint cannot extend the wait.
+A missing registration or conflicting digest cannot extend the wait.
 A different winner or a protocol error stops recovery immediately.
 Receivers without `--standby` retain the five-attempt limit.
 
@@ -346,6 +348,11 @@ The `checkpoint` case stages an independent ready ticket and fences the
 source after the final Raft acknowledgement. It kills the supervisor before
 its owner row advances. Both remaining voters must recover the missing
 position, serve the last of 32 columnar updates and verify a new write.
+
+The `delayed-checkpoint` case cuts both launcher streams before source
+release while the owner row still holds the previous position. Both
+standbys must refuse SQL beyond the initial retry window, repair the
+registration after release and replicate a new write after candidate loss.
 
 The `stalled` case repeats the checkpoint failure with an extra writer
 holding each receiver pipe open. The supervisor disappears without

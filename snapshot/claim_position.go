@@ -59,7 +59,7 @@ func (h Handoff) storePosition(ctx context.Context, key, old, value string, p Po
 // ClaimedPosition only observes an existing claim. In particular it cannot
 // claim an unowned release on behalf of an interrupted supervisor.
 func (h Handoff) ClaimedPosition(ctx context.Context, owner string) (Position, error) {
-	return h.lookupPosition(ctx, owner, nil, nil)
+	return h.lookupPosition(ctx, owner, nil)
 }
 
 // ResumeClaim lets a prepared RF3 voter finish the same owner's interrupted
@@ -68,13 +68,14 @@ func (h Handoff) ClaimedPosition(ctx context.Context, owner string) (Position, e
 // registration only when the source has independently fenced its exact
 // ticket. This never registers readiness or releases a source.
 func (h Handoff) ResumeClaim(ctx context.Context, owner string, minimum Position) (Position, error) {
-	if _, err := h.ticket(minimum); err != nil {
-		return Position{}, err
-	}
-	return h.lookupPosition(ctx, owner, &minimum, nil)
+	var poll ClaimPoll
+	return poll.ResumeClaim(ctx, h, owner, minimum)
 }
 
 type claimLookup struct {
+	// prior is the last validated earlier registration. Reuse its
+	// encoding only after reading an exact match from the ledger.
+	prior                    string
 	awaiting                 bool
 	name, owner, raw, ticket string
 	minimum                  Position
@@ -109,17 +110,21 @@ func (poll *ClaimPoll) ResumeClaim(ctx context.Context, h Handoff, owner string,
 		r.ticketRead.args[0] = ticket
 		poll.lookup = r
 	}
-	return h.lookupPosition(ctx, owner, &minimum, r)
+	return h.lookupPosition(ctx, owner, r)
 }
 
-func (h Handoff) lookupPosition(ctx context.Context, owner string, minimum *Position, lookup *claimLookup) (Position, error) {
+func (h Handoff) lookupPosition(ctx context.Context, owner string, lookup *claimLookup) (Position, error) {
 	if !validSnapshotID(owner) || h.Ledger == nil || h.Name == "" {
 		return Position{}, ErrNotReady
 	}
 	var raw string
 	var err error
 	if lookup != nil {
-		raw, err = lookup.positionRead.readMatching(ctx, h.Ledger, lookup.raw)
+		expected := lookup.raw
+		if lookup.prior != "" {
+			expected = lookup.prior
+		}
+		raw, err = lookup.positionRead.readMatching(ctx, h.Ledger, expected)
 	} else {
 		raw, err = h.state(ctx, "rf3/"+owner)
 	}
@@ -129,41 +134,53 @@ func (h Handoff) lookupPosition(ctx context.Context, owner string, minimum *Posi
 	if raw == "" {
 		return Position{}, ErrNotReady
 	}
-	if lookup != nil && raw == lookup.raw {
-		return h.resolvePosition(ctx, owner, lookup.minimum, lookup.ticket, &lookup.ticketRead, true, lookup)
+	if lookup != nil {
+		if raw == lookup.raw {
+			lookup.prior = ""
+			return h.resolvePosition(ctx, owner, lookup.minimum, lookup.ticket, &lookup.ticketRead, true, lookup)
+		}
+		if raw == lookup.prior {
+			return h.repairPosition(ctx, owner, raw, lookup)
+		}
 	}
 	pos, err := ParsePosition(raw)
 	if err != nil {
 		return Position{}, err
 	}
+	if lookup != nil {
+		minimum := lookup.minimum
+		if pos.Base != minimum.Base || pos.End == minimum.End && pos != minimum {
+			return Position{}, errWAL
+		}
+		if pos.End < minimum.End {
+			lookup.prior = raw
+			return h.repairPosition(ctx, owner, raw, lookup)
+		}
+	}
 	ticket, err := h.ticket(pos)
 	if err != nil {
 		return Position{}, err
 	}
-	if minimum != nil {
-		if pos.Base != minimum.Base || pos.End == minimum.End && pos != *minimum {
-			return Position{}, errWAL
-		}
-		if pos.End < minimum.End {
-			ticket, err = h.ticket(*minimum)
-			if err != nil {
-				return Position{}, err
-			}
-			state, e := h.state(ctx, ticket)
-			if e != nil {
-				return Position{}, e
-			}
-			if state != "released" && state != "fenced" && state != owner {
-				return Position{}, checkClaimHolder(state, owner)
-			}
-			if e = h.storePosition(ctx, "rf3/"+owner, raw, minimum.String(), *minimum, false); e != nil {
-				return Position{}, e
-			}
-			pos = *minimum
-		}
-	}
 	read := handoffRead{args: [1]any{ticket}}
-	return h.resolvePosition(ctx, owner, pos, ticket, &read, minimum != nil, nil)
+	return h.resolvePosition(ctx, owner, pos, ticket, &read, lookup != nil, nil)
+}
+
+// A ready ticket at the local checkpoint justifies waiting, never a
+// registration change. Recheck the holder after the conditional repair.
+func (h Handoff) repairPosition(ctx context.Context, owner, old string, r *claimLookup) (Position, error) {
+	state, err := r.ticketRead.readMatching(ctx, h.Ledger, owner)
+	if err != nil {
+		return Position{}, err
+	}
+	r.awaiting = state == "ready"
+	if state != "released" && state != "fenced" && state != owner {
+		return Position{}, checkClaimHolder(state, owner)
+	}
+	if err = h.storePosition(ctx, "rf3/"+owner, old, r.raw, r.minimum, false); err != nil {
+		return Position{}, err
+	}
+	r.prior = ""
+	return h.resolvePosition(ctx, owner, r.minimum, r.ticket, &r.ticketRead, true, r)
 }
 
 func (h Handoff) resolvePosition(ctx context.Context, owner string, pos Position, ticket string, read *handoffRead, claim bool, lookup *claimLookup) (Position, error) {

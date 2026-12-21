@@ -189,7 +189,8 @@ can continue serving after both activate, even if the candidate disappears.
 With [ledger recovery](promotion-voters.md#recover-a-missing-activation-decision),
 they can also finish activation after a committed claim. With receiver
 `--standby` they can wait for release after losing the supervisor when
-their exact checkpoint is registered as ready. Only a verified fence or
+their exact checkpoint has a ready ticket, even if their owner row still
+points to an earlier cut on the same seed. Only a verified fence or
 release lets them claim that position.
 If both standby processes stop, [restart from the original voter disks](promotion-voters.md#restart-both-standbys-without-the-supervisor).
 
