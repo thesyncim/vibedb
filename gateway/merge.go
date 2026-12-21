@@ -733,6 +733,7 @@ func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.C
 func mergeAggregateRows(
 	results []*shardservice.ShardResponse,
 	kinds []sqlast.AggKind,
+	orders []queryengine.ExtremeOrder,
 	maxBytes uint64,
 ) ([]shardservice.Column, [][]shardservice.Cell, error) {
 	columns, err := validateRowResults(results)
@@ -753,7 +754,7 @@ func mergeAggregateRows(
 		for shard := range results {
 			cells[shard] = results[shard].Rows[0][column]
 		}
-		program, programErr := distributedAggregateKind(kind)
+		program, programErr := distributedAggregateKind(kind, extremeOrderAt(orders, column))
 		if programErr != nil || program == distributedagg.None {
 			err = fmt.Errorf("%w: aggregate %s has no combiner", ErrMergeAggregate, kind)
 		} else {
@@ -772,10 +773,11 @@ type groupedAggregateMerger struct {
 
 func newGroupedAggregateMerger(
 	kinds []sqlast.AggKind,
+	orders []queryengine.ExtremeOrder,
 	groupKeys []int,
 	maxBytes uint64,
 ) (*groupedAggregateMerger, error) {
-	program, keys, err := distributedAggregateProgram(kinds, groupKeys)
+	program, keys, err := distributedAggregateProgram(kinds, orders, groupKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -791,6 +793,7 @@ func newGroupedAggregateMerger(
 func mergeGroupedAggregateRows(
 	results []*shardservice.ShardResponse,
 	kinds []sqlast.AggKind,
+	orders []queryengine.ExtremeOrder,
 	groupKeys []int,
 	maxBytes uint64,
 ) ([]shardservice.Column, [][]shardservice.Cell, error) {
@@ -801,7 +804,7 @@ func mergeGroupedAggregateRows(
 	if len(columns) != len(kinds) {
 		return nil, nil, ErrMergeSchema
 	}
-	merger, err := newGroupedAggregateMerger(kinds, groupKeys, maxBytes)
+	merger, err := newGroupedAggregateMerger(kinds, orders, groupKeys, maxBytes)
 	if err != nil {
 		return nil, nil, err
 	}

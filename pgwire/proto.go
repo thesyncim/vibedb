@@ -112,6 +112,8 @@ const (
 	oidTime        = 1083
 	oidTimestamp   = 1114
 	oidTimestamptz = 1184
+	oidInterval    = 1186
+	oidTimetz      = 1266
 	oidNumeric     = 1700
 	oidVoid        = 2278
 	oidUUID        = 2950

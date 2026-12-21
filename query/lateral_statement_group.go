@@ -33,6 +33,7 @@ type lateralHavingNode struct {
 	negated bool
 	source  lateralHavingSource
 	agg     sqlast.AggKind
+	order   ExtremeOrder // MIN/MAX ordering of the argument type
 	ordinal int
 	value   sqlast.Operand
 	list    []sqlast.Operand
@@ -234,6 +235,7 @@ func (c *lateralClone) compileHaving(
 			c.mark(reference, binding, false)
 			c.group.synthetic = true
 			node.source, node.ordinal, node.agg = lateralHavingAggregate, binding, expr.Agg
+			node.order = ExtremeOrderOf(expr.Path.Type)
 			if (expr.Agg == sqlast.AggSum || expr.Agg == sqlast.AggAvg) && c.group.program.exact == nil {
 				c.group.program.exact = new(Workspace)
 			}
@@ -517,7 +519,7 @@ func (l *statementLateral) havingScalar(
 ) (scalar, error) {
 	switch node.source {
 	case lateralHavingAggregate:
-		output := lateralOutput{local: -1, binding: node.ordinal, agg: node.agg}
+		output := lateralOutput{local: -1, binding: node.ordinal, agg: node.agg, order: node.order}
 		cell, err := l.aggregateOutputCell(cursor, &output, cancel)
 		if err != nil {
 			return scalar{}, err
@@ -581,7 +583,8 @@ func (l *statementLateral) aggregateOutputCell(
 		}
 		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(count)}, nil
 	case sqlast.AggMin, sqlast.AggMax:
-		if count == 0 || value.kind != kindNumber {
+		// Every input is the same outer value, so it is its own extreme.
+		if count == 0 || !output.order.accepts(value.kind) {
 			return nullCell(), nil
 		}
 		return cellFromScalar(value), cancellationError(cancel)

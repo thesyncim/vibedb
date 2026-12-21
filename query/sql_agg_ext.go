@@ -1465,7 +1465,7 @@ func (s *Statement) runExtAggIntoFrame(
 					return Cursor{}, 0, err
 				}
 			case sqlast.AggMin:
-				if !st.hasMin || compareExtAggCells(cell, st.minCell) < 0 {
+				if !st.hasMin || extExtremeReplaces(sqlast.AggMin, ExtremeOrderOf(sp.argType), cell, st.minCell) {
 					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
 						releaseAll()
 						return Cursor{}, 0, err
@@ -1474,7 +1474,7 @@ func (s *Statement) runExtAggIntoFrame(
 					st.hasMin = true
 				}
 			case sqlast.AggMax:
-				if !st.hasMax || compareExtAggCells(cell, st.maxCell) > 0 {
+				if !st.hasMax || extExtremeReplaces(sqlast.AggMax, ExtremeOrderOf(sp.argType), cell, st.maxCell) {
 					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
 						releaseAll()
 						return Cursor{}, 0, err
@@ -2331,6 +2331,36 @@ func compareExtAggCells(a, b Cell) int {
 	ba := a.AppendJSON(scratchA[:0])
 	bb := b.AppendJSON(scratchB[:0])
 	return bytes.Compare(ba, bb)
+}
+
+// extExtremeReplaces reports whether cell replaces the current MIN or MAX
+// cur: when it is strictly better under the argument's ordering, or equal
+// but spelled differently, since PostgreSQL keeps the later of two equal
+// inputs (see foldExtreme).
+func extExtremeReplaces(kind sqlast.AggKind, o ExtremeOrder, cell, cur Cell) bool {
+	var c int
+	if o.Textual() && cell.kind == TypeString && cur.kind == TypeString {
+		c = CompareExtremeText(o, cell.text, cur.text)
+	} else {
+		c = compareExtAggCells(cell, cur)
+	}
+	if kind == sqlast.AggMin {
+		c = -c
+	}
+	if c != 0 {
+		return c > 0
+	}
+	if cell.kind == TypeString && cur.kind == TypeString {
+		return cell.text != cur.text
+	}
+	if cell.raw != nil && cur.raw != nil {
+		return !bytes.Equal(cell.raw, cur.raw)
+	}
+	if cell.raw == nil && cur.raw == nil && cell.flag&cellInteger != 0 && cur.flag&cellInteger != 0 {
+		return false
+	}
+	var scratchA, scratchB [64]byte
+	return !bytes.Equal(cell.AppendJSON(scratchA[:0]), cur.AppendJSON(scratchB[:0]))
 }
 
 func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {

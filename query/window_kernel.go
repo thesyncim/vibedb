@@ -117,6 +117,8 @@ type windowFunctionSpec struct {
 	distinct      bool
 	// float marks SUM or AVG over a float8 argument, which answers float8.
 	float bool
+	// order is MIN or MAX's ordering for the argument type.
+	order ExtremeOrder
 }
 
 // windowPlan is borrowed for one synchronous execution. The kernel never
@@ -2317,7 +2319,11 @@ func windowAggregateValue(
 	if value.kind == kindNull {
 		return scalar{}, false
 	}
-	if function.kind != windowCount && value.kind != kindNumber {
+	if function.kind == windowMin || function.kind == windowMax {
+		if !function.order.accepts(value.kind) {
+			return scalar{}, false
+		}
+	} else if function.kind != windowCount && value.kind != kindNumber {
 		return scalar{}, false
 	}
 	return value, true
@@ -3118,12 +3124,14 @@ func (e *windowExecutor) walkExtreme(
 				for len(e.deque) > head {
 					lastPosition := e.deque[len(e.deque)-1]
 					last := input.columns[function.column][e.order[partitionStart+lastPosition]]
-					comparison := compareScalar(last, value)
-					worse := comparison > 0
+					comparison := compareWindowExtreme(function.order, last, value)
 					if function.kind == windowMax {
-						worse = comparison < 0
+						comparison = -comparison
 					}
-					if !worse {
+					// An equal earlier value leaves too: PostgreSQL keeps
+					// the later of two equal inputs. DISTINCT keeps the
+					// first of each equal group, so the earlier one stays.
+					if comparison < 0 || comparison == 0 && function.distinct {
 						break
 					}
 					e.deque = e.deque[:len(e.deque)-1]
@@ -3281,14 +3289,25 @@ func (e *windowExecutor) chooseWindowExtreme(
 	}
 	leftValue := input.columns[function.column][e.order[partitionStart+left]]
 	rightValue := input.columns[function.column][e.order[partitionStart+right]]
-	comparison := compareScalar(leftValue, rightValue)
+	comparison := compareWindowExtreme(function.order, leftValue, rightValue)
 	if function.kind == windowMax {
 		comparison = -comparison
 	}
-	if comparison < 0 || comparison == 0 && left < right {
+	// Of two equal values the later frame position wins, as PostgreSQL's
+	// smaller/larger transition keeps the later input; DISTINCT keeps the
+	// first of each equal group.
+	if comparison < 0 || comparison == 0 && (left > right) != function.distinct {
 		return left
 	}
 	return right
+}
+
+// compareWindowExtreme compares two MIN or MAX inputs under order.
+func compareWindowExtreme(order ExtremeOrder, a, b scalar) int {
+	if order.Textual() {
+		return CompareExtremeText(order, a.sval, b.sval)
+	}
+	return compareScalar(a, b)
 }
 
 // windowScales counts the display scales of the values in a window frame,

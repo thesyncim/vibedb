@@ -15,12 +15,51 @@ type ColumnTypeFunc func(table, pointer string) SQLType
 // Binding is part of catalog-aware analysis: the query compiler reads the
 // annotations and resolves every operator from static types alone. It runs
 // once per prepare over a freshly parsed tree, so it may write the tree.
-func BindColumnTypes(root *SelectStmt, column ColumnTypeFunc) {
+//
+// Binding also resolves min and max against their argument type, as
+// PostgreSQL's function lookup does: an argument type with no min or max
+// (boolean, uuid, bytea) is an [UndefinedAggregateError].
+func BindColumnTypes(root *SelectStmt, column ColumnTypeFunc) error {
 	if root == nil || column == nil {
-		return
+		return nil
 	}
 	b := typeBinder{column: column}
 	b.statement(root)
+	return b.err
+}
+
+// UndefinedAggregateError is an aggregate called with an argument type it
+// is not defined for: PostgreSQL's "function min(boolean) does not exist"
+// (SQLSTATE 42883).
+type UndefinedAggregateError struct {
+	Name string // lower-case aggregate name
+	Arg  SQLType
+}
+
+func (e *UndefinedAggregateError) Error() string {
+	return "function " + e.Name + "(" + e.Arg.String() + ") does not exist"
+}
+
+// SQLState is undefined_function.
+func (e *UndefinedAggregateError) SQLState() string { return "42883" }
+
+// checkExtremes records the first min or max over a type without one.
+func (b *typeBinder) checkExtremes(name string, arg SQLType) {
+	if b.err == nil && !arg.HasExtremes() {
+		b.err = &UndefinedAggregateError{Name: name, Arg: arg}
+	}
+}
+
+func (b *typeBinder) checkAggregate(agg AggKind, p *PathExpr) {
+	if p == nil {
+		return
+	}
+	switch agg {
+	case AggMin:
+		b.checkExtremes("min", p.Type)
+	case AggMax:
+		b.checkExtremes("max", p.Type)
+	}
 }
 
 // BindAssignmentTypes annotates the paths of UPDATE assignment values, which
@@ -43,12 +82,13 @@ type ColumnTypeResolver interface {
 
 // BindColumnTypesWithResolver performs the same analysis as BindColumnTypes
 // without constructing an owned pointer string for each catalog lookup.
-func BindColumnTypesWithResolver(root *SelectStmt, resolver ColumnTypeResolver) {
+func BindColumnTypesWithResolver(root *SelectStmt, resolver ColumnTypeResolver) error {
 	if root == nil || resolver == nil {
-		return
+		return nil
 	}
 	b := typeBinder{resolver: resolver}
 	b.statement(root)
+	return b.err
 }
 
 type typeBinder struct {
@@ -56,6 +96,7 @@ type typeBinder struct {
 	first         *SelectStmt
 	column        ColumnTypeFunc
 	fallbackTable string
+	err           error
 	outer         []*SelectStmt
 	seen          map[*SelectStmt]bool
 	ctes          map[*SelectStmt]*CommonTableExpr
@@ -119,11 +160,22 @@ func (b *typeBinder) statement(s *SelectStmt) {
 	for i := range s.Columns {
 		col := &s.Columns[i]
 		b.path(s, col.Path)
+		b.checkAggregate(col.Agg, col.Path)
 		b.scalar(s, col.Scalar)
 		b.predicate(s, col.AggFilter)
 		if w := col.Window; w != nil {
 			b.path(s, w.Argument)
 			b.scalar(s, w.ArgumentScalar)
+			arg := ScalarType(w.ArgumentScalar)
+			if w.Argument != nil {
+				arg = w.Argument.Type
+			}
+			switch w.Kind {
+			case WindowMin:
+				b.checkExtremes("min", arg)
+			case WindowMax:
+				b.checkExtremes("max", arg)
+			}
 		}
 	}
 	for _, p := range s.GroupBy {
@@ -166,6 +218,7 @@ func (b *typeBinder) predicate(owner *SelectStmt, e *Expr) {
 	}
 	b.subquery(owner, e.Subquery)
 	b.path(owner, e.Path)
+	b.checkAggregate(e.Agg, e.Path)
 	b.path(owner, e.RightPath)
 	b.scalar(owner, e.ScalarLeft)
 	b.scalar(owner, e.ScalarRight)
@@ -179,8 +232,11 @@ func (b *typeBinder) scalar(owner *SelectStmt, e *ScalarExpr) {
 		return
 	}
 	switch e.Kind {
-	case ScalarPath, ScalarAggregate:
+	case ScalarPath:
 		b.path(owner, e.Path)
+	case ScalarAggregate:
+		b.path(owner, e.Path)
+		b.checkAggregate(e.Agg, e.Path)
 	case ScalarSubquery:
 		b.subquery(owner, e.Subquery())
 		return
@@ -417,6 +473,10 @@ func ScalarType(e *ScalarExpr) SQLType {
 			return arms.t
 		case ScalarNullIf:
 			return ScalarType(e.Left)
+		case ScalarConcat:
+			// Every || this dialect resolves is text || text or
+			// anynonarray || text, both of which return text.
+			return SQLTypeText
 		case ScalarDistinct, ScalarNotDistinct:
 			return SQLTypeBool
 		}
@@ -429,6 +489,22 @@ func ScalarType(e *ScalarExpr) SQLType {
 		return arms.t
 	case ScalarPredicate:
 		return SQLTypeBool
+	case ScalarFunc:
+		return funcType(e.Value.Text)
+	}
+	return SQLTypeUnknown
+}
+
+// funcType is the result type of the built-in string functions whose
+// PostgreSQL result is text whatever their arguments. Every other function
+// is left unknown here.
+func funcType(name string) SQLType {
+	switch name {
+	case "lower", "upper", "initcap", "btrim", "trim", "ltrim", "rtrim",
+		"lpad", "rpad", "left", "right", "substr", "substring", "replace",
+		"repeat", "reverse", "translate", "split_part", "regexp_replace",
+		"regexp_substr", "concat", "concat_ws", "md5", "chr", "to_char":
+		return SQLTypeText
 	}
 	return SQLTypeUnknown
 }

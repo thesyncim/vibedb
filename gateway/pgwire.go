@@ -1293,6 +1293,12 @@ func (s *postgresSession) prepareStatement(
 		text = projected
 	}
 	tree := parsed.Select
+	// Bind declared column types as a shard does, so the gateway resolves
+	// aggregates (min(uuid) is undefined), result types and the exchange
+	// merge programs from the same static types.
+	if err := sqlast.BindColumnTypesWithResolver(tree, gatewayColumnResolver{snapshot: snapshot, session: s}); err != nil {
+		return nil, err
+	}
 	var compiled *query.Statement
 	if len(queryParameterTypes) == 0 {
 		compiled, err = query.PrepareParsedStatement(text, tree)

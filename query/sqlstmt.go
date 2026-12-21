@@ -992,8 +992,10 @@ func (s *Statement) AppendSchema(dst []OutputColumn) []OutputColumn {
 				col.Representation = aggregateRepresentation(true, sp.argType)
 			case sqlast.AggMin:
 				col.Reduction = ReductionMin
+				col.Representation = extremeRepresentation(sp.argType)
 			case sqlast.AggMax:
 				col.Reduction = ReductionMax
+				col.Representation = extremeRepresentation(sp.argType)
 			case sqlast.AggStringAgg:
 				col.Type = TypeString
 			case sqlast.AggBoolAnd, sqlast.AggBoolOr:
@@ -1193,6 +1195,13 @@ func (s *Statement) resolveTimestampKindsMemo(
 				k = sqlast.TimestampTypeWithTZ
 			}
 			mark(i, k)
+		}
+		// A MIN or MAX (grouped or windowed) over a timestamp keeps its type.
+		switch schema[i].Representation {
+		case OutputSQLTimestamp:
+			mark(i, sqlast.TimestampTypeNoTZ)
+		case OutputSQLTimestampTZ:
+			mark(i, sqlast.TimestampTypeWithTZ)
 		}
 	}
 	if s.tree == nil || s.setSQL() != nil || s.extAgg != nil {

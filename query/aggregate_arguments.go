@@ -79,6 +79,7 @@ func stageAggregateArguments(
 		name := "__value" + strconv.Itoa(len(paths))
 		input.Columns = append(input.Columns, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
 		mapped := column(name, path.Pos)
+		mapped.Type = path.Type
 		paths, mappedPaths = append(paths, path), append(mappedPaths, mapped)
 		return mapped
 	}
@@ -91,6 +92,10 @@ func stageAggregateArguments(
 		name := "__argument" + strconv.Itoa(len(args))
 		input.Columns = append(input.Columns, sqlast.ResultColumn{Scalar: arg, Alias: name, Pos: arg.Pos})
 		mapped := column(name, arg.Pos)
+		// The staged column keeps its argument's static type, so the
+		// outer aggregate resolves its result type, ordering and
+		// undefined-function errors as over the expression itself.
+		mapped.Type = sqlast.ScalarType(arg)
 		args, mappedArgs = append(args, arg), append(mappedArgs, mapped)
 		return mapped
 	}

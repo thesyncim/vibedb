@@ -75,12 +75,13 @@ func makeGroupedExchangeLimits(profile Profile, partitions int, columns int) (gr
 
 func distributedAggregateProgram(
 	kinds []sqlast.AggKind,
+	orders []query.ExtremeOrder,
 	groupKeys []int,
 ) ([]distributedagg.Kind, []uint16, error) {
 	program := make([]distributedagg.Kind, len(kinds))
 	for i, kind := range kinds {
 		var err error
-		program[i], err = distributedAggregateKind(kind)
+		program[i], err = distributedAggregateKind(kind, extremeOrderAt(orders, i))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -95,7 +96,15 @@ func distributedAggregateProgram(
 	return program, keys, nil
 }
 
-func distributedAggregateKind(kind sqlast.AggKind) (distributedagg.Kind, error) {
+// extremeOrderAt is column i's MIN/MAX ordering; numbers when unplanned.
+func extremeOrderAt(orders []query.ExtremeOrder, i int) query.ExtremeOrder {
+	if i < len(orders) {
+		return orders[i]
+	}
+	return query.ExtremeJSON
+}
+
+func distributedAggregateKind(kind sqlast.AggKind, order query.ExtremeOrder) (distributedagg.Kind, error) {
 	switch kind {
 	case sqlast.AggNone:
 		return distributedagg.None, nil
@@ -104,9 +113,9 @@ func distributedAggregateKind(kind sqlast.AggKind) (distributedagg.Kind, error) 
 	case sqlast.AggSum:
 		return distributedagg.Sum, nil
 	case sqlast.AggMin:
-		return distributedagg.Min, nil
+		return distributedagg.ExtremeKind(false, order), nil
 	case sqlast.AggMax:
-		return distributedagg.Max, nil
+		return distributedagg.ExtremeKind(true, order), nil
 	default:
 		return distributedagg.None, fmt.Errorf("%w: aggregate %s has no exchange reducer", ErrMergeAggregate, kind)
 	}
@@ -123,7 +132,7 @@ func (e *Executor) fanoutRepartitionGrouped(
 	if len(pl.calls) < 2 || len(pl.aggregates) == 0 || len(pl.groupKeys) == 0 {
 		return nil, ErrExchangeProducer
 	}
-	program, keys, err := distributedAggregateProgram(pl.aggregates, pl.groupKeys)
+	program, keys, err := distributedAggregateProgram(pl.aggregates, pl.extremeOrders, pl.groupKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +404,7 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	if pl == nil || len(pl.calls) < 2 || len(pl.aggregates) == 0 || len(pl.groupKeys) == 0 {
 		return nil, ErrExchangeProducer
 	}
-	program, keys, err := distributedAggregateProgram(pl.aggregates, pl.groupKeys)
+	program, keys, err := distributedAggregateProgram(pl.aggregates, pl.extremeOrders, pl.groupKeys)
 	if err != nil {
 		return nil, err
 	}

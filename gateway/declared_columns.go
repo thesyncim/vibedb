@@ -88,6 +88,20 @@ func (r gatewayColumnResolver) LookupColumn(_ context.Context, table, column str
 	return sqlast.ColumnUndeclared, nil
 }
 
+// ResolveColumnType answers a declared column's static SQL type for
+// catalog-aware type binding, as a shard's own binder resolves it.
+func (r gatewayColumnResolver) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	var buf [128]byte
+	path := sqlast.PathExpr{Segments: segments}
+	ptr := path.AppendPointer(buf[:0])
+	for _, col := range r.columns(table) {
+		if col.Path == string(ptr) {
+			return driver.ColumnSQLType(col)
+		}
+	}
+	return sqlast.SQLTypeUnknown
+}
+
 func (s *Snapshot) parseSQL(ctx context.Context, parser *sqlast.Parser, parsed *sqlast.Statement, text string) error {
 	if s == nil || len(s.replicatedTableDeclarations) == 0 {
 		return parser.ParseStatement(parsed, text)

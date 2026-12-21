@@ -299,20 +299,31 @@ func (c *conn) declaredColumnSQLType(collection, pointer string) sqlast.SQLType 
 	if field == nil {
 		return sqlast.SQLTypeUnknown
 	}
-	if field.ExactNumeric || field.SQLType == "NUMERIC" {
+	return columnSQLType(field.SQLType, field.ExactNumeric, jsonTypeFromStore(store.SchemaType(field.Types)))
+}
+
+// ColumnSQLType is the static SQL type of a declared column as the
+// catalog describes it, the same type catalog-aware binding gives a path
+// to the column. A cluster gateway binds its statements with it.
+func ColumnSQLType(col ColumnInfo) sqlast.SQLType {
+	return columnSQLType(col.SQLType, false, col.Types)
+}
+
+func columnSQLType(sqlType string, exactNumeric bool, types sqlast.JSONType) sqlast.SQLType {
+	if exactNumeric || sqlType == "NUMERIC" {
 		return sqlast.SQLTypeNumeric
 	}
-	if field.SQLType != "" {
-		return sqlast.SQLTypeUnknown
+	if sqlType != "" {
+		return declaredSpecialSQLType(sqlType)
 	}
-	switch store.SchemaType(field.Types) &^ store.SchemaNull {
-	case store.SchemaInteger:
+	switch types &^ sqlast.TypeNull {
+	case sqlast.TypeInteger:
 		return sqlast.SQLTypeInteger
-	case store.SchemaNumber:
+	case sqlast.TypeNumber:
 		return sqlast.SQLTypeFloat8
-	case store.SchemaBool:
+	case sqlast.TypeBool:
 		return sqlast.SQLTypeBool
-	case store.SchemaString:
+	case sqlast.TypeString:
 		return sqlast.SQLTypeText
 	default:
 		return sqlast.SQLTypeUnknown
@@ -325,6 +336,30 @@ func (c *conn) ResolveColumnType(table string, segments []sqlast.Segment) sqlast
 	var buf [128]byte
 	path := sqlast.PathExpr{Segments: segments}
 	return c.declaredColumnSQLType(table, byteview.String(path.AppendPointer(buf[:0])))
+}
+
+// declaredSpecialSQLType is the static type of a column declared with one
+// of the specialized type names the catalog records verbatim.
+func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
+	switch kind, _ := classifyTypedSQLType(sqlType); kind {
+	case typedTimestamp:
+		return sqlast.SQLTypeTimestamp
+	case typedTimestampTZ:
+		return sqlast.SQLTypeTimestampTZ
+	case typedDate:
+		return sqlast.SQLTypeDate
+	case typedTime:
+		return sqlast.SQLTypeTime
+	case typedTimeTZ:
+		return sqlast.SQLTypeTimeTZ
+	case typedInterval:
+		return sqlast.SQLTypeInterval
+	case typedUUID:
+		return sqlast.SQLTypeUUID
+	case typedBytea:
+		return sqlast.SQLTypeBytea
+	}
+	return sqlast.SQLTypeUnknown
 }
 
 // bindStatementColumnTypes annotates the statement's paths with declared
@@ -343,26 +378,31 @@ func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statem
 		defer c.db.mu.RUnlock()
 	}
 	if tree.Kind == sqlast.KindSelect {
-		sqlast.BindColumnTypesWithResolver(tree.Select, c)
-		return nil
+		return sqlast.BindColumnTypesWithResolver(tree.Select, c)
 	}
 	column := c.declaredColumnSQLType
 	switch tree.Kind {
 	case sqlast.KindInsert:
 		if tree.Insert != nil {
-			sqlast.BindColumnTypes(tree.Insert.Source, column)
-			sqlast.BindColumnTypes(tree.Insert.Returning, column)
+			if err := sqlast.BindColumnTypes(tree.Insert.Source, column); err != nil {
+				return err
+			}
+			return sqlast.BindColumnTypes(tree.Insert.Returning, column)
 		}
 	case sqlast.KindUpdate:
 		if tree.Update != nil {
 			sqlast.BindAssignmentTypes(tree.Update.Table, tree.Update.Assignments, column)
-			sqlast.BindColumnTypes(tree.Update.Filter, column)
-			sqlast.BindColumnTypes(tree.Update.Returning, column)
+			if err := sqlast.BindColumnTypes(tree.Update.Filter, column); err != nil {
+				return err
+			}
+			return sqlast.BindColumnTypes(tree.Update.Returning, column)
 		}
 	case sqlast.KindDelete:
 		if tree.Delete != nil {
-			sqlast.BindColumnTypes(tree.Delete.Filter, column)
-			sqlast.BindColumnTypes(tree.Delete.Returning, column)
+			if err := sqlast.BindColumnTypes(tree.Delete.Filter, column); err != nil {
+				return err
+			}
+			return sqlast.BindColumnTypes(tree.Delete.Returning, column)
 		}
 	}
 	return nil

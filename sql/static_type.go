@@ -31,7 +31,31 @@ const (
 	SQLTypeFloat4
 	SQLTypeFloat8
 	SQLTypeText
+	// The declared date/time, uuid and bytea column types. Their stored
+	// spelling is the type's PostgreSQL output form, so a value is TEXT at
+	// run time; the static type fixes ordering, aggregate resolution and
+	// the result type.
+	SQLTypeTimestamp
+	SQLTypeTimestampTZ
+	SQLTypeDate
+	SQLTypeTime
+	SQLTypeTimeTZ
+	SQLTypeInterval
+	SQLTypeUUID
+	SQLTypeBytea
 )
+
+// HasExtremes reports whether PostgreSQL 16 defines min and max over the
+// type (pg_aggregate). Boolean, uuid and bytea have none, so min(x) is
+// 42883 undefined_function there. An unknown (schemaless) argument keeps
+// the engine's JSON ordering.
+func (t SQLType) HasExtremes() bool {
+	switch t {
+	case SQLTypeBool, SQLTypeUUID, SQLTypeBytea:
+		return false
+	}
+	return true
+}
 
 // IsInteger reports int2, int4, and int8.
 func (t SQLType) IsInteger() bool { return t >= SQLTypeInt2 && t <= SQLTypeInteger }
@@ -67,6 +91,22 @@ func (t SQLType) String() string {
 		return "double precision"
 	case SQLTypeText:
 		return "text"
+	case SQLTypeTimestamp:
+		return "timestamp without time zone"
+	case SQLTypeTimestampTZ:
+		return "timestamp with time zone"
+	case SQLTypeDate:
+		return "date"
+	case SQLTypeTime:
+		return "time without time zone"
+	case SQLTypeTimeTZ:
+		return "time with time zone"
+	case SQLTypeInterval:
+		return "interval"
+	case SQLTypeUUID:
+		return "uuid"
+	case SQLTypeBytea:
+		return "bytea"
 	default:
 		return "unknown"
 	}
@@ -121,8 +161,16 @@ func CastType(target ScalarCastTarget, hint ScalarCastHint) SQLType {
 	case ScalarCastBoolean:
 		return SQLTypeBool
 	case ScalarCastText:
-		if hint == ScalarCastHintNone {
+		// Temporal casts are text-stored values whose hint names the type.
+		switch hint {
+		case ScalarCastHintNone:
 			return SQLTypeText
+		case ScalarCastHintTimestamp:
+			return SQLTypeTimestamp
+		case ScalarCastHintTimestamptz:
+			return SQLTypeTimestampTZ
+		case ScalarCastHintInterval:
+			return SQLTypeInterval
 		}
 		return SQLTypeUnknown
 	case ScalarCastNumeric:

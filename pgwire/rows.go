@@ -131,6 +131,8 @@ var (
 	typeTime        = columnType{oid: oidTime, size: 8}
 	typeTimestamp   = columnType{oid: oidTimestamp, size: 8}
 	typeTimestamptz = columnType{oid: oidTimestamptz, size: 8}
+	typeInterval    = columnType{oid: oidInterval, size: 16}
+	typeTimetz      = columnType{oid: oidTimetz, size: 12}
 	typeUUID        = columnType{oid: oidUUID, size: 16}
 	typeBytea       = columnType{oid: oidBytea, size: -1}
 	typeNumeric     = columnType{oid: oidNumeric, size: -1}
@@ -179,6 +181,18 @@ func columnsFor(dst []column, names []string, schema []query.OutputColumn) []col
 				typ = typeName
 			case schema[i].Representation == query.OutputSQLBPChar:
 				typ = typeBPChar
+			case schema[i].Representation == query.OutputSQLTimestamp:
+				typ = typeTimestamp
+			case schema[i].Representation == query.OutputSQLTimestampTZ:
+				typ = typeTimestamptz
+			case schema[i].Representation == query.OutputSQLDate:
+				typ = typeDate
+			case schema[i].Representation == query.OutputSQLTime:
+				typ = typeTime
+			case schema[i].Representation == query.OutputSQLTimeTZ:
+				typ = typeTimetz
+			case schema[i].Representation == query.OutputSQLInterval:
+				typ = typeInterval
 			}
 		}
 		dst = append(dst, column{name: name, typ: typ})
@@ -408,7 +422,7 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 		}
 		return 1, nil // PostgreSQL text bool is the one-byte spelling t/f.
 
-	case oidDate, oidTime, oidTimestamp, oidTimestamptz, oidUUID, oidBytea, oidNumeric:
+	case oidDate, oidTime, oidTimestamp, oidTimestamptz, oidInterval, oidTimetz, oidUUID, oidBytea, oidNumeric:
 		return nativeTypedCellWireSize(cell, typ.oid, format)
 
 	default:
@@ -696,7 +710,7 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 			dst = appendUint32(dst, uint32(len(text)))
 			dst = append(dst, text...)
 
-		case oidDate, oidTime, oidTimestamp, oidTimestamptz, oidUUID, oidBytea, oidNumeric:
+		case oidDate, oidTime, oidTimestamp, oidTimestamptz, oidInterval, oidTimetz, oidUUID, oidBytea, oidNumeric:
 			var err error
 			dst, rem, err = appendNativeTypedCell(dst, cell, cols[i].typ.oid, format, rem)
 			if err != nil {

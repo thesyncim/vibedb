@@ -626,6 +626,10 @@ func (p *plan) accumulateColumnarSingleRowBatch(
 				}
 			}
 		case aggSum, aggAvg, aggMin, aggMax:
+			if pc.num < 0 {
+				// A textual MIN/MAX (TypeBytes) folds in the row engine.
+				return errColumnarNeedFallback
+			}
 			slot := numToBatch[pc.num]
 			if slot < 0 {
 				continue
@@ -2141,6 +2145,9 @@ func buildColumnarAggOps(dst []columnarAggOp, planCols []planColumn, valToBatch,
 				}
 			}
 		case aggSum, aggAvg, aggMin, aggMax:
+			if pc.num < 0 {
+				return dst, false
+			}
 			slot := numToBatch[pc.num]
 			if slot < 0 {
 				continue

@@ -2138,7 +2138,31 @@ func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregat
 			} else if ctx.values[col.value][row].kind != kindNull {
 				accs[c].count++
 			}
-		case aggSum, aggAvg, aggMin, aggMax:
+		case aggMin, aggMax:
+			if col.num < 0 {
+				if col.value < 0 {
+					continue
+				}
+				if denseCols := ctx.denseColsSlice(); col.value < len(denseCols) && denseCols[col.value].valid {
+					continue // a dense int64 column holds no strings
+				}
+				value := ctx.values[col.value][row]
+				if value.kind != kindString {
+					continue
+				}
+				if err := accs[c].foldExtreme(col.agg, ExtremeOrderOf(col.argType), value, 1, budget); err != nil {
+					return err
+				}
+				continue
+			}
+			value := ctx.nums[col.num].scalarAt(row)
+			if value.kind != kindNumber {
+				continue
+			}
+			if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
+				return err
+			}
+		case aggSum, aggAvg:
 			nc := &ctx.nums[col.num]
 			value := nc.scalarAt(row)
 			if value.kind != kindNumber {

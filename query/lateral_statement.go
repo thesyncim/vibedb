@@ -110,6 +110,7 @@ type lateralProjection struct {
 	binding int
 	name    string
 	agg     sqlast.AggKind
+	order   ExtremeOrder // MIN/MAX ordering of the argument type
 }
 
 // lateralOutput is one physical right-relation column after local wildcard
@@ -118,6 +119,7 @@ type lateralOutput struct {
 	local   int
 	binding int
 	agg     sqlast.AggKind
+	order   ExtremeOrder // MIN/MAX ordering of the argument type
 }
 
 // lateralGateExpr is a prepared outer-only WHERE conjunct. Such a conjunct is
@@ -527,6 +529,7 @@ func (c *lateralClone) cloneColumns(
 		name := lateralProjectionName(column)
 		c.projection = append(c.projection, lateralProjection{
 			local: -1, binding: binding, name: name, agg: column.Agg,
+			order: ExtremeOrderOf(column.Path.Type),
 		})
 	}
 	return columns, nil
@@ -604,7 +607,7 @@ func (l *statementLateral) finishProjection(
 		l.group.columnWidth = append(l.group.columnWidth, 1)
 		if item.binding >= 0 {
 			l.outputs = append(l.outputs, lateralOutput{
-				local: -1, binding: item.binding, agg: item.agg,
+				local: -1, binding: item.binding, agg: item.agg, order: item.order,
 			})
 			l.names = append(l.names, item.name)
 			outputSchema := OutputColumn{

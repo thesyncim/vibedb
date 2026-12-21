@@ -259,10 +259,24 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 		schema[index].Reduction == query.ReductionWindowInteger {
 		return "BIGINT"
 	}
-	if schema[index].Reduction != query.ReductionNone {
+	if schema[index].Reduction != query.ReductionNone &&
+		(schema[index].Representation == query.OutputJSON ||
+			schema[index].Reduction != query.ReductionMin && schema[index].Reduction != query.ReductionMax) {
 		return "NUMERIC"
 	}
 	switch schema[index].Representation {
+	case query.OutputSQLTimestamp:
+		return "TIMESTAMP"
+	case query.OutputSQLTimestampTZ:
+		return "TIMESTAMPTZ"
+	case query.OutputSQLDate:
+		return "DATE"
+	case query.OutputSQLTime:
+		return "TIME"
+	case query.OutputSQLTimeTZ:
+		return "TIMETZ"
+	case query.OutputSQLInterval:
+		return "INTERVAL"
 	case query.OutputSQLInt8:
 		return "BIGINT"
 	case query.OutputSQLInt4:

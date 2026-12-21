@@ -278,6 +278,9 @@ func (s *Statement) prepareWindow(
 				distinct: expr.Distinct,
 				float:    expr.Argument != nil && expr.Argument.Type.IsFloat(),
 			}
+			if expr.Argument != nil {
+				spec.order = ExtremeOrderOf(expr.Argument.Type)
+			}
 			if expr.IgnoreNulls {
 				spec.nullTreatment = windowIgnoreNulls
 			}
@@ -326,6 +329,10 @@ func (s *Statement) prepareWindow(
 				}
 				w.outputs[len(w.outputs)-1].representation =
 					aggregateRepresentation(kind == sqlast.WindowAvg, argType)
+			}
+			if kind := column.Window.Kind; (kind == sqlast.WindowMin || kind == sqlast.WindowMax) &&
+				column.Window.Argument != nil {
+				w.outputs[len(w.outputs)-1].representation = extremeRepresentation(column.Window.Argument.Type)
 			}
 			if windowFunctionPreservesInputSchema(column.Window.Kind) {
 				ordinal := w.inputOrdinal(column.Window.Argument)

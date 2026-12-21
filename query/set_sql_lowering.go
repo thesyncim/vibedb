@@ -159,6 +159,10 @@ const (
 	setSQLBoolType
 	setSQLTextType
 	setSQLNumberType
+	// setSQLDatetimeType is a declared date/time or interval column (a MIN
+	// or MAX over one). Its representation names the exact type; branches
+	// of different date/time types have no common type here.
+	setSQLDatetimeType
 	setSQLDynamicType
 	setSQLConflictingType
 )
@@ -869,6 +873,8 @@ func mergeSetSQLColumns(left, right setSQLResolvedColumn) setSQLResolvedColumn {
 		result.representation = mergeSetSQLStringRepresentations(
 			left.representation, right.representation,
 		)
+	case result.kind == setSQLDatetimeType && left.representation != right.representation:
+		result.kind = setSQLConflictingType
 	default:
 		result.representation = left.representation
 		if result.representation == OutputJSON {
@@ -984,6 +990,14 @@ func (r *statementSetSQL) resolveSetSQLBinary(
 				setSQLValueTypeForKind(rightColumn.kind),
 			)
 		}
+		if result.kind == setSQLDatetimeType &&
+			result.unknown&(setSQLUnknownText|setSQLUnknownParameter) != 0 {
+			// Date/time typinput of an untyped branch is outside this
+			// common-type slice; refuse rather than mislabel the cells.
+			return nil, setSQLCommonTypeError(
+				operation, position, TypeString, TypeAny,
+			)
+		}
 		if target == OutputSQLNumber &&
 			result.unknown&(setSQLUnknownText|setSQLUnknownParameter) != 0 {
 			// Numeric typinput is outside this bounded BOOL/TEXT common-type
@@ -1068,6 +1082,9 @@ func setSQLKindForRepresentation(
 		return setSQLTextType, true
 	case OutputSQLNumber, OutputSQLInt2, OutputSQLInt4, OutputSQLInt8, OutputSQLNumeric, OutputSQLFloat8:
 		return setSQLNumberType, true
+	case OutputSQLTimestamp, OutputSQLTimestampTZ, OutputSQLDate,
+		OutputSQLTime, OutputSQLTimeTZ, OutputSQLInterval:
+		return setSQLDatetimeType, true
 	default:
 		return setSQLDynamicType, false
 	}
@@ -1111,6 +1128,8 @@ func setSQLValueTypeForKind(kind setSQLResolvedKind) ValueType {
 		return TypeString
 	case setSQLNumberType:
 		return TypeNumber
+	case setSQLDatetimeType:
+		return TypeString
 	case setSQLUnknownType:
 		return TypeNull
 	default:

@@ -37,16 +37,128 @@ const (
 	Sum
 	Min
 	Max
+	// The textual extremes: MIN and MAX over a typed text, date/time or
+	// interval argument, whose states are JSON strings in the type's
+	// output form. Min and Max order numbers.
+	MinText
+	MaxText
+	MinTimeTZ
+	MaxTimeTZ
+	MinInterval
+	MaxInterval
 )
 
-func (k Kind) Valid() bool { return k <= Max }
+func (k Kind) Valid() bool { return k <= MaxInterval }
+
+// ExtremeKind is the MIN (maximum false) or MAX program for an argument
+// ordered by order.
+func ExtremeKind(maximum bool, order queryengine.ExtremeOrder) Kind {
+	var k Kind
+	switch order {
+	case queryengine.ExtremeBytes:
+		k = MinText
+	case queryengine.ExtremeTimeTZ:
+		k = MinTimeTZ
+	case queryengine.ExtremeInterval:
+		k = MinInterval
+	default:
+		k = Min
+	}
+	if maximum {
+		k++
+	}
+	return k
+}
+
+// Extreme reports whether k is a MIN or MAX program, which of the two, and
+// its ordering.
+func (k Kind) Extreme() (ok, maximum bool, order queryengine.ExtremeOrder) {
+	switch k {
+	case Min, Max:
+		return true, k == Max, queryengine.ExtremeJSON
+	case MinText, MaxText:
+		return true, k == MaxText, queryengine.ExtremeBytes
+	case MinTimeTZ, MaxTimeTZ:
+		return true, k == MaxTimeTZ, queryengine.ExtremeTimeTZ
+	case MinInterval, MaxInterval:
+		return true, k == MaxInterval, queryengine.ExtremeInterval
+	}
+	return false, false, queryengine.ExtremeJSON
+}
 
 type extreme struct {
 	cell   exchange.Cell
-	number []byte
+	number []byte // the trimmed JSON spelling
+	text   []byte // a textual state's decoded string
 	ival   int64
 	isInt  bool
 	set    bool
+}
+
+// extremeInput is one parsed MIN or MAX partial state.
+type extremeInput struct {
+	spelling []byte
+	text     []byte
+	ival     int64
+	isInt    bool
+}
+
+// parseExtreme validates cell as a partial state of order, decoding a
+// textual state's string into scratch.
+func parseExtreme(cell exchange.Cell, order queryengine.ExtremeOrder, scratch []byte) (extremeInput, []byte, error) {
+	in := extremeInput{spelling: trimJSONSpace(cell.Bytes)}
+	if order.Textual() {
+		text, isString, err := vibejson.RawValue{Src: in.spelling}.AppendText(scratch[:0])
+		if !isString || err != nil {
+			return in, scratch, fmt.Errorf("%w: MIN/MAX state is not a string", ErrAggregate)
+		}
+		in.text = text
+		return in, text, nil
+	}
+	in.ival, in.isInt = parseCanonicalInt64(in.spelling)
+	if !in.isInt {
+		raw := vibejson.RawValue{Src: in.spelling}
+		if raw.Kind() != jsondoc.Number || !vibejson.Valid(in.spelling) {
+			return in, scratch, fmt.Errorf("%w: MIN/MAX state is not numeric", ErrAggregate)
+		}
+	}
+	return in, scratch, nil
+}
+
+// replaces reports whether in replaces the current state. Partial states
+// arrive from shards in no particular order, so of two equal values the
+// bytewise smaller spelling wins (1.5 over 1.50, "1 day" over
+// "24:00:00"): every arrival order merges to the same answer.
+func (state *extreme) replaces(in extremeInput, maximum bool, order queryengine.ExtremeOrder) bool {
+	if !state.set {
+		return true
+	}
+	var c int
+	switch {
+	case order.Textual():
+		c = queryengine.CompareExtremeText(order, byteview.String(in.text), byteview.String(state.text))
+	case in.isInt && state.isInt:
+		c = cmpInt64(in.ival, state.ival)
+	default:
+		c = queryengine.CompareValidatedJSONNumbers(in.spelling, state.number)
+	}
+	if maximum {
+		c = -c
+	}
+	if c != 0 {
+		return c < 0
+	}
+	return bytes.Compare(in.spelling, state.number) < 0
+}
+
+func cmpInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
 }
 
 // exactCount stores a 64-bit count inline (16 bytes) and lazily promotes to a
@@ -334,37 +446,21 @@ func addCount(total *exactCount, cell exchange.Cell, maxBytes uint64) error {
 	return nil
 }
 
-func addExtreme(state *extreme, cell exchange.Cell, maximum bool) error {
+// addExtreme folds one borrowed partial state into a MergeCells state,
+// which keeps its own copy of the decoded text.
+func addExtreme(state *extreme, cell exchange.Cell, maximum bool, order queryengine.ExtremeOrder, scratch []byte) ([]byte, error) {
 	if cell.Null {
-		return nil
+		return scratch, nil
 	}
-	spelling := trimJSONSpace(cell.Bytes)
-	ival, isInt := parseCanonicalInt64(spelling)
-	if !isInt {
-		raw := vibejson.RawValue{Src: spelling}
-		if raw.Kind() != jsondoc.Number || !vibejson.Valid(spelling) {
-			return fmt.Errorf("%w: MIN/MAX state is not numeric", ErrAggregate)
-		}
+	in, scratch, err := parseExtreme(cell, order, scratch)
+	if err != nil {
+		return scratch, err
 	}
-	if !state.set {
-		state.cell, state.number, state.ival, state.isInt, state.set = cell, spelling, ival, isInt, true
-		return nil
+	if state.replaces(in, maximum, order) {
+		state.cell, state.number, state.ival, state.isInt, state.set = cell, in.spelling, in.ival, in.isInt, true
+		state.text = append(state.text[:0], in.text...)
 	}
-	var replace bool
-	if isInt && state.isInt {
-		if maximum {
-			replace = ival > state.ival
-		} else {
-			replace = ival < state.ival
-		}
-	} else {
-		comparison := queryengine.CompareValidatedJSONNumbers(spelling, state.number)
-		replace = (maximum && comparison > 0) || (!maximum && comparison < 0)
-	}
-	if replace {
-		state.cell, state.number, state.ival, state.isInt = cell, spelling, ival, isInt
-	}
-	return nil
+	return scratch, nil
 }
 
 // MergeCells combines one scalar aggregate column without decoding generic
@@ -421,10 +517,13 @@ func MergeCells(kind Kind, cells []exchange.Cell, maxBytes uint64) (exchange.Cel
 			return exchange.Cell{}, err
 		}
 		return exchange.Cell{Bytes: spelling}, nil
-	case Min, Max:
+	case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
+		_, maximum, order := kind.Extreme()
 		var state extreme
+		var scratch []byte
 		for i := range cells {
-			if err := addExtreme(&state, cells[i], kind == Max); err != nil {
+			var err error
+			if scratch, err = addExtreme(&state, cells[i], maximum, order, scratch); err != nil {
 				return exchange.Cell{}, err
 			}
 		}
