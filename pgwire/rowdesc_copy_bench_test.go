@@ -19,14 +19,14 @@ type benchMemConn struct {
 	r bytes.Reader
 }
 
-func (c *benchMemConn) Read(p []byte) (int, error)         { return c.r.Read(p) }
-func (c *benchMemConn) Write(p []byte) (int, error)        { return len(p), nil }
-func (c *benchMemConn) Close() error                       { return nil }
-func (c *benchMemConn) LocalAddr() net.Addr                { return nil }
-func (c *benchMemConn) RemoteAddr() net.Addr               { return nil }
-func (c *benchMemConn) SetDeadline(time.Time) error        { return nil }
-func (c *benchMemConn) SetReadDeadline(time.Time) error    { return nil }
-func (c *benchMemConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *benchMemConn) Read(p []byte) (int, error)       { return c.r.Read(p) }
+func (c *benchMemConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *benchMemConn) Close() error                     { return nil }
+func (c *benchMemConn) LocalAddr() net.Addr              { return nil }
+func (c *benchMemConn) RemoteAddr() net.Addr             { return nil }
+func (c *benchMemConn) SetDeadline(time.Time) error      { return nil }
+func (c *benchMemConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *benchMemConn) SetWriteDeadline(time.Time) error { return nil }
 
 func encodeBenchCopyInWire(payload []byte) []byte {
 	// Frame CopyData ('d') + CopyDone ('c').

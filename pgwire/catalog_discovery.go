@@ -5,11 +5,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // These are the installed JetBrains 2026.2 PostgreSQL-16 full/fragment
