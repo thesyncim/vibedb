@@ -32,7 +32,7 @@ func TestReplicatedLocalCatalogProbeUsesExactDrainingOwnerFence(t *testing.T) {
 		DrainFence: serviceauthz.ServiceFence{
 			Action:          serviceauthz.ServiceActionGatewayCatalogRead,
 			Operation:       serviceauthz.ServiceOperationCatalogRead,
-			Group:            state.Identity.Group,
+			Group:           state.Identity.Group,
 			Relation:        relation,
 			SessionID:       [16]byte{2},
 			SessionRevision: 3,
@@ -42,10 +42,10 @@ func TestReplicatedLocalCatalogProbeUsesExactDrainingOwnerFence(t *testing.T) {
 	}
 	binding.InternalFences = []serviceauthz.ServiceFence{binding.DrainFence}
 	directory, err := serviceauthz.NewServiceDirectoryGate(serviceauthz.ServiceDirectoryCut{
-		Revision:        1,
-		TrustDomain:     fixture.gateway.LocalIdentity().TrustDomain,
+		Revision:         1,
+		TrustDomain:      fixture.gateway.LocalIdentity().TrustDomain,
 		PolicyGeneration: fixture.gate.Generation(),
-		Bindings:        []serviceauthz.ServiceBinding{binding},
+		Bindings:         []serviceauthz.ServiceBinding{binding},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,10 +104,10 @@ func TestReplicatedLocalCatalogProbeUsesExactDrainingOwnerFence(t *testing.T) {
 	retired.DrainFence = serviceauthz.ServiceFence{}
 	retired.InternalFences = nil
 	if err := directory.ApplyCommittedCut(serviceauthz.ServiceDirectoryCut{
-		Revision:        2,
-		TrustDomain:     fixture.gateway.LocalIdentity().TrustDomain,
+		Revision:         2,
+		TrustDomain:      fixture.gateway.LocalIdentity().TrustDomain,
 		PolicyGeneration: fixture.gate.Generation(),
-		Bindings:        []serviceauthz.ServiceBinding{retired},
+		Bindings:         []serviceauthz.ServiceBinding{retired},
 	}); err != nil {
 		t.Fatal(err)
 	}

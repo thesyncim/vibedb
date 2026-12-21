@@ -275,6 +275,7 @@ func (o *followerTestOwner) ReadLinearizableDataInto(context.Context, raftservic
 	o.readIndexCalls.Add(1)
 	return raftmodel.ErrNotLeader
 }
+
 // ReadFollowerData admits readCut against the closed timestamp the replica
 // published, as the raftservice owner does.
 func (o *followerTestOwner) ReadFollowerData(_ context.Context, _ raftservice.ServingFence, readCut hlc.Timestamp) (*ReplicatedFollowerDataCut, error) {

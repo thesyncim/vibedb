@@ -201,7 +201,7 @@ func TestInformationSchemaAndPGCatalogORMQueries(t *testing.T) {
 	`).Scan(&attIdent, &fmtType, &serialSeq); err != nil {
 		t.Fatalf("pg_attribute attidentity + format_type + pg_get_serial_sequence: %v", err)
 	}
-	if attIdent != "d" || fmtType != "bigint" || serialSeq != "public.accounts_id_seq" {
+	if attIdent != "d" || fmtType != "integer" || serialSeq != "public.accounts_id_seq" {
 		t.Fatalf("got attidentity=%q format_type=%q serial_seq=%q", attIdent, fmtType, serialSeq)
 	}
 

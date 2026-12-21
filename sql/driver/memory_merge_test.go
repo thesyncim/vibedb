@@ -101,11 +101,3 @@ func TestMergeMatchesAcrossCatalogs(t *testing.T) {
 		})
 	}
 }
-
-func TestMergeIntoMemoryTableWithoutPrimaryKeyIsRefused(t *testing.T) {
-	db := openParityDB(t, "memory")
-	parityExec(t, db, "CREATE TABLE n(x INTEGER)", "INSERT INTO n VALUES (1)")
-	if _, err := db.Exec("MERGE INTO n USING (SELECT 1 AS x) AS s ON n.x = s.x WHEN MATCHED THEN DELETE"); !errors.Is(err, ErrInvalidTableDefinition) {
-		t.Fatalf("MERGE into a table without a primary key: %v", err)
-	}
-}

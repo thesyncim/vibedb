@@ -138,3 +138,37 @@ func TestClusterTypedMinMaxOverWire(t *testing.T) {
 		t.Fatalf("min(uuid) SQLSTATE = %q, want 42883", code)
 	}
 }
+
+// TestClusterIntegerWidthsOverWire pins PostgreSQL 16's integer widths on
+// the cluster endpoint: SUM over
+// int2/int4 is int8 and over int8 is numeric (exact past int8 after the
+// gateway merges shard partials), AVG over an integer is numeric, and
+// int2 arithmetic past int2 is 22003.
+func TestClusterIntegerWidthsOverWire(t *testing.T) {
+	c := newAnalyzeMultiShardCluster(t, []struct {
+		name      string
+		pk        string
+		createSQL string
+	}{{
+		name: "iw", pk: "id",
+		createSQL: `CREATE TABLE iw (id TEXT PRIMARY KEY, a SMALLINT, b INTEGER, c BIGINT)`,
+	}}, nil)
+	for shard := range 3 {
+		key := c.keysForShard(t, shard, 1)[0]
+		c.seedShard(t, shard, `INSERT INTO iw (id, a, b, c) VALUES (?, ?, ?, ?)`, []shardservice.Param{
+			shardservice.StringParam(key), shardservice.NumberParam("32767"),
+			shardservice.NumberParam("2147483647"), shardservice.NumberParam("9223372036854775807"),
+		})
+	}
+	ws := openSQLDiagnosticWireSession(t, c.pgServer)
+	msgs := ws.query(t, `SELECT sum(a), sum(b), sum(c), avg(a) FROM iw`)
+	if got, want := wireColumnOIDs(t, msgs), []uint32{20, 20, 1700, 1700}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("aggregate OIDs = %v, want %v", got, want)
+	}
+	if got, want := wireRows(t, msgs), [][]string{{"98301", "6442450941", "27670116110564327421", "32767.000000000000"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("aggregate rows = %q, want %q", got, want)
+	}
+	if code := wireErrorCode(t, ws.query(t, `SELECT a + a FROM iw`)); code != "22003" {
+		t.Fatalf("int2 + int2 overflow SQLSTATE = %q, want 22003", code)
+	}
+}

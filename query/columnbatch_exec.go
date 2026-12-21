@@ -973,6 +973,12 @@ func (p *plan) accumulateColumnBatch(
 
 		case aggSum, aggAvg:
 			nc := &ctx.nums[col.num]
+			if col.argType.IsFloat() {
+				if err := sumFloatColumn(&accs[c], nc, selected, dense, rowCount, cancel); err != nil {
+					return err
+				}
+				continue
+			}
 			if nc.denseInt && (dense || strictlyAscending) {
 				ok, err := sumInt64ColumnBatch(&accs[c], nc, selected, dense, budget, cbSel, cancel)
 				if err != nil {
@@ -1160,6 +1166,35 @@ func countNonNullColumnBatch(
 		return 0, false, nil
 	}
 	return total, true, nil
+}
+
+// sumFloatColumn folds a float8 SUM or AVG over a batch in row order, in
+// double precision (aggAcc.accumulateFloat).
+func sumFloatColumn(acc *aggAcc, nc *numColumn, selected []int, dense bool, rowCount int, cancel *CancelFlag) error {
+	if dense {
+		for row := 0; row < rowCount; row++ {
+			if err := cancellationCheckpoint(cancel, row); err != nil {
+				return err
+			}
+			if value := nc.scalarAt(row); value.kind == kindNumber {
+				if err := acc.accumulateFloat(value); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for i, row := range selected {
+		if err := cancellationCheckpoint(cancel, i); err != nil {
+			return err
+		}
+		if value := nc.scalarAt(row); value.kind == kindNumber {
+			if err := acc.accumulateFloat(value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func sumInt64ColumnBatch(

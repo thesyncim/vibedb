@@ -242,8 +242,8 @@ func catalogObjectConflict(err error) bool {
 	return errors.As(err, &coded) && coded.SQLState() == "40001"
 }
 
-func canonicalJSON[T any](v *T) ([]byte, error) {
-	raw, err := vibejson.Marshal(v)
+func canonicalJSON[T any](v T) ([]byte, error) {
+	raw, err := vibejson.Marshal(&v)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +263,7 @@ func (s catalogViewStore) Save(ctx context.Context, views []driver.ViewInfo) err
 	held := f.loadedNames(catalogObjectView)
 	var changes []CatalogObjectChange
 	for _, info := range views {
-		payload, err := canonicalJSON(&info)
+		payload, err := canonicalJSON(info)
 		if err != nil {
 			return err
 		}
@@ -295,7 +295,7 @@ func (s catalogStatisticsStore) Save(ctx context.Context, stats []TableStatistic
 	head := s.b.Executor.catalog.Current()
 	var changes []CatalogObjectChange
 	for _, table := range stats {
-		payload, err := canonicalJSON(&table)
+		payload, err := canonicalJSON(table)
 		if err != nil {
 			return err
 		}

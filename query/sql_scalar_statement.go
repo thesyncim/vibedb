@@ -957,10 +957,15 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				fnTSKind = sqlast.TimestampTypeWithTZ
 			}
 		}
+		var funcType sqlast.SQLType
+		if expr.Value.Text == "abs" {
+			// abs keeps its numeric argument's type (int2abs ... float8abs).
+			funcType = sqlast.ScalarType(expr)
+		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
 			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
-			compiledRegex: compiledRegex,
+			compiledRegex: compiledRegex, sqlType: funcType,
 			isJSON:        isJSONReturningFunc(expr.Value.Text),
 			isTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
 			timestampKind: fnTSKind,
@@ -1721,7 +1726,7 @@ func (r *statementScalar) evalNodes(
 			if left.value.kind != kindNumber {
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
 			}
-			if node.sqlType.IsBoundedInteger() {
+			if node.sqlType.IsInteger() {
 				v, err := evalIntegerNegate(node, left.value)
 				if err != nil {
 					return err
@@ -1878,14 +1883,12 @@ func (r *statementScalar) evalNodes(
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 			}
 			if node.sqlType.IsInteger() {
-				v, ok, err := evalIntegerBinary(node, left.value, right.value)
+				v, err := evalIntegerBinary(node, left.value, right.value)
 				if err != nil {
 					return err
 				}
-				if ok {
-					value.value = scalar{kind: kindNumber, isInt: true, ival: v}
-					break
-				}
+				value.value = scalar{kind: kindNumber, isInt: true, ival: v}
+				break
 			}
 			if left.value.isInt && right.value.isInt {
 				if fast, ok := evalInt64Binary(node.op, left.value.ival, right.value.ival); ok {

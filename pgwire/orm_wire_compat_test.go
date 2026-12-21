@@ -96,7 +96,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 		}
 	}
 	fkRows := rowsOf(t, fkMsgs)
-	if len(fkRows) != 1 || string(fkRows[0][1]) != "f" || string(fkRows[0][2]) != "account_id" || string(fkRows[0][3]) != "f" || string(fkRows[0][4]) != "bigint" {
+	if len(fkRows) != 1 || string(fkRows[0][1]) != "f" || string(fkRows[0][2]) != "account_id" || string(fkRows[0][3]) != "f" || string(fkRows[0][4]) != "integer" {
 		t.Fatalf("fk rows = %q", fkRows)
 	}
 
@@ -113,7 +113,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 	descMsgs := c.until(msgReadyForQuery)
 	requireWireOK(t, descMsgs)
 	gotParamOIDs := decodeParameterDescription(t, find(t, descMsgs, msgParameterDesc).body)
-	wantParamOIDs := []int32{0, oidText, oidBool, oidJSONB, oidTimestamptz, oidUUID, oidBytea}
+	wantParamOIDs := []int32{oidInt4, oidText, oidBool, oidJSONB, oidTimestamptz, oidUUID, oidBytea}
 	if !slices.Equal(gotParamOIDs, wantParamOIDs) {
 		t.Fatalf("ins_orm ParameterDescription = %v, want %v", gotParamOIDs, wantParamOIDs)
 	}
@@ -133,7 +133,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 	insMsgs := c.until(msgReadyForQuery)
 	requireWireOK(t, insMsgs)
 	retDesc := decodeRowDescription(t, find(t, descMsgs, msgRowDescription).body)
-	wantRetOIDs := []int32{oidInt8, oidText, oidBool, oidJSONB, oidTimestamptz, oidUUID, oidBytea}
+	wantRetOIDs := []int32{oidInt4, oidText, oidBool, oidJSONB, oidTimestamptz, oidUUID, oidBytea}
 	for i, want := range wantRetOIDs {
 		if retDesc[i].oid != want {
 			t.Fatalf("RETURNING col[%d] (%s) OID = %d, want %d", i, retDesc[i].name, retDesc[i].oid, want)
@@ -195,7 +195,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 	qToggle := `SELECT id, email FROM orm_accounts WHERE id = $1`
 	msgsOn := extendedSQL(c, qToggle, [][]byte{[]byte("1")})
 	requireWireOK(t, msgsOn)
-	if d := decodeRowDescription(t, find(t, msgsOn, msgRowDescription).body); d[0].oid != oidInt8 || d[1].oid != oidText {
+	if d := decodeRowDescription(t, find(t, msgsOn, msgRowDescription).body); d[0].oid != oidInt4 || d[1].oid != oidText {
 		t.Fatalf("typed_results=on OIDs = %+v", d)
 	}
 	requireWireOK(t, c.query(`SET vibedb.typed_results = off`))

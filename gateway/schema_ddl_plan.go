@@ -1697,17 +1697,12 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		}
 		appendDDLPath(&b, column.Path)
 		b.WriteByte(' ')
+		// Cluster SERIAL and IDENTITY integers are bigint
+		// (sqlast.ClusterColumnSQLType).
 		if column.Serial != sqlast.SerialNone {
-			switch column.Serial {
-			case sqlast.SerialSmall:
-				b.WriteString("SMALLSERIAL")
-			case sqlast.SerialBig:
-				b.WriteString("BIGSERIAL")
-			default:
-				b.WriteString("SERIAL")
-			}
-		} else if column.SQLType != "" {
-			b.WriteString(column.SQLType)
+			b.WriteString("BIGSERIAL")
+		} else if sqlType := sqlast.ClusterColumnSQLType(&column); sqlType != "" {
+			b.WriteString(sqlType)
 		} else if column.Type|sqlast.TypeNull == sqlast.TypeAny {
 			b.WriteString("ANY")
 		} else if column.ExactNumeric && column.Type&^sqlast.TypeNull == sqlast.TypeNumber {

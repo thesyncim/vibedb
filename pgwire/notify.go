@@ -75,6 +75,8 @@ type txNotifySavepoint struct {
 	notifyCount int
 	listenCount int
 	readOnly    bool
+	// paramCount is the parameter-change journal's length at the savepoint.
+	paramCount int
 }
 
 // notifyCommand is a decoded LISTEN, UNLISTEN, or NOTIFY statement.
@@ -443,6 +445,7 @@ func (s *session) recordNotifySavepoint(name string) {
 		notifyCount: len(s.txPendingNotifies),
 		listenCount: len(s.txPendingListens),
 		readOnly:    s.transactionReadOnly,
+		paramCount:  len(s.txParamUndo),
 	})
 }
 
@@ -466,6 +469,7 @@ func (s *session) rollbackNotifySavepoint(name string) (readOnly, found bool) {
 	for i := len(s.txNotifySavepoints) - 1; i >= 0; i-- {
 		if strings.EqualFold(s.txNotifySavepoints[i].name, name) {
 			readOnly = s.txNotifySavepoints[i].readOnly
+			s.rollbackTxParams(s.txNotifySavepoints[i].paramCount)
 			keepNotifies := s.txNotifySavepoints[i].notifyCount
 			if keepNotifies < len(s.txPendingNotifies) {
 				clear(s.txPendingNotifies[keepNotifies:])

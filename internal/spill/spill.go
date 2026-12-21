@@ -71,12 +71,18 @@ type File struct {
 	file    *fileHandle
 	handle  fileHandle
 	end     uint64
-	regions [][]byte
+	regions []mapping
 	touched atomic.Uint64
 	err     error
 }
 
 const filePrefix = "vibedb-spill-"
+
+// mapping is one live region and the file offset it maps.
+type mapping struct {
+	off uint64
+	mem []byte
+}
 
 // Create makes a scratch file in dir (os.TempDir when empty). The file is
 // unlinked as soon as it is open, so it occupies disk only while the File
@@ -131,7 +137,7 @@ func (f *File) Close() error {
 		return nil
 	}
 	for _, region := range f.regions {
-		retireRegion(region)
+		retireRegion(region.mem)
 	}
 	// Keep only small descriptor lists, never file mappings or handles.
 	f.regions = resetRegions(f.regions)
@@ -207,7 +213,7 @@ func (f *File) region(size uint64) (uint64, []byte, error) {
 	if err != nil {
 		return 0, nil, f.fail(err)
 	}
-	f.regions = append(f.regions, mem)
+	f.regions = append(f.regions, mapping{off: off, mem: mem})
 	return off, mem, nil
 }
 
@@ -215,9 +221,9 @@ func (f *File) region(size uint64) (uint64, []byte, error) {
 // allocated: an Index's old tables sum to less than its current one.
 func (f *File) unmap(mem []byte) {
 	for i, region := range f.regions {
-		if len(region) != 0 && &region[0] == &mem[0] {
+		if len(region.mem) != 0 && &region.mem[0] == &mem[0] {
 			f.regions[i] = f.regions[len(f.regions)-1]
-			f.regions[len(f.regions)-1] = nil
+			f.regions[len(f.regions)-1] = mapping{}
 			f.regions = f.regions[:len(f.regions)-1]
 			break
 		}
@@ -232,8 +238,17 @@ func (f *File) touch(n uint64) {
 		return
 	}
 	f.touched.Store(0)
+	// Only live regions of an open file are trimmed: a closed file's
+	// descriptor may already name another file, and a retired region's
+	// address may already back another mapping.
+	if f.file == nil {
+		return
+	}
 	for _, region := range f.regions {
-		trimRegion(region)
+		if err := trimRegion(f.file, region.off, region.mem); err != nil {
+			_ = f.fail(err)
+			return
+		}
 	}
 }
 

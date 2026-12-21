@@ -96,11 +96,50 @@ CREATE INDEX accounts_bio_tin ON accounts(bio) USING tin;
 | Null | `NULL` |
 | Boolean | `BOOL`, `BOOLEAN` |
 | Number | `NUMBER`, `DECIMAL`, `NUMERIC`, `MONEY`, `FLOAT`, `REAL`, `DOUBLE` |
-| Integer | `INTEGER`, `INT`, `INT2`, `INT4`, `INT8`, `BIGINT`, `SMALLINT`, `TINYINT`, `OID` |
+| `smallint` (int2) | `SMALLINT`, `INT2`, `TINYINT`* |
+| `integer` (int4) | `INTEGER`, `INT`, `INT4` |
+| `bigint` (int8) | `BIGINT`, `INT8`, `OID`* |
 | Sequence-backed integer | `SMALLSERIAL`, `SERIAL`, `BIGSERIAL` |
 | Text | `STRING`, `TEXT`, `VARCHAR`, `CLOB`, `CHAR`, `NAME` |
 | Structured data | `ARRAY`, `type[]`, `OBJECT` |
 | Any JSON value | `ANY`, `JSON`, `JSONB` |
+
+Any other type name fails with PostgreSQL's `42704` (`type "widget" does
+not exist`). `NUMBER`, `STRING`, `CLOB`, `DATETIME`, `ARRAY`, `OBJECT`,
+`ANY`, `TINYINT` and `OID` are vibedb aliases that PostgreSQL does not
+accept. `TINYINT` is `smallint`; `OID` is `bigint`, not PostgreSQL's
+unsigned `oid`. `BLOB`, `ENUM`, `NVARCHAR`, `RECORD`, `STRUCT`, `GEOMETRY`
+and `GEOGRAPHY` also report `42704`, with the reason in the hint. `POINT`
+reports `0A000`.
+
+#### Integer widths
+
+`SMALLINT`, `INTEGER` and `BIGINT` columns are PostgreSQL's int2, int4 and
+int8. The wire, `pg_attribute` and `format_type` report the declared width.
+`SERIAL` is int4, `SMALLSERIAL` is int2 and `BIGSERIAL` is int8. Every
+write path assigns values with PostgreSQL's rules: INSERT, UPDATE, COPY,
+streamed `INSERT ... SELECT`, defaults and `ALTER COLUMN ... TYPE`, on
+local, temporary, columnar and cluster tables.
+
+- A number with a fraction rounds to the nearest integer, ties away from
+  zero: `1.5` stores 2, `-2.5` stores −3.
+- Text goes through the integer input function: `' 7 '` stores 7, `'0x10'`
+  stores 16, and `'1.5'` reports `22P02`.
+- A value outside the width reports `22003` (`smallint out of range`).
+  This includes narrowing an existing column with `ALTER COLUMN ... TYPE`.
+- Integer arithmetic keeps the wider operand's width and is range checked:
+  `int2 + int2` is int2, `int4 * int4` is int4. `abs` keeps its argument's
+  type, so `abs(-32768::int2)` reports `22003`.
+- `SUM` over int2 or int4 is int8. `SUM` over int8 is numeric and never
+  overflows. `AVG` over any integer is numeric.
+
+An integer column declared in a table-schema file has no SQL width and is
+int8.
+
+On a cluster table, `SERIAL`, `SMALLSERIAL` and `IDENTITY` integer columns
+are int8. Their values come from a 63-bit cluster ID generator rather than
+a per-table sequence. CockroachDB makes the same choice with
+`serial_normalization = rowid`.
 
 **Check text semantics before migrating.** The declarations `DATE`,
 `TIME`, `TIME WITH TIME ZONE`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ`,
@@ -367,8 +406,9 @@ Embedded SQL accepts `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
 CTEs, `ORDER BY ... LIMIT` and `RETURNING`. In a `MERGE INTO`, combine
 `WHEN MATCHED` and `WHEN NOT MATCHED` with optional `AND` conditions.
 Actions include updates, deletes, inserts and `DO NOTHING`. The target
-can be a file table, a temporary table or a memory-session table; it
-needs a primary key. A direct update cannot change a primary key in place
+can be a file table, a temporary table or a memory-session table, with or
+without a primary key: each action writes the target row it matched. A
+direct update cannot change a primary key in place
 and returns `0A000`.
 
 The gateway also supports ordered and limited updates and deletes on
@@ -596,7 +636,12 @@ and `EXISTS` subqueries.
 precision` are `double precision`. Other `SUM` and `AVG` results are
 `numeric` and exact. `SUM` keeps the largest input scale, so 1.50 and 2.250 sum to
 `3.750`. `AVG` divides the sum by the count as numeric division does:
-`AVG` of 1, 2 and 3 is `2.0000000000000000`.
+`AVG` of 1, 2 and 3 is `2.0000000000000000`. `SUM` and `AVG` of a
+`double precision` add in double precision in input order, as
+PostgreSQL's `float8pl` does, so 0.1 and 0.2 sum to `0.30000000000000004`.
+A cluster combines shard partial sums the same way, as a parallel
+PostgreSQL plan does. A finite sum past the double range is an error
+(22003).
 
 An aggregate's argument can be an expression, as in `SUM(balance * 2)`,
 `AVG(a - 1)` or `COUNT(DISTINCT a % 2)`. `FILTER`, `DISTINCT` and an

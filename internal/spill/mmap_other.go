@@ -8,7 +8,7 @@ func mapRegion(*fileHandle, uint64, int) ([]byte, error) { return nil, ErrUnsupp
 
 func retireRegion([]byte) {}
 
-func trimRegion([]byte) {}
+func trimRegion(*fileHandle, uint64, []byte) error { return nil }
 
 type fileHandle struct{}
 

@@ -1425,10 +1425,18 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	pos := p.tok.pos
 	kind, ok := jsonTypeOf(name)
 	if !ok {
-		if reason, refused := refusedTypeReason(name); refused {
-			return 0, SerialNone, false, "", 0, p.errfAt(pos, "the type %s has no JSON equivalent: %s. The types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text, reason)
+		reason, refused := refusedTypeReason(name)
+		if refused && string(name) == "POINT" {
+			// PostgreSQL defines point; this engine deliberately does not.
+			return 0, SerialNone, false, "", 0, newFeatureNotSupportedError(p.lx.src, pos, "the type point has no JSON equivalent: "+reason)
 		}
-		return 0, SerialNone, false, "", 0, p.errfAt(pos, "unknown type %q: the types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text)
+		// PostgreSQL folds an unquoted type name to lower case and keeps a
+		// quoted one verbatim; either way the name is not in the catalog.
+		spelled := p.tok.text
+		if p.tok.kind == tokIdent {
+			spelled = strings.ToLower(spelled)
+		}
+		return 0, SerialNone, false, "", 0, p.undefinedTypeError(pos, spelled, reason)
 	}
 	var serial SerialKind
 	switch string(name) {
@@ -1460,6 +1468,12 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		sqlType = "BYTEA"
 	case "NUMERIC", "DECIMAL", "MONEY":
 		sqlType = "NUMERIC"
+	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2", "TINYINT":
+		sqlType = "SMALLINT"
+	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":
+		sqlType = "INTEGER"
+	case "BIGINT", "INT8", "BIGSERIAL", "SERIAL8", "OID":
+		sqlType = "BIGINT"
 	case "JSON":
 		sqlType = "JSON"
 	case "JSONB":

@@ -147,8 +147,11 @@ func TestReadPolicyParameterRoundTrips(t *testing.T) {
 		{`SET vibedb.read_policy = 'stale'`, "stale", []ReadPolicy{ReadPolicyStale}},
 		{`RESET ALL`, "strong", []ReadPolicy{ReadPolicyStrong}},
 	} {
-		// This server tags RESET with SET, as it always has.
-		expectCommand(t, c, test.set, "SET")
+		tag := "SET"
+		if strings.HasPrefix(test.set, "RESET") {
+			tag = "RESET"
+		}
+		expectCommand(t, c, test.set, tag)
 		expectReadPolicy(t, c, test.want)
 		expectPolicyCalls(t, backend, test.calls...)
 	}
@@ -242,7 +245,7 @@ func TestReadPolicyParameterInsideTransactions(t *testing.T) {
 	expectCommand(t, c, `SET vibedb.read_policy = 'strong'`, "SET")
 	expectPolicyCalls(t, backend, ReadPolicyStrong)
 	expectCommand(t, c, `BEGIN`, "BEGIN")
-	expectCommand(t, c, `RESET ALL`, "SET")
+	expectCommand(t, c, `RESET ALL`, "RESET")
 	expectCommand(t, c, `COMMIT`, "COMMIT")
 	expectReadPolicy(t, c, "strong")
 	expectPolicyCalls(t, backend)
@@ -287,12 +290,12 @@ func TestReadPolicyRequiresBackendCapability(t *testing.T) {
 	for _, test := range []struct{ sql, tag string }{
 		{`SET vibedb.read_policy = 'strong'`, "SET"},
 		{`SET vibedb.read_policy = 'STRONG'`, "SET"},
-		{`RESET vibedb.read_policy`, "SET"},
+		{`RESET vibedb.read_policy`, "RESET"},
 		{`SET vibedb.read_staleness = '3s'`, "SET"},
 		{`SET vibedb.read_staleness = 3000`, "SET"},
 		{`SET vibedb.read_staleness = DEFAULT`, "SET"},
-		{`RESET vibedb.read_staleness`, "SET"},
-		{`RESET ALL`, "SET"},
+		{`RESET vibedb.read_staleness`, "RESET"},
+		{`RESET ALL`, "RESET"},
 		{`DISCARD ALL`, "DISCARD"},
 	} {
 		expectCommand(t, c, test.sql, test.tag)
@@ -354,7 +357,11 @@ func TestReadStalenessParameterRoundTrips(t *testing.T) {
 		{`RESET ALL`, "3s", []time.Duration{DefaultReadStaleness}},
 		{`RESET ALL`, "3s", nil},
 	} {
-		expectCommand(t, c, test.set, "SET")
+		tag := "SET"
+		if strings.HasPrefix(test.set, "RESET") {
+			tag = "RESET"
+		}
+		expectCommand(t, c, test.set, tag)
 		expectReadStaleness(t, c, test.show)
 		expectStalenessCalls(t, backend, test.calls...)
 		expectReadPolicy(t, c, "strong")
@@ -399,7 +406,7 @@ func TestReadStalenessSyntaxMatchesStatementTimeout(t *testing.T) {
 			t.Fatalf("%s: SHOW statement_timeout = %q, SHOW vibedb.read_staleness = %q", value, timeout, staleness)
 		}
 	}
-	expectCommand(t, c, `RESET statement_timeout`, "SET")
+	expectCommand(t, c, `RESET statement_timeout`, "RESET")
 	for _, value := range []string{`'-1s'`, `'1.5s'`, `'soon'`, `'5sec'`, `'5 seconds'`, `''`} {
 		expectError(t, c.query(`SET statement_timeout = `+value), sqlstateInvalidParameterValue)
 		expectError(t, c.query(`SET vibedb.read_staleness = `+value), sqlstateInvalidParameterValue)
@@ -465,10 +472,10 @@ func TestReadStalenessParameterInsideTransactions(t *testing.T) {
 	expectError(t, c.query(`RESET ALL`), sqlstateActiveSQLTransaction)
 	c.query(`ROLLBACK`)
 	expectReadStaleness(t, c, "5s")
-	expectCommand(t, c, `RESET vibedb.read_staleness`, "SET")
+	expectCommand(t, c, `RESET vibedb.read_staleness`, "RESET")
 	expectStalenessCalls(t, backend, DefaultReadStaleness)
 	expectCommand(t, c, `BEGIN`, "BEGIN")
-	expectCommand(t, c, `RESET ALL`, "SET")
+	expectCommand(t, c, `RESET ALL`, "RESET")
 	expectCommand(t, c, `COMMIT`, "COMMIT")
 	expectStalenessCalls(t, backend)
 	expectPolicyCalls(t, backend)

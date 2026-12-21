@@ -34,9 +34,9 @@ func journalOverflowFixture(t testing.TB) *JournalCursor {
 		p := table.ImagePosition()
 		c.members = append(c.members, journalMember{file: name, table: table, pos: p, generation: table.Generation()})
 		doc := make([]byte, 192<<10)
-		// Two journals of 72 such rows exceed the ordinary 51,563-sector
-		// journal ceiling together, so the group must spool.
-		for range 72 {
+		// Each journal holds just over half the largest image delta, so the
+		// pair overflows it whatever its current value is.
+		for range storeio.MaxImageDelta/(2*len(doc)) + 2 {
 			copy(doc, "{\"x\":\"")
 			for j := 6; j < len(doc)-2; j++ {
 				doc[j] = 'a' + byte(rng.Uint32()%26)

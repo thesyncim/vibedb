@@ -1657,12 +1657,7 @@ func (t *tx) stageAlterTable(
 		if err != nil || noOp {
 			return result{}, err
 		}
-		var tape []vibejson.IndexEntry
-		if err := visitVisibleTxRows(state, func(_ string, doc []byte) error {
-			return validateDocument(schema, doc, state.limits.MaxDocumentBytes, &tape)
-		}); err != nil {
-			return nil, err
-		}
+		before := &tableMeta{Schema: nextMeta.Schema}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
 		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
@@ -1670,12 +1665,30 @@ func (t *tx) stageAlterTable(
 			for i := range nextMeta.Schema.Fields {
 				if nextMeta.Schema.Fields[i].Path == definition.Field.Path {
 					nextMeta.Schema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
-					if alt.Column.SQLType != "" {
-						nextMeta.Schema.Fields[i].SQLType = alt.Column.SQLType
-					}
+					nextMeta.Schema.Fields[i].SQLType = alt.Column.SQLType
 					break
 				}
 			}
+		}
+		// A new typed input function (an integer width, a date/time type)
+		// assigns every visible row again, exactly as an INSERT would.
+		reassign := typedAssignmentChanged(before, nextMeta)
+		nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
+		var tape []vibejson.IndexEntry
+		if err := visitVisibleTxRows(state, func(key string, doc []byte) error {
+			if reassign {
+				assigned, err := applyGeneratedColumns(append([]byte(nil), doc...), nextMeta, state.limits.MaxDocumentBytes, false)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(assigned, doc) {
+					rowRewrites = append(rowRewrites, stagedTxMutation{key: key, document: assigned})
+				}
+				doc = assigned
+			}
+			return validateDocument(schema, doc, state.limits.MaxDocumentBytes, &tape)
+		}); err != nil {
+			return nil, err
 		}
 		nextSchema = schema
 		nextTable.schema = schema

@@ -143,7 +143,10 @@ COMMIT;
 ```
 
 Choose Read Committed, Repeatable Read or Serializable and either
-`READ ONLY` or `READ WRITE`. The backend can reject a level it cannot
+`READ ONLY` or `READ WRITE`. As in PostgreSQL, `READ UNCOMMITTED` runs
+as Read Committed but `SHOW transaction_isolation` reports it by its own
+name, and `[NOT] DEFERRABLE` is accepted and reported by
+`SHOW transaction_deferrable`. The backend can reject a level it cannot
 provide. Set the mode on `BEGIN`, or with `SET TRANSACTION` or `SET
 transaction_isolation` before the block's first query. The rules match
 PostgreSQL:
@@ -161,8 +164,16 @@ queries. Use `SET SESSION CHARACTERISTICS AS TRANSACTION` to change
 `default_transaction_isolation` and `default_transaction_read_only`
 for future transactions.
 
-`READ UNCOMMITTED`, `DEFERRABLE` and `SET TRANSACTION SNAPSHOT` return
-`0A000` once the checks above pass. Use `ROLLBACK` to abandon the transaction. For partial recovery,
+`SET TRANSACTION SNAPSHOT` returns `0A000` once the checks above pass,
+because no snapshot is ever exported.
+
+The statements of one simple Query message outside a block run as one
+implicit transaction, as in PostgreSQL: a `SET` in it is undone when a
+later statement fails, `SET LOCAL` lasts to the end of the message, and
+`SET TRANSACTION` applies to it until its first query. `ROLLBACK TO`
+reverts the parameter changes made after its savepoint. Only a
+list-valued parameter such as `search_path` takes several values;
+`SET name = a, b` on any other returns `22023`. Use `ROLLBACK` to abandon the transaction. For partial recovery,
 create a `SAVEPOINT` before risky work, then use `ROLLBACK TO` and `RELEASE`.
 
 ### Set timeouts deliberately

@@ -46,9 +46,12 @@ const (
 	MaxTimeTZ
 	MinInterval
 	MaxInterval
+	// SumFloat8 is SUM over a float8 argument: partials add as doubles
+	// (float8Sum).
+	SumFloat8
 )
 
-func (k Kind) Valid() bool { return k <= MaxInterval }
+func (k Kind) Valid() bool { return k <= SumFloat8 }
 
 // ExtremeKind is the MIN (maximum false) or MAX program for an argument
 // ordered by order.
@@ -479,6 +482,17 @@ func MergeCells(kind Kind, cells []exchange.Cell, maxBytes uint64) (exchange.Cel
 			return exchange.Cell{}, fmt.Errorf("%w: COUNT output exceeds aggregate byte cap", ErrLimit)
 		}
 		return exchange.Cell{Bytes: spelling}, nil
+	case SumFloat8:
+		var total float8Sum
+		for i := range cells {
+			if err := total.add(cells[i]); err != nil {
+				return exchange.Cell{}, err
+			}
+		}
+		if !total.set {
+			return exchange.Cell{Null: true}, nil
+		}
+		return exchange.Cell{Bytes: total.appendTo(nil)}, nil
 	case Sum:
 		var total exactSum
 		var scratch []byte

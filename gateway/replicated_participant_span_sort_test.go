@@ -60,7 +60,7 @@ func collectRangeChecks(t *testing.T, s *ReplicatedShardParticipantStore, snap *
 // read: in each span, in order, the checks tile the span exactly and each
 // check's digest is that of the rows in its range; every command costs at
 // most work rows of apply work, and every command but the last is full
-// (within one row), so checks pack by work, not by count.
+// (within one check's fixed cost), so checks pack by work, not by count.
 func verifyRangeCheckCommands(t *testing.T, relation uint16, owner distributedtxn.ID, spans []distributedtxn.ReadSpan, rows map[string][]byte, commands [][]distributedtxn.RangeCheck, work int) {
 	t.Helper()
 	keys := make([]string, 0, len(rows))
@@ -72,12 +72,12 @@ func verifyRangeCheckCommands(t *testing.T, relation uint16, owner distributedtx
 	for i, cmd := range commands {
 		cost := 0
 		for _, c := range cmd {
-			cost += 1 + int(c.Rows.Count)
+			cost += rangeCheckSeekWork + int(c.Rows.Count)
 		}
 		if cost > work {
 			t.Fatalf("command %d costs %d rows of work, want at most %d", i, cost, work)
 		}
-		if i < len(commands)-1 && cost < work-1 {
+		if i < len(commands)-1 && cost <= work-rangeCheckSeekWork-1 {
 			t.Fatalf("command %d costs %d rows of work, want a full command of %d", i, cost, work)
 		}
 		checks = append(checks, cmd...)
@@ -219,9 +219,9 @@ func (c countingRangeCheckSink) emit(distributedtxn.RangeCheck, int) error {
 
 // TestRangeChecksPackByWorkNotCount: 500 one-row spans and one span of
 // 40,000 rows pack into commands by apply work alone. The first command
-// carries all 500 small checks (more than the old 64 per command) and the
-// large span continues in it; a check holds far more than 1,024 rows; every
-// command is full; and the checks still tile the spans exactly.
+// carries as many small checks as its work allows (far more than the old
+// 64 per command); a check holds far more than 1,024 rows; every command is
+// full; and the checks still tile the spans exactly.
 func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 	const table = "accounts"
 	const relation = 7
@@ -257,8 +257,8 @@ func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 	none := func([]byte, observedKeySnapshot) bool { return false }
 	commands := collectRangeChecks(t, s, snap, g, reads, spans, owner, none, rangeCheckCommandWork)
 	verifyRangeCheckCommands(t, relation, owner, spans, rows, commands, rangeCheckCommandWork)
-	if len(commands[0]) <= 500 {
-		t.Fatalf("first command carries %d checks, want the 500 small spans and the start of the large one", len(commands[0]))
+	if want := rangeCheckCommandWork / (rangeCheckSeekWork + 1); len(commands[0]) != want {
+		t.Fatalf("first command carries %d checks, want %d one-row checks", len(commands[0]), want)
 	}
 	largest := uint64(0)
 	for _, cmd := range commands {
@@ -269,8 +269,8 @@ func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 	if largest <= 1024 {
 		t.Fatalf("largest check holds %d rows, want a check sized by the command, past 1,024", largest)
 	}
-	total := 500*2 + 1 + 40_000
-	if want := (total + rangeCheckCommandWork - 2) / (rangeCheckCommandWork - 1); len(commands) > want {
+	total := 500*(rangeCheckSeekWork+1) + 40_000
+	if want := (total + rangeCheckCommandWork - 1) / (rangeCheckCommandWork - 2*rangeCheckSeekWork); len(commands) > want {
 		t.Fatalf("%d commands for %d rows of work, want at most %d", len(commands), total, want)
 	}
 	t.Logf("%d commands, first with %d checks, largest check %d rows", len(commands), len(commands[0]), largest)

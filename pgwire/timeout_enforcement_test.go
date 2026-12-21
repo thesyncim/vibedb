@@ -131,7 +131,7 @@ func TestIdleInTransactionSessionTimeoutGUCFormatsAndValidation(t *testing.T) {
 		t.Fatalf("SHOW after COMMIT = %q, want 30s", got)
 	}
 
-	if got := commandTagOf(t, c.query(`RESET idle_in_transaction_session_timeout`)); got != "RESET" && got != "SET" {
+	if got := commandTagOf(t, c.query(`RESET idle_in_transaction_session_timeout`)); got != "RESET" {
 		t.Fatalf("RESET: %q", got)
 	}
 	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "0" {
@@ -179,7 +179,7 @@ func TestServerDefaultIdleInTxAndStatementTimeouts(t *testing.T) {
 	if got := commandTagOf(t, c.query(`SET idle_in_transaction_session_timeout = 0`)); got != "SET" {
 		t.Fatalf("SET 0: %q", got)
 	}
-	if got := commandTagOf(t, c.query(`RESET idle_in_transaction_session_timeout`)); got != "RESET" && got != "SET" {
+	if got := commandTagOf(t, c.query(`RESET idle_in_transaction_session_timeout`)); got != "RESET" {
 		t.Fatalf("RESET: %q", got)
 	}
 	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "40ms" {

@@ -172,47 +172,45 @@ func TestUpdateExpressionsExactArithmeticAndAtomicErrors(t *testing.T) {
 	})
 }
 
-func TestIntegerUpdatePreservesArbitraryWidthValuesAndBoundDelta(t *testing.T) {
+// TestBigintUpdateIsRangeCheckedAndBindsDelta pins PostgreSQL's bigint:
+// values past int8 are refused on INSERT and by UPDATE arithmetic (22003),
+// and an int8-sized parameter delta binds exactly.
+func TestBigintUpdateIsRangeCheckedAndBindsDelta(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(`
 		CREATE TABLE update_expression_integer_width (
 			id STRING PRIMARY KEY,
-			score INTEGER NOT NULL,
+			score BIGINT NOT NULL,
 			keep STRING NOT NULL
 		)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO update_expression_integer_width VALUES (?), (?), (?), (?), (?)`,
+	if _, err := db.Exec(`INSERT INTO update_expression_integer_width VALUES (?), (?), (?)`,
 		`{"id":"positive-max","score":9223372036854775807,"keep":"max"}`,
 		`{"id":"negative-min","score":-9223372036854775808,"keep":"min"}`,
-		`{"id":"positive-wide","score":9223372036854775808,"keep":"wide-positive"}`,
-		`{"id":"negative-wide","score":-9223372036854775809,"keep":"wide-negative"}`,
 		`{"id":"bound-delta","score":0,"keep":"bound"}`,
 	); err != nil {
 		t.Fatal(err)
 	}
-
-	for _, update := range []struct {
-		id, expression, wantScore, wantKeep string
-	}{
-		{id: "positive-max", expression: "score + 1", wantScore: "9223372036854775808", wantKeep: "max"},
-		{id: "negative-min", expression: "score - 1", wantScore: "-9223372036854775809", wantKeep: "min"},
-		{id: "positive-wide", expression: "score - 1", wantScore: "9223372036854775807", wantKeep: "wide-positive"},
-		{id: "negative-wide", expression: "score + 1", wantScore: "-9223372036854775808", wantKeep: "wide-negative"},
+	for _, document := range []string{
+		`{"id":"positive-wide","score":9223372036854775808,"keep":"wide-positive"}`,
+		`{"id":"negative-wide","score":-9223372036854775809,"keep":"wide-negative"}`,
 	} {
-		var score, keep string
-		if err := db.QueryRow(
-			`UPDATE update_expression_integer_width SET score = `+update.expression+
-				` WHERE id = ? RETURNING score, keep`, update.id,
-		).Scan(&score, &keep); err != nil {
-			t.Fatalf("%s update: %v", update.id, err)
-		}
-		if score != update.wantScore || keep != update.wantKeep {
-			t.Fatalf("%s result = (%q,%q), want (%q,%q)",
-				update.id, score, keep, update.wantScore, update.wantKeep)
+		if _, err := db.Exec(`INSERT INTO update_expression_integer_width VALUES (?)`, document); err == nil ||
+			!strings.Contains(err.Error(), "bigint out of range") {
+			t.Fatalf("INSERT %s = %v, want bigint out of range", document, err)
 		}
 	}
-
+	for _, update := range []struct{ id, expression string }{
+		{"positive-max", "score + 1"},
+		{"negative-min", "score - 1"},
+	} {
+		_, err := db.Exec(`UPDATE update_expression_integer_width SET score = `+update.expression+
+			` WHERE id = ?`, update.id)
+		if err == nil || !strings.Contains(err.Error(), "bigint out of range") {
+			t.Fatalf("%s update = %v, want bigint out of range", update.id, err)
+		}
+	}
 	var score, keep string
 	if err := db.QueryRow(`
 		UPDATE update_expression_integer_width

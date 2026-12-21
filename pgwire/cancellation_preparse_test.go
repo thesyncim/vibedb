@@ -180,7 +180,7 @@ func TestCancellationReportedAfterSuccessfulBeginRollsBackState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stmt.release()
-	if err := s.sql.Begin(context.Background(), stmt.txOptions); err != nil {
+	if err := s.sql.Begin(context.Background(), sqldriver.TxOptions{ReadOnly: stmt.txMode.readOnly, Isolation: stmt.txMode.isolation}); err != nil {
 		t.Fatal(err)
 	}
 	s.queryCancel.Cancel()
@@ -194,7 +194,7 @@ func TestCancellationReportedAfterSuccessfulBeginRollsBackState(t *testing.T) {
 	if state := s.sql.State(); state != sqldriver.SessionIdle {
 		t.Fatalf("canceled successful BEGIN left runtime state %s, want idle", state)
 	}
-	if err := s.sql.Begin(context.Background(), stmt.txOptions); err != nil {
+	if err := s.sql.Begin(context.Background(), sqldriver.TxOptions{ReadOnly: stmt.txMode.readOnly, Isolation: stmt.txMode.isolation}); err != nil {
 		t.Fatalf("BEGIN after canceled successful BEGIN: %v", err)
 	}
 	if err := s.sql.Rollback(context.Background()); err != nil {

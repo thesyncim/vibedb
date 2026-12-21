@@ -1074,6 +1074,29 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
 		arg0 := r.values[argIdx[0]]
+		if node.sqlType.IsInteger() {
+			// int2abs/int4abs/int8abs: |minimum| does not fit the type.
+			v, ok := scalarInt64(arg0.value)
+			if !ok || v == math.MinInt64 {
+				return statementScalarValue{}, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
+			}
+			if v < 0 {
+				v = -v
+			}
+			v, err := checkIntegerRange(node, v)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			return statementScalarValue{value: arenaIntScalar(arena, v)}, nil
+		}
+		if node.sqlType == sqlast.SQLTypeNumeric && arg0.value.kind == kindNumber && !arg0.value.isInt {
+			// numeric_abs is exact and keeps the scale: abs(-1.50) is 1.50.
+			num := arg0.value.num
+			if len(num) > 0 && num[0] == '-' {
+				num = num[1:]
+			}
+			return statementScalarValue{value: scalar{kind: kindNumber, num: num}}, nil
+		}
 		if arg0.value.kind == kindNumber && arg0.value.isInt {
 			if arg0.value.ival == math.MinInt64 {
 				start := len(*arena)

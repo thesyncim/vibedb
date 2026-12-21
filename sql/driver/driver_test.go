@@ -438,7 +438,7 @@ func TestTypedSchemaValidationPersistsAcrossReopen(t *testing.T) {
 	for _, document := range []string{
 		`{"id":"wrong-name","name":7}`,
 		`{"id":"missing-name","age":3}`,
-		`{"id":"fractional-age","name":"Grace","age":1.5}`,
+		`{"id":"boolean-age","name":"Grace","age":true}`,
 	} {
 		if _, err := db.Exec(`INSERT INTO docs VALUES (?)`, document); !errors.Is(err, store.ErrSchemaViolation) {
 			t.Fatalf("INSERT %s = %v, want ErrSchemaViolation", document, err)
@@ -491,7 +491,8 @@ func TestTypedSchemaValidatesEveryJSONKind(t *testing.T) {
 		},
 		{
 			name: "integer", sqlType: "INTEGER NOT NULL",
-			valid: []string{"-2"}, invalid: "1.5",
+			// 1.5 is assigned to 2 by PostgreSQL's numeric-to-integer cast.
+			valid: []string{"-2", "1.5"}, invalid: "true",
 		},
 		{
 			name: "string", sqlType: "STRING NOT NULL",

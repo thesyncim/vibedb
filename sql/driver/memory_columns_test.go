@@ -22,7 +22,7 @@ func columnSession(t testing.TB) *Session {
 			t.Error(err)
 		}
 	})
-	memoryViewExec(t, s, "CREATE TABLE facts(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, label TEXT NOT NULL)")
+	memoryViewExec(t, s, "CREATE TABLE facts(id BIGINT PRIMARY KEY, n BIGINT NOT NULL, label TEXT NOT NULL)")
 	return s
 }
 

@@ -869,6 +869,13 @@ func (j *statementRelationJoin) runStage(
 	if err != nil {
 		return 0, 0, 0, true, false, err
 	}
+	if stage.onScalars != nil {
+		// A computed ON condition does exact-decimal arithmetic per pair
+		// under the statement's aggregate byte bound.
+		if stage.onScalars.aggLimit, err = normalizeAggregateBytes(options); err != nil {
+			return 0, 0, 0, true, false, err
+		}
+	}
 	buildRows = right.rows
 	buildRight = true
 	if stage.ref.Join == sqlast.JoinRight {

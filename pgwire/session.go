@@ -53,7 +53,7 @@ type session struct {
 	clockCtx query.ClockContext
 	clock    sessionClock
 	r        *reader
-	w           *writer
+	w        *writer
 
 	// pid and secret are the backend key a cancel request names this session
 	// by. See session.cancel.
@@ -188,8 +188,17 @@ type session struct {
 	// TRANSACTION may change the block's modes only while it is unused.
 	transactionReadOnly bool
 	transactionUsed     bool
-	txSavedParams       map[string]string
-	txLocalParams       map[string]string
+	// transactionUncommitted labels the open block's READ COMMITTED run as
+	// READ UNCOMMITTED, and transactionDeferrable is its [NOT] DEFERRABLE
+	// mode. Both are what SHOW reports; neither changes execution.
+	transactionUncommitted bool
+	transactionDeferrable  bool
+	txSavedParams          map[string]string
+	txLocalParams          map[string]string
+	// txParamUndo journals every parameter change of the open block, oldest
+	// first, so ROLLBACK TO can revert the changes made after its savepoint
+	// (each savepoint records the journal length it was created at).
+	txParamUndo []txParamUndo
 	// readPolicy is the session's vibedb.read_policy; appliedReadPolicy is
 	// the policy the backend last accepted. They differ only inside an
 	// explicit transaction block, whose reads run strong whatever the session
@@ -647,8 +656,8 @@ type prepared struct {
 	cols []column
 	// tag is the CommandComplete tag for a statement with no row count.
 	tag string
-	// txOptions carries every parsed BEGIN mode into the typed runtime.
-	txOptions sqldriver.TxOptions
+	// txMode carries every parsed BEGIN mode.
+	txMode transactionMode
 	// savepointName is the mark named by SAVEPOINT, RELEASE, or ROLLBACK TO.
 	savepointName string
 	// deallocateName / deallocateAll capture SQL-level DEALLOCATE targets.
@@ -2001,12 +2010,11 @@ func (s *session) simpleQuery(sql string) error {
 		return s.flush()
 	}
 	if implicit {
-		if err := s.sql.Begin(s.operationContext(), sqldriver.TxOptions{}); err != nil {
+		if err := s.beginImplicitTransaction(); err != nil {
 			s.w.errorResponse(asPGError(err))
 			s.writeReadyForQuery()
 			return s.flush()
 		}
-		s.transactionIsolation = sqldriver.IsolationDefault
 	}
 
 	iter := statementIterator{src: sql, check: s.cancelCheck}
@@ -2063,11 +2071,14 @@ func (s *session) simpleQuery(sql string) error {
 				s.reportTransactionCompletionError(err)
 			}
 			s.discardTxNotifications()
+			s.restoreTxParams(true)
 		} else if err := s.sql.Commit(s.operationContext()); err != nil {
 			s.reportTransactionCompletionError(err)
 			s.discardTxNotifications()
+			s.restoreTxParams(true)
 		} else {
 			s.commitTxNotifications()
+			s.restoreTxParams(false)
 		}
 		// A cancel racing with the indivisible commit/rollback step cannot
 		// replace the storage outcome that operation returned (including an
@@ -2213,11 +2224,6 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			"DDL must be the only non-empty statement in a simple Query message").
 			withHint("send each CREATE, ALTER, DROP, or TRUNCATE statement in its own Query message")
 	}
-	if sessionChange && catalogSQL {
-		return false, newError(sqlstateFeatureNotSupported,
-			"SET, RESET, and DISCARD cannot be mixed with stored-row SQL in one Query message").
-			withHint("send the session command and the SQL statement as separate Query messages")
-	}
 	if txCount != 0 {
 		state := s.sql.State()
 		switch {
@@ -2239,7 +2245,11 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 		}
 		return false, nil
 	}
-	return s.sql.State() == sqldriver.SessionIdle && (catalogSQL || notifyOp), nil
+	// As in PostgreSQL, the statements of one Query message outside a block
+	// form one implicit transaction: a SET in it is undone if a later
+	// statement fails, SET LOCAL lasts to the end of the message, and SET
+	// TRANSACTION applies to it.
+	return s.sql.State() == sqldriver.SessionIdle && (catalogSQL || notifyOp || sessionChange), nil
 }
 
 func (s *session) destroyUnnamed() {
@@ -2334,9 +2344,7 @@ func (s *session) prepare(
 		if err != nil {
 			return nil, s.backendError(err, text)
 		}
-		p.txOptions = sqldriver.TxOptions{
-			ReadOnly: mode.readOnly, Isolation: mode.isolation,
-		}
+		p.txMode = mode
 		switch kind {
 		case kindBegin:
 			p.tag = "BEGIN"
@@ -2397,6 +2405,9 @@ func (s *session) prepare(
 			}
 		}
 		p.set, p.tag = cmd, "SET"
+		if kind == kindReset {
+			p.tag = "RESET"
+		}
 		return p, nil
 
 	case kindShow:
@@ -2836,28 +2847,29 @@ func isTransactionShowParameter(name string) bool {
 
 // showResult builds the one-row, one-column result SHOW returns.
 func (s *session) showResult(name string) (*fixedResult, error) {
+	// Outside a block each statement is a transaction of its own, begun
+	// with the session's default modes, so those are what SHOW reports.
 	inBlock := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
 	if strings.EqualFold(name, "transaction_read_only") {
-		value := "off"
-		if inBlock && s.transactionReadOnly {
-			value = "on"
+		on := s.boolParam("default_transaction_read_only")
+		if inBlock {
+			on = s.transactionReadOnly
 		}
-		return &fixedResult{cols: textCols("transaction_read_only"), rows: [][]*string{{strPtr(value)}}, tag: "SHOW"}, nil
+		return &fixedResult{cols: textCols("transaction_read_only"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
 	if strings.EqualFold(name, "transaction_deferrable") {
-		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr("off")}}, tag: "SHOW"}, nil
+		on := s.boolParam("default_transaction_deferrable")
+		if inBlock {
+			on = s.transactionDeferrable
+		}
+		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
 	if strings.EqualFold(name, "transaction_isolation") {
-		value := "read committed"
-		if s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
-			switch s.transactionIsolation {
-			case sqldriver.IsolationRepeatableRead:
-				value = "repeatable read"
-			case sqldriver.IsolationSerializable:
-				value = "serializable"
-			}
+		level, uncommitted, _ := parseIsolationName(s.params["default_transaction_isolation"])
+		if inBlock {
+			level, uncommitted = s.transactionIsolation, s.transactionUncommitted
 		}
-		return &fixedResult{cols: textCols("transaction_isolation"), rows: [][]*string{{strPtr(value)}}, tag: "SHOW"}, nil
+		return &fixedResult{cols: textCols("transaction_isolation"), rows: [][]*string{{strPtr(isolationName(level, uncommitted))}}, tag: "SHOW"}, nil
 	}
 	if strings.EqualFold(name, "ALL") {
 		result := &fixedResult{
@@ -2954,7 +2966,7 @@ func (s *session) execute(p *portal, limit int32) error {
 	case stmt.kind == kindDiscard:
 		if s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
 			return newError(sqlstateActiveSQLTransaction,
-				"DISCARD ALL cannot run inside a transaction")
+				"DISCARD ALL cannot run inside a transaction block")
 		}
 		// DISCARD is honoured rather than ignored, because everything it names
 		// that exists here really is discardable: the prepared statements and
@@ -3047,27 +3059,25 @@ func (s *session) executeTransaction(stmt *prepared) error {
 	tag := stmt.tag
 	switch stmt.kind {
 	case kindBegin:
-		txOpts := stmt.txOptions
+		mode, defaults := stmt.txMode, s.defaultTransactionMode()
+		txOpts := sqldriver.TxOptions{ReadOnly: mode.readOnly, Isolation: mode.isolation}
+		uncommitted := mode.uncommitted
 		if txOpts.Isolation == sqldriver.IsolationDefault {
-			switch strings.ToLower(strings.TrimSpace(strings.Trim(s.params["default_transaction_isolation"], "'\""))) {
-			case "repeatable read":
-				txOpts.Isolation = sqldriver.IsolationRepeatableRead
-			case "serializable":
-				txOpts.Isolation = sqldriver.IsolationSerializable
-			case "read committed":
-				txOpts.Isolation = sqldriver.IsolationReadCommitted
-			}
+			txOpts.Isolation, uncommitted = defaults.isolation, defaults.uncommitted
 		}
-		if !txOpts.ReadOnly {
-			switch strings.ToLower(strings.TrimSpace(strings.Trim(s.params["default_transaction_read_only"], "'\""))) {
-			case "on", "true", "1", "yes":
-				txOpts.ReadOnly = true
-			}
+		if !mode.accessSet {
+			txOpts.ReadOnly = defaults.readOnly
+		}
+		deferrable := mode.deferrable
+		if !mode.deferrableSet {
+			deferrable = defaults.deferrable
 		}
 		err = s.sql.Begin(s.operationContext(), txOpts)
 		if err == nil {
 			s.transactionIsolation = txOpts.Isolation
+			s.transactionUncommitted = uncommitted
 			s.transactionReadOnly = txOpts.ReadOnly
+			s.transactionDeferrable = deferrable
 			s.transactionUsed = false
 			s.beginBlockClock()
 		}
@@ -4499,6 +4509,14 @@ func (s *session) applySet(cmd setCommand) error {
 		return err
 	}
 	canonical, p := setting.name, setting.p
+	if cmd.args > 1 && (p.setting == nil || p.setting.Flags&settings.FlagListInput == 0) {
+		if cmd.local && !inTx {
+			s.w.noticeResponse("WARNING", sqlstateNoActiveTransaction,
+				"SET LOCAL can only be used in transaction blocks")
+		}
+		return newError(sqlstateInvalidParameterValue,
+			fmt.Sprintf("SET %s takes only one argument", canonical))
+	}
 	if cmd.local && !inTx {
 		// PostgreSQL warns and changes nothing: a SET LOCAL outside a block
 		// would last only to the end of its own implicit transaction.
@@ -4648,10 +4666,23 @@ func (s *session) syncTransactionReadPolicy() {
 	}
 }
 
+// txParamUndo is one journaled parameter change: the value before it and
+// whether, and with what value, SET LOCAL had saved the parameter.
+type txParamUndo struct {
+	name      string
+	prev      string
+	local     bool
+	localPrev string
+}
+
 func (s *session) saveTxParam(name string, inTx, local bool) {
 	if !inTx {
 		return
 	}
+	localPrev, hadLocal := s.txLocalParams[name]
+	s.txParamUndo = append(s.txParamUndo, txParamUndo{
+		name: name, prev: s.params[name], local: hadLocal, localPrev: localPrev,
+	})
 	if s.txSavedParams == nil {
 		s.txSavedParams = make(map[string]string)
 	}
@@ -4686,6 +4717,35 @@ func (s *session) restoreTxParams(rollback bool) {
 	}
 	clear(s.txSavedParams)
 	clear(s.txLocalParams)
+	clear(s.txParamUndo)
+	s.txParamUndo = s.txParamUndo[:0]
+}
+
+// rollbackTxParams reverts, newest first, every parameter change journaled
+// after mark: ROLLBACK TO undoes the SET, SET LOCAL and set_config calls made
+// since its savepoint, as PostgreSQL does, and reports each restored value a
+// client caches. A placeholder the savepoint created stays, reading empty.
+func (s *session) rollbackTxParams(mark int) {
+	for i := len(s.txParamUndo) - 1; i >= mark; i-- {
+		undo := s.txParamUndo[i]
+		p, ok := parameters[undo.name]
+		if !ok {
+			p = customParameter
+		}
+		s.setParameter(undo.name, p, undo.prev)
+		if undo.local {
+			if s.txLocalParams == nil {
+				s.txLocalParams = make(map[string]string)
+			}
+			s.txLocalParams[undo.name] = undo.localPrev
+		} else {
+			delete(s.txLocalParams, undo.name)
+		}
+	}
+	if mark < len(s.txParamUndo) {
+		clear(s.txParamUndo[mark:])
+		s.txParamUndo = s.txParamUndo[:mark]
+	}
 }
 
 func (s *session) setParameter(name string, p *parameter, value string) {
@@ -4811,14 +4871,13 @@ func cancelPortal(p *portal) {
 func (s *session) applySetTransaction(cmd *setTransaction) error {
 	if cmd.session {
 		if cmd.isolation {
-			value := "read committed"
-			switch cmd.mode.isolation {
-			case sqldriver.IsolationRepeatableRead:
-				value = "repeatable read"
-			case sqldriver.IsolationSerializable:
-				value = "serializable"
-			}
+			value := isolationName(cmd.mode.isolation, cmd.mode.uncommitted)
 			if err := s.applySet(setCommand{name: "default_transaction_isolation", value: value}); err != nil {
+				return err
+			}
+		}
+		if cmd.mode.deferrableSet {
+			if err := s.applySet(setCommand{name: "default_transaction_deferrable", value: boolSetting(cmd.mode.deferrable)}); err != nil {
 				return err
 			}
 		}
@@ -4849,7 +4908,7 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 		return nil
 	}
 	subtransaction := len(s.txNotifySavepoints) > 0
-	if cmd.isolation && (cmd.mode.uncommitted || cmd.mode.isolation != s.transactionIsolation) {
+	if cmd.isolation && (cmd.mode.uncommitted != s.transactionUncommitted || cmd.mode.isolation != s.transactionIsolation) {
 		if s.transactionUsed {
 			return newError(sqlstateActiveSQLTransaction,
 				"SET TRANSACTION ISOLATION LEVEL must be called before any query")
@@ -4869,7 +4928,10 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 				"transaction read-write mode must be set before any query")
 		}
 	}
-	if cmd.mode.deferrable {
+	if cmd.mode.deferrableSet {
+		// PostgreSQL's check_transaction_deferrable refuses any change of
+		// the mode, even to the value already in force, once the block has
+		// a snapshot or inside a subtransaction.
 		if subtransaction {
 			return newError(sqlstateActiveSQLTransaction,
 				"SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction")
@@ -4879,8 +4941,14 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 				"SET TRANSACTION [NOT] DEFERRABLE must be called before any query")
 		}
 	}
-	if err := refuseUnprovidedModes(cmd.mode); err != nil {
-		return err
+	labels := [2]bool{s.transactionUncommitted, s.transactionDeferrable}
+	if cmd.mode.deferrableSet {
+		s.transactionDeferrable = cmd.mode.deferrable
+	}
+	if cmd.isolation {
+		// READ UNCOMMITTED and READ COMMITTED run alike, so only the label
+		// changes between them.
+		s.transactionUncommitted = cmd.mode.uncommitted
 	}
 	previous := sqldriver.TxOptions{Isolation: s.transactionIsolation, ReadOnly: s.transactionReadOnly}
 	next := previous
@@ -4900,15 +4968,49 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 	}
 	ctx := s.operationContext()
 	if err := s.sql.Rollback(ctx); err != nil {
+		s.transactionUncommitted, s.transactionDeferrable = labels[0], labels[1]
 		return asPGError(err)
 	}
 	if err := s.sql.Begin(ctx, next); err != nil {
+		s.transactionUncommitted, s.transactionDeferrable = labels[0], labels[1]
 		if restoreErr := s.sql.Begin(ctx, previous); restoreErr != nil {
 			return asPGError(errors.Join(err, restoreErr))
 		}
 		return asPGError(err)
 	}
 	s.transactionIsolation, s.transactionReadOnly = next.Isolation, next.ReadOnly
+	return nil
+}
+
+// defaultTransactionMode is the mode a transaction gets from the session's
+// default_transaction_isolation, _read_only and _deferrable.
+func (s *session) defaultTransactionMode() transactionMode {
+	level, uncommitted, _ := parseIsolationName(s.params["default_transaction_isolation"])
+	if level == sqldriver.IsolationDefault {
+		level = sqldriver.IsolationReadCommitted
+	}
+	return transactionMode{
+		isolation:     level,
+		uncommitted:   uncommitted,
+		readOnly:      s.boolParam("default_transaction_read_only"),
+		deferrableSet: true,
+		deferrable:    s.boolParam("default_transaction_deferrable"),
+	}
+}
+
+// beginImplicitTransaction opens the implicit transaction around a Query
+// message or an extended-protocol batch, with the session's default modes
+// as PostgreSQL gives every transaction BEGIN does not describe.
+func (s *session) beginImplicitTransaction() error {
+	mode := s.defaultTransactionMode()
+	if err := s.sql.Begin(s.operationContext(), sqldriver.TxOptions{Isolation: mode.isolation, ReadOnly: mode.readOnly}); err != nil {
+		return err
+	}
+	s.transactionIsolation = mode.isolation
+	s.transactionUncommitted = mode.uncommitted
+	s.transactionReadOnly = mode.readOnly
+	s.transactionDeferrable = mode.deferrable
+	s.transactionUsed = false
 	return nil
 }
 

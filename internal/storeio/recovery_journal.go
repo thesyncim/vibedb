@@ -89,19 +89,12 @@ const (
 	// RecoveryJournalMaxCapacityBytes is the authoritative upper bound for the
 	// ordinary record region and any individual record read by recovery. The maximum
 	// transaction profile stores a 16 MiB command, 15,104 exact intent rows
-	// (256 per relation) whose ordered storage keys reach the 256-byte store
-	// key bound, relation/control/manifest framing, and 15,182 entry headers. The cross-
+	// (256 per relation), each under an ordered storage key of up to 256 bytes,
+	// relation/control/manifest framing, and 15,182 entry headers. The cross-
 	// package profile test derives this exact sector count from the codecs.
 	// Individual owners still seal only their configured document budget;
 	// this hard parsing ceiling is not the default allocation size.
 	RecoveryJournalMaxCapacityBytes = uint64(51563) * RecoveryJournalMinSectorSize
-
-	// recoveryJournalExtendedImageCapacityBytes is the record-region capacity
-	// above which an adaptive journal must carry recoveryJournalFlagExtendedImage.
-	// It is an on-disk grammar threshold frozen at the original 45,043-sector
-	// ordinary ceiling, so restore journals extended before that ceiling rose
-	// keep decoding with exactly the flag they were written with.
-	recoveryJournalExtendedImageCapacityBytes = uint64(45043) * RecoveryJournalMinSectorSize
 
 	// ReplicaJournalMaxBytes bounds the cumulative records in a translated
 	// restore file. The packed offset tag uses bit 63, so the complete file
@@ -727,7 +720,7 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 	}
 	if h.AdaptiveCapacity {
 		flags |= recoveryJournalFlagAdaptiveCapacity
-		if h.Capacity > recoveryJournalExtendedImageCapacityBytes {
+		if h.Capacity > RecoveryJournalMaxCapacityBytes {
 			flags |= recoveryJournalFlagExtendedImage
 		}
 	}
@@ -781,7 +774,7 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	const allowed = recoveryJournalFlagSealedCapacity | recoveryJournalFlagPortableCapacity |
 		recoveryJournalFlagAdaptiveCapacity | recoveryJournalFlagImageProof | recoveryJournalFlagExtendedImage
 	extended := flags&recoveryJournalFlagExtendedImage != 0
-	if flags&^allowed != 0 || extended != (h.Capacity > recoveryJournalExtendedImageCapacityBytes) {
+	if flags&^allowed != 0 || extended != (h.Capacity > RecoveryJournalMaxCapacityBytes) {
 		return RecoveryJournalHeader{}, fmt.Errorf("%w: header flags", ErrRecoveryJournalCorrupt)
 	}
 	h.SealedCapacity = flags&recoveryJournalFlagSealedCapacity != 0

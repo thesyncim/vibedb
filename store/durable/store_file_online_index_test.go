@@ -974,8 +974,10 @@ func TestOnlineCreateIndexFreeSetFoldAfterLoad(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("CreateIndex(idx_b) during forced fold: %v", err)
 			}
-			if newGen := collection.Generation(); newGen != oldGen+1 {
-				t.Fatalf("expected one CreateIndex generation: oldGen=%d newGen=%d", oldGen, newGen)
+			// A physical build publishes its staging reservation, then the
+			// index; the sweep tears both.
+			if newGen := collection.Generation(); newGen != oldGen+2 {
+				t.Fatalf("expected reservation and publication generations: oldGen=%d newGen=%d", oldGen, newGen)
 			}
 			// The async committer may not have written the CreateIndex root
 			// yet; the sweep tears device commits, so drain it first.

@@ -289,11 +289,11 @@ func (c *conn) declaredTimestampColumnKind(collection, pointer string) sqlast.Ti
 }
 
 // declaredColumnSQLType is the static SQL type of a declared column, for
-// catalog-aware type binding. The engine stores every integer family
-// (SMALLINT, INTEGER, BIGINT, SERIAL) as one exact integer domain of
-// unbounded width (sqlast.SQLTypeInteger).
-// FLOAT, REAL, DOUBLE PRECISION, and NUMBER columns are float8; NUMERIC and
-// DECIMAL are numeric.
+// catalog-aware type binding. SMALLINT, INTEGER and BIGINT (and their
+// SERIAL forms) are int2, int4 and int8, recorded in the column's SQLType;
+// an integer column declared without a SQL width (a table-schema file) is
+// int8. FLOAT, REAL, DOUBLE PRECISION, and NUMBER columns are float8;
+// NUMERIC and DECIMAL are numeric.
 func (c *conn) declaredColumnSQLType(collection, pointer string) sqlast.SQLType {
 	field := c.declaredSchemaField(collection, pointer)
 	if field == nil {
@@ -318,7 +318,7 @@ func columnSQLType(sqlType string, exactNumeric bool, types sqlast.JSONType) sql
 	}
 	switch types &^ sqlast.TypeNull {
 	case sqlast.TypeInteger:
-		return sqlast.SQLTypeInteger
+		return sqlast.SQLTypeInt8
 	case sqlast.TypeNumber:
 		return sqlast.SQLTypeFloat8
 	case sqlast.TypeBool:
@@ -342,6 +342,12 @@ func (c *conn) ResolveColumnType(table string, segments []sqlast.Segment) sqlast
 // of the specialized type names the catalog records verbatim.
 func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
 	switch kind, _ := classifyTypedSQLType(sqlType); kind {
+	case typedInt2:
+		return sqlast.SQLTypeInt2
+	case typedInt4:
+		return sqlast.SQLTypeInt4
+	case typedInt8:
+		return sqlast.SQLTypeInt8
 	case typedTimestamp:
 		return sqlast.SQLTypeTimestamp
 	case typedTimestampTZ:

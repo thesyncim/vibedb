@@ -107,8 +107,8 @@ const (
 	rowLockFlagHasPriorLocks     = uint8(1 << 0)
 	rowLockResultFlagOwnerActive = uint8(1 << 0)
 
-	rowLockRequestHeaderBytes = 1 + 1 + 1 + 1 + 1 + 16 + 8 + 4 + 4 + 2 // 39 bytes
-	rowLockResultHeaderBytes  = 1 + 8 + 2 + 2 + 2                      // 15 bytes
+	rowLockRequestHeaderBytes = 1 + 1 + 1 + 1 + 1 + 16 + 8 + 8 + 4 + 4 + 2 // 47 bytes
+	rowLockResultHeaderBytes  = 1 + 8 + 2 + 2 + 2                          // 15 bytes
 
 	// MaxReplicatedRowLockRequestBytes is the exact maximum wire size of an
 	// encoded ReplicatedRowLockRequest payload.
@@ -151,9 +151,14 @@ type ReplicatedRowLockKey struct {
 
 // ReplicatedRowLockRequest is the canonical wire payload for ReplicatedRowLock (Op-18).
 type ReplicatedRowLockRequest struct {
-	Action        RowLockAction
-	OwnerID       RowLockOwnerID
-	OwnerTS       uint64
+	Action  RowLockAction
+	OwnerID RowLockOwnerID
+	OwnerTS uint64
+	// OwnerTag is an opaque 8-byte tag the owner's gateway attaches to its
+	// locks. A refusal names the blocking holder with its tag, so the
+	// holder's own gateway can recognize a transaction of its own and settle
+	// it inline (an idle-expired holder) without any reverse lookup.
+	OwnerTag      uint64
 	Strength      RowLockStrength
 	WaitMode      RowLockWaitMode
 	HasPriorLocks bool
@@ -254,6 +259,7 @@ func AppendReplicatedRowLockRequest(dst []byte, req ReplicatedRowLockRequest) ([
 	)
 	dst = append(dst, req.OwnerID[:]...)
 	dst = binary.BigEndian.AppendUint64(dst, req.OwnerTS)
+	dst = binary.BigEndian.AppendUint64(dst, req.OwnerTag)
 	dst = binary.BigEndian.AppendUint32(dst, req.LeaseTTLMs)
 	dst = binary.BigEndian.AppendUint32(dst, req.WaitTimeoutMs)
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(req.Keys)))
@@ -291,9 +297,10 @@ func OpenReplicatedRowLockRequestInto(src []byte, keyBuf []ReplicatedRowLockKey)
 	req.WaitMode = RowLockWaitMode(src[4])
 	copy(req.OwnerID[:], src[5:21])
 	req.OwnerTS = binary.BigEndian.Uint64(src[21:29])
-	req.LeaseTTLMs = binary.BigEndian.Uint32(src[29:33])
-	req.WaitTimeoutMs = binary.BigEndian.Uint32(src[33:37])
-	keyCount := int(binary.BigEndian.Uint16(src[37:39]))
+	req.OwnerTag = binary.BigEndian.Uint64(src[29:37])
+	req.LeaseTTLMs = binary.BigEndian.Uint32(src[37:41])
+	req.WaitTimeoutMs = binary.BigEndian.Uint32(src[41:45])
+	keyCount := int(binary.BigEndian.Uint16(src[45:47]))
 	if keyCount > MaxReplicatedRowLockKeys {
 		return ReplicatedRowLockRequest{}, ErrRowLockInvalid
 	}
@@ -485,6 +492,7 @@ type ownerLockRef struct {
 type rowLockOwnerState struct {
 	id        RowLockOwnerID
 	ts        uint64
+	tag       uint64
 	expiresAt time.Time
 	locks     []ownerLockRef
 }
@@ -1116,6 +1124,53 @@ func setBitmapBit(bitmap []byte, idx int) {
 }
 
 // Acquire acquires row locks for req on (group, term).
+// RowLockConflictError is a refused acquire (ErrRowLocked or
+// ErrRowLockDeadlock) that names one holder blocking it: the exclusive
+// holder, or else the first shared holder other than the requester. The
+// refusal wire carries Holder and HolderTag so the waiter can settle that
+// transaction directly. Errors.Is matches the wrapped refusal.
+type RowLockConflictError struct {
+	Holder    RowLockOwnerID
+	HolderTag uint64
+	Err       error
+}
+
+func (e *RowLockConflictError) Error() string { return e.Err.Error() }
+func (e *RowLockConflictError) Unwrap() error { return e.Err }
+
+// RowLockConflictHolder returns the holder a refused acquire named.
+func RowLockConflictHolder(err error) (RowLockOwnerID, uint64, bool) {
+	var conflict *RowLockConflictError
+	if errors.As(err, &conflict) && conflict.Holder != (RowLockOwnerID{}) {
+		return conflict.Holder, conflict.HolderTag, true
+	}
+	return RowLockOwnerID{}, 0, false
+}
+
+// conflictLocked builds the refusal for a conflict on slot. gt.mu is held.
+func (gt *groupLockTable) conflictLocked(slot *rowLockSlot, requester RowLockOwnerID, refusal error) error {
+	holder := slot.exclusive
+	if holder == requester {
+		holder = RowLockOwnerID{}
+	}
+	if holder == (RowLockOwnerID{}) {
+		for i := range slot.shared {
+			if slot.shared[i].owner != requester {
+				holder = slot.shared[i].owner
+				break
+			}
+		}
+	}
+	if holder == (RowLockOwnerID{}) {
+		return refusal
+	}
+	var tag uint64
+	if st := gt.owners[holder]; st != nil {
+		tag = st.tag
+	}
+	return &RowLockConflictError{Holder: holder, HolderTag: tag, Err: refusal}
+}
+
 func (m *RowLockManager) Acquire(
 	ctx context.Context,
 	group raftmember.GroupKey,
@@ -1145,6 +1200,7 @@ func (m *RowLockManager) Acquire(
 
 	gt := m.getOrCreateGroup(group, term)
 
+	waitExpired := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return ReplicatedRowLockResultValue{}, err
@@ -1183,6 +1239,7 @@ func (m *RowLockManager) Acquire(
 					owner = &rowLockOwnerState{
 						id:        req.OwnerID,
 						ts:        req.OwnerTS,
+						tag:       req.OwnerTag,
 						expiresAt: now.Add(leaseTTL),
 					}
 					gt.owners[req.OwnerID] = owner
@@ -1268,6 +1325,7 @@ func (m *RowLockManager) Acquire(
 				owner = &rowLockOwnerState{
 					id:        req.OwnerID,
 					ts:        req.OwnerTS,
+					tag:       req.OwnerTag,
 					expiresAt: now.Add(leaseTTL),
 				}
 				gt.owners[req.OwnerID] = owner
@@ -1296,22 +1354,26 @@ func (m *RowLockManager) Acquire(
 
 		// Conflict found.
 		if req.WaitMode == RowLockWaitNoWait {
+			err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLocked)
 			gt.mu.Unlock()
-			return ReplicatedRowLockResultValue{}, ErrRowLocked
+			return ReplicatedRowLockResultValue{}, err
 		}
 		if gt.wouldCycleLocked(req.OwnerID, conflictSlot, req.Strength) {
+			err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
 			gt.mu.Unlock()
-			return ReplicatedRowLockResultValue{}, ErrRowLockDeadlock
+			return ReplicatedRowLockResultValue{}, err
 		}
 		if req.HasPriorLocks || gt.ownerHasLocksLocked(req.OwnerID) {
 			if gt.waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, conflictSlot) {
+				err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
 				gt.mu.Unlock()
-				return ReplicatedRowLockResultValue{}, ErrRowLockDeadlock
+				return ReplicatedRowLockResultValue{}, err
 			}
 		}
-		if !waitDeadline.IsZero() && !now.Before(waitDeadline) {
+		if waitExpired || !waitDeadline.IsZero() && !now.Before(waitDeadline) {
+			err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLocked)
 			gt.mu.Unlock()
-			return ReplicatedRowLockResultValue{}, ErrRowLocked
+			return ReplicatedRowLockResultValue{}, err
 		}
 
 		gt.setWaitingOnLocked(req.OwnerID, conflictSlot, req.Strength)
@@ -1332,9 +1394,9 @@ func (m *RowLockManager) Acquire(
 		if ctxErr != nil {
 			return ReplicatedRowLockResultValue{}, ctxErr
 		}
-		if timedOut {
-			return ReplicatedRowLockResultValue{}, ErrRowLocked
-		}
+		// Past the wait deadline, the next pass acquires if the keys are
+		// free and otherwise refuses, naming the holder.
+		waitExpired = waitExpired || timedOut
 	}
 }
 

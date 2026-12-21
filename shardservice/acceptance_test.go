@@ -350,9 +350,8 @@ func TestAcceptanceResourceLimits(t *testing.T) {
 // re-parses the text locally.
 func TestAcceptanceNoSerializedPlan(t *testing.T) {
 	// (1) The request type carries SQL text, typed params, ownership, optional
-	// byte-native storage access envelopes, session-position coordinates, the
-	// gateway statement's SQL clock (two timestamps), and execution bounds — no
-	// serialized plan-shaped field.
+	// byte-native storage access envelopes, session-position coordinates, and
+	// execution bounds — no serialized plan-shaped field.
 	reqFields := structFieldNames(reflect.TypeOf(ShardRequest{}))
 	assertFieldSet(t, "ShardRequest", reqFields, map[string]bool{
 		"Authority": true, "Cursor": true, "Extensions": true,
@@ -369,6 +368,8 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		"RowBatch": true, "Exchange": true,
 		"Transaction": true,
 		"FTSStats":    true, "FTSGlobalScore": true,
+		// The statement's transaction and statement instants, which now()
+		// and statement_timestamp() report on the shard.
 		"SQLClock": true,
 	})
 	assertNoPlanField(t, "ShardRequest", reqFields)

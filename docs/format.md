@@ -125,7 +125,7 @@ The slot number alone tells you nothing about recency.
 | 24–40 | u64 generation and its u64 complement |
 | 40–48 | u64 logical file end |
 | 48–96 | Reserved space with the 16-byte store ID at 72–88 |
-| 96–608 | [State root](../internal/storeio/state_root.go), including row count, primary and exact-index references, journal identity and migration state |
+| 96–608 | [State root](../internal/storeio/state_root.go), including row count, primary and exact-index references, journal identity, migration state and an online index build's staging region |
 | 608–4088 | Inline free-space changes and zero fill |
 | 4088–4096 | Checksum pair over bytes 0–4088 |
 
@@ -269,6 +269,15 @@ To walk the payload, start at byte 40.
    16-byte header containing u32 row count, u16 variable position count,
    two reserved bytes, u32 template length and u32 combined stream
    length. The template precedes its streams.
+6. If flag bit 1 is set, every row has a version stamp, and a stamp
+   section ends the payload. It starts with a 16-byte header: i64 base
+   wall time, i32 base logical counter, u8 wall width, u8 logical width
+   and two zero bytes. Then come one wall delta per row of wall width
+   bits, rounded up to whole bytes, and one logical delta per row of
+   logical width bits, also rounded up. Bits are packed low bit first.
+   A row's stamp is the base plus its deltas. A leaf whose rows were all
+   written by one entry stores only the header. No other leaf class
+   stores stamps, and a writer refuses to put a stamped row into one.
 
 ### Read a columnar leaf
 
@@ -386,12 +395,11 @@ in format compatibility checks.
 | 4 | Adaptive redo journal only. Cannot combine with sealed capacity. |
 
 Flag 16 marks an adaptive restore journal whose record region exceeds
-45,043 sectors. It is required above that threshold and invalid below
-or at it. The threshold is frozen at the original ordinary ceiling; the
-ordinary journal limit is now 51,563 sectors. The complete file, including
-both header slots, must fit a signed 64-bit offset. The high bit of a WAL
-entry offset identifies packed blocks. An entry cannot extend past the last
-complete sector. Each record still fits the ordinary journal limit. Restore checks both copies of an
+51,563 sectors. It is required above that threshold and invalid below
+or at it. The complete file, including both header slots, must fit a
+signed 64-bit offset. The high bit of a WAL entry offset identifies packed
+blocks. An entry cannot extend past the last complete sector. Each record
+still fits the ordinary journal limit. Restore checks both copies of an
 extended growth header before resizing. Readers without flag 16 support
 reject extended journals.
 

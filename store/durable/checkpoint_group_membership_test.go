@@ -98,7 +98,7 @@ func TestCheckpointMembershipReopenFallsBackFromTornNewestSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := file.WriteAt([]byte{0xff}, int64(second.Sequence%2)*checkpointMembershipSlotBytes); err != nil {
+	if _, err := file.WriteAt([]byte{0xff}, int64(second.Sequence%2)*checkpointMembershipTestSlotBytes(t, file)); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
@@ -316,17 +316,22 @@ func TestCheckpointMembershipRejectsAuthenticatedNoncanonicalNewest(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, checkpointMembershipSlotBytes)
-	offset := int64(second.Sequence%2) * checkpointMembershipSlotBytes
+	slotBytes := checkpointMembershipTestSlotBytes(t, file)
+	buf := make([]byte, slotBytes)
+	offset := int64(second.Sequence%2) * slotBytes
 	if _, err := file.ReadAt(buf, offset); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
-	buf[14] = 1 // authenticated reserved byte
+	size, ok := checkpointMembershipChecksummed(buf)
+	if !ok {
+		t.Fatal("newest slot does not verify")
+	}
+	buf[checkpointMembershipHeaderBytes-1] = 1 // authenticated reserved byte
 	h := sha256.New()
 	_, _ = h.Write(checkpointMembershipDigestDomain)
-	_, _ = h.Write(buf[:checkpointMembershipChecksumOffset])
-	copy(buf[checkpointMembershipChecksumOffset:], h.Sum(nil))
+	_, _ = h.Write(buf[:size-sha256.Size])
+	copy(buf[size-sha256.Size:size], h.Sum(nil))
 	if _, err := file.WriteAt(buf, offset); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
@@ -338,4 +343,100 @@ func TestCheckpointMembershipRejectsAuthenticatedNoncanonicalNewest(t *testing.T
 		t.Fatalf("authenticated noncanonical newest = %v", err)
 	}
 	_ = first
+}
+
+func checkpointMembershipTestSlotBytes(t *testing.T, file *os.File) int64 {
+	t.Helper()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotBytes, err := checkpointMembershipFileSlotBytes(info.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int64(slotBytes)
+}
+
+// A certificate larger than the file's slots replaces the file with larger
+// ones carrying the newest prior certificate, so the target membership is
+// bounded only by the root vector. Smaller certificates then reuse the larger
+// slots in place.
+func TestCheckpointMembershipCertificateGrowsPastOneSlot(t *testing.T) {
+	dir := t.TempDir()
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	certificate := func(count int, authorization string) checkpointMembershipCertificate {
+		c := checkpointMembershipCertificate{
+			sequence: 1, sourceSequence: 3, applied: 7, txnHighWater: 7, markerEpoch: 1,
+			markerID:      [16]byte{1},
+			source:        sha256.Sum256([]byte("source")),
+			authorization: sha256.Sum256([]byte(authorization)),
+			members:       make([]checkpointMembershipMember, count),
+		}
+		for i := range c.members {
+			name := []byte{byte(i >> 8), byte(i)}
+			c.members[i] = checkpointMembershipMember{
+				nameDigest: sha256.Sum256(name), pathDigest: sha256.Sum256(append(name, 'p')),
+				storeID: [16]byte{byte(i >> 8), byte(i), 1}, journalID: [16]byte{byte(i >> 8), byte(i), 2},
+				generation: uint64(i + 1),
+			}
+		}
+		c.target = checkpointMembershipTargetDigest(c.members)
+		return c
+	}
+	path := filepath.Join(dir, checkpointMembershipFilename)
+	fileSize := func() int64 {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	write := func(c checkpointMembershipCertificate) CheckpointMembershipWitness {
+		witness, err := writeCheckpointMembershipCertificate(log, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := openCheckpointMembershipCertificate(log)
+		if err != nil || got.sequence != witness.Sequence || got.target != c.target || len(got.members) != len(c.members) {
+			t.Fatalf("read back %d members at %d: %v", len(got.members), got.sequence, err)
+		}
+		return witness
+	}
+
+	write(certificate(2, "small"))
+	small := fileSize()
+	if small != 2*checkpointMembershipSlotAlign {
+		t.Fatalf("two-member file is %d bytes", small)
+	}
+	const large = 300
+	if checkpointMembershipCertificateBytes(large) <= 8192 {
+		t.Fatal("test membership fits the former fixed slot")
+	}
+	grown := write(certificate(large, "large"))
+	if grown.Sequence != 2 || fileSize() != 2*int64(checkpointMembershipSlotBytes(checkpointMembershipCertificateBytes(large))) {
+		t.Fatalf("grown sequence %d, file %d bytes", grown.Sequence, fileSize())
+	}
+	if _, err := os.Stat(filepath.Join(dir, checkpointMembershipTempFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replacement left its temporary file: %v", err)
+	}
+	// Both slots verify: the prior certificate moved into the larger file.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	half := len(raw) / 2
+	for slot := range 2 {
+		if _, err := decodeCheckpointMembershipCertificate(raw[slot*half : (slot+1)*half]); err != nil {
+			t.Fatalf("slot %d after growth: %v", slot, err)
+		}
+	}
+	before := fileSize()
+	if third := write(certificate(2, "small again")); third.Sequence != 3 || fileSize() != before {
+		t.Fatalf("smaller certificate sequence %d resized the file to %d bytes", third.Sequence, fileSize())
+	}
 }

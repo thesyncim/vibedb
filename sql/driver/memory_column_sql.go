@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -39,7 +40,11 @@ func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *
 				break
 			}
 		}
-		if field == nil || field.Identity != "" || field.GeneratedExpr != "" || field.DefaultSQL != "" || field.SQLType != "" || field.ExactNumeric {
+		if field == nil || field.Identity != "" || field.GeneratedExpr != "" || field.DefaultSQL != "" || field.ExactNumeric {
+			return nil
+		}
+		width, _ := classifyTypedSQLType(field.SQLType)
+		if field.SQLType != "" && width < typedInt2 {
 			return nil
 		}
 		// Use the schema's name. The INSERT parser arena may be recycled.
@@ -50,6 +55,11 @@ func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *
 			sep = '{'
 		}
 		f.prefix = append(appendJSONString([]byte{sep}, name), ':')
+		f.lo, f.hi = math.MinInt64, math.MaxInt64
+		if width >= typedInt2 {
+			bits := width.integerBits()
+			f.lo, f.hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
+		}
 		maxDoc += len(f.prefix)
 		switch store.SchemaType(field.Types) &^ store.SchemaNull {
 		case store.SchemaInteger:
@@ -140,7 +150,7 @@ func (f *memoryField) encode(op *sqlast.Operand, args []any) (uint64, bool) {
 		return f.text.code(s)
 	}
 	n, ok := columnInt(op, args)
-	return uint64(n<<1) ^ uint64(n>>63), ok
+	return uint64(n<<1) ^ uint64(n>>63), ok && n >= f.lo && n <= f.hi
 }
 
 func (t *tempTable) allowsColumnWrite() bool {

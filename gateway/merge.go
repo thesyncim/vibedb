@@ -733,7 +733,7 @@ func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.C
 func mergeAggregateRows(
 	results []*shardservice.ShardResponse,
 	kinds []sqlast.AggKind,
-	orders []queryengine.ExtremeOrder,
+	orders []aggregateArg,
 	maxBytes uint64,
 ) ([]shardservice.Column, [][]shardservice.Cell, error) {
 	columns, err := validateRowResults(results)
@@ -773,7 +773,7 @@ type groupedAggregateMerger struct {
 
 func newGroupedAggregateMerger(
 	kinds []sqlast.AggKind,
-	orders []queryengine.ExtremeOrder,
+	orders []aggregateArg,
 	groupKeys []int,
 	maxBytes uint64,
 ) (*groupedAggregateMerger, error) {
@@ -793,7 +793,7 @@ func newGroupedAggregateMerger(
 func mergeGroupedAggregateRows(
 	results []*shardservice.ShardResponse,
 	kinds []sqlast.AggKind,
-	orders []queryengine.ExtremeOrder,
+	orders []aggregateArg,
 	groupKeys []int,
 	maxBytes uint64,
 ) ([]shardservice.Column, [][]shardservice.Cell, error) {
