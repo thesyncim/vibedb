@@ -1196,6 +1196,13 @@ func (s *Statement) resolveTimestampKindsMemo(
 			}
 			mark(i, k)
 		}
+		// A MIN or MAX (grouped or windowed) over a timestamp keeps its type.
+		switch schema[i].Representation {
+		case OutputSQLTimestamp:
+			mark(i, sqlast.TimestampTypeNoTZ)
+		case OutputSQLTimestampTZ:
+			mark(i, sqlast.TimestampTypeWithTZ)
+		}
 	}
 	if s.tree == nil || s.setSQL() != nil || s.extAgg != nil {
 		memo[s] = cols

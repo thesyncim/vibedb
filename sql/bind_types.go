@@ -473,6 +473,10 @@ func ScalarType(e *ScalarExpr) SQLType {
 			return arms.t
 		case ScalarNullIf:
 			return ScalarType(e.Left)
+		case ScalarConcat:
+			// Every || this dialect resolves is text || text or
+			// anynonarray || text, both of which return text.
+			return SQLTypeText
 		case ScalarDistinct, ScalarNotDistinct:
 			return SQLTypeBool
 		}
@@ -485,6 +489,22 @@ func ScalarType(e *ScalarExpr) SQLType {
 		return arms.t
 	case ScalarPredicate:
 		return SQLTypeBool
+	case ScalarFunc:
+		return funcType(e.Value.Text)
+	}
+	return SQLTypeUnknown
+}
+
+// funcType is the result type of the built-in string functions whose
+// PostgreSQL result is text whatever their arguments. Every other function
+// is left unknown here.
+func funcType(name string) SQLType {
+	switch name {
+	case "lower", "upper", "initcap", "btrim", "trim", "ltrim", "rtrim",
+		"lpad", "rpad", "left", "right", "substr", "substring", "replace",
+		"repeat", "reverse", "translate", "split_part", "regexp_replace",
+		"regexp_substr", "concat", "concat_ws", "md5", "chr", "to_char":
+		return SQLTypeText
 	}
 	return SQLTypeUnknown
 }

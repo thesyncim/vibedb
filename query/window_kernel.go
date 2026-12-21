@@ -3129,8 +3129,9 @@ func (e *windowExecutor) walkExtreme(
 						comparison = -comparison
 					}
 					// An equal earlier value leaves too: PostgreSQL keeps
-					// the later of two equal inputs.
-					if comparison < 0 {
+					// the later of two equal inputs. DISTINCT keeps the
+					// first of each equal group, so the earlier one stays.
+					if comparison < 0 || comparison == 0 && function.distinct {
 						break
 					}
 					e.deque = e.deque[:len(e.deque)-1]
@@ -3293,8 +3294,9 @@ func (e *windowExecutor) chooseWindowExtreme(
 		comparison = -comparison
 	}
 	// Of two equal values the later frame position wins, as PostgreSQL's
-	// smaller/larger transition keeps the later input.
-	if comparison < 0 || comparison == 0 && left > right {
+	// smaller/larger transition keeps the later input; DISTINCT keeps the
+	// first of each equal group.
+	if comparison < 0 || comparison == 0 && (left > right) != function.distinct {
 		return left
 	}
 	return right
