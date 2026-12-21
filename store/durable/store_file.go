@@ -685,6 +685,11 @@ type Table struct {
 	// walBackedRetiredBaseline is the reclaimer's cumulative retired bytes
 	// at this member's last WAL-backed checkpoint; see walBackedBudgetExceeded.
 	walBackedRetiredBaseline atomic.Uint64
+	// neverDurableReclaimedBytes is the cumulative length of retired extents
+	// extractNeverDurableRetirements handed straight back to the allocator.
+	// Their writes never reached the device, so no root fences them and they
+	// are not superseded space; walBackedSupersededBytes subtracts them.
+	neverDurableReclaimedBytes atomic.Uint64
 	// walBackedSupersededBeforeUpdate and walBackedSupersededPerUpdate are
 	// owned by the WAL-backed group update path (under the group mutex): the
 	// superseded bytes when the current update began, and a decaying peak of

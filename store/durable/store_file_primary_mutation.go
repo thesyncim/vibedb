@@ -3648,6 +3648,11 @@ func (c *Table) extractNeverDurableRetirements(start int) {
 		c.retirementAbsorbed[:start],
 		c.retirementAbsorbed[start:],
 	)
+	var reclaimed uint64
+	for _, extent := range c.retirementAbsorbed[start:] {
+		reclaimed += extent.Length
+	}
+	c.neverDurableReclaimedBytes.Add(reclaimed)
 }
 
 // neverDurableRetirementOutput caps the optimization by both its fixed scratch
@@ -3667,7 +3672,14 @@ func (c *Table) neverDurableRetirementOutput() []storeio.FreeExtent {
 	// process has already published a newer in-memory root. Keep the
 	// never-durable fast path disabled across that interval: the ordinary
 	// generation fence must see every candidate until both banks advance.
-	if exactFloor := c.exactRootRecoveryFloor.Load(); exactFloor != 0 {
+	//
+	// A WAL-backed group member is the exception. Its banks name only roots
+	// the member flushed before the root vector was written, and a candidate
+	// is extracted only when the committer proves its write was never handed
+	// to the worker (see PublishInlineRetiring). No bank can reference such an
+	// extent, so it is reusable as soon as readers allow, without waiting for
+	// the next checkpoint to advance the floor.
+	if exactFloor := c.exactRootRecoveryFloor.Load(); exactFloor != 0 && !c.HasWALBackedCheckpointGroup() {
 		current := c.visibleLogicalViewNoError().generation
 		if exactFloor <= current {
 			return c.retirementAbsorbed[:used:used]
