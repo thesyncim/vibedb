@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -985,7 +986,15 @@ func TestPublisherResumeMetadataScratch(t *testing.T) {
 	}
 	// Valid JSON whitespace spans the normal read block. The saved checksum
 	// must remain independent of the manifest and blob path workspace.
-	data := append(bytes.Repeat([]byte(" "), 70<<10), raw[:len(raw)-sha256.Size]...)
+	var old publisherState
+	if !old.decode(raw[:len(raw)-sha256.Size]) {
+		t.Fatal("binary checkpoint")
+	}
+	legacy, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := append(bytes.Repeat([]byte(" "), 70<<10), legacy...)
 	key := sha256.Sum256(data)
 	if err = os.WriteFile(path, append(data, key[:]...), 0600); err != nil {
 		t.Fatal(err)
@@ -1052,6 +1061,20 @@ func BenchmarkPublisherExplicitCheckpoint(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+	raw, err := os.ReadFile(filepath.Join(c.root, publisherCheckpoint))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var saved publisherState
+	if !saved.decode(raw[:len(raw)-sha256.Size]) {
+		b.Fatal("invalid checkpoint")
+	}
+	legacy, err := json.Marshal(saved)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportMetric(float64(len(raw)), "bytes/checkpoint")
+	b.ReportMetric(float64(len(legacy)+sha256.Size), "bytes/legacy")
 }
 
 func TestPublisherResumeProcessLossRepeatedCheckpoint(t *testing.T) {

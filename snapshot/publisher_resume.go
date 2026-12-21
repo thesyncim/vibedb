@@ -16,6 +16,28 @@ import (
 )
 
 const publisherCheckpoint = ".publisher-v1"
+const publisherBinary = "VPC2"
+
+func (s *publisherState) decode(raw []byte) bool {
+	if len(raw) < 4 || string(raw[:4]) != publisherBinary {
+		return json.Unmarshal(raw, s) == nil
+	}
+	if len(raw) < 6 || raw[4] > 1 {
+		return false
+	}
+	s.Explicit = raw[4] == 1
+	n := int(raw[5])
+	if n > positionSize || len(raw) < 6+n {
+		return false
+	}
+	var err error
+	s.Position, err = ParsePosition(string(raw[6 : 6+n]))
+	if err != nil {
+		return false
+	}
+	s.Cut, err = driver.DecodeJournalResume(raw[6+n:])
+	return err == nil
+}
 
 // Separate startup retention from live ownership. The source index is
 // shared by checkpoints of one seed. Live handoff still needs the exact
@@ -57,7 +79,16 @@ func (c *Cursor) checkpoint(ctx context.Context, explicit bool) error {
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(publisherState{Position: c.log.pos, Cut: cut, Explicit: explicit})
+	block := imageblock.Borrow()
+	defer block.Release()
+	raw := append(block[:0], publisherBinary...)
+	raw = append(raw, 0, 0)
+	if explicit {
+		raw[4] = 1
+	}
+	raw = c.log.pos.appendTo(raw)
+	raw[5] = byte(len(raw) - 6)
+	raw, err = c.tail.AppendResume(raw, &cut)
 	if err != nil {
 		return err
 	}
@@ -88,7 +119,7 @@ func (c *Cursor) readPublisherState(saved *publisherState) ([32]byte, bool) {
 	}
 	n := len(raw) - sha256.Size
 	key := [32]byte(raw[n:])
-	if sha256.Sum256(raw[:n]) != key || json.Unmarshal(raw[:n], saved) != nil {
+	if sha256.Sum256(raw[:n]) != key || !saved.decode(raw[:n]) {
 		return [32]byte{}, false
 	}
 	id := saved.Position.Base

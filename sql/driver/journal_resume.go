@@ -376,6 +376,10 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 	}
 	p.MarkerDigest = digest
 	c.marker = p.Marker
+	var saved []resumeMember
+	if !restore {
+		saved = make([]resumeMember, len(c.members))
+	}
 	for i := range c.members {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -456,8 +460,8 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		} else {
 			old.Digest = sum
 			m.image.split.Anchor(src, sum)
-			saved := old
-			p.Tables[m.file] = &saved
+			saved[i] = old
+			p.Tables[m.file] = &saved[i]
 		}
 	}
 	return nil

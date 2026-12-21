@@ -416,6 +416,38 @@ chain through the last accepted atomic record. The publisher can verify
 by extending its saved chain to that point. This field lives only in
 the checkpoint and requires no new journal flag.
 
+### Local publisher checkpoint
+
+The filename remains `.publisher-v1`. New writers use the binary layout
+below. Readers also accept checksummed JSON checkpoints from earlier
+builds. Older builds may need to seed again after downgrade. A checkpoint
+is at most 4 MiB including the trailing SHA-256 of all preceding bytes.
+Check the checksum before decoding. Integers are little-endian.
+
+| Field | Encoding |
+| --- | --- |
+| Magic and flags | ASCII `VPC2`, then one byte, 1 for an explicit checkpoint and 0 otherwise |
+| WAL position | u8 byte length followed by the canonical position string |
+| Source state | u64 job revision and three 32-byte digests for catalog, procedures and trigger functions |
+| Decision marker | 32-byte prefix digest, u64 offset, u64 next sequence and a compact marker header |
+| Table count | u32 |
+| Tables | Entries in strictly increasing journal filename order |
+| Trailer | 32-byte SHA-256 |
+
+A table entry starts with a nonzero u8 filename length and the filename.
+The 32-byte digest of the physical journal prefix and the 32-byte
+`PrefixProof` come next. Each entry ends with the source position and the
+replica position. A position contains a compact journal header, u64 byte
+offset, u64 next sequence and u64 generation.
+
+For a compact header, separate the final eight checksum bytes from its
+512-byte sector. Remove trailing zeros from the remaining 504 bytes. Write
+the trimmed length as u16, the trimmed bytes and the original checksum
+pair. On read, restore the zero padding and validate the sector with the
+ordinary marker or journal decoder. A zero length alone denotes an absent
+marker or a replica position identical to the source. It is invalid for a
+source position.
+
 ### Publisher retention index
 
 An explicit local checkpoint writes `.publisher-retention-v1` under the

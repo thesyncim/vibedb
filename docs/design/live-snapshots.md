@@ -214,7 +214,9 @@ new base snapshot. Use cursors at both ends. The snapshot CLI and
 
 After draining the backlog, call `publisher.Checkpoint(ctx)` and check its
 error. It saves the source journal positions and the matching WAL position
-in `.publisher-v1` under the publisher root. It reads the retained journal
+in [`.publisher-v1`](../format.md#local-publisher-checkpoint) under the
+publisher root. New checkpoints use a compact binary format. Existing JSON
+checkpoints remain readable. The publisher reads the retained journal
 prefixes while holding the source write gates. Pick a checkpoint interval
 that fits your write latency budget. For eligible journals, an explicit
 checkpoint also saves a small [retention index](../format.md#publisher-retention-index)
