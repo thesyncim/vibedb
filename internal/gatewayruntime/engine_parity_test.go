@@ -123,9 +123,15 @@ var engineParityScenarios = []engineParityScenario{
 		},
 		script: engineParityConstraintScript,
 		known: map[string]string{
-			"err-fk-update-parent-key":      "a referenced primary-key change is 23503 on memory, 0A000 on file, and XX000 with a routing message on the cluster",
-			"update-unreferenced-key":       "memory moves the row like PostgreSQL; file refuses with 0A000 and the cluster with XX000",
-			"update-unreferenced-key-state": "follows the primary-key update",
+			// The file engine still refuses primary-key changes (0A000);
+			// memory and the cluster move the row like PostgreSQL.
+			"err-fk-update-parent-key":      "file refuses the key change (0A000) before the foreign-key check (23503)",
+			"update-unreferenced-key":       "file refuses primary-key changes (0A000)",
+			"update-unreferenced-key-state": "follows the refused file update",
+			"err-pk-move-duplicate":         "file refuses before the duplicate-key check (23505)",
+			"pk-move-swap":                  "file refuses before the duplicate-key check (23505)",
+			"pk-move-shift":                 "file refuses primary-key changes (0A000)",
+			"pk-move-swap-state":            "follows the refused file update",
 		},
 	},
 	{
@@ -299,6 +305,11 @@ var engineParityConstraintScript = []engineParityStatement{
 	{"pk-move-seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('free-1', 'z', 9)`},
 	{"update-unreferenced-key", `UPDATE {p}items SET id = 'free-2' WHERE id = 'free-1'`},
 	{"update-unreferenced-key-state", `SELECT id FROM {p}items WHERE grp = 'z'`},
+	{"err-pk-move-duplicate", `UPDATE {p}items SET id = '{K1}' WHERE id = 'free-2'`},
+	{"pk-move-swap-seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('free-3', 'z', 9)`},
+	{"pk-move-swap", `UPDATE {p}items SET id = CASE id WHEN 'free-2' THEN 'free-3' ELSE 'free-2' END WHERE grp = 'z'`},
+	{"pk-move-shift", `UPDATE {p}items SET id = id || '-x' WHERE grp = 'z' RETURNING id`},
+	{"pk-move-swap-state", `SELECT id, qty FROM {p}items WHERE grp = 'z'`},
 	{"pk-move-cleanup", `DELETE FROM {p}items WHERE grp = 'z'`},
 	{"delete-unreferenced-parent", `DELETE FROM {p}items WHERE id = '{K0}'`},
 	{"err-not-null-order", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o8', '{K1}', NULL)`},

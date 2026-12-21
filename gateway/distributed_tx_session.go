@@ -1598,16 +1598,9 @@ func (s *DistributedTxSession) execUpdateRows(
 		rowActions        = constraints.HasRowActions()
 		wantReturning     = parsed.ReturnsRows()
 		gidx              = globalIndexUpdates{table: table, programs: globalIndexes}
+		moves             []distributedRowMove
 	)
-	stage := func(row distributedCandidateRow, newDoc []byte) error {
-		if len(globalIndexes) > 0 {
-			if err := gidx.release(ctx, s, row.doc, newDoc); err != nil {
-				return err
-			}
-		}
-		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
-			return wrapDistributedTxError(err)
-		}
+	account := func(row distributedCandidateRow, newDoc []byte) {
 		if hasOutgoingFKs {
 			updatedDocs = append(updatedDocs, newDoc)
 		}
@@ -1618,6 +1611,17 @@ func (s *DistributedTxSession) execUpdateRows(
 			returningDocs = append(returningDocs, newDoc)
 		}
 		affected++
+	}
+	stage := func(row distributedCandidateRow, newDoc []byte) error {
+		if len(globalIndexes) > 0 {
+			if err := gidx.release(ctx, s, row.doc, newDoc); err != nil {
+				return err
+			}
+		}
+		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
+			return wrapDistributedTxError(err)
+		}
+		account(row, newDoc)
 		return nil
 	}
 
@@ -1677,12 +1681,9 @@ func (s *DistributedTxSession) execUpdateRows(
 					return docErr
 				}
 			}
-			_, _, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
+			newScalars, newOrderedKey, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 			if pkErr != nil {
 				return pkErr
-			}
-			if newPK != row.pk {
-				return driver.ErrUpdatePrimaryKey
 			}
 			if constraints.HasSchema() {
 				if schemaErr := constraints.ValidateSchema(newDoc, maxDocBytes); schemaErr != nil {
@@ -1693,6 +1694,21 @@ func (s *DistributedTxSession) execUpdateRows(
 				if chkErr := constraints.ValidateCheck(newDoc, sqlClockFrom(ctx)); chkErr != nil {
 					return chkErr
 				}
+			}
+			if newPK != row.pk {
+				if len(update.Assignments) == 0 {
+					// A whole-document replacement names no key column.
+					return driver.ErrUpdatePrimaryKey
+				}
+				// A primary-key change moves the row, possibly to another
+				// shard. Moves are applied after the scan so the scan never
+				// sees a row it already moved.
+				// The scan lends row's buffers only for this call.
+				row.doc, row.key, row.pk = bytes.Clone(row.doc), bytes.Clone(row.key), strings.Clone(row.pk)
+				moves = append(moves, distributedRowMove{
+					row: row, newDoc: newDoc, newScalars: newScalars, newOrderedKey: bytes.Clone(newOrderedKey),
+				})
+				return nil
 			}
 			return stage(row, newDoc)
 		}
@@ -1725,6 +1741,14 @@ func (s *DistributedTxSession) execUpdateRows(
 		}
 	}
 
+	if len(moves) > 0 {
+		if err := s.applyRowMoves(ctx, snap, table, moves, len(globalIndexes) > 0, &gidx); err != nil {
+			return driver.Result{}, nil, err
+		}
+		for i := range moves {
+			account(moves[i].row, moves[i].newDoc)
+		}
+	}
 	if affected == 0 {
 		return driver.Result{}, nil, nil
 	}
@@ -2766,6 +2790,89 @@ func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table strin
 			if done {
 				break
 			}
+		}
+	}
+	return nil
+}
+
+// distributedRowMove is an UPDATE whose new image has a different primary key.
+type distributedRowMove struct {
+	row           distributedCandidateRow
+	newDoc        []byte
+	newScalars    []distribution.Scalar
+	newOrderedKey []byte
+	newGroupID    uint64
+	newKey        []byte
+}
+
+// applyRowMoves stages primary-key changes in scan order, like the local
+// engine and PostgreSQL's immediate primary-key check: each move deletes its
+// old key and claims its new one, and a new key that is still live at that
+// point is a duplicate. Existence is read once per destination group before
+// any move; the statement's own moves are tracked locally.
+func (s *DistributedTxSession) applyRowMoves(
+	ctx context.Context,
+	snap *Snapshot,
+	table string,
+	moves []distributedRowMove,
+	globalIndexes bool,
+	gidx *globalIndexUpdates,
+) error {
+	byGroup := make(map[uint64][]int, 4)
+	for i := range moves {
+		mv := &moves[i]
+		groupID, _, err := s.routeTableTuple(snap, table, mv.newScalars)
+		if err != nil {
+			return err
+		}
+		key, _, err := encodeTableDistributedKey(table, mv.newScalars, mv.newOrderedKey)
+		if err != nil {
+			return err
+		}
+		mv.newGroupID, mv.newKey = groupID, key
+		byGroup[groupID] = append(byGroup[groupID], i)
+	}
+	existedBefore := make([]bool, len(moves))
+	keys := make([][]byte, 0, len(moves))
+	for groupID, idxs := range byGroup {
+		keys = keys[:0]
+		for _, i := range idxs {
+			keys = append(keys, moves[i].newKey)
+		}
+		_, found, err := s.txn.ReadBatch(ctx, groupID, keys)
+		if err != nil {
+			return wrapDistributedTxError(err)
+		}
+		for j, i := range idxs {
+			existedBefore[i] = found[j]
+		}
+	}
+	rowID := func(groupID uint64, key []byte) string {
+		return strconv.FormatUint(groupID, 16) + "\x00" + string(key)
+	}
+	live := make(map[string]bool, 2*len(moves))
+	for i := range moves {
+		mv := &moves[i]
+		live[rowID(mv.row.groupID, mv.row.key)] = false
+		newID := rowID(mv.newGroupID, mv.newKey)
+		exists, tracked := live[newID]
+		if !tracked {
+			exists = existedBefore[i]
+		}
+		if exists {
+			return driver.ErrDuplicatePrimaryKey
+		}
+		live[newID] = true
+		if globalIndexes {
+			if err := gidx.release(ctx, s, mv.row.doc, mv.newDoc); err != nil {
+				return err
+			}
+		}
+		if err := s.txn.Delete(ctx, mv.row.groupID, mv.row.key); err != nil {
+			return wrapDistributedTxError(err)
+		}
+		if err := s.txn.Put(ctx, mv.newGroupID, mv.newKey, mv.newDoc); err != nil {
+			return wrapDistributedTxError(err)
 		}
 	}
 	return nil

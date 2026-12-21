@@ -279,6 +279,12 @@ func (s *postgresSession) prepareWrite(
 					requireDistributedTx = true
 				}
 			}
+			// A primary-key assignment moves the row, possibly across shards,
+			// which only the interactive transaction stages atomically.
+			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil &&
+				updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) {
+				requireDistributedTx = true
+			}
 			// Evaluate BEFORE validators against the complete proposed row here
 			// so callers receive the trigger SQLSTATE before durable admission.
 			if parsed.Kind == sqlast.KindDelete && constraints.HasDeleteTriggers() ||
@@ -1405,4 +1411,18 @@ func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *Distrib
 		w.text = text
 	}
 	return tx.execParsedWithReturning(ctx, &w.stmt, text, args, image)
+}
+
+// updateAssignsPrimaryKey reports whether an UPDATE assigns a primary-key
+// column of table, or replaces whole documents (which may change the key).
+func updateAssignsPrimaryKey(update *sqlast.UpdateStmt, snap *Snapshot, table string) bool {
+	_, pkColumns, _ := tableMetaFromSnapshot(snap, table)
+	for i := range update.Assignments {
+		for _, col := range pkColumns {
+			if strings.EqualFold(update.Assignments[i].Column, col) {
+				return true
+			}
+		}
+	}
+	return false
 }
