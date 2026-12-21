@@ -21,13 +21,16 @@ func columnarBatchTestCols() []columnbatch.ColSpec {
 	}
 }
 
-func TestColumnarParentWorkspace(t *testing.T) {
+func TestColumnarParentWorkspace(t *testing.T) { checkParentWorkspace(t, columnarBatchTestCols()) }
+func TestRowParentWorkspace(t *testing.T)      { checkParentWorkspace(t, nil) }
+func checkParentWorkspace(t *testing.T, cols []columnbatch.ColSpec) {
+	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "parents")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	c, err := Create(f, Options{Durability: DurabilitySync, ColumnarCols: columnarBatchTestCols()})
+	c, err := Create(f, Options{Durability: DurabilitySync, ColumnarCols: cols})
 	if err != nil {
 		t.Fatal(err)
 	}

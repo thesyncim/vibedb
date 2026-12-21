@@ -5,10 +5,15 @@ import (
 	"io"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/spill"
 )
 
 const recoveryReadWindowBytes = 64 << 10
+
+// One descriptor lease per replay. Larger batches grow only the active
+// stream and never leave pointers to record storage in the shared pool.
+var replayEntries scratchlease.WithFirst[[16]RecoveryBatchEntry]
 
 // recoveryRecordStream bounds recovery scratch by the current record, not the
 // preallocated journal capacity. Small records share a read-ahead window. Its
@@ -16,6 +21,7 @@ const recoveryReadWindowBytes = 64 << 10
 // This buffer is separate from append scratch: replay callbacks cannot overwrite
 // the record they are consuming by using the journal's append workspace.
 type recoveryRecordStream struct {
+	entries  []RecoveryBatchEntry
 	raw      []byte // authenticated record and any remaining read-ahead
 	discard  bool   // opening validates entries without materializing them
 	file     *os.File
@@ -49,6 +55,15 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 	}
 	const probeSize = RecoveryJournalRecordPrefixSize + RecoveryJournalRecordTrailerSize
 	minimum := min(uint64(probeSize), remaining)
+	// Replay has a private read window. Fill it directly on a miss,
+	// avoiding a separate prefix allocation and read. Opening may already
+	// have a dedicated probe buffer, including the empty-window fast path.
+	if uint64(len(prefix)) < minimum && s.prefix == nil && cap(s.buffer) >= probeSize {
+		if err := s.fill(cursor, int(minimum)); err != nil {
+			return RecoveryRecord{}, 0, err
+		}
+		prefix = s.buffer
+	}
 	if uint64(len(prefix)) < minimum {
 		if cap(s.prefix) < probeSize {
 			s.prefix = make([]byte, probeSize)
@@ -77,13 +92,13 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 	}
 	if uint64(len(prefix)) >= needed {
 		s.raw = prefix
-		return scanRecoveryRecord(prefix, sector, sequence, nil, s.discard)
+		return scanRecoveryRecord(prefix, sector, sequence, s.entries, s.discard)
 	}
 	if err := s.fill(cursor, int(needed)); err != nil {
 		return RecoveryRecord{}, 0, err
 	}
 	s.raw = s.buffer
-	return scanRecoveryRecord(s.buffer, sector, sequence, nil, s.discard)
+	return scanRecoveryRecord(s.buffer, sector, sequence, s.entries, s.discard)
 }
 
 func (s *recoveryRecordStream) fill(cursor uint64, needed int) error {

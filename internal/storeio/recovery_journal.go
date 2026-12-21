@@ -285,8 +285,9 @@ type RecoveryConditionalHeader struct {
 	TxnID       uint64
 }
 
-// RecoveryRecord is one decoded redo record. Key and Value borrow the decode
-// buffer and must be copied if retained past the next decode.
+// RecoveryRecord is one decoded redo record. During Replay, Entries, Key
+// and Value borrow stream storage. Copy them before returning from fn
+// if they must outlive the callback.
 //
 // For a batch record (Kind == RecoveryRecordKindBatch) the logical mutations are
 // carried in Entries instead of Key/Value; Sequence and Generation are the
@@ -2196,6 +2197,9 @@ func (rj *RecoveryJournal) walkRecords(stream *recoveryRecordStream, restoreCurs
 			rj.openedProof = chainRecord(rj.openedProof, stream.raw, rec.Kind)
 			rj.openedEnd = cursor + uint64(padded)
 		}
+		if cap(rec.Entries) > cap(stream.entries) {
+			stream.entries = rec.Entries[:0]
+		}
 		if !restoreCursor && rec.Generation > baseGeneration {
 			if err := fn(rec); err != nil {
 				return err
@@ -3062,8 +3066,21 @@ func (rj *RecoveryJournal) Replay(baseGeneration uint64, fn func(RecoveryRecord)
 	if rj.header.BaseSequence == ^uint64(0) {
 		return nil
 	}
-	stream := recoveryRecordStream{buffer: rj.replayScratch.take()}
-	defer func() { rj.replayScratch.put(stream.buffer) }()
+	entries := replayEntries.Acquire()
+	defer replayEntries.Release(entries)
+	stream := recoveryRecordStream{buffer: rj.replayScratch.take(), entries: entries[:0]}
+	// Short scans share a bounded block across journals. A nested replay
+	// borrows its own block for the full lifetime of its callbacks.
+	if cap(stream.buffer) == 0 {
+		block := imageblock.Borrow()
+		defer block.Release()
+		stream.buffer = block[:0]
+	}
+	defer func() {
+		if cap(stream.buffer) > imageblock.Size {
+			rj.replayScratch.put(stream.buffer)
+		}
+	}()
 	return rj.walkRecords(&stream, false, baseGeneration, fn)
 }
 

@@ -121,7 +121,7 @@ A table that stays empty now costs more at startup.
 
 ### Memory during startup
 
-Synchronous columnar tables start with room for up to eight pending
+Synchronous row and columnar tables start with room for up to eight pending
 parent updates. A writer that touches more leaves grows the workspace
 before publication, up to the same configured limit. Growth can allocate
 on a larger batch. The table keeps that capacity for reuse.
@@ -132,6 +132,25 @@ allocated 6.34 MB instead of 8.04 MB. Allocation counts barely changed
 of three interleaved five-iteration runs on the same machine with two
 Go processors. Allocated bytes include temporary buffers and do not
 measure peak RSS.
+
+### Journal replay memory
+
+Each active replay borrows a 64 KiB read buffer and space for 16 batch
+entries. Nested callbacks and concurrent scans use separate buffers. The
+decoder reuses descriptors until the scan finishes. Larger batches can
+allocate additional descriptors. A journal can retain one larger record
+buffer up to 4 MiB. Small replays leave no read buffer on the table.
+
+These savings apply to opening and replaying existing files. Measure
+[recovery with a live publisher](live-snapshots.md#reconnect-after-a-source-crash)
+separately from seed creation and steady-state writes.
+
+The 16-commit retained-window benchmark on an Apple M4 Max with two Go
+processors measured 1.44 MB and 312 allocations per catalog open, down
+from 2.23 MB and 434 allocations at `590ef0266`. Two interleaved runs of
+20 opens took 2.00–2.52 ms per open after the change and 2.61–2.63 ms
+before. This measures cumulative heap allocation during recovery. It
+excludes setup, SQL startup and teardown.
 
 ## Inserts that span journal batches
 

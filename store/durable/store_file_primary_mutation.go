@@ -542,7 +542,7 @@ func (c *Table) unadmitPrimaryMutationFrames() {
 }
 
 // reservePrimaryParents runs under the writer lock before publication.
-// Synchronous schema and columnar tables can grow this workspace. Other lanes use
+// Synchronous tables can grow this workspace. Other lanes use
 // their preallocated slice capacity as the admission limit as before.
 func (c *Table) reservePrimaryParents(n int) bool {
 	if n <= cap(c.primaryPendingParents) {
