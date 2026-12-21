@@ -240,14 +240,14 @@ func (s *recoveryRecordStream) imageRecordLength(at uint64, sector uint32, base 
 }
 
 func (s *recoveryRecordStream) imageRecord(at uint64, sector uint32, base int64) ([]byte, error) {
-	return s.imageRecordWithBuffer(at, sector, base, nil)
-}
-
-func (s *recoveryRecordStream) imageRecordWithBuffer(at uint64, sector uint32, base int64, wide *splitRecordBuffer) ([]byte, error) {
 	n, err := s.imageRecordLength(at, sector, base)
 	if err != nil {
 		return nil, err
 	}
+	return s.imageRecordBody(at, base, n, nil)
+}
+
+func (s *recoveryRecordStream) imageRecordBody(at uint64, base int64, n int, wide *splitRecordBuffer) ([]byte, error) {
 	b := s.buffer[at-s.start:]
 	if n > len(b) {
 		if wide != nil && n > cap(s.buffer) {

@@ -4,7 +4,7 @@ import "encoding/binary"
 
 // SplitOutput counts bytes during sizing and forwards them during replay.
 // Write must consume its argument before returning. A single record larger
-// than the transfer block uses separate header and body writes.
+// than the transfer block uses a header followed by one or more body writes.
 type SplitOutput struct {
 	Write func([]byte) error
 	Size  uint64
@@ -32,11 +32,7 @@ func (a *packedAppend) streamRecord(output *SplitOutput, raw []byte, off uint64)
 		}
 	}
 	if len(a.buf) == 0 {
-		a.buf = a.buf[:21+len(a.name)]
-		a.buf[0] = byte(len(a.name))
-		binary.LittleEndian.PutUint64(a.buf[1:], off)
-		binary.LittleEndian.PutUint64(a.buf[9:], 0)
-		copy(a.buf[21:], a.name)
+		a.startEntry(off)
 		if len(raw) > cap(a.buf)-len(a.buf) {
 			binary.LittleEndian.PutUint32(a.buf[17:], uint32(len(raw)))
 			if err := output.emit(a.buf); err != nil {
@@ -81,4 +77,12 @@ func (s *recoveryRecordStream) countImageEntries(base int64, sector uint32, room
 		return 0, ErrJournalGap
 	}
 	return entries, nil
+}
+
+func (a *packedAppend) startEntry(off uint64) {
+	a.buf = a.buf[:21+len(a.name)]
+	a.buf[0] = byte(len(a.name))
+	binary.LittleEndian.PutUint64(a.buf[1:], off)
+	binary.LittleEndian.PutUint64(a.buf[9:], 0)
+	copy(a.buf[21:], a.name)
 }

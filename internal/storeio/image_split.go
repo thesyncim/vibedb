@@ -768,7 +768,22 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 	var wide splitRecordBuffer
 	defer wide.release()
 	for at := uint64(0); at < stream.capacity; {
-		raw, err := stream.imageRecordWithBuffer(at, dst.Header.SectorSize, base, &wide)
+		n, err := stream.imageRecordLength(at, dst.Header.SectorSize, base)
+		if err != nil {
+			return err
+		}
+		if output != nil && n > splitRetentionBytes && (file != nil || scratch != nil) {
+			prefix := stream.buffer[at-stream.start:]
+			if binary.LittleEndian.Uint16(prefix[4:]) == RecoveryRecordKindBatch && binary.LittleEndian.Uint32(prefix[24:]) == 1 {
+				if err := a.streamLargeRow(output, &stream, at, base, n, source, dst); err != nil {
+					return err
+				}
+				source++
+				at += uint64(n)
+				continue
+			}
+		}
+		raw, err := stream.imageRecordBody(at, base, n, &wide)
 		if err != nil {
 			return err
 		}
