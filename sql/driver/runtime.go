@@ -29,7 +29,19 @@ type Database struct {
 
 // Open opens the durable SQL catalog at path.
 func Open(path string) (*Database, error) {
-	connector, err := openConnector(path)
+	return OpenContext(context.Background(), path)
+}
+
+// OpenContext lets a caller cancel a wait for a retiring table descriptor.
+// Acquiring the catalog lease itself remains nonblocking.
+func OpenContext(ctx context.Context, path string) (*Database, error) {
+	if ctx == nil {
+		return nil, errors.New("vibedb: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	connector, err := openConnectorContext(ctx, path)
 	if err != nil {
 		return nil, err
 	}

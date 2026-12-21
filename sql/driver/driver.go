@@ -115,10 +115,14 @@ func (Driver) OpenConnector(dsn string) (sqldriver.Connector, error) {
 // reference-counted owner means neither adapter can accidentally invent a
 // second close policy.
 func openConnector(dsn string) (*dbConnector, error) {
+	return openConnectorContext(context.Background(), dsn)
+}
+
+func openConnectorContext(ctx context.Context, dsn string) (*dbConnector, error) {
 	if dsn == ":memory:" {
 		return nil, errors.New("vibedb: use NewMemorySession for in-memory sessions")
 	}
-	db, err := openDatabase(dsn)
+	db, err := openDatabaseWithShardStorePolicy(dsn, nil, shardStoreOpenPolicy{mode: shardStoreOpenGeneric, localOpenContext: ctx})
 	if err != nil {
 		return nil, err
 	}

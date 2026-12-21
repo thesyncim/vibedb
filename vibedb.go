@@ -83,7 +83,7 @@ func OpenContext(ctx context.Context, path string) (*Session, error) {
 	if path == ":memory:" {
 		return OpenMemory(), nil
 	}
-	db, err := driver.Open(path)
+	db, err := driver.OpenContext(ctx, path)
 	if err != nil {
 		return nil, err
 	}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -1054,7 +1055,18 @@ func openDatabaseWithShardStorePolicy(
 	if err := d.loadRBACCatalogLocked(); err != nil {
 		return nil, err
 	}
-	if err := d.openCatalogTablesWithTransactionsLocked(shardPolicy.openOptions); err != nil {
+	// We already own the catalog. A crashed Linux io_uring process can
+	// leave table descriptors registered briefly after waitpid. Share one
+	// deadline across all tables and never retry recovery or steal a lease.
+	admission := shardPolicy.openOptions
+	if shardPolicy.mode == shardStoreOpenGeneric && admission.WriterLockContext == nil {
+		admission.WriterLockContext = shardPolicy.localOpenContext
+		if admission.WriterLockContext == nil {
+			admission.WriterLockContext = context.Background()
+		}
+		admission.WriterLockDeadline = time.Now().Add(time.Second)
+	}
+	if err := d.openCatalogTablesWithTransactionsLocked(admission); err != nil {
 		return nil, err
 	}
 	if err := d.recoverStagedCommitLocked(); err != nil {

@@ -157,6 +157,12 @@ before retrying.
 A file session holds the writer lease. For several callers in the
 same process, use a [Go SQL pool](go-sql.md).
 
+Opening a catalog that already has a writer fails immediately. After a
+crash, Linux can briefly retain table file locks after the catalog lease
+becomes available. Once the new process owns the catalog it waits up to
+one second across all tables for those locks to clear. `OpenContext`
+lets you cancel that wait. Recovery still requires every writer lease.
+
 Outside a transaction, a session can reuse its last direct `SELECT`.
 Identical SQL binds fresh arguments. Use `Prepare` if you alternate
 between queries. See [reuse thresholds](go-sql.md#values-and-limits).

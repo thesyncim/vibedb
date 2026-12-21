@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -217,6 +218,7 @@ const (
 )
 
 type shardStoreOpenPolicy struct {
+	localOpenContext            context.Context
 	openOptions                 ReplicatedOpenOptions
 	mode                        shardStoreOpenMode
 	expected                    ShardStoreBinding
