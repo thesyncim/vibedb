@@ -62,9 +62,9 @@ func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
 	for i := 0; i < n; i++ {
 		key := []byte(fmt.Sprintf("key-%07d", i))
 		if i%3 == 0 {
-			log.record(key, false, nil, replicatedKeyKindString, 1)
+			log.record(key, false, nil, 1)
 		} else {
-			log.record(key, true, key, replicatedKeyKindNumber, 1)
+			log.record(key, true, key, 1)
 		}
 	}
 	if log.spill == nil {
@@ -73,8 +73,8 @@ func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
 	if log.len() != n {
 		t.Fatalf("len = %d, want %d", log.len(), n)
 	}
-	log.recordLockedPreimage([]byte("key-0000004"), true, []byte("locked"), replicatedKeyKindUnknown, 2)
-	log.recordLockedPreimage([]byte("extra"), false, nil, replicatedKeyKindString, 2)
+	log.recordLockedPreimage([]byte("key-0000004"), true, []byte("locked"), 2)
+	log.recordLockedPreimage([]byte("extra"), false, nil, 2)
 	for i := 0; i < n; i += 997 {
 		key := []byte(fmt.Sprintf("key-%07d", i))
 		obs, ok := log.lookup(key)
@@ -83,15 +83,15 @@ func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
 		}
 		switch {
 		case i == 4:
-			if !obs.matches(true, []byte("locked")) || !obs.locked || obs.scalarKind != replicatedKeyKindNumber {
+			if !obs.matches(true, []byte("locked")) || !obs.locked {
 				t.Fatalf("locked preimage = %+v", obs)
 			}
 		case i%3 == 0:
-			if !obs.matches(false, nil) || obs.scalarKind != replicatedKeyKindString {
+			if !obs.matches(false, nil) {
 				t.Fatalf("%s = %+v", key, obs)
 			}
 		default:
-			if !obs.matches(true, key) || obs.scalarKind != replicatedKeyKindNumber {
+			if !obs.matches(true, key) {
 				t.Fatalf("%s = %+v", key, obs)
 			}
 		}

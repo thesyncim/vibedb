@@ -413,10 +413,10 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 	now := time.Now().UnixNano()
 
 	// Verify first-read-wins semantics and exact handoff.
-	g.recordTxnReadLocked(7, keys[0], true, val1, replicatedKeyKindString, now)
-	g.recordTxnReadLocked(7, keys[0], true, val2, replicatedKeyKindNumber, now+100)
+	g.recordTxnReadLocked(7, keys[0], true, val1, now)
+	g.recordTxnReadLocked(7, keys[0], true, val2, now+100)
 	obs, ok := g.txnReadLocked(7, keys[0])
-	if !ok || !obs.matches(true, val1) || obs.scalarKind != replicatedKeyKindString {
+	if !ok || !obs.matches(true, val1) {
 		t.Fatalf("first-read-wins violated: obs=%+v ok=%v", obs, ok)
 	}
 	taken := g.takeTxnReadsLocked(7)
@@ -434,7 +434,7 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 	for i := range largeCount {
 		k := EncodeDistributedKey("messages", "large-"+strconv.Itoa(i))
 		v := []byte(`{"n":` + strconv.Itoa(i) + `}`)
-		g.recordTxnReadLocked(99, k, true, v, replicatedKeyKindString, now)
+		g.recordTxnReadLocked(99, k, true, v, now)
 	}
 	log99 := g.txnReads[99]
 	if log99 == nil || log99.index == nil || log99.len() != largeCount {
@@ -461,14 +461,14 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 
 	if !raceDetectorEnabled {
 		// Warm pool.
-		g.recordTxnReadLocked(1, keys[0], true, val1, replicatedKeyKindString, now)
+		g.recordTxnReadLocked(1, keys[0], true, val1, now)
 		releaseTxnReadLog(g.takeTxnReadsLocked(1))
 
 		var txnID uint64 = 1000
 		allocs := testing.AllocsPerRun(500, func() {
 			txnID++
 			for _, k := range keys {
-				g.recordTxnReadLocked(txnID, k, true, val1, replicatedKeyKindString, now)
+				g.recordTxnReadLocked(txnID, k, true, val1, now)
 			}
 			for _, k := range keys {
 				if _, ok := g.txnReadLocked(txnID, k); !ok {
@@ -511,7 +511,6 @@ func TestParticipantStoreKeyStatesCompactsAfterBurstAndGC(t *testing.T) {
 		}
 		ks.chain.Put(ts, []byte(`{"v":1}`))
 		ks.latestCommitted = ts
-		ks.scalarKind = replicatedKeyKindString
 	}
 	burstCap := cap(g.keyStates)
 	g.mu.Unlock()
@@ -531,7 +530,7 @@ func TestParticipantStoreKeyStatesCompactsAfterBurstAndGC(t *testing.T) {
 	for i := range survivingKeys {
 		k := EncodeDistributedKey("messages", "burst-"+strconv.Itoa(i))
 		ks := g.lookupKey(k)
-		if ks == nil || ks.latestCommitted != freshTS || ks.scalarKind != replicatedKeyKindString {
+		if ks == nil || ks.latestCommitted != freshTS {
 			g.mu.RUnlock()
 			t.Fatalf("surviving key %d corrupted after compaction: %+v", i, ks)
 		}
@@ -595,18 +594,18 @@ func TestParticipantStoreAmortizedGCAndStaleTxnReadsSweep(t *testing.T) {
 	}
 	for i := uint64(1); i <= 200; i++ {
 		k := EncodeDistributedKey("messages", "orphan-"+strconv.FormatUint(i, 10))
-		g.recordTxnReadLocked(i, k, true, val, replicatedKeyKindString, baseTime.UnixNano())
+		g.recordTxnReadLocked(i, k, true, val, baseTime.UnixNano())
 	}
 	const stagedTxnID uint64 = 9001
 	g.stagedTxns[stagedTxnID] = &replicatedStagedTxn{txnID: stagedTxnID, stagedRPC: true}
-	g.recordTxnReadLocked(stagedTxnID, EncodeDistributedKey("messages", "staged-k"), true, val, replicatedKeyKindString, baseTime.UnixNano())
+	g.recordTxnReadLocked(stagedTxnID, EncodeDistributedKey("messages", "staged-k"), true, val, baseTime.UnixNano())
 	g.mu.Unlock()
 
 	// Advance clock past the 5-minute TTL and record 1 fresh active txn.
 	curNano.Store(baseTime.Add(6 * time.Minute).UnixNano())
 	const freshTxnID uint64 = 9002
 	g.mu.Lock()
-	g.recordTxnReadLocked(freshTxnID, EncodeDistributedKey("messages", "fresh-k"), true, val, replicatedKeyKindString, curNano.Load())
+	g.recordTxnReadLocked(freshTxnID, EncodeDistributedKey("messages", "fresh-k"), true, val, curNano.Load())
 	g.mu.Unlock()
 
 	// Drive 1,024 CleanupTxn calls (simulating ongoing traffic without ResolveIntent)
@@ -694,7 +693,7 @@ func TestParticipantStoreAmortizedGCTriggersOn1PCCommitRace(t *testing.T) {
 	// 1PC CommitSingleGroup triggers amortized GC!
 	g.mu.Lock()
 	for i := uint64(1); i <= 50; i++ {
-		g.recordTxnReadLocked(i, EncodeDistributedKey("messages", "leaked-"+strconv.FormatUint(i, 10)), true, client.value, replicatedKeyKindString, baseTime.UnixNano())
+		g.recordTxnReadLocked(i, EncodeDistributedKey("messages", "leaked-"+strconv.FormatUint(i, 10)), true, client.value, baseTime.UnixNano())
 	}
 	g.gcCounter = 1023
 	g.mu.Unlock()

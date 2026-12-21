@@ -507,18 +507,14 @@ func snapshotReplicatedTableProfile(snapshot *Snapshot, table string) (Replicate
 }
 
 func backfillCursorParam(cellBytes []byte) (shardservice.Param, error) {
-	pkStr, kind, err := decodeJSONPrimaryKeyCell(cellBytes)
+	pkStr, number, err := decodeJSONPrimaryKeyCell(cellBytes)
 	if err != nil {
 		return shardservice.Param{}, err
 	}
-	switch kind {
-	case replicatedKeyKindString:
-		return shardservice.StringParam(pkStr), nil
-	case replicatedKeyKindNumber:
+	if number {
 		return shardservice.NumberParam(pkStr), nil
-	default:
-		return shardservice.Param{}, ErrIndexBackfillTask
 	}
+	return shardservice.StringParam(pkStr), nil
 }
 
 func buildCompositeKeysetPageSQL(table string, pkCols []string, pageRows uint64) (firstPageSQL, nextPageSQL string) {

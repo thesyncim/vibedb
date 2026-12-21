@@ -66,7 +66,6 @@ func historyFixture(n int) *replicatedParticipantGroup {
 	g := &replicatedParticipantGroup{keyIdx: make(map[string]uint32)}
 	for i := 1; i <= n; i++ {
 		ks := g.getOrCreateKey(EncodeDistributedNumberKey("t", strconv.Itoa(i)))
-		ks.scalarKind = replicatedKeyKindNumber
 		ks.chain.Delete(hlc.Timestamp{WallTime: 1})
 		g.indexHistory(ks, true)
 	}
@@ -81,7 +80,7 @@ func TestParticipantPageHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		page, err := g.mergePageHistory(t.Context(), []participantPageKey{live}, "t\x00", after, 2, false)
+		page, err := g.mergePageHistory(t.Context(), []participantPageKey{live}, "t\x00", after, 2)
 		if err != nil || len(page) != 2 {
 			t.Fatalf("%v %v", page, err)
 		}
@@ -98,7 +97,7 @@ func BenchmarkParticipantPageHistory(b *testing.B) {
 	page := make([]participantPageKey, 0, 32)
 	b.ReportAllocs()
 	for b.Loop() {
-		_, err := g.mergePageHistory(b.Context(), page, "t\x00", nil, 32, false)
+		_, err := g.mergePageHistory(b.Context(), page, "t\x00", nil, 32)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -129,7 +128,7 @@ func TestParticipantPageHistoryLifecycle(t *testing.T) {
 	var after []byte
 	want := 1
 	for {
-		rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", after, 13, false)
+		rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", after, 13)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,22 +151,29 @@ func TestParticipantPageHistoryLifecycle(t *testing.T) {
 	}
 }
 
-func TestParticipantPageIntentAndKind(t *testing.T) {
-	g := historyFixture(0)
-	writes := []distributedtxn.WriteIntent{{Key: EncodeDistributedKey("t", "2")}, {Key: EncodeDistributedKey("t", "10")}}
-	if err := reserveLocalIntents(nil, g, 1, 1, hlc.Timestamp{}, hlc.Timestamp{WallTime: 1}, nil, writes); err != nil {
-		t.Fatal(err)
-	}
-	for i := range writes {
-		g.setScalarKind(g.lookupKey(writes[i].Key), replicatedKeyKindString)
-	}
-	rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", nil, 3, false)
-	if err != nil || len(rows) != 2 || string(rows[0].key) != string(EncodeDistributedKey("t", "10")) {
-		t.Fatalf("expected lexical order, got %v %v", rows, err)
-	}
-	releaseLocalIntents(g, 1, writes)
-	if g.historyRoot != 0 {
-		t.Fatal("aborted writes remained indexed")
+// TestParticipantPageIntentOrder checks that staged intents page in their
+// typed key order: string keys lexically, number keys numerically.
+func TestParticipantPageIntentOrder(t *testing.T) {
+	for _, tc := range []struct {
+		encode func(table, pk string) []byte
+		first  string
+	}{
+		{EncodeDistributedKey, "10"},
+		{EncodeDistributedNumberKey, "2"},
+	} {
+		g := historyFixture(0)
+		writes := []distributedtxn.WriteIntent{{Key: tc.encode("t", "2")}, {Key: tc.encode("t", "10")}}
+		if err := reserveLocalIntents(nil, g, 1, 1, hlc.Timestamp{}, hlc.Timestamp{WallTime: 1}, nil, writes); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", nil, 3)
+		if err != nil || len(rows) != 2 || string(rows[0].key) != string(tc.encode("t", tc.first)) {
+			t.Fatalf("expected %q first, got %v %v", tc.first, rows, err)
+		}
+		releaseLocalIntents(g, 1, writes)
+		if g.historyRoot != 0 {
+			t.Fatal("aborted writes remained indexed")
+		}
 	}
 }
 
@@ -176,10 +182,10 @@ func BenchmarkParticipantPageHistorySeek(b *testing.B) {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
 			g := historyFixture(size)
 			page := make([]participantPageKey, 0, 32)
-			after := g.lookupKey(EncodeDistributedKey("t", strconv.Itoa(size-32))).historyOrder(nil)
+			after := []byte(g.lookupKey(EncodeDistributedNumberKey("t", strconv.Itoa(size-32))).historyOrder())
 			b.ReportAllocs()
 			for b.Loop() {
-				rows, err := g.mergePageHistory(b.Context(), page, "t\x00", after, 32, false)
+				rows, err := g.mergePageHistory(b.Context(), page, "t\x00", after, 32)
 				if err != nil || len(rows) != 32 {
 					b.Fatalf("got %d %v", len(rows), err)
 				}

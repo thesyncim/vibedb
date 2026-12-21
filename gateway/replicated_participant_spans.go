@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -205,7 +205,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 			validated++
 			return nil
 		})
-		err := s.streamRangeChecks(snap, route, g, reads, spans, owner, written, packer)
+		err := s.streamRangeChecks(snap, reads, spans, owner, written, packer)
 		if err == nil {
 			err = packer.finish()
 		}
@@ -303,8 +303,6 @@ var errRangeChecksStop = errors.New("gateway: stop range checks")
 // observations and S spans, plus the external sort of the rows in spans.
 func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 	snap *Snapshot,
-	route ReplicatedRoute,
-	g *replicatedParticipantGroup,
 	reads *txnReadLog,
 	spans distributedtxn.ReadSpanSet,
 	owner distributedtxn.ID,
@@ -316,8 +314,6 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 	}
 	type tableSpans struct {
 		relation replication.RelationID
-		spec     distribution.DistributionSpec
-		manifest *distribution.Manifest
 		// lo and hi delimit the table's spans in bounds once sorted.
 		lo, hi int
 	}
@@ -330,11 +326,11 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		}
 		ts := tables[table]
 		if ts == nil {
-			profile, spec, manifest, err := s.resolveTableProfile(snap, table)
+			profile, _, _, err := s.resolveTableProfile(snap, table)
 			if err != nil {
 				return err
 			}
-			ts = &tableSpans{relation: profile.Relation, spec: spec, manifest: manifest}
+			ts = &tableSpans{relation: profile.Relation}
 			tables[table] = ts
 		}
 		bounds = append(bounds, readSpanBounds{
@@ -369,42 +365,17 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 	}
 	sorter := spanRowSorter{dir: s.scratchDir}
 	defer sorter.close()
-	var orderBuf [replication.MaxMutationKeyBytes]byte
 	err = reads.forEach(func(key []byte, obs observedKeySnapshot) error {
 		if !obs.found || written(key, obs) || isDistributedGlobalIndexKey(key) {
 			return nil
 		}
-		table, raw, isOrdered, ok := splitDistributedKey(key)
+		table, order, ok := splitDistributedKey(key)
 		if !ok {
-			return nil
+			return fmt.Errorf("gateway: invalid distributed read key %q", key)
 		}
 		ts := tables[table]
 		if ts == nil {
 			return nil
-		}
-		order := raw
-		if !isOrdered {
-			hint := obs.scalarKind
-			if hint == replicatedKeyKindUnknown {
-				g.mu.RLock()
-				if ks := g.lookupKey(key); ks != nil {
-					hint = ks.scalarKind
-				}
-				g.mu.RUnlock()
-			}
-			scalar, fallback, err := s.resolveScalarForKey(ts.spec, ts.manifest, route, string(raw), hint)
-			if err != nil {
-				return err
-			}
-			if fallback != nil {
-				// The row's key kind is ambiguous; its order is unknown.
-				return distributedtxn.ErrSerializationFailure
-			}
-			var appended bool
-			order, appended = appendReplicatedSQLScalarKey(orderBuf[:0], scalar)
-			if !appended || len(order) == 0 {
-				return ErrReplicatedTransaction
-			}
 		}
 		// The last span whose lower bound is below order is the only one
 		// that can hold it.

@@ -15,8 +15,15 @@ const txnReadLogSpillEntries = 1 << 15
 
 // txnReadSpillRecordBytes is one spilled observation: key ref (region u32,
 // length u32, offset u64), value length u64, value digest, then found,
-// scalar kind, locked and written bytes, padded.
+// locked and written bytes, padded.
 const txnReadSpillRecordBytes = 64
+
+// Offsets of the flag bytes in a spilled observation.
+const (
+	spillFoundByte   = 56
+	spillLockedByte  = 57
+	spillWrittenByte = 58
+)
 
 var txnReadSpillSeed = maphash.MakeSeed()
 
@@ -79,10 +86,9 @@ func decodeSpilledObs(rec []byte) observedKeySnapshot {
 	var obs observedKeySnapshot
 	obs.length = binary.LittleEndian.Uint64(rec[16:24])
 	copy(obs.hash[:], rec[24:56])
-	obs.found = rec[56] != 0
-	obs.scalarKind = replicatedKeyKind(rec[57])
-	obs.locked = rec[58] != 0
-	obs.written = rec[59] != 0
+	obs.found = rec[spillFoundByte] != 0
+	obs.locked = rec[spillLockedByte] != 0
+	obs.written = rec[spillWrittenByte] != 0
 	return obs
 }
 
@@ -95,14 +101,13 @@ func (sp *txnReadSpill) encode(ref spill.Ref, obs observedKeySnapshot) []byte {
 	binary.LittleEndian.PutUint64(rec[16:24], obs.length)
 	copy(rec[24:56], obs.hash[:])
 	if obs.found {
-		rec[56] = 1
+		rec[spillFoundByte] = 1
 	}
-	rec[57] = byte(obs.scalarKind)
 	if obs.locked {
-		rec[58] = 1
+		rec[spillLockedByte] = 1
 	}
 	if obs.written {
-		rec[59] = 1
+		rec[spillWrittenByte] = 1
 	}
 	return rec
 }
@@ -134,9 +139,6 @@ func (sp *txnReadSpill) put(key []byte, obs observedKeySnapshot, replace bool) {
 			Region: binary.LittleEndian.Uint32(rec[0:4]),
 			Len:    binary.LittleEndian.Uint32(rec[4:8]),
 			Off:    binary.LittleEndian.Uint64(rec[8:16]),
-		}
-		if obs.scalarKind == replicatedKeyKindUnknown {
-			obs.scalarKind = prev.scalarKind
 		}
 		obs.written = obs.written || prev.written
 		sp.trackLocked(prev.locked, obs.locked)
@@ -173,12 +175,12 @@ func (sp *txnReadSpill) unlock(key []byte) {
 	}
 	set := func(ord uint64) {
 		rec := sp.recs.Get(ord)
-		if rec[58] == 0 {
+		if rec[spillLockedByte] == 0 {
 			return
 		}
 		next := sp.rec[:]
 		copy(next, rec)
-		next[58] = 0
+		next[spillLockedByte] = 0
 		sp.locked--
 		if err := sp.recs.Set(ord, next); err != nil {
 			sp.err = err
@@ -202,7 +204,7 @@ func (sp *txnReadSpill) lockedKeys(fn func([]byte)) {
 	}
 	for ord := uint64(0); ord < sp.recs.Len(); ord++ {
 		rec := sp.recs.Get(ord)
-		if rec[58] != 0 {
+		if rec[spillLockedByte] != 0 {
 			fn(sp.keyAt(rec))
 		}
 	}
@@ -237,12 +239,12 @@ func (sp *txnReadSpill) markWritten(key []byte) {
 		return
 	}
 	rec := sp.recs.Get(ord)
-	if rec[59] != 0 {
+	if rec[spillWrittenByte] != 0 {
 		return
 	}
 	next := sp.rec[:]
 	copy(next, rec)
-	next[59] = 1
+	next[spillWrittenByte] = 1
 	sp.err = sp.recs.Set(ord, next)
 }
 

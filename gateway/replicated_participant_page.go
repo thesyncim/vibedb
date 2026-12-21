@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Use a strict, parameterized keyset seek. OFFSET could skip unvisited rows
@@ -65,7 +66,6 @@ func bindParticipantPage(req *shardservice.ShardRequest, table string, cols []st
 type participantPageKey struct {
 	key   []byte
 	order []byte
-	kind  replicatedKeyKind
 }
 
 func participantPageRow(table string, n int, row []shardservice.Cell) (participantPageKey, error) {
@@ -74,21 +74,18 @@ func participantPageRow(table string, n int, row []shardservice.Cell) (participa
 	}
 	var out participantPageKey
 	for _, cell := range row {
-		pk, kind, err := decodeJSONPrimaryKeyCell(cell.Bytes)
+		pk, number, err := decodeJSONPrimaryKeyCell(cell.Bytes)
 		if err != nil || cell.Null {
 			return participantPageKey{}, ErrReplicatedTransaction
 		}
 		var ok bool
-		if kind == replicatedKeyKindNumber {
+		if number {
 			out.order, ok = orderedkey.AppendNumberString(out.order, pk, orderedkey.Ascending)
 		} else {
 			out.order, ok = orderedkey.AppendStringString(out.order, pk, orderedkey.Ascending)
 		}
 		if !ok {
 			return participantPageKey{}, orderedkey.ErrMalformedKey
-		}
-		if n == 1 {
-			out.kind = kind
 		}
 	}
 	out.key = EncodeDistributedOrderedKey(table, out.order)
@@ -124,17 +121,9 @@ func (s *ReplicatedShardParticipantStore) ScanKeyPage(ctx context.Context, group
 		last = k.order
 	}
 	g := s.getOrCreateGroup(groupID)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	// Listing a key tracks no state for it; a tracked key learns its kind.
-	for _, k := range page {
-		if k.kind != replicatedKeyKindUnknown {
-			if ks := g.lookupKey(k.key); ks != nil {
-				g.setScalarKind(ks, k.kind)
-			}
-		}
-	}
-	page, err = g.mergePageHistory(ctx, page, string(prefix), after, limit, len(scan.pkCols) > 1)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	page, err = g.mergePageHistory(ctx, page, string(prefix), after, limit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -148,29 +137,20 @@ func (s *ReplicatedShardParticipantStore) ScanKeyPage(ctx context.Context, group
 	return keys, nil, nil
 }
 
-// Caller holds g.mu. Keep only the lowest limit keys beyond the seek fence.
+// Caller holds g.mu, shared or exclusive. Keep only the lowest limit keys beyond the seek fence.
 // An unseeded negative point lookup has no historical value to recover.
-func (g *replicatedParticipantGroup) mergePageHistory(ctx context.Context, page []participantPageKey, prefix string, after []byte, limit int, composite bool) ([]participantPageKey, error) {
-	buf := g.pageOrder[:0]
-	defer func() {
-		if cap(buf) <= 1024 {
-			g.pageOrder = buf[:0]
-		}
-	}()
+func (g *replicatedParticipantGroup) mergePageHistory(ctx context.Context, page []participantPageKey, prefix string, after []byte, limit int) ([]participantPageKey, error) {
 	cur := g.seekHistory(prefix, after)
 	for ks := cur.next(g, prefix); ks != nil; ks = cur.next(g, prefix) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		key := ks.history.key
-		buf = ks.historyOrder(buf[:0])
-		if len(page) == limit && bytes.Compare(buf, page[limit-1].order) >= 0 {
+		order := ks.historyOrder()
+		if len(page) == limit && byteview.String(page[limit-1].order) <= order {
 			break
 		}
-		if composite && (len(key) <= len(prefix)+1 || key[len(prefix)] != 0) {
-			continue
-		}
-		pos, found := slices.BinarySearchFunc(page, buf, func(k participantPageKey, order []byte) int { return bytes.Compare(k.order, order) })
+		pos, found := slices.BinarySearchFunc(page, order, func(k participantPageKey, order string) int { return strings.Compare(byteview.String(k.order), order) })
 		if found {
 			continue
 		}
@@ -181,9 +161,8 @@ func (g *replicatedParticipantGroup) mergePageHistory(ctx context.Context, page 
 		} else if len(page) < cap(page) {
 			slot = page[:len(page)+1][len(page)]
 		}
-		slot.order = append(slot.order[:0], buf...)
+		slot.order = append(slot.order[:0], order...)
 		slot.key = append(slot.key[:0], key...)
-		slot.kind = ks.scalarKind
 		page = slices.Insert(page, pos, slot)
 	}
 	return page, nil

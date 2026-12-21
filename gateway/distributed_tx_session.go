@@ -72,8 +72,8 @@ func EncodeDistributedTablePrefix(table string) []byte {
 // single-column primary key, the key's text (a string or a number's canonical
 // spelling). A composite key reports ok with an empty pk.
 func DecodeDistributedKey(encoded []byte) (table, pk string, ok bool) {
-	name, raw, ordered, ok := splitDistributedKey(encoded)
-	if !ok || !ordered {
+	name, raw, ok := splitDistributedKey(encoded)
+	if !ok {
 		return "", "", false
 	}
 	comp, text, next, err := orderedkey.DecodeComponent(nil, raw, 0)
@@ -86,26 +86,14 @@ func DecodeDistributedKey(encoded []byte) (table, pk string, ok bool) {
 	return strings.Clone(name), pk, true
 }
 
-// DecodeDistributedKeyAny splits an encoded distributed key into (table, raw, isOrdered).
-// When isOrdered is true, raw holds canonical orderedkey bytes for a composite key.
-func DecodeDistributedKeyAny(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
-	table, raw, isOrdered, ok = splitDistributedKey(encoded)
-	return strings.Clone(table), raw, isOrdered, ok
-}
-
-// Both results borrow encoded until the caller reuses its buffer.
-func splitDistributedKey(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
+// splitDistributedKey splits table, NUL, NUL, tuple. Both results borrow
+// encoded until the caller reuses its buffer.
+func splitDistributedKey(encoded []byte) (table string, orderedKey []byte, ok bool) {
 	sep := bytes.IndexByte(encoded, 0)
-	if sep <= 0 || sep+1 >= len(encoded) {
-		return "", nil, false, false
+	if sep <= 0 || sep+2 >= len(encoded) || encoded[sep+1] != 0 {
+		return "", nil, false
 	}
-	if encoded[sep+1] == 0 {
-		if sep+2 >= len(encoded) {
-			return "", nil, false, false
-		}
-		return byteview.String(encoded[:sep]), encoded[sep+2:], true, true
-	}
-	return byteview.String(encoded[:sep]), encoded[sep+1:], false, true
+	return byteview.String(encoded[:sep]), encoded[sep+2:], true
 }
 
 func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {

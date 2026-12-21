@@ -71,11 +71,10 @@ func TestReplicatedParticipantGroupSlabLookupZeroAlloc(t *testing.T) {
 	}
 	key := EncodeDistributedKey("users", "42")
 	ks := g.getOrCreateKey(key)
-	ks.scalarKind = replicatedKeyKindNumber
 
 	allocs := testing.AllocsPerRun(500, func() {
 		got := g.lookupKey(key)
-		if got == nil || got.scalarKind != replicatedKeyKindNumber {
+		if got != ks {
 			t.Fatalf("lookupKey failed")
 		}
 	})

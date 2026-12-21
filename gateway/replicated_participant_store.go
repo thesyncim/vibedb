@@ -109,12 +109,6 @@ type replicatedPointBatchQuery struct {
 	table      string
 	pk         string
 	orderedKey []byte
-	hint       replicatedKeyKind
-}
-
-type replicatedPointBatchAnswer struct {
-	pt             ReplicatedPointResult
-	discoveredKind replicatedKeyKind
 }
 
 type participantProposeHook func(op distributedtxn.ReplicatedOperation, groupID uint64, cmd []byte)
@@ -157,14 +151,6 @@ type ReplicatedShardParticipantStore struct {
 	scanSQLCache map[scanSQLKey]string
 }
 
-type replicatedKeyKind uint8
-
-const (
-	replicatedKeyKindUnknown replicatedKeyKind = iota
-	replicatedKeyKindString
-	replicatedKeyKindNumber
-)
-
 type replicatedMVCCKeyState struct {
 	history         historyNode
 	chain           hlc.VersionChain[[]byte]
@@ -172,7 +158,6 @@ type replicatedMVCCKeyState struct {
 	lastReadTS      hlc.Timestamp
 	activeIntentTxn uint64
 	activeIntentTS  hlc.Timestamp
-	scalarKind      replicatedKeyKind
 	seeded          bool
 	historyHeight   uint8 // zero when absent (including negative point lookups)
 }
@@ -192,20 +177,18 @@ type replicatedStagedTxn struct {
 	paged    bool
 	progress pagedTargetProgress
 	// streamed marks a paged target staged from a write set the store never
-	// held: it has no intents, pre-images or kinds, and its commit raises
+	// held: it has no intents or pre-images, and its commit raises
 	// the group's commit floor instead of publishing keys.
-	streamed   bool
-	intents    []distributedtxn.WriteIntent
-	preImages  map[string]replicatedPreImage
-	scalarKind map[string]replicatedKeyKind
+	streamed  bool
+	intents   []distributedtxn.WriteIntent
+	preImages map[string]replicatedPreImage
 }
 
 type observedKeySnapshot struct {
-	length     uint64
-	hash       [32]byte
-	found      bool
-	scalarKind replicatedKeyKind
-	locked     bool
+	length uint64
+	hash   [32]byte
+	found  bool
+	locked bool
 	// written marks a key the transaction also writes on this group; a
 	// read span exempts it, as the shard exempts the writer's own keys.
 	written bool
@@ -345,16 +328,16 @@ func (l *txnReadLog) lookup(key []byte) (observedKeySnapshot, bool) {
 	return observedKeySnapshot{}, false
 }
 
-func (l *txnReadLog) record(key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
+func (l *txnReadLog) record(key []byte, found bool, val []byte, nowNano int64) {
 	l.lastAccess = nowNano
 	if l.spill != nil {
-		l.spill.put(key, makeObservedKeySnapshot(found, val, scalarKind), false)
+		l.spill.put(key, makeObservedKeySnapshot(found, val), false)
 		return
 	}
 	if len(l.entries) >= txnReadLogSpillEntries {
 		l.spillLocked()
 		if l.spill != nil {
-			l.spill.put(key, makeObservedKeySnapshot(found, val, scalarKind), false)
+			l.spill.put(key, makeObservedKeySnapshot(found, val), false)
 			return
 		}
 	}
@@ -367,7 +350,7 @@ func (l *txnReadLog) record(key []byte, found bool, val []byte, scalarKind repli
 	l.entries = append(l.entries, txnReadEntry{
 		keyOff: off,
 		keyLen: uint32(len(key)),
-		obs:    makeObservedKeySnapshot(found, val, scalarKind),
+		obs:    makeObservedKeySnapshot(found, val),
 	})
 	if l.index != nil {
 		l.index[string(key)] = idx
@@ -404,15 +387,14 @@ func (l *txnReadLog) clonePooled() *txnReadLog {
 	return dst
 }
 
-func makeObservedKeySnapshot(found bool, val []byte, scalarKind replicatedKeyKind) observedKeySnapshot {
+func makeObservedKeySnapshot(found bool, val []byte) observedKeySnapshot {
 	if !found {
-		return observedKeySnapshot{found: false, scalarKind: scalarKind}
+		return observedKeySnapshot{}
 	}
 	return observedKeySnapshot{
-		found:      true,
-		length:     uint64(len(val)),
-		hash:       sha256.Sum256(val),
-		scalarKind: scalarKind,
+		found:  true,
+		length: uint64(len(val)),
+		hash:   sha256.Sum256(val),
 	}
 }
 
@@ -436,8 +418,6 @@ func (o observedKeySnapshot) canUseDigestCheck() bool {
 type replicatedParticipantGroup struct {
 	historyRoot       uint32
 	scratchDir        string
-	historyScratch    []byte
-	pageOrder         []byte // bounded seek-key scratch, protected by mu
 	mu                sync.RWMutex
 	keyIdx            map[string]uint32
 	keyStates         []replicatedMVCCKeyState
@@ -458,7 +438,7 @@ type replicatedParticipantGroup struct {
 	gcCounter     uint64
 }
 
-func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
+func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, nowNano int64) {
 	if txnID == 0 {
 		return
 	}
@@ -474,7 +454,7 @@ func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byt
 			g.txnReadsHighWater = len(g.txnReads)
 		}
 	}
-	reads.record(key, found, val, scalarKind, nowNano)
+	reads.record(key, found, val, nowNano)
 }
 
 func (g *replicatedParticipantGroup) txnReadLocked(txnID uint64, key []byte) (observedKeySnapshot, bool) {
@@ -597,14 +577,11 @@ func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeySta
 // none: validation compares values on the shard, so a read needs no
 // timestamp-cache entry, and a scan or read of any size costs the group no
 // tracked keys. A key the gateway does not track reads as a fresh state
-// that carries the kind the read discovered and is never stored.
-func (g *replicatedParticipantGroup) readKeyStateLocked(key []byte, kind replicatedKeyKind, readTS hlc.Timestamp) *replicatedMVCCKeyState {
+// that is never stored.
+func (g *replicatedParticipantGroup) readKeyStateLocked(key []byte, readTS hlc.Timestamp) *replicatedMVCCKeyState {
 	ks := g.lookupKey(key)
 	if ks == nil {
-		return &replicatedMVCCKeyState{scalarKind: kind}
-	}
-	if kind != replicatedKeyKindUnknown {
-		g.setScalarKind(ks, kind)
+		return &replicatedMVCCKeyState{}
 	}
 	if ks.lastReadTS.Less(readTS) {
 		ks.lastReadTS = readTS
@@ -1129,128 +1106,28 @@ func isReplicatedWriteConflictRefusal(err error) bool {
 			refusal.Outcome.Code == raftserve.OutcomeRequestConflict)
 }
 
-func (s *ReplicatedShardParticipantStore) resolveScalarForKey(
-	spec distribution.DistributionSpec,
-	manifest *distribution.Manifest,
-	route ReplicatedRoute,
-	pk string,
-	hint replicatedKeyKind,
-) (primary distribution.Scalar, fallback *distribution.Scalar, err error) {
-	if hint == replicatedKeyKindString {
-		return distribution.NewString(pk), nil, nil
-	}
-	numScalar, numErr := distribution.NewNumber(pk)
-	if hint == replicatedKeyKindNumber && numErr == nil {
-		return numScalar, nil, nil
-	}
-	strScalar := distribution.NewString(pk)
-	if numErr != nil {
-		return strScalar, nil, nil
-	}
-	// pk is syntactically a valid number, so disambiguate using shard routing.
-	mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	numRoutes := scalarRoutesToShard(mapper, manifest, numScalar, route.Shard)
-	strRoutes := scalarRoutesToShard(mapper, manifest, strScalar, route.Shard)
-	if numRoutes && !strRoutes {
-		return numScalar, nil, nil
-	}
-	if strRoutes && !numRoutes {
-		return strScalar, nil, nil
-	}
-	return numScalar, &strScalar, nil
-}
-
-func scalarRoutesToShard(
-	mapper *distribution.NativeMapper,
-	manifest *distribution.Manifest,
-	scalar distribution.Scalar,
-	shard distribution.ShardID,
-) bool {
-	var tuple [1]distribution.Scalar
-	tuple[0] = scalar
-	point, err := mapper.PointFor(tuple[:])
-	if err != nil {
-		return false
-	}
-	target, ok := manifest.ResolvePointTarget(point)
-	return ok && target.Shard == shard
-}
-
-// A batch keeps encoded keys in bounded blocks. Returned slices remain
-// valid when the next block is allocated and cannot grow into a neighbor.
-type scalarKeyBlock []byte
-
-func (block *scalarKeyBlock) encode(scalar distribution.Scalar) ([]byte, error) {
-	var buf [replication.MaxMutationKeyBytes]byte
-	key, ok := appendReplicatedSQLScalarKey(buf[:0], scalar)
-	if !ok || len(key) == 0 {
-		return nil, ErrReplicatedTransaction
-	}
-	if block == nil {
-		return bytes.Clone(key), nil
-	}
-	if len(*block) < len(key) {
-		*block = make([]byte, max(1024, len(key)))
-	}
-	out := (*block)[:len(key):len(key)]
-	copy(out, key)
-	*block = (*block)[len(key):]
-	return out, nil
-}
-
-func encodeOrderedScalarKey(scalar distribution.Scalar) ([]byte, error) {
-	return (*scalarKeyBlock)(nil).encode(scalar)
-}
-
 func (s *ReplicatedShardParticipantStore) readPointFromShard(
 	ctx context.Context,
 	groupID uint64,
 	table string,
-	pk string,
-	orderedKeyArg []byte,
-	hint replicatedKeyKind,
-) (pt ReplicatedPointResult, discoveredKind replicatedKeyKind, err error) {
+	orderedKey []byte,
+) (ReplicatedPointResult, error) {
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {
-		return ReplicatedPointResult{}, replicatedKeyKindUnknown, err
+		return ReplicatedPointResult{}, err
 	}
 	snap := s.catalog.Current()
 	if snap == nil {
-		return ReplicatedPointResult{}, replicatedKeyKindUnknown, ErrNoCatalog
+		return ReplicatedPointResult{}, ErrNoCatalog
 	}
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
-			return ReplicatedPointResult{}, replicatedKeyKindUnknown, routeErr
+			return ReplicatedPointResult{}, routeErr
 		}
-		profile, spec, manifest, profErr := s.resolveTableProfile(snap, table)
+		profile, _, _, profErr := s.resolveTableProfile(snap, table)
 		if profErr != nil {
-			return ReplicatedPointResult{}, replicatedKeyKindUnknown, profErr
-		}
-		if len(orderedKeyArg) > 0 {
-			res, readErr := s.executor.ReadPoint(authCtx, route, ReplicatedPointRead{
-				Relation:       profile.Relation,
-				Key:            orderedKeyArg,
-				MinimumApplied: 1,
-				MaxValueBytes:  profile.MaxDocumentBytes,
-				Linearizable:   true,
-			})
-			if readErr != nil {
-				if next, ok := s.maybeRefresh(authCtx, snap, readErr); ok {
-					snap = next
-					continue
-				}
-				return ReplicatedPointResult{}, replicatedKeyKindUnknown, readErr
-			}
-			return res, replicatedKeyKindUnknown, nil
-		}
-		primary, fallback, scErr := s.resolveScalarForKey(spec, manifest, route, pk, hint)
-		if scErr != nil {
-			return ReplicatedPointResult{}, replicatedKeyKindUnknown, scErr
-		}
-		orderedKey, keyErr := encodeOrderedScalarKey(primary)
-		if keyErr != nil {
-			return ReplicatedPointResult{}, replicatedKeyKindUnknown, keyErr
+			return ReplicatedPointResult{}, profErr
 		}
 		res, readErr := s.executor.ReadPoint(authCtx, route, ReplicatedPointRead{
 			Relation:       profile.Relation,
@@ -1264,40 +1141,11 @@ func (s *ReplicatedShardParticipantStore) readPointFromShard(
 				snap = next
 				continue
 			}
-			return ReplicatedPointResult{}, replicatedKeyKindUnknown, readErr
+			return ReplicatedPointResult{}, readErr
 		}
-		if res.Found {
-			kind := replicatedKeyKindString
-			if primary.Kind() == distribution.KindNumber {
-				kind = replicatedKeyKindNumber
-			}
-			return res, kind, nil
-		}
-		if fallback != nil {
-			fbKey, fbErr := encodeOrderedScalarKey(*fallback)
-			if fbErr == nil {
-				fbRes, fbReadErr := s.executor.ReadPoint(authCtx, route, ReplicatedPointRead{
-					Relation:       profile.Relation,
-					Key:            fbKey,
-					MinimumApplied: 1,
-					MaxValueBytes:  profile.MaxDocumentBytes,
-					Linearizable:   true,
-				})
-				if fbReadErr != nil {
-					if next, ok := s.maybeRefresh(authCtx, snap, fbReadErr); ok {
-						snap = next
-						continue
-					}
-					return ReplicatedPointResult{}, replicatedKeyKindUnknown, fbReadErr
-				}
-				if fbRes.Found {
-					return fbRes, replicatedKeyKindString, nil
-				}
-			}
-		}
-		return res, hint, nil
+		return res, nil
 	}
-	return ReplicatedPointResult{}, replicatedKeyKindUnknown, ErrStaleGeneration
+	return ReplicatedPointResult{}, ErrStaleGeneration
 }
 
 // ReadMVCC implements distributedtxn.ParticipantStore by executing a live RF3
@@ -1314,16 +1162,14 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		return distributedtxn.ParticipantReadResult{}, err
 	}
 	isGidx := isDistributedGlobalIndexKey(key)
-	table, raw, isOrdered, ok := DecodeDistributedKeyAny(key)
+	table, orderedKey, ok := splitDistributedKey(key)
 	if !ok && !isGidx {
 		return distributedtxn.ParticipantReadResult{}, fmt.Errorf("gateway: invalid distributed key %q", key)
 	}
 	g := s.getOrCreateGroup(groupID)
 
-	var hint replicatedKeyKind
 	g.mu.RLock()
 	if ks := g.lookupKey(key); ks != nil {
-		hint = ks.scalarKind
 		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID {
 			if cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
 				conflictTxn := ks.activeIntentTxn
@@ -1340,16 +1186,13 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	g.mu.RUnlock()
 
 	var (
-		pt             ReplicatedPointResult
-		discoveredKind replicatedKeyKind
-		err            error
+		pt  ReplicatedPointResult
+		err error
 	)
 	if isGidx {
 		pt, err = s.readPointGlobalIndexFromShard(ctx, groupID, key)
-	} else if isOrdered {
-		pt, discoveredKind, err = s.readPointFromShard(ctx, groupID, table, "", raw, hint)
 	} else {
-		pt, discoveredKind, err = s.readPointFromShard(ctx, groupID, table, string(raw), nil, hint)
+		pt, err = s.readPointFromShard(ctx, groupID, table, orderedKey)
 	}
 	if err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
@@ -1377,7 +1220,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		s.maybeAmortizedGCLocked(g)
 		g.mu.Unlock()
 	}()
-	ks := g.readKeyStateLocked(key, discoveredKind, cut.ReadTS)
+	ks := g.readKeyStateLocked(key, cut.ReadTS)
 	if restart, ok := g.floorRestartLocked(cut); ok {
 		return restart, nil
 	}
@@ -1409,14 +1252,14 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 				}, nil
 			}
 			if !res.Found {
-				g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
+				g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
 				return distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadVisible,
 					Found:     false,
 					VersionTS: res.Entry.TS,
 				}, nil
 			}
-			g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, ks.scalarKind, nowNano)
+			g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, nowNano)
 			return distributedtxn.ParticipantReadResult{
 				Decision:  hlc.ReadVisible,
 				Found:     true,
@@ -1426,13 +1269,13 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		}
 	}
 	if !pt.Found {
-		g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
+		g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
 		return distributedtxn.ParticipantReadResult{
 			Decision: hlc.ReadVisible,
 			Found:    false,
 		}, nil
 	}
-	g.recordTxnReadLocked(readerTxnID, key, true, pt.Value, ks.scalarKind, nowNano)
+	g.recordTxnReadLocked(readerTxnID, key, true, pt.Value, nowNano)
 	return distributedtxn.ParticipantReadResult{
 		Decision: hlc.ReadVisible,
 		Found:    true,
@@ -1469,14 +1312,12 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 
 	g.mu.RLock()
 	for i, key := range keys {
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(key)
+		table, orderedKey, ok := splitDistributedKey(key)
 		if !ok && !isDistributedGlobalIndexKey(key) {
 			g.mu.RUnlock()
 			return nil, fmt.Errorf("gateway: invalid distributed key %q", key)
 		}
-		var hint replicatedKeyKind
 		if ks := g.lookupKey(key); ks != nil {
-			hint = ks.scalarKind
 			if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID &&
 				cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
 				results[i] = distributedtxn.ParticipantReadResult{
@@ -1487,13 +1328,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 				continue
 			}
 		}
-		q := replicatedPointBatchQuery{key: key, table: table, hint: hint}
-		if isOrdered {
-			q.orderedKey = raw
-		} else {
-			q.pk = string(raw)
-		}
-		queries = append(queries, q)
+		queries = append(queries, replicatedPointBatchQuery{key: key, table: table, orderedKey: orderedKey})
 		queryIdx = append(queryIdx, i)
 	}
 	g.mu.RUnlock()
@@ -1523,7 +1358,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 	for j, ans := range answers {
 		idx := queryIdx[j]
 		key := keys[idx]
-		ks := g.readKeyStateLocked(key, ans.discoveredKind, cut.ReadTS)
+		ks := g.readKeyStateLocked(key, cut.ReadTS)
 		if restart, ok := g.floorRestartLocked(cut); ok {
 			results[idx] = restart
 			continue
@@ -1556,7 +1391,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 					continue
 				}
 				if !res.Found {
-					g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
+					g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
 					results[idx] = distributedtxn.ParticipantReadResult{
 						Decision:  hlc.ReadVisible,
 						Found:     false,
@@ -1564,7 +1399,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 					}
 					continue
 				}
-				g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, ks.scalarKind, nowNano)
+				g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, nowNano)
 				results[idx] = distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadVisible,
 					Found:     true,
@@ -1574,19 +1409,19 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 				continue
 			}
 		}
-		if !ans.pt.Found {
-			g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
+		if !ans.Found {
+			g.recordTxnReadLocked(readerTxnID, key, false, nil, nowNano)
 			results[idx] = distributedtxn.ParticipantReadResult{
 				Decision: hlc.ReadVisible,
 				Found:    false,
 			}
 			continue
 		}
-		g.recordTxnReadLocked(readerTxnID, key, true, ans.pt.Value, ks.scalarKind, nowNano)
+		g.recordTxnReadLocked(readerTxnID, key, true, ans.Value, nowNano)
 		results[idx] = distributedtxn.ParticipantReadResult{
 			Decision: hlc.ReadVisible,
 			Found:    true,
-			Value:    bytes.Clone(ans.pt.Value),
+			Value:    bytes.Clone(ans.Value),
 		}
 	}
 	return results, nil
@@ -1693,30 +1528,32 @@ func tablePrimaryKeyColumn(pkPointer string) string {
 	return col
 }
 
-func decodeJSONPrimaryKeyCell(raw []byte) (string, replicatedKeyKind, error) {
+// decodeJSONPrimaryKeyCell returns a primary key cell's text and whether
+// it is a number.
+func decodeJSONPrimaryKeyCell(raw []byte) (text string, number bool, err error) {
 	var entries [8]vibejson.IndexEntry
 	idx, err := vibejson.BuildIndex(raw, entries[:])
 	if err != nil {
-		return "", replicatedKeyKindUnknown, err
+		return "", false, err
 	}
 	val := idx.Root().Raw()
 	switch val.Kind() {
 	case jsondoc.String:
 		if b, ok := val.StringBytes(); ok {
-			return string(b), replicatedKeyKindString, nil
+			return string(b), false, nil
 		}
 		decoded, ok, decErr := val.AppendText(nil)
 		if decErr != nil || !ok {
-			return "", replicatedKeyKindUnknown, fmt.Errorf("gateway: invalid string primary key cell")
+			return "", false, fmt.Errorf("gateway: invalid string primary key cell")
 		}
-		return string(decoded), replicatedKeyKindString, nil
+		return string(decoded), false, nil
 	case jsondoc.Number:
 		if text, ok := val.NumberText(); ok {
-			return text, replicatedKeyKindNumber, nil
+			return text, true, nil
 		}
-		return "", replicatedKeyKindUnknown, fmt.Errorf("gateway: invalid numeric primary key cell")
+		return "", false, fmt.Errorf("gateway: invalid numeric primary key cell")
 	default:
-		return "", replicatedKeyKindUnknown, fmt.Errorf("gateway: unsupported primary key cell kind %v", val.Kind())
+		return "", false, fmt.Errorf("gateway: unsupported primary key cell kind %v", val.Kind())
 	}
 }
 
@@ -1776,26 +1613,22 @@ func canAddIntentBuckets(
 	return len(coalesceIntentScopes(candidate)) <= distributedtxn.MaxIntentScopes
 }
 
-// The returned mutations and scalar-kind map borrow immutable intent
+// The returned mutations borrow immutable intent
 // bytes. Streamed callers serialize before chunk reuse. StageIntents
 // owns the entire batch through resolution.
 func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	snap *Snapshot,
-	groupID uint64,
-	route ReplicatedRoute,
 	intents []distributedtxn.WriteIntent,
 	readKeys [][]byte,
 	txnReads *txnReadLog,
-	g *replicatedParticipantGroup,
 	preImages map[string]replicatedPreImage,
-) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, map[string]replicatedKeyKind, targetMutationBuildMeta, error) {
+) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, targetMutationBuildMeta, error) {
 	if err := txnReads.err(); err != nil {
-		return nil, nil, 0, nil, targetMutationBuildMeta{}, err
+		return nil, nil, 0, targetMutationBuildMeta{}, err
 	}
 	byRelation := make(map[replication.RelationID][]replication.Mutation)
 	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
 	seenBuckets := make(map[uint32]struct{}, len(intents)+len(readKeys))
-	scalarKinds := make(map[string]replicatedKeyKind, len(intents))
 	checkKeys := readKeys
 	if txnReads != nil && !txnReads.noLockedChecks {
 		txnReads.forEachLocked(func(key []byte) {
@@ -1830,16 +1663,6 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		meta           targetMutationBuildMeta
 	)
 
-	// A scalar is consumed by key encoding and routing before the next
-	// iteration. Reuse its index and the last compiled path across the batch.
-	var entries [64]vibejson.IndexEntry
-	var pointer vibejson.CompiledPointer
-	var path string
-	var compiled bool
-	var keys *scalarKeyBlock
-	if len(intents) > 1 {
-		keys = new(scalarKeyBlock)
-	}
 	for _, intent := range intents {
 		if isDistributedGlobalIndexKey(intent.Key) {
 			var gidxReads map[string]observedKeySnapshot
@@ -1848,13 +1671,13 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			rel, mut, b32, bits, observedCheck, gErr := s.buildGlobalIndexTargetMutation(snap, intent, gidxReads, preImages)
 			if gErr != nil {
-				return nil, nil, 0, nil, targetMutationBuildMeta{}, gErr
+				return nil, nil, 0, targetMutationBuildMeta{}, gErr
 			}
 			if !haveBits {
 				bucketBits = bits
 				haveBits = true
 			} else if bucketBits != bits {
-				return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
+				return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 			}
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 			seenBuckets[b32] = struct{}{}
@@ -1869,107 +1692,43 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			continue
 		}
-		table, raw, isOrdered, ok := splitDistributedKey(intent.Key)
+		table, raw, ok := splitDistributedKey(intent.Key)
 		if !ok {
-			return nil, nil, 0, nil, targetMutationBuildMeta{}, fmt.Errorf("gateway: invalid distributed intent key %q", intent.Key)
+			return nil, nil, 0, targetMutationBuildMeta{}, fmt.Errorf("gateway: invalid distributed intent key %q", intent.Key)
 		}
-		profile, spec, manifest, err := s.resolveTableProfile(snap, table)
+		profile, spec, _, err := s.resolveTableProfile(snap, table)
 		if err != nil {
-			return nil, nil, 0, nil, targetMutationBuildMeta{}, err
+			return nil, nil, 0, targetMutationBuildMeta{}, err
 		}
 		bits := spec.EffectiveBucketBits()
 		if !haveBits {
 			bucketBits = bits
 			haveBits = true
 		} else if bucketBits != bits {
-			return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
+			return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
 
 		keyStr := byteview.String(intent.Key)
 		obs, hasObs := txnReads.lookup(intent.Key)
 
-		var (
-			orderedKey []byte
-			point      distribution.KeyspacePoint
-		)
-		if isOrdered {
+		var orderedKey []byte
+		if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 {
+			_, docOrderedKey, _, pkErr := extractDistributedPrimaryTuple(intent.Value, profile.PrimaryKeys)
+			if pkErr != nil {
+				return nil, nil, 0, targetMutationBuildMeta{}, pkErr
+			}
+			orderedKey = docOrderedKey
+		}
+		if len(orderedKey) == 0 {
 			orderedKey = bytes.Clone(raw)
-			if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 {
-				_, docOrderedKey, _, pkErr := extractDistributedPrimaryTuple(intent.Value, profile.PrimaryKeys)
-				if pkErr != nil {
-					return nil, nil, 0, nil, targetMutationBuildMeta{}, pkErr
-				}
-				if len(docOrderedKey) > 0 {
-					orderedKey = docOrderedKey
-				}
-			}
-			var ptErr error
-			point, ptErr = pointForOrderedCompositeKey(orderedKey, spec.Arity, bits)
-			if ptErr != nil {
-				return nil, nil, 0, nil, targetMutationBuildMeta{}, ptErr
-			}
-		} else {
-			pk := byteview.String(raw)
-			var scalar distribution.Scalar
-			var kind replicatedKeyKind
-			if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 && len(profile.PrimaryKeys) == 1 {
-				if !compiled || path != profile.PrimaryKeys[0] {
-					path = profile.PrimaryKeys[0]
-					pointer, err = vibejson.CompilePointer(path)
-					if err != nil {
-						return nil, nil, 0, nil, targetMutationBuildMeta{}, err
-					}
-					compiled = true
-				}
-				sc, _, pkErr := extractScalarKey(intent.Value, path, pointer, entries[:])
-				if pkErr != nil {
-					return nil, nil, 0, nil, targetMutationBuildMeta{}, pkErr
-				}
-				scalar = sc
-				if sc.Kind() == distribution.KindNumber {
-					kind = replicatedKeyKindNumber
-				} else {
-					kind = replicatedKeyKindString
-				}
-			} else {
-				hint := obs.scalarKind
-				if hint == replicatedKeyKindUnknown {
-					g.mu.RLock()
-					if ks := g.lookupKey(intent.Key); ks != nil {
-						hint = ks.scalarKind
-					}
-					g.mu.RUnlock()
-				}
-				sc, _, scErr := s.resolveScalarForKey(spec, manifest, route, pk, hint)
-				if scErr != nil {
-					return nil, nil, 0, nil, targetMutationBuildMeta{}, scErr
-				}
-				scalar = sc
-				if sc.Kind() == distribution.KindNumber {
-					kind = replicatedKeyKindNumber
-				} else {
-					kind = replicatedKeyKindString
-				}
-			}
-			scalarKinds[keyStr] = kind
-
-			var keyErr error
-			orderedKey, keyErr = keys.encode(scalar)
-			if keyErr != nil {
-				return nil, nil, 0, nil, targetMutationBuildMeta{}, keyErr
-			}
-			mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, bits)
-			var tuple [1]distribution.Scalar
-			tuple[0] = scalar
-			var ptErr error
-			point, ptErr = mapper.PointFor(tuple[:])
-			if ptErr != nil {
-				return nil, nil, 0, nil, targetMutationBuildMeta{}, ptErr
-			}
+		}
+		point, ptErr := pointForOrderedCompositeKey(orderedKey, spec.Arity, bits)
+		if ptErr != nil {
+			return nil, nil, 0, targetMutationBuildMeta{}, ptErr
 		}
 		bucket, bucketOK := distribution.VirtualBucketForPoint(point, bits)
 		if !bucketOK {
-			return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
+			return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
 		b32 := uint32(bucket)
 		scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
@@ -2024,7 +1783,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				}
 			}
 		default:
-			return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
+			return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
 		byRelation[profile.Relation] = append(byRelation[profile.Relation], mut)
 		if seenRelKeys != nil {
@@ -2089,11 +1848,11 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				meta.hasReadChecks = true
 				continue
 			}
-			table, raw, isOrdered, ok := DecodeDistributedKeyAny(rk)
+			table, raw, ok := splitDistributedKey(rk)
 			if !ok {
-				continue
+				return nil, nil, 0, targetMutationBuildMeta{}, fmt.Errorf("gateway: invalid distributed read key %q", rk)
 			}
-			profile, spec, manifest, err := s.resolveTableProfile(snap, table)
+			profile, spec, _, err := s.resolveTableProfile(snap, table)
 			if err != nil {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
@@ -2104,145 +1863,53 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				continue
 			}
 
-			var candMutsBuf [2]replication.Mutation
-			candMuts := candMutsBuf[:0]
-			var candBucketsBuf [2]uint32
-			candBuckets := candBucketsBuf[:0]
-			candBytes := 0
-			candValid := true
-			if isOrdered {
-				orderedKey := bytes.Clone(raw)
-				if len(orderedKey) > replication.MaxMutationKeyBytes ||
-					(profile.MaxKeyBytes > 0 && len(orderedKey) > int(profile.MaxKeyBytes)) {
-					candValid = false
-				} else if _, exists := seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(orderedKey)}]; !exists {
-					point, ptErr := pointForOrderedCompositeKey(orderedKey, spec.Arity, bits)
-					if ptErr != nil {
-						candValid = false
-					} else if bucket, bucketOK := distribution.VirtualBucketForPoint(point, bits); !bucketOK {
-						candValid = false
-					} else {
-						var mut replication.Mutation
-						if obs.found {
-							mut = replication.Mutation{
-								Kind:                replication.MutationCheckDigestEqual,
-								Key:                 orderedKey,
-								ExpectedValueLength: obs.length,
-								ExpectedValueDigest: replication.Digest(obs.hash),
-							}
-						} else {
-							mut = replication.Mutation{
-								Kind: replication.MutationCheckAbsent,
-								Key:  orderedKey,
-							}
-						}
-						candMuts = append(candMuts, mut)
-						candBuckets = append(candBuckets, uint32(bucket))
-						candBytes += estimatedMutationWireBytes(mut)
-					}
-				}
-			} else {
-				pk := byteview.String(raw)
-				hint := obs.scalarKind
-				if hint == replicatedKeyKindUnknown {
-					g.mu.RLock()
-					if ks := g.lookupKey(rk); ks != nil {
-						hint = ks.scalarKind
-					}
-					g.mu.RUnlock()
-				}
-				primary, fallback, scErr := s.resolveScalarForKey(spec, manifest, route, pk, hint)
-				if scErr != nil {
-					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
-					continue
-				}
-				if obs.found && fallback != nil {
-					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
-					continue
-				}
-
-				var scalarsBuf [2]distribution.Scalar
-				scalars := scalarsBuf[:1]
-				scalars[0] = primary
-				if !obs.found && fallback != nil {
-					scalars = scalarsBuf[:2]
-					scalars[1] = *fallback
-				}
-
-				mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, bits)
-				for _, sc := range scalars {
-					orderedKey, keyErr := encodeOrderedScalarKey(sc)
-					if keyErr != nil || len(orderedKey) > replication.MaxMutationKeyBytes ||
-						(profile.MaxKeyBytes > 0 && len(orderedKey) > int(profile.MaxKeyBytes)) {
-						candValid = false
-						break
-					}
-					if _, exists := seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(orderedKey)}]; exists {
-						continue
-					}
-					var tuple [1]distribution.Scalar
-					tuple[0] = sc
-					point, ptErr := mapper.PointFor(tuple[:])
-					if ptErr != nil {
-						candValid = false
-						break
-					}
-					bucket, bucketOK := distribution.VirtualBucketForPoint(point, bits)
-					if !bucketOK {
-						candValid = false
-						break
-					}
-					var mut replication.Mutation
-					if obs.found {
-						mut = replication.Mutation{
-							Kind:                replication.MutationCheckDigestEqual,
-							Key:                 orderedKey,
-							ExpectedValueLength: obs.length,
-							ExpectedValueDigest: replication.Digest(obs.hash),
-						}
-					} else {
-						mut = replication.Mutation{
-							Kind: replication.MutationCheckAbsent,
-							Key:  orderedKey,
-						}
-					}
-					candMuts = append(candMuts, mut)
-					candBuckets = append(candBuckets, uint32(bucket))
-					candBytes += estimatedMutationWireBytes(mut)
-				}
-			}
-			if !candValid {
+			if len(raw) > replication.MaxMutationKeyBytes ||
+				(profile.MaxKeyBytes > 0 && len(raw) > int(profile.MaxKeyBytes)) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
 			}
-			if len(candMuts) == 0 {
+			if _, exists := seenRelKeys[relationBatchKey{rel: profile.Relation, key: byteview.String(raw)}]; exists {
 				continue
 			}
+			point, ptErr := pointForOrderedCompositeKey(raw, spec.Arity, bits)
+			if ptErr != nil {
+				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
+				continue
+			}
+			bucket, bucketOK := distribution.VirtualBucketForPoint(point, bits)
+			if !bucketOK {
+				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
+				continue
+			}
+			b32 := uint32(bucket)
 			_, relExists := byRelation[profile.Relation]
 			if (!relExists && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-				!canAddIntentBuckets(scopes, seenBuckets, candBuckets) {
+				!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
+			}
+			mut := replication.Mutation{Kind: replication.MutationCheckAbsent, Key: bytes.Clone(raw)}
+			if obs.found {
+				mut.Kind = replication.MutationCheckDigestEqual
+				mut.ExpectedValueLength = obs.length
+				mut.ExpectedValueDigest = replication.Digest(obs.hash)
 			}
 			if !haveBits {
 				bucketBits = bits
 				haveBits = true
 			}
-			for i, mut := range candMuts {
-				byRelation[profile.Relation] = append(byRelation[profile.Relation], mut)
-				seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(mut.Key)}] = struct{}{}
-				b32 := candBuckets[i]
-				scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
-				seenBuckets[b32] = struct{}{}
-			}
-			totalMutations += len(candMuts)
-			estimatedBytes += candBytes
+			byRelation[profile.Relation] = append(byRelation[profile.Relation], mut)
+			seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(mut.Key)}] = struct{}{}
+			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
+			seenBuckets[b32] = struct{}{}
+			totalMutations++
+			estimatedBytes += estimatedMutationWireBytes(mut)
 			meta.hasReadChecks = true
 		}
 	}
 
 	if len(byRelation) == 0 {
-		return nil, nil, 0, scalarKinds, meta, nil
+		return nil, nil, 0, meta, nil
 	}
 
 	batches := make([]replication.RelationMutationBatch, 0, len(byRelation))
@@ -2266,15 +1933,14 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	})
 	scopes = coalesceIntentScopes(scopes)
 	if !distributedtxn.ValidateIntentScopes(scopes, bucketBits) {
-		return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
+		return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 	}
-	return batches, scopes, bucketBits, scalarKinds, meta, nil
+	return batches, scopes, bucketBits, meta, nil
 }
 
 func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 	ctx context.Context,
 	groupID uint64,
-	g *replicatedParticipantGroup,
 	keys [][]byte,
 	txnReads *txnReadLog,
 ) error {
@@ -2284,32 +1950,15 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 	queries := make([]replicatedPointBatchQuery, 0, len(keys))
 	obsList := make([]observedKeySnapshot, 0, len(keys))
 	hasObsList := make([]bool, 0, len(keys))
-	g.mu.RLock()
 	for _, key := range keys {
-		table, raw, isOrdered, ok := DecodeDistributedKeyAny(key)
+		table, orderedKey, ok := splitDistributedKey(key)
 		if !ok && !isDistributedGlobalIndexKey(key) {
-			continue
+			return fmt.Errorf("gateway: invalid distributed read key %q", key)
 		}
 		obs, hasObs := txnReads.lookup(key)
-		hint := obs.scalarKind
-		if hint == replicatedKeyKindUnknown {
-			if ks := g.lookupKey(key); ks != nil {
-				hint = ks.scalarKind
-			}
-		}
-		q := replicatedPointBatchQuery{key: key, table: table, hint: hint}
-		if isOrdered {
-			q.orderedKey = raw
-		} else {
-			q.pk = byteview.String(raw)
-		}
-		queries = append(queries, q)
+		queries = append(queries, replicatedPointBatchQuery{key: key, table: table, orderedKey: orderedKey})
 		obsList = append(obsList, obs)
 		hasObsList = append(hasObsList, hasObs)
-	}
-	g.mu.RUnlock()
-	if len(queries) == 0 {
-		return nil
 	}
 	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
 	if err != nil {
@@ -2320,7 +1969,7 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 		return err
 	}
 	for i, ans := range answers {
-		if hasObsList[i] && !obsList[i].matches(ans.pt.Found, ans.pt.Value) {
+		if hasObsList[i] && !obsList[i].matches(ans.Found, ans.Value) {
 			return distributedtxn.ErrSerializationFailure
 		}
 	}
@@ -2335,31 +1984,19 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 func (s *ReplicatedShardParticipantStore) settleWriteIntentConflict(
 	ctx context.Context,
 	groupID uint64,
-	g *replicatedParticipantGroup,
 	intents []distributedtxn.WriteIntent,
 ) {
 	if s.txnRecords.Load() == nil || len(intents) == 0 {
 		return
 	}
 	queries := make([]replicatedPointBatchQuery, 0, len(intents))
-	g.mu.RLock()
 	for _, intent := range intents {
-		table, raw, isOrdered, ok := splitDistributedKey(intent.Key)
+		table, orderedKey, ok := splitDistributedKey(intent.Key)
 		if !ok && !isDistributedGlobalIndexKey(intent.Key) {
 			continue
 		}
-		q := replicatedPointBatchQuery{key: intent.Key, table: table}
-		if ks := g.lookupKey(intent.Key); ks != nil {
-			q.hint = ks.scalarKind
-		}
-		if isOrdered {
-			q.orderedKey = raw
-		} else {
-			q.pk = byteview.String(raw)
-		}
-		queries = append(queries, q)
+		queries = append(queries, replicatedPointBatchQuery{key: intent.Key, table: table, orderedKey: orderedKey})
 	}
-	g.mu.RUnlock()
 	if len(queries) == 0 {
 		return
 	}
@@ -2400,23 +2037,16 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 	ctx context.Context,
 	groupID uint64,
 	queries []replicatedPointBatchQuery,
-) ([]replicatedPointBatchAnswer, error) {
+) ([]ReplicatedPointResult, error) {
 	if len(queries) == 0 {
 		return nil, nil
 	}
 	if len(queries) == 1 {
-		if isDistributedGlobalIndexKey(queries[0].key) {
-			pt, err := s.readPointGlobalIndexFromShard(ctx, groupID, queries[0].key)
-			if err != nil {
-				return nil, err
-			}
-			return []replicatedPointBatchAnswer{{pt: pt}}, nil
-		}
-		pt, kind, err := s.readPointFromShard(ctx, groupID, queries[0].table, queries[0].pk, queries[0].orderedKey, queries[0].hint)
+		pt, err := s.readPointQuery(ctx, groupID, queries[0])
 		if err != nil {
 			return nil, err
 		}
-		return []replicatedPointBatchAnswer{{pt: pt, discoveredKind: kind}}, nil
+		return []ReplicatedPointResult{pt}, nil
 	}
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {
@@ -2426,8 +2056,7 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 	if snap == nil {
 		return nil, ErrNoCatalog
 	}
-	answers := make([]replicatedPointBatchAnswer, len(queries))
-	var keys scalarKeyBlock
+	answers := make([]ReplicatedPointResult, len(queries))
 	const maxBatchPoints = 64
 	for offset := 0; offset < len(queries); offset += maxBatchPoints {
 		end := min(offset+maxBatchPoints, len(queries))
@@ -2438,9 +2067,6 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 				return nil, routeErr
 			}
 			points := make([]ReplicatedBatchPointRead, len(chunk))
-			primaries := make([]distribution.Scalar, len(chunk))
-			fallbacks := make([]*distribution.Scalar, len(chunk))
-			relations := make([]replication.RelationID, len(chunk))
 			for i, q := range chunk {
 				if isDistributedGlobalIndexKey(q.key) {
 					_, profile, _, entryKey, relErr := s.resolveGlobalIndexRelation(snap, q.key)
@@ -2448,30 +2074,13 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 						return nil, relErr
 					}
 					points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: entryKey}
-					relations[i] = profile.Relation
 					continue
 				}
-				profile, spec, manifest, profErr := s.resolveTableProfile(snap, q.table)
+				profile, _, _, profErr := s.resolveTableProfile(snap, q.table)
 				if profErr != nil {
 					return nil, profErr
 				}
-				if len(q.orderedKey) > 0 {
-					points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: q.orderedKey}
-					relations[i] = profile.Relation
-					continue
-				}
-				primary, fallback, scErr := s.resolveScalarForKey(spec, manifest, route, q.pk, q.hint)
-				if scErr != nil {
-					return nil, scErr
-				}
-				orderedKey, keyErr := keys.encode(primary)
-				if keyErr != nil {
-					return nil, keyErr
-				}
-				points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: orderedKey}
-				primaries[i] = primary
-				fallbacks[i] = fallback
-				relations[i] = profile.Relation
+				points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: q.orderedKey}
 			}
 			res, batchErr := s.executor.ReadPointBatch(authCtx, route, ReplicatedBatchRead{
 				Points:         points,
@@ -2487,66 +2096,28 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 				}
 				return nil, batchErr
 			}
-			var fbIdx []int
-			var fbPoints []ReplicatedBatchPointRead
-			for i, q := range chunk {
+			for i := range chunk {
 				val, found, ok := res.Lookup(i)
 				if !ok {
 					return nil, ErrReplicatedRoute
 				}
+				answers[offset+i] = ReplicatedPointResult{Found: found, Applied: res.Applied}
 				if found {
-					var kind replicatedKeyKind
-					if !isDistributedGlobalIndexKey(q.key) && len(q.orderedKey) == 0 {
-						kind = replicatedKeyKindString
-						if primaries[i].Kind() == distribution.KindNumber {
-							kind = replicatedKeyKindNumber
-						}
-					}
-					answers[offset+i] = replicatedPointBatchAnswer{
-						pt:             ReplicatedPointResult{Found: true, Value: bytes.Clone(val), Applied: res.Applied},
-						discoveredKind: kind,
-					}
-					continue
-				}
-				answers[offset+i] = replicatedPointBatchAnswer{
-					pt:             ReplicatedPointResult{Found: false, Applied: res.Applied},
-					discoveredKind: q.hint,
-				}
-				if fallbacks[i] != nil {
-					if fbKey, fbErr := keys.encode(*fallbacks[i]); fbErr == nil {
-						fbIdx = append(fbIdx, i)
-						fbPoints = append(fbPoints, ReplicatedBatchPointRead{Relation: relations[i], Key: fbKey})
-					}
-				}
-			}
-			if len(fbPoints) > 0 {
-				fbRes, fbErr := s.executor.ReadPointBatch(authCtx, route, ReplicatedBatchRead{
-					Points:         fbPoints,
-					MinimumApplied: 1,
-					MaxResultBytes: replicatedstate.MaxPointReadBatchBytes,
-				})
-				if fbErr != nil {
-					if attempt < defaultMaxRetries {
-						if next, ok := s.maybeRefresh(authCtx, snap, fbErr); ok {
-							snap = next
-							continue
-						}
-					}
-					return nil, fbErr
-				}
-				for j, i := range fbIdx {
-					if val, found, ok := fbRes.Lookup(j); ok && found {
-						answers[offset+i] = replicatedPointBatchAnswer{
-							pt:             ReplicatedPointResult{Found: true, Value: bytes.Clone(val), Applied: fbRes.Applied},
-							discoveredKind: replicatedKeyKindString,
-						}
-					}
+					answers[offset+i].Value = bytes.Clone(val)
 				}
 			}
 			break
 		}
 	}
 	return answers, nil
+}
+
+// readPointQuery reads one batch query's key, a row or a global index entry.
+func (s *ReplicatedShardParticipantStore) readPointQuery(ctx context.Context, groupID uint64, q replicatedPointBatchQuery) (ReplicatedPointResult, error) {
+	if isDistributedGlobalIndexKey(q.key) {
+		return s.readPointGlobalIndexFromShard(ctx, groupID, q.key)
+	}
+	return s.readPointFromShard(ctx, groupID, q.table, q.orderedKey)
 }
 
 // Map keys borrow the input keys for the lifetime of this batch.
@@ -2559,37 +2130,24 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 ) map[string]replicatedPreImage {
 	preImages := make(map[string]replicatedPreImage, len(intents))
 	queries := make([]replicatedPointBatchQuery, 0, len(intents))
-	needSeed := make([]bool, 0, len(intents))
 	g.mu.RLock()
 	for _, intent := range intents {
-		isGidx := isDistributedGlobalIndexKey(intent.Key)
-		ks := g.lookupKey(intent.Key)
-		alreadySeeded := ks != nil && ks.seeded
-		var hint replicatedKeyKind
-		if ks != nil {
-			hint = ks.scalarKind
-		}
-		_, hasObs := g.txnReadLocked(txnID, intent.Key)
-		if !isGidx && alreadySeeded && hint != replicatedKeyKindUnknown && !hasObs {
-			continue
-		}
-		if isGidx {
+		if isDistributedGlobalIndexKey(intent.Key) {
 			queries = append(queries, replicatedPointBatchQuery{key: intent.Key})
-			needSeed = append(needSeed, true)
 			continue
 		}
-		table, raw, isOrdered, ok := splitDistributedKey(intent.Key)
+		// A seeded key's chain holds its pre-image unless this transaction
+		// observed it, which the pre-image must then confirm.
+		if ks := g.lookupKey(intent.Key); ks != nil && ks.seeded {
+			if _, hasObs := g.txnReadLocked(txnID, intent.Key); !hasObs {
+				continue
+			}
+		}
+		table, orderedKey, ok := splitDistributedKey(intent.Key)
 		if !ok {
 			continue
 		}
-		q := replicatedPointBatchQuery{key: intent.Key, table: table, hint: hint}
-		if isOrdered {
-			q.orderedKey = raw
-		} else {
-			q.pk = byteview.String(raw)
-		}
-		queries = append(queries, q)
-		needSeed = append(needSeed, !alreadySeeded || hasObs)
+		queries = append(queries, replicatedPointBatchQuery{key: intent.Key, table: table, orderedKey: orderedKey})
 	}
 	g.mu.RUnlock()
 	if len(queries) == 0 {
@@ -2598,53 +2156,17 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
 	if err != nil {
 		// Fall back to best-effort per-key capture if batch read hits an error.
-		for i, q := range queries {
-			var (
-				pt             ReplicatedPointResult
-				discoveredKind replicatedKeyKind
-				rErr           error
-			)
-			if isDistributedGlobalIndexKey(q.key) {
-				pt, rErr = s.readPointGlobalIndexFromShard(ctx, groupID, q.key)
-			} else {
-				pt, discoveredKind, rErr = s.readPointFromShard(ctx, groupID, q.table, q.pk, q.orderedKey, q.hint)
-			}
+		for _, q := range queries {
+			pt, rErr := s.readPointQuery(ctx, groupID, q)
 			if rErr != nil {
 				continue
 			}
-			if needSeed[i] {
-				preImages[byteview.String(q.key)] = replicatedPreImage{found: pt.Found, value: bytes.Clone(pt.Value)}
-			}
-			if discoveredKind != replicatedKeyKindUnknown {
-				g.mu.Lock()
-				if cur := g.lookupKey(q.key); cur != nil && cur.scalarKind == replicatedKeyKindUnknown {
-					g.setScalarKind(cur, discoveredKind)
-				}
-				g.mu.Unlock()
-			}
+			preImages[byteview.String(q.key)] = replicatedPreImage{found: pt.Found, value: bytes.Clone(pt.Value)}
 		}
 		return preImages
 	}
-	var toUpdateKind []int
 	for i, ans := range answers {
-		if needSeed[i] {
-			preImages[byteview.String(queries[i].key)] = replicatedPreImage{
-				found: ans.pt.Found,
-				value: bytes.Clone(ans.pt.Value),
-			}
-		}
-		if ans.discoveredKind != replicatedKeyKindUnknown && queries[i].hint == replicatedKeyKindUnknown {
-			toUpdateKind = append(toUpdateKind, i)
-		}
-	}
-	if len(toUpdateKind) > 0 {
-		g.mu.Lock()
-		for _, i := range toUpdateKind {
-			if cur := g.lookupKey(queries[i].key); cur != nil && cur.scalarKind == replicatedKeyKindUnknown {
-				g.setScalarKind(cur, answers[i].discoveredKind)
-			}
-		}
-		g.mu.Unlock()
+		preImages[byteview.String(queries[i].key)] = replicatedPreImage{found: ans.Found, value: bytes.Clone(ans.Value)}
 	}
 	return preImages
 }
@@ -2780,8 +2302,8 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		g.mu.Unlock()
 	}
 
-	// Preimage and scalar-kind map keys share these bytes. Take ownership
-	// once, outside the group lock, before building either map.
+	// Pre-image map keys share these bytes. Take ownership
+	// once, outside the group lock, before building the map.
 	intents = cloneWriteIntents(intents)
 	preImages := s.capturePreImages(authCtx, groupID, txnID, g, intents)
 	// Detect external writes (e.g., from another gateway or autocommit) that
@@ -2818,25 +2340,23 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	pinDigest := s.deriveExecutionPinDigest(id)
 	s.RenewTxnRecordIfDue(ctx, id)
 
-	var scalarKinds map[string]replicatedKeyKind
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
 			abortLocalStage()
 			return routeErr
 		}
-		batches, scopes, bucketBits, kinds, meta, buildErr := s.buildTargetMutations(snap, groupID, route, intents, nil, txnReads, g, preImages)
+		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, intents, nil, txnReads, preImages)
 		if buildErr != nil {
 			abortLocalStage()
 			return buildErr
 		}
 		if len(meta.fallbackReadKeys) > 0 {
-			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, txnReads); fbErr != nil {
+			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, meta.fallbackReadKeys, txnReads); fbErr != nil {
 				abortLocalStage()
 				return fbErr
 			}
 		}
-		scalarKinds = kinds
 		mutationDigest, digErr := replication.TransactionMutationDigest(batches)
 		if digErr != nil {
 			abortLocalStage()
@@ -2879,14 +2399,13 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		retainStaged := func() {
 			g.mu.Lock()
 			g.stagedTxns[txnID] = &replicatedStagedTxn{
-				txnID:      txnID,
-				commitTS:   commitTS,
-				stagedRPC:  true,
-				paged:      len(pages) > 1,
-				progress:   progress,
-				intents:    intents,
-				preImages:  preImages,
-				scalarKind: scalarKinds,
+				txnID:     txnID,
+				commitTS:  commitTS,
+				stagedRPC: true,
+				paged:     len(pages) > 1,
+				progress:  progress,
+				intents:   intents,
+				preImages: preImages,
 			}
 			g.mu.Unlock()
 		}
@@ -2947,7 +2466,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				}
 				if isReplicatedWriteConflictRefusal(propErr) {
 					abortLocalStage()
-					s.settleWriteIntentConflict(ctx, groupID, g, intents)
+					s.settleWriteIntentConflict(ctx, groupID, intents)
 					return &distributedtxn.WriteConflictError{
 						GroupID:    groupID,
 						Key:        bytes.Clone(intents[0].Key),
@@ -2959,12 +2478,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				// so ResolveIntent(abort) sends ReplicatedAbortReleaseTarget.
 				g.mu.Lock()
 				g.stagedTxns[txnID] = &replicatedStagedTxn{
-					txnID:      txnID,
-					commitTS:   commitTS,
-					stagedRPC:  true,
-					intents:    intents,
-					preImages:  preImages,
-					scalarKind: scalarKinds,
+					txnID:     txnID,
+					commitTS:  commitTS,
+					stagedRPC: true,
+					intents:   intents,
+					preImages: preImages,
 				}
 				g.mu.Unlock()
 				return propErr
@@ -2974,12 +2492,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			if compErr != nil {
 				g.mu.Lock()
 				g.stagedTxns[txnID] = &replicatedStagedTxn{
-					txnID:      txnID,
-					commitTS:   commitTS,
-					stagedRPC:  true,
-					intents:    intents,
-					preImages:  preImages,
-					scalarKind: scalarKinds,
+					txnID:     txnID,
+					commitTS:  commitTS,
+					stagedRPC: true,
+					intents:   intents,
+					preImages: preImages,
 				}
 				g.mu.Unlock()
 				return compErr
@@ -2995,20 +2512,16 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				g.indexHistory(ks, true)
 				ks.activeIntentTxn = txnID
 				ks.activeIntentTS = commitTS
-				if k := scalarKinds[string(intent.Key)]; k != replicatedKeyKindUnknown {
-					g.setScalarKind(ks, k)
-				}
 			}
 			g.stagedTxns[txnID] = &replicatedStagedTxn{
-				txnID:      txnID,
-				commitTS:   commitTS,
-				stagedRPC:  true,
-				paged:      len(pages) > 1,
-				progress:   progress,
-				prepareTS:  vote.Timestamp,
-				intents:    intents,
-				preImages:  preImages,
-				scalarKind: scalarKinds,
+				txnID:     txnID,
+				commitTS:  commitTS,
+				stagedRPC: true,
+				paged:     len(pages) > 1,
+				progress:  progress,
+				prepareTS: vote.Timestamp,
+				intents:   intents,
+				preImages: preImages,
 			}
 			g.mu.Unlock()
 			return nil
@@ -3018,7 +2531,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			abortLocalStage()
 			if code != replicatedstate.ResultTransactionConflict {
 				// Busy, or a no vote that a foreign intent may have cast.
-				s.settleWriteIntentConflict(ctx, groupID, g, intents)
+				s.settleWriteIntentConflict(ctx, groupID, intents)
 			}
 			return &distributedtxn.WriteConflictError{
 				GroupID:    groupID,
@@ -3151,12 +2664,12 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		if routeErr != nil {
 			return routeErr
 		}
-		batches, scopes, bucketBits, _, meta, buildErr := s.buildTargetMutations(snap, groupID, route, nil, remoteCheck, txnReads, g, nil)
+		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, nil, remoteCheck, txnReads, nil)
 		if buildErr != nil {
 			return buildErr
 		}
 		if len(meta.fallbackReadKeys) > 0 {
-			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, txnReads); fbErr != nil {
+			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, meta.fallbackReadKeys, txnReads); fbErr != nil {
 				return fbErr
 			}
 		}
@@ -3791,22 +3304,20 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 	id := s.deriveTxnID(txnID)
 	pinDigest := s.deriveExecutionPinDigest(id)
 
-	var scalarKinds map[string]replicatedKeyKind
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
 			return routeErr
 		}
-		batches, scopes, bucketBits, kinds, meta, buildErr := s.buildTargetMutations(snap, groupID, route, intents, readKeys, txnReads, g, preImages)
+		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, intents, readKeys, txnReads, preImages)
 		if buildErr != nil {
 			return buildErr
 		}
 		if len(meta.fallbackReadKeys) > 0 {
-			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, txnReads); fbErr != nil {
+			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, meta.fallbackReadKeys, txnReads); fbErr != nil {
 				return fbErr
 			}
 		}
-		scalarKinds = kinds
 		var rangeChecks []byte
 		if spans != nil && spans.Len() != 0 {
 			writes := make(map[string]struct{}, len(intents))
@@ -3814,7 +3325,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 				writes[string(intents[i].Key)] = struct{}{}
 			}
 			var onePhase rangeCheckOnePhase
-			checkErr := s.streamRangeChecks(snap, route, g, txnReads, spans, id,
+			checkErr := s.streamRangeChecks(snap, txnReads, spans, id,
 				func(key []byte, _ observedKeySnapshot) bool {
 					_, ok := writes[string(key)]
 					return ok
@@ -3928,9 +3439,6 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 				g.indexHistory(ks, true)
 				if ks.latestCommitted.Less(commitTS) {
 					ks.latestCommitted = commitTS
-				}
-				if k := scalarKinds[string(intent.Key)]; k != replicatedKeyKindUnknown {
-					g.setScalarKind(ks, k)
 				}
 				if ks.activeIntentTxn == txnID {
 					g.indexHistory(ks, ks.chain.Len() > 0)
