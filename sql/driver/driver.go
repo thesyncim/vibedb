@@ -333,6 +333,10 @@ type conn struct {
 	insertKeyRaw     []byte
 	insertSeen       map[string]struct{}
 	insertStream     insertSelectStream
+	ingestSort       ingestSorter
+	// returningStream is a streamed statement's RETURNING remainder, handed
+	// to the rows that the statement's caller builds next.
+	returningStream *insertReturning
 	insertPages      *localCursorPages
 	implicitTx       *tx
 	insertTape       []vibejson.IndexEntry

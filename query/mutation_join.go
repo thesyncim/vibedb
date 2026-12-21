@@ -16,7 +16,26 @@ func (s *Statement) RunWithTargetKeysInto(e *Exec, src Source, args []any) (Curs
 	if j == nil || len(j.operands) == 0 || !j.operands[0].physical {
 		return Cursor{}, fmt.Errorf("query: joined mutation requires a physical target")
 	}
-	target := &j.operands[0]
+	return s.runWithOperandKeys(e, src, args, &j.operands[0])
+}
+
+// RunWithRelationKeysInto is RunWithTargetKeysInto for a target that is not
+// the first relation, such as MERGE's target, which a source-driven LEFT JOIN
+// reads second. The statement must project the target's whole document as its
+// first output column; a null-extended row has no key.
+func (s *Statement) RunWithRelationKeysInto(e *Exec, src Source, args []any, alias string) (Cursor, error) {
+	j := s.relationJoin()
+	if j != nil {
+		for i := range j.operands {
+			if op := &j.operands[i]; op.physical && op.ref.Alias == alias {
+				return s.runWithOperandKeys(e, src, args, op)
+			}
+		}
+	}
+	return Cursor{}, fmt.Errorf("query: joined mutation requires a physical target %q", alias)
+}
+
+func (s *Statement) runWithOperandKeys(e *Exec, src Source, args []any, target *relationJoinOperand) (Cursor, error) {
 	target.captureKey = true
 	defer func() { target.captureKey = false }()
 	return s.RunInto(e, src, args)

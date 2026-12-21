@@ -344,6 +344,7 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 				Action:        shardservice.RowLockActionAcquire,
 				OwnerID:       ownerID,
 				OwnerTS:       wireOwnerTS,
+				OwnerTag:      txnID,
 				Strength:      wireStrength,
 				WaitMode:      wireWaitMode,
 				HasPriorLocks: req.HasPriorLocks || len(acquiredSoFar) > 0,
@@ -357,6 +358,12 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 					continue
 				}
 				chunkErr = mapReplicatedRowLockError(rpcErr)
+				if holder, tag, ok := replicatedRowLockHolder(rpcErr); ok && tag != 0 &&
+					s.deriveTxnID(tag) == holder {
+					// The holder's ID re-derives from its tag under this
+					// gateway's salt: it is a transaction of ours.
+					chunkErr = &distributedtxn.RowLockHolderError{Local: tag, Err: chunkErr}
+				}
 				break
 			}
 			chunkRes = resVal

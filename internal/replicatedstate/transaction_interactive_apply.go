@@ -153,6 +153,11 @@ func (m *Machine) planInteractiveCoordinatorLease(
 	if err != nil {
 		return transactionCommandPlan{}, err
 	}
+	// A heartbeat may raise the record's begin, never lower it. Recovery
+	// fences the record's participants with the begin it reads after the
+	// record is decided, so it covers every begin the owner moved to while
+	// the record was staging.
+	existing.BeginWall = max(existing.BeginWall, control.BeginWall)
 	existing.Revision++
 	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)

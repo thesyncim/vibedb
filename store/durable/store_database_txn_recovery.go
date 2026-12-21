@@ -315,6 +315,11 @@ func preflightAndReplayDatabaseTxnRecovery(
 			return err
 		}
 	}
+	for _, c := range collections {
+		if err := c.releaseStagingRegionAtOpen(indexDDLOwner{}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

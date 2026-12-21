@@ -322,17 +322,31 @@ func assertCrashImageFreeSetIsDead(
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Open releases a staging region the selected root still names, which
+	// publishes one more generation.
+	selected, err := Verify(file)
+	if err != nil {
+		_ = file.Close()
+		t.Fatalf("%s verify: %v", name, err)
+	}
 	collection, err := Open(file, options)
 	if err != nil {
 		_ = file.Close()
 		t.Fatalf("%s recovery: %v", name, err)
 	}
 	generation := collection.Generation()
-	if generation != oldGeneration && generation != newGeneration {
+	recovered := generation
+	if selected.StagingBytes != 0 {
+		if generation != selected.Generation+1 {
+			t.Fatalf("%s: open did not release the staging region", name)
+		}
+		recovered = selected.Generation
+	}
+	if recovered != oldGeneration && recovered != newGeneration {
 		_ = collection.Close()
 		_ = file.Close()
 		t.Fatalf("%s recovered generation %d, want %d or %d",
-			name, generation, oldGeneration, newGeneration)
+			name, recovered, oldGeneration, newGeneration)
 	}
 	// Replaying is what turns the bytes into a claim. A chain that cannot replay
 	// is a store that cannot write, which is the outage half of this subsystem's

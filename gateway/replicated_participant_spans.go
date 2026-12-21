@@ -30,8 +30,8 @@ import (
 //
 // Checks are paced into commands by apply work, not counted: a command's
 // checks may cost the shard rangeCheckCommandWork rows visited, a check
-// costing one (its seeks and the row past its range) plus its expected
-// rows, and a span is cut wherever a command fills. A span set of any size
+// costing rangeCheckSeekWork (its seeks and the row past its range) plus
+// its expected rows, and a span is cut wherever a command fills. A span set of any size
 // therefore validates as a sequence of commands of predictable apply time,
 // with no limit on checks per command, rows per check or commands per
 // transaction. In two-phase commit the commands apply after the
@@ -52,9 +52,17 @@ var (
 // since any span set validates as a sequence of such commands.
 const rangeCheckCommandWork = 1 << 14
 
+// rangeCheckSeekWork is a check's fixed apply cost in row units: an intent
+// seek and a row seek, each decoding up to a leaf before its bound, and
+// the row past the range. Measured on the shard, 8,000 one-row checks cost
+// about 25 times one 16,383-row check (44 µs a check, 0.9 µs a row), so a
+// check is charged 64 rows and a command of small checks takes no longer
+// to apply than a command of one large check.
+const rangeCheckSeekWork = 64
+
 // rangeCheckSink receives streamed checks. room is the work the current
-// command has left; it is at least 2 whenever a check opens, so an open
-// check can always take a row. emit hands over a check expecting rows rows;
+// command has left; it is more than rangeCheckSeekWork whenever a check
+// opens, so an open check can always take a row. emit hands over a check expecting rows rows;
 // its bounds are valid during the call only.
 type rangeCheckSink interface {
 	room() int
@@ -77,16 +85,17 @@ type rangeCheckPacker struct {
 }
 
 func newRangeCheckPacker(work int, flush func(*rangeCheckBatch) error) *rangeCheckPacker {
-	return &rangeCheckPacker{work: max(work, 2), left: max(work, 2), flush: flush}
+	work = max(work, rangeCheckSeekWork+1)
+	return &rangeCheckPacker{work: work, left: work, flush: flush}
 }
 
 func (p *rangeCheckPacker) room() int { return p.left }
 
 func (p *rangeCheckPacker) emit(check distributedtxn.RangeCheck, rows int) error {
 	p.batch.add(check)
-	p.left -= 1 + rows
+	p.left -= rangeCheckSeekWork + rows
 	p.bytes += distributedtxn.RangeCheckBytes(check)
-	if p.left < 2 || p.bytes > rangeCheckPayloadRoom {
+	if p.left <= rangeCheckSeekWork || p.bytes > rangeCheckPayloadRoom {
 		return p.send()
 	}
 	return nil
@@ -115,7 +124,7 @@ type rangeCheckOnePhase struct {
 func (p *rangeCheckOnePhase) room() int { return math.MaxInt }
 
 func (p *rangeCheckOnePhase) emit(check distributedtxn.RangeCheck, rows int) error {
-	p.work += 1 + rows
+	p.work += rangeCheckSeekWork + rows
 	p.bytes += distributedtxn.RangeCheckBytes(check)
 	if p.work > rangeCheckCommandWork || p.bytes > rangeCheckPayloadRoom {
 		return errRangeChecksStop
@@ -139,7 +148,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 	groupID uint64,
 	txnID uint64,
 	readTS hlc.Timestamp,
-	_ hlc.Timestamp,
+	commitTS hlc.Timestamp,
 	spans distributedtxn.ReadSpanSet,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -186,8 +195,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 			if encErr != nil {
 				return encErr
 			}
-			id := readValidatePageID(baseID, validated)
-			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, nil, 0, nil, txnBeginWall(readTS, hlc.Timestamp{}), payload)
+			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, owner, baseID, validated, commitTS, nil, 0, nil, payload)
 			if pageErr != nil {
 				return pageErr
 			}
@@ -449,7 +457,7 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		if err := advance(int(r.span)); err != nil {
 			return err
 		}
-		if 2+rows > sink.room() {
+		if rangeCheckSeekWork+rows+1 > sink.room() {
 			check.Through = last
 			if err := sink.emit(check, rows); err != nil {
 				return err

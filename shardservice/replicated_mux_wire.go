@@ -467,6 +467,9 @@ func appendReplicatedMuxResponseDirect(
 	if replicatedResponseCarriesIntentOwner(response) {
 		minFrameBytes += replicatedIntentOwnerBytes
 	}
+	if replicatedResponseCarriesLockHolder(response) {
+		minFrameBytes += 8
+	}
 	if response.HasState {
 		minFrameBytes += 237
 	}
@@ -518,6 +521,9 @@ func appendReplicatedMuxResponseDirect(
 	}
 	if replicatedResponseCarriesIntentOwner(response) {
 		e.b = append(e.b, response.IntentOwner[:]...)
+	}
+	if replicatedResponseCarriesLockHolder(response) {
+		e.u64(response.LockHolderTag)
 	}
 	totalFrame := len(e.b) - frameStart
 	if e.err != nil || totalFrame < 5 || totalFrame-5 > maxFrameBody {
@@ -929,6 +935,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxResponse(
 	}
 	if replicatedResponseCarriesIntentOwner(response) {
 		e.b = append(e.b, response.IntentOwner[:]...)
+	}
+	if replicatedResponseCarriesLockHolder(response) {
+		e.u64(response.LockHolderTag)
 	}
 	if e.err != nil {
 		return e.err
@@ -1355,6 +1364,9 @@ func decodeReplicatedMuxResponsePayloadInto(
 	}
 	if replicatedResponseCarriesIntentOwner(response) {
 		response.IntentOwner = d.fixed16()
+	}
+	if replicatedResponseCarriesLockHolder(response) {
+		response.LockHolderTag = d.u64()
 	}
 	if err := d.end(); err != nil {
 		return 0, 0, false, err

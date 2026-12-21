@@ -242,14 +242,17 @@ type ReplicatedCommand struct {
 	// page command: the encoder writes the index as the wire payload and the
 	// decoder moves it back here.
 	Page TargetPage
-	// BeginWall is the wall time, in nanoseconds, at which the transaction
-	// began: its read timestamp's wall. Only a command that can create a
-	// control (a creation and a direct apply) carries it, at header 168:176;
-	// every other command carries zero. The group refuses a creation whose
-	// BeginWall is below its reclaim floor, so a delayed creation for a
-	// control the group already reclaimed cannot recreate it. A direct apply
-	// on an issuer lane carries zero: its lane control fences it by issuer
-	// sequence instead, and the floor does not apply to it.
+	// BeginWall is the transaction's creation begin, a wall time in
+	// nanoseconds taken when its first creating command was issued: the
+	// commit-phase begin of an interactive transaction, or the begin stamped
+	// into an issuer-lane request ID. A command that can create a control (a
+	// creation or a direct apply) carries it at header 168:176, and the group
+	// refuses one whose BeginWall is below its reclaim floor, so a delayed
+	// creation for a control the group already reclaimed cannot recreate it.
+	// An interactive record heartbeat may carry a later begin, which raises
+	// the record's: a live transaction refused by a floor moves its begin
+	// past the floor this way, provided its record is still staging. Every
+	// other command carries zero.
 	BeginWall int64
 }
 
@@ -1067,13 +1070,36 @@ func allZero(raw []byte) bool {
 }
 
 // replicatedBeginWallValid allows a begin wall only on a command that can
-// create a control: a creation or a direct apply. Every other command carries
-// zero. The value is never negative.
+// create a control (a creation or a direct apply) and on an interactive
+// record heartbeat, which may raise the record's begin. Every other command
+// carries zero. The value is never negative.
+//
+// An abort-side transition (a coordinator abort, retirement or manifest
+// segment append, or a target abort release) may carry the begin of a
+// transaction whose creation the group refused at its reclaim floor. Its
+// control can then never exist, so the group settles the transition as
+// applied without writing anything (see replicatedstate).
 func replicatedBeginWallValid(operation ReplicatedOperation, creation bool, beginWall int64) bool {
-	if creation || operation == ReplicatedApplySingleTarget {
+	if creation || operation == ReplicatedApplySingleTarget ||
+		operation == ReplicatedHeartbeatInteractiveCoordinator ||
+		ReplicatedOperationSettlesBelowFloor(operation) {
 		return beginWall >= 0
 	}
 	return beginWall == 0
+}
+
+// ReplicatedOperationSettlesBelowFloor reports the abort-side transitions
+// that settle as applied, writing nothing, on an absent control whose
+// carried begin is below the group's reclaim floor: no creation of that
+// control can ever apply, so the transaction holds nothing there and cannot
+// commit through it.
+func ReplicatedOperationSettlesBelowFloor(operation ReplicatedOperation) bool {
+	switch operation {
+	case ReplicatedAbortCoordinator, ReplicatedRetireCoordinator,
+		ReplicatedAppendManifestSegments, ReplicatedAbortReleaseTarget:
+		return true
+	}
+	return false
 }
 
 func replicatedOperationShape(operation ReplicatedOperation) (

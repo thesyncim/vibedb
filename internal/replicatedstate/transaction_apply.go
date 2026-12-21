@@ -184,6 +184,12 @@ func (m *Machine) planTransactionCommand(
 		plan.command.conflict = true
 		return plan, nil
 	}
+	if !found && transactionAbsentSettlesBelowFloor(control, state.TransactionReclaimFloor) {
+		// The control can never exist again: the transition holds without
+		// a witness and settles as applied, writing nothing.
+		plan.command.resultCode = ResultApplied
+		return plan, nil
+	}
 	if !direct && creation != !found {
 		plan.command.resultCode = ResultTransactionConflict
 		plan.command.conflict = true

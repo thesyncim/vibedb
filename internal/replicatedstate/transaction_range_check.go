@@ -35,9 +35,7 @@ func (s pointSnapshot) rangeFromRaw(lower []byte, visit func(key, value []byte) 
 }
 
 func (o *logicalOverlay) rangeFromRaw(lower []byte, visit func(key, value []byte) error) error {
-	ordered := o.sorted(func(entry *logicalOverlayEntry) bool {
-		return bytes.Compare(o.key(entry), lower) >= 0
-	})
+	ordered := o.rankedFrom(lower)
 	next := 0
 	emit := func(index int) error {
 		entry := &o.entries[index]
@@ -77,11 +75,47 @@ func (o *logicalOverlay) rangeFromRaw(lower []byte, visit func(key, value []byte
 
 // rangeCheckScratch is the reusable state of one command's range checks.
 type rangeCheckScratch struct {
-	lower     []byte
-	ownKeys   []byte
-	ownEnds   []int
-	cmdKeys   [][]byte
+	lower   []byte
+	ownKeys []byte
+	ownEnds []int
+	// cmdKeys are the keys this command writes, by relation then key,
+	// gathered once per command: a one-phase commit has no intents for
+	// them yet, and they are Owner's.
+	cmdKeys   []rangeCheckCommandKey
 	ownCursor int
+}
+
+type rangeCheckCommandKey struct {
+	relation replication.RelationID
+	key      []byte
+}
+
+func compareRangeCheckCommandKey(left, right rangeCheckCommandKey) int {
+	if left.relation != right.relation {
+		if left.relation < right.relation {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(left.key, right.key)
+}
+
+// gatherCommandKeys collects the keys command writes, once for all of its
+// checks, so a check's fixed cost does not grow with the command's
+// mutations.
+func (s *rangeCheckScratch) gatherCommandKeys(command replication.CommandView) {
+	s.cmdKeys = s.cmdKeys[:0]
+	batches := command.RelationBatches()
+	for batches.Next() {
+		batch := batches.Batch()
+		mutations := batch.Mutations()
+		for mutations.Next() {
+			if mutation := mutations.Mutation(); !mutation.Kind.Check() {
+				s.cmdKeys = append(s.cmdKeys, rangeCheckCommandKey{relation: batch.Relation, key: mutation.Key})
+			}
+		}
+	}
+	slices.SortFunc(s.cmdKeys, compareRangeCheckCommandKey)
 }
 
 // planTransactionRangeChecks decides the range checks a single-target apply
@@ -102,13 +136,14 @@ func (m *Machine) planTransactionRangeChecks(
 		return 0, err
 	}
 	scratch := &m.rangeChecks
+	scratch.gatherCommandKeys(command)
 	for checks.Next() {
 		check := checks.Check()
 		ordinal := int(check.Relation) - 1
 		if ordinal < 0 || ordinal >= int(relations.count) {
 			return ResultUnknownRelation, nil
 		}
-		code, err := planRangeCheck(command, check, system, relations.values[ordinal], scratch)
+		code, err := planRangeCheck(check, system, relations.values[ordinal], scratch)
 		if err != nil || code != ResultApplied {
 			return code, err
 		}
@@ -117,7 +152,6 @@ func (m *Machine) planTransactionRangeChecks(
 }
 
 func planRangeCheck(
-	command replication.CommandView,
 	check distributedtxn.RangeCheck,
 	system pointSnapshot,
 	rows pointSnapshot,
@@ -166,23 +200,6 @@ func planRangeCheck(
 	if foreign {
 		return ResultIntentBusy, nil
 	}
-	// Keys this same command writes are Owner's too (a one-phase commit has
-	// no intents yet).
-	scratch.cmdKeys = scratch.cmdKeys[:0]
-	batches := command.RelationBatches()
-	for batches.Next() {
-		batch := batches.Batch()
-		if batch.Relation != relation {
-			continue
-		}
-		mutations := batch.Mutations()
-		for mutations.Next() {
-			if mutation := mutations.Mutation(); !mutation.Kind.Check() && check.Contains(mutation.Key) {
-				scratch.cmdKeys = append(scratch.cmdKeys, mutation.Key)
-			}
-		}
-	}
-	slices.SortFunc(scratch.cmdKeys, bytes.Compare)
 	// Rows: one ordered seek. Stop as soon as the range holds more rows
 	// than were read.
 	var rowsSum distributedtxn.RangeSum
@@ -194,7 +211,7 @@ func planRangeCheck(
 		if len(check.Through) != 0 && bytes.Compare(key, check.Through) > 0 {
 			return errStopRangeCheck
 		}
-		if scratch.ownsKey(key) {
+		if scratch.ownsKey(relation, key) {
 			return nil
 		}
 		if rowsSum.Count == check.Rows.Count {
@@ -215,7 +232,7 @@ func planRangeCheck(
 
 // ownsKey reports whether Owner holds an intent on key or this command
 // writes it. Rows arrive in key order, so the intent cursor only advances.
-func (s *rangeCheckScratch) ownsKey(key []byte) bool {
+func (s *rangeCheckScratch) ownsKey(relation replication.RelationID, key []byte) bool {
 	for s.ownCursor < len(s.ownEnds) {
 		start := 0
 		if s.ownCursor > 0 {
@@ -230,7 +247,7 @@ func (s *rangeCheckScratch) ownsKey(key []byte) bool {
 		}
 		s.ownCursor++
 	}
-	_, found := slices.BinarySearchFunc(s.cmdKeys, key, bytes.Compare)
+	_, found := slices.BinarySearchFunc(s.cmdKeys, rangeCheckCommandKey{relation: relation, key: key}, compareRangeCheckCommandKey)
 	return found
 }
 

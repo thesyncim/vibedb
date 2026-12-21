@@ -367,8 +367,9 @@ Embedded SQL accepts `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
 CTEs, `ORDER BY ... LIMIT` and `RETURNING`. In a `MERGE INTO`, combine
 `WHEN MATCHED` and `WHEN NOT MATCHED` with optional `AND` conditions.
 Actions include updates, deletes, inserts and `DO NOTHING`. The target
-can be a file table, a temporary table or a memory-session table; it
-needs a primary key. A direct update cannot change a primary key in place
+can be a file table, a temporary table or a memory-session table, with or
+without a primary key: each action writes the target row it matched. A
+direct update cannot change a primary key in place
 and returns `0A000`.
 
 The gateway also supports ordered and limited updates and deletes on

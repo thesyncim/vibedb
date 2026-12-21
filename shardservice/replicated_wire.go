@@ -404,8 +404,12 @@ type ReplicatedResponse struct {
 	// IntentOwner is the transaction ID of the intent that refused a read,
 	// carried only by ReplicatedRefusalReadIntentActive. Zero means the
 	// refusal names no single owner (a whole-relation scan met some intent).
-	IntentOwner [replicatedIntentOwnerBytes]byte
-	readLease   interface{ Release() }
+	// A row-lock or deadlock refusal carries the blocking holder's owner ID
+	// here, and LockHolderTag carries that holder's owner tag; zero means
+	// the refusal names no holder.
+	IntentOwner   [replicatedIntentOwnerBytes]byte
+	LockHolderTag uint64
+	readLease     interface{ Release() }
 	// sqlResult is populated only for an in-process semantic query. It is kept
 	// out of the wire grammar; remote callers receive Value encoded by the
 	// authenticated adapter instead.
@@ -1166,6 +1170,9 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 			// empty length.
 			e.b = append(e.b, response.IntentOwner[:]...)
 		}
+		if replicatedResponseCarriesLockHolder(response) {
+			e.u64(response.LockHolderTag)
+		}
 		totalLen := len(e.b) + len(payload)
 		if e.err != nil || totalLen-5 > maxFrameBody {
 			releaseReplicatedBorrowedScratch(scratch, len(e.b))
@@ -1466,6 +1473,9 @@ func decodeReplicatedResponseLimit(r io.Reader, maxBody int) (*ReplicatedRespons
 	if replicatedResponseCarriesIntentOwner(response) {
 		response.IntentOwner = d.fixed16()
 	}
+	if replicatedResponseCarriesLockHolder(response) {
+		response.LockHolderTag = d.u64()
+	}
 	if err := d.end(); err != nil {
 		return nil, err
 	}
@@ -1662,7 +1672,15 @@ func decodeReplicatedFence(d *deccur) ReplicatedFence {
 // replicatedResponseCarriesIntentOwner reports whether response's grammar
 // ends with the 16-byte intent owner.
 func replicatedResponseCarriesIntentOwner(response *ReplicatedResponse) bool {
-	return response.Kind == ReplicatedRefusal && response.Refusal == ReplicatedRefusalReadIntentActive
+	return response.Kind == ReplicatedRefusal && (response.Refusal == ReplicatedRefusalReadIntentActive ||
+		replicatedResponseCarriesLockHolder(response))
+}
+
+// replicatedResponseCarriesLockHolder reports whether response's grammar
+// ends with a row-lock holder: the 16-byte owner, then its 8-byte tag.
+func replicatedResponseCarriesLockHolder(response *ReplicatedResponse) bool {
+	return response.Kind == ReplicatedRefusal && (response.Refusal == ReplicatedRefusalRowLocked ||
+		response.Refusal == ReplicatedRefusalDeadlock)
 }
 
 func encodeReplicatedDigest(e *encbuf, digest [32]byte) {
@@ -2076,6 +2094,7 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 		(response.HasState && !validReplicatedMemberState(response.State)) ||
 		(response.IntentOwner != [replicatedIntentOwnerBytes]byte{} &&
 			!replicatedResponseCarriesIntentOwner(response)) ||
+		(response.LockHolderTag != 0 && !replicatedResponseCarriesLockHolder(response)) ||
 		len(response.Completion) > replicatedstate.MaxCompletionEnvelopeBytes ||
 		response.Outcome.CompletionBytes != len(response.Completion) ||
 		(response.sqlResult != nil && response.Kind != ReplicatedQueryResult) ||

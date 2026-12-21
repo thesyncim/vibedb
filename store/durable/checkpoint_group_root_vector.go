@@ -54,6 +54,11 @@ type ExactRootVectorCheckpoint struct {
 	parentDirty  bool
 	writerLocked bool
 	closed       bool
+	// bank and scratch are publish's own buffers, reused under mu, so a
+	// checkpoint allocates nothing at any membership size. Banks up to an
+	// image block encode into a pooled block instead of bank.
+	bank    []byte
+	scratch ExactRootVectorScratch
 }
 
 // OpenExactRootVectorCheckpoint opens or creates an exact-root sidecar.  A
@@ -315,7 +320,10 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 		defer block.Release()
 		buf = block[:bankBytes]
 	} else {
-		buf = make([]byte, bankBytes)
+		if cap(c.bank) < bankBytes {
+			c.bank = make([]byte, bankBytes)
+		}
+		buf = c.bank[:bankBytes]
 	}
 	buf, err = storeio.EncodeRootVectorBank(buf, vector)
 	if err != nil {
@@ -333,9 +341,7 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	if c.bankBytes == 0 {
 		return c.writeInitialBanksLocked(vector, buf)
 	}
-	scratch := borrowRootReader()
-	defer scratch.release()
-	current, _, currentSlot, converged, err := c.readSelectedLocked(scratch)
+	current, _, currentSlot, converged, err := c.readSelectedLocked(&c.scratch)
 	if err != nil {
 		if !errors.Is(err, storeio.ErrRootVectorMissing) {
 			return err

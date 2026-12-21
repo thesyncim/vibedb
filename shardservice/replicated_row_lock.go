@@ -141,10 +141,10 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 		}
 		switch {
 		case errors.Is(opErr, ErrRowLockDeadlock):
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalDeadlock, HasState: true, State: wireState}
+			return withRowLockHolder(&ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalDeadlock, HasState: true, State: wireState}, opErr)
 		case errors.Is(opErr, ErrRowLocked),
 			(lockReq.Action == RowLockActionAcquire && errors.Is(opErr, context.DeadlineExceeded)):
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalRowLocked, HasState: true, State: wireState}
+			return withRowLockHolder(&ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalRowLocked, HasState: true, State: wireState}, opErr)
 		case errors.Is(opErr, ErrRowLockLimit):
 			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalAdmissionBound, HasState: true, State: wireState}
 		default:
@@ -168,4 +168,14 @@ func (server *ReplicatedServer) handleReplicatedRowLock(
 		return response
 	}
 	return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+}
+
+// withRowLockHolder names the holder err's refused acquire met on a
+// row-lock or deadlock refusal.
+func withRowLockHolder(response *ReplicatedResponse, err error) *ReplicatedResponse {
+	if holder, tag, ok := RowLockConflictHolder(err); ok {
+		response.IntentOwner = holder
+		response.LockHolderTag = tag
+	}
+	return response
 }

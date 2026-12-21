@@ -1,8 +1,10 @@
 package durable
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -107,7 +109,7 @@ func (c *Table) dropIndexOwned(
 		}
 	}
 	if drop.physical < 0 {
-		return owner.publish(c, candidate, nil, 0, drop)
+		return owner.publish(c, candidate, nil, 0, drop, nil)
 	}
 
 	// The carried epoch is built from the folded current epoch.
@@ -123,7 +125,7 @@ func (c *Table) dropIndexOwned(
 		return storeio.ErrPrimaryExactIndexCorrupt
 	}
 	if len(candidate.indexes) == 0 {
-		return owner.publish(c, candidate, nil, 0, drop)
+		return owner.publish(c, candidate, nil, 0, drop, nil)
 	}
 	epoch := c.takePrimaryExactEpochLocked(len(candidate.indexes))
 	epoch.baseGen = current.baseGen
@@ -148,7 +150,7 @@ func (c *Table) dropIndexOwned(
 		}
 	}
 	prepared := primaryExactPrepared{active: true, epoch: epoch}
-	err = owner.publish(c, candidate, &prepared, 0, drop)
+	err = owner.publish(c, candidate, &prepared, 0, drop, nil)
 	if err != nil && prepared.epoch != nil {
 		c.recycleUnpublishedOnlineEpochLocked(prepared.epoch)
 	}
@@ -176,17 +178,32 @@ func (c *Table) stageDroppedExactRootLocked(
 		return storeio.PageRef{}, storeio.ErrPrimaryExactIndexCorrupt
 	}
 	dropped := &current.exact[drop.physical]
-	var last storeio.PageRef
+	// A pack's members are consecutive leaves, but a fold that re-cut one
+	// member leaves its siblings around the new pack, so a pack can recur.
+	// Retire each distinct pack once, and packs written together (an
+	// off-writer build's region, or one fold's staging) as one extent.
+	packs := make([]storeio.PageRef, 0, len(dropped.leaves))
 	for at := range dropped.leaves {
-		ref := dropped.leaves[at].ref
-		// Packed members of one page share its ref and are adjacent.
-		if ref == (storeio.PageRef{}) || ref == last {
+		if ref := dropped.leaves[at].ref; ref != (storeio.PageRef{}) {
+			packs = append(packs, ref)
+		}
+	}
+	slices.SortFunc(packs, func(a, b storeio.PageRef) int { return cmp.Compare(a.Offset, b.Offset) })
+	packs = slices.Compact(packs)
+	var run storeio.FreeExtent
+	for _, ref := range packs {
+		c.rememberRetiredRef(ref)
+		if run.Length != 0 && run.Offset+run.Length == ref.Offset {
+			run.Length += uint64(ref.Length)
 			continue
 		}
-		last = ref
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
+		if err := c.appendExtentRetirement(state, run); err != nil {
 			return storeio.PageRef{}, fmt.Errorf("vibedb: retire dropped index leaf: %w", err)
 		}
+		run = storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)}
+	}
+	if err := c.appendExtentRetirement(state, run); err != nil {
+		return storeio.PageRef{}, fmt.Errorf("vibedb: retire dropped index leaf: %w", err)
 	}
 	for _, ref := range dropped.catalog {
 		if err := c.appendPrimaryRetirement(state, ref); err != nil {

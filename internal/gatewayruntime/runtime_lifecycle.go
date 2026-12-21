@@ -260,6 +260,9 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 		Authority:  runtime.config.InternalAuthority,
 		// Intent conflicts run inline recovery at most this often.
 		RecoveryInterval: runtime.config.DistributedTxnRecoveryInterval,
+		// A refusing reclaim floor ratchets the clock transactions begin
+		// from.
+		Clock: runtime.exec.HLCClock(),
 	})
 	if err != nil {
 		return nil, err

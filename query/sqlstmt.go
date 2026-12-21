@@ -409,6 +409,24 @@ type unknownOutputPrepareMode struct {
 	reuse            *Statement
 	deferScalar      bool
 	preserveDocument bool
+	// relationJoin plans every join in the relation pipeline, which can
+	// carry a physical key for any table relation.
+	relationJoin bool
+}
+
+// PrepareMutationJoin prepares a SELECT whose joined rows drive a mutation of
+// one of its table relations. Every join runs in the relation pipeline, so
+// [Statement.RunWithRelationKeysInto] can carry that table's physical keys
+// whatever the join shape.
+func PrepareMutationJoin(src string) (*Statement, error) {
+	tree, err := sqlast.Parse(src)
+	if err != nil {
+		return nil, err
+	}
+	return prepareTreeInCorrelationContext(
+		src, tree, 0, nil, 0, nil, nil,
+		unknownOutputPrepareMode{relationJoin: true},
+	)
 }
 
 func prepareTreeWithLimit(
@@ -532,7 +550,7 @@ func prepareTreeInCorrelationContext(
 			return nil, err
 		}
 	}
-	generalizedJoin := s.window() == nil && len(tree.From) > 1 && requiresGeneralizedRelationJoin(tree)
+	generalizedJoin := s.window() == nil && len(tree.From) > 1 && (mode.relationJoin || requiresGeneralizedRelationJoin(tree))
 	if s.window() == nil && !generalizedJoin && len(tree.From) != 0 && tree.From[0].Kind == sqlast.RelationCTE {
 		if ctes == nil {
 			return nil, fmt.Errorf("query: CTE reference %q has no lexical definition", tree.From[0].Name)
