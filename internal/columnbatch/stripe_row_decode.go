@@ -64,8 +64,7 @@ func decodeRowProjected(dst *Batch, src []byte, rowIdx int, cols []int, skipCRC 
 	// Fast single-pass path when all columns are requested.
 	if cols == nil {
 		dst.Rows = 1
-		dst.HasSel = false
-		dst.Sel = dst.Sel[:0]
+		dst.ClearSel()
 		if cap(dst.Cols) >= numCols {
 			dst.Cols = dst.Cols[:numCols]
 		} else {
@@ -199,8 +198,7 @@ func decodeRowProjected(dst *Batch, src []byte, rowIdx int, cols []int, skipCRC 
 
 	outCols := len(cols)
 	dst.Rows = 1
-	dst.HasSel = false
-	dst.Sel = dst.Sel[:0]
+	dst.ClearSel()
 	if cap(dst.Cols) >= outCols {
 		dst.Cols = dst.Cols[:outCols]
 	} else {

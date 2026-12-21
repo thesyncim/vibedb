@@ -1837,8 +1837,7 @@ func decodeBatchProjected(dst *Batch, src []byte, cols []int, skipCRC bool) erro
 	// Fast path: decode all columns in a single pass when cols == nil.
 	if cols == nil {
 		dst.Rows = rows
-		dst.HasSel = false
-		dst.Sel = dst.Sel[:0]
+		dst.ClearSel()
 		if cap(dst.Cols) >= numCols {
 			dst.Cols = dst.Cols[:numCols]
 		} else {
@@ -1974,8 +1973,7 @@ func decodeBatchProjected(dst *Batch, src []byte, cols []int, skipCRC bool) erro
 
 	outCols := len(cols)
 	dst.Rows = rows
-	dst.HasSel = false
-	dst.Sel = dst.Sel[:0]
+	dst.ClearSel()
 	if cap(dst.Cols) >= outCols {
 		dst.Cols = dst.Cols[:outCols]
 	} else {
@@ -2076,8 +2074,7 @@ func DecodeBatchInto(dst *Batch, src []byte) error {
 	rows := int(rowsU32)
 
 	dst.Rows = rows
-	dst.HasSel = false
-	dst.Sel = dst.Sel[:0]
+	dst.ClearSel()
 	if cap(dst.Cols) >= numCols {
 		dst.Cols = dst.Cols[:numCols]
 	} else {

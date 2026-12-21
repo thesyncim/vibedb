@@ -634,13 +634,9 @@ func (b *Batch) resizeDictIndices(rows int) []uint32 {
 	return b.dictIndices
 }
 
-var batchPool = sync.Pool{
-	New: func() any {
-		return &Batch{
-			Sel: make([]uint16, 0, MaxBatchRows),
-		}
-	},
-}
+// Full scans and point reads need no selection storage. SetSel borrows
+// the caller's vector, which must not escape to the next pool user.
+var batchPool = sync.Pool{New: func() any { return new(Batch) }}
 
 // GetBatch acquires a reset Batch from the package pool.
 func GetBatch() *Batch {
@@ -658,12 +654,11 @@ func PutBatch(b *Batch) {
 	batchPool.Put(b)
 }
 
-// Reset clears row data across all columns while preserving all backing slice
+// Reset detaches the selection and clears rows while preserving column
 // capacities for zero-allocation steady-state reuse.
 func (b *Batch) Reset() {
 	b.Rows = 0
-	b.HasSel = false
-	b.Sel = b.Sel[:0]
+	b.ClearSel()
 	for i := range b.Cols {
 		b.Cols[i].Reset()
 	}
@@ -673,8 +668,7 @@ func (b *Batch) Reset() {
 // backing buffers when available.
 func (b *Batch) ResetSchema(specs ...ColSpec) {
 	b.Rows = 0
-	b.HasSel = false
-	b.Sel = b.Sel[:0]
+	b.ClearSel()
 	n := len(specs)
 	if cap(b.Cols) >= n {
 		b.Cols = b.Cols[:n]
@@ -696,7 +690,7 @@ func (b *Batch) ActiveSel() []uint16 {
 	return b.Sel
 }
 
-// SetSel sets the active selection vector on the batch.
+// SetSel borrows the active selection vector until the batch is reset or cleared.
 func (b *Batch) SetSel(sel []uint16) {
 	b.Sel = sel
 	b.HasSel = true
@@ -704,7 +698,7 @@ func (b *Batch) SetSel(sel []uint16) {
 
 // ClearSel clears the selection vector so all [0, Rows) rows are active.
 func (b *Batch) ClearSel() {
-	b.Sel = b.Sel[:0]
+	b.Sel = nil
 	b.HasSel = false
 }
 
@@ -720,8 +714,7 @@ func (b *Batch) NumActiveRows() int {
 // while retaining all existing Column backing capacities for zero-alloc reuse.
 func (b *Batch) ResetSchemaFrom(src *Batch) {
 	b.Rows = 0
-	b.HasSel = false
-	b.Sel = b.Sel[:0]
+	b.ClearSel()
 	n := len(src.Cols)
 	if cap(b.Cols) >= n {
 		b.Cols = b.Cols[:n]
