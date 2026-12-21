@@ -337,12 +337,17 @@ func (s *txSpill) release(off, size uint64) {
 // never evicts the pages from the page cache.
 func (s *txSpill) touch(n uint64) {
 	s.touched += n
-	if s.touched < txSpillTrimBytes {
+	if s.touched < txSpillTrimBytes || s.err != nil {
 		return
 	}
 	s.touched = 0
 	for _, region := range s.regions {
-		trimSpillRegion(s.file, region)
+		if err := trimSpillRegion(s.file, region); err != nil {
+			// The region may be unmapped: no later write or commit
+			// may trust the spill.
+			s.fail(fmt.Errorf("trim spill region: %w", err))
+			return
+		}
 	}
 }
 

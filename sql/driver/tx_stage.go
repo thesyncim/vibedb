@@ -81,6 +81,9 @@ const (
 	txStageFlagOrdered = 4
 )
 
+// txStageIndexTermBytes bounds the term bytes one row adds to one index.
+const txStageIndexTermBytes = 512
+
 // txStageFenceBytes is the applied volume between fences: the most a crash
 // replays, and how often space is released. Tests lower it.
 var txStageFenceBytes uint64 = 1 << 30
@@ -208,17 +211,24 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 			return err
 		}
 		inline, page, maxPage := dirty[i].table.collection.ValueGeometry()
+		indexes := uint64(len(meta.Indexes))
 		for wi := range set.count {
 			e := set.entry(wi)
 			if e.flags&txSpillFlagRemove == 0 {
 				growth = satAdd(growth, txStageRowGrowth(uint64(e.keyLen), e.docLen, inline, page, maxPage))
+				// Each index entry holds at most a bounded term of the
+				// document plus its posting, in leaves cut at half full.
+				growth = satAdd(growth, satMul(indexes, 2*(min(e.docLen, txStageIndexTermBytes)+32)))
 			}
 		}
 		// Derived-index hooks read the write set after apply; a set
 		// sealed from the heap keeps its heap copy for them.
 		reclaim := state.writes.spill == nil || !d.stageHasDerivedIndexesLocked(dirty[i].name)
-		unique := metaHasUniqueIndex(meta)
-		ingest := txStageSortedIngest && !unique && dirty[i].table.collection.CanIngestSorted()
+		// Sorted ingest applies the validated final image in one merge,
+		// unique indexes included; the chunk path must free every moved
+		// unique value before it is written again.
+		ingest := txStageSortedIngest && dirty[i].table.collection.CanIngestSorted()
+		unique := !ingest && metaHasUniqueIndex(meta)
 		if ingest && !set.ascending {
 			// The external sort's runs and the order region. Sorted rows
 			// come from every data region until the last fence, so none of

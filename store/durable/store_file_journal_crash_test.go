@@ -105,6 +105,9 @@ func verifyJournalCrashImage(
 			return nil
 		})
 		snap.Close()
+		if journalCrashRecoveredCheck != nil && readErr == nil {
+			journalCrashRecoveredCheck(t, coll, label)
+		}
 	}()
 	if coll != nil {
 		_ = coll.Close()
@@ -126,6 +129,9 @@ func verifyJournalCrashImage(
 		label, content, legal)
 	return "hole"
 }
+
+// journalCrashRecoveredCheck, when set, also checks each opened recovery image.
+var journalCrashRecoveredCheck func(t *testing.T, coll *Table, label string)
 
 func journalCrashKey(i int) string { return fmt.Sprintf("key-%04d", i) }
 

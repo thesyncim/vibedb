@@ -15,6 +15,6 @@ func mapSpillRegion(*os.File, uint64, int, bool) ([]byte, error) {
 
 func retireSpillRegion([]byte) {}
 
-func trimSpillRegion(*os.File, txSpillMapping) {}
+func trimSpillRegion(*os.File, txSpillMapping) error { return nil }
 
 func discardSpillPages([]byte) {}
