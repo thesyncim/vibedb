@@ -33,6 +33,7 @@ type JournalResume struct {
 type resumeMember struct {
 	Source, Replica storeio.RecoveryPosition
 	Digest          [32]byte
+	PrefixProof     [32]byte `json:",omitzero"`
 	rotation        *storeio.ImageRotation
 	origin          storeio.ImageOrigin
 	resumeSuffix
@@ -148,6 +149,7 @@ func (p *JournalResume) ExtendGroup(d storeio.ImageDelta) error {
 
 func (m *resumeMember) advance(next storeio.RecoveryPosition, data []byte) {
 	if m.rotation != nil {
+		m.PrefixProof = [32]byte{}
 		base, tail, ok := m.rotation.Advance(data)
 		if !ok {
 			m.Source.Generation += next.Generation - m.Replica.Generation
@@ -167,6 +169,9 @@ func (m *resumeMember) advance(next storeio.RecoveryPosition, data []byte) {
 		}
 		m.Replica = next
 		return
+	}
+	if m.PrefixProof != [32]byte{} {
+		m.PrefixProof = m.Source.ExtendImagePrefix(m.PrefixProof, data)
 	}
 	m.add(m.Source.Offset, data)
 	if m.Source == m.Replica {
@@ -260,15 +265,22 @@ func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
 		}
 		for name, t := range d.tables {
 			h := t.collection.ImageHeader()
-			if h.ImageProof == ([32]byte{}) {
-				continue
-			}
 			m := p.Tables[filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))]
 			if m == nil {
 				return storeio.ErrJournalGap
 			}
+			// Only a startup rotation can have overwritten checkpoint bytes.
+			// Skip a second decode of every WAL frame on ordinary reconnects.
+			if h == m.Source.Header || h.GrewFrom(m.Source.Header) {
+				m.PrefixProof = [32]byte{}
+				continue
+			}
+			if h.ImageProof == [32]byte{} {
+				continue
+			}
 			if pos, ok := m.Source.AfterRecycle(h, m.Digest); ok {
 				m.Source = pos
+				m.PrefixProof = [32]byte{}
 				m.origin = pos.RecycledOrigin()
 				m.Digest = [32]byte{}
 			} else {
@@ -401,15 +413,32 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 		}
 		recovered := false
 		if !folded && (src.Header != pos.Header || src.Offset > pos.Offset) {
-			if !restore || !m.table.RecoverImageFold(m.image.split, src, block[:]) {
+			if !restore || !m.table.RecoverImageFold(m.image.split, src, old.PrefixProof, block[:]) {
 				return storeio.ErrJournalGap
+			}
+			if pos.Offset != 0 {
+				// The opening proof authenticates the overwritten prefix. Resume
+				// at the new window start if all old commits were published.
+				if src.Sequence == pos.Header.BaseSequence+1 {
+					src.Header, src.Offset = pos.Header, 0
+				}
+				m.pos, m.generation, m.image.replica = src, src.Generation, old.Replica
+				m.image.split.Acknowledge(src)
+				continue
 			}
 			recovered = true
 		}
-		path := filepath.Join(d.dataDir, m.file)
-		sum, err := old.verify(path, src.FileOffset()-src.Offset, src.Offset, block[:])
-		if err != nil {
-			return err
+		var sum [32]byte
+		var ok bool
+		if !restore {
+			sum, old.PrefixProof, ok = m.table.ImagePrefix(src)
+		}
+		if !ok {
+			path := filepath.Join(d.dataDir, m.file)
+			sum, err = old.verify(path, src.FileOffset()-src.Offset, src.Offset, block[:])
+			if err != nil {
+				return err
+			}
 		}
 		if restore {
 			if sum != old.Digest {

@@ -245,22 +245,37 @@ the WAL chain and verifies the catalog, job revision, marker and journal
 prefixes. A single recovery rotation is acceptable when the retained
 records still prove the exact folded generation and sequence.
 
-If the source process died before the publisher read the last few commits,
-reopen the publisher **before accepting new writes**. During database open,
-recovery hashes the records it accepts. The publisher can then verify the
-previous journal against that hash and retain just the missing records.
-The next poll publishes them from the existing WAL position. This works
-for standalone writes to row and columnar tables. It adds no commit sync
-and changes no file format.
+### Reconnect after a source crash
+
+Reopen the publisher as soon as possible. Writers can restart first. A
+checkpoint now saves a proof of the published records in each eligible
+journal. Recovery hashes the records it accepts at database open. On
+reconnect the publisher extends the checkpoint proof through its WAL and
+any unread records still on disk, then compares it with the opening hash.
+A mismatch forces a fresh seed. Older checkpoints still need the original
+bytes for verification.
+
+For example, suppose commits 1–3 reached the publisher and commits 4–5
+reached only the database. After restart a writer can reuse the space
+occupied by commits 1–3. The next poll sends 4–5 and the new write. If
+the new write reaches commit 4, the publisher needs a fresh seed. When
+every old commit was published, none of the old record bytes are needed.
+
+This covers standalone row and columnar writes. Local columnar tables
+that replayed an atomic journal window keep using redo until the next
+cursor takes over. A physical rewrite without redo still needs a new seed.
+The proof adds no commit sync and changes no database file format.
 
 Recovery uses the same per-table memory budget as a live split. Small
 backlogs reuse buffers for 1 KiB of records and two window descriptors.
 Larger backlogs can spill to an unlinked file. Acknowledging the recovered
 window releases that file. Closing the tracker also releases it.
 
-This recovery path needs the immediately preceding journal window intact.
-Another rotation, a truncated window or a write that reuses its space can
-force a fresh seed. A hash cannot reconstruct missing rows.
+This recovery path needs the immediately preceding journal header. Another
+rotation, journal shrinkage or loss of unpublished bytes can force a fresh
+seed.
+
+### Verify WAL after a checkpoint
 
 If the publisher crashed after writing more WAL, it can reuse the seed
 when each subsequent standalone commit matches the source bytes and

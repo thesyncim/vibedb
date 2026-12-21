@@ -156,6 +156,10 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 	}
 	src := Source{Name: "publisher", DB: db}
 	root := filepath.Join(dir, "repo")
+	early := !child && os.Getenv("VIBEDB_PUBLISHER_EARLY") != ""
+	if early {
+		execSQL(t, db, "INSERT INTO items (id,kind) VALUES (7,'a')")
+	}
 	p, err := src.OpenCursor(t.Context(), root)
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +198,11 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		if next.Base != base.Base || next.End <= base.End {
 			t.Fatal("lost recovered suffix", base, next)
 		}
-		checkRows(t, root, next.String(), 5)
+		count := 5
+		if early {
+			count++
+		}
+		checkRows(t, root, next.String(), count)
 		if ok, err := p.Next(t.Context()); ok || err != nil {
 			t.Fatal("duplicate append", ok, err)
 		}
@@ -203,10 +211,12 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		if last.Base != base.Base || last.End <= next.End {
 			t.Fatal("lost post-recovery write", last)
 		}
-		checkRows(t, root, last.String(), 6)
+		checkRows(t, root, last.String(), count+1)
 		return
 	}
-	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (3,'a')")
+	if !early {
+		execSQL(t, db, "INSERT INTO items (id,kind) VALUES (3,'a')")
+	}
 	base := p.Position()
 	next := step(t, p)
 	if next.Base != base.Base || next.End <= base.End {
@@ -894,4 +904,19 @@ func TestPublisherResumeProcessLossPending(t *testing.T) {
 func TestPublisherResumeProcessLossPendingColumnar(t *testing.T) {
 	t.Setenv("VIBEDB_PUBLISHER_COLUMNAR", "1")
 	TestPublisherResumeProcessLossPending(t)
+}
+
+func TestPublisherResumeProcessLossEarlyWrite(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_EARLY", "1")
+	TestPublisherResumeProcessLossPending(t)
+}
+
+func TestPublisherResumeProcessLossEarlyWriteCaughtUp(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_EARLY", "1")
+	TestPublisherResumeProcessLossAfterCheckpoint(t)
+}
+
+func TestPublisherResumeProcessLossEarlyWriteColumnar(t *testing.T) {
+	t.Setenv("VIBEDB_PUBLISHER_COLUMNAR", "1")
+	TestPublisherResumeProcessLossEarlyWrite(t)
 }

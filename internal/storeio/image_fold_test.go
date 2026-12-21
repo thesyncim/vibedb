@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"os"
 	"runtime"
 	"testing"
@@ -74,7 +75,7 @@ func TestImageRecoverFoldSpill(t *testing.T) {
 	var s ImageSplit
 	defer s.Close()
 	var buf [RecoveryJournalHeaderSize]byte
-	if !s.RecoverFold(r, p, buf[:]) || s.file == nil || cap(s.raw) != 0 {
+	if !s.RecoverFold(r, p, [32]byte{}, buf[:]) || s.file == nil || cap(s.raw) != 0 {
 		t.Fatal("missing spill")
 	}
 	s.Acknowledge(p)
@@ -100,7 +101,7 @@ func BenchmarkImageRecoverFoldSpill(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		var s ImageSplit
-		if !s.RecoverFold(r, p, buf[:]) || s.file == nil {
+		if !s.RecoverFold(r, p, [32]byte{}, buf[:]) || s.file == nil {
 			b.Fatal("missing spill")
 		}
 		s.Close()
@@ -143,7 +144,7 @@ func TestImageRecoverFold(t *testing.T) {
 				}
 			}
 			var buf [RecoveryJournalHeaderSize]byte
-			if ok := s.RecoverFold(r, p, buf[:]); ok != (name == "intact") {
+			if ok := s.RecoverFold(r, p, [32]byte{}, buf[:]); ok != (name == "intact") {
 				t.Fatal("recovered", ok)
 			}
 			if name != "intact" {
@@ -170,7 +171,7 @@ func BenchmarkImageRecoverFold(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			var s ImageSplit
-			if !s.RecoverFold(r, p, buf[:]) {
+			if !s.RecoverFold(r, p, [32]byte{}, buf[:]) {
 				b.Fatal("missing suffix")
 			}
 			s.Close()
@@ -179,13 +180,13 @@ func BenchmarkImageRecoverFold(b *testing.B) {
 	b.Run("reuse", func(b *testing.B) {
 		var s ImageSplit
 		defer s.Close()
-		if !s.RecoverFold(r, p, buf[:]) {
+		if !s.RecoverFold(r, p, [32]byte{}, buf[:]) {
 			b.Fatal("missing suffix")
 		}
 		benchalloc.Run(b, true, func() {
 			s.raw = s.raw[:0]
 			s.windows = s.windows[:0]
-			if !s.RecoverFold(r, p, buf[:]) {
+			if !s.RecoverFold(r, p, [32]byte{}, buf[:]) {
 				b.Fatal("missing suffix")
 			}
 		})
@@ -210,11 +211,11 @@ func TestImageRecoverFoldOwnership(t *testing.T) {
 	var old, current, other ImageSplit
 	defer current.Close()
 	defer other.Close()
-	if !old.RecoverFold(r, p, buf[:]) {
+	if !old.RecoverFold(r, p, [32]byte{}, buf[:]) {
 		t.Fatal("initial recovery")
 	}
 	old.Close()
-	if !current.RecoverFold(r, p, buf[:]) || !other.RecoverFold(r, p, buf[:]) {
+	if !current.RecoverFold(r, p, [32]byte{}, buf[:]) || !other.RecoverFold(r, p, [32]byte{}, buf[:]) {
 		t.Fatal("recovery after close")
 	}
 	old.Close()
@@ -222,4 +223,99 @@ func TestImageRecoverFoldOwnership(t *testing.T) {
 	if len(current.windows) != 1 || current.windows[0].start != p.Offset || !bytes.Equal(current.raw, expected) {
 		t.Fatal("publisher storage aliased")
 	}
+}
+
+func TestImageRecoverFoldOverwrite(t *testing.T) {
+	for _, mode := range []string{"prefix", "all-published", "missing-proof", "changed-proof", "overlap", "changed-suffix"} {
+		t.Run(mode, func(t *testing.T) {
+			r, p, data := imageBatchFixture(t, 1)
+			from, err := p.NextCommit(data[:512], p.Header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, proof, ok := r.ImagePrefix(from)
+			if !ok || digest != sha256.Sum256(data[:512]) {
+				t.Fatal("checkpoint digest")
+			}
+			if mode == "all-published" {
+				proof = from.ExtendImagePrefix(proof, data[512:])
+				from = r.Position()
+			}
+			r = reopenFold(t, r)
+			writes := 1
+			switch mode {
+			case "all-published":
+				writes = 4 // overwrite every old sector and advance beyond it
+			case "missing-proof":
+				proof = [32]byte{}
+			case "changed-proof":
+				proof[0] ^= 1
+			case "overlap":
+				writes = 2
+			case "changed-suffix":
+				data[512+RecoveryJournalRecordPrefixSize+RecoveryBatchEntryHeaderSize] ^= 1
+				rewriteBatchGeneration(data[512:], from.Generation+1)
+				if _, err = r.file.WriteAt(data[512:], int64(from.FileOffset())); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range writes {
+				if _, err = r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte{byte(i + 1)}, Value: []byte("after")}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = r.Sync(false); err != nil {
+				t.Fatal(err)
+			}
+			var s ImageSplit
+			defer s.Close()
+			var buf [RecoveryJournalHeaderSize]byte
+			want := mode == "prefix" || mode == "all-published"
+			if got := s.RecoverFold(r, from, proof, buf[:]); got != want {
+				t.Fatal("recovered", got)
+			}
+			if want && !bytes.Equal(s.raw, data[from.Offset:]) {
+				t.Fatal("retained wrong records")
+			}
+		})
+	}
+}
+
+func BenchmarkImagePrefix(b *testing.B) {
+	r, _, data := imageBatchFixture(b, 256)
+	end := r.Position()
+	want := sha256.Sum256(data)
+	b.SetBytes(int64(len(data)))
+	benchalloc.Run(b, true, func() {
+		sum, proof, ok := r.ImagePrefix(end)
+		if !ok || sum != want || proof == [32]byte{} {
+			b.Fatal("invalid checkpoint proof")
+		}
+	})
+}
+
+func BenchmarkImageRecoverFoldOverwrite(b *testing.B) {
+	r, p, data := imageBatchFixture(b, 1)
+	from, err := p.NextCommit(data[:512], p.Header)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, proof, ok := r.ImagePrefix(from)
+	if !ok {
+		b.Fatal("no proof")
+	}
+	r = reopenFold(b, r)
+	if _, err = r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("new"), Value: []byte("value")}}); err != nil {
+		b.Fatal(err)
+	}
+	var s ImageSplit
+	defer s.Close()
+	var buf [RecoveryJournalHeaderSize]byte
+	benchalloc.Run(b, true, func() {
+		s.raw = s.raw[:0]
+		s.windows = s.windows[:0]
+		if !s.RecoverFold(r, from, proof, buf[:]) {
+			b.Fatal("missing suffix")
+		}
+	})
 }

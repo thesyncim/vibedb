@@ -1393,6 +1393,11 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		}
 		entry.table.file = entry.file
 		entry.table.collection = collection
+		// After a crash the publisher may reconnect after ordinary SQL
+		// writers. Preserve the journal path for recovered columnar redo.
+		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil && entry.table.isColumnar() && collection.HasRecoveredImage() {
+			entry.table.columnarCursors.Or(keepColumnarRedo)
+		}
 	}
 	d.txnLog = txnLog
 	d.checkpointGroup = checkpointGroup

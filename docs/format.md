@@ -406,6 +406,16 @@ clears it when the base changes. Recovery still validates the root, journal
 and decisions independently. Older readers reject flag 8, so upgrade all
 readers before using a checkpointed publisher.
 
+The local `.publisher-v1` checkpoint can also include a 32-byte
+`PrefixProof` per table. This chain starts at the beginning of the
+journal window with offset zero, sequence `BaseSequence + 1`, generation
+`BaseGeneration` and an empty prefix digest. Apply the same record hash
+through the acknowledged position. Database open computes the corresponding
+chain through the last accepted atomic record. The publisher can verify
+[reused journal space](design/live-snapshots.md#reconnect-after-a-source-crash)
+by extending its saved chain to that point. This field lives only in
+the checkpoint and requires no new journal flag.
+
 ### Replay a record
 
 Each sector-aligned record begins with `VRED`, a u16 kind, two zero

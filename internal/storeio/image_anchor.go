@@ -101,6 +101,39 @@ func chainRecord(proof [32]byte, raw []byte, kind uint16) [32]byte {
 // extend reads only the suffix of this window. A miss disables the proof
 // for this recycle without changing the table's commit or sync policy.
 func (a *imageAnchor) extend(r *RecoveryJournal, end RecoveryPosition) bool {
+	return a.scan(r, end, nil)
+}
+
+// ImagePrefix authenticates the physical checkpoint bytes and the logical
+// commit chain in one pass. The latter can survive reuse of the prefix.
+func (r *RecoveryJournal) ImagePrefix(end RecoveryPosition) (digest, proof [32]byte, ok bool) {
+	if r == nil || end.Offset > r.cursor || end.Header != r.header {
+		return
+	}
+	start := end.Header.windowStart()
+	a := imageAnchor{position: start, proof: start.imageProof([32]byte{})}
+	if !a.scan(r, end, &digest) {
+		return
+	}
+	return digest, a.proof, true
+}
+
+// ExtendImagePrefix consumes a validated WAL frame in source coordinates.
+func (p RecoveryPosition) ExtendImagePrefix(proof [32]byte, data []byte) [32]byte {
+	for len(data) > 0 {
+		rec, n, err := scanRecoveryRecord(data, p.Header.SectorSize, p.Sequence, nil, true)
+		if err != nil || n <= 0 || n > len(data) || rec.Generation != p.Generation+1 || rec.Kind == RecoveryRecordKindDeltaBatch {
+			return [32]byte{}
+		}
+		proof = chainRecord(proof, data[:n], rec.Kind)
+		data = data[n:]
+		p.Generation++
+		p.Sequence++
+	}
+	return proof
+}
+
+func (a *imageAnchor) scan(r *RecoveryJournal, end RecoveryPosition, digest *[32]byte) bool {
 	p := a.position
 	if a.proof == ([32]byte{}) || !sameImageWindow(p.Header, end.Header) || p.Offset > end.Offset {
 		return false
@@ -111,6 +144,7 @@ func (a *imageAnchor) extend(r *RecoveryJournal, end RecoveryPosition) bool {
 	block := imageblock.Borrow()
 	defer block.Release()
 	stream := recoveryRecordStream{file: r.file, capacity: end.Offset, buffer: block[:0]}
+	h := sha256.New()
 	proof := a.proof
 	for p.Offset < end.Offset {
 		raw, err := stream.imageRecord(p.Offset, p.Header.SectorSize, recoveryJournalRegionStart)
@@ -122,6 +156,9 @@ func (a *imageAnchor) extend(r *RecoveryJournal, end RecoveryPosition) bool {
 			p.Sequence == ^uint64(0) || p.Generation == ^uint64(0) {
 			return false
 		}
+		if digest != nil {
+			h.Write(raw)
+		}
 		proof = chainRecord(proof, raw, rec.Kind)
 		p.Offset += uint64(n)
 		p.Sequence++
@@ -129,6 +166,9 @@ func (a *imageAnchor) extend(r *RecoveryJournal, end RecoveryPosition) bool {
 	}
 	if p.Sequence != end.Sequence || p.Generation != end.Generation {
 		return false
+	}
+	if digest != nil {
+		h.Sum(digest[:0])
 	}
 	a.position, a.proof = end, proof
 	return true
@@ -207,14 +247,20 @@ func (h RecoveryJournalHeader) windowStart() RecoveryPosition {
 	return RecoveryPosition{Header: h, Sequence: h.BaseSequence + 1, Generation: h.BaseGeneration}
 }
 
-// RecoverFold reattaches an unpublished suffix after a source restart.
-// Only the immediate predecessor can still occupy the unused record area.
-// The publisher verifies its own prefix separately. Never let a substituted
-// record with valid framing become the next published commit.
-func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, buf []byte) bool {
-	if r == nil || r.cursor != 0 || r.openedEnd <= from.Offset || r.openedEnd > r.header.Capacity ||
-		r.nextSequence <= from.Sequence || r.header.BaseGeneration <= from.Generation ||
-		r.nextSequence-from.Sequence != r.header.BaseGeneration-from.Generation ||
+// HasRecoveredImage reports a replayed atomic window whose bytes may
+// still be needed by a reconnecting publisher. Check only at table open.
+func (r *RecoveryJournal) HasRecoveredImage() bool {
+	return r != nil && r.openedEnd != 0 && r.cursor == 0 && r.openedEnd <= r.header.Capacity
+}
+
+// RecoverFold permits newer writes to cover acknowledged bytes only.
+// A nonempty live window requires a checkpoint proof, even if the old
+// generation and sequence happen to match.
+func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, proof [32]byte, buf []byte) bool {
+	if r == nil || r.openedEnd == 0 || r.openedEnd < from.Offset || r.openedEnd > r.header.Capacity ||
+		r.header.BaseSequence == ^uint64(0) || r.header.BaseSequence+1 < from.Sequence || r.header.BaseGeneration < from.Generation ||
+		r.header.BaseSequence+1-from.Sequence != r.header.BaseGeneration-from.Generation ||
+		(r.cursor != 0 && (proof == [32]byte{} || (r.cursor > from.Offset && r.openedEnd != from.Offset))) ||
 		len(buf) < RecoveryJournalHeaderSize {
 		return false
 	}
@@ -227,11 +273,20 @@ func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, buf 
 		h.JournalID != r.header.JournalID || h.SectorSize != r.header.SectorSize || r.openedEnd > h.Capacity {
 		return false
 	}
-	end := RecoveryPosition{Header: h, Offset: r.openedEnd, Generation: r.header.BaseGeneration, Sequence: r.nextSequence}
+	end := RecoveryPosition{Header: h, Offset: r.openedEnd, Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}
 	start := h.windowStart()
-	a := imageAnchor{position: start, proof: start.imageProof([32]byte{})}
+	if r.cursor != 0 {
+		start = from
+		start.Header = h
+	} else {
+		proof = start.imageProof([32]byte{})
+	}
+	a := imageAnchor{position: start, proof: proof}
 	if !a.extend(r, end) || a.proof != r.openedProof {
 		return false
+	}
+	if from.Offset == end.Offset {
+		return r.cursor != 0 && from.Sequence == end.Sequence && from.Generation == end.Generation
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
