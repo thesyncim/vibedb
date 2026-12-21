@@ -1938,7 +1938,13 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		Result: &s.materialized,
 		Arena:  &s.materializedArena,
 	}
-	result, err := s.backend.Executor.queryPreparedWithProfileInto(ctx, Query{
+	queryCtx := ctx
+	if rows.StreamingAllowed() && !p.explain {
+		// An eligible routed read streams its merged shard cursor pages
+		// to the client instead of materializing under the result caps.
+		queryCtx = withSQLStreamRequest(ctx)
+	}
+	result, err := s.backend.Executor.queryPreparedWithProfileInto(queryCtx, Query{
 		SQL: p.compiled.SQL(), Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	}, profile, p.compiled.NumParams(), &p.execution, &s.directTarget)
 	if err != nil {
@@ -1953,6 +1959,17 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			}
 		}
 		return postgresReadFailure(ctx, err)
+	}
+	if result != nil && result.stream != nil {
+		if s.directTarget.Populated {
+			_ = s.releaseMaterialized()
+		}
+		if err := rows.SetStream(result.stream); err != nil {
+			_ = result.stream.Close()
+			return err
+		}
+		streaming = true
+		return nil
 	}
 	materialized := &s.materialized
 	installed := false

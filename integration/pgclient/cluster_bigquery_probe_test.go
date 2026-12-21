@@ -71,7 +71,14 @@ func TestClusterLargeQueryProbe(t *testing.T) {
 		`SELECT g FROM big UNION SELECT id FROM dim`,
 		`SELECT id FROM big WHERE g IN (SELECT id FROM dim WHERE id < 40000)`,
 	}
-	for _, inTx := range []bool{false, true} {
+	modes := []bool{false, true}
+	switch os.Getenv("VIBEDB_TEST_CLUSTER_PROBE_TX") {
+	case "only":
+		modes = []bool{true}
+	case "skip":
+		modes = []bool{false}
+	}
+	for _, inTx := range modes {
 		for _, shape := range shapes {
 			start := time.Now()
 			shapeCtx, cancelShape := context.WithTimeout(ctx, 45*time.Second)

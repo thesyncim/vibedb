@@ -268,8 +268,11 @@ type Result struct {
 	Columns           []shardservice.Column
 	Rows              [][]shardservice.Cell
 	TypedCells        []query.Cell
-	ReturningDocs     [][]byte
-	RowsAffected      int64
+	// stream, when set, carries the rows instead of Rows: a read the
+	// caller asked to stream (withSQLStreamRequest). The caller closes it.
+	stream        *cursorStream
+	ReturningDocs [][]byte
+	RowsAffected  int64
 	// TransactionID is nonzero for an RF3 multi-group write. It lets the shipped
 	// boundary report a typed durable identity rather than reducing recovery
 	// state to an error string.
@@ -372,6 +375,12 @@ func (e *Executor) queryWithProfileValidation(
 	directTarget *shardservice.DirectSQLTarget,
 	preparedCache ...*preparedQueryExecution,
 ) (res *Result, err error) {
+	// Only this statement's own routed read may stream. Nested reads (the
+	// coordinator's inputs, subqueries) must return their rows.
+	streamRequest, _ := ctx.Value(sqlStreamRequestKey{}).(*sqlStreamRequest)
+	if streamRequest != nil {
+		ctx = context.WithValue(ctx, sqlStreamRequestKey{}, noSQLStream{})
+	}
 	started := time.Now()
 	defer func() {
 		dur := time.Since(started)
@@ -651,7 +660,11 @@ func (e *Executor) queryWithProfileValidation(
 		if nativeAttempt != nil && len(pl.calls) == 1 {
 			nativeAttempt.directTarget = directTarget
 		}
-		res, err := e.dispatch(attemptContext, pl, profile)
+		dispatchContext := attemptContext
+		if streamRequest != nil {
+			dispatchContext = context.WithValue(attemptContext, sqlStreamRequestKey{}, streamRequest)
+		}
+		res, err := e.dispatch(dispatchContext, pl, profile)
 		if err == nil {
 			if nativeAttempt != nil {
 				res.Observations = nativeAttempt.resultObservations()
@@ -1382,6 +1395,9 @@ func isStaleErr(err error) bool {
 // contacting a shard, a single-shard route streams through unchanged, and a
 // multi-shard route fans out and merges.
 func (e *Executor) dispatch(ctx context.Context, pl *plan, p Profile) (*Result, error) {
+	if e.cursorStreamEligible(ctx, pl) {
+		return e.openCursorStream(ctx, pl, p)
+	}
 	switch len(pl.calls) {
 	case 0:
 		if len(pl.aggregates) != 0 {
@@ -1500,9 +1516,11 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	var err error
 	// The first page runs on the ordinary path; a larger result continues
 	// through the shard cursor that page opened.
+	var pin *sqlCursorPin
 	transport, paged := e.client.(*ReplicatedSQLTransport)
 	if paged = paged && call.req.CursorEligible(); paged {
-		opctx = context.WithValue(opctx, sqlCursorPinKey{}, &sqlCursorPin{})
+		pin = &sqlCursorPin{}
+		opctx = context.WithValue(opctx, sqlCursorPinKey{}, pin)
 		open := call.req.Cursor
 		call.req.Cursor.Op, call.req.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
 		defer func() { call.req.Cursor = open }()
@@ -1518,6 +1536,11 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		return nil, err
 	}
 	if paged && resp.Kind == shardservice.ResponseRows && resp.CursorID != 0 {
+		if request, ok := ctx.Value(sqlStreamRequestKey{}).(*sqlStreamRequest); ok {
+			// The reply outgrew one page and the caller streams: hand it
+			// the cursor instead of collecting the rest here.
+			return newSingleCursorStream(ctx, request, transport, call, pin, resp), nil
+		}
 		whole := &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: resp.Columns, Rows: resp.Rows}
 		whole.SetObservedTimestamp(resp.ObservedTimestamp())
 		err = transport.continueSQLCursor(opctx, call.address, call.req, resp.CursorID, shardPageBytes, len(resp.Columns),
