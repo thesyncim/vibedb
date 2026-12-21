@@ -25,13 +25,17 @@ var spillAddressPool struct {
 	free map[int][]unsafe.Pointer
 }
 
-// mapSpillRegion maps length bytes of file at offset read-only and shared.
-// Pages written with pwrite are visible through the mapping immediately; the
-// mapping itself is never written, so a full disk surfaces as a pwrite error
-// rather than as a fault.
-func mapSpillRegion(file *os.File, offset uint64, length int) ([]byte, error) {
+// mapSpillRegion maps length bytes of file at offset shared, read-only unless
+// writable. Pages written with pwrite are visible through the mapping
+// immediately. A writable mapping is made only over allocated blocks, so a
+// full disk surfaces as an allocation or pwrite error rather than a fault.
+func mapSpillRegion(file *os.File, offset uint64, length int, writable bool) ([]byte, error) {
 	var addr unsafe.Pointer
 	flags := unix.MAP_SHARED
+	prot := unix.PROT_READ
+	if writable {
+		prot |= unix.PROT_WRITE
+	}
 	spillAddressPool.Lock()
 	if list := spillAddressPool.free[length]; len(list) > 0 {
 		addr = list[len(list)-1]
@@ -39,7 +43,7 @@ func mapSpillRegion(file *os.File, offset uint64, length int) ([]byte, error) {
 		flags |= unix.MAP_FIXED
 	}
 	spillAddressPool.Unlock()
-	ptr, err := unix.MmapPtr(int(file.Fd()), int64(offset), addr, uintptr(length), unix.PROT_READ, flags)
+	ptr, err := unix.MmapPtr(int(file.Fd()), int64(offset), addr, uintptr(length), prot, flags)
 	if err != nil {
 		if addr != nil {
 			releaseSpillAddress(addr, length)
