@@ -602,3 +602,59 @@ func TestCompactPrefixIntegerOrderedIntervalExtremaDeclines(t *testing.T) {
 		t.Fatalf("malformed empty extrema=(%d,%d,%v,%v)", minimum, maximum, found, supported)
 	}
 }
+
+func TestPlainLinearIntegerDecoding(t *testing.T) {
+	for _, tc := range []struct {
+		first, step    int64
+		width          int
+		prefix, suffix string
+		linear         bool
+	}{
+		{0, 1, 0, "", "", true}, {199, -1, 3, "", "", true}, {100, 1, 3, "", "", true},
+		{math.MaxInt64, -1, 19, "", "", true}, {90, 1, 3, "", "", false},
+		{120, -1, 3, "", "", false}, {100, 1, 3, "-", "", false},
+		{100, 1, 3, "\"", "...", false},
+	} {
+		v := prefixIntegerDescriptor(t, 33, tc.first, tc.step, tc.prefix, tc.suffix, tc.width)
+		if _, _, linear := v.barePrefixIntegerArithmetic(); linear != tc.linear {
+			t.Fatalf("linear %v", tc)
+		}
+		var dec integerStreamFastDecoder
+		exact := prepareIntegerStreamFast(v, &dec)
+		if tc.linear && (!exact || dec.kind != intFastRankAffine) {
+			t.Fatalf("missed affine %v", tc)
+		}
+		var values [32]int64
+		for i := range v.count {
+			raw, ok := v.appendValue(nil, i)
+			if !ok {
+				t.Fatal(tc)
+			}
+			want, valid := unifiedCanonicalInt64Value(raw)
+			got, accepted := unifiedCompactIntegerValue(v, i)
+			if accepted != valid || valid && got != want {
+				t.Fatalf("decode %q got %d,%v want %d,%v", raw, got, accepted, want, valid)
+			}
+			if exact {
+				if i%32 == 0 && !dec.decodeBatch(i, min(32, v.count-i), &values) {
+					t.Fatal(tc)
+				}
+				if !valid || values[i%32] != want {
+					t.Fatalf("batch %q", raw)
+				}
+			}
+			var buf [64]byte
+			var field UnifiedProjectionField
+			if _, ok := compactProjectionPrefixFieldAt(&v, i, buf[:0], &field, nil); !ok {
+				t.Fatal(tc)
+			}
+			if field.Kind == UnifiedProjectionFieldInteger {
+				if !valid || field.Integer != want {
+					t.Fatalf("lossy projection %q", raw)
+				}
+			} else if string(field.JSON) != string(raw) {
+				t.Fatalf("projection %q vs %q", field.JSON, raw)
+			}
+		}
+	}
+}

@@ -798,6 +798,28 @@ func (s *fileSmallScan) projectedResultFromFields(
 			Limit:    math.MaxInt64,
 		}
 	}
+	// An exact integer owns no text or raw bytes. Append it directly while
+	// charging the same rendered payload as the generic projection.
+	if filterCount == 0 && fieldCount == 1 && len(s.projectionOutput) == 1 && s.projectionOutput[0] == 0 && fields[0].Kind == storeio.UnifiedProjectionFieldInteger {
+		if err := cancellationCheckpoint(s.work.cancel, 0); err != nil {
+			return err
+		}
+		value := fields[0].Integer
+		digits := intDigits64(value)
+		if value < 0 {
+			digits++
+		}
+		next := saturatedBytes(*payload, int64(digits))
+		required, err := result.checkResultBudget(1, result.RowCount+1, next)
+		if err != nil {
+			return err
+		}
+		result.Columns[0].Cells = append(result.Columns[0].Cells, Cell{kind: TypeNumber, flag: cellInteger, word: uint64(value)})
+		result.RowCount++
+		result.resultBytesUsed = required
+		*payload = next
+		return nil
+	}
 	if err := s.prepareProjectedLateText(fields, filterCount, fieldCount); err != nil {
 		return err
 	}

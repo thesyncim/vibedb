@@ -128,7 +128,13 @@ func main() {
 			for i := lo; i <= hi; i++ {
 				want += int64(i % 997)
 			}
-			const runs = 32
+			runs := 32
+			if os.Getenv("DENSE_LONG") == "1" {
+				runs = 40000
+				if q.name == "sum" {
+					runs = 500
+				}
+			}
 			for i := -2; i < runs; i++ {
 				if i == 0 {
 					runtime.ReadMemStats(&a)
@@ -152,7 +158,7 @@ func main() {
 			}
 			elapsed := time.Since(start)
 			runtime.ReadMemStats(&b)
-			fmt.Println(q.name, elapsed/runs, b.Mallocs-a.Mallocs, "mallocs", b.TotalAlloc-a.TotalAlloc, "allocated bytes in", runs, "queries")
+			fmt.Println(q.name, elapsed/time.Duration(runs), b.Mallocs-a.Mallocs, "mallocs", b.TotalAlloc-a.TotalAlloc, "allocated bytes in", runs, "queries")
 			p.Close()
 		}
 	case "read":

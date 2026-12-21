@@ -136,7 +136,9 @@ static void dense(const char *path, const char *stage) {
             int want = 0;
             for (int i = q == 2 ? 1 : 4001; i <= (q == 2 ? count : 4128); i++) want += i % 997;
             double start = 0;
-            for (int i = -2; i < 32; i++) {
+            const char *long_run = getenv("DENSE_LONG");
+            int runs = long_run && !strcmp(long_run, "1") ? (q == 2 ? 500 : 40000) : 32;
+            for (int i = -2; i < runs; i++) {
                 if (!i) start = now_ns();
                 int rc, rows = 0;
                 sqlite3_int64 total = 0;
@@ -147,7 +149,7 @@ static void dense(const char *path, const char *stage) {
                 if (rc != SQLITE_DONE || rows != (q == 2 ? 1 : 128) || total != want) abort();
                 check(sqlite3_reset(p));
             }
-            printf("%s %.2f ns/query\n", names[q], (now_ns() - start) / 32);
+            printf("%s %.2f ns/query\n", names[q], (now_ns() - start) / runs);
             check(sqlite3_finalize(p));
         }
     } else if (!strcmp(stage, "read")) {

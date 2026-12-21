@@ -477,7 +477,7 @@ func compactProjectionPrefixFieldAt(
 	if !prefixOK || !suffixOK {
 		return valueScratch, false
 	}
-	if len(prefix) == 0 && len(suffix) == 0 && v.data[0]&1 == 0 {
+	if v.bareIntegerSpelling(value, prefix, suffix) {
 		*field = UnifiedProjectionField{
 			Integer: value,
 			Kind:    UnifiedProjectionFieldInteger,

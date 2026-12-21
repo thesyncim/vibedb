@@ -3,9 +3,11 @@ package query
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -329,5 +331,41 @@ func TestFileProjectionCandidateMaskDoesNotEnterNativeLane(t *testing.T) {
 	}
 	if execution.Stats.ProjectedRows != 0 {
 		t.Fatalf("candidate-mask stats=%+v, want no native projection", execution.Stats)
+	}
+}
+
+func TestFileProjectionSingleIntegerBudget(t *testing.T) {
+	var scan fileSmallScan
+	scan.p = &plan{columns: make([]planColumn, 1)}
+	scan.projectionOutput = []int{0}
+	scan.projectionOrdinals = []int{0}
+	var cancel CancelFlag
+	scan.work.cancel = &cancel
+	for _, value := range []int64{0, -1, math.MinInt64, math.MaxInt64} {
+		fields := []storeio.UnifiedProjectionField{{Kind: storeio.UnifiedProjectionFieldInteger, Integer: value}}
+		digits := int64(len(fmt.Sprint(value)))
+		required := resultColumnBytes + resultCellBytes + digits
+		r := Result{Columns: make([]ResultColumn, 1), resultRowsLimit: 1, resultBytesLimit: required - 1}
+		var payload int64
+		appendRow := func() error { return scan.projectedResultFromFields(&r, &payload, fields, 0) }
+		var budget *ResultBudgetError
+		if err := appendRow(); !errors.As(err, &budget) || r.RowCount != 0 || payload != 0 {
+			t.Fatalf("budget %v", err)
+		}
+		r.resultBytesLimit++
+		cancel.Cancel()
+		if err := appendRow(); !errors.Is(err, ErrCanceled) || r.RowCount != 0 {
+			t.Fatalf("cancel %v", err)
+		}
+		cancel.Reset()
+		if err := appendRow(); err != nil || payload != digits || r.resultBytesUsed != required || r.RowCount != 1 {
+			t.Fatalf("append %d: %v bytes=%d payload=%d", value, err, r.resultBytesUsed, payload)
+		}
+		if got, ok := r.Columns[0].Cells[0].Int64(); !ok || got != value {
+			t.Fatal(got)
+		}
+		if err := appendRow(); !errors.As(err, &budget) || r.RowCount != 1 || payload != digits {
+			t.Fatalf("row limit %v", err)
+		}
 	}
 }

@@ -312,9 +312,9 @@ func (c *PrimaryGraphCursor) openLeaf(
 		return err
 	}
 	c.leafLease = lease
-	view, ok := AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), c.bounds.StoreID, route.Bucket,
-	)
+	// The lease pins the immutable frame. Reuse its key validation across
+	// range, projection and reduction cursors, retaining identity checks.
+	view, ok := lease.CompactPrimaryStripe(c.bounds.StoreID, route.Bucket)
 	if !ok {
 		return fmt.Errorf(
 			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,

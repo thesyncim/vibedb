@@ -142,6 +142,12 @@ func unifiedPackedDeltaIntegerValue(v compactStreamView, row int) (int64, bool) 
 	return value, true
 }
 
+// bareIntegerSpelling reports whether a decoded nonnegative component
+// already represents the complete field, with no affixes or zero padding.
+func (v *compactStreamView) bareIntegerSpelling(value int64, prefix, suffix []byte) bool {
+	return len(prefix) == 0 && len(suffix) == 0 && (v.data[0]&1 == 0 || compactDecimalDigits(uint64(value)) == int(v.data[1]))
+}
+
 func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
 	if row < 0 || row >= v.count {
 		return 0, false
@@ -176,8 +182,14 @@ func unifiedCompactIntegerValue(v compactStreamView, row int) (int64, bool) {
 			if !ok || value < 0 {
 				return 0, false
 			}
-			prefix, _ := v.dictionaryEntry(0)
-			suffix, _ := v.dictionaryEntry(1)
+			prefix, prefixOK := v.dictionaryEntry(0)
+			suffix, suffixOK := v.dictionaryEntry(1)
+			if !prefixOK || !suffixOK {
+				return 0, false
+			}
+			if v.bareIntegerSpelling(value, prefix, suffix) {
+				return value, true
+			}
 			digits := len(strconv.AppendInt(scratch[:0], value, 10))
 			if v.data[0]&1 != 0 {
 				digits = max(digits, int(v.data[1]))
@@ -538,6 +550,9 @@ func unifiedCompactIntegerStreamExact(v compactStreamView) bool {
 		return unifiedCompactIntegerStreamExactDelta(v)
 	case compactStreamDeltaPack:
 		return unifiedCompactIntegerStreamExactDeltaPack(v)
+	case compactStreamPrefixInt:
+		_, _, linear := v.barePrefixIntegerArithmetic()
+		return linear || unifiedCompactIntegerStreamExactSlow(v)
 	case compactStreamFront:
 		return unifiedCompactIntegerStreamExactFront(v)
 	default:
@@ -582,6 +597,12 @@ type integerStreamFastDecoder struct {
 
 func prepareIntegerStreamFast(v compactStreamView, dec *integerStreamFastDecoder) bool {
 	dec.stream = v
+	if v.kind == compactStreamPrefixInt {
+		if first, step, ok := v.barePrefixIntegerArithmetic(); ok {
+			dec.kind, dec.base, dec.step = intFastRankAffine, first, step
+			return true
+		}
+	}
 	if v.kind == compactStreamRankAffine {
 		if !v.rankAffineIsNumber() {
 			return false

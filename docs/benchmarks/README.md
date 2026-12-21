@@ -1466,3 +1466,32 @@ The CSV sums process-wide Go allocation deltas across the timed read and
 query loops. One sum loop recorded one 48-byte allocation. All other
 loops recorded zero. SQLite has no matching Go counters. Load allocations
 were outside this measurement.
+
+### Longer integer scans against SQLite
+
+Set `DENSE_LONG=1` for the `queries` stage of both dense programs. This
+runs 40,000 ranges, 40,000 joins and 500 sums per sample. The default
+remains 32 of each. Both modes check the row count and total on every
+execution.
+
+These are six-run medians in microseconds on the M4 Max. The three
+binaries ran in all six orders with two Go processors. The Go programs
+reopened the same ordered 16,384-row indexed database. SQLite 3.51.0
+reopened an equivalent WAL database. The baseline at `92aa43fc2` used
+the same extended iteration counts. This comparison covers read execution
+only. Other builds ran on the host.
+
+| Prepared query | Earlier VibeDB | VibeDB | SQLite |
+| --- | ---: | ---: | ---: |
+| 128-row primary range | 46.16 | 24.62 | 16.88 |
+| 128-row primary self-join | 47.14 | 24.55 | 25.30 |
+| Full sum | 2,844.94 | 166.61 | 890.06 |
+
+The range and join share the projected reader for this query shape.
+The reader reuses key validation while a cache frame stays immutable and
+writes a single projected integer directly into the result. The sum uses
+a batched decoder when a linear sequence has no affixes or zero padding.
+Arbitrary values, wider results and joins with multiple matches may have
+different costs. The join timings overlap. Each VibeDB range sample
+recorded one 48-byte allocation across 40,000 calls. The new join and sum
+loops recorded none.
