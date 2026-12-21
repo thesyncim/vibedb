@@ -7,10 +7,30 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+// Skip speculative frame construction when ordinary appends alone
+// exceed the buffer. Leave split translations to their existing encoder.
+func (c *JournalCursor) appendOverflow(prefix int) bool {
+	total := uint64(prefix)
+	for i := range c.members {
+		m := &c.members[i]
+		after := m.table.ImagePosition()
+		if m.image == nil || m.translates(after) || after.Offset < m.pos.Offset {
+			return false
+		}
+		if after.Offset > m.pos.Offset {
+			length := after.Offset - m.pos.Offset + uint64(21+len(m.file))
+			if length > uint64(storeio.MaxImageDelta) {
+				return false
+			}
+			total += length
+		}
+	}
+	return total > uint64(storeio.MaxImageDelta)
+}
+
 // Freeze positions under one transaction cut. Large retained ranges borrow
 // spill space. Stage the remaining entries before releasing the writers.
 func (c *JournalCursor) pinGroup() bool {
-	active := false
 	for i := range c.members {
 		m := &c.members[i]
 		m.after = m.table.ImagePosition()
@@ -20,19 +40,13 @@ func (c *JournalCursor) pinGroup() bool {
 			continue
 		}
 		im.nextReplica = im.replica
-		if m.translates(m.after) && (m.after != m.pos || m.tableGenerationAtCut != m.generation) &&
-			m.table.PinSplitImage(im.split, m.pos, &im.pin) {
-			active = true
+		if m.translates(m.after) && (m.after != m.pos || m.tableGenerationAtCut != m.generation) {
+			if m.table.PinSplitImage(im.split, m.pos, &im.pin) {
+				c.stage.translates = true
+			}
 		}
 	}
-	if !active {
-		return false
-	}
 	c.pinned = true
-	c.frozen = c.delta[len(c.delta):]
-	if 2*len(c.delta) > storeio.MaxImageDelta {
-		return false
-	}
 	for i := range c.members {
 		m := &c.members[i]
 		im := m.image
@@ -47,9 +61,9 @@ func (c *JournalCursor) pinGroup() bool {
 				return false
 			}
 		}
-		im.stagedEnd = len(c.frozen)
+		im.stagedEnd = c.stage.size
 	}
-	return true
+	return !c.stage.translates || len(c.delta) <= imageblock.Size || c.stage.saveDecisions(c.delta) == nil
 }
 
 func (c *JournalCursor) freezeMember(m *journalMember) bool {
@@ -60,37 +74,23 @@ func (c *JournalCursor) freezeMember(m *journalMember) bool {
 		im.nextReplica = next
 		return err == nil
 	}
-	// Leave enough room to prevent compaction from moving earlier entries.
-	if m.after.Offset <= m.pos.Offset {
-		return false
-	}
-	n := m.after.Offset - m.pos.Offset + uint64(21+len(m.file))
-	if m.after.Header != m.pos.Header {
-		n += uint64(21 + len(m.file) + 2*storeio.RecoveryJournalHeaderSize)
-	}
-	if n > uint64(storeio.MaxImageDelta-len(c.frozen)-2*len(c.delta)) {
-		return false
-	}
 	im.nextReplica = m.after
-	return m.table.AppendImage(&c.frozen, m.file, m.pos) == nil
-}
-
-func (c *JournalCursor) freezeBytes(raw []byte) error {
-	if len(raw) > storeio.MaxImageDelta-len(c.frozen)-2*len(c.delta) {
-		return storeio.ErrImageOverflow
-	}
-	c.frozen = append(c.frozen, raw...)
-	return nil
+	return m.table.FreezeImage(m.file, m.pos, c.freezeBytes, &im.body) == nil
 }
 
 func (c *JournalCursor) releasePins() {
 	for i := range c.members {
 		if im := c.members[i].image; im != nil {
 			im.pin.Release()
+			im.body = storeio.ImageRange{}
 		}
 	}
+	if c.stage.block != nil {
+		c.stage.block.Release()
+	}
+	c.stage.file.Close()
+	c.stage = journalStage{}
 	c.pinned = false
-	c.frozen = nil
 	if cap(c.delta) > imageblock.Size {
 		c.delta = nil
 	} else {
@@ -102,20 +102,31 @@ func (c *JournalCursor) releasePins() {
 // made while freezing small tables. Emit entries in stable filename order.
 func (c *JournalCursor) writePinned() error {
 	prefix := len(c.delta)
-	n := len(c.frozen)
+	n := c.stage.size
 	var saved []byte
-	if prefix > cap(c.frozen)-n && prefix <= imageblock.Size {
+	if c.stage.translates && prefix > 0 && prefix <= imageblock.Size {
 		block := imageblock.Borrow()
 		defer block.Release()
 		saved = block[:prefix]
 		copy(saved, c.delta)
-	} else {
-		saved = append(c.frozen, c.delta...)[n:]
 	}
 	var size storeio.SplitOutput
+	var bodies uint64
 	for i := range c.members {
 		m := &c.members[i]
 		im := m.image
+		if im.body.Active() {
+			length := m.after.Offset - m.pos.Offset
+			if c.stage.pack && !c.stage.disk && bodies+uint64(n+prefix) <= uint64(storeio.MaxImageDelta) {
+				header := c.stage.block[im.stagedEnd-21-len(m.file) : im.stagedEnd]
+				var err error
+				length, err = im.body.SizePacked(m.pos, m.after, header)
+				if err != nil {
+					return err
+				}
+			}
+			bodies += length
+		}
 		if !im.pin.Active() {
 			continue
 		}
@@ -125,7 +136,18 @@ func (c *JournalCursor) writePinned() error {
 		}
 		im.nextReplica = next
 	}
-	total := size.Size + uint64(n+prefix)
+	total := size.Size + bodies + uint64(n+prefix)
+	if c.stage.pack && !c.stage.disk && total > uint64(storeio.MaxImageDelta) {
+		total = uint64(n + prefix)
+		for i := range c.members {
+			m := &c.members[i]
+			im := m.image
+			if im.body.Active() {
+				im.body.UseRaw(m.pos, m.after, c.stage.block[im.stagedEnd-21-len(m.file):im.stagedEnd])
+				total += m.after.Offset - m.pos.Offset
+			}
+		}
+	}
 	if total == 0 || total > uint64(^uint32(0))-82 || total > uint64(^uint(0)>>1)-82 {
 		return storeio.ErrJournalGap
 	}
@@ -136,8 +158,15 @@ func (c *JournalCursor) writePinned() error {
 	if err := c.overflow.BeginGroup(int(total), c.delta); err != nil {
 		return err
 	}
-	copy(c.delta, saved)
+	if c.stage.translates && prefix > imageblock.Size {
+		if err := c.stage.restoreDecisions(c.delta); err != nil {
+			return err
+		}
+	} else {
+		copy(c.delta, saved)
+	}
 	out := storeio.SplitOutput{Write: c.overflow.WriteGroup}
+	var sum uint32
 	at := 0
 	for i := range c.members {
 		m := &c.members[i]
@@ -151,13 +180,18 @@ func (c *JournalCursor) writePinned() error {
 				return storeio.ErrJournalGap
 			}
 		} else if im.stagedEnd > at {
-			if err := c.overflow.WriteGroup(c.frozen[at:im.stagedEnd]); err != nil {
+			if err := c.replayStage(at, im.stagedEnd, &sum); err != nil {
 				return err
 			}
 			at = im.stagedEnd
+			if im.body.Active() {
+				if err := im.body.Stream(m.pos, m.after, out.Write); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	if at != n || out.Size != size.Size || prefix != 0 && sha256.Sum256(c.delta) != digest {
+	if sum != c.stage.checksum || at != n || out.Size != size.Size || prefix != 0 && sha256.Sum256(c.delta) != digest {
 		return storeio.ErrJournalGap
 	}
 	return nil

@@ -215,3 +215,8 @@ func (t *Table) LiveReplayWindow() bool { return t.journal.LiveReplayWindow() }
 func (t *Table) PinSplitImage(s *storeio.ImageSplit, from storeio.RecoveryPosition, pin *storeio.SplitPin) bool {
 	return s != nil && t.imageSplit.Load() == s && s.Pin(t.journal, from, pin)
 }
+
+// FreezeImage requires the enclosing WithJournalCut.
+func (t *Table) FreezeImage(name string, p storeio.RecoveryPosition, write func([]byte) error, view *storeio.ImageRange) error {
+	return t.journal.FreezeAppend(name, p, write, view)
+}

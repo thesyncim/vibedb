@@ -10,7 +10,7 @@ work entirely. Keep format compatibility and crash guarantees explicit at each b
 | --- | --- | --- |
 | Share commit validation and application | Journal preparation and checkpointing use the same bounded workers. Replicated admission and synchronous apply reuse intent storage. | Replay identical mutations in memory, on disk and through replication. Compare rows, indexes and errors after restart. Measure heap through splits and checkpoints. |
 | Reclaim immutable storage roots by reader epoch | Single-table and multi-table snapshots bind a generation under the same gate and detach references before releasing their leases. Synchronous columnar point reads pin an epoch before loading a reusable root. `TestColumnarPublicationLifetime` covers both reader paths and recovery. | Extend reuse beyond single-table columnar writes. Measure retained roots under long-lived snapshots and overlapping readers. |
-| Rotate journals and persist replication cursors | A [publisher checkpoint](live-snapshots.md#restart-a-local-publisher) can resume through subsequent standalone commits, journal growth and multiple transaction groups after a checkpointed columnar split. A running proof covers multiple rotations. The source retains unpublished rows across an explicitly checkpointed publisher close. Process crash tests recover unread row and columnar commits even when newer writes overwrite unpublished rows after restart. An explicit checkpoint saves the source positions needed for retention. | Restart both ends at each acknowledgment. Verify no skipped or duplicate commits when the source process restarts between splits. |
+| Rotate journals and persist replication cursors | A [publisher checkpoint](live-snapshots.md#restart-a-local-publisher) can resume through subsequent standalone commits, journal growth and multiple transaction groups after a checkpointed columnar split. A running proof covers multiple rotations. The source retains unpublished rows across an explicitly checkpointed publisher close. Process crash tests recover unread row and columnar commits even when newer writes overwrite unpublished rows after restart. An explicit checkpoint saves the source positions needed for retention. Oversized groups can borrow ordinary journal ranges and replay pinned spills outside writer locks. | Restart both ends at each acknowledgment. Verify no skipped or duplicate commits when the source process restarts between splits. |
 | Unify ownership and recovery decisions | Direct retries and abort recovery follow the same certified split lineage. A changed catalog invalidates an in-flight receipt lookup. | Partition the coordinator. Split and transfer targets, remove the original group and verify exactly one outcome using surviving voters. |
 | Share SQL execution across modes | Local cursors, replicated sessions and the gateway share the grouped output decision. | Compare types, nulls, order, errors, cancellation and transaction visibility for the same queries across modes. |
 
@@ -25,6 +25,15 @@ work entirely. Keep format compatibility and crash guarantees explicit at each b
 | Shared durable job lifecycle | Cleanup and resumption fence stale workers with a separate attempt for each claim. | Kill the coordinator at each transition on separate hosts. Verify takeover, cancellation, rollback and visibility from every node. |
 | Shared binary codecs and validators | Trigram and range indexes share a buffered CRC32C reader. | Round-trip supported versions of each format. Reject corruption, truncation and invalid lengths before publication. |
 | Automated performance budgets | CI checks unrounded whole-batch heap totals for split retention and journaled indexed replacements. | Gate steady-state heap bytes through checkpoints and replication. Track latency distributions, throughput, RSS and disk on reproducible fixtures. |
+
+## Measuring oversized captures
+
+Run `go test ./sql/driver -run '^$' -bench BenchmarkJournalOverflowReplay -benchmem -count=3`.
+The fixture has two journals of 12,615,680 bytes each. The full case includes
+the compression check and replay into a counting writer. It excludes lock
+acquisition, WAL writes, sync and network transfer. Each case warms the buffers
+and forces two garbage collections before timing. Use the full case for heap
+regressions. The stage-only case isolates the work of freezing the ranges.
 
 Keep cold and steady-state measurements separate. Include the cost of checkpoints,
 spill and recovery. No path should require periodic background compaction to meet

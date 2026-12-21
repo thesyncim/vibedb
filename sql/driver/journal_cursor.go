@@ -35,11 +35,12 @@ type JournalCursor struct {
 	spool              *storeio.ImageSpool
 	overflow           JournalOverflowWriter
 	emptyCut           bool
-	frozen             storeio.ImageDelta
+	stage              journalStage
 	pinned             bool
 }
 
 type journalImage struct {
+	body                 storeio.ImageRange
 	pin                  storeio.SplitPin
 	stagedEnd            int
 	split                *storeio.ImageSplit
@@ -539,7 +540,8 @@ func (c *JournalCursor) captureGroupOrPin(marker *storeio.TxnMarker, allowPin bo
 		return err
 	}
 	c.emptyCut = false
-	if err := c.captureEntries(nil, false); err != storeio.ErrImageOverflow {
+	err := c.captureWithBudget(nil, false, allowPin && c.overflow != nil)
+	if err != storeio.ErrImageOverflow {
 		c.emptyCut = err == nil && len(c.delta) == 0
 		return err
 	}
@@ -611,6 +613,10 @@ func (c *JournalCursor) streamTranslated(m *journalMember, spool *storeio.ImageS
 }
 
 func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) error {
+	return c.captureWithBudget(spool, direct, false)
+}
+
+func (c *JournalCursor) captureWithBudget(spool *storeio.ImageSpool, direct, probe bool) error {
 	prefix := len(c.delta)
 	total := prefix
 	for i := range c.members {
@@ -649,6 +655,14 @@ func (c *JournalCursor) captureEntries(spool *storeio.ImageSpool, direct bool) e
 		} else {
 			if image != nil {
 				image.nextReplica = m.after
+			}
+			// Inspect the whole group only once a cut grows beyond one block.
+			if probe && m.after.Offset > m.pos.Offset && uint64(len(c.delta))+m.after.Offset-m.pos.Offset >= 64<<10 {
+				probe = false
+				if c.appendOverflow(prefix) {
+					c.stage.pack = true
+					return storeio.ErrImageOverflow
+				}
 			}
 			// Ordinary appends are independent of split decisions. Give them
 			// the full entry budget even when a large marker precedes them.

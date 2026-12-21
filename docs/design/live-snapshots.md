@@ -532,13 +532,22 @@ can write it directly to the WAL. It writes the digest only after every
 entry passes validation and the length matches. A failed capture
 truncates the unfinished tail.
 
-The publisher freezes all table positions and transaction decisions under
-one set of writer locks. For each eligible split spill it copies the active
-journal suffix into unused ring space. It stages the remaining table
-entries in memory. Once the cut is stable it releases the catalog,
-transaction and table locks. It then sizes and replays the pinned spills,
-writing the decision prefix first and the journals in filename order.
-Concurrent commits appear in a later frame.
+The publisher freezes table positions and transaction decisions together.
+For ordinary appends it copies the headers and borrows the committed
+journal prefix. When ordinary appends exceed the frame buffer it can
+skip building a trial frame and check compression savings after releasing
+the writers. Replay verifies record checksums and sequence numbers.
+Concurrent appends belong to the next frame. Recycling, shrinking or
+closing a borrowed journal invalidates the read and can require a new seed.
+
+For each eligible split spill the publisher copies the active suffix into
+unused ring space. Headers and other translated entries share a 64 KiB
+buffer. Overflow and large decision backups share one private scratch
+file. Replay checks its checksum before publication. An ordinary record
+wider than the read buffer needs temporary space for that record.
+
+After releasing the catalog, transaction and table locks, the publisher
+writes decisions first and journals in filename order.
 
 Replay holds an immutable range prefix and reserves the suffix immediately
 before the ring head.
@@ -547,10 +556,8 @@ ranges. If the tail reaches the reservation, the writer drops its history
 and continues. The current frame can finish, but the next cut may need
 a new seed. A detached spill closes when replay releases its last reader.
 
-If no spill can be pinned, or the remaining entries and two copies of
-the decisions exceed the in-memory frame limit, the publisher keeps
-the writer locks through replay. Spool output and the final handoff
-fence also retain those locks.
+If staging fails, the publisher can replay under the writer locks.
+Spool output and the final handoff fence also retain those locks.
 
 The WAL still contains one frame, with an empty name, offset zero and
 one digest. A receiver verifies the whole frame before acknowledging it.

@@ -79,12 +79,10 @@ reconnect. By default all three voters run on the candidate host. You can
   when a boundary list or mirror journal fills, or another physical
   rewrite interrupts replay. For [oversized cuts](live-snapshots.md#oversized-cuts)
   within or across tables, the publisher writes one frame directly to the WAL.
-  It can pin one or more split spills and stage smaller table changes
-  under the same writer locks. The locks are released before pinned
-  replay, so transactions and rotations can continue. If the remaining
-  entries and decision copies exceed the frame buffer or no spill can be
-  pinned, replay still holds the locks. Exhausting spill space during
-  replay can force a new seed on the next cut.
+  It can borrow ordinary journal prefixes and pin split spills in the
+  same cut. Writers can append during replay. Reusing a borrowed journal
+  can invalidate the cut. Exhausting spill space can force a new seed on
+  the next cut. If staging fails, replay can still hold writer locks.
 - Multi-table commits can cross a columnar leaf split on the same seed.
   The publisher checks the prepare against its decision in the same cut,
   then adjusts both generation numbers in the private frame. The source

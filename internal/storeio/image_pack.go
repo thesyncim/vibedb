@@ -3,10 +3,10 @@ package storeio
 import (
 	"encoding/binary"
 	"slices"
-	"sync"
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 )
 
 // Only physical journal appends can be packed. The high offset bit
@@ -19,7 +19,14 @@ type imagePacker struct {
 	scratch    [imageBlock]byte
 }
 
-var imagePackers = sync.Pool{New: func() any { return new(imagePacker) }}
+var imagePackers scratchlease.Pool[imagePacker]
+
+func borrowImagePacker() *imagePacker {
+	if p := imagePackers.Get(); p != nil {
+		return p
+	}
+	return new(imagePacker)
+}
 
 // Finish packs the final appends of a cut that already required packing.
 // Ordinary cuts keep their original representation.
@@ -59,7 +66,7 @@ func (d *ImageDelta) compact() error {
 		head := entry[:21+len(name)]
 		if off != 0 && size == 0 && off&packedImageOffset == 0 && string(name) != "txn.vtm" && len(data) >= imageBlock {
 			if packer == nil {
-				packer = imagePackers.Get().(*imagePacker)
+				packer = borrowImagePacker()
 			}
 			if packed := packer.pack(data); len(packed) < len(data) {
 				binary.LittleEndian.PutUint64(head[1:], off|packedImageOffset)
@@ -115,6 +122,7 @@ func (p *imagePacker) compress(block []byte) []byte {
 // packedAppend keeps the frame length private until all records and
 // boundary positions have been verified. Blocks can span split windows.
 type packedAppend struct {
+	encoded        int
 	name           string
 	packer         *imagePacker
 	raw, read      *imageblock.Block
@@ -147,7 +155,7 @@ func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) erro
 		return ErrImageOverflow
 	}
 	a.borrowBlocks()
-	a.packer = imagePackers.Get().(*imagePacker)
+	a.packer = borrowImagePacker()
 	a.left = length
 	a.buf = a.raw[:0]
 	a.start = len(d)
@@ -161,7 +169,8 @@ func (a *packedAppend) begin(d ImageDelta, name string, off, length uint64) erro
 	return nil
 }
 
-func (a *packedAppend) write(raw []byte) error {
+func (a *packedAppend) write(raw []byte) error { return a.writeTo(raw, nil) }
+func (a *packedAppend) writeTo(raw []byte, emit func([]byte) error) error {
 	if uint64(len(raw)) > a.left {
 		return ErrJournalGap
 	}
@@ -172,11 +181,21 @@ func (a *packedAppend) write(raw []byte) error {
 		raw = raw[k:]
 		if len(a.buf) == imageBlock || a.left == 0 && len(raw) == 0 {
 			stored := a.packer.compress(a.buf)
-			if len(a.out)+4+len(stored) > MaxImageDelta {
-				return ErrImageOverflow
+			if emit != nil {
+				a.encoded += 4 + len(stored)
+				if err := emit(binary.LittleEndian.AppendUint32(a.read[:0], uint32(len(stored)))); err != nil {
+					return err
+				}
+				if err := emit(stored); err != nil {
+					return err
+				}
+			} else {
+				if len(a.out)+4+len(stored) > MaxImageDelta {
+					return ErrImageOverflow
+				}
+				a.out = binary.LittleEndian.AppendUint32(a.out, uint32(len(stored)))
+				a.out = append(a.out, stored...)
 			}
-			a.out = binary.LittleEndian.AppendUint32(a.out, uint32(len(stored)))
-			a.out = append(a.out, stored...)
 			a.buf = a.buf[:0]
 		}
 	}

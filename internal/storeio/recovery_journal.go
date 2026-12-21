@@ -1410,6 +1410,9 @@ func (rj *RecoveryJournal) validateAppendRecord(
 // table's serialized writer and is not safe for concurrent use, exactly
 // like the durability device it complements.
 type RecoveryJournal struct {
+	// Invalidate outstanding image reads before a recycled window can be
+	// overwritten. Ordinary appends and capacity growth preserve the prefix.
+	imageEpoch atomic.Uint64
 	// Only the opening scan sets this witness. It never advances on write.
 	openedProof  [32]byte
 	openedEnd    uint64
@@ -2468,6 +2471,7 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 		next.InitialCapacity = target
 	}
 	next.RecycleCount++
+	rj.imageEpoch.Add(1)
 	slot := rj.headerSlot ^ 1
 	if err := rj.writeHeader(slot, next); err != nil {
 		return err
@@ -3022,6 +3026,7 @@ func (rj *RecoveryJournal) recycleHeader(
 		next.InitialCapacity = min(next.InitialCapacity, shrinkTarget)
 	}
 	next.RecycleCount++
+	rj.imageEpoch.Add(1)
 	slot := rj.headerSlot ^ 1
 	if err := rj.writeHeader(slot, next); err != nil {
 		return err
@@ -3125,6 +3130,7 @@ func (rj *RecoveryJournal) Close() error {
 	if rj == nil || rj.file == nil {
 		return nil
 	}
+	rj.imageEpoch.Add(1)
 	flushErr := rj.Flush()
 	rj.replayScratch.close()
 	return errors.Join(flushErr, rj.file.Close())
