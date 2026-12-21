@@ -848,7 +848,7 @@ func (c *Table) commitPrimaryStructural(
 	kind primaryStructuralKind,
 	stage structuralLeafStager,
 ) error {
-	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, stage)
+	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, nil, stage)
 }
 
 func (c *Table) commitPrimaryStructuralWithCountDelta(
@@ -856,6 +856,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	path *filePrimaryMutationPath,
 	kind primaryStructuralKind,
 	docCountDelta int64,
+	routerScratch []byte,
 	stage structuralLeafStager,
 ) (err error) {
 	silent := c.deviceSilentStructuralLane()
@@ -1188,9 +1189,16 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 				StoreID: c.storeID, TabletID: tabletID, Generation: generation,
 				AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
 			}
-			rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
-			rawLocator := make([]byte, storeio.SegmentedTabletRouterLocatorBytes)
-			rawAnchors := make([]byte, pageCount*storeio.SegmentedTabletRouterAnchorPageBytes)
+			// The leaf stager has copied every image into transaction pages.
+			// Reuse its encode buffer until the tablet root is sealed below.
+			const locatorEnd = storeio.SegmentedTabletRouterRootBytes + storeio.SegmentedTabletRouterLocatorBytes
+			n := locatorEnd + pageCount*storeio.SegmentedTabletRouterAnchorPageBytes
+			if len(routerScratch) < n {
+				routerScratch = make([]byte, n)
+			}
+			rawRoot = routerScratch[:storeio.SegmentedTabletRouterRootBytes:storeio.SegmentedTabletRouterRootBytes]
+			rawLocator := routerScratch[storeio.SegmentedTabletRouterRootBytes:locatorEnd:locatorEnd]
+			rawAnchors := routerScratch[locatorEnd:n:n]
 			if _, _, _, _, err := storeio.EncodeSegmentedTabletRouter(
 				rawRoot, rawLocator, rawAnchors, header, anchorRefs, finalLeaves,
 			); err != nil {

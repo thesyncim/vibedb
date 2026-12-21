@@ -30,6 +30,9 @@ type ColumnarPrimaryLeafBuilder struct {
 // attempts. No returned payload may still be in use.
 func (b *ColumnarPrimaryLeafBuilder) ResetScratch() {
 	b.encoder.ResetScratch()
+	if cap(b.payload) > 2*CommonPrimaryLeafMaxExtentBytes {
+		b.payload = nil
+	}
 	if cap(b.keyBlock) > 2*CommonPrimaryLeafMaxExtentBytes {
 		b.keyBlock = nil
 	}

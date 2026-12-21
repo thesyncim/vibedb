@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -1152,7 +1153,7 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 		err := c.putColumnarTabletLocked(
 			state, &path,
 			sortedKeys[idx:subEnd],
-			sortedOrder[idx:subEnd],
+			sortedOrder.from(idx),
 			&src,
 			&hintRows,
 		)
@@ -1208,7 +1209,22 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 	return nil
 }
 
-func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, []int) {
+// Sorted input maps directly into the caller's batches. Only unsorted
+// input needs a permutation, even across tablet and leaf boundaries.
+type columnarOrder struct {
+	rows  []int
+	start int
+}
+
+func (o columnarOrder) from(i int) columnarOrder { o.start += i; return o }
+func (o columnarOrder) row(i int) int {
+	if o.rows == nil {
+		return o.start + i
+	}
+	return o.rows[o.start+i]
+}
+
+func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, columnarOrder) {
 	n := len(keys)
 	alreadySorted := true
 	for i := 1; i < n; i++ {
@@ -1217,13 +1233,14 @@ func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, []int) {
 			break
 		}
 	}
+	if alreadySorted {
+		return keys, columnarOrder{}
+	}
 	order := make([]int, n)
 	for i := range n {
 		order[i] = i
 	}
-	if alreadySorted {
-		return keys, order
-	}
+
 	slices.SortStableFunc(order, func(a, b int) int {
 		return bytes.Compare(keys[a], keys[b])
 	})
@@ -1239,7 +1256,7 @@ func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, []int) {
 		outKeys = append(outKeys, k)
 		outOrder = append(outOrder, rowIdx)
 	}
-	return outKeys, outOrder
+	return outKeys, columnarOrder{rows: outOrder}
 }
 
 // errColumnarChunkTooLarge signals PutColumnarBatch to halve its current
@@ -1253,15 +1270,87 @@ type columnarEncodedLeaf struct {
 	image   []byte
 }
 
+// A tablet rewrite owns one workspace through staging. Encoded leaves and
+// fences outlive individual encode attempts and keep their own storage.
+type columnarRewrite struct {
+	builder         storeio.ColumnarPrimaryLeafBuilder
+	staged          []byte
+	router          primaryBatchSplitScratch
+	decoded, output [][]byte
+	arena           []byte
+	page            [storeio.CommonPrimaryLeafMaxExtentBytes]byte
+}
+
+var columnarRewrites scratchlease.Pool[columnarRewrite]
+
+func acquireColumnarRewrite() *columnarRewrite {
+	if w := columnarRewrites.Get(); w != nil {
+		return w
+	}
+	return new(columnarRewrite)
+}
+
+func (w *columnarRewrite) outputKeys(rows int) [][]byte {
+	n := min(rows, columnbatch.MaxBatchRows)
+	if cap(w.output) < n {
+		w.output = make([][]byte, 0, n)
+	}
+	return w.output[:0]
+}
+
+func (w *columnarRewrite) decode(view *storeio.ColumnarPrimaryLeafView) bool {
+	if cap(w.decoded) < view.Len() {
+		w.decoded = make([][]byte, 0, view.Len())
+	}
+	var ok bool
+	w.decoded, w.arena, ok = view.DecodeKeysInto(w.decoded, w.arena)
+	return ok
+}
+
+// Keep at most one extent of staged images across calls. A split can
+// stage more without invalidating the earlier images before commit.
+func (w *columnarRewrite) stage(page []byte) []byte {
+	if w.staged == nil {
+		w.staged = make([]byte, 0, storeio.CommonPrimaryLeafMaxExtentBytes)
+	}
+	start := len(w.staged)
+	if len(page) > cap(w.staged)-start {
+		return bytes.Clone(page)
+	}
+	w.staged = append(w.staged, page...)
+	return w.staged[start:len(w.staged):len(w.staged)]
+}
+
+func (w *columnarRewrite) reset() {
+	clear(w.router.leaves)
+	w.staged = w.staged[:0]
+	// Merge may fill the whole capacity even if the last chunk was empty.
+	clear(w.output[:cap(w.output)])
+	clear(w.decoded[:cap(w.decoded)])
+	w.decoded = w.decoded[:0]
+	w.arena = w.arena[:0]
+	if cap(w.arena) > 2*storeio.CommonPrimaryLeafMaxExtentBytes {
+		w.arena = nil
+	}
+	w.builder.ResetScratch()
+}
+
+func (w *columnarRewrite) release() {
+	w.reset()
+	columnarRewrites.Put(w)
+}
+
 func (c *Table) putColumnarTabletLocked(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	inKeys [][]byte,
-	inOrder []int,
+	inOrder columnarOrder,
 	inSrc *columnarRowSource,
 	hintRows *int,
 ) error {
-	current, err := c.enumeratePathTabletLeaves(path)
+	w := acquireColumnarRewrite()
+	defer w.release()
+	current, err := c.enumerateRewriteLeaves(path, &w.router)
 	if err != nil {
 		return err
 	}
@@ -1283,9 +1372,6 @@ func (c *Table) putColumnarTabletLocked(
 		}
 	}
 	var (
-		existingKeys  [][]byte
-		existingArena []byte
-		mergedKeys    [][]byte
 		totalInserted int64
 		retiredLeaves []storeio.PageRef
 		newLeaves     []storeio.SegmentedTabletRouterLeaf
@@ -1329,8 +1415,6 @@ func (c *Table) putColumnarTabletLocked(
 		ranges[lIdx].end = kIdx
 	}
 
-	var builder storeio.ColumnarPrimaryLeafBuilder
-	pageScratch := make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
 	existingBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(existingBatch)
 	mergedBatch := columnbatch.GetBatch()
@@ -1357,8 +1441,7 @@ func (c *Table) putColumnarTabletLocked(
 		}
 		page := lease.Page()
 		cls := storeio.PrimaryLeafClass(page)
-		existingKeys = existingKeys[:0]
-		existingArena = existingArena[:0]
+		w.decoded = w.decoded[:0]
 		existingBatch.Reset()
 		tailAppendNoRewrite := false
 		var tailLastKeyBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
@@ -1402,9 +1485,7 @@ func (c *Table) putColumnarTabletLocked(
 					}
 				}
 				if !tailAppendNoRewrite {
-					var kOK bool
-					existingKeys, existingArena, kOK = view.DecodeKeysInto(existingKeys, existingArena)
-					if !kOK {
+					if !w.decode(&view) {
 						lease.Release()
 						return storeio.ErrCommonPrimaryLeafCorrupt
 					}
@@ -1446,11 +1527,11 @@ func (c *Table) putColumnarTabletLocked(
 			}
 			encoded, inserted, encErr := mergeAndEncodeColumnarLeaf(
 				nil, nil,
-				inKeys[r.start:r.end], inOrder[r.start:r.end], inSrc,
-				mergedKeys[:0], mergedBatch, splitBatch,
+				inKeys[r.start:r.end], inOrder.from(r.start), inSrc,
+				w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
 				c.storeID, generation,
 				firstBucket, firstLocalID, firstFence,
-				allocLocalID, pageScratch, &builder, hintRows,
+				allocLocalID, w, hintRows,
 			)
 			if encErr != nil {
 				if errors.Is(encErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
@@ -1471,12 +1552,12 @@ func (c *Table) putColumnarTabletLocked(
 			// encode into 1 or more <= 64 KiB "VCSB" leaves (handling > MaxBatchRows
 			// combined rows cleanly without hitting Batch row limits).
 			encoded, inserted, err := mergeAndEncodeColumnarLeaf(
-				existingKeys, existingBatch,
-				inKeys[r.start:r.end], inOrder[r.start:r.end], inSrc,
-				mergedKeys[:0], mergedBatch, splitBatch,
+				w.decoded, existingBatch,
+				inKeys[r.start:r.end], inOrder.from(r.start), inSrc,
+				w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
 				c.storeID, generation,
 				leaf.bucket, leaf.localID, leaf.fence,
-				allocLocalID, pageScratch, &builder, hintRows,
+				allocLocalID, w, hintRows,
 			)
 			if err != nil {
 				if errors.Is(err, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
@@ -1528,7 +1609,7 @@ func (c *Table) putColumnarTabletLocked(
 	}
 
 	return c.commitPrimaryStructuralWithCountDelta(
-		state, path, structuralSplit, totalInserted,
+		state, path, structuralSplit, totalInserted, w.page[:],
 		func(tx *storeio.WriteTransaction) (
 			[]storeio.SegmentedTabletRouterLeaf,
 			[]storeio.PageRef,
@@ -1726,7 +1807,7 @@ func mergeAndEncodeColumnarLeaf(
 	oldKeys [][]byte,
 	oldBatch *columnbatch.Batch,
 	newKeys [][]byte,
-	newOrder []int,
+	newOrder columnarOrder,
 	inSrc *columnarRowSource,
 	chunkKeys [][]byte,
 	chunkBatch *columnbatch.Batch,
@@ -1737,8 +1818,7 @@ func mergeAndEncodeColumnarLeaf(
 	firstLocalID uint16,
 	firstFence []byte,
 	allocLocalID func() (uint16, storeio.BucketID, error),
-	pageScratch []byte,
-	builder *storeio.ColumnarPrimaryLeafBuilder,
+	w *columnarRewrite,
 	hintRows *int,
 ) ([]columnarEncodedLeaf, int, error) {
 	var out []columnarEncodedLeaf
@@ -1780,7 +1860,7 @@ func mergeAndEncodeColumnarLeaf(
 				chunkKeys, chunkBatch, splitBatch,
 				storeID, generation,
 				bucket, localID, fence,
-				pageScratch, builder, hintRows,
+				w, hintRows,
 			)
 			if err != nil {
 				return err
@@ -1808,7 +1888,7 @@ func mergeAndEncodeColumnarLeaf(
 			chunkKeys, chunkBatch, splitBatch,
 			storeID, generation,
 			bucket, localID, fence,
-			allocLocalID, pageScratch, builder, hintRows,
+			allocLocalID, w, hintRows,
 		)
 		if err != nil {
 			return err
@@ -1857,7 +1937,7 @@ func mergeAndEncodeColumnarLeaf(
 			i++
 		} else if takeNew {
 			chunkKeys = append(chunkKeys, newKeys[j])
-			if err := inSrc.appendRowTo(chunkBatch, newOrder[j]); err != nil {
+			if err := inSrc.appendRowTo(chunkBatch, newOrder.row(j)); err != nil {
 				return nil, 0, err
 			}
 			j++
@@ -1882,8 +1962,7 @@ func encodeOneColumnarLeafFitting(
 	bucket storeio.BucketID,
 	localID uint16,
 	fence []byte,
-	pageScratch []byte,
-	builder *storeio.ColumnarPrimaryLeafBuilder,
+	w *columnarRewrite,
 	hintRows *int,
 ) (columnarEncodedLeaf, int, error) {
 	hdr := storeio.CommonPrimaryLeafHeader{
@@ -1903,7 +1982,7 @@ func encodeOneColumnarLeafFitting(
 		if err := batch.SliceRowsInto(splitBatch, 0, cand); err != nil {
 			return columnarEncodedLeaf{}, 0, err
 		}
-		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:cand], splitBatch, builder)
+		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:cand], splitBatch, &w.builder)
 		if encErr == nil {
 			bestCount = cand
 			bestPage = p
@@ -1916,7 +1995,7 @@ func encodeOneColumnarLeafFitting(
 				if err := batch.SliceRowsInto(splitBatch, 0, probe); err != nil {
 					return columnarEncodedLeaf{}, 0, err
 				}
-				p2, err2 := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:probe], splitBatch, builder)
+				p2, err2 := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:probe], splitBatch, &w.builder)
 				if errors.Is(err2, storeio.ErrCommonPrimaryLeafFull) {
 					bestMatchesScratch = false
 					lo = hi + 1 // accept bestCount directly
@@ -1938,10 +2017,9 @@ func encodeOneColumnarLeafFitting(
 		}
 	} else {
 		// Try encoding all rows first.
-		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys, batch, builder)
+		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys, batch, &w.builder)
 		if encErr == nil {
-			img := make([]byte, len(p))
-			copy(img, p)
+			img := w.stage(p)
 			return columnarEncodedLeaf{
 				bucket:  bucket,
 				localID: localID,
@@ -1963,7 +2041,7 @@ func encodeOneColumnarLeafFitting(
 		if err := batch.SliceRowsInto(splitBatch, 0, mid); err != nil {
 			return columnarEncodedLeaf{}, 0, err
 		}
-		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:mid], splitBatch, builder)
+		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:mid], splitBatch, &w.builder)
 		if encErr == nil {
 			bestCount = mid
 			bestPage = p
@@ -1987,13 +2065,12 @@ func encodeOneColumnarLeafFitting(
 			return columnarEncodedLeaf{}, 0, err
 		}
 		var err error
-		bestPage, err = storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:bestCount], splitBatch, builder)
+		bestPage, err = storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:bestCount], splitBatch, &w.builder)
 		if err != nil {
 			return columnarEncodedLeaf{}, 0, err
 		}
 	}
-	img := make([]byte, len(bestPage))
-	copy(img, bestPage)
+	img := w.stage(bestPage)
 	return columnarEncodedLeaf{
 		bucket:  bucket,
 		localID: localID,
@@ -2015,23 +2092,21 @@ func encodeColumnarLeavesFitting(
 	firstLocalID uint16,
 	firstFence []byte,
 	allocLocalID func() (uint16, storeio.BucketID, error),
-	pageScratch []byte,
-	builder *storeio.ColumnarPrimaryLeafBuilder,
+	w *columnarRewrite,
 	hintRows *int,
 ) ([]columnarEncodedLeaf, error) {
 	// Fast path: try encoding all rows into a single leaf.
 	page, err := storeio.EncodeBestColumnarPrimaryLeaf(
-		pageScratch,
+		w.page[:],
 		storeio.CommonPrimaryLeafHeader{
 			StoreID:    storeID,
 			Generation: generation,
 			Bucket:     firstBucket,
 		},
-		keys, batch, builder,
+		keys, batch, &w.builder,
 	)
 	if err == nil {
-		img := make([]byte, len(page))
-		copy(img, page)
+		img := w.stage(page)
 		return []columnarEncodedLeaf{{
 			bucket:  firstBucket,
 			localID: firstLocalID,
@@ -2086,7 +2161,7 @@ func encodeColumnarLeavesFitting(
 			keys[start:], subBatch, splitBatch,
 			storeID, generation,
 			bucket, localID, fence,
-			pageScratch, builder, hintRows,
+			w, hintRows,
 		)
 		if pooledSub != nil {
 			columnbatch.PutBatch(pooledSub)
@@ -2216,7 +2291,9 @@ func (c *Table) deleteColumnarTabletLocked(
 	path *filePrimaryMutationPath,
 	delKeys [][]byte,
 ) (int, error) {
-	current, err := c.enumeratePathTabletLeaves(path)
+	w := acquireColumnarRewrite()
+	defer w.release()
+	current, err := c.enumerateRewriteLeaves(path, &w.router)
 	if err != nil {
 		return 0, err
 	}
@@ -2267,8 +2344,6 @@ func (c *Table) deleteColumnarTabletLocked(
 		ranges[lIdx].end = kIdx
 	}
 
-	var builder storeio.ColumnarPrimaryLeafBuilder
-	pageScratch := make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
 	existingBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(existingBatch)
 	keptBatch := columnbatch.GetBatch()
@@ -2277,9 +2352,6 @@ func (c *Table) deleteColumnarTabletLocked(
 	defer columnbatch.PutBatch(splitBatch)
 
 	var (
-		existingKeys  [][]byte
-		existingArena []byte
-		keptKeys      [][]byte
 		totalDeleted  int
 		retiredLeaves []storeio.PageRef
 		newLeaves     []storeio.SegmentedTabletRouterLeaf
@@ -2351,9 +2423,7 @@ func (c *Table) deleteColumnarTabletLocked(
 			continue
 		}
 
-		var kOK bool
-		existingKeys, existingArena, kOK = view.DecodeKeysInto(existingKeys, existingArena)
-		if !kOK {
+		if !w.decode(&view) {
 			lease.Release()
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
@@ -2364,20 +2434,20 @@ func (c *Table) deleteColumnarTabletLocked(
 		lease.Release()
 
 		// Filter out deleted keys.
-		keptKeys = keptKeys[:0]
+		keptKeys := w.outputKeys(len(w.decoded))
 		keptBatch.ResetSchemaFrom(existingBatch)
 		d := r.start
 		leafDeleted := 0
-		for row := range existingKeys {
-			for d < r.end && bytes.Compare(delKeys[d], existingKeys[row]) < 0 {
+		for row := range w.decoded {
+			for d < r.end && bytes.Compare(delKeys[d], w.decoded[row]) < 0 {
 				d++
 			}
-			if d < r.end && bytes.Equal(delKeys[d], existingKeys[row]) {
+			if d < r.end && bytes.Equal(delKeys[d], w.decoded[row]) {
 				leafDeleted++
 				d++
 				continue
 			}
-			keptKeys = append(keptKeys, existingKeys[row])
+			keptKeys = append(keptKeys, w.decoded[row])
 			if err := keptBatch.AppendRowFrom(existingBatch, row); err != nil {
 				return 0, err
 			}
@@ -2394,7 +2464,7 @@ func (c *Table) deleteColumnarTabletLocked(
 			keptKeys, keptBatch, splitBatch,
 			c.storeID, generation,
 			leaf.bucket, leaf.localID, leaf.fence,
-			allocLocalID, pageScratch, &builder, nil,
+			allocLocalID, w, nil,
 		)
 		if err != nil {
 			return 0, err
@@ -2417,19 +2487,18 @@ func (c *Table) deleteColumnarTabletLocked(
 		emptyBatch := columnbatch.GetBatch()
 		defer columnbatch.PutBatch(emptyBatch)
 		encPage, err := storeio.EncodeBestColumnarPrimaryLeaf(
-			pageScratch,
+			w.page[:],
 			storeio.CommonPrimaryLeafHeader{
 				StoreID:    c.storeID,
 				Generation: generation,
 				Bucket:     current[0].bucket,
 			},
-			nil, emptyBatch, &builder,
+			nil, emptyBatch, &w.builder,
 		)
 		if err != nil {
 			return 0, err
 		}
-		img := make([]byte, len(encPage))
-		copy(img, encPage)
+		img := w.stage(encPage)
 		stagedImages = append(stagedImages, columnarEncodedLeaf{
 			bucket:  current[0].bucket,
 			localID: current[0].localID,
@@ -2457,7 +2526,7 @@ func (c *Table) deleteColumnarTabletLocked(
 	}
 
 	err = c.commitPrimaryStructuralWithCountDelta(
-		state, path, structuralEmptyReclaim, -int64(totalDeleted),
+		state, path, structuralEmptyReclaim, -int64(totalDeleted), w.page[:],
 		func(tx *storeio.WriteTransaction) (
 			[]storeio.SegmentedTabletRouterLeaf,
 			[]storeio.PageRef,

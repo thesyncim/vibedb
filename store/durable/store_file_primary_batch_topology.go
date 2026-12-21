@@ -147,19 +147,7 @@ func (c *Table) preparePrimaryBatchTopology(
 	}
 	scratch := c.batchSplitScratch
 	defer func() { clear(scratch.floors[:]); scratch.split = primaryLocalizedLeafSplit{}; clear(scratch.leaves) }()
-	var currentLeaves []structuralLeaf
-	if !path.directLeaf && path.tablet.AnchorCount() == 1 {
-		count := path.anchor.Count()
-		if cap(scratch.leaves) < count {
-			scratch.leaves = make([]structuralLeaf, min(storeio.SegmentedTabletRouterRowsPerPage, max(16, count*2)))
-		}
-		if scratch.arena == nil {
-			scratch.arena = make([]byte, 0, storeio.SegmentedTabletRouterAnchorPageBytes)
-		}
-		currentLeaves, err = c.enumerateTabletLeavesInto(&path.tablet, scratch)
-	} else {
-		currentLeaves, err = c.enumeratePathTabletLeaves(&path)
-	}
+	currentLeaves, err := c.enumerateRewriteLeaves(&path, scratch)
 	if err != nil {
 		return err
 	}
@@ -1038,4 +1026,20 @@ func (c *Table) preflightPrimaryBatchTopologyCapacity(
 		)
 	}
 	return nil
+}
+
+// Reuse one anchor's leaf descriptors and flattened fences while the writer
+// holds the mutation path. Wider routers retain the general allocation path.
+func (c *Table) enumerateRewriteLeaves(path *filePrimaryMutationPath, scratch *primaryBatchSplitScratch) ([]structuralLeaf, error) {
+	if !path.directLeaf && path.tablet.AnchorCount() == 1 {
+		count := path.anchor.Count()
+		if cap(scratch.leaves) < count {
+			scratch.leaves = make([]structuralLeaf, min(storeio.SegmentedTabletRouterRowsPerPage, max(16, count*2)))
+		}
+		if scratch.arena == nil {
+			scratch.arena = make([]byte, 0, storeio.SegmentedTabletRouterAnchorPageBytes)
+		}
+		return c.enumerateTabletLeavesInto(&path.tablet, scratch)
+	}
+	return c.enumeratePathTabletLeaves(path)
 }

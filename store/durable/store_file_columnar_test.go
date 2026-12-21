@@ -1799,3 +1799,91 @@ func TestFileColumnarBulkBatchesAppendReopenVerify(t *testing.T) {
 		t.Fatalf("Verify after reopen: %v", err)
 	}
 }
+
+func BenchmarkColumnarTabletRewrite(b *testing.B) {
+	for _, rows := range []int{50, 1024} {
+		b.Run(fmt.Sprint(rows), func(b *testing.B) {
+			f, err := os.CreateTemp(b.TempDir(), "tablet")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer f.Close()
+			table, err := Create(f, Options{Durability: DurabilitySync})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer table.Close()
+			keys, initial := buildColumnarTestBatch(0, rows)
+			defer columnbatch.PutBatch(initial)
+			_, other := buildColumnarTestBatch(1, rows)
+			defer columnbatch.PutBatch(other)
+			batches := [2]*columnbatch.Batch{other, initial}
+			for _, batch := range batches {
+				if err := table.PutColumnarBatch(keys, batch); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				if err := table.PutColumnarBatch(keys, batches[i&1]); err != nil {
+					b.Fatal(err)
+				}
+				i++
+			}
+		})
+	}
+}
+
+func TestColumnarRewriteLifetime(t *testing.T) {
+	w := new(columnarRewrite)
+	borrowed := []byte("caller")
+	w.decoded = [][]byte{borrowed, borrowed}
+	w.decoded = w.decoded[:1]
+	output := w.outputKeys(2)
+	output[:2][1] = borrowed
+	w.arena = make([]byte, 3*storeio.CommonPrimaryLeafMaxExtentBytes)
+	a := w.stage(borrowed)
+	b := w.stage(w.arena)
+	c := w.stage([]byte("next"))
+	borrowed[0] = 'C'
+	w.arena[0] = 1
+	if string(a) != "caller" || b[0] != 0 || string(c) != "next" || cap(a) != len(a) {
+		t.Fatal("staged images alias input or other images")
+	}
+	w.reset()
+	if w.arena != nil || len(w.staged) != 0 || cap(w.staged) > storeio.CommonPrimaryLeafMaxExtentBytes {
+		t.Fatal("oversized scratch retained")
+	}
+	for _, keys := range [][][]byte{w.decoded, w.output} {
+		for _, key := range keys[:cap(keys)] {
+			if key != nil {
+				t.Fatal("retained borrowed key")
+			}
+		}
+	}
+}
+
+func TestColumnarOrderNestedOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		keys []string
+		want []int
+	}{
+		{[]string{"a", "b", "c", "d"}, []int{0, 1, 2, 3}},
+		{[]string{"d", "a", "b", "b", "c"}, []int{1, 3, 4, 0}},
+	} {
+		keys := make([][]byte, len(tc.keys))
+		for i, k := range tc.keys {
+			keys[i] = []byte(k)
+		}
+		sorted, order := sortDedupeColumnarKeys(keys)
+		if len(sorted) != len(tc.want) {
+			t.Fatal(len(sorted))
+		}
+		for i, idx := range tc.want {
+			if order.from(i/2).from(i-i/2).row(0) != idx || !bytes.Equal(sorted[i], keys[idx]) {
+				t.Fatalf("row %d should map to %d", i, idx)
+			}
+		}
+	}
+}
