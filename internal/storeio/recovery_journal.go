@@ -151,6 +151,13 @@ const (
 	// Generation. A distinct authenticated top-level kind keeps those replay
 	// semantics separate from the one-generation atomic batch grammar.
 	recoveryRecordKindDeltaBatch = uint16(5)
+	// recoveryRecordKindStampedPut is a batch entry (never a top-level record)
+	// that puts a versioned row. Its value is the 12-byte row stamp (i64 wall,
+	// i32 logical, both little-endian, nonzero and non-negative) followed by the
+	// non-empty row value, so batch framing, sizing and streaming validation
+	// are unchanged. A reader that does not carry stamps rejects the kind as
+	// unknown instead of dropping the version.
+	recoveryRecordKindStampedPut = uint16(6)
 
 	// RecoveryRecordKindPut, RecoveryRecordKindDelete, RecoveryRecordKindBatch,
 	// RecoveryRecordKindConditionalBatch, and RecoveryRecordKindDeltaBatch are
@@ -163,6 +170,10 @@ const (
 	RecoveryRecordKindBatch            = recoveryRecordKindBatch
 	RecoveryRecordKindConditionalBatch = recoveryRecordKindConditionalBatch
 	RecoveryRecordKindDeltaBatch       = recoveryRecordKindDeltaBatch
+	// RecoveryRecordKindStampedPut is the batch entry kind of a versioned put.
+	RecoveryRecordKindStampedPut = recoveryRecordKindStampedPut
+	// RecoveryStampBytes prefixes a stamped put entry's value.
+	RecoveryStampBytes = 12
 
 	// RecoveryBatchEntryHeaderSize is the fixed per-entry framing inside a batch
 	// record that precedes the entry's variable key and value bytes:
@@ -403,10 +414,54 @@ func recoveryBatchEntryKindAllowed(recordKind, entryKind uint16) bool {
 	case recoveryRecordKindBatch, recoveryRecordKindConditionalBatch,
 		recoveryRecordKindDeltaBatch:
 		return entryKind == recoveryRecordKindPut ||
-			entryKind == recoveryRecordKindDelete
+			entryKind == recoveryRecordKindDelete ||
+			entryKind == recoveryRecordKindStampedPut
 	default:
 		return false
 	}
+}
+
+// AppendRecoveryStampedValue appends the value of a stamped put entry: stamp,
+// then value. stamp must be nonzero and non-negative and value non-empty.
+func AppendRecoveryStampedValue(dst []byte, stamp RowStamp, value []byte) ([]byte, error) {
+	if stamp.IsZero() || !stamp.valid() || len(value) == 0 {
+		return dst, fmt.Errorf("%w: stamped journal entry", ErrInvalidWrite)
+	}
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(stamp.Wall))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(stamp.Logical))
+	return append(dst, value...), nil
+}
+
+// StampedValue splits a stamped put entry's value into its stamp and row
+// value. ok is false for any other kind or a malformed stamped value.
+func (e RecoveryBatchEntry) StampedValue() (stamp RowStamp, value []byte, ok bool) {
+	if e.Kind != recoveryRecordKindStampedPut {
+		return RowStamp{}, nil, false
+	}
+	return decodeRecoveryStampedValue(e.Value)
+}
+
+func decodeRecoveryStampedValue(raw []byte) (RowStamp, []byte, bool) {
+	if len(raw) <= RecoveryStampBytes {
+		return RowStamp{}, nil, false
+	}
+	stamp := RowStamp{
+		Wall:    int64(binary.LittleEndian.Uint64(raw)),
+		Logical: int32(binary.LittleEndian.Uint32(raw[8:])),
+	}
+	if stamp.IsZero() || !stamp.valid() {
+		return RowStamp{}, nil, false
+	}
+	return stamp, raw[RecoveryStampBytes:], true
+}
+
+// recoveryBatchEntryWellFormed checks the value grammar an entry kind fixes.
+func recoveryBatchEntryWellFormed(kind uint16, value []byte) bool {
+	if kind != recoveryRecordKindStampedPut {
+		return true
+	}
+	_, _, ok := decodeRecoveryStampedValue(value)
+	return ok
 }
 
 func checkedRecoveryBatchBodyAdd(
@@ -440,7 +495,9 @@ func checkedRecoveryBatchBodyLen(
 	var body uint64
 	for i := range entries {
 		if entries[i].Kind != recoveryRecordKindPut &&
-			entries[i].Kind != recoveryRecordKindDelete {
+			entries[i].Kind != recoveryRecordKindDelete &&
+			entries[i].Kind != recoveryRecordKindStampedPut ||
+			!recoveryBatchEntryWellFormed(entries[i].Kind, entries[i].Value) {
 			return 0, false
 		}
 		var ok bool
@@ -1197,6 +1254,11 @@ func scanRecoveryEntries(src []byte, cursor, bodyEnd uint64, entryCount uint32, 
 				"checksum-valid batch entry overruns body",
 			)
 		}
+		if !recoveryBatchEntryWellFormed(entryKind, src[valueStart:entryEnd]) {
+			return nil, recoveryJournalSemanticError(
+				"checksum-valid stamped batch entry value",
+			)
+		}
 		key := src[keyStart:valueStart]
 		if recordKind != recoveryRecordKindDeltaBatch && i > 0 && bytes.Compare(previous, key) >= 0 {
 			return nil, recoveryJournalSemanticError("batch entries are not in canonical unique-key order")
@@ -1235,7 +1297,8 @@ func validateRecoveryRecord(rec RecoveryRecord) error {
 		}
 		for i := range rec.Entries {
 			if rec.Entries[i].Kind != recoveryRecordKindPut &&
-				rec.Entries[i].Kind != recoveryRecordKindDelete {
+				rec.Entries[i].Kind != recoveryRecordKindDelete &&
+				rec.Entries[i].Kind != recoveryRecordKindStampedPut {
 				return recoveryJournalSemanticError(
 					"unsupported delta-batch entry",
 				)

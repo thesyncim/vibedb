@@ -130,7 +130,9 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 	for i := range rec.Entries {
 		entry := rec.Entries[i]
 		if entry.Kind != recoveryRecordKindPut &&
-			entry.Kind != recoveryRecordKindDelete {
+			entry.Kind != recoveryRecordKindDelete &&
+			entry.Kind != recoveryRecordKindStampedPut ||
+			!recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
 			return 0, fmt.Errorf(
 				"%w: conditional batch entry kind", ErrInvalidWrite,
 			)
