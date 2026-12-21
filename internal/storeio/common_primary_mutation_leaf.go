@@ -160,8 +160,9 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 					return CommonPrimaryLeafView{}, ErrCommonPrimaryLeafCorrupt
 				}
 			}
+			stamp, _ := stripe.StampAt(row)
 			records[row] = CommonPrimaryLeafRecord{
-				Key: key, Value: value,
+				Key: key, Value: value, Stamp: stamp,
 			}
 		}
 	}

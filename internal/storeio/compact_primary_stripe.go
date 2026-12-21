@@ -14,6 +14,13 @@ const (
 	compactPrimaryShapeHeader   = 16
 	compactPrimaryMagic         = "VCS1"
 	compactPrimaryHasOverflow   = 1 << 0
+	compactPrimaryHasStamps     = 1 << 1
+	// compactPrimaryStampHeader frames the trailing stamp section: i64 base
+	// wall, i32 base logical, u8 wall width, u8 logical width, u16 zero. The
+	// section follows the summaries and holds rows×wallWidth bits of wall
+	// deltas, then rows×logicalWidth bits of logical deltas, each byte
+	// padded.
+	compactPrimaryStampHeader = 16
 )
 
 type compactPrimaryBuildScratch struct {
@@ -385,8 +392,135 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		payload[32:], uint16(len(builder.compactSummaryPointers)),
 	)
 	binary.LittleEndian.PutUint32(payload[36:], uint32(len(payload)-summaryStart))
+	payload, stamped, err := appendCompactPrimaryStamps(payload, builder, rowCount)
+	if err != nil {
+		return nil, err
+	}
+	if stamped {
+		payload[11] |= compactPrimaryHasStamps
+	}
 	scratch.payload = payload
 	return payload, nil
+}
+
+// appendCompactPrimaryStamps appends the stamp section when any row is
+// stamped. A stripe is stamped as a whole: a mix of stamped and unstamped
+// rows is refused, so a reader never mistakes a missing version for an old
+// one. An unstamped stripe costs no byte and no work beyond one pass.
+func appendCompactPrimaryStamps(
+	payload []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	rowCount int,
+) ([]byte, bool, error) {
+	if builder.graphRecords != nil || rowCount == 0 {
+		return payload, false, nil
+	}
+	records := builder.records[:rowCount]
+	stamped := 0
+	base := RowStamp{Wall: 1<<63 - 1, Logical: 1<<31 - 1}
+	var top RowStamp
+	for row := range records {
+		stamp := records[row].Stamp
+		if stamp.IsZero() {
+			continue
+		}
+		if !stamp.valid() {
+			return nil, false, fmt.Errorf("%w: compact stripe row stamp", ErrInvalidWrite)
+		}
+		stamped++
+		base.Wall, top.Wall = min(base.Wall, stamp.Wall), max(top.Wall, stamp.Wall)
+		base.Logical, top.Logical = min(base.Logical, stamp.Logical), max(top.Logical, stamp.Logical)
+	}
+	if stamped == 0 {
+		return payload, false, nil
+	}
+	if stamped != rowCount {
+		return nil, false, fmt.Errorf("%w: compact stripe mixes stamped and unstamped rows", ErrInvalidWrite)
+	}
+	wallWidth := bits.Len64(uint64(top.Wall - base.Wall))
+	logicalWidth := bits.Len32(uint32(top.Logical - base.Logical))
+	wallBytes := (rowCount*wallWidth + 7) / 8
+	logicalBytes := (rowCount*logicalWidth + 7) / 8
+	start := len(payload)
+	payload = slices.Grow(payload, compactPrimaryStampHeader+wallBytes+logicalBytes)
+	payload = payload[:start+compactPrimaryStampHeader+wallBytes+logicalBytes]
+	section := payload[start:]
+	clear(section)
+	binary.LittleEndian.PutUint64(section[0:], uint64(base.Wall))
+	binary.LittleEndian.PutUint32(section[8:], uint32(base.Logical))
+	section[12] = byte(wallWidth)
+	section[13] = byte(logicalWidth)
+	walls := section[compactPrimaryStampHeader : compactPrimaryStampHeader+wallBytes]
+	logicals := section[compactPrimaryStampHeader+wallBytes:]
+	for row := range records {
+		stamp := records[row].Stamp
+		compactPutBits(walls, row*wallWidth, wallWidth, uint64(stamp.Wall-base.Wall))
+		compactPutBits(logicals, row*logicalWidth, logicalWidth, uint64(uint32(stamp.Logical-base.Logical)))
+	}
+	return payload, true, nil
+}
+
+// compactPrimaryStampView is the decoded stamp section of a stamped stripe.
+type compactPrimaryStampView struct {
+	base         RowStamp
+	wallWidth    int
+	logicalWidth int
+	walls        []byte
+	logicals     []byte
+}
+
+// openCompactPrimaryStamps decodes a stamp section of exactly raw for rows.
+func openCompactPrimaryStamps(raw []byte, rows int) (compactPrimaryStampView, bool) {
+	if len(raw) < compactPrimaryStampHeader || rows <= 0 ||
+		binary.LittleEndian.Uint16(raw[14:]) != 0 {
+		return compactPrimaryStampView{}, false
+	}
+	view := compactPrimaryStampView{
+		base: RowStamp{
+			Wall:    int64(binary.LittleEndian.Uint64(raw[0:])),
+			Logical: int32(binary.LittleEndian.Uint32(raw[8:])),
+		},
+		wallWidth: int(raw[12]), logicalWidth: int(raw[13]),
+	}
+	if !view.base.valid() || view.wallWidth > 63 || view.logicalWidth > 31 {
+		return compactPrimaryStampView{}, false
+	}
+	wallBytes := (rows*view.wallWidth + 7) / 8
+	logicalBytes := (rows*view.logicalWidth + 7) / 8
+	if len(raw) != compactPrimaryStampHeader+wallBytes+logicalBytes {
+		return compactPrimaryStampView{}, false
+	}
+	view.walls = raw[compactPrimaryStampHeader : compactPrimaryStampHeader+wallBytes]
+	view.logicals = raw[compactPrimaryStampHeader+wallBytes:]
+	return view, true
+}
+
+// at returns row's stamp. Widths are bounded at open, so the sum never
+// overflows past the largest stamp the writer measured; validate checks it.
+func (s *compactPrimaryStampView) at(row int) RowStamp {
+	return RowStamp{
+		Wall:    s.base.Wall + int64(compactReadBits(s.walls, row*s.wallWidth, s.wallWidth)),
+		Logical: s.base.Logical + int32(compactReadBits(s.logicals, row*s.logicalWidth, s.logicalWidth)),
+	}
+}
+
+// compactPrimaryStampSectionBytes is the size of the stamp section the
+// header's flag announces, read from its fixed header, or 0 when the stripe
+// is unstamped. ok is false for a truncated section.
+func compactPrimaryStampSectionBytes(payload []byte, rows int, stamped bool, end uint64) (int, bool) {
+	if !stamped {
+		return 0, true
+	}
+	if rows <= 0 || end > uint64(len(payload)) ||
+		uint64(len(payload))-end < compactPrimaryStampHeader {
+		return 0, false
+	}
+	header := payload[end : end+compactPrimaryStampHeader]
+	wallWidth, logicalWidth := int(header[12]), int(header[13])
+	if wallWidth > 63 || logicalWidth > 31 {
+		return 0, false
+	}
+	return compactPrimaryStampHeader + (rows*wallWidth+7)/8 + (rows*logicalWidth+7)/8, true
 }
 
 func appendCompactPrimaryTemplate(
@@ -579,7 +713,9 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 	err error,
 ) {
 	out = scratch[:0]
-	if v == nil || len(key) == 0 || !canonical.valid ||
+	// A stamped stripe changes a row's stamp with its value; the scalar
+	// certificate covers only the value, so it declines to the planner.
+	if v == nil || v.stamped || len(key) == 0 || !canonical.valid ||
 		len(canonical.canonical) == 0 {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
@@ -699,7 +835,9 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	corrupt := func(what string) error {
 		return fmt.Errorf("%w: compact patch %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
-	if v == nil || builder == nil || len(v.page) == 0 ||
+	// Replacements carry no stamp, so a stamped stripe always takes the
+	// complete planner, which rebuilds the stamp section.
+	if v == nil || v.stamped || builder == nil || len(v.page) == 0 ||
 		len(dst) < len(v.page) || len(replacements) == 0 ||
 		generation <= v.header.Generation || generation >= uint64(1)<<48 ||
 		commonPrimaryLeafOverlaps(dst[:len(v.page)], v.page) {
@@ -1182,6 +1320,20 @@ type CompactPrimaryStripeView struct {
 	shapeStart   int
 	summaryRaw   []byte
 	summaryCount int
+	stamps       compactPrimaryStampView
+	stamped      bool
+}
+
+// HasStamps reports whether every row of the stripe carries a stamp.
+func (v *CompactPrimaryStripeView) HasStamps() bool { return v != nil && v.stamped }
+
+// StampAt returns the stamp of the row at rank, or false when the stripe is
+// unstamped or rank is out of range. It decodes two fixed-width fields.
+func (v *CompactPrimaryStripeView) StampAt(rank int) (RowStamp, bool) {
+	if v == nil || !v.stamped || rank < 0 || rank >= v.rows {
+		return RowStamp{}, false
+	}
+	return v.stamps.at(rank), true
 }
 
 func OpenCompactPrimaryStripe(
@@ -1361,7 +1513,8 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	shapeWidth := int(payload[10])
 	flags := payload[11]
 	hasOverflow := flags&compactPrimaryHasOverflow != 0
-	if flags&^compactPrimaryHasOverflow != 0 ||
+	hasStamps := flags&compactPrimaryHasStamps != 0
+	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps) != 0 ||
 		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
 		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
 		shapeCount > rows ||
@@ -1408,6 +1561,11 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	fixed64 := prefix64 + uint64(overflowRefBytes) +
 		uint64(shapeCodeBytes) + uint64(rankBytes) + uint64(shapeBytes) +
 		uint64(summaryBytes)
+	stampBytes, stampOK := compactPrimaryStampSectionBytes(payload, rows, hasStamps, fixed64)
+	if !stampOK {
+		return corrupt("stamp section")
+	}
+	fixed64 += uint64(stampBytes)
 	if shapeCodeBytes != wantShapeCodes || rankBytes != wantRanks ||
 		(slotBytes != 0 && (slotBytes != rows || rows > CommonPrimaryLeafWideSlots)) ||
 		fixed64 != uint64(len(payload)) {
@@ -1445,7 +1603,14 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	rankTable := payload[cursor : cursor+rankBytes]
 	cursor += rankBytes
 	shapeData := payload[cursor : cursor+shapeBytes]
-	summaryRaw := payload[cursor+shapeBytes:]
+	summaryRaw := payload[cursor+shapeBytes : len(payload)-stampBytes]
+	var stamps compactPrimaryStampView
+	if hasStamps {
+		var ok bool
+		if stamps, ok = openCompactPrimaryStamps(payload[len(payload)-stampBytes:], rows); !ok {
+			return corrupt("stamp section")
+		}
+	}
 	if err := validateCompactPrimarySummaries(summaryRaw, summaryCount); err != nil {
 		return CompactPrimaryStripeView{}, err
 	}
@@ -1459,6 +1624,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 		shapeCodes: shapeCodes, rankTable: rankTable,
 		shapeDir: shapeDir, shapeData: shapeData, shapeStart: cursor,
 		summaryRaw: summaryRaw, summaryCount: summaryCount,
+		stamps: stamps, stamped: hasStamps,
 	}
 	if validate {
 		if err := v.validate(bounds, validateOverflowBounds); err != nil {
@@ -1484,6 +1650,11 @@ func (v *CompactPrimaryStripeView) validate(
 	}
 	var usedSlots [4]uint64
 	for row := 0; row < v.rows; row++ {
+		if v.stamped {
+			if stamp := v.stamps.at(row); stamp.IsZero() || !stamp.valid() {
+				return corrupt("row stamp")
+			}
+		}
 		if len(v.slots) != 0 {
 			slot := v.slots[row]
 			bit := uint64(1) << uint(slot&63)
@@ -2058,8 +2229,10 @@ func (v *CompactPrimaryStripeView) RenderRecordsWithScratch(
 			}
 			value = CommonPrimaryLeafValue{Overflow: ref}
 		}
+		stamp, _ := v.StampAt(row)
 		scratch.records = append(scratch.records, CommonPrimaryLeafRecord{
 			Key: scratch.heap[start:keyEnd:keyEnd], Value: value, Slot: slot,
+			Stamp: stamp,
 		})
 	}
 	// Growing the byte slice leaves earlier rows borrowing superseded
