@@ -280,6 +280,15 @@ type CheckpointGroupStats struct {
 	// BudgetCheckpoints counts WAL-backed checkpoints taken before an update
 	// because a member reached its byte budget or half of its bounded staging.
 	BudgetCheckpoints uint64
+	// The Budget* fields split BudgetCheckpoints by the budget that fired:
+	// logical bytes applied since the last checkpoint, half the committer
+	// queue, half the dirty page-cache window, half the retired-extent
+	// capacity, and the superseded-bytes budget.
+	BudgetLogicalCheckpoints    uint64
+	BudgetQueueCheckpoints      uint64
+	BudgetDirtyCheckpoints      uint64
+	BudgetRetiredCheckpoints    uint64
+	BudgetSupersededCheckpoints uint64
 	// PeakSupersededBytes is the most copy-on-write bytes any WAL-backed
 	// member had superseded since its previous durable root when a checkpoint
 	// began: the peak space the byte budget let accumulate.
@@ -428,6 +437,7 @@ type CheckpointGroup struct {
 	periodicCheckpoints atomic.Uint64
 	pressureCheckpoints atomic.Uint64
 	budgetCheckpoints   atomic.Uint64
+	budgetTriggers      [walBackedTriggers]atomic.Uint64
 	peakSupersededBytes atomic.Uint64
 	markerCheckpoints   atomic.Uint64
 	// walBackedLogicalBytes counts logical bytes applied since the last
@@ -1655,8 +1665,14 @@ func (g *CheckpointGroup) Stats() CheckpointGroupStats {
 		PeriodicCheckpoints: g.periodicCheckpoints.Load(),
 		PressureCheckpoints: g.pressureCheckpoints.Load(),
 		BudgetCheckpoints:   g.budgetCheckpoints.Load(),
-		PeakSupersededBytes: g.peakSupersededBytes.Load(),
-		MarkerCheckpoints:   g.markerCheckpoints.Load(),
+
+		BudgetLogicalCheckpoints:    g.budgetTriggers[walBackedTriggerLogical].Load(),
+		BudgetQueueCheckpoints:      g.budgetTriggers[walBackedTriggerQueue].Load(),
+		BudgetDirtyCheckpoints:      g.budgetTriggers[walBackedTriggerDirty].Load(),
+		BudgetRetiredCheckpoints:    g.budgetTriggers[walBackedTriggerRetired].Load(),
+		BudgetSupersededCheckpoints: g.budgetTriggers[walBackedTriggerSuperseded].Load(),
+		PeakSupersededBytes:         g.peakSupersededBytes.Load(),
+		MarkerCheckpoints:           g.markerCheckpoints.Load(),
 	}
 }
 

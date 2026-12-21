@@ -920,13 +920,14 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		if g.physicalCheckpoints.Load() != before {
 			g.periodicCheckpoints.Add(1)
 		}
-	} else if g.walBackedBudgetExceededLocked(members) {
+	} else if trigger := g.walBackedBudgetExceededLocked(members); trigger != walBackedTriggerNone {
 		before := g.physicalCheckpoints.Load()
 		if err := g.checkpointWALBackedLocked(); err != nil {
 			return err
 		}
 		if g.physicalCheckpoints.Load() != before {
 			g.budgetCheckpoints.Add(1)
+			g.budgetTriggers[trigger].Add(1)
 		}
 	}
 
@@ -1139,29 +1140,43 @@ func (c *Table) reclaimPrimaryLeavesInlineLocked() {
 	}
 }
 
-// walBackedBudgetExceededLocked reports whether the group should checkpoint
-// before admitting the next update: the logical bytes applied since the last
+// walBackedBudgetExceededLocked returns the budget that requires a checkpoint
+// before the next update, or walBackedTriggerNone: the logical bytes applied since the last
 // checkpoint reached the logical budget, or a member reached half of a
 // bounded staging resource or its superseded-bytes budget. Checking at half
 // leaves the other half for the update itself (one transition can publish
 // several structural generations), so the bounded staging never refuses a
 // publication and the group never takes a pressure checkpoint mid-update.
 // Every check reads a maintained counter; none walks pages.
-func (g *CheckpointGroup) walBackedBudgetExceededLocked(members []NamedTable) bool {
+func (g *CheckpointGroup) walBackedBudgetExceededLocked(members []NamedTable) walBackedTrigger {
 	if g.walBackedLogicalBytes >= g.opts.CheckpointBytes*walBackedLogicalBudgetFactor {
-		return true
+		return walBackedTriggerLogical
 	}
 	// Only the update's own members: a member's windows grow only under
 	// group-held work, and every such step (an update naming it, an index
 	// build's checkpointIfDue) checks the member it touches. The check costs
 	// the update's width, not the group's.
 	for _, member := range members {
-		if member.Table.walBackedBudgetExceeded(g.opts.CheckpointBytes) {
-			return true
+		if trigger := member.Table.walBackedBudgetExceeded(g.opts.CheckpointBytes); trigger != walBackedTriggerNone {
+			return trigger
 		}
 	}
-	return false
+	return walBackedTriggerNone
 }
+
+// walBackedTrigger names the budget that made a WAL-backed group checkpoint
+// before an update.
+type walBackedTrigger uint8
+
+const (
+	walBackedTriggerNone walBackedTrigger = iota
+	walBackedTriggerLogical
+	walBackedTriggerQueue
+	walBackedTriggerDirty
+	walBackedTriggerRetired
+	walBackedTriggerSuperseded
+	walBackedTriggers
+)
 
 // walBackedBudgetExceeded is one member's share of
 // walBackedBudgetExceededLocked. Superseded bytes are the bytes retired since
@@ -1169,21 +1184,24 @@ func (g *CheckpointGroup) walBackedBudgetExceededLocked(members []NamedTable) bo
 // floor still fences from reuse. Extents an open snapshot pins across a
 // checkpoint are not counted again, so a long reader cannot cause a storm of
 // checkpoints that free nothing.
-func (c *Table) walBackedBudgetExceeded(budget uint64) bool {
+func (c *Table) walBackedBudgetExceeded(budget uint64) walBackedTrigger {
 	if c == nil || c.closed || c.committer == nil || c.cache == nil || c.reclaimer == nil {
-		return false
+		return walBackedTriggerNone
 	}
 	if queued, slots := c.committer.QueueWindow(); slots != 0 && 2*queued >= slots {
-		return true
+		return walBackedTriggerQueue
 	}
 	if dirty, capacity := c.cache.DirtyWindow(); capacity != 0 && 2*dirty >= capacity {
-		return true
+		return walBackedTriggerDirty
 	}
 	if retired := c.reclaimer.Stats(); retired.Capacity != 0 && 2*retired.Pending >= retired.Capacity {
-		return true
+		return walBackedTriggerRetired
 	}
 	superseded := c.walBackedSupersededBytes()
-	return superseded >= budget || c.walBackedSupersededPerUpdate >= budget-superseded
+	if superseded >= budget || c.walBackedSupersededPerUpdate >= budget-superseded {
+		return walBackedTriggerSuperseded
+	}
+	return walBackedTriggerNone
 }
 
 // walBackedSupersededBytes is the space this member has superseded since its

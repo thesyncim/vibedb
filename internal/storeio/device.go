@@ -162,6 +162,11 @@ type Write struct {
 	// cache-frame source and record opportunistic pre-write completion.
 	pendingFlags      uint8
 	retiredGeneration uint64
+	// generation is the publication that wrote this page. The manual
+	// committer stamps it at publish: a coalesced descriptor holds pages of
+	// several generations, and frame ownership and exact retirement proofs
+	// are keyed by the page's own generation.
+	generation uint64
 }
 
 func (w Write) frameNative() bool {

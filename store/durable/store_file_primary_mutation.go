@@ -2199,7 +2199,7 @@ func (c *Table) materializePrimaryParentsLocked(
 	// transition that can make a root durable (committer flush, member
 	// checkpoint, dirty or retirement pressure, the buffered-journal carry)
 	// keeps checkpointGroupPhysicalFence, so a fold that escalates, as it does
-	// once uncertified folds fill the fixed committer, still surfaces
+	// once uncertified folds fill the page cache's dirty zones, still surfaces
 	// ErrCheckpointGroupPressure to the group owner.
 	if reason != primaryMaterializationSnapshot && reason != primaryMaterializationStructural {
 		if err := c.checkpointGroupPhysicalFence(); err != nil {
@@ -2247,10 +2247,10 @@ func (c *Table) materializePrimaryParentsLocked(
 		return err
 	}
 	// A deferred cut is intentionally device-silent, but each published cut
-	// still occupies one entry in the fixed committer and keeps its frames
-	// dirty. Snapshot-heavy workloads and long repacks can exhaust those
-	// entries, or the cache zones the next fold needs, before an application
-	// Flush. The failed materialization has published nothing and its
+	// keeps its frames dirty, and a cut the committer cannot merge into its
+	// pending descriptor occupies a queue entry. Snapshot-heavy workloads and
+	// long repacks can exhaust those entries, or the cache zones the next fold
+	// needs, before an application Flush. The failed materialization has published nothing and its
 	// transaction has already unwound here, so drain the previously published
 	// cuts and retry the unchanged VCS1 overlay against the newly durable base.
 	// The internal sentinel is bounded backpressure, not a user-visible

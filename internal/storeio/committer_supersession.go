@@ -91,7 +91,7 @@ func (c *Committer) coalesceManualPagesLocked(
 				})
 			}
 			write.retiredGeneration = 0
-			c.releaseSupersededPage(write, previous.generation)
+			c.releaseSupersededPage(write)
 			c.supersededPageWrites.Add(1)
 			c.supersededPageBytes.Add(uint64(write.Length))
 		}
@@ -105,15 +105,18 @@ func (c *Committer) coalesceManualPagesLocked(
 		}
 		for position := tail; position > head; position-- {
 			previous := c.pending[(position-1)&c.pendingMask]
+			// A coalesced descriptor carries the newest generation it holds,
+			// so it can contain ref's page only at or above ref.Generation.
 			if previous == nil || previous.state.Load() != batchPublished ||
 				previous.generation <= checkpointThrough ||
-				previous.generation != ref.Generation {
+				previous.generation < ref.Generation {
 				continue
 			}
 			matched := false
 			for index := range previous.pages {
 				write := &previous.pages[index]
 				if write.pendingFlags&pendingWriteSuperseded != 0 ||
+					write.generation != ref.Generation ||
 					write.Offset < 0 ||
 					uint64(write.Offset) != ref.Offset ||
 					write.Length != ref.Length {
@@ -136,7 +139,7 @@ func (c *Committer) coalesceManualPagesLocked(
 					break
 				}
 				write.pendingFlags |= pendingWriteSuperseded
-				c.releaseSupersededPage(write, previous.generation)
+				c.releaseSupersededPage(write)
 				c.supersededPageWrites.Add(1)
 				c.supersededPageBytes.Add(uint64(write.Length))
 				// Only the exact transition above proves that this physical
@@ -169,12 +172,10 @@ func (c *Committer) coalesceManualPagesLocked(
 	return superseded
 }
 
-func (c *Committer) releaseSupersededPage(
-	write *Write, generation uint64,
-) {
+func (c *Committer) releaseSupersededPage(write *Write) {
 	if write.frameNative() {
 		if cache := c.frameCache.Load(); cache != nil {
-			cache.releaseFrameWrite(*write, generation)
+			cache.releaseFrameWrite(*write, write.generation)
 		}
 		write.pendingFlags &^= pendingWriteFrameNative
 		return
@@ -227,4 +228,83 @@ func (c *Committer) rebuildManualPendingLocked() {
 		}
 		c.pendingRoot = batch
 	}
+}
+
+// mergeManualBatchLocked folds an accepted manual publication into the newest
+// pending descriptor when neither has been handed to a checkpoint. A manual
+// checkpoint always persists its whole authorized cut through one root, so
+// two unauthorized generations never need separate descriptors: the newer
+// root already superseded the older one (coalesceManualBatchLocked), and each
+// page keeps its own generation for frame ownership and retirement proofs.
+// Merging keeps the queue at one descriptor between checkpoints, so its slot
+// count never decides when a WAL-backed table checkpoints; dirty bytes and
+// superseded bytes do.
+//
+// Only frame-native descriptors merge: their data lives in PageCache frames,
+// so the descriptor holds no Device staging buffers whose release depends on
+// page order. The older descriptor drops its superseded pages first, which
+// bounds it by the live pending pages, not by the number of generations.
+func (c *Committer) mergeManualBatchLocked(
+	batch *Batch, generation uint64, tail uint64,
+) bool {
+	if batch == nil || batch.materialized || batch.dataBufferCount != 0 ||
+		batch.rootGeneration == 0 || tail == c.head.Load() {
+		return false
+	}
+	previous := c.pending[(tail-1)&c.pendingMask]
+	if previous == nil || previous.state.Load() != batchPublished ||
+		previous.materialized || previous.dataBufferCount != 0 ||
+		previous.rootGeneration == 0 ||
+		previous.generation <= c.checkpointThrough.Load() ||
+		previous.generation >= generation ||
+		previous.root.pendingFlags&pendingWriteSuperseded == 0 {
+		return false
+	}
+	// The merged descriptor stays within one batch's page bound; past it the
+	// batch takes its own slot and later generations merge into that one.
+	liveCount := 0
+	for index := range previous.pages {
+		if previous.pages[index].pendingFlags&pendingWriteSuperseded == 0 {
+			liveCount++
+		}
+	}
+	if liveCount+len(batch.pages) > c.options.MaxPagesPerBatch {
+		return false
+	}
+	live := previous.pages[:0]
+	for _, write := range previous.pages {
+		if write.pendingFlags&pendingWriteSuperseded == 0 {
+			live = append(live, write)
+		}
+	}
+	clear(previous.pages[len(live):])
+	previous.pages = append(live, batch.pages...)
+	previous.root = batch.root
+	previous.rootGeneration = batch.rootGeneration
+	previous.rootFileEnd = batch.rootFileEnd
+	previous.publicationDescriptor = nil
+	previous.generation = generation
+	if c.pendingRoot == batch {
+		c.pendingRoot = previous
+	}
+	return true
+}
+
+// recycleMergedBatchLocked returns a descriptor whose pages and root moved
+// into an older pending descriptor. Nothing it named is released here: the
+// frames and the root buffer now belong to the merged descriptor.
+func (c *Committer) recycleMergedBatchLocked(batch *Batch) {
+	clear(batch.pages)
+	batch.pages = batch.pages[:0]
+	batch.bufferIndexes = batch.bufferIndexes[:0]
+	batch.root = Write{}
+	batch.rootGeneration = 0
+	batch.rootFileEnd = 0
+	batch.dataBufferCount = 0
+	batch.publicationDescriptor = nil
+	batch.expectedPreviousGeneration = 0
+	batch.conditionalPublication = false
+	batch.generation = 0
+	batch.state.Store(batchFree)
+	c.freeBatches.push(batch.index)
 }

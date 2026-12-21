@@ -190,7 +190,7 @@ func (o indexDDLOwner) relieve(c *Table, err error) error {
 // checkpoint from inside a hold. The caller holds the group mutex and the
 // member writer.
 func (o indexDDLOwner) checkpointIfDue(c *Table) error {
-	if o.group == nil || !c.walBackedBudgetExceeded(o.group.opts.CheckpointBytes) {
+	if o.group == nil || c.walBackedBudgetExceeded(o.group.opts.CheckpointBytes) == walBackedTriggerNone {
 		return nil
 	}
 	return o.relieve(c, ErrCheckpointGroupPressure)

@@ -38,6 +38,7 @@ type dirtyFenceFixture struct {
 	committer *Committer
 	cache     *PageCache
 	gate      *durableGate
+	maxPages  int
 	tx        WriteTransaction
 
 	fileEnd       uint64
@@ -46,6 +47,11 @@ type dirtyFenceFixture struct {
 
 func newDirtyFenceFixture(t *testing.T, manual bool) *dirtyFenceFixture {
 	t.Helper()
+	return newDirtyFenceFixtureWithPages(t, manual, dirtyFenceCacheSlots+1)
+}
+
+func newDirtyFenceFixtureWithPages(t *testing.T, manual bool, maxPages int) *dirtyFenceFixture {
+	t.Helper()
 	pageSize := testSuperblockPageSize
 	file, err := os.CreateTemp(t.TempDir(), "dirty-fence-*")
 	if err != nil {
@@ -53,6 +59,7 @@ func newDirtyFenceFixture(t *testing.T, manual bool) *dirtyFenceFixture {
 	}
 	t.Cleanup(func() { _ = file.Close() })
 	fixture := &dirtyFenceFixture{
+		maxPages:      maxPages,
 		fileEnd:       testMutableStoreDataStart(pageSize),
 		nextLogicalID: 2,
 	}
@@ -73,7 +80,7 @@ func newDirtyFenceFixture(t *testing.T, manual bool) *dirtyFenceFixture {
 	}, CommitterOptions{
 		FrameNativeStaging: true,
 		QueueSlots:         8,
-		MaxPagesPerBatch:   dirtyFenceCacheSlots + 1,
+		MaxPagesPerBatch:   maxPages,
 		GroupLimit:         1,
 		ManualCheckpoint:   manual,
 	})
@@ -95,7 +102,7 @@ func newDirtyFenceFixture(t *testing.T, manual bool) *dirtyFenceFixture {
 func (f *dirtyFenceFixture) begin(t *testing.T, generation uint64) {
 	t.Helper()
 	if err := f.tx.Reset(
-		f.committer, f.cache, dirtyFenceCacheSlots+1,
+		f.committer, f.cache, f.maxPages,
 		WriteTransactionOptions{
 			StoreID: testStoreID, Generation: generation,
 			PageSize: testSuperblockPageSize,
@@ -274,5 +281,78 @@ func TestWriteTransactionReservationNeverWaitsOnManualCommitter(t *testing.T) {
 	fixture.publish(t, 2)
 	if err := fixture.committer.Flush(); err != nil {
 		t.Fatalf("Flush generation 2: %v", err)
+	}
+}
+
+// Unauthorized manual generations share one descriptor. A WAL-backed table
+// publishes several device-silent generations per update (structural splits,
+// leaf removals, folds); if each held its own queue slot, the slot count would
+// decide when the table checkpoints. Publish far more generations than the
+// queue has slots, one carrying a data page and the rest page-less roots that
+// only advance FileEnd, then checkpoint them as one cut.
+func TestCommitterManualCheckpointMergesUnauthorizedGenerations(t *testing.T) {
+	fixture := newDirtyFenceFixture(t, true)
+	const generations = 40 // the fixture's queue has 8 slots
+	fixture.begin(t, 1)
+	fixture.stage(t, 1, 1)
+	fixture.publish(t, 1)
+	for generation := uint64(2); generation <= generations; generation++ {
+		fixture.begin(t, generation)
+		fixture.publish(t, generation)
+	}
+	stats := fixture.committer.Stats()
+	if stats.MergedGenerations != generations-1 || stats.QueuedGenerations > 1 {
+		t.Fatalf("merged %d generations with %d queued, want %d merged into one descriptor",
+			stats.MergedGenerations, stats.QueuedGenerations, generations-1)
+	}
+	if err := fixture.committer.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	stats = fixture.committer.Stats()
+	if stats.DurableGeneration != generations || stats.DeviceCommits != 1 {
+		t.Fatalf("durable %d after %d device commits, want %d in one commit",
+			stats.DurableGeneration, stats.DeviceCommits, generations)
+	}
+	// The generation-1 page was written once, with the newest root.
+	if want := uint64(testSuperblockPageSize); stats.DeviceBytes < want {
+		t.Fatalf("device bytes %d, want the merged data page (%d B) and a root", stats.DeviceBytes, want)
+	}
+	// The next cut starts a fresh descriptor and still checkpoints.
+	fixture.begin(t, generations+1)
+	fixture.stage(t, generations+1, 1)
+	fixture.publish(t, generations+1)
+	if err := fixture.committer.Flush(); err != nil {
+		t.Fatalf("Flush generation %d: %v", generations+1, err)
+	}
+	if durable := fixture.committer.DurableGeneration(); durable != generations+1 {
+		t.Fatalf("durable %d, want %d", durable, generations+1)
+	}
+}
+
+// A merged descriptor never exceeds MaxPagesPerBatch live pages. A generation
+// that would overflow it takes its own slot, and later generations merge into
+// that newer descriptor. One flush still makes every generation durable.
+func TestCommitterManualCheckpointMergeRespectsPageBound(t *testing.T) {
+	fixture := newDirtyFenceFixtureWithPages(t, true, 2)
+	const generations = 12
+	for generation := uint64(1); generation <= generations; generation++ {
+		fixture.begin(t, generation)
+		if generation <= 3 {
+			fixture.stage(t, generation, 1)
+		}
+		fixture.publish(t, generation)
+	}
+	stats := fixture.committer.Stats()
+	// Generations 1-2 share a descriptor holding two live pages. Generation 3's
+	// page would make three, so it opens a second descriptor that absorbs 4-12.
+	if stats.QueuedGenerations != 2 || stats.MergedGenerations != generations-2 {
+		t.Fatalf("queued %d, merged %d; want 2 queued and %d merged",
+			stats.QueuedGenerations, stats.MergedGenerations, generations-2)
+	}
+	if err := fixture.committer.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if durable := fixture.committer.DurableGeneration(); durable != generations {
+		t.Fatalf("durable %d, want %d", durable, generations)
 	}
 }

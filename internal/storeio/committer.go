@@ -305,9 +305,12 @@ type CommitterStats struct {
 	// solely because their write is still needed to extend the file through
 	// the newest published FileEnd.
 	SupersededPageWrites uint64
-	SupersededPageBytes  uint64
-	TailWitnessWrites    uint64
-	TailWitnessBytes     uint64
+	// MergedGenerations counts manual publications coalesced into the
+	// previous unauthorized descriptor instead of taking a queue slot.
+	MergedGenerations   uint64
+	SupersededPageBytes uint64
+	TailWitnessWrites   uint64
+	TailWitnessBytes    uint64
 	// PrewrittenPageWrites/Bytes count sealed frame-native pages written
 	// opportunistically while a manual-checkpoint worker was otherwise idle.
 	// They exclude barriers and roots and therefore do not advance durability.
@@ -399,6 +402,7 @@ type Committer struct {
 	supersededRootWrites               atomic.Uint64
 	supersededRootBytes                atomic.Uint64
 	supersededPageWrites               atomic.Uint64
+	mergedGenerations                  atomic.Uint64
 	supersededPageBytes                atomic.Uint64
 	tailWitnessWrites                  atomic.Uint64
 	tailWitnessBytes                   atomic.Uint64
@@ -784,18 +788,30 @@ func (c *Committer) publishRetiring(
 		c.materializationPublished.Store(true)
 	}
 	batch.generation = generation
+	for index := range batch.pages {
+		batch.pages[index].generation = generation
+	}
 	if c.options.ManualCheckpoint {
 		superseded = c.coalesceManualPagesLocked(
 			batch, generation, retired, retirements, superseded,
 		)
 		c.coalesceManualBatchLocked(batch, generation)
 	}
-	batch.state.Store(batchPublished)
-	c.pending[tail&c.pendingMask] = batch
-	if !batch.conditionalPublication {
-		c.published.Store(generation)
+	if c.options.ManualCheckpoint && c.mergeManualBatchLocked(batch, generation, tail) {
+		conditional := batch.conditionalPublication
+		c.recycleMergedBatchLocked(batch)
+		c.mergedGenerations.Add(1)
+		if !conditional {
+			c.published.Store(generation)
+		}
+	} else {
+		batch.state.Store(batchPublished)
+		c.pending[tail&c.pendingMask] = batch
+		if !batch.conditionalPublication {
+			c.published.Store(generation)
+		}
+		c.tail.Store(tail + 1)
 	}
-	c.tail.Store(tail + 1)
 	// A normal publication wakes the automatic worker. A manual publication
 	// wakes it only when a concurrent Flush already captured this generation;
 	// otherwise acknowledgement remains completely device-silent.
@@ -1122,6 +1138,7 @@ func (c *Committer) Stats() CommitterStats {
 		SupersededRootWrites:          c.supersededRootWrites.Load(),
 		SupersededRootBytes:           c.supersededRootBytes.Load(),
 		SupersededPageWrites:          c.supersededPageWrites.Load(),
+		MergedGenerations:             c.mergedGenerations.Load(),
 		SupersededPageBytes:           c.supersededPageBytes.Load(),
 		TailWitnessWrites:             c.tailWitnessWrites.Load(),
 		TailWitnessBytes:              c.tailWitnessBytes.Load(),

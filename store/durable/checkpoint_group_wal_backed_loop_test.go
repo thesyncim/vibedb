@@ -24,8 +24,9 @@ import (
 // therefore flat after warm-up, and any growth in allocated bytes is space
 // amplification, not data.
 //
-// Optional knobs: VIBEDB_STORE_LOOP_WINDOW (live rows, default 20000) and
-// VIBEDB_STORE_LOOP_PAD (base value pad, default 100).
+// Optional knobs: VIBEDB_STORE_LOOP_WINDOW (live rows, default 20000),
+// VIBEDB_STORE_LOOP_PAD (base value pad, default 100) and
+// VIBEDB_STORE_LOOP_QUEUE (user-member committer QueueSlots, default 64).
 func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 	raw := os.Getenv("VIBEDB_STORE_LOOP")
 	if raw == "" {
@@ -48,7 +49,7 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 	)
 
 	dir := t.TempDir()
-	sys, user, _, group, cleanup := createWALBackedTestGroup(t, dir, 1024)
+	sys, user, _, group, cleanup := createWALBackedTestGroupQueue(t, dir, 1024, loopEnvInt(t, "VIBEDB_STORE_LOOP_QUEUE", 64))
 	defer cleanup()
 	userPath := filepath.Join(dir, "user.vjc")
 	members := []NamedTable{{Name: "system", Table: sys}, {Name: "user", Table: user}}
@@ -149,7 +150,9 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 		space := float64(alloc) / float64(max(logical, 1))
 		wamp := float64(device-lastDevice) / float64(max(written-lastWritten, 1))
 		pending := float64(us.PendingRetiredBytes) / float64(max(logical, 1))
-		if elapsed := now.Sub(start); elapsed > duration/4 {
+		// The data file holds only checkpointed images; until the first
+		// checkpoint the WAL holds every row, so its allocation says nothing.
+		if elapsed := now.Sub(start); elapsed > duration/4 && gs.Checkpoints > 0 {
 			peakAmp = max(peakAmp, space)
 			peakPending = max(peakPending, pending)
 			if elapsed <= duration/2 {
@@ -178,6 +181,8 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 				loopMillis(loopQuantile(allGaps, 0.999)), loopMillis(allGaps[len(allGaps)-1]),
 				gs.Checkpoints, gs.PressureCheckpoints, float64(gs.Checkpoints)/float64(idx),
 				float64(device)/float64(max(written, 1)), peakAmp, peakPending, gs)
+			t.Logf("structural: %d splits, %d empty-leaf removals, %d merges; %d committed batches in %d device commits",
+				us.PrimaryLeafSplits, us.PrimaryEmptyReclaims, us.PrimaryLeafMerges, us.CommittedBatches, us.DeviceCommits)
 			if gs.PressureCheckpoints != 0 {
 				t.Errorf("%d pressure checkpoints; the byte budget must checkpoint first", gs.PressureCheckpoints)
 			}
