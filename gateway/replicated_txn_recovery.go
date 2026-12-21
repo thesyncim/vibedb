@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/shardservice"
 )
 
 // DefaultInteractiveRecoveryInterval is the least time between two
@@ -248,17 +249,30 @@ func (s *ReplicatedShardParticipantStore) noteIntentConflict(ctx context.Context
 // recovery interval passes. Errors are dropped: the caller reports the
 // conflict either way, and its retry reaches this again.
 func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context, group uint64, owner distributedtxn.ID) {
+	_ = s.settleOwner(ctx, group, owner)
+}
+
+// ownerSettle is what settleOwner found: settled when it settled owner's
+// record; otherwise retryAt (unix nanoseconds) is when a settle could next
+// succeed, or zero when owner holds no target on the group.
+type ownerSettle struct {
+	settled bool
+	retryAt int64
+}
+
+// settleOwner is settleIntentOwner reporting its outcome.
+func (s *ReplicatedShardParticipantStore) settleOwner(ctx context.Context, group uint64, owner distributedtxn.ID) ownerSettle {
 	records := s.txnRecords.Load()
 	if records == nil || owner == (distributedtxn.ID{}) || records.ownsLive(owner) {
-		return
+		return ownerSettle{}
 	}
 	now := s.nowNano()
-	if !s.ownerBackoff.claim(owner, now, int64(s.recoveryInterval)) {
-		return
+	if ok, until := s.ownerBackoff.claim(owner, now, int64(s.recoveryInterval)); !ok {
+		return ownerSettle{retryAt: until}
 	}
 	snap := s.catalog.Current()
 	if snap == nil {
-		return
+		return ownerSettle{}
 	}
 	target, found, err := s.readTargetRecovery(ctx, snap, group, owner)
 	if err != nil || !found {
@@ -266,23 +280,25 @@ func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context,
 		// key free. A failed read holds the claim for the interval.
 		if err == nil {
 			s.ownerBackoff.release(owner)
+			return ownerSettle{}
 		}
-		return
+		return ownerSettle{retryAt: now + int64(s.recoveryInterval)}
 	}
+	retry := now + int64(s.recoveryInterval)
 	anchor, ok := s.catalogIndexFor(snap).groups[target.CoordinatorGroup]
 	if !ok {
-		s.ownerBackoff.wait(owner, now, now+int64(s.recoveryInterval))
-		return
+		s.ownerBackoff.wait(owner, now, retry)
+		return ownerSettle{retryAt: retry}
 	}
 	record, err := s.lookupTxnRecord(ctx, anchor, owner, 0, nil)
 	if err != nil || !record.Found {
-		s.ownerBackoff.wait(owner, now, now+int64(s.recoveryInterval))
-		return
+		s.ownerBackoff.wait(owner, now, retry)
+		return ownerSettle{retryAt: retry}
 	}
 	if record.Status == txnRecordPending && now < record.ExpiryWall {
 		// The push would only meet the live lease.
 		s.ownerBackoff.wait(owner, now, record.ExpiryWall)
-		return
+		return ownerSettle{retryAt: record.ExpiryWall}
 	}
 	var (
 		state  interactiveRecovery
@@ -290,9 +306,35 @@ func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context,
 	)
 	if err := s.settleRecord(ctx, &state, anchor, owner, len(record.Participants), record, &report); err != nil || report.Live != 0 {
 		// The claim's hold stands: retry after the interval.
-		return
+		return ownerSettle{retryAt: retry}
 	}
 	s.ownerBackoff.release(owner)
+	return ownerSettle{settled: true}
+}
+
+// SettleRowLockHolder settles holder, a row-lock holder another gateway
+// owns that refused an acquire on groupID, through its replicated record:
+// once the record's recovery lease runs out it is pushed and its targets
+// released, then holder's row locks on groupID are released, since a
+// settled transaction never uses them again. A holder with no target on
+// the group (it only locked rows) is left to its lock lease, which the
+// shard reaps inline. Implements distributedtxn.RowLockHolderSettler.
+func (s *ReplicatedShardParticipantStore) SettleRowLockHolder(
+	ctx context.Context,
+	groupID uint64,
+	holder distributedtxn.ID,
+) (bool, time.Time) {
+	out := s.settleOwner(ctx, groupID, holder)
+	if !out.settled {
+		if out.retryAt == 0 {
+			return false, time.Time{}
+		}
+		return false, time.Unix(0, out.retryAt)
+	}
+	if err := s.releaseRowLockOwner(ctx, groupID, shardservice.RowLockOwnerID(holder)); err != nil {
+		return false, time.Unix(0, s.nowNano()+int64(s.recoveryInterval))
+	}
+	return true, time.Time{}
 }
 
 // settleIntentConflict settles the owner a read refusal err names, or runs
@@ -319,14 +361,15 @@ type intentOwnerBackoff struct {
 // claim holds the owner for one recovery interval, so of many requests
 // blocked by one owner only one settles it at a time; wait replaces the
 // hold with the owner's next useful time.
-func (b *intentOwnerBackoff) claim(owner distributedtxn.ID, now, hold int64) bool {
+// A refused claim returns the time the current hold ends.
+func (b *intentOwnerBackoff) claim(owner distributedtxn.ID, now, hold int64) (bool, int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if until, ok := b.until[owner]; ok && now < until {
-		return false
+		return false, until
 	}
 	b.storeLocked(owner, now, now+hold)
-	return true
+	return true, 0
 }
 
 // release ends a claim early: owner may be read again at once.
