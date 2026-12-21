@@ -285,10 +285,7 @@ func newTableResources(
 		)
 	}
 	collection := &Table{
-		// Schemaless indexed splits absorb the pending overlay into a single
-		// structural commit. Keep their physical planner on that path.
 		syncPointCuts: options.Durability == DurabilitySync &&
-			(options.Table.Schema != nil || len(options.indexes) == 0) &&
 			!options.OpaqueValues && len(options.uniqueIndexIDs) == 0 && len(options.ColumnarCols) == 0 &&
 			options.SealedRecoveryJournalBytes == 0,
 		file: file, options: options, storeID: storeID, committer: committer, cache: cache,

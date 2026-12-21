@@ -1510,23 +1510,25 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			}
 		}
 	}
-	// The physical planner below cannot absorb a logical suffix because
-	// it assigns generations from the physical root.
+	// A single indexed leaf can carry its pending rows into the upcoming
+	// structural commit. Give the physical planner the already synced
+	// generation without writing an intermediate checkpoint.
+	c.absorbOverlayOnCOW = false
+	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
+		c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)
 	if c.packedLogicalCutPending() {
-		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+		if !conditional && single && c.useSyncPointCut() && c.canSplitIndexedOverlay() {
+			if err := c.expandSyncCutLocked(); err != nil {
+				return stagedPrimaryBatch{}, err
+			}
+		} else if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return stagedPrimaryBatch{}, err
 		}
 	}
-	c.absorbOverlayOnCOW = false
 	if c.primaryUnifiedOverlay.hasPending() {
-		absorb := (c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
-			c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)) ||
-			c.canAbsorbAllOverlayIntoBatchCOW()
-		if absorb {
+		if single || c.canAbsorbAllOverlayIntoBatchCOW() {
 			c.absorbOverlayOnCOW = true
-		} else if err := c.materializePrimaryParentsLocked(
-			primaryMaterializationBarrier,
-		); err != nil {
+		} else if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return stagedPrimaryBatch{}, err
 		}
 	}

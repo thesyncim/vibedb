@@ -260,3 +260,24 @@ func (v fileLogicalView) planningState() fileStoreState {
 	current.root.DocumentCount = v.documentCount
 	return current
 }
+
+// expandSyncCutLocked changes only the representation of the current
+// publication. The overlay, router, journal and visible generation stay
+// unchanged even if the subsequent batch fails. As with ordinary overlay
+// publication, the writer owns the table and readers may retain the old root.
+func (c *Table) expandSyncCutLocked() error {
+	view, ok := c.writerLogicalView()
+	if !ok || view.state == nil {
+		return storeio.ErrGenerationOrder
+	}
+	root := view.state.root
+	root.Generation = view.generation
+	root.DocumentCount = view.documentCount
+	next := c.nextFileState(root, view.state.fileEnd, view.state.freeHead)
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	c.publishOverlayState(next, 0, view.generation)
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	return nil
+}

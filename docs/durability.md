@@ -134,11 +134,15 @@ replacement after an insert still includes that insert. A snapshot
 folds pending changes into a new physical root. Readers holding the old
 root keep their view.
 
-Unindexed row tables can use this path with or without a schema.
-Schemaless tables with exact indexes keep the physical publication path
-so a split can commit the pending changes and new topology together.
+Row tables with or without a schema can use this path, including tables
+with non-unique exact indexes. When an indexed batch can carry all pending
+changes into a single leaf split, the writer copies the current generation
+and row count into an immutable in-memory state. The split then commits
+those rows and the new layout together. There is no intermediate root sync.
+Changes spanning multiple leaves may still require a checkpoint.
+
 Unique indexes, sealed journals, opaque values and columnar tables
-also use physical publication. A full overlay or a change that cannot fit the packed
+use physical publication. A full overlay or a change that cannot fit the packed
 representation still needs a physical publication. Use
 `BenchmarkSyncCutInsert` to measure a short insert burst separately from
 the cost of a physical publication. `BenchmarkSyncCutBatch` measures two
@@ -147,7 +151,8 @@ handles and multi-table transactions have separate costs.
 
 For schemaless writes, run `BenchmarkSchemalessSyncCutInsert` with
 `-benchtime=32x` to see unrounded bytes and allocations across a warmed
-burst. `BenchmarkFileStorePutDurabilitySync` includes worker startup and
+burst. `BenchmarkIndexedSyncCutInsert` measures the same input with a
+non-unique index on `tag`. `BenchmarkFileStorePutDurabilitySync` includes worker startup and
 growing write buffers. Each writer reuses its key and document storage.
 
 ### How write batches use memory
