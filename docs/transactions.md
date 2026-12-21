@@ -122,6 +122,17 @@ anything else is aborted. Until then the second transaction may fail
 with a conflict (`40001`), which the retry loop above covers. See
 [a lost gateway](design/distributed-transactions.md#a-lost-gateway).
 
+A transaction can also meet a group's reclaim floor. The group uses the
+floor to refuse late commands from transactions it has already forgotten.
+A transaction that is still live passes it whatever its age:
+- An interactive transaction moves its begin past the floor and retries
+  the refused step.
+- A single-group commit retries at a later timestamp.
+- An autocommit statement is re-planned under a new request.
+
+None of these shows up as an error. See
+[the reclaim floor](design/distributed-transactions.md#the-reclaim-floor).
+
 The last row is the dangerous one. To make a transfer safe to retry,
 store a unique transfer ID and its details in the same transaction. After
 a lost reply, look up that ID. If it is there, the transfer committed. If

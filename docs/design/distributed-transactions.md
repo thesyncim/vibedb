@@ -186,6 +186,54 @@ settles as an exact duplicate.
 The legacy `vibedb-shard serve` path still keeps a journal. It has no
 recovery loop either: it is described below.
 
+### The reclaim floor
+
+A group deletes a transaction's control rows some time after the
+transaction retires. A delayed command of that transaction could still
+arrive afterwards, for example a stage retried after a lost reply. If the
+group accepted it, the stage would recreate state for a transaction that
+already ended. Each group therefore keeps a reclaim floor
+(`TransactionReclaimFloor` in its replicated state):
+
+- Every command that can create a transaction control carries a begin
+  wall. When the group reclaims a retired control, it raises the floor to
+  one past that control's begin wall. The floor only rises, and it never
+  runs more than one nanosecond ahead of the group's commit clock. It
+  outlives every control.
+- A creation whose begin is below the floor is refused with result code
+  22 (`ResultTransactionReclaimed`). The refusal writes nothing, and the
+  same bytes are refused again on every retry.
+- An abort-side transition on a control that is absent settles as
+  applied, writing nothing, when it carries a begin below the floor. That
+  covers an abort, a retirement that records an abort, a manifest append
+  and an abort release. The transaction holds nothing in the group and
+  can never commit through it. A retirement that claims a commit never
+  settles this way, because the group no longer knows what a reclaimed
+  coordinator decided.
+
+The floor must not refuse a live transaction just because it is old:
+- An interactive transaction's creations carry its record's begin wall,
+  which is taken at commit, not its read timestamp. An hour-old snapshot
+  therefore commits like a new one.
+- If a floor still passes that begin while the record is staging, the
+  owner raises the record's begin past the floor with a heartbeat that
+  carries the new begin. The anchor keeps the larger value. The owner
+  then reissues the refused stage. Recovery fences read the record's
+  begin after the decision, so a fence is never below a begin that a
+  creation of the transaction carried.
+- A refused single-group commit returns a conflict on the commit
+  timestamp alone, at the floor. The one-phase loop retries at a commit
+  timestamp above it.
+- Every refusal's floor is absorbed into the gateway's HLC.
+
+A durable SQL request has no record to raise. When a floor refuses its
+coordinator begin, the request aborts without a coordinator: every later
+coordinator wave carries the refused begin and settles below the floor.
+A participant prepare refused the same way votes no. Either way the
+abort keeps code 22, and the PostgreSQL writer re-plans the statement
+under a new identity. The new identity has a fresh begin above the
+floor, so the client sees one statement.
+
 ### Memory and admission
 
 The gateway reserves execution memory **before** creating a request.
@@ -429,6 +477,10 @@ listed above do not spill to scratch files yet either.
 | A cluster `UPDATE` or `DELETE` changes each row once across pages, and its read side does not grow with the table. | `TestDistributedTxStreamedUpdateDeleteTouchEachRowOnce` and `TestDistributedTxStreamedDMLReadSideMemory` in [distributed_tx_stream_dml_test.go](../../gateway/distributed_tx_stream_dml_test.go) |
 | On RF3, the phantom write skew has no committed cycle across two gateways, in one and in two phases. A transaction's own writes inside its scanned range, and another transaction's write elsewhere in the same group, do not fail it. | `TestLiveRF3PhantomWriteSkewIsSerializable` in [replicated_participant_phantom_test.go](../../gateway/replicated_participant_phantom_test.go) |
 | A range check fails on an insert, update, delete or pending intent in its range, exempts its owner's keys, and refuses a one-phase commit's writes with it. | `TestRangeCheckDecidesListedKeysValuesAndIntents` and `TestRangeCheckLongKeysPastTheInlineIntentBound` in [transaction_range_check_test.go](../../internal/replicatedstate/transaction_range_check_test.go) |
+| A creation below a group's reclaim floor is refused and writes nothing, and every kind of creation is covered. | `TestReclaimFloorCoversEveryCreation`, `TestReclaimFloorRefusesLatePrepareAfterReclaim` in [transaction_reclaim_floor_test.go](../../internal/replicatedstate/transaction_reclaim_floor_test.go) |
+| A staging transaction that a floor refuses raises its record's begin and reissues the stage, and its stages carry the record's begin, not their read timestamp. | `TestReclaimFloorLiveTransactionRaisesBegin`; `TestLiveRF3StagesCarryRaisedRecordBegin` in [replicated_txn_begin_test.go](../../gateway/replicated_txn_begin_test.go) |
+| A durable request whose coordinator begin a floor refused aborts from any interrupted wave, and its abort tail, manifest appends included, settles below the floor. | `TestDurableRequestRunnerBeginRefusedAtFloorResumesFromEveryWave` in [replicated_request_floor_test.go](../../gateway/replicated_request_floor_test.go); `TestReclaimFloorSettlesRefusedRequestAbortTail`, `TestReclaimFloorSettlesRefusedRequestManifestAppend` in [transaction_reclaim_floor_abort_test.go](../../internal/replicatedstate/transaction_reclaim_floor_abort_test.go) |
+| A statement aborted at a floor is re-planned under a new identity, and any other abort is not. | `TestPostgreSQLCoordinatedWriteRetriesReclaimedAbort` in [pgwire_write_reclaimed_test.go](../../internal/gatewayruntime/pgwire_write_reclaimed_test.go) |
 | The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 
 ## Source map
