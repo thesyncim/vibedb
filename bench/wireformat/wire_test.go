@@ -1,0 +1,183 @@
+package wireformat
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ClickHouse/ch-go/compress"
+	"github.com/apache/arrow/go/v15/arrow/memory"
+	"github.com/thesyncim/vibedb/internal/colwire"
+	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
+	"github.com/thesyncim/vibedb/query"
+)
+
+// TestWireFormatTable prints B/row, encode and decode CPU ns/row, and allocs
+// per batch for every format on every shape, measured back to back. It runs
+// only with WIRE_TABLE=1 (and -timeout large enough):
+//
+//	WIRE_TABLE=1 WIRE_ITERS=200 go test -run TestWireFormatTable -v -timeout 3600s
+//
+// Encode input: colwire and JSON take the query cells a shard cursor yields;
+// Arrow and ClickHouse take already-typed Go values. Decode output: colwire
+// and JSON produce a result cell per value; Arrow and ClickHouse read every
+// value through their column accessors.
+func TestWireFormatTable(t *testing.T) {
+	if os.Getenv("WIRE_TABLE") == "" {
+		t.Skip("set WIRE_TABLE=1")
+	}
+	iters := 100
+	if v := os.Getenv("WIRE_ITERS"); v != "" {
+		fmt.Sscan(v, &iters)
+	}
+	const rows = 4096
+	var lines []string
+	for _, s := range cw.Shapes {
+		spelled := cw.Spelled(s, rows, 5)
+		cells := cw.Cells(spelled)
+		typed := Typed(s, spelled)
+		for _, f := range formats(s, cells, typed) {
+			size, enc, encAllocs := measure(iters, f.encode)
+			_, dec, decAllocs := measure(iters, f.decode)
+			lines = append(lines, fmt.Sprintf("| %-10s | %-20s | %7.2f | %8.1f | %8.1f | %6.0f | %6.0f |",
+				s.Name, f.name, float64(size)/rows, enc/rows, dec/rows, encAllocs, decAllocs))
+		}
+	}
+	t.Logf("\n| shape | format | B/row | enc cpu-ns/row | dec cpu-ns/row | enc allocs | dec allocs |\n|---|---|---|---|---|---|---|\n%s",
+		strings.Join(lines, "\n"))
+}
+
+type format struct {
+	name   string
+	encode func() int // returns encoded bytes
+	decode func() int
+}
+
+func formats(s cw.Shape, cells [][]query.Cell, typed []Column) []format {
+	var out []format
+
+	jsonBuf := cw.AppendJSONRows(nil, cells)
+	jsonCols := make([][]query.Cell, s.Cols)
+	for i := range jsonCols {
+		jsonCols[i] = make([]query.Cell, len(cells))
+	}
+	var scratch []byte
+	out = append(out, format{"json rows (today)",
+		func() int { jsonBuf = cw.AppendJSONRows(jsonBuf[:0], cells); return len(jsonBuf) },
+		func() int {
+			if err := cw.DecodeJSONRows(jsonBuf, jsonCols, &scratch); err != nil {
+				panic(err)
+			}
+			return len(jsonBuf)
+		}})
+
+	for _, mode := range []struct {
+		name string
+		opts colwire.Options
+	}{{"colwire", colwire.Options{}}, {"colwire+lz4", colwire.Options{LZ4: true}}} {
+		enc := colwire.NewEncoder(s.Cols, mode.opts)
+		var buf []byte
+		var dec colwire.Decoder
+		encode := func() int {
+			for _, row := range cells {
+				for c, cell := range row {
+					enc.AppendCell(c, cell)
+				}
+				enc.EndRow()
+			}
+			buf = enc.AppendBatch(buf[:0])
+			return len(buf)
+		}
+		encode()
+		out = append(out, format{mode.name + " (cells)", encode, func() int {
+			if _, err := dec.Decode(buf); err != nil {
+				panic(err)
+			}
+			for c := 0; c < dec.Columns(); c++ {
+				if _, err := dec.Column(c); err != nil {
+					panic(err)
+				}
+			}
+			return len(buf)
+		}})
+		out = append(out, format{mode.name + " (views)", encode, func() int {
+			if _, err := dec.Decode(buf); err != nil {
+				panic(err)
+			}
+			touchViews(&dec)
+			return len(buf)
+		}})
+	}
+
+	for _, codec := range []string{"", "lz4", "zstd"} {
+		enc := NewArrowEncoder(typed, codec)
+		mem := memory.NewGoAllocator()
+		var buf []byte
+		encode := func() int { buf = enc.Encode(typed); return len(buf) }
+		encode()
+		name := "arrow ipc"
+		if codec != "" {
+			name += "+" + codec
+		}
+		out = append(out, format{name, encode, func() int { ArrowDecode(mem, buf); return len(buf) }})
+	}
+
+	for _, m := range []struct {
+		name   string
+		method compress.Method
+	}{{"clickhouse+lz4", compress.LZ4}, {"clickhouse+zstd", compress.ZSTD}} {
+		enc := NewCHEncoder(typed, m.method)
+		dec := NewCHDecoder(typed)
+		var buf []byte
+		encode := func() int { buf = append(buf[:0], enc.Encode(typed)...); return len(buf) }
+		encode()
+		rows := len(cells)
+		out = append(out, format{m.name, encode, func() int { dec.Decode(buf, rows); return len(buf) }})
+	}
+	return out
+}
+
+func cpuNow() time.Duration {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// measure runs f iters times after a warm-up and returns its last result,
+// CPU ns per call, and allocations per call.
+func measure(iters int, f func() int) (int, float64, float64) {
+	size := f()
+	allocs := testing.AllocsPerRun(3, func() { f() })
+	start := cpuNow()
+	for range iters {
+		size = f()
+	}
+	return size, float64((cpuNow() - start).Nanoseconds()) / float64(iters), allocs
+}
+
+// touchViews reads every value through the typed views, as touchArrow does.
+func touchViews(d *colwire.Decoder) int64 {
+	var sum int64
+	for c := 0; c < d.Columns(); c++ {
+		v := d.View(c)
+		for _, x := range v.Ints() {
+			sum += x
+		}
+		for _, x := range v.Bools() {
+			sum += x
+		}
+		m, _ := v.Decimals()
+		for _, x := range m {
+			sum += x
+		}
+		for _, s := range []*colwire.Strings{v.Strings(), v.JSON(), v.Spelled()} {
+			for i := 0; i < s.Len(); i++ {
+				sum += int64(len(s.At(i)))
+			}
+		}
+	}
+	return sum
+}
