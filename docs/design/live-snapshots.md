@@ -253,6 +253,11 @@ The next poll publishes them from the existing WAL position. This works
 for standalone writes to row and columnar tables. It adds no commit sync
 and changes no file format.
 
+Recovery uses the same per-table memory budget as a live split. Small
+backlogs reuse buffers for 1 KiB of records and two window descriptors.
+Larger backlogs can spill to an unlinked file. Acknowledging the recovered
+window releases that file. Closing the tracker also releases it.
+
 This recovery path needs the immediately preceding journal window intact.
 Another rotation, a truncated window or a write that reuses its space can
 force a fresh seed. A hash cannot reconstruct missing rows.

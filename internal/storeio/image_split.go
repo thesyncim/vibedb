@@ -8,10 +8,27 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/spill"
 )
 
 const splitRetentionBytes = 1 << 20
+
+// Only recycle detached, pointer-free storage. A writer may still hold
+// the closed tracker, so the tracker itself must retain its identity.
+type firstWindows [2]splitWindow
+type firstRecords [2 * RecoveryJournalMinSectorSize]byte
+
+var smallWindows scratchlease.WithFirst[firstWindows]
+var smallRecords scratchlease.WithFirst[firstRecords]
+
+func (s *ImageSplit) dropWindows() {
+	w := s.windows
+	s.windows = nil
+	if cap(w) == len(firstWindows{}) {
+		smallWindows.Release((*firstWindows)(w[:cap(w)]))
+	}
+}
 
 // Keep one large idle buffer across all publishers. Never wait for
 // another table while holding the split lock.
@@ -21,6 +38,9 @@ var idleSplit struct {
 }
 
 func borrowSplit(size, capacity, limit int) []byte {
+	if capacity <= len(firstRecords{}) && limit >= len(firstRecords{}) {
+		return smallRecords.Acquire()[:size]
+	}
 	if size > imageblock.Size && idleSplit.TryLock() {
 		raw := idleSplit.raw
 		if cap(raw) >= size && cap(raw) <= limit {
@@ -36,6 +56,10 @@ func borrowSplit(size, capacity, limit int) []byte {
 func (s *ImageSplit) dropRaw() {
 	raw := s.raw
 	s.raw = nil
+	if cap(raw) == len(firstRecords{}) {
+		smallRecords.Release((*firstRecords)(raw[:cap(raw)]))
+		return
+	}
 	if cap(raw) > imageblock.Size && idleSplit.TryLock() {
 		idleSplit.raw = raw[:0]
 		idleSplit.Unlock()
@@ -188,7 +212,9 @@ func (s *ImageSplit) saveWindow(file *os.File, start uint64, p RecoveryPosition,
 		return false
 	}
 	const windowBytes = 6 * 8
-	if len(s.windows) == cap(s.windows) {
+	if cap(s.windows) == 0 {
+		s.windows = smallWindows.Acquire()[:0]
+	} else if len(s.windows) == cap(s.windows) {
 		n := min(max(2, 2*len(s.windows)), (splitRetentionBytes-imageblock.Size)/windowBytes)
 		if n <= len(s.windows) {
 			s.release()
@@ -196,6 +222,7 @@ func (s *ImageSplit) saveWindow(file *os.File, start uint64, p RecoveryPosition,
 		}
 		w := make([]splitWindow, len(s.windows), n)
 		copy(w, s.windows)
+		s.dropWindows()
 		s.windows = w
 	}
 	limit := splitRetentionBytes - cap(s.windows)*windowBytes
@@ -240,7 +267,7 @@ func (s *ImageSplit) Close() {
 	s.closed = true
 	s.release()
 	s.dropRaw()
-	s.windows = nil
+	s.dropWindows()
 	s.confirmed = 0
 	s.reclaimable.Store(false)
 	s.mu.Unlock()
