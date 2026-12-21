@@ -339,10 +339,33 @@ func TestPublisherArchiveAppend(t *testing.T) {
 	defer s.Close()
 	before := s.ArchiveSize()
 	n := nextArchiveWindow(t, table, s, []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("late"), Value: make([]byte, 8192)}})
-	if !table.appendSplitArchive(s) {
-		t.Fatal("append failed")
-	}
 	path := table.file.Name() + SplitArchiveSuffix
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err = f.WriteAt([]byte{0xff}, 8); err != nil {
+		t.Fatal(err)
+	}
+	if table.appendSplitArchive(s) {
+		t.Fatal("extended wrong retention key")
+	}
+	if _, err = f.WriteAt(key[:], 8); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(5, func() {
+		if err := f.Truncate(int64(before)); err != nil {
+			t.Fatal(err)
+		}
+		s.RecordArchive(before)
+		if !table.appendSplitArchive(s) {
+			t.Fatal("append failed")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("checked append allocated %g times", allocs)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) != before+n+200 {
 		t.Fatal("wrong extension", len(raw), err)

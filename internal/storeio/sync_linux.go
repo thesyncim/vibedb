@@ -33,3 +33,13 @@ func filesystemSync(file *os.File) error {
 }
 
 func dataBarrier(file *os.File) error { return dataSync(file) }
+
+// An archive appends to an existing inode and must sync its new length.
+func syncDataFD(fd int) error {
+	for {
+		err := unix.Fsync(fd)
+		if err != unix.EINTR {
+			return err
+		}
+	}
+}

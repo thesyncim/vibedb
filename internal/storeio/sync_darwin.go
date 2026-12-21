@@ -19,7 +19,11 @@ const darwinSyncMaxEINTRRetries = 8
 // because the stronger operation costs more.
 func dataSync(file *os.File) error {
 	defer runtime.KeepAlive(file)
-	fd := file.Fd()
+	return syncDataFD(int(file.Fd()))
+}
+
+func syncDataFD(descriptor int) error {
+	fd := uintptr(descriptor)
 	for retries := 0; ; retries++ {
 		_, err := unix.FcntlInt(fd, unix.F_FULLFSYNC, 0)
 		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {

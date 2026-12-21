@@ -65,25 +65,7 @@ func (t *Table) confirmImageSplit(s *storeio.ImageSplit, generation uint64) {
 }
 
 func (t *Table) appendSplitArchive(s *storeio.ImageSplit) bool {
-	size := s.ArchiveSize()
-	if size <= 1 {
-		return false
-	}
-	f, err := dbimage.OpenAppend(t.file.Name()+SplitArchiveSuffix, size)
-	if err != nil {
-		return false
-	}
-	block := imageblock.Borrow()
-	next, err := s.AppendArchiveWindow(f, t.journal.Header(), block[:])
-	block.Release()
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		return false
-	}
-	s.RecordArchive(next)
-	return true
+	return s.AppendArchiveWindow(t.file.Name(), SplitArchiveSuffix, t.journal.Header())
 }
 
 func (t *Table) saveSplitArchive(s *storeio.ImageSplit) {

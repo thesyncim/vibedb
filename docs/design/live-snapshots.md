@@ -408,6 +408,12 @@ beside the table. While the publisher is offline, Linux and macOS append
 the newly rotated records and 200 bytes of metadata to that archive and
 sync the file. Ordinary row appends do no archive I/O.
 
+Each append opens and checks the file, writes the frame and closes the
+descriptor after the sync. A frame up to 64 KiB fits in one reusable
+transfer block. Larger frames stream through the same block. Run
+`BenchmarkPublisherArchiveGrowth` in `./store/durable` to compare append
+and replacement costs for a growing backlog.
+
 If the file size or identity changes, or a checked append fails, the
 source attempts an atomic replacement and syncs the directory. Other
 platforms always use replacement. After catching up, explicitly checkpoint
