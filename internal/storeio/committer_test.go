@@ -707,3 +707,61 @@ func publishTestGeneration(t *testing.T, committer *Committer, generation uint64
 		t.Fatal(err)
 	}
 }
+
+func TestCommitterGroupsBeyondInitialScratch(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "large-group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	size := os.Getpagesize()
+	const perBatch = initialCommitWrites/2 + 1
+	const buffers = 2*perBatch + 5
+	device := newRecordingDevice(buffers, size)
+	c, err := newCommitter(file, DeviceOptions{
+		Backend: BackendPortable, BufferCount: buffers, BufferSize: size,
+	}, CommitterOptions{QueueSlots: 4, MaxPagesPerBatch: perBatch, GroupLimit: 4},
+		func(*os.File, DeviceOptions) (Device, error) { return device, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if got := cap(c.commitScratch); got != initialCommitWrites {
+		t.Fatalf("initial capacity %d, want %d", got, initialCommitWrites)
+	}
+	publishTestGeneration(t, c, 1, []testPage{{offset: int64(size), data: []byte{1}}}, 0, []byte{1})
+	<-device.firstStarted
+	func() {
+		defer close(device.releaseFirst)
+		for gen := 2; gen <= 3; gen++ {
+			pages := make([]testPage, perBatch)
+			for i := range pages {
+				pages[i] = testPage{offset: int64((2 + (gen-2)*perBatch + i) * size), data: []byte{byte(gen)}}
+			}
+			publishTestGeneration(t, c, uint64(gen), pages, 0, []byte{byte(gen)})
+		}
+	}()
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got := device.snapshot()
+	if len(got) != 2 || got[1].root != string([]byte{3}) || len(got[1].pages) != 2*perBatch {
+		t.Fatalf("unexpected commit groups %+v", got)
+	}
+	for i, page := range got[1].pages {
+		if page.Offset != int64((i+2)*size) {
+			t.Fatalf("page %d at offset %d", i, page.Offset)
+		}
+	}
+}
+
+func TestCommitterScratchReusesHighWater(t *testing.T) {
+	c := Committer{groupPageLimit: 4096}
+	if got := testing.AllocsPerRun(100, func() {
+		c.resetCommitWrites(257)
+		c.commitScratch = c.commitScratch[:257]
+		c.resetCommitWrites(1)
+	}); got != 0 {
+		t.Fatalf("warmed scratch allocations = %v", got)
+	}
+}

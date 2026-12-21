@@ -2423,7 +2423,7 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 	c.retireRefScratch = c.retireRefScratch[:0]
 	c.primaryCheckpointVolatileOverflow =
 		c.primaryCheckpointVolatileOverflow[:0]
-	var tailFold *primaryTailSplitFold
+	var tailFold []primaryTailSplitFoldLeaf
 
 	layout, layoutErr := storeio.MutableStoreLayout(uint32(c.options.PageSize))
 	if layoutErr != nil {
@@ -2431,8 +2431,9 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 	}
 
 	if c.primaryTailSplit != nil {
+		var pair [2]primaryTailSplitFoldLeaf
 		tailFold, err = c.stagePrimaryTailSplitCheckpointLocked(
-			tx, base, visible, generation,
+			tx, base, visible, generation, pair[:0],
 		)
 		if err != nil {
 			return err
@@ -3264,7 +3265,7 @@ stageCheckpointExactAndState:
 	}
 	volatileRetirements := 0
 	if tailFold != nil {
-		volatileRetirements = len(tailFold.leaves)
+		volatileRetirements = len(tailFold)
 	} else {
 		for index := range c.primaryPendingParents {
 			if c.primaryPendingParents[index].volatileRef != (storeio.PageRef{}) {
@@ -3327,8 +3328,8 @@ stageCheckpointExactAndState:
 	}
 	router := c.primaryRouter.Load()
 	if tailFold != nil {
-		for index := range tailFold.leaves {
-			leaf := &tailFold.leaves[index]
+		for index := range tailFold {
+			leaf := &tailFold[index]
 			router.UpdateLeaf(leaf.route, leaf.checkpoint, generation)
 		}
 	} else {
@@ -3363,9 +3364,9 @@ stageCheckpointExactAndState:
 		c.extractNeverDurableRetirements(absorbedStart)
 	}
 	if tailFold != nil {
-		for index := range tailFold.leaves {
+		for index := range tailFold {
 			c.retirePrimaryVolatileRefLocked(
-				tailFold.leaves[index].volatile,
+				tailFold[index].volatile,
 			)
 		}
 		c.primaryTailSplit = nil

@@ -571,6 +571,7 @@ func (c *Committer) commitMaterialized(device Device, batch *Batch) error {
 	}
 	patchWrites := batch.pages[:batch.materializationPatchCount]
 	fullWrites := batch.pages[batch.materializationPatchCount:]
+	c.resetCommitWrites(len(batch.pages))
 	dataWrites, mergeErr := mergeMaterializationDataWrites(
 		c.commitScratch[:0], patchWrites, fullWrites,
 	)

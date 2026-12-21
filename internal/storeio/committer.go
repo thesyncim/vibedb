@@ -386,6 +386,7 @@ type Committer struct {
 	wait   *sync.Cond
 
 	commitScratch                      []Write
+	groupPageLimit                     int
 	groupScratch                       []*Batch
 	deviceCommits                      atomic.Uint64
 	batchesDone                        atomic.Uint64
@@ -481,7 +482,8 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 		done:            make(chan struct{}),
 		failed:          make(chan struct{}),
 		failureNotified: make(chan struct{}),
-		commitScratch:   make([]Write, 0, normalizedDevice.BufferCount),
+		commitScratch:   make([]Write, 0, min(initialCommitWrites, normalizedDevice.BufferCount)),
+		groupPageLimit:  normalizedDevice.BufferCount,
 	}
 	c.observer = normalizedCommitter.PublicationObserver
 	groupCapacity := normalizedCommitter.GroupLimit

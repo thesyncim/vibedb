@@ -2,6 +2,7 @@ package durable
 
 import (
 	"fmt"
+	"slices"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -43,12 +44,6 @@ type primaryTailSplitFoldLeaf struct {
 	checkpoint storeio.PageRef
 }
 
-// primaryTailSplitFold is private materialization scratch. The published
-// lineage remains intact until the transaction and its route updates publish.
-type primaryTailSplitFold struct {
-	leaves []primaryTailSplitFoldLeaf
-}
-
 // stagePrimaryTailSplitCheckpointLocked folds the complete current partition
 // of one original physical leaf into the transaction already used by the
 // ordinary checkpoint path. The caller holds c.writer exclusively.
@@ -56,7 +51,8 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 	tx *storeio.WriteTransaction,
 	base, visible *fileStoreState,
 	generation uint64,
-) (*primaryTailSplitFold, error) {
+	fold []primaryTailSplitFoldLeaf,
+) ([]primaryTailSplitFoldLeaf, error) {
 	if c == nil || tx == nil || base == nil || visible == nil {
 		return nil, fmt.Errorf("%w: primary tail split checkpoint state", storeio.ErrInvalidWrite)
 	}
@@ -145,10 +141,12 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 		return nil, ErrCheckpointGroupPressure
 	}
 
-	replacements := make([]storeio.SegmentedTabletRouterLeaf, len(lineage.leaves))
-	fold := &primaryTailSplitFold{
-		leaves: make([]primaryTailSplitFoldLeaf, len(lineage.leaves)),
-	}
+	// A two-way split uses local descriptors. Larger partitions grow
+	// to their actual size under the existing admission charge.
+	var pair [2]storeio.SegmentedTabletRouterLeaf
+	n := len(lineage.leaves)
+	replacements := slices.Grow(pair[:0], n)[:n]
+	fold = slices.Grow(fold[:0], n)[:n]
 	layout, err := storeio.MutableStoreLayout(uint32(c.options.PageSize))
 	if err != nil {
 		return nil, err
@@ -249,7 +247,7 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 			LocalID: leaf.localID, Fence: leaf.localFloor,
 			Ref: ref, Zone: leaf.zone,
 		}
-		fold.leaves[index] = primaryTailSplitFoldLeaf{
+		fold[index] = primaryTailSplitFoldLeaf{
 			volatile: leaf.volatile, checkpoint: ref,
 		}
 	}
@@ -282,9 +280,10 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 	if err != nil {
 		return nil, err
 	}
-	rawRoot := make([]byte, storeio.SegmentedTabletRouterRootBytes)
+	// EncodeGlobalTabletCatalogTabletRoot copies the root into the
+	// transaction page before the writer can reuse this buffer.
 	partition, err := tablet.InsertLeafPartition(
-		rawRoot, locatorPage.Bytes(), anchorPage.Bytes(), generation,
+		c.primaryRootScratch, locatorPage.Bytes(), anchorPage.Bytes(), generation,
 		source.leafRoute, replacements, anchorPage.Ref(), &locator, &anchor,
 	)
 	if err != nil {
@@ -334,7 +333,7 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 		if !routeOK || route.Ref != leaf.volatile || route.Bucket != bucket {
 			return nil, fmt.Errorf("%w: primary tail split resident route", storeio.ErrSegmentedTabletRouterCorrupt)
 		}
-		fold.leaves[index].route = route
+		fold[index].route = route
 	}
 	parent.checkpointLeaf = replacements[0].Ref
 	parent.checkpointAnchor = anchorPage.Ref()

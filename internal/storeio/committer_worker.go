@@ -10,6 +10,19 @@ import (
 
 const opportunisticPrewriteLimit = 16
 
+// Most tables commit small groups even with a large frame cache. Keep
+// descriptor storage proportional to the largest group the worker has seen.
+// Manual checkpoints may exceed the automatic group limit and append freely.
+const initialCommitWrites = 64
+
+func (c *Committer) resetCommitWrites(count int) {
+	if count > cap(c.commitScratch) {
+		size := max(count, min(2*cap(c.commitScratch), c.groupPageLimit))
+		c.commitScratch = make([]Write, 0, size)
+	}
+	c.commitScratch = c.commitScratch[:0]
+}
+
 func (c *Committer) stopAccepting() {
 	c.closing.Store(true)
 	for c.publishers.Load() != 0 {
@@ -145,23 +158,22 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 				latest = next
 			}
 		} else {
-			c.commitScratch = c.commitScratch[:len(batch.pages)]
-			copy(c.commitScratch, batch.pages)
-			groupLimit := c.options.GroupLimit
-			for len(c.groupScratch) < groupLimit {
+			// Select the complete group before sizing the scratch. The
+			// configured device limit is independent of its current capacity.
+			count := len(batch.pages)
+			for len(c.groupScratch) < c.options.GroupLimit {
 				next, exists := c.peekBatch()
-				if !exists || next.materialized ||
-					len(c.commitScratch)+len(next.pages) > cap(c.commitScratch) {
+				if !exists || next.materialized || len(next.pages) > c.groupPageLimit-count {
 					break
 				}
 				next, _ = c.nextBatch(false)
-				groupIndex := len(c.groupScratch)
-				c.groupScratch = c.groupScratch[:groupIndex+1]
-				c.groupScratch[groupIndex] = next
-				writeIndex := len(c.commitScratch)
-				c.commitScratch = c.commitScratch[:writeIndex+len(next.pages)]
-				copy(c.commitScratch[writeIndex:], next.pages)
+				c.groupScratch = append(c.groupScratch, next)
+				count += len(next.pages)
 				latest = next
+			}
+			c.resetCommitWrites(count)
+			for _, grouped := range c.groupScratch {
+				c.commitScratch = append(c.commitScratch, grouped.pages...)
 			}
 		}
 		if latest.root.pendingFlags&pendingWriteSuperseded != 0 {

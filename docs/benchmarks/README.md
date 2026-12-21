@@ -1604,3 +1604,30 @@ SQL streams puts and deletes into a private batch. A public
 `Table.Update` callback can retain a handle, so it still receives a
 fresh one that expires when the callback returns. Avoiding that small
 object leaves almost all of the allocated bytes to address.
+
+### Sizing commit and checkpoint buffers
+
+The commit worker starts with room for up to 64 write descriptors and
+grows storage for larger groups. The configured buffer count still limits
+automatic grouping. Manual checkpoints still drain the complete authorized
+cut, including when it exceeds that limit. The materialization path reserves
+space for both patches and full writes before merging them.
+
+A two-way tail split uses local replacement and retirement descriptors.
+The writer encodes the router root in the table's existing 4 KiB buffer.
+The checkpoint copies those bytes into the transaction page before the
+writer can reuse them. Larger partitions can allocate more descriptors.
+
+One profiled grouped load per build on the M4 Max gave these totals.
+The profiler sampled every allocation. The commit counters include cold
+table setup, and the checkpoint column covers the entire load, including
+checkpoints triggered during statement execution.
+
+| Build | Bytes allocated across 256 commits | Commits with no allocations | Allocations in tail checkpoint staging |
+| --- | ---: | ---: | ---: |
+| c09a88e60 | 3,123,480 | 190 | 248 |
+| Both changes | 2,606,736 | 189 | 0 |
+
+Split preparation still allocated 126 objects in each profile. The page
+cache directory and exact-index buffers remain major cold costs. These
+measurements describe cumulative heap allocation, not resident memory.
