@@ -237,51 +237,6 @@ func TestRoundTripRandomWide(t *testing.T) {
 	}
 }
 
-func TestShortDecimalMatchesFormatFloat(t *testing.T) {
-	r := rand.New(rand.NewPCG(3, 4))
-	check := func(s string) {
-		m, sc, ok := shortDecimal([]byte(s))
-		if !ok {
-			return
-		}
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			t.Fatalf("%q accepted but not a float", s)
-		}
-		if g := strconv.FormatFloat(f, 'g', -1, 64); g != s {
-			t.Fatalf("%q accepted but FormatFloat gives %q", s, g)
-		}
-		if float64(m)/pow10[sc] != f {
-			t.Fatalf("%q: %d/1e%d != %v", s, m, sc, f)
-		}
-	}
-	for _, s := range []string{"0.1", "-0.5", "0.0001", "0.00001", "123456.7", "1234567.5", "19.99", "1.0", "0.10",
-		"-0.0", "00.5", "1.", ".5", "999999.999999999", "999999.9999999999", "0.000123456789012345"} {
-		check(s)
-	}
-	for i := 0; i < 200000; i++ {
-		digits := 1 + r.IntN(17)
-		var sb []byte
-		if r.IntN(2) == 0 {
-			sb = append(sb, '-')
-		}
-		ip := r.IntN(8)
-		if ip == 0 {
-			sb = append(sb, '0')
-		} else {
-			sb = append(sb, byte('1'+r.IntN(9)))
-			for j := 1; j < ip; j++ {
-				sb = append(sb, byte('0'+r.IntN(10)))
-			}
-		}
-		sb = append(sb, '.')
-		for j := 0; j < digits; j++ {
-			sb = append(sb, byte('0'+r.IntN(10)))
-		}
-		check(string(sb))
-	}
-}
-
 func TestQueryConstructorsMatchParse(t *testing.T) {
 	for _, v := range []int64{0, -1, 1, math.MaxInt64, math.MinInt64} {
 		checkCell(t, "int", query.Int64Cell(v), mustCell(t, strconv.FormatInt(v, 10)))

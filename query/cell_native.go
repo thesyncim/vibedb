@@ -99,3 +99,39 @@ func (c Cell) NumberRepr() NumberRepr {
 // the int64 two's complement bits for NumberInteger and the IEEE-754 bits for
 // NumberFloat. It is meaningless for other cells.
 func (c Cell) NumberWord() uint64 { return c.word }
+
+// KnownCanonical reports that the cell's AppendJSON output is known, without
+// inspecting its bytes, to equal what the native constructor for its value
+// produces: Int64Cell for integers, Float64Cell for floats, StringCell for
+// strings. It is true for cells without a retained Payload and for cells whose
+// parser proved the spelling canonical (ParseJSONCell's plain-integer and
+// escape-free ASCII string paths). False means unknown, not non-canonical.
+func (c Cell) KnownCanonical() bool { return c.raw == nil || c.flag&cellCanonical != 0 }
+
+// KnownNonCanonical reports that the cell is a float whose Payload is known
+// not to be the spelling Float64Cell would print for its value (for example
+// "1.50"), so transports must keep the spelling. False means unknown.
+func (c Cell) KnownNonCanonical() bool { return c.flag&cellNonCanonical != 0 }
+
+// CanonicalInt64 returns the value of an integer cell whose AppendJSON is
+// known to be strconv.FormatInt(v, 10) (see KnownCanonical); ok is false for
+// every other cell, including integers with an unverified spelling.
+func (c Cell) CanonicalInt64() (v int64, ok bool) {
+	return int64(c.word), c.kind == TypeNumber && c.flag&cellInteger != 0 &&
+		(c.raw == nil || c.flag&cellCanonical != 0)
+}
+
+// CanonicalFloat64 returns the value of a float cell whose AppendJSON is
+// known to be strconv.FormatFloat(f, 'g', -1, 64) (see KnownCanonical); ok is
+// false for every other cell.
+func (c Cell) CanonicalFloat64() (f float64, ok bool) {
+	return math.Float64frombits(c.word), c.kind == TypeNumber && c.flag&(cellInteger|cellNumberRaw) == 0 &&
+		(c.raw == nil || c.flag&cellCanonical != 0)
+}
+
+// CanonicalText returns the text of a string cell whose AppendJSON is known
+// to be the canonical escaping of the text (see KnownCanonical); ok is false
+// for every other cell.
+func (c Cell) CanonicalText() (text string, ok bool) {
+	return c.text, c.kind == TypeString && (c.raw == nil || c.flag&cellCanonical != 0)
+}

@@ -522,7 +522,7 @@ func (s *PortalSpool) appendFixed(cells []Cell) (bool, error) {
 		}
 	}
 	for i, c := range cells {
-		if c.kind != TypeNumber || c.flag != cellInteger || c.text != "" {
+		if c.kind != TypeNumber || c.flag&^cellCanonical != cellInteger || c.text != "" {
 			return false, nil
 		}
 		if c.raw != nil {

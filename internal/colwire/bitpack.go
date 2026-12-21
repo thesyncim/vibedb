@@ -16,32 +16,62 @@ func appendPacked(dst []byte, vals []int64, base int64, w uint) []byte {
 	if w == 0 || len(vals) == 0 {
 		return dst
 	}
+	at := len(dst)
+	dst, out := growOut(dst, packedLen(len(vals), w))
 	b := uint64(base)
-	if w == 64 {
-		for _, v := range vals {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(v)-b)
+	switch w {
+	case 8:
+		for i, v := range vals {
+			out[i] = byte(uint64(v) - b)
 		}
-		return dst
+		return dst[:at+len(vals)]
+	case 16:
+		for i, v := range vals {
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(uint64(v)-b))
+		}
+		return dst[:at+2*len(vals)]
+	case 32:
+		for i, v := range vals {
+			binary.LittleEndian.PutUint32(out[4*i:], uint32(uint64(v)-b))
+		}
+		return dst[:at+4*len(vals)]
+	case 64:
+		for i, v := range vals {
+			binary.LittleEndian.PutUint64(out[8*i:], uint64(v)-b)
+		}
+		return dst[:at+8*len(vals)]
 	}
+	// Accumulate into a register word; flush whole words into the
+	// pre-grown output (8 bytes of slack let the tail flush be one store).
 	var acc uint64
 	var nb uint
+	o := 0
 	for _, v := range vals {
 		u := uint64(v) - b
 		acc |= u << nb
 		nb += w
 		if nb >= 64 {
-			dst = binary.LittleEndian.AppendUint64(dst, acc)
+			binary.LittleEndian.PutUint64(out[o:], acc)
+			o += 8
 			nb -= 64
-			acc = 0
-			if nb > 0 {
-				acc = u >> (w - nb)
+			acc = u >> (w - nb) // nb < w; shift by w is 0 for nb == 0
+			if nb == 0 {
+				acc = 0
 			}
 		}
 	}
-	for i := uint(0); i < nb; i += 8 {
-		dst = append(dst, byte(acc>>i))
+	binary.LittleEndian.PutUint64(out[o:], acc)
+	return dst[:at+packedLen(len(vals), w)]
+}
+
+// growOut makes room in dst for n more bytes plus 8 bytes of slack and
+// returns dst (length unchanged) and the writable region after it.
+func growOut(dst []byte, n int) ([]byte, []byte) {
+	at := len(dst)
+	if cap(dst)-at < n+8 {
+		dst = append(dst[:cap(dst)], make([]byte, n+8+cap(dst)/4)...)[:at]
 	}
-	return dst
+	return dst, dst[at : at+n+8 : at+n+8]
 }
 
 // unpack decodes len(dst) values of w bits from src, adding base. The caller

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/numspell"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -217,6 +218,13 @@ const (
 	// explicit null across internal relation materialization. Both remain SQL
 	// NULL through every public accessor and transport encoding.
 	cellMissing
+	// cellCanonical records, at construction, that raw is byte-identical to
+	// the spelling the native constructor (Int64Cell, StringCell) would
+	// produce for the value, so binary transports can skip re-deriving it.
+	cellCanonical
+	// cellNonCanonical records that a float's raw spelling is provably not
+	// the one Float64Cell would print (for example "1.50" or "1e2").
+	cellNonCanonical
 )
 
 var (
@@ -247,11 +255,7 @@ func cellFromScalar(s scalar) Cell {
 		if s.isInt {
 			return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(s.ival), raw: s.num}
 		}
-		f, ok := s.float64OfNumber()
-		if !ok {
-			return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: s.num}
-		}
-		return Cell{kind: TypeNumber, word: math.Float64bits(f), raw: s.num}
+		return floatScalarCell(s, numspell.Undecided, false)
 	case kindString:
 		return Cell{kind: TypeString, text: s.sval, raw: s.raw}
 	default:
@@ -259,6 +263,29 @@ func cellFromScalar(s scalar) Cell {
 		// target document. SQL text access remains exclusive to TypeString.
 		return Cell{kind: TypeJSON, raw: s.raw, text: s.sval}
 	}
+}
+
+// floatScalarCell builds the cell of a non-integer number scalar. st is the
+// spelling's numspell status when known (computed reports whether it was);
+// a canonical spelling skips strconv.ParseFloat, and the canonical and
+// proven non-canonical outcomes are recorded in the cell's flags for binary
+// transports.
+func floatScalarCell(s scalar, st numspell.Status, computed bool) Cell {
+	if !computed {
+		var f float64
+		if f, st = numspell.ParseCanonical(s.num); st == numspell.Canonical {
+			return Cell{kind: TypeNumber, flag: cellCanonical, word: math.Float64bits(f), raw: s.num}
+		}
+	}
+	f, ok := s.float64OfNumber()
+	if !ok {
+		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: s.num}
+	}
+	flag := cellFlag(0)
+	if st == numspell.NotCanonical {
+		flag = cellNonCanonical
+	}
+	return Cell{kind: TypeNumber, flag: flag, word: math.Float64bits(f), raw: s.num}
 }
 
 // ownFileCell moves the variable-width parts of cell into the Result's

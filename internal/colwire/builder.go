@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
-	"strconv"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/numspell"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -104,7 +104,48 @@ func (b *Builder) AppendRow(cells []query.Cell) error {
 	}
 	cols := b.cols[:len(cells)]
 	for i := range cells {
-		cols[i].append(cells[i], &b.tmp)
+		cell, c := &cells[i], &cols[i]
+		// Fast lanes: a column that has held one kind so far takes the next
+		// value of that kind with a proven-canonical spelling inline.
+		switch c.mask {
+		case 1 << kindInt:
+			if v, ok := cell.CanonicalInt64(); ok {
+				c.n++
+				c.ints = append(c.ints, v)
+				continue
+			}
+		case 1 << kindStr:
+			if text, ok := cell.CanonicalText(); ok {
+				c.n++
+				c.bv[0].pushString(text)
+				continue
+			}
+		case 1 << kindFloat:
+			if f, ok := cell.CanonicalFloat64(); ok {
+				c.n++
+				c.floats = append(c.floats, f)
+				continue
+			}
+		case 1 << kindBool:
+			if v, ok := cell.Bool(); ok {
+				c.n++
+				c.pushBool(v)
+				continue
+			}
+		case 1 << kindJSON:
+			if cell.Kind() == query.TypeJSON {
+				c.n++
+				c.bv[kindJSON-kindStr].push(cell.Payload())
+				continue
+			}
+		case 1 << kindNumText:
+			if cell.KnownNonCanonical() || cell.NumberRepr() == query.NumberExact {
+				c.n++
+				c.bv[kindNumText-kindStr].push(cell.Payload())
+				continue
+			}
+		}
+		c.append(cell, &b.tmp)
 	}
 	return nil
 }
@@ -114,99 +155,126 @@ func (b *Builder) Append(col int, c query.Cell) error {
 	if uint(col) >= uint(b.ncols) {
 		return ErrShape
 	}
-	b.cols[col].append(c, &b.tmp)
+	b.cols[col].append(&c, &b.tmp)
 	return nil
 }
 
-func (c *colBuilder) append(cell query.Cell, tmp *[]byte) {
+// append classifies one cell and pushes it onto its kind's dense vector. The
+// common shapes (a native or parser-proven canonical number, a string whose
+// text views its own escape-free spelling) are decided from the cell header
+// alone, without reading the value bytes.
+func (c *colBuilder) append(cell *query.Cell, tmp *[]byte) {
 	row := c.n
-	c.n++
-	if row&63 == 0 {
-		c.nulls = append(c.nulls, 0)
-	}
+	c.n = row + 1
 	var k uint8
 	switch cell.Kind() {
-	case query.TypeBool:
-		v, _ := cell.Bool()
-		if c.nbool&63 == 0 {
-			c.bools = append(c.bools, 0)
-		}
-		if v {
-			c.bools[c.nbool>>6] |= 1 << (uint(c.nbool) & 63)
-		}
-		c.nbool++
-		k = kindBool
 	case query.TypeNumber:
 		k = c.appendNumber(cell)
 	case query.TypeString:
 		text, _ := cell.Text()
 		raw := cell.Payload()
-		if raw == nil || (len(raw) == len(text)+2 && raw[0] == '"' && raw[len(raw)-1] == '"' &&
-			byteview.String(raw[1:len(raw)-1]) == text) {
+		if cell.KnownCanonical() || textViewsSpelling(text, raw) {
 			c.bv[0].pushString(text)
 			k = kindStr
 		} else {
-			*tmp = query.StringCell(text).AppendJSON((*tmp)[:0])
-			if bytes.Equal(*tmp, raw) {
-				c.bv[0].pushString(text)
-				k = kindStr
-			} else {
-				c.bv[kindStrRaw-kindStr].push(raw)
-				k = kindStrRaw
-			}
+			k = c.appendStringSlow(text, raw, tmp)
 		}
+	case query.TypeBool:
+		v, _ := cell.Bool()
+		c.pushBool(v)
+		k = kindBool
 	case query.TypeJSON:
 		c.bv[kindJSON-kindStr].push(cell.Payload())
 		k = kindJSON
 	default: // TypeNull, missing, and the invalid zero Cell
-		c.nulls[row>>6] |= 1 << (uint(row) & 63)
-		c.nnull++
+		c.appendNull(row)
 		return
 	}
 	// Per-value kinds are only materialized once a second kind shows up.
-	if c.mask == 0 {
-		c.mask = 1 << k
-	} else if c.mask != 1<<k {
-		if bits.OnesCount16(c.mask) == 1 {
-			first := uint8(bits.TrailingZeros16(c.mask))
-			for range row - c.nnull {
-				c.tags = append(c.tags, first)
-			}
-		}
-		c.tags = append(c.tags, k)
-		c.mask |= 1 << k
+	if uint16(1)<<k != c.mask {
+		c.noteKind(k, row)
 	}
 }
 
-func (c *colBuilder) appendNumber(cell query.Cell) uint8 {
+func (c *colBuilder) pushBool(v bool) {
+	if c.nbool&63 == 0 {
+		c.bools = append(c.bools, 0)
+	}
+	if v {
+		c.bools[c.nbool>>6] |= 1 << (uint(c.nbool) & 63)
+	}
+	c.nbool++
+}
+
+// appendNull marks row NULL. The bitmap grows lazily (words past its length
+// are zero), so null-free columns never touch it.
+func (c *colBuilder) appendNull(row int) {
+	w := row >> 6
+	for len(c.nulls) <= w {
+		c.nulls = append(c.nulls, 0)
+	}
+	c.nulls[w] |= 1 << (uint(row) & 63)
+	c.nnull++
+}
+
+// noteKind records value kind k at row when it differs from the column's
+// single kind so far.
+func (c *colBuilder) noteKind(k uint8, row int) {
+	if c.mask == 0 {
+		c.mask = 1 << k
+		return
+	}
+	if bits.OnesCount16(c.mask) == 1 {
+		first := uint8(bits.TrailingZeros16(c.mask))
+		for range row - c.nnull {
+			c.tags = append(c.tags, first)
+		}
+	}
+	c.tags = append(c.tags, k)
+	c.mask |= 1 << k
+}
+
+func (c *colBuilder) appendStringSlow(text string, raw []byte, tmp *[]byte) uint8 {
+	if raw == nil || (len(raw) == len(text)+2 && raw[0] == '"' && raw[len(raw)-1] == '"' &&
+		byteview.String(raw[1:len(raw)-1]) == text) {
+		c.bv[0].pushString(text)
+		return kindStr
+	}
+	*tmp = query.StringCell(text).AppendJSON((*tmp)[:0])
+	if bytes.Equal(*tmp, raw) {
+		c.bv[0].pushString(text)
+		return kindStr
+	}
+	c.bv[kindStrRaw-kindStr].push(raw)
+	return kindStrRaw
+}
+
+func (c *colBuilder) appendNumber(cell *query.Cell) uint8 {
 	raw := cell.Payload()
 	switch cell.NumberRepr() {
 	case query.NumberInteger:
 		v, _ := cell.Int64()
-		if raw != nil && !canonicalInt(raw, v) {
+		if raw != nil && !cell.KnownCanonical() && !canonicalInt(raw, v) {
 			break
 		}
 		c.ints = append(c.ints, v)
 		return kindInt
 	case query.NumberFloat:
-		word := cell.NumberWord()
-		if raw != nil {
-			if m, s, ok := shortDecimal(raw); ok {
-				if f := float64(m) / pow10[s]; math.Float64bits(f) == word {
-					c.floats = append(c.floats, f)
-					c.fdec++
-					if s > c.fscale {
-						c.fscale = s
-					}
-					return kindFloat
-				}
-			}
-			var buf [32]byte
-			if !bytes.Equal(strconv.AppendFloat(buf[:0], math.Float64frombits(word), 'g', -1, 64), raw) {
+		f := math.Float64frombits(cell.NumberWord())
+		if raw != nil && !cell.KnownCanonical() {
+			if cell.KnownNonCanonical() {
 				break
 			}
+			ok, scale := numspell.CanonicalFloat(raw, cell.NumberWord())
+			if !ok {
+				break
+			}
+			if scale >= 0 {
+				c.fdec++
+				c.fscale = max(c.fscale, scale)
+			}
 		}
-		c.floats = append(c.floats, math.Float64frombits(word))
+		c.floats = append(c.floats, f)
 		return kindFloat
 	}
 	c.bv[kindNumText-kindStr].push(raw)
@@ -301,66 +369,6 @@ func decimalDigits(u uint64) int {
 var pow10 = [...]float64{1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
 	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18}
 
-// shortDecimal recognizes a fixed-point spelling that strconv.FormatFloat(f,
-// 'g', -1, 64) would print verbatim: -?(0|[1-9]\d{0,5})\.\d*[1-9] with at
-// most 15 significant digits and at most three zeros after "0.". Any decimal
-// of <= 15 significant digits is the unique shortest round-trip spelling of
-// its double, and 'g' uses fixed notation for decimal exponents in [-4, 6).
-// It returns the digits as an integer m and the fraction length s, so the
-// value is exactly float64(m)/10^s (both operands exact, one rounding).
-func shortDecimal(raw []byte) (m int64, s int, ok bool) {
-	i := 0
-	neg := false
-	if i < len(raw) && raw[i] == '-' {
-		neg = true
-		i++
-	}
-	if i >= len(raw) {
-		return 0, 0, false
-	}
-	intStart := i
-	if raw[i] == '0' {
-		i++
-	} else {
-		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
-			m = m*10 + int64(raw[i]-'0')
-			i++
-		}
-		if i == intStart || i-intStart > 6 {
-			return 0, 0, false
-		}
-	}
-	intZero := raw[intStart] == '0'
-	if i >= len(raw) || raw[i] != '.' {
-		return 0, 0, false
-	}
-	i++
-	fracStart := i
-	sig := i - 1 - intStart
-	if intZero {
-		sig = 0
-	}
-	lead := 0
-	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
-		d := raw[i]
-		if intZero && sig == 0 && d == '0' {
-			lead++
-		} else {
-			sig++
-		}
-		m = m*10 + int64(d-'0')
-		i++
-	}
-	s = i - fracStart
-	if i != len(raw) || s == 0 || raw[i-1] == '0' || sig > 15 || lead > 3 || s > 18 {
-		return 0, 0, false
-	}
-	if neg {
-		m = -m
-	}
-	return m, s, true
-}
-
 // EncodedSizeHint returns a cheap upper-bound estimate of AppendBatch's output
 // size for the rows appended so far (before compression). Callers use it to
 // cut batches below Options.MaxBytes.
@@ -389,9 +397,17 @@ func (b *Builder) AppendBatch(dst []byte, opts Options) ([]byte, error) {
 	if b.ncols > maxCols || rows > maxRows || rows > math.MaxUint32 {
 		return dst, ErrLimit
 	}
+	nw := (rows + 63) >> 6
 	for i := range b.cols {
-		if b.cols[i].n != rows {
+		c := &b.cols[i]
+		if c.n != rows {
 			return dst, ErrShape
+		}
+		for c.nnull > 0 && len(c.nulls) < nw {
+			c.nulls = append(c.nulls, 0)
+		}
+		for j := range c.bv {
+			c.bv[j].data = withSlack(c.bv[j].data)
 		}
 	}
 	start := len(dst)

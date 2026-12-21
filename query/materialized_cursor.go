@@ -2,9 +2,11 @@ package query
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/numspell"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -57,13 +59,30 @@ func ParseJSONCellInto(raw []byte, scratch *[]byte) (Cell, error) {
 					}
 				}
 				if simple {
-					return Cell{kind: TypeString, text: byteview.String(inner), raw: raw}, nil
+					return Cell{kind: TypeString, flag: cellCanonical, text: byteview.String(inner), raw: raw}, nil
 				}
 			}
 		case b0 == '-' || (b0 >= '0' && b0 <= '9'):
 			if v, ok := parseSimpleCanonicalJSONInt64(raw); ok {
-				return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(v), raw: raw}, nil
+				return Cell{kind: TypeNumber, flag: cellInteger | cellCanonical, word: uint64(v), raw: raw}, nil
 			}
+			// A float spelled exactly as strconv prints it: parsed without
+			// ParseFloat and marked canonical. classifyRawInto builds the
+			// same cell for it, minus the flag.
+			f, st := numspell.ParseCanonical(raw)
+			if st == numspell.Canonical {
+				return Cell{kind: TypeNumber, flag: cellCanonical, word: math.Float64bits(f), raw: raw}, nil
+			}
+			if !vibejson.Valid(raw) {
+				return Cell{}, errors.New("query: invalid JSON cell")
+			}
+			s := classifyRawInto(vibejson.RawValue{Src: raw}, scratch)
+			if s.kind == kindNumber && !s.isInt {
+				// st judged raw itself; reuse it only when the scalar kept
+				// exactly those bytes.
+				return floatScalarCell(s, st, len(s.num) == len(raw)), nil
+			}
+			return cellFromScalar(s), nil
 		case b0 == 't' && n == 4 && string(raw) == "true":
 			return Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}, nil
 		case b0 == 'f' && n == 5 && string(raw) == "false":

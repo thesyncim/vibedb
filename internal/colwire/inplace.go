@@ -34,3 +34,14 @@ func uint32View(b []byte) []uint32 {
 	}
 	return unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(b))), len(b)/4)
 }
+
+// textViewsSpelling reports whether text is the view of raw between its
+// quotes (raw == `"` + text + `"` sharing memory), the shape a JSON parser
+// gives an escape-free string. Such a raw holds no escapes and, being valid
+// JSON, no bytes that need one, so it is exactly the canonical spelling of
+// text. The test reads two bytes of raw and never the text itself.
+func textViewsSpelling(text string, raw []byte) bool {
+	n := len(raw)
+	return n == len(text)+2 && n >= 2 && raw[0] == '"' && raw[n-1] == '"' &&
+		(n == 2 || unsafe.StringData(text) == &raw[1])
+}

@@ -1,6 +1,7 @@
 package colwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/maphash"
 	"math"
@@ -23,9 +24,18 @@ type encLevel struct {
 	codes   []int64
 	dict    []int64
 	dictIdx []int32
+	dictRef []uint64 // bytes dictionary entries: offset<<32 | length
 	exc     []int64
 	excVal  []uint64
 	ht      []int32
+	bhc     []uint32 // bytes dictionary table: length<<24 | code+1
+	bk0     []uint64 // bytes dictionary table keys (value words or hash)
+	bk1     []uint64
+	bits    []uint64 // small-range distinct-value bitset
+	rank    []int32  // prefix popcounts of bits
+
+	fstats     [maxTemplateLen]ivStats
+	sa, sb, sd ivStats // stats of a/b (RLE) and dict, computed while pricing
 
 	fields                []int64
 	tmplWidth, tmplFields int
@@ -155,7 +165,12 @@ type ivStats struct {
 	runs             int
 }
 
-func statsIvec(v []int64) ivStats {
+// statsIvec gathers min, max, delta min/max, and the run count of v in one
+// pass. GOEXPERIMENT=simd builds on AVX-512 hosts replace it with an
+// eight-lane kernel (stats_simd_amd64.go).
+var statsIvec = statsIvecScalar
+
+func statsIvecScalar(v []int64) ivStats {
 	s := ivStats{mn: v[0], mx: v[0], runs: 1}
 	if len(v) == 1 {
 		return s
@@ -231,6 +246,20 @@ func estimateStats(v []int64, s *ivStats) int {
 }
 
 func (e *encoder) appendIvecStats(dst []byte, v []int64, depth int, sp *ivStats) []byte {
+	return e.appendIvecOpt(dst, v, depth, sp, true)
+}
+
+// appendCodes writes dictionary codes, which use every value in [0, nd):
+// a dictionary over them can never be smaller, so it is not priced.
+func (e *encoder) appendCodes(dst []byte, codes []int64, depth int) []byte {
+	if len(codes) == 0 {
+		return dst
+	}
+	s := statsIvec(codes)
+	return e.appendIvecOpt(dst, codes, depth, &s, false)
+}
+
+func (e *encoder) appendIvecOpt(dst []byte, v []int64, depth int, sp *ivStats, allowDict bool) []byte {
 	n := len(v)
 	s := *sp
 	enc, cost := s.baseCosts(v)
@@ -242,27 +271,27 @@ func (e *encoder) appendIvecStats(dst []byte, v []int64, depth int, sp *ivStats)
 	if nested && s.runs*3 <= n {
 		vals := grow64(L.a, s.runs)
 		lens := grow64(L.b, s.runs)
+		// Branch-free run split: every step rewrites the current run's
+		// value and tentative end, and advances at a boundary.
 		j := 0
-		vals[0], lens[0] = v[0], 1
-		for _, x := range v[1:] {
-			if x == vals[j] {
-				lens[j]++
-			} else {
+		for i := 1; i < n; i++ {
+			vals[j], lens[j] = v[i-1], int64(i)
+			if v[i] != v[i-1] {
 				j++
-				vals[j], lens[j] = x, 1
 			}
 		}
+		vals[j], lens[j] = v[n-1], int64(n)
+		for k := j; k > 0; k-- {
+			lens[k] -= lens[k-1]
+		}
 		L.a, L.b = vals, lens
-		if c := 1 + uvarintLen(uint64(s.runs)) + estimateIvec(vals) + estimateIvec(lens); c < cost {
+		if c := 1 + uvarintLen(uint64(s.runs)) + estimateStats(vals, &L.sa) + estimateStats(lens, &L.sb); c < cost {
 			enc, cost = encRLE, c
 		}
 	}
-	if nested && n >= 8 && bitWidth(uint64(s.mx)-uint64(s.mn)) > 1 {
-		if nd, ok := e.intDict(L, v, cost); ok {
-			c := 1 + uvarintLen(uint64(nd)) + estimateIvec(L.dict) + 2 + packedLen(n, bitWidth(uint64(nd-1)))
-			if c < cost {
-				enc, cost = encDict, c
-			}
+	if allowDict && nested && n >= 8 && bitWidth(uint64(s.mx)-uint64(s.mn)) > 1 {
+		if c, ok := e.intDictPlan(L, v, &s, cost); ok {
+			enc, cost = encDict, c
 		}
 	}
 	dst = append(dst, enc)
@@ -285,44 +314,123 @@ func (e *encoder) appendIvecStats(dst []byte, v []int64, depth int, sp *ivStats)
 		dst = appendDeltas(dst, v, s.dmn, w)
 	case encRLE:
 		dst = appendUvarint(dst, uint64(s.runs))
-		dst = e.appendIvec(dst, L.a, depth+1)
-		dst = e.appendIvec(dst, L.b, depth+1)
+		dst = e.appendIvecStats(dst, L.a, depth+1, &L.sa)
+		dst = e.appendIvecStats(dst, L.b, depth+1, &L.sb)
 	case encDict:
 		dst = appendUvarint(dst, uint64(len(L.dict)))
-		dst = e.appendIvec(dst, L.dict, depth+1)
-		dst = e.appendIvec(dst, L.codes, depth+1)
+		dst = e.appendIvecStats(dst, L.dict, depth+1, &L.sd)
+		dst = e.appendCodes(dst, L.codes, depth+1)
 	}
 	return dst
 }
 
+// intDictPlan prices a dictionary for v (stats s) and, only when it beats
+// budget, fills L.dict (stats in L.sd) and L.codes and returns its cost.
+//
+// Codes must be narrower than FOR offsets to win, so at most 2^(w-1)
+// distinct values are worth tracking. A small value range (< 2^16) is
+// counted exactly with a bitset, giving a sorted dictionary (cheap to
+// DELTA-encode) and rank-based codes without hashing; wider ranges use the
+// bounded hash table, which abandons as soon as the bound is crossed.
+func (e *encoder) intDictPlan(L *encLevel, v []int64, s *ivStats, budget int) (int, bool) {
+	n := len(v)
+	span := uint64(s.mx) - uint64(s.mn)
+	w := bitWidth(span)
+	capd := n / 2
+	if w <= 32 {
+		capd = min(capd, 1<<(w-1))
+	}
+	if span >= 1<<16 {
+		nd, ok := e.intDict(L, v, budget, capd)
+		if !ok {
+			return 0, false
+		}
+		c := 1 + uvarintLen(uint64(nd)) + estimateStats(L.dict, &L.sd) + 2 + packedLen(n, bitWidth(uint64(nd-1)))
+		return c, c < budget
+	}
+	nw := int(span>>6) + 1
+	bs := L.bits[:0]
+	if cap(bs) < nw {
+		bs = make([]uint64, nw, nw+nw/4)
+	}
+	bs = bs[:nw]
+	clear(bs)
+	mn := s.mn
+	nd := 0
+	L.bits = bs
+	for _, x := range v {
+		b := uint64(x - mn)
+		w, bit := &bs[b>>6], uint64(1)<<(b&63)
+		if *w&bit == 0 {
+			if nd++; nd > capd {
+				return 0, false
+			}
+			*w |= bit
+		}
+	}
+	// Cheapest the dictionary could be: its values cost at least one byte.
+	codeCost := 2 + packedLen(n, bitWidth(uint64(nd-1)))
+	if 1+uvarintLen(uint64(nd))+1+codeCost >= budget {
+		return 0, false
+	}
+	dict := grow64(L.dict, nd)
+	rank := L.rank[:0]
+	j := 0
+	for wi, word := range bs {
+		rank = append(rank, int32(j))
+		for word != 0 {
+			dict[j] = mn + int64(wi<<6+bits.TrailingZeros64(word))
+			j++
+			word &= word - 1
+		}
+	}
+	L.dict, L.rank = dict, rank
+	c := 1 + uvarintLen(uint64(nd)) + estimateStats(dict, &L.sd) + codeCost
+	if c >= budget {
+		return 0, false
+	}
+	codes := grow64(L.codes, n)
+	for i, x := range v {
+		b := uint64(x - mn)
+		codes[i] = int64(rank[b>>6]) + int64(bits.OnesCount64(bs[b>>6]&(1<<(b&63)-1)))
+	}
+	L.codes = codes
+	return c, true
+}
+
 // appendDeltas packs v[i]-v[i-1]-dmn for i >= 1 at w bits.
 func appendDeltas(dst []byte, v []int64, dmn int64, w uint) []byte {
-	if w == 0 {
+	if w == 0 || len(v) < 2 {
 		return dst
+	}
+	n := len(v) - 1
+	at := len(dst)
+	dst, out := growOut(dst, packedLen(n, w))
+	if w == 64 {
+		for i := 1; i < len(v); i++ {
+			binary.LittleEndian.PutUint64(out[8*(i-1):], uint64(v[i]-v[i-1])-uint64(dmn))
+		}
+		return dst[:at+8*n]
 	}
 	var acc uint64
 	var nb uint
+	o := 0
 	for i := 1; i < len(v); i++ {
 		u := uint64(v[i]-v[i-1]) - uint64(dmn)
-		if w == 64 {
-			dst = binary.LittleEndian.AppendUint64(dst, u)
-			continue
-		}
 		acc |= u << nb
 		nb += w
 		if nb >= 64 {
-			dst = binary.LittleEndian.AppendUint64(dst, acc)
+			binary.LittleEndian.PutUint64(out[o:], acc)
+			o += 8
 			nb -= 64
-			acc = 0
-			if nb > 0 {
-				acc = u >> (w - nb)
+			acc = u >> (w - nb)
+			if nb == 0 {
+				acc = 0
 			}
 		}
 	}
-	for i := uint(0); i < nb; i += 8 {
-		dst = append(dst, byte(acc>>i))
-	}
-	return dst
+	binary.LittleEndian.PutUint64(out[o:], acc)
+	return dst[:at+packedLen(n, w)]
 }
 
 func hashInt(x uint64, shift uint) uint32 {
@@ -336,9 +444,8 @@ func tableBits(n int) uint {
 
 // intDict builds L.dict/L.codes for v, giving up when the dictionary could
 // not beat budget bytes or grows past n/2 entries.
-func (e *encoder) intDict(L *encLevel, v []int64, budget int) (int, bool) {
+func (e *encoder) intDict(L *encLevel, v []int64, budget, capd int) (int, bool) {
 	n := len(v)
-	capd := n / 2
 	tb := tableBits(capd)
 	size := 1 << tb
 	if cap(L.ht) < size {
@@ -453,7 +560,7 @@ func (e *encoder) appendFvec(dst []byte, c *colBuilder, depth int) []byte {
 			bitsv[i] = int64(math.Float64bits(f))
 		}
 		L.b = bitsv
-		if nd, ok := e.intDict(L, bitsv, cost); ok {
+		if nd, ok := e.intDict(L, bitsv, cost, n/2); ok {
 			c := 1 + uvarintLen(uint64(nd)) + 8*nd + 2 + packedLen(n, bitWidth(uint64(nd-1)))
 			if c < cost {
 				enc, cost = encDict, c
@@ -482,7 +589,7 @@ func (e *encoder) appendFvec(dst []byte, c *colBuilder, depth int) []byte {
 		for _, b := range L.dict {
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(b))
 		}
-		dst = e.appendIvec(dst, L.codes, depth+1)
+		dst = e.appendCodes(dst, L.codes, depth+1)
 	}
 	return dst
 }
@@ -538,6 +645,13 @@ func (e *encoder) appendBvec(dst []byte, data []byte, ends []uint32, kind uint8,
 	}
 	var ls ivStats
 	plainCost := 1 + estimateStats(lens, &ls) + len(data)
+	// Equal-width values are all equal exactly when the buffer is periodic
+	// with that width: one bulk compare instead of a dictionary pass.
+	if w := int(ls.mn); ls.mn == ls.mx && n >= 2 && bytes.Equal(data[w:], data[:len(data)-w]) {
+		dst = append(dst, encConst)
+		dst = appendUvarint(dst, uint64(w))
+		return append(dst, data[:w]...)
+	}
 	tmplCost, tmplOK := 0, false
 	if kind == kindStr && ls.mn == ls.mx && ls.mn > 0 && ls.mn <= maxTemplateLen && n >= 2 {
 		tmplCost, tmplOK = e.planTemplate(L, data, n, int(ls.mn))
@@ -563,11 +677,11 @@ func (e *encoder) appendBvec(dst []byte, data []byte, ends []uint32, kind uint8,
 			dlens[i] = int64(ends[idx] - lo)
 		}
 		L.dict = dlens
-		c := 1 + uvarintLen(uint64(nd)) + estimateIvec(dlens) + dictData + 2 + packedLen(n, bitWidth(uint64(nd-1)))
+		c := 1 + uvarintLen(uint64(nd)) + estimateStats(dlens, &L.sd) + dictData + 2 + packedLen(n, bitWidth(uint64(nd-1)))
 		if c < best {
 			dst = append(dst, encDict)
 			dst = appendUvarint(dst, uint64(nd))
-			dst = e.appendIvec(dst, dlens, depth+1)
+			dst = e.appendIvecStats(dst, dlens, depth+1, &L.sd)
 			for _, idx := range L.dictIdx {
 				lo := uint32(0)
 				if idx > 0 {
@@ -575,7 +689,7 @@ func (e *encoder) appendBvec(dst []byte, data []byte, ends []uint32, kind uint8,
 				}
 				dst = append(dst, data[lo:ends[idx]]...)
 			}
-			return e.appendIvec(dst, L.codes, depth+1)
+			return e.appendCodes(dst, L.codes, depth+1)
 		}
 	}
 	if tmplOK {
@@ -607,21 +721,58 @@ func (e *encoder) planTemplate(L *encLevel, data []byte, n, width int) (int, boo
 		// the first value, requiring every differing byte to be a digit.
 		nw := (width + 7) / 8
 		var fw, vary [maxTemplateLen / 8]uint64
-		for k := 0; k < nw; k++ {
+		for k := 0; k < max(nw, 3); k++ {
 			fw[k] = binary.LittleEndian.Uint64(first[min(k*8, width-8):])
 		}
-		for i := 1; i < n; i++ {
-			v := data[i*width : (i+1)*width : (i+1)*width]
+		// Branch-free per value: OR together where values differ from the
+		// first and where any value has a non-digit. A position that varies
+		// and ever holds a non-digit disqualifies the template (checked
+		// every 32 values, so non-template data bails out at once).
+		var nondig [maxTemplateLen / 8]uint64
+		violates := func() bool {
 			for k := 0; k < nw; k++ {
-				x := binary.LittleEndian.Uint64(v[min(k*8, width-8):])
-				d := x ^ fw[k]
-				if d != 0 {
-					if nonzeroBytes(d)&nonzeroBytes(nonDigitBytes(x)) != 0 {
-						return 0, false
-					}
-					vary[k] |= d
+				if nonzeroBytes(vary[k])&nonzeroBytes(nondig[k]) != 0 {
+					return true
 				}
 			}
+			return false
+		}
+		if nw <= 3 {
+			// Up to 24 bytes: three words kept in registers.
+			o1, o2 := min(8, width-8), min(16, width-8)
+			var v0, v1, v2, n0, n1, n2 uint64
+			for i := 1; i < n; i++ {
+				v := data[i*width : (i+1)*width : (i+1)*width]
+				x0 := binary.LittleEndian.Uint64(v)
+				x1 := binary.LittleEndian.Uint64(v[o1:])
+				x2 := binary.LittleEndian.Uint64(v[o2:])
+				v0, v1, v2 = v0|(x0^fw[0]), v1|(x1^fw[1]), v2|(x2^fw[2])
+				n0, n1, n2 = n0|nonDigitBytes(x0), n1|nonDigitBytes(x1), n2|nonDigitBytes(x2)
+				if i&31 == 0 && (nonzeroBytes(v0)&nonzeroBytes(n0)|nonzeroBytes(v1)&nonzeroBytes(n1)|
+					nonzeroBytes(v2)&nonzeroBytes(n2)) != 0 {
+					return 0, false
+				}
+			}
+			vary[0], vary[1], vary[2] = v0, v1, v2
+			nondig[0], nondig[1], nondig[2] = n0, n1, n2
+			if nw < 3 { // the third load repeated an earlier word
+				vary[2], nondig[2] = 0, 0
+			}
+		} else {
+			for i := 1; i < n; i++ {
+				v := data[i*width : (i+1)*width : (i+1)*width]
+				for k := 0; k < nw; k++ {
+					x := binary.LittleEndian.Uint64(v[min(k*8, width-8):])
+					vary[k] |= x ^ fw[k]
+					nondig[k] |= nonDigitBytes(x)
+				}
+				if i&31 == 0 && violates() {
+					return 0, false
+				}
+			}
+		}
+		if violates() {
+			return 0, false
 		}
 		for k := 0; k < nw; k++ {
 			if vary[k] == 0 {
@@ -660,41 +811,41 @@ func (e *encoder) planTemplate(L *encLevel, data []byte, n, width int) (int, boo
 	}
 	L.tmplWidth, L.tmplFields, L.tmplMask = width, nf, mask
 	L.fields = grow64(L.fields, nf*n)
+	fields := L.fields
+	// One pass over the values, extracting every field of a value while its
+	// bytes are in cache: each field is one unaligned word load (data has
+	// 16 bytes of slack, see withSlack) and a few multiply-adds.
+	full := data[:cap(data)]
+	for f := 0; f < nf; f++ {
+		out := fields[f*n : (f+1)*n]
+		p, k := int(fpos[f]), int(flen[f])
+		off := p
+		switch k {
+		case 1:
+			for i := range out {
+				out[i] = int64(full[off] - '0')
+				off += width
+			}
+		case 2:
+			for i := range out {
+				x := binary.LittleEndian.Uint16(full[off:]) - 0x3030
+				out[i] = int64(x&0xFF)*10 + int64(x>>8)
+				off += width
+			}
+		default:
+			for i := range out {
+				x := binary.LittleEndian.Uint32(full[off:]) - 0x30303030
+				x = x << (uint(4-k) * 8) // drop bytes past the field
+				out[i] = int64(x&0xFF)*1000 + int64(x>>8&0xFF)*100 + int64(x>>16&0xFF)*10 + int64(x>>24)
+				off += width
+			}
+		}
+	}
 	cost := 3 + width + bitmapLen(width)
 	for f := 0; f < nf; f++ {
-		vals := L.fields[f*n : (f+1)*n]
-		p0, k := int(fpos[f]), int(flen[f])
-		for i := range vals {
-			var x int64
-			for _, b := range data[i*width+p0 : i*width+p0+k] {
-				x = x*10 + int64(b-'0')
-			}
-			vals[i] = x
-		}
-		cost += estimateIvec(vals)
+		cost += estimateStats(fields[f*n:(f+1)*n], &L.fstats[f])
 	}
 	return cost, true
-}
-
-// hashBytes is a fast hash for dictionary building: short values are mixed
-// from at most two word loads, longer ones go through maphash.
-func (e *encoder) hashBytes(b []byte) uint32 {
-	var lo, hi uint64
-	switch n := len(b); {
-	case n >= 16:
-		if n > 16 {
-			return uint32(maphash.Bytes(e.seed, b))
-		}
-		lo, hi = binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])
-	case n >= 8:
-		lo, hi = binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:])
-	case n >= 4:
-		lo, hi = uint64(binary.LittleEndian.Uint32(b)), uint64(binary.LittleEndian.Uint32(b[n-4:]))
-	case n > 0:
-		lo = uint64(b[0]) | uint64(b[n/2])<<8 | uint64(b[n-1])<<16
-	}
-	h := (lo^0x9E3779B97F4A7C15)*0xBF58476D1CE4E5B9 ^ (hi^uint64(len(b)))*0x94D049BB133111EB
-	return uint32(h ^ h>>29 ^ h>>47)
 }
 
 // nonDigitBytes returns a word whose bytes are nonzero exactly where x's
@@ -744,14 +895,22 @@ func (e *encoder) writeTemplate(dst []byte, L *encLevel, data []byte, n, depth i
 	}
 	dst = append(dst, byte(L.tmplFields))
 	for f := 0; f < L.tmplFields; f++ {
-		dst = e.appendIvec(dst, L.fields[f*n:(f+1)*n], depth+1)
+		dst = e.appendIvecStats(dst, L.fields[f*n:(f+1)*n], depth+1, &L.fstats[f])
 	}
 	return dst
 }
 
 // bytesDict assigns dictionary codes (first-occurrence order) into L.codes
 // and first-occurrence value indexes into L.dictIdx. It gives up when the
-// values look unique or the dictionary cannot beat budget.
+// values look unique, the dictionary cannot beat budget, or a probe sequence
+// grows long (adversarial collisions). data must have at least 16 bytes of
+// spare capacity (see withSlack) so short values load as two words.
+//
+// A value of at most 16 bytes is its own key: the table stores its two
+// zero-padded words and its length next to the code, so a probe compares
+// three slot fields loaded in parallel and never touches the value bytes
+// again. Longer values store a seeded hash and are confirmed with one
+// compare against the first occurrence.
 func (e *encoder) bytesDict(L *encLevel, data []byte, ends []uint32, budget int) (nd, dictData int, ok bool) {
 	if !e.seeded {
 		e.seed = maphash.MakeSeed()
@@ -761,48 +920,96 @@ func (e *encoder) bytesDict(L *encLevel, data []byte, ends []uint32, budget int)
 	capd := max(n/2, 1)
 	tb := tableBits(capd)
 	size := 1 << tb
-	if cap(L.ht) < size {
-		L.ht = make([]int32, size)
+	if cap(L.bhc) < size {
+		L.bhc = make([]uint32, size)
+		L.bk0 = make([]uint64, size)
+		L.bk1 = make([]uint64, size)
 	}
-	ht := L.ht[:size]
-	clear(ht)
-	mask := uint32(size - 1)
+	hc, k0, k1 := L.bhc[:size], L.bk0[:size], L.bk1[:size]
+	clear(hc)
+	mask := uint64(size - 1)
 	idxs := L.dictIdx[:0]
+	refs := L.dictRef[:0]
 	codes := grow64(L.codes, n)
-	defer func() { L.dictIdx, L.codes = idxs, codes }()
+	defer func() { L.dictIdx, L.dictRef, L.codes = idxs, refs, codes }()
+	full := data[:cap(data)]
 	lo := uint32(0)
 	for i, end := range ends {
-		val := data[lo:end]
-		h := e.hashBytes(val) & mask
-		for {
-			s := ht[h]
-			if s == 0 {
+		ln := end - lo
+		var w0, w1, h uint64
+		lnTag := uint32(255)
+		if ln <= 16 {
+			w0, w1 = wordsUpTo16(full, lo, ln)
+			h = mixWords(w0^uint64(ln)<<56, w1)
+			lnTag = ln
+		} else {
+			h = maphash.Bytes(e.seed, data[lo:end])
+			w0 = h
+		}
+		slot := h & mask
+		for probes := 0; ; probes++ {
+			c := hc[slot]
+			if c == 0 {
 				if len(idxs) >= capd || (i >= 64 && len(idxs)*4 > i*3) {
 					return 0, 0, false
 				}
 				idxs = append(idxs, int32(i))
-				ht[h] = int32(len(idxs))
+				refs = append(refs, uint64(lo)<<32|uint64(ln))
+				hc[slot] = lnTag<<24 | uint32(len(idxs))
+				k0[slot], k1[slot] = w0, w1
 				codes[i] = int64(len(idxs) - 1)
-				dictData += len(val)
+				dictData += int(ln)
 				if dictData >= budget {
 					return 0, 0, false
 				}
 				break
 			}
-			j := idxs[s-1]
-			jlo := uint32(0)
-			if j > 0 {
-				jlo = ends[j-1]
+			if c>>24 == lnTag && k0[slot] == w0 && k1[slot] == w1 {
+				code := c&(1<<24-1) - 1
+				if lnTag != 255 {
+					codes[i] = int64(code)
+					break
+				}
+				r := refs[code]
+				if rlo := uint32(r >> 32); uint32(r) == ln && string(data[rlo:rlo+ln]) == string(data[lo:end]) {
+					codes[i] = int64(code)
+					break
+				}
 			}
-			if string(data[jlo:ends[j]]) == string(val) {
-				codes[i] = int64(s - 1)
-				break
+			if probes >= 32 {
+				return 0, 0, false
 			}
-			h = (h + 1) & mask
+			slot = (slot + 1) & mask
 		}
 		lo = end
 	}
 	return len(idxs), dictData, true
+}
+
+// wordsUpTo16 returns the ln (<= 16) bytes at b[lo:] as two zero-padded
+// little-endian words. b must extend 16 bytes past lo.
+func wordsUpTo16(b []byte, lo, ln uint32) (uint64, uint64) {
+	w0 := binary.LittleEndian.Uint64(b[lo:])
+	if ln <= 8 {
+		return w0 & (1<<(ln*8) - 1), 0
+	}
+	w1 := binary.LittleEndian.Uint64(b[lo+8:])
+	return w0, w1 & (1<<((ln-8)*8) - 1)
+}
+
+func mixWords(a, b uint64) uint64 {
+	h := (a^0x9E3779B97F4A7C15)*0xBF58476D1CE4E5B9 ^ (b^0xD6E8FEB86659FD93)*0x94D049BB133111EB
+	return h ^ h>>29 ^ h>>47
+}
+
+// withSlack returns b with at least 16 bytes of spare capacity (zeroed
+// growth keeps steady-state batches allocation-free).
+func withSlack(b []byte) []byte {
+	if cap(b)-len(b) >= 16 {
+		return b
+	}
+	n := len(b)
+	return append(b, make([]byte, 16)...)[:n]
 }
 
 func (e *encoder) writeBytesPlain(dst []byte, data []byte, ends []uint32, lens []int64, depth int, enc uint8) []byte {
@@ -818,3 +1025,6 @@ func (e *encoder) writeBytesPlain(dst []byte, data []byte, ends []uint32, lens [
 	dst = e.appendIvec(dst, lens, depth+1)
 	return append(dst, data...)
 }
+
+// simdBackendName names the active vector kernel set ("" when scalar).
+var simdBackendName = ""
