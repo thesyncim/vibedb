@@ -188,10 +188,34 @@ func TestTransactionSystemStorageKeysAreExactAndOrdered(t *testing.T) {
 	}
 	rawKey := []byte{0x81, 'k'}
 	intent, err := TransactionIntentStorageKey(2, rawKey)
-	digest := sha256.Sum256(rawKey)
-	if err != nil || intent[0] != transactionIntentPrefix ||
-		!bytes.Equal(intent[3:], digest[:]) {
+	if err != nil || !bytes.Equal(intent, []byte{transactionIntentPrefix, 0, 2, 0x81, 'k'}) {
 		t.Fatalf("intent key=%x err=%v", intent, err)
+	}
+	// A key longer than the inline bound keeps its ordered prefix and adds
+	// its digest; the longest form is exactly the store's key bound.
+	long := bytes.Repeat([]byte{'L'}, replication.MaxMutationKeyBytes)
+	longIntent, err := TransactionIntentStorageKey(2, long)
+	digest := sha256.Sum256(long)
+	if err != nil || len(longIntent) != maxTransactionIntentKeyBytes || maxTransactionIntentKeyBytes != 256 ||
+		!bytes.Equal(longIntent[3:3+transactionIntentInlineKeyBytes], long[:transactionIntentInlineKeyBytes]) ||
+		!bytes.Equal(longIntent[3+transactionIntentInlineKeyBytes:], digest[:]) {
+		t.Fatalf("long intent key=%x err=%v", longIntent, err)
+	}
+	// Intents of one relation sort by raw key; relations stay contiguous.
+	ordered := [][]byte{}
+	for _, k := range []string{"a", "ab", "b", "\xff"} {
+		key, err := TransactionIntentStorageKey(2, []byte(k))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ordered = append(ordered, key)
+	}
+	next, _ := TransactionIntentStorageKey(3, []byte{0})
+	ordered = append(ordered, next)
+	for i := 1; i < len(ordered); i++ {
+		if bytes.Compare(ordered[i-1], ordered[i]) >= 0 {
+			t.Fatalf("intent keys out of order: %x >= %x", ordered[i-1], ordered[i])
+		}
 	}
 	if _, err := TransactionControlStorageKey(distributedtxn.ReplicatedRoleInvalid, id); err == nil {
 		t.Fatal("invalid control role accepted")

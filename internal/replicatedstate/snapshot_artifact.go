@@ -1863,7 +1863,7 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(err, keyErr,
 						fmt.Errorf("%w: transaction mutation", ErrSnapshotArtifact))
 				}
-			case len(key) == transactionIntentKeyBytes && key[0] == transactionIntentPrefix:
+			case isTransactionIntentStorageKey(key):
 				view, err := OpenTransactionIntent(value)
 				want, keyErr := view.StorageKey()
 				if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {

@@ -968,6 +968,10 @@ func validateCommandHeader(command Command) error {
 			if len(command.Batches) != 0 {
 				return semantic("transaction operation carries relation batches")
 			}
+		} else if control.rangeChecks && len(command.Batches) == 0 {
+			if control.mutationDigest != TransactionEmptyMutationDigest() {
+				return semantic("transaction mutation digest")
+			}
 		} else {
 			if err := validateRelationBatches(command.Batches); err != nil {
 				return err
@@ -1342,6 +1346,17 @@ type transactionControlMetadata struct {
 	// chain root, which no single command's batches hash to; the state
 	// machine extends the chain from each page's own digest instead.
 	paged bool
+	// rangeChecks marks a single-target apply that carries range checks.
+	// Such a command may carry no relation batch: it then only validates,
+	// and its mutation digest is TransactionEmptyMutationDigest.
+	rangeChecks bool
+}
+
+// TransactionEmptyMutationDigest is the mutation digest of a transaction
+// command that carries no relation batch: a single-target apply made only of
+// range checks.
+func TransactionEmptyMutationDigest() distributedtxn.Digest {
+	return transactionMutationDigestFromBytes(nil, 0, 0, 0)
 }
 
 func validatedTransactionControl(raw []byte) (transactionControlMetadata, error) {
@@ -1356,6 +1371,8 @@ func validatedTransactionControl(raw []byte) (transactionControlMetadata, error)
 	copy(control.id[:], raw[32:48])
 	copy(control.mutationDigest[:], raw[88:120])
 	control.paged = raw[10] == 1
+	control.rangeChecks = control.operation == distributedtxn.ReplicatedApplySingleTarget &&
+		binary.LittleEndian.Uint32(raw[16:20]) != 0
 	headerBytes := int(binary.LittleEndian.Uint16(raw[8:10]))
 	if control.operation == distributedtxn.ReplicatedAppendManifestSegments {
 		segments, openErr := distributedtxn.OpenManifestSegmentSequence(
@@ -1743,7 +1760,12 @@ func OpenCommand(src []byte) (CommandView, error) {
 			return CommandView{}, err
 		}
 		relationBytes := payload[controlEnd:len(payload):len(payload)]
-		if transactionOperationCarriesRelationBatches(control.operation) {
+		if control.rangeChecks && count == 0 && relationCount == 0 && inlineRelationID == 0 &&
+			len(relationBytes) == 0 {
+			if control.mutationDigest != TransactionEmptyMutationDigest() {
+				return CommandView{}, semantic("transaction mutation digest")
+			}
+		} else if transactionOperationCarriesRelationBatches(control.operation) {
 			if count == 0 || relationCount == 0 {
 				return CommandView{}, semantic("transaction prepare has no relation batches")
 			}

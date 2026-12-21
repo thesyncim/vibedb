@@ -112,7 +112,7 @@ func RequiredTransactionSystemTableLimits(
 		return TableLimits{}, false
 	}
 	limits.MaxDistinctMutations = min(transactionDocuments, MaxTransactionSystemDocuments)
-	limits.MaxKeyBytes = max(limits.MaxKeyBytes, transactionIntentKeyBytes)
+	limits.MaxKeyBytes = max(limits.MaxKeyBytes, maxTransactionIntentKeyBytes)
 	// A packed relation omits the larger outer command header, so its retained
 	// header and checksum still fit within the original command byte ceiling.
 	limits.MaxDocumentBytes = max(limits.MaxDocumentBytes, replication.MaxCommandBytes)
@@ -127,7 +127,7 @@ func RequiredTransactionSystemTableLimits(
 		distributedtxn.MaxManifestSegmentsPerCommand*(transactionManifestKeyBytes+transactionManifestHeaderBytes+recordChecksumLen)
 	intents := min(limits.MaxDistinctMutations, MaxDistinctMutations*replication.MaxRelationsPerBundle)
 	limits.MaxBatchBytes = max(limits.MaxBatchBytes,
-		replication.MaxCommandBytes+framing+intents*(transactionIntentKeyBytes+MaxTransactionIntentRecordBytes),
+		replication.MaxCommandBytes+framing+intents*(maxTransactionIntentKeyBytes+MaxTransactionIntentRecordBytes),
 		limits.MaxDocumentBytes+limits.MaxDistinctMutations*limits.MaxKeyBytes)
 	return limits, true
 }

@@ -41,7 +41,9 @@ var (
 // Every supplied table must be exclusively mutated through this Machine
 // while it is open.
 type Machine struct {
-	mu sync.RWMutex
+	// rangeChecks is the reusable scratch of apply-time range checks.
+	rangeChecks rangeCheckScratch
+	mu          sync.RWMutex
 
 	binding         Binding
 	bootstrap       []byte
@@ -1788,7 +1790,7 @@ func scanSessionSystemSnapshot(
 			transactionPayloadRows++
 			return addTransactionResidentBytes(&transactionResidentBytes, len(key), len(value))
 
-		case len(key) == transactionIntentKeyBytes && key[0] == transactionIntentPrefix:
+		case isTransactionIntentStorageKey(key):
 			if !statePresent {
 				return ErrTransactionStateCorrupt
 			}

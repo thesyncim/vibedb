@@ -30,7 +30,14 @@ const (
 	transactionPayloadStorageKeyBytes  = 17
 	transactionManifestKeyBytes        = 21
 	transactionMutationKeyBytes        = 23
-	transactionIntentKeyBytes          = 35
+	// An intent's storage key is {prefix, relation, ordered key}: three
+	// bytes and the raw key itself when it is at most
+	// transactionIntentInlineKeyBytes long, else its first
+	// transactionIntentInlineKeyBytes bytes and its SHA-256. The longest
+	// form is exactly the store's key bound.
+	transactionIntentKeyPrefixBytes = 3
+	transactionIntentInlineKeyBytes = 221
+	maxTransactionIntentKeyBytes    = transactionIntentKeyPrefixBytes + transactionIntentInlineKeyBytes + sha256.Size
 
 	MaxTransactionControlRecordBytes = transactionPagedControlHeaderBytes +
 		distributedtxn.MaxIntentScopes*8 + recordChecksumLen
@@ -286,23 +293,65 @@ func TransactionNativeMutationStorageKey(
 	return key, nil
 }
 
-// TransactionIntentStorageKey is {intent-prefix, relation, SHA-256(raw-key)}.
-// The corresponding value repeats the digest and raw key, so a hash collision
-// is detected before an intent can block or authorize another key.
+// TransactionIntentStorageKey is {intent-prefix, relation (big endian),
+// ordered key}. The ordered key is the raw key when it is at most
+// transactionIntentInlineKeyBytes long and otherwise that many leading bytes
+// followed by the raw key's SHA-256, so the key fits the store's 256-byte
+// bound. The two forms differ in length, so they never collide. Truncation is
+// monotone, so the intents of one relation lie in row-key order up to their
+// first transactionIntentInlineKeyBytes bytes: a range check seeks to a
+// scanned span's truncated first key, stops past its truncated last key, and
+// filters by the raw key the value repeats. A point lookup is the same single
+// read as before.
 func TransactionIntentStorageKey(
 	relation replication.RelationID,
 	rawKey []byte,
-) ([transactionIntentKeyBytes]byte, error) {
-	var key [transactionIntentKeyBytes]byte
+) ([]byte, error) {
+	return AppendTransactionIntentStorageKey(nil, relation, rawKey)
+}
+
+// AppendTransactionIntentStorageKey appends TransactionIntentStorageKey to dst.
+func AppendTransactionIntentStorageKey(
+	dst []byte,
+	relation replication.RelationID,
+	rawKey []byte,
+) ([]byte, error) {
 	if !transactionRelationValid(relation) || len(rawKey) == 0 ||
 		len(rawKey) > replication.MaxMutationKeyBytes {
-		return key, ErrTransactionStateCorrupt
+		return dst, ErrTransactionStateCorrupt
 	}
-	key[0] = transactionIntentPrefix
-	binary.BigEndian.PutUint16(key[1:3], uint16(relation))
+	dst = appendTransactionIntentRelationPrefix(dst, relation)
+	if len(rawKey) <= transactionIntentInlineKeyBytes {
+		return append(dst, rawKey...), nil
+	}
 	digest := sha256.Sum256(rawKey)
-	copy(key[3:], digest[:])
-	return key, nil
+	dst = append(dst, rawKey[:transactionIntentInlineKeyBytes]...)
+	return append(dst, digest[:]...), nil
+}
+
+// transactionIntentOrderPrefix is the part of a raw key that orders its
+// intent: the raw key truncated to transactionIntentInlineKeyBytes.
+func transactionIntentOrderPrefix(rawKey []byte) []byte {
+	return rawKey[:min(len(rawKey), transactionIntentInlineKeyBytes)]
+}
+
+// transactionIntentStoredOrderPrefix is transactionIntentOrderPrefix of the
+// raw key an intent storage key was built from, given the key past its
+// relation prefix.
+func transactionIntentStoredOrderPrefix(ordered []byte) []byte {
+	return ordered[:min(len(ordered), transactionIntentInlineKeyBytes)]
+}
+
+// appendTransactionIntentRelationPrefix appends the key prefix every intent
+// of relation shares.
+func appendTransactionIntentRelationPrefix(dst []byte, relation replication.RelationID) []byte {
+	return append(dst, transactionIntentPrefix, byte(relation>>8), byte(relation))
+}
+
+// isTransactionIntentStorageKey reports whether key has the intent key shape.
+func isTransactionIntentStorageKey(key []byte) bool {
+	return len(key) > transactionIntentKeyPrefixBytes && len(key) <= maxTransactionIntentKeyBytes &&
+		key[0] == transactionIntentPrefix
 }
 
 // transactionControlHoldsPageChain reports a paged target that stages
@@ -359,8 +408,12 @@ func TransactionIntentResidentBytes(rawKeyBytes int) (uint64, error) {
 	if rawKeyBytes <= 0 || rawKeyBytes > replication.MaxMutationKeyBytes {
 		return 0, ErrTransactionStateCorrupt
 	}
-	return transactionIntentKeyBytes + transactionIntentHeaderBytes +
-		uint64(rawKeyBytes+recordChecksumLen), nil
+	keyBytes := rawKeyBytes
+	if keyBytes > transactionIntentInlineKeyBytes {
+		keyBytes = transactionIntentInlineKeyBytes + sha256.Size
+	}
+	return transactionIntentKeyPrefixBytes + transactionIntentHeaderBytes +
+		uint64(keyBytes+rawKeyBytes+recordChecksumLen), nil
 }
 
 func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, error) {
@@ -926,7 +979,7 @@ func (view TransactionIntentView) Bytes() []byte {
 	return view.raw[:len(view.raw):len(view.raw)]
 }
 
-func (view TransactionIntentView) StorageKey() ([transactionIntentKeyBytes]byte, error) {
+func (view TransactionIntentView) StorageKey() ([]byte, error) {
 	return TransactionIntentStorageKey(view.Relation, view.RawKey)
 }
 

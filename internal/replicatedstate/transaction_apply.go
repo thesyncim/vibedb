@@ -1190,10 +1190,21 @@ func (m *Machine) planSingleTargetApply(
 	// the drain has stopped admitting.
 	resultCode := uint32(ResultIndexConflict)
 	var affectedRows int64
+	rangeCode := uint32(ResultApplied)
+	if !blocked && !m.routeGate.Draining() && len(control.Payload) != 0 {
+		// Range checks (read-span validation) decide before any mutation.
+		if rangeCode, err = m.planTransactionRangeChecks(
+			command, control.Payload, snapshot, relationSnapshots,
+		); err != nil {
+			return transactionCommandPlan{}, fmt.Errorf("%w: range check", err)
+		}
+	}
 	if blocked {
 		resultCode = ResultIntentBusy
 	} else if m.routeGate.Draining() {
 		plan.drainVote = true
+	} else if rangeCode != ResultApplied {
+		resultCode = rangeCode
 	} else {
 		changes, spans, digest, rows, code, planErr := m.planStoredTransactionMutations(
 			command, payloads, plan.command.dataChainDigest, relationSnapshots, scratch,
@@ -1220,8 +1231,11 @@ func (m *Machine) planSingleTargetApply(
 		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
 		BeginWall:   max(existing.BeginWall, control.BeginWall),
 		PayloadKind: control.PayloadKind, PayloadDigest: control.Target.MutationDigest,
-		PayloadBytes: transactionCanonicalRelationBytes(command),
-		PayloadCount: uint64(command.MutationCount()), PayloadRelationCount: uint16(command.RelationCount()),
+		// Range checks count as payload, so a check-only command has a
+		// nonzero payload like any other target.
+		PayloadBytes:                transactionCanonicalRelationBytes(command) + uint64(len(control.Payload)),
+		PayloadCount:                uint64(command.MutationCount()) + uint64(rangeCheckCount(control.Payload)),
+		PayloadRelationCount:        transactionPayloadRelationCount(command, control.Payload),
 		CoordinatorGroup:            replication.ID128(control.Target.CoordinatorGroup),
 		CoordinatorShardIncarnation: replication.ID128(control.Target.CoordinatorShardIncarnation),
 		CoordinatorAllocation:       control.Target.CoordinatorAllocation,
@@ -1319,7 +1333,7 @@ relationLoop:
 			if !fresh {
 				continue
 			}
-			if raw, found, err := snapshot.appendRaw(nil, intentKey[:]); err != nil {
+			if raw, found, err := snapshot.appendRaw(nil, intentKey.slice()); err != nil {
 				return transactionCommandPlan{}, err
 			} else if found {
 				intent, openErr := OpenTransactionIntentForKey(raw, batch.Relation, view.Key)
@@ -1332,7 +1346,7 @@ relationLoop:
 				}
 				return transactionCommandPlan{}, ErrTransactionStateCorrupt
 			}
-			if err := intents.put(&plan, intentKey[:], control.ID, batch.Relation, view.Key); err != nil {
+			if err := intents.put(&plan, intentKey.slice(), control.ID, batch.Relation, view.Key); err != nil {
 				return transactionCommandPlan{}, err
 			}
 			intentBytes, _ := TransactionIntentResidentBytes(len(view.Key))
@@ -1659,7 +1673,8 @@ func lookupTransactionIntentOwner(
 	relation replication.RelationID,
 	key []byte,
 ) (distributedtxn.ID, bool, error) {
-	storageKey, err := TransactionIntentStorageKey(relation, key)
+	var keyBuf [maxTransactionIntentKeyBytes]byte
+	storageKey, err := AppendTransactionIntentStorageKey(keyBuf[:0], relation, key)
 	if err != nil {
 		return distributedtxn.ID{}, false, err
 	}

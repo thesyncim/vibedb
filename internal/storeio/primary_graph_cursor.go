@@ -117,6 +117,27 @@ func InitPrimaryGraphCursor(
 	return nil
 }
 
+// InitPrimaryGraphCursorLeafAt initializes an unbounded cursor at the first
+// row of the leaf that holds seek, or of the first leaf when seek is empty.
+// Rows of that leaf below seek are still visited, so an overlay-aware scan
+// can merge the leaf's edits from its first rank; every row at or above seek
+// lies in that leaf or a later one.
+func InitPrimaryGraphCursorLeafAt(
+	dst *PrimaryGraphCursor,
+	cache *PageCache,
+	root PageRef,
+	bounds GlobalTabletCatalogBounds,
+	leafBounds CommonPrimaryLeafBounds,
+	seek []byte,
+) error {
+	if err := InitPrimaryGraphCursor(dst, cache, root, bounds, leafBounds, seek, nil); err != nil {
+		return err
+	}
+	dst.lower = nil
+	dst.row = 0
+	return nil
+}
+
 // InitPrimaryGraphPrefixCursor is the zero-allocation prefix initializer.
 func InitPrimaryGraphPrefixCursor(
 	dst *PrimaryGraphCursor,
