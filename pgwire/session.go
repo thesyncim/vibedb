@@ -111,15 +111,18 @@ type session struct {
 	// rate is the role's shared bucket pair while either rate limit is set,
 	// and nil otherwise; see rate_limit.go.
 	// tempFileLimit caches temp_file_limit in bytes, -1 for unlimited.
-	tempFileLimit     int64
-	rate              *roleRate
-	stmtRate          int64
-	byteRate          int64
-	rateMark          int64
-	txDeadline        time.Time
-	timerIsTx         bool
-	txTimedOut        bool
-	txTimeoutReported bool
+	tempFileLimit int64
+	// resultRows and resultBytes cache vibedb.max_result_rows and
+	// vibedb.max_result_bytes, 0 for unlimited.
+	resultRows, resultBytes int64
+	rate                    *roleRate
+	stmtRate                int64
+	byteRate                int64
+	rateMark                int64
+	txDeadline              time.Time
+	timerIsTx               bool
+	txTimedOut              bool
+	txTimeoutReported       bool
 	// Activity telemetry read concurrently by pg_stat_activity under cancelMu.
 	startedAt       time.Time
 	clientAddr      string
@@ -1504,6 +1507,9 @@ func (s *session) negotiate(body []byte) error {
 		s.pushWriteLimits()
 	}
 	s.pushTempFileLimit()
+	if s.resultRows != 0 || s.resultBytes != 0 {
+		s.pushResultLimits()
+	}
 	s.bindRate()
 	if provider, ok := runtime.(BackendActiveRoleProvider); ok {
 		s.activeRoleSet = provider.ActiveRole() != ""

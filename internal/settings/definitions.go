@@ -101,6 +101,15 @@ var definitions = []Setting{
 		Flags: FlagLimit, Default: "-1", Min: -1, Max: maxInt64 / 1024,
 		Category: catResourceDisk, Short: "Limits the total size of all temporary files used by each statement (-1 is unlimited)."},
 
+	// Results. A streamed result is never limited; these bound a result the
+	// server must materialize before sending it.
+	{Name: MaxResultRows, Kind: KindInt, Context: ContextUser,
+		Flags: FlagLimit, Default: "0", Min: 0, Max: maxIntSetting,
+		Category: catResourceMem, Short: "Limits the rows of one materialized result (0 is unlimited)."},
+	{Name: MaxResultBytes, Kind: KindInt, Unit: UnitByte, Context: ContextUser,
+		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
+		Category: catResourceMem, Short: "Limits the bytes of one materialized result (0 is unlimited)."},
+
 	// Memory.
 	{Name: "work_mem", Kind: KindInt, Unit: UnitKilobyte, Context: ContextUser, Default: "64MB",
 		Min: 64, Max: maxInt64 / 1024,
@@ -163,4 +172,6 @@ const (
 	MaxStatementsPerSecond   = "vibedb.max_statements_per_second"
 	MaxBytesPerSecond        = "vibedb.max_bytes_per_second"
 	TempFileLimit            = "temp_file_limit"
+	MaxResultRows            = "vibedb.max_result_rows"
+	MaxResultBytes           = "vibedb.max_result_bytes"
 )

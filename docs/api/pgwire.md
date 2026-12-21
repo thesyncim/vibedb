@@ -440,7 +440,7 @@ without NUL. Both text and binary `numeric` preserve exact decimal values.
 | Startup read, TLS handshake or authentication reply | 10 seconds per stage |
 | Socket write | 30 seconds |
 | Message transfer after the first byte | 5 minutes, set by `MessageReadTimeout`. This also bounds each wait for `CopyData`. Expiry closes the session with `08P01`. |
-| Materialized result | 100,000 rows and 64 MiB. The cluster gateway's endpoint allows 100,000 rows and 4 MiB. |
+| Materialized result | Unlimited by default. `MaxResultRows` and `MaxResultBytes` bound it for the server, and `vibedb.max_result_rows` and `vibedb.max_result_bytes` for a session; the tighter bound applies. |
 | Intermediate storage | 64 MiB |
 | Startup packet | 10,000 bytes |
 | Message body, `DataRow` or `RowDescription` | 16 MiB each |

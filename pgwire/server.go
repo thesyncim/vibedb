@@ -56,12 +56,14 @@ const (
 
 // Safe defaults selected for zero-valued resource fields.
 const (
-	DefaultMaxConnections       = 128
-	DefaultReadTimeout          = 10 * time.Second
-	DefaultWriteTimeout         = 30 * time.Second
-	DefaultMessageReadTimeout   = 5 * time.Minute
-	DefaultMaxResultRows        = query.DefaultResultRows
-	DefaultMaxResultBytes       = query.DefaultResultBytes
+	DefaultMaxConnections     = 128
+	DefaultReadTimeout        = 10 * time.Second
+	DefaultWriteTimeout       = 30 * time.Second
+	DefaultMessageReadTimeout = 5 * time.Minute
+	// Results stream, so a materialized result is unlimited unless the
+	// server or the session's vibedb.max_result_rows/bytes bounds it.
+	DefaultMaxResultRows        = UnlimitedResults
+	DefaultMaxResultBytes       = UnlimitedResults
 	DefaultMaxIntermediateBytes = query.DefaultIntermediateBytes
 
 	// UnlimitedConnections and UnlimitedResults are explicit opt-outs from the

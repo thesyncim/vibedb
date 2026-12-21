@@ -64,6 +64,8 @@ OIDs.
 | `vibedb.max_transaction_write_bytes` | Staged key and value bytes of one transaction | `0` (unlimited) | `53400` | cluster `pgwire` |
 | `vibedb.max_statements_per_second` | Statements all sessions of the role start on one gateway | `0` (unlimited) | `53400` | `pgwire` |
 | `vibedb.max_bytes_per_second` | Protocol bytes, sent and received, of all sessions of the role on one gateway | `0` (unlimited) | `53400` | `pgwire` |
+| `vibedb.max_result_rows` | Rows of one result the server materializes before sending it. A streamed result is never limited | `0` (unlimited) | `54000` | `pgwire` |
+| `vibedb.max_result_bytes` | Cell bytes of one materialized result | `0` (unlimited) | `54000` | `pgwire` |
 | `temp_file_limit` | Live temporary run files of one statement's sorts and groupings over durable pages (`ORDER BY`, `GROUP BY`); `0` allows none | `-1` (unlimited) | `53400` | `pgwire` |
 | `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
 | `work_mem` | Logical storage for intermediate results of one statement | `64MB`, capped by the server's intermediate bound | `54000` | `pgwire` |
@@ -306,7 +308,7 @@ can produce many runs even if the final result contains few rows.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
-| Materialized result | 100,000 rows / 64 MiB (`-1` disables). A [streamed cluster result](sql.md#distributed-result-streaming) has no row or byte cap, and an autocommit cluster `SELECT` that exceeds it continues as a stream when its shape can stream | default |
+| Materialized result | Embedded query API: 100,000 rows / 64 MiB (`-1` disables). `pgwire`: unlimited unless the server's `MaxResultRows`/`MaxResultBytes` or the session's `vibedb.max_result_rows`/`vibedb.max_result_bytes` bound it. A [streamed cluster result](sql.md#distributed-result-streaming) is never limited | default |
 | Intermediate results / join pairs / heap work / exact aggregates | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
 | Recursive CTE | 1,000 iterations, 100,000 rows, 64 MiB | default |
 | Set-operation tree (`UNION`, `INTERSECT`, `EXCEPT`) | 1,000,000 rows, 64 MiB, depth 256, 4,096 nodes | default |
@@ -331,7 +333,7 @@ explains how a file-backed commit larger than one batch stays atomic.
 | `pgwire` startup / body / DataRow / Bind params | 10,000 B / 16 MiB / 16 MiB / 32,767 | hard |
 | `pgwire` statements / portals / simple batch | 1,024 each | hard |
 | `pgwire` retained prepared-input and portal bytes / idle read buffer | 16 MiB each / 64 KiB | hard |
-| `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (4 MiB result cap; no flag) | default |
+| `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (no flag) | default |
 | `pgwire` startup / write / in-flight message timeouts; idle session | 10 s / 30 s / 5 min; none unless `idle_session_timeout` is set (TCP keepalive finds a dead peer within 150 s) | default |
 
 ## Routing and gateway profiles
