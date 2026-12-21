@@ -218,8 +218,31 @@ func (c *conn) resolveConflictUpdateDocument(
 	extractKey func(doc []byte) (string, error),
 	rowActions bool,
 ) ([]byte, bool, error) {
+	return c.resolveConflictUpdateDocumentWith(
+		&c.exec, statement, tableName, existingKey, existingDoc, candidateDoc, args,
+		schema, meta, limits, tape, extractKey, rowActions,
+	)
+}
+
+// resolveConflictUpdateDocumentWith is resolveConflictUpdateDocument on a
+// caller-owned executor, for a caller whose source cursor lives in c.exec.
+func (c *conn) resolveConflictUpdateDocumentWith(
+	exec *query.Exec,
+	statement *query.DMLStatement,
+	tableName string,
+	existingKey string,
+	existingDoc []byte,
+	candidateDoc []byte,
+	args []any,
+	schema *store.Schema,
+	meta *tableMeta,
+	limits durable.Options,
+	tape *[]vibejson.IndexEntry,
+	extractKey func(doc []byte) (string, error),
+	rowActions bool,
+) ([]byte, bool, error) {
 	finalDoc, matched, err := materializeConflictUpdateWithMeta(
-		statement, &c.exec, existingDoc, candidateDoc, args,
+		statement, exec, existingDoc, candidateDoc, args,
 		limits.MaxDocumentBytes, meta, c.exprEnv(&c.seqSession),
 	)
 	if err != nil {

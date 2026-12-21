@@ -57,12 +57,14 @@ func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStateme
 		res, err = c.tx.execMutationCore(ctx, mutation, args, returning, returned, prepared)
 	}
 	if err != nil {
+		c.dropReturningStream()
 		if rollback := tx.Rollback(); rollback != nil {
 			return nil, errors.Join(err, rollback)
 		}
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
+		c.dropReturningStream()
 		return nil, err
 	}
 	return res, nil

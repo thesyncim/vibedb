@@ -1482,8 +1482,15 @@ func (t *tx) execMutationCore(
 				return nil, err
 			}
 		}
-		if !beforeStatement && t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
-			affected, err := t.streamInsertSelect(ctx, statement, args, state, prepared.insertSource)
+		if t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
+			var streamTriggers *dmlTriggers
+			if actionMeta != nil {
+				streamTriggers = &triggers
+			}
+			affected, err := t.streamInsertSelect(
+				ctx, statement, args, state, prepared.insertSource,
+				streamTriggers, actionMeta, returning, returned,
+			)
 			if err != nil {
 				return nil, err
 			}
