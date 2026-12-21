@@ -371,8 +371,12 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// existing bool padding, allocated lazily only for ext/WASM/vector ops.
 		// 1176 before PostgreSQL numeric scale: the retained decimal unit
 		// multiplies by table powers of ten and drops its exponent (-32B).
-		if got := unsafe.Sizeof(statementScalar{}); got != 1144 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1144", got)
+		// 1144 before transaction-stable now() (#982): the program gains the
+		// resolved Clock (two int64 instants, +16B), cold per-statement
+		// storage set for the synchronous execution like the sequence and
+		// catalog providers and cleared on return.
+		if got := unsafe.Sizeof(statementScalar{}); got != 1160 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1160", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -390,8 +394,11 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// pointer (#679, +4B), and cold *extEvalState pointer (#675, +4B).
 		// 604 was derived without a 32-bit run; 588 is measured on
 		// GOARCH=386 (linux/386 under emulation).
-		if got := unsafe.Sizeof(statementScalar{}); got != 588 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 588", got)
+		// 588 before transaction-stable now() (#982): the program gains the
+		// resolved Clock, two int64 instants that are 4-byte aligned on
+		// 386 (+16B, measured with the compiler's linux/386 sizes).
+		if got := unsafe.Sizeof(statementScalar{}); got != 604 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 604", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)
