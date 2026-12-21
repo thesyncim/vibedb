@@ -1,6 +1,8 @@
 package durable
 
 import (
+	"github.com/thesyncim/vibedb/internal/storeio"
+
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -73,13 +75,13 @@ func TestWriteBatchIndexReuse(t *testing.T) {
 		w.reset()
 		for i := range n {
 			binary.LittleEndian.PutUint64(k[:], uint64(i))
-			if err := w.appendRecovery(k[:], k[:], false); err != nil {
+			if err := w.appendRecovery(k[:], k[:], false, storeio.RowStamp{}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for i := range n {
 			binary.LittleEndian.PutUint64(k[:], uint64(i))
-			if err := w.appendRecovery(k[:], nil, true); err == nil {
+			if err := w.appendRecovery(k[:], nil, true, storeio.RowStamp{}); err == nil {
 				t.Fatal("duplicate accepted", n, i)
 			}
 			if binary.LittleEndian.Uint64(w.value(w.entries[i])) != uint64(i) {

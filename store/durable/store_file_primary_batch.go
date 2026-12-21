@@ -2836,7 +2836,7 @@ func (c *Table) mergePrimaryBatchLeafRows(
 			if !mutation.remove {
 				final = append(final, storeio.CommonPrimaryLeafRecord{
 					Key: mutation.key, Value: mutation.stored,
-				StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
+					StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
 				})
 				applied++
 			}
@@ -2853,7 +2853,7 @@ func (c *Table) mergePrimaryBatchLeafRows(
 			if !mutation.remove {
 				final = append(final, storeio.CommonPrimaryLeafRecord{
 					Key: mutation.key, Value: mutation.stored,
-				StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
+					StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
 				})
 				applied++
 			}
@@ -2873,7 +2873,7 @@ func (c *Table) mergePrimaryBatchLeafRows(
 			if !mutation.remove {
 				final = append(final, storeio.CommonPrimaryLeafRecord{
 					Key: mutation.key, Value: mutation.stored, Slot: base.Slot,
-				StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
+					StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
 				})
 			}
 			applied++

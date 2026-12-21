@@ -1,6 +1,8 @@
 package durable
 
 import (
+	"github.com/thesyncim/vibedb/internal/storeio"
+
 	"bytes"
 	"errors"
 	"fmt"
@@ -144,7 +146,7 @@ func TestPrimaryBatchCanonicalExpansionLimitsAndRecovery(t *testing.T) {
 			}
 			c.options.MaxBatchBytes = len(raw) + 1
 			if test == "recovery" {
-				if err := batch.appendRecovery([]byte("k"), raw, false); err != nil {
+				if err := batch.appendRecovery([]byte("k"), raw, false, storeio.RowStamp{}); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := batch.Put([]byte("k"), raw); err != nil {
