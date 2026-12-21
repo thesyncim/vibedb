@@ -128,7 +128,7 @@ func TestRowDescriptionTableOIDAndAttrNumSimpleAndTyped(t *testing.T) {
 					}
 				}
 			} else {
-				wantTypeOIDs := []int32{oidInt8, oidText, oidInt8, oidText}
+				wantTypeOIDs := []int32{oidInt4, oidText, oidInt4, oidText}
 				for i, want := range wantTypeOIDs {
 					if desc[i].oid != want {
 						t.Fatalf("typed mode col[%d] (%s) type OID = %d, want %d", i, desc[i].name, desc[i].oid, want)
@@ -377,8 +377,8 @@ func TestRowDescriptionTableOIDAndAttrNumExtendedProtocol(t *testing.T) {
 	assertRowDescOrigin(t, binDesc, 1, "holder", acctOID, ownerAttr)
 	assertRowDescOrigin(t, binDesc, 2, "projected", 0, 0)
 	assertRowDescOrigin(t, binDesc, 3, "balance", acctOID, balAttr)
-	if binDesc[0].oid != oidInt8 || binDesc[1].oid != oidText || binDesc[3].oid != oidInt8 {
-		t.Fatalf("typed binary OIDs = [%d %d %d %d], want [int8 text json int8]",
+	if binDesc[0].oid != oidInt4 || binDesc[1].oid != oidText || binDesc[3].oid != oidInt4 {
+		t.Fatalf("typed binary OIDs = [%d %d %d %d], want [int4 text json int4]",
 			binDesc[0].oid, binDesc[1].oid, binDesc[2].oid, binDesc[3].oid)
 	}
 	if binDesc[0].format != formatBinary || binDesc[1].format != formatBinary {
@@ -654,7 +654,7 @@ func TestRowDescCatalogGenerationCacheAndDDLInvalidation(t *testing.T) {
 		assertRowDescOrigin(t, desc, 0, "id", relOIDs["t1"], attrs["t1"]["id"])
 		assertRowDescOrigin(t, desc, 1, "name", relOIDs["t1"], attrs["t1"]["name"])
 		assertRowDescOrigin(t, desc, 2, "score", relOIDs["t1"], attrs["t1"]["score"])
-		if desc[0].oid != oidInt8 || desc[1].oid != oidText || desc[2].oid != oidFloat8 {
+		if desc[0].oid != oidInt4 || desc[1].oid != oidText || desc[2].oid != oidFloat8 {
 			t.Fatalf("iter %d: unexpected typed OIDs %+v", i, desc)
 		}
 	}
@@ -671,7 +671,7 @@ func TestRowDescCatalogGenerationCacheAndDDLInvalidation(t *testing.T) {
 	desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
 	assertRowDescOrigin(t, desc, 0, "id", relOIDs["t3"], attrs["t3"]["id"])
 	assertRowDescOrigin(t, desc, 1, "tag", relOIDs["t3"], attrs["t3"]["tag"])
-	if desc[0].oid != oidInt8 || desc[1].oid != oidText {
+	if desc[0].oid != oidInt4 || desc[1].oid != oidText {
 		t.Fatalf("post-CREATE TABLE typed OIDs = %+v", desc)
 	}
 	if got := tableCalls.Load(); got != 1 {
@@ -686,8 +686,8 @@ func TestRowDescCatalogGenerationCacheAndDDLInvalidation(t *testing.T) {
 	requireWireOK(t, msgs)
 	desc = decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
 	assertRowDescOrigin(t, desc, 2, "count", relOIDs["t3"], attrs["t3"]["count"])
-	if desc[2].oid != oidInt8 {
-		t.Fatalf("post-ALTER TABLE col[2] OID = %d, want oidInt8 (%d)", desc[2].oid, oidInt8)
+	if desc[2].oid != oidInt4 {
+		t.Fatalf("post-ALTER TABLE col[2] OID = %d, want oidInt4 (%d)", desc[2].oid, oidInt4)
 	}
 	if got := tableCalls.Load(); got != 1 {
 		t.Fatalf("Tables() after ALTER TABLE = %d, want 1", got)

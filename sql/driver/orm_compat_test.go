@@ -648,8 +648,8 @@ func TestPGCatalogORMIntrospectionJoins(t *testing.T) {
 	}
 	_ = rows.Close()
 
-	if c := cols["id"]; c.typ != "int8" || !c.notNull || c.ident != "a" {
-		t.Fatalf("members.id = %+v, want typ=int8 notNull=true ident=a", c)
+	if c := cols["id"]; c.typ != "int4" || !c.notNull || c.ident != "a" {
+		t.Fatalf("members.id = %+v, want typ=int4 notNull=true ident=a", c)
 	}
 	if c := cols["email"]; c.typ != "text" || !c.notNull {
 		t.Fatalf("members.email = %+v, want typ=text notNull=true", c)
@@ -657,8 +657,8 @@ func TestPGCatalogORMIntrospectionJoins(t *testing.T) {
 	if c := cols["score"]; c.typ != "float8" || !c.hasDef || c.def == "" {
 		t.Fatalf("members.score = %+v, want typ=float8 hasDef=true", c)
 	}
-	if c := cols["email_len"]; c.typ != "int8" || c.gen != "s" || !c.hasDef {
-		t.Fatalf("members.email_len = %+v, want typ=int8 gen=s hasDef=true", c)
+	if c := cols["email_len"]; c.typ != "int4" || c.gen != "s" || !c.hasDef {
+		t.Fatalf("members.email_len = %+v, want typ=int4 gen=s hasDef=true", c)
 	}
 
 	// 3. pg_index + pg_class join.

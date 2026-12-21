@@ -38,7 +38,7 @@ func TestPostgreSQLTypedResultsProjection(t *testing.T) {
 	requireWireOK(t, c.query(`SET vibedb.typed_results = on`))
 	typedMsgs := c.query(`SELECT name, qty, price, active FROM typed_items WHERE id = 'i1'`)
 	typedDesc := decodeRowDescription(t, find(t, typedMsgs, msgRowDescription).body)
-	wantOIDs := []int32{oidText, oidInt8, oidFloat8, oidBool}
+	wantOIDs := []int32{oidText, oidInt4, oidFloat8, oidBool}
 	for i, want := range wantOIDs {
 		if typedDesc[i].oid != want {
 			t.Fatalf("typed col[%d] (%s) OID = %d, want %d", i, typedDesc[i].name, typedDesc[i].oid, want)

@@ -30,6 +30,9 @@ type memoryField struct {
 	prefix []byte // quoted key and colon, including the leading separator
 	pages  []integerPage
 	text   *memoryDictionary
+	// lo and hi bound a declared integer width; a value outside defers the
+	// statement to the ordinary writer, which reports 22003.
+	lo, hi int64
 }
 
 const columnPageRows = 4096

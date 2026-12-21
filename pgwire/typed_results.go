@@ -51,6 +51,12 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 		return typeBytea, true
 	case "NUMERIC":
 		return typeNumeric, true
+	case "SMALLINT":
+		return typeInt2, true
+	case "INTEGER":
+		return typeInt4, true
+	case "BIGINT":
+		return typeInt8, true
 	case "JSONB":
 		return typeJSONB, true
 	}
@@ -891,8 +897,9 @@ func appendPGNumericBinary[S ~[]byte | ~string](dst []byte, raw S) ([]byte, erro
 
 // inferredColumnParamOID returns the PostgreSQL parameter OID advertised in
 // Describe for specialized typed columns and BOOL columns so pgx/v5 and ORMs
-// can encode Go structs/maps/[]byte/time.Time/uuid/bool directly. Plain STRING
-// and INTEGER columns return 0 to preserve schemaless compatibility.
+// can encode Go structs/maps/[]byte/time.Time/uuid/bool directly. Integer
+// columns advertise their declared width. A plain STRING column declared
+// without a SQL type returns text; other schemaless columns return 0.
 func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	switch sqlast.ClassifyTimestampSQLType(col.SQLType) {
 	case sqlast.TimestampTypeNoTZ:
@@ -921,6 +928,12 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 		return oidTime
 	case "NUMERIC":
 		return oidNumeric
+	case "SMALLINT":
+		return oidInt2
+	case "INTEGER":
+		return oidInt4
+	case "BIGINT":
+		return oidInt8
 	}
 	if col.Types&^sqlast.TypeNull == sqlast.TypeBool {
 		return oidBool

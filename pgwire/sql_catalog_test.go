@@ -54,8 +54,8 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("flat INSERT tag = %q", got)
 	}
 	if got := decodeParameterDescription(t,
-		find(t, flat, msgParameterDesc).body); !slices.Equal(got, []int32{oidText, oidText, oidText, 0}) {
-		t.Fatalf("flat ParameterDescription = %v, want three text parameters and one unspecified scalar", got)
+		find(t, flat, msgParameterDesc).body); !slices.Equal(got, []int32{oidText, oidText, oidText, oidInt4}) {
+		t.Fatalf("flat ParameterDescription = %v, want three text parameters and one int4", got)
 	}
 
 	rows := rowsOf(t, c.query(

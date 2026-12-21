@@ -20,13 +20,6 @@ const (
 	SQLTypeInt2
 	SQLTypeInt4
 	SQLTypeInt8
-	// SQLTypeInteger is the engine's declared INTEGER column domain: an exact
-	// whole number of unbounded width. Every integer DDL spelling (SMALLINT,
-	// INTEGER, BIGINT, SERIAL) stores this one domain, which the wire
-	// publishes as int8 and which deliberately does not overflow. Its
-	// arithmetic is integer arithmetic (/ truncates) without a range check;
-	// mixed with a bounded integer it stays unbounded.
-	SQLTypeInteger
 	SQLTypeNumeric
 	SQLTypeFloat4
 	SQLTypeFloat8
@@ -57,12 +50,9 @@ func (t SQLType) HasExtremes() bool {
 	return true
 }
 
-// IsInteger reports int2, int4, and int8.
-func (t SQLType) IsInteger() bool { return t >= SQLTypeInt2 && t <= SQLTypeInteger }
-
-// IsBoundedInteger reports the fixed-width PostgreSQL integers whose
-// arithmetic is range checked.
-func (t SQLType) IsBoundedInteger() bool { return t >= SQLTypeInt2 && t <= SQLTypeInt8 }
+// IsInteger reports int2, int4, and int8, whose arithmetic is range
+// checked.
+func (t SQLType) IsInteger() bool { return t >= SQLTypeInt2 && t <= SQLTypeInt8 }
 
 // IsFloat reports float4 and float8.
 func (t SQLType) IsFloat() bool { return t == SQLTypeFloat4 || t == SQLTypeFloat8 }
@@ -81,8 +71,6 @@ func (t SQLType) String() string {
 		return "integer"
 	case SQLTypeInt8:
 		return "bigint"
-	case SQLTypeInteger:
-		return "integer"
 	case SQLTypeNumeric:
 		return "numeric"
 	case SQLTypeFloat4:
@@ -195,8 +183,7 @@ func CastType(target ScalarCastTarget, hint ScalarCastHint) SQLType {
 
 // ArithmeticType resolves the result type of + - * / % over two numeric
 // operand types with PostgreSQL's operator catalog: two integers use the
-// wider integer operator (int2 op int2 is int2, any int8 makes int8, and the
-// unbounded INTEGER column domain absorbs every bounded width);
+// wider integer operator (int2 op int2 is int2, any int8 makes int8);
 // integer with numeric is numeric; anything with a float is float8 (float4
 // with float4 stays float4). An unknown operand makes the result unknown, so
 // schemaless values keep exact-decimal semantics.
@@ -225,8 +212,7 @@ func NegateType(operand SQLType) SQLType {
 }
 
 // AggregateType is the result type of a reduction over an argument of the
-// given type, from pg_aggregate: COUNT is int8; SUM over int2/int4 is int8
-// (over the unbounded INTEGER domain it stays that domain),
+// given type, from pg_aggregate: COUNT is int8; SUM over int2/int4 is int8,
 // over int8 or numeric is numeric, over a float is float8 (float4 stays
 // float4); AVG over any integer or numeric is numeric and over a float is
 // float8; MIN and MAX keep the argument type.
@@ -238,9 +224,6 @@ func AggregateType(agg AggKind, arg SQLType) SQLType {
 		switch arg {
 		case SQLTypeInt2, SQLTypeInt4:
 			return SQLTypeInt8
-		case SQLTypeInteger:
-			// The unbounded integer domain sums exactly without leaving it.
-			return SQLTypeInteger
 		case SQLTypeInt8, SQLTypeNumeric:
 			return SQLTypeNumeric
 		case SQLTypeFloat4, SQLTypeFloat8:

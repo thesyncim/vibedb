@@ -153,7 +153,7 @@ func TestIntegerExpressionColumnTypes(t *testing.T) {
 	for _, ct := range types {
 		got = append(got, ct.DatabaseTypeName())
 	}
-	if want := "INTEGER BIGINT NUMERIC SMALLINT"; strings.Join(got, " ") != want {
+	if want := "INTEGER INTEGER NUMERIC SMALLINT"; strings.Join(got, " ") != want {
 		t.Fatalf("column types = %v, want %s", got, want)
 	}
 	if !rows.Next() {

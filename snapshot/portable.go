@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -101,7 +102,7 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 	var pk string
 	lookup := map[string]string{}
 	for _, c := range t.Columns {
-		if !strings.HasPrefix(c.Path, "/") || strings.ContainsAny(c.Path[1:], "/~") || c.GeneratedExpr != "" || c.Identity != "" || c.DefaultSQL != "" || c.IdentitySequence != "" || c.Serial || c.SQLType != "" {
+		if !strings.HasPrefix(c.Path, "/") || strings.ContainsAny(c.Path[1:], "/~") || c.GeneratedExpr != "" || c.Identity != "" || c.DefaultSQL != "" || c.IdentitySequence != "" || c.Serial || !portableSQLType(c) {
 			return fmt.Errorf("unsupported portable column %q", c.Path)
 		}
 		name := c.Path[1:]
@@ -114,7 +115,12 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 		case sql.TypeString:
 			def += "TEXT"
 		case sql.TypeInteger:
+			// The declared width (SMALLINT, INTEGER, BIGINT); an integer
+			// column with no SQL width is bigint.
 			def += "BIGINT"
+			if c.SQLType != "" {
+				def = quoted + " " + c.SQLType
+			}
 		case sql.TypeBool:
 			def += "BOOLEAN"
 		case sql.TypeNumber:
@@ -231,4 +237,16 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 			return nil
 		}
 	}
+}
+
+// portableSQLType reports whether a column's SQL type survives the portable
+// copy: none, or an integer width over an integer column.
+func portableSQLType(c driver.ColumnInfo) bool {
+	switch c.SQLType {
+	case "":
+		return true
+	case "SMALLINT", "INTEGER", "BIGINT":
+		return c.Types&^sql.TypeNull == sql.TypeInteger
+	}
+	return false
 }

@@ -29,7 +29,7 @@ func TestPostgreSQLMinMaxResultTypes(t *testing.T) {
 	msgs := c.query(q)
 	desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
 	want := []int32{oidText, oidTimestamp, oidTimestamptz, oidDate, oidTime, oidTimetz,
-		oidInterval, oidInterval, oidNumeric, oidFloat8, oidInt8}
+		oidInterval, oidInterval, oidNumeric, oidFloat8, oidInt4}
 	wantText := []string{"B", "2024-01-02 03:04:05.5", "2024-01-02 03:04:05+00", "2023-12-31",
 		"23:59:59.25", "10:00:00+02", "1 day 02:00:00", "-10 mons +3 days 04:05:06.5", "1.5", "1.5", "9"}
 	rows := rowsOf(t, msgs)
