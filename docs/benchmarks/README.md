@@ -1144,8 +1144,28 @@ buffer, up to 64 KiB of staged images and three batches capped at
 drops decoded key arenas above 128 KiB. At most eight idle workspaces
 survive across tables.
 
-For up to eight leaves with unchanged routing boundaries and bucket
-order, the writer can update the resident router after durable admission.
-It checks again for readers under the publication fence. A pinned snapshot
-keeps its original router while the writer publishes a copy. Larger
-rewrites and changes to the routing layout can also allocate.
+The first version of the router optimization used in the measurements
+above handled up to eight leaves. The writer now validates the complete
+tablet, up to 4,096 leaves, using one bucket lookup and consecutive tree
+positions. If the bucket order and boundaries match, it updates changed
+references after durable admission. It checks again for readers under
+the publication fence. A pinned snapshot keeps the original router while
+the writer publishes a copy. Layout changes and larger staging buffers
+can still allocate.
+
+### Resident tablet routing
+
+Run `go test ./internal/storeio -run '^$' -bench '^BenchmarkResidentTabletUpdates$' -benchmem -count 3 -benchtime=200ms`.
+Each iteration changes one reference in the middle of a tablet. The
+timer includes validation and publication. It excludes page encoding,
+storage, and snapshot acquisition. Medians on the same M4 Max follow.
+
+| Leaves | Time per update | Heap per update |
+| ---: | ---: | ---: |
+| 1 | 227 ns | 0 B |
+| 8 | 470 ns | 0 B |
+| 129 | 3.88 µs | 0 B |
+| 4,096 | 160 µs | 0 B |
+
+Validation still visits every leaf. Publication visits only the range
+from the first changed reference through the last.

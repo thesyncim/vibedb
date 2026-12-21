@@ -939,10 +939,11 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		c.primaryMacroSplitRequired.Add(1)
 		return ErrPrimaryMacroSplitRequired
 	}
-	var updates [8]storeio.ResidentPrimaryRoute
-	router := c.primaryRouter.Load()
-	reuse := !isLocalized && macro == nil && routerScratch != nil && !c.anyActiveReaders() &&
-		router.PrepareTabletUpdates(tabletID, finalLeaves, generation, updates[:])
+	var updates storeio.TabletUpdates
+	var reuse bool
+	if !isLocalized && macro == nil && routerScratch != nil && !c.anyActiveReaders() {
+		updates, reuse = c.primaryRouter.Load().PrepareTabletUpdates(tabletID, finalLeaves, generation)
+	}
 	if !isLocalized && !reuse {
 		tablets := []storeio.ResidentPrimaryTabletReplacement{{
 			TabletID: tabletID,
@@ -1377,7 +1378,7 @@ stageStructuralExactAndState:
 	// A reader may have acquired the previous root during staging.
 	if reuse && !retiring {
 		reuse = false
-		nextRouter, err = router.ReplaceTablets(tabletID, []storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: finalLeaves}}, generation)
+		nextRouter, err = c.primaryRouter.Load().ReplaceTablets(tabletID, []storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: finalLeaves}}, generation)
 		if err != nil {
 			c.endReaderFence()
 			c.snapshotGate.Unlock()
@@ -1414,9 +1415,7 @@ stageStructuralExactAndState:
 	}
 	c.pageValidator.update(nextState)
 	if reuse {
-		for i, leaf := range finalLeaves {
-			router.UpdateLeaf(updates[i], leaf.Ref, generation)
-		}
+		updates.Publish()
 	} else if nextRouter != nil {
 		c.primaryRouter.Store(nextRouter)
 	}

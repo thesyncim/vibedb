@@ -397,34 +397,68 @@ func (r *ResidentPrimaryRouter) Generation() uint64 {
 	return r.generation.Load()
 }
 
-// PrepareTabletUpdates verifies that leaves cover the exact resident
-// tablet in rank order, with every bucket and routing boundary unchanged.
-// A serialized writer may then use UpdateLeaf for each handle after durable
-// admission, while readers are fenced. A false result requires path copying.
-func (r *ResidentPrimaryRouter) PrepareTabletUpdates(tablet uint32, leaves []SegmentedTabletRouterLeaf, generation uint64, dst []ResidentPrimaryRoute) bool {
-	if r == nil || r.tree == nil || r.buckets == nil || len(leaves) == 0 || len(dst) < len(leaves) || generation >= 1<<48 || len(leaves[0].Fence) != 0 {
-		return false
+// TabletUpdates borrows the caller's leaves until publication. The serialized
+// writer keeps the tree and leaf descriptors stable across durable admission.
+type TabletUpdates struct {
+	router     *ResidentPrimaryRouter
+	leaves     []SegmentedTabletRouterLeaf
+	generation uint64
+	start      int
+}
+
+// PrepareTabletUpdates validates the complete tablet before any cell changes.
+// Only the first bucket needs a radix lookup. Consecutive ranks must match
+// all remaining buckets and local floors, including across tree blocks.
+func (r *ResidentPrimaryRouter) PrepareTabletUpdates(tablet uint32, leaves []SegmentedTabletRouterLeaf, generation uint64) (TabletUpdates, bool) {
+	if r == nil || r.tree == nil || r.buckets == nil || len(leaves) == 0 || generation <= r.Generation() || generation >= 1<<48 || len(leaves[0].Fence) != 0 {
+		return TabletUpdates{}, false
 	}
 	locals, ok := r.buckets.tabletLocals(tablet)
 	if !ok || residentTabletLocalCount(locals) != len(leaves) {
-		return false
+		return TabletUpdates{}, false
 	}
+	var start int
+	firstChange, end := 0, 0
 	for i, leaf := range leaves {
 		bucket, made := MakeTabletLocalIdentityBucket(tablet, uint32(leaf.LocalID))
 		if !made || segmentedTabletRouterValidateLeafRef(leaf.Ref, BucketID(bucket), PagePrimaryLeaf, generation) != nil {
-			return false
+			return TabletUpdates{}, false
 		}
-		route, floor, found := r.ResolveBucketFloor(BucketID(bucket))
-		if !found || !r.CanUpdateLeaf(route, leaf.Ref, generation) {
-			return false
+		if i == 0 {
+			first, found := r.ResolveBucketID(BucketID(bucket))
+			if !found {
+				return TabletUpdates{}, false
+			}
+			start = int(first.rank)
 		}
-		// The first local fence is empty even for a nonempty global floor.
-		if i > 0 && (route.rank != dst[i-1].rank+1 || !bytes.Equal(leaf.Fence, floor)) {
-			return false
+		entry, found := r.tree.at(start + i)
+		if !found || (i > 0 && !bytes.Equal(leaf.Fence, entry.fence)) {
+			return TabletUpdates{}, false
 		}
-		dst[i] = route
+		route, valid := residentCellRoute(entry, start+i, 0)
+		if !valid || route.Bucket != BucketID(bucket) || route.Ref.LogicalID != leaf.Ref.LogicalID {
+			return TabletUpdates{}, false
+		}
+		if route.Ref != leaf.Ref {
+			if end == 0 {
+				firstChange = i
+			}
+			end = i + 1
+		}
 	}
-	return true
+	return TabletUpdates{router: r, leaves: leaves[firstChange:end], generation: generation, start: start + firstChange}, true
+}
+
+// Publish installs a validated tablet after admission with readers fenced.
+// Preserve the cache hints of untouched leaves. Advance the generation once.
+func (u TabletUpdates) Publish() {
+	for i, leaf := range u.leaves {
+		route, _ := u.router.RouteAtRank(u.start + i)
+		if route.Ref != leaf.Ref {
+			route.installLeaf(leaf.Ref)
+		}
+	}
+	u.router.generation.Store(u.generation)
 }
 
 // CanUpdateLeaf validates one serialized-writer, non-structural handle update
@@ -440,21 +474,13 @@ func (r *ResidentPrimaryRouter) CanUpdateLeaf(
 		next.Generation > generation {
 		return false
 	}
-	if route.cell != nil {
-		entry, member := r.tree.at(int(route.rank))
-		if !member || entry.cell != route.cell {
-			return false
-		}
-		current, ok := residentCellRoute(entry, int(route.rank), route.Hash)
-		return ok && current.Ref == route.Ref && current.Bucket == route.Bucket && next.LogicalID == route.Ref.LogicalID
+
+	entry, member := r.tree.at(int(route.rank))
+	if !member || entry.cell != route.cell {
+		return false
 	}
-	at := int(route.rank) * residentPrimaryRouterWords
-	meta := atomic.LoadUint64(&r.rows[at+3])
-	bucket := BucketID(uint32(meta >> 32))
-	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
-	return ok && bucket == route.Bucket &&
-		logicalID == route.Ref.LogicalID &&
-		next.LogicalID == logicalID
+	current, ok := residentCellRoute(entry, int(route.rank), route.Hash)
+	return ok && current.Ref == route.Ref && current.Bucket == route.Bucket && next.LogicalID == route.Ref.LogicalID
 }
 
 // UpdateLeaf installs one already-validated COW handle and advances the
@@ -468,26 +494,18 @@ func (r *ResidentPrimaryRouter) UpdateLeaf(
 	if r == nil || route.cell == nil {
 		return
 	}
-	if route.cell != nil {
-		meta := uint64(next.Length) | uint64(uint32(route.Bucket))<<32
-		route.cell.seq.Add(1)
-		route.cell.offset.Store(next.Offset)
-		route.cell.generation.Store(next.Generation)
-		route.cell.meta.Store(meta)
-		route.cell.seq.Add(1)
-		route.cell.hint.packed.Store(0)
-		r.generation.Store(generation)
-		return
-	}
-	at := int(route.rank) * residentPrimaryRouterWords
-	meta := uint64(next.Length) | uint64(uint32(route.Bucket))<<32
-	r.version.Add(1)
-	atomic.StoreUint64(&r.rows[at+1], next.Offset)
-	atomic.StoreUint64(&r.rows[at+2], next.Generation)
-	atomic.StoreUint64(&r.rows[at+3], meta)
+	route.installLeaf(next)
 	r.generation.Store(generation)
-	r.version.Add(1)
-	r.hints[route.rank].packed.Store(0)
+}
+
+func (route ResidentPrimaryRoute) installLeaf(next PageRef) {
+	meta := uint64(next.Length) | uint64(uint32(route.Bucket))<<32
+	route.cell.seq.Add(1)
+	route.cell.offset.Store(next.Offset)
+	route.cell.generation.Store(next.Generation)
+	route.cell.meta.Store(meta)
+	route.cell.seq.Add(1)
+	route.cell.hint.packed.Store(0)
 }
 
 // SplitLeaf path-copies the affected routing block and its ancestors. It does

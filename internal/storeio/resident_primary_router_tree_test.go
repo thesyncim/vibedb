@@ -85,18 +85,22 @@ func TestResidentPrimaryRouterReplaceTabletsRejectsFloorMoveAndExistingTablet(t 
 
 func TestResidentPrimaryRouterPrepareTabletUpdates(t *testing.T) {
 	r := residentPrimaryRouterGenerationTestFixture(t)
-	var routes [3]ResidentPrimaryRoute
+
 	var leaves [3]SegmentedTabletRouterLeaf
 	for i := range leaves {
 		old, _ := r.RouteAtRank(i)
 		leaves[i] = SegmentedTabletRouterLeaf{LocalID: uint16(old.Bucket), Fence: r.fence(i), Ref: old.Ref}
 		leaves[i].Ref.Generation = 101
 	}
-	if !r.PrepareTabletUpdates(0, leaves[:], 101, routes[:]) {
+	updates, ok := r.PrepareTabletUpdates(0, leaves[:], 101)
+	if !ok {
 		t.Fatal("unchanged boundaries rejected")
 	}
-	if r.PrepareTabletUpdates(0, leaves[:2], 101, routes[:]) || r.PrepareTabletUpdates(0, leaves[:], 101, routes[:2]) || r.PrepareTabletUpdates(0, leaves[:], 100, routes[:]) {
-		t.Fatal("partial or stale update accepted")
+	if _, ok := r.PrepareTabletUpdates(0, leaves[:2], 101); ok {
+		t.Fatal("partial tablet accepted")
+	}
+	if _, ok := r.PrepareTabletUpdates(0, leaves[:], 100); ok {
+		t.Fatal("stale update accepted")
 	}
 	for _, change := range []func(*[3]SegmentedTabletRouterLeaf){
 		func(l *[3]SegmentedTabletRouterLeaf) { l[1].Fence = []byte("n") },
@@ -106,11 +110,113 @@ func TestResidentPrimaryRouterPrepareTabletUpdates(t *testing.T) {
 	} {
 		bad := leaves
 		change(&bad)
-		if r.PrepareTabletUpdates(0, bad[:], 101, routes[:]) {
+		if _, ok := r.PrepareTabletUpdates(0, bad[:], 101); ok {
 			t.Fatal("invalid update accepted")
 		}
 	}
 	if r.Generation() != 100 {
 		t.Fatal("preflight changed visible generation")
+	}
+	updates.Publish()
+	for i, l := range leaves {
+		got, ok := r.RouteAtRank(i)
+		if !ok || got.Ref != l.Ref || r.Generation() != 101 {
+			t.Fatalf("bad publication at %d", i)
+		}
+	}
+}
+
+func wideTabletUpdates(t testing.TB, count int) (*ResidentPrimaryRouter, []SegmentedTabletRouterLeaf) {
+	t.Helper()
+	entries := make([]residentRouteEntry, count+2)
+	leaves := make([]SegmentedTabletRouterLeaf, count)
+	for i := range entries {
+		tablet, local := uint32(1), uint32(i-1)
+		if i == 0 {
+			tablet, local = 0, 0
+		} else if i > count {
+			tablet, local = 2, 0
+		}
+		raw, ok := MakeTabletLocalIdentityBucket(tablet, local)
+		if !ok {
+			t.Fatal("bucket")
+		}
+		bucket := BucketID(raw)
+		id, _ := CommonPrimaryLeafLogicalID(bucket)
+		var fence []byte
+		if i > 0 {
+			fence = []byte(fmt.Sprintf("%08d", i))
+		}
+		ref := PageRef{Offset: uint64(i+1) * 4096, LogicalID: id, Generation: 1, Length: 4096, Kind: PagePrimaryLeaf}
+		entries[i] = newResidentRouteEntry(fence, ref, bucket)
+		if tablet == 1 {
+			if i == 1 {
+				fence = nil
+			}
+			leaves[i-1] = SegmentedTabletRouterLeaf{LocalID: uint16(local), Fence: fence, Ref: ref}
+		}
+	}
+	index, err := residentBucketBuild(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ResidentPrimaryRouter{tree: buildResidentRouteTree(entries), buckets: index}
+	r.generation.Store(1)
+	r.refreshTreeFloor()
+	return r, leaves
+}
+
+func TestResidentPrimaryRouterWideTabletUpdates(t *testing.T) {
+	r, leaves := wideTabletUpdates(t, TabletLocalIdentityLocalCount)
+	for _, i := range []int{residentRouteBlockSize - 2, residentRouteBlockSize - 1, len(leaves) - 1} {
+		leaves[i].Ref.Generation = 2
+	}
+	last := len(leaves) - 1
+	leaves[last].LocalID = 0
+	if _, ok := r.PrepareTabletUpdates(1, leaves, 2); ok {
+		t.Fatal("accepted duplicate in final block")
+	}
+	leaves[last].LocalID = uint16(last)
+	if n := testing.AllocsPerRun(10, func() {
+		gen := r.Generation() + 1
+		leaves[last].Ref.Generation = gen
+		u, ok := r.PrepareTabletUpdates(1, leaves, gen)
+		if !ok {
+			t.Fatal("rejected full tablet")
+		}
+		u.Publish()
+	}); n != 0 {
+		t.Fatalf("allocations %v", n)
+	}
+	for i := range r.Len() {
+		route, ok := r.RouteAtRank(i)
+		if !ok {
+			t.Fatal(i)
+		}
+		if i == 0 || i == r.Len()-1 {
+			if route.Ref.Generation != 1 {
+				t.Fatal("neighbor modified")
+			}
+		} else if route.Ref != leaves[i-1].Ref {
+			t.Fatal(i)
+		}
+	}
+}
+
+func BenchmarkResidentTabletUpdates(b *testing.B) {
+	for _, count := range []int{1, 8, 129, TabletLocalIdentityLocalCount} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			r, leaves := wideTabletUpdates(b, count)
+			b.ReportAllocs()
+			for b.Loop() {
+				gen := r.Generation() + 1
+				leaves[count/2].Ref.Generation = gen
+				u, ok := r.PrepareTabletUpdates(1, leaves, gen)
+				if !ok {
+					b.Fatal("prepare")
+				}
+				u.Publish()
+			}
+		})
 	}
 }
