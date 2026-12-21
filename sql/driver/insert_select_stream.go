@@ -221,12 +221,12 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	}
 	s.row++
 	document, err := applyColumnDefaultsAndIdentity(
-		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, &c.seqSession,
+		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(&c.seqSession),
 	)
 	if err != nil {
 		return err
 	}
-	if err := validateAfterBeforeRow(s.meta, document); err != nil {
+	if err := validateAfterBeforeRow(s.meta, document, c.sqlClock()); err != nil {
 		return err
 	}
 	s.budget.used = 0
