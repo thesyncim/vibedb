@@ -38,9 +38,9 @@ const (
 		MaxManifestSegmentSequenceBytes + replicatedCommandChecksumBytes
 	// MaxSingleTargetControlBytes is the exact maximum control body for
 	// the one-proposal single-group apply lane: fixed header, the complete
-	// bounded scope set, no copied mutation payload, and the checksum. Callers
-	// can reserve this small buffer once instead of provisioning the manifest
-	// coordinator's nearly-1-MiB command bound.
+	// bounded scope set, no copied mutation payload or range checks, and the
+	// checksum. Callers can reserve this small buffer once instead of
+	// provisioning the manifest coordinator's nearly-1-MiB command bound.
 	MaxSingleTargetControlBytes = replicatedCommandHeaderBytes +
 		MaxIntentScopes*8 + replicatedCommandChecksumBytes
 )
@@ -960,8 +960,14 @@ func validateReplicatedPayload(
 			return err
 		}
 	case ReplicatedPayloadTargetStage:
+		// Only a single-target apply carries a payload: its range checks.
 		if len(payload) != 0 {
-			return ErrCorrupt
+			if operation != ReplicatedApplySingleTarget {
+				return ErrCorrupt
+			}
+			if _, err := OpenRangeChecks(payload); err != nil {
+				return err
+			}
 		}
 	case ReplicatedPayloadRetirement:
 		if operation != ReplicatedRetireCoordinator {
@@ -1022,8 +1028,10 @@ func replicatedCommandShapeWithinBound(command ReplicatedCommand) bool {
 		return scopeBytes == 0 && len(command.Payload) <= MaxManifestSegmentSequenceBytes
 	case ReplicatedBeginInteractiveCoordinator:
 		return scopeBytes == 0 && len(command.Payload) <= MaxInteractiveCoordinatorRecordBytes
+	case ReplicatedApplySingleTarget:
+		return scopeBytes <= MaxIntentScopes*8 && len(command.Payload) <= MaxRangeCheckPayloadBytes
 	case ReplicatedBeginPrepareCoordinator, ReplicatedStagePrepareTarget,
-		ReplicatedStagePrepareTargetPage, ReplicatedApplySingleTarget:
+		ReplicatedStagePrepareTargetPage:
 		return scopeBytes <= MaxIntentScopes*8
 	default:
 		return scopeBytes == 0

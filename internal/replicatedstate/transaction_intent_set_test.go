@@ -17,7 +17,7 @@ func TestTransactionIntentSet(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
-	if err := s.put(&plan, k[:], distributedtxn.ID{1}, 1, raw); err != nil {
+	if err := s.put(&plan, k.slice(), distributedtxn.ID{1}, 1, raw); err != nil {
 		t.Fatal(err)
 	}
 	for range replication.MaxMutations - 1 {
@@ -136,7 +136,7 @@ func BenchmarkTransactionIntentWorkspace(b *testing.B) {
 					if err != nil || !ok {
 						b.Fatal(err)
 					}
-					if err = index.put(&plan, k[:], distributedtxn.ID{1}, 1, raw); err != nil {
+					if err = index.put(&plan, k.slice(), distributedtxn.ID{1}, 1, raw); err != nil {
 						b.Fatal(err)
 					}
 				} else if _, err := index.remove(&plan, 1, raw); err != nil {

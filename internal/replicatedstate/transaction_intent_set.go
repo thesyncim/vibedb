@@ -109,12 +109,22 @@ func (p *transactionCommandPlan) intentRows(count, relations int) intentPlanner 
 	return intentPlanner{index: intentIndex{seed: maphash.MakeSeed(), slots: w.slots}, left: count, workspace: w}
 }
 
-func (p *intentPlanner) reserve(rows []transactionRowMutation, relation replication.RelationID, raw []byte) ([transactionIntentKeyBytes]byte, bool, error) {
-	key, err := TransactionIntentStorageKey(relation, raw)
+// intentKeyBuf holds one intent storage key without allocating.
+type intentKeyBuf struct {
+	b [maxTransactionIntentKeyBytes]byte
+	n int
+}
+
+func (k *intentKeyBuf) slice() []byte { return k.b[:k.n:k.n] }
+
+func (p *intentPlanner) reserve(rows []transactionRowMutation, relation replication.RelationID, raw []byte) (intentKeyBuf, bool, error) {
+	var key intentKeyBuf
+	encoded, err := AppendTransactionIntentStorageKey(key.b[:0], relation, raw)
 	if err != nil {
 		return key, false, err
 	}
-	if prior := p.index.findOrReserve(rows, key[:]); prior != nil {
+	key.n = len(encoded)
+	if prior := p.index.findOrReserve(rows, key.slice()); prior != nil {
 		if !prior.delete {
 			if _, err := OpenTransactionIntentForKey(prior.value, relation, raw); err != nil {
 				return key, false, ErrTransactionStateCorrupt
@@ -165,8 +175,8 @@ func (p *intentPlanner) remove(plan *transactionCommandPlan, relation replicatio
 	if err != nil || !fresh {
 		return 0, err
 	}
-	row := p.take(len(key))
-	copy(row, key[:])
+	row := p.take(key.n)
+	copy(row, key.slice())
 	plan.rows = append(plan.rows, transactionRowMutation{key: row, delete: true})
 	plan.delta.intentRows--
 	return TransactionIntentResidentBytes(len(raw))

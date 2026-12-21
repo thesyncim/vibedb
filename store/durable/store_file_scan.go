@@ -40,13 +40,42 @@ func (c *Table) RangeRawCurrentBuffer(
 	scratch []byte,
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
+	return c.rangeRawCurrentFrom(nil, scratch, fn)
+}
+
+// RangeFromRawCurrentBuffer is RangeRawCurrentBuffer starting at the first
+// key at or above lower. The graph seeks to the leaf that holds lower, so the
+// rows visited below lower are at most one leaf's; a callback that returns
+// an error at its upper bound stops the scan there. An empty lower scans
+// from the first key.
+func (c *Table) RangeFromRawCurrentBuffer(
+	lower, scratch []byte,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
+	if len(lower) == 0 || fn == nil {
+		return c.rangeRawCurrentFrom(nil, scratch, fn)
+	}
+	return c.rangeRawCurrentFrom(lower, scratch, func(key, value []byte) error {
+		if bytes.Compare(key, lower) < 0 {
+			return nil
+		}
+		return fn(key, value)
+	})
+}
+
+func (c *Table) rangeRawCurrentFrom(
+	lower, scratch []byte,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
 	if c == nil {
 		return scratch, ErrClosed
 	}
 	if fn == nil {
 		return scratch, nil
 	}
-	c.snapshotFullScanCalls.Add(1)
+	if len(lower) == 0 {
+		c.snapshotFullScanCalls.Add(1)
+	}
 
 	var captured primaryCurrentScanOverlayCapture
 	view, pin, rooted, err := c.capturePrimaryCurrentScan(&captured)
@@ -61,6 +90,9 @@ func (c *Table) RangeRawCurrentBuffer(
 			return scratch, snapshotErr
 		}
 		defer snapshot.Close()
+		if len(lower) != 0 {
+			return snapshot.RangeBoundsRawBuffer(lower, nil, scratch, false, fn)
+		}
 		// The current-scan entry above owns the one observable scan count.
 		return snapshot.rangeRawBuffer(scratch, fn)
 	}
@@ -87,7 +119,7 @@ func (c *Table) RangeRawCurrentBuffer(
 		}
 	}
 	defer pin.release()
-	return c.rangeRawCurrentAt(view, &captured, scratch, fn)
+	return c.rangeRawCurrentAt(view, &captured, lower, scratch, fn)
 }
 
 // primaryCurrentScanOverlayCapture mirrors the overlay's fixed open-addressed
@@ -259,14 +291,19 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	return view, primaryCurrentScanPin{lease: lease}, true, nil
 }
 
+// rangeRawCurrentAt visits the captured cut in key order. A non-empty seek
+// starts at the first row of the leaf that holds seek instead of the first
+// leaf; every overlay record of that leaf or a later one is still merged, and
+// the row-count certificate, which needs the whole table, is skipped.
 func (c *Table) rangeRawCurrentAt(
 	view fileLogicalView,
 	captured *primaryCurrentScanOverlayCapture,
+	seek []byte,
 	scratch []byte,
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
 	if c.isColumnar() {
-		return c.rangeColumnarPrimaryGraphBuffer(view.state, view.generation, nil, nil, nil, scratch, fn)
+		return c.rangeColumnarPrimaryGraphBuffer(view.state, view.generation, seek, nil, nil, scratch, fn)
 	}
 	state := view.state
 	catalogBounds := storeio.GlobalTabletCatalogBounds{
@@ -278,12 +315,13 @@ func (c *Table) rangeRawCurrentAt(
 	bounds := c.primaryLeafBounds(state)
 	var cursor storeio.PrimaryGraphCursor
 	var decoder storeio.CompactPrimaryScanDecoder
-	if err := storeio.InitPrimaryGraphCursor(
+	if err := storeio.InitPrimaryGraphCursorLeafAt(
 		&cursor, c.cache, state.root.PrimaryRoot,
-		catalogBounds, bounds, nil, nil,
+		catalogBounds, bounds, seek,
 	); err != nil {
 		return scratch, fmt.Errorf("current scan cursor: %w", err)
 	}
+	bounded := len(seek) != 0
 	defer cursor.Close()
 	if view.generation == state.root.PrimaryRoot.Generation {
 		cursor.AdoptSpliceScratch(scratch)
@@ -297,7 +335,7 @@ func (c *Table) rangeRawCurrentAt(
 				// The same count check as the overlay walk below: a row the
 				// graph holds but the root does not count, or the reverse,
 				// is corruption, not a short or long scan.
-				if drained := cursor.DrainedRows(); drained != view.documentCount {
+				if drained := cursor.DrainedRows(); !bounded && drained != view.documentCount {
 					return scratch, fmt.Errorf(
 						"%w: current scan visited %d rows, want %d",
 						storeio.ErrCommonPrimaryLeafCorrupt,
@@ -482,7 +520,7 @@ func (c *Table) rangeRawCurrentAt(
 			)
 		}
 	}
-	if visited != view.documentCount {
+	if !bounded && visited != view.documentCount {
 		return scratch, fmt.Errorf(
 			"%w: current scan visited %d rows, want %d",
 			storeio.ErrCommonPrimaryLeafCorrupt,

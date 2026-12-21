@@ -251,7 +251,7 @@ func (m *Machine) stageTargetPageRows(
 			if !fresh {
 				continue
 			}
-			raw, found, err := snapshot.appendRaw(nil, intentKey[:])
+			raw, found, err := snapshot.appendRaw(nil, intentKey.slice())
 			if err != nil {
 				return nil, 0, 0, 0, 0, 0, err
 			}
@@ -267,7 +267,7 @@ func (m *Machine) stageTargetPageRows(
 				// mutations together. Vote no rather than plan it twice.
 				return nil, 0, 0, 0, 0, m.pagedDuplicateKeyResult(batch.Relation), nil
 			}
-			if err := intents.put(plan, intentKey[:], id, batch.Relation, view.Key); err != nil {
+			if err := intents.put(plan, intentKey.slice(), id, batch.Relation, view.Key); err != nil {
 				return nil, 0, 0, 0, 0, 0, err
 			}
 			intentBytes, _ := TransactionIntentResidentBytes(len(view.Key))
