@@ -78,6 +78,7 @@ func (b *Batch) Cell(row, col int) query.Cell {
 	if uint(row) >= uint(b.rows) {
 		panic("colwire: row out of range")
 	}
+	b.materialize()
 	c := &b.cols[col]
 	if c.isNull(row) {
 		return query.NullCell()
@@ -93,6 +94,9 @@ func (b *Batch) CellOwned(row, col int, arena []byte) (query.Cell, []byte) {
 // AppendJSON appends the JSON spelling of (row, col) — byte-identical to the
 // source cell's AppendJSON — for consumers of the legacy JSON cell form.
 func (b *Batch) AppendJSON(row, col int, dst []byte) []byte {
+	if out, ok := b.appendLazyJSON(row, col, dst); ok {
+		return out
+	}
 	cell := b.Cell(row, col)
 	if text, ok := cell.Text(); ok && cell.Payload() == nil && !needsEscape(text) {
 		dst = append(dst, '"')
@@ -114,6 +118,7 @@ func needsEscape(s string) bool {
 // DecodeColumn decodes column col into dst[:Rows()] (reusing dst's capacity)
 // and returns it. Cells borrow the batch.
 func (b *Batch) DecodeColumn(col int, dst []query.Cell) []query.Cell {
+	b.materialize()
 	dst = growCells(&dst, b.rows)
 	b.cols[col].fill(dst, 0, 1, 0, b.rows)
 	return dst
@@ -128,6 +133,7 @@ const rowTile = 256
 // row-major order (cell (r, c) at r*Cols()+c), reusing dst's capacity. Cells
 // borrow the batch.
 func (b *Batch) DecodeRowMajor(dst []query.Cell) []query.Cell {
+	b.materialize()
 	n := b.rows * b.ncols
 	dst = growCells(&dst, n)
 	if b.ncols == 1 {

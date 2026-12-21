@@ -16,6 +16,7 @@ type encoder struct {
 	seed   maphash.Seed
 	seeded bool
 	tagMap [numKinds]uint8
+	js     jsonEnc // SHAPED JSON scratch (json_encode.go)
 }
 
 type encLevel struct {
@@ -524,6 +525,11 @@ func alpPickExponent(v []float64) int {
 // ---- bytes vectors ----
 
 func (e *encoder) appendBvec(dst []byte, data []byte, ends []uint32, kind uint8, depth int) []byte {
+	if kind == kindJSON && (e.force == 0 || e.force == encShaped) {
+		if out, ok := e.appendShapedJSON(dst, data, ends); ok {
+			return out
+		}
+	}
 	n := len(ends)
 	L := &e.lvl[depth]
 	lens := grow64(L.b, n)

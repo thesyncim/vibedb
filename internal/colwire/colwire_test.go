@@ -42,7 +42,7 @@ func randText(r *rand.Rand, n int) string {
 
 func generators(t testing.TB) map[string]gen {
 	q := strconv.Quote
-	return map[string]gen{
+	m := map[string]gen{
 		"const_int":   jsonGen(t, func(r *rand.Rand, row int) string { return "42" }),
 		"asc_id":      jsonGen(t, func(r *rand.Rand, row int) string { return strconv.Itoa(1000 + row) }),
 		"asc_gaps":    jsonGen(t, func(r *rand.Rand, row int) string { return strconv.Itoa(row*7 + r.IntN(3)) }),
@@ -110,6 +110,8 @@ func generators(t testing.TB) map[string]gen {
 		},
 		"all_null": jsonGen(t, func(r *rand.Rand, row int) string { return "null" }),
 	}
+	addJSONGenerators(t, m)
+	return m
 }
 
 func withNulls(g gen, frac float64) gen {

@@ -25,11 +25,18 @@
 //	cell := batch.Cell(r, c); null := batch.IsNull(r, c)
 //	json  = batch.AppendJSON(r, c, json)       // legacy JSON spelling
 //
+//	var p colwire.JSONPath              // object-member path pushdown
+//	batch.CompileJSONPath(c, keys, &p)  // once per batch
+//	val, ok := p.Append(r, val[:0])     // exact JSON of the member
+//
 // Decoded cells reproduce the source cells exactly as far as Kind and
 // AppendJSON are concerned (byte-identical JSON). NULL and missing both
 // decode to query.NullCell(). Cells BORROW memory: the input buffer for
 // uncompressed batches, and the Workspace for LZ4 batches, template strings,
-// raw-escaped strings, and exact-number cells. They stay valid while buf is
+// raw-escaped strings, exact-number cells, and SHAPED JSON documents (which
+// are reconstructed into the Workspace during ParseBatch, or on first cell
+// access with Workspace.LazyJSON; AppendJSON and JSONPath of a lazy batch
+// render straight from the leaf columns without materializing). They stay valid while buf is
 // unmodified and until ws parses another batch. DecodeRowMajorOwned and
 // CellOwned copy into a caller arena instead. A Batch is read-only after
 // ParseBatch and may be read concurrently; Builder and Workspace may not.
@@ -128,6 +135,7 @@
 //	  8 OFF32  pad8 (n+1) u32 offsets (0, nondecreasing), bytes
 //	           (decoder support; the encoder emits it only when forced:
 //	           bitpacked lengths are smaller and decode as fast)
+//	 10 SHAPED   (JSON only) see below
 //	  9 TEMPLATE (STR only)  width:u8 (1..64) mask:ceil(width/8) bytes
 //	           template:width bytes nf:u8 ivec(n)*nf
 //	           Every value is width bytes long. Bytes whose mask bit is
@@ -141,6 +149,51 @@
 //	           shared "2024-03-" prefix as literal bytes and ship day, hour,
 //	           minute, and second as small RLE/FOR fields (~1.5 B/value
 //	           instead of 20).
+//
+// # SHAPED JSON vectors
+//
+// A SHAPED vector splits every document into a skeleton and leaf values.
+// The skeleton is the document's exact bytes with each leaf value cut out
+// and replaced by a marker byte: 0x01 for one value, 0x02 for the elements
+// of an array of scalars written compactly (single commas, no whitespace
+// inside the brackets; the brackets stay in the skeleton). Leaves are
+// scalars, compact scalar arrays, and as single raw values any array with a
+// container or whitespace inside, objects nested deeper than 16 levels,
+// and root values that are not objects. Keys, punctuation, whitespace, and
+// duplicate keys stay in the skeleton, so reconstruction is byte-exact.
+// Documents with byte-identical skeletons share a shape; documents the
+// encoder cannot or would rather not shape (invalid JSON, rare shapes) use a
+// shape whose skeleton is the single byte 0x01 holding the whole document.
+//
+//	shaped := nshape:uvarint (1..min(n, 1024)) ivec(n) shape ids
+//	          shape*nshape
+//	shape  := skelLen:uvarint (<= 65536) skel  marker*m
+//	          (m = count of 0x01/0x02 bytes in skel, <= 1024; every shape
+//	          must be used by at least one document; rows = its count)
+//	marker := leafvec(rows)                     for 0x01
+//	        | ivec(rows) lens leafvec(sum lens) for 0x02 (lens >= 0)
+//	leafvec(c) := empty when c = 0, else
+//	          k:u8 (1..5) type:u8*k (strictly increasing)
+//	          [ivec(c) tags, each < k, when k > 1] sub(type_i, count_i)*k
+//	          (count_i = tags equal to i, each >= 1; leaf vectors start at
+//	          nesting level 0)
+//	sub(0 LIT, c) = ivec(c) codes: 0 null, 1 false, 2 true
+//	sub(1 INT, c) = ivec(c)                canonical int64 spelling
+//	sub(2 DEC, c) = ivec(c) ip ivec(c) fp ivec(c) s (1..18, |fp| < 10^s)
+//	                text: "-" if ip < 0 or fp < 0, |ip|, ".", |fp| zero-padded
+//	                to s digits (source -?(0|[1-9]\d*)\.\d*[1-9], <= 18 digits)
+//	sub(3 STR, c) = vec(STR, c) the bytes between the quotes (no escapes)
+//	sub(4 RAW, c) = vec(STR, c) any other value, exact bytes
+//
+// Document i is its shape's skeleton with marker j replaced by the value of
+// leaf j at the document's rank within its shape (the number of earlier
+// documents of the same shape); list elements follow the lens prefix sums.
+// Reconstructed bytes and leaf values (list elements included) are each
+// capped at 64 x the vector's encoded size + 64 KiB, and reconstructed bytes
+// of all SHAPED vectors of a batch at DecodeLimits.MaxBodyBytes. The encoder
+// emits SHAPED when it is smaller than the raw vector and, when whole-batch
+// LZ4 is likely to apply, smaller than an LZ4 estimate of the raw vector
+// (from a 16 KiB sample) or smaller after its own LZ4 pass.
 //
 // # Encoding choice
 //
@@ -163,8 +216,8 @@
 //
 // FSST or other symbol-table string compression (a large space win on free
 // text, but it forces a decode copy per string, ~20-40 ns, versus borrowing
-// in place), JSON key shredding/dictionaries for object columns (LZ4 already
-// recovers most of the key repetition on large batches), zstd (flag value 2 is
+// in place), SHAPED arrays of objects (element shapes) and leaf columns
+// shared across shapes, zstd (flag value 2 is
 // reserved), a borrowed-input Builder mode that avoids the copy into the
 // builder, and SIMD unpack kernels.
 package colwire

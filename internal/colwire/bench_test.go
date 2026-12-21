@@ -2,12 +2,14 @@ package colwire
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibejson"
 )
 
 const benchRows = 4096
@@ -82,9 +84,7 @@ func benchDatasets() []dataset {
 		}),
 		buildDataset("docs", 2, func(r *rand.Rand, i int, o []string) {
 			o[0] = strconv.Itoa(i + 1)
-			o[1] = fmt.Sprintf(`{"user":%d,"name":%q,"active":%t,"score":%d,"tags":[%q,%q],"city":%q}`,
-				r.IntN(100000), benchText(r, 6, 14), r.IntN(2) == 0, r.IntN(1000),
-				statuses[r.IntN(5)], statuses[r.IntN(5)], []string{"Lisbon", "Porto", "Berlin", "Paris"}[r.IntN(4)])
+			o[1] = jsonDocsRow(r, i)
 		}),
 		buildDataset("wide_mixed", 12, func(r *rand.Rand, i int, o []string) {
 			o[0] = strconv.Itoa(i)
@@ -240,5 +240,194 @@ func BenchmarkStringOffsets(b *testing.B) {
 				reportPerRow(b, len(buf))
 			})
 		}
+	}
+}
+
+// jsonDatasets are id + JSON document batches for BenchmarkJSON.
+func jsonDatasets() []dataset {
+	mk := func(name string, row func(*rand.Rand, int) string) dataset {
+		return buildDataset(name, 2, func(r *rand.Rand, i int, o []string) {
+			o[0] = strconv.Itoa(i + 1)
+			o[1] = row(r, i)
+		})
+	}
+	return []dataset{
+		mk("docs", jsonDocsRow),
+		mk("events", jsonEventsRow),
+		mk("heterogeneous", jsonHeteroRow),
+		mk("arrays", jsonArraysRow),
+	}
+}
+
+// BenchmarkJSON compares the raw JSON vector with the SHAPED encoding, each
+// with and without whole-batch LZ4. decode is ParseBatch + DecodeRowMajor;
+// text is ParseBatch + AppendJSON of every document; reconstruct is the
+// document reconstruction alone (what a lazy decoder would defer).
+func BenchmarkJSON(b *testing.B) {
+	lz := func(o Options) Options { o.CompressThreshold, o.MinCompressSavingPct = 1, 1; return o }
+	modes := []struct {
+		name string
+		opts Options
+	}{
+		{"raw", Options{Compression: CompressNone, forceBytesEnc: encPlain}},
+		{"raw_lz4", lz(Options{forceBytesEnc: encPlain})},
+		{"shaped", Options{Compression: CompressNone, forceBytesEnc: encShaped}},
+		{"shaped_lz4", lz(Options{forceBytesEnc: encShaped})},
+		{"auto_lz4", lz(Options{})},
+	}
+	for _, d := range jsonDatasets() {
+		for _, mode := range modes {
+			var bld Builder
+			encode := func(dst []byte) []byte {
+				bld.Reset(d.cols)
+				for r := 0; r < benchRows; r++ {
+					bld.AppendRow(d.cells[r*d.cols : (r+1)*d.cols])
+				}
+				out, err := bld.AppendBatch(dst, mode.opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				return out
+			}
+			buf := encode(nil)
+			b.Run(d.name+"/"+mode.name+"/encode", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					buf = encode(buf[:0])
+				}
+				reportPerRow(b, len(buf))
+			})
+			b.Run(d.name+"/"+mode.name+"/decode", func(b *testing.B) {
+				var ws Workspace
+				var dst []query.Cell
+				b.ReportAllocs()
+				for b.Loop() {
+					bt, err := ParseBatch(buf, &ws)
+					if err != nil {
+						b.Fatal(err)
+					}
+					dst = bt.DecodeRowMajor(dst)
+				}
+				reportPerRow(b, len(buf))
+			})
+			b.Run(d.name+"/"+mode.name+"/text", func(b *testing.B) {
+				var ws Workspace
+				var out []byte
+				b.ReportAllocs()
+				for b.Loop() {
+					bt, err := ParseBatch(buf, &ws)
+					if err != nil {
+						b.Fatal(err)
+					}
+					out = out[:0]
+					for r := 0; r < benchRows; r++ {
+						out = bt.AppendJSON(r, 1, out)
+					}
+				}
+				reportPerRow(b, len(buf))
+			})
+			if mode.name == "raw" || mode.name == "shaped" {
+				b.Run(d.name+"/"+mode.name+"/path", func(b *testing.B) {
+					var ws Workspace
+					bt, _ := ParseBatch(buf, &ws)
+					keys := []string{map[string]string{"docs": "user", "events": "user_id", "heterogeneous": "kind", "arrays": "id"}[d.name]}
+					var p JSONPath
+					var out []byte
+					for b.Loop() {
+						bt.CompileJSONPath(1, keys, &p)
+						for r := 0; r < benchRows; r++ {
+							out, _ = p.Append(r, out[:0])
+						}
+					}
+					reportPerRow(b, len(buf))
+				})
+			}
+			if mode.name == "shaped" || mode.name == "shaped_lz4" {
+				b.Run(d.name+"/"+mode.name+"/text_lazy", func(b *testing.B) {
+					ws := Workspace{LazyJSON: true}
+					var out []byte
+					b.ReportAllocs()
+					for b.Loop() {
+						bt, err := ParseBatch(buf, &ws)
+						if err != nil {
+							b.Fatal(err)
+						}
+						out = out[:0]
+						for r := 0; r < benchRows; r++ {
+							out = bt.AppendJSON(r, 1, out)
+						}
+					}
+					reportPerRow(b, len(buf))
+				})
+			}
+			if mode.name == "shaped" {
+				b.Run(d.name+"/"+mode.name+"/parse_lazy", func(b *testing.B) {
+					ws := Workspace{LazyJSON: true}
+					b.ReportAllocs()
+					for b.Loop() {
+						if _, err := ParseBatch(buf, &ws); err != nil {
+							b.Fatal(err)
+						}
+					}
+					reportPerRow(b, len(buf))
+				})
+				b.Run(d.name+"/"+mode.name+"/reconstruct", func(b *testing.B) {
+					var ws Workspace
+					bt, err := ParseBatch(buf, &ws)
+					if err != nil {
+						b.Fatal(err)
+					}
+					v := &bt.cols[1].child[0]
+					sc := v.shaped
+					for b.Loop() {
+						if err := sc.reconstruct(v, benchRows, 1<<30, 0); err != nil {
+							b.Fatal(err)
+						}
+					}
+					reportPerRow(b, len(buf))
+				})
+			}
+		}
+		// Parse-only references over the same documents.
+		docs := make([][]byte, benchRows)
+		total := 0
+		for r := range docs {
+			docs[r] = d.cells[r*d.cols+1].Payload()
+			total += len(docs[r])
+		}
+		b.Run(d.name+"/ref/encoding_json_valid", func(b *testing.B) {
+			for b.Loop() {
+				for _, doc := range docs {
+					json.Valid(doc)
+				}
+			}
+			reportPerRow(b, total)
+		})
+		b.Run(d.name+"/ref/vibejson_valid", func(b *testing.B) {
+			for b.Loop() {
+				for _, doc := range docs {
+					vibejson.Valid(doc)
+				}
+			}
+			reportPerRow(b, total)
+		})
+		b.Run(d.name+"/ref/vibejson_index", func(b *testing.B) {
+			st := make([]vibejson.IndexEntry, 256)
+			for b.Loop() {
+				for _, doc := range docs {
+					vibejson.BuildIndex(doc, st)
+				}
+			}
+			reportPerRow(b, total)
+		})
+		b.Run(d.name+"/ref/encoding_json_unmarshal", func(b *testing.B) {
+			var v any
+			for b.Loop() {
+				for _, doc := range docs {
+					json.Unmarshal(doc, &v)
+				}
+			}
+			reportPerRow(b, total)
+		})
 	}
 }

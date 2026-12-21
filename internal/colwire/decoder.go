@@ -23,6 +23,11 @@ type Workspace struct {
 	// syntax. Structural validation (lengths, offsets, widths, codes) is
 	// always performed regardless.
 	Validate bool
+	// LazyJSON defers reconstructing SHAPED JSON documents until a cell is
+	// materialized (Cell, DecodeColumn, DecodeRowMajor); AppendJSON and
+	// JSONPath then render straight from the leaf columns. Ignored when
+	// Validate is set, which needs the text.
+	LazyJSON bool
 
 	batch   Batch
 	cols    []colState
@@ -31,6 +36,7 @@ type Workspace struct {
 	scratch []byte
 
 	fieldViews [][]int64
+	js         jsonDec // SHAPED JSON state (json_decode.go)
 }
 
 type decLevel struct{ a, b []int64 }
@@ -64,6 +70,7 @@ type vec struct {
 	bufDict  []query.Cell
 	bufCells []query.Cell
 	bufArena []byte
+	shaped   *shapedCol // SHAPED JSON source of data/offs, else nil
 }
 
 type colState struct {
@@ -92,6 +99,7 @@ type Batch struct {
 	rows, ncols int
 	cols        []colState
 	compressed  bool
+	lazy        *jsonDec // pending SHAPED JSON reconstruction, or nil
 }
 
 type reader struct {
@@ -208,6 +216,7 @@ func ParseBatch(buf []byte, ws *Workspace) (*Batch, error) {
 		ws.cols = append(ws.cols[:cap(ws.cols)], make([]colState, ncols-cap(ws.cols))...)
 	}
 	ws.scratch = ws.scratch[:0]
+	ws.js.begin(maxBody)
 	b.rows, b.ncols, b.cols = rows, ncols, ws.cols[:ncols]
 	r := reader{b: body}
 	for i := range b.cols {
@@ -218,6 +227,7 @@ func ParseBatch(buf []byte, ws *Workspace) (*Batch, error) {
 	if r.p != len(body) {
 		return nil, ErrMalformed
 	}
+	b.lazy = ws.js.pendingFor()
 	return b, nil
 }
 
@@ -703,11 +713,17 @@ func offsetsFromLens(offs []uint32, lens []int64, avail int) (int, error) {
 }
 
 func (ws *Workspace) parseBvec(r *reader, v *vec, kind uint8, n, depth int) error {
+	v.shaped = nil
 	enc, err := r.u8()
 	if err != nil {
 		return err
 	}
 	switch enc {
+	case encShaped:
+		if kind != kindJSON {
+			return ErrMalformed
+		}
+		return ws.parseShapedJSON(r, v, n)
 	case encConst:
 		l, err := r.count(0, len(r.b)-r.p)
 		if err != nil {

@@ -401,6 +401,7 @@ func (b *Builder) AppendBatch(dst []byte, opts Options) ([]byte, error) {
 	e := &b.enc
 	e.start = start
 	e.force = opts.forceBytesEnc
+	e.js.begin(opts)
 	for i := range b.cols {
 		dst = e.appendColumn(dst, &b.cols[i], rows)
 		if len(dst)-start > maxBytes {

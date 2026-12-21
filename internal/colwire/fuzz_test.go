@@ -39,6 +39,8 @@ func FuzzParseBatch(f *testing.F) {
 		}
 		if i%5 == 0 {
 			opts.forceBytesEnc = encOff32
+		} else if i%7 == 0 {
+			opts.forceBytesEnc = encShaped
 		}
 		buf, err := b.AppendBatch(nil, opts)
 		if err != nil {
@@ -49,11 +51,20 @@ func FuzzParseBatch(f *testing.F) {
 	ws := &Workspace{Limits: DecodeLimits{MaxRows: 4096, MaxCols: 64, MaxCells: 1 << 14, MaxBodyBytes: 1 << 20}}
 	var dst []query.Cell
 	var arena, js []byte
+	var path JSONPath
 	f.Fuzz(func(t *testing.T, data []byte) {
 		ws.Validate = len(data)&1 == 0
+		ws.LazyJSON = len(data)%3 == 0
 		bt, err := ParseBatch(data, ws)
 		if err != nil {
 			return
+		}
+		for c := 0; c < bt.Cols(); c++ {
+			bt.CompileJSONPath(c, fuzzPath, &path)
+			for r := 0; r < bt.Rows(); r++ {
+				js = bt.AppendJSON(r, c, js[:0])
+				js, _ = path.Append(r, js[:0])
+			}
 		}
 		dst = bt.DecodeRowMajor(dst)
 		for c := 0; c < bt.Cols(); c++ {
@@ -69,3 +80,5 @@ func FuzzParseBatch(f *testing.F) {
 		}
 	})
 }
+
+var fuzzPath = []string{"a"}
