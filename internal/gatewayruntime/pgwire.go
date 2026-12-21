@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/pgdump"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
-	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -176,8 +175,8 @@ func preparePGServer(
 		MaxConnections:                  maxConns,
 		IdleInTransactionSessionTimeout: opts.IdleInTransactionSessionTimeout,
 		StatementTimeout:                opts.StatementTimeout,
-		MaxResultRows:                   100000,
-		MaxResultBytes:                  shardservice.MaxReplicatedSQLResultBytes,
+		MaxResultRows:                   pgwire.UnlimitedResults,
+		MaxResultBytes:                  pgwire.UnlimitedResults,
 	}
 	if opts.TLSConfig != nil {
 		pgOpts.TLSConfig = opts.TLSConfig.Clone()

@@ -1967,6 +1967,36 @@ func TestConfiguredResultBudgetsFailBeforeAnyDataRow(t *testing.T) {
 	}
 }
 
+// Materialized results are unlimited by default; vibedb.max_result_rows and
+// vibedb.max_result_bytes opt a session into a bound, and RESET removes it.
+func TestSessionResultLimitSettings(t *testing.T) {
+	srv, err := NewServer(testDatabase(t, "users", corpus), Options{Auth: Trust()})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	if srv.opts.MaxResultRows != UnlimitedResults || srv.opts.MaxResultBytes != UnlimitedResults {
+		t.Fatalf("result limits default to %d rows, %d bytes; want unlimited", srv.opts.MaxResultRows, srv.opts.MaxResultBytes)
+	}
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "tester"})
+	if msgs := c.query(`SELECT id FROM users`); !has(msgs, msgDataRow) || has(msgs, msgErrorResponse) {
+		t.Fatal("an unlimited session refused a result")
+	}
+	for _, set := range []string{`SET vibedb.max_result_rows = 1`, `SET vibedb.max_result_bytes = 1`} {
+		c.query(set)
+		msgs := c.query(`SELECT id FROM users`)
+		expectError(t, msgs, sqlstateProgramLimitExceeded)
+		if has(msgs, msgDataRow) {
+			t.Fatalf("%s: a refused result emitted a DataRow", set)
+		}
+		c.query(`RESET ALL`)
+		if msgs := c.query(`SELECT id FROM users`); !has(msgs, msgDataRow) || has(msgs, msgErrorResponse) {
+			t.Fatalf("%s: RESET ALL left the bound in place", set)
+		}
+	}
+}
+
 func TestBackendResultMessagesAreAdmittedBeforeEncoding(t *testing.T) {
 	value := strings.Repeat("x", maxDataRowBytes/maxResultColumns+1)
 	cols := make([]column, maxResultColumns)

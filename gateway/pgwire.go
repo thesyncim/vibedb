@@ -223,8 +223,10 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 		activeRole:   activeRole,
 		state:        driver.SessionIdle,
 		statements:   make(map[pgwire.BackendStatement]struct{}),
-		rows:         100000,
-		bytes:        shardservice.MaxReplicatedSQLResultBytes,
+		// Unlimited until pgwire pushes the server's and the session's
+		// result limits.
+		rows:  -1,
+		bytes: -1,
 		// pgwire starts every session here without a SetReadStaleness call.
 		staleness: pgwire.DefaultReadStaleness,
 	}

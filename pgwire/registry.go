@@ -214,7 +214,8 @@ type BackendSessionWriteLimits interface {
 func (s *session) applyLimitParam(name, value string) bool {
 	switch name {
 	case settings.MaxTransactionWriteKeys, settings.MaxTransactionWriteBytes,
-		settings.MaxStatementsPerSecond, settings.MaxBytesPerSecond, settings.TempFileLimit:
+		settings.MaxStatementsPerSecond, settings.MaxBytesPerSecond, settings.TempFileLimit,
+		settings.MaxResultRows, settings.MaxResultBytes:
 	default:
 		return false
 	}
@@ -224,6 +225,14 @@ func (s *session) applyLimitParam(name, value string) bool {
 		return true
 	}
 	switch name {
+	case settings.MaxResultRows:
+		s.resultRows = v.Int
+		s.pushResultLimits()
+		return true
+	case settings.MaxResultBytes:
+		s.resultBytes = def.Bytes(v.Int)
+		s.pushResultLimits()
+		return true
 	case settings.TempFileLimit:
 		switch {
 		case v.Int < 0:
@@ -270,6 +279,29 @@ func (s *session) pushTempFileLimit() {
 	if setter, ok := s.sql.(BackendSessionTempFileLimit); ok {
 		_ = setter.SetTempFileLimit(s.tempFileLimit)
 	}
+}
+
+// pushResultLimits hands the session's materialized-result limits to the
+// backend: the tighter of the server's bound and the session settings, where
+// zero or a negative value is unlimited. Before negotiate opens the backend
+// session it is a no-op, and negotiate pushes the startup values.
+func (s *session) pushResultLimits() {
+	if s.sql == nil {
+		return
+	}
+	rows := tighterResultLimit(int64(s.server.opts.MaxResultRows), s.resultRows)
+	bytes := tighterResultLimit(s.server.opts.MaxResultBytes, s.resultBytes)
+	_ = s.sql.SetResultLimits(int(rows), bytes)
+}
+
+func tighterResultLimit(server, setting int64) int64 {
+	if server <= 0 {
+		server = UnlimitedResults
+	}
+	if setting > 0 && (server == UnlimitedResults || setting < server) {
+		return setting
+	}
+	return server
 }
 
 // pushWriteLimits hands the cached write limits to the backend session. Before
