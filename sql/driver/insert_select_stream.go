@@ -149,8 +149,15 @@ func (t *tx) insertSelectStreamable(
 			return false
 		}
 	}
-	plan := prepared.insertSource
-	if !insertSelectStreamSourceShape(t.conn, insert.Table, plan) {
+	return prepared.insertSource.statement != nil
+}
+
+// insertSelectPaged reports whether the source pages through the procedure
+// cursor producers. Any other source (a derived table, CTE, set operation,
+// VALUES, a source that reads the target or a temporary table) is evaluated
+// whole first and its cursor feeds the same sink.
+func (t *tx) insertSelectPaged(target string, plan *insertSelectPlan) bool {
+	if !insertSelectStreamSourceShape(t.conn, target, plan) {
 		return false
 	}
 	for i := range plan.tree.From {
@@ -245,17 +252,21 @@ func (t *tx) streamInsertSelect(
 	if s.mark == nil {
 		return 0, errors.New("vibedb: internal INSERT SELECT statement mark is missing")
 	}
-	if c.insertPages == nil {
-		c.insertPages = new(localCursorPages)
-	}
-	q := c.insertPages
-	q.ctx, q.step, q.args = ctx, plan.pageStmt(c), args
-	if len(plan.tree.From) == 1 {
-		q.disk = t.tables[plan.tree.From[0].Name]
-	}
-	err = q.drainInto(s)
-	if closeErr := q.Close(); err == nil {
-		err = closeErr
+	if t.insertSelectPaged(s.insert.Table, plan) {
+		if c.insertPages == nil {
+			c.insertPages = new(localCursorPages)
+		}
+		q := c.insertPages
+		q.ctx, q.step, q.args = ctx, plan.pageStmt(c), args
+		if len(plan.tree.From) == 1 {
+			q.disk = t.tables[plan.tree.From[0].Name]
+		}
+		err = q.drainInto(s)
+		if closeErr := q.Close(); err == nil {
+			err = closeErr
+		}
+	} else {
+		err = s.drainCursor(ctx, args)
 	}
 	if err != nil {
 		return 0, err
@@ -286,6 +297,26 @@ func (t *tx) streamInsertSelect(
 		c.returningStream = stream
 	}
 	return affected, nil
+}
+
+// drainCursor feeds a source that cannot page: the query engine evaluates
+// it against the statement's view before the first row is written, so a
+// source that reads the target sees none of the statement's own rows.
+func (s *insertSelectStream) drainCursor(ctx context.Context, args []any) error {
+	t := s.t
+	cursor, _, err := t.runInsertSource(ctx, s.plan, args)
+	if err != nil {
+		return err
+	}
+	for {
+		next, err := cursor.NextWithCancel(t.conn.exec.Options.Cancel)
+		if err != nil || !next {
+			return err
+		}
+		if err := s.consume(&cursor); err != nil {
+			return err
+		}
+	}
 }
 
 // dropReturningStream discards a RETURNING remainder that no rows took.
@@ -639,7 +670,13 @@ func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) b
 		return false
 	}
 	d := c.db
-	if d.replicatedApplyTable != nil || d.replicatedChildStageClaim != nil {
+	if d.closed || d.replicatedApplyTable != nil || d.replicatedChildStageClaim != nil {
+		return false
+	}
+	// Settle the catalog and revalidate the prepared view bindings first, as
+	// the statement-local path does; a failure is reported by that path.
+	if d.settleCatalogLocked() != nil || prepared.validateViewDependenciesLocked() != nil ||
+		d.validateViewTableTargetLocked(m.Tree()) != nil {
 		return false
 	}
 	insert := m.Tree().Insert
@@ -647,5 +684,5 @@ func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) b
 	if insert == nil || t == nil || t.meta == nil || !stagedCommitEligible(t) {
 		return false
 	}
-	return insertSelectStreamSourceShape(c, m.Table(), prepared.insertSource)
+	return prepared.insertSource.statement != nil
 }

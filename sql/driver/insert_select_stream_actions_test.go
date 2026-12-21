@@ -134,3 +134,34 @@ func TestInsertSelectStreamTriggersAndReturning(t *testing.T) {
 		t.Fatalf("after early close dst has %d rows, want %d", c, 3*rows)
 	}
 }
+
+// TestInsertSelectStreamEvaluatedSources streams sources the page producers
+// do not cover: the query engine evaluates them first and their cursor feeds
+// the same sink, constraints and all.
+func TestInsertSelectStreamEvaluatedSources(t *testing.T) {
+	db := openInsertStreamDB(t, true)
+	seedInsertStreamSource(t, db, 3000)
+	mustExecStream(t, db, "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT)")
+	for _, c := range []struct {
+		query string
+		rows  int64
+	}{
+		{"INSERT INTO dst WITH w AS (SELECT id, grp, v FROM src WHERE id < 100) SELECT id, grp, v FROM w", 100},
+		{"INSERT INTO dst SELECT id + 5000, grp, v FROM src WHERE id < 10 UNION ALL SELECT id + 6000, grp, v FROM src WHERE id < 10", 20},
+		{"INSERT INTO dst SELECT x.id + 7000, x.grp, x.v FROM (SELECT id, grp, v FROM src WHERE id < 50) x", 50},
+		{"INSERT INTO dst SELECT id + 10000, grp, v FROM dst", 170},
+		{"INSERT INTO u SELECT id, id, v FROM dst", 340},
+	} {
+		before := insertSelectStreamed.Load()
+		if n := mustExecStream(t, db, c.query); n != c.rows {
+			t.Fatalf("%s: affected %d, want %d", c.query, n, c.rows)
+		}
+		expectStreamed(t, before, c.query)
+	}
+	if _, err := db.Exec("INSERT INTO u SELECT id + 100000, k, v FROM u WHERE id < 5 UNION ALL SELECT 1, 1, 'x'"); !errors.Is(err, ErrUniqueConstraint) && !errors.Is(err, ErrDuplicatePrimaryKey) {
+		t.Fatalf("evaluated source collision: %v", err)
+	}
+	if c, _ := insertStreamSummary(t, db, "u"); c != 340 {
+		t.Fatalf("failed statement left %d rows", c)
+	}
+}
