@@ -144,8 +144,13 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 				}
 			}
 			for {
+				// A producer may coalesce into an unauthorized batch under
+				// manualMu, so read the head's generation under it too.
+				c.manualMu.Lock()
 				next, exists := c.peekBatch()
-				if !exists || next.materialized || next.generation > checkpointTarget {
+				stop := !exists || next.materialized || next.generation > checkpointTarget
+				c.manualMu.Unlock()
+				if stop {
 					break
 				}
 				next, _ = c.nextBatch(false)
@@ -393,6 +398,20 @@ func (c *Committer) unlockFrameWrites(writes []Write, through int) {
 	}
 }
 
+// headAuthorized reports whether the oldest pending batch is inside the
+// requested checkpoint cut. Producers coalesce into unauthorized batches
+// under manualMu, so the generation is read under it.
+func (c *Committer) headAuthorized() bool {
+	c.manualMu.Lock()
+	defer c.manualMu.Unlock()
+	head := c.head.Load()
+	if head == c.tail.Load() {
+		return false
+	}
+	batch := c.pending[head&c.pendingMask]
+	return batch != nil && batch.generation <= c.checkpointThrough.Load()
+}
+
 // waitForCheckpointRequest keeps a manual committer completely off the device
 // until Flush or Close authorizes the generation at the head of the queue.
 // The request is a generation cut: publications newer than it remain buffered
@@ -405,8 +424,7 @@ func (c *Committer) waitForCheckpointRequest() bool {
 		prewritePulsed := false
 		head := c.head.Load()
 		if head != c.tail.Load() {
-			batch := c.pending[head&c.pendingMask]
-			if batch != nil && batch.generation <= c.checkpointThrough.Load() {
+			if c.headAuthorized() {
 				return true
 			}
 			if c.prewritePressure() {
@@ -421,8 +439,7 @@ func (c *Committer) waitForCheckpointRequest() bool {
 		c.workerWait.Store(1)
 		head = c.head.Load()
 		if head != c.tail.Load() {
-			batch := c.pending[head&c.pendingMask]
-			if batch != nil && batch.generation <= c.checkpointThrough.Load() {
+			if c.headAuthorized() {
 				c.workerWait.Store(0)
 				continue
 			}
@@ -670,7 +687,7 @@ func (c *Committer) release(batch *Batch) {
 	for index, write := range batch.pages {
 		if write.frameNative() {
 			if cache := c.frameCache.Load(); cache != nil {
-				cache.releaseFrameWrite(write, batch.generation)
+				cache.releaseFrameWrite(write, write.generation)
 			}
 		}
 		if index >= int(batch.dataBufferCount) {

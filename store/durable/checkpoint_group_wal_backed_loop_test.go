@@ -24,8 +24,9 @@ import (
 // therefore flat after warm-up, and any growth in allocated bytes is space
 // amplification, not data.
 //
-// Optional knobs: VIBEDB_STORE_LOOP_WINDOW (live rows, default 20000) and
-// VIBEDB_STORE_LOOP_PAD (base value pad, default 100).
+// Optional knobs: VIBEDB_STORE_LOOP_WINDOW (live rows, default 20000),
+// VIBEDB_STORE_LOOP_PAD (base value pad, default 100) and
+// VIBEDB_STORE_LOOP_QUEUE (user-member committer QueueSlots, default 64).
 func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 	raw := os.Getenv("VIBEDB_STORE_LOOP")
 	if raw == "" {
@@ -178,11 +179,8 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 				loopMillis(loopQuantile(allGaps, 0.999)), loopMillis(allGaps[len(allGaps)-1]),
 				gs.Checkpoints, gs.PressureCheckpoints, float64(gs.Checkpoints)/float64(idx),
 				float64(device)/float64(max(written, 1)), peakAmp, peakPending, gs)
-			t.Logf("dbg trig queue=%d dirty=%d retired=%d superseded=%d | overlay folds=%d barrier=%d pressure=%d ckptfold=%d splits=%d empties=%d merges=%d matbatches=%d",
-				dbgTrig[0].Load(), dbgTrig[1].Load(), dbgTrig[2].Load(), dbgTrig[3].Load(),
-				us.PrimaryOverlayFolds, us.PrimaryOverlayBarrierFolds, us.PrimaryOverlayPressureFolds, us.PrimaryOverlayCheckpointFolds,
-				us.PrimaryLeafSplits, us.PrimaryEmptyReclaims, us.PrimaryLeafMerges, us.MaterializedBatches)
-			t.Logf("dbg gens published=%d durable=%d devc=%d committed=%d superseded pages=%d", us.PublishedGeneration, us.DurableGeneration, us.DeviceCommits, us.CommittedBatches, us.SupersededRootWrites)
+			t.Logf("structural: %d splits, %d empty-leaf removals, %d merges; %d committed batches in %d device commits",
+				us.PrimaryLeafSplits, us.PrimaryEmptyReclaims, us.PrimaryLeafMerges, us.CommittedBatches, us.DeviceCommits)
 			if gs.PressureCheckpoints != 0 {
 				t.Errorf("%d pressure checkpoints; the byte budget must checkpoint first", gs.PressureCheckpoints)
 			}
