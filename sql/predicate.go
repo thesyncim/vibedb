@@ -417,6 +417,12 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				return p.parseScalarCondition(ctx, call, leafPos)
 			}
 			agg, path = kind, arg
+			if distinctPos >= 0 && scalarContinues(p.tok) {
+				// An expression over the DISTINCT call, such as
+				// COUNT(DISTINCT a) + 1 > 2, is a scalar condition.
+				call := p.newAggregateCall(kind, leafPos, arg, nil, true, "", nil, nil)
+				return p.parseScalarCondition(ctx, call, leafPos)
+			}
 			if distinctPos >= 0 {
 				node, tailErr := p.parseLeafTail(ctx, agg, path, leafPos)
 				if tailErr != nil {

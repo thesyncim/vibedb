@@ -647,13 +647,14 @@ An aggregate's argument can be an expression, as in `SUM(balance * 2)`,
 `AVG(a - 1)` or `COUNT(DISTINCT a % 2)`. `FILTER`, `DISTINCT` and an
 ordered input apply to the computed value. An argument under `FILTER` is
 evaluated only for rows the filter keeps, so `COUNT(12 / b) FILTER (WHERE
-b <> 0)` never divides by zero. Three shapes still return `0A000`:
-
-- an expression over a `DISTINCT`, `FILTER` or ordered aggregate, such as
-  `COUNT(DISTINCT a) + 1`;
-- an aggregate over an expression inside a correlated subquery;
-- a correlated subquery over grouped rows in the same statement as an
-  aggregate over an expression.
+b <> 0)` never divides by zero. An expression can also read any aggregate's
+result, as in `COUNT(DISTINCT a) + 1`, `STRING_AGG(s, ',' ORDER BY id) ||
+'!'` or `HAVING SUM(v) FILTER (WHERE v > 0) * 2 > 10`, and a correlated
+scalar or `EXISTS` subquery in the select list can read the group's keys
+beside them. Two shapes in a statement with such an aggregate still return
+`0A000`: a correlated subquery inside a condition, such as `CASE WHEN
+EXISTS (...)`, and a subquery that reads the grouped rows from two levels
+down.
 
 ```sql
 SELECT SUM(doubled) FROM (SELECT balance * 2 AS doubled FROM accounts) AS q;
