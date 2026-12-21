@@ -2,6 +2,7 @@ package replicatedstate
 
 import (
 	"bytes"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -313,6 +314,11 @@ func (m *Machine) attachRetiredTransactionReclaim(
 		plan.rows = append(plan.rows, newTransactionDelete(keyCopy))
 		plan.delta.controls--
 		plan.delta.residentByte -= int64(entry.residentBytes)
+		// The floor moves past the reclaimed begin wall, so a delayed
+		// creation of this transaction can never recreate the control.
+		if view.BeginWall < math.MaxInt64 {
+			plan.delta.reclaimFloor = max(plan.delta.reclaimFloor, view.BeginWall+1)
+		}
 		if batchExcluded != nil {
 			batchExcluded[entry.key] = struct{}{}
 		}

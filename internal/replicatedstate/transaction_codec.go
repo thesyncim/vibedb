@@ -17,10 +17,10 @@ import (
 const (
 	transactionCodecSentinel = uint16(0)
 
-	transactionControlHeaderBytes = 372
+	transactionControlHeaderBytes = 380
 	// A paged target control extends the fixed header with three uint64
 	// counters: pages staged, pages released and mutations staged. An
-	// unpaged control keeps the 372-byte header byte for byte.
+	// unpaged control keeps the 380-byte header byte for byte.
 	transactionPagedControlHeaderBytes = transactionControlHeaderBytes + 24
 	transactionPayloadHeaderBytes      = 96
 	transactionManifestHeaderBytes     = 112
@@ -207,6 +207,12 @@ type TransactionControl struct {
 	// its commit apply-release carried, which is the timestamp its rows became
 	// visible at. Both survive release and retirement with the control.
 	CommitTimestamp hlc.Timestamp
+	// BeginWall is the begin wall the creating command carried (header
+	// 372:380). Reclaiming the control raises the group's reclaim floor
+	// above it, so no delayed creation of the same transaction can recreate
+	// the control. A direct lane control keeps the greatest begin wall of its
+	// applies.
+	BeginWall int64
 }
 
 // TransactionControlView borrows the encoded row and uses caller-owned scope
@@ -457,10 +463,11 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	binary.LittleEndian.PutUint64(frame[320:328], control.ControllerEpoch)
 	copy(frame[328:360], control.ExecutionPinDigest[:])
 	putTransactionTimestamp(frame[360:372], control.CommitTimestamp)
+	binary.LittleEndian.PutUint64(frame[372:380], uint64(control.BeginWall))
 	if control.Paged {
-		binary.LittleEndian.PutUint64(frame[372:380], control.PagesStaged)
-		binary.LittleEndian.PutUint64(frame[380:388], control.PagesReleased)
-		binary.LittleEndian.PutUint64(frame[388:396], control.PayloadCount)
+		binary.LittleEndian.PutUint64(frame[380:388], control.PagesStaged)
+		binary.LittleEndian.PutUint64(frame[388:396], control.PagesReleased)
+		binary.LittleEndian.PutUint64(frame[396:404], control.PayloadCount)
 	}
 	cursor := header
 	for _, scope := range control.IntentScopes {
@@ -544,9 +551,9 @@ func OpenTransactionControlInto(
 		if packedPayloadCount != 0 {
 			return TransactionControlView{}, ErrTransactionStateCorrupt
 		}
-		view.PagesStaged = binary.LittleEndian.Uint64(src[372:380])
-		view.PagesReleased = binary.LittleEndian.Uint64(src[380:388])
-		view.PayloadCount = binary.LittleEndian.Uint64(src[388:396])
+		view.PagesStaged = binary.LittleEndian.Uint64(src[380:388])
+		view.PagesReleased = binary.LittleEndian.Uint64(src[388:396])
+		view.PayloadCount = binary.LittleEndian.Uint64(src[396:404])
 	}
 	copy(view.CoordinatorGroup[:], src[96:112])
 	copy(view.CoordinatorShardIncarnation[:], src[112:128])
@@ -581,6 +588,10 @@ func OpenTransactionControlInto(
 	}
 	view.ManifestEncodedBytes = binary.LittleEndian.Uint64(src[280:288])
 	view.CommitTimestamp = transactionTimestampAt(src[360:372])
+	view.BeginWall = int64(binary.LittleEndian.Uint64(src[372:380]))
+	if view.BeginWall < 0 {
+		return TransactionControlView{}, ErrTransactionStateCorrupt
+	}
 	view.ControllerEpoch = binary.LittleEndian.Uint64(src[320:328])
 	copy(view.ExecutionPinDigest[:], src[328:360])
 	if view.Role == distributedtxn.ReplicatedRoleCoordinator {
@@ -1051,7 +1062,7 @@ func transactionControlValid(control TransactionControl) bool {
 		return false
 	}
 	cancellation := transactionCancellationWitnessValid(control)
-	if control.ID.IsZero() || !transactionRoleValid(control.Role) || control.Revision == 0 ||
+	if control.BeginWall < 0 || control.ID.IsZero() || !transactionRoleValid(control.Role) || control.Revision == 0 ||
 		control.ControllerEpoch == 0 || control.ExecutionPinDigest == (distributedtxn.Digest{}) ||
 		control.Role == distributedtxn.ReplicatedRoleCoordinator && control.BucketBits != 0 ||
 		control.PayloadDigest == (distributedtxn.Digest{}) ||

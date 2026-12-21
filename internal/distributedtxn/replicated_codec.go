@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	replicatedCommandHeaderBytes   = 168
+	replicatedCommandHeaderBytes   = 176
 	replicatedCommandChecksumBytes = 4
 	// ReplicatedManifestCoordinatorRecordBytes is the exact VTCM prefix length
 	// in a manifest-start payload. A canonical sequence of one through
@@ -242,6 +242,15 @@ type ReplicatedCommand struct {
 	// page command: the encoder writes the index as the wire payload and the
 	// decoder moves it back here.
 	Page TargetPage
+	// BeginWall is the wall time, in nanoseconds, at which the transaction
+	// began: its read timestamp's wall. Only a command that can create a
+	// control (a creation and a direct apply) carries it, at header 168:176;
+	// every other command carries zero. The group refuses a creation whose
+	// BeginWall is below its reclaim floor, so a delayed creation for a
+	// control the group already reclaimed cannot recreate it. A direct apply
+	// on an issuer lane carries zero: its lane control fences it by issuer
+	// sequence instead, and the floor does not apply to it.
+	BeginWall int64
 }
 
 // ReplicatedCommandView is checksum- and semantics-validated. Payload aliases
@@ -568,6 +577,7 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 	binary.LittleEndian.PutUint32(out[124:128], command.Target.TargetOrdinal)
 	binary.LittleEndian.PutUint64(out[128:136], command.ControllerEpoch)
 	copy(out[136:168], command.ExecutionPinDigest[:])
+	binary.LittleEndian.PutUint64(out[168:176], uint64(command.BeginWall))
 	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
 		binary.LittleEndian.PutUint64(out[48:56], uint64(command.CommitTimestamp.WallTime))
 		binary.LittleEndian.PutUint32(out[56:60], uint32(command.CommitTimestamp.Logical))
@@ -698,6 +708,9 @@ func ValidateReplicatedCommand(src []byte) error {
 		// The retired pulse byte is reserved.
 		return ErrCorrupt
 	}
+	if !replicatedBeginWallValid(operation, creation, int64(binary.LittleEndian.Uint64(src[168:176]))) {
+		return ErrCorrupt
+	}
 	if replicatedCommandCarriesTarget(operation, expectedRevision) {
 		var coordinatorGroup, coordinatorShardIncarnation ID
 		var mutationDigest Digest
@@ -776,6 +789,7 @@ func OpenReplicatedCommandInto(src []byte, scopes []IntentScope) (ReplicatedComm
 	view.Target.TargetOrdinal = binary.LittleEndian.Uint32(src[124:128])
 	view.ControllerEpoch = binary.LittleEndian.Uint64(src[128:136])
 	copy(view.ExecutionPinDigest[:], src[136:168])
+	view.BeginWall = int64(binary.LittleEndian.Uint64(src[168:176]))
 	if replicatedCommandCarriesCommitTimestamp(view.Operation) {
 		if !allZero(src[60:64]) {
 			return ReplicatedCommandView{}, ErrCorrupt
@@ -832,7 +846,8 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 		return ErrCorrupt
 	}
 	if !ok || command.Role != wantRole || command.PayloadKind != wantPayload ||
-		(creation && command.ExpectedRevision != 0) || (!creation && command.ExpectedRevision == 0) {
+		(creation && command.ExpectedRevision != 0) || (!creation && command.ExpectedRevision == 0) ||
+		!replicatedBeginWallValid(command.Operation, creation, command.BeginWall) {
 		return ErrCorrupt
 	}
 	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
@@ -1041,6 +1056,16 @@ func allZero(raw []byte) bool {
 		combined |= raw[i]
 	}
 	return combined == 0
+}
+
+// replicatedBeginWallValid allows a begin wall only on a command that can
+// create a control: a creation or a direct apply. Every other command carries
+// zero. The value is never negative.
+func replicatedBeginWallValid(operation ReplicatedOperation, creation bool, beginWall int64) bool {
+	if creation || operation == ReplicatedApplySingleTarget {
+		return beginWall >= 0
+	}
+	return beginWall == 0
 }
 
 func replicatedOperationShape(operation ReplicatedOperation) (

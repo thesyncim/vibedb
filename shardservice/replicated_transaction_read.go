@@ -233,6 +233,7 @@ func appendReplicatedTransactionRecoveryRecord(
 	binary.BigEndian.PutUint32(dst[142:146], uint32(record.CommitTimestamp.Logical))
 	binary.BigEndian.PutUint64(dst[146:154], record.PagesStaged)
 	binary.BigEndian.PutUint64(dst[154:162], record.PagesReleased)
+	binary.BigEndian.PutUint64(dst[162:170], uint64(record.BeginWall))
 }
 
 func openReplicatedTransactionRecoveryRecord(
@@ -254,6 +255,7 @@ func openReplicatedTransactionRecoveryRecord(
 	record.Paged = src[115]&(1<<2) != 0
 	record.PagesStaged = binary.BigEndian.Uint64(src[146:154])
 	record.PagesReleased = binary.BigEndian.Uint64(src[154:162])
+	record.BeginWall = int64(binary.BigEndian.Uint64(src[162:170]))
 	if record.CancellationWitness {
 		record.TargetOrdinal = uint32(binary.BigEndian.Uint64(src[107:115]))
 	} else {
@@ -328,7 +330,8 @@ func validReplicatedTransactionRecoveryRecord(
 	record replicatedstate.TransactionRecoveryRecord,
 	payload []byte,
 ) bool {
-	if record.PrepareTimestamp.WallTime < 0 || record.PrepareTimestamp.Logical < 0 ||
+	if record.BeginWall < 0 ||
+		record.PrepareTimestamp.WallTime < 0 || record.PrepareTimestamp.Logical < 0 ||
 		record.CommitTimestamp.WallTime < 0 || record.CommitTimestamp.Logical < 0 ||
 		record.Role == distributedtxn.ReplicatedRoleCoordinator && !record.PrepareTimestamp.IsEmpty() ||
 		!record.CommitTimestamp.IsEmpty() && record.CommitTimestamp.Less(record.PrepareTimestamp) {

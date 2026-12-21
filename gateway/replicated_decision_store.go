@@ -201,7 +201,14 @@ func (s *ReplicatedDecisionStore) begin(ctx context.Context, id distributedtxn.I
 	entry.mu.Lock()
 	shard.entries[id] = entry
 	shard.mu.Unlock()
-	revision, err := s.participants.beginTxnRecord(ctx, entry.anchor, id, entry.participants, s.lease)
+	// The record's begin wall is the provisional commit timestamp: never
+	// below the transaction's read timestamp, which every participant
+	// stages with after this record exists.
+	beginWall := rec.CommitTS.WallTime
+	if beginWall <= 0 {
+		beginWall = s.participants.nowNano()
+	}
+	revision, err := s.participants.beginTxnRecord(ctx, entry.anchor, id, entry.participants, s.lease, beginWall)
 	if err != nil {
 		entry.mu.Unlock()
 		s.forget(id)

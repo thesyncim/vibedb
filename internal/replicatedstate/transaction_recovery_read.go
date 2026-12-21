@@ -26,8 +26,9 @@ const (
 	MaxTransactionRecoveryScanRows = 256
 	// TransactionRecoverySummaryBytes is the exact encoded fixed-record charge:
 	// 16+1+1+8+1+8+16+16+8+32+8+1+1+4+1+12+12, then a paged target's
-	// uint64 PagesStaged and PagesReleased (zero for every other control).
-	TransactionRecoverySummaryBytes = 162
+	// uint64 PagesStaged and PagesReleased (zero for every other control),
+	// then the control's int64 BeginWall.
+	TransactionRecoverySummaryBytes = 170
 	MaxTransactionRecoveryScanBytes = MaxTransactionRecoveryScanRows * TransactionRecoverySummaryBytes
 	// MaxTransactionRecoveryReadBytes is the exact largest legal material
 	// response: one fixed record followed by one maximum payload, a VTM1 page
@@ -125,7 +126,12 @@ type TransactionRecoveryRecord struct {
 	Paged         bool
 	PagesStaged   uint64
 	PagesReleased uint64
-	Payload       []byte
+	// BeginWall is the begin wall the control's creating command carried. A
+	// cold resolver fences an absent target with the coordinator's, which is
+	// never below a target's: the coordinator record is created before any
+	// target stages.
+	BeginWall int64
+	Payload   []byte
 }
 
 // TransactionRecoveryReadResult aliases only the caller-owned record and
@@ -624,5 +630,6 @@ func transactionRecoveryRecord(control TransactionControl) TransactionRecoveryRe
 		Paged:               control.Paged,
 		PagesStaged:         control.PagesStaged,
 		PagesReleased:       control.PagesReleased,
+		BeginWall:           control.BeginWall,
 	}
 }

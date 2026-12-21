@@ -374,7 +374,8 @@ grows with it is a `uint64` and is checked for overflow, never wrapped:
 | Recovery summary page counters | recovery read wire | u64 |
 | Page row key | `0x13 · txn · page u64 BE · relation u16 BE` | fixed 27 bytes |
 
-The unpaged controls keep their 372-byte header and their bytes; a paged
+The unpaged controls have a 380-byte header (the last 8 bytes are the
+control's begin wall, which the reclaim floor uses); a paged
 control adds a 24-byte extension (`PagesStaged`, `PagesReleased`, full
 `PayloadCount`). `MaxTransactionResidentBytes` (128 MiB) still bounds an
 unpaged target, which is one command anyway; it does not apply to a
@@ -496,10 +497,10 @@ binary. There are no old replicas to protect.
   of the VTRC header; an unpaged command keeps it zero, so its bytes,
   digest and client sequence are unchanged.
 - `TargetReleasing` is appended after `TargetReleased` (value 6).
-- A paged control is recognised by its 396-byte header; an unpaged
-  control encodes byte-identically to before.
+- A paged control is recognised by its 404-byte header; an unpaged
+  control has the 380-byte header.
 - The recovery summary grows from 146 to 162 bytes with the two page
-  counters and a paged flag bit.
+  counters and a paged flag bit, and to 170 with the control's begin wall.
 - `deterministicBundleApplySemantics` is not edited. The paged grammar
   and records have their own golden digests
   (`TestReplicatedPagedGolden`, `TestPagedRecordGolden`).

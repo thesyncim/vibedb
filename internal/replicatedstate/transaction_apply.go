@@ -56,6 +56,9 @@ type transactionStateDelta struct {
 	payloadRows  int64
 	intentRows   int64
 	residentByte int64
+	// reclaimFloor is the reclaim floor this plan's reclaimed controls
+	// require: one past the greatest begin wall among them, or zero.
+	reclaimFloor int64
 }
 
 type transactionCommandPlan struct {
@@ -192,6 +195,17 @@ func (m *Machine) planTransactionCommand(
 		plan.command.conflict = true
 		return plan, nil
 	}
+	if !found && (creation || direct) && transactionBeginBelowFloor(control, state) {
+		if control.Operation == distributedtxn.ReplicatedAbortReleaseTarget {
+			// Every creation of this ID is already refused, so the fence
+			// holds without a witness: it writes nothing and settles as
+			// applied.
+			plan.command.resultCode = ResultApplied
+			return plan, nil
+		}
+		plan.command.resultCode = ResultTransactionReclaimed
+		return plan, nil
+	}
 	ceiling := m.maxRetainedTransactions()
 	neededSlots := uint64(0)
 	if !found && (creation || direct) {
@@ -309,6 +323,34 @@ func (m *Machine) planTransactionCommand(
 	return planned, nil
 }
 
+// ResultTransactionReclaimed refuses a command that would create a
+// transaction control when its begin wall is below the group's reclaim floor:
+// the group may already have reclaimed that transaction's control, so
+// creating it again could resurrect state. The refusal records nothing and is
+// retryable with a new transaction. For a one-round direct apply retried
+// after an unknown outcome it means the outcome is unknown: the first attempt
+// may have applied and been reclaimed since.
+const ResultTransactionReclaimed uint32 = 22
+
+// transactionBeginBelowFloor reports that a command that would create a
+// control carries a begin wall below the group's reclaim floor.
+//
+// An issuer-lane direct apply carries begin wall zero and is exempt: its
+// command bytes are rebuilt from the request key alone, which holds no time,
+// so it has no durable begin to carry. Its lane control dedupes retries while
+// retained; a retry that arrives after the lane control was reclaimed is not
+// fenced (see TestReclaimFloorLaneReplayAfterReclaim).
+//
+// A begin wall is a gateway's clock reading and is compared only with other
+// begin walls: the group's own entry clock plays no part, so a group whose
+// clock lags refuses nothing an honest gateway sends.
+func transactionBeginBelowFloor(control distributedtxn.ReplicatedCommand, state State) bool {
+	if control.Operation == distributedtxn.ReplicatedApplySingleTarget && control.BeginWall == 0 {
+		return false
+	}
+	return control.BeginWall < state.TransactionReclaimFloor
+}
+
 func (m *Machine) planTargetAbortFence(
 	plan transactionCommandPlan,
 	control distributedtxn.ReplicatedCommand,
@@ -334,6 +376,7 @@ func (m *Machine) planTargetAbortFence(
 		MutationDigest:        control.Target.MutationDigest,
 		TargetOrdinal:         control.Target.TargetOrdinal,
 		CancellationWitness:   true,
+		BeginWall:             control.BeginWall,
 		ResidentControlBytes:  controlBytes,
 		LastOperation:         control.Operation,
 		LastExpectedRevision:  0,
@@ -451,6 +494,10 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		}
 		return transactionConflict(plan), nil
 	}
+	if transactionBeginBelowFloor(control, state) {
+		plan.command.resultCode = ResultTransactionReclaimed
+		return plan, nil
+	}
 	ceiling := m.maxRetainedTransactions()
 	if state.TransactionControlCount > ceiling-2 {
 		preview := m.selectRetiredTransactionReclaimCandidates(
@@ -490,6 +537,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		Target:             control.Target,
 		ControllerEpoch:    control.ControllerEpoch,
 		ExecutionPinDigest: control.ExecutionPinDigest,
+		BeginWall:          control.BeginWall,
 	}
 	targetControl.Target.TargetOrdinal = 0
 	var targetPlan transactionCommandPlan
@@ -600,6 +648,7 @@ func (m *Machine) planInlineCoordinatorStage(
 		ID: control.ID, Role: control.Role, State: uint8(distributedtxn.CoordinatorStaging),
 		Revision: 1, PayloadKind: control.PayloadKind,
 		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
+		BeginWall:     control.BeginWall,
 		PayloadDigest: payloadDigest, PayloadBytes: uint64(len(control.Payload)),
 		PayloadCount:     uint64(len(record.Targets)),
 		CoordinatorGroup: command.GroupID, CoordinatorShardIncarnation: command.ShardIncarnation,
@@ -683,6 +732,7 @@ func (m *Machine) planManifestCoordinatorStage(
 		ID: control.ID, Role: control.Role, State: uint8(distributedtxn.CoordinatorStaging),
 		Revision: uint64(pages.Count()), PayloadKind: control.PayloadKind,
 		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
+		BeginWall:     control.BeginWall,
 		PayloadDigest: payloadDigest, PayloadBytes: record.Manifest.EncodedBytes,
 		PayloadCount:     record.Manifest.TargetCount,
 		CoordinatorGroup: command.GroupID, CoordinatorShardIncarnation: command.ShardIncarnation,
@@ -1168,6 +1218,7 @@ func (m *Machine) planSingleTargetApply(
 		ID: control.ID, Role: control.Role,
 		State: uint8(distributedtxn.TargetReleased), Revision: control.ExpectedRevision,
 		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
+		BeginWall:   max(existing.BeginWall, control.BeginWall),
 		PayloadKind: control.PayloadKind, PayloadDigest: control.Target.MutationDigest,
 		PayloadBytes: transactionCanonicalRelationBytes(command),
 		PayloadCount: uint64(command.MutationCount()), PayloadRelationCount: uint16(command.RelationCount()),
@@ -1333,6 +1384,7 @@ relationLoop:
 		ID: control.ID, Role: control.Role, State: uint8(state),
 		Revision: revision, PayloadKind: control.PayloadKind,
 		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
+		BeginWall:     control.BeginWall,
 		PayloadDigest: control.Target.MutationDigest,
 		PayloadBytes:  transactionCanonicalRelationBytes(command), PayloadCount: uint64(command.MutationCount()),
 		PayloadRelationCount:        uint16(command.RelationCount()),
@@ -1720,9 +1772,11 @@ func applyTransactionStateDelta(next *State, delta transactionStateDelta) error 
 		!apply(&next.ActiveTransactionCount, delta.active) ||
 		!apply(&next.TransactionPayloadRows, delta.payloadRows) ||
 		!apply(&next.TransactionIntentRows, delta.intentRows) ||
-		!apply(&next.TransactionResidentBytes, delta.residentByte) {
+		!apply(&next.TransactionResidentBytes, delta.residentByte) ||
+		delta.reclaimFloor < 0 {
 		return fmt.Errorf("%w: transaction accounting", ErrStateCorrupt)
 	}
+	next.TransactionReclaimFloor = max(next.TransactionReclaimFloor, delta.reclaimFloor)
 	return nil
 }
 

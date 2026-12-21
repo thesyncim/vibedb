@@ -27,6 +27,7 @@ const (
 	stateFenceHeaderBytes             = 616
 	stateRefusalHeaderBytes           = 664
 	stateExecutionSessionHeaderBytes  = 672
+	stateReclaimFloorHeaderBytes      = 680
 	recordChecksumLen                 = sha256.Size
 )
 
@@ -136,6 +137,13 @@ type State struct {
 	// the entry at Applied. Every applied entry advances it strictly by
 	// raftmodel.NextCommitClock; it is zero only at the static bootstrap.
 	CommitClock hlc.Timestamp
+	// TransactionReclaimFloor is the smallest begin wall a command may carry
+	// to create a transaction control. Reclaiming a retired control raises it
+	// past that control's begin wall, so a delayed creation of a reclaimed
+	// transaction is refused and cannot recreate its state. It only rises,
+	// never exceeds the commit clock's wall by more than one, and outlives
+	// every control: zero means nothing was reclaimed yet.
+	TransactionReclaimFloor int64
 }
 
 // AppendState appends one strict binary State envelope. On error dst is
@@ -294,8 +302,11 @@ func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
 		binary.LittleEndian.PutUint64(frame[624:632], uint64(state.TransitionRefusal.Reason))
 		copy(frame[632:664], state.TransitionRefusal.Digest[:])
 	}
-	if headerBytes == stateExecutionSessionHeaderBytes {
+	if headerBytes >= stateExecutionSessionHeaderBytes {
 		binary.LittleEndian.PutUint64(frame[664:672], state.ExecutionSessionLapseCount)
+	}
+	if headerBytes == stateReclaimFloorHeaderBytes {
+		binary.LittleEndian.PutUint64(frame[672:680], uint64(state.TransactionReclaimFloor))
 	}
 	cursor := headerBytes
 	cursor += copy(frame[cursor:], state.Binding.Distribution)
@@ -319,7 +330,8 @@ func OpenState(src []byte) (State, error) {
 			headerBytes != stateRelationPlacementHeaderBytes &&
 			headerBytes != stateFenceHeaderBytes &&
 			headerBytes != stateRefusalHeaderBytes &&
-			headerBytes != stateExecutionSessionHeaderBytes) ||
+			headerBytes != stateExecutionSessionHeaderBytes &&
+			headerBytes != stateReclaimFloorHeaderBytes) ||
 		binary.LittleEndian.Uint16(src[14:16]) != 0 {
 		return State{}, fmt.Errorf("%w: state header", ErrStateCorrupt)
 	}
@@ -435,10 +447,16 @@ func OpenState(src []byte) (State, error) {
 			return State{}, fmt.Errorf("%w: noncanonical empty refusal extension", ErrStateCorrupt)
 		}
 	}
-	if headerBytes == stateExecutionSessionHeaderBytes {
+	if headerBytes >= stateExecutionSessionHeaderBytes {
 		state.ExecutionSessionLapseCount = binary.LittleEndian.Uint64(src[664:672])
-		if state.ExecutionSessionLapseCount == 0 {
+		if headerBytes == stateExecutionSessionHeaderBytes && state.ExecutionSessionLapseCount == 0 {
 			return State{}, fmt.Errorf("%w: noncanonical empty execution-session extension", ErrStateCorrupt)
+		}
+	}
+	if headerBytes == stateReclaimFloorHeaderBytes {
+		state.TransactionReclaimFloor = int64(binary.LittleEndian.Uint64(src[672:680]))
+		if state.TransactionReclaimFloor <= 0 {
+			return State{}, fmt.Errorf("%w: noncanonical reclaim floor extension", ErrStateCorrupt)
 		}
 	}
 	cursor := headerBytes
@@ -517,6 +535,9 @@ func validateStateStructure(state State) error {
 	}
 	if !validStateCommitClock(state) {
 		return fmt.Errorf("%w: invalid commit clock", ErrStateCorrupt)
+	}
+	if state.TransactionReclaimFloor < 0 {
+		return fmt.Errorf("%w: invalid reclaim floor", ErrStateCorrupt)
 	}
 	return nil
 }
@@ -684,6 +705,7 @@ func equalState(left, right State) bool {
 		left.UnfencedSessionSlots == right.UnfencedSessionSlots &&
 		left.TransitionRefusal == right.TransitionRefusal &&
 		left.CommitClock == right.CommitClock &&
+		left.TransactionReclaimFloor == right.TransactionReclaimFloor &&
 		raftmodel.EqualConfState(left.ConfState, right.ConfState)
 }
 

@@ -369,7 +369,7 @@ the combined 50,000-row allowance if all rows are returned.
 | RF3 SQL point-read charge | the tier reservation (first tier 1 MiB); the located row's value bytes are added before it is copied, never the relation's document bound. A reservation larger than the SQL budget is refused as a buffer bound; a full budget as an admission bound | invariant |
 | RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
 | Replicated command / result / user relations / mutations / distinct mutations per table-group | 16 MiB / 16 MiB / 59 / 65,536 / 256 (`MaxDistinctMutations`) per command; a transaction target spans as many commands (pages) as it needs | hard |
-| Request-ledger admission per request | head + open-request row + plan + largest wave command + fixed future rows: 11,317 B for the two-target test write, so the development budget (64 MiB capacity, 8 MiB cleanup reserve) admits 5,188 concurrent requests | derived |
+| Request-ledger admission per request | head + open-request row + plan + largest wave command + fixed future rows: 11,325 B for the two-target test write, so the development budget (64 MiB capacity, 8 MiB cleanup reserve) admits 5,184 concurrent requests | derived |
 | Exactly-once sessions | 128 per development group, up to 1,048,576 (`max_sessions`) | default / hard |
 | Active execution pins | 1,048,576 per ledger-home group (`MaxActiveExecutionPins`), one per pin session | hard |
 | Unused pin session | 120 s after Open on the home group's commit clock | invariant |

@@ -44,6 +44,10 @@ type txnRecordState struct {
 	LeaseNanos uint64
 	// Digest is the record's expiry-independent VTCI digest.
 	Digest distributedtxn.Digest
+	// BeginWall is the record's begin wall. Every participant of the
+	// transaction staged after the record was created, at a begin wall no
+	// greater, so a cold resolver fences an absent target with it.
+	BeginWall int64
 	// Participants is decoded into the caller's slice until the record
 	// retires; a retired record keeps only its summary.
 	Participants []uint64
@@ -121,6 +125,7 @@ func (s *ReplicatedShardParticipantStore) beginTxnRecord(
 	id distributedtxn.ID,
 	participants []uint64,
 	lease time.Duration,
+	beginWall int64,
 ) (uint64, error) {
 	if lease <= 0 {
 		return 0, fmt.Errorf("%w: interactive lease %v", ErrReplicatedTransaction, lease)
@@ -138,6 +143,7 @@ func (s *ReplicatedShardParticipantStore) beginTxnRecord(
 	control := s.txnRecordControl(id, distributedtxn.ReplicatedBeginInteractiveCoordinator, 0)
 	control.PayloadKind = distributedtxn.ReplicatedPayloadInteractiveCoordinator
 	control.Payload = payload
+	control.BeginWall = beginWall
 	code, result, propErr := s.proposeTxnRecord(ctx, anchor, control)
 	if propErr == nil && code == replicatedstate.ResultApplied {
 		return result.Revision, nil
@@ -392,7 +398,7 @@ func decodeTxnRecord(record replicatedstate.TransactionRecoveryRecord, dst []uin
 		record.PayloadKind != distributedtxn.ReplicatedPayloadInteractiveCoordinator {
 		return txnRecordState{}, fmt.Errorf("%w: coordinator %x is not interactive", ErrReplicatedTransaction, record.ID[:4])
 	}
-	state := txnRecordState{Found: true, Revision: record.Revision}
+	state := txnRecordState{Found: true, Revision: record.Revision, BeginWall: record.BeginWall}
 	switch distributedtxn.CoordinatorState(record.State) {
 	case distributedtxn.CoordinatorStaging:
 		state.Status = txnRecordPending

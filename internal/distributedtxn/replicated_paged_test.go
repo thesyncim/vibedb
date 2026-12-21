@@ -97,6 +97,6 @@ func TestReplicatedPagedGolden(t *testing.T) {
 }
 
 var pagedGolden = map[string]string{
-	"command": "b91dd33b18e6a35d338c05fa23c7ce1b40136b149c15265097b3b09a966b4fdf",
+	"command": "62d4b4f44cdb44628d774d426fbe5fe4ab41e2a9d20257ab1a7209ce73f68a52",
 	"root":    "a3cc37b7c1cf047f3017cded1860a34aa2266fdecc6e220ee3ec1ab6df608a1c",
 }

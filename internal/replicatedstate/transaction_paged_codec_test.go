@@ -101,4 +101,4 @@ func TestPagedRecordGolden(t *testing.T) {
 	}
 }
 
-const pagedControlGolden = "06130ee55543d7a18862a167c8b0088e6f6f4d958e51bff2d1886992ce92c6da"
+const pagedControlGolden = "e2d17476615ffd65216238ac7465fffa2f9554d795c67cc56e4ad0175a2ded22"

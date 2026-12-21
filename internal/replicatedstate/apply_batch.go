@@ -830,9 +830,10 @@ func (m *Machine) nextBatchState(
 		RelationPlacementDigest:    current.RelationPlacementDigest,
 		FenceOriginDigest:          current.FenceOriginDigest, FenceApplied: current.FenceApplied,
 		HistoricalFenceCount: current.HistoricalFenceCount, HistoricalFenceSlots: current.HistoricalFenceSlots,
-		UnfencedSessionSlots: current.UnfencedSessionSlots,
-		TransitionRefusal:    current.TransitionRefusal,
-		CommitClock:          entryCommitClock(current.CommitClock, meta),
+		UnfencedSessionSlots:    current.UnfencedSessionSlots,
+		TransitionRefusal:       current.TransitionRefusal,
+		CommitClock:             entryCommitClock(current.CommitClock, meta),
+		TransactionReclaimFloor: current.TransactionReclaimFloor,
 	}
 }
 

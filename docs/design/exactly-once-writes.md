@@ -129,9 +129,9 @@ Every gateway can derive the same bound from the plan. A command over
 fails with `ErrDurableRequestPayloadOverReservation`. The terminal transition
 releases the reservation.
 
-For example, the two-target test reserves 11,317 bytes. With a 64 MiB
+For example, the two-target test reserves 11,325 bytes. With a 64 MiB
 capacity, an 8 MiB cleanup reserve and a 545-byte issuer record, that gives
-room for 5,188 requests of this size. Recalculate for your workload using
+room for 5,184 requests of this size. Recalculate for your workload using
 the [ledger budget](../operations/capacity-planning.md#request-ledger-budget).
 
 ### Stalled requests
@@ -572,7 +572,7 @@ A committed decision cannot be converted to an abort. A new request ID cannot re
 | After a checkpoint and reopen at each page, a paged release produces evidence only after cleanup. A local coordinator must also retire its abort. | [TestPagedSplitAbortReceipt](../../internal/replicatedstate/split_abort_receipt_test.go) |
 | The original group has left the catalog and a child voter holds the receipt. | [TestArchivedAbortAfterParentRemoval](../../gateway/replicated_split_abort_test.go) |
 | A terminal outcome is replayed from replicated state alone, by a gateway that never saw the request. | `TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly` in [replicated_request_service_test.go](../../gateway/replicated_request_service_test.go) |
-| The ledger admits exactly the number of requests its byte arithmetic predicts (11,317 bytes each, 5,188 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |
+| The ledger admits exactly the number of requests its byte arithmetic predicts (11,325 bytes each, 5,184 in the development budget). | `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` in [replicated_request_ledger_budget_test.go](../../gateway/replicated_request_ledger_budget_test.go) |
 | Recovery replays a request abandoned before its execution pin. | `TestDurableRequestRecoveryReplaysRequestAbandonedBeforePin` in [replicated_request_recovery_wire_test.go](../../gateway/replicated_request_recovery_wire_test.go) |
 | Recovery never attempts a request a local call is driving. | `TestDurableRequestRecoveryNeverAttemptsALocallyDrivenRequest` in [replicated_request_recovery_live_test.go](../../gateway/replicated_request_recovery_live_test.go) |
 | Recovery aborts a stall that can never clear before commit, and never turns a committed coordinator into an abort. | `TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls` and `TestDurableRequestRecoveryAbortStuckPreservesCommittedCoordinator` in [replicated_request_recovery_abort_test.go](../../gateway/replicated_request_recovery_abort_test.go) |

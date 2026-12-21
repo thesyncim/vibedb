@@ -25,11 +25,11 @@ func TestRetiredTransactionControlsReclaimedPastRetentionWindow(t *testing.T) {
 				Value: []byte(fmt.Sprintf(`{"seed":%d}`, seed)),
 			}},
 		}}
-		begin := transactionCompletionCommand(
-			t, fixture.binding, fusedLocalBeginControl(
-				t, fixture.binding, fixture.machine.manifestDigest, id, batches,
-			), batches,
-		)
+		// Each transaction begins after the last: the reclaim floor admits
+		// only begins past every reclaimed one.
+		beginControl := fusedLocalBeginControl(t, fixture.binding, fixture.machine.manifestDigest, id, batches)
+		beginControl.BeginWall = int64(seed)
+		begin := transactionCompletionCommand(t, fixture.binding, beginControl, batches)
 		applied++
 		applyTransactionCommand(t, fixture.machine, applied, begin)
 
@@ -129,9 +129,9 @@ func TestRetiredTransactionControlsReclaimedBeforeHittingCeiling(t *testing.T) {
 				Value: []byte(fmt.Sprintf(`{"i":%d}`, i)),
 			}},
 		}}
-		stage := transactionCompletionCommand(
-			t, fixture.binding, fusedTargetControl(t, fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches), batches,
-		)
+		stageControl := fusedTargetControl(t, fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches)
+		stageControl.BeginWall = int64(i)
+		stage := transactionCompletionCommand(t, fixture.binding, stageControl, batches)
 		// Admission must NOT hit ErrAdmissionBound because retired controls are reclaimed!
 		if err := fixture.machine.AdmitCommand(stage); err != nil {
 			t.Fatalf("txn %d AdmitCommand hit ceiling unexpectedly: %v (controls=%d active=%d retiredHeap=%d)",
@@ -163,9 +163,9 @@ func TestRetiredTransactionControlsReclaimedBeforeHittingCeiling(t *testing.T) {
 				Value: []byte(fmt.Sprintf(`{"a":%d}`, i)),
 			}},
 		}}
-		stage := transactionCompletionCommand(
-			t, fixture.binding, fusedTargetControl(t, fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches), batches,
-		)
+		stageControl := fusedTargetControl(t, fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches)
+		stageControl.BeginWall = 16 + int64(i)
+		stage := transactionCompletionCommand(t, fixture.binding, stageControl, batches)
 		if err := fixture.machine.AdmitCommand(stage); err != nil {
 			t.Fatalf("active txn %d admission failed: %v", i, err)
 		}
@@ -185,9 +185,9 @@ func TestRetiredTransactionControlsReclaimedBeforeHittingCeiling(t *testing.T) {
 			Value: []byte(`{"a":9}`),
 		}},
 	}}
-	ninthStage := transactionCompletionCommand(
-		t, fixture.binding, fusedTargetControl(t, fixture, ninthID, distributedtxn.ReplicatedStagePrepareTarget, 0, ninthBatches), ninthBatches,
-	)
+	ninthControl := fusedTargetControl(t, fixture, ninthID, distributedtxn.ReplicatedStagePrepareTarget, 0, ninthBatches)
+	ninthControl.BeginWall = 25
+	ninthStage := transactionCompletionCommand(t, fixture.binding, ninthControl, ninthBatches)
 	if err := fixture.machine.AdmitCommand(ninthStage); !errors.Is(err, ErrAdmissionBound) {
 		t.Fatalf("9th active txn admission = %v, want ErrAdmissionBound", err)
 	}
