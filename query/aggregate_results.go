@@ -221,12 +221,18 @@ func stageAggregateResults(
 			moved := *authored
 			moved.Alias = name
 			groups.Columns = append(groups.Columns, moved)
-			col.Path = column(name, authored.Pos)
-			col.Path.Type = sqlast.ScalarType(&sqlast.ScalarExpr{
+			call := &sqlast.ScalarExpr{
 				Kind: sqlast.ScalarAggregate, Agg: authored.Agg, Path: authored.Path,
 				TypedConstant: authored.AggDistinct, Pos: authored.Pos,
-			})
-			staged, paths, mapped = append(staged, nil), append(paths, nil), append(mapped, col.Path)
+			}
+			col.Path = column(name, authored.Pos)
+			col.Path.Type = sqlast.ScalarType(call)
+			if authored.AggFilter != nil || authored.AggSeparator != "" || len(authored.AggOrder) != 0 {
+				// The call does not spell the column's whole aggregate, so
+				// no other reference may share it.
+				call = nil
+			}
+			staged, paths, mapped = append(staged, call), append(paths, nil), append(mapped, col.Path)
 		case authored.Scalar != nil:
 			if col.Scalar, err = scalar(authored.Scalar); err != nil {
 				return nil, err
@@ -282,7 +288,7 @@ func firstNestedExtendedAggregatePos(tree *sqlast.SelectStmt) (int, bool) {
 		}
 	}
 	for i := range tree.OrderBy {
-		if pos, ok := scalarExtendedAggregatePos(tree.OrderBy[i].Scalar); ok {
+		if pos, ok := scalarExtendedAggregatePos(nestedOrderScalar(tree.OrderBy[i].Scalar)); ok {
 			return pos, true
 		}
 	}
@@ -308,11 +314,23 @@ func firstNestedAggregatePos(tree *sqlast.SelectStmt) (int, bool) {
 		}
 	}
 	for i := range tree.OrderBy {
-		if pos, ok := scalarAggregatePos(tree.OrderBy[i].Scalar); ok {
+		if pos, ok := scalarAggregatePos(nestedOrderScalar(tree.OrderBy[i].Scalar)); ok {
 			return pos, true
 		}
 	}
 	return predicateNestedAggregatePos(tree.Having)
+}
+
+// nestedOrderScalar is a computed ORDER BY key that is more than one
+// aggregate call, which the grouped stages sort by natively; nil otherwise.
+func nestedOrderScalar(expr *sqlast.ScalarExpr) *sqlast.ScalarExpr {
+	if expr == nil || expr.Kind == sqlast.ScalarAggregate {
+		return nil
+	}
+	if _, _, whole := unwrapScalarExtendedAgg(expr); whole {
+		return nil
+	}
+	return expr
 }
 
 // predicateNestedAggregatePos reports the position of the first aggregate a

@@ -63,6 +63,14 @@ func TestAggregateExpressionArguments(t *testing.T) {
 				[]string{"g", "bool_and", "bool_or"}, []string{"x|true|false", "y|false|true"}},
 			{`SELECT SUM(1) FROM t`, nil,
 				[]string{"sum"}, []string{"5"}},
+			// An expression reads a DISTINCT, FILTER or computed-argument
+			// aggregate's result.
+			{`SELECT g, COUNT(DISTINCT a)+1 FROM t GROUP BY g ORDER BY g`, nil,
+				[]string{"g", "?column?"}, []string{"x|3", "y|3"}},
+			{`SELECT g FROM t GROUP BY g HAVING SUM(b) FILTER (WHERE a > 1) > 3 ORDER BY g`, nil,
+				[]string{"g"}, []string{"x", "y"}},
+			{`SELECT g, SUM(a*2) FILTER (WHERE b > 1) + COUNT(DISTINCT a%2) FROM t GROUP BY g ORDER BY g`, nil,
+				[]string{"g", "?column?"}, []string{"x|9", "y|12"}},
 			{`SELECT g, SUM(a*2) OVER (PARTITION BY g) FROM t ORDER BY id`, nil,
 				[]string{"g", "sum"}, []string{"x|8", "x|8", "y|14", "y|14", "y|14"}},
 		}
@@ -83,8 +91,6 @@ func TestAggregateExpressionArguments(t *testing.T) {
 		// Shapes still outside the planner fail explicitly, never by
 		// dropping FILTER or DISTINCT.
 		for _, q := range []string{
-			`SELECT g, COUNT(DISTINCT a)+1 FROM t GROUP BY g`,
-			`SELECT g FROM t GROUP BY g HAVING SUM(b) FILTER (WHERE a > 1) > 3`,
 			`SELECT g, SUM(a*2), (SELECT COUNT(*) FROM t u WHERE u.g = t.g) FROM t GROUP BY g`,
 		} {
 			rows, err := db.Query(q)
