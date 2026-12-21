@@ -11,15 +11,20 @@ import (
 	"github.com/thesyncim/vibedb/query"
 )
 
-// The wire baseline benchmarks measure the current row-major JSON cell
-// grammar end to end on the real encoders and decoders:
+// The wire baseline benchmarks were written against the row-major JSON cell
+// grammar (wire v1); their numbers for that grammar are recorded in
+// docs/design/cluster-wire-inventory.md. They now run over the columnar v2
+// frames but keep the legacy consumer shape: every decode goes through
+// ShardResponse.JSONRows and the gateway's per-cell query.ParseJSONCell, so
+// they measure the long-tail JSON bridge. BenchmarkWireColwire measures the
+// typed paths on the same datasets.
 //
 //	encode           encodeSQLReadCursorInto over a query.Cursor (RF3 SQL read)
 //	encode_rowbatch  streamCursorBatches' cell loop + FrameEncoder.EncodeResponse
 //	decode_frame     DecodeReplicatedSQLResponseInto with a reused workspace
 //	decode_parse     the gateway's per-cell query.ParseJSONCell into a
-//	                 column-major query.Result (materializeGatewayResult)
-//	decode           decode_frame + decode_parse
+//	                 column-major query.Result
+//	decode           decode_frame + JSONRows + decode_parse
 //	decode_rowbatch  decodeResponseBodyInto over the row-batch frames + parse
 //	roundtrip        encode + decode
 //
@@ -306,15 +311,15 @@ func BenchmarkWireBaseline(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if len(resp.Rows) != wireBaselineRows {
-				b.Fatalf("decoded %d rows", len(resp.Rows))
+			if len(resp.JSONRows()) != wireBaselineRows {
+				b.Fatalf("decoded %d rows", len(resp.JSONRows()))
 			}
 			return resp
 		}
 		// Sanity: decode+parse reproduces the source cells' JSON.
 		{
 			resp := decodeFrame(frame)
-			if err := gatewayParse(&parsed, resp.Columns, resp.Rows); err != nil {
+			if err := gatewayParse(&parsed, resp.Columns, resp.JSONRows()); err != nil {
 				b.Fatal(err)
 			}
 			for c := range res.Columns {
@@ -355,7 +360,7 @@ func BenchmarkWireBaseline(b *testing.B) {
 		})
 		resp := decodeFrame(frame)
 		wireColumns := append([]Column(nil), resp.Columns...)
-		wireRows := append([][]Cell(nil), resp.Rows...)
+		wireRows := append([][]Cell(nil), resp.JSONRows()...)
 		b.Run(ds.name+"/decode_parse", func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(frameBytes))
@@ -371,7 +376,7 @@ func BenchmarkWireBaseline(b *testing.B) {
 			b.SetBytes(int64(frameBytes))
 			for b.Loop() {
 				resp := decodeFrame(frame)
-				if err := gatewayParse(&parsed, resp.Columns, resp.Rows); err != nil {
+				if err := gatewayParse(&parsed, resp.Columns, resp.JSONRows()); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -392,7 +397,7 @@ func BenchmarkWireBaseline(b *testing.B) {
 					if resp.RowBatch.Sequence == 0 {
 						columns = resp.Columns
 					}
-					rows = append(rows, resp.Rows...)
+					rows = append(rows, resp.JSONRows()...)
 				}
 				if err := gatewayParse(&parsed, columns, rows); err != nil {
 					b.Fatal(err)
@@ -407,7 +412,7 @@ func BenchmarkWireBaseline(b *testing.B) {
 			for b.Loop() {
 				dst = encodeOnce(dst)
 				resp := decodeFrame(dst)
-				if err := gatewayParse(&parsed, resp.Columns, resp.Rows); err != nil {
+				if err := gatewayParse(&parsed, resp.Columns, resp.JSONRows()); err != nil {
 					b.Fatal(err)
 				}
 			}
