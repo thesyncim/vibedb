@@ -202,6 +202,11 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 				return err
 			}
 		}
+		// The stage describes and reads the file itself: write the
+		// set's buffered appends before anything else looks at it.
+		if err := set.flush(); err != nil {
+			return err
+		}
 		inline, page, maxPage := dirty[i].table.collection.ValueGeometry()
 		for wi := range set.count {
 			e := set.entry(wi)
@@ -236,12 +241,9 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		if len(set.table.mem) == 0 {
 			continue
 		}
-		if stage.punch {
-			if err := punchSpill(sp.file, set.table.off, uint64(len(set.table.mem))); err != nil {
-				stage.punch = false
-			}
+		if !sp.releaseTable(set.table.off, set.table.mem) {
+			stage.punch = false
 		}
-		sp.unmap(set.table.off, set.table.mem)
 		set.table = txSpillRegion{}
 	}
 	if err := stage.checkDiskSpace(filepath.Dir(d.path), growth, dataBytes); err != nil {

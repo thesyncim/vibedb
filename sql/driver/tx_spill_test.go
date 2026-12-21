@@ -319,10 +319,12 @@ func TestTxSpillDiskFullRollsBack(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
 		t.Fatal(err)
 	}
+	// Appends are written in large batches, so the third write already
+	// lands well inside the transaction.
 	writes := 0
 	txSpillWriteHook = func(file *os.File, b []byte, off int64) (int, error) {
 		writes++
-		if writes > 2000 {
+		if writes > 2 {
 			return 0, syscall.ENOSPC
 		}
 		return file.WriteAt(b, off)
@@ -482,7 +484,7 @@ func TestTxSpillBoundedMemory(t *testing.T) {
 	}
 	// Flat: from a fifth of the way in to the end, resident memory may not
 	// grow by more than one trim window plus slack, however many rows follow.
-	if maxRSS > baseRSS+(txSpillTrimBytes+32<<20) {
+	if maxRSS > baseRSS+(int64(txSpillTrimBytes)+32<<20) {
 		t.Fatalf("rss grew from %d MiB to %d MiB", baseRSS>>20, maxRSS>>20)
 	}
 	if err := tx.Commit(); err != nil {
@@ -508,22 +510,27 @@ func TestTxSpillRecycledHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	off := first.table.off
-	if _, _, err := first.put("old", []byte("original"), false, false, 0); err != nil {
+	// A key below the last one makes the set build its hash table.
+	for _, k := range []string{"old", "a"} {
+		if _, _, err := first.put(k, []byte("original"), false, false, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	off, size := first.table.off, uint64(len(first.table.mem))
+	if err := first.rehash(first.slots * 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.grow(); err != nil {
-		t.Fatal(err)
-	}
-	second, err := newTxSpillSet(sp)
+	reused, mem, err := sp.tableRegion(size)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.table.off != off {
+	if reused != off {
 		t.Fatal("expected to reuse the freed hash region")
 	}
-	if _, ordinal := second.slotAt(first.hash("old") >> second.slotShift); ordinal != 0 {
-		t.Fatal("recycled hash still contains a foreign ordinal")
+	for i, b := range mem {
+		if b != 0 {
+			t.Fatalf("recycled hash region byte %d = %d, want zero", i, b)
+		}
 	}
 	if m, ok := first.get("old"); !ok || string(m.bytes) != "original" {
 		t.Fatal("original entry lost after growth")

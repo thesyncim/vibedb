@@ -3003,6 +3003,10 @@ type commitDirtyTable struct {
 	name   string
 	state  *txTable
 	table  *table
+	// unchanged records that nothing committed to the table since the
+	// transaction began, so every key still has the existence it was
+	// written against and needs no per-key validation.
+	unchanged bool
 }
 
 func (t *tx) Commit() error {
@@ -3108,20 +3112,26 @@ func (t *tx) Commit() error {
 				ErrTransactionConflict, name,
 			)
 		}
-		key, historyOverflow, conflict := t.writeConflict(state)
-		if conflict {
-			if historyOverflow {
+		// Every commit to the table advances its revision, so a table whose
+		// revision has not moved since BEGIN cannot conflict: skip the
+		// per-key checks, which cost one lookup per written row.
+		unchanged := state.conflicts != nil && !state.conflicts.changedSince(state.conflictRevision)
+		if !unchanged {
+			key, historyOverflow, conflict := t.writeConflict(state)
+			if conflict {
+				if historyOverflow {
+					return fmt.Errorf(
+						"%w: table %q exceeded its bounded conflict history after BEGIN",
+						ErrTransactionConflict, name,
+					)
+				}
 				return fmt.Errorf(
-					"%w: table %q exceeded its bounded conflict history after BEGIN",
-					ErrTransactionConflict, name,
+					"%w: table %q key %q changed after BEGIN",
+					ErrTransactionConflict, name, key,
 				)
 			}
-			return fmt.Errorf(
-				"%w: table %q key %q changed after BEGIN",
-				ErrTransactionConflict, name, key,
-			)
 		}
-		dirty = append(dirty, commitDirtyTable{name: name, state: state, table: table})
+		dirty = append(dirty, commitDirtyTable{name: name, state: state, table: table, unchanged: unchanged})
 	}
 
 	// Materialize every absent dirty table as an EMPTY durable file first. The
@@ -3145,6 +3155,9 @@ func (t *tx) Commit() error {
 	}
 
 	for i := range dirty {
+		if dirty[i].unchanged {
+			continue
+		}
 		if err := t.validateWriteSet(
 			dirty[i].table.collection, dirty[i].name, dirty[i].state,
 		); err != nil {

@@ -69,14 +69,15 @@ const (
 	// txSpillAlign aligns every region's file offset and length to the largest
 	// page size of a supported platform.
 	txSpillAlign = 64 << 10
-	// txSpillTrimBytes bounds the mapped bytes a write set may fault in
-	// between trims of the resident set. Random accesses are charged a
-	// whole page each.
-	txSpillTrimBytes = 64 << 20
 
 	txSpillFlagRemove  = 1
 	txSpillFlagExisted = 2
 )
+
+// txSpillTrimBytes bounds the mapped bytes a write set may fault in between
+// trims of the resident set. Random accesses are charged a whole page each.
+// Tests lower it.
+var txSpillTrimBytes uint64 = 64 << 20
 
 // txSpillThreshold is the estimated heap bytes at which a table's write set
 // moves to disk. Tests lower it.
@@ -102,9 +103,12 @@ type txSpill struct {
 	file    *os.File
 	end     uint64
 	free    map[uint64][]uint64
-	regions [][]byte
+	regions []txSpillMapping
 	touched uint64
-	err     error
+	// dirty holds freed ranges that could not be punched: they hold stale
+	// bytes and are cleared before reuse as a hash table.
+	dirty map[uint64]bool
+	err   error
 	// keep is set once the file is a committed stage: closing it then
 	// leaves the file for apply or recovery to remove.
 	keep bool
@@ -158,7 +162,7 @@ func (s *txSpill) close() error {
 		return nil
 	}
 	for _, region := range s.regions {
-		retireSpillRegion(region)
+		retireSpillRegion(region.mem)
 	}
 	s.regions = nil
 	err := s.file.Close()
@@ -201,9 +205,20 @@ func (s *txSpill) writeAt(b []byte, off uint64) error {
 	return nil
 }
 
-// region allocates and maps size bytes (a multiple of txSpillAlign), reusing a
-// freed range of the same size when one exists.
+// region allocates and maps size bytes (a multiple of txSpillAlign) read-only,
+// reusing a freed range of the same size when one exists.
 func (s *txSpill) region(size uint64) (uint64, []byte, error) {
+	return s.mapRange(size, false)
+}
+
+// tableRegion allocates size bytes of zeros mapped writable, for a hash table.
+// Its blocks are allocated up front, so writing through the mapping can never
+// meet a full disk.
+func (s *txSpill) tableRegion(size uint64) (uint64, []byte, error) {
+	return s.mapRange(size, true)
+}
+
+func (s *txSpill) mapRange(size uint64, writable bool) (uint64, []byte, error) {
 	if s.err != nil {
 		return 0, nil, s.err
 	}
@@ -212,6 +227,8 @@ func (s *txSpill) region(size uint64) (uint64, []byte, error) {
 	}
 	var off uint64
 	if list := s.free[size]; len(list) > 0 {
+		// A freed range was punched when it was released (releaseTable),
+		// so it reads as zeros unless the file system cannot punch.
 		off = list[len(list)-1]
 		s.free[size] = list[:len(list)-1]
 	} else {
@@ -225,31 +242,57 @@ func (s *txSpill) region(size uint64) (uint64, []byte, error) {
 		}
 		s.end = end
 	}
-	mem, err := mapSpillRegion(s.file, off, int(size))
+	if writable {
+		if err := s.allocate(off, size); err != nil {
+			s.release(off, size)
+			return 0, nil, err
+		}
+	}
+	mem, err := mapSpillRegion(s.file, off, int(size), writable)
 	if err != nil {
 		s.release(off, size)
 		return 0, nil, s.fail(err)
 	}
-	s.regions = append(s.regions, mem)
+	if writable && s.dirty[off] {
+		clear(mem)
+	}
+	delete(s.dirty, off)
+	s.regions = append(s.regions, txSpillMapping{off: off, mem: mem, writable: writable})
 	return off, mem, nil
+}
+
+// allocate gives [off, off+size) real blocks holding zeros. Where the file
+// system cannot allocate a range directly, zeros are written in large
+// chunks; either way a later write through a mapping overwrites allocated
+// blocks.
+func (s *txSpill) allocate(off, size uint64) error {
+	if allocateSpill(s.file, off, size) == nil {
+		return nil
+	}
+	for pos := uint64(0); pos < size; pos += uint64(len(spillZeros)) {
+		if err := s.writeAt(spillZeros[:min(uint64(len(spillZeros)), size-pos)], off+pos); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // mapExisting maps an existing range of a stage file read back for recovery.
 func (s *txSpill) mapExisting(off, size uint64) ([]byte, error) {
-	mem, err := mapSpillRegion(s.file, off, int(size))
+	mem, err := mapSpillRegion(s.file, off, int(size), false)
 	if err != nil {
 		return nil, s.fail(err)
 	}
-	s.regions = append(s.regions, mem)
+	s.regions = append(s.regions, txSpillMapping{off: off, mem: mem})
 	return mem, nil
 }
 
 // unmap retires one region's mapping and returns its file range for reuse.
-// Only regions the write set never exposes to callers (hash tables) are
-// released before the transaction ends.
+// Only regions the write set never exposes to callers (hash tables, sort
+// runs) are released before the transaction ends.
 func (s *txSpill) unmap(off uint64, mem []byte) {
 	for i, region := range s.regions {
-		if len(region) != 0 && &region[0] == &mem[0] {
+		if len(region.mem) != 0 && &region.mem[0] == &mem[0] {
 			s.regions[i] = s.regions[len(s.regions)-1]
 			s.regions = s.regions[:len(s.regions)-1]
 			break
@@ -257,6 +300,29 @@ func (s *txSpill) unmap(off uint64, mem []byte) {
 	}
 	retireSpillRegion(mem)
 	s.release(off, uint64(len(mem)))
+}
+
+// releaseTable retires a hash table. Its dirty pages are scratch: they are
+// discarded rather than written back, and its blocks are deallocated so the
+// range reads as zeros when it is reused. It reports whether the file system
+// deallocated the range.
+func (s *txSpill) releaseTable(off uint64, mem []byte) bool {
+	discardSpillPages(mem)
+	if punchSpill(s.file, off, uint64(len(mem))) != nil {
+		// Without hole punching the next user clears the range itself.
+		s.unmapDirty(off, mem)
+		return false
+	}
+	s.unmap(off, mem)
+	return true
+}
+
+func (s *txSpill) unmapDirty(off uint64, mem []byte) {
+	s.unmap(off, mem)
+	if s.dirty == nil {
+		s.dirty = make(map[uint64]bool)
+	}
+	s.dirty[off] = true
 }
 
 func (s *txSpill) release(off, size uint64) {
@@ -267,7 +333,8 @@ func (s *txSpill) release(off, size uint64) {
 }
 
 // touch accounts mapped bytes read and trims the resident set once enough
-// have accumulated. Trimming never invalidates a mapping.
+// have accumulated. Trimming never invalidates a mapping or a view, and
+// never evicts the pages from the page cache.
 func (s *txSpill) touch(n uint64) {
 	s.touched += n
 	if s.touched < txSpillTrimBytes {
@@ -275,8 +342,17 @@ func (s *txSpill) touch(n uint64) {
 	}
 	s.touched = 0
 	for _, region := range s.regions {
-		trimSpillRegion(region)
+		trimSpillRegion(s.file, region)
 	}
+}
+
+// txSpillMapping is one live mapping of the file. Only hash tables are mapped
+// writable: their blocks are allocated before the mapping is written, so a
+// full disk is still a clean error from the allocation, never a fault.
+type txSpillMapping struct {
+	off      uint64
+	mem      []byte
+	writable bool
 }
 
 const (
@@ -308,15 +384,35 @@ type txSpillSet struct {
 	entries []txSpillRegion
 	count   uint64
 	// ascending is set while every new key arrived above the previous new
-	// key, so first-write order is key order.
+	// key, so first-write order is key order. An ascending set needs no
+	// hash table: a key above the last one is new, and any other key is
+	// found by binary search. The table is built when order first breaks.
 	ascending bool
 
 	table     txSpillRegion
 	slots     uint64
 	slotShift uint
 
+	// Appends are staged in two reused buffers and written in large
+	// chunks: dbuf holds data region bytes [dbufAt, dataTail) of the last
+	// data region, ebuf holds the entries from ordinal ebufFirst. A read
+	// that hands out a view of buffered bytes writes them first; reads that
+	// only compare or decode use the buffer directly.
+	dbuf      []byte
+	dbufAt    uint64
+	ebuf      []byte
+	ebufFirst uint64
+
 	scratch [txSpillEntryBytes]byte
 }
+
+// txSpillDataBuffer and txSpillEntryBuffer size the append buffers: large
+// enough that the file system allocates and writes in big extents, small
+// enough to stay a fixed cost per spilled table.
+const (
+	txSpillDataBuffer  = 1 << 20
+	txSpillEntryBuffer = 4096 * txSpillEntryBytes
+)
 
 type txSpillEntry struct {
 	hash, region, off, docLen, docCap, rev uint64
@@ -324,32 +420,16 @@ type txSpillEntry struct {
 }
 
 func newTxSpillSet(sp *txSpill) (*txSpillSet, error) {
-	set := &txSpillSet{sp: sp, seed: maphash.MakeSeed(), ascending: true}
-	if err := set.allocTable(txSpillMinSlots); err != nil {
-		return nil, err
-	}
-	return set, nil
+	return &txSpillSet{sp: sp, seed: maphash.MakeSeed(), ascending: true}, sp.err
 }
 
 // Every region is a multiple of txSpillAlign. Shared read-only source for pwrite.
 var spillZeros [txSpillAlign]byte
 
 func (w *txSpillSet) allocTable(slots uint64) error {
-	// A fresh extension reads as zeros, but a recycled region can still
-	// contain another table's ordinals. Linear probing needs empty slots
-	// to terminate. Discard old blocks, or overwrite in bounded chunks
-	// when the file system lacks hole punching.
-	end := w.sp.end
-	off, mem, err := w.sp.region(slots * txSpillSlotBytes)
+	off, mem, err := w.sp.tableRegion(slots * txSpillSlotBytes)
 	if err != nil {
 		return err
-	}
-	if off < end && punchSpill(w.sp.file, off, uint64(len(mem))) != nil {
-		for pos := 0; pos < len(mem); pos += len(spillZeros) {
-			if err := w.sp.writeAt(spillZeros[:], off+uint64(pos)); err != nil {
-				return err
-			}
-		}
 	}
 	w.table = txSpillRegion{off: off, mem: mem}
 	w.slots = slots
@@ -368,11 +448,10 @@ func (w *txSpillSet) slotAt(pos uint64) (hash, ordinal uint64) {
 	return binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])
 }
 
-func (w *txSpillSet) writeSlot(pos, hash, ordinal uint64) error {
-	b := w.scratch[:txSpillSlotBytes]
-	binary.LittleEndian.PutUint64(b[:], hash)
+func (w *txSpillSet) writeSlot(pos, hash, ordinal uint64) {
+	b := w.table.mem[pos*txSpillSlotBytes : pos*txSpillSlotBytes+txSpillSlotBytes]
+	binary.LittleEndian.PutUint64(b, hash)
 	binary.LittleEndian.PutUint64(b[8:], ordinal)
-	return w.sp.writeAt(b[:], w.table.off+pos*txSpillSlotBytes)
 }
 
 // entryLocation maps an ordinal to its entry region and byte offset.
@@ -384,9 +463,14 @@ func entryLocation(i uint64) (region int, offset uint64) {
 }
 
 func (w *txSpillSet) entry(i uint64) txSpillEntry {
-	region, offset := entryLocation(i)
-	b := w.entries[region].mem[offset : offset+txSpillEntryBytes]
-	w.sp.touch(txSpillEntryBytes)
+	var b []byte
+	if at := (i - w.ebufFirst) * txSpillEntryBytes; i >= w.ebufFirst && at < uint64(len(w.ebuf)) {
+		b = w.ebuf[at : at+txSpillEntryBytes]
+	} else {
+		region, offset := entryLocation(i)
+		b = w.entries[region].mem[offset : offset+txSpillEntryBytes]
+		w.sp.touch(txSpillEntryBytes)
+	}
 	return txSpillEntry{
 		hash:   binary.LittleEndian.Uint64(b[0:]),
 		region: binary.LittleEndian.Uint64(b[8:]),
@@ -410,7 +494,28 @@ func (w *txSpillSet) writeEntry(i uint64, e txSpillEntry) error {
 		}
 		w.entries = append(w.entries, txSpillRegion{off: off, mem: mem})
 	}
-	b := w.scratch[:]
+	var b []byte
+	switch at := (i - w.ebufFirst) * txSpillEntryBytes; {
+	case i >= w.ebufFirst && at < uint64(len(w.ebuf)):
+		b = w.ebuf[at : at+txSpillEntryBytes]
+	case i >= w.ebufFirst && at == uint64(len(w.ebuf)):
+		// The next append. The buffer holds one region's entries only.
+		if len(w.ebuf) == txSpillEntryBuffer || (len(w.ebuf) != 0 && region != w.ebufRegion()) {
+			if err := w.flushEntries(); err != nil {
+				return err
+			}
+		}
+		if w.ebuf == nil {
+			w.ebuf = make([]byte, 0, txSpillEntryBuffer)
+		}
+		if len(w.ebuf) == 0 {
+			w.ebufFirst = i
+		}
+		w.ebuf = w.ebuf[:len(w.ebuf)+txSpillEntryBytes]
+		b = w.ebuf[len(w.ebuf)-txSpillEntryBytes:]
+	default:
+		b = w.scratch[:]
+	}
 	binary.LittleEndian.PutUint64(b[0:], e.hash)
 	binary.LittleEndian.PutUint64(b[8:], e.region)
 	binary.LittleEndian.PutUint64(b[16:], e.off)
@@ -420,13 +525,87 @@ func (w *txSpillSet) writeEntry(i uint64, e txSpillEntry) error {
 	binary.LittleEndian.PutUint32(b[48:], e.keyLen)
 	binary.LittleEndian.PutUint32(b[52:], e.flags)
 	binary.LittleEndian.PutUint32(b[56:], e.sum)
-	return w.sp.writeAt(b, w.entries[region].off+offset)
+	binary.LittleEndian.PutUint32(b[60:], 0)
+	if &b[0] == &w.scratch[0] {
+		return w.sp.writeAt(b, w.entries[region].off+offset)
+	}
+	return nil
+}
+
+func (w *txSpillSet) ebufRegion() int {
+	region, _ := entryLocation(w.ebufFirst)
+	return region
+}
+
+// flushEntries writes the buffered entries with one write.
+func (w *txSpillSet) flushEntries() error {
+	if len(w.ebuf) == 0 {
+		return w.sp.err
+	}
+	region, offset := entryLocation(w.ebufFirst)
+	if err := w.sp.writeAt(w.ebuf, w.entries[region].off+offset); err != nil {
+		return err
+	}
+	w.ebufFirst += uint64(len(w.ebuf)) / txSpillEntryBytes
+	w.ebuf = w.ebuf[:0]
+	return nil
+}
+
+// flushData writes the buffered data bytes with one write.
+func (w *txSpillSet) flushData() error {
+	if len(w.dbuf) == 0 {
+		return w.sp.err
+	}
+	region := &w.data[len(w.data)-1]
+	if err := w.sp.writeAt(w.dbuf, region.off+w.dbufAt); err != nil {
+		return err
+	}
+	w.dbufAt += uint64(len(w.dbuf))
+	w.dbuf = w.dbuf[:0]
+	return nil
+}
+
+// flush writes every buffered append, so the file holds the whole set.
+func (w *txSpillSet) flush() error {
+	if err := w.flushData(); err != nil {
+		return err
+	}
+	return w.flushEntries()
+}
+
+// bytesAt returns n bytes of data region r at off without writing buffered
+// bytes out. The slice may alias the append buffer: callers only compare
+// or checksum it and never retain it.
+func (w *txSpillSet) bytesAt(r, off, n uint64) []byte {
+	if len(w.dbuf) != 0 && r == uint64(len(w.data)-1) && off >= w.dbufAt {
+		at := off - w.dbufAt
+		return w.dbuf[at : at+n : at+n]
+	}
+	w.sp.touch(n)
+	mem := w.data[r].mem
+	return mem[off : off+n : off+n]
+}
+
+// viewAt returns n bytes of data region r at off as a view that stays valid
+// until the transaction ends, writing buffered bytes out first if needed.
+func (w *txSpillSet) viewAt(r, off, n uint64) []byte {
+	if len(w.dbuf) != 0 && r == uint64(len(w.data)-1) && off+n > w.dbufAt {
+		// A failed write poisons the transaction; the view then reads
+		// zeros and nothing built from it can commit.
+		_ = w.flushData()
+	}
+	w.sp.touch(n)
+	mem := w.data[r].mem
+	return mem[off : off+n : off+n]
 }
 
 func (w *txSpillSet) keyOf(e txSpillEntry) string {
-	mem := w.data[e.region].mem
-	w.sp.touch(uint64(e.keyLen))
-	return byteview.String(mem[e.off : e.off+uint64(e.keyLen) : e.off+uint64(e.keyLen)])
+	return byteview.String(w.viewAt(e.region, e.off, uint64(e.keyLen)))
+}
+
+// keyBytes is e's key for comparison only; it may alias the append buffer.
+func (w *txSpillSet) keyBytes(e txSpillEntry) string {
+	return byteview.String(w.bytesAt(e.region, e.off, uint64(e.keyLen)))
 }
 
 func (w *txSpillSet) mutationOf(e txSpillEntry) txMutation {
@@ -436,16 +615,16 @@ func (w *txSpillSet) mutationOf(e txSpillEntry) txMutation {
 		conflictRevision: e.rev,
 	}
 	if !m.remove {
-		start := e.off + uint64(e.keyLen)
-		mem := w.data[e.region].mem
-		m.bytes = mem[start : start+e.docLen : start+e.docLen]
-		w.sp.touch(e.docLen)
+		m.bytes = w.viewAt(e.region, e.off+uint64(e.keyLen), e.docLen)
 	}
 	return m
 }
 
-// find returns key's ordinal and slot position.
+// find returns key's ordinal and, for a hashed set, its slot position.
 func (w *txSpillSet) find(key string, h uint64) (ordinal, pos uint64, ok bool) {
+	if w.table.mem == nil {
+		return w.search(key)
+	}
 	mask := w.slots - 1
 	for pos = w.home(h); ; pos = (pos + 1) & mask {
 		w.sp.touch(txSpillPageBytes)
@@ -456,11 +635,34 @@ func (w *txSpillSet) find(key string, h uint64) (ordinal, pos uint64, ok bool) {
 		if slotHash == h {
 			// The entry and its key are two more random pages.
 			w.sp.touch(2 * txSpillPageBytes)
-			if w.keyOf(w.entry(slotOrdinal-1)) == key {
+			if w.keyBytes(w.entry(slotOrdinal-1)) == key {
 				return slotOrdinal - 1, pos, true
 			}
 		}
 	}
+}
+
+// search finds key in an ascending set without a hash table: entries are in
+// key order, so a key above the last is absent and any other is found by
+// binary search.
+func (w *txSpillSet) search(key string) (ordinal, pos uint64, ok bool) {
+	if w.count == 0 || key > w.keyBytes(w.entry(w.count-1)) {
+		return w.count, 0, false
+	}
+	lo, hi := uint64(0), w.count
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		w.sp.touch(2 * txSpillPageBytes)
+		switch k := w.keyBytes(w.entry(mid)); {
+		case k == key:
+			return mid, 0, true
+		case k < key:
+			lo = mid + 1
+		default:
+			hi = mid
+		}
+	}
+	return lo, 0, false
 }
 
 func (w *txSpillSet) get(key string) (txMutation, bool) {
@@ -478,10 +680,14 @@ func (w *txSpillSet) at(i int) (string, txMutation) {
 }
 
 // appendData writes key and doc as one record with capacity docCap and
-// returns its location.
+// returns its location. Records are staged in the append buffer and written
+// in large chunks.
 func (w *txSpillSet) appendData(ordinal uint64, key string, doc []byte, docCap uint64) (uint64, uint64, error) {
 	need := uint64(len(key)) + docCap
 	if len(w.data) == 0 || uint64(len(w.data[len(w.data)-1].mem))-w.dataTail < need {
+		if err := w.flushData(); err != nil {
+			return 0, 0, err
+		}
 		size := uint64(txSpillDataMin) << min(len(w.data), 10)
 		if size > txSpillDataMax {
 			size = txSpillDataMax
@@ -495,20 +701,38 @@ func (w *txSpillSet) appendData(ordinal uint64, key string, doc []byte, docCap u
 		}
 		w.data = append(w.data, txSpillRegion{off: off, mem: mem})
 		w.dataLast = append(w.dataLast, 0)
-		w.dataTail = 0
+		w.dataTail, w.dbufAt = 0, 0
 	}
 	region := uint64(len(w.data) - 1)
 	at := w.dataTail
-	base := w.data[region].off + at
-	if err := w.sp.writeAt(byteview.Bytes(key), base); err != nil {
-		return 0, 0, err
-	}
-	if err := w.sp.writeAt(doc, base+uint64(len(key))); err != nil {
-		return 0, 0, err
+	if need > txSpillDataBuffer {
+		if err := w.flushData(); err != nil {
+			return 0, 0, err
+		}
+		base := w.data[region].off + at
+		if err := w.sp.writeAt(byteview.Bytes(key), base); err != nil {
+			return 0, 0, err
+		}
+		if err := w.sp.writeAt(doc, base+uint64(len(key))); err != nil {
+			return 0, 0, err
+		}
+		w.dbufAt = at + need
+	} else {
+		if uint64(len(w.dbuf))+need > txSpillDataBuffer {
+			if err := w.flushData(); err != nil {
+				return 0, 0, err
+			}
+		}
+		if w.dbuf == nil {
+			w.dbuf = make([]byte, 0, txSpillDataBuffer)
+		}
+		w.dbuf = append(w.dbuf, key...)
+		w.dbuf = append(w.dbuf, doc...)
+		w.dbuf = w.dbuf[:uint64(len(w.dbuf))+docCap-uint64(len(doc))]
 	}
 	w.dataTail += need
 	w.dataLast[region] = max(w.dataLast[region], ordinal+1)
-	return region, at, nil
+	return region, at, w.sp.err
 }
 
 func spillFlags(remove, existed bool) uint32 {
@@ -542,14 +766,19 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 		}
 		return previous, true, w.writeEntry(i, e)
 	}
-	if (w.count+1)*2 > w.slots {
-		if err := w.grow(); err != nil {
+	switch {
+	case w.table.mem == nil && i != w.count:
+		// The first key below the last one: from here on lookups hash.
+		w.ascending = false
+		if err := w.rehash(txSpillMinSlots); err != nil {
 			return txMutation{}, false, err
 		}
 		_, pos, _ = w.find(key, h)
-	}
-	if w.ascending && w.count != 0 && key <= w.keyOf(w.entry(w.count-1)) {
-		w.ascending = false
+	case w.table.mem != nil && (w.count+1)*2 > w.slots:
+		if err := w.rehash(w.slots * 2); err != nil {
+			return txMutation{}, false, err
+		}
+		_, pos, _ = w.find(key, h)
 	}
 	e := txSpillEntry{hash: h, rev: rev, keyLen: uint32(len(key)), flags: spillFlags(remove, existed)}
 	region, off, err := w.appendData(w.count, key, doc, uint64(len(doc)))
@@ -564,8 +793,8 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 	if err := w.writeEntry(w.count, e); err != nil {
 		return txMutation{}, false, err
 	}
-	if err := w.writeSlot(pos, h, w.count+1); err != nil {
-		return txMutation{}, false, err
+	if w.table.mem != nil {
+		w.writeSlot(pos, h, w.count+1)
 	}
 	w.count++
 	return txMutation{}, false, nil
@@ -580,8 +809,7 @@ func (w *txSpillSet) storeImage(i uint64, e *txSpillEntry, key string, doc []byt
 		e.docLen = 0
 		doc = nil
 	case uint64(len(doc)) <= e.docCap:
-		start := w.data[e.region].off + e.off + uint64(e.keyLen)
-		if err := w.sp.writeAt(doc, start); err != nil {
+		if err := w.writeData(e.region, e.off+uint64(e.keyLen), doc); err != nil {
 			return err
 		}
 		e.docLen = uint64(len(doc))
@@ -622,10 +850,27 @@ func (w *txSpillSet) restore(key string, m txMutation) error {
 	return w.writeEntry(i, e)
 }
 
-// grow doubles the hash table and reinserts every entry.
-func (w *txSpillSet) grow() error {
+// writeData overwrites bytes of a record already appended, in the append
+// buffer when they are still there.
+func (w *txSpillSet) writeData(r, off uint64, b []byte) error {
+	if len(w.dbuf) != 0 && r == uint64(len(w.data)-1) && off >= w.dbufAt {
+		copy(w.dbuf[off-w.dbufAt:], b)
+		return w.sp.err
+	}
+	return w.sp.writeAt(b, w.data[r].off+off)
+}
+
+// rehash moves the set into a fresh hash table of at least slots slots
+// holding every entry, and releases the old one.
+func (w *txSpillSet) rehash(slots uint64) error {
+	for (w.count+1)*2 > slots {
+		if slots > math.MaxUint64/2/txSpillSlotBytes {
+			return w.sp.fail(errors.New("hash index size overflow"))
+		}
+		slots *= 2
+	}
 	old := w.table
-	if err := w.allocTable(w.slots * 2); err != nil {
+	if err := w.allocTable(slots); err != nil {
 		return err
 	}
 	mask := w.slots - 1
@@ -639,11 +884,11 @@ func (w *txSpillSet) grow() error {
 			}
 			pos = (pos + 1) & mask
 		}
-		if err := w.writeSlot(pos, h, i+1); err != nil {
-			return err
-		}
+		w.writeSlot(pos, h, i+1)
 	}
-	w.sp.unmap(old.off, old.mem)
+	if old.mem != nil {
+		w.sp.releaseTable(old.off, old.mem)
+	}
 	return nil
 }
 
@@ -652,11 +897,21 @@ func (w *txSpillSet) grow() error {
 func (w *txSpillSet) truncate(n uint64) error {
 	for w.count > n {
 		i := w.count - 1
-		e := w.entry(i)
-		if err := w.deleteSlot(e.hash, i+1); err != nil {
-			return err
+		if w.table.mem != nil {
+			if err := w.deleteSlot(w.entry(i).hash, i+1); err != nil {
+				return err
+			}
 		}
 		w.count--
+	}
+	if end := w.ebufFirst + uint64(len(w.ebuf))/txSpillEntryBytes; n < end {
+		if n > w.ebufFirst {
+			w.ebuf = w.ebuf[:(n-w.ebufFirst)*txSpillEntryBytes]
+		} else {
+			w.ebuf, w.ebufFirst = w.ebuf[:0], n
+		}
+	} else if len(w.ebuf) == 0 {
+		w.ebufFirst = n
 	}
 	return nil
 }
@@ -686,11 +941,10 @@ func (w *txSpillSet) deleteSlot(h, ordinal uint64) error {
 		home := w.home(slotHash)
 		// Move next into hole unless its home lies cyclically in (hole, next].
 		if (next-home)&mask >= (next-hole)&mask {
-			if err := w.writeSlot(hole, slotHash, slotOrdinal); err != nil {
-				return err
-			}
+			w.writeSlot(hole, slotHash, slotOrdinal)
 			hole = next
 		}
 	}
-	return w.writeSlot(hole, 0, 0)
+	w.writeSlot(hole, 0, 0)
+	return nil
 }
