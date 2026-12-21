@@ -1,0 +1,820 @@
+package colwire
+
+import (
+	"encoding/binary"
+	"hash/maphash"
+	"math"
+	"math/bits"
+)
+
+// encoder holds AppendBatch scratch. Every level of vector nesting has its
+// own arrays so a parent's derived vectors survive while children encode.
+type encoder struct {
+	start  int // offset of the batch header in dst (alignment base)
+	force  uint8
+	lvl    [maxDepth]encLevel
+	seed   maphash.Seed
+	seeded bool
+	tagMap [numKinds]uint8
+}
+
+type encLevel struct {
+	a, b    []int64 // RLE values/lengths, ALP ints, lengths, deltas
+	codes   []int64
+	dict    []int64
+	dictIdx []int32
+	exc     []int64
+	excVal  []uint64
+	ht      []int32
+
+	fields                []int64
+	tmplWidth, tmplFields int
+	tmplMask              [maxTemplateLen / 8]byte
+}
+
+func (e *encoder) pad8(dst []byte) []byte {
+	for (len(dst)-e.start)&7 != 0 {
+		dst = append(dst, 0)
+	}
+	return dst
+}
+
+func grow64(s []int64, n int) []int64 {
+	if cap(s) < n {
+		return make([]int64, n, n+n/4)
+	}
+	return s[:n]
+}
+
+func appendUvarint(dst []byte, x uint64) []byte { return binary.AppendUvarint(dst, x) }
+
+// appendColumn writes one column: kind|nullform byte, nulls, payload.
+func (e *encoder) appendColumn(dst []byte, c *colBuilder, rows int) []byte {
+	nn := rows - c.nnull
+	if nn == 0 {
+		return append(dst, kindNull)
+	}
+	kind := kindMixed
+	if bits.OnesCount16(c.mask) == 1 {
+		kind = uint8(bits.TrailingZeros16(c.mask))
+	}
+	nullForm := nullNone
+	if c.nnull > 0 {
+		nullForm = nullBitmap
+		// Sparse nulls: positions are cheaper than a bitmap.
+		if c.nnull*4 < rows/8 {
+			pos := e.lvl[0].exc[:0]
+			for w, word := range c.nulls {
+				for word != 0 {
+					pos = append(pos, int64(w*64+bits.TrailingZeros64(word)))
+					word &= word - 1
+				}
+			}
+			e.lvl[0].exc = pos
+			if uvarintLen(uint64(c.nnull))+estimateIvec(pos) < bitmapLen(rows) {
+				nullForm = nullPositions
+			}
+		}
+	}
+	dst = append(dst, kind|nullForm<<4)
+	switch nullForm {
+	case nullBitmap:
+		nb := bitmapLen(rows)
+		for i := 0; i < nb; i++ {
+			dst = append(dst, byte(c.nulls[i>>3]>>(uint(i&7)*8)))
+		}
+	case nullPositions:
+		dst = appendUvarint(dst, uint64(c.nnull))
+		// lvl[0].exc holds positions; encode at depth 1 so lvl[0] is free.
+		dst = e.appendIvec(dst, e.lvl[0].exc, 1)
+	}
+	if kind != kindMixed {
+		return e.appendVec(dst, c, kind, 0)
+	}
+	k := uint8(0)
+	var kinds [numValueKinds]uint8
+	for kd := uint8(1); kd < numValueKinds; kd++ {
+		if c.mask&(1<<kd) != 0 {
+			e.tagMap[kd] = k
+			kinds[k] = kd
+			k++
+		}
+	}
+	dst = append(dst, k)
+	dst = append(dst, kinds[:k]...)
+	tags := grow64(e.lvl[0].a, len(c.tags))
+	for i, t := range c.tags {
+		tags[i] = int64(e.tagMap[t])
+	}
+	e.lvl[0].a = tags
+	dst = e.appendIvec(dst, tags, 1)
+	for i := uint8(0); i < k; i++ {
+		dst = e.appendVec(dst, c, kinds[i], 1)
+	}
+	return dst
+}
+
+func (e *encoder) appendVec(dst []byte, c *colBuilder, kind uint8, depth int) []byte {
+	switch kind {
+	case kindBool:
+		return appendBoolVec(dst, c.bools, c.nbool)
+	case kindInt:
+		return e.appendIvec(dst, c.ints, depth)
+	case kindFloat:
+		return e.appendFvec(dst, c, depth)
+	default:
+		a := &c.bv[kind-kindStr]
+		return e.appendBvec(dst, a.data, a.ends, kind, depth)
+	}
+}
+
+func appendBoolVec(dst []byte, words []uint64, n int) []byte {
+	ones := 0
+	for _, w := range words {
+		ones += bits.OnesCount64(w)
+	}
+	if ones == 0 || ones == n {
+		b := byte(0)
+		if ones != 0 {
+			b = 1
+		}
+		return append(dst, encConst, b)
+	}
+	dst = append(dst, encBitmap)
+	nb := bitmapLen(n)
+	for i := 0; i < nb; i++ {
+		dst = append(dst, byte(words[i>>3]>>(uint(i&7)*8)))
+	}
+	return dst
+}
+
+// ---- int vectors ----
+
+type ivStats struct {
+	mn, mx, dmn, dmx int64
+	runs             int
+}
+
+func statsIvec(v []int64) ivStats {
+	s := ivStats{mn: v[0], mx: v[0], runs: 1}
+	if len(v) == 1 {
+		return s
+	}
+	mn, mx := v[0], v[0]
+	dmn, dmx := v[1]-v[0], v[1]-v[0]
+	runs := 1
+	prev := v[0]
+	for _, x := range v[1:] {
+		d := x - prev
+		if d != 0 {
+			runs++
+		}
+		mn = min(mn, x)
+		mx = max(mx, x)
+		dmn = min(dmn, d)
+		dmx = max(dmx, d)
+		prev = x
+	}
+	s.mn, s.mx, s.dmn, s.dmx, s.runs = mn, mx, dmn, dmx, runs
+	return s
+}
+
+func forCost(n int, mn, mx int64) int {
+	w := bitWidth(uint64(mx) - uint64(mn))
+	return 1 + uvarintLen(zigzag(mn)) + 1 + packedLen(n, w)
+}
+
+func (s *ivStats) baseCosts(v []int64) (enc uint8, cost int) {
+	n := len(v)
+	if s.mn == s.mx {
+		return encConst, 1 + uvarintLen(zigzag(s.mn))
+	}
+	enc, cost = encPlain, 1+4+8*n
+	if c := forCost(n, s.mn, s.mx); c < cost {
+		enc, cost = encFOR, c
+	}
+	if n > 1 {
+		if c := uvarintLen(zigzag(v[0])) + forCost(n-1, s.dmn, s.dmx); c < cost {
+			enc, cost = encDelta, c
+		}
+	}
+	return enc, cost
+}
+
+// estimateIvec is a cheap size estimate (CONST/PLAIN/FOR/DELTA only).
+func estimateIvec(v []int64) int {
+	if len(v) == 0 {
+		return 0
+	}
+	s := statsIvec(v)
+	_, c := s.baseCosts(v)
+	return c
+}
+
+func (e *encoder) appendIvec(dst []byte, v []int64, depth int) []byte {
+	if len(v) == 0 {
+		return dst
+	}
+	s := statsIvec(v)
+	return e.appendIvecStats(dst, v, depth, &s)
+}
+
+// estimateStats returns estimateIvec's cost together with the stats, so a
+// caller that later writes v can pass them to appendIvecStats.
+func estimateStats(v []int64, s *ivStats) int {
+	if len(v) == 0 {
+		return 0
+	}
+	*s = statsIvec(v)
+	_, c := s.baseCosts(v)
+	return c
+}
+
+func (e *encoder) appendIvecStats(dst []byte, v []int64, depth int, sp *ivStats) []byte {
+	n := len(v)
+	s := *sp
+	enc, cost := s.baseCosts(v)
+	if enc == encConst {
+		return appendUvarint(append(dst, encConst), zigzag(s.mn))
+	}
+	L := &e.lvl[depth]
+	nested := depth+1 < maxDepth && depth < 2
+	if nested && s.runs*3 <= n {
+		vals := grow64(L.a, s.runs)
+		lens := grow64(L.b, s.runs)
+		j := 0
+		vals[0], lens[0] = v[0], 1
+		for _, x := range v[1:] {
+			if x == vals[j] {
+				lens[j]++
+			} else {
+				j++
+				vals[j], lens[j] = x, 1
+			}
+		}
+		L.a, L.b = vals, lens
+		if c := 1 + uvarintLen(uint64(s.runs)) + estimateIvec(vals) + estimateIvec(lens); c < cost {
+			enc, cost = encRLE, c
+		}
+	}
+	if nested && n >= 8 && bitWidth(uint64(s.mx)-uint64(s.mn)) > 1 {
+		if nd, ok := e.intDict(L, v, cost); ok {
+			c := 1 + uvarintLen(uint64(nd)) + estimateIvec(L.dict) + 2 + packedLen(n, bitWidth(uint64(nd-1)))
+			if c < cost {
+				enc, cost = encDict, c
+			}
+		}
+	}
+	dst = append(dst, enc)
+	switch enc {
+	case encPlain:
+		dst = e.pad8(dst)
+		for _, x := range v {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(x))
+		}
+	case encFOR:
+		dst = appendUvarint(dst, zigzag(s.mn))
+		w := bitWidth(uint64(s.mx) - uint64(s.mn))
+		dst = append(dst, byte(w))
+		dst = appendPacked(dst, v, s.mn, w)
+	case encDelta:
+		dst = appendUvarint(dst, zigzag(v[0]))
+		dst = appendUvarint(dst, zigzag(s.dmn))
+		w := bitWidth(uint64(s.dmx) - uint64(s.dmn))
+		dst = append(dst, byte(w))
+		dst = appendDeltas(dst, v, s.dmn, w)
+	case encRLE:
+		dst = appendUvarint(dst, uint64(s.runs))
+		dst = e.appendIvec(dst, L.a, depth+1)
+		dst = e.appendIvec(dst, L.b, depth+1)
+	case encDict:
+		dst = appendUvarint(dst, uint64(len(L.dict)))
+		dst = e.appendIvec(dst, L.dict, depth+1)
+		dst = e.appendIvec(dst, L.codes, depth+1)
+	}
+	return dst
+}
+
+// appendDeltas packs v[i]-v[i-1]-dmn for i >= 1 at w bits.
+func appendDeltas(dst []byte, v []int64, dmn int64, w uint) []byte {
+	if w == 0 {
+		return dst
+	}
+	var acc uint64
+	var nb uint
+	for i := 1; i < len(v); i++ {
+		u := uint64(v[i]-v[i-1]) - uint64(dmn)
+		if w == 64 {
+			dst = binary.LittleEndian.AppendUint64(dst, u)
+			continue
+		}
+		acc |= u << nb
+		nb += w
+		if nb >= 64 {
+			dst = binary.LittleEndian.AppendUint64(dst, acc)
+			nb -= 64
+			acc = 0
+			if nb > 0 {
+				acc = u >> (w - nb)
+			}
+		}
+	}
+	for i := uint(0); i < nb; i += 8 {
+		dst = append(dst, byte(acc>>i))
+	}
+	return dst
+}
+
+func hashInt(x uint64, shift uint) uint32 {
+	return uint32((x * 0x9E3779B97F4A7C15) >> shift)
+}
+
+func tableBits(n int) uint {
+	b := uint(bits.Len(uint(n)))
+	return max(b+1, 4)
+}
+
+// intDict builds L.dict/L.codes for v, giving up when the dictionary could
+// not beat budget bytes or grows past n/2 entries.
+func (e *encoder) intDict(L *encLevel, v []int64, budget int) (int, bool) {
+	n := len(v)
+	capd := n / 2
+	tb := tableBits(capd)
+	size := 1 << tb
+	if cap(L.ht) < size {
+		L.ht = make([]int32, size)
+	}
+	ht := L.ht[:size]
+	clear(ht)
+	shift := 64 - tb
+	mask := uint32(size - 1)
+	dict := L.dict[:0]
+	codes := grow64(L.codes, n)
+	next := 2
+	for i, x := range v {
+		h := hashInt(uint64(x), shift)
+		for {
+			s := ht[h]
+			if s == 0 {
+				if len(dict) >= capd || (i >= 64 && len(dict)*4 > i*3) {
+					L.dict, L.codes = dict, codes
+					return 0, false
+				}
+				dict = append(dict, x)
+				ht[h] = int32(len(dict))
+				codes[i] = int64(len(dict) - 1)
+				if len(dict) == next {
+					next <<= 1
+					if packedLen(n, bitWidth(uint64(len(dict)-1)))+len(dict) >= budget {
+						L.dict, L.codes = dict, codes
+						return 0, false
+					}
+				}
+				break
+			}
+			if dict[s-1] == x {
+				codes[i] = int64(s - 1)
+				break
+			}
+			h = (h + 1) & mask
+		}
+	}
+	L.dict, L.codes = dict, codes
+	return len(dict), true
+}
+
+// ---- float vectors ----
+
+func (e *encoder) appendFvec(dst []byte, c *colBuilder, depth int) []byte {
+	v := c.floats
+	n := len(v)
+	first := math.Float64bits(v[0])
+	same := true
+	for _, f := range v[1:] {
+		if math.Float64bits(f) != first {
+			same = false
+			break
+		}
+	}
+	if same {
+		return binary.LittleEndian.AppendUint64(append(dst, encConst), first)
+	}
+	enc, cost := encPlain, 1+4+8*n
+	L := &e.lvl[depth]
+	// ALP: scaled decimal integers plus exceptions.
+	exp := -1
+	if c.fdec == n {
+		exp = c.fscale
+	} else {
+		exp = alpPickExponent(v)
+	}
+	nexc := 0
+	var alpStats ivStats
+	if exp >= 0 {
+		ints := grow64(L.a, n)
+		exc := L.exc[:0]
+		excVal := L.excVal[:0]
+		p := pow10[exp]
+		last := int64(0)
+		haveLast := false
+		for i, f := range v {
+			x := f * p
+			if math.Abs(x) < 1<<53 {
+				m := int64(math.Round(x))
+				if math.Float64bits(float64(m)/p) == math.Float64bits(f) {
+					ints[i] = m
+					if !haveLast {
+						for j := 0; j < i; j++ {
+							ints[j] = m
+						}
+						haveLast = true
+					}
+					last = m
+					continue
+				}
+			}
+			ints[i] = last
+			exc = append(exc, int64(i))
+			excVal = append(excVal, math.Float64bits(f))
+		}
+		L.a, L.exc, L.excVal = ints, exc, excVal
+		nexc = len(exc)
+		if nexc*4 <= n {
+			c := 2 + estimateStats(ints, &alpStats) + uvarintLen(uint64(nexc)) + estimateIvec(exc) + 8*nexc
+			if c < cost {
+				enc, cost = encALP, c
+			}
+		}
+	}
+	// DICT on the bit patterns.
+	if n >= 8 && depth+1 < maxDepth {
+		bitsv := grow64(L.b, n)
+		for i, f := range v {
+			bitsv[i] = int64(math.Float64bits(f))
+		}
+		L.b = bitsv
+		if nd, ok := e.intDict(L, bitsv, cost); ok {
+			c := 1 + uvarintLen(uint64(nd)) + 8*nd + 2 + packedLen(n, bitWidth(uint64(nd-1)))
+			if c < cost {
+				enc, cost = encDict, c
+			}
+		}
+	}
+	dst = append(dst, enc)
+	switch enc {
+	case encPlain:
+		dst = e.pad8(dst)
+		for _, f := range v {
+			dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(f))
+		}
+	case encALP:
+		dst = append(dst, byte(exp))
+		dst = e.appendIvecStats(dst, L.a, depth+1, &alpStats)
+		dst = appendUvarint(dst, uint64(nexc))
+		if nexc > 0 {
+			dst = e.appendIvec(dst, L.exc, depth+1)
+			for _, b := range L.excVal {
+				dst = binary.LittleEndian.AppendUint64(dst, b)
+			}
+		}
+	case encDict:
+		dst = appendUvarint(dst, uint64(len(L.dict)))
+		for _, b := range L.dict {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(b))
+		}
+		dst = e.appendIvec(dst, L.codes, depth+1)
+	}
+	return dst
+}
+
+// alpPickExponent samples v and returns the smallest decimal exponent that
+// round-trips the most sampled values, or -1 when fewer than half do.
+func alpPickExponent(v []float64) int {
+	const samples = 32
+	step := max(len(v)/samples, 1)
+	best, bestHits, total := -1, 0, 0
+	for e := 0; e < len(pow10); e++ {
+		p := pow10[e]
+		hits := 0
+		total = 0
+		for i := 0; i < len(v); i += step {
+			total++
+			f := v[i]
+			x := f * p
+			if math.Abs(x) < 1<<53 {
+				m := int64(math.Round(x))
+				if math.Float64bits(float64(m)/p) == math.Float64bits(f) {
+					hits++
+				}
+			}
+		}
+		if hits > bestHits {
+			best, bestHits = e, hits
+			if hits == total {
+				break
+			}
+		}
+	}
+	if bestHits*2 < total {
+		return -1
+	}
+	return best
+}
+
+// ---- bytes vectors ----
+
+func (e *encoder) appendBvec(dst []byte, data []byte, ends []uint32, kind uint8, depth int) []byte {
+	n := len(ends)
+	L := &e.lvl[depth]
+	lens := grow64(L.b, n)
+	prev := uint32(0)
+	for i, end := range ends {
+		lens[i] = int64(end - prev)
+		prev = end
+	}
+	L.b = lens
+	if e.force == encOff32 || e.force == encPlain {
+		return e.writeBytesPlain(dst, data, ends, lens, depth, e.force)
+	}
+	var ls ivStats
+	plainCost := 1 + estimateStats(lens, &ls) + len(data)
+	tmplCost, tmplOK := 0, false
+	if kind == kindStr && ls.mn == ls.mx && ls.mn > 0 && ls.mn <= maxTemplateLen && n >= 2 {
+		tmplCost, tmplOK = e.planTemplate(L, data, n, int(ls.mn))
+		tmplOK = tmplOK && tmplCost < plainCost
+	}
+	best := plainCost
+	if tmplOK {
+		best = tmplCost
+	}
+	nd, dictData, ok := e.bytesDict(L, data, ends, best)
+	if ok && nd == 1 {
+		dst = append(dst, encConst)
+		dst = appendUvarint(dst, uint64(ends[0]))
+		return append(dst, data[:ends[0]]...)
+	}
+	if ok {
+		dlens := grow64(L.dict, nd)
+		for i, idx := range L.dictIdx {
+			lo := uint32(0)
+			if idx > 0 {
+				lo = ends[idx-1]
+			}
+			dlens[i] = int64(ends[idx] - lo)
+		}
+		L.dict = dlens
+		c := 1 + uvarintLen(uint64(nd)) + estimateIvec(dlens) + dictData + 2 + packedLen(n, bitWidth(uint64(nd-1)))
+		if c < best {
+			dst = append(dst, encDict)
+			dst = appendUvarint(dst, uint64(nd))
+			dst = e.appendIvec(dst, dlens, depth+1)
+			for _, idx := range L.dictIdx {
+				lo := uint32(0)
+				if idx > 0 {
+					lo = ends[idx-1]
+				}
+				dst = append(dst, data[lo:ends[idx]]...)
+			}
+			return e.appendIvec(dst, L.codes, depth+1)
+		}
+	}
+	if tmplOK {
+		at := len(dst)
+		dst = e.writeTemplate(dst, L, data, n, depth)
+		if n*L.tmplWidth <= templateMaxRatio*(len(dst)-at) {
+			return dst
+		}
+		dst = dst[:at]
+	}
+	dst = append(dst, encPlain)
+	dst = e.appendIvecStats(dst, lens, depth+1, &ls)
+	return append(dst, data...)
+}
+
+// planTemplate checks whether every value (all exactly width bytes) agrees
+// with the first value on every non-digit byte and is an ASCII digit wherever
+// the values differ. Positions where all values agree become template
+// literals; the varying digit positions form runs, split into fields of at
+// most four digits, each carried as an integer vector (values < 10^k). So
+// "2024-03-15T10:30:00Z" keeps "2024-03-" as literals and ships day, hour,
+// minute and second as small RLE/FOR vectors. Decoding a field is one
+// two-digit table lookup per two digits.
+func (e *encoder) planTemplate(L *encLevel, data []byte, n, width int) (int, bool) {
+	first := data[:width:width]
+	var mask [maxTemplateLen / 8]byte
+	if width >= 8 {
+		// Word-at-a-time: OR together the byte positions that differ from
+		// the first value, requiring every differing byte to be a digit.
+		nw := (width + 7) / 8
+		var fw, vary [maxTemplateLen / 8]uint64
+		for k := 0; k < nw; k++ {
+			fw[k] = binary.LittleEndian.Uint64(first[min(k*8, width-8):])
+		}
+		for i := 1; i < n; i++ {
+			v := data[i*width : (i+1)*width : (i+1)*width]
+			for k := 0; k < nw; k++ {
+				x := binary.LittleEndian.Uint64(v[min(k*8, width-8):])
+				d := x ^ fw[k]
+				if d != 0 {
+					if nonzeroBytes(d)&nonzeroBytes(nonDigitBytes(x)) != 0 {
+						return 0, false
+					}
+					vary[k] |= d
+				}
+			}
+		}
+		for k := 0; k < nw; k++ {
+			if vary[k] == 0 {
+				continue
+			}
+			nzb := nonzeroBytes(vary[k])
+			if nzb&nonzeroBytes(nonDigitBytes(fw[k])) != 0 {
+				return 0, false
+			}
+			base := min(k*8, width-8)
+			for j := 0; j < 8; j++ {
+				if nzb>>(8*j+7)&1 != 0 {
+					p := base + j
+					mask[p>>3] |= 1 << (p & 7)
+				}
+			}
+		}
+	} else {
+		for i := 1; i < n; i++ {
+			v := data[i*width : (i+1)*width : (i+1)*width]
+			for p, b := range v {
+				if b != first[p] {
+					if first[p]-'0' > 9 || b-'0' > 9 {
+						return 0, false
+					}
+					mask[p>>3] |= 1 << (p & 7)
+				}
+			}
+		}
+	}
+	var fpos [maxTemplateLen]uint8
+	var flen [maxTemplateLen]uint8
+	nf := templateFields(mask[:], width, &fpos, &flen)
+	if nf == 0 {
+		return 0, false
+	}
+	L.tmplWidth, L.tmplFields, L.tmplMask = width, nf, mask
+	L.fields = grow64(L.fields, nf*n)
+	cost := 3 + width + bitmapLen(width)
+	for f := 0; f < nf; f++ {
+		vals := L.fields[f*n : (f+1)*n]
+		p0, k := int(fpos[f]), int(flen[f])
+		for i := range vals {
+			var x int64
+			for _, b := range data[i*width+p0 : i*width+p0+k] {
+				x = x*10 + int64(b-'0')
+			}
+			vals[i] = x
+		}
+		cost += estimateIvec(vals)
+	}
+	return cost, true
+}
+
+// hashBytes is a fast hash for dictionary building: short values are mixed
+// from at most two word loads, longer ones go through maphash.
+func (e *encoder) hashBytes(b []byte) uint32 {
+	var lo, hi uint64
+	switch n := len(b); {
+	case n >= 16:
+		if n > 16 {
+			return uint32(maphash.Bytes(e.seed, b))
+		}
+		lo, hi = binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])
+	case n >= 8:
+		lo, hi = binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:])
+	case n >= 4:
+		lo, hi = uint64(binary.LittleEndian.Uint32(b)), uint64(binary.LittleEndian.Uint32(b[n-4:]))
+	case n > 0:
+		lo = uint64(b[0]) | uint64(b[n/2])<<8 | uint64(b[n-1])<<16
+	}
+	h := (lo^0x9E3779B97F4A7C15)*0xBF58476D1CE4E5B9 ^ (hi^uint64(len(b)))*0x94D049BB133111EB
+	return uint32(h ^ h>>29 ^ h>>47)
+}
+
+// nonDigitBytes returns a word whose bytes are nonzero exactly where x's
+// bytes are not ASCII digits.
+func nonDigitBytes(x uint64) uint64 {
+	const lo, hi = 0x0F0F0F0F0F0F0F0F, 0xF0F0F0F0F0F0F0F0
+	return (x&hi ^ 0x3030303030303030) | ((x&lo + 0x0606060606060606) & hi)
+}
+
+// nonzeroBytes sets the top bit of every nonzero byte of x (and clears the
+// rest).
+func nonzeroBytes(x uint64) uint64 {
+	const low7 = 0x7F7F7F7F7F7F7F7F
+	return ((x&low7 + low7) | x) &^ low7
+}
+
+// templateFields splits the set bits of mask (positions < width) into runs
+// of consecutive positions and each run into fields of at most four digits,
+// left to right. Encoder and decoder share it.
+func templateFields(mask []byte, width int, pos, length *[maxTemplateLen]uint8) int {
+	nf := 0
+	for p := 0; p < width; {
+		if mask[p>>3]>>(p&7)&1 == 0 {
+			p++
+			continue
+		}
+		k := 0
+		for p+k < width && k < 4 && mask[(p+k)>>3]>>((p+k)&7)&1 != 0 {
+			k++
+		}
+		pos[nf], length[nf] = uint8(p), uint8(k)
+		nf++
+		p += k
+	}
+	return nf
+}
+
+func (e *encoder) writeTemplate(dst []byte, L *encLevel, data []byte, n, depth int) []byte {
+	width := L.tmplWidth
+	dst = append(dst, encTemplate, byte(width))
+	dst = append(dst, L.tmplMask[:bitmapLen(width)]...)
+	for p, b := range data[:width] {
+		if L.tmplMask[p>>3]>>(p&7)&1 != 0 {
+			b = 0
+		}
+		dst = append(dst, b)
+	}
+	dst = append(dst, byte(L.tmplFields))
+	for f := 0; f < L.tmplFields; f++ {
+		dst = e.appendIvec(dst, L.fields[f*n:(f+1)*n], depth+1)
+	}
+	return dst
+}
+
+// bytesDict assigns dictionary codes (first-occurrence order) into L.codes
+// and first-occurrence value indexes into L.dictIdx. It gives up when the
+// values look unique or the dictionary cannot beat budget.
+func (e *encoder) bytesDict(L *encLevel, data []byte, ends []uint32, budget int) (nd, dictData int, ok bool) {
+	if !e.seeded {
+		e.seed = maphash.MakeSeed()
+		e.seeded = true
+	}
+	n := len(ends)
+	capd := max(n/2, 1)
+	tb := tableBits(capd)
+	size := 1 << tb
+	if cap(L.ht) < size {
+		L.ht = make([]int32, size)
+	}
+	ht := L.ht[:size]
+	clear(ht)
+	mask := uint32(size - 1)
+	idxs := L.dictIdx[:0]
+	codes := grow64(L.codes, n)
+	defer func() { L.dictIdx, L.codes = idxs, codes }()
+	lo := uint32(0)
+	for i, end := range ends {
+		val := data[lo:end]
+		h := e.hashBytes(val) & mask
+		for {
+			s := ht[h]
+			if s == 0 {
+				if len(idxs) >= capd || (i >= 64 && len(idxs)*4 > i*3) {
+					return 0, 0, false
+				}
+				idxs = append(idxs, int32(i))
+				ht[h] = int32(len(idxs))
+				codes[i] = int64(len(idxs) - 1)
+				dictData += len(val)
+				if dictData >= budget {
+					return 0, 0, false
+				}
+				break
+			}
+			j := idxs[s-1]
+			jlo := uint32(0)
+			if j > 0 {
+				jlo = ends[j-1]
+			}
+			if string(data[jlo:ends[j]]) == string(val) {
+				codes[i] = int64(s - 1)
+				break
+			}
+			h = (h + 1) & mask
+		}
+		lo = end
+	}
+	return len(idxs), dictData, true
+}
+
+func (e *encoder) writeBytesPlain(dst []byte, data []byte, ends []uint32, lens []int64, depth int, enc uint8) []byte {
+	dst = append(dst, enc)
+	if enc == encOff32 {
+		dst = e.pad8(dst)
+		dst = binary.LittleEndian.AppendUint32(dst, 0)
+		for _, end := range ends {
+			dst = binary.LittleEndian.AppendUint32(dst, end)
+		}
+		return append(dst, data...)
+	}
+	dst = e.appendIvec(dst, lens, depth+1)
+	return append(dst, data...)
+}
