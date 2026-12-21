@@ -1396,9 +1396,9 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		entry.table.collection = collection
 		// After a crash the publisher may reconnect after ordinary SQL
 		// writers. Preserve the journal path for recovered columnar redo.
-		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil && collection.HasRecoveredImage() {
+		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil && collection.CanRecoverFold() {
 			recoveredImage = true
-			if entry.table.isColumnar() {
+			if entry.table.isColumnar() && collection.HasRecoveredImage() {
 				entry.table.columnarCursors.Or(keepColumnarRedo)
 			}
 		}

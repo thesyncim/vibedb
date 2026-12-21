@@ -144,6 +144,15 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 			t.Fatal(err, string(out))
 		}
 	}
+	if !child && os.Getenv("VIBEDB_REPEAT_OPEN") != "" {
+		for range 2 {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPublisherResumeProcessLoss$")
+			cmd.Env = append(os.Environ(), "VIBEDB_PUBLISHER_LOSS_TEST="+dir, "VIBEDB_OPEN_ONLY=1")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+		}
+	}
 	torn := !child && os.Getenv("VIBEDB_PUBLISHER_TORN_HINT") != ""
 	if torn {
 		hint := filepath.Join(dir, "db.tables", ".publisher-retention-v1")
@@ -161,6 +170,9 @@ func TestPublisherResumeProcessLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if child && os.Getenv("VIBEDB_OPEN_ONLY") != "" {
+		os.Exit(0)
+	}
 	if child {
 		if os.Getenv("VIBEDB_PUBLISHER_COLUMNAR") != "" {
 			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
@@ -1080,4 +1092,10 @@ func BenchmarkPublisherExplicitCheckpoint(b *testing.B) {
 func TestPublisherResumeProcessLossRepeatedCheckpoint(t *testing.T) {
 	t.Setenv("VIBEDB_PUBLISHER_RECHECKPOINT", "1")
 	TestPublisherResumeProcessLossOverwriteUnread(t)
+}
+
+func TestPublisherResumeRepeatedCrash(t *testing.T) {
+	t.Setenv("VIBEDB_REPEAT_OPEN", "1")
+	t.Run("row", TestPublisherResumeProcessLossOverwriteUnread)
+	t.Run("columnar", TestPublisherResumeProcessLossOverwriteUnreadColumnar)
 }

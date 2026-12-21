@@ -37,6 +37,7 @@ func reopenFold(t testing.TB, r *RecoveryJournal) *RecoveryJournal {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close() })
+	r.BindReplayFold()
 	if err = r.Recycle(r.LiveEndGeneration(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -446,5 +447,45 @@ func TestPreserveFoldInsidePublishedRecord(t *testing.T) {
 	s.Acknowledge(r.Position())
 	if cap(s.raw) != 0 || s.reclaimable.Load() {
 		t.Fatal("startup buffer retained after acknowledgement")
+	}
+}
+
+func TestReopenFoldProof(t *testing.T) {
+	r, p, _ := foldedJournal(t)
+	end, proof := r.openedEnd, r.openedProof
+	if r.header.ImageProof != proof || end == 0 {
+		t.Fatal("missing fold proof")
+	}
+	r.openedEnd, r.openedProof = 0, [32]byte{}
+	base, seq := p.Header.BaseGeneration, p.Header.BaseSequence
+	if r.reopenFold(base+1, seq) || r.reopenFold(base, seq+1) {
+		t.Fatal("stale hint")
+	}
+	if !r.reopenFold(base, seq) || r.openedEnd != end || r.openedProof != proof {
+		t.Fatal("failed to reconstruct")
+	}
+	r.openedEnd, r.openedProof = 0, [32]byte{}
+	r.header.ImageProof[0] ^= 1
+	if r.reopenFold(base, seq) {
+		t.Fatal("wrong proof")
+	}
+	r.header.ImageProof = proof
+	if _, err := r.file.WriteAt(make([]byte, 512), recoveryJournalRegionStart); err != nil {
+		t.Fatal(err)
+	}
+	if r.reopenFold(base, seq) || r.openedEnd != 0 {
+		t.Fatal("accepted damaged record")
+	}
+}
+
+func BenchmarkReopenFoldProof(b *testing.B) {
+	r, p, _ := foldedJournal(b)
+	b.SetBytes(int64(r.openedEnd))
+	b.ReportAllocs()
+	for b.Loop() {
+		r.openedEnd = 0
+		if !r.reopenFold(p.Header.BaseGeneration, p.Header.BaseSequence) {
+			b.Fatal("reopen")
+		}
 	}
 }

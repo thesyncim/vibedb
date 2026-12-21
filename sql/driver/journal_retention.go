@@ -93,7 +93,7 @@ func (d *database) preservePublisherWindows(opened []catalogTableOpen) {
 	}
 	index := retentionIndex(raw[32:n])
 	for _, entry := range opened {
-		if entry.table == nil || !entry.table.collection.HasRecoveredImage() {
+		if entry.table == nil || !entry.table.collection.CanRecoverFold() {
 			continue
 		}
 		t := entry.table.collection
@@ -107,5 +107,8 @@ func (d *database) preservePublisherWindows(opened []catalogTableOpen) {
 			continue
 		}
 		t.PreserveImageFold(key, binary.LittleEndian.Uint64(row[16:]), binary.LittleEndian.Uint64(row[24:]), binary.LittleEndian.Uint64(row[32:]))
+		if t.HasRecoveredImage() && entry.table.isColumnar() {
+			entry.table.columnarCursors.Or(keepColumnarRedo)
+		}
 	}
 }

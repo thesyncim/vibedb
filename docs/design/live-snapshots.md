@@ -298,10 +298,16 @@ backlogs reuse buffers for 1 KiB of records and two window descriptors.
 Larger backlogs can spill to an unlinked file. Acknowledging the recovered
 window releases that file. Closing the tracker also releases it.
 
-The previous journal window must still be readable when the database
-opens. The saved rows belong to that process. A second crash before
-publication, a further rotation or a truncated journal can force a fresh
-seed.
+If the source crashes again before accepting more writes, it can recover
+the same backlog on the next open. With a matching retention index,
+recovery scans the previous window up to the recorded sequence and
+checks the result against the proof saved at the first recovery. It can
+then preserve those rows before admitting new writers. This works across
+repeated opens while both journal headers and the records remain intact.
+
+The saved rows themselves belong to the running process. A crash after
+new writes overwrite unpublished rows, another rotation or a truncated
+journal can still require a fresh seed.
 
 ### Verify WAL after a checkpoint
 

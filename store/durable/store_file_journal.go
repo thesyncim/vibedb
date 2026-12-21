@@ -885,6 +885,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		c.journalReplaying = false
 		return c.shrinkRecoveryJournalIfGrownLocked()
 	}
+	c.journal.BindReplayFold()
 	replayAfter := c.journal.BaseGeneration()
 	conditionalOutcomes := make(map[uint64]bool)
 	recycleOutcomes := make(map[recoveryConditionalOutcomeIdentity]bool)

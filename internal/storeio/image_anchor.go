@@ -136,6 +136,12 @@ func (p RecoveryPosition) ExtendImagePrefix(proof [32]byte, data []byte) [32]byt
 }
 
 func (a *imageAnchor) scan(r *RecoveryJournal, end RecoveryPosition, digest *[32]byte) bool {
+	return a.scanTo(r, end, digest, true)
+}
+
+// A recovered header records the final sequence but not the old byte
+// offset. In that case end.Offset is a hard upper bound on the scan.
+func (a *imageAnchor) scanTo(r *RecoveryJournal, end RecoveryPosition, digest *[32]byte, exact bool) bool {
 	p := a.position
 	if a.proof == ([32]byte{}) || !sameImageWindow(p.Header, end.Header) || p.Offset > end.Offset {
 		return false
@@ -148,7 +154,7 @@ func (a *imageAnchor) scan(r *RecoveryJournal, end RecoveryPosition, digest *[32
 	stream := recoveryRecordStream{file: r.file, capacity: end.Offset, buffer: block[:0]}
 	h := sha256.New()
 	proof := a.proof
-	for p.Offset < end.Offset {
+	for p.Offset < end.Offset && p.Sequence < end.Sequence {
 		raw, err := stream.imageRecord(p.Offset, p.Header.SectorSize, recoveryJournalRegionStart)
 		if err != nil {
 			return false
@@ -166,12 +172,13 @@ func (a *imageAnchor) scan(r *RecoveryJournal, end RecoveryPosition, digest *[32
 		p.Sequence++
 		p.Generation++
 	}
-	if p.Sequence != end.Sequence || p.Generation != end.Generation {
+	if p.Sequence != end.Sequence || p.Generation != end.Generation || (exact && p.Offset != end.Offset) {
 		return false
 	}
 	if digest != nil {
 		h.Sum(digest[:0])
 	}
+	end.Offset = p.Offset
 	a.position, a.proof = end, proof
 	return true
 }
@@ -281,7 +288,7 @@ func (r *RecoveryJournal) foldedHeader(buf []byte) (RecoveryJournalHeader, bool)
 // can overwrite it. A checkpoint hint is never evidence of a commit.
 // RecoverFold must authenticate the retained records before publication.
 func (s *ImageSplit) PreserveFold(r *RecoveryJournal, base, seq, offset uint64) bool {
-	if !r.HasRecoveredImage() || base == 0 || base >= r.header.BaseGeneration || seq >= r.header.BaseSequence || offset >= r.openedEnd || offset%uint64(r.header.SectorSize) != 0 || r.header.BaseSequence == ^uint64(0) {
+	if (!r.HasRecoveredImage() && !r.reopenFold(base, seq)) || base == 0 || base >= r.header.BaseGeneration || seq >= r.header.BaseSequence || offset >= r.openedEnd || offset%uint64(r.header.SectorSize) != 0 || r.header.BaseSequence == ^uint64(0) {
 		return false
 	}
 	h, ok := r.foldedHeader(r.scratch)
@@ -359,4 +366,38 @@ func (s *ImageSplit) RecoverFold(r *RecoveryJournal, from RecoveryPosition, proo
 	}
 	s.confirmed = end.Generation
 	return true
+}
+
+// CanRecoverFold includes a second open after recovery and before any
+// further writes. Do not scan inactive records without a retention hint.
+func (r *RecoveryJournal) CanRecoverFold() bool {
+	return r != nil && r.cursor == 0 && (r.HasRecoveredImage() || r.header.ImageProof != [32]byte{})
+}
+
+func (r *RecoveryJournal) reopenFold(base, seq uint64) bool {
+	if !r.CanRecoverFold() || r.openedEnd != 0 || r.header.BaseSequence == ^uint64(0) {
+		return false
+	}
+	h, ok := r.foldedHeader(r.scratch)
+	if !ok || h.BaseGeneration != base || h.BaseSequence != seq || seq >= r.header.BaseSequence {
+		return false
+	}
+	start := h.windowStart()
+	a := imageAnchor{position: start, proof: start.imageProof([32]byte{})}
+	end := RecoveryPosition{Header: h, Offset: min(h.Capacity, r.header.Capacity), Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}
+	if !a.scanTo(r, end, nil, false) || a.proof != r.header.ImageProof {
+		return false
+	}
+	r.openedEnd, r.openedProof = a.position.Offset, a.proof
+
+	return true
+}
+
+// BindReplayFold arms the first recycle during private recovery only.
+func (r *RecoveryJournal) BindReplayFold() { r.foldOnReplay = true }
+
+// IsReplayFold distinguishes a full recovery chain from a split chain
+// rooted at a publisher checkpoint. Caller holds the table writer gate.
+func (r *RecoveryJournal) IsReplayFold() bool {
+	return r.openedEnd != 0 && r.header.ImageProof != [32]byte{} && r.header.ImageProof == r.openedProof
 }

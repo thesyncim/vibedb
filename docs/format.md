@@ -413,8 +413,17 @@ journal window with offset zero, sequence `BaseSequence + 1`, generation
 through the acknowledged position. Database open computes the corresponding
 chain through the last accepted atomic record. The publisher can verify
 [reused journal space](design/live-snapshots.md#reconnect-after-a-source-crash)
-by extending its saved chain to that point. This field lives only in
-the checkpoint and requires no new journal flag.
+by extending its saved chain to that point.
+
+When recovery folds the complete atomic window with one generation per
+record, the first recycle stores the full chain in the existing flag 8
+proof field. This can happen even without an active publisher. Readers
+must support flag 8 before opening a database recovered by this build.
+On a later open with a matching retention index and an empty current
+window, the source reconstructs the chain from the previous header and
+checks every record through the new base sequence. Only an exact match
+can restore the opening proof. The publisher still verifies its own
+checkpoint and WAL before using those records.
 
 ### Local publisher checkpoint
 

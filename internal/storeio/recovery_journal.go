@@ -1397,11 +1397,12 @@ func (rj *RecoveryJournal) validateAppendRecord(
 // like the durability device it complements.
 type RecoveryJournal struct {
 	// Only the opening scan sets this witness. It never advances on write.
-	openedProof [32]byte
-	openedEnd   uint64
-	imageAnchor *imageAnchor
-	file        *os.File
-	header      RecoveryJournalHeader
+	openedProof  [32]byte
+	openedEnd    uint64
+	foldOnReplay bool
+	imageAnchor  *imageAnchor
+	file         *os.File
+	header       RecoveryJournalHeader
 	// family is derived exclusively from authenticated live record kinds. One
 	// unrecycled window is either atomic (kinds 1/2/3/4) or delta (kind 5), never
 	// both; Recycle resets it with the window.
@@ -2111,6 +2112,7 @@ func writeRecoveryJournalFull(
 // checksum-authenticated semantic error is returned and fails Open closed.
 func (rj *RecoveryJournal) scanTail() error {
 	rj.openedEnd = 0
+	rj.foldOnReplay = false
 	rj.cursor = 0
 	rj.nextSequence = rj.header.BaseSequence + 1
 	rj.family = recoveryRecordFamilyEmpty
@@ -2968,6 +2970,11 @@ func (rj *RecoveryJournal) recycleHeader(
 		next.ImageProof = [32]byte{}
 		if a := rj.imageAnchor; a != nil && a.position == rj.Position() && a.generation == baseGeneration {
 			next.ImageProof = a.proof
+		} else if rj.openedEnd != 0 && rj.openedEnd == rj.cursor && rj.foldOnReplay &&
+			next.BaseGeneration > rj.header.BaseGeneration && next.BaseGeneration-rj.header.BaseGeneration == next.BaseSequence-rj.header.BaseSequence {
+			// Bind the first recovery fold to the records accepted on open.
+			// A later restart can verify the inactive window before reuse.
+			next.ImageProof = rj.openedProof
 		}
 	}
 	if shrinkTarget != 0 {
@@ -2991,6 +2998,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	}
 	rj.header = next
 	rj.headerSlot = slot
+	rj.foldOnReplay = false
 	rj.imageAnchor = nil
 	rj.cursor = 0
 	if rj.hasBufferedBytes.Load() {

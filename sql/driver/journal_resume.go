@@ -265,7 +265,7 @@ func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
 			m.origin = m.Source.Origin(m.Digest)
 		}
 		for name, t := range d.tables {
-			h := t.collection.ImageHeader()
+			h, replayed := t.collection.ImageHeader()
 			m := p.Tables[filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))]
 			if m == nil {
 				return storeio.ErrJournalGap
@@ -276,7 +276,7 @@ func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
 				m.PrefixProof = [32]byte{}
 				continue
 			}
-			if h.ImageProof == [32]byte{} {
+			if replayed || h.ImageProof == [32]byte{} {
 				continue
 			}
 			if pos, ok := m.Source.AfterRecycle(h, m.Digest); ok {

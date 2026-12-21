@@ -48,10 +48,10 @@ func (t *Table) ImagePosition() storeio.RecoveryPosition { return t.journal.Posi
 
 // ImageHeader reads a tentative header for restart without holding the
 // table lock across WAL I/O. The final cut rechecks it under all gates.
-func (t *Table) ImageHeader() storeio.RecoveryJournalHeader {
+func (t *Table) ImageHeader() (storeio.RecoveryJournalHeader, bool) {
 	t.writer.Lock()
 	defer t.writer.Unlock()
-	return t.ImagePosition().Header
+	return t.ImagePosition().Header, t.journal.IsReplayFold()
 }
 
 // ReadImageCommit observes redo under the same lock order as a database
@@ -179,6 +179,9 @@ func (t *Table) ImagePrefix(p storeio.RecoveryPosition) ([32]byte, [32]byte, boo
 
 // HasRecoveredImage is for catalog initialization before writers start.
 func (t *Table) HasRecoveredImage() bool { return t.journal.HasRecoveredImage() }
+
+// CanRecoverFold also checks for an earlier recovery proof at open.
+func (t *Table) CanRecoverFold() bool { return t.journal.CanRecoverFold() }
 
 // PreserveImageFold runs during catalog open, before admitting writers.
 func (t *Table) PreserveImageFold(key [32]byte, base, seq, offset uint64) {

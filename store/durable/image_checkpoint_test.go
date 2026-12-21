@@ -56,7 +56,7 @@ func TestParkedImageReleasedOnTableClose(t *testing.T) {
 	if err = c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if s.Claim(key) || c.imageSplit.Load() != nil {
+	if s.Claim(key, key) || c.imageSplit.Load() != nil {
 		t.Fatal("parked owner survived table close")
 	}
 }
