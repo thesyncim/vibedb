@@ -8,7 +8,7 @@ import (
 func TestNullSafeComparisonTruthAndPreparedParameters(t *testing.T) {
 	db := openTestDB(t)
 	for _, statement := range []string{
-		`CREATE TABLE comparisons (id TEXT PRIMARY KEY, n INTEGER)`,
+		`CREATE TABLE comparisons (id TEXT PRIMARY KEY, n BIGINT)`,
 		`INSERT INTO comparisons (id,n) VALUES ('a',NULL),('b',0),('c',1),('d',9007199254740993)`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
