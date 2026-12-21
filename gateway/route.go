@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"github.com/thesyncim/vibedb/query"
 	"slices"
 	"sync"
 
@@ -72,7 +71,7 @@ type plan struct {
 	hasLimit     bool
 	aggregates   []sqlast.AggKind
 	// extremeOrders orders each MIN or MAX column's states (planner).
-	extremeOrders []query.ExtremeOrder
+	extremeOrders []aggregateArg
 	groupKeys     []int
 	aggHeaders    []string
 	repartition   bool

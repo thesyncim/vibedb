@@ -2168,6 +2168,12 @@ func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregat
 			if value.kind != kindNumber {
 				continue
 			}
+			if col.argType.IsFloat() {
+				if err := accs[c].accumulateFloat(value); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
 				return err
 			}

@@ -636,7 +636,12 @@ and `EXISTS` subqueries.
 precision` are `double precision`. Other `SUM` and `AVG` results are
 `numeric` and exact. `SUM` keeps the largest input scale, so 1.50 and 2.250 sum to
 `3.750`. `AVG` divides the sum by the count as numeric division does:
-`AVG` of 1, 2 and 3 is `2.0000000000000000`.
+`AVG` of 1, 2 and 3 is `2.0000000000000000`. `SUM` and `AVG` of a
+`double precision` add in double precision in input order, as
+PostgreSQL's `float8pl` does, so 0.1 and 0.2 sum to `0.30000000000000004`.
+A cluster combines shard partial sums the same way, as a parallel
+PostgreSQL plan does. A finite sum past the double range is an error
+(22003).
 
 An aggregate's argument can be an expression, as in `SUM(balance * 2)`,
 `AVG(a - 1)` or `COUNT(DISTINCT a % 2)`. `FILTER`, `DISTINCT` and an

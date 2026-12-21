@@ -2351,6 +2351,14 @@ func mergeAggs(
 		}
 		switch columns[i].agg {
 		case aggSum, aggAvg:
+			if s.flags&aggFlagFloat8 != 0 {
+				// Partial float8 sums combine by float8pl, as PostgreSQL's
+				// parallel float8_combine does.
+				if err := d.addFloat(math.Float64frombits(uint64(s.smallCoeff)), s.numN); err != nil {
+					return err
+				}
+				continue
+			}
 			d.noteScale(s.dscale)
 			if d.flags&aggFlagOverflow == 0 && s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineSum != 0 {
 				if err := d.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
@@ -2540,6 +2548,7 @@ const (
 	spillAggModeInline        byte = 1
 	spillAggModeNumber        byte = 2
 	spillAggModeInlineExtreme byte = 3
+	spillAggModeFloat8        byte = 4
 	spillNumFlagSumSet        byte = 1 << 0
 	spillNumFlagSumIsBig      byte = 1 << 1
 )
@@ -2616,6 +2625,11 @@ func appendSpillRow(dst []byte, r fileRow) []byte {
 func appendSpillAgg(dst []byte, a aggAcc, numScratch *[]byte) []byte {
 	dst = binary.AppendVarint(dst, int64(a.count))
 	dst = binary.AppendUvarint(dst, uint64(a.dscale))
+	if a.flags&aggFlagFloat8 != 0 {
+		dst = append(dst, spillAggModeFloat8)
+		dst = binary.AppendVarint(dst, int64(a.numN))
+		return binary.AppendVarint(dst, a.smallCoeff)
+	}
 	if a.flags&aggFlagOverflow == 0 {
 		if a.flags&aggFlagInlineSum != 0 {
 			dst = append(dst, spillAggModeInline)
@@ -2944,6 +2958,25 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 		out.smallCoeff = smallCoeff
 		out.smallScale = smallScale
 		out.flags = aggFlagInlineSum
+		return out, nil
+	case spillAggModeFloat8:
+		if kind != aggSum && kind != aggAvg {
+			return aggAcc{}, fmt.Errorf("%w: float8 aggregate invalid for kind %d", ErrSpillCorrupt, kind)
+		}
+		numN, err := d.readVarint()
+		if err != nil {
+			return aggAcc{}, err
+		}
+		if numN < 0 || int64(int(numN)) != numN {
+			return aggAcc{}, fmt.Errorf("%w: negative numeric aggregate count", ErrSpillCorrupt)
+		}
+		bits, err := d.readVarint()
+		if err != nil {
+			return aggAcc{}, err
+		}
+		out.numN = int(numN)
+		out.smallCoeff = bits
+		out.flags = aggFlagFloat8
 		return out, nil
 	case spillAggModeInlineExtreme:
 		if kind != aggMin && kind != aggMax {

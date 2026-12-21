@@ -77,7 +77,7 @@ type PreparedPlan struct {
 	limit           *sqlast.Operand
 	offset          *sqlast.Operand
 	aggregates      []sqlast.AggKind
-	extremeOrders   []query.ExtremeOrder // per aggregate column; see distributedExtremeOrders
+	extremeOrders   []aggregateArg // per aggregate column; see distributedExtremeOrders
 	groupKeys       []int
 	aggHeaders      []string
 	params          int
@@ -158,7 +158,7 @@ type BoundPlan struct {
 	offset          int
 	hasLimit        bool
 	aggregates      []sqlast.AggKind
-	extremeOrders   []query.ExtremeOrder
+	extremeOrders   []aggregateArg
 	groupKeys       []int
 	aggHeaders      []string
 	globalIndex     *boundGlobalIndexRead
@@ -811,22 +811,30 @@ func multiShardSemanticBoundary(
 	return reason
 }
 
-// distributedExtremeOrders is the ordering of each distributed aggregate
-// column: a MIN or MAX takes its argument's, so the exchange merges typed
-// text, date/time and interval states as the shards ordered them. Columns
+// distributedExtremeOrders is each distributed aggregate column's argument
+// domain: a MIN or MAX takes its argument's ordering, so the exchange merges
+// typed text, date/time and interval states as the shards ordered them, and
+// a SUM (or the SUM an AVG lowers to) over float8 merges as doubles. Columns
 // a distributed AVG appends are COUNTs.
-func distributedExtremeOrders(stmt *sqlast.SelectStmt, width int) []query.ExtremeOrder {
+func distributedExtremeOrders(stmt *sqlast.SelectStmt, width int) []aggregateArg {
 	if width == 0 {
 		return nil
 	}
-	orders := make([]query.ExtremeOrder, width)
+	orders := make([]aggregateArg, width)
 	for i := range stmt.Columns {
 		if i >= width {
 			break
 		}
 		column := &stmt.Columns[i]
-		if (column.Agg == sqlast.AggMin || column.Agg == sqlast.AggMax) && column.Path != nil {
-			orders[i] = query.ExtremeOrderOf(column.Path.Type)
+		if column.Path == nil {
+			continue
+		}
+		switch column.Agg {
+		case sqlast.AggMin, sqlast.AggMax:
+			orders[i].order = query.ExtremeOrderOf(column.Path.Type)
+		case sqlast.AggSum, sqlast.AggAvg:
+			// AVG lowers to a shard SUM (planDistributedAVG).
+			orders[i].float8 = column.Path.Type.IsFloat()
 		}
 	}
 	return orders
