@@ -145,11 +145,11 @@ type ExchangeDialFunc func(ctx context.Context, address []byte) (net.Conn, error
 // A Server is a leader-only shard endpoint. It admits every request against one
 // static ownership identity and executes the admitted statement locally.
 type Server struct {
-	db          *sqldriver.Database
-	claim       *sqldriver.ShardStoreServingClaim
-	journal     *distributedtxn.Journal
-	readFences  *readFenceSet
-	exchanges   *exchange.Registry
+	db               *sqldriver.Database
+	claim            *sqldriver.ShardStoreServingClaim
+	journal          *distributedtxn.Journal
+	readFences       *readFenceSet
+	exchanges        *exchange.Registry
 	ftsCache         *ftsIndexCache
 	hotRecorder      *autosplit.Recorder
 	clock            *hlc.Clock
