@@ -177,3 +177,41 @@ func BenchmarkImageInterruptedSplitArchive(b *testing.B) {
 		s.Close()
 	}
 }
+
+// A third descriptor forces the tentative list out of the two-slot lease.
+// A torn frame must preserve both verified boundaries across that growth.
+func TestImageArchiveTentativeGrowth(t *testing.T) {
+	var s ImageSplit
+	s.parked = [32]byte{1}
+	h := RecoveryJournalHeader{SectorSize: 512, BaseGeneration: 1, ImageProof: [32]byte{2}}
+	var raw []byte
+	var previous RecoveryJournalHeader
+	for i := 1; i <= 3; i++ {
+		previous = h
+		w := splitWindow{base: h.BaseGeneration, generation: h.BaseGeneration, sequence: 1}
+		h.BaseGeneration++
+		frame := s.archivePrefix(nil, h, []splitWindow{w})
+		sum := sha256.Sum256(frame)
+		raw = append(raw, frame...)
+		raw = append(raw, sum[:]...)
+	}
+	for _, cut := range []int{0, 1, sha256.Size, sha256.Size + 1} {
+		var restored ImageSplit
+		header, count := h, 3
+		if cut > 0 {
+			header, count = previous, 2
+		}
+		r := &RecoveryJournal{header: header}
+		data := raw[:len(raw)-cut]
+		ok, current := restored.RestoreArchiveChain(nil, data, len(data), r, s.parked, 1, 0)
+		if !ok || current != (cut == 0) || len(restored.windows) != count {
+			t.Fatalf("cut %d ok %v current %v windows %d", cut, ok, current, len(restored.windows))
+		}
+		for i, w := range restored.windows {
+			if w.base != uint64(i+1) {
+				t.Fatalf("cut %d window %d: %+v", cut, i, w)
+			}
+		}
+		restored.Close()
+	}
+}

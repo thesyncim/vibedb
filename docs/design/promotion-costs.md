@@ -830,3 +830,29 @@ On the M4 Max, 100 iterations of `BenchmarkSplitBacklogCatchup` retained
 That benchmark reuses the full backlog. In the separate small
 `BenchmarkImageSplitArchive` fixture, encoding into a reusable buffer
 reported 0 B/op. Restoring a fresh tracker took 384 B and one allocation.
+
+### Restarting with 30,720 archived boundaries
+
+Recovery used to copy all 48-byte descriptors before it could check
+the starting position. Restore made that copy again before building
+the compact tracker. Both operations now hash each block as it arrives.
+The starting-position check keeps the first boundary and latest verified
+header. Restore records each boundary in its final compact form and
+advances the visible count only after the frame checksum matches.
+
+These are medians from three runs of 20 operations per case on an M4 Max
+with two Go processors. `BenchmarkSplitBacklogArchive` uses one full
+frame with three journal records. It excludes fixture construction.
+The two rows are separate operations. Timing varied under host load.
+
+| Operation | Time at 33c9e4513 → now | Heap B/op before → after | Allocations before → after |
+| --- | ---: | ---: | ---: |
+| Check starting position | 2.43 → 2.26 ms | 1,482,763 → 0 | 1 → 0 |
+| Restore a fresh tracker | 3.81 → 3.14 ms | 2,466,336 → 983,589 | 5 → 4 |
+
+The full tracker owns 983,040 bytes of boundary capacity. Chained frames
+can require additional allocations as this array grows. A separate
+allocation profile of 5,000 small restores attributed the remaining
+384-byte allocation to the fresh tracker itself. A writer can hold a
+reference after close, so its identity cannot safely be recycled merely
+because the publisher released it.

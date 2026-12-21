@@ -119,36 +119,70 @@ func (s *ImageSplit) RestoreSplitArchive(raw []byte, h RecoveryJournalHeader, ke
 	return true
 }
 
-func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, size int) bool {
-	left := uint64(size)
-	var windows []splitWindow
-	var slot *firstWindows
-	if count <= len(firstWindows{}) {
-		slot = smallWindows.Acquire()
-		windows = slot[:count]
-		defer func() {
-			if slot != nil {
-				smallWindows.Release(slot)
-			}
-		}()
-	} else {
-		windows = make([]splitWindow, count)
+// archiveWindows owns tentative descriptors until the last complete frame
+// has been checked against the journal header.
+type archiveWindows []splitWindow
+
+func (w *archiveWindows) release() {
+	if cap(*w) == len(firstWindows{}) {
+		smallWindows.Release((*firstWindows)((*w)[:cap(*w)]))
 	}
-	for i := range windows {
-		p := raw[archiveHeader+i*48:]
-		u := binary.LittleEndian.Uint64
-		w, ok := splitBoundary(u(p), u(p[8:]), u(p[16:]), u(p[24:]), u(p[32:]), u(p[40:]))
-		if !ok || uint64(w.end-w.start) > left || w.start%h.SectorSize != 0 || w.end%h.SectorSize != 0 ||
+	*w = nil
+}
+
+func (w *archiveWindows) reserve(n int) {
+	if n <= cap(*w) {
+		return
+	}
+	if n <= len(firstWindows{}) {
+		*w = smallWindows.Acquire()[:0]
+		return
+	}
+	next := make(archiveWindows, len(*w), min(maxArchiveWindows, max(n, 2*cap(*w))))
+	copy(next, *w)
+	w.release()
+	*w = next
+}
+
+func archiveWindow(p []byte) (splitWindow, bool) {
+	u := binary.LittleEndian.Uint64
+	return splitBoundary(u(p), u(p[8:]), u(p[16:]), u(p[24:]), u(p[32:]), u(p[40:]))
+}
+
+func (s *ImageSplit) restoreWindows(raw []byte, h RecoveryJournalHeader, count, size int) bool {
+	if count <= 0 || count > maxArchiveWindows {
+		return false
+	}
+	var windows archiveWindows
+	defer windows.release()
+	windows.reserve(count)
+	for i := range count {
+		w, ok := archiveWindow(raw[archiveHeader+i*48:])
+		if !ok {
+			return false
+		}
+		windows = append(windows, w)
+	}
+	return s.installWindows(&windows, h, size)
+}
+
+func (s *ImageSplit) installWindows(src *archiveWindows, h RecoveryJournalHeader, size int) bool {
+	windows := *src
+	if len(windows) == 0 || h.SectorSize == 0 {
+		return false
+	}
+	left := uint64(size)
+	for _, w := range windows {
+		if uint64(w.end-w.start) > left || w.start%h.SectorSize != 0 || w.end%h.SectorSize != 0 ||
 			w.base == 0 || w.base >= h.BaseGeneration || w.sequence-1 > h.BaseSequence || w.generation > h.BaseGeneration {
 			return false
 		}
 		left -= uint64(w.end - w.start)
-		windows[i] = w
 	}
-	if left != 0 || windows[count-1].sequence-1 != h.BaseSequence {
+	if left != 0 || windows[len(windows)-1].sequence-1 != h.BaseSequence {
 		return false
 	}
-	slot = nil
+	*src = nil
 	s.windows = windows
 	s.confirmed = h.BaseGeneration
 	s.through = h.BaseGeneration

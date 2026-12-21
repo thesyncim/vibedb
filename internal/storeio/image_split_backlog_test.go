@@ -113,13 +113,13 @@ func TestSplitBacklogPinnedRelease(t *testing.T) {
 	}
 }
 
-func TestSplitBacklogStreamedArchive(t *testing.T) {
+func splitBacklogArchive(t testing.TB) (*ImageSplit, *os.File, int, *RecoveryJournal, [32]byte, RecoveryPosition, RecoveryPosition, []byte) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires unlink of open files")
 	}
-	var s, restored ImageSplit
-	defer s.Close()
-	defer restored.Close()
+	var s ImageSplit
+	t.Cleanup(s.Close)
+
 	if unsafe.Sizeof(splitWindow{}) != splitWindowBytes || maxArchiveWindows != 30720 {
 		t.Fatal("unexpected boundary budget")
 	}
@@ -153,7 +153,7 @@ func TestSplitBacklogStreamedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	t.Cleanup(func() { f.Close() })
 	var buf [257]byte
 	if err = s.WriteArchiveSpill(f, h, buf[:]); err != nil {
 		t.Fatal(err)
@@ -166,7 +166,38 @@ func TestSplitBacklogStreamedArchive(t *testing.T) {
 		t.Fatal(st.Size())
 	}
 	r := &RecoveryJournal{file: source.file, header: h, nextSequence: h.BaseSequence + 1}
-	if ok, current := restored.RestoreArchiveChain(f, nil, int(st.Size()), r, key, 1, 0); !ok || !current || !slices.Equal(s.windows, restored.windows) {
+	return &s, f, int(st.Size()), r, key, from, end, records
+}
+
+func BenchmarkSplitBacklogArchive(b *testing.B) {
+	_, f, size, r, key, _, _, _ := splitBacklogArchive(b)
+	b.Run("hint", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if base, seq, ok := SplitArchiveFileBase(f, size, r.Header()); !ok || base != 1 || seq != 0 {
+				b.Fatal("hint")
+			}
+		}
+	})
+	b.Run("restore", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var restored ImageSplit
+			ok, current := restored.RestoreArchiveChain(f, nil, size, r, key, 1, 0)
+			restored.Close()
+			if !ok || !current {
+				b.Fatal("restore")
+			}
+		}
+	})
+}
+
+func TestSplitBacklogStreamedArchive(t *testing.T) {
+	s, f, size, r, key, from, end, records := splitBacklogArchive(t)
+	h := r.Header()
+	var restored ImageSplit
+	defer restored.Close()
+	if ok, current := restored.RestoreArchiveChain(f, nil, size, r, key, 1, 0); !ok || !current || !slices.Equal(s.windows, restored.windows) {
 		t.Fatal("failed large restart", ok, current)
 	}
 	if !restored.verifyRetained(from, r.Position(), from.imageProof([32]byte{}), h.BaseSequence, h.ImageProof, make([]byte, 64<<10)) {
@@ -181,10 +212,10 @@ func TestSplitBacklogStreamedArchive(t *testing.T) {
 	if err != nil || !slices.Equal(data, records) {
 		t.Fatal("journal payload changed", err)
 	}
-	if err = f.Truncate(st.Size() - 1); err != nil {
+	if err = f.Truncate(int64(size - 1)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := SplitArchiveFileBase(f, int(st.Size()-1), h); ok {
+	if _, _, ok := SplitArchiveFileBase(f, size-1, h); ok {
 		t.Fatal("accepted torn archive")
 	}
 }
