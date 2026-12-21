@@ -1,0 +1,610 @@
+//go:build darwin || linux
+
+package gatewayruntime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/loopbackport"
+	"github.com/thesyncim/vibedb/internal/rf3testfixture"
+	"github.com/thesyncim/vibedb/pgwire"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+)
+
+// TestEngineParityMemoryFileCluster runs one SQL script per scenario through
+// the PostgreSQL wire protocol against the three engines vibedb ships: an
+// isolated memory session, an embedded durable file database, and the RF3
+// development cluster (`vibedb cluster dev`, three shard processes and a
+// gateway). Each statement's observable result must be identical on all
+// three: SQLSTATE, column names, column type OIDs, command tag and rows.
+//
+// Divergences that exist today are listed in each scenario's known map with
+// what differs. The harness ratchets: a listed statement that stops
+// diverging fails the test until its entry is removed, so the list only
+// shrinks. A new divergence fails with all three results side by side.
+//
+// It is the safety net for unifying the engines: each step that moves a
+// feature onto shared code must keep this test green and should shrink a
+// known map.
+func TestEngineParityMemoryFileCluster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a development RF3 cluster")
+	}
+	root, err := os.MkdirTemp("/tmp", "vdb-parity-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	vibedbBinary, _ := buildDevClusterBinaries(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	address, err := loopbackport.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	process := &rf3testfixture.ExternalProcess{
+		Binary: vibedbBinary,
+		Args:   []string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit"},
+	}
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if err := process.Stop(stopCtx); err != nil {
+			t.Errorf("cluster cleanup: %v", err)
+		}
+		if t.Failed() {
+			t.Log(process.Diagnostics())
+		}
+	})
+	if err := process.WaitReady(ctx, "VibeDB development RF3 physical cluster ready:"); err != nil {
+		t.Fatalf("startup: %v\n%s", err, process.Diagnostics())
+	}
+
+	for _, scenario := range engineParityScenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			clusterConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engineParityRunScenario(t, ctx, scenario, clusterConn)
+		})
+	}
+}
+
+// engineParityScenario is a schema and the script run over it. Object names
+// carry the {p} placeholder, replaced by the scenario's name, so scenarios
+// share one cluster without sharing tables; the embedded engines start fresh
+// for every scenario.
+type engineParityScenario struct {
+	name   string
+	schema []string
+	script []engineParityStatement
+	// known lists statements whose results differ between engines today,
+	// keyed by statement name, with what differs.
+	known map[string]string
+}
+
+type engineParityStatement struct {
+	name string
+	sql  string
+}
+
+var engineParityScenarios = []engineParityScenario{
+	{
+		name: "core",
+		schema: []string{
+			`CREATE TABLE {p}items (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER, price NUMERIC, note TEXT)`,
+			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
+		},
+		script: engineParityCoreScript,
+	},
+	{
+		name: "constraints",
+		schema: []string{
+			`CREATE TABLE {p}items (id TEXT PRIMARY KEY, grp TEXT NOT NULL DEFAULT 'none', qty INTEGER DEFAULT 1 CONSTRAINT qty_positive CHECK (qty > 0), doubled INTEGER GENERATED ALWAYS AS (qty * 2) STORED, note TEXT)`,
+			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT REFERENCES {p}items (id), amount INTEGER NOT NULL)`,
+		},
+		script: engineParityConstraintScript,
+		known: map[string]string{
+			"err-fk-update-parent-key": "a referenced primary-key change is 23503 on memory, 0A000 on file, and XX000 with a routing message on the cluster",
+		},
+	},
+	{
+		name: "unique",
+		schema: []string{
+			`CREATE TABLE {p}items (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER, email TEXT)`,
+		},
+		script: engineParityUniqueScript,
+	},
+	{
+		name: "sequences",
+		schema: []string{
+			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
+		},
+		script: engineParitySequenceScript,
+		known: map[string]string{
+			"sequence-next":          "two nextval calls in one cluster statement fail with 40001 (sequence store version conflict)",
+			"sequence-insert-values": "nextval inside INSERT VALUES is XX000 on the cluster (flat INSERT accepts only scalars and placeholders)",
+			"sequence-insert-amount": "nextval inside INSERT VALUES is XX000 on the cluster (flat INSERT accepts only scalars and placeholders)",
+			"sequence-currval":       "follows sequence-next and the inserts: the cluster session never drew a value",
+			"sequence-state":         "follows the failed cluster inserts",
+		},
+	},
+	{
+		name: "triggers",
+		schema: []string{
+			`CREATE TABLE {p}items (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER)`,
+			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
+		},
+		script: engineParityTriggerScript,
+		known: map[string]string{
+			"merge-insert-with-trigger": "the cluster refuses MERGE into a table with row triggers outside an interactive transaction (0A000)",
+			"merge-update-with-trigger": "the cluster refuses MERGE into a table with row triggers outside an interactive transaction (0A000)",
+			"state":                     "follows the refused cluster MERGEs",
+		},
+	},
+	{
+		name: "savepoints",
+		schema: []string{
+			`CREATE TABLE {p}items (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER)`,
+		},
+		script: engineParitySavepointScript,
+	},
+}
+
+var engineParityCoreScript = []engineParityStatement{
+	{"seed-items", `INSERT INTO {p}items (id, grp, qty, price, note) VALUES ('{K0}', 'a', 1, 1.50, 'x'), ('{K1}', 'a', 2, 2.25, NULL), ('{K2}', 'b', 3, 10, 'y'), ('{K4}', 'b', 4, 0.75, 'x'), ('{K5}', 'c', NULL, 3, 'z'), ('{K6}', 'a', 6, NULL, NULL)`},
+	{"seed-orders", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o1', '{K0}', 10), ('o2', '{K0}', 5), ('o3', '{K4}', 7), ('o4', 'missing', 1)`},
+
+	// Reads: scans, filters, projections.
+	{"select-star-ordered", `SELECT * FROM {p}items ORDER BY id`},
+	{"select-filter", `SELECT id, qty FROM {p}items WHERE qty > 2 ORDER BY id`},
+	{"select-null-filter", `SELECT id FROM {p}items WHERE note IS NULL ORDER BY id`},
+	{"select-in-list", `SELECT id FROM {p}items WHERE grp IN ('a', 'c') ORDER BY id`},
+	{"select-like", `SELECT id, note FROM {p}items WHERE note LIKE 'x%' ORDER BY id`},
+	{"select-case", `SELECT id, CASE WHEN qty IS NULL THEN 'none' WHEN qty > 3 THEN 'big' ELSE 'small' END AS size FROM {p}items ORDER BY id`},
+	{"select-expr-types", `SELECT id, qty * 2, price * qty, qty::text, COALESCE(note, '-') FROM {p}items ORDER BY id`},
+	{"select-limit-offset", `SELECT id FROM {p}items ORDER BY id LIMIT 2 OFFSET 1`},
+	{"select-distinct", `SELECT DISTINCT grp FROM {p}items ORDER BY grp`},
+	{"select-point", `SELECT id, grp FROM {p}items WHERE id = '{K5}'`},
+
+	// Aggregates: result types and NULL handling.
+	{"agg-count", `SELECT COUNT(*), COUNT(qty), COUNT(note) FROM {p}items`},
+	{"agg-sum-avg", `SELECT SUM(qty), AVG(qty), SUM(price), AVG(price) FROM {p}items`},
+	{"agg-min-max", `SELECT MIN(qty), MAX(qty), MIN(price), MAX(price), MIN(note), MAX(note) FROM {p}items`},
+	{"agg-group", `SELECT grp, COUNT(*), SUM(qty), MAX(price) FROM {p}items GROUP BY grp ORDER BY grp`},
+	{"agg-having", `SELECT grp, COUNT(*) FROM {p}items GROUP BY grp HAVING COUNT(*) > 1 ORDER BY grp`},
+	{"agg-empty", `SELECT COUNT(*), SUM(qty), MAX(note) FROM {p}items WHERE qty > 100`},
+	{"agg-count-distinct", `SELECT COUNT(DISTINCT grp) FROM {p}items`},
+
+	// Joins and subqueries.
+	{"join-inner", `SELECT o.id, i.grp, o.amount FROM {p}orders o JOIN {p}items i ON i.id = o.item_id ORDER BY o.id`},
+	{"join-left", `SELECT o.id, i.id FROM {p}orders o LEFT JOIN {p}items i ON i.id = o.item_id ORDER BY o.id`},
+	{"join-agg", `SELECT i.grp, SUM(o.amount) FROM {p}items i JOIN {p}orders o ON o.item_id = i.id GROUP BY i.grp ORDER BY i.grp`},
+	{"subquery-in", `SELECT id FROM {p}items WHERE id IN (SELECT item_id FROM {p}orders) ORDER BY id`},
+	{"subquery-exists", `SELECT id FROM {p}items i WHERE EXISTS (SELECT 1 FROM {p}orders o WHERE o.item_id = i.id AND o.amount > 6) ORDER BY id`},
+	{"subquery-scalar", `SELECT id, (SELECT COUNT(*) FROM {p}orders o WHERE o.item_id = i.id) FROM {p}items i ORDER BY id`},
+	{"cte", `WITH big AS (SELECT id, qty FROM {p}items WHERE qty >= 3) SELECT COUNT(*), SUM(qty) FROM big`},
+	{"window-row-number", `SELECT id, grp, row_number() OVER (PARTITION BY grp ORDER BY id) FROM {p}items ORDER BY id`},
+	{"union", `SELECT id FROM {p}items WHERE grp = 'a' UNION SELECT item_id FROM {p}orders ORDER BY 1`},
+
+	// Errors: SQLSTATE must match.
+	{"err-unknown-column", `SELECT nope FROM {p}items`},
+	{"err-unknown-table", `SELECT * FROM nope`},
+	{"err-division-by-zero", `SELECT qty / 0 FROM {p}items WHERE id = '{K0}'`},
+	{"err-duplicate-key", `INSERT INTO {p}items (id, grp) VALUES ('{K0}', 'dup')`},
+	{"err-bad-cast", `SELECT 'abc'::integer`},
+
+	// Writes: command tags, RETURNING and the state they leave behind.
+	{"update-cross-group", `UPDATE {p}items SET qty = qty + 10 WHERE grp = 'a'`},
+	{"update-returning", `UPDATE {p}items SET note = 'u' WHERE id IN ('{K1}', '{K5}') RETURNING id, note, qty`},
+	{"upsert-do-update", `INSERT INTO {p}items (id, grp, qty) VALUES ('{K2}', 'b', 99), ('{K7}', 'd', 1) ON CONFLICT (id) DO UPDATE SET qty = {p}items.qty + EXCLUDED.qty RETURNING id, grp, qty`},
+	{"upsert-do-nothing", `INSERT INTO {p}items (id, grp) VALUES ('{K0}', 'zzz'), ('{K3}', 'e') ON CONFLICT (id) DO NOTHING RETURNING id, grp`},
+	{"delete-returning", `DELETE FROM {p}orders WHERE amount < 6 RETURNING id, amount`},
+	{"delete-cross-group", `DELETE FROM {p}items WHERE grp = 'c'`},
+	{"merge", `MERGE INTO {p}items t USING {p}orders s ON t.id = s.item_id WHEN MATCHED THEN UPDATE SET qty = s.amount`},
+	{"state-after-writes", `SELECT * FROM {p}items ORDER BY id`},
+	{"orders-after-writes", `SELECT * FROM {p}orders ORDER BY id`},
+}
+
+var engineParityUniqueScript = []engineParityStatement{
+	{"seed", `INSERT INTO {p}items (id, grp, qty, email) VALUES ('{K0}', 'a', 1, 'l0@x'), ('{K4}', 'b', 2, 'r0@x'), ('{K1}', 'a', 3, NULL)`},
+	{"unique-index-create", `CREATE UNIQUE INDEX {p}items_email ON {p}items (email)`},
+	{"err-unique-same-group", `INSERT INTO {p}items (id, grp, email) VALUES ('{K2}', 'c', 'l0@x')`},
+	{"err-unique-cross-group", `INSERT INTO {p}items (id, grp, email) VALUES ('{K5}', 'c', 'l0@x')`},
+	{"unique-null-allowed", `INSERT INTO {p}items (id, grp, email) VALUES ('{K6}', 'c', NULL)`},
+	{"upsert-on-unique", `INSERT INTO {p}items (id, grp, qty, email) VALUES ('{K3}', 'd', 9, 'r0@x') ON CONFLICT (email) DO UPDATE SET qty = {p}items.qty + EXCLUDED.qty RETURNING id, grp, qty`},
+	{"err-update-into-duplicate", `UPDATE {p}items SET email = 'l0@x' WHERE id = '{K4}'`},
+	{"state", `SELECT id, grp, qty, email FROM {p}items ORDER BY id`},
+}
+
+var engineParitySequenceScript = []engineParityStatement{
+	{"sequence-create", `CREATE SEQUENCE {p}order_ids START 100`},
+	{"sequence-next", `SELECT nextval('{p}order_ids'), nextval('{p}order_ids')`},
+	{"sequence-insert-values", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('s' || nextval('{p}order_ids')::text, 'x', 1) RETURNING id`},
+	{"sequence-insert-amount", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('s1', 'x', nextval('{p}order_ids')) RETURNING id, amount`},
+	{"sequence-currval", `SELECT currval('{p}order_ids')`},
+	{"sequence-default-table", `CREATE TABLE {p}tickets (id BIGINT PRIMARY KEY DEFAULT nextval('{p}order_ids'), note TEXT)`},
+	{"sequence-state", `SELECT id, item_id, amount FROM {p}orders ORDER BY id`},
+}
+
+var engineParityTriggerScript = []engineParityStatement{
+	{"seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('{K0}', 'a', 1), ('{K4}', 'b', 2)`},
+	{"cross-table-function", `CREATE FUNCTION {p}orders_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE {p}items SET qty = qty + NEW.amount WHERE id = NEW.item_id; RETURN NEW; END $$`},
+	{"clamp-function", `CREATE FUNCTION {p}orders_clamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.amount > 50 THEN NEW.amount := 50; END IF; RETURN NEW; END $$`},
+	{"before-trigger-create", `CREATE TRIGGER {p}orders_before_insert BEFORE INSERT ON {p}orders FOR EACH ROW EXECUTE FUNCTION {p}orders_clamp()`},
+	{"before-trigger-insert", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('t1', '{K0}', 70), ('t2', '{K4}', 20) RETURNING id, amount`},
+	{"before-trigger-insert-select", `INSERT INTO {p}orders (id, item_id, amount) SELECT 't3', id, 90 FROM {p}items WHERE id = '{K4}' RETURNING id, amount`},
+	{"merge-insert-with-trigger", `MERGE INTO {p}orders t USING (SELECT 't4' AS id, '{K4}' AS item_id, 99 AS amount) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, item_id, amount) VALUES (s.id, s.item_id, s.amount)`},
+	{"merge-update-with-trigger", `MERGE INTO {p}orders t USING {p}items s ON t.item_id = s.id WHEN MATCHED THEN UPDATE SET amount = t.amount + 1`},
+	{"state", `SELECT id, item_id, amount FROM {p}orders ORDER BY id`},
+}
+
+var engineParitySavepointScript = []engineParityStatement{
+	{"seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('{K0}', 'a', 1), ('{K4}', 'b', 2)`},
+	{"begin", `BEGIN`},
+	{"write-1", `UPDATE {p}items SET grp = 'sp1' WHERE id = '{K0}'`},
+	{"savepoint", `SAVEPOINT s1`},
+	{"write-2", `UPDATE {p}items SET grp = 'sp2' WHERE id = '{K4}'`},
+	{"insert-2", `INSERT INTO {p}items (id, grp) VALUES ('{K5}', 'sp2')`},
+	{"read-inside", `SELECT id, grp FROM {p}items ORDER BY id`},
+	{"rollback-to", `ROLLBACK TO SAVEPOINT s1`},
+	{"read-after-rollback-to", `SELECT id, grp FROM {p}items ORDER BY id`},
+	{"error-inside", `INSERT INTO {p}items (id, grp) VALUES ('{K0}', 'dup')`},
+	{"rollback-to-after-error", `ROLLBACK TO SAVEPOINT s1`},
+	{"commit", `COMMIT`},
+	{"state", `SELECT id, grp FROM {p}items ORDER BY id`},
+}
+
+var engineParityConstraintScript = []engineParityStatement{
+	{"seed-defaults", `INSERT INTO {p}items (id) VALUES ('{K0}'), ('{K4}') RETURNING id, grp, qty, doubled`},
+	{"seed-explicit", `INSERT INTO {p}items (id, grp, qty, note) VALUES ('{K1}', 'a', 3, 'x'), ('{K5}', 'b', 5, NULL)`},
+	{"generated-read", `SELECT id, qty, doubled FROM {p}items ORDER BY id`},
+	{"err-check", `INSERT INTO {p}items (id, qty) VALUES ('{K2}', 0)`},
+	{"err-not-null", `INSERT INTO {p}items (id, grp) VALUES ('{K2}', NULL)`},
+	{"err-generated-write", `INSERT INTO {p}items (id, doubled) VALUES ('{K2}', 4)`},
+	{"err-update-check", `UPDATE {p}items SET qty = -1 WHERE id = '{K5}'`},
+	{"update-generated", `UPDATE {p}items SET qty = qty + 1 WHERE grp IN ('a', 'b') RETURNING id, qty, doubled`},
+	{"fk-insert-ok", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o1', '{K1}', 1), ('o2', '{K5}', 2), ('o3', NULL, 3)`},
+	{"err-fk-insert", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o9', 'missing', 1)`},
+	{"err-fk-delete-parent", `DELETE FROM {p}items WHERE id = '{K5}'`},
+	{"err-fk-update-parent-key", `UPDATE {p}items SET id = 'renamed' WHERE id = '{K1}'`},
+	{"delete-unreferenced-parent", `DELETE FROM {p}items WHERE id = '{K0}'`},
+	{"err-not-null-order", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o8', '{K1}', NULL)`},
+	{"state-items", `SELECT * FROM {p}items ORDER BY id`},
+	{"state-orders", `SELECT * FROM {p}orders ORDER BY id`},
+	{"view-create", `CREATE VIEW {p}item_orders AS SELECT i.id, i.grp, o.amount FROM {p}items i JOIN {p}orders o ON o.item_id = i.id`},
+	{"view-read", `SELECT * FROM {p}item_orders ORDER BY id`},
+	{"index-create", `CREATE INDEX {p}items_grp ON {p}items (grp)`},
+	{"index-read", `SELECT id FROM {p}items WHERE grp = 'b' ORDER BY id`},
+	{"tx-rollback-begin", `BEGIN`},
+	{"tx-rollback-write", `UPDATE {p}items SET note = 'tx' WHERE grp = 'a'`},
+	{"tx-rollback-read-own-write", `SELECT id, note FROM {p}items WHERE grp = 'a' ORDER BY id`},
+	{"tx-rollback", `ROLLBACK`},
+	{"tx-rollback-state", `SELECT id, note FROM {p}items ORDER BY id`},
+	{"tx-error-begin", `BEGIN`},
+	{"tx-error-fail", `INSERT INTO {p}orders (id, item_id, amount) VALUES ('o7', 'missing', 1)`},
+	{"tx-error-aborted", `SELECT 1`},
+	{"tx-error-end", `COMMIT`},
+	{"tx-commit-begin", `BEGIN`},
+	{"tx-commit-write", `INSERT INTO {p}items (id, grp, qty) VALUES ('{K3}', 'c', 2), ('{K7}', 'c', 4)`},
+	{"tx-commit", `COMMIT`},
+	{"tx-commit-state", `SELECT id, grp, qty, doubled FROM {p}items WHERE grp = 'c' ORDER BY id`},
+}
+
+type engineParityResult struct {
+	sqlstate string
+	message  string // diagnostic only; engines may word errors differently
+	columns  []string
+	oids     []uint32
+	tag      string
+	rows     [][]string
+}
+
+func (r engineParityResult) String() string {
+	if r.sqlstate != "" {
+		return fmt.Sprintf("ERROR %s: %s", r.sqlstate, r.message)
+	}
+	if len(r.columns) == 0 {
+		return fmt.Sprintf("tag=%q", r.tag)
+	}
+	return fmt.Sprintf("tag=%q cols=%v oids=%v rows=%v", r.tag, r.columns, r.oids, r.rows)
+}
+
+func (r engineParityResult) equal(o engineParityResult) bool {
+	if r.sqlstate != o.sqlstate || r.tag != o.tag || len(r.rows) != len(o.rows) ||
+		strings.Join(r.columns, "\x00") != strings.Join(o.columns, "\x00") ||
+		fmt.Sprint(r.oids) != fmt.Sprint(o.oids) {
+		return false
+	}
+	for i := range r.rows {
+		if strings.Join(r.rows[i], "\x00") != strings.Join(o.rows[i], "\x00") {
+			return false
+		}
+	}
+	return true
+}
+
+type engineParityEngine struct {
+	name string
+	conn net.Conn
+	read *bufio.Reader
+}
+
+func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineParityScenario, clusterConn net.Conn) {
+	memoryServer, err := pgwire.NewServerWithBackend(
+		pgwire.NewSessionBackend(func(context.Context, pgwire.SessionIdentity) (*sqldriver.Session, error) {
+			return sqldriver.NewMemorySession(), nil
+		}),
+		pgwire.Options{Auth: pgwire.Trust()},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileDB, err := sqldriver.Open(filepath.Join(t.TempDir(), "parity.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fileDB.Close() })
+	fileServer, err := pgwire.NewServer(fileDB, pgwire.Options{Auth: pgwire.Trust()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engines := []*engineParityEngine{
+		engineParityConnect(t, ctx, "memory", engineParityPipe(t, memoryServer)),
+		engineParityConnect(t, ctx, "file", engineParityPipe(t, fileServer)),
+		engineParityConnect(t, ctx, "cluster", clusterConn),
+	}
+	expand := engineParityExpander(scenario.name)
+	for _, ddl := range scenario.schema {
+		for _, engine := range engines {
+			if got := engine.run(t, expand.Replace(ddl)); got.sqlstate != "" {
+				t.Fatalf("%s: %s: %s", engine.name, expand.Replace(ddl), got)
+			}
+		}
+	}
+
+	var diverged, converged []string
+	for _, statement := range scenario.script {
+		sqlText := expand.Replace(statement.sql)
+		results := make([]engineParityResult, len(engines))
+		for i, engine := range engines {
+			results[i] = engine.run(t, sqlText)
+		}
+		same := results[0].equal(results[1]) && results[0].equal(results[2])
+		if testing.Verbose() {
+			for i, engine := range engines {
+				t.Logf("%s %-7s %s", statement.name, engine.name, results[i])
+			}
+		}
+		_, known := scenario.known[statement.name]
+		switch {
+		case !same && !known:
+			var b strings.Builder
+			fmt.Fprintf(&b, "%s: engines disagree\n  sql: %s", statement.name, sqlText)
+			for i, engine := range engines {
+				fmt.Fprintf(&b, "\n  %-7s %s", engine.name, results[i])
+			}
+			diverged = append(diverged, b.String())
+		case same && known:
+			converged = append(converged, statement.name)
+		}
+	}
+	for name := range scenario.known {
+		if !engineParityHasStatement(scenario.script, name) {
+			t.Errorf("known list names %q, which is not in the script", name)
+		}
+	}
+	for _, report := range diverged {
+		t.Error(report)
+	}
+	for _, name := range converged {
+		t.Errorf("%s: engines now agree; remove it from the scenario's known list (%s)", name, scenario.known[name])
+	}
+}
+
+func engineParityHasStatement(script []engineParityStatement, name string) bool {
+	for _, statement := range script {
+		if statement.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// engineParityExpander replaces {p} with the scenario's object prefix and
+// {K0}..{K7} with item keys.
+func engineParityExpander(scenario string) *strings.Replacer {
+	prefix := strings.ReplaceAll(scenario, "-", "_") + "_"
+	pairs := []string{"{p}", prefix}
+	for i := 0; i < 8; i++ {
+		pairs = append(pairs, "{K"+strconv.Itoa(i)+"}", fmt.Sprintf("item-%03d", i))
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func engineParityPipe(t *testing.T, server *pgwire.Server) net.Conn {
+	t.Helper()
+	client, backend := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.ServeConn(backend)
+	}()
+	t.Cleanup(func() {
+		_ = client.Close()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("embedded pgwire session did not close")
+		}
+	})
+	return client
+}
+
+func engineParityConnect(t *testing.T, ctx context.Context, name string, conn net.Conn) *engineParityEngine {
+	t.Helper()
+	t.Cleanup(func() { _ = conn.Close() })
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+	}
+	packet := binary.BigEndian.AppendUint32(nil, 0)
+	packet = binary.BigEndian.AppendUint32(packet, 196608)
+	packet = append(packet, "user\x00local\x00database\x00vibedb\x00\x00"...)
+	binary.BigEndian.PutUint32(packet[:4], uint32(len(packet)))
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatalf("%s startup: %v", name, err)
+	}
+	engine := &engineParityEngine{name: name, conn: conn, read: bufio.NewReader(conn)}
+	if result, err := engine.collect(); err != nil || result.sqlstate != "" {
+		t.Fatalf("%s startup: %v %s", name, err, result)
+	}
+	return engine
+}
+
+// run executes one simple-protocol statement and reduces the reply to the
+// fields every engine must agree on. A read without ORDER BY has no defined
+// row order, so its rows are sorted before comparison.
+func (e *engineParityEngine) run(t *testing.T, sqlText string) engineParityResult {
+	t.Helper()
+	body := append([]byte(sqlText), 0)
+	frame := binary.BigEndian.AppendUint32([]byte{'Q'}, uint32(len(body)+4))
+	if _, err := e.conn.Write(append(frame, body...)); err != nil {
+		t.Fatalf("%s: %s: %v", e.name, sqlText, err)
+	}
+	result, err := e.collect()
+	if err != nil {
+		t.Fatalf("%s: %s: %v", e.name, sqlText, err)
+	}
+	if !strings.Contains(strings.ToUpper(sqlText), "ORDER BY") && len(result.rows) > 1 {
+		sort.Slice(result.rows, func(i, j int) bool {
+			return strings.Join(result.rows[i], "\x00") < strings.Join(result.rows[j], "\x00")
+		})
+	}
+	return result
+}
+
+func (e *engineParityEngine) collect() (engineParityResult, error) {
+	var result engineParityResult
+	for {
+		var header [5]byte
+		if _, err := io.ReadFull(e.read, header[:]); err != nil {
+			return result, err
+		}
+		size := int(binary.BigEndian.Uint32(header[1:])) - 4
+		if size < 0 || size > 16<<20 {
+			return result, fmt.Errorf("invalid frame length %d", size)
+		}
+		payload := make([]byte, size)
+		if _, err := io.ReadFull(e.read, payload); err != nil {
+			return result, err
+		}
+		switch header[0] {
+		case 'Z':
+			return result, nil
+		case 'R':
+			if size < 4 || binary.BigEndian.Uint32(payload) != 0 {
+				return result, errors.New("unexpected authentication request")
+			}
+		case 'E':
+			if result.sqlstate == "" {
+				result.sqlstate = engineParityField(payload, 'C')
+				result.message = engineParityField(payload, 'M')
+			}
+		case 'C':
+			result.tag = string(bytes.TrimRight(payload, "\x00"))
+		case 'T':
+			columns, oids, err := engineParityDescribe(payload)
+			if err != nil {
+				return result, err
+			}
+			result.columns, result.oids = columns, oids
+		case 'D':
+			row, err := engineParityRow(payload)
+			if err != nil {
+				return result, err
+			}
+			result.rows = append(result.rows, row)
+		}
+	}
+}
+
+func engineParityField(body []byte, code byte) string {
+	for len(body) > 0 && body[0] != 0 {
+		end := bytes.IndexByte(body[1:], 0)
+		if end < 0 {
+			return ""
+		}
+		if body[0] == code {
+			return string(body[1 : 1+end])
+		}
+		body = body[2+end:]
+	}
+	return ""
+}
+
+func engineParityDescribe(body []byte) ([]string, []uint32, error) {
+	if len(body) < 2 {
+		return nil, nil, errors.New("truncated RowDescription")
+	}
+	n := int(binary.BigEndian.Uint16(body))
+	body = body[2:]
+	names := make([]string, n)
+	oids := make([]uint32, n)
+	for i := range names {
+		end := bytes.IndexByte(body, 0)
+		if end < 0 || len(body) < end+1+18 {
+			return nil, nil, fmt.Errorf("truncated RowDescription field %d", i)
+		}
+		names[i] = string(body[:end])
+		body = body[end+1:]
+		oids[i] = binary.BigEndian.Uint32(body[6:10])
+		body = body[18:]
+	}
+	return names, oids, nil
+}
+
+func engineParityRow(body []byte) ([]string, error) {
+	if len(body) < 2 {
+		return nil, errors.New("truncated DataRow")
+	}
+	n := int(binary.BigEndian.Uint16(body))
+	body = body[2:]
+	row := make([]string, n)
+	for i := range row {
+		if len(body) < 4 {
+			return nil, fmt.Errorf("truncated DataRow field %d", i)
+		}
+		size := int(int32(binary.BigEndian.Uint32(body)))
+		body = body[4:]
+		if size < 0 {
+			row[i] = "NULL"
+			continue
+		}
+		if size > len(body) {
+			return nil, fmt.Errorf("truncated DataRow field %d", i)
+		}
+		row[i] = strconv.Quote(string(body[:size]))
+		body = body[size:]
+	}
+	return row, nil
+}
