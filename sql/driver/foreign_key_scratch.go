@@ -185,7 +185,7 @@ func (p *fkMutationPlan) close() {
 	}
 	clear(p.insertTape[:cap(p.insertTape)])
 	p.triggerOwner, p.memoryConn, p.memory, p.actions = nil, nil, nil, nil
-	p.db, p.tx, p.env = nil, nil, ExprEnv{}
+	p.db, p.tx, p.env, p.commitWrites = nil, nil, ExprEnv{}, nil
 	fkPlans.Put(p)
 }
 

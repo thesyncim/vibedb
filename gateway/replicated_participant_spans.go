@@ -139,7 +139,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 	groupID uint64,
 	txnID uint64,
 	readTS hlc.Timestamp,
-	_ hlc.Timestamp,
+	commitTS hlc.Timestamp,
 	spans distributedtxn.ReadSpanSet,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -186,8 +186,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 			if encErr != nil {
 				return encErr
 			}
-			id := readValidatePageID(baseID, validated)
-			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, nil, 0, nil, txnBeginWall(readTS, hlc.Timestamp{}), payload)
+			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, owner, baseID, validated, commitTS, nil, 0, nil, payload)
 			if pageErr != nil {
 				return pageErr
 			}

@@ -166,7 +166,12 @@ A cluster `SELECT` runs on one of two paths.
    still making progress on a loaded shard is therefore never cut at a
    fixed age and retried from the start. The read is still abandoned
    when its connection fails or when another member proves a newer
-   leadership term.
+   leadership term. It is also abandoned when the leader stops
+   answering liveness probes. While such a read is outstanding, each
+   leader-watch sweep also probes the leader. After two consecutive
+   missed probes, the read is aborted and retried through discovery. A
+   stalled or partitioned leader that keeps its term therefore cannot
+   hold a read with no `statement_timeout` forever.
 
    The stream retains only its current page and operator state, so its
    result has no row or byte cap. A read-only transaction keeps no read

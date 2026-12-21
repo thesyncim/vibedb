@@ -1611,10 +1611,12 @@ const gatewayLease = 2 * time.Second
 // salt and keeps its decisions in replicated records, so a replacement
 // shares nothing with the gateway it replaces.
 func (c *Cluster) openGatewayStack() (*gatewayStack, error) {
+	clock := hlc.NewClock(nil, 50*time.Millisecond)
 	store, err := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
 		Catalog:   c.holder,
 		Executor:  c.replicatedExec,
 		Authority: c.userAuth,
+		Clock:     clock,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("NewReplicatedShardParticipantStore: %w", err)
@@ -1625,7 +1627,6 @@ func (c *Cluster) openGatewayStack() (*gatewayStack, error) {
 	if err != nil {
 		return nil, fmt.Errorf("NewReplicatedDecisionStore: %w", err)
 	}
-	clock := hlc.NewClock(nil, 50*time.Millisecond)
 	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock:         clock,
 		Decisions:     decisions,

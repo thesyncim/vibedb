@@ -159,6 +159,15 @@ type leaderWatch struct {
 	delay   time.Duration
 	rearmed atomic.Bool
 	sweeps  uint
+	// liveness marks a request whose attempt outlives the attempt timeout
+	// because the shard bounds it by a carried deadline (a SQL read under
+	// statement_timeout, or none). Its sweeps also probe the hinted leader,
+	// and leaderMisses counts consecutive sweeps it failed to answer; at
+	// leaderLivenessMisses the request is aborted and retried, so a stalled
+	// or partitioned leader cannot hold it forever. Only fire touches
+	// leaderMisses, and fire runs one sweep at a time.
+	liveness     bool
+	leaderMisses int
 
 	mu             sync.Mutex
 	finished       bool
@@ -202,6 +211,7 @@ func (executor *ReplicatedExecutor) watchLeaderCallFor(
 	capability serviceauthz.Capability, class leaderCallClass, timeout time.Duration,
 ) (context.Context, *leaderWatch) {
 	callCtx, release := attemptTimeoutContext(ctx, timeout, class.abortable())
+	liveness := timeout > executor.attemptTimeout
 	ewma, _ := executor.replicaHealth.health(leaderHealthKey(route.Group, state.Fence.MemberID, class))
 	watch := executor.getLeaderWatch()
 	watch.executor, watch.parent, watch.route, watch.hinted = executor, ctx, route, state
@@ -210,6 +220,7 @@ func (executor *ReplicatedExecutor) watchLeaderCallFor(
 		watch.attempt, _ = callCtx.(*statementAttemptContext)
 		watch.abortable = true
 	}
+	watch.liveness = liveness
 	watch.delay = leaderHedgeDelay(ewma)
 	watch.state.Store(leaderWatchArmed)
 	watch.timer.Reset(watch.delay)
@@ -303,23 +314,31 @@ func (watch *leaderWatch) fire() {
 	candidates := routeDiscoveryCandidates(route, scratch[:0])
 	type answer struct {
 		result replicaProbeResult
+		hinted bool
 	}
 	answers := make(chan answer, len(candidates))
 	pending := 0
+	probedHinted := false
 	for _, candidate := range candidates {
-		if candidate.Member == hinted.Fence.MemberID {
+		hintedMember := candidate.Member == hinted.Fence.MemberID
+		if hintedMember && (!watch.liveness || probedHinted) {
 			continue
 		}
+		probedHinted = probedHinted || hintedMember
 		pending++
-		go func(endpoint ReplicatedEndpoint) {
-			answers <- answer{result: executor.probeReplicatedBounded(ctx, route, endpoint, watch.capability)}
-		}(candidate)
+		go func(endpoint ReplicatedEndpoint, hintedMember bool) {
+			answers <- answer{result: executor.probeReplicatedBounded(ctx, route, endpoint, watch.capability), hinted: hintedMember}
+		}(candidate, hintedMember)
 	}
-	newLeader := false
+	newLeader, hintedAlive := false, false
 	for pending > 0 {
 		got := <-answers
 		pending--
 		response := got.result.response
+		if got.hinted {
+			hintedAlive = got.result.err == nil && validReplicatedResponseState(response)
+			continue
+		}
 		if got.result.err != nil || !validReplicatedResponseState(response) ||
 			response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
@@ -351,6 +370,18 @@ func (watch *leaderWatch) fire() {
 		}
 		return
 	}
+	if probedHinted {
+		if hintedAlive {
+			watch.leaderMisses = 0
+		} else if watch.leaderMisses++; watch.leaderMisses >= leaderLivenessMisses && watch.class.abortable() {
+			// The leader stopped answering while it holds the request:
+			// abort it, and the caller retries through discovery.
+			if watch.abort() {
+				executor.readServing.leaderAborts[watch.class].Add(1)
+			}
+			return
+		}
+	}
 	// No member leads a newer term yet: an election may be under way. Sweep
 	// again while the request is still waiting, backing off from the hedge
 	// delay, so a new leader is found soon after it exists.
@@ -365,6 +396,12 @@ func (watch *leaderWatch) fire() {
 
 // leaderSweepBackoffSteps caps the re-sweep interval at 16 hedge delays.
 const leaderSweepBackoffSteps = 4
+
+// leaderLivenessMisses is how many consecutive sweeps a long request's
+// leader may fail to answer a bounded probe before the request is aborted.
+// Two tolerate one lost probe; a request still making progress on a live
+// leader is never cut.
+const leaderLivenessMisses = 2
 
 // errLeaderSuperseded aborts an idempotent leader request after another
 // member claimed leadership in a newer term.

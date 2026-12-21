@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -238,16 +239,42 @@ func TestLiveRF3ScanAndReadsTrackNoKeyStates(t *testing.T) {
 
 // slowSQLReadClient delays every leader SQL read by delay before sending
 // it, as a loaded shard would, and forwards everything else unchanged.
+// With stall set, every request instead blocks until its context ends, as
+// a stalled or partitioned leader would. With stallOnRead set, the next
+// leader SQL read sets stall once it is in flight, so discovery succeeds
+// and the leader goes silent under the read.
 type slowSQLReadClient struct {
-	inner ReplicatedRoundTripper
-	delay time.Duration
+	inner       ReplicatedRoundTripper
+	delay       time.Duration
+	stall       *atomic.Bool
+	stallOnRead *atomic.Bool
+}
+
+func (c slowSQLReadClient) stalled(ctx context.Context) bool {
+	if c.stall == nil || !c.stall.Load() {
+		return false
+	}
+	<-ctx.Done()
+	return true
 }
 
 func (c slowSQLReadClient) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, request *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	if c.stalled(ctx) {
+		return nil, ctx.Err()
+	}
 	return c.inner.DoReplicated(ctx, endpoint, request)
 }
 
 func (c slowSQLReadClient) DoReplicatedCall(ctx context.Context, endpoint ReplicatedEndpoint, call *shardservice.ReplicatedCall) (*shardservice.ReplicatedReply, error) {
+	if c.stalled(ctx) {
+		return nil, ctx.Err()
+	}
+	if call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader &&
+		c.stallOnRead != nil && c.stallOnRead.Load() {
+		c.stall.Store(true)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader {
 		select {
 		case <-time.After(c.delay):
@@ -275,7 +302,8 @@ func TestLiveRF3ParticipantPageOutlivesTheAttemptTimeout(t *testing.T) {
 		wireRequireOK(t, wireQueryWithTimeout(t, sess, "INSERT INTO orders(id,qty) VALUES ('"+key+"',1)", 30*time.Second), 'I')
 	}
 	const attempt = 250 * time.Millisecond
-	slow, err := NewReplicatedExecutor(slowSQLReadClient{inner: c.replicated.client, delay: 4 * attempt}, 2, attempt)
+	stall, stallOnRead := new(atomic.Bool), new(atomic.Bool)
+	slow, err := NewReplicatedExecutor(slowSQLReadClient{inner: c.replicated.client, delay: 4 * attempt, stall: stall, stallOnRead: stallOnRead}, 2, attempt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,5 +332,25 @@ func TestLiveRF3ParticipantPageOutlivesTheAttemptTimeout(t *testing.T) {
 	defer cancelShort()
 	if _, _, err := store.ScanKeyPage(short, group, prefix, nil, 16); err == nil {
 		t.Fatal("a page longer than its statement deadline succeeded")
+	}
+
+	// A leader that stops answering must not hold a page without a
+	// statement deadline forever: the leader watch probes it and aborts
+	// the page after consecutive missed probes.
+	stallOnRead.Store(true)
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() {
+		_, _, err := store.ScanKeyPage(t.Context(), group, prefix, nil, 16)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a page against a stalled leader succeeded")
+		}
+		t.Logf("stalled leader abandoned after %s: %v", time.Since(started).Round(time.Millisecond), err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("a page against a stalled leader without a statement deadline still waits after 30 s")
 	}
 }
