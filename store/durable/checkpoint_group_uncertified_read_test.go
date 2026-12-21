@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -147,27 +146,23 @@ func TestCheckpointGroupUncertifiedReadsMatchModel(t *testing.T) {
 	}
 }
 
-// TestCheckpointGroupReadFoldPressureIsBounded pins the one way a read still
-// reaches a checkpoint. Every in-memory fold occupies one entry of the fixed
-// committer; when uncertified folds exhaust it, a single-member snapshot
-// reports ErrCheckpointGroupPressure, and the group-aware read lanes absorb
-// that with exactly one group checkpoint.
-func TestCheckpointGroupReadFoldPressureIsBounded(t *testing.T) {
+// TestCheckpointGroupReadFoldsShareOneDescriptor pins that uncertified
+// reads never reach a checkpoint through the committer. Every in-memory fold
+// publishes a device-silent generation; the manual committer merges each one
+// into the single descriptor still waiting for a checkpoint, so hundreds of
+// folds (far more than the fixed queue's slots) occupy one entry, and the
+// group-aware read lanes see every row without a group checkpoint.
+func TestCheckpointGroupReadFoldsShareOneDescriptor(t *testing.T) {
 	for _, lane := range []string{"coordinated-snapshot", "current-scan"} {
 		t.Run(lane, func(t *testing.T) {
 			_, members, _, group := newCheckpointGroupTestStore(t, 1<<20)
 			user := members[1].Table
+			const folds = 512
 			applied := uint64(0)
-			for {
+			for applied < folds {
 				applied++
-				if applied > 4096 {
-					t.Fatal("uncertified folds never exhausted the committer")
-				}
 				checkpointGroupPut(t, group, applied, members, fmt.Sprintf("k-%04d", applied%128))
 				snapshot, err := user.Snapshot()
-				if errors.Is(err, ErrCheckpointGroupPressure) {
-					break
-				}
 				if err != nil {
 					t.Fatalf("fold %d: %v", applied, err)
 				}
@@ -177,16 +172,16 @@ func TestCheckpointGroupReadFoldPressureIsBounded(t *testing.T) {
 				if stats := group.Stats(); stats.Checkpoints != 0 || stats.PhysicalCheckpoints != 0 {
 					t.Fatalf("fold %d certified the group: %+v", applied, stats)
 				}
-			}
-			if applied < 16 {
-				t.Fatalf("reads reached a checkpoint after only %d folds", applied)
+				if depth := user.Stats().CommitQueueDepth; depth > 1 {
+					t.Fatalf("fold %d: %d queued committer descriptors, want the folds merged into one", applied, depth)
+				}
 			}
 			rows := 0
 			switch lane {
 			case "coordinated-snapshot":
 				cut, err := SnapshotTables(members)
 				if err != nil {
-					t.Fatalf("coordinated snapshot under fold pressure: %v", err)
+					t.Fatalf("coordinated snapshot after merged folds: %v", err)
 				}
 				handle, ok := cut.TableHandle(user)
 				if !ok {
@@ -200,18 +195,21 @@ func TestCheckpointGroupReadFoldPressureIsBounded(t *testing.T) {
 				}
 			case "current-scan":
 				if _, err := user.RangeRawCurrentBuffer(nil, func(_, _ []byte) error { rows++; return nil }); err != nil {
-					t.Fatalf("current scan under fold pressure: %v", err)
+					t.Fatalf("current scan after merged folds: %v", err)
 				}
 			}
-			want := int(min(applied, 128))
-			stats := group.Stats()
-			if rows != want || stats.Checkpoints != 1 ||
-				stats.CheckpointAppliedIndex != applied {
-				t.Fatalf("rows=%d want=%d after absorbed pressure: %+v", rows, want, stats)
+			if want := int(min(applied, 128)); rows != want {
+				t.Fatalf("rows=%d want=%d after %d folds", rows, want, applied)
 			}
-			checkpointGroupPut(t, group, applied+1, members, "after-pressure")
-			if _, ok := collectionDoc(t, user, "after-pressure"); !ok {
-				t.Fatal("write after absorbed pressure is not visible")
+			if err := group.Checkpoint(); err != nil {
+				t.Fatalf("checkpoint after %d merged folds: %v", applied, err)
+			}
+			if stats := group.Stats(); stats.CheckpointAppliedIndex != applied {
+				t.Fatalf("checkpoint after merged folds: %+v", stats)
+			}
+			checkpointGroupPut(t, group, applied+1, members, "after-checkpoint")
+			if _, ok := collectionDoc(t, user, "after-checkpoint"); !ok {
+				t.Fatal("write after the checkpoint is not visible")
 			}
 		})
 	}
