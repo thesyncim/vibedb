@@ -89,11 +89,12 @@ const (
 	// RecoveryJournalMaxCapacityBytes is the authoritative upper bound for the
 	// ordinary record region and any individual record read by recovery. The maximum
 	// transaction profile stores a 16 MiB command, 15,104 exact intent rows
-	// (256 per relation), relation/control/manifest framing, and 15,182 entry headers. The cross-
+	// (256 per relation), each under an ordered storage key of up to 256 bytes,
+	// relation/control/manifest framing, and 15,182 entry headers. The cross-
 	// package profile test derives this exact sector count from the codecs.
 	// Individual owners still seal only their configured document budget;
 	// this hard parsing ceiling is not the default allocation size.
-	RecoveryJournalMaxCapacityBytes = uint64(45043) * RecoveryJournalMinSectorSize
+	RecoveryJournalMaxCapacityBytes = uint64(51563) * RecoveryJournalMinSectorSize
 
 	// ReplicaJournalMaxBytes bounds the cumulative records in a translated
 	// restore file. The packed offset tag uses bit 63, so the complete file

@@ -59,6 +59,11 @@ func checkPackedCut(t *testing.T, random int) {
 			t.Fatal(err)
 		}
 	}
+	// Each journal holds just over half the hard ceiling, so the pair crosses
+	// it whatever its current value is.
+	const batches = 256
+	valueBytes := int(storeio.RecoveryJournalMaxCapacityBytes)/(2*batches) + 2<<10
+	capacity := (uint64(valueBytes)*batches*21/20 + 1<<20 - 1) &^ (1<<20 - 1)
 	sources := make(map[string]*os.File)
 	var total uint64
 	for i, name := range []string{"a.vjc.rjournal", "b.vjc.rjournal"} {
@@ -68,7 +73,7 @@ func checkPackedCut(t *testing.T, random int) {
 		}
 		defer f.Close()
 		sources[name] = f
-		h := storeio.RecoveryJournalHeader{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PageSize: 4096, SectorSize: storeio.RecoveryJournalMinSectorSize, BaseGeneration: 1, Capacity: 13 << 20}
+		h := storeio.RecoveryJournalHeader{StoreID: [16]byte{byte(i + 1)}, JournalID: [16]byte{byte(i + 3)}, PageSize: 4096, SectorSize: storeio.RecoveryJournalMinSectorSize, BaseGeneration: 1, Capacity: capacity}
 		r, err := storeio.CreateRecoveryJournal(f, h)
 		if err != nil {
 			t.Fatal(err)
@@ -88,14 +93,14 @@ func checkPackedCut(t *testing.T, random int) {
 		if err = dst.Close(); err != nil {
 			t.Fatal(err)
 		}
-		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, 48<<10)}}
-		for j := range 256 {
+		entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{name[0]}, valueBytes)}}
+		for j := range batches {
 			if i == random || random == 2 {
 				for j := range entry[0].Value {
 					entry[0].Value[j] = byte(rng.Uint32())
 				}
 			}
-			if random == 2 && j == 255 {
+			if random == 2 && j == batches-1 {
 				_, err = r.AppendConditionalBatch(r.LiveEndGeneration()+1, marker.MarkerID, marker.Epoch, 1, entry)
 			} else {
 				_, err = r.AppendBatch(r.LiveEndGeneration()+1, entry)
