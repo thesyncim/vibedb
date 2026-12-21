@@ -1268,9 +1268,8 @@ func TestCompatOLTPInsertSelectUpsertMultiRowParityUniqueArbiterAndCardinality(t
 				t.Fatalf("expected binding validation error on empty SELECT source with invalid ON CONFLICT parameter")
 			}
 
-			// P0-A: Temp table INSERT ... SELECT ... ON CONFLICT DO UPDATE (both select->temp and temp->perm)
-			// MUST explicitly fail closed with *sql.FeatureNotSupportedError, while plain temp<->perm inserts
-			// continue to work and enforce CHECK constraints.
+			// Temp table INSERT ... SELECT ... ON CONFLICT DO UPDATE (select->temp and temp->perm)
+			// runs as it does on durable tables, while plain temp<->perm inserts enforce CHECK constraints.
 			if _, err := db.Exec(`CREATE TEMP TABLE IF NOT EXISTS temp_stage (id TEXT PRIMARY KEY, val INT NOT NULL CHECK (val > 0))`); err != nil {
 				t.Fatalf("create temp_stage: %v", err)
 			}
@@ -1293,19 +1292,28 @@ func TestCompatOLTPInsertSelectUpsertMultiRowParityUniqueArbiterAndCardinality(t
 				_ = tx.Rollback()
 				return err
 			}
-			var tempUnsupported *sqlast.FeatureNotSupportedError
-			if err := execTempErr(`INSERT INTO temp_stage (id, val) SELECT 't1', 20 ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val`); !errors.As(err, &tempUnsupported) {
-				t.Fatalf("INSERT INTO temp SELECT ... ON CONFLICT DO UPDATE err = %v, want *sql.FeatureNotSupportedError", err)
+			// upsertTemp runs q and reads check in one rolled-back transaction.
+			upsertTemp := func(q, check, want string) {
+				t.Helper()
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("BeginTx temp upsert: %v", err)
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+				var got string
+				if err := tx.QueryRowContext(ctx, check).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s after %s = %q, %v; want %q", check, q, got, err, want)
+				}
 			}
-			tempUnsupported = nil
-			if err := execTempErr(`INSERT INTO projects (id, workspace_id, title) SELECT id, 'ws-1', 'from-temp' FROM temp_stage ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title`); !errors.As(err, &tempUnsupported) {
-				t.Fatalf("INSERT INTO perm SELECT FROM temp ... ON CONFLICT DO UPDATE err = %v, want *sql.FeatureNotSupportedError", err)
-			}
-			// Secondary unique arbiter with temp source (in-tx and autocommit) MUST also hit temp fail-closed.
-			tempUnsupported = nil
-			if err := execTempErr(`INSERT INTO registry_entries (id, code, label, version) SELECT id, 'code-a', 'from-temp', 1 FROM temp_stage ON CONFLICT (code) DO UPDATE SET label = EXCLUDED.label`); !errors.As(err, &tempUnsupported) {
-				t.Fatalf("INSERT INTO perm SELECT FROM temp ... ON CONFLICT (secondary_unique) DO UPDATE err = %v, want *sql.FeatureNotSupportedError", err)
-			}
+			upsertTemp(`INSERT INTO temp_stage (id, val) SELECT 't1', 20 ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val`,
+				`SELECT CAST(val AS TEXT) FROM temp_stage WHERE id = 't1'`, "20")
+			upsertTemp(`INSERT INTO projects (id, workspace_id, title) SELECT id, 'ws-1', 'from-temp' FROM temp_stage ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title`,
+				`SELECT title FROM projects WHERE id = 't1'`, "from-temp")
+			upsertTemp(`INSERT INTO registry_entries (id, code, label, version) SELECT id, 'code-a', 'from-temp', 1 FROM temp_stage ON CONFLICT (code) DO UPDATE SET label = EXCLUDED.label`,
+				`SELECT label FROM registry_entries WHERE code = 'code-a'`, "from-temp")
 			// CHECK constraint enforcement on select->temp and plain temp->perm insert.
 			if err := execTempErr(`INSERT INTO temp_stage (id, val) SELECT 't-bad', -5`); err == nil {
 				t.Fatalf("expected CHECK constraint error on INSERT INTO temp_stage SELECT -5")

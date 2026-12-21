@@ -13,7 +13,7 @@ as in `"a1"`.
 
 | Difference | What happens |
 | --- | --- |
-| Upsert target in memory | For `VALUES`, name the primary key or a declared unique key. Matching a secondary key in memory scans rows. |
+| Upsert target in memory | Name the primary key or a declared unique key. Matching a secondary key in memory scans rows. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Memory sessions | Role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
@@ -258,7 +258,9 @@ RETURNING id, balance;
 
 The target alias `t` names the existing row. `EXCLUDED` names the proposed
 row. Use `DO NOTHING` to skip a conflict. The conflict target must match
-a suitable key. With `VALUES`, memory and file sessions can both target a [unique email](../compatibility/sql-workload.md#check-conflict-targets).
+a suitable key. From `VALUES` or a query, memory and file sessions can
+both target a [unique email](../compatibility/sql-workload.md#check-conflict-targets),
+in a durable, memory or temporary table.
 
 Embedded inserts also accept `DEFAULT VALUES`, `INSERT ... SELECT` and
 identity overrides with `OVERRIDING SYSTEM VALUE` or `OVERRIDING USER VALUE`.

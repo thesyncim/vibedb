@@ -985,7 +985,7 @@ func (t *tx) beginMutationStatement(
 ) error {
 	var dependencies []physicalDependency
 	if prepared != nil {
-		dependencies = prepared.dependencies
+		dependencies = t.conn.durableDependencies(prepared.dependencies)
 	} else if statement != nil {
 		dependencies = dmlExecutablePhysicalDependencies(statement.Tree())
 	}
@@ -2486,6 +2486,9 @@ func (t *tx) runInsertSource(
 	statement := plan.statement
 	if n := statement.NumParams(); len(args) > n {
 		args = args[:n]
+	}
+	if plan.snapshot != nil {
+		return statement.RunIntermediateInto(&t.conn.exec, *plan.snapshot, args)
 	}
 	if sourceIndependentStatement(statement) {
 		return statement.RunIntermediateInto(&t.conn.exec, query.Source{}, args)

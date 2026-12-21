@@ -39,6 +39,9 @@ type insertSelectPlan struct {
 	dependencies []physicalDependency
 	catalogJoin  bool
 	fields       []insertSelectField
+	// snapshot, during one execution whose query reads temporary tables,
+	// is that query's source.
+	snapshot *query.Source
 }
 
 type insertSelectField struct {

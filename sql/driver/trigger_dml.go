@@ -252,7 +252,18 @@ func (c *conn) execTriggeredTempDependentMutation(
 }
 
 // durableDependencies drops the connection's temporary tables from deps.
+// Without one it returns deps itself.
 func (c *conn) durableDependencies(deps []physicalDependency) []physicalDependency {
+	if c.temps == nil || len(c.temps.tables) == 0 {
+		return deps
+	}
+	i := 0
+	for i < len(deps) && c.lookupTempTable(deps[i].name) == nil {
+		i++
+	}
+	if i == len(deps) {
+		return deps
+	}
 	durable := make([]physicalDependency, 0, len(deps))
 	for _, dep := range deps {
 		if c.lookupTempTable(dep.name) == nil {
