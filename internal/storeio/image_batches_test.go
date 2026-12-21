@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -486,10 +487,12 @@ func BenchmarkImageSplitReclaim(b *testing.B) {
 	}
 	dir := b.TempDir()
 	const prefix = 2 << 20
-	for _, n := range []int{0, 64 << 10} {
+	for _, n := range []int{0, 512, 16 << 10, 64 << 10} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			b.StopTimer()
-			s := ImageSplit{raw: make([]byte, 64<<10), windows: make([]splitWindow, 1), through: 2}
+			data := make([]byte, n)
+			s := ImageSplit{windows: make([]splitWindow, 1), through: 2}
+			defer s.Close()
 			p := RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 1}, Offset: prefix}
 			b.ReportAllocs()
 			for range b.N {
@@ -497,14 +500,15 @@ func BenchmarkImageSplitReclaim(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if _, err = f.WriteAt(s.raw[:cap(s.raw)], prefix); err != nil {
+				if _, err = f.WriteAt(data, prefix); err != nil {
 					f.Close()
 					b.Fatal(err)
 				}
 				s.scratch = f
 				s.file = &s.scratch
 				s.reclaimable.Store(true)
-				s.raw = s.raw[:cap(s.raw)]
+				// retain drops the in-memory prefix once the spill owns it.
+				s.dropRaw()
 				s.tail = prefix + n
 				s.windows[0] = splitWindow{base: 1, end: uint64(s.tail)}
 				b.StartTimer()
@@ -686,4 +690,34 @@ func BenchmarkImageSplitMemoryReuse(b *testing.B) {
 			b.Fatal("buffer still attached")
 		}
 	})
+}
+
+func TestImageSplitReclaimShortRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unlink of open files")
+	}
+	f, err := spill.OpenScratch(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := ImageSplit{scratch: f, through: 2, tail: 1024, windows: []splitWindow{{base: 1, end: 1024}}}
+	s.file = &s.scratch
+	s.reclaimable.Store(true)
+	defer s.Close()
+	data := bytes.Repeat([]byte{0x73}, 1024)
+	if _, err := s.file.WriteAt(data[:768], 0); err != nil {
+		t.Fatal(err)
+	}
+	ack := RecoveryPosition{Header: RecoveryJournalHeader{BaseGeneration: 1}, Offset: 512}
+	s.Acknowledge(ack)
+	if s.file == nil || len(s.raw) != 0 || s.head != 512 || !s.reclaimable.Load() {
+		t.Fatal("published incomplete suffix or lost spill")
+	}
+	if _, err := s.file.WriteAt(data[768:], 768); err != nil {
+		t.Fatal(err)
+	}
+	s.Acknowledge(ack)
+	if s.file != nil || !bytes.Equal(s.raw, data[512:]) || s.reclaimable.Load() {
+		t.Fatal("failed to retry suffix")
+	}
 }

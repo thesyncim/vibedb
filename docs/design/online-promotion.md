@@ -69,7 +69,9 @@ reconnect. By default all three voters run on the candidate host. You can
   concurrent transfers. That bounds idle transfer storage at 576 KiB.
   Additional simultaneous borrowers get temporary blocks.
   An idle spill keeps no transfer block. When at most 64 KiB remains,
-  the source moves the suffix back to memory and closes the file.
+  the source borrows a retention buffer from the split writer's pool.
+  It closes the file only after reading the entire suffix. A short read
+  returns the buffer and leaves the spill available for retry.
   This also works when a new split captured the same data during sync.
   Closing the cursor releases any remaining spill.
   Allow up to 512 MiB of temporary disk per spilling table. Frame

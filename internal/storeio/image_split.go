@@ -3,7 +3,6 @@ package storeio
 import (
 	"encoding/binary"
 	"os"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -162,10 +161,15 @@ func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
 		return spill.Scratch{}
 	}
 	if n > 0 {
-		s.raw = slices.Grow(s.raw[:0], n)[:n]
-		if err := readImageSpill(s.file, s.raw[:n], int64(s.head)); err != nil {
-			return spill.Scratch{} // Append will detect missing scratch and request a new seed.
+		// Spilling released the in-memory prefix. Borrow a bounded suffix
+		// and publish it only after both halves of a wrapped read succeed.
+		raw := borrowSplit(n, n, imageblock.Size)
+		if err := readImageSpill(s.file, raw, int64(s.head)); err != nil {
+			releaseSplit(raw)
+			return spill.Scratch{}
 		}
+		s.dropRaw()
+		s.raw = raw
 	}
 	s.raw = s.raw[:n]
 	return s.detach()

@@ -737,3 +737,28 @@ into the same allocator size class changes which phase pays for a new
 block. The full transaction still averaged three allocations and ran
 slower in these samples. The codec improvement alone does not establish
 an end-to-end latency gain.
+
+### Reclaiming a spill after a publisher catches up
+
+The writer releases its in-memory prefix when it starts spilling.
+The old benchmark kept a 64 KiB buffer attached, which hid the next
+allocation. The corrected `BenchmarkImageSplitReclaim` drops that buffer
+before each acknowledgement. It times the suffix read and file close,
+excluding file creation and writes.
+
+On an M4 Max with two Go processors, these are medians of three runs of
+100 acknowledgements per size. Both builds used the corrected fixture
+and ran without other tests in the benchmark process.
+
+| Remaining bytes | Heap B/op at 87ae56cd5 | Heap B/op with reuse | Time before | Time with reuse |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 0 | 4.63 µs | 13.74 µs |
+| 512 | 512 | 0 | 1.94 ms | 1.26 ms |
+| 16,384 | 16,384 | 0 | 1.90 ms | 1.23 ms |
+| 65,536 | 65,536 | 0 | 1.38 ms | 2.50 ms |
+
+Every nonempty case went from one allocation per acknowledgement to
+zero in the repeated runs. A cold pool or concurrent borrowers can still
+allocate. Acknowledgement times varied, and both the empty and largest cases
+were slower. The empty case bypasses the changed code. The measurement
+covers reclaim only, excluding transaction commits and RF3 setup.
