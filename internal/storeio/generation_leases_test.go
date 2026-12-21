@@ -1030,6 +1030,7 @@ func TestGenerationLeasesReservedFloor(t *testing.T) {
 	}
 	for i := range l.slots {
 		slot := &l.slots[i]
+		l.includeSlot(uint32(i))
 		slot.token.Store(leaseReserved)
 		if l.Minimum(100) != 0 || !l.AnyActive() || l.Stats(100).Active != 1 {
 			t.Fatalf("unprotected reservation in slot %d", i)
@@ -1065,8 +1066,45 @@ func TestGenerationLeasesPinExactRecord(t *testing.T) {
 	if leases.Pins(42) {
 		t.Fatal("released record pinned")
 	}
+	leases.includeSlot(0)
 	leases.slots[0].token.Store(leaseReserved)
 	if !leases.Pins(42) || !leases.Pins(43) || !leases.AnyAtOrAfter(43) {
 		t.Fatal("ignored unpublished reservation")
+	}
+}
+
+func TestGenerationLeasesScanGrowth(t *testing.T) {
+	const capacity = 513
+	l, err := NewGenerationLeases(GenerationLeaseOptions{MaxLeases: capacity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.scanSlots()) != 0 || l.Stats(100).Capacity != capacity {
+		t.Fatal("unexpected initial lease coverage")
+	}
+	var leases [capacity]GenerationLease
+	for i := range leases {
+		gen := uint64(capacity - i)
+		leases[i], err = l.Acquire(gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !l.Pins(gen) || l.Minimum(capacity) != gen || l.Stats(capacity).Active != uint64(i+1) {
+			t.Fatalf("missed lease %d", i)
+		}
+	}
+	for i := range leases {
+		if leases[i].index != capacity-1 {
+			leases[i].Release()
+		}
+	}
+	if !l.AnyActive() || !l.AnyAtOrAfter(1) || l.Stats(capacity).Active != 1 {
+		t.Fatal("lost last slot")
+	}
+	for i := range leases {
+		leases[i].Release()
+	}
+	if l.AnyActive() || len(l.scanSlots()) != capacity {
+		t.Fatal("unexpected coverage after release")
 	}
 }

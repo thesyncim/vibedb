@@ -84,8 +84,9 @@ const (
 // lifetime independent of Go GC timing and let copy-on-write reclamation prove
 // that no reader can still dereference a retired extent.
 type GenerationLeases struct {
-	slots []generationLeaseSlot
-	state atomic.Uint32
+	slots   []generationLeaseSlot
+	state   atomic.Uint32
+	scanned atomic.Uint32
 }
 
 // NewGenerationLeases allocates the complete fixed lease table.
@@ -117,6 +118,21 @@ func (l *GenerationLease) Release() {
 	*l = GenerationLease{}
 }
 
+// Include a slot in every subsequent scan BEFORE reserving it. The bound
+// never shrinks, so release and reuse need no additional synchronization.
+// As with a full scan, reclamation still requires an admission fence.
+func (l *GenerationLeases) includeSlot(index uint32) {
+	for n := l.scanned.Load(); index >= n; n = l.scanned.Load() {
+		if l.scanned.CompareAndSwap(n, index+1) {
+			return
+		}
+	}
+}
+
+func (l *GenerationLeases) scanSlots() []generationLeaseSlot {
+	return l.slots[:l.scanned.Load()]
+}
+
 // Acquire protects generation until the returned lease is released.
 func (l *GenerationLeases) Acquire(generation uint64) (GenerationLease, error) {
 	if l == nil || generationLeaseState(l.state.Load()) != leasesOpen {
@@ -131,6 +147,7 @@ func (l *GenerationLeases) Acquire(generation uint64) (GenerationLease, error) {
 				index = 0
 			}
 		}
+		l.includeSlot(index)
 		slot := &l.slots[index]
 		free := slot.token.Load()
 		if free&leasePhaseMask != 0 || !slot.token.CompareAndSwap(free, free+leaseReserved) {
@@ -158,7 +175,7 @@ func (l *GenerationLeases) Minimum(current uint64) uint64 {
 	minimum := generationSuccessor(current)
 	// Most slots are idle. Check a cache line at a time before reading
 	// any generations. A busy line falls back to the same scan as the tail.
-	for slots := l.slots; len(slots) != 0; {
+	for slots := l.scanSlots(); len(slots) != 0; {
 		n := min(len(slots), 4)
 		if n == 4 && (slots[0].token.Load()|slots[1].token.Load()|
 			slots[2].token.Load()|slots[3].token.Load())&leasePhaseMask == 0 {
@@ -183,7 +200,7 @@ func (l *GenerationLeases) Pins(generation uint64) bool {
 	if l == nil {
 		return false
 	}
-	for i := range l.slots {
+	for i := range l.scanSlots() {
 		if gen, active := l.slots[i].load(); active && (gen == 0 || gen == generation) {
 			return true
 		}
@@ -199,7 +216,7 @@ func (l *GenerationLeases) AnyActive() bool {
 	if l == nil {
 		return false
 	}
-	for i := range l.slots {
+	for i := range l.scanSlots() {
 		if l.slots[i].token.Load()&leasePhaseMask != 0 {
 			return true
 		}
@@ -214,7 +231,7 @@ func (l *GenerationLeases) AnyAtOrAfter(generation uint64) bool {
 	if l == nil {
 		return false
 	}
-	for i := range l.slots {
+	for i := range l.scanSlots() {
 		if gen, active := l.slots[i].load(); active && (gen == 0 || gen >= generation) {
 			return true
 		}
@@ -231,7 +248,7 @@ func (l *GenerationLeases) Stats(current uint64) GenerationLeaseStats {
 		Capacity:          uint64(len(l.slots)),
 		MinimumGeneration: generationSuccessor(current),
 	}
-	for i := range l.slots {
+	for i := range l.scanSlots() {
 		if gen, active := l.slots[i].load(); active {
 			stats.Active++
 			stats.MinimumGeneration = min(stats.MinimumGeneration, gen)

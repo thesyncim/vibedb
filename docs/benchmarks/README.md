@@ -1356,3 +1356,29 @@ The timing ranges overlap, so a latency win remains unproven.
 | Pinned rewrite | 63.2 µs | 63.1 µs | 6 | 5 |
 | 50 rows, no reader | 63.9 µs | 68.6 µs | 0 | 0 |
 | 1,024 rows, no reader | 499.2 µs | 505.8 µs | 0 | 0 |
+
+### Snapshot lease scans
+
+Writers now scan through the highest lease slot ever probed on a table.
+The bound grows before a reservation becomes visible and never shrinks.
+A table that has used every slot still pays for a full scan. An untouched
+table skips the slot array entirely.
+
+Two alternating pairs against `3872b7e4c` on macOS arm64 with two Go
+processors measured `BenchmarkSnapshotLeaseTable/minimum` on an untouched
+table at 775–3,697 ns before and 12–17 ns after. Opening the default
+table took 16,416 bytes and two allocations in both builds. Serial and
+parallel acquire/release both reported 0 B/op and 0 allocs/op. Host
+load varied too much to draw conclusions about acquisition speed.
+
+Four alternating pairs on Linux arm64 tmpfs with 4,096 commits per run
+gave these medians against the same revision.
+
+| Workload | Earlier | New | Median B/op before and after |
+| --- | ---: | ---: | ---: |
+| Pinned rewrite | 59.51 µs | 44.83 µs | 2 |
+| Snapshot readback | 56.63 µs | 52.19 µs | 0 |
+
+All samples reported 0 allocs/op and readback recorded no page reloads.
+Individual samples ranged from 0 to 2 B/op, so these runs cannot establish
+zero heap usage on every commit.
