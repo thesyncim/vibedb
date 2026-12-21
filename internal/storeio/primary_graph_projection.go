@@ -253,17 +253,17 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		clear(streamWork[:shapeCount*fieldCount])
 
 		// In a uniform stripe physical rank equals stream ordinal. Resolve the
-		// projection once, then consume packed deltas one restart at a time.
+		// projection once, then consume integer blocks without per-row shape lookups.
 		if shapeCount == 1 && len(c.leaf.overflow) == 0 && fieldCount == 1 && match == nil && c.row < leafLimit {
 			meta := &shapeWork[0]
 			meta.prepared = true
 			meta.unsupported = !prepareUnifiedProjectionShape(&c.leaf, 0, f.resolvers, meta, streamWork[:1], valueScratch)
 			stream := &streamWork[0]
-			if !meta.unsupported && stream.hole != UnifiedHoleAbsent && stream.view.kind == compactStreamDeltaPack &&
+			if !meta.unsupported && stream.hole != UnifiedHoleAbsent && (stream.view.kind == compactStreamDeltaPack || batch != nil && stream.view.kind == compactStreamPrefixInt) &&
 				meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
 				valueScratch = valueScratch[:0]
 				start := c.row
-				stopped, err = c.visitPackedProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit, batch)
+				stopped, err = c.visitIntegerProjection(&stream.view, leafLimit, limit, progress, fields[:1], visit, batch)
 				shapeSeen[0] = c.row - start
 				if err != nil {
 					return false, false, valueScratch, err
@@ -521,12 +521,22 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 // Passing the block by value keeps it off the heap across package boundaries.
 type IntegerProjectionVisitor func(values [compactStreamRestart]int64, n int) (bool, error)
 
-// visitPackedProjection leaves the first undecodable row for the ordinary
+// visitIntegerProjection leaves the first undecodable row for the ordinary
 // projection fallback. seed validates the full packed extent before any read.
-func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, limit int, p *UnifiedProjectionProgress, fields []UnifiedProjectionField, visit func(uint64, []UnifiedProjectionField) error, batch IntegerProjectionVisitor) (bool, error) {
+func (c *PrimaryGraphCursor) visitIntegerProjection(v *compactStreamView, end, limit int, p *UnifiedProjectionProgress, fields []UnifiedProjectionField, visit func(uint64, []UnifiedProjectionField) error, batch IntegerProjectionVisitor) (bool, error) {
 	for c.row < end {
 		if limit > 0 && p.Matched >= limit {
 			return true, nil
+		}
+		if v.kind == compactStreamPrefixInt {
+			if batch == nil {
+				return false, nil
+			}
+			first, step, ok := v.barePrefixIntegerArithmetic()
+			if !ok {
+				return false, nil
+			}
+			return c.visitLinearProjection(first, step, end, limit, p, batch)
 		}
 		var block compactProjectionSequentialState
 		if !block.seed(v, c.row) {
@@ -587,6 +597,34 @@ func (c *PrimaryGraphCursor) visitPackedProjection(v *compactStreamView, end, li
 			if limit > 0 && p.Matched >= limit {
 				return true, nil
 			}
+		}
+	}
+	return false, nil
+}
+
+// visitLinearProjection requires the full spelling and arithmetic proof from
+// barePrefixIntegerArithmetic. An unaccepted block resumes at the same row
+// in the general projection loop.
+func (c *PrimaryGraphCursor) visitLinearProjection(first, step int64, end, limit int, p *UnifiedProjectionProgress, batch IntegerProjectionVisitor) (bool, error) {
+	for c.row < end {
+		n := min(end-c.row, compactStreamRestart)
+		if limit > 0 {
+			n = min(n, limit-p.Matched)
+		}
+		var values [compactStreamRestart]int64
+		for i := range n {
+			values[i] = first + int64(c.row+i)*step
+		}
+		ok, err := batch(values, n)
+		if err != nil || !ok {
+			return false, err
+		}
+		c.row += n
+		p.Scanned += n
+		p.Matched += n
+		p.NativeMatched += n
+		if limit > 0 && p.Matched >= limit {
+			return true, nil
 		}
 	}
 	return false, nil

@@ -2270,10 +2270,30 @@ func (c *Cursor) NextWithCancel(cancel *CancelFlag) (bool, error) {
 // internal relation materializers.
 func (c *Cursor) nextWithCancel(cancel *CancelFlag) (bool, error) {
 	if c.res == nil || c.left == 0 {
+		c.cur = -1
 		return false, nil
 	}
 	if err := cancellationError(cancel); err != nil {
 		return false, err
+	}
+	// Without HAVING each physical row survives. Skip the entire offset
+	// in one bounded step, even for an offset larger than the result.
+	if c.st == nil || !c.st.having.active {
+		if c.skip > 0 {
+			n := min(c.skip, c.res.RowCount-c.row)
+			c.row += n
+			c.skip -= n
+		}
+		if c.row >= c.res.RowCount {
+			c.cur = -1
+			return false, nil
+		}
+		c.cur = c.row
+		c.row++
+		if c.left > 0 {
+			c.left--
+		}
+		return true, nil
 	}
 	for c.row < c.res.RowCount {
 		row := c.row
@@ -2281,7 +2301,7 @@ func (c *Cursor) nextWithCancel(cancel *CancelFlag) (bool, error) {
 		if err := cancellationCheckpoint(cancel, row); err != nil {
 			return false, err
 		}
-		if c.st != nil && !c.st.having.keep(c.res, row) {
+		if !c.st.having.keep(c.res, row) {
 			continue
 		}
 		if c.skip > 0 {

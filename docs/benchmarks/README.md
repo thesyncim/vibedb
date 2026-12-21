@@ -1767,3 +1767,34 @@ the query loop alone. Both VibeDB builds recorded zero heap bytes across
 against the previous build. Its slowest sample took 32.61 µs per range.
 SQLite was faster in all six rounds. This comparison covers a single
 integer column with no remaining predicate after primary key selection.
+
+### Linear integer projections and cursor offsets
+
+A trace of the ordered 128-row range showed 96 delta-packed scores and
+32 scores encoded as a linear sequence in the next leaf. Both leaves now
+deliver integer blocks. The linear decoder checks the endpoint arithmetic
+and requires empty affixes and canonical decimal widths. Padded values
+and strings with affixes still use the ordinary projection path.
+
+For already materialized rows without a HAVING filter, the cursor now
+skips OFFSET in one step. Exhausting a cursor-applied LIMIT clears the
+current row. On an M4 Max, `BenchmarkCursorOffset` skipped one million
+rows and read the next row index in 19 ns in one run, down from a median
+of 3.05 ms in three runs at `6514231aa`. Both recorded zero heap bytes.
+This measures cursor advancement only. It excludes the cost of finding
+and materializing the result.
+
+Repeating the six-order, 200,000-query comparison above on the M4 Max
+gave these medians for the same 128-row range.
+
+| Per range | 6514231aa | Linear blocks and cursor changes | SQLite |
+| --- | ---: | ---: | ---: |
+| Wall time | 11.27 µs | 9.40 µs | 10.27 µs |
+| Process CPU | 10.46 µs | 8.62 µs | 9.37 µs |
+
+The new build used less CPU than its predecessor in all six rounds and
+less than SQLite in five. Each Go build recorded zero allocated bytes
+in 1.2 million timed queries. Host scheduling varied substantially.
+SQLite wall times ranged from 8.07 to 109.55 µs and the new build ranged
+from 7.92 to 12.37 µs. Compare within this run. The result does not
+establish a lead for other projections or key distributions.

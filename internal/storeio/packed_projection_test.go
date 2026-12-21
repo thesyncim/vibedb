@@ -26,7 +26,7 @@ func TestPackedProjectionResume(t *testing.T) {
 			return nil
 		}
 		for _, limit := range []int{1, 32, 65, -1} {
-			stopped, err := c.visitPackedProjection(&v, len(values), limit, &p, fields[:], visit, nil)
+			stopped, err := c.visitIntegerProjection(&v, len(values), limit, &p, fields[:], visit, nil)
 			want := len(values)
 			if limit > 0 {
 				want = min(want, start+limit)
@@ -57,10 +57,10 @@ func TestPackedProjectionStopsBeforeBadRow(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := c.visitPackedProjection(&v, len(values), -1, &p, fields[:], visit, nil); err != failure || c.row != 17 {
+	if _, err := c.visitIntegerProjection(&v, len(values), -1, &p, fields[:], visit, nil); err != failure || c.row != 17 {
 		t.Fatalf("row %d err %v", c.row, err)
 	}
-	stopped, err := c.visitPackedProjection(&v, len(values), -1, &p, fields[:], func(uint64, []UnifiedProjectionField) error { return nil }, nil)
+	stopped, err := c.visitIntegerProjection(&v, len(values), -1, &p, fields[:], func(uint64, []UnifiedProjectionField) error { return nil }, nil)
 	if stopped || err != nil || c.row != 64 || p.Scanned != 64 {
 		t.Fatalf("truncated block row %d progress %+v err %v", c.row, p, err)
 	}
@@ -102,9 +102,37 @@ func TestPackedProjectionBatchLimitAndDecline(t *testing.T) {
 			next++
 			return nil
 		}
-		stopped, err := c.visitPackedProjection(&v, len(values), 84, &p, fields[:], visit, batch)
+		stopped, err := c.visitIntegerProjection(&v, len(values), 84, &p, fields[:], visit, batch)
 		if err != nil || !stopped || next != 134 || c.row != 134 || calls < 2 || p != (UnifiedProjectionProgress{Scanned: 84, Matched: 84, NativeMatched: 84}) {
 			t.Fatalf("calls %d row %d progress %+v stopped %v err %v", calls, c.row, p, stopped, err)
 		}
+	}
+}
+
+func TestLinearProjectionBatch(t *testing.T) {
+	var fields [1]UnifiedProjectionField
+	var c PrimaryGraphCursor
+	var p UnifiedProjectionProgress
+	next := 7
+	c.row = next
+	batch := func(block [compactStreamRestart]int64, n int) (bool, error) {
+		for _, x := range block[:n] {
+			if x != int64(500-2*next) {
+				t.Fatalf("row %d value %d", next, x)
+			}
+			next++
+		}
+		return true, nil
+	}
+	for _, v := range []compactStreamView{prefixIntegerDescriptor(t, 140, 500, -2, "x", "", 0), prefixIntegerDescriptor(t, 140, 500, -2, "", "", 4)} {
+		stopped, err := c.visitIntegerProjection(&v, 140, 99, &p, fields[:], nil, batch)
+		if stopped || err != nil || c.row != 7 || next != 7 {
+			t.Fatalf("accepted noncanonical integer %v %v", stopped, err)
+		}
+	}
+	v := barePrefixIntegerDescriptor(t, 140, 500, -2)
+	stopped, err := c.visitIntegerProjection(&v, 140, 99, &p, fields[:], nil, batch)
+	if !stopped || err != nil || c.row != 106 || next != 106 || p.NativeMatched != 99 {
+		t.Fatalf("row %d progress %+v stopped %v error %v", c.row, p, stopped, err)
 	}
 }
