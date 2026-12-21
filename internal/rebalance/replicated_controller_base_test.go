@@ -544,3 +544,46 @@ func TestReplicatedMoveRecoversFromBaseReplacementOnRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnedPlannedCatalogHeadAdvance(t *testing.T) {
+	for _, stage := range []int{ownedStagePublish, ownedStageRefresh} {
+		kind := ownedStageAction[stage]
+		t.Run(kind.String(), func(t *testing.T) {
+			world, initial := newOwnedMoveWorld(t)
+			world.stage = stage
+			plan := world.plan
+			op := plan.OperationID()
+			cut, err := world.ObserveReplicaMove(t.Context(), op, initial, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := cut.Catalog.Generation()
+			action, err := Reconcile(plan, cut.Observation)
+			if err != nil || action.Kind != kind || action.CatalogGeneration != head+1 {
+				t.Fatalf("fixture %+v %v", action, err)
+			}
+			record := newReplicaMoveRecord(op, head, initial.Intent, plan, cut, action)
+			record.MoveBase, err = appendReplicaMoveBase(nil, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cut.Catalog = advanceOwnedTestHead(t, cut.Catalog, head+2)
+			journal := &memoryMoveJournal{record: record, present: true}
+			executor := &moveActionExecutor{journal: journal}
+			observer := &fixedMoveObserver{cut: cut}
+			// A valid proof over a skipped generation is still the wrong plan.
+			invalid := record
+			invalid.Cursor[2]++
+			invalid.Proof = replicaMoveActionProof(op, invalid.IntentDigest, plan.baseDigest, invalid.Cursor)
+			journal.record = invalid
+			if _, err := ExecuteReplicatedMoveStep(t.Context(), op, nil, journal, observer, executor); !errors.Is(err, ErrReplicatedMove) || len(executor.calls) != 0 {
+				t.Fatalf("skipped generation dispatched: %v %v", executor.calls, err)
+			}
+			journal.record = record
+			got, err := ExecuteReplicatedMoveStep(t.Context(), op, nil, journal, observer, executor)
+			if err != nil || got.Kind != kind || got.CatalogGeneration != head+3 || len(executor.calls) != 1 || journal.record.IntentDigest != record.IntentDigest {
+				t.Fatalf("replan %+v calls %v err %v", got, executor.calls, err)
+			}
+		})
+	}
+}

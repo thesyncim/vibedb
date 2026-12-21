@@ -497,9 +497,17 @@ func executeReplicatedMoveStep(
 		learnerObserved := ActionKind(record.Cursor[0]) == ActionAddLearner &&
 			record.Cursor[1] == plan.TargetMember() && action.Kind == ActionCreateSnapshotBase &&
 			cut.Publication.ReplicaSetVersion > record.Cursor[4]
+		// Owned publications reserve no catalog generation until dispatch.
+		// Another group may have committed between planning and this retry.
+		// Both witnesses must name the immediate successor of their own head.
+		headAdvanced := plan.transitionReady && record.CatalogGeneration < cut.Catalog.Generation() &&
+			(action.Kind == ActionPublishCatalog || action.Kind == ActionRefreshCatalogFence) &&
+			ActionKind(record.Cursor[0]) == action.Kind && record.Cursor[1] == wanted[1] &&
+			record.Cursor[2] == record.CatalogGeneration+1 && wanted[2] == cut.Catalog.Generation()+1 &&
+			recordBaseDigest == replicaMovePlanBaseDigest(plan)
 		refreshPlanned := record.State == gateway.ReplicatedOperationPlanned &&
 			record.Cursor[3] == replicaMoveCursorReady &&
-			(sameReplicaMoveAction(record.Cursor, wanted) || passiveReplicaMoveAction(ActionKind(record.Cursor[0])) || learnerObserved) &&
+			(sameAction || headAdvanced || passiveReplicaMoveAction(ActionKind(record.Cursor[0])) || learnerObserved) &&
 			catalogEvidenceOK &&
 			(record.Cursor[4] == cut.Publication.ReplicaSetVersion || learnerObserved) &&
 			record.Cursor[5] <= cut.Publication.Applied && record.Cursor[6] <= cut.LeaderStatus.Term &&

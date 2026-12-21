@@ -38,6 +38,13 @@ The gateway log names the step a move is waiting at, from `add-learner`
 to `retire-source`. The operator page lists
 [every step name](../operations/distributed.md#rf3-quorum-and-replica-replacement).
 
+Two moves can plan against the same catalog generation. If one publishes
+first, the other controller rechecks its group and snapshot proof before
+updating its planned publication to follow the new generation. This also
+applies to the catalog fence after removing the old voter. The controller
+preserves the move ID and rejects a plan that skipped a generation when
+it was created.
+
 ### Copying the snapshot
 
 `internal/snapshottransfer` transfers a certified artifact in authenticated,

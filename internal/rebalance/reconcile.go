@@ -208,6 +208,9 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		if catalog == catalogTargetPreRemove {
 			generation := plan.postRemoveGeneration
 			if plan.transitionReady {
+				if observed.Catalog.Generation() == ^uint64(0) {
+					return Action{}, ErrTopologyConflict
+				}
 				generation = observed.Catalog.Generation() + 1
 			}
 			return Action{
