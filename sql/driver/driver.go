@@ -333,6 +333,7 @@ type conn struct {
 	insertKeyRaw     []byte
 	insertSeen       map[string]struct{}
 	insertStream     insertSelectStream
+	ingestSort       ingestSorter
 	insertPages      *localCursorPages
 	implicitTx       *tx
 	insertTape       []vibejson.IndexEntry

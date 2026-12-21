@@ -455,6 +455,18 @@ func validateTransactionUniqueStatement(
 	if state == nil || len(state.uniqueIndexes) == 0 {
 		return nil
 	}
+	if uniqueRunPreferred(&state.writes) {
+		// Earlier statements proved their rows; only staged rows are
+		// candidates.
+		snap := state.snapshot
+		if state.truncated {
+			snap = nil
+		}
+		return validateUniqueRun(ctx, &uniqueRunScope{
+			state: state, indexes: state.uniqueIndexes, table: state.incarnation, snap: snap,
+			mark: &savepointTableMark{orderLen: state.writes.count()}, staged: staged,
+		})
+	}
 	postimages, affected := transactionUniqueImage(state, staged)
 	if len(postimages) == 0 {
 		return nil
@@ -560,12 +572,32 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 	return nil
 }
 
+// uniqueRunPreferred reports whether a write set is large enough that its
+// unique checks should sort externally instead of building maps of the
+// final image.
+func uniqueRunPreferred(w *txWriteSet) bool {
+	return w.spill != nil || w.count() > uniqueRunMinRows
+}
+
+// uniqueRunMinRows is the write-set size past which unique checks sort.
+const uniqueRunMinRows = 4096
+
 func validateTransactionUniqueCommit(
 	table *table,
 	state *txTable,
 ) error {
 	if state == nil || !tableHasUniqueIndexes(table) {
 		return nil
+	}
+	if uniqueRunPreferred(&state.writes) {
+		snapshot, err := table.collection.Snapshot()
+		if err != nil {
+			return err
+		}
+		defer snapshot.Close()
+		return validateUniqueRun(context.Background(), &uniqueRunScope{
+			state: state, indexes: table.meta.Indexes, table: table, snap: snapshot,
+		})
 	}
 	postimages, affected := transactionUniqueImage(state, nil)
 	if len(postimages) == 0 {

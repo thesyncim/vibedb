@@ -57,6 +57,11 @@ type replicatedDecisionEntry struct {
 	commitTS     hlc.Timestamp
 	// renewedAt is the wall time (ns) of the last begin or renewal.
 	renewedAt atomic.Int64
+	// beginWall is the record's begin: the creation begin every creating
+	// command of the transaction carries. It starts at the provisional
+	// commit timestamp and rises only by a heartbeat that raised the
+	// record's begin (raiseBegin).
+	beginWall atomic.Int64
 	// orphaned marks a transaction whose decision this gateway could not
 	// confirm: it stops renewing the lease, so the record is pushed and
 	// settled by the recovery scan like a lost gateway's.
@@ -215,9 +220,63 @@ func (s *ReplicatedDecisionStore) begin(ctx context.Context, id distributedtxn.I
 		return err
 	}
 	entry.revision = revision
+	entry.beginWall.Store(beginWall)
 	entry.renewedAt.Store(time.Now().UnixNano())
 	entry.mu.Unlock()
 	return nil
+}
+
+// beginWallFor returns the creation begin of transaction id when this
+// gateway holds its staging record.
+func (s *ReplicatedDecisionStore) beginWallFor(id distributedtxn.ID) (int64, bool) {
+	entry := s.entry(id)
+	if entry == nil {
+		return 0, false
+	}
+	begin := entry.beginWall.Load()
+	return begin, begin > 0
+}
+
+// raiseBegin moves transaction id's creation begin to at least floor, a
+// reclaim floor that refused one of its creations, and returns the begin to
+// stage with. It raises the record's begin with a heartbeat first, so the
+// raise holds only while the record is staging: a pushed or decided record
+// returns errTxnRecordDecided and the transaction aborts. Recovery fences
+// with the begin it reads once the record is decided, which is at least
+// every begin a creation of the transaction ever carried.
+//
+// The refused creation wrote nothing, and while the record is staging no
+// fence can exist for the transaction, so the creation was never applied:
+// reissuing it with the raised begin is safe even after an ambiguous
+// attempt. The old command can never apply, since its begin stays below the
+// floor, which only rises.
+func (s *ReplicatedDecisionStore) raiseBegin(ctx context.Context, id distributedtxn.ID, floor, now int64) (int64, error) {
+	entry := s.entry(id)
+	if entry == nil {
+		return 0, errTxnRecordDecided
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.status != distributedtxn.TxnDecisionPending || entry.orphaned || entry.revision == 0 {
+		return 0, errTxnRecordDecided
+	}
+	if begin := entry.beginWall.Load(); begin >= floor {
+		// A concurrent stage already raised it past this floor.
+		return begin, nil
+	}
+	begin := max(now, floor)
+	revision, err := s.participants.raiseTxnRecordBegin(ctx, entry.anchor, entry.id,
+		entry.revision, len(entry.participants), begin)
+	if err != nil {
+		if errors.Is(err, errTxnRecordDecided) {
+			entry.orphaned = true
+		}
+		return 0, err
+	}
+	entry.revision = revision
+	entry.beginWall.Store(begin)
+	entry.renewedAt.Store(time.Now().UnixNano())
+	return begin, nil
 }
 
 // GetDecision reports a running transaction's decision. A live staging

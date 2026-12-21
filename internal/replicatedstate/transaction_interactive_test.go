@@ -504,3 +504,53 @@ func TestInteractiveCoordinatorLargestRecordEndToEnd(t *testing.T) {
 		t.Fatalf("largest lookup err=%v", err)
 	}
 }
+
+// TestInteractiveCoordinatorHeartbeatRaisesBegin checks that a heartbeat
+// carrying a begin raises the record's begin and never lowers it, so the
+// begin recovery fences with covers every begin the owner moved to.
+func TestInteractiveCoordinatorHeartbeatRaisesBegin(t *testing.T) {
+	h := newInteractiveHarness(t, 0xa9)
+	begin := transactionCompletionCommand(h.t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginInteractiveCoordinator,
+		ID: h.id, PayloadKind: distributedtxn.ReplicatedPayloadInteractiveCoordinator,
+		Payload: mustInteractivePayload(t, h), BeginWall: interactiveTestWall,
+	}, nil)
+	if code, _ := h.run(interactiveTestWall, begin); code != ResultApplied {
+		t.Fatalf("begin %d", code)
+	}
+	heartbeat := func(revision uint64, beginWall int64) []byte {
+		return transactionCompletionCommand(h.t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedHeartbeatInteractiveCoordinator,
+			ID: h.id, ExpectedRevision: revision, PayloadKind: distributedtxn.ReplicatedPayloadNone, BeginWall: beginWall,
+		}, nil)
+	}
+	raised := interactiveTestWall + 5000
+	if code, _ := h.run(interactiveTestWall+10, heartbeat(1, raised)); code != ResultApplied {
+		t.Fatalf("raising heartbeat %d", code)
+	}
+	if got := h.control().BeginWall; got != raised {
+		t.Fatalf("begin after raise %d, want %d", got, raised)
+	}
+	// A plain heartbeat and a lower begin leave it.
+	h.run(interactiveTestWall+20, heartbeat(2, 0))
+	h.run(interactiveTestWall+30, heartbeat(3, interactiveTestWall+1))
+	if control := h.control(); control.BeginWall != raised || control.Revision != 4 {
+		t.Fatalf("begin %d revision %d, want %d and 4", control.BeginWall, control.Revision, raised)
+	}
+	// The recovery summary cold fences read reports the raised begin.
+	summary := transactionRecoveryRecord(h.control())
+	if summary.BeginWall != raised {
+		t.Fatalf("recovery summary begin %d, want %d", summary.BeginWall, raised)
+	}
+}
+
+func mustInteractivePayload(t *testing.T, h *interactiveHarness) []byte {
+	t.Helper()
+	payload, err := distributedtxn.AppendInteractiveCoordinator(nil, distributedtxn.InteractiveCoordinatorRecord{
+		ID: h.id, LeaseNanos: interactiveTestLease, Participants: h.members,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}

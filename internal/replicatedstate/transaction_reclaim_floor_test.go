@@ -357,3 +357,70 @@ func TestReclaimFloorLaneReplayAfterReclaim(t *testing.T) {
 		t.Fatalf("fresh lane request retry: code=%d result=%+v", code, result)
 	}
 }
+
+// TestReclaimFloorLiveTransactionRaisesBegin plays the protocol a staging
+// transaction follows when a reclaim floor passes its creation begin: the
+// refused stage writes nothing, the owner raises its record's begin past the
+// floor with a heartbeat (allowed only while the record stages), and the
+// stage reissued with the raised begin applies. The record keeps the raised
+// begin, which recovery's fences use, so a fence is never below a begin a
+// creation of the transaction carried.
+func TestReclaimFloorLiveTransactionRaisesBegin(t *testing.T) {
+	h := newFloorHarness(t)
+	long := transactionCodecID(0x30)
+	payload, err := distributedtxn.AppendInteractiveCoordinator(nil, distributedtxn.InteractiveCoordinatorRecord{
+		ID: long, LeaseNanos: uint64(time.Hour), Participants: []uint64{4},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordBegin := h.tick()
+	h.mustApply(transactionCompletionCommand(t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginInteractiveCoordinator,
+		ID: long, PayloadKind: distributedtxn.ReplicatedPayloadInteractiveCoordinator, Payload: payload,
+		BeginWall: recordBegin,
+	}, nil))
+	// Younger transactions finish and are reclaimed while the long one has
+	// not yet reached this participant: the floor passes its begin.
+	filler := transactionCodecID(0x31)
+	h.mustApply(h.stage(filler, h.tick(), "younger"))
+	h.mustApply(h.release(filler))
+	h.churnUntilReclaimed(filler, 0xd0)
+	if floor := h.machine.state.TransactionReclaimFloor; floor <= recordBegin {
+		t.Fatalf("floor %d did not pass the record begin %d", floor, recordBegin)
+	}
+	code, refused := h.run(h.stage(long, recordBegin, "long"))
+	if code != ResultTransactionReclaimed || refused.Timestamp.WallTime <= recordBegin {
+		t.Fatalf("stage below the floor: code=%d result=%+v", code, refused)
+	}
+	if h.controlFound(distributedtxn.ReplicatedRoleTarget, long) {
+		t.Fatal("refused stage created its control")
+	}
+	// Each apply may reclaim more retired controls and raise the floor
+	// again, so the owner repeats raise-and-stage as the gateway does; each
+	// round clears the floor that refused the previous one.
+	revision := uint64(1)
+	for round := 0; ; round++ {
+		if round == 8 {
+			t.Fatal("stage never cleared the floor")
+		}
+		h.mustApply(transactionCompletionCommand(t, h.fixture.binding, distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedHeartbeatInteractiveCoordinator,
+			ID: long, ExpectedRevision: revision, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+			BeginWall: refused.Timestamp.WallTime,
+		}, nil))
+		revision++
+		record := readTransactionControl(t, h.fixture, distributedtxn.ReplicatedRoleCoordinator, long)
+		if record.BeginWall != refused.Timestamp.WallTime {
+			t.Fatalf("record begin after raise %d, want %d", record.BeginWall, refused.Timestamp.WallTime)
+		}
+		code, result := h.run(h.stage(long, record.BeginWall, "long"))
+		if code == ResultApplied {
+			break
+		}
+		if code != ResultTransactionReclaimed || result.Timestamp.WallTime <= record.BeginWall {
+			t.Fatalf("stage with the raised begin %d: code=%d result=%+v", record.BeginWall, code, result)
+		}
+		refused = result
+	}
+}

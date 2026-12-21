@@ -78,6 +78,10 @@ type ReplicatedShardParticipantStoreOptions struct {
 	// passes that intent conflicts trigger
 	// (DefaultInteractiveRecoveryInterval when zero).
 	RecoveryInterval time.Duration
+	// Clock is the gateway's HLC. A reclaim floor that refuses one of the
+	// store's creations is absorbed into it, so later transactions begin
+	// above that floor. Nil skips the ratchet.
+	Clock *hlc.Clock
 }
 
 type scanSQLKey struct {
@@ -131,6 +135,7 @@ type ReplicatedShardParticipantStore struct {
 	scratchDir    string
 	txnReadMaxAge time.Duration
 	nowFn         func() time.Time
+	clock         *hlc.Clock
 	catalogIndex  atomic.Pointer[replicatedParticipantCatalogIndex]
 	beforePropose atomic.Pointer[participantProposeHook]
 	// txnRecords publishes the anchor group of each interactive
@@ -736,6 +741,7 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 		maxScanBytes:     maxScanBytes,
 		instanceSalt:     salt,
 		scratchDir:       opts.ScratchDir,
+		clock:            opts.Clock,
 		recoveryInterval: cmp.Or(max(opts.RecoveryInterval, 0), DefaultInteractiveRecoveryInterval),
 		groups:           make(map[uint64]*replicatedParticipantGroup),
 	}, nil
@@ -767,15 +773,58 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 	return g
 }
 
-// txnBeginWall is the begin wall an interactive transaction's creating
-// commands carry: its read timestamp's wall, falling back to the commit
-// timestamp's. It is fixed for the transaction, so every retry of one of its
-// commands keeps the same bytes and the same command digest.
-func txnBeginWall(readTS, commitTS hlc.Timestamp) int64 {
-	if readTS.WallTime > 0 {
-		return readTS.WallTime
+// txnCreationBegin is the creation begin an interactive transaction's
+// creating commands carry. A transaction with a replicated record uses the
+// record's begin, which every creation follows and every cold fence reads
+// after the decision; it starts at the provisional commit timestamp and
+// rises only by raiseTxnCreationBegin. Any other transaction (a single-group
+// commit, which writes no record) uses its commit timestamp's wall, which
+// its local fence also uses. Both are taken at commit, not at the read
+// timestamp, so a transaction that ran for a long time before committing is
+// not refused for its age by a group's reclaim floor.
+func (s *ReplicatedShardParticipantStore) txnCreationBegin(id distributedtxn.ID, commitTS hlc.Timestamp) int64 {
+	if records := s.txnRecords.Load(); records != nil {
+		if begin, ok := records.beginWallFor(id); ok {
+			return begin
+		}
 	}
 	return max(commitTS.WallTime, 0)
+}
+
+// observeReclaimFloor absorbs a reclaim floor that refused one of this
+// store's creations into the gateway clock, so transactions this gateway
+// begins later start above it, and returns a begin wall at or above it.
+func (s *ReplicatedShardParticipantStore) observeReclaimFloor(floor int64) int64 {
+	now := s.nowNano()
+	if s.clock != nil {
+		now = max(now, s.clock.Absorb(hlc.Timestamp{WallTime: floor}).WallTime)
+	}
+	return max(now, floor)
+}
+
+// raiseTxnCreationBegin handles a creation of transaction id that a reclaim
+// floor refused. It ratchets the clock and, when the transaction holds a
+// staging record here, raises the record's begin past the floor and reports
+// true: the creation is reissued with txnCreationBegin. It reports false
+// when the transaction has no record (the caller retries at a later commit
+// timestamp) and an error when the record has left staging.
+func (s *ReplicatedShardParticipantStore) raiseTxnCreationBegin(
+	ctx context.Context,
+	id distributedtxn.ID,
+	floor int64,
+) (bool, error) {
+	now := s.observeReclaimFloor(floor)
+	records := s.txnRecords.Load()
+	if records == nil {
+		return false, nil
+	}
+	if _, ok := records.beginWallFor(id); !ok {
+		return false, nil
+	}
+	if _, err := records.raiseBegin(ctx, id, floor, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *ReplicatedShardParticipantStore) nowNano() int64 {
@@ -2806,7 +2855,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
-			BeginWall:          txnBeginWall(readTS, commitTS),
+			BeginWall:          s.txnCreationBegin(id, commitTS),
 			Target: distributedtxn.TransactionTargetStage{
 				CoordinatorGroup:            distributedtxn.ID(coordinator.Group.GroupID),
 				CoordinatorShardIncarnation: distributedtxn.ID(coordinator.Group.ShardIncarnation),
@@ -2978,10 +3027,15 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			}
 		case replicatedstate.ResultTransactionReclaimed:
 			// The group reclaimed controls newer than this transaction's
-			// begin: it cannot prove the ID was never used, so the
-			// transaction retries with a fresh begin.
+			// creation begin and wrote nothing. A transaction whose record
+			// is still staging moves its begin past the floor and stages
+			// again: a live transaction is never refused for its age.
+			raised, raiseErr := s.raiseTxnCreationBegin(ctx, id, vote.Timestamp.WallTime)
+			if raiseErr == nil && raised {
+				continue
+			}
 			abortLocalStage()
-			return distributedtxn.ErrSerializationFailure
+			return errors.Join(distributedtxn.ErrSerializationFailure, raiseErr)
 		case replicatedstate.ResultKeyExists:
 			abortLocalStage()
 			if meta.hasObservedAbsentPut {
@@ -3017,7 +3071,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 	groupID uint64,
 	txnID uint64,
 	readTS hlc.Timestamp,
-	_ hlc.Timestamp,
+	commitTS hlc.Timestamp,
 	readKeys [][]byte,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -3115,8 +3169,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		}
 		refreshed := false
 		for ; validated < len(pages); validated++ {
-			id := readValidatePageID(baseID, validated)
-			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bucketBits, pages[validated], txnBeginWall(readTS, hlc.Timestamp{}), nil)
+			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, s.deriveTxnID(txnID), baseID, validated, commitTS, scopes, bucketBits, pages[validated], nil)
 			if pageErr != nil {
 				return pageErr
 			}
@@ -3134,13 +3187,11 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 
 // readValidatePageID is the identity of check-only validation command
 // index; command 0 keeps the transaction's read-validation identity.
-func readValidatePageID(base distributedtxn.ID, index int) distributedtxn.ID {
-	if index == 0 {
-		return base
-	}
-	var buf [len(base) + 8]byte
+func readValidatePageID(base distributedtxn.ID, begin int64, index int) distributedtxn.ID {
+	var buf [len(base) + 16]byte
 	copy(buf[:], base[:])
-	binary.BigEndian.PutUint64(buf[len(base):], uint64(index))
+	binary.BigEndian.PutUint64(buf[len(base):], uint64(begin))
+	binary.BigEndian.PutUint64(buf[len(base)+8:], uint64(index))
 	sum := sha256.Sum256(buf[:])
 	var id distributedtxn.ID
 	copy(id[:], sum[:])
@@ -3150,6 +3201,33 @@ func readValidatePageID(base distributedtxn.ID, index int) distributedtxn.ID {
 	return id
 }
 
+// settleReclaimedCreation handles a creation of transaction owner that a
+// reclaim floor refused. It reports true when the creation is reissued
+// with a raised creation begin (the transaction holds a staging record).
+// Otherwise it returns the error to surface: a read-timestamp-only conflict
+// at the floor for a transaction without a record, so its single-group
+// commit retries at a commit timestamp above the floor, or a serialization
+// failure when the record has left staging.
+func (s *ReplicatedShardParticipantStore) settleReclaimedCreation(
+	ctx context.Context,
+	owner distributedtxn.ID,
+	floor int64,
+	groupID uint64,
+	key []byte,
+) (bool, error) {
+	raised, err := s.raiseTxnCreationBegin(ctx, owner, floor)
+	switch {
+	case err != nil:
+		return false, errors.Join(distributedtxn.ErrSerializationFailure, err)
+	case raised:
+		return true, nil
+	}
+	return false, &distributedtxn.WriteConflictError{
+		GroupID: groupID, Key: bytes.Clone(key),
+		ConflictTS: hlc.Timestamp{WallTime: floor}, ReadTimestampOnly: true,
+	}
+}
+
 // validateReadPage applies one check-only command. It reports retry when
 // the catalog refreshed and the caller must rebuild against the new route.
 func (s *ReplicatedShardParticipantStore) validateReadPage(
@@ -3157,13 +3235,19 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 	snapRef **Snapshot,
 	groupID uint64,
 	route ReplicatedRoute,
-	id distributedtxn.ID,
+	owner distributedtxn.ID,
+	base distributedtxn.ID,
+	index int,
+	commitTS hlc.Timestamp,
 	scopes []distributedtxn.IntentScope,
 	bucketBits uint8,
 	batches []replication.RelationMutationBatch,
-	beginWall int64,
 	rangeChecks []byte,
 ) (bool, error) {
+	// The page carries the transaction's creation begin, which is also in
+	// its identity: a page reissued under a raised begin is a new command.
+	beginWall := s.txnCreationBegin(owner, commitTS)
+	id := readValidatePageID(base, beginWall, index)
 	pinDigest := s.deriveExecutionPinDigest(id)
 	{
 		mutationDigest := replication.TransactionEmptyMutationDigest()
@@ -3208,17 +3292,20 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 			}
 			return false, propErr
 		}
-		code, _, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
+		code, result, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
 		if compErr != nil {
 			return false, compErr
 		}
 		switch code {
 		case replicatedstate.ResultApplied:
 			return false, nil
+		case replicatedstate.ResultTransactionReclaimed:
+			// A check-only page writes nothing, so it is reissued under a
+			// raised begin regardless of earlier attempts.
+			return s.settleReclaimedCreation(authCtx, owner, result.Timestamp.WallTime, groupID, nil)
 		case replicatedstate.ResultIntentBusy,
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict,
-			replicatedstate.ResultTransactionReclaimed,
 			replicatedstate.ResultWrongShard:
 			return false, distributedtxn.ErrSerializationFailure
 		default:
@@ -3279,10 +3366,12 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 		}
 	}
 
-	// A fence for an absent target needs a begin wall no lower than the
-	// transaction's: the staged or decided commit timestamp is one.
-	fenceBegin := cmp.Or(stagedCommitTS(staged), commitTS).WallTime
-	return s.resolveTarget(authCtx, g, groupID, txnID, true, staged, s.deriveTxnID(txnID), commitTS, commit, fenceBegin)
+	// A fence for an absent target needs a begin wall no lower than any
+	// creation of the transaction carried: the staged or decided commit
+	// timestamp, or the record's begin when a reclaim floor raised it.
+	id := s.deriveTxnID(txnID)
+	fenceBegin := max(cmp.Or(stagedCommitTS(staged), commitTS).WallTime, s.txnCreationBegin(id, hlc.Timestamp{}))
+	return s.resolveTarget(authCtx, g, groupID, txnID, true, staged, id, commitTS, commit, fenceBegin)
 }
 
 // resolveTargetByID releases the target id on groupID from a durable
@@ -3724,28 +3813,22 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			for i := range intents {
 				writes[string(intents[i].Key)] = struct{}{}
 			}
-			var batch rangeCheckBatch
+			var onePhase rangeCheckOnePhase
 			checkErr := s.streamRangeChecks(snap, route, g, txnReads, spans, id,
 				func(key []byte, _ observedKeySnapshot) bool {
 					_, ok := writes[string(key)]
 					return ok
-				},
-				func(check distributedtxn.RangeCheck) error {
-					if batch.len() == distributedtxn.MaxRangeChecks {
-						return errRangeChecksStop
-					}
-					batch.add(check)
-					return nil
-				})
+				}, &onePhase)
 			if errors.Is(checkErr, errRangeChecksStop) {
-				// One command cannot carry every check atomically.
+				// The checks exceed one command's work: they cannot all
+				// apply atomically with the commit.
 				handOff = true
 				return distributedtxn.ErrSingleGroupNeedsTwoPhase
 			}
 			if checkErr != nil {
 				return checkErr
 			}
-			if rangeChecks, checkErr = batch.encode(); checkErr != nil {
+			if rangeChecks, checkErr = onePhase.batch.encode(); checkErr != nil {
 				return checkErr
 			}
 			// A failed range check is a read conflict.
@@ -3771,7 +3854,10 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			PayloadKind:        distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
-			BeginWall:          txnBeginWall(readTS, commitTS),
+			// A single-group commit writes no record: its begin is its
+			// commit timestamp's wall, fixed for every retry at that
+			// timestamp.
+			BeginWall: s.txnCreationBegin(id, commitTS),
 			Target: distributedtxn.TransactionTargetStage{
 				CoordinatorGroup:            distributedtxn.ID(route.Group.GroupID),
 				CoordinatorShardIncarnation: distributedtxn.ID(route.Group.ShardIncarnation),
@@ -3815,7 +3901,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			}
 			return propErr
 		}
-		code, _, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
+		code, result, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
 		if compErr != nil {
 			return compErr
 		}
@@ -3888,8 +3974,13 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 				// since: the outcome is unknown.
 				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, ErrReplicatedTransaction)
 			}
-			// The only attempt was refused and recorded nothing.
-			return distributedtxn.ErrSerializationFailure
+			// The only attempt was refused and recorded nothing: retry at a
+			// commit timestamp above the floor, whose begin clears it.
+			s.observeReclaimFloor(result.Timestamp.WallTime)
+			return &distributedtxn.WriteConflictError{
+				GroupID: groupID, Key: bytes.Clone(intents[0].Key),
+				ConflictTS: hlc.Timestamp{WallTime: result.Timestamp.WallTime}, ReadTimestampOnly: true,
+			}
 		default:
 			return fmt.Errorf("%w: unexpected single-group commit result code %d", ErrReplicatedTransaction, code)
 		}
