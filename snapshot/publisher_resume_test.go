@@ -1211,3 +1211,63 @@ func TestPublisherResumeTransactionCrashes(t *testing.T) {
 		t.Fatal("duplicate group", ok, err)
 	}
 }
+
+func TestPublisherResumeCrashAcrossColumnarSplit(t *testing.T) {
+	dir := os.Getenv("VIBEDB_CRASH_SPLIT_DIR")
+	child := dir != ""
+	if !child {
+		dir = t.TempDir()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPublisherResumeCrashAcrossColumnarSplit$")
+		cmd.Env = append(os.Environ(), "VIBEDB_CRASH_SPLIT_DIR="+dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	db, err := vibedb.Open(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if child {
+		execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	}
+
+	root := filepath.Join(dir, "repo")
+	p, err := (Source{Name: "split", DB: db}).OpenCursor(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if child {
+		execSQL(t, db, columnarValues(0, 3584))
+		saved := step(t, p)
+		if err = p.Checkpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(dir, "pos"), []byte(saved.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		execSQL(t, db, columnarValues(3584, 512))
+		execSQL(t, db, columnarValues(4096, 1))
+		os.Exit(0)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "pos"))
+	if err != nil || p.Position().String() != string(saved) {
+		t.Fatal("lost split checkpoint", err, string(saved), p.Position())
+	}
+	before := p.Position()
+	after := step(t, p)
+	if after.Base != before.Base {
+		t.Fatal("new seed")
+	}
+	checkRows(t, root, after.String(), 4097)
+	if ok, err := p.Next(t.Context()); ok || err != nil {
+		t.Fatal("duplicate", ok, err)
+	}
+	execSQL(t, db, columnarValues(4097, 1))
+	last := step(t, p)
+	if last.Base != before.Base {
+		t.Fatal("lost continuity")
+	}
+	checkRows(t, root, last.String(), 4098)
+}

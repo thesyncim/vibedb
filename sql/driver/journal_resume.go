@@ -402,7 +402,7 @@ func (c *JournalCursor) verifyResume(ctx context.Context, p *JournalResume, rest
 			return storeio.ErrJournalGap
 		}
 		if old.rotation != nil {
-			if p.CheckpointKey == ([32]byte{}) || !m.image.split.VerifyRetention(src, pos, old.rotation, block[:]) {
+			if p.CheckpointKey == ([32]byte{}) || !m.table.RecoverImageRotation(m.image.split, src, old.rotation, block[:]) {
 				return storeio.ErrJournalGap
 			}
 			m.pos, m.generation, m.image.replica = src, src.Generation, old.Replica

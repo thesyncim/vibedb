@@ -2992,6 +2992,11 @@ func (rj *RecoveryJournal) recycleHeader(
 		next.ImageProof = [32]byte{}
 		if a := rj.imageAnchor; a != nil && a.position == rj.Position() && a.generation == baseGeneration {
 			next.ImageProof = a.proof
+			// Leave the previous window readable across a source crash.
+			// The next recycle or close can reclaim its space normally.
+			if !closing && a.unread && rj.cursor > shrinkTarget {
+				shrinkTarget = 0
+			}
 		} else if rj.openedEnd != 0 && rj.openedEnd == rj.cursor && rj.foldOnReplay &&
 			next.BaseGeneration > rj.header.BaseGeneration && next.BaseGeneration-rj.header.BaseGeneration == next.BaseSequence-rj.header.BaseSequence {
 			// Bind the first recovery fold to the records accepted on open.

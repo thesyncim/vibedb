@@ -166,6 +166,11 @@ func (t *Table) AppendSplitImage(d *storeio.ImageDelta, name string, p, replica 
 	return s.Append(d, t.journal, name, p, replica, marker)
 }
 
+// RecoverImageRotation requires WithJournalCut.
+func (t *Table) RecoverImageRotation(s *storeio.ImageSplit, from storeio.RecoveryPosition, rotation *storeio.ImageRotation, buf []byte) bool {
+	return s != nil && t.imageSplit.Load() == s && s.RecoverRotation(t.journal, from, rotation, buf)
+}
+
 // RecoverImageFold requires WithJournalCut. Only the current owner can
 // retain bytes from the journal window folded during source recovery.
 func (t *Table) RecoverImageFold(s *storeio.ImageSplit, from storeio.RecoveryPosition, proof [32]byte, buf []byte) bool {

@@ -180,6 +180,7 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	}
 	ack := s.ack.Load()
 	base, offset := ack>>16, (ack&0xffff)*RecoveryJournalMinSectorSize
+	s.anchor.unread = base == p.Header.BaseGeneration && offset < p.Offset
 	if base == 0 {
 		return
 	}

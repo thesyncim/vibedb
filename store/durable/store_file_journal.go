@@ -524,7 +524,7 @@ func (c *Table) shrinkRecoveryJournalIfGrownLocked() error {
 		return nil
 	}
 	header := c.journal.Header()
-	if header.SealedCapacity || header.RecycleCount == ^uint64(0) {
+	if header.SealedCapacity || header.RecycleCount == ^uint64(0) || (header.AdaptiveCapacity && header.ImageProof != [32]byte{}) {
 		return nil
 	}
 	nominal := c.nominalRecoveryJournalCapacityLocked()

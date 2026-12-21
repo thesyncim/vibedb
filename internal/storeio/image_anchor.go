@@ -10,6 +10,7 @@ import (
 // imageAnchor is armed only by a checkpoint under the table writer gate.
 // Recycle extends it through the records that will leave the live window.
 type imageAnchor struct {
+	unread     bool
 	position   RecoveryPosition
 	proof      [32]byte
 	generation uint64
@@ -216,16 +217,58 @@ func (r *ImageRotation) Advance(data []byte) (RecoveryPosition, []byte, bool) {
 	return RecoveryPosition{Header: r.header, Generation: r.header.BaseGeneration, Sequence: r.header.BaseSequence + 1}, data[r.boundary:], true
 }
 
-// VerifyRetention authenticates a detached cursor's unpublished suffix
-// against the current source header. Leave the cursor at the saved cut:
-// normal publication must still check transaction decisions and sync WAL.
-func (s *ImageSplit) VerifyRetention(from, end RecoveryPosition, r *ImageRotation, buf []byte) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if r == nil || (r.header != end.Header && !end.Header.GrewFrom(r.header)) {
+// PreviousImageWindow returns a candidate for a publisher hint only.
+// Reattaching still requires the checkpoint and a verified record chain.
+func (r *RecoveryJournal) PreviousImageWindow() (RecoveryJournalHeader, bool) {
+	if r == nil || r.header.ImageProof == [32]byte{} {
+		return RecoveryJournalHeader{}, false
+	}
+	h, ok := r.foldedHeader(r.scratch)
+	return h, ok && h.BaseGeneration < r.header.BaseGeneration && h.BaseSequence <= r.header.BaseSequence
+}
+
+// RecoverRotation runs under the table writer gate. Prefer an existing
+// tracker. After process loss the new window may have overwritten the
+// acknowledged prefix while leaving every unread record in place.
+func (s *ImageSplit) RecoverRotation(j *RecoveryJournal, from RecoveryPosition, rotation *ImageRotation, buf []byte) bool {
+	if j == nil || rotation == nil {
 		return false
 	}
-	return s.verifyRetained(from, end, r.proof, r.header.BaseSequence, r.header.ImageProof, buf, false)
+	end := j.Position()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || (rotation.header != end.Header && !end.Header.GrewFrom(rotation.header)) {
+		return false
+	}
+	if len(s.windows) != 0 {
+		return s.verifyRetained(from, end, rotation.proof, rotation.header.BaseSequence, rotation.header.ImageProof, buf, false)
+	}
+	if j.cursor > from.Offset || j.hasBufferedBytes.Load() || from.Sequence == 0 || end.Header.BaseSequence < from.Sequence || end.Header.BaseSequence == ^uint64(0) {
+		return false
+	}
+	h, ok := j.foldedHeader(buf)
+	if !ok || (h != from.Header && !h.GrewFrom(from.Header)) {
+		return false
+	}
+	// A checkpoint consumes no generation. A structural split consumes one.
+	count := end.Header.BaseSequence + 1 - from.Sequence
+	if end.Header.BaseGeneration < from.Generation || end.Header.BaseGeneration-from.Generation < count || end.Header.BaseGeneration-from.Generation-count > 1 {
+		return false
+	}
+	start := from
+	start.Header = h
+	a := imageAnchor{position: start, proof: rotation.proof}
+	limit := RecoveryPosition{Header: h, Offset: min(h.Capacity, end.Header.Capacity), Generation: from.Generation + count, Sequence: end.Header.BaseSequence + 1}
+	if !a.scanTo(j, limit, nil, false) || a.proof != end.Header.ImageProof {
+		return false
+	}
+	if !s.saveWindow(j.file, from.Offset, a.position, end.Header.BaseGeneration) {
+		return false
+	}
+	s.confirmed = end.Header.BaseGeneration
+	s.reclaimable.Store(true)
+	s.anchor = imageAnchor{position: end.Header.windowStart(), proof: end.Header.ImageProof}
+	return true
 }
 
 // The writer gate and s.mu protect the saved window. A startup fold has

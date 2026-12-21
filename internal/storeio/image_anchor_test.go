@@ -56,6 +56,32 @@ func TestImageProofRecycle(t *testing.T) {
 				if ok || p.PendingRotation(h, sum) == nil {
 					t.Fatal("missing suffix must require a WAL proof")
 				}
+				var recovered ImageSplit
+				defer recovered.Close()
+				var buf [RecoveryJournalHeaderSize]byte
+				wrong := sum
+				wrong[0] ^= 1
+				if recovered.RecoverRotation(r, p, p.PendingRotation(h, wrong), buf[:]) {
+					t.Fatal("wrong proof accepted")
+				}
+				if !recovered.RecoverRotation(r, p, p.PendingRotation(h, sum), buf[:]) {
+					t.Fatal("lost intact unread suffix")
+				}
+				var delta ImageDelta
+				next, err := recovered.Append(&delta, r, "items", p, p, TxnMarkerHeader{})
+				if err != nil || next.Sequence != r.Position().Sequence || next.Generation != p.Generation+2 {
+					t.Fatal(next, err)
+				}
+				recovered.Acknowledge(r.Position())
+				if len(recovered.raw) != 0 || recovered.file != nil {
+					t.Fatal("retained acknowledged bytes")
+				}
+				write()
+				var overwritten ImageSplit
+				defer overwritten.Close()
+				if overwritten.RecoverRotation(r, p, p.PendingRotation(h, sum), buf[:]) {
+					t.Fatal("overwritten suffix accepted")
+				}
 				return
 			}
 			if !ok || got != base {
@@ -219,13 +245,13 @@ func TestImageParkedHistory(t *testing.T) {
 	end := r.Position()
 	rotation := p.PendingRotation(end.Header, [32]byte{})
 	var buf [64 << 10]byte
-	if !s.VerifyRetention(p, end, rotation, buf[:]) {
+	if !s.RecoverRotation(r, p, rotation, buf[:]) {
 		t.Fatal("lost spill")
 	}
 	if _, err := s.file.WriteAt([]byte("bad"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if s.VerifyRetention(p, end, rotation, buf[:]) {
+	if s.RecoverRotation(r, p, rotation, buf[:]) {
 		t.Fatal("accepted corrupt spill")
 	}
 	s.Close()
@@ -242,8 +268,73 @@ func BenchmarkImageParkedHistory(b *testing.B) {
 	b.SetBytes(int64(s.tail - s.head))
 	b.ReportAllocs()
 	for b.Loop() {
-		if !s.VerifyRetention(p, end, rotation, buf[:]) {
+		if !s.RecoverRotation(r, p, rotation, buf[:]) {
 			b.Fatal("lost spill")
 		}
+	}
+}
+
+func BenchmarkImageRotationRecovery(b *testing.B) {
+	r, p, _ := imageBatchFixture(b, 1)
+	var s ImageSplit
+	s.Acknowledge(p)
+	s.Anchor(p, [32]byte{})
+	gen := r.LiveEndGeneration()
+	s.Capture(r, gen)
+	if err := r.Recycle(gen+1, false); err != nil {
+		b.Fatal(err)
+	}
+	s.Confirm(r, gen+1)
+	s.Close()
+	rotation := p.PendingRotation(r.Header(), [32]byte{})
+	var buf [64 << 10]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		var recovered ImageSplit
+		if !recovered.RecoverRotation(r, p, rotation, buf[:]) {
+			b.Fatal("lost rotation")
+		}
+		recovered.Close()
+	}
+}
+
+func TestImageRotationReclaimsOnClose(t *testing.T) {
+	r, _ := createTestAdaptiveJournal(t, 0, 2<<20)
+	defer r.Close()
+	p := r.Position()
+	for i := 0; i < 20; i++ {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 3900)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	var s ImageSplit
+	defer s.Close()
+	s.Acknowledge(p)
+	s.Anchor(p, [32]byte{})
+	gen := r.LiveEndGeneration()
+	used := r.Cursor()
+	if used <= p.Header.Capacity {
+		t.Fatal("fixture did not grow")
+	}
+	s.Capture(r, gen)
+	if err := r.Recycle(gen+1, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Confirm(r, gen+1)
+	if r.Capacity() < used {
+		t.Fatal("truncated pending records")
+	}
+	if err := r.RecycleForClose(gen+1, false); err != nil {
+		t.Fatal(err)
+	}
+	info, err := r.file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != recoveryJournalRegionStart+4096 {
+		t.Fatal("unexpected closed size", info.Size())
 	}
 }

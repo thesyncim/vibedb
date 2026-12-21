@@ -393,6 +393,17 @@ recycle boundary it compares the result with the live header, then checks
 the remaining records against the current journal. The boundary can fall
 inside one group. Use matching reader and writer builds.
 
+If the source crashes after one split, the publisher can recover commits
+that never reached its WAL. The previous journal header must still match
+the checkpoint, and new writes must stop short of overwriting the first
+unread record. The publisher checks each sequence and generation, then
+compares the reconstructed proof with the current header before replay.
+A second rotation or an overwritten suffix can require a fresh seed.
+
+An adaptive journal keeps its grown capacity when shrinking at a split
+would truncate unread records. The configured maximum still applies.
+The next eligible recycle or clean close can reclaim the space.
+
 After a columnar split, checkpoint the publisher once it has caught up.
 The checkpoint records the different source and replica offsets and
 generations. On restart, the publisher reconstructs the source generations
@@ -420,6 +431,7 @@ fails the open.
 | A stale checkpoint cannot claim a newer backlog. | `TestPublisherResumeOfflineStaleCheckpoint` |
 | One checkpoint survives repeated splits and two publisher restarts, including a backlog in one frame. | `TestPublisherResumeMultipleRotations` |
 | A split overwrites the saved prefix and a later write arrives while the publisher is closed. | `TestPublisherResumeOverwrittenSplit` |
+| The source exits with unpublished columnar writes across a split. Restart delivers the backlog once and continues on the same seed. | `TestPublisherResumeCrashAcrossColumnarSplit` |
 | Restart after a columnar split preserves historical cuts and delivers a pending transaction once. | `TestPublisherResumeTranslated` |
 | A missing participant cannot advance the saved cut. | `TestPublisherResumeMissingParticipant` |
 | A save from a file, memory or remote source restores with the same rows, and a save inside an open transaction fails and leaves `CURRENT` unchanged. | `TestSnapshotLive` in [live_test.go](../../snapshot/live_test.go) |

@@ -289,6 +289,11 @@ func preflightAndReplayDatabaseTxnRecovery(
 		if i < len(requests) && requests[i].RetainJournal != nil && c.journal.Cursor() != 0 && rootGeneration <= c.journal.LiveEndGeneration() {
 			h := c.journal.Header()
 			keep = requests[i].RetainJournal(h.JournalID, h.BaseGeneration, h.BaseSequence)
+			if !keep {
+				if prior, ok := c.journal.PreviousImageWindow(); ok {
+					keep = requests[i].RetainJournal(prior.JournalID, prior.BaseGeneration, prior.BaseSequence)
+				}
+			}
 		}
 		if _, hasPrepare := c.journal.LastConditional(); keep && hasPrepare && !markerSynced {
 			if recovery.log == nil || recovery.log.marker == nil {
