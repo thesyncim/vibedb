@@ -201,6 +201,9 @@ type observedKeySnapshot struct {
 	found      bool
 	scalarKind replicatedKeyKind
 	locked     bool
+	// written marks a key the transaction also writes on this group; a
+	// read span exempts it, as the shard exempts the writer's own keys.
+	written bool
 }
 
 type txnReadEntry struct {
@@ -583,6 +586,25 @@ func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeySta
 		return &g.keyStates[idx]
 	}
 	return nil
+}
+
+// readKeyStateLocked is the state a read of key consults. A read creates
+// none: validation compares values on the shard, so a read needs no
+// timestamp-cache entry, and a scan or read of any size costs the group no
+// tracked keys. A key the gateway does not track reads as a fresh state
+// that carries the kind the read discovered and is never stored.
+func (g *replicatedParticipantGroup) readKeyStateLocked(key []byte, kind replicatedKeyKind, readTS hlc.Timestamp) *replicatedMVCCKeyState {
+	ks := g.lookupKey(key)
+	if ks == nil {
+		return &replicatedMVCCKeyState{scalarKind: kind}
+	}
+	if kind != replicatedKeyKindUnknown {
+		g.setScalarKind(ks, kind)
+	}
+	if ks.lastReadTS.Less(readTS) {
+		ks.lastReadTS = readTS
+	}
+	return ks
 }
 
 // maxParticipantKeyStates bounds the keys one group tracks locally. Past it
@@ -1306,13 +1328,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		s.maybeAmortizedGCLocked(g)
 		g.mu.Unlock()
 	}()
-	ks := g.getOrCreateKey(key)
-	if discoveredKind != replicatedKeyKindUnknown {
-		g.setScalarKind(ks, discoveredKind)
-	}
-	if ks.lastReadTS.Less(cut.ReadTS) {
-		ks.lastReadTS = cut.ReadTS
-	}
+	ks := g.readKeyStateLocked(key, discoveredKind, cut.ReadTS)
 	if restart, ok := g.floorRestartLocked(cut); ok {
 		return restart, nil
 	}
@@ -1458,13 +1474,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 	for j, ans := range answers {
 		idx := queryIdx[j]
 		key := keys[idx]
-		ks := g.getOrCreateKey(key)
-		if ans.discoveredKind != replicatedKeyKindUnknown {
-			g.setScalarKind(ks, ans.discoveredKind)
-		}
-		if ks.lastReadTS.Less(cut.ReadTS) {
-			ks.lastReadTS = cut.ReadTS
-		}
+		ks := g.readKeyStateLocked(key, ans.discoveredKind, cut.ReadTS)
 		if restart, ok := g.floorRestartLocked(cut); ok {
 			results[idx] = restart
 			continue
@@ -2741,6 +2751,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	txnReads := g.cloneTxnReadsLocked(txnID)
 	g.mu.RUnlock()
 	defer releaseTxnReadLog(txnReads)
+	g.mu.Lock()
+	g.markTxnWritesLocked(txnID, intents)
+	g.mu.Unlock()
 
 	if snap == nil {
 		abortLocalStage()
@@ -3097,7 +3110,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		refreshed := false
 		for ; validated < len(pages); validated++ {
 			id := readValidatePageID(baseID, validated)
-			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bucketBits, pages[validated], txnBeginWall(readTS, hlc.Timestamp{}))
+			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bucketBits, pages[validated], txnBeginWall(readTS, hlc.Timestamp{}), nil)
 			if pageErr != nil {
 				return pageErr
 			}
@@ -3143,12 +3156,16 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 	bucketBits uint8,
 	batches []replication.RelationMutationBatch,
 	beginWall int64,
+	rangeChecks []byte,
 ) (bool, error) {
 	pinDigest := s.deriveExecutionPinDigest(id)
 	{
-		mutationDigest, digErr := replication.TransactionMutationDigest(batches)
-		if digErr != nil {
-			return false, digErr
+		mutationDigest := replication.TransactionEmptyMutationDigest()
+		if len(batches) != 0 {
+			var digErr error
+			if mutationDigest, digErr = replication.TransactionMutationDigest(batches); digErr != nil {
+				return false, digErr
+			}
 		}
 		control := distributedtxn.ReplicatedCommand{
 			Role:               distributedtxn.ReplicatedRoleTarget,
@@ -3167,6 +3184,7 @@ func (s *ReplicatedShardParticipantStore) validateReadPage(
 				IntentScopes:                scopes,
 				MutationDigest:              mutationDigest,
 			},
+			Payload: rangeChecks,
 		}
 		cmd, encErr := s.encodeTargetCommand(route, control, batches)
 		if encErr != nil {
@@ -3586,6 +3604,21 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 	readKeys [][]byte,
 	intents []distributedtxn.WriteIntent,
 ) error {
+	return s.commitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, nil, intents)
+}
+
+// commitSingleGroup is the one-phase commit, with the range checks of spans
+// in its command when spans is not nil.
+func (s *ReplicatedShardParticipantStore) commitSingleGroup(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	readTS hlc.Timestamp,
+	commitTS hlc.Timestamp,
+	readKeys [][]byte,
+	spans distributedtxn.ReadSpanSet,
+	intents []distributedtxn.WriteIntent,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -3679,6 +3712,31 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			}
 		}
 		scalarKinds = kinds
+		var rangeChecks []byte
+		if spans != nil && spans.Len() != 0 {
+			writes := make(map[string]struct{}, len(intents))
+			for i := range intents {
+				writes[string(intents[i].Key)] = struct{}{}
+			}
+			checks, checkErr := s.buildRangeChecks(snap, route, g, txnReads, spans, id,
+				func(key []byte, _ observedKeySnapshot) bool {
+					_, ok := writes[string(key)]
+					return ok
+				})
+			if checkErr != nil {
+				return checkErr
+			}
+			if len(checks) > distributedtxn.MaxRangeChecks {
+				// One command cannot carry every check atomically.
+				handOff = true
+				return distributedtxn.ErrSingleGroupNeedsTwoPhase
+			}
+			if rangeChecks, checkErr = distributedtxn.AppendRangeChecks(nil, checks); checkErr != nil {
+				return checkErr
+			}
+			// A failed range check is a read conflict.
+			meta.hasReadChecks = true
+		}
 		if pages, splitErr := splitTargetPages(batches); splitErr != nil {
 			return splitErr
 		} else if len(pages) > 1 {
@@ -3708,6 +3766,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 				IntentScopes:                scopes,
 				MutationDigest:              mutationDigest,
 			},
+			Payload: rangeChecks,
 		}
 		cmd, encErr := s.encodeTargetCommand(route, control, batches)
 		if encErr != nil {

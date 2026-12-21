@@ -220,7 +220,42 @@ read timestamp, so no insert can commit into it at or below that
 timestamp, where validation would not look. An insert into a scanned
 range is therefore a conflict, which closes write skew through phantoms.
 
-RF3 protects serializable scans at group granularity. Before the first
+The memory participant behind `ShardParticipantAdapter` validates spans
+this way. The RF3 replicated participant validates them on the shard, by
+state rather than by timestamp:
+
+- A span becomes range checks carried in a single-target apply command.
+  Each check names a relation, a key range `(After, Through]`, the
+  transaction's staged identity and a multiset digest of the rows it
+  expects: their count and the sum, modulo 2^256, of one SHA-256 per
+  row over its key and its value's length and digest. The sum does not
+  depend on order, so the gateway builds it from the transaction's read
+  log and the shard from one ordered pass.
+- The shard decides a check at the command's apply point, on every
+  replica alike. Any intent of another transaction inside the range
+  fails it. So does any difference between the range's rows and the
+  digest, which an insert, an update or a delete committed since the
+  scan causes, whatever its timestamp. The transaction's own keys, held
+  by its intents or written by the same command, are exempt on both
+  sides.
+- Intent rows are keyed by relation and row key, so the intents of a
+  range are one contiguous seek. A row key longer than 221 bytes keeps
+  its first 221 bytes and adds its SHA-256, so intent keys fit the
+  store's 256-byte bound and still seek by range.
+- A check expects at most 1,024 rows, and a command carries at most 64
+  checks, so one command's apply work is bounded. Two-phase commit
+  applies the checks after its intents are staged, so a span split into
+  several commands still validates at a serializable point. One-phase
+  commit carries every check in its single command, or commits in two
+  phases.
+- The check compares state, so RF3 needs no read-timestamp mark: an
+  insert at or below the read timestamp still changes the range's rows.
+  `MarkReadSpan` is a no-op there.
+- Like point validation, a range check compares values, so a row that
+  changes and changes back between the scan and the check passes.
+
+A participant that implements `ScanFenceValidator` but does not validate
+spans protects serializable scans at group granularity instead. Before the first
 page, the gateway records the route identity and the leader's committed
 Raft index. If the catalog changes during either read barrier, the
 gateway checks the group again. A missing group or changed ownership
@@ -236,9 +271,10 @@ an unrelated write, retry or leader change that appends a log entry,
 can cause a serialization failure. Retry the whole transaction. Read-only
 and snapshot-isolation transactions skip these barriers.
 
-The [RF3 test](../../gateway/replicated_scan_fence_test.go) checks a
+The [fence test](../../gateway/replicated_scan_fence_test.go) checks a
 second gateway inserting into an empty scan and verifies cleanup after
-the rejected commit. The in-memory participant uses finer ranges.
+the rejected commit. RF3 now validates spans, so its coordinator uses
+range checks rather than the fence.
 
 - A span is the range of keys one page covered, in the participant's
   page order: the keys after the page's start cursor and at or before
@@ -364,6 +400,8 @@ listed above do not spill to scratch files yet either.
 | An insert into a range another transaction scanned conflicts at commit, so the phantom write skew has no committed cycle. | `TestInteractivePhantomWriteSkewIsSerializable` and `TestInteractivePhantomWriteSkewConcurrentHistory` in [read_span_test.go](../../internal/distributedtxn/read_span_test.go) |
 | A scan fenced at its first page visits each row once and reads it as it was before the statement, while the statement rewrites, deletes and inserts rows between pages in the scanned group and in later ones. | `TestScanPrefixPageFenceHidesWritesStagedMidScan` and `TestScanPrefixPageFenceRollback` in [scan_fence_test.go](../../internal/distributedtxn/scan_fence_test.go) |
 | A cluster `UPDATE` or `DELETE` changes each row once across pages, and its read side does not grow with the table. | `TestDistributedTxStreamedUpdateDeleteTouchEachRowOnce` and `TestDistributedTxStreamedDMLReadSideMemory` in [distributed_tx_stream_dml_test.go](../../gateway/distributed_tx_stream_dml_test.go) |
+| On RF3, the phantom write skew has no committed cycle across two gateways, in one and in two phases. A transaction's own writes inside its scanned range, and another transaction's write elsewhere in the same group, do not fail it. | `TestLiveRF3PhantomWriteSkewIsSerializable` in [replicated_participant_phantom_test.go](../../gateway/replicated_participant_phantom_test.go) |
+| A range check fails on an insert, update, delete or pending intent in its range, exempts its owner's keys, and refuses a one-phase commit's writes with it. | `TestRangeCheckDecidesListedKeysValuesAndIntents` and `TestRangeCheckLongKeysPastTheInlineIntentBound` in [transaction_range_check_test.go](../../internal/replicatedstate/transaction_range_check_test.go) |
 | The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 
 ## Source map

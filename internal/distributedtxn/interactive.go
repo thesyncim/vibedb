@@ -2968,17 +2968,21 @@ func (t *InteractiveTxn) validateReadsGroupWithRetry(
 	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
 	for attempt := 0; ; attempt++ {
 		var err error
-		if reads != nil {
-			if reads.Len() > 0 {
-				err = t.coord.cfg.Participants.(WriteSetStager).ValidateReadSet(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, reads)
-			}
-		} else if len(readKeys) > 0 {
-			err = t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys)
-		}
-		if err == nil && spans != nil {
-			// Spans validate after keys, at the same point after staging,
-			// so a range read conflicts with every concurrent insert.
+		if spans != nil {
+			// Spans validate with the keys, after staging, so a range read
+			// conflicts with every concurrent insert. They go first: a
+			// participant may build span checks from the same read state
+			// that key validation consumes.
 			err = t.coord.cfg.Participants.(ReadSpanValidator).ValidateReadSpans(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, spans)
+		}
+		if err == nil {
+			if reads != nil {
+				if reads.Len() > 0 {
+					err = t.coord.cfg.Participants.(WriteSetStager).ValidateReadSet(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, reads)
+				}
+			} else if len(readKeys) > 0 {
+				err = t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys)
+			}
 		}
 		if err == nil {
 			return nil

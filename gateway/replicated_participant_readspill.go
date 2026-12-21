@@ -15,7 +15,7 @@ const txnReadLogSpillEntries = 1 << 15
 
 // txnReadSpillRecordBytes is one spilled observation: key ref (region u32,
 // length u32, offset u64), value length u64, value digest, then found,
-// scalar kind and locked bytes, padded.
+// scalar kind, locked and written bytes, padded.
 const txnReadSpillRecordBytes = 64
 
 var txnReadSpillSeed = maphash.MakeSeed()
@@ -82,6 +82,7 @@ func decodeSpilledObs(rec []byte) observedKeySnapshot {
 	obs.found = rec[56] != 0
 	obs.scalarKind = replicatedKeyKind(rec[57])
 	obs.locked = rec[58] != 0
+	obs.written = rec[59] != 0
 	return obs
 }
 
@@ -99,6 +100,9 @@ func (sp *txnReadSpill) encode(ref spill.Ref, obs observedKeySnapshot) []byte {
 	rec[57] = byte(obs.scalarKind)
 	if obs.locked {
 		rec[58] = 1
+	}
+	if obs.written {
+		rec[59] = 1
 	}
 	return rec
 }
@@ -134,6 +138,7 @@ func (sp *txnReadSpill) put(key []byte, obs observedKeySnapshot, replace bool) {
 		if obs.scalarKind == replicatedKeyKindUnknown {
 			obs.scalarKind = prev.scalarKind
 		}
+		obs.written = obs.written || prev.written
 		sp.trackLocked(prev.locked, obs.locked)
 		sp.err = sp.recs.Set(ord, sp.encode(ref, obs))
 		return
@@ -220,4 +225,39 @@ func (l *txnReadLog) spillLocked() {
 	}
 	l.spill = sp
 	l.entries, l.keyBuf, l.index = nil, nil, nil
+}
+
+// markWritten sets the written flag of key's observation, if any.
+func (sp *txnReadSpill) markWritten(key []byte) {
+	if sp.err != nil {
+		return
+	}
+	ord, ok := sp.find(key)
+	if !ok {
+		return
+	}
+	rec := sp.recs.Get(ord)
+	if rec[59] != 0 {
+		return
+	}
+	next := sp.rec[:]
+	copy(next, rec)
+	next[59] = 1
+	sp.err = sp.recs.Set(ord, next)
+}
+
+// forEach visits every observation in record order. The key is valid
+// during fn.
+func (sp *txnReadSpill) forEach(fn func(key []byte, obs observedKeySnapshot) error) error {
+	if sp.err != nil {
+		return sp.err
+	}
+	for ord := uint64(0); ord < sp.recs.Len(); ord++ {
+		rec := sp.recs.Get(ord)
+		obs := decodeSpilledObs(rec)
+		if err := fn(sp.keyAt(rec), obs); err != nil {
+			return err
+		}
+	}
+	return sp.err
 }

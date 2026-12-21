@@ -185,3 +185,52 @@ func BenchmarkParticipantPageHistorySeek(b *testing.B) {
 		})
 	}
 }
+
+// TestLiveRF3ScanAndReadsTrackNoKeyStates checks that listing and reading
+// keys leaves the group no per-key state. Validation compares values on the
+// shard, so a read needs no timestamp-cache entry; a state per scanned key
+// would only crowd out written keys and, past the group's key-state bound,
+// fold their commits into the commit floor and fail older snapshots.
+func TestLiveRF3ScanAndReadsTrackNoKeyStates(t *testing.T) {
+	c := newLiveRF3AlterCluster(t, "CREATE TABLE items(id TEXT PRIMARY KEY,qty INTEGER)", "CREATE TABLE orders(id TEXT PRIMARY KEY,qty INTEGER)")
+	sess := openSQLDiagnosticWireSession(t, c.server)
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		wireRequireOK(t, wireQueryWithTimeout(t, sess, "INSERT INTO orders(id,qty) VALUES ('"+key+"',1)", 30*time.Second), 'I')
+	}
+	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{Catalog: c.holder, Executor: c.replicated, Authority: c.userAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shards, err := new(DistributedTxSession).tableShards(c.holder.Current(), "orders")
+	if err != nil || len(shards) != 1 {
+		t.Fatalf("%v %v", shards, err)
+	}
+	group := shards[0].groupID
+	keys, _, err := store.ScanKeyPage(t.Context(), group, EncodeDistributedTablePrefix("orders"), nil, 16)
+	if err != nil || len(keys) != 5 {
+		t.Fatalf("scan %d keys: %v", len(keys), err)
+	}
+	cut := hlc.NewClosedReadCut(hlc.Timestamp{WallTime: time.Now().UnixNano()})
+	results, err := store.ReadMVCCBatch(t.Context(), group, keys, cut, 7)
+	if err != nil || len(results) != 5 {
+		t.Fatalf("read %d keys: %v", len(results), err)
+	}
+	for i, res := range results {
+		if !res.Found {
+			t.Fatalf("key %q not found", keys[i])
+		}
+	}
+	if _, err := store.ReadMVCC(t.Context(), group, keys[0], cut, 7); err != nil {
+		t.Fatal(err)
+	}
+	g := store.getGroup(group)
+	g.mu.RLock()
+	tracked, logged := len(g.keyIdx), g.txnReads[7].len()
+	g.mu.RUnlock()
+	if tracked != 0 {
+		t.Fatalf("scan and reads left %d key states, want 0", tracked)
+	}
+	if logged != 5 {
+		t.Fatalf("read log holds %d observations, want 5", logged)
+	}
+}

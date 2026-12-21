@@ -129,9 +129,12 @@ func (s *ReplicatedShardParticipantStore) ScanKeyPage(ctx context.Context, group
 	g := s.getOrCreateGroup(groupID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	// Listing a key tracks no state for it; a tracked key learns its kind.
 	for _, k := range page {
 		if k.kind != replicatedKeyKindUnknown {
-			g.setScalarKind(g.getOrCreateKey(k.key), k.kind)
+			if ks := g.lookupKey(k.key); ks != nil {
+				g.setScalarKind(ks, k.kind)
+			}
 		}
 	}
 	page, err = g.mergePageHistory(ctx, page, string(prefix), after, limit, len(scan.pkCols) > 1)
