@@ -1127,6 +1127,18 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 				applied++
 			}
 			return delErr
+		case storeio.RecoveryRecordKindStampedPut:
+			// A versioned row has no point-Put spelling: replay it as a
+			// one-entry batch, which carries its stamp.
+			putErr := c.updatePrimaryBatchPrivate(func(batch *WriteBatch) error {
+				return batch.appendRecoveryEntry(storeio.RecoveryBatchEntry{
+					Kind: kind, Key: key, Value: value,
+				})
+			})
+			if putErr == nil {
+				applied++
+			}
+			return putErr
 		default:
 			return fmt.Errorf("%w: unknown replay kind %d",
 				storeio.ErrRecoveryJournalRecord, kind)
@@ -1136,7 +1148,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		for i := range rec.Entries {
 			kind := rec.Entries[i].Kind
 			if kind != storeio.RecoveryRecordKindPut &&
-				kind != storeio.RecoveryRecordKindDelete {
+				kind != storeio.RecoveryRecordKindDelete &&
+				kind != storeio.RecoveryRecordKindStampedPut {
 				return fmt.Errorf(
 					"%w: unknown replay kind %d",
 					storeio.ErrRecoveryJournalRecord, kind,
@@ -1184,10 +1197,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 				// a full-bucket exact rebase under a smaller reopening geometry.
 				// New inserts retain the historical point path below.
 				entryErr = c.updatePrimaryBatchPrivate(func(batch *WriteBatch) error {
-					return batch.appendRecovery(
-						entry.Key, entry.Value,
-						entry.Kind == storeio.RecoveryRecordKindDelete,
-					)
+					return batch.appendRecoveryEntry(entry)
 				})
 				if entryErr == nil {
 					applied++
@@ -1231,25 +1241,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		// record.
 		batchErr := c.updatePrimaryBatchPrivate(func(batch *WriteBatch) error {
 			for i := range rec.Entries {
-				entry := rec.Entries[i]
-				switch entry.Kind {
-				case storeio.RecoveryRecordKindPut:
-					if err := batch.appendRecovery(
-						entry.Key, entry.Value, false,
-					); err != nil {
-						return err
-					}
-				case storeio.RecoveryRecordKindDelete:
-					if err := batch.appendRecovery(
-						entry.Key, nil, true,
-					); err != nil {
-						return err
-					}
-				default:
-					return fmt.Errorf(
-						"%w: unknown atomic batch kind %d",
-						storeio.ErrRecoveryJournalRecord, entry.Kind,
-					)
+				if err := batch.appendRecoveryEntry(rec.Entries[i]); err != nil {
+					return err
 				}
 			}
 			return nil

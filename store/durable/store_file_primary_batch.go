@@ -87,6 +87,7 @@ type primaryBatchMutation struct {
 	value          []byte
 	stored         storeio.CommonPrimaryLeafValue
 	resident       storeio.ResidentPrimaryRoute
+	stamp          storeio.RowStamp
 	remove         bool
 	found          bool
 	oldSlot        uint8
@@ -443,8 +444,10 @@ func (c *Table) stagePrimaryBatchConditionalLocked(
 func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
+	// The overlay record carries no row stamp yet: versioned rows take the
+	// copy-on-write lane, whose stripe patch rewrites only the stamp section.
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.primaryUnifiedOverlay == nil {
+		c.primaryUnifiedOverlay == nil || batch.stamped() {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingOverflowRetire) != 0 ||
@@ -490,7 +493,7 @@ func (c *Table) stagePrimaryBatchConditionalOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.primaryUnifiedOverlay == nil {
+		c.primaryUnifiedOverlay == nil || batch.stamped() {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingOverflowRetire) != 0 ||
@@ -1019,7 +1022,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
 		c.checkpointGroup.Load() == nil || c.primaryUnifiedOverlay == nil ||
-		c.options.OpaqueValues {
+		c.options.OpaqueValues || batch.stamped() {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingOverflowRetire) != 0 ||
@@ -2080,6 +2083,11 @@ func (c *Table) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) error
 		return err
 	}
 	needJournalEntries := !c.walBackedCheckpointGroup() || len(c.options.uniqueIndexIDs) != 0
+	c.batchJournalStampArena = c.batchJournalStampArena[:0]
+	if needJournalEntries && batch.stamped() {
+		c.batchJournalStampArena = slices.Grow(c.batchJournalStampArena,
+			len(batch.values)+storeio.RecoveryStampBytes*len(batch.entries))
+	}
 	for ei := range batch.entries {
 		entry := batch.entries[ei]
 		key := batch.key(entry)
@@ -2098,14 +2106,28 @@ func (c *Table) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) error
 		if err != nil {
 			return err
 		}
+		stamp := batch.stampAt(ei)
 		c.batchPrimaryMutations = append(c.batchPrimaryMutations, primaryBatchMutation{
 			key: key, value: value, resident: resident, remove: entry.remove,
+			stamp: stamp,
 		})
 		if needJournalEntries {
 			kind := uint16(storeio.RecoveryRecordKindPut)
 			var journalValue []byte
 			if entry.remove {
 				kind = storeio.RecoveryRecordKindDelete
+			} else if !stamp.IsZero() {
+				// The arena was grown for every stamped value up front, so
+				// appends never move earlier journal values.
+				kind = storeio.RecoveryRecordKindStampedPut
+				start := len(c.batchJournalStampArena)
+				c.batchJournalStampArena, err = storeio.AppendRecoveryStampedValue(
+					c.batchJournalStampArena, stamp, value,
+				)
+				if err != nil {
+					return err
+				}
+				journalValue = c.batchJournalStampArena[start:]
 			} else {
 				journalValue = value
 			}
@@ -2814,6 +2836,7 @@ func (c *Table) mergePrimaryBatchLeafRows(
 			if !mutation.remove {
 				final = append(final, storeio.CommonPrimaryLeafRecord{
 					Key: mutation.key, Value: mutation.stored,
+				StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
 				})
 				applied++
 			}
@@ -2830,6 +2853,7 @@ func (c *Table) mergePrimaryBatchLeafRows(
 			if !mutation.remove {
 				final = append(final, storeio.CommonPrimaryLeafRecord{
 					Key: mutation.key, Value: mutation.stored,
+				StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
 				})
 				applied++
 			}
@@ -2849,6 +2873,7 @@ func (c *Table) mergePrimaryBatchLeafRows(
 			if !mutation.remove {
 				final = append(final, storeio.CommonPrimaryLeafRecord{
 					Key: mutation.key, Value: mutation.stored, Slot: base.Slot,
+				StampWall: mutation.stamp.Wall, StampLogical: mutation.stamp.Logical,
 				})
 			}
 			applied++

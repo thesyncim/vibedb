@@ -781,6 +781,7 @@ type Table struct {
 	batchPrimaryLeaves       []primaryBatchLeaf
 	batchPrimaryMutations    []primaryBatchMutation
 	batchJournalEntries      []storeio.RecoveryBatchEntry
+	batchJournalStampArena   []byte
 	batchJournalPlan         storeio.RecoveryBatchPlan // Valid only for the current writer-owned entries.
 	batchPrimaryAdmitted     []storeio.PageRef
 	batchPrimaryPrevVolatile []storeio.PageRef
