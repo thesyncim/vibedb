@@ -1190,7 +1190,14 @@ func (c *Table) walBackedSupersededBytes() uint64 {
 	if c.reclaimer == nil {
 		return 0
 	}
-	return c.reclaimer.Stats().RetiredBytes - c.walBackedRetiredBaseline.Load()
+	return c.walBackedRetiredBytes() - c.walBackedRetiredBaseline.Load()
+}
+
+// walBackedRetiredBytes is the cumulative retired length that a durable root
+// can still fence: every retirement except the never-written extents that
+// went straight back to the allocator.
+func (c *Table) walBackedRetiredBytes() uint64 {
+	return c.reclaimer.Stats().RetiredBytes - c.neverDurableReclaimedBytes.Load()
 }
 
 // noteWALBackedUpdateSuperseded folds the superseded bytes the update just added
@@ -1307,7 +1314,7 @@ func (g *CheckpointGroup) foldWALBackedLocked() ([]checkpointGroupMember, error)
 	}
 
 	for _, c := range order {
-		c.walBackedRetiredBaseline.Store(c.reclaimer.Stats().RetiredBytes)
+		c.walBackedRetiredBaseline.Store(c.walBackedRetiredBytes())
 	}
 	g.walBackedLogicalBytes = 0
 	g.foldedTxn.Store(g.txn)

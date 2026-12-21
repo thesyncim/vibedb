@@ -175,6 +175,12 @@ func runWindowCrashWorkload(t *testing.T, fc *userFaultController, plan storeio.
 		if stats.BudgetCheckpoints < 3 || stats.PressureCheckpoints != 0 {
 			t.Fatalf("crash workload must checkpoint on its byte budget: %+v", stats)
 		}
+		// Superseded extents whose writes never reached the device return to
+		// the allocator before the next checkpoint; every crash point below
+		// therefore also covers their reuse.
+		if user.neverDurableReclaimedBytes.Load() == 0 {
+			t.Fatal("crash workload reclaimed no never-written extents")
+		}
 	}
 	cleanup()
 	return run
@@ -188,7 +194,7 @@ func runWindowCrashWorkload(t *testing.T, fc *userFaultController, plan storeio.
 // the crash with exactly that index's content, replay the WAL suffix to the
 // pre-crash content, checkpoint, and verify clean.
 func TestCheckpointGroupWALBackedBudgetCrashSweep(t *testing.T) {
-	testWALBackedCheckpointBytes = 64 << 10
+	testWALBackedCheckpointBytes = 24 << 10
 	defer func() { testWALBackedCheckpointBytes = 0 }()
 	fc := &userFaultController{}
 	contents := map[uint64]map[string]string{0: {}}

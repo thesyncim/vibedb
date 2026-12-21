@@ -36,6 +36,10 @@ func TestCheckpointGroupWALBackedStoreLoop(t *testing.T) {
 		t.Fatalf("VIBEDB_STORE_LOOP: %v", err)
 	}
 	window := loopEnvInt(t, "VIBEDB_STORE_LOOP_WINDOW", 20000)
+	// Run the SQL/RF3 profile: replicated groups keep leaves within the
+	// 256-slot overlay geometry. VIBEDB_STORE_LOOP_SLOTS=0 runs wide leaves.
+	walBackedTestOverlaySlots = os.Getenv("VIBEDB_STORE_LOOP_SLOTS") != "0"
+	defer func() { walBackedTestOverlaySlots = false }()
 	pad := loopEnvInt(t, "VIBEDB_STORE_LOOP_PAD", splitRowPad)
 	const (
 		loopRowsPerUpdate    = 48

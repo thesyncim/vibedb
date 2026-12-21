@@ -73,6 +73,9 @@ func copyDirFiles(t *testing.T, src, dst string) {
 // group helpers pass; zero selects the default budget.
 var testWALBackedCheckpointBytes uint64
 
+// walBackedTestOverlaySlots mirrors the SQL/RF3 OverlaySlotGeometry profile.
+var walBackedTestOverlaySlots bool
+
 func createWALBackedTestGroup(
 	t *testing.T,
 	dir string,
@@ -137,9 +140,10 @@ func createWALBackedTestGroupQueue(t *testing.T, dir string, checkpointEvery uin
 		{Name: "user", Table: userColl},
 	}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
-		CheckpointEvery: checkpointEvery,
-		CheckpointBytes: testWALBackedCheckpointBytes,
-		WALBacked:       true,
+		CheckpointEvery:     checkpointEvery,
+		CheckpointBytes:     testWALBackedCheckpointBytes,
+		WALBacked:           true,
+		OverlaySlotGeometry: walBackedTestOverlaySlots,
 	})
 	if err != nil {
 		_ = log.Close()
