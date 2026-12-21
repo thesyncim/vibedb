@@ -88,13 +88,10 @@ func participantPageRow(table string, n int, row []shardservice.Cell) (participa
 			return participantPageKey{}, orderedkey.ErrMalformedKey
 		}
 		if n == 1 {
-			out.key = EncodeDistributedKey(table, pk)
 			out.kind = kind
 		}
 	}
-	if n > 1 {
-		out.key = EncodeDistributedOrderedKey(table, out.order)
-	}
+	out.key = EncodeDistributedOrderedKey(table, out.order)
 	return out, nil
 }
 

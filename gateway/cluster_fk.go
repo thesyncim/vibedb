@@ -1506,17 +1506,6 @@ func scalarToShardParam(s distribution.Scalar) (shardservice.Param, bool) {
 	}
 }
 
-func scalarToDistributedPKString(s distribution.Scalar) (string, bool) {
-	switch s.Kind() {
-	case distribution.KindString:
-		return s.StringValue()
-	case distribution.KindNumber:
-		return s.NumberSpelling()
-	default:
-		return "", false
-	}
-}
-
 func canonicalScalarKey(s distribution.Scalar) string {
 	switch s.Kind() {
 	case distribution.KindString:

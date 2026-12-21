@@ -65,7 +65,7 @@ func TestParticipantPageSeek(t *testing.T) {
 func historyFixture(n int) *replicatedParticipantGroup {
 	g := &replicatedParticipantGroup{keyIdx: make(map[string]uint32)}
 	for i := 1; i <= n; i++ {
-		ks := g.getOrCreateKey(EncodeDistributedKey("t", strconv.Itoa(i)))
+		ks := g.getOrCreateKey(EncodeDistributedNumberKey("t", strconv.Itoa(i)))
 		ks.scalarKind = replicatedKeyKindNumber
 		ks.chain.Delete(hlc.Timestamp{WallTime: 1})
 		g.indexHistory(ks, true)
@@ -86,7 +86,7 @@ func TestParticipantPageHistory(t *testing.T) {
 			t.Fatalf("%v %v", page, err)
 		}
 		for j, k := range page {
-			if !bytes.Equal(k.key, EncodeDistributedKey("t", strconv.Itoa(i+j))) {
+			if !bytes.Equal(k.key, EncodeDistributedNumberKey("t", strconv.Itoa(i+j))) {
 				t.Fatalf("%q", k.key)
 			}
 		}
@@ -110,7 +110,7 @@ func TestParticipantPageHistoryLifecycle(t *testing.T) {
 	g := historyFixture(n)
 	// Remove arbitrary nodes, including internal ones, then remap all slots.
 	for i := 1; i <= n; i++ {
-		k := string(EncodeDistributedKey("t", strconv.Itoa((i*97)%n+1)))
+		k := string(EncodeDistributedNumberKey("t", strconv.Itoa((i*97)%n+1)))
 		if i%7 != 0 {
 			g.deleteKeyLocked(k, g.keyIdx[k])
 		}
@@ -120,7 +120,7 @@ func TestParticipantPageHistoryLifecycle(t *testing.T) {
 	}
 	for _, table := range []string{"before", "z", "t"} {
 		for i := n + 1; i <= n+50; i++ {
-			key := EncodeDistributedKey(table, strconv.Itoa(i))
+			key := EncodeDistributedNumberKey(table, strconv.Itoa(i))
 			ks := g.getOrCreateKey(key)
 			ks.chain.Delete(hlc.Timestamp{WallTime: 1})
 			g.indexHistory(ks, true)
@@ -137,10 +137,10 @@ func TestParticipantPageHistoryLifecycle(t *testing.T) {
 			break
 		}
 		for _, row := range rows {
-			for want <= n+50 && g.lookupKey(EncodeDistributedKey("t", strconv.Itoa(want))) == nil {
+			for want <= n+50 && g.lookupKey(EncodeDistributedNumberKey("t", strconv.Itoa(want))) == nil {
 				want++
 			}
-			if want > n+50 || string(row.key) != "t\x00"+strconv.Itoa(want) {
+			if want > n+50 || string(row.key) != string(EncodeDistributedNumberKey("t", strconv.Itoa(want))) {
 				t.Fatalf("expected %d, got %q", want, row.key)
 			}
 			want++
@@ -162,7 +162,7 @@ func TestParticipantPageIntentAndKind(t *testing.T) {
 		g.setScalarKind(g.lookupKey(writes[i].Key), replicatedKeyKindString)
 	}
 	rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", nil, 3, false)
-	if err != nil || len(rows) != 2 || string(rows[0].key) != "t\x0010" {
+	if err != nil || len(rows) != 2 || string(rows[0].key) != string(EncodeDistributedKey("t", "10")) {
 		t.Fatalf("expected lexical order, got %v %v", rows, err)
 	}
 	releaseLocalIntents(g, 1, writes)

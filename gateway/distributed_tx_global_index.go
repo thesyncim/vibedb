@@ -170,7 +170,6 @@ func decodeGlobalIndexLocatorPrimaryKeys(
 	}
 	count := int(program.primaryCount)
 	scalars := make([]distribution.Scalar, count)
-	var singlePKStr string
 	for i := 0; i < count; i++ {
 		ord := int(program.primaryOrdinals[i])
 		if ord >= length {
@@ -191,9 +190,6 @@ func decodeGlobalIndexLocatorPrimaryKeys(
 				s = string(decoded)
 			}
 			scalars[i] = distribution.NewString(s)
-			if count == 1 {
-				singlePKStr = s
-			}
 		case jsondoc.Number:
 			raw, ok := val.NumberText()
 			if !ok {
@@ -204,15 +200,9 @@ func decodeGlobalIndexLocatorPrimaryKeys(
 				return nil, nil, "", numErr
 			}
 			scalars[i] = scalar
-			if count == 1 {
-				singlePKStr = raw
-			}
 		default:
 			return nil, nil, "", fmt.Errorf("%w: unsupported locator primary key type %v", ErrGlobalIndexDocument, val.Kind())
 		}
-	}
-	if count == 1 {
-		return scalars, nil, singlePKStr, nil
 	}
 	orderedKey, keyErr := encodeOrderedTupleKey(scalars)
 	if keyErr != nil {

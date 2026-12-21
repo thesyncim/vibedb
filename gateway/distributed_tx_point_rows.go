@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -57,10 +58,6 @@ func (s *DistributedTxSession) tryPointRows(ctx context.Context, compiled *query
 	if !ok {
 		return false, nil
 	}
-	pk, ok := scalarToDistributedPKString(scalar)
-	if !ok {
-		return false, nil
-	}
 	group, _, err := s.routeTableScalar(snap, table, scalar)
 	if err != nil {
 		return true, err
@@ -71,8 +68,15 @@ func (s *DistributedTxSession) tryPointRows(ctx context.Context, compiled *query
 		r.close = r.release
 	}
 	r.key = append(r.key[:0], table...)
-	r.key = append(r.key, 0)
-	r.key = append(r.key, pk...)
+	r.key = append(r.key, 0, 0)
+	var tuple [1]distribution.Scalar
+	tuple[0] = scalar
+	key, ok := appendReplicatedSQLTupleKey(r.key, tuple[:])
+	if !ok {
+		_ = r.release()
+		return false, nil
+	}
+	r.key = key
 	doc, found, err := s.txn.ReadInto(ctx, group, r.key, r.doc)
 	if err != nil {
 		_ = r.release()
