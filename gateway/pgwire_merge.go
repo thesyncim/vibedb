@@ -895,7 +895,7 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 	table := m.TargetTable
 
 	// 1. Materialize target snapshot as of the start of MERGE (seeing uncommitted tx writes).
-	targetRows, err := s.scanTable(ctx, snap, table)
+	targetRows, err := s.collectTableRows(ctx, snap, table)
 	if err != nil {
 		return mergeExecStats{}, err
 	}
@@ -1005,13 +1005,10 @@ func (s *DistributedTxSession) materializeMergeSourceInteractive(
 ) ([][]byte, error) {
 	m := plan.merge
 	if m.SourceTable != "" && !plan.sourceIsView {
-		var rows []distributedCandidateRow
-		if m.SourceTable == m.TargetTable {
-			rows = targetRows
-		} else {
+		rows := targetRows
+		if m.SourceTable != m.TargetTable {
 			var err error
-			rows, err = s.scanTable(ctx, snap, m.SourceTable)
-			if err != nil {
+			if rows, err = s.collectTableRows(ctx, snap, m.SourceTable); err != nil {
 				return nil, err
 			}
 		}
@@ -1020,8 +1017,7 @@ func (s *DistributedTxSession) materializeMergeSourceInteractive(
 			doc := r.doc
 			if len(m.SourceColumns) > 0 {
 				var err error
-				doc, err = remapSourceTableDocColumns(snap, m.SourceTable, doc, m.SourceColumns)
-				if err != nil {
+				if doc, err = remapSourceTableDocColumns(snap, m.SourceTable, doc, m.SourceColumns); err != nil {
 					return nil, err
 				}
 			}

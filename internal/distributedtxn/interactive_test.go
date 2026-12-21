@@ -1851,7 +1851,7 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 		t.Fatalf("Put d: %v", err)
 	}
 
-	got, err := tx.ScanPrefix(ctx, 1, []byte("t\x00"))
+	got, err := scanAll(ctx, tx, 1, []byte("t\x00"))
 	if err != nil {
 		t.Fatalf("ScanPrefix before rollback-to: %v", err)
 	}
@@ -1862,7 +1862,7 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 	if err := tx.RollbackTo("s1"); err != nil {
 		t.Fatalf("RollbackTo: %v", err)
 	}
-	got, err = tx.ScanPrefix(ctx, 1, []byte("t\x00"))
+	got, err = scanAll(ctx, tx, 1, []byte("t\x00"))
 	if err != nil {
 		t.Fatalf("ScanPrefix after rollback-to: %v", err)
 	}
@@ -1879,7 +1879,7 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 		t.Fatalf("Begin reader: %v", err)
 	}
 	defer func() { _ = reader.Rollback(ctx) }()
-	got, err = reader.ScanPrefix(ctx, 1, []byte("t\x00"))
+	got, err = scanAll(ctx, reader, 1, []byte("t\x00"))
 	if err != nil {
 		t.Fatalf("reader ScanPrefix: %v", err)
 	}

@@ -23,7 +23,7 @@ func TestLiveRF3ScanFence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := tx.ScanPrefix(ctx, group, EncodeDistributedTablePrefix("messages"))
+		rows, err := scanTxnPrefix(ctx, tx, group, EncodeDistributedTablePrefix("messages"))
 		if err != nil || len(rows) != 0 {
 			t.Fatalf("expected empty scan, got %v, %v", rows, err)
 		}
@@ -52,7 +52,7 @@ func TestLiveRF3ScanFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ScanPrefix(ctx, h.rightGroup, EncodeDistributedTablePrefix("messages")); err != nil {
+	if _, err := scanTxnPrefix(ctx, tx, h.rightGroup, EncodeDistributedTablePrefix("messages")); err != nil {
 		t.Fatal(err)
 	}
 	put(tx, h.rightGroup, h.rightKey)

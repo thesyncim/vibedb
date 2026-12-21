@@ -40,7 +40,7 @@ func (r *phantomRecorder) check(t *testing.T) {
 }
 
 func scanObserved(ctx context.Context, tx *InteractiveTxn, group uint64, prefix string) (histcheck.Scan, error) {
-	kvs, err := tx.ScanPrefix(ctx, group, []byte(prefix))
+	kvs, err := scanAll(ctx, tx, group, []byte(prefix))
 	sc := histcheck.Scan{Prefix: prefix}
 	for _, kv := range kvs {
 		sc.Observed = append(sc.Observed, histcheck.Observation{Key: string(kv.Key), Value: string(kv.Value)})
@@ -176,11 +176,11 @@ func TestInteractiveScanReadSetIsCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	kvs, err := tx.ScanPrefix(ctx, 1, []byte("k/"))
+	kvs, err := scanAll(ctx, tx, 1, []byte("k/"))
 	if err != nil || len(kvs) != 3000 {
 		t.Fatalf("scan: %d rows, %v", len(kvs), err)
 	}
-	if _, err := tx.ScanPrefix(ctx, 1, []byte("empty/")); err != nil {
+	if _, err := scanAll(ctx, tx, 1, []byte("empty/")); err != nil {
 		t.Fatal(err)
 	}
 	g := tx.ws.group(1)
@@ -188,7 +188,7 @@ func TestInteractiveScanReadSetIsCompact(t *testing.T) {
 		t.Fatalf("reads=%d spans=%d readKeys=%d, want 0, 2, 2", g.reads.Len(), g.spans.Len(), tx.readKeys)
 	}
 	// A second scan of the same prefix merges into the first span.
-	if _, err := tx.ScanPrefix(ctx, 1, []byte("k/")); err != nil {
+	if _, err := scanAll(ctx, tx, 1, []byte("k/")); err != nil {
 		t.Fatal(err)
 	}
 	if g.spans.Len() != 2 {
@@ -200,7 +200,7 @@ func TestInteractiveScanReadSetIsCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ro.Rollback(ctx)
-	if _, err := ro.ScanPrefix(ctx, 1, []byte("k/")); err != nil {
+	if _, err := scanAll(ctx, ro, 1, []byte("k/")); err != nil {
 		t.Fatal(err)
 	}
 	if ro.ws != nil && ro.ws.group(1) != nil && ro.ws.group(1).spans.Len() != 0 {
@@ -218,7 +218,7 @@ func TestInteractiveEmptyScanConflictsWithInsert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kvs, err := tx.ScanPrefix(ctx, 1, []byte("p/")); err != nil || len(kvs) != 0 {
+	if kvs, err := scanAll(ctx, tx, 1, []byte("p/")); err != nil || len(kvs) != 0 {
 		t.Fatalf("scan: %v %v", kvs, err)
 	}
 	other, err := coord.Begin(ctx)

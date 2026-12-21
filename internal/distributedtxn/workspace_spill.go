@@ -371,7 +371,7 @@ func (arenaSpan) recordWidth() int                  { return 16 }
 func (s arenaSpan) encodeRecord(dst []byte)         { putSpan(dst, s) }
 func (arenaSpan) decodeRecord(src []byte) arenaSpan { return getSpan(src) }
 
-func (stagedWrite) recordWidth() int { return 34 }
+func (stagedWrite) recordWidth() int { return 42 }
 
 func (w stagedWrite) encodeRecord(dst []byte) {
 	dst[0] = byte(w.op)
@@ -380,16 +380,18 @@ func (w stagedWrite) encodeRecord(dst []byte) {
 	}
 	putSpan(dst[2:18], w.key)
 	putSpan(dst[18:34], w.value)
+	binary.LittleEndian.PutUint64(dst[34:42], uint64(w.seq))
 }
 
 func (stagedWrite) decodeRecord(src []byte) stagedWrite {
 	return stagedWrite{
 		op: WriteOp(src[0]), active: src[1] != 0,
 		key: getSpan(src[2:18]), value: getSpan(src[18:34]),
+		seq: int(binary.LittleEndian.Uint64(src[34:42])),
 	}
 }
 
-func (writeLogEntry) recordWidth() int { return 8 + 8 + 1 + 34 }
+func (writeLogEntry) recordWidth() int { return 8 + 8 + 1 + 42 }
 
 func (e writeLogEntry) encodeRecord(dst []byte) {
 	binary.LittleEndian.PutUint64(dst[0:8], uint64(e.groupIdx))
@@ -397,7 +399,7 @@ func (e writeLogEntry) encodeRecord(dst []byte) {
 	if e.existed {
 		dst[16] = 1
 	}
-	e.prev.encodeRecord(dst[17:51])
+	e.prev.encodeRecord(dst[17:59])
 }
 
 func (writeLogEntry) decodeRecord(src []byte) writeLogEntry {
@@ -405,7 +407,7 @@ func (writeLogEntry) decodeRecord(src []byte) writeLogEntry {
 		groupIdx: int(binary.LittleEndian.Uint64(src[0:8])),
 		writeIdx: int(binary.LittleEndian.Uint64(src[8:16])),
 		existed:  src[16] != 0,
-		prev:     stagedWrite{}.decodeRecord(src[17:51]),
+		prev:     stagedWrite{}.decodeRecord(src[17:59]),
 	}
 }
 

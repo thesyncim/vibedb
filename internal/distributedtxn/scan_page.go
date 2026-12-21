@@ -65,12 +65,25 @@ func ReadKeyPage(ctx context.Context, p ParticipantStore, groupID uint64, prefix
 	return nil, nil, errNoPager
 }
 
-// ScanCursor belongs to one transaction, group and prefix. Start with a
-// zero value. No participant lease needs closing when a caller stops early.
+// ScanCursor belongs to one transaction and prefix. Start with a zero value.
+// No participant lease needs closing when a caller stops early.
+//
+// The first page fixes the cursor's fence: the transaction-wide position of
+// the next write-log entry at that moment. The scan then sees the write set exactly as it
+// stood at the fence. Staged versions written later are invisible, both as
+// rows and as shadows of participant keys, and a key the fence saw staged is
+// read at its fenced version even if it was rewritten since. A statement can
+// therefore stage writes between pages, including to the rows it is
+// scanning, without revisiting them or reading its own output. NextGroup
+// moves the same scan to another group and keeps the fence; Reset starts a
+// new scan that fences afresh.
 type ScanCursor struct {
 	after      []byte
 	staged     int
 	remoteDone bool
+	fenced     bool
+	fence      int
+	cuts       int // rollback cuts already checked against fence
 }
 
 // Reset starts a fresh scan while reusing small continuation buffers.
@@ -81,10 +94,66 @@ func (c *ScanCursor) Reset() {
 	*c = ScanCursor{after: c.after[:0]}
 }
 
+// NextGroup restarts the cursor on another group as part of the same scan,
+// so every group is read at the fence the scan's first page fixed.
+func (c *ScanCursor) NextGroup() {
+	fenced, fence, cuts := c.fenced, c.fence, c.cuts
+	c.Reset()
+	c.fenced, c.fence, c.cuts = fenced, fence, cuts
+}
+
+// logPos is the transaction-wide position of the next write-log entry.
+func (ws *txnWorkspace) logPos() int { return ws.logBase + ws.writeLog.Len() }
+
+// noFence reads the write set as it is now.
+const noFence = -1
+
+var errScanFenceRolledBack = errors.New("distributedtxn: a rollback removed writes a scan in progress had fenced")
+
+// fencedVersion returns the version of a staged write that a reader fenced
+// at write-log position fence sees. Each step follows the log entry that
+// staged the current version back to the version it replaced; a version
+// created at or after the fence has none, and the key reads as unstaged.
+func (ws *txnWorkspace) fencedVersion(w stagedWrite, fence int) (stagedWrite, bool) {
+	for w.active && w.seq >= fence {
+		if w.seq < ws.logBase {
+			// The entry that held the older version is gone: it was
+			// dropped when the outermost savepoint was released, or the
+			// write ran outside any savepoint and was never logged. A
+			// statement scan never gets here, because the gateway runs
+			// every statement under a savepoint; a scan that outlives its
+			// statement (a suspended portal) reads the current version,
+			// as scans did before fences.
+			return w, true
+		}
+		e := ws.writeLog.At(w.seq - ws.logBase)
+		if !e.existed {
+			return stagedWrite{}, false
+		}
+		w = e.prev
+	}
+	return w, w.active
+}
+
+// stagedVersion looks key up in g's staged writes as seen at fence.
+func (ws *txnWorkspace) stagedVersion(g *txnGroupState, key []byte, fence int) (stagedWrite, bool) {
+	widx := ws.findWrite(g, key)
+	if widx < 0 {
+		return stagedWrite{}, false
+	}
+	w := g.writes.At(widx)
+	if fence == noFence {
+		return w, true
+	}
+	return ws.fencedVersion(w, fence)
+}
+
 // ScanPrefixPage returns an unordered page of candidates. ReadBatchInto
-// performs the normal MVCC and intent checks. Staged writes shadow duplicate
-// participant keys and are emitted exactly once in workspace order. Calls
-// must be serialized with changes to the transaction's own write set.
+// performs the normal MVCC and intent checks. Staged writes the cursor's
+// fence saw shadow duplicate participant keys and are emitted exactly once
+// in workspace order. The caller may change the write set between pages,
+// but must read a page with ReadBatchInto, passing the returned keys and
+// the same scratch, before staging writes that page's rows lead to.
 // A page can be empty before EOF. Keys expire on the next scan with scratch.
 func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, prefix []byte, c *ScanCursor, limit int, s *ScanScratch) ([][]byte, bool, error) {
 	defer t.exitOp(t.enterOp())
@@ -97,11 +166,25 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	clear(s.keys)
 	s.keys = s.keys[:0]
 	s.keyArena = s.keyArena[:0]
-	s.covered = false
+	s.paged, s.covered = false, false
 	t.mu.Lock()
 	if err := t.checkActiveLocked(); err != nil {
 		t.mu.Unlock()
 		return nil, false, err
+	}
+	if !c.fenced {
+		c.fenced, c.fence, c.cuts = true, 0, 0
+		if t.ws != nil {
+			c.fence, c.cuts = t.ws.logPos(), len(t.ws.logCuts)
+		}
+	} else if t.ws != nil {
+		for _, cut := range t.ws.logCuts[c.cuts:] {
+			if cut < c.fence {
+				t.mu.Unlock()
+				return nil, false, errScanFenceRolledBack
+			}
+		}
+		c.cuts = len(t.ws.logCuts)
 	}
 	t.touchActivityLocked()
 	var remote [][]byte
@@ -173,13 +256,14 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 				t.mu.Unlock()
 				return nil, false, err
 			}
-			s.coveredGroup, s.covered = groupID, true
+			s.covered = true
 		}
 		c.remoteDone = next == nil
 		c.after = append(c.after[:0], next...)
 		remote = keys
 	}
 	defer t.mu.Unlock()
+	s.paged, s.pageGroup, s.fence = true, groupID, c.fence
 	var g *txnGroupState
 	if t.ws != nil {
 		if idx := t.ws.findGroup(groupID); idx >= 0 {
@@ -190,7 +274,9 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	// the front, then clear stale references before appending staged keys.
 	out := s.keys[:0]
 	for _, k := range remote {
-		if g == nil || t.ws.findWrite(g, k) < 0 {
+		if g == nil {
+			out = append(out, k)
+		} else if _, shadowed := t.ws.stagedVersion(g, k, c.fence); !shadowed {
 			out = append(out, k)
 		}
 	}
@@ -201,14 +287,27 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 	if !c.remoteDone || g == nil {
 		return s.keys, c.remoteDone, nil
 	}
+	// A group appends writes in log order, and an undone entry keeps the
+	// position that created it, so the first entry created at or after the
+	// fence ends the walk: every later one is invisible too.
 	stop := min(g.writes.Len(), c.staged+1024)
 	for c.staged < stop && len(s.keys) < limit {
 		w := g.writes.At(c.staged)
-		c.staged++
 		if !w.active {
+			if w.seq >= c.fence {
+				c.staged = g.writes.Len()
+				break
+			}
+			c.staged++
 			continue
 		}
-		k := t.ws.slice(w.key)
+		v, ok := t.ws.fencedVersion(w, c.fence)
+		if !ok {
+			c.staged = g.writes.Len()
+			break
+		}
+		c.staged++
+		k := t.ws.slice(v.key)
 		if bytes.HasPrefix(k, prefix) {
 			start := len(s.keyArena)
 			s.keyArena = append(s.keyArena, k...)

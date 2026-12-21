@@ -352,10 +352,7 @@ type stagedRowUpdate struct {
 }
 
 // stageGlobalIndexUpdates maintains all global indexes for a batch of row
-// updates in two phases: first releasing every changed/nulled old entry, then
-// checking uniqueness and claiming every changed/non-NULL new entry. Two-phase
-// staging allows multi-row updates that swap unique values between rows within
-// one SQL statement to succeed just like PostgreSQL.
+// updates; see globalIndexUpdates.
 func (s *DistributedTxSession) stageGlobalIndexUpdates(
 	ctx context.Context,
 	table string,
@@ -365,70 +362,82 @@ func (s *DistributedTxSession) stageGlobalIndexUpdates(
 	if len(programs) == 0 || len(updates) == 0 {
 		return nil
 	}
-	type pendingIndexPut struct {
-		prog       GlobalIndexProgram
-		groupID    uint64
-		gidxKey    []byte
-		locatorVal []byte
-	}
-	type pendingIndexDelete struct {
-		groupID uint64
-		gidxKey []byte
-	}
-	var (
-		ws      GlobalIndexWorkspace
-		deletes []pendingIndexDelete
-		puts    []pendingIndexPut
-	)
+	g := globalIndexUpdates{table: table, programs: programs}
 	for _, u := range updates {
-		for i := range programs {
-			prog := programs[i]
-			oldEntry, oldLoc, oldGroup, oldHas, err := routeGlobalIndexDocumentNullable(prog, u.row.doc, &ws)
-			if err != nil {
-				return err
-			}
-			newEntry, newLoc, newGroup, newHas, err := routeGlobalIndexDocumentNullable(prog, u.newDoc, &ws)
-			if err != nil {
-				return err
-			}
-			if !oldHas && !newHas {
-				continue
-			}
-			if oldHas && newHas && bytes.Equal(oldEntry, newEntry) && globalIndexLocatorsEqualJSON(oldLoc, newLoc) {
-				continue
-			}
-			if oldHas {
-				deletes = append(deletes, pendingIndexDelete{
-					groupID: oldGroup,
-					gidxKey: EncodeDistributedGlobalIndexKey(table, prog.metadata.Name, oldEntry),
-				})
-			}
-			if newHas {
-				puts = append(puts, pendingIndexPut{
-					prog:       prog,
-					groupID:    newGroup,
-					gidxKey:    EncodeDistributedGlobalIndexKey(table, prog.metadata.Name, newEntry),
-					locatorVal: newLoc,
-				})
-			}
+		if err := g.release(ctx, s, u.row.doc, u.newDoc); err != nil {
+			return err
 		}
 	}
-	for _, d := range deletes {
-		if _, _, rErr := s.txn.Read(ctx, d.groupID, d.gidxKey); rErr != nil {
-			return wrapDistributedTxError(rErr)
+	return g.claim(ctx, s)
+}
+
+// globalIndexUpdates maintains a statement's global index entries in two
+// phases: release deletes each changed or nulled old entry as its row is
+// updated, and claim checks uniqueness and writes every new entry once all
+// rows are updated. Releasing every old entry first lets one statement swap
+// unique values between rows, as in PostgreSQL. Between the phases it holds
+// only the pending new entries, never row images.
+type globalIndexUpdates struct {
+	table    string
+	programs []GlobalIndexProgram
+	ws       GlobalIndexWorkspace
+	puts     []pendingIndexPut
+}
+
+type pendingIndexPut struct {
+	prog       GlobalIndexProgram
+	groupID    uint64
+	gidxKey    []byte
+	locatorVal []byte
+}
+
+func (g *globalIndexUpdates) release(ctx context.Context, s *DistributedTxSession, oldDoc, newDoc []byte) error {
+	for i := range g.programs {
+		prog := g.programs[i]
+		oldEntry, oldLoc, oldGroup, oldHas, err := routeGlobalIndexDocumentNullable(prog, oldDoc, &g.ws)
+		if err != nil {
+			return err
 		}
-		if dErr := s.txn.Delete(ctx, d.groupID, d.gidxKey); dErr != nil {
-			return wrapDistributedTxError(dErr)
+		newEntry, newLoc, newGroup, newHas, err := routeGlobalIndexDocumentNullable(prog, newDoc, &g.ws)
+		if err != nil {
+			return err
+		}
+		if !oldHas && !newHas {
+			continue
+		}
+		if oldHas && newHas && bytes.Equal(oldEntry, newEntry) && globalIndexLocatorsEqualJSON(oldLoc, newLoc) {
+			continue
+		}
+		if oldHas {
+			key := EncodeDistributedGlobalIndexKey(g.table, prog.metadata.Name, oldEntry)
+			if _, _, rErr := s.txn.Read(ctx, oldGroup, key); rErr != nil {
+				return wrapDistributedTxError(rErr)
+			}
+			if dErr := s.txn.Delete(ctx, oldGroup, key); dErr != nil {
+				return wrapDistributedTxError(dErr)
+			}
+		}
+		if newHas {
+			g.puts = append(g.puts, pendingIndexPut{
+				prog:       prog,
+				groupID:    newGroup,
+				gidxKey:    EncodeDistributedGlobalIndexKey(g.table, prog.metadata.Name, newEntry),
+				locatorVal: newLoc,
+			})
 		}
 	}
-	for _, p := range puts {
+	return nil
+}
+
+func (g *globalIndexUpdates) claim(ctx context.Context, s *DistributedTxSession) error {
+	for _, p := range g.puts {
 		if p.prog.metadata.Flags&IndexUnique != 0 {
 			existing, found, rErr := s.txn.Read(ctx, p.groupID, p.gidxKey)
 			if rErr != nil {
 				return wrapDistributedTxError(rErr)
 			}
 			if found && !globalIndexLocatorsEqualJSON(existing, p.locatorVal) {
-				return uniqueGlobalIndexViolationError(table, p.prog.metadata.Name)
+				return uniqueGlobalIndexViolationError(g.table, p.prog.metadata.Name)
 			}
 		}
 		if pErr := s.txn.Put(ctx, p.groupID, p.gidxKey, p.locatorVal); pErr != nil {

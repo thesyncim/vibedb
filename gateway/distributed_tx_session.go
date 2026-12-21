@@ -873,34 +873,6 @@ type distributedCandidateRow struct {
 	doc     []byte
 }
 
-func (s *DistributedTxSession) scanTable(ctx context.Context, snap *Snapshot, table string) ([]distributedCandidateRow, error) {
-	shards, err := s.tableShards(snap, table)
-	if err != nil {
-		return nil, err
-	}
-	prefix := EncodeDistributedTablePrefix(table)
-	var rows []distributedCandidateRow
-	for _, sh := range shards {
-		kvs, err := s.txn.ScanPrefix(ctx, sh.groupID, prefix)
-		if err != nil {
-			return nil, wrapDistributedTxError(err)
-		}
-		for _, kv := range kvs {
-			_, pk, ok := DecodeDistributedKey(kv.Key)
-			if !ok {
-				continue
-			}
-			rows = append(rows, distributedCandidateRow{
-				groupID: sh.groupID,
-				key:     kv.Key,
-				pk:      pk,
-				doc:     kv.Value,
-			})
-		}
-	}
-	return rows, nil
-}
-
 func distributedRowHasRawJSON(row *sqlast.InsertRow, args []any) bool {
 	for i := range row.Values {
 		op := row.Values[i]
@@ -1612,47 +1584,56 @@ func (s *DistributedTxSession) execUpdateRows(
 		return driver.Result{}, nil, err
 	}
 
-	var stagedUpdates []stagedRowUpdate
+	// Rows are staged as they are read. Work that must see the whole
+	// statement (global index claims, foreign keys, AFTER ROW triggers,
+	// RETURNING) keeps only what it needs, and only when the table has it.
+	var (
+		affected          int64
+		returningDocs     [][]byte
+		updatedDocs       [][]byte
+		pairs             []parentUpdateDocs
+		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
+		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
+		rowActions        = constraints.HasRowActions()
+		wantReturning     = parsed.ReturnsRows()
+		gidx              = globalIndexUpdates{table: table, programs: globalIndexes}
+	)
+	stage := func(row distributedCandidateRow, newDoc []byte) error {
+		if len(globalIndexes) > 0 {
+			if err := gidx.release(ctx, s, row.doc, newDoc); err != nil {
+				return err
+			}
+		}
+		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
+			return wrapDistributedTxError(err)
+		}
+		if hasOutgoingFKs {
+			updatedDocs = append(updatedDocs, newDoc)
+		}
+		if hasReferencingFKs || rowActions {
+			pairs = append(pairs, parentUpdateDocs{oldDoc: bytes.Clone(row.doc), newDoc: newDoc})
+		}
+		if wantReturning {
+			returningDocs = append(returningDocs, newDoc)
+		}
+		affected++
+		return nil
+	}
+
 	isJoinUpdate := update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
 	if isJoinUpdate && len(update.Assignments) > 0 {
-		stagedUpdates, err = s.evalDistributedUpdateFromJoin(
+		stagedUpdates, err := s.evalDistributedUpdateFromJoin(
 			ctx, snap, table, pkPointers, maxDocBytes, update, text, args, constraints,
 		)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
+		for _, u := range stagedUpdates {
+			if err := stage(u.row, u.newDoc); err != nil {
+				return driver.Result{}, nil, err
+			}
+		}
 	} else {
-		var matched []distributedCandidateRow
-		if updateNeedsSelectEvaluation(update) {
-			matched, err = s.selectDistributedMutationCandidates(
-				ctx, snap, table, pkPointers, text, update.Pos,
-				update.Filter, update.OrderBy, update.Limit, args,
-			)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-		} else {
-			candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointers, pkCols, update.Filter, args)
-			if candErr != nil {
-				return driver.Result{}, nil, candErr
-			}
-			if len(candidates) == 0 {
-				return driver.Result{}, nil, nil
-			}
-			filterDML, prepErr := query.PrepareParsedDML(text, parsed)
-			if prepErr != nil {
-				return driver.Result{}, nil, prepErr
-			}
-			defer filterDML.Release()
-			matched, err = filterDistributedCandidates(filterDML, candidates, args)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-		}
-		if len(matched) == 0 {
-			return driver.Result{}, nil, nil
-		}
-
 		dml, prepErr := query.PrepareParsedDML(text, parsed)
 		if prepErr != nil {
 			return driver.Result{}, nil, prepErr
@@ -1665,129 +1646,105 @@ func (s *DistributedTxSession) execUpdateRows(
 			defer exprExec.Release()
 		}
 
-		stagedUpdates = make([]stagedRowUpdate, 0, len(matched))
-		for _, row := range matched {
-			var newDoc []byte
-			if len(update.Assignments) == 0 {
-				doc, docErr := dml.Document(update.Doc, args)
-				if docErr != nil {
-					return driver.Result{}, nil, docErr
-				}
-				if constraints.HasGenerated() || constraints.HasJSONColumns() {
-					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
-					if docErr != nil {
-						return driver.Result{}, nil, docErr
-					}
-				}
-				newDoc, docErr = vibejson.AppendCanonicalize(nil, doc)
-				if docErr != nil {
-					return driver.Result{}, nil, docErr
-				}
-			} else if exprExec != nil {
-				doc, docErr := driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, s.executor.clusterIDGen())
-				if docErr != nil {
-					return driver.Result{}, nil, docErr
-				}
-				if constraints.HasGenerated() || constraints.HasJSONColumns() {
-					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
-					if docErr != nil {
-						return driver.Result{}, nil, docErr
-					}
-				}
-				newDoc, docErr = vibejson.AppendCanonicalize(nil, doc)
-				if docErr != nil {
-					return driver.Result{}, nil, docErr
-				}
-			} else {
-				doc, docErr := driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, s.executor.clusterIDGen())
-				if docErr != nil {
-					return driver.Result{}, nil, docErr
-				}
-				if constraints.HasGenerated() || constraints.HasJSONColumns() {
-					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
-					if docErr != nil {
-						return driver.Result{}, nil, docErr
-					}
-				}
-				newDoc, docErr = vibejson.AppendCanonicalize(nil, doc)
-				if docErr != nil {
-					return driver.Result{}, nil, docErr
+		apply := func(row distributedCandidateRow) error {
+			var (
+				doc    []byte
+				docErr error
+			)
+			switch {
+			case len(update.Assignments) == 0:
+				doc, docErr = dml.Document(update.Doc, args)
+			case exprExec != nil:
+				doc, docErr = driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+			default:
+				doc, docErr = driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+			}
+			if docErr != nil {
+				return docErr
+			}
+			if constraints.HasGenerated() || constraints.HasJSONColumns() {
+				if doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes); docErr != nil {
+					return docErr
 				}
 			}
-			if constraints.HasRowActions() {
-				rewritten, err := constraints.BeforeImages(newDoc, row.doc, sqlast.TriggerUpdate, maxDocBytes)
-				if err != nil {
-					return driver.Result{}, nil, err
+			newDoc, docErr := vibejson.AppendCanonicalize(nil, doc)
+			if docErr != nil {
+				return docErr
+			}
+			if rowActions {
+				if newDoc, docErr = constraints.BeforeImages(newDoc, row.doc, sqlast.TriggerUpdate, maxDocBytes); docErr != nil {
+					return docErr
 				}
-				newDoc = rewritten
 			}
 			_, _, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 			if pkErr != nil {
-				return driver.Result{}, nil, pkErr
+				return pkErr
 			}
 			if newPK != row.pk {
-				return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
+				return driver.ErrUpdatePrimaryKey
 			}
 			if constraints.HasSchema() {
 				if schemaErr := constraints.ValidateSchema(newDoc, maxDocBytes); schemaErr != nil {
-					return driver.Result{}, nil, schemaErr
+					return schemaErr
 				}
 			}
 			if constraints.HasChecks() {
 				if chkErr := constraints.ValidateCheck(newDoc); chkErr != nil {
-					return driver.Result{}, nil, chkErr
+					return chkErr
 				}
 			}
-			stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: row, newDoc: newDoc})
+			return stage(row, newDoc)
+		}
+
+		if updateNeedsSelectEvaluation(update) {
+			matched, err := s.selectDistributedMutationCandidates(
+				ctx, snap, table, pkPointers, text, update.Pos,
+				update.Filter, update.OrderBy, update.Limit, args,
+			)
+			if err != nil {
+				return driver.Result{}, nil, err
+			}
+			for _, row := range matched {
+				if err := apply(row); err != nil {
+					return driver.Result{}, nil, err
+				}
+			}
+		} else {
+			// The filter runs on its own prepared statement: a Filter
+			// belongs to the DMLStatement that made it, and dml evaluates
+			// the assignments while the filter is mid-pass.
+			filterDML, prepErr := query.PrepareParsedDML(text, parsed)
+			if prepErr != nil {
+				return driver.Result{}, nil, prepErr
+			}
+			defer filterDML.Release()
+			if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, update.Filter, filterDML, args, apply); err != nil {
+				return driver.Result{}, nil, err
+			}
 		}
 	}
 
-	if len(stagedUpdates) == 0 {
+	if affected == 0 {
 		return driver.Result{}, nil, nil
 	}
 	if len(globalIndexes) > 0 {
-		if err := s.stageGlobalIndexUpdates(ctx, table, globalIndexes, stagedUpdates); err != nil {
+		if err := gidx.claim(ctx, s); err != nil {
 			return driver.Result{}, nil, err
 		}
-	}
-
-	var (
-		affected          int64
-		returningDocs     [][]byte
-		updatedDocs       [][]byte
-		parentUpdates     []parentUpdateDocs
-		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
-		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
-		wantReturning     = parsed.ReturnsRows()
-	)
-	for _, u := range stagedUpdates {
-		if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
-			return driver.Result{}, nil, wrapDistributedTxError(err)
-		}
-		if hasOutgoingFKs {
-			updatedDocs = append(updatedDocs, u.newDoc)
-		}
-		if hasReferencingFKs {
-			parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: u.row.doc, newDoc: u.newDoc})
-		}
-		if wantReturning {
-			returningDocs = append(returningDocs, u.newDoc)
-		}
-		affected++
 	}
 	if len(updatedDocs) > 0 {
 		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, updatedDocs); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}
-	if len(parentUpdates) > 0 {
-		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, parentUpdates, 0); err != nil {
+	if hasReferencingFKs && len(pairs) > 0 {
+		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, pairs, 0); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}
-	if constraints.HasRowActions() {
-		for _, u := range stagedUpdates {
-			if err := s.observeAfterTriggerImages(ctx, snap, constraints, u.newDoc, u.row.doc, sqlast.TriggerUpdate, aggregate); err != nil {
+	if rowActions {
+		for _, u := range pairs {
+			if err := s.observeAfterTriggerImages(ctx, snap, constraints, u.newDoc, u.oldDoc, sqlast.TriggerUpdate, aggregate); err != nil {
 				return driver.Result{}, nil, err
 			}
 		}
@@ -1816,64 +1773,68 @@ func (s *DistributedTxSession) execDeleteRows(
 		return driver.Result{}, nil, err
 	}
 
-	var matched []distributedCandidateRow
+	var (
+		affected      int64
+		returningDocs [][]byte
+		deletedDocs   [][]byte
+		gidxWS        GlobalIndexWorkspace
+		wantReturning = parsed.ReturnsRows()
+		actions       = constraints.HasDeleteTriggers()
+		// Deleted images are kept only for the work that needs them after
+		// the last row: foreign key actions, AFTER ROW triggers, RETURNING.
+		keepDeleted = actions || len(snap.referencingForeignKeys(table)) != 0
+	)
+	remove := func(row distributedCandidateRow) error {
+		if actions {
+			if _, err := constraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
+				return err
+			}
+		}
+		if len(globalIndexes) > 0 {
+			if err := s.stageGlobalIndexDelete(ctx, table, globalIndexes, row.doc, &gidxWS); err != nil {
+				return err
+			}
+		}
+		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
+			return wrapDistributedTxError(err)
+		}
+		if keepDeleted || wantReturning {
+			doc := bytes.Clone(row.doc)
+			if keepDeleted {
+				deletedDocs = append(deletedDocs, doc)
+			}
+			if wantReturning {
+				returningDocs = append(returningDocs, doc)
+			}
+		}
+		affected++
+		return nil
+	}
+
 	if deleteNeedsSelectEvaluation(del) {
-		matched, err = s.selectDistributedMutationCandidates(
+		matched, err := s.selectDistributedMutationCandidates(
 			ctx, snap, table, pkPointers, text, del.Pos,
 			del.Filter, del.OrderBy, del.Limit, args,
 		)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
+		for _, row := range matched {
+			if err := remove(row); err != nil {
+				return driver.Result{}, nil, err
+			}
+		}
 	} else {
-		candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointers, pkCols, del.Filter, args)
-		if candErr != nil {
-			return driver.Result{}, nil, candErr
-		}
-		if len(candidates) == 0 {
-			return driver.Result{}, nil, nil
-		}
 		dml, prepErr := query.PrepareParsedDML(text, parsed)
 		if prepErr != nil {
 			return driver.Result{}, nil, prepErr
 		}
 		defer dml.Release()
-		matched, err = filterDistributedCandidates(dml, candidates, args)
-		if err != nil {
+		if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, remove); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}
 
-	var (
-		affected      int64
-		returningDocs [][]byte
-		gidxWS        GlobalIndexWorkspace
-	)
-	wantReturning := parsed.ReturnsRows()
-	actions := constraints.HasDeleteTriggers()
-	if actions {
-		for _, row := range matched {
-			if _, err := constraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
-				return driver.Result{}, nil, err
-			}
-		}
-	}
-	deletedDocs := make([][]byte, 0, len(matched))
-	for _, row := range matched {
-		if len(globalIndexes) > 0 {
-			if gErr := s.stageGlobalIndexDelete(ctx, table, globalIndexes, row.doc, &gidxWS); gErr != nil {
-				return driver.Result{}, nil, gErr
-			}
-		}
-		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
-			return driver.Result{}, nil, wrapDistributedTxError(err)
-		}
-		deletedDocs = append(deletedDocs, row.doc)
-		if wantReturning {
-			returningDocs = append(returningDocs, row.doc)
-		}
-		affected++
-	}
 	if len(deletedDocs) > 0 {
 		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedDocs, 0); err != nil {
 			return driver.Result{}, nil, err
@@ -1895,43 +1856,6 @@ func (s *DistributedTxSession) tableShardedByPrimaryKey(snap *Snapshot, table st
 		return false
 	}
 	return slices.Equal(placement.Columns, pkPointers)
-}
-
-func (s *DistributedTxSession) selectDMLCandidates(
-	ctx context.Context,
-	snap *Snapshot,
-	table string,
-	pkPointers []string,
-	pkCols []string,
-	filter *sqlast.SelectStmt,
-	args []any,
-) ([]distributedCandidateRow, error) {
-	if filter != nil && !exprHasSubquery(filter.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
-		if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(filter.Where, pkCols, args); ok {
-			groupID, _, err := s.routeTableTuple(snap, table, scalars)
-			if err != nil {
-				return nil, err
-			}
-			key, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
-			if keyErr != nil {
-				return nil, keyErr
-			}
-			doc, found, err := s.txn.Read(ctx, groupID, key)
-			if err != nil {
-				return nil, wrapDistributedTxError(err)
-			}
-			if !found {
-				return nil, nil
-			}
-			return []distributedCandidateRow{{
-				groupID: groupID,
-				key:     key,
-				pk:      pkKey,
-				doc:     doc,
-			}}, nil
-		}
-	}
-	return s.scanTable(ctx, snap, table)
 }
 
 func filterDistributedCandidates(
@@ -2158,7 +2082,12 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			if fullText {
 				err = s.loadSearchCorpus(ctx, table, shards, col, execOpts)
 			} else {
-				rows, err = s.scanTable(ctx, snap, table)
+				// The general executor reads an in-memory table; pages go
+				// straight into it, with no second copy of the rows.
+				err = s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
+					_, putErr := col.Put(r.pk, r.doc)
+					return putErr
+				})
 			}
 			if err != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, err
