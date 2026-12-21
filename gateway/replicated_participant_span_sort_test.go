@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -25,38 +26,101 @@ func (s testReadSpans) Range(fn func(distributedtxn.ReadSpan) error) error {
 	return nil
 }
 
-// rangeCheckOracle builds the expected checks with every row in memory, the
-// way validation worked before it streamed.
-func rangeCheckOracle(relation uint16, owner distributedtxn.ID, spans []distributedtxn.ReadSpan, rows map[string][]byte) []distributedtxn.RangeCheck {
-	var checks []distributedtxn.RangeCheck
-	for _, span := range spans {
-		var keys []string
-		for k := range rows {
-			o := []byte(k)
-			if (span.After == nil || bytes.Compare(o, span.After) > 0) && (span.Through == nil || bytes.Compare(o, span.Through) <= 0) {
-				keys = append(keys, k)
-			}
+// collectRangeChecks streams spans through a packer of work rows per
+// command and returns the commands' checks, cloned.
+func collectRangeChecks(t *testing.T, s *ReplicatedShardParticipantStore, snap *Snapshot, g *replicatedParticipantGroup, reads *txnReadLog, spans testReadSpans, owner distributedtxn.ID, written func([]byte, observedKeySnapshot) bool, work int) [][]distributedtxn.RangeCheck {
+	t.Helper()
+	var commands [][]distributedtxn.RangeCheck
+	packer := newRangeCheckPacker(work, func(batch *rangeCheckBatch) error {
+		payload, err := batch.encode()
+		if err != nil {
+			return err
 		}
-		slices.Sort(keys)
+		it, err := distributedtxn.OpenRangeChecks(payload)
+		if err != nil {
+			return err
+		}
+		var checks []distributedtxn.RangeCheck
+		for it.Next() {
+			checks = append(checks, cloneRangeCheck(it.Check()))
+		}
+		commands = append(commands, checks)
+		return nil
+	})
+	if err := s.streamRangeChecks(snap, ReplicatedRoute{}, g, reads, spans, owner, written, packer); err != nil {
+		t.Fatal(err)
+	}
+	if err := packer.finish(); err != nil {
+		t.Fatal(err)
+	}
+	return commands
+}
+
+// verifyRangeCheckCommands checks commands against the rows a transaction
+// read: in each span, in order, the checks tile the span exactly and each
+// check's digest is that of the rows in its range; every command costs at
+// most work rows of apply work, and every command but the last is full
+// (within one row), so checks pack by work, not by count.
+func verifyRangeCheckCommands(t *testing.T, relation uint16, owner distributedtxn.ID, spans []distributedtxn.ReadSpan, rows map[string][]byte, commands [][]distributedtxn.RangeCheck, work int) {
+	t.Helper()
+	keys := make([]string, 0, len(rows))
+	for k := range rows {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var checks []distributedtxn.RangeCheck
+	for i, cmd := range commands {
+		cost := 0
+		for _, c := range cmd {
+			cost += 1 + int(c.Rows.Count)
+		}
+		if cost > work {
+			t.Fatalf("command %d costs %d rows of work, want at most %d", i, cost, work)
+		}
+		if i < len(commands)-1 && cost < work-1 {
+			t.Fatalf("command %d costs %d rows of work, want a full command of %d", i, cost, work)
+		}
+		checks = append(checks, cmd...)
+	}
+	next := 0
+	for _, span := range spans {
 		after := span.After
-		for start := 0; ; start += maxRangeCheckRows {
-			end := min(start+maxRangeCheckRows, len(keys))
-			c := distributedtxn.RangeCheck{Relation: relation, Owner: owner, After: after, Through: span.Through}
-			if end < len(keys) {
-				c.Through = []byte(keys[end-1])
+		for {
+			if next == len(checks) {
+				t.Fatalf("span (%q, %q] not covered", span.After, span.Through)
 			}
-			for _, k := range keys[start:end] {
+			c := checks[next]
+			next++
+			if c.Relation != relation || c.Owner != owner || !bytes.Equal(c.After, after) {
+				t.Fatalf("check %d = %+v, want relation %d owner %x after %q", next-1, c, relation, owner, after)
+			}
+			var want distributedtxn.RangeSum
+			lo, _ := slices.BinarySearch(keys, string(c.After))
+			for _, k := range keys[lo:] {
+				if !c.Contains([]byte(k)) {
+					if c.Through != nil && k > string(c.Through) {
+						break
+					}
+					continue
+				}
 				v := rows[k]
-				c.Rows.AddRow([]byte(k), uint64(len(v)), sha256.Sum256(v))
+				want.AddRow([]byte(k), uint64(len(v)), sha256.Sum256(v))
 			}
-			checks = append(checks, c)
-			if end == len(keys) {
+			if c.Rows != want {
+				t.Fatalf("check %d over (%q, %q] holds %d rows, want %d", next-1, c.After, c.Through, c.Rows.Count, want.Count)
+			}
+			if bytes.Equal(c.Through, span.Through) {
 				break
+			}
+			if span.Through != nil && (c.Through == nil || bytes.Compare(c.Through, span.Through) > 0) {
+				t.Fatalf("check %d ends at %q past its span's %q", next-1, c.Through, span.Through)
 			}
 			after = c.Through
 		}
 	}
-	return checks
+	if next != len(checks) {
+		t.Fatalf("%d checks, %d expected", len(checks), next)
+	}
 }
 
 func cloneRangeCheck(c distributedtxn.RangeCheck) distributedtxn.RangeCheck {
@@ -123,22 +187,8 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	owner := distributedtxn.ID{9}
 	isWritten := func(key []byte, _ observedKeySnapshot) bool { return written[string(key)] }
 
-	var got []distributedtxn.RangeCheck
-	if err := s.streamRangeChecks(snap, ReplicatedRoute{}, g, reads, spans, owner, isWritten, func(c distributedtxn.RangeCheck) error {
-		got = append(got, cloneRangeCheck(c))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	want := rangeCheckOracle(relation, owner, spans, rows)
-	if len(got) != len(want) {
-		t.Fatalf("%d checks, want %d", len(got), len(want))
-	}
-	for i := range want {
-		if !bytes.Equal(got[i].After, want[i].After) || !bytes.Equal(got[i].Through, want[i].Through) || got[i].Rows != want[i].Rows || got[i].Relation != want[i].Relation || got[i].Owner != want[i].Owner {
-			t.Fatalf("check %d = %+v, want %+v", i, got[i], want[i])
-		}
-	}
+	commands := collectRangeChecks(t, s, snap, g, reads, spans, owner, isWritten, rangeCheckCommandWork)
+	verifyRangeCheckCommands(t, relation, owner, spans, rows, commands, rangeCheckCommandWork)
 
 	// Memory: the in-span rows are about 100,000 * (order + digest) bytes;
 	// a build that keeps them allocates tens of megabytes.
@@ -146,10 +196,7 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	checks := 0
-	if err := s.streamRangeChecks(snap, ReplicatedRoute{}, g, reads, spans, owner, isWritten, func(distributedtxn.RangeCheck) error {
-		checks++
-		return nil
-	}); err != nil {
+	if err := s.streamRangeChecks(snap, ReplicatedRoute{}, g, reads, spans, owner, isWritten, countingRangeCheckSink{&checks}); err != nil {
 		t.Fatal(err)
 	}
 	runtime.ReadMemStats(&after)
@@ -158,4 +205,73 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	if limit := uint64(16 * spanRowSortRunBytes); allocated > limit {
 		t.Fatalf("range-check build allocated %d bytes, want at most %d (sixteen sort runs)", allocated, limit)
 	}
+}
+
+// countingRangeCheckSink counts checks and never cuts a span.
+type countingRangeCheckSink struct{ n *int }
+
+func (c countingRangeCheckSink) room() int { return math.MaxInt }
+
+func (c countingRangeCheckSink) emit(distributedtxn.RangeCheck, int) error {
+	*c.n++
+	return nil
+}
+
+// TestRangeChecksPackByWorkNotCount: 500 one-row spans and one span of
+// 40,000 rows pack into commands by apply work alone. The first command
+// carries all 500 small checks (more than the old 64 per command) and the
+// large span continues in it; a check holds far more than 1,024 rows; every
+// command is full; and the checks still tile the spans exactly.
+func TestRangeChecksPackByWorkNotCount(t *testing.T) {
+	const table = "accounts"
+	const relation = 7
+	s := &ReplicatedShardParticipantStore{scratchDir: t.TempDir()}
+	snap := &Snapshot{}
+	s.catalogIndex.Store(&replicatedParticipantCatalogIndex{
+		generation: snap.Generation(),
+		profiles: map[string]replicatedParticipantTableInfo{
+			table: {profile: ReplicatedTableProfile{Table: table, Relation: relation}},
+		},
+	})
+	g := &replicatedParticipantGroup{keyIdx: map[string]uint32{}}
+	reads := acquireTxnReadLog()
+	reads.scratchDir = s.scratchDir
+	defer releaseTxnReadLog(reads)
+	rows := map[string][]byte{}
+	var spans testReadSpans
+	prefix := EncodeDistributedTablePrefix(table)
+	for i := 0; i < 500; i++ {
+		// Disjoint, non-touching spans (a%04d0, a%04d1], one row each.
+		order := []byte(fmt.Sprintf("a%04d1", i))
+		rows[string(order)] = []byte{byte(i)}
+		reads.record(EncodeDistributedOrderedKey(table, order), true, rows[string(order)], replicatedKeyKindUnknown, 1)
+		spans = append(spans, distributedtxn.ReadSpan{Prefix: prefix, After: []byte(fmt.Sprintf("a%04d0", i)), Through: order})
+	}
+	for i := 0; i < 40_000; i++ {
+		order := []byte(fmt.Sprintf("b%06d", i))
+		rows[string(order)] = []byte(fmt.Sprintf("v%d", i))
+		reads.record(EncodeDistributedOrderedKey(table, order), true, rows[string(order)], replicatedKeyKindUnknown, 1)
+	}
+	spans = append(spans, distributedtxn.ReadSpan{Prefix: prefix, After: []byte("b")})
+	owner := distributedtxn.ID{3}
+	none := func([]byte, observedKeySnapshot) bool { return false }
+	commands := collectRangeChecks(t, s, snap, g, reads, spans, owner, none, rangeCheckCommandWork)
+	verifyRangeCheckCommands(t, relation, owner, spans, rows, commands, rangeCheckCommandWork)
+	if len(commands[0]) <= 500 {
+		t.Fatalf("first command carries %d checks, want the 500 small spans and the start of the large one", len(commands[0]))
+	}
+	largest := uint64(0)
+	for _, cmd := range commands {
+		for _, c := range cmd {
+			largest = max(largest, c.Rows.Count)
+		}
+	}
+	if largest <= 1024 {
+		t.Fatalf("largest check holds %d rows, want a check sized by the command, past 1,024", largest)
+	}
+	total := 500*2 + 1 + 40_000
+	if want := (total + rangeCheckCommandWork - 2) / (rangeCheckCommandWork - 1); len(commands) > want {
+		t.Fatalf("%d commands for %d rows of work, want at most %d", len(commands), total, want)
+	}
+	t.Logf("%d commands, first with %d checks, largest check %d rows", len(commands), len(commands[0]), largest)
 }

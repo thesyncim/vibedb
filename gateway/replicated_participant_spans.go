@@ -3,7 +3,9 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 
@@ -26,22 +28,101 @@ import (
 // the range whatever its commit timestamp: MarkReadSpan needs no timestamp
 // cache and only checks the context.
 //
-// A span splits into checks of at most maxRangeCheckRows expected rows, so
-// one check's apply work is bounded; checks are packed
-// distributedtxn.MaxRangeChecks to a command. In two-phase commit the
-// commands apply after the transaction's intents are staged, so the
-// intents order every concurrent writer of a key it writes and a later
-// command still validates a serializable point. A one-phase commit carries
-// all its checks in its single command, or hands off to two-phase commit.
+// Checks are paced into commands by apply work, not counted: a command's
+// checks may cost the shard rangeCheckCommandWork rows visited, a check
+// costing one (its seeks and the row past its range) plus its expected
+// rows, and a span is cut wherever a command fills. A span set of any size
+// therefore validates as a sequence of commands of predictable apply time,
+// with no limit on checks per command, rows per check or commands per
+// transaction. In two-phase commit the commands apply after the
+// transaction's intents are staged, so the intents order every concurrent
+// writer of a key it writes and a later command still validates a
+// serializable point. A one-phase commit carries all its checks in its
+// single command when they fit one command's work, or hands off to
+// two-phase commit.
 
 var (
 	_ distributedtxn.ReadSpanValidator        = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.SingleGroupSpanCommitter = (*ReplicatedShardParticipantStore)(nil)
 )
 
-// maxRangeCheckRows bounds the rows one range check expects, so one check
-// hashes at most this many rows plus the writer's own keys in its range.
-const maxRangeCheckRows = 1024
+// rangeCheckCommandWork is the apply work, in rows visited, that one
+// command's range checks may cost the shard. It paces validation into
+// commands of bounded apply time (about 16K row hashes); it limits nothing,
+// since any span set validates as a sequence of such commands.
+const rangeCheckCommandWork = 1 << 14
+
+// rangeCheckSink receives streamed checks. room is the work the current
+// command has left; it is at least 2 whenever a check opens, so an open
+// check can always take a row. emit hands over a check expecting rows rows;
+// its bounds are valid during the call only.
+type rangeCheckSink interface {
+	room() int
+	emit(check distributedtxn.RangeCheck, rows int) error
+}
+
+// rangeCheckPayloadRoom is the payload a packer fills before it flushes:
+// room for one more largest check and the longest count prefix always
+// remains below the payload bound.
+const rangeCheckPayloadRoom = distributedtxn.MaxRangeCheckPayloadBytes -
+	distributedtxn.MaxRangeCheckBytes - binary.MaxVarintLen64
+
+// rangeCheckPacker packs streamed checks into commands of at most work
+// rows of apply work and rangeCheckPayloadRoom payload bytes, calling flush
+// for each full command and once more from finish.
+type rangeCheckPacker struct {
+	work, left, bytes int
+	batch             rangeCheckBatch
+	flush             func(*rangeCheckBatch) error
+}
+
+func newRangeCheckPacker(work int, flush func(*rangeCheckBatch) error) *rangeCheckPacker {
+	return &rangeCheckPacker{work: max(work, 2), left: max(work, 2), flush: flush}
+}
+
+func (p *rangeCheckPacker) room() int { return p.left }
+
+func (p *rangeCheckPacker) emit(check distributedtxn.RangeCheck, rows int) error {
+	p.batch.add(check)
+	p.left -= 1 + rows
+	p.bytes += distributedtxn.RangeCheckBytes(check)
+	if p.left < 2 || p.bytes > rangeCheckPayloadRoom {
+		return p.send()
+	}
+	return nil
+}
+
+func (p *rangeCheckPacker) send() error {
+	if p.batch.len() == 0 {
+		return nil
+	}
+	err := p.flush(&p.batch)
+	p.batch.reset()
+	p.left, p.bytes = p.work, 0
+	return err
+}
+
+func (p *rangeCheckPacker) finish() error { return p.send() }
+
+// rangeCheckOnePhase gathers a one-phase commit's checks: never cut, and
+// stopped with errRangeChecksStop once they exceed one command's work or
+// payload, which hands the commit to two phases.
+type rangeCheckOnePhase struct {
+	work, bytes int
+	batch       rangeCheckBatch
+}
+
+func (p *rangeCheckOnePhase) room() int { return math.MaxInt }
+
+func (p *rangeCheckOnePhase) emit(check distributedtxn.RangeCheck, rows int) error {
+	p.work += 1 + rows
+	p.bytes += distributedtxn.RangeCheckBytes(check)
+	if p.work > rangeCheckCommandWork || p.bytes > rangeCheckPayloadRoom {
+		return errRangeChecksStop
+	}
+	p.batch.add(check)
+	return nil
+}
 
 // MarkReadSpan implements distributedtxn.ReadSpanValidator. Range checks
 // compare row state, so a write into the span after the scan fails
@@ -91,15 +172,13 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 	// validated counts commands already applied, so a refresh retry
 	// rebuilds the same check sequence and resumes after them.
 	validated := 0
-	var batch rangeCheckBatch
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
 			return routeErr
 		}
 		command := 0
-		send := func() error {
-			defer batch.reset()
+		packer := newRangeCheckPacker(rangeCheckCommandWork, func(batch *rangeCheckBatch) error {
 			if command++; command <= validated {
 				return nil
 			}
@@ -117,17 +196,10 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 			}
 			validated++
 			return nil
-		}
-		batch.reset()
-		err := s.streamRangeChecks(snap, route, g, reads, spans, owner, written, func(check distributedtxn.RangeCheck) error {
-			batch.add(check)
-			if batch.len() == distributedtxn.MaxRangeChecks {
-				return send()
-			}
-			return nil
 		})
-		if err == nil && batch.len() != 0 {
-			err = send()
+		err := s.streamRangeChecks(snap, route, g, reads, spans, owner, written, packer)
+		if err == nil {
+			err = packer.finish()
 		}
 		switch {
 		case err == nil:
@@ -213,8 +285,7 @@ var errRangeChecksStop = errors.New("gateway: stop range checks")
 // streamRangeChecks turns spans into range checks and hands them to emit in
 // a deterministic order: spans by (table, lower bound), each span's
 // observed present rows, except the keys written reports, in key order,
-// cut into checks of at most maxRangeCheckRows rows. A check's bounds are
-// valid during emit only.
+// cut wherever the sink's current command fills (rangeCheckSink).
 //
 // Memory is bounded whatever the spans hold: the read log is visited once
 // and each in-span row goes to a sorter that keeps one run of
@@ -230,7 +301,7 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 	spans distributedtxn.ReadSpanSet,
 	owner distributedtxn.ID,
 	written func(key []byte, obs observedKeySnapshot) bool,
-	emit func(distributedtxn.RangeCheck) error,
+	sink rangeCheckSink,
 ) error {
 	if err := reads.err(); err != nil {
 		return err
@@ -363,7 +434,7 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		for span < to {
 			if span >= 0 {
 				check.Through = bounds[span].through
-				if err := emit(check); err != nil {
+				if err := sink.emit(check, rows); err != nil {
 					return err
 				}
 			}
@@ -378,9 +449,9 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		if err := advance(int(r.span)); err != nil {
 			return err
 		}
-		if rows == maxRangeCheckRows {
+		if 2+rows > sink.room() {
 			check.Through = last
-			if err := emit(check); err != nil {
+			if err := sink.emit(check, rows); err != nil {
 				return err
 			}
 			low = append(low[:0], last...)
@@ -402,7 +473,7 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		return nil
 	}
 	check.Through = bounds[span].through
-	return emit(check)
+	return sink.emit(check, rows)
 }
 
 func boolCompare(a, b bool) int {

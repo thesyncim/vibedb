@@ -255,3 +255,22 @@ func TestRangeChecksCodecRoundTripAndOrderIndependence(t *testing.T) {
 		t.Fatal("inverted range encoded")
 	}
 }
+
+// TestRangeChecksOneCommandCarriesManyChecks: one check-only command carries
+// 300 checks, far past the former 64 per command; it applies when every
+// range is unchanged and conflicts when one of them, the last, is not.
+func TestRangeChecksOneCommandCarriesManyChecks(t *testing.T) {
+	owner := transactionCodecID(231)
+	f := newRangeCheckFixture(t)
+	checks := make([]distributedtxn.RangeCheck, 300)
+	for i := range checks {
+		checks[i] = f.expect(owner, "rc-1", "rc-5")
+	}
+	if code := f.apply(t, owner, checks, nil); code != ResultApplied {
+		t.Fatalf("300 unchanged checks: code %d, want applied", code)
+	}
+	checks[len(checks)-1] = f.expect(owner, "rc-1", "rc-5", "rc-3")
+	if code := f.apply(t, owner, checks, nil); code != ResultIndexConflict {
+		t.Fatalf("300 checks with a stale last one: code %d, want index conflict", code)
+	}
+}

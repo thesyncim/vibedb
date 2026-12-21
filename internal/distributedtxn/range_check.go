@@ -48,19 +48,33 @@ type RangeSum struct {
 }
 
 const (
-	// MaxRangeChecks bounds the range checks of one command; a larger span
-	// set validates as a sequence of commands.
-	MaxRangeChecks = 64
 	// MaxRangeCheckKeyBytes bounds one range bound, the relation key bound.
 	MaxRangeCheckKeyBytes = 256
 	rangeCheckFixedBytes  = 2 + 1 + 2 + 2 + 16 + 8 + 32
-	// MaxRangeCheckPayloadBytes bounds the control payload of a command's
-	// range checks.
-	MaxRangeCheckPayloadBytes = 2 + MaxRangeChecks*(rangeCheckFixedBytes+2*MaxRangeCheckKeyBytes)
+	// MaxRangeCheckPayloadBytes is the control payload a single-target
+	// apply can always give its range checks: the transaction control body
+	// bound less the fixed header, a full intent-scope set and the
+	// checksum. A payload holds any number of checks up to it; a larger
+	// set validates as a sequence of commands.
+	MaxRangeCheckPayloadBytes = MaxReplicatedCommandBytes - replicatedCommandHeaderBytes -
+		MaxIntentScopes*8 - replicatedCommandChecksumBytes
+	// MaxRangeCheckBytes is the largest encoding of one check.
+	MaxRangeCheckBytes = rangeCheckFixedBytes + 2*MaxRangeCheckKeyBytes
 
 	rangeCheckOpenAfter   = 1
 	rangeCheckOpenThrough = 2
 )
+
+// RangeCheckBytes is the encoded size of c inside a payload.
+func RangeCheckBytes(c RangeCheck) int {
+	return rangeCheckFixedBytes + len(c.After) + len(c.Through)
+}
+
+// RangeCheckCountBytes is the size of the count prefix of n checks.
+func RangeCheckCountBytes(n int) int {
+	var buf [binary.MaxVarintLen64]byte
+	return binary.PutUvarint(buf[:], uint64(n))
+}
 
 const rangeRowDomainText = "vibedb/range-check/row\x00"
 
@@ -115,10 +129,10 @@ func rangeCheckValid(c RangeCheck) bool {
 
 // AppendRangeChecks appends the canonical payload of checks.
 func AppendRangeChecks(dst []byte, checks []RangeCheck) ([]byte, error) {
-	if len(checks) == 0 || len(checks) > MaxRangeChecks {
+	if len(checks) == 0 {
 		return dst, ErrCorrupt
 	}
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(checks)))
+	dst = binary.AppendUvarint(dst, uint64(len(checks)))
 	for _, c := range checks {
 		if !rangeCheckValid(c) {
 			return dst, ErrCorrupt
@@ -152,24 +166,25 @@ type RangeCheckIterator struct {
 	err  error
 }
 
-// OpenRangeChecks validates payload and returns an iterator over it.
+// OpenRangeChecks validates payload and returns an iterator over it. The
+// count prefix is a canonical (minimal) uvarint.
 func OpenRangeChecks(payload []byte) (RangeCheckIterator, error) {
-	it := RangeCheckIterator{src: payload}
-	if len(payload) < 2 || len(payload) > MaxRangeCheckPayloadBytes {
+	if len(payload) < 1+rangeCheckFixedBytes || len(payload) > MaxRangeCheckPayloadBytes {
 		return RangeCheckIterator{}, ErrCorrupt
 	}
-	n := int(binary.LittleEndian.Uint16(payload))
-	if n == 0 || n > MaxRangeChecks {
+	count, size := binary.Uvarint(payload)
+	if size <= 0 || count == 0 || size != RangeCheckCountBytes(int(min(count, 1<<62))) ||
+		count > uint64(len(payload)-size)/rangeCheckFixedBytes {
 		return RangeCheckIterator{}, ErrCorrupt
 	}
-	probe := RangeCheckIterator{src: payload[2:], left: n}
+	n := int(count)
+	probe := RangeCheckIterator{src: payload[size:], left: n}
 	for probe.Next() {
 	}
-	if probe.err != nil || len(probe.src) != 0 {
+	if probe.err != nil || probe.left != 0 || len(probe.src) != 0 {
 		return RangeCheckIterator{}, ErrCorrupt
 	}
-	it.src, it.left = payload[2:], n
-	return it, nil
+	return RangeCheckIterator{src: payload[size:], left: n}, nil
 }
 
 // Count is the number of checks left.
