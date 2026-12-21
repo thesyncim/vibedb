@@ -226,13 +226,29 @@ func TestCheckpointGroupCreateMemberIndexCrashSweep(t *testing.T) {
 	}
 	crashAfter := t.TempDir()
 	copyDirFiles(t, dir, crashAfter)
+	// (c) After a checkpoint that made the publication durable, with more
+	// applies on top: the index is present and exact at the image's cut.
+	if err := group.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 40; round++ {
+		if err := w.apply((round*211)%rows, 64, func(row int) string { return fmt.Sprintf("y%d", row%3) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	crashCheckpointed := t.TempDir()
+	copyDirFiles(t, dir, crashCheckpointed)
 	cleanup()
 
 	for _, image := range []struct {
-		name     string
-		dir      string
-		mayIndex bool
-	}{{"mid-build", crashMid, false}, {"after-publish", crashAfter, true}} {
+		name                string
+		dir                 string
+		mayIndex, mustIndex bool
+	}{
+		{"mid-build", crashMid, false, false},
+		{"after-publish", crashAfter, true, false},
+		{"after-checkpoint", crashCheckpointed, true, true},
+	} {
 		_, reopened, _, reopenedGroup, cleanupImage := reopenWALBackedTestGroup(t, image.dir, 1<<20)
 		applied := reopenedGroup.AppliedIndex()
 		check := newMemberIndexWorkload(t, nil, reopened, reopenedGroup)
@@ -248,6 +264,9 @@ func TestCheckpointGroupCreateMemberIndexCrashSweep(t *testing.T) {
 		t.Logf("%s image: applied %d (published at %d), index present %v", image.name, applied, published, present)
 		if present && (!image.mayIndex || applied < published) {
 			t.Fatalf("%s image at applied %d has the index", image.name, applied)
+		}
+		if !present && image.mustIndex {
+			t.Fatalf("%s image at applied %d lost the checkpointed index", image.name, applied)
 		}
 		if present {
 			check.verify(reopened, "by_group")
