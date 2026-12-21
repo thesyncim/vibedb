@@ -117,9 +117,6 @@ func newEventTriggers(owner *stmt, meta *tableMeta, events ...ast.TriggerEvent) 
 			}
 		}
 	}
-	if owner.mergeAction {
-		d.beforeStatement, d.afterStatement = false, false
-	}
 	return d
 }
 
@@ -283,9 +280,6 @@ func (c *conn) durableDependencies(deps []physicalDependency) []physicalDependen
 // selected no rows on a durable table: PostgreSQL fires them for every
 // statement. It runs in the open transaction or in its own.
 func (c *conn) fireStatementTriggersAlone(ctx context.Context, s *stmt, table string, event ast.TriggerEvent) (err error) {
-	if s.mergeAction {
-		return nil
-	}
 	if err := rlockContext(ctx, &c.db.mu); err != nil {
 		return err
 	}
