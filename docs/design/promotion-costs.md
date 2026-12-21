@@ -255,6 +255,36 @@ The benchmark updates one small row and syncs both copies. Go rounds
 allocations per operation down to an integer. The remaining bytes show
 that some updates still incur heap traffic. The timing ranges overlap.
 
+### Reusing columnar publication state
+
+A synchronous single-table columnar update can publish the synced journal
+generation in one of two reusable slots. Direct readers pin an epoch before
+reading the slot. The writer checks for active epochs and snapshot leases
+under the publication gate. While readers are active it allocates immutable
+states from the usual slab. Physical checkpoints still publish their own
+roots through the durability queue.
+
+| Prepared TLS stream | Before (8e066b802) | With slot reuse and borrowed selections |
+| --- | ---: | ---: |
+| Heap per update | 312 B | 29 B |
+| Time per update | 12.41 ms | 12.52 ms |
+| WAL per update | 675.6 B | 675.6 B |
+
+Medians of three runs per build on an Apple M4 Max with
+`BenchmarkColumnarPreparedStream -cpu=2 -benchtime=500x -benchmem`.
+Each run updates one row on an established loopback TLS stream without
+a concurrent snapshot. Times overlapped across runs. Pool misses and
+buffer growth can still allocate even when Go reports zero allocs/op.
+
+### Cold columnar batches
+
+`BenchmarkColdColumnarBatch` measures a pool miss before a schema or any
+rows are loaded. On the same machine it fell from 8,304 B and two
+allocations to 112 B and one allocation. A full scan or point lookup
+no longer reserves 4,096 selection indices. Operators that select rows
+lend the batch their own vector. Clearing the selection, resetting the
+batch or decoding another stripe releases that reference.
+
 ### Cold columnar table creation
 
 Opening a table no longer allocates the 2,048-entry row overlay directory
