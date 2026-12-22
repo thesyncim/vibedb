@@ -203,7 +203,7 @@ func (s *Statement) buildWindow(w *statementWindow, args []any) error {
 		if ordinal < 0 || ordinal >= len(w.ordinalSpec) {
 			return fmt.Errorf("query: window ORDER BY path has no input column")
 		}
-		direction := sqlOrderDirection(term.Desc, windowNullPlacement(term.Desc, term.Nulls))
+		direction := sqlOrderDirection(term.Desc, term.Nulls)
 		s.q.orderBy = append(s.q.orderBy, orderSpec{
 			path: w.ordinalSpec[ordinal], dir: direction,
 		})
@@ -306,10 +306,8 @@ func (s *Statement) buildGroupBy() error {
 
 // buildOrderBy lowers ORDER BY.
 //
-// The engine orders nulls first ascending and last descending, which SQL
-// leaves implementation-defined and PostgreSQL answers the other way round for
-// ASC. Explicit NULLS FIRST/LAST overrides that historical default through the
-// shared ordered-scalar comparator in each in-memory and spill sort path.
+// NULL sorts last ascending and first descending, as in PostgreSQL. NULLS FIRST
+// and NULLS LAST override that in every sort path through Direction.
 func (s *Statement) buildOrderBy() error {
 	if scalar := s.scalarStatement(); scalar != nil && scalar.ordered != nil {
 		return nil

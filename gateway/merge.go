@@ -52,13 +52,22 @@ var ErrMergeSchema = errors.New("gateway: shard result schemas do not match")
 // state. The gateway fails closed rather than treating partial states as rows.
 var ErrMergeAggregate = errors.New("gateway: shard aggregate states cannot be merged")
 
+// nullsFirst reports whether NULL sorts before other values: by default first
+// in DESC and last in ASC, as PostgreSQL does.
+func (k OrderKey) nullsFirst() bool {
+	if k.Nulls == sqlast.WindowNullsDefault {
+		return k.Desc
+	}
+	return k.Nulls == sqlast.WindowNullsFirst
+}
+
 // compareOrderedCells returns the sign of a - b under one sort key.
 func compareOrderedCells(a, b *queryengine.Cell, order OrderKey) int {
-	if order.Nulls != sqlast.WindowNullsDefault && (a.IsNull() || b.IsNull()) {
+	if a.IsNull() || b.IsNull() {
 		if a.IsNull() == b.IsNull() {
 			return 0
 		}
-		if a.IsNull() == (order.Nulls == sqlast.WindowNullsFirst) {
+		if a.IsNull() == order.nullsFirst() {
 			return -1
 		}
 		return 1

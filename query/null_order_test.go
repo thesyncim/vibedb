@@ -37,7 +37,7 @@ func TestNullOrderingFileSpillAndGroups(t *testing.T) {
 	}
 	defer snapshot.Close()
 	segment := mustSegment(t, docs...)
-	for _, direction := range []Direction{AscNullsLast, DescNullsFirst} {
+	for _, direction := range []Direction{Asc, Desc, AscNullsFirst, DescNullsLast} {
 		for _, grouped := range []bool{false, true} {
 			q := Select(Path("id"), Path("n")).OrderBy("n", direction).OrderBy("id", Asc)
 			if grouped {
@@ -56,7 +56,7 @@ func TestNullOrderingFileSpillAndGroups(t *testing.T) {
 			}
 			first := want.Columns[1].Cells[0].Kind() == TypeNull
 			last := want.Columns[1].Cells[len(docs)-1].Kind() == TypeNull
-			if first != (direction == DescNullsFirst) || last != (direction == AscNullsLast) {
+			if first != direction.nullsFirst() || last == direction.nullsFirst() {
 				t.Fatalf("wrong null boundaries: %v/%v", first, last)
 			}
 			if e.Stats.SpillRuns == 0 {

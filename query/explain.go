@@ -339,13 +339,13 @@ func (p *plan) explainJSONAnalysis(
 			continue
 		}
 		direction := "ASC"
-		if order.dir == Desc || order.dir == DescNullsFirst {
+		if order.dir.descending() {
 			direction = "DESC"
 		}
-		if order.dir == AscNullsLast {
+		if order.dir == DescNullsLast {
 			direction += " NULLS LAST"
 		}
-		if order.dir == DescNullsFirst {
+		if order.dir == AscNullsFirst {
 			direction += " NULLS FIRST"
 		}
 		plan.OrderBy = append(plan.OrderBy,

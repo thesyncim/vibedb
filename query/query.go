@@ -73,14 +73,14 @@ import (
 type Direction uint8
 
 const (
-	// Asc sorts ascending, nulls first.
+	// Asc sorts ascending, nulls last, as PostgreSQL does.
 	Asc Direction = iota
-	// Desc sorts descending, nulls last.
+	// Desc sorts descending, nulls first, as PostgreSQL does.
 	Desc
-	// AscNullsLast sorts ascending with nulls after non-null values.
-	AscNullsLast
-	// DescNullsFirst sorts descending with nulls before non-null values.
-	DescNullsFirst
+	// AscNullsFirst sorts ascending with nulls before other values.
+	AscNullsFirst
+	// DescNullsLast sorts descending with nulls after other values.
+	DescNullsLast
 )
 
 // A Query is a compiled, reusable query plan built by Select and the chaining

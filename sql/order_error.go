@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -61,4 +62,52 @@ func newInvalidOrderPositionError(
 		Position:   strings.Clone(position),
 		Outputs:    outputs,
 	}
+}
+
+// numberContinues reports whether the number at the current token is the
+// first operand of an expression, so that ORDER BY 1 - a is not a position.
+func (p *Parser) numberContinues() bool {
+	peek := p.lx
+	next := peek.next()
+	switch next.kind {
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe:
+		return true
+	}
+	return scalarContinues(next)
+}
+
+// orderConstant returns the spelling of an ORDER BY term that is a constant.
+// Only an integer can be valid; text is empty for the other types.
+func orderConstant(e *ScalarExpr) (text string, constant bool) {
+	sign := ""
+	if e.Kind == ScalarUnary && e.Op == ScalarNegative && e.Left != nil &&
+		e.Left.Kind == ScalarLiteral && e.Left.Value.Kind == OperandNumber {
+		e, sign = e.Left, "-"
+	}
+	switch {
+	case e.Kind == ScalarNull:
+		return "", true
+	case e.Kind != ScalarLiteral || e.Value.Kind == OperandParam || e.Value.Type != 0:
+		return "", false
+	case e.Value.Kind == OperandNumber:
+		return sign + e.Value.Text, true
+	}
+	return "", true
+}
+
+// orderPosition resolves a constant ORDER BY term to a 1-based output. An
+// integer is a position, and no other constant is accepted, as in PostgreSQL.
+func orderPosition(src string, pos int, text string, outputs int, deferred bool) (int, error) {
+	n, err := strconv.ParseInt(text, 10, 32)
+	if err != nil {
+		e := parseErrorAt(src, pos, "non-integer constant in ORDER BY")
+		return 0, &e
+	}
+	if n > 0 && deferred {
+		return 0, newFeatureNotSupportedError(src, pos, "ORDER BY output positions cannot bind a wildcard whose expanded SELECT-list width is known only at prepare time")
+	}
+	if n <= 0 || n > int64(outputs) {
+		return 0, newInvalidOrderPositionError(src, pos, text, outputs)
+	}
+	return int(n), nil
 }

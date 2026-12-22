@@ -174,8 +174,8 @@ func TestOrderByOutputPositionsAndBounds(t *testing.T) {
 		`SELECT a FROM docs ORDER BY -1`,
 		`SELECT a FROM docs ORDER BY 0`,
 		`SELECT a FROM docs ORDER BY 2`,
-		`SELECT a FROM docs ORDER BY 1.0`,
-		`SELECT a FROM docs ORDER BY 999999999999999999999999999`,
+		`SELECT a FROM docs ORDER BY (2)`,
+		`SELECT a FROM docs ORDER BY -(1)`,
 	} {
 		_, err := Parse(source)
 		var invalid *InvalidOrderPositionError
@@ -209,11 +209,25 @@ func TestOrderByOutputPositionsAndBounds(t *testing.T) {
 	if !errors.As(err, &invalidWildcard) {
 		t.Fatalf("invalid wildcard ordinal precedence = %T %v", err, err)
 	}
-	_, err = Parse(`SELECT a FROM docs ORDER BY 1 + 0`)
-	var unsupportedExpression *FeatureNotSupportedError
-	if !errors.As(err, &unsupportedExpression) ||
-		!strings.Contains(unsupportedExpression.Msg, "must stand alone") {
-		t.Fatalf("numeric ORDER expression error = %T %v", err, err)
+	for _, term := range []string{`1.0`, `999999999999999999999999999`, `'x'`, `('1')`, `NULL`, `TRUE`} {
+		_, err = Parse(`SELECT a FROM docs ORDER BY ` + term)
+		if err == nil || !strings.Contains(err.Error(), "non-integer constant in ORDER BY") {
+			t.Fatalf("ORDER BY %s = %v", term, err)
+		}
+	}
+	for _, term := range []string{`(1)`, `((1)) DESC`} {
+		statement, err := Parse(`SELECT a FROM docs ORDER BY ` + term)
+		if err != nil || statement.OrderBy[0].Output != 1 {
+			t.Fatalf("ORDER BY %s = %+v, %v", term, statement, err)
+		}
+	}
+	for _, term := range []string{`1 + 0`, `1 - a DESC`, `1 -1`, `-1 * a`, `- 1 * a`, `0 + a`, `1::int`, `NULL::int`, `1 = a`} {
+		for _, columns := range []string{`a`, `*`} {
+			statement, err := Parse(`SELECT ` + columns + ` FROM docs ORDER BY ` + term)
+			if err != nil || statement.OrderBy[0].Output != 0 || statement.OrderBy[0].Scalar == nil {
+				t.Fatalf("SELECT %s ORDER BY %s = %+v, %v", columns, term, statement, err)
+			}
+		}
 	}
 }
 

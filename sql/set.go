@@ -1022,88 +1022,8 @@ func (s *setExpressionParser) parseOrderTerm(
 	first *SelectStmt,
 ) (SetOrderTerm, error) {
 	term := SetOrderTerm{Pos: s.tok.pos}
-	if s.tok.kind == tokMinus {
-		s.advance()
-		if s.tok.kind == tokNumber {
-			return term, newInvalidOrderPositionError(
-				s.owner.lx.src, term.Pos, "-"+s.tok.text, len(first.Columns),
-			)
-		}
-		return term, newFeatureNotSupportedError(
-			s.owner.lx.src, term.Pos,
-			"computed scalar expressions in set ORDER BY are not supported",
-		)
-	}
-	if s.tok.kind == tokNumber {
-		text := s.tok.text
-		position, err := strconv.ParseUint(text, 10, 63)
-		if err != nil || position == 0 {
-			return term, newInvalidOrderPositionError(
-				s.owner.lx.src, term.Pos, text, len(first.Columns),
-			)
-		}
-		for i := range first.Columns {
-			if path := first.Columns[i].Path; path != nil && len(path.Segments) == 0 {
-				return term, newFeatureNotSupportedError(
-					s.owner.lx.src, term.Pos,
-					"set ORDER BY output positions cannot bind a wildcard whose expanded result width is known only at prepare time",
-				)
-			}
-		}
-		if position > uint64(len(first.Columns)) {
-			return term, newInvalidOrderPositionError(
-				s.owner.lx.src, term.Pos, text, len(first.Columns),
-			)
-		}
-		term.Output = int(position)
-		s.advance()
-		if scalarContinues(s.tok) {
-			return term, newFeatureNotSupportedError(
-				s.owner.lx.src, s.tok.pos,
-				"computed scalar expressions in set ORDER BY are not supported; a numeric position must stand alone",
-			)
-		}
-	} else {
-		if s.tok.kind != tokIdent && s.tok.kind != tokQuotedIdent {
-			return term, s.errHere("expected a first-operand output name in set ORDER BY")
-		}
-		if s.tok.kind == tokIdent && reserved(s.tok.kw) {
-			return term, s.errHere("expected an output name; quote a reserved word")
-		}
-		name := s.owner.internToken(s.tok)
-		s.advance()
-		if s.tok.kind == tokDot || s.tok.kind == tokLBracket {
-			return term, s.errHere(
-				"set ORDER BY is scoped to completed output names, not operand input paths; alias the first operand output and order by that alias",
-			)
-		}
-		match := -1
-		deferredOutput := false
-		for column := range first.Columns {
-			candidate, deferred := s.outputName(first, &first.Columns[column])
-			if deferred {
-				deferredOutput = true
-				continue
-			}
-			if candidate != name {
-				continue
-			}
-			if match >= 0 {
-				return term, s.owner.errfAt(
-					term.Pos, "set ORDER BY output name %q is ambiguous; give the first operand unique aliases", name,
-				)
-			}
-			match = column
-		}
-		if match < 0 && !deferredOutput {
-			return term, s.owner.errfAt(
-				term.Pos, "set ORDER BY name %q is not an output of the syntactic first operand", name,
-			)
-		}
-		term.Name = name
-		if !deferredOutput {
-			term.Output = match + 1
-		}
+	if err := s.parseOrderKey(first, &term); err != nil {
+		return term, err
 	}
 	if s.tok.kind == tokIdent && s.tok.kw == kwAsc {
 		s.advance()
@@ -1126,6 +1046,114 @@ func (s *setExpressionParser) parseOrderTerm(
 		return term, s.errHere("COLLATE is not supported: strings compare by decoded content")
 	}
 	return term, nil
+}
+
+// parseOrderKey accepts an output position or an output name, also in
+// parentheses. As in PostgreSQL, a set operation can't sort by an expression.
+func (s *setExpressionParser) parseOrderKey(first *SelectStmt, term *SetOrderTerm) error {
+	src, tok := s.owner.lx.src, s.tok
+	expression := func() error {
+		return newFeatureNotSupportedError(src, term.Pos,
+			"invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names can be used, not expressions or functions")
+	}
+	switch {
+	case tok.kind == tokLParen:
+		s.advance()
+		if err := s.parseOrderKey(first, term); err != nil {
+			return err
+		}
+		if s.tok.kind != tokRParen {
+			return expression()
+		}
+		s.advance()
+		if s.orderKeyContinues() {
+			return expression()
+		}
+		return nil
+	case tok.kind == tokMinus:
+		s.advance()
+		if s.tok.kind != tokNumber {
+			return expression()
+		}
+		number := s.tok.text
+		s.advance()
+		if s.orderKeyContinues() {
+			return expression()
+		}
+		return newInvalidOrderPositionError(src, term.Pos, "-"+number, len(first.Columns))
+	case tok.kind == tokPlus, tok.kind == tokIdent && (tok.kw == kwCase || tok.kw == kwCast || tok.kw == kwNot):
+		return expression()
+	case tok.kind == tokNumber, tok.kind == tokString,
+		tok.kind == tokIdent && (tok.kw == kwNull || tok.kw == kwTrue || tok.kw == kwFalse):
+		s.advance()
+		if s.orderKeyContinues() {
+			return expression()
+		}
+		text := ""
+		if tok.kind == tokNumber {
+			text = tok.text
+		}
+		deferred := false
+		for i := range first.Columns {
+			_, wildcard := s.outputName(first, &first.Columns[i])
+			deferred = deferred || wildcard
+		}
+		var err error
+		term.Output, err = orderPosition(src, term.Pos, text, len(first.Columns), deferred)
+		return err
+	case tok.kind != tokIdent && tok.kind != tokQuotedIdent:
+		return s.errHere("expected a first-operand output name in set ORDER BY")
+	case tok.kind == tokIdent && reserved(tok.kw):
+		return s.errHere("expected an output name; quote a reserved word")
+	}
+	name := s.owner.internToken(tok)
+	s.advance()
+	if s.tok.kind == tokDot {
+		return newMissingFromEntryError(src, tok.pos, name)
+	}
+	if s.orderKeyContinues() {
+		return expression()
+	}
+	match := -1
+	deferredOutput := false
+	for column := range first.Columns {
+		candidate, deferred := s.outputName(first, &first.Columns[column])
+		if deferred {
+			deferredOutput = true
+			continue
+		}
+		if candidate != name {
+			continue
+		}
+		if match >= 0 {
+			return newAmbiguousOutputError(src, tok.pos, name)
+		}
+		match = column
+	}
+	if match < 0 && !deferredOutput {
+		return newUndefinedColumnError(src, tok.pos, "", name)
+	}
+	term.Name = name
+	if !deferredOutput {
+		term.Output = match + 1
+	}
+	return nil
+}
+
+// orderKeyContinues reports whether the token after a key makes it the first
+// operand of an expression.
+func (s *setExpressionParser) orderKeyContinues() bool {
+	switch s.tok.kind {
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokLParen:
+		return true
+	case tokIdent:
+		switch s.tok.kw {
+		case kwIs, kwIn, kwBetween, kwLike, kwNot, kwAnd, kwOr:
+			return true
+		}
+		return false
+	}
+	return scalarContinues(s.tok)
 }
 
 func (s *setExpressionParser) parseRowCount(clause string) (*Operand, error) {

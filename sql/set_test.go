@@ -158,13 +158,16 @@ func TestSetExpressionOrderByOutputPositions(t *testing.T) {
 		`SELECT a FROM one UNION ALL SELECT b FROM two ORDER BY -1`,
 		`SELECT a FROM one UNION ALL SELECT b FROM two ORDER BY 0`,
 		`SELECT a FROM one UNION ALL SELECT b FROM two ORDER BY 2`,
-		`SELECT a FROM one UNION ALL SELECT b FROM two ORDER BY 1.5`,
 	} {
 		_, err := Parse(source)
 		var invalid *InvalidOrderPositionError
 		if !errors.As(err, &invalid) || invalid.Outputs != 1 {
 			t.Fatalf("%q error = %T %+v", source, err, err)
 		}
+	}
+	if _, err := Parse(`SELECT a FROM one UNION ALL SELECT b FROM two ORDER BY 1.5`); err == nil ||
+		!strings.Contains(err.Error(), "non-integer constant in ORDER BY") {
+		t.Fatalf("ORDER BY 1.5 = %v", err)
 	}
 	var unsupported *FeatureNotSupportedError
 	for _, source := range []string{
@@ -181,9 +184,36 @@ func TestSetExpressionOrderByOutputPositions(t *testing.T) {
 	if !errors.As(err, &invalidWildcard) {
 		t.Fatalf("invalid deferred set ordinal precedence = %T %v", err, err)
 	}
-	_, err = Parse(`SELECT a FROM one UNION ALL SELECT b FROM two ORDER BY 1 + 0`)
-	if !errors.As(err, &unsupported) || !strings.Contains(unsupported.Msg, "must stand alone") {
-		t.Fatalf("set numeric ORDER expression error = %T %v", err, err)
+	const union = `SELECT a, b, b FROM one UNION ALL SELECT c, d, e FROM two ORDER BY `
+	for _, term := range []string{
+		`1 + 0`, `5 + 1`, `a + 1`, `-a`, `lower(a)`, `((a) + 1)`, `(a) + 1`, `a::text`, `a = 1`, `a IS NULL`, `CASE WHEN a = 1 THEN 1 END`,
+	} {
+		if _, err = Parse(union + term); !errors.As(err, &unsupported) || !strings.Contains(unsupported.Msg, "not expressions or functions") {
+			t.Fatalf("set ORDER BY %s = %T %v", term, err, err)
+		}
+	}
+	for _, term := range []string{`(a) DESC`, `((1)) DESC`, `(1) DESC NULLS LAST`} {
+		statement, err := Parse(union + term)
+		if err != nil || statement.Set.Tail.OrderBy[0].Output != 1 || !statement.Set.Tail.OrderBy[0].Desc {
+			t.Fatalf("set ORDER BY %s = %v", term, err)
+		}
+	}
+	for _, term := range []string{`'x'`, `NULL`, `TRUE`} {
+		if _, err = Parse(union + term); err == nil || !strings.Contains(err.Error(), "non-integer constant in ORDER BY") {
+			t.Fatalf("set ORDER BY %s = %v", term, err)
+		}
+	}
+	var undefined *UndefinedColumnError
+	if _, err = Parse(union + `c`); !errors.As(err, &undefined) {
+		t.Fatalf("set ORDER BY an unknown name = %T %v", err, err)
+	}
+	var ambiguous *AmbiguousOutputError
+	if _, err = Parse(union + `b`); !errors.As(err, &ambiguous) {
+		t.Fatalf("set ORDER BY an ambiguous name = %T %v", err, err)
+	}
+	var missing *MissingFromEntryError
+	if _, err = Parse(union + `one.a`); !errors.As(err, &missing) {
+		t.Fatalf("set ORDER BY a table column = %T %v", err, err)
 	}
 }
 
@@ -281,7 +311,7 @@ func TestSetExpressionMalformedAndUnsupportedDiagnosticsAreTypedAndPositioned(t 
 		{"with values root", `WITH c AS (SELECT id FROM one) VALUES (1)`, "VALUES", "lexical execution owner", true},
 		{"with table root", `WITH c AS (SELECT id FROM one) TABLE c`, "TABLE", "lexical execution owner", true},
 		{"arity mismatch", `SELECT a, b FROM one INTERSECT SELECT c FROM two`, "INTERSECT", "2 and 1", false},
-		{"unknown final output", `SELECT id FROM one UNION SELECT id FROM two ORDER BY missing`, "missing", "not an output", false},
+		{"unknown final output", `SELECT id FROM one UNION SELECT id FROM two ORDER BY missing`, "missing", `column "missing" does not exist`, false},
 		{"operand local tail", `SELECT id FROM one ORDER BY id UNION SELECT id FROM two`, "ORDER", "operand-local", false},
 		{"unclosed group", `(SELECT id FROM one UNION SELECT id FROM two`, "", "expected ')'", false},
 	}
