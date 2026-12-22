@@ -1408,6 +1408,12 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 							"FILTER on a window aggregate is not supported",
 						)
 					}
+					if agg > AggMax || len(aggOrder) != 0 {
+						return col, newFeatureNotSupportedError(
+							p.lx.src, col.Pos,
+							"only COUNT, SUM, AVG, MIN, and MAX without ORDER BY are supported as window aggregates",
+						)
+					}
 					window, err := p.parseWindowOver(windowAggregateKind(agg), path, argScalar, col.Pos)
 					if err != nil {
 						return col, err
@@ -1474,6 +1480,9 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 				p.lx.src, p.tok.pos,
 				"boolean operations over DISTINCT, FILTER, or STRING_AGG aggregates are not supported by the scalar execution slice yet",
 			)
+		}
+		if len(col.AggOrder) != 0 {
+			col.Scalar, col.AggOrder = p.scalarFromColumn(col), nil
 		}
 		expr, err := p.continueSelectPredicate(col, col.Scalar)
 		if err != nil {
@@ -1718,7 +1727,7 @@ func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, *Scala
 		if p.tok.kind != tokString {
 			return nil, nil, -1, "", nil, p.errHere("STRING_AGG separator must be a string literal")
 		}
-		sep = p.tok.text
+		sep = p.internToken(p.tok)
 		p.advance()
 	} else if p.tok.kind == tokComma {
 		return nil, nil, -1, "", nil, p.errfHere("%s takes exactly one path", agg)
@@ -3218,7 +3227,8 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	ref.Name = p.internToken(p.tok)
 	p.advance()
 	defaultAlias := ref.Name
-	if p.tok.kind == tokDot {
+	qualified := p.tok.kind == tokDot
+	if qualified {
 		var schemaPrefix string
 		isPublic := false
 		switch {
@@ -3269,7 +3279,8 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	if ref.HasAlias {
 		ref.Alias = alias
 	}
-	if definition := p.lookupCTE(ref.Name); definition != nil {
+	// As in PostgreSQL, a name with its schema never means a WITH name.
+	if definition := p.lookupCTE(ref.Name); definition != nil && !qualified {
 		ref.Kind = RelationCTE
 		ref.Query = definition.Query
 	}

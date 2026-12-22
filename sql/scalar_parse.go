@@ -247,6 +247,9 @@ func (p *Parser) continueSelectPredicate(
 	if err != nil {
 		return nil, err
 	}
+	if pred.Kind == ExprScalarTruth && !pred.Negated && pred.ScalarLeft.Kind == ScalarFunc {
+		return pred.ScalarLeft, nil // an operator that is spelled as its function
+	}
 	return p.newScalarPredicate(pred, pos), nil
 }
 

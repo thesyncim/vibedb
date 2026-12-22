@@ -62,47 +62,49 @@ func (p *Parser) parseOr(ctx exprContext) (*Expr, error) {
 	defer func() { p.depth-- }()
 
 	first, err := p.parseAnd(ctx)
-	if err != nil {
-		return nil, err
+	if err != nil || !p.atKeyword(kwOr) {
+		return first, err
 	}
-	if !p.atKeyword(kwOr) {
-		return first, nil
-	}
-	pos := p.tok.pos
-	base := len(p.kidStack)
-	defer func() { p.kidStack = p.kidStack[:base] }()
-	p.pushKid(ExprOr, first)
-	for p.acceptKeyword(kwOr) {
-		next, err := p.parseAnd(ctx)
-		if err != nil {
-			return nil, err
-		}
-		p.pushKid(ExprOr, next)
-	}
-	return p.newBoolean(ExprOr, base, pos), nil
+	return p.continueBoolean(ctx, ExprOr, first)
 }
 
 // parseAnd parses AND-separated negations into one n-ary node.
 func (p *Parser) parseAnd(ctx exprContext) (*Expr, error) {
 	first, err := p.parseNot(ctx)
-	if err != nil {
-		return nil, err
+	if err != nil || !p.atKeyword(kwAnd) {
+		return first, err
 	}
-	if !p.atKeyword(kwAnd) {
+	return p.continueBoolean(ctx, ExprAnd, first)
+}
+
+// continueBoolean parses the operands after first of one OR or AND, or answers
+// first when none follow.
+func (p *Parser) continueBoolean(ctx exprContext, kind ExprKind, first *Expr) (*Expr, error) {
+	word := kwAnd
+	if kind == ExprOr {
+		word = kwOr
+	}
+	if !p.atKeyword(word) {
 		return first, nil
 	}
 	pos := p.tok.pos
 	base := len(p.kidStack)
 	defer func() { p.kidStack = p.kidStack[:base] }()
-	p.pushKid(ExprAnd, first)
-	for p.acceptKeyword(kwAnd) {
-		next, err := p.parseNot(ctx)
+	p.pushKid(kind, first)
+	for p.acceptKeyword(word) {
+		var next *Expr
+		var err error
+		if kind == ExprOr {
+			next, err = p.parseAnd(ctx)
+		} else {
+			next, err = p.parseNot(ctx)
+		}
 		if err != nil {
 			return nil, err
 		}
-		p.pushKid(ExprAnd, next)
+		p.pushKid(kind, next)
 	}
-	return p.newBoolean(ExprAnd, base, pos), nil
+	return p.newBoolean(kind, base, pos), nil
 }
 
 // pushKid appends one operand of an n-ary boolean node, splicing in the
@@ -162,9 +164,7 @@ func (p *Parser) finishParenScalarOperand(ctx exprContext, inner *Expr, openPos 
 	if inner == nil || inner.Kind != ExprScalarTruth || inner.Negated || inner.ScalarLeft == nil {
 		return inner, nil
 	}
-	if _, isCmp := comparisonOp(p.tok.kind); !isCmp && !scalarContinues(p.tok) &&
-		!p.atKeyword(kwIs) && !p.atKeyword(kwIn) && !p.atKeyword(kwBetween) &&
-		!p.atKeyword(kwLike) && !p.atKeyword(kwIlike) {
+	if p.atKeyword(kwAnd) || p.atKeyword(kwOr) || !scalarContinues(p.tok) && !p.booleanContinues() {
 		return inner, nil
 	}
 	return p.parseScalarCondition(ctx, inner.ScalarLeft, openPos)
@@ -429,7 +429,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				if tailErr != nil {
 					return nil, tailErr
 				}
-				node.AggDistinct = true
+				markDistinct(node, path)
 				return node, nil
 			}
 		case aggHeadOnly:
@@ -460,6 +460,23 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		return node, nil
 	}
 	return p.parseLeafTail(ctx, agg, path, leafPos)
+}
+
+// markDistinct makes every condition that a leaf over an aggregate of path
+// lowered to read its distinct values.
+func markDistinct(e *Expr, path *PathExpr) {
+	for _, kid := range e.Kids {
+		markDistinct(kid, path)
+	}
+	if left := e.ScalarLeft; left != nil {
+		if left.Kind == ScalarBinary {
+			left = left.Left
+		}
+		if left.Kind == ScalarAggregate && left.Path == path {
+			left.TypedConstant = true
+		}
+	}
+	e.AggDistinct = e.Agg != AggNone && e.Path == path
 }
 
 // parseTypedHeadPrimary consumes a fixed candidate type name exactly once.
@@ -1040,6 +1057,20 @@ func (p *Parser) parseLeafTail(
 			if err != nil {
 				return nil, err
 			}
+			// Parentheses around a plain operand change nothing.
+			switch {
+			case right.Kind == ScalarLiteral && right.Value.Type == SQLTypeUnknown:
+				e := p.exprs.one()
+				*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: right.Value, Pos: pos}
+				return e, nil
+			case right.Kind == ScalarPath && pathComparison && agg == AggNone:
+				e := p.exprs.one()
+				*e = Expr{
+					Kind: ExprCompare, Op: op, Column: -1,
+					Path: path, RightPath: right.Path, Value: Operand{Pos: operatorPos}, Pos: pos,
+				}
+				return e, nil
+			}
 			return p.compareWithScalarRight(op, agg, path, right, operatorPos, pos), nil
 		}
 		subqueryPos := p.tok.pos
@@ -1248,47 +1279,14 @@ func (p *Parser) isRowValuePathStart() bool {
 	return true
 }
 
+// finishParenBoolExpr continues a condition whose first operand was parsed
+// before its AND or OR was seen.
 func (p *Parser) finishParenBoolExpr(ctx exprContext, first *Expr) (*Expr, error) {
-	// Complete any AND chain starting from first.
-	left := first
-	if p.atKeyword(kwAnd) {
-		start := len(p.kidStack)
-		p.kidStack = append(p.kidStack, left)
-		for p.acceptKeyword(kwAnd) {
-			next, err := p.parseNot(ctx)
-			if err != nil {
-				p.kidStack = p.kidStack[:start]
-				return nil, err
-			}
-			p.kidStack = append(p.kidStack, next)
-		}
-		kids := p.kids.allocDirty(len(p.kidStack) - start)
-		copy(kids, p.kidStack[start:])
-		p.kidStack = p.kidStack[:start]
-		e := p.exprs.one()
-		*e = Expr{Kind: ExprAnd, Column: -1, Kids: kids, Pos: left.Pos}
-		left = e
+	left, err := p.continueBoolean(ctx, ExprAnd, first)
+	if err != nil {
+		return nil, err
 	}
-	// Complete any OR chain starting from left.
-	if p.atKeyword(kwOr) {
-		start := len(p.kidStack)
-		p.kidStack = append(p.kidStack, left)
-		for p.acceptKeyword(kwOr) {
-			next, err := p.parseAnd(ctx)
-			if err != nil {
-				p.kidStack = p.kidStack[:start]
-				return nil, err
-			}
-			p.kidStack = append(p.kidStack, next)
-		}
-		kids := p.kids.allocDirty(len(p.kidStack) - start)
-		copy(kids, p.kidStack[start:])
-		p.kidStack = p.kidStack[:start]
-		e := p.exprs.one()
-		*e = Expr{Kind: ExprOr, Column: -1, Kids: kids, Pos: left.Pos}
-		left = e
-	}
-	return left, nil
+	return p.continueBoolean(ctx, ExprOr, left)
 }
 
 // parseRowValueComparison lowers PostgreSQL row-value comparisons
@@ -1423,22 +1421,23 @@ func (p *Parser) parseJSONMultiKeyExistsTail(agg AggKind, path *PathExpr, pos in
 	} else {
 		return nil, p.errHere("expected ARRAY[...] or (...) after JSONB '?|' / '?&'")
 	}
+	if p.tok.kind == closeKind {
+		return nil, p.errHere("cannot determine type of empty array")
+	}
 	start := len(p.opScratch)
-	if p.tok.kind != closeKind {
-		for {
-			op, err := p.parseOperand()
-			if err != nil {
-				return nil, err
-			}
-			if op.Kind != OperandString && op.Kind != OperandParam {
-				return nil, p.errAt(op.Pos, "JSONB '?|' / '?&' keys must be strings or placeholders")
-			}
-			p.opScratch = append(p.opScratch, op)
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
+	for {
+		op, err := p.parseOperand()
+		if err != nil {
+			return nil, err
 		}
+		if op.Kind != OperandString && op.Kind != OperandParam {
+			return nil, p.errAt(op.Pos, "JSONB '?|' / '?&' keys must be strings or placeholders")
+		}
+		p.opScratch = append(p.opScratch, op)
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
 	}
 	if err := p.expect(closeKind, "closing delimiter after JSONB key list"); err != nil {
 		return nil, err
@@ -2117,120 +2116,6 @@ func (p *Parser) parseSimpleArrayElementOperand() (Operand, error) {
 		}
 	}
 	return p.consumeOptionalArrayElementCast(v)
-}
-
-// parseArrayElementOperand parses one literal or placeholder inside an
-// ARRAY[...] constructor, accepting PostgreSQL pg_dump element casts such as
-// 'em_vigor'::text or ('em_vigor'::text).
-func (p *Parser) parseArrayElementOperand() (Operand, error) {
-	var val Operand
-	var err error
-	if p.tok.kind == tokLParen {
-		p.advance()
-		val, err = p.parseArrayElementOperand()
-		if err != nil {
-			return Operand{}, err
-		}
-		if err := p.expect(tokRParen, "')' after ARRAY element"); err != nil {
-			return Operand{}, err
-		}
-	} else {
-		val, err = p.parseOperand()
-		if err != nil {
-			return Operand{}, err
-		}
-	}
-	for p.tok.kind == tokDoubleColon {
-		castPos := p.tok.pos
-		p.advance() // '::'
-		if p.tok.kind != tokIdent {
-			return Operand{}, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "expected a type name after '::'")
-		}
-		target, ok := scalarCastTargetOf(p.tok.text)
-		if !ok {
-			return Operand{}, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "unsupported ARRAY element cast target "+p.tok.text)
-		}
-		// Accept PostgreSQL's pg_dump spelling `::character varying`.
-		isChar := equalFoldASCII(p.tok.text, "character")
-		p.advance()
-		if isChar && p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "varying") {
-			p.advance()
-		}
-		if p.tok.kind == tokLParen || p.tok.kind == tokLBracket || p.tok.kind == tokDot {
-			return Operand{}, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "cast type modifiers, arrays, collations, and qualified targets are not supported on ARRAY elements")
-		}
-		val, err = p.foldArrayElementCast(val, target, castPos)
-		if err != nil {
-			return Operand{}, err
-		}
-	}
-	return val, nil
-}
-
-func (p *Parser) foldArrayElementCast(val Operand, target ScalarCastTarget, castPos int) (Operand, error) {
-	if val.Kind == OperandParam {
-		return val, nil
-	}
-	switch target {
-	case ScalarCastText:
-		// ARRAY elements carry no type: pg_dump casts each one to text.
-		switch val.Kind {
-		case OperandString:
-			return val, nil
-		case OperandNumber:
-			return Operand{Kind: OperandString, Text: val.Text, Pos: val.Pos}, nil
-		case OperandBool:
-			text := "false"
-			if val.Bool {
-				text = "true"
-			}
-			return Operand{Kind: OperandString, Text: text, Pos: val.Pos}, nil
-		}
-	case ScalarCastNumeric:
-		if val.Kind == OperandNumber {
-			return val, nil
-		}
-	case ScalarCastBoolean:
-		switch val.Kind {
-		case OperandBool:
-			return val, nil
-		case OperandString:
-			b, ok := pginput.Boolean(val.Text)
-			if !ok {
-				return Operand{}, newInvalidTextRepresentationError(p.lx.src, val.Pos, "boolean", "invalid input syntax for type boolean")
-			}
-			return Operand{Kind: OperandBool, Bool: b, Pos: val.Pos}, nil
-		}
-	case ScalarCastJSON:
-		if val.Kind == OperandString || val.Kind == OperandJSON {
-			return Operand{Kind: OperandJSON, Text: val.Text, Pos: val.Pos}, nil
-		}
-	}
-	return Operand{}, newFeatureNotSupportedError(p.lx.src, castPos, "this ARRAY element cast requires scalar evaluation")
-}
-
-// consumeOptionalArrayCast consumes an optional PostgreSQL `::<type>[]` suffix
-// after an ARRAY[...] literal (for example `ARRAY['a'::text]::text[]`).
-func (p *Parser) consumeOptionalArrayCast() error {
-	if p.tok.kind != tokDoubleColon {
-		return nil
-	}
-	p.advance() // '::'
-	if p.tok.kind != tokIdent {
-		return p.errHere("expected array type name after '::'")
-	}
-	if _, ok := scalarCastTargetOf(p.tok.text); !ok {
-		return newFeatureNotSupportedError(p.lx.src, p.tok.pos, "unsupported array cast target "+p.tok.text)
-	}
-	isChar := equalFoldASCII(p.tok.text, "character")
-	p.advance()
-	if isChar && p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "varying") {
-		p.advance()
-	}
-	if err := p.expect(tokLBracket, "'[' for array cast target"); err != nil {
-		return err
-	}
-	return p.expect(tokRBracket, "']' for array cast target")
 }
 
 // parsePathRegexTail lowers Path ~ / ~* / !~ / !~* Pattern into a first-class
@@ -3208,6 +3093,13 @@ func (p *Parser) parseBetweenTail(ctx scalarExprContext, agg AggKind, path *Path
 	if err != nil {
 		return nil, err
 	}
+	// Parentheses around a plain bound change nothing.
+	if low != nil && low.Kind == ScalarLiteral && low.Value.Type == SQLTypeUnknown {
+		lo, low = low.Value, nil
+	}
+	if high != nil && high.Kind == ScalarLiteral && high.Value.Type == SQLTypeUnknown {
+		hi, high = high.Value, nil
+	}
 	if low != nil || high != nil {
 		if low == nil {
 			low = p.newScalar(ScalarLiteral, lo.Pos)
@@ -3467,58 +3359,6 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 			return p.buildDateRangeContainsPredicate("daterange_contains_date", path, dateVal, pos, opPos), nil
 		}
 	}
-	if i < len(p.lx.src) && (p.lx.src[i] == 'A' || p.lx.src[i] == 'a') {
-		peek := p.lx
-		t1 := peek.next()
-		t2 := peek.next()
-		if t1.kind == tokIdent && equalFoldASCII(t1.text, "ARRAY") && t2.kind == tokLBracket {
-			p.advance() // ARRAY
-			arrPos := p.tok.pos
-			p.advance() // '['
-			p.advance() // first element or ']'
-			start := len(p.opScratch)
-			if p.tok.kind != tokRBracket {
-				for {
-					v, err := p.parseArrayElementOperand()
-					if err != nil {
-						p.opScratch = p.opScratch[:start]
-						return nil, err
-					}
-					if v.Kind == OperandParam {
-						p.opScratch = p.opScratch[:start]
-						return nil, newFeatureNotSupportedError(p.lx.src, v.Pos, "parameterized ARRAY[...] operands after '@>' are not supported")
-					}
-					p.opScratch = append(p.opScratch, v)
-					if len(p.opScratch)-start > maxClauseItems {
-						p.opScratch = p.opScratch[:start]
-						return nil, p.errfHere("an ARRAY literal may hold at most %d items", maxClauseItems)
-					}
-					if p.tok.kind != tokComma {
-						break
-					}
-					p.advance()
-				}
-			}
-			if err := p.expect(tokRBracket, "']' after ARRAY[...]"); err != nil {
-				p.opScratch = p.opScratch[:start]
-				return nil, err
-			}
-			if err := p.consumeOptionalArrayCast(); err != nil {
-				p.opScratch = p.opScratch[:start]
-				return nil, err
-			}
-			jsonArray := p.encodeOperandsAsJSONArray(p.opScratch[start:])
-			p.opScratch = p.opScratch[:start]
-			e := p.exprs.one()
-			*e = Expr{
-				Kind: ExprContains, Column: -1, Path: path, Pos: pos,
-				Value: Operand{Kind: OperandJSON, Text: jsonArray, Pos: arrPos},
-			}
-			return e, nil
-		}
-	}
-	// Unquoted raw JSON document: read straight from source rather than
-	// reassembling from SQL tokens, preserving exact-decimal spelling.
 	text, needleStart, end, err := p.scanJSONValue(p.lx.pos)
 	if err != nil {
 		return nil, err
@@ -3546,60 +3386,6 @@ func (p *Parser) buildDateRangeContainsPredicate(fnName string, path *PathExpr, 
 	node := p.exprs.one()
 	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: fn, Pos: pos}
 	return node
-}
-
-func (p *Parser) encodeOperandsAsJSONArray(ops []Operand) string {
-	p.tmp = append(p.tmp[:0], '[')
-	for i, op := range ops {
-		if i > 0 {
-			p.tmp = append(p.tmp, ',')
-		}
-		switch op.Kind {
-		case OperandString:
-			p.tmp = appendJSONQuotedString(p.tmp, op.Text)
-		case OperandNumber, OperandJSON:
-			p.tmp = append(p.tmp, op.Text...)
-		case OperandBool:
-			if op.Bool {
-				p.tmp = append(p.tmp, "true"...)
-			} else {
-				p.tmp = append(p.tmp, "false"...)
-			}
-		default:
-			p.tmp = append(p.tmp, "null"...)
-		}
-	}
-	p.tmp = append(p.tmp, ']')
-	return p.internString(string(p.tmp))
-}
-
-func appendJSONQuotedString(dst []byte, s string) []byte {
-	dst = append(dst, '"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case '"', '\\':
-			dst = append(dst, '\\', c)
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			if c < 0x20 {
-				const hex = "0123456789abcdef"
-				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-			} else {
-				dst = append(dst, c)
-			}
-		}
-	}
-	return append(dst, '"')
 }
 
 // containsCast is the type a '@>' operand was cast to.

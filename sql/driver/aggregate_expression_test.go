@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // An expression may read DISTINCT, FILTER, ordered and other extended
@@ -34,11 +36,33 @@ func TestExpressionsOverExtendedAggregates(t *testing.T) {
 		{"SELECT g, COUNT(DISTINCT s) * 2 FROM a GROUP BY g HAVING SUM(v) FILTER (WHERE v > 10) + 1 > 30 ORDER BY g", "g|?column? ; 2|4"},
 		{"SELECT g FROM a GROUP BY g HAVING COUNT(DISTINCT s) * 10 >= SUM(v) ORDER BY g", "g"},
 		{"SELECT g FROM a GROUP BY g HAVING COUNT(DISTINCT s) > 1 AND COUNT(*) + 0 = 3", "g ; 1"},
+		{"SELECT g FROM a GROUP BY g HAVING COUNT(DISTINCT v) = 0 + 1", "g ; 2"},
+		{"SELECT g FROM a GROUP BY g HAVING COUNT(DISTINCT v) IN (1, 0 + 3)", "g ; 2"},
+		{"SELECT g FROM a GROUP BY g HAVING COUNT(DISTINCT v) BETWEEN 1 AND 0 + 1", "g ; 2"},
+		{"SELECT g FROM a GROUP BY g HAVING COUNT(DISTINCT v) IS DISTINCT FROM 1", "g ; 1"},
+		{"SELECT g, (ARRAY_AGG(id ORDER BY id DESC))[1] = 5 FROM a GROUP BY g ORDER BY g", "g|?column? ; 1|true ; 2|false"},
+		{"SELECT id FROM a WHERE (v) NOT IN (10) ORDER BY id", "id ; 2 ; 3"},
+		{"WITH a AS (SELECT 9 AS id) SELECT x.id FROM public.a x WHERE id < 3 ORDER BY 1", "id ; 1 ; 2"},
+		{"SELECT STRING_AGG(s, '''' ORDER BY id) AS joined FROM a WHERE id < 3", "joined ; x'y"},
 		{"SELECT g, COUNT(*) + 0 FROM a GROUP BY g HAVING COUNT(DISTINCT s) > 1 ORDER BY g", "g|?column? ; 1|3 ; 2|2"},
 		{"SELECT g, (SELECT MAX(id) FROM a) - COUNT(DISTINCT v) FROM a GROUP BY g ORDER BY g", "g|?column? ; 1|3 ; 2|4"},
 	} {
 		if got := aggregateTranscript(t, db, tc.query); got != tc.want {
 			t.Errorf("%s:\ngot  %s\nwant %s", tc.query, got, tc.want)
+		}
+	}
+}
+
+// These read as another function, or as a typeless array, in earlier parsers.
+func TestAggregateFormsRefused(t *testing.T) {
+	for _, query := range []string{
+		"SELECT BOOL_OR(v > 1) OVER () FROM a",
+		"SELECT STRING_AGG(s, ',') OVER () FROM a",
+		"SELECT SUM(v ORDER BY id) OVER () FROM a",
+		"SELECT id FROM a WHERE s ?| ARRAY[]",
+	} {
+		if _, err := sqlast.ParseStatement(query); err == nil {
+			t.Errorf("%s was accepted", query)
 		}
 	}
 }

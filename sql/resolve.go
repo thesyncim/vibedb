@@ -1488,7 +1488,7 @@ func (p *Parser) validateDistinctOnOrder() error {
 	var seen [maxClauseItems]bool
 	for i := range p.out.OrderBy {
 		term := &p.out.OrderBy[i]
-		k := p.distinctOnKeyOf(term, keys)
+		k := p.out.distinctOnKeyOf(term, keys)
 		if k < 0 {
 			skipped = true
 			continue
@@ -1523,12 +1523,12 @@ func (p *Parser) validateDistinctOnOrder() error {
 
 // distinctOnKeyOf answers the index of the DISTINCT ON key an ORDER BY term
 // sorts by, or -1.
-func (p *Parser) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
+func (s *SelectStmt) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
 	var path *PathExpr
 	var scalar *ScalarExpr
 	switch {
-	case term.Output > 0 && term.Output <= len(p.out.Columns):
-		column := &p.out.Columns[term.Output-1]
+	case term.Output > 0 && term.Output <= len(s.Columns):
+		column := &s.Columns[term.Output-1]
 		path, scalar = column.Path, column.Scalar
 	case term.Scalar != nil:
 		scalar = term.Scalar
@@ -1554,7 +1554,7 @@ func (p *Parser) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
 	if term.Output > 0 {
 		for k, key := range keys {
 			if key.Kind == ScalarPath && key.Path != nil && len(key.Path.Segments) == 1 &&
-				p.out.Columns[term.Output-1].Alias == key.Path.Segments[0].Key {
+				s.Columns[term.Output-1].Alias == key.Path.Segments[0].Key {
 				return k
 			}
 		}
