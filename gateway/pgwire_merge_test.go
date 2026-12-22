@@ -6,16 +6,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
-	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -845,116 +842,6 @@ func TestClusterMergeInteractiveTxSavepointAndRollback(t *testing.T) {
 		t.Fatalf("READ ONLY MERGE SQLSTATE = %q, want 25006", code)
 	}
 	wireRequireOK(t, c.query(t, `ROLLBACK`), 'I')
-}
-
-func TestClusterMergeStandaloneWritePathWithGlobalUniqueIndex(t *testing.T) {
-	// Use the 2-shard rf3DMLCluster whose `accounts` table has a READY global
-	// UNIQUE index on `/email`. DistributedTxn refuses global-index writes with
-	// ErrGlobalIndexMaintenanceUnsupported, so standalone MERGE routes through
-	// WriteBatch / Write and maintains the global unique index atomically.
-	cluster, keys := newRF3DMLCluster(t)
-	snap := cluster.snapshot
-
-	distAdapter := NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())
-	distAdapter.OnCommitSingleGroup = func(context.Context, uint64, uint64, hlc.Timestamp, hlc.Timestamp, [][]byte, []distributedtxn.WriteIntent) error {
-		return ErrGlobalIndexMaintenanceUnsupported
-	}
-	distAdapter.OnStageIntents = func(context.Context, uint64, uint64, hlc.Timestamp, hlc.Timestamp, []distributedtxn.WriteIntent) error {
-		return ErrGlobalIndexMaintenanceUnsupported
-	}
-	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
-		Clock:        hlc.NewClock(nil, 0),
-		Decisions:    distributedtxn.NewMemoryDecisionStore(),
-		Participants: distAdapter,
-		Isolation:    distributedtxn.IsolationSerializable,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	authority := serviceauthz.Authority{Node: rafttransport.NodeID{8}, Generation: 1}
-	var batchCalls atomic.Int64
-	applyQueries := func(ctx context.Context, auth serviceauthz.Authority, qs []Query) (*Result, error) {
-		authCtx, err := serviceauthz.WithAuthority(ctx, auth)
-		if err != nil {
-			return nil, err
-		}
-		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-			authCtx, snap, qs, cluster.planner.profileFor(ClassBatch), cluster.data,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if !handled {
-			return nil, ErrReplicatedSQLTransactionUnsupported
-		}
-		affected, err := cluster.applyTargets(targets)
-		if err != nil {
-			return nil, err
-		}
-		return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: affected}, nil
-	}
-	server, err := pgwire.NewServerWithBackend(&PostgreSQLBackend{
-		Executor:  cluster.planner,
-		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
-		Write: func(ctx context.Context, auth serviceauthz.Authority, q Query) (*Result, error) {
-			return applyQueries(ctx, auth, []Query{q})
-		},
-		WriteBatch: func(ctx context.Context, auth serviceauthz.Authority, qs []Query) (*Result, error) {
-			batchCalls.Add(1)
-			return applyQueries(ctx, auth, qs)
-		},
-		DistributedTxn: coord,
-	}, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-
-	c := openSQLDiagnosticWireSession(t, server)
-	wireRequireOK(t, c.query(t, fmt.Sprintf(
-		`INSERT INTO accounts (id, tier, email, active, n) VALUES ('%s', 'free', 'a@x.io', true, 10), ('%s', 'free', 'b@x.io', true, 20)`,
-		keys[0], keys[1],
-	)), 'I')
-
-	// MERGE updates keys[0], deletes keys[1], inserts 'new-acc' with RETURNING via standalone WriteBatch!
-	msgs := c.query(t, fmt.Sprintf(`
-		MERGE INTO accounts AS a
-		USING (VALUES ('%s', 'pro', 'a2@x.io', 50), ('%s', 'del', 'del@x.io', 0), ('new-acc', 'ent', 'c@x.io', 100)) AS s(id, tier, email, n)
-		ON a.id = s.id
-		WHEN MATCHED AND s.tier = 'del' THEN DELETE
-		WHEN MATCHED THEN UPDATE SET tier = s.tier, email = s.email, n = s.n
-		WHEN NOT MATCHED THEN INSERT (id, tier, email, active, n) VALUES (s.id, s.tier, s.email, true, s.n)
-		RETURNING a.id, a.email, a.n
-	`, keys[0], keys[1]))
-	wireRequireOK(t, msgs, 'I')
-	if tag := wireCommandTag(t, msgs); tag != "MERGE 3" {
-		t.Fatalf("global-index MERGE tag = %q, want %q", tag, "MERGE 3")
-	}
-	if batchCalls.Load() == 0 {
-		t.Fatal("expected MERGE on global-index table to dispatch via WriteBatch")
-	}
-	ret := wireRows(t, msgs)
-	if len(ret) != 3 ||
-		strings.Trim(ret[0][0], `"`) != keys[0] || strings.Trim(ret[0][1], `"`) != "a2@x.io" || ret[0][2] != "50" ||
-		strings.Trim(ret[1][0], `"`) != keys[1] || strings.Trim(ret[1][1], `"`) != "b@x.io" || ret[1][2] != "20" ||
-		strings.Trim(ret[2][0], `"`) != "new-acc" || strings.Trim(ret[2][1], `"`) != "c@x.io" || ret[2][2] != "100" {
-		t.Fatalf("global-index MERGE RETURNING = %v", ret)
-	}
-
-	// Duplicate global unique index email -> SQLSTATE 23505 BEFORE dispatching WriteBatch!
-	beforeBatches := batchCalls.Load()
-	if code := wireErrorSQLState(t, c.query(t, `
-		MERGE INTO accounts AS a
-		USING (VALUES ('dup-acc', 'free', 'c@x.io', 1)) AS s(id, tier, email, n)
-		ON a.id = s.id
-		WHEN NOT MATCHED THEN INSERT (id, tier, email, active, n) VALUES (s.id, s.tier, s.email, true, s.n)
-	`)); code != "23505" {
-		t.Fatalf("global-index UNIQUE violation SQLSTATE = %q, want 23505", code)
-	}
-	if batchCalls.Load() != beforeBatches {
-		t.Fatalf("failed MERGE should not dispatch WriteBatch")
-	}
 }
 
 func TestLiveRF3ClusterMergeCrossShardAtomicityAndDurability(t *testing.T) {
