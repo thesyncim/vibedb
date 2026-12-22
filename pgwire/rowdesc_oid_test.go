@@ -423,6 +423,17 @@ func TestRowDescriptionTableOIDAndAttrNumViewsSchemalessAndAlterTable(t *testing
 		assertRowDescOrigin(t, vDesc, 1, "handle", viewOID, attrs["profile_view"]["handle"])
 	}
 
+	// 2b. A view's columns have the types of the columns it reads.
+	requireWireOK(t, c.query(`CREATE VIEW handles (h, n) AS SELECT v.handle, p.id FROM profile_view v JOIN profiles p ON p.id = v.id`))
+	for _, q := range []string{`SELECT * FROM handles`, `SELECT x.h, x.n FROM handles x`, `SELECT h, n FROM (SELECT * FROM handles) d`} {
+		msgs := c.query(q)
+		requireWireOK(t, msgs)
+		desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+		if len(desc) != 2 || desc[0].oid != 25 || desc[1].oid != 23 {
+			t.Fatalf("%s columns = %+v, want text and int4", q, desc)
+		}
+	}
+
 	// 3. ALTER TABLE ADD COLUMN invalidates simple cache and updates attnums to match pg_attribute.
 	const probeSQL = `SELECT id, handle FROM profiles`
 	beforeMsgs := c.query(probeSQL)
