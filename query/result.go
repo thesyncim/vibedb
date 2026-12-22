@@ -91,8 +91,6 @@ func (r *Result) borrow(src Source) {
 		r.borrowed = resultBorrow{payload: src.payload}
 	case sourceHeapSnapshot:
 		r.borrowed = resultBorrow{heap: src.heap}
-	case sourceSnapshotOverlay:
-		r.borrowed = resultBorrow{payload: src.payload, heap: src.heap}
 	case sourceDatabase:
 		r.borrowed = resultBorrow{catalog: src.catalog}
 	default:

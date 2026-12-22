@@ -112,7 +112,7 @@ for expressions, joins, subqueries, CTEs, set operations and windows.
 | --- | --- | --- |
 | Heap segment / snapshot | `FromSegment`, `FromSnapshot` | Borrows source and `Exec.Workspace` |
 | Durable snapshot / range / filter | `FromFile`, `FromFileRange`, `FromFileFiltered` | Copied into `Result` |
-| Snapshot + staged writes | `FromSnapshotOverlay`, `FromFileOverlay` | Valid through execution & result lifetime |
+| Durable snapshot + staged writes | `FromFileOverlay` | Copied into `Result` |
 | Coherent catalog cut | `FromDatabase`, `FromFileDatabase` | Caller closes durable cut |
 
 Keep the source alive until you finish reading. A cell can expose a
