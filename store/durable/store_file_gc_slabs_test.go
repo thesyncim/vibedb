@@ -441,6 +441,7 @@ func TestInlineSpaceReclaimQuarterWasteThreshold(t *testing.T) {
 		Durability:         DurabilityBufferedVisible,
 		Backend:            BackendPortable,
 		CheckpointStrength: CheckpointFilesystem,
+		InlineValueBytes:   512,
 		MaxDocumentBytes:   4096,
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)

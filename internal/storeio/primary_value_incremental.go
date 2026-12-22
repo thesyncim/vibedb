@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"fmt"
+	"math"
 
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -74,49 +75,116 @@ func (p *PrimaryValueLeafWindowPlanner) plan(
 	if err != nil {
 		return
 	}
-	fits := func(n int) (int, []byte, bool, error) {
-		built, buildErr := buildPreparedCompactPrimaryStripePayload(records[:n], p.builder)
-		if buildErr == ErrCommonPrimaryLeafFull {
-			return maxExtent + int(physicalPageQuantum), nil, false, nil
+	measure := func(n int) (need int, built []byte, err error) {
+		built, err = buildPreparedCompactPrimaryStripePayload(records[:n], p.builder)
+		if err == ErrCommonPrimaryLeafFull {
+			return leafSizeUnknown, nil, nil // a stream passed its own limit
 		}
-		if buildErr != nil {
-			return 0, nil, false, buildErr
+		if err != nil {
+			return 0, nil, err
 		}
-		need := PageHeaderSize + len(built) + PageTrailerSize
+		need = PageHeaderSize + len(built) + PageTrailerSize
 		if unplaced && n <= CommonPrimaryLeafWideSlots {
 			need += n
 		}
-		quantum := int(physicalPageQuantum)
-		candidate := (need + quantum - 1) &^ (quantum - 1)
-		return candidate, built, candidate <= maxExtent, nil
+		return need, built, nil
 	}
-	fullExtent, fullPayload, fullFits, fullErr := fits(len(records))
-	if fullErr != nil {
-		return 0, 0, nil, fullErr
+	quantum := int(physicalPageQuantum)
+	limit := maxExtent &^ (quantum - 1)
+	need, payload, err := measure(len(records))
+	if err != nil {
+		return 0, 0, nil, err
 	}
-	if fullFits {
-		return len(records), fullExtent, fullPayload, nil
+	if need <= limit {
+		return len(records), (need + quantum - 1) &^ (quantum - 1), payload, nil
 	}
-	for low, high := 1, len(records); low <= high; {
-		middle := (low + high) / 2
-		candidate, _, ok, fitErr := fits(middle)
-		if fitErr != nil {
-			return 0, 0, nil, fitErr
+	search := leafPrefixSearch{high: len(records), highSize: need, limit: limit, slack: limit / 128}
+	for {
+		n, ok := search.next()
+		if !ok {
+			break
 		}
-		if ok {
-			count, extent = middle, candidate
-			low = middle + 1
-		} else {
-			high = middle - 1
+		if need, payload, err = measure(n); err != nil {
+			return 0, 0, nil, err
+		}
+		search.add(n, need)
+		if need <= limit {
+			extent = (need + quantum - 1) &^ (quantum - 1)
 		}
 	}
+	count = search.low
 	if count == 0 {
 		return 0, 0, nil, fmt.Errorf(
 			"%w: incremental primary value exceeds extent", ErrInvalidWrite,
 		)
 	}
-	payload, err = buildPreparedCompactPrimaryStripePayload(records[:count], p.builder)
-	return
+	if !search.lastFit {
+		_, payload, err = measure(count)
+	}
+	return count, extent, payload, err
+}
+
+// leafSizeUnknown is the size of a prefix too large to encode at all.
+const leafSizeUnknown = math.MaxInt
+
+// leafPrefixSearch finds a prefix of a leaf's rows whose encoded size fills
+// limit to within slack, or else the longest that fits. Measuring a prefix
+// encodes it, so each result places the next guess: an encoded leaf grows close
+// to linearly with its rows, and the last few rows are not worth more encodes.
+type leafPrefixSearch struct {
+	low, lowSize   int // the longest prefix known to fit
+	high, highSize int // the shortest known not to
+	limit, slack   int
+	lastFit        bool // the last prefix measured is low
+	streak         int  // fits in a row after the first, or misses if negative
+	tries          int
+}
+
+// next returns the prefix to measure, or false when low is the answer.
+func (s *leafPrefixSearch) next() (int, bool) {
+	span := s.high - s.low
+	if span <= 1 || s.low > 0 && s.limit-s.lowSize <= s.slack {
+		return 0, false
+	}
+	s.tries++
+	n := s.low + span/2
+	aim := float64(s.limit - s.slack/2 - s.lowSize)
+	switch {
+	case s.tries > 4 && s.tries%2 != 0:
+		// Sizes that jump defeat interpolation.
+	case s.highSize != leafSizeUnknown:
+		under, over := aim, float64(s.highSize-s.limit+s.slack/2)
+		// A curved size leaves one end of the bracket in place. Discount it, or
+		// the guesses creep.
+		if s.streak > 0 {
+			over /= float64(int(1) << min(s.streak, 8))
+		} else if s.streak < 0 {
+			under /= float64(int(1) << min(-s.streak, 8))
+		}
+		n = s.low + int(float64(span)*under/(under+over))
+	case s.low > 0:
+		if guess := s.low + int(float64(s.low)*aim/float64(s.lowSize)); guess < s.high {
+			n = guess
+		}
+	}
+	return min(max(n, s.low+1), s.high-1), true
+}
+
+func (s *leafPrefixSearch) add(n, size int) {
+	fit := size <= s.limit
+	switch {
+	case s.tries <= 1 || fit != s.lastFit:
+		s.streak = 0
+	case fit:
+		s.streak++
+	default:
+		s.streak--
+	}
+	if s.lastFit = fit; fit {
+		s.low, s.lowSize = n, size
+	} else {
+		s.high, s.highSize = n, size
+	}
 }
 
 func (p *PrimaryValueLeafWindowPlanner) Stage(

@@ -43,8 +43,14 @@ func splitWorkloadPad(row int, idx uint64, n int) string {
 	return string(out[:n])
 }
 
+// splitWorkloadValue is short, except that every eighth row's is somewhere
+// between ordinaryValueBytes and past the default inline limit.
 func splitWorkloadValue(row int, idx uint64) []byte {
-	return []byte(fmt.Sprintf(`{"i":%d,"r":%d,"p":"%s"}`, idx, row, splitWorkloadPad(row, idx, splitRowPad)))
+	pad := splitRowPad
+	if row%8 == 5 {
+		pad = ordinaryValueBytes + row*977%4096
+	}
+	return []byte(fmt.Sprintf(`{"i":%d,"r":%d,"p":"%s"}`, idx, row, splitWorkloadPad(row, idx, pad)))
 }
 
 func applySplitWorkload(t *testing.T, g *CheckpointGroup, sys, user *Table, idx uint64) error {
