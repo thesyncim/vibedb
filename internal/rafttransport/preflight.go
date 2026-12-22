@@ -229,7 +229,7 @@ func validateAndMeasureOrdinaryMessage(message *pb.Message) (int, error) {
 			return 0, fmt.Errorf("%w: Raft context exceeds bound", ErrFrameTooLarge)
 		}
 	default:
-		if !raftmodel.ValidDigestContext(msgType, len(message.Entries) != 0, message.Context) {
+		if !raftmodel.ValidDigestContext(msgType, message.Context) {
 			return 0, fmt.Errorf("%w: ordinary message has unexpected context", ErrInvalidFrame)
 		}
 	}
@@ -541,7 +541,7 @@ func decodeCanonicalOrdinaryMessage(
 		switch msgType {
 		case pb.MsgHeartbeat, pb.MsgHeartbeatResp, pb.MsgVote, pb.MsgPreVote:
 		default:
-			if !raftmodel.ValidDigestContext(msgType, entryCount != 0, rawContext) {
+			if !raftmodel.ValidDigestContext(msgType, rawContext) {
 				return nil, fmt.Errorf("%w: ordinary message has unexpected context", ErrInvalidFrame)
 			}
 		}

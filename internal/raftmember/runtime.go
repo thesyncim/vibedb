@@ -2249,7 +2249,7 @@ func validateOrdinaryMessage(message *pb.Message) (int, error) {
 			return 0, fmt.Errorf("%w: Raft context exceeds bound", raftmodel.ErrAdmissionBound)
 		}
 	default:
-		if !raftmodel.ValidDigestContext(message.GetType(), len(message.GetEntries()) != 0, message.GetContext()) {
+		if !raftmodel.ValidDigestContext(message.GetType(), message.GetContext()) {
 			return 0, errors.New("raftmember: ordinary message has unexpected context")
 		}
 	}

@@ -430,6 +430,7 @@ func TestDecodeInboundPopulatesExactPayloadBytes(t *testing.T) {
 		Type: pb.EntryNormal.Enum(), Term: frameU64(5), Index: frameU64(6),
 		Data: bytes.Repeat([]byte("z"), 256),
 	}}
+	app.Context = binary.BigEndian.AppendUint64(nil, 7) // a digest request
 	appFrame := frameTestEncode(t, replaySender, replayGroup, app)
 	stripped, err := replayReceiver.DecodeInbound(testPeerIdentity(replayReceiver, replaySender.LocalNode()), appFrame)
 	if err != nil {
@@ -437,6 +438,9 @@ func TestDecodeInboundPopulatesExactPayloadBytes(t *testing.T) {
 	}
 	if len(stripped.Message.GetEntries()) != 0 {
 		t.Fatalf("expected committed prefix entries to be stripped, got %d", len(stripped.Message.GetEntries()))
+	}
+	if !bytes.Equal(stripped.Message.GetContext(), app.Context) {
+		t.Fatalf("stripping entries changed the digest request to %x", stripped.Message.GetContext())
 	}
 	wantStripped, err := raftmember.MeasureOrdinaryMessage(stripped.Message)
 	if err != nil {

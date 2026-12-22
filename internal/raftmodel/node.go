@@ -1362,7 +1362,7 @@ func (n *Node) validateInboundMessage(message *pb.Message) error {
 			return fmt.Errorf("%w: inbound Raft context bytes %d exceed %d", ErrAdmissionBound, contextBytes, MaxReadContextBytes)
 		}
 	default:
-		if !ValidDigestContext(message.GetType(), len(message.GetEntries()) != 0, message.GetContext()) {
+		if !ValidDigestContext(message.GetType(), message.GetContext()) {
 			return errors.New("raftmodel: remote message has unexpected context")
 		}
 	}

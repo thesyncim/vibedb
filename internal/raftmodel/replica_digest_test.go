@@ -51,7 +51,7 @@ func (g *digestGroup) apply(member, last uint64) {
 func (g *digestGroup) deliver(kind pb.MessageType, from, to uint64, entries []*pb.Entry) {
 	m := &pb.Message{Type: &kind, From: &from, To: &to, Term: proto.Uint64(g.term), Entries: entries}
 	g.nodes[from].AttachDigest(m)
-	if !ValidDigestContext(kind, len(entries) != 0, m.Context) {
+	if !ValidDigestContext(kind, m.Context) {
 		g.t.Fatalf("%v carries an invalid context %x", kind, m.Context)
 	}
 	g.bytes += len(m.Context)

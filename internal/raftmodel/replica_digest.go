@@ -121,14 +121,15 @@ func (n *Node) AttachDigest(message *pb.Message) {
 }
 
 // ValidDigestContext reports whether context is empty or a canonical digest
-// request or report for a message of the given type.
-func ValidDigestContext(kind pb.MessageType, entries bool, context []byte) bool {
+// request or report for a message of the given type. A request may arrive
+// without entries: the transport strips those the receiver already applied.
+func ValidDigestContext(kind pb.MessageType, context []byte) bool {
 	if len(context) == 0 {
 		return true
 	}
 	switch kind {
 	case pb.MsgApp:
-		return entries && len(context) == DigestRequestBytes && binary.BigEndian.Uint64(context) != 0
+		return len(context) == DigestRequestBytes && binary.BigEndian.Uint64(context) != 0
 	case pb.MsgAppResp:
 		return len(context) == DigestReportBytes && binary.BigEndian.Uint64(context) != 0
 	}
