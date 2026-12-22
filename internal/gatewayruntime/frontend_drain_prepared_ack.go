@@ -753,10 +753,10 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRoster(ctx context.Cont
 		if err == nil {
 			return nil
 		}
-		retryableRevision := errors.Is(err, gateway.ErrScalingRevision) && !errors.Is(err, gateway.ErrScalingIdentity)
+		retryable := controlRoundRetryable(err)
 		cutMoved := errors.Is(err, frontenddrain.ErrPreparedAckCutMoved)
 		openerLag := errors.Is(err, errFrontendDrainOpenerLag)
-		if (!retryableRevision && !cutMoved) || attempt+1 == maxLifecycleAckAttempts {
+		if (!retryable && !cutMoved) || attempt+1 == maxLifecycleAckAttempts {
 			return err
 		}
 		if errCtx := ctx.Err(); errCtx != nil {

@@ -39,13 +39,23 @@ const (
 )
 
 var (
-	ErrInvalidScalingMetadata  = errors.New("gateway: invalid scaling metadata")
-	ErrScalingMetadataBound    = errors.New("gateway: scaling metadata bound exceeded")
-	ErrScalingRevision         = errors.New("gateway: scaling metadata revision conflict")
-	ErrScalingState            = errors.New("gateway: invalid scaling state transition")
-	ErrScalingIdentity         = errors.New("gateway: scaling identity mismatch")
-	ErrConcurrentFrontendDrain = errors.New("gateway: concurrent frontend drains are unsupported")
+	ErrInvalidScalingMetadata = errors.New("gateway: invalid scaling metadata")
+	ErrScalingMetadataBound   = errors.New("gateway: scaling metadata bound exceeded")
+	ErrScalingRevision        = errors.New("gateway: scaling metadata revision conflict")
+	ErrScalingState           = errors.New("gateway: invalid scaling state transition")
+	ErrScalingIdentity        = errors.New("gateway: scaling identity mismatch")
+	// ErrControlPeerUnreachable reports a node that did not answer a control
+	// request. It says nothing about the metadata the request carried.
+	ErrControlPeerUnreachable  error = controlPeerUnreachableError{}
+	ErrConcurrentFrontendDrain       = errors.New("gateway: concurrent frontend drains are unsupported")
 )
+
+type controlPeerUnreachableError struct{}
+
+func (controlPeerUnreachableError) Error() string { return "gateway: control peer unreachable" }
+
+// SQLState is cannot_connect_now: the statement may be retried.
+func (controlPeerUnreachableError) SQLState() string { return "57P03" }
 
 // NodeLifecycle is the physical-node state machine.  Enrollment and
 // preparation are group-scoped and therefore are intentionally absent here.

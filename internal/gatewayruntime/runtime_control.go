@@ -154,6 +154,7 @@ func (runtime *Runtime) openReplicaControl() error {
 		if err != nil {
 			return fmt.Errorf("open schema DDL runtime: %w", err)
 		}
+		runtime.schemaDDL.logf = runtime.config.Logf
 	}
 	runtime.distributedMetrics, err = newGatewayDistributedMetrics(runtime.holder.Current(), shardOpener)
 	if err != nil {

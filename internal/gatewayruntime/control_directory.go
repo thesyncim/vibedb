@@ -652,8 +652,7 @@ func (runtime *Runtime) applyLiveControlDirectoryProjection(
 }
 
 func isRetryableControlDirectoryApplyError(err error) bool {
-	return errors.Is(err, serviceauthz.ErrServiceDirectoryStale) ||
-		(errors.Is(err, gateway.ErrScalingRevision) && !errors.Is(err, gateway.ErrScalingIdentity))
+	return errors.Is(err, serviceauthz.ErrServiceDirectoryStale) || controlRoundRetryable(err)
 }
 
 func (runtime *Runtime) applyOrRefreshLiveControlDirectoryProjection(

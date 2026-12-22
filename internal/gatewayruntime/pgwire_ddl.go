@@ -21,6 +21,24 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+// committedRefresh returns refresh for the end of a statement whose catalog
+// change is committed. A node that does not confirm cannot undo the change, so
+// it does not fail the statement: the periodic refresh keeps retrying it. The
+// refresh installs the service directory, not the schema. A gateway that
+// misses a table reads the catalog again, and a shard refuses a schema
+// generation it has replaced.
+func committedRefresh(refresh func(context.Context) error, logf func(string, ...any)) func(context.Context) error {
+	if refresh == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := refresh(ctx); err != nil && logf != nil {
+			logf("gatewayruntime: a committed change is not confirmed on every node yet: %v", err)
+		}
+		return nil
+	}
+}
+
 func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatalogAuthority,
 	schema *gatewaySchemaDDLRuntime,
 	registerSource func(*gateway.Snapshot, gatewaySplitSource) error,
@@ -32,6 +50,11 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 	func(context.Context, serviceauthz.Authority, uint64, []byte) error,
 	func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error,
 ) {
+	var logf func(string, ...any)
+	if len(loggers) == 1 {
+		logf = loggers[0]
+	}
+	refreshDirectory = committedRefresh(refreshDirectory, logf)
 	var mu sync.Mutex
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -357,10 +380,8 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 					createdTables = append(createdTables, batchNames...)
 				}
 				if refreshDirectory != nil {
-					if refErr := refreshDirectory(ctx); refErr != nil {
-						compensate()
-						return refErr
-					}
+					// Its error is always nil, see committedRefresh.
+					_ = refreshDirectory(ctx)
 				}
 				i = j
 				continue
@@ -501,11 +522,13 @@ func registerGatewayTableWithDelay(ctx context.Context, register func(context.Co
 		}
 	}()
 	reported := false
+	var last error // tells an unknown outcome from a plain timeout
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errors.Join(last, err)
 		}
 		err := register(ctx)
+		last = err
 		if err == nil {
 			return nil
 		}

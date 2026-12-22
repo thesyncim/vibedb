@@ -335,9 +335,16 @@ func writeFrontendParticipantFrame(connection rafttransport.PeerConnection, fram
 
 func frontendParticipantRemoteError(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {
-		return errors.Join(ctx.Err(), gateway.ErrScalingRevision, err)
+		return errors.Join(ctx.Err(), gateway.ErrControlPeerUnreachable, err)
 	}
-	return errors.Join(gateway.ErrScalingRevision, err)
+	return errors.Join(gateway.ErrControlPeerUnreachable, err)
+}
+
+// controlRoundRetryable reports a control round that a fresh read of the
+// directory may let succeed: the metadata moved, or a peer did not answer.
+func controlRoundRetryable(err error) bool {
+	return (errors.Is(err, gateway.ErrScalingRevision) || errors.Is(err, gateway.ErrControlPeerUnreachable)) &&
+		!errors.Is(err, gateway.ErrScalingIdentity)
 }
 
 func (runtime *Runtime) scanRemoteGatewayParticipant(
