@@ -15,6 +15,9 @@ const (
 	// values-base packed.
 	vecDelta = 65 // varint first, varint minimum step, u8 width, steps-minimum packed
 	vecRLE   = 66 // uvarint runs, vector of run values, vector of run lengths-1
+	// varint base, varint slope in 1/2^slopeShift, u8 width, packed residuals:
+	// value i is base + slope*i>>slopeShift + residual i.
+	vecLinear = 67
 )
 
 func varintLen(v int64) int {
@@ -79,17 +82,28 @@ type vecPlan struct {
 	stats  vecStats
 	rle    bool
 	rv, rl vecStats
+	linear bool
+	line   vecLine
 	size   int
 }
 
 func (e *Encoder) planVec(vals []int64) vecPlan {
 	p := vecPlan{stats: statVec(vals)}
 	p.size = p.stats.plainSize()
+	// Steps much smaller than the range mean a trend. Steps around it carry
+	// the noise of two values, residuals from a line that of one.
+	if p.stats.deltaUsable && p.stats.stepBits > 0 {
+		if l, ok := fitLine(vals); ok {
+			if size := l.size(len(vals)); size < p.size {
+				p.linear, p.line, p.size = true, l, size
+			}
+		}
+	}
 	if p.stats.runsWorthwhile {
 		runVals, runLens := e.runScratch(vals, p.stats.runs)
 		rv, rl := statVec(runVals), statVec(runLens)
 		if size := 1 + uvarintLen(uint64(p.stats.runs)) + rv.plainSize() + rl.plainSize(); size < p.size {
-			p.rle, p.rv, p.rl, p.size = true, rv, rl, size
+			p.linear, p.rle, p.rv, p.rl, p.size = false, true, rv, rl, size
 		}
 	}
 	return p
@@ -113,7 +127,73 @@ func (e *Encoder) appendPlanned(dst []byte, vals []int64, p *vecPlan) []byte {
 		dst = appendPlainVec(dst, runVals, &p.rv)
 		return appendPlainVec(dst, runLens, &p.rl)
 	}
+	if p.linear {
+		return e.appendLine(dst, vals, &p.line)
+	}
 	return appendPlainVec(dst, vals, &p.stats)
+}
+
+// slopeShift is the fraction bits of a line's slope.
+const slopeShift = 16
+
+// vecLine is a line under a vector's values.
+type vecLine struct {
+	base, slope int64
+	bits        int
+}
+
+func (l *vecLine) size(n int) int {
+	return 2 + varintLen(l.base) + varintLen(l.slope) + columnbatch.PackedByteLen(n, l.bits)
+}
+
+// fitLine returns the better of two lines from the first value to the last:
+// one with a whole slope, for ids and evenly spaced clocks, and one as exact
+// as the fraction bits allow. It declines ranges the fixed point cannot hold.
+func fitLine(vals []int64) (vecLine, bool) {
+	n := int64(len(vals))
+	first, last := vals[0], vals[n-1]
+	const most = 1 << (62 - slopeShift)
+	if first < -most || first > most || last < -most || last > most {
+		return vecLine{}, false
+	}
+	rise := last - first
+	exact := (rise << slopeShift) / (n - 1)
+	whole := (exact + 1<<(slopeShift-1)) >> slopeShift << slopeShift
+	l := underLine(vals, whole)
+	if exact != whole {
+		if f := underLine(vals, exact); f.bits < l.bits {
+			l = f
+		}
+	}
+	return l, l.bits < 64
+}
+
+func underLine(vals []int64, slope int64) vecLine {
+	lo, hi := vals[0], vals[0]
+	at := int64(0)
+	for _, v := range vals {
+		r := v - at>>slopeShift
+		lo, hi = min(lo, r), max(hi, r)
+		at += slope
+	}
+	return vecLine{base: lo, slope: slope, bits: bits.Len64(uint64(hi) - uint64(lo))}
+}
+
+func (e *Encoder) appendLine(dst []byte, vals []int64, l *vecLine) []byte {
+	if cap(e.residuals) < len(vals) {
+		e.residuals = make([]int64, len(vals))
+	}
+	res := e.residuals[:len(vals)]
+	at := int64(0)
+	for i, v := range vals {
+		res[i] = v - at>>slopeShift
+		at += l.slope
+	}
+	dst = append(dst, vecLinear)
+	dst = binary.AppendVarint(dst, l.base)
+	dst = binary.AppendVarint(dst, l.slope)
+	dst = append(dst, byte(l.bits))
+	return columnbatch.PackFORInt64(dst, res, l.base, l.bits)
 }
 
 func (s *vecStats) plainSize() int {
@@ -260,6 +340,28 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 			return nil
 		}
 		columnbatch.UnpackDeltaInt64(out, packed, first, minStep, bw)
+		return out
+	case mode == vecLinear:
+		base, slope := r.varint(), r.varint()
+		bw := int(r.u8())
+		if r.bad || bw > 64 {
+			r.bad = true
+			return nil
+		}
+		packed := r.bytes(columnbatch.PackedByteLen(n, bw))
+		if r.bad {
+			return nil
+		}
+		out := d.takeInts(r, n)
+		if r.bad {
+			return nil
+		}
+		columnbatch.UnpackFORInt64(out, packed, base, bw)
+		at := int64(0)
+		for i := range out {
+			out[i] += at >> slopeShift
+			at += slope
+		}
 		return out
 	default:
 		r.bad = true

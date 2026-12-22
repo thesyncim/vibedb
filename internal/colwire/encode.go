@@ -28,8 +28,10 @@
 //	          plain:    vector of lengths, section '"' s0 '"' s1 '"' ... '"'
 //	          dict:     uvarint size, vector of entry lengths, entry section
 //	                    laid out as plain, vector of codes
-//	          template: u8 length, template bytes, u8 chunk count, then per
-//	                    chunk u8 digit count and vector of chunk values
+//	          template: u8 length, template bytes, u8 last digits that are part
+//	                    of the text, u8 chunk count, then per chunk u8 digit
+//	                    count and vector of chunk values, which are seconds
+//	                    or days when the count has chunkIsTime (calendar.go)
 //	          number:   u8 length, prefix bytes, u8 length, suffix bytes,
 //	                    vector of the numbers between them
 //	spelled = vector of lengths, section of JSON spellings (values the
@@ -95,6 +97,7 @@ const (
 	maxDecimalScale  = 22
 	maxTemplateLen   = 255
 	templateChunk    = 18
+	chunkIsTime      = 0x80 // in a chunk's digit count
 	lz4MinSection    = 256
 )
 
@@ -210,18 +213,21 @@ type Encoder struct {
 	rows  int
 	bound int
 
-	spell    []byte
-	runVals  []int64
-	runLens  []int64
-	tmpInts  []int64
-	codes    []int64
-	dictLens []int64
-	dictData []byte
-	dictOffs []uint32
-	table    []uint32
-	chunks   [][]int64
+	spell       []byte
+	runVals     []int64
+	runLens     []int64
+	fixedDigits int // of the last template built
+	residuals   []int64
+	tmpInts     []int64
+	codes       []int64
+	dictLens    []int64
+	dictData    []byte
+	dictOffs    []uint32
+	table       []uint32
+	chunks      [][]int64
 	// Plans computed while sizing the string layouts, reused when writing.
 	chunkPlans   []vecPlan
+	chunkTimes   []bool // chunk is a calendar count
 	dictLensPlan vecPlan
 	codesPlan    vecPlan
 	lz4          lz4.Compressor
@@ -684,7 +690,7 @@ func (e *Encoder) appendHeldStrings(dst []byte, b *colBuilder) []byte {
 		}
 		dst = append(dst, strTemplate, byte(len(t.text)))
 		dst = append(dst, t.text...)
-		dst = append(dst, 1, byte(t.digits))
+		dst = append(dst, 0, 1, byte(t.digits))
 		return e.appendVec(dst, b.strCodes)
 	}
 	if 4*len(b.dict.lens) > 3*len(b.strCodes) {
@@ -783,14 +789,21 @@ func (e *Encoder) buildTemplate(b *colBuilder) (int, bool) {
 	if nd == 0 {
 		return 0, false
 	}
+	stride := width + 1
+	if !matchTemplate(data[1:], tmpl, stride, count) {
+		return 0, false
+	}
+	// Digits at the end that never change, such as a time zone, stay text.
+	digits := nd
+	for nd > 1 && sameByte(data[1+int(digitPos[nd-1]):], stride, count) {
+		nd--
+	}
+	e.fixedDigits = digits - nd
 	nchunks := (nd + templateChunk - 1) / templateChunk
 	for len(e.chunks) < nchunks {
 		e.chunks = append(e.chunks, nil)
 		e.chunkPlans = append(e.chunkPlans, vecPlan{})
-	}
-	stride := width + 1
-	if !matchTemplate(data[1:], tmpl, stride, count) {
-		return 0, false
+		e.chunkTimes = append(e.chunkTimes, false)
 	}
 	for c := 0; c < nchunks; c++ {
 		if cap(e.chunks[c]) < count {
@@ -822,8 +835,10 @@ func (e *Encoder) buildTemplate(b *colBuilder) (int, bool) {
 			e.chunks[c][i] = v
 		}
 	}
-	size := 3 + width
+	size := 4 + width
 	for c := 0; c < nchunks; c++ {
+		digits := min(templateChunk, nd-c*templateChunk)
+		e.chunkTimes[c] = c == 0 && linearize(e.chunks[c], digits)
 		e.chunkPlans[c] = e.planVec(e.chunks[c])
 		size += 1 + e.chunkPlans[c].size
 	}
@@ -896,12 +911,16 @@ func (e *Encoder) appendTemplate(dst []byte, b *colBuilder) []byte {
 			nd++
 		}
 	}
+	nd -= e.fixedDigits
 	nchunks := (nd + templateChunk - 1) / templateChunk
 	dst = append(dst, strTemplate, byte(width))
 	dst = append(dst, tmpl...)
-	dst = append(dst, byte(nchunks))
+	dst = append(dst, byte(e.fixedDigits), byte(nchunks))
 	for c := 0; c < nchunks; c++ {
 		digits := min(templateChunk, nd-c*templateChunk)
+		if e.chunkTimes[c] {
+			digits |= chunkIsTime
+		}
 		dst = append(dst, byte(digits))
 		dst = e.appendPlanned(dst, e.chunks[c], &e.chunkPlans[c])
 	}
@@ -933,4 +952,14 @@ func hashBytes(s []byte, seed uint64) uint64 {
 	h ^= h >> 32
 	h *= m
 	return h ^ h>>29
+}
+
+// sameByte reports whether count bytes stride apart are all data[0].
+func sameByte(data []byte, stride, count int) bool {
+	for i := range count {
+		if data[i*stride] != data[0] {
+			return false
+		}
+	}
+	return true
 }

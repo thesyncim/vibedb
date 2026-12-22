@@ -623,7 +623,7 @@ func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
 func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 	width := int(r.u8())
 	tmpl := r.bytes(width)
-	nchunks := int(r.u8())
+	fixed, nchunks := int(r.u8()), int(r.u8())
 	if r.bad || width == 0 {
 		return ErrCorrupt
 	}
@@ -638,7 +638,8 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 			nd++
 		}
 	}
-	if nd == 0 || nchunks != (nd+templateChunk-1)/templateChunk {
+	nd -= fixed
+	if nd <= 0 || nchunks != (nd+templateChunk-1)/templateChunk {
 		return ErrCorrupt
 	}
 	stride := width + 1
@@ -656,8 +657,11 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 		row[width] = '"'
 	}
 	for c := 0; c < nchunks; c++ {
-		digits := int(r.u8())
-		if r.bad || digits != min(templateChunk, nd-c*templateChunk) {
+		head := int(r.u8())
+		digits := head &^ chunkIsTime
+		cal, dated := newCalendar(digits)
+		isTime := head != digits
+		if r.bad || digits != min(templateChunk, nd-c*templateChunk) || isTime && !dated {
 			return ErrCorrupt
 		}
 		vals := d.readVec(r, n)
@@ -666,6 +670,12 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 		}
 		pos := digitPos[c*templateChunk : c*templateChunk+digits]
 		for i, v := range vals {
+			if isTime {
+				var ok bool
+				if v, ok = cal.digits(v); !ok {
+					return ErrCorrupt
+				}
+			}
 			if v < 0 {
 				return ErrCorrupt
 			}

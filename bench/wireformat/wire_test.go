@@ -1,8 +1,11 @@
 package wireformat
 
 import (
+	"bytes"
 	"fmt"
+	"math/rand"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -191,4 +194,87 @@ func touchViews(d *colwire.Decoder) int64 {
 		}
 	}
 	return sum
+}
+
+// TestStreamSizes compares sizes on streams of many batches, where each format
+// may use what it carries from batch to batch: Arrow its schema and delta
+// dictionaries, colwire its symbol tables and document catalogs. ClickHouse
+// blocks stand alone. Run with WIRE_STREAMS=64,256.
+func TestStreamSizes(t *testing.T) {
+	list := os.Getenv("WIRE_STREAMS")
+	if list == "" {
+		t.Skip("set WIRE_STREAMS=64,256")
+	}
+	const rows = 4096
+	var lines []string
+	for _, field := range strings.Split(list, ",") {
+		batches, err := strconv.Atoi(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range cw.Shapes {
+			lines = append(lines, streamSizes(t, s, batches, rows, false))
+			if s.Name == "jsondoc" {
+				lines = append(lines, streamSizes(t, s, batches, rows, true))
+			}
+		}
+	}
+	t.Logf("\n| shape | batches | json rows | colwire | clickhouse+lz4 | arrow ipc+zstd |\n|---|---|---|---|---|---|\n%s",
+		strings.Join(lines, "\n"))
+}
+
+func streamSizes(t *testing.T, s cw.Shape, batches, rows int, shred bool) string {
+	rng := rand.New(rand.NewSource(5))
+	enc := colwire.NewEncoder(s.Cols, colwire.Options{Shred: shred, Stream: true})
+	var dec colwire.Decoder
+	var arrow *ArrowEncoder
+	var ch *CHEncoder
+	var buf []byte
+	var json, col, block int
+	spelled := make([][]string, rows)
+	for b := range batches {
+		for i := range spelled {
+			spelled[i] = s.Gen(rng, b*rows+i)
+		}
+		cells, typed := cw.Cells(spelled), Typed(s, spelled)
+		if arrow == nil {
+			arrow, ch = NewArrowEncoder(typed, "zstd"), NewCHEncoder(typed, compress.LZ4)
+		}
+		buf = cw.AppendJSONRows(buf[:0], cells)
+		json += len(buf)
+		for c := range s.Cols {
+			for _, row := range cells {
+				enc.AppendCell(c, row[c])
+			}
+		}
+		enc.EndRows(rows)
+		buf = enc.AppendBatch(buf[:0])
+		col += len(buf)
+		if _, err := dec.Decode(buf); err != nil {
+			t.Fatal(err)
+		}
+		for c := range s.Cols {
+			got, err := dec.Column(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range got {
+				if !bytes.Equal(got[i].AppendJSON(nil), cells[i][c].AppendJSON(nil)) {
+					t.Fatalf("%s batch %d row %d column %d differs", s.Name, b, i, c)
+				}
+			}
+		}
+		arrow.Append(typed)
+		block += len(ch.Encode(typed))
+	}
+	name := s.Name
+	if shred {
+		name += ", shredded"
+	}
+	per := func(n int) float64 { return float64(n) / float64(batches*rows) }
+	against := func(n int) string {
+		return fmt.Sprintf("%.2f (%.0f%% smaller)", per(n), 100*(1-float64(col)/float64(n)))
+	}
+	return fmt.Sprintf("| %s | %d | %.1f | %.2f | %s | %s |", name, batches, per(json), per(col),
+		against(block), against(len(arrow.Finish())))
 }

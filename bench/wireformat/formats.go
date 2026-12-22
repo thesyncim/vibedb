@@ -50,13 +50,14 @@ type ArrowEncoder struct {
 	builder *array.RecordBuilder
 	opts    []ipc.Option
 	out     bytes.Buffer
+	stream  *ipc.Writer
 }
 
 // NewArrowEncoder returns an encoder; codec is "", "lz4", or "zstd".
 func NewArrowEncoder(cols []Column, codec string) *ArrowEncoder {
 	mem := memory.NewGoAllocator()
 	schema := ArrowSchema(cols)
-	opts := []ipc.Option{ipc.WithSchema(schema), ipc.WithAllocator(mem)}
+	opts := []ipc.Option{ipc.WithSchema(schema), ipc.WithAllocator(mem), ipc.WithDictionaryDeltas(true)}
 	switch codec {
 	case "lz4":
 		opts = append(opts, ipc.WithLZ4())
@@ -68,6 +69,17 @@ func NewArrowEncoder(cols []Column, codec string) *ArrowEncoder {
 
 // Encode returns the IPC stream bytes for cols, valid until the next call.
 func (e *ArrowEncoder) Encode(cols []Column) []byte {
+	e.out.Reset()
+	e.Append(cols)
+	return e.Finish()
+}
+
+// Append writes cols as the next record batch of the stream. A dictionary is
+// sent once and extended by deltas.
+func (e *ArrowEncoder) Append(cols []Column) {
+	if e.stream == nil {
+		e.stream = ipc.NewWriter(&e.out, e.opts...)
+	}
 	for i, c := range cols {
 		fb := e.builder.Field(i)
 		for r, ok := range c.Valid {
@@ -92,15 +104,18 @@ func (e *ArrowEncoder) Encode(cols []Column) []byte {
 		}
 	}
 	rec := e.builder.NewRecord()
-	e.out.Reset()
-	w := ipc.NewWriter(&e.out, e.opts...)
-	if err := w.Write(rec); err != nil {
+	defer rec.Release()
+	if err := e.stream.Write(rec); err != nil {
 		panic(err)
 	}
-	if err := w.Close(); err != nil {
+}
+
+// Finish closes the stream and returns its bytes.
+func (e *ArrowEncoder) Finish() []byte {
+	if err := e.stream.Close(); err != nil {
 		panic(err)
 	}
-	rec.Release()
+	e.stream = nil
 	return e.out.Bytes()
 }
 
