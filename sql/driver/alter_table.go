@@ -447,7 +447,15 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		if alt.Column.CheckSQL != "" {
 			t.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
-			t.meta.invalidateCompiledConstraints()
+			if err := t.meta.validateRules(); err != nil {
+				last := len(t.meta.Checks) - 1
+				t.meta.Checks = t.meta.Checks[:last]
+				if len(t.meta.CheckNames) > last {
+					t.meta.CheckNames = t.meta.CheckNames[:last]
+				}
+				t.meta.invalidateCompiledConstraints()
+				return err
+			}
 			if _, err := d.persistCatalogLocked(); err != nil {
 				return err
 			}

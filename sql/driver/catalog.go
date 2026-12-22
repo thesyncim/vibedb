@@ -207,6 +207,33 @@ func (m *tableMeta) addCheckConstraint(name, checkSQL string) {
 	}
 }
 
+// validateRules compiles the table's CHECK and generated column expressions
+// before a definition is published, so that one no row could ever satisfy
+// fails its DDL instead of every later write.
+func (m *tableMeta) validateRules() error {
+	if m == nil {
+		return nil
+	}
+	m.invalidateCompiledConstraints()
+	if cc := m.compiledConstraintsFor(); cc != nil {
+		for i := len(m.Triggers); i < len(cc.checks); i++ {
+			if err := cc.checks[i].runner.compileErr; err != nil {
+				return fmt.Errorf("vibedb: CHECK constraint %q: %w", cc.checks[i].sql, err)
+			}
+		}
+	}
+	if m.Schema != nil {
+		for i := range m.Schema.Fields {
+			if f := &m.Schema.Fields[i]; f.GeneratedExpr != "" {
+				if err := refuseRelativeLiteral("SELECT ("+f.GeneratedExpr+") FROM _row", m); err != nil {
+					return fmt.Errorf("vibedb: generated column %q: %w", f.Path, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (m *tableMeta) dropCheckConstraint(cname string) bool {
 	if m == nil || cname == "" {
 		return false

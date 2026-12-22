@@ -861,7 +861,9 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			} else {
 				meta.addCheckConstraint(alt.NewName, chkSQL)
 			}
-			meta.invalidateCompiledConstraints()
+			if err := meta.validateRules(); err != nil {
+				return transform, false, err
+			}
 		case sqlast.AlterDropConstraint:
 			cname := alt.NewName
 			if tr, isTrigger, err := ParseReplicatedTriggerCheck(cname, ""); isTrigger {

@@ -51,7 +51,7 @@ func checkQuery(predicate string) string {
 
 func initCompiledStmtPool(p *compiledStmtPool, sql string, columns sqlast.ColumnTypeResolver) {
 	p.sql, p.columns = sql, columns
-	stmt, err := prepareTypedSelect(sql, columns)
+	stmt, err := prepareRule(sql, columns)
 	if err != nil {
 		p.compileErr = err
 		return
@@ -69,7 +69,7 @@ func (p *compiledStmtPool) acquire() (*compiledStmtRunner, error) {
 	if v := p.pool.Get(); v != nil {
 		return v.(*compiledStmtRunner), nil
 	}
-	stmt, err := prepareTypedSelect(p.sql, p.columns)
+	stmt, err := prepareRule(p.sql, p.columns)
 	if err != nil {
 		return nil, err
 	}
