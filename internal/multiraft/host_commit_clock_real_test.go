@@ -95,9 +95,9 @@ func steppedEntryClock(start int64) *hlc.Clock {
 	return hlc.NewClock(func() int64 { return now.Add(1_000) }, hlc.DefaultMaxOffset)
 }
 
-func commitClockSessionOpen(identity sqldriver.ReplicatedShardStoreIdentity, client byte) []byte {
+func sessionOpenCommand(identity sqldriver.ReplicatedShardStoreIdentity, client byte) replication.Command {
 	binding := identity.Binding
-	encoded, err := replication.AppendCommand(nil, replication.Command{
+	return replication.Command{
 		Kind:                   replication.CommandSessionOpen,
 		ClusterID:              replication.ID128(binding.ClusterID),
 		ClusterIncarnation:     replication.ID128(binding.ClusterIncarnation),
@@ -119,7 +119,11 @@ func commitClockSessionOpen(identity sqldriver.ReplicatedShardStoreIdentity, cli
 		ClientSequence:         1,
 		Fingerprint:            sha256.Sum256([]byte{'c', 'l', 'o', 'c', 'k', client}),
 		NextDeadlineUnixNano:   2_000_000_000_000_000_000,
-	})
+	}
+}
+
+func commitClockSessionOpen(identity sqldriver.ReplicatedShardStoreIdentity, client byte) []byte {
+	encoded, err := replication.AppendCommand(nil, sessionOpenCommand(identity, client))
 	if err != nil {
 		panic(err)
 	}

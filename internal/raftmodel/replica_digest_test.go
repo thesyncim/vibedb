@@ -135,7 +135,8 @@ func TestReplicaDigestsNameTheMinority(t *testing.T) {
 				t.Fatalf("observer saw %d changes", len(reported))
 			}
 			// The findings belong to the leading term: a new leader starts over.
-			g.nodes[1].digests.request(g.nodes[1], 2, g.term+1, got.Index+1)
+			heartbeat, from, term := pb.MsgHeartbeat, uint64(2), g.term+1
+			g.nodes[1].receiveDigest(&pb.Message{Type: &heartbeat, From: &from, Term: &term})
 			if status := g.nodes[1].DigestStatus(); status != (ReplicaDigestStatus{}) || len(reported) != 3 {
 				t.Fatalf("a follower still reports %+v", status)
 			}

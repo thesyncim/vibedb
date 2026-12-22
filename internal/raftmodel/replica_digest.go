@@ -29,7 +29,8 @@ const (
 
 	// digestCheckEntries paces checks of a busy group.
 	digestCheckEntries = 64
-	// digestAbandonEntries ends a check that a stopped replica never answers.
+	// digestAbandonEntries ends a check that a lagging replica has not
+	// answered. A stopped replica holds up no check past its pace.
 	digestAbandonEntries = 256 * digestCheckEntries
 )
 
@@ -136,6 +137,10 @@ func ValidDigestContext(kind pb.MessageType, entries bool, context []byte) bool 
 
 // receiveDigest consumes a validated inbound request or report.
 func (n *Node) receiveDigest(message *pb.Message) {
+	if kind := message.GetType(); (kind == pb.MsgApp || kind == pb.MsgHeartbeat) &&
+		n.digests.index != 0 && message.GetTerm() > n.digests.term {
+		n.digests.reset() // another replica leads now
+	}
 	context := message.GetContext()
 	if len(context) == 0 {
 		return
@@ -157,7 +162,7 @@ func (d *replicaDigests) start(n *Node, term, last uint64) {
 	}
 	if d.term == term && d.index != 0 {
 		if last < d.index+digestCheckEntries ||
-			!d.complete(n) && !d.differs() && last < d.index+digestAbandonEntries {
+			last < d.index+digestAbandonEntries && !d.differs() && d.awaiting(n) {
 			return
 		}
 	}
@@ -214,12 +219,22 @@ func (d *replicaDigests) complete(n *Node) bool {
 	return true
 }
 
+// awaiting reports whether a running voter may still answer the check.
+func (d *replicaDigests) awaiting(n *Node) bool {
+	for _, voter := range n.published.ConfState.GetVoters() {
+		if voter == n.id || d.reported(voter) {
+			continue
+		}
+		if progress, found := n.Progress(voter); found && progress.RecentActive {
+			return true
+		}
+	}
+	return !d.ownKnown
+}
+
 func (d *replicaDigests) request(n *Node, leader, term, index uint64) {
 	if term < d.askedTerm {
 		return
-	}
-	if term > d.term && d.index != 0 {
-		d.reset() // another replica leads now
 	}
 	if term != d.askedTerm || leader != d.askedBy || index != d.askedIndex {
 		d.askedBy, d.askedTerm, d.askedIndex = leader, term, index
