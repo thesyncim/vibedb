@@ -1432,6 +1432,119 @@ func (t *InteractiveTxn) ReadLatest(ctx context.Context, groupID uint64, key []b
 	}
 }
 
+// ReadLatestBatchInto reports which of keys exist at the current latest visible
+// state (reading own staged writes first, then one ReadMVCCBatch RPC), reusing
+// scratch so a warmed call allocates nothing. Keys hitting an active intent
+// conflict fall back to ReadLatest.
+func (t *InteractiveTxn) ReadLatestBatchInto(ctx context.Context, groupID uint64, keys [][]byte, scratch *ScanScratch) ([]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if len(keys) == 1 {
+		_, found, _, err := t.ReadLatest(ctx, groupID, keys[0])
+		if err != nil {
+			return nil, err
+		}
+		if scratch == nil {
+			return []bool{found}, nil
+		}
+		scratch.found = append(scratch.found[:0], found)
+		return scratch.found, nil
+	}
+	defer t.exitOp(t.enterOp())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.RenewRowLocksIfDue(ctx); err != nil {
+		return nil, err
+	}
+	var founds []bool
+	if scratch == nil {
+		founds = make([]bool, len(keys))
+	} else {
+		scratch.found = slices.Grow(scratch.found[:0], len(keys))[:len(keys)]
+		founds = scratch.found
+		clear(founds)
+	}
+	t.mu.Lock()
+	if err := t.checkActiveLocked(ctx); err != nil {
+		t.mu.Unlock()
+		return nil, err
+	}
+	t.touchActivityLocked()
+	var g *txnGroupState
+	if t.ws != nil {
+		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+			g = &t.ws.groups[gidx]
+		}
+	}
+	var remoteIdx []int
+	var remoteKeys [][]byte
+	if scratch != nil {
+		clear(scratch.remoteKeys)
+		remoteIdx, remoteKeys = scratch.remoteIdx[:0], scratch.remoteKeys[:0]
+		defer func() {
+			clear(remoteKeys)
+			scratch.remoteIdx, scratch.remoteKeys = remoteIdx[:0], remoteKeys[:0]
+		}()
+	}
+	for i, key := range keys {
+		if g != nil {
+			if widx := t.ws.findWrite(g, key); widx >= 0 {
+				founds[i] = g.writes.At(widx).op != WriteOpDelete
+				continue
+			}
+		}
+		remoteIdx = append(remoteIdx, i)
+		remoteKeys = append(remoteKeys, key)
+	}
+	batchReader := t.coord.batchReader
+	txnID := t.id
+	t.mu.Unlock()
+
+	if len(remoteKeys) == 0 {
+		return founds, nil
+	}
+	if batchReader == nil || len(remoteKeys) == 1 {
+		for j, idx := range remoteIdx {
+			_, found, _, err := t.ReadLatest(ctx, groupID, remoteKeys[j])
+			if err != nil {
+				return nil, err
+			}
+			founds[idx] = found
+		}
+		return founds, nil
+	}
+	nowTS := t.coord.cfg.Clock.Now()
+	freshCut := hlc.ReadCut{ReadTS: nowTS, MaxTS: nowTS}
+	batchRes, err := batchReader.ReadMVCCBatch(ctx, groupID, remoteKeys, freshCut, txnID)
+	if err != nil || len(batchRes) != len(remoteKeys) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrTxnClosed
+	}
+	var fallback []int
+	for j, res := range batchRes {
+		if res.IntentConflict {
+			fallback = append(fallback, j)
+			continue
+		}
+		if !res.VersionTS.IsEmpty() {
+			t.coord.cfg.Clock.Absorb(res.VersionTS)
+		}
+		founds[remoteIdx[j]] = res.Found
+	}
+	for _, j := range fallback {
+		_, found, _, err := t.ReadLatest(ctx, groupID, remoteKeys[j])
+		if err != nil {
+			return nil, err
+		}
+		founds[remoteIdx[j]] = found
+	}
+	return founds, nil
+}
+
 // AdvanceReadCut advances the transaction's ReadCut to at least minTS (or a fresh
 // coordinator clock cut). Used in READ COMMITTED mode after waking from a row lock
 // so subsequent writes against the newly observed committed row do not hit stale-snapshot
