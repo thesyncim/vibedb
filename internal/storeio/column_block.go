@@ -26,7 +26,25 @@ const (
 	// ColumnBlockJSON carries exact JSON spellings; value i is
 	// Data[Spans[i].Start:Spans[i].End].
 	ColumnBlockJSON
+	// ColumnBlockShapes carries values split by document shape: value i has
+	// shape Shapes[Codes[i]] and is the next unread row of its columns. Only a
+	// workspace with SplitShapes set produces it, for a column with objects or
+	// arrays.
+	ColumnBlockShapes
 )
+
+// ColumnShape is the values of one shape within a ColumnBlockShapes column.
+// A value's exact JSON spelling is Static with hole h's value inserted at
+// Holes[h]. A scalar has an empty Static and one hole.
+type ColumnShape struct {
+	// Static is stable for the shape: equal bytes and Holes name equal shapes
+	// in any leaf.
+	Static []byte
+	Holes  []uint32
+	Rows   int
+	// Columns holds one column per hole, each with a value in all Rows rows.
+	Columns []ColumnBlock
+}
 
 // ColumnSpan is one value's position in ColumnBlock.Data.
 type ColumnSpan struct{ Start, End uint32 }
@@ -49,11 +67,22 @@ type ColumnBlock struct {
 	Width   int
 	Data    []byte
 	Spans   []ColumnSpan
+	Shapes  []ColumnShape
 }
 
 // ColumnBlockWorkspace is the reusable state of VisitColumnBlocks. It
 // allocates nothing once its buffers fit the leaves it reads.
 type ColumnBlockWorkspace struct {
+	// SplitShapes delivers columns with objects or arrays as ColumnBlockShapes
+	// instead of rendering their text.
+	SplitShapes bool
+
+	shapes    []ColumnShape
+	holes     []uint32
+	holeCols  []ColumnBlock
+	holeData  []columnBlockScratch // one per hole column of the current blocks
+	holesUsed int
+
 	filter   *UnifiedProjectionFilter
 	resolved []columnShapePaths  // per shape ordinal, kept across leaves
 	sources  []columnSource      // per shape and column
@@ -132,11 +161,13 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 		n += int64(cap(p.ends)+cap(p.static)) + int64(cap(p.paths))*40
 	}
 	n += int64(cap(w.pieces.spans))*8 + int64(cap(w.pieces.data)) + int64(cap(w.bounds))*40
-	columns := w.columns[:cap(w.columns)]
-	for i := range columns {
-		c := &columns[i]
-		n += int64(cap(c.present)+cap(c.ints)+cap(c.spans)+cap(c.parts))*8 +
-			int64(cap(c.entries))*24 + int64(cap(c.data))
+	n += int64(cap(w.shapes))*80 + int64(cap(w.holes))*4 + int64(cap(w.holeCols))*256
+	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
+		for i := range columns {
+			c := &columns[i]
+			n += int64(cap(c.present)+cap(c.ints)+cap(c.spans)+cap(c.parts))*8 +
+				int64(cap(c.entries))*24 + int64(cap(c.data))
+		}
 	}
 	return n
 }
@@ -146,9 +177,12 @@ func (w *ColumnBlockWorkspace) Release() {
 	clear(w.sources[:cap(w.sources)])
 	clear(w.views[:cap(w.views)])
 	clear(w.blocks[:cap(w.blocks)])
-	columns := w.columns[:cap(w.columns)]
-	for i := range columns {
-		clear(columns[i].entries[:cap(columns[i].entries)])
+	clear(w.shapes[:cap(w.shapes)])
+	clear(w.holeCols[:cap(w.holeCols)])
+	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
+		for i := range columns {
+			clear(columns[i].entries[:cap(columns[i].entries)])
+		}
 	}
 }
 
@@ -267,6 +301,7 @@ func (w *ColumnBlockWorkspace) load(
 		w.columns = next
 	}
 	w.columns = w.columns[:fields]
+	w.shapes, w.holes, w.holeCols, w.holesUsed = w.shapes[:0], w.holes[:0], w.holeCols[:0], 0
 	for i := range w.blocks {
 		if !w.loadColumn(i, start, rows) {
 			return false
@@ -547,12 +582,13 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 	b := &w.blocks[col]
 	*b = ColumnBlock{}
 	var lead *compactStreamView
-	carriers := 0
+	carriers, split := 0, false
 	for s := range shapes {
 		source := &w.sources[s*fields+col]
 		if source.kind == columnPathAbsent {
 			continue
 		}
+		split = split || w.SplitShapes && source.kind == columnPathContainer
 		kind := ColumnBlockJSON
 		var view *compactStreamView
 		if source.kind == columnPathScalar {
@@ -581,10 +617,11 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 		}
 		b.Present = scratch.present
 	}
+	if split {
+		return w.loadShapes(col, start)
+	}
 	if b.Kind == ColumnBlockDigits {
-		b.Prefix, _ = lead.dictionaryEntry(0)
-		b.Suffix, _ = lead.dictionaryEntry(1)
-		b.Width = int(lead.data[1])
+		b.setAffixes(lead)
 	}
 
 	// Each shape's values decode into one run. A column one shape carries is
@@ -629,6 +666,18 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 			mergeShapeRuns(scratch.ints, w.rowShape, scratch.parts)
 		}
 	}
+	b.lend(scratch)
+	return true
+}
+
+func (b *ColumnBlock) setAffixes(v *compactStreamView) {
+	b.Prefix, _ = v.dictionaryEntry(0)
+	b.Suffix, _ = v.dictionaryEntry(1)
+	b.Width = int(v.data[1])
+}
+
+// lend points b at the values loaded into scratch for its kind.
+func (b *ColumnBlock) lend(scratch *columnBlockScratch) {
 	switch b.Kind {
 	case ColumnBlockJSON:
 		b.Spans, b.Data = scratch.spans[:b.Count], scratch.data
@@ -637,7 +686,83 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 	default:
 		b.Ints = scratch.ints[:b.Count]
 	}
+}
+
+// loadShapes fills column col with one ColumnShape per leaf shape that
+// carries it. Every stored stream decodes into a column of its own.
+func (w *ColumnBlockWorkspace) loadShapes(col, start int) bool {
+	b, scratch := &w.blocks[col], &w.columns[col]
+	b.Kind = ColumnBlockShapes
+	fields, first := len(w.blocks), len(w.shapes)
+	scratch.parts = columnGrow(scratch.parts, len(w.counts))
+	for s := range w.counts {
+		source := &w.sources[s*fields+col]
+		if source.kind == columnPathAbsent {
+			continue
+		}
+		scratch.parts[s] = len(w.shapes) - first
+		holes, columns := len(w.holes), len(w.holeCols)
+		shape := ColumnShape{Rows: w.counts[s].count}
+		if source.kind == columnPathContainer {
+			shape.Static = source.static[source.from:source.to]
+		}
+		for h := range source.holes {
+			at := 0
+			if source.kind == columnPathContainer {
+				at = int(readUint32(source.ends[(source.hole+h)*4:])) - source.from
+				if at < 0 || at > len(shape.Static) || h > 0 && uint32(at) < w.holes[len(w.holes)-1] {
+					return false
+				}
+			}
+			w.holes = append(w.holes, uint32(at))
+			if !w.loadHole(&w.views[source.view+h], s, start) {
+				return false
+			}
+		}
+		shape.Holes, shape.Columns = w.holes[holes:], w.holeCols[columns:]
+		w.shapes = append(w.shapes, shape)
+	}
+	b.Shapes = w.shapes[first:]
+	scratch.ints = columnGrow(scratch.ints, b.Count)
+	b.Codes = scratch.ints
+	if len(w.counts) == 1 {
+		clear(b.Codes)
+		return true
+	}
+	k := 0
+	for _, s := range w.rowShape {
+		if w.sources[int(s)*fields+col].kind != columnPathAbsent {
+			b.Codes[k] = int64(scratch.parts[s])
+			k++
+		}
+	}
 	return true
+}
+
+// loadHole appends one stream's values for shape's rows to w.holeCols.
+func (w *ColumnBlockWorkspace) loadHole(view *compactStreamView, shape, start int) bool {
+	if w.holesUsed == len(w.holeData) {
+		w.holeData = append(w.holeData, columnBlockScratch{})
+	}
+	scratch := &w.holeData[w.holesUsed]
+	w.holesUsed++
+	scratch.entries, scratch.data = scratch.entries[:0], scratch.data[:0]
+	n := w.counts[shape].count
+	b := ColumnBlock{Kind: columnBlockClass(view), Count: n}
+	ok := false
+	if b.Kind == ColumnBlockJSON {
+		scratch.spans = columnGrow(scratch.spans, n)
+		ok = w.loadSpans(scratch, view, shape, start, scratch.spans)
+	} else {
+		if b.Kind == ColumnBlockDigits {
+			b.setAffixes(view)
+		}
+		scratch.ints = columnGrow(scratch.ints, n)
+		ok = w.loadInts(scratch, b.Kind, view, shape, start, scratch.ints)
+	}
+	b.lend(scratch)
+	w.holeCols = append(w.holeCols, b)
+	return ok
 }
 
 // mergeShapeRuns moves each shape's run, starting at next[shape], to the
