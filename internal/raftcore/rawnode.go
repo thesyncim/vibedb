@@ -480,6 +480,30 @@ func (rn *RawNode) BasicStatus() BasicStatus {
 	return getBasicStatus(rn.raft)
 }
 
+// ScalarStatus holds the fixed-width fields of BasicStatus without allocating
+// a pb.HardState on the heap.
+type ScalarStatus struct {
+	Term           uint64
+	Commit         uint64
+	Lead           uint64
+	Applied        uint64
+	LeadTransferee uint64
+	RaftState      StateType
+}
+
+// ScalarStatus returns the fixed-width fields of BasicStatus without allocating.
+func (rn *RawNode) ScalarStatus() ScalarStatus {
+	r := rn.raft
+	return ScalarStatus{
+		Term:           r.Term,
+		Commit:         r.raftLog.committed,
+		Lead:           r.lead,
+		Applied:        r.raftLog.applied,
+		LeadTransferee: r.leadTransferee,
+		RaftState:      r.state,
+	}
+}
+
 // TermAndState returns the current term and Raft role without allocating.
 func (rn *RawNode) TermAndState() (uint64, StateType) {
 	return rn.raft.Term, rn.raft.state
@@ -487,6 +511,9 @@ func (rn *RawNode) TermAndState() (uint64, StateType) {
 
 // Term returns the current Raft term without allocating.
 func (rn *RawNode) Term() uint64 { return rn.raft.Term }
+
+// RaftState returns the current Raft role without allocating.
+func (rn *RawNode) RaftState() StateType { return rn.raft.state }
 
 // CommitIndex returns the current Raft commit index without allocating.
 func (rn *RawNode) CommitIndex() uint64 { return rn.raft.raftLog.committed }
