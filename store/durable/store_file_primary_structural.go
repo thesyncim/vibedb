@@ -902,8 +902,17 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}
 	tabletID := path.tabletID()
 
+	txBase := state
+	txFileEnd := state.fileEnd
+	txNextLogicalID := state.root.NextLogicalID
+	if c.absorbOverlayStructuralPendingParent {
+		if base := c.primaryCheckpointBaseState(); base != nil {
+			txBase = base
+			txFileEnd = base.fileEnd
+		}
+	}
 	if err := c.refreshReusableFor(
-		state, c.options.maxTransactionPages, c.options.freeFoldLimit,
+		txBase, c.options.maxTransactionPages, c.options.freeFoldLimit,
 	); err != nil {
 		return err
 	}
@@ -912,8 +921,8 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		storeio.WriteTransactionOptions{
 			StoreID: c.storeID, Generation: generation,
 			PageSize:         uint32(c.options.PageSize),
-			FileEnd:          state.fileEnd,
-			NextLogicalID:    state.root.NextLogicalID,
+			FileEnd:          txFileEnd,
+			NextLogicalID:    txNextLogicalID,
 			Reusable:         c.reusable,
 			ReuseJournal:     c.reuseJournal,
 			ReusableIndex:    &c.freeExtentIndex,
@@ -1455,6 +1464,12 @@ stageStructuralExactAndState:
 	}
 	abort = false
 	c.installPrimaryExactResidentLocked(preparedExact)
+	if c.absorbOverlayStructuralPendingParent {
+		c.primaryPendingParents = c.primaryPendingParents[:0]
+		c.retirePrimaryVolatileRefLocked(c.absorbOverlayStructuralVolatile)
+		c.absorbOverlayStructuralPendingParent = false
+		c.absorbOverlayStructuralVolatile = storeio.PageRef{}
+	}
 	if c.absorbOverlayOnStructural {
 		if c.absorbOverlayStructuralSingle {
 			c.primaryUnifiedOverlay.markBucketFolded(c.absorbOverlayStructuralBucket, generation)
