@@ -144,9 +144,12 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.dropOwnedColumnSequencesLocked(definition.Table, key)
 	case sqlast.AlterSetNotNull:
+		json := isJSONColumnPath(t.meta, definition.Field.Path)
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = true
-			fields[idx].Types &^= store.SchemaNull
+			if !json {
+				fields[idx].Types &^= store.SchemaNull
+			}
 			return fields, nil
 		})
 		if err != nil || noOp {
@@ -177,9 +180,10 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterSetType:
+		toJSON := statement.Tree().AlterTable != nil && declaredJSONColumn(&statement.Tree().AlterTable.Column) != nil
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			newTypes := definition.Field.Types
-			if !fields[idx].Required {
+			if !fields[idx].Required || toJSON {
 				newTypes |= store.SchemaNull
 			}
 			fields[idx].Types = newTypes
@@ -205,6 +209,15 @@ func (d *database) alterTableLockedContext(
 			sqlType = alt.Column.SQLType
 		}
 		targetPtr := definition.Field.Path
+		conv, err := newJSONColumnConverter(t.meta, statement.Tree().AlterTable)
+		if err != nil {
+			return err
+		}
+		defer conv.Close()
+		var transform *schemaDDLTransform
+		if conv != nil {
+			transform = &schemaDDLTransform{typeConv: conv}
+		}
 		return d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, t.meta.Indexes, schema, true,
 			func(meta *tableMeta) {

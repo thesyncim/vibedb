@@ -106,7 +106,7 @@ func (ctx *execCtx) extractRelationValues(
 			continue
 		}
 		raws, err := appendRelationPathColumn(
-			w.raws[column][:0], spool.columns[ordinal], suffix, w.cancel,
+			w.raws[column][:0], spool.columns[ordinal], suffix, p.valuePaths[column].json, w.cancel,
 		)
 		if err != nil {
 			return err
@@ -175,7 +175,7 @@ func (ctx *execCtx) extractRelationNums(
 			continue
 		}
 		raws, err := appendRelationPathColumn(
-			w.numRaws[:0], spool.columns[ordinal], suffix, w.cancel,
+			w.numRaws[:0], spool.columns[ordinal], suffix, path.json, w.cancel,
 		)
 		if err != nil {
 			return err
@@ -220,6 +220,7 @@ func appendRelationPathColumn(
 	dst []vibejson.RawValue,
 	column []scalar,
 	pointer vibejson.CompiledPointer,
+	json bool, // the path is a compiledPath.json, where null would be a value
 	cancel *CancelFlag,
 ) ([]vibejson.RawValue, error) {
 	dst = resize(dst, len(column))
@@ -228,7 +229,7 @@ func appendRelationPathColumn(
 			return dst[:row], err
 		}
 		if value.kind == kindNull {
-			if len(value.raw) == 0 {
+			if len(value.raw) == 0 || json {
 				dst[row] = vibejson.RawValue{}
 			} else {
 				// SQL outer extension is an explicit NULL. Propagate it

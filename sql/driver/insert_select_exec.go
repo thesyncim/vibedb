@@ -39,6 +39,7 @@ type insertSelectPlan struct {
 type insertSelectField struct {
 	key     []byte
 	integer bool
+	json    bool // SQL NULL leaves the member out
 }
 
 func (c *conn) prepareInsertSelectFields(ctx context.Context, plan *insertSelectPlan, table string, columns []*sqlast.PathExpr) error {
@@ -63,6 +64,7 @@ func (c *conn) prepareInsertSelectFields(ctx context.Context, plan *insertSelect
 			decl := &meta.Schema.Fields[j]
 			if decl.Path == string(ptr) {
 				field.integer = store.SchemaType(decl.Types)&^store.SchemaNull == store.SchemaInteger
+				field.json = isJSONColumn(meta, key)
 				break
 			}
 		}
@@ -76,12 +78,17 @@ func (c *conn) prepareInsertSelectFields(ctx context.Context, plan *insertSelect
 func (plan *insertSelectPlan) appendRow(dst []byte, cursor *query.Cursor, maxBytes int) []byte {
 	dst = append(dst, '{')
 	var buf [32]byte
+	wrote := false
 	for i, field := range plan.fields {
-		if i != 0 {
+		cell := cursor.Cell(i)
+		if field.json && cell.IsNull() {
+			continue
+		}
+		if wrote {
 			dst = append(dst, ',')
 		}
+		wrote = true
 		dst = append(dst, field.key...)
-		cell := cursor.Cell(i)
 		if field.integer && cell.Kind() == query.TypeNumber {
 			if v, ok := cell.Int64(); ok {
 				dst = strconv.AppendInt(dst, v, 10)
@@ -368,7 +375,7 @@ func (c *conn) insertSelectLocked(
 			document = cell.Payload()
 		}
 		document, err = applyColumnDefaultsAndIdentity(
-			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, c.exprEnv(&c.seqSession),
+			document, t.meta, limits.MaxDocumentBytes, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, c.exprEnv(&c.seqSession),
 		)
 		if err != nil {
 			c.pointRaw = conflictScratch
@@ -813,7 +820,7 @@ func (t *tx) stageInsertSelect(
 			document = cell.Payload()
 		}
 		document, err = applyColumnDefaultsAndIdentity(
-			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(&c.seqSession),
+			document, txTableMeta, state.limits.MaxDocumentBytes, InsertedColumns{Overriding: insert.Overriding, Columns: insert.Columns}, c.exprEnv(&c.seqSession),
 		)
 		if err != nil {
 			c.pointRaw = scratch

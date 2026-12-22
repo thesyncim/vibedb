@@ -286,15 +286,7 @@ func (t *tx) execTxJoinMutation(
 		}
 		seen[key] = struct{}{}
 		for i, a := range assignments {
-			cell := cursor.Cell(1 + i)
-			val := cell.JSON()
-			if cell.IsNull() || len(val) == 0 {
-				val = jsonNullBytes
-			} else if cell.Kind() == query.TypeNumber {
-				if integer, ok := canonicalComputedInteger(val, limits.MaxDocumentBytes); ok {
-					val = integer
-				}
-			}
+			val := computedColumnJSON(txMeta, a.Column, cursor.Cell(1+i), limits.MaxDocumentBytes)
 			patches[i] = jsonObjectPatch{
 				column: a.Column,
 				value:  val,

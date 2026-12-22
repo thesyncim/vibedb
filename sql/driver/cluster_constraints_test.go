@@ -156,7 +156,7 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 
 	// 1. ApplyDefaultsWithIdentity injects NOW(), coerces precision TIMESTAMP(3)
 	//    default by stripping offset, and coerces generated TIMESTAMPTZ by shifting to UTC.
-	doc, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"c1","raw_ts":"2024-06-01 16:00:00+02:00"}`), 64<<10, 0, ExprEnv{})
+	doc, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"c1","raw_ts":"2024-06-01 16:00:00+02:00"}`), 64<<10, InsertedColumns{}, ExprEnv{})
 	if err != nil {
 		t.Fatalf("ApplyDefaultsWithIdentity: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 	}
 
 	// 2. Explicit non-canonical TIMESTAMPTZ value on defaulted column is still coerced.
-	doc2, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"c2","raw_ts":"2024-06-01 10:00:00+00","created_at":"2024-06-01 12:00:00+02:00","local_ts":"2024-06-01 12:00:00+02:00"}`), 64<<10, 0, ExprEnv{})
+	doc2, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"c2","raw_ts":"2024-06-01 10:00:00+00","created_at":"2024-06-01 12:00:00+02:00","local_ts":"2024-06-01 12:00:00+02:00"}`), 64<<10, InsertedColumns{}, ExprEnv{})
 	if err != nil {
 		t.Fatalf("ApplyDefaultsWithIdentity explicit ts: %v", err)
 	}
@@ -195,10 +195,10 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 	}
 
 	// 4. Unparseable timestamp values MUST error through both ApplyDefaultsWithIdentity and ApplyGenerated.
-	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad1","raw_ts":"2024-06-01 10:00:00+00","created_at":"garbage"}`), 64<<10, 0, ExprEnv{}); err == nil {
+	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad1","raw_ts":"2024-06-01 10:00:00+00","created_at":"garbage"}`), 64<<10, InsertedColumns{}, ExprEnv{}); err == nil {
 		t.Fatalf("ApplyDefaultsWithIdentity accepted 'garbage' on TIMESTAMPTZ column")
 	}
-	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad2","raw_ts":"infinity"}`), 64<<10, 0, ExprEnv{}); err == nil {
+	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad2","raw_ts":"infinity"}`), 64<<10, InsertedColumns{}, ExprEnv{}); err == nil {
 		t.Fatalf("ApplyDefaultsWithIdentity accepted 'infinity' on generated TIMESTAMPTZ column")
 	}
 	if _, err := c.ApplyGenerated([]byte(`{"id":"bad3","raw_ts":"2024-06-01 10:00:00+00","created_at":12345,"local_ts":"2024-06-01 10:00:00"}`), 64<<10); err == nil {
@@ -214,7 +214,7 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 	if !tsOnly.HasDefaults() || !tsOnly.HasTypedColumns() {
 		t.Fatalf("ts_only flags = (HasDefaults=%v, HasTypedColumns=%v), want both true", tsOnly.HasDefaults(), tsOnly.HasTypedColumns())
 	}
-	coercedOnly, err := tsOnly.ApplyDefaultsWithIdentity([]byte(`{"id":"o1","occurred_at":"2024-06-01 12:00:00+02:00"}`), 64<<10, 0, ExprEnv{})
+	coercedOnly, err := tsOnly.ApplyDefaultsWithIdentity([]byte(`{"id":"o1","occurred_at":"2024-06-01 12:00:00+02:00"}`), 64<<10, InsertedColumns{}, ExprEnv{})
 	if err != nil {
 		t.Fatalf("ts_only ApplyDefaultsWithIdentity: %v", err)
 	}

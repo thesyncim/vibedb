@@ -408,7 +408,7 @@ func (c *ClusterTableConstraints) ValidateSchema(document []byte, maxDocumentByt
 // ApplyDefaults injects declared column DEFAULT values and computes GENERATED
 // ALWAYS AS (...) STORED columns into document on INSERT.
 func (c *ClusterTableConstraints) ApplyDefaults(document []byte, maxDocumentBytes int) ([]byte, error) {
-	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, vibesql.InsertOverridingNone, ExprEnv{})
+	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, InsertedColumns{}, ExprEnv{})
 }
 
 var (
@@ -536,14 +536,14 @@ func (c *ClusterTableConstraints) resolveSequenceProvider(env ExprEnv) ExprEnv {
 func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 	document []byte,
 	maxDocumentBytes int,
-	overriding vibesql.InsertOverriding,
+	inserted InsertedColumns,
 	env ExprEnv,
 ) ([]byte, error) {
 	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols && !c.hasTypedCols) {
 		return document, nil
 	}
 	resolved := c.resolveSequenceProvider(env)
-	return applyColumnDefaultsAndIdentity(document, c.meta, maxDocumentBytes, overriding, resolved)
+	return applyColumnDefaultsAndIdentity(document, c.meta, maxDocumentBytes, inserted, resolved)
 }
 
 // ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on

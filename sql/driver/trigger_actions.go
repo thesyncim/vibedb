@@ -152,6 +152,8 @@ type triggerProgram struct {
 	block      *compiledTriggerBlock
 	fn         *sqlfunc.Trigger
 	insert     *ast.Statement
+	// rewriteJSON marks an assignment to a JSON or JSONB column.
+	rewriteJSON bool
 }
 
 // compileRowTrigger compiles one trigger. table types the NEW and OLD columns
@@ -175,6 +177,12 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tab
 		}
 	}
 	a := &triggerProgram{fn: fn, pair: pair}
+	if table != nil && fn.RewriteColumn != "" {
+		// The table's compiled constraints are being built here.
+		for _, column := range compileJSONColumns(table) {
+			a.rewriteJSON = a.rewriteJSON || column.key == fn.RewriteColumn
+		}
+	}
 	check.action = a
 	if fn.Query != nil {
 		if !validTransitionQuery(fn, t) {
@@ -363,7 +371,7 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 			raw = cell.AppendJSON(r.trigger.encoded[:0])
 		}
 		if cell.IsNull() {
-			raw = jsonNullBytes
+			raw = sqlNullJSON(c.action.rewriteJSON)
 		}
 
 		if cell.Kind() == query.TypeNumber {

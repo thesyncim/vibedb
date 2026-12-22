@@ -197,7 +197,7 @@ func castScalarJSON(
 		*arena = (*arena)[:end]
 	}
 	raw := (*arena)[start:end:end]
-	value := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
+	value := classifyJSONInto(vibejson.RawValue{Src: raw}, arena)
 	return statementScalarValue{value: value, cell: cellFromScalar(value), exact: true}, nil
 }
 

@@ -226,7 +226,8 @@ func RewriteJSONDocumentDropColumn(document []byte, dropKey string, maxBytes int
 }
 
 // evalClusterAddedColumnDefault evaluates the constant DEFAULT expression of an
-// ALTER TABLE ... ADD COLUMN ... DEFAULT clause to canonical JSON bytes.
+// ALTER TABLE ... ADD COLUMN ... DEFAULT clause to canonical JSON bytes, none
+// for SQL NULL in a JSON column.
 func evalClusterAddedColumnDefault(column *sqlast.ColumnDef, maxBytes int) ([]byte, error) {
 	if column == nil || !column.HasDefault {
 		return nil, nil
@@ -239,12 +240,16 @@ func evalClusterAddedColumnDefault(column *sqlast.ColumnDef, maxBytes int) ([]by
 		return nil, err
 	}
 	if staticVal, ok := parseStaticDefaultLiteralJSON(defaultSQL); ok {
-		return staticVal, nil
+		return columnDefaultLiteral(declaredJSONColumn(column), staticVal)
 	}
 	if maxBytes <= 0 {
 		maxBytes = 64 * 1024
 	}
-	return evalDefaultExpressionJSON(defaultSQL, maxBytes, ExprEnv{})
+	value, null, err := evalDefaultExpression(defaultSQL, maxBytes, ExprEnv{})
+	if null && declaredJSONColumn(column) != nil {
+		return nil, err
+	}
+	return value, err
 }
 
 // RewriteJSONDocumentAddDefaultColumn injects top-level key colKey with raw
@@ -469,12 +474,29 @@ func ValidateAlterTypeDefaultCompatibility(defaultSQL string, newType sqlast.JSO
 	return nil
 }
 
-// AlterTypeNeedsRowRewrite reports whether changing oldType to newType (with
-// optional usingSQL) may mutate stored JSON document values.
-func AlterTypeNeedsRowRewrite(oldType, newType sqlast.JSONType, usingSQL string) bool {
+// declaredJSONColumn is column as a JSON or JSONB column, nil for any other.
+func declaredJSONColumn(column *sqlast.ColumnDef) *jsonColumnKey {
+	if column.SQLType != "JSON" && column.SQLType != "JSONB" {
+		return nil
+	}
+	key := ""
+	if column.Path != nil {
+		key = column.Path.Segments[0].Key
+	}
+	return &jsonColumnKey{key: key, binary: column.SQLType == "JSONB"}
+}
+
+// AlterTypeNeedsRowRewrite reports whether changing a column of oldType,
+// declared as oldSQL, to target's type (with optional usingSQL) may mutate
+// stored JSON document values.
+func AlterTypeNeedsRowRewrite(oldType sqlast.JSONType, oldSQL string, target *sqlast.ColumnDef, usingSQL string) bool {
 	if strings.TrimSpace(usingSQL) != "" {
 		return true
 	}
+	if declaredJSONColumn(target) != nil && oldSQL != "JSON" && oldSQL != "JSONB" {
+		return true // a stored null becomes an absent member
+	}
+	newType := target.Type
 	oldKind := oldType &^ sqlast.TypeNull
 	newKind := newType &^ sqlast.TypeNull
 	anyNonNull := sqlast.TypeAny &^ sqlast.TypeNull
@@ -487,6 +509,27 @@ func AlterTypeNeedsRowRewrite(oldType, newType sqlast.JSONType, usingSQL string)
 	return true
 }
 
+// newJSONColumnConverter converts the rows of a table whose column alt turns
+// into JSON or JSONB, where a stored null would become a value. It is nil when
+// the column already had such a type.
+func newJSONColumnConverter(before *tableMeta, alt *sqlast.AlterTableStmt) (*AlterTypeConverter, error) {
+	if alt == nil || alt.Column.Path == nil || declaredJSONColumn(&alt.Column) == nil {
+		return nil, nil
+	}
+	name := alt.Column.Path.Segments[0].Key
+	if isJSONColumn(before, name) {
+		return nil, nil
+	}
+	required := false
+	pointer := string(alt.Column.Path.AppendPointer(nil))
+	for i := range before.Schema.Fields {
+		if before.Schema.Fields[i].Path == pointer {
+			required = before.Schema.Fields[i].Required
+		}
+	}
+	return NewAlterTypeConverter(name, &alt.Column, required, alt.UsingSQL, before)
+}
+
 // AlterTypeConverter converts one top-level column in JSON documents for
 // ALTER TABLE ... ALTER COLUMN ... [SET DATA] TYPE ... [USING ...].
 type AlterTypeConverter struct {
@@ -494,19 +537,21 @@ type AlterTypeConverter struct {
 	targetType sqlast.JSONType
 	required   bool
 	usingSQL   string
+	json       bool // SQL NULL leaves the member out
 	stmt       *query.Statement
 }
 
 // NewAlterTypeConverter compiles a reusable converter for one ALTER COLUMN TYPE
 // statement. columns types the row the USING expression reads. Callers must
 // call Close when done.
-func NewAlterTypeConverter(colName string, targetType sqlast.JSONType, required bool, usingSQL string, columns sqlast.ColumnTypeResolver) (*AlterTypeConverter, error) {
+func NewAlterTypeConverter(colName string, target *sqlast.ColumnDef, required bool, usingSQL string, columns sqlast.ColumnTypeResolver) (*AlterTypeConverter, error) {
 	if colName == "" {
 		return nil, ErrInvalidTableDefinition
 	}
 	c := &AlterTypeConverter{
 		colName:    colName,
-		targetType: targetType &^ sqlast.TypeNull,
+		targetType: target.Type &^ sqlast.TypeNull,
+		json:       declaredJSONColumn(target) != nil,
 		required:   required,
 		usingSQL:   strings.TrimSpace(usingSQL),
 	}
@@ -611,7 +656,7 @@ func (c *AlterTypeConverter) ConvertDocument(document []byte, maxBytes int) ([]b
 			if !found {
 				return append([]byte(nil), document...), nil
 			}
-			convertedRaw = []byte("null")
+			convertedRaw = sqlNullJSON(c.json)
 		}
 	} else {
 		if !found || bytes.Equal(origRaw, []byte("null")) {
@@ -622,14 +667,11 @@ func (c *AlterTypeConverter) ConvertDocument(document []byte, maxBytes int) ([]b
 					Actual:  jsondoc.Null,
 				}
 			}
-			return append([]byte(nil), document...), nil
-		}
-		convertedRaw, err = coerceJSONValueToType(origRaw, c.targetType, c.colName)
-		if err != nil {
+			if !found || !c.json {
+				return append([]byte(nil), document...), nil
+			}
+		} else if convertedRaw, err = coerceJSONValueToType(origRaw, c.targetType, c.colName); err != nil {
 			return nil, err
-		}
-		if bytes.Equal(convertedRaw, origRaw) {
-			return append([]byte(nil), document...), nil
 		}
 	}
 
@@ -658,6 +700,10 @@ func (c *AlterTypeConverter) ConvertDocument(document []byte, maxBytes int) ([]b
 				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
 			}
 			keyBytes = keyText
+		}
+		if string(keyBytes) == c.colName && convertedRaw == nil {
+			replaced = true
+			continue
 		}
 		if wrote != 0 {
 			out = append(out, ',')

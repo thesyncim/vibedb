@@ -141,7 +141,7 @@ func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, d
 	raw := s.encoded[:0]
 	switch v.Kind {
 	case sqlfunc.KindNull:
-		raw = jsonNullBytes
+		raw = sqlNullJSON(a.rewriteJSON)
 	case sqlfunc.KindInt64:
 		raw = strconv.AppendInt(raw, v.Int64, 10)
 	case sqlfunc.KindFloat64:

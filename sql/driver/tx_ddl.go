@@ -1587,9 +1587,12 @@ func (t *tx) stageAlterTable(
 		}
 
 	case sqlast.AlterSetNotNull:
+		json := isJSONColumnPath(nextMeta, definition.Field.Path)
 		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = true
-			fields[idx].Types &^= store.SchemaNull
+			if !json {
+				fields[idx].Types &^= store.SchemaNull
+			}
 			return fields, nil
 		})
 		if err != nil || noOp {
@@ -1626,9 +1629,10 @@ func (t *tx) stageAlterTable(
 		nextTable.schema = schema
 
 	case sqlast.AlterSetType:
+		toJSON := alt != nil && declaredJSONColumn(&alt.Column) != nil
 		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			newTypes := definition.Field.Types
-			if !fields[idx].Required {
+			if !fields[idx].Required || toJSON {
 				newTypes |= store.SchemaNull
 			}
 			fields[idx].Types = newTypes
@@ -1653,11 +1657,19 @@ func (t *tx) stageAlterTable(
 		// A new typed input function (an integer width, a date/time type)
 		// assigns every visible row again, exactly as an INSERT would.
 		reassign := typedAssignmentChanged(before, nextMeta)
+		conv, err := newJSONColumnConverter(before, alt)
+		if err != nil {
+			return result{}, err
+		}
+		defer conv.Close()
 		nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
 		var tape []vibejson.IndexEntry
 		if err := visitVisibleTxRows(state, func(key string, doc []byte) error {
-			if reassign {
-				assigned, err := applyGeneratedColumns(append([]byte(nil), doc...), nextMeta, state.limits.MaxDocumentBytes, false)
+			if reassign || conv != nil {
+				assigned, err := conv.ConvertDocument(doc, state.limits.MaxDocumentBytes)
+				if err == nil {
+					assigned, err = applyGeneratedColumns(assigned, nextMeta, state.limits.MaxDocumentBytes, false)
+				}
 				if err != nil {
 					return err
 				}

@@ -1896,7 +1896,7 @@ func arenaStringValue(arena *[]byte, start int) statementScalarValue {
 func arenaJSONValue(arena *[]byte, start int) statementScalarValue {
 	end := len(*arena)
 	raw := (*arena)[start:end:end]
-	val := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
+	val := classifyJSONInto(vibejson.RawValue{Src: raw}, arena)
 	return statementScalarValue{value: val, cell: cellFromScalar(val), exact: true}
 }
 
@@ -1917,7 +1917,7 @@ func arenaJSONValueBounded(
 		growScalarArena(arena, int(rawLen))
 	}
 	raw := (*arena)[start:end:end]
-	val := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
+	val := classifyJSONInto(vibejson.RawValue{Src: raw}, arena)
 	return statementScalarValue{value: val, cell: cellFromScalar(val), exact: true}, nil
 }
 

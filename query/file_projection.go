@@ -602,14 +602,14 @@ func projectedTextBytes(
 	return need, nil
 }
 
-func projectedFieldScalar(field storeio.UnifiedProjectionField, text *[]byte) scalar {
+func projectedFieldScalar(path *compiledPath, field storeio.UnifiedProjectionField, text *[]byte) scalar {
 	switch field.Kind {
 	case storeio.UnifiedProjectionFieldInteger:
 		return scalar{kind: kindNumber, isInt: true, ival: field.Integer}
 	case storeio.UnifiedProjectionFieldMissing:
 		return scalar{kind: kindNull}
 	default:
-		return classifyRawInto(vibejson.RawValue{Src: field.JSON}, text)
+		return path.classify(vibejson.RawValue{Src: field.JSON}, text)
 	}
 }
 
@@ -663,7 +663,7 @@ func (s *fileSmallScan) classifyProjectedFields(
 				Limit:    math.MaxInt64,
 			}
 		}
-		s.projectionScalars[ordinal] = projectedFieldScalar(fields[field], text)
+		s.projectionScalars[ordinal] = projectedFieldScalar(&s.p.valuePaths[ordinal], fields[field], text)
 		s.projectionSlots[ordinal] = s.projectionScalars[ordinal : ordinal+1]
 	}
 	return nil
@@ -877,7 +877,7 @@ func (s *fileSmallScan) projectedResultFromFields(
 			case storeio.UnifiedProjectionFieldMissing:
 				cell = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
 			default:
-				cell = cellFromScalar(classifyRawInto(
+				cell = cellFromScalar(s.p.valuePaths[s.projectionOrdinals[field]].classify(
 					vibejson.RawValue{Src: value.JSON}, &s.work.lateText,
 				))
 			}

@@ -296,8 +296,8 @@ func (r *pathRegistry) reset() {
 func (c *compiler) addPath(r *pathRegistry, spec string) (int, error) {
 	spec, json := cutJSONPathMark(spec)
 	for i := range r.paths {
-		if r.paths[i].spec == spec {
-			r.paths[i].json = r.paths[i].json || json
+		// a -> 'k' and a ->> 'k' read a json null differently.
+		if r.paths[i].spec == spec && r.paths[i].json == json {
 			return i, nil
 		}
 	}

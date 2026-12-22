@@ -21,7 +21,7 @@ type InsertRows struct {
 	meta       *tableMeta
 	schema     *store.Schema
 	maxBytes   int
-	overriding sqlast.InsertOverriding
+	inserted   InsertedColumns
 	env        ExprEnv
 	extensions *ext.Manager
 	functions  *wasmFuncRegistry
@@ -41,16 +41,16 @@ type InsertRows struct {
 // InsertRows prepares rows of one INSERT into c's table. A nil c has no
 // rules; rows are only canonicalized and bounded. tape is validation scratch
 // the caller may keep across statements; nil allocates one.
-func (c *ClusterTableConstraints) InsertRows(overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
+func (c *ClusterTableConstraints) InsertRows(inserted InsertedColumns, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
 	if c == nil {
 		return InsertRows{maxBytes: maxDocumentBytes, tape: tape}
 	}
-	return newInsertRows(c.meta, c.schema, overriding, c.resolveSequenceProvider(env), maxDocumentBytes, tape)
+	return newInsertRows(c.meta, c.schema, inserted, c.resolveSequenceProvider(env), maxDocumentBytes, tape)
 }
 
-func newInsertRows(meta *tableMeta, schema *store.Schema, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
+func newInsertRows(meta *tableMeta, schema *store.Schema, inserted InsertedColumns, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
 	r := InsertRows{
-		meta: meta, schema: schema, maxBytes: maxDocumentBytes, overriding: overriding, env: env,
+		meta: meta, schema: schema, maxBytes: maxDocumentBytes, inserted: inserted, env: env,
 		tape: tape,
 	}
 	if rules := meta.compiledConstraintsFor(); rules != nil {
@@ -75,6 +75,9 @@ func (env ExprEnv) runtime() (*ext.Manager, *wasmFuncRegistry) {
 // earlier row's duplicate key is then the statement's error. A value that is
 // not of its column's type fails before any row is stored.
 func (r *InsertRows) Refused() bool { return r.refused }
+
+// SetValues names the VALUES row that the next document was made from.
+func (r *InsertRows) SetValues(row *sqlast.InsertRow) { r.inserted.Row = row }
 
 // Complete applies the rules that change a row and leaves the rest to the
 // replicas, which canonicalize every row they store and refuse one that
@@ -122,7 +125,7 @@ func (r *InsertRows) rewrite(doc []byte) ([]byte, error) {
 	}
 	var err error
 	if r.completes {
-		if doc, err = applyColumnDefaultsAndIdentityOnly(doc, r.meta, r.maxBytes, r.overriding, r.env); err != nil {
+		if doc, err = applyColumnDefaultsAndIdentityOnly(doc, r.meta, r.maxBytes, r.inserted, r.env); err != nil {
 			return nil, err
 		}
 	}

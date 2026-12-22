@@ -30,7 +30,7 @@ func (s *stmt) captureInsertConflictImagesLocked(ctx context.Context, args []any
 		return err
 	}
 	inserts := valuesInsert{
-		rows:      newInsertRows(t.meta, t.schema, tree.Overriding, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
+		rows:      newInsertRows(t.meta, t.schema, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
 		statement: statement, insert: tree, args: args,
 		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
 	}

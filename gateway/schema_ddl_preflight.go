@@ -80,7 +80,7 @@ func validateReplicatedSetNotNullData(
 		return nil
 	}
 	for _, col := range info.Columns {
-		if col.Path == ptr && col.Required && col.Types&sqlast.TypeNull == 0 {
+		if col.Path == ptr && col.Required {
 			return nil
 		}
 	}
@@ -160,10 +160,10 @@ func validateReplicatedAlterTypeData(
 	if !foundCol {
 		return nil
 	}
-	if !sqldriver.AlterTypeNeedsRowRewrite(oldCol.Types, alt.Column.Type, alt.UsingSQL) {
+	if !sqldriver.AlterTypeNeedsRowRewrite(oldCol.Types, oldCol.SQLType, &alt.Column, alt.UsingSQL) {
 		return nil
 	}
-	conv, err := sqldriver.NewAlterTypeConverter(colName, alt.Column.Type, oldCol.Required, alt.UsingSQL, tableInfoColumns{info.Columns})
+	conv, err := sqldriver.NewAlterTypeConverter(colName, &alt.Column, oldCol.Required, alt.UsingSQL, tableInfoColumns{info.Columns})
 	if err != nil {
 		return err
 	}

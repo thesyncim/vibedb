@@ -586,9 +586,11 @@ func (p *plan) columnBatchValueColMode(c int) (populateDense, skipScalar bool) {
 // classifyDenseIntColumn attempts to classify raws into a GC-invisible flat
 // int64 + null bitset. It succeeds only when every row is either a plain int64
 // or NULL/absent, guaranteeing exact SQL and cross-type comparison semantics.
+// json is compiledPath.json: a null there is a value, so it declines.
 func classifyDenseIntColumn(
 	dst denseIntColumn,
 	raws []vibejson.RawValue,
+	json bool,
 	cancel *CancelFlag,
 ) (denseIntColumn, bool, error) {
 	n := len(raws)
@@ -607,7 +609,7 @@ func classifyDenseIntColumn(
 	if cancel == nil {
 		for i, r := range raws {
 			b := r.Bytes()
-			if len(b) == 0 || r.Kind() == document.Null {
+			if len(b) == 0 || !json && r.Kind() == document.Null {
 				if !hasNulls {
 					nw := columnbatch.NullWords(n)
 					nulls = resize(nulls, nw)
@@ -642,7 +644,7 @@ func classifyDenseIntColumn(
 				return dst, false, err
 			}
 			b := r.Bytes()
-			if len(b) == 0 || r.Kind() == document.Null {
+			if len(b) == 0 || !json && r.Kind() == document.Null {
 				if !hasNulls {
 					nw := columnbatch.NullWords(n)
 					nulls = resize(nulls, nw)

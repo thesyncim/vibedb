@@ -76,7 +76,7 @@ type ColumnInfo struct {
 	// own vocabulary. A nullable column carries sqlast.TypeNull in the set.
 	Types sqlast.JSONType
 	// Required reports whether the path must be present in every document.
-	// NOT NULL in this dialect is Required together with an absent TypeNull.
+	// NOT NULL in this dialect is Required.
 	Required bool
 	// SQLType records specialized PostgreSQL type names (DATE, TIME, TIMESTAMP,
 	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC) when declared.

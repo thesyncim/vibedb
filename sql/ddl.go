@@ -85,6 +85,16 @@ const (
 // subset of Number, exactly as the store's own SchemaAny omits it.
 const TypeAny = TypeNull | TypeBool | TypeNumber | TypeString | TypeArray | TypeObject
 
+// ColumnTypes is the JSON types a column holds: kind, with null unless the
+// column is NOT NULL. A json or jsonb column always admits null, which is a
+// value there; its SQL NULL is an absent member, which Required refuses.
+func ColumnTypes(kind JSONType, sqlType string, notNull bool) JSONType {
+	if notNull && sqlType != "JSON" && sqlType != "JSONB" {
+		return kind &^ TypeNull
+	}
+	return kind | TypeNull
+}
+
 // TypeAll is every bit this type defines, including TypeInteger. It exists so a
 // consumer can check that a parsed column type holds no bit it does not
 // understand — a check worth having because the value crosses a package

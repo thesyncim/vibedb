@@ -109,7 +109,15 @@ var jsonNull = scalar{kind: kindContainer, raw: nullBytes}
 
 // classify is classifyRawInto for a value read through p.
 func (p *compiledPath) classify(r vibejson.RawValue, scratch *[]byte) scalar {
-	if p.json && len(r.Src) != 0 && r.Kind() == document.Null {
+	if p.json {
+		return classifyJSONInto(r, scratch)
+	}
+	return classifyRawInto(r, scratch)
+}
+
+// classifyJSONInto is classifyRawInto for a json or jsonb value.
+func classifyJSONInto(r vibejson.RawValue, scratch *[]byte) scalar {
+	if len(r.Src) != 0 && r.Kind() == document.Null {
 		return jsonNull
 	}
 	return classifyRawInto(r, scratch)

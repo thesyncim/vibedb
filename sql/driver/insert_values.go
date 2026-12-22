@@ -34,6 +34,7 @@ func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	f.rows.SetValues(row)
 	if doc, err = f.rows.rewrite(doc); err != nil {
 		return nil, "", err
 	}

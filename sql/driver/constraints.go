@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -96,7 +97,10 @@ type compiledDefaultField struct {
 	identity             string
 	identitySeq          string
 	isIdentitySeqDefault bool
-	staticJSON           []byte
+	json                 *jsonColumnKey // set for a JSON or JSONB column
+	static               bool
+	staticJSON           []byte // nil is SQL NULL in a JSON column
+	staticErr            error
 	runner               compiledStmtPool
 }
 
@@ -119,6 +123,7 @@ type compiledTableConstraints struct {
 	defaults []compiledDefaultField
 	checks   []compiledCheckConstraint
 	typed    []typedColumn
+	json     []jsonColumnKey
 	genCache atomic.Pointer[compiledGenEvalCache]
 	// readsClock says a CHECK or predicate trigger reads the clock.
 	readsClock bool
@@ -144,7 +149,7 @@ func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
 }
 
 func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
-	cc := &compiledTableConstraints{typed: compileTypedColumns(meta)}
+	cc := &compiledTableConstraints{typed: compileTypedColumns(meta), json: compileJSONColumns(meta)}
 	if len(meta.ForeignKeys) != 0 {
 		cc.fkPaths = make([][]vibejson.CompiledPointer, len(meta.ForeignKeys))
 		for i := range meta.ForeignKeys {
@@ -182,7 +187,14 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 					isSeqDefault = true
 				}
 			}
+			var column *jsonColumnKey
+			for j := range cc.json {
+				if cc.json[j].key == key {
+					column = &cc.json[j]
+				}
+			}
 			cc.defaults = append(cc.defaults, compiledDefaultField{
+				json:                 column,
 				key:                  key,
 				encodedKeyLen:        jsonStringEncodedLen(byteview.Bytes(key)),
 				defaultSQL:           f.DefaultSQL,
@@ -197,7 +209,8 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 				continue
 			}
 			if staticVal, ok := parseStaticDefaultLiteralJSON(df.defaultSQL); ok {
-				df.staticJSON = staticVal
+				df.staticJSON, df.staticErr = columnDefaultLiteral(df.json, staticVal)
+				df.static = true
 				continue
 			}
 			initCompiledStmtPool(&df.runner, "SELECT "+df.defaultSQL, nil)
@@ -334,8 +347,8 @@ func (df *compiledDefaultField) evalInto(
 		dst = append(dst, val...)
 		return dst, dst[start:], nil
 	}
-	if df.staticJSON != nil {
-		return dst, df.staticJSON, nil
+	if df.static {
+		return dst, df.staticJSON, df.staticErr
 	}
 	r, err := df.runner.acquire()
 	if err != nil {
@@ -347,15 +360,11 @@ func (df *compiledDefaultField) evalInto(
 		df.runner.release(r)
 		return dst, nil, runErr
 	}
-	if !cur.Next() {
+	if !cur.Next() || cur.Cell(0).IsNull() {
 		df.runner.release(r)
-		return dst, jsonNullBytes, nil
+		return dst, sqlNullJSON(df.json != nil), nil
 	}
 	cell := cur.Cell(0)
-	if cell.IsNull() {
-		df.runner.release(r)
-		return dst, jsonNullBytes, nil
-	}
 	raw := cell.JSON()
 	if cell.Kind() == query.TypeNumber {
 		if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
@@ -396,19 +405,56 @@ func applyColumnDefaults(
 	maxDocumentBytes int,
 ) ([]byte, error) {
 	return applyColumnDefaultsAndIdentity(
-		document, meta, maxDocumentBytes, sqlast.InsertOverridingNone, ExprEnv{},
+		document, meta, maxDocumentBytes, InsertedColumns{}, ExprEnv{},
 	)
+}
+
+// InsertedColumns says which columns an INSERT gives values to. A JSON or
+// JSONB column given SQL NULL has no member in the row's document, so its
+// DEFAULT must not fill it.
+type InsertedColumns struct {
+	Overriding sqlast.InsertOverriding
+	Columns    []*sqlast.PathExpr
+	// Row is the VALUES row, whose DEFAULT items leave a column unnamed; nil
+	// when the rows come from a query.
+	Row *sqlast.InsertRow
+	// Merge is the INSERT action's clause of a MERGE, in place of Columns.
+	Merge *sqlast.MergeWhenClause
+	// Stored marks rows the table already holds, of which ALTER TABLE added
+	// only the column Added.
+	Stored bool
+	Added  string
+}
+
+func (c InsertedColumns) names(column string) bool {
+	if c.Stored {
+		return column != c.Added
+	}
+	if c.Merge != nil {
+		for i, name := range c.Merge.Columns {
+			if name == column {
+				return i >= len(c.Merge.ValueIsDefault) || !c.Merge.ValueIsDefault[i]
+			}
+		}
+		return false
+	}
+	for i, path := range c.Columns {
+		if path.Segments[0].Key == column {
+			return c.Row == nil || c.Row.Values[i].Kind != sqlast.OperandDefault
+		}
+	}
+	return false
 }
 
 func applyColumnDefaultsAndIdentity(
 	document []byte,
 	meta *tableMeta,
 	maxDocumentBytes int,
-	overriding sqlast.InsertOverriding,
+	inserted InsertedColumns,
 	env ExprEnv,
 ) ([]byte, error) {
 	doc, err := applyColumnDefaultsAndIdentityOnly(
-		document, meta, maxDocumentBytes, overriding, env,
+		document, meta, maxDocumentBytes, inserted, env,
 	)
 	if err != nil {
 		return nil, err
@@ -421,7 +467,7 @@ func applyColumnDefaultsAndIdentityOnly(
 	document []byte,
 	meta *tableMeta,
 	maxDocumentBytes int,
-	overriding sqlast.InsertOverriding,
+	inserted InsertedColumns,
 	env ExprEnv,
 ) ([]byte, error) {
 	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
@@ -492,7 +538,7 @@ func applyColumnDefaultsAndIdentityOnly(
 		if slots[i].present {
 			switch slots[i].identity {
 			case "always":
-				switch overriding {
+				switch inserted.Overriding {
 				case sqlast.InsertOverridingNone:
 					return nil, fmt.Errorf(
 						"%w: column %q is an identity column defined as GENERATED ALWAYS; use OVERRIDING SYSTEM VALUE to override",
@@ -505,11 +551,15 @@ func applyColumnDefaultsAndIdentityOnly(
 					// User-supplied value is explicitly allowed.
 				}
 			case "by_default":
-				if overriding == sqlast.InsertOverridingUserValue {
+				if inserted.Overriding == sqlast.InsertOverridingUserValue {
 					slots[i].replace = true
 					replacements++
 				}
 			}
+		} else if defs[i].json != nil && inserted.names(slots[i].key) {
+			// The statement gave this JSON column SQL NULL, which the
+			// document spells by leaving the member out.
+			slots[i].present = true
 		} else {
 			missing++
 		}
@@ -561,10 +611,6 @@ func applyColumnDefaultsAndIdentityOnly(
 			slots[i].value = valScratch[start:]
 			continue
 		}
-		if df.staticJSON != nil {
-			slots[i].value = df.staticJSON
-			continue
-		}
 		ensureValScratch()
 		var val []byte
 		var evalErr error
@@ -572,7 +618,16 @@ func applyColumnDefaultsAndIdentityOnly(
 		if evalErr != nil {
 			return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", df.key, evalErr)
 		}
+		if val == nil {
+			// SQL NULL in a JSON column is an absent member.
+			slots[i].present = true
+			missing--
+			continue
+		}
 		slots[i].value = val
+	}
+	if missing == 0 && replacements == 0 {
+		return document, nil
 	}
 
 	if replacements > 0 && isObj {
@@ -693,9 +748,15 @@ func rewriteJSONObjectWithSlots(
 }
 
 func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {
+	value, _, err := evalDefaultExpression(defaultSQL, maxDocumentBytes, env)
+	return value, err
+}
+
+// evalDefaultExpression also reports SQL NULL, whose value is JSON null.
+func evalDefaultExpression(defaultSQL string, maxDocumentBytes int, env ExprEnv) (value []byte, null bool, err error) {
 	stmt, err := query.PrepareStatement("SELECT " + defaultSQL)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer stmt.Release()
 	var exec query.Exec
@@ -703,14 +764,14 @@ func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, env Expr
 	defer exec.Release()
 	cur, err := stmt.RunInto(&exec, query.Source{}, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !cur.Next() {
-		return jsonNullBytes, nil
+		return jsonNullBytes, true, nil
 	}
 	cell := cur.Cell(0)
 	if cell.IsNull() {
-		return jsonNullBytes, nil
+		return jsonNullBytes, true, nil
 	}
 	raw := cell.JSON()
 	if cell.Kind() == query.TypeNumber {
@@ -718,11 +779,11 @@ func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, env Expr
 			raw = integer
 		}
 	}
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
-	return cp, nil
+	return bytes.Clone(raw), false, nil
 }
 
+// evalDefaultExpressionJSONForMeta evaluates one column's DEFAULT. A nil value
+// without an error is SQL NULL for a JSON column.
 func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {
 	if meta != nil {
 		if cc := meta.compiledConstraintsFor(); cc != nil {

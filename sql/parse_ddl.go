@@ -1189,7 +1189,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 	// SQL columns are nullable unless constrained otherwise. Carry null in the
 	// type set itself so the AST and the lowered store schema say the same
 	// thing: absence is allowed by Required=false, while an explicit JSON null
-	// is allowed by TypeNull.
+	// is allowed by TypeNull. See ColumnTypes for json and jsonb.
 	if serial != SerialNone {
 		column.Required = true
 		column.Type = kind
@@ -1210,7 +1210,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			}
 			nullability = 2
 			column.Required = true
-			column.Type &^= TypeNull
+			column.Type = ColumnTypes(column.Type, column.SQLType, true)
 			if column.Type == 0 {
 				return column, p.errAt(column.Pos, "a column whose type is NULL cannot also be NOT NULL")
 			}

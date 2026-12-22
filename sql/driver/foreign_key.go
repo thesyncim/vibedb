@@ -1637,7 +1637,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 				oldBuf, patchBuf, rewriteBuf = d.old[:0], d.patch[:0], d.rewrite[:0]
 			}
 			curDocClone := append(oldBuf, curDoc...)
-			patched, err := patchJSONDocumentFieldsInto(patchBuf, curDocClone, cols, g.newRawVals, limits.MaxDocumentBytes)
+			patched, err := patchJSONDocumentFieldsInto(patchBuf, childTable.meta, curDocClone, cols, g.newRawVals, limits.MaxDocumentBytes)
 			if err != nil {
 				return err
 			}
@@ -1903,6 +1903,7 @@ func evaluateForeignKeyColumnDefaults(
 // patchJSONDocumentFieldsInto rewrites top-level fields in doc named by JSON pointers
 // paths ("/col") to rawJSONValues (valid JSON scalars or "null").
 func patchJSONDocumentFieldsInto(dst []byte,
+	meta *tableMeta,
 	doc []byte,
 	paths []string,
 	rawJSONValues [][]byte,
@@ -1918,7 +1919,11 @@ func patchJSONDocumentFieldsInto(dst []byte,
 		if key == "" || strings.Contains(key, "/") {
 			return nil, fmt.Errorf("vibedb: foreign key action on nested path %q is unsupported", path)
 		}
-		patches = append(patches, jsonObjectPatch{column: key, value: rawJSONValues[i]})
+		value := rawJSONValues[i]
+		if bytes.Equal(value, jsonNullBytes) {
+			value = sqlNullJSON(isJSONColumn(meta, key))
+		}
+		patches = append(patches, jsonObjectPatch{column: key, value: value})
 	}
 	return patchJSONObjectInto(dst, doc, patches, maxDocumentBytes)
 }

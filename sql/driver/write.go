@@ -1417,6 +1417,8 @@ func operandValue(operand sqlast.Operand, args []any) (any, error) {
 	return operandValueWithValidation(operand, args, true, true, nil, "")
 }
 
+// operandValueWithValidation binds one value. Text bound for a JSON or JSONB
+// column is JSON input, returned as a RawValue; nil is SQL NULL.
 func operandValueWithValidation(
 	operand sqlast.Operand,
 	args []any,
@@ -1424,6 +1426,40 @@ func operandValueWithValidation(
 	validateRaw bool,
 	meta *tableMeta,
 	column string,
+) (any, error) {
+	value, err := bindOperand(operand, args, validateUTF8, validateRaw)
+	if err != nil {
+		return nil, err
+	}
+	var text []byte
+	switch v := value.(type) {
+	case string:
+		text = byteview.Bytes(v)
+	case *string:
+		text = byteview.Bytes(*v)
+	case []byte:
+		text = v
+	case vibejson.RawValue:
+		if text = v.TrimSpace().Src; len(text) != 0 && (text[0] == '{' || text[0] == '[') {
+			return value, nil // coerceJSONColumns normalizes these
+		}
+		if column := meta.jsonColumn(column); column == nil || !column.binary {
+			return value, nil
+		}
+	default:
+		return value, nil
+	}
+	if column := meta.jsonColumn(column); column != nil {
+		return column.input(text)
+	}
+	return value, nil
+}
+
+func bindOperand(
+	operand sqlast.Operand,
+	args []any,
+	validateUTF8 bool,
+	validateRaw bool,
 ) (any, error) {
 	switch operand.Kind {
 	case sqlast.OperandParam:
@@ -1463,7 +1499,7 @@ func operandValueWithValidation(
 			if validateRaw {
 				if _, ok := flatInsertRawValueBytes(value); !ok {
 					return nil, errors.New(
-						"vibedb: raw scalar parameter must be a JSON number, object, or array")
+						"vibedb: raw parameter must be valid JSON")
 				}
 			}
 			return arg, nil
@@ -1510,12 +1546,6 @@ func operandValueWithValidation(
 			return nil, fmt.Errorf("vibedb: %T is not a JSON scalar driver value", value)
 		}
 	case sqlast.OperandString:
-		// JSON clients send the literal 'null' for nil maps and slices.
-		// Resolve it before encoding the row. At document level it would
-		// be indistinguishable from an existing JSON string containing null.
-		if operand.Text == "null" && isJSONColumn(meta, column) {
-			return nil, nil
-		}
 		if validateUTF8 && !utf8.ValidString(operand.Text) {
 			return nil, errors.New(
 				"vibedb: a flat INSERT string must be valid UTF-8")

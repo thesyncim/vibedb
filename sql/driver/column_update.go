@@ -326,8 +326,7 @@ func lookupJSONContainerColumn(meta *tableMeta, colName string) (allowed bool, d
 // ApplyColumnAssignmentsWithExcluded materializes the conflict branch of an
 // INSERT ... ON CONFLICT DO UPDATE. Ordinary operands are bound exactly as they
 // are for UPDATE; OperandExcluded copies the effective top-level value from
-// the candidate INSERT document. Missing candidate fields become JSON null,
-// matching this dialect's existing missing/NULL scalar model.
+// the candidate INSERT document. A missing candidate field is SQL NULL.
 func ApplyColumnAssignmentsWithExcluded(
 	document []byte,
 	excluded []byte,
@@ -424,6 +423,9 @@ func applyColumnAssignmentsInto(
 			cell := evaluated.Cell(expression)
 			expression++
 			value = cell.JSON()
+			if cell.IsNull() {
+				value = sqlNullJSON(isJSONColumn(meta, assignments[i].Column))
+			}
 			if cell.Kind() == query.TypeNumber {
 				buf := scratch.scalarBuf(i, len(assignments))
 				if integer, ok := canonicalComputedIntegerInto(
@@ -452,7 +454,7 @@ func applyColumnAssignmentsInto(
 			if excluded == nil {
 				return nil, errors.New("vibedb: EXCLUDED is only available to ON CONFLICT DO UPDATE")
 			}
-			value = []byte("null")
+			value = sqlNullJSON(isJSONColumn(meta, assignments[i].Column))
 			hasExcluded = true
 		} else if assignments[i].Value.Kind == sqlast.OperandDefault {
 			var err error
@@ -584,6 +586,9 @@ func applyColumnAssignmentsInto(
 	missing := 0
 	for i := range materialized {
 		if materialized[i].lastMember < 0 {
+			if materialized[i].value == nil {
+				continue
+			}
 			materialized[i].key = appendJSONString(nil, assignments[i].Column)
 			missing++
 			continue
@@ -594,11 +599,7 @@ func applyColumnAssignmentsInto(
 	// Compute the exact compact output size before allocating it. This both
 	// enforces the document limit and prevents a large assignment from causing
 	// an over-limit transient allocation.
-	updatedBytes := 2 // opening and closing braces
-	outputMembers := memberCount + missing
-	if outputMembers > 1 {
-		updatedBytes += outputMembers - 1
-	}
+	updatedBytes, removed := 2, 0 // opening and closing braces
 	iter, _ = root.ObjectIter()
 	for member := 0; ; member++ {
 		key, value, ok := iter.NextRaw()
@@ -608,6 +609,10 @@ func applyColumnAssignmentsInto(
 		valueBytes := value.Bytes()
 		if assignment, replace := replacementAt[member]; replace {
 			valueBytes = materialized[assignment].value
+			if valueBytes == nil {
+				removed++
+				continue
+			}
 		}
 		add := len(key.Bytes()) + 1 + len(valueBytes)
 		if updatedBytes > maxBytes || add > maxBytes-updatedBytes {
@@ -616,7 +621,7 @@ func applyColumnAssignmentsInto(
 		updatedBytes += add
 	}
 	for i := range materialized {
-		if materialized[i].lastMember >= 0 {
+		if materialized[i].lastMember >= 0 || materialized[i].value == nil {
 			continue
 		}
 		add := len(materialized[i].key) + 1 + len(materialized[i].value)
@@ -624,6 +629,9 @@ func applyColumnAssignmentsInto(
 			return nil, durable.ErrDocumentTooLarge
 		}
 		updatedBytes += add
+	}
+	if outputMembers := memberCount + missing - removed; outputMembers > 1 {
+		updatedBytes += outputMembers - 1
 	}
 	if updatedBytes > maxBytes {
 		return nil, durable.ErrDocumentTooLarge
@@ -653,12 +661,16 @@ func applyColumnAssignmentsInto(
 		if !ok {
 			break
 		}
+		assignment, replace := replacementAt[member]
+		if replace && materialized[assignment].value == nil {
+			continue
+		}
 		if wrote != 0 {
 			updated = append(updated, ',')
 		}
 		updated = key.AppendJSON(updated)
 		updated = append(updated, ':')
-		if assignment, replace := replacementAt[member]; replace {
+		if replace {
 			updated = append(updated, materialized[assignment].value...)
 		} else {
 			updated = value.AppendJSON(updated)
@@ -666,7 +678,7 @@ func applyColumnAssignmentsInto(
 		wrote++
 	}
 	for i := range materialized {
-		if materialized[i].lastMember >= 0 {
+		if materialized[i].lastMember >= 0 || materialized[i].value == nil {
 			continue
 		}
 		if wrote != 0 {
@@ -1084,6 +1096,8 @@ func validateColumnAssignmentBindings(
 	return nil
 }
 
+// resolveUpdateAssignmentDefault is the value of col = DEFAULT, nil when it
+// is SQL NULL for a JSON column.
 func resolveUpdateAssignmentDefault(
 	meta *tableMeta,
 	column string,
@@ -1119,7 +1133,7 @@ func resolveUpdateAssignmentDefault(
 			}
 			return val, nil
 		}
-		return jsonNullBytes, nil
+		return sqlNullJSON(isJSONColumn(meta, column)), nil
 	}
 	return jsonNullBytes, nil
 }
@@ -1143,6 +1157,7 @@ func encodeAssignmentScalar(operand sqlast.Operand, args []any) ([]byte, error) 
 	return encodeAssignmentScalarInto(nil, operand, args, nil, "")
 }
 
+// encodeAssignmentScalarInto returns nil for SQL NULL in a JSON column.
 func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any, meta *tableMeta, column string) ([]byte, error) {
 	value, err := operandValueWithValidation(operand, args, false, true, meta, column)
 	if err != nil {
@@ -1188,7 +1203,7 @@ func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any, 
 encode:
 	switch v := value.(type) {
 	case nil:
-		return jsonNullBytes, nil
+		return sqlNullJSON(isJSONColumn(meta, column)), nil
 	case bool:
 		if v {
 			return jsonTrueBytes, nil
@@ -1197,7 +1212,7 @@ encode:
 	case vibejson.RawValue:
 		raw, ok := flatInsertRawValueBytes(v)
 		if !ok {
-			return nil, errors.New("vibedb: invalid numeric parameter")
+			return nil, errors.New("vibedb: raw parameter must be valid JSON")
 		}
 		return raw, nil
 	}

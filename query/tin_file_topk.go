@@ -823,7 +823,7 @@ func classifyRawColsSkip(
 		vals := resize(ctx.values[col], ctx.rows)
 		raws := w.raws[col]
 		for row := 0; row < ctx.rows; row++ {
-			vals[row] = classifyRawInto(raws[row], text)
+			vals[row] = p.valuePaths[col].classify(raws[row], text)
 		}
 		ctx.values[col] = vals
 	}

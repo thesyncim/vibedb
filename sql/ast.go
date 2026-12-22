@@ -800,6 +800,9 @@ type PathExpr struct {
 	// member inside one. A null stored there is the json value null, and only
 	// a missing one is SQL NULL. Binding writes it beside Type.
 	JSON bool
+	// JSONText marks the operand of ->>, whose text of a json null is SQL
+	// NULL. Binding leaves JSON unset for it.
+	JSONText bool
 	// Segments walks into the document from its root.
 	Segments []Segment
 	// Pos is the byte offset of the path's first token.

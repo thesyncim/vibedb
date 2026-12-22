@@ -331,15 +331,16 @@ func (b *typeBinder) path(owner *SelectStmt, p *PathExpr) {
 	if owner == nil {
 		if b.fallbackTable != "" && len(p.Segments) == 1 && !p.Segments[0].IsIndex {
 			p.Type = b.columnType(b.fallbackTable, p.Segments)
-			p.JSON = p.Type.IsJSON()
+			p.JSON = p.Type.IsJSON() && !p.JSONText
 		}
 		return
 	}
 	if t, ok := b.captured[p]; ok {
-		p.Type, p.JSON = t.sql, t.json
+		p.Type, p.JSON = t.sql, t.json && !p.JSONText
 		return
 	}
 	p.Type, p.JSON = b.readType(owner, p.Source, p.Segments)
+	p.JSON = p.JSON && !p.JSONText
 }
 
 // readType is the static type of a path, and whether it reads a JSON value.

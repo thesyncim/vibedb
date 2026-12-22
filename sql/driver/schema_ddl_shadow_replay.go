@@ -161,17 +161,19 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 				if srcMeta != nil && srcMeta.Schema != nil && dstMeta != nil && dstMeta.Schema != nil {
 					var oldSQLType sqlast.JSONType
 					var required bool
+					var oldSQL string
 					foundOld := false
 					for _, f := range srcMeta.Schema.Fields {
 						if f.Path == colPtr {
 							oldSQLType = jsonTypeFromStore(store.SchemaType(f.Types))
 							required = f.Required
+							oldSQL = f.SQLType
 							foundOld = true
 							break
 						}
 					}
-					if foundOld && AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
-						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL, srcMeta)
+					if foundOld && AlterTypeNeedsRowRewrite(oldSQLType, oldSQL, &alt.Column, alt.UsingSQL) {
+						conv, convErr := NewAlterTypeConverter(colName, &alt.Column, required, alt.UsingSQL, srcMeta)
 						if convErr != nil {
 							return result, convErr
 						}

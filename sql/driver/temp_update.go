@@ -147,15 +147,7 @@ func (c *conn) execUpdateTemp(
 				newDoc = append([]byte(nil), newDoc...)
 			} else {
 				for i, a := range assignments {
-					cell := cur.Cell(1 + i)
-					val := cell.JSON()
-					if cell.IsNull() || len(val) == 0 {
-						val = jsonNullBytes
-					} else if cell.Kind() == query.TypeNumber {
-						if integer, ok := canonicalComputedInteger(val, limits.MaxDocumentBytes); ok {
-							val = integer
-						}
-					}
+					val := computedColumnJSON(tbl.meta, a.Column, cur.Cell(1+i), limits.MaxDocumentBytes)
 					patches[i] = jsonObjectPatch{column: a.Column, value: val}
 				}
 				var pErr error
@@ -447,15 +439,7 @@ func (c *conn) execPermUpdateWithTempDep(
 			return nil, sErr
 		}
 		for i, a := range assignments {
-			cell := cur.Cell(1 + i)
-			val := cell.JSON()
-			if cell.IsNull() || len(val) == 0 {
-				val = jsonNullBytes
-			} else if cell.Kind() == query.TypeNumber {
-				if integer, ok := canonicalComputedInteger(val, limits.MaxDocumentBytes); ok {
-					val = integer
-				}
-			}
+			val := computedColumnJSON(permTbl.meta, a.Column, cur.Cell(1+i), limits.MaxDocumentBytes)
 			patches[i] = jsonObjectPatch{column: a.Column, value: val}
 		}
 		newDoc, patchErr := patchJSONObject(oldDoc, patches, limits.MaxDocumentBytes)

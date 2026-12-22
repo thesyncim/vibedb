@@ -1893,12 +1893,14 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 	case sqlast.AlterSetNotNull:
 		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
 			f.Required = true
-			f.Types &^= store.SchemaNull
+			if !isJSONColumnPath(next.meta, def.Field.Path) {
+				f.Types &^= store.SchemaNull
+			}
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-		if err := c.revalidateTempTableRows(next, limits); err != nil {
+		if err := c.revalidateTempTableRows(next, limits, ""); err != nil {
 			return nil, err
 		}
 
@@ -1915,9 +1917,14 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 
 	case sqlast.AlterSetType:
+		conv, err := newJSONColumnConverter(next.meta, alt)
+		if err != nil {
+			return nil, err
+		}
+		defer conv.Close()
 		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
 			newTypes := def.Field.Types
-			if !f.Required {
+			if !f.Required || alt != nil && declaredJSONColumn(&alt.Column) != nil {
 				newTypes |= store.SchemaNull
 			}
 			f.Types = newTypes
@@ -1934,7 +1941,15 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 				}
 			}
 		}
-		if err := c.revalidateTempTableRows(next, limits); err != nil {
+		if conv != nil {
+			for key, doc := range next.rows.all {
+				if doc, err = conv.ConvertDocument(doc, limits.MaxDocumentBytes); err != nil {
+					return nil, err
+				}
+				next.rows.put(key, doc)
+			}
+		}
+		if err := c.revalidateTempTableRows(next, limits, ""); err != nil {
 			return nil, err
 		}
 
@@ -2142,7 +2157,9 @@ func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.Schema
 	return nil
 }
 
-func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) error {
+// revalidateTempTableRows assigns every row again after an ALTER TABLE that
+// added the column added, or none.
+func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options, added string) error {
 	var tape []vibejson.IndexEntry
 	for k, doc := range tbl.rows.all {
 		doc, err := applyGeneratedColumns(doc, tbl.meta, limits.MaxDocumentBytes, false)

@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -1439,8 +1438,8 @@ func validateRelationJoinKeyDomains(
 
 // classify reads a member of a relation's column as compiledPath.classify.
 func (p *relationJoinPath) classify(raw vibejson.RawValue, text *[]byte) scalar {
-	if p.json && raw.Kind() == document.Null {
-		return jsonNull
+	if p.json {
+		return classifyJSONInto(raw, text)
 	}
 	return classifyRawInto(raw, text)
 }

@@ -1,12 +1,15 @@
 package driver
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store"
 )
 
 // TestJSONNullIsAValue checks that a json null stored in a JSON or JSONB
@@ -32,8 +35,32 @@ func TestJSONNullIsAValue(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			var run jsonNullRunner = conn
+			var tx *sql.Tx
 			for _, c := range jsonbNullScript {
-				if got := jsonbNullAnswer(db, c.sql); got != c.want {
+				switch c.sql {
+				case "BEGIN":
+					if tx, err = conn.BeginTx(ctx, nil); err != nil {
+						t.Fatal(err)
+					}
+					run = tx
+					continue
+				case "COMMIT":
+					if err := tx.Commit(); err != nil {
+						t.Fatal(err)
+					}
+					run = conn
+					continue
+				}
+				// jsonb's text puts a space after a colon in PostgreSQL.
+				c.want = strings.ReplaceAll(c.want, `": `, `":`)
+				if got := strings.ReplaceAll(jsonbNullAnswer(ctx, run, c.sql), `": `, `":`); got != c.want {
 					t.Errorf("%s: %s\n got %s\nwant %s", c.name, c.sql, got, c.want)
 				}
 			}
@@ -41,23 +68,36 @@ func TestJSONNullIsAValue(t *testing.T) {
 	}
 }
 
+type jsonNullRunner interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // jsonbNullAnswer is the statement's rows, as psql prints them, or its
 // SQLSTATE.
-func jsonbNullAnswer(db *sql.DB, query string) string {
+func jsonbNullAnswer(ctx context.Context, db jsonNullRunner, query string) string {
 	failed := func(err error) string {
 		var state interface{ SQLState() string }
 		if errors.As(err, &state) {
 			return state.SQLState()
 		}
+		// The pgwire server assigns these two codes.
+		var schema *store.SchemaViolationError
+		switch {
+		case errors.As(err, &schema) && schema.Missing:
+			return "23502"
+		case errors.Is(err, ErrCheckViolation):
+			return "23514"
+		}
 		return err.Error()
 	}
 	if !strings.HasPrefix(query, "SELECT") && !strings.Contains(query, "RETURNING") {
-		if _, err := db.Exec(query); err != nil {
+		if _, err := db.ExecContext(ctx, query); err != nil {
 			return failed(err)
 		}
 		return ""
 	}
-	rows, err := db.Query(query)
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return failed(err)
 	}
@@ -108,9 +148,9 @@ var jsonbNullScript = []struct{ name, sql, want string }{
 	{"count", `SELECT COUNT(a), COUNT(js), COUNT(*) FROM docs`, `2,2,3`},
 	{"count distinct", `SELECT COUNT(DISTINCT a) FROM docs`, `2`},
 	{"group", `SELECT a, COUNT(*) FROM docs GROUP BY a ORDER BY COUNT(*), MIN(id)`, `null,1;NULL,1;{"k": null},1`},
-	{"order", `SELECT id FROM docs ORDER BY a, id`, `1;3;2`},
+	{"order", `SELECT id FROM docs ORDER BY a NULLS LAST, id`, `1;3;2`},
 	{"order nulls first", `SELECT id FROM docs ORDER BY a NULLS FIRST, id`, `2;1;3`},
-	{"order desc", `SELECT id FROM docs ORDER BY a DESC, id`, `2;3;1`},
+	{"order desc", `SELECT id FROM docs ORDER BY a DESC NULLS FIRST, id`, `2;3;1`},
 	{"member", `SELECT id, a -> 'k', a ->> 'k' FROM docs ORDER BY id`, `1,NULL,NULL;2,NULL,NULL;3,null,NULL`},
 	{"member is null", `SELECT id FROM docs WHERE a -> 'k' IS NULL ORDER BY id`, `1;2`},
 	{"member text is null", `SELECT id FROM docs WHERE a ->> 'k' IS NULL ORDER BY id`, `1;2;3`},

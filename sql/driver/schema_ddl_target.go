@@ -497,7 +497,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 					if evalErr != nil {
 						return transform, false, evalErr
 					}
-					if alt.Column.Required && bytes.Equal(bytes.TrimSpace(defaultVal), jsonNullBytes) {
+					if alt.Column.Required && (len(defaultVal) == 0 || declaredJSONColumn(&alt.Column) == nil && bytes.Equal(bytes.TrimSpace(defaultVal), jsonNullBytes)) {
 						return transform, false, fmt.Errorf("%w: column %q of relation %q cannot have a NULL default when NOT NULL", store.ErrSchemaViolation, strings.TrimPrefix(colPtr, "/"), name)
 					}
 				}
@@ -679,14 +679,17 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 		case sqlast.AlterSetNotNull:
 			if prevSchema != nil {
 				for _, f := range prevSchema.Fields {
-					if f.Path == definition.Field.Path && f.Required && store.SchemaType(f.Types)&store.SchemaNull == 0 {
+					if f.Path == definition.Field.Path && f.Required && (store.SchemaType(f.Types)&store.SchemaNull == 0 || isJSONColumnPath(meta, f.Path)) {
 						return transform, true, nil
 					}
 				}
 			}
+			json := isJSONColumnPath(meta, definition.Field.Path)
 			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				fields[idx].Required = true
-				fields[idx].Types &^= store.SchemaNull
+				if !json {
+					fields[idx].Types &^= store.SchemaNull
+				}
 				return fields, nil
 			})
 			if err != nil || noOp {
@@ -767,9 +770,10 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			if err := ValidateAlterTypeDefaultCompatibility(oldField.DefaultSQL, newSQLType); err != nil {
 				return transform, false, err
 			}
+			toJSON := declaredJSONColumn(&alt.Column) != nil
 			schema, noOp, err := compileMutatedColumnSchema(meta, colPtr, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				newTypes := definition.Field.Types
-				if !fields[idx].Required {
+				if !fields[idx].Required || toJSON {
 					newTypes |= store.SchemaNull
 				}
 				fields[idx].Types = newTypes
@@ -791,8 +795,8 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			meta.Schema = nextSchema
 			meta.invalidateCompiledConstraints()
-			if AlterTypeNeedsRowRewrite(oldSQLType, newSQLType, usingSQL) {
-				conv, convErr := NewAlterTypeConverter(colName, newSQLType, oldField.Required, usingSQL, &tableMeta{Schema: prevSchema})
+			if AlterTypeNeedsRowRewrite(oldSQLType, oldField.SQLType, &alt.Column, usingSQL) {
+				conv, convErr := NewAlterTypeConverter(colName, &alt.Column, oldField.Required, usingSQL, &tableMeta{Schema: prevSchema})
 				if convErr != nil {
 					return transform, false, convErr
 				}

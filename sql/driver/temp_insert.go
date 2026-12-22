@@ -145,7 +145,7 @@ func (c *conn) execInsertTemp(
 		}
 		c.flatInsertBuf = c.flatInsertBuf[:0]
 		values := valuesInsert{
-			rows:      newInsertRows(tbl.meta, tbl.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape),
+			rows:      newInsertRows(tbl.meta, tbl.schema, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, seqProv, limits.MaxDocumentBytes, &c.insertTape),
 			statement: s.mutation, insert: tree, args: args,
 			rawValidated: c.argsRawValidated, documents: &c.flatInsertBuf,
 		}
@@ -213,12 +213,15 @@ func (c *conn) execInsertTemp(
 	}
 	affected := int64(0)
 	var unique memoryUniqueProbe
-	rows := newInsertRows(staged.meta, staged.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape)
+	rows := newInsertRows(staged.meta, staged.schema, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, seqProv, limits.MaxDocumentBytes, &c.insertTape)
 	rows.image = &c.triggerScratch
 
-	for _, rawDoc := range candidateDocs {
+	for i, rawDoc := range candidateDocs {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
+		}
+		if s.insertSource == nil {
+			rows.SetValues(&tree.Rows[i])
 		}
 		doc, err := rows.rewrite(rawDoc)
 		if err != nil {

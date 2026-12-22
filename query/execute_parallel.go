@@ -613,7 +613,7 @@ func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 	sw.denseCols = resize(sw.denseCols, len(p.valuePaths))
 	allDense := true
 	for _, c := range p.filterCols {
-		dense, ok, err := classifyDenseIntColumn(sw.denseCols[c], sw.raws[c], sw.cancel)
+		dense, ok, err := classifyDenseIntColumn(sw.denseCols[c], sw.raws[c], p.valuePaths[c].json, sw.cancel)
 		sw.denseCols[c] = dense
 		if err != nil {
 			return err

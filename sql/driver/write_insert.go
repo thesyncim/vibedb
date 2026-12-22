@@ -122,7 +122,7 @@ func (c *conn) insertLocked(
 	}
 	c.insertKeyRaw = c.insertKeyRaw[:0]
 	inserts := valuesInsert{
-		rows:      newInsertRows(t.meta, t.schema, tree.Overriding, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
+		rows:      newInsertRows(t.meta, t.schema, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
 		statement: statement, insert: tree, args: args,
 		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
 		rawValidated: c.argsRawValidated, storeChecksTypes: !tree.HasConflictAction(),
@@ -394,12 +394,21 @@ func (c *conn) resetInsertScratch(resetFlatBuf, resetSeen, dropSeen bool) {
 }
 
 type flatInsertDocument struct {
-	meta     *tableMeta
 	insert   *sqlast.InsertStmt
 	row      *sqlast.InsertRow
 	args     []any
 	ordinals []uint32
-	err      error
+	// json holds the row's values for JSON and JSONB columns, by column; nil
+	// when the table has none.
+	json []flatInsertJSON
+	err  error
+}
+
+// flatInsertJSON is one value: text read as JSON, or SQL NULL, which has no
+// member. Neither set, the column takes its operand as any other does.
+type flatInsertJSON struct {
+	raw    []byte
+	absent bool
 }
 
 var flatInsertEncoder = sync.OnceValue(compileFlatInsertEncoder)
@@ -426,20 +435,24 @@ func (d *flatInsertDocument) MarshalVibeJSON(
 	w = w.RawByteUnchecked('{')
 	wrote := 0
 	for _, ordinal := range d.ordinals {
-		if d.row.Values[ordinal].Kind == sqlast.OperandDefault {
+		column := d.insert.Columns[ordinal]
+		if d.row.Values[ordinal].Kind == sqlast.OperandDefault || len(d.json) != 0 && d.json[ordinal].absent {
 			continue
 		}
 		if wrote != 0 {
 			w = w.RawByteUnchecked(',')
 		}
 		wrote++
-		column := d.insert.Columns[ordinal]
 		w = w.String(column.Segments[0].Key).RawByteUnchecked(':')
 		if d.err != nil {
 			w = w.Null()
 			continue
 		}
-		value, err := flatInsertOperand(&d.row.Values[ordinal], d.args, d.meta, column.Segments[0].Key)
+		if len(d.json) != 0 && d.json[ordinal].raw != nil {
+			w = w.RawBytesUnchecked(d.json[ordinal].raw)
+			continue
+		}
+		value, err := flatInsertOperand(&d.row.Values[ordinal], d.args)
 		if err == nil {
 			w, err = appendFlatInsertScalar(w, value)
 		}
@@ -499,35 +512,26 @@ func encodeFlatInsertDocumentWithExprs(
 		if row.Values[i].Kind == sqlast.OperandDefault {
 			continue
 		}
+		var value []byte
+		if exprMap[i] >= 0 {
+			value = computedColumnJSON(meta, col.Segments[0].Key, evalCursor.Cell(exprMap[i]), maxDocumentBytes)
+		} else {
+			var err error
+			value, err = encodeAssignmentScalarInto(nil, row.Values[i], args, meta, col.Segments[0].Key)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if value == nil {
+			continue
+		}
 		if wrote > 0 {
 			buf = append(buf, ',')
 		}
 		wrote++
 		buf = appendJSONString(buf, col.Spec())
 		buf = append(buf, ':')
-		if exprMap[i] >= 0 {
-			cell := evalCursor.Cell(exprMap[i])
-			if cell.IsNull() {
-				buf = append(buf, "null"...)
-			} else {
-				val := cell.JSON()
-				if cell.Kind() == query.TypeNumber {
-					if integer, ok := canonicalComputedInteger(val, maxDocumentBytes); ok {
-						val = integer
-					}
-				}
-				buf = append(buf, val...)
-			}
-			continue
-		}
-		val, err := operandValueWithValidation(row.Values[i], args, false, true, meta, col.Segments[0].Key)
-		if err != nil {
-			return nil, err
-		}
-		buf, err = appendScalarJSON(buf, val)
-		if err != nil {
-			return nil, err
-		}
+		buf = append(buf, value...)
 	}
 	buf = append(buf, '}')
 	if len(buf) > maxDocumentBytes {
@@ -549,17 +553,14 @@ func encodeFlatInsertDocument(
 
 // Prepared numeric and string literals have stable string headers in the AST.
 // Borrow it during both the capacity pass and encoding instead of boxing it.
-func flatInsertOperand(op *sqlast.Operand, args []any, meta *tableMeta, column string) (any, error) {
+func flatInsertOperand(op *sqlast.Operand, args []any) (any, error) {
 	switch op.Kind {
 	case sqlast.OperandNumber:
 		return (*query.Number)(&op.Text), nil
 	case sqlast.OperandString:
-		// Keep JSON null coercion in operandValueWithValidation.
-		if op.Text != "null" {
-			return &op.Text, nil
-		}
+		return &op.Text, nil
 	}
-	return operandValueWithValidation(*op, args, false, false, meta, column)
+	return operandValueWithValidation(*op, args, false, false, nil, "")
 }
 
 func encodeFlatInsertDocumentInto(
@@ -585,11 +586,36 @@ func encodeFlatInsertDocumentInto(
 	if len(insert.Columns) > 1 {
 		structuralBytes += uint64(len(insert.Columns) - 1) // commas
 	}
+	document := flatInsertDocumentPool.Get().(*flatInsertDocument)
+	defer releaseFlatInsertDocument(document)
+	document.insert, document.row, document.args, document.ordinals = insert, row, args, ordinals
+	hasJSON := len(meta.jsonColumns()) != 0
+	if hasJSON {
+		document.json = append(document.json[:0], make([]flatInsertJSON, len(insert.Columns))...)
+	}
 	for index := range insert.Columns {
 		if row.Values[index].Kind == sqlast.OperandDefault {
 			continue
 		}
-		value, err := flatInsertOperand(&row.Values[index], args, meta, insert.Columns[index].Segments[0].Key)
+		var value any
+		var err error
+		if column := insert.Columns[index].Segments[0].Key; hasJSON && isJSONColumn(meta, column) {
+			value, err = operandValueWithValidation(row.Values[index], args, false, !rawValidated, meta, column)
+			if value == nil && err == nil {
+				document.json[index].absent = true
+				continue
+			}
+			if raw, ok := value.(vibejson.RawValue); ok {
+				raw = raw.TrimSpace()
+				document.json[index].raw = raw.Src
+				if !addFlatEncodedBytes(&encodedBytes, uint64(len(raw.Src)), maxBytes) {
+					return dst, durable.ErrDocumentTooLarge
+				}
+				continue
+			}
+		} else {
+			value, err = flatInsertOperand(&row.Values[index], args)
+		}
 		if err != nil {
 			return dst, err
 		}
@@ -607,10 +633,6 @@ func encodeFlatInsertDocumentInto(
 		!addFlatEncodedBytes(&encodedBytes, structuralBytes, maxBytes) {
 		return dst, durable.ErrDocumentTooLarge
 	}
-	document := flatInsertDocumentPool.Get().(*flatInsertDocument)
-	*document = flatInsertDocument{
-		insert: insert, row: row, args: args, ordinals: ordinals, meta: meta,
-	}
 	need := int(encodedBytes)
 	if dst == nil {
 		dst = make([]byte, 0, need)
@@ -620,16 +642,15 @@ func encodeFlatInsertDocumentInto(
 		dst = grown
 	}
 	encoded, err := flatInsertEncoder().AppendJSON(dst, document)
-	documentErr := document.err
-	releaseFlatInsertDocument(document)
-	if documentErr != nil {
-		return dst, documentErr
+	if document.err != nil {
+		return dst, document.err
 	}
 	return encoded, err
 }
 
 func releaseFlatInsertDocument(document *flatInsertDocument) {
-	*document = flatInsertDocument{}
+	clear(document.json)
+	*document = flatInsertDocument{json: document.json[:0]}
 	flatInsertDocumentPool.Put(document)
 }
 
@@ -684,7 +705,7 @@ func flatScalarEncodedCapacityWithRaw(value any, limit uint64, rawValidated bool
 		} else {
 			raw, ok := flatInsertRawValueBytes(value)
 			if !ok {
-				return 0, errors.New("vibedb: raw scalar parameter must be a JSON number, object, or array")
+				return 0, errors.New("vibedb: raw parameter must be valid JSON")
 			}
 			encoded = uint64(len(raw))
 		}
@@ -863,18 +884,11 @@ func appendFlatInsertNumber(
 }
 
 // flatInsertRawValueBytes validates a vibejson.RawValue parameter for flat
-// INSERT encoding: exact JSON numbers (zero-copy) or validated JSON objects
-// and arrays (for typed OBJECT/ARRAY/ANY/JSON columns).
+// INSERT encoding.
 func flatInsertRawValueBytes(value vibejson.RawValue) ([]byte, bool) {
 	raw := value.TrimSpace().Src
 	if len(raw) == 0 {
 		return nil, false
 	}
-	if raw[0] == '{' || raw[0] == '[' {
-		if vibejson.Valid(raw) {
-			return raw, true
-		}
-		return nil, false
-	}
-	return value.NumberBytes()
+	return raw, vibejson.Valid(raw)
 }

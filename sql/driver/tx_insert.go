@@ -117,7 +117,7 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 		work.batch = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
 	}
 	inserts := valuesInsert{
-		rows:      newInsertRows(txTableMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
+		rows:      newInsertRows(txTableMeta, state.schema, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
 		statement: statement, insert: tree, args: args,
 		primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,
 		rawValidated: t.conn.argsRawValidated,
@@ -372,7 +372,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 				document = bytes.Clone(cell.Payload())
 			}
 			document, err = applyColumnDefaultsAndIdentityOnly(
-				document, txMeta, limits.MaxDocumentBytes, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession),
+				document, txMeta, limits.MaxDocumentBytes, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, t.conn.exprEnv(&t.conn.seqSession),
 			)
 			if err != nil {
 				return nil, err
@@ -433,7 +433,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 		}
 	} else {
 		inserts := valuesInsert{
-			rows:      newInsertRows(txMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
+			rows:      newInsertRows(txMeta, state.schema, InsertedColumns{Overriding: tree.Overriding, Columns: tree.Columns}, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
 			statement: statement, insert: tree, args: args,
 			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,
 		}

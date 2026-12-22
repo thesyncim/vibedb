@@ -1132,7 +1132,7 @@ func (s *postgresSession) stageClusterAlterTable(
 			return driver.Result{}, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 		}
 		ct.Columns[idx].Required = true
-		ct.Columns[idx].Type &^= sqlast.TypeNull
+		ct.Columns[idx].Type = sqlast.ColumnTypes(ct.Columns[idx].Type, ct.Columns[idx].SQLType, true)
 
 	case sqlast.AlterDropNotNull:
 		ptr := string(alt.Column.Path.AppendPointer(nil))
@@ -1164,11 +1164,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		if err := driver.ValidateAlterTypeCompatibility(col.Type, alt.Column.Type, usingSQL != ""); err != nil {
 			return driver.Result{}, err
 		}
-		nextType := newKind
-		if !col.Required {
-			nextType |= sqlast.TypeNull
-		}
-		col.Type = nextType
+		col.Type = sqlast.ColumnTypes(newKind, alt.Column.SQLType, col.Required)
 		col.ExactNumeric = alt.Column.ExactNumeric
 		col.SQLType = alt.Column.SQLType
 

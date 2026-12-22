@@ -491,7 +491,8 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	row := s.row
 	s.row++
 	document, err := applyColumnDefaultsAndIdentity(
-		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(&c.seqSession),
+		document, s.meta, limits.MaxDocumentBytes,
+		InsertedColumns{Overriding: s.insert.Overriding, Columns: s.insert.Columns}, c.exprEnv(&c.seqSession),
 	)
 	if err != nil {
 		return err

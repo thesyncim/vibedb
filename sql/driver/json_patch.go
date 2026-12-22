@@ -169,11 +169,11 @@ encode:
 		}
 		return append(dst, v...), nil
 	case vibejson.RawValue:
-		number, ok := v.NumberBytes()
+		raw, ok := flatInsertRawValueBytes(v)
 		if !ok {
-			return dst, errors.New("vibedb: invalid numeric parameter")
+			return dst, errors.New("vibedb: raw parameter must be valid JSON")
 		}
-		return append(dst, number...), nil
+		return append(dst, raw...), nil
 	case []byte:
 		if !utf8.Valid(v) {
 			return dst, errors.New("vibedb: column string must be valid UTF-8")
@@ -200,7 +200,7 @@ func appendScalarJSONFallback(dst []byte, value any) ([]byte, error) {
 
 type jsonObjectPatch struct {
 	column     string
-	value      []byte // valid raw JSON bytes
+	value      []byte // valid raw JSON bytes, or nil to remove the member
 	lastMember int    // -1 = missing (append), -2 = shadowed by later patch, >=0 = replace member index
 }
 
@@ -360,7 +360,9 @@ func patchJSONObjectInto(
 		case -2:
 			continue
 		case -1:
-			missing++
+			if patches[i].value != nil {
+				missing++
+			}
 		default:
 			if replacementAt != nil {
 				replacementAt[patches[i].lastMember] = i
@@ -369,29 +371,17 @@ func patchJSONObjectInto(
 	}
 
 	// Pre-compute exact compact output size to enforce maxDocumentBytes before allocating.
-	updatedBytes := 2 // '{' and '}'
-	outputMembers := memberCount + missing
-	if outputMembers > 1 {
-		updatedBytes += outputMembers - 1 // commas
-	}
+	updatedBytes, removed := 2, 0 // '{' and '}'
 	iter, _ = root.ObjectIter()
 	for member := 0; ; member++ {
 		key, value, hasNext := iter.NextRaw()
 		if !hasNext {
 			break
 		}
-		valueBytes := value.Bytes()
-		if replacementAt != nil {
-			if idx, replace := replacementAt[member]; replace {
-				valueBytes = patches[idx].value
-			}
-		} else {
-			for i := range patches {
-				if patches[i].lastMember == member {
-					valueBytes = patches[i].value
-					break
-				}
-			}
+		valueBytes := patchedMember(patches, replacementAt, member, value.Bytes())
+		if valueBytes == nil {
+			removed++
+			continue
 		}
 		add := len(key.Bytes()) + 1 + len(valueBytes)
 		if maxDocumentBytes > 0 && (updatedBytes > maxDocumentBytes || add > maxDocumentBytes-updatedBytes) {
@@ -400,7 +390,7 @@ func patchJSONObjectInto(
 		updatedBytes += add
 	}
 	for i := range patches {
-		if patches[i].lastMember != -1 {
+		if patches[i].lastMember != -1 || patches[i].value == nil {
 			continue
 		}
 		add := jsonStringEncodedLen(byteview.Bytes(patches[i].column)) + 1 + len(patches[i].value)
@@ -408,6 +398,9 @@ func patchJSONObjectInto(
 			return nil, durable.ErrDocumentTooLarge
 		}
 		updatedBytes += add
+	}
+	if outputMembers := memberCount + missing - removed; outputMembers > 1 {
+		updatedBytes += outputMembers - 1 // commas
 	}
 	if maxDocumentBytes > 0 && updatedBytes > maxDocumentBytes {
 		return nil, durable.ErrDocumentTooLarge
@@ -425,33 +418,20 @@ func patchJSONObjectInto(
 		if !hasNext {
 			break
 		}
+		valueBytes := patchedMember(patches, replacementAt, member, value.Bytes())
+		if valueBytes == nil {
+			continue
+		}
 		if wrote != 0 {
 			out = append(out, ',')
 		}
 		out = key.AppendJSON(out)
 		out = append(out, ':')
-		replaced := false
-		if replacementAt != nil {
-			if idx, ok := replacementAt[member]; ok {
-				out = append(out, patches[idx].value...)
-				replaced = true
-			}
-		} else {
-			for i := range patches {
-				if patches[i].lastMember == member {
-					out = append(out, patches[i].value...)
-					replaced = true
-					break
-				}
-			}
-		}
-		if !replaced {
-			out = value.AppendJSON(out)
-		}
+		out = append(out, valueBytes...)
 		wrote++
 	}
 	for i := range patches {
-		if patches[i].lastMember != -1 {
+		if patches[i].lastMember != -1 || patches[i].value == nil {
 			continue
 		}
 		if wrote != 0 {
@@ -464,4 +444,21 @@ func patchJSONObjectInto(
 	}
 	out = append(out, '}')
 	return out, nil
+}
+
+// patchedMember is the value a patched object holds for its member, or nil
+// when a patch removes it. replacementAt indexes patches when there are many.
+func patchedMember(patches []jsonObjectPatch, replacementAt map[int]int, member int, value []byte) []byte {
+	if replacementAt != nil {
+		if i, ok := replacementAt[member]; ok {
+			return patches[i].value
+		}
+		return value
+	}
+	for i := range patches {
+		if patches[i].lastMember == member {
+			return patches[i].value
+		}
+	}
+	return value
 }

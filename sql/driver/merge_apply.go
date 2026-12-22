@@ -44,6 +44,7 @@ type mergeClausePlan struct {
 }
 
 type mergeInsertField struct {
+	column  string
 	key     []byte // JSON member name and colon
 	value   int    // projected column, or -1 for DEFAULT
 	integer bool
@@ -157,6 +158,7 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 			cp.insertField = make([]mergeInsertField, len(cols))
 			for j, col := range cols {
 				f := &cp.insertField[j]
+				f.column = col
 				f.key = append(appendJSONString(nil, col), ':')
 				f.value = -1
 				f.integer = declaredIntegerColumn(meta, col)
@@ -438,6 +440,8 @@ type mergeAction struct {
 	doc   []byte
 	// updates are the UPDATE clause's assignments, for DEFAULT.
 	updates []sqlast.UpdateAssignment
+	// insert is the INSERT clause, for its columns' names.
+	insert *sqlast.MergeWhenClause
 }
 
 // buildMergeActions evaluates each winning clause's expressions in source
@@ -509,7 +513,7 @@ func (c *conn) buildMergeActions(
 				if a.Value.Kind == sqlast.OperandDefault {
 					continue
 				}
-				patches = append(patches, jsonObjectPatch{column: a.Column, value: mergeCellValue(cur.Cell(v), limits.MaxDocumentBytes)})
+				patches = append(patches, jsonObjectPatch{column: a.Column, value: computedColumnJSON(meta, a.Column, cur.Cell(v), limits.MaxDocumentBytes)})
 				v++
 			}
 			doc, err := patchJSONObject(old, patches, limits.MaxDocumentBytes)
@@ -523,32 +527,21 @@ func (c *conn) buildMergeActions(
 				if f.value < 0 {
 					continue
 				}
+				value := computedColumnJSON(meta, f.column, cur.Cell(f.value), limits.MaxDocumentBytes)
+				if value == nil {
+					continue
+				}
 				if len(doc) > 1 {
 					doc = append(doc, ',')
 				}
 				doc = append(doc, f.key...)
-				doc = append(doc, mergeCellValue(cur.Cell(f.value), limits.MaxDocumentBytes)...)
+				doc = append(doc, value...)
 			}
 			doc = append(doc, '}')
-			actions = append(actions, mergeAction{event: sqlast.TriggerInsert, doc: doc})
+			actions = append(actions, mergeAction{event: sqlast.TriggerInsert, doc: doc, insert: cl})
 		}
 	}
 	return actions, nil
-}
-
-// mergeCellValue spells a computed value as a document member. Exact SQL
-// numbers keep their plain integer spelling, as UPDATE ... FROM writes them.
-func mergeCellValue(cell query.Cell, maxBytes int) []byte {
-	val := cell.JSON()
-	if cell.IsNull() || len(val) == 0 {
-		return jsonNullBytes
-	}
-	if cell.Kind() == query.TypeNumber {
-		if integer, ok := canonicalComputedInteger(val, maxBytes); ok {
-			return integer
-		}
-	}
-	return val
 }
 
 // mergeFired is one written row's AFTER row trigger input.
@@ -577,7 +570,7 @@ func (t *tx) applyMerge(
 	}
 	rewrite := hasTriggerActions(meta)
 	env := t.conn.exprEnv(&t.conn.seqSession)
-	inserts := newInsertRows(meta, state.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &state.validationTape)
+	inserts := newInsertRows(meta, state.schema, InsertedColumns{}, env, limits.MaxDocumentBytes, &state.validationTape)
 
 	clear(t.staged)
 	staged := t.staged[:0]
@@ -639,6 +632,7 @@ func (t *tx) applyMerge(
 			}
 			a.doc = doc
 		case sqlast.TriggerInsert:
+			inserts.inserted.Merge = a.insert
 			doc, err := inserts.rewrite(a.doc)
 			if err != nil {
 				return nil, err
@@ -776,7 +770,7 @@ func (c *conn) applyMergeTemp(
 		defer plan.close()
 		plan.triggerOwner = owner
 	}
-	inserts := newInsertRows(meta, staged.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &c.insertTape)
+	inserts := newInsertRows(meta, staged.schema, InsertedColumns{}, env, limits.MaxDocumentBytes, &c.insertTape)
 	inserts.image = &c.triggerScratch
 	var tape []vibejson.IndexEntry
 	var fired []mergeFired
@@ -818,6 +812,7 @@ func (c *conn) applyMergeTemp(
 				return nil, err
 			}
 		case sqlast.TriggerInsert:
+			inserts.inserted.Merge = a.insert
 			if a.doc, err = inserts.rewrite(a.doc); err != nil {
 				return nil, err
 			}

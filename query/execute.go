@@ -1459,7 +1459,7 @@ func (ctx *execCtx) extractValues(p *plan, cols []int, rows []int, gather bool, 
 		if populateDense, skipScalar := p.columnBatchValueColMode(c); populateDense {
 			cb := ctx.ensureCB()
 			cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
-			d, ok, denseErr := classifyDenseIntColumn(cb.denseCols[c], raws, w.cancel)
+			d, ok, denseErr := classifyDenseIntColumn(cb.denseCols[c], raws, p.valuePaths[c].json, w.cancel)
 			cb.denseCols[c] = d
 			if denseErr != nil {
 				return denseErr
@@ -1586,7 +1586,7 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 					}
 				} else {
 					cb.denseCols[c].valid = false
-					d, ok, _ := classifyDenseIntColumn(cb.denseCols[c], raws, nil)
+					d, ok, _ := classifyDenseIntColumn(cb.denseCols[c], raws, p.valuePaths[c].json, nil)
 					cb.denseCols[c] = d
 					if ok && skipScalar {
 						ctx.values[c] = ctx.values[c][:0]
@@ -1616,7 +1616,7 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 					}
 				} else {
 					cb.denseCols[c].valid = false
-					d, ok, err := classifyDenseIntColumn(cb.denseCols[c], raws, w.cancel)
+					d, ok, err := classifyDenseIntColumn(cb.denseCols[c], raws, p.valuePaths[c].json, w.cancel)
 					cb.denseCols[c] = d
 					if err != nil {
 						return err

@@ -346,25 +346,111 @@ func hasGeneratedJSONColumns(meta *tableMeta) bool {
 	return false
 }
 
-func isJSONColumn(meta *tableMeta, colName string) bool {
-	if meta == nil || meta.Schema == nil || colName == "" {
-		return false
-	}
-	var scratch [128]byte
-	ptr := appendUpdateColumnPointer(scratch[:0], colName)
-	for i := range meta.Schema.Fields {
-		if meta.Schema.Fields[i].Path == string(ptr) {
-			st := meta.Schema.Fields[i].SQLType
-			return st == "JSON" || st == "JSONB"
-		}
-	}
-	return false
-}
-
 // jsonColumnKey is one top-level JSON or JSONB column.
+//
+// Such a column tells two nulls apart: SQL NULL is an absent member of the
+// row's document, and json null is a member holding null.
 type jsonColumnKey struct {
 	key    string
 	binary bool // JSONB
+}
+
+func compileJSONColumns(meta *tableMeta) []jsonColumnKey {
+	if meta.Schema == nil {
+		return nil
+	}
+	var columns []jsonColumnKey
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if f.SQLType != "JSON" && f.SQLType != "JSONB" {
+			continue
+		}
+		if key, ok := unescapeTopLevelPointerKey(f.Path); ok {
+			columns = append(columns, jsonColumnKey{key: key, binary: f.SQLType == "JSONB"})
+		}
+	}
+	return columns
+}
+
+func (m *tableMeta) jsonColumns() []jsonColumnKey {
+	if cc := m.compiledConstraintsFor(); cc != nil {
+		return cc.json
+	}
+	return nil
+}
+
+// jsonColumn returns the JSON or JSONB column named name, or nil.
+func (m *tableMeta) jsonColumn(name string) *jsonColumnKey {
+	columns := m.jsonColumns()
+	for i := range columns {
+		if columns[i].key == name {
+			return &columns[i]
+		}
+	}
+	return nil
+}
+
+func isJSONColumn(meta *tableMeta, name string) bool { return meta.jsonColumn(name) != nil }
+
+func isJSONColumnPath(meta *tableMeta, pointer string) bool {
+	key, ok := unescapeTopLevelPointerKey(pointer)
+	return ok && isJSONColumn(meta, key)
+}
+
+// input reads text written into the column as the JSON it spells.
+func (column *jsonColumnKey) input(text []byte) (vibejson.RawValue, error) {
+	value := (vibejson.RawValue{Src: text}).TrimSpace()
+	if !vibejson.Valid(value.Src) {
+		return value, jsonColumnInputError("22P02", column)
+	}
+	if !column.binary {
+		return value, nil
+	}
+	normal, err := normalizeJSONB(column, value.Src)
+	return vibejson.RawValue{Src: normal}, err
+}
+
+// sqlNullJSON is a SQL NULL as a document member: null, or no member at all
+// in a JSON column.
+func sqlNullJSON(jsonColumn bool) []byte {
+	if jsonColumn {
+		return nil
+	}
+	return jsonNullBytes
+}
+
+// computedColumnJSON is a computed value as the JSON of column's member, or
+// nil when a SQL NULL leaves a JSON column without one. Exact SQL numbers
+// keep their plain integer spelling.
+func computedColumnJSON(meta *tableMeta, column string, cell query.Cell, maxBytes int) []byte {
+	if cell.IsNull() {
+		return sqlNullJSON(meta.jsonColumn(column) != nil)
+	}
+	value := cell.JSON()
+	if cell.Kind() == query.TypeNumber {
+		if integer, ok := canonicalComputedInteger(value, maxBytes); ok {
+			return integer
+		}
+	}
+	return value
+}
+
+// columnDefaultLiteral reads a literal DEFAULT, already JSON, for a column.
+func columnDefaultLiteral(column *jsonColumnKey, literal []byte) ([]byte, error) {
+	switch {
+	case column == nil:
+		return literal, nil
+	case bytes.Equal(literal, jsonNullBytes):
+		return nil, nil
+	case literal[0] != '"':
+		return literal, nil
+	}
+	text, ok, err := (vibejson.RawValue{Src: literal}).AppendText(nil)
+	if err != nil || !ok {
+		return literal, err
+	}
+	value, err := column.input(text)
+	return value.Src, err
 }
 
 // coerceJSONColumns runs over the objects and arrays written into declared
@@ -379,19 +465,7 @@ func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) (
 	if !hasJSONColumns(meta) {
 		return document, nil
 	}
-	var jsonKeysBuf [8]jsonColumnKey
-	jsonKeys := jsonKeysBuf[:0]
-	for i := range meta.Schema.Fields {
-		f := meta.Schema.Fields[i]
-		if f.SQLType != "JSON" && f.SQLType != "JSONB" {
-			continue
-		}
-		key, ok := unescapeTopLevelPointerKey(f.Path)
-		if !ok {
-			continue
-		}
-		jsonKeys = append(jsonKeys, jsonColumnKey{key: key, binary: f.SQLType == "JSONB"})
-	}
+	jsonKeys := meta.jsonColumns()
 	if len(jsonKeys) == 0 {
 		return document, nil
 	}
@@ -734,24 +808,12 @@ func applyGeneratedColumnsWithRuntime(
 	}
 	if !cur.Next() {
 		for i := range slots {
-			slots[i].value = jsonNullBytes
+			slots[i].value = sqlNullJSON(isJSONColumn(meta, slots[i].key))
 		}
 	} else {
 		for i := range slots {
 			cell := cur.Cell(i)
-			if cell.IsNull() {
-				slots[i].value = jsonNullBytes
-				continue
-			}
-			raw := cell.JSON()
-			if cell.Kind() == query.TypeNumber {
-				if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
-					raw = integer
-				}
-			}
-			cp := make([]byte, len(raw))
-			copy(cp, raw)
-			slots[i].value = cp
+			slots[i].value = bytes.Clone(computedColumnJSON(meta, slots[i].key, cell, maxDocumentBytes))
 		}
 	}
 	runner.exec.Options.Extensions = nil
@@ -882,27 +944,27 @@ func rewriteJSONObjectWithGeneratedSlots(
 				}
 				keyBytes = keyText
 			}
+			value := val.Bytes()
+			for i := range slots {
+				if slots[i].key == string(keyBytes) {
+					value = slots[i].value
+					break
+				}
+			}
+			if value == nil {
+				continue
+			}
 			if wrote > 0 {
 				out = append(out, ',')
 			}
 			out = appendJSONStringBytes(out, keyBytes)
 			out = append(out, ':')
-			replaced := false
-			for i := range slots {
-				if slots[i].key == string(keyBytes) {
-					out = append(out, slots[i].value...)
-					replaced = true
-					break
-				}
-			}
-			if !replaced {
-				out = append(out, val.Bytes()...)
-			}
+			out = append(out, value...)
 			wrote++
 		}
 	}
 	for i := range slots {
-		if slots[i].present {
+		if slots[i].present || slots[i].value == nil {
 			continue
 		}
 		if wrote > 0 {
