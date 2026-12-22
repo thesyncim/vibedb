@@ -334,6 +334,7 @@ func TestRunFileSnapshotBatchRingReuseDifferential(t *testing.T) {
 		Select(Path("label"), Count(), Sum("score")).GroupBy("label").OrderBy("label", Asc),
 		Select(Count(), Sum("score"), Min("score"), Max("score")).Where(Cmp("score", Ge, 100)),
 	}
+	unchanged := NewFileOverlaySource(&testFileOverlay{byKey: map[string]testFileOverlayEntry{}})
 	// One worker gives the narrowest ring the executor builds, and eleven rows
 	// a batch wraps it more than fifty times over this corpus. The Exec is
 	// shared across queries so each one runs against slots another query left
@@ -348,11 +349,14 @@ func TestRunFileSnapshotBatchRingReuseDifferential(t *testing.T) {
 			if err != nil {
 				t.Fatalf("pass %d query %d baseline: %v", pass, i, err)
 			}
-			if err := q.RunInto(&e, FromFile(snapshot)); err != nil {
-				t.Fatalf("pass %d query %d file execution: %v", pass, i, err)
-			}
-			if got, expected := resultKey(e.Result), resultKey(want); got != expected {
-				t.Fatalf("pass %d query %d mismatch:\n got: %s\nwant: %s", pass, i, got, expected)
+			// Columns, then documents, which go through the ring.
+			for _, src := range []Source{FromFile(snapshot), FromFileOverlay(snapshot, &unchanged)} {
+				if err := q.RunInto(&e, src); err != nil {
+					t.Fatalf("pass %d query %d file execution: %v", pass, i, err)
+				}
+				if got, expected := resultKey(e.Result), resultKey(want); got != expected {
+					t.Fatalf("pass %d query %d mismatch:\n got: %s\nwant: %s", pass, i, got, expected)
+				}
 			}
 			if e.Stats.Batches < 50 {
 				t.Fatalf("pass %d query %d ran %d batches, too few to wrap the ring",

@@ -625,8 +625,12 @@ func (p *plan) makeFileRowsPartial(
 			}
 		}
 	}
-	if p.hasLimit && len(selected) > p.limit {
-		selected = selected[:p.limit]
+	if p.hasLimit {
+		keep := p.limit
+		if len(p.order) == 0 || part.reader != nil && part.reader.job.orderedLimit {
+			keep -= part.before + len(part.rows) // the first rows are the result
+		}
+		selected = selected[:min(len(selected), max(keep, 0))]
 	}
 	// Reserve the whole batch's scalar-header slab before handing out the
 	// first row. Growing it a row at a time leaves every superseded array live
@@ -645,7 +649,7 @@ func (p *plan) makeFileRowsPartial(
 		return part
 	}
 	prev := slot.rows
-	rows := prev[:0]
+	rows := prev[:len(part.rows)]
 	for at, row := range selected {
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
 			part.err = err
@@ -678,6 +682,14 @@ func (p *plan) makeFileRowsPartial(
 		r.values = r.values[:len(p.columns):len(p.columns)]
 		part.bytes += fileRowStructBytes + used
 		rows = append(rows, r)
+		if part.reader != nil && part.bytes >= part.reader.job.opts.batchBytes && at+1 < len(selected) {
+			slot.rows, part.rows = rows, rows
+			if err := part.reader.handOver(&part); err != nil {
+				part.err = err
+				return part
+			}
+			prev, rows, arena = slot.rows, slot.rows[:0], part.reader.arena
+		}
 	}
 	clearTail(prev, len(rows))
 	slot.rows, part.rows = rows, rows

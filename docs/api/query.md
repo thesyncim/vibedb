@@ -181,7 +181,9 @@ Start with zero-valued `ExecOptions`. Each field has a finite default.
 | Execution memory target | 64 MiB (heap min 64 KiB) | — |
 
 A durable read that fits in one batch runs on the calling goroutine and starts
-no workers.
+no workers. A larger one that needs only some paths of each document gives
+every worker its own key ranges to read. With `LIMIT` and no `ORDER BY`, each
+range is read only until it has enough rows.
 
 A required operation that exceeds its budget returns an error such as
 `*ResultBudgetError`. Discard the result. With `ResultRows = 2` the

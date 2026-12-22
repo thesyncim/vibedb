@@ -1,7 +1,9 @@
 package durable
 
 import (
+	"bytes"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -12,6 +14,13 @@ type ColumnBlockScratch struct {
 	lower    []byte
 	fallback []byte
 	overflow []byte
+
+	// The scan in progress.
+	cursor storeio.PrimaryGraphCursor
+	table  *Table
+	bounds storeio.CommonPrimaryLeafBounds
+	row    func(raw []byte) error
+	inline func(raw []byte, overflow storeio.PageRef) error // readRow
 }
 
 // SplitShapes makes VisitColumnBlocks deliver objects and arrays split by
@@ -35,16 +44,25 @@ func (s *ColumnBlockScratch) Bytes() int64 {
 // them arrived in column blocks.
 type ColumnBlockResult struct{ Rows, Native int }
 
+// HasDocumentLeaves reports whether VisitColumnBlocks can read the snapshot: a
+// columnar table stores no documents.
+func (s *Snapshot) HasDocumentLeaves() bool {
+	return s != nil && s.collection != nil && !s.collection.isColumnar()
+}
+
 // VisitColumnBlocks reads the primary range [lower, upper) of the snapshot in
-// key order as typed columns, one call per stored leaf, with column i holding
-// f's path i. An empty bound is open. At most limit rows are read when limit
-// is not negative. Rows of a leaf the projection cannot answer as typed
-// scalars go to row as whole documents, in their place in key order.
+// key order as typed columns, with column i holding f's path i. A call gets
+// rows of one stored leaf, at most chunk of them when chunk is positive. An
+// empty bound is open. At most limit rows are read when limit is not negative. Rows of a leaf the projection cannot answer as typed
+// scalars go to row as whole documents, in their place in key order. Rows of
+// leaves that skip, unless nil, rules out are not read; concurrent calls may
+// share skip.
 func (s *Snapshot) VisitColumnBlocks(
 	f *ProjectionFilter,
 	lower, upper []byte,
 	lowerExclusive bool,
-	limit int,
+	limit, chunk int,
+	skip *DataSkippingFilter,
 	scratch *ColumnBlockScratch,
 	visit func(rows int, columns []storeio.ColumnBlock) error,
 	row func(raw []byte) error,
@@ -71,37 +89,122 @@ func (s *Snapshot) VisitColumnBlocks(
 		NextLogicalID:     root.NextLogicalID,
 		AllocationQuantum: root.PageSize,
 	}
-	var cursor storeio.PrimaryGraphCursor
+	cursor := &scratch.cursor
 	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, root.PrimaryRoot,
-		storeio.GlobalTabletCatalogBounds{
-			StoreID:                root.StoreID,
-			SelectedRootGeneration: root.Generation,
-			FileEnd:                s.state.fileEnd,
-			NextLogicalID:          root.NextLogicalID,
-		}, leafBounds, lower, upper,
+		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, lower, upper,
 	); err != nil {
 		return ColumnBlockResult{}, err
 	}
 	cursor.AdoptSpliceScratch(scratch.fallback)
-	defer func() {
-		scratch.fallback = cursor.ReleaseSpliceScratch()
-		cursor.Close()
-	}()
+	if scratch.inline == nil {
+		scratch.inline = scratch.readRow
+	}
+	scratch.table, scratch.bounds, scratch.row = s.collection, leafBounds, row
+	defer scratch.finish()
+	var skipper storeio.LeafSkipper
+	if skip != nil && skip.count != 0 {
+		skipper = (*leafSkipper)(skip)
+	}
 	rows, native, err := cursor.VisitColumnBlocks(
-		f.inner, &scratch.storage, limit, visit,
-		func(raw []byte, overflow storeio.PageRef) error {
-			if overflow != (storeio.PageRef{}) {
-				value, err := s.collection.appendPrimaryOverflowValue(
-					scratch.overflow[:0], overflow, leafBounds,
-				)
-				if err != nil {
-					return err
-				}
-				scratch.overflow, raw = value, value
-			}
-			return row(raw)
-		},
+		f.inner, &scratch.storage, limit, chunk, skipper, visit, scratch.inline,
 	)
 	return ColumnBlockResult{Rows: rows, Native: native}, err
+}
+
+// readRow passes on a row that has no columns, out of line or not.
+func (s *ColumnBlockScratch) readRow(raw []byte, overflow storeio.PageRef) error {
+	if overflow != (storeio.PageRef{}) {
+		value, err := s.table.appendPrimaryOverflowValue(s.overflow[:0], overflow, s.bounds)
+		if err != nil {
+			return err
+		}
+		s.overflow, raw = value, value
+	}
+	return s.row(raw)
+}
+
+func (s *ColumnBlockScratch) finish() {
+	s.fallback = s.cursor.ReleaseSpliceScratch()
+	s.cursor.Close()
+	s.cursor = storeio.PrimaryGraphCursor{}
+	s.table, s.row = nil, nil
+}
+
+func (s *Snapshot) catalogBounds() storeio.GlobalTabletCatalogBounds {
+	root := &s.state.root
+	return storeio.GlobalTabletCatalogBounds{
+		StoreID:                root.StoreID,
+		SelectedRootGeneration: root.Generation,
+		FileEnd:                s.state.fileEnd,
+		NextLogicalID:          root.NextLogicalID,
+	}
+}
+
+type leafSkipper DataSkippingFilter
+
+func (f *leafSkipper) SkipLeaf(leaf *storeio.CompactPrimaryStripeView, rows int) (bool, error) {
+	keep, err := (*DataSkippingFilter)(f).mayContain(leaf)
+	if keep || err != nil {
+		return false, err
+	}
+	atomic.AddUint64(&f.skippedRows, uint64(rows))
+	atomic.AddUint64(&f.skippedStripes, 1)
+	return true, nil
+}
+
+// SpanCursor cuts a key range of a snapshot into spans of a few whole leaves,
+// for scans that share the work. It reads one leaf, whatever the range.
+type SpanCursor struct {
+	cursor storeio.PrimaryGraphCursor
+	upper  []byte
+	last   []byte
+	leaves int
+}
+
+// Spans starts cutting [lower, upper) into spans of about rows rows, and at
+// most maxBytes bytes of leaves unless one leaf is larger. An empty bound is
+// open. The bounds must stay unchanged until Close.
+func (s *Snapshot) Spans(c *SpanCursor, lower, upper []byte, rows, maxBytes int) error {
+	if s == nil || s.collection == nil || s.state == nil {
+		return ErrClosed
+	}
+	root := &s.state.root
+	c.upper, c.last = upper, append(c.last[:0], lower...)
+	if err := storeio.InitPrimaryGraphCursor(
+		&c.cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(),
+		storeio.CommonPrimaryLeafBounds{
+			FileEnd: s.state.fileEnd, NextLogicalID: root.NextLogicalID, AllocationQuantum: root.PageSize,
+		}, lower, upper,
+	); err != nil {
+		return err
+	}
+	c.leaves = 1
+	if _, page, ok := c.cursor.CurrentUnifiedLeafPage(); ok {
+		_, leaf, _ := c.cursor.CurrentUnifiedLeaf()
+		c.leaves = max(1, min(rows/max(leaf.Len(), 1), maxBytes/max(len(page), 1)))
+	}
+	return nil
+}
+
+// Next returns, in dst's storage, the key that ends the next span and begins
+// the one after it. It returns false for the last span, which ends where the
+// range does.
+func (c *SpanCursor) Next(dst []byte) ([]byte, bool, error) {
+	dst, ok, err := c.cursor.SkipLeaves(c.leaves, dst)
+	if !ok || err != nil || len(c.upper) != 0 && bytes.Compare(dst, c.upper) >= 0 {
+		c.Close()
+		return dst[:0], false, err
+	}
+	if bytes.Compare(dst, c.last) <= 0 {
+		c.Close()
+		return dst[:0], false, fmt.Errorf("%w: leaf fences out of order", storeio.ErrCommonPrimaryLeafCorrupt)
+	}
+	c.last = append(c.last[:0], dst...)
+	return dst, true, nil
+}
+
+// Close releases the cursor's pages. It is idempotent.
+func (c *SpanCursor) Close() {
+	c.cursor.Close()
+	c.cursor = storeio.PrimaryGraphCursor{}
 }

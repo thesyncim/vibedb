@@ -72,7 +72,9 @@ func TestRunFileSnapshotParallelSpillDifferential(t *testing.T) {
 		if gotKey, wantKey := resultKey(got), resultKey(want); gotKey != wantKey {
 			t.Fatalf("query %d mismatch:\n got: %s\nwant: %s", i, gotKey, wantKey)
 		}
-		if stats.RowsScanned != uint64(set.Len()) || stats.Batches < 2 || stats.Workers != 4 {
+		// Without ORDER BY, a span ends once it has the LIMIT's rows.
+		all := stats.RowsScanned == uint64(set.Len()) || i == 4 && stats.RowsScanned < uint64(set.Len())
+		if !all || stats.Batches < 2 || stats.Workers != 4 {
 			t.Fatalf("query %d stats = %+v", i, stats)
 		}
 		if i == 0 || i == 3 {

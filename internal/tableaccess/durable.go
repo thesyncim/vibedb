@@ -3,6 +3,7 @@ package tableaccess
 import (
 	"context"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -13,8 +14,8 @@ import (
 type Narrow struct {
 	// Masks, unless nil, holds the only rows to read. An empty list reads none.
 	Masks []store.Mask
-	// Skip passes over the pages that hold no match. It needs a whole-table
-	// scan without Masks.
+	// Skip passes over the pages that hold no match. It needs a scan without
+	// Masks, and of the whole table unless it reads columns.
 	Skip *durable.DataSkippingFilter
 }
 
@@ -41,6 +42,11 @@ type DurableReader struct {
 	scratch   []byte // overflow reconstruction, reused across scans
 	push      *Pushdown
 	eval      PushEval
+
+	columns  durable.ColumnBlockScratch
+	lent     RowBatch // the columns of one page
+	blocksFn func(rows int, columns []storeio.ColumnBlock) error
+	rowFn    func(doc []byte) error
 }
 
 // NewDurableReader reads snap.
@@ -48,6 +54,7 @@ func NewDurableReader(snap *durable.Snapshot) *DurableReader {
 	r := &DurableReader{snap: snap}
 	r.visit = r.visitRow
 	r.fill = r.fillRow
+	r.blocksFn, r.rowFn = r.visitBlocks, r.visitDoc
 	return r
 }
 
@@ -95,6 +102,10 @@ func (r *DurableReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 		err     error
 	)
 	switch {
+	case push != nil && push.blocks != nil && r.Narrow.Masks == nil && r.snap.HasDocumentLeaves():
+		scratch = r.scratch
+		_, err = r.snap.VisitColumnBlocks(
+			push.blocks, span.Lower, span.Upper, false, -1, batchRows, r.Narrow.Skip, &r.columns, r.blocksFn, r.rowFn)
 	case r.Narrow.Masks != nil:
 		scratch, err = r.snap.RangeMasksBoundsRawBuffer(
 			r.Narrow.Masks, span.Lower, span.Upper, r.scratch[:0], false, r.visit)
@@ -111,6 +122,7 @@ func (r *DurableReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 	}
 	r.sink, r.ctx, r.push = nil, nil, nil
 	r.batch.Reset()
+	r.lent.Reset()
 	if err == ErrStop {
 		return nil
 	}
@@ -144,6 +156,24 @@ func (r *DurableReader) visitRow(key, value []byte) error {
 	r.batch.Reset()
 	return nil
 }
+
+// visitBlocks delivers one page's rows as columns.
+func (r *DurableReader) visitBlocks(rows int, columns []storeio.ColumnBlock) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if r.batch.Len() != 0 {
+		if err := r.flush(); err != nil {
+			return err
+		}
+		r.batch.Reset()
+	}
+	r.lent.columns, r.lent.rows = columns, rows
+	return r.sink(&r.lent)
+}
+
+// visitDoc collects a row of a page that has no columns.
+func (r *DurableReader) visitDoc(doc []byte) error { return r.visitRow(nil, doc) }
 
 // flush applies the pushdown to the pending batch, which the snapshot
 // decoded straight into the batch buffer, and hands the survivors to the

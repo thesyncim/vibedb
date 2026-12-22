@@ -111,7 +111,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	}
 	c.scratch.SplitShapes(sink.SplitShapes())
 	read, err := src.file.VisitColumnBlocks(
-		c.filter, lower, upper, exclusive, limit, &c.scratch, c.blockFn, c.rowFn,
+		c.filter, lower, upper, exclusive, limit, 0, nil, &c.scratch, c.blockFn, c.rowFn,
 	)
 	e.Stats.RowsScanned = uint64(read.Rows)
 	e.Stats.CandidateRows = uint64(read.Rows)

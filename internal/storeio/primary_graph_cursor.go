@@ -66,6 +66,9 @@ type PrimaryGraphCursor struct {
 	// passes a nil value to the visitor.
 	keysOnly bool
 
+	// unread moves between leaves without reading them; see SkipLeaves.
+	unread bool
+
 	done bool
 }
 
@@ -310,6 +313,9 @@ func (c *PrimaryGraphCursor) openLeaf(
 	route SegmentedTabletRouterRoute, lowerBound bool,
 ) error {
 	c.leafLease.Release()
+	if c.unread {
+		return nil
+	}
 	lease, err := c.cache.Acquire(route.Ref)
 	if err != nil {
 		return err
@@ -811,6 +817,39 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 // *dst, which the caller may truncate between rows. Nil restores the
 // per-row scratch.
 func (c *PrimaryGraphCursor) AccumulateInto(dst *[]byte) { c.accumulate = dst }
+
+// SkipLeaves moves the cursor n leaves on without reading any, and further if
+// the leaf there has no lower key of its own. It returns that leaf's lower key
+// in dst's storage, or false when no such leaf is left. No earlier leaf holds a
+// key at or above it. Afterwards only SkipLeaves and Close may be called.
+func (c *PrimaryGraphCursor) SkipLeaves(n int, dst []byte) ([]byte, bool, error) {
+	c.unread = true
+	dst = dst[:0]
+	for !c.done {
+		if step := min(n, c.anchor.Count()-c.rowRank) - 1; step > 0 {
+			c.rowRank += step
+			n -= step
+		}
+		if err := c.advanceLeaf(); err != nil {
+			c.Close()
+			return dst, false, err
+		}
+		if n--; n > 0 || c.done {
+			continue
+		}
+		var ok bool
+		if dst, ok = c.anchor.AppendFenceAt(dst[:0], c.rowRank); !ok {
+			c.Close()
+			return dst, false, fmt.Errorf(
+				"%w: primary cursor leaf fence", ErrGlobalTabletCatalogCorrupt,
+			)
+		}
+		if len(dst) != 0 {
+			return dst, true, nil
+		}
+	}
+	return dst, false, nil
+}
 
 func (c *PrimaryGraphCursor) advanceLeaf() error {
 	c.leafLease.Release()

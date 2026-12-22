@@ -90,7 +90,11 @@ func (r *MergeReader) Scan(ctx context.Context, span Span, push *Pushdown, batch
 	r.ctx, r.span, r.push, r.rows, r.sink = ctx, span, push, batchRows, sink
 	r.seen, r.stopped, r.pushed = 0, false, 0
 	r.out.Reset()
-	err := r.base.Scan(ctx, span, push, batchRows, r.drop)
+	if push != nil && push.blocks != nil {
+		// Dropping a written row needs its key, which columns don't have.
+		r.push = nil
+	}
+	err := r.base.Scan(ctx, span, r.push, batchRows, r.drop)
 	if err == nil && !r.stopped {
 		if err = r.staged.RangePresent(r.add); err == nil {
 			err = r.flush()

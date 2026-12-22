@@ -127,9 +127,9 @@ func (e *Encoder) appendShapeBlock(b *colBuilder, rows int, block *storeio.Colum
 	value := 0
 	for r := 0; r < rows; {
 		run := rows - r
-		if block.Present != nil {
-			has := block.Present[r>>6]>>(r&63)&1 != 0
-			for run = 1; r+run < rows && block.Present[(r+run)>>6]>>((r+run)&63)&1 != 0 == has; run++ {
+		if block.Nulls != nil {
+			has := block.Nulls[r>>6]>>(r&63)&1 == 0
+			for run = 1; r+run < rows && (block.Nulls[(r+run)>>6]>>((r+run)&63)&1 == 0) == has; run++ {
 			}
 			if !has {
 				for range run {

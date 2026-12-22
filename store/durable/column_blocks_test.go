@@ -36,7 +36,7 @@ func blockValues(dst []string, rows int, b *storeio.ColumnBlock) []string {
 	}
 	value := 0
 	for r := range rows {
-		if b.Kind == storeio.ColumnBlockMissing || b.Present != nil && b.Present[r>>6]>>(r&63)&1 == 0 {
+		if b.Kind == storeio.ColumnBlockMissing || b.Nulls != nil && b.Nulls[r>>6]>>(r&63)&1 != 0 {
 			dst = append(dst, "")
 			continue
 		}
@@ -102,7 +102,7 @@ func TestColumnBlockShapes(t *testing.T) {
 		var scratch ColumnBlockScratch
 		scratch.SplitShapes(shapes)
 		var out []string
-		if _, err := snapshot.VisitColumnBlocks(filter, []byte(lower), []byte(upper), false, -1, &scratch,
+		if _, err := snapshot.VisitColumnBlocks(filter, []byte(lower), []byte(upper), false, -1, 0, nil, &scratch,
 			func(n int, columns []storeio.ColumnBlock) error {
 				for c := range columns {
 					if columns[c].Kind == storeio.ColumnBlockShape {
@@ -143,7 +143,7 @@ func TestColumnBlockShapes(t *testing.T) {
 	visit := func(int, []storeio.ColumnBlock) error { return nil }
 	row := func([]byte) error { return nil }
 	run := func() {
-		if _, err := snapshot.VisitColumnBlocks(filter, nil, nil, false, 900, &scratch, visit, row); err != nil {
+		if _, err := snapshot.VisitColumnBlocks(filter, nil, nil, false, 900, 70, nil, &scratch, visit, row); err != nil {
 			t.Fatal(err)
 		}
 	}

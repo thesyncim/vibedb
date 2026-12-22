@@ -13,8 +13,12 @@ const maxBatchBytes = 1 << 31
 //
 // dst owns the rows and no longer depends on the reader. Rows b owns change
 // hands without a copy, and b gets dst's old buffers in exchange. Rows b
-// borrowed are copied, because b can't pass on what it doesn't own.
+// borrowed are copied, because b can't pass on what it doesn't own. A batch of
+// columns can't be taken.
 func (b *RowBatch) Take(dst *RowBatch) {
+	if b.columns != nil {
+		panic("tableaccess: Take of a batch of columns")
+	}
 	dst.Reset()
 	if len(b.views) == 0 {
 		b.data, dst.data = dst.data, b.data
