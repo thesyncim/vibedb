@@ -130,12 +130,6 @@ type PostgreSQLBackend struct {
 	// ViewStore optionally persists CREATE VIEW / DROP VIEW definitions durably
 	// (e.g. a crash-safe file or replicated catalog store) across gateway restarts.
 	ViewStore DistributedViewStore
-	// SequenceStore optionally persists CREATE SEQUENCE / ALTER SEQUENCE /
-	// DROP SEQUENCE metadata and durable high-water marks across gateway
-	// restarts. When nil and ViewStore is a *FileViewStore, a sibling
-	// .sequences file store is opened automatically; otherwise sequences run in
-	// memory.
-	SequenceStore DistributedSequenceStore
 	// StatsStore optionally persists ANALYZE statistics durably across gateway
 	// restarts.
 	StatsStore DistributedStatisticsStore
@@ -158,7 +152,7 @@ type PostgreSQLBackend struct {
 	viewsOnce      sync.Once
 	views          *distributedViewRegistry
 	sequencesOnce  sync.Once
-	sequences      *clusterSequenceManager
+	sequences      *clusterSequences
 	extensionsOnce sync.Once
 	extensions     *clusterExtensionManager
 	// extensionCatalog is set on a cluster gateway: enabled extensions are
@@ -205,10 +199,8 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 	if _, err := serviceauthz.WithAuthority(ctx, authority); err != nil {
 		return nil, err
 	}
-	// Ensure durable cluster sequences are loaded and bound to the executor's
-	// cluster ID generator so DEFAULT nextval('seq') resolves even on the very
-	// first INSERT after a gateway restart.
-	b.sequenceManager()
+	// DEFAULT nextval must resolve for statements that run without a session.
+	b.clusterSequences()
 	b.loadPersistedStatistics()
 	b.syncCatalogObjects()
 	loginRole, activeRole, rbacErr := b.initSessionRole(ctx, identity.User)
@@ -328,8 +320,7 @@ type postgresSession struct {
 	distTx             *DistributedTxSession
 	txDDL              *sessionDDLState
 	ddlSavepoints      []sessionDDLSavepoint
-	seqSession         *clusterSequenceSession
-	seqLazy            lazySessionSequences
+	sequences          sessionSequences
 	tempSession        *driver.Session
 	tempSavepointNames []string
 	clock              sessionClock
@@ -526,10 +517,7 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 		s.stmtCtx = &statementContext{}
 	}
 	s.stmtCtx.clock = s.stampStatementClock(parent)
-	// The sequence session is opened on first use: most statements never
-	// draw a sequence, and opening it may load the sequence catalog.
-	s.seqLazy.session = s
-	s.stmtCtx.sequences = &s.seqLazy
+	s.stmtCtx.sequences = s.sequenceSession()
 	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
 	if err != nil {
 		return nil, err
@@ -548,6 +536,7 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 }
 
 func (s *postgresSession) endStatement() {
+	s.sequences.Settle()
 	s.cancelMu.Lock()
 	s.stmtCtxActive = false
 	s.stmtCtx = s.stmtCtx.disarm()

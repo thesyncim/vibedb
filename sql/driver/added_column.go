@@ -24,7 +24,7 @@ type addedColumn struct {
 
 	// sequence is the one a SERIAL or IDENTITY column owns. It is private to
 	// the statement until the rewritten table is published with it.
-	sequence *runtimeSequence
+	sequence *localSequence
 
 	env     ExprEnv
 	field   *compiledDefaultField
@@ -56,20 +56,13 @@ func (a *addedColumn) ownsSequence() bool {
 		(a.column.Serial != sqlast.SerialNone || a.column.Identity != sqlast.IdentityNone)
 }
 
-// newSequence builds the state of the owned sequence under name.
-func (a *addedColumn) newSequence(name, table string, generation uint64) error {
-	var options sqlast.SequenceOptions
-	dataType := "BIGINT"
-	if a.column.Serial != sqlast.SerialNone {
-		dataType = serialDefaultDataType(a.column.Serial)
-	} else if a.column.IdentityOptions != nil {
-		options = *a.column.IdentityOptions
-	}
-	meta, err := buildSequenceMetaFromOptions(name, options, dataType, table, a.key, generation)
+// newSequence makes the owned sequence name.
+func (a *addedColumn) newSequence(name, table string) error {
+	state, err := columnSequence(a.column.Serial, a.column.IdentityOptions, table, a.key)
 	if err != nil {
 		return err
 	}
-	a.sequence = &runtimeSequence{name: name, meta: *meta, curValue: meta.Start}
+	a.sequence = newLocalSequence(name, state)
 	a.env.Sequences = &ownedSequenceProvider{SequenceProvider: a.env.Sequences, sequence: a.sequence}
 	return nil
 }
@@ -95,10 +88,10 @@ func (a *addedColumn) declare(meta *tableMeta) {
 		field.ExactNumeric = column.ExactNumeric
 		field.SQLType = column.SQLType
 		if a.sequence != nil {
-			field.IdentitySequence = a.sequence.name
+			field.IdentitySequence = a.sequence.Name()
 			switch {
 			case column.Serial != sqlast.SerialNone:
-				field.DefaultSQL = "nextval('" + escapeSQLSingleQuote(a.sequence.name) + "')"
+				field.DefaultSQL = "nextval('" + escapeSQLSingleQuote(a.sequence.Name()) + "')"
 			case column.Identity == sqlast.IdentityAlways:
 				field.Identity = "always"
 			case column.Identity == sqlast.IdentityByDefault:
@@ -174,8 +167,7 @@ func (d *database) addColumnLocked(
 			return err
 		}
 		sequence := d.allocateOwnedSequenceNameLocked(name, added.key, nil)
-		d.seqGen++
-		if err := added.newSequence(sequence, name, d.seqGen); err != nil {
+		if err := added.newSequence(sequence, name); err != nil {
 			return err
 		}
 	}
@@ -196,6 +188,7 @@ func (d *database) addColumnLocked(
 		}
 	}
 	sequence, staged := added.sequence, false
+	var state sequenceMeta
 	beforePublish := func(candidate *table) error {
 		if foreignKey != nil {
 			if err := d.validateExistingRowsForForeignKeyLocked(ctx, name, candidate, *foreignKey); err != nil {
@@ -205,18 +198,13 @@ func (d *database) addColumnLocked(
 		if sequence == nil {
 			return nil
 		}
-		// The position is durable before the catalog names the sequence, so
-		// no crash can hand out a value an existing row already has.
-		if err := d.persistSequenceEntry(
-			sequence.name, sequence.curValue, sequence.curCalled, sequence.meta.Generation,
-		); err != nil {
-			return err
-		}
+		// The catalog entry holds the position the rows left, so no crash can
+		// hand out a value an existing row already has.
+		state = sequence.Position()
 		if d.catalog.Sequences == nil {
 			d.catalog.Sequences = make(map[string]*sequenceMeta)
 		}
-		meta := sequence.meta
-		d.catalog.Sequences[sequence.name] = &meta
+		d.catalog.Sequences[sequence.Name()] = &state
 		staged = true
 		return nil
 	}
@@ -227,15 +215,10 @@ func (d *database) addColumnLocked(
 		return err
 	}
 	if d.tables[name] == t {
-		delete(d.catalog.Sequences, sequence.name)
-		return errors.Join(err, d.deletePersistedSequenceEntries([]string{sequence.name}))
+		delete(d.catalog.Sequences, sequence.Name())
+		return err
 	}
-	d.seqMu.Lock()
-	if d.sequences == nil {
-		d.sequences = make(map[string]*runtimeSequence)
-	}
-	d.sequences[sequence.name] = sequence
-	d.seqMu.Unlock()
+	d.installSequence(sequence.Name(), state)
 	return err
 }
 
@@ -243,26 +226,15 @@ func (d *database) addColumnLocked(
 // session's own.
 type ownedSequenceProvider struct {
 	query.SequenceProvider
-	sequence *runtimeSequence
+	sequence *localSequence
 }
 
 func (p *ownedSequenceProvider) NextVal(name string) (int64, error) {
-	s := p.sequence
-	if normalizeSequenceName(name) != normalizeSequenceName(s.name) {
-		if p.SequenceProvider == nil {
-			return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
-		}
-		return p.SequenceProvider.NextVal(name)
+	if normalizeSequenceName(name) == p.sequence.Name() {
+		return p.sequence.Next()
 	}
-	if s.curCalled {
-		next, _, err := stepSequenceValue(
-			s.name, s.curValue, s.meta.Increment, s.meta.MinValue, s.meta.MaxValue, s.meta.Cycle,
-		)
-		if err != nil {
-			return 0, err
-		}
-		s.curValue = next
+	if p.SequenceProvider == nil {
+		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
-	s.curCalled = true
-	return s.curValue, nil
+	return p.SequenceProvider.NextVal(name)
 }

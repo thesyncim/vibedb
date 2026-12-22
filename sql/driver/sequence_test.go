@@ -9,11 +9,9 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-func openTestSequenceDB(t *testing.T, dir string) *stdsql.DB {
+func openTestSequenceDB(t testing.TB, dir string) *stdsql.DB {
 	t.Helper()
 	dsn := filepath.Join(dir, "seq.vibedb")
 	db, err := stdsql.Open("vibedb", dsn)
@@ -306,8 +304,8 @@ func TestSequenceConcurrencyAndReopenDurability(t *testing.T) {
 	if nextAfterReopen <= 5 {
 		t.Fatalf("reused value after reopen: got %d, must be > 5", nextAfterReopen)
 	}
-	if nextAfterReopen != defaultSequenceLogBatch+1 {
-		t.Fatalf("nextval after reopen = %d, want %d (strictly after batch HWM)", nextAfterReopen, defaultSequenceLogBatch+1)
+	if nextAfterReopen != sequenceLogAhead+1 {
+		t.Fatalf("nextval after reopen = %d, want %d (strictly after batch HWM)", nextAfterReopen, sequenceLogAhead+1)
 	}
 	nextConc := queryInt64(t, db2, `SELECT nextval('s_conc')`)
 	if nextConc <= maxIssued {
@@ -506,8 +504,9 @@ func TestSequenceReviewRegressions(t *testing.T) {
 	if got := queryInt64(t, db, `SELECT currval('s_setval')`); got != 42 {
 		t.Fatalf("currval after setval(42) = %d, want 42", got)
 	}
-	if got := queryInt64(t, db, `SELECT lastval()`); got != 42 {
-		t.Fatalf("lastval after setval(42) = %d, want 42", got)
+	// lastval follows nextval, which this session last used on s_huge_cache.
+	if got := queryInt64(t, db, `SELECT lastval()`); got != 2 {
+		t.Fatalf("lastval after setval(42) = %d, want 2", got)
 	}
 	if got := queryInt64(t, db, `SELECT setval('s_setval', 100, false)`); got != 100 {
 		t.Fatalf("setval(100, false) = %d, want 100", got)
@@ -682,34 +681,27 @@ func BenchmarkSequenceNextval(b *testing.B) {
 		{"DefaultBatch32", 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			dir := b.TempDir()
-			dsn := filepath.Join(dir, "bench_seq.vibedb")
-			db, err := openDatabase(dsn)
-			if err != nil {
-				b.Fatalf("openDatabase: %v", err)
+			db := openTestSequenceDB(b, b.TempDir())
+			defer db.Close()
+			if _, err := db.Exec(fmt.Sprintf(`CREATE SEQUENCE bench_seq CACHE %d`, tc.cache)); err != nil {
+				b.Fatal(err)
 			}
-			defer db.closeTerminal()
-
-			ctx := context.Background()
-			db.mu.Lock()
-			_, err = db.createSequenceLocked(ctx, &sqlast.CreateSequenceStmt{
-				Name: "bench_seq",
-				Options: sqlast.SequenceOptions{
-					HasCache: true,
-					Cache:    tc.cache,
-				},
-			})
-			db.mu.Unlock()
+			pinned, err := db.Conn(b.Context())
 			if err != nil {
-				b.Fatalf("createSequenceLocked: %v", err)
+				b.Fatal(err)
 			}
-
+			defer pinned.Close()
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if _, err := db.nextSequenceValue("bench_seq"); err != nil {
-					b.Fatalf("nextSequenceValue: %v", err)
+			if err := pinned.Raw(func(c any) error {
+				session := &c.(*conn).sequences
+				for b.Loop() {
+					if _, err := session.NextVal("bench_seq"); err != nil {
+						return err
+					}
 				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
 			}
 		})
 	}

@@ -449,7 +449,7 @@ func (t *tx) checkParents(ctx context.Context, state *txTable, mark *savepointTa
 	}
 	c.db.mu.RLock()
 	defer c.db.mu.RUnlock()
-	plan := newFKMutationPlan(c.db, t, c.exprEnv(&c.seqSession))
+	plan := newFKMutationPlan(c.db, t, c.exprEnv())
 	defer plan.close()
 	return validateForeignKeyRun(ctx, plan, state.name, meta, &state.writes, mark, &c.ingestSort, c.exec.Options.SpillBytes)
 }
@@ -493,7 +493,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	row := s.row
 	s.row++
 	document, err := applyColumnDefaultsAndIdentity(
-		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(&c.seqSession),
+		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(),
 	)
 	if err != nil {
 		return err

@@ -20,22 +20,19 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
-	sqlast "github.com/thesyncim/vibedb/sql"
-	driver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func newClusterSequenceTestServer(t *testing.T, seqStore DistributedSequenceStore, viewStore DistributedViewStore) (*pgwire.Server, *PostgreSQLBackend) {
+func newClusterSequenceTestServer(t *testing.T, catalog DistributedProcedureStore) (*pgwire.Server, *PostgreSQLBackend) {
 	t.Helper()
 	executor, _ := newSQLRF3TestExecutor(t)
 	authority := serviceauthz.Authority{Node: rafttransport.NodeID{0x11}, Generation: 1}
 	backend := &PostgreSQLBackend{
-		Executor:      executor,
-		Authorize:     func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
-		SequenceStore: seqStore,
-		ViewStore:     viewStore,
+		Executor:       executor,
+		Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
+		ProcedureStore: catalog,
 	}
 	server, err := pgwire.NewServerWithBackend(backend, pgwire.Options{
 		Auth:     pgwire.Trust(),
@@ -68,7 +65,7 @@ func wireCommandTag(t *testing.T, msgs map[byte][][]byte) string {
 }
 
 func TestClusterSequencesDDLAndSQLSTATEs(t *testing.T) {
-	server, _ := newClusterSequenceTestServer(t, nil, nil)
+	server, _ := newClusterSequenceTestServer(t, new(procedureTestStore))
 	c := openSQLDiagnosticWireSession(t, server)
 
 	// CREATE SEQUENCE + command tag + IF NOT EXISTS + duplicate 42P07.
@@ -102,15 +99,15 @@ func TestClusterSequencesDDLAndSQLSTATEs(t *testing.T) {
 	if rows := wireRows(t, c.query(t, `SELECT nextval('item_seq')`)); len(rows) != 1 || rows[0][0] != "1" {
 		t.Fatalf("nextval[1] = %v, want [[1]]", rows)
 	}
-	if tag := wireCommandTag(t, c.query(t, `ALTER SEQUENCE item_seq INCREMENT BY 5 MINVALUE 10 MAXVALUE 100 RESTART WITH 20 CACHE 4`)); tag != "ALTER SEQUENCE" {
+	if tag := wireCommandTag(t, c.query(t, `ALTER SEQUENCE item_seq INCREMENT BY 5 MINVALUE 10 MAXVALUE 100 START WITH 10 RESTART WITH 20 CACHE 4`)); tag != "ALTER SEQUENCE" {
 		t.Fatalf("ALTER SEQUENCE tag = %q, want ALTER SEQUENCE", tag)
 	}
 	if rows := wireRows(t, c.query(t, `SELECT nextval('item_seq'), nextval('item_seq')`)); len(rows) != 1 || rows[0][0] != "20" || rows[0][1] != "25" {
 		t.Fatalf("nextval after ALTER RESTART = %v, want [[20 25]]", rows)
 	}
 
-	// ALTER SEQUENCE without RESTART where current value is outside new bounds -> 22003.
-	requireWireSQLState(t, "ALTER bounds excluding current value", c.query(t, `ALTER SEQUENCE item_seq MINVALUE 50`), "22003")
+	// Bounds that leave out START or the current value.
+	requireWireSQLState(t, "ALTER bounds excluding current value", c.query(t, `ALTER SEQUENCE item_seq MINVALUE 50`), "22023")
 
 	// ALTER SEQUENCE RESTART (without WITH) restarts to Start (1 clamped to 10 -> 10).
 	wireRequireOK(t, c.query(t, `ALTER SEQUENCE item_seq START WITH 30 RESTART`), 'I')
@@ -128,7 +125,7 @@ func TestClusterSequencesDDLAndSQLSTATEs(t *testing.T) {
 }
 
 func TestClusterSequencesFunctionsSessionIsolationBoundsAndCycle(t *testing.T) {
-	server, _ := newClusterSequenceTestServer(t, nil, nil)
+	server, _ := newClusterSequenceTestServer(t, new(procedureTestStore))
 	s1 := openSQLDiagnosticWireSession(t, server)
 	s2 := openSQLDiagnosticWireSession(t, server)
 
@@ -235,12 +232,7 @@ func TestClusterSequencesFunctionsSessionIsolationBoundsAndCycle(t *testing.T) {
 }
 
 func TestClusterSequencesConcurrentMonotonicRace(t *testing.T) {
-	storePath := filepath.Join(t.TempDir(), "concurrent.sequences")
-	seqStore, err := NewFileSequenceStore(storePath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore: %v", err)
-	}
-	server, backend := newClusterSequenceTestServer(t, seqStore, nil)
+	server, backend := newClusterSequenceTestServer(t, new(procedureTestStore))
 	setup := openSQLDiagnosticWireSession(t, server)
 	wireRequireOK(t, setup.query(t, `CREATE SEQUENCE conc_cached CACHE 16`), 'I')
 	wireRequireOK(t, setup.query(t, `CREATE SEQUENCE conc_uncached CACHE 1`), 'I')
@@ -326,12 +318,12 @@ func TestClusterSequencesConcurrentMonotonicRace(t *testing.T) {
 		}
 	}
 
-	// 2. Concurrent uncached durable nextval + concurrent ListSequences under -race.
+	// 2. Concurrent uncached durable nextval + concurrent listing under -race.
 	const uncachedWorkers = 4
 	const uncachedPerWorker = 25
 	uncachedCh := make(chan int64, uncachedWorkers*uncachedPerWorker)
 	uncachedErrCh := make(chan error, uncachedWorkers+1)
-	mgr := backend.sequenceManager()
+	sequences := backend.clusterSequences()
 	var wg2 sync.WaitGroup
 	for w := 0; w < uncachedWorkers; w++ {
 		wg2.Add(1)
@@ -339,7 +331,7 @@ func TestClusterSequencesConcurrentMonotonicRace(t *testing.T) {
 			defer wg2.Done()
 			var prev int64
 			for i := 0; i < uncachedPerWorker; i++ {
-				v, nErr := mgr.NextVal("conc_uncached")
+				v, nErr := sequences.NextVal("conc_uncached")
 				if nErr != nil {
 					uncachedErrCh <- nErr
 					return
@@ -357,7 +349,7 @@ func TestClusterSequencesConcurrentMonotonicRace(t *testing.T) {
 	go func() {
 		defer wg2.Done()
 		for i := 0; i < 40; i++ {
-			if _, lErr := mgr.ListSequences(); lErr != nil {
+			if lErr := sequences.all(context.Background(), func(string, sequence.State) {}); lErr != nil {
 				uncachedErrCh <- lErr
 				return
 			}
@@ -382,15 +374,10 @@ func TestClusterSequencesConcurrentMonotonicRace(t *testing.T) {
 }
 
 func TestClusterSequencesPersistenceAcrossGatewayRestart(t *testing.T) {
-	dir := t.TempDir()
-	seqPath := filepath.Join(dir, "gateway.sequences")
+	catalog := new(procedureTestStore)
 
 	// Phase 1: create sequences, advance cached & uncached, drop one, restart one.
-	store1, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore 1: %v", err)
-	}
-	server1, _ := newClusterSequenceTestServer(t, store1, nil)
+	server1, _ := newClusterSequenceTestServer(t, catalog)
 	c1 := openSQLDiagnosticWireSession(t, server1)
 
 	wireRequireOK(t, c1.query(t, `CREATE SEQUENCE s_exact CACHE 1`), 'I')
@@ -413,12 +400,8 @@ func TestClusterSequencesPersistenceAcrossGatewayRestart(t *testing.T) {
 	wireRequireOK(t, c1.query(t, `DROP SEQUENCE s_dropped`), 'I')
 	_ = server1.Close()
 
-	// Phase 2: fresh gateway opened against the same durable FileSequenceStore.
-	store2, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore 2: %v", err)
-	}
-	server2, _ := newClusterSequenceTestServer(t, store2, nil)
+	// Phase 2: fresh gateway opened against the same catalog.
+	server2, _ := newClusterSequenceTestServer(t, catalog)
 	c2 := openSQLDiagnosticWireSession(t, server2)
 
 	// s_exact continues immediately at 4 (zero duplicates).
@@ -436,48 +419,9 @@ func TestClusterSequencesPersistenceAcrossGatewayRestart(t *testing.T) {
 	// s_dropped remains dropped.
 	requireWireSQLState(t, "dropped sequence after restart", c2.query(t, `SELECT nextval('s_dropped')`), "42P01")
 
-	// Phase 3: CAS conflict check on FileSequenceStore.
-	if _, err := store2.CompareAndSave(context.Background(), 0, nil); !errors.Is(err, ErrSequenceStoreConflict) {
-		t.Fatalf("stale CAS err = %v, want ErrSequenceStoreConflict", err)
-	}
-
-	// Phase 4: sibling .sequences derivation from FileViewStore.
-	viewPath := filepath.Join(dir, "sibling.views")
-	viewStoreA, err := NewFileViewStore(viewPath)
-	if err != nil {
-		t.Fatalf("NewFileViewStore A: %v", err)
-	}
-	srvViewA, _ := newClusterSequenceTestServer(t, nil, viewStoreA)
-	cvA := openSQLDiagnosticWireSession(t, srvViewA)
-	wireRequireOK(t, cvA.query(t, `CREATE SEQUENCE sib_seq START WITH 7`), 'I')
-	if rows := wireRows(t, cvA.query(t, `SELECT nextval('sib_seq')`)); len(rows) != 1 || rows[0][0] != "7" {
-		t.Fatalf("sib_seq pre-restart = %v, want [[7]]", rows)
-	}
-	_ = srvViewA.Close()
-
-	viewStoreB, err := NewFileViewStore(viewPath)
-	if err != nil {
-		t.Fatalf("NewFileViewStore B: %v", err)
-	}
-	srvViewB, _ := newClusterSequenceTestServer(t, nil, viewStoreB)
-	cvB := openSQLDiagnosticWireSession(t, srvViewB)
-	if rows := wireRows(t, cvB.query(t, `SELECT nextval('sib_seq')`)); len(rows) != 1 || rows[0][0] != "8" {
-		t.Fatalf("sib_seq post-restart = %v, want [[8]]", rows)
-	}
-
-	// Phase 5: corrupted sequence file fails closed.
-	corruptPath := filepath.Join(dir, "corrupt.sequences")
-	if err := os.WriteFile(corruptPath, []byte("not-a-valid-sequence-store-frame-at-all-0123456789abcdef"), 0o600); err != nil {
-		t.Fatalf("WriteFile corrupt: %v", err)
-	}
-	corruptStore, err := NewFileSequenceStore(corruptPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore corrupt: %v", err)
-	}
-	corruptMgr := newClusterSequenceManager(corruptStore)
-	if _, err := corruptMgr.NextVal("anything"); !errors.Is(err, driver.ErrSequenceStateCorrupt) {
-		t.Fatalf("corrupt store NextVal err = %v, want ErrSequenceStateCorrupt", err)
-	}
+	// A record that is not one fails closed.
+	catalog.entries[sequenceStorePrefix+"corrupt"] = []byte(`"AAAA"`)
+	requireWireSQLState(t, "corrupt sequence", c2.query(t, `SELECT nextval('corrupt')`), "XX000")
 }
 
 func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
@@ -491,11 +435,7 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 		{"serial_items", serialDDL},
 	}, true)
 
-	seqPath := filepath.Join(t.TempDir(), "insert.sequences")
-	seqStore, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore: %v", err)
-	}
+	catalog := new(procedureTestStore)
 
 	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock:        hlc.NewClock(nil, 0),
@@ -513,7 +453,7 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 			Executor:       exec,
 			Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 			DistributedTxn: coord,
-			SequenceStore:  seqStore,
+			ProcedureStore: catalog,
 		},
 		pgwire.Options{Auth: pgwire.Trust(), Database: "app"},
 	)
@@ -603,7 +543,7 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 		t.Fatalf("autocommit DEFAULT nextval docs = %v, want %v", autoDocs, wantAuto)
 	}
 
-	// 4. After restart against the same FileSequenceStore, INSERT immediately
+	// 4. After restart against the same catalog, INSERT immediately
 	// resolves DEFAULT nextval('item_seq') without needing any prior sequence call.
 	exec2, _ := buildFKTestSnapshot(t, []struct {
 		name string
@@ -611,10 +551,6 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 	}{
 		{"items", itemsDDL},
 	}, true)
-	seqStore2, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore 2: %v", err)
-	}
 	coord2, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock:        hlc.NewClock(nil, 0),
 		Decisions:    distributedtxn.NewMemoryDecisionStore(),
@@ -629,7 +565,7 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 			Executor:       exec2,
 			Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 			DistributedTxn: coord2,
-			SequenceStore:  seqStore2,
+			ProcedureStore: catalog,
 		},
 		pgwire.Options{Auth: pgwire.Trust(), Database: "app"},
 	)
@@ -643,18 +579,13 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 		t.Fatalf("INSERT after restart RETURNING = %v, want [[7 \"after-restart\"]]", afterRestart)
 	}
 
-	// 5. Dropping the sequence causes INSERT to fail with 42P01 (never fabricates an ID).
-	wireRequireOK(t, c2.query(t, `DROP SEQUENCE item_seq`), 'I')
-	requireWireSQLState(t, "INSERT with dropped DEFAULT sequence", c2.query(t, `INSERT INTO items (name) VALUES ('missing')`), "42P01")
+	// 5. A sequence a column still draws from stays.
+	requireWireSQLState(t, "DROP SEQUENCE a DEFAULT uses", c2.query(t, `DROP SEQUENCE item_seq`), "2BP01")
 }
 
 func TestClusterSequencesPGCatalogAndInformationSchema(t *testing.T) {
-	seqPath := filepath.Join(t.TempDir(), "catalog.sequences")
-	store1, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore 1: %v", err)
-	}
-	server1, _ := newClusterSequenceTestServer(t, store1, nil)
+	catalog := new(procedureTestStore)
+	server1, _ := newClusterSequenceTestServer(t, catalog)
 	c1 := openSQLDiagnosticWireSession(t, server1)
 
 	// Empty state returns 0 rows cleanly on both pg_sequences and information_schema.sequences.
@@ -695,13 +626,13 @@ func TestClusterSequencesPGCatalogAndInformationSchema(t *testing.T) {
 		t.Fatalf("pg_class relkind='S' = %v, want [[order_num_seq S]]", classRows)
 	}
 
-	// Advance sequence and verify live last_value in unqualified pg_sequences.
+	// Advance sequence and verify last_value, which covers the CACHE block as in PostgreSQL.
 	if rows := wireRows(t, c1.query(t, `SELECT nextval('order_num_seq')`)); len(rows) != 1 || rows[0][0] != "100" {
 		t.Fatalf("nextval = %v, want [[100]]", rows)
 	}
 	lastRows := wireRows(t, c1.query(t, `SELECT last_value FROM pg_sequences WHERE sequencename = 'order_num_seq'`))
-	if len(lastRows) != 1 || lastRows[0][0] != "100" {
-		t.Fatalf("pg_sequences last_value after nextval = %v, want [[100]]", lastRows)
+	if len(lastRows) != 1 || lastRows[0][0] != "115" {
+		t.Fatalf("pg_sequences last_value after nextval = %v, want [[115]]", lastRows)
 	}
 
 	// ALTER SEQUENCE RESTART resets last_value to NULL and updates max_value.
@@ -713,11 +644,7 @@ func TestClusterSequencesPGCatalogAndInformationSchema(t *testing.T) {
 	_ = server1.Close()
 
 	// After gateway restart, BOTH pg_sequences and information_schema.sequences reflect durable state!
-	store2, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore 2: %v", err)
-	}
-	server2, _ := newClusterSequenceTestServer(t, store2, nil)
+	server2, _ := newClusterSequenceTestServer(t, catalog)
 	c2 := openSQLDiagnosticWireSession(t, server2)
 
 	reloadedPG := wireRows(t, c2.query(t, `SELECT sequencename, max_value FROM pg_catalog.pg_sequences`))
@@ -743,7 +670,8 @@ func TestClusterSequencesCapabilityEnforcement(t *testing.T) {
 	executor, _ := newSQLRF3TestExecutor(t)
 	authority := serviceauthz.Authority{Node: rafttransport.NodeID{0x22}, Generation: 1}
 	backend := &PostgreSQLBackend{
-		Executor: executor,
+		Executor:       executor,
+		ProcedureStore: new(procedureTestStore),
 		AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 			if id.User == "reader" {
 				return authority, serviceauthz.CapabilityDataRead, nil
@@ -840,312 +768,4 @@ func assertStoreFileMode0600(t *testing.T, path string) {
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("file %q permissions = %#o, want 0600", path, perm)
 	}
-}
-
-func TestFileSequenceStoreFsyncDirFailurePoisonAndRecovery(t *testing.T) {
-	dir := t.TempDir()
-	seqPath := filepath.Join(dir, "fault.sequences")
-	setFsyncErr, syncCalls := installFsyncDirInjector(t, dir)
-
-	store, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore: %v", err)
-	}
-	mgr := newClusterSequenceManager(store)
-
-	// Create two sequences: one uncached (CACHE 1) and one cached (CACHE 5).
-	if err := mgr.CreateSequence(context.Background(), &sqlast.CreateSequenceStmt{
-		Name: "seq_exact",
-		Options: sqlast.SequenceOptions{
-			HasStart: true, Start: 1,
-			HasCache: true, Cache: 1,
-		},
-	}, nil); err != nil {
-		t.Fatalf("CreateSequence seq_exact: %v", err)
-	}
-	if err := mgr.CreateSequence(context.Background(), &sqlast.CreateSequenceStmt{
-		Name: "seq_cached",
-		Options: sqlast.SequenceOptions{
-			HasStart: true, Start: 100,
-			HasCache: true, Cache: 5,
-		},
-	}, nil); err != nil {
-		t.Fatalf("CreateSequence seq_cached: %v", err)
-	}
-	assertStoreFileMode0600(t, seqPath)
-	assertNoLeftoverTempFiles(t, dir, ".sequences-")
-	if syncCalls.Load() < 2 {
-		t.Fatalf("fsyncDirHook calls = %d, want >= 2", syncCalls.Load())
-	}
-
-	// Advance both sequences durably before injecting fault.
-	for want := int64(1); want <= 2; want++ {
-		got, nErr := mgr.NextVal("seq_exact")
-		if nErr != nil || got != want {
-			t.Fatalf("pre-fault NextVal(seq_exact) = (%d, %v), want (%d, nil)", got, nErr, want)
-		}
-	}
-	// seq_cached allocates durable block [100..104] and holds blockRemaining=4 in memory.
-	if got, nErr := mgr.NextVal("seq_cached"); nErr != nil || got != 100 {
-		t.Fatalf("pre-fault NextVal(seq_cached) = (%d, %v), want (100, nil)", got, nErr)
-	}
-
-	store.mu.Lock()
-	verBefore := store.version
-	store.mu.Unlock()
-
-	// Inject EIO on parent directory fsync after os.Rename.
-	errEIO := errors.New("injected EIO on sequence dir fsync")
-	setFsyncErr(errEIO)
-
-	if _, err := mgr.NextVal("seq_exact"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, errEIO) {
-		t.Fatalf("NextVal(seq_exact) on fsyncDir EIO = %v, want ErrCommitOutcomeUnknown wrapping EIO", err)
-	}
-
-	// Version MUST NOT have been silently advanced to verBefore+1.
-	store.mu.Lock()
-	verAfterFail := store.version
-	poisoned := store.durableErr
-	store.mu.Unlock()
-	if verAfterFail != verBefore {
-		t.Fatalf("store.version after fsyncDir failure = %d, want unchanged %d", verAfterFail, verBefore)
-	}
-	if !errors.Is(poisoned, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("store.durableErr = %v, want ErrCommitOutcomeUnknown", poisoned)
-	}
-
-	// Reload while directory sync is STILL failing MUST keep the store poisoned and fail closed.
-	errENOSPC := errors.New("injected ENOSPC on sequence dir fsync")
-	setFsyncErr(errENOSPC)
-	if err := mgr.Reload(context.Background()); !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, errENOSPC) {
-		t.Fatalf("Reload while fsyncDir still fails = %v, want ErrCommitOutcomeUnknown wrapping ENOSPC", err)
-	}
-
-	// Even after fsyncDir becomes healthy again, ALL operations MUST fail closed until explicit Reload!
-	setFsyncErr(nil)
-	if _, err := mgr.NextVal("seq_exact"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("subsequent NextVal(seq_exact) before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if _, err := mgr.NextVal("seq_cached"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("subsequent cached NextVal(seq_cached) before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if _, err := mgr.SetVal("seq_exact", 50, true); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("SetVal before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if err := mgr.CreateSequence(context.Background(), &sqlast.CreateSequenceStmt{Name: "seq_blocked"}, nil); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("CreateSequence before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if err := mgr.AlterSequence(context.Background(), &sqlast.AlterSequenceStmt{Name: "seq_exact", Options: sqlast.SequenceOptions{HasCache: true, Cache: 2}}); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("AlterSequence before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if err := mgr.DropSequence(context.Background(), &sqlast.DropSequenceStmt{Name: "seq_exact"}); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("DropSequence before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if _, err := mgr.ListSequences(); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("ListSequences before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if err := store.Save(context.Background(), nil); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("FileSequenceStore.Save before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if _, err := store.CompareAndSave(context.Background(), verBefore, nil); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("FileSequenceStore.CompareAndSave(verBefore) before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-	if _, err := store.CompareAndSave(context.Background(), verBefore+1, nil); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("FileSequenceStore.CompareAndSave(verBefore+1) before reload = %v, want ErrCommitOutcomeUnknown", err)
-	}
-
-	// Recovery path 1: directory sync now succeeds and Reload reconciles against on-disk state.
-	// The renamed frame (version verBefore+1, seq_exact HWM=3, seq_cached HWM=104) is now synced on disk.
-	if err := mgr.Reload(context.Background()); err != nil {
-		t.Fatalf("Reload after fsyncDir recovery: %v", err)
-	}
-	store.mu.Lock()
-	verReloaded := store.version
-	store.mu.Unlock()
-	if verReloaded != verBefore+1 {
-		t.Fatalf("reloaded store.version = %d, want %d", verReloaded, verBefore+1)
-	}
-	// NextVal resumes strictly after on-disk HWM (zero duplicate IDs!).
-	if got, err := mgr.NextVal("seq_exact"); err != nil || got != 4 {
-		t.Fatalf("post-reload NextVal(seq_exact) = (%d, %v), want (4, nil)", got, err)
-	}
-	if got, err := mgr.NextVal("seq_cached"); err != nil || got != 105 {
-		t.Fatalf("post-reload NextVal(seq_cached) = (%d, %v), want (105, nil)", got, err)
-	}
-
-	// Recovery path 2: SetVal post-rename fsyncDir failure on a cached sequence MUST NOT allow
-	// fast-path NextVal to hand out cached IDs while disk may have rolled back or advanced.
-	// Simulate power loss reverting the directory entry to the prior durable snapshot.
-	if err := mgr.CreateSequence(context.Background(), &sqlast.CreateSequenceStmt{
-		Name: "seq_powerloss",
-		Options: sqlast.SequenceOptions{
-			HasStart: true, Start: 1,
-			HasCache: true, Cache: 5,
-		},
-	}, nil); err != nil {
-		t.Fatalf("CreateSequence seq_powerloss: %v", err)
-	}
-	if got, err := mgr.NextVal("seq_powerloss"); err != nil || got != 1 {
-		t.Fatalf("pre-crash NextVal(seq_powerloss) = (%d, %v), want (1, nil)", got, err)
-	}
-	priorDurableBytes, err := os.ReadFile(seqPath)
-	if err != nil {
-		t.Fatalf("ReadFile durable snapshot: %v", err)
-	}
-
-	setFsyncErr(errENOSPC)
-	if _, err := mgr.SetVal("seq_powerloss", 1, false); !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, errENOSPC) {
-		t.Fatalf("SetVal on fsyncDir ENOSPC = %v, want ErrCommitOutcomeUnknown wrapping ENOSPC", err)
-	}
-	// Cached blockRemaining=4 MUST fail closed!
-	if _, err := mgr.NextVal("seq_powerloss"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("cached NextVal after poisoned SetVal = %v, want ErrCommitOutcomeUnknown", err)
-	}
-
-	// Simulate power loss reverting the un-fsynced rename to priorDurableBytes and restarting gateway.
-	setFsyncErr(nil)
-	if err := os.WriteFile(seqPath, priorDurableBytes, 0o600); err != nil {
-		t.Fatalf("simulate power-loss revert: %v", err)
-	}
-	restartedStore, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore restart: %v", err)
-	}
-	restartedMgr := newClusterSequenceManager(restartedStore)
-	if got, err := restartedMgr.NextVal("seq_powerloss"); err != nil || got != 6 {
-		t.Fatalf("post-powerloss NextVal(seq_powerloss) = (%d, %v), want (6, nil) with zero duplicates", got, err)
-	}
-
-	// Pre-rename failure (e.g. target replaced by directory so os.Rename fails) MUST clean up
-	// temporary files and MUST NOT poison the store with ErrCommitOutcomeUnknown.
-	blockedDir := t.TempDir()
-	blockedPath := filepath.Join(blockedDir, "blocked.sequences")
-	blockedStore, err := NewFileSequenceStore(blockedPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore blocked: %v", err)
-	}
-	if err := os.Mkdir(blockedPath, 0o700); err != nil {
-		t.Fatalf("Mkdir blocking target: %v", err)
-	}
-	saveErr := blockedStore.Save(context.Background(), nil)
-	if saveErr == nil {
-		t.Fatal("expected pre-rename error when target path is a directory")
-	}
-	if errors.Is(saveErr, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("pre-rename error should not be ErrCommitOutcomeUnknown: %v", saveErr)
-	}
-	assertNoLeftoverTempFiles(t, blockedDir, ".sequences-")
-	if err := os.Remove(blockedPath); err != nil {
-		t.Fatalf("remove blocking dir: %v", err)
-	}
-	if err := blockedStore.Save(context.Background(), nil); err != nil {
-		t.Fatalf("store should remain healthy after pre-rename failure: %v", err)
-	}
-	assertStoreFileMode0600(t, blockedPath)
-	assertNoLeftoverTempFiles(t, blockedDir, ".sequences-")
-}
-
-func TestFileSequenceStoreFsyncDirFaultConcurrentRace(t *testing.T) {
-	dir := t.TempDir()
-	seqPath := filepath.Join(dir, "race.sequences")
-	setFsyncErr, _ := installFsyncDirInjector(t, dir)
-
-	store, err := NewFileSequenceStore(seqPath)
-	if err != nil {
-		t.Fatalf("NewFileSequenceStore: %v", err)
-	}
-	mgr := newClusterSequenceManager(store)
-	if err := mgr.CreateSequence(context.Background(), &sqlast.CreateSequenceStmt{
-		Name: "race_seq",
-		Options: sqlast.SequenceOptions{
-			HasStart: true, Start: 1,
-			HasCache: true, Cache: 1,
-		},
-	}, nil); err != nil {
-		t.Fatalf("CreateSequence: %v", err)
-	}
-
-	errEIO := errors.New("concurrent injected EIO")
-	const workers = 6
-	const iters = 20
-
-	var (
-		mu   sync.Mutex
-		seen = make(map[int64]struct{})
-		wg   sync.WaitGroup
-	)
-	errCh := make(chan error, workers*iters+4)
-
-	// Trigger fault midway through concurrent allocations.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		time.Sleep(2 * time.Millisecond)
-		setFsyncErr(errEIO)
-	}()
-
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range iters {
-				v, nErr := mgr.NextVal("race_seq")
-				if nErr != nil {
-					if !errors.Is(nErr, durable.ErrCommitOutcomeUnknown) {
-						errCh <- fmt.Errorf("unexpected non-unknown error: %w", nErr)
-						return
-					}
-					continue
-				}
-				mu.Lock()
-				if _, dup := seen[v]; dup {
-					mu.Unlock()
-					errCh <- fmt.Errorf("duplicate sequence value issued: %d", v)
-					return
-				}
-				seen[v] = struct{}{}
-				mu.Unlock()
-			}
-		}()
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for range iters {
-			if _, lErr := mgr.ListSequences(); lErr != nil && !errors.Is(lErr, durable.ErrCommitOutcomeUnknown) {
-				errCh <- fmt.Errorf("unexpected ListSequences error: %w", lErr)
-				return
-			}
-		}
-	}()
-
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-
-	// Ensure poison is triggered even if all workers finished before the timer fired.
-	setFsyncErr(errEIO)
-	if _, err := mgr.NextVal("race_seq"); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		t.Fatalf("expected ErrCommitOutcomeUnknown under EIO, got %v", err)
-	}
-
-	// Recover via Reload and confirm subsequent IDs never duplicate any pre-fault ID.
-	setFsyncErr(nil)
-	if err := mgr.Reload(context.Background()); err != nil {
-		t.Fatalf("Reload after concurrent fault: %v", err)
-	}
-	for range 10 {
-		v, nErr := mgr.NextVal("race_seq")
-		if nErr != nil {
-			t.Fatalf("post-reload NextVal: %v", nErr)
-		}
-		if _, dup := seen[v]; dup {
-			t.Fatalf("post-reload issued duplicate sequence value %d", v)
-		}
-		seen[v] = struct{}{}
-	}
-	assertNoLeftoverTempFiles(t, dir, ".sequences-")
 }

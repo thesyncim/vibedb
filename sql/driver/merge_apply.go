@@ -390,7 +390,6 @@ func (c *conn) decideMerge(
 	}
 	var exec query.Exec
 	exec.Options = c.exec.Options
-	exec.Options.Sequences = &c.seqSession
 	defer exec.Release()
 	cur, err := plan.decide.RunWithRelationKeysInto(&exec, src, decideArgs, plan.targetAlias)
 	if err != nil {
@@ -453,7 +452,6 @@ func (c *conn) buildMergeActions(
 ) ([]mergeAction, error) {
 	var exec query.Exec
 	exec.Options = c.exec.Options
-	exec.Options.Sequences = &c.seqSession
 	defer exec.Release()
 	var pair store.Database
 	pairTarget, err := pair.CreateTable(plan.targetAlias, store.Options{})
@@ -576,8 +574,8 @@ func (t *tx) applyMerge(
 		meta = state.incarnation.meta
 	}
 	rewrite := hasTriggerActions(meta)
-	env := t.conn.exprEnv(&t.conn.seqSession)
-	inserts := newInsertRows(meta, state.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &state.validationTape)
+	env := t.conn.exprEnv()
+	inserts := newInsertRows(0, meta, state.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &state.validationTape)
 
 	clear(t.staged)
 	staged := t.staged[:0]
@@ -765,7 +763,7 @@ func (c *conn) applyMergeTemp(
 	}
 	c.temps.beforeWrite()
 	limits := tempMutationLimits()
-	env := c.exprEnv(c.activeSeqProvider())
+	env := c.exprEnv()
 	meta := tbl.meta
 	rewrite := hasTriggerActions(meta)
 	staged := tbl.cloneRows()
@@ -776,7 +774,7 @@ func (c *conn) applyMergeTemp(
 		defer plan.close()
 		plan.triggerOwner = owner
 	}
-	inserts := newInsertRows(meta, staged.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &c.insertTape)
+	inserts := newInsertRows(0, meta, staged.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &c.insertTape)
 	inserts.image = &c.triggerScratch
 	var tape []vibejson.IndexEntry
 	var fired []mergeFired

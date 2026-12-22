@@ -63,7 +63,7 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 	limits := tempMutationLimits()
-	seqProv := c.exprEnv(c.activeSeqProvider())
+	seqProv := c.exprEnv()
 	assignments := tree.Assignments
 	if len(assignments) != 0 {
 		if err := validateDeclaredColumnAssignments(tbl.name, tbl.meta, assignments); err != nil {

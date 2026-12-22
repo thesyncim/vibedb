@@ -368,7 +368,7 @@ func (c *conn) insertSelectLocked(
 			document = cell.Payload()
 		}
 		document, err = applyColumnDefaultsAndIdentity(
-			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, c.exprEnv(&c.seqSession),
+			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, c.exprEnv(),
 		)
 		if err != nil {
 			c.pointRaw = conflictScratch
@@ -813,7 +813,7 @@ func (t *tx) stageInsertSelect(
 			document = cell.Payload()
 		}
 		document, err = applyColumnDefaultsAndIdentity(
-			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(&c.seqSession),
+			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(),
 		)
 		if err != nil {
 			c.pointRaw = scratch

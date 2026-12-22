@@ -6,6 +6,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 // clusterIDEpochMs is 2025-01-01T00:00:00Z in Unix milliseconds.
@@ -30,6 +32,7 @@ type ClusterIDGenerator struct {
 	lastVal  int64
 	hasLast  bool
 	nowFn    func() int64 // optional test hook returning Unix milliseconds
+	bound    query.SequenceProvider
 }
 
 // NewClusterIDGenerator creates a monotonic distributed ID generator seeded
@@ -43,6 +46,20 @@ func NewClusterIDGenerator(workerID int64) *ClusterIDGenerator {
 	return &ClusterIDGenerator{
 		workerID: workerID & 0x3ff,
 	}
+}
+
+// BindSequences names the provider of the cluster's other sequences, for
+// DEFAULT nextval(...) in statements that run without a session.
+func (g *ClusterIDGenerator) BindSequences(sequences query.SequenceProvider) {
+	g.mu.Lock()
+	g.bound = sequences
+	g.mu.Unlock()
+}
+
+func (g *ClusterIDGenerator) boundSequences() query.SequenceProvider {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.bound
 }
 
 // Next returns the next strictly monotonic positive 64-bit integer ID.

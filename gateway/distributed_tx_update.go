@@ -121,9 +121,9 @@ func (s *DistributedTxSession) execUpdateRows(
 			case len(update.Assignments) == 0:
 				doc, docErr = dml.Document(update.Doc, args)
 			case exprExec != nil:
-				doc, docErr = driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
+				doc, docErr = driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, sqlExprEnv(ctx, s.executor.clusterIDGen()))
 			default:
-				doc, docErr = driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
+				doc, docErr = driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, sqlExprEnv(ctx, s.executor.clusterIDGen()))
 			}
 			if docErr != nil {
 				return docErr
@@ -585,7 +585,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			var val []byte
 			if a.Value.Kind == sqlast.OperandDefault {
 				var defErr error
-				val, defErr = resolveInteractiveDefaultJSON(a.Column, maxDocBytes, constraints, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
+				val, defErr = resolveInteractiveDefaultJSON(a.Column, maxDocBytes, constraints, sqlExprEnv(ctx, s.executor.clusterIDGen()))
 				if defErr != nil {
 					return nil, defErr
 				}

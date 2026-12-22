@@ -396,13 +396,11 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 			meta: *sm,
 		}
 		if rt := d.sequences[name]; rt != nil {
-			rt.mu.Lock()
-			entry.hasLast = rt.curCalled
-			entry.lastValue = rt.curValue
-			rt.mu.Unlock()
+			at := rt.Position()
+			entry.hasLast, entry.lastValue = at.Called, at.Last
 		} else {
-			entry.hasLast = sm.IsCalled
-			entry.lastValue = sm.PersistedValue
+			entry.hasLast = sm.Called
+			entry.lastValue = sm.Last
 		}
 		snap.sequences = append(snap.sequences, entry)
 	}

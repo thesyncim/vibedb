@@ -141,22 +141,6 @@ func (s *postgresSession) hasUserClusterTable(name string) bool {
 	return s.hasPhysicalClusterTable(name)
 }
 
-func (s *postgresSession) hasClusterSequence(name string) bool {
-	if s == nil || s.backend == nil {
-		return false
-	}
-	seqs, err := s.backend.sequenceManager().ListSequences()
-	if err != nil {
-		return false
-	}
-	for _, seq := range seqs {
-		if seq.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *distributedViewRegistry) firstDependentOrdinaryViewLocked(target string) string {
 	var dependents []string
 	for _, info := range r.views {
@@ -719,7 +703,7 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	if s.hasUserClusterTable(name) {
 		return driver.Result{}, fmt.Errorf("%w: relation %q is a table", driver.ErrMaterializedViewExists, name)
 	}
-	if s.hasClusterSequence(name) {
+	if s.sequenceExists(s.txDDL, name) {
 		return driver.Result{}, fmt.Errorf("%w: relation %q is a sequence", driver.ErrMaterializedViewExists, name)
 	}
 

@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -92,22 +93,6 @@ type catalogFile struct {
 	ReplicatedApply      *replicatedApplyMeta          `json:"replicated_apply,omitempty"`
 	// Settings holds ALTER SYSTEM and ALTER ROLE ... SET defaults.
 	Settings settings.Catalog `json:"settings,omitzero"`
-}
-
-// sequenceMeta is the durable catalog definition of one SQL sequence.
-type sequenceMeta struct {
-	DataType       string `json:"data_type,omitempty"`
-	Increment      int64  `json:"increment"`
-	MinValue       int64  `json:"min_value"`
-	MaxValue       int64  `json:"max_value"`
-	Start          int64  `json:"start"`
-	Cache          int64  `json:"cache"`
-	Cycle          bool   `json:"cycle,omitempty"`
-	IsCalled       bool   `json:"is_called,omitempty"`
-	PersistedValue int64  `json:"persisted_value"`
-	Generation     uint64 `json:"generation,omitempty"`
-	OwnerTable     string `json:"owner_table,omitempty"`
-	OwnerColumn    string `json:"owner_column,omitempty"`
 }
 
 // propertyGraphMeta is the durable catalog definition of one persistent
@@ -533,9 +518,8 @@ type database struct {
 	propertyGraphs   map[string]*propertyGraph
 	seqMu            sync.RWMutex
 	seqPersistMu     sync.Mutex
-	sequences        map[string]*runtimeSequence
+	sequences        map[string]*sequence.Sequence
 	seqPersisted     map[string]seqStateEntry
-	seqGen           uint64
 	retired          []retiredTable
 	// txnReattach contains authoritative catalog tables that were
 	// successfully detached for a tentative DDL cut but could not be re-adopted
@@ -724,7 +708,8 @@ func openDatabaseWithShardStorePolicy(
 	d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
 	d.propertyGraphs = make(map[string]*propertyGraph)
 	d.catalog.Sequences = make(map[string]*sequenceMeta)
-	d.sequences = make(map[string]*runtimeSequence)
+	d.sequences = make(map[string]*sequence.Sequence)
+	d.seqPersisted = make(map[string]seqStateEntry)
 	opened := false
 	defer func() {
 		if !opened {

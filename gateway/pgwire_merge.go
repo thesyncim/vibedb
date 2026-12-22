@@ -1245,7 +1245,7 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	}
 
 	// 3. Evaluate MERGE plan in memory (cardinality, defaults, generated, schema/NOT NULL, CHECK, PK, UNIQUE).
-	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.backend.Executor.clusterIDGen(), Clock: p.session.clock.current}, p.plan, targetRows, sourceDocs, args, execOpts)
+	eval, err := evaluateClusterMerge(ctx, snap, driver.ExprEnv{Sequences: s.sequenceSession(), Clock: p.session.clock.current}, p.plan, targetRows, sourceDocs, args, execOpts)
 	if err != nil {
 		return mergeExecStats{}, err
 	}
@@ -1708,7 +1708,7 @@ func evaluateClusterMerge(
 	pkPointers, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
 	constraints := snap.declaredTableConstraints(table)
 	rowActions := constraints.HasRowActions()
-	inserts := constraints.InsertRows(sqlast.InsertOverridingNone, env, maxDocBytes, nil)
+	inserts := constraints.InsertRows(0, sqlast.InsertOverridingNone, env, maxDocBytes, nil)
 	schema := snap.declaredTableSchema(table)
 	hasOutgoingFKs := len(constraints.ForeignKeys()) != 0
 	hasReferencingFKs := len(snap.referencingForeignKeys(table)) != 0

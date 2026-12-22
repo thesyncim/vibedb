@@ -516,7 +516,7 @@ func (s *stmt) captureMutationImagesInto(
 				}
 				replacement, materializeErr := materializeColumnAssignmentsWithMeta(
 					s.mutation, &s.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes, t.meta, s.conn.exprEnv(&s.conn.seqSession),
+					limits.MaxDocumentBytes, t.meta, s.conn.exprEnv(),
 				)
 				if materializeErr != nil {
 					return materializeErr

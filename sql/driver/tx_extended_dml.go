@@ -305,7 +305,7 @@ func (t *tx) execTxJoinMutation(
 			return nil, err
 		}
 		patched, err = applyUpdateAssignmentDefaults(
-			patched, assignments, txMeta, limits.MaxDocumentBytes, t.conn.exprEnv(&t.conn.seqSession),
+			patched, assignments, txMeta, limits.MaxDocumentBytes, t.conn.exprEnv(),
 		)
 		if err != nil {
 			return nil, err

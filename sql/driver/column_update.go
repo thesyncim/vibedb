@@ -243,7 +243,7 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := materializeConflictUpdateWithMeta(
 		statement, exec, existingDoc, candidateDoc, args,
-		limits.MaxDocumentBytes, meta, c.exprEnv(&c.seqSession),
+		limits.MaxDocumentBytes, meta, c.exprEnv(),
 	)
 	if err != nil {
 		return nil, false, err

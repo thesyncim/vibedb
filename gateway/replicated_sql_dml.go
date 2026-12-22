@@ -366,7 +366,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 	docs := make([][]byte, rowCount)
 	var materializedBytes uint64
 	rows := constraints.InsertRows(
-		insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
+		len(insert.Rows), insert.Overriding, sqlExprEnv(ctx, executor.clusterIDGen()),
 		int(statement.profile.MaxDocumentBytes), nil,
 	)
 	keys, err := jsonKeys(colNames)

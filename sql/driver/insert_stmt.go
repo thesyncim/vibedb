@@ -196,7 +196,7 @@ func (t *tx) insertValues(ctx context.Context, m *txStatement, args []any, retur
 	meta := state.incarnation.meta
 	w := &work.insert
 	w.begin(valuesInsert{
-		rows:      newInsertRows(meta, state.schema, tree.Overriding, c.exprEnv(&c.seqSession), m.limits.MaxDocumentBytes, &state.validationTape),
+		rows:      newInsertRows(len(tree.Rows), meta, state.schema, tree.Overriding, c.exprEnv(), m.limits.MaxDocumentBytes, &state.validationTape),
 		statement: m.statement, insert: tree, args: args,
 		primary: state.primary, primaries: state.incarnation.primaries, maxKeyBytes: m.limits.MaxKeyBytes,
 		rawValidated: c.argsRawValidated,

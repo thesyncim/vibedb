@@ -24,7 +24,7 @@ func insertRowsConstraints(t testing.TB, ddl string) *ClusterTableConstraints {
 // PostgreSQL 16 reports NOT NULL before CHECK.
 func TestInsertRowsOrder(t *testing.T) {
 	c := insertRowsConstraints(t, `CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, qty INTEGER CHECK (qty > 0), doubled INTEGER GENERATED ALWAYS AS (qty * 2) STORED)`)
-	rows := c.InsertRows(sqlast.InsertOverridingNone, ExprEnv{}, 1<<10, nil)
+	rows := c.InsertRows(0, sqlast.InsertOverridingNone, ExprEnv{}, 1<<10, nil)
 	var schemaErr *store.SchemaViolationError
 	if _, err := rows.Prepare([]byte(`{"id":1,"n":null,"qty":-1}`), true); !errors.As(err, &schemaErr) {
 		t.Fatalf("NOT NULL and CHECK broken: %v", err)
@@ -46,7 +46,7 @@ func TestInsertRowsOrder(t *testing.T) {
 
 func TestInsertRowsRefusesOversizedRow(t *testing.T) {
 	for _, c := range []*ClusterTableConstraints{nil, insertRowsConstraints(t, `CREATE TABLE t (id TEXT PRIMARY KEY)`)} {
-		rows := c.InsertRows(sqlast.InsertOverridingNone, ExprEnv{}, 8, nil)
+		rows := c.InsertRows(0, sqlast.InsertOverridingNone, ExprEnv{}, 8, nil)
 		if _, err := rows.Prepare([]byte(`{"id":"0123456789"}`), true); err != durable.ErrDocumentTooLarge {
 			t.Fatalf("oversized row: %v", err)
 		}
@@ -57,7 +57,7 @@ func TestInsertRowsRefusesOversizedRow(t *testing.T) {
 // CHECK-constrained table at zero allocations once warmed.
 func TestInsertRowsAllocs(t *testing.T) {
 	c := insertRowsConstraints(t, `CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n > 0))`)
-	rows := c.InsertRows(sqlast.InsertOverridingNone, ExprEnv{Clock: query.Clock{}}, 1<<10, nil)
+	rows := c.InsertRows(0, sqlast.InsertOverridingNone, ExprEnv{Clock: query.Clock{}}, 1<<10, nil)
 	doc := []byte(`{"id":1,"n":1}`)
 	if n := testing.AllocsPerRun(200, func() {
 		if _, err := rows.Prepare(doc, true); err != nil {
@@ -91,7 +91,7 @@ func TestInsertRowsStayCanonical(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows := c.InsertRows(sqlast.InsertOverridingNone, ExprEnv{}, 1<<16, nil)
+		rows := c.InsertRows(0, sqlast.InsertOverridingNone, ExprEnv{}, 1<<16, nil)
 		row, err := rows.Prepare(doc, true)
 		if err != nil {
 			t.Fatalf("%s: %v", text, err)

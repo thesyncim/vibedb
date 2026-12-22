@@ -123,7 +123,8 @@ func NewMemorySession() *Session {
 
 func (m *memoryConnector) newConn() *conn {
 	c := &conn{memory: m, temps: m.catalog, exec: query.Exec{Options: query.ExecOptions{Workers: driverQueryWorkers}}}
-	c.exec.Options.Sequences = &tempSeqProvider{conn: c}
+	c.sequences.Source = connSequences{c}
+	c.exec.Options.Sequences = &c.sequences
 
 	return c
 }

@@ -241,9 +241,17 @@ a separate feature.
 Manage durable sequences with `CREATE SEQUENCE`, `ALTER SEQUENCE` and
 `DROP SEQUENCE`. Sequence functions include `nextval()`, `currval()`,
 `setval()` and `lastval()`.
+Memory, file and cluster sessions share [one engine](../../internal/sequence/sequence.go).
+It stores a reservation before it hands out the values, so a crash can
+leave a gap and never repeats a value.
+A database file reserves 32 values per write, as PostgreSQL does.
 On an RF3 cluster each sequence is its own record in the replicated
-catalog. Gateways reserve values from it in blocks, so two gateways
-never hand out the same value. See the [sequence store](../../gateway/sequence_store.go).
+catalog, and a reservation is one catalog write. `nextval()` reserves one
+value, or `CACHE n` values, and an `INSERT ... VALUES` reserves the values
+of all its rows at once. A gateway without a replicated catalog refuses
+`CREATE SEQUENCE` with `0A000`.
+A gateway hands out the `CACHE` values it holds even after another gateway
+alters or drops the sequence.
 
 ### Change a table
 

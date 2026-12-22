@@ -304,7 +304,7 @@ func (c *conn) updateColumnsLockedReturning(
 				if c.pointUpdate == nil {
 					c.pointUpdate = new(columnUpdateScratch)
 				}
-				document, err = applyColumnAssignmentsInto(c.pointUpdate, c.pointRaw, nil, assignments, args, nil, limits.MaxDocumentBytes, t.meta, c.exprEnv(&c.seqSession))
+				document, err = applyColumnAssignmentsInto(c.pointUpdate, c.pointRaw, nil, assignments, args, nil, limits.MaxDocumentBytes, t.meta, c.exprEnv())
 				if cap(c.pointUpdate.tape) > 16<<10 {
 					c.pointUpdate.tape = nil
 				}
@@ -321,7 +321,7 @@ func (c *conn) updateColumnsLockedReturning(
 				}
 				document, err = materializeColumnAssignmentsWithMeta(
 					statement, &c.exec, c.pointRaw, assignments, args,
-					limits.MaxDocumentBytes, t.meta, c.exprEnv(&c.seqSession),
+					limits.MaxDocumentBytes, t.meta, c.exprEnv(),
 				)
 			}
 			if err != nil {

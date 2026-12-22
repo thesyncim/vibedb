@@ -57,7 +57,7 @@ func (executor *Executor) prepareReplicatedInsertRows(
 		tape = &scratch.entries
 	}
 	rows := constraints.InsertRows(
-		insert.Overriding, sqldriver.ExprEnv{Sequences: sequences, Clock: sqlClockFrom(ctx)}, maxBytes, tape,
+		count, insert.Overriding, sqlExprEnv(ctx, sequences), maxBytes, tape,
 	)
 	var added uint64
 	for i := range docs {

@@ -316,20 +316,8 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 		if err := parser.ParseStatement(&parsed, p.text); err != nil {
 			return driver.Result{}, err
 		}
-		mgr := s.backend.sequenceManager()
-		switch p.kind {
-		case sqlast.KindCreateSequence:
-			if err := mgr.CreateSequence(ctx, parsed.CreateSequence, s.hasClusterRelation); err != nil {
-				return driver.Result{}, err
-			}
-		case sqlast.KindAlterSequence:
-			if err := mgr.AlterSequence(ctx, parsed.AlterSequence); err != nil {
-				return driver.Result{}, err
-			}
-		case sqlast.KindDropSequence:
-			if err := mgr.DropSequence(ctx, parsed.DropSequence); err != nil {
-				return driver.Result{}, err
-			}
+		if err := s.executeSequenceDDL(ctx, nil, &parsed); err != nil {
+			return driver.Result{}, err
 		}
 		return driver.Result{}, nil
 	}
@@ -405,14 +393,17 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 					if s.backend.viewRegistry().hasRelation(newName) {
 						return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrTableExists, newName)
 					}
-					if s.backend.sequenceManager().Exists(newName) {
+					if s.sequenceExists(nil, newName) {
 						return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrTableExists, newName)
 					}
 				}
 			}
 		}
 	}
-	return driver.Result{}, s.backend.DDL(ctx, s.authority, ddlText)
+	if err := s.backend.DDL(ctx, s.authority, ddlText); err != nil {
+		return driver.Result{}, err
+	}
+	return driver.Result{}, s.followTableDDL(ctx, nil, &ddlParsed)
 }
 
 func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) error {

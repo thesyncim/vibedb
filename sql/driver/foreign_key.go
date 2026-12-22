@@ -1939,7 +1939,7 @@ func (c *conn) commitUpdateWithFKAutocommitLocked(
 	if !hasOutgoing && !hasIncoming {
 		return false, nil
 	}
-	plan := newFKMutationPlan(c.db, nil, c.exprEnv(&c.seqSession))
+	plan := newFKMutationPlan(c.db, nil, c.exprEnv())
 	defer plan.close()
 
 	snap, err := plan.getSnapshot(tableName)
@@ -1980,7 +1980,7 @@ func (c *conn) commitDeleteWithFKAutocommitLocked(
 	if len(keys) == 0 || !c.db.hasReferencingForeignKeysLocked(tableName) {
 		return false, 0, nil
 	}
-	plan := newFKMutationPlan(c.db, nil, c.exprEnv(&c.seqSession))
+	plan := newFKMutationPlan(c.db, nil, c.exprEnv())
 	defer plan.close()
 
 	snap, err := plan.getSnapshot(tableName)
@@ -2047,7 +2047,7 @@ func (t *tx) commitTxStagedWithFK(
 	t.conn.db.mu.RLock()
 	defer t.conn.db.mu.RUnlock()
 
-	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv(&t.conn.seqSession))
+	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv())
 	plan.triggerOwner = owner
 	defer plan.close()
 
@@ -2132,7 +2132,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	// overlaid with this transaction's final pending writes across all dirty tables.
 	// The write sets overlay the live store directly; no per-row plan edit
 	// is built, so a write set of any size is checked in bounded memory.
-	plan := newFKMutationPlan(db, nil, t.conn.exprEnv(&t.conn.seqSession))
+	plan := newFKMutationPlan(db, nil, t.conn.exprEnv())
 	defer plan.close()
 	plan.commitWrites = make(map[string]*txWriteSet, len(dirty))
 	for i := range dirty {

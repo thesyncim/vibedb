@@ -186,7 +186,7 @@ func (c *conn) execMutationCoreContext(
 				return nil, err
 			}
 		}
-		if err := d.alterTableLockedContext(ctx, statement, c.exprEnv(c.activeSeqProvider())); err != nil {
+		if err := d.alterTableLockedContext(ctx, statement, c.exprEnv()); err != nil {
 			return nil, err
 		}
 		return result{}, nil
@@ -410,6 +410,7 @@ func (d *database) dropTableLockedContextJob(
 			if grantsChanged {
 				d.publishRBACSnapshotLocked()
 			}
+			_ = d.retireSequences(ownedSeqNames)
 			d.advanceLayoutEpochLocked()
 		}
 		return nil, err
@@ -417,19 +418,7 @@ func (d *database) dropTableLockedContextJob(
 	if grantsChanged {
 		d.publishRBACSnapshotLocked()
 	}
-	if len(ownedSeqNames) > 0 {
-		d.seqMu.Lock()
-		for _, seqName := range ownedSeqNames {
-			if rt, ok := d.sequences[seqName]; ok {
-				rt.mu.Lock()
-				rt.dropped = true
-				rt.mu.Unlock()
-				delete(d.sequences, seqName)
-			}
-		}
-		d.seqMu.Unlock()
-		_ = d.deletePersistedSequenceEntries(ownedSeqNames)
-	}
+	_ = d.retireSequences(ownedSeqNames)
 	d.hnswOnDropTableLocked(name)
 	d.sidecarsOnDropTableLocked(name)
 	d.advanceLayoutEpochLocked()
@@ -622,21 +611,11 @@ func (d *database) createTableLockedContextJob(
 							createdSequences = make(map[string]*sequenceMeta)
 						}
 						seqName := d.allocateOwnedSequenceNameLocked(definition.Name, colName, createdSequences)
-						d.seqGen++
-						var seqOpts sqlast.SequenceOptions
-						defaultDT := "BIGINT"
-						if col.Serial != sqlast.SerialNone {
-							defaultDT = serialDefaultDataType(col.Serial)
-						} else if col.IdentityOptions != nil {
-							seqOpts = *col.IdentityOptions
-						}
-						seqMeta, seqErr := buildSequenceMetaFromOptions(
-							seqName, seqOpts, defaultDT, definition.Name, colName, d.seqGen,
-						)
+						state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
 						if seqErr != nil {
 							return nil, seqErr
 						}
-						createdSequences[seqName] = seqMeta
+						createdSequences[seqName] = &state
 						identitySeqByPath[colPath] = seqName
 						if col.Serial != sqlast.SerialNone {
 							defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
@@ -807,28 +786,15 @@ func (d *database) createTableLockedContextJob(
 			delete(d.catalog.Tables, definition.Name)
 			delete(d.tables, definition.Name)
 		} else {
+			for seqName, seqMeta := range createdSequences {
+				d.installSequence(seqName, *seqMeta)
+			}
 			d.advanceLayoutEpochLocked()
 		}
 		return nil, err
 	}
-	if len(createdSequences) > 0 {
-		d.seqMu.Lock()
-		if d.sequences == nil {
-			d.sequences = make(map[string]*runtimeSequence)
-		}
-		for seqName, seqMeta := range createdSequences {
-			d.sequences[seqName] = &runtimeSequence{
-				name:         seqName,
-				meta:         *seqMeta,
-				curValue:     seqMeta.Start,
-				curCalled:    false,
-				logRemaining: 0,
-			}
-		}
-		d.seqMu.Unlock()
-		for seqName, seqMeta := range createdSequences {
-			_ = d.persistSequenceEntry(seqName, seqMeta.Start, false, seqMeta.Generation)
-		}
+	for seqName, seqMeta := range createdSequences {
+		d.installSequence(seqName, *seqMeta)
 	}
 	if ct := statement.Tree().CreateTable; ct != nil && len(ct.Excludes) > 0 {
 		if err := d.registerTableExcludeConstraintsLocked(definition.Name, d.tables[definition.Name], ct.Excludes); err != nil {
