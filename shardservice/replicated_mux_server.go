@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bufpoison"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -401,6 +402,7 @@ func (mc *muxServerConn) releaseSlot(slot *muxServerSlot) {
 		clear(slot.scratch)
 		slot.scratch = slot.scratch[:0]
 	}
+	bufpoison.Fill(slot.body[:len(slot.body):len(slot.body)])
 	slot.body = nil
 	slot.fromScratch = false
 	slot.charged = 0
