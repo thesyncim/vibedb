@@ -241,9 +241,17 @@ func writesForeignKeys(snap *Snapshot, parsed *sqlast.Statement) bool {
 	return false
 }
 
-// updateReadsJoin reports UPDATE ... FROM or an UPDATE with a WITH clause.
-func updateReadsJoin(update *sqlast.UpdateStmt) bool {
-	return update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
+// changesJoinedRows reports UPDATE ... FROM, DELETE ... USING, and an UPDATE
+// or DELETE with a WITH clause.
+func changesJoinedRows(parsed *sqlast.Statement) bool {
+	var filter *sqlast.SelectStmt
+	switch {
+	case parsed.Update != nil:
+		filter = parsed.Update.Filter
+	case parsed.Delete != nil:
+		filter = parsed.Delete.Filter
+	}
+	return filter != nil && (len(filter.From) > 1 || filter.With != nil)
 }
 
 func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snapshot) bool {
