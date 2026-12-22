@@ -162,36 +162,62 @@ func ParseTracestate(header string) (string, error) {
 	if trimmed == "" {
 		return "", nil
 	}
-	parts := strings.Split(trimmed, ",")
-	seen := make(map[string]struct{}, min(len(parts), maxTracestateMembers))
-	out := make([]string, 0, len(parts))
-	for _, raw := range parts {
+	var seen [maxTracestateMembers]string
+	var out [maxTracestateMembers]string
+	n := 0
+	canonical := true
+	rem := trimmed
+	for {
+		var raw string
+		if comma := strings.IndexByte(rem, ','); comma >= 0 {
+			raw = rem[:comma]
+			rem = rem[comma+1:]
+			if rem == "" {
+				canonical = false
+			}
+		} else {
+			raw = rem
+			rem = ""
+		}
 		member := trimOWS(raw)
 		if member == "" {
-			continue
+			canonical = false
+		} else {
+			if len(member) != len(raw) {
+				canonical = false
+			}
+			if n >= maxTracestateMembers {
+				return "", fmt.Errorf("%w: exceeds %d members", ErrInvalidTracestate, maxTracestateMembers)
+			}
+			eq := strings.IndexByte(member, '=')
+			if eq <= 0 || eq == len(member)-1 {
+				return "", fmt.Errorf("%w: malformed member %q", ErrInvalidTracestate, member)
+			}
+			key := member[:eq]
+			val := member[eq+1:]
+			if !validTracestateKey(key) {
+				return "", fmt.Errorf("%w: invalid key %q", ErrInvalidTracestate, key)
+			}
+			if !validTracestateValue(val) {
+				return "", fmt.Errorf("%w: invalid value for key %q", ErrInvalidTracestate, key)
+			}
+			for i := range n {
+				if seen[i] == key {
+					return "", fmt.Errorf("%w: duplicate key %q", ErrInvalidTracestate, key)
+				}
+			}
+			seen[n] = key
+			out[n] = member
+			n++
 		}
-		if len(out) >= maxTracestateMembers {
-			return "", fmt.Errorf("%w: exceeds %d members", ErrInvalidTracestate, maxTracestateMembers)
+		if rem == "" {
+			break
 		}
-		eq := strings.IndexByte(member, '=')
-		if eq <= 0 || eq == len(member)-1 {
-			return "", fmt.Errorf("%w: malformed member %q", ErrInvalidTracestate, member)
-		}
-		key := member[:eq]
-		val := member[eq+1:]
-		if !validTracestateKey(key) {
-			return "", fmt.Errorf("%w: invalid key %q", ErrInvalidTracestate, key)
-		}
-		if !validTracestateValue(val) {
-			return "", fmt.Errorf("%w: invalid value for key %q", ErrInvalidTracestate, key)
-		}
-		if _, dup := seen[key]; dup {
-			return "", fmt.Errorf("%w: duplicate key %q", ErrInvalidTracestate, key)
-		}
-		seen[key] = struct{}{}
-		out = append(out, member)
 	}
-	return strings.Join(out, ","), nil
+	if canonical {
+		return trimmed, nil
+	}
+	return strings.Join(out[:n], ","), nil
 }
 
 func validTracestateKey(key string) bool {
