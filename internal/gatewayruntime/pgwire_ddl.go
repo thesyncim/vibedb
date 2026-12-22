@@ -255,7 +255,7 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 			return err
 		}
 		if schema != nil {
-			lane, err := schema.jobs.enter(ctx, "")
+			lane, err := schema.enterPublication(ctx)
 			if err != nil {
 				return err
 			}
@@ -373,7 +373,7 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 					}
 					if regErr := registerGatewayDevTable(ctx, func(ctx context.Context) error {
 						if schema != nil {
-							lane, err := schema.jobs.enter(ctx, "")
+							lane, err := schema.enterPublication(ctx)
 							if err != nil {
 								return err
 							}
@@ -453,6 +453,13 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if schema != nil {
+			lane, laneErr := schema.enterPublication(ctx)
+			if laneErr != nil {
+				return laneErr
+			}
+			defer lane.leave()
+		}
 		if err = gateway.ApplyRBACCatalogChange(ctx, authority, expected, payload); err != nil {
 			return err
 		}
@@ -471,6 +478,13 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if schema != nil {
+			lane, laneErr := schema.enterPublication(ctx)
+			if laneErr != nil {
+				return laneErr
+			}
+			defer lane.leave()
+		}
 		if err = gateway.ApplyCatalogObjectChanges(ctx, authority, kind, changes); err != nil {
 			return err
 		}

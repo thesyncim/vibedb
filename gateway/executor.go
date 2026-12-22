@@ -135,6 +135,7 @@ type Executor struct {
 	resourceGuard      ResourceAdmissionGuard
 	slowQueryThreshold time.Duration
 	slowQueryObserver  SlowQueryObserver
+	schemaRefusal      func()
 	clock              atomic.Pointer[hlc.Clock]
 	idGen              atomic.Pointer[sqldriver.ClusterIDGenerator]
 	// planSnap serves lock-free concurrent reads from an immutable COW map
@@ -2113,3 +2114,14 @@ func responseBytes(resp *shardservice.ShardResponse) uint64 {
 
 // resultCellBytes is what the coordinator holds for a cell besides its text.
 const resultCellBytes = uint64(unsafe.Sizeof(query.Cell{}))
+
+// OnSchemaRefusal sets the function to call when a statement failed because
+// its table's shards have another schema or route than the catalog. It must
+// not block, and must be set before the executor serves.
+func (e *Executor) OnSchemaRefusal(notify func()) { e.schemaRefusal = notify }
+
+func (e *Executor) noteSchemaRefusal(err error) {
+	if e.schemaRefusal != nil && (errors.Is(err, ErrStaleGeneration) || errors.Is(err, raftservice.ErrServingFence)) {
+		e.schemaRefusal()
+	}
+}

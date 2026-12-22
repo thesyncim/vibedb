@@ -2038,6 +2038,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 				return streamErr
 			}
 		}
+		s.backend.Executor.noteSchemaRefusal(err)
 		return postgresReadFailure(ctx, err)
 	}
 	if result != nil && result.stream != nil {

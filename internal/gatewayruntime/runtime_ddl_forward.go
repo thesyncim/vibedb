@@ -95,14 +95,16 @@ type gatewayDDLForwardOwner struct {
 	runBatch   func(context.Context, serviceauthz.Authority, uint64, []string) error
 	runRBAC    func(context.Context, serviceauthz.Authority, uint64, []byte) error
 	runObjects func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error
-	admission  chan struct{}
+	// settle starts to finish the open schema changes and returns at once.
+	settle    func()
+	admission chan struct{}
 }
 
 func (runtime *Runtime) openDDL() error {
 	config := runtime.config
 	if runtime.authority != nil && config.PGListenAddress != "" {
 		jobs := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(config.InternalAuthority.Node[:])}
-		if err := jobs.Recover(runtime.ctx, runtime.discardJob); err != nil {
+		if err := jobs.Recover(runtime.ctx); err != nil {
 			return fmt.Errorf("recover schema jobs: %w", err)
 		}
 	}
@@ -134,6 +136,7 @@ func (runtime *Runtime) openDDL() error {
 			return fmt.Errorf("open authenticated DDL forwarding: %w", err)
 		}
 		runtime.ddlForwardTLS = client
+		runtime.settleSchema = func(ctx context.Context) error { return runtime.askOwnerToSettle(ctx, client.Dial) }
 		runtime.pgDDL = func(ctx context.Context, actor serviceauthz.Authority, text string) error {
 			return forwardGatewayDDL(ctx, runtime.clientTLS, client.Dial, config.DDLOwnerAddress, actor, text)
 		}
@@ -205,7 +208,8 @@ func (runtime *Runtime) openDDL() error {
 			roster[endpoint.Member.Node] = struct{}{}
 		}
 		runtime.ddlForwardOwner = &gatewayDDLForwardOwner{jobs: dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.config.InternalAuthority.Node[:]), Settle: runtime.discardJob}, capability: runtime.clientTLS,
-			roster: roster, run: runtime.pgDDL, runBatch: runtime.pgDDLBatch, runRBAC: runtime.pgRBACPublish, runObjects: runtime.pgObjectPublish, admission: make(chan struct{}, 16)}
+			roster: roster, run: runtime.pgDDL, runBatch: runtime.pgDDLBatch, runRBAC: runtime.pgRBACPublish, runObjects: runtime.pgObjectPublish,
+			settle: func() { runtime.schemaRecovery.Load().start() }, admission: make(chan struct{}, 16)}
 	}
 	return nil
 }
@@ -264,12 +268,16 @@ func (owner *gatewayDDLForwardOwner) execute(ctx context.Context, raw []byte) ga
 	isBatch := request.Op == "ddl_batch_forward"
 	isRBAC := request.Op == "rbac_forward"
 	isObjects := request.Op == "object_forward"
-	if err != nil || !bytes.Equal(raw, canonical) || (!isSingle && !isBatch && !isRBAC && !isObjects) ||
+	isSettle := request.Op == "schema_settle"
+	if err != nil || !bytes.Equal(raw, canonical) || (!isSingle && !isBatch && !isRBAC && !isObjects && !isSettle) ||
 		len(request.Actor) != hex.EncodedLen(len(node)) {
 		return gatewayDDLForwardFailure("error", "08P01", "noncanonical DDL forwarding envelope")
 	}
 	if !isRBAC && (len(request.RBAC) != 0 || request.ExpectedRBACGen != 0) ||
 		!isObjects && (request.Object != "" || len(request.Objects) != 0) {
+		return gatewayDDLForwardFailure("error", "08P01", "noncanonical DDL forwarding envelope")
+	}
+	if isSettle && (request.SQL != "" || len(request.SQLBatch) != 0 || request.ExpectedCatalogGen != 0 || request.JobID != 0) {
 		return gatewayDDLForwardFailure("error", "08P01", "noncanonical DDL forwarding envelope")
 	}
 	var objectChanges []gateway.CatalogObjectChange
@@ -300,6 +308,12 @@ func (owner *gatewayDDLForwardOwner) execute(ctx context.Context, raw []byte) ga
 	actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
 	if err != nil || owner.capability.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
 		return gatewayDDLForwardFailure("error", "42501", "forwarded DDL actor authorization denied")
+	}
+	if isSettle {
+		if owner.settle != nil {
+			owner.settle()
+		}
+		return gatewayDDLForwardResult(nil)
 	}
 	if request.Deadline <= time.Now().UnixNano() {
 		return gatewayDDLForwardFailure("error", "57014", "forwarded DDL deadline expired before execution")

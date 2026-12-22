@@ -1154,7 +1154,7 @@ func openDatabaseWithShardStorePolicy(
 	// Publish the first immutable in-process layout only after catalog recovery,
 	// durable opens, and any index-mirror repair have all completed.
 
-	if err := d.jobs.Recover(context.Background(), nil); err != nil {
+	if err := d.jobs.Recover(context.Background()); err != nil {
 		return nil, fmt.Errorf("recover schema jobs: %w", err)
 	}
 	d.advanceLayoutEpochLocked()

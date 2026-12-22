@@ -92,6 +92,9 @@ func (a *ReplicatedApply) ReclaimReplicatedSchemaCapture(ctx context.Context, co
 	if err := a.checkLocked(); err != nil {
 		return false, err
 	}
+	if err := a.awaitWALBaseSettledLocked(ctx); err != nil {
+		return false, err
+	}
 	if _, err := a.machine.SnapshotAuthorizationFence(); err != nil {
 		return false, err
 	}

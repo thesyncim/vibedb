@@ -45,7 +45,7 @@ func TestFileJournalReopenAndTornWrite(t *testing.T) {
 	f = &FileStore{Path: path}
 	defer f.Close()
 	r.Store = f
-	if err = r.Recover(ctx, nil); err != nil {
+	if err = r.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got, err := r.Inspect(ctx, "alice")
@@ -256,7 +256,7 @@ func TestTakeoverRestartBuild(t *testing.T) {
 	if err = TrackBuild(old, "checkpoint", "plan"); err != nil {
 		t.Fatal(err)
 	}
-	if err = r.Recover(ctx, nil); err != nil {
+	if err = r.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = BeforeDiscard(old); !errors.Is(err, ErrJobLost) {

@@ -87,17 +87,36 @@ type ReplicatedSchemaDDLBuildRecord struct {
 func (a *ReplicatedApply) ObserveRetainedReplicatedSchemaDDLBuild(
 	operation [32]byte,
 ) (ReplicatedSchemaDDLBuildRecord, bool, error) {
-	var result ReplicatedSchemaDDLBuildRecord
 	if a == nil || a.database == nil || operation == ([32]byte{}) {
-		return result, false, ErrReplicatedApplyClosed
+		return ReplicatedSchemaDDLBuildRecord{}, false, ErrReplicatedApplyClosed
 	}
 	a.database.mu.RLock()
 	err := a.checkLocked()
 	directory := a.database.dataDir
 	a.database.mu.RUnlock()
 	if err != nil {
-		return result, false, err
+		return ReplicatedSchemaDDLBuildRecord{}, false, err
 	}
+	return observeRetainedSchemaDDLBuild(directory, operation)
+}
+
+// ObserveStoppedReplicatedSchemaDDLBuild is
+// ObserveRetainedReplicatedSchemaDDLBuild for a store at path whose source
+// generation has stopped for its published successor.
+func ObserveStoppedReplicatedSchemaDDLBuild(
+	path string, operation [32]byte,
+) (ReplicatedSchemaDDLBuildRecord, bool, error) {
+	absolute, err := canonicalCatalogPath(path)
+	if err != nil || operation == ([32]byte{}) {
+		return ReplicatedSchemaDDLBuildRecord{}, false, errors.Join(err, ErrReplicatedSchemaDDLConflict)
+	}
+	return observeRetainedSchemaDDLBuild(absolute+".tables", operation)
+}
+
+func observeRetainedSchemaDDLBuild(
+	directory string, operation [32]byte,
+) (ReplicatedSchemaDDLBuildRecord, bool, error) {
+	var result ReplicatedSchemaDDLBuildRecord
 	root, err := os.OpenRoot(directory)
 	if err != nil {
 		return result, false, err
