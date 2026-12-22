@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
@@ -44,62 +45,9 @@ func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 			return base, applyID, nil, nil, fmt.Errorf("observe retained schema transition: %w", err)
 		}
 		if found {
-			sourceOpening := append([]sqldriver.ReplicatedOpenOptions(nil), opening...)
-			preparedApplied, preCommandApplied, emptySuffix, proofErr :=
-				sqldriver.ObservePersistedReplicatedSchemaEmptySuffix(path, transition.Bytes())
-			if proofErr != nil {
-				return base, applyID, nil, nil, fmt.Errorf("observe retained schema empty suffix: %w", proofErr)
-			}
-			if emptySuffix {
-				if err := rf3SchemaReplayNeutralSuffix(wal, preparedApplied, preCommandApplied,
-					transition.RequestDigest, rf3SchemaTransitionGroup(transition.From)); err != nil {
-					return base, applyID, nil, nil, fmt.Errorf("verify retained schema empty suffix: %w", err)
-				}
-				if len(sourceOpening) == 0 {
-					sourceOpening = []sqldriver.ReplicatedOpenOptions{{}}
-				}
-				if len(sourceOpening) != 1 {
-					return base, applyID, nil, nil, schemainstall.ErrConflict
-				}
-				sourceOpening[0].SchemaEmptySuffixPreparedApplied = preparedApplied
-				sourceOpening[0].SchemaEmptySuffixPreCommandApplied = preCommandApplied
-			}
-			committedApplied, committedErr := sqldriver.ObservePersistedReplicatedSchemaCommittedApplied(path, transition.Bytes())
-			if committedErr != nil {
-				return base, applyID, nil, nil, fmt.Errorf("observe retained schema committed cut: %w", committedErr)
-			}
-			if len(sourceOpening) == 0 {
-				sourceOpening = []sqldriver.ReplicatedOpenOptions{{}}
-			}
-			if len(sourceOpening) != 1 {
-				return base, applyID, nil, nil, fmt.Errorf("retained schema source opening options: %w", schemainstall.ErrConflict)
-			}
-			lastIndex, lastErr := wal.LastIndex()
-			if lastErr != nil {
-				return base, applyID, nil, nil, fmt.Errorf("inspect retained schema WAL upper bound: %w", lastErr)
-			}
-			if lastIndex >= committedApplied {
-				entries, entryErr := wal.Entries(committedApplied, committedApplied+1, 1<<20)
-				// LastIndex is only the WAL's retained upper bound. A prepared
-				// transition may reserve that bound without making the exact
-				// command readable. Absence therefore proves neither commit nor
-				// corruption; leave the committed alias empty and let source
-				// recovery classify the authenticated prepared cut. Every other
-				// storage error remains fail-closed.
-				if errors.Is(entryErr, raft.ErrUnavailable) {
-					entries = nil
-					entryErr = nil
-				}
-				if entryErr != nil || len(entries) > 1 {
-					return base, applyID, nil, nil, fmt.Errorf("inspect retained schema command: %w", entryErr)
-				}
-				if len(entries) == 1 {
-					command, splitErr := raftmodel.SplitEntryCommand(entries[0].GetType(), entries[0].GetData())
-					if splitErr != nil {
-						return base, applyID, nil, nil, fmt.Errorf("inspect retained schema command: %w", splitErr)
-					}
-					sourceOpening[0].SchemaCommittedTransition = string(command)
-				}
+			sourceOpening, err := rf3SchemaSourceRecoveryOpening(path, wal, transition, opening)
+			if err != nil {
+				return base, applyID, nil, nil, err
 			}
 			database, source, err := openRF3SchemaSourceLog(path, wal, base, applyID, transition.Bytes(), sourceOpening...)
 			if err != nil && !errors.Is(err, sqldriver.ErrSchemaSourceNotCommitted) {
@@ -134,6 +82,54 @@ func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 	return base, applyID, database, apply, err
 }
 
+// rf3SchemaSourceRecoveryOpening reads what the log committed after the staged
+// source cut. A committed transition is bound at its actual index; without one
+// the source is proved uncommitted through the last committed entry.
+func rf3SchemaSourceRecoveryOpening(
+	path string, wal rf3RecoveryLog, transition replicatedstate.SchemaTransitionView,
+	opening []sqldriver.ReplicatedOpenOptions,
+) ([]sqldriver.ReplicatedOpenOptions, error) {
+	result := append([]sqldriver.ReplicatedOpenOptions(nil), opening...)
+	if len(result) == 0 {
+		result = []sqldriver.ReplicatedOpenOptions{{}}
+	}
+	if len(result) != 1 {
+		return nil, fmt.Errorf("retained schema source opening options: %w", schemainstall.ErrConflict)
+	}
+	source, _, err := sqldriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("observe retained schema cut: %w", err)
+	}
+	last, commit, err := wal.LogBounds()
+	if err != nil {
+		return nil, fmt.Errorf("inspect retained schema log bounds: %w", err)
+	}
+	if commit = min(commit, last); commit > source {
+		index, committed, found, err := rf3SchemaFirstTransition(wal, source, commit)
+		if err != nil {
+			return nil, fmt.Errorf("inspect retained schema command: %w", err)
+		}
+		result[0].SchemaUncommittedThrough = commit
+		if found {
+			if err := bindRF3SchemaCommit(path, wal, transition, index); err != nil {
+				return nil, fmt.Errorf("bind retained schema commit: %w", err)
+			}
+			result[0].SchemaUncommittedThrough = index - 1
+			result[0].SchemaCommittedTransition = string(committed.Bytes())
+		}
+	}
+	preparedApplied, preCommandApplied, emptySuffix, err :=
+		sqldriver.ObservePersistedReplicatedSchemaEmptySuffix(path, transition.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("observe retained schema empty suffix: %w", err)
+	}
+	if emptySuffix {
+		result[0].SchemaEmptySuffixPreparedApplied = preparedApplied
+		result[0].SchemaEmptySuffixPreCommandApplied = preCommandApplied
+	}
+	return result, nil
+}
+
 func rf3SchemaTargetRecoveryOpening(
 	path string, wal rf3RecoveryLog, opening []sqldriver.ReplicatedOpenOptions,
 ) ([]sqldriver.ReplicatedOpenOptions, error) {
@@ -149,7 +145,7 @@ func rf3SchemaTargetRecoveryOpening(
 	if err != nil {
 		return opening, fmt.Errorf("observe selected schema empty suffix: %w", err)
 	}
-	committedApplied, err := sqldriver.ObservePersistedReplicatedSchemaCommittedApplied(path, transition.Bytes())
+	_, committedApplied, err := sqldriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("observe selected schema committed cut: %w", err)
 	}

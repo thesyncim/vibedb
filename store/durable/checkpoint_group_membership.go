@@ -107,8 +107,9 @@ type checkpointMembershipRecoveryAuthority struct {
 }
 
 // ObserveMembershipTransition settles an outcome-unknown prepare against the
-// exact current checkpoint owner and rollout authorization. It does not
-// activate the target membership.
+// exact current checkpoint owner and rollout authorization. The source may
+// have applied entries that changed no table since it was prepared. It does
+// not activate the target membership.
 func (g *CheckpointGroup) ObserveMembershipTransition(
 	witness CheckpointMembershipWitness,
 	authorization [sha256.Size]byte,
@@ -131,9 +132,16 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 	}
 	record, err := openCheckpointMembershipCertificate(g.log)
 	if err != nil || checkpointMembershipWitness(record) != witness ||
-		record.authorization != authorization ||
-		record.source != checkpointMembershipSourceDigest(sourceCert) {
+		record.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
+	}
+	if record.prepared.Sequence == 0 && sourceCert.applied > record.applied &&
+		sourceCert.txnHighWater >= record.txnHighWater &&
+		sourceCert.txnHighWater-record.txnHighWater == sourceCert.applied-record.applied {
+		sourceCert.applied, sourceCert.txnHighWater = record.applied, record.txnHighWater
+	}
+	if record.source != checkpointMembershipSourceDigest(sourceCert) {
+		return ErrCheckpointMembershipTransition
 	}
 	return g.ensureMembershipDurableLocked(record)
 }

@@ -590,7 +590,7 @@ func startLiveRF3AlterShardGroup(
 			rep.base, rep.applyID = base, applyID
 			var openOpts []sqldriver.ReplicatedOpenOptions
 			if tr, trFound, trErr := sqldriver.ObservePersistedReplicatedSchemaTransition(rep.vdbPath); trErr == nil && trFound {
-				if idx, idxErr := sqldriver.ObservePersistedReplicatedSchemaCommittedApplied(rep.vdbPath, tr.Bytes()); idxErr == nil && idx != 0 {
+				if _, idx, idxErr := sqldriver.ObservePersistedReplicatedSchemaCut(rep.vdbPath, tr.Bytes()); idxErr == nil && idx != 0 {
 					if entries, entErr := rep.wal.Entries(idx, idx+1, 64<<20); entErr == nil && len(entries) == 1 && len(entries[0].Data) > 0 {
 						if _, cmdBytes, splitErr := raftmodel.SplitEntryData(entries[0].GetData()); splitErr == nil && len(cmdBytes) > 0 {
 							openOpts = []sqldriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(cmdBytes)}}
@@ -1633,6 +1633,12 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 			}
 			if fErr := rep.owner.FenceCommittedSchemaGeneration(ctx, g.group, committedCmd); fErr != nil {
 				return fmt.Errorf("fence %s/%d: %w", g.shard, rep.memberID, fErr)
+			}
+			// A leader change between the record and the proposal commits an
+			// empty entry first, moving the leader's transition past the index
+			// it recorded.
+			if bErr := sqldriver.BindReplicatedSchemaTransitionCommit(rep.vdbPath, localCmd, rep.apply.Applied()); bErr != nil {
+				return fmt.Errorf("bind commit %s/%d: %w", g.shard, rep.memberID, bErr)
 			}
 			if _, pubErr := rep.apply.PublishReplicatedSchemaCatalog(); pubErr != nil {
 				return fmt.Errorf("publish catalog %s/%d: %w", g.shard, rep.memberID, pubErr)

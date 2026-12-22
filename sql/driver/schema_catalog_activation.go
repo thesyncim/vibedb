@@ -246,6 +246,14 @@ func writeReplicatedSchemaActivation(dataDir string, record replicatedSchemaActi
 			return errors.Join(err, openErr, ErrReplicatedSchemaCatalogImage)
 		}
 	}
+	return replaceReplicatedSchemaActivation(dataDir, record)
+}
+
+func replaceReplicatedSchemaActivation(dataDir string, record replicatedSchemaActivation) error {
+	raw, err := encodeReplicatedSchemaActivation(record)
+	if err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(dataDir)
 	if err != nil {
 		return err
@@ -464,27 +472,67 @@ func ObservePersistedReplicatedSchemaEmptySuffix(
 	return record.preparedApplied, record.preCommandApplied, true, nil
 }
 
-// ObservePersistedReplicatedSchemaCommittedApplied returns the sole Raft index
-// at which the authenticated activation command must appear. The caller uses
-// it only to bind the exact WAL command bytes supplied to cold recovery.
-func ObservePersistedReplicatedSchemaCommittedApplied(path string, command []byte) (uint64, error) {
+// ObservePersistedReplicatedSchemaCut returns the source cut the activation
+// was staged at and the Raft index its record expects the command to commit
+// at. A leader change can move the commit past that index;
+// BindReplicatedSchemaTransitionCommit then records the actual one.
+func ObservePersistedReplicatedSchemaCut(
+	path string, command []byte,
+) (sourceApplied, committedApplied uint64, err error) {
+	_, record, marker, err := persistedReplicatedSchemaActivation(path, command)
+	if err != nil {
+		return 0, 0, err
+	}
+	committedApplied, err = replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
+	return marker.sourceApplied, committedApplied, err
+}
+
+func persistedReplicatedSchemaActivation(
+	path string, command []byte,
+) (dataDir string, record replicatedSchemaActivation, marker replicatedSchemaStageMarker, err error) {
 	transition, found, err := ObservePersistedReplicatedSchemaTransition(path)
 	if err != nil || !found || !bytes.Equal(transition.Bytes(), command) {
-		return 0, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+		return "", record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	absolute, err := canonicalCatalogPath(path)
 	if err != nil {
-		return 0, err
+		return "", record, marker, err
 	}
-	record, found, err := readReplicatedSchemaActivation(absolute + ".tables")
+	dataDir = absolute + ".tables"
+	record, found, err = readReplicatedSchemaActivation(dataDir)
 	if err != nil || !found || !bytes.Equal(record.command, command) {
-		return 0, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+		return "", record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
+	marker, found, err = readReplicatedSchemaStageMarker(dataDir)
 	if err != nil || !found {
-		return 0, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+		return "", record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	return replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
+	return dataDir, record, marker, nil
+}
+
+// BindReplicatedSchemaTransitionCommit moves the persisted activation of
+// command to the index its transition committed at. The record is written
+// before the proposal, so entries a leader change commits in between make its
+// expected index stale. The caller must have read the transition at
+// committedApplied in the committed log and proved every entry between the
+// source cut and it neutral; publication and recovery check the bound again.
+func BindReplicatedSchemaTransitionCommit(path string, command []byte, committedApplied uint64) error {
+	dataDir, record, marker, err := persistedReplicatedSchemaActivation(path, command)
+	if err != nil {
+		return err
+	}
+	if committedApplied == ^uint64(0) || committedApplied <= marker.sourceApplied {
+		return ErrReplicatedSchemaCatalogImage
+	}
+	recorded, err := replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
+	if err != nil || recorded == committedApplied {
+		return err
+	}
+	record.preparedApplied, record.preCommandApplied = 0, 0
+	if committedApplied > marker.sourceApplied+1 {
+		record.preparedApplied, record.preCommandApplied = marker.sourceApplied, committedApplied-1
+	}
+	return replaceReplicatedSchemaActivation(dataDir, record)
 }
 
 // ObserveDrainedReplicatedSchemaSource reports whether every source relation

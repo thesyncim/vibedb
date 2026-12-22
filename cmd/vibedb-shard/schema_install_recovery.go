@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -109,17 +110,32 @@ func rf3SchemaReplayNeutralSuffix(wal rf3SchemaWALReader, sourceApplied, current
 func rf3SchemaCommittedTransition(wal rf3SchemaWALReader, sourceApplied, currentApplied uint64,
 	request schemainstall.Request, authorization schemainstall.Authorization,
 ) (uint64, []byte, bool, error) {
-	if wal == nil || sourceApplied == 0 || currentApplied < sourceApplied {
-		return 0, nil, false, schemainstall.ErrConflict
+	index, transition, found, err := rf3SchemaFirstTransition(wal, sourceApplied, currentApplied)
+	if err != nil || !found {
+		return 0, nil, false, err
 	}
-	for next := sourceApplied + 1; next <= currentApplied; {
-		entries, err := wal.Entries(next, currentApplied+1, 1<<20)
+	if err := validateRF3SchemaTransition(request, authorization, transition); err != nil {
+		return 0, nil, false, errors.Join(err, schemainstall.ErrConflict)
+	}
+	return index, bytes.Clone(transition.Bytes()), true, nil
+}
+
+// rf3SchemaFirstTransition finds the first schema transition committed after
+// sourceApplied, through an index that must be committed.
+func rf3SchemaFirstTransition(
+	wal rf3SchemaWALReader, sourceApplied, through uint64,
+) (index uint64, transition replicatedstate.SchemaTransitionView, found bool, err error) {
+	if wal == nil || sourceApplied == 0 || through < sourceApplied {
+		return 0, transition, false, schemainstall.ErrConflict
+	}
+	for next := sourceApplied + 1; next <= through; {
+		entries, err := wal.Entries(next, through+1, 1<<20)
 		if err != nil || len(entries) == 0 {
-			return 0, nil, false, errors.Join(err, schemainstall.ErrConflict)
+			return 0, transition, false, errors.Join(err, schemainstall.ErrConflict)
 		}
 		for _, entry := range entries {
 			if entry.GetIndex() != next {
-				return 0, nil, false, schemainstall.ErrConflict
+				return 0, transition, false, schemainstall.ErrConflict
 			}
 			next++
 			if entry.GetType() != pb.EntryNormal {
@@ -127,22 +143,36 @@ func rf3SchemaCommittedTransition(wal rf3SchemaWALReader, sourceApplied, current
 			}
 			_, data, splitErr := raftmodel.SplitEntryData(entry.GetData())
 			if splitErr != nil {
-				return 0, nil, false, errors.Join(splitErr, schemainstall.ErrConflict)
+				return 0, transition, false, errors.Join(splitErr, schemainstall.ErrConflict)
 			}
 			if !replicatedstate.IsSchemaTransition(data) {
 				continue
 			}
-			transition, openErr := replicatedstate.OpenSchemaTransition(data)
-			if openErr != nil {
-				return 0, nil, false, errors.Join(openErr, schemainstall.ErrConflict)
+			transition, err = replicatedstate.OpenSchemaTransition(data)
+			if err != nil {
+				return 0, transition, false, errors.Join(err, schemainstall.ErrConflict)
 			}
-			if err := validateRF3SchemaTransition(request, authorization, transition); err != nil {
-				return 0, nil, false, errors.Join(err, schemainstall.ErrConflict)
-			}
-			return entry.GetIndex(), bytes.Clone(transition.Bytes()), true, nil
+			return entry.GetIndex(), transition, true, nil
 		}
 	}
-	return 0, nil, false, nil
+	return 0, transition, false, nil
+}
+
+// bindRF3SchemaCommit records the index a transition committed at when a
+// leader change moved it past the one the activation expected.
+func bindRF3SchemaCommit(path string, wal rf3SchemaWALReader, transition replicatedstate.SchemaTransitionView, committedApplied uint64) error {
+	source, expected, err := sqldriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
+	if err != nil || expected == committedApplied {
+		return err
+	}
+	if committedApplied <= source {
+		return schemainstall.ErrConflict
+	}
+	if err := rf3SchemaReplayNeutralSuffix(wal, source, committedApplied-1,
+		transition.RequestDigest, rf3SchemaTransitionGroup(transition.From)); err != nil {
+		return err
+	}
+	return sqldriver.BindReplicatedSchemaTransitionCommit(path, transition.Bytes(), committedApplied)
 }
 
 // rf3SchemaEmptyNormalSuffix proves that every applied entry after a staged

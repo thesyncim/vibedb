@@ -53,7 +53,8 @@ func (m *Machine) validateOpenedSchemaSource(state State, prepared openInputs) e
 	if !bindingMatchesFenceOrigin(prepared.binding, sourceState) {
 		return fmt.Errorf("%w: source binding", ErrSchemaTransition)
 	}
-	if state.Applied == preCommandApplied && state.Binding == transition.From &&
+	if state.Applied >= p.SourceApplied && state.Applied <= max(preCommandApplied, p.UncommittedThrough) &&
+		state.Binding == transition.From &&
 		state.ApplyContractDigest == transition.FromApplyContract &&
 		state.RelationPlacementDigest == transition.FromPlacementDigest &&
 		state.BootstrapDigest == prepared.bootstrapDigest {

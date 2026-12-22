@@ -74,8 +74,9 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 		Command: bytes.Clone(command), Membership: marker.membership,
 		AuthorizationDigest: transition.AuthorizationDigest,
 		CatalogCASDigest:    transition.CatalogCASDigest, SourceApplied: marker.sourceApplied,
-		PreCommandApplied: record.preCommandApplied,
-		CommittedCommand:  []byte(openOptions.SchemaCommittedTransition),
+		PreCommandApplied:  record.preCommandApplied,
+		UncommittedThrough: openOptions.SchemaUncommittedThrough,
+		CommittedCommand:   []byte(openOptions.SchemaCommittedTransition),
 	}
 	core, err := openDatabaseWithShardStorePolicy(path, nil, shardStoreOpenPolicy{
 		mode:                    shardStoreOpenReplicatedApplyExisting,

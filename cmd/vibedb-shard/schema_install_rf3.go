@@ -818,6 +818,15 @@ func (a *rf3SchemaActivator) activate(
 		}); err != nil {
 			return fmt.Errorf("schema activation commit command: %w", err)
 		}
+		local, err := replicatedstate.OpenSchemaTransition(command)
+		if err != nil {
+			return err
+		}
+		// The source is fenced at the transition, so its applied index is the
+		// transition's.
+		if err = bindRF3SchemaCommit(state.path, state.wal, local, state.apply.Applied()); err != nil {
+			return fmt.Errorf("schema activation bind commit: %w", err)
+		}
 		if _, err = state.apply.PublishReplicatedSchemaCatalog(); err != nil {
 			return fmt.Errorf("schema activation publish catalog: %w", err)
 		}

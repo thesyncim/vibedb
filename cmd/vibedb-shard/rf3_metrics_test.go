@@ -14,9 +14,9 @@ type rf3MetricsTestLog struct{ metrics raftstore.Metrics }
 func (log *rf3MetricsTestLog) Entries(uint64, uint64, uint64) ([]*pb.Entry, error) {
 	return nil, nil
 }
-func (log *rf3MetricsTestLog) LastIndex() (uint64, error)      { return 0, nil }
-func (log *rf3MetricsTestLog) Snapshot() (*pb.Snapshot, error) { return nil, nil }
-func (log *rf3MetricsTestLog) Metrics() raftstore.Metrics      { return log.metrics }
+func (log *rf3MetricsTestLog) LogBounds() (uint64, uint64, error) { return 0, 0, nil }
+func (log *rf3MetricsTestLog) Snapshot() (*pb.Snapshot, error)    { return nil, nil }
+func (log *rf3MetricsTestLog) Metrics() raftstore.Metrics         { return log.metrics }
 
 func TestRF3MetricsFollowsDynamicSchemaInventory(t *testing.T) {
 	first := raftmember.GroupKey{GroupID: [16]byte{1}}

@@ -28,6 +28,9 @@ type ReplicatedOpenOptions struct {
 	// by the RF3 owner. Source recovery accepts it only when its semantic
 	// transition equals the replica-local activation except for CatalogCAS.
 	SchemaCommittedTransition string
+	// SchemaUncommittedThrough is the last committed index the RF3 owner read
+	// without finding the prepared transition.
+	SchemaUncommittedThrough uint64
 }
 
 func replicatedOpeningOptions(options []ReplicatedOpenOptions) (ReplicatedOpenOptions, error) {
