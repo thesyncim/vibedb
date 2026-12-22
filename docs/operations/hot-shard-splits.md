@@ -103,7 +103,7 @@ keys on both sides of the boundary.
 - A base relation with a local index and a remote unique global index is
   process-qualified for one split (`ci.yml` `hot-shard-mutation`); the
   repeated and indexed-table splits above run in `dev-hot-split.yml`, which
-  runs on pull requests only
+  runs nightly and on pull requests that change the code it covers
   ([topology changes](../design/topology-changes.md#limitations)).
 
 ## Source map
