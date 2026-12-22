@@ -152,7 +152,7 @@ func TestClusterTableAccessContract(t *testing.T) {
 			t.Fatalf("row %d: found=%v key=%q doc=%s", i, found[i], batch.Key(i), batch.Doc(i))
 		}
 	}
-	shards := int64(len(table.shards))
+	shards := int64(len(table.tableShards()))
 	if got := h.parts.batches.Load(); got > shards || h.parts.points.Load() != 0 {
 		t.Fatalf("Get of %d keys took %d batched and %d point reads over %d shards, want at most one batch per shard",
 			len(keys), got, h.parts.points.Load(), shards)

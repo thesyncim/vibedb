@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"sync"
 
@@ -23,10 +24,14 @@ type clusterTable struct {
 	txn    *distributedtxn.InteractiveTxn
 	prefix []byte // table, NUL, NUL
 
-	arity    int
-	bits     uint8
-	manifest *distribution.Manifest
-	shards   []distributedShardTarget
+	arity        int
+	bits         uint8
+	manifest     *distribution.Manifest
+	distribution distribution.DistributionName
+	// routed holds the shards keys have resolved to since reset. A statement
+	// on a few keys never derives the group of a shard it does not touch.
+	routed []distributedShardTarget
+	shards []distributedShardTarget // every shard, for Scan
 
 	routeKey []byte
 
@@ -34,6 +39,7 @@ type clusterTable struct {
 	rowArena []byte
 	rowEnds  []int
 	slots    []int // request index -> group slot
+	nextPut  int   // the Get row the next Put is expected to store
 	groups   []clusterGetGroup
 	getCtx   context.Context
 	readSlot func(int) // t.readGroup, bound once so fan-out never allocates
@@ -84,18 +90,58 @@ func newClusterTable(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table s
 // reset points t at another transaction or catalog generation and keeps
 // its buffers.
 func (t *clusterTable) reset(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table string) error {
-	_, spec, manifest, ok := snap.plannerTableFor(table)
+	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return tableaccess.ErrUnknownTable
 	}
-	shards, err := tableShardsInto(snap, table, t.shards)
-	if err != nil {
-		return err
-	}
 	t.txn, t.readsClock = txn, snap.TableReadsClock(table)
 	t.prefix = append(append(t.prefix[:0], table...), 0, 0)
-	t.arity, t.bits, t.manifest, t.shards = spec.Arity, spec.EffectiveBucketBits(), manifest, shards
+	t.arity, t.bits, t.manifest = spec.Arity, spec.EffectiveBucketBits(), manifest
+	t.distribution = placement.Distribution
+	t.routed, t.shards = t.routed[:0], t.shards[:0]
+	t.rowEnds, t.nextPut = t.rowEnds[:0], 0
 	return nil
+}
+
+// release drops t's transaction, catalog and rows, and any buffer grown past
+// maxBytes, so a pooled table holds only small scratch.
+func (t *clusterTable) release(maxBytes int) {
+	t.txn, t.manifest = nil, nil
+	clear(t.routed)
+	clear(t.shards)
+	t.routed, t.shards = t.routed[:0], t.shards[:0]
+	if cap(t.rowArena) > maxBytes {
+		t.rowArena = nil
+	}
+	for i := range t.groups {
+		g := &t.groups[i]
+		if len(g.keys) == 0 {
+			continue
+		}
+		clear(g.keys)
+		g.idx, g.keys = g.idx[:0], g.keys[:0]
+		g.docs, g.found, g.err = nil, nil, nil
+		if cap(g.keys)*24 > maxBytes {
+			*g = clusterGetGroup{}
+			continue
+		}
+		g.scratch.Clear()
+	}
+}
+
+// tableShards returns every shard of the table, in manifest order.
+func (t *clusterTable) tableShards() []distributedShardTarget {
+	if len(t.shards) != 0 {
+		return t.shards
+	}
+	for i := range t.manifest.ShardCount() {
+		if sh, ok := t.manifest.ShardMetadataAt(i); ok {
+			t.shards = append(t.shards, distributedShardTarget{
+				groupID: DistributedShardGroupID(t.distribution, sh.ID), shard: sh.ID,
+			})
+		}
+	}
+	return t.shards
 }
 
 // route maps a contract key to its shard group.
@@ -108,12 +154,14 @@ func (t *clusterTable) route(key []byte) (uint64, error) {
 	if !ok {
 		return 0, &CatalogError{Reason: "primary key did not resolve to a shard"}
 	}
-	for i := range t.shards {
-		if t.shards[i].shard == target.Shard {
-			return t.shards[i].groupID, nil
+	for i := range t.routed {
+		if t.routed[i].shard == target.Shard {
+			return t.routed[i].groupID, nil
 		}
 	}
-	return 0, &CatalogError{Reason: "primary key resolved to a shard outside the table"}
+	group := DistributedShardGroupID(t.distribution, target.Shard)
+	t.routed = append(t.routed, distributedShardTarget{groupID: group, shard: target.Shard})
+	return group, nil
 }
 
 // rowKey builds the stored key of a contract key in a reused buffer.
@@ -134,7 +182,7 @@ func (t *clusterTable) Get(ctx context.Context, keys [][]byte, dst *tableaccess.
 	}
 	active := 0
 	t.rowArena, t.rowEnds = t.rowArena[:0], t.rowEnds[:0]
-	t.slots = t.slots[:0]
+	t.slots, t.nextPut = t.slots[:0], 0
 	for _, key := range keys {
 		group, err := t.route(key)
 		if err != nil {
@@ -228,14 +276,15 @@ func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, push *ta
 	if batchRows <= 0 {
 		batchRows = tableaccess.DefaultBatchRows
 	}
-	n := len(t.shards)
+	shards := t.tableShards()
+	n := len(shards)
 	if cap(t.shardScans) < n {
 		t.shardScans = make([]clusterShardScan, n)
 	}
 	scans := t.shardScans[:n]
 	for i := range scans {
 		sc := &scans[i]
-		sc.group, sc.done, sc.err = t.shards[i].groupID, false, nil
+		sc.group, sc.done, sc.err = shards[i].groupID, false, nil
 		sc.cursor.Reset()
 	}
 	t.scanPrefix = append(t.scanPrefix[:0], t.prefix[:len(t.prefix)-1]...)
@@ -394,15 +443,38 @@ func stopped(err error) error {
 	return err
 }
 
+// Put stages one row. An INSERT stores the keys it just looked up, in the
+// same order, so Put first tries the row after the last one it stored and
+// reuses the shard and stored key Get worked out.
 func (t *clusterTable) Put(ctx context.Context, key, doc []byte) error {
-	group, err := t.route(key)
+	group, stored, err := t.locate(key)
 	if err != nil {
 		return err
 	}
 	if t.readsClock {
-		return wrapDistributedTxError(t.txn.PutTimed(ctx, group, t.rowKey(key), doc, statementTimes(ctx)))
+		return wrapDistributedTxError(t.txn.PutTimed(ctx, group, stored, doc, statementTimes(ctx)))
 	}
-	return wrapDistributedTxError(t.txn.Put(ctx, group, t.rowKey(key), doc))
+	return wrapDistributedTxError(t.txn.Put(ctx, group, stored, doc))
+}
+
+// locate returns the shard and stored key a Put of key goes to.
+func (t *clusterTable) locate(key []byte) (uint64, []byte, error) {
+	if i := t.nextPut; i < len(t.rowEnds) {
+		start := 0
+		if i > 0 {
+			start = t.rowEnds[i-1]
+		}
+		if stored := t.rowArena[start:t.rowEnds[i]]; bytes.Equal(stored[len(t.prefix):], key) {
+			t.nextPut++
+			return t.groups[t.slots[i]].group, stored, nil
+		}
+		t.nextPut = len(t.rowEnds)
+	}
+	group, err := t.route(key)
+	if err != nil {
+		return 0, nil, err
+	}
+	return group, t.rowKey(key), nil
 }
 
 func (t *clusterTable) Delete(ctx context.Context, key []byte) error {

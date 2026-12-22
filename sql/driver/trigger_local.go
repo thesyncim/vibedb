@@ -329,9 +329,15 @@ func (c *conn) finishMemoryTrigger(mark memoryTriggerMark, err error) error {
 // Memory rows copy the staged bytes. Only retain a separately owned rewrite
 // buffer, never a borrowed source row or an unusually large document.
 func (c *conn) rewriteMemoryRow(meta *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
-	out, err := rewriteTriggerImagesInto(c.triggerScratch[:0], meta, doc, old, event, maxBytes)
+	return rewriteTriggerImageReusing(&c.triggerScratch, meta, doc, old, event, maxBytes)
+}
+
+// rewriteTriggerImageReusing writes the row BEFORE triggers return into
+// scratch. It stays valid until the next call with the same scratch.
+func rewriteTriggerImageReusing(scratch *[]byte, meta *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
+	out, err := rewriteTriggerImagesInto((*scratch)[:0], meta, doc, old, event, maxBytes)
 	if err == nil && len(out) > 0 && cap(out) <= 64<<10 && (len(doc) == 0 || &out[0] != &doc[0]) {
-		c.triggerScratch = out[:0]
+		*scratch = out[:0]
 	}
 	return out, err
 }

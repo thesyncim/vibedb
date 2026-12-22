@@ -3,6 +3,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
@@ -135,30 +136,34 @@ func BindConflictDefaults(action *sqlast.InsertConflictUpdate, constraints *Clus
 	return bound, nil
 }
 
+// DefaultsPerRow reports a table with a column whose DEFAULT is new for
+// every row, such as a sequence.
+func (c *ClusterTableConstraints) DefaultsPerRow() bool {
+	return c != nil && c.meta != nil && c.meta.Schema != nil &&
+		slices.ContainsFunc(c.meta.Schema.Fields, func(f schemaFieldMeta) bool { return f.defaultPerRow() })
+}
+
 // defaultPerRow reports a column whose DEFAULT is new for every row.
 func (m *tableMeta) defaultPerRow(column string) bool {
 	if m == nil || m.Schema == nil {
 		return false
 	}
 	pointer := string(appendUpdateColumnPointer(nil, column))
-	for i := range m.Schema.Fields {
-		f := &m.Schema.Fields[i]
-		if f.Path != pointer {
-			continue
-		}
-		if f.Identity != "" {
-			return true
-		}
-		if f.DefaultSQL == "" {
-			return false
-		}
-		if _, static := parseStaticDefaultLiteralJSON(f.DefaultSQL); static {
-			return false
-		}
-		all, _, err := selectDependence("SELECT "+f.DefaultSQL, 0)
-		return err != nil || all&dependsLocal != 0
+	return slices.ContainsFunc(m.Schema.Fields, func(f schemaFieldMeta) bool { return f.Path == pointer && f.defaultPerRow() })
+}
+
+func (f *schemaFieldMeta) defaultPerRow() bool {
+	if f.Identity != "" {
+		return true
 	}
-	return false
+	if f.DefaultSQL == "" {
+		return false
+	}
+	if _, static := parseStaticDefaultLiteralJSON(f.DefaultSQL); static {
+		return false
+	}
+	all, _, err := selectDependence("SELECT "+f.DefaultSQL, 0)
+	return err != nil || all&dependsLocal != 0
 }
 
 // refuseLocalPredicate refuses a cluster rule that replicas cannot evaluate

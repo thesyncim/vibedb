@@ -581,6 +581,94 @@ func applyGeneratedColumns(
 	return applyGeneratedColumnsWithRuntime(document, meta, maxDocumentBytes, rejectExplicit, nil, nil)
 }
 
+// coerceDeclaredColumns puts JSON, array and typed columns in their stored
+// spelling, refusing input their type rejects.
+func coerceDeclaredColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
+	var err error
+	if hasJSONColumns(meta) {
+		if document, err = coerceJSONColumns(document, meta, maxDocumentBytes); err != nil {
+			return nil, err
+		}
+	}
+	if hasArrayColumns(meta) {
+		if document, err = coerceArrayColumns(document, meta, maxDocumentBytes); err != nil {
+			return nil, err
+		}
+	}
+	if hasTypedColumns(meta) {
+		if document, err = coerceTypedColumns(document, meta, maxDocumentBytes); err != nil {
+			return nil, err
+		}
+	}
+	return document, nil
+}
+
+func generatedSlots(slots []genColSlot, meta *tableMeta) []genColSlot {
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if f.GeneratedExpr == "" {
+			continue
+		}
+		if key, ok := unescapeTopLevelPointerKey(f.Path); ok {
+			slots = append(slots, genColSlot{key: key, exprSQL: f.GeneratedExpr})
+		}
+	}
+	return slots
+}
+
+// markGeneratedSlots marks the slots root already has a member for, or
+// refuses the first one. It reports whether root is an object.
+func markGeneratedSlots(root vibejson.Node, slots []genColSlot, reject bool) (bool, error) {
+	iter, isObj := root.ObjectIter()
+	if !isObj {
+		return false, nil
+	}
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
+	for {
+		key, _, hasNext := iter.NextRaw()
+		if !hasNext {
+			return true, nil
+		}
+		keyBytes, clean := key.StringBytes()
+		if !clean {
+			var err error
+			if keyText, _, err = key.AppendText(keyText[:0]); err != nil {
+				return true, err
+			}
+			keyBytes = keyText
+		}
+		for j := range slots {
+			if string(keyBytes) == slots[j].key {
+				if reject {
+					return true, fmt.Errorf(
+						"%w: cannot insert a non-DEFAULT value into column %q",
+						ErrGeneratedColumnWrite, slots[j].key,
+					)
+				}
+				slots[j].present = true
+				break
+			}
+		}
+	}
+}
+
+// rejectGeneratedColumnValues refuses a row that supplies a value for a
+// GENERATED ALWAYS AS (...) STORED column.
+func rejectGeneratedColumnValues(document []byte, meta *tableMeta) error {
+	if !hasGeneratedColumns(meta) {
+		return nil
+	}
+	var slotsBuf [16]genColSlot
+	idx, poolBuf, err := buildPooledJSONIndex(document)
+	if err != nil {
+		return err
+	}
+	defer releasePooledJSONIndex(poolBuf)
+	_, err = markGeneratedSlots(idx.Root(), generatedSlots(slotsBuf[:0], meta), true)
+	return err
+}
+
 func applyGeneratedColumnsWithRuntime(
 	document []byte,
 	meta *tableMeta,
@@ -589,46 +677,15 @@ func applyGeneratedColumnsWithRuntime(
 	extMgr *ext.Manager,
 	customFuncs *wasmFuncRegistry,
 ) ([]byte, error) {
-	if hasJSONColumns(meta) {
-		var err error
-		document, err = coerceJSONColumns(document, meta, maxDocumentBytes)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if hasArrayColumns(meta) {
-		var err error
-		document, err = coerceArrayColumns(document, meta, maxDocumentBytes)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if hasTypedColumns(meta) {
-		var err error
-		document, err = coerceTypedColumns(document, meta, maxDocumentBytes)
-		if err != nil {
-			return nil, err
-		}
+	document, err := coerceDeclaredColumns(document, meta, maxDocumentBytes)
+	if err != nil {
+		return nil, err
 	}
 	if !hasGeneratedColumns(meta) {
 		return document, nil
 	}
 	var slotsBuf [16]genColSlot
-	slots := slotsBuf[:0]
-	for i := range meta.Schema.Fields {
-		f := meta.Schema.Fields[i]
-		if f.GeneratedExpr == "" {
-			continue
-		}
-		key, ok := unescapeTopLevelPointerKey(f.Path)
-		if !ok {
-			continue
-		}
-		slots = append(slots, genColSlot{
-			key:     key,
-			exprSQL: f.GeneratedExpr,
-		})
-	}
+	slots := generatedSlots(slotsBuf[:0], meta)
 	if len(slots) == 0 {
 		return document, nil
 	}
@@ -639,40 +696,12 @@ func applyGeneratedColumnsWithRuntime(
 	}
 	defer releasePooledJSONIndex(poolBuf)
 	root := idx.Root()
-	iter, isObj := root.ObjectIter()
+	isObj, err := markGeneratedSlots(root, slots, rejectExplicit)
+	if err != nil {
+		return nil, err
+	}
 	if !isObj {
 		return document, nil
-	}
-	var keyScratch [64]byte
-	keyText := keyScratch[:0]
-	for {
-		key, _, hasNext := iter.NextRaw()
-		if !hasNext {
-			break
-		}
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, textErr
-			}
-			keyBytes = keyText
-		}
-		for j := range slots {
-			if string(keyBytes) == slots[j].key {
-				if rejectExplicit {
-					return nil, fmt.Errorf(
-						"%w: cannot insert a non-DEFAULT value into column %q",
-						ErrGeneratedColumnWrite, slots[j].key,
-					)
-				}
-				slots[j].present = true
-				break
-			}
-		}
 	}
 
 	// Evaluate all generated expressions in a single SELECT against document,

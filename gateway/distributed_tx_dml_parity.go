@@ -141,6 +141,8 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 		rowDocBuf []byte
 		rowNum    int
 	)
+	rows := constraints.InsertRows(insert.Overriding,
+		driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)}, maxDocBytes, nil)
 	for cursor.Next() {
 		var raw []byte
 		if len(colKeyJSON) > 0 {
@@ -174,40 +176,9 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 				return nil, durable.ErrDocumentTooLarge
 			}
 		}
-		if constraints.HasDefaults() {
-			raw, err = constraints.ApplyDefaultsWithIdentity(raw, maxDocBytes, insert.Overriding, driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
-			if err != nil {
-				return nil, err
-			}
-		} else if constraints.HasJSONColumns() {
-			raw, err = constraints.CoerceJSONColumns(raw, maxDocBytes)
-			if err != nil {
-				return nil, err
-			}
-		}
-		doc, err := vibejson.AppendCanonicalize(nil, raw)
+		doc, err := rows.Prepare(raw, false)
 		if err != nil {
 			return nil, err
-		}
-		if len(doc) > maxDocBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-		if constraints.HasRowActions() {
-			rewritten, err := constraints.BeforeRow(doc, sqlast.TriggerInsert, maxDocBytes)
-			if err != nil {
-				return nil, err
-			}
-			doc = rewritten
-		}
-		if constraints.HasSchema() {
-			if err := constraints.ValidateSchema(doc, maxDocBytes); err != nil {
-				return nil, err
-			}
-		}
-		if constraints.HasChecks() {
-			if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
-				return nil, err
-			}
 		}
 		docs = append(docs, doc)
 		rowNum++

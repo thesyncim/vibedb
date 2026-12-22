@@ -50,8 +50,8 @@ func TestEngineParityMemoryFileCluster(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	vibedbBinary, _ := buildDevClusterBinaries(t, root)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
-	defer cancel()
+	startCtx, startCancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer startCancel()
 	address, err := loopbackport.Reserve()
 	if err != nil {
 		t.Fatal(err)
@@ -73,12 +73,16 @@ func TestEngineParityMemoryFileCluster(t *testing.T) {
 			t.Log(process.Diagnostics())
 		}
 	})
-	if err := process.WaitReady(ctx, "VibeDB development RF3 physical cluster ready:"); err != nil {
+	if err := process.WaitReady(startCtx, "VibeDB development RF3 physical cluster ready:"); err != nil {
 		t.Fatalf("startup: %v\n%s", err, process.Diagnostics())
 	}
 
 	for _, scenario := range engineParityScenarios {
 		t.Run(scenario.name, func(t *testing.T) {
+			// Each scenario has its own deadline: one that only the time the
+			// others took can exhaust would report their cost as its failure.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+			defer cancel()
 			clusterConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
 			if err != nil {
 				t.Fatal(err)
@@ -255,6 +259,73 @@ var engineParityScenarios = []engineParityScenario{
 			"pair-count":            "5",
 		},
 	},
+	{
+		name: "rowrules",
+		schema: []string{
+			`CREATE TABLE {p}rules (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 0), n INTEGER NOT NULL DEFAULT 1)`,
+			`CREATE TABLE {p}gen (id INTEGER PRIMARY KEY, qty INTEGER, doubled INTEGER GENERATED ALWAYS AS (qty * 2) STORED)`,
+			`CREATE FUNCTION {p}bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.qty := NEW.qty + 1; RETURN NEW; END; $$`,
+			`CREATE TABLE {p}bumped (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 5))`,
+			`CREATE TRIGGER {p}bump BEFORE INSERT ON {p}bumped FOR EACH ROW EXECUTE FUNCTION {p}bump()`,
+		},
+		known: map[string]string{
+			"err-check-on-drawn": "cluster autocommit reruns a refused INSERT for its exact error; the rerun draws the next sequence value, which passes. Goes away when a shard returns the refused rule",
+		},
+		script: engineParityRowRuleScript,
+		postgres: map[string]string{
+			"err-duplicate-then-check": "23505",
+			"err-check-then-duplicate": "23514",
+			"err-null-before-check":    "23502",
+			"err-check-before-key":     "23514",
+			"err-duplicate-then-null":  "23505",
+			"err-null-then-check":      "23502",
+			"err-check-then-null":      "23514",
+			"err-check-mid-batch":      "23514",
+			"rules-state":              "1",
+			"err-drawn-duplicate":      "23505",
+			"drawn-state":              "2,kept",
+			"err-check-on-drawn":       "23514",
+			"even-stored-twice":        "0",
+			"generated-state":          "1,5,10;2,7,14",
+			"err-generated-explicit":   "428C9",
+			"err-check-after-trigger":  "23514",
+			"trigger-state":            "1,6;2,8",
+		},
+	},
+}
+
+// engineParityRowRuleScript checks the order an INSERT applies its row
+// rules in: triggers, generated columns, NOT NULL, CHECK, then the key, one
+// row at a time.
+var engineParityRowRuleScript = []engineParityStatement{
+	{"rules-seed", `INSERT INTO {p}rules (id, qty, n) VALUES (1, 1, 1)`},
+	{"err-duplicate-then-check", `INSERT INTO {p}rules (id, qty) VALUES (1, 1), (2, -1)`},
+	{"err-check-then-duplicate", `INSERT INTO {p}rules (id, qty) VALUES (2, -1), (1, 1)`},
+	{"err-null-before-check", `INSERT INTO {p}rules (id, qty, n) VALUES (3, -1, NULL)`},
+	{"err-check-before-key", `INSERT INTO {p}rules (id, qty) VALUES (1, -1)`},
+	{"err-duplicate-then-null", `INSERT INTO {p}rules (id, qty, n) VALUES (1, 1, 1), (3, 1, NULL)`},
+	{"err-null-then-check", `INSERT INTO {p}rules (id, qty, n) VALUES (3, 1, NULL), (4, -1, 1)`},
+	{"err-check-then-null", `INSERT INTO {p}rules (id, qty, n) VALUES (5, -1, 1), (4, 1, NULL)`},
+	{"err-check-mid-batch", `INSERT INTO {p}rules (id, qty) VALUES (4, 2), (5, -1), (6, 3)`},
+	{"rules-state", `SELECT id FROM {p}rules ORDER BY id`},
+	{"drawn-sequence", `CREATE SEQUENCE {p}drawn_ids`},
+	{"drawn-table", `CREATE TABLE {p}drawn (id BIGINT PRIMARY KEY DEFAULT nextval('{p}drawn_ids'), note TEXT)`},
+	{"drawn-seed", `INSERT INTO {p}drawn (id, note) VALUES (2, 'kept')`},
+	{"err-drawn-duplicate", `INSERT INTO {p}drawn (note) VALUES ('a'), ('b')`},
+	{"drawn-state", `SELECT id, note::text FROM {p}drawn ORDER BY id`},
+	{"even-sequence", `CREATE SEQUENCE {p}even_ids`},
+	{"even-table", `CREATE TABLE {p}even (id BIGINT PRIMARY KEY DEFAULT nextval('{p}even_ids') CHECK (id % 2 = 0), note TEXT)`},
+	{"err-check-on-drawn", `INSERT INTO {p}even (note) VALUES ('a')`},
+	// A cluster that reran the INSERT stores its one row once.
+	{"even-stored-twice", `SELECT count(*) / 2 FROM {p}even`},
+	{"generated-insert", `INSERT INTO {p}gen (id, qty) VALUES (1, 5)`},
+	{"generated-merge", `MERGE INTO {p}gen t USING (VALUES (2, 7)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty)`},
+	{"generated-state", `SELECT id, qty, doubled FROM {p}gen ORDER BY id`},
+	{"err-generated-explicit", `INSERT INTO {p}gen (id, qty, doubled) VALUES (3, 1, 9)`},
+	{"trigger-insert", `INSERT INTO {p}bumped (id, qty) VALUES (1, 5)`},
+	{"trigger-merge", `MERGE INTO {p}bumped t USING (VALUES (2, 7)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty)`},
+	{"err-check-after-trigger", `INSERT INTO {p}bumped (id, qty) VALUES (3, 4)`},
+	{"trigger-state", `SELECT id, qty FROM {p}bumped ORDER BY id`},
 }
 
 // engineParityKeyScript checks primary-key identity and order: numbers by

@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // tryExecExtendedMutationNoReturningContext intercepts transactional
@@ -64,22 +63,18 @@ func (t *tx) tryExecExtendedMutationCore(
 	}
 	if statement.Kind() == query.DMLInsert {
 		tree := statement.Tree().Insert
-		if tree != nil && (tree.ConflictTarget != nil || len(tree.ConflictTargets) != 0) {
-			if t.isSecondaryUniqueConflictTarget(statement.SQL(), tree) {
-				res, err := t.execTxInsertUniqueConflictContext(ctx, prepared, args, returning, returned)
-				return res, true, err
-			}
+		if tree != nil && tree.HasConflictAction() && t.uniqueIndexArbitrates(statement.SQL(), tree) {
+			res, err := t.execTxInsertUniqueConflictContext(ctx, prepared, args, returning, returned)
+			return res, true, err
 		}
 	}
 	return nil, false, nil
 }
 
-// isSecondaryUniqueConflictTarget checks (using transaction or catalog metadata)
-// whether an INSERT ON CONFLICT clause targets a non-PK column set.
-func (t *tx) isSecondaryUniqueConflictTarget(source string, tree *sqlast.InsertStmt) bool {
-	if t == nil || tree == nil || (tree.ConflictTarget == nil && len(tree.ConflictTargets) == 0) {
-		return false
-	}
+// uniqueIndexArbitrates checks (using transaction or catalog metadata)
+// whether a unique index other than the primary key decides an INSERT's
+// conflicts.
+func (t *tx) uniqueIndexArbitrates(source string, tree *sqlast.InsertStmt) bool {
 	var meta *tableMeta
 	if st := t.tables[tree.Table]; st != nil && st.incarnation != nil {
 		meta = st.incarnation.meta
@@ -100,7 +95,7 @@ func (t *tx) isSecondaryUniqueConflictTarget(source string, tree *sqlast.InsertS
 		return false
 	}
 	idx, err := resolveInsertConflictTarget(source, tree, meta)
-	return err == nil && idx != nil
+	return err == nil && (idx != nil || tree.Source == nil && arbitratesEveryIndex(tree, meta))
 }
 
 // prepareTxExtendedMutation begins an extended mutation. Temporary tables
@@ -472,28 +467,14 @@ func (t *tx) execTxInsertUniqueConflictContext(
 	if err != nil {
 		return nil, err
 	}
-	if targetUniqueIdx == nil ||
+	if targetUniqueIdx == nil && (tree.Source != nil || !arbitratesEveryIndex(tree, txMeta)) ||
 		t.insertSelectStreamable(statement, prepared, state, returning, nil) {
 		// Target resolved to PK after refresh, or an INSERT ... SELECT
 		// that streams with its own arbiter: the standard tx path.
 		return t.execMutationCore(ctx, statement, args, returning, returned, prepared)
 	}
 	conflictUpdate := tree.OnConflictUpdate
-	if conflictUpdate != nil {
-		if err := validateUpsertConflictAction(
-			tableName, mutationTargetRelation(tableName, tree.Alias), txMeta, conflictUpdate,
-		); err != nil {
-			return nil, err
-		}
-		if err := validateColumnAssignmentBindings(conflictUpdate.Assignments, args); err != nil {
-			return nil, err
-		}
-		if err := statement.ValidateConflictUpdateExpressionBindings(args); err != nil {
-			return nil, err
-		}
-	}
-	compiledIdx, err := compileSingleUniqueIndex(targetUniqueIdx)
-	if err != nil {
+	if err := validateConflictAction(statement, tableName, txMeta, args); err != nil {
 		return nil, err
 	}
 	triggers, actions := txStatementTriggers(prepared, state, sqlast.TriggerInsert, conflictUpdate != nil)
@@ -612,71 +593,20 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			row++
 		}
 	} else {
-		candidates = make([]seedDocument, 0, len(tree.Rows))
-		var seenPK map[string]struct{}
-		if len(tree.Rows) > 1 {
-			seenPK = make(map[string]struct{}, len(tree.Rows))
+		inserts := valuesInsert{
+			rows:      newInsertRows(txMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
+			statement: statement, insert: tree, args: args,
+			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,
 		}
-		candidateBytes := 0
-		for i := range tree.Rows {
-			if err := contextCheckpoint(ctx); err != nil {
-				return nil, err
-			}
-			document, key, err := resolveInsertRow(
-				statement, tree, &tree.Rows[i], args,
-				txMeta, state.primary, limits, t.conn.exprEnv(&t.conn.seqSession),
-			)
-			if err == nil && state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-				key, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
-			}
-			if err != nil {
-				return nil, err
-			}
-			if actions {
-				document, err = rewriteTriggerRow(triggers.meta, document, false, limits.MaxDocumentBytes)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if err := validateDocument(
-				state.schema, document, limits.MaxDocumentBytes, &state.validationTape,
-			); err != nil {
-				return nil, err
-			}
-			if err := validateAfterBeforeRow(txMeta, document, t.conn.sqlClock()); err != nil {
-				return nil, err
-			}
-			if _, dupPK := seenPK[key]; dupPK {
-				return nil, fmt.Errorf("%w: %q appears twice in one VALUES batch", ErrDuplicatePrimaryKey, key)
-			}
-			if seenPK != nil {
-				seenPK[key] = struct{}{}
-			}
-			if len(key) > limits.MaxBatchBytes-candidateBytes ||
-				len(document) > limits.MaxBatchBytes-candidateBytes-len(key) {
-				return nil, fmt.Errorf(
-					"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
-					limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-				)
-			}
-			candidateBytes += len(key) + len(document)
-			candidates = append(candidates, seedDocument{key: key, document: document})
+		if state.incarnation != nil {
+			inserts.primaries = state.incarnation.primaries
+		}
+		if candidates, err = inserts.conflictCandidates(ctx, targetUniqueIdx, limits); err != nil {
+			return nil, err
 		}
 	}
 	if err := t.conn.routeInsertSeeds(tableName, candidates); err != nil {
 		return nil, err
-	}
-
-	// Determine whether compiledIdx is physically indexed in state.snapshot.
-	snapHasIdx := false
-	if state.snapshot != nil && !state.truncated &&
-		(state.incarnation == nil || !state.incarnation.isColumnar()) {
-		for _, info := range state.snapshot.AppendIndexes(nil) {
-			if info.Name == compiledIdx.name {
-				snapHasIdx = true
-				break
-			}
-		}
 	}
 
 	clear(t.staged)
@@ -686,102 +616,31 @@ func (t *tx) execTxInsertUniqueConflictContext(
 		t.staged = staged[:0]
 	}()
 
-	var workspace durable.IndexWorkspace
-	defer workspace.Release()
-	var masks []store.Mask
-	var tupleBuf [128]byte
-	var tupleArena []byte
-	var seenUnique map[string]struct{}
-	if len(candidates) > 1 {
-		seenUnique = make(map[string]struct{}, len(candidates))
+	rows := newTxConflictRows(t, state)
+	defer rows.workspace.Release()
+	conflicts := insertConflicts{
+		conn: t.conn, statement: statement, args: args, table: tableName,
+		schema: state.schema, meta: txMeta, limits: limits, arbiter: targetUniqueIdx, rowActions: actions, rows: rows,
+		key: func(document []byte) (string, error) { return txTableDocumentKey(state, document, limits.MaxKeyBytes) },
 	}
-	scratch := t.conn.pointRaw[:0]
-	defer func() { t.conn.pointRaw = scratch[:0] }()
-
-	for i := range candidates {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		cand := candidates[i]
-		tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], cand.document, compiledIdx)
-		if tupleErr != nil {
-			return nil, tupleErr
-		}
-		if present && seenUnique != nil {
-			if _, dup := seenUnique[string(tuple)]; dup {
-				if tree.OnConflictDoNothing {
-					continue
-				}
-				return nil, fmt.Errorf(
-					"%w: ON CONFLICT DO UPDATE command cannot affect row a second time on unique index %q",
-					ErrUpsertCardinality, targetUniqueIdx.Name,
-				)
-			}
-			start := len(tupleArena)
-			tupleArena = append(tupleArena, tuple...)
-			seenUnique[byteview.String(tupleArena[start:len(tupleArena):len(tupleArena)])] = struct{}{}
-		}
-
-		var (
-			existingKey string
-			found       bool
-		)
-		if present {
-			existingKey, scratch, found, err = findUniqueConflictRowInTxLocked(
-				ctx, state, compiledIdx, cand.document, tuple, snapHasIdx,
-				&workspace, &masks, scratch[:0], limits.MaxKeyBytes,
-			)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		if found {
-			if tree.OnConflictDoNothing {
-				continue
-			}
-			var extractKey func([]byte) (string, error)
-			if !isSyntheticRowID(state.primaryKey) {
-				extractKey = func(doc []byte) (string, error) {
-					return txTableDocumentKey(state, doc, limits.MaxKeyBytes)
-				}
-			}
-			finalDoc, matched, matErr := t.conn.resolveConflictUpdateDocument(
-				statement, tableName, existingKey, scratch, cand.document, args,
-				state.schema, txMeta, limits, &state.validationTape, extractKey,
-				actions,
-			)
-			if matErr != nil {
-				return nil, matErr
-			}
-			if !matched {
-				continue
-			}
-			if actions && triggers.afterRows {
-				if err := images.addEvent(scratch, sqlast.TriggerUpdate, limits.MaxBatchBytes); err != nil {
-					return nil, err
-				}
-			}
-			staged = append(staged, stagedTxMutation{key: existingKey, document: finalDoc})
-			continue
-		}
-
-		// Non-conflicting on target unique index: PK conflict is NOT arbitrated
-		// by this conflict target and must fail with ErrDuplicatePrimaryKey.
-		var pkExists bool
-		scratch, pkExists, err = state.appendRaw(scratch[:0], cand.key)
-		if err != nil {
-			return nil, err
-		}
-		if pkExists {
-			return nil, fmt.Errorf("%w: %q already exists", ErrDuplicatePrimaryKey, cand.key)
+	err = conflicts.resolve(ctx, candidates, func(key string, before, after []byte) error {
+		if after == nil {
+			return nil
 		}
 		if actions && triggers.afterRows {
-			if err := images.addEvent(nil, sqlast.TriggerInsert, limits.MaxBatchBytes); err != nil {
-				return nil, err
+			event := sqlast.TriggerInsert
+			if before != nil {
+				event = sqlast.TriggerUpdate
+			}
+			if err := images.addEvent(before, event, limits.MaxBatchBytes); err != nil {
+				return err
 			}
 		}
-		staged = append(staged, stagedTxMutation{key: cand.key, document: cand.document})
+		staged = append(staged, stagedTxMutation{key: key, document: after})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return t.commitTxExtendedStagedTail(ctx, prepared, tableName, state, staged, returning, returned, nil, triggersIf(actions, &triggers), &images)
