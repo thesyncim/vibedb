@@ -112,7 +112,7 @@ func (s *DistributedTxSession) execInsertRows(
 	if len(w.docs) == 0 {
 		return driver.Result{}, nil, w.refused
 	}
-	if err := w.open(s, snap, table, pkPointers, globalIndexes); err != nil {
+	if err := w.open(s, snap, table, pkPointers, globalIndexes, constraints.ReadsClock()); err != nil {
 		return driver.Result{}, nil, err
 	}
 	plain := !insert.HasConflictAction()
