@@ -270,6 +270,12 @@ func (batch AppliedBatch) Entry(index int) (raftmodel.NormalApply, bool) {
 	return batch.normal.Entry(index)
 }
 
+// Refusal returns the optional advisory MutationRefusal bytes recorded for
+// entry index during apply.
+func (batch AppliedBatch) Refusal(index int) ([]byte, bool) {
+	return batch.normal.Refusal(index)
+}
+
 // FinalPublication returns the sole reader-visible publication for the range.
 // Its ConfState is borrowed and immutable.
 func (batch AppliedBatch) FinalPublication() raftmodel.Publication {

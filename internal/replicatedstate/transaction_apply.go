@@ -1266,6 +1266,12 @@ func (m *Machine) planSingleTargetApply(
 			plan.command.relations = spans
 			plan.command.dataChainDigest = digest
 			affectedRows = rows
+		} else if scratch != nil && scratch.hasRefusal {
+			plan.command.refusalDetail = scratch.refusal
+			plan.command.hasRefusalDetail = true
+		} else if scratch == nil && m.hasLastRefusal {
+			plan.command.refusalDetail = m.lastRefusal
+			plan.command.hasRefusalDetail = true
 		}
 	}
 	durableControl := TransactionControl{

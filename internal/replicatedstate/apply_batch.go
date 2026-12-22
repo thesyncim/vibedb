@@ -33,6 +33,7 @@ type normalBatchWorkspace struct {
 	controlScopes  []distributedtxn.IntentScope
 	state          []byte
 	completion     []byte
+	refusalBuf     [MaxMutationRefusalBytes]byte
 	keys           []finalMutation
 }
 
@@ -594,6 +595,11 @@ func (m *Machine) applyNormalBatch(
 					batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
 				}
 				break
+			}
+		}
+		if completions != nil && plan.hasRefusalDetail && ResultDataRefusal(plan.resultCode) {
+			if encoded, encErr := AppendMutationRefusal(batch.refusalBuf[:0], plan.refusalDetail); encErr == nil {
+				_ = completions.StoreRefusal(planned, encoded)
 			}
 		}
 		batch.system.commit(systemMark)

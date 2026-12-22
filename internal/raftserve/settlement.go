@@ -61,6 +61,9 @@ type settlementWorkspace struct {
 	entryTable       [settlementIndexSlots]settlementIndexSlot
 	attemptTableUsed [raftmodel.MaxNormalApplyBatchEntries]uint16
 	entryTableUsed   [raftmodel.MaxNormalApplyBatchEntries]uint16
+	refusals         [raftmodel.MaxNormalApplyBatchEntries][raftmodel.MaxNormalApplyRefusalBytes]byte
+	refusalLens      [raftmodel.MaxNormalApplyBatchEntries]uint8
+	refusalCount     int
 }
 
 type appliedBatchView interface {
@@ -71,6 +74,7 @@ type appliedBatchView interface {
 	FirstIndex() uint64
 	LastIndex() uint64
 	Entry(int) (raftmodel.NormalApply, bool)
+	Refusal(int) ([]byte, bool)
 	FinalPublication() raftmodel.Publication
 	LookupCompletionInto(int, []byte) (replicatedstate.CompletionLookup, bool, error)
 	BeginCompletionLookup(*raftmember.AppliedBatchCompletionWorkspace) error
@@ -149,6 +153,10 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 		}
 		// Clear borrowed tenant/executionPin slices so batch buffers are never retained.
 		clear(work.identities[:lookupCount])
+		if work.refusalCount != 0 {
+			clear(work.refusalLens[:lookupCount])
+			work.refusalCount = 0
+		}
 	}()
 	registry.mu.Lock()
 	if registry.closed {
@@ -223,6 +231,14 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 	commitErr := commitSettlementLocked(
 		registry, batch.Group(), &work.attempts, attemptCount, &work.entries, entryCount,
 	)
+	if commitErr == nil && work.refusalCount != 0 {
+		for index := 0; index < lookupCount; index++ {
+			if n := work.refusalLens[index]; n != 0 {
+				stagedEntry := &work.entries[work.lookups[index].entry]
+				registry.storeRefusalLocked(stagedEntry.entry, stagedEntry.entryGeneration, work.refusals[index][:n])
+			}
+		}
+	}
 	if commitErr != nil && registry.failure == nil {
 		rollbackErr := rollbackSettlementLocked(
 			registry, &work.attempts, attemptCount, &work.entries, entryCount,
@@ -423,6 +439,13 @@ func lookupSettlementBatch[Batch appliedBatchView](
 		lookup, outcome, resultErr := settlementLookup(
 			batch, &registry.settlementLookup, int(item.offset), dst, identity,
 		)
+		if resultErr == nil && outcome == OutcomeCompletion {
+			if ref, ok := batch.Refusal(int(item.offset)); ok && len(ref) > 0 && len(ref) <= raftmodel.MaxNormalApplyRefusalBytes {
+				copy(work.refusals[index][:len(ref)], ref)
+				work.refusalLens[index] = uint8(len(ref))
+				work.refusalCount++
+			}
+		}
 		if resultErr == nil && len(lookup.Bytes) != 0 &&
 			(len(dst) != 0 || cap(dst) == 0 || &lookup.Bytes[0] != &dst[:cap(dst)][0]) {
 			resultErr = ErrSettlementResult

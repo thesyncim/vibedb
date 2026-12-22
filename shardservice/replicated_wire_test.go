@@ -859,7 +859,7 @@ func TestReplicatedProposalResponseBoundCarriesTransactionCompletion(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := replicatedResponseFixedBodyBytes + replicatedstate.MaxCompletionEnvelopeBytes; maximum != want {
+	if want := replicatedResponseFixedBodyBytes + replicatedstate.MaxCompletionEnvelopeBytes + replicatedstate.MaxMutationRefusalBytes; maximum != want {
 		t.Fatalf("proposal response bound = %d, want %d", maximum, want)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -69,6 +70,8 @@ const durableSQLAbortDiagnosticTableEnvironment = "VIBEDB_RF3_DIAGNOSTIC_ABORT_T
 // and transaction-control conflicts from permanent row precondition failures.
 type DurableSQLAbortError struct {
 	ResultCode uint32
+	Refusal    replicatedstate.MutationRefusal
+	HasRefusal bool
 }
 
 func (err *DurableSQLAbortError) Error() string {
@@ -93,8 +96,22 @@ func DurableSQLAbortResultCode(err error) (uint32, bool) {
 	return abort.ResultCode, true
 }
 
+// DurableSQLAbortRefusal returns the advisory replica MutationRefusal carried
+// by an abort error, if present.
+func DurableSQLAbortRefusal(err error) (replicatedstate.MutationRefusal, bool) {
+	var abort *DurableSQLAbortError
+	if !errors.As(err, &abort) || abort == nil || !abort.HasRefusal {
+		return replicatedstate.MutationRefusal{}, false
+	}
+	return abort.Refusal, true
+}
+
 func durableSQLAborted(resultCode uint32) error {
 	return &DurableSQLAbortError{ResultCode: resultCode}
+}
+
+func durableSQLAbortedWithRefusal(resultCode uint32, refusal replicatedstate.MutationRefusal, hasRefusal bool) error {
+	return &DurableSQLAbortError{ResultCode: resultCode, Refusal: refusal, HasRefusal: hasRefusal}
 }
 
 // DurableSQLExecutionMode fixes the consensus protocol for one durable issuer
@@ -356,7 +373,7 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		if directErr != nil {
 			if errors.Is(directErr, ErrReplicatedTransactionConflict) {
 				return direct.DurableSQLRequestResult, fmt.Errorf(
-					"gateway: direct SQL execution: %w", durableSQLAborted(direct.resultCode),
+					"gateway: direct SQL execution: %w", durableSQLAbortedWithRefusal(direct.resultCode, direct.refusal, direct.hasRefusal),
 				)
 			}
 			return DurableSQLRequestResult{}, fmt.Errorf("gateway: direct SQL execution: %w", directErr)
@@ -444,6 +461,8 @@ type directSQLRequestResult struct {
 	DurableSQLRequestResult
 	duplicate  bool
 	resultCode uint32
+	refusal    replicatedstate.MutationRefusal
+	hasRefusal bool
 }
 
 func (executor *DurableSQLRequestExecutor) executeDirect(
@@ -492,6 +511,7 @@ func (executor *DurableSQLRequestExecutor) executeDirect(
 			},
 		},
 		duplicate: direct.Duplicate, resultCode: direct.ResultCode,
+		refusal: direct.Refusal, hasRefusal: direct.HasRefusal,
 	}
 	if executor.planner != nil {
 		executor.planner.metrics.observeRoute(distribution.RouteTargeted, 1, ScatterNone)
@@ -682,7 +702,7 @@ func (executor *DurableSQLRequestExecutor) ReplayRequestWithTenant(
 		executor.observeMutationPressure(lease.snapshot, targets)
 	}
 	if errors.Is(directErr, ErrReplicatedTransactionConflict) {
-		return direct.DurableSQLRequestResult, true, durableSQLAborted(direct.resultCode)
+		return direct.DurableSQLRequestResult, true, durableSQLAbortedWithRefusal(direct.resultCode, direct.refusal, direct.hasRefusal)
 	}
 	return direct.DurableSQLRequestResult, true, directErr
 }

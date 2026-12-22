@@ -33,7 +33,17 @@ const (
 	maxRegistryShards     = 64
 	minShardedGroups      = 16
 	minIdentitiesPerShard = 32
+	// maxRegistryRefusalSlots bounds the per-shard advisory MutationRefusal
+	// sidecar slab without inflating entryRecord, attemptRecord, or waiterRecord.
+	maxRegistryRefusalSlots = 64
 )
+
+type refusalSidecarSlot struct {
+	entry      uint32
+	generation uint64
+	length     uint8
+	data       [raftmodel.MaxNormalApplyRefusalBytes]byte
+}
 
 const noIndex = ^uint32(0)
 
@@ -263,6 +273,9 @@ type Registry struct {
 	settlementScratch []byte
 	settlementWork    *settlementWorkspace
 	settlementLookup  raftmember.AppliedBatchCompletionWorkspace
+
+	refusalSlots [maxRegistryRefusalSlots]refusalSidecarSlot
+	refusalCount int
 
 	freeEntry   uint32
 	freeAttempt uint32
@@ -2325,6 +2338,7 @@ func (registry *Registry) removeEntryLocked(index uint32) bool {
 	clear(registry.completionSlot(index)[:entry.completionLen])
 	registry.stats.RetainedCompletionBytes -= int(entry.completionLen)
 	generation := entry.generation
+	registry.clearRefusalLocked(index, generation)
 	*entry = entryRecord{
 		generation: generation, freeOrGroupNext: registry.freeEntry,
 		groupPrevious: noIndex,
@@ -2792,36 +2806,108 @@ func (registry *Registry) pollWaiterLocked(
 func (waiter Waiter) TakeCompletionInto(
 	dst []byte,
 ) ([]byte, Outcome, error) {
+	dst, _, outcome, err := waiter.TakeCompletionIntoWithRefusal(dst, nil)
+	return dst, outcome, err
+}
+
+// TakeCompletionIntoWithRefusal is TakeCompletionInto plus optional copy of the
+// advisory MutationRefusal bytes recorded for the entry at apply time.
+func (waiter Waiter) TakeCompletionIntoWithRefusal(
+	dst []byte,
+	refusalDst []byte,
+) ([]byte, []byte, Outcome, error) {
 	registry := waiter.registry
 	if registry == nil {
-		return dst, Outcome{}, ErrWaiterClosed
+		return dst, refusalDst, Outcome{}, ErrWaiterClosed
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	outcome, ready, err := registry.pollWaiterLocked(waiter)
 	if err != nil {
-		return dst, Outcome{}, err
+		return dst, refusalDst, Outcome{}, err
 	}
 	record := &registry.waiters[waiter.index]
 	if record.blocking {
-		return dst, Outcome{}, ErrWaiterBusy
+		return dst, refusalDst, Outcome{}, ErrWaiterBusy
 	}
 	if !ready {
-		return dst, Outcome{}, ErrWaiterPending
+		return dst, refusalDst, Outcome{}, ErrWaiterPending
 	}
 	if outcome.CompletionBytes > cap(dst)-len(dst) {
-		return dst, outcome, ErrCompletionDestinationSmall
+		return dst, refusalDst, outcome, ErrCompletionDestinationSmall
 	}
 	attempt := &registry.attempts[record.attempt]
 	if attempt.hasFlag(attemptHasCompletion) {
 		entry := &registry.entries[attempt.entry]
 		slot := registry.completionSlot(attempt.entry)
 		dst = append(dst, slot[:entry.completionLen]...)
+		if refusalDst != nil && registry.refusalCount != 0 {
+			refusalDst = registry.loadRefusalLocked(attempt.entry, entry.generation, refusalDst)
+		}
 	}
 	if !registry.releaseWaiterLocked(waiter.index) {
-		return dst, Outcome{}, registry.failure
+		return dst, refusalDst, Outcome{}, registry.failure
 	}
-	return dst, outcome, nil
+	return dst, refusalDst, outcome, nil
+}
+
+func (registry *Registry) storeRefusalLocked(entry uint32, generation uint64, data []byte) {
+	if len(data) == 0 || len(data) > raftmodel.MaxNormalApplyRefusalBytes {
+		return
+	}
+	free := -1
+	for i := range registry.refusalSlots {
+		slot := &registry.refusalSlots[i]
+		if slot.length == 0 {
+			if free < 0 {
+				free = i
+			}
+			continue
+		}
+		if slot.entry == entry && slot.generation == generation {
+			copy(slot.data[:len(data)], data)
+			slot.length = uint8(len(data))
+			return
+		}
+	}
+	if free < 0 {
+		return
+	}
+	slot := &registry.refusalSlots[free]
+	slot.entry = entry
+	slot.generation = generation
+	slot.length = uint8(len(data))
+	copy(slot.data[:len(data)], data)
+	registry.refusalCount++
+}
+
+func (registry *Registry) loadRefusalLocked(entry uint32, generation uint64, dst []byte) []byte {
+	for i := range registry.refusalSlots {
+		slot := &registry.refusalSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			if cap(dst)-len(dst) >= int(slot.length) {
+				dst = append(dst, slot.data[:slot.length]...)
+			}
+			return dst
+		}
+	}
+	return dst
+}
+
+func (registry *Registry) clearRefusalLocked(entry uint32, generation uint64) {
+	if registry.refusalCount == 0 {
+		return
+	}
+	for i := range registry.refusalSlots {
+		slot := &registry.refusalSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			slot.length = 0
+			slot.entry = 0
+			slot.generation = 0
+			registry.refusalCount--
+			return
+		}
+	}
 }
 
 // Cancel releases only this waiter's ownership. It never removes or blocks a

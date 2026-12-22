@@ -76,6 +76,9 @@ const (
 	// MaxNormalApplyCompletionBytes bounds the ephemeral singleton settlement
 	// result. Large retained results continue to use the durable lookup path.
 	MaxNormalApplyCompletionBytes = 4 << 10
+	// MaxNormalApplyRefusalBytes bounds one advisory MutationRefusal frame
+	// carried alongside a refused normal apply entry.
+	MaxNormalApplyRefusalBytes = 144
 )
 
 // NormalApply is one borrowed normal-entry input to NormalBatchStateMachine.
@@ -101,9 +104,13 @@ type NormalApplyBatchWorkspace struct {
 // reused by one serialized Ready lane and therefore does not scale with group
 // count.
 type NormalApplyBatchCompletions struct {
-	arena   []byte
-	offsets [MaxNormalApplyBatchEntries]uint32
-	lengths [MaxNormalApplyBatchEntries]uint16
+	arena          []byte
+	offsets        [MaxNormalApplyBatchEntries]uint32
+	lengths        [MaxNormalApplyBatchEntries]uint16
+	refusalArena   []byte
+	refusalOffsets [MaxNormalApplyBatchEntries]uint32
+	refusalLengths [MaxNormalApplyBatchEntries]uint8
+	refusalCount   int
 }
 
 // Reset clears every result while retaining at most the fixed aggregate bound.
@@ -115,6 +122,43 @@ func (completions *NormalApplyBatchCompletions) Reset() {
 	completions.arena = completions.arena[:0]
 	clear(completions.offsets[:])
 	clear(completions.lengths[:])
+	if completions.refusalCount != 0 {
+		clear(completions.refusalArena)
+		completions.refusalArena = completions.refusalArena[:0]
+		clear(completions.refusalOffsets[:])
+		clear(completions.refusalLengths[:])
+		completions.refusalCount = 0
+	}
+}
+
+// StoreRefusal copies one advisory MutationRefusal frame for index into
+// caller-owned storage allocated lazily on the first refusal.
+func (completions *NormalApplyBatchCompletions) StoreRefusal(index int, refusal []byte) error {
+	if completions == nil || index < 0 || index >= MaxNormalApplyBatchEntries ||
+		len(refusal) == 0 || len(refusal) > MaxNormalApplyRefusalBytes ||
+		completions.refusalLengths[index] != 0 ||
+		len(completions.refusalArena) > MaxNormalApplyBatchEntries*MaxNormalApplyRefusalBytes-len(refusal) {
+		return fmt.Errorf("raftmodel: invalid normal batch refusal")
+	}
+	completions.refusalOffsets[index] = uint32(len(completions.refusalArena))
+	completions.refusalLengths[index] = uint8(len(refusal))
+	completions.refusalArena = append(completions.refusalArena, refusal...)
+	completions.refusalCount++
+	return nil
+}
+
+// Refusal returns the optional advisory MutationRefusal bytes for index.
+func (completions *NormalApplyBatchCompletions) Refusal(index int) ([]byte, bool) {
+	if completions == nil || completions.refusalCount == 0 ||
+		index < 0 || index >= MaxNormalApplyBatchEntries {
+		return nil, false
+	}
+	length := int(completions.refusalLengths[index])
+	offset := int(completions.refusalOffsets[index])
+	if length == 0 || offset < 0 || offset > len(completions.refusalArena)-length {
+		return nil, false
+	}
+	return completions.refusalArena[offset : offset+length : offset+length], true
 }
 
 // Store copies one nonempty original result into bounded caller-owned storage.
@@ -171,6 +215,15 @@ func (batch AppliedNormalBatch) Completion(index int) ([]byte, bool) {
 		return batch.completion, true
 	}
 	return nil, false
+}
+
+// Refusal returns the optional advisory MutationRefusal bytes recorded for
+// entry index during apply.
+func (batch AppliedNormalBatch) Refusal(index int) ([]byte, bool) {
+	if batch.completions == nil {
+		return nil, false
+	}
+	return batch.completions.Refusal(index)
 }
 
 // HasCompletionForEveryCommand reports whether settlement can consume this
