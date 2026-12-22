@@ -20,7 +20,7 @@ var (
 const durableSQLWideLoweringMaxAllocations = 1024
 
 const (
-	durableSQLMultiRowInsert64MaxAllocations = 190
+	durableSQLMultiRowInsert64MaxAllocations = 30
 	durableSQLFiniteDelete64MaxAllocations   = 215
 	durableSQLSingleUpdateMaxAllocations     = 28
 )

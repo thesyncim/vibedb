@@ -132,7 +132,21 @@ func (s *Snapshot) parseSQL(ctx context.Context, parser *sqlast.Parser, parsed *
 // bounds read the values the shards compare. params is as in
 // [sqlast.CoerceUnknownLiterals].
 func (r gatewayColumnResolver) bindTypes(ctx context.Context, parsed *sqlast.Statement, params []sqlast.SQLType) error {
-	return sqlast.BindStatementTypes(parsed, r, params, transactionTime(ctx))
+	var columns sqlast.ColumnTypeResolver
+	if r.session == nil {
+		columns = (*snapshotColumns)(r.snapshot)
+	} else {
+		columns = r
+	}
+	return sqlast.BindStatementTypes(parsed, columns, params, transactionTime(ctx))
+}
+
+// snapshotColumns resolves columns without a session. Being a pointer, it
+// costs no allocation per statement.
+type snapshotColumns Snapshot
+
+func (s *snapshotColumns) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	return gatewayColumnResolver{snapshot: (*Snapshot)(s)}.ResolveColumnType(table, segments)
 }
 
 // transactionTime is the instant 'now' and 'today' name in a statement.

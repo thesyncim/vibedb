@@ -43,11 +43,12 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 118 non-test Go files that import `unsafe`:
+The root module contains 119 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
 gateway/catalog.go
+gateway/distributed_insert_buffer.go
 gateway/index_metadata.go
 gateway/live_graph.go
 gateway/live_graph_lanes.go

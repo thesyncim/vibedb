@@ -12,7 +12,6 @@ import (
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 
-	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -45,8 +44,10 @@ type compiledStmtPool struct {
 	pool       sync.Pool
 }
 
+// checkQuery selects the row when predicate is false. It projects the row, not
+// a constant: a statement with a computed column has no cached plan.
 func checkQuery(predicate string) string {
-	return "SELECT 1 FROM _check WHERE NOT (" + predicate + ")"
+	return "SELECT * FROM _check WHERE NOT (" + predicate + ")"
 }
 
 func initCompiledStmtPool(p *compiledStmtPool, sql string, columns sqlast.ColumnTypeResolver) {
@@ -121,6 +122,11 @@ type compiledTableConstraints struct {
 	genCache atomic.Pointer[compiledGenEvalCache]
 	// readsClock says a CHECK or predicate trigger reads the clock.
 	readsClock bool
+	// completes says an INSERT may change the row it was given: a default,
+	// a type input rule or a generated column applies.
+	completes bool
+	// triggers says row or statement trigger programs run.
+	triggers bool
 }
 
 func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
@@ -221,6 +227,9 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			}
 		}
 	}
+	cc.completes = len(cc.defaults) != 0 || len(cc.typed) != 0 ||
+		hasGeneratedColumns(meta) || hasJSONColumns(meta) || hasArrayColumns(meta)
+	cc.triggers = hasTriggerActions(meta)
 	return cc
 }
 
@@ -404,12 +413,7 @@ func applyColumnDefaultsAndIdentity(
 	if err != nil {
 		return nil, err
 	}
-	var extMgr *ext.Manager
-	var customFuncs *wasmFuncRegistry
-	if css, ok := env.Sequences.(*connSeqSession); ok && css.db != nil {
-		extMgr = css.db.extensions
-		customFuncs = css.db.wasmFuncs
-	}
+	extMgr, customFuncs := env.runtime()
 	return applyGeneratedColumnsWithRuntime(doc, meta, maxDocumentBytes, true, extMgr, customFuncs)
 }
 

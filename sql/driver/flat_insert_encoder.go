@@ -31,22 +31,12 @@ func (e *FlatInsertEncoder) BindExpressions(src string, env ExprEnv) {
 
 // PrepareFlatInsertEncoder uses the target schema to interpret SQL literals
 // for declared JSON and JSONB columns.
-func (c *ClusterTableConstraints) PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (*FlatInsertEncoder, error) {
-	encoder, err := PrepareFlatInsertEncoder(insert)
-	if err == nil && c.HasJSONColumns() {
-		encoder.meta = c.meta
-	}
-	return encoder, err
-}
-
-// PrepareFlatInsertEncoder prepares an encoder without target column types.
-func PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (*FlatInsertEncoder, error) {
+func (c *ClusterTableConstraints) PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (FlatInsertEncoder, error) {
 	if insert == nil || len(insert.Columns) == 0 || insert.Source != nil {
-		return nil, errors.New("vibedb: expected flat INSERT VALUES")
+		return FlatInsertEncoder{}, errors.New("vibedb: expected flat INSERT VALUES")
 	}
 	var layout query.InsertFlatLayout
-	encoder := NewFlatInsertEncoder(&layout, insert, nil)
-	return &encoder, nil
+	return NewFlatInsertEncoder(&layout, insert, c), nil
 }
 
 // NewFlatInsertEncoder borrows the parsed fields and the layout until the
