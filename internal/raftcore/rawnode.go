@@ -38,7 +38,12 @@ type RawNode struct {
 
 	// Mutable fields.
 	prevSoftSt     *SoftState
-	prevHardSt     *pb.HardState
+	prevTerm       uint64
+	prevVote       uint64
+	prevCommit     uint64
+	hardStateSlots [2]hardStateSlab
+	hardStateIdx   uint8
+	lastReadyMsgs  []*pb.Message
 	stepsOnAdvance []*pb.Message
 	proposeBox     proposeSlot
 	appendRespBox  msgSlab
@@ -55,14 +60,33 @@ type RawNode struct {
 func NewRawNode(config *Config) (*RawNode, error) {
 	r := newRaft(config)
 	r.recycle = config.AsyncStorageWrites
+	r.raftLog.unstable.syncReuse = !config.AsyncStorageWrites && !StateTraceDeployed
 	rn := &RawNode{
 		raft: r,
 	}
 	rn.asyncStorageWrites = config.AsyncStorageWrites
 	ss := r.softState()
 	rn.prevSoftSt = &ss
-	rn.prevHardSt = r.hardState()
+	rn.prevTerm = r.Term
+	rn.prevVote = r.Vote
+	rn.prevCommit = r.raftLog.committed
 	return rn, nil
+}
+
+func (rn *RawNode) nextHardState(r *raft) *pb.HardState {
+	if rn.asyncStorageWrites || StateTraceDeployed {
+		return r.hardState()
+	}
+	s := &rn.hardStateSlots[rn.hardStateIdx&1]
+	s.term = r.Term
+	s.vote = r.Vote
+	s.commit = r.raftLog.committed
+	s.hs = pb.HardState{
+		Term:   &s.term,
+		Vote:   &s.vote,
+		Commit: &s.commit,
+	}
+	return &s.hs
 }
 
 // Tick advances the internal logical clock by a single tick.
@@ -159,8 +183,8 @@ func (rn *RawNode) readyWithoutAccept() Ready {
 		escapingSoftSt := softSt
 		rd.SoftState = &escapingSoftSt
 	}
-	if r.Term != rn.prevHardSt.GetTerm() || r.Vote != rn.prevHardSt.GetVote() || r.raftLog.committed != rn.prevHardSt.GetCommit() {
-		rd.HardState = r.hardState()
+	if r.Term != rn.prevTerm || r.Vote != rn.prevVote || r.raftLog.committed != rn.prevCommit {
+		rd.HardState = rn.nextHardState(r)
 	}
 	if r.raftLog.hasNextUnstableSnapshot() {
 		rd.Snapshot = r.raftLog.nextUnstableSnapshot()
@@ -168,7 +192,7 @@ func (rn *RawNode) readyWithoutAccept() Ready {
 	if len(r.readStates) != 0 {
 		rd.ReadStates = r.readStates
 	}
-	rd.MustSync = len(rd.Entries) != 0 || r.Vote != rn.prevHardSt.GetVote() || r.Term != rn.prevHardSt.GetTerm()
+	rd.MustSync = len(rd.Entries) != 0 || r.Vote != rn.prevVote || r.Term != rn.prevTerm
 
 	if rn.asyncStorageWrites {
 		// If async storage writes are enabled, enqueue messages to
@@ -326,7 +350,10 @@ func (rn *RawNode) acceptReady(rd Ready) {
 		rn.prevSoftSt = rd.SoftState
 	}
 	if !IsEmptyHardState(rd.HardState) {
-		rn.prevHardSt = rd.HardState
+		rn.prevTerm = rd.GetTerm()
+		rn.prevVote = rd.GetVote()
+		rn.prevCommit = rd.GetCommit()
+		rn.hardStateIdx ^= 1
 	}
 	if len(rd.ReadStates) != 0 {
 		rn.raft.readStates = nil
@@ -351,6 +378,7 @@ func (rn *RawNode) acceptReady(rd Ready) {
 	}
 	rn.raft.msgs = nil
 	if !rn.asyncStorageWrites {
+		rn.lastReadyMsgs = rd.Messages
 		clear(rn.raft.msgsAfterAppend)
 		rn.raft.msgsAfterAppend = rn.raft.msgsAfterAppend[:0]
 	} else {
@@ -380,7 +408,7 @@ func (rn *RawNode) HasReady() bool {
 	if softSt := r.softState(); softSt != *rn.prevSoftSt {
 		return true
 	}
-	if r.Term != rn.prevHardSt.GetTerm() || r.Vote != rn.prevHardSt.GetVote() || r.raftLog.committed != rn.prevHardSt.GetCommit() {
+	if r.Term != rn.prevTerm || r.Vote != rn.prevVote || r.raftLog.committed != rn.prevCommit {
 		return true
 	}
 	if r.raftLog.hasNextUnstableSnapshot() {
@@ -422,6 +450,21 @@ func (rn *RawNode) Advance(_ Ready) {
 		rn.stepsOnAdvance[i] = nil
 	}
 	rn.stepsOnAdvance = rn.stepsOnAdvance[:0]
+	if msgs := rn.lastReadyMsgs; msgs != nil {
+		if rn.raft.syncMsgBusy != 0 {
+			for _, m := range msgs {
+				rn.raft.releaseSyncMsg(m)
+			}
+		}
+		if rn.raft.msgs == nil && cap(msgs) <= 8 {
+			clear(msgs)
+			rn.raft.msgs = msgs[:0]
+		}
+		rn.lastReadyMsgs = nil
+	}
+	if rn.raft.raftLog.unstable.syncReuse {
+		rn.raft.raftLog.unstable.releaseSyncBase()
+	}
 }
 
 // Status returns the current status of the given group. This allocates, see
@@ -436,6 +479,17 @@ func (rn *RawNode) Status() Status {
 func (rn *RawNode) BasicStatus() BasicStatus {
 	return getBasicStatus(rn.raft)
 }
+
+// TermAndState returns the current term and Raft role without allocating.
+func (rn *RawNode) TermAndState() (uint64, StateType) {
+	return rn.raft.Term, rn.raft.state
+}
+
+// Term returns the current Raft term without allocating.
+func (rn *RawNode) Term() uint64 { return rn.raft.Term }
+
+// CommitIndex returns the current Raft commit index without allocating.
+func (rn *RawNode) CommitIndex() uint64 { return rn.raft.raftLog.committed }
 
 // ProgressType indicates the type of replica a Progress corresponds to.
 type ProgressType = upstream.ProgressType

@@ -55,6 +55,17 @@ type entrySlab struct {
 	typ   pb.EntryType
 }
 
+// entryInlineSlab co-locates entry metadata and small payloads (<= 64 bytes)
+// in one allocation. Pointer-free fields sit after entry so GC scanning stops
+// at the end of pb.Entry's pointer fields.
+type entryInlineSlab struct {
+	entry pb.Entry
+	term  uint64
+	index uint64
+	typ   pb.EntryType
+	data  [64]byte
+}
+
 type hardStateSlab struct {
 	hs     pb.HardState
 	term   uint64
@@ -72,6 +83,24 @@ type proposeSlot struct {
 func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
 	if src == nil || len(src.ProtoReflect().GetUnknown()) != 0 {
 		return nil
+	}
+	if n := len(src.Data); n > 0 && n <= 64 {
+		s := new(entryInlineSlab)
+		s.term = term
+		s.index = index
+		s.entry.Term = &s.term
+		s.entry.Index = &s.index
+		if src.Type != nil {
+			if *src.Type == pb.EntryNormal {
+				s.entry.Type = &ptrEntryNormal
+			} else {
+				s.typ = *src.Type
+				s.entry.Type = &s.typ
+			}
+		}
+		copy(s.data[:n], src.Data)
+		s.entry.Data = s.data[:n:n]
+		return &s.entry
 	}
 	s := new(entrySlab)
 	s.term = term
@@ -96,6 +125,33 @@ func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
 		}
 	}
 	return &s.entry
+}
+
+func (r *raft) allocSyncMsgSlab() *msgSlab {
+	if !r.recycle && !StateTraceDeployed && r.syncMsgBusy != (1<<len(r.syncMsgSlots))-1 {
+		for i := range r.syncMsgSlots {
+			bit := uint8(1) << i
+			if r.syncMsgBusy&bit == 0 {
+				r.syncMsgBusy |= bit
+				return &r.syncMsgSlots[i]
+			}
+		}
+	}
+	return new(msgSlab)
+}
+
+func (r *raft) releaseSyncMsg(m *pb.Message) {
+	if r.syncMsgBusy == 0 {
+		return
+	}
+	for i := range r.syncMsgSlots {
+		bit := uint8(1) << i
+		if r.syncMsgBusy&bit != 0 && m == &r.syncMsgSlots[i].msg {
+			r.syncMsgSlots[i].msg = pb.Message{}
+			r.syncMsgBusy &^= bit
+			return
+		}
+	}
 }
 
 // One local request per readOnly epoch. Extra concurrent requests and

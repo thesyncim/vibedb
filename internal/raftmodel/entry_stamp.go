@@ -348,9 +348,8 @@ func (p *entryStampProjection) appended(stamp hlc.Timestamp, stamped bool) {
 
 // stampPrepare refreshes the projection for the current term and leadership.
 func (n *Node) stampPrepare() {
-	status := n.raw.BasicStatus()
-	term := status.GetTerm()
-	if status.RaftState != raft.StateLeader {
+	term, state := n.raw.TermAndState()
+	if state != raft.StateLeader {
 		n.stamps.term, n.stamps.appends, n.stamps.valid = 0, 0, false
 		return
 	}
