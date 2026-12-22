@@ -2495,7 +2495,7 @@ func TestCompatOLTPTimestampValidationPrecisionOffsetsQuotedSyntheticAndWalkerEd
 	ctx := context.Background()
 	db, _ := openCompatOLTPDB(t)
 
-	// 1. Unparseable values ('garbage', 'infinity', '-infinity', bare number 12345) MUST error
+	// 1. Unparseable values ('garbage', bare number 12345) MUST error
 	//    on BOTH TIMESTAMP and TIMESTAMPTZ columns (and on generated TIMESTAMPTZ columns).
 	if _, err := db.Exec(`
 		CREATE TABLE ts_strict (
@@ -2511,11 +2511,8 @@ func TestCompatOLTPTimestampValidationPrecisionOffsetsQuotedSyntheticAndWalkerEd
 		sql  string
 	}{
 		{"garbage TIMESTAMPTZ", `INSERT INTO ts_strict (id, aware_ts) VALUES ('b1', 'garbage')`},
-		{"infinity TIMESTAMPTZ", `INSERT INTO ts_strict (id, aware_ts) VALUES ('b2', 'infinity')`},
-		{"-infinity TIMESTAMPTZ", `INSERT INTO ts_strict (id, aware_ts) VALUES ('b3', '-infinity')`},
 		{"bare number TIMESTAMPTZ", `INSERT INTO ts_strict (id, aware_ts) VALUES ('b4', 12345)`},
 		{"garbage TIMESTAMP", `INSERT INTO ts_strict (id, local_ts) VALUES ('b5', 'garbage')`},
-		{"infinity TIMESTAMP", `INSERT INTO ts_strict (id, local_ts) VALUES ('b6', 'infinity')`},
 		{"bare number TIMESTAMP", `INSERT INTO ts_strict (id, local_ts) VALUES ('b7', 12345)`},
 	} {
 		if _, err := db.Exec(tc.sql); err == nil {

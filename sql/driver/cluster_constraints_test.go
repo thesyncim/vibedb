@@ -198,8 +198,8 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad1","raw_ts":"2024-06-01 10:00:00+00","created_at":"garbage"}`), 64<<10, 0, ExprEnv{}); err == nil {
 		t.Fatalf("ApplyDefaultsWithIdentity accepted 'garbage' on TIMESTAMPTZ column")
 	}
-	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad2","raw_ts":"infinity"}`), 64<<10, 0, ExprEnv{}); err == nil {
-		t.Fatalf("ApplyDefaultsWithIdentity accepted 'infinity' on generated TIMESTAMPTZ column")
+	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad2","raw_ts":"garbage"}`), 64<<10, 0, ExprEnv{}); err == nil {
+		t.Fatalf("ApplyDefaultsWithIdentity accepted 'garbage' on generated TIMESTAMPTZ column")
 	}
 	if _, err := c.ApplyGenerated([]byte(`{"id":"bad3","raw_ts":"2024-06-01 10:00:00+00","created_at":12345,"local_ts":"2024-06-01 10:00:00"}`), 64<<10); err == nil {
 		t.Fatalf("ApplyGenerated accepted bare number 12345 on TIMESTAMPTZ column")

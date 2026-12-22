@@ -58,12 +58,19 @@ func TestParseAndCanonicalizeTimestampOffsetSemantics(t *testing.T) {
 		t.Fatalf("ParseTimestampNoTZ(-05:00) = (%v, %v), want %v", parsedNoTZ, ok, wantNoTZ)
 	}
 	// Unparseable inputs must fail.
-	for _, bad := range []string{"", "garbage", "infinity", "-infinity", "2024-13-45", "12345"} {
+	for _, bad := range []string{"", "garbage", "inf", "infinity x", "2024-13-45", "12345"} {
 		if _, ok := CanonicalizeTimestamptzUTC(bad); ok {
 			t.Fatalf("CanonicalizeTimestamptzUTC(%q) succeeded, want false", bad)
 		}
 		if _, ok := CanonicalizeTimestampNoTZ(bad); ok {
 			t.Fatalf("CanonicalizeTimestampNoTZ(%q) succeeded, want false", bad)
+		}
+	}
+	for in, want := range map[string]string{"infinity": "infinity", " +Infinity ": "infinity", "-INFINITY": "-infinity"} {
+		for _, kind := range []TimestampTypeKind{TimestampTypeNoTZ, TimestampTypeWithTZ} {
+			if got, ok := CanonicalizeTimestampForKind(in, kind); !ok || got != want {
+				t.Errorf("CanonicalizeTimestampForKind(%q, %d) = (%q, %v), want %s", in, kind, got, ok, want)
+			}
 		}
 	}
 }

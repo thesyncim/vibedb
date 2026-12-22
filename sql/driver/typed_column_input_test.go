@@ -125,3 +125,43 @@ func TestTypedColumnInputMatchesPostgreSQL(t *testing.T) {
 		}
 	})
 }
+
+// Infinite timestamps are stored, compared, sorted and computed with as in
+// PostgreSQL 16.
+func TestInfiniteTimestampsMatchPostgreSQL(t *testing.T) {
+	db := openTestDB(t)
+	for _, stmt := range []string{
+		`CREATE TABLE spans (id INT PRIMARY KEY, a TIMESTAMP, b TIMESTAMPTZ)`,
+		`CREATE INDEX spans_b ON spans (b)`,
+		`INSERT INTO spans VALUES (1, 'infinity', ' Infinity '), (2, '2024-01-02 03:04:05', '9999-12-31 00:00:00+00'),
+			(3, '-infinity', '-INFINITY'), (4, '0001-01-01 00:00:00', '0001-01-01 00:00:00+00'), (5, NULL, NULL)`,
+		`UPDATE spans SET a = '+infinity' WHERE id = 1`,
+	} {
+		mustExecFK(t, db, stmt)
+	}
+	for query, want := range map[string]string{
+		`SELECT string_agg(id::text, ',' ORDER BY a, id) FROM spans`:                               "3,4,2,1,5",
+		`SELECT string_agg(id::text, ',' ORDER BY b DESC, id) FROM spans WHERE b IS NOT NULL`:      "1,2,4,3",
+		`SELECT string_agg(id::text, ',' ORDER BY id) FROM spans WHERE b > '2020-01-01'`:           "1,2",
+		`SELECT string_agg(id::text, ',' ORDER BY id) FROM spans WHERE b < TIMESTAMPTZ 'infinity'`: "2,3,4",
+		`SELECT id::text FROM spans WHERE a = 'infinity'::timestamp`:                               "1",
+		`SELECT id::text FROM spans WHERE b = '-infinity'`:                                         "3",
+		`SELECT id::text FROM spans WHERE a = (SELECT max(a) FROM spans)`:                          "1",
+		`SELECT (a + INTERVAL '1 day')::text FROM spans WHERE id = 1`:                              "infinity",
+		`SELECT (b - INTERVAL '2 mons')::text FROM spans WHERE id = 3`:                             "-infinity",
+		`SELECT date_trunc('day', a)::text FROM spans WHERE id = 3`:                                "-infinity",
+	} {
+		var got string
+		if err := db.QueryRow(query).Scan(&got); err != nil || got != want {
+			t.Errorf("%s = %q, %v; want %s", query, got, err, want)
+		}
+	}
+	for _, query := range []string{
+		`INSERT INTO spans (id, a) VALUES (6, 'inf')`,
+		`UPDATE spans SET b = 'infinity x' WHERE id = 1`,
+	} {
+		if _, err := db.Exec(query); err == nil {
+			t.Errorf("%s is accepted", query)
+		}
+	}
+}

@@ -56,6 +56,9 @@ func (r *statementScalar) evalCast(
 				*arena = sqlast.AppendCanonicalTimestamptzUTC(*arena, parsed)
 				return arenaStringValue(arena, start), nil
 			}
+			if infinite, ok := sqlast.InfiniteTimestamp(out.value.sval); ok {
+				return statementScalarValue{value: scalar{kind: kindString, sval: infinite}}, nil
+			}
 		}
 		return out, nil
 	case sqlast.ScalarCastBoolean:
