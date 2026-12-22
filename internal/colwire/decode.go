@@ -133,12 +133,17 @@ type Strings struct {
 	codes  []int64 // dictionary codes into ends, or nil
 	stride int     // fixed-width layout: element i at 1+i*stride, width stride-1
 	n      int
+
+	// A compressed section waiting for Expand, and its expanded size.
+	packed []byte
+	size   int
 }
 
 // Len reports the number of strings.
 func (s *Strings) Len() int { return s.n }
 
-// At returns string i, borrowed from the batch.
+// At returns string i, borrowed from the batch. It panics when the strings are
+// compressed and Expand has not succeeded.
 func (s *Strings) At(i int) []byte {
 	if s.stride != 0 {
 		start := 1 + i*s.stride
@@ -183,7 +188,8 @@ func (v *View) Bools() []int64 { return v.bools }
 // Decimals returns the decimal values as mantissa/10^scale.
 func (v *View) Decimals() (mantissas, scales []int64) { return v.mantissas, v.scales }
 
-// Strings returns the JSON string values' contents.
+// Strings returns the JSON string values' contents. Call Decoder.Expand on
+// the view before reading them.
 func (v *View) Strings() *Strings { return &v.strs }
 
 // JSON returns the object and array values, or nil when there is none.
@@ -442,35 +448,71 @@ func (d *Decoder) decodeColumn(r *reader, v *View, depth int) error {
 	return nil
 }
 
-// readSection returns a section of the given uncompressed size,
-// decompressing into the arena.
+// readSection returns a section of the given uncompressed size, expanded.
 func (d *Decoder) readSection(r *reader, size int) []byte {
-	switch r.u8() {
-	case sectionStored:
+	if r.off < len(r.b) && r.b[r.off] == sectionStored {
+		r.off++
 		return r.bytes(size)
+	}
+	packed := d.packedSection(r, size)
+	if r.bad {
+		return nil
+	}
+	data := d.unpack(packed, size)
+	r.bad = data == nil
+	return data
+}
+
+// packedSection checks everything about a compressed section that sets a size
+// or an offset, charges its expanded size to the batch's limit, and returns it
+// from its mode byte on.
+func (d *Decoder) packedSection(r *reader, size int) []byte {
+	start := r.off
+	most := uint64(0) // expanded bytes a coded byte can stand for
+	switch r.u8() {
 	case sectionLZ4:
-		n := r.uvarint()
-		if r.bad || n > uint64(len(r.b)-r.off) || uint64(size) > n*255+16 || !d.spend(r, size) {
-			r.bad = true
-			return nil
-		}
-		src := r.bytes(int(n))
-		d.reserve(size)
-		start := len(d.arena)
-		dst := d.arena[start : start+size]
-		got, err := lz4.UncompressBlock(src, dst)
-		if err != nil || got != size {
-			r.bad = true
-			return nil
-		}
-		d.arena = d.arena[:start+got]
-		return d.arena[start : start+got : start+got]
+		most = 255
 	case sectionSymbols:
-		return d.readSymbols(r, size)
+		most = 8
+		count, total := int(r.u8()), 0
+		text := 0
+		for i, n := range r.bytes(8) {
+			total += int(n)
+			text += int(n) * (i + 1)
+		}
+		if total != count || count > maxSymbols {
+			r.bad = true
+		}
+		r.bytes(text)
 	default:
+		r.bad = true
+	}
+	n := r.uvarint()
+	if r.bad || n > uint64(len(r.b)-r.off) || uint64(size) > n*most+16 || !d.spend(r, size) {
 		r.bad = true
 		return nil
 	}
+	r.bytes(int(n))
+	return r.b[start:r.off]
+}
+
+// unpack expands a section packedSection accepted, or returns nil when its
+// codes do not give exactly size bytes.
+func (d *Decoder) unpack(packed []byte, size int) []byte {
+	r := reader{b: packed, off: 1}
+	d.reserve(size)
+	start := len(d.arena)
+	dst := d.arena[start : start+size : start+size]
+	if packed[0] == sectionLZ4 {
+		r.uvarint()
+		if got, err := lz4.UncompressBlock(packed[r.off:], dst); err != nil || got != size {
+			return nil
+		}
+	} else if !d.unpackSymbols(&r, dst) {
+		return nil
+	}
+	d.arena = d.arena[:start+size]
+	return dst
 }
 
 // totalLength sums lengths, failing r when one is negative or the sum plus
@@ -487,25 +529,58 @@ func totalLength(r *reader, lens []int64, extra int) int {
 	return int(total)
 }
 
-// quotedEnds turns lengths into end offsets over data laid out
-// '"' s0 '"' s1 '"' ... and checks every separator.
-func quotedEnds(lens []int64, data []byte) bool {
+// quotedEnds turns lengths, whose sum totalLength checked, into end offsets
+// over data laid out '"' s0 '"' s1 '"' ...
+func quotedEnds(lens []int64) {
+	end := int64(0)
+	for i, l := range lens {
+		end += l + 1
+		lens[i] = end
+	}
+}
+
+// quoted reports whether data has a quote before, between and after the
+// strings.
+func quoted(ends []int64, data []byte) bool {
 	if len(data) == 0 || data[0] != '"' {
 		return false
 	}
-	pos := 1
-	for i, l := range lens {
-		if l < 0 || l >= int64(len(data)-pos) {
+	for _, end := range ends {
+		if end >= int64(len(data)) || data[end] != '"' {
 			return false
 		}
-		end := pos + int(l)
-		if data[end] != '"' {
-			return false
-		}
-		lens[i] = int64(end)
-		pos = end + 1
 	}
-	return pos == len(data)
+	return true
+}
+
+// readQuoted reads the lengths and the text of n strings. A compressed
+// section stays packed until Expand.
+func (d *Decoder) readQuoted(r *reader, s *Strings, n int) bool {
+	s.ends = d.readVec(r, n)
+	size := totalLength(r, s.ends, n+1)
+	if r.bad {
+		return false
+	}
+	quotedEnds(s.ends)
+	if r.off < len(r.b) && r.b[r.off] != sectionStored {
+		s.packed, s.size = d.packedSection(r, size), size
+		return !r.bad
+	}
+	s.data = d.readSection(r, size)
+	return !r.bad && quoted(s.ends, s.data)
+}
+
+// expand unpacks s if it is packed.
+func (d *Decoder) expand(s *Strings) error {
+	if s.packed == nil {
+		return nil
+	}
+	data := d.unpack(s.packed, s.size)
+	if data == nil || !quoted(s.ends, data) {
+		return ErrCorrupt
+	}
+	s.data, s.packed = data, nil
+	return nil
 }
 
 func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
@@ -513,21 +588,16 @@ func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
 	s.gap = 1
 	switch r.u8() {
 	case strPlain:
-		lens := d.readVec(r, n)
-		data := d.readSection(r, totalLength(r, lens, n+1))
-		if r.bad || !quotedEnds(lens, data) {
+		if !d.readQuoted(r, s, n) {
 			return ErrCorrupt
 		}
-		s.data, s.ends = data, lens
 		return nil
 	case strDict:
 		size := r.uvarint()
 		if r.bad || size == 0 || size > uint64(n) {
 			return ErrCorrupt
 		}
-		lens := d.readVec(r, int(size))
-		data := d.readSection(r, totalLength(r, lens, int(size)+1))
-		if r.bad || !quotedEnds(lens, data) {
+		if !d.readQuoted(r, s, int(size)) {
 			return ErrCorrupt
 		}
 		codes := d.readVec(r, n)
@@ -539,7 +609,7 @@ func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
 				return ErrCorrupt
 			}
 		}
-		s.data, s.ends, s.codes = data, lens, codes
+		s.codes = codes
 		return nil
 	case strTemplate:
 		return d.readTemplate(r, s, n)
@@ -670,6 +740,9 @@ func (d *Decoder) Column(i int) ([]query.Cell, error) {
 }
 
 func (d *Decoder) buildCells(v *View, cells []query.Cell) error {
+	if err := d.ExpandAll(v); err != nil {
+		return err
+	}
 	if v.allNull {
 		null := query.NullCell()
 		for i := range cells {

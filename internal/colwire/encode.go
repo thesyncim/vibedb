@@ -138,8 +138,10 @@ type colBuilder struct {
 	tmpl      digitTemplate
 	spellLens []int64
 	spellData []byte
-	node      *jsonNode // object and array values
-	text      *jsonText // the same values as text, top level columns only
+
+	strSymbols, spellSymbols symbolMemory
+	node                     *jsonNode // object and array values
+	text                     *jsonText // the same values as text, top level columns only
 }
 
 // note records one non-null value of kind k. The per-row kind vector exists
@@ -232,6 +234,8 @@ type Encoder struct {
 	jsonBuf      []byte
 	numbers      numberStrings
 	symbols      *symbolCoder
+	stream       uint64 // counts Resets
+	loneSymbols  symbolMemory
 	symbolsFrom  int // smallest section to train a symbol table for
 }
 
@@ -250,6 +254,7 @@ func (e *Encoder) Reset(columns int) {
 		e.cols = next
 	}
 	e.cols = e.cols[:columns]
+	e.stream++
 	for i := range e.cols {
 		e.cols[i].reset()
 		if e.opts.Stream {
@@ -570,7 +575,7 @@ func (e *Encoder) appendColumn(dst []byte, b *colBuilder, rows int) []byte {
 	}
 	if len(b.spellLens) != 0 {
 		dst = e.appendVec(dst, b.spellLens)
-		dst = e.appendSection(dst, b.spellData)
+		dst = e.appendSection(dst, b.spellData, &b.spellSymbols)
 	}
 	if b.mask&(1<<kindJSON) != 0 {
 		if b.text != nil {
@@ -588,11 +593,13 @@ func (e *Encoder) ints64(n int) []int64 {
 	return e.tmpInts[:n]
 }
 
-func (e *Encoder) appendSection(dst, data []byte) []byte {
+// appendSection appends data as a section. m is the memory of the column data
+// belongs to.
+func (e *Encoder) appendSection(dst, data []byte, m *symbolMemory) []byte {
 	at := len(dst)
 	coded := false
 	if len(data) >= e.symbolsFrom {
-		dst, coded = e.appendSymbols(dst, data)
+		dst, coded = e.appendSymbols(dst, data, m)
 	}
 	if e.opts.LZ4 && len(data) >= lz4MinSection {
 		need := lz4.CompressBlockBound(len(data))
@@ -627,7 +634,7 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 		// Too few to repeat or share a pattern.
 		dst = append(dst, strPlain)
 		dst = e.appendVec(dst, b.strLens)
-		return e.appendSection(dst, b.strData)
+		return e.appendSection(dst, b.strData, &b.strSymbols)
 	}
 	lensPlan := e.planVec(b.strLens)
 	plain := 1 + lensPlan.size + storedSectionSize(len(b.strData))
@@ -656,12 +663,12 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 		dst = append(dst, strDict)
 		dst = binary.AppendUvarint(dst, uint64(len(e.dictLens)))
 		dst = e.appendPlanned(dst, e.dictLens, &e.dictLensPlan)
-		dst = e.appendSection(dst, e.dictData)
+		dst = e.appendSection(dst, e.dictData, &b.strSymbols)
 		return e.appendPlanned(dst, e.codes[:count], &e.codesPlan)
 	default:
 		dst = append(dst, strPlain)
 		dst = e.appendPlanned(dst, b.strLens, &lensPlan)
-		return e.appendSection(dst, b.strData)
+		return e.appendSection(dst, b.strData, &b.strSymbols)
 	}
 }
 
@@ -688,7 +695,7 @@ func (e *Encoder) appendHeldStrings(dst []byte, b *colBuilder) []byte {
 	dst = append(dst, strDict)
 	dst = binary.AppendUvarint(dst, uint64(len(b.dict.lens)))
 	dst = e.appendVec(dst, b.dict.lens)
-	dst = e.appendSection(dst, b.dict.data)
+	dst = e.appendSection(dst, b.dict.data, &b.strSymbols)
 	return e.appendVec(dst, b.strCodes)
 }
 

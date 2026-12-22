@@ -57,14 +57,14 @@ func (e *Encoder) appendLoneCell(dst []byte, cell *query.Cell) []byte {
 			return dst
 		}
 		dst = appendLoneInt(append(dst, 1<<kindString<<2, strPlain), int64(len(raw)-2))
-		return e.appendSection(dst, raw)
+		return e.appendSection(dst, raw, &e.loneSymbols)
 	default:
 		raw := cell.Payload()
 		if e.opts.Shred || len(raw) == 0 || raw[0] != '{' && raw[0] != '[' {
 			return dst
 		}
 		dst = appendLoneInt(append(dst, 1<<kindJSON<<2, nodeText), int64(len(raw)))
-		return e.appendSection(dst, raw)
+		return e.appendSection(dst, raw, &e.loneSymbols)
 	}
 	return dst
 }

@@ -463,17 +463,49 @@ type Located struct {
 	Rows []int32
 	At   []int32
 
+	dec *Decoder
+
 	none View // stands in where the batch has no such values
 }
 
 // Locate starts a path at column i: every row at itself. It reuses l.
 func (d *Decoder) Locate(i int, l *Located) {
-	l.View = &d.cols[i]
+	l.dec, l.View = d, &d.cols[i]
 	l.Rows, l.At = l.Rows[:0], l.At[:0]
 	for r := range l.View.rows {
 		l.Rows = append(l.Rows, int32(r))
 		l.At = append(l.At, int32(r))
 	}
+}
+
+// Expand readies the strings of the values l is at for reading. A path moves
+// through a document without expanding the leaves it passes, so call it once
+// the path is walked and before SelectTextEqual or View.Strings, which panic
+// on strings that were not expanded.
+func (l *Located) Expand() error { return l.dec.Expand(l.View) }
+
+// Expand unpacks v's own strings, not those of the objects and arrays it
+// holds, and reports ErrCorrupt when the section's codes are damaged. Decode
+// has checked and charged its size. A second call costs nothing. The text goes
+// into a buffer all of d's columns share, so one goroutine at a time may
+// expand views of d.
+func (d *Decoder) Expand(v *View) error { return d.expand(&v.strs) }
+
+// ExpandAll expands v and everything below it.
+func (d *Decoder) ExpandAll(v *View) error {
+	if err := d.expand(&v.strs); err != nil || v.counts[kindJSON] == 0 {
+		return err
+	}
+	j := v.json
+	for i := range j.cols {
+		if err := d.ExpandAll(&j.cols[i]); err != nil {
+			return err
+		}
+	}
+	if len(j.lens) != 0 {
+		return d.ExpandAll(j.elem)
+	}
+	return nil
 }
 
 // Field moves l from objects to their value under key, dropping rows that

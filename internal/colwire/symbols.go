@@ -30,6 +30,7 @@ const (
 	symbolSampleRun = 128
 	symbolRounds    = 3
 	maxSymbolGain   = 1<<11 - 1
+	maxSymbolSkip   = 15
 
 	// Stretches coded side by side, and the bytes of each.
 	symbolLanes = 4
@@ -85,6 +86,17 @@ const pairUsed = 1 << 16
 type symbolCount struct {
 	symbol
 	count uint32
+}
+
+// symbolMemory is what one column's sections taught the encoder. It is good
+// for one stream: a table holds text, and a pooled encoder's next stream may
+// answer someone else's query.
+type symbolMemory struct {
+	stream  uint64
+	syms    []symbol
+	share   int // coded size expected of the section trained on, in 1/1024
+	skip    int // sections to pass by without a look
+	backoff int
 }
 
 type symbolGain struct {
@@ -222,21 +234,50 @@ func (c *symbolCoder) note(s symbol) {
 	}
 }
 
-// train builds a table for data and returns the coded size it expects,
-// table included. It gives up, returning len(data), when data holds too few
-// repeats to halve.
-func (c *symbolCoder) train(data []byte) int {
+// prepare readies a table for data and returns the coded size it expects,
+// table included. The last table of the column serves again while it fits.
+func (c *symbolCoder) prepare(data []byte, m *symbolMemory) int {
+	c.takeSample(data)
+	if len(m.syms) != 0 {
+		c.table.clear()
+		for _, s := range m.syms {
+			c.table.add(s)
+		}
+		if n := c.estimate(len(data)); share(n, len(data)) <= m.share+m.share/8 {
+			return n
+		}
+	}
+	n := c.train(len(data))
+	// Codes go out in the order the section lists the symbols.
+	t := &c.table
+	slices.SortStableFunc(t.syms, func(a, b symbol) int { return a.n - b.n })
+	for code := range t.syms {
+		t.set(code)
+	}
+	m.syms, m.share = append(m.syms[:0], t.syms...), share(n, len(data))
+	return n
+}
+
+func share(n, of int) int { return int(int64(n) << 10 / int64(of)) }
+
+func (c *symbolCoder) takeSample(data []byte) {
 	c.sample = c.sample[:0]
 	want := min(symbolSample, max(symbolSample/2, len(data)/symbolSampleOf))
 	if len(data) <= want {
 		c.sample = append(c.sample, data...)
-	} else {
-		runs := want / symbolSampleRun
-		for i := range runs {
-			at := i * (len(data) - symbolSampleRun) / (runs - 1)
-			c.sample = append(c.sample, data[at:at+symbolSampleRun]...)
-		}
+		return
 	}
+	runs := want / symbolSampleRun
+	for i := range runs {
+		at := i * (len(data) - symbolSampleRun) / (runs - 1)
+		c.sample = append(c.sample, data[at:at+symbolSampleRun]...)
+	}
+}
+
+// train builds a table from the sample and returns the size it expects of a
+// section of size bytes. It stops early, returning size, when the sample
+// holds too few repeats.
+func (c *symbolCoder) train(size int) int {
 	sample := c.sample
 	// Every token of the sample can be counted once itself and once with its
 	// neighbour, and the tokens are symbols or single bytes.
@@ -269,11 +310,11 @@ func (c *symbolCoder) train(data []byte) int {
 		}
 		c.choose()
 		// The first round finds pairs. Text they leave this long will not halve.
-		if round == 0 && c.estimate(len(data)) > len(data)*3/4 {
-			return len(data)
+		if round == 0 && c.estimate(size) > size*3/4 {
+			return size
 		}
 	}
-	return c.estimate(len(data))
+	return c.estimate(size)
 }
 
 // choose fills the table with the counted symbols that gain the most. It
@@ -346,11 +387,19 @@ func (t *symbolTable) size() int {
 }
 
 // estimateSection returns about how many bytes data takes as a section.
-func (e *Encoder) estimateSection(data []byte) int {
+func (e *Encoder) estimateSection(data []byte, m *symbolMemory) int {
 	if len(data) < e.symbolsFrom {
 		return len(data)
 	}
-	return e.coder().train(data)
+	e.recall(m)
+	return e.coder().prepare(data, m)
+}
+
+// recall empties m when another stream filled it.
+func (e *Encoder) recall(m *symbolMemory) {
+	if m.stream != e.stream {
+		*m = symbolMemory{stream: e.stream, syms: m.syms[:0]}
+	}
 }
 
 func (e *Encoder) coder() *symbolCoder {
@@ -360,20 +409,36 @@ func (e *Encoder) coder() *symbolCoder {
 	return e.symbols
 }
 
-// appendSymbols appends data as a symbol section when that halves it, and
-// reports whether it did. The work is per code, so text that needs a code for
-// every byte or two, such as random digits, costs most and saves least.
-func (e *Encoder) appendSymbols(dst, data []byte) ([]byte, bool) {
-	limit := len(data) / 2
-	c := e.coder()
-	if c.train(data) > limit {
+// symbolLimit is the most a section of n bytes may take as codes. The work is
+// per code, so a code has to save a byte and a half: compact text costs a
+// shard little next to the bytes it saves, while comments over a large
+// vocabulary or random digits would cost it more than the JSON rows did.
+func symbolLimit(n int) int { return n * 2 / 5 }
+
+// appendSymbols appends data as a symbol section when symbolLimit allows, and
+// reports whether it did.
+func (e *Encoder) appendSymbols(dst, data []byte, m *symbolMemory) ([]byte, bool) {
+	e.recall(m)
+	if m.skip > 0 {
+		m.skip--
 		return dst, false
 	}
-	// Codes go out in the order the section lists the symbols.
+	out, ok := e.codeSymbols(dst, data, m)
+	if ok {
+		m.backoff = 0
+	} else {
+		m.backoff = min(2*m.backoff+1, maxSymbolSkip)
+		m.skip = m.backoff
+	}
+	return out, ok
+}
+
+func (e *Encoder) codeSymbols(dst, data []byte, m *symbolMemory) ([]byte, bool) {
+	limit := symbolLimit(len(data))
+	c := e.coder()
 	t := &c.table
-	slices.SortStableFunc(t.syms, func(a, b symbol) int { return a.n - b.n })
-	for code := range t.syms {
-		t.set(code)
+	if c.prepare(data, m) > limit {
+		return dst, false
 	}
 	c.out = c.out[:0]
 	for rest := data; len(rest) != 0; {
@@ -458,28 +523,18 @@ func (c *symbolCoder) code(data []byte) {
 	}
 }
 
-// readSymbols expands a symbol section of size bytes into the arena.
-func (d *Decoder) readSymbols(r *reader, size int) []byte {
-	count := int(r.u8())
+// unpackSymbols expands the section behind r, whose sizes packedSection
+// checked, to exactly dst.
+func (d *Decoder) unpackSymbols(r *reader, dst []byte) bool {
+	r.u8()
 	lens := r.bytes(8)
-	if r.bad {
-		return nil
-	}
-	total := 0
-	for _, n := range lens {
-		total += int(n)
-	}
-	if total != count || count > maxSymbols {
-		r.bad = true
-		return nil
-	}
 	vals, widths := &d.symbolVals, &d.symbolLens
 	code := 0
 	for i, n := range lens {
 		for range n {
 			raw := r.bytes(i + 1)
 			if r.bad {
-				return nil
+				return false
 			}
 			vals[code], widths[code] = load(raw, 0), uint8(i+1)
 			code++
@@ -489,15 +544,10 @@ func (d *Decoder) readSymbols(r *reader, size int) []byte {
 		widths[c] = symbolNoWidth
 	}
 	n := r.uvarint()
-	// A code stands for eight bytes at most.
-	if r.bad || n > uint64(len(r.b)-r.off) || uint64(size) > 8*n || !d.spend(r, size) {
-		r.bad = true
-		return nil
-	}
 	src := r.bytes(int(n))
-	d.reserve(size)
-	start := len(d.arena)
-	dst := d.arena[start : start+size : start+size]
+	if r.bad {
+		return false
+	}
 	at, i := 0, 0
 	// Four codes give 32 bytes at most. Escapes and codes the section does not
 	// define have a width of symbolNoWidth and leave this loop.
@@ -526,8 +576,7 @@ func (d *Decoder) readSymbols(r *reader, size int) []byte {
 			continue
 		}
 		if c0 != symbolEscape {
-			r.bad = true
-			return nil
+			return false
 		}
 		dst[at] = src[i]
 		at++
@@ -542,8 +591,7 @@ func (d *Decoder) readSymbols(r *reader, size int) []byte {
 				binary.LittleEndian.PutUint64(dst[at:], vals[c])
 			} else {
 				if w > len(dst)-at {
-					r.bad = true
-					return nil
+					return false
 				}
 				var word [8]byte
 				binary.LittleEndian.PutUint64(word[:], vals[c])
@@ -553,17 +601,11 @@ func (d *Decoder) readSymbols(r *reader, size int) []byte {
 			continue
 		}
 		if c != symbolEscape || i == len(src) || at == len(dst) {
-			r.bad = true
-			return nil
+			return false
 		}
 		dst[at] = src[i]
 		at++
 		i++
 	}
-	if at != size {
-		r.bad = true
-		return nil
-	}
-	d.arena = d.arena[:start+size]
-	return dst
+	return at == len(dst)
 }

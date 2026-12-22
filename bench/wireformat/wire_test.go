@@ -167,6 +167,9 @@ func touchViews(d *colwire.Decoder) int64 {
 	var sum int64
 	for c := 0; c < d.Columns(); c++ {
 		v := d.View(c)
+		if err := d.ExpandAll(v); err != nil {
+			panic(err)
+		}
 		for _, x := range v.Ints() {
 			sum += x
 		}
@@ -182,7 +185,7 @@ func touchViews(d *colwire.Decoder) int64 {
 				sum += int64(len(s.At(i)))
 			}
 		}
-		// Decode already unpacked every nested column.
+		// Decode and ExpandAll already unpacked every nested column.
 		if j := v.JSON(); j != nil {
 			sum += int64(j.Len())
 		}

@@ -2,8 +2,10 @@ package colwire
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/rand/v2"
 	"testing"
 
@@ -23,9 +25,9 @@ func textColumn(values ...string) Rows {
 // section.
 func textSeeds() []Rows {
 	var numbers, words, documents []string
-	for i := range 24 {
+	for i := range 90 {
 		numbers = append(numbers, cw.Quote(fmt.Sprintf("user%d@example.com", i*i*37)))
-		words = append(words, cw.Quote(fmt.Sprintf("delivered to the front desk, parcel %c%c left", 'a'+i, 'z'-i)))
+		words = append(words, cw.Quote(fmt.Sprintf("delivered to the front desk, parcel %c%c left", 'a'+i%26, 'a'+i/26)))
 		documents = append(documents, fmt.Sprintf(`{"note":"delivered to door %d","n":%d}`, i%7, i))
 	}
 	return []Rows{textColumn(numbers...), textColumn(words...), textColumn(documents...)}
@@ -117,7 +119,7 @@ func TestSymbolSections(t *testing.T) {
 			copy(data, bytes.Repeat([]byte("status: delivered; "), len(data)/19))
 		}
 		enc := NewEncoder(1, Options{})
-		out, ok := enc.appendSymbols([]byte("head"), data)
+		out, ok := enc.appendSymbols([]byte("head"), data, &symbolMemory{})
 		if !ok {
 			if len(out) != 4 {
 				t.Fatal("a refused section left bytes behind")
@@ -125,7 +127,7 @@ func TestSymbolSections(t *testing.T) {
 			continue
 		}
 		used++
-		if len(out)-4 > len(data)/2 {
+		if len(out)-4 > symbolLimit(len(data)) {
 			t.Fatalf("%d bytes became %d", len(data), len(out)-4)
 		}
 		var dec Decoder
@@ -210,5 +212,207 @@ func TestTextSeedsUseTheirLayouts(t *testing.T) {
 			t.Fatal(err)
 		}
 		sameRows(t, "seed", &got, &rows)
+	}
+}
+
+// textDocs are documents with text leaves of every compressed layout.
+func textDocs(n int) []string {
+	docs := make([]string, n)
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`{"note":"left at the front desk, parcel %x","city":"new york city %d","n":%d,"list":["returned to sender %x"]}`,
+			i*7919, i%50, i, i*31)
+	}
+	return docs
+}
+
+func encodeTextDocs(docs []string, opts Options) []byte {
+	enc := NewEncoder(1, opts)
+	enc.symbolsFrom = 1
+	encodeDocs(enc, docs)
+	return enc.AppendBatch(nil)
+}
+
+// readLeaves walks every path of a decoded column to its strings.
+func readLeaves(d *Decoder, v *View, visit func(*View) error) error {
+	if err := visit(v); err != nil {
+		return err
+	}
+	j := v.JSON()
+	if j == nil {
+		return nil
+	}
+	for i := range j.cols {
+		if err := readLeaves(d, &j.cols[i], visit); err != nil {
+			return err
+		}
+	}
+	if len(j.lens) != 0 {
+		return readLeaves(d, j.elem, visit)
+	}
+	return nil
+}
+
+func TestExpandOneLeaf(t *testing.T) {
+	docs := textDocs(600)
+	for _, opts := range []Options{{Shred: true}, {Shred: true, LZ4: true}} {
+		batch := encodeTextDocs(docs, opts)
+		var dec Decoder
+		var l Located
+		read := func() {
+			if _, err := dec.Decode(batch); err != nil {
+				t.Fatal(err)
+			}
+			dec.Locate(0, &l)
+			if !l.Field([]byte("note")) {
+				t.Fatal("documents not shredded")
+			}
+			if err := l.Expand(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		read()
+		packed := 0
+		if err := readLeaves(&dec, dec.View(0), func(v *View) error {
+			if v.strs.packed != nil {
+				packed++
+			}
+			return nil
+		}); err != nil || packed != 1 {
+			t.Fatalf("%d leaves still packed after reading one of two, %v", packed, err)
+		}
+		notes := l.View.Strings()
+		for i := range docs {
+			if want := fmt.Sprintf("left at the front desk, parcel %x", i*7919); string(notes.At(i)) != want {
+				t.Fatalf("note %d is %q", i, notes.At(i))
+			}
+		}
+		if n := testing.AllocsPerRun(20, func() {
+			if err := l.Expand(); err != nil || len(notes.At(5)) == 0 {
+				t.Fatal(err)
+			}
+		}); n != 0 {
+			t.Errorf("reading an expanded leaf again: %v allocs", n)
+		}
+		if n := testing.AllocsPerRun(20, read); n != 0 {
+			t.Errorf("decoding and expanding one leaf: %v allocs", n)
+		}
+		// Rendering the whole column afterwards expands the rest.
+		checkDocs(t, &dec, docs)
+	}
+}
+
+// Damage anywhere is an error of Decode or of Expand, never a panic, and
+// expanding stays within the size Decode charged.
+func TestExpandDamagedSections(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 6))
+	for _, opts := range []Options{{Shred: true}, {Shred: true, LZ4: true}} {
+		batch := encodeTextDocs(textDocs(300), opts)
+		late := 0
+		for trial := range 6000 {
+			bad := bytes.Clone(batch)
+			at := batchHeader + trial%(len(bad)-batchHeader)
+			bad[at] ^= byte(1 + rng.IntN(255))
+			reseal(bad)
+			dec := Decoder{MaxBytes: 1 << 20}
+			if _, err := dec.Decode(bad); err != nil {
+				continue
+			}
+			spent := dec.spent
+			if err := expandLeaves(&dec); err != nil {
+				if !errors.Is(err, ErrCorrupt) {
+					t.Fatal(err)
+				}
+				late++
+			}
+			if dec.spent != spent || len(dec.arena) > spent {
+				t.Fatalf("expanding took %d bytes of %d charged", len(dec.arena), spent)
+			}
+		}
+		if late == 0 {
+			t.Error("no damage reached Expand")
+		}
+	}
+}
+
+func reseal(batch []byte) {
+	binary.LittleEndian.PutUint32(batch[4:], crc32.Checksum(batch[batchHeader:], castagnoli))
+}
+
+// expandLeaves expands and reads every string of the batch on its own.
+func expandLeaves(d *Decoder) error {
+	for c := range d.Columns() {
+		if err := readLeaves(d, d.View(c), func(v *View) error {
+			if err := d.Expand(v); err != nil {
+				return err
+			}
+			for i, s := 0, v.Strings(); i < s.Len(); i++ {
+				s.At(i)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func FuzzExpand(f *testing.F) {
+	for _, opts := range []Options{{Shred: true}, {Shred: true, LZ4: true}, {}} {
+		f.Add(encodeTextDocs(textDocs(40), opts))
+	}
+	for _, rows := range textSeeds() {
+		f.Add(encodeText(&rows))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < batchHeader {
+			return
+		}
+		data = bytes.Clone(data)
+		binary.LittleEndian.PutUint32(data, uint32(len(data)-batchHeader))
+		reseal(data)
+		dec := Decoder{MaxBytes: 1 << 20}
+		if _, err := dec.Decode(data); err != nil {
+			return
+		}
+		leaves := expandLeaves(&dec)
+		if leaves != nil && !errors.Is(leaves, ErrCorrupt) {
+			t.Fatal(leaves)
+		}
+		for c := range dec.Columns() {
+			if _, err := dec.Column(c); err != nil && !errors.Is(err, ErrCorrupt) {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+// A table serves the stream it was trained in, and no other: a reused writer
+// sends exactly what a fresh one would.
+func TestSymbolTablesStayInTheirStream(t *testing.T) {
+	column := func(text string) *Rows {
+		var values []string
+		for i := range 9000 {
+			values = append(values, cw.Quote(fmt.Sprintf("%s number %x stays", text, i*7919)))
+		}
+		rows := textColumn(values...)
+		return &rows
+	}
+	secret, public := column("the secret launch code"), column("weather report for lisbon")
+	stream := func(w *StreamWriter, rows *Rows) []byte {
+		w.Reset(1, nil)
+		if err := w.EncodeRows(rows); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Clone(w.Finish())
+	}
+	fresh := stream(NewStreamWriter(1, StreamOptions{BatchRows: 3000}), public)
+	reused := NewStreamWriter(1, StreamOptions{BatchRows: 3000})
+	stream(reused, secret)
+	m := &reused.enc.cols[0].strSymbols
+	if len(m.syms) == 0 {
+		t.Fatal("the column kept no table")
+	}
+	if got := stream(reused, public); !bytes.Equal(got, fresh) {
+		t.Fatal("a reused writer's stream depends on the stream before it")
 	}
 }

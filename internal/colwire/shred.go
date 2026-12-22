@@ -93,6 +93,7 @@ type jsonText struct {
 	data    []byte
 	skip    int // batches left to send as text without trying
 	backoff int
+	symbols symbolMemory
 }
 
 // nodeMark is a node's catalog before the batch being written.
@@ -145,7 +146,7 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 		}
 		// Sections compress in both forms; compare like with like. Without
 		// LZ4, a sample tells whether the text can come out smaller.
-		if !e.opts.LZ4 && size < e.estimateSection(t.data) {
+		if !e.opts.LZ4 && size < e.estimateSection(t.data, &t.symbols) {
 			t.backoff = 0
 			return dst
 		}
@@ -170,7 +171,7 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 func (e *Encoder) appendJSONText(dst []byte, t *jsonText) []byte {
 	dst = append(dst, nodeText)
 	dst = e.appendVec(dst, t.lens)
-	return e.appendSection(dst, t.data)
+	return e.appendSection(dst, t.data, &t.symbols)
 }
 
 func (m *nodeMark) restore() {
