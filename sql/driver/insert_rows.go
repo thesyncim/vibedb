@@ -106,7 +106,15 @@ func (r *InsertRows) Prepare(doc []byte, canonical bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !canonical || !sameBytes(rewritten, doc) {
+	return r.finish(rewritten, canonical && sameBytes(rewritten, doc))
+}
+
+// Restore is Prepare for a row whose defaults, triggers and generated columns
+// an earlier attempt of the statement already applied.
+func (r *InsertRows) Restore(doc []byte) ([]byte, error) { return r.finish(doc, false) }
+
+func (r *InsertRows) finish(rewritten []byte, canonical bool) (_ []byte, err error) {
+	if !canonical {
 		start := len(r.canonical)
 		r.canonical = slices.Grow(r.canonical, len(rewritten))
 		if r.canonical, err = vibejson.AppendCanonicalize(r.canonical, rewritten); err != nil {

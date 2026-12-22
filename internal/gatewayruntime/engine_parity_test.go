@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,6 +112,10 @@ type engineParityScenario struct {
 	// params lists the text parameters of statements run through the extended
 	// protocol with undeclared parameter types, keyed by statement name.
 	params map[string][]string
+	// varies lists statements whose values differ on every run, such as
+	// gen_random_uuid(). Engines need only agree on their columns, and the rows must
+	// be those of the engine's own earlier statement named here, if any.
+	varies map[string]string
 }
 
 type engineParityStatement struct {
@@ -214,10 +219,6 @@ var engineParityScenarios = []engineParityScenario{
 		name: "sequences",
 		schema: []string{
 			`CREATE TABLE {p}orders (id TEXT PRIMARY KEY, item_id TEXT, amount INTEGER)`,
-		},
-		known: map[string]string{
-			"insert-100-range":     "cluster evaluates the rows of INSERT ... SELECT again each time it plans the statement, so sequence values are skipped, never repeated",
-			"currval-after-insert": "cluster evaluates the rows of INSERT ... SELECT again each time it plans the statement, so sequence values are skipped, never repeated",
 		},
 		script: engineParitySequenceScript,
 		postgres: map[string]string{
@@ -333,10 +334,11 @@ var engineParityScenarios = []engineParityScenario{
 			`CREATE TABLE {p}bumped (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 5))`,
 			`CREATE TRIGGER {p}bump BEFORE INSERT ON {p}bumped FOR EACH ROW EXECUTE FUNCTION {p}bump()`,
 		},
-		known: map[string]string{
-			"err-check-on-drawn": "cluster autocommit reruns a refused INSERT for its exact error; the rerun draws the next sequence value, which passes. Goes away when a shard returns the refused rule",
-		},
 		script: engineParityRowRuleScript,
+		varies: map[string]string{
+			"random-returned": "", "random-stored": "random-returned",
+			"random-values-returned": "", "random-values-stored": "random-values-returned",
+		},
 		postgres: map[string]string{
 			"err-duplicate-then-check": "23505",
 			"err-check-then-duplicate": "23514",
@@ -410,6 +412,11 @@ var engineParityRowRuleScript = []engineParityStatement{
 	{"err-check-on-drawn", `INSERT INTO {p}even (note) VALUES ('a')`},
 	// A cluster that reran the INSERT stores its one row once.
 	{"even-stored-twice", `SELECT count(*) / 2 FROM {p}even`},
+	{"random-table", `CREATE TABLE {p}random (id INTEGER PRIMARY KEY, u UUID DEFAULT gen_random_uuid(), at TIMESTAMPTZ DEFAULT clock_timestamp(), x UUID)`},
+	{"random-returned", `INSERT INTO {p}random (id, x) SELECT g, gen_random_uuid() FROM generate_series(1, 5) AS g RETURNING id, u, at, x`},
+	{"random-stored", `SELECT id, u, at, x FROM {p}random`},
+	{"random-values-returned", `INSERT INTO {p}random (id, x) VALUES (6, gen_random_uuid()), (7, gen_random_uuid()) RETURNING id, u, at, x`},
+	{"random-values-stored", `SELECT id, u, at, x FROM {p}random WHERE id > 5`},
 	{"generated-insert", `INSERT INTO {p}gen (id, qty) VALUES (1, 5)`},
 	{"generated-merge", `MERGE INTO {p}gen t USING (VALUES (2, 7)) AS s(id, qty) ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty)`},
 	{"generated-state", `SELECT id, qty, doubled FROM {p}gen ORDER BY id`},
@@ -758,6 +765,7 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 	}
 
 	var diverged, converged []string
+	varied := make(map[string][]string)
 	for _, statement := range scenario.script {
 		sqlText := expand.Replace(statement.sql)
 		results := make([]engineParityResult, len(engines))
@@ -766,6 +774,17 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 				results[i] = engine.runBound(t, sqlText, params)
 			} else {
 				results[i] = engine.run(t, sqlText)
+			}
+		}
+		if earlier, varies := scenario.varies[statement.name]; varies {
+			for i, engine := range engines {
+				rows := strings.Split(results[i].outcome(), ";")
+				slices.Sort(rows)
+				if want := varied[earlier]; earlier != "" && strings.Join(rows, ";") != want[i] {
+					t.Errorf("%s: %s answers %q, but %s gave %q", statement.name, engine.name, rows, earlier, want[i])
+				}
+				varied[statement.name] = append(varied[statement.name], strings.Join(rows, ";"))
+				results[i].rows = nil
 			}
 		}
 		same := results[0].equal(results[1]) && results[0].equal(results[2])

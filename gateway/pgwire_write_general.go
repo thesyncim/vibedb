@@ -38,6 +38,9 @@ func (p *postgresWriteStatement) execInsertSelect(
 	params []shardservice.Param,
 ) (*Result, error) {
 	s := p.session
+	if docs := s.kept.rows(s.backend.Executor.catalog.Current(), p.table); docs != nil {
+		return p.writeInsertDocuments(ctx, docs)
+	}
 	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
 		SQL: p.insertSelectSQL, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
@@ -61,6 +64,12 @@ func (p *postgresWriteStatement) execInsertSelect(
 	if err != nil {
 		return nil, err
 	}
+	s.kept.selected = true
+	return p.writeInsertDocuments(ctx, docs)
+}
+
+func (p *postgresWriteStatement) writeInsertDocuments(ctx context.Context, docs [][]byte) (*Result, error) {
+	s := p.session
 	var b strings.Builder
 	b.WriteString("INSERT INTO ")
 	b.WriteString(quoteSQLIdentifier(p.table))

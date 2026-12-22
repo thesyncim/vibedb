@@ -121,6 +121,7 @@ type statementContext struct {
 	// statement evaluates (SELECT lists, INSERT VALUES, defaults, MERGE)
 	// draws from the same sequences and sees the same currval.
 	sequences query.SequenceProvider
+	kept      *keptInsertRows
 
 	// attempts[:depth] are the pushed attempt contexts, innermost last. A
 	// slot holds a never-canceled attempt for reuse; a canceled attempt is
@@ -479,6 +480,11 @@ func (c *statementContext) Value(key any) any {
 	if key == (query.ClockContextKey{}) {
 		c.mu.Unlock()
 		return &c.clock
+	}
+	if key == (keptInsertRowsKey{}) && c.kept != nil {
+		kept := c.kept
+		c.mu.Unlock()
+		return kept
 	}
 	if key == (statementSequencesKey{}) && c.sequences != nil {
 		sequences := c.sequences

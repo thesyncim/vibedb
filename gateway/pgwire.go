@@ -321,6 +321,7 @@ type postgresSession struct {
 	txDDL              *sessionDDLState
 	ddlSavepoints      []sessionDDLSavepoint
 	sequences          sessionSequences
+	kept               keptInsertRows
 	tempSession        *driver.Session
 	tempSavepointNames []string
 	clock              sessionClock
@@ -520,6 +521,7 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 	}
 	s.stmtCtx.clock = s.stampStatementClock(parent)
 	s.stmtCtx.sequences = s.sequenceSession()
+	s.stmtCtx.kept = &s.kept
 	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
 	if err != nil {
 		return nil, err
