@@ -103,10 +103,17 @@ func TestColumnFastFiltersParityAndZeroAllocs(t *testing.T) {
 	for _, tc := range queries {
 		t.Run(tc.name, func(t *testing.T) {
 			var want Exec
-			if err := tc.q.RunInto(&want, FromFile(snap)); err != nil {
-				t.Fatal(err)
+			wantRun := func() {
+				if err := tc.q.RunInto(&want, FromFile(snap)); err != nil {
+					t.Fatal(err)
+				}
 			}
+			wantRun()
+			wantRun()
 			defer want.Release()
+			if allocs := testing.AllocsPerRun(50, wantRun); allocs != 0 {
+				t.Fatalf("%s packed expected 0 warm allocs, got %.2f", tc.name, allocs)
+			}
 			got := Exec{Options: ExecOptions{Workers: 1}}
 			defer got.Release()
 			run := func() { runViaBatchedColumns(t, &got, snap, tc.q) }
@@ -116,7 +123,7 @@ func TestColumnFastFiltersParityAndZeroAllocs(t *testing.T) {
 				t.Fatalf("%s mismatch: got=%s want=%s", tc.name, resultKey(got.Result), resultKey(want.Result))
 			}
 			if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
-				t.Fatalf("%s expected 0 warm allocs, got %.2f", tc.name, allocs)
+				t.Fatalf("%s unpacked expected 0 warm allocs, got %.2f", tc.name, allocs)
 			}
 		})
 	}
