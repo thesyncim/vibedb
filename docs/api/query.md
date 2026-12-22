@@ -180,6 +180,9 @@ Start with zero-valued `ExecOptions`. Each field has a finite default.
 | Durable batch / workers | 4,096 rows / `GOMAXPROCS` | Set `BatchRows` / `Workers` |
 | Execution memory target | 64 MiB (heap min 64 KiB) | — |
 
+A durable read that fits in one batch runs on the calling goroutine and starts
+no workers.
+
 A required operation that exceeds its budget returns an error such as
 `*ResultBudgetError`. Discard the result. With `ResultRows = 2` the
 three-row segment above returns `query: result has 3 rows, exceeding
