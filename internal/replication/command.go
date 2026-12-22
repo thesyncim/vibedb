@@ -404,9 +404,10 @@ func OpenRelationMutationBytes(
 // MutationView is one borrowed, validated mutation. Key and Value are
 // capacity-clamped, read-only aliases into the command envelope.
 type MutationView struct {
-	Kind  MutationKind
-	Key   []byte
-	Value []byte
+	Kind      MutationKind
+	Key       []byte
+	Value     []byte
+	ReturnDoc bool
 	// Times borrows the writing statement's times, or is nil.
 	Times *hlc.StatementTimes
 	// Compare aliases the canonical fixed compare payload for
@@ -508,15 +509,17 @@ func (i *MutationIterator) Next() bool {
 	end := valueStart + valueLen
 	next := end
 	var times *hlc.StatementTimes
-	if i.b[1] != 0 {
+	flags := i.b[1]
+	if flags&mutationFlagTimed != 0 {
 		end -= hlc.StatementTimesBytes
 		times = (*hlc.StatementTimes)(i.b[end:next])
 	}
 	i.current = MutationView{
-		Kind:  kind,
-		Times: times,
-		Key:   i.b[keyStart:valueStart:valueStart],
-		Value: i.b[valueStart:end:end],
+		Kind:      kind,
+		ReturnDoc: flags&mutationFlagReturnDoc != 0,
+		Times:     times,
+		Key:       i.b[keyStart:valueStart:valueStart],
+		Value:     i.b[valueStart:end:end],
 	}
 	if kind.carriesCompare() {
 		i.current.Compare = i.b[valueStart:end:end]
@@ -641,7 +644,7 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 			mutation := &batch.Mutations[mutationIndex]
 			valueBytes := mutationWireValueBytes(*mutation)
 			frame[cursor] = byte(mutation.Kind)
-			frame[cursor+1] = timedByte(mutation.Times)
+			frame[cursor+1] = mutationFlags(*mutation)
 			appendU16(frame, cursor+2, uint16(len(mutation.Key)))
 			appendU32(frame, cursor+4, uint32(valueBytes))
 			cursor += mutationHeaderBytes
@@ -1196,7 +1199,7 @@ func TransactionMutationDigest(
 			}
 			var header [mutationHeaderBytes]byte
 			header[0] = byte(mutation.Kind)
-			header[1] = timedByte(mutation.Times)
+			header[1] = mutationFlags(mutation)
 			binary.LittleEndian.PutUint16(header[2:4], uint16(len(mutation.Key)))
 			binary.LittleEndian.PutUint32(header[4:8], uint32(mutationWireValueBytes(mutation)))
 			_, _ = h.Write(header[:])
@@ -1300,7 +1303,7 @@ func (digester *TransactionMutationDigester) Digest(
 			}
 			clear(digester.mutationHeader[:])
 			digester.mutationHeader[0] = byte(mutation.Kind)
-			digester.mutationHeader[1] = timedByte(mutation.Times)
+			digester.mutationHeader[1] = mutationFlags(mutation)
 			binary.LittleEndian.PutUint16(digester.mutationHeader[2:4], uint16(len(mutation.Key)))
 			binary.LittleEndian.PutUint32(digester.mutationHeader[4:8], uint32(mutationWireValueBytes(mutation)))
 			_, _ = h.Write(digester.mutationHeader[:])
@@ -1522,6 +1525,9 @@ func validateMutation(mutation Mutation) error {
 	if mutation.Times != nil && (!mutation.Kind.StoresRow() || !mutation.Times.Valid()) {
 		return semantic("mutation statement times")
 	}
+	if mutation.ReturnDoc && !mutation.Kind.CanReturnDoc() {
+		return semantic("mutation return doc flag")
+	}
 	switch mutation.Kind {
 	case MutationPutConflict:
 		if _, _, ok := OpenConflictValue(mutation.Value); !ok || !zeroExpected {
@@ -1565,11 +1571,21 @@ func validateMutation(mutation Mutation) error {
 	return nil
 }
 
-func timedByte(times *hlc.StatementTimes) byte {
-	if times != nil {
-		return 1
+const (
+	mutationFlagTimed     byte = 1 << 0
+	mutationFlagReturnDoc byte = 1 << 1
+	mutationFlagMask      byte = mutationFlagTimed | mutationFlagReturnDoc
+)
+
+func mutationFlags(mutation Mutation) byte {
+	var flags byte
+	if mutation.Times != nil {
+		flags |= mutationFlagTimed
 	}
-	return 0
+	if mutation.ReturnDoc {
+		flags |= mutationFlagReturnDoc
+	}
+	return flags
 }
 
 func mutationWireValueBytes(mutation Mutation) int {
@@ -2005,8 +2021,10 @@ func validateMutationBytes(src []byte, count uint32) error {
 		}
 		header := src[cursor : cursor+mutationHeaderBytes]
 		kind := MutationKind(header[0])
-		timed := header[1] == 1
-		if header[1] > 1 || timed && !kind.StoresRow() {
+		flags := header[1]
+		timed := flags&mutationFlagTimed != 0
+		returnDoc := flags&mutationFlagReturnDoc != 0
+		if flags&^mutationFlagMask != 0 || timed && !kind.StoresRow() || returnDoc && !kind.CanReturnDoc() {
 			return semantic("mutation reserved byte")
 		}
 		keyLen := int(binary.LittleEndian.Uint16(header[2:4]))
