@@ -150,6 +150,51 @@ func TestRun(t *testing.T) {
 	}
 }
 
+// marks counts the marks a statement takes.
+type marks struct {
+	tableaccess.Txn
+	taken int
+}
+
+func (m *marks) Mark(ctx context.Context) (tableaccess.Mark, error) {
+	m.taken++
+	return m.Txn.Mark(ctx)
+}
+
+// TestRunMarks checks that only a statement that may have to undo a batch
+// takes a mark.
+func TestRunMarks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rows  inserts
+		rules Rules
+		after []After
+		stops bool // a failed Apply may change something
+		want  int
+	}{
+		{name: "one batch", rows: inserts{"a"}},
+		{name: "one batch through rules", rows: inserts{"a"}, rules: rules{}},
+		{name: "duplicate", rows: inserts{"old"}, rules: rules{}},
+		{name: "refused before any row", rows: inserts{"bad"}, rules: rules{}},
+		{name: "two batches", rows: inserts{"a", "b", "c"}, rules: rules{}, want: 1},
+		{name: "after step", rows: inserts{"a"}, after: []After{&watcher{}}, want: 1},
+		{name: "writer that may stop halfway", rows: inserts{"a"}, stops: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txn, to := open(t, "old")
+			m := &marks{Txn: txn}
+			to.Txn, to.Rules, to.After, to.Whole = m, tc.rules, tc.after, !tc.stops
+			_, err := new(Write).Run(t.Context(), tc.rows, to)
+			if m.taken != tc.want {
+				t.Fatalf("%d marks, want %d (error %v)", m.taken, tc.want, err)
+			}
+			if err != nil && !slices.Equal(stored(t, txn), []string{"old"}) {
+				t.Fatalf("stored %v after a failed statement", stored(t, txn))
+			}
+		})
+	}
+}
+
 // TestLogReplays checks that every reader sees each change once and in
 // order, from memory and from the scratch file.
 func TestLogReplays(t *testing.T) {

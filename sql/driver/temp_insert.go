@@ -101,6 +101,16 @@ func (c *conn) execInsertTemp(
 			return result{affected: int64(len(tree.Rows))}, nil
 		}
 	}
+	if s.insertSource == nil && !tree.HasConflictAction() {
+		affected, err := c.insertValuesMemory(ctx, s, tbl, args, &triggers, returning, returned)
+		if err != nil {
+			return nil, err
+		}
+		if !c.inActiveTx() && c.triggerDepth == 0 {
+			c.temps.applyOnCommit()
+		}
+		return result{affected: affected}, nil
+	}
 	// Collect candidate documents from either INSERT ... SELECT or VALUES.
 	var candidateDocs [][]byte
 	if s.insertSource != nil {

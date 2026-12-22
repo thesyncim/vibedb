@@ -90,6 +90,10 @@ func (c *conn) insertLocked(
 			return res, directErr
 		}
 	}
+	if !tree.HasConflictAction() {
+		limits.MaxBatchBytes = maxInsertBytes
+		return c.insertValuesLocked(ctx, statement, args, t, limits, returning, returned)
+	}
 	conflictUpdate := tree.OnConflictUpdate
 	if err := validateConflictAction(statement, tree.Table, t.meta, args); err != nil {
 		return nil, err
@@ -125,8 +129,8 @@ func (c *conn) insertLocked(
 		rows:      newInsertRows(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
 		statement: statement, insert: tree, args: args,
 		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
-		rawValidated: c.argsRawValidated, storeChecksTypes: !tree.HasConflictAction(),
-		documents: flatBufPtr, keys: &c.insertKeyRaw,
+		rawValidated: c.argsRawValidated,
+		documents:    flatBufPtr, keys: &c.insertKeyRaw,
 	}
 	if inserts.rows.triggers {
 		// Trigger tables insert through a transaction, which runs the rows'
@@ -150,17 +154,15 @@ func (c *conn) insertLocked(
 					if tree.OnConflictDoNothing {
 						continue
 					}
-					if conflictUpdate != nil {
-						return nil, fmt.Errorf(
-							"%w: candidate key %q appears twice in one VALUES batch",
-							ErrUpsertCardinality, key,
-						)
-					}
+					return nil, fmt.Errorf(
+						"%w: candidate key %q appears twice in one VALUES batch",
+						ErrUpsertCardinality, key,
+					)
 				}
-				return nil, inserts.refuse(document, fmt.Errorf(
+				return nil, fmt.Errorf(
 					"%w: %q appears twice in one VALUES batch",
 					ErrDuplicatePrimaryKey, key,
-				))
+				)
 			}
 			seen[key] = struct{}{}
 		}
@@ -210,7 +212,7 @@ func (c *conn) insertLocked(
 	if err := checkTableUnique(ctx, t, seeds); err != nil {
 		return nil, err
 	}
-	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, tree.HasConflictAction()); err != nil {
+	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, true); err != nil {
 		return nil, err
 	}
 	fkUpsertCascade := conflictUpdate != nil && c.db.hasReferencingForeignKeysLocked(tree.Table)
@@ -266,11 +268,6 @@ func (c *conn) insertLocked(
 			return nil, err
 		}
 		return affectedResult(int64(len(seeds))), nil
-	}
-	if !tree.HasConflictAction() {
-		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
-			return nil, err
-		}
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err

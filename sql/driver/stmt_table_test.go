@@ -143,69 +143,117 @@ func TestFileTransactionAccess(t *testing.T) {
 	}
 }
 
-// TestInsertStatementUndo checks that a failed INSERT leaves the transaction
-// as it was, also when earlier batches were written, and leaks no savepoint.
+// TestInsertStatementUndo checks on every local engine that a failed INSERT
+// leaves nothing behind, also when earlier batches were written, and leaks no
+// savepoint.
 func TestInsertStatementUndo(t *testing.T) {
-	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "undo.vdb"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	for _, text := range []string{
-		`CREATE TABLE p (id INTEGER PRIMARY KEY)`,
-		`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (v < 1000), p INTEGER REFERENCES t(id), u INTEGER UNIQUE)`,
-		`INSERT INTO t (id, v) VALUES (7, 7)`,
+	for _, engine := range []struct {
+		name, dsn string
+		tx        bool
+		rows      int // the largest statement
+	}{
+		{"file transaction", "file", true, 600},
+		{"file", "file", false, 40},
+		{"memory transaction", ":memory:", true, 600},
+		{"memory", ":memory:", false, 600},
 	} {
-		if _, err := db.Exec(text); err != nil {
-			t.Fatalf("%s: %v", text, err)
-		}
-	}
-	rows := func(n int, last string) string {
-		text := `INSERT INTO t (id, v, p, u) VALUES `
-		for i := range n {
-			text += fmt.Sprintf(`(%d, 1, NULL, NULL), `, 1000+i)
-		}
-		return text + last
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	count := func() (n int) {
-		t.Helper()
-		if err := tx.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	for i := range 3 * maxSavepointFrames {
-		n := 3
-		if i < 6 {
-			n = 600
-		}
-		text := []string{
-			rows(n, `(7, 1, NULL, NULL)`),
-			rows(n, `(1, 1000, NULL, NULL)`),
-			rows(n, `(1, 1, 99, NULL)`),
-			rows(n, `(1, 1, NULL, 5), (2, 1, NULL, 5)`),
-		}[i%4]
-		if _, err := tx.Exec(text); err == nil {
-			t.Fatalf("statement %d succeeded", i)
-		}
-		if got := count(); got != 1 {
-			t.Fatalf("%d rows after failed statement %d", got, i)
-		}
-	}
-	// A row may refer to one that comes later in the same statement.
-	if _, err := tx.Exec(rows(600, `(1, 1, 2, 5), (2, 1, 1, 6)`)); err != nil {
-		t.Fatal(err)
-	}
-	if got := count(); got != 603 {
-		t.Fatalf("%d rows, want 603", got)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := engine.dsn
+			if dsn == "file" {
+				dsn = filepath.Join(t.TempDir(), "undo.vdb")
+			}
+			db, err := sql.Open("vibedb", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			for _, text := range []string{
+				`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (v < 1000), p INTEGER REFERENCES t(id), u INTEGER UNIQUE)`,
+				`INSERT INTO t (id, v) VALUES (7, 7)`,
+				`CREATE TABLE plain (id INTEGER PRIMARY KEY, v INTEGER CHECK (v < 1000))`,
+				`INSERT INTO plain (id, v) VALUES (7, 7), (8, 8)`,
+			} {
+				if _, err := db.Exec(text); err != nil {
+					t.Fatalf("%s: %v", text, err)
+				}
+			}
+			var run interface {
+				Exec(string, ...any) (sql.Result, error)
+				QueryRow(string, ...any) *sql.Row
+			} = db
+			if engine.tx {
+				tx, err := db.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				run = tx
+			}
+			count := func(table string) (n, sum int) {
+				t.Helper()
+				if err := run.QueryRow(`SELECT count(*), sum(v) FROM `+table).Scan(&n, &sum); err != nil {
+					t.Fatal(err)
+				}
+				return n, sum
+			}
+			rows := func(n int, last string) string {
+				text := `INSERT INTO t (id, v, p, u) VALUES `
+				for i := range n {
+					text += fmt.Sprintf(`(%d, 1, NULL, NULL), `, 1000+i)
+				}
+				return text + last
+			}
+			for i := range 3 * maxSavepointFrames {
+				n := 3
+				if i < 8 {
+					n = engine.rows
+				}
+				text := []string{
+					rows(n, `(7, 1, NULL, NULL)`),
+					rows(n, `(1, 1000, NULL, NULL)`),
+					rows(n, `(1, 1, 99, NULL)`),
+					rows(n, `(1, 1, NULL, 5), (2, 1, NULL, 5)`),
+				}[i%4]
+				if _, err := run.Exec(text); err == nil {
+					t.Fatalf("statement %d succeeded", i)
+				}
+				if n, sum := count("t"); n != 1 || sum != 7 {
+					t.Fatalf("%d rows, sum %d after failed statement %d", n, sum, i)
+				}
+			}
+			// One batch and no steps after it: the statement takes no mark.
+			for _, last := range []string{`(7, 1)`, `(9, 1)`, `(NULL, 1)`, `(1, 1000)`} {
+				if _, err := run.Exec(`INSERT INTO plain (id, v) VALUES (9, 9), (10, 10), ` + last); err == nil {
+					t.Fatalf("a row %s was stored", last)
+				}
+				if n, sum := count("plain"); n != 2 || sum != 15 {
+					t.Fatalf("%d rows, sum %d after a row %s failed", n, sum, last)
+				}
+			}
+			// RETURNING keeps a memory table of plain columns off its own path.
+			var id int
+			if err := run.QueryRow(`INSERT INTO plain (id, v) VALUES (9, 9), (7, 1) RETURNING id`).Scan(&id); err == nil {
+				t.Fatal("a duplicate key was stored")
+			}
+			if n, sum := count("plain"); n != 2 || sum != 15 {
+				t.Fatalf("%d rows, sum %d after a failed INSERT into plain", n, sum)
+			}
+			if err := run.QueryRow(`INSERT INTO plain (id, v) VALUES (9, 9) RETURNING id`).Scan(&id); err != nil || id != 9 {
+				t.Fatalf("returned %d: %v", id, err)
+			}
+			// A row may refer to one that comes later in the same statement.
+			if _, err := run.Exec(rows(engine.rows, `(1, 1, 2, 5), (2, 1, 1, 6)`)); err != nil {
+				t.Fatal(err)
+			}
+			if n, _ := count("t"); n != engine.rows+3 {
+				t.Fatalf("%d rows, want %d", n, engine.rows+3)
+			}
+			if tx, ok := run.(*sql.Tx); ok {
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

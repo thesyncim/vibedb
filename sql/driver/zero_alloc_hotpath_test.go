@@ -175,9 +175,10 @@ func TestZeroAllocInsertAndColumnarUpdateScratchCapacityCaps(t *testing.T) {
 			cap(cn.insertSeeds), cn.insertSeen == nil)
 	}
 
-	// Follow-up small multi-row INSERT must re-warm and succeed cleanly.
+	// Follow-up small multi-row INSERT must re-warm and succeed cleanly. A
+	// conflict clause keeps it on the path the bulk INSERT used.
 	smallStmt := prepareZeroAllocStmt(t, rawConn,
-		`INSERT INTO docs (id, n) VALUES (?, ?), (?, ?)`,
+		`INSERT INTO docs (id, n) VALUES (?, ?), (?, ?) ON CONFLICT (id) DO NOTHING`,
 	)
 	if _, err := smallStmt.Exec([]sqldriver.Value{"s-1", int64(1), "s-2", int64(2)}); err != nil {
 		t.Fatalf("follow-up small insert: %v", err)

@@ -61,6 +61,25 @@ type txDMLWork struct {
 	staged      []stagedTxMutation
 	batch, keys []byte
 }
+
+// recycle empties the buffers for the next statement and drops each one that
+// grew past its bound. The rows of insert's batches are bounded already.
+func (w *txDMLWork) recycle() {
+	if cap(w.staged) > 512 {
+		w.staged = nil
+	}
+	if len(w.seen) > maxRetainedInsertSeen {
+		w.seen = nil
+	}
+	clear(w.seen)
+	if w.batch = w.batch[:0]; cap(w.batch) > 32<<10 {
+		w.batch = nil
+	}
+	if w.keys = w.keys[:0]; cap(w.keys) > 8<<10 {
+		w.keys = nil
+	}
+}
+
 type txTable struct {
 	reusable        mutationPool
 	work            *txDMLWork
@@ -1475,13 +1494,9 @@ func (t *tx) execMutationCore(
 	}
 	defer func() {
 		clear(m.staged)
-		clear(work.seen)
-		if cap(m.staged) <= 128 && cap(work.batch) <= 32<<10 && cap(work.keys) <= 8<<10 {
-			work.staged = m.staged[:0]
-			work.batch = work.batch[:0]
-			work.keys = work.keys[:0]
-			state.work = work
-		}
+		work.staged = m.staged[:0]
+		work.recycle()
+		state.work = work
 	}()
 	switch statement.Kind() {
 	case query.DMLInsert:

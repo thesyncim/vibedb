@@ -69,6 +69,8 @@ type Write struct {
 	ctx  context.Context
 	to   Target
 	rows int64
+	mark tableaccess.Mark
+	held bool         // mark is taken
 	emit func() error // w.flush, bound once
 	undo uncanceled
 }
@@ -83,7 +85,12 @@ func (*uncanceled) Err() error                  { return nil }
 
 // Target is what a statement writes: a table and the rules and steps that
 // come with it. Rules may be nil. After steps run in order.
+//
+// Whole says that a failed Writer.Apply changes nothing. A statement that
+// writes one batch and has no After steps then needs no mark. A nil Txn says
+// that the caller undoes a failed statement.
 type Target struct {
+	Whole  bool
 	Txn    tableaccess.Txn
 	Writer tableaccess.Writer
 	Rules  Rules
@@ -93,22 +100,21 @@ type Target struct {
 // Run makes every change src produces and returns how many rows it changed.
 // A failed statement leaves nothing behind.
 func (w *Write) Run(ctx context.Context, src Source, to Target) (int64, error) {
-	mark, err := to.Txn.Mark(ctx)
-	if err != nil {
-		return 0, err
-	}
 	if w.emit == nil {
-		w.emit = w.flush
+		w.emit = func() error { return w.flush(false) }
 	}
-	if s, ok := src.(Marked); ok {
-		s.Since(mark)
-	}
-	w.ctx, w.to, w.rows = ctx, to, 0
-	err = w.run(src)
-	rows := w.rows
+	w.ctx, w.to, w.rows, w.held = ctx, to, 0, false
+	err := w.run(src)
+	rows, mark := w.rows, w.mark
 	w.ctx, w.to = nil, Target{}
 	w.in.Reset()
 	w.out.Reset()
+	if !w.held {
+		if err != nil {
+			rows = 0
+		}
+		return rows, err
+	}
 	if err == nil {
 		return rows, to.Txn.Release(ctx, mark)
 	}
@@ -135,12 +141,27 @@ func (e *UndoError) Error() string {
 
 func (e *UndoError) Unwrap() []error { return []error{e.Cause, e.Undo} }
 
+// hold takes the statement's mark, unless it has one.
+func (w *Write) hold() (err error) {
+	if !w.held && w.to.Txn != nil {
+		w.mark, err = w.to.Txn.Mark(w.ctx)
+		w.held = err == nil
+	}
+	return err
+}
+
 func (w *Write) run(src Source) error {
 	w.in.Reset()
+	if s, ok := src.(Marked); ok {
+		if err := w.hold(); err != nil {
+			return err
+		}
+		s.Since(w.mark)
+	}
 	if err := src.Each(w.ctx, &w.in, w.emit); err != nil {
 		return err
 	}
-	if err := w.flush(); err != nil {
+	if err := w.flush(true); err != nil {
 		return err
 	}
 	for _, after := range w.to.After {
@@ -151,17 +172,19 @@ func (w *Write) run(src Source) error {
 	return nil
 }
 
-// flush makes the changes waiting in w.in and empties it.
-func (w *Write) flush() error {
+// flush makes the changes waiting in w.in and empties it. last says the
+// source has no more.
+func (w *Write) flush(last bool) error {
+	whole := last && w.to.Whole && len(w.to.After) == 0
 	if w.to.Rules == nil {
-		if err := w.apply(&w.in); err != nil {
+		if err := w.apply(&w.in, whole); err != nil {
 			return err
 		}
 	} else {
 		for from := 0; from < w.in.Len(); {
 			w.out.Reset()
 			n, refused := w.to.Rules.Apply(w.ctx, &w.in, from, &w.out)
-			if err := w.apply(&w.out); err != nil {
+			if err := w.apply(&w.out, whole && refused == nil && n == w.in.Len()); err != nil {
 				return err
 			}
 			if refused != nil {
@@ -174,9 +197,15 @@ func (w *Write) flush() error {
 	return nil
 }
 
-func (w *Write) apply(c *tableaccess.Changes) error {
+// apply writes one batch. whole says nothing can fail after it.
+func (w *Write) apply(c *tableaccess.Changes, whole bool) error {
 	if c.Len() == 0 {
 		return nil
+	}
+	if !whole {
+		if err := w.hold(); err != nil {
+			return err
+		}
 	}
 	if _, err := w.to.Writer.Apply(w.ctx, c); err != nil {
 		return err

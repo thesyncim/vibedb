@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
 
 	dml "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -27,7 +28,8 @@ type insertWork struct {
 	placement *placementBinding
 	route     insertPreflightState
 	row       int
-	batch     int // rows to a batch
+	batch     int  // rows to a batch
+	cancels   bool // the statement's context can be canceled
 
 	after     []dml.After
 	keys      insertedForeignKeys
@@ -36,21 +38,12 @@ type insertWork struct {
 	log       dml.Log
 }
 
-// begin sets up the statement whose rows f encodes.
-func (w *insertWork) begin(f valuesInsert, placement *placementBinding) {
-	w.values, w.placement, w.row, w.batch = f, placement, 0, insertBatchRows
+// begin sets up the statement whose rows f encodes, in batches of at most
+// batch rows.
+func (w *insertWork) begin(ctx context.Context, f valuesInsert, placement *placementBinding, batch int) {
+	w.values, w.placement, w.row, w.batch = f, placement, 0, batch
 	w.route = insertPreflightState{text: w.route.text[:0]}
-	w.after = w.after[:0]
-	if f.rows.completes && f.rows.meta.compiledConstraintsFor().perRow {
-		// An expression in VALUES may draw from the sequence a default also
-		// draws from. PostgreSQL finishes one row before it starts the next.
-		for i := range f.insert.Rows {
-			if len(f.insert.Rows[i].Exprs) != 0 {
-				w.batch = 1
-				break
-			}
-		}
-	}
+	w.after, w.cancels = w.after[:0], contextCanCancel(ctx)
 }
 
 // end drops what the statement lent and keeps the buffers.
@@ -60,43 +53,37 @@ func (w *insertWork) end() {
 	clear(w.after)
 }
 
-// Each implements dml.Source over the rows of VALUES.
-func (w *insertWork) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
-	f := &w.values
-	cancellable := contextCanCancel(ctx)
-	for i := range f.insert.Rows {
-		if cancellable {
-			if err := contextCheckpoint(ctx); err != nil {
+// Each implements dml.Source. It only counts the rows of VALUES: Apply encodes
+// each one, because an expression in it may draw from the sequence that the
+// row's defaults draw from next.
+func (w *insertWork) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
+	for range w.values.insert.Rows {
+		if c.Insert(nil, nil); c.Len() == w.batch {
+			if err := emit(); err != nil {
 				return err
 			}
-		}
-		document, err := f.encode(&f.insert.Rows[i])
-		if err != nil {
-			return err
-		}
-		if c.Insert(nil, document); c.Len() < w.batch {
-			continue
-		}
-		if err := emit(); err != nil {
-			return err
-		}
-		if f.documents != nil {
-			*f.documents = (*f.documents)[:0]
 		}
 	}
 	return nil
 }
 
 // Apply implements dml.Rules.
-func (w *insertWork) Apply(_ context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (int, error) {
+func (w *insertWork) Apply(ctx context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (int, error) {
 	f := &w.values
 	if f.keys != nil {
 		*f.keys = (*f.keys)[:0]
 	}
+	if f.documents != nil {
+		*f.documents = (*f.documents)[:0]
+	}
 	for i := from; i < in.Len(); i++ {
-		_, document := in.New(i)
+		if w.cancels {
+			if err := contextCheckpoint(ctx); err != nil {
+				return 0, err
+			}
+		}
 		f.rows.refused = false
-		document, key, err := f.complete(document)
+		document, key, err := f.row(&f.insert.Rows[w.row])
 		if err == nil && w.placement != nil {
 			err = w.route.add(w.placement, document, w.row)
 		}
@@ -128,7 +115,8 @@ func (k *insertedForeignKeys) Done(ctx context.Context) error {
 	return k.t.checkParents(ctx, k.state, k.t.savepoints[k.mark].tables[k.state.name])
 }
 
-// insertedTriggers fires the AFTER triggers of an INSERT.
+// insertedTriggers fires the AFTER triggers of an INSERT, and of the updates
+// an ON CONFLICT makes instead.
 type insertedTriggers struct{ dmlTriggers }
 
 func (d *insertedTriggers) Changed(ctx context.Context, c *tableaccess.Changes) error {
@@ -136,8 +124,13 @@ func (d *insertedTriggers) Changed(ctx context.Context, c *tableaccess.Changes) 
 		return nil
 	}
 	for i := range c.Len() {
+		event := sqlast.TriggerInsert
+		if c.Kind(i) == tableaccess.Update {
+			event = sqlast.TriggerUpdate
+		}
+		_, old := c.Old(i)
 		_, document := c.New(i)
-		if err := d.fireRow(ctx, document, nil, sqlast.TriggerInsert); err != nil {
+		if err := d.fireRow(ctx, document, old, event); err != nil {
 			return err
 		}
 	}
@@ -195,13 +188,13 @@ func (t *tx) insertValues(ctx context.Context, m *txStatement, args []any, retur
 	}
 	meta := state.incarnation.meta
 	w := &work.insert
-	w.begin(valuesInsert{
+	w.begin(ctx, valuesInsert{
 		rows:      newInsertRows(len(tree.Rows), meta, state.schema, tree.Overriding, c.exprEnv(), m.limits.MaxDocumentBytes, &state.validationTape),
 		statement: m.statement, insert: tree, args: args,
 		primary: state.primary, primaries: state.incarnation.primaries, maxKeyBytes: m.limits.MaxKeyBytes,
 		rawValidated: c.argsRawValidated,
 		documents:    &work.batch, keys: &work.keys,
-	}, c.clusterBinding(m.tableName))
+	}, c.clusterBinding(m.tableName), insertBatchRows)
 	defer w.end()
 
 	if len(meta.ForeignKeys) != 0 {
@@ -231,7 +224,7 @@ func (t *tx) insertValues(ctx context.Context, m *txStatement, args []any, retur
 		*last = append(*last, &w.returning)
 	}
 	access := state.accessFor(t)
-	rows, err := w.write.Run(ctx, w, dml.Target{Txn: (*txAccess)(t), Writer: access, Rules: w, After: w.after})
+	rows, err := w.write.Run(ctx, w, dml.Target{Whole: true, Txn: (*txAccess)(t), Writer: access, Rules: w, After: w.after})
 	if err != nil {
 		return nil, err
 	}
@@ -239,4 +232,179 @@ func (t *tx) insertValues(ctx context.Context, m *txStatement, args []any, retur
 		*returned = w.returning.cursor
 	}
 	return result{affected: rows}, nil
+}
+
+// insertedParents is insertedForeignKeys outside a transaction.
+type insertedParents struct{ access *fileAccess }
+
+func (*insertedParents) Changed(context.Context, *tableaccess.Changes) error { return nil }
+
+func (p *insertedParents) Done(ctx context.Context) error {
+	a := p.access
+	return a.c.db.validateInsertForeignKeysAutocommitLocked(ctx, a.name, a.table, a.rows)
+}
+
+// fileInsert is what a connection keeps for INSERT ... VALUES into file
+// tables outside a transaction.
+type fileInsert struct {
+	work    insertWork
+	access  fileAccess
+	parents insertedParents
+}
+
+// insertValuesLocked runs INSERT ... VALUES without ON CONFLICT into a file
+// table outside a transaction.
+func (c *conn) insertValuesLocked(ctx context.Context, statement *query.DMLStatement, args []any, t *table, limits durable.Options, returning *query.Statement, returned *query.Cursor) (sqldriver.Result, error) {
+	if returning != nil && returned == nil {
+		return nil, errors.New("vibedb: internal RETURNING cursor is nil")
+	}
+	tree := statement.Tree().Insert
+	if c.fileInsert == nil {
+		c.fileInsert = new(fileInsert)
+	}
+	f := c.fileInsert
+	w, access := &f.work, &f.access
+	c.flatInsertBuf, c.insertKeyRaw = c.flatInsertBuf[:0], c.insertKeyRaw[:0]
+	w.begin(ctx, valuesInsert{
+		rows:      newInsertRows(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
+		statement: statement, insert: tree, args: args,
+		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
+		rawValidated: c.argsRawValidated, storeChecksTypes: true,
+		documents: &c.flatInsertBuf, keys: &c.insertKeyRaw,
+	}, c.clusterBinding(tree.Table), math.MaxInt)
+	*access = fileAccess{c: c, table: t, name: tree.Table, limits: limits, claims: access.claims, rows: c.insertSeeds[:0], values: &w.values}
+	defer func() {
+		c.insertSeeds, access.rows = access.rows, nil
+		access.c, access.table = nil, nil
+		w.end()
+		c.resetInsertScratch(true, false, false)
+	}()
+	if len(t.meta.ForeignKeys) != 0 {
+		f.parents.access = access
+		w.after = append(w.after, &f.parents)
+	}
+	if returning != nil {
+		w.returning = returningRows{conn: c, statement: returning}
+		w.after = append(w.after, &w.returning)
+	}
+	rows, err := w.write.Run(ctx, w, dml.Target{Whole: true, Txn: access, Writer: access, Rules: w, After: w.after})
+	if err == nil {
+		err = access.Commit(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if returning != nil {
+		*returned = w.returning.cursor
+	}
+	return affectedResult(rows), nil
+}
+
+// memoryParents checks that every inserted row's parents exist and records
+// the links to them, once all rows are written.
+type memoryParents struct {
+	access *memoryAccess
+	owner  *stmt
+}
+
+func (*memoryParents) Changed(context.Context, *tableaccess.Changes) error { return nil }
+
+func (p *memoryParents) Done(ctx context.Context) error {
+	a := p.access
+	c, t := a.c, a.table
+	if !t.directFKs() {
+		plan := c.memoryFKPlan()
+		defer plan.close()
+		plan.triggerOwner = p.owner
+		for i := range a.undo {
+			key := a.undo[i].key
+			plan.recordEdit(t.name, key, nil, t.rows.get(key), false, false)
+		}
+		return plan.stageMemoryRows(ctx, t, nil)
+	}
+	for i := range a.undo {
+		if i&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		key := a.undo[i].key
+		if err := c.temps.checkDirectFKs(t, t.rows.get(key)); err != nil {
+			return err
+		}
+		t.publishFKs(key)
+	}
+	return nil
+}
+
+// memoryInsert is what a connection keeps for INSERT ... VALUES into memory
+// tables.
+type memoryInsert struct {
+	work    insertWork
+	access  memoryAccess
+	parents memoryParents
+	keys    []byte
+}
+
+// insertValuesMemory runs INSERT ... VALUES without ON CONFLICT into a memory
+// or temporary table. The caller fires BEFORE STATEMENT triggers and owns the
+// savepoint of a statement with triggers.
+func (c *conn) insertValuesMemory(ctx context.Context, s *stmt, t *tempTable, args []any, triggers *dmlTriggers, returning *query.Statement, returned *query.Cursor) (int64, error) {
+	if returning != nil && returned == nil {
+		return 0, errors.New("vibedb: internal RETURNING cursor is nil")
+	}
+	tree, limits := s.tree.Insert, tempMutationLimits()
+	// A trigger's own INSERT may run while this one fires its triggers.
+	m := c.memoryInsert
+	if c.memoryInsert = nil; m == nil {
+		m = new(memoryInsert)
+	}
+	w, access := &m.work, &m.access
+	c.flatInsertBuf = c.flatInsertBuf[:0]
+	w.begin(ctx, valuesInsert{
+		rows:      newInsertRows(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
+		statement: s.mutation, insert: tree, args: args,
+		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
+		rawValidated: c.argsRawValidated,
+		documents:    &c.flatInsertBuf, keys: &m.keys, memory: t,
+	}, nil, insertBatchRows)
+	if len(tree.Rows) == 1 {
+		// Rows of one batch cannot share a trigger's output buffer.
+		w.values.rows.image = &c.triggerScratch
+	}
+	access.c, access.table = c, t
+	defer func() {
+		access.forget()
+		access.c, access.table = nil, nil
+		w.end()
+		w.log.Close()
+		if cap(m.keys) > maxRetainedFlatInsertBuf {
+			m.keys = nil
+		}
+		if cap(c.flatInsertBuf) > maxRetainedFlatInsertBuf {
+			c.flatInsertBuf = nil
+		}
+		c.memoryInsert = m
+	}()
+	if len(t.fks) != 0 {
+		m.parents = memoryParents{access: access, owner: s}
+		w.after = append(w.after, &m.parents)
+	}
+	last := &w.after
+	if triggers.afterRows || triggers.afterStatement {
+		w.log.Readers = w.log.Readers[:0]
+		last = &w.log.Readers
+		w.after = append(w.after, &w.log)
+		w.triggers = insertedTriggers{*triggers}
+		*last = append(*last, &w.triggers)
+	}
+	if returning != nil {
+		w.returning = returningRows{conn: c, statement: returning}
+		*last = append(*last, &w.returning)
+	}
+	rows, err := w.write.Run(ctx, w, dml.Target{Txn: access, Writer: access, Rules: w, After: w.after})
+	if err == nil && returning != nil {
+		*returned = w.returning.cursor
+	}
+	return rows, err
 }
