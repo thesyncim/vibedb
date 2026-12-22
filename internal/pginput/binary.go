@@ -16,9 +16,20 @@ func Bytea(s string, check func() error) (bool, error) {
 			}
 			checkpoint = i + 4096
 		}
-		c := s[i]
-		i++
 		if hex {
+			rem := len(s) - i
+			if check != nil && checkpoint-i < rem {
+				rem = checkpoint - i
+			}
+			if rem >= 16 {
+				even := rem &^ 1
+				if allHexASCII(s[i : i+even]) {
+					i += even
+					continue
+				}
+			}
+			c := s[i]
+			i++
 			switch c {
 			case ' ', '\t', '\r', '\n':
 				continue
@@ -27,7 +38,19 @@ func Bytea(s string, check func() error) (bool, error) {
 				return false, nil
 			}
 			i++
-		} else if c == '\\' {
+		} else {
+			rem := len(s) - i
+			if check != nil && checkpoint-i < rem {
+				rem = checkpoint - i
+			}
+			if next := strings.IndexByte(s[i:i+rem], '\\'); next < 0 {
+				i += rem
+				continue
+			} else if next > 0 {
+				i += next
+				continue
+			}
+			i++
 			if i < len(s) && s[i] == '\\' {
 				i++
 				continue
@@ -61,15 +84,21 @@ func BitString(s string, width int, varying bool, check func() error) (bool, err
 	if n > 1<<31-1 || width != 0 && (n > int64(width) || !varying && n != int64(width)) {
 		return false, nil
 	}
-	for i := 0; i < len(s); i++ {
-		if check != nil && i%4096 == 0 {
-			if err := check(); err != nil {
-				return false, err
-			}
+	if check == nil {
+		if hex {
+			return allHexASCII(s), nil
 		}
-		if hex && hexValue[s[i]] == 0 || !hex && s[i]-'0' > 1 {
+		return allBits01(s), nil
+	}
+	for i := 0; i < len(s); {
+		if err := check(); err != nil {
+			return false, err
+		}
+		end := min(i+4096, len(s))
+		if hex && !allHexASCII(s[i:end]) || !hex && !allBits01(s[i:end]) {
 			return false, nil
 		}
+		i = end
 	}
 	return true, nil
 }
