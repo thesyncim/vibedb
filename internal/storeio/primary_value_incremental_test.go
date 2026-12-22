@@ -127,3 +127,24 @@ func TestLeafPrefixSearchMeasuresFew(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanUnplacedZeroAlloc pins that warm size-guided leaf planning allocates
+// nothing on the caller's reusable planner.
+func TestPlanUnplacedZeroAlloc(t *testing.T) {
+	records := leafPrefixRecords("regular", CompactPrimaryStripeMaxRows)
+	planner, err := NewPrimaryValueLeafWindowPlanner(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := planner.PlanUnplaced(records, CommonPrimaryLeafMaxExtentBytes); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, _, _, err := planner.PlanUnplaced(records, CommonPrimaryLeafMaxExtentBytes); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("PlanUnplaced warm allocs = %v, want 0", allocs)
+	}
+}
