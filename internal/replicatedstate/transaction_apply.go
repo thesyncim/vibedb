@@ -528,6 +528,19 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		plan.command.resultCode = ResultTransactionReclaimed
 		return plan, nil
 	}
+	if m.routeGate.Draining() && control.BeginWall < math.MaxInt64 {
+		// A coordinator is an active control until its retirement, so a begin
+		// that applies during a drain must not create one: the drain's
+		// operation (schema DDL, topology step) already relies on there being
+		// none. Raising the reclaim floor past this begin refuses it for good
+		// without keeping a record: a later copy of the same begin is refused
+		// after the drain ends too, the transaction can never commit, and every
+		// abort-side transition of it settles as applied. The requester runs the
+		// statement again under a new begin.
+		plan.delta.reclaimFloor = control.BeginWall + 1
+		plan.command.resultCode = ResultTransactionReclaimed
+		return plan, nil
+	}
 	ceiling := m.maxRetainedTransactions()
 	if state.TransactionControlCount > ceiling-2 {
 		preview := m.selectRetiredTransactionReclaimCandidates(
@@ -1326,9 +1339,8 @@ func (m *Machine) planTargetStagePrepared(
 	// failed condition does. It never waits: the vote is decided here, at
 	// apply, from the replicated intent rows alone. A prepare that arrives
 	// while the group's route gate is draining votes no the same way, so a
-	// drain never gains a prepared participant. A coordinator begun in the
-	// same entry is still an active control, and holds the drain until its
-	// abort and retirement apply (syncRouteGateHolds).
+	// drain never gains a prepared participant. A coordinator begin never
+	// reaches here during a drain (planCoordinatorBeginPrepare).
 	foreignIntent := m.routeGate.Draining()
 	relations := command.RelationBatches()
 relationLoop:

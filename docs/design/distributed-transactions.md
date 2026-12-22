@@ -203,6 +203,11 @@ already ended. Each group therefore keeps a reclaim floor
 - A creation whose begin is below the floor is refused with result code
   22 (`ResultTransactionReclaimed`). The refusal writes nothing, and the
   same bytes are refused again on every retry.
+- A coordinator begin that applies while the group drains writes for a
+  schema or topology step is refused the same way, with the floor raised
+  past it. The drain therefore gains no new transaction to wait for, and
+  a late copy of that begin stays refused after the drain ends.
+  Transactions begun before the drain still finish.
 - An abort-side transition on a control that is absent settles as
   applied, writing nothing, when it carries a begin below the floor. That
   covers an abort, a retirement that records an abort, a manifest append
@@ -232,7 +237,8 @@ coordinator wave carries the refused begin and settles below the floor.
 A participant prepare refused the same way votes no. Either way the
 abort keeps code 22, and the PostgreSQL writer re-plans the statement
 under a new identity. The new identity has a fresh begin above the
-floor, so the client sees one statement.
+floor, so the client sees one statement. During a drain it retries until
+the drain ends or the statement times out or is cancelled.
 
 ### Memory and admission
 
@@ -503,6 +509,7 @@ listed above do not spill to scratch files yet either.
 | A creation below a group's reclaim floor is refused and writes nothing, and every kind of creation is covered. | `TestReclaimFloorCoversEveryCreation`, `TestReclaimFloorRefusesLatePrepareAfterReclaim` in [transaction_reclaim_floor_test.go](../../internal/replicatedstate/transaction_reclaim_floor_test.go) |
 | A staging transaction that a floor refuses raises its record's begin and reissues the stage, and its stages carry the record's begin, not their read timestamp. | `TestReclaimFloorLiveTransactionRaisesBegin`; `TestLiveRF3StagesCarryRaisedRecordBegin` in [replicated_txn_begin_test.go](../../gateway/replicated_txn_begin_test.go) |
 | A durable request whose coordinator begin a floor refused aborts from any interrupted wave, and its abort tail, manifest appends included, settles below the floor. | `TestDurableRequestRunnerBeginRefusedAtFloorResumesFromEveryWave` in [replicated_request_floor_test.go](../../gateway/replicated_request_floor_test.go); `TestReclaimFloorSettlesRefusedRequestAbortTail`, `TestReclaimFloorSettlesRefusedRequestManifestAppend` in [transaction_reclaim_floor_abort_test.go](../../internal/replicatedstate/transaction_reclaim_floor_abort_test.go) |
+| A coordinator begin met by a drain is refused for good, on every replica and across a reopen, and transactions begun earlier still finish. | `TestCoordinatorBeginDuringDrainIsRefusedForGood`, `TestSchemaChangeAppliesAroundDrainedBegin`, `TestRefusedBeginKeepsOlderTransactions` in [transaction_coordinator_drain_test.go](../../internal/replicatedstate/transaction_coordinator_drain_test.go) |
 | A statement aborted at a floor is re-planned under a new identity, and any other abort is not. | `TestPostgreSQLCoordinatedWriteRetriesReclaimedAbort` in [pgwire_write_reclaimed_test.go](../../internal/gatewayruntime/pgwire_write_reclaimed_test.go) |
 | The recovery lease check writes nothing. Owner progress renews the lease, and a reopened journal starts a full lease. | `TestJournalCoordinatorRecoveryLeaseIsWriteFreeAndRenewedByProgress` in [journal_test.go](../../internal/distributedtxn/journal_test.go) |
 

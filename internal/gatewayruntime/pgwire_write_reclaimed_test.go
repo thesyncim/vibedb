@@ -19,6 +19,7 @@ type reclaimedWriteService struct {
 	abortCode  uint32
 	aborts     int
 	identities []durableExecBatchIdentity
+	onAttempt  func()
 }
 
 func (s *reclaimedWriteService) ExecBatchMode(ctx context.Context, authority serviceauthz.Authority, id durableExecBatchIdentity, qs []gateway.Query, mode gateway.DurableSQLExecutionMode) (durableExecBatchExecuteResult, error) {
@@ -27,6 +28,9 @@ func (s *reclaimedWriteService) ExecBatchMode(ctx context.Context, authority ser
 		return result, err
 	}
 	s.identities = append(s.identities, id)
+	if s.onAttempt != nil {
+		s.onAttempt()
+	}
 	if s.aborts > 0 {
 		s.aborts--
 		return result, &gateway.DurableSQLAbortError{ResultCode: s.abortCode}
@@ -63,6 +67,36 @@ func TestPostgreSQLCoordinatedWriteRetriesReclaimedAbort(t *testing.T) {
 		}
 		if writer.record.Query != nil {
 			t.Fatalf("recipe retained after the statement: %+v", writer.record)
+		}
+	})
+	// A drain refuses every begin until it ends. The statement waits for it
+	// past a fixed attempt count, and reports the refusal once the statement itself ends.
+	t.Run("drain", func(t *testing.T) {
+		service := &reclaimedWriteService{abortCode: replicatedstate.ResultTransactionReclaimed, aborts: 10}
+		writer, err := openPostgresDurableWriter(filepath.Join(t.TempDir(), "outbox"), authority, service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		if result, err := writer.Write(t.Context(), authority, gateway.Query{SQL: sql}); err != nil || result == nil {
+			t.Fatalf("write result=%v err=%v", result, err)
+		}
+		writer.recoveryWindow = 0 // it bounds other refusals, not this one
+		service.aborts = 1 << 20
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		attempts := len(service.identities)
+		service.onAttempt = func() {
+			if len(service.identities) == attempts+3 {
+				cancel()
+			}
+		}
+		_, err = writer.Write(ctx, authority, gateway.Query{SQL: sql})
+		if got := len(service.identities) - attempts; got != 3 {
+			t.Fatalf("statement made %d attempts, want it to end when cancelled during the third", got)
+		}
+		if !postgresWriteReclaimed(err) || writer.record.Query != nil {
+			t.Fatalf("write during an unfinished drain: err=%v recipe=%v", err, writer.record.Query)
 		}
 	})
 	t.Run("other abort", func(t *testing.T) {
