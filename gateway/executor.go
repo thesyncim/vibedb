@@ -276,6 +276,8 @@ type Result struct {
 	Kind              shardservice.ResponseKind
 	Columns           []shardservice.Column
 	Rows              colwire.Rows
+	// parts, when set, holds the rows instead of Rows, by shard (plan.apart).
+	parts []colwire.Rows
 	// stream, when set, carries the rows instead of Rows: a read the
 	// caller asked to stream (withSQLStreamRequest). The caller closes it.
 	stream        *cursorStream
@@ -1661,6 +1663,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 
 	var columns []shardservice.Column
 	var rows colwire.Rows
+	var parts []colwire.Rows
 	if len(pl.aggregates) != 0 {
 		if len(pl.groupKeys) != 0 {
 			columns, rows, err = mergeGroupedAggregateRows(
@@ -1680,6 +1683,14 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 				columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
 			}
 		}
+	} else if pl.apart {
+		columns, err = validateRowResults(results)
+		parts = make([]colwire.Rows, len(results))
+		for i := range results {
+			if err == nil {
+				parts[i] = results[i].Rows
+			}
+		}
 	} else {
 		columns, rows, err = mergeRowsWindow(results, pl.order, pl.offset, pl.limit, pl.hasLimit)
 	}
@@ -1693,6 +1704,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 		ObservedTimestamp: totals.observed,
 		Columns:           columns,
 		Rows:              rows,
+		parts:             parts,
 	}, nil
 }
 

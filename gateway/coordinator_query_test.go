@@ -630,5 +630,6 @@ func evalCoordinatorRows(
 ) (colwire.Rows, error) {
 	sources := newCoordinatorSources(tables, nil)
 	sources.ordinals = true
-	return evalCoordinatorRowsWithStats(ctx, compiled, root, nil, tables, &sources, nil, rows, profile, memory, cancel, args)
+	return evalCoordinatorRowsWithStats(ctx, compiled, root, nil, tables, &sources, nil,
+		[]colwire.Rows{rows.Slice(0, rows.Len()/2), {}, rows.Slice(rows.Len()/2, rows.Len())}, profile, memory, cancel, args)
 }
