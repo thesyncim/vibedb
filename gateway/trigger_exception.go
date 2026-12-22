@@ -2,6 +2,8 @@ package gateway
 
 import sqlast "github.com/thesyncim/vibedb/sql"
 
+const exceptionMark = "vibedb_exception"
+
 func (e *distributedTriggerEmitter) BeginTriggerException(_ []*sqlast.Statement) error {
 	return e.session.Savepoint(e.ctx, exceptionMark)
 }

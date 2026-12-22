@@ -306,7 +306,7 @@ func (s *stmt) Close() error {
 	s.seqDDL = nil
 	s.extDDL = nil
 	if s.funcDDL != nil && s.funcDDL.call != nil {
-		s.funcDDL.call.close()
+		_ = s.funcDDL.call.Close()
 	}
 	s.funcDDL = nil
 	s.hnswDDL = nil

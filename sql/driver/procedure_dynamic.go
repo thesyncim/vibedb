@@ -13,30 +13,29 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// DynamicProcedure holds a single prepared command per CALL, never per
+// dynamicStep holds a single prepared command per CALL, never per
 // catalog entry. It owns the text because VM strings borrow scratch space.
-type DynamicProcedure[T interface{ Close() error }] struct {
-	into   sqlfunc.IntoTargets
-	Step   T
-	Args   []any
+type dynamicStep[S interface{ Close() error }] struct {
+	step   S
+	args   []any
 	source string
 	index  int
 	order  []int
 }
 
-func (d *DynamicProcedure[T]) Close() error {
+func (d *dynamicStep[S]) Close() error {
 	if d.source == "" {
 		return nil
 	}
-	err := d.Step.Close()
-	*d = DynamicProcedure[T]{}
+	err := d.step.Close()
+	*d = dynamicStep[S]{}
 	return err
 }
 
-// Finish releases borrowed inputs and drops unusually large plans. Gateways
+// finish releases borrowed inputs and drops unusually large plans. Gateways
 // with table-level authorization always reprepare under the current identity.
-func (d *DynamicProcedure[T]) Finish(err error, reuse bool) error {
-	clear(d.Args)
+func (d *dynamicStep[S]) finish(err error, reuse bool) error {
+	clear(d.args)
 	if !reuse || err != nil || len(d.source) > 64<<10 || len(d.order) > 1024 {
 		if closeErr := d.Close(); closeErr != nil {
 			return errors.Join(err, closeErr)
@@ -45,9 +44,9 @@ func (d *DynamicProcedure[T]) Finish(err error, reuse bool) error {
 	return err
 }
 
-// Bind verifies a single statement before allowing the caller's ordinary
+// bind verifies a single statement before allowing the caller's ordinary
 // prepare path to perform catalog lookup, authorization and routing.
-func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int, locals []sqlfunc.Value, inputs []any, prepare func(context.Context, string, int, bool) (T, error)) error {
+func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Procedure, index int, locals []sqlfunc.Value, inputs []any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -95,21 +94,21 @@ func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int,
 		for i, n := range order {
 			order[i] = slots[n]
 		}
-		step, err := prepare(ctx, text, len(order), into.Count > 0 || into.Cursor != 0)
+		step, err := host.PrepareStep(ctx, text, len(order), into.Count > 0 || into.Cursor != 0)
 		if err != nil {
 			return err
 		}
-		*d = DynamicProcedure[T]{into: into, source: source, index: index, Step: step, order: order, Args: make([]any, len(order))}
+		*d = dynamicStep[S]{source: source, index: index, step: step, order: order, args: make([]any, len(order))}
 	}
-	_, err := bindProcedureSlots(d.order, locals, inputs, d.Args)
+	_, err := bindProcedureSlots(d.order, locals, inputs, d.args)
 	if err != nil {
-		return d.Finish(err, false)
+		return d.finish(err, false)
 	}
 	return nil
 }
 
-func (c *conn) prepareDynamic(ctx context.Context, text string, n int, into bool) (*stmt, error) {
-	step, err := c.prepareContext(ctx, text)
+func (call *procedureCall) PrepareStep(ctx context.Context, text string, n int, into bool) (*stmt, error) {
+	step, err := call.conn.prepareContext(ctx, text)
 	if err != nil {
 		return nil, err
 	}
@@ -125,9 +124,6 @@ func (c *conn) prepareDynamic(ctx context.Context, text string, n int, into bool
 	return step, nil
 }
 
-// Into reports whether this execution expects a row.
-func (d *DynamicProcedure[T]) Into() bool { return d.into.Count > 0 || d.into.Cursor != 0 }
-
 // Adapt the connection-owned row buffer without allocating a cursor handle.
 type procedureCursor rows
 
@@ -135,24 +131,16 @@ func (r *procedureCursor) Next() bool            { return r.cursor.Next() }
 func (r *procedureCursor) Cell(i int) query.Cell { return r.cursor.Cell(i) }
 func (r *procedureCursor) Close() error          { return (*rows)(r).Close() }
 
-type procedureRows interface {
+// ProcedureRows are the rows of one statement; the reader closes them.
+type ProcedureRows interface {
 	Next() bool
 	Cell(int) query.Cell
 	Close() error
 }
 
-// Fetch copies only the first row before releasing the borrowed result.
-// STRICT probes one more row without materializing a second set of values.
-func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns []string, rows procedureRows) error {
-	return fetchProcedureRow(d.into, locals, columns, rows)
-}
-
-// FetchInto consumes a prepared statement's result in the current VM frame.
-func (p *Procedure) FetchInto(index int, locals []sqlfunc.Value, columns []string, rows procedureRows) error {
-	return fetchProcedureRow(p.block.IntoTargets(index), locals, columns, rows)
-}
-
-func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns []string, rows procedureRows) (err error) {
+// fetchProcedureRow copies only the first row before releasing the borrowed
+// result. STRICT probes one more row without materializing a second set.
+func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns []string, rows ProcedureRows) (err error) {
 	defer func() {
 		if e := rows.Close(); e != nil {
 			err = errors.Join(e, err)
@@ -171,7 +159,7 @@ func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, colum
 	return nil
 }
 
-func assignProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns []string, rows procedureRows, found bool) error {
+func assignProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns []string, rows ProcedureRows, found bool) error {
 	if target.IsRecord() {
 		return target.StageRecord(locals, columns, found, func(i int) (sqlfunc.Value, error) { return procedureValue(rows.Cell(i)) })
 	}

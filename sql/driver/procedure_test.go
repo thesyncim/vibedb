@@ -1,8 +1,12 @@
 package driver
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	ast "github.com/thesyncim/vibedb/sql"
@@ -33,24 +37,95 @@ func TestProcedureSharedPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Steps() != 2 || p.StepParams(0) != 2 || p.StepParams(1) != 3 {
-		t.Fatal("unexpected procedure plan")
-	}
-	var values [8]any
-	if err := p.BindCall(t.Context(), parse("CALL log_change(?, ?)").Call, []any{int64(42), "edited"}, &values); err != nil {
+	run, host := new(ProcedureRun[*fakeStep]), new(fakeProcedureHost)
+	if err := run.Prepare(t.Context(), host, p, parse("CALL log_change(?, ?)").Call); err != nil {
 		t.Fatal(err)
 	}
-	var scratch [3]any
-	if got := p.BindStep(0, &values, scratch[:]); len(got) != 2 || got[0] != "edited" || got[1] != int64(42) {
-		t.Fatalf("insert bindings: %v", got)
+	args := []any{int64(42), "edited"}
+	call := func(implicit bool) error {
+		host.log = host.log[:0]
+		if err := run.Bind(args); err != nil {
+			t.Fatal(err)
+		}
+		return run.Execute(t.Context(), implicit, nil)
 	}
-	if got := p.BindStep(1, &values, scratch[:]); len(got) != 3 || got[0] != "edited" || got[1] != "edited" || got[2] != int64(42) {
-		t.Fatalf("update bindings: %v", got)
+	for _, tc := range []struct {
+		implicit bool
+		fail     string
+		want     string
+	}{
+		{true, "", "begin,exec edited 42,exec edited edited 42,commit"},
+		{false, "", "mark,exec edited 42,exec edited edited 42,release"},
+		{true, "exec edited edited 42", "begin,exec edited 42,exec edited edited 42,rollback"},
+		{false, "exec edited edited 42", "mark,exec edited 42,exec edited edited 42,undo,release"},
+		{false, "release", "mark,exec edited 42,exec edited edited 42,release,failed"},
+		{true, "begin", "begin"},
+		{false, "mark", "mark"},
+	} {
+		host.fail = tc.fail
+		if err := call(tc.implicit); (err != nil) != (tc.fail != "") {
+			t.Errorf("implicit %v, failing %q: %v", tc.implicit, tc.fail, err)
+		}
+		if got := strings.Join(host.log, ","); got != tc.want {
+			t.Errorf("implicit %v, failing %q:\ngot  %s\nwant %s", tc.implicit, tc.fail, got, tc.want)
+		}
 	}
-	if allocs := testing.AllocsPerRun(100, func() { p.BindStep(1, &values, scratch[:]) }); allocs != 0 {
-		t.Fatalf("binding allocated %g objects", allocs)
+	host.fail, host.quiet = "", true
+	if allocs := testing.AllocsPerRun(100, func() { _ = call(true) }); allocs != 0 {
+		t.Fatalf("a prepared CALL allocated %g objects", allocs)
+	}
+	if err := run.Close(); err != nil || host.open != 0 {
+		t.Fatalf("closing left %d statements open: %v", host.open, err)
 	}
 }
+
+type fakeStep struct{ host *fakeProcedureHost }
+
+func (s *fakeStep) Close() error { s.host.open--; return nil }
+
+// fakeProcedureHost records what a CALL asks of its session.
+type fakeProcedureHost struct {
+	log   []string
+	fail  string
+	quiet bool
+	open  int
+}
+
+func (h *fakeProcedureHost) note(event string) error {
+	if h.quiet {
+		return nil
+	}
+	h.log = append(h.log, event)
+	if event == h.fail {
+		return errors.New(event)
+	}
+	return nil
+}
+
+func (h *fakeProcedureHost) PrepareStep(context.Context, string, int, bool) (*fakeStep, error) {
+	h.open++
+	return &fakeStep{h}, nil
+}
+
+func (h *fakeProcedureHost) ExecStep(_ context.Context, _ *fakeStep, args []any) error {
+	if h.quiet {
+		return nil
+	}
+	return h.note("exec " + strings.TrimSuffix(fmt.Sprintln(args...), "\n"))
+}
+
+func (h *fakeProcedureHost) QueryStep(context.Context, *fakeStep, []any, int) ([]string, ProcedureRows, error) {
+	return nil, nil, errors.New("no queries")
+}
+
+func (h *fakeProcedureHost) ReusePlans() bool                               { return true }
+func (h *fakeProcedureHost) Begin(context.Context, TxOptions) error         { return h.note("begin") }
+func (h *fakeProcedureHost) Commit(context.Context) error                   { return h.note("commit") }
+func (h *fakeProcedureHost) Rollback(context.Context) error                 { return h.note("rollback") }
+func (h *fakeProcedureHost) Savepoint(context.Context, string) error        { return h.note("mark") }
+func (h *fakeProcedureHost) RollbackTo(context.Context, string) error       { return h.note("undo") }
+func (h *fakeProcedureHost) ReleaseSavepoint(context.Context, string) error { return h.note("release") }
+func (h *fakeProcedureHost) MarkFailed()                                    { _ = h.note("failed") }
 
 func TestProcedure(t *testing.T) {
 	for _, mode := range []string{"memory", "file"} {

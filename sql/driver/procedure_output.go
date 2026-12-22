@@ -35,8 +35,8 @@ func (p *Procedure) AppendOutputSchema(dst []query.OutputColumn) []query.OutputC
 }
 
 func (s *stmt) outputProcedure() *Procedure {
-	if s != nil && s.funcDDL != nil && s.funcDDL.call != nil && len(s.funcDDL.call.def.outputs) > 0 {
-		return s.funcDDL.call.def
+	if s != nil && s.funcDDL != nil && s.funcDDL.call != nil && len(s.funcDDL.call.Def.outputs) > 0 {
+		return s.funcDDL.call.Def
 	}
 	return nil
 }
