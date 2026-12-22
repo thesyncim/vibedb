@@ -213,6 +213,7 @@ type statementScalar struct {
 	groupedCardinality bool
 	hasAggregate       bool
 	hasExtOrCustom     bool
+	replay             bool // [ExecOptions.Replay] of the current execution
 	// scoreSlot is the ==> slot every SCORE() node evaluates against, or -1
 	// when the statement uses no SCORE(). The query package's post-compile
 	// score pass sets it once SCORE()'s exactly-one-==> rule is proven;
@@ -241,8 +242,6 @@ type statementScalar struct {
 	// clock is the execution's resolved [Clock], set for the synchronous
 	// execution like sequences and catalogFuncs.
 	clock Clock
-	// replay is [ExecOptions.Replay].
-	replay bool
 	// subqueries is allocated lazily at prepare time only for statements that
 	// contain scalar subqueries, keeping ordinary statementScalar footprints
 	// compact and avoiding per-execution context zeroing when unused.
