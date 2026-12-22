@@ -41,14 +41,15 @@ func TestRefusedUnexplained(t *testing.T) {
 	}
 }
 
-// An UPDATE that hands a unique value from one row to another repeats a key
-// of the index, which one request cannot carry.
-func TestUpdateHandingOverUniqueValueRunsInTransaction(t *testing.T) {
+// One request cannot carry a key twice. An UPDATE that hands a unique value
+// from one row to another repeats it, and so does an INSERT of two equal keys,
+// which the transaction reports as a duplicate.
+func TestRepeatedKeyRunsInTransaction(t *testing.T) {
 	refused := fmt.Errorf("write: %w", ErrReplicatedSQLTransactionDuplicate)
-	for kind, want := range map[sqlast.Kind]bool{sqlast.KindUpdate: true, sqlast.KindInsert: false} {
+	for _, kind := range []sqlast.Kind{sqlast.KindUpdate, sqlast.KindInsert} {
 		p := &postgresWriteStatement{kind: kind}
-		if got := p.autocommitNeedsTransaction(refused); got != want {
-			t.Errorf("kind %v: %v, want %v", kind, got, want)
+		if !p.autocommitNeedsTransaction(refused) {
+			t.Errorf("kind %v did not run in a transaction", kind)
 		}
 		if p.autocommitNeedsTransaction(errors.Join(durable.ErrCommitOutcomeUnknown, refused)) {
 			t.Errorf("kind %v ran again after an unknown outcome", kind)
