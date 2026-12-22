@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/colwire"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -165,9 +165,9 @@ func TestE2ELocalGroupsEqualCentralCombiner(t *testing.T) {
 	if local.Rows.Len() != 4 || local.Rows.Len() != central.Rows.Len() {
 		t.Fatalf("row counts %d/%d", local.Rows.Len(), central.Rows.Len())
 	}
-	for i, row := range shardservice.JSONRows(&local.Rows) {
+	for i, row := range shardtest.JSONRows(&local.Rows) {
 		for j, cell := range row {
-			want := shardservice.JSONRow(&central.Rows, i)[j]
+			want := shardtest.JSONRow(&central.Rows, i)[j]
 			if cell.Null != want.Null || string(cell.Bytes) != string(want.Bytes) {
 				t.Fatalf("row %d col %d = %+v want %+v", i, j, cell, want)
 			}

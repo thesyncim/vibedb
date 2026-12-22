@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 // A scatter read pages every shard's rows through shard cursors: with a
@@ -45,7 +46,7 @@ func TestReplicatedSQLCursorPagesScatterReads(t *testing.T) {
 			t.Fatalf("%s: %v", shape, err)
 		}
 		out := make([][]string, res.Rows.Len())
-		for i, row := range shardservice.JSONRows(&res.Rows) {
+		for i, row := range shardtest.JSONRows(&res.Rows) {
 			for _, cell := range row {
 				out[i] = append(out[i], string(cell.Bytes))
 			}
@@ -104,7 +105,7 @@ func TestReplicatedSQLCursorOwnsItsRequest(t *testing.T) {
 			return nil, err
 		}
 		out := make([][]string, res.Rows.Len())
-		for i, row := range shardservice.JSONRows(&res.Rows) {
+		for i, row := range shardtest.JSONRows(&res.Rows) {
 			for _, cell := range row {
 				out[i] = append(out[i], string(cell.Bytes))
 			}
@@ -355,7 +356,7 @@ func TestReplicatedSQLCursorReplicaLossRestartsStatement(t *testing.T) {
 		t.Fatal("no cursor step ran")
 	}
 	seen := make(map[string]bool, rows)
-	for _, row := range shardservice.JSONRows(&res.Rows) {
+	for _, row := range shardtest.JSONRows(&res.Rows) {
 		id := string(row[0].Bytes)
 		if seen[id] {
 			t.Fatalf("row %s returned twice", id)
@@ -483,7 +484,7 @@ func TestReplicatedSQLCursorStreamsMergedPages(t *testing.T) {
 			t.Fatalf("%s: materialized %v (stream %v)", shape, err, base != nil && base.stream != nil)
 		}
 		var want []string
-		for _, row := range shardservice.JSONRows(&base.Rows) {
+		for _, row := range shardtest.JSONRows(&base.Rows) {
 			cells := make([]query.Cell, len(row))
 			for i, cell := range row {
 				cells[i] = query.NullCell()

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 func TestShardClientPreservesRuntimeSQLDiagnosticsAndRecovers(t *testing.T) {
@@ -71,7 +72,7 @@ func TestShardClientPreservesRuntimeSQLDiagnosticsAndRecovers(t *testing.T) {
 			recovery := ownedReq(`SELECT n FROM docs WHERE id = 'a1'`)
 			recovery.ExecutionMode = shardservice.ExecutionReadOnly
 			response, recoveryErr := client.Do(ctx, "shard-a", recovery)
-			if recoveryErr != nil || response.Rows.Len() != 1 || string(shardservice.JSONRow(&response.Rows, 0)[0].Bytes) != "1" {
+			if recoveryErr != nil || response.Rows.Len() != 1 || string(shardtest.JSONRow(&response.Rows, 0)[0].Bytes) != "1" {
 				t.Fatalf("same client did not recover: response=%+v error=%v", response, recoveryErr)
 			}
 		})
