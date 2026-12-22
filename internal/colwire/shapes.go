@@ -114,6 +114,9 @@ func (e *Encoder) appendShapeBlock(b *colBuilder, rows int, block *storeio.Colum
 	var plan *shapePlan
 	if b.typed || b.text == nil || len(b.text.lens) == 0 {
 		plan = e.planShape(b, shape)
+		if plan != nil && !b.typed && !shapeWorthSplitting(plan, shape) {
+			plan = nil
+		}
 	}
 	if plan != nil {
 		b.typed = true
@@ -189,6 +192,28 @@ func (e *Encoder) planShape(b *colBuilder, shape *storeio.ColumnShape) *shapePla
 		return nil
 	}
 	return p
+}
+
+// shapeWorthSplitting reports whether shape is a flat object whose variable
+// holes are all integer, dictionary, or missing columns. Nested objects, digit
+// templates, and spelled columns (such as decimal numbers) cost more CPU to
+// parse and re-render as text than they save on the wire when callers read
+// JSON text.
+func shapeWorthSplitting(plan *shapePlan, shape *storeio.ColumnShape) bool {
+	for i := range plan.steps[1:] {
+		st := &plan.steps[1+i]
+		if st.op == stepObject || st.op == stepArray {
+			return false
+		}
+		if st.op == stepHole {
+			switch shape.Columns[st.arg].Kind {
+			case storeio.ColumnBlockInts, storeio.ColumnBlockDict, storeio.ColumnBlockMissing:
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // maxShapePlans is the plans a column keeps for later leaves and results.

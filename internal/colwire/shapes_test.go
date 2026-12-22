@@ -96,7 +96,9 @@ func TestShapesReply(t *testing.T) {
 	rng := rand.New(rand.NewSource(3))
 	text := 0
 	snapshot := shapeTable(t, rows, func(i int) string {
-		v := shapeValue(rng, i, 1)
+		v := fmt.Sprintf(`{"status":"%s","country":"%s","plan":"%s","level":%d,"active":%v}`,
+			[]string{"open", "closed", "pending"}[rng.Intn(3)], []string{"PT", "US", "DE", "FR"}[rng.Intn(4)],
+			[]string{"free", "pro", "enterprise"}[rng.Intn(3)], rng.Intn(5), rng.Intn(2) == 0)
 		text += len(v)
 		return v
 	})
