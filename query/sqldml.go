@@ -1073,20 +1073,57 @@ func (l *InsertFlatLayout) Compile(insert *sqlast.InsertStmt) ([]uint32, uint64)
 	return ordinals, keyJSONBytes
 }
 
-// ScansEveryDocument reports whether executing this statement means visiting
-// every document of the table: true for a filtered UPDATE or DELETE and
-// for one written without a WHERE, false for INSERT and DDL.
+// RowSelection says how a mutation chooses the rows it changes. "No WHERE"
+// and "a WHERE the row filter cannot evaluate" are separate values, so a
+// writer cannot take the second for the first and change every row.
+type RowSelection uint8
+
+const (
+	// SelectsNoRows is the zero value: INSERT, MERGE and DDL choose no rows
+	// of a table through a WHERE. A writer holding one has nothing to scan.
+	SelectsNoRows RowSelection = iota
+	// SelectsEveryRow is an UPDATE or DELETE with no WHERE.
+	SelectsEveryRow
+	// SelectsByRowFilter is a WHERE of path predicates over one table, which
+	// [DMLStatement.Filter] evaluates exactly.
+	SelectsByRowFilter
+	// SelectsByStatement is a WHERE only the full engine can evaluate: it
+	// computes over a column, reads another relation, or joins one. The rows
+	// come from [DMLStatement.JoinFilter]; the row filter refuses it.
+	SelectsByStatement
+)
+
+func (s RowSelection) String() string {
+	switch s {
+	case SelectsEveryRow:
+		return "every row"
+	case SelectsByRowFilter:
+		return "row filter"
+	case SelectsByStatement:
+		return "statement"
+	}
+	return "no rows"
+}
+
+// RowSelection reports how the statement chooses its rows. A writer switches
+// on it and refuses the values it does not handle.
 //
 // A storage adapter can answer equality or membership on the declared primary
-// key with point reads before opening this scan. That is an execution
+// key with point reads before opening a scan. That is an execution
 // optimization over the ordinary Filter tree, not a second AST lane.
-//
-// A caller uses it to decide whether to open a scan at all, and it is exported
-// rather than inferred because the inference — "filter is nil and kind is
-// DELETE" — is exactly the kind of thing that is right until a fifth statement
-// kind arrives.
-func (d *DMLStatement) ScansEveryDocument() bool {
-	return d.all || d.filter != nil
+func (d *DMLStatement) RowSelection() RowSelection {
+	switch {
+	case d.joinFilter != nil:
+		return SelectsByStatement
+	case d.filter != nil:
+		if d.filter.tree != nil && d.filter.tree.Where == nil {
+			return SelectsEveryRow
+		}
+		return SelectsByRowFilter
+	case d.all:
+		return SelectsEveryRow
+	}
+	return SelectsNoRows
 }
 
 // HasUpdateExpressions reports whether UPDATE carries at least one computed
@@ -1482,7 +1519,7 @@ type Filter struct {
 // statement that acts on every document — a DELETE with no WHERE — returns a
 // Filter that selects everything, so a caller writes one loop rather than two.
 // A statement that needs no scan at all is a caller error, because it means the
-// caller was about to read a table for nothing; [DMLStatement.ScansEveryDocument]
+// caller was about to read a table for nothing; [DMLStatement.RowSelection]
 // is the question to ask first.
 func (d *DMLStatement) Filter(e *Exec, args []any, visit func(key, doc []byte) error) (*Filter, error) {
 	if e == nil {
@@ -1491,9 +1528,11 @@ func (d *DMLStatement) Filter(e *Exec, args []any, visit func(key, doc []byte) e
 	if visit == nil {
 		return nil, fmt.Errorf("query: Filter requires a visit function")
 	}
-	if !d.ScansEveryDocument() {
+	if sel := d.RowSelection(); sel != SelectsEveryRow && sel != SelectsByRowFilter {
+		// A predicate the row filter cannot evaluate must never be dropped:
+		// that would select every row.
 		return nil, fmt.Errorf(
-			"query: %s has no document scan to filter", d.kind)
+			"query: %s has no document scan to filter: it selects by %s", d.kind, sel)
 	}
 	f := &d.scan
 	f.reset()

@@ -339,30 +339,10 @@ func materializeInteractiveConflictUpdate(
 	return doc, true, nil
 }
 
-func updateNeedsSelectEvaluation(update *sqlast.UpdateStmt) bool {
-	if update == nil {
-		return false
-	}
-	if len(update.OrderBy) != 0 || update.Limit != nil {
-		return true
-	}
-	if update.Filter == nil {
-		return false
-	}
-	return len(update.Filter.From) > 1 || update.Filter.With != nil || dmlExprHasSubquery(update.Filter.Where)
-}
-
-func deleteNeedsSelectEvaluation(del *sqlast.DeleteStmt) bool {
-	if del == nil {
-		return false
-	}
-	if len(del.OrderBy) != 0 || del.Limit != nil {
-		return true
-	}
-	if del.Filter == nil {
-		return false
-	}
-	return len(del.Filter.From) > 1 || del.Filter.With != nil || dmlExprHasSubquery(del.Filter.Where)
+// mutationNeedsSelect reports whether an UPDATE or DELETE chooses its rows by
+// running a SELECT over its WHERE rather than by filtering a table scan.
+func mutationNeedsSelect(dml *query.DMLStatement, orderBy []sqlast.OrderTerm, limit *sqlast.Operand) bool {
+	return len(orderBy) != 0 || limit != nil || dml.RowSelection() == query.SelectsByStatement
 }
 
 func (s *DistributedTxSession) buildMutationTargetSelect(

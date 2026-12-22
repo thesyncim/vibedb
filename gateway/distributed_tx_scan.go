@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -57,10 +58,17 @@ func (s *DistributedTxSession) forEachTableRow(ctx context.Context, snap *Snapsh
 	})
 }
 
+// errUnfilteredMutation refuses an UPDATE or DELETE whose WHERE this path
+// cannot evaluate. Running it without its filter would change every row.
+func errUnfilteredMutation(sel query.RowSelection) error {
+	return fmt.Errorf("gateway: mutation selects its rows by %s, which a table scan cannot evaluate", sel)
+}
+
 // forEachDMLTarget visits each row an UPDATE or DELETE selects, as it is
 // read. An exact primary-key predicate on a table sharded by its key is a
-// point read; any other predicate streams the table. A non-nil dml selects
-// by its WHERE; a nil dml visits every candidate. A WHERE the storage layer
+// point read; any other predicate streams the table. A WHERE that only the
+// full engine can evaluate is refused here: its rows come from
+// selectDistributedMutationCandidates. A WHERE the storage layer
 // evaluates exactly (FilterTerms) is pushed into the scan, so only selected
 // rows reach the gateway's statement code; any other WHERE runs through the
 // query engine's filter over the candidates. The row is borrowed until visit
@@ -81,16 +89,18 @@ func (s *DistributedTxSession) forEachDMLTarget(
 		filter *query.Filter
 		group  uint64
 	)
-	if dml != nil && dml.ScansEveryDocument() {
+	switch sel := dml.RowSelection(); sel {
+	case query.SelectsEveryRow:
+	default:
+		return errUnfilteredMutation(sel)
+	case query.SelectsByRowFilter:
 		terms, complete, err := dml.FilterTerms(args, nil)
 		if err != nil {
 			return err
 		}
 		if complete {
-			if len(terms) != 0 {
-				if push, err = tableaccess.PushdownFromFilter(terms, nil); err != nil {
-					return err
-				}
+			if push, err = tableaccess.PushdownFromFilter(terms, nil); err != nil {
+				return err
 			}
 		} else {
 			exec := &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
