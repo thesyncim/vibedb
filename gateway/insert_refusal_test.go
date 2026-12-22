@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -25,6 +26,8 @@ func TestRefusedUnexplained(t *testing.T) {
 		{"duplicate among rows", sqlast.KindInsert, false, refused(replicatedstate.ResultKeyExists), true},
 		{"type or CHECK", sqlast.KindInsert, true, refused(replicatedstate.ResultTypeViolation), true},
 		{"NOT NULL", sqlast.KindInsert, true, refused(replicatedstate.ResultNotNullViolation), true},
+		{"NULL key in one row", sqlast.KindInsert, true, rowkey.NotNull("id", true), false},
+		{"NULL key among rows", sqlast.KindInsert, false, rowkey.NotNull("id", true), true},
 		{"UPDATE", sqlast.KindUpdate, false, refused(replicatedstate.ResultTypeViolation), true},
 		{"DELETE", sqlast.KindDelete, false, refused(replicatedstate.ResultTypeViolation), false},
 		{"refused, but the outcome is unknown", sqlast.KindInsert, false, errors.Join(durable.ErrCommitOutcomeUnknown, refused(replicatedstate.ResultTypeViolation)), false},

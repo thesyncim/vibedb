@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -125,13 +126,15 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 
 // autocommitNeedsTransaction reports a one-request refusal that proves nothing
 // was staged and that the statement's own transaction does not share: its size,
-// an UPDATE or DELETE shape the request planner does not cover, or an UPDATE
-// in which one row takes a unique value that another gives up.
+// an expression as a key, an UPDATE or DELETE shape the request planner does
+// not cover, or an UPDATE in which one row takes a unique value that another
+// gives up.
 func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
 	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
+		errors.Is(err, errInsertKeyExpression) ||
 		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported) ||
 		p.kind == sqlast.KindUpdate && errors.Is(err, ErrReplicatedSQLTransactionDuplicate)
 }
@@ -150,8 +153,16 @@ func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 //
 // The rerun goes away once the shard returns the row and rule it refused.
 func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
+	if p.kind != sqlast.KindInsert && p.kind != sqlast.KindUpdate || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		return false
+	}
+	if p.kind == sqlast.KindInsert && p.insertSelectSQL == "" && store.IsNotNullViolation(err) {
+		// The gateway found a NULL key before it sent any row. One row has no
+		// earlier error.
+		return !p.insertOneRow && !p.defaultsPerRow()
+	}
 	var refusal *ReplicatedDataRefusalError
-	if p.kind != sqlast.KindInsert && p.kind != sqlast.KindUpdate || !errors.As(err, &refusal) || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+	if !errors.As(err, &refusal) {
 		return false
 	}
 	switch refusal.Code {
