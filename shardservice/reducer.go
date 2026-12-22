@@ -6,13 +6,12 @@ import (
 	"io"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
 )
 
-var reducerBlockDecoderPool = sync.Pool{
-	New: func() any { return new(exchange.BlockDecoder) },
-}
+var exchangeDecoders = sync.Pool{New: func() any { return new(colwire.Decoder) }}
 
 // executeExchangeReduce drains one hash partition, combines equal grouped
 // partials locally, and transfers the final rows into a second local mailbox.
@@ -50,9 +49,12 @@ func (c *shardConn) executeExchangeReduce(
 	if err != nil {
 		return reducerError(err)
 	}
-	decoder := reducerBlockDecoderPool.Get().(*exchange.BlockDecoder)
-	defer reducerBlockDecoderPool.Put(decoder)
-	row := make([]exchange.Cell, len(command.Kinds))
+	decoder := exchangeDecoders.Get().(*colwire.Decoder)
+	defer func() {
+		decoder.Release()
+		exchangeDecoders.Put(decoder)
+	}()
+	var rows colwire.Rows
 	for {
 		batch, pullErr := input.Pull(ctx)
 		if errors.Is(pullErr, io.EOF) {
@@ -62,26 +64,22 @@ func (c *shardConn) executeExchangeReduce(
 			return reducerError(pullErr)
 		}
 		if batch.Rows != 0 {
-			block, openErr := decoder.Open(batch.Data)
-			if openErr != nil || block.Columns() != uint32(len(command.Kinds)) ||
-				block.Rows() != batch.Rows {
-				return reducerError(errors.Join(exchange.ErrBlockData, openErr))
+			if err := exchange.ReadBlock(decoder, &rows, &batch, len(command.Kinds)); err != nil {
+				return reducerError(err)
 			}
-			for block.NextInto(row) {
-				if addErr := merger.Add(row); addErr != nil {
-					return reducerError(addErr)
-				}
+			if _, err := merger.Add(&rows); err != nil {
+				return reducerError(err)
 			}
 		}
 		if ackErr := input.Ack(batch.Producer, batch.Sequence); ackErr != nil {
 			return reducerError(ackErr)
 		}
 	}
-	rows, err := merger.Finish()
+	reduced, err := merger.Finish()
 	if err != nil {
 		return reducerError(err)
 	}
-	if err := pushReducedRows(ctx, output, rows, command.BlockRows, command.BlockBytes); err != nil {
+	if err := pushReducedRows(ctx, output, &reduced, command.BlockRows, command.BlockBytes); err != nil {
 		return reducerError(err)
 	}
 	return exchangeCompletion(ExchangeReduce)
@@ -97,46 +95,24 @@ func reducerError(err error) *ShardResponse {
 func pushReducedRows(
 	ctx context.Context,
 	output *exchange.Mailbox,
-	rows [][]exchange.Cell,
+	rows *colwire.Rows,
 	maxRows, maxBytes uint32,
 ) error {
-	if len(rows) == 0 {
-		return output.Push(ctx, exchange.Batch{Producer: 0, Final: true})
-	}
-	var builder exchange.BlockBuilder
-	if err := builder.Reset(nil, uint32(len(rows[0])), maxRows, maxBytes); err != nil {
-		return err
-	}
 	sequence := uint32(0)
-	for i := range rows {
-		err := builder.AppendRow(rows[i])
-		if !errors.Is(err, exchange.ErrBlockLimit) {
-			if err != nil {
+	for from := 0; ; sequence++ {
+		n := exchange.Fit(rows, from, maxRows, maxBytes)
+		batch := exchange.Batch{Sequence: sequence, Rows: uint32(n), Final: from+n == rows.Len()}
+		if n != 0 {
+			block := rows.Slice(from, from+n)
+			var err error
+			// A push hands the bytes over, so every block gets its own.
+			if batch.Data, err = exchange.AppendBlock(nil, &block, maxBytes); err != nil {
 				return err
 			}
-			continue
 		}
-		data, count := builder.Bytes()
-		if count == 0 {
+		if err := output.Push(ctx, batch); err != nil || batch.Final {
 			return err
 		}
-		if err := output.Push(ctx, exchange.Batch{
-			Producer: 0, Sequence: sequence, Rows: count, Data: data,
-		}); err != nil {
-			return err
-		}
-		sequence++
-		// The successful Push transferred data ownership to output. Starting
-		// with nil preserves that ownership and allocates only the next block.
-		if err := builder.Reset(nil, uint32(len(rows[0])), maxRows, maxBytes); err != nil {
-			return err
-		}
-		if err := builder.AppendRow(rows[i]); err != nil {
-			return err
-		}
+		from += n
 	}
-	data, count := builder.Bytes()
-	return output.Push(ctx, exchange.Batch{
-		Producer: 0, Sequence: sequence, Rows: count, Data: data, Final: true,
-	})
 }

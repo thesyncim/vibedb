@@ -103,8 +103,12 @@ func (e *Encoder) holdStrings(b *colBuilder, cells []query.Cell) {
 	}
 	if 2*len(b.dict.lens) <= len(cells) {
 		b.strHeld = strHeldCodes
-	} else if pattern && len(b.tmpl.appendValues(b.strCodes, cells)) == len(cells) {
-		b.strHeld = strHeldDigits
+	} else if pattern {
+		values := b.tmpl.appendValues(b.strCodes, cells)
+		b.strCodes = values[:len(b.strCodes)]
+		if len(values)-len(b.strCodes) == len(cells) {
+			b.strHeld = strHeldDigits
+		}
 	}
 }
 

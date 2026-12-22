@@ -19,6 +19,10 @@ type StreamOptions struct {
 	// BatchRows closes a batch once it holds at least this many rows; zero
 	// selects 4096. A batch can exceed it by one stored leaf.
 	BatchRows int
+	// Small spends encode time on the bytes of a short result: every string
+	// layout is tried, and rows too few to repay typed columns are written in
+	// both forms to keep the smaller.
+	Small bool
 	// MaxBytes, when positive, refuses a result whose estimated size before
 	// compression is larger. The estimate is an upper bound, 10 bytes for an
 	// integer and 12 for a decimal of any length, so it bounds the stream and

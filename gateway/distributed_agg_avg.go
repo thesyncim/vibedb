@@ -418,7 +418,6 @@ func finalizeAVGColumnsAndRows(
 
 	var avgBytes uint64
 	out := rows.Slice(0, rows.Len())
-	var text []byte
 	for _, slot := range avg.slots {
 		compute := computeExactAVGCell
 		if slot.float8 {
@@ -427,25 +426,18 @@ func finalizeAVGColumnsAndRows(
 		sums, counts := rows.Column(slot.sumCol), rows.Column(slot.countCol)
 		cells := make([]query.Cell, rows.Len())
 		for r := range cells {
-			var sum, count shardservice.Cell
-			sum, text = shardservice.JSONCell(text[:0], &sums[r])
-			count, text = shardservice.JSONCell(text, &counts[r])
-			cell, err := compute(sum, count, maxBytes)
+			cell, err := compute(&sums[r], &counts[r], maxBytes)
 			if err != nil {
 				return nil, colwire.Rows{}, err
 			}
 			if maxBytes != 0 {
-				cellLen := uint64(len(cell.Bytes))
-				if ^uint64(0)-avgBytes < cellLen || avgBytes+cellLen > maxBytes {
+				size := uint64(query.CellPayloadSize(&cell))
+				if ^uint64(0)-avgBytes < size || avgBytes+size > maxBytes {
 					return nil, colwire.Rows{}, fmt.Errorf("%w: AVG output exceeds aggregate byte cap", ErrMergeAggregate)
 				}
-				avgBytes += cellLen
+				avgBytes += size
 			}
-			if cell.Null {
-				cells[r] = query.NullCell()
-			} else if cells[r], err = query.ParseJSONCell(cell.Bytes); err != nil {
-				return nil, colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
-			}
+			cells[r] = cell
 		}
 		out.SetColumn(slot.outputCol, cells)
 	}
@@ -455,32 +447,33 @@ func finalizeAVGColumnsAndRows(
 // computeExactAVGCell computes AVG = SUM / COUNT exactly as one node's
 // query.Workspace prints it: PostgreSQL's numeric_div with select_div_scale.
 func computeExactAVGCell(
-	sumCell, countCell shardservice.Cell,
+	sumCell, countCell *query.Cell,
 	maxBytes uint64,
-) (shardservice.Cell, error) {
-	if countCell.Null {
-		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
+) (query.Cell, error) {
+	if countCell.IsNull() {
+		return query.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
 	}
-	cntBytes := bytes.TrimSpace(countCell.Bytes)
+	var countText, sumText [32]byte
+	cntBytes := spelledNumber(countCell, countText[:0])
 	if maxBytes != 0 && uint64(len(cntBytes)) > maxBytes {
-		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
+		return query.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
 	}
 	cntSmall, cntIsSmall, _, err := parseExactNonNegativeCount(cntBytes)
 	if err != nil {
-		return shardservice.Cell{}, errors.Join(ErrMergeAggregate, err)
+		return query.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
 	if cntIsSmall && cntSmall == 0 {
-		return shardservice.Cell{Null: true}, nil
+		return query.NullCell(), nil
 	}
-	if sumCell.Null {
-		return shardservice.Cell{Null: true}, nil
+	if sumCell.IsNull() {
+		return query.NullCell(), nil
 	}
-	sumBytes := bytes.TrimSpace(sumCell.Bytes)
+	sumBytes := spelledNumber(sumCell, sumText[:0])
 	if len(sumBytes) == 0 {
-		return shardservice.Cell{Null: true}, nil
+		return query.NullCell(), nil
 	}
 	if maxBytes != 0 && uint64(len(sumBytes)) > maxBytes {
-		return shardservice.Cell{}, fmt.Errorf("%w: AVG sum state exceeds byte cap", ErrMergeAggregate)
+		return query.Cell{}, fmt.Errorf("%w: AVG sum state exceeds byte cap", ErrMergeAggregate)
 	}
 
 	// One node prints AVG as numeric_div of the exact sum, at the display
@@ -492,40 +485,50 @@ func computeExactAVGCell(
 	}
 	out, err := query.AppendNumericAverage(nil, sumBytes, cntBytes, budget)
 	if err != nil {
-		return shardservice.Cell{}, errors.Join(ErrMergeAggregate, err)
+		return query.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
 	if maxBytes != 0 && uint64(len(out)) > maxBytes {
-		return shardservice.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
+		return query.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
 	}
-	return shardservice.Cell{Bytes: out}, nil
+	return query.ParseJSONCell(out)
 }
 
 // computeFloat8AVGCell is AVG over float8 as one node's float8_avg answers:
 // the double SUM divided by the count, spelled as a float8 cell.
-func computeFloat8AVGCell(sumCell, countCell shardservice.Cell, maxBytes uint64) (shardservice.Cell, error) {
-	if countCell.Null {
-		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
+func computeFloat8AVGCell(sumCell, countCell *query.Cell, maxBytes uint64) (query.Cell, error) {
+	if countCell.IsNull() {
+		return query.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
 	}
-	cntBytes := bytes.TrimSpace(countCell.Bytes)
+	var countText, sumText [32]byte
+	cntBytes := spelledNumber(countCell, countText[:0])
 	if maxBytes != 0 && uint64(len(cntBytes)) > maxBytes {
-		return shardservice.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
+		return query.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
 	}
 	count, small, wide, err := parseExactNonNegativeCount(cntBytes)
 	if err != nil {
-		return shardservice.Cell{}, errors.Join(ErrMergeAggregate, err)
+		return query.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
-	if (small && count == 0) || sumCell.Null {
-		return shardservice.Cell{Null: true}, nil
+	if (small && count == 0) || sumCell.IsNull() {
+		return query.NullCell(), nil
 	}
-	sum, err := strconv.ParseFloat(string(bytes.TrimSpace(sumCell.Bytes)), 64)
+	sum, err := strconv.ParseFloat(string(spelledNumber(sumCell, sumText[:0])), 64)
 	if err != nil && !math.IsInf(sum, 0) {
-		return shardservice.Cell{}, fmt.Errorf("%w: float8 AVG sum state is not a number", ErrMergeAggregate)
+		return query.Cell{}, fmt.Errorf("%w: float8 AVG sum state is not a number", ErrMergeAggregate)
 	}
 	n := float64(count)
 	if !small {
 		n, _ = new(big.Float).SetInt(wide).Float64()
 	}
-	return shardservice.Cell{Bytes: strconv.AppendFloat(nil, sum/n, 'g', -1, 64)}, nil
+	return query.ParseJSONCell(strconv.AppendFloat(nil, sum/n, 'g', -1, 64))
+}
+
+// spelledNumber returns the trimmed JSON text of cell, in scratch when the
+// cell has none.
+func spelledNumber(cell *query.Cell, scratch []byte) []byte {
+	if raw := cell.Payload(); raw != nil {
+		return bytes.TrimSpace(raw)
+	}
+	return cell.AppendJSON(scratch)
 }
 
 func parseExactNonNegativeCount(b []byte) (uint64, bool, *big.Int, error) {

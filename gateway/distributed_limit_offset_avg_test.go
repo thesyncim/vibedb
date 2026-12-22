@@ -1091,15 +1091,16 @@ func TestComputeExactAVGCellEdgeCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := computeExactAVGCell(tc.sum, tc.count, 1<<20)
+			sum, count := cellOfJSON(tc.sum), cellOfJSON(tc.count)
+			got, err := computeExactAVGCell(&sum, &count, 1<<20)
 			if err != nil {
 				t.Fatalf("computeExactAVGCell: %v", err)
 			}
-			if got.Null != tc.wantNull {
-				t.Fatalf("Null = %v, want %v (bytes=%q)", got.Null, tc.wantNull, got.Bytes)
+			if got.IsNull() != tc.wantNull {
+				t.Fatalf("null = %v, want %v (%s)", got.IsNull(), tc.wantNull, got)
 			}
-			if !tc.wantNull && string(got.Bytes) != tc.want {
-				t.Fatalf("Bytes = %q, want %q", got.Bytes, tc.want)
+			if !tc.wantNull && got.String() != tc.want {
+				t.Fatalf("AVG = %s, want %s", got, tc.want)
 			}
 		})
 	}

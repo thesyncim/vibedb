@@ -652,36 +652,36 @@ func (c *shardConn) executeRepartition(req *ShardRequest) *ShardResponse {
 		return repartitionError(err)
 	}
 	defer sink.Close()
-	partitioner := &repartitionPartitioner{
-		columns: req.Repartition.KeyColumns, partitions: uint32(len(req.Repartition.Targets)),
+	partitioner, err := exchange.NewPartitioner(
+		req.Repartition.KeyColumns, uint32(len(req.Repartition.Targets)),
+	)
+	if err != nil {
+		return NewErrorResponse(ErrorMalformedRequest, errBadRepartition.Error())
 	}
 	producer, err := exchange.NewProducer(
-		partitioner, uint32(len(req.Repartition.Targets)), uint32(ncolumns),
+		partitioner, uint32(ncolumns),
 		req.Repartition.BlockRows, req.Repartition.BlockBytes, req.Repartition.MaxMemory,
 		req.Repartition.Producer, sink,
 	)
 	if err != nil {
 		return repartitionError(err)
 	}
-	row := make([]Cell, ncolumns)
-	arena := make([]byte, 0, min(int(req.Repartition.BlockBytes), 64<<10))
 	var produced int64
-	for cursor.Next() {
-		arena = arena[:0]
-		for column := range row {
-			cell := cursor.Cell(column)
-			if cell.IsNull() {
-				row[column] = Cell{Null: true}
-				continue
-			}
-			start := len(arena)
-			arena = cell.AppendJSON(arena)
-			row[column] = Cell{Bytes: arena[start:len(arena):len(arena)]}
+	var run colwire.Rows
+	source := cursor.Snapshot()
+	for {
+		n, err := source.NextRun(sqlCursorInputRows, nil)
+		if err != nil {
+			return classifyError(err)
 		}
-		if err := producer.Add(ctx, row); err != nil {
+		if n == 0 {
+			break
+		}
+		run.SetRun(&source, ncolumns, n)
+		if err := producer.Add(ctx, &run); err != nil {
 			return repartitionError(err)
 		}
-		produced++
+		produced += int64(n)
 	}
 	if err := producer.Finish(ctx); err != nil {
 		return repartitionError(err)

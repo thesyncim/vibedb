@@ -14,7 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
-func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
+func TestConsumeReducedPartitionKeepsEveryBatch(t *testing.T) {
 	server := newShardServer(t)
 	client := pipeClient(server)
 	t.Cleanup(func() { _ = client.Close() })
@@ -52,16 +52,12 @@ func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = stage.Cancel(context.Background()) })
 
-	// Build 3 distinct LZ4-compressed batches (highly compressible payloads so
-	// BlockBuilder emits compressed VBXB blocks).
+	// The rows of every batch must outlive the decoding of the next.
 	const numBatches = 3
 	const rowsPerBatch = 32
 	var expected [][]shardservice.Cell
 	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
-		var builder exchange.BlockBuilder
-		if err := builder.Reset(nil, 2, rowsPerBatch, 64<<10); err != nil {
-			t.Fatal(err)
-		}
+		var cells [][]shardservice.Cell
 		prefix := strings.Repeat(fmt.Sprintf("batch-%d-payload-", batchIdx), 8)
 		for r := 0; r < rowsPerBatch; r++ {
 			col0 := []byte(fmt.Sprintf(`"%s-row-%03d"`, prefix, r))
@@ -75,24 +71,18 @@ func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
 				col1Cell = shardservice.Cell{Bytes: []byte(fmt.Sprintf(`%d`, batchIdx*1000+r))}
 			}
 			row := []shardservice.Cell{{Bytes: col0}, col1Cell}
-			if err := builder.AppendRow(row); err != nil {
-				t.Fatalf("AppendRow batch %d row %d: %v", batchIdx, r, err)
-			}
+			cells = append(cells, row)
 			expected = append(expected, row)
 		}
-		data, count := builder.Bytes()
-		// Verify the test actually exercises the compressed VBXB path.
-		probe, err := exchange.OpenBlock(data)
+		rows := rowsOfJSON(cells)
+		data, err := exchange.AppendBlock(nil, &rows, 64<<10)
 		if err != nil {
-			t.Fatalf("OpenBlock probe: %v", err)
-		}
-		if !probe.Compressed() {
-			t.Fatalf("batch %d was not LZ4-compressed; test must exercise compressed BlockDecoder path", batchIdx)
+			t.Fatal(err)
 		}
 		if err := stage.Push(ctx, 0, exchange.Batch{
 			Producer: 0,
 			Sequence: uint32(batchIdx),
-			Rows:     count,
+			Rows:     uint32(rows.Len()),
 			Data:     data,
 			Final:    batchIdx == numBatches-1,
 		}); err != nil {

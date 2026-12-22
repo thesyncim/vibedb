@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -51,35 +52,32 @@ func TestExchangeStageEndToEndPartitionedBlocks(t *testing.T) {
 	if err := stage.Open(ctx); err != nil {
 		t.Fatalf("Open retry: %v", err)
 	}
-	producer, err := newExchangeBatchProducer(
-		[]int{0}, uint32(len(targets)), 2, 2, 64, uint64(len(targets))*64,
-		0, stage,
-	)
+	partitioner, err := exchange.NewPartitioner([]uint16{0}, uint32(len(targets)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := [][]shardservice.Cell{
+	producer, err := exchange.NewProducer(partitioner, 2, 2, 64, uint64(len(targets))*64, 0, stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := rowsOfJSON([][]shardservice.Cell{
 		{{Bytes: []byte(`1`)}, {Bytes: []byte(`"a"`)}},
 		{{Bytes: []byte(`1.0`)}, {Bytes: []byte(`"b"`)}},
 		{{Bytes: []byte(`2`)}, {Bytes: []byte(`"c"`)}},
 		{{Bytes: []byte(`3`)}, {Bytes: []byte(`"d"`)}},
 		{{Bytes: []byte(`4`)}, {Bytes: []byte(`"e"`)}},
 		{{Bytes: []byte(`5`)}, {Bytes: []byte(`"f"`)}},
-	}
-	partitioner, err := newExchangeRowPartitioner([]int{0}, uint32(len(targets)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	want := make([]int, len(targets))
-	for i := range rows {
-		partition, err := partitioner.partition(rows[i])
+	for i := range rows.Len() {
+		partition, err := partitioner.Partition(&rows, i)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want[partition]++
-		if err := producer.Add(ctx, rows[i]); err != nil {
-			t.Fatalf("Add %d: %v", i, err)
-		}
+	}
+	if err := producer.Add(ctx, &rows); err != nil {
+		t.Fatalf("Add: %v", err)
 	}
 	if err := producer.Finish(ctx); err != nil {
 		t.Fatalf("Finish: %v", err)
@@ -106,13 +104,13 @@ func TestExchangeStageEndToEndPartitionedBlocks(t *testing.T) {
 			if batch.Rows == 0 {
 				continue
 			}
-			block, err := exchange.OpenBlock(batch.Data)
-			if err != nil || block.Rows() != batch.Rows {
-				t.Fatalf("partition %d block rows = %d/%d, %v", partition, block.Rows(), batch.Rows, err)
+			var decoder colwire.Decoder
+			var block colwire.Rows
+			if err := exchange.ReadBlock(&decoder, &block, &batch, 2); err != nil {
+				t.Fatalf("partition %d: %v", partition, err)
 			}
-			decoded := make([]exchange.Cell, block.Columns())
-			for block.NextInto(decoded) {
-				actual, err := partitioner.partition(decoded)
+			for i := range block.Len() {
+				actual, err := partitioner.Partition(&block, i)
 				if err != nil || actual != uint32(partition) {
 					t.Fatalf("partition %d decoded to %d, %v", partition, actual, err)
 				}

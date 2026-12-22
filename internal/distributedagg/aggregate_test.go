@@ -4,10 +4,30 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/colwire"
+	queryengine "github.com/thesyncim/vibedb/query"
 )
 
-func testCell(value string) exchange.Cell { return exchange.Cell{Bytes: []byte(value)} }
+// testCell is the cell of a JSON text, and a malformed number for any other.
+func testCell(value string) queryengine.Cell { return borrowedCell([]byte(value)) }
+
+func borrowedCell(value []byte) queryengine.Cell {
+	cell, err := queryengine.ParseJSONCell(value)
+	if err != nil {
+		return queryengine.FloatSpellingCell(0, value)
+	}
+	return cell
+}
+
+func addRow(m *Merger, row []queryengine.Cell) error {
+	rows := colwire.RowsOf(row)
+	_, err := m.Add(&rows)
+	return err
+}
+
+func cellText(rows colwire.Rows, row, column int) string { return rows.Cell(row, column).String() }
+
+func isNull(rows colwire.Rows, row, column int) bool { return rows.Cell(row, column).IsNull() }
 
 func TestMergerExactIdentityArithmeticAndInputOwnership(t *testing.T) {
 	merger, err := NewMerger(
@@ -18,15 +38,15 @@ func TestMergerExactIdentityArithmeticAndInputOwnership(t *testing.T) {
 	}
 	key := []byte(`1`)
 	minimum := []byte(`2`)
-	if err := merger.Add([]exchange.Cell{
-		{Bytes: key}, testCell(`18446744073709551615`),
-		testCell(`9223372036854775807`), {Bytes: minimum}, testCell(`3`),
+	if err := addRow(merger, []queryengine.Cell{
+		borrowedCell(key), testCell(`18446744073709551615`),
+		testCell(`9223372036854775807`), borrowedCell(minimum), testCell(`3`),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	copy(key, []byte(`9`))
 	minimum[0] = '8'
-	if err := merger.Add([]exchange.Cell{
+	if err := addRow(merger, []queryengine.Cell{
 		testCell(`1e0`), testCell(`1`), testCell(`1`), testCell(`1`), testCell(`10`),
 	}); err != nil {
 		t.Fatal(err)
@@ -35,28 +55,28 @@ func TestMergerExactIdentityArithmeticAndInputOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 {
-		t.Fatalf("groups = %d, want 1", len(rows))
+	if rows.Len() != 1 {
+		t.Fatalf("groups = %d, want 1", rows.Len())
 	}
 	want := []string{`1`, `18446744073709551616`, `9223372036854775808`, `1`, `10`}
 	for column := range want {
-		if rows[0][column].Null || string(rows[0][column].Bytes) != want[column] {
+		if isNull(rows, 0, column) || cellText(rows, 0, column) != want[column] {
 			t.Fatalf("column %d = %q/null=%v, want %q", column,
-				rows[0][column].Bytes, rows[0][column].Null, want[column])
+				cellText(rows, 0, column), isNull(rows, 0, column), want[column])
 		}
 	}
 }
 
 func TestMergeCellsFiniteDecimalAndNullIdentity(t *testing.T) {
-	sum, err := MergeCells(Sum, []exchange.Cell{
-		testCell(`1.25`), testCell(`2.5`), {Null: true}, testCell(`-0.75`),
+	sum, err := MergeCells(Sum, []queryengine.Cell{
+		testCell(`1.25`), testCell(`2.5`), queryengine.NullCell(), testCell(`-0.75`),
 	}, 1<<20)
 	// PostgreSQL's numeric sum keeps the largest input display scale.
-	if err != nil || sum.Null || string(sum.Bytes) != "3.00" {
-		t.Fatalf("SUM = %q/null=%v, %v; want 3.00", sum.Bytes, sum.Null, err)
+	if err != nil || sum.IsNull() || sum.String() != "3.00" {
+		t.Fatalf("SUM = %q/null=%v, %v; want 3.00", sum, sum.IsNull(), err)
 	}
-	empty, err := MergeCells(Sum, []exchange.Cell{{Null: true}}, 1<<20)
-	if err != nil || !empty.Null {
+	empty, err := MergeCells(Sum, []queryengine.Cell{queryengine.NullCell()}, 1<<20)
+	if err != nil || !empty.IsNull() {
 		t.Fatalf("empty SUM = %+v, %v; want NULL", empty, err)
 	}
 }
@@ -69,7 +89,7 @@ func TestMergerRejectsUnboundedOrOverBudgetPrograms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := merger.Add([]exchange.Cell{testCell(`"a"`), testCell(`1`)}); !errors.Is(err, ErrLimit) {
+	if err := addRow(merger, []queryengine.Cell{testCell(`"a"`), testCell(`1`)}); !errors.Is(err, ErrLimit) {
 		t.Fatalf("over-budget group error = %v", err)
 	}
 }
@@ -81,7 +101,7 @@ func TestMergerOverflowPromotionReserveAndEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	tiny.Reserve(1_000_000)
-	if err := tiny.Add([]exchange.Cell{testCell(`"a"`), testCell(`1`)}); !errors.Is(err, ErrLimit) {
+	if err := addRow(tiny, []queryengine.Cell{testCell(`"a"`), testCell(`1`)}); !errors.Is(err, ErrLimit) {
 		t.Fatalf("over-budget group after Reserve = %v, want ErrLimit", err)
 	}
 
@@ -92,27 +112,27 @@ func TestMergerOverflowPromotionReserveAndEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	merger.Reserve(128)
-	rowsCap := cap(merger.rows)
+	rowsCap := cap(merger.cells[0])
 	countsCap := cap(merger.counts[1])
 	sumsCap := cap(merger.sums[2])
 	merger.Reserve(4)
-	if cap(merger.rows) < rowsCap || cap(merger.counts[1]) < countsCap || cap(merger.sums[2]) < sumsCap {
+	if cap(merger.cells[0]) < rowsCap || cap(merger.counts[1]) < countsCap || cap(merger.sums[2]) < sumsCap {
 		t.Fatalf("smaller Reserve shrank capacities: rows %d<%d counts %d<%d sums %d<%d",
-			cap(merger.rows), rowsCap, cap(merger.counts[1]), countsCap, cap(merger.sums[2]), sumsCap)
+			cap(merger.cells[0]), rowsCap, cap(merger.counts[1]), countsCap, cap(merger.sums[2]), sumsCap)
 	}
-	rowsIn := [][]exchange.Cell{
+	rowsIn := [][]queryengine.Cell{
 		// Group 1: negative int64 overflow then fractional promotion
 		{testCell(`"neg"`), testCell(`0`), testCell(`-9223372036854775808`), testCell(`-9223372036854775808`), testCell(`-0`)},
 		{testCell(`"neg"`), testCell(`1`), testCell(`-1`), testCell(`-9223372036854775809`), testCell(`0.5`)},
 		{testCell(`"neg"`), testCell(`2`), testCell(`0.5`), testCell(`10`), testCell(`9223372036854775807`)},
 		// Group 2: all-null SUM/MIN/MAX
-		{testCell(`"nulls"`), testCell(`0`), {Null: true}, {Null: true}, {Null: true}},
+		{testCell(`"nulls"`), testCell(`0`), queryengine.NullCell(), queryengine.NullCell(), queryengine.NullCell()},
 		// Group 3: whitespace-padded integers
 		{testCell(` 42 `), testCell(` 3 `), testCell(` -0 `), testCell(` -10 `), testCell(` 20 `)},
 		{testCell(`42.0`), testCell(`4`), testCell(` 100 `), testCell(` -20 `), testCell(` 15 `)},
 	}
 	for _, r := range rowsIn {
-		if err := merger.Add(r); err != nil {
+		if err := addRow(merger, r); err != nil {
 			t.Fatalf("Add(%v) failed: %v", r, err)
 		}
 	}
@@ -120,38 +140,38 @@ func TestMergerOverflowPromotionReserveAndEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 {
-		t.Fatalf("groups = %d, want 3", len(got))
+	if got.Len() != 3 {
+		t.Fatalf("groups = %d, want 3", got.Len())
 	}
 	if merger.sums[2][0].wide == nil || !merger.sums[2][0].wide.fraction || len(merger.sums[2][0].wide.integer.Bits()) != 0 {
 		t.Fatalf("promoted fractional sum retained stale integer words: %+v", merger.sums[2][0].wide)
 	}
 	wantNeg := []string{`"neg"`, `3`, `-9223372036854775808.5`, `-9223372036854775809`, `9223372036854775807`}
 	for col, want := range wantNeg {
-		if got[0][col].Null || string(got[0][col].Bytes) != want {
-			t.Fatalf("neg col %d = %q (null=%v), want %q", col, got[0][col].Bytes, got[0][col].Null, want)
+		if isNull(got, 0, col) || cellText(got, 0, col) != want {
+			t.Fatalf("neg col %d = %q (null=%v), want %q", col, cellText(got, 0, col), isNull(got, 0, col), want)
 		}
 	}
-	if !got[1][2].Null || !got[1][3].Null || !got[1][4].Null {
-		t.Fatalf("nulls group should produce NULL for SUM/MIN/MAX: %+v", got[1])
+	if !isNull(got, 1, 2) || !isNull(got, 1, 3) || !isNull(got, 1, 4) {
+		t.Fatalf("nulls group should produce NULL for SUM/MIN/MAX: %+v", got)
 	}
 	want42 := []string{` 42 `, `7`, `100`, ` -20 `, ` 20 `}
 	for col, want := range want42 {
-		if got[2][col].Null || string(got[2][col].Bytes) != want {
-			t.Fatalf("group 42 col %d = %q (null=%v), want %q", col, got[2][col].Bytes, got[2][col].Null, want)
+		if isNull(got, 2, col) || cellText(got, 2, col) != want {
+			t.Fatalf("group 42 col %d = %q (null=%v), want %q", col, cellText(got, 2, col), isNull(got, 2, col), want)
 		}
 	}
 
 	// Reject malformed COUNT/SUM/MIN/MAX tokens that must not pass integer fast paths.
 	for _, bad := range []string{"01", "-01", "-", "", "1x", `"1"`, "NaN"} {
-		if _, err := MergeCells(Count, []exchange.Cell{testCell(bad)}, 1<<20); err == nil {
+		if _, err := MergeCells(Count, []queryengine.Cell{testCell(bad)}, 1<<20); err == nil {
 			t.Fatalf("MergeCells(Count, %q) succeeded, want error", bad)
 		}
-		if _, err := MergeCells(Min, []exchange.Cell{testCell(bad)}, 1<<20); err == nil {
+		if _, err := MergeCells(Min, []queryengine.Cell{testCell(bad)}, 1<<20); err == nil {
 			t.Fatalf("MergeCells(Min, %q) succeeded, want error", bad)
 		}
 	}
-	if _, err := MergeCells(Count, []exchange.Cell{testCell("-1")}, 1<<20); err == nil {
+	if _, err := MergeCells(Count, []queryengine.Cell{testCell("-1")}, 1<<20); err == nil {
 		t.Fatalf("MergeCells(Count, -1) succeeded, want error")
 	}
 }
@@ -161,15 +181,14 @@ func BenchmarkMergerAddExistingCountGroup(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	row := []exchange.Cell{testCell(`"hot"`), testCell(`1`)}
-	if err := merger.Add(row); err != nil {
+	row := []queryengine.Cell{testCell(`"hot"`), testCell(`1`)}
+	if err := addRow(merger, row); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
-	b.SetBytes(int64(len(row[0].Bytes) + len(row[1].Bytes)))
 	b.ResetTimer()
 	for b.Loop() {
-		if err := merger.Add(row); err != nil {
+		if err := addRow(merger, row); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -186,13 +205,13 @@ func TestMergeCellsSumKeepsPostgreSQLDisplayScale(t *testing.T) {
 		{[]string{`1e3`, `2`}, `1002`},
 		{[]string{`4`, `5`}, `9`},
 	} {
-		cells := make([]exchange.Cell, len(tc.in))
+		cells := make([]queryengine.Cell, len(tc.in))
 		for i, v := range tc.in {
 			cells[i] = testCell(v)
 		}
 		sum, err := MergeCells(Sum, cells, 1<<20)
-		if err != nil || string(sum.Bytes) != tc.want {
-			t.Fatalf("SUM%v = %q, %v; want %s", tc.in, sum.Bytes, err, tc.want)
+		if err != nil || sum.String() != tc.want {
+			t.Fatalf("SUM%v = %q, %v; want %s", tc.in, sum, err, tc.want)
 		}
 	}
 }

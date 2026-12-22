@@ -2,6 +2,7 @@ package query
 
 import (
 	"encoding/binary"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	vibejson "github.com/thesyncim/vibejson"
@@ -12,7 +13,8 @@ import (
 // returned keys belong to the caller's destination. The zero value is ready.
 // An encoder is not safe for concurrent use.
 type JSONGroupKeyEncoder struct {
-	text []byte
+	text     []byte
+	spelling []byte
 }
 
 // Append validates value as exactly one JSON value and appends its canonical
@@ -63,6 +65,21 @@ func (e *JSONGroupKeyEncoder) Append(dst, value []byte) ([]byte, bool) {
 	e.text = e.text[:0]
 	scalar := classifyRawInto(vibejson.RawValue{Src: value}, &e.text)
 	return appendGroupKey(dst, scalar), true
+}
+
+// AppendCell adds the key of one result cell: the key Append gives its JSON
+// spelling, without writing the spelling of a value that has none. It reports
+// false for a cell whose payload is not valid JSON.
+func (e *JSONGroupKeyEncoder) AppendCell(dst []byte, cell *Cell) ([]byte, bool) {
+	if cell.raw != nil {
+		return e.Append(dst, cell.raw)
+	}
+	if v, ok := cell.Int64(); ok {
+		var digits [20]byte
+		return appendFastPlainIntegerGroupKey(dst, strconv.AppendInt(digits[:0], v, 10))
+	}
+	e.spelling = cell.AppendJSON(e.spelling[:0])
+	return e.Append(dst, e.spelling)
 }
 
 func appendFastPlainIntegerGroupKey(dst, value []byte) ([]byte, bool) {

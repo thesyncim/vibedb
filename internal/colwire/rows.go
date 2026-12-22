@@ -386,7 +386,7 @@ func streamRows(src []byte, limits DecodeLimits) (int, error) {
 
 // EncodeRows appends rows as a stream of batches.
 func (w *StreamWriter) EncodeRows(rows *Rows) error {
-	w.enc.fromCells = true
+	w.enc.fromCells = !w.opts.Small
 	if w.enc.Rows() == 0 && w.rows == 0 && rows.n != 0 && rows.n < fewRows {
 		w.last = len(w.dst)
 		dst, head := beginPlain(w.dst, w.enc.Columns(), rows.n)
@@ -395,13 +395,39 @@ func (w *StreamWriter) EncodeRows(rows *Rows) error {
 		}
 		sealBatch(dst, head)
 		w.dst = dst
+		if w.opts.Small && rows.n >= 4 {
+			w.keepSmaller(rows)
+		}
 		w.rows += rows.n
-		w.size += len(dst) - w.last
+		w.size += len(w.dst) - w.last
 		if w.opts.MaxBytes > 0 && w.size > w.opts.MaxBytes {
 			return ErrStreamBytes
 		}
 		return nil
 	}
+	return w.encodeRange(rows, 0, rows.n)
+}
+
+// keepSmaller replaces the plain batch that ends dst by the typed columns of
+// the same rows if those are smaller.
+func (w *StreamWriter) keepSmaller(rows *Rows) {
+	end := len(w.dst)
+	for c := range rows.cols {
+		w.enc.AppendColumn(c, rows.cols[c][:rows.n])
+	}
+	w.enc.EndRows(rows.n)
+	w.dst = w.enc.AppendBatch(w.dst)
+	if typed := w.dst[end:]; len(typed) < end-w.last {
+		end = w.last + copy(w.dst[w.last:], typed)
+	}
+	w.dst = w.dst[:end]
+}
+
+// AppendRows adds rows to the batch being collected. Unlike EncodeRows it
+// writes nothing to the destination while the batch has room, so writers that
+// are finished one after another can share one.
+func (w *StreamWriter) AppendRows(rows *Rows) error {
+	w.enc.fromCells = !w.opts.Small
 	return w.encodeRange(rows, 0, rows.n)
 }
 
@@ -429,13 +455,37 @@ func (r *Rows) AppendOwned(src *Rows, n int) {
 			size += query.OwnedCellBytes(src.cols[c][i])
 		}
 	}
-	arena := make([]byte, 0, size)
+	part := src.Slice(0, n)
+	r.AppendOwnedInto(make([]byte, 0, size), &part)
+}
+
+// AppendOwnedInto adds the rows of src and copies every byte they refer to
+// behind arena, which it returns.
+func (r *Rows) AppendOwnedInto(arena []byte, src *Rows) []byte {
 	at := r.n
-	r.AppendRange(src, 0, n)
+	r.AppendRange(src, 0, src.n)
 	for c := range r.cols {
 		cells := r.cols[c][at:r.n]
 		for i := range cells {
 			cells[i], arena = query.OwnCellInto(arena, cells[i])
 		}
+	}
+	return arena
+}
+
+// Gather makes r the rows of src at the given positions, sharing their cells'
+// bytes. It reuses r's storage.
+func (r *Rows) Gather(src *Rows, positions []int32) {
+	if cap(r.cols) < len(src.cols) {
+		r.cols = make([][]query.Cell, len(src.cols))
+	}
+	r.cols, r.n = r.cols[:len(src.cols)], len(positions)
+	for c := range r.cols {
+		from := src.cols[c]
+		to := slices.Grow(r.cols[c][:0], len(positions))[:len(positions)]
+		for i, at := range positions {
+			to[i] = from[at]
+		}
+		r.cols[c] = to
 	}
 }
