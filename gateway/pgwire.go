@@ -1403,7 +1403,7 @@ func (s *postgresSession) prepareStatement(
 					paramTypes:         postgresSelectParameterTypes(compiled),
 					columnTypes:        columnTypes,
 					viewGeneration:     viewGeneration,
-					rbacChecks:         cloneRBACRequirements(rbacPlan.Checks),
+					rbacChecks:         selectRBACRequirements(rbacPlan),
 					tempEpoch:          s.tempCatalogEpoch(),
 				}
 				s.statements[statement] = struct{}{}
@@ -1437,7 +1437,7 @@ func (s *postgresSession) prepareStatement(
 		statsEpoch:        statsEpoch,
 		viewGeneration:    viewGeneration,
 		usedViews:         s.usedViews,
-		rbacChecks:        cloneRBACRequirements(rbacPlan.Checks),
+		rbacChecks:        selectRBACRequirements(rbacPlan),
 		tempEpoch:         s.tempCatalogEpoch(),
 		execution:         execution,
 	}

@@ -77,6 +77,19 @@ func TestPGWireRBACSubqueriesInEveryClause(t *testing.T) {
 			assertWireSQLState(t, q, sess.query(t, q), "42501")
 		})
 	}
+	// The statement's own columns need SELECT too, as in PostgreSQL.
+	for _, q := range []string{
+		`UPDATE messages SET n = 1 WHERE id = 'a'`,
+		`UPDATE messages SET n = n + 1 WHERE id = 'a'`,
+		`DELETE FROM messages WHERE id = 'a'`,
+		`INSERT INTO messages (id, n) VALUES ('k', 1) RETURNING n`,
+		`INSERT INTO messages (id, n) VALUES ('k', 1) ON CONFLICT (id) DO NOTHING`,
+	} {
+		t.Run("", func(t *testing.T) {
+			assertWireSQLState(t, q, sess.query(t, q), "42501")
+		})
+	}
+	wireRequireOK(t, sess.query(t, `INSERT INTO messages (id, n) VALUES ('k', 1)`), 'I')
 	t.Run("prepared", func(t *testing.T) {
 		if got := sess.query(t, `PREPARE p AS `+windowed); len(got['E']) == 0 {
 			assertWireSQLState(t, "EXECUTE", sess.query(t, `EXECUTE p`), "42501")

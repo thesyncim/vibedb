@@ -245,21 +245,34 @@ func TestGrantRevokeAndEnforcement(t *testing.T) {
 	}
 	assertPermissionDenied(t, "r_ins SELECT", db.QueryRowContext(ctx, `SELECT val FROM docs WHERE id = 10`).Scan(&dummy))
 
-	// r_upd: UPDATE succeeds; DELETE denied.
+	// r_upd: UPDATE succeeds, with SELECT once it reads a column; DELETE denied.
 	if _, err := db.ExecContext(ctx, `RESET ROLE`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `SET ROLE r_upd`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE docs SET val = 'upd' WHERE id = 10`); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE docs SET val = 'upd'`); err != nil {
 		t.Fatalf("r_upd UPDATE: %v", err)
 	}
+	_, err = db.ExecContext(ctx, `UPDATE docs SET val = 'upd' WHERE id = 10`)
+	assertPermissionDenied(t, "r_upd UPDATE WHERE", err)
 	_, err = db.ExecContext(ctx, `DELETE FROM docs WHERE id = 10`)
 	assertPermissionDenied(t, "r_upd DELETE", err)
 
-	// r_del: DELETE succeeds; UPDATE denied.
+	// r_del: DELETE by a condition succeeds with SELECT; UPDATE denied.
 	if _, err := db.ExecContext(ctx, `RESET ROLE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `SET ROLE r_del`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, `DELETE FROM docs WHERE id = 10`)
+	assertPermissionDenied(t, "r_del DELETE WHERE", err)
+	if _, err := db.ExecContext(ctx, `RESET ROLE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `GRANT SELECT ON docs TO r_del`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `SET ROLE r_del`); err != nil {
@@ -343,18 +356,27 @@ func TestGrantRevokeAndEnforcement(t *testing.T) {
 	_, err = db.ExecContext(ctx, mergeSQL)
 	assertPermissionDenied(t, "MERGE missing SELECT on source", err)
 
-	// Add SELECT on src -> succeeds!
+	// SELECT on src is not enough: ON reads the target.
+	for _, q := range []string{`RESET ROLE`, `GRANT SELECT ON src TO merger`, `SET ROLE merger`} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = db.ExecContext(ctx, mergeSQL)
+	assertPermissionDenied(t, "MERGE missing SELECT on target", err)
+
+	// Add SELECT on docs -> succeeds!
 	if _, err := db.ExecContext(ctx, `RESET ROLE`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `GRANT SELECT ON src TO merger`); err != nil {
+	if _, err := db.ExecContext(ctx, `GRANT SELECT ON docs TO merger`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `SET ROLE merger`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, mergeSQL); err != nil {
-		t.Fatalf("MERGE with INSERT+UPDATE on target and SELECT on source: %v", err)
+		t.Fatalf("MERGE with INSERT, UPDATE and SELECT on target and SELECT on source: %v", err)
 	}
 
 	// MERGE with DELETE clause still denied (merger lacks DELETE).
