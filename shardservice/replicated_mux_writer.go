@@ -99,6 +99,7 @@ type muxCoalescedWriter struct {
 	installedDeadline time.Time
 	deadlineFromCtx   bool
 	activeCtx         context.Context
+	activeDeadline    time.Time
 	writeSeq          uint64
 	stallWatchSeq     uint64
 	stallWatcherTimer *time.Timer
@@ -175,11 +176,23 @@ func (w *muxCoalescedWriter) onIdleClear() {
 func (w *muxCoalescedWriter) onStallWatch() {
 	w.writeCancelMu.Lock()
 	w.stallWatcherArmed = false
-	if w.stopped || !w.writingActive || w.activeCtx == nil || w.activeStopCancel != nil {
+	if w.stopped || !w.writingActive || w.activeStopCancel != nil {
 		w.writeCancelMu.Unlock()
 		return
 	}
-	if w.activeCtx.Err() != nil {
+	if w.writeSeq != w.stallWatchSeq {
+		// A newer write is in progress; wait a full watch interval on that
+		// write before enforcing per-caller cancellation or deadlines so a
+		// short-deadline caller cannot poison a healthy shared connection.
+		w.stallWatchSeq = w.writeSeq
+		w.stallWatcherArmed = true
+		w.stallWatcherTimer.Reset(muxStallWatchInterval)
+		w.writeCancelMu.Unlock()
+		return
+	}
+	// The same conn.Write has remained blocked for a full watch interval:
+	// enforce caller cancellation and any shorter caller deadline now.
+	if w.activeCtx != nil && w.activeCtx.Err() != nil {
 		_ = w.conn.SetWriteDeadline(time.Now())
 		w.installedDeadline = time.Time{}
 		w.installedDeadlineNano.Store(0)
@@ -188,17 +201,18 @@ func (w *muxCoalescedWriter) onStallWatch() {
 		w.writeCancelMu.Unlock()
 		return
 	}
-	if w.writeSeq == w.stallWatchSeq {
-		// The same conn.Write has remained blocked for a full watch interval;
-		// attach context.AfterFunc once for instantaneous cancellation wakeup.
-		w.activeStopCancel = context.AfterFunc(w.activeCtx, w.writeCancelFn)
-		w.writeCancelMu.Unlock()
-		return
+	if !w.activeDeadline.IsZero() && (w.installedDeadline.IsZero() || w.activeDeadline.Before(w.installedDeadline)) {
+		if dlErr := w.conn.SetWriteDeadline(w.activeDeadline); dlErr == nil {
+			w.installedDeadline = w.activeDeadline
+			w.installedDeadlineNano.Store(w.activeDeadline.UnixNano())
+			w.deadlineFromCtx = true
+			w.deadlineFromCtxAtomic.Store(true)
+		}
 	}
-	// A newer write is in progress; re-arm to monitor it if it stalls.
-	w.stallWatchSeq = w.writeSeq
-	w.stallWatcherArmed = true
-	w.stallWatcherTimer.Reset(muxStallWatchInterval)
+	if w.activeCtx != nil && w.activeCtx.Done() != nil {
+		// Attach context.AfterFunc once for instantaneous cancellation wakeup.
+		w.activeStopCancel = context.AfterFunc(w.activeCtx, w.writeCancelFn)
+	}
 	w.writeCancelMu.Unlock()
 }
 
@@ -414,31 +428,6 @@ func (w *muxCoalescedWriter) flushLoopLocked(ctx context.Context) error {
 	}
 }
 
-func (w *muxCoalescedWriter) computeWriteDeadline(
-	now time.Time,
-	ctx context.Context,
-	batchDeadline time.Time,
-	firstBatch bool,
-) (dl time.Time, fromCaller bool) {
-	dl = now.Add(w.writeTimeout)
-	if !w.connDeadline.IsZero() && w.connDeadline.Before(dl) {
-		dl = w.connDeadline
-	}
-	if ctx != nil {
-		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-			dl = ctxDL
-			fromCaller = true
-		}
-	}
-	if !batchDeadline.IsZero() && batchDeadline.Before(dl) {
-		if firstBatch || batchDeadline.After(now) {
-			dl = batchDeadline
-			fromCaller = true
-		}
-	}
-	return dl, fromCaller
-}
-
 func (w *muxCoalescedWriter) writeBatch(
 	ctx context.Context,
 	batch []byte,
@@ -464,45 +453,56 @@ func (w *muxCoalescedWriter) writeBatch(
 			}
 		}
 	}
-	dl, fromCaller := w.computeWriteDeadline(now, ctx, batchDeadline, firstBatch)
+	dl := now.Add(w.writeTimeout)
+	if !w.connDeadline.IsZero() && w.connDeadline.Before(dl) {
+		dl = w.connDeadline
+	}
+	var callerDL time.Time
+	if ctx != nil {
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			callerDL = ctxDL
+		}
+	}
+	if !batchDeadline.IsZero() && batchDeadline.Before(dl) && (callerDL.IsZero() || batchDeadline.Before(callerDL)) {
+		if firstBatch || batchDeadline.After(now) {
+			callerDL = batchDeadline
+		}
+	}
 
 	w.writeCancelMu.Lock()
-	if ctx != nil && ctx.Err() != nil {
-		// Caller already canceled right before syscall.Write; trip the write
-		// deadline immediately to preserve consistent timeout/cancel wrapping.
-		_ = w.conn.SetWriteDeadline(now)
-		w.installedDeadline = time.Time{}
-		w.installedDeadlineNano.Store(0)
+	// Install only the connection-level write deadline before syscall.Write so
+	// an already-expired or tight caller deadline cannot spuriously kill a
+	// healthy shared mux connection. If this exact write remains blocked past
+	// muxStallWatchInterval, onStallWatch enforces activeCtx and callerDL.
+	needDeadline := w.installedDeadline.IsZero() ||
+		w.deadlineFromCtx ||
+		(!dl.Equal(w.installedDeadline) && (dl.Before(w.installedDeadline) ||
+			w.installedDeadline.Sub(now) < w.writeTimeout/2))
+	if needDeadline {
+		if dlErr := w.conn.SetWriteDeadline(dl); dlErr != nil {
+			w.writeCancelMu.Unlock()
+			return dlErr
+		}
+		w.installedDeadline = dl
+		w.installedDeadlineNano.Store(dl.UnixNano())
 		w.deadlineFromCtx = false
 		w.deadlineFromCtxAtomic.Store(false)
-	} else {
-		needDeadline := w.installedDeadline.IsZero() ||
-			(!dl.Equal(w.installedDeadline) && (dl.Before(w.installedDeadline) ||
-				(w.deadlineFromCtx && dl.Sub(w.installedDeadline) > w.writeTimeout/8) ||
-				w.installedDeadline.Sub(now) < w.writeTimeout/2))
-		if needDeadline {
-			if dlErr := w.conn.SetWriteDeadline(dl); dlErr != nil {
-				w.writeCancelMu.Unlock()
-				return dlErr
-			}
-			w.installedDeadline = dl
-			w.installedDeadlineNano.Store(dl.UnixNano())
-			w.deadlineFromCtx = fromCaller
-			w.deadlineFromCtxAtomic.Store(fromCaller)
-		}
 	}
 	w.writingActive = true
 	w.writeSeq++
-	if ctx != nil && ctx.Done() != nil {
+	if ctx != nil && ctx.Err() == nil && ctx.Done() != nil {
 		w.activeCtx = ctx
-		if !w.stallWatcherArmed && !w.stopped {
-			w.stallWatchSeq = w.writeSeq
-			w.stallWatcherArmed = true
-			if w.stallWatcherTimer == nil {
-				w.stallWatcherTimer = time.AfterFunc(muxStallWatchInterval, w.stallWatchFn)
-			} else {
-				w.stallWatcherTimer.Reset(muxStallWatchInterval)
-			}
+	} else {
+		w.activeCtx = nil
+	}
+	w.activeDeadline = callerDL
+	if (w.activeCtx != nil || !w.activeDeadline.IsZero()) && !w.stallWatcherArmed && !w.stopped {
+		w.stallWatchSeq = w.writeSeq
+		w.stallWatcherArmed = true
+		if w.stallWatcherTimer == nil {
+			w.stallWatcherTimer = time.AfterFunc(muxStallWatchInterval, w.stallWatchFn)
+		} else {
+			w.stallWatcherTimer.Reset(muxStallWatchInterval)
 		}
 	}
 	w.writeCancelMu.Unlock()
@@ -512,6 +512,7 @@ func (w *muxCoalescedWriter) writeBatch(
 	w.writeCancelMu.Lock()
 	w.writingActive = false
 	w.activeCtx = nil
+	w.activeDeadline = time.Time{}
 	stopCancel := w.activeStopCancel
 	w.activeStopCancel = nil
 	if err != nil {
