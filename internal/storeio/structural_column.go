@@ -26,6 +26,10 @@ const (
 	// StructuralFSST stores strings compressed with a per-column FSST symbol
 	// table (1..8 byte symbols, code 255 escape) and O(1) random-access decode.
 	StructuralFSST
+	// StructuralALP stores unquoted exact JSON decimal spellings compressed
+	// with ALP1 (dominant scale + FOR / FOR-delta mantissas + exact raw
+	// exceptions).
+	StructuralALP
 )
 
 func (k StructuralKind) String() string {
@@ -40,6 +44,8 @@ func (k StructuralKind) String() string {
 		return "ip"
 	case StructuralFSST:
 		return "fsst"
+	case StructuralALP:
+		return "alp"
 	default:
 		return "unknown"
 	}
@@ -97,6 +103,9 @@ type StructuralColumn struct {
 
 	// FSST metadata.
 	fsst fsstDecoder
+
+	// ALP exact JSON decimal metadata.
+	alp ALPView
 }
 
 // Kind returns the encoding kind.
@@ -116,6 +125,7 @@ type StructuralScratch struct {
 	ipRaws     []byte
 	decodeEnds []int
 	fsst       fsstScratch
+	alp        ALPScratch
 }
 
 // EncodeStructuralStrings encodes rows with the smallest lossless
@@ -277,6 +287,8 @@ func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) 
 		err = dst.parseIP(body)
 	case StructuralFSST:
 		err = dst.parseFSSTMode(body, validate)
+	case StructuralALP:
+		err = dst.parseALP(body)
 	default:
 		err = ErrStructuralCorrupt
 	}
@@ -313,6 +325,35 @@ func (c *StructuralColumn) resetMetadata() {
 	c.fsst.symCnt = 0
 	c.fsst.offsets = rawOffsetIndex{}
 	c.fsst.data = nil
+	c.alp = ALPView{}
+}
+
+func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
+	if len(rows) == 0 {
+		return dst, false
+	}
+	for _, r := range rows {
+		if len(r) == 0 || len(r) > 0xFFFF || (r[0] != '-' && (r[0] < '0' || r[0] > '9')) {
+			return dst, false
+		}
+	}
+	start := len(dst)
+	dst = appendStructuralHeader(dst, StructuralALP, len(rows))
+	var mode ALPMode
+	dst, mode = EncodeALPDecimalStringsInto(dst, rows, false, sc)
+	if mode != ALPModeDecimalFOR && mode != ALPModeDecimalDelta {
+		return dst[:start], false
+	}
+	return dst, true
+}
+
+func (c *StructuralColumn) parseALP(body []byte) error {
+	rest, err := OpenALP(body, &c.alp)
+	if err != nil || len(rest) != 0 || c.alp.rows != c.rows ||
+		(c.alp.mode != ALPModeDecimalFOR && c.alp.mode != ALPModeDecimalDelta) {
+		return ErrStructuralCorrupt
+	}
+	return nil
 }
 
 // rowLen returns the exact decoded byte length of row without allocating.
@@ -350,6 +391,13 @@ func (c *StructuralColumn) rowLen(row int) (int, bool) {
 			return 0, false
 		}
 		return c.fsst.decodedLen(c.fsst.data[s:e]), true
+	case StructuralALP:
+		if idx := c.alp.findExcIndex(uint32(row)); idx >= 0 {
+			return int(binary.LittleEndian.Uint16(c.alp.excLens[idx*2:])), true
+		}
+		var buf [64]byte
+		b, err := c.alp.DecodeALPDecimalStringInto(buf[:0], row)
+		return len(b), err == nil
 	default:
 		return 0, false
 	}
@@ -393,6 +441,8 @@ func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 			return dst, err
 		}
 		return c.fsst.decode(dst, c.fsst.data[s:e]), nil
+	case StructuralALP:
+		return c.alp.DecodeALPDecimalStringInto(dst, row)
 	default:
 		return dst, ErrStructuralCorrupt
 	}

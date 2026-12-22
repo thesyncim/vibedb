@@ -267,8 +267,10 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 		if !ok {
 			return 0, 0, false
 		}
-		lengthInt, ok := safeAdd(n, 2)
-		return lengthInt, lengthInt, ok
+		if col.kind != StructuralALP {
+			n, ok = safeAdd(n, 2)
+		}
+		return n, n, ok
 	}
 	return 0, 0, false
 }
