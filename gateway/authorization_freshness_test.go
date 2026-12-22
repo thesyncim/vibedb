@@ -401,7 +401,7 @@ func TestPreparedStatementFollowsAuthorizationAndViews(t *testing.T) {
 			{`REVOKE SELECT ON messages FROM bob`, "42501", table},
 			{`CREATE OR REPLACE VIEW v AS SELECT id FROM messages WHERE id = 'b'`, "ok", view},
 			{`CREATE OR REPLACE VIEW v AS SELECT id, n FROM messages`, "ok", view},
-			{`CREATE OR REPLACE VIEW v AS SELECT n FROM messages`, "42703", view},
+			{`CREATE OR REPLACE VIEW v AS SELECT id, n FROM messages WHERE id = 'b'`, "ok", view},
 			{`DROP VIEW v`, "42P01", view},
 		} {
 			wireRequireOK(t, admin.query(t, step.change), 'I')

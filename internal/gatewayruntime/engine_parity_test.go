@@ -172,6 +172,7 @@ var engineParityScenarios = []engineParityScenario{
 	engineParityJoinedDeletes(),
 	engineParityWriteInWith(),
 	engineParityNullOrder(),
+	engineParityMergeOrder(),
 	{
 		name: "computed_writes",
 		schema: []string{
