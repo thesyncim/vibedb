@@ -575,9 +575,7 @@ func (s *stmt) captureMutationImagesInto(
 			}
 		}
 		if !hasJoinUpdateSeeds {
-			if err := validateTableUniquePostimages(
-				ctx, t, postimages, keys,
-			); err != nil {
+			if err := checkTableUnique(ctx, t, postimages); err != nil {
 				return err
 			}
 		}

@@ -379,27 +379,50 @@ func validateUniquePostimages(
 	return nil
 }
 
-func validateTableUniquePostimages(
-	ctx context.Context,
-	table *table,
-	postimages []seedDocument,
-	affectedKeys []string,
-) error {
-	if len(postimages) == 0 || !tableHasUniqueIndexes(table) {
+// checkTableUnique checks an autocommit statement's rows, in the order it
+// writes them, against the table's unique indexes.
+func checkTableUnique(ctx context.Context, table *table, rows []seedDocument) error {
+	if len(rows) == 0 || !tableHasUniqueIndexes(table) {
 		return nil
 	}
-	var snapshot *durable.Snapshot
+	indexes, err := compileUniqueIndexes(table.meta.Indexes)
+	if err != nil {
+		return err
+	}
+	base := uniqueBase{table: table}
 	if table.collection != nil {
-		var err error
-		snapshot, err = table.collection.Snapshot()
-		if err != nil {
+		base.maxKeyBytes = table.collection.MaxKeyBytes()
+		if base.snapshot, err = table.collection.Snapshot(); err != nil {
 			return err
 		}
-		defer snapshot.Close()
+		defer base.snapshot.Close()
 	}
-	return validateUniquePostimages(
-		ctx, table.meta.Indexes, snapshot, postimages, affectedKeys,
-	)
+	u := uniqueClaimsPool.Get().(*uniqueClaims)
+	defer u.release()
+	for i := range rows {
+		u.own = append(u.own, stagedTxMutation{key: rows[i].key, document: rows[i].document, existed: true})
+	}
+	u.indexes, u.base, u.changes = indexes, base, u.own
+	_, err = u.check(ctx)
+	return err
+}
+
+// checkTransactionUnique checks a statement's resolved changes, in the order
+// it makes them, against the transaction's view of the table.
+func checkTransactionUnique(ctx context.Context, state *txTable, changes []stagedTxMutation) error {
+	if state == nil || len(state.uniqueIndexes) == 0 || len(changes) == 0 {
+		return nil
+	}
+	indexes, err := compileUniqueIndexes(state.uniqueIndexes)
+	if err != nil {
+		return err
+	}
+	base := uniqueBase{table: state.incarnation, writes: &state.writes, maxKeyBytes: state.limits.MaxKeyBytes}
+	if !state.truncated {
+		base.snapshot = state.snapshot
+	}
+	_, err = checkUniqueChanges(ctx, indexes, base, changes)
+	return err
 }
 
 func tableHasUniqueIndexes(table *table) bool {
@@ -447,6 +470,9 @@ func transactionUniqueImage(
 	return postimages, keys
 }
 
+// validateTransactionUniqueStatement checks the final image of staged, for a
+// foreign key plan and MERGE, which keep one entry per key and so have lost
+// the order of a statement's changes.
 func validateTransactionUniqueStatement(
 	ctx context.Context,
 	state *txTable,

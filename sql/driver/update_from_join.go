@@ -124,7 +124,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		seeds = append(seeds, seedDocument{key: key, document: patched})
 	}
 	if tableHasUniqueIndexes(t) && len(seeds) > 0 {
-		if err := validateTableUniquePostimages(ctx, t, seeds, keys); err != nil {
+		if err := checkTableUnique(ctx, t, seeds); err != nil {
 			return nil, nil, err
 		}
 	}

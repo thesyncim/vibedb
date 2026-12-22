@@ -217,6 +217,12 @@ func (c *conn) execUpdateTemp(
 		}
 		staged = tbl.cloneRows()
 	}
+	// The unique check sees the rows in the order they change.
+	var changes []stagedTxMutation
+	unique := len(candidates) != 0 && tableHasUniqueIndexes(tbl.asTableWrapper())
+	if unique {
+		changes = make([]stagedTxMutation, 0, len(candidates))
+	}
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
 	for i := range candidates {
@@ -254,9 +260,15 @@ func (c *conn) execUpdateTemp(
 					return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
 				}
 				changedKey = newKey
+				if unique {
+					changes = append(changes, stagedTxMutation{key: cand.oldKey, remove: true})
+				}
 			}
 		}
 		changedKey, docCopy := staged.rows.put(changedKey, doc)
+		if unique {
+			changes = append(changes, stagedTxMutation{key: changedKey, document: docCopy})
+		}
 		if after {
 			// The replacement is owned by staged now. Reuse the candidate slot
 			// to pin OLD even when the foreign-key planner replaces the live rows.
@@ -274,8 +286,12 @@ func (c *conn) execUpdateTemp(
 			returningDocs = append(returningDocs, docCopy)
 		}
 	}
-	if len(staged.meta.Indexes) > 0 && len(candidates) > 0 {
-		if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); err != nil {
+	if unique {
+		indexes, err := compileUniqueIndexes(tbl.meta.Indexes)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := checkUniqueChanges(ctx, indexes, uniqueBase{rows: &tbl.rows}, changes); err != nil {
 			return nil, err
 		}
 	}
@@ -362,6 +378,7 @@ func (c *conn) matchTempFilterKeys(
 	if window.limited {
 		return selector.keys, nil
 	}
+	sortMutationKeys(keys)
 	return keys, nil
 }
 

@@ -355,6 +355,12 @@ WHEN NOT MATCHED THEN INSERT (id, balance) VALUES (s.id, s.delta)
 RETURNING t.id, t.balance;
 ```
 
+`UPDATE` changes rows in primary-key order and checks unique values row by
+row, as PostgreSQL does. A row may take a value that an earlier row of the
+statement gave up, but not one that a later row still holds. Swapping two
+unique values in one statement therefore fails with `23505` and changes
+nothing. Use a spare value and three statements in one transaction instead.
+
 ### Assign several columns at once
 
 Use a row constructor to update several columns from the same original row.

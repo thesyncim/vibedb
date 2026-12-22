@@ -1493,17 +1493,21 @@ func (t *tx) execMutationCore(
 		return nil, fmt.Errorf("vibedb: unsupported transaction statement %s", statement.Kind())
 	}
 
-	// storage is what the write set receives: a moved row also removes its
-	// old key. staged keeps one entry per affected row for triggers and
-	// RETURNING.
+	// storage is what the write set receives, in the order the rows change: a
+	// moved row first removes its old key. staged keeps one entry per affected
+	// row for triggers and RETURNING.
 	staged, moved := m.staged, m.moved
 	storage := staged
 	if len(moved) > 0 {
 		storage = make([]stagedTxMutation, 0, len(staged)+len(moved))
-		for _, mv := range moved {
-			storage = append(storage, stagedTxMutation{key: mv.from, remove: true})
+		next := 0
+		for i := range staged {
+			if next < len(moved) && moved[next].index == i {
+				storage = append(storage, stagedTxMutation{key: moved[next].from, remove: true})
+				next++
+			}
+			storage = append(storage, staged[i])
 		}
-		storage = append(storage, staged...)
 	}
 	limit := limits.MaxBatchDocuments
 	distinct := state.highWaterKeys
@@ -1544,7 +1548,7 @@ func (t *tx) execMutationCore(
 	if err := t.resolveStagedMutationsContext(ctx, state, storage); err != nil {
 		return nil, err
 	}
-	if err := validateTransactionUniqueStatement(ctx, state, storage); err != nil {
+	if err := checkTransactionUnique(ctx, state, storage); err != nil {
 		return nil, err
 	}
 	if err := t.conn.db.validateTxExcludeLocked(tableName, state, storage); err != nil {

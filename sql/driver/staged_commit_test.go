@@ -153,7 +153,12 @@ func TestStagedCommitUniqueSwapAcrossChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec("UPDATE u SET code = ? - code", int64(rows-1)); err != nil {
+	// One statement cannot permute the values: rows are checked one by one,
+	// as in PostgreSQL. Two can, and only their final image commits.
+	if _, err := tx.Exec("UPDATE u SET code = -1 - code"); err != nil {
+		t.Fatalf("free every value: %v", err)
+	}
+	if _, err := tx.Exec("UPDATE u SET code = ? + code", int64(rows)); err != nil {
 		t.Fatalf("permute: %v", err)
 	}
 	if err := tx.Commit(); err != nil {

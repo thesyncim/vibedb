@@ -447,7 +447,7 @@ func TestForeignKeyMultiRowParentUpdateCascadeShiftAndSwap(t *testing.T) {
 		mustExecFK(t, db, `INSERT INTO p (id, u) VALUES (1, 10), (2, 20)`)
 		mustExecFK(t, db, `INSERT INTO c (id, pu) VALUES (100, 10), (200, 20)`)
 
-		mustExecFK(t, db, `UPDATE p SET u = u + 10`)
+		mustExecFK(t, db, `UPDATE p SET u = u - 10`)
 
 		var pu100, pu200 int
 		if err := db.QueryRow(`SELECT pu FROM c WHERE id = 100`).Scan(&pu100); err != nil {
@@ -456,8 +456,8 @@ func TestForeignKeyMultiRowParentUpdateCascadeShiftAndSwap(t *testing.T) {
 		if err := db.QueryRow(`SELECT pu FROM c WHERE id = 200`).Scan(&pu200); err != nil {
 			t.Fatal(err)
 		}
-		if pu100 != 20 || pu200 != 30 {
-			t.Fatalf("after shift: c(100).pu=%d, c(200).pu=%d, want 20 and 30", pu100, pu200)
+		if pu100 != 0 || pu200 != 10 {
+			t.Fatalf("after shift: c(100).pu=%d, c(200).pu=%d, want 0 and 10", pu100, pu200)
 		}
 	})
 
@@ -468,7 +468,9 @@ func TestForeignKeyMultiRowParentUpdateCascadeShiftAndSwap(t *testing.T) {
 		mustExecFK(t, db, `INSERT INTO p (id, u) VALUES (1, 10), (2, 20)`)
 		mustExecFK(t, db, `INSERT INTO c (id, pu) VALUES (100, 10), (200, 20)`)
 
-		mustExecFK(t, db, `UPDATE p SET u = CASE WHEN id = 1 THEN 20 ELSE 10 END`)
+		if _, err := db.Exec(`UPDATE p SET u = CASE WHEN id = 1 THEN 20 ELSE 10 END`); !errors.Is(err, ErrUniqueConstraint) {
+			t.Fatalf("swap = %v, want ErrUniqueConstraint", err)
+		}
 
 		var pu100, pu200 int
 		if err := db.QueryRow(`SELECT pu FROM c WHERE id = 100`).Scan(&pu100); err != nil {
@@ -477,8 +479,8 @@ func TestForeignKeyMultiRowParentUpdateCascadeShiftAndSwap(t *testing.T) {
 		if err := db.QueryRow(`SELECT pu FROM c WHERE id = 200`).Scan(&pu200); err != nil {
 			t.Fatal(err)
 		}
-		if pu100 != 20 || pu200 != 10 {
-			t.Fatalf("after swap: c(100).pu=%d, c(200).pu=%d, want 20 and 10", pu100, pu200)
+		if pu100 != 10 || pu200 != 20 {
+			t.Fatalf("after a refused swap: c(100).pu=%d, c(200).pu=%d, want 10 and 20", pu100, pu200)
 		}
 	})
 
@@ -489,17 +491,17 @@ func TestForeignKeyMultiRowParentUpdateCascadeShiftAndSwap(t *testing.T) {
 		mustExecFK(t, db, `INSERT INTO p (id, u) VALUES (1, 10), (2, 20)`)
 		mustExecFK(t, db, `INSERT INTO c (pu, tag) VALUES (10, 'first'), (20, 'second')`)
 
-		mustExecFK(t, db, `UPDATE p SET u = u + 10`)
+		mustExecFK(t, db, `UPDATE p SET u = u - 10`)
 
-		var t20, t30 string
-		if err := db.QueryRow(`SELECT tag FROM c WHERE pu = 20`).Scan(&t20); err != nil {
-			t.Fatalf("c(20): %v", err)
+		var t0, t10 string
+		if err := db.QueryRow(`SELECT tag FROM c WHERE pu = 0`).Scan(&t0); err != nil {
+			t.Fatalf("c(0): %v", err)
 		}
-		if err := db.QueryRow(`SELECT tag FROM c WHERE pu = 30`).Scan(&t30); err != nil {
-			t.Fatalf("c(30): %v", err)
+		if err := db.QueryRow(`SELECT tag FROM c WHERE pu = 10`).Scan(&t10); err != nil {
+			t.Fatalf("c(10): %v", err)
 		}
-		if t20 != "first" || t30 != "second" {
-			t.Fatalf("child PK shift: c(20)=%q c(30)=%q, want first/second", t20, t30)
+		if t0 != "first" || t10 != "second" {
+			t.Fatalf("child PK shift: c(0)=%q c(10)=%q, want first/second", t0, t10)
 		}
 	})
 }
