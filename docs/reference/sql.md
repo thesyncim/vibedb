@@ -340,6 +340,12 @@ and [SIMD](../simd.md) for execution details. Remove an index with
 - Create, alter or drop roles with `ROLE` or `USER`. `GRANT` and `REVOKE`
   control membership and privileges on tables, views, sequences, schemas
   and databases. Use `SET ROLE` and `RESET ROLE` to switch identities.
+  A write also needs `SELECT` on its table once it reads one of the table's
+  columns, in `WHERE`, `SET` or `RETURNING` for example, or names a conflict
+  target. That is PostgreSQL's rule, except that vibedb also asks for it when
+  a `MERGE` holds a subquery or an unqualified source column in `ON`,
+  `WHEN MATCHED` or `RETURNING`, and when a subquery holds another one that
+  refers to it.
   Embedded authorization reads durable role state through lock-free
   copy-on-write snapshots. RF3 uses cluster-wide durable compare-and-swap
   updates and supports SCRAM login, `pg_roles` and `\du`.
