@@ -1746,10 +1746,6 @@ func (ctx *execCtx) numericColumn(dst numColumn, cp compiledPath, rows []int, ga
 	return numericRawsCancelable(dst, raws, w.cancel)
 }
 
-func numericRaws(dst numColumn, raws []vibejson.RawValue) numColumn {
-	return numericRawsDense(dst, raws)
-}
-
 func numericRawsCancelable(dst numColumn, raws []vibejson.RawValue, cancel *CancelFlag) (numColumn, error) {
 	return numericRawsDenseCancelable(dst, raws, cancel)
 }
