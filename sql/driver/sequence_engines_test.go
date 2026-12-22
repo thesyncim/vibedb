@@ -4,6 +4,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -162,31 +163,82 @@ func TestSequenceEngines(t *testing.T) {
 	}
 }
 
-// A value another session draws after a transaction altered the sequence
-// would come up again if the transaction could commit.
-func TestSequenceAlterConflict(t *testing.T) {
-	db := openTestSequenceDB(t, t.TempDir())
-	defer db.Close()
-	if _, err := db.Exec("CREATE SEQUENCE s"); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec("ALTER SEQUENCE s MAXVALUE 1000"); err != nil {
-		t.Fatal(err)
-	}
-	for want := int64(1); want <= 3; want++ {
-		if got := queryInt64(t, db, "SELECT nextval('s')"); got != want {
-			t.Fatal(got)
+// sequenceAlterCases are the values PostgreSQL 16 gives a transaction that
+// alters a sequence at 1, draws own values from it and commits, while another
+// session draws others. PostgreSQL makes the other session wait; here its
+// values count as drawn before the ALTER. next is nil where the COMMIT must
+// fail, because both drew the same values.
+var sequenceAlterCases = []struct {
+	alter     string
+	others    int
+	own, next []int64
+}{
+	{"MAXVALUE 1000", 0, nil, []int64{2, 3}},
+	{"MAXVALUE 1000", 0, []int64{2, 3}, []int64{4, 5}},
+	{"MAXVALUE 1000", 2, nil, []int64{4, 5}},
+	{"MAXVALUE 1000", 2, []int64{2, 3}, nil},
+	{"INCREMENT 10", 0, nil, []int64{11, 21}},
+	{"INCREMENT 10", 0, []int64{11, 21}, []int64{31, 41}},
+	{"INCREMENT 10", 2, nil, []int64{13, 23}},
+	{"INCREMENT 10", 2, []int64{11, 21}, nil},
+	{"RESTART WITH 50", 0, nil, []int64{50, 51}},
+	{"RESTART WITH 50", 0, []int64{50, 51}, []int64{52, 53}},
+	{"RESTART WITH 50", 2, nil, []int64{50, 51}},
+	{"RESTART WITH 50", 2, []int64{50, 51}, []int64{52, 53}},
+	{"MAXVALUE 4 CYCLE", 0, nil, []int64{2, 3}},
+	{"MAXVALUE 4 CYCLE", 0, []int64{2, 3}, []int64{4, 1}},
+	{"MAXVALUE 4 CYCLE", 2, nil, []int64{4, 1}},
+	{"MAXVALUE 4 CYCLE", 2, []int64{2, 3}, nil},
+	{"INCREMENT 10 RESTART", 0, nil, []int64{1, 11}},
+	{"INCREMENT 10 RESTART", 0, []int64{1, 11}, []int64{21, 31}},
+	{"INCREMENT 10 RESTART", 2, nil, []int64{1, 11}},
+	{"INCREMENT 10 RESTART", 2, []int64{1, 11}, []int64{21, 31}},
+}
+
+func TestSequenceAlterConcurrent(t *testing.T) {
+	for _, tc := range sequenceAlterCases {
+		for _, end := range []string{"COMMIT", "ROLLBACK"} {
+			t.Run(fmt.Sprintf("%s/others=%d/own=%d/%s", tc.alter, tc.others, len(tc.own), end), func(t *testing.T) {
+				db := openTestSequenceDB(t, t.TempDir())
+				defer db.Close()
+				draw := func(c *sequenceClient, want int64) {
+					t.Helper()
+					if got, err := c.value("SELECT nextval('s')"); err != nil || got != want {
+						t.Fatalf("nextval = %d, %v, want %d", got, err, want)
+					}
+				}
+				a, b := newSequenceClient(t, db), newSequenceClient(t, db)
+				exec := func(text string) {
+					t.Helper()
+					if err := a.exec(text); err != nil {
+						t.Fatal(text, err)
+					}
+				}
+				exec("CREATE SEQUENCE s")
+				draw(b, 1)
+				exec("BEGIN")
+				exec("ALTER SEQUENCE s " + tc.alter)
+				for i := range 2 {
+					if i < tc.others {
+						draw(b, int64(2+i))
+					}
+					if i < len(tc.own) {
+						draw(a, tc.own[i])
+					}
+				}
+				next := []int64{int64(2 + tc.others), int64(3 + tc.others)}
+				if end == "ROLLBACK" {
+					exec(end)
+				} else if tc.next != nil {
+					exec(end)
+					next = tc.next
+				} else if err := a.exec(end); !errors.Is(err, ErrTransactionConflict) {
+					t.Fatalf("COMMIT = %v, want a conflict", err)
+				}
+				draw(b, next[0])
+				draw(a, next[1])
+			})
 		}
-	}
-	if err := tx.Commit(); !errors.Is(err, ErrTransactionConflict) {
-		t.Errorf("COMMIT = %v, want a conflict", err)
-	}
-	if got := queryInt64(t, db, "SELECT nextval('s')"); got != 4 {
-		t.Fatalf("nextval after the conflict = %d, want 4", got)
 	}
 }
 

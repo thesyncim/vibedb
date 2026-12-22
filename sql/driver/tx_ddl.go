@@ -27,15 +27,13 @@ type txDDLBaseTable struct {
 	schemaRev   uint64
 }
 
-// txDDLBaseSeq is what the transaction read of a sequence it changes. An
-// altered one continues from last and called, so a commit after another
-// session drew from it would hand out values twice.
+// txDDLBaseSeq is what the transaction read of a sequence it changes: its
+// state is what the first ALTER started from.
 type txDDLBaseSeq struct {
 	existed bool
 	altered bool
-	called  bool
 	version uint64
-	last    int64
+	state   sequence.State
 }
 
 type txShadowTableMeta struct {
@@ -2335,7 +2333,7 @@ func (t *tx) stageTruncate(
 	if trunc.RestartIdentity {
 		for _, name := range targets {
 			for _, seqName := range t.ownedSequencesLocked(name, "") {
-				if err := t.alterSequenceLocked(seqName, restartSequence); err != nil {
+				if err := t.alterSequenceLocked(seqName, true, restartSequence); err != nil {
 					return nil, err
 				}
 			}
@@ -2903,7 +2901,7 @@ func (t *tx) execSequenceDDL(
 		if err := t.prepareSavepointsForDDL(); err != nil {
 			return nil, err
 		}
-		if err := t.alterSequenceLocked(name, func(s sequence.State) (sequence.State, error) { return s.Alter(opts) }); err != nil {
+		if err := t.alterSequenceLocked(name, opts.HasRestart, func(s sequence.State) (sequence.State, error) { return s.Alter(opts) }); err != nil {
 			return nil, err
 		}
 	default:
@@ -2981,8 +2979,9 @@ func (t *tx) dropSequenceLocked(name string) {
 }
 
 // alterSequenceLocked gives the transaction its own altered copy of a
-// sequence. The commit makes it the live one if nobody drew from that since.
-func (t *tx) alterSequenceLocked(name string, change func(sequence.State) (sequence.State, error)) error {
+// sequence, which the commit merges into the live one. restart says that
+// change sets the position.
+func (t *tx) alterSequenceLocked(name string, restart bool, change func(sequence.State) (sequence.State, error)) error {
 	seq := t.sequenceLocked(name)
 	if seq == nil {
 		return fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
@@ -2997,10 +2996,12 @@ func (t *tx) alterSequenceLocked(name string, change func(sequence.State) (seque
 	ddl := t.ensureDDLState()
 	if seq.Sequence == t.conn.db.sequence(name) {
 		base := ddl.baseSequences[name]
-		base.altered, base.last, base.called = true, at.Last, at.Called
+		base.altered, base.state = true, at
 		ddl.baseSequences[name] = base
 	}
-	ddl.shadowSequences[name] = seq.with(next)
+	altered := seq.with(next)
+	altered.restarted = altered.restarted || restart
+	ddl.shadowSequences[name] = altered
 	return nil
 }
 
@@ -3062,6 +3063,7 @@ func (t *tx) commitWithDDL() error {
 		}
 	}
 	// Draws from an altered sequence wait until the commit is through.
+	merged := make(map[string]sequence.State)
 	for name, shadow := range ddl.shadowSequences {
 		base, live := ddl.baseSequences[name], d.sequence(name)
 		if !base.altered || live == nil || shadow.Sequence == live {
@@ -3072,9 +3074,13 @@ func (t *tx) commitWithDDL() error {
 		}
 		live.Lock()
 		defer live.Unlock()
-		if at := live.Position(); at.Last != base.last || at.Called != base.called {
-			return fmt.Errorf("%w: sequence %q was advanced concurrently", ErrTransactionConflict, name)
+		now := live.Position()
+		now.OwnerTable, now.OwnerColumn = base.state.OwnerTable, base.state.OwnerColumn
+		state, ok := shadow.Position().Merge(base.state, now, shadow.restarted)
+		if !ok {
+			return fmt.Errorf("%w: sequence %q was used or altered concurrently", ErrTransactionConflict, name)
 		}
+		merged[name] = state
 	}
 
 	// 2. Serializable read-set checks on untouched existing tables.
@@ -3512,7 +3518,10 @@ func (t *tx) commitWithDDL() error {
 		}
 	}
 	for seqName, shadow := range ddl.shadowSequences {
-		state := shadow.Position()
+		state, ok := merged[seqName]
+		if !ok {
+			state = shadow.Position()
+		}
 		if shadow.Sequence == d.sequence(seqName) {
 			state = *d.catalog.Sequences[seqName]
 		} else {

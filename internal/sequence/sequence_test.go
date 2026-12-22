@@ -279,3 +279,33 @@ func TestNextValAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestMerge(t *testing.T) {
+	base := State{DataType: "BIGINT", Increment: 1, MinValue: 1, MaxValue: 100, Start: 1, Cache: 1, Last: 1, Called: true, ID: 7}
+	at := func(s State, last int64) State { s.Last = last; return s }
+	altered, moved := base, base
+	altered.MaxValue, altered.Version = 10, 9
+	moved.Increment = 5
+	for name, tc := range map[string]struct {
+		s, now    State
+		restarted bool
+		last      int64 // 0 for a conflict
+	}{
+		"nobody drew":            {s: altered, now: base, last: 1},
+		"others drew":            {s: altered, now: at(base, 4), last: 4},
+		"it drew":                {s: at(altered, 3), now: base, last: 3},
+		"both drew":              {s: at(altered, 3), now: at(base, 4)},
+		"both drew, restarted":   {s: at(altered, 3), now: at(base, 4), restarted: true, last: 3},
+		"past the new maximum":   {s: altered, now: at(base, 11)},
+		"altered by someone too": {s: altered, now: moved},
+	} {
+		got, ok := tc.s.Merge(base, tc.now, tc.restarted)
+		if want := at(tc.s, tc.last); ok != (tc.last != 0) || ok && got != want {
+			t.Errorf("%s: %+v, %t, want last %d", name, got, ok, tc.last)
+		}
+	}
+	// Undoing a commit keeps what was drawn after it.
+	if got, ok := at(base, 4).Merge(at(altered, 4), at(altered, 6), false); !ok || got != at(base, 6) {
+		t.Errorf("undo: %+v, %t", got, ok)
+	}
+}
