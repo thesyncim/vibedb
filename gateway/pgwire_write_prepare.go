@@ -70,9 +70,13 @@ func (s *postgresSession) prepareWrite(
 		}
 	}
 	requireDistributedTx := false
-	insertOnConflictReturning := parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() &&
-		(parsed.Insert.OnConflictDoNothing || parsed.Insert.OnConflictUpdate != nil)
-	if insertOnConflictReturning && s.backend.DistributedTxn != nil {
+	if parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() && parsed.Insert.HasConflictAction() {
+		if s.backend.DistributedTxn == nil {
+			return nil, sqlast.NewFeatureNotSupportedError(
+				text, parsed.Insert.OnConflictPos,
+				"ON CONFLICT with RETURNING requires distributed transactions",
+			)
+		}
 		requireDistributedTx = true
 	}
 	var insertSelectSQL string
@@ -260,7 +264,6 @@ func (s *postgresSession) prepareWrite(
 		insertSelectSQL:           insertSelectSQL,
 		insertColumns:             insertColumns,
 		insertOnConflictDoNothing: insertOnConflictDoNothing,
-		insertOnConflictReturning: insertOnConflictReturning,
 		insertOneRow:              parsed.Kind == sqlast.KindInsert && len(parsed.Insert.Rows) == 1,
 		params:                    parsed.Params(), compiled: compiled,
 		returning:               returningStmt,
