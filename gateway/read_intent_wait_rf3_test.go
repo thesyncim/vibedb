@@ -70,20 +70,14 @@ func requireStillWaiting(t *testing.T, scan <-chan map[byte][][]byte, wait time.
 	}
 }
 
-// A scan and a point read that meet a transaction whose outcome is decided
-// but not released on the shard wait for the release and return its rows. A
-// statement timeout ends the wait, and a transaction's own scan is a
-// serialization failure.
+// A scan and a point read that meet an undecided transaction wait until it is
+// decided and released, and return its rows. A statement timeout ends the
+// wait, and a transaction's own scan is a serialization failure.
 func TestLiveRF3ReadsWaitForPendingTransactions(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
 	a := newLiveRF3RecordGateway(t, h, time.Minute)
 	session, ctx := h.openRoutedReadSession(t), context.Background()
 	commitTS, participants := a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 41), liveRF3Row(h.rightKey, 42))
-	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
-		TxnID: 1, Status: distributedtxn.TxnDecisionCommitted, CommitTS: commitTS, Participants: participants,
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	wireRequireOK(t, session.query(t, `SET statement_timeout = '300ms'`), 'I')
 	if state := wireErrorSQLState(t, session.query(t, intentWaitScan)); state != "57014" {
@@ -103,6 +97,11 @@ func TestLiveRF3ReadsWaitForPendingTransactions(t *testing.T) {
 	// Longer than one handback, so the gateway has asked again.
 	requireStillWaiting(t, scan, 1500*time.Millisecond)
 	requireStillWaiting(t, read, 0)
+	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
+		TxnID: 1, Status: distributedtxn.TxnDecisionCommitted, CommitTS: commitTS, Participants: participants,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, group := range participants {
 		if err := a.store.ResolveIntent(ctx, group, 1, commitTS, true); err != nil {
 			t.Fatal(err)
@@ -192,17 +191,17 @@ func TestLiveRF3ScanWaitSurvivesLeaderChange(t *testing.T) {
 	a := newLiveRF3RecordGateway(t, h, time.Minute)
 	session, ctx := h.openRoutedReadSession(t), context.Background()
 	commitTS, participants := a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 61), liveRF3Row(h.rightKey, 62))
-	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
-		TxnID: 1, Status: distributedtxn.TxnDecisionCommitted, CommitTS: commitTS, Participants: participants,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	scan := startIntentWaitQuery(t, session, intentWaitScan)
 	requireStillWaiting(t, scan, 200*time.Millisecond)
 	old := liveRF3Leader(t, h.left.owners[:], h.left.group, 0)
 	h.left.stopMember[old-1]()
 	liveRF3Leader(t, h.left.owners[:], h.left.group, old)
 	requireStillWaiting(t, scan, 0)
+	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
+		TxnID: 1, Status: distributedtxn.TxnDecisionCommitted, CommitTS: commitTS, Participants: participants,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, group := range participants {
 		if err := a.store.ResolveIntent(ctx, group, 1, commitTS, true); err != nil {
 			t.Fatal(err)
