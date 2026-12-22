@@ -14,15 +14,58 @@ import (
 
 var ErrTransactionIntentActive = errors.New("replicatedstate: transaction intent is active")
 
-// TransactionIntentActiveError is a read refused by one transaction's
+// TransactionIntentActiveError is a read refused by a prepared transaction's
 // intent. Owner is the intent's transaction ID, so the reader can go
-// straight to that transaction's record instead of searching for it. It
+// straight to that transaction's record instead of searching for it; it is
+// zero when a whole-relation read met some intent. Released is closed once a
+// later publication removes intents: the reader may then try again. It
 // matches ErrTransactionIntentActive.
 type TransactionIntentActiveError struct {
-	Owner distributedtxn.ID
+	Owner    distributedtxn.ID
+	Released <-chan struct{}
+}
+
+// intentRelease is the machine's current wait for a release. A refused read
+// creates it, so a machine whose reads meet no intent never allocates one.
+type intentRelease struct{ done chan struct{} }
+
+// intentReleasedLocked returns a channel closed by the next publication that
+// removes intents. The caller holds m.mu, under which it saw the intent, so
+// that publication cannot come first.
+func (m *Machine) intentReleasedLocked() <-chan struct{} {
+	for {
+		if wait := m.intentRelease.Load(); wait != nil {
+			return wait.done
+		}
+		wait := &intentRelease{done: make(chan struct{})}
+		if m.intentRelease.CompareAndSwap(nil, wait) {
+			return wait.done
+		}
+	}
+}
+
+// wakeIntentReadersLocked runs under m.mu held for writing, after the state
+// without the released intents is published.
+func (m *Machine) wakeIntentReadersLocked() {
+	if wait := m.intentRelease.Swap(nil); wait != nil {
+		close(wait.done)
+	}
+}
+
+// TransactionIntentReleased returns the channel err carries when err is a
+// read refused by an intent, and nil otherwise.
+func TransactionIntentReleased(err error) <-chan struct{} {
+	var active *TransactionIntentActiveError
+	if err == nil || !errors.As(err, &active) {
+		return nil
+	}
+	return active.Released
 }
 
 func (e *TransactionIntentActiveError) Error() string {
+	if e.Owner == (distributedtxn.ID{}) {
+		return ErrTransactionIntentActive.Error()
+	}
 	return fmt.Sprintf("%s (owner %x)", ErrTransactionIntentActive.Error(), e.Owner[:])
 }
 

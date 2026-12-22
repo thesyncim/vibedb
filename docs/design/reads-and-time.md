@@ -62,7 +62,11 @@ For a transaction across groups, see [distributed transactions](distributed-tran
 | `read_batch` / ordinary SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
 
 A lost serving fence or leadership change can invalidate a pending
-read. Ordinary SQL may also refuse a group with prepared intents.
+read. A SQL read outside a transaction that meets a prepared transaction
+waits on the shard until the release, or until the client cancels or its
+statement timeout ends. A scan waits for every prepared transaction in the
+group, a primary-key read only for its key. While it waits, the read holds
+no snapshot. A read inside a transaction fails with SQLSTATE 40001 instead.
 Historical reads have separate [admission rules](as-of-reads.md#the-window).
 
 ## Linearizable follower reads

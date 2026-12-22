@@ -3395,6 +3395,7 @@ func (m *Machine) persistTransitionRows(
 		m.relations[i].placementApplied = next.Applied
 		m.relations[i].placementGen = m.relations[i].target.Table.Generation()
 	}
+	intentsReleased := next.TransactionIntentRows < m.state.TransactionIntentRows
 	m.state = next
 	if m.binding.Distribution != next.Binding.Distribution {
 		m.distribution = []byte(next.Binding.Distribution)
@@ -3407,6 +3408,9 @@ func (m *Machine) persistTransitionRows(
 	firstState := !m.initialized
 	m.initialized = true
 	m.publication = m.publicationFromState(next)
+	if intentsReleased {
+		m.wakeIntentReadersLocked()
+	}
 	if firstState {
 		if err := m.certifyFirstStateLocked(); err != nil {
 			return err

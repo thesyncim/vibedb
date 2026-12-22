@@ -477,10 +477,10 @@ pages, coalesced apply, sideloaded runs) build on it.
 
 ## Cost while pages are in flight
 
-Current-time scans of the group refuse with
-`ErrReplicatedReadIntentActive` while any intent row exists. A
+Current-time scans of the group wait while any intent row exists; a
+transaction's own scan refuses with `ErrReplicatedReadIntentActive`. A
 100,000-row target in one relation is 391 stage pages and 391 release
-pages, so scans of that group stay refused for about 782 committed Raft
+pages, so scans of that group are held up for about 782 committed Raft
 entries instead of 2. At the measured per-page cost above (a median
 of about 60 ms per stage page and 500 ms per release page per group),
 that is roughly three and a half minutes. Point reads of other keys, and `AS OF` reads before the

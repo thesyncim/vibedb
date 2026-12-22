@@ -81,11 +81,13 @@ func replicatedTopologyRace(err error) bool {
 }
 
 // replicatedUnavailable reports a failure caused by a replica group that had
-// no reachable leader, refused the request's serving fence, or was draining
-// writes for a schema or topology step.
+// no reachable leader, refused the request's serving fence, held the rows for
+// a transaction whose outcome is pending, or was draining writes for a schema
+// or topology step.
 func replicatedUnavailable(err error) bool {
 	return errors.Is(err, ErrReplicatedLeader) || errors.Is(err, errReplicatedLeaderUnobserved) ||
 		errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, ErrReplicatedReadBehind) ||
+		errors.Is(err, ErrReplicatedReadIntentActive) ||
 		errors.Is(err, ErrReplicatedRouteGateDraining)
 }
 

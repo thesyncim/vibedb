@@ -83,8 +83,13 @@ func (transport *ReplicatedSQLTransport) Do(ctx context.Context, _ string, req *
 	// The shard evaluates with the extensions of the generation this
 	// statement routed against, never with state of its own.
 	req.Extensions = attempt.snapshot.extensionImage()
+	// A statement outside a transaction waits for pending transactions; a
+	// transaction's own reads do not come through here.
+	if req.ExecutionMode == shardservice.ExecutionReadOnly {
+		req.ReadIntents = shardservice.ReadIntentsWait
+	}
 	response, err := transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
-	req.RoutingVersion, req.Extensions = planned, ""
+	req.RoutingVersion, req.Extensions, req.ReadIntents = planned, "", shardservice.ReadIntentsRefuse
 	return response, err
 }
 
@@ -534,6 +539,21 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
 					return nil, errors.Join(replicatedResponseRefusal(response), err)
 				}
+				continue
+			}
+			if response.Refusal == shardservice.ReplicatedRefusalReadIntentActive &&
+				req.ReadIntents == shardservice.ReadIntentsWait {
+				// The shard handed a long wait back. The member answered, so
+				// asking it again is not a failed attempt: only the
+				// statement's own context ends the wait.
+				if settler := executor.intentSettler.Load(); settler != nil {
+					settler.settleIntentConflict(ctx, DistributedShardGroupID(route.Distribution, route.Shard), replicatedResponseRefusal(response))
+				}
+				if err := waitReplicatedFailoverRetry(ctx, 0); err != nil {
+					return nil, err
+				}
+				preferred = endpoint.Member
+				attempt--
 				continue
 			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {

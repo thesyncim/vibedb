@@ -384,6 +384,21 @@ const (
 	ReadFollower
 )
 
+// ReadIntentPolicy selects how a read treats prepared transactions whose
+// outcome the shard does not know yet.
+type ReadIntentPolicy uint8
+
+const (
+	// ReadIntentsRefuse answers ReplicatedRefusalReadIntentActive at once. A
+	// transaction's own reads use it: they map the refusal to a conflict.
+	ReadIntentsRefuse ReadIntentPolicy = iota
+	// ReadIntentsWait keeps the read on the shard until a release leaves no
+	// pending row in its way. The shard hands a long wait back with the same
+	// refusal so that the gateway can settle the transaction of a lost
+	// gateway; the gateway then asks again.
+	ReadIntentsWait
+)
+
 // String renders the policy name for diagnostics.
 func (p ReadPolicy) String() string {
 	switch p {
@@ -675,6 +690,9 @@ type ShardRequest struct {
 	// replica's before-image window (AS OF SYSTEM TIME). Absent on the wire
 	// when false; fails closed instead of falling back to latest applied state.
 	ReadAsOf bool `json:",omitempty"`
+	// ReadIntents selects what a read does when it meets the pending rows of
+	// a prepared transaction. Absent on the wire when zero.
+	ReadIntents ReadIntentPolicy `json:",omitempty"`
 	// ExecutionMode fences mutation authority. Its zero value is read-only;
 	// direct shard writers must opt into ExecutionReadWrite explicitly.
 	ExecutionMode ExecutionMode

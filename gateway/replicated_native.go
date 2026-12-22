@@ -175,6 +175,9 @@ type ReplicatedExecutor struct {
 	// A small fan-out can migrate across Ps without repopulating a
 	// per-P pool. Cleared watches retain only a timer and a call shell.
 	spareWatches [4]atomic.Pointer[leaderWatch]
+	// intentSettler settles the transactions of lost gateways for reads that
+	// wait on their intents; nil until a participant store is attached.
+	intentSettler atomic.Pointer[ReplicatedShardParticipantStore]
 }
 
 // ReplicatedExecutorOptions bounds retry resources and the in-memory leader
@@ -1203,6 +1206,9 @@ func (e *ReplicatedRefusalError) Error() string {
 		// exact outcome; without it the refusal class alone is ambiguous.
 		return fmt.Sprintf("gateway: replicated shard refusal %d (outcome %d applied=%d)",
 			e.Code, e.Outcome.Code, e.Outcome.AppliedIndex)
+	}
+	if e.Code == shardservice.ReplicatedRefusalReadIntentActive {
+		return ErrReplicatedReadIntentActive.Error()
 	}
 	return fmt.Sprintf("gateway: replicated shard refusal %d", e.Code)
 }

@@ -415,6 +415,9 @@ type ReplicatedResponse struct {
 	IntentOwner   [replicatedIntentOwnerBytes]byte
 	LockHolderTag uint64
 	readLease     interface{ Release() }
+	// intentReleased is closed once the shard releases an intent after this
+	// ReadIntentActive refusal. It stays in the process that read the shard.
+	intentReleased <-chan struct{}
 	// sqlResult is populated only for an in-process semantic query. It is kept
 	// out of the wire grammar; remote callers receive Value encoded by the
 	// authenticated adapter instead.

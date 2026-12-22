@@ -87,7 +87,7 @@ func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint Replica
 		return nil, ctx.Err()
 	}
 	if c.fail && route.Shard == "right" {
-		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalReadIntentActive, HasState: true, State: state}, nil
+		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalReadBufferBound, HasState: true, State: state}, nil
 	}
 	name, value := "id", `"a"`
 	if route.Shard == "right" {

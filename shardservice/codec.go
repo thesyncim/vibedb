@@ -80,6 +80,8 @@ const (
 	// committedReadMarker carries ShardRequest.CommittedRead's transaction and
 	// relation.
 	committedReadMarker = 0xf2
+	// readIntentsMarker carries a nonzero ReadIntentPolicy, after ReadAsOf.
+	readIntentsMarker = 0xf5
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -930,6 +932,8 @@ func manifestFirstPageWithinDescriptor(
 
 var errBadGraphRead = errors.New("shardservice: invalid replicated graph read")
 
+var errBadReadIntents = errors.New("shardservice: invalid read intent policy")
+
 var errBadExtensions = errors.New("shardservice: invalid extension image")
 
 func validGraphRead(req *ShardRequest) bool {
@@ -1376,6 +1380,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	}
 	if req.ReadAsOf {
 		if err := add(1); err != nil {
+			return 0, err
+		}
+	}
+	if req.ReadIntents != ReadIntentsRefuse {
+		if err := add(1 + 1); err != nil {
 			return 0, err
 		}
 	}
@@ -2068,6 +2077,10 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 	if req.ReadAsOf {
 		e.u8(readAsOfMarker)
 	}
+	if req.ReadIntents != ReadIntentsRefuse {
+		e.u8(readIntentsMarker)
+		e.u8(uint8(req.ReadIntents))
+	}
 	if g := req.GraphRead; g.Present() {
 		e.u8(graphReadMarker)
 		e.u32(uint32(g.Relation))
@@ -2453,6 +2466,17 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			return errBadReadCut
 		}
 		req.ReadAsOf = true
+	}
+	if len(d.b) != 0 && d.b[0] == readIntentsMarker {
+		d.u8()
+		policy := ReadIntentPolicy(d.u8())
+		if d.bad() {
+			return d.why
+		}
+		if policy != ReadIntentsWait {
+			return errBadReadIntents
+		}
+		req.ReadIntents = policy
 	}
 	if len(d.b) != 0 && d.b[0] == graphReadMarker {
 		d.u8()

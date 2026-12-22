@@ -725,7 +725,7 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 			return nil, fmt.Errorf("gateway: generate participant salt: %w", err)
 		}
 	}
-	return &ReplicatedShardParticipantStore{
+	store := &ReplicatedShardParticipantStore{
 		catalog:          opts.Catalog,
 		executor:         opts.Executor,
 		refresh:          opts.Refresh,
@@ -739,7 +739,9 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 		clock:            opts.Clock,
 		recoveryInterval: cmp.Or(max(opts.RecoveryInterval, 0), DefaultInteractiveRecoveryInterval),
 		groups:           make(map[uint64]*replicatedParticipantGroup),
-	}, nil
+	}
+	opts.Executor.intentSettler.Store(store)
+	return store, nil
 }
 
 func (s *ReplicatedShardParticipantStore) getGroup(groupID uint64) *replicatedParticipantGroup {

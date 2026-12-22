@@ -117,10 +117,21 @@ func TestDataReadCutRefusesActiveIntentsUntilRelease(t *testing.T) {
 			t.Fatalf("intersecting relations %v err=%v open=%v", ids, err, cut.open)
 		}
 	}
+	released := TransactionIntentReleased(fixture.machine.DataReadCutInto([]replication.RelationID{1}, 3, &cut))
+	select {
+	case <-released:
+		t.Fatal("the wait ended before the release")
+	default:
+	}
 	release := transactionTargetTransitionCommand(
 		t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2,
 	)
 	applyTransactionCommand(t, fixture.machine, 4, release)
+	select {
+	case <-released:
+	default:
+		t.Fatal("the release did not wake the refused read")
+	}
 	if err := fixture.machine.DataReadCutInto([]replication.RelationID{1, 2}, 4, &cut); err != nil {
 		t.Fatalf("released intent=%v", err)
 	}

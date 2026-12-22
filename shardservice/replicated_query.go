@@ -315,16 +315,22 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 	if inner.Cursor.Op == SQLCursorNext || inner.Cursor.Op == SQLCursorClose {
 		return server.stepSQLCursor(ctx, request, inner, wireState, semanticDirect, dst)
 	}
-	for tier := server.sqlHints.lookup(key); tier < len(replicatedSQLTiers); tier++ {
+	var intents readIntentWait
+	defer intents.stop()
+	for tier := server.sqlHints.lookup(key); tier < len(replicatedSQLTiers); {
 		budget := replicatedSQLTiers[tier]
 		budget.resultBytes = min(budget.resultBytes, int(request.MaxValueBytes))
 		response, grow := server.executeReplicatedQueryTierCallInto(ctx, request, state, inner, owner, budget, maximum, authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, dst)
 		if !grow {
+			if inner.ReadIntents == ReadIntentsWait && intents.again(ctx, response) {
+				continue
+			}
 			if response.Kind == ReplicatedQueryResult {
 				server.sqlHints.record(key, tier)
 			}
 			return response
 		}
+		tier++
 	}
 	return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst)
 }
@@ -1265,8 +1271,45 @@ func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *Replica
 		if owner, ok := replicatedstate.TransactionIntentOwner(err); ok {
 			response.IntentOwner = owner
 		}
+		response.intentReleased = replicatedstate.TransactionIntentReleased(err)
 	}
 	return response
+}
+
+// readIntentHandback is how long the shard keeps one request waiting for
+// intents before it answers with the refusal. It does not bound the read:
+// the gateway settles the owning transaction if its own gateway is gone,
+// which the shard cannot do, and asks again.
+const readIntentHandback = time.Second
+
+// readIntentWait is one request's wait for intents. The read holds nothing
+// while it waits: its cut, memory reservation and serving lease are gone, so
+// it delays neither a leader change nor the reuse of storage.
+type readIntentWait struct{ handback *time.Timer }
+
+// again reports whether the refused read should run once more: a release
+// came before the caller gave up and before the handback.
+func (wait *readIntentWait) again(ctx context.Context, response *ReplicatedResponse) bool {
+	if response == nil || response.intentReleased == nil {
+		return false
+	}
+	if wait.handback == nil {
+		wait.handback = time.NewTimer(readIntentHandback)
+	}
+	select {
+	case <-response.intentReleased:
+		return true
+	case <-wait.handback.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (wait *readIntentWait) stop() {
+	if wait.handback != nil {
+		wait.handback.Stop()
+	}
 }
 
 // replicatedSQLResponseFits reports whether response is of a shape an RF3 SQL
