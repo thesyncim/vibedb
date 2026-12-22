@@ -33,6 +33,10 @@ func TestRefusedUnexplained(t *testing.T) {
 		{"refused, but the outcome is unknown", sqlast.KindInsert, false, errors.Join(durable.ErrCommitOutcomeUnknown, refused(replicatedstate.ResultTypeViolation)), false},
 		{"other error", sqlast.KindInsert, false, errors.New("lost"), false},
 		{"success", sqlast.KindInsert, false, nil, false},
+		{"exact base refusal on multi-row INSERT", sqlast.KindInsert, false, fmt.Errorf("write: %w", &ReplicatedDataRefusalError{Code: replicatedstate.ResultTypeViolation, Relation: 1, RowIndex: 1, SQLStateID: replicatedstate.SQLStateCheckViolation, Detail: "positive_v", HasDetail: true}), false},
+		{"exact base refusal on multi-row UPDATE", sqlast.KindUpdate, false, fmt.Errorf("write: %w", &ReplicatedDataRefusalError{Code: replicatedstate.ResultNotNullViolation, Relation: 1, RowIndex: 0, SQLStateID: replicatedstate.SQLStateNotNullViolation, Detail: "name", HasDetail: true}), false},
+		{"exact secondary index refusal on multi-row INSERT still reruns", sqlast.KindInsert, false, fmt.Errorf("write: %w", &ReplicatedDataRefusalError{Code: replicatedstate.ResultUniqueIndexViolation, Relation: 2, RowIndex: 0, SQLStateID: replicatedstate.SQLStateUniqueViolation, Detail: "u_idx", HasDetail: true}), true},
+		{"exact secondary index refusal on single-row INSERT", sqlast.KindInsert, true, fmt.Errorf("write: %w", &ReplicatedDataRefusalError{Code: replicatedstate.ResultUniqueIndexViolation, Relation: 2, RowIndex: 0, SQLStateID: replicatedstate.SQLStateUniqueViolation, Detail: "u_idx", HasDetail: true}), false},
 	} {
 		p := &postgresWriteStatement{kind: c.kind, insertOneRow: c.oneRow}
 		if got := p.refusedUnexplained(c.err); got != c.want {

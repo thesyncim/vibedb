@@ -575,6 +575,11 @@ type ExecutionPinSource interface {
 type Result struct {
 	Outcome    raftserve.Outcome
 	Completion []byte
+	// Refusal holds the optional advisory MutationRefusal frame captured when
+	// the entry was refused for its data at apply time. RefusalLen == 0 means
+	// absent (zero overhead on applied writes).
+	Refusal    [raftmodel.MaxNormalApplyRefusalBytes]byte
+	RefusalLen uint8
 	// State is the exact serialized serving cut that admitted the proposal.
 	// Settlement can advance its monotonic applied watermark without a second
 	// owner-lane probe or pairing the result with a later fence generation.
@@ -5569,14 +5574,15 @@ func (owner *Owner) submit(
 		}
 	}
 	completion := make([]byte, 0, outcome.CompletionBytes)
-	completion, taken, takeErr := waiter.TakeCompletionInto(completion)
+	var refusalBuf [raftmodel.MaxNormalApplyRefusalBytes]byte
+	completion, refusal, taken, takeErr := waiter.TakeCompletionIntoWithRefusal(completion, refusalBuf[:0])
 	if takeErr != nil {
 		waiter.Cancel()
 		return Result{State: reply.state}, &UnknownOutcomeError{
 			Command: owned[:len(owned):len(owned)], Cause: takeErr,
 		}
 	}
-	result := Result{Outcome: taken, Completion: completion, State: reply.state}
+	result := Result{Outcome: taken, Completion: completion, Refusal: refusalBuf, RefusalLen: uint8(len(refusal)), State: reply.state}
 	if outcomeErr := taken.Err(); outcomeErr != nil {
 		switch taken.Code {
 		case raftserve.OutcomeNotLeader, raftserve.OutcomeProposalAbandoned:

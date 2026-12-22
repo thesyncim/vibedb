@@ -44,6 +44,8 @@ type ReplicatedDirectMutationResult struct {
 	Committed    bool
 	AffectedRows int64
 	ResultCode   uint32
+	Refusal      replicatedstate.MutationRefusal
+	HasRefusal   bool
 	Retries      int
 	Duplicate    bool
 	// ReclaimFloor is the group's reclaim floor when it refused the request
@@ -182,8 +184,11 @@ func (executor *ReplicatedExecutor) directMutate(
 		ID: control.ID, Applied: proposal.Outcome.CompletionAppliedSequence,
 		Commit: proposal.State.Commit, Checkpoint: proposal.State.CheckpointApplied,
 		Committed:  code == replicatedstate.ResultApplied,
-		ResultCode: code, Retries: proposal.Retries,
-		Duplicate: proposal.Outcome.AppliedIndex != proposal.Outcome.CompletionAppliedSequence,
+		ResultCode: code,
+		Refusal:    proposal.Refusal,
+		HasRefusal: proposal.HasRefusal,
+		Retries:    proposal.Retries,
+		Duplicate:  proposal.Outcome.AppliedIndex != proposal.Outcome.CompletionAppliedSequence,
 	}
 	if result.Committed {
 		if !completion.AffectedRowsValid || completion.AffectedRows < 0 {

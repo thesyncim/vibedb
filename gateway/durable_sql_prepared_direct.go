@@ -273,7 +273,7 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 		lease.release()
 	}
 	if errors.Is(err, ErrReplicatedTransactionConflict) {
-		err = durableSQLAborted(direct.resultCode)
+		err = durableSQLAbortedWithRefusal(direct.resultCode, direct.refusal, direct.hasRefusal)
 	}
 	if errors.Is(err, errReplicatedNotAdmitted) {
 		err = errors.Join(ErrDurableSQLNotAdmitted, err)
