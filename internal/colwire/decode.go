@@ -3,7 +3,9 @@ package colwire
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"math/bits"
+	"unsafe"
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibedb/query"
@@ -74,8 +76,10 @@ type Decoder struct {
 	// MaxRows, when nonzero, refuses batches of more rows.
 	MaxRows int
 	// MaxBytes, when nonzero, refuses batches whose decoded vectors and
-	// texts need more memory. Constant vectors and nested arrays make a
-	// small batch decode to a large one, so set it for untrusted input.
+	// texts need more memory. Constant vectors, NULLs and nested arrays make
+	// a small batch decode to a large one, so set it for untrusted input. A
+	// row counts at least one byte, as it does in Encoder.Bound, and the
+	// cells Column returns count too.
 	MaxBytes int
 
 	rows  int
@@ -250,7 +254,8 @@ func (d *Decoder) decodeBody(src []byte) error {
 	rows := r.uvarint()
 	ncols := r.uvarint()
 	// Every column costs at least its shape byte.
-	if r.bad || ncols > uint64(len(src)) || rows > uint64(maxInt)/64 ||
+	if r.bad || ncols > uint64(len(src)) || rows > math.MaxInt32 ||
+		(d.MaxBytes > 0 && rows > uint64(d.MaxBytes)) ||
 		(d.MaxRows > 0 && rows > uint64(d.MaxRows)) {
 		return ErrCorrupt
 	}
@@ -287,6 +292,8 @@ func (d *Decoder) spend(r *reader, n int) bool {
 	d.spent += n
 	return true
 }
+
+const cellBytes = int(unsafe.Sizeof(query.Cell{}))
 
 func (d *Decoder) takeInts(r *reader, n int) []int64 {
 	if n > maxInt/16 || !d.spend(r, 8*n) {
@@ -622,6 +629,10 @@ func (d *Decoder) Column(i int) ([]query.Cell, error) {
 	if v.built {
 		return v.cells, nil
 	}
+	if d.MaxBytes > 0 && v.rows > (d.MaxBytes-d.spent)/cellBytes {
+		return nil, ErrCorrupt
+	}
+	d.spent += v.rows * cellBytes
 	cells := v.cells
 	if cap(cells) < v.rows {
 		cells = make([]query.Cell, v.rows)
