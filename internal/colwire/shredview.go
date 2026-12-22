@@ -3,6 +3,7 @@ package colwire
 import (
 	"bytes"
 	"math/bits"
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/jsonb"
@@ -348,6 +349,7 @@ func (j *JSONColumn) Text() (*Strings, bool) { return &j.text, j.text.n != 0 }
 func (v *View) rewind() {
 	v.at = [kindCount]int{}
 	v.next, v.seen = 0, 0
+	v.render = v.renderMode()
 	if v.counts[kindJSON] == 0 {
 		return
 	}
@@ -364,11 +366,118 @@ func (v *View) rewind() {
 	}
 }
 
+// How appendNext finds a value.
+const (
+	renderAny = iota // the row's kind decides
+	renderBool
+	renderInt // the others: every row holds one value of the kind
+	renderDecimal
+	renderPlain // strings back to back
+	renderDict
+	renderFixed // strings of one width
+	renderJSON
+)
+
+func (v *View) renderMode() uint8 {
+	if v.allNull || v.bitmap != nil || v.kinds != nil || v.mask == 0 {
+		return renderAny
+	}
+	switch trailing(v.mask) {
+	case kindBool:
+		return renderBool
+	case kindInt:
+		return renderInt
+	case kindDecimal:
+		return renderDecimal
+	case kindString:
+		switch {
+		case v.strs.stride != 0:
+			return renderFixed
+		case v.strs.codes != nil:
+			return renderDict
+		}
+		return renderPlain
+	case kindJSON:
+		return renderJSON
+	}
+	return renderAny
+}
+
 // appendNext renders the value of the next row as JSON. Containers stop once
 // dst is longer than limit; the caller must then drop the result.
 func (v *View) appendNext(dst []byte, limit int) []byte {
 	row := v.next
 	v.next++
+	switch v.render {
+	case renderBool:
+		if v.bools[row] != 0 {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case renderInt:
+		return appendInt(dst, v.ints[row])
+	case renderDecimal:
+		return appendDecimal(dst, v.mantissas[row], int(v.scales[row]))
+	case renderFixed:
+		start := row * v.strs.stride
+		return appendShort(dst, v.strs.data, start, start+v.strs.stride+1)
+	case renderDict:
+		row = int(v.strs.codes[row])
+		fallthrough
+	case renderPlain:
+		start := 0
+		if row > 0 {
+			start = int(v.strs.ends[row-1])
+		}
+		return appendShort(dst, v.strs.data, start, int(v.strs.ends[row])+1)
+	case renderJSON:
+		return v.json.appendNext(dst, limit)
+	}
+	return v.appendAny(dst, row, limit)
+}
+
+// appendShort appends src[start:end], up to 32 bytes as two words of 16.
+func appendShort(dst, src []byte, start, end int) []byte {
+	n, at := end-start, len(dst)
+	if n <= 32 && start+32 <= len(src) && at+32 <= cap(dst) {
+		to := (*[32]byte)(dst[at : at+32])
+		*to = *(*[32]byte)(src[start:])
+		return dst[:at+n]
+	}
+	return append(dst, src[start:end]...)
+}
+
+// appendInt appends v in decimal.
+func appendInt(dst []byte, v int64) []byte {
+	u := uint64(v)
+	if v < 0 {
+		dst = append(dst, '-')
+		u = -u
+	}
+	return appendDigits(dst, u, decimalDigits(u))
+}
+
+// appendDigits appends the last n decimal digits of u.
+func appendDigits(dst []byte, u uint64, n int) []byte {
+	at := len(dst)
+	if cap(dst)-at < n {
+		dst = slices.Grow(dst, n)
+	}
+	dst = dst[:at+n]
+	to := dst[at:]
+	for len(to) >= 2 {
+		pair := u % 100 * 2
+		u /= 100
+		to[len(to)-2], to[len(to)-1] = digitPairs[pair], digitPairs[pair+1]
+		to = to[:len(to)-2]
+	}
+	if len(to) != 0 {
+		to[0] = byte('0' + u%10)
+	}
+	return dst
+}
+
+func (v *View) appendAny(dst []byte, row, limit int) []byte {
 	if v.allNull || (v.bitmap != nil && v.bitmap[row>>3]>>(uint(row)&7)&1 != 0) {
 		return append(dst, "null"...)
 	}
@@ -388,7 +497,7 @@ func (v *View) appendNext(dst []byte, limit int) []byte {
 		}
 		return append(dst, "false"...)
 	case kindInt:
-		return strconv.AppendInt(dst, v.ints[i], 10)
+		return appendInt(dst, v.ints[i])
 	case kindDecimal:
 		return appendDecimal(dst, v.mantissas[i], int(v.scales[i]))
 	case kindString:
@@ -446,7 +555,7 @@ func (j *JSONColumn) appendNext(dst []byte, limit int) []byte {
 		if len(dst) > limit {
 			break
 		}
-		dst = append(dst, s.frags[at:end]...)
+		dst = appendShort(dst, s.frags, int(at), int(end))
 		at = end
 		dst = j.cols[s.cols[i]].appendNext(dst, limit)
 	}

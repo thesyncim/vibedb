@@ -115,9 +115,10 @@ type View struct {
 	json      *JSONColumn // retained across batches; set when counts[kindJSON] != 0
 
 	// Position of the next value append renders, per kind.
-	at   [kindCount]int
-	next int
-	seen int
+	at     [kindCount]int
+	next   int
+	seen   int
+	render uint8
 
 	cells []query.Cell
 	built bool
@@ -815,17 +816,10 @@ func appendDecimal(dst []byte, m int64, scale int) []byte {
 		dst = append(dst, '-')
 		u = -u
 	}
-	var buf [24]byte
-	i := len(buf)
-	for u != 0 || len(buf)-i <= scale {
-		i--
-		buf[i] = byte('0' + u%10)
-		u /= 10
-	}
-	point := len(buf) - scale
-	dst = append(dst, buf[i:point]...)
-	dst = append(dst, '.')
-	return append(dst, buf[point:]...)
+	unit := pow10u64[min(scale, len(pow10u64)-1)] // m is below the largest
+	whole := u / unit
+	dst = append(appendDigits(dst, whole, decimalDigits(whole)), '.')
+	return appendDigits(dst, u-whole*unit, scale)
 }
 
 func (d *Decoder) stringCells(s *Strings, out []query.Cell) {
@@ -881,6 +875,9 @@ func (d *Decoder) jsonCells(v *View, out []query.Cell) error {
 	limit := maxInt
 	if d.MaxBytes > 0 {
 		limit = len(d.text) + d.MaxBytes - d.spent
+	}
+	if d.flatRender(v.json, out, limit) {
+		return nil
 	}
 	first := len(d.text)
 	for i := range out {

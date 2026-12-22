@@ -137,6 +137,9 @@ type colBuilder struct {
 	spellData []byte
 	node      *jsonNode // object and array values
 	text      *jsonText // the same values as text, top level columns only
+	// typed is set while node alone holds the values: they came from stored
+	// shapes and were never spelled.
+	typed bool
 }
 
 // note records one non-null value of kind k. The per-row kind vector exists
@@ -171,7 +174,7 @@ func (b *colBuilder) reset() {
 	if b.nullCount+b.nonNull == 0 && len(b.strData) == 1 {
 		return // already empty
 	}
-	b.nonNull = 0
+	b.nonNull, b.typed = 0, false
 	b.nulls = b.nulls[:0]
 	b.nullCount = 0
 	b.mask = 0
@@ -231,6 +234,7 @@ type Encoder struct {
 	invested     int // catalog bytes the reader keeps from this column
 	jsonBuf      []byte
 	fromCells    bool // the batch holds a result's cells
+	shapes       shapeWork
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
@@ -595,8 +599,11 @@ func (e *Encoder) appendColumn(dst []byte, b *colBuilder, rows int) []byte {
 		dst = e.appendSection(dst, b.spellData)
 	}
 	if b.mask&(1<<kindJSON) != 0 {
-		if b.text != nil {
+		if b.text != nil && !b.typed {
 			return e.appendJSON(dst, b)
+		}
+		if b.typed {
+			e.marks, e.invested = e.marks[:0], 0
 		}
 		return e.appendNode(dst, b.node)
 	}
