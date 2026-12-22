@@ -235,6 +235,29 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 	return nil
 }
 
+// constantClusterDefault reports whether every replica computes the same value
+// for the DEFAULT of an added column. Each replica fills the existing rows
+// itself, so the default has to be a constant.
+func constantClusterDefault(column *vibesql.ColumnDef) bool {
+	if vibesql.CallsFunction(column.DefaultSQL) != "" {
+		return false
+	}
+	local := vibesql.LocalValue(column.DefaultSQL)
+	if strings.HasPrefix(local, "'") {
+		// The word is only text unless something reads it as a date.
+		if _, literal := parseStaticDefaultLiteralJSON(column.DefaultSQL); literal {
+			return !declaredSpecialSQLType(column.SQLType).IsDateTime()
+		}
+	}
+	return local == ""
+}
+
+func clusterAddedDefaultRefusal(text string, pos int, what string) error {
+	return vibesql.NewFeatureNotSupportedError(text, pos,
+		"ALTER TABLE ADD COLUMN with "+what+" is not supported on the cluster endpoint: each replica fills the existing rows itself, so only a constant default is the same on all of them. "+
+			"Add the column without a default, UPDATE the rows, then ALTER COLUMN SET DEFAULT")
+}
+
 func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) error {
 	refuse := func(what string) error {
 		return vibesql.NewFeatureNotSupportedError(text, column.Pos,
@@ -243,15 +266,11 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 	if column.Unique && added {
 		return refuse("a column UNIQUE constraint on ALTER TABLE ADD COLUMN")
 	}
-	if column.Serial != vibesql.SerialNone {
-		if added {
-			return refuse("SERIAL (a sequence-backed default) on ALTER TABLE ADD COLUMN")
-		}
+	if added && column.Serial != vibesql.SerialNone {
+		return clusterAddedDefaultRefusal(text, column.Pos, "SERIAL")
 	}
-	if column.Identity != vibesql.IdentityNone {
-		if added {
-			return refuse("GENERATED AS IDENTITY on ALTER TABLE ADD COLUMN")
-		}
+	if added && column.Identity != vibesql.IdentityNone {
+		return refuse("GENERATED AS IDENTITY on ALTER TABLE ADD COLUMN")
 	}
 	if column.ForeignKey != nil || column.References != "" {
 		if added {
@@ -274,14 +293,11 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 		}
 	}
 	if column.HasDefault {
+		if added && !constantClusterDefault(column) {
+			return clusterAddedDefaultRefusal(text, column.Pos, "DEFAULT "+strings.TrimSpace(column.DefaultSQL))
+		}
 		if err := validateClusterDefaultExpression(text, column.Pos, column); err != nil {
 			return err
-		}
-		if added {
-			lowerDef := strings.ToLower(strings.TrimSpace(column.DefaultSQL))
-			if containsSQLFuncCall(lowerDef, "nextval") {
-				return refuse("a sequence-backed column DEFAULT on ALTER TABLE ADD COLUMN")
-			}
 		}
 	}
 	if column.CheckExpr != nil {

@@ -254,6 +254,10 @@ constraint returns `23505` and an orphan row under a new foreign key
 returns `23503`. Adding a primary key or an `EXCLUDE` constraint inside a
 transaction, or to a temporary or memory table, returns `0A000`; memory
 and temporary tables also refuse `EXCLUDE` in `CREATE TABLE`.
+On a cluster, `ADD COLUMN` takes only a constant `DEFAULT`, and
+`ALTER COLUMN ... TYPE ... USING` cannot read the clock, the session, a
+sequence or random values; both report `0A000`. Add the column without a
+default, `UPDATE` the rows, then use `ALTER COLUMN ... SET DEFAULT`.
 For removal, choose `DROP TABLE ... RESTRICT` or `DROP TABLE ... CASCADE`.
 `RESTRICT` returns `2BP01` while a foreign key still references the table. Check [cluster DDL](../api/pgwire.md#protocol-timeouts-and-live-introspection)
 before running an embedded migration through RF3.
