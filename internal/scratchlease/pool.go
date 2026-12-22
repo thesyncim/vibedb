@@ -6,7 +6,7 @@ import "sync/atomic"
 
 type poolSlot[T any] struct {
 	ptr atomic.Pointer[T]
-	_   [56]byte // prevent false sharing across cache lines
+	_   [120]byte // 128-byte stride prevents false sharing on Apple Silicon and x86 prefetcher pairs
 }
 
 // Pool retains up to eight idle pointers. Its zero value is empty.
