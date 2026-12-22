@@ -596,6 +596,9 @@ func newMultiGroupRF3ClusterWithWALOptions(
 		}
 		localMember := member
 		metrics := new(ProgressMetrics)
+		metrics.ReplicaDivergence = func(group raftmember.GroupKey, found raftmodel.ReplicaDivergence) {
+			t.Errorf("replicas of group %x hold different rows: %+v", group.GroupID, found)
+		}
 		if err := metrics.ConfigureGroups(identities); err != nil {
 			t.Fatal(err)
 		}

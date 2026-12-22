@@ -94,7 +94,8 @@ defect in the database or corrupted memory, not an overload.
 
 1. Find the line `RF3 replicas hold different rows` in the shard logs. It
    names the group, the members, the first and latest check index and every
-   digest. `SIGUSR1` writes the same facts to the shard's diagnostics.
+   digest. `vibedb cluster dev` prints it too. `SIGUSR1` writes
+   the same facts to the shard's diagnostics.
 2. Keep every replica's data directory and log. They are the evidence.
 3. With `divergent_members`, do not move, split or back up the group from
    those members, and do not transfer leadership to them. If the leader

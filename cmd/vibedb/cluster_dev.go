@@ -2033,6 +2033,7 @@ func captureDevChildOutput(reader io.Reader, diagnostics *devDiagnostics, marker
 		n, err := reader.Read(buffer[overlap : overlap+4096])
 		if n != 0 {
 			_, _ = diagnostics.Write(buffer[overlap : overlap+n])
+			forwardDivergence(os.Stderr, buffer[overlap:overlap+n])
 			total := overlap + n
 			if !found && bytes.Contains(buffer[:total], markerBytes) {
 				found = true
@@ -2053,6 +2054,16 @@ func captureDevChildOutput(reader io.Reader, diagnostics *devDiagnostics, marker
 				ready <- errors.Join(errors.New(diagnostics.String()), err)
 			}
 			return
+		}
+	}
+}
+
+// forwardDivergence passes on a shard's report that replicas hold different
+// rows: the supervisor otherwise shows a child's output only when it fails.
+func forwardDivergence(w io.Writer, output []byte) {
+	for line := range bytes.Lines(output) {
+		if bytes.HasPrefix(line, []byte(raftservice.ReplicaDivergenceReport)) {
+			_, _ = w.Write(line)
 		}
 	}
 }

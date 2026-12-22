@@ -35,3 +35,16 @@ func TestProcessDiagnosticSmallWritesRemainExact(t *testing.T) {
 		t.Fatal("untruncated diagnostic changed bytes")
 	}
 }
+
+func TestProcessDiagnosticRemembersDivergence(t *testing.T) {
+	var diagnostic ProcessDiagnostic
+	_, _ = diagnostic.Write([]byte("RF3 ready\n"))
+	if err := diagnostic.divergence(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = diagnostic.Write([]byte("RF3 replicas hold different rows group=01 undecided\n"))
+	_, _ = diagnostic.Write(make([]byte, MaxProcessDiagnosticBytes))
+	if diagnostic.divergence() == nil {
+		t.Fatal("a divergence report was forgotten")
+	}
+}

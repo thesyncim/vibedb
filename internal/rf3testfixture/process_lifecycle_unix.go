@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/raftservice"
 )
 
 const MaxProcessDiagnosticBytes = 3 << 20
@@ -25,12 +27,18 @@ type ProcessDiagnostic struct {
 	tail      [32 << 10]byte
 	tailBytes int
 	tailNext  int
+	diverged  bool
 }
+
+// No test expects replicas to diverge, so the report fails the process that
+// logs it.
+var divergenceReport = []byte(raftservice.ReplicaDivergenceReport)
 
 func (diagnostic *ProcessDiagnostic) Write(value []byte) (int, error) {
 	diagnostic.mu.Lock()
 	defer diagnostic.mu.Unlock()
 	accepted := len(value)
+	diagnostic.diverged = diagnostic.diverged || bytes.Contains(value, divergenceReport)
 	remaining := MaxProcessDiagnosticBytes - len(diagnostic.tail) - diagnostic.buffer.Len()
 	if remaining > 0 {
 		if remaining > len(value) {
@@ -54,6 +62,15 @@ func (diagnostic *ProcessDiagnostic) Write(value []byte) (int, error) {
 		diagnostic.tailBytes = min(len(diagnostic.tail), diagnostic.tailBytes+len(value))
 	}
 	return accepted, nil
+}
+
+func (diagnostic *ProcessDiagnostic) divergence() error {
+	diagnostic.mu.Lock()
+	defer diagnostic.mu.Unlock()
+	if diagnostic.diverged {
+		return errors.New("rf3 process fixture: replicas of a group hold different rows")
+	}
+	return nil
 }
 
 func (diagnostic *ProcessDiagnostic) String() string {
@@ -125,7 +142,7 @@ func (process *ExternalProcess) Start() error {
 	go func() {
 		err := command.Wait()
 		process.mu.Lock()
-		process.waitErr = err
+		process.waitErr = errors.Join(err, diagnostic.divergence())
 		process.mu.Unlock()
 		close(exited)
 	}()

@@ -778,6 +778,9 @@ func startLiveRF3AlterShardGroup(
 		}}
 		pulses[member] = make(chan struct{}, 1)
 		metrics := new(raftservice.ProgressMetrics)
+		metrics.ReplicaDivergence = func(group raftmember.GroupKey, found raftmodel.ReplicaDivergence) {
+			t.Errorf("replicas of group %x hold different rows: %+v", group.GroupID, found)
+		}
 		if err := metrics.ConfigureGroups(identities); err != nil {
 			t.Fatal(err)
 		}

@@ -19,6 +19,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -309,6 +310,9 @@ func startLiveRF3BundleShardGroup(
 		}}
 		pulses[member] = make(chan struct{}, 1)
 		metrics := new(raftservice.ProgressMetrics)
+		metrics.ReplicaDivergence = func(group raftmember.GroupKey, found raftmodel.ReplicaDivergence) {
+			t.Errorf("replicas of group %x hold different rows: %+v", group.GroupID, found)
+		}
 		if spec.guest != nil {
 			spec.guest.metrics = append(spec.guest.metrics, metrics)
 		}

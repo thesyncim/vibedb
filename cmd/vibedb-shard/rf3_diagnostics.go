@@ -252,8 +252,8 @@ func formatReplicaDivergence(group raftmember.GroupKey, found raftmodel.ReplicaD
 	if len(found.Divergent) != 0 {
 		verdict = fmt.Sprintf("divergent_members=%d", found.Divergent)
 	}
-	line := fmt.Sprintf("RF3 replicas hold different rows group=%x %s first_index=%d index=%d checks=%d",
-		group.GroupID, verdict, found.FirstIndex, found.Index, found.Checks)
+	line := fmt.Sprintf("%s group=%x %s first_index=%d index=%d checks=%d",
+		raftservice.ReplicaDivergenceReport, group.GroupID, verdict, found.FirstIndex, found.Index, found.Checks)
 	for _, held := range found.Digests {
 		line += fmt.Sprintf(" member_%d=%x", held.Member, held.Digest)
 	}

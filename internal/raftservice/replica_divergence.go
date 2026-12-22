@@ -7,6 +7,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 )
 
+// ReplicaDivergenceReport starts the log line of a divergence. Supervisors
+// that keep a shard's output to themselves pass this line on.
+const ReplicaDivergenceReport = "RF3 replicas hold different rows"
+
 // observeDivergence publishes what group's local leader finds when it compares
 // its replicas' digests. It returns a function that withdraws the group.
 func (metrics *ProgressMetrics) observeDivergence(group raftmember.GroupKey) func(*raftmodel.ReplicaDivergence) {
