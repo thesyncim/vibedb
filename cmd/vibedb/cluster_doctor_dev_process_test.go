@@ -2,12 +2,13 @@ package main
 
 import (
 	"encoding/json"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/loopbackport"
 )
 
 // A fresh development cluster is discoverable from its root alone and its
@@ -35,16 +36,12 @@ func TestClusterDoctorDiscoversFreshDevCluster(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	root = filepath.Join(root, "r")
-	free := func() string {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close()
-		return l.Addr().String()
+	ports, err := loopbackport.ReserveN(4)
+	if err != nil {
+		t.Fatal(err)
 	}
-	metrics := []string{free(), free(), free()}
-	pgAddr := free() // retained by the root: a restart must reuse it
+	metrics := ports[:3]
+	pgAddr := ports[3] // retained by the root: a restart must reuse it
 	vibedbBin := filepath.Join(bin, "vibedb")
 	doctor := func() (int, string, string) {
 		cmd := exec.Command(vibedbBin, "cluster", "doctor", "--cluster-root", root, "--json")

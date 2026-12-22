@@ -526,8 +526,13 @@ func TestOwnerTryInboundBestEffortDropsExactTransientSentinelsAndPreservesFatalE
 		case <-ctx.Done():
 			t.Fatal("owner did not process post-transient message")
 		}
-		if items, bytes := owner.ingressItems.Load(), owner.ingressBytes.Load(); items != 0 || bytes != 0 {
-			t.Fatalf("leaked ingress accounting items=%d bytes=%d", items, bytes)
+		// The owner releases a message's charge only after the host returns.
+		for owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("leaked ingress accounting items=%d bytes=%d", owner.ingressItems.Load(), owner.ingressBytes.Load())
+			case <-time.After(time.Millisecond):
+			}
 		}
 
 		cancel()

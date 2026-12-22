@@ -23,6 +23,7 @@ const (
 	pgOIDBool    int32 = 16
 	pgOIDName    int32 = 19
 	pgOIDInt8    int32 = 20
+	pgOIDInt4    int32 = 23
 	pgOIDText    int32 = 25
 	pgOIDJSON    int32 = 114
 	pgOIDBPChar  int32 = 1042
@@ -482,17 +483,25 @@ func encodePGWireCell(col pgColDesc, cell pgWireCell) (string, error) {
 			return "", fmt.Errorf("invalid numeric %q", cell.data)
 		}
 		return "Q:" + r.RatString(), nil
-	case pgOIDInt8:
+	case pgOIDInt8, pgOIDInt4:
+		width := 8
+		if col.typeOID == pgOIDInt4 {
+			width = 4
+		}
 		var v int64
 		if col.formatCode == 1 {
-			if len(cell.data) != 8 {
-				return "", fmt.Errorf("invalid binary pgwire int8 len %d", len(cell.data))
+			if len(cell.data) != width {
+				return "", fmt.Errorf("invalid binary pgwire int%d len %d", width, len(cell.data))
 			}
-			v = int64(binary.BigEndian.Uint64(cell.data))
+			if width == 4 {
+				v = int64(int32(binary.BigEndian.Uint32(cell.data)))
+			} else {
+				v = int64(binary.BigEndian.Uint64(cell.data))
+			}
 		} else {
-			parsed, err := strconv.ParseInt(string(cell.data), 10, 64)
+			parsed, err := strconv.ParseInt(string(cell.data), 10, width*8)
 			if err != nil {
-				return "", fmt.Errorf("invalid pgwire int8 %q: %w", string(cell.data), err)
+				return "", fmt.Errorf("invalid pgwire int%d %q: %w", width, string(cell.data), err)
 			}
 			v = parsed
 		}
