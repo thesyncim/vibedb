@@ -1041,7 +1041,7 @@ func TestLiveRF3MaterializedViewBatchChunkingAndDistributedTxnOnlyBackend(t *tes
 
 func TestRefreshJobCancelBeforePublish(t *testing.T) {
 	h := newLiveRF3MatViewHarness(t)
-	server, b := h.openServer(t, nil, true)
+	server, b := h.openServer(t, &memoryViews{}, true)
 	defer server.Close()
 	ctx := t.Context()
 	s, err := b.OpenSession(ctx, pgwire.SessionIdentity{User: "alice"})
