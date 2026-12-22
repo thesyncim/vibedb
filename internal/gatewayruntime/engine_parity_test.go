@@ -268,10 +268,6 @@ var engineParityScenarios = []engineParityScenario{
 		script: engineParityKeyScript,
 		known: map[string]string{
 			"err-numeric-in-batch": "cluster autocommit reports a repeated key in one statement as XX000",
-			"err-key-expression":   "cluster autocommit refuses an expression as the value of a key column, as 22023",
-			"err-null-key":         "file and cluster refuse a NULL key before the schema check, as XX000 and 22023",
-			"err-missing-key":      "file and cluster refuse a missing key before the schema check, as XX000",
-			"err-pair-null":        "file and cluster refuse a NULL key before the schema check, as XX000 and 22023",
 		},
 		postgres: map[string]string{
 			"err-numeric-spelling":  "23505",
@@ -293,6 +289,7 @@ var engineParityScenarios = []engineParityScenario{
 			"err-no-column-list-long":   "42601",
 			"err-no-column-list-uneven": "42601",
 			"err-key-expression":        "23505",
+			"key-expression-state":      "2,two;3,three",
 			"no-column-list-upsert":     "new",
 			"no-column-list-state":      "one;new;null",
 		},
@@ -446,6 +443,8 @@ var engineParityKeyScript = []engineParityStatement{
 	{"err-no-column-list-long", `INSERT INTO {p}pairs VALUES ('d', 4, 'four', 5)`},
 	{"err-no-column-list-uneven", `INSERT INTO {p}pairs VALUES ('d', 5, 'five'), ('d', 6)`},
 	{"err-key-expression", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('d', 1, 'one'), ('d', 0 + 1, 'again')`},
+	{"key-expression", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('e', 1 + 1, 'two'), (lower('E'), 3, 'three')`},
+	{"key-expression-state", `SELECT id, v::text FROM {p}pairs WHERE tenant = 'e' ORDER BY id`},
 	{"no-column-list-upsert", `INSERT INTO {p}pairs VALUES ('d', 2, 'new') ON CONFLICT (tenant, id) DO UPDATE SET v = EXCLUDED.v RETURNING v::text`},
 	{"no-column-list-state", `SELECT coalesce(v::text, 'null') FROM {p}pairs WHERE tenant = 'd' ORDER BY id`},
 }

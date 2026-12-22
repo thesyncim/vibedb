@@ -12,10 +12,12 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -699,6 +701,9 @@ func (p *PreparedPlan) bindWriteIntoWithScratchMode(
 	case sqlast.KindInsert:
 		keys, document, documents, err := p.bindInsertRowKeys(args, bound.reuse)
 		if err != nil {
+			if store.IsNotNullViolation(err) || errors.Is(err, errInsertKeyExpression) {
+				return err
+			}
 			return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 		}
 		bound.rowKeys = keys
@@ -1223,6 +1228,10 @@ var writeIndexEntriesPool = sync.Pool{
 	},
 }
 
+// errInsertKeyExpression reports a key value the planner cannot route by: only
+// the statement's transaction evaluates expressions.
+var errInsertKeyExpression = sqlStateError{code: "0A000", msg: "gateway: an expression as a key value needs a transaction"}
+
 func (p *PreparedPlan) bindInsertRowKeys(
 	args []any, reuse *insertBindBuffers,
 ) ([][]distribution.Scalar, []byte, [][]byte, error) {
@@ -1296,7 +1305,13 @@ func (p *PreparedPlan) bindInsertRowKeys(
 					deferredAutoKey = true
 					break
 				}
+				if row.Values[colIdx].Kind == sqlast.OperandExpression {
+					return nil, nil, nil, errInsertKeyExpression
+				}
 				value := writeOperandValue(row.Values[colIdx], args)
+				if value == nil {
+					return nil, nil, nil, fmt.Errorf("row %d: %w", i, rowkey.NotNull(string(ins.Columns[colIdx].AppendPointer(nil)), true))
+				}
 				scalar, err := writeScalarFromValue(value)
 				if err != nil {
 					return nil, nil, nil, fmt.Errorf("row %d: shard-key column ordinal %d: %w", i, ordinal, err)
@@ -1477,12 +1492,9 @@ func appendDocShardKeyWorkspace(
 		if err != nil {
 			return key, entries, fmt.Errorf("shard-key column %d: %w", i, err)
 		}
-		if !found {
-			return key, entries, fmt.Errorf("shard-key column %d is missing", i)
-		}
 		value := node.Raw()
-		if value.IsNull() {
-			return key, entries, fmt.Errorf("shard-key column %d is null", i)
+		if !found || value.IsNull() {
+			return key, entries, rowkey.NotNull(ptr.String(), found)
 		}
 		switch value.Kind() {
 		case jsondoc.String:
