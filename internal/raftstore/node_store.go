@@ -926,15 +926,8 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	}
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return seglog.Checkpoint{}, err
+		return seglog.Checkpoint{}, errors.Join(ErrCheckpointUnwritten, err)
 	}
-	ok := false
-	defer func() {
-		if !ok && !s.checkpointLeaveTempTest {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
-	}()
 	if _, err = f.Write(header); err == nil {
 		_, err = f.Write(ciphertext)
 	}
@@ -953,7 +946,19 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	if err == nil {
 		err = os.Rename(tmp, final)
 	}
-	if err == nil && s.checkpointHookTest != nil {
+	if err != nil {
+		if s.checkpointLeaveTempTest {
+			return seglog.Checkpoint{}, err
+		}
+		_ = f.Close()
+		// A failed sync can lose pages that a later sync of the same file
+		// reports as written. Only a retry that starts a new file is safe.
+		if removeErr := os.Remove(tmp); removeErr != nil {
+			return seglog.Checkpoint{}, errors.Join(err, removeErr)
+		}
+		return seglog.Checkpoint{}, errors.Join(ErrCheckpointUnwritten, err)
+	}
+	if s.checkpointHookTest != nil {
 		err = s.checkpointHookTest(CheckpointRenamed)
 	}
 	if err == nil {
@@ -965,7 +970,6 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	if err != nil {
 		return seglog.Checkpoint{}, err
 	}
-	ok = true
 	published = true
 	return seglog.Checkpoint{ID: id, Index: index, Term: term}, nil
 }

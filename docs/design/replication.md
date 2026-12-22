@@ -76,6 +76,7 @@ group's durable position.
 | Checkpoint result | Next action |
 | --- | --- |
 | Reference cannot fit in the log yet | Wake maintenance. Retry one interval later using the checkpoint object already written. |
+| Checkpoint file cannot be written, for example on a full disk (`ErrCheckpointUnwritten`) | Remove the partial file and keep serving. Write it again from the start one interval later. An error after the file has its final name stops the runtime. |
 | Group moved on (`ErrGroupSuperseded`) | Drop this attempt. The log key changed or retired, the base advanced or the applied membership removed this replica. |
 | Replica already applied its removal | Skip capture. Keep the existing base until retirement. |
 | Invalid transition, corruption or uncertain persistence | Stop the runtime. Check for an unregistered key, an index above durable commit or a conflicting term. |
