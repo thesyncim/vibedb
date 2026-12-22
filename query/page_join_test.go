@@ -73,6 +73,41 @@ func drainPages(t testing.TB, s *Statement, e *Exec, src PageSource, args []any)
 	}
 }
 
+// wholeRows runs the statement once over whole relations.
+func wholeRows(s *Statement, named []NamedSnapshot) (map[string]int, error) {
+	var e Exec
+	defer e.Release()
+	c, err := s.RunInto(&e, FromNamedSnapshots(named, s.Table()), nil)
+	if err != nil {
+		return nil, err
+	}
+	rows := map[string]int{}
+	for c.Next() {
+		var row strings.Builder
+		for i := range s.Columns() {
+			row.Write(c.Cell(i).AppendJSON(nil))
+			row.WriteByte('|')
+		}
+		rows[row.String()]++
+	}
+	return rows, nil
+}
+
+func namedDocs(t testing.TB, tables map[string][]string) []NamedSnapshot {
+	t.Helper()
+	var named []NamedSnapshot
+	for name, docs := range tables {
+		b := new(store.ScanBatch)
+		for _, doc := range docs {
+			if _, err := b.Append([]byte(doc)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		named = append(named, NamedSnapshot{Name: name, Snapshot: b.Snapshot()})
+	}
+	return named
+}
+
 func joinDocs(table string, n, repeat int, pad string) []string {
 	docs := make([]string, n)
 	for i := range docs {
@@ -88,6 +123,16 @@ func joinDocs(table string, n, repeat int, pad string) []string {
 // Paged joins return exactly the rows of the whole-relation executor for
 // every join kind, size and kind of source, with logs in memory and on disk.
 func TestPageJoinMatchesWholeRelations(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pagepairs=%t", disabled), func(t *testing.T) {
+			defer func(v bool) { hashJoinDisabled = v }(hashJoinDisabled)
+			hashJoinDisabled = disabled
+			testPageJoinMatchesWholeRelations(t)
+		})
+	}
+}
+
+func testPageJoinMatchesWholeRelations(t *testing.T) {
 	statements := []string{
 		"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k",
 		"SELECT a.id,b.id FROM a LEFT JOIN b ON a.k=b.k",
@@ -111,29 +156,10 @@ func TestPageJoinMatchesWholeRelations(t *testing.T) {
 				t.Fatal(text, err)
 			}
 			tables := map[string][]string{"a": joinDocs("a", sizes[0], 2, pad), "b": joinDocs("b", sizes[1], 3, pad), "c": joinDocs("c", sizes[2], 1, "")}
-			var named []NamedSnapshot
-			for name, docs := range tables {
-				b := new(store.ScanBatch)
-				for _, doc := range docs {
-					if _, err := b.Append([]byte(doc)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				named = append(named, NamedSnapshot{Name: name, Snapshot: b.Snapshot()})
-			}
-			var whole Exec
-			c, err := s.RunInto(&whole, FromNamedSnapshots(named, s.Table()), nil)
+			named := namedDocs(t, tables)
+			want, err := wholeRows(s, named)
 			if err != nil {
 				t.Fatal(text, err)
-			}
-			want := map[string]int{}
-			for c.Next() {
-				var row strings.Builder
-				for i := range s.Columns() {
-					row.Write(c.Cell(i).AppendJSON(nil))
-					row.WriteByte('|')
-				}
-				want[row.String()]++
 			}
 			var e Exec
 			for _, src := range []memoryPages{{}, {rewinds: true}, {whole: true}} {
@@ -150,7 +176,6 @@ func TestPageJoinMatchesWholeRelations(t *testing.T) {
 			}
 			s.Release()
 			e.Release()
-			whole.Release()
 		}
 	}
 }

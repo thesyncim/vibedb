@@ -201,7 +201,6 @@ type distributedRowStream struct {
 	snap      *Snapshot
 	scan      shardScan   // the only input, or the first of a join
 	joined    []shardScan // the other inputs of a join
-	hashJoin  *streamHashJoin
 	*streamBuffers
 	oversize bool
 }
@@ -302,16 +301,7 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 	if err := s.ctx.Err(); err != nil {
 		return query.Cursor{}, false, err
 	}
-	if s.hashJoin == nil {
-		left, right, ok := streamHashJoinKeys(s.stmt.tree)
-		if !ok {
-			return s.driver.Next(s)
-		}
-		if err := s.openHashJoin(left, right); err != nil {
-			return query.Cursor{}, false, err
-		}
-	}
-	return s.nextHashJoin()
+	return s.driver.Next(s)
 }
 
 // Rewind reports that a transaction scan is read once: repeating it would
@@ -367,16 +357,9 @@ func (s *distributedRowStream) ReadPage(input, rows int, sink *query.PageSink) (
 }
 
 func (s *distributedRowStream) Close() error {
-	var err error
-	if s.hashJoin != nil {
-		err = s.hashJoin.close()
-		s.hashJoin = nil
-	}
 	p := s.stmt
 	s.oversize = s.oversize || s.driver.Oversized()
-	if closeErr := s.driver.Close(); err == nil {
-		err = closeErr
-	}
+	err := s.driver.Close()
 	small := s.scan.release()
 	for i := range s.joined {
 		small = s.joined[i].release() && small

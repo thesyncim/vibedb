@@ -842,19 +842,23 @@ checks.
 
 #### Hash two-table equi-joins
 
-A two-table inner, left or right join whose `ON` clause contains an
-equality between the two tables streams as a Grace hash join. The side
-whose rows are not preserved is the build side. While it fits the join
-memory (32 MiB), the gateway holds it as one batch and streams the
-other side past it in large pages. A larger build side spills: both
-sides are routed by the hash of their join key into 32 partitions of
-one scratch file. Each partition pair is then joined separately, and a
-pair whose build side still does not fit is split again with a new
-seed, up to four levels. Below that depth, rows that share one key
-value are loaded together. The work grows with the inputs rather than
-their product. The scratch file is unlinked when it is created and
-closed with the result. `FULL` joins and joins without an equality key
-use the page replay below.
+A two-table inner, left, right or full join whose `ON` clause contains an
+equality between the two tables streams as a Grace hash join. The build
+side is a side whose unmatched rows the join does not keep, if there is
+one. While the build side fits half of `work_mem`, it stays in memory as
+one batch, and the other side passes it in large pages. A larger build
+side spills: both sides are routed by the hash of their join key into 32
+partitions of one scratch file. Each partition pair is then joined
+separately, and a pair whose build side still does not fit is split again
+with a new seed, up to four levels. Rows that share one key value cannot
+be split, so such a partition is joined in several build chunks, each of
+which reads the partition's other side again. The work grows with the
+inputs and the matches rather than with the product of the inputs.
+
+The scratch file counts toward `temp_file_limit`. It is unlinked when it
+is created and closed with the result.
+[Local procedure cursors](procedures.md) use the same join. Joins without
+an equality key use the page replay below.
 
 #### Replay join inputs
 

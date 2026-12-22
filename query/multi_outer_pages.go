@@ -11,10 +11,14 @@ type MultiOuterPage struct {
 	RightMatches uint64
 	SkipRight    uint64 // already matched right rows on the final anti pass
 	matched      [16]uint64
-	swapped      bool // the right input is the fixed prefix
+	rows         *joinRowMatches // replaces the page bitmaps for larger batches
+	swapped      bool            // the right input is the fixed prefix
 }
 
 func (p *MultiOuterPage) accept(l, r int) bool {
+	if p.rows != nil {
+		return p.rows.accept(l, r)
+	}
 	if p.swapped {
 		l, r = r, l
 	}

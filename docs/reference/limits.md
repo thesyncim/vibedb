@@ -288,7 +288,7 @@ can produce many runs even if the final result contains few rows.
 | [Procedure cursor snapshots](procedures.md#returning-multiple-result-sets) | 1 MiB shared logical storage before spilling a projection to temporary files | spill threshold |
 | [Local cursor join replay](procedures.md#cursors-records-and-output-parameters) | 256 KiB per durable input, plus page scratch | spill threshold |
 | [Distributed join replay](sql.md#distributed-result-streaming) | 256 KiB per replayed input before spilling, plus page scratch | spill threshold |
-| [Distributed hash join](sql.md#hash-two-table-equi-joins) | 32 MiB build side before partitioning both inputs into 32 hash partitions in one unlinked scratch file; an oversized partition splits again, up to 4 levels | spill threshold |
+| [Hash join](sql.md#hash-two-table-equi-joins) of a streamed result or a local cursor | Build side of half of `work_mem` (32 MiB by default) before partitioning both inputs into 32 hash partitions in one unlinked scratch file; an oversized partition splits again, up to 4 levels, then is joined in chunks | spill threshold |
 | Right/full join matches of a replayed input | 32 KiB of masks per stage before spilling additional masks | spill threshold |
 | Paged local and distributed grouped aggregates | Smaller of 1 MiB, one quarter of query memory and any positive intermediate budget. Exact numeric pressure can trigger an earlier spill. | estimated batch threshold |
 | Paged group runs | Bounded by [`temp_file_limit`](#limits-you-can-set) over `pgwire` (unlimited by default); 1 GiB default live spill quota for direct library calls including concurrent merge inputs and outputs. Up to 32 runs per file, one file per active merge level per sort order. | default / retention limit |
