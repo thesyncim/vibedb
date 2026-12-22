@@ -1084,10 +1084,8 @@ func rf3ValidateReadAuthoritySQLResponse(response *shardservice.ReplicatedRespon
 	if decoded.Kind != shardservice.ResponseRows || len(decoded.Columns) != 1 || decoded.Columns[0].Name != "id" {
 		return fmt.Errorf("response shape: %+v", decoded)
 	}
-	for row, cells := range decoded.Rows {
-		if len(cells) != 1 {
-			return fmt.Errorf("row %d has %d cells, want one", row, len(cells))
-		}
+	if columns := decoded.Rows.Columns(); decoded.Rows.Len() != 0 && columns != 1 {
+		return fmt.Errorf("rows have %d cells, want one", columns)
 	}
 	return nil
 }
@@ -1101,8 +1099,8 @@ func rf3AssertReadAuthoritySQLResponse(t testing.TB, response *shardservice.Repl
 	if err != nil {
 		t.Fatalf("%s response decode: %v", label, err)
 	}
-	if len(decoded.Rows) != 0 {
-		t.Fatalf("%s returned %d rows, want the freshly-created docs_live miss", label, len(decoded.Rows))
+	if decoded.Rows.Len() != 0 {
+		t.Fatalf("%s returned %d rows, want the freshly-created docs_live miss", label, decoded.Rows.Len())
 	}
 }
 
