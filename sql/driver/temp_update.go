@@ -36,20 +36,18 @@ func (c *conn) execUpdateTemp(
 	}
 	c.temps.beforeWrite()
 	actions := hasTriggerActions(tbl.meta)
-	after := actions && hasAfterTriggers(tbl.meta)
-	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
+	var triggers dmlTriggers
 	if actions {
-		if (after || statement) && c.triggerDepth == 0 {
+		triggers = newDMLTriggers(s, tbl.meta, sqlast.TriggerUpdate, false)
+		if (triggers.afterRows || triggers.afterStatement || triggers.beforeStatement) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err
 			}
 			defer func() { resultErr = c.finishMemoryTrigger(tx, resultErr) }()
 		}
-		if statement {
-			if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerUpdate, false); err != nil {
-				return nil, err
-			}
+		if err := triggers.fireBefore(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if !actions && tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
@@ -275,7 +273,7 @@ func (c *conn) execUpdateTemp(
 			}
 		}
 		changedKey, docCopy := staged.rows.put(changedKey, doc)
-		if after {
+		if triggers.afterRows {
 			// The replacement is owned by staged now. Reuse the candidate slot
 			// to pin OLD even when the foreign-key planner replaces the live rows.
 			cand.newDoc = tbl.rows.get(cand.oldKey)
@@ -288,7 +286,7 @@ func (c *conn) execUpdateTemp(
 			plan.recordEdit(tbl.name, changedKey, tbl.rows.get(changedKey), docCopy, false, tbl.rows.get(changedKey) != nil)
 			updates = append(updates, fkRowUpdate{oldDoc: old, newDoc: docCopy})
 		}
-		if returning != nil || after {
+		if returning != nil || triggers.afterRows {
 			returningDocs = append(returningDocs, docCopy)
 		}
 	}
@@ -309,22 +307,36 @@ func (c *conn) execUpdateTemp(
 		*returned = cursor
 	}
 
+	deferCascade := false
 	if plan != nil {
-		if err := plan.stageMemoryRows(ctx, tbl, updates); err != nil {
+		if len(updates) > 0 && tbl.incoming > 0 {
+			if err := plan.propagateUpdateBatch(ctx, tbl.name, updates, 0); err != nil {
+				return nil, err
+			}
+		}
+		if plan.actions != nil && (triggers.afterRows || triggers.afterStatement) {
+			if err := plan.stageTriggeredMemory(ctx, s); err != nil {
+				return nil, err
+			}
+			deferCascade = true
+		} else if err := plan.commitMemory(ctx); err != nil {
 			return nil, err
 		}
 	} else {
 		c.temps.tables[tbl.name] = staged
 	}
-	if after {
+	if triggers.afterRows {
 		for i, doc := range returningDocs {
-			if err := s.fireLocalTrigger(ctx, tbl.meta, doc, candidates[i].newDoc, sqlast.TriggerUpdate); err != nil {
+			if err := triggers.fireRow(ctx, doc, candidates[i].newDoc, sqlast.TriggerUpdate); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if statement {
-		if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerUpdate, true); err != nil {
+	if err := triggers.fireAfter(ctx); err != nil {
+		return nil, err
+	}
+	if deferCascade {
+		if err := plan.actions.fire(ctx, s, true); err != nil {
 			return nil, err
 		}
 	}

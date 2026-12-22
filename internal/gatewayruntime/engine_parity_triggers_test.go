@@ -120,10 +120,6 @@ func engineParityTriggerCascade() engineParityScenario {
 	s.run("rows after update", `SELECT id, p FROM {p}c ORDER BY id`)
 	s.step("cascade delete", `DELETE FROM {p}p WHERE id = 6`)
 	s.run("rows after delete", `SELECT id, p FROM {p}c ORDER BY id`)
-	s.known = map[string]string{
-		"log cascade update": "memory and file run the child's AFTER triggers before the parent's",
-		"log cascade delete": "memory and file run the child's AFTER triggers before the parent's",
-	}
 	s.postgres = map[string]string{
 		"err foreign key":     "23503",
 		"log err foreign key": "",

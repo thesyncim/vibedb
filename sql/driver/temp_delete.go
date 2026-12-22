@@ -36,24 +36,22 @@ func (c *conn) execDeleteTemp(
 		c.temps.applyOnCommit()
 		return result{affected: int64(n)}, nil
 	}
-	after := actions && hasAfterTriggers(tbl.meta)
-	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerDelete)
+	var triggers dmlTriggers
 	var deferredDelete bool
 	if actions {
 		// Statement effects can write even when the filter matches no rows.
 		c.temps.beforeWrite()
-		if (after || statement) && c.triggerDepth == 0 {
+		triggers = newDMLTriggers(s, tbl.meta, sqlast.TriggerDelete, false)
+		if (triggers.afterRows || triggers.afterStatement || triggers.beforeStatement) && c.triggerDepth == 0 {
 			mark, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {
 				return nil, err
 			}
 			defer func() { resultErr = c.finishMemoryTrigger(mark, resultErr) }()
-			deferredDelete = len(mark.tables) > 0
+			deferredDelete = len(mark.tables) > 0 && tbl.incoming == 0
 		}
-		if statement {
-			if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerDelete, false); err != nil {
-				return nil, err
-			}
+		if err := triggers.fireBefore(ctx); err != nil {
+			return nil, err
 		}
 	}
 	limits := tempMutationLimits()
@@ -124,7 +122,7 @@ func (c *conn) execDeleteTemp(
 						return nil, err
 					}
 				}
-				if after || returning != nil {
+				if triggers.afterRows || returning != nil {
 					returningDocs = append(returningDocs, old)
 				}
 			}
@@ -150,14 +148,16 @@ func (c *conn) execDeleteTemp(
 	if deferredDelete {
 		// No static effect can observe this table. Keep the keys staged until
 		// all effects succeed, avoiding a copy of the source row directory.
-		if err := s.fireMemoryDeleteEffects(ctx, tbl.meta, returningDocs, after, statement); err != nil {
+		if err := triggers.fireMemoryDeleteEffects(ctx, returningDocs); err != nil {
 			return nil, err
 		}
 	}
 	before := tbl.rows.count
 	var deleted int64
+	deferCascade := false
+	var plan *fkMutationPlan
 	if tbl.incoming != 0 && len(keys) > 0 {
-		plan := c.memoryFKPlan()
+		plan = c.memoryFKPlan()
 		defer plan.close()
 		plan.triggerOwner = s
 		for _, k := range keys {
@@ -168,7 +168,12 @@ func (c *conn) execDeleteTemp(
 				return nil, err
 			}
 		}
-		if err := plan.commitMemory(ctx); err != nil {
+		if plan.actions != nil && (triggers.afterRows || triggers.afterStatement) {
+			if err := plan.stageTriggeredMemory(ctx, s); err != nil {
+				return nil, err
+			}
+			deferCascade = true
+		} else if err := plan.commitMemory(ctx); err != nil {
 			return nil, err
 		}
 		deleted = int64(len(keys))
@@ -181,8 +186,13 @@ func (c *conn) execDeleteTemp(
 		}
 		deleted = int64(before - tbl.rows.count)
 	}
-	if !deferredDelete && (after || statement) {
-		if err := s.fireMemoryDeleteEffects(ctx, tbl.meta, returningDocs, after, statement); err != nil {
+	if !deferredDelete && (triggers.afterRows || triggers.afterStatement) {
+		if err := triggers.fireMemoryDeleteEffects(ctx, returningDocs); err != nil {
+			return nil, err
+		}
+	}
+	if deferCascade {
+		if err := plan.actions.fire(ctx, s, true); err != nil {
 			return nil, err
 		}
 	}
@@ -192,18 +202,15 @@ func (c *conn) execDeleteTemp(
 	return result{affected: deleted}, nil
 }
 
-func (s *stmt) fireMemoryDeleteEffects(ctx context.Context, meta *tableMeta, docs [][]byte, after, statement bool) error {
-	if after {
+func (d *dmlTriggers) fireMemoryDeleteEffects(ctx context.Context, docs [][]byte) error {
+	if d.afterRows {
 		for _, old := range docs {
-			if err := s.fireLocalTrigger(ctx, meta, nil, old, sqlast.TriggerDelete); err != nil {
+			if err := d.fireRow(ctx, nil, old, sqlast.TriggerDelete); err != nil {
 				return err
 			}
 		}
 	}
-	if statement {
-		return s.fireLocalStatementTrigger(ctx, meta, sqlast.TriggerDelete, true)
-	}
-	return nil
+	return d.fireAfter(ctx)
 }
 
 func (c *conn) execPermDeleteWithTempDep(

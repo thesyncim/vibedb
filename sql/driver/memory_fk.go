@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -310,7 +311,13 @@ func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk for
 				p.scratch.children = append(p.scratch.children, fkMatchedRow{key: key, doc: t.rows.get(key)})
 			}
 		}
-		return p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)], nil
+		matched := p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)]
+		if len(matched) > 1 {
+			slices.SortFunc(matched, func(a, b fkMatchedRow) int {
+				return strings.Compare(a.key, b.key)
+			})
+		}
+		return matched, nil
 	}
 	return nil, ErrInvalidForeignKey
 }
