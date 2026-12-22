@@ -23,7 +23,7 @@ func TestFileViewStorePersistsAcrossGatewayRestartAndGuardsCorruption(t *testing
 	if err := p.ParseStatement(&stmt, createSQL); err != nil {
 		t.Fatalf("parse CREATE VIEW: %v", err)
 	}
-	if err := regA.createView(stmt.CreateView, createSQL, nil); err != nil {
+	if err := regA.createView(stmt.CreateView, nil); err != nil {
 		t.Fatalf("createView: %v", err)
 	}
 
@@ -34,9 +34,9 @@ func TestFileViewStorePersistsAcrossGatewayRestartAndGuardsCorruption(t *testing
 	}
 	backendB := &PostgreSQLBackend{ViewStore: storeB}
 	regB := backendB.viewRegistry()
-	def, ok, err := regB.ResolveSQLView("active_users")
-	if err != nil || !ok {
-		t.Fatalf("ResolveSQLView after restart = (%+v, %v, %v), want found", def, ok, err)
+	def, ok := regB.lookupRelation("active_users")
+	if !ok {
+		t.Fatalf("lookupRelation after restart = (%+v, %v), want found", def, ok)
 	}
 	if def.Query == "" || len(def.Columns) != 2 || def.Columns[0] != "id" || def.Columns[1] != "name" {
 		t.Fatalf("unexpected persisted view def: %+v", def)
@@ -51,7 +51,7 @@ func TestFileViewStorePersistsAcrossGatewayRestartAndGuardsCorruption(t *testing
 		t.Fatalf("NewFileViewStore C: %v", err)
 	}
 	backendC := &PostgreSQLBackend{ViewStore: storeC}
-	if _, ok, _ := backendC.viewRegistry().ResolveSQLView("active_users"); ok {
+	if _, ok := backendC.viewRegistry().lookupRelation("active_users"); ok {
 		t.Fatal("dropped view resurrected after restart")
 	}
 
@@ -61,7 +61,7 @@ func TestFileViewStorePersistsAcrossGatewayRestartAndGuardsCorruption(t *testing
 	}
 	storeD, _ := NewFileViewStore(path)
 	backendD := &PostgreSQLBackend{ViewStore: storeD}
-	if err := backendD.viewRegistry().createView(stmt.CreateView, createSQL, nil); err == nil {
+	if err := backendD.viewRegistry().createView(stmt.CreateView, nil); err == nil {
 		t.Fatal("expected checksum error on corrupted view store")
 	}
 }

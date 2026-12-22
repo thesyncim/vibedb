@@ -218,8 +218,11 @@ func compileClusterMergePlan(
 		if views != nil {
 			if _, isRel := views.lookupRelation(m.SourceTable); isRel {
 				plan.sourceIsView, plan.usesViews = true, true
-				baseSQL := "SELECT * FROM " + quoteSQLIdentifier(m.SourceTable)
-				expanded, _, expErr := views.expandViewAndMatViewSQL(baseSQL, nil)
+				read, parseErr := sqlast.Parse("SELECT * FROM " + quoteSQLIdentifier(m.SourceTable))
+				if parseErr != nil {
+					return nil, parseErr
+				}
+				expanded, _, expErr := views.expandViews(read)
 				if expErr != nil {
 					return nil, expErr
 				}
@@ -237,7 +240,7 @@ func compileClusterMergePlan(
 	if m.SourceQuery != nil {
 		srcSQL := m.SourceSQL
 		if views != nil {
-			expanded, changed, expErr := views.expandViewAndMatViewSQL(srcSQL, m.SourceQuery)
+			expanded, changed, expErr := views.expandViews(m.SourceQuery)
 			if expErr != nil {
 				return nil, expErr
 			}

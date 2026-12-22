@@ -185,14 +185,14 @@ func (s *postgresSession) AwaitReply() {
 	s.replyAfter = time.Time{}
 }
 
-// expandViews rewrites the views a statement being executed names, by the
-// definitions that are current now. A query that names none does not need the
+// expandViews expands the views of text, a query being executed that parses to
+// tree, by the definitions that are current now. A query that names none does not need the
 // catalog group.
 func (b *PostgreSQLBackend) expandViews(ctx context.Context, text string, tree *sqlast.SelectStmt) (string, bool, error) {
 	views := b.viewRegistry()
 	for {
 		generation := views.currentGeneration()
-		out, expanded, err := views.expandViewAndMatViewSQL(text, tree)
+		out, expanded, err := views.expandViews(tree)
 		if err != nil || !expanded {
 			return out, expanded, err
 		}
@@ -201,6 +201,10 @@ func (b *PostgreSQLBackend) expandViews(ctx context.Context, text string, tree *
 		}
 		if views.currentGeneration() == generation {
 			return out, true, nil
+		}
+		// The expansion used the tree up.
+		if tree, err = sqlast.Parse(text); err != nil {
+			return "", false, err
 		}
 	}
 }

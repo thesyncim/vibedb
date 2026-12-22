@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -54,9 +55,14 @@ type SQLViewDependency struct {
 // SQLViewExpansionOptions controls cold-path cancellation and cycle detection.
 // RootName is non-empty while validating CREATE VIEW and makes a reference
 // back to the definition being created a cycle even before it is published.
+//
+// Merge asks for a query in terms of stored tables wherever a view only
+// filters and projects one, with a view read twice as a WITH query. Its
+// stars stay as they are written, for a cluster without declared columns.
 type SQLViewExpansionOptions struct {
 	RootName string
 	Check    func() error
+	Merge    bool
 }
 
 // SQLViewExpansion is the immutable result metadata of one successful pass.
@@ -91,7 +97,7 @@ func ExpandSQLViewDefinition(
 		)
 	}
 	if err := applySQLViewColumns(
-		definition.Query, tree, definition.Name, definition.Columns, 0,
+		definition.Query, tree, definition.Name, definition.Columns, 0, false,
 	); err != nil {
 		return nil, SQLViewExpansion{}, err
 	}
@@ -191,6 +197,8 @@ type sqlViewExpansionEntry struct {
 	tree   *sqlast.SelectStmt
 	state  uint8
 	height int
+	// readers counts the FROM items that read the view.
+	readers int
 }
 
 type sqlViewExpansionPatch struct {
@@ -205,6 +213,7 @@ type sqlViewExpander struct {
 
 	entries      []sqlViewExpansionEntry
 	entryByName  map[string]int
+	completed    []int // entries in dependency order
 	dependencies []SQLViewDependency
 	patches      []sqlViewExpansionPatch
 	stack        []string
@@ -261,6 +270,9 @@ func expandSQLViews(
 		patch := &expander.patches[i]
 		*patch.target = patch.replacement
 	}
+	if options.Merge && len(expander.patches) != 0 {
+		expander.mergeViews(root)
+	}
 	return SQLViewExpansion{Dependencies: expander.dependencies}, nil
 }
 
@@ -288,85 +300,12 @@ func (x *sqlViewExpander) expandSelect(
 	if err := x.check(); err != nil {
 		return err
 	}
-	if tree.Set != nil {
-		return x.expandSet(tree.Set.Root, depth, origin)
-	}
-	if tree.With != nil {
-		for i := range tree.With.CTEs {
-			if err := x.expandSelect(tree.With.CTEs[i].Query, depth, origin); err != nil {
-				return err
-			}
-		}
-	}
-	for i := range tree.From {
-		ref := &tree.From[i]
-		switch ref.Kind {
-		case sqlast.RelationTable:
-			if err := x.expandReference(ref, depth, origin); err != nil {
-				return err
-			}
-		case sqlast.RelationDerived:
-			if err := x.expandSelect(ref.Query, depth, origin); err != nil {
-				return err
-			}
-		case sqlast.RelationCTE:
-			// The owning definition is visited once above. Its reference is
-			// lexical identity, not a catalog lookup.
-		}
-	}
-	if err := x.expandExpr(tree.Where, depth, origin); err != nil {
-		return err
-	}
-	return x.expandExpr(tree.Having, depth, origin)
-}
-
-func (x *sqlViewExpander) expandSet(
-	expression *sqlast.SetExpr,
-	depth int,
-	origin int,
-) error {
-	if expression == nil {
-		return nil
-	}
-	if err := x.check(); err != nil {
-		return err
-	}
-	switch expression.Kind {
-	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
-		return x.expandSelect(expression.Select, depth, origin)
-	case sqlast.SetValuesExpr:
-		return nil
-	case sqlast.SetBinaryExpr:
-		if err := x.expandSet(expression.Left, depth, origin); err != nil {
-			return err
-		}
-		return x.expandSet(expression.Right, depth, origin)
-	case sqlast.SetGroupExpr:
-		return x.expandSet(expression.Child, depth, origin)
-	default:
-		return nil
-	}
-}
-
-func (x *sqlViewExpander) expandExpr(
-	expression *sqlast.Expr,
-	depth int,
-	origin int,
-) error {
-	if expression == nil {
-		return nil
-	}
-	if expression.Subquery != nil {
-		if err := x.expandSelect(expression.Subquery, depth, origin); err != nil {
-			return err
-		}
-	}
-	for i := range expression.Kids {
-		if err := x.expandExpr(expression.Kids[i], depth, origin); err != nil {
-			return err
-		}
-	}
-	return nil
+	var err error
+	sqlast.AnyTable(tree, func(ref *sqlast.TableRef) bool {
+		err = x.expandReference(ref, depth, origin)
+		return err != nil
+	})
+	return err
 }
 
 func (x *sqlViewExpander) expandReference(
@@ -421,6 +360,10 @@ func (x *sqlViewExpander) expandReference(
 		return err
 	}
 	x.recordChildHeight(entry.height)
+	if slices.ContainsFunc(x.patches, func(p sqlViewExpansionPatch) bool { return p.target == ref }) {
+		return nil
+	}
+	entry.readers++
 	replacement := *ref
 	replacement.Kind = sqlast.RelationDerived
 	replacement.Name = ""
@@ -482,7 +425,7 @@ func (x *sqlViewExpander) expandDefinition(
 		)
 	}
 	if err := applySQLViewColumns(
-		x.source, tree, definition.Name, definition.Columns, origin,
+		x.source, tree, definition.Name, definition.Columns, origin, x.options.Merge,
 	); err != nil {
 		return nil, err
 	}
@@ -504,6 +447,7 @@ func (x *sqlViewExpander) expandDefinition(
 	}
 	x.stack = x.stack[:len(x.stack)-1]
 	x.entries[index].state = 2
+	x.completed = append(x.completed, index)
 	return &x.entries[index], nil
 }
 
@@ -629,8 +573,12 @@ func applySQLViewColumns(
 	name string,
 	aliases []string,
 	position int,
+	stars bool,
 ) error {
 	columns, deferred := sqlViewStaticOutputs(tree)
+	if deferred && stars && len(aliases) == 0 {
+		return nil
+	}
 	if deferred {
 		return sqlast.NewFeatureNotSupportedError(
 			source, position,

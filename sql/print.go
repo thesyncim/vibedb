@@ -47,9 +47,12 @@ type printedCTE struct {
 }
 
 // printScope is one SELECT whose range variables names resolve against. outer
-// is the scope a correlated name reaches next; spec records such names.
+// is the scope a correlated name reaches next; spec records such names. bare is
+// set where a column needs no range variable: a statement over one table has no
+// other owner for it, outside the clauses that read output names.
 type printScope struct {
 	stmt  *SelectStmt
+	bare  bool
 	outer *printScope
 	spec  *CorrelationSpec
 }
@@ -200,7 +203,10 @@ func (p *printer) selectBody(s *SelectStmt) {
 	if s.Distinct {
 		p.word("DISTINCT")
 	}
+	bare := p.scope.outer == nil && len(s.From) == 1 && s.From[0].Kind == RelationTable
+	p.scope.bare = bare
 	p.list(len(s.Columns), func(i int) { p.column(&s.Columns[i]) })
+	p.scope.bare = false
 	p.from(s.From)
 	if asOf := ext.AsOf; asOf != nil {
 		p.word("AS OF SYSTEM TIME")
@@ -212,7 +218,9 @@ func (p *printer) selectBody(s *SelectStmt) {
 	}
 	if s.Where != nil {
 		p.word("WHERE")
+		p.scope.bare = bare
 		p.expr(s.Where)
+		p.scope.bare = false
 	}
 	if !s.DistinctGrouped {
 		p.groupBy(s, ext.GroupByScalars)
@@ -635,8 +643,12 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 			p.raw(")")
 		})
 	case SetTableExpr:
+		if s := e.Select; s.From[0].Kind == RelationDerived || s.Where != nil || len(s.Columns) != 1 || len(s.Columns[0].Path.Segments) != 0 {
+			p.selectBody(s) // TABLE of an expanded view
+			break
+		}
 		p.word("TABLE")
-		p.relationName(&e.Table.Ref)
+		p.relationName(&e.Select.From[0])
 	case SetGroupExpr:
 		p.word("(")
 		ctes := len(p.ctes)
@@ -775,6 +787,10 @@ func (p *printer) path(path *PathExpr) {
 			p.fail("a USING column that is not one name")
 			return
 		}
+		p.rawIdent(segments[0].Key)
+		return
+	}
+	if p.scope.bare && len(segments) == 1 && segments[0].named() && path.Source == 0 && segments[0].Key != p.scope.stmt.From[0].Alias {
 		p.rawIdent(segments[0].Key)
 		return
 	}

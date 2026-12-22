@@ -484,17 +484,6 @@ func (st *sessionDDLState) viewInfos() []driver.ViewInfo {
 	return out
 }
 
-func (st *sessionDDLState) expandViews(text string, tree *sqlast.SelectStmt) (string, bool, error) {
-	if st == nil || len(st.shadowViews) == 0 {
-		return text, false, nil
-	}
-	tempReg := &distributedViewRegistry{
-		views:             st.shadowViews,
-		inlineTransparent: true,
-	}
-	return tempReg.expandViewAndMatViewSQL(text, tree)
-}
-
 func (st *sessionDDLState) hasRelation(name string) bool {
 	if st == nil {
 		return false
@@ -1664,16 +1653,12 @@ func (s *postgresSession) stageClusterCreateView(
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrViewExists, name)
 		}
 	}
-	querySQL := cv.QuerySQL
-	if querySQL == "" {
-		querySQL = extractCreateViewQuery(text, cv)
-	}
-	if querySQL == "" {
+	if cv.QuerySQL == "" {
 		return driver.Result{}, ErrMalformedRequest
 	}
 	work.shadowViews[name] = driver.ViewInfo{
 		Name:    name,
-		Query:   querySQL,
+		Query:   cv.QuerySQL,
 		Columns: slices.Clone(cv.Columns),
 	}
 	work.viewsTouched = true

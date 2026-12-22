@@ -1281,37 +1281,22 @@ func (s *postgresSession) prepareStatement(
 		return nil, err
 	}
 	var viewGeneration uint64
-	if s.txDDL != nil {
-		expanded, changed, expErr := s.txDDL.expandViews(text, parsed.Select)
-		if expErr != nil {
-			return nil, expErr
-		}
-		if changed {
-			var expandedParsed sqlast.Statement
-			var expandedParser sqlast.Parser
-			if parseErr := snapshot.parseSQL(ctx, &expandedParser, &expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
-				text = expanded
-				parsed = expandedParsed
-			}
-		}
-	} else if s.backend != nil {
-		reg := s.backend.viewRegistry()
-		viewGeneration = reg.currentGeneration()
-		expanded, changed, expErr := reg.expandViewAndMatViewSQL(text, parsed.Select)
-		if expErr != nil {
-			return nil, expErr
-		}
-		if changed {
-			s.usedViews = true
-			var expandedParsed sqlast.Statement
-			var expandedParser sqlast.Parser
-			if parseErr := snapshot.parseSQL(ctx, &expandedParser, &expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
-				text = expanded
-				parsed = expandedParsed
-			}
+	if s.txDDL == nil && s.backend != nil {
+		viewGeneration = s.backend.viewRegistry().currentGeneration()
+	}
+	explain := explainPrefix(&parsed)
+	expanded, viewed, err := s.expandViews(parsed.Select)
+	if err != nil {
+		return nil, err
+	}
+	if viewed {
+		text = explain + expanded
+		var expandedParser sqlast.Parser
+		if err := snapshot.parseSQL(ctx, &expandedParser, &parsed, text); err != nil {
+			return nil, err
 		}
 	}
-	if projected, ok := snapshot.documentProjection(text, parsed.Select); ok {
+	if projected, ok := snapshot.documentProjection(text, &parsed); ok {
 		var projectedParser sqlast.Parser
 		if err := snapshot.parseSQL(ctx, &projectedParser, &parsed, projected); err != nil {
 			return nil, err

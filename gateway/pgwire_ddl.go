@@ -273,20 +273,22 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			// Freeze the declared projection now. A view expanded as a CTE
 			// must expose the same columns as its inlined form.
 			reg := s.backend.viewRegistry()
-			if expanded, ok := tryExpandSingleTableMatViewWildcard(reg, s.backend.Executor.catalog.Current(), p.text, parsed.CreateView.Query); ok {
-				if err := parser.ParseStatement(&parsed, expanded); err != nil {
+			if nameSingleRelationStar(reg, s.backend.Executor.catalog.Current(), parsed.CreateView.Query) {
+				named, err := sqlast.AppendSelect(nil, parsed.CreateView.Query)
+				if err != nil {
 					return driver.Result{}, err
 				}
+				parsed.CreateView.QuerySQL = string(named)
 			}
 			replaces := parsed.CreateView.OrReplace && reg.hasRelation(parsed.CreateView.Name)
-			err := reg.createView(parsed.CreateView, p.text, hasTable)
+			err := reg.createView(parsed.CreateView, hasTable)
 			if catalogObjectConflict(err) {
 				// Another gateway changed the view first: decide again
 				// against the newer catalog, as PostgreSQL would after
 				// waiting for that transaction.
 				s.backend.refreshCatalogObjects(ctx)
 				replaces = parsed.CreateView.OrReplace
-				err = reg.createView(parsed.CreateView, p.text, hasTable)
+				err = reg.createView(parsed.CreateView, hasTable)
 			}
 			if err != nil {
 				return driver.Result{}, err
@@ -485,14 +487,12 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed CREATE TABLE AS SELECT requires executor, DDL, and write backends")
 	}
 	asQuerySQL := ct.AsQuerySQL
-	if s.backend != nil {
-		expanded, changed, expErr := s.backend.expandViews(ctx, asQuerySQL, ct.AsQuery)
-		if expErr != nil {
-			return driver.Result{}, expErr
-		}
-		if changed {
-			asQuerySQL = expanded
-		}
+	expanded, viewed, err := s.backend.expandViews(ctx, asQuerySQL, ct.AsQuery)
+	if err != nil {
+		return driver.Result{}, err
+	}
+	if viewed {
+		asQuerySQL = expanded
 	}
 	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
 		SQL: asQuerySQL, Class: ClassBatch,
