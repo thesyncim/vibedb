@@ -81,7 +81,8 @@ func AppendBuildRequest(dst []byte, r BuildRequest) ([]byte, error) {
 		return dst, ErrInvalid
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, buildRequestBytes)...)
+	var buf [buildRequestBytes]byte
+	dst = append(dst, buf[:]...)
 	raw := dst[start:]
 	magic := buildRequestMagic
 	if r.Resume {

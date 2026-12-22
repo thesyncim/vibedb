@@ -74,10 +74,6 @@ const (
 	BlockerGatewaySessions = "gateway_sessions"
 )
 
-var validOperations = map[string]struct{}{
-	OpNodes: {}, OpJoin: {}, OpRebalance: {}, OpDecommission: {}, OpStatus: {},
-}
-
 // Request is one idempotent operator round trip.  RequestID is required for
 // every operation, including reads, so a response can always be correlated in
 // logs.  Mutating callers should persist and retry the same ID after a lost
@@ -280,21 +276,31 @@ func NewRequestID() (string, error) {
 }
 
 func validOperation(op string) bool {
-	_, ok := validOperations[op]
-	return ok
+	switch op {
+	case OpNodes, OpJoin, OpRebalance, OpDecommission, OpStatus:
+		return true
+	default:
+		return false
+	}
 }
 
 func validHexID(value string, bytesCount int) bool {
-	if len(value) != hex.EncodedLen(bytesCount) {
+	if bytesCount <= 0 || len(value) != bytesCount*2 {
 		return false
 	}
-	for _, char := range value {
-		if char >= 'A' && char <= 'F' {
-			return false
+	nonZero := false
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '0' {
+			continue
 		}
+		if (c >= '1' && c <= '9') || (c >= 'a' && c <= 'f') {
+			nonZero = true
+			continue
+		}
+		return false
 	}
-	_, err := hex.DecodeString(value)
-	return err == nil && strings.Trim(value, "0") != ""
+	return nonZero
 }
 
 func validText(value string, maximum int, required bool) bool {
