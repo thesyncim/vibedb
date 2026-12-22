@@ -131,11 +131,7 @@ func (c *conn) runMergeInternal(
 		if _, err := mergeSourceNames(declared, m.SourceColumns); err != nil {
 			return 0, nil, nil, err
 		}
-		srcResolver = aliasedTableColumns{
-			base:  c,
-			cols:  declared,
-			alias: m.SourceColumns,
-		}
+		srcResolver = AliasedTableColumns(c, declared, m.SourceColumns)
 	}
 	source := RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: srcResolver}
 	if !srcIsTable {
@@ -454,13 +450,21 @@ func appendMergeSourceField(doc []byte, name string, value []byte) []byte {
 	return append(append(appendJSONString(doc, name), ':'), value...)
 }
 
-type aliasedTableColumns struct {
-	base  sqlast.ColumnTypeResolver
-	cols  []string
-	alias []string
+// AliasedTableColumns resolves aliased source column names back to a table's
+// declared column names for static type binding. The returned resolver reuses
+// an internal scratch buffer and must not be called concurrently.
+func AliasedTableColumns(base sqlast.ColumnTypeResolver, cols, alias []string) sqlast.ColumnTypeResolver {
+	return &aliasedTableColumns{base: base, cols: cols, alias: alias}
 }
 
-func (a aliasedTableColumns) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+type aliasedTableColumns struct {
+	base    sqlast.ColumnTypeResolver
+	cols    []string
+	alias   []string
+	scratch [8]sqlast.Segment
+}
+
+func (a *aliasedTableColumns) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
 	if len(segments) == 0 || segments[0].IsIndex {
 		return sqlast.SQLTypeUnknown
 	}
@@ -468,10 +472,9 @@ func (a aliasedTableColumns) ResolveColumnType(table string, segments []sqlast.S
 		if name != segments[0].Key {
 			continue
 		}
-		var stack [8]sqlast.Segment
 		var mapped []sqlast.Segment
-		if len(segments) <= len(stack) {
-			mapped = stack[:len(segments)]
+		if len(segments) <= len(a.scratch) {
+			mapped = a.scratch[:len(segments)]
 		} else {
 			mapped = make([]sqlast.Segment, len(segments))
 		}

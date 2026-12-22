@@ -11,6 +11,7 @@ func engineParityMergeOrder() engineParityScenario {
 		name: "merge_order",
 		schema: []string{
 			`CREATE TABLE {p}t (id INTEGER PRIMARY KEY, a INTEGER UNIQUE, v INTEGER CHECK (v < 100))`,
+			`CREATE TABLE {p}src (a INTEGER PRIMARY KEY, b INTEGER)`,
 		},
 		script: []engineParityStatement{
 			{"seed", `INSERT INTO {p}t (id, a, v) VALUES (1, 1, 1), (2, 2, 2)`},
@@ -30,6 +31,10 @@ func engineParityMergeOrder() engineParityScenario {
 			{"rows 7", `SELECT id, a, v FROM {p}t ORDER BY id`},
 			{"unique value an earlier row gave up", `MERGE INTO {p}t USING (VALUES (5, 0), (6, 7)) AS s(id, a) ON {p}t.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.a, 4)`},
 			{"rows 8", `SELECT id, a, v FROM {p}t ORDER BY id`},
+			{"seed alias source", `INSERT INTO {p}src (a, b) VALUES (1, 10), (8, 70)`},
+			{"table source alias rejects original name", `MERGE INTO {p}t USING {p}src AS s(k, w) ON {p}t.id = s.a WHEN MATCHED THEN UPDATE SET v = s.w`},
+			{"table source alias", `MERGE INTO {p}t USING {p}src AS s(k, w) ON {p}t.id = s.k WHEN MATCHED THEN UPDATE SET v = {p}t.v + s.w WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.k, s.w)`},
+			{"rows 9", `SELECT id, a, v FROM {p}t ORDER BY id`},
 		},
 		postgres: map[string]string{
 			"seed":                                "",
@@ -49,6 +54,10 @@ func engineParityMergeOrder() engineParityScenario {
 			"rows 7":                              "1,3,1;2,2,2;5,7,1",
 			"unique value an earlier row gave up": "",
 			"rows 8":                              "1,3,1;2,2,2;6,7,4",
+			"seed alias source":                   "",
+			"table source alias rejects original name": "42703",
+			"table source alias":                       "",
+			"rows 9":                                   "1,3,11;2,2,2;6,7,4;8,8,70",
 		},
 	}
 }
