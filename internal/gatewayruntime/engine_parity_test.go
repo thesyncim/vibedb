@@ -132,7 +132,42 @@ var engineParityJSONBScript = []engineParityStatement{
 	{"count", `SELECT COUNT(*) FROM {p}docs`},
 }
 
+// engineParityComputedWriteScript runs writes whose WHERE computes over a
+// column, in autocommit and in a transaction, and reads the rows left.
+var engineParityComputedWriteScript = []engineParityStatement{
+	{"seed", `INSERT INTO {p}docs (id, c0, n) VALUES (1, '{"a": "in"}', 5), (2, '{"b": 5, "k": [7, 8]}', -1), (3, '{}', NULL), (4, '6', 42), (5, NULL, 7), (6, '{"b": {"d": 1}}', 8)`},
+	{"update by member", `UPDATE {p}docs SET n = 1 WHERE c0 ->> 'b' = '5'`},
+	{"after update by member", `SELECT id, n FROM {p}docs ORDER BY id`},
+	{"delete by nested member", `DELETE FROM {p}docs WHERE c0 -> 'b' ->> 'd' = '1'`},
+	{"after delete by nested member", `SELECT id, n FROM {p}docs ORDER BY id`},
+	{"delete key and computed", `DELETE FROM {p}docs WHERE id = 4 AND n % 2 = 1`},
+	{"update computed", `UPDATE {p}docs SET n = n + 1 WHERE n % 2 = 1 AND n > 1`},
+	{"after update computed", `SELECT id, n FROM {p}docs ORDER BY id`},
+	{"tx begin", `BEGIN`},
+	{"tx delete", `DELETE FROM {p}docs WHERE n % 7 = 0`},
+	{"tx update", `UPDATE {p}docs SET n = 0 WHERE abs(n) = 1`},
+	{"tx rows", `SELECT id, n FROM {p}docs ORDER BY id`},
+	{"tx commit", `COMMIT`},
+	{"delete none", `DELETE FROM {p}docs WHERE n + 1 = 99`},
+	{"delete computed", `DELETE FROM {p}docs WHERE n + 1 = 1`},
+	{"rows left", `SELECT id, n FROM {p}docs ORDER BY id`},
+}
+
 var engineParityScenarios = []engineParityScenario{
+	{
+		name: "computed_writes",
+		schema: []string{
+			`CREATE TABLE {p}docs (id INTEGER PRIMARY KEY, c0 JSONB, n INTEGER)`,
+		},
+		script: engineParityComputedWriteScript,
+		postgres: map[string]string{
+			"after update by member":        "1,5;2,1;3,NULL;4,42;5,7;6,8",
+			"after delete by nested member": "1,5;2,1;3,NULL;4,42;5,7",
+			"after update computed":         "1,6;2,1;3,NULL;4,42;5,8",
+			"tx rows":                       "1,6;2,0;3,NULL;5,8",
+			"rows left":                     "1,6;3,NULL;5,8",
+		},
+	},
 	{
 		name: "jsonb",
 		schema: []string{

@@ -1748,7 +1748,7 @@ func (s *DistributedTxSession) execUpdateRows(
 			return stage(row, newDoc)
 		}
 
-		if updateNeedsSelectEvaluation(update) {
+		if mutationNeedsSelect(dml, update.OrderBy, update.Limit) {
 			matched, err := s.selectDistributedMutationCandidates(
 				ctx, snap, table, pkPointers, text, update.Pos,
 				update.Filter, update.OrderBy, update.Limit, args,
@@ -1871,7 +1871,12 @@ func (s *DistributedTxSession) execDeleteRows(
 		return nil
 	}
 
-	if deleteNeedsSelectEvaluation(del) {
+	dml, err := query.PrepareParsedDML(text, parsed)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	defer dml.Release()
+	if mutationNeedsSelect(dml, del.OrderBy, del.Limit) {
 		matched, err := s.selectDistributedMutationCandidates(
 			ctx, snap, table, pkPointers, text, del.Pos,
 			del.Filter, del.OrderBy, del.Limit, args,
@@ -1884,15 +1889,8 @@ func (s *DistributedTxSession) execDeleteRows(
 				return driver.Result{}, nil, err
 			}
 		}
-	} else {
-		dml, prepErr := query.PrepareParsedDML(text, parsed)
-		if prepErr != nil {
-			return driver.Result{}, nil, prepErr
-		}
-		defer dml.Release()
-		if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, remove); err != nil {
-			return driver.Result{}, nil, err
-		}
+	} else if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, remove); err != nil {
+		return driver.Result{}, nil, err
 	}
 
 	if len(deletedDocs) > 0 {
@@ -1918,14 +1916,28 @@ func (s *DistributedTxSession) tableShardedByPrimaryKey(snap *Snapshot, table st
 	return slices.Equal(placement.Columns, pkPointers)
 }
 
+// filterDistributedCandidates returns the candidates an UPDATE or DELETE
+// selects. The candidates are the whole target table, held in memory because
+// the transaction created or altered it.
 func filterDistributedCandidates(
 	dml *query.DMLStatement,
 	candidates []distributedCandidateRow,
 	args []any,
 	clock query.Clock,
 ) ([]distributedCandidateRow, error) {
-	if !dml.ScansEveryDocument() {
+	if tree := dml.Tree(); tree.Update != nil && tree.Update.Limit != nil ||
+		tree.Delete != nil && tree.Delete.Limit != nil {
+		return nil, sqlast.NewFeatureNotSupportedError("", 0,
+			"a write to a table created or altered in this transaction cannot have a LIMIT")
+	}
+	switch sel := dml.RowSelection(); sel {
+	case query.SelectsEveryRow:
 		return candidates, nil
+	case query.SelectsByRowFilter:
+	case query.SelectsByStatement:
+		return selectDistributedCandidates(dml, candidates, args, clock)
+	default:
+		return nil, errUnfilteredMutation(sel)
 	}
 	byPK := make(map[string]distributedCandidateRow, len(candidates))
 	for _, c := range candidates {
@@ -1950,6 +1962,51 @@ func filterDistributedCandidates(
 	}
 	if err := f.Done(); err != nil {
 		return nil, err
+	}
+	return matched, nil
+}
+
+// selectDistributedCandidates runs the statement's own SELECT over the
+// candidates, for a WHERE that computes over the table's columns. One that
+// reads another relation is refused: only the candidates are at hand.
+func selectDistributedCandidates(
+	dml *query.DMLStatement,
+	candidates []distributedCandidateRow,
+	args []any,
+	clock query.Clock,
+) ([]distributedCandidateRow, error) {
+	var where *sqlast.SelectStmt
+	switch tree := dml.Tree(); tree.Kind {
+	case sqlast.KindUpdate:
+		where = tree.Update.Filter
+	case sqlast.KindDelete:
+		where = tree.Delete.Filter
+	}
+	if where == nil || len(where.From) != 1 || where.With != nil || dmlExprHasSubquery(where.Where) {
+		return nil, sqlast.NewFeatureNotSupportedError("", 0,
+			"a write to a table created or altered in this transaction cannot read another relation in its WHERE")
+	}
+	// Each candidate is tested alone, so a match needs no key to find its row.
+	rows := dml.JoinFilter()
+	var db store.Database
+	col, err := db.CreateTable(rows.Table(), store.Options{})
+	if err != nil {
+		return nil, err
+	}
+	exec := &query.Exec{Options: query.ExecOptions{Clock: clock}}
+	defer exec.Release()
+	matched := make([]distributedCandidateRow, 0, len(candidates))
+	for i := range candidates {
+		if _, err := col.Put("row", candidates[i].doc); err != nil {
+			return nil, err
+		}
+		cursor, err := rows.RunInto(exec, query.FromDatabase(db.Snapshot(), rows.Table()), args)
+		if err != nil {
+			return nil, err
+		}
+		if cursor.Next() {
+			matched = append(matched, candidates[i])
+		}
 	}
 	return matched, nil
 }

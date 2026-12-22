@@ -38,11 +38,12 @@ type FilterTerm struct {
 // A statement with no WHERE reports zero terms and complete true. Literals
 // alias the statement's binding and stay valid until it is bound again.
 func (d *DMLStatement) FilterTerms(args []any, dst []FilterTerm) (terms []FilterTerm, complete bool, err error) {
-	if !d.ScansEveryDocument() {
-		return dst, false, nil
-	}
-	if d.filter == nil {
+	switch d.RowSelection() {
+	case SelectsEveryRow:
 		return dst, true, nil
+	case SelectsByRowFilter:
+	default:
+		return dst, false, nil
 	}
 	if d.filter.nested != nil && d.filter.nested.scalar != nil {
 		return dst, false, nil
@@ -59,7 +60,8 @@ func (d *DMLStatement) FilterTerms(args []any, dst []FilterTerm) (terms []Filter
 	}
 	start := len(dst)
 	dst, ok := appendFilterTerms(dst, p, p.where)
-	if !ok {
+	if !ok || len(dst) == start {
+		// Zero terms mean "every row", which a WHERE never means.
 		return dst[:start], false, nil
 	}
 	return dst, true, nil

@@ -24,11 +24,11 @@ func TestPrepareStorageReplacementDDL(t *testing.T) {
 				statement.Kind().String() == "?" ||
 				statement.Table() != test.collection ||
 				statement.NumParams() != 0 ||
-				statement.ScansEveryDocument() {
+				statement.RowSelection() != SelectsNoRows {
 				t.Fatalf(
-					"prepared DDL = kind %s table %q params %d scan %t",
+					"prepared DDL = kind %s table %q params %d scan %s",
 					statement.Kind(), statement.Table(),
-					statement.NumParams(), statement.ScansEveryDocument(),
+					statement.NumParams(), statement.RowSelection(),
 				)
 			}
 		})
