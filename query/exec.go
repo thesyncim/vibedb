@@ -23,7 +23,6 @@ const (
 	sourceFileSnapshot
 	sourceFileRange
 	sourceFileOverlay
-	sourceSnapshotOverlay
 	sourceDatabase
 	sourceFileDatabase
 	sourceRelationSpool
@@ -33,7 +32,7 @@ const (
 
 // A Source is the table a compiled query runs over. Construct one with
 // exactly one of [FromSegment], [FromSnapshot], [FromFile], [FromFileRange],
-// [FromValidatedRaw], [FromFileOverlay], [FromSnapshotOverlay], [FromDatabase],
+// [FromValidatedRaw], [FromFileOverlay], [FromDatabase],
 // or [FromFileDatabase]; the zero Source names nothing and every execution
 // rejects it.
 //
@@ -48,8 +47,7 @@ type Source struct {
 	kind sourceKind
 	// payload is a *store.Segment for sourceSegment, a *ValidatedRawSource for
 	// sourceValidatedRaw, a *FileRangeSource for sourceFileRange, and a
-	// *FileOverlaySource for sourceFileOverlay and
-	// sourceSnapshotOverlay. Those variants are
+	// *FileOverlaySource for sourceFileOverlay. Those variants are
 	// disjoint, so one GC-visible pointer keeps Source the same size it had
 	// before overlay support; adding an interface field here made every
 	// ordinary database/sql query retain 16 extra bytes even though it never
@@ -119,7 +117,7 @@ func (s Source) subquerySource(outer, collection string) (Source, error) {
 		return Source{kind: sourceDatabase, catalog: s.catalog, name: collection}, nil
 	case sourceFileDatabase:
 		return FromFileDatabase(s.files, collection), nil
-	case sourceHeapSnapshot, sourceFileSnapshot, sourceFileColumnar, sourceSegment, sourceSnapshotOverlay, sourceFileFiltered:
+	case sourceHeapSnapshot, sourceFileSnapshot, sourceFileColumnar, sourceSegment, sourceFileFiltered:
 		if collection == outer {
 			return s, nil
 		}
@@ -372,23 +370,6 @@ func FromFileOverlay(s *durable.Snapshot, overlay *FileOverlaySource) Source {
 	}
 }
 
-// FromSnapshotOverlay names one heap [store.Snapshot] plus a bounded
-// staged-write layer. It is the Memory-profile dual of [FromFileOverlay]:
-// overlay hits shadow the snapshot row, inserts append after the base rows,
-// and [FileOverlay.LenDelta] corrects visible cardinality. Joins and
-// correlated subqueries are rejected the same way [FromSnapshot] rejects them
-// — there is no catalog behind this Source.
-//
-// The snapshot and overlay stay owned by the caller and must remain valid until
-// execution returns. A nil overlay is rejected; callers with no writes use
-// [FromSnapshot], which retains the ordinary heap fast path unchanged.
-func FromSnapshotOverlay(s store.Snapshot, overlay *FileOverlaySource) Source {
-	return Source{
-		kind: sourceSnapshotOverlay, heap: s,
-		payload: unsafe.Pointer(overlay),
-	}
-}
-
 // FromDatabase names table as the driving side of a query executed
 // against catalog, a [store.DatabaseSnapshot] capturing every table at one
 // instant. Execution over the driving table is exactly [FromSnapshot]'s;
@@ -493,13 +474,6 @@ type Exec struct {
 	// columns is the reusable state of StreamColumns.
 	columns columnStream
 
-	// overlayDocs is the retained materialization scratch [FromSnapshotOverlay]
-	// refills before handing the merged view to the Segment executor. Keeping
-	// it on Exec is what makes a warmed overlay read reuse Segment capacity
-	// instead of allocating a fresh table on every RunInto.
-	overlayDocs  store.Segment
-	overlayMerge snapshotOverlayMerge
-
 	// pointMatchesBound reports that this execution bound its ==> slots for
 	// a primary-key point source against the table's durable snapshot.
 	pointMatchesBound bool
@@ -522,8 +496,6 @@ func (e *Exec) Release() {
 	e.Result.Release()
 	e.Workspace.Release()
 	e.file.release()
-	e.overlayDocs = store.Segment{}
-	e.overlayMerge = snapshotOverlayMerge{}
 	e.columns = columnStream{}
 	e.Stats = ExecStats{}
 }
@@ -648,7 +620,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 	}
 	e.Workspace.heapWorkParent = nil
 	switch src.kind {
-	case sourceSegment, sourceValidatedRaw, sourceHeapSnapshot, sourceSnapshotOverlay, sourceDatabase, sourceRelationSpool:
+	case sourceSegment, sourceValidatedRaw, sourceHeapSnapshot, sourceDatabase, sourceRelationSpool:
 		memoryBytes, limitErr := normalizeHeapMemoryBytes(e.Options)
 		if limitErr != nil {
 			return limitErr
@@ -771,16 +743,6 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 			overlay = (*FileOverlaySource)(src.payload).overlay
 		}
 		return p.runFileOverlayInto(e, src.file, overlay)
-	case sourceSnapshotOverlay:
-		if err := rejectJoins(p, "FromSnapshotOverlay"); err != nil {
-			return err
-		}
-		var overlay FileOverlay
-		if src.payload != nil {
-			overlay = (*FileOverlaySource)(src.payload).overlay
-		}
-		e.Stats = ExecStats{}
-		return p.runSnapshotOverlayInto(e, src.heap, overlay)
 	case sourceFileDatabase:
 		driving, ok := src.files.Table(src.name)
 		if !ok {
@@ -805,7 +767,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 		return fmt.Errorf(
 			"query: the zero Source names no table; " +
 				"build one with FromSegment, FromSnapshot, FromFile, FromFileRange, FromFileOverlay, " +
-				"FromSnapshotOverlay, FromDatabase, or FromFileDatabase",
+				"FromDatabase, or FromFileDatabase",
 		)
 	}
 }
