@@ -774,7 +774,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		paramPositions: paramPositions,
 	}
 	if reusable != nil {
-		s.rbacChecks = reusable.checks
+		s.rbacChecks, s.paramColumnTypes = reusable.checks, reusable.types[:0]
 	}
 	populateStatementRBAC(s, tree)
 	queryParameterTypes, err := queryParameterTypes(parameterTypes, s.paramKinds)

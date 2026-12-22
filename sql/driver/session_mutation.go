@@ -25,6 +25,7 @@ type mutationScratch struct {
 	statement stmt
 	prepared  Prepared
 	kinds     []ParamKind
+	types     []sqlast.SQLType
 	checks    []rbacRequirement
 }
 
@@ -54,7 +55,7 @@ func (s *Session) execMutation(ctx context.Context, text string, args []any) (Re
 		m.statement = stmt{}
 		m.tree = sqlast.Statement{}
 	}
-	reuse := readScratch{parser: &m.parser, tree: &m.tree, stmt: &m.statement, hook: s.parserHook(ctx), kinds: m.kinds, checks: m.checks, dml: &m.compiler}
+	reuse := readScratch{parser: &m.parser, tree: &m.tree, stmt: &m.statement, hook: s.parserHook(ctx), kinds: m.kinds, types: m.types, checks: m.checks, dml: &m.compiler}
 	before := pinnedLayoutToken(s.conn)
 	epoch := s.conn.tempEpoch()
 	// Only immutable source text is shared across calls. Bound the
@@ -91,7 +92,7 @@ func (s *Session) execMutation(ctx context.Context, text string, args []any) (Re
 		// checks must be derived afresh, including after a savepoint rollback.
 		st.parser = nil
 		if cap(st.paramKinds) <= 128 {
-			m.kinds = st.paramKinds[:0]
+			m.kinds, m.types = st.paramKinds[:0], st.paramColumnTypes[:0]
 		}
 		if cap(st.rbacChecks) <= 16 {
 			clear(st.rbacChecks)
