@@ -156,7 +156,7 @@ func (w *clusterInsert) restore(rows *driver.InsertRows, earlier [][]byte) error
 
 // open encodes every row's key and points the statement at its table.
 func (w *clusterInsert) open(
-	s *DistributedTxSession, snap *Snapshot, table string, pkPointers []string, programs []GlobalIndexProgram,
+	s *DistributedTxSession, snap *Snapshot, table string, pkPointers []string, programs []GlobalIndexProgram, readsClock bool,
 ) (err error) {
 	if w.keys, err = borrowRowKey(pkPointers); err != nil {
 		return err
@@ -167,7 +167,7 @@ func (w *clusterInsert) open(
 		}
 		w.ends = append(w.ends, len(w.key))
 	}
-	return w.table.reset(s, snap, table, programs)
+	return w.table.reset(s, snap, table, programs, readsClock)
 }
 
 // Each implements stmt.Source.

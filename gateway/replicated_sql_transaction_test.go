@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -1618,8 +1619,12 @@ func TestReplicatedSQLBigSerialPrimaryKeyWithUniqueOmitID(t *testing.T) {
 			email TEXT NOT NULL UNIQUE,
 			name TEXT NOT NULL
 		)`)
-		if _, err := snapshot.Prepare(t.Context(), `INSERT INTO gorm_users (email, name) VALUES (?, ?)`); !errors.Is(err, ErrGlobalIndexMaintenanceUnsupported) {
-			t.Fatalf("omitted non-auto PK error=%v, want ErrGlobalIndexMaintenanceUnsupported", err)
+		plan, err := snapshot.Prepare(t.Context(), `INSERT INTO gorm_users (email, name) VALUES ('a', 'b')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plan.BindWrite(nil); !store.IsNotNullViolation(err) {
+			t.Fatalf("omitted key without a default: %v, want a NOT NULL violation", err)
 		}
 	})
 }
