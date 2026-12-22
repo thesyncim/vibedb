@@ -710,9 +710,12 @@ func (s *DistributedTxSession) ExecSQL(ctx context.Context, text string, args []
 // inside the active interactive distributed transaction, returning both affected
 // row count and mutated/deleted documents when RETURNING is requested.
 func (s *DistributedTxSession) ExecSQLWithReturning(ctx context.Context, text string, args []any) (driver.Result, [][]byte, error) {
+	if s == nil || s.txn == nil {
+		return driver.Result{}, nil, driver.ErrNoTransaction
+	}
 	var parser sqlast.Parser
 	var parsed sqlast.Statement
-	if err := parser.ParseStatement(&parsed, text); err != nil {
+	if err := s.executor.catalog.Current().parseSQL(ctx, &parser, &parsed, text); err != nil {
 		return driver.Result{}, nil, err
 	}
 	return s.bindAndExec(ctx, &parsed, text, args)

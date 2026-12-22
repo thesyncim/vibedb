@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -53,7 +54,7 @@ func TestPostgreSQLPendingWriteDoesNotClaimNewStatementExecuted(t *testing.T) {
 }
 
 func (s *postgresBlockingTableService) ExecBatch(ctx context.Context, authority serviceauthz.Authority, id durableExecBatchIdentity, q []gateway.Query) (durableExecBatchExecuteResult, error) {
-	table, _ := postgresWriteTable(q[0])
+	table, _ := sqlast.WriteTarget(q[0].SQL)
 	if table == "documents" {
 		close(s.entered)
 		select {
@@ -120,7 +121,7 @@ func TestPostgreSQLTableWritersAreBounded(t *testing.T) {
 func (s *postgresTableServiceStub) ExecBatch(_ context.Context, _ serviceauthz.Authority, id durableExecBatchIdentity, q []gateway.Query) (durableExecBatchExecuteResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	table, err := postgresWriteTable(q[0])
+	table, err := sqlast.WriteTarget(q[0].SQL)
 	if err != nil {
 		return durableExecBatchExecuteResult{}, err
 	}
@@ -143,7 +144,7 @@ func (s *postgresTableServiceStub) ReplayBatch(_ context.Context, _ serviceauthz
 	if !reflect.DeepEqual(s.requests[id], q) {
 		return durableExecBatchExecuteResult{}, false, errors.New("recovery changed request")
 	}
-	table, err := postgresWriteTable(q[0])
+	table, err := sqlast.WriteTarget(q[0].SQL)
 	if err != nil {
 		return durableExecBatchExecuteResult{}, false, err
 	}

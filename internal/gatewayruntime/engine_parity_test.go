@@ -237,6 +237,7 @@ var engineParityScenarios = []engineParityScenario{
 		script: engineParityKeyScript,
 		known: map[string]string{
 			"err-numeric-in-batch": "cluster autocommit reports a repeated key in one statement as XX000",
+			"err-key-expression":   "cluster autocommit refuses an expression as the value of a key column, as 22023",
 			"err-null-key":         "file and cluster refuse a NULL key before the schema check, as XX000 and 22023",
 			"err-missing-key":      "file and cluster refuse a missing key before the schema check, as XX000",
 			"err-pair-null":        "file and cluster refuse a NULL key before the schema check, as XX000 and 22023",
@@ -257,6 +258,12 @@ var engineParityScenarios = []engineParityScenario{
 			"err-pair-escaped-dup":  "23505",
 			"err-pair-batch-atomic": "23505",
 			"pair-count":            "5",
+
+			"err-no-column-list-long":   "42601",
+			"err-no-column-list-uneven": "42601",
+			"err-key-expression":        "23505",
+			"no-column-list-upsert":     "new",
+			"no-column-list-state":      "one;new;null",
 		},
 	},
 	{
@@ -349,6 +356,13 @@ var engineParityKeyScript = []engineParityStatement{
 	{"err-pair-escaped-dup", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('q"\é', 7, 'again')`},
 	{"err-pair-batch-atomic", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('c', 1, 'new'), ('a', 1, 'dup')`},
 	{"pair-count", `SELECT COUNT(*) FROM {p}pairs`},
+	{"no-column-list", `INSERT INTO {p}pairs VALUES ('d', 1, 'one'), ('d', 2, 'two')`},
+	{"no-column-list-short", `INSERT INTO {p}pairs VALUES ('d', 3)`},
+	{"err-no-column-list-long", `INSERT INTO {p}pairs VALUES ('d', 4, 'four', 5)`},
+	{"err-no-column-list-uneven", `INSERT INTO {p}pairs VALUES ('d', 5, 'five'), ('d', 6)`},
+	{"err-key-expression", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('d', 1, 'one'), ('d', 0 + 1, 'again')`},
+	{"no-column-list-upsert", `INSERT INTO {p}pairs VALUES ('d', 2, 'new') ON CONFLICT (tenant, id) DO UPDATE SET v = EXCLUDED.v RETURNING v::text`},
+	{"no-column-list-state", `SELECT coalesce(v::text, 'null') FROM {p}pairs WHERE tenant = 'd' ORDER BY id`},
 }
 
 var engineParityCoreScript = []engineParityStatement{

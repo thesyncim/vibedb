@@ -61,6 +61,53 @@ func ParseStatement(src string) (*Statement, error) {
 	return dst, nil
 }
 
+// WriteTarget returns the table an INSERT, UPDATE or DELETE writes to. It
+// reads no further than the name, so it needs no catalog: a statement whose
+// VALUES follow the declared column order parses only with one.
+func WriteTarget(src string) (string, error) {
+	var p Parser
+	if err := validateStatementText(src, nil); err != nil {
+		return "", err
+	}
+	p.reset(src)
+	if p.atKeyword(kwWith) {
+		// The write follows the common table expressions, outside every
+		// parenthesis.
+	scan:
+		for depth := 0; ; p.advance() {
+			switch p.tok.kind {
+			case tokLParen:
+				depth++
+			case tokRParen:
+				depth--
+			case tokEOF:
+				return "", p.errHere("expected INSERT, UPDATE or DELETE")
+			}
+			if depth == 0 && (p.atKeyword(kwInsert) || p.atKeyword(kwUpdate) || p.atKeyword(kwDelete)) {
+				break scan
+			}
+		}
+	}
+	var err error
+	switch {
+	case p.atKeyword(kwInsert):
+		p.advance()
+		err = p.expectKeyword(kwInto, "INTO after INSERT")
+	case p.atKeyword(kwUpdate):
+		p.advance()
+	case p.atKeyword(kwDelete):
+		p.advance()
+		err = p.expectKeyword(kwFrom, "FROM after DELETE")
+	default:
+		return "", p.errHere("expected INSERT, UPDATE or DELETE")
+	}
+	if err != nil {
+		return "", err
+	}
+	name, _, err := p.parseTableName()
+	return name, err
+}
+
 // KindOf reports which sort of statement src begins with, without parsing it.
 //
 // It lexes exactly one token and allocates nothing, which is what makes it
@@ -1266,10 +1313,12 @@ func (p *Parser) parseInsertRow(first bool) (InsertRow, error) {
 		return row, p.errHere("expected '(' to open a VALUES row")
 	}
 	p.advance()
+	inferred := false
 	if first && len(p.ins.Columns) == 0 && p.binding.catalog != nil {
 		if err := p.bindInsertColumns(); err != nil {
 			return row, err
 		}
+		inferred = len(p.ins.Columns) != 0
 	}
 	if len(p.ins.Columns) != 0 {
 		// Values are retained by the parsed row, so they must come from the
@@ -1278,6 +1327,17 @@ func (p *Parser) parseInsertRow(first bool) (InsertRow, error) {
 		values := p.ops.allocDirty(len(p.ins.Columns))
 		for i := range p.ins.Columns {
 			if i != 0 {
+				if inferred && p.tok.kind == tokRParen {
+					// Without a column list the first row may stop early. The
+					// remaining columns take their defaults, and every later
+					// row must have the same length.
+					p.ins.Columns = p.ins.Columns[:i]
+					values = values[:i:i]
+					if row.Exprs != nil {
+						row.Exprs = row.Exprs[:i:i]
+					}
+					break
+				}
 				if p.tok.kind != tokComma {
 					return row, p.errfHere("the VALUES row has %d value(s), but the column list has %d", i, len(p.ins.Columns))
 				}

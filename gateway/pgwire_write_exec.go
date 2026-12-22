@@ -432,7 +432,7 @@ func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *Distrib
 	if w.text == "" || w.text != text || w.generation != snap.Generation() || w.stmt.ClockBound {
 		w.text = ""
 		w.stmt = sqlast.Statement{}
-		if err := w.parser.ParseStatement(&w.stmt, text); err != nil {
+		if err := s.bindStatement(ctx, &w.parser, &w.stmt, text, nil); err != nil {
 			return driver.Result{}, nil, err
 		}
 		var err error
