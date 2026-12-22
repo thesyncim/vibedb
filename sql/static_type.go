@@ -36,6 +36,8 @@ const (
 	SQLTypeInterval
 	SQLTypeUUID
 	SQLTypeBytea
+	SQLTypeJSON
+	SQLTypeJSONB
 )
 
 // HasExtremes reports whether PostgreSQL 16 defines min and max over the
@@ -95,6 +97,10 @@ func (t SQLType) String() string {
 		return "uuid"
 	case SQLTypeBytea:
 		return "bytea"
+	case SQLTypeJSON:
+		return "json"
+	case SQLTypeJSONB:
+		return "jsonb"
 	default:
 		return "unknown"
 	}

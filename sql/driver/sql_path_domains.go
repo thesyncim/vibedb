@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
@@ -364,6 +365,12 @@ func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
 		return sqlast.SQLTypeUUID
 	case typedBytea:
 		return sqlast.SQLTypeBytea
+	}
+	switch {
+	case strings.EqualFold(sqlType, "JSONB"):
+		return sqlast.SQLTypeJSONB
+	case strings.EqualFold(sqlType, "JSON"):
+		return sqlast.SQLTypeJSON
 	}
 	return sqlast.SQLTypeUnknown
 }

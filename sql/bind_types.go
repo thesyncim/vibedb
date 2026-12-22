@@ -199,6 +199,10 @@ func (b *typeBinder) statement(s *SelectStmt) {
 	for i := range s.From {
 		if on := s.From[i].On; on != nil {
 			b.predicate(s, on.Expr)
+			for _, key := range on.Keys {
+				b.path(s, key.Left)
+				b.path(s, key.Right)
+			}
 		}
 	}
 	b.predicate(s, s.Where)
