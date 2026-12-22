@@ -97,6 +97,10 @@ type ColumnBlockWorkspace struct {
 	unpacked []int64
 	codes    []int64
 	dictInts []int64
+
+	// The rows being delivered: visited rows from first of leaf.
+	leaf           *CompactPrimaryStripeView
+	first, visited int
 }
 
 type columnBlockScratch struct {
@@ -170,8 +174,18 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 	return n
 }
 
+// AppendKey appends the primary key of row i of the rows being delivered. It
+// works only inside VisitColumnBlocks' callbacks, and reports false elsewhere.
+func (w *ColumnBlockWorkspace) AppendKey(dst []byte, i int) ([]byte, bool) {
+	if i < 0 || i >= w.visited {
+		return dst, false
+	}
+	return w.leaf.AppendKey(dst, w.first+i)
+}
+
 // Release drops every page reference the workspace holds.
 func (w *ColumnBlockWorkspace) Release() {
+	w.leaf, w.visited = nil, 0
 	clear(w.sources[:cap(w.sources)])
 	clear(w.views[:cap(w.views)])
 	clear(w.blocks[:cap(w.blocks)])
@@ -280,25 +294,31 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 				stop = min(stop, c.row+chunk)
 			}
 			if n := stop - c.row; n > 0 && w.load(&c.leaf, f.resolvers, c.row, stop) {
+				w.leaf, w.first, w.visited = &c.leaf, c.row, n
 				if err = visit(n, w.blocks); err != nil {
+					w.leaf, w.visited = nil, 0
 					return scanned, native, err
 				}
+				w.leaf, w.visited = nil, 0
 				native += n
 				scanned += n
 				c.row = stop
 				continue
 			}
 			for stop = max(stop, c.row+1); c.row < stop; c.row++ {
+				w.leaf, w.first, w.visited = &c.leaf, c.row, 1
 				if ref, overflow := c.leaf.OverflowRef(c.row); overflow {
 					err = row(nil, ref)
 				} else {
 					var ok bool
 					if c.spliceScratch, ok = c.leaf.AppendValue(c.spliceScratch[:0], c.row); !ok {
+						w.leaf, w.visited = nil, 0
 						c.Close()
 						return scanned, native, ErrCommonPrimaryLeafCorrupt
 					}
 					err = row(c.spliceScratch, PageRef{})
 				}
+				w.leaf, w.visited = nil, 0
 				if err != nil {
 					return scanned, native, err
 				}
@@ -324,6 +344,12 @@ func (w *ColumnBlockWorkspace) load(
 ) bool {
 	fields, shapes, rows := len(resolvers), leaf.shapeCount, end-start
 	if shapes == 0 {
+		return false
+	}
+	if leaf.hasUnion {
+		if shapes == 1 && len(leaf.overflow) == 0 {
+			return w.loadUnion(leaf, resolvers, start, end)
+		}
 		return false
 	}
 	if shapes == 1 {

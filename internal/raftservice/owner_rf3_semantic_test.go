@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 type semanticRF3Owner struct {
@@ -258,7 +259,7 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 	if remote.Stats().Dials == 0 || servers[leader].Stats().SemanticDispatch == 0 {
 		t.Fatal("both transport paths were not exercised")
 	}
-	if retained == nil || string(shardservice.JSONRow(&retained.Rows, 0)[0].Bytes) != `"a"` || string(shardservice.JSONRow(&retained.Rows, 0)[1].Bytes) != `""` {
+	if retained == nil || string(shardtest.JSONRow(&retained.Rows, 0)[0].Bytes) != `"a"` || string(shardtest.JSONRow(&retained.Rows, 0)[1].Bytes) != `""` {
 		t.Fatalf("retained point result=%+v", retained)
 	}
 	for _, transport := range []gateway.ReplicatedCallRoundTripper{local, remote} {
@@ -300,7 +301,7 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 	if _, err := local.DoReplicatedCall(ctx, endpoint, &call); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(shardservice.JSONRow(&retained.Rows, 0)[1].Bytes, []byte(`""`)) {
+	if !bytes.Equal(shardtest.JSONRow(&retained.Rows, 0)[1].Bytes, []byte(`""`)) {
 		t.Fatal("retained local result changed after owner reuse")
 	}
 	// Public and local services remain reachable while consensus peers are

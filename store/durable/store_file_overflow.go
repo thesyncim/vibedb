@@ -33,6 +33,12 @@ const (
 	maxRetainedOverflowCompressScratch = (1 << 20) + (64 << 10)
 )
 
+// ordinaryValueBytes is the row size that fixed arenas are provisioned for:
+// the journal's checkpoint cadence, the writers' scratch and the concurrent
+// writers' contexts. It limits no value. Scratch grows for a longer inline
+// row, and a concurrent writer hands one to the exclusive path.
+const ordinaryValueBytes = 512
+
 // primaryOverflowValueIsInline reports whether a value of this length fits the
 // table's inline leaf budget and so never takes the overflow path.
 func (c *Table) primaryOverflowValueIsInline(length int) bool {

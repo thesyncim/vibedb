@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 // followerLegMode selects how the fake follower answers a ReadFollower leg.
@@ -269,7 +270,7 @@ func TestReplicatedFollowerReadTwoLegs(t *testing.T) {
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	req := followerReadTestRequest(client.route)
 	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
-	if err != nil || result == nil || result.Rows.Len() != 1 || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
+	if err != nil || result == nil || result.Rows.Len() != 1 || string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -302,7 +303,7 @@ func TestReplicatedFollowerReadFallsBackToLeader(t *testing.T) {
 			defer cancel()
 			result, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
 			// A follower-lag condition is never surfaced while a leader answers.
-			if err != nil || result == nil || result.Rows.Len() != 1 || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"leader"` {
+			if err != nil || result == nil || result.Rows.Len() != 1 || string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != `"leader"` {
 				t.Fatalf("result=%+v err=%v, want the leader's read", result, err)
 			}
 			client.mu.Lock()
@@ -377,7 +378,7 @@ func TestReplicatedFollowerReadRetriesMovedFollowerTermWithSameFloor(t *testing.
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	client.mode = followerTermMovesOnce
 	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-	if err != nil || result == nil || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
+	if err != nil || result == nil || string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -396,7 +397,7 @@ func TestReplicatedFollowerReadBarrierFailureMapping(t *testing.T) {
 		executor, client := newFollowerReadTestExecutor(t, time.Second)
 		client.barrierMovesLeader = 3
 		result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-		if err != nil || result == nil || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
+		if err != nil || result == nil || string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
 		client.mu.Lock()
@@ -521,7 +522,7 @@ func TestExecutorReadFollowerProfileThroughQuery(t *testing.T) {
 		client.barriers, client.barrierGroups, client.queries = nil, nil, nil
 		client.mu.Unlock()
 		result, err := executor.Query(ctx, Query{SQL: test.sql, Class: ClassBatch})
-		if err != nil || result.Rows.Len() != 1 || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
+		if err != nil || result.Rows.Len() != 1 || string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 			t.Fatalf("%s: result=%+v err=%v", test.sql, result, err)
 		}
 		client.mu.Lock()

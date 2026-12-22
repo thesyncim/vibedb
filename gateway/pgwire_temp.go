@@ -5,17 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // --- Session-scoped temporary table lifecycle hooks on postgresSession -------
@@ -504,6 +507,8 @@ type gatewayHybridSelectStatement struct {
 	paramTypes []driver.ParamType
 	// columnTypes is as in postgresStatement.
 	columnTypes []sqlast.SQLType
+	named       []query.NamedSnapshot
+	permScratch []byte
 	closed      bool
 }
 
@@ -695,38 +700,28 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 	}
 
 	started := time.Now()
-	var hybridDB store.Database
+	named := p.named[:0]
 	for _, tempRef := range p.tempRefs {
-		docs, ok := s.tempSession.TempTableDocs(tempRef)
+		snap, ok, snapErr := s.tempSession.TempTableSnapshot(ctx, tempRef)
+		if snapErr != nil {
+			return snapErr
+		}
 		if !ok {
 			return fmt.Errorf("%w: %q", driver.ErrTableNotFound, tempRef)
 		}
-		col, cErr := hybridDB.CreateTable(tempRef, store.Options{})
-		if cErr != nil {
-			return cErr
-		}
-		for i, doc := range docs {
-			if _, putErr := col.Put(fmt.Sprintf("__t_%020d", i+1), doc); putErr != nil {
-				return putErr
-			}
-		}
+		named = append(named, query.NamedSnapshot{Name: tempRef, Snapshot: snap})
 	}
 
 	for _, permRef := range p.permRefs {
-		docs, fetchErr := s.fetchPermanentTableDocs(ctx, permRef)
+		var snap store.Snapshot
+		var fetchErr error
+		snap, p.permScratch, fetchErr = s.buildPermanentTableSnapshotInto(ctx, permRef, p.permScratch)
 		if fetchErr != nil {
 			return fetchErr
 		}
-		col, cErr := hybridDB.CreateTable(permRef, store.Options{})
-		if cErr != nil {
-			return cErr
-		}
-		for i, doc := range docs {
-			if _, putErr := col.Put(fmt.Sprintf("__p_%020d", i+1), doc); putErr != nil {
-				return putErr
-			}
-		}
+		named = append(named, query.NamedSnapshot{Name: permRef, Snapshot: snap})
 	}
+	p.named = named
 
 	driving := p.compiled.Table()
 	if driving == "" {
@@ -747,7 +742,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
 	}}
-	cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(hybridDB.Snapshot(), driving), args)
+	cursor, runErr := p.compiled.RunInto(exec, query.FromNamedSnapshots(named, driving), args)
 	if runErr != nil {
 		exec.Release()
 		return runErr
@@ -777,109 +772,111 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 	return nil
 }
 
-// fetchPermanentTableDocs reads every visible JSON document of a permanent RF3
-// cluster table, respecting any active interactive DistributedTxSession
-// snapshot/write-set or the session's standalone read profile.
-func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName string) ([][]byte, error) {
-	scanSQL := `SELECT "$doc" FROM ` + quoteSQLIdentifier(tableName)
-	var docs [][]byte
+func admitHybridDocBytes(totalBytes *int64, budget int64, docLen int) error {
+	if budget > 0 {
+		*totalBytes += int64(docLen) + 64
+		if *totalBytes > budget {
+			return &query.IntermediateBudgetError{
+				Resource: "hybrid cluster temporary table join materialization",
+				Bytes:    *totalBytes,
+				Limit:    budget,
+			}
+		}
+	}
+	return nil
+}
+
+// buildPermanentTableSnapshotInto streams every visible document of a permanent
+// RF3 cluster table directly into an immutable heap snapshot via store.Builder,
+// reusing scratch across calls. Interactive and read-only paths scan shards in
+// parallel through the tableaccess contract without re-parsing SQL.
+func (s *postgresSession) buildPermanentTableSnapshotInto(ctx context.Context, tableName string, scratch []byte) (store.Snapshot, []byte, error) {
+	builder, err := store.NewBuilder(store.Options{})
+	if err != nil {
+		return store.Snapshot{}, scratch, err
+	}
 	var totalBytes int64
 	budget := s.intermediate
 	if budget == 0 {
 		budget = query.DefaultIntermediateBytes
 	}
-	admit := func(doc []byte) error {
-		if budget > 0 {
-			totalBytes += int64(len(doc)) + 64
-			if totalBytes > budget {
-				return &query.IntermediateBudgetError{
-					Resource: "hybrid cluster temporary table join materialization",
-					Bytes:    totalBytes,
-					Limit:    budget,
-				}
-			}
-		}
-		return nil
-	}
 
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
-		var parser sqlast.Parser
-		var parsed sqlast.Statement
-		if err := parser.ParseStatement(&parsed, scanSQL); err != nil {
-			return nil, err
+		if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+			return store.Snapshot{}, scratch, ErrNoCatalog
 		}
-		compiled, err := query.PrepareParsedStatement(scanSQL, parsed.Select)
-		if err != nil {
-			return nil, err
+		catalogSnap := s.backend.Executor.catalog.Current()
+		if catalogSnap == nil {
+			return store.Snapshot{}, scratch, ErrNoCatalog
 		}
-		defer compiled.Release()
-
 		dtx := s.distTx
-		ephemeral := false
 		if dtx == nil {
 			var beginErr error
 			dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
 			if beginErr != nil {
-				return nil, beginErr
+				return store.Snapshot{}, scratch, beginErr
 			}
-			ephemeral = true
+			defer func() { _ = dtx.Rollback(ctx) }()
 		}
-		execOpts := query.ExecOptions{
-			Clock:             s.clock.current,
-			Cancel:            s.flag,
-			Memory:            s.statementMemory(),
-			ResultRows:        s.rows,
-			ResultBytes:       s.bytes,
-			IntermediateBytes: s.intermediate,
-			SpillBytes:        s.tempFileLimit,
-			Sequences:         s.sequenceSession(),
-			Extensions:        s.queryExtensions(),
+		token := dtx.txn.EnterStatement()
+		defer endDistributedStatement(ctx, dtx.txn, token)
+		scanErr := dtx.scanTable(ctx, catalogSnap, tableName, nil, func(_ uint64, _ int, b *tableaccess.RowBatch) error {
+			for i := range b.Len() {
+				doc := b.Doc(i)
+				if err := admitHybridDocBytes(&totalBytes, budget, len(doc)); err != nil {
+					return err
+				}
+				if err := builder.Append(byteview.String(b.Key(i)), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if scanErr != nil {
+			return store.Snapshot{}, scratch, scanErr
 		}
-		cur, release, qErr := dtx.QueryPrepared(ctx, compiled, parsed.Select, nil, execOpts)
-		if ephemeral {
-			_ = dtx.Rollback(ctx)
-		}
+	} else {
+		scanSQL := `SELECT "$doc" FROM ` + quoteSQLIdentifier(tableName)
+		res, qErr := s.backend.Executor.queryForMutation(ctx, Query{
+			SQL:   scanSQL,
+			Class: ClassBatch,
+		})
 		if qErr != nil {
-			return nil, qErr
+			return store.Snapshot{}, scratch, postgresReadFailure(ctx, qErr)
 		}
-		if release != nil {
-			defer func() { _ = release() }()
-		}
-		for cur.Next() {
-			cell := cur.Cell(0)
-			if cell.IsNull() {
-				continue
+		if res.Rows.Columns() != 0 {
+			var keyBuf [24]byte
+			var rowIdx uint64
+			for _, cell := range res.Rows.Column(0) {
+				if cell.IsNull() {
+					continue
+				}
+				scratch = cell.AppendJSON(scratch[:0])
+				if err := admitHybridDocBytes(&totalBytes, budget, len(scratch)); err != nil {
+					return store.Snapshot{}, scratch, err
+				}
+				rowIdx++
+				key := byteview.String(strconv.AppendUint(keyBuf[:0], rowIdx, 10))
+				if err := builder.Append(key, scratch); err != nil {
+					return store.Snapshot{}, scratch, err
+				}
 			}
-			raw := append([]byte(nil), cell.JSON()...)
-			if err := admit(raw); err != nil {
-				return nil, err
-			}
-			docs = append(docs, raw)
 		}
-		return docs, nil
 	}
-
-	res, err := s.backend.Executor.queryForMutation(ctx, Query{
-		SQL:   scanSQL,
-		Class: ClassBatch,
-	})
+	if builder.Len() == 0 {
+		tbl, err := store.New(store.Options{})
+		if err != nil {
+			return store.Snapshot{}, scratch, err
+		}
+		snap, err := tbl.Snapshot()
+		return snap, scratch, err
+	}
+	tbl, err := builder.Build()
 	if err != nil {
-		return nil, postgresReadFailure(ctx, err)
+		return store.Snapshot{}, scratch, err
 	}
-	if res.Rows.Columns() == 0 {
-		return docs, nil
-	}
-	for _, cell := range res.Rows.Column(0) {
-		if cell.IsNull() {
-			continue
-		}
-		raw := cell.AppendJSON(nil)
-		if err := admit(raw); err != nil {
-			return nil, err
-		}
-		docs = append(docs, raw)
-	}
-	return docs, nil
+	snap, err := tbl.Snapshot()
+	return snap, scratch, err
 }
 
 // --- 3. Hybrid INSERT INTO perm SELECT ... FROM temp (Staging ETL) -----------
@@ -896,6 +893,8 @@ type gatewayHybridInsertStatement struct {
 	returningClause  string
 	returningStmt    *query.Statement
 	params           int
+	argScratch       []any
+	sqlScratch       []byte
 	closed           bool
 }
 
@@ -1075,24 +1074,15 @@ func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retR
 		return driver.Result{}, fmt.Errorf("gateway: INSERT column count (%d) does not match SELECT column count (%d)", len(p.insertColumns), ncols)
 	}
 	wholeDoc := len(p.insertColumns) == 0 && ncols == 1 && srcCols[0] == sqlast.DocumentColumn
-	var collected [][]any
-	for srcRows.Next() {
-		row := make([]any, ncols)
-		for ci := 0; ci < ncols; ci++ {
-			val, err := queryCellToDriverArg(srcRows.Cell(ci), wholeDoc)
-			if err != nil {
-				_ = srcRows.Close()
-				return driver.Result{}, err
-			}
-			row[ci] = val
-		}
-		collected = append(collected, row)
-	}
-	if err := srcRows.Close(); err != nil {
+	var numRows int
+	var err error
+	numRows, p.argScratch, err = collectHybridQueryArgsInto(p.argScratch[:0], &srcRows, ncols, wholeDoc)
+	if err != nil {
 		return driver.Result{}, err
 	}
+	flatArgs := p.argScratch
 
-	if len(collected) == 0 {
+	if numRows == 0 {
 		if retRows != nil {
 			empty := &query.Result{Columns: make([]query.ResultColumn, len(p.returningStmt.Columns()))}
 			for i, col := range p.returningStmt.Columns() {
@@ -1109,48 +1099,9 @@ func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retR
 		return driver.Result{RowsAffected: 0}, nil
 	}
 
-	// Build parameterized INSERT INTO target [(cols...)] VALUES (...), ...
-	var sb strings.Builder
-	sb.WriteString("INSERT INTO ")
-	sb.WriteString(formatGatewayTableRef(p.targetTable))
-	if len(p.insertColumns) > 0 {
-		sb.WriteString(" (")
-		for i, col := range p.insertColumns {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString(quoteSQLIdentifier(col))
-		}
-		sb.WriteByte(')')
-	}
-	sb.WriteString(" VALUES ")
-	flatArgs := make([]any, 0, len(collected)*ncols)
-	for ri, row := range collected {
-		if ri > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteByte('(')
-		for ci := range row {
-			if ci > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteByte('?')
-			flatArgs = append(flatArgs, row[ci])
-		}
-		sb.WriteByte(')')
-	}
-	if p.onConflictClause != "" {
-		sb.WriteByte(' ')
-		sb.WriteString(p.onConflictClause)
-	}
-	if p.returningClause != "" {
-		sb.WriteByte(' ')
-		sb.WriteString(p.returningClause)
-	}
-
-	builtSQL := sb.String()
+	p.sqlScratch = appendParameterizedInsertSQL(p.sqlScratch[:0], p.targetTable, p.insertColumns, numRows, ncols, p.onConflictClause, p.returningClause)
+	builtSQL := byteview.String(p.sqlScratch)
 	var targetStmt pgwire.BackendStatement
-	var err error
 	if p.targetIsTemp {
 		targetStmt, err = s.prepareDirectTemp(ctx, builtSQL, nil)
 	} else {
@@ -1165,7 +1116,7 @@ func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retR
 		if err := targetStmt.QueryInto(ctx, flatArgs, retRows); err != nil {
 			return driver.Result{}, err
 		}
-		return driver.Result{RowsAffected: int64(len(collected))}, nil
+		return driver.Result{RowsAffected: int64(numRows)}, nil
 	}
 	return targetStmt.Exec(ctx, flatArgs)
 }
@@ -1177,6 +1128,8 @@ type gatewayHybridTempCTASStatement struct {
 	ct         *sqlast.CreateTableStmt
 	sourceStmt pgwire.BackendStatement
 	params     int
+	argScratch []any
+	sqlScratch []byte
 	closed     bool
 }
 
@@ -1272,22 +1225,12 @@ func (p *gatewayHybridTempCTASStatement) Exec(ctx context.Context, args []any) (
 		return driver.Result{}, errors.New("gateway: CREATE TEMP TABLE AS SELECT produced no columns")
 	}
 	wholeDoc := len(cols) == 1 && cols[0] == sqlast.DocumentColumn
-	var collected [][]any
-	for srcRows.Next() {
-		row := make([]any, len(cols))
-		for ci := range cols {
-			val, vErr := queryCellToDriverArg(srcRows.Cell(ci), wholeDoc)
-			if vErr != nil {
-				_ = srcRows.Close()
-				return driver.Result{}, vErr
-			}
-			row[ci] = val
-		}
-		collected = append(collected, row)
-	}
-	if err := srcRows.Close(); err != nil {
+	var numRows int
+	numRows, p.argScratch, err = collectHybridQueryArgsInto(p.argScratch[:0], &srcRows, len(cols), wholeDoc)
+	if err != nil {
 		return driver.Result{}, err
 	}
+	flatArgs := p.argScratch
 
 	// Build CREATE TEMP TABLE statement. If autocommit & ON COMMIT DROP,
 	// apply directly (no rows survive anyway).
@@ -1324,46 +1267,97 @@ func (p *gatewayHybridTempCTASStatement) Exec(ctx context.Context, args []any) (
 	}
 	s.invalidateCachesOnTempChange()
 
-	if len(collected) == 0 || !ts.HasTempTable(p.ct.Table) {
-		return driver.Result{RowsAffected: int64(len(collected))}, nil
+	if numRows == 0 || !ts.HasTempTable(p.ct.Table) {
+		return driver.Result{RowsAffected: int64(numRows)}, nil
 	}
 
-	var insSB strings.Builder
-	insSB.WriteString("INSERT INTO ")
-	insSB.WriteString(quoteSQLIdentifier(p.ct.Table))
+	var insCols []string
 	if !wholeDoc {
-		insSB.WriteString(" (")
-		for i, col := range cols {
-			if i > 0 {
-				insSB.WriteString(", ")
-			}
-			insSB.WriteString(quoteSQLIdentifier(col))
-		}
-		insSB.WriteByte(')')
+		insCols = cols
 	}
-	insSB.WriteString(" VALUES ")
-	flatArgs := make([]any, 0, len(collected)*len(cols))
-	for ri, row := range collected {
-		if ri > 0 {
-			insSB.WriteString(", ")
-		}
-		insSB.WriteByte('(')
-		for ci := range row {
-			if ci > 0 {
-				insSB.WriteString(", ")
-			}
-			insSB.WriteByte('?')
-			flatArgs = append(flatArgs, row[ci])
-		}
-		insSB.WriteByte(')')
-	}
-	insPrep, err := ts.Prepare(ctx, insSB.String())
+	p.sqlScratch = appendParameterizedInsertSQL(p.sqlScratch[:0], p.ct.Table, insCols, numRows, len(cols), "", "")
+	insPrep, err := ts.Prepare(ctx, byteview.String(p.sqlScratch))
 	if err != nil {
 		return driver.Result{}, err
 	}
 	res, err := insPrep.Exec(ctx, flatArgs)
 	_ = insPrep.Close()
 	return res, err
+}
+
+func collectHybridQueryArgsInto(dst []any, rows *pgwire.BackendRows, ncols int, wholeDoc bool) (int, []any, error) {
+	flat := dst[:0]
+	count := 0
+	for rows.Next() {
+		for ci := 0; ci < ncols; ci++ {
+			val, err := queryCellToDriverArg(rows.Cell(ci), wholeDoc)
+			if err != nil {
+				_ = rows.Close()
+				return 0, flat, err
+			}
+			flat = append(flat, val)
+		}
+		count++
+	}
+	if err := rows.Close(); err != nil {
+		return 0, flat, err
+	}
+	return count, flat, nil
+}
+
+func appendParameterizedInsertSQL(dst []byte, targetTable string, cols []string, numRows, ncols int, onConflict, returning string) []byte {
+	dst = append(dst[:0], "INSERT INTO "...)
+	if strings.HasPrefix(targetTable, "pg_temp.") {
+		dst = append(dst, "pg_temp."...)
+		dst = appendQuotedSQLIdentifier(dst, strings.TrimPrefix(targetTable, "pg_temp."))
+	} else {
+		dst = appendQuotedSQLIdentifier(dst, targetTable)
+	}
+	if len(cols) > 0 {
+		dst = append(dst, " ("...)
+		for i, col := range cols {
+			if i > 0 {
+				dst = append(dst, ", "...)
+			}
+			dst = appendQuotedSQLIdentifier(dst, col)
+		}
+		dst = append(dst, ')')
+	}
+	dst = append(dst, " VALUES "...)
+	for ri := 0; ri < numRows; ri++ {
+		if ri > 0 {
+			dst = append(dst, ", "...)
+		}
+		dst = append(dst, '(')
+		for ci := 0; ci < ncols; ci++ {
+			if ci > 0 {
+				dst = append(dst, ", "...)
+			}
+			dst = append(dst, '?')
+		}
+		dst = append(dst, ')')
+	}
+	if onConflict != "" {
+		dst = append(dst, ' ')
+		dst = append(dst, onConflict...)
+	}
+	if returning != "" {
+		dst = append(dst, ' ')
+		dst = append(dst, returning...)
+	}
+	return dst
+}
+
+func appendQuotedSQLIdentifier(dst []byte, name string) []byte {
+	dst = append(dst, '"')
+	for i := 0; i < len(name); i++ {
+		if name[i] == '"' {
+			dst = append(dst, '"', '"')
+		} else {
+			dst = append(dst, name[i])
+		}
+	}
+	return append(dst, '"')
 }
 
 func formatGatewayTableRef(name string) string {

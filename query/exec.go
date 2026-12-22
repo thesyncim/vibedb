@@ -550,7 +550,20 @@ func (q *Query) runIntoCorrelations(
 	return q.runInto(e, src, values, nil)
 }
 
-func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *AggregatePages) (err error) {
+func (q *Query) runIntoTableBatches(
+	e *Exec,
+	src Source,
+	tb *tableBatchPlan,
+	values []scalar,
+) error {
+	return q.runIntoWithTableBatch(e, src, values, nil, tb)
+}
+
+func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *AggregatePages) error {
+	return q.runIntoWithTableBatch(e, src, correlations, pages, nil)
+}
+
+func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar, pages *AggregatePages, tb *tableBatchPlan) (err error) {
 	if e == nil {
 		return fmt.Errorf("query: RunInto requires a non-nil Exec")
 	}
@@ -619,7 +632,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 	}
 	e.Workspace.heapWorkParent = nil
 	switch src.kind {
-	case sourceSegment, sourceValidatedRaw, sourceHeapSnapshot, sourceDatabase, sourceRelationSpool:
+	case sourceSegment, sourceValidatedRaw, sourceHeapSnapshot, sourceDatabase, sourceRelationSpool, sourceTableBatches:
 		memoryBytes, limitErr := normalizeHeapMemoryBytes(e.Options)
 		if limitErr != nil {
 			return limitErr
@@ -694,6 +707,15 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 			e.Stats.JoinProbes += spool.joinStats.probes
 		}
 		return err
+	case sourceTableBatches:
+		if tb == nil {
+			return errTableBatch
+		}
+		if err := rejectJoins(p, "FromTableBatches"); err != nil {
+			return err
+		}
+		e.Stats = ExecStats{}
+		return p.runTableBatchesInto(&e.Result, *(*[]TableBatch)(src.payload), tb, &e.Workspace)
 	case sourceHeapSnapshot:
 		if err := rejectJoins(p, "FromSnapshot"); err != nil {
 			return err

@@ -38,6 +38,7 @@ type compactPrimaryBuildScratch struct {
 	shapeRaw     []bool
 	rawDocs      []byte
 	rawEnds      []uint32
+	union        compactPrimaryUnionScratch
 }
 
 type compactPrimaryReplacementPatch struct {
@@ -542,6 +543,13 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		payload[11] |= compactPrimaryHasStamps
 	}
 	scratch.payload = payload
+	if !builder.opaqueValues && shapeCount > 1 {
+		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload); uErr != nil {
+			return nil, uErr
+		} else if used {
+			return unionPayload, nil
+		}
+	}
 	return payload, nil
 }
 
@@ -762,7 +770,7 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 	out = scratch[:0]
 	// The certificate covers only the value. A stamped stripe's new stamp
 	// travels in the replacement and is patched with the stamp section.
-	if v == nil || len(key) == 0 || !canonical.valid ||
+	if v == nil || v.hasUnion || len(key) == 0 || !canonical.valid ||
 		len(canonical.canonical) == 0 {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
@@ -885,7 +893,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	// A stamped stripe re-encodes only its trailing stamp section from the
 	// replacements' stamps; every other section is patched as for an
 	// unstamped stripe.
-	if v == nil || builder == nil || len(v.page) == 0 ||
+	if v == nil || builder == nil || v.hasUnion || len(v.page) == 0 ||
 		len(dst) < len(v.page) || len(replacements) == 0 ||
 		generation <= v.header.Generation || generation >= uint64(1)<<48 ||
 		commonPrimaryLeafOverlaps(dst[:len(v.page)], v.page) {
@@ -1415,6 +1423,7 @@ type CompactPrimaryStripeView struct {
 	summaryCount int
 	stamps       compactPrimaryStampView
 	stamped      bool
+	hasUnion     bool
 	stampBytes   int
 }
 
@@ -1608,7 +1617,8 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	flags := payload[11]
 	hasOverflow := flags&compactPrimaryHasOverflow != 0
 	hasStamps := flags&compactPrimaryHasStamps != 0
-	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps) != 0 ||
+	hasUnion := flags&compactPrimaryHasUnion != 0
+	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion) != 0 ||
 		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
 		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
 		shapeCount > rows ||
@@ -1718,7 +1728,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 		shapeCodes: shapeCodes, rankTable: rankTable,
 		shapeDir: shapeDir, shapeData: shapeData, shapeStart: cursor,
 		summaryRaw: summaryRaw, summaryCount: summaryCount,
-		stamps: stamps, stamped: hasStamps, stampBytes: stampBytes,
+		stamps: stamps, stamped: hasStamps, hasUnion: hasUnion, stampBytes: stampBytes,
 	}
 	if validate {
 		if err := v.validate(bounds, validateOverflowBounds); err != nil {
@@ -1800,10 +1810,19 @@ func (v *CompactPrimaryStripeView) validate(
 		shapeRows[shape]++
 	}
 	previous := uint32(0)
+	anyUnion := false
 	for shape := 0; shape < v.shapeCount; shape++ {
 		end := binary.LittleEndian.Uint32(v.shapeDir[shape*4:])
 		if end <= previous || uint64(end) > uint64(len(v.shapeData)) {
 			return corrupt("shape directory")
+		}
+		if v.isUnionShape(shape) {
+			anyUnion = true
+			if err := v.validateUnionShape(shape, shapeRows[shape]); err != nil {
+				return err
+			}
+			previous = end
+			continue
 		}
 		entry, ok := v.shapeEntry(shape)
 		if !ok || entry.rows != shapeRows[shape] {
@@ -1821,6 +1840,9 @@ func (v *CompactPrimaryStripeView) validate(
 			return corrupt("shape stream length")
 		}
 		previous = end
+	}
+	if anyUnion != v.hasUnion {
+		return corrupt("union header flag")
 	}
 	if int(previous) != len(v.shapeData) {
 		return corrupt("shape section length")
@@ -2135,10 +2157,17 @@ func (v *CompactPrimaryStripeView) AppendValue(dst []byte, row int) ([]byte, boo
 		return dst, false
 	}
 	if v.shapeCount == 1 && len(v.overflow) == 0 {
+		if v.hasUnion {
+			return v.appendValueUnion(dst, 0, row)
+		}
 		return v.appendValueSingleShape(dst, row)
 	}
 	shape := v.rowShape(row)
-	return v.appendValueOrdinal(dst, row, shape, v.shapeOrdinal(row, shape))
+	ordinal := v.shapeOrdinal(row, shape)
+	if v.hasUnion && v.isUnionShape(shape) {
+		return v.appendValueUnion(dst, shape, ordinal)
+	}
+	return v.appendValueOrdinal(dst, row, shape, ordinal)
 }
 
 // appendValueSingleShape renders a shape-identical row without carrying a
@@ -2193,6 +2222,9 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 	shape := v.rowShape(row)
 	if shape < 0 || shape >= v.shapeCount {
 		return 0, false
+	}
+	if v.hasUnion && v.isUnionShape(shape) {
+		return v.valueLengthUnion(shape, v.shapeOrdinal(row, shape))
 	}
 	entry, ok := v.shapeEntry(shape)
 	if !ok || entry.rows < 0 {
@@ -2249,6 +2281,9 @@ func (v *CompactPrimaryStripeView) appendValueOrdinal(
 	if v == nil || row < 0 || row >= v.rows || v.IsOverflow(row) ||
 		shape < 0 || shape >= v.shapeCount {
 		return dst, false
+	}
+	if v.hasUnion && v.isUnionShape(shape) {
+		return v.appendValueUnion(dst, shape, ordinal)
 	}
 	entry, ok := v.shapeEntry(shape)
 	if !ok || ordinal < 0 || ordinal >= entry.rows {
@@ -2537,7 +2572,7 @@ func (v *CompactPrimaryStripeView) CountDictionaryHoleEqual(
 	holes []int,
 	needle []byte,
 ) (matched int, ok bool) {
-	if v == nil || len(v.overflow) != 0 || len(holes) != v.shapeCount {
+	if v == nil || v.hasUnion || len(v.overflow) != 0 || len(holes) != v.shapeCount {
 		return 0, false
 	}
 	for shape, hole := range holes {
@@ -2575,7 +2610,7 @@ func (v *CompactPrimaryStripeView) CountResolvedDictionaryEqual(
 	resolver *UnifiedHoleResolver,
 	needle []byte,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2617,7 +2652,7 @@ func (v *CompactPrimaryStripeView) CountResolvedSpellingEqual(
 	resolver *UnifiedHoleResolver,
 	needle, scratch []byte,
 ) (matched int, out []byte, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, scratch, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2665,7 +2700,7 @@ func (v *CompactPrimaryStripeView) CountResolvedIntegerEqual(
 	resolver *UnifiedHoleResolver,
 	needle int64,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2727,7 +2762,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerOrdered(
 	op UnifiedIntegerOrder,
 	allowPrefix bool,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || !validUnifiedIntegerOrder(op) ||
+	if v == nil || v.hasUnion || resolver == nil || !validUnifiedIntegerOrder(op) ||
 		len(v.overflow) != 0 {
 		return 0, false
 	}
@@ -2786,7 +2821,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerInterval(
 	interval UnifiedIntegerInterval,
 	allowPrefix bool,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2837,7 +2872,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerInterval(
 func (v *CompactPrimaryStripeView) CountResolvedIntegerExtrema(
 	resolver *UnifiedHoleResolver,
 ) (result UnifiedIntegerExtremaResult, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return UnifiedIntegerExtremaResult{}, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2897,7 +2932,7 @@ func (v *CompactPrimaryStripeView) CountResolvedNumberEqual(
 	scratch []byte,
 	ids []uint64,
 ) (matched int, out []byte, outIDs []uint64, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, scratch, ids, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2984,7 +3019,7 @@ func (v *CompactPrimaryStripeView) ResolveHoles(
 	dst []int,
 	resolver *UnifiedHoleResolver,
 ) ([]int, bool) {
-	if v == nil || resolver == nil {
+	if v == nil || v.hasUnion || resolver == nil {
 		return dst, false
 	}
 	mark := len(dst)

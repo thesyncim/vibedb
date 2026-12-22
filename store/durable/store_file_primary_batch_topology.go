@@ -823,8 +823,8 @@ func primaryBatchTopologyRowWeight(row *storeio.CommonPrimaryLeafRecord) uint64 
 // balancePrimaryBatchTopologyCuts replaces the canonical cut set with the same
 // number of cuts placed at equal-weight quantiles of the union keys.
 //
-// The canonical fixed point cuts each range at the largest prefix that still
-// fits. That is the right density for append-shaped batches, whose later rows
+// The canonical fixed point cuts each range at a prefix that fills its leaf.
+// That is the right density for append-shaped batches, whose later rows
 // keep arriving beyond the last leaf. For any other batch it leaves the left
 // range at its hard cap, so the next key routed into it splits again: one
 // structural split, with its checkpoints and syncs, per insert. Equal-weight

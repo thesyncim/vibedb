@@ -31,6 +31,10 @@ var errPrimaryBatchExactCheckpointRequired = errors.New(
 // fill would rewrite compact primary leaves for the rest of a write burst.
 const primaryOrdinaryOverlayPressureRetries = 3
 
+// primaryWaitingRowsPerLeaf is how many changes a batch may bring to each leaf
+// and still wait in memory: half of what one leaf can have waiting.
+const primaryWaitingRowsPerLeaf = storeio.CommonPrimaryLeafWideSlots / 2
+
 // primarySlotGeometryMaintained reports whether the table keeps the
 // 256-slot leaf geometry mask probes address. Exact indexes have always
 // required it; tin indexes need the same stable slots for pruned candidate
@@ -616,7 +620,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 	c.batchOverlayFilledEmpty = c.batchOverlayFilledEmpty[:0]
 	c.batchOverlayPlanned = false
-	if len(batch.entries) > 32 && (conditional || !c.canSplitIndexedOverlay()) {
+	if len(batch.entries) > 32 && (conditional || primarySlotGeometryMaintained(state.root) && !c.canSplitIndexedOverlay()) {
 		skip, skipErr := c.primaryBatchShouldSkipInsertOverlay(state, batch)
 		if skipErr != nil {
 			return stagedPrimaryBatch{}, true, false, skipErr
@@ -630,6 +634,10 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	}
 	c.batchOverlayPlanned = true
 	if len(c.batchPrimaryLeaves) == 0 || len(c.batchPrimaryMutations) == 0 {
+		return stagedPrimaryBatch{}, false, false, nil
+	}
+	if !conditional && len(c.batchPrimaryMutations) > primaryWaitingRowsPerLeaf*len(c.batchPrimaryLeaves) {
+		// Each leaf gets enough rows to pay for its own rewrite.
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	allowDeletes := state.root.Options&storeio.StateOptionTinIndexes == 0
@@ -690,6 +698,26 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			return stagedPrimaryBatch{}, false, false, nil
 		}
 		occupied := overlay.pendingInsertSlots(leaf.resident.Bucket)
+		// Rows of a wide leaf have no slot of their own. A waiting row gets one
+		// that no other waiting row of the leaf has.
+		wide := stripe.Len() > storeio.CommonPrimaryLeafWideSlots
+		var chosen [4]uint64
+		waitingSlot := func(hash uint64) (uint8, bool) {
+			slot, ok := overlay.chooseLargeUnindexedSlotWithAdditional(leaf.resident.Bucket, hash, chosen)
+			if ok {
+				chosen[slot>>6] |= uint64(1) << uint(slot&63)
+			}
+			return slot, ok
+		}
+		// storedSlot is the slot of a stored row, unless an insert waiting on a
+		// full leaf already took it.
+		storedSlot := func(rank int, hash uint64) (uint8, bool) {
+			if wide {
+				return waitingSlot(hash)
+			}
+			slot, ok := stripe.PostingSlot(rank)
+			return slot, ok && occupied[slot>>6]&(uint64(1)<<uint(slot&63)) == 0
+		}
 		leafWasEmpty := stripe.Len()+pendingRows == 0
 		denseSlots := !conditional && c.canSplitIndexedOverlay()
 		filledEmpty := false
@@ -723,16 +751,12 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					oldLen = len(current)
 					oldRaw = current
 				case primaryUnifiedOverlayMissing:
-					if stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
-						lease.Release()
-						return stagedPrimaryBatch{}, false, false, nil
-					}
 					if _, overflow := stripe.OverflowRef(rank); overflow {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
 					}
 					var slotOK bool
-					stableSlot, slotOK = stripe.PostingSlot(rank)
+					stableSlot, slotOK = storedSlot(rank, mutation.resident.Hash)
 					if !slotOK {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
@@ -826,12 +850,15 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					if denseSlots {
 						start = uint64(stripe.Len() + pendingRows + leafInserts - 1)
 					}
-					stableSlot, slotOK = stripe.ChooseInsertSlotHashed(start, occupied)
+					if wide {
+						stableSlot, slotOK = waitingSlot(start)
+					} else if stableSlot, slotOK = stripe.ChooseInsertSlotHashed(start, occupied); slotOK {
+						occupied[stableSlot>>6] |= uint64(1) << uint(stableSlot&63)
+					}
 					if !slotOK {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
 					}
-					occupied[stableSlot>>6] |= uint64(1) << uint(stableSlot&63)
 					countDelta = 1
 					if leafWasEmpty {
 						filledEmpty = true
@@ -843,7 +870,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					return stagedPrimaryBatch{}, false, false, nil
 				}
 				var slotOK bool
-				stableSlot, slotOK = stripe.PostingSlot(rank)
+				stableSlot, slotOK = storedSlot(rank, mutation.resident.Hash)
 				if !slotOK {
 					lease.Release()
 					return stagedPrimaryBatch{}, false, false, nil
@@ -915,7 +942,8 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			lease.Release()
 			return stagedPrimaryBatch{}, false, false, nil
 		}
-		if stripe.EncodedPayloadBytes()+pendingRaw+rawDelta > maxPayload {
+		if stripe.EncodedPayloadBytes()+pendingRaw+rawDelta > maxPayload ||
+			stripe.Len()+pendingRows+leafRowDelta > storeio.CompactPrimaryStripeMaxRows {
 			// Uncompressed overlay reservation is not a topology signal.
 			// Decline to copy-on-write so compression can absorb the pending
 			// rows into the same leaf; split only if that image cannot encode.

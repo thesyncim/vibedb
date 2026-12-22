@@ -77,6 +77,8 @@ type UnifiedProjectionShapeWorkspace struct {
 	start       int
 	prepared    bool
 	unsupported bool
+	union       bool
+	raw         bool
 }
 
 // UnifiedProjectionStreamWorkspace is one caller-owned slot for a shape's
@@ -630,6 +632,9 @@ func prepareUnifiedProjectionShape(
 		len(streams) < len(resolvers) {
 		return false
 	}
+	if v.isUnionShape(shape) {
+		return v.prepareUnionProjectionShape(shape, resolvers, meta, streams, keyScratch)
+	}
 	entry, ok := v.shapeEntry(shape)
 	if !ok || entry.rows < 0 {
 		meta.unsupported = true
@@ -638,6 +643,26 @@ func prepareUnifiedProjectionShape(
 	meta.rows = entry.rows
 	meta.start = 0
 	meta.unsupported = false
+	meta.union = false
+	meta.raw = false
+	if entry.template.holes == 1 && len(entry.template.static) == 0 {
+		stream, ok := compactProjectionStreamAt(entry, 0, v.rows)
+		if !ok {
+			meta.unsupported = true
+			return false
+		}
+		meta.raw = true
+		for field := range resolvers {
+			if len(resolvers[field].segments) == 0 {
+				meta.unsupported = true
+				return false
+			}
+			streams[field].hole = 0
+			streams[field].view = stream
+			streams[field].state = compactProjectionSequentialState{next: -1}
+		}
+		return true
+	}
 	var skeleton [1024]byte
 	var tape [128]vibejson.IndexEntry
 	filled, index, ok := compactProjectionTemplateIndex(
@@ -940,6 +965,26 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 		valueScratch = valueScratch[:0]
 		for field := range resolvers {
 			stream := &streamWork[base+field]
+			if shapeWork[shape].union {
+				var ok bool
+				valueScratch, ok = v.compactProjectionUnionFieldAt(
+					shape, ordinal, &resolvers[field], stream, valueScratch, &fields[field],
+				)
+				if !ok {
+					return false, false, valueScratch, nil
+				}
+				continue
+			}
+			if shapeWork[shape].raw {
+				var ok bool
+				valueScratch, ok = compactProjectionRawFieldAt(
+					ordinal, &resolvers[field], stream, valueScratch, &fields[field],
+				)
+				if !ok {
+					return false, false, valueScratch, nil
+				}
+				continue
+			}
 			if stream.hole == UnifiedHoleAbsent {
 				fields[field] = UnifiedProjectionField{
 					Kind: UnifiedProjectionFieldMissing,

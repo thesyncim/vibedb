@@ -117,6 +117,21 @@ func (w *txWriteSet) get(key string) (txMutation, bool) {
 	return txMutation{}, false
 }
 
+// getAt returns key's first-write position and pending entry in one lookup.
+func (w *txWriteSet) getAt(key string) (int, txMutation, bool) {
+	if w.spill != nil {
+		i, _, ok := w.spill.find(key, w.spill.hash(key))
+		if !ok {
+			return 0, txMutation{}, false
+		}
+		return int(i), w.spill.mutationOf(w.spill.entry(i)), true
+	}
+	if m, ok := w.pending[key]; ok {
+		return m.at, *m, true
+	}
+	return 0, txMutation{}, false
+}
+
 // position returns key's place in first-write order.
 func (w *txWriteSet) position(key string) (int, bool) {
 	if w.spill != nil {

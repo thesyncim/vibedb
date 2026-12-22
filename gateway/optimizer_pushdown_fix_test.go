@@ -20,6 +20,7 @@ import (
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -101,7 +102,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		t.Fatalf("Query JOIN EXISTS: %v", err)
 	}
 	var got []string
-	for _, row := range shardservice.JSONRows(&res.Rows) {
+	for _, row := range shardtest.JSONRows(&res.Rows) {
 		got = append(got, joinedSQLCells(row))
 	}
 	if !reflect.DeepEqual(got, []string{"1|100"}) {
@@ -115,7 +116,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		t.Fatalf("Query correlated EXISTS: %v", err)
 	}
 	got = nil
-	for _, row := range shardservice.JSONRows(&resCorr.Rows) {
+	for _, row := range shardtest.JSONRows(&resCorr.Rows) {
 		got = append(got, joinedSQLCells(row))
 	}
 	if !reflect.DeepEqual(got, []string{"1"}) {
@@ -136,7 +137,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		t.Fatalf("Query IN: %v", err)
 	}
 	got = nil
-	for _, row := range shardservice.JSONRows(&resIn.Rows) {
+	for _, row := range shardtest.JSONRows(&resIn.Rows) {
 		got = append(got, joinedSQLCells(row))
 	}
 	if !reflect.DeepEqual(got, []string{"1"}) {
@@ -160,7 +161,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		t.Fatalf("Query scalar subquery: %v", err)
 	}
 	got = nil
-	for _, row := range shardservice.JSONRows(&resScalar.Rows) {
+	for _, row := range shardtest.JSONRows(&resScalar.Rows) {
 		got = append(got, joinedSQLCells(row))
 	}
 	if !reflect.DeepEqual(got, []string{"1", "2"}) {
@@ -438,7 +439,7 @@ func TestRF3RepartitionGroupBySelectedAndExecuted(t *testing.T) {
 		t.Fatalf("RF3 observations = %d, want 4", len(res.Observations))
 	}
 	var got []string
-	for _, row := range shardservice.JSONRows(&res.Rows) {
+	for _, row := range shardtest.JSONRows(&res.Rows) {
 		got = append(got, joinedSQLCells(row))
 	}
 	// Expected merged groups:
@@ -709,7 +710,7 @@ func TestCoordinatorPathComparisonPruningEquivPropagationAndPreparedPushdown(t *
 	if resImplied.ShardsFanned != 1 {
 		t.Fatalf("implied constant query fanned %d shards, want 1 (both a and b pruned)", resImplied.ShardsFanned)
 	}
-	if resImplied.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&resImplied.Rows, 0)) != "1|1" {
+	if resImplied.Rows.Len() != 1 || joinedSQLCells(shardtest.JSONRow(&resImplied.Rows, 0)) != "1|1" {
 		t.Fatalf("implied constant rows = %+v, want [1|1]", resImplied.Rows)
 	}
 
@@ -750,7 +751,7 @@ func TestCoordinatorPathComparisonPruningEquivPropagationAndPreparedPushdown(t *
 	if err != nil {
 		t.Fatalf("Query pgwire pushed filters: %v", err)
 	}
-	if resPush.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&resPush.Rows, 0)) != "1|1" {
+	if resPush.Rows.Len() != 1 || joinedSQLCells(shardtest.JSONRow(&resPush.Rows, 0)) != "1|1" {
 		t.Fatalf("pgwire pushed filter rows = %+v, want [1|1]", resPush.Rows)
 	}
 

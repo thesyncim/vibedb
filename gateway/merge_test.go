@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -266,13 +267,13 @@ func TestMergeAggregateRowsExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(columns) != 4 || rows.Len() != 1 || len(shardservice.JSONRow(&rows, 0)) != 4 {
+	if len(columns) != 4 || rows.Len() != 1 || len(shardtest.JSONRow(&rows, 0)) != 4 {
 		t.Fatalf("shape = %d columns, %v rows", len(columns), rows)
 	}
 	want := []string{"10", "4.00", "-2", "9"} // numeric SUM keeps the widest scale
 	for i := range want {
-		if got := string(shardservice.JSONRow(&rows, 0)[i].Bytes); got != want[i] || shardservice.JSONRow(&rows, 0)[i].Null {
-			t.Fatalf("column %d = %q/null=%v, want %q", i, got, shardservice.JSONRow(&rows, 0)[i].Null, want[i])
+		if got := string(shardtest.JSONRow(&rows, 0)[i].Bytes); got != want[i] || shardtest.JSONRow(&rows, 0)[i].Null {
+			t.Fatalf("column %d = %q/null=%v, want %q", i, got, shardtest.JSONRow(&rows, 0)[i].Null, want[i])
 		}
 	}
 }
@@ -314,9 +315,9 @@ func TestMergeGroupedAggregateRowsExactCanonicalKeys(t *testing.T) {
 	}
 	for row := range want {
 		for column := range want[row] {
-			if got := string(shardservice.JSONRow(&rows, row)[column].Bytes); shardservice.JSONRow(&rows, row)[column].Null || got != want[row][column] {
+			if got := string(shardtest.JSONRow(&rows, row)[column].Bytes); shardtest.JSONRow(&rows, row)[column].Null || got != want[row][column] {
 				t.Fatalf("row %d column %d = %q/null=%v, want %q",
-					row, column, got, shardservice.JSONRow(&rows, row)[column].Null, want[row][column])
+					row, column, got, shardtest.JSONRow(&rows, row)[column].Null, want[row][column])
 			}
 		}
 	}
@@ -362,8 +363,8 @@ func TestMergeGroupedAggregateIntegerPromotionAndKeyOnlyDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows.Len() != 1 || string(shardservice.JSONRow(&rows, 0)[1].Bytes) != "18446744073709551616" ||
-		string(shardservice.JSONRow(&rows, 0)[2].Bytes) != "9223372036854775808" {
+	if rows.Len() != 1 || string(shardtest.JSONRow(&rows, 0)[1].Bytes) != "18446744073709551616" ||
+		string(shardtest.JSONRow(&rows, 0)[2].Bytes) != "9223372036854775808" {
 		t.Fatalf("promoted grouped state = %+v", rows)
 	}
 
@@ -377,7 +378,7 @@ func TestMergeGroupedAggregateIntegerPromotionAndKeyOnlyDedup(t *testing.T) {
 	_, rows, err = mergeGroupedAggregateRows(
 		keyOnly, []sqlast.AggKind{sqlast.AggNone}, nil, []int{0}, 1<<20,
 	)
-	if err != nil || rows.Len() != 1 || string(shardservice.JSONRow(&rows, 0)[0].Bytes) != "1" {
+	if err != nil || rows.Len() != 1 || string(shardtest.JSONRow(&rows, 0)[0].Bytes) != "1" {
 		t.Fatalf("key-only grouped dedup = %+v, %v", rows, err)
 	}
 }
@@ -401,10 +402,10 @@ func TestGroupedAggregateMergerOwnsStreamedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-	if got := string(shardservice.JSONRow(&rows, 0)[0].Bytes); got != `"a"` {
+	if got := string(shardtest.JSONRow(&rows, 0)[0].Bytes); got != `"a"` {
 		t.Fatalf("owned key = %s, want a", got)
 	}
-	if got := string(shardservice.JSONRow(&rows, 0)[1].Bytes); got != "5" {
+	if got := string(shardtest.JSONRow(&rows, 0)[1].Bytes); got != "5" {
 		t.Fatalf("owned minimum = %s, want 5", got)
 	}
 }
@@ -421,8 +422,8 @@ func TestFinalizeGroupedRowsExactSortAndTopK(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := []string{
-		string(shardservice.JSONRow(&ordered, 0)[1].Bytes), string(shardservice.JSONRow(&ordered, 1)[1].Bytes),
-		string(shardservice.JSONRow(&ordered, 2)[1].Bytes), string(shardservice.JSONRow(&ordered, 3)[1].Bytes),
+		string(shardtest.JSONRow(&ordered, 0)[1].Bytes), string(shardtest.JSONRow(&ordered, 1)[1].Bytes),
+		string(shardtest.JSONRow(&ordered, 2)[1].Bytes), string(shardtest.JSONRow(&ordered, 3)[1].Bytes),
 	}; !slices.Equal(got, []string{`"first"`, `"second"`, `"b"`, `"c"`}) {
 		t.Fatalf("exact grouped order = %v", got)
 	}
@@ -431,26 +432,26 @@ func TestFinalizeGroupedRowsExactSortAndTopK(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if top.Len() != 2 || string(shardservice.JSONRow(&top, 0)[0].Bytes) != "3" || string(shardservice.JSONRow(&top, 1)[0].Bytes) != "2" {
+	if top.Len() != 2 || string(shardtest.JSONRow(&top, 0)[0].Bytes) != "3" || string(shardtest.JSONRow(&top, 1)[0].Bytes) != "2" {
 		t.Fatalf("grouped top-k = %+v", top)
 	}
 	textRows := [][]shardservice.Cell{
 		{cell(`"\u0062"`)}, {cell(`"c"`)}, {cell(`"\u0061"`)},
 	}
 	textTop, err := finalizeGroupedRows(rowsOfJSON(textRows), []OrderKey{{Column: 0}}, 2, 1<<20)
-	if err != nil || textTop.Len() != 2 || string(shardservice.JSONRow(&textTop, 0)[0].Bytes) != `"\u0061"` ||
-		string(shardservice.JSONRow(&textTop, 1)[0].Bytes) != `"\u0062"` {
+	if err != nil || textTop.Len() != 2 || string(shardtest.JSONRow(&textTop, 0)[0].Bytes) != `"\u0061"` ||
+		string(shardtest.JSONRow(&textTop, 1)[0].Bytes) != `"\u0062"` {
 		t.Fatalf("escaped string grouped top-k = %+v, %v", textTop, err)
 	}
 	trimmed, err := finalizeGroupedRows(rowsOfJSON(rows), nil, 2, 1<<20)
-	if err != nil || trimmed.Len() != 2 || string(shardservice.JSONRow(&trimmed, 0)[0].Bytes) != "3" {
+	if err != nil || trimmed.Len() != 2 || string(shardtest.JSONRow(&trimmed, 0)[0].Bytes) != "3" {
 		t.Fatalf("unordered grouped LIMIT = %+v, %v", trimmed, err)
 	}
 	windowed, err := finalizeGroupedRowsWindow(
 		rowsOfJSON(rows), []OrderKey{{Column: 0}}, 1, 2, true, 1<<20,
 	)
-	if err != nil || windowed.Len() != 2 || string(shardservice.JSONRow(&windowed, 0)[0].Bytes) != "1" ||
-		string(shardservice.JSONRow(&windowed, 1)[0].Bytes) != "2" {
+	if err != nil || windowed.Len() != 2 || string(shardtest.JSONRow(&windowed, 0)[0].Bytes) != "1" ||
+		string(shardtest.JSONRow(&windowed, 1)[0].Bytes) != "2" {
 		t.Fatalf("grouped OFFSET/LIMIT = %+v, %v", windowed, err)
 	}
 	empty, err := finalizeGroupedRowsWindow(rowsOfJSON(rows), nil, 0, 0, true, 1<<20)
@@ -475,8 +476,8 @@ func TestMergeAggregateNullAndMalformedStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i < 4; i++ {
-		if !shardservice.JSONRow(&rows, 0)[i].Null {
-			t.Fatalf("aggregate %d = %+v, want NULL", i, shardservice.JSONRow(&rows, 0)[i])
+		if !shardtest.JSONRow(&rows, 0)[i].Null {
+			t.Fatalf("aggregate %d = %+v, want NULL", i, shardtest.JSONRow(&rows, 0)[i])
 		}
 	}
 
@@ -510,8 +511,8 @@ func TestTopKOrdersEscapedStrings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("finalizeGroupedRows failed: %v", err)
 	}
-	if out.Len() != 2 || string(shardservice.JSONRow(&out, 0)[0].Bytes) != `"a\u0061"` || string(shardservice.JSONRow(&out, 1)[0].Bytes) != `"b\n1"` {
-		t.Fatalf("top-2 escaped strings = %q, %q", shardservice.JSONRow(&out, 0)[0].Bytes, shardservice.JSONRow(&out, 1)[0].Bytes)
+	if out.Len() != 2 || string(shardtest.JSONRow(&out, 0)[0].Bytes) != `"a\u0061"` || string(shardtest.JSONRow(&out, 1)[0].Bytes) != `"b\n1"` {
+		t.Fatalf("top-2 escaped strings = %q, %q", shardtest.JSONRow(&out, 0)[0].Bytes, shardtest.JSONRow(&out, 1)[0].Bytes)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -456,5 +457,177 @@ func TestStreamWriterBytes(t *testing.T) {
 	}
 	if err := NewStreamWriter(cw.Shapes[4].Cols, StreamOptions{MaxBytes: 8}).AppendCursor(&cursor, nil); !errors.Is(err, ErrStreamBytes) {
 		t.Fatal(err)
+	}
+}
+
+// keepSink delivers a random subset of each block and records the keys of all
+// rows visited, proving AppendKey and AppendKeptBlocks agree with reading the
+// rows back by key.
+type keepSink struct {
+	w       *StreamWriter
+	scratch *durable.ColumnBlockScratch
+	rng     *rand.Rand
+	key     []byte
+	keys    []string
+	kept    []int
+	keep    []uint64
+	outputs []int
+}
+
+func (s *keepSink) visit(rows int, blocks []storeio.ColumnBlock) error {
+	words := (rows + 63) >> 6
+	if cap(s.keep) < words {
+		s.keep = make([]uint64, words)
+	}
+	keep := s.keep[:words]
+	clear(keep)
+	kept := 0
+	for r := range rows {
+		var ok bool
+		if s.key, ok = s.scratch.AppendKey(s.key[:0], r); !ok {
+			return fmt.Errorf("missing key for row %d", r)
+		}
+		if s.rng.Intn(3) != 0 {
+			keep[r>>6] |= uint64(1) << (r & 63)
+			s.kept = append(s.kept, len(s.keys))
+			kept++
+		}
+		s.keys = append(s.keys, string(s.key))
+	}
+	outputs := s.outputs
+	if len(outputs) != len(blocks) {
+		outputs = make([]int, len(blocks))
+		for i := range outputs {
+			outputs[i] = i
+		}
+		s.outputs = outputs
+	}
+	return s.w.AppendKeptBlocks(rows, kept, keep, blocks, outputs)
+}
+
+// TestAppendKeptBlocks compares filtered columns with the same rows read by
+// key, on a table whose leaves mix column kinds, gaps and out-of-line rows.
+func TestAppendKeptBlocks(t *testing.T) {
+	for _, shape := range cw.Shapes {
+		snapshot := openShape(t, shape, 3000)
+		paths := []string{"/id"}
+		for c := range shape.Cols {
+			paths = append(paths, "/c"+strconv.Itoa(c))
+		}
+		filter, err := durable.NewProjectionFilter(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var scratch durable.ColumnBlockScratch
+		sink := &keepSink{w: NewStreamWriter(len(paths), StreamOptions{BatchRows: 500}), scratch: &scratch, rng: rand.New(rand.NewSource(2))}
+		if _, err := snapshot.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, &scratch, sink.visit, func([]byte) error {
+			return errors.New("a row out of line")
+		}); err != nil {
+			t.Fatal(shape.Name, err)
+		}
+		if _, ok := scratch.AppendKey(nil, 0); ok {
+			t.Fatal("a key outside the scan")
+		}
+		if len(sink.keys) != 3000 {
+			t.Fatal(len(sink.keys))
+		}
+		statement, err := query.PrepareStatement("SELECT id, " + columnList(shape.Cols) + " FROM docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var exec query.Exec
+		if _, err := statement.RunInto(&exec, query.FromFile(snapshot), nil); err != nil {
+			t.Fatal(err)
+		}
+		at := 0
+		var dec Decoder
+		for wire := sink.w.Finish(); len(wire) != 0; {
+			if wire, err = dec.Decode(wire); err != nil {
+				t.Fatal(shape.Name, err)
+			}
+			for c := range paths {
+				cells, err := dec.Column(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for r := range cells {
+					want := exec.Result.Columns[c].Cells[sink.kept[at+r]]
+					if !bytes.Equal(want.AppendJSON(nil), cells[r].AppendJSON(nil)) {
+						t.Fatalf("%s: row %d column %d = %s, want %s", shape.Name, at+r, c, cells[r].AppendJSON(nil), want.AppendJSON(nil))
+					}
+				}
+			}
+			at += dec.Rows()
+		}
+		if at != len(sink.kept) {
+			t.Fatal(at, len(sink.kept))
+		}
+		for i, key := range sink.keys {
+			if i > 0 && key <= sink.keys[i-1] {
+				t.Fatal("keys out of order")
+			}
+		}
+		exec.Release()
+	}
+}
+
+func TestAppendKeptBlocksZeroAllocs(t *testing.T) {
+	const rows = 128
+	ints := make([]int64, 0, rows)
+	nulls := make([]uint64, (rows+63)>>6)
+	for i := range rows {
+		if i%5 == 0 {
+			nulls[i>>6] |= uint64(1) << (i & 63)
+		} else {
+			ints = append(ints, int64(i*7))
+		}
+	}
+	keep := []uint64{0x5555555555555555, 0xaaaaaaaaaaaaaaaa}
+	kept := 64
+	blocks := []storeio.ColumnBlock{
+		{Kind: storeio.ColumnBlockInts, Count: len(ints), Ints: ints, Nulls: nulls},
+	}
+	outputs := []int{0}
+	enc := NewEncoder(1, Options{})
+	enc.AppendKeptBlocks(rows, kept, keep, blocks, outputs)
+	enc.Reset(1)
+	allocs := testing.AllocsPerRun(100, func() {
+		enc.AppendKeptBlocks(rows, kept, keep, blocks, outputs)
+		enc.Reset(1)
+	})
+	if allocs != 0 {
+		t.Fatalf("AppendKeptBlocks warm allocs = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkAppendKeptBlocks(b *testing.B) {
+	const rows = 1024
+	ints := make([]int64, 0, rows)
+	nulls := make([]uint64, (rows+63)>>6)
+	keep := make([]uint64, (rows+63)>>6)
+	kept := 0
+	for i := range rows {
+		if i%5 == 0 {
+			nulls[i>>6] |= uint64(1) << (i & 63)
+		} else {
+			ints = append(ints, int64(i*13))
+		}
+		if i&1 == 0 {
+			keep[i>>6] |= uint64(1) << (i & 63)
+			kept++
+		}
+	}
+	blocks := []storeio.ColumnBlock{
+		{Kind: storeio.ColumnBlockInts, Count: len(ints), Ints: ints, Nulls: nulls},
+	}
+	outputs := []int{0}
+	enc := NewEncoder(1, Options{})
+	enc.AppendKeptBlocks(rows, kept, keep, blocks, outputs)
+	enc.Reset(1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		enc.AppendKeptBlocks(rows, kept, keep, blocks, outputs)
+		enc.Reset(1)
 	}
 }
