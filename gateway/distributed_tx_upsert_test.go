@@ -261,6 +261,35 @@ func TestInteractiveUpsertCosts(t *testing.T) {
 	}
 }
 
+// The rows RETURNING hands over stay as they are when later statements reuse
+// the working memory.
+func TestReturnedInsertRowsOutliveTheStatement(t *testing.T) {
+	exec, coord, _ := newUpsertHarness(t)
+	ctx := t.Context()
+	var ws DistributedTxWorkspace
+	s, err := exec.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, &ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Rollback(ctx)
+	for i, conflict := range []string{"", " ON CONFLICT DO NOTHING", " ON CONFLICT (id) DO UPDATE SET v=excluded.v"} {
+		from := 100 * (i + 1)
+		_, docs, err := s.ExecSQLWithReturning(ctx, fmt.Sprintf("INSERT INTO u (id,v) VALUES (%d,1),(%d,2)%s RETURNING *", from, from+1, conflict), nil)
+		if err != nil || len(docs) != 2 {
+			t.Fatalf("%q returned %q, %v", conflict, docs, err)
+		}
+		want := fmt.Sprintf("%s", docs)
+		for j := range 4 {
+			if _, err := s.ExecSQL(ctx, fmt.Sprintf("INSERT INTO u (id,v) VALUES (%d,777),(%d,777)%s", 9000+10*from+2*j, 9001+10*from+2*j, conflict), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := fmt.Sprintf("%s", docs); got != want {
+			t.Errorf("%q: returned rows became %s, were %s", conflict, got, want)
+		}
+	}
+}
+
 // TestLiveRF3UpsertRace has two gateways upsert the same rows on live shards.
 // Every upsert that commits adds one, so a lost update or a second row for a
 // key shows in the sums.

@@ -92,180 +92,73 @@ func (s *DistributedTxSession) execInsertRows(
 	}
 
 	env := sqlExprEnv(ctx, s.executor.clusterIDGen())
-	var docs [][]byte
-	plain := !insert.HasConflictAction()
-	scratch := insertBuffers.Get().(*distributedInsertBuffer)
-	defer scratch.release()
-	rows := constraints.InsertRows(len(insert.Rows), insert.Overriding, env, maxDocBytes, &scratch.tape)
-	// refused is the first row that broke NOT NULL or CHECK. Rows before it
-	// still look for duplicate keys, which are reported first.
-	var refused error
+	w := clusterInserts.Get().(*clusterInsert)
+	defer w.release()
 	var earlier [][]byte
 	if s.triggerDepth == 0 { // a trigger's INSERT has rows of its own
 		earlier = keptInsertRowsFrom(ctx).rows(snap, table)
 	}
-	switch {
-	case earlier != nil:
-		docs = make([][]byte, 0, len(earlier))
-		for _, doc := range earlier {
-			if doc, err = rows.Restore(doc); err != nil {
-				if !plain || !rows.Refused() {
-					return driver.Result{}, nil, err
-				}
-				refused = err
-				break
-			}
-			docs = append(docs, doc)
-		}
-	case insert.Source != nil:
-		docs, err = s.materializeInteractiveInsertSelectDocs(ctx, dml, insert, args, maxDocBytes, constraints)
-		if err != nil {
-			return driver.Result{}, nil, err
-		}
-	case len(insert.Columns) != 0:
-		var layout query.InsertFlatLayout
-		fields := &layout
-		if plain && len(insert.Columns) <= 128 {
-			fields = &scratch.layout
-		}
-		// RETURNING hands the documents to the caller, past this statement.
-		// A single returned row lives in the caller's own image instead.
-		imaged := image != nil && parsed.ReturnsRows() && len(insert.Rows) == 1
-		pooled := plain && (imaged || !parsed.ReturnsRows())
-		var docArena []byte
-		if pooled {
-			docs, docArena = scratch.docs[:0], scratch.doc[:0]
-		} else {
-			docs = make([][]byte, 0, len(insert.Rows))
-			if len(insert.Rows) > 1 {
-				docArena = make([]byte, 0, min(len(insert.Rows)*128, 32<<10))
-			}
-		}
-		encoder := driver.NewFlatInsertEncoder(fields, insert, constraints)
-		encoder.BindExpressions(text, sqlExprEnv(ctx, s.executor.clusterIDGen()))
-		for i := range insert.Rows {
-			var (
-				doc    []byte
-				rowErr error
-			)
-			if imaged {
-				doc, rowErr = encoder.EncodeInto(image.buf[:0], &insert.Rows[i], args, maxDocBytes)
-				image.buf = doc[:0]
-			} else {
-				start := len(docArena)
-				docArena, rowErr = encoder.EncodeInto(docArena, &insert.Rows[i], args, maxDocBytes)
-				if rowErr == nil {
-					doc = docArena[start:len(docArena):len(docArena)]
-				}
-			}
-			if rowErr != nil {
-				return driver.Result{}, nil, rowErr
-			}
-			// The flat encoder writes canonical form except for raw JSON
-			// arguments. Rows with expressions take another encoder.
-			canonical := len(insert.Rows[i].Exprs) == 0 && !distributedRowHasRawJSON(&insert.Rows[i], args)
-			if doc, rowErr = rows.Prepare(doc, canonical); rowErr != nil {
-				if !rows.Refused() {
-					return driver.Result{}, nil, rowErr
-				}
-				refused = rowErr
-				break
-			}
-			docs = append(docs, doc)
-		}
-		if pooled {
-			scratch.docs, scratch.doc = docs, docArena
-		}
-	default:
-		docs = make([][]byte, 0, len(insert.Rows))
-		for i := range insert.Rows {
-			if len(insert.Rows[i].Values) != 1 {
-				return driver.Result{}, nil, ErrPlanParameters
-			}
-			doc, rowErr := dml.Document(insert.Rows[i].Values[0], args)
-			if rowErr != nil {
-				return driver.Result{}, nil, rowErr
-			}
-			if doc, rowErr = rows.Prepare(doc, false); rowErr != nil {
-				if !rows.Refused() {
-					return driver.Result{}, nil, rowErr
-				}
-				refused = rowErr
-				break
-			}
-			docs = append(docs, doc)
-		}
+	if earlier != nil {
+		rows := constraints.InsertRows(0, insert.Overriding, env, maxDocBytes, &w.tape)
+		err = w.restore(&rows, earlier)
+	} else if insert.Source != nil {
+		w.docs, err = s.materializeInteractiveInsertSelectDocs(ctx, dml, insert, args, maxDocBytes, constraints)
+	} else {
+		err = w.prepareValues(parsed, text, args, constraints, dml, env, maxDocBytes, image)
 	}
-	if len(docs) == 0 {
-		return driver.Result{}, nil, refused
+	if err != nil {
+		return driver.Result{}, nil, err
 	}
-	if plain {
-		err := s.insertPreparedRows(ctx, snap, table, pkPointers, globalIndexes, docs, scratch)
-		if err == nil {
-			err = refused
-		}
-		if err != nil {
-			return driver.Result{}, nil, err
-		}
-		if len(constraints.ForeignKeys()) != 0 {
-			if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, docs); err != nil {
-				return driver.Result{}, nil, err
-			}
-		}
-		if constraints.HasRowActions() {
-			for _, doc := range docs {
-				if err := s.observeAfterTriggerImages(ctx, snap, constraints, doc, nil, sqlast.TriggerInsert, aggregate); err != nil {
-					return driver.Result{}, nil, err
-				}
-			}
-		}
-		res := driver.Result{RowsAffected: int64(len(docs))}
-		if !parsed.ReturnsRows() {
-			return res, nil, nil
-		}
-		if image != nil && len(docs) == 1 {
-			return res, append(image.row[:0], docs[0]), nil
-		}
-		return res, docs, nil
+	if len(w.docs) == 0 {
+		return driver.Result{}, nil, w.refused
 	}
-
-	effects := &upsertEffects{
+	if err := w.open(s, snap, table, pkPointers, globalIndexes); err != nil {
+		return driver.Result{}, nil, err
+	}
+	plain := !insert.HasConflictAction()
+	w.effects = insertEffects{
 		s: s, snap: snap, table: table, constraints: constraints,
 		inserted: aggregate, updated: onConflict,
 		children:  len(constraints.ForeignKeys()) != 0,
 		parents:   insert.OnConflictUpdate != nil && len(snap.referencingForeignKeys(table)) != 0,
 		actions:   constraints.HasRowActions(),
-		returning: parsed.ReturnsRows(),
+		returning: parsed.ReturnsRows() && !plain,
 	}
-	if image != nil && effects.returning && len(docs) == 1 {
-		effects.docs = image.row[:0]
-	}
-	if !effects.needed() {
-		effects = nil
-	}
-	var update *clusterConflictUpdate
-	if insert.OnConflictUpdate != nil {
-		update = &clusterConflictUpdate{
-			dml: dml, action: insert.OnConflictUpdate, args: args,
-			maxDocBytes: maxDocBytes, constraints: constraints, env: env,
+	var rows int64
+	if plain {
+		w.effects.all, w.effects.docs = true, w.docs
+		rows, err = w.store(ctx)
+	} else {
+		if image != nil && len(w.docs) == 1 {
+			w.effects.docs = image.row[:0]
 		}
-		if dml.HasConflictUpdateExpressions() {
-			update.exec = &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
-			defer update.exec.Release()
+		var update *clusterConflictUpdate
+		if insert.OnConflictUpdate != nil {
+			update = &clusterConflictUpdate{
+				dml: dml, action: insert.OnConflictUpdate, args: args,
+				maxDocBytes: maxDocBytes, constraints: constraints, env: env,
+			}
+			if dml.HasConflictUpdateExpressions() {
+				update.exec = &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
+				defer update.exec.Release()
+			}
 		}
-	}
-	affected, err := s.upsertPreparedRows(ctx, snap, table, pkPointers, globalIndexes, docs, scratch, arbiter, update, effects)
-	if err == nil {
-		err = refused
+		rows, err = w.storeConflicts(ctx, s, snap, table, arbiter, update)
 	}
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	res := driver.Result{RowsAffected: affected}
+	res := driver.Result{RowsAffected: rows}
 	if !parsed.ReturnsRows() {
 		return res, nil, nil
 	}
-	return res, effects.docs, nil
+	if image == nil || len(w.docs) != 1 {
+		// The caller keeps the rows, so the pool may not.
+		defer func() { w.docs, w.doc = nil, nil }()
+	} else if plain {
+		return res, append(image.row[:0], w.docs[0]), nil
+	}
+	return res, w.effects.docs, nil
 }
 
 // resolveDistributedConflictTarget names the unique index an ON CONFLICT
