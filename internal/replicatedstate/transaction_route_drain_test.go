@@ -2,7 +2,6 @@ package replicatedstate
 
 import (
 	"crypto/sha256"
-	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -114,8 +113,25 @@ func (participant *drainParticipant) beginDrain(t *testing.T) routegate.Status {
 	topology.ClientEpoch = epoch
 	topology.ClientSequence = 2
 	participant.topology = topology
+	participant.applyGate(t, routegate.OperationBeginExclusive, status.Epoch)
+	return participant.gate(t)
+}
+
+// releaseDrain ends the drain beginDrain began, on the same topology session.
+func (participant *drainParticipant) releaseDrain(t *testing.T) {
+	t.Helper()
+	participant.topology.ClientSequence++
+	participant.applyGate(t, routegate.OperationReleaseExclusive, participant.gate(t).Epoch)
+	if state := participant.gate(t).Drain.State; state != routegate.DrainReleased {
+		t.Fatalf("released drain state = %d", state)
+	}
+}
+
+func (participant *drainParticipant) applyGate(t *testing.T, operation routegate.Operation, epoch uint64) {
+	t.Helper()
+	topology := participant.topology
 	gate, err := routegate.AppendCommand(nil, routegate.Command{
-		Operation: routegate.OperationBeginExclusive, Epoch: status.Epoch,
+		Operation: operation, Epoch: epoch,
 		Identity: routegate.Identity(sha256.Sum256([]byte("schema-rollout/drain"))),
 		Binding:  routegate.Binding(sha256.Sum256([]byte("catalog-op=9"))),
 	})
@@ -128,7 +144,6 @@ func (participant *drainParticipant) beginDrain(t *testing.T) routegate.Status {
 	if _, err := participant.machine.ApplyNormal(normalMeta(participant.index()), encoded); err != nil {
 		t.Fatalf("apply drain: %v", err)
 	}
-	return participant.gate(t)
 }
 
 func (participant *drainParticipant) gate(t *testing.T) routegate.Status {
@@ -192,8 +207,7 @@ func TestTransactionPreparedParticipantHoldsDrainUntilRelease(t *testing.T) {
 // it completes as soon as the transactions prepared before it are done.
 // Refusing rather than queueing keeps a participant from holding a request
 // behind a drain of unbounded length; the refused request aborts and its
-// client retries. A coordinator begun during the drain is different: it
-// holds the drain until its abort and retirement apply (iv).
+// client retries. A coordinator begin is refused the same way (iv).
 func TestTransactionPrepareAfterDrainBeganIsRefusedAndDrainCompletes(t *testing.T) {
 	participant := newDrainParticipant(t)
 	early := transactionCodecID(172)
@@ -231,49 +245,22 @@ func TestTransactionDrainCompletesAfterHolderTakeoverAndReplicaRestart(t *testin
 	requireDrainActive(t, "after the replacement aborted it", participant)
 }
 
-// (iv) A drain that a DDL has already observed active goes back to pending
-// when a client's coordinated write begins on the group: the begin votes no,
-// but its coordinator control is active until the gateway's abort and
-// retirement apply. In that window a schema transition is refused at
-// admission. Once both apply, the drain is active again and the transition
-// is admissible.
-func TestTransactionCoordinatorBegunUnderActiveDrainReturnsItToPendingUntilRetired(t *testing.T) {
+// (iv) A drain that a DDL has already observed active stays active when a
+// client's coordinated write begins on the group: the begin is refused
+// without creating a coordinator, so the schema transition stays admissible
+// throughout.
+func TestTransactionCoordinatorBegunUnderActiveDrainLeavesItActive(t *testing.T) {
 	fixture := newSchemaPlacementFixture(t)
 	p := &drainParticipant{fixture: fixture, machine: fixture.machine, next: 3}
 	p.beginDrain(t)
 	requireDrainActive(t, "before the client write", p)
-	if err := fixture.machine.AdmitCommand(schemaTransitionCommand(t, fixture)); err != nil {
-		t.Fatalf("transition under an active drain with nothing held: %v", err)
-	}
-
-	id := transactionCodecID(91)
 	code, _, err := applyTransactionCommandCode(t, fixture.machine, p.index(),
-		fusedBeginCommand(t, fixture, id, []byte("client-write")))
-	if err != nil || !transactionRejectedVote(code) {
-		t.Fatalf("begin under an active drain: code=%d err=%v, want a no vote", code, err)
+		fusedBeginCommandAt(t, fixture, transactionCodecID(91), []byte("client-write"), floorTestWall))
+	if err != nil || code != ResultTransactionReclaimed {
+		t.Fatalf("begin under an active drain: code=%d err=%v, want reclaimed", code, err)
 	}
-	requireCoordinatorHoldsDrain(t, "after the client begin", fixture.machine)
-	if err = fixture.machine.AdmitCommand(schemaTransitionCommand(t, fixture)); !errors.Is(err, ErrSchemaTransition) {
-		t.Fatalf("transition admission while the coordinator holds the drain = %v, want ErrSchemaTransition", err)
-	}
-
-	for i, wave := range [][]byte{
-		transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedAbortCoordinator,
-			ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-		}, nil),
-		transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
-			ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
-			Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{}),
-		}, nil),
-	} {
-		if code, _, err := applyTransactionCommandCode(t, fixture.machine, p.index(), wave); err != nil || code != ResultApplied {
-			t.Fatalf("coordinator wave %d: code=%d err=%v", i, code, err)
-		}
-	}
-	requireDrainActive(t, "after the coordinator's abort and retirement", p)
+	requireDrainActive(t, "after the client begin", p)
 	if err = fixture.machine.AdmitCommand(schemaTransitionCommand(t, fixture)); err != nil {
-		t.Fatalf("transition after the coordinator retired: %v", err)
+		t.Fatalf("transition after the refused begin: %v", err)
 	}
 }

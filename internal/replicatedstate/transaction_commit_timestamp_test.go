@@ -51,6 +51,13 @@ func fusedBeginCommand(
 	t *testing.T, fixture relationBundleFixture, id distributedtxn.ID, key []byte,
 ) []byte {
 	t.Helper()
+	return fusedBeginCommandAt(t, fixture, id, key, 0)
+}
+
+func fusedBeginCommandAt(
+	t *testing.T, fixture relationBundleFixture, id distributedtxn.ID, key []byte, begin int64,
+) []byte {
+	t.Helper()
 	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
 		Kind: replication.MutationPutAbsentOrEqual, Key: key, Value: []byte(`{"email":"` + string(key) + `@example.com"}`),
 	}}}}
@@ -77,6 +84,7 @@ func fusedBeginCommand(
 	return transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginPrepareCoordinator,
 		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: payload,
+		BeginWall: begin,
 		Target: distributedtxn.TransactionTargetStage{
 			CoordinatorGroup:            distributedtxn.ID(fixture.binding.GroupID),
 			CoordinatorShardIncarnation: distributedtxn.ID(fixture.binding.ShardIncarnation),

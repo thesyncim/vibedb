@@ -555,18 +555,26 @@ func (w *postgresDurableWriter) write(ctx context.Context, authority serviceauth
 	// outcome is acknowledged (no recipe is retained). Re-plan it under a
 	// new identity, whose fresh begin clears that floor, as the single-group
 	// path does; the client sees one statement.
-	for aborted := 1; aborted < maxReclaimedWriteRetries && postgresWriteReclaimed(err) &&
-		w.poison == nil && w.record.Query == nil && ctx.Err() == nil; aborted++ {
+	// A group draining for a schema or topology step refuses every begin the
+	// same way, so the retries pace themselves until the drain ends or the
+	// statement does; the client then gets the last refusal, a retryable
+	// conflict that wrote nothing.
+	for attempt := 0; postgresWriteReclaimed(err) && w.poison == nil && w.record.Query == nil; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(preAdmissionWriteRetryDelay(attempt - 1))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
 		result, err = w.admitted(ctx, authority, q, &mode)
 	}
 	return result, err
 }
-
-// maxReclaimedWriteRetries bounds how many floor-refused attempts one
-// statement makes, matching the direct pool's aborted-write bound: each
-// attempt takes a newer begin, so only a floor raised again between
-// attempts refuses the next.
-const maxReclaimedWriteRetries = 8
 
 // postgresWriteReclaimed reports a durable abort whose only refusal was a
 // group's reclaim floor passing the request's begin.

@@ -1,12 +1,15 @@
 package replicatedstate
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/routegate"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // A coordinator that is not retired holds its group's route gate as a
@@ -81,21 +84,6 @@ func testCoordinatorHoldsSchemaDrain(t *testing.T, variant string) {
 			Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{
 				AffectedRows: 1, AffectedRowsValid: true}),
 		}, nil))
-	case "staging-after-no-vote":
-		p.beginDrain(t)
-		code, _, err := applyTransactionCommandCode(t, fixture.machine, p.index(),
-			fusedBeginCommand(t, fixture, id, []byte("hold")))
-		if err != nil || !transactionRejectedVote(code) {
-			t.Fatalf("begin during a drain: vote=%d err=%v, want a no vote", code, err)
-		}
-		finalWaves = append(finalWaves, transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedAbortCoordinator,
-			ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-		}, nil), transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
-			ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
-			Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{}),
-		}, nil))
 	}
 	requireCoordinatorHoldsDrain(t, variant, fixture.machine)
 
@@ -132,8 +120,121 @@ func TestCommittedUnretiredCoordinatorHoldsSchemaDrain(t *testing.T) {
 	testCoordinatorHoldsSchemaDrain(t, "committed-unretired")
 }
 
-func TestCoordinatorStagedDuringDrainHoldsItUntilRetired(t *testing.T) {
-	testCoordinatorHoldsSchemaDrain(t, "staging-after-no-vote")
+// drainedBeginWaves are the waves a requester may still send, or have in
+// flight, for a transaction whose begin a drain refused.
+func drainedBeginWaves(t *testing.T, fixture relationBundleFixture, id distributedtxn.ID) [][]byte {
+	t.Helper()
+	return [][]byte{transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedAbortCoordinator,
+		ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		BeginWall: floorTestWall,
+	}, nil), transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
+		ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
+		Payload:   transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{}),
+		BeginWall: floorTestWall,
+	}, nil)}
+}
+
+// installOnNewReplica opens a new replica from machine's snapshot artifact.
+func installOnNewReplica(t *testing.T, machine *Machine) *Machine {
+	t.Helper()
+	snapshot, err := machine.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, manifest := writeSnapshotArtifactFixture(t, snapshot)
+	if err := snapshot.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir, system, base, global, index := snapshotStageBundleTargets(t)
+	relations := snapshotStageBundleSpecs(base, global, index)
+	stage, err := NewBundleSnapshotArtifactStage(manifest, system, relations, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage.Receive(bytes.NewReader(artifact), func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	installed, err := stage.OpenCandidateBundle(testBootstrap(), log, snapshotStageBundleOptions(relations))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return installed
+}
+
+// A coordinator begin that applies during a drain creates no control, so it
+// cannot refuse the schema change the drain is for, and the same begin stays
+// refused: under the drain, after it ends, across a reopen, and on
+// a replica built from a snapshot.
+func TestCoordinatorBeginDuringDrainIsRefusedForGood(t *testing.T) {
+	p := newDrainParticipant(t)
+	fixture, id := p.fixture, transactionCodecID(61)
+	begin := fusedBeginCommandAt(t, fixture, id, []byte("hold"), floorTestWall)
+	requireRefused := func(step string) {
+		t.Helper()
+		before := p.machine.state
+		code, _, err := applyTransactionCommandCode(t, p.machine, p.index(), begin)
+		if err != nil || code != ResultTransactionReclaimed {
+			t.Fatalf("%s: begin code=%d err=%v, want reclaimed", step, code, err)
+		}
+		after := p.machine.state
+		if after.ActiveTransactionCount != 0 || after.TransactionControlCount != before.TransactionControlCount ||
+			after.TransactionPayloadRows != before.TransactionPayloadRows ||
+			after.TransactionIntentRows != before.TransactionIntentRows ||
+			after.TransactionReclaimFloor != floorTestWall+1 {
+			t.Fatalf("%s: refused begin left state %+v", step, after)
+		}
+	}
+	p.beginDrain(t)
+	requireDrainActive(t, "before the begin", p)
+	requireRefused("under the drain")
+	requireDrainActive(t, "after the begin", p)
+	for i, wave := range drainedBeginWaves(t, fixture, id) {
+		if code, _, err := applyTransactionCommandCode(t, p.machine, p.index(), wave); err != nil || code != ResultApplied {
+			t.Fatalf("abort wave %d code=%d err=%v", i, code, err)
+		}
+	}
+	requireRefused("again under the drain")
+	p.machine = reopenRelationBundleFixture(t, fixture)
+	requireDrainActive(t, "after reopen", p)
+	requireRefused("after reopen")
+	p.machine = installOnNewReplica(t, p.machine)
+	requireDrainActive(t, "after snapshot install", p)
+	requireRefused("after snapshot install")
+	p.releaseDrain(t)
+	requireRefused("after the drain ended")
+}
+
+// The schema change applies with a refused begin, its duplicate and its
+// aborting waves around it in any order.
+func TestSchemaChangeAppliesAroundDrainedBegin(t *testing.T) {
+	for position := range 5 {
+		t.Run(fmt.Sprintf("after-%d-waves", position), func(t *testing.T) {
+			fixture := newSchemaPlacementFixture(t)
+			id := transactionCodecID(61)
+			p := &drainParticipant{fixture: fixture, machine: fixture.machine, next: 3}
+			begin := fusedBeginCommandAt(t, fixture, id, []byte("hold"), floorTestWall)
+			waves := append([][]byte{begin, begin}, drainedBeginWaves(t, fixture, id)...)
+			p.beginDrain(t)
+			for i, wave := range waves[:position] {
+				if _, _, err := applyTransactionCommandCode(t, p.machine, p.index(), wave); err != nil {
+					t.Fatalf("wave %d: %v", i, err)
+				}
+			}
+			if _, err := p.machine.ApplyNormal(normalMeta(p.index()), schemaTransitionCommand(t, fixture)); err != nil {
+				t.Fatal(err)
+			}
+			if p.machine.state.LastKind != RecordSchema {
+				t.Fatalf("schema change refused: %+v", p.machine.state.TransitionRefusal)
+			}
+		})
+	}
 }
 
 // The coordinator's hold is derived from replicated state on every open: a
@@ -220,4 +321,82 @@ func TestRefusedSchemaChangeStaysRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireSchemaChange(t, p.machine)
+}
+
+// The floor a refused begin raises only refuses transactions the group has
+// not seen. One it already holds, whose begin is older than that floor, still
+// commits, aborts and retires, also when a replica reopens in between and the
+// recovery driver finishes it.
+func TestRefusedBeginKeepsOlderTransactions(t *testing.T) {
+	const older int64 = floorTestWall - 10
+	for _, commit := range []bool{true, false} {
+		for _, reopen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("commit=%v,reopen=%v", commit, reopen), func(t *testing.T) {
+				p := newDrainParticipant(t)
+				owned, remote := transactionCodecID(71), transactionCodecID(72)
+				prepare := func(id distributedtxn.ID, key string) (uint32, error) {
+					batches := drainTestBatches(key)
+					control := fusedTargetControl(t, p.fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches)
+					control.BeginWall = older
+					code, _, err := applyTransactionCommandCode(t, p.machine, p.index(),
+						transactionCompletionCommand(t, p.fixture.binding, control, batches))
+					return code, err
+				}
+				applyTransactionCommand(t, p.machine, p.index(),
+					fusedBeginCommandAt(t, p.fixture, owned, []byte("owned"), older))
+				if code, err := prepare(remote, "remote"); err != nil || code != ResultApplied {
+					t.Fatalf("prepare before the drain: code=%d err=%v", code, err)
+				}
+				p.beginDrain(t)
+				if code, _, err := applyTransactionCommandCode(t, p.machine, p.index(),
+					fusedBeginCommandAt(t, p.fixture, transactionCodecID(73), []byte("new"), floorTestWall)); err != nil ||
+					code != ResultTransactionReclaimed || p.machine.state.TransactionReclaimFloor <= older {
+					t.Fatalf("begin under the drain: code=%d err=%v floor=%d", code, err, p.machine.state.TransactionReclaimFloor)
+				}
+				if reopen {
+					p.machine = reopenRelationBundleFixture(t, p.fixture)
+				}
+				if active := p.machine.state.ActiveTransactionCount; active != 3 {
+					t.Fatalf("active controls = %d, want a coordinator and two participants", active)
+				}
+
+				decide, finish := distributedtxn.ReplicatedAbortCoordinator, distributedtxn.ReplicatedAbortReleaseTarget
+				summary, begin := distributedtxn.ReplicatedRetirementSummary{}, older
+				if commit { // only abort-side transitions carry their begin
+					begin = 0
+					decide, finish = distributedtxn.ReplicatedCommitCoordinator, distributedtxn.ReplicatedApplyReleaseTarget
+					summary = distributedtxn.ReplicatedRetirementSummary{AffectedRows: 1, AffectedRowsValid: true}
+				}
+				advance := func(operation distributedtxn.ReplicatedOperation, revision uint64,
+					kind distributedtxn.ReplicatedPayloadKind, payload []byte) {
+					t.Helper()
+					applyTransactionCommand(t, p.machine, p.index(), transactionCompletionCommand(t, p.fixture.binding,
+						distributedtxn.ReplicatedCommand{Role: distributedtxn.ReplicatedRoleCoordinator, Operation: operation,
+							ID: owned, ExpectedRevision: revision, PayloadKind: kind, Payload: payload, BeginWall: begin}, nil))
+				}
+				advance(decide, 1, distributedtxn.ReplicatedPayloadNone, nil)
+				p.finish(t, owned, finish, 0)
+				p.finish(t, remote, finish, 0)
+				advance(distributedtxn.ReplicatedRetireCoordinator, 2, distributedtxn.ReplicatedPayloadRetirement,
+					transactionRetirementPayload(t, summary))
+				requireDrainActive(t, "after the older transactions finished", p)
+				for _, key := range []string{"owned", "remote"} {
+					row, err := p.machine.PointReadInto(1, []byte(key), 1, p.machine.relations[0].target.Limits.MaxDocumentBytes, nil)
+					if err != nil || row.Found != commit {
+						t.Fatalf("row %q found=%v err=%v, want found=%v", key, row.Found, err, commit)
+					}
+				}
+
+				// An older transaction the group first hears of after the raise
+				// is refused without a record, so its requester runs it again.
+				p.releaseDrain(t)
+				if code, err := prepare(transactionCodecID(74), "late"); err != nil || code != ResultTransactionReclaimed {
+					t.Fatalf("older prepare after the raise: code=%d err=%v", code, err)
+				}
+				if p.machine.state.ActiveTransactionCount != 0 {
+					t.Fatal("refused prepare left an active control")
+				}
+			})
+		}
+	}
 }
