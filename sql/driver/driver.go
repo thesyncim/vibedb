@@ -323,7 +323,6 @@ type conn struct {
 	pointSource    query.ValidatedRawSource
 	pointRead      *replicatedPointExecution
 	pointRaw       []byte
-	pointUpdate    *columnUpdateScratch
 	pointKeyRaw    []byte
 	pointKeyEnds   []int
 	pointKeys      []string
@@ -335,6 +334,7 @@ type conn struct {
 	matchKeys    []string
 	insertSeeds  []seedDocument
 	fileInsert   *fileInsert
+	fileChange   *fileChange
 	memoryInsert *memoryInsert
 	insertKeyRaw []byte
 	insertSeen   map[string]struct{}
@@ -1337,13 +1337,12 @@ func (c *conn) Close() error {
 	c.runtimeArgs = nil
 	c.pointDocs = store.Segment{}
 	c.pointRaw = nil
-	c.pointUpdate = nil
 	c.pointKeyRaw = nil
 	c.pointKeyEnds = nil
 	c.pointKeys = nil
 	c.matchKeys = nil
 	c.insertSeeds = nil
-	c.fileInsert, c.memoryInsert = nil, nil
+	c.fileInsert, c.fileChange, c.memoryInsert = nil, nil, nil
 	c.insertKeyRaw = nil
 	c.triggerScratch = nil
 	c.insertSeen = nil

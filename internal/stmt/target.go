@@ -22,8 +22,12 @@ const (
 type Rows struct {
 	Reader tableaccess.Reader
 	Keys   []string // in key order
-	// Gone is the error of a selected row that is no longer there.
+	// Gone is the error of a selected row that is no longer there. Without
+	// one the row is left out, so Keys may name rows nobody has looked for.
 	Gone error
+	// Whole gives the writer every row in one batch, for a table that takes a
+	// statement's changes at once.
+	Whole bool
 
 	at    int
 	size  int
@@ -39,9 +43,14 @@ func (r *Rows) Select(rows Rows) {
 	*r = rows
 }
 
-// next reads the next batch of rows and returns its keys, none at the end.
-func (r *Rows) next(ctx context.Context) ([][]byte, error) {
+// next reads the next batch of rows into r.old. more is false at the end.
+func (r *Rows) next(ctx context.Context) (more bool, err error) {
+	if r.at == len(r.Keys) {
+		return false, nil
+	}
 	switch {
+	case r.Whole:
+		r.size = len(r.Keys)
 	case r.at == 0:
 		r.size = firstTargetRows
 	case r.old.Bytes() > targetBytes:
@@ -51,17 +60,14 @@ func (r *Rows) next(ctx context.Context) ([][]byte, error) {
 	}
 	r.old.Reset()
 	r.fill()
-	if len(r.keys) == 0 {
-		return nil, nil
-	}
 	if err := r.Reader.Get(ctx, r.keys, &r.old, r.found); err != nil {
-		return nil, err
+		return false, err
 	}
 	r.most = max(r.most, r.old.Bytes())
-	if r.old.Len() != len(r.keys) {
-		return nil, r.Gone
+	if r.old.Len() != len(r.keys) && r.Gone != nil {
+		return false, r.Gone
 	}
-	return r.keys, nil
+	return true, nil
 }
 
 // fill takes the next keys without reading their rows.

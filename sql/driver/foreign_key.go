@@ -1974,53 +1974,6 @@ func (c *conn) commitUpdateWithFKAutocommitLocked(
 	return true, plan.commitAutocommitLocked(ctx)
 }
 
-func (c *conn) commitDeleteWithFKAutocommitLocked(
-	ctx context.Context,
-	tableName string,
-	t *table,
-	keys []string,
-) (bool, int64, error) {
-	if len(keys) == 0 || !c.db.hasReferencingForeignKeysLocked(tableName) {
-		return false, 0, nil
-	}
-	plan := newFKMutationPlan(c.db, nil, c.exprEnv())
-	defer plan.close()
-
-	snap, err := plan.getSnapshot(tableName)
-	if err != nil {
-		return true, 0, err
-	}
-	if snap == nil {
-		return true, 0, nil
-	}
-	type deletedRow struct {
-		key    string
-		oldDoc []byte
-	}
-	var local [4]deletedRow
-	deleted := slices.Grow(local[:0], len(keys))
-	for _, key := range keys {
-		raw, found, rErr := snapshotAppendRawForTable(t, snap, nil, []byte(key))
-		if rErr != nil {
-			return true, 0, rErr
-		}
-		if !found {
-			continue
-		}
-		plan.recordEdit(tableName, key, raw, nil, true, true)
-		deleted = append(deleted, deletedRow{key: key, oldDoc: raw})
-	}
-	for i := range deleted {
-		if err := plan.propagateDelete(ctx, tableName, deleted[i].oldDoc, 0); err != nil {
-			return true, 0, err
-		}
-	}
-	if err := plan.commitAutocommitLocked(ctx); err != nil {
-		return true, 0, err
-	}
-	return true, int64(len(deleted)), nil
-}
-
 // commitTxStagedWithFK validates outgoing FKs and propagates incoming FK actions
 // for a transaction statement's staged mutations on tableName. When FKs apply,
 // it stages all primary + cascaded mutations atomically into t.tables and

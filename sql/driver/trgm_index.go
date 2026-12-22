@@ -472,20 +472,6 @@ func (d *database) trgmOnPutSeedsLocked(tableName string, t *table, seeds []seed
 	}
 }
 
-func (d *database) trgmOnPutSingleDocLocked(tableName string, t *table, keys []string, document []byte) {
-	if d.trgmIdx == nil || len(keys) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
-		return
-	}
-	for _, e := range d.trgmIdx.tableEntries(tableName) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.upsertDocLocked(k, document)
-		}
-		d.maybeFlushTrgmEntryLocked(e, t)
-		e.mu.Unlock()
-	}
-}
-
 func (d *database) trgmOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	if d.trgmIdx == nil || len(keys) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
 		return

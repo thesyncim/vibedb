@@ -478,9 +478,10 @@ CTEs, `ORDER BY ... LIMIT` and `RETURNING`. In a `MERGE INTO`, combine
 `WHEN MATCHED` and `WHEN NOT MATCHED` with optional `AND` conditions.
 Actions include updates, deletes, inserts and `DO NOTHING`. The target
 can be a file table, a temporary table or a memory-session table, with or
-without a primary key: each action writes the target row it matched. A
-direct update cannot change a primary key in place
-and returns `0A000`.
+without a primary key: each action writes the target row it matched. An
+`UPDATE` that assigns a primary key column stores the row under its new key;
+one that replaces the whole document (`"$doc"`) must keep the key, or it
+returns `0A000`.
 
 The gateway also supports ordered and limited updates and deletes on
 non-primary-key predicates. See the [RF3 tests](../../gateway/replicated_sql_dml_test.go)
