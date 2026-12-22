@@ -54,6 +54,9 @@ func BenchmarkInsertRowKey(b *testing.B) {
 // TestInsertRowKeyAllocs gates keying a row, encoder borrow included, at
 // zero allocations once warmed.
 func TestInsertRowKeyAllocs(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("the race detector drops sync.Pool entries")
+	}
 	for _, pointers := range [][]string{{"/id"}, {"/tenant", "/id"}} {
 		var arena []byte
 		allocs := testing.AllocsPerRun(200, func() {
