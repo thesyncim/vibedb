@@ -1602,6 +1602,9 @@ func estimatedMutationWireBytes(mut replication.Mutation) int {
 	case replication.MutationCheckDigestEqual, replication.MutationDeleteDigestEqual, replication.MutationPutDigestEqual:
 		n += replication.MutationDigestCompareBytes
 	}
+	if mut.Times != nil {
+		n += hlc.StatementTimesBytes
+	}
 	return n
 }
 
@@ -1763,11 +1766,18 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		var mut replication.Mutation
 		switch intent.Op {
 		case distributedtxn.WriteOpPut:
+			if intent.Times == nil && snap.TableReadsClock(table) {
+				// A rule that reads the clock was added after the row was
+				// staged. The replicas would refuse it; a retry carries times.
+				return nil, nil, 0, targetMutationBuildMeta{}, fmt.Errorf(
+					"%w: a CHECK constraint was added to table %q during the transaction", distributedtxn.ErrTxnRestartRequired, table)
+			}
 			if hasObs && obs.found && obs.canUseDigestCheck() {
 				mut = replication.Mutation{
 					Kind:                replication.MutationPutDigestEqual,
 					Key:                 orderedKey,
 					Value:               intent.Value,
+					Times:               intent.Times,
 					ExpectedValueLength: obs.length,
 					ExpectedValueDigest: replication.Digest(obs.hash),
 				}
@@ -1777,6 +1787,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					Kind:  replication.MutationPutAbsent,
 					Key:   orderedKey,
 					Value: intent.Value,
+					Times: intent.Times,
 				}
 				meta.hasObservedWriteChecks = true
 				meta.hasObservedAbsentPut = true
@@ -1785,6 +1796,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					Kind:  replication.MutationPut,
 					Key:   orderedKey,
 					Value: intent.Value,
+					Times: intent.Times,
 				}
 			}
 		case distributedtxn.WriteOpDelete:
@@ -2201,6 +2213,9 @@ func cloneWriteIntents(intents []distributedtxn.WriteIntent) []distributedtxn.Wr
 	var size int
 	for _, w := range intents {
 		size += len(w.Key) + len(w.Value)
+		if w.Times != nil {
+			size += hlc.StatementTimesBytes
+		}
 	}
 	chunk := intentChunk{
 		intents: make([]distributedtxn.WriteIntent, 0, len(intents)),

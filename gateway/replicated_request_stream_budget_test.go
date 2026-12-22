@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,9 +233,27 @@ func TestDurableSQLBudgetRefusalWritesNothing(t *testing.T) {
 	}
 	restore := takeDurableRequestStreamBudget(t, 0)
 	defer restore()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-	defer cancel()
+	// A deadline that ends while the request is still being planned never
+	// reaches the budget. It writes nothing either.
+	expired, stop := context.WithDeadline(t.Context(), time.Now())
+	defer stop()
+	if _, err = executor.Execute(expired, requestKey, tenant, queries); !errors.Is(err, context.DeadlineExceeded) ||
+		!errors.Is(err, ErrDurableSQLNotAdmitted) {
+		t.Fatalf("deadline before the reservation: %v", err)
+	}
+	if ledger.applies != 0 || ledger.reads != 0 || pins.called != 0 {
+		t.Fatalf("an expired write reached the ledger: applies=%d reads=%d pins=%d",
+			ledger.applies, ledger.reads, pins.called)
+	}
+	// The deadline of the refused write starts once it waits for memory, so a
+	// slow machine cannot end it in planning.
+	ctx := &deadlineAfterWait{Context: t.Context(), done: make(chan struct{})}
+	go ctx.expireOnceWaiting()
 	_, err = executor.Execute(ctx, requestKey, tenant, queries)
+	if ledger.applies != 0 || ledger.reads != 0 || pins.called != 0 {
+		t.Fatalf("a refused write reached the ledger: applies=%d reads=%d pins=%d",
+			ledger.applies, ledger.reads, pins.called)
+	}
 	var diagnostic interface{ SQLState() string }
 	if !errors.Is(err, ErrDurableRequestBudget) || !errors.As(err, &diagnostic) ||
 		diagnostic.SQLState() != nodemem.SQLStateOutOfMemory {
@@ -244,10 +263,37 @@ func TestDurableSQLBudgetRefusalWritesNothing(t *testing.T) {
 		errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("a resource refusal reported as admitted, conflicting or unknown: %v", err)
 	}
-	if ledger.applies != 0 || ledger.reads != 0 || pins.called != 0 {
-		t.Fatalf("a refused write reached the ledger: applies=%d reads=%d pins=%d",
-			ledger.applies, ledger.reads, pins.called)
+}
+
+// deadlineAfterWait is a context whose deadline passes when a request queues
+// for execution memory.
+type deadlineAfterWait struct {
+	context.Context
+	done    chan struct{}
+	expired atomic.Bool
+}
+
+func (c *deadlineAfterWait) expireOnceWaiting() {
+	for c.Context.Err() == nil {
+		durableRequestStreams.mu.Lock()
+		waiting := durableRequestStreams.head != nil
+		durableRequestStreams.mu.Unlock()
+		if waiting {
+			c.expired.Store(true)
+			close(c.done)
+			return
+		}
+		time.Sleep(time.Millisecond)
 	}
+}
+
+func (c *deadlineAfterWait) Done() <-chan struct{} { return c.done }
+
+func (c *deadlineAfterWait) Err() error {
+	if c.expired.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
 }
 
 // A caller's cancellation is not a resource refusal.

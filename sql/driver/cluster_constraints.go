@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -40,6 +41,7 @@ type ClusterTableConstraints struct {
 	hasSeqDefault bool                // explicit DEFAULT calling nextval(...)
 	identitySeqs  map[string]struct{} // SERIAL/IDENTITY implicit sequence names
 	fks           []ClusterForeignKey
+	writeRefusal  error               // see WriteRefusal
 	autoPaths     map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
 }
 
@@ -64,7 +66,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			ErrInvalidTableDefinition, maxClusterPrimaryKeyColumns)
 	}
 	var fields []schemaFieldMeta
-	var checks []string
+	var checks, checkNames []string
 	var fks []ClusterForeignKey
 	seenFKs := make(map[string]struct{})
 	addFK := func(fk ClusterForeignKey) {
@@ -162,7 +164,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			}
 		}
 		if strings.TrimSpace(col.CheckSQL) != "" {
-			checks = append(checks, col.CheckSQL)
+			checks, checkNames = append(checks, col.CheckSQL), append(checkNames, col.CheckName)
 		}
 	}
 	for _, fkDef := range ct.ForeignKeys {
@@ -193,7 +195,11 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			continue
 		}
 		if strings.TrimSpace(chkSQL) != "" {
-			checks = append(checks, chkSQL)
+			name := ""
+			if i < len(ct.CheckNames) {
+				name = ct.CheckNames[i]
+			}
+			checks, checkNames = append(checks, chkSQL), append(checkNames, name)
 		}
 	}
 	var compiledSchema *store.Schema
@@ -213,7 +219,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
-	meta := &tableMeta{Checks: checks, Triggers: triggers, Columnar: strings.EqualFold(ct.AccessMethod, "columnar")}
+	meta := &tableMeta{Checks: checks, CheckNames: checkNames, Triggers: triggers, Columnar: strings.EqualFold(ct.AccessMethod, "columnar")}
 	// The catalog describes user keys. Physical shard descriptors instead
 	// use an encoded storage key, which cannot validate a transition join.
 	if len(triggers) > 0 && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
@@ -224,14 +230,24 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	}
 	// Pre-compile once at catalog snapshot load so steady-state writes are warm.
 	cc := meta.compiledConstraintsFor()
+	var writeRefusal error
 	for i := range cc.defaults {
 		if cc.defaults[i].runner.compileErr != nil {
 			return nil, fmt.Errorf("vibedb: compile DEFAULT (%s): %w", cc.defaults[i].defaultSQL, cc.defaults[i].runner.compileErr)
 		}
 	}
 	for i := range cc.checks {
-		if cc.checks[i].runner.compileErr != nil {
-			return nil, fmt.Errorf("vibedb: compile CHECK (%s): %w", cc.checks[i].sql, cc.checks[i].runner.compileErr)
+		// A stored rule with a relative literal must not stop the catalog
+		// from loading. It refuses writes instead; see errRelativeLiteral.
+		if cc.checks[i].runner.compileErr == nil {
+			continue
+		}
+		err := meta.checkCompileError(i, &cc.checks[i])
+		if !errors.Is(err, errRelativeLiteral) {
+			return nil, err
+		}
+		if writeRefusal == nil {
+			writeRefusal = err
 		}
 	}
 	return &ClusterTableConstraints{
@@ -246,6 +262,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		hasSeqDefault: hasSeqDefault,
 		identitySeqs:  identitySeqs,
 		fks:           fks,
+		writeRefusal:  writeRefusal,
 		autoPaths:     autoPaths,
 	}, nil
 }
@@ -273,6 +290,15 @@ func clusterFKFromDef(table string, cols, ptrs []string, def *vibesql.ForeignKey
 		OnDelete:   def.OnDelete,
 		OnUpdate:   def.OnUpdate,
 	}
+}
+
+// WriteRefusal is the error every INSERT and UPDATE of the table gets while a
+// stored rule cannot be evaluated, or nil.
+func (c *ClusterTableConstraints) WriteRefusal() error {
+	if c == nil {
+		return nil
+	}
+	return c.writeRefusal
 }
 
 // HasDefaults reports whether the table declares at least one column DEFAULT,
@@ -633,12 +659,12 @@ func validateClusterCheckExpression(text string, pos int, checkSQL string) error
 	if trimmed == "" {
 		return vibesql.NewFeatureNotSupportedError(text, pos, "empty CHECK constraint is not supported on the cluster endpoint")
 	}
-	stmt, err := query.PrepareStatement("SELECT 1 FROM _check WHERE NOT (" + trimmed + ")")
+	stmt, err := query.PrepareStatement(checkQuery(trimmed))
 	if err != nil {
 		return vibesql.NewFeatureNotSupportedError(text, pos, "CHECK constraint ("+trimmed+") cannot be evaluated on the cluster endpoint: "+err.Error())
 	}
 	stmt.Release()
-	return nil
+	return refuseLocalPredicate(text, pos, "CHECK constraint", trimmed, checkQuery(trimmed))
 }
 
 func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error {

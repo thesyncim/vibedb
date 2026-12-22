@@ -2262,7 +2262,14 @@ func (m *Machine) planMutations(
 	}
 	clear(m.mutationPlan)
 	ordered := m.mutationPlan[:0]
-	defer func() { m.mutationPlan = ordered }()
+	// times is parallel to ordered as far as the last row that carries its
+	// statement's times, and empty for a batch without any.
+	times := m.mutationTimes[:0]
+	defer func() {
+		m.mutationPlan = ordered
+		clear(times)
+		m.mutationTimes = times[:0]
+	}()
 	iterator := batch.Mutations()
 	for iterator.Next() {
 		mutation := iterator.Mutation()
@@ -2315,6 +2322,7 @@ func (m *Machine) planMutations(
 			ordered[at].delete = mutation.Kind == replication.MutationDelete ||
 				mutation.Kind == replication.MutationDeleteDigestEqual
 			ordered[at].value = mutation.Value
+			times = setMutationTimes(times, at, mutation.Times)
 			// before temporarily owns fixed conditional command metadata until
 			// the snapshot lookup below replaces it with the actual prior value.
 			// This keeps the pooled final workspace at three slice headers.
@@ -2335,6 +2343,7 @@ func (m *Machine) planMutations(
 			before:    mutation.Compare,
 			condition: finalMutationCondition(mutation.Kind),
 		})
+		times = setMutationTimes(times, len(ordered)-1, mutation.Times)
 		if len(ordered) > target.Limits.MaxDistinctMutations {
 			return nil, 0, ResultTargetBound, nil
 		}
@@ -2361,7 +2370,11 @@ func (m *Machine) planMutations(
 	stagedBytes := 0
 	changes := ordered[:0]
 	var affectedRows int64
-	for _, mutation := range ordered {
+	for i, mutation := range ordered {
+		var written *hlc.StatementTimes
+		if i < len(times) {
+			written = times[i]
+		}
 		// A conditional delete carries a fixed length+digest comparison payload
 		// in mutation.value. It is command metadata, never a stored document, so
 		// only puts are constrained by the target document bound.
@@ -2398,7 +2411,7 @@ func (m *Machine) planMutations(
 			if code != ResultApplied {
 				return nil, 0, code, nil
 			}
-			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found)
+			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found, written)
 			if validation != MutationValidationAccept {
 				code, ok := mutationValidationResult(validation)
 				if !ok {
@@ -2457,7 +2470,7 @@ func (m *Machine) planMutations(
 			if mutation.delete {
 				validation = target.Validator.ValidateDelete(mutation.key, current, found)
 			} else {
-				validation = target.Validator.ValidatePut(mutation.key, mutation.value)
+				validation = validateMutationPut(target.Validator, mutation, written)
 			}
 			if validation == MutationValidationAccept {
 				ownership := validateRelationMutationOwnership(
@@ -2600,6 +2613,28 @@ func (m *Machine) planMutations(
 		return bytes.Compare(left.key, right.key)
 	})
 	return changes, affectedRows, ResultApplied, nil
+}
+
+// setMutationTimes records the times of the row at index, if it has any.
+func setMutationTimes(times []*hlc.StatementTimes, index int, t *hlc.StatementTimes) []*hlc.StatementTimes {
+	if index >= len(times) {
+		if t == nil {
+			return times
+		}
+		times = slices.Grow(times, index+1-len(times))[:index+1]
+	}
+	times[index] = t
+	return times
+}
+
+func validateMutationPut(validator MutationValidator, mutation finalMutation, times *hlc.StatementTimes) MutationValidation {
+	if timed, ok := validator.(TimedMutationValidator); ok {
+		return timed.ValidatePutAt(mutation.key, mutation.value, times)
+	}
+	if times != nil {
+		return MutationValidationInvalid
+	}
+	return validator.ValidatePut(mutation.key, mutation.value)
 }
 
 // validateRelationMutationOwnership applies the mutable placement fence after

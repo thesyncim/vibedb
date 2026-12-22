@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -70,4 +71,34 @@ func sqlExprEnv(ctx context.Context, fallback query.SequenceProvider) driver.Exp
 		}
 	}
 	return env
+}
+
+// statementTimes are the times a row staged now for ctx's statement carries
+// to its replicas. The submission time is read per row: it is what
+// clock_timestamp() returns there, and must not precede a DEFAULT evaluated
+// for the same row.
+func statementTimes(ctx context.Context) hlc.StatementTimes {
+	clock, now := sqlClockFrom(ctx), time.Now().UnixMicro()
+	if clock.Statement == 0 {
+		clock.Statement = now
+	}
+	if clock.Transaction == 0 {
+		clock.Transaction = clock.Statement
+	}
+	return hlc.NewStatementTimes(clock.Transaction, clock.Statement, max(now, clock.Statement))
+}
+
+// putRow stages one validated row of the table c describes, with its
+// statement's times when a rule of the table reads the clock.
+func (s *DistributedTxSession) putRow(ctx context.Context, c *driver.ClusterTableConstraints, groupID uint64, key, doc []byte) error {
+	if !c.ReadsClock() {
+		return s.txn.Put(ctx, groupID, key, doc)
+	}
+	return s.txn.PutTimed(ctx, groupID, key, doc, statementTimes(ctx))
+}
+
+// TableReadsClock reports whether rows written to table must carry statement
+// times; see [driver.ClusterTableConstraints.ReadsClock].
+func (s *Snapshot) TableReadsClock(table string) bool {
+	return s.declaredTableConstraints(table).ReadsClock()
 }

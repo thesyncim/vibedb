@@ -64,7 +64,8 @@ const (
 	MaxTransactionManifestPageRecordBytes = transactionManifestHeaderBytes +
 		distributedtxn.ManifestSegmentBytes + recordChecksumLen
 	MaxTransactionNativeMutationRecordBytes = transactionMutationHeaderBytes +
-		replication.MaxMutationKeyBytes + replication.MaxMutationValueBytes + recordChecksumLen
+		replication.MaxMutationKeyBytes + replication.MaxMutationValueBytes +
+		hlc.StatementTimesBytes + recordChecksumLen
 	MaxTransactionIntentRecordBytes = transactionIntentHeaderBytes +
 		replication.MaxMutationKeyBytes + recordChecksumLen
 
@@ -875,6 +876,9 @@ func TransactionNativeMutationDigest(
 	binary.LittleEndian.PutUint16(fixed[0:2], uint16(relation))
 	binary.LittleEndian.PutUint32(fixed[4:8], ordinal)
 	fixed[8] = byte(mutation.Kind)
+	if mutation.Times != nil {
+		fixed[9] = 1
+	}
 	binary.LittleEndian.PutUint32(fixed[12:16], uint32(len(mutation.Key)))
 	binary.LittleEndian.PutUint32(fixed[16:20], uint32(len(mutation.Value)))
 	binary.LittleEndian.PutUint64(fixed[20:28], mutation.ExpectedValueLength)
@@ -882,6 +886,9 @@ func TransactionNativeMutationDigest(
 	_, _ = h.Write(mutation.ExpectedValueDigest[:])
 	_, _ = h.Write(mutation.Key)
 	_, _ = h.Write(mutation.Value)
+	if mutation.Times != nil {
+		_, _ = h.Write(mutation.Times[:])
+	}
 	var digest distributedtxn.Digest
 	_ = h.Sum(digest[:0])
 	return digest
@@ -899,6 +906,9 @@ func AppendTransactionNativeMutation(
 		return dst, ErrTransactionStateCorrupt
 	}
 	total := transactionMutationHeaderBytes + len(mutation.Key) + len(mutation.Value) + recordChecksumLen
+	if mutation.Times != nil {
+		total += hlc.StatementTimesBytes
+	}
 	region := writableAppendRegion(dst, total)
 	if byteSlicesOverlap(region, mutation.Key) || byteSlicesOverlap(region, mutation.Value) {
 		return dst, ErrCodecAlias
@@ -909,6 +919,9 @@ func AppendTransactionNativeMutation(
 	copy(frame[0:8], transactionMutationMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)
 	frame[10] = byte(mutation.Kind)
+	if mutation.Times != nil {
+		frame[11] = 1
+	}
 	binary.LittleEndian.PutUint16(frame[12:14], transactionMutationHeaderBytes)
 	binary.LittleEndian.PutUint32(frame[16:20], uint32(total))
 	binary.LittleEndian.PutUint16(frame[20:22], uint16(len(mutation.Key)))
@@ -923,7 +936,10 @@ func AppendTransactionNativeMutation(
 	cursor := transactionMutationHeaderBytes
 	copy(frame[cursor:], mutation.Key)
 	cursor += len(mutation.Key)
-	copy(frame[cursor:], mutation.Value)
+	cursor += copy(frame[cursor:], mutation.Value)
+	if mutation.Times != nil {
+		copy(frame[cursor:], mutation.Times[:])
+	}
 	sealRecord(frame, transactionMutationChecksumDomain)
 	return dst, nil
 }
@@ -932,7 +948,7 @@ func OpenTransactionNativeMutation(src []byte) (TransactionNativeMutationView, e
 	if len(src) < transactionMutationHeaderBytes+1+recordChecksumLen ||
 		len(src) > MaxTransactionNativeMutationRecordBytes ||
 		!bytes.Equal(src[0:8], transactionMutationMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != transactionCodecSentinel || src[11] != 0 ||
+		binary.LittleEndian.Uint16(src[8:10]) != transactionCodecSentinel || src[11] > 1 ||
 		binary.LittleEndian.Uint16(src[12:14]) != transactionMutationHeaderBytes ||
 		binary.LittleEndian.Uint16(src[14:16]) != 0 ||
 		binary.LittleEndian.Uint32(src[16:20]) != uint32(len(src)) ||
@@ -942,8 +958,9 @@ func OpenTransactionNativeMutation(src []byte) (TransactionNativeMutationView, e
 	}
 	keyBytes64 := uint64(binary.LittleEndian.Uint16(src[20:22]))
 	valueBytes64 := uint64(binary.LittleEndian.Uint32(src[28:32]))
+	timesBytes := uint64(src[11]) * hlc.StatementTimesBytes
 	if keyBytes64 > replication.MaxMutationKeyBytes || valueBytes64 > replication.MaxMutationValueBytes ||
-		uint64(transactionMutationHeaderBytes+recordChecksumLen)+keyBytes64+valueBytes64 != uint64(len(src)) {
+		uint64(transactionMutationHeaderBytes+recordChecksumLen)+keyBytes64+valueBytes64+timesBytes != uint64(len(src)) {
 		return TransactionNativeMutationView{}, ErrTransactionStateCorrupt
 	}
 	keyBytes, valueBytes := int(keyBytes64), int(valueBytes64)
@@ -959,6 +976,9 @@ func OpenTransactionNativeMutation(src []byte) (TransactionNativeMutationView, e
 	valueEnd := keyEnd + valueBytes
 	view.Mutation.Key = src[transactionMutationHeaderBytes:keyEnd:keyEnd]
 	view.Mutation.Value = src[keyEnd:valueEnd:valueEnd]
+	if timesBytes != 0 {
+		view.Mutation.Times = (*hlc.StatementTimes)(src[valueEnd : valueEnd+hlc.StatementTimesBytes])
+	}
 	if view.ID.IsZero() || !transactionRelationValid(view.Relation) ||
 		view.Ordinal >= replication.MaxMutations || !transactionMutationValid(view.Mutation) ||
 		TransactionNativeMutationDigest(view.ID, view.Relation, view.Ordinal, view.Mutation) != view.Digest {
@@ -1611,6 +1631,9 @@ func transactionStateOperationCompatible(
 
 func transactionMutationValid(mutation replication.Mutation) bool {
 	if len(mutation.Key) == 0 || len(mutation.Key) > replication.MaxMutationKeyBytes {
+		return false
+	}
+	if mutation.Times != nil && (!mutation.Kind.StoresRow() || !mutation.Times.Valid()) {
 		return false
 	}
 	zeroExpected := mutation.ExpectedValueLength == 0 &&

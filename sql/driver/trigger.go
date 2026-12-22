@@ -152,6 +152,9 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 			next[pos] = tr
 			copy(next[pos+1:], prev[pos:])
 		}
+		if err := (&tableMeta{Schema: meta.Schema, PrimaryKey: meta.PrimaryKey, PrimaryKeys: meta.PrimaryKeys, Triggers: next}).validateRules(); err != nil {
+			return nil, err
+		}
 	}
 	if temporary {
 		meta.Triggers = next

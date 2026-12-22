@@ -45,9 +45,13 @@ type compiledStmtPool struct {
 	pool       sync.Pool
 }
 
+func checkQuery(predicate string) string {
+	return "SELECT 1 FROM _check WHERE NOT (" + predicate + ")"
+}
+
 func initCompiledStmtPool(p *compiledStmtPool, sql string, columns sqlast.ColumnTypeResolver) {
 	p.sql, p.columns = sql, columns
-	stmt, err := prepareTypedSelect(sql, columns)
+	stmt, err := prepareRule(sql, columns)
 	if err != nil {
 		p.compileErr = err
 		return
@@ -65,7 +69,7 @@ func (p *compiledStmtPool) acquire() (*compiledStmtRunner, error) {
 	if v := p.pool.Get(); v != nil {
 		return v.(*compiledStmtRunner), nil
 	}
-	stmt, err := prepareTypedSelect(p.sql, p.columns)
+	stmt, err := prepareRule(p.sql, p.columns)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +80,7 @@ func (p *compiledStmtPool) release(r *compiledStmtRunner) {
 	if r == nil {
 		return
 	}
-	r.exec.Options.Sequences = nil
+	ExprEnv{}.bind(&r.exec.Options)
 	r.rawSrc.Bind(nil)
 	if p.hot.CompareAndSwap(nil, r) {
 		return
@@ -115,6 +119,8 @@ type compiledTableConstraints struct {
 	checks   []compiledCheckConstraint
 	typed    []typedColumn
 	genCache atomic.Pointer[compiledGenEvalCache]
+	// readsClock says a CHECK or predicate trigger reads the clock.
+	readsClock bool
 }
 
 func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
@@ -205,7 +211,14 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			cc.checks = append(cc.checks, compiledCheckConstraint{sql: checkSQL})
 		}
 		for i := len(meta.Triggers); i < len(cc.checks); i++ {
-			initCompiledStmtPool(&cc.checks[i].runner, "SELECT 1 FROM _check WHERE NOT ("+cc.checks[i].sql+")", meta)
+			initCompiledStmtPool(&cc.checks[i].runner, checkQuery(cc.checks[i].sql), meta)
+		}
+		for i := range cc.checks {
+			if cc.checks[i].action == nil {
+				if d, _, err := selectDependence(cc.checks[i].runner.sql, 0); err == nil && d&dependsClock != 0 {
+					cc.readsClock = true
+				}
+			}
 		}
 	}
 	return cc
@@ -304,7 +317,7 @@ func (df *compiledDefaultField) evalInto(
 			dst = strconv.AppendInt(dst, v, 10)
 			return dst, dst[start:], nil
 		}
-		val, err := evalDefaultExpressionJSON(df.defaultSQL, maxDocumentBytes, ExprEnv{Clock: env.Clock})
+		val, err := evalDefaultExpressionJSON(df.defaultSQL, maxDocumentBytes, ExprEnv{Clock: env.Clock, Replay: env.Replay})
 		if err != nil {
 			return dst, nil, err
 		}
@@ -731,20 +744,35 @@ func validateCheckConstraints(meta *tableMeta, document []byte, clock query.Cloc
 	if hasTriggerActions(meta) {
 		return errTriggerShape
 	}
-	return validateRowChecks(meta, document, true, clock)
+	return validateRowChecks(meta, document, true, ExprEnv{Clock: clock})
 }
 
 // A statement with row actions has already run every BEFORE trigger in name
 // order. Rechecking an earlier predicate against a later rewrite is incorrect.
 func validateAfterBeforeRow(meta *tableMeta, document []byte, clock query.Clock) error {
-	return validateRowChecks(meta, document, !hasTriggerActions(meta), clock)
+	return validateRowChecks(meta, document, !hasTriggerActions(meta), ExprEnv{Clock: clock})
+}
+
+// checkCompileError explains why rule i of the table refuses every write.
+func (m *tableMeta) checkCompileError(i int, check *compiledCheckConstraint) error {
+	err := check.runner.compileErr
+	if errors.Is(err, errRelativeLiteral) {
+		if i < len(m.Triggers) {
+			return fmt.Errorf("vibedb: the table refuses writes until DROP TRIGGER %q: %w", m.Triggers[i].Name, err)
+		}
+		if i -= len(m.Triggers); i < len(m.CheckNames) && m.CheckNames[i] != "" {
+			return fmt.Errorf("vibedb: the table refuses writes until ALTER TABLE ... DROP CONSTRAINT %q, CHECK (%s): %w",
+				m.CheckNames[i], check.sql, err)
+		}
+	}
+	return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, err)
 }
 
 // A schema shadow contains old rows and writes committed before publication.
 // BEFORE triggers apply only to mutations under the published schema.
 // clock is the statement's SQL clock, so now() in a CHECK reads the
 // transaction start like every other expression of the statement.
-func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, clock query.Clock) error {
+func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, env ExprEnv) error {
 	if meta == nil || len(meta.Checks)+len(meta.Triggers) == 0 {
 		return nil
 	}
@@ -762,7 +790,7 @@ func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, cloc
 		}
 		check := &cc.checks[i]
 		if check.runner.compileErr != nil {
-			return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, check.runner.compileErr)
+			return meta.checkCompileError(i, check)
 		}
 		r, err := check.runner.acquire()
 		if err != nil {
@@ -770,10 +798,9 @@ func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, cloc
 		}
 		r.rawSrc.Bind(document)
 		src := query.FromValidatedRaw(&r.rawSrc)
-		r.exec.Options.Clock = clock
+		env.bind(&r.exec.Options)
 		cur, runErr := r.stmt.RunInto(&r.exec, src, nil)
 		violated := runErr == nil && cur.Next()
-		r.exec.Options.Clock = query.Clock{}
 		check.runner.release(r)
 		if runErr != nil {
 			return fmt.Errorf("vibedb: evaluate CHECK (%s): %w", check.sql, runErr)

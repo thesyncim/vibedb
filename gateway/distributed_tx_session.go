@@ -1386,7 +1386,7 @@ func (s *DistributedTxSession) execInsertRows(
 					return driver.Result{}, nil, gErr
 				}
 			}
-			if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
+			if putErr := s.putRow(ctx, constraints, r.groupID, r.key, r.doc); putErr != nil {
 				return driver.Result{}, nil, wrapDistributedTxError(putErr)
 			}
 			if insertedKeys != nil {
@@ -1450,7 +1450,7 @@ func (s *DistributedTxSession) execInsertRows(
 					return driver.Result{}, nil, gErr
 				}
 			}
-			if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
+			if putErr := s.putRow(ctx, constraints, r.groupID, r.key, r.doc); putErr != nil {
 				return driver.Result{}, nil, wrapDistributedTxError(putErr)
 			}
 			if hasOutgoingFKs {
@@ -1562,7 +1562,7 @@ func (s *DistributedTxSession) execInsertRows(
 						return driver.Result{}, nil, gErr
 					}
 				}
-				if putErr := s.txn.Put(ctx, targetGroupID, targetKey, updatedDoc); putErr != nil {
+				if putErr := s.putRow(ctx, constraints, targetGroupID, targetKey, updatedDoc); putErr != nil {
 					return driver.Result{}, nil, wrapDistributedTxError(putErr)
 				}
 				touchedPKs[targetPK] = struct{}{}
@@ -1586,7 +1586,7 @@ func (s *DistributedTxSession) execInsertRows(
 						return driver.Result{}, nil, gErr
 					}
 				}
-				if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
+				if putErr := s.putRow(ctx, constraints, r.groupID, r.key, r.doc); putErr != nil {
 					return driver.Result{}, nil, wrapDistributedTxError(putErr)
 				}
 				touchedPKs[r.pk] = struct{}{}
@@ -1686,7 +1686,7 @@ func (s *DistributedTxSession) execUpdateRows(
 				return err
 			}
 		}
-		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
+		if err := s.putRow(ctx, constraints, row.groupID, row.key, newDoc); err != nil {
 			return wrapDistributedTxError(err)
 		}
 		account(row, newDoc)
@@ -2919,7 +2919,7 @@ func (s *DistributedTxSession) applyRowMoves(
 		if err := s.txn.Delete(ctx, mv.row.groupID, mv.row.key); err != nil {
 			return wrapDistributedTxError(err)
 		}
-		if err := s.txn.Put(ctx, mv.newGroupID, mv.newKey, mv.newDoc); err != nil {
+		if err := s.putRow(ctx, snap.declaredTableConstraints(table), mv.newGroupID, mv.newKey, mv.newDoc); err != nil {
 			return wrapDistributedTxError(err)
 		}
 	}

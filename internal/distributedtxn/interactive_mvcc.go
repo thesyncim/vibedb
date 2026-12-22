@@ -289,6 +289,9 @@ type WriteIntent struct {
 	Op    WriteOp
 	Key   []byte
 	Value []byte
+	// Times are the writing statement's times, borrowed like Value, when a
+	// rule of the row's table reads the clock. Otherwise nil.
+	Times *hlc.StatementTimes
 }
 
 // IntentRecord is the durable binary representation of a single shard write intent.

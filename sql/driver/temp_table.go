@@ -1770,13 +1770,8 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		meta.CheckNames = checkNames
 	}
 
-	// Pre-compile defaults/checks to catch invalid default/check syntax at CREATE time.
-	if cc := meta.compiledConstraintsFor(); cc != nil {
-		for i := range cc.checks {
-			if cc.checks[i].runner.compileErr != nil {
-				return nil, fmt.Errorf("vibedb: CHECK constraint %q: %w", cc.checks[i].sql, cc.checks[i].runner.compileErr)
-			}
-		}
+	if err := meta.validateRules(); err != nil {
+		return nil, err
 	}
 
 	var fks []memoryFK
@@ -2266,7 +2261,9 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			}
 		}
 		next.meta.Schema = newMeta
-		next.meta.invalidateCompiledConstraints()
+		if err := next.meta.validateRules(); err != nil {
+			return nil, err
+		}
 		next.schema = schema
 
 		// Backfill DEFAULT/generated values on existing rows and validate.
@@ -2487,7 +2484,9 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 		if alt != nil && alt.Column.CheckSQL != "" {
 			next.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
-			next.meta.invalidateCompiledConstraints()
+			if err := next.meta.validateRules(); err != nil {
+				return nil, err
+			}
 			if err := c.revalidateTempTableRows(next, limits); err != nil {
 				return nil, err
 			}

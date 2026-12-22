@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson"
 )
@@ -18,7 +19,7 @@ type conflictReplacementValidator struct {
 	calls int
 }
 
-func (v *conflictReplacementValidator) MaterializeConflict(key, candidate, program, current []byte, found bool) ([]byte, bool, MutationValidation) {
+func (v *conflictReplacementValidator) MaterializeConflict(key, candidate, program, current []byte, found bool, _ *hlc.StatementTimes) ([]byte, bool, MutationValidation) {
 	v.calls++
 	if !vibejson.Valid(program) {
 		return nil, false, MutationValidationInvalid

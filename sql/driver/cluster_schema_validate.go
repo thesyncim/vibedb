@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -139,12 +140,19 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 				return err
 			}
 		}
-		if err := validateGeneratedColumnDefs(create.Columns); err != nil {
+		if err := validateGeneratedColumnDefs(create.Columns); errors.Is(err, ErrNotImmutable) {
+			return err
+		} else if err != nil {
 			return refuse(create.Pos, err.Error())
 		}
 		for i := range create.Columns {
 			if err := clusterColumnRefusal(text, &create.Columns[i], false); err != nil {
 				return err
+			}
+		}
+		if create.AsQuery == nil {
+			if compiled, err := CompileClusterTableConstraints(text); err == nil && compiled != nil {
+				return compiled.meta.validateRules()
 			}
 		}
 	case vibesql.KindAlterTable:

@@ -69,6 +69,7 @@ type Machine struct {
 	dataChainHash      *dataChainHasher
 	entryHasher        normalEntryHasher
 	mutationPlan       []finalMutation
+	mutationTimes      []*hlc.StatementTimes // planMutations scratch; empty between batches
 	canonicalMutations canonicalMutationScratch
 	commandPlanScratch commandPlanScratch
 	intentScratch      intentWorkspace

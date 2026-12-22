@@ -1613,7 +1613,7 @@ func (s *DistributedTxSession) finishCascadedUpdates(ctx context.Context, snap *
 		}
 	}
 	for _, u := range rows {
-		if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
+		if err := s.putRow(ctx, c, u.row.groupID, u.row.key, u.newDoc); err != nil {
 			return wrapDistributedTxError(err)
 		}
 	}

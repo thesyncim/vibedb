@@ -72,6 +72,11 @@ func (r *statementScalar) evalFunc(
 	argIdx := node.funcArgs
 	argc := len(argIdx)
 	name := node.funcName
+	if r.replay {
+		if err := r.replayError(name); err != nil {
+			return statementScalarValue{}, err
+		}
+	}
 
 	// Non-strict functions (handle NULLs themselves).
 	switch name {
@@ -159,6 +164,9 @@ func (r *statementScalar) evalFunc(
 			at = microsTime(r.clock.Statement)
 		case "clock_timestamp":
 			at = time.Now()
+			if r.clock.Submitted != 0 {
+				at = microsTime(r.clock.Submitted)
+			}
 		default:
 			at = microsTime(r.clock.Transaction)
 		}

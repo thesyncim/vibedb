@@ -45,6 +45,7 @@ type clusterTable struct {
 	scanCtx    context.Context
 	scanShard  int       // t.shards slot of the batch the sink holds
 	fetchSlot  func(int) // t.fetchShard, bound once
+	readsClock bool      // rows carry their statement's times
 }
 
 // clusterGetGroup is one shard's share of a Get.
@@ -91,7 +92,7 @@ func (t *clusterTable) reset(txn *distributedtxn.InteractiveTxn, snap *Snapshot,
 	if err != nil {
 		return err
 	}
-	t.txn = txn
+	t.txn, t.readsClock = txn, snap.TableReadsClock(table)
 	t.prefix = append(append(t.prefix[:0], table...), 0, 0)
 	t.arity, t.bits, t.manifest, t.shards = spec.Arity, spec.EffectiveBucketBits(), manifest, shards
 	return nil
@@ -397,6 +398,9 @@ func (t *clusterTable) Put(ctx context.Context, key, doc []byte) error {
 	group, err := t.route(key)
 	if err != nil {
 		return err
+	}
+	if t.readsClock {
+		return wrapDistributedTxError(t.txn.PutTimed(ctx, group, t.rowKey(key), doc, statementTimes(ctx)))
 	}
 	return wrapDistributedTxError(t.txn.Put(ctx, group, t.rowKey(key), doc))
 }
