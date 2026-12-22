@@ -86,7 +86,8 @@ func buildSchemaThroughControl(t *testing.T, activator *rf3SchemaActivator, requ
 	return target
 }
 
-func seedSchemaBuildReplica(t *testing.T, member *rf3testfixture.PreparedMember, persist ...func(uint64, []byte)) {
+// seedSchemaBuildReplica returns a function that writes one more row.
+func seedSchemaBuildReplica(t *testing.T, member *rf3testfixture.PreparedMember, persist ...func(uint64, []byte)) func() {
 	t.Helper()
 	b := member.Base.Binding
 	command := replication.Command{ClusterID: replication.ID128(b.ClusterID), ClusterIncarnation: replication.ID128(b.ClusterIncarnation),
@@ -122,12 +123,12 @@ func seedSchemaBuildReplica(t *testing.T, member *rf3testfixture.PreparedMember,
 	}
 	opened := apply(uint32(replicatedstate.ResultSessionOpened))
 	command.Kind, command.NextDeadlineUnixNano, command.ClientEpoch = replication.CommandMutationBatch, 0, opened.ClientEpoch
-	for first := 0; first < 1000; first += 64 {
+	write := func(first, end int) {
 		command.ClientSequence++
 		command.AckThrough = command.ClientSequence - 1
 		command.Fingerprint = sha256.Sum256([]byte(fmt.Sprintf("schema-build-seed-%d", first)))
 		mutations := make([]replication.Mutation, 0, 64)
-		for i := first; i < min(first+64, 1000); i++ {
+		for i := first; i < end; i++ {
 			id := fmt.Sprintf("employee-%04d", i)
 			document := []byte(fmt.Sprintf(`{"id":%q,"name":"Alex","team":"Engineering","city":"Lisbon","score":%d,"active":true}`, id, i))
 			mutations = append(mutations, replication.Mutation{Kind: replication.MutationPut, Key: rf3FaultKey(t, id), Value: document})
@@ -135,14 +136,22 @@ func seedSchemaBuildReplica(t *testing.T, member *rf3testfixture.PreparedMember,
 		command.Batches = []replication.RelationMutationBatch{{Relation: 1, Mutations: mutations}}
 		apply(uint32(replicatedstate.ResultApplied))
 	}
+	for first := 0; first < 1000; first += 64 {
+		write(first, min(first+64, 1000))
+	}
+	return func() { write(1000, 1001) }
 }
 
 // Real durable stores for three replica identities exercise the actual shard
 // builder and installer adapter. This is not a simulated quorum/activation;
-// those remain the responsibility of the schema rollout process tests.
+// those remain the responsibility of the schema rollout process tests. An image
+// prepared at a cut stays usable while later entries change no row or schema.
 func TestRF3SchemaBuildReplicasAndExactPrepareCut(t *testing.T) {
-	for _, advance := range []bool{false, true} {
-		t.Run(fmt.Sprintf("advance=%t", advance), func(t *testing.T) {
+	for _, after := range []struct {
+		name         string
+		write, empty bool
+	}{{name: "nothing"}, {name: "empty entry", empty: true}, {name: "write", write: true}, {name: "write and empty entry", write: true, empty: true}} {
+		t.Run(after.name, func(t *testing.T) {
 			var first sqldriver.ReplicatedSchemaDDLTarget
 			for replica := 1; replica <= 3; replica++ {
 				options := rf3testfixture.DurableGatewayMemberProfiles()[rf3testfixture.DurableGatewayDataAGroup]
@@ -161,7 +170,7 @@ func TestRF3SchemaBuildReplicasAndExactPrepareCut(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = member.Close() })
-				seedSchemaBuildReplica(t, member)
+				writeOne := seedSchemaBuildReplica(t, member)
 				group := groupFromBinding(member.Base.Binding)
 				state := &rf3SchemaGeneration{path: member.SQLPath, wal: member.WAL, base: member.Base, applyID: member.ApplyIdentity, apply: member.Apply}
 				activator := &rf3SchemaActivator{groups: map[raftmember.GroupKey]*rf3SchemaGeneration{group: state}}
@@ -198,8 +207,11 @@ func TestRF3SchemaBuildReplicasAndExactPrepareCut(t *testing.T) {
 				if _, err := activator.BuildSchema(t.Context(), bad, sql); !errors.Is(err, schemainstall.ErrConflict) {
 					t.Fatalf("stale allocation accepted: %v", err)
 				}
-				if advance {
-					if _, err := member.Apply.ApplyNormal(raftmodel.ApplyMeta{Index: request.SourceApplied + 1, Term: 2}, nil); err != nil {
+				if after.write {
+					writeOne()
+				}
+				if after.empty {
+					if _, err := member.Apply.ApplyNormal(raftmodel.ApplyMeta{Index: member.Apply.Applied() + 1, Term: 2}, nil); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -213,7 +225,7 @@ func TestRF3SchemaBuildReplicasAndExactPrepareCut(t *testing.T) {
 					ToSchemaGeneration: target.Proof.Catalog.SchemaGeneration, ToRelationManifestDigest: target.Proof.Catalog.RelationManifestDigest,
 					ApplyContractDigest: target.Proof.ApplyContract, BundleDigest: target.Proof.Catalog.Digest, BundleBytes: uint64(len(target.Catalog))}
 				witness, err := activator.Stage(t.Context(), install, install.BundleDigest, "")
-				if advance {
+				if after.write {
 					if !errors.Is(err, schemainstall.ErrConflict) {
 						t.Fatalf("silently prepared stale target: %v", err)
 					}
