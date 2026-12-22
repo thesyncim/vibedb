@@ -574,6 +574,9 @@ func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 		for _, c := range s.Columns {
 			walkScalar(c.Scalar)
 			walkExpr(c.AggFilter)
+			for _, o := range c.AggOrder {
+				walkScalar(o.Scalar)
+			}
 			if c.Window != nil {
 				walkScalar(c.Window.ArgumentScalar)
 				walkWindowSpec(c.Window.Spec)
@@ -1462,6 +1465,10 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			}
 			walkScalar(c.Scalar)
 			walkExpr(c.AggFilter)
+			for _, o := range c.AggOrder {
+				addPath(o.Path)
+				walkScalar(o.Scalar)
+			}
 			if c.Window != nil {
 				addPath(c.Window.Argument)
 				walkScalar(c.Window.ArgumentScalar)
