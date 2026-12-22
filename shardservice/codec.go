@@ -2473,7 +2473,7 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		if d.bad() {
 			return d.why
 		}
-		if policy != ReadIntentsWait {
+		if policy == ReadIntentsRefuse || policy > ReadIntentsDefer {
 			return errBadReadIntents
 		}
 		req.ReadIntents = policy

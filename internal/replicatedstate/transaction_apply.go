@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -17,38 +18,37 @@ var ErrTransactionIntentActive = errors.New("replicatedstate: transaction intent
 // TransactionIntentActiveError is a read refused by a prepared transaction's
 // intent. Owner is the intent's transaction ID, so the reader can go
 // straight to that transaction's record instead of searching for it; it is
-// zero when a whole-relation read met some intent. Released is closed once a
-// later publication removes intents: the reader may then try again. It
-// matches ErrTransactionIntentActive.
+// zero when a whole-relation read met some intent. Released is closed once the
+// reader may try again: by the next publication that removes intents, or for
+// a whole-relation read by the one that removes the last. It matches
+// ErrTransactionIntentActive.
 type TransactionIntentActiveError struct {
 	Owner    distributedtxn.ID
 	Released <-chan struct{}
 }
 
-// intentRelease is the machine's current wait for a release. A refused read
-// creates it, so a machine whose reads meet no intent never allocates one.
-type intentRelease struct{ done chan struct{} }
+// intentWaiters is a channel that refused reads share until it is closed. The
+// first of them creates it, so a machine whose reads meet no intent never
+// allocates one.
+type intentWaiters struct{ current atomic.Pointer[chan struct{}] }
 
-// intentReleasedLocked returns a channel closed by the next publication that
-// removes intents. The caller holds m.mu, under which it saw the intent, so
-// that publication cannot come first.
-func (m *Machine) intentReleasedLocked() <-chan struct{} {
+// join returns the channel. The caller holds the machine's lock, under which
+// it saw the intent, so the publication it waits for cannot come first.
+func (w *intentWaiters) join() <-chan struct{} {
 	for {
-		if wait := m.intentRelease.Load(); wait != nil {
-			return wait.done
+		if done := w.current.Load(); done != nil {
+			return *done
 		}
-		wait := &intentRelease{done: make(chan struct{})}
-		if m.intentRelease.CompareAndSwap(nil, wait) {
-			return wait.done
+		done := make(chan struct{})
+		if w.current.CompareAndSwap(nil, &done) {
+			return done
 		}
 	}
 }
 
-// wakeIntentReadersLocked runs under m.mu held for writing, after the state
-// without the released intents is published.
-func (m *Machine) wakeIntentReadersLocked() {
-	if wait := m.intentRelease.Swap(nil); wait != nil {
-		close(wait.done)
+func (w *intentWaiters) wake() {
+	if done := w.current.Swap(nil); done != nil {
+		close(*done)
 	}
 }
 

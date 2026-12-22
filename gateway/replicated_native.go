@@ -1163,6 +1163,8 @@ type ReplicatedRefusalError struct {
 	// LockHolderTag is the owner tag of the row-lock holder a row-lock or
 	// deadlock refusal names in IntentOwner.
 	LockHolderTag uint64
+	// group is the participant group that refused a routed SQL read.
+	group uint64
 }
 
 // replicatedResponseRefusal preserves one refusal response, with the intent

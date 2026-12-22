@@ -379,12 +379,6 @@ func (e *Executor) queryWithProfileValidation(
 	directTarget *shardservice.DirectSQLTarget,
 	preparedCache ...*preparedQueryExecution,
 ) (res *Result, err error) {
-	// Only this statement's own routed read may stream. Nested reads (the
-	// coordinator's inputs, subqueries) must return their rows.
-	streamRequest, _ := ctx.Value(sqlStreamRequestKey{}).(*sqlStreamRequest)
-	if streamRequest != nil {
-		ctx = context.WithValue(ctx, sqlStreamRequestKey{}, noSQLStream{})
-	}
 	started := time.Now()
 	defer func() {
 		dur := time.Since(started)
@@ -395,6 +389,65 @@ func (e *Executor) queryWithProfileValidation(
 	}()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	deadline, round := started.Add(profile.GlobalDeadline), started
+	var pending error
+	for {
+		res, err = e.queryRound(ctx, q, profile, preparedParams, directTarget, preparedCache...)
+		if pending != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			// The executor's own bound ended the wait, not the client.
+			return nil, pending
+		}
+		if err == nil || !errors.Is(err, ErrReplicatedReadIntentActive) {
+			return res, err
+		}
+		pending = err
+		// A shard held back rows of a pending transaction. It has already
+		// waited for the release, and no row has left the gateway, so read
+		// every shard again: the cuts stay as close together as in a first
+		// round, and the wait does not come between them.
+		now := time.Now()
+		if now.Sub(round) >= shardservice.ReadIntentHandback {
+			e.settlePendingRead(ctx, err)
+			now = time.Now()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if profile.GlobalDeadline = deadline.Sub(now); profile.GlobalDeadline <= 0 {
+			return nil, pending
+		}
+		round = now
+	}
+}
+
+// settlePendingRead settles the transaction that held up a read for a whole
+// shard wait, in case its own gateway is gone.
+func (e *Executor) settlePendingRead(ctx context.Context, err error) {
+	var refusal *ReplicatedRefusalError
+	transport, native := e.client.(*ReplicatedSQLTransport)
+	if !native || !errors.As(err, &refusal) {
+		return
+	}
+	if settler := transport.Executor.intentSettler.Load(); settler != nil {
+		settler.settleIntentConflict(ctx, refusal.group, err)
+	}
+}
+
+// queryRound runs a read once, with its catalog retries.
+func (e *Executor) queryRound(
+	ctx context.Context,
+	q Query,
+	profile Profile,
+	preparedParams int,
+	directTarget *shardservice.DirectSQLTarget,
+	preparedCache ...*preparedQueryExecution,
+) (res *Result, err error) {
+	// Only this statement's own routed read may stream. Nested reads (the
+	// coordinator's inputs, subqueries) must return their rows.
+	streamRequest, _ := ctx.Value(sqlStreamRequestKey{}).(*sqlStreamRequest)
+	if streamRequest != nil {
+		ctx = context.WithValue(ctx, sqlStreamRequestKey{}, noSQLStream{})
 	}
 	if e.resourceGuard != nil {
 		if err := e.resourceGuard.AdmitRead(); err != nil {
@@ -662,7 +715,7 @@ func (e *Executor) queryWithProfileValidation(
 		e.metrics.observeRoute(pl.kind, len(pl.calls), pl.scatter)
 
 		if nativeAttempt != nil && len(pl.calls) == 1 {
-			nativeAttempt.directTarget = directTarget
+			nativeAttempt.directTarget, nativeAttempt.oneShard = directTarget, true
 		}
 		dispatchContext := attemptContext
 		if streamRequest != nil {

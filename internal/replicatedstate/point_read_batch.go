@@ -295,7 +295,7 @@ func (m *Machine) PointReadBatchAdmittedInto(
 				return lookupErr
 			}
 			if blocked {
-				return &TransactionIntentActiveError{Owner: owner}
+				return &TransactionIntentActiveError{Owner: owner, Released: m.intentReleased.join()}
 			}
 			return nil
 		})

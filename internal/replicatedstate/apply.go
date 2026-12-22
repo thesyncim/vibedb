@@ -3409,7 +3409,10 @@ func (m *Machine) persistTransitionRows(
 	m.initialized = true
 	m.publication = m.publicationFromState(next)
 	if intentsReleased {
-		m.wakeIntentReadersLocked()
+		m.intentReleased.wake()
+		if next.TransactionIntentRows == 0 {
+			m.intentsCleared.wake()
+		}
 	}
 	if firstState {
 		if err := m.certifyFirstStateLocked(); err != nil {

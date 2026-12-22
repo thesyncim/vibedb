@@ -30,11 +30,14 @@ var ErrReplicatedSQLPlanUnsupported = errors.New("gateway: RF3 SQL does not yet 
 type replicatedSQLAttempt struct {
 	snapshot         *Snapshot
 	skipObservations bool
-	directTarget     *shardservice.DirectSQLTarget
-	endpoints        [ServingReplicaCount]ReplicatedEndpoint
-	result           Result
-	mu               sync.Mutex
-	observations     []ReplicatedGroupReadObservation
+	// oneShard marks a statement whose only read is one shard call. It may
+	// wait for a pending transaction and still read a single cut.
+	oneShard     bool
+	directTarget *shardservice.DirectSQLTarget
+	endpoints    [ServingReplicaCount]ReplicatedEndpoint
+	result       Result
+	mu           sync.Mutex
+	observations []ReplicatedGroupReadObservation
 }
 
 func (a *replicatedSQLAttempt) resultObservations() []ReplicatedGroupReadObservation {
@@ -86,10 +89,19 @@ func (transport *ReplicatedSQLTransport) Do(ctx context.Context, _ string, req *
 	// A statement outside a transaction waits for pending transactions; a
 	// transaction's own reads do not come through here.
 	if req.ExecutionMode == shardservice.ExecutionReadOnly {
-		req.ReadIntents = shardservice.ReadIntentsWait
+		req.ReadIntents = shardservice.ReadIntentsDefer
+		if attempt.oneShard {
+			req.ReadIntents = shardservice.ReadIntentsWait
+		}
 	}
 	response, err := transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
 	req.RoutingVersion, req.Extensions, req.ReadIntents = planned, "", shardservice.ReadIntentsRefuse
+	if err != nil {
+		var refusal *ReplicatedRefusalError
+		if errors.As(err, &refusal) {
+			refusal.group = DistributedShardGroupID(route.Distribution, route.Shard)
+		}
+	}
 	return response, err
 }
 

@@ -397,6 +397,11 @@ const (
 	// refusal so that the gateway can settle the transaction of a lost
 	// gateway; the gateway then asks again.
 	ReadIntentsWait
+	// ReadIntentsDefer waits like ReadIntentsWait and then answers with the
+	// refusal all the same. A statement that reads several shards uses it: it
+	// drops every answer and reads all shards again, because a row set read
+	// before the wait and one read after it can disagree on a transaction.
+	ReadIntentsDefer
 )
 
 // String renders the policy name for diagnostics.

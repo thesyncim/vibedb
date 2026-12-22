@@ -970,6 +970,8 @@ func (e *Executor) analyzeSingleTable(
 		attemptCtx = context.WithValue(ctx, replicatedSQLSnapshotKey{}, &replicatedSQLAttempt{
 			snapshot:         snap,
 			skipObservations: true,
+			// Statistics are estimates: each shard may wait on its own.
+			oneShard: true,
 		})
 	}
 	var readCut hlc.Timestamp

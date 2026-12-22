@@ -65,7 +65,9 @@ A lost serving fence or leadership change can invalidate a pending
 read. A SQL read outside a transaction that meets a prepared transaction
 waits on the shard until the release, or until the client cancels or its
 statement timeout ends. A scan waits for every prepared transaction in the
-group, a primary-key read only for its key. While it waits, the read holds
+group, a primary-key read only for its key. A read of several shards then
+reads all of them again, so that the wait does not come between their cuts.
+While it waits, the read holds
 no snapshot. A read inside a transaction fails with SQLSTATE 40001 instead.
 Historical reads have separate [admission rules](as-of-reads.md#the-window).
 

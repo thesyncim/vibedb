@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -109,6 +110,57 @@ func TestLiveRF3ReadsWaitForPendingTransactions(t *testing.T) {
 	}
 	requireIntentWaitRows(t, <-scan, map[string]int{h.leftKey: 41, h.rightKey: 42})
 	requireIntentWaitRows(t, <-read, map[string]int{h.leftKey: 41})
+}
+
+// While a scan waits for a transaction on the left shard, another one commits
+// on both shards. The right shard had already answered; keeping that answer
+// would show the second transaction on the left shard alone.
+func TestLiveRF3ScanNeverShowsHalfATransactionAfterWaiting(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	a := newLiveRF3RecordGateway(t, h, time.Minute)
+	session := h.openRoutedReadSession(t)
+	ctx, err := serviceauthzContext(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := hlc.NewClock(nil, 50*time.Millisecond)
+	readTS := clock.Now()
+	first := distributedtxn.DecisionRecord{TxnID: 1, Status: distributedtxn.TxnDecisionPending,
+		CommitTS: readTS.Next(), Participants: []uint64{h.leftGroup}}
+	if err := a.decisions.PutDecision(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.StageIntents(ctx, h.leftGroup, 1, readTS, first.CommitTS, []distributedtxn.WriteIntent{{
+		Op: distributedtxn.WriteOpPut, Key: EncodeDistributedKey("messages", h.leftKey2), Value: liveRF3Row(h.leftKey2, 70),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	scan := startIntentWaitQuery(t, session, intentWaitScan)
+	requireStillWaiting(t, scan, 200*time.Millisecond)
+
+	commitTS, participants := a.stageBoth(t, h, 2, liveRF3Row(h.leftKey, 71), liveRF3Row(h.rightKey, 72))
+	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
+		TxnID: 2, Status: distributedtxn.TxnDecisionCommitted, CommitTS: commitTS, Participants: participants,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range participants {
+		if err := a.store.ResolveIntent(ctx, group, 2, commitTS, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireStillWaiting(t, scan, 100*time.Millisecond)
+	first.Status = distributedtxn.TxnDecisionCommitted
+	if first.CommitTS, err = a.store.PreparedTimestamp(h.leftGroup, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.decisions.PutDecision(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.ResolveIntent(ctx, h.leftGroup, 1, first.CommitTS, true); err != nil {
+		t.Fatal(err)
+	}
+	requireIntentWaitRows(t, <-scan, map[string]int{h.leftKey2: 70, h.leftKey: 71, h.rightKey: 72})
 }
 
 // The gateway of a committed transaction is gone before it released either

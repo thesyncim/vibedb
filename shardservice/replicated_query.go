@@ -322,7 +322,8 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 		budget.resultBytes = min(budget.resultBytes, int(request.MaxValueBytes))
 		response, grow := server.executeReplicatedQueryTierCallInto(ctx, request, state, inner, owner, budget, maximum, authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, dst)
 		if !grow {
-			if inner.ReadIntents == ReadIntentsWait && intents.again(ctx, response) {
+			if inner.ReadIntents != ReadIntentsRefuse && intents.again(ctx, response) &&
+				inner.ReadIntents == ReadIntentsWait {
 				continue
 			}
 			if response.Kind == ReplicatedQueryResult {
@@ -1276,11 +1277,11 @@ func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *Replica
 	return response
 }
 
-// readIntentHandback is how long the shard keeps one request waiting for
+// ReadIntentHandback is how long the shard keeps one request waiting for
 // intents before it answers with the refusal. It does not bound the read:
 // the gateway settles the owning transaction if its own gateway is gone,
 // which the shard cannot do, and asks again.
-const readIntentHandback = time.Second
+const ReadIntentHandback = time.Second
 
 // readIntentWait is one request's wait for intents. The read holds nothing
 // while it waits: its cut, memory reservation and serving lease are gone, so
@@ -1294,7 +1295,7 @@ func (wait *readIntentWait) again(ctx context.Context, response *ReplicatedRespo
 		return false
 	}
 	if wait.handback == nil {
-		wait.handback = time.NewTimer(readIntentHandback)
+		wait.handback = time.NewTimer(ReadIntentHandback)
 	}
 	select {
 	case <-response.intentReleased:

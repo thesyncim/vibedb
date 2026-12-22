@@ -26,7 +26,7 @@ func TestReadIntentsCodec(t *testing.T) {
 		t.Fatalf("decoded %+v err=%v", decoded, err)
 	}
 	at := bytes.LastIndex(frame.Bytes(), []byte{readIntentsMarker, byte(ReadIntentsWait)})
-	for _, value := range []byte{0, 2} {
+	for _, value := range []byte{0, 3} {
 		bad := bytes.Clone(frame.Bytes())
 		bad[at+1] = value
 		if _, err := DecodeRequest(bytes.NewReader(bad)); err == nil {
@@ -78,11 +78,19 @@ func TestReadWaitsForIntentReleaseOnlyWhenAsked(t *testing.T) {
 		t.Fatalf("refusal %v after %d reads, want one more read after the release", got.Refusal, waited.pointCall)
 	}
 
+	deferred := &intentWaitOwner{released: make(chan struct{})}
+	time.AfterFunc(20*time.Millisecond, func() { close(deferred.released) })
+	started := time.Now()
+	if got := run(t.Context(), ReadIntentsDefer, deferred); got.Refusal != ReplicatedRefusalReadIntentActive ||
+		deferred.pointCall != 1 || time.Since(started) < 20*time.Millisecond {
+		t.Fatalf("refusal %v after %d reads and %v, want the refusal once the release came", got.Refusal, deferred.pointCall, time.Since(started))
+	}
+
 	canceled, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(20*time.Millisecond, cancel)
-	started := time.Now()
+	started = time.Now()
 	left := &intentWaitOwner{released: make(chan struct{})}
-	if got := run(canceled, ReadIntentsWait, left); got.Refusal != ReplicatedRefusalReadIntentActive || time.Since(started) >= readIntentHandback {
+	if got := run(canceled, ReadIntentsWait, left); got.Refusal != ReplicatedRefusalReadIntentActive || time.Since(started) >= ReadIntentHandback {
 		t.Fatalf("canceled wait: refusal %v after %v", got.Refusal, time.Since(started))
 	}
 }

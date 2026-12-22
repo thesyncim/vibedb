@@ -203,7 +203,7 @@ func (m *Machine) dataReadCutInto(
 		selected |= bit
 	}
 	if asOf == nil && !committedOnly && m.state.TransactionIntentRows != 0 {
-		err := &TransactionIntentActiveError{Released: m.intentReleasedLocked()}
+		err := &TransactionIntentActiveError{Released: m.intentsCleared.join()}
 		m.mu.RUnlock()
 		return err
 	}
