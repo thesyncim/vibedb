@@ -31,7 +31,7 @@ func TestPostgreSQLTopologyRaceWritesNeverFailInternal(t *testing.T) {
 		{"route not converged", "40001", errors.Join(ErrDurableSQLNotAdmitted, ErrReplicatedRouteNotConverged, raftservice.ErrServingFence)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, client := newWriteClassPGServer(t, func(Query) error { return tc.err }, false)
+			server, client := newWriteClassPGServer(t, func(Query) error { return tc.err }, false, false)
 			client.mu.Lock()
 			client.leader = 2
 			client.mu.Unlock()

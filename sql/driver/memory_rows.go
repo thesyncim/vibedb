@@ -15,7 +15,8 @@ import (
 // The session is single-consumer. There are no concurrent readers to fence.
 type memoryRows struct {
 	columns    *memoryColumns
-	heap       *heapCopy // the rows as the query engine reads them, nil after a change
+	heap       *heapCopy        // the rows as the query engine reads them, nil after a change
+	unique     *uniqueDirectory // who holds each unique value, nil until a write asks
 	order      []memoryRow
 	slots      []int
 	pages      []memoryPage
@@ -46,6 +47,7 @@ type memoryPage struct {
 func (m *memoryRows) clone() memoryRows {
 	cp := *m
 	cp.heap = nil
+	cp.unique = m.unique.clone()
 	if m.columns != nil {
 		cp.columns = m.columns.clone()
 		return cp
@@ -191,6 +193,9 @@ func (m *memoryRows) rebuild(size int) {
 	} else {
 		clear(m.slots)
 	}
+	if len(m.order) != m.count {
+		m.unique = nil // the rows after a hole get new positions
+	}
 	n := 0
 	for _, r := range m.order {
 		if r.page == 0 {
@@ -277,6 +282,7 @@ func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
 			r := m.store(key, doc)
 			m.order = append(m.order, r)
 			m.count++
+			m.moveUnique(len(m.order)-1, nil, doc)
 			return m.key(r), m.value(r)
 		}
 		m.rebuild(8)
@@ -290,6 +296,7 @@ func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
 	m.index(len(m.order), key)
 	m.order = append(m.order, r)
 	m.count++
+	m.moveUnique(len(m.order)-1, nil, doc)
 	return m.key(r), m.value(r)
 }
 
@@ -311,6 +318,7 @@ func (m *memoryRows) putRow(key string, doc []byte, private bool) (string, []byt
 func (m *memoryRows) replace(i int, doc []byte, private bool) {
 	m.heap = nil
 	r := m.order[i]
+	m.moveUnique(i, m.value(r), doc)
 	if private {
 		page := &m.pages[r.page-1]
 		data := page.data
@@ -342,6 +350,7 @@ func (m *memoryRows) removeRow(key string, private bool) bool {
 		return false
 	}
 	m.heap = nil
+	m.moveUnique(i, m.value(m.order[i]), nil)
 	if len(m.slots) != 0 {
 		mask := len(m.slots) - 1
 		for pos := (hole + 1) & mask; m.slots[pos] != 0; pos = (pos + 1) & mask {

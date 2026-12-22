@@ -69,6 +69,7 @@ type plan struct {
 	limit        int
 	offset       int
 	hasLimit     bool
+	apart        bool // return each shard's rows in Result.parts, uncopied
 	aggregates   []sqlast.AggKind
 	// extremeOrders orders each MIN or MAX column's states (planner).
 	extremeOrders []aggregateArg

@@ -115,8 +115,8 @@ func TestReplicatedTriggerFunctionDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{"DROP FUNCTION guard_n()", strings.Replace(distributedGuard, "CREATE", "CREATE OR REPLACE", 1)} {
-		var state sqlStateError
-		if err := changeGuard(ctx, b, q); !errors.As(err, &state) || state.code != "2BP01" {
+		var state interface{ SQLState() string }
+		if err := changeGuard(ctx, b, q); !errors.As(err, &state) || state.SQLState() != "2BP01" {
 			t.Fatal(q, err)
 		}
 	}

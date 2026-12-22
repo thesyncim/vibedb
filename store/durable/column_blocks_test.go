@@ -12,7 +12,6 @@ import (
 
 // blockValues renders every row of column b, "" for a row without a value.
 func blockValues(dst []string, rows int, b *storeio.ColumnBlock) []string {
-	next := make([]int, len(b.Shapes))
 	var render func(b *storeio.ColumnBlock, i int) string
 	render = func(b *storeio.ColumnBlock, i int) string {
 		switch b.Kind {
@@ -25,16 +24,14 @@ func blockValues(dst []string, rows int, b *storeio.ColumnBlock) []string {
 		case storeio.ColumnBlockJSON:
 			return string(b.Data[b.Spans[i].Start:b.Spans[i].End])
 		}
-		shape := &b.Shapes[b.Codes[i]]
 		var out strings.Builder
 		at := uint32(0)
-		for h, end := range shape.Holes {
-			out.Write(shape.Static[at:end])
-			out.WriteString(render(&shape.Columns[h], next[b.Codes[i]]))
+		for h, end := range b.Shape.Holes {
+			out.Write(b.Shape.Static[at:end])
+			out.WriteString(render(&b.Shape.Columns[h], i))
 			at = end
 		}
-		out.Write(shape.Static[at:])
-		next[b.Codes[i]]++
+		out.Write(b.Shape.Static[at:])
 		return out.String()
 	}
 	value := 0
@@ -108,7 +105,7 @@ func TestColumnBlockShapes(t *testing.T) {
 		if _, err := snapshot.VisitColumnBlocks(filter, []byte(lower), []byte(upper), false, -1, &scratch,
 			func(n int, columns []storeio.ColumnBlock) error {
 				for c := range columns {
-					if columns[c].Kind == storeio.ColumnBlockShapes {
+					if columns[c].Kind == storeio.ColumnBlockShape {
 						split++
 						if !shapes {
 							t.Fatal("split without being asked")

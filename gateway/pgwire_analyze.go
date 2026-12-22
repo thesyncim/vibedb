@@ -137,6 +137,10 @@ func (s *FileStatisticsStore) Load(ctx context.Context) ([]TableStatistics, erro
 	return decodeStatisticsStoreFrame(raw)
 }
 
+// fsyncDirHook syncs the directory of the statistics store. Tests override it
+// to inject faults after the atomic rename.
+var fsyncDirHook = fsyncDir
+
 func (s *FileStatisticsStore) Save(ctx context.Context, stats []TableStatistics) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -73,6 +73,21 @@ func postgresWriteFailure(ctx context.Context, err error, notAdmitted bool) erro
 	return errors.Join(durable.ErrCommitOutcomeUnknown, err)
 }
 
+// transactionCommitFailure classifies a failed COMMIT of a distributed
+// transaction. The coordinator marks an outcome it does not know, and a
+// conflict it knows it aborted for. An unavailable group or a stale route
+// without either mark is not proof that nothing was admitted, so it is 40003.
+func transactionCommitFailure(err error) error {
+	if errors.Is(err, durable.ErrCommitOutcomeUnknown) || errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, driver.ErrTransactionConflict) {
+		return err
+	}
+	if errors.Is(err, ErrStaleGeneration) || replicatedUnavailable(err) || replicatedTopologyRace(err) {
+		return errors.Join(durable.ErrCommitOutcomeUnknown, err)
+	}
+	return err
+}
+
 // replicatedTopologyRace reports a failure caused by a route that no longer
 // names the request's group or allocation: a split, move or catalog step
 // that raced the request.
@@ -127,8 +142,8 @@ type PostgreSQLBackend struct {
 	// DDLBatch executes an ordered transactional DDL batch serialized under the
 	// DDL owner lock with catalog-generation CAS conflict detection (40001).
 	DDLBatch func(ctx context.Context, actor serviceauthz.Authority, expectedCatalogGen uint64, statements []string) error
-	// ViewStore optionally persists CREATE VIEW / DROP VIEW definitions durably
-	// (e.g. a crash-safe file or replicated catalog store) across gateway restarts.
+	// ViewStore publishes views to the cluster catalog. A gateway without one
+	// refuses CREATE VIEW.
 	ViewStore DistributedViewStore
 	// StatsStore optionally persists ANALYZE statistics durably across gateway
 	// restarts.
@@ -333,6 +348,8 @@ type postgresSession struct {
 	readPolicy  shardservice.ReadPolicy
 	staleness   time.Duration
 	lockTimeout time.Duration
+	// mutationReads keeps reads on the leader, as a write's own reads are.
+	mutationReads bool
 	// memory is the current statement's reservation against the node query
 	// share; active between beginStatement and endStatement when the process
 	// installed a node memory ledger.
@@ -685,6 +702,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 			// active transaction in InteractiveCoordinator.activeTxns.
 			_ = dtx.Rollback(context.WithoutCancel(stmtCtx))
 			s.rollbackTempTx(ctx)
+			err = transactionCommitFailure(err)
 		} else {
 			s.commitTempTx(ctx)
 		}
@@ -1253,6 +1271,16 @@ func (s *postgresSession) prepareStatement(
 		return &liveGraphStatement{s: s, tree: &parsed}, nil
 	}
 	rbacPlan := driver.ExtractStatementRBAC(&parsed)
+	refusal := joinedReturningRefusal(&parsed, text)
+	if rbacPlan.WritesInWith {
+		refusal = sqlast.NewFeatureNotSupportedError(text, 0, sqlast.WriteInWithReason)
+	}
+	if refusal != nil {
+		if err := s.checkPlanRBAC(ctx, rbacPlan); err != nil {
+			return nil, err
+		}
+		return nil, refusal
+	}
 	columns := gatewayColumnResolver{snapshot: snapshot, session: s}
 	if snapshot == nil && s.txDDL == nil && s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		columns.snapshot = s.backend.Executor.catalog.Current()
@@ -1405,7 +1433,7 @@ func (s *postgresSession) prepareStatement(
 					paramTypes:         postgresSelectParameterTypes(compiled),
 					columnTypes:        columnTypes,
 					viewGeneration:     viewGeneration,
-					rbacChecks:         cloneRBACRequirements(rbacPlan.Checks),
+					rbacChecks:         selectRBACRequirements(rbacPlan),
 					tempEpoch:          s.tempCatalogEpoch(),
 				}
 				s.statements[statement] = struct{}{}
@@ -1439,7 +1467,7 @@ func (s *postgresSession) prepareStatement(
 		statsEpoch:        statsEpoch,
 		viewGeneration:    viewGeneration,
 		usedViews:         s.usedViews,
-		rbacChecks:        cloneRBACRequirements(rbacPlan.Checks),
+		rbacChecks:        selectRBACRequirements(rbacPlan),
 		tempEpoch:         s.tempCatalogEpoch(),
 		execution:         execution,
 	}
@@ -1972,6 +2000,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		// uses follower or stale reads.
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
+	if s.mutationReads {
+		profile.ReadPolicy = profile.mutationReadPolicy()
+	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 16)
 	profile.WorkMemBytes, profile.TempFileLimitBytes = max(s.intermediate, -1), max(s.tempFileLimit, -1)
 	profile.GlobalDeadline, profile.PerShardDeadline = statementDeadline(ctx)
@@ -2007,6 +2038,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 				return streamErr
 			}
 		}
+		s.backend.Executor.noteSchemaRefusal(err)
 		return postgresReadFailure(ctx, err)
 	}
 	if result != nil && result.stream != nil {

@@ -358,24 +358,31 @@ func PrepareParsedStatementWithParameterTypes(
 	tree *sqlast.SelectStmt,
 	parameterTypes []ParameterType,
 ) (*Statement, error) {
+	if err := checkParameterTypes(tree, parameterTypes); err != nil {
+		return nil, err
+	}
+	return prepareTreeWithParameterTypes(src, tree, parameterTypes)
+}
+
+func checkParameterTypes(tree *sqlast.SelectStmt, parameterTypes []ParameterType) error {
 	if tree == nil {
-		return nil, fmt.Errorf("query: PrepareParsedStatement was given a nil SELECT")
+		return fmt.Errorf("query: PrepareParsedStatement was given a nil SELECT")
 	}
 	if len(parameterTypes) > tree.Params {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"query: %d parameter type hints exceed %d placeholders: %w",
 			len(parameterTypes), tree.Params, ErrParameterType,
 		)
 	}
 	for _, parameterType := range parameterTypes {
 		if parameterType >= ParameterTypeInvalid {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"query: invalid parameter type hint %d: %w",
 				parameterType, ErrParameterType,
 			)
 		}
 	}
-	return prepareTreeWithParameterTypes(src, tree, parameterTypes)
+	return nil
 }
 
 // prepareTree lowers an already-parsed SELECT.
@@ -415,15 +422,18 @@ type unknownOutputPrepareMode struct {
 	// relationJoin plans every join in the relation pipeline, which can
 	// carry a physical key for any table relation.
 	relationJoin bool
+	// tableColumns names the columns in which the join's tables arrive.
+	tableColumns map[string][]string
 }
 
 // PrepareMutationJoin prepares a SELECT whose joined rows drive a mutation of
 // one of its table relations. Every join runs in the relation pipeline, so
 // [Statement.RunWithRelationKeysInto] can carry that table's physical keys
-// whatever the join shape. src and tree are as in [PrepareParsedStatement].
-func PrepareMutationJoin(src string, tree *sqlast.SelectStmt) (*Statement, error) {
+// whatever the join shape. The arguments are as in
+// [PrepareParsedStatementWithParameterTypes].
+func PrepareMutationJoin(src string, tree *sqlast.SelectStmt, parameterTypes []ParameterType) (*Statement, error) {
 	return prepareTreeInCorrelationContext(
-		src, tree, 0, nil, 0, nil, nil,
+		src, tree, 0, nil, 0, nil, parameterTypes,
 		unknownOutputPrepareMode{relationJoin: true},
 	)
 }
@@ -471,6 +481,24 @@ func prepareTreeInCorrelationContext(
 	mode := unknownOutputPrepareMode{}
 	if len(unknownModes) != 0 {
 		mode = unknownModes[0]
+	}
+	if tree.With != nil {
+		// The tree holds only the names such a write returns. A caller that
+		// can run the write replaces it before it gets here.
+		for i := range tree.With.CTEs {
+			if cte := &tree.With.CTEs[i]; cte.MutationSQL != "" {
+				return nil, sqlast.NewFeatureNotSupportedError(src, cte.Pos, sqlast.WriteInWithReason)
+			}
+		}
+	}
+	if len(tree.From) == 0 && tree.Set == nil {
+		// The parser refuses such a tree. One built elsewhere would answer
+		// one row of NULLs.
+		for i := range tree.Columns {
+			if path := tree.Columns[i].Path; path != nil {
+				return nil, sqlast.NewFeatureNotSupportedError(src, path.Pos, "a column needs a FROM item to read from")
+			}
+		}
 	}
 	staged, err := stageAggregateArguments(src, tree, correlation)
 	if err != nil {
@@ -570,7 +598,7 @@ func prepareTreeInCorrelationContext(
 		}
 	}
 	if s.window() == nil && generalizedJoin {
-		if err := s.prepareRelationJoin(argBase, correlation); err != nil {
+		if err := s.prepareRelationJoin(argBase, correlation, mode.tableColumns); err != nil {
 			s.Release()
 			return nil, err
 		}

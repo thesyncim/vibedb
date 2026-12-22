@@ -28,6 +28,7 @@ const (
 	sourceRelationSpool
 	sourceFileFiltered
 	sourceFileColumnar
+	sourceTableBatches
 )
 
 // A Source is the table a compiled query runs over. Construct one with
@@ -45,7 +46,8 @@ const (
 // escaping.
 type Source struct {
 	kind sourceKind
-	// payload is a *store.Segment for sourceSegment, a *ValidatedRawSource for
+	// payload is a *[]TableBatch for sourceTableBatches, which only the root of
+	// a join reads, a *store.Segment for sourceSegment, a *ValidatedRawSource for
 	// sourceValidatedRaw, a *FileRangeSource for sourceFileRange, and a
 	// *FileOverlaySource for sourceFileOverlay. Those variants are
 	// disjoint, so one GC-visible pointer keeps Source the same size it had
@@ -682,6 +684,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *Aggre
 			return err
 		}
 		e.Stats = ExecStats{}
+		e.Workspace.joinPairBudget.configure(-1) // the relation has its own limit
 		err := p.runRelationInto(&e.Result, spool, &e.Workspace)
 		if err == nil {
 			e.Stats.JoinBuilds += spool.joinStats.builds

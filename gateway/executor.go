@@ -119,6 +119,10 @@ const defaultMaxRetries = 2
 // Executor routes and dispatches bounded distributed reads over a pinned catalog
 // generation. It is safe for concurrent use.
 type Executor struct {
+	// wholeDocuments makes coordinator statements read whole documents. Tests
+	// compare their results with those from columns.
+	wholeDocuments bool
+
 	client             ShardTransport
 	catalog            *CatalogHolder
 	profiles           map[OperationClass]Profile
@@ -131,6 +135,7 @@ type Executor struct {
 	resourceGuard      ResourceAdmissionGuard
 	slowQueryThreshold time.Duration
 	slowQueryObserver  SlowQueryObserver
+	schemaRefusal      func()
 	clock              atomic.Pointer[hlc.Clock]
 	idGen              atomic.Pointer[sqldriver.ClusterIDGenerator]
 	// planSnap serves lock-free concurrent reads from an immutable COW map
@@ -272,6 +277,8 @@ type Result struct {
 	Kind              shardservice.ResponseKind
 	Columns           []shardservice.Column
 	Rows              colwire.Rows
+	// parts, when set, holds the rows instead of Rows, by shard (plan.apart).
+	parts []colwire.Rows
 	// stream, when set, carries the rows instead of Rows: a read the
 	// caller asked to stream (withSQLStreamRequest). The caller closes it.
 	stream        *cursorStream
@@ -1657,6 +1664,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 
 	var columns []shardservice.Column
 	var rows colwire.Rows
+	var parts []colwire.Rows
 	if len(pl.aggregates) != 0 {
 		if len(pl.groupKeys) != 0 {
 			columns, rows, err = mergeGroupedAggregateRows(
@@ -1676,6 +1684,14 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 				columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
 			}
 		}
+	} else if pl.apart {
+		columns, err = validateRowResults(results)
+		parts = make([]colwire.Rows, len(results))
+		for i := range results {
+			if err == nil {
+				parts[i] = results[i].Rows
+			}
+		}
 	} else {
 		columns, rows, err = mergeRowsWindow(results, pl.order, pl.offset, pl.limit, pl.hasLimit)
 	}
@@ -1689,6 +1705,7 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 		ObservedTimestamp: totals.observed,
 		Columns:           columns,
 		Rows:              rows,
+		parts:             parts,
 	}, nil
 }
 
@@ -2097,3 +2114,14 @@ func responseBytes(resp *shardservice.ShardResponse) uint64 {
 
 // resultCellBytes is what the coordinator holds for a cell besides its text.
 const resultCellBytes = uint64(unsafe.Sizeof(query.Cell{}))
+
+// OnSchemaRefusal sets the function to call when a statement failed because
+// its table's shards have another schema or route than the catalog. It must
+// not block, and must be set before the executor serves.
+func (e *Executor) OnSchemaRefusal(notify func()) { e.schemaRefusal = notify }
+
+func (e *Executor) noteSchemaRefusal(err error) {
+	if e.schemaRefusal != nil && (errors.Is(err, ErrStaleGeneration) || errors.Is(err, raftservice.ErrServingFence)) {
+		e.schemaRefusal()
+	}
+}

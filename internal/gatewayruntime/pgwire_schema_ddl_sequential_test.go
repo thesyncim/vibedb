@@ -1407,19 +1407,15 @@ func TestGatewaySchemaDDLIndependentQueues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.startRecovery() {
-		t.Fatal("recovered over active job")
-	}
 	b, err := q.enter(t.Context(), "b")
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.leave()
 	a.leave()
-	if !q.startRecovery() {
+	if len(q.tails) != 0 {
 		t.Fatal("leaked jobs")
 	}
-	q.endRecovery()
 }
 
 func TestSchemaJobCancelAfterShadowRF3(t *testing.T)   { testShadowInterruption(t, false) }

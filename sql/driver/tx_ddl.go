@@ -411,9 +411,6 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 			// Rewind cloned pending/order back to the exact state at frame.
 			snap.writes.truncate(mark.orderLen, nil)
 			for key, prev := range mark.undo {
-				if prev == nil {
-					continue
-				}
 				if entry, ok := snap.writes.entry(key); ok {
 					entry.existed = prev.existed
 					entry.remove = prev.remove

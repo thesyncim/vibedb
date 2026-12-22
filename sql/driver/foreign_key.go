@@ -851,6 +851,7 @@ type fkPlannedEdit struct {
 	newDoc  []byte // replacement document (nil when remove == true)
 	remove  bool
 	existed bool // whether key existed before this statement
+	stored  bool // the transaction already holds newDoc
 }
 
 type fkMatchedRow struct {
@@ -979,6 +980,7 @@ func (p *fkMutationPlan) recordEdit(tableName, key string, oldDoc, newDoc []byte
 	if existing, ok := tableEdits[key]; ok {
 		existing.newDoc = newDoc
 		existing.remove = remove
+		existing.stored = false
 		return
 	}
 	ed := p.nextEdit()
@@ -1850,10 +1852,11 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 		tableEdits := p.edits[name]
 		staged := make([]stagedTxMutation, 0, len(keys))
 		for _, k := range keys {
-			ed := tableEdits[k]
-			staged = append(staged, stagedTxMutation{
-				key: k, document: ed.newDoc, remove: ed.remove,
-			})
+			if ed := tableEdits[k]; !ed.stored {
+				staged = append(staged, stagedTxMutation{
+					key: k, document: ed.newDoc, remove: ed.remove,
+				})
+			}
 		}
 		if err := p.tx.resolveStagedMutationsContext(ctx, st, staged); err != nil {
 			return err
@@ -1971,53 +1974,6 @@ func (c *conn) commitUpdateWithFKAutocommitLocked(
 	return true, plan.commitAutocommitLocked(ctx)
 }
 
-func (c *conn) commitDeleteWithFKAutocommitLocked(
-	ctx context.Context,
-	tableName string,
-	t *table,
-	keys []string,
-) (bool, int64, error) {
-	if len(keys) == 0 || !c.db.hasReferencingForeignKeysLocked(tableName) {
-		return false, 0, nil
-	}
-	plan := newFKMutationPlan(c.db, nil, c.exprEnv())
-	defer plan.close()
-
-	snap, err := plan.getSnapshot(tableName)
-	if err != nil {
-		return true, 0, err
-	}
-	if snap == nil {
-		return true, 0, nil
-	}
-	type deletedRow struct {
-		key    string
-		oldDoc []byte
-	}
-	var local [4]deletedRow
-	deleted := slices.Grow(local[:0], len(keys))
-	for _, key := range keys {
-		raw, found, rErr := snapshotAppendRawForTable(t, snap, nil, []byte(key))
-		if rErr != nil {
-			return true, 0, rErr
-		}
-		if !found {
-			continue
-		}
-		plan.recordEdit(tableName, key, raw, nil, true, true)
-		deleted = append(deleted, deletedRow{key: key, oldDoc: raw})
-	}
-	for i := range deleted {
-		if err := plan.propagateDelete(ctx, tableName, deleted[i].oldDoc, 0); err != nil {
-			return true, 0, err
-		}
-	}
-	if err := plan.commitAutocommitLocked(ctx); err != nil {
-		return true, 0, err
-	}
-	return true, int64(len(deleted)), nil
-}
-
 // commitTxStagedWithFK validates outgoing FKs and propagates incoming FK actions
 // for a transaction statement's staged mutations on tableName. When FKs apply,
 // it stages all primary + cascaded mutations atomically into t.tables and
@@ -2027,7 +1983,7 @@ func (t *tx) commitTxStagedWithFK(
 	ctx context.Context,
 	tableName string,
 	state *txTable,
-	staged []stagedTxMutation, moved []txRowMove, merged []mergeFired, owner *stmt,
+	staged []stagedTxMutation, merged []mergeFired, owner *stmt,
 ) (bool, error) {
 	if len(staged) == 0 {
 		return false, nil
@@ -2054,28 +2010,8 @@ func (t *tx) commitTxStagedWithFK(
 
 	var deletedDocs [][]byte
 	var updatedRows []fkRowUpdate
-	nextMove := 0
 	for i := range staged {
 		st := &staged[i]
-		if nextMove < len(moved) && moved[nextMove].index == i {
-			// A primary-key change: the old key goes away and the row
-			// appears at its new key. Referencing rows see an UPDATE, so
-			// ON UPDATE actions and NO ACTION checks apply, not ON DELETE.
-			from := moved[nextMove].from
-			nextMove++
-			oldDoc, existed, err := plan.effectiveDoc(tableName, from)
-			if err != nil {
-				return true, err
-			}
-			if !existed {
-				return true, ErrTransactionConflict
-			}
-			oldDoc = bytes.Clone(oldDoc)
-			plan.recordEdit(tableName, from, oldDoc, nil, true, true)
-			plan.recordEdit(tableName, st.key, nil, st.document, false, false)
-			updatedRows = append(updatedRows, fkRowUpdate{oldDoc: oldDoc, newDoc: st.document})
-			continue
-		}
 		oldDoc, existed, err := plan.effectiveDoc(tableName, st.key)
 		if err != nil {
 			return true, err

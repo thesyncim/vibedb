@@ -241,6 +241,13 @@ type fileAccess struct {
 	limits durable.Options
 	claims tableaccess.Claims
 	rows   []seedDocument // the connection's, until commit
+	// removed holds the keys of deleted rows and the old keys of moved ones.
+	removed []string
+	moved   bool
+	// keys commits through the foreign keys when the table has any, and
+	// writes the rows that move.
+	keys *changedForeignKeys
+	raw  []byte
 	// values checks a row's column types when the store has yet to.
 	values *valuesInsert
 }
@@ -255,11 +262,61 @@ func (a *fileAccess) Release(context.Context, tableaccess.Mark) error { return n
 
 func (a *fileAccess) RollbackTo(context.Context, tableaccess.Mark) error {
 	clear(a.rows)
-	a.rows = a.rows[:0]
+	clear(a.removed)
+	a.rows, a.removed, a.moved = a.rows[:0], a.removed[:0], false
 	return nil
 }
 
 func (a *fileAccess) Rollback() error { return a.RollbackTo(nil, tableaccess.Mark{}) }
+
+func (a *fileAccess) Ordered() bool { return true }
+
+// Scan is not implemented yet.
+func (a *fileAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Pushdown, int, tableaccess.Sink) error {
+	return tableaccess.ErrUnsupported
+}
+
+// Get reads rows as they were before the statement.
+func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) error {
+	t, c := a.table, a.c
+	if t.collection == nil {
+		clear(found)
+		return nil
+	}
+	// A snapshot makes the write before this one rebuild its parents, so a
+	// single row is read without one.
+	single := len(keys) == 1 && !t.collection.SnapshotLagExceeded()
+	if !single {
+		if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
+			return err
+		}
+		defer c.insertSnapshot.Close()
+	}
+	cancellable, columnar := contextCanCancel(ctx), t.isColumnar()
+	for i, key := range keys {
+		if cancellable {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		var err error
+		switch {
+		case !single:
+			a.raw, found[i], err = snapshotAppendRawForTable(t, &c.insertSnapshot, a.raw[:0], key)
+		case columnar:
+			a.raw, found[i], err = getColumnarRowJSONFromTable(a.raw[:0], t.collection, key)
+		default:
+			a.raw, found[i], err = t.collection.AppendRaw(a.raw[:0], key)
+		}
+		if err != nil {
+			return err
+		}
+		if found[i] {
+			dst.Append(key, a.raw)
+		}
+	}
+	return nil
+}
 
 func (a *fileAccess) Exists(ctx context.Context, keys [][]byte, found []bool) error {
 	collection := a.table.collection
@@ -287,49 +344,74 @@ func (a *fileAccess) Exists(ctx context.Context, keys [][]byte, found []bool) er
 	return nil
 }
 
-// Apply takes the statement's one batch of new rows. It keeps the rows the
-// batch lends until commit.
+// Apply takes the statement's one batch. It keeps the keys and rows the batch
+// lends until commit.
 func (a *fileAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
-	if len(a.rows) != 0 {
+	if len(a.rows)+len(a.removed) != 0 {
 		return 0, tableaccess.ErrUnsupported
 	}
 	if err := a.claims.ReadKeys(ctx, a, c); err != nil {
 		return 0, err
 	}
 	defer a.claims.Release(maxRetainedAccessBytes)
-	bytes, taken := 0, error(nil)
-	for i := range c.Len() {
-		if c.Kind(i) != tableaccess.Insert {
-			return 0, tableaccess.ErrUnsupported
-		}
-		key, document := c.New(i)
-		if !a.claims.Take(c, i) {
+	n, bytes, taken := 0, 0, error(nil)
+	for ; n < c.Len(); n++ {
+		oldKey, _ := c.Old(n)
+		key, document := c.New(n)
+		if !a.claims.Take(c, n) {
 			taken = a.c.duplicateKey(byteview.String(key))
 			break
 		}
+		kind, moves := c.Kind(n), c.Moves(n)
+		if kind == tableaccess.Delete || moves {
+			a.removed = append(a.removed, byteview.String(oldKey))
+			a.moved = a.moved || moves
+		}
+		if kind == tableaccess.Delete {
+			continue
+		}
 		if bytes += len(key) + len(document); bytes > a.limits.MaxBatchBytes {
-			return 0, fmt.Errorf(
-				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
-				a.limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-			)
+			return 0, a.tooLarge(kind)
 		}
 		a.rows = append(a.rows, seedDocument{key: byteview.String(key), document: document})
 	}
+	if n > a.limits.MaxBatchDocuments && c.Kind(0) != tableaccess.Insert {
+		return 0, fmt.Errorf(
+			"vibedb: statement matches more than %d documents in table %q: %w",
+			a.limits.MaxBatchDocuments, a.name, durable.ErrBatchTooLarge,
+		)
+	}
 	// A unique value an earlier row lacks decides the error before a primary
 	// key a later row lacks.
-	if err := checkTableUnique(ctx, a.table, a.rows); err != nil {
-		return 0, a.refuse(c, len(a.rows), err)
+	if err := checkTableChanges(ctx, a.table, c, n); err != nil {
+		return 0, a.refuse(c, n, err)
 	}
 	if taken != nil {
-		return len(a.rows), a.refuse(c, len(a.rows), taken)
+		return n, a.refuse(c, n, taken)
 	}
-	return len(a.rows), a.c.db.validateExcludeConstraintsLocked(a.name, a.rows, nil, false)
+	return n, a.c.db.validateExcludeConstraintsLocked(a.name, a.rows, a.removed, c.Kind(0) != tableaccess.Insert)
+}
+
+func (a *fileAccess) tooLarge(kind tableaccess.ChangeKind) error {
+	if kind == tableaccess.Insert {
+		return fmt.Errorf(
+			"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
+			a.limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+		)
+	}
+	return fmt.Errorf(
+		"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
+		a.limits.MaxBatchBytes, a.name, durable.ErrBatchTooLarge,
+	)
 }
 
 // refuse returns the error of a batch in which row at breaks a key. A value
 // that is not of its column's type comes first wherever it is, and a missing
 // one if it is no later than that row.
 func (a *fileAccess) refuse(c *tableaccess.Changes, at int, err error) error {
+	if a.values == nil {
+		return err
+	}
 	r := &a.values.rows
 	for i := range c.Len() {
 		_, document := c.New(i)
@@ -344,13 +426,26 @@ func (a *fileAccess) Touched(context.Context, tableaccess.Mark, [][]byte, []bool
 	return tableaccess.ErrUnsupported
 }
 
-// Commit writes the rows and tells everything that follows the table.
+// Commit makes the changes and tells everything that follows the table.
 func (a *fileAccess) Commit(ctx context.Context) error {
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
 	d, t := a.c.db, a.table
+	if a.keys != nil && (a.keys.foreign || a.moved) {
+		return a.keys.commit(ctx)
+	}
 	var err error
+	if len(a.removed) != 0 {
+		before := t.collection.Generation()
+		_, err = deleteKeysAtomicForTable(t, a.removed)
+		if collectionMutationPublished(t.collection, before, err) {
+			t.conflicts.recordKeys(a.removed)
+			d.hnswOnDeleteKeysLocked(a.name, t, a.removed)
+			d.sidecarsOnDeleteKeysLocked(a.name, t, a.removed)
+		}
+		return err
+	}
 	if t.collection == nil {
 		// A table whose file was published but not acknowledged stays live, so
 		// its rows still count as written.
@@ -359,7 +454,7 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 		}
 	} else {
 		before := t.collection.Generation()
-		err = putSeedsAtomicForTable(t, a.rows)
+		err = a.put()
 		if !collectionMutationPublished(t.collection, before, err) {
 			return err
 		}
@@ -370,12 +465,23 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	return err
 }
 
+func (a *fileAccess) put() error {
+	t, c := a.table, a.c
+	if !t.isColumnar() {
+		return putSeedsAtomic(t.collection, a.rows)
+	}
+	defer c.resetColScratch()
+	for i := range a.rows {
+		c.colKeys, c.colDocs = append(c.colKeys, byteview.Bytes(a.rows[i].key)), append(c.colDocs, a.rows[i].document)
+	}
+	return putColumnarDocs(t, c.colKeys, c.colDocs)
+}
+
 // memoryAccess is a memory table to a statement. Rows change in place, and an
 // undo log of what the statement changed takes them back.
 type memoryAccess struct {
 	c      *conn
 	table  *tempTable
-	unique memoryUniqueProbe
 	undo   []memoryUndo
 	before *memoryRows // the rows before the statement, when they had columns
 	marked bool
@@ -406,6 +512,7 @@ func (a *memoryAccess) Mark(context.Context) (tableaccess.Mark, error) {
 		// The first row written builds a directory of its own and leaves
 		// the columns as they were.
 		before := a.table.rows
+		before.unique = nil // it follows the rows that change
 		a.before = &before
 	}
 	return tableaccess.Mark{At: 1}, nil
@@ -444,7 +551,7 @@ func (a *memoryAccess) forget() {
 	if a.undo = a.undo[:0]; 40*cap(a.undo) > maxRetainedAccessBytes {
 		a.undo = nil
 	}
-	a.touched, a.n, a.unique = nil, 0, memoryUniqueProbe{}
+	a.touched, a.n = nil, 0
 }
 
 // The caller commits: a memory table has no writes to publish.
@@ -475,12 +582,7 @@ func (a *memoryAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Push
 
 func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
 	t := a.table
-	unique := len(t.meta.Indexes) != 0 && tableHasUniqueIndexes(t.asTableWrapper())
-	if unique {
-		if err := a.unique.open(ctx, t); err != nil {
-			return 0, err
-		}
-	}
+	unique := hasUniqueIndex(t.meta.Indexes)
 	for i := range c.Len() {
 		if i&255 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
@@ -490,28 +592,37 @@ func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 		raw, document := c.New(i)
 		key := byteview.String(raw)
 		var old []byte
+		row := -1
 		switch kind := c.Kind(i); {
 		case kind == tableaccess.Insert:
 			if t.rows.contains(key) {
 				return i, a.c.duplicateKey(byteview.String(raw))
 			}
 		case kind == tableaccess.Update && !c.Moves(i):
-			if old = t.rows.get(key); old == nil {
+			if row, old = t.rows.readKey(key, nil); old == nil {
 				return i, ErrTransactionConflict
 			}
 		default:
 			return i, tableaccess.ErrUnsupported
 		}
+		var directory *uniqueDirectory
 		if unique {
-			// The index keeps the key, so it needs one that stays.
-			if err := a.unique.add(t.name, string(raw), document, old); err != nil {
+			var err error
+			if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
 				return i, err
 			}
+			if err := directory.check(&t.rows, key, document, row); err != nil {
+				return i, err
+			}
+			directory.keep = true // the write below stores this document
 		}
 		if old == nil {
 			key, _ = t.rows.insert(key, document)
 		} else {
 			key, _ = t.rows.put(key, document)
+		}
+		if directory != nil {
+			directory.keep = false
 		}
 		a.undo = append(a.undo, memoryUndo{key: key, old: old})
 	}

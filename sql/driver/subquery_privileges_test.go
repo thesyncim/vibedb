@@ -116,7 +116,7 @@ func TestSubqueriesNeedSelectInEveryClause(t *testing.T) {
 		_, err := runForRows(db, q)
 		t.Run("", func(t *testing.T) { assertPermissionDenied(t, q, err) })
 	}
-	if _, err := runForRows(db, `UPDATE t SET a = a + 1 WHERE id = 1`); err != nil {
+	if _, err := runForRows(db, `UPDATE t SET a = 1`); err != nil {
 		t.Fatalf("granted UPDATE: %v", err)
 	}
 

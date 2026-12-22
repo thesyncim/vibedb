@@ -138,12 +138,13 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	if err != nil {
 		return nil, err
 	}
-	compiled, err := query.PrepareParsedStatementWithParameterTypes(q.SQL, prepared.statement.Select, types)
+	sources := e.coordinatorSources(prepared.statement.Select)
+	compiled, err := query.PrepareTableBatchJoin(q.SQL, prepared.statement.Select, types, sources.joinColumns())
 	if err != nil {
 		return nil, err
 	}
 	defer compiled.Release()
-	sourcePlan, err := e.planCoordinator(ctx, snap, q, prepared, profile, args)
+	sourcePlan, err := e.planCoordinatorSources(ctx, snap, q, prepared, profile, args, sources)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +172,10 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	if err != nil {
 		return nil, err
 	}
-	inputRows := input.Rows
+	received := input.parts
+	if received == nil {
+		received = []colwire.Rows{input.Rows}
+	}
 	input = nil
 	// An uncancellable context can never arm the cooperative flag.
 	if ctx.Done() != nil {
@@ -182,7 +186,7 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	if memory.Active() {
 		memPtr = &memory
 	}
-	rows, err := evalCoordinatorRowsWithStats(ctx, compiled, prepared.statement.Select, snap, tables, sourcePlan.fullyFiltered, inputRows, profile, memPtr, &cancel, args)
+	rows, err := evalCoordinatorRowsWithStats(ctx, compiled, prepared.statement.Select, snap, tables, &sourcePlan.sources, sourcePlan.fullyFiltered, received, profile, memPtr, &cancel, args)
 	if err != nil {
 		return nil, err
 	}
@@ -196,26 +200,143 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	return result, nil
 }
 
-// coordinatorSource is the input of a coordinator query: a document and the
-// ordinal of its table for each row.
+// coordinatorSource is the input of a coordinator query, the rows of its tables
+// as the shards sent them.
 type coordinatorSource struct {
-	docs, tables []query.Cell
+	sources *coordinatorSources
+	rows    int
+	columns [][]query.Cell
+	tables  []query.Cell // the ordinal of each row's table, or nil
+	// members holds what comes before each value of a table's rows: a brace or
+	// a comma, and the quoted name.
+	members [][]string
+	doc     []byte
 }
 
-func newCoordinatorSource(rows *colwire.Rows) (coordinatorSource, error) {
-	if rows.Len() != 0 && rows.Columns() != 2 {
-		return coordinatorSource{}, ErrMalformedRequest
+func newCoordinatorSource(rows *colwire.Rows, sources *coordinatorSources) (coordinatorSource, error) {
+	s := coordinatorSource{sources: sources, rows: rows.Len()}
+	if s.rows == 0 {
+		return s, nil
 	}
-	return coordinatorSource{docs: rows.Column(0), tables: rows.Column(1)}, nil
+	if rows.Columns() != sources.resultColumns() {
+		return s, ErrMalformedRequest
+	}
+	s.columns = make([][]query.Cell, sources.width)
+	for c := range s.columns {
+		s.columns[c] = rows.Column(c)
+	}
+	if sources.ordinals {
+		s.tables = rows.Column(sources.width)
+	}
+	return s, nil
 }
 
-// row returns row i's document and its table's ordinal below tables.
-func (s *coordinatorSource) row(i, tables int) (doc []byte, table int, ok bool) {
+// nameMembers prepares the names that document writes.
+func (s *coordinatorSource) nameMembers() error {
+	if s.rows == 0 {
+		return nil
+	}
+	s.members = make([][]string, len(s.sources.columns))
+	for t, names := range s.sources.columns {
+		for i, name := range names {
+			member := []byte{','}
+			if i == 0 {
+				member[0] = '{'
+			}
+			quoted, err := vibejson.Marshal(&name)
+			if err != nil {
+				return err
+			}
+			s.members[t] = append(s.members[t], string(append(append(member, quoted...), ':')))
+		}
+	}
+	return nil
+}
+
+// appendBatches adds the rows to batches, one batch per table and only its live
+// columns, and to each table's count.
+func (s *coordinatorSource) appendBatches(batches []query.TableBatch, counts []int) ([]query.TableBatch, bool) {
+	for from := 0; from < s.rows; {
+		table, ok := s.table(from)
+		if !ok {
+			return nil, false
+		}
+		to := from + 1
+		for ; to < s.rows; to++ {
+			if next, ok := s.table(to); !ok || next != table {
+				break
+			}
+		}
+		columns := make([][]query.Cell, len(s.sources.columns[table]))
+		for c := range columns {
+			columns[c] = s.columns[c][from:to]
+		}
+		batches = append(batches, query.TableBatch{Table: s.sources.tables[table], Rows: to - from, Columns: columns})
+		counts[table] += to - from
+		from = to
+	}
+	return batches, true
+}
+
+// cellBytes is what the received rows take.
+func (s *coordinatorSource) cellBytes() uint64 {
+	total := uint64(len(s.columns)) * uint64(s.rows) * uint64(reflect.TypeFor[query.Cell]().Size())
+	for _, column := range s.columns {
+		for i := range column {
+			total += uint64(query.CellPayloadSize(&column[i]))
+		}
+	}
+	return total
+}
+
+// table returns the ordinal of row i's table.
+func (s *coordinatorSource) table(i int) (int, bool) {
+	if s.tables == nil {
+		return 0, true
+	}
 	ordinal, ok := s.tables[i].Int64()
-	if !ok || ordinal < 0 || ordinal >= int64(tables) || s.docs[i].IsNull() {
-		return nil, 0, false
+	if !ok || ordinal < 0 || ordinal >= int64(len(s.sources.columns)) {
+		return 0, false
 	}
-	return s.docs[i].JSON(), int(ordinal), true
+	return int(ordinal), true
+}
+
+// document returns row i, of the given table, as a document that is valid
+// until the next call.
+func (s *coordinatorSource) document(i, table int) ([]byte, bool) {
+	if s.sources.columns[table] == nil {
+		if s.columns[0][i].IsNull() {
+			return nil, false
+		}
+		return s.columns[0][i].JSON(), true
+	}
+	s.doc = s.doc[:0]
+	for c, member := range s.members[table] {
+		s.doc = append(s.doc, member...)
+		s.doc = s.columns[c][i].AppendJSON(s.doc)
+	}
+	if len(s.doc) == 0 {
+		s.doc = append(s.doc, '{')
+	}
+	s.doc = append(s.doc, '}')
+	return s.doc, true
+}
+
+// tableBytes estimates the length of the documents of the only table.
+func (s *coordinatorSource) tableBytes() int {
+	if s.rows == 0 {
+		return 0
+	}
+	total := s.rows
+	for c := range s.columns {
+		for i := range s.columns[c] {
+			total += query.CellPayloadSize(&s.columns[c][i])
+		}
+	}
+	for _, member := range s.members[0] {
+		total += s.rows * len(member)
+	}
+	return total
 }
 
 // coordinatorCanUseDirectSegment reports whether the statement reads exactly one
@@ -246,28 +367,15 @@ func coordinatorCanUseDirectSegment(root *sqlast.SelectStmt, compiled *query.Sta
 	return !nested
 }
 
-func evalCoordinatorRows(
-	ctx context.Context,
-	compiled *query.Statement,
-	root *sqlast.SelectStmt,
-	tables []string,
-	inputRows colwire.Rows,
-	profile Profile,
-	memory *nodemem.Reservation,
-	cancel *query.CancelFlag,
-	args []any,
-) (colwire.Rows, error) {
-	return evalCoordinatorRowsWithStats(ctx, compiled, root, nil, tables, nil, inputRows, profile, memory, cancel, args)
-}
-
 func evalCoordinatorRowsWithStats(
 	ctx context.Context,
 	compiled *query.Statement,
 	root *sqlast.SelectStmt,
 	snap *Snapshot,
 	tables []string,
+	sources *coordinatorSources,
 	fullyFiltered map[string]bool,
-	inputRows colwire.Rows,
+	received []colwire.Rows, // the rows each shard sent
 	profile Profile,
 	memory *nodemem.Reservation,
 	cancel *query.CancelFlag,
@@ -276,9 +384,20 @@ func evalCoordinatorRowsWithStats(
 	if err := ctx.Err(); err != nil {
 		return colwire.Rows{}, err
 	}
-	input, err := newCoordinatorSource(&inputRows)
-	if err != nil {
-		return colwire.Rows{}, err
+	batched := compiled.ReadsTableBatches()
+	inputs, total := make([]coordinatorSource, len(received)), 0
+	for i := range received {
+		input, err := newCoordinatorSource(&received[i], sources)
+		if err != nil {
+			return colwire.Rows{}, err
+		}
+		if !batched {
+			if err := input.nameMembers(); err != nil {
+				return colwire.Rows{}, err
+			}
+		}
+		inputs[i] = input
+		total += input.rows
 	}
 
 	var (
@@ -288,25 +407,47 @@ func evalCoordinatorRowsWithStats(
 		sourceBytes uint64
 	)
 
-	if coordinatorCanUseDirectSegment(root, compiled, tables) {
-		if inputRows.Len() > 0 {
-			var totalPayload int
-			for i := range input.docs {
-				doc, _, ok := input.row(i, 1)
+	if batched {
+		counts := make([]int, len(sources.tables))
+		batches := make([]query.TableBatch, 0, len(inputs)*len(counts))
+		size := uint64(0)
+		for i := range inputs {
+			var ok bool
+			if batches, ok = inputs[i].appendBatches(batches, counts); !ok {
+				return colwire.Rows{}, ErrMalformedRequest
+			}
+			size += inputs[i].cellBytes()
+		}
+		// The rows counted towards the byte limit as they arrived, and the
+		// join charges what it adds to them.
+		if memory != nil {
+			if err := memory.RaiseOwned(&sourceMark, int64(size)); err != nil {
+				return colwire.Rows{}, err
+			}
+		}
+		if err := optimizeCoordinatorStatementJoins(compiled, snap, tables, counts, fullyFiltered); err != nil {
+			return colwire.Rows{}, err
+		}
+		src = query.FromTableBatches(batches)
+	} else if coordinatorCanUseDirectSegment(root, compiled, tables) {
+		if total > 0 {
+			payload := 0
+			for i := range inputs {
+				payload += inputs[i].tableBytes()
+			}
+			seg.Reserve(total, int(min(uint64(payload), profile.MaxAggregateBytes)), min(payload/3+total*2, 64<<10))
+		}
+		for p := range inputs {
+			input := &inputs[p]
+			for i := range input.rows {
+				table, ok := input.table(i)
 				if !ok {
 					return colwire.Rows{}, ErrMalformedRequest
 				}
-				totalPayload += len(doc)
-			}
-			minFloor := uint64(totalPayload) + uint64(inputRows.Len())*coordinatorSegmentRowOverhead
-			if minFloor > profile.MaxAggregateBytes {
-				return colwire.Rows{}, ErrResultLimit
-			}
-			estEntries := min(totalPayload/3+inputRows.Len()*2, 64<<10)
-			seg.Reserve(inputRows.Len(), totalPayload, estEntries)
-
-			for i := range input.docs {
-				doc := input.docs[i].JSON()
+				doc, ok := input.document(i, table)
+				if !ok {
+					return colwire.Rows{}, ErrMalformedRequest
+				}
 				if i&63 == 0 {
 					if err := ctx.Err(); err != nil {
 						return colwire.Rows{}, err
@@ -344,12 +485,14 @@ func evalCoordinatorRowsWithStats(
 		} else {
 			tableCounts = make([]int, len(tables))
 		}
-		for i := range input.docs {
-			_, idx, ok := input.row(i, len(tables))
-			if !ok {
-				return colwire.Rows{}, ErrMalformedRequest
+		for p := range inputs {
+			for i := range inputs[p].rows {
+				idx, ok := inputs[p].table(i)
+				if !ok {
+					return colwire.Rows{}, ErrMalformedRequest
+				}
+				tableCounts[idx]++
 			}
-			tableCounts[idx]++
 		}
 
 		// Apply cost-based join ordering and build-side selection using catalog
@@ -376,35 +519,44 @@ func evalCoordinatorRowsWithStats(
 		}
 
 		var keyBuf [24]byte
-		for ordinal := range input.docs {
-			if ordinal&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return colwire.Rows{}, err
+		ordinal := -1
+		for p := range inputs {
+			input := &inputs[p]
+			for i := range input.rows {
+				ordinal++
+				if ordinal&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return colwire.Rows{}, err
+					}
 				}
-			}
-			doc, index, _ := input.row(ordinal, len(tables))
-			// Reserve realistic source payload, structural tape, and key overhead.
-			cost := uint64(len(doc))*4 + coordinatorCatalogRowOverhead
-			if cost > profile.MaxAggregateBytes-sourceBytes {
-				return colwire.Rows{}, ErrResultLimit
-			}
-			sourceBytes += cost
-			if memory != nil {
-				if err := memory.RaiseOwned(&sourceMark, int64(sourceBytes)); err != nil {
-					return colwire.Rows{}, err
+				index, _ := input.table(i)
+				doc, ok := input.document(i, index)
+				if !ok {
+					return colwire.Rows{}, ErrMalformedRequest
 				}
-			}
-			// Both Builder.Append and Table.Put copy the key bytes before
-			// returning, so reusing a stack-formatted key avoids per-row string allocs.
-			keyBytes := strconv.AppendInt(keyBuf[:0], int64(ordinal), 10)
-			key := byteview.String(keyBytes)
-			if b := builders[index]; b != nil {
-				if err := b.Append(key, doc); err != nil {
-					return colwire.Rows{}, err
+				// Reserve realistic source payload, structural tape, and key overhead.
+				cost := uint64(len(doc))*4 + coordinatorCatalogRowOverhead
+				if cost > profile.MaxAggregateBytes-sourceBytes {
+					return colwire.Rows{}, ErrResultLimit
 				}
-			} else {
-				if _, err := collections[index].Put(key, doc); err != nil {
-					return colwire.Rows{}, err
+				sourceBytes += cost
+				if memory != nil {
+					if err := memory.RaiseOwned(&sourceMark, int64(sourceBytes)); err != nil {
+						return colwire.Rows{}, err
+					}
+				}
+				// Both Builder.Append and Table.Put copy the key bytes before
+				// returning, so reusing a stack-formatted key avoids per-row string allocs.
+				keyBytes := strconv.AppendInt(keyBuf[:0], int64(ordinal), 10)
+				key := byteview.String(keyBytes)
+				if b := builders[index]; b != nil {
+					if err := b.Append(key, doc); err != nil {
+						return colwire.Rows{}, err
+					}
+				} else {
+					if _, err := collections[index].Put(key, doc); err != nil {
+						return colwire.Rows{}, err
+					}
 				}
 			}
 		}
@@ -427,7 +579,7 @@ func evalCoordinatorRowsWithStats(
 		}
 		src = query.FromNamedSnapshots(named, compiled.Table())
 	}
-	input, inputRows = coordinatorSource{}, colwire.Rows{}
+	inputs, received = nil, nil
 
 	var exec query.Exec
 	defer exec.Release()
@@ -594,4 +746,23 @@ func coordinatorJoinTableStats(
 		return jts, true
 	}
 	return jts, hasStats
+}
+
+// ownCursorRows copies the rest of cursor into rows that own their bytes.
+func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.Cursor, columns int) (colwire.Rows, error) {
+	var run, out colwire.Rows
+	for {
+		n, err := cursor.NextRun(4096, cancel)
+		if err != nil {
+			return colwire.Rows{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return colwire.Rows{}, err
+		}
+		if n == 0 {
+			return out, nil
+		}
+		run.SetRun(cursor, columns, n)
+		out.AppendOwned(&run, n)
+	}
 }

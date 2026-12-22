@@ -26,6 +26,9 @@ type mergeGateway struct {
 	server       *pgwire.Server
 	writes       atomic.Int64
 	beforeWrite  func()
+	// refuse sends every UPDATE and DELETE into its own transaction, as the
+	// one-request path does with a condition it does not cover.
+	refuse bool
 }
 
 func openMergeGateway(t *testing.T, h *liveRF3ParityHarness, lease time.Duration) *mergeGateway {
@@ -57,6 +60,9 @@ func wireMergeGateway(
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		Write: func(ctx context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
 			gw.writes.Add(1)
+			if gw.refuse {
+				return nil, ErrReplicatedSQLTransactionUnsupported
+			}
 			if gw.beforeWrite != nil {
 				gw.beforeWrite()
 			}
@@ -271,5 +277,96 @@ func TestLiveRF3MergeGlobalIndexGatewayLoss(t *testing.T) {
 	}
 	if done < 2 || undone == 0 {
 		t.Fatalf("losses covered %d applied and %d undone statements", done, undone)
+	}
+}
+
+// A gateway cut off from the shards reports 40001 only for a statement that
+// changed nothing, because a client then sends it again. Cut off before the
+// statement reads, that is certain. From the first proposal of its COMMIT on
+// it is 40001 or 40003, and never 40001 for a statement that was applied.
+func TestLiveRF3WriteClassAroundCommit(t *testing.T) {
+	h := newLiveRF3ParityHarness(t)
+	left, right := h.leftIDs[0], h.rightIDs[0]
+	b := openMergeGateway(t, h, time.Second)
+	c := openSQLDiagnosticWireSession(t, b.server)
+	reset := func() {
+		wireRequireOK(t, c.query(t, `DELETE FROM users WHERE score < 100`), 'I')
+		wireRequireOK(t, c.query(t, fmt.Sprintf(
+			`INSERT INTO users (id, email, score) VALUES (%d, '%s', 0), (%d, '%s', 0)`,
+			left, h.rightEmails[0], right, h.leftEmails[0])), 'I')
+	}
+	const before = "[[0] [0]]"
+	update := `UPDATE users SET score = score + 1 WHERE score < 100`
+	for _, tc := range []struct {
+		name, sql, after string
+		block            bool
+	}{
+		{name: "UPDATE", sql: update, after: "[[1] [1]]"},
+		{name: "UPDATE in a block", sql: update, after: "[[1] [1]]", block: true},
+		{name: "DELETE", sql: `DELETE FROM users WHERE score < 100`, after: "[]"},
+		{name: "MERGE", after: "[[1] [1]]", sql: fmt.Sprintf(
+			`MERGE INTO users u USING (VALUES (%d), (%d)) s(id) ON u.id = s.id WHEN MATCHED THEN UPDATE SET score = u.score + 1`, left, right)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unknown := 0
+			for lost := int64(0); ; lost++ {
+				if lost > 32 {
+					t.Fatal("the statement never completed")
+				}
+				reset()
+				a := openMergeGateway(t, h, time.Second)
+				a.refuse = true
+				session := openSQLDiagnosticWireSession(t, a.server)
+				var proposals atomic.Int64
+				a.participants.setBeforeProposeHook(func(distributedtxn.ReplicatedOperation, uint64, []byte) {
+					if proposals.Add(1) == lost {
+						_ = a.data.client.(io.Closer).Close()
+					}
+				})
+				if tc.block {
+					wireRequireOK(t, session.query(t, `BEGIN`), 'T')
+				}
+				if lost == 0 {
+					_ = a.data.client.(io.Closer).Close()
+				}
+				got := session.query(t, tc.sql)
+				if tc.block && len(got['E']) == 0 {
+					got = session.query(t, `COMMIT`)
+				}
+				completed := lost > 0 && proposals.Load() < lost
+				time.Sleep(1200 * time.Millisecond) // the lost gateway's lease
+				if _, err := b.participants.RecoverInteractiveRecords(t.Context()); err != nil {
+					t.Fatalf("loss before proposal %d: recovery: %v", lost, err)
+				}
+				rows := b.rows(t, `SELECT score FROM users ORDER BY id`)
+				if rows != before && rows != tc.after {
+					t.Fatalf("loss before proposal %d: scores = %s, want %s or %s", lost, rows, before, tc.after)
+				}
+				if len(got['E']) == 0 {
+					if rows != tc.after {
+						t.Fatalf("loss before proposal %d: reported success, scores = %s", lost, rows)
+					}
+				} else {
+					state := wireErrorSQLState(t, got)
+					t.Logf("loss before proposal %d: %s, scores = %s", lost, state, rows)
+					switch {
+					case state == "40001" && rows == before:
+					case state == "40003" && lost > 0:
+						unknown++
+					default:
+						t.Fatalf("loss before proposal %d: %q, scores = %s", lost, got['E'], rows)
+					}
+				}
+				if completed {
+					if len(got['E']) != 0 {
+						t.Fatalf("failed without a loss: %q", got['E'])
+					}
+					break
+				}
+			}
+			if unknown == 0 {
+				t.Fatal("no loss during COMMIT left the outcome unknown")
+			}
+		})
 	}
 }

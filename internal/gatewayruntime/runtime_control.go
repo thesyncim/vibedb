@@ -313,14 +313,6 @@ func (runtime *Runtime) startOptionalServices() error {
 		controllerCtx = withTopologyRecoveryDemand(controllerCtx, service.requests.RecoveryDemand())
 	}
 	runtime.controllerContext = controllerCtx
-	if runtime.schemaDDL != nil {
-		recoveryCtx, cancel := context.WithTimeout(controllerCtx, 2*time.Minute)
-		err := runtime.schemaDDL.Recover(recoveryCtx)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("recover schema DDL: %w", err)
-		}
-	}
 	if runtime.config.SchemaRolloutPlan != "" {
 		started := time.Now()
 		result, err := executeGatewaySchemaRollout(runtime.ctx, runtime.config.SchemaRolloutPlan,
@@ -465,6 +457,20 @@ func (runtime *Runtime) startOptionalServices() error {
 		done := make(chan struct{})
 		runtime.jobMonitorDone = done
 		go func() { defer close(done); runtime.monitorJobs(controllerCtx) }()
+	}
+	settle := runtime.settleSchema
+	if runtime.schemaDDL != nil {
+		settle = runtime.schemaDDL.Recover
+	}
+	if settle != nil {
+		recovery := &schemaRecovery{ctx: controllerCtx, attempt: settle,
+			leaders: runtime.config.GroupLeaders, logf: runtime.config.Logf}
+		runtime.schemaRecovery.Store(recovery)
+		if runtime.schemaDDL != nil {
+			runtime.schemaDDL.recovery = recovery
+		}
+		runtime.exec.OnSchemaRefusal(recovery.start)
+		recovery.start()
 	}
 	runtime.servingContext = servingContext
 	return nil

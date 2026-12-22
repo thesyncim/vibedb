@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bufpoison"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -800,6 +801,7 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
 	if readBuf != nil {
 		defer func() {
 			clear(body)
+			bufpoison.Fill(body[:len(body):len(body)])
 			if cap(body) <= maxFrameArenaBytes {
 				*readBuf = body[:0]
 			}

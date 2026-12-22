@@ -243,15 +243,8 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 			}
 			ddl.refreshPlan, ddl.refreshEpoch = plan, c.temps.epoch
 		}
-		rs, err := ddl.refreshPlan.queryRows(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		count, err = work.fill(ctx, c, rs, next)
-		if closeErr := rs.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-		if err != nil {
+		var err error
+		if count, err = work.fill(ctx, ddl.refreshPlan, next); err != nil {
 			return nil, err
 		}
 	}
@@ -300,6 +293,12 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 type memoryRefresh struct {
 	keys  [][]byte
 	spare *tempTable
+
+	drain rowDrain
+	conn  *conn
+	into  *tempTable // while it fills
+	row   int
+	key   []byte
 }
 
 func reusableRefreshTable(t *tempTable) bool {
@@ -316,29 +315,31 @@ func reusableRefreshTable(t *tempTable) bool {
 	return true
 }
 
-func (w *memoryRefresh) fill(ctx context.Context, c *conn, rs *rows, t *tempTable) (int, error) {
-	if len(rs.Columns()) != len(w.keys) {
+func (w *memoryRefresh) fill(ctx context.Context, plan *stmt, t *tempTable) (int, error) {
+	if len(plan.query.Columns()) != len(w.keys) {
 		return 0, fmt.Errorf("vibedb: materialized view column count changed")
 	}
-	for i := 0; ; i++ {
-		if m := c.memory; m != nil && m.refreshing && m.stopRefresh.Load() {
-			return 0, context.Canceled
-		}
-		ok, err := rs.cursor.NextWithCancel(c.exec.Options.Cancel)
-		if err != nil || !ok {
-			return i, err
-		}
-		if err = contextCheckpoint(ctx); err != nil {
-			return 0, err
-		}
-		if i == t.rows.count {
-			doc := appendMaterializedRow(nil, &rs.cursor, w.keys)
-			t.rows.insert(string(encodeMatViewRowKey(uint64(i))), doc)
-		} else {
-			doc := appendMaterializedRow(t.rows.value(t.rows.order[i]), &rs.cursor, w.keys)
-			t.rows.replace(i, doc, true)
-		}
+	w.conn, w.into, w.row = plan.conn, t, 0
+	defer func() { w.conn, w.into = nil, nil }()
+	if err := w.drain.run(ctx, plan, w); err != nil {
+		return 0, err
 	}
+	return w.row, nil
+}
+
+func (w *memoryRefresh) consume(cursor *query.Cursor) error {
+	if m := w.conn.memory; m != nil && m.refreshing && m.stopRefresh.Load() {
+		return context.Canceled
+	}
+	t := w.into
+	if w.row == t.rows.count {
+		w.key = appendMatViewRowKey(w.key[:0], uint64(w.row))
+		t.rows.insert(string(w.key), appendMaterializedRow(nil, cursor, w.keys))
+	} else {
+		t.rows.replace(w.row, appendMaterializedRow(t.rows.value(t.rows.order[w.row])[:0], cursor, w.keys), true)
+	}
+	w.row++
+	return nil
 }
 
 // Memory tables keep exact row counts, which the planner reads directly,

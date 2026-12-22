@@ -55,7 +55,8 @@ func sqlDiagnosticProtocolMessages(t *testing.T, conn net.Conn, reader *bufio.Re
 	t.Helper()
 	messages := make(map[byte][][]byte)
 	for {
-		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		// Only a hang should end this wait. One statement can start a shard group.
+		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		var header [5]byte

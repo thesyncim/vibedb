@@ -46,8 +46,8 @@ transaction (`gateway/profile.go`). The binding cap was per command:
 - The participant store (`gateway/replicated_participant_store.go`)
   dropped read checks to a point-read fallback at the same bound.
 - `postgresSession.CopyRowLimit` (`gateway/pgwire.go`) refused a `COPY`
-  above 256 rows up front. `pgwire_matviews.go` still populates a view
-  in separately committed batches of that size, as before.
+  above 256 rows up front. `matview_rows.go` populates a view in separately
+  committed batches of that size, before the view names the table.
 
 The request ledger path (autocommit) and the interactive coordinator
 both build targets, and both send the same participant commands:

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -991,9 +992,8 @@ func (s *Statement) lowerBetween(e *sqlast.Expr, wantTrue bool, args []any) (Pre
 //
 // guard is the predicate that holds where the leaf is determinate, and is
 // meaningful only when the leaf can be UNKNOWN. total marks the leaves that
-// never can be — the null and existence tests, which are defined over every
-// value including the absent one, and containment, which this engine answers
-// over a JSON null haystack rather than declining to.
+// never can be: the null and existence tests, which are defined over every
+// value including the absent one.
 type leafForm struct {
 	pred  Predicate
 	guard Predicate
@@ -1182,11 +1182,14 @@ func (s *Statement) containsForm(e *sqlast.Expr, args []any) (leafForm, error) {
 		if err != nil {
 			return leafForm{}, err
 		}
-		return leafForm{pred: Contains(spec, s.c.intern(raw)), total: true}, nil
+		return s.containsNeedleForm(spec, s.c.intern(raw)), nil
+	}
+	if e.Value.Kind == sqlast.OperandNull {
+		return leafForm{noTrue: true, noFalse: true}, nil
 	}
 	if e.Value.Kind == sqlast.OperandParam {
 		if s.prepareMode {
-			return leafForm{pred: Contains(spec, "{}"), total: true}, nil
+			return s.containsNeedleForm(spec, "{}"), nil
 		}
 		v, known, err := s.operand(e.Value, args)
 		if err != nil {
@@ -1209,15 +1212,20 @@ func (s *Statement) containsForm(e *sqlast.Expr, args []any) (leafForm, error) {
 				ErrParameterType, v,
 			)
 		}
-		return leafForm{pred: Contains(spec, needle), total: true}, nil
+		return s.containsNeedleForm(spec, needle), nil
 	}
-	// Containment is deliberately two-valued. Its left operand is a JSON
-	// document, and JSON null is a value that document can be and that a
-	// needle can match, so declining to answer for it would make
-	// "x @> 'null'" unanswerable rather than precise. PostgreSQL reaches
-	// the same place from the other direction: its jsonb @> is UNKNOWN only
-	// for a SQL NULL column, which this model does not have.
-	return leafForm{pred: Contains(spec, e.Value.Text), total: true}, nil
+	return s.containsNeedleForm(spec, e.Value.Text), nil
+}
+
+// containsNeedleForm is spec @> needle, which is NULL when spec is. The needle
+// 'null' is the one that matches a stored null, so there the guard applies in
+// both directions.
+func (s *Statement) containsNeedleForm(spec, needle string) leafForm {
+	form := leafForm{pred: Contains(spec, needle), guard: s.c.not(IsNull(spec))}
+	if strings.TrimSpace(needle) == "null" {
+		form.pred = Predicate{kind: predAnd, kids: s.c.pair(form.guard, form.pred)}
+	}
+	return form
 }
 
 func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error) {

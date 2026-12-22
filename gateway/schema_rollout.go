@@ -611,9 +611,12 @@ func (authority *ReplicatedCatalogAuthority) AbortSchemaRollout(
 	if err != nil {
 		return ReplicatedOperationRecord{}, err
 	}
-	if !schemaRolloutHeadMatches(
-		intent.BaseCatalogGeneration, intent.BaseHeadBytes,
-		intent.BaseHeadDigest, cut.snapshot, cut.head,
+	// Nothing acts on a Planned operation, so it can be cancelled on any head,
+	// also on one that a later change published. The revision below fences an
+	// authorization that comes first.
+	if schemaRolloutHeadMatches(
+		intent.TargetCatalogGeneration, intent.TargetHeadBytes,
+		intent.TargetHeadDigest, cut.snapshot, cut.head,
 	) {
 		return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
 	}

@@ -16,9 +16,49 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// mergePlan is one MERGE compiled once per execution: the join that decides
-// each source row's action, and each WHEN clause's action expressions.
-type mergePlan struct {
+// MergeColumn is one top-level column of MERGE's target, in declared order.
+type MergeColumn struct {
+	Name      string
+	Generated bool
+}
+
+// MergeTable is what compiling a MERGE needs to know of its target. No
+// columns stand for a table that declares none.
+type MergeTable struct {
+	Columns []MergeColumn
+}
+
+func mergeTableOf(meta *tableMeta) (t MergeTable) {
+	if meta.Schema == nil {
+		return t
+	}
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if name := strings.TrimPrefix(f.Path, "/"); name != "" && !strings.Contains(name, "/") {
+			t.Columns = append(t.Columns, MergeColumn{Name: name, Generated: f.GeneratedExpr != ""})
+		}
+	}
+	return t
+}
+
+// column returns the named column, or nil. It fails for a table that declares
+// its columns and lacks this one.
+func (t *MergeTable) column(table, name string, pos int) (*MergeColumn, error) {
+	for i := range t.Columns {
+		if t.Columns[i].Name == name {
+			return &t.Columns[i], nil
+		}
+	}
+	if len(t.Columns) != 0 {
+		return nil, &query.RelationColumnError{Relation: table, Column: name, Pos: pos}
+	}
+	return nil, nil
+}
+
+// MergePlan is one compiled MERGE, the same for every engine: the join that
+// decides each source row's action, and each WHEN clause's action expressions.
+type MergePlan struct {
+	merge                    *sqlast.MergeStmt
 	targetAlias, sourceAlias string
 	// decide reads the source LEFT JOIN the target on the MERGE condition.
 	// It projects the target document (with its physical key), the source
@@ -39,17 +79,42 @@ type mergeClausePlan struct {
 	// source alone.
 	project     *query.Statement
 	updates     []sqlast.UpdateAssignment
-	insertCols  []string
 	insertField []mergeInsertField
 }
 
 type mergeInsertField struct {
-	key     []byte // JSON member name and colon
-	value   int    // projected column, or -1 for DEFAULT
-	integer bool
+	key   []byte // JSON member name and colon
+	value int    // projected column, or -1 for DEFAULT
 }
 
-func (p *mergePlan) release() {
+// Returning is the statement that projects RETURNING over the written rows,
+// or nil.
+func (p *MergePlan) Returning() *query.Statement { return p.returning }
+
+// Parameters visits every parameter an expression of the plan reads: at is its
+// place in the MERGE statement and i its place in st.
+func (p *MergePlan) Parameters(visit func(st *query.Statement, i, at int)) {
+	each := func(st *query.Statement, spans ...mergeArgSpan) {
+		i := 0
+		for _, span := range spans {
+			for at := span.base; at < span.base+span.count; at++ {
+				if st != nil && i < st.NumParams() {
+					visit(st, i, at)
+				}
+				i++
+			}
+		}
+	}
+	each(p.decide, p.decideArgs...)
+	for i := range p.clauses {
+		cl := &p.merge.Clauses[i]
+		each(p.clauses[i].project, mergeArgSpan{cl.ActionParamBase, cl.ActionParamCount})
+	}
+	each(p.returning, mergeArgSpan{p.merge.ReturningParamBase, p.merge.ReturningParamCount})
+}
+
+// Release frees the plan's statements.
+func (p *MergePlan) Release() {
 	if p == nil {
 		return
 	}
@@ -65,13 +130,16 @@ func (p *mergePlan) release() {
 	}
 }
 
-// types resolves the target and source aliases. It fills in params, one per
-// parameter of the statement, with the types the expressions infer.
-func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceAlias string, wantReturning bool, types RelationTypes, params []sqlast.SQLType, now time.Time) (_ *mergePlan, err error) {
-	p := &mergePlan{targetAlias: targetAlias, sourceAlias: sourceAlias, clauses: make([]mergeClausePlan, len(m.Clauses))}
+// CompileMerge compiles m. types resolves the target alias, its first entry,
+// and the source alias. params has one type per parameter of the statement; the
+// expressions fill in those the client left open. declared are the client's own
+// parameter types, or nil.
+func CompileMerge(m *sqlast.MergeStmt, table MergeTable, types RelationTypes, params []sqlast.SQLType, declared []query.ParameterType, now time.Time) (_ *MergePlan, err error) {
+	targetAlias, sourceAlias := types[0].Name, types[1].Name
+	p := &MergePlan{merge: m, targetAlias: targetAlias, sourceAlias: sourceAlias, clauses: make([]mergeClausePlan, len(m.Clauses))}
 	defer func() {
 		if err != nil {
-			p.release()
+			p.Release()
 		}
 	}()
 	qt, qs := quoteSQLIdent(targetAlias), quoteSQLIdent(sourceAlias)
@@ -96,7 +164,7 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 	p.decideArgs = append(p.decideArgs, mergeArgSpan{m.OnParamBase, m.OnParamCount})
 	tree, err := parseMergeSelect(sb.String(), types, params, p.decideArgs, now)
 	if err == nil {
-		p.decide, err = query.PrepareMutationJoin(sb.String(), tree)
+		p.decide, err = query.PrepareMutationJoin(sb.String(), tree, mergeParameterTypes(declared, p.decideArgs))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile MERGE ON condition: %w", err)
@@ -122,6 +190,13 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 			cp.updates = make([]sqlast.UpdateAssignment, len(cl.Assignments))
 			for j := range cl.Assignments {
 				a := &cl.Assignments[j]
+				column, err := table.column(m.TargetTable, a.Column, a.Pos)
+				if err != nil {
+					return nil, err
+				}
+				if column != nil && column.Generated && !a.IsDefault {
+					return nil, fmt.Errorf("%w: column %q can only be updated to DEFAULT", ErrGeneratedColumnWrite, a.Column)
+				}
 				cp.updates[j] = sqlast.UpdateAssignment{Column: a.Column, Pos: a.Pos}
 				if a.IsDefault {
 					cp.updates[j].Value.Kind = sqlast.OperandDefault
@@ -141,27 +216,30 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 			}
 			cols := cl.Columns
 			if len(cols) == 0 {
-				if meta.Schema == nil || len(meta.Schema.Fields) == 0 {
+				if len(table.Columns) == 0 {
 					return nil, errors.New("vibedb: MERGE INSERT without column list requires a declared table schema")
 				}
-				for _, f := range meta.Schema.Fields {
-					if name := strings.TrimPrefix(f.Path, "/"); name != "" && !strings.Contains(name, "/") {
-						cols = append(cols, name)
-					}
+				if len(table.Columns) != len(cl.ValueSQLs) {
+					return nil, fmt.Errorf("vibedb: MERGE INSERT has %d target columns but %d values", len(table.Columns), len(cl.ValueSQLs))
 				}
-				if len(cols) != len(cl.ValueSQLs) {
-					return nil, fmt.Errorf("vibedb: MERGE INSERT has %d target columns but %d values", len(cols), len(cl.ValueSQLs))
+				for j := range table.Columns {
+					cols = append(cols, table.Columns[j].Name)
 				}
 			}
-			cp.insertCols = cols
 			cp.insertField = make([]mergeInsertField, len(cols))
 			for j, col := range cols {
+				column, err := table.column(m.TargetTable, col, cl.Pos)
+				if err != nil {
+					return nil, err
+				}
 				f := &cp.insertField[j]
 				f.key = append(appendJSONString(nil, col), ':')
 				f.value = -1
-				f.integer = declaredIntegerColumn(meta, col)
 				if j < len(cl.ValueIsDefault) && cl.ValueIsDefault[j] {
 					continue
+				}
+				if column != nil && column.Generated {
+					return nil, fmt.Errorf("%w: column %q can only be inserted as DEFAULT", ErrGeneratedColumnWrite, col)
 				}
 				f.value = n
 				item(cl.ValueSQLs[j])
@@ -174,7 +252,7 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 		if n > 0 {
 			span := []mergeArgSpan{{cl.ActionParamBase, cl.ActionParamCount}}
 			if tree, err = parseMergeSelect(sb.String(), types, params, span, now); err == nil {
-				cp.project, err = query.PrepareParsedStatement(sb.String(), tree)
+				cp.project, err = query.PrepareParsedStatementWithParameterTypes(sb.String(), tree, mergeParameterTypes(declared, span))
 			}
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: compile MERGE action expressions: %w", err)
@@ -182,7 +260,7 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 		}
 	}
 
-	if wantReturning && m.Returning != nil {
+	if m.Returning != nil {
 		// MERGE exposes one whole target document for a bare star.
 		returningSQL := m.ReturningSQL
 		if len(m.Returning.Columns) == 1 {
@@ -196,16 +274,35 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 			from += " AS " + quoteSQLIdent(m.TargetAlias)
 		}
 		text := "SELECT " + returningSQL + " FROM " + from
-		returning := RelationTypes{{Name: m.TargetTable, Columns: meta}}
+		returning := RelationTypes{{Name: m.TargetTable, Table: types[0].Table, Columns: types[0].Columns}}
 		span := []mergeArgSpan{{m.ReturningParamBase, m.ReturningParamCount}}
 		if tree, err = parseMergeSelect(text, returning, params, span, now); err != nil {
 			return nil, err
 		}
-		if p.returning, err = query.PrepareParsedStatement(text, tree); err != nil {
+		if p.returning, err = query.PrepareParsedStatementWithParameterTypes(text, tree, mergeParameterTypes(declared, span)); err != nil {
 			return nil, err
 		}
 	}
 	return p, nil
+}
+
+// mergeParameterTypes picks the declared types of the parameters in spans.
+func mergeParameterTypes(declared []query.ParameterType, spans []mergeArgSpan) (types []query.ParameterType) {
+	typed := false
+	for _, s := range spans {
+		for i := s.base; i < s.base+s.count; i++ {
+			t := query.ParameterTypeUnspecified
+			if i < len(declared) {
+				t = declared[i]
+			}
+			typed = typed || t != query.ParameterTypeUnspecified
+			types = append(types, t)
+		}
+	}
+	if !typed {
+		return nil
+	}
+	return types
 }
 
 // parseMergeSelect parses one of a plan's statements and binds its types. The
@@ -225,7 +322,7 @@ func parseMergeSelect(text string, types RelationTypes, params []sqlast.SQLType,
 
 // writeChoice writes the CASE that picks the first WHEN clause of one kind
 // whose condition holds. Its parameters bind in text order.
-func (p *mergePlan) writeChoice(sb *strings.Builder, m *sqlast.MergeStmt, matched bool) {
+func (p *MergePlan) writeChoice(sb *strings.Builder, m *sqlast.MergeStmt, matched bool) {
 	n := 0
 	for i := range m.Clauses {
 		cl := &m.Clauses[i]
@@ -254,46 +351,18 @@ func (p *mergePlan) writeChoice(sb *strings.Builder, m *sqlast.MergeStmt, matche
 	sb.WriteString(" ELSE -1 END")
 }
 
-func declaredIntegerColumn(meta *tableMeta, column string) bool {
-	if meta == nil || meta.Schema == nil {
-		return false
-	}
-	var buf [128]byte
-	ptr := appendUpdateColumnPointer(buf[:0], column)
-	for j := range meta.Schema.Fields {
-		decl := &meta.Schema.Fields[j]
-		if decl.Path == string(ptr) {
-			return store.SchemaType(decl.Types)&^store.SchemaNull == store.SchemaInteger
-		}
-	}
-	return false
-}
-
 // mergeTriggers selects MERGE's trigger work: the events its WHEN clauses
 // name, in INSERT, UPDATE, DELETE order. DO NOTHING names none.
 func mergeTriggers(owner *stmt, meta *tableMeta, m *sqlast.MergeStmt) dmlTriggers {
 	if !hasTriggerActions(meta) {
 		return dmlTriggers{owner: owner, meta: meta}
 	}
-	var named sqlast.TriggerEvent
-	for i := range m.Clauses {
-		switch m.Clauses[i].Action {
-		case sqlast.MergeActionInsert:
-			named |= sqlast.TriggerInsert
-		case sqlast.MergeActionUpdate:
-			named |= sqlast.TriggerUpdate
-		case sqlast.MergeActionDelete:
-			named |= sqlast.TriggerDelete
-		}
-	}
 	var events [3]sqlast.TriggerEvent
 	n := 0
-	for _, event := range [...]sqlast.TriggerEvent{sqlast.TriggerInsert, sqlast.TriggerUpdate, sqlast.TriggerDelete} {
-		if named&event != 0 {
-			events[n] = event
-			n++
-		}
-	}
+	m.Events(func(event sqlast.TriggerEvent) {
+		events[n] = event
+		n++
+	})
 	return newEventTriggers(owner, meta, events[:n]...)
 }
 
@@ -328,7 +397,7 @@ func (r *mergeRows) add(b []byte) [2]int {
 func (t *tx) decideMerge(
 	ctx context.Context,
 	m *sqlast.MergeStmt,
-	plan *mergePlan,
+	plan *MergePlan,
 	sourceDocs [][]byte,
 	args []any,
 ) (mergeRows, error) {
@@ -360,7 +429,7 @@ func (t *tx) decideMerge(
 func (c *conn) decideMerge(
 	ctx context.Context,
 	m *sqlast.MergeStmt,
-	plan *mergePlan,
+	plan *MergePlan,
 	sourceDocs [][]byte,
 	args []any,
 	targetRows func(visit func(key, doc []byte) error) error,
@@ -444,7 +513,7 @@ type mergeAction struct {
 func (c *conn) buildMergeActions(
 	ctx context.Context,
 	m *sqlast.MergeStmt,
-	plan *mergePlan,
+	plan *MergePlan,
 	rows *mergeRows,
 	meta *tableMeta,
 	limits durable.Options,
@@ -532,21 +601,6 @@ func (c *conn) buildMergeActions(
 		}
 	}
 	return actions, nil
-}
-
-// mergeCellValue spells a computed value as a document member. Exact SQL
-// numbers keep their plain integer spelling, as UPDATE ... FROM writes them.
-func mergeCellValue(cell query.Cell, maxBytes int) []byte {
-	val := cell.JSON()
-	if cell.IsNull() || len(val) == 0 {
-		return jsonNullBytes
-	}
-	if cell.Kind() == query.TypeNumber {
-		if integer, ok := canonicalComputedInteger(val, maxBytes); ok {
-			return integer
-		}
-	}
-	return val
 }
 
 // mergeFired is one written row's AFTER row trigger input.
@@ -696,7 +750,7 @@ func (t *tx) applyMerge(
 	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	handled, err := t.commitTxStagedWithFK(ctx, table, state, staged, nil, fired, owner)
+	handled, err := t.commitTxStagedWithFK(ctx, table, state, staged, fired, owner)
 	if err == nil && !handled {
 		err = t.applyResolvedMutations(state, staged)
 	}
@@ -715,7 +769,7 @@ func (t *tx) applyMerge(
 
 // mergeReturning projects RETURNING over each written row's image, in action
 // order.
-func (c *conn) mergeReturning(plan *mergePlan, images [][]byte, args []any) ([]string, [][]query.Cell, error) {
+func (c *conn) mergeReturning(plan *MergePlan, images [][]byte, args []any) ([]string, [][]query.Cell, error) {
 	cols := append([]string(nil), plan.returning.Columns()...)
 	if len(images) == 0 {
 		return cols, nil, nil

@@ -2,6 +2,7 @@ package dbjob
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"testing"
 )
@@ -71,12 +72,59 @@ func TestDurableRecovery(t *testing.T) {
 	}
 	reopened := Registry{Store: &FileStore{Path: path}}
 	defer reopened.Store.(*FileStore).Close()
-	if err := reopened.Recover(ctx, nil); err != nil {
+	if err := reopened.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	jobs, err := reopened.Inspect(ctx, "alice")
 	if err != nil || len(jobs) != 2 || jobs[0].State != "interrupted" || jobs[1].State != "unknown" {
 		t.Fatalf("jobs=%+v err=%v", jobs, err)
+	}
+}
+
+// A starting node reads and writes only the job directory: it leaves the
+// changes that need a table's replicas to the monitor.
+func TestRecoverHandsOpenJobsToTheMonitor(t *testing.T) {
+	ctx := t.Context()
+	r := Registry{Store: &FileStore{Path: t.TempDir() + "/history"}, Coordinator: "me",
+		Settle: func(context.Context, Record) (bool, error) { t.Error("a start settled a job"); return false, nil }}
+	defer r.Store.(*FileStore).Close()
+	states := map[string]string{ // with a checkpoint
+		"running": "cleaning", "recovering": "cleaning", "cleaning": "cleaning",
+		"committing": "cleaning_commit", "recovering_commit": "cleaning_commit",
+		"cancelling": "recovering_cancel", "recovering_cancel": "recovering_cancel",
+	}
+	want := make(map[string]string)
+	if err := update(ctx, r.Store, func(d *directory) (bool, error) {
+		for state, next := range states {
+			for _, coordinator := range []string{"me", "other"} {
+				id := uint64(len(d.Active) + 1)
+				d.Active = append(d.Active, Record{Info: Info{ID: id, Kind: Schema, Table: "t", Operation: "op", State: state}, Coordinator: coordinator, Checkpoint: "c", Attempt: 1})
+				key := fmt.Sprint(id)
+				if want[key] = next; coordinator == "other" {
+					want[key] = state
+				}
+			}
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // again changes nothing
+		if err := r.Recover(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d, _, err := load(ctx, r.Store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Active) != len(want) {
+			t.Fatalf("%d jobs, want %d", len(d.Active), len(want))
+		}
+		for _, a := range d.Active {
+			if want[fmt.Sprint(a.ID)] != a.State {
+				t.Errorf("job %d of %s: %s, want %s", a.ID, a.Coordinator, a.State, want[fmt.Sprint(a.ID)])
+			}
+		}
 	}
 }
 

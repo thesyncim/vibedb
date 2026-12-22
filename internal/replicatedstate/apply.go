@@ -730,23 +730,32 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 		certificate.Manifest.State.Binding != m.binding ||
 		certificate.Manifest.State.BootstrapDigest != m.bootstrapDigest ||
 		!equalStateExceptSnapshotBaseDigest(certificate.Manifest.State, m.state) {
-		return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
+		certified := certificate.Manifest.State
+		return raftmodel.Publication{}, m.fail(fmt.Errorf(
+			"%w: applied state: checkpoint at index %d term %d schema %d, replica at index %d term %d schema %d", ErrSnapshotBase,
+			certified.Applied, certified.LastTerm, certified.Binding.SchemaGeneration,
+			m.state.Applied, m.state.LastTerm, m.state.Binding.SchemaGeneration))
 	}
 	if certificate.Manifest.Bundle {
 		if !m.bundleSnapshotManifestMatches(certificate.Manifest) {
-			return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
+			return raftmodel.Publication{}, m.fail(fmt.Errorf("%w: tables or row counts", ErrSnapshotBase))
 		}
 	} else if len(m.relations) != 1 ||
 		!bytes.Equal(certificate.Manifest.UserTable, []byte(m.userName)) ||
 		certificate.Manifest.UserRows != m.user.Table.Len() {
-		return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
+		return raftmodel.Publication{}, m.fail(fmt.Errorf("%w: table or row count", ErrSnapshotBase))
 	}
-	if err := m.verifySnapshotBaseCapture(certificate.Manifest); err != nil {
-		return raftmodel.Publication{}, m.fail(err)
+	// A schema build and its cleanup write the capture table on each replica
+	// without a log entry, so its rows can change while Applied stays at the
+	// base. They are only compared until the base is bound.
+	if m.state.SnapshotBaseDigest != certificate.Digest {
+		if err := m.verifySnapshotBaseCapture(certificate.Manifest); err != nil {
+			return raftmodel.Publication{}, m.fail(fmt.Errorf("capture rows: %w", err))
+		}
 	}
 	imageDigest, imageErr := m.snapshotBaseImageDigest()
 	if imageErr != nil || certificate.Manifest.ImageDigest != imageDigest {
-		return raftmodel.Publication{}, m.fail(errors.Join(ErrSnapshotBase, imageErr))
+		return raftmodel.Publication{}, m.fail(errors.Join(fmt.Errorf("%w: table rows", ErrSnapshotBase), imageErr))
 	}
 	switch m.state.SnapshotBaseDigest {
 	case certificate.Digest:
@@ -760,7 +769,7 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 		m.resetBeforeImages()
 		return clonePublication(m.publication), nil
 	default:
-		return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
+		return raftmodel.Publication{}, m.fail(fmt.Errorf("%w: previous checkpoint", ErrSnapshotBase))
 	}
 }
 

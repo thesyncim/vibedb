@@ -237,10 +237,8 @@ func (c *conn) execMutationCoreContext(
 			source = prepared.insertSource
 		}
 		return c.insertLocked(ctx, statement, args, t, source, nil, nil)
-	case query.DMLUpdate:
-		return c.updateLocked(ctx, statement, args, t)
-	case query.DMLDelete:
-		return c.deleteLocked(ctx, statement, args, t)
+	case query.DMLUpdate, query.DMLDelete:
+		return c.changeRowsLocked(ctx, statement, args, t, nil, nil)
 	}
 	return nil, fmt.Errorf("vibedb: unsupported statement %s", statement.Kind())
 }
@@ -1310,10 +1308,8 @@ func (c *conn) mutationReturningCoreContext(
 		_, err = c.insertLocked(
 			ctx, statement, args, t, source, returning, &cursor,
 		)
-	case query.DMLUpdate:
-		_, err = c.updateLockedReturning(ctx, statement, args, t, returning, &cursor)
-	case query.DMLDelete:
-		_, err = c.deleteLockedReturning(ctx, statement, args, t, returning, &cursor)
+	case query.DMLUpdate, query.DMLDelete:
+		_, err = c.changeRowsLocked(ctx, statement, args, t, returning, &cursor)
 	default:
 		err = fmt.Errorf("vibedb: %s does not support RETURNING", statement.Kind())
 	}
@@ -1321,10 +1317,6 @@ func (c *conn) mutationReturningCoreContext(
 		return query.Cursor{}, err
 	}
 	return cursor, nil
-}
-
-func (c *conn) resetPointRaw() {
-	c.pointRaw = c.pointRaw[:0]
 }
 
 func (c *conn) resetColScratch() {
@@ -1340,11 +1332,6 @@ func (c *conn) resetColScratch() {
 		clear(c.colDocs)
 		c.colDocs = c.colDocs[:0]
 	}
-}
-
-func (c *conn) tableHasUpdateForeignKeysLocked(tableName string, t *table) bool {
-	return (t.meta != nil && len(t.meta.ForeignKeys) > 0) ||
-		c.db.hasReferencingForeignKeysLocked(tableName)
 }
 
 func tableMutationLimits(t *table) (durable.Options, error) {
@@ -1721,37 +1708,4 @@ func validateDocumentWithIntermediateBudget(
 		budget.release(scratch)
 		return validationErr
 	}
-}
-
-// loadReturningDocuments captures the pre-delete documents in the same key
-// order used by the mutation. The caller holds the catalog mutex, so the
-// snapshot cannot race a driver-mediated writer; the durable snapshot still
-// keeps the read boundary explicit and makes the borrowed page data safe until
-// it has been copied into pointDocs.
-func (c *conn) loadReturningDocuments(t *table, keys []string) error {
-	c.pointDocs.Reset()
-	if t.collection == nil {
-		return nil
-	}
-	if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
-		return err
-	}
-	defer c.insertSnapshot.Close()
-	for _, key := range keys {
-		raw, found, err := snapshotAppendRawForTable(t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(key))
-		if err != nil {
-			c.pointRaw = raw[:0]
-			return err
-		}
-		if !found {
-			c.pointRaw = raw[:0]
-			continue
-		}
-		if _, err := c.pointDocs.Append(raw); err != nil {
-			c.pointRaw = raw[:0]
-			return err
-		}
-		c.pointRaw = raw[:0]
-	}
-	return nil
 }

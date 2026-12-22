@@ -1169,20 +1169,6 @@ func (d *database) rangeOnPutSeedsLocked(tableName string, t *table, seeds []see
 	}
 }
 
-func (d *database) rangeOnPutSingleDocLocked(tableName string, t *table, keys []string, document []byte) {
-	if d.rangeIdx == nil || len(keys) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
-		return
-	}
-	for _, e := range d.rangeIdx.tableEntries(tableName) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.upsertDocLocked(k, document)
-		}
-		d.maybeFlushRangeEntryLocked(e, t)
-		e.mu.Unlock()
-	}
-}
-
 func (d *database) rangeOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	if d.rangeIdx == nil || len(keys) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
 		return

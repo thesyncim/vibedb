@@ -195,13 +195,13 @@ func (c *conn) execTriggeredTempDependentMutation(
 		return jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
 	}
 	if c.tx != nil {
-		return c.tx.execTxJoinMutation(ctx, s, args, returning, returned, rows)
+		return c.tx.execMutationOver(ctx, s.mutation, args, returning, returned, s, rows)
 	}
 	tx, err := c.BeginTx(ctx, sqldriver.TxOptions{})
 	if err != nil {
 		return nil, err
 	}
-	res, err := c.tx.execTxJoinMutation(ctx, s, args, returning, returned, rows)
+	res, err := c.tx.execMutationOver(ctx, s.mutation, args, returning, returned, s, rows)
 	if err != nil {
 		return nil, errors.Join(err, tx.Rollback())
 	}

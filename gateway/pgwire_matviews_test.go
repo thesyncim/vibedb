@@ -2,13 +2,10 @@ package gateway
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,117 +25,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
-
-func TestFileViewStoreV1BackwardCompatAndMatViewV2Persistence(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "compat.views")
-
-	// 1. Hand-craft a legacy v1 VDBVIEW frame and verify FileViewStore decodes it cleanly.
-	var v1 []byte
-	v1 = append(v1, viewStoreMagic[:]...)
-	v1 = binary.LittleEndian.AppendUint16(v1, 1) // version 1
-	v1 = binary.LittleEndian.AppendUint32(v1, 1) // 1 view
-	appendV1Str := func(s string) {
-		v1 = binary.LittleEndian.AppendUint32(v1, uint32(len(s)))
-		v1 = append(v1, s...)
-	}
-	appendV1Str("legacy_view")
-	appendV1Str("SELECT id, name FROM users")
-	v1 = binary.LittleEndian.AppendUint32(v1, 2)
-	appendV1Str("uid")
-	appendV1Str("uname")
-	v1Sum := sha256.Sum256(v1)
-	v1 = append(v1, v1Sum[:]...)
-	if err := os.WriteFile(path, v1, 0o600); err != nil {
-		t.Fatalf("write v1 frame: %v", err)
-	}
-
-	store1, err := NewFileViewStore(path)
-	if err != nil {
-		t.Fatalf("NewFileViewStore: %v", err)
-	}
-	loadedV1, err := store1.Load(context.Background())
-	if err != nil {
-		t.Fatalf("Load legacy v1 frame: %v", err)
-	}
-	if len(loadedV1) != 1 || loadedV1[0].Name != "legacy_view" ||
-		loadedV1[0].Query != "SELECT id, name FROM users" ||
-		!slices.Equal(loadedV1[0].Columns, []string{"uid", "uname"}) ||
-		loadedV1[0].Materialized || loadedV1[0].Populated || loadedV1[0].BackingTable != "" {
-		t.Fatalf("unexpected v1 decode: %+v", loadedV1)
-	}
-
-	// 2. Save mixed ordinary views + populated & unpopulated materialized views (v2 frame).
-	mixed := []sqldriver.ViewInfo{
-		{
-			Name:    "legacy_view",
-			Query:   "SELECT id, name FROM users",
-			Columns: []string{"uid", "uname"},
-		},
-		{
-			Name:         "mv_populated",
-			Query:        "SELECT id, total FROM orders",
-			Columns:      []string{"order_id", "order_total"},
-			Outputs:      []string{"order_id", "order_total"},
-			Materialized: true,
-			Populated:    true,
-			BackingTable: "__vibedb_mv_mv_populated_abcd1234_g2",
-		},
-		{
-			Name:         "mv_unpopulated",
-			Query:        "SELECT id FROM orders",
-			Outputs:      []string{"id"},
-			Materialized: true,
-			Populated:    false,
-			BackingTable: "__vibedb_mv_mv_unpopulated_11223344_g1",
-		},
-	}
-	if err := store1.Save(context.Background(), mixed); err != nil {
-		t.Fatalf("Save v2 frame: %v", err)
-	}
-
-	store2, err := NewFileViewStore(path)
-	if err != nil {
-		t.Fatalf("NewFileViewStore 2: %v", err)
-	}
-	loadedV2, err := store2.Load(context.Background())
-	if err != nil {
-		t.Fatalf("Load v2 frame: %v", err)
-	}
-	if len(loadedV2) != 3 {
-		t.Fatalf("loaded v2 count = %d, want 3: %+v", len(loadedV2), loadedV2)
-	}
-	byName := make(map[string]sqldriver.ViewInfo, len(loadedV2))
-	for _, v := range loadedV2 {
-		byName[v.Name] = v
-	}
-	if v := byName["legacy_view"]; v.Materialized || v.Query != "SELECT id, name FROM users" {
-		t.Fatalf("legacy_view mismatch: %+v", v)
-	}
-	if v := byName["mv_populated"]; !v.Materialized || !v.Populated ||
-		v.BackingTable != "__vibedb_mv_mv_populated_abcd1234_g2" ||
-		!slices.Equal(v.Outputs, []string{"order_id", "order_total"}) ||
-		!slices.Equal(v.Columns, []string{"order_id", "order_total"}) {
-		t.Fatalf("mv_populated mismatch: %+v", v)
-	}
-	if v := byName["mv_unpopulated"]; !v.Materialized || v.Populated ||
-		v.BackingTable != "__vibedb_mv_mv_unpopulated_11223344_g1" ||
-		!slices.Equal(v.Outputs, []string{"id"}) {
-		t.Fatalf("mv_unpopulated mismatch: %+v", v)
-	}
-
-	// 3. Corruption detection fails closed.
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw[len(raw)-1] ^= 0xff
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store2.Load(context.Background()); err == nil {
-		t.Fatal("expected checksum error on corrupted v2 view store")
-	}
-}
 
 func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 	reg := newDistributedViewRegistry(nil)
@@ -254,7 +140,7 @@ func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 
 // liveRF3MatViewHarness hosts a real multi-shard RF3 cluster with live Raft
 // shard groups, dynamic RF3 table/index DDL provisioning, and real pgwire
-// servers that can be restarted against the same durable FileViewStore and RF3
+// servers that can be restarted against the same published views and RF3
 // cluster state.
 type liveRF3MatViewHarness struct {
 	t           *testing.T
@@ -845,12 +731,8 @@ func wireColumnNames(t *testing.T, msgs map[byte][][]byte) []string {
 
 func TestLiveRF3MaterializedViewFullLifecycleAndRefresh(t *testing.T) {
 	h := newLiveRF3MatViewHarness(t)
-	viewStorePath := filepath.Join(t.TempDir(), "cluster.views")
-	viewStore1, err := NewFileViewStore(viewStorePath)
-	if err != nil {
-		t.Fatalf("NewFileViewStore 1: %v", err)
-	}
-	server1, _ := h.openServer(t, viewStore1, true)
+	catalog := &memoryViews{}
+	server1, _ := h.openServer(t, catalog, true)
 	defer func() {
 		if server1 != nil {
 			_ = server1.Close()
@@ -1066,15 +948,12 @@ func TestLiveRF3MaterializedViewFullLifecycleAndRefresh(t *testing.T) {
 	wireRequireOK(t, c.query(t, `DROP MATERIALIZED VIEW IF EXISTS no_such_mv`), 'I')
 	requireWireSQLState(t, "DROP matview with dependent view", c.query(t, `DROP MATERIALIZED VIEW mv_empty`), "2BP01")
 
-	// 9. Simulate gateway restart against the same FileViewStore + RF3 backing tables!
+	// 9. Simulate gateway restart with the same published views and RF3 backing tables!
 	_ = server1.Close()
 	server1 = nil
 
-	viewStore2, err := NewFileViewStore(viewStorePath)
-	if err != nil {
-		t.Fatalf("NewFileViewStore 2: %v", err)
-	}
-	server2, _ := h.openServer(t, viewStore2, true)
+	server2, backend2 := h.openServer(t, catalog, true)
+	catalog.follow(backend2)
 	defer server2.Close()
 	c2 := openSQLDiagnosticWireSession(t, server2)
 
@@ -1124,7 +1003,7 @@ func TestLiveRF3MaterializedViewFullLifecycleAndRefresh(t *testing.T) {
 func TestLiveRF3MaterializedViewBatchChunkingAndDistributedTxnOnlyBackend(t *testing.T) {
 	h := newLiveRF3MatViewHarness(t)
 	// Test DistributedTxn-only backend (Write == nil) AND batch chunking > MaxDistinctMutations (64)!
-	server, _ := h.openServer(t, nil, false)
+	server, _ := h.openServer(t, &memoryViews{}, false)
 	defer server.Close()
 	c := openSQLDiagnosticWireSession(t, server)
 
@@ -1154,6 +1033,14 @@ func TestLiveRF3MaterializedViewBatchChunkingAndDistributedTxnOnlyBackend(t *tes
 		t.Fatalf("SELECT * FROM mv_all_orders columns = %v, want 4 declared columns without %q", cols, clusterMatViewRowIDColumn)
 	}
 
+	// A temporary table hides orders from this session, not from the view.
+	wireRequireOK(t, c.query(t, `CREATE TEMP TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, cat TEXT, amount INTEGER)`), 'I')
+	wireRequireOK(t, c.query(t, `REFRESH MATERIALIZED VIEW mv_all_orders`), 'I')
+	if got := wireRows(t, c.query(t, `SELECT COUNT(*) FROM mv_all_orders`)); len(got) != 1 || got[0][0] != strconv.Itoa(totalRows) {
+		t.Fatalf("mv_all_orders count after REFRESH = %v, want [[%d]]", got, totalRows)
+	}
+	wireRequireOK(t, c.query(t, `DROP TABLE orders`), 'I')
+
 	// Also test local scalar materialized view (no base tables) + REFRESH.
 	wireRequireOK(t, c.query(t, `CREATE MATERIALIZED VIEW mv_const (k, v) AS SELECT 42, 'hello'`), 'I')
 	constRows := wireRows(t, c.query(t, `SELECT k, v FROM mv_const`))
@@ -1164,7 +1051,7 @@ func TestLiveRF3MaterializedViewBatchChunkingAndDistributedTxnOnlyBackend(t *tes
 
 func TestRefreshJobCancelBeforePublish(t *testing.T) {
 	h := newLiveRF3MatViewHarness(t)
-	server, b := h.openServer(t, nil, true)
+	server, b := h.openServer(t, &memoryViews{}, true)
 	defer server.Close()
 	ctx := t.Context()
 	s, err := b.OpenSession(ctx, pgwire.SessionIdentity{User: "alice"})

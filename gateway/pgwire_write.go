@@ -28,7 +28,6 @@ type postgresWriteStatement struct {
 	insertSelectSQL           string
 	insertColumns             []string
 	insertOnConflictDoNothing bool
-	insertOnConflictReturning bool
 	insertOneRow              bool
 	params                    int
 	documents                 map[int]int

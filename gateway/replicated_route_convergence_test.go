@@ -343,7 +343,7 @@ func TestDurableSQLWritePlannedBehindAnOwnershipStepFailsRetryablyAtItsDeadline(
 	// through the PostgreSQL backend's own classification. The outbox-level
 	// contract (a 40001 leaves no retained recipe) is
 	// gatewayruntime.TestPostgreSQLBarrierDeadlineRefusalRetainsNoRecipe.
-	server, client := newWriteClassPGServer(t, func(Query) error { return err }, false)
+	server, client := newWriteClassPGServer(t, func(Query) error { return err }, false, false)
 	client.mu.Lock()
 	client.leader = 2
 	client.mu.Unlock()

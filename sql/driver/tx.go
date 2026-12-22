@@ -42,14 +42,6 @@ type stagedTxMutation struct {
 	existed  bool
 }
 
-// txRowMove records that staged[index] is an UPDATE that changed the
-// primary key: it puts the row at its new key and from must be removed.
-// Kept beside staged so the common entry does not grow.
-type txRowMove struct {
-	index int
-	from  string
-}
-
 type primaryMutationGuard struct {
 	relation string
 	keys     []string
@@ -57,6 +49,7 @@ type primaryMutationGuard struct {
 
 type txDMLWork struct {
 	insert      insertWork
+	change      changeWork
 	seen        map[string]struct{}
 	staged      []stagedTxMutation
 	batch, keys []byte
@@ -1372,7 +1365,6 @@ type txStatement struct {
 	triggers   dmlTriggers
 	work       *txDMLWork
 	staged     []stagedTxMutation
-	moved      []txRowMove
 	// prior holds what AFTER triggers need beyond the BEFORE pass. It keeps
 	// stagedTxMutation small for tables without triggers.
 	prior  txTriggerImages
@@ -1386,6 +1378,21 @@ func (t *tx) execMutationCore(
 	returning *query.Statement,
 	returned *query.Cursor,
 	prepared *stmt,
+) (sqldriver.Result, error) {
+	return t.execMutationOver(ctx, statement, args, returning, returned, prepared, nil)
+}
+
+// execMutationOver is execMutationCore for a join-selected UPDATE or DELETE
+// whose join reads relations outside the transaction view, such as temporary
+// tables. joined runs that join; nil reads the transaction view.
+func (t *tx) execMutationOver(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+	prepared *stmt,
+	joined joinedRows,
 ) (res sqldriver.Result, resultErr error) {
 	// Nested trigger writes already borrow the outer cancellation context.
 	if flag := t.conn.exec.Options.Cancel; flag != nil && ctx != &t.mutationCtx {
@@ -1450,11 +1457,6 @@ func (t *tx) execMutationCore(
 	case query.DMLDelete:
 		event = sqlast.TriggerDelete
 	}
-	// Join-selected rows come from the full SELECT engine; this path selects
-	// rows by key and would otherwise apply the mutation to the wrong rows.
-	if statement.JoinFilter() != nil && statement.Kind() != query.DMLInsert {
-		return nil, errors.New("vibedb: internal join-selected mutation reached the key-selected transaction path")
-	}
 	var triggers dmlTriggers
 	if state.incarnation != nil && hasTriggerActions(state.incarnation.meta) && (event != sqlast.TriggerDelete || hasDeleteTriggers(state.incarnation.meta)) {
 		if prepared == nil {
@@ -1503,40 +1505,19 @@ func (t *tx) execMutationCore(
 		if done, err := t.stageInsert(ctx, &m, args, returning, returned); err != nil || done != nil {
 			return done, err
 		}
-	case query.DMLUpdate:
-		if err := t.stageUpdate(ctx, &m, args); err != nil {
-			return nil, err
-		}
-	case query.DMLDelete:
-		if err := t.stageDelete(ctx, &m, args, returning); err != nil {
-			return nil, err
-		}
+	case query.DMLUpdate, query.DMLDelete:
+		return t.changeRows(ctx, &m, args, returning, returned, joined)
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported transaction statement %s", statement.Kind())
 	}
 
-	// storage is what the write set receives, in the order the rows change: a
-	// moved row first removes its old key. staged keeps one entry per affected
-	// row for triggers and RETURNING.
-	staged, moved := m.staged, m.moved
-	storage := staged
-	if len(moved) > 0 {
-		storage = make([]stagedTxMutation, 0, len(staged)+len(moved))
-		next := 0
-		for i := range staged {
-			if next < len(moved) && moved[next].index == i {
-				storage = append(storage, stagedTxMutation{key: moved[next].from, remove: true})
-				next++
-			}
-			storage = append(storage, staged[i])
-		}
-	}
+	staged := m.staged
 	limit := limits.MaxBatchDocuments
 	distinct := state.highWaterKeys
 	if distinct < state.writes.count() {
 		distinct = state.writes.count()
 	}
-	for _, mutation := range storage {
+	for _, mutation := range staged {
 		if _, present := state.writes.get(mutation.key); !present {
 			distinct++
 		}
@@ -1551,7 +1532,7 @@ func (t *tx) execMutationCore(
 		stagedBytes = state.stagedBytes
 	}
 	probeBytes := state.stagedBytes
-	for _, mutation := range storage {
+	for _, mutation := range staged {
 		if previous, ok := state.writes.get(mutation.key); ok {
 			probeBytes -= len(mutation.key) + len(previous.document())
 		}
@@ -1567,13 +1548,13 @@ func (t *tx) execMutationCore(
 			)
 		}
 	}
-	if err := t.resolveStagedMutationsContext(ctx, state, storage); err != nil {
+	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	if err := checkTransactionUnique(ctx, state, storage); err != nil {
+	if err := checkTransactionUnique(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	if err := t.conn.db.validateTxExcludeLocked(tableName, state, storage); err != nil {
+	if err := t.conn.db.validateTxExcludeLocked(tableName, state, staged); err != nil {
 		return nil, err
 	}
 	after = after && len(staged) > 0
@@ -1585,10 +1566,10 @@ func (t *tx) execMutationCore(
 		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
 	}
 	if applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, nil, prepared); err != nil {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, prepared); err != nil {
 			return nil, err
 		} else if !handled {
-			if err := t.applyResolvedMutations(state, storage); err != nil {
+			if err := t.applyResolvedMutations(state, staged); err != nil {
 				return nil, err
 			}
 		}
@@ -1624,22 +1605,7 @@ func (t *tx) execMutationCore(
 			if !rebuild {
 				break
 			}
-			var document []byte
-			if statement.Kind() == query.DMLDelete && applyBeforeReturning {
-				document = m.prior.get(i)
-			} else if statement.Kind() == query.DMLDelete {
-				raw, found, err := state.appendRaw(t.conn.pointRaw[:0], staged[i].key)
-				if err != nil {
-					return nil, err
-				}
-				if !found {
-					continue
-				}
-				document = raw
-			} else {
-				document = staged[i].document
-			}
-			if _, err := t.conn.pointDocs.Append(document); err != nil {
+			if _, err := t.conn.pointDocs.Append(staged[i].document); err != nil {
 				return nil, err
 			}
 		}
@@ -1671,10 +1637,10 @@ func (t *tx) execMutationCore(
 		return nil, err
 	}
 	if !applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, nil, prepared); err != nil {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, prepared); err != nil {
 			return nil, err
 		} else if !handled {
-			if err := t.applyResolvedMutations(state, storage); err != nil {
+			if err := t.applyResolvedMutations(state, staged); err != nil {
 				return nil, err
 			}
 		}
@@ -1825,6 +1791,11 @@ func (t *tx) stageKnown(
 		previous, present := spill.get(key)
 		if present {
 			t.recordSavepointOverwrite(state, key, &previous)
+			if state.writes.unique != nil {
+				if at, ok := state.writes.position(key); ok {
+					state.writes.replace(at, &previous, document, remove)
+				}
+			}
 			state.stagedBytes -= len(key) + len(previous.document())
 			state.writes.delta -= rowDelta(previous)
 		}
@@ -1851,6 +1822,7 @@ func (t *tx) stageKnown(
 		state.writes.insert(key, entry)
 	} else {
 		t.recordSavepointOverwrite(state, key, entry)
+		state.writes.replace(entry.at, entry, document, remove)
 		state.stagedBytes -= len(key) + len(entry.document())
 	}
 	state.setMutationDocument(entry, document, remove)
@@ -2457,7 +2429,9 @@ func (t *tx) finish() {
 		for _, spare := range t.markSpare {
 			if spare != nil {
 				clear(spare.tables)
-				clear(spare.marks[:])
+				for i := range spare.marks {
+					spare.marks[i].reset(0, 0)
+				}
 			}
 		}
 		clear(t.tables)

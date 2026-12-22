@@ -296,7 +296,8 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 		authority.Node[0] = 1
 		dispatched := 0
 		backend := &PostgreSQLBackend{
-			Executor: exec,
+			ViewStore: &memoryViews{},
+			Executor:  exec,
 			Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 				return authority, nil
 			},
@@ -304,6 +305,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 				dispatched++
 				return nil
 			},
+			ProcedureStore: new(procedureTestStore), // for CREATE SEQUENCE
 		}
 		srv, err := pgwire.NewServerWithBackend(backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
 		if err != nil {
@@ -1229,7 +1231,8 @@ func (c *liveRF3AlterCluster) attachGateway(snap *Snapshot) {
 	}
 	srv, err := pgwire.NewServerWithBackend(
 		&PostgreSQLBackend{
-			Executor: exec,
+			ViewStore: &memoryViews{},
+			Executor:  exec,
 			Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 				return c.userAuth, nil
 			},

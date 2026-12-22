@@ -50,6 +50,7 @@ type relationSpool struct {
 	rows        int
 	plannedData int
 	joinStats   relationSpoolJoinStats
+	pairs       joinedPairs
 }
 
 type relationSpoolJoinStats struct {
@@ -121,6 +122,8 @@ func (s *relationSpool) reset() {
 		clear(s.columns[i])
 		s.columns[i] = s.columns[i][:0]
 	}
+	clear(s.pairs.from)
+	s.pairs = joinedPairs{from: s.pairs.from[:0]}
 	s.resetSlabs()
 	s.rows = 0
 	s.plannedData = 0

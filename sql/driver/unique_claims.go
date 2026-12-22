@@ -54,13 +54,13 @@ type uniqueEvent struct {
 	taken      bool
 }
 
-// uniqueBase is what the table held before the changes: stored rows, a
-// transaction's writes over them, or a memory table.
+// uniqueBase is what the table held before the changes: stored rows and a
+// transaction's writes over them.
 type uniqueBase struct {
 	table       *table
 	snapshot    *durable.Snapshot // nil when no stored row is visible
 	writes      *txWriteSet       // nil outside a transaction
-	rows        *memoryRows       // a memory table's rows; the rest is unset
+	metas       []indexMeta       // the table's indexes, for the directory of writes
 	maxKeyBytes int
 }
 
@@ -240,10 +240,6 @@ func (u *uniqueClaims) oldRow(i int) ([]byte, bool, error) {
 			return p.document, !p.remove, nil
 		}
 	}
-	if u.base.rows != nil {
-		_, doc := u.base.rows.readKey(key, &u.raw)
-		return doc, doc != nil, nil
-	}
 	if u.base.writes != nil {
 		if m, ok := u.base.writes.get(key); ok {
 			return m.document(), !m.remove, nil
@@ -264,17 +260,11 @@ func (u *uniqueClaims) lookup(ctx context.Context) error {
 	if !u.takesUntouched() {
 		return nil
 	}
-	if u.base.rows != nil {
-		n := 0
-		for _, doc := range u.base.rows.all {
-			if err := u.meet(ctx, n, doc); err != nil {
-				return err
-			}
-			n++
+	if u.base.writes != nil && u.base.metas != nil && u.base.writes.count() >= uniqueDirectoryRows {
+		if err := u.meetWritten(ctx); err != nil {
+			return err
 		}
-		return nil
-	}
-	if u.base.writes != nil {
+	} else if u.base.writes != nil {
 		for i := range u.base.writes.count() {
 			if _, m := u.base.writes.at(i); !m.remove {
 				if err := u.meet(ctx, i, m.document()); err != nil {
@@ -309,6 +299,33 @@ func (u *uniqueClaims) lookup(ctx context.Context) error {
 			continue
 		}
 		held, err := u.storedRowHolds(x, u.changes[e.change].document)
+		if err != nil {
+			return err
+		}
+		if held {
+			u.lost = i
+			return nil
+		}
+	}
+	return nil
+}
+
+// uniqueDirectoryRows is how many written rows a transaction has before it
+// looks values up in a directory instead of reading every row.
+var uniqueDirectoryRows = 64
+
+// meetWritten moves lost to the first event that takes a value the
+// transaction's writes hold.
+func (u *uniqueClaims) meetWritten(ctx context.Context) error {
+	if _, err := u.base.writes.openUnique(ctx, u.base.metas); err != nil {
+		return err
+	}
+	for i := range u.events[:u.lost] {
+		e := &u.events[i]
+		if !e.taken || int(e.first) != i {
+			continue
+		}
+		held, err := u.base.writes.holds(u.indexOf(e), u.tuples[e.start+2:e.end])
 		if err != nil {
 			return err
 		}

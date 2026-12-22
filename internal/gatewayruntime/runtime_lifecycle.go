@@ -398,6 +398,7 @@ func (runtime *Runtime) waitOptionalServices() {
 	if runtime.txnRecoveryDone != nil {
 		<-runtime.txnRecoveryDone
 	}
+	runtime.schemaRecovery.Load().wait()
 	if runtime.jobMonitorDone != nil {
 		<-runtime.jobMonitorDone
 	}
@@ -500,16 +501,16 @@ func (runtime *Runtime) preparePostgreSQL() error {
 			return err
 		}
 	}
-	var viewStore gateway.DistributedViewStore
 	var statsStore gateway.DistributedStatisticsStore
+	var extensionStore gateway.DistributedExtensionStore
 	rbacStore := runtime.config.RBACStore
 	if runtime.authority != nil {
 		rbacStore = nil
 	}
 	if runtime.config.CatalogSessionJournal != "" && runtime.authority == nil {
-		// A cluster gateway keeps views and statistics as replicated
-		// catalog objects; only a gateway without a catalog keeps files.
-		viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
+		// A cluster gateway keeps statistics and extensions in the replicated
+		// catalog; only a gateway without a catalog keeps files.
+		extensionStore, err = gateway.NewFileExtensionStore(runtime.config.CatalogSessionJournal + ".extensions")
 		if err != nil {
 			return err
 		}
@@ -538,7 +539,7 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		IdleInTransactionSessionTimeout: runtime.config.PGIdleInTransactionSessionTimeout,
 		StatementTimeout:                runtime.config.PGStatementTimeout,
 		DistributedTxn:                  distCoord,
-		ViewStore:                       viewStore,
+		ExtensionStore:                  extensionStore,
 		StatsStore:                      statsStore,
 		NotificationBus:                 notifyBus,
 		RBACStore:                       rbacStore,

@@ -230,6 +230,9 @@ type ReplicatedApply struct {
 	batchCompletionEntries  uint64
 	batchCompletionComplete uint64
 	walBasePending          raftstore.GenerationActivationIdentity
+	// walBaseSettled, when a waiter made it, is closed once the selected base
+	// is settled or the claim is closed.
+	walBaseSettled chan struct{}
 	// readReuse owns a fixed, per-apply set of prepared-only replicated SQL
 	// slots. It is deliberately independent of catalog/session locks: closing
 	// the claim first rejects new leases, then retires idle slots.
@@ -1903,6 +1906,7 @@ func (a *ReplicatedApply) Close() error {
 		connector.closed = true
 	}
 	a.closed = true
+	a.wakeWALBaseWaitersLocked()
 	core.replicatedApplyClaim = nil
 	core.mu.Unlock()
 	a.readReuseMu.Lock()
