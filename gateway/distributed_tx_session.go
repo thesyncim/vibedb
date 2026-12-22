@@ -1283,12 +1283,6 @@ func distributedTxDMLShape(parsed *sqlast.Statement, text string) error {
 		if parsed.Insert == nil {
 			return ErrPlanParameters
 		}
-		if parsed.Insert.Source != nil && parsed.Insert.OnConflictUpdate != nil {
-			return sqlast.NewFeatureNotSupportedError(
-				text, parsed.Insert.OnConflictUpdate.Pos,
-				"INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported",
-			)
-		}
 		return nil
 	case sqlast.KindUpdate:
 		if parsed.Update == nil {

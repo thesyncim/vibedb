@@ -103,19 +103,20 @@ const AnyIndex = "*"
 // Prober is a Reader that finds rows by a unique index.
 type Prober interface {
 	Reader
-	// Holders looks for the rows that stand in the way of storing docs: the
-	// row that holds docs[i]'s key in the named unique index, "" for the
-	// primary key. dst receives each holder found, in request order, and
-	// found[i] reports whether there is one. A document with a NULL in the
-	// index has none. The backend reads the whole batch in one round.
-	Holders(ctx context.Context, index string, docs [][]byte, dst *RowBatch, found []bool) error
-	// Tuples appends one hash per unique index, the primary key first, of
-	// the value doc holds in it; 0 stands for a value with a NULL. It reads
-	// nothing. Holders answers for the moment it is asked, so a statement
-	// keeps the tuples of the rows it is about to write and of the rows they
-	// replace. When a later row shares one, the statement writes what it has
-	// and asks again.
-	Tuples(dst []uint64, doc []byte) ([]uint64, error)
+	// Holders looks for the rows that stand in the way of storing docs under
+	// keys: the row that holds row i's key in the named unique index, "" for
+	// the primary key. dst receives a copy of each holder found, in request
+	// order, and found[i] reports whether there is one. A document with a
+	// NULL in the index has none. A nil dst asks only whether there is one,
+	// and is needed for AnyIndex. The backend reads the whole batch at once.
+	Holders(ctx context.Context, index string, keys, docs [][]byte, dst *RowBatch, found []bool) error
+	// Tuples appends the hash of the value the row holds in the named unique
+	// index, or for AnyIndex one hash per unique index, the primary key
+	// first; 0 stands for a value with a NULL. It reads nothing. Holders
+	// answers for the moment it is asked, so a statement keeps the tuples of
+	// the rows it is about to write and of the rows they replace. When a
+	// later row shares one, the statement writes what it has and asks again.
+	Tuples(dst []uint64, index string, key, doc []byte) ([]uint64, error)
 }
 
 // Reference is one foreign key.

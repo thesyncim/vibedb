@@ -1110,7 +1110,7 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 		}
 	}
 	for _, doc := range insertedForGidx {
-		if err := s.stageGlobalIndexInsert(ctx, table, gidxPrograms, doc, &gidxWS); err != nil {
+		if err := s.stageGlobalIndexInsert(ctx, table, gidxPrograms, doc, &gidxWS, nil); err != nil {
 			return mergeExecStats{}, nil, err
 		}
 	}

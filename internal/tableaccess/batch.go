@@ -28,6 +28,9 @@ func (b *RowBatch) Reset() {
 // Bytes reports the key and document bytes the batch owns.
 func (b *RowBatch) Bytes() int { return len(b.data) }
 
+// Cap reports the bytes of scratch the batch keeps between uses.
+func (b *RowBatch) Cap() int { return cap(b.data) + 4*cap(b.off) + 24*cap(b.views) }
+
 // Key returns row i's key, borrowed from the batch.
 func (b *RowBatch) Key(i int) []byte {
 	if len(b.views) != 0 {

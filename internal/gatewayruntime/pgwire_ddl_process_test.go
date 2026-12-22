@@ -222,8 +222,12 @@ active BOOLEAN NOT NULL
 		}
 	}
 	moved := ddlWireQuery(t, connection, `INSERT INTO employees (id,name,team,city,score,active) VALUES ('employee-0007','Skipped','Changed',NULL,0,false) ON CONFLICT DO UPDATE SET id='moved'`, true)
-	if moved.code == "" {
-		t.Fatal("conflict moved its primary key")
+	if moved.code != "" || moved.tag != "INSERT 0 1" {
+		t.Fatalf("conflict update of the primary key: %+v", moved)
+	}
+	back := ddlWireQuery(t, connection, `UPDATE employees SET id='employee-0007' WHERE id='moved'`, true)
+	if back.code != "" || back.tag != "UPDATE 1" {
+		t.Fatalf("moved row: %+v", back)
 	}
 	insertedKey := ddlWireQuery(t, connection, `INSERT INTO employees (id,name,team,city,score,active) VALUES ('employee-key-insert','Inserted','Platform',NULL,1,true) ON CONFLICT DO UPDATE SET id='moved'`, true)
 	if insertedKey.code != "" || insertedKey.tag != "INSERT 0 1" {

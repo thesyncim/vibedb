@@ -659,7 +659,7 @@ func TestORMClusterUpsertReturningTypedParamsAndSavepointRecovery(t *testing.T) 
 	}
 
 	// 3. Interactive BEGIN: PK & unique-index ON CONFLICT DO UPDATE + RETURNING +
-	//    COALESCE/LOWER + DEFAULT + GENERATED column + CHECK/FK/immutable-PK guards + SAVEPOINT recovery!
+	//    COALESCE/LOWER + DEFAULT + GENERATED column + CHECK/FK guards + SAVEPOINT recovery!
 	wireRequireOK(t, c.query(t, `BEGIN`), 'T')
 
 	// Unique global-index conflict ON CONFLICT (email) DO UPDATE inside BEGIN with RETURNING
@@ -705,7 +705,7 @@ func TestORMClusterUpsertReturningTypedParamsAndSavepointRecovery(t *testing.T) 
 		t.Fatalf("in-BEGIN orders upsert generated col RETURNING = %v", ordUpdRows)
 	}
 
-	// SAVEPOINT recovery across CHECK violation (23514), FK violation (23503), and immutable-PK guard!
+	// SAVEPOINT recovery across CHECK violation (23514), FK violation (23503)
 	wireRequireOK(t, c.query(t, `SAVEPOINT sp_guards`), 'T')
 	chkFail := c.query(t, `INSERT INTO orders (id, account_id, amount) VALUES (10, 2, -5) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount`)
 	if got := wireErrorSQLState(t, chkFail); got != "23514" {
@@ -719,9 +719,10 @@ func TestORMClusterUpsertReturningTypedParamsAndSavepointRecovery(t *testing.T) 
 	}
 	wireRequireOK(t, c.query(t, `ROLLBACK TO SAVEPOINT sp_guards`), 'T')
 
-	pkFail := c.query(t, `INSERT INTO orders (id, account_id, amount) VALUES (10, 2, 100) ON CONFLICT (id) DO UPDATE SET id = 99`)
-	if wireErrorSQLState(t, pkFail) == "" {
-		t.Fatal("expected immutable PK mutation in ON CONFLICT DO UPDATE to fail")
+	// The key itself may change, as in PostgreSQL; the savepoint takes it back.
+	wireRequireOK(t, c.query(t, `INSERT INTO orders (id, account_id, amount) VALUES (10, 2, 100) ON CONFLICT (id) DO UPDATE SET id = 99`), 'T')
+	if rows := wireRows(t, c.query(t, `SELECT id, amount FROM orders`)); fmt.Sprint(rows) != "[[99 500]]" {
+		t.Fatalf("rows after the key changed = %v", rows)
 	}
 	wireRequireOK(t, c.query(t, `ROLLBACK TO SAVEPOINT sp_guards`), 'T')
 	wireRequireOK(t, c.query(t, `RELEASE SAVEPOINT sp_guards`), 'T')

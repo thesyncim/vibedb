@@ -84,7 +84,10 @@ func (s *postgresSession) prepareWrite(
 	var insertOnConflictDoNothing bool
 	if parsed.Kind == sqlast.KindInsert && parsed.Insert.Source != nil {
 		if parsed.Insert.OnConflictUpdate != nil {
-			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported")
+			if s.backend.DistributedTxn == nil {
+				return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported")
+			}
+			requireDistributedTx = true
 		}
 		var extractErr error
 		insertSelectSQL, extractErr = extractInsertSelectSource(text, parsed.Insert)
@@ -244,6 +247,12 @@ func (s *postgresSession) prepareWrite(
 			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil &&
 				(updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) || updateReadsJoin(parsed.Update)) {
 				requireDistributedTx = true
+			}
+			if parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
+				primary, _ := distributedInsertMeta(snapshot, tableName)
+				if validateConflictShardKeyAssignments(parsed.Insert.OnConflictUpdate, primary) != nil {
+					requireDistributedTx = true
+				}
 			}
 			// Evaluate BEFORE validators against the complete proposed row here
 			// so callers receive the trigger SQLSTATE before durable admission.
