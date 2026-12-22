@@ -13,6 +13,17 @@ import (
 	queryengine "github.com/thesyncim/vibedb/query"
 )
 
+const (
+	swarOnes    = uint64(0x0101010101010101)
+	swarHigh    = uint64(0x8080808080808080)
+	swissH2Mask = uint64(0x7f)
+)
+
+func matchH2Word(word, h2Broadcast uint64) uint64 {
+	x := word ^ h2Broadcast
+	return (x - swarOnes) &^ x & swarHigh
+}
+
 // A group key is held and compared by column. Values that GROUP BY takes for
 // equal have one form: a string's decoded bytes, and for a number the integer
 // num and the least scale with value num/10^scale, or its canonical key bytes
@@ -39,8 +50,10 @@ type keyValues struct {
 func (k *keyValues) reset(n int) {
 	k.tags = slices.Grow(k.tags[:0], n)[:n]
 	k.nums = slices.Grow(k.nums[:0], n)[:n]
-	clear(k.texts[:cap(k.texts)])
-	k.texts = k.texts[:0]
+	if len(k.texts) > 0 {
+		clear(k.texts)
+		k.texts = k.texts[:0]
+	}
 }
 
 func (k *keyValues) setText(row int, tag uint8, text []byte) {
@@ -84,7 +97,9 @@ func (p *KeyPage) Hashes(rows *colwire.Rows, columns []uint16, from, n int) ([]u
 // Release drops what the last page borrowed from its rows.
 func (p *KeyPage) Release() {
 	for k := range p.page {
-		clear(p.page[k].texts[:cap(p.page[k].texts)])
+		if len(p.page[k].texts) > 0 {
+			clear(p.page[k].texts)
+		}
 	}
 }
 
@@ -103,13 +118,17 @@ func (p *KeyPage) hashText(text []byte) uint64 {
 }
 
 // groupTable numbers distinct keys in the order in which they first come.
+// Uses an 8-way SWAR H2 SwissTable (ctrl: 1 uint64 per 8 slots = 1 B/slot,
+// entries: 1 uint32 per slot = 4 B/slot, 87.5% max load = 5.71 B/group vs
+// 10.67 B/group for []uint64 at 75% load). Both slices are pointer-free (noscan).
 type groupTable struct {
 	KeyPage
-	slots []uint64 // hash<<32 | id+1, open addressing; zero is empty
-	keys  []keyValues
-	n     int
-	ids   []uint32
-	idBuf [1]uint32
+	ctrl    []uint64 // 8 control bytes per word; 0x80 = empty, 0..0x7f = H2
+	entries []uint32 // len = len(ctrl)*8; group id
+	keys    []keyValues
+	n       int
+	ids     []uint32
+	idBuf   [1]uint32
 }
 
 func newGroupTable(columns int) groupTable {
@@ -130,18 +149,26 @@ func (t *KeyPage) load(k int, cells []queryengine.Cell) int {
 	page := &t.page[k]
 	page.reset(len(cells))
 	hashes := t.hashes[:len(cells)]
+	tags := page.tags
+	nums := page.nums
+	salt := t.salt
+	first := k == 0
 	for row := range cells {
 		cell := &cells[row]
+		h := salt
+		if !first {
+			h = hashes[row]
+		}
 		if v, ok := cell.Int64(); ok {
-			page.tags[row], page.nums[row] = tagNumber, v
-			hashes[row] = mix(hashes[row], uint64(v))
+			tags[row], nums[row] = tagNumber, v
+			hashes[row] = mix(h, uint64(v))
 			continue
 		}
 		if !t.loadCell(page, row, cell) {
 			return row
 		}
-		h := mix(hashes[row], uint64(page.nums[row])+uint64(page.tags[row]-tagNumber)<<56)
-		if hasText(page.tags[row]) {
+		h = mix(h, uint64(nums[row])+uint64(tags[row]-tagNumber)<<56)
+		if hasText(tags[row]) {
 			h = mix(h, t.hashText(page.texts[row]))
 		}
 		hashes[row] = h
@@ -169,7 +196,8 @@ func (t *KeyPage) loadCell(page *keyValues, row int, cell *queryengine.Cell) boo
 		}
 	case queryengine.TypeNumber:
 		if raw == nil {
-			raw = cell.AppendJSON(nil)
+			var numBuf [64]byte
+			raw = cell.AppendJSON(numBuf[:0])
 		}
 		if v, scale, ok := parseSmallDecimal(raw); ok {
 			for scale > 0 && v%10 == 0 {
@@ -303,20 +331,33 @@ func parseShortNumber(b []byte) (value int64, scale uint8, ok bool) {
 	return int64(magnitude), scale, magnitude <= math.MaxInt64
 }
 
-// begin starts a page of n rows.
+// begin starts a page of n rows. Column 0 initializes hashes directly from salt.
 func (t *KeyPage) begin(n int) {
 	t.hashes = slices.Grow(t.hashes[:0], n)[:n]
-	for i := range t.hashes {
-		t.hashes[i] = t.salt
-	}
 	t.spell = t.spell[:0]
+}
+
+func (t *groupTable) resetTable() {
+	t.n = 0
+	for i := range t.ctrl {
+		t.ctrl[i] = swarHigh
+	}
+	for k := range t.keys {
+		kv := &t.keys[k]
+		kv.tags = kv.tags[:0]
+		kv.nums = kv.nums[:0]
+		if len(kv.texts) > 0 {
+			clear(kv.texts)
+			kv.texts = kv.texts[:0]
+		}
+	}
 }
 
 // find fills ids for the page's first n rows. add is called before a row's key
 // becomes group t.n, and its error ends the page at that row.
 func (t *groupTable) find(n int, add func(row int) error) (int, error) {
 	// Wait to allocate the hash table until a second group arrives.
-	if t.n == 0 && n == 1 && len(t.slots) == 0 {
+	if t.n == 0 && n == 1 && len(t.ctrl) == 0 {
 		t.ids = t.idBuf[:1]
 		t.ids[0] = 0
 		if err := add(0); err != nil {
@@ -329,41 +370,172 @@ func (t *groupTable) find(n int, add func(row int) error) (int, error) {
 		t.n = 1
 		return 1, nil
 	}
-	if t.n > 0 && len(t.slots) == 0 {
+	if len(t.ctrl) == 0 {
 		t.grow(max(2*t.n, 64))
-		t.rehashKeys()
 	}
 	t.ids = slices.Grow(t.ids[:0], n)[:n]
 	single := len(t.keys) == 1
-	for row := range n {
-		if (t.n+1)*4 >= len(t.slots)*3 {
-			t.grow(max(2*len(t.slots), 64))
+	ctrl := t.ctrl
+	entries := t.entries
+	hashes := t.hashes[:n]
+	ids := t.ids[:n]
+	gMask := uint64(len(ctrl) - 1)
+	growAt := len(ctrl) * 7
+	if single && len(t.page[0].texts) == 0 && len(t.keys[0].texts) == 0 {
+		pTags := t.page[0].tags[:n]
+		pNums := t.page[0].nums[:n]
+		k0 := &t.keys[0]
+		kTags := k0.tags
+		kNums := k0.nums
+		for row := range n {
+			if t.n >= growAt {
+				t.grow(max(len(entries)*2, 64))
+				ctrl = t.ctrl
+				entries = t.entries
+				gMask = uint64(len(ctrl) - 1)
+				growAt = len(ctrl) * 7
+			}
+			full := hashes[row]
+			h2 := full & swissH2Mask
+			h2b := h2 * swarOnes
+			pTag := pTags[row]
+			pNum := pNums[row]
+			g := (full >> 7) & gMask
+			for {
+				w := ctrl[g]
+				for m := matchH2Word(w, h2b); m != 0; m &= m - 1 {
+					slot := (int(g) << 3) + (bits.TrailingZeros64(m) >> 3)
+					id := entries[slot]
+					if kTags[id] == pTag && kNums[id] == pNum {
+						ids[row] = id
+						goto nextRowNum
+					}
+				}
+				if emp := w & swarHigh; emp != 0 {
+					sh := bits.TrailingZeros64(emp) &^ 7
+					slot := (int(g) << 3) + (sh >> 3)
+					if err := add(row); err != nil {
+						return row, err
+					}
+					kTags = append(kTags, pTag)
+					kNums = append(kNums, pNum)
+					k0.tags, k0.nums = kTags, kNums
+					newID := uint32(t.n)
+					t.n++
+					ctrl[g] = (w &^ (uint64(0xff) << sh)) | (h2 << sh)
+					entries[slot] = newID
+					ids[row] = newID
+					goto nextRowNum
+				}
+				g = (g + 1) & gMask
+			}
+		nextRowNum:
 		}
-		hash := t.hashes[row] >> 32
-		mask := uint64(len(t.slots) - 1)
-		for at := hash & mask; ; at = (at + 1) & mask {
-			slot := t.slots[at]
-			if slot == 0 {
+		return n, nil
+	}
+
+	if single && len(t.page[0].texts) == n && len(t.keys[0].texts) == t.n {
+		pTags := t.page[0].tags[:n]
+		pNums := t.page[0].nums[:n]
+		pTexts := t.page[0].texts[:n]
+		k0 := &t.keys[0]
+		kTags := k0.tags
+		kNums := k0.nums
+		kTexts := k0.texts
+		for row := range n {
+			if t.n >= growAt {
+				t.grow(max(len(entries)*2, 64))
+				ctrl = t.ctrl
+				entries = t.entries
+				gMask = uint64(len(ctrl) - 1)
+				growAt = len(ctrl) * 7
+			}
+			full := hashes[row]
+			h2 := full & swissH2Mask
+			h2b := h2 * swarOnes
+			pTag := pTags[row]
+			pNum := pNums[row]
+			pTxt := pTexts[row]
+			g := (full >> 7) & gMask
+			for {
+				w := ctrl[g]
+				for m := matchH2Word(w, h2b); m != 0; m &= m - 1 {
+					slot := (int(g) << 3) + (bits.TrailingZeros64(m) >> 3)
+					id := entries[slot]
+					if kTags[id] == pTag && kNums[id] == pNum && (!hasText(pTag) || pNum == 0 || bytes.Equal(kTexts[id], pTxt)) {
+						ids[row] = id
+						goto nextRowStr
+					}
+				}
+				if emp := w & swarHigh; emp != 0 {
+					sh := bits.TrailingZeros64(emp) &^ 7
+					slot := (int(g) << 3) + (sh >> 3)
+					if err := add(row); err != nil {
+						return row, err
+					}
+					kTags = append(kTags, pTag)
+					kNums = append(kNums, pNum)
+					if hasText(pTag) && pNum != 0 {
+						kTexts = append(kTexts, pTexts[row])
+					} else {
+						kTexts = append(kTexts, nil)
+					}
+					k0.tags, k0.nums, k0.texts = kTags, kNums, kTexts
+					newID := uint32(t.n)
+					t.n++
+					ctrl[g] = (w &^ (uint64(0xff) << sh)) | (h2 << sh)
+					entries[slot] = newID
+					ids[row] = newID
+					goto nextRowStr
+				}
+				g = (g + 1) & gMask
+			}
+		nextRowStr:
+		}
+		return n, nil
+	}
+
+	for row := range n {
+		if t.n >= growAt {
+			t.grow(max(len(entries)*2, 64))
+			ctrl = t.ctrl
+			entries = t.entries
+			gMask = uint64(len(ctrl) - 1)
+			growAt = len(ctrl) * 7
+		}
+		full := hashes[row]
+		h2 := full & swissH2Mask
+		h2b := h2 * swarOnes
+		g := (full >> 7) & gMask
+		for {
+			w := ctrl[g]
+			for m := matchH2Word(w, h2b); m != 0; m &= m - 1 {
+				slot := (int(g) << 3) + (bits.TrailingZeros64(m) >> 3)
+				id := entries[slot]
+				if single && t.keys[0].equal(id, &t.page[0], row) || !single && t.equal(id, row) {
+					ids[row] = id
+					goto nextRowGen
+				}
+			}
+			if emp := w & swarHigh; emp != 0 {
+				sh := bits.TrailingZeros64(emp) &^ 7
+				slot := (int(g) << 3) + (sh >> 3)
 				if err := add(row); err != nil {
 					return row, err
 				}
 				for k := range t.keys {
 					t.keys[k].append(&t.page[k], row, t.n)
 				}
+				newID := uint32(t.n)
 				t.n++
-				t.slots[at] = hash<<32 | uint64(t.n)
-				t.ids[row] = uint32(t.n - 1)
-				break
+				ctrl[g] = (w &^ (uint64(0xff) << sh)) | (h2 << sh)
+				entries[slot] = newID
+				ids[row] = newID
+				goto nextRowGen
 			}
-			if slot>>32 != hash {
-				continue
-			}
-			id := uint32(slot) - 1
-			if single && t.keys[0].equal(id, &t.page[0], row) || !single && t.equal(id, row) {
-				t.ids[row] = id
-				break
-			}
+			g = (g + 1) & gMask
 		}
+	nextRowGen:
 	}
 	return n, nil
 }
@@ -399,8 +571,24 @@ func (k *keyValues) append(page *keyValues, row, id int) {
 	}
 }
 
+func (t *groupTable) insertKeyHash(id uint32, full uint64) {
+	ctrl := t.ctrl
+	entries := t.entries
+	h2 := full & swissH2Mask
+	gMask := uint64(len(ctrl) - 1)
+	for g := (full >> 7) & gMask; ; g = (g + 1) & gMask {
+		w := ctrl[g]
+		if emp := w & swarHigh; emp != 0 {
+			sh := bits.TrailingZeros64(emp) &^ 7
+			slot := (int(g) << 3) + (sh >> 3)
+			ctrl[g] = (w &^ (uint64(0xff) << sh)) | (h2 << sh)
+			entries[slot] = id
+			return
+		}
+	}
+}
+
 func (t *groupTable) rehashKeys() {
-	mask := uint64(len(t.slots) - 1)
 	for id := range t.n {
 		h := t.salt
 		for k := range t.keys {
@@ -411,38 +599,30 @@ func (t *groupTable) rehashKeys() {
 				h = mix(h, t.hashText(kv.texts[id]))
 			}
 		}
-		hash := h >> 32
-		for at := hash & mask; ; at = (at + 1) & mask {
-			if t.slots[at] == 0 {
-				t.slots[at] = hash<<32 | uint64(id+1)
-				break
-			}
-		}
+		t.insertKeyHash(uint32(id), h)
 	}
 }
 
 func (t *groupTable) grow(size int) {
-	slots := make([]uint64, size)
-	mask := uint64(size - 1)
-	for _, slot := range t.slots {
-		if slot == 0 {
-			continue
-		}
-		at := slot >> 32 & mask
-		for slots[at] != 0 {
-			at = (at + 1) & mask
-		}
-		slots[at] = slot
+	if size < 64 {
+		size = 64
 	}
-	t.slots = slots
+	words := size >> 3
+	ctrl := make([]uint64, words)
+	for i := range ctrl {
+		ctrl[i] = swarHigh
+	}
+	t.ctrl = ctrl
+	t.entries = make([]uint32, size)
+	t.rehashKeys()
 }
 
 func (t *groupTable) reserve(n int) {
-	size := max(len(t.slots), 64)
-	for size*3 <= n*4 {
+	size := max(len(t.entries), 64)
+	for (size*7)>>3 <= n {
 		size *= 2
 	}
-	if size > len(t.slots) {
+	if size > len(t.entries) {
 		t.grow(size)
 	}
 	for k := range t.keys {
