@@ -3,146 +3,433 @@ package sql
 import "slices"
 
 // WalkSelectStatements visits every statement in a SELECT graph once, including
-// CTE definitions, derived relations, set leaves, and predicate subqueries in
-// scalar CASE expressions. Recursive CTE references cannot recurse indefinitely.
+// CTE definitions, derived relations, set leaves, and subqueries in any
+// expression. Recursive CTE references cannot recurse indefinitely.
 // The visitor sees parser-owned statements and must not mutate them.
 func WalkSelectStatements(root *SelectStmt, visit func(*SelectStmt) error) error {
-	if visit == nil {
-		return nil
-	}
-	return walkSelect(root, visit, nil)
+	w := selectWalk{visit: visit}
+	return w.query(root)
 }
 
 // WalkScalars visits every scalar expression node [WalkSelectStatements]
 // reaches, parents first.
 func WalkScalars(root *SelectStmt, visit func(*ScalarExpr) error) error {
-	return walkSelect(root, nil, visit)
+	w := selectWalk{scalars: visit}
+	return w.query(root)
 }
 
-func walkSelect(root *SelectStmt, visit func(*SelectStmt) error, visitScalar func(*ScalarExpr) error) error {
-	seen := make(map[*SelectStmt]bool)
-	var statement func(*SelectStmt) error
-	var set func(*SetExpr) error
-	var predicate func(*Expr) error
-	var scalar func(*ScalarExpr) error
-	scalar = func(e *ScalarExpr) error {
-		if e == nil {
-			return nil
-		}
-		if visitScalar != nil {
-			if err := visitScalar(e); err != nil {
-				return err
-			}
-		}
-		for _, child := range []*ScalarExpr{e.Left, e.Right, e.Else} {
-			if err := scalar(child); err != nil {
-				return err
-			}
-		}
-		for _, arm := range e.Whens {
-			if err := predicate(arm.Predicate); err != nil {
-				return err
-			}
-			if err := scalar(arm.Match); err != nil {
-				return err
-			}
-			if err := scalar(arm.Result); err != nil {
-				return err
-			}
-		}
+// EachSubquery visits the subqueries in the expressions that [EachExpr] visits
+// in s, but not the queries inside those subqueries.
+func EachSubquery(s *SelectStmt, visit func(*SelectStmt) error) error {
+	w := selectWalk{visit: visit, shallow: true}
+	return EachExpr(s, w.scalar, w.predicate)
+}
+
+// WalkStatementSelects visits, once each, every SELECT that tree holds: its
+// own query, the SELECTs that stand for its WHERE and RETURNING clauses, and
+// the subqueries of its expressions. A query that tree keeps as text only,
+// as a data-modifying CTE does, is not visited.
+func WalkStatementSelects(tree *Statement, visit func(*SelectStmt) error) error {
+	w := selectWalk{visit: visit}
+	return w.statement(tree)
+}
+
+type selectWalk struct {
+	visit   func(*SelectStmt) error
+	scalars func(*ScalarExpr) error
+	shallow bool // stop at each query
+	first   *SelectStmt
+	seen    map[*SelectStmt]bool
+}
+
+func (w *selectWalk) statement(tree *Statement) error {
+	if tree == nil {
 		return nil
 	}
-	predicate = func(e *Expr) error {
-		if e == nil {
-			return nil
-		}
-		if err := statement(e.Subquery); err != nil {
+	if err := w.query(tree.Select); err != nil {
+		return err
+	}
+	if s := tree.Insert; s != nil {
+		if err := w.query(s.Source); err != nil {
 			return err
 		}
-		if err := scalar(e.ScalarLeft); err != nil {
-			return err
-		}
-		if err := scalar(e.ScalarRight); err != nil {
-			return err
-		}
-		for _, child := range e.Kids {
-			if err := predicate(child); err != nil {
+		for i := range s.Rows {
+			if err := w.list(s.Rows[i].Exprs); err != nil {
 				return err
 			}
 		}
+		if up := s.OnConflictUpdate; up != nil {
+			if err := w.assignments(up.Assignments); err != nil {
+				return err
+			}
+			if err := w.predicate(up.Where); err != nil {
+				return err
+			}
+		}
+		if err := w.query(s.Returning); err != nil {
+			return err
+		}
+	}
+	if s := tree.Update; s != nil {
+		if err := w.assignments(s.Assignments); err != nil {
+			return err
+		}
+		if err := w.query(s.Filter); err != nil {
+			return err
+		}
+		if err := w.orderBy(s.OrderBy); err != nil {
+			return err
+		}
+		if err := w.query(s.Returning); err != nil {
+			return err
+		}
+	}
+	if s := tree.Delete; s != nil {
+		if err := w.query(s.Filter); err != nil {
+			return err
+		}
+		if err := w.orderBy(s.OrderBy); err != nil {
+			return err
+		}
+		if err := w.query(s.Returning); err != nil {
+			return err
+		}
+	}
+	if s := tree.Merge; s != nil {
+		if err := w.query(s.SourceQuery); err != nil {
+			return err
+		}
+		if err := w.predicate(s.OnCond); err != nil {
+			return err
+		}
+		for i := range s.Clauses {
+			clause := &s.Clauses[i]
+			if err := w.predicate(clause.Condition); err != nil {
+				return err
+			}
+			for j := range clause.Assignments {
+				if err := w.scalar(clause.Assignments[j].Expr); err != nil {
+					return err
+				}
+			}
+			if err := w.list(clause.ValueExprs); err != nil {
+				return err
+			}
+		}
+		if err := w.query(s.Returning); err != nil {
+			return err
+		}
+	}
+	if s := tree.CreateTable; s != nil {
+		if err := w.query(s.AsQuery); err != nil {
+			return err
+		}
+		for i := range s.Columns {
+			if err := w.columnDef(&s.Columns[i]); err != nil {
+				return err
+			}
+		}
+		for _, check := range s.CheckConstraints {
+			if err := w.predicate(check); err != nil {
+				return err
+			}
+		}
+		for i := range s.Excludes {
+			if err := w.predicate(s.Excludes[i].Where); err != nil {
+				return err
+			}
+		}
+	}
+	if s := tree.AlterTable; s != nil {
+		if err := w.alterTable(&s.Column, s.Exclude, s.UsingExpr); err != nil {
+			return err
+		}
+		for i := range s.Actions {
+			op := &s.Actions[i]
+			if err := w.alterTable(&op.Column, op.Exclude, op.UsingExpr); err != nil {
+				return err
+			}
+		}
+	}
+	if s := tree.CreateIndex; s != nil {
+		if err := w.predicate(s.Where); err != nil {
+			return err
+		}
+	}
+	if s := tree.CreatePropertyGraph; s != nil {
+		for i := range s.VertexTables {
+			if err := w.predicate(s.VertexTables[i].Where); err != nil {
+				return err
+			}
+		}
+		for i := range s.EdgeTables {
+			if err := w.predicate(s.EdgeTables[i].Where); err != nil {
+				return err
+			}
+		}
+	}
+	if s := tree.CreateView; s != nil {
+		return w.query(s.Query)
+	}
+	return nil
+}
+
+func (w *selectWalk) alterTable(column *ColumnDef, exclude *ExcludeConstraintDef, using *ScalarExpr) error {
+	if err := w.columnDef(column); err != nil {
+		return err
+	}
+	if exclude != nil {
+		if err := w.predicate(exclude.Where); err != nil {
+			return err
+		}
+	}
+	return w.scalar(using)
+}
+
+func (w *selectWalk) columnDef(c *ColumnDef) error {
+	if err := w.predicate(c.CheckExpr); err != nil {
+		return err
+	}
+	if err := w.scalar(c.DefaultExpr); err != nil {
+		return err
+	}
+	return w.scalar(c.GeneratedExpr)
+}
+
+func (w *selectWalk) query(s *SelectStmt) error {
+	if s == nil || s == w.first || w.seen[s] {
 		return nil
 	}
-	set = func(e *SetExpr) error {
-		if e == nil {
-			return nil
+	// A single SELECT needs no visited map.
+	if w.first == nil {
+		w.first = s
+	} else {
+		if w.seen == nil {
+			w.seen = make(map[*SelectStmt]bool)
 		}
-		if err := statement(e.Select); err != nil {
-			return err
-		}
-		if err := statement(e.First); err != nil {
-			return err
-		}
-		if e.Table != nil {
-			if err := statement(e.Table.Ref.Query); err != nil {
-				return err
-			}
-		}
-		for _, child := range []*SetExpr{e.Left, e.Right, e.Child} {
-			if err := set(child); err != nil {
-				return err
-			}
-		}
-		return nil
+		w.seen[s] = true
 	}
-	statement = func(s *SelectStmt) error {
-		if s == nil || seen[s] {
-			return nil
+	if w.visit != nil {
+		if err := w.visit(s); err != nil || w.shallow {
+			return err
 		}
-		seen[s] = true
-		if visit != nil {
-			if err := visit(s); err != nil {
-				return err
-			}
-		}
-		if s.With != nil {
-			for _, cte := range s.With.CTEs {
-				if err := statement(cte.Query); err != nil {
+	}
+	if s.With != nil {
+		for i := range s.With.CTEs {
+			cte := &s.With.CTEs[i]
+			for _, q := range [...]*SelectStmt{cte.Query, cte.Recursive.Anchor, cte.Recursive.Term} {
+				if err := w.query(q); err != nil {
 					return err
 				}
 			}
 		}
-		if s.Set != nil {
-			return set(s.Set.Root)
-		}
-		for _, ref := range s.From {
-			if err := statement(ref.Query); err != nil {
-				return err
-			}
-			if ref.On != nil {
-				if err := predicate(ref.On.Expr); err != nil {
-					return err
-				}
-			}
-		}
-		if err := predicate(s.Where); err != nil {
+	}
+	if s.Set != nil {
+		return w.set(s.Set.Root)
+	}
+	for i := range s.From {
+		if err := w.query(s.From[i].Query); err != nil {
 			return err
 		}
-		if err := predicate(s.Having); err != nil {
+	}
+	return EachExpr(s, w.scalar, w.predicate)
+}
+
+func (w *selectWalk) set(e *SetExpr) error {
+	if e == nil {
+		return nil
+	}
+	if err := w.query(e.Select); err != nil {
+		return err
+	}
+	if err := w.query(e.First); err != nil {
+		return err
+	}
+	for _, child := range [...]*SetExpr{e.Left, e.Right, e.Child} {
+		if err := w.set(child); err != nil {
 			return err
 		}
-		for _, column := range s.Columns {
-			if err := scalar(column.Scalar); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+func (w *selectWalk) predicate(e *Expr) error {
+	if e == nil {
+		return nil
+	}
+	if err := w.query(e.Subquery); err != nil {
+		return err
+	}
+	if err := w.scalar(e.ScalarLeft); err != nil {
+		return err
+	}
+	if err := w.scalar(e.ScalarRight); err != nil {
+		return err
+	}
+	for _, child := range e.Kids {
+		if err := w.predicate(child); err != nil {
+			return err
 		}
-		for _, order := range s.OrderBy {
-			if err := scalar(order.Scalar); err != nil {
+	}
+	return nil
+}
+
+func (w *selectWalk) scalar(e *ScalarExpr) error {
+	if e == nil {
+		return nil
+	}
+	if w.scalars != nil {
+		if err := w.scalars(e); err != nil {
+			return err
+		}
+	}
+	for _, child := range [...]*ScalarExpr{e.Left, e.Right, e.Else} {
+		if err := w.scalar(child); err != nil {
+			return err
+		}
+	}
+	for i := range e.Whens {
+		arm := &e.Whens[i]
+		if err := w.predicate(arm.Predicate); err != nil {
+			return err
+		}
+		if err := w.scalar(arm.Match); err != nil {
+			return err
+		}
+		if err := w.scalar(arm.Result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *selectWalk) list(exprs []*ScalarExpr) error {
+	for _, e := range exprs {
+		if err := w.scalar(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *selectWalk) assignments(set []UpdateAssignment) error {
+	for i := range set {
+		if err := w.scalar(set[i].Expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *selectWalk) orderBy(terms []OrderTerm) error {
+	for i := range terms {
+		if err := w.scalar(terms[i].Scalar); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EachExpr visits the expressions that stand directly in s, in no particular
+// order: function arguments and join conditions of FROM, every part of the
+// SELECT list including FILTER, aggregate ORDER BY and window definitions,
+// WHERE, HAVING and the keys of WINDOW, DISTINCT ON, GROUP BY and ORDER BY.
+// It enters neither the expressions themselves nor the queries of WITH, FROM
+// and set operations. A pass over the expressions of a SELECT must use it, so
+// that a clause added to the syntax reaches every pass.
+func EachExpr(s *SelectStmt, scalar func(*ScalarExpr) error, predicate func(*Expr) error) error {
+	list := func(exprs []*ScalarExpr) error {
+		for _, e := range exprs {
+			if e == nil {
+				continue
+			}
+			if err := scalar(e); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return statement(root)
+	one := func(e *ScalarExpr) error {
+		if e == nil {
+			return nil
+		}
+		return scalar(e)
+	}
+	condition := func(e *Expr) error {
+		if e == nil {
+			return nil
+		}
+		return predicate(e)
+	}
+	order := func(terms []WindowOrderTerm) error {
+		for i := range terms {
+			if err := one(terms[i].Scalar); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	window := func(spec *WindowSpec) error {
+		if err := list(spec.PartitionScalars); err != nil {
+			return err
+		}
+		return order(spec.OrderBy)
+	}
+	for i := range s.From {
+		if fn := s.From[i].Function; fn != nil {
+			if err := list(fn.Args); err != nil {
+				return err
+			}
+		}
+		if on := s.From[i].On; on != nil {
+			if err := condition(on.Expr); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range s.Columns {
+		column := &s.Columns[i]
+		if err := one(column.Scalar); err != nil {
+			return err
+		}
+		if err := condition(column.AggFilter); err != nil {
+			return err
+		}
+		if err := order(column.AggOrder); err != nil {
+			return err
+		}
+		if column.Window != nil {
+			if err := one(column.Window.ArgumentScalar); err != nil {
+				return err
+			}
+			if err := window(&column.Window.Spec); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range s.Windows {
+		if err := window(&s.Windows[i].Spec); err != nil {
+			return err
+		}
+	}
+	if err := condition(s.Where); err != nil {
+		return err
+	}
+	if err := condition(s.Having); err != nil {
+		return err
+	}
+	if err := list(s.DistinctOnExprs()); err != nil {
+		return err
+	}
+	if err := list(s.GroupByScalarExprs()); err != nil {
+		return err
+	}
+	for i := range s.OrderBy {
+		if err := one(s.OrderBy[i].Scalar); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AnyTable reports whether visit answers true for a stored relation that the

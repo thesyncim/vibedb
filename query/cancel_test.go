@@ -285,9 +285,8 @@ func (o *blockingOverlay) Lookup(_ []byte) ([]byte, bool, bool) {
 	return nil, false, false
 }
 
-func (*blockingOverlay) RangeInserts(func([]byte) error) error { return nil }
-func (*blockingOverlay) RangePresent(func([]byte) error) error { return nil }
-func (*blockingOverlay) LenDelta() int64                       { return 0 }
+func (*blockingOverlay) RangePresent(func(_, _ []byte) error) error { return nil }
+func (*blockingOverlay) LenDelta() int64                            { return 0 }
 
 func TestDurableCancellationDrainsPipelineAndRecovers(t *testing.T) {
 	snapshot, segment := poolReuseCorpus(t, 900)

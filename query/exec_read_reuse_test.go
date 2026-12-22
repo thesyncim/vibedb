@@ -22,7 +22,8 @@ func TestExecReadReuseScrubsCapacityAndBoundsRetention(t *testing.T) {
 	}
 	s.work.text = []byte("decoded secret")
 	s.work.lateText = []byte("late secret")
-	s.batch.data = []byte("borrowed batch")
+	s.batch.docs = &s.slots[0].docs
+	s.batch.docs.Append(nil, []byte("copied document"))
 	s.p = &plan{}
 	s.work.cancel = &CancelFlag{}
 	e := Exec{file: fileWorkspace{small: s}}
@@ -32,7 +33,7 @@ func TestExecReadReuseScrubsCapacityAndBoundsRetention(t *testing.T) {
 	if e.file.small != s || e.ReadReuseCapacityBytes() != want {
 		t.Fatal("bounded reset dropped or miscounted scratch")
 	}
-	if s.p != nil || s.e != nil || s.batch.data != nil || s.work.cancel != nil {
+	if s.p != nil || s.e != nil || s.batch.docs != nil || s.slots[0].docs.Len() != 0 || s.slots[0].docs.Bytes() != 0 || s.work.cancel != nil {
 		t.Fatal("reset retained request state")
 	}
 	for _, col := range s.work.raws[:cap(s.work.raws)] {

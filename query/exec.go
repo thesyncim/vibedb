@@ -310,21 +310,18 @@ func FromFileRange(s *durable.Snapshot, rangeSource *FileRangeSource) Source {
 //
 // Lookup is called once for each row in the base snapshot. shadowed reports
 // whether the overlay owns the key; present then distinguishes a replacement
-// from a delete. RangeInserts visits only present documents whose keys were
-// absent from the base snapshot, because replacements are emitted in the base
-// row's position during a full scan. RangePresent visits every present staged
-// document; a candidate-bounded scan uses it after suppressing shadowed base
-// candidates, so a replacement that entered the predicate is considered
-// exactly once. LenDelta is the signed difference between overlay-visible and
-// base rows.
+// from a delete. RangePresent visits every present staged document. A scan
+// leaves out the shadowed base rows and delivers these after the others, so a
+// replacement is considered exactly once, also when a list of candidates left
+// out its base row. LenDelta is the signed difference between overlay-visible
+// and base rows.
 //
 // Implementations may lend key and value bytes only for the duration of each
 // call. Query execution copies every admitted document into its bounded batch
 // storage before returning to the overlay.
 type FileOverlay interface {
 	Lookup(key []byte) (value []byte, present, shadowed bool)
-	RangeInserts(visit func(value []byte) error) error
-	RangePresent(visit func(value []byte) error) error
+	RangePresent(visit func(key, value []byte) error) error
 	LenDelta() int64
 }
 
@@ -352,8 +349,8 @@ func (s *FileOverlaySource) Bind(overlay FileOverlay) {
 }
 
 // FromFileOverlay names one page-backed snapshot plus a bounded staged-write
-// layer. The durable executor merges them in one pass: replacements shadow
-// their base row, deletes suppress it, and inserts follow the base rows.
+// layer. The durable executor merges them in one pass: writes hide their base
+// row, and the rows they stored follow the others.
 // Persistent candidate masks remain useful: shadowed base candidates are
 // suppressed and every present staged document is exact-evaluated separately,
 // preserving O(base candidates + staged writes) work without trusting a

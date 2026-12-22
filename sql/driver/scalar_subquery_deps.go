@@ -3,9 +3,9 @@ package driver
 import sqlast "github.com/thesyncim/vibedb/sql"
 
 // appendSelectScalarSubqueryDependencies discovers physical table
-// dependencies referenced inside executable scalar subqueries authored in
-// SELECT, ORDER BY, WHERE, HAVING, or JOIN ON expressions (excluding dormant
-// unreferenced WITH CTE definitions) and appends any missing entries to dst.
+// dependencies referenced inside executable subqueries of any expression
+// (excluding dormant unreferenced WITH CTE definitions) and appends any
+// missing entries to dst.
 func appendSelectScalarSubqueryDependencies(
 	dst []physicalDependency,
 	root *sqlast.SelectStmt,
@@ -54,19 +54,14 @@ func (w *scalarSubqueryDepWalk) walkSelect(st *sqlast.SelectStmt, collectFrom bo
 		case sqlast.RelationDerived, sqlast.RelationCTE:
 			w.walkSelect(ref.Query, collectFrom)
 		}
-		if ref.On != nil {
-			w.walkExpr(ref.On.Expr, collectFrom)
-		}
 	}
-	for i := range st.Columns {
-		w.walkScalar(st.Columns[i].Scalar)
-		w.walkExpr(st.Columns[i].AggFilter, collectFrom)
-	}
-	w.walkExpr(st.Where, collectFrom)
-	w.walkExpr(st.Having, collectFrom)
-	for i := range st.OrderBy {
-		w.walkScalar(st.OrderBy[i].Scalar)
-	}
+	_ = sqlast.EachExpr(st, func(e *sqlast.ScalarExpr) error {
+		w.walkScalar(e)
+		return nil
+	}, func(e *sqlast.Expr) error {
+		w.walkExpr(e, collectFrom)
+		return nil
+	})
 }
 
 func (w *scalarSubqueryDepWalk) walkSet(expr *sqlast.SetExpr, collectFrom bool) {

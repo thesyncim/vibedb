@@ -66,7 +66,10 @@ func stageWorkload(t *testing.T, path string, commit func(*testing.T, func() err
 		"UPDATE a SET v = 'rewritten-' || CAST(id AS TEXT) WHERE id < 1500",
 		"DELETE FROM a WHERE id BETWEEN 100 AND 400",
 		"DELETE FROM a WHERE id >= 2990",
-		fmt.Sprintf("UPDATE u SET code = %d - code, v = 'swapped'", seed-1),
+		// Unique values are checked row by row, as in PostgreSQL, so they are
+		// swapped through free ones. COMMIT still applies the net permutation.
+		"UPDATE u SET code = -1 - code",
+		fmt.Sprintf("UPDATE u SET code = %d + code, v = 'swapped'", seed),
 		"DELETE FROM u WHERE id BETWEEN 50 AND 150",
 	}
 	for _, stmt := range steps {

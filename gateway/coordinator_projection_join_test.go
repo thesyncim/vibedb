@@ -507,6 +507,53 @@ func TestCoordinatorOrderedAggregatesAcrossShards(t *testing.T) {
 	}
 }
 
+// A subquery reads the whole table in every clause, also when the statement
+// around it reads one shard.
+func TestCoordinatorSubqueriesReadEveryShard(t *testing.T) {
+	client, snap, _ := newWideTwoShardCluster(t, 6, 16)
+	exec := NewExecutor(client, NewCatalogHolder(snap), Options{})
+	run := func(sql string) string {
+		res, err := exec.Query(context.Background(), Query{SQL: sql, Class: ClassBatch})
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		var got []string
+		for _, row := range shardservice.JSONRows(&res.Rows) {
+			got = append(got, joinedSQLCells(row))
+		}
+		return strings.Join(got, ";")
+	}
+	// Row 0 is on the first shard; the greatest n, 12, is on the second.
+	pin := " WHERE tenant_id = '" + strings.Trim(run(`SELECT tenant_id FROM wide_items WHERE id = 0`), `"`) + "'"
+	two := " WHERE tenant_id IN (" + strings.ReplaceAll(strings.ReplaceAll(run(`SELECT tenant_id FROM wide_items WHERE id < 2`), `"`, "'"), ";", ",") + ")"
+	const most = `(SELECT MAX(n) FROM wide_items)`
+	for _, tc := range []struct{ sql, want string }{
+		{`SELECT n + ` + most + ` FROM wide_items` + pin, "13"},
+		{`SELECT sum(n + ` + most + `) OVER () FROM wide_items` + pin, "13"},
+		{`SELECT sum(n) OVER (PARTITION BY n + ` + most + `) FROM wide_items` + pin, "1"},
+		{`SELECT DISTINCT ON (n + ` + most + `) n + ` + most + ` FROM wide_items` + pin, "13"},
+		{`SELECT count(*) FROM wide_items` + pin + ` GROUP BY n + ` + most, "1"},
+		{`SELECT string_agg((n + ` + most + `)::text, ',' ORDER BY n + ` + most + `) FROM wide_items` + pin, `"13"`},
+		{`SELECT count(*) FILTER (WHERE n + ` + most + ` = 13) FROM wide_items` + pin, "1"},
+		// Rows 0 and 1 are on the first shard, where the greatest n is 6.
+		{`SELECT n, row_number() OVER (ORDER BY CASE WHEN n + ` + most + ` > 12 THEN 0 - n ELSE n END) FROM wide_items` + two + ` ORDER BY n`, "1|2;2|1"},
+		{`SELECT n, sum(n) OVER w FROM wide_items` + two + ` WINDOW w AS (PARTITION BY CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END) ORDER BY n`, "1|3;2|3"},
+		{`SELECT count(*) FROM wide_items` + two + ` GROUP BY CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END`, "2"},
+		{`SELECT DISTINCT ON (CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END) 1 FROM wide_items` + two, "1"},
+		{`SELECT string_agg(n::text, ',' ORDER BY CASE WHEN n + ` + most + ` > 12 THEN 0 - n ELSE n END) FROM wide_items` + two, `"2,1"`},
+		{`SELECT n FROM wide_items` + two + ` ORDER BY CASE WHEN n + ` + most + ` > 12 THEN 0 - n ELSE n END`, "2;1"},
+		// Every shard: each must not use its own rows for the subquery.
+		{`SELECT count(*) FILTER (WHERE n + ` + most + ` > 12) FROM wide_items`, "12"},
+		{`SELECT count(*) FROM wide_items GROUP BY CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END`, "12"},
+		{`SELECT max(n + ` + most + `) FROM wide_items`, "24"},
+		{`SELECT DISTINCT sum(n + ` + most + `) OVER () FROM wide_items`, "222"},
+	} {
+		if got := run(tc.sql); got != tc.want {
+			t.Errorf("%s = %s, want %s", tc.sql, got, tc.want)
+		}
+	}
+}
+
 func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 	client, snap, _ := newWideTwoShardCluster(t, 12, 2048)
 	projTransport := &inspectingShardTransport{inner: client}

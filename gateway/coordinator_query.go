@@ -94,15 +94,6 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		setNode(e.Right)
 		setNode(e.Child)
 	}
-	var windowSpec func(sqlast.WindowSpec)
-	windowSpec = func(spec sqlast.WindowSpec) {
-		for _, p := range spec.PartitionScalars {
-			scalar(p)
-		}
-		for _, o := range spec.OrderBy {
-			scalar(o.Scalar)
-		}
-	}
 	selectNode = func(s *sqlast.SelectStmt) {
 		if s == nil || seen[s] {
 			return
@@ -114,35 +105,17 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 			} else {
 				selectNode(ref.Query)
 			}
-			if ref.On != nil {
-				predicate(ref.On.Expr)
-			}
 		}
 		if s.Set != nil {
 			setNode(s.Set.Root)
 		}
-		predicate(s.Where)
-		predicate(s.Having)
-		for _, column := range s.Columns {
-			scalar(column.Scalar)
-			predicate(column.AggFilter)
-			for _, o := range column.AggOrder {
-				scalar(o.Scalar)
-			}
-			if column.Window != nil {
-				scalar(column.Window.ArgumentScalar)
-				windowSpec(column.Window.Spec)
-			}
-		}
-		for _, w := range s.Windows {
-			windowSpec(w.Spec)
-		}
-		for _, order := range s.OrderBy {
-			scalar(order.Scalar)
-		}
-		for _, gs := range s.GroupByScalarExprs() {
-			scalar(gs)
-		}
+		_ = sqlast.EachExpr(s, func(e *sqlast.ScalarExpr) error {
+			scalar(e)
+			return nil
+		}, func(e *sqlast.Expr) error {
+			predicate(e)
+			return nil
+		})
 	}
 	selectNode(root)
 	slices.Sort(tables)

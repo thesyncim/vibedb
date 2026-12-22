@@ -300,6 +300,24 @@ component is non-null.
 | Vector neighbors | HNSW (`.vhnsw`) or BGE-M3 sparse vectors (`SPARSEVEC`, `.vspv`) |
 | Date ranges | `DATERANGE` (`.vrng`) |
 
+A unique index covers plain columns of every row. `CREATE UNIQUE INDEX` with
+an expression, a `WHERE` clause or an access method fails with `0A000`. To
+keep an expression unique, index a stored generated column:
+
+```sql
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  email TEXT,
+  email_key TEXT GENERATED ALWAYS AS (lower(email)) STORED
+);
+CREATE UNIQUE INDEX users_email ON users(email_key);
+```
+
+A lookup index accepts an expression and `WHERE`, but stores the first column
+of the expression for every row. Queries stay exact; a condition on the
+expression itself reads the table. `DESC`, `NULLS FIRST` and `NULLS LAST` do
+not change the stored order.
+
 The index grammar recognizes `USING tin`, `hnsw`, `gin` and `gist`,
 expression keys, `WHERE`, `INCLUDE`, `DESC` and null placement. Check the
 plan with `EXPLAIN` for the specific query. See [search](../api/search.md)

@@ -72,3 +72,35 @@ func TestFileFilterPrecedesCountOrderLimitAndIndexedPredicate(t *testing.T) {
 		t.Fatalf("empty filtered count=%s", got)
 	}
 }
+
+// A key filter on a key range hides the rows the reader does not own, also
+// when the range goes through the batched executor.
+func TestFileRangeKeyFilterInBatches(t *testing.T) {
+	snapshot := scanBenchSnapshot(t, 100)
+	want, sum := 0, 0
+	for i := 11; i < 80; i++ {
+		if (oddKeyFilter{}).Keep([]byte(scanBenchKey(i))) {
+			want++
+			sum += i
+		}
+	}
+	lower, upper := []byte(scanBenchKey(10)), []byte(scanBenchKey(80))
+	source := NewFileRangeSource(lower, upper, true)
+	source.BindKeyFilter(oddKeyFilter{})
+	exec := Exec{Options: ExecOptions{Workers: 2, BatchRows: 4}}
+	defer exec.Release()
+	if err := Select(Count(), Sum("id")).RunInto(&exec, FromFileRange(snapshot, &source)); err != nil {
+		t.Fatal(err)
+	}
+	if exec.Stats.Batches < 2 {
+		t.Fatalf("did not run in batches: %+v", exec.Stats)
+	}
+	if got := resultKey(exec.Result); exec.Result.Columns[0].Cells[0].String() != fmt.Sprint(want) ||
+		exec.Result.Columns[1].Cells[0].String() != fmt.Sprint(sum) {
+		t.Fatalf("got %q, want %d rows with sum %d", got, want, sum)
+	}
+}
+
+type oddKeyFilter struct{}
+
+func (oddKeyFilter) Keep(key []byte) bool { return key[len(key)-1]%2 == 1 }

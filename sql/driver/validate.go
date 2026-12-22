@@ -347,35 +347,12 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 		default:
 			return fmt.Errorf("vibedb: unsupported relation kind %d", relation.Kind)
 		}
-		if relation.On != nil {
-			if err := validateExprSubqueries(relation.On.Expr, w.selectStmt); err != nil {
-				return err
-			}
-		}
 	}
-	validate := func(query *sqlast.SelectStmt) error {
-		return w.selectStmt(query)
-	}
-	for i := range selectStmt.Columns {
-		if err := validateScalarSubqueries(selectStmt.Columns[i].Scalar, validate); err != nil {
-			return err
-		}
-		if err := validateExprSubqueries(selectStmt.Columns[i].AggFilter, validate); err != nil {
-			return err
-		}
-	}
-	if err := validateExprSubqueries(selectStmt.Where, validate); err != nil {
-		return err
-	}
-	if err := validateExprSubqueries(selectStmt.Having, validate); err != nil {
-		return err
-	}
-	for i := range selectStmt.OrderBy {
-		if err := validateScalarSubqueries(selectStmt.OrderBy[i].Scalar, validate); err != nil {
-			return err
-		}
-	}
-	return nil
+	return sqlast.EachExpr(selectStmt, func(e *sqlast.ScalarExpr) error {
+		return validateScalarSubqueries(e, w.selectStmt)
+	}, func(e *sqlast.Expr) error {
+		return validateExprSubqueries(e, w.selectStmt)
+	})
 }
 
 func (w *selectTableValidation) setExpr(expression *sqlast.SetExpr) error {

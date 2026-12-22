@@ -643,7 +643,7 @@ func LexSimplexPG16ProbeCatalog() []ProbeCase {
 			ID: "idx-unique-expr-md5", Category: CatIndex, Name: "Index: Expression UNIQUE md5(lower(work_title)) (uq_doctrine_author_work_proc)",
 			SetupSQL:       []string{`CREATE TABLE doctrine_citations (id BIGINT PRIMARY KEY, author_norm TEXT, work_title TEXT, citing_process TEXT)`},
 			SQL:            `CREATE UNIQUE INDEX uq_doctrine_author_work_proc ON doctrine_citations (author_norm, md5(lower(work_title)), citing_process)`,
-			SemanticCaveat: "Expression key is lowered to raw column path 'work_title' (case-sensitive unhashed); rejected on cluster endpoint for multi-column/expression unique",
+			SemanticCaveat: "A unique index on an expression is refused with 0A000; index a stored generated column instead",
 		},
 		{
 			ID: "idx-btree-using-explicit", Category: CatIndex, Name: "Index: Explicit USING btree (pg_dump syntax)",

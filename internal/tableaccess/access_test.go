@@ -279,8 +279,8 @@ func TestLocalTxnRollbackAndReadOnly(t *testing.T) {
 	}
 }
 
-func maps(m map[string]string) map[string]string {
-	out := make(map[string]string, len(m))
+func maps[V any](m map[string]V) map[string]V {
+	out := make(map[string]V, len(m))
 	for k, v := range m {
 		out[k] = v
 	}

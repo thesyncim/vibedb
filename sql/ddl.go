@@ -455,6 +455,10 @@ type CreateIndexStmt struct {
 	// Paths are the indexed paths in declared order. One path is a column
 	// index; several form an order-sensitive compound key.
 	Paths []*PathExpr
+	// HasExpr records that a key was an expression, first at ExprPos. Paths
+	// then holds the first column that the expression reads.
+	HasExpr bool
+	ExprPos int
 	// OpClasses holds optional per-path PostgreSQL operator class names
 	// (for example "vector_cosine_ops", "gin_trgm_ops"), parallel to Paths,
 	// or nil when no operator class was written.
@@ -469,4 +473,22 @@ type CreateIndexStmt struct {
 	IfNotExists bool
 	// Pos is the byte offset of the table name.
 	Pos int
+}
+
+// CheckUnique refuses a unique index whose rule the engines would enforce
+// differently from what src declares. An index stores column values of every
+// row, so it can keep neither an expression's value unique nor a condition's
+// rows. A lookup index on the same declaration only holds more than it needs.
+func (s *CreateIndexStmt) CheckUnique(src string) error {
+	switch {
+	case !s.Unique:
+		return nil
+	case s.HasExpr:
+		return newFeatureNotSupportedError(src, s.ExprPos, "CREATE UNIQUE INDEX on an expression is not supported: index a stored generated column instead")
+	case s.Where != nil:
+		return newFeatureNotSupportedError(src, s.Pos, "CREATE UNIQUE INDEX with WHERE is not supported: the index would apply to every row")
+	case s.Method != "":
+		return newFeatureNotSupportedError(src, s.Pos, "access method "+s.Method+" does not support unique indexes")
+	}
+	return nil
 }
