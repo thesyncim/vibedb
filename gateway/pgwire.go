@@ -378,6 +378,7 @@ type postgresWriteCache struct {
 	params                  int
 	catalogGeneration       uint64
 	distributedTxCompatible bool
+	foreignKeyTx            bool
 }
 
 func (s *postgresSession) State() driver.SessionState { return s.state }
