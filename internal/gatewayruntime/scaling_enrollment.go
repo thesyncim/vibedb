@@ -95,6 +95,7 @@ func (runtime *ScalingEnrollmentRuntime) BuildEnrollment(
 	move scaling.ReplicaMove,
 	membership gateway.ReplicatedMembershipRoute,
 	target gateway.NodeRecord,
+	snapshotSourceMember uint64,
 ) (gateway.GroupEnrollmentIntent, error) {
 	if runtime == nil || runtime.catalog == nil || runtime.source == nil || ctx == nil ||
 		parent.ID == ([32]byte{}) || !parent.Request.Valid() || !target.Valid() ||
@@ -134,22 +135,13 @@ func (runtime *ScalingEnrollmentRuntime) BuildEnrollment(
 	if !foundSource || move.ReplicaOrdinal >= gateway.ServingReplicaCount {
 		return gateway.GroupEnrollmentIntent{}, gateway.ErrScalingIdentity
 	}
-	// The retiring source cannot also provide the snapshot base. The move
-	// planner requires a distinct current voter for that certificate, and the
-	// enrollment row must retain that choice across every retry and restart.
-	// Pick the lowest numbered remaining voter so the immutable intent is
-	// deterministic even if a catalog adapter returns the roster in another
-	// valid order.
-	var snapshotSourceMember uint64
-	for _, replica := range membership.Serving.Replicas {
-		if replica.Member == 0 || replica.Member == source.Member {
-			continue
-		}
-		if snapshotSourceMember == 0 || replica.Member < snapshotSourceMember {
-			snapshotSourceMember = replica.Member
-		}
-	}
-	if snapshotSourceMember == 0 {
+	// The retiring source cannot also provide the snapshot base. The caller
+	// chose this voter from the leader's progress; the enrollment row retains
+	// that choice across every retry and restart.
+	if snapshotSourceMember == 0 || snapshotSourceMember == source.Member ||
+		!slices.ContainsFunc(membership.Serving.Replicas, func(replica gateway.ReplicatedEndpoint) bool {
+			return replica.Member == snapshotSourceMember
+		}) {
 		return gateway.GroupEnrollmentIntent{}, gateway.ErrScalingIdentity
 	}
 	rosterDigest, descriptorDigest, ok := gateway.ReplicatedInitialMembershipDigests(snapshot, move.Group)

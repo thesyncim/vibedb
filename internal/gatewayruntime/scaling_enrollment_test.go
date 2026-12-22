@@ -19,7 +19,7 @@ func (fixture scalingEnrollmentCatalogFixture) Read(context.Context) (*gateway.S
 	return fixture.snapshot, nil
 }
 
-func TestScalingEnrollmentChoosesDistinctDeterministicSnapshotSource(t *testing.T) {
+func TestScalingEnrollmentKeepsDistinctSnapshotSource(t *testing.T) {
 	snapshot := catalogRouteSeedSnapshot(t, 1, "127.0.0.1:7101")
 	membership, ok := snapshot.ResolveReplicatedMembershipRoute(
 		gateway.ReplicatedCatalogDistribution, gateway.ReplicatedCatalogShard, nil,
@@ -121,15 +121,21 @@ func TestScalingEnrollmentChoosesDistinctDeterministicSnapshotSource(t *testing.
 			return nodecontrol.AppendPreparationSpec(nil, spec)
 		},
 	}
-	first, err := runtime.BuildEnrollment(t.Context(), parent, move, membership, target)
+	first, err := runtime.BuildEnrollment(t.Context(), parent, move, membership, target, 2)
 	if err != nil {
 		t.Fatalf("build enrollment: %v", err)
 	}
 	if first.SnapshotSourceMember == source.Member || first.SnapshotSourceMember != 2 {
-		t.Fatalf("snapshot source member=%d, want distinct lowest voter 2", first.SnapshotSourceMember)
+		t.Fatalf("snapshot source member=%d, want 2", first.SnapshotSourceMember)
 	}
 	if !first.Valid() {
 		t.Fatal("built enrollment is invalid")
+	}
+
+	for _, member := range []uint64{0, source.Member, 99} {
+		if _, err = runtime.BuildEnrollment(t.Context(), parent, move, membership, target, member); err == nil {
+			t.Fatalf("accepted member %d as snapshot source", member)
+		}
 	}
 
 	// Catalog adapters may return a valid roster in another order. The choice
@@ -137,7 +143,7 @@ func TestScalingEnrollmentChoosesDistinctDeterministicSnapshotSource(t *testing.
 	reordered := membership
 	reordered.Serving.Replicas = slices.Clone(reordered.Serving.Replicas)
 	slices.Reverse(reordered.Serving.Replicas)
-	second, err := runtime.BuildEnrollment(t.Context(), parent, move, reordered, target)
+	second, err := runtime.BuildEnrollment(t.Context(), parent, move, reordered, target, 2)
 	if err != nil {
 		t.Fatalf("build reordered enrollment: %v", err)
 	}

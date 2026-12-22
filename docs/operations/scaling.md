@@ -189,6 +189,7 @@ them). Do not retire a sole designated controller
 | `sole_designated_controller` | Node runs the only controller | Fail over / retire another node |
 | `target_not_ready`, `target_not_verified` | Joining node failed readiness probe | Check node process, listeners, TLS |
 | `placement_blocked`, `target-capacity`, `target-pressure`, `no-safe-target` | No admissible target | Add capacity |
+| `replica_not_up_to_date` | Retiring this replica would leave a minority of the group's replicas up to date, or the voter reserved as snapshot source has fallen behind. The detail names the lagging member, its node and its log position | Bring that replica back, or move the lagging replica itself. A join or rebalance picks a stuck replica first. The operation continues by itself once a majority is up to date |
 | `no-improvement` | No move improves the balance by more than `--hysteresis-ppm` | Nothing to do, or lower `--hysteresis-ppm` |
 | `controller_error` | The controller's last pass failed; the detail is the error text | Read the detail and the gateway log |
 | `failure-domain`, `existing-member` on a decommission | Every remaining node already serves the group or shares a failure domain with another of its replicas | Join a node in another failure domain |

@@ -47,16 +47,8 @@ func (factory gatewayHotReplicaMoveFactory) BuildHotReplicaMove(
 
 	// The selection's source is the shard's manifest leader, which names the
 	// retiring replica by its data or native alias.
-	retiring, retiringOrdinal, _ := route.Serving.ReplicaForManifestEndpoint(work.Selection.SourceEndpoint)
-	var donor gateway.ReplicatedEndpoint
-	for ordinal, replica := range route.Serving.Replicas {
-		if ordinal != retiringOrdinal && donor.Member == 0 {
-			donor = replica
-		}
-	}
-	if retiring.Member == 0 || donor.Member == 0 ||
-		route.EnrolledTarget.Member == retiring.Member ||
-		route.EnrolledTarget.Member == donor.Member {
+	retiring, _, _ := route.Serving.ReplicaForManifestEndpoint(work.Selection.SourceEndpoint)
+	if retiring.Member == 0 || route.EnrolledTarget.Member == retiring.Member {
 		return nil, hotshard.ErrInvalidPressureCut
 	}
 	grant, found, err := factory.grants.ReadMembershipGrant(ctx, work.Group)
@@ -93,11 +85,16 @@ func (factory gatewayHotReplicaMoveFactory) BuildHotReplicaMove(
 	if leader.Status.MemberID == 0 {
 		return nil, errors.Join(observeErrors, hotshard.ErrInvalidPressureCut)
 	}
+	donors, err := upToDateDonors(ctx, factory.observations, request, route, retiring.Member)
+	if err != nil {
+		return nil, fmt.Errorf("move %s/%s: %w", work.Selection.Source.Distribution, work.Selection.Source.Shard,
+			errors.Join(err, hotshard.ErrInvalidPressureCut))
+	}
 	plan, err := rebalance.PlanReplicaMove(catalog, leader.Publication, rebalance.MoveRequest{
 		Distribution:   work.Selection.Source.Distribution,
 		Shard:          work.Selection.Source.Shard,
 		Group:          work.Group,
-		RetiringMember: retiring.Member, SnapshotSourceMember: donor.Member,
+		RetiringMember: retiring.Member, SnapshotSourceMember: donors[0],
 		TargetMember: route.EnrolledTarget.Member,
 		Source:       work.Selection.SourceEndpoint, Target: work.Selection.TargetEndpoint,
 		RetiringReplica: rebalance.ReplicaIdentity{

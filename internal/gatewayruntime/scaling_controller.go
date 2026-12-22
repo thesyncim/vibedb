@@ -82,7 +82,8 @@ type ScalingFrontendDrainLifecycleAcknowledger interface {
 // from a route alone without risking a side effect against the wrong source.
 // A node-control deployment supplies the shared preparation-spec builder.
 type ScalingEnrollmentBuilder interface {
-	BuildEnrollment(context.Context, gateway.ScalingIntent, scaling.ReplicaMove, gateway.ReplicatedMembershipRoute, gateway.NodeRecord) (gateway.GroupEnrollmentIntent, error)
+	// The final argument is the up-to-date voter that supplies the snapshot.
+	BuildEnrollment(context.Context, gateway.ScalingIntent, scaling.ReplicaMove, gateway.ReplicatedMembershipRoute, gateway.NodeRecord, uint64) (gateway.GroupEnrollmentIntent, error)
 }
 
 // ScalingControllerOptions wires concrete replicated authorities and the
@@ -367,6 +368,7 @@ func (controller *ScalingController) resumeEnrollments(ctx context.Context, pare
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	seen := make(map[raftmember.GroupKey]struct{}, snapshot.ReplicatedRouteCount())
 	progressed := false
+	var waiting error
 	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
 		route, ok := snapshot.ReplicatedRouteAt(index, replicas[:0])
 		if !ok {
@@ -392,13 +394,19 @@ func (controller *ScalingController) resumeEnrollments(ctx context.Context, pare
 				continue
 			}
 			switched, stepErr := controller.resumeEnrollment(ctx, current)
+			var stale *staleReplicaError
+			if errors.As(stepErr, &stale) {
+				// This group waits for a replica to catch up; the others do not.
+				waiting = errors.Join(waiting, stepErr)
+				continue
+			}
 			if stepErr != nil {
 				return progressed, stepErr
 			}
 			progressed = progressed || switched
 		}
 	}
-	return progressed, nil
+	return progressed, waiting
 }
 
 // reconcileIntentProgress projects durable group enrollment rows back onto
@@ -640,6 +648,16 @@ func (controller *ScalingController) submitEnrollmentMove(ctx context.Context, r
 	}
 	if !leaderFound {
 		return false, errors.Join(observedErr, errors.New("no authenticated current leader observation for enrolled move"))
+	}
+	// Preparation can take long enough for the reserved donor to fall behind.
+	donors, err := upToDateDonors(ctx, controller.observation, request, membership, row.Source.Member)
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(donors, row.SnapshotSourceMember) {
+		return false, &staleReplicaError{group: row.Group, retiring: row.Source.Member,
+			voters: len(membership.Serving.Replicas), upToDate: len(donors),
+			stale: []string{fmt.Sprintf("member %d, the reserved snapshot source, is behind", row.SnapshotSourceMember)}}
 	}
 	moveRequest := rebalance.MoveRequest{Distribution: row.Distribution, Shard: row.Shard, Group: row.Group,
 		RetiringMember: row.Source.Member, SnapshotSourceMember: row.SnapshotSourceMember,
@@ -1049,6 +1067,13 @@ func (controller *ScalingController) collectCapacity(ctx context.Context, intent
 			return nil, nil, errors.New("catalog route inventory changed during capacity scan")
 		}
 		groups = append(groups, route.Group)
+		var progress []replicacontrol.Observation
+		if controller.observation != nil {
+			// Without a leader the plan proceeds; admission reads progress again
+			// and refuses there.
+			progress, _ = observeReplicaProgress(ctx, controller.observation, replicacontrol.Request{Operation: intent.ID,
+				Step: scalingCapacityStep(intent.ID, route.Group, 0), Group: route.Group}, route.Replicas)
+		}
 		for ordinal, replica := range route.Replicas {
 			nodeIndex, found := nodeByID[replica.Node]
 			if !found {
@@ -1084,7 +1109,9 @@ func (controller *ScalingController) collectCapacity(ctx context.Context, intent
 			nodes[nodeIndex].ActiveReceives = observation.Node.ActiveReceives
 			demands = append(demands, scaling.ReplicaDemand{CatalogGeneration: snapshot.Generation(),
 				Group: route.Group, ReplicaOrdinal: uint8(ordinal), Demand: observation.Demand,
-				MigrationBytes: observation.MigrationBytes, KnownEmpty: observation.KnownEmpty})
+				MigrationBytes: observation.MigrationBytes, KnownEmpty: observation.KnownEmpty,
+				Stuck: progress != nil && replicaStuck(progress[ordinal].Status, replica.Member,
+					progress[ordinal].Progress, progress[ordinal].ProgressFound)})
 		}
 	}
 	return demands, groups, nil
@@ -1098,12 +1125,42 @@ func (controller *ScalingController) admitMoves(ctx context.Context, intent gate
 	if err != nil || snapshot == nil {
 		return errors.Join(err, errors.New("catalog snapshot unavailable while admitting moves"))
 	}
+	if controller.observation == nil {
+		return controller.recordBlocker(ctx, intent, gateway.ScalingBlocker{Code: "move_controller_unavailable", Detail: "authenticated replica move saga is not configured"})
+	}
+	// Judge every group before the first reservation: a refused group must not
+	// hold back the others, and its blocker needs the unmodified intent revision.
+	type admissibleMove struct {
+		scaling.ReplicaMove
+		membership gateway.ReplicatedMembershipRoute
+		donor      uint64
+	}
+	var refused []gateway.ScalingBlocker
+	admissible := make([]admissibleMove, 0, len(plan.Moves))
 	for _, move := range plan.Moves {
 		membership, found := snapshot.ResolveReplicatedMembershipRoute(move.Distribution, move.Shard, nil)
 		if !found {
 			return errors.New("membership route disappeared before enrollment reservation")
 		}
-		enrollment, buildErr := controller.enrollment.BuildEnrollment(ctx, intent, move, membership, move.Target)
+		donors, donorErr := upToDateDonors(ctx, controller.observation, replicacontrol.Request{Operation: intent.ID,
+			Step: scalingCapacityStep(intent.ID, move.Group, move.ReplicaOrdinal), Group: move.Group}, membership, move.Source.Member)
+		var stale *staleReplicaError
+		if errors.As(donorErr, &stale) {
+			blocker := scalingBlockerFromError(donorErr)
+			blocker.Shard, blocker.ReplicaOrdinal = move.Shard, move.ReplicaOrdinal
+			refused = append(refused, blocker)
+			continue
+		}
+		if donorErr != nil {
+			return donorErr
+		}
+		admissible = append(admissible, admissibleMove{ReplicaMove: move, membership: membership, donor: donors[0]})
+	}
+	if len(admissible) == 0 {
+		return controller.recordBlockers(ctx, intent, refused)
+	}
+	for _, move := range admissible {
+		enrollment, buildErr := controller.enrollment.BuildEnrollment(ctx, intent, move.ReplicaMove, move.membership, move.Target, move.donor)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -1281,6 +1338,10 @@ func scalingCapacityStep(operation [32]byte, group raftmember.GroupKey, ordinal 
 }
 
 func scalingBlockerFromError(err error) gateway.ScalingBlocker {
+	var stale *staleReplicaError
+	if errors.As(err, &stale) {
+		return gateway.ScalingBlocker{Code: "replica_not_up_to_date", Detail: boundedScalingError(err), Group: stale.group}
+	}
 	return gateway.ScalingBlocker{Code: "controller_error", Detail: boundedScalingError(err)}
 }
 

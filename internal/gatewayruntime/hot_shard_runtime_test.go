@@ -132,7 +132,8 @@ func (observations gatewayHotMoveObservations) Observe(
 		return replicacontrol.Observation{}, errors.New("not leader")
 	}
 	return replicacontrol.Observation{Request: request, Publication: observations.publication,
-		Status: raftmember.RuntimeStatus{MemberID: 2, LeaderID: 2, Term: 4}}, nil
+		Progress: raftmodel.MemberProgress{Match: 9, RecentActive: true}, ProgressFound: true,
+		Status: raftmember.RuntimeStatus{MemberID: 2, LeaderID: 2, Term: 4, CheckpointApplied: 9}}, nil
 }
 
 type gatewayHotMoveSubmitter struct {
