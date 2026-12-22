@@ -1,0 +1,314 @@
+package stmt
+
+import (
+	"context"
+	"errors"
+	"math/bits"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/tableaccess"
+)
+
+// ErrRowChangedTwice reports an ON CONFLICT DO UPDATE that meets a row its
+// own statement inserted or updated.
+var ErrRowChangedTwice = errors.New("stmt: ON CONFLICT DO UPDATE command cannot affect row a second time")
+
+// ConflictAction is DO UPDATE's SET and WHERE, with the table's rules for an
+// updated row.
+type ConflictAction interface {
+	// Update appends to dst the key and then the document that replace old,
+	// and reports the key's length. excluded is the row that was proposed.
+	// ok is false when WHERE leaves old as it is.
+	Update(ctx context.Context, dst, old, excluded []byte) (row []byte, key int, ok bool, err error)
+}
+
+// Upsert is the source of INSERT ... ON CONFLICT. It takes the proposed rows
+// of another source and turns each into an insert, an update of the row it
+// conflicts with, or nothing.
+//
+// Rows are decided one after another, as in PostgreSQL: each sees what the
+// rows before it did. The conflicting rows of a batch are still looked up
+// together. Only a row that shares its unique value with a row this batch
+// wrote or replaced is looked up again, once those are written; its answer
+// then comes from the transaction's own writes.
+//
+// It keeps its scratch between runs, so a warmed run allocates nothing.
+type Upsert struct {
+	Rows  Source // proposes rows, as inserts
+	Rules Rules  // completes and checks a proposed row; may be nil
+
+	Table  tableaccess.Prober
+	Writer tableaccess.Writer
+	// Arbiter names the unique index that decides a conflict, "" for the
+	// primary key. AnyIndex is DO NOTHING without a target.
+	Arbiter string
+	// Action is nil for DO NOTHING.
+	Action ConflictAction
+
+	since tableaccess.Mark
+
+	// The running statement.
+	ctx     context.Context
+	to      *tableaccess.Changes
+	emit    func() error
+	propose func() error // u.take, bound once
+
+	in, ready tableaccess.Changes
+	keys      [][]byte // the batch's rows
+	docs      [][]byte
+	batch     lookup // every row of the batch
+	again     lookup // one row, after earlier rows were written
+	arena     []byte // updated rows
+	tuples    []uint64
+	changed   hashSet // unique values the batch wrote or replaced
+}
+
+// lookup is the answer for some proposed rows: the row each conflicts with.
+type lookup struct {
+	found   []bool
+	holders tableaccess.RowBatch // the found ones, in order
+	keys    [][]byte
+	touched []bool // this statement wrote holder i
+}
+
+func (l *lookup) reset() {
+	l.holders.Reset()
+	clear(l.keys)
+}
+
+func (l *lookup) bytes() int { return l.holders.Cap() + 24*cap(l.keys) + cap(l.found) + cap(l.touched) }
+
+// Since takes the statement's mark.
+func (u *Upsert) Since(mark tableaccess.Mark) { u.since = mark }
+
+// Each decides every proposed row.
+func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+	if u.propose == nil {
+		u.propose = u.take
+	}
+	u.ctx, u.to, u.emit = ctx, c, emit
+	u.in.Reset()
+	err := u.Rows.Each(ctx, &u.in, u.propose)
+	if err == nil {
+		err = u.take()
+	}
+	u.ctx, u.to, u.emit = nil, nil, nil
+	u.in.Reset()
+	u.ready.Reset()
+	u.batch.reset()
+	u.again.reset()
+	clear(u.keys)
+	clear(u.docs)
+	return err
+}
+
+// take decides the rows waiting in u.in and empties it.
+func (u *Upsert) take() error {
+	if u.Rules == nil {
+		if err := u.decide(&u.in); err != nil {
+			return err
+		}
+	} else {
+		for from := 0; from < u.in.Len(); {
+			u.ready.Reset()
+			n, refused := u.Rules.Apply(u.ctx, &u.in, from, &u.ready)
+			if err := u.decide(&u.ready); err != nil {
+				return err
+			}
+			if refused != nil {
+				return refused
+			}
+			from += n
+		}
+	}
+	u.in.Reset()
+	return nil
+}
+
+// decide turns proposed rows into changes and has them written.
+func (u *Upsert) decide(rows *tableaccess.Changes) error {
+	n := rows.Len()
+	if n == 0 {
+		return nil
+	}
+	u.keys, u.docs = u.keys[:0], u.docs[:0]
+	for i := range n {
+		key, doc := rows.New(i)
+		u.keys, u.docs = append(u.keys, key), append(u.docs, doc)
+	}
+	if err := u.look(&u.batch, 0, n); err != nil {
+		return err
+	}
+	u.arena = u.arena[:0]
+	u.changed.reset()
+	holder := 0
+	for i := range n {
+		at := holder
+		if u.batch.found[i] {
+			holder++
+		}
+		if err := u.row(rows, i, at); err != nil {
+			// The changes so far come first: an earlier row's duplicate
+			// key decides the statement's error.
+			if first := u.write(); first != nil {
+				return first
+			}
+			return err
+		}
+	}
+	return u.write()
+}
+
+// write makes the waiting changes.
+func (u *Upsert) write() error {
+	if u.to.Len() == 0 {
+		return nil
+	}
+	return u.emit()
+}
+
+// look finds the rows that rows from to end of the batch conflict with.
+func (u *Upsert) look(l *lookup, from, end int) error {
+	l.found = slices.Grow(l.found[:0], end-from)[:end-from]
+	clear(l.found)
+	l.holders.Reset()
+	holders := &l.holders
+	if u.Action == nil {
+		holders = nil
+	}
+	if err := u.Table.Holders(u.ctx, u.Arbiter, u.keys[from:end], u.docs[from:end], holders, l.found); err != nil {
+		return err
+	}
+	held := l.holders.Len()
+	if held == 0 {
+		return nil
+	}
+	l.keys = l.keys[:0]
+	for i := range held {
+		l.keys = append(l.keys, l.holders.Key(i))
+	}
+	l.touched = slices.Grow(l.touched[:0], held)[:held]
+	clear(l.touched)
+	return u.Writer.Touched(u.ctx, u.since, l.keys, l.touched)
+}
+
+// row decides row i. If the batch lookup found a row it conflicts with, that
+// is holder at.
+func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
+	var err error
+	key, doc := rows.New(i)
+	from, found := &u.batch, u.batch.found[i]
+	many := rows.Len() > 1
+	if many {
+		if u.tuples, err = u.Table.Tuples(u.tuples[:0], u.Arbiter, key, doc); err != nil {
+			return err
+		}
+		if u.changed.has(u.tuples) {
+			if err := u.write(); err != nil {
+				return err
+			}
+			if err := u.look(&u.again, i, i+1); err != nil {
+				return err
+			}
+			from, found, at = &u.again, u.again.found[0], 0
+		}
+	}
+	if !found {
+		u.to.Insert(key, doc)
+		u.changed.add(u.tuples)
+		return nil
+	}
+	if u.Action == nil {
+		return nil
+	}
+	if from.touched[at] {
+		return ErrRowChangedTwice
+	}
+	oldKey, old := from.holders.Key(at), from.holders.Doc(at)
+	start := len(u.arena)
+	row, keyLen, ok, err := u.Action.Update(u.ctx, u.arena, old, doc)
+	if err != nil || !ok {
+		return err
+	}
+	u.arena = row
+	mid := start + keyLen
+	key, doc = row[start:mid:mid], row[mid:len(row):len(row)]
+	u.to.Update(oldKey, old, key, doc)
+	if many {
+		if u.tuples, err = u.Table.Tuples(u.tuples[:0], u.Arbiter, oldKey, old); err != nil {
+			return err
+		}
+		if u.tuples, err = u.Table.Tuples(u.tuples, u.Arbiter, key, doc); err != nil {
+			return err
+		}
+		u.changed.add(u.tuples)
+	}
+	return nil
+}
+
+// Release drops scratch that grew past maxBytes, for an Upsert its owner
+// pools, and everything the last statement gave it.
+func (u *Upsert) Release(maxBytes int) {
+	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+8*cap(u.changed.slots)+u.batch.bytes()+u.again.bytes() > maxBytes {
+		*u = Upsert{}
+		return
+	}
+	u.Rows, u.Rules, u.Table, u.Writer, u.Action = nil, nil, nil, nil, nil
+}
+
+// hashSet is an open-addressed set of hashes, half full at most. Zero is no
+// member.
+type hashSet struct {
+	slots []uint64
+	n     int
+}
+
+func (s *hashSet) reset() {
+	if s.n != 0 {
+		clear(s.slots)
+		s.n = 0
+	}
+}
+
+func (s *hashSet) has(hashes []uint64) bool {
+	if s.n == 0 {
+		return false
+	}
+	for _, h := range hashes {
+		if h != 0 && s.slots[s.slot(h)] == h {
+			return true
+		}
+	}
+	return false
+}
+
+// slot returns where h is, or where it would go.
+func (s *hashSet) slot(h uint64) uint64 {
+	mask := uint64(len(s.slots) - 1)
+	at := h & mask
+	for s.slots[at] != 0 && s.slots[at] != h {
+		at = (at + 1) & mask
+	}
+	return at
+}
+
+func (s *hashSet) add(hashes []uint64) {
+	if need := 2 * (s.n + len(hashes)); need > len(s.slots) && len(hashes) != 0 {
+		old := s.slots
+		s.slots = make([]uint64, max(16, 1<<bits.Len(uint(need))))
+		for _, h := range old {
+			if h != 0 {
+				s.slots[s.slot(h)] = h
+			}
+		}
+	}
+	for _, h := range hashes {
+		if h == 0 {
+			continue
+		}
+		if at := s.slot(h); s.slots[at] == 0 {
+			s.slots[at] = h
+			s.n++
+		}
+	}
+}

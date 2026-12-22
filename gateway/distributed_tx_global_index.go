@@ -113,36 +113,43 @@ func compileTableGlobalIndexes(snap *Snapshot, table string) ([]GlobalIndexProgr
 }
 
 // routeGlobalIndexDocumentNullable extracts and routes a document's global
-// index entry. Per SQL semantics, if any indexed key column is missing or NULL,
-// hasKey is false and no global index entry is written or uniqueness-checked.
+// index entry, in memory of its own; see routeGlobalIndexEntry.
 func routeGlobalIndexDocumentNullable(
 	program GlobalIndexProgram,
 	doc []byte,
 	ws *GlobalIndexWorkspace,
 ) (entryKey []byte, locatorValue []byte, indexGroupID uint64, hasKey bool, err error) {
+	route, ok, err := routeGlobalIndexEntry(program, doc, ws)
+	if err != nil || !ok {
+		return nil, nil, 0, false, err
+	}
+	groupID := DistributedShardGroupID(program.indexSpec.Name, route.IndexTarget.Shard)
+	return bytes.Clone(route.EntryKey), bytes.Clone(route.LocatorValue), groupID, true, nil
+}
+
+// routeGlobalIndexEntry routes a document's index entry, borrowed from ws
+// until its next use. Per SQL semantics, if any indexed key column is missing
+// or NULL, ok is false and no entry is written or checked for uniqueness.
+func routeGlobalIndexEntry(program GlobalIndexProgram, doc []byte, ws *GlobalIndexWorkspace) (route GlobalIndexRoute, ok bool, err error) {
 	if program.snapshot == nil || ws == nil {
-		return nil, nil, 0, false, ErrGlobalIndexDocument
+		return GlobalIndexRoute{}, false, ErrGlobalIndexDocument
 	}
 	index, err := ws.indexDocument(doc)
 	if err != nil {
-		return nil, nil, 0, false, err
+		return GlobalIndexRoute{}, false, err
 	}
 	root := index.Root()
 	for i := range program.keyPointers {
 		node, found, pErr := root.PointerCompiled(program.keyPointers[i])
 		if pErr != nil {
-			return nil, nil, 0, false, fmt.Errorf("%w: key path %d: %v", ErrGlobalIndexDocument, i, pErr)
+			return GlobalIndexRoute{}, false, fmt.Errorf("%w: key path %d: %v", ErrGlobalIndexDocument, i, pErr)
 		}
 		if !found || node.Raw().IsNull() {
-			return nil, nil, 0, false, nil
+			return GlobalIndexRoute{}, false, nil
 		}
 	}
-	route, err := program.routeIndexedDocument(index, len(doc), ws)
-	if err != nil {
-		return nil, nil, 0, false, err
-	}
-	groupID := DistributedShardGroupID(program.indexSpec.Name, route.IndexTarget.Shard)
-	return bytes.Clone(route.EntryKey), bytes.Clone(route.LocatorValue), groupID, true, nil
+	route, err = program.routeIndexedDocument(index, len(doc), ws)
+	return route, err == nil, err
 }
 
 // decodeGlobalIndexLocatorPrimaryKeys extracts the base table primary-key
@@ -204,63 +211,13 @@ func globalIndexLocatorsEqualJSON(a, b []byte) bool {
 	return bytes.Equal(ca, cb)
 }
 
-func (s *DistributedTxSession) findUniqueGlobalIndexConflict(
-	ctx context.Context,
-	table string,
-	program GlobalIndexProgram,
-	candidateDoc []byte,
-	ws *GlobalIndexWorkspace,
-) (existingOrderedKey []byte, existingPKStr string, conflict bool, err error) {
-	if program.metadata.Flags&IndexUnique == 0 {
-		return nil, "", false, nil
-	}
-	entryKey, _, idxGroupID, hasKey, err := routeGlobalIndexDocumentNullable(program, candidateDoc, ws)
-	if err != nil || !hasKey {
-		return nil, "", false, err
-	}
-	gidxKey := EncodeDistributedGlobalIndexKey(table, program.metadata.Name, entryKey)
-	existingLoc, found, rErr := s.txn.Read(ctx, idxGroupID, gidxKey)
-	if rErr != nil {
-		return nil, "", false, wrapDistributedTxError(rErr)
-	}
-	if !found {
-		return nil, "", false, nil
-	}
-	orderedKey, pkStr, decErr := decodeGlobalIndexLocatorPrimaryKeys(program, existingLoc)
-	if decErr != nil {
-		return nil, "", false, decErr
-	}
-	return orderedKey, pkStr, true, nil
-}
-
-func (s *DistributedTxSession) anyUniqueGlobalIndexConflict(
-	ctx context.Context,
-	table string,
-	programs []GlobalIndexProgram,
-	candidateDoc []byte,
-	ws *GlobalIndexWorkspace,
-) (bool, error) {
-	for i := range programs {
-		if programs[i].metadata.Flags&IndexUnique == 0 {
-			continue
-		}
-		_, _, conflict, err := s.findUniqueGlobalIndexConflict(ctx, table, programs[i], candidateDoc, ws)
-		if err != nil {
-			return false, err
-		}
-		if conflict {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func (s *DistributedTxSession) stageGlobalIndexInsert(
 	ctx context.Context,
 	table string,
 	programs []GlobalIndexProgram,
 	doc []byte,
 	ws *GlobalIndexWorkspace,
+	absent []absentKeys, // entries already looked up, by index; may be nil
 ) error {
 	for i := range programs {
 		prog := programs[i]
@@ -272,7 +229,7 @@ func (s *DistributedTxSession) stageGlobalIndexInsert(
 			continue
 		}
 		gidxKey := EncodeDistributedGlobalIndexKey(table, prog.metadata.Name, entryKey)
-		if prog.metadata.Flags&IndexUnique != 0 {
+		if prog.metadata.Flags&IndexUnique != 0 && !(i < len(absent) && absent[i].take(entryKey)) {
 			existing, found, rErr := s.txn.Read(ctx, idxGroupID, gidxKey)
 			if rErr != nil {
 				return wrapDistributedTxError(rErr)

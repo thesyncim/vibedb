@@ -6,6 +6,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -28,6 +29,7 @@ type distributedInsertBuffer struct {
 	tape     []vibejson.IndexEntry
 	changes  tableaccess.Changes
 	table    *clusterTable
+	upsert   clusterUpsert
 }
 
 var insertBuffers = sync.Pool{New: func() any { return new(distributedInsertBuffer) }}
@@ -63,24 +65,14 @@ func (s *DistributedTxSession) insertPreparedRows(
 		return err
 	}
 	defer releaseRowKey(encoder)
-	b.key, b.ends = b.key[:0], b.ends[:0]
-	for _, doc := range docs {
-		if b.key, err = encoder.Append(b.key, doc, math.MaxInt); err != nil {
-			return err
-		}
-		b.ends = append(b.ends, len(b.key))
+	if err := b.open(s, snap, table, programs, encoder, docs); err != nil {
+		return err
 	}
 	b.changes.Reset()
 	start := 0
 	for i, end := range b.ends {
 		b.changes.Insert(b.key[start:end:end], docs[i])
 		start = end
-	}
-	if b.table == nil {
-		b.table = allocClusterTable()
-	}
-	if err := b.table.reset(s, snap, table, programs); err != nil {
-		return err
 	}
 	if _, err := b.table.Apply(ctx, &b.changes); err != nil {
 		if err == tableaccess.ErrKeyExists {
@@ -89,4 +81,23 @@ func (s *DistributedTxSession) insertPreparedRows(
 		return err
 	}
 	return nil
+}
+
+// open encodes the primary key of every row into b.key and b.ends and points
+// b.table at the statement's table.
+func (b *distributedInsertBuffer) open(
+	s *DistributedTxSession, snap *Snapshot, table string,
+	programs []GlobalIndexProgram, encoder *rowkey.Encoder, docs [][]byte,
+) (err error) {
+	b.key, b.ends = b.key[:0], b.ends[:0]
+	for _, doc := range docs {
+		if b.key, err = encoder.Append(b.key, doc, math.MaxInt); err != nil {
+			return err
+		}
+		b.ends = append(b.ends, len(b.key))
+	}
+	if b.table == nil {
+		b.table = allocClusterTable()
+	}
+	return b.table.reset(s, snap, table, programs)
 }

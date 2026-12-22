@@ -5,9 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
+	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -68,7 +69,7 @@ func (s *DistributedTxSession) execInsertRows(
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	conflictTarget, err := resolveDistributedConflictTarget(table, pkPointers, insert, globalIndexes)
+	arbiter, err := resolveDistributedConflictTarget(table, pkPointers, insert, globalIndexes)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -148,7 +149,7 @@ func (s *DistributedTxSession) execInsertRows(
 			// arguments. Rows with expressions take another encoder.
 			canonical := len(insert.Rows[i].Exprs) == 0 && !distributedRowHasRawJSON(&insert.Rows[i], args)
 			if doc, rowErr = rows.Prepare(doc, canonical); rowErr != nil {
-				if !plain || !rows.Refused() {
+				if !rows.Refused() {
 					return driver.Result{}, nil, rowErr
 				}
 				refused = rowErr
@@ -170,7 +171,7 @@ func (s *DistributedTxSession) execInsertRows(
 				return driver.Result{}, nil, rowErr
 			}
 			if doc, rowErr = rows.Prepare(doc, false); rowErr != nil {
-				if !plain || !rows.Refused() {
+				if !rows.Refused() {
 					return driver.Result{}, nil, rowErr
 				}
 				refused = rowErr
@@ -212,357 +213,92 @@ func (s *DistributedTxSession) execInsertRows(
 		return res, docs, nil
 	}
 
-	type preparedInsertRow struct {
-		groupID uint64
-		key     []byte
-		pk      string
-		doc     []byte
-		end     int // key's end in the key arena
+	effects := &upsertEffects{
+		s: s, snap: snap, table: table, constraints: constraints,
+		inserted: aggregate, updated: onConflict,
+		children:  len(constraints.ForeignKeys()) != 0,
+		parents:   insert.OnConflictUpdate != nil && len(snap.referencingForeignKeys(table)) != 0,
+		actions:   constraints.HasRowActions(),
+		returning: parsed.ReturnsRows(),
 	}
-	preparedRows := make([]preparedInsertRow, 0, len(docs))
-	// Every row's stored key (table, NUL, NUL, tuple) goes into one arena;
-	// rows slice it once it stops growing.
-	arena := make([]byte, 0, len(docs)*(len(table)+2+16))
-	keyEnc, err := borrowRowKey(pkPointers)
+	if image != nil && effects.returning && len(docs) == 1 {
+		effects.docs = image.row[:0]
+	}
+	if !effects.needed() {
+		effects = nil
+	}
+	var update *clusterConflictUpdate
+	if insert.OnConflictUpdate != nil {
+		update = &clusterConflictUpdate{
+			dml: dml, action: insert.OnConflictUpdate, args: args,
+			maxDocBytes: maxDocBytes, constraints: constraints, env: env,
+		}
+		if dml.HasConflictUpdateExpressions() {
+			update.exec = &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
+			defer update.exec.Release()
+		}
+	}
+	affected, err := s.upsertPreparedRows(ctx, snap, table, pkPointers, globalIndexes, docs, scratch, arbiter, update, effects)
+	if err == nil {
+		err = refused
+	}
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	defer releaseRowKey(keyEnc)
-	for _, doc := range docs {
-		start := len(arena)
-		arena = append(append(arena, table...), 0, 0)
-		var err error
-		if arena, err = keyEnc.Append(arena, doc, math.MaxInt); err != nil {
-			return driver.Result{}, nil, err
-		}
-		group, _, err := s.routeTableKey(snap, table, arena[start+len(table)+2:])
-		if err != nil {
-			return driver.Result{}, nil, err
-		}
-		preparedRows = append(preparedRows, preparedInsertRow{groupID: group, end: len(arena), doc: doc})
+	res := driver.Result{RowsAffected: affected}
+	if !parsed.ReturnsRows() {
+		return res, nil, nil
 	}
-	for i, start := 0, 0; i < len(preparedRows); i++ {
-		r := &preparedRows[i]
-		r.key = arena[start:r.end:r.end]
-		r.pk = byteview.String(r.key[len(table)+1:])
-		start = r.end
-	}
-
-	var (
-		affected          int64
-		returningDocs     [][]byte
-		fkCheckDocs       [][]byte
-		parentUpdates     []parentUpdateDocs
-		gidxWS            *GlobalIndexWorkspace
-		wantReturning     = parsed.ReturnsRows()
-		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
-		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
-	)
-
-	if len(globalIndexes) > 0 {
-		gidxWS = new(GlobalIndexWorkspace)
-	}
-
-	if image != nil && wantReturning && len(preparedRows) == 1 {
-		returningDocs = image.row[:0]
-	}
-
-	// Queue only successful writes, in row order. Both input arrays are
-	// consumed by value. Compacting their document slots at or behind
-	// the current row needs no per-row allocation, even for mixed upserts.
-	// The prepared slot retains OLD for an update. Inserts leave it nil.
-	actions := constraints.HasRowActions()
-	queueAfter := func(current, old []byte) {
-		if actions {
-			docs[affected] = current
-			preparedRows[affected].doc = old
-		}
-	}
-	if insert.OnConflictDoNothing {
-		for _, r := range preparedRows {
-			switch conflictTarget.kind {
-			case distributedConflictTargetImplicit:
-				_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
-				if readErr != nil {
-					return driver.Result{}, nil, wrapDistributedTxError(readErr)
-				}
-				if pkExists {
-					continue
-				}
-				if len(globalIndexes) > 0 {
-					uqConflict, uqErr := s.anyUniqueGlobalIndexConflict(ctx, table, globalIndexes, r.doc, gidxWS)
-					if uqErr != nil {
-						return driver.Result{}, nil, uqErr
-					}
-					if uqConflict {
-						continue
-					}
-				}
-			case distributedConflictTargetPrimaryKey:
-				_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
-				if readErr != nil {
-					return driver.Result{}, nil, wrapDistributedTxError(readErr)
-				}
-				if pkExists {
-					continue
-				}
-			case distributedConflictTargetUniqueIndex:
-				_, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
-				if uqErr != nil {
-					return driver.Result{}, nil, uqErr
-				}
-				if uqConflict {
-					continue
-				}
-				_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
-				if readErr != nil {
-					return driver.Result{}, nil, wrapDistributedTxError(readErr)
-				}
-				if pkExists {
-					return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
-				}
-			}
-			if len(globalIndexes) > 0 {
-				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, gidxWS); gErr != nil {
-					return driver.Result{}, nil, gErr
-				}
-			}
-			if putErr := s.putRow(ctx, constraints, r.groupID, r.key, r.doc); putErr != nil {
-				return driver.Result{}, nil, wrapDistributedTxError(putErr)
-			}
-			if hasOutgoingFKs {
-				fkCheckDocs = append(fkCheckDocs, r.doc)
-			}
-			if wantReturning {
-				returningDocs = append(returningDocs, r.doc)
-			}
-			queueAfter(r.doc, nil)
-			affected++
-		}
-	} else if insert.OnConflictUpdate != nil {
-		var exprExec *query.Exec
-		if dml != nil && dml.HasConflictUpdateExpressions() {
-			exprExec = &query.Exec{Options: query.ExecOptions{Clock: sqlClockFrom(ctx)}}
-			defer exprExec.Release()
-		}
-		touchedPKs := make(map[string]struct{}, len(preparedRows))
-		for _, r := range preparedRows {
-			var (
-				isConflict    bool
-				targetGroupID uint64
-				targetKey     []byte
-				targetPK      string
-				existingDoc   []byte
-			)
-			if conflictTarget.kind == distributedConflictTargetUniqueIndex {
-				existOrderedKey, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
-				if uqErr != nil {
-					return driver.Result{}, nil, uqErr
-				}
-				if uqHit {
-					existGroupID, _, routeErr := s.routeTableKey(snap, table, existOrderedKey)
-					if routeErr != nil {
-						return driver.Result{}, nil, routeErr
-					}
-					existKey, _, keyErr := encodeTableDistributedKey(table, existOrderedKey)
-					if keyErr != nil {
-						return driver.Result{}, nil, keyErr
-					}
-					existDoc, existFound, readErr := s.txn.Read(ctx, existGroupID, existKey)
-					if readErr != nil {
-						return driver.Result{}, nil, wrapDistributedTxError(readErr)
-					}
-					if existFound {
-						isConflict = true
-						targetGroupID = existGroupID
-						targetKey = existKey
-						targetPK = existPK
-						existingDoc = existDoc
-					}
-				}
-				if !isConflict {
-					_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
-					if readErr != nil {
-						return driver.Result{}, nil, wrapDistributedTxError(readErr)
-					}
-					if pkExists {
-						return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
-					}
-				}
-			} else {
-				existDoc, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
-				if readErr != nil {
-					return driver.Result{}, nil, wrapDistributedTxError(readErr)
-				}
-				if pkExists {
-					isConflict = true
-					targetGroupID = r.groupID
-					targetKey = r.key
-					targetPK = r.pk
-					existingDoc = existDoc
-				}
-			}
-
-			if isConflict {
-				if _, dup := touchedPKs[targetPK]; dup {
-					return driver.Result{}, nil, driver.ErrUpsertCardinality
-				}
-				updatedDoc, matched, matErr := materializeInteractiveConflictUpdate(
-					dml, exprExec, insert.OnConflictUpdate,
-					existingDoc, r.doc, args, maxDocBytes,
-					constraints, env,
-				)
-				if matErr != nil {
-					return driver.Result{}, nil, matErr
-				}
-				if !matched {
-					continue
-				}
-				_, updatedPK, pkErr := extractDistributedPrimaryKey(updatedDoc, pkPointers)
-				if pkErr != nil {
-					return driver.Result{}, nil, pkErr
-				}
-				if updatedPK != targetPK {
-					return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
-				}
-				if len(globalIndexes) > 0 {
-					updRow := stagedRowUpdate{
-						row: distributedCandidateRow{
-							groupID: targetGroupID,
-							key:     targetKey,
-							pk:      targetPK,
-							doc:     existingDoc,
-						},
-						newDoc: updatedDoc,
-					}
-					if gErr := s.stageGlobalIndexUpdates(ctx, table, globalIndexes, []stagedRowUpdate{updRow}); gErr != nil {
-						return driver.Result{}, nil, gErr
-					}
-				}
-				if putErr := s.putRow(ctx, constraints, targetGroupID, targetKey, updatedDoc); putErr != nil {
-					return driver.Result{}, nil, wrapDistributedTxError(putErr)
-				}
-				touchedPKs[targetPK] = struct{}{}
-				if hasOutgoingFKs {
-					fkCheckDocs = append(fkCheckDocs, updatedDoc)
-				}
-				if hasReferencingFKs {
-					parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: existingDoc, newDoc: updatedDoc})
-				}
-				if wantReturning {
-					returningDocs = append(returningDocs, updatedDoc)
-				}
-				queueAfter(updatedDoc, existingDoc)
-				affected++
-			} else {
-				if _, dup := touchedPKs[r.pk]; dup {
-					return driver.Result{}, nil, driver.ErrUpsertCardinality
-				}
-				if len(globalIndexes) > 0 {
-					if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, gidxWS); gErr != nil {
-						return driver.Result{}, nil, gErr
-					}
-				}
-				if putErr := s.putRow(ctx, constraints, r.groupID, r.key, r.doc); putErr != nil {
-					return driver.Result{}, nil, wrapDistributedTxError(putErr)
-				}
-				touchedPKs[r.pk] = struct{}{}
-				if hasOutgoingFKs {
-					fkCheckDocs = append(fkCheckDocs, r.doc)
-				}
-				if wantReturning {
-					returningDocs = append(returningDocs, r.doc)
-				}
-				queueAfter(r.doc, nil)
-				affected++
-			}
-		}
-	}
-
-	if len(fkCheckDocs) > 0 {
-		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, fkCheckDocs); err != nil {
-			return driver.Result{}, nil, err
-		}
-	}
-	if len(parentUpdates) > 0 {
-		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, parentUpdates, 0); err != nil {
-			return driver.Result{}, nil, err
-		}
-	}
-	if actions {
-		for i, doc := range docs[:affected] {
-			event := sqlast.TriggerInsert
-			old := preparedRows[i].doc
-			state := aggregate
-			if old != nil {
-				state = onConflict
-				event = sqlast.TriggerUpdate
-			}
-			if err := s.observeAfterTriggerImages(ctx, snap, constraints, doc, old, event, state); err != nil {
-				return driver.Result{}, nil, err
-			}
-		}
-	}
-	return driver.Result{RowsAffected: affected}, returningDocs, nil
+	return res, effects.docs, nil
 }
 
-type distributedConflictTargetKind uint8
-
-const (
-	distributedConflictTargetImplicit distributedConflictTargetKind = iota
-	distributedConflictTargetPrimaryKey
-	distributedConflictTargetUniqueIndex
-)
-
-type distributedConflictTarget struct {
-	kind          distributedConflictTargetKind
-	uniqueProgram GlobalIndexProgram
-}
-
+// resolveDistributedConflictTarget names the unique index an ON CONFLICT
+// target infers, "" for the primary key. Without a target, DO NOTHING takes
+// every unique index and DO UPDATE the primary key.
 func resolveDistributedConflictTarget(
 	table string,
 	pkPointers []string,
 	insert *sqlast.InsertStmt,
 	programs []GlobalIndexProgram,
-) (distributedConflictTarget, error) {
-	if insert == nil || !insert.HasConflictAction() {
-		return distributedConflictTarget{}, nil
+) (string, error) {
+	if !insert.HasConflictAction() {
+		return "", nil
 	}
 	targets := insert.ConflictTargets
 	if len(targets) == 0 && insert.ConflictTarget != nil {
 		targets = []*sqlast.PathExpr{insert.ConflictTarget}
 	}
 	if len(targets) == 0 {
-		return distributedConflictTarget{kind: distributedConflictTargetImplicit}, nil
+		if insert.OnConflictDoNothing {
+			return tableaccess.AnyIndex, nil
+		}
+		return "", nil
 	}
-	targetPtrs := make([]string, len(targets))
-	for i, path := range targets {
+	// A column may repeat: PostgreSQL infers from the set of columns.
+	pointers := make([]string, 0, len(targets))
+	for _, path := range targets {
 		if path == nil {
-			return distributedConflictTarget{}, sqlStateError{
+			return "", sqlStateError{
 				code: "42P10",
 				msg:  fmt.Sprintf("invalid ON CONFLICT target on table %q", table),
 			}
 		}
-		targetPtrs[i] = string(path.AppendPointer(nil))
+		if p := string(path.AppendPointer(nil)); !slices.Contains(pointers, p) {
+			pointers = append(pointers, p)
+		}
 	}
-	if len(targetPtrs) == len(pkPointers) && matchPointerSets(pkPointers, targetPtrs) {
-		return distributedConflictTarget{kind: distributedConflictTargetPrimaryKey}, nil
+	if matchPointerSets(pkPointers, pointers) {
+		return "", nil
 	}
 	for i := range programs {
-		prog := programs[i]
-		if prog.metadata.Flags&IndexUnique == 0 || int(prog.metadata.PathCount) != len(targetPtrs) {
-			continue
-		}
-		if matchPointerSets(prog.metadata.Paths[:prog.metadata.PathCount], targetPtrs) {
-			return distributedConflictTarget{
-				kind:          distributedConflictTargetUniqueIndex,
-				uniqueProgram: prog,
-			}, nil
+		m := &programs[i].metadata
+		if m.Flags&IndexUnique != 0 && matchPointerSets(m.Paths[:m.PathCount], pointers) {
+			return m.Name, nil
 		}
 	}
-	return distributedConflictTarget{}, sqlStateError{
+	return "", sqlStateError{
 		code: "42P10",
-		msg:  fmt.Sprintf("there is no unique or exclusion constraint matching the ON CONFLICT specification on table %q", table),
+		msg:  "there is no unique or exclusion constraint matching the ON CONFLICT specification",
 	}
 }
 
@@ -571,14 +307,7 @@ func matchPointerSets(a, b []string) bool {
 		return false
 	}
 	for _, x := range a {
-		found := false
-		for _, y := range b {
-			if x == y {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(b, x) {
 			return false
 		}
 	}

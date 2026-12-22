@@ -393,7 +393,7 @@ func TestPGWireGatewayCatalogEpochChangesWithViews(t *testing.T) {
 // an autocommit side effect would survive the ROLLBACK the client issues.
 func TestPGWireTransactionRefusesUnstageableStatementWithoutAutocommit(t *testing.T) {
 	statements := []string{
-		`INSERT INTO messages (id, n) SELECT id, n FROM messages ON CONFLICT (id) DO UPDATE SET n = 1`,
+		`INSERT INTO messages (id, n) VALUES ('a', 1) ON CONFLICT (id) DO UPDATE SET n = (SELECT 1)`,
 	}
 	for _, first := range []bool{true, false} {
 		for _, statement := range statements {

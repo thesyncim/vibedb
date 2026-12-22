@@ -42,6 +42,8 @@ type clusterTable struct {
 	slots    []int // request index -> group slot
 	nextPut  int   // the Get row the next put is expected to store
 	groups   []clusterGetGroup
+	active   int // groups in the batch
+	unread   int // keys of the batch that go to a shard
 	getCtx   context.Context
 	readSlot func(int) // t.readGroup, bound once so fan-out never allocates
 
@@ -60,6 +62,12 @@ type clusterTable struct {
 	indexes      []GlobalIndexProgram
 	indexScratch GlobalIndexWorkspace
 	claims       tableaccess.Claims
+
+	// What Holders found absent, so that Apply does not read it again.
+	absent        absentKeys   // primary keys
+	absentEntries []absentKeys // by index
+	entries       []indexEntry
+	claimed       []uint64 // hashes of the entries one Apply claims
 }
 
 // clusterGetGroup is one shard's share of a Get.
@@ -81,7 +89,7 @@ type clusterScan struct {
 }
 
 var (
-	_ tableaccess.Reader = (*clusterTable)(nil)
+	_ tableaccess.Prober = (*clusterTable)(nil)
 	_ tableaccess.Writer = (*clusterTable)(nil)
 )
 
@@ -119,6 +127,7 @@ func (t *clusterTable) reset(session *DistributedTxSession, snap *Snapshot, tabl
 	t.distribution = placement.Distribution
 	t.routed, t.shards = t.routed[:0], t.shards[:0]
 	t.rowEnds, t.nextPut = t.rowEnds[:0], 0
+	t.forget()
 	return nil
 }
 
@@ -131,6 +140,7 @@ func (t *clusterTable) release(maxBytes int) {
 	}
 	t.session, t.name, t.indexes = nil, "", nil
 	t.claims.Release(maxBytes)
+	t.releaseProbe(maxBytes)
 	clear(t.routed)
 	clear(t.shards)
 	t.routed, t.shards = t.routed[:0], t.shards[:0]
@@ -200,68 +210,105 @@ func (t *clusterTable) Get(ctx context.Context, keys [][]byte, dst *tableaccess.
 	if len(keys) == 0 {
 		return nil
 	}
-	for i := range t.groups {
-		g := &t.groups[i]
-		g.idx, g.keys = g.idx[:0], g.keys[:0]
-	}
-	active := 0
-	t.rowArena, t.rowEnds = t.rowArena[:0], t.rowEnds[:0]
-	t.slots, t.nextPut = t.slots[:0], 0
+	t.beginRead()
 	for _, key := range keys {
 		group, err := t.route(key)
 		if err != nil {
 			return err
 		}
-		slot := -1
-		for j := 0; j < active; j++ {
-			if t.groups[j].group == group {
-				slot = j
-				break
-			}
+		t.want(group, t.prefix, key, t.absent.take(key))
+	}
+	if err := t.read(ctx); err != nil {
+		return err
+	}
+	// Rows go back in request order.
+	for i := range keys {
+		var doc []byte
+		if doc, found[i] = t.row(i); found[i] {
+			dst.Append(keys[i], doc)
 		}
-		if slot < 0 {
-			if active == len(t.groups) {
-				t.groups = append(t.groups, clusterGetGroup{})
-			}
-			slot = active
-			t.groups[slot].group = group
-			active++
+	}
+	return nil
+}
+
+// beginRead starts a batch of point reads.
+func (t *clusterTable) beginRead() {
+	for i := range t.groups {
+		g := &t.groups[i]
+		g.idx, g.keys = g.idx[:0], g.keys[:0]
+	}
+	t.active, t.unread = 0, 0
+	t.rowArena, t.rowEnds = t.rowArena[:0], t.rowEnds[:0]
+	t.slots, t.nextPut = t.slots[:0], 0
+}
+
+// want adds the stored key prefix+key of a shard group to the batch. A key
+// known to be absent is not read.
+func (t *clusterTable) want(group uint64, prefix, key []byte, absent bool) {
+	slot := -1
+	for j := 0; j < t.active; j++ {
+		if t.groups[j].group == group {
+			slot = j
+			break
 		}
-		t.rowArena = append(append(t.rowArena, t.prefix...), key...)
-		t.rowEnds = append(t.rowEnds, len(t.rowArena))
-		t.slots = append(t.slots, slot)
+	}
+	if slot < 0 {
+		if t.active == len(t.groups) {
+			t.groups = append(t.groups, clusterGetGroup{})
+		}
+		slot = t.active
+		t.groups[slot].group = group
+		t.active++
+	}
+	t.rowArena = append(append(t.rowArena, prefix...), key...)
+	t.rowEnds = append(t.rowEnds, len(t.rowArena))
+	if absent {
+		slot = ^slot
+	} else {
+		t.unread++
+	}
+	t.slots = append(t.slots, slot)
+}
+
+// read reads the batch: one batched read per shard group, in parallel.
+func (t *clusterTable) read(ctx context.Context) error {
+	if t.unread == 0 {
+		return nil
 	}
 	// The arena is stable now: slice the stored keys out of it.
 	start := 0
 	for i, end := range t.rowEnds {
-		g := &t.groups[t.slots[i]]
-		g.idx = append(g.idx, i)
-		g.keys = append(g.keys, t.rowArena[start:end:end])
+		if slot := t.slots[i]; slot >= 0 {
+			g := &t.groups[slot]
+			g.idx = append(g.idx, i)
+			g.keys = append(g.keys, t.rowArena[start:end:end])
+		}
 		start = end
 	}
-	groups := t.groups[:active]
 	t.getCtx = ctx
-	if active == 1 {
+	if t.active == 1 {
 		t.readGroup(0)
 	} else {
-		distributedtxn.VisitParticipants(ctx, active, t.readSlot)
+		distributedtxn.VisitParticipants(ctx, t.active, t.readSlot)
 	}
 	t.getCtx = nil
-	for i := range groups {
-		if err := groups[i].err; err != nil {
+	for i := range t.groups[:t.active] {
+		if err := t.groups[i].err; err != nil {
 			return wrapDistributedTxError(err)
 		}
 	}
-	// Rows go back in request order.
-	for i := range keys {
-		g := &groups[t.slots[i]]
-		at := g.position(i)
-		found[i] = g.found[at]
-		if found[i] {
-			dst.Append(keys[i], g.docs[at])
-		}
-	}
 	return nil
+}
+
+// row returns what the batch read for its key i.
+func (t *clusterTable) row(i int) ([]byte, bool) {
+	slot := t.slots[i]
+	if slot < 0 {
+		return nil, false
+	}
+	g := &t.groups[slot]
+	at := g.position(i)
+	return g.docs[at], g.found[at]
 }
 
 // readGroup issues group slot i's one batched read.
@@ -466,8 +513,11 @@ func stopped(err error) error {
 }
 
 // Apply stages the changes. Every new key is read in one parallel round trip
-// before the first write.
+// before the first write, and so are the unique index entries of new rows.
 func (t *clusterTable) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
+	if err := t.readNewEntries(ctx, c); err != nil {
+		return 0, err
+	}
 	if err := t.claims.Read(ctx, t, c); err != nil {
 		return 0, err
 	}
@@ -496,7 +546,7 @@ func (t *clusterTable) apply(ctx context.Context, c *tableaccess.Changes, i int)
 		var err error
 		switch kind {
 		case tableaccess.Insert:
-			err = t.session.stageGlobalIndexInsert(ctx, t.name, t.indexes, doc, &t.indexScratch)
+			err = t.session.stageGlobalIndexInsert(ctx, t.name, t.indexes, doc, &t.indexScratch, t.absentEntries)
 		case tableaccess.Delete:
 			err = t.session.stageGlobalIndexDelete(ctx, t.name, t.indexes, old, &t.indexScratch)
 		default:
@@ -515,11 +565,6 @@ func (t *clusterTable) apply(ctx context.Context, c *tableaccess.Changes, i int)
 		}
 	}
 	return t.put(ctx, key, doc)
-}
-
-// Touched is not implemented yet.
-func (t *clusterTable) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
-	return tableaccess.ErrUnsupported
 }
 
 // put stages one row. An INSERT stores the keys it just looked up, in the
@@ -545,7 +590,11 @@ func (t *clusterTable) locate(key []byte) (uint64, []byte, error) {
 		}
 		if stored := t.rowArena[start:t.rowEnds[i]]; bytes.Equal(stored[len(t.prefix):], key) {
 			t.nextPut++
-			return t.groups[t.slots[i]].group, stored, nil
+			slot := t.slots[i]
+			if slot < 0 {
+				slot = ^slot
+			}
+			return t.groups[slot].group, stored, nil
 		}
 		t.nextPut = len(t.rowEnds)
 	}
@@ -617,12 +666,14 @@ func (x *clusterTxn) Mark(ctx context.Context) (tableaccess.Mark, error) {
 	if x.done {
 		return tableaccess.Mark{}, tableaccess.ErrTxnDone
 	}
+	x.forget()
 	x.marks++
 	mark := tableaccess.Mark{At: x.marks}
 	return mark, wrapDistributedTxError(x.session.txn.Savepoint(ctx, markName(mark.At)))
 }
 
 func (x *clusterTxn) RollbackTo(ctx context.Context, mark tableaccess.Mark) error {
+	x.forget()
 	return wrapDistributedTxError(x.session.txn.RollbackTo(ctx, markName(mark.At)))
 }
 

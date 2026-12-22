@@ -273,7 +273,8 @@ stages mutations and checks constraints before commit.
 | Operation | Plan for |
 | --- | --- |
 | `INSERT ... VALUES` | `ON CONFLICT DO NOTHING`, `DO UPDATE` and `RETURNING` |
-| `INSERT ... SELECT` | `DO NOTHING` is supported. `DO UPDATE` returns `0A000`. |
+| `INSERT ... SELECT` | `ON CONFLICT` as for `VALUES`. The gateway holds the selected rows in memory. |
+| `DO UPDATE` that changes the primary key | The row moves, across shards if needed. |
 | `UPDATE`, `DELETE`, `MERGE` | The gateway also maintains global indexes. [Mutation tests](../../gateway/replicated_sql_dml_test.go) cover ordering and limits. |
 | Row locks | `NOWAIT` fails immediately. `SKIP LOCKED` omits locked rows. |
 | `COPY FROM STDIN` | One atomic autocommit import of any row count, within the transaction bounds below. |
