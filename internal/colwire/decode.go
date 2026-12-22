@@ -91,6 +91,9 @@ type Decoder struct {
 	text  []byte
 	kind  []query.Cell
 	dict  []query.Cell
+
+	symbolVals [256]uint64
+	symbolLens [256]uint8
 }
 
 // View is one decoded column. Values of each kind are dense in row order
@@ -462,6 +465,8 @@ func (d *Decoder) readSection(r *reader, size int) []byte {
 		}
 		d.arena = d.arena[:start+got]
 		return d.arena[start : start+got : start+got]
+	case sectionSymbols:
+		return d.readSymbols(r, size)
 	default:
 		r.bad = true
 		return nil
@@ -538,6 +543,8 @@ func (d *Decoder) readStrings(r *reader, s *Strings, n int) error {
 		return nil
 	case strTemplate:
 		return d.readTemplate(r, s, n)
+	case strNumber:
+		return d.readNumbers(r, s, n)
 	default:
 		return ErrCorrupt
 	}

@@ -30,6 +30,8 @@
 //	                    laid out as plain, vector of codes
 //	          template: u8 length, template bytes, u8 chunk count, then per
 //	                    chunk u8 digit count and vector of chunk values
+//	          number:   u8 length, prefix bytes, u8 length, suffix bytes,
+//	                    vector of the numbers between them
 //	spelled = vector of lengths, section of JSON spellings (values the
 //	          typed sets cannot hold exactly)
 //	json    = node of shredded object/array values (see appendNode), or
@@ -39,8 +41,10 @@
 //	          delta (varint first, varint min step, u8 width, packed steps),
 //	          or RLE (uvarint runs, plain vector of values, plain vector of
 //	          run lengths minus one)
-//	section = u8 mode (0 stored, 1 LZ4), [uvarint compressed length], bytes;
-//	          the uncompressed length follows from the vectors before it
+//	section = u8 mode, then the bytes (mode 0 stored), uvarint compressed
+//	          length and an LZ4 block (1), or a symbol table and codes (2, see
+//	          symbols.go); the uncompressed length follows from the vectors
+//	          before it
 //
 // Plain strings keep one quote between neighbours, so every string's exact
 // JSON spelling, quotes included, is a view of the received buffer. Template
@@ -79,9 +83,11 @@ const (
 	strPlain    = 0
 	strDict     = 1
 	strTemplate = 2
+	strNumber   = 3
 
-	sectionStored = 0
-	sectionLZ4    = 1
+	sectionStored  = 0
+	sectionLZ4     = 1
+	sectionSymbols = 2
 
 	// maxDecimalDigits keeps every decimal mantissa below 2^53, where
 	// mantissa/10^scale is the correctly rounded float64 of its spelling.
@@ -224,6 +230,8 @@ type Encoder struct {
 	marks        []nodeMark
 	invested     int // catalog bytes the reader keeps from this column
 	jsonBuf      []byte
+	numbers      numberStrings
+	symbols      symbolCoder
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
@@ -580,17 +588,29 @@ func (e *Encoder) ints64(n int) []int64 {
 }
 
 func (e *Encoder) appendSection(dst, data []byte) []byte {
+	at := len(dst)
+	coded := false
+	if len(data) >= minSymbolSection {
+		dst, coded = e.appendSymbols(dst, data)
+	}
 	if e.opts.LZ4 && len(data) >= lz4MinSection {
 		need := lz4.CompressBlockBound(len(data))
 		if cap(e.lz4Buf) < need {
 			e.lz4Buf = make([]byte, need)
 		}
+		limit := len(data) - len(data)/8
+		if coded {
+			limit = len(dst) - at - 1 - binary.MaxVarintLen64
+		}
 		n, err := e.lz4.CompressBlock(data, e.lz4Buf[:need])
-		if err == nil && n > 0 && n <= len(data)-len(data)/8 {
-			dst = append(dst, sectionLZ4)
+		if err == nil && n > 0 && n <= limit {
+			dst = append(dst[:at], sectionLZ4)
 			dst = binary.AppendUvarint(dst, uint64(n))
 			return append(dst, e.lz4Buf[:n]...)
 		}
+	}
+	if coded {
+		return dst
 	}
 	dst = append(dst, sectionStored)
 	return append(dst, data...)
@@ -616,6 +636,11 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 			best, mode = size, strTemplate
 		}
 	}
+	if mode == strPlain && count >= 8 {
+		if size, ok := e.buildNumbers(b); ok && size < best {
+			best, mode = size, strNumber
+		}
+	}
 	dictSize, dictOK := e.buildDict(b, best)
 	if dictOK && dictSize < best {
 		mode = strDict
@@ -624,6 +649,8 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 	switch mode {
 	case strTemplate:
 		return e.appendTemplate(dst, b)
+	case strNumber:
+		return e.appendNumbers(dst, b)
 	case strDict:
 		dst = append(dst, strDict)
 		dst = binary.AppendUvarint(dst, uint64(len(e.dictLens)))

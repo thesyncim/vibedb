@@ -139,11 +139,11 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 	size := len(dst) - at - e.invested
 	text := len(t.data) + 2
 	if size < text {
-		if !e.opts.LZ4 || size*8 < text {
+		if size*8 < text {
 			t.backoff = 0
 			return dst
 		}
-		// Shredded sections are compressed too; compare like with like.
+		// Sections compress in both forms; compare like with like.
 		e.jsonBuf = e.appendJSONText(e.jsonBuf[:0], t)
 		if size < len(e.jsonBuf) {
 			t.backoff = 0

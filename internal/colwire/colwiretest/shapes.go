@@ -5,6 +5,7 @@ package colwiretest
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand"
 	"strconv"
 	"time"
@@ -45,6 +46,21 @@ var (
 		"hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar"}
 	baseTime = time.Date(2024, 3, 1, 9, 0, 0, 0, time.UTC)
 )
+
+var vocabulary = func() []string {
+	rng := rand.New(rand.NewSource(77))
+	const heads, tails = "bcdfghjklmnprstvw", "aeiou"
+	out := make([]string, 5000)
+	for i := range out {
+		for range 1 + rng.Intn(4) {
+			out[i] += string(heads[rng.Intn(len(heads))]) + string(tails[rng.Intn(len(tails))])
+			if rng.Intn(3) == 0 {
+				out[i] += string("nrstl"[rng.Intn(5)])
+			}
+		}
+	}
+	return out
+}()
 
 // Quote spells s as a JSON string without escapes.
 func Quote(s string) string { return `"` + s + `"` }
@@ -128,6 +144,36 @@ var Shapes = []Shape{
 			rng.Intn(100_000), 1+rng.Intn(9), cents(rng), words[rng.Intn(len(words))],
 			words[rng.Intn(len(words))], words[rng.Intn(len(words))], rng.Intn(10_000))
 		return []string{strconv.Itoa(row), doc, Quote(countries[rng.Intn(len(countries))])}
+	}},
+	// Numbers as applications store them: a sequential id, a skewed reference,
+	// a clock in milliseconds, small counts, a duration and an amount.
+	{Name: "events7", Cols: 7, Kinds: []string{"int", "int", "int", "int", "int", "int", "decimal2"}, Gen: func(rng *rand.Rand, row int) []string {
+		return []string{
+			strconv.Itoa(48_210_000 + row),
+			strconv.Itoa(1 + int(math.Exp(rng.Float64()*math.Log(50_000)))),
+			strconv.FormatInt(baseTime.UnixMilli()+int64(row)*250+int64(rng.Intn(250)), 10),
+			strconv.Itoa(1 + rng.Intn(4)),
+			strconv.Itoa(rng.Intn(10) * rng.Intn(3)),
+			strconv.Itoa(20 + int(rng.ExpFloat64()*80)),
+			cents(rng),
+		}
+	}},
+	// Text that repeats little: comments over a skewed vocabulary of 5,000
+	// made-up words, page addresses, and random identifiers.
+	{Name: "text3", Cols: 3, Kinds: []string{"text", "text", "text"}, Gen: func(rng *rand.Rand, row int) []string {
+		comment := ""
+		for i := range 4 + rng.Intn(20) {
+			if i > 0 {
+				comment += " "
+			}
+			comment += vocabulary[int(math.Exp(rng.Float64()*math.Log(float64(len(vocabulary)))))-1]
+		}
+		return []string{
+			Quote(comment),
+			Quote(fmt.Sprintf("https://shop.example.com/%s/%s-%d?ref=%s", vocabulary[rng.Intn(40)],
+				vocabulary[rng.Intn(len(vocabulary))], rng.Intn(1_000_000), vocabulary[rng.Intn(12)])),
+			Quote(fmt.Sprintf("%016x%016x", rng.Uint64(), rng.Uint64())),
+		}
 	}},
 }
 
