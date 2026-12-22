@@ -154,6 +154,7 @@ var engineParityComputedWriteScript = []engineParityStatement{
 
 var engineParityScenarios = []engineParityScenario{
 	engineParityTypedLiterals(),
+	engineParityIntervalJSONB(),
 	{
 		name: "computed_writes",
 		schema: []string{

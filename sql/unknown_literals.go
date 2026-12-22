@@ -353,6 +353,11 @@ func (b *literalBinder) selectStmt(s *SelectStmt, base int) {
 		}
 		if ref.On != nil {
 			b.predicate(s, ref.On.Expr, base)
+			for _, key := range ref.On.Keys {
+				if ref.On.Using && key.Left != nil && key.Right != nil {
+					b.comparablePaths(key.Left.Type, "=", key.Right.Type)
+				}
+			}
 		}
 	}
 	b.predicate(s, s.Where, base)
@@ -584,6 +589,9 @@ func (b *literalBinder) scalar(e *ScalarExpr, base int) {
 		case ScalarNullIf, ScalarDistinct, ScalarNotDistinct:
 			b.compareScalars(e.Left, "=", e.Right, base)
 		case ScalarCoalesce, ScalarGreatest, ScalarLeast:
+			if e.Op != ScalarCoalesce {
+				b.refused(left, "<", right)
+			}
 			if left == SQLTypeUnknown {
 				b.arms(e.Left, e.Op, right, base)
 			} else if right == SQLTypeUnknown {
@@ -626,6 +634,7 @@ func (b *literalBinder) arms(e *ScalarExpr, op ScalarOp, t SQLType, base int) {
 func (b *literalBinder) compareScalars(l *ScalarExpr, op string, r *ScalarExpr, base int) {
 	left, right := b.scalarType(l, base), b.scalarType(r, base)
 	switch {
+	case isNullLiteral(l) || isNullLiteral(r) || b.refused(left, op, right):
 	case left == SQLTypeUnknown:
 		b.literal(l, right, base)
 	case right == SQLTypeUnknown:
@@ -638,10 +647,11 @@ func (b *literalBinder) compareScalars(l *ScalarExpr, op string, r *ScalarExpr, 
 }
 
 func (b *literalBinder) compareOperand(left SQLType, op string, v *Operand, base int) {
-	if left == SQLTypeUnknown {
+	right := b.operandType(v, base)
+	if v.Kind == OperandNull || b.refused(left, op, right) || left == SQLTypeUnknown {
 		return
 	}
-	if right := b.operandType(v, base); right != SQLTypeUnknown {
+	if right != SQLTypeUnknown {
 		b.comparable(left, op, right)
 		return
 	}
@@ -656,7 +666,7 @@ func (b *literalBinder) literal(e *ScalarExpr, t SQLType, base int) {
 
 // operand gives an unknown literal or parameter type t.
 func (b *literalBinder) operand(v *Operand, t SQLType, base int) {
-	if b.err != nil || t == SQLTypeUnknown {
+	if b.err != nil || t == SQLTypeUnknown || t == SQLTypeJSON || t == SQLTypeJSONB {
 		return
 	}
 	switch v.Kind {
@@ -817,7 +827,7 @@ func (b *literalBinder) funcType(e *ScalarExpr, base int) SQLType {
 // comparable records the first comparison of two typed operands PostgreSQL
 // has no operator for.
 func (b *literalBinder) comparable(left SQLType, op string, right SQLType) {
-	if b.err == nil && left != SQLTypeUnknown && right != SQLTypeUnknown && comparisonFamily(left) != comparisonFamily(right) {
+	if !b.refused(left, op, right) && left != SQLTypeUnknown && right != SQLTypeUnknown && comparisonFamily(left) != comparisonFamily(right) {
 		b.err = NewUnpositionedUndefinedComparisonOperatorError(left.String(), op, right.String())
 	}
 }
@@ -834,6 +844,42 @@ func (b *literalBinder) comparablePaths(left SQLType, op string, right SQLType) 
 	if kind(left) == kind(right) {
 		b.comparable(left, op, right)
 	}
+}
+
+// refused reports whether the pass has failed, after recording a comparison
+// whose stored spellings do not order or equate as PostgreSQL's values do:
+// '1 day' equals '24:00:00', and a jsonb object equals one with its keys
+// reordered. json has no comparison operators at all.
+func (b *literalBinder) refused(left SQLType, op string, right SQLType) bool {
+	if b.err != nil {
+		return true
+	}
+	if left != SQLTypeUnknown && right != SQLTypeUnknown && comparisonFamily(left) != comparisonFamily(right) {
+		return false // no such operator, which comparable reports
+	}
+	for _, t := range [...]SQLType{left, right} {
+		why := ""
+		switch {
+		case t == SQLTypeJSON:
+			b.err = NewUnpositionedUndefinedComparisonOperatorError(left.String(), op, right.String())
+			return true
+		case t == SQLTypeJSONB:
+			why = "equal documents can be stored with different spellings; compare one field with ->> or test containment with @>"
+		case t == SQLTypeInterval:
+			why = "equal intervals such as '1 day' and '24:00:00' are stored with different spellings"
+		case t == SQLTypeTimeTZ && op != "=" && op != "<>":
+			why = "stored values do not sort by the instant they name"
+		default:
+			continue
+		}
+		b.err = NewFeatureNotSupportedError("", 0, "comparing "+t.String()+" values with "+op+" is not supported: "+why)
+		return true
+	}
+	return false
+}
+
+func isNullLiteral(e *ScalarExpr) bool {
+	return e != nil && e.Kind == ScalarLiteral && e.Value.Kind == OperandNull
 }
 
 // comparisonFamily groups the types PostgreSQL compares with one another.
