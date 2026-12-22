@@ -417,7 +417,7 @@ func checkTransactionUnique(ctx context.Context, state *txTable, changes []stage
 	if err != nil {
 		return err
 	}
-	base := uniqueBase{table: state.incarnation, writes: &state.writes, maxKeyBytes: state.limits.MaxKeyBytes}
+	base := uniqueBase{table: state.incarnation, writes: &state.writes, metas: state.uniqueIndexes, maxKeyBytes: state.limits.MaxKeyBytes}
 	if !state.truncated {
 		base.snapshot = state.snapshot
 	}

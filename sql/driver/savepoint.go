@@ -14,10 +14,24 @@ type savepointTableMark struct {
 	stagedBytes int
 	// undo records the first post-mark overwrite of each key that already
 	// existed in the overlay at the mark. Keys appended after the mark are
-	// discarded by truncating order; they need no undo entry. A cloned
-	// *txMutation restores the prior overlay value; ROLLBACK TO does not lower
-	// high-water admission accounting.
-	undo map[string]*txMutation
+	// discarded by truncating order; they need no undo entry. ROLLBACK TO does
+	// not lower high-water admission accounting.
+	undo map[string]txMutation
+	// images holds the documents of undo.
+	images []byte
+}
+
+// reset readies a mark for reuse, keeping small buffers.
+func (m *savepointTableMark) reset(orderLen, stagedBytes int) {
+	kept := savepointTableMark{orderLen: orderLen, stagedBytes: stagedBytes}
+	if len(m.undo) <= 1024 {
+		clear(m.undo)
+		kept.undo = m.undo
+	}
+	if cap(m.images) <= maxRetainedAccessBytes {
+		kept.images = m.images[:0]
+	}
+	*m = kept
 }
 
 // Cache marks only for a shallow, narrow transaction. Nested savepoints
@@ -34,7 +48,7 @@ func (f *savepointFrame) markTable(name string, orderLen, stagedBytes int) {
 	} else {
 		mark = new(savepointTableMark)
 	}
-	*mark = savepointTableMark{orderLen: orderLen, stagedBytes: stagedBytes}
+	mark.reset(orderLen, stagedBytes)
 	f.tables[name] = mark
 }
 
@@ -94,7 +108,6 @@ func (t *tx) pushMark(name string) {
 		frame.scratch = t.markSpare[depth]
 		frame.tables = frame.scratch.tables
 		clear(frame.tables)
-		clear(frame.scratch.marks[:])
 	} else {
 		frame.tables = make(map[string]*savepointTableMark, len(t.tables))
 	}
@@ -164,7 +177,7 @@ func (t *tx) rollbackToSavepoint(name string) error {
 			restored.tables[tableName] = &savepointTableMark{
 				orderLen:    state.writes.count(),
 				stagedBytes: state.stagedBytes,
-				undo:        make(map[string]*txMutation),
+				undo:        make(map[string]txMutation),
 			}
 		}
 		restored.ddlBackup = t.captureDDLSavepoint()
@@ -213,11 +226,11 @@ func (t *tx) restoreMark(index int) error {
 	// Re-seed empty undo logs so subsequent mutations after ROLLBACK TO are
 	// captured against the restored mark.
 	for tableName, mark := range frame.tables {
-		clear(mark.undo)
+		orderLen, stagedBytes := mark.orderLen, mark.stagedBytes
 		if state := t.tables[tableName]; state != nil {
-			mark.orderLen = state.writes.count()
-			mark.stagedBytes = state.stagedBytes
+			orderLen, stagedBytes = state.writes.count(), state.stagedBytes
 		}
+		mark.reset(orderLen, stagedBytes)
 	}
 	return nil
 }
@@ -245,13 +258,23 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, entry *txMutat
 			continue
 		}
 		if mark.undo == nil {
-			mark.undo = make(map[string]*txMutation)
+			mark.undo = make(map[string]txMutation)
 		}
 		if _, seen := mark.undo[key]; seen {
 			continue
 		}
-		// INSERT keys can point into reusable statement scratch.
-		mark.undo[state.ownMutationKey(key)] = cloneTxMutation(entry)
+		// The caller's key can point into reusable statement scratch.
+		owned := ""
+		if state.writes.spill == nil {
+			owned = state.writes.order[entry.at]
+		} else {
+			owned = state.ownMutationKey(key)
+		}
+		previous := *entry
+		start := len(mark.images)
+		mark.images = append(mark.images, entry.document()...)
+		previous.bytes = mark.images[start:len(mark.images):len(mark.images)]
+		mark.undo[owned] = previous
 	}
 }
 
@@ -263,16 +286,13 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 		return err
 	}
 	for key, previous := range mark.undo {
-		if previous == nil {
-			continue
-		}
 		if spill := state.writes.spill; spill != nil {
 			current, exists := spill.get(key)
 			if !exists {
 				continue
 			}
-			state.writes.delta += rowDelta(*previous) - rowDelta(current)
-			if err := spill.restore(key, *previous); err != nil {
+			state.writes.delta += rowDelta(previous) - rowDelta(current)
+			if err := spill.restore(key, previous); err != nil {
 				return err
 			}
 			continue
