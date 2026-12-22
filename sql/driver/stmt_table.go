@@ -1166,7 +1166,13 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		key, document = t.rows.insert(key, document)
 		a.undo = append(a.undo, memoryUndo{key: key})
 	} else {
-		key, document = t.rows.put(key, document)
+		if t.rows.columns == nil {
+			t.rows.replace(row, document, false)
+			r := t.rows.order[row]
+			key, document = t.rows.key(r), t.rows.value(r)
+		} else {
+			key, document = t.rows.put(key, document)
+		}
 		a.undo = append(a.undo, memoryUndo{key: key, old: old})
 	}
 	if directory != nil {

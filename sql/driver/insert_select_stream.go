@@ -148,7 +148,7 @@ func (t *tx) insertSelectStreamable(
 		return false
 	}
 	if insert.OnConflictUpdate != nil {
-		if assignsKey(insert.OnConflictUpdate, meta) {
+		if conflictAssignsKey(insert.OnConflictUpdate, meta) {
 			return false
 		}
 		// An update of referenced columns cascades to child rows.
@@ -162,8 +162,8 @@ func (t *tx) insertSelectStreamable(
 	return prepared.insertSource.statement != nil
 }
 
-// assignsKey reports whether DO UPDATE may give a row another primary key.
-func assignsKey(action *sqlast.InsertConflictUpdate, meta *tableMeta) bool {
+// conflictAssignsKey reports whether DO UPDATE may give a row another primary key.
+func conflictAssignsKey(action *sqlast.InsertConflictUpdate, meta *tableMeta) bool {
 	if isSyntheticRowID(meta.PrimaryKey) {
 		return false
 	}

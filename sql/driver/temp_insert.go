@@ -27,7 +27,8 @@ func (c *conn) execInsertTemp(
 	}
 	// Name resolution and conflict-action checks precede every trigger, as
 	// PostgreSQL resolves them while planning.
-	if _, err := conflictArbiter(tree, tbl.meta); err != nil {
+	arbiter, err := conflictArbiter(tree, tbl.meta)
+	if err != nil {
 		return nil, err
 	}
 	if err := validateConflictAction(s.mutation, tbl.name, tbl.meta, args); err != nil {
@@ -70,9 +71,12 @@ func (c *conn) execInsertTemp(
 		if tbl, _, _ = c.temps.lookup(tree.Table); tbl == nil {
 			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 		}
+		if arbiter, err = conflictArbiter(tree, tbl.meta); err != nil {
+			return nil, err
+		}
 	}
 
-	if !actions && c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
+	if !actions && !tree.HasConflictAction() && c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
 		if ok, err := s.insertColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -89,7 +93,7 @@ func (c *conn) execInsertTemp(
 			return nil, err
 		}
 	}
-	affected, err := c.insertRowsMemory(ctx, s, tbl, args, selected, &triggers, returning, returned)
+	affected, err := c.insertRowsMemory(ctx, s, tbl, args, selected, actions, arbiter, &triggers, returning, returned)
 	if err != nil {
 		return nil, err
 	}

@@ -23,14 +23,17 @@ const insertBatchRows = 256
 // for them and the steps that follow. A connection keeps it between
 // statements.
 type insertWork struct {
-	write     dml.Write
-	values    valuesInsert
-	placement *placementBinding
-	route     insertPreflightState
-	row       int
-	batch     int      // rows to a batch
-	cancels   bool     // the statement's context can be canceled
-	selected  [][]byte // the query's rows, in place of VALUES
+	write      dml.Write
+	values     valuesInsert
+	placement  *placementBinding
+	route      insertPreflightState
+	row        int
+	batch      int  // rows to a batch
+	cancels    bool // the statement's context can be canceled
+	encode     bool // Each encodes rows directly into its batch (ON CONFLICT)
+	hasArbiter bool // arbiter was already resolved by the caller
+	arbiter    string
+	selected   [][]byte // the query's rows, in place of VALUES
 
 	upsert   dml.Upsert
 	conflict conflictUpdate
@@ -56,7 +59,7 @@ func (w *insertWork) begin(ctx context.Context, placement *placementBinding, bat
 
 // end drops what the statement lent and keeps the buffers.
 func (w *insertWork) end() {
-	w.values, w.placement, w.selected = valuesInsert{}, nil, nil
+	w.values, w.placement, w.selected, w.encode, w.hasArbiter, w.arbiter = valuesInsert{}, nil, nil, false, false, ""
 	if w.upsert.Rows != nil {
 		w.upsert.Release(maxRetainedAccessBytes)
 		w.conflict = conflictUpdate{}
@@ -71,11 +74,65 @@ func (w *insertWork) end() {
 // Each implements dml.Source. It only counts the rows of VALUES or the query:
 // Apply encodes each one, because an expression in it may draw from the
 // sequence that the row's defaults draw from next.
-func (w *insertWork) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
+func (w *insertWork) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+	if w.encode {
+		return w.encodeEach(ctx, c, emit)
+	}
 	for range len(w.values.insert.Rows) + len(w.selected) {
 		if c.Insert(nil, nil); c.Len() == w.batch {
 			if err := emit(); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+// encodeEach encodes rows directly into c in batches of w.batch, avoiding an
+// intermediate placeholder batch when Upsert runs without separate Rules.
+func (w *insertWork) encodeEach(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+	f := &w.values
+	if f.keys != nil {
+		*f.keys = (*f.keys)[:0]
+	}
+	if f.documents != nil {
+		*f.documents = (*f.documents)[:0]
+	}
+	total := len(f.insert.Rows) + len(w.selected)
+	for range total {
+		if w.cancels {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		f.rows.refused = false
+		document, key, err := w.next()
+		if err == nil && w.placement != nil {
+			err = w.route.add(w.placement, document, w.row)
+		}
+		if err != nil {
+			if !f.rows.refused {
+				c.Reset()
+				return err
+			}
+			if c.Len() != 0 {
+				if first := emit(); first != nil {
+					return first
+				}
+			}
+			return err
+		}
+		c.Insert(byteview.Bytes(key), document)
+		w.row++
+		if c.Len() == w.batch {
+			if err := emit(); err != nil {
+				return err
+			}
+			if f.keys != nil {
+				*f.keys = (*f.keys)[:0]
+			}
+			if f.documents != nil {
+				*f.documents = (*f.documents)[:0]
 			}
 		}
 	}
@@ -398,7 +455,7 @@ type memoryInsert struct {
 // insertRowsMemory runs INSERT into a memory or temporary table. selected
 // holds the rows of its query, if it has one. The caller fires BEFORE
 // STATEMENT triggers and owns the savepoint of a statement with triggers.
-func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args []any, selected [][]byte, triggers *dmlTriggers, returning *query.Statement, returned *query.Cursor) (int64, error) {
+func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args []any, selected [][]byte, actions bool, arbiter string, triggers *dmlTriggers, returning *query.Statement, returned *query.Cursor) (int64, error) {
 	if returning != nil && returned == nil {
 		return 0, errors.New("vibedb: internal RETURNING cursor is nil")
 	}
@@ -417,6 +474,7 @@ func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args
 	v.rawValidated = c.argsRawValidated
 	v.documents, v.keys, v.memory = &c.flatInsertBuf, &m.keys, t
 	w.selected = selected
+	w.hasArbiter, w.arbiter = true, arbiter
 	if len(tree.Rows)+len(selected) == 1 {
 		// Rows of one batch cannot share a trigger's output buffer.
 		w.values.rows.image = &c.triggerScratch
@@ -435,7 +493,7 @@ func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args
 		}
 		c.memoryInsert = m
 	}()
-	source, rules, err := w.source(c, access, access, limits, hasTriggerActions(t.meta))
+	source, rules, err := w.source(c, access, access, limits, actions)
 	if err != nil {
 		return 0, err
 	}

@@ -61,6 +61,8 @@ type Upsert struct {
 	in, ready tableaccess.Changes
 	keys      [][]byte // the batch's rows
 	docs      [][]byte
+	oneKey    [1][]byte // avoids clearing keys/docs on single-row batches
+	oneDoc    [1][]byte
 	batch     lookup // every row of the batch
 	again     lookup // one row, after earlier rows were written
 	arena     []byte // updated rows
@@ -94,16 +96,19 @@ func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 	}
 	u.ctx, u.to, u.emit, u.wrote = ctx, c, emit, false
 	err := u.Rows.Each(ctx, &u.in, u.propose)
-	if err == nil {
+	if err == nil && u.in.Len() != 0 {
 		err = u.take()
 	}
 	u.ctx, u.to, u.emit, u.wrote = nil, nil, nil, false
 	u.in.Reset()
-	u.ready.Reset()
+	if u.Rules != nil {
+		u.ready.Reset()
+	}
 	u.batch.reset()
 	u.again.reset()
 	clear(u.keys)
 	clear(u.docs)
+	u.oneKey[0], u.oneDoc[0] = nil, nil
 	return err
 }
 
@@ -136,13 +141,20 @@ func (u *Upsert) decide(rows *tableaccess.Changes) error {
 	if n == 0 {
 		return nil
 	}
-	u.keys, u.docs = u.keys[:0], u.docs[:0]
-	for i := range n {
-		key, doc := rows.New(i)
-		u.keys, u.docs = append(u.keys, key), append(u.docs, doc)
-	}
-	if err := u.look(&u.batch, u.keys, u.docs); err != nil {
-		return err
+	if n == 1 {
+		u.oneKey[0], u.oneDoc[0] = rows.New(0)
+		if err := u.look(&u.batch, u.oneKey[:], u.oneDoc[:]); err != nil {
+			return err
+		}
+	} else {
+		u.keys, u.docs = u.keys[:0], u.docs[:0]
+		for i := range n {
+			key, doc := rows.New(i)
+			u.keys, u.docs = append(u.keys, key), append(u.docs, doc)
+		}
+		if err := u.look(&u.batch, u.keys, u.docs); err != nil {
+			return err
+		}
 	}
 	u.arena = u.arena[:0]
 	u.changed.reset()

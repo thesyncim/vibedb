@@ -63,17 +63,21 @@ func (w *insertWork) source(c *conn, table tableaccess.Prober, writer tableacces
 		return w, w, nil
 	}
 	meta := w.values.rows.meta
-	arbiter, err := conflictArbiter(insert, meta)
-	if err != nil {
-		return nil, nil, err
+	arbiter := w.arbiter
+	if !w.hasArbiter {
+		var err error
+		if arbiter, err = conflictArbiter(insert, meta); err != nil {
+			return nil, nil, err
+		}
 	}
 	u := &w.upsert
-	u.Rows, u.Rules, u.Table, u.Writer, u.Arbiter, u.Action = w, w, table, writer, arbiter, nil
+	u.Rows, u.Rules, u.Table, u.Writer, u.Arbiter, u.Action = w, nil, table, writer, arbiter, nil
+	w.encode = true
 	if set := insert.OnConflictUpdate; set != nil {
 		w.conflict = conflictUpdate{c: c, work: w, maxBytes: limits.MaxDocumentBytes, rowActions: rowActions}
 		u.Action, u.Keeps = &w.conflict, false
 		if !rowActions {
-			w.conflict.keepsKey = !assignsKey(set, meta)
+			w.conflict.keepsKey = !conflictAssignsKey(set, meta)
 			if arbiter != "" && arbiter != tableaccess.AnyIndex {
 				for i := range meta.Indexes {
 					if index := &meta.Indexes[i]; index.Name == arbiter {
