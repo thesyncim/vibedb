@@ -137,6 +137,7 @@ type discardColumns struct{}
 
 func (discardColumns) AppendBlocks(int, []storeio.ColumnBlock, []int) error { return nil }
 func (discardColumns) AppendSpellings([][]byte, []int) error                { return nil }
+func (discardColumns) SplitShapes() bool                                    { return false }
 
 // BenchmarkScanToWire is the shard's whole cost of a passthrough read, from
 // stored leaves to reply bytes, in process CPU time per row: a complete scan

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"slices"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -337,6 +338,9 @@ func (e *Encoder) appendBlock(col, rows int, block *storeio.ColumnBlock) {
 			e.appendBlockRows(col, rows, block)
 			return
 		}
+	case storeio.ColumnBlockShape:
+		e.appendShapeBlock(b, rows, block)
+		return
 	default:
 		e.appendBlockRows(col, rows, block)
 		return
@@ -350,22 +354,38 @@ func (e *Encoder) appendBlock(col, rows int, block *storeio.ColumnBlock) {
 // dictionary once and the rows by code. It declines when one of them is not
 // a plain string.
 func (e *Encoder) appendDictBlock(b *colBuilder, block *storeio.ColumnBlock) bool {
-	if len(b.strLens) != 0 || b.strHeld == strHeldDigits {
+	remap, longest, ok := e.mapDict(b, block)
+	if !ok {
 		return false
+	}
+	b.noteMany(kindString, block.Count)
+	at := len(b.strCodes)
+	b.strCodes = append(b.strCodes, block.Codes...)
+	for i, code := range b.strCodes[at:] {
+		b.strCodes[at+i] = remap[code]
+	}
+	e.bound += (longest + 10) * block.Count
+	return true
+}
+
+// mapDict returns the column's code of every entry the block's rows use, and
+// the longest of these, valid until the next call.
+func (e *Encoder) mapDict(b *colBuilder, block *storeio.ColumnBlock) (remap []int64, longest int, ok bool) {
+	if len(b.strLens) != 0 || b.strHeld == strHeldDigits {
+		return nil, 0, false
 	}
 	if cap(e.remap) < len(block.Entries) {
 		e.remap = make([]int64, len(block.Entries))
 	}
-	remap := e.remap[:len(block.Entries)]
+	remap = e.remap[:len(block.Entries)]
 	clear(remap)
-	longest := 0
 	for _, code := range block.Codes {
 		if remap[code] != 0 {
 			continue
 		}
 		entry := block.Entries[code]
 		if len(entry) < 2 || entry[0] != '"' || bytes.IndexByte(entry, '\\') >= 0 {
-			return false
+			return nil, 0, false
 		}
 		longest = max(longest, len(entry))
 		remap[code] = -1
@@ -380,17 +400,21 @@ func (e *Encoder) appendDictBlock(b *colBuilder, block *storeio.ColumnBlock) boo
 			remap[code] = b.dict.intern(entry[1:len(entry)-1], e.seed)
 		}
 	}
-	b.noteMany(kindString, block.Count)
-	at := len(b.strCodes)
-	b.strCodes = append(b.strCodes, block.Codes...)
-	for i, code := range b.strCodes[at:] {
-		b.strCodes[at+i] = remap[code]
-	}
-	e.bound += (longest + 10) * block.Count
-	return true
+	return remap, longest, true
 }
 
 func (e *Encoder) appendDigitsBlock(b *colBuilder, block *storeio.ColumnBlock) bool {
+	if !e.holdDigits(b, block) {
+		return false
+	}
+	b.noteMany(kindString, block.Count)
+	b.strCodes = append(b.strCodes, block.Ints...)
+	e.bound += (len(b.tmpl.text) + 10) * block.Count
+	return true
+}
+
+// holdDigits makes b hold its strings as digits of the block's pattern.
+func (e *Encoder) holdDigits(b *colBuilder, block *storeio.ColumnBlock) bool {
 	if len(b.strLens) != 0 || b.strHeld == strHeldCodes {
 		return false
 	}
@@ -399,13 +423,9 @@ func (e *Encoder) appendDigitsBlock(b *colBuilder, block *storeio.ColumnBlock) b
 			return false
 		}
 		b.strHeld = strHeldDigits
-	} else if !b.tmpl.matches(block.Prefix, block.Suffix, block.Width) {
-		return false
+		return true
 	}
-	b.noteMany(kindString, block.Count)
-	b.strCodes = append(b.strCodes, block.Ints...)
-	e.bound += (len(b.tmpl.text) + 10) * block.Count
-	return true
+	return b.tmpl.matches(block.Prefix, block.Suffix, block.Width)
 }
 
 // appendBlockRows adds a block value by value from its JSON spellings.
@@ -417,19 +437,27 @@ func (e *Encoder) appendBlockRows(col, rows int, block *storeio.ColumnBlock) {
 			e.addNull(b)
 			continue
 		}
-		switch block.Kind {
-		case storeio.ColumnBlockDict:
-			e.addSpelling(b, block.Entries[block.Codes[k]])
-		case storeio.ColumnBlockDigits:
-			e.spell = append(e.spell[:0], block.Prefix...)
-			e.spell = appendPadded(e.spell, block.Ints[k], block.Width)
-			e.addSpelling(b, append(e.spell, block.Suffix...))
-		default:
-			span := block.Spans[k]
-			e.addSpelling(b, block.Data[span.Start:span.End])
-		}
+		e.addSpelling(b, e.blockSpelling(block, k))
 		k++
 	}
+}
+
+// blockSpelling returns value k's JSON spelling, valid until the next call.
+func (e *Encoder) blockSpelling(block *storeio.ColumnBlock, k int) []byte {
+	switch block.Kind {
+	case storeio.ColumnBlockInts:
+		e.spell = strconv.AppendInt(e.spell[:0], block.Ints[k], 10)
+	case storeio.ColumnBlockDict:
+		return block.Entries[block.Codes[k]]
+	case storeio.ColumnBlockDigits:
+		e.spell = append(e.spell[:0], block.Prefix...)
+		e.spell = appendPadded(e.spell, block.Ints[k], block.Width)
+		e.spell = append(e.spell, block.Suffix...)
+	default:
+		span := block.Spans[k]
+		return block.Data[span.Start:span.End]
+	}
+	return e.spell
 }
 
 func appendPadded(dst []byte, v int64, width int) []byte {

@@ -15,7 +15,7 @@ type ColumnBlockScratch struct {
 }
 
 // SplitShapes makes VisitColumnBlocks deliver objects and arrays split by
-// document shape; see [storeio.ColumnBlockShapes].
+// document shape; see [storeio.ColumnBlockShape].
 func (s *ColumnBlockScratch) SplitShapes(split bool) { s.storage.SplitShapes = split }
 
 // Scrub clears every stored value the scratch still holds, keeping its buffers.

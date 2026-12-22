@@ -26,23 +26,19 @@ const (
 	// ColumnBlockJSON carries exact JSON spellings; value i is
 	// Data[Spans[i].Start:Spans[i].End].
 	ColumnBlockJSON
-	// ColumnBlockShapes carries values split by document shape: value i has
-	// shape Shapes[Codes[i]] and is the next unread row of its columns. Only a
-	// workspace with SplitShapes set produces it, for a column with objects or
-	// arrays.
-	ColumnBlockShapes
+	// ColumnBlockShape carries objects or arrays of one shape by column: value
+	// i is row i of Shape. Only a workspace with SplitShapes set produces it.
+	ColumnBlockShape
 )
 
-// ColumnShape is the values of one shape within a ColumnBlockShapes column.
-// A value's exact JSON spelling is Static with hole h's value inserted at
-// Holes[h]. A scalar has an empty Static and one hole.
+// ColumnShape is the values of a ColumnBlockShape column. A value's exact JSON
+// spelling is Static with hole h's value inserted at Holes[h].
 type ColumnShape struct {
 	// Static is stable for the shape: equal bytes and Holes name equal shapes
 	// in any leaf.
 	Static []byte
 	Holes  []uint32
-	Rows   int
-	// Columns holds one column per hole, each with a value in all Rows rows.
+	// Columns holds one column per hole, each with every value's part.
 	Columns []ColumnBlock
 }
 
@@ -67,17 +63,17 @@ type ColumnBlock struct {
 	Width   int
 	Data    []byte
 	Spans   []ColumnSpan
-	Shapes  []ColumnShape
+	Shape   ColumnShape
 }
 
 // ColumnBlockWorkspace is the reusable state of VisitColumnBlocks. It
 // allocates nothing once its buffers fit the leaves it reads.
 type ColumnBlockWorkspace struct {
-	// SplitShapes delivers columns with objects or arrays as ColumnBlockShapes
-	// instead of rendering their text.
+	// SplitShapes delivers a column as ColumnBlockShape instead of rendering
+	// its text, where a leaf's selected rows have at least splitMinRows objects
+	// or arrays there, all of one shape that repeats enough text.
 	SplitShapes bool
 
-	shapes    []ColumnShape
 	holes     []uint32
 	holeCols  []ColumnBlock
 	holeData  []columnBlockScratch // one per hole column of the current blocks
@@ -161,7 +157,7 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 		n += int64(cap(p.ends)+cap(p.static)) + int64(cap(p.paths))*40
 	}
 	n += int64(cap(w.pieces.spans))*8 + int64(cap(w.pieces.data)) + int64(cap(w.bounds))*40
-	n += int64(cap(w.shapes))*80 + int64(cap(w.holes))*4 + int64(cap(w.holeCols))*256
+	n += int64(cap(w.holes))*4 + int64(cap(w.holeCols))*288
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {
 			c := &columns[i]
@@ -177,7 +173,6 @@ func (w *ColumnBlockWorkspace) Release() {
 	clear(w.sources[:cap(w.sources)])
 	clear(w.views[:cap(w.views)])
 	clear(w.blocks[:cap(w.blocks)])
-	clear(w.shapes[:cap(w.shapes)])
 	clear(w.holeCols[:cap(w.holeCols)])
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {
@@ -326,7 +321,7 @@ func (w *ColumnBlockWorkspace) load(
 		w.columns = next
 	}
 	w.columns = w.columns[:fields]
-	w.shapes, w.holes, w.holeCols, w.holesUsed = w.shapes[:0], w.holes[:0], w.holeCols[:0], 0
+	w.holes, w.holeCols, w.holesUsed = w.holes[:0], w.holeCols[:0], 0
 	for i := range w.blocks {
 		if !w.loadColumn(i, start, rows) {
 			return false
@@ -629,13 +624,13 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 	b := &w.blocks[col]
 	*b = ColumnBlock{}
 	var lead *compactStreamView
-	carriers, split := 0, false
+	carriers, carrier := 0, 0
 	for s := range shapes {
 		source := &w.sources[s*fields+col]
 		if source.kind == columnPathAbsent {
 			continue
 		}
-		split = split || w.SplitShapes && source.kind == columnPathContainer
+		carrier = s
 		kind := ColumnBlockJSON
 		var view *compactStreamView
 		if source.kind == columnPathScalar {
@@ -664,8 +659,8 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 		}
 		b.Present = scratch.present
 	}
-	if split {
-		return w.loadShapes(col, start)
+	if w.SplitShapes && carriers == 1 && b.Count >= splitMinRows && w.splits(&w.sources[carrier*fields+col]) {
+		return w.loadShape(b, &w.sources[carrier*fields+col], carrier, start)
 	}
 	if b.Kind == ColumnBlockDigits {
 		b.setAffixes(lead)
@@ -735,54 +730,44 @@ func (b *ColumnBlock) lend(scratch *columnBlockScratch) {
 	}
 }
 
-// loadShapes fills column col with one ColumnShape per leaf shape that
-// carries it. Every stored stream decodes into a column of its own.
-func (w *ColumnBlockWorkspace) loadShapes(col, start int) bool {
-	b, scratch := &w.blocks[col], &w.columns[col]
-	b.Kind = ColumnBlockShapes
-	fields, first := len(w.blocks), len(w.shapes)
-	scratch.parts = columnGrow(scratch.parts, len(w.counts))
-	for s := range w.counts {
-		source := &w.sources[s*fields+col]
-		if source.kind == columnPathAbsent {
-			continue
-		}
-		scratch.parts[s] = len(w.shapes) - first
-		holes, columns := len(w.holes), len(w.holeCols)
-		shape := ColumnShape{Rows: w.counts[s].count}
-		if source.kind == columnPathContainer {
-			shape.Static = source.static[source.from:source.to]
-		}
-		for h := range source.holes {
-			at := 0
-			if source.kind == columnPathContainer {
-				at = int(readUint32(source.ends[(source.hole+h)*4:])) - source.from
-				if at < 0 || at > len(shape.Static) || h > 0 && uint32(at) < w.holes[len(w.holes)-1] {
-					return false
-				}
-			}
-			w.holes = append(w.holes, uint32(at))
-			if !w.loadHole(&w.views[source.view+h], s, start) {
-				return false
-			}
-		}
-		shape.Holes, shape.Columns = w.holes[holes:], w.holeCols[columns:]
-		w.shapes = append(w.shapes, shape)
+// splitMinRows is the values from which columns save more than they cost: a
+// reader has to put the texts together again, and each key and column header
+// is paid for once.
+const splitMinRows = 128
+
+// splits reports whether the values of a source are containers that repeat
+// more text than their columns store. Columns of long or random strings would
+// save a reader little and cost it more.
+func (w *ColumnBlockWorkspace) splits(source *columnSource) bool {
+	if source.kind != columnPathContainer {
+		return false
 	}
-	b.Shapes = w.shapes[first:]
-	scratch.ints = columnGrow(scratch.ints, b.Count)
-	b.Codes = scratch.ints
-	if len(w.counts) == 1 {
-		clear(b.Codes)
-		return true
+	stored := 0
+	for h := range source.holes {
+		v := &w.views[source.view+h]
+		stored += v.encoded / max(v.count, 1)
 	}
-	k := 0
-	for _, s := range w.rowShape {
-		if w.sources[int(s)*fields+col].kind != columnPathAbsent {
-			b.Codes[k] = int64(scratch.parts[s])
-			k++
+	return source.to-source.from > stored
+}
+
+// loadShape fills b with the containers of the only shape that has the column.
+func (w *ColumnBlockWorkspace) loadShape(b *ColumnBlock, source *columnSource, shape, start int) bool {
+	b.Kind = ColumnBlockShape
+	b.Shape.Static = source.static[source.from:source.to]
+	holes, columns := len(w.holes), len(w.holeCols)
+	last := 0
+	for h := range source.holes {
+		at := int(readUint32(source.ends[(source.hole+h)*4:])) - source.from
+		if at < last || at > len(b.Shape.Static) {
+			return false
+		}
+		last = at
+		w.holes = append(w.holes, uint32(at))
+		if !w.loadHole(&w.views[source.view+h], shape, start) {
+			return false
 		}
 	}
+	b.Shape.Holes, b.Shape.Columns = w.holes[holes:], w.holeCols[columns:]
 	return true
 }
 
