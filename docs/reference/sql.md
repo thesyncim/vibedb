@@ -686,7 +686,8 @@ in the same way. In an aggregate query include it in `GROUP BY`.
   with `<`, `<=`, `>` or `>=`, reports `0A000`: their stored spellings do
   not compare as PostgreSQL's values do, since `'1 day'` equals
   `'24:00:00'`. This covers `IN`, `BETWEEN`, `IS DISTINCT FROM`, `CASE`,
-  `NULLIF`, `GREATEST`, `LEAST` and join conditions, in reads and writes.
+  `NULLIF`, `GREATEST`, `LEAST` and join conditions, in reads and writes,
+  and also a value read from a `JSONB` column with `->` or `[ ]`.
   `JSON` columns have no comparison operators and report `42883`, as in
   PostgreSQL. Compare one `JSONB` field with `->>`, or use `@>`.
 - Use `IS NULL` for nulls. VibeDB rejects a literal `x = NULL` comparison
