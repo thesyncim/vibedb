@@ -131,7 +131,8 @@ ever differ, their digests differ at every later index.
    append response carries the index and 16 bytes of the digest. A replica
    that had already applied past the index says so instead.
 3. Once all voters have answered, the leader compares them with its own. It
-   starts the next check at least 64 entries later. A stopped voter holds a
+   starts the next check at least 64 entries later. It does not wait for a
+   voter it no longer hears from. A voter that lags but still answers holds a
    check open for at most 16,384 entries.
 4. When a group falls asleep, each follower's quiescence echo carries its
    digest, so the last entries of an idle group are compared too.
