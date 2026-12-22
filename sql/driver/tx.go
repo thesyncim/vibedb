@@ -1480,22 +1480,8 @@ func (t *tx) execMutationCore(
 			}
 		}
 		conflictUpdate := tree.OnConflictUpdate
-		if conflictUpdate != nil {
-			if err := validateUpsertConflictAction(
-				tableName, mutationTargetRelation(tableName, tree.Alias),
-				state.incarnation.meta,
-				conflictUpdate,
-			); err != nil {
-				return nil, err
-			}
-			if err := validateColumnAssignmentBindings(
-				conflictUpdate.Assignments, args,
-			); err != nil {
-				return nil, err
-			}
-			if err := statement.ValidateConflictUpdateExpressionBindings(args); err != nil {
-				return nil, err
-			}
+		if err := validateConflictAction(statement, tableName, state.incarnation.meta, args); err != nil {
+			return nil, err
 		}
 		if t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
 			var streamTriggers *dmlTriggers

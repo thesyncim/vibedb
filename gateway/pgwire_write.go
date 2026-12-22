@@ -893,12 +893,36 @@ func autocommitNeedsPagedTransaction(err error) bool {
 // where the refusal does not say what PostgreSQL would. It names no column
 // or CHECK, and with several bad rows the shards, not the row order, decide
 // which one it reports. Nothing was stored, so running the statement again
-// in a transaction that reads finds the exact error. A single row whose key
-// exists is already exact.
+// in a transaction that reads finds the exact error, or stores the rows if
+// the conflict is gone by then. An unknown outcome proves nothing and is
+// never run again.
+//
+// A duplicate is already exact for one row. With a sequence, identity or
+// random default the rerun would draw other keys and miss the duplicate, so
+// there the refusal stands as well.
+//
+// The rerun goes away once the shard returns the row and rule it refused.
 func (p *postgresWriteStatement) insertRefusedUnexplained(err error) bool {
 	var refusal *ReplicatedDataRefusalError
-	return p.kind == sqlast.KindInsert && errors.As(err, &refusal) &&
-		!(p.insertOneRow && refusal.Code == replicatedstate.ResultKeyExists)
+	if p.kind != sqlast.KindInsert || !errors.As(err, &refusal) || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		return false
+	}
+	switch refusal.Code {
+	case replicatedstate.ResultKeyExists:
+		return !p.insertOneRow && !p.defaultsPerRow()
+	case replicatedstate.ResultUniqueIndexViolation:
+		return !p.defaultsPerRow()
+	}
+	return true
+}
+
+// defaultsPerRow reports a table with a default that is new for every row.
+func (p *postgresWriteStatement) defaultsPerRow() bool {
+	if p.session == nil || p.session.backend == nil || p.session.backend.Executor == nil ||
+		p.session.backend.Executor.catalog == nil {
+		return false
+	}
+	return p.session.backend.Executor.catalog.Current().declaredTableConstraints(p.table).DefaultsPerRow()
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct

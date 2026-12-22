@@ -2688,18 +2688,8 @@ func (c *conn) execInsertTemp(
 		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a declared key")
 	}
 	conflictUpdate := tree.OnConflictUpdate
-	if conflictUpdate != nil {
-		if err := validateUpsertConflictAction(
-			tbl.name, mutationTargetRelation(tree.Table, tree.Alias), tbl.meta, conflictUpdate,
-		); err != nil {
-			return nil, err
-		}
-		if err := validateColumnAssignmentBindings(conflictUpdate.Assignments, args); err != nil {
-			return nil, err
-		}
-		if err := s.mutation.ValidateConflictUpdateExpressionBindings(args); err != nil {
-			return nil, err
-		}
+	if err := validateConflictAction(s.mutation, tbl.name, tbl.meta, args); err != nil {
+		return nil, err
 	}
 	// The query reads the tables as the statement found them. Writes by a
 	// BEFORE STATEMENT trigger, which runs before the scan, stay invisible

@@ -1594,21 +1594,8 @@ func (c *conn) insertLocked(
 		}
 	}
 	conflictUpdate := tree.OnConflictUpdate
-	if conflictUpdate != nil {
-		if err := validateUpsertConflictAction(
-			tree.Table, mutationTargetRelation(tree.Table, tree.Alias),
-			t.meta, conflictUpdate,
-		); err != nil {
-			return nil, err
-		}
-		if err := validateColumnAssignmentBindings(
-			conflictUpdate.Assignments, args,
-		); err != nil {
-			return nil, err
-		}
-		if err := statement.ValidateConflictUpdateExpressionBindings(args); err != nil {
-			return nil, err
-		}
+	if err := validateConflictAction(statement, tree.Table, t.meta, args); err != nil {
+		return nil, err
 	}
 
 	// Resolve and validate every candidate before deciding which conflict
@@ -1694,77 +1681,31 @@ func (c *conn) insertLocked(
 	}
 
 	seeds := c.insertSeeds
-	if targetUniqueIdx != nil {
-		seeds, err = c.resolveUniqueConflictCandidatesLocked(
-			ctx, statement, args, t, targetUniqueIdx, c.insertSeeds, limits,
-		)
+	if targetUniqueIdx != nil || conflictUpdate != nil && t.collection != nil {
+		seeds, err = c.resolveConflictSeeds(ctx, statement, args, t, targetUniqueIdx, seeds, limits)
 		if err != nil {
 			return nil, err
 		}
-	} else if tree.HasConflictAction() && t.collection != nil {
+	} else if tree.OnConflictDoNothing && t.collection != nil {
 		if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
 			return nil, snapshotErr
 		}
 		defer c.insertSnapshot.Close()
-
-		candidates := c.insertSeeds
+		candidates := seeds
 		seeds = candidates[:0]
-		c.pointRaw = c.pointRaw[:0]
-		defer c.resetPointRaw()
-		stagedBytes := 0
-		for i := range candidates {
+		for _, candidate := range candidates {
 			if cancellable {
 				if err := contextCheckpoint(ctx); err != nil {
 					return nil, err
 				}
 			}
-			candidate := candidates[i]
-			var found bool
-			if tree.OnConflictDoNothing && !t.isColumnar() {
-				found, err = c.insertSnapshot.ContainsKey(byteview.Bytes(candidate.key))
-			} else {
-				c.pointRaw, found, err = snapshotAppendRawForTable(
-					t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(candidate.key),
-				)
-			}
+			found, err := snapshotContainsKeyForTable(t, &c.insertSnapshot, byteview.Bytes(candidate.key))
 			if err != nil {
 				return nil, err
 			}
-			if found && tree.OnConflictDoNothing {
-				continue
+			if !found {
+				seeds = append(seeds, candidate)
 			}
-			finalDocument := candidate.document
-			if found && conflictUpdate != nil {
-				var extractKey func([]byte) (string, error)
-				if !isSyntheticRowID(t.meta.PrimaryKey) {
-					extractKey = func(doc []byte) (string, error) {
-						return tableDocumentKey(t, doc, limits.MaxKeyBytes)
-					}
-				}
-				var matched bool
-				finalDocument, matched, err = c.resolveConflictUpdateDocument(
-					statement, tree.Table, candidate.key, c.pointRaw, candidate.document,
-					args, t.schema, t.meta, limits, &c.insertTape, extractKey,
-					false,
-				)
-				if err != nil {
-					return nil, err
-				}
-				if !matched {
-					continue
-				}
-			}
-			if len(candidate.key) > limits.MaxBatchBytes-stagedBytes ||
-				len(finalDocument) > limits.MaxBatchBytes-stagedBytes-len(candidate.key) {
-				return nil, fmt.Errorf(
-					"vibedb: INSERT conflict action exceeds the %d-byte mutation batch limit for table %q: %w",
-					limits.MaxBatchBytes, tree.Table, durable.ErrBatchTooLarge,
-				)
-			}
-			seeds = append(seeds, seedDocument{
-				key: candidate.key, document: finalDocument,
-			})
-			stagedBytes += len(candidate.key) + len(finalDocument)
 		}
 		_ = c.insertSnapshot.Close()
 	}
@@ -1866,21 +1807,8 @@ func (c *conn) insertSelectLocked(
 ) (sqldriver.Result, error) {
 	tree := statement.Tree().Insert
 	conflictUpdate := tree.OnConflictUpdate
-	if conflictUpdate != nil {
-		if err := validateUpsertConflictAction(
-			tree.Table, mutationTargetRelation(tree.Table, tree.Alias),
-			t.meta, conflictUpdate,
-		); err != nil {
-			return nil, err
-		}
-		if err := validateColumnAssignmentBindings(
-			conflictUpdate.Assignments, args,
-		); err != nil {
-			return nil, err
-		}
-		if err := statement.ValidateConflictUpdateExpressionBindings(args); err != nil {
-			return nil, err
-		}
+	if err := validateConflictAction(statement, tree.Table, t.meta, args); err != nil {
+		return nil, err
 	}
 	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
 	if err != nil {
@@ -2077,85 +2005,14 @@ func (c *conn) insertSelectLocked(
 		if err := c.routeInsertSeedsWithBinding(placement, seeds); err != nil {
 			return nil, err
 		}
-		if targetUniqueIdx != nil {
-			seeds, err = c.resolveUniqueConflictCandidatesLocked(
-				ctx, statement, args, t, targetUniqueIdx, seeds, limits,
-			)
+		// Rows must not alias c.pointDocs, which RETURNING resets below.
+		for i := range seeds {
+			seeds[i].document = bytes.Clone(seeds[i].document)
+		}
+		if targetUniqueIdx != nil || t.collection != nil {
+			seeds, err = c.resolveConflictSeeds(ctx, statement, args, t, targetUniqueIdx, seeds, limits)
 			if err != nil {
 				return nil, err
-			}
-		} else if t.collection != nil {
-			resolved, resolveErr := func() ([]seedDocument, error) {
-				if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
-					return nil, snapshotErr
-				}
-				defer c.insertSnapshot.Close()
-				candidates := seeds
-				out := make([]seedDocument, 0, len(candidates))
-				c.pointRaw = c.pointRaw[:0]
-				defer c.resetPointRaw()
-				conflictBytes := 0
-				var extractKey func([]byte) (string, error)
-				if !isSyntheticRowID(t.meta.PrimaryKey) {
-					extractKey = func(doc []byte) (string, error) {
-						return tableDocumentKey(t, doc, limits.MaxKeyBytes)
-					}
-				}
-				for i := range candidates {
-					if cancellable {
-						if err := contextCheckpoint(ctx); err != nil {
-							return nil, err
-						}
-					}
-					candidate := candidates[i]
-					var found bool
-					var snapErr error
-					c.pointRaw, found, snapErr = snapshotAppendRawForTable(
-						t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(candidate.key),
-					)
-					if snapErr != nil {
-						return nil, snapErr
-					}
-					var finalDocument []byte
-					if found {
-						var matched bool
-						finalDocument, matched, snapErr = c.resolveConflictUpdateDocument(
-							statement, tree.Table, candidate.key, c.pointRaw, candidate.document,
-							args, t.schema, t.meta, limits, &c.insertTape, extractKey,
-							false,
-						)
-						if snapErr != nil {
-							return nil, snapErr
-						}
-						if !matched {
-							continue
-						}
-					} else {
-						// Clone independently of c.pointDocs, which RETURNING resets below.
-						finalDocument = bytes.Clone(candidate.document)
-					}
-					if len(candidate.key) > limits.MaxBatchBytes-conflictBytes ||
-						len(finalDocument) > limits.MaxBatchBytes-conflictBytes-len(candidate.key) {
-						return nil, fmt.Errorf(
-							"vibedb: INSERT conflict action exceeds the %d-byte mutation batch limit for table %q: %w",
-							limits.MaxBatchBytes, tree.Table, durable.ErrBatchTooLarge,
-						)
-					}
-					out = append(out, seedDocument{
-						key: candidate.key, document: finalDocument,
-					})
-					conflictBytes += len(candidate.key) + len(finalDocument)
-				}
-				return out, nil
-			}()
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			seeds = resolved
-		} else {
-			// Unmaterialized table: detach documents from c.pointDocs before RETURNING reset.
-			for i := range seeds {
-				seeds[i].document = bytes.Clone(seeds[i].document)
 			}
 		}
 		if returning != nil {
