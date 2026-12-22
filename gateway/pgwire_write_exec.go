@@ -360,11 +360,6 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 			snapshot = s.backend.Executor.catalog.Current()
 		}
-		if p.insertOnConflictReturning {
-			if code, ok := DurableSQLAbortResultCode(err); ok && code == replicatedstate.ResultKeyExists {
-				return nil, errors.Join(driver.ErrTransactionConflict, err)
-			}
-		}
 		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
 			return nil, refusal
 		}
