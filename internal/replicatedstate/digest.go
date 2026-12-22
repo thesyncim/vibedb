@@ -65,11 +65,13 @@ type finalMutation struct {
 	key             []byte
 	value           []byte
 	before          []byte
+	ordinal         uint16
 	descriptorIndex uint16
 	condition       mutationCondition
 	delete          bool
 	beforeFound     bool
 	described       bool
+	returnDoc       bool
 }
 
 type mutationCondition uint8

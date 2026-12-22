@@ -56,6 +56,8 @@ type commandPlan struct {
 	resultCode            uint32
 	affectedRows          int64
 	refusal               error
+	refusalDetail         MutationRefusal
+	hasRefusalDetail      bool
 	writeSession          bool
 	splitCaptureActivated bool
 	splitCaptureRetired   bool
@@ -184,6 +186,8 @@ type commandPlanScratch struct {
 	// beforeImages stages each described before-image while the normal
 	// batch's machine has an armed as-of window; nil otherwise.
 	beforeImages *beforeImageStaging
+	refusal      MutationRefusal
+	hasRefusal   bool
 }
 
 func resetRetainedBytes(buf []byte, maxRetained int) []byte {
@@ -197,6 +201,8 @@ func (s *commandPlanScratch) begin() {
 	if s != nil {
 		s.currentValue = s.currentValue[:0]
 		s.descriptors = s.descriptors[:0]
+		s.refusal.Reset()
+		s.hasRefusal = false
 	}
 }
 
@@ -258,6 +264,8 @@ func (s *commandPlanScratch) release() {
 		s.transactionControlScopes = s.transactionControlScopes[:0]
 	}
 	s.beforeImages = nil
+	s.refusal.Reset()
+	s.hasRefusal = false
 }
 
 func (s *commandPlanScratch) ensureTransactionCommandScopes() []distributedtxn.IntentScope {
@@ -1794,6 +1802,13 @@ func (m *Machine) planBundleCommandUnaccounted(
 			}
 			if code != ResultApplied {
 				plan.resultCode = code
+				if scratch != nil && scratch.hasRefusal {
+					plan.refusalDetail = scratch.refusal
+					plan.hasRefusalDetail = true
+				} else if scratch == nil && m.hasLastRefusal {
+					plan.refusalDetail = m.lastRefusal
+					plan.hasRefusalDetail = true
+				}
 				break
 			}
 			if relation.kind == RelationJSON {
@@ -2283,6 +2298,28 @@ func (m *Machine) planMutations(
 	}
 	clear(m.mutationPlan)
 	ordered := m.mutationPlan[:0]
+	var localRefusal MutationRefusal
+	refusal := &localRefusal
+	if scratch != nil {
+		refusal = &scratch.refusal
+		scratch.hasRefusal = false
+	}
+	refusal.Reset()
+	recordRefusal := func(row uint32, code uint32) (uint32, bool) {
+		refusal.Relation = uint16(batch.Relation)
+		refusal.RowIndex = row
+		refusal.Code = code
+		if refusal.SQLState == ([5]byte{}) {
+			refusal.SQLState = DefaultSQLState(code)
+		}
+		if scratch != nil {
+			scratch.hasRefusal = true
+		} else {
+			m.lastRefusal = *refusal
+			m.hasLastRefusal = true
+		}
+		return code, true
+	}
 	// times is parallel to ordered as far as the last row that carries its
 	// statement's times, and empty for a batch without any.
 	times := m.mutationTimes[:0]
@@ -2292,7 +2329,10 @@ func (m *Machine) planMutations(
 		m.mutationTimes = times[:0]
 	}()
 	iterator := batch.Mutations()
+	var ordinal uint16
 	for iterator.Next() {
+		mutationOrdinal := ordinal
+		ordinal++
 		mutation := iterator.Mutation()
 		if relation.kind == RelationJSON &&
 			mutation.Kind != replication.MutationPut &&
@@ -2311,7 +2351,8 @@ func (m *Machine) planMutations(
 				mutation.Kind != replication.MutationPutDigestEqual &&
 				mutation.Kind != replication.MutationDeleteDigestEqual &&
 				!mutation.Kind.Check() {
-			return nil, 0, ResultInvalidDocument, nil
+			code, _ := recordRefusal(uint32(mutationOrdinal), ResultInvalidDocument)
+			return nil, 0, code, nil
 		}
 		at := -1
 		for index := range ordered {
@@ -2325,24 +2366,30 @@ func (m *Machine) planMutations(
 				// A check asserts the key's state before this command. Folding
 				// it into another mutation of the same key would change what
 				// it asserts, so the pair is invalid caller data.
-				return nil, 0, ResultInvalidDocument, nil
+				code, _ := recordRefusal(uint32(mutationOrdinal), ResultInvalidDocument)
+				return nil, 0, code, nil
 			}
 			if mutation.Kind == replication.MutationPutConflict || ordered[at].condition == mutationPutConflict {
 				// SQL cannot update one conflicting row twice in one INSERT.
 				// Reject before deduplication could erase an earlier program.
-				return nil, 0, ResultInvalidDocument, nil
+				code, _ := recordRefusal(uint32(mutationOrdinal), ResultInvalidDocument)
+				return nil, 0, code, nil
 			}
 			if relation.kind == RelationGlobalIndex {
 				if relation.globalIndex.Unique && !ordered[at].delete &&
 					mutation.Kind != replication.MutationDeleteDigestEqual {
 					// Two rows of one command claim the same unique entry.
-					return nil, 0, ResultUniqueIndexViolation, nil
+					code, _ := recordRefusal(uint32(mutationOrdinal), ResultUniqueIndexViolation)
+					return nil, 0, code, nil
 				}
-				return nil, 0, ResultIndexConflict, nil
+				code, _ := recordRefusal(uint32(mutationOrdinal), ResultIndexConflict)
+				return nil, 0, code, nil
 			}
 			ordered[at].delete = mutation.Kind == replication.MutationDelete ||
 				mutation.Kind == replication.MutationDeleteDigestEqual
 			ordered[at].value = mutation.Value
+			ordered[at].ordinal = mutationOrdinal
+			ordered[at].returnDoc = mutation.ReturnDoc
 			times = setMutationTimes(times, at, mutation.Times)
 			// before temporarily owns fixed conditional command metadata until
 			// the snapshot lookup below replaces it with the actual prior value.
@@ -2357,16 +2404,19 @@ func (m *Machine) planMutations(
 		}
 		ordered = append(ordered, finalMutation{
 			key: mutation.Key, value: value,
+			ordinal: mutationOrdinal,
 			// A check carries no document, so it is validated like a delete:
 			// by key grammar and current ownership only.
 			delete: mutation.Kind == replication.MutationDelete ||
 				mutation.Kind == replication.MutationDeleteDigestEqual || mutation.Kind.Check(),
 			before:    mutation.Compare,
 			condition: finalMutationCondition(mutation.Kind),
+			returnDoc: mutation.ReturnDoc,
 		})
 		times = setMutationTimes(times, len(ordered)-1, mutation.Times)
 		if len(ordered) > target.Limits.MaxDistinctMutations {
-			return nil, 0, ResultTargetBound, nil
+			code, _ := recordRefusal(uint32(mutationOrdinal), ResultTargetBound)
+			return nil, 0, code, nil
 		}
 	}
 	rawUpperBytes := 0
@@ -2401,7 +2451,8 @@ func (m *Machine) planMutations(
 		// only puts are constrained by the target document bound.
 		if len(mutation.key) > target.Limits.MaxKeyBytes ||
 			!mutation.delete && mutation.condition != mutationPutConflict && len(mutation.value) > target.Limits.MaxDocumentBytes {
-			return nil, 0, ResultTargetBound, nil
+			code, _ := recordRefusal(uint32(mutation.ordinal), ResultTargetBound)
+			return nil, 0, code, nil
 		}
 		compare := mutation.before
 		current, found, err := snapshot.appendRawForPlan(mutation.key, scratch)
@@ -2414,6 +2465,9 @@ func (m *Machine) planMutations(
 				relation, mutation, compare, current, found, m.state.Binding.OwnedRange,
 			)
 			if checkErr != nil || code != ResultApplied {
+				if checkErr == nil {
+					recordRefusal(uint32(mutation.ordinal), code)
+				}
 				return nil, 0, code, checkErr
 			}
 			continue
@@ -2488,10 +2542,11 @@ func (m *Machine) planMutations(
 		}
 		if target.Validation == ValidationDeterministicMutation {
 			validation := MutationValidation(0)
+			refusal.Reset()
 			if mutation.delete {
 				validation = target.Validator.ValidateDelete(mutation.key, current, found)
 			} else {
-				validation = validateMutationPut(target.Validator, mutation, written)
+				validation = validateMutationPutDetailed(target.Validator, mutation, written, refusal)
 			}
 			if validation == MutationValidationAccept {
 				ownership := validateRelationMutationOwnership(
@@ -2525,6 +2580,7 @@ func (m *Machine) planMutations(
 						"%w: mutation validator returned %d", ErrInvalidTable, validation,
 					)
 				}
+				recordRefusal(uint32(mutation.ordinal), code)
 				return nil, 0, code, nil
 			}
 		}
@@ -2537,6 +2593,7 @@ func (m *Machine) planMutations(
 			if bytes.Equal(current, mutation.value) {
 				continue
 			}
+			recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 			return nil, 0, ResultIndexConflict, nil
 		}
 		if mutation.condition == mutationPutIfAbsent && found {
@@ -2546,17 +2603,20 @@ func (m *Machine) planMutations(
 			if found {
 				// An insert-only put of a present key fails identically on
 				// every retry: it is the key's uniqueness, not a race.
+				recordRefusal(uint32(mutation.ordinal), ResultKeyExists)
 				return nil, 0, ResultKeyExists, nil
 			}
 		}
 		if mutation.condition == mutationPutDigestEqual {
 			if !found {
+				recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 				return nil, 0, ResultIndexConflict, nil
 			}
 			expectedLength := binary.LittleEndian.Uint64(compare[:8])
 			currentDigest := sha256.Sum256(current)
 			if uint64(len(current)) != expectedLength ||
 				!bytes.Equal(currentDigest[:], compare[8:]) {
+				recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 				return nil, 0, ResultIndexConflict, nil
 			}
 		}
@@ -2568,6 +2628,7 @@ func (m *Machine) planMutations(
 			currentDigest := sha256.Sum256(current)
 			if uint64(len(current)) != expectedLength ||
 				!bytes.Equal(currentDigest[:], compare[8:]) {
+				recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 				return nil, 0, ResultIndexConflict, nil
 			}
 			mutation.value = nil
@@ -2583,8 +2644,10 @@ func (m *Machine) planMutations(
 					if mutation.condition != mutationPutDigestEqual {
 						if relation.globalIndex.Unique {
 							// Another row owns this unique entry.
+							recordRefusal(uint32(mutation.ordinal), ResultUniqueIndexViolation)
 							return nil, 0, ResultUniqueIndexViolation, nil
 						}
+						recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 						return nil, 0, ResultIndexConflict, nil
 					}
 				}
@@ -2605,6 +2668,9 @@ func (m *Machine) planMutations(
 			return nil, 0, ResultTargetBound, nil
 		}
 		stagedBytes += len(mutation.value)
+		if mutation.delete && mutation.returnDoc && m.returnedRowObserver != nil {
+			mutation.before = bytes.Clone(current)
+		}
 		if !rawUpperExceeds {
 			if err := describeFinalMutation(&mutation, current, scratch); err != nil {
 				return nil, 0, 0, err
@@ -2656,6 +2722,13 @@ func validateMutationPut(validator MutationValidator, mutation finalMutation, ti
 		return MutationValidationInvalid
 	}
 	return validator.ValidatePut(mutation.key, mutation.value)
+}
+
+func validateMutationPutDetailed(validator MutationValidator, mutation finalMutation, times *hlc.StatementTimes, refusal *MutationRefusal) MutationValidation {
+	if detailed, ok := validator.(DetailedMutationValidator); ok {
+		return detailed.ValidatePutDetailed(mutation.key, mutation.value, times, refusal)
+	}
+	return validateMutationPut(validator, mutation, times)
 }
 
 // validateRelationMutationOwnership applies the mutable placement fence after
@@ -3416,6 +3489,29 @@ func (m *Machine) persistTransitionRows(
 	firstState := !m.initialized
 	m.initialized = true
 	m.publication = m.publicationFromState(next)
+	m.lastRefusal = plan.refusalDetail
+	m.hasLastRefusal = plan.hasRefusalDetail
+	if plan.resultCode == ResultApplied && m.returnedRowObserver != nil {
+		for i := range plan.relations {
+			rel := &plan.relations[i]
+			relID := uint16(rel.ordinal) + 1
+			for j := rel.start; j < rel.end; j++ {
+				change := &plan.changes[j]
+				if !change.returnDoc {
+					continue
+				}
+				doc := change.value
+				if change.delete {
+					doc = change.before
+				}
+				m.returnedRowObserver(ReturnedRow{
+					Relation: relID,
+					RowIndex: uint32(change.ordinal),
+					Doc:      doc,
+				})
+			}
+		}
+	}
 	if firstState {
 		if err := m.certifyFirstStateLocked(); err != nil {
 			return err
