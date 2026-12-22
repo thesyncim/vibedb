@@ -26,6 +26,7 @@ type clusterForeignKeys struct {
 	snap    *Snapshot
 	keys    []*clusterForeignKey
 	batch   tableaccess.RowBatch
+	parents requiredParentsScratch
 }
 
 var _ stmt.ForeignKeyEngine = (*clusterForeignKeys)(nil)
@@ -87,6 +88,7 @@ func (k *clusterForeignKeys) release() {
 	clear(k.keys)
 	k.session, k.snap, k.keys = nil, nil, k.keys[:0]
 	k.batch.Reset()
+	k.parents.reset()
 	clusterForeignKeysPool.Put(k)
 }
 
@@ -237,9 +239,9 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 	}
 	scalars := make([]distribution.Scalar, len(key.ParentColumns))
 	if matchPointerSets(key.ParentColumns, pkColumns) && s.tableShardedByPrimaryKey(k.snap, key.Parent, pkPaths) {
-		for at, tuple := range tuples {
+		if len(tuples) == 1 {
 			for i, col := range pkColumns {
-				scalars[i] = tuple[slices.Index(key.ParentColumns, col)]
+				scalars[i] = tuples[0][slices.Index(key.ParentColumns, col)]
 			}
 			ordered, ok := appendReplicatedSQLTupleKey(nil, scalars)
 			if !ok {
@@ -253,14 +255,66 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 			if err != nil {
 				return nil, fmt.Errorf("%w: constraint %q on table %q: invalid key value", driver.ErrForeignKeyViolation, key.Name, key.Child)
 			}
-			if exist[at], err = key.parents.require(ctx, group, stored, tuple); err != nil || !exist[at] {
-				return exist, err
-			}
+			exist[0], err = key.parents.require(ctx, group, stored, tuples[0])
+			return exist, err
 		}
-		return exist, nil
+		ps := &k.parents
+		n := len(tuples)
+		ps.groups = slices.Grow(ps.groups[:0], n)[:n]
+		ps.keys = slices.Grow(ps.keys[:0], n)[:n]
+		ps.ends = slices.Grow(ps.ends[:0], n)[:n]
+		ps.colOrder = slices.Grow(ps.colOrder[:0], len(pkColumns))[:len(pkColumns)]
+		ps.arena = ps.arena[:0]
+		for i, col := range pkColumns {
+			ps.colOrder[i] = slices.Index(key.ParentColumns, col)
+		}
+		for at, tuple := range tuples {
+			for i, pos := range ps.colOrder {
+				scalars[i] = tuple[pos]
+			}
+			var ok bool
+			ps.ordered, ok = appendReplicatedSQLTupleKey(ps.ordered[:0], scalars)
+			if !ok {
+				return nil, fmt.Errorf("%w: constraint %q on table %q: invalid key value", driver.ErrForeignKeyViolation, key.Name, key.Child)
+			}
+			group, _, err := s.routeTableKey(k.snap, key.Parent, ps.ordered)
+			if err != nil {
+				return nil, fmt.Errorf("%w: referenced table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
+			}
+			ps.groups[at] = group
+			ps.arena = append(ps.arena, key.Parent...)
+			ps.arena = append(ps.arena, 0, 0)
+			ps.arena = append(ps.arena, ps.ordered...)
+			ps.ends[at] = len(ps.arena)
+		}
+		start := 0
+		for at, end := range ps.ends {
+			ps.keys[at] = ps.arena[start:end:end]
+			start = end
+		}
+		return key.parents.requireBatch(ctx, ps, ps.groups, ps.keys, tuples)
 	}
 	if index, order, ok := findReadyUniqueGlobalIndexForColumns(k.snap, key.Parent, key.ParentPaths); ok {
 		var ws GlobalIndexWorkspace
+		if len(tuples) == 1 {
+			for i := range scalars {
+				scalars[i] = tuples[0][order[i]]
+			}
+			route, err := index.RouteKey(scalars, &ws)
+			if err != nil {
+				return nil, fmt.Errorf("%w: referenced table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
+			}
+			group := DistributedShardGroupID(index.indexSpec.Name, route.IndexTarget.Shard)
+			stored := EncodeDistributedGlobalIndexKey(key.Parent, index.metadata.Name, route.KeyTuple)
+			exist[0], err = key.parents.require(ctx, group, stored, tuples[0])
+			return exist, err
+		}
+		ps := &k.parents
+		n := len(tuples)
+		ps.groups = slices.Grow(ps.groups[:0], n)[:n]
+		ps.keys = slices.Grow(ps.keys[:0], n)[:n]
+		ps.ends = slices.Grow(ps.ends[:0], n)[:n]
+		ps.arena = ps.arena[:0]
 		for at, tuple := range tuples {
 			for i := range scalars {
 				scalars[i] = tuple[order[i]]
@@ -269,13 +323,21 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 			if err != nil {
 				return nil, fmt.Errorf("%w: referenced table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
 			}
-			group := DistributedShardGroupID(index.indexSpec.Name, route.IndexTarget.Shard)
-			stored := EncodeDistributedGlobalIndexKey(key.Parent, index.metadata.Name, route.KeyTuple)
-			if exist[at], err = key.parents.require(ctx, group, stored, tuple); err != nil || !exist[at] {
-				return exist, err
-			}
+			ps.groups[at] = DistributedShardGroupID(index.indexSpec.Name, route.IndexTarget.Shard)
+			ps.arena = append(ps.arena, distributedGlobalIndexKeyPrefix...)
+			ps.arena = append(ps.arena, key.Parent...)
+			ps.arena = append(ps.arena, 0)
+			ps.arena = append(ps.arena, index.metadata.Name...)
+			ps.arena = append(ps.arena, 0)
+			ps.arena = append(ps.arena, route.KeyTuple...)
+			ps.ends[at] = len(ps.arena)
 		}
-		return exist, nil
+		start := 0
+		for at, end := range ps.ends {
+			ps.keys[at] = ps.arena[start:end:end]
+			start = end
+		}
+		return key.parents.requireBatch(ctx, ps, ps.groups, ps.keys, tuples)
 	}
 	// No unique index answers yet: read the parent table until every key was
 	// seen.
