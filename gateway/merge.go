@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedagg"
-	queryengine "github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
@@ -270,7 +270,7 @@ func compareCellPtrs(a, b *cellValue) int {
 // decimal exponents. A short hostile value such as 1e1000000000 therefore has
 // work proportional to its spelling rather than its mathematical magnitude.
 func compareNumberSpelling(a, b []byte) int {
-	return queryengine.CompareValidatedJSONNumbers(a, b)
+	return filterterm.CompareValidatedJSONNumbers(a, b)
 }
 
 // A shardRun keeps only its current head decoded. Escaped keys borrow

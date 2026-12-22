@@ -1,32 +1,13 @@
 package query
 
-import "strconv"
+import (
+	"strconv"
 
-// FilterLitKind is the JSON kind of a FilterTerm literal.
-type FilterLitKind uint8
-
-const (
-	FilterLitNull FilterLitKind = iota + 1
-	FilterLitBool
-	FilterLitNumber
-	FilterLitString
+	"github.com/thesyncim/vibedb/internal/filterterm"
 )
 
-// FilterTerm is one conjunct of a mutation's WHERE in the shape a storage
-// layer evaluates at its source: a top-level field compared with a literal,
-// or a null test.
-type FilterTerm struct {
-	Field   string
-	IsNull  bool // the field is absent or JSON null
-	NotNull bool // the field is present and not JSON null
-	Op      Op   // the comparison, when neither null test is set
-	Kind    FilterLitKind
-	Bool    bool
-	Text    []byte // number spelling or decoded string content
-}
-
 // FilterTerms binds args and reports the statement's WHERE as a conjunction
-// of FilterTerms, appended to dst. complete is true only when the terms are
+// of filter terms, appended to dst. complete is true only when the terms are
 // the whole condition and their evaluation is exactly the engine's: every
 // leaf is a scalar comparison against a literal or a null test on a
 // top-level field, joined by AND, and nothing in the condition can raise an
@@ -37,7 +18,7 @@ type FilterTerm struct {
 //
 // A statement with no WHERE reports zero terms and complete true. Literals
 // alias the statement's binding and stay valid until it is bound again.
-func (d *DMLStatement) FilterTerms(args []any, dst []FilterTerm) (terms []FilterTerm, complete bool, err error) {
+func (d *DMLStatement) FilterTerms(args []any, dst []filterterm.Term) (terms []filterterm.Term, complete bool, err error) {
 	switch d.RowSelection() {
 	case SelectsEveryRow:
 		return dst, true, nil
@@ -67,7 +48,7 @@ func (d *DMLStatement) FilterTerms(args []any, dst []FilterTerm) (terms []Filter
 	return dst, true, nil
 }
 
-func appendFilterTerms(dst []FilterTerm, p *plan, pred *compiledPredicate) ([]FilterTerm, bool) {
+func appendFilterTerms(dst []filterterm.Term, p *plan, pred *compiledPredicate) ([]filterterm.Term, bool) {
 	switch pred.kind {
 	case predAnd:
 		for _, kid := range pred.kids {
@@ -89,7 +70,7 @@ func appendFilterTerms(dst []FilterTerm, p *plan, pred *compiledPredicate) ([]Fi
 		if !ok {
 			return dst, false
 		}
-		return append(dst, FilterTerm{Field: field, IsNull: !notNull, NotNull: notNull}), true
+		return append(dst, filterterm.Term{Field: field, IsNull: !notNull, NotNull: notNull}), true
 	case predCmp:
 		if pred.insensitive || pred.boundPath != "" || pred.op > Ge {
 			return dst, false
@@ -98,14 +79,14 @@ func appendFilterTerms(dst []FilterTerm, p *plan, pred *compiledPredicate) ([]Fi
 		if !ok {
 			return dst, false
 		}
-		t := FilterTerm{Field: field, Op: pred.op}
+		t := filterterm.Term{Field: field, Op: pred.op}
 		switch lit := pred.lit; lit.kind {
 		case kindNull:
-			t.Kind = FilterLitNull
+			t.Kind = filterterm.LitNull
 		case kindBool:
-			t.Kind, t.Bool = FilterLitBool, lit.bval
+			t.Kind, t.Bool = filterterm.LitBool, lit.bval
 		case kindNumber:
-			t.Kind, t.Text = FilterLitNumber, lit.num
+			t.Kind, t.Text = filterterm.LitNumber, lit.num
 			if len(t.Text) == 0 {
 				if !lit.isInt {
 					return dst, false
@@ -113,7 +94,7 @@ func appendFilterTerms(dst []FilterTerm, p *plan, pred *compiledPredicate) ([]Fi
 				t.Text = strconv.AppendInt(nil, lit.ival, 10)
 			}
 		case kindString:
-			t.Kind, t.Text = FilterLitString, []byte(lit.sval)
+			t.Kind, t.Text = filterterm.LitString, []byte(lit.sval)
 		default:
 			return dst, false
 		}

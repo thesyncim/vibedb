@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -16,15 +17,15 @@ import (
 )
 
 // An Op is a scalar comparison operator for Cmp.
-type Op uint8
+type Op = filterterm.Op
 
 const (
-	Eq Op = iota // =
-	Ne           // !=
-	Lt           // <
-	Le           // <=
-	Gt           // >
-	Ge           // >=
+	Eq = filterterm.Eq // =
+	Ne = filterterm.Ne // !=
+	Lt = filterterm.Lt // <
+	Le = filterterm.Le // <=
+	Gt = filterterm.Gt // >
+	Ge = filterterm.Ge // >=
 )
 
 // A Predicate is a WHERE condition: a leaf comparison, containment, existence,

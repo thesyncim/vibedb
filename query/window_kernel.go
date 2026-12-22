@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -474,9 +475,9 @@ func measureWindowExecution(
 					}
 					sawNumber = true
 					maxNumberBytes = max(maxNumberBytes, len(value.num))
-					d := parseDecimal(value.num)
-					if !d.zero && !d.weight.wide {
-						weight := d.weight.compact
+					d := filterterm.ParseDecimal(value.num)
+					if !d.Zero && !d.Weight.Wide {
+						weight := d.Weight.Compact
 						if weight < 0 {
 							if weight == math.MinInt64 {
 								maxCompactWeight = math.MaxInt64
@@ -677,8 +678,8 @@ func validateWindowFrameBound(unit windowFrameUnit, bound windowFrameBound) bool
 			len(bound.rangeOffset.num) == 0 {
 			return false
 		}
-		offset := parseDecimal(bound.rangeOffset.num)
-		return offset.zero || !offset.neg
+		offset := filterterm.ParseDecimal(bound.rangeOffset.num)
+		return offset.Zero || !offset.Neg
 	}
 	if !windowScalarUnset(bound.rangeOffset) {
 		return false
@@ -732,7 +733,7 @@ func compareWindowBounds(unit windowFrameUnit, left, right windowFrameBound) int
 func normalizeZeroWindowBound(bound windowFrameBound) windowFrameBound {
 	zero := bound.offset == 0
 	if bound.rangeOffset.kind == kindNumber {
-		zero = parseDecimal(bound.rangeOffset.num).zero
+		zero = filterterm.ParseDecimal(bound.rangeOffset.num).Zero
 	}
 	if (bound.kind == windowPreceding || bound.kind == windowFollowing) && zero {
 		bound.kind = windowCurrentRow
@@ -759,11 +760,11 @@ func measureWindowNumber(
 ) {
 	*sawNumber = true
 	*maxNumberBytes = max(*maxNumberBytes, len(value.num))
-	d := parseDecimal(value.num)
-	if d.zero || d.weight.wide {
+	d := filterterm.ParseDecimal(value.num)
+	if d.Zero || d.Weight.Wide {
 		return
 	}
-	weight := d.weight.compact
+	weight := d.Weight.Compact
 	if weight < 0 {
 		if weight == math.MinInt64 {
 			weight = math.MaxInt64
@@ -1931,22 +1932,22 @@ func windowCompactDecimal(value scalar) (coefficient, scale int64, ok bool) {
 	if value.isInt {
 		return value.ival, 0, true
 	}
-	d := parseDecimal(value.num)
-	if d.zero {
+	d := filterterm.ParseDecimal(value.num)
+	if d.Zero {
 		return 0, 0, true
 	}
-	digits := len(d.intDigits) + len(d.fracDigits)
-	if digits > 18 || d.weight.wide {
+	digits := len(d.IntDigits) + len(d.FracDigits)
+	if digits > 18 || d.Weight.Wide {
 		return 0, 0, false
 	}
 	for at := 0; at < digits; at++ {
-		digit, _ := significantDigitAt(&d, at)
+		digit, _ := filterterm.SignificantDigit(&d, at)
 		coefficient = coefficient*10 + int64(digit-'0')
 	}
-	if d.neg {
+	if d.Neg {
 		coefficient = -coefficient
 	}
-	scale, ok = checkedAddInt64(d.weight.compact, -int64(digits-1))
+	scale, ok = checkedAddInt64(d.Weight.Compact, -int64(digits-1))
 	return coefficient, scale, ok
 }
 
@@ -1981,8 +1982,8 @@ func (e *windowExecutor) setWideWindowRangeTarget(
 		return err
 	}
 
-	currentDecimal := parseDecimal(current.num)
-	offsetDecimal := parseDecimal(offset.num)
+	currentDecimal := filterterm.ParseDecimal(current.num)
+	offsetDecimal := filterterm.ParseDecimal(offset.num)
 	currentDigits, err := setWindowBigDecimal(
 		&s.coeff, &s.scale, &currentDecimal, &s.aux, cancel,
 	)
@@ -2075,7 +2076,7 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 	if err := e.aggregateLease.reserve(&e.aggregateBudget, initialNeed); err != nil {
 		return 0, err
 	}
-	parsed := parseDecimal(candidate.num)
+	parsed := filterterm.ParseDecimal(candidate.num)
 	digits, err := setWindowBigDecimal(
 		&c.coeff, &c.scale, &parsed, &c.aux, cancel,
 	)
@@ -2133,40 +2134,40 @@ func (e *windowExecutor) compareWideWindowRangeTarget(
 
 func setWindowBigDecimal(
 	coefficient, scale *big.Int,
-	value *decimal,
+	value *filterterm.Decimal,
 	scratch *big.Int,
 	cancel *CancelFlag,
 ) (int, error) {
 	coefficient.SetInt64(0)
 	scale.SetInt64(0)
-	if value.zero {
+	if value.Zero {
 		return 1, cancellationError(cancel)
 	}
-	digits := len(value.intDigits) + len(value.fracDigits)
+	digits := len(value.IntDigits) + len(value.FracDigits)
 	for at := 0; at < digits; at++ {
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return 0, err
 		}
-		digit, _ := significantDigitAt(value, at)
+		digit, _ := filterterm.SignificantDigit(value, at)
 		coefficient.Mul(coefficient, aggregateBigTen)
 		scratch.SetInt64(int64(digit - '0'))
 		coefficient.Add(coefficient, scratch)
 	}
-	if value.neg {
+	if value.Neg {
 		coefficient.Neg(coefficient)
 	}
-	if !value.weight.wide {
-		scale.SetInt64(value.weight.compact)
+	if !value.Weight.Wide {
+		scale.SetInt64(value.Weight.Compact)
 	} else {
-		for at, count := 0, weightMagnitudeLen(&value.weight); at < count; at++ {
+		for at, count := 0, filterterm.WeightLen(&value.Weight); at < count; at++ {
 			if err := cancellationCheckpoint(cancel, at); err != nil {
 				return 0, err
 			}
 			scale.Mul(scale, aggregateBigTen)
-			scratch.SetInt64(int64(weightMagnitudeDigit(&value.weight, at) - '0'))
+			scratch.SetInt64(int64(filterterm.WeightDigit(&value.Weight, at) - '0'))
 			scale.Add(scale, scratch)
 		}
-		if value.weight.neg {
+		if value.Weight.Neg {
 			scale.Neg(scale)
 		}
 	}

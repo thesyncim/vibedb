@@ -1,8 +1,10 @@
-package query
+package filterterm
+
+import "bytes"
 
 // Exact decimal ordering over JSON number spellings.
 //
-// compareNumberBytes decides the sign of a - b for two validated JSON numbers
+// CompareValidatedJSONNumbers decides the sign of a - b for two validated JSON numbers
 // without rounding through float64. The decomposition is:
 //
 //	value = ± 0.d0 d1 … dk × 10^(weight+1)
@@ -10,7 +12,7 @@ package query
 // where d0…dk are the significant digits with leading and trailing zeros
 // stripped and weight is the decimal exponent of d0. JSON does not bound an
 // exponent literal, so weight cannot in general fit any machine integer. A
-// decimalWeight therefore has an int64 fast path and an exact wide form.
+// DecimalWeight therefore has an int64 fast path and an exact wide form.
 //
 // The wide form represents:
 //
@@ -26,76 +28,66 @@ package query
 
 const decimalWeightTailDigits = 20
 
-// decimal is the exact decomposition of one validated JSON number spelling.
+// Decimal is the exact decomposition of one validated JSON number spelling.
 // All slices alias the source bytes; nothing is copied.
-type decimal struct {
-	neg  bool // significand sign of a nonzero value
-	zero bool // every digit is zero; sign and weight are then irrelevant
+type Decimal struct {
+	Neg  bool // significand sign of a nonzero value
+	Zero bool // every digit is zero; sign and weight are then irrelevant
 
 	// digits are the significant digits (no decimal point, no leading or
 	// trailing zeros), aliasing the two source runs the integer and fraction
 	// parts occupy. A number's digits may span both runs, so they are held as
 	// up to two slices compared in sequence.
-	intDigits  []byte
-	fracDigits []byte
+	IntDigits  []byte
+	FracDigits []byte
 
-	weight decimalWeight
+	Weight DecimalWeight
 }
 
-// decimalWeight is a signed arbitrary-precision decimal integer. compact is
+// DecimalWeight is a signed arbitrary-precision decimal integer. compact is
 // the common int64 representation. The exact wide magnitude is the canonical
 // concatenation:
 //
 //	prefix, optional middle, fill repeated fillLen times, tail
 //
 // A wide zero has no magnitude digits and is normalized back to compact zero.
-type decimalWeight struct {
-	compact int64
-	wide    bool
-	neg     bool
+type DecimalWeight struct {
+	Compact int64
+	Wide    bool
+	Neg     bool
 
-	prefix    []byte
-	middle    byte
-	hasMiddle bool
-	fill      byte
-	fillLen   int
+	Prefix    []byte
+	Middle    byte
+	HasMiddle bool
+	Fill      byte
+	FillLen   int
 
-	tail      [decimalWeightTailDigits]byte
-	tailStart uint8
-	tailLen   uint8
+	Tail      [decimalWeightTailDigits]byte
+	TailStart uint8
+	TailLen   uint8
 }
 
-// compareNumberBytes returns the sign of a - b for two validated JSON number
-// spellings.
-func compareNumberBytes(a, b []byte) int {
-	if equalBytes(a, b) {
+// CompareValidatedJSONNumbers returns the sign of a - b for two strict JSON
+// number spellings. It is exact for arbitrary-length mantissas and exponents,
+// performs no allocation, and never rounds through float64. Callers must first
+// validate externally sourced bytes as JSON numbers.
+func CompareValidatedJSONNumbers(a, b []byte) int {
+	if bytes.Equal(a, b) {
 		return 0
 	}
-	da := parseDecimal(a)
-	db := parseDecimal(b)
+	da := ParseDecimal(a)
+	db := ParseDecimal(b)
 	return compareDecimals(&da, &db)
 }
 
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// parseDecimal decomposes src, which must be exactly one validated JSON number
+// ParseDecimal decomposes src, which must be exactly one validated JSON number
 // spelling (the invariant every caller holds: cells come from validated
 // documents, literals from strconv formatting).
-func parseDecimal(src []byte) decimal {
-	var d decimal
+func ParseDecimal(src []byte) Decimal {
+	var d Decimal
 	i := 0
 	if i < len(src) && src[i] == '-' {
-		d.neg = true
+		d.Neg = true
 		i++
 	}
 	intStart := i
@@ -171,7 +163,7 @@ func parseDecimal(src []byte) decimal {
 			}
 		}
 		if lead < 0 {
-			d.zero = true
+			d.Zero = true
 			return d
 		}
 		adj = -int64(lead-fracStart) - 1
@@ -179,13 +171,13 @@ func parseDecimal(src []byte) decimal {
 	}
 
 	if expFits {
-		if weight, ok := checkedAddInt64(exp, adj); ok {
-			d.weight.compact = weight
+		if weight, ok := AddInt64(exp, adj); ok {
+			d.Weight.Compact = weight
 		} else {
-			d.weight = makeWideWeight(expNeg, expDigits, adj)
+			d.Weight = makeWideWeight(expNeg, expDigits, adj)
 		}
 	} else {
-		d.weight = makeWideWeight(expNeg, expDigits, adj)
+		d.Weight = makeWideWeight(expNeg, expDigits, adj)
 	}
 
 	// Locate the last nonzero fraction digit. If one exists the significant
@@ -200,20 +192,21 @@ func parseDecimal(src []byte) decimal {
 	}
 	if fracLast > fracStart {
 		if intSignificant {
-			d.intDigits = src[intStart:intEnd]
+			d.IntDigits = src[intStart:intEnd]
 		}
-		d.fracDigits = src[fracStart:fracLast]
+		d.FracDigits = src[fracStart:fracLast]
 	} else {
 		intLast := intEnd
 		for intLast > intStart && src[intLast-1] == '0' {
 			intLast--
 		}
-		d.intDigits = src[intStart:intLast]
+		d.IntDigits = src[intStart:intLast]
 	}
 	return d
 }
 
-func checkedAddInt64(a, b int64) (int64, bool) {
+// AddInt64 returns a + b, and false on overflow.
+func AddInt64(a, b int64) (int64, bool) {
 	const (
 		maxInt64 = int64(^uint64(0) >> 1)
 		minInt64 = -maxInt64 - 1
@@ -229,42 +222,43 @@ func checkedAddInt64(a, b int64) (int64, bool) {
 
 // makeWideWeight adds the signed adjustment to an arbitrary-length signed
 // exponent magnitude. expDigits has no leading zeroes.
-func makeWideWeight(expNeg bool, expDigits []byte, adjustment int64) decimalWeight {
+func makeWideWeight(expNeg bool, expDigits []byte, adjustment int64) DecimalWeight {
 	if len(expDigits) == 0 {
 		if adjustment == 0 {
-			return decimalWeight{}
+			return DecimalWeight{}
 		}
-		w := decimalWeight{wide: true, neg: adjustment < 0}
-		setWeightUint(&w, absInt64(adjustment))
+		w := DecimalWeight{Wide: true, Neg: adjustment < 0}
+		setWeightUint(&w, AbsInt64(adjustment))
 		return w
 	}
 	if adjustment == 0 {
-		return decimalWeight{wide: true, neg: expNeg, prefix: expDigits}
+		return DecimalWeight{Wide: true, Neg: expNeg, Prefix: expDigits}
 	}
 
 	adjustmentNeg := adjustment < 0
-	small := absInt64(adjustment)
+	small := AbsInt64(adjustment)
 	if expNeg == adjustmentNeg {
-		w := decimalWeight{wide: true, neg: expNeg}
+		w := DecimalWeight{Wide: true, Neg: expNeg}
 		addWeightUint(&w, expDigits, small)
 		return w
 	}
 
 	switch compareDigitsToUint(expDigits, small) {
 	case 0:
-		return decimalWeight{}
+		return DecimalWeight{}
 	case 1:
-		w := decimalWeight{wide: true, neg: expNeg}
+		w := DecimalWeight{Wide: true, Neg: expNeg}
 		subtractWeightUint(&w, expDigits, small)
 		return w
 	default:
-		w := decimalWeight{wide: true, neg: adjustmentNeg}
+		w := DecimalWeight{Wide: true, Neg: adjustmentNeg}
 		setWeightUint(&w, small-uintFromDigits(expDigits))
 		return w
 	}
 }
 
-func absInt64(v int64) uint64 {
+// AbsInt64 returns the magnitude of v.
+func AbsInt64(v int64) uint64 {
 	if v >= 0 {
 		return uint64(v)
 	}
@@ -272,7 +266,8 @@ func absInt64(v int64) uint64 {
 	return uint64(-(v + 1)) + 1
 }
 
-func uintDigits(v uint64) int {
+// UintDigits returns the number of decimal digits of v.
+func UintDigits(v uint64) int {
 	n := 1
 	for v >= 10 {
 		v /= 10
@@ -293,7 +288,7 @@ func uintFromDigits(digits []byte) uint64 {
 // path that parses digits into uint64 first proves they have at most 19
 // digits; any 19-digit decimal value fits uint64.
 func compareDigitsToUint(digits []byte, v uint64) int {
-	n := uintDigits(v)
+	n := UintDigits(v)
 	if len(digits) != n {
 		if len(digits) < n {
 			return -1
@@ -311,30 +306,30 @@ func compareDigitsToUint(digits []byte, v uint64) int {
 	}
 }
 
-func setWeightUint(w *decimalWeight, v uint64) {
+func setWeightUint(w *DecimalWeight, v uint64) {
 	if v == 0 {
 		return
 	}
-	i := len(w.tail)
+	i := len(w.Tail)
 	for v != 0 {
 		i--
-		w.tail[i] = byte(v%10) + '0'
+		w.Tail[i] = byte(v%10) + '0'
 		v /= 10
 	}
-	w.tailStart = uint8(i)
-	w.tailLen = uint8(len(w.tail) - i)
+	w.TailStart = uint8(i)
+	w.TailLen = uint8(len(w.Tail) - i)
 }
 
 // addWeightUint materializes only the exponent positions aligned with small.
 // A carry through the untouched prefix becomes one changed digit and a run of
 // zeroes, regardless of how long that prefix is.
-func addWeightUint(w *decimalWeight, magnitude []byte, small uint64) {
-	k := uintDigits(small)
+func addWeightUint(w *DecimalWeight, magnitude []byte, small uint64) {
+	k := UintDigits(small)
 	prefixEnd := len(magnitude) - k
 	if prefixEnd < 0 {
 		prefixEnd = 0
 	}
-	tailStart := len(w.tail) - k
+	tailStart := len(w.Tail) - k
 	rest := small
 	carry := 0
 	for pos := k - 1; pos >= 0; pos-- {
@@ -345,13 +340,13 @@ func addWeightUint(w *decimalWeight, magnitude []byte, small uint64) {
 		}
 		sum := sourceDigit + int(rest%10) + carry
 		rest /= 10
-		w.tail[tailStart+pos] = byte(sum%10) + '0'
+		w.Tail[tailStart+pos] = byte(sum%10) + '0'
 		carry = sum / 10
 	}
-	w.tailStart = uint8(tailStart)
-	w.tailLen = uint8(k)
+	w.TailStart = uint8(tailStart)
+	w.TailLen = uint8(k)
 	if carry == 0 {
-		w.prefix = magnitude[:prefixEnd]
+		w.Prefix = magnitude[:prefixEnd]
 		return
 	}
 
@@ -360,24 +355,24 @@ func addWeightUint(w *decimalWeight, magnitude []byte, small uint64) {
 		p--
 	}
 	if p >= 0 {
-		w.prefix = magnitude[:p]
-		w.middle = magnitude[p] + 1
-		w.hasMiddle = true
-		w.fillLen = prefixEnd - p - 1
+		w.Prefix = magnitude[:p]
+		w.Middle = magnitude[p] + 1
+		w.HasMiddle = true
+		w.FillLen = prefixEnd - p - 1
 	} else {
-		w.middle = '1'
-		w.hasMiddle = true
-		w.fillLen = prefixEnd
+		w.Middle = '1'
+		w.HasMiddle = true
+		w.FillLen = prefixEnd
 	}
-	w.fill = '0'
+	w.Fill = '0'
 }
 
 // subtractWeightUint requires magnitude > small. A borrow through the
 // untouched prefix becomes one changed digit and a run of nines.
-func subtractWeightUint(w *decimalWeight, magnitude []byte, small uint64) {
-	k := uintDigits(small)
+func subtractWeightUint(w *DecimalWeight, magnitude []byte, small uint64) {
+	k := UintDigits(small)
 	prefixEnd := len(magnitude) - k
-	tailStart := len(w.tail) - k
+	tailStart := len(w.Tail) - k
 	rest := small
 	borrow := 0
 	for pos := k - 1; pos >= 0; pos-- {
@@ -390,12 +385,12 @@ func subtractWeightUint(w *decimalWeight, magnitude []byte, small uint64) {
 		} else {
 			borrow = 0
 		}
-		w.tail[tailStart+pos] = byte(diff) + '0'
+		w.Tail[tailStart+pos] = byte(diff) + '0'
 	}
-	w.tailStart = uint8(tailStart)
-	w.tailLen = uint8(k)
+	w.TailStart = uint8(tailStart)
+	w.TailLen = uint8(k)
 	if borrow == 0 {
-		w.prefix = magnitude[:prefixEnd]
+		w.Prefix = magnitude[:prefixEnd]
 		trimWeightTail(w)
 		return
 	}
@@ -405,55 +400,55 @@ func subtractWeightUint(w *decimalWeight, magnitude []byte, small uint64) {
 		p--
 	}
 	// magnitude starts nonzero and is larger than small, so a lender exists.
-	w.prefix = magnitude[:p]
-	w.middle = magnitude[p] - 1
-	if p > 0 || w.middle != '0' {
-		w.hasMiddle = true
+	w.Prefix = magnitude[:p]
+	w.Middle = magnitude[p] - 1
+	if p > 0 || w.Middle != '0' {
+		w.HasMiddle = true
 	}
-	w.fill = '9'
-	w.fillLen = prefixEnd - p - 1
+	w.Fill = '9'
+	w.FillLen = prefixEnd - p - 1
 	trimWeightTail(w)
 }
 
 // trimWeightTail removes leading zeroes only when no earlier segment makes
 // those zeroes positional.
-func trimWeightTail(w *decimalWeight) {
-	if len(w.prefix) != 0 || w.hasMiddle || w.fillLen != 0 {
+func trimWeightTail(w *DecimalWeight) {
+	if len(w.Prefix) != 0 || w.HasMiddle || w.FillLen != 0 {
 		return
 	}
-	start := int(w.tailStart)
-	end := start + int(w.tailLen)
-	for start < end && w.tail[start] == '0' {
+	start := int(w.TailStart)
+	end := start + int(w.TailLen)
+	for start < end && w.Tail[start] == '0' {
 		start++
 	}
-	w.tailStart = uint8(start)
-	w.tailLen = uint8(end - start)
+	w.TailStart = uint8(start)
+	w.TailLen = uint8(end - start)
 }
 
 // compareDecimals returns the sign of a - b.
-func compareDecimals(a, b *decimal) int {
+func compareDecimals(a, b *Decimal) int {
 	switch {
-	case a.zero && b.zero:
+	case a.Zero && b.Zero:
 		return 0
-	case a.zero:
-		if b.neg {
+	case a.Zero:
+		if b.Neg {
 			return 1
 		}
 		return -1
-	case b.zero:
-		if a.neg {
+	case b.Zero:
+		if a.Neg {
 			return -1
 		}
 		return 1
 	}
-	if a.neg != b.neg {
-		if a.neg {
+	if a.Neg != b.Neg {
+		if a.Neg {
 			return -1
 		}
 		return 1
 	}
 	mag := compareMagnitude(a, b)
-	if a.neg {
+	if a.Neg {
 		return -mag
 	}
 	return mag
@@ -461,55 +456,55 @@ func compareDecimals(a, b *decimal) int {
 
 // compareMagnitude compares the absolute values of two nonzero decompositions:
 // larger magnitude returns +1.
-func compareMagnitude(a, b *decimal) int {
-	if weight := compareDecimalWeights(&a.weight, &b.weight); weight != 0 {
+func compareMagnitude(a, b *Decimal) int {
+	if weight := compareDecimalWeights(&a.Weight, &b.Weight); weight != 0 {
 		return weight
 	}
 	return compareSignificantDigits(a, b)
 }
 
-func compareDecimalWeights(a, b *decimalWeight) int {
-	if !a.wide && !b.wide {
+func compareDecimalWeights(a, b *DecimalWeight) int {
+	if !a.Wide && !b.Wide {
 		switch {
-		case a.compact < b.compact:
+		case a.Compact < b.Compact:
 			return -1
-		case a.compact > b.compact:
+		case a.Compact > b.Compact:
 			return 1
 		default:
 			return 0
 		}
 	}
 	var (
-		aw decimalWeight
-		bw decimalWeight
+		aw DecimalWeight
+		bw DecimalWeight
 	)
-	if !a.wide {
-		aw = wideWeightFromInt64(a.compact)
+	if !a.Wide {
+		aw = wideWeightFromInt64(a.Compact)
 		a = &aw
 	}
-	if !b.wide {
-		bw = wideWeightFromInt64(b.compact)
+	if !b.Wide {
+		bw = wideWeightFromInt64(b.Compact)
 		b = &bw
 	}
 
-	an := weightMagnitudeLen(a)
-	bn := weightMagnitudeLen(b)
+	an := WeightLen(a)
+	bn := WeightLen(b)
 	switch {
 	case an == 0 && bn == 0:
 		return 0
 	case an == 0:
-		if b.neg {
+		if b.Neg {
 			return 1
 		}
 		return -1
 	case bn == 0:
-		if a.neg {
+		if a.Neg {
 			return -1
 		}
 		return 1
 	}
-	if a.neg != b.neg {
-		if a.neg {
+	if a.Neg != b.Neg {
+		if a.Neg {
 			return -1
 		}
 		return 1
@@ -524,8 +519,8 @@ func compareDecimalWeights(a, b *decimalWeight) int {
 		}
 	} else {
 		for i := 0; i < an; i++ {
-			ad := weightMagnitudeDigit(a, i)
-			bd := weightMagnitudeDigit(b, i)
+			ad := WeightDigit(a, i)
+			bd := WeightDigit(b, i)
 			if ad == bd {
 				continue
 			}
@@ -537,20 +532,21 @@ func compareDecimalWeights(a, b *decimalWeight) int {
 			break
 		}
 	}
-	if a.neg {
+	if a.Neg {
 		return -cmp
 	}
 	return cmp
 }
 
-func wideWeightFromInt64(v int64) decimalWeight {
-	w := decimalWeight{wide: true, neg: v < 0}
-	setWeightUint(&w, absInt64(v))
+func wideWeightFromInt64(v int64) DecimalWeight {
+	w := DecimalWeight{Wide: true, Neg: v < 0}
+	setWeightUint(&w, AbsInt64(v))
 	return w
 }
 
-func weightMagnitudeLen(w *decimalWeight) int {
-	return len(w.prefix) + boolInt(w.hasMiddle) + w.fillLen + int(w.tailLen)
+// WeightLen returns the number of digits of w's magnitude.
+func WeightLen(w *DecimalWeight) int {
+	return len(w.Prefix) + boolInt(w.HasMiddle) + w.FillLen + int(w.TailLen)
 }
 
 func boolInt(v bool) int {
@@ -560,33 +556,34 @@ func boolInt(v bool) int {
 	return 0
 }
 
-func weightMagnitudeDigit(w *decimalWeight, i int) byte {
-	if i < len(w.prefix) {
-		return w.prefix[i]
+// WeightDigit returns the i-th digit of w's magnitude.
+func WeightDigit(w *DecimalWeight, i int) byte {
+	if i < len(w.Prefix) {
+		return w.Prefix[i]
 	}
-	i -= len(w.prefix)
-	if w.hasMiddle {
+	i -= len(w.Prefix)
+	if w.HasMiddle {
 		if i == 0 {
-			return w.middle
+			return w.Middle
 		}
 		i--
 	}
-	if i < w.fillLen {
-		return w.fill
+	if i < w.FillLen {
+		return w.Fill
 	}
-	i -= w.fillLen
-	return w.tail[int(w.tailStart)+i]
+	i -= w.FillLen
+	return w.Tail[int(w.TailStart)+i]
 }
 
 // compareSignificantDigits compares two aligned significant-digit sequences
 // (same weight): digit by digit, and when one is a prefix of the other the
 // longer sequence is the larger magnitude, since trailing significant digits
 // only add value.
-func compareSignificantDigits(a, b *decimal) int {
+func compareSignificantDigits(a, b *Decimal) int {
 	i := 0
 	for {
-		ad, aok := significantDigitAt(a, i)
-		bd, bok := significantDigitAt(b, i)
+		ad, aok := SignificantDigit(a, i)
+		bd, bok := SignificantDigit(b, i)
 		if !aok || !bok {
 			switch {
 			case aok == bok:
@@ -607,15 +604,15 @@ func compareSignificantDigits(a, b *decimal) int {
 	}
 }
 
-// significantDigitAt returns the ith significant digit of d, spanning the
+// SignificantDigit returns the ith significant digit of d, spanning the
 // integer then the fraction run, and false once the digits are exhausted.
-func significantDigitAt(d *decimal, i int) (byte, bool) {
-	if i < len(d.intDigits) {
-		return d.intDigits[i], true
+func SignificantDigit(d *Decimal, i int) (byte, bool) {
+	if i < len(d.IntDigits) {
+		return d.IntDigits[i], true
 	}
-	i -= len(d.intDigits)
-	if i < len(d.fracDigits) {
-		return d.fracDigits[i], true
+	i -= len(d.IntDigits)
+	if i < len(d.FracDigits) {
+		return d.FracDigits[i], true
 	}
 	return 0, false
 }

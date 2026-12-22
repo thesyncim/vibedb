@@ -13,6 +13,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	queryengine "github.com/thesyncim/vibedb/query"
@@ -143,7 +144,7 @@ func (state *extreme) replaces(in extremeInput, maximum bool, order queryengine.
 	case in.isInt && state.isInt:
 		c = cmpInt64(in.ival, state.ival)
 	default:
-		c = queryengine.CompareValidatedJSONNumbers(in.spelling, state.number)
+		c = filterterm.CompareValidatedJSONNumbers(in.spelling, state.number)
 	}
 	if maximum {
 		c = -c

@@ -1,6 +1,10 @@
 package query
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/thesyncim/vibedb/internal/filterterm"
+)
 
 // GROUP BY key encoding.
 //
@@ -45,15 +49,15 @@ func scalarGroupKeyBytes(s scalar) int64 {
 		if s.isInt {
 			return int64GroupKeyBytes(s.ival)
 		}
-		d := parseDecimal(s.num)
-		if d.zero {
+		d := filterterm.ParseDecimal(s.num)
+		if d.Zero {
 			return 2
 		}
 		var weightBytes int64
-		if !d.weight.wide {
-			weightBytes = compactWeightKeyBytes(d.weight.compact)
+		if !d.Weight.Wide {
+			weightBytes = compactWeightKeyBytes(d.Weight.Compact)
 		} else {
-			magnitude := weightMagnitudeLen(&d.weight)
+			magnitude := filterterm.WeightLen(&d.Weight)
 			weightBytes = 1
 			if magnitude != 0 {
 				weightBytes = saturatedBytes(
@@ -62,7 +66,7 @@ func scalarGroupKeyBytes(s scalar) int64 {
 				)
 			}
 		}
-		digits := saturatedBytes(int64(len(d.intDigits)), int64(len(d.fracDigits)))
+		digits := saturatedBytes(int64(len(d.IntDigits)), int64(len(d.FracDigits)))
 		return saturatedBytes(
 			3,
 			saturatedBytes(
@@ -364,51 +368,51 @@ func appendNumberKey(dst []byte, num []byte) []byte {
 	if out, ok := appendPlainIntegerNumberKey(dst, num); ok {
 		return out
 	}
-	d := parseDecimal(num)
+	d := filterterm.ParseDecimal(num)
 	dst = append(dst, gkNumber)
-	if d.zero {
+	if d.Zero {
 		return append(dst, 0x00) // zero marker, unsigned
 	}
 	neg := byte(0)
-	if d.neg {
+	if d.Neg {
 		neg = 1
 	}
 	dst = append(dst, 0x01, neg)
-	dst = appendWeightKey(dst, d.weight)
-	sigLen := len(d.intDigits) + len(d.fracDigits)
+	dst = appendWeightKey(dst, d.Weight)
+	sigLen := len(d.IntDigits) + len(d.FracDigits)
 	if sigLen < 0x80 {
 		dst = append(dst, byte(sigLen))
 	} else {
 		dst = binary.AppendUvarint(dst, uint64(sigLen))
 	}
-	dst = append(dst, d.intDigits...)
-	return append(dst, d.fracDigits...)
+	dst = append(dst, d.IntDigits...)
+	return append(dst, d.FracDigits...)
 }
 
 // appendWeightKey emits one canonical adjusted decimal weight. It appends
 // directly from the weight's source view and fixed tail; no exponent-sized
 // intermediate is allocated.
-func appendWeightKey(dst []byte, w decimalWeight) []byte {
-	if !w.wide {
-		return appendCompactWeightKey(dst, w.compact)
+func appendWeightKey(dst []byte, w filterterm.DecimalWeight) []byte {
+	if !w.Wide {
+		return appendCompactWeightKey(dst, w.Compact)
 	}
-	n := weightMagnitudeLen(&w)
+	n := filterterm.WeightLen(&w)
 	if n == 0 {
 		return append(dst, 0x00)
 	}
 	neg := byte(0)
-	if w.neg {
+	if w.Neg {
 		neg = 1
 	}
 	dst = append(dst, 0x01, neg)
 	dst = binary.AppendUvarint(dst, uint64(n))
-	dst = append(dst, w.prefix...)
-	if w.hasMiddle {
-		dst = append(dst, w.middle)
+	dst = append(dst, w.Prefix...)
+	if w.HasMiddle {
+		dst = append(dst, w.Middle)
 	}
-	for i := 0; i < w.fillLen; i++ {
-		dst = append(dst, w.fill)
+	for i := 0; i < w.FillLen; i++ {
+		dst = append(dst, w.Fill)
 	}
-	start := int(w.tailStart)
-	return append(dst, w.tail[start:start+int(w.tailLen)]...)
+	start := int(w.TailStart)
+	return append(dst, w.Tail[start:start+int(w.TailLen)]...)
 }

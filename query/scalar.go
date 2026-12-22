@@ -3,6 +3,7 @@ package query
 import (
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -164,13 +165,13 @@ func compareScalar(a, b scalar) int {
 		// existing decimal-byte path.
 		if a.isInt && len(a.num) == 0 {
 			var raw [20]byte
-			return compareNumberBytes(strconv.AppendInt(raw[:0], a.ival, 10), b.num)
+			return filterterm.CompareValidatedJSONNumbers(strconv.AppendInt(raw[:0], a.ival, 10), b.num)
 		}
 		if b.isInt && len(b.num) == 0 {
 			var raw [20]byte
-			return -compareNumberBytes(strconv.AppendInt(raw[:0], b.ival, 10), a.num)
+			return -filterterm.CompareValidatedJSONNumbers(strconv.AppendInt(raw[:0], b.ival, 10), a.num)
 		}
-		return compareNumberBytes(a.num, b.num)
+		return filterterm.CompareValidatedJSONNumbers(a.num, b.num)
 	case kindString:
 		switch {
 		case a.sval < b.sval:

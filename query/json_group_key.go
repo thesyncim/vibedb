@@ -3,6 +3,7 @@ package query
 import (
 	"encoding/binary"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -103,7 +104,7 @@ func appendFastPlainIntegerGroupKey(dst, value []byte) ([]byte, bool) {
 	case weight < 100:
 		dst = append(dst, 0x01, 0x00, 0x02, byte('0'+weight/10), byte('0'+weight%10))
 	default:
-		dst = appendWeightKey(dst, decimalWeight{compact: int64(weight)})
+		dst = appendWeightKey(dst, filterterm.DecimalWeight{Compact: int64(weight)})
 	}
 	if len(sig) < 0x80 {
 		dst = append(dst, byte(len(sig)))

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -892,7 +893,7 @@ func jsonStrings(docs [][]byte) []string {
 
 // --- exact decimal comparator ---------------------------------------------
 
-// Given two validated JSON number spellings, when compareNumberBytes orders
+// Given two validated JSON number spellings, when filterterm.CompareValidatedJSONNumbers orders
 // them, then the sign agrees with math/big's exact rational comparison, and
 // two spellings share a group key exactly when they are equal — the invariant
 // that keeps WHERE, GROUP BY, and ORDER BY consistent past float64's mantissa.
@@ -907,10 +908,10 @@ func TestNumberOrderingMatchesBigRat(t *testing.T) {
 	}
 	for _, a := range spellings {
 		for _, b := range spellings {
-			gotSign := sign(compareNumberBytes([]byte(a), []byte(b)))
+			gotSign := sign(filterterm.CompareValidatedJSONNumbers([]byte(a), []byte(b)))
 			wantSign := ratOf(a).Cmp(ratOf(b))
 			if gotSign != wantSign {
-				t.Fatalf("compareNumberBytes(%s,%s)=%d want %d", a, b, gotSign, wantSign)
+				t.Fatalf("filterterm.CompareValidatedJSONNumbers(%s,%s)=%d want %d", a, b, gotSign, wantSign)
 			}
 			ka := string(appendNumberKey(nil, []byte(a)))
 			kb := string(appendNumberKey(nil, []byte(b)))

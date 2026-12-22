@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -1475,7 +1476,7 @@ func scalarExactInt64(v scalar) (int64, bool) {
 	if iv, ok := parseExactInt64JSON(v.num); ok {
 		return iv, true
 	}
-	d := parseDecimal(v.num)
+	d := filterterm.ParseDecimal(v.num)
 	return decimalToExactInt64(&d)
 }
 

@@ -1,6 +1,7 @@
 package query
 
 import (
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -426,7 +427,7 @@ func rawEqualsScalar(raw vibejson.RawValue, lit scalar, text *[]byte) bool {
 		return ok && value == lit.bval
 	case kindNumber:
 		value, ok := raw.NumberBytes()
-		return ok && compareNumberBytes(value, lit.num) == 0
+		return ok && filterterm.CompareValidatedJSONNumbers(value, lit.num) == 0
 	case kindString:
 		if value, ok := raw.StringBytes(); ok {
 			return equalBytesString(value, lit.sval)
