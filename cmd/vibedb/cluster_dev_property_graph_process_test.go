@@ -2,13 +2,14 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/loopbackport"
 )
 
 // TestClusterDevPropertyGraphStateIsSharedAndPersistent verifies that
@@ -40,14 +41,9 @@ func TestClusterDevPropertyGraphStateIsSharedAndPersistent(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	root = filepath.Join(root, "r")
-	addrs := make([]string, 3)
-	for i := range addrs {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addrs[i] = listener.Addr().String()
-		_ = listener.Close()
+	addrs, err := loopbackport.ReserveN(3)
+	if err != nil {
+		t.Fatal(err)
 	}
 	start := func() *devSupervisorProcess {
 		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/loopbackport"
 )
 
 // A CREATE TABLE whose provisioning fails must leave no durable half-state:
@@ -52,12 +54,10 @@ func TestClusterDevFailedCreateTableRollsBackAcrossRestart(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	root = filepath.Join(root, "r")
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	pgAddr, err := loopbackport.Reserve()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pgAddr := listener.Addr().String()
-	_ = listener.Close()
 
 	start := func() *devSupervisorProcess {
 		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",
