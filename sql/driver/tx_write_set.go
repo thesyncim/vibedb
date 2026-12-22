@@ -39,6 +39,18 @@ func (w *txWriteSet) get(key string) (txMutation, bool) {
 	return txMutation{}, false
 }
 
+// position returns key's place in first-write order.
+func (w *txWriteSet) position(key string) (int, bool) {
+	if w.spill != nil {
+		i, _, ok := w.spill.find(key, w.spill.hash(key))
+		return int(i), ok
+	}
+	if m, ok := w.pending[key]; ok {
+		return m.at, true
+	}
+	return 0, false
+}
+
 // has reports whether key has a pending entry.
 func (w *txWriteSet) has(key string) bool {
 	if w.spill != nil {
@@ -71,6 +83,7 @@ func (w *txWriteSet) insert(key string, entry *txMutation) {
 	if w.pending == nil {
 		w.pending = make(map[string]*txMutation)
 	}
+	entry.at = len(w.order)
 	w.pending[key] = entry
 	w.order = append(w.order, key)
 }

@@ -10,6 +10,7 @@ package stmt
 
 import (
 	"context"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 )
@@ -69,7 +70,16 @@ type Write struct {
 	to   Target
 	rows int64
 	emit func() error // w.flush, bound once
+	undo uncanceled
 }
+
+// uncanceled is context.WithoutCancel without its allocation. It lives only
+// for the undo of one statement.
+type uncanceled struct{ context.Context }
+
+func (*uncanceled) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (*uncanceled) Done() <-chan struct{}       { return nil }
+func (*uncanceled) Err() error                  { return nil }
 
 // Target is what a statement writes: a table and the rules and steps that
 // come with it. Rules may be nil. After steps run in order.
@@ -102,7 +112,14 @@ func (w *Write) Run(ctx context.Context, src Source, to Target) (int64, error) {
 	if err == nil {
 		return rows, to.Txn.Release(ctx, mark)
 	}
-	if undo := to.Txn.RollbackTo(context.WithoutCancel(ctx), mark); undo != nil {
+	// Undo must finish even when the statement was canceled.
+	w.undo.Context = ctx
+	undo := to.Txn.RollbackTo(&w.undo, mark)
+	if undo == nil {
+		undo = to.Txn.Release(&w.undo, mark)
+	}
+	w.undo.Context = nil
+	if undo != nil {
 		return 0, &UndoError{Cause: err, Undo: undo}
 	}
 	return 0, err

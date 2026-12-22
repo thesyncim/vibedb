@@ -62,6 +62,24 @@ func (t *tx) savepoint(name string) error {
 			ErrTooManySavepoints, maxSavepointFrames,
 		)
 	}
+	if t.ddl != nil {
+		if err := t.ddlSavepointBackupAllowed(); err != nil {
+			return err
+		}
+	}
+	t.pushMark(name)
+	if t.ddl != nil {
+		t.savepoints[len(t.savepoints)-1].ddlBackup = t.captureDDLSavepoint()
+	}
+	if t.conn != nil && t.conn.temps != nil {
+		_ = t.conn.temps.savepoint(name)
+	}
+	return nil
+}
+
+// pushMark records the current state of every table's writes. The innermost
+// marks reuse one of the transaction's spare frames.
+func (t *tx) pushMark(name string) {
 	frame := savepointFrame{
 		name:       name,
 		rowLockLen: len(t.rowLocks),
@@ -83,17 +101,7 @@ func (t *tx) savepoint(name string) error {
 	for tableName, state := range t.tables {
 		frame.markTable(tableName, state.writes.count(), state.stagedBytes)
 	}
-	if t.ddl != nil {
-		if err := t.ddlSavepointBackupAllowed(); err != nil {
-			return err
-		}
-		frame.ddlBackup = t.captureDDLSavepoint()
-	}
 	t.savepoints = append(t.savepoints, frame)
-	if t.conn != nil && t.conn.temps != nil {
-		_ = t.conn.temps.savepoint(name)
-	}
-	return nil
 }
 
 // attachTableToSavepoints extends every live mark when Read Committed first
@@ -141,14 +149,8 @@ func (t *tx) rollbackToSavepoint(name string) error {
 	if !found {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
-	frame := t.savepoints[index]
-	if t.conn != nil {
-		t.conn.portals.RollbackTo(frame.portalMark)
-	}
-	if t.conn != nil && t.conn.db != nil && frame.rowLockLen < len(t.rowLocks) {
-		t.conn.db.rowLocks.releaseFrom(t, frame.rowLockLen)
-	}
-	if frame.ddlBackup != nil {
+	if frame := t.savepoints[index]; frame.ddlBackup != nil {
+		t.releaseSince(&frame)
 		t.restoreDDLSavepoint(frame.ddlBackup)
 		// Keep the named mark; discard every mark established after it.
 		clear(t.savepoints[index+1:])
@@ -171,6 +173,31 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		}
 		return nil
 	}
+	if err := t.restoreMark(index); err != nil {
+		return err
+	}
+	if t.conn != nil && t.conn.temps != nil {
+		_ = t.conn.temps.rollbackToSavepoint(name)
+	}
+	return nil
+}
+
+// releaseSince closes the portals and drops the row locks taken since frame.
+func (t *tx) releaseSince(frame *savepointFrame) {
+	if t.conn == nil {
+		return
+	}
+	t.conn.portals.RollbackTo(frame.portalMark)
+	if t.conn.db != nil && frame.rowLockLen < len(t.rowLocks) {
+		t.conn.db.rowLocks.releaseFrom(t, frame.rowLockLen)
+	}
+}
+
+// restoreMark undoes every write made since the mark at index and keeps that
+// mark.
+func (t *tx) restoreMark(index int) error {
+	frame := t.savepoints[index]
+	t.releaseSince(&frame)
 	for tableName, mark := range frame.tables {
 		state := t.tables[tableName]
 		if state == nil {
@@ -191,9 +218,6 @@ func (t *tx) rollbackToSavepoint(name string) error {
 			mark.orderLen = state.writes.count()
 			mark.stagedBytes = state.stagedBytes
 		}
-	}
-	if t.conn != nil && t.conn.temps != nil {
-		_ = t.conn.temps.rollbackToSavepoint(name)
 	}
 	return nil
 }
@@ -273,7 +297,7 @@ func cloneTxMutation(src *txMutation) *txMutation {
 	}
 	dst := &txMutation{
 		remove: src.remove, existed: src.existed,
-		conflictRevision: src.conflictRevision,
+		conflictRevision: src.conflictRevision, at: src.at,
 	}
 	if len(src.document()) != 0 {
 		dst.bytes = append([]byte(nil), src.document()...)

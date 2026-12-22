@@ -3,6 +3,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,6 +126,8 @@ type compiledTableConstraints struct {
 	// completes says an INSERT may change the row it was given: a default,
 	// a type input rule or a generated column applies.
 	completes bool
+	// perRow says some DEFAULT is new for every row, such as a sequence.
+	perRow bool
 	// triggers says row or statement trigger programs run.
 	triggers bool
 }
@@ -229,6 +232,8 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 	}
 	cc.completes = len(cc.defaults) != 0 || len(cc.typed) != 0 ||
 		hasGeneratedColumns(meta) || hasJSONColumns(meta) || hasArrayColumns(meta)
+	cc.perRow = meta.Schema != nil &&
+		slices.ContainsFunc(meta.Schema.Fields, func(f schemaFieldMeta) bool { return f.defaultPerRow() })
 	cc.triggers = hasTriggerActions(meta)
 	return cc
 }

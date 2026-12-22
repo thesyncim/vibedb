@@ -25,6 +25,7 @@ type txMutation struct {
 	remove           bool
 	existed          bool
 	conflictRevision uint64
+	at               int // place in the write set's order, while on the heap
 }
 
 // document returns the staged row image. The slice is valid until the next
@@ -55,6 +56,7 @@ type primaryMutationGuard struct {
 }
 
 type txDMLWork struct {
+	insert      insertWork
 	seen        map[string]struct{}
 	staged      []stagedTxMutation
 	batch, keys []byte
@@ -62,6 +64,7 @@ type txDMLWork struct {
 type txTable struct {
 	reusable        mutationPool
 	work            *txDMLWork
+	access          *txTableAccess
 	readCut         *replicatedstate.DataReadCut
 	readRelation    replication.RelationID
 	filterSource    query.FileFilterSource
@@ -121,7 +124,7 @@ type txTable struct {
 type tx struct {
 	mutationCtx       cooperativeContext
 	native            bool
-	markSpare         [2]*txMarkScratch
+	markSpare         [8]*txMarkScratch // a trigger that writes nests several
 	borrowedSnapshots bool
 	conn              *conn
 	// shellsKept reports that this transaction's table shells were already
@@ -391,6 +394,7 @@ func resetTableState(
 	*state = txTable{
 		reusable:         reusable,
 		work:             state.work,
+		access:           state.access,
 		name:             name,
 		incarnation:      layout.incarnation,
 		primaryKey:       layout.primaryKey,

@@ -140,6 +140,31 @@ type Claims struct {
 
 // Read looks up every key the batch needs.
 func (k *Claims) Read(ctx context.Context, r Reader, c *Changes) error {
+	k.collect(c)
+	if len(k.keys) == 0 {
+		return nil
+	}
+	k.rows.Reset()
+	err := r.Get(ctx, k.keys, &k.rows, k.found)
+	k.rows.Reset()
+	return err
+}
+
+// KeyReader tells whether keys exist without reading their rows.
+type KeyReader interface {
+	Exists(ctx context.Context, keys [][]byte, found []bool) error
+}
+
+// ReadKeys is Read for a backend that need not read rows to find their keys.
+func (k *Claims) ReadKeys(ctx context.Context, r KeyReader, c *Changes) error {
+	k.collect(c)
+	if len(k.keys) == 0 {
+		return nil
+	}
+	return r.Exists(ctx, k.keys, k.found)
+}
+
+func (k *Claims) collect(c *Changes) {
 	k.keys, k.next = k.keys[:0], 0
 	n := c.Len()
 	for i := range n {
@@ -149,20 +174,13 @@ func (k *Claims) Read(ctx context.Context, r Reader, c *Changes) error {
 	}
 	k.found = slices.Grow(k.found[:0], len(k.keys))[:len(k.keys)]
 	clear(k.found)
-	if len(k.keys) == 0 {
-		return nil
-	}
-	if n > 1 {
+	if n > 1 && len(k.keys) != 0 {
 		sides := n
 		if c.old.Len() != 0 {
 			sides = 2 * n
 		}
 		k.reset(sides)
 	}
-	k.rows.Reset()
-	err := r.Get(ctx, k.keys, &k.rows, k.found)
-	k.rows.Reset()
-	return err
 }
 
 // Take makes change i and reports whether its key was free. Call it once per
@@ -171,18 +189,19 @@ func (k *Claims) Take(c *Changes, i int) bool {
 	if len(k.found) == 0 {
 		return true
 	}
-	claims, free := c.claims(i), true
-	if claims {
-		free = !k.found[k.next]
-		k.next++
+	kind := c.Kind(i)
+	if kind == Update && !c.Moves(i) {
+		return true
 	}
-	if c.Len() == 1 {
-		return free
-	}
-	if kind := c.Kind(i); kind == Delete || kind == Update && claims {
+	if kind != Insert && c.rows > 1 {
 		k.mark(c, 2*i)
 	}
-	if claims {
+	if kind == Delete {
+		return true
+	}
+	free := !k.found[k.next]
+	k.next++
+	if c.rows > 1 {
 		if prior := k.mark(c, 2*i+1); prior != untouched {
 			free = prior == freed
 		}
