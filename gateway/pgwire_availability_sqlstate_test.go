@@ -155,7 +155,7 @@ func errorCode(body []byte) string {
 
 // newWriteClassPGServer serves the read-policy test catalog with a write
 // function under the test's control.
-func newWriteClassPGServer(t *testing.T, write func(Query) error, batch bool) (*pgwire.Server, *followerReadTestTransport) {
+func newWriteClassPGServer(t *testing.T, write func(Query) error, batch, transactions bool) (*pgwire.Server, *followerReadTestTransport) {
 	t.Helper()
 	executor, _, client := newTwoGroupFollowerReadExecutor(t, DefaultProfiles())
 	client.value = `{"id":"a"}`
@@ -171,6 +171,9 @@ func newWriteClassPGServer(t *testing.T, write func(Query) error, batch bool) (*
 			}
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}, nil
 		},
+	}
+	if transactions {
+		backend.DistributedTxn = newTransactionLegs(t, executor, client)
 	}
 	if batch {
 		// A block's buffered writes are committed as one batch. With a batch
@@ -194,10 +197,12 @@ func newWriteClassPGServer(t *testing.T, write func(Query) error, batch bool) (*
 
 // A write is 40001 only with positive proof that nothing was admitted;
 // an unavailable group without that proof is 40003, because the write may
-// have applied. Data refusals keep their own class.
+// have applied. A transaction that fails before its COMMIT is such proof.
+// Data refusals keep their own class.
 func TestPostgreSQLWriteAvailabilityClassRequiresProof(t *testing.T) {
 	const direct = `UPDATE messages SET body = 'x' WHERE id = 'a'`
 	const general = `UPDATE messages SET body = 'x' WHERE body = 'y'`
+	const fromSelect = `INSERT INTO messages SELECT id FROM messages`
 	notAdmitted := errors.Join(ErrDurableSQLNotAdmitted, ErrReplicatedLeader)
 	for _, tc := range []struct {
 		name    string
@@ -206,6 +211,7 @@ func TestPostgreSQLWriteAvailabilityClassRequiresProof(t *testing.T) {
 		write   func(Query) error
 		code    string
 		inBlock bool
+		ownTx   bool // refused as one request, so it runs in its own transaction
 	}{
 		{name: "unavailable after admission, untagged", sql: direct, leader: 2,
 			write: func(Query) error { return ErrReplicatedLeader }, code: "40003"},
@@ -217,6 +223,20 @@ func TestPostgreSQLWriteAvailabilityClassRequiresProof(t *testing.T) {
 		// the rows one request at a time.
 		{name: "too general for one request", sql: general, leader: 2,
 			write: func(Query) error { return ErrReplicatedSQLTransactionUnsupported }, code: "0A000"},
+		{name: "INSERT SELECT: proof from one of its requests is not proof", sql: fromSelect, leader: 2,
+			write: func(q Query) error {
+				if q.SQL == fromSelect {
+					return ErrReplicatedSQLTransactionUnsupported
+				}
+				return notAdmitted
+			}, code: "40003"},
+		{name: "own transaction: its read finds no leader", sql: general, leader: 0, ownTx: true,
+			write: func(q Query) error {
+				if q.SQL == general {
+					return ErrReplicatedSQLTransactionUnsupported
+				}
+				return nil
+			}, code: "40001"},
 		{name: "data refusal keeps its class", sql: direct, leader: 2,
 			write: func(Query) error {
 				return &ReplicatedDataRefusalError{Code: replicatedstate.ResultKeyExists, Table: "messages"}
@@ -225,7 +245,7 @@ func TestPostgreSQLWriteAvailabilityClassRequiresProof(t *testing.T) {
 			write: func(Query) error { return notAdmitted }, code: "40003"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, client := newWriteClassPGServer(t, tc.write, tc.inBlock)
+			server, client := newWriteClassPGServer(t, tc.write, tc.inBlock, tc.ownTx)
 			client.mu.Lock()
 			client.leader = tc.leader
 			client.mu.Unlock()

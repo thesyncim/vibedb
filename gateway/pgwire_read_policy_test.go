@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -26,8 +27,9 @@ const (
 )
 
 // readPolicyWrites is the write and DDL side of a PostgreSQLBackend under
-// test. A statement listed in generalize is refused as a direct write, which
-// sends it down the read-then-write path whose internal reads are under test.
+// test. A statement listed in generalize is refused as a direct write: UPDATE
+// and DELETE then run in their own transaction, INSERT ... SELECT reads its
+// source first. The reads either makes are under test.
 type readPolicyWrites struct {
 	mu         sync.Mutex
 	generalize map[string]bool
@@ -52,25 +54,119 @@ func (w *readPolicyWrites) schema(_ context.Context, _ serviceauthz.Authority, s
 	return nil
 }
 
+// transactionLegs are transaction participants whose scans are the shard
+// requests a real gateway sends. Rows and commits stay in memory.
+type transactionLegs struct {
+	*countingParticipants
+	shards *ReplicatedShardParticipantStore
+}
+
+func (p transactionLegs) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, _ *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
+	return p.shards.ScanKeyPage(ctx, groupID, prefix, after, limit)
+}
+
+func newTransactionLegs(t *testing.T, executor *Executor, client *followerReadTestTransport) *distributedtxn.InteractiveCoordinator {
+	t.Helper()
+	native, err := NewReplicatedExecutor(client, 3, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := serviceauthz.Authority{Node: [16]byte{0x71}, Generation: 1}
+	shards, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
+		Catalog: executor.catalog, Executor: native, Authority: authority, RecoveryAuthority: authority,
+		Tenant: []byte("read-policy"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
+		Participants: transactionLegs{
+			countingParticipants: &countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())},
+			shards:               shards,
+		},
+		Isolation: distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return coord
+}
+
+func messageKey(t *testing.T, id string) []byte {
+	t.Helper()
+	key, ok := orderedkey.AppendStringString(nil, id, orderedkey.Ascending)
+	if !ok {
+		t.Fatal("key")
+	}
+	return EncodeDistributedOrderedKey("messages", key)
+}
+
+// putMessage commits row id with body to every group: the fake transport lists
+// the same id in each.
+func putMessage(t *testing.T, coord *distributedtxn.InteractiveCoordinator, client *followerReadTestTransport, id, body string) {
+	t.Helper()
+	tx, err := coord.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Appendf(nil, `{"body":%q,"id":%q}`, body, id)
+	for _, route := range client.routes {
+		if err := tx.Put(t.Context(), DistributedShardGroupID(route.Distribution, route.Shard), messageKey(t, id), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// messageRows returns row id as each group that still has it stores it.
+func messageRows(t *testing.T, coord *distributedtxn.InteractiveCoordinator, client *followerReadTestTransport, id string) []string {
+	t.Helper()
+	tx, err := coord.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context())
+	var rows []string
+	for _, route := range client.routes {
+		doc, found, err := tx.Read(t.Context(), DistributedShardGroupID(route.Distribution, route.Shard), messageKey(t, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found {
+			rows = append(rows, string(doc))
+		}
+	}
+	return rows
+}
+
 func newReadPolicyPGServer(t *testing.T, profiles map[OperationClass]Profile) (*pgwire.Server, *Executor, *followerReadTestTransport, *readPolicyWrites) {
 	t.Helper()
 	executor, _, client := newTwoGroupFollowerReadExecutor(t, profiles)
 	client.value = `{"id":"a"}`
 	writes := &readPolicyWrites{generalize: map[string]bool{}}
+	return newReadPolicyBackendServer(t, executor, writes, nil), executor, client, writes
+}
+
+func newReadPolicyBackendServer(t *testing.T, executor *Executor, writes *readPolicyWrites, coord *distributedtxn.InteractiveCoordinator) *pgwire.Server {
+	t.Helper()
 	authority := serviceauthz.Authority{Node: [16]byte{0x71}, Generation: 1}
 	server, err := pgwire.NewServerWithBackend(&PostgreSQLBackend{
 		Executor: executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 			return authority, nil
 		},
-		Write: writes.write,
-		DDL:   writes.schema,
+		Write:          writes.write,
+		DDL:            writes.schema,
+		DistributedTxn: coord,
 	}, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = server.Close() })
-	return server, executor, client, writes
+	return server
 }
 
 // readPolicyLegs is what the transport saw since the last take.
@@ -328,7 +424,11 @@ func TestPostgreSQLReadPolicyKeepsWritesOnTheLeader(t *testing.T) {
 }
 
 func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles map[OperationClass]Profile) {
-	server, executor, client, writes := newReadPolicyPGServer(t, profiles)
+	executor, _, client := newTwoGroupFollowerReadExecutor(t, profiles)
+	client.value = `"a"`
+	writes := &readPolicyWrites{generalize: map[string]bool{}}
+	coord := newTransactionLegs(t, executor, client)
+	server := newReadPolicyBackendServer(t, executor, writes, coord)
 	wall := fixStaleReadClock(executor)
 	session := openSQLDiagnosticWireSession(t, server)
 	readPolicyCommand(t, session, `SET vibedb.read_policy = '`+policy+`'`)
@@ -337,11 +437,19 @@ func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles 
 		sql   string
 		reads int
 		ddl   bool
+		// left is what a write in its own transaction leaves of row a in
+		// each group.
+		left []string
+		tx   bool
 	}{
 		{sql: `INSERT INTO messages VALUES ('{"id":"b"}')`},
 		{sql: `UPDATE messages SET body = 'x' WHERE id = 'a'`},
 		{sql: `DELETE FROM messages WHERE id = 'a'`},
-		// INSERT ... SELECT reads its source through the Executor.
+		// A write by another condition than the key reads its rows in its own
+		// transaction; INSERT ... SELECT reads its source through the Executor.
+		{sql: `UPDATE messages SET body = 'x' WHERE body = 'y'`, reads: 2, tx: true,
+			left: []string{`{"body":"x","id":"a"}`, `{"body":"x","id":"a"}`}},
+		{sql: `DELETE FROM messages WHERE body = 'y'`, reads: 2, tx: true},
 		{sql: `INSERT INTO messages SELECT id FROM messages`, reads: 2},
 		{sql: `CREATE TABLE copies AS SELECT id FROM messages`, reads: 2, ddl: true},
 		{sql: `CREATE TABLE other (id TEXT PRIMARY KEY)`, ddl: true},
@@ -351,12 +459,21 @@ func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles 
 			writes.generalize[test.sql] = true
 			writes.mu.Unlock()
 		}
+		if test.tx {
+			putMessage(t, coord, client, "a", "y")
+		}
 		readPolicyCommand(t, session, test.sql)
 		expectStrongLegs(t, client, test.sql, test.reads)
 		writes.mu.Lock()
 		wrote, schema := len(writes.writes), len(writes.ddl)
 		writes.writes, writes.ddl = nil, nil
 		writes.mu.Unlock()
+		if test.tx {
+			if rows := messageRows(t, coord, client, "a"); !equalStrings(rows, test.left) {
+				t.Fatalf("%s: rows=%q, want %q", test.sql, rows, test.left)
+			}
+			continue
+		}
 		if (test.ddl && schema != 1) || (!test.ddl && wrote == 0) {
 			t.Fatalf("%s: writes=%d ddl=%d", test.sql, wrote, schema)
 		}
