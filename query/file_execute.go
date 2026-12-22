@@ -310,6 +310,8 @@ type fileWorkspace struct {
 	spans []*fileSpanReader
 	// fastGroups is the zero-alloc open-addressed table for single-int GROUP BY.
 	fastGroups fastIntGroupTable
+	// fastFilter holds reusable sink state for single-column fast COUNT/MIN/MAX.
+	fastFilter fastColumnFilterState
 
 	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
 	columnar *fileColumnarScratch
@@ -355,6 +357,7 @@ func (w *fileWorkspace) release() {
 	w.workers, w.bound, w.merge = nil, 0, nil
 	w.columns, w.spans = fileColumns{}, nil
 	w.fastGroups.release()
+	w.fastFilter.release()
 	w.segments = nil
 	w.arenas = nil
 	w.compact = [2]fileArena{}
@@ -1160,6 +1163,11 @@ func (p *plan) runFileSnapshotBatched(
 	}
 	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil {
 		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+			return res, fastStats, fastErr
+		}
+	}
+	if overlay == nil && columns != nil && p.singleRow && rangeSource == nil && n.workers == 1 {
+		if res, fastStats, handled, fastErr := p.tryRunFastColumnFilter(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
 	}
