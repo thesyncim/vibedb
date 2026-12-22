@@ -78,7 +78,7 @@ with load average 54-170, so compare rows of one run, not runs.
 | jsondoc    | clickhouse+lz4       |   37.85 |    432.2 |    253.9 |      0 |   4110 |
 | jsondoc    | clickhouse+zstd      |   23.74 |   1102.9 |    413.1 |      0 |   4134 |
 
-# Stored rows to shard reply
+## Stored rows to shard reply
 
 The shard's whole cost of a reply, from stored leaves to finished reply bytes
 (`BenchmarkScanToWire`, `BenchmarkInsertedScanToWire` and `BenchmarkQueryToWire`
@@ -92,7 +92,7 @@ cores at the end of the runs, so the ratios are more reliable than the times.
 Nothing here caches encoded leaves, and every path runs without allocations
 once warm.
 
-## Unfiltered scans and primary ranges
+### Unfiltered scans and primary ranges
 
 "read" is a separate measurement that reads the stored columns and encodes
 nothing, so noise can put it above colwire's own time. The rest of colwire's
@@ -147,7 +147,7 @@ read the 4,096-row ratios as the format's gain.
 One-row reads are dominated by finding the leaf; the spread between passes is
 as large as the difference on ints3.
 
-## Tables built by inserts
+### Tables built by inserts
 
 The same reads over a table filled by batches of 64 inserted rows instead of a
 bulk load. Reply sizes are identical.
@@ -190,7 +190,7 @@ bulk load. Reply sizes are identical.
 | sparse12 | 4,096 | 2,767 | 1,932 | 1.38 (1.20-1.43) |
 | sparse12 | 16,384 | 4,372 | 1,755 | 2.06 (2.01-3.11) |
 
-## Plans that produce cells
+### Plans that produce cells
 
 Filters, expressions, joins, sorts and aggregates still produce query cells
 and encode those, on the orders6 table. Times are per stored row.
@@ -210,7 +210,7 @@ and encode those, on the orders6 table. Times are per stored row.
 Producing the cells is nearly all of the time here, and the difference between
 the formats is within the spread of the passes: the medians are 0.95 to 1.01.
 
-## Small replies
+### Small replies
 
 `BenchmarkReplyEncode` takes an already executed small result, in ns per row.
 This is what the format costs a point read, whose rows arrive as cells.

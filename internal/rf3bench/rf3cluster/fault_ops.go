@@ -197,7 +197,7 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 			recoveredWALSize = st.Size()
 		}
 	}
-	seq, err := raftstore.NewNodeSubmissionSequencer(store, max(c.cfg.MaxRanges*2, 128))
+	seq, err := raftstore.NewNodeSubmissionSequencer(store, submissionCapacity(c.cfg.MaxRanges))
 	if err != nil {
 		_ = store.Close()
 		return recoveredWALSize, fmt.Errorf("NewNodeSubmissionSequencer: %w", err)
