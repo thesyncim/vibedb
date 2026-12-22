@@ -806,10 +806,8 @@ func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, env 
 			return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, err)
 		}
 		r.rawSrc.Bind(document)
-		src := query.FromValidatedRaw(&r.rawSrc)
 		env.bind(&r.exec.Options)
-		cur, runErr := r.stmt.RunInto(&r.exec, src, nil)
-		violated := runErr == nil && cur.Next()
+		violated, runErr := r.stmt.SelectsRow(&r.exec, &r.rawSrc)
 		check.runner.release(r)
 		if runErr != nil {
 			return fmt.Errorf("vibedb: evaluate CHECK (%s): %w", check.sql, runErr)
