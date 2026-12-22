@@ -4,11 +4,17 @@ package colbert
 
 import (
 	"math"
+	"math/bits"
 	"simd/archsimd"
 )
 
 func init() {
-	if !archsimd.X86.AVX2() || !archsimd.X86.FMA() {
+	if !archsimd.X86.AVX2() {
+		return
+	}
+	maxSim2BitImpl = maxSim2BitStridedAVX2
+	maxSimBinaryImpl = maxSimBinaryStridedAVX2
+	if !archsimd.X86.FMA() {
 		return
 	}
 	maxSimF32Impl = maxSimF32StridedAVX2
@@ -455,6 +461,285 @@ func maxSimSQ8AsymStridedAVX2(qF32 []float32, qSum []float32, dCodes []byte, dMe
 				r += q[k] * float32(int8(d[k]))
 			}
 			if s := dm.Offset*qs + dm.Scale*r; s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}
+
+func sumUint8x32Pop(v archsimd.Uint8x32) int {
+	sad := v.SumOf8AbsDiff(archsimd.BroadcastUint8x32(0))
+	var tmp [4]uint64
+	sad.StoreArray(&tmp)
+	return int(tmp[0] + tmp[1] + tmp[2] + tmp[3])
+}
+
+func sumUint8x16PopAVX(v archsimd.Uint8x16) int {
+	var tmp [16]byte
+	v.StoreArray(&tmp)
+	sum := 0
+	for i := 0; i < 16; i++ {
+		sum += int(tmp[i])
+	}
+	return sum
+}
+
+func dot2BitAVX2(qHi, qLo, dHi, dLo []byte) int {
+	n := len(qHi)
+	var hh, mid, ll int
+	i := 0
+	for i+32 <= n {
+		end := i + 15*32
+		if end > n {
+			end = n
+		}
+		accHH := archsimd.BroadcastUint8x32(0)
+		accMid := archsimd.BroadcastUint8x32(0)
+		accLL := archsimd.BroadcastUint8x32(0)
+		for ; i+32 <= end; i += 32 {
+			vqh := archsimd.LoadUint8x32(qHi[i : i+32])
+			vql := archsimd.LoadUint8x32(qLo[i : i+32])
+			vdh := archsimd.LoadUint8x32(dHi[i : i+32])
+			vdl := archsimd.LoadUint8x32(dLo[i : i+32])
+			accHH = accHH.Add(vqh.And(vdh).OnesCount())
+			accMid = accMid.Add(vqh.And(vdl).OnesCount()).Add(vql.And(vdh).OnesCount())
+			accLL = accLL.Add(vql.And(vdl).OnesCount())
+		}
+		hh += sumUint8x32Pop(accHH)
+		mid += sumUint8x32Pop(accMid)
+		ll += sumUint8x32Pop(accLL)
+	}
+	for ; i < n; i++ {
+		qh, ql, dh, dl := qHi[i], qLo[i], dHi[i], dLo[i]
+		hh += bits.OnesCount8(qh & dh)
+		mid += bits.OnesCount8(qh&dl) + bits.OnesCount8(ql&dh)
+		ll += bits.OnesCount8(ql & dl)
+	}
+	return (hh << 2) + (mid << 1) + ll
+}
+
+func dot2Bit16AVX(qH, qL, dH, dL archsimd.Uint8x16) int {
+	hh := qH.And(dH).OnesCount()
+	mid := qH.And(dL).OnesCount().Add(qL.And(dH).OnesCount())
+	ll := qL.And(dL).OnesCount()
+	hh2 := hh.Add(hh)
+	w := hh2.Add(hh2).Add(mid.Add(mid)).Add(ll)
+	return sumUint8x16PopAVX(w)
+}
+
+func maxSim2BitStridedAVX2(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta []Q2Meta, nQ, nD, dim, planeBytes int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	dimF := float32(dim)
+	tokBytes := 2 * planeBytes
+	var total float64
+
+	if planeBytes == 16 {
+		qi := 0
+		for ; qi+4 <= nQ; qi += 4 {
+			qb0, qb1, qb2, qb3 := (qi+0)*32, (qi+1)*32, (qi+2)*32, (qi+3)*32
+			q0H, q0L := archsimd.LoadUint8x16(qPlanes[qb0:qb0+16]), archsimd.LoadUint8x16(qPlanes[qb0+16:qb0+32])
+			q1H, q1L := archsimd.LoadUint8x16(qPlanes[qb1:qb1+16]), archsimd.LoadUint8x16(qPlanes[qb1+16:qb1+32])
+			q2H, q2L := archsimd.LoadUint8x16(qPlanes[qb2:qb2+16]), archsimd.LoadUint8x16(qPlanes[qb2+16:qb2+32])
+			q3H, q3L := archsimd.LoadUint8x16(qPlanes[qb3:qb3+16]), archsimd.LoadUint8x16(qPlanes[qb3+16:qb3+32])
+			qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
+			qo0, qo1, qo2, qo3 := dimF*qm0.Offset, dimF*qm1.Offset, dimF*qm2.Offset, dimF*qm3.Offset
+			qs0, qs1, qs2, qs3 := qm0.Scale*qm0.SumCode, qm1.Scale*qm1.SumCode, qm2.Scale*qm2.SumCode, qm3.Scale*qm3.SumCode
+			m0, m1, m2, m3 := float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				db := dj * 32
+				dHi, dLo := archsimd.LoadUint8x16(dPlanes[db:db+16]), archsimd.LoadUint8x16(dPlanes[db+16:db+32])
+				dm := dMeta[dj]
+				dmOff, dmScale := dm.Offset, dm.Scale
+				dmSum := dmScale * dm.SumCode
+
+				if s := qo0*dmOff + qm0.Offset*dmSum + dmOff*qs0 + qm0.Scale*dmScale*float32(dot2Bit16AVX(q0H, q0L, dHi, dLo)); s > m0 {
+					m0 = s
+				}
+				if s := qo1*dmOff + qm1.Offset*dmSum + dmOff*qs1 + qm1.Scale*dmScale*float32(dot2Bit16AVX(q1H, q1L, dHi, dLo)); s > m1 {
+					m1 = s
+				}
+				if s := qo2*dmOff + qm2.Offset*dmSum + dmOff*qs2 + qm2.Scale*dmScale*float32(dot2Bit16AVX(q2H, q2L, dHi, dLo)); s > m2 {
+					m2 = s
+				}
+				if s := qo3*dmOff + qm3.Offset*dmSum + dmOff*qs3 + qm3.Scale*dmScale*float32(dot2Bit16AVX(q3H, q3L, dHi, dLo)); s > m3 {
+					m3 = s
+				}
+			}
+			total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+		}
+		for ; qi < nQ; qi++ {
+			qb := qi * 32
+			qHi, qLo := archsimd.LoadUint8x16(qPlanes[qb:qb+16]), archsimd.LoadUint8x16(qPlanes[qb+16:qb+32])
+			qm := qMeta[qi]
+			qOff := dimF * qm.Offset
+			qSum := qm.Scale * qm.SumCode
+			best := float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				db := dj * 32
+				dHi, dLo := archsimd.LoadUint8x16(dPlanes[db:db+16]), archsimd.LoadUint8x16(dPlanes[db+16:db+32])
+				dm := dMeta[dj]
+				if s := qOff*dm.Offset + qm.Offset*(dm.Scale*dm.SumCode) + dm.Offset*qSum + qm.Scale*dm.Scale*float32(dot2Bit16AVX(qHi, qLo, dHi, dLo)); s > best {
+					best = s
+				}
+			}
+			total += float64(best)
+		}
+		return float32(total)
+	}
+
+	// Larger dims (e.g. 1024-dim BGE-M3): AVX2 256-bit fused bitplane scoring.
+	for qi := 0; qi < nQ; qi++ {
+		qBase := qi * tokBytes
+		qHi := qPlanes[qBase : qBase+planeBytes]
+		qLo := qPlanes[qBase+planeBytes : qBase+tokBytes]
+		qm := qMeta[qi]
+		qOff := dimF * qm.Offset
+		qSum := qm.Scale * qm.SumCode
+		best := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			dBase := dj * tokBytes
+			intDot := dot2BitAVX2(qHi, qLo, dPlanes[dBase:dBase+planeBytes], dPlanes[dBase+planeBytes:dBase+tokBytes])
+			dm := dMeta[dj]
+			if s := qOff*dm.Offset + qm.Offset*(dm.Scale*dm.SumCode) + dm.Offset*qSum + qm.Scale*dm.Scale*float32(intDot); s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}
+
+func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, dScale []float32, nQ, nD, dim, planeBytes int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	var total float64
+
+	if planeBytes == 16 {
+		qi := 0
+		for ; qi+4 <= nQ; qi += 4 {
+			vq0 := archsimd.LoadUint8x16(qPlanes[(qi+0)*16 : (qi+1)*16])
+			vq1 := archsimd.LoadUint8x16(qPlanes[(qi+1)*16 : (qi+2)*16])
+			vq2 := archsimd.LoadUint8x16(qPlanes[(qi+2)*16 : (qi+3)*16])
+			vq3 := archsimd.LoadUint8x16(qPlanes[(qi+3)*16 : (qi+4)*16])
+			qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
+			m0, m1, m2, m3 := float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
+				ds := dScale[dj]
+				if s := qs0 * ds * float32(dim-2*sumUint8x16PopAVX(vq0.Xor(vd).OnesCount())); s > m0 {
+					m0 = s
+				}
+				if s := qs1 * ds * float32(dim-2*sumUint8x16PopAVX(vq1.Xor(vd).OnesCount())); s > m1 {
+					m1 = s
+				}
+				if s := qs2 * ds * float32(dim-2*sumUint8x16PopAVX(vq2.Xor(vd).OnesCount())); s > m2 {
+					m2 = s
+				}
+				if s := qs3 * ds * float32(dim-2*sumUint8x16PopAVX(vq3.Xor(vd).OnesCount())); s > m3 {
+					m3 = s
+				}
+			}
+			total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+		}
+		for ; qi < nQ; qi++ {
+			vq := archsimd.LoadUint8x16(qPlanes[qi*16 : (qi+1)*16])
+			qs := qScale[qi]
+			best := float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
+				if s := qs * dScale[dj] * float32(dim-2*sumUint8x16PopAVX(vq.Xor(vd).OnesCount())); s > best {
+					best = s
+				}
+			}
+			total += float64(best)
+		}
+		return float32(total)
+	}
+
+	qi := 0
+	for ; qi+4 <= nQ; qi += 4 {
+		q0 := qPlanes[(qi+0)*planeBytes : (qi+1)*planeBytes]
+		q1 := qPlanes[(qi+1)*planeBytes : (qi+2)*planeBytes]
+		q2 := qPlanes[(qi+2)*planeBytes : (qi+3)*planeBytes]
+		q3 := qPlanes[(qi+3)*planeBytes : (qi+4)*planeBytes]
+		qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
+		m0, m1, m2, m3 := float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes]
+			ds := dScale[dj]
+			var h0, h1, h2, h3 int
+			i := 0
+			for i+32 <= planeBytes {
+				end := i + 31*32
+				if end > planeBytes {
+					end = planeBytes
+				}
+				a0 := archsimd.BroadcastUint8x32(0)
+				a1 := archsimd.BroadcastUint8x32(0)
+				a2 := archsimd.BroadcastUint8x32(0)
+				a3 := archsimd.BroadcastUint8x32(0)
+				for ; i+32 <= end; i += 32 {
+					vd := archsimd.LoadUint8x32(d[i : i+32])
+					a0 = a0.Add(archsimd.LoadUint8x32(q0[i : i+32]).Xor(vd).OnesCount())
+					a1 = a1.Add(archsimd.LoadUint8x32(q1[i : i+32]).Xor(vd).OnesCount())
+					a2 = a2.Add(archsimd.LoadUint8x32(q2[i : i+32]).Xor(vd).OnesCount())
+					a3 = a3.Add(archsimd.LoadUint8x32(q3[i : i+32]).Xor(vd).OnesCount())
+				}
+				h0 += sumUint8x32Pop(a0)
+				h1 += sumUint8x32Pop(a1)
+				h2 += sumUint8x32Pop(a2)
+				h3 += sumUint8x32Pop(a3)
+			}
+			for ; i < planeBytes; i++ {
+				db := d[i]
+				h0 += bits.OnesCount8(q0[i] ^ db)
+				h1 += bits.OnesCount8(q1[i] ^ db)
+				h2 += bits.OnesCount8(q2[i] ^ db)
+				h3 += bits.OnesCount8(q3[i] ^ db)
+			}
+			if s := qs0 * ds * float32(dim-2*h0); s > m0 {
+				m0 = s
+			}
+			if s := qs1 * ds * float32(dim-2*h1); s > m1 {
+				m1 = s
+			}
+			if s := qs2 * ds * float32(dim-2*h2); s > m2 {
+				m2 = s
+			}
+			if s := qs3 * ds * float32(dim-2*h3); s > m3 {
+				m3 = s
+			}
+		}
+		total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+	}
+	for ; qi < nQ; qi++ {
+		q := qPlanes[qi*planeBytes : (qi+1)*planeBytes]
+		qs := qScale[qi]
+		best := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes]
+			var ham int
+			i := 0
+			for i+32 <= planeBytes {
+				end := i + 31*32
+				if end > planeBytes {
+					end = planeBytes
+				}
+				acc := archsimd.BroadcastUint8x32(0)
+				for ; i+32 <= end; i += 32 {
+					acc = acc.Add(archsimd.LoadUint8x32(q[i : i+32]).Xor(archsimd.LoadUint8x32(d[i : i+32])).OnesCount())
+				}
+				ham += sumUint8x32Pop(acc)
+			}
+			for ; i < planeBytes; i++ {
+				ham += bits.OnesCount8(q[i] ^ d[i])
+			}
+			if s := qs * dScale[dj] * float32(dim-2*ham); s > best {
 				best = s
 			}
 		}
