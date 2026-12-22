@@ -464,6 +464,11 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	if !s.explain {
+		if err := s.checkReadIntents(args, candidateKeys); err != nil {
+			return nil, err
+		}
+	}
 	s.conn.enterStatement(ctx)
 	defer s.conn.leaveStatement()
 	s.conn.applyTrgmExecOptions()

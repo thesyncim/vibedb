@@ -127,6 +127,9 @@ type tx struct {
 	markSpare         [8]*txMarkScratch // a trigger that writes nests several
 	borrowedSnapshots bool
 	conn              *conn
+	// intentCut is the borrowed cut while it holds unresolved intents; see
+	// checkReadIntents.
+	intentCut *replicatedstate.DataReadCut
 	// shellsKept reports that this transaction's table shells were already
 	// retained by releaseSnapshots. Commit releases read leases before the
 	// write fence and finish releases again; without this guard every shell

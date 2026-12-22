@@ -124,8 +124,8 @@ The read-only guards `MutationCheckDigestEqual` (length and SHA-256)
 and `MutationCheckAbsent` check ownership and hold intents on success.
 They contribute zero affected rows. Exact-key reads encountering an
 intent return `ErrTransactionIntentActive`, and a transaction's own scan
-returns `ErrReplicatedReadIntentActive` for an intent anywhere in the
-group. A SQL read outside a transaction waits on the shard for the release.
+returns `ErrReplicatedReadIntentActive` for an intent in the primary-key
+range it reads, or in any table it names if it has no such range. A SQL read outside a transaction waits on the shard for the release.
 A read of several shards drops all answers after the wait and reads every
 shard again. Once a second the shard hands the read back, so that the gateway can settle
 the transaction of a lost gateway and ask again.

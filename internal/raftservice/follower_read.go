@@ -48,6 +48,8 @@ type FollowerDataReadRequest struct {
 	// Authorize runs on the serialized owner cut immediately before the read
 	// is admitted.
 	Authorize ProposalAuthorization
+	// ChecksIntents has the meaning it has in LinearizableDataReadRequest.
+	ChecksIntents bool
 }
 
 // ReadFollowerDataInto acquires a local follower (or leader) data snapshot cut
@@ -156,7 +158,7 @@ func (owner *Owner) ReadFollowerDataInto(
 		}
 	}
 	if !useAsOf {
-		if err := source.DataReadCutInto(request.Relations, reply.read.minimumApplied, &dst.data); err != nil {
+		if err := captureDataRead(source, request.Relations, reply.read.minimumApplied, request.ChecksIntents, &dst.data); err != nil {
 			reply.read.generation.release()
 			return err
 		}

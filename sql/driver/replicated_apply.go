@@ -2194,6 +2194,20 @@ func (a *ReplicatedApply) RequestLedgerReadInto(
 func (a *ReplicatedApply) DataReadCutInto(
 	relations []replication.RelationID, minimumApplied uint64, dst *replicatedstate.DataReadCut,
 ) error {
+	return a.dataReadCutInto(relations, minimumApplied, dst, false)
+}
+
+// UncheckedDataReadCutInto is DataReadCutInto that admits unresolved intents.
+// A session over the cut checks each statement's own ranges for them.
+func (a *ReplicatedApply) UncheckedDataReadCutInto(
+	relations []replication.RelationID, minimumApplied uint64, dst *replicatedstate.DataReadCut,
+) error {
+	return a.dataReadCutInto(relations, minimumApplied, dst, true)
+}
+
+func (a *ReplicatedApply) dataReadCutInto(
+	relations []replication.RelationID, minimumApplied uint64, dst *replicatedstate.DataReadCut, unchecked bool,
+) error {
 	if a == nil || a.database == nil {
 		return ErrReplicatedApplyClosed
 	}
@@ -2204,6 +2218,9 @@ func (a *ReplicatedApply) DataReadCutInto(
 	}
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return err
+	}
+	if unchecked {
+		return a.machine.UncheckedDataReadCutInto(relations, minimumApplied, dst)
 	}
 	return a.machine.DataReadCutInto(relations, minimumApplied, dst)
 }

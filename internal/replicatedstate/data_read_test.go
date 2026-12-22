@@ -117,7 +117,7 @@ func TestDataReadCutRefusesActiveIntentsUntilRelease(t *testing.T) {
 			t.Fatalf("intersecting relations %v err=%v open=%v", ids, err, cut.open)
 		}
 	}
-	released := TransactionIntentReleased(fixture.machine.DataReadCutInto([]replication.RelationID{1}, 3, &cut))
+	released := TransactionIntentWait(fixture.machine.DataReadCutInto([]replication.RelationID{1}, 3, &cut)).Pending()
 	select {
 	case <-released:
 		t.Fatal("the wait ended before the release")

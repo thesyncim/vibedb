@@ -28,6 +28,8 @@ type DataReadCut struct {
 	validators [replication.MaxRelationsPerBundle]OwnershipPointValidator
 	selected   uint64
 	open       bool
+	// intents records that the group held unresolved intents at this cut.
+	intents bool
 }
 
 // Relation borrows the physical snapshot of an admitted relation. A trusted
@@ -203,7 +205,7 @@ func (m *Machine) dataReadCutInto(
 		selected |= bit
 	}
 	if asOf == nil && !committedOnly && m.state.TransactionIntentRows != 0 {
-		err := &TransactionIntentActiveError{Released: m.intentsCleared.join()}
+		err := &TransactionIntentActiveError{Wait: &IntentWait{machine: m}}
 		m.mu.RUnlock()
 		return err
 	}
@@ -246,6 +248,7 @@ func (m *Machine) dataReadCutInto(
 		SnapshotBaseDigest: m.state.SnapshotBaseDigest,
 	}
 	dst.selected, dst.open = selected, true
+	dst.intents = asOf == nil && m.state.TransactionIntentRows != 0
 	dst.owner = m
 	if asOf != nil {
 		if err := asOf.pinLocked(m.beforeImages); err != nil {

@@ -746,6 +746,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 				MinimumApplied: inner.ReadAppliedFloor,
 				AppliedFloor:   true,
 				Authorize:      authorize,
+				ChecksIntents:  true,
 			}, cut)
 		} else if dataOwner, ok := owner.(replicatedSQLReadOwner); ok {
 			// A leader linearizable read is at least as strong as the floor.
@@ -755,7 +756,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 			}
 			err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
 				Fence: dataFence, Capability: request.Capability,
-				Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
+				Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize, ChecksIntents: true,
 			}, cut)
 		} else {
 			quorum.End()
@@ -770,7 +771,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 				Capability: request.Capability,
 				ReadCut:    observedTS,
 				AsOf:       inner.ReadAsOf,
-				Authorize:  authorize,
+				Authorize:  authorize, ChecksIntents: true,
 			}, cut)
 		} else {
 			// Only a follower read checks the cut against the replica's
@@ -797,7 +798,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		}
 		err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
 			Fence: dataFence, Capability: request.Capability, Committed: committed,
-			Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
+			Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize, ChecksIntents: committed == nil,
 		}, cut)
 	}
 	quorum.End()
@@ -928,6 +929,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 				if openErr == nil {
 					return response, false
 				}
+				if errors.Is(openErr, replicatedstate.ErrTransactionIntentActive) {
+					return withReplicatedIntentOwner(server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), openErr), false
+				}
 				if replicatedReadSourceGone(ctx, openErr) {
 					return replicatedReadSourceGoneResponseInto(dst), false
 				}
@@ -945,6 +949,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 			res, err = executeFencedSQLBudget(ctx, source, dataCut, inner, budget, lease, semanticDirect)
 		}
 		execution.End()
+	}
+	if errors.Is(err, replicatedstate.ErrTransactionIntentActive) {
+		return withReplicatedIntentOwner(server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), err), false
 	}
 	if err != nil {
 		if ctx.Err() == nil && (budget.canGrow(err, maximum) ||
@@ -1272,7 +1279,7 @@ func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *Replica
 		if owner, ok := replicatedstate.TransactionIntentOwner(err); ok {
 			response.IntentOwner = owner
 		}
-		response.intentReleased = replicatedstate.TransactionIntentReleased(err)
+		response.intentWait = replicatedstate.TransactionIntentWait(err)
 	}
 	return response
 }
@@ -1288,22 +1295,28 @@ const ReadIntentHandback = time.Second
 // it delays neither a leader change nor the reuse of storage.
 type readIntentWait struct{ handback *time.Timer }
 
-// again reports whether the refused read should run once more: a release
-// came before the caller gave up and before the handback.
+// again reports whether the refused read should run once more: the
+// intents in its ranges were released before the caller gave up and before
+// the handback.
 func (wait *readIntentWait) again(ctx context.Context, response *ReplicatedResponse) bool {
-	if response == nil || response.intentReleased == nil {
+	if response == nil || response.intentWait == nil {
 		return false
 	}
 	if wait.handback == nil {
 		wait.handback = time.NewTimer(ReadIntentHandback)
 	}
-	select {
-	case <-response.intentReleased:
-		return true
-	case <-wait.handback.C:
-		return false
-	case <-ctx.Done():
-		return false
+	for {
+		released := response.intentWait.Pending()
+		if released == nil {
+			return true
+		}
+		select {
+		case <-released:
+		case <-wait.handback.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 

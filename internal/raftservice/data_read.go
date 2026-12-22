@@ -70,13 +70,31 @@ type CommittedDataReadSource interface {
 // capture pins source's cut at minimumApplied under the request's intent rule.
 func (request *LinearizableDataReadRequest) capture(source DataReadSource, minimumApplied uint64, dst *replicatedstate.DataReadCut) error {
 	if request.Committed == nil {
-		return source.DataReadCutInto(request.Relations, minimumApplied, dst)
+		return captureDataRead(source, request.Relations, minimumApplied, request.ChecksIntents, dst)
 	}
 	committed, ok := source.(CommittedDataReadSource)
 	if !ok || request.Relations != nil {
 		return ErrInvalidOwner
 	}
 	return committed.CommittedReadCutInto(*request.Committed, minimumApplied, dst)
+}
+
+// UncheckedDataReadSource is an optional extension of DataReadSource that can
+// pin a cut with unresolved intents for a reader that checks its own ranges.
+type UncheckedDataReadSource interface {
+	UncheckedDataReadCutInto([]replication.RelationID, uint64, *replicatedstate.DataReadCut) error
+}
+
+func captureDataRead(
+	source DataReadSource, relations []replication.RelationID, minimumApplied uint64,
+	checksIntents bool, dst *replicatedstate.DataReadCut,
+) error {
+	if checksIntents {
+		if unchecked, ok := source.(UncheckedDataReadSource); ok {
+			return unchecked.UncheckedDataReadCutInto(relations, minimumApplied, dst)
+		}
+	}
+	return source.DataReadCutInto(relations, minimumApplied, dst)
 }
 
 // AsOfDataReadSource is an optional extension of DataReadSource that can pin
@@ -108,6 +126,10 @@ type LinearizableDataReadRequest struct {
 	// for the ExecutionOwners warm direct-admission path, matching
 	// LinearizablePointReadRequest.
 	ConcurrentAuthorize ConcurrentReadAuthorization
+	// ChecksIntents promises that the caller passes every key range it reads
+	// to the cut's CheckIntents. Without it, any unresolved intent of the
+	// group refuses the read.
+	ChecksIntents bool
 }
 
 // LinearizableDataReadCut pins both the storage cut and the serving generation.

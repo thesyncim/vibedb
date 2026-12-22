@@ -230,3 +230,54 @@ func liveRF3Leader(t *testing.T, owners []*raftservice.Owner, group raftmember.G
 	t.Fatal("no leader")
 	return 0
 }
+
+// Reads that cannot see a pending transaction's rows neither wait for it nor
+// fail, and those that can still wait.
+func TestLiveRF3ReadsIgnorePendingRowsOutsideTheirRange(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	a := newLiveRF3RecordGateway(t, h, time.Minute)
+	session, ctx := h.openRoutedReadSession(t), context.Background()
+	commitTS, participants := a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 81), liveRF3Row(h.rightKey, 82))
+	for _, sql := range []string{
+		`SELECT id, n FROM messages WHERE id > 'm' ORDER BY id`,
+		`SELECT id, n FROM messages WHERE id >= 'a' AND id < 'live-' ORDER BY id`,
+		`SELECT id, n FROM messages WHERE id = '` + h.leftKey2 + `'`,
+		`SELECT id, n FROM messages WHERE id IN ('` + h.leftKey2 + `', 'z')`,
+	} {
+		select {
+		case messages := <-startIntentWaitQuery(t, session, sql):
+			requireIntentWaitRows(t, messages, map[string]int{})
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s waits for rows outside its range", sql)
+		}
+	}
+	waiting := map[string]<-chan map[byte][][]byte{}
+	for _, sql := range []string{
+		`SELECT id, n FROM messages WHERE id >= '` + h.leftKey + `' AND id <= '` + h.leftKey + `'`,
+		`SELECT id, n FROM messages WHERE n = 81`,
+		`SELECT m.id, m.n FROM messages m JOIN messages o ON o.id = m.id WHERE m.n = 81`,
+	} {
+		waiting[sql] = startIntentWaitQuery(t, h.openRoutedReadSession(t), sql)
+	}
+	time.Sleep(300 * time.Millisecond)
+	for sql, read := range waiting {
+		select {
+		case messages := <-read:
+			t.Fatalf("%s ended while the transaction was pending: %q", sql, messages)
+		default:
+		}
+	}
+	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
+		TxnID: 1, Status: distributedtxn.TxnDecisionCommitted, CommitTS: commitTS, Participants: participants,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range participants {
+		if err := a.store.ResolveIntent(ctx, group, 1, commitTS, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, read := range waiting {
+		requireIntentWaitRows(t, <-read, map[string]int{h.leftKey: 81})
+	}
+}

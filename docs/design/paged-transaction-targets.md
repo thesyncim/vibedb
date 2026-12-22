@@ -279,9 +279,10 @@ duplicate key and vote `ResultUniqueIndexViolation`.
 
 ## Readers see all or nothing
 
-- Range and scan reads refuse while `TransactionIntentRows != 0` in the
-  group (`data_read.go`). Unreleased pages keep their intents, so no
-  current-time scan observes a half-released target.
+- Range and scan reads refuse while an intent row exists in the tables or
+  the primary-key range they read (`data_read_intents.go`). Unreleased
+  pages keep their intents, so no current-time scan observes a
+  half-released target.
 - Point reads refuse a key that still holds an intent. A key in an
   already-released page returns its committed value. A read after the
   commit decision must see that value, and the same visibility exists
@@ -477,10 +478,10 @@ pages, coalesced apply, sideloaded runs) build on it.
 
 ## Cost while pages are in flight
 
-Current-time scans of the group wait while any intent row exists; a
-transaction's own scan refuses with `ErrReplicatedReadIntentActive`. A
+Current-time scans wait while an intent row exists in the tables or the
+primary-key range they read; a transaction's own scan refuses with `ErrReplicatedReadIntentActive`. A
 100,000-row target in one relation is 391 stage pages and 391 release
-pages, so scans of that group are held up for about 782 committed Raft
+pages, so such scans are held up for about 782 committed Raft
 entries instead of 2. At the measured per-page cost above (a median
 of about 60 ms per stage page and 500 ms per release page per group),
 that is roughly three and a half minutes. Point reads of other keys, and `AS OF` reads before the

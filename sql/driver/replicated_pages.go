@@ -94,6 +94,10 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	if err != nil {
 		return err
 	}
+	if err := s.checkReadIntents(args, nil); err != nil {
+		clear(args)
+		return err
+	}
 	exec := &p.session.conn.exec
 	if err := dst.driver.Open(s.query, exec, args, query.PageLimits{
 		Input: cursorPageRows, Output: cursorPageRows, Retain: replicatedPageRetainBytes,

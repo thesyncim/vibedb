@@ -35,6 +35,18 @@ func TestReadIntentsCodec(t *testing.T) {
 	}
 }
 
+// pendingUntil waits for intents that go when the channel closes.
+type pendingUntil chan struct{}
+
+func (released pendingUntil) Pending() <-chan struct{} {
+	select {
+	case <-released:
+		return nil
+	default:
+		return released
+	}
+}
+
 type intentWaitOwner struct {
 	*replicatedSQLPointPathOwner
 	released chan struct{}
@@ -48,7 +60,7 @@ func (owner *intentWaitOwner) ReadLinearizablePointInto(
 	case <-owner.released:
 		return replicatedstate.ErrReadBufferBound // any other outcome
 	default:
-		return &replicatedstate.TransactionIntentActiveError{Released: owner.released}
+		return &replicatedstate.TransactionIntentActiveError{Wait: pendingUntil(owner.released)}
 	}
 }
 

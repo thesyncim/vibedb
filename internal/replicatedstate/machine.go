@@ -91,8 +91,8 @@ type Machine struct {
 	// preparedHolds holds the prepare timestamps that keep the closed
 	// timestamp below them; see closed_timestamp.go.
 	preparedHolds preparedHolds
-	// intentReleased wakes key reads at every release of intents, and
-	// intentsCleared wakes whole-relation reads when none is left.
+	// intentReleased wakes the reads that wait for some keys at every
+	// release, and intentsCleared the others when no intent is left.
 	intentReleased, intentsCleared intentWaiters
 	// retiredTransactions tracks terminal/retired TransactionControl records in
 	// deterministic (LastAppliedIndex, StorageKey) order for bounded reclamation.

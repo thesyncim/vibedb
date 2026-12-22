@@ -185,6 +185,9 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 		tables: make(map[string]*txTable, int(base.RelationCount)),
 	}
 	transaction.views = transaction.layoutEpoch.views
+	if cut.HasIntents() {
+		transaction.intentCut = cut
+	}
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replication.RelationID(ordinal + 1)
 		snapshot, admitted := cut.Relation(id)

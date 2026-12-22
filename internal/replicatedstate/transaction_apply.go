@@ -18,13 +18,11 @@ var ErrTransactionIntentActive = errors.New("replicatedstate: transaction intent
 // TransactionIntentActiveError is a read refused by a prepared transaction's
 // intent. Owner is the intent's transaction ID, so the reader can go
 // straight to that transaction's record instead of searching for it; it is
-// zero when a whole-relation read met some intent. Released is closed once the
-// reader may try again: by the next publication that removes intents, or for
-// a whole-relation read by the one that removes the last. It matches
-// ErrTransactionIntentActive.
+// zero when a whole-relation read met some intent. Wait tells the reader when
+// to try again. It matches ErrTransactionIntentActive.
 type TransactionIntentActiveError struct {
-	Owner    distributedtxn.ID
-	Released <-chan struct{}
+	Owner distributedtxn.ID
+	Wait  IntentWaiter
 }
 
 // intentWaiters is a channel that refused reads share until it is closed. The
@@ -52,14 +50,14 @@ func (w *intentWaiters) wake() {
 	}
 }
 
-// TransactionIntentReleased returns the channel err carries when err is a
-// read refused by an intent, and nil otherwise.
-func TransactionIntentReleased(err error) <-chan struct{} {
+// TransactionIntentWait returns the wait err carries when err is a read
+// refused by an intent, and nil otherwise.
+func TransactionIntentWait(err error) IntentWaiter {
 	var active *TransactionIntentActiveError
 	if err == nil || !errors.As(err, &active) {
 		return nil
 	}
-	return active.Released
+	return active.Wait
 }
 
 func (e *TransactionIntentActiveError) Error() string {

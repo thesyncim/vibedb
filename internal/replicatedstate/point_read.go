@@ -102,7 +102,7 @@ func (m *Machine) PointReadAdmittedInto(
 			return PointReadResult{}, m.fail(intentErr)
 		}
 		if blocked {
-			return PointReadResult{}, &TransactionIntentActiveError{Owner: owner, Released: m.intentReleased.join()}
+			return PointReadResult{}, &TransactionIntentActiveError{Owner: owner, Wait: m.waitForIntentKey(relation, key)}
 		}
 	}
 	value, found, err := selected.target.Table.AppendRawAdmitted(dst[:0], key, admission)
