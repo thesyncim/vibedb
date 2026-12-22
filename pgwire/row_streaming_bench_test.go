@@ -37,7 +37,6 @@ func BenchmarkDataRowEncodingDirect(b *testing.B) {
 	cells := make([]query.Cell, len(cols))
 
 	w := newWriter(io.Discard, 1<<20)
-	var encoder rowEncoder
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -47,7 +46,7 @@ func BenchmarkDataRowEncodingDirect(b *testing.B) {
 			for c := range cols {
 				cells[c] = cursor.Cell(c)
 			}
-			if err := encoder.row(w, cells, cols, nil); err != nil {
+			if err := writeDataRow(w, cells, cols, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

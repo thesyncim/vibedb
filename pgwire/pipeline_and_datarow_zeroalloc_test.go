@@ -573,7 +573,7 @@ func TestDirectPipelineDuplicateKeySerializesStrictlyInOrder(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // Fix #2 Tests: Binary DATE / TIME / TIMESTAMP / TIMESTAMPTZ / NUMERIC
-//               wire parity + 0 allocs/op across checkDataRows & appendDataRow
+//               wire parity + 0 allocs/op across verifyDataRows & appendDataRow
 // ---------------------------------------------------------------------------
 
 func TestBinaryTemporalAndNumericWireParity(t *testing.T) {
@@ -853,19 +853,19 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 		cells[i] = cur.Cell(i)
 	}
 
-	// Verify checkDataRows allocates 0 across all 19 binary typed columns.
-	if err := checkDataRows(rc.Snapshot(), cols, formats); err != nil {
-		t.Fatalf("checkDataRows: %v", err)
+	// Verify verifyDataRows allocates 0 across all 19 binary typed columns.
+	if err := verifyDataRows(rc.Snapshot(), cols, formats); err != nil {
+		t.Fatalf("verifyDataRows: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := checkDataRows(rc.Snapshot(), cols, formats); err != nil {
+		if err := verifyDataRows(rc.Snapshot(), cols, formats); err != nil {
 			panic(err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("checkDataRows (binary typed cols) allocated %.2f times, want 0", allocs)
+		t.Fatalf("verifyDataRows (binary typed cols) allocated %.2f times, want 0", allocs)
 	}
 
-	// Verify appendDataRow and rowEncoder.row allocate 0 across all 19 binary typed columns
+	// Verify appendDataRow and writeDataRow allocate 0 across all 19 binary typed columns
 	// (including the 300-digit numeric!).
 	dst := make([]byte, 0, 2048)
 	var encErr error
@@ -873,15 +873,8 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 	if encErr != nil {
 		t.Fatalf("appendDataRow: %v", encErr)
 	}
-	fields := decodeSingleDataRowFrame(t, dst)
-	for i, col := range cols {
-		sz, err := cellWireSize(cells[i], col.typ, formatBinary)
-		if err != nil {
-			t.Fatalf("cellWireSize(%s): %v", col.name, err)
-		}
-		if sz != len(fields[i]) {
-			t.Fatalf("col %s: cellWireSize=%d != encoded len=%d", col.name, sz, len(fields[i]))
-		}
+	if fields := decodeSingleDataRowFrame(t, dst); len(fields) != len(cols) {
+		t.Fatalf("encoded %d fields, want %d", len(fields), len(cols))
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
 		var err error
@@ -894,16 +887,15 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 	}
 
 	w := newWriter(io.Discard, 1<<20)
-	var enc rowEncoder
-	if err := enc.row(w, cells, cols, formats); err != nil {
-		t.Fatalf("warm rowEncoder.row: %v", err)
+	if err := writeDataRow(w, cells, cols, formats); err != nil {
+		t.Fatalf("warm writeDataRow: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := enc.row(w, cells, cols, formats); err != nil {
+		if err := writeDataRow(w, cells, cols, formats); err != nil {
 			panic(err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("rowEncoder.row (binary typed cols) allocated %.2f times, want 0", allocs)
+		t.Fatalf("writeDataRow (binary typed cols) allocated %.2f times, want 0", allocs)
 	}
 
 	// Close first cursor before opening a second cursor on the same SQL session.
@@ -930,7 +922,7 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 		t.Fatalf("expected computed COUNT(*) cell to have nil Payload(), got %q", cntCells[0].Payload())
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := checkDataRows(cntRC.Snapshot(), cntCols, formats); err != nil {
+		if err := verifyDataRows(cntRC.Snapshot(), cntCols, formats); err != nil {
 			panic(err)
 		}
 		var err error
@@ -939,7 +931,7 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 			panic(err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("computed numeric checkDataRows+appendDataRow allocated %.2f times, want 0", allocs)
+		t.Fatalf("computed numeric verifyDataRows+appendDataRow allocated %.2f times, want 0", allocs)
 	}
 }
 
@@ -1255,14 +1247,6 @@ func BenchmarkBinaryTypedDataRow(b *testing.B) {
 				}
 			}
 		})
-		b.Run("cellWireSize/"+col.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for n := 0; n < b.N; n++ {
-				if _, err := cellWireSize(cells[i], col.typ, formatBinary); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
 	}
 
 	b.Run("all_5_cols/appendDataRow", func(b *testing.B) {
@@ -1277,7 +1261,7 @@ func BenchmarkBinaryTypedDataRow(b *testing.B) {
 		}
 	})
 
-	b.Run("all_5_cols/checkDataRows+row", func(b *testing.B) {
+	b.Run("all_5_cols/verifyDataRows+row", func(b *testing.B) {
 		db := testDatabase(b, "items", []string{`{
 			"d":"2026-05-01",
 			"tm":"14:30:15.123456",
@@ -1302,13 +1286,12 @@ func BenchmarkBinaryTypedDataRow(b *testing.B) {
 		defer rc.Close()
 
 		w := newWriter(io.Discard, 1<<20)
-		var enc rowEncoder
 		rowCells := make([]query.Cell, len(cols))
 
 		b.ReportAllocs()
 		b.ResetTimer()
 		for n := 0; n < b.N; n++ {
-			if err := checkDataRows(rc.Snapshot(), cols, formats); err != nil {
+			if err := verifyDataRows(rc.Snapshot(), cols, formats); err != nil {
 				b.Fatal(err)
 			}
 			cur := rc.Snapshot()
@@ -1316,7 +1299,7 @@ func BenchmarkBinaryTypedDataRow(b *testing.B) {
 				for i := range cols {
 					rowCells[i] = cur.Cell(i)
 				}
-				if err := enc.row(w, rowCells, cols, formats); err != nil {
+				if err := writeDataRow(w, rowCells, cols, formats); err != nil {
 					b.Fatal(err)
 				}
 			}

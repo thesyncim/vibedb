@@ -232,7 +232,6 @@ type session struct {
 	// rows is the per-row encoding scratch, retained for the same reason.
 	rows rowEncoder
 	// cells is scratch for collecting one row out of a cursor.
-	cells []query.Cell
 	// rowDescParser is lazily allocated and reused across statement prepares
 	// to resolve RowDescription table OIDs, attribute numbers, and optional
 	// native typed result OIDs without reallocating parser arenas per prepare.
@@ -4236,102 +4235,89 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 		// Resuming a suspended runtime portal.
 	}
 
-	const dataRowStageFlushBytes = retainedBuffer
+	s.rows.reset(p.stmt.cols, p.formats)
+	err := s.sendRuntimeRows(p, kind, limit)
+	s.rows.release()
+	return err
+}
 
-	staging := !p.rowsVerified
-	if staging {
-		s.w.buf = s.w.buf[:0]
+// sendRuntimeRows sends up to limit rows of p, or all of them. Rows are encoded
+// into w.buf and leave when it is full. Until the first ones leave, an error or
+// a cancel discards them, and before they do the rows after them are checked.
+// So a result fails before its first row or not at all, except on the later
+// pages of a streamed one.
+func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) error {
+	w, e := s.w, &s.rows
+	w.buf = w.buf[:0]
+	send := func() {
+		p.rowsVerified = true
+		if len(w.buf) != 0 {
+			w.write(w.buf)
+			w.buf = w.buf[:0]
+		}
 	}
-	sent := 0
-	for p.runtime.Next() {
-		if s.takeCancel() {
-			if staging {
-				s.w.buf = s.w.buf[:0]
-			}
-			cancelPortal(p)
-			return s.queryCanceledError()
+	fail := func(err error) error {
+		if p.rowsVerified {
+			send()
 		}
-		cells := s.rowCellsRuntime(&p.runtime, len(p.stmt.cols))
-		if staging {
-			var err error
-			s.w.buf, err = appendDataRow(s.w.buf, cells, p.stmt.cols, p.formats)
+		w.buf = w.buf[:0]
+		cancelPortal(p)
+		return err
+	}
+	want := math.MaxInt
+	if limit > 0 {
+		want = int(limit)
+	}
+	for want != 0 && !e.last {
+		n, err := p.runtime.nextRun(want, e)
+		if err != nil {
+			return fail(err)
+		}
+		if n == 0 {
+			break
+		}
+		want -= n
+		for at := 0; at < n; {
+			if s.takeCancel() {
+				return fail(s.queryCanceledError())
+			}
+			from := at
+			w.buf, at, err = e.appendRows(w.buf, from, n, retainedBuffer)
+			p.row += at - from
 			if err != nil {
-				s.w.buf = s.w.buf[:0]
-				cancelPortal(p)
-				return err
+				return fail(err)
 			}
-		} else {
-			if err := s.rows.row(s.w, cells, p.stmt.cols, p.formats); err != nil {
-				cancelPortal(p)
-				return err
+			if at == n && want != 0 {
+				break
 			}
-		}
-		sent++
-		p.row++
-		if s.takeCancel() {
-			if staging {
-				s.w.buf = s.w.buf[:0]
+			// The buffer is full, or the portal has sent the rows asked for.
+			if s.takeCancel() {
+				return fail(s.queryCanceledError())
 			}
-			cancelPortal(p)
-			return s.queryCanceledError()
-		}
-		if limit > 0 && int32(sent) >= limit {
-			if staging {
-				if !columnsHaveFixedWireWidth(p.stmt.cols) {
-					if snap := p.runtime.Snapshot(); snap.Next() {
-						if err := checkDataRows(p.runtime.Snapshot(), p.stmt.cols, p.formats); err != nil {
-							s.w.buf = s.w.buf[:0]
-							cancelPortal(p)
-							return err
-						}
-					}
-				}
-				p.rowsVerified = true
-				if len(s.w.buf) > 0 {
-					s.w.write(s.w.buf)
-					s.w.buf = s.w.buf[:0]
+			if !p.rowsVerified {
+				if err := e.verify(at, n, p.runtime.Snapshot(), w.buf); err != nil {
+					return fail(err)
 				}
 			}
-			s.w.portalSuspended()
-			return nil
+			send()
 		}
-		if staging && len(s.w.buf) >= dataRowStageFlushBytes {
-			if !columnsHaveFixedWireWidth(p.stmt.cols) {
-				if snap := p.runtime.Snapshot(); snap.Next() {
-					if err := checkDataRows(p.runtime.Snapshot(), p.stmt.cols, p.formats); err != nil {
-						s.w.buf = s.w.buf[:0]
-						cancelPortal(p)
-						return err
-					}
-				}
-			}
-			p.rowsVerified = true
-			staging = false
-			s.w.write(s.w.buf)
-			s.w.buf = s.w.buf[:0]
-		}
+	}
+	if want == 0 {
+		w.portalSuspended()
+		return nil
 	}
 	if s.takeCancel() {
-		if staging {
-			s.w.buf = s.w.buf[:0]
-		}
-		cancelPortal(p)
-		return s.queryCanceledError()
+		return fail(s.queryCanceledError())
 	}
 	p.state = portalExhausted
 	if err := p.runtime.Close(); err != nil {
-		if staging {
-			s.w.buf = s.w.buf[:0]
+		if p.rowsVerified {
+			send()
 		}
+		w.buf = w.buf[:0]
 		return asPGErrorIn(err, p.stmt.sql)
 	}
-	if staging {
-		p.rowsVerified = true
-		if len(s.w.buf) > 0 {
-			s.w.write(s.w.buf)
-			s.w.buf = s.w.buf[:0]
-		}
-	}
+	send()
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(p.execStart), int64(p.row))
 	if kind == sqlast.KindSelect {
 		s.w.commandCompleteSelect(p.row)
@@ -4395,17 +4381,6 @@ func invalidatedPortalError() *pgError {
 		withHint("this server holds one result set per connection; read a portal to " +
 			"completion before executing anything else on the same connection, or run " +
 			"the statement without a row limit")
-}
-
-func (s *session) rowCellsRuntime(c *BackendRows, n int) []query.Cell {
-	if cap(s.cells) < n {
-		s.cells = make([]query.Cell, n)
-	}
-	s.cells = s.cells[:n]
-	for i := range n {
-		s.cells[i] = c.Cell(i)
-	}
-	return s.cells
 }
 
 func (s *session) deallocateAllStatements(running *prepared) {

@@ -60,12 +60,11 @@ func TestWarmDataRowEncodingIsAllocationFree(t *testing.T) {
 			}
 
 			w := newWriter(io.Discard, 1<<20)
-			var encoder rowEncoder
-			if err := encoder.row(w, cells, cols, tc.formats); err != nil {
+			if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
 				t.Fatalf("warm DataRow encoding: %v", err)
 			}
 			if allocs := testing.AllocsPerRun(100, func() {
-				if err := encoder.row(w, cells, cols, tc.formats); err != nil {
+				if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
 					panic(err)
 				}
 			}); allocs != 0 {

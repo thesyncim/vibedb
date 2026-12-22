@@ -395,6 +395,40 @@ func (rows *BackendRows) SetStream(stream BatchStream) error {
 	return nil
 }
 
+// nextRun advances over up to limit consecutive rows, loads them into e and
+// returns their number, zero at the end.
+func (rows *BackendRows) nextRun(limit int, e *rowEncoder) (int, error) {
+	if rows == nil || !rows.open {
+		return 0, nil
+	}
+	if !rows.remote {
+		cursor := rows.local.Runs()
+		n, err := cursor.NextRun(limit, nil)
+		if n == 0 || err != nil {
+			return 0, err
+		}
+		e.last = cursor.Exhausted()
+		return n, e.load(cursor, n)
+	}
+	for {
+		n, err := rows.materialized.NextRun(limit, nil)
+		if err != nil {
+			return 0, err
+		}
+		if n != 0 {
+			return n, e.load(&rows.materialized, n)
+		}
+		if rows.stream == nil || rows.streamErr != nil {
+			return 0, nil
+		}
+		var ok bool
+		rows.materialized, ok, rows.streamErr = rows.stream.NextBatch()
+		if !ok || rows.streamErr != nil {
+			return 0, nil
+		}
+	}
+}
+
 func (rows *BackendRows) Next() bool {
 	if rows == nil || !rows.open {
 		return false
