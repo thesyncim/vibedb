@@ -321,9 +321,12 @@ type Table struct {
 	// mutex-guarded generation lease; long-lived Snapshots keep their leases.
 	// Writer-side decisions that consult reader presence must combine both
 	// tables (anyActiveReaders) inside a reader fence.
-	readEpochs    *storeio.ReadEpochs
-	reclaimer     *storeio.ExtentReclaimer
-	pageValidator *fileStorePageValidator
+	readEpochs                    *storeio.ReadEpochs
+	rcuEpochs                     primaryRCUEpochs
+	primaryPendingParentsNonEmpty atomic.Bool
+	rcuUnindexedSnapshotReady     atomic.Bool
+	reclaimer                     *storeio.ExtentReclaimer
+	pageValidator                 *fileStorePageValidator
 
 	// snapshotFullScanCalls counts calls at every public complete-table scan
 	// entry point. The historical field name is retained inside the table so

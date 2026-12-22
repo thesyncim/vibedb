@@ -878,5 +878,10 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 			"vibedb: open ordered-primary exact indexes: %w", err,
 		)
 	}
+	if len(c.options.indexes) == 0 && len(c.options.tinIndexes) == 0 &&
+		len(c.options.snapshotDefinitions) == 0 && c.primaryEpoch == nil &&
+		state.root.IndexCount == 0 {
+		c.rcuUnindexedSnapshotReady.Store(true)
+	}
 	return nil
 }
