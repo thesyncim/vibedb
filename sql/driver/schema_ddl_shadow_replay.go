@@ -168,7 +168,7 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 						}
 					}
 					if foundOld && AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
-						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL)
+						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL, srcMeta)
 						if convErr != nil {
 							return result, convErr
 						}

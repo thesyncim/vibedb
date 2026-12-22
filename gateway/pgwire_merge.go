@@ -48,6 +48,7 @@ type preparedMergePlan struct {
 	returningStmt           *query.Statement
 	paramTypes              []driver.ParamType
 	paramTypeTargetDefaults []bool
+	columnTypes             []sqlast.SQLType // as in postgresStatement
 }
 
 func (p *preparedMergePlan) release() {
@@ -170,6 +171,9 @@ func compileClusterMergePlan(
 	if m == nil {
 		return nil, errors.New("vibedb: MERGE statement is nil")
 	}
+	columns := gatewayColumnResolver{snapshot: snap}
+	columnTypes := parameterColumnTypes(m.Params, parameterTypes)
+	now := transactionTime(ctx)
 	targetAlias := m.TargetAlias
 	if targetAlias == "" {
 		targetAlias = m.TargetTable
@@ -244,7 +248,10 @@ func compileClusterMergePlan(
 	if plan.sourceSQL != "" {
 		var srcParser sqlast.Parser
 		var srcParsed sqlast.Statement
-		if err := srcParser.ParseStatement(&srcParsed, plan.sourceSQL); err != nil {
+		if err := snap.parseSQL(ctx, &srcParser, &srcParsed, plan.sourceSQL); err != nil {
+			return nil, fmt.Errorf("vibedb: prepare MERGE USING source: %w", err)
+		}
+		if err := columns.bindTypes(ctx, &srcParsed, columnTypes[m.SourceParamBase:m.SourceParamBase+m.SourceParamCount]); err != nil {
 			return nil, fmt.Errorf("vibedb: prepare MERGE USING source: %w", err)
 		}
 		if srcParsed.Kind != sqlast.KindSelect || srcParsed.Select == nil {
@@ -287,6 +294,12 @@ func compileClusterMergePlan(
 		}
 	}
 
+	source := driver.RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: columns}
+	if plan.sourceTree != nil {
+		source = driver.RelationType{Name: sourceAlias, Query: plan.sourceTree, QueryColumns: m.SourceColumns}
+	}
+	types := driver.RelationTypes{{Name: targetAlias, Table: m.TargetTable, Columns: columns}, source}
+
 	qTargetAlias := quoteSQLIdentifier(targetAlias)
 	qSourceAlias := quoteSQLIdentifier(sourceAlias)
 
@@ -294,7 +307,7 @@ func compileClusterMergePlan(
 	onSQL := fmt.Sprintf("SELECT %s.* FROM %s CROSS JOIN %s WHERE %s", qTargetAlias, qTargetAlias, qSourceAlias, m.OnCondSQL)
 	onHints := sliceQueryParamTypes(parameterTypes, m.OnParamBase, m.OnParamCount)
 	var err error
-	plan.onStmt, err = prepareMergeSubStatement(onSQL, onHints)
+	plan.onStmt, err = prepareMergeSubStatement(onSQL, onHints, types, columnTypes[m.OnParamBase:m.OnParamBase+m.OnParamCount], now)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile MERGE ON condition: %w", err)
 	}
@@ -312,7 +325,7 @@ func compileClusterMergePlan(
 				condSQL = fmt.Sprintf("SELECT 1 FROM %s WHERE %s", qSourceAlias, cl.ConditionSQL)
 			}
 			condHints := sliceQueryParamTypes(parameterTypes, cl.CondParamBase, cl.CondParamCount)
-			condStmt, cErr := prepareMergeSubStatement(condSQL, condHints)
+			condStmt, cErr := prepareMergeSubStatement(condSQL, condHints, types, columnTypes[cl.CondParamBase:cl.CondParamBase+cl.CondParamCount], now)
 			if cErr != nil {
 				return nil, fmt.Errorf("vibedb: compile MERGE WHEN condition: %w", cErr)
 			}
@@ -372,7 +385,7 @@ func compileClusterMergePlan(
 				sb.WriteString(" CROSS JOIN ")
 				sb.WriteString(qSourceAlias)
 				actHints := sliceQueryParamTypes(parameterTypes, cl.ActionParamBase, cl.ActionParamCount)
-				projStmt, pErr := prepareMergeSubStatement(sb.String(), actHints)
+				projStmt, pErr := prepareMergeSubStatement(sb.String(), actHints, types, columnTypes[cl.ActionParamBase:cl.ActionParamBase+cl.ActionParamCount], now)
 				if pErr != nil {
 					return nil, fmt.Errorf("vibedb: compile MERGE UPDATE expressions: %w", pErr)
 				}
@@ -430,7 +443,7 @@ func compileClusterMergePlan(
 					sb.WriteString(" FROM ")
 					sb.WriteString(qSourceAlias)
 					actHints := sliceQueryParamTypes(parameterTypes, cl.ActionParamBase, cl.ActionParamCount)
-					projStmt, pErr := prepareMergeSubStatement(sb.String(), actHints)
+					projStmt, pErr := prepareMergeSubStatement(sb.String(), actHints, types, columnTypes[cl.ActionParamBase:cl.ActionParamBase+cl.ActionParamCount], now)
 					if pErr != nil {
 						return nil, fmt.Errorf("vibedb: compile MERGE INSERT expressions: %w", pErr)
 					}
@@ -449,7 +462,7 @@ func compileClusterMergePlan(
 		}
 		retSQL := fmt.Sprintf("SELECT %s FROM %s", m.ReturningSQL, fromClause)
 		retHints := sliceQueryParamTypes(parameterTypes, m.ReturningParamBase, m.ReturningParamCount)
-		plan.returningStmt, err = prepareMergeSubStatement(retSQL, retHints)
+		plan.returningStmt, err = prepareMergeSubStatement(retSQL, retHints, columns, columnTypes[m.ReturningParamBase:m.ReturningParamBase+m.ReturningParamCount], now)
 		if err != nil {
 			return nil, fmt.Errorf("vibedb: compile MERGE RETURNING: %w", err)
 		}
@@ -495,6 +508,7 @@ func compileClusterMergePlan(
 		}
 	}
 
+	plan.columnTypes = inferredParameterTypes(columnTypes)
 	ok = true
 	return plan, nil
 }
@@ -654,6 +668,9 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		SpillBytes:        s.tempFileLimit,
 		Extensions:        s.queryExtensions(),
 	}}
+	if args, err = coerceStatementArgs(ctx, args, p.plan.columnTypes); err != nil {
+		return err
+	}
 	retArgs := sliceMergeArgs(args, p.plan.merge.ReturningParamBase, p.plan.merge.ReturningParamCount)
 	cursor, err := p.plan.returningStmt.RunInto(exec, query.FromDatabase(db.Snapshot(), table), retArgs)
 	if err != nil {
@@ -773,6 +790,9 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 		return mergeExecStats{}, err
 	}
 	defer s.endStatement()
+	if args, err = coerceStatementArgs(ctx, args, p.plan.columnTypes); err != nil {
+		return mergeExecStats{}, err
+	}
 
 	execOpts := query.ExecOptions{
 		Clock:             p.session.clock.current,
@@ -847,6 +867,9 @@ func (s *DistributedTxSession) execMergeSQL(
 		return driver.Result{}, nil, err
 	}
 	defer plan.release()
+	if args, err = coerceStatementArgs(ctx, args, plan.columnTypes); err != nil {
+		return driver.Result{}, nil, err
+	}
 	stats, err := s.execPreparedMergeLocked(ctx, snap, plan, args, query.ExecOptions{Clock: sqlClockFrom(ctx)})
 	if err != nil {
 		return driver.Result{}, nil, err
@@ -2837,17 +2860,13 @@ func sliceQueryParamTypes(types []query.ParameterType, base, count int) []query.
 	return sub
 }
 
-func prepareMergeSubStatement(sqlText string, hints []query.ParameterType) (*query.Statement, error) {
-	if len(hints) == 0 {
-		return query.PrepareStatement(sqlText)
-	}
-	var parser sqlast.Parser
-	var parsed sqlast.Statement
-	if err := parser.ParseStatement(&parsed, sqlText); err != nil {
+func prepareMergeSubStatement(sqlText string, hints []query.ParameterType, columns sqlast.ColumnTypeResolver, params []sqlast.SQLType, now time.Time) (*query.Statement, error) {
+	tree, err := driver.ParseTypedSelect(sqlText, columns, params, now, nil)
+	if err != nil {
 		return nil, err
 	}
-	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
-		return nil, errors.New("vibedb: MERGE expression did not parse as SELECT")
+	if len(hints) == 0 {
+		return query.PrepareParsedStatement(sqlText, tree)
 	}
-	return query.PrepareParsedStatementWithParameterTypes(sqlText, parsed.Select, hints)
+	return query.PrepareParsedStatementWithParameterTypes(sqlText, tree, hints)
 }

@@ -85,7 +85,7 @@ type stmt struct {
 	// paramPositions stores authored byte positions plus one for document
 	// placeholders only. It remains nil for the scalar-only path.
 	paramPositions        []int
-	paramTimestampSlots   []sqlast.TimestampTypeKind
+	paramColumnTypes      []sqlast.SQLType
 	timestampCols         []sqlast.TimestampTypeKind
 	mutCTECols            []string
 	mutCTESchema          []query.OutputColumn
@@ -345,7 +345,7 @@ func (s *stmt) Close() error {
 	s.paramTypePositions = nil
 	s.paramTypeTargetDefaults = nil
 	s.paramPositions = nil
-	s.paramTimestampSlots = nil
+	s.paramColumnTypes = nil
 	s.timestampCols = nil
 	s.mutCTECols = nil
 	s.mutCTESchema = nil
@@ -520,7 +520,9 @@ func (s *stmt) queryRowsCandidates(
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, err
 	}
-	s.canonicalizeTimestampArgs(args)
+	if err := s.coerceArgs(args); err != nil {
+		return nil, err
+	}
 	if err := s.conn.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -1835,7 +1837,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, err
 	}
-	s.canonicalizeTimestampArgs(args)
+	if err := s.coerceArgs(args); err != nil {
+		return nil, err
+	}
 	if err := s.conn.usable(ctx); err != nil {
 		return nil, err
 	}

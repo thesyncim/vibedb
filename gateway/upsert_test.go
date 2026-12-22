@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -191,7 +192,7 @@ func TestReplicatedColumnUpsertRoutesConflictProgramWithoutPreimageRead(t *testi
 	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
 	snapshot, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, 5, nil, nil,
 		[]ReplicatedShardDescriptor{descriptor}, []ReplicatedTableProfile{profile},
-		[]ReplicatedTableDeclaration{{Table: "messages", CreateTable: `CREATE TABLE messages (id TEXT PRIMARY KEY, n INTEGER, city TEXT)`}})
+		[]ReplicatedTableDeclaration{{Table: "messages", CreateTable: `CREATE TABLE messages (id TEXT PRIMARY KEY, n BIGINT, city TEXT)`}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +219,26 @@ func TestReplicatedColumnUpsertRoutesConflictProgramWithoutPreimageRead(t *testi
 		if _, err := snapshot.Prepare(t.Context(), statement); err == nil {
 			t.Fatalf("invalid conflict action accepted: %s", statement)
 		}
+	}
+}
+
+// An untyped parameter added to an INTEGER column is an INTEGER, as in
+// PostgreSQL, so a value that does not fit is refused before it is written.
+func TestReplicatedColumnUpsertRefusesParameterOutOfColumnRange(t *testing.T) {
+	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
+	snapshot, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, 5, nil, nil,
+		[]ReplicatedShardDescriptor{descriptor}, []ReplicatedTableProfile{profile},
+		[]ReplicatedTableDeclaration{{Table: "messages", CreateTable: `CREATE TABLE messages (id TEXT PRIMARY KEY, n INTEGER)`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := NewExecutor(nil, NewCatalogHolder(snapshot), Options{})
+	_, _, err = executor.planReplicatedSQLTransaction(t.Context(), snapshot, []Query{{
+		SQL:    `INSERT INTO messages (id,n) VALUES (?,1) ON CONFLICT (id) DO UPDATE SET n=messages.n+?`,
+		Params: []shardservice.Param{shardservice.StringParam("a"), shardservice.NumberParam("9007199254740993")},
+	}}, executor.profileFor(ClassInteractive))
+	if !errors.Is(err, query.ErrScalarNumericRange) {
+		t.Fatalf("err = %v, want %v", err, query.ErrScalarNumericRange)
 	}
 }
 

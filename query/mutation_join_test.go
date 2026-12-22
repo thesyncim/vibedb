@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -108,7 +109,12 @@ func TestRelationKeysOnSecondOperand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	st, err := PrepareMutationJoin(`SELECT t.*, s.* FROM src AS s LEFT JOIN t ON t.a = s.a`)
+	const text = `SELECT t.*, s.* FROM src AS s LEFT JOIN t ON t.a = s.a`
+	tree, err := sqlast.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := PrepareMutationJoin(text, tree)
 	if err != nil {
 		t.Fatal(err)
 	}

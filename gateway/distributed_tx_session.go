@@ -716,7 +716,7 @@ func (s *DistributedTxSession) ExecSQLWithReturning(ctx context.Context, text st
 	if err := parser.ParseStatement(&parsed, text); err != nil {
 		return driver.Result{}, nil, err
 	}
-	return s.execParsedWithReturning(ctx, &parsed, text, args, nil)
+	return s.bindAndExec(ctx, &parsed, text, args)
 }
 
 // ExecParsed executes a parsed INSERT, UPDATE, or DELETE statement inside the
@@ -727,8 +727,22 @@ func (s *DistributedTxSession) ExecParsed(
 	text string,
 	args []any,
 ) (driver.Result, error) {
-	res, _, err := s.execParsedWithReturning(ctx, parsed, text, args, nil)
+	res, _, err := s.bindAndExec(ctx, parsed, text, args)
 	return res, err
+}
+
+func (s *DistributedTxSession) bindAndExec(
+	ctx context.Context, parsed *sqlast.Statement, text string, args []any,
+) (driver.Result, [][]byte, error) {
+	if s == nil || s.txn == nil {
+		return driver.Result{}, nil, driver.ErrNoTransaction
+	}
+	snap := s.executor.catalog.Current()
+	types, err := bindWrite(ctx, snap, parsed)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	return s.execParsedWithReturning(ctx, snap, parsed, text, args, types, nil)
 }
 
 // returningImage belongs to a single result cursor. Public transaction
@@ -738,11 +752,30 @@ type returningImage struct {
 	row [1][]byte
 }
 
+// bindWrite types a freshly parsed write against snap and returns the types
+// of its parameters. MERGE binds the statements its plan is made of instead.
+func bindWrite(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement) ([]sqlast.SQLType, error) {
+	if snap == nil {
+		return nil, ErrNoCatalog
+	}
+	if parsed.Kind == sqlast.KindMerge {
+		return nil, nil
+	}
+	types := parameterColumnTypes(parsed.Params(), nil)
+	if err := (gatewayColumnResolver{snapshot: snap}).bindTypes(ctx, parsed, types); err != nil {
+		return nil, err
+	}
+	return inferredParameterTypes(types), nil
+}
+
+// execParsedWithReturning runs a write that bindWrite typed against snap.
 func (s *DistributedTxSession) execParsedWithReturning(
 	ctx context.Context,
+	snap *Snapshot,
 	parsed *sqlast.Statement,
 	text string,
 	args []any,
+	types []sqlast.SQLType,
 	image *returningImage,
 ) (driver.Result, [][]byte, error) {
 	if s == nil || s.txn == nil {
@@ -757,11 +790,11 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	if err := ctx.Err(); err != nil {
 		return driver.Result{}, nil, err
 	}
-	snap := s.executor.catalog.Current()
-	if snap == nil {
-		return driver.Result{}, nil, ErrNoCatalog
-	}
 	if err := distributedTxDMLShape(parsed, text); err != nil {
+		return driver.Result{}, nil, err
+	}
+	args, err := coerceStatementArgs(ctx, args, types)
+	if err != nil {
 		return driver.Result{}, nil, err
 	}
 	if err := s.txn.Savepoint(ctx, distributedStmtSavepointName); err != nil {

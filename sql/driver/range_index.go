@@ -274,7 +274,7 @@ func (d *database) persistRangeCatalogLocked() error {
 	return atomicWriteFile(d.rangeCatalogPath(), payload, d.directorySync)
 }
 
-func newRangeIndexEntry(dataDir string, meta rangeIndexMeta) (*rangeIndexEntry, error) {
+func newRangeIndexEntry(dataDir string, meta rangeIndexMeta, table *tableMeta) (*rangeIndexEntry, error) {
 	partPtrs := make([]vibejson.CompiledPointer, len(meta.PartitionColumns))
 	for i, col := range meta.PartitionColumns {
 		ptr, err := vibejson.CompilePointer(col)
@@ -296,7 +296,7 @@ func newRangeIndexEntry(dataDir string, meta rangeIndexMeta) (*rangeIndexEntry, 
 	var wherePool *compiledStmtPool
 	if strings.TrimSpace(meta.WhereSQL) != "" {
 		wherePool = &compiledStmtPool{}
-		initCompiledStmtPool(wherePool, "SELECT ("+meta.WhereSQL+") FROM _exclude_where")
+		initCompiledStmtPool(wherePool, "SELECT ("+meta.WhereSQL+") FROM _exclude_where", table)
 	}
 	e := &rangeIndexEntry{
 		meta:        meta,
@@ -486,7 +486,7 @@ func (d *database) rangeRegistryLocked() (*rangeRegistry, error) {
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vrmap"))
 			continue
 		}
-		entry, err := newRangeIndexEntry(d.dataDir, meta)
+		entry, err := newRangeIndexEntry(d.dataDir, meta, t.meta)
 		if err != nil {
 			return nil, err
 		}
@@ -739,7 +739,7 @@ func (d *database) registerTableExcludeConstraintsLocked(tableName string, t *ta
 			}
 			return err
 		}
-		entry, err := newRangeIndexEntry(d.dataDir, meta)
+		entry, err := newRangeIndexEntry(d.dataDir, meta, t.meta)
 		if err != nil {
 			for _, a := range added {
 				reg.removeByKey(rangeRegistryKey(a.meta))
@@ -1040,7 +1040,7 @@ func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIn
 		RangeColumn: ddl.colPath,
 		FileBase:    sidecarFileBase("rnggist", ddl.tableName, ddl.indexName),
 	}
-	entry, err := newRangeIndexEntry(c.db.dataDir, meta)
+	entry, err := newRangeIndexEntry(c.db.dataDir, meta, t.meta)
 	if err != nil {
 		return nil, err
 	}

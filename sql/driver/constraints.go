@@ -37,15 +37,17 @@ type compiledStmtRunner struct {
 // single-goroutine hot paths (including across GC cycles and under -race),
 // while sync.Pool scales concurrent writers without lock contention.
 type compiledStmtPool struct {
-	sql        string
+	sql string
+	// columns types the row the expression reads, or nil.
+	columns    sqlast.ColumnTypeResolver
 	compileErr error
 	hot        atomic.Pointer[compiledStmtRunner]
 	pool       sync.Pool
 }
 
-func initCompiledStmtPool(p *compiledStmtPool, sql string) {
-	p.sql = sql
-	stmt, err := query.PrepareStatement(sql)
+func initCompiledStmtPool(p *compiledStmtPool, sql string, columns sqlast.ColumnTypeResolver) {
+	p.sql, p.columns = sql, columns
+	stmt, err := prepareTypedSelect(sql, columns)
 	if err != nil {
 		p.compileErr = err
 		return
@@ -63,7 +65,7 @@ func (p *compiledStmtPool) acquire() (*compiledStmtRunner, error) {
 	if v := p.pool.Get(); v != nil {
 		return v.(*compiledStmtRunner), nil
 	}
-	stmt, err := query.PrepareStatement(p.sql)
+	stmt, err := prepareTypedSelect(p.sql, p.columns)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +188,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 				df.staticJSON = staticVal
 				continue
 			}
-			initCompiledStmtPool(&df.runner, "SELECT "+df.defaultSQL)
+			initCompiledStmtPool(&df.runner, "SELECT "+df.defaultSQL, nil)
 		}
 	}
 	if count := len(meta.Checks) + len(meta.Triggers); count > 0 {
@@ -194,7 +196,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 		// PostgreSQL fires BEFORE triggers in name order before CHECK.
 		// Preserve NULL semantics: only a true IF condition raises.
 		for i, tr := range meta.Triggers {
-			compileRowTrigger(&cc.checks[i], tr)
+			compileRowTrigger(&cc.checks[i], tr, meta)
 		}
 		for _, checkSQL := range meta.Checks {
 			if strings.TrimSpace(checkSQL) == "" {
@@ -203,7 +205,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			cc.checks = append(cc.checks, compiledCheckConstraint{sql: checkSQL})
 		}
 		for i := len(meta.Triggers); i < len(cc.checks); i++ {
-			initCompiledStmtPool(&cc.checks[i].runner, "SELECT 1 FROM _check WHERE NOT ("+cc.checks[i].sql+")")
+			initCompiledStmtPool(&cc.checks[i].runner, "SELECT 1 FROM _check WHERE NOT ("+cc.checks[i].sql+")", meta)
 		}
 	}
 	return cc

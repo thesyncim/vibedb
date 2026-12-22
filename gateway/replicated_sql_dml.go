@@ -133,7 +133,7 @@ func bindReplicatedBypassWritePlan(
 			cause:  ErrPlanParameters,
 		}
 	}
-	if err := validateGatewayBindArgs(args); err != nil {
+	if err := prepared.bindArgs(args); err != nil {
 		return nil, err
 	}
 	pointers := prepared.writeKeyPointers

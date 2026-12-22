@@ -817,7 +817,7 @@ func (p *Prepared) ReusableForParse() bool {
 		p.session.state == SessionFailedTransaction {
 		return false
 	}
-	return p.LayoutCurrent()
+	return p.LayoutCurrent() && !(p.statement.tree != nil && p.statement.tree.ClockBound)
 }
 
 // LayoutCurrent reports whether the catalog/layout generation the statement

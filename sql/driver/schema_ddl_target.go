@@ -786,7 +786,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			meta.Schema = nextSchema
 			meta.invalidateCompiledConstraints()
 			if AlterTypeNeedsRowRewrite(oldSQLType, newSQLType, usingSQL) {
-				conv, convErr := NewAlterTypeConverter(colName, newSQLType, oldField.Required, usingSQL)
+				conv, convErr := NewAlterTypeConverter(colName, newSQLType, oldField.Required, usingSQL, &tableMeta{Schema: prevSchema})
 				if convErr != nil {
 					return transform, false, convErr
 				}

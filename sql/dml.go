@@ -235,8 +235,13 @@ type Statement struct {
 	// Explain marks a SELECT whose caller requested plan output instead of the
 	// target rows. Analyze additionally asks the driver to execute that target
 	// and attach measured runtime work to the plan.
-	Explain                 bool
-	Analyze                 bool
+	Explain bool
+	Analyze bool
+	// ClockBound marks a tree in which [BindStatementTypes] resolved a date or
+	// time literal such as 'today' against its clock. As in PostgreSQL the
+	// value is fixed for the prepared statement, so no plan cache may share
+	// the tree with a later statement.
+	ClockBound              bool
 	Select                  *SelectStmt
 	Insert                  *InsertStmt
 	Update                  *UpdateStmt

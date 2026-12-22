@@ -610,6 +610,14 @@ in the same way. In an aggregate query include it in `GROUP BY`.
 - Compare scalars or rows with `=`, `!=`, `<>`, `<`, `<=`, `>` and `>=`.
   Filters include `IN`, `BETWEEN`, containment with `@>` and ranked text
   matching with `==>` and `SCORE()`.
+- A quoted literal takes the type of the declared column or typed
+  expression it is compared with, as in PostgreSQL: on an `INTEGER`
+  column, `n < '5'` compares numbers, and on a `DATE` column
+  `d < '2024-1-5'` compares dates. An untyped parameter does the same.
+  Invalid input fails before any row changes, with `22P02`, `22007`,
+  `22008` or `22003`. Text with an explicit type stays text, so
+  `n < '5'::text` reports `42883`. Undeclared JSON paths have no type and
+  keep the literal as written.
 - Use `IS NULL` for nulls. VibeDB rejects a literal `x = NULL` comparison
   with `42601`.
   `IS MISSING` checks absence only. Other tests include `IS DISTINCT FROM`,

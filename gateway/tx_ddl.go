@@ -2253,6 +2253,14 @@ func (s *postgresSession) execTxDDLWrite(
 	if err := parser.ParseStatement(&parsed, p.text); err != nil {
 		return nil, err
 	}
+	types := make([]sqlast.SQLType, parsed.Params())
+	if err := (gatewayColumnResolver{session: s}).bindTypes(ctx, &parsed, types); err != nil {
+		return nil, err
+	}
+	args, err := coerceStatementArgs(ctx, args, types)
+	if err != nil {
+		return nil, err
+	}
 
 	isNew := s.txDDL.createdTables[table]
 	var target *ephemeralClusterTable
@@ -2279,10 +2287,7 @@ func (s *postgresSession) execTxDDLWrite(
 		}
 	}
 
-	var (
-		res *Result
-		err error
-	)
+	var res *Result
 	switch parsed.Kind {
 	case sqlast.KindInsert:
 		res, err = s.execEphemeralInsert(ctx, target, p.text, &parsed, args, isNew)

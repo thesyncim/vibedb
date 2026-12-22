@@ -37,7 +37,7 @@ func compileTransitionQuery(check *compiledCheckConstraint, a *triggerProgram) e
 	if insert.Insert == nil || insert.Insert.Table != fn.InsertTable || len(insert.Insert.Columns) != q.Outputs || len(insert.Insert.Rows) != 1 {
 		return errTriggerShape
 	}
-	initCompiledStmtPool(&check.runner, q.SQL)
+	initCompiledStmtPool(&check.runner, q.SQL, nil)
 	if check.runner.compileErr != nil {
 		return check.runner.compileErr
 	}

@@ -606,13 +606,14 @@ func TestCompatOLTPOnConflictUpsertsAndFencedSyncLeases(t *testing.T) {
 			t.Fatalf("SELECT %s = %v, want %v", tc.expr, got, tc.want)
 		}
 	}
-	// Interval scaling requires static INTERVAL evidence (arbitrary text * number MUST fail).
+	// Interval scaling requires static INTERVAL evidence: beside an integer a
+	// bare literal is an integer (PostgreSQL 16 raises 22P02).
 	for _, badExpr := range []string{`'1 day' * 2`, `2 * '1 day'`, `'1 day' / 2`} {
 		var out string
 		err := db.QueryRow(`SELECT ` + badExpr).Scan(&out)
-		var typeErr *query.ScalarTypeError
-		if !errors.As(err, &typeErr) {
-			t.Fatalf("SELECT %s err = %v, want *query.ScalarTypeError", badExpr, err)
+		var input *sqlast.InputError
+		if !errors.As(err, &input) || input.Code != "22P02" {
+			t.Fatalf("SELECT %s err = %v, want 22P02", badExpr, err)
 		}
 	}
 	// Division by zero MUST raise *query.ScalarDivisionByZeroError via QueryRow.
@@ -3040,7 +3041,7 @@ func TestCompatOLTPTimestampValidationPrecisionOffsetsQuotedSyntheticAndWalkerEd
 	_ = pSel.Close()
 
 	// 6b. Two sessions with DIFFERENT temp-table schemas sharing the exact same SQL text
-	//     and temp table name MUST NOT share ASTs or paramTimestampSlots.
+	//     and temp table name MUST NOT share ASTs or paramColumnTypes.
 	for _, setup := range []struct {
 		sess *vdbdriver.Session
 		sqls []string

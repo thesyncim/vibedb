@@ -38,7 +38,7 @@ func TestScalarCaseRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 		t.Fatal("CASE datatype mismatch omitted position")
 	}
 	failure = c.query(`SELECT CASE WHEN TRUE THEN 1 ELSE 'x' END FROM users`)
-	fields = expectError(t, failure, sqlstateFeatureNotSupported)
+	fields = expectError(t, failure, sqlstateInvalidTextRepresentation)
 	assertReadyStatus(t, failure, statusIdle)
 	if fields['P'] == "" {
 		t.Fatal("CASE refusal omitted position")

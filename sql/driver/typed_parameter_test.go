@@ -115,8 +115,12 @@ func TestPrepareWithParameterTypesReachesDMLSelectChildren(t *testing.T) {
 		ParamTypeBPChar,
 		ParamTypeOther,
 	} {
+		column := "id"
+		if parameterType == ParamTypeBool {
+			column = "flag"
+		}
 		prepared, err := session.PrepareWithParameterTypes(
-			context.Background(), `DELETE FROM typed_dml_source WHERE id = ?`,
+			context.Background(), `DELETE FROM typed_dml_source WHERE `+column+` = ?`,
 			[]ParamType{parameterType},
 		)
 		if err != nil {

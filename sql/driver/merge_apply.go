@@ -7,6 +7,7 @@ import (
 	"fmt"
 	vibejson "github.com/thesyncim/vibejson"
 	"strings"
+	"time"
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
@@ -64,7 +65,9 @@ func (p *mergePlan) release() {
 	}
 }
 
-func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceAlias string, wantReturning bool) (_ *mergePlan, err error) {
+// types resolves the target and source aliases. It fills in params, one per
+// parameter of the statement, with the types the expressions infer.
+func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceAlias string, wantReturning bool, types RelationTypes, params []sqlast.SQLType, now time.Time) (_ *mergePlan, err error) {
 	p := &mergePlan{targetAlias: targetAlias, sourceAlias: sourceAlias, clauses: make([]mergeClausePlan, len(m.Clauses))}
 	defer func() {
 		if err != nil {
@@ -91,7 +94,11 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 	sb.WriteString(m.OnCondSQL)
 	sb.WriteByte(')')
 	p.decideArgs = append(p.decideArgs, mergeArgSpan{m.OnParamBase, m.OnParamCount})
-	if p.decide, err = query.PrepareMutationJoin(sb.String()); err != nil {
+	tree, err := parseMergeSelect(sb.String(), types, params, p.decideArgs, now)
+	if err == nil {
+		p.decide, err = query.PrepareMutationJoin(sb.String(), tree)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile MERGE ON condition: %w", err)
 	}
 
@@ -165,7 +172,11 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 			}
 		}
 		if n > 0 {
-			if cp.project, err = query.PrepareStatement(sb.String()); err != nil {
+			span := []mergeArgSpan{{cl.ActionParamBase, cl.ActionParamCount}}
+			if tree, err = parseMergeSelect(sb.String(), types, params, span, now); err == nil {
+				cp.project, err = query.PrepareParsedStatement(sb.String(), tree)
+			}
+			if err != nil {
 				return nil, fmt.Errorf("vibedb: compile MERGE action expressions: %w", err)
 			}
 		}
@@ -184,11 +195,32 @@ func compileMergePlan(m *sqlast.MergeStmt, meta *tableMeta, targetAlias, sourceA
 		if m.TargetAlias != "" {
 			from += " AS " + quoteSQLIdent(m.TargetAlias)
 		}
-		if p.returning, err = query.PrepareStatement("SELECT " + returningSQL + " FROM " + from); err != nil {
+		text := "SELECT " + returningSQL + " FROM " + from
+		returning := RelationTypes{{Name: m.TargetTable, Columns: meta}}
+		span := []mergeArgSpan{{m.ReturningParamBase, m.ReturningParamCount}}
+		if tree, err = parseMergeSelect(text, returning, params, span, now); err != nil {
+			return nil, err
+		}
+		if p.returning, err = query.PrepareParsedStatement(text, tree); err != nil {
 			return nil, err
 		}
 	}
 	return p, nil
+}
+
+// parseMergeSelect parses one of a plan's statements and binds its types. The
+// statement's parameters are the spans of MERGE's own, in order.
+func parseMergeSelect(text string, types RelationTypes, params []sqlast.SQLType, spans []mergeArgSpan, now time.Time) (*sqlast.SelectStmt, error) {
+	var local []sqlast.SQLType
+	for _, s := range spans {
+		local = append(local, params[s.base:s.base+s.count]...)
+	}
+	tree, err := ParseTypedSelect(text, types, local, now, nil)
+	for _, s := range spans {
+		copy(params[s.base:s.base+s.count], local)
+		local = local[s.count:]
+	}
+	return tree, err
 }
 
 // writeChoice writes the CASE that picks the first WHEN clause of one kind

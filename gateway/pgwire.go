@@ -363,6 +363,7 @@ type postgresReadCache struct {
 	explain           bool
 	analyze           bool
 	resultParamTypes  []driver.ParamType
+	columnTypes       []sqlast.SQLType
 	catalogGeneration uint64
 	statsEpoch        uint64
 	viewGeneration    uint64
@@ -1002,6 +1003,7 @@ func (s *postgresSession) takeCachedRead(
 			explain:             c.explain,
 			analyze:             c.analyze,
 			paramTypes:          c.resultParamTypes,
+			columnTypes:         c.columnTypes,
 			cacheParameterTypes: c.parameterTypes,
 			catalogGeneration:   c.catalogGeneration,
 			statsEpoch:          c.statsEpoch,
@@ -1027,7 +1029,7 @@ func (s *postgresSession) takeCachedRead(
 
 func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 	if s == nil || s.txDDL != nil || s.state == driver.SessionClosed || statement == nil ||
-		statement.compiled == nil || statement.local || statement.txDDLLocal || len(statement.virtualCatalogDeps) != 0 ||
+		statement.compiled == nil || statement.local || statement.clockBound || statement.txDDLLocal || len(statement.virtualCatalogDeps) != 0 ||
 		len(statement.compiled.SQL()) > maxPostgresReadCacheSQLBytes || len(statement.cacheText) > maxPostgresReadCacheSQLBytes ||
 		statement.compiled.NumParams() > maxPostgresReadCacheParameters {
 		return false
@@ -1049,6 +1051,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		explain:           statement.explain,
 		analyze:           statement.analyze,
 		resultParamTypes:  statement.paramTypes,
+		columnTypes:       statement.columnTypes,
 		catalogGeneration: statement.catalogGeneration,
 		statsEpoch:        statement.statsEpoch,
 		viewGeneration:    statement.viewGeneration,
@@ -1240,7 +1243,16 @@ func (s *postgresSession) prepareStatement(
 		return &liveGraphStatement{s: s, tree: &parsed}, nil
 	}
 	rbacPlan := driver.ExtractStatementRBAC(&parsed)
-	if tempStmt, handled, tempErr := s.tryPrepareTemp(ctx, text, &parsed, parameterTypes, queryParameterTypes); handled {
+	columns := gatewayColumnResolver{snapshot: snapshot, session: s}
+	if snapshot == nil && s.txDDL == nil && s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+		columns.snapshot = s.backend.Executor.catalog.Current()
+	}
+	columnTypes := parameterColumnTypes(parsed.Params(), queryParameterTypes)
+	if err := columns.bindTypes(ctx, &parsed, columnTypes); err != nil {
+		return nil, err
+	}
+	boundText := text
+	if tempStmt, handled, tempErr := s.tryPrepareTemp(ctx, text, &parsed, parameterTypes, queryParameterTypes, columnTypes); handled {
 		return tempStmt, tempErr
 	}
 	if parsed.Kind == sqlast.KindAnalyze {
@@ -1297,13 +1309,14 @@ func (s *postgresSession) prepareStatement(
 		}
 		text = projected
 	}
-	tree := parsed.Select
-	// Bind declared column types as a shard does, so the gateway resolves
-	// aggregates (min(uuid) is undefined), result types and the exchange
-	// merge programs from the same static types.
-	if err := sqlast.BindColumnTypesWithResolver(tree, gatewayColumnResolver{snapshot: snapshot, session: s}); err != nil {
-		return nil, err
+	if text != boundText {
+		// View and document expansion replaced the tree.
+		if err := columns.bindTypes(ctx, &parsed, columnTypes); err != nil {
+			return nil, err
+		}
 	}
+	columnTypes = inferredParameterTypes(columnTypes)
+	tree := parsed.Select
 	var compiled *query.Statement
 	if len(queryParameterTypes) == 0 {
 		compiled, err = query.PrepareParsedStatement(text, tree)
@@ -1329,6 +1342,8 @@ func (s *postgresSession) prepareStatement(
 				explain:    parsed.Explain,
 				analyze:    parsed.Analyze,
 				paramTypes: postgresSelectParameterTypes(compiled),
+
+				columnTypes: columnTypes,
 			}
 			s.statements[statement] = struct{}{}
 			return statement, nil
@@ -1392,6 +1407,7 @@ func (s *postgresSession) prepareStatement(
 					explain:            parsed.Explain,
 					analyze:            parsed.Analyze,
 					paramTypes:         postgresSelectParameterTypes(compiled),
+					columnTypes:        columnTypes,
 					viewGeneration:     viewGeneration,
 					rbacChecks:         cloneRBACRequirements(rbacPlan.Checks),
 					tempEpoch:          s.tempCatalogEpoch(),
@@ -1417,6 +1433,7 @@ func (s *postgresSession) prepareStatement(
 	}
 	statement := &postgresStatement{
 		session: s, compiled: compiled, tree: tree, local: local, cacheText: cacheText,
+		columnTypes: columnTypes, clockBound: parsed.ClockBound,
 		referencesGraph:   referencesGraph,
 		singleGraphName:   singleGraphName,
 		explain:           parsed.Explain,
@@ -1542,6 +1559,12 @@ type postgresStatement struct {
 	// execution forwards a present vector so the shard's independent prepare
 	// observes the same analyzed input domains as this gateway prepare.
 	paramTypes []driver.ParamType
+	// columnTypes reads each untyped parameter's text as the type its use in
+	// the statement gives it; nil when none needs it.
+	columnTypes []sqlast.SQLType
+	// clockBound keeps a plan holding a literal such as 'today' out of the
+	// session cache.
+	clockBound bool
 	// cacheParameterTypes is the exact input-hint vector for an eligible
 	// distributed SELECT. It moves with compiled into the session's one-entry
 	// cache and is reused without allocating on an exact hit.
@@ -1584,7 +1607,7 @@ func (p *postgresStatement) ParamTypeTargetDefault(i int) bool {
 		p.compiled.ParameterTypeTargetDefault(i)
 }
 func (p *postgresStatement) ReusableForParse() bool {
-	if p == nil || p.session == nil || p.compiled == nil || p.local || p.txDDLLocal ||
+	if p == nil || p.session == nil || p.compiled == nil || p.local || p.clockBound || p.txDDLLocal ||
 		p.session.txDDL != nil ||
 		p.session.state == driver.SessionClosed ||
 		p.session.state == driver.SessionFailedTransaction {
@@ -1665,6 +1688,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return query.ErrCanceled
 	}
 	if err := s.checkSelectRBAC(ctx, p.rbacChecks); err != nil {
+		return err
+	}
+	if args, err = coerceStatementArgs(ctx, args, p.columnTypes); err != nil {
 		return err
 	}
 	statementCtx := ctx

@@ -15,7 +15,7 @@ type compiledTriggerBlock struct {
 	expressions []*compiledCheckConstraint
 }
 
-func compileTriggerBlock(fn *sqlfunc.Trigger) (*compiledTriggerBlock, error) {
+func compileTriggerBlock(fn *sqlfunc.Trigger, table *tableMeta) (*compiledTriggerBlock, error) {
 	b := &compiledTriggerBlock{code: fn.Steps, expressions: make([]*compiledCheckConstraint, len(fn.Steps))}
 	for i, op := range b.code {
 		if op.Predicate == nil && op.Action == nil {
@@ -23,12 +23,12 @@ func compileTriggerBlock(fn *sqlfunc.Trigger) (*compiledTriggerBlock, error) {
 		}
 		c := new(compiledCheckConstraint)
 		if op.Predicate != nil {
-			initCompiledStmtPool(&c.runner, triggerQuery(op.Predicate.Predicate))
+			initCompiledStmtPool(&c.runner, triggerQuery(op.Predicate.Predicate), table)
 		} else {
 			if op.Action.RewriteColumn != "" {
 				b.rewrites++
 			}
-			compileRowTrigger(c, TriggerInfo{Body: op.Action.Body})
+			compileRowTrigger(c, TriggerInfo{Body: op.Action.Body}, table)
 		}
 		if err := c.runner.compileErr; err != nil {
 			return nil, err

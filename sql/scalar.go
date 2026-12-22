@@ -118,6 +118,10 @@ const (
 	// no hint targets NUMERIC.
 	ScalarCastHintFloat4
 	ScalarCastHintFloat8
+	// ScalarCastHintOther marks a cast to a text-stored type that is not a
+	// string type, such as DATE or UUID. Its result is described as text, but
+	// it does not make a comparison with a typed column a text comparison.
+	ScalarCastHintOther
 )
 
 // IsTimestamp reports whether h tags a TIMESTAMP or TIMESTAMPTZ cast.
