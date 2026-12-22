@@ -270,17 +270,19 @@ type fsstTable struct {
 	maxByFirst [256]uint8
 }
 
+var fsstAllEscape [65536]uint8
+
+func init() {
+	for i := range fsstAllEscape {
+		fsstAllEscape[i] = fsstEscapeCode
+	}
+}
+
 func (t *fsstTable) reset() {
 	t.count = 0
-	for i := range t.short1 {
-		t.short1[i] = fsstEscapeCode
-	}
-	for i := range t.short2 {
-		t.short2[i] = fsstEscapeCode
-	}
-	for i := range t.hash {
-		t.hash[i] = fsstEscapeCode
-	}
+	copy(t.short1[:], fsstAllEscape[:len(t.short1)])
+	copy(t.short2[:], fsstAllEscape[:])
+	copy(t.hash[:], fsstAllEscape[:len(t.hash)])
 	clear(t.maxByFirst[:])
 }
 
