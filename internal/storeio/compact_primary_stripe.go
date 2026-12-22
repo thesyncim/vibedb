@@ -38,6 +38,7 @@ type compactPrimaryBuildScratch struct {
 	shapeRaw     []bool
 	rawDocs      []byte
 	rawEnds      []uint32
+	union        compactPrimaryUnionScratch
 }
 
 type compactPrimaryReplacementPatch struct {
@@ -542,6 +543,13 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		payload[11] |= compactPrimaryHasStamps
 	}
 	scratch.payload = payload
+	if !builder.opaqueValues && shapeCount > 1 {
+		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload); uErr != nil {
+			return nil, uErr
+		} else if used {
+			return unionPayload, nil
+		}
+	}
 	return payload, nil
 }
 
@@ -1415,6 +1423,7 @@ type CompactPrimaryStripeView struct {
 	summaryCount int
 	stamps       compactPrimaryStampView
 	stamped      bool
+	hasUnion     bool
 	stampBytes   int
 }
 
@@ -1608,7 +1617,8 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	flags := payload[11]
 	hasOverflow := flags&compactPrimaryHasOverflow != 0
 	hasStamps := flags&compactPrimaryHasStamps != 0
-	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps) != 0 ||
+	hasUnion := flags&compactPrimaryHasUnion != 0
+	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion) != 0 ||
 		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
 		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
 		shapeCount > rows ||
@@ -1718,7 +1728,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 		shapeCodes: shapeCodes, rankTable: rankTable,
 		shapeDir: shapeDir, shapeData: shapeData, shapeStart: cursor,
 		summaryRaw: summaryRaw, summaryCount: summaryCount,
-		stamps: stamps, stamped: hasStamps, stampBytes: stampBytes,
+		stamps: stamps, stamped: hasStamps, hasUnion: hasUnion, stampBytes: stampBytes,
 	}
 	if validate {
 		if err := v.validate(bounds, validateOverflowBounds); err != nil {
@@ -1800,10 +1810,19 @@ func (v *CompactPrimaryStripeView) validate(
 		shapeRows[shape]++
 	}
 	previous := uint32(0)
+	anyUnion := false
 	for shape := 0; shape < v.shapeCount; shape++ {
 		end := binary.LittleEndian.Uint32(v.shapeDir[shape*4:])
 		if end <= previous || uint64(end) > uint64(len(v.shapeData)) {
 			return corrupt("shape directory")
+		}
+		if v.isUnionShape(shape) {
+			anyUnion = true
+			if err := v.validateUnionShape(shape, shapeRows[shape]); err != nil {
+				return err
+			}
+			previous = end
+			continue
 		}
 		entry, ok := v.shapeEntry(shape)
 		if !ok || entry.rows != shapeRows[shape] {
@@ -1821,6 +1840,9 @@ func (v *CompactPrimaryStripeView) validate(
 			return corrupt("shape stream length")
 		}
 		previous = end
+	}
+	if anyUnion != v.hasUnion {
+		return corrupt("union header flag")
 	}
 	if int(previous) != len(v.shapeData) {
 		return corrupt("shape section length")
@@ -2135,10 +2157,17 @@ func (v *CompactPrimaryStripeView) AppendValue(dst []byte, row int) ([]byte, boo
 		return dst, false
 	}
 	if v.shapeCount == 1 && len(v.overflow) == 0 {
+		if v.hasUnion {
+			return v.appendValueUnion(dst, 0, row)
+		}
 		return v.appendValueSingleShape(dst, row)
 	}
 	shape := v.rowShape(row)
-	return v.appendValueOrdinal(dst, row, shape, v.shapeOrdinal(row, shape))
+	ordinal := v.shapeOrdinal(row, shape)
+	if v.hasUnion && v.isUnionShape(shape) {
+		return v.appendValueUnion(dst, shape, ordinal)
+	}
+	return v.appendValueOrdinal(dst, row, shape, ordinal)
 }
 
 // appendValueSingleShape renders a shape-identical row without carrying a
@@ -2193,6 +2222,9 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 	shape := v.rowShape(row)
 	if shape < 0 || shape >= v.shapeCount {
 		return 0, false
+	}
+	if v.hasUnion && v.isUnionShape(shape) {
+		return v.valueLengthUnion(shape, v.shapeOrdinal(row, shape))
 	}
 	entry, ok := v.shapeEntry(shape)
 	if !ok || entry.rows < 0 {
@@ -2249,6 +2281,9 @@ func (v *CompactPrimaryStripeView) appendValueOrdinal(
 	if v == nil || row < 0 || row >= v.rows || v.IsOverflow(row) ||
 		shape < 0 || shape >= v.shapeCount {
 		return dst, false
+	}
+	if v.hasUnion && v.isUnionShape(shape) {
+		return v.appendValueUnion(dst, shape, ordinal)
 	}
 	entry, ok := v.shapeEntry(shape)
 	if !ok || ordinal < 0 || ordinal >= entry.rows {

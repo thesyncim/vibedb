@@ -326,6 +326,12 @@ func (w *ColumnBlockWorkspace) load(
 	if shapes == 0 {
 		return false
 	}
+	if leaf.hasUnion {
+		if shapes == 1 && len(leaf.overflow) == 0 {
+			return w.loadUnion(leaf, resolvers, start, end)
+		}
+		return false
+	}
 	if shapes == 1 {
 		w.counts = append(w.counts[:0], columnShapeRange{first: leaf.shapeOrdinal(start, 0), count: rows})
 	} else if !w.groupShapes(leaf, start, rows) {
