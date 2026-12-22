@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -12,8 +11,8 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/shardservice"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // referencingRowsPage is the number of referencing rows read at once.
@@ -37,9 +36,9 @@ type referencedKeys struct {
 	compared bool
 }
 
-func newReferencedKeys(ref referencingClusterFK, tuples [][]distribution.Scalar) (*referencedKeys, error) {
+func newReferencedKeys(fk *clusterForeignKey, tuples [][]distribution.Scalar) (*referencedKeys, error) {
 	k := &referencedKeys{
-		table: ref.childTable, cols: ref.fk.Columns, tuples: tuples,
+		table: fk.Child, cols: fk.ChildColumns, tuples: tuples,
 		set: make(map[string]struct{}, len(tuples)),
 	}
 	for _, tuple := range tuples {
@@ -321,21 +320,17 @@ func waitReferencingBackoff(ctx context.Context, waits int) error {
 	}
 }
 
-// referencingRows returns the child rows of ref that hold one of tuples as
+// referencingRows returns the child rows of fk that hold one of tuples as
 // this transaction sees them, and makes the commit fail when another
 // transaction has added one by then. With refuse set, the first row is the
 // violation it returns, now or at commit, and no rows are returned.
-func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapshot, ref referencingClusterFK, tuples [][]distribution.Scalar, refuse error) ([]distributedCandidateRow, error) {
-	keys, err := newReferencedKeys(ref, tuples)
-	if err != nil {
-		return nil, err
-	}
-	childPtrs, err := compileFKPointers(ref.fk.Pointers)
+func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapshot, fk *clusterForeignKey, tuples [][]distribution.Scalar, refuse error) ([]distributedCandidateRow, error) {
+	keys, err := newReferencedKeys(fk, tuples)
 	if err != nil {
 		return nil, err
 	}
 	holds := func(doc []byte) bool {
-		tuple, found, err := extractScalarTuple(doc, childPtrs)
+		tuple, found, err := extractScalarTuple(doc, fk.child)
 		if err != nil || !found {
 			return false
 		}
@@ -349,7 +344,7 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 	var matched []distributedCandidateRow
 	reader := s.referencingKeyReader()
 	if reader == nil {
-		err := s.forEachTableRow(ctx, snap, ref.childTable, func(row distributedCandidateRow) error {
+		err := s.forEachTableRow(ctx, snap, fk.Child, func(row distributedCandidateRow) error {
 			if !holds(row.doc) {
 				return nil
 			}
@@ -363,11 +358,11 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 	}
 
 	// The transaction's own writes replace the committed rows below.
-	shards, err := tableShardsInto(snap, ref.childTable, nil)
+	shards, err := tableShardsInto(snap, fk.Child, nil)
 	if err != nil {
 		return nil, err
 	}
-	prefix := append([]byte(ref.childTable), 0, 0)
+	prefix := append([]byte(fk.Child), 0, 0)
 	own := make(map[string]struct{})
 	for _, shard := range shards {
 		if err := s.txn.StagedWrites(shard.groupID, prefix, func(key, doc []byte) error {
@@ -378,7 +373,7 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 			if refuse != nil {
 				return refuse
 			}
-			matched = append(matched, childRow(shard.groupID, key, doc, len(ref.childTable)))
+			matched = append(matched, childRow(shard.groupID, key, doc, len(fk.Child)))
 			return nil
 		}); err != nil {
 			return nil, err
@@ -415,7 +410,7 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 				if !found[i] || !holds(docs[i]) {
 					return nil, wrapDistributedTxError(&distributedtxn.SerializationFailureError{GroupID: group, Key: key})
 				}
-				matched = append(matched, childRow(group, key, docs[i], len(ref.childTable)))
+				matched = append(matched, childRow(group, key, docs[i], len(fk.Child)))
 			}
 		}
 	}
@@ -438,11 +433,6 @@ func childRow(group uint64, key, doc []byte, table int) distributedCandidateRow 
 	row := distributedCandidateRow{groupID: group, key: bytes.Clone(key), doc: bytes.Clone(doc)}
 	row.pk = string(row.key[table+1:])
 	return row
-}
-
-func referencingRowError(parentTable string, ref referencingClusterFK) error {
-	return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q",
-		sqldriver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable)
 }
 
 // parentKeyReader reports which keys, rows or unique index entries of one
@@ -498,15 +488,14 @@ func (s *ReplicatedShardParticipantStore) missingParentKeys(ctx context.Context,
 	}
 }
 
-// requiredParents checks that the parents a statement's rows of one foreign
-// key refer to exist, in the statement and, unless the commit validates that
-// read itself, again at commit. The child rows must be written before
-// holdUntilCommit's check runs, which it does after every write is prepared: a
-// transaction that removes a parent then sees the child row.
+// requiredParents holds the parents that a statement's rows of one foreign key
+// refer to. They are looked up in the statement and, unless the commit
+// validates that read itself, again at commit. That check runs after every
+// write is prepared, so a transaction that removes a parent meanwhile sees the
+// child row.
 type requiredParents struct {
 	session *DistributedTxSession
-	table   string
-	fk      sqldriver.ClusterForeignKey
+	key     *stmt.ForeignKey
 	groups  map[uint64]*requiredParentKeys
 }
 
@@ -515,74 +504,63 @@ type requiredParentKeys struct {
 	tuples [][]distribution.Scalar
 }
 
-func (p *requiredParents) violation(tuple []distribution.Scalar) error {
-	return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
-		sqldriver.ErrForeignKeyViolation, p.table, p.fk.Name, p.fk.RefTable, formatScalarTuple(tuple))
-}
-
-func (p *requiredParents) require(ctx context.Context, group uint64, key []byte, tuple []distribution.Scalar) error {
+// require reports whether the parent stored under key exists, and holds one
+// that does until commit.
+func (p *requiredParents) require(ctx context.Context, group uint64, key []byte, tuple []distribution.Scalar) (bool, error) {
 	txn := p.session.txn
+	if p.session.parentKeyReader() == nil || txn.ValidatesReadsWithWrites(group) {
+		_, found, err := txn.Read(ctx, group, key)
+		return found, wrapDistributedTxError(err)
+	}
 	var (
 		found bool
 		err   error
 	)
-	tracked := p.session.parentKeyReader() == nil || txn.ValidatesReadsWithWrites(group)
-	if tracked {
-		_, found, err = txn.Read(ctx, group, key)
-	} else {
-		for waits := 0; ; waits++ {
-			_, found, _, err = txn.ReadLatest(ctx, group, key)
-			// Another gateway is changing the row: it commits or aborts soon.
-			var conflict *distributedtxn.WriteConflictError
-			if !errors.As(err, &conflict) || conflict.ConflictTxnID != 0 || waits >= referencingIntentWaits {
-				break
-			}
-			if err := waitReferencingBackoff(ctx, waits); err != nil {
-				return err
-			}
+	for waits := 0; ; waits++ {
+		_, found, _, err = txn.ReadLatest(ctx, group, key)
+		// Another gateway is changing the row: it commits or aborts soon.
+		var conflict *distributedtxn.WriteConflictError
+		if !errors.As(err, &conflict) || conflict.ConflictTxnID != 0 || waits >= referencingIntentWaits {
+			break
+		}
+		if err := waitReferencingBackoff(ctx, waits); err != nil {
+			return false, err
 		}
 	}
-	if err != nil {
-		return wrapDistributedTxError(err)
-	}
-	if !found {
-		return p.violation(tuple)
-	}
-	if tracked {
-		return nil
-	}
-	if p.groups == nil {
-		p.groups = make(map[uint64]*requiredParentKeys)
+	if err != nil || !found {
+		return false, wrapDistributedTxError(err)
 	}
 	keys := p.groups[group]
 	if keys == nil {
-		keys = &requiredParentKeys{}
-		p.groups[group] = keys
+		if keys, err = p.holdUntilCommit(ctx, group); err != nil {
+			return false, err
+		}
 	}
 	keys.keys = append(keys.keys, bytes.Clone(key))
 	keys.tuples = append(keys.tuples, slices.Clone(tuple))
-	return nil
+	return true, nil
 }
 
-func (p *requiredParents) holdUntilCommit(ctx context.Context) error {
-	reader := p.session.parentKeyReader()
-	for group, required := range p.groups {
-		if err := p.session.txn.AddCommitCheck(ctx, func(ctx context.Context, _ uint64, staged func(uint64, []byte) bool) error {
-			// A parent this transaction writes itself is settled by its own
-			// checks: it would have refused to remove one with children.
-			keys, tuples := make([][]byte, 0, len(required.keys)), make([][]distribution.Scalar, 0, len(required.keys))
-			for i, key := range required.keys {
-				if !staged(group, key) {
-					keys, tuples = append(keys, key), append(tuples, required.tuples[i])
-				}
-			}
-			if len(keys) == 0 {
-				return nil
-			}
-			return reader.missingParentKeys(ctx, group, keys, func(i int) error { return p.violation(tuples[i]) })
-		}); err != nil {
-			return wrapDistributedTxError(err)
-		}
+// holdUntilCommit registers one check for all parents of a group.
+func (p *requiredParents) holdUntilCommit(ctx context.Context, group uint64) (*requiredParentKeys, error) {
+	required := &requiredParentKeys{}
+	if p.groups == nil {
+		p.groups = make(map[uint64]*requiredParentKeys)
 	}
-	return nil
+	p.groups[group] = required
+	reader, fk := p.session.parentKeyReader(), p.key
+	return required, wrapDistributedTxError(p.session.txn.AddCommitCheck(ctx, func(ctx context.Context, _ uint64, staged func(uint64, []byte) bool) error {
+		// A parent this transaction writes itself is settled by its own
+		// checks: it would have refused to remove one with children.
+		keys, tuples := make([][]byte, 0, len(required.keys)), make([][]distribution.Scalar, 0, len(required.keys))
+		for i, key := range required.keys {
+			if !staged(group, key) {
+				keys, tuples = append(keys, key), append(tuples, required.tuples[i])
+			}
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		return reader.missingParentKeys(ctx, group, keys, func(i int) error { return missingParentError(fk, tuples[i]) })
+	}))
 }

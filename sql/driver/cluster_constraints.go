@@ -665,11 +665,5 @@ func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error 
 			seen[ptr] = struct{}{}
 		}
 	}
-	if fk.OnDelete == vibesql.ReferentialSetDefault {
-		return refuse("FOREIGN KEY ... ON DELETE SET DEFAULT is not supported on the cluster endpoint")
-	}
-	if fk.OnUpdate == vibesql.ReferentialSetDefault {
-		return refuse("FOREIGN KEY ... ON UPDATE SET DEFAULT is not supported on the cluster endpoint")
-	}
 	return nil
 }

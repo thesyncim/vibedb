@@ -275,7 +275,6 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`CREATE UNIQUE INDEX uq_expr ON t (lower(a))`,
 		`CREATE UNIQUE INDEX uq_expr ON t (b, (a || 'x'))`,
 		`CREATE UNIQUE INDEX uq_nulls ON t (a) NULLS NOT DISTINCT`,
-		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES parent (x, y) ON DELETE SET DEFAULT)`,
 		`ALTER TABLE t DROP COLUMN c CASCADE`,
 		`ALTER TABLE t ALTER COLUMN a.b TYPE TEXT`,
 		`ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES parent (id)`,

@@ -39,18 +39,34 @@ type Triggers[M any] struct {
 	events [3]ast.TriggerEvent
 	// statement marks the events with statement triggers.
 	statement [3]bool
-	n         int
+	// moved marks the events whose AFTER STATEMENT triggers a cascade runs.
+	moved [3]bool
+	n     int
 }
 
 // Add names the next event the statement can perform, and whether the table
 // has statement triggers for it.
 func (t *Triggers[M]) Add(event ast.TriggerEvent, statement bool) {
-	t.events[t.n], t.statement[t.n] = event, statement
+	t.events[t.n], t.statement[t.n], t.moved[t.n] = event, statement, false
 	t.n++
 }
 
 // Event returns the event in slot i.
 func (t *Triggers[M]) Event(i int) ast.TriggerEvent { return t.events[i] }
+
+// Take hands the AFTER STATEMENT triggers of event to a cascade that performs
+// the event on the statement's own table: the actions belong to the
+// statement, so those triggers run once, behind the last action. It returns
+// the event's slot, and false when the statement does not perform the event.
+func (t *Triggers[M]) Take(event ast.TriggerEvent) (slot int, ok bool) {
+	for i := range t.n {
+		if t.events[i] == event {
+			t.moved[i] = true
+			return i, true
+		}
+	}
+	return 0, false
+}
 
 func (t *Triggers[M]) slot(event ast.TriggerEvent) int {
 	i := 0
@@ -104,7 +120,7 @@ func (t *Triggers[M]) Changed(ctx context.Context, c *tableaccess.Changes) error
 // Done runs the AFTER STATEMENT triggers.
 func (t *Triggers[M]) Done(ctx context.Context) error {
 	for i := t.n - 1; i >= 0; i-- {
-		if !t.statement[i] {
+		if !t.statement[i] || t.moved[i] {
 			continue
 		}
 		if err := t.Engine.FireStatement(ctx, t.Table, i, t.events[i], true); err != nil {

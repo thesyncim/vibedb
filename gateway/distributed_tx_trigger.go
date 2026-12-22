@@ -31,8 +31,11 @@ func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *S
 	c := snap.declaredTableConstraints(parsed.Table())
 	// Failed nested writes, including FK actions, must unwind only their
 	// own transition frames before a PL/pgSQL handler can continue.
-	base := s.batch
+	base, cascades, outer := s.batch, len(s.cascades), s.statement
+	s.statement = nil
 	defer func() {
+		s.statement = outer
+		s.dropCascades(cascades)
 		for s.batch != base {
 			popTransitionBatch(&s.batch)
 		}
@@ -46,7 +49,14 @@ func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *S
 		work.Add(sqlast.TriggerUpdate, conflict)
 	}
 	if !statement {
-		return s.execRows(ctx, snap, parsed, text, args, c, event, nil, nil, image)
+		res, docs, err := s.execRows(ctx, snap, parsed, text, args, c, event, nil, nil, image)
+		if err == nil && len(s.cascades) != cascades {
+			err = s.finishCascades(ctx, cascades)
+		}
+		if err != nil {
+			return driver.Result{}, nil, err
+		}
+		return res, docs, nil
 	}
 	e := s.borrowTriggerEmitter(ctx, snap)
 	defer e.release()
@@ -54,9 +64,13 @@ func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *S
 	if err := work.Before(ctx); err != nil {
 		return driver.Result{}, nil, err
 	}
+	s.statement = &work
 	res, docs, err := s.execRows(ctx, snap, parsed, text, args, c, event, e.frames[0], e.frames[1], image)
 	if err == nil {
 		err = work.Done(ctx)
+	}
+	if err == nil {
+		err = s.finishCascades(ctx, cascades)
 	}
 	if err != nil {
 		return driver.Result{}, nil, err
@@ -77,13 +91,6 @@ func (s *DistributedTxSession) execRows(ctx context.Context, snap *Snapshot, par
 
 // clusterTriggers orders one statement's triggers on a cluster table.
 type clusterTriggers = stmt.Triggers[driver.ClusterTableConstraints]
-
-func (s *DistributedTxSession) fireStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool) error {
-	if !c.HasStatementTriggers(event) {
-		return nil
-	}
-	return s.runStatementTriggers(ctx, snap, c, event, after, nil)
-}
 
 func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool, aggregate *driver.TransitionAggregates) error {
 	// A transition INSERT SELECT requires permission and a valid target

@@ -148,6 +148,7 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT, UNIQUE (a, b, c))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE CASCADE)",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE SET DEFAULT)",
 		"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING columnar",
 	} {
@@ -166,7 +167,6 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		{"CREATE TABLE t (a TEXT, b BOOLEAN, PRIMARY KEY (a, b))", "must be a string or numeric type"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING hash", "CREATE TABLE ... USING hash is not supported"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE SET DEFAULT)", "ON DELETE SET DEFAULT"},
 	} {
 		_, err := declareDevTableSchema(tc.source, nil)
 		var unsupported *sqlast.FeatureNotSupportedError

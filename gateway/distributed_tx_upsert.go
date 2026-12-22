@@ -85,22 +85,17 @@ func (e *insertEffects) Changed(_ context.Context, c *tableaccess.Changes) error
 }
 
 func (e *insertEffects) Done(ctx context.Context) error {
-	if e.children && len(e.docs) != 0 {
-		if err := e.s.validateClusterForeignKeysInteractive(ctx, e.snap, e.table, e.docs); err != nil {
+	if e.children || e.parents {
+		var written tableaccess.Changes
+		for i, doc := range e.docs {
+			if len(e.olds) != 0 && e.olds[i] != nil {
+				written.Update(nil, e.olds[i], nil, doc)
+			} else {
+				written.Insert(nil, doc)
+			}
+		}
+		if err := e.s.enforceForeignKeys(ctx, e.snap, e.table, &written); err != nil {
 			return err
-		}
-	}
-	if e.parents {
-		var moved []parentUpdateDocs
-		for i, old := range e.olds {
-			if old != nil {
-				moved = append(moved, parentUpdateDocs{oldDoc: old, newDoc: e.docs[i]})
-			}
-		}
-		if len(moved) != 0 {
-			if err := e.s.enforceClusterForeignKeysOnUpdateInteractive(ctx, e.snap, e.table, moved, 0); err != nil {
-				return err
-			}
 		}
 	}
 	if e.actions {

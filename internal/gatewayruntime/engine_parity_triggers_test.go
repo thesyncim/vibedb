@@ -102,8 +102,6 @@ func engineParityTriggerOrder() engineParityScenario {
 }
 
 // engineParityTriggerCascade fires triggers on both ends of a foreign key.
-// The logs carry no PostgreSQL result: there the child's AFTER triggers run
-// last, here they run before the parent's.
 func engineParityTriggerCascade() engineParityScenario {
 	s := newEngineParityTriggerSteps("trigger_cascade",
 		`CREATE TABLE {p}p (id INTEGER PRIMARY KEY, v INTEGER)`,
@@ -123,14 +121,17 @@ func engineParityTriggerCascade() engineParityScenario {
 	s.step("cascade delete", `DELETE FROM {p}p WHERE id = 6`)
 	s.run("rows after delete", `SELECT id, p FROM {p}c ORDER BY id`)
 	s.known = map[string]string{
-		"log cascade update": "memory updates the children of a cascade in another order",
+		"log cascade update": "memory and file run the child's AFTER triggers before the parent's",
+		"log cascade delete": "memory and file run the child's AFTER triggers before the parent's",
 	}
 	s.postgres = map[string]string{
 		"err foreign key":     "23503",
 		"log err foreign key": "",
 		"cascade update":      "",
+		"log cascade update":  `"c_before","UPDATE",NULL;"p_row","UPDATE",1;"p_after","UPDATE",NULL;"c_row","UPDATE",10;"c_row","UPDATE",11;"c_after","UPDATE",NULL`,
 		"rows after update":   "10,6;11,6",
 		"cascade delete":      "",
+		"log cascade delete":  `"c_before","DELETE",NULL;"p_row","DELETE",6;"p_after","DELETE",NULL;"c_row","DELETE",10;"c_row","DELETE",11;"c_after","DELETE",NULL`,
 		"rows after delete":   "",
 	}
 	return s.engineParityScenario

@@ -465,6 +465,11 @@ type DistributedTxSession struct {
 	isolation      driver.IsolationLevel
 	lockTimeout    time.Duration
 	savepointNames []string
+	// cascades are the statements whose referential actions wait for their
+	// own AFTER triggers.
+	cascades []*clusterForeignKeys
+	// statement holds the triggers of the running write statement.
+	statement *clusterTriggers
 }
 
 // SetLockTimeout configures the per-statement row-lock wait timeout (PostgreSQL lock_timeout).

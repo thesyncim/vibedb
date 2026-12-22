@@ -95,7 +95,7 @@ func BenchmarkGatewayStatementTriggerAuditRollback(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err := session.fireStatementTriggers(ctx, snap, c, sqlast.TriggerInsert, true); err != nil {
+		if err := session.runStatementTriggers(ctx, snap, c, sqlast.TriggerInsert, true, nil); err != nil {
 			b.Fatal(err)
 		}
 		if session.IsClean() {

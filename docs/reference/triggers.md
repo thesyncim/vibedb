@@ -249,8 +249,9 @@ run child row triggers and dispatch statement triggers once per affected
 child table and event in a nonempty cascade batch. An audit failure rolls
 back the parent write and child changes together.
 
-**Known defect:** the child's `AFTER` triggers run before the parent's.
-PostgreSQL runs them last, after the parent's `AFTER` statement triggers.
+PostgreSQL runs the child's `AFTER` triggers last, after the parent's
+`AFTER` statement triggers. So does a cluster. **Known defect:** in the
+embedded engine they run before the parent's.
 
 ## Transition tables
 

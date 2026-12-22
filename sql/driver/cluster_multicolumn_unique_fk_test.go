@@ -112,14 +112,6 @@ func TestValidateClusterSchemaMultiColumnUniqueAndFK(t *testing.T) {
 			},
 		},
 		{
-			name: "fk-on-delete-set-default",
-			sql:  `CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p (x, y) ON DELETE SET DEFAULT)`,
-		},
-		{
-			name: "fk-on-update-set-default",
-			sql:  `CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p (x, y) ON UPDATE SET DEFAULT)`,
-		},
-		{
 			name: "unique-where",
 			sql:  `CREATE UNIQUE INDEX idx_ab ON t (a, b) WHERE a IS NOT NULL`,
 		},
