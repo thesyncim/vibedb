@@ -944,6 +944,6 @@ the default file catalog. RF3 has separate [replication limits](limits.md).
 | --- | --- |
 | How does SQL become a statement? | [Lexer](../../sql/lexer.go), [parser](../../sql/parser.go), [writes](../../sql/parse_dml.go), [MERGE](../../sql/merge.go) |
 | What schema syntax parses? | [DDL](../../sql/parse_ddl.go), [sequences](../../sql/parse_sequence.go), [roles](../../sql/parse_rbac.go), [property graphs](../../sql/property_graph.go) |
-| Which changes commit together? | [Writes](../../sql/driver/write.go), [transactions](../../sql/driver/tx.go), [foreign keys](../../sql/driver/foreign_key.go) |
+| Which changes commit together? | [Inserts](../../sql/driver/write_insert.go), [updates](../../sql/driver/write_update.go), [transactions](../../sql/driver/tx.go), [foreign keys](../../sql/driver/foreign_key.go) |
 | How do catalog operations run? | [Materialized views](../../sql/driver/matview.go), [statistics](../../sql/driver/analyze.go), [roles](../../sql/driver/rbac.go) |
 | What changes on RF3? | [Replicated writes](../../gateway/replicated_sql_dml.go), [distributed transactions](../../gateway/replicated_sql_transaction.go) |

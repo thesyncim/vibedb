@@ -277,4 +277,4 @@ For in-process integration, see [gateway sessions](native-tcp.md#embed-the-gatew
 ## Source map
 
 [Native API](../../vibedb.go) · [Prepared statements](../../sql/driver/runtime.go) ·
-[Transactions](../../sql/driver/tx.go) · [Writes](../../sql/driver/write.go)
+[Transactions](../../sql/driver/tx.go) · [Writes](../../sql/driver/write_insert.go)

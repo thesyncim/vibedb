@@ -1,14 +1,11 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -50,12 +47,6 @@ type stagedTxMutation struct {
 type txRowMove struct {
 	index int
 	from  string
-}
-
-type insertSelectStageAccount struct {
-	budget          insertSelectIntermediateBudget
-	sourceRootBytes int64
-	active          bool
 }
 
 type primaryMutationGuard struct {
@@ -1342,6 +1333,26 @@ func (t *tx) execPreparedMutationReturningContext(
 	return cursor, err
 }
 
+// txStatement is one key-selected mutation on its way to the write set.
+type txStatement struct {
+	statement *query.DMLStatement
+	prepared  *stmt
+	tableName string
+	state     *txTable
+	limits    durable.Options
+	event     sqlast.TriggerEvent
+	// actionMeta is set when the table's triggers fire for this statement.
+	actionMeta *tableMeta
+	triggers   dmlTriggers
+	work       *txDMLWork
+	staged     []stagedTxMutation
+	moved      []txRowMove
+	// prior holds what AFTER triggers need beyond the BEFORE pass. It keeps
+	// stagedTxMutation small for tables without triggers.
+	prior  txTriggerImages
+	source insertSelectStageAccount
+}
+
 func (t *tx) execMutationCore(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -1444,9 +1455,6 @@ func (t *tx) execMutationCore(
 			return nil, err
 		}
 	}
-	// Do not grow stagedTxMutation for tables without triggers. OLD is
-	// needed beyond the BEFORE pass only by AFTER UPDATE or DELETE.
-	var prior txTriggerImages
 	// Park this table's scratch during nested trigger execution. A
 	// recursive write to the same table must get a separate backing slice.
 	work := state.work
@@ -1454,14 +1462,15 @@ func (t *tx) execMutationCore(
 	if work == nil {
 		work = new(txDMLWork)
 	}
-	staged := work.staged[:0]
-	var moved []txRowMove
-	var insertSourceAccount insertSelectStageAccount
+	m := txStatement{
+		statement: statement, prepared: prepared, tableName: tableName, state: state, limits: limits,
+		event: event, actionMeta: actionMeta, triggers: triggers, work: work, staged: work.staged[:0],
+	}
 	defer func() {
-		clear(staged)
+		clear(m.staged)
 		clear(work.seen)
-		if cap(staged) <= 128 && cap(work.batch) <= 32<<10 && cap(work.keys) <= 8<<10 {
-			work.staged = staged[:0]
+		if cap(m.staged) <= 128 && cap(work.batch) <= 32<<10 && cap(work.keys) <= 8<<10 {
+			work.staged = m.staged[:0]
 			work.batch = work.batch[:0]
 			work.keys = work.keys[:0]
 			state.work = work
@@ -1469,547 +1478,16 @@ func (t *tx) execMutationCore(
 	}()
 	switch statement.Kind() {
 	case query.DMLInsert:
-		tree := statement.Tree().Insert
-		if err := validateInsertConflictTarget(statement.SQL(), tree, state.incarnation.meta); err != nil {
-			// A streamed INSERT ... SELECT arbitrates a unique index that
-			// is not the primary key itself.
-			index, resolveErr := resolveInsertConflictTarget(statement.SQL(), tree, state.incarnation.meta)
-			if resolveErr != nil || index == nil ||
-				!t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
-				return nil, err
-			}
-		}
-		conflictUpdate := tree.OnConflictUpdate
-		if err := validateConflictAction(statement, tableName, state.incarnation.meta, args); err != nil {
-			return nil, err
-		}
-		if t.insertSelectStreamable(statement, prepared, state, returning, actionMeta) {
-			var streamTriggers *dmlTriggers
-			if actionMeta != nil {
-				streamTriggers = &triggers
-			}
-			affected, err := t.streamInsertSelect(
-				ctx, statement, args, state, prepared.insertSource,
-				streamTriggers, actionMeta, returning, returned,
-			)
-			if err != nil {
-				return nil, err
-			}
-			return result{affected: affected}, nil
-		}
-		if prepared != nil && prepared.insertSource != nil {
-			var err error
-			var images *txTriggerImages
-			if after && conflictUpdate != nil {
-				images = &prior
-			}
-			staged, err = t.stageInsertSelect(
-				ctx, statement, args, state, prepared.insertSource, staged,
-				&insertSourceAccount, actionMeta, images,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if after || afterStatement {
-				// Nested trigger statements reuse the connection's point
-				// documents, which hold the staged rows.
-				detachStagedDocuments(staged)
-			}
-			break
-		}
-		// Counting replaceable tombstones walks the whole overlay, so do it
-		// only when the statement could exceed the bound without them.
-		remainingDocuments := limits.MaxBatchDocuments - state.writes.count()
-		if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
-			for wi := range state.writes.count() {
-				if _, m := state.writes.at(wi); m.remove {
-					remainingDocuments++
-				}
-			}
-		}
-		if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
-			return nil, fmt.Errorf(
-				"%w: INSERT has %d rows but table %q has room for at most %d transaction keys: %w",
-				ErrTransactionTooLarge, len(tree.Rows), tableName,
-				remainingDocuments, durable.ErrBatchTooLarge,
-			)
-		}
-		// Small maps stay on the stack. Reuse larger duplicate checks only
-		// within the same retention bound as staged rows. The deferred
-		// clear releases borrowed keys on errors and successful statements.
-		var seen map[string]struct{}
-		if n := len(tree.Rows); n > 8 && n <= 128 {
-			if work.seen == nil {
-				work.seen = make(map[string]struct{}, n)
-			}
-			seen = work.seen
-		} else {
-			seen = make(map[string]struct{}, n)
-		}
-		scratch := t.conn.pointRaw[:0]
-		prospectiveBytes := state.stagedBytes
-		peakBytes := max(state.highWaterBytes, prospectiveBytes)
-		candidateBytes := 0
-		placement := t.conn.clusterBinding(tableName)
-		routeState := insertPreflightState{}
-		cancellable := contextCanCancel(ctx)
-		var txTableMeta *tableMeta
-		if state.incarnation != nil {
-			txTableMeta = state.incarnation.meta
-		} else if tbl := t.conn.db.tables[tree.Table]; tbl != nil {
-			txTableMeta = tbl.meta
-		}
-		if len(tree.Rows) > 1 && len(tree.Columns) > 0 && cap(work.batch) == 0 {
-			work.batch = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
-		}
-		inserts := valuesInsert{
-			rows:      newInsertRows(txTableMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
-			statement: statement, insert: tree, args: args,
-			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,
-			rawValidated: t.conn.argsRawValidated,
-			documents:    &work.batch, keys: &work.keys,
-		}
-		if state.incarnation != nil {
-			inserts.primaries = state.incarnation.primaries
-		}
-		for i := range tree.Rows {
-			if cancellable {
-				if err := contextCheckpoint(ctx); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-			}
-			document, key, err := inserts.row(&tree.Rows[i])
-			if err != nil {
-				return nil, err
-			}
-			if len(key) > limits.MaxBatchBytes-candidateBytes ||
-				len(document) > limits.MaxBatchBytes-candidateBytes-len(key) {
-				t.conn.pointRaw = scratch
-				return nil, fmt.Errorf(
-					"%w: INSERT candidates exceed the %d-byte batch limit for table %q: %w",
-					ErrTransactionTooLarge,
-					limits.MaxBatchBytes, tableName, durable.ErrBatchTooLarge,
-				)
-			}
-			candidateBytes += len(key) + len(document)
-			if placement != nil {
-				if err := routeState.add(placement, document, i); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-			}
-			if _, duplicate := seen[key]; duplicate {
-				if tree.OnConflictDoNothing {
-					continue
-				}
-				if conflictUpdate != nil {
-					t.conn.pointRaw = scratch
-					return nil, fmt.Errorf(
-						"%w: candidate key %q appears twice in one VALUES batch",
-						ErrUpsertCardinality, key,
-					)
-				}
-				return nil, fmt.Errorf("%w: %q appears twice in one VALUES batch",
-					ErrDuplicatePrimaryKey, key)
-			}
-			seen[key] = struct{}{}
-			t.trackSerializablePointRead(state, key)
-			var found bool
-			scratch, found, err = state.appendRaw(scratch[:0], key)
-			if err != nil {
-				t.conn.pointRaw = scratch
-				return nil, err
-			}
-			if found && tree.OnConflictDoNothing {
-				continue
-			}
-			finalDocument := document
-			if found && conflictUpdate != nil {
-				var extractKey func([]byte) (string, error)
-				if !isSyntheticRowID(state.primaryKey) {
-					extractKey = func(doc []byte) (string, error) {
-						if state.incarnation != nil {
-							return tableDocumentKey(state.incarnation, doc, limits.MaxKeyBytes)
-						}
-						return documentKey(doc, state.primaryKey, state.primary, limits.MaxKeyBytes)
-					}
-				}
-				var matched bool
-				finalDocument, matched, err = t.conn.resolveConflictUpdateDocument(
-					statement, tableName, key, scratch, document, args,
-					state.schema, txTableMeta, limits, &state.validationTape, extractKey,
-					actionMeta != nil,
-				)
-				if err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if !matched {
-					continue
-				}
-			} else if found {
-				t.conn.pointRaw = scratch
-				return nil, t.conn.duplicateKey(key)
-			}
-			if previous, ok := state.writes.get(key); ok {
-				prospectiveBytes -= len(key) + len(previous.document())
-			}
-			if len(key) > limits.MaxBatchBytes-prospectiveBytes ||
-				len(finalDocument) > limits.MaxBatchBytes-prospectiveBytes-len(key) {
-				t.conn.pointRaw = scratch
-				return nil, fmt.Errorf(
-					"%w: INSERT conflict action would exceed the %d-byte transaction batch limit for table %q: %w",
-					ErrTransactionTooLarge, limits.MaxBatchBytes, tableName,
-					durable.ErrBatchTooLarge,
-				)
-			}
-			prospectiveBytes += len(key) + len(finalDocument)
-			peakBytes = max(peakBytes, prospectiveBytes)
-			if prospectiveBytes > limits.MaxBatchBytes {
-				t.conn.pointRaw = scratch
-				return nil, fmt.Errorf(
-					"%w: INSERT would stage %d key/document bytes for table %q, limit %d: %w",
-					ErrTransactionTooLarge, prospectiveBytes, tableName,
-					limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-				)
-			}
-			if peakBytes > limits.MaxBatchBytes {
-				t.conn.pointRaw = scratch
-				return nil, fmt.Errorf(
-					"%w: INSERT would stage %d key/document bytes for table %q, limit %d: %w",
-					ErrTransactionTooLarge, peakBytes, tableName,
-					limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-				)
-			}
-			if after && conflictUpdate != nil {
-				old, rowEvent := []byte(nil), sqlast.TriggerInsert
-				if found {
-					old, rowEvent = scratch, sqlast.TriggerUpdate
-				}
-				if err := prior.addEvent(old, rowEvent, limits.MaxBatchBytes); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-			}
-			staged = append(staged, stagedTxMutation{key: key, document: finalDocument})
-		}
-		t.conn.pointRaw = scratch
-		if err := t.conn.routeInsertStaged(tableName, staged); err != nil {
-			return nil, err
+		if done, err := t.stageInsert(ctx, &m, args, returning, returned); err != nil || done != nil {
+			return done, err
 		}
 	case query.DMLUpdate:
-		assignments := statement.Tree().Update.Assignments
-		if len(assignments) != 0 {
-			if err := validateDeclaredColumnAssignments(
-				tableName, state.incarnation.meta, assignments,
-			); err != nil {
-				return nil, err
-			}
-			if err := validateColumnAssignmentBindings(assignments, args); err != nil {
-				return nil, err
-			}
-			if err := statement.ValidateUpdateExpressionBindings(args); err != nil {
-				return nil, err
-			}
-			if err := t.conn.routeDelete(statement, args); err != nil {
-				return nil, err
-			}
-			keys, err := t.conn.matchingKeysTransaction(
-				ctx, t, statement, args, state, 0,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
-				return nil, err
-			}
-			scratch := t.conn.pointRaw[:0]
-			cancellable := contextCanCancel(ctx)
-			prospectiveBytes := state.stagedBytes
-			peakBytes := max(state.highWaterBytes, prospectiveBytes)
-			var (
-				moveLive  map[string]bool
-				moveProbe []byte
-			)
-			for _, key := range keys {
-				if cancellable {
-					if err := contextCheckpoint(ctx); err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-				}
-				var found bool
-				scratch, found, err = state.appendRaw(scratch[:0], key)
-				if err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if !found {
-					t.conn.pointRaw = scratch
-					return nil, ErrTransactionConflict
-				}
-				var updateMeta *tableMeta
-				if state.incarnation != nil {
-					updateMeta = state.incarnation.meta
-				}
-				document, err := materializeColumnAssignmentsWithMeta(
-					statement, &t.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes, updateMeta, t.conn.exprEnv(&t.conn.seqSession),
-				)
-				if err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if actionMeta != nil {
-					if after {
-						if err := prior.add(scratch, limits.MaxBatchBytes); err != nil {
-							return nil, err
-						}
-					}
-					document, err = rewriteTriggerImagesInto(nil, actionMeta, document, scratch, event, limits.MaxDocumentBytes)
-					if err != nil {
-						return nil, err
-					}
-				}
-				if updateMeta != nil {
-					if t.conn.db != nil {
-						document, err = applyGeneratedColumnsWithRuntime(document, updateMeta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
-					} else {
-						document, err = applyGeneratedColumns(document, updateMeta, limits.MaxDocumentBytes, false)
-					}
-					if err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-				}
-				if err := validateDocument(
-					state.schema, document, limits.MaxDocumentBytes,
-					&state.validationTape,
-				); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if state.incarnation != nil && state.incarnation.meta != nil {
-					if err := validateAfterBeforeRow(state.incarnation.meta, document, t.conn.sqlClock()); err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-				}
-				if err := t.conn.routeUpdate(statement, args, document); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if !isSyntheticRowID(state.primaryKey) {
-					var newKey string
-					if state.incarnation != nil {
-						newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
-					} else {
-						newKey, err = documentKey(
-							document, state.primaryKey, state.primary,
-							limits.MaxKeyBytes,
-						)
-					}
-					if err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-					if key != newKey {
-						// The row moves to newKey. Like PostgreSQL's immediate
-						// primary-key check, rows move in scan order and a new
-						// key still live at that point is a duplicate.
-						if moveLive == nil {
-							moveLive = make(map[string]bool, 4)
-						}
-						moveLive[key] = false
-						live, tracked := moveLive[newKey]
-						if !tracked {
-							var found bool
-							moveProbe, found, err = state.appendRaw(moveProbe[:0], newKey)
-							if err != nil {
-								t.conn.pointRaw = scratch
-								return nil, err
-							}
-							live = found
-						}
-						if live {
-							t.conn.pointRaw = scratch
-							return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
-						}
-						newKey = strings.Clone(newKey)
-						moveLive[newKey] = true
-						prospectiveBytes += len(newKey) + len(document)
-						peakBytes = max(peakBytes, prospectiveBytes)
-						if peakBytes > limits.MaxBatchBytes {
-							t.conn.pointRaw = scratch
-							return nil, fmt.Errorf(
-								"%w: UPDATE would stage %d key/document bytes for table %q, limit %d: %w",
-								ErrTransactionTooLarge, peakBytes, tableName,
-								limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-							)
-						}
-						moved = append(moved, txRowMove{index: len(staged), from: key})
-						staged = append(staged, stagedTxMutation{key: newKey, document: document})
-						continue
-					}
-				}
-				if previous, ok := state.writes.get(key); ok {
-					prospectiveBytes -= len(key) + len(previous.document())
-				}
-				if len(key) > limits.MaxBatchBytes-prospectiveBytes ||
-					len(document) > limits.MaxBatchBytes-prospectiveBytes-len(key) {
-					t.conn.pointRaw = scratch
-					return nil, fmt.Errorf(
-						"%w: UPDATE would stage more than %d key/document bytes for table %q: %w",
-						ErrTransactionTooLarge, limits.MaxBatchBytes, tableName,
-						durable.ErrBatchTooLarge,
-					)
-				}
-				prospectiveBytes += len(key) + len(document)
-				peakBytes = max(peakBytes, prospectiveBytes)
-				if peakBytes > limits.MaxBatchBytes {
-					t.conn.pointRaw = scratch
-					return nil, fmt.Errorf(
-						"%w: UPDATE would stage %d key/document bytes for table %q, limit %d: %w",
-						ErrTransactionTooLarge, peakBytes, tableName,
-						limits.MaxBatchBytes, durable.ErrBatchTooLarge,
-					)
-				}
-				staged = append(staged, stagedTxMutation{
-					key: key, document: document,
-				})
-			}
-			t.conn.pointRaw = scratch
-			break
-		}
-		document, err := operandDocument(
-			statement, statement.Tree().Update.Doc, args)
-		if err != nil {
+		if err := t.stageUpdate(ctx, &m, args); err != nil {
 			return nil, err
-		}
-		if state.incarnation != nil && state.incarnation.meta != nil {
-			if t.conn.db != nil {
-				document, err = applyGeneratedColumnsWithRuntime(document, state.incarnation.meta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
-			} else {
-				document, err = applyGeneratedColumns(document, state.incarnation.meta, limits.MaxDocumentBytes, false)
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(document) > limits.MaxDocumentBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-		if err := t.conn.routeUpdate(statement, args, document); err != nil {
-			return nil, err
-		}
-		keys, err := t.conn.matchingKeysTransaction(
-			ctx, t, statement, args, state, len(document))
-		if err != nil {
-			return nil, err
-		}
-		if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
-			return nil, err
-		}
-		if actionMeta != nil {
-			for _, key := range keys {
-				old, err := t.conn.triggerOld(state, key)
-				if err != nil {
-					return nil, err
-				}
-				if after {
-					if err := prior.add(old, limits.MaxBatchBytes); err != nil {
-						return nil, err
-					}
-				}
-				rewritten, err := rewriteTriggerImagesInto(nil, actionMeta, document, old, event, limits.MaxDocumentBytes)
-				if err != nil {
-					return nil, err
-				}
-				if err := validateDocument(state.schema, rewritten, limits.MaxDocumentBytes, &state.validationTape); err != nil {
-					return nil, err
-				}
-				if err := validateAfterBeforeRow(actionMeta, rewritten, t.conn.sqlClock()); err != nil {
-					return nil, err
-				}
-				if err := t.conn.routeUpdate(statement, args, rewritten); err != nil {
-					return nil, err
-				}
-				if !isSyntheticRowID(state.primaryKey) {
-					newKey, err := tableDocumentKey(state.incarnation, rewritten, limits.MaxKeyBytes)
-					if err != nil {
-						return nil, err
-					}
-					if key != newKey {
-						return nil, ErrUpdatePrimaryKey
-					}
-				}
-				staged = append(staged, stagedTxMutation{key: key, document: rewritten})
-			}
-			break
-		}
-		if len(keys) != 0 {
-			if err := validateDocument(
-				state.schema, document, limits.MaxDocumentBytes,
-				&state.validationTape,
-			); err != nil {
-				return nil, err
-			}
-		}
-		if len(keys) > 0 && state.incarnation != nil {
-			if err := validateAfterBeforeRow(state.incarnation.meta, document, t.conn.sqlClock()); err != nil {
-				return nil, err
-			}
-		}
-		if !isSyntheticRowID(state.primaryKey) {
-			var newKey string
-			if state.incarnation != nil {
-				newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
-			} else {
-				newKey, err = documentKey(
-					document, state.primaryKey, state.primary, limits.MaxKeyBytes,
-				)
-			}
-			if err != nil {
-				return nil, err
-			}
-			for _, key := range keys {
-				if key != newKey {
-					return nil, errors.New("vibedb: UPDATE cannot change a document's primary key")
-				}
-			}
-		}
-		for _, key := range keys {
-			staged = append(staged, stagedTxMutation{key: key, document: document})
 		}
 	case query.DMLDelete:
-		if err := t.conn.routeDelete(statement, args); err != nil {
+		if err := t.stageDelete(ctx, &m, args, returning); err != nil {
 			return nil, err
-		}
-		keys, err := t.conn.matchingKeysTransaction(
-			ctx, t, statement, args, state, 0)
-		if err != nil {
-			return nil, err
-		}
-		if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
-			return nil, err
-		}
-		for _, key := range keys {
-			if actionMeta != nil {
-				old, err := t.conn.triggerOld(state, key)
-				if err != nil {
-					return nil, err
-				}
-				if _, err := rewriteTriggerImagesInto(nil, actionMeta, nil, old, event, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
-				if after || (afterStatement && returning != nil) {
-					if err := prior.add(old, limits.MaxBatchBytes); err != nil {
-						return nil, err
-					}
-				}
-			}
-			staged = append(staged, stagedTxMutation{key: key, remove: true})
 		}
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported transaction statement %s", statement.Kind())
@@ -2018,6 +1496,7 @@ func (t *tx) execMutationCore(
 	// storage is what the write set receives: a moved row also removes its
 	// old key. staged keeps one entry per affected row for triggers and
 	// RETURNING.
+	staged, moved := m.staged, m.moved
 	storage := staged
 	if len(moved) > 0 {
 		storage = make([]stagedTxMutation, 0, len(staged)+len(moved))
@@ -2090,7 +1569,7 @@ func (t *tx) execMutationCore(
 
 		if after {
 			for i, row := range staged {
-				if err := triggers.fireRow(ctx, row.document, prior.get(i), prior.event(i, event)); err != nil {
+				if err := triggers.fireRow(ctx, row.document, m.prior.get(i), m.prior.event(i, event)); err != nil {
 					return nil, err
 				}
 			}
@@ -2121,7 +1600,7 @@ func (t *tx) execMutationCore(
 			}
 			var document []byte
 			if statement.Kind() == query.DMLDelete && applyBeforeReturning {
-				document = prior.get(i)
+				document = m.prior.get(i)
 			} else if statement.Kind() == query.DMLDelete {
 				raw, found, err := state.appendRaw(t.conn.pointRaw[:0], staged[i].key)
 				if err != nil {
@@ -2141,7 +1620,7 @@ func (t *tx) execMutationCore(
 		var cursor query.Cursor
 		var err error
 		if insertSource {
-			if !insertSourceAccount.active {
+			if !m.source.active {
 				return nil, errors.New(
 					"vibedb: internal transaction INSERT SELECT account is inactive",
 				)
@@ -2149,8 +1628,8 @@ func (t *tx) execMutationCore(
 			cursor, err = runInsertSelectReturning(
 				returning, &t.conn.exec,
 				query.FromSegment(&t.conn.pointDocs),
-				&insertSourceAccount.budget,
-				insertSourceAccount.sourceRootBytes,
+				&m.source.budget,
+				m.source.sourceRootBytes,
 			)
 		} else {
 			cursor, err = returning.RunInto(
@@ -2193,595 +1672,6 @@ func (t *tx) consumePrimaryMutationGuard(relation string, selected []string) err
 			return ErrDistributedTransactionConflict
 		}
 	}
-	return nil
-}
-
-// stageInsertSelect evaluates the source against the transaction view that
-// existed at statement entry, then resolves every fallible write decision into
-// statement-local storage. applyResolvedMutations remains the only publication
-// into the transaction overlay, so an error cannot expose a prefix even to the
-// next statement in the same transaction.
-func (t *tx) stageInsertSelect(
-	ctx context.Context,
-	statement *query.DMLStatement,
-	args []any,
-	state *txTable,
-	plan *insertSelectPlan,
-	dst []stagedTxMutation,
-	account *insertSelectStageAccount,
-	actionMeta *tableMeta,
-	images *txTriggerImages,
-) ([]stagedTxMutation, error) {
-	if account == nil {
-		return dst, errors.New(
-			"vibedb: internal transaction INSERT SELECT account is nil",
-		)
-	}
-	*account = insertSelectStageAccount{}
-	cursor, sourceRetained, err := t.runInsertSource(ctx, plan, args)
-	if err != nil {
-		return dst, err
-	}
-	c := t.conn
-	intermediate, err := newInsertSelectIntermediateBudget(
-		c.exec.Options, sourceRetained,
-	)
-	if err != nil {
-		return dst, err
-	}
-	sourceRootBytes := c.exec.Result.RetainedBytes()
-	c.pointDocs.Reset()
-	c.insertKeyRaw = c.insertKeyRaw[:0]
-	if c.insertSeen == nil {
-		c.insertSeen = make(map[string]struct{})
-	} else {
-		clear(c.insertSeen)
-	}
-	defer clear(c.insertSeen)
-	scratch := c.pointRaw[:0]
-	prospectiveDistinct := state.writes.count()
-	prospectiveBytes := state.stagedBytes
-	insert := statement.Tree().Insert
-	conflictUpdate := insert.OnConflictUpdate
-	placement := c.clusterBinding(insert.Table)
-	var txTableMeta *tableMeta
-	if state.incarnation != nil {
-		txTableMeta = state.incarnation.meta
-	} else if tbl := c.db.tables[insert.Table]; tbl != nil {
-		txTableMeta = tbl.meta
-	}
-	if targetUniqueIdx, targetErr := resolveInsertConflictTarget(statement.SQL(), insert, txTableMeta); targetErr != nil {
-		return dst, targetErr
-	} else if targetUniqueIdx != nil {
-		return dst, sqlast.NewFeatureNotSupportedError(
-			statement.SQL(), insert.Pos,
-			"non-primary-key ON CONFLICT target must execute through the unique-index conflict path",
-		)
-	}
-	var rowDocBuf []byte
-	var conflictCandidates []seedDocument
-	cancellable := ctx.Done() != nil
-	row := 0
-	for {
-		next, nextErr := cursor.NextWithCancel(c.exec.Options.Cancel)
-		if nextErr != nil {
-			c.pointRaw = scratch
-			return dst, nextErr
-		}
-		if !next {
-			break
-		}
-		if cancellable {
-			if err := contextCheckpoint(ctx); err != nil {
-				c.pointRaw = scratch
-				return dst, err
-			}
-		}
-		var document []byte
-		if len(plan.fields) > 0 {
-			rowDocBuf = plan.appendRow(rowDocBuf[:0], &cursor, state.limits.MaxDocumentBytes)
-			document = append([]byte(nil), rowDocBuf...)
-		} else {
-			cell := cursor.Cell(0)
-			if cell.Kind() != query.TypeJSON {
-				c.pointRaw = scratch
-				return dst, &query.InsertSelectShapeError{
-					Pos: insertSelectOutputPosition(insert), Columns: 1,
-					Type: cell.Kind(), Row: row,
-				}
-			}
-			document = cell.Payload()
-		}
-		document, err = applyColumnDefaultsAndIdentity(
-			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(&c.seqSession),
-		)
-		if err != nil {
-			c.pointRaw = scratch
-			return dst, err
-		}
-		if actionMeta != nil {
-			document, err = rewriteTriggerRow(actionMeta, document, false, state.limits.MaxDocumentBytes)
-			if err != nil {
-				c.pointRaw = scratch
-				return dst, err
-			}
-		}
-		if txTableMeta != nil {
-			if err := validateAfterBeforeRow(txTableMeta, document, t.conn.sqlClock()); err != nil {
-				c.pointRaw = scratch
-				return dst, err
-			}
-		}
-		if err := validateDocumentWithIntermediateBudget(
-			state.schema, document, state.limits.MaxDocumentBytes,
-			&state.validationTape, &intermediate,
-		); err != nil {
-			c.pointRaw = scratch
-			return dst, err
-		}
-		keyStart := len(c.insertKeyRaw)
-		var key string
-		var keyCharge int64
-		if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-			c.insertKeyRaw, key, keyCharge, err = appendTableDocumentKeyBudgeted(
-				c.insertKeyRaw, document, state.incarnation,
-				state.limits.MaxKeyBytes, &intermediate,
-			)
-		} else {
-			c.insertKeyRaw, key, keyCharge, err = appendDocumentKeyBudgeted(
-				c.insertKeyRaw, document, state.primaryKey,
-				state.primary, state.limits.MaxKeyBytes, &intermediate,
-			)
-		}
-		if err != nil {
-			c.pointRaw = scratch
-			return dst, err
-		}
-		if _, duplicate := c.insertSeen[key]; duplicate {
-			c.insertKeyRaw = c.insertKeyRaw[:keyStart]
-			intermediate.release(keyCharge)
-			if insert.OnConflictDoNothing {
-				row++
-				continue
-			}
-			if conflictUpdate != nil {
-				c.pointRaw = scratch
-				return dst, fmt.Errorf(
-					"%w: candidate key %q appears twice in one SELECT source",
-					ErrUpsertCardinality, key,
-				)
-			}
-			c.pointRaw = scratch
-			return dst, fmt.Errorf(
-				"%w: %q appears twice in one SELECT source",
-				ErrDuplicatePrimaryKey, key,
-			)
-		}
-		c.insertSeen[key] = struct{}{}
-		if conflictUpdate != nil {
-			if err := intermediate.admit(insertSelectStagedRowBytesFor(
-				document, key, state.validationTape,
-				int64(unsafe.Sizeof(seedDocument{})),
-			)); err != nil {
-				c.pointRaw = scratch
-				return dst, err
-			}
-			conflictCandidates = append(conflictCandidates, seedDocument{
-				key: strings.Clone(key), document: bytes.Clone(document),
-			})
-			row++
-			continue
-		}
-		var found bool
-		found, err = state.contains(key)
-		if err != nil {
-			c.pointRaw = scratch
-			return dst, err
-		}
-		if found {
-			if insert.OnConflictDoNothing {
-				row++
-				continue
-			}
-			c.pointRaw = scratch
-			return dst, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
-		}
-		nextDistinct := prospectiveDistinct
-		nextBytes := prospectiveBytes
-		if previous, present := state.writes.get(key); present {
-			nextBytes -= len(key) + len(previous.document())
-		} else {
-			nextDistinct++
-		}
-		if nextDistinct > state.limits.MaxBatchDocuments {
-			c.pointRaw = scratch
-			return dst, fmt.Errorf(
-				"%w: INSERT SELECT would bring table %q above %d transaction keys: %w",
-				ErrTransactionTooLarge, insert.Table,
-				state.limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
-			)
-		}
-		if len(key) > state.limits.MaxBatchBytes-nextBytes ||
-			len(document) > state.limits.MaxBatchBytes-nextBytes-len(key) {
-			c.pointRaw = scratch
-			return dst, fmt.Errorf(
-				"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
-				ErrTransactionTooLarge, state.limits.MaxBatchBytes,
-				insert.Table, durable.ErrBatchTooLarge,
-			)
-		}
-		if err := intermediate.admit(insertSelectStagedRowBytesFor(
-			document, key, state.validationTape,
-			int64(unsafe.Sizeof(stagedTxMutation{})),
-		)); err != nil {
-			c.pointRaw = scratch
-			return dst, err
-		}
-		ordinal, appendErr := c.pointDocs.Append(document)
-		if appendErr != nil {
-			c.pointRaw = scratch
-			return dst, appendErr
-		}
-		dst = append(dst, stagedTxMutation{
-			key: key, document: c.pointDocs.DocAt(ordinal).Src,
-		})
-		prospectiveDistinct = nextDistinct
-		prospectiveBytes = nextBytes + len(key) + len(document)
-		row++
-	}
-	if conflictUpdate != nil {
-		var extractKey func([]byte) (string, error)
-		if !isSyntheticRowID(state.primaryKey) {
-			extractKey = func(doc []byte) (string, error) {
-				if state.incarnation != nil {
-					return tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
-				}
-				return documentKey(doc, state.primaryKey, state.primary, state.limits.MaxKeyBytes)
-			}
-		}
-		for i := range conflictCandidates {
-			if cancellable {
-				if err := contextCheckpoint(ctx); err != nil {
-					c.pointRaw = scratch
-					return dst, err
-				}
-			}
-			cand := conflictCandidates[i]
-			t.trackSerializablePointRead(state, cand.key)
-			var found bool
-			scratch, found, err = state.appendRaw(scratch[:0], cand.key)
-			if err != nil {
-				c.pointRaw = scratch
-				return dst, err
-			}
-			finalDocument := cand.document
-			if found {
-				var matched bool
-				finalDocument, matched, err = c.resolveConflictUpdateDocument(
-					statement, insert.Table, cand.key, scratch, cand.document, args,
-					state.schema, txTableMeta, state.limits, &state.validationTape, extractKey,
-					actionMeta != nil,
-				)
-				if err != nil {
-					c.pointRaw = scratch
-					return dst, err
-				}
-				if !matched {
-					continue
-				}
-			}
-			nextDistinct := prospectiveDistinct
-			nextBytes := prospectiveBytes
-			if previous, present := state.writes.get(cand.key); present {
-				nextBytes -= len(cand.key) + len(previous.document())
-			} else {
-				nextDistinct++
-			}
-			if nextDistinct > state.limits.MaxBatchDocuments {
-				c.pointRaw = scratch
-				return dst, fmt.Errorf(
-					"%w: INSERT SELECT would bring table %q above %d transaction keys: %w",
-					ErrTransactionTooLarge, insert.Table,
-					state.limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
-				)
-			}
-			if len(cand.key) > state.limits.MaxBatchBytes-nextBytes ||
-				len(finalDocument) > state.limits.MaxBatchBytes-nextBytes-len(cand.key) {
-				c.pointRaw = scratch
-				return dst, fmt.Errorf(
-					"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
-					ErrTransactionTooLarge, state.limits.MaxBatchBytes,
-					insert.Table, durable.ErrBatchTooLarge,
-				)
-			}
-			if images != nil {
-				old, rowEvent := []byte(nil), sqlast.TriggerInsert
-				if found {
-					old, rowEvent = scratch, sqlast.TriggerUpdate
-				}
-				if err := images.addEvent(old, rowEvent, state.limits.MaxBatchBytes); err != nil {
-					c.pointRaw = scratch
-					return dst, err
-				}
-			}
-			ordinal, appendErr := c.pointDocs.Append(finalDocument)
-			if appendErr != nil {
-				c.pointRaw = scratch
-				return dst, appendErr
-			}
-			dst = append(dst, stagedTxMutation{
-				key: cand.key, document: c.pointDocs.DocAt(ordinal).Src,
-			})
-			prospectiveDistinct = nextDistinct
-			prospectiveBytes = nextBytes + len(cand.key) + len(finalDocument)
-		}
-	}
-	c.pointRaw = scratch
-	if err := c.routeInsertStagedWithBinding(placement, dst); err != nil {
-		return dst, err
-	}
-	account.budget = intermediate
-	account.sourceRootBytes = sourceRootBytes
-	account.active = true
-	return dst, nil
-}
-
-func (t *tx) runInsertSource(
-	ctx context.Context,
-	plan *insertSelectPlan,
-	args []any,
-) (query.Cursor, int64, error) {
-	if plan == nil || plan.statement == nil {
-		return query.Cursor{}, 0, errors.New(
-			"vibedb: INSERT SELECT has no prepared transaction source plan",
-		)
-	}
-	statement := plan.statement
-	if n := statement.NumParams(); len(args) > n {
-		args = args[:n]
-	}
-	if plan.snapshot != nil {
-		return statement.RunIntermediateInto(&t.conn.exec, *plan.snapshot, args)
-	}
-	if sourceIndependentStatement(statement) {
-		return statement.RunIntermediateInto(&t.conn.exec, query.Source{}, args)
-	}
-	requiresCatalog := statement.RequiresCatalog()
-	if requiresCatalog {
-		for _, dependency := range plan.dependencies {
-			if st := t.tables[dependency.name]; st != nil && st.incarnation != nil &&
-				st.incarnation.meta.isUnpopulatedMatView() {
-				return query.Cursor{}, 0, fmt.Errorf(
-					"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-					ErrMaterializedViewNotPopulated, dependency.name,
-				)
-			}
-		}
-		source, err := t.conn.materializeTransactionJoinSource(
-			ctx, t, statement.Table(), plan.dependencies,
-		)
-		if err != nil {
-			return query.Cursor{}, 0, err
-		}
-		return statement.RunIntermediateInto(&t.conn.exec, source, args)
-	}
-	if st := t.tables[statement.Table()]; st != nil && st.incarnation != nil &&
-		st.incarnation.meta.isUnpopulatedMatView() {
-		return query.Cursor{}, 0, fmt.Errorf(
-			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, statement.Table(),
-		)
-	}
-	source, err := t.querySource(statement.Table())
-	if err != nil {
-		pos := insertSourceDependencyPosition(plan, statement.Table())
-		if errors.Is(err, ErrTableNotFound) {
-			return query.Cursor{}, 0, missingTableDependency(
-				statement.Table(), pos, true,
-			)
-		}
-		return query.Cursor{}, 0, err
-	}
-	return statement.RunIntermediateInto(&t.conn.exec, source, args)
-}
-
-// matchingKeysTransaction evaluates a DML predicate directly over the BEGIN
-// snapshot plus the bounded pending overlay. Primary-key predicates stay
-// point reads; every other predicate streams the merged view once. No heap
-// table proportional to the base table is built.
-func (c *conn) matchingKeysTransaction(
-	ctx context.Context,
-	transaction *tx,
-	statement *query.DMLStatement,
-	args []any,
-	state *txTable,
-	valueBytes int,
-) ([]string, error) {
-	window, err := newMutationWindow(
-		statement, args, state.primaryKey, state.limits.MaxBatchDocuments)
-	if err != nil {
-		return nil, err
-	}
-	if window.limited && window.limit == 0 {
-		c.matchKeys = c.matchKeys[:0]
-		return c.matchKeys, nil
-	}
-	budget := transactionMatchBudget{
-		table:      statement.Table(),
-		state:      state,
-		valueBytes: valueBytes,
-		distinct:   state.writes.count(),
-		bytes:      state.stagedBytes,
-	}
-	var where *sqlast.Expr
-	switch statement.Tree().Kind {
-	case sqlast.KindUpdate:
-		if statement.Tree().Update.Filter != nil {
-			where = statement.Tree().Update.Filter.Where
-		}
-	case sqlast.KindDelete:
-		if statement.Tree().Delete.Filter != nil {
-			where = statement.Tree().Delete.Filter.Where
-		}
-	}
-	keys, point, err := primaryPredicateKeys(
-		where, state.primaryKey, args, c.pointKeys,
-		state.limits.MaxKeyBytes)
-	c.pointKeys = keys
-	if point || err != nil {
-		if err != nil {
-			return nil, err
-		}
-		transaction.trackSerializablePointReads(state, keys)
-		present := keys[:0]
-		selector := newMutationKeySelector(window, state.limits.MaxBatchDocuments)
-		selector.keys = c.matchKeys[:0]
-		scratch := c.pointRaw[:0]
-		cancellable := ctx.Done() != nil
-		for _, key := range keys {
-			if cancellable {
-				if err := contextCheckpoint(ctx); err != nil {
-					c.pointRaw = scratch
-					return nil, err
-				}
-			}
-			var found bool
-			scratch, found, err = state.appendRaw(scratch[:0], key)
-			if err != nil {
-				c.pointRaw = scratch
-				return nil, err
-			}
-			if found {
-				if window.limited {
-					selector.add(key)
-				} else {
-					if err := budget.admit(key); err != nil {
-						c.pointRaw = scratch
-						return nil, err
-					}
-					present = append(present, key)
-				}
-			}
-		}
-		clear(keys[len(present):])
-		c.pointRaw = scratch
-		c.pointKeys = present
-		if !window.limited {
-			return present, nil
-		}
-		if err := admitTransactionSelection(&budget, selector.keys); err != nil {
-			return nil, err
-		}
-		c.matchKeys = selector.keys
-		return c.matchKeys, nil
-	}
-
-	clear(c.matchKeys)
-	keys = c.matchKeys[:0]
-	selector := newMutationKeySelector(window, state.limits.MaxBatchDocuments)
-	selector.keys = keys
-	filter, err := statement.Filter(&c.exec, args, func(key, _ []byte) error {
-		owned := string(key)
-		if window.limited {
-			selector.add(owned)
-			return nil
-		}
-		if err := budget.admit(owned); err != nil {
-			return err
-		}
-		keys = append(keys, owned)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if state.snapshot != nil && !state.truncated {
-		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
-			if mutation, shadowed := state.writes.get(string(key)); shadowed {
-				if mutation.remove {
-					return nil
-				}
-				return filter.Add(key, mutation.document())
-			}
-			return filter.Add(key, document)
-		}); err != nil {
-			return nil, err
-		}
-	}
-	for wi := range state.writes.count() {
-		key, mutation := state.writes.at(wi)
-		if (mutation.existed && !state.truncated) || mutation.remove {
-			continue
-		}
-		if err := filter.Add(byteview.Bytes(key), mutation.document()); err != nil {
-			return nil, err
-		}
-	}
-	if err := filter.Done(); err != nil {
-		return nil, err
-	}
-	if window.limited {
-		if err := admitTransactionSelection(&budget, selector.keys); err != nil {
-			return nil, err
-		}
-		c.matchKeys = selector.keys
-		return c.matchKeys, nil
-	}
-	c.matchKeys = keys
-	return keys, nil
-}
-
-func admitTransactionSelection(
-	budget *transactionMatchBudget,
-	keys []string,
-) error {
-	for _, key := range keys {
-		if err := budget.admit(key); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// transactionMatchBudget applies the transaction's distinct-key and byte
-// admission while a filtered mutation is still streaming its isolation cut.
-// Existing pending entries are replacements rather than additional keys, and
-// their prior value bytes stop counting exactly as they will in execMutation's
-// final admission pass.
-type transactionMatchBudget struct {
-	table      string
-	state      *txTable
-	valueBytes int
-	distinct   int
-	bytes      int
-}
-
-func (b *transactionMatchBudget) admit(key string) error {
-	limits := b.state.limits
-	nextDistinct := b.distinct
-	nextBytes := b.bytes
-	if previous, present := b.state.writes.get(key); present {
-		nextBytes -= len(key) + len(previous.document())
-	} else {
-		nextDistinct++
-	}
-	if nextDistinct > limits.MaxBatchDocuments {
-		return fmt.Errorf(
-			"%w: statement would bring table %q above %d distinct transaction keys: %w",
-			ErrTransactionTooLarge, b.table, limits.MaxBatchDocuments,
-			durable.ErrBatchTooLarge,
-		)
-	}
-	if len(key) > limits.MaxBatchBytes-nextBytes ||
-		b.valueBytes > limits.MaxBatchBytes-nextBytes-len(key) {
-		return fmt.Errorf(
-			"%w: statement would exceed the %d-byte transaction batch limit for table %q: %w",
-			ErrTransactionTooLarge, limits.MaxBatchBytes, b.table,
-			durable.ErrBatchTooLarge,
-		)
-	}
-	b.distinct = nextDistinct
-	b.bytes = nextBytes + len(key) + b.valueBytes
 	return nil
 }
 

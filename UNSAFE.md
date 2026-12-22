@@ -140,9 +140,9 @@ query/sql_scalar_statement.go
 query/sqlstmt_read_reuse.go
 query/window_kernel.go
 query/wire_cells.go
+sql/driver/insert_select_exec.go
 sql/driver/replicated_point_read_session.go
 sql/driver/replicated_read_executor.go
-sql/driver/tx.go
 sql/driver/tx_spill_trim_darwin.go
 sql/driver/tx_spill_unix.go
 sql/driver/write.go
