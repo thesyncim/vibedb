@@ -46,10 +46,13 @@ type postgresWriteStatement struct {
 	directReturningLoses      bool
 	distributedTxCompatible   bool
 	requireDistributedTx      bool
-	txDDLTarget               bool
-	paramTypes                []driver.ParamType
-	catalogGeneration         uint64
-	closed                    bool
+	// foreignKeyTx reports that the statement can break or act on a foreign
+	// key under the catalog at catalogGeneration.
+	foreignKeyTx      bool
+	txDDLTarget       bool
+	paramTypes        []driver.ParamType
+	catalogGeneration uint64
+	closed            bool
 }
 
 // RetainedBytes accounts the one backend-owned allocation that an ordinary
@@ -261,7 +264,7 @@ func (s *postgresSession) prepareWrite(
 		}
 	}
 	var catalogGeneration uint64
-	directReturningLoses := false
+	directReturningLoses, foreignKeyTx := false, false
 	if snapshot := s.backend.Executor.catalog.Current(); snapshot != nil {
 		catalogGeneration = snapshot.Generation()
 		if parsed.Kind != sqlast.KindDelete {
@@ -281,6 +284,7 @@ func (s *postgresSession) prepareWrite(
 		if s.backend.DistributedTxn != nil {
 			tableName := parsed.Table()
 			constraints := snapshot.declaredTableConstraints(tableName)
+			foreignKeyTx = writesForeignKeys(snapshot, parsed)
 			if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil {
 				if parsed.Insert.HasConflictAction() && snapshot.tableHasGlobalIndex(tableName) {
 					requireDistributedTx = true
@@ -293,8 +297,9 @@ func (s *postgresSession) prepareWrite(
 			}
 			// A primary-key assignment moves the row, possibly across shards,
 			// which only the interactive transaction stages atomically.
+			// So does UPDATE ... FROM, whose assignments read the joined row.
 			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil &&
-				updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) {
+				(updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) || updateReadsJoin(parsed.Update)) {
 				requireDistributedTx = true
 			}
 			// Evaluate BEFORE validators against the complete proposed row here
@@ -318,6 +323,7 @@ func (s *postgresSession) prepareWrite(
 		directReturningLoses:    directReturningLoses,
 		distributedTxCompatible: distributedTxDMLShape(parsed, text) == nil,
 		requireDistributedTx:    requireDistributedTx,
+		foreignKeyTx:            foreignKeyTx,
 		txDDLTarget:             txDDLTarget,
 		documents:               documents,
 		paramTypes:              resolvedParameterTypes,
@@ -595,6 +601,7 @@ func (s *postgresSession) takeCachedWrite(
 			params:                  c.params,
 			catalogGeneration:       c.catalogGeneration,
 			distributedTxCompatible: c.distributedTxCompatible,
+			foreignKeyTx:            c.foreignKeyTx,
 		}
 		*c = postgresWriteCache{}
 		s.statements[statement] = struct{}{}
@@ -634,6 +641,7 @@ func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
 		params:                  statement.params,
 		catalogGeneration:       statement.catalogGeneration,
 		distributedTxCompatible: statement.distributedTxCompatible,
+		foreignKeyTx:            statement.foreignKeyTx,
 	}
 }
 
@@ -843,11 +851,12 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 		s.backend.DistributedTxn != nil && p.directReturningLosesRows() {
 		return p.execDistributedWrite(ctx, args, image)
 	}
-	// Autocommit parent DELETE or UPDATE with ON DELETE/ON UPDATE CASCADE or
-	// SET NULL transparently executes inside an ephemeral DistributedTxSession
-	// so cross-table referential actions commit atomically without manual BEGIN.
+	// A foreign key relates rows of two tables. The one-request path reads the
+	// other table before it commits, so a concurrent write there could leave an
+	// orphan row; a transaction validates that read at commit, and commits
+	// CASCADE and SET NULL together with the parent row.
 	if s.state == driver.SessionIdle && s.backend != nil &&
-		s.backend.DistributedTxn != nil && p.needsInteractiveReferentialAction() {
+		s.backend.DistributedTxn != nil && p.needsForeignKeyTransaction() {
 		return p.execDistributedWrite(ctx, args, image)
 	}
 	if s.state == driver.SessionInTransaction {
@@ -881,23 +890,22 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
-	result, partly, err := p.execAutoCommitWrite(ctx, args)
-	if !partly && s.backend != nil && s.backend.DistributedTxn != nil && (autocommitNeedsPagedTransaction(err) || p.insertRefusedUnexplained(err)) {
-		// The one-request path holds one command per target. A larger
-		// statement runs in its own interactive transaction, whose paged
-		// two-phase commit has no size ceiling.
+	result, err := p.execAutoCommitWrite(ctx, args)
+	if s.backend != nil && s.backend.DistributedTxn != nil && (p.autocommitNeedsTransaction(err) || p.insertRefusedUnexplained(err)) {
 		return p.execDistributedWrite(ctx, args, image)
 	}
 	return writeCompletion(result, err)
 }
 
-// autocommitNeedsPagedTransaction reports a durable autocommit refusal that
-// proves nothing was staged and that only the write's size stood in the way.
-func autocommitNeedsPagedTransaction(err error) bool {
+// autocommitNeedsTransaction reports a one-request refusal that proves nothing
+// was staged and that the statement's own transaction does not share: its size,
+// or an UPDATE or DELETE shape the request planner does not cover.
+func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
-	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
+	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
+		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported)
 }
 
 // insertRefusedUnexplained reports an INSERT a shard refused for its data,
@@ -955,25 +963,59 @@ func (p *postgresWriteStatement) directReturningLosesRows() bool {
 	return true
 }
 
-func (p *postgresWriteStatement) needsInteractiveReferentialAction() bool {
+func (p *postgresWriteStatement) needsForeignKeyTransaction() bool {
 	if !p.distributedTxCompatible || p.session == nil || p.session.backend == nil ||
 		p.session.backend.Executor == nil || p.session.backend.Executor.catalog == nil {
 		return false
 	}
 	snap := p.session.backend.Executor.catalog.Current()
-	if snap == nil {
-		return false
+	if snap == nil || snap.Generation() == p.catalogGeneration {
+		return p.foreignKeyTx
 	}
-	switch p.kind {
+	// A foreign key may have been declared since Prepare.
+	return len(snap.declaredTableConstraints(p.table).ForeignKeys()) != 0 ||
+		len(snap.referencingForeignKeys(p.table)) != 0
+}
+
+// writesForeignKeys reports whether a statement can add a reference to a parent
+// row, or remove or change a row that others reference. An UPDATE that assigns
+// no referencing and no referenced column does neither.
+func writesForeignKeys(snap *Snapshot, parsed *sqlast.Statement) bool {
+	table := parsed.Table()
+	constraints := snap.declaredTableConstraints(table)
+	switch parsed.Kind {
+	case sqlast.KindInsert:
+		return len(constraints.ForeignKeys()) != 0
 	case sqlast.KindDelete:
-		return snap.hasReferentialDeleteCascadeOrSetNull(p.table) &&
-			!snap.hasCascadeOrSetNullGlobalIndex(p.table, true)
+		return len(snap.referencingForeignKeys(table)) != 0
 	case sqlast.KindUpdate:
-		return snap.hasReferentialUpdateCascadeOrSetNull(p.table) &&
-			!snap.hasCascadeOrSetNullGlobalIndex(p.table, false)
-	default:
-		return false
+		if parsed.Update == nil {
+			return false
+		}
+		assigned := func(columns []string) bool {
+			// A whole document, or a generated column, can change any of them.
+			return len(parsed.Update.Assignments) == 0 || constraints.HasGenerated() ||
+				slices.ContainsFunc(parsed.Update.Assignments, func(a sqlast.UpdateAssignment) bool {
+					return slices.ContainsFunc(columns, func(c string) bool { return strings.EqualFold(a.Column, c) })
+				})
+		}
+		for _, fk := range constraints.ForeignKeys() {
+			if assigned(fk.Columns) {
+				return true
+			}
+		}
+		for _, ref := range snap.referencingForeignKeys(table) {
+			if _, columns := resolveParentRefColumns(snap, table, ref.fk.RefColumns); assigned(columns) {
+				return true
+			}
+		}
 	}
+	return false
+}
+
+// updateReadsJoin reports UPDATE ... FROM or an UPDATE with a WITH clause.
+func updateReadsJoin(update *sqlast.UpdateStmt) bool {
+	return update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
 }
 
 func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snapshot) bool {
@@ -1006,16 +1048,15 @@ const (
 	maxRetainedPostgresWriteParamPayload   = 4 << 10
 )
 
-// execAutoCommitWrite runs one autocommit statement on the durable path.
-// partly reports a failure that may follow committed requests of the same
-// statement, which must never be rerun.
-func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (out *Result, partly bool, err error) {
+// execAutoCommitWrite runs one autocommit statement on the durable path, as
+// one request.
+func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (out *Result, err error) {
 	s := p.session
 	if len(args) != p.params {
-		return nil, partly, ErrPlanParameters
+		return nil, ErrPlanParameters
 	}
 	if s.flag.Canceled() {
-		return nil, partly, query.ErrCanceled
+		return nil, query.ErrCanceled
 	}
 	s.paramTextBuf = s.paramTextBuf[:0]
 	var params []shardservice.Param
@@ -1038,7 +1079,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			if perr != nil {
 				clear(params[:i])
 				s.params = s.params[:0]
-				return nil, partly, perr
+				return nil, perr
 			}
 			if len(params[i].Bytes) > maxRetainedPostgresWriteParamPayload {
 				detachScratch = true
@@ -1056,7 +1097,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	}
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
-		return nil, partly, err
+		return nil, err
 	}
 	defer func() {
 		err = s.statementError(err)
@@ -1066,23 +1107,20 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
 	// Only the one durable request of the direct path can prove that nothing
-	// was admitted. The read-then-write fallbacks issue a read and then one or
-	// more requests, so none of their errors is such proof.
+	// was admitted. INSERT ... SELECT reads its source before the request, so
+	// none of its errors is such proof.
 	singleRequest := true
 	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) &&
 		errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
-		singleRequest = false
 		if p.insertSelectSQL != "" {
+			singleRequest = false
 			result, err = p.execInsertSelect(ctx, params)
-		} else if p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate {
-			result, err = p.execGeneralDeleteOrUpdate(ctx, params)
-			// The general UPDATE commits one request per row, so a
-			// failure can follow committed rows.
-			partly = err != nil && p.kind == sqlast.KindUpdate
+		} else if p.kind != sqlast.KindInsert && s.backend.DistributedTxn != nil {
+			return nil, err
 		}
 	}
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		return nil, partly, err
+		return nil, err
 	}
 	if errors.Is(err, ErrDurableSQLAborted) {
 		var snapshot *Snapshot
@@ -1091,22 +1129,22 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		}
 		if p.insertOnConflictReturning {
 			if code, ok := DurableSQLAbortResultCode(err); ok && code == replicatedstate.ResultKeyExists {
-				return nil, partly, errors.Join(driver.ErrTransactionConflict, err)
+				return nil, errors.Join(driver.ErrTransactionConflict, err)
 			}
 		}
 		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
-			return nil, partly, refusal
+			return nil, refusal
 		}
-		return nil, partly, errors.Join(driver.ErrTransactionConflict, err)
+		return nil, errors.Join(driver.ErrTransactionConflict, err)
 	}
 	if errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
-		return nil, partly, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
+		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
 	}
 	if err != nil {
-		return nil, partly, postgresWriteFailure(ctx, err, singleRequest)
+		return nil, postgresWriteFailure(ctx, err, singleRequest)
 	}
 	if result == nil || result.Kind != shardservice.ResponseCompletion {
-		return nil, partly, ErrDurableSQLRequest
+		return nil, ErrDurableSQLRequest
 	}
 	if s.backend != nil && s.backend.DistributedTxn != nil && p.table != "" {
 		if s.backend.DistributedTxn.ActiveTxnCount() == 0 {
@@ -1115,7 +1153,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			}
 		}
 	}
-	return result, partly, nil
+	return result, nil
 }
 
 func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any, image *returningImage) (out driver.Result, docs [][]byte, err error) {

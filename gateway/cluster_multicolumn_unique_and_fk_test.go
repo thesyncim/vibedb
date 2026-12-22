@@ -67,10 +67,11 @@ func openLiveRF3BundleGateway(
 	}
 	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicatedExec}, holder, Options{})
 	participants, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:   holder,
-		Executor:  replicatedExec,
-		Authority: userAuth,
-		Tenant:    []byte("multicolumn-tenant"),
+		Catalog:           holder,
+		Executor:          replicatedExec,
+		Authority:         userAuth,
+		RecoveryAuthority: serviceauthz.Authority{Node: liveRF3InternalNode, Generation: 1},
+		Tenant:            []byte("multicolumn-tenant"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -883,7 +884,11 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 	}
 }
 
-func TestLiveRF3MultiColumnForeignKeyReferencingMultiColumnUnique(t *testing.T) {
+// newLiveRF3ForeignKeyCluster starts a parent table on two shards and three
+// child tables that reference its two-column unique key, and returns a function
+// that opens another gateway over them.
+func newLiveRF3ForeignKeyCluster(t *testing.T) (func() (*ReplicatedExecutor, *Executor, *distributedtxn.InteractiveCoordinator, *pgwire.Server), serviceauthz.Authority) {
+	t.Helper()
 	tlsAuth := newGatewayTLSAuthority(t)
 	domain := rafttransport.TrustDomain{
 		ClusterID:          [16]byte{61, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
@@ -1053,7 +1058,15 @@ func TestLiveRF3MultiColumnForeignKeyReferencingMultiColumnUnique(t *testing.T) 
 		t.Fatalf("NewSnapshotWithReplicatedTableMetadata: %v", err)
 	}
 
-	_, _, _, _, server := openLiveRF3BundleGateway(t, tlsAuth, domain, gatewayNode, userAuth, snapshot)
+	return func() (*ReplicatedExecutor, *Executor, *distributedtxn.InteractiveCoordinator, *pgwire.Server) {
+		_, data, executor, coord, server := openLiveRF3BundleGateway(t, tlsAuth, domain, gatewayNode, userAuth, snapshot)
+		return data, executor, coord, server
+	}, userAuth
+}
+
+func TestLiveRF3MultiColumnForeignKeyReferencingMultiColumnUnique(t *testing.T) {
+	open, _ := newLiveRF3ForeignKeyCluster(t)
+	_, _, _, server := open()
 	c := openSQLDiagnosticWireSession(t, server)
 
 	// 1. Seed parents + children in an interactive transaction (seeing uncommitted parent multi-column UNIQUE!).

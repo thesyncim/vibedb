@@ -31,6 +31,14 @@ type mergeGateway struct {
 func openMergeGateway(t *testing.T, h *liveRF3ParityHarness, lease time.Duration) *mergeGateway {
 	t.Helper()
 	_, data, executor, participants, _, _ := h.openGateway(t)
+	return wireMergeGateway(t, h.userAuth, data, executor, participants, lease)
+}
+
+func wireMergeGateway(
+	t *testing.T, authority serviceauthz.Authority, data *ReplicatedExecutor, executor *Executor,
+	participants *ReplicatedShardParticipantStore, lease time.Duration,
+) *mergeGateway {
+	t.Helper()
 	gw := &mergeGateway{data: data, participants: participants}
 	decisions, err := NewReplicatedDecisionStore(ReplicatedDecisionStoreOptions{Participants: participants, Lease: lease})
 	if err != nil {
@@ -46,7 +54,7 @@ func openMergeGateway(t *testing.T, h *liveRF3ParityHarness, lease time.Duration
 	}
 	gw.server, err = pgwire.NewServerWithBackend(&PostgreSQLBackend{
 		Executor:  executor,
-		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return h.userAuth, nil },
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		Write: func(ctx context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
 			gw.writes.Add(1)
 			if gw.beforeWrite != nil {

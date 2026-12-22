@@ -310,24 +310,6 @@ func (s *Snapshot) referencingForeignKeys(parentTable string) []referencingClust
 	return refs
 }
 
-func (s *Snapshot) hasReferentialDeleteCascadeOrSetNull(parentTable string) bool {
-	for _, ref := range s.referencingForeignKeys(parentTable) {
-		if ref.fk.OnDelete == sqlast.ReferentialCascade || ref.fk.OnDelete == sqlast.ReferentialSetNull {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Snapshot) hasReferentialUpdateCascadeOrSetNull(parentTable string) bool {
-	for _, ref := range s.referencingForeignKeys(parentTable) {
-		if ref.fk.OnUpdate == sqlast.ReferentialCascade || ref.fk.OnUpdate == sqlast.ReferentialSetNull {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Snapshot) tableHasGlobalIndex(table string) bool {
 	if s == nil || table == "" {
 		return false
@@ -339,39 +321,4 @@ func (s *Snapshot) tableHasGlobalIndex(table string) bool {
 		}
 	}
 	return false
-}
-
-func (s *Snapshot) hasCascadeOrSetNullGlobalIndex(parentTable string, forDelete bool) bool {
-	if s == nil || parentTable == "" {
-		return false
-	}
-	visited := make(map[string]struct{}, 4)
-	var walk func(table string, checkDelete bool) bool
-	walk = func(table string, checkDelete bool) bool {
-		if _, seen := visited[table]; seen {
-			return false
-		}
-		visited[table] = struct{}{}
-		if s.tableHasGlobalIndex(table) {
-			return true
-		}
-		for _, ref := range s.referencingForeignKeys(table) {
-			action := ref.fk.OnUpdate
-			if checkDelete {
-				action = ref.fk.OnDelete
-			}
-			switch action {
-			case sqlast.ReferentialCascade:
-				if walk(ref.childTable, checkDelete) {
-					return true
-				}
-			case sqlast.ReferentialSetNull:
-				if walk(ref.childTable, false) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	return walk(parentTable, forDelete)
 }
