@@ -876,6 +876,9 @@ func (d *Decoder) jsonCells(v *View, out []query.Cell) error {
 	if d.MaxBytes > 0 {
 		limit = len(d.text) + d.MaxBytes - d.spent
 	}
+	if d.flatRender(v.json, out, limit) {
+		return nil
+	}
 	first := len(d.text)
 	for i := range out {
 		start := len(d.text)

@@ -369,7 +369,8 @@ func (v *View) rewind() {
 // How appendNext finds a value.
 const (
 	renderAny = iota // the row's kind decides
-	renderInt        // the others: every row holds one value of the kind
+	renderBool
+	renderInt // the others: every row holds one value of the kind
 	renderDecimal
 	renderPlain // strings back to back
 	renderDict
@@ -382,6 +383,8 @@ func (v *View) renderMode() uint8 {
 		return renderAny
 	}
 	switch trailing(v.mask) {
+	case kindBool:
+		return renderBool
 	case kindInt:
 		return renderInt
 	case kindDecimal:
@@ -406,6 +409,11 @@ func (v *View) appendNext(dst []byte, limit int) []byte {
 	row := v.next
 	v.next++
 	switch v.render {
+	case renderBool:
+		if v.bools[row] != 0 {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
 	case renderInt:
 		return appendInt(dst, v.ints[row])
 	case renderDecimal:
