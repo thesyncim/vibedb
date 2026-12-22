@@ -7,7 +7,6 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 )
 
 var errTriggerShape = &wasmFuncError{"0A000", "trigger actions require a plain INSERT, UPDATE or DELETE"}
@@ -301,7 +300,7 @@ func (c *conn) finishTriggerTables(tables []memoryTriggerTable, failed bool) {
 			m.table.rows.rewind(m.rows)
 			c.temps.tables[m.table.name] = m.table
 		}
-		c.temps.readSnapshot = store.DatabaseSnapshot{}
+		c.temps.readSet = nil
 	}
 	clear(tables)
 }

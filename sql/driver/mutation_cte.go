@@ -14,7 +14,6 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 )
 
 func hasMutationCTE(sel *sqlast.SelectStmt) bool {
@@ -409,7 +408,7 @@ func (c *conn) queryMutationCTE(
 			tc.inTx = outerTx
 			if !published {
 				tc.tables = before
-				tc.readSnapshot = store.DatabaseSnapshot{}
+				tc.readSet = nil
 			} else if !outerTx {
 				tc.applyOnCommit()
 			}

@@ -15,6 +15,7 @@ import (
 // The session is single-consumer. There are no concurrent readers to fence.
 type memoryRows struct {
 	columns    *memoryColumns
+	heap       *heapCopy // the rows as the query engine reads them, nil after a change
 	order      []memoryRow
 	slots      []int
 	pages      []memoryPage
@@ -44,6 +45,7 @@ type memoryPage struct {
 // the transaction and its savepoints have been released.
 func (m *memoryRows) clone() memoryRows {
 	cp := *m
+	cp.heap = nil
 	if m.columns != nil {
 		cp.columns = m.columns.clone()
 		return cp
@@ -264,6 +266,7 @@ func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
 	if m.columns != nil {
 		m.unpack()
 	}
+	m.heap = nil
 	// Consecutive integer keys need neither a per-row index nor a hash
 	// probe. A gap, mixed type or reinsert switches once to ordinary lookup.
 	if len(m.slots) == 0 {
@@ -306,6 +309,7 @@ func (m *memoryRows) putRow(key string, doc []byte, private bool) (string, []byt
 // Only a private row may be overwritten. Never overwrite key bytes, even
 // when the replacement value has a different width.
 func (m *memoryRows) replace(i int, doc []byte, private bool) {
+	m.heap = nil
 	r := m.order[i]
 	if private {
 		page := &m.pages[r.page-1]
@@ -337,6 +341,7 @@ func (m *memoryRows) removeRow(key string, private bool) bool {
 	if i < 0 {
 		return false
 	}
+	m.heap = nil
 	if len(m.slots) != 0 {
 		mask := len(m.slots) - 1
 		for pos := (hole + 1) & mask; m.slots[pos] != 0; pos = (pos + 1) & mask {

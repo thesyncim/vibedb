@@ -121,19 +121,6 @@ func (t *tempTable) truncateRows() {
 	}
 }
 
-func (t *tempTable) populateTable(col *store.Table, injectRowID bool) error {
-	for key, doc := range t.rows.all {
-		payload := doc
-		if injectRowID {
-			payload = injectTempRowID(doc, key)
-		}
-		if _, err := col.Put(key, payload); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func injectTempRowID(doc []byte, key string) []byte {
 	trimmed := bytes.TrimSpace(doc)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
@@ -195,7 +182,7 @@ type tempCatalog struct {
 	spareProjection *columnProjection
 	updateScratch   *columnUpdateScratch
 	extensions      *ext.Manager
-	readSnapshot    store.DatabaseSnapshot
+	readSet         []query.NamedSnapshot // the last read's tables, never modified in place
 	views           map[string]*viewMeta
 	propertyGraphs  map[string]*propertyGraph
 	tables          map[string]*tempTable
@@ -244,7 +231,7 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 }
 
 func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
-	tc.readSnapshot = store.DatabaseSnapshot{}
+	tc.readSet = nil
 	tc.extensions = snap.extensions
 	tc.views = maps.Clone(snap.views)
 	tc.propertyGraphs = maps.Clone(snap.propertyGraphs)
@@ -371,7 +358,7 @@ func (tc *tempCatalog) commitTx() {
 	// no writes. Its bounded read cache remains valid unless an ON
 	// COMMIT action changes a table below.
 	if tc.txBase.tables != nil {
-		tc.readSnapshot = store.DatabaseSnapshot{}
+		tc.readSet = nil
 	}
 	tc.endTx()
 	tc.applyOnCommitActions()
@@ -407,7 +394,7 @@ func (tc *tempCatalog) applyOnCommit() {
 	if tc == nil || len(tc.tables) == 0 {
 		return
 	}
-	tc.readSnapshot = store.DatabaseSnapshot{}
+	tc.readSet = nil
 	tc.applyOnCommitActions()
 }
 
@@ -416,10 +403,10 @@ func (tc *tempCatalog) applyOnCommitActions() {
 	for name, tbl := range tc.tables {
 		switch tbl.onCommit {
 		case sqlast.OnCommitDrop:
-			tc.readSnapshot = store.DatabaseSnapshot{}
+			tc.readSet = nil
 			toDrop = append(toDrop, name)
 		case sqlast.OnCommitDeleteRows:
-			tc.readSnapshot = store.DatabaseSnapshot{}
+			tc.readSet = nil
 			tbl.truncateRows()
 		}
 	}
@@ -490,7 +477,7 @@ func (tc *tempCatalog) discardAll() {
 		return
 	}
 	clear(tc.tables)
-	tc.readSnapshot = store.DatabaseSnapshot{}
+	tc.readSet = nil
 	tc.recycled = nil
 	tc.spareProjection = nil
 	clear(tc.views)
@@ -1031,8 +1018,8 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if s.conn.memory != nil && s.tree.Kind != sqlast.KindRefreshMaterializedView {
-		s.conn.temps.readSnapshot = store.DatabaseSnapshot{}
+	if s.tree.Kind != sqlast.KindRefreshMaterializedView {
+		s.conn.ensureTemps().readSet = nil
 	}
 	if s.conn.isReadOnlyTx() {
 		return nil, ErrReadOnlyTransaction
@@ -1104,8 +1091,8 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCal
 			return nil, err
 		}
 	}
-	if s.conn.memory != nil && s.tree.Kind != sqlast.KindSelect {
-		s.conn.temps.readSnapshot = store.DatabaseSnapshot{}
+	if s.tree.Kind != sqlast.KindSelect {
+		s.conn.ensureTemps().readSet = nil
 	}
 	if s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
 		if err := s.conn.requireDirectWriteAllowed(); err != nil {
@@ -1236,11 +1223,11 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCal
 		}
 	}
 	started := time.Now()
-	snapshot, err := s.conn.tempReadSnapshot(ctx, deps)
+	tables, err := s.conn.readTables(ctx, deps)
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := s.query.RunInto(&s.conn.exec, query.FromDatabase(snapshot, driving), args)
+	cursor, err := s.query.RunInto(&s.conn.exec, query.FromNamedSnapshots(tables, driving), args)
 	if err != nil {
 		return nil, err
 	}
@@ -1294,262 +1281,6 @@ func (s *stmt) validateTempSelectDependencies(ctx context.Context, deps []physic
 		}
 	}
 	return nil
-}
-
-// buildMixedStoreDB constructs an in-memory store.Database containing every
-// referenced temp table, permanent table (from active tx overlay or coherent
-// snapshot released before scanning), and virtual pg_catalog table.
-func (c *conn) buildMixedStoreDB(
-	ctx context.Context,
-	deps []physicalDependency,
-	injectRowIDFor string,
-) (*store.Database, error) {
-	var memDB store.Database
-	var permDeps []physicalDependency
-	var virtualDeps []string
-	seen := make(map[string]struct{}, len(deps))
-
-	for _, dep := range deps {
-		if dep.name == "" {
-			continue
-		}
-		if _, dup := seen[dep.name]; dup {
-			continue
-		}
-		seen[dep.name] = struct{}{}
-		tbl, _, explicitTemp := c.temps.lookup(dep.name)
-		if tbl != nil {
-			if tbl.meta.isUnpopulatedMatView() {
-				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotPopulated, dep.name)
-			}
-			col, err := memDB.CreateTable(dep.name, store.Options{})
-			if err != nil {
-				return nil, err
-			}
-			inject := injectRowIDFor != "" && dep.name == injectRowIDFor && tbl.syntheticPK
-			if err := tbl.populateTable(col, inject); err != nil {
-				return nil, err
-			}
-			// Publish search definitions on the same immutable snapshot the
-			// query will read. The store builds postings on first use.
-			for _, idx := range tbl.meta.Indexes {
-				if idx.Method == "tin" {
-					if _, err := col.CreateIndex(store.IndexDefinition{Name: idx.Name, Paths: idx.Paths, Kind: store.IndexTin}); err != nil {
-						return nil, err
-					}
-				}
-			}
-			continue
-		}
-		if explicitTemp {
-			return nil, missingTableDependency(dep.name, dep.pos, c.inActiveTx())
-		}
-		if isVirtualCatalogTable(dep.name) {
-			if strings.HasPrefix(strings.ToLower(dep.name), "pg_catalog.") || c.db == nil {
-				virtualDeps = append(virtualDeps, dep.name)
-				continue
-			}
-			// Unqualified pg_catalog name: check if shadowed by permanent table.
-			if err := rlockContext(ctx, &c.db.mu); err != nil {
-				return nil, err
-			}
-			_, permExists := c.db.tables[dep.name]
-			c.db.mu.RUnlock()
-			if !permExists {
-				virtualDeps = append(virtualDeps, dep.name)
-				continue
-			}
-		}
-		if c.db == nil {
-			return nil, missingTableDependency(dep.name, dep.pos, c.inActiveTx())
-		}
-		permDeps = append(permDeps, dep)
-	}
-
-	if len(virtualDeps) > 0 && (c.db != nil || c.memory != nil) {
-		var catSnap *pgCatalogSnapshot
-		if c.memory != nil {
-			catSnap = c.temps.snapshotMemoryCatalog(virtualDeps)
-		} else {
-			if err := rlockContext(ctx, &c.db.mu); err != nil {
-				return nil, err
-			}
-			catSnap = c.db.snapshotPGCatalogLocked()
-			c.db.mu.RUnlock()
-		}
-		for _, depName := range virtualDeps {
-			col, err := memDB.CreateTable(depName, store.Options{})
-			if err != nil {
-				return nil, err
-			}
-			if err := populateVirtualCatalogTable(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if len(permDeps) == 0 {
-		return &memDB, nil
-	}
-
-	budgetLimit := c.exec.Options.IntermediateBytes
-	switch {
-	case budgetLimit < -1:
-		return nil, fmt.Errorf("query: IntermediateBytes must be -1, zero, or positive, got %d", budgetLimit)
-	case budgetLimit == 0:
-		budgetLimit = query.DefaultIntermediateBytes
-	}
-	cancelFlag := c.exec.Options.Cancel
-	var materializedBytes int64
-	rowsCopied := 0
-	checkRow := func(keyLen, docLen int) error {
-		if rowsCopied&63 == 0 {
-			if err := contextCheckpoint(ctx); err != nil {
-				return err
-			}
-			if cancelFlag != nil && cancelFlag.Canceled() {
-				return query.ErrCanceled
-			}
-		}
-		rowsCopied++
-		if budgetLimit < 0 {
-			return nil
-		}
-		rowBytes := insertSelectSaturatedAdd(int64(keyLen)+int64(docLen), 64)
-		next := insertSelectSaturatedAdd(materializedBytes, rowBytes)
-		if next > budgetLimit {
-			return &query.IntermediateBudgetError{
-				Resource: "temporary table join materialization",
-				Bytes:    next,
-				Limit:    budgetLimit,
-			}
-		}
-		materializedBytes = next
-		return nil
-	}
-
-	if c.tx != nil {
-		if err := c.tx.refreshStatementCut(ctx, permDeps[0].name, permDeps, nil); err != nil {
-			return nil, err
-		}
-		for _, dep := range permDeps {
-			state, ok := c.tx.tables[dep.name]
-			if !ok {
-				return nil, missingTableDependency(dep.name, dep.pos, true)
-			}
-			if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
-				return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
-			}
-			col, err := memDB.CreateTable(dep.name, store.Options{})
-			if err != nil {
-				return nil, err
-			}
-			if state.snapshot != nil && !state.truncated {
-				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-					if shadowed := state.writes.has(string(key)); shadowed {
-						return nil
-					}
-					if !state.Keep(key) {
-						return nil
-					}
-					if err := checkRow(len(key), len(doc)); err != nil {
-						return err
-					}
-					_, putErr := col.Put(string(key), doc)
-					return putErr
-				}); err != nil {
-					return nil, err
-				}
-			}
-			for wi := range state.writes.count() {
-				key, mut := state.writes.at(wi)
-				if mut.remove {
-					continue
-				}
-				if err := checkRow(len(key), len(mut.document())); err != nil {
-					return nil, err
-				}
-				if _, err := col.Put(key, mut.document()); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return &memDB, nil
-	}
-
-	// Autocommit: capture immutable durable snapshots under RLock and scan outside.
-	type permSnap struct {
-		name        string
-		table       *table
-		snap        *durable.Snapshot
-		maxKeyBytes int
-	}
-	snaps := make([]permSnap, 0, len(permDeps))
-	closeSnaps := func() {
-		for i := range snaps {
-			if snaps[i].snap != nil {
-				_ = snaps[i].snap.Close()
-				snaps[i].snap = nil
-			}
-		}
-	}
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	for _, dep := range permDeps {
-		t, ok := c.db.tables[dep.name]
-		if !ok {
-			closeSnaps()
-			c.db.mu.RUnlock()
-			return nil, missingTableDependency(dep.name, dep.pos, false)
-		}
-		if t.meta.isUnpopulatedMatView() {
-			closeSnaps()
-			c.db.mu.RUnlock()
-			return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
-		}
-		var snap *durable.Snapshot
-		var maxKeyBytes int
-		if t.collection != nil {
-			var snapErr error
-			snap, snapErr = t.collection.Snapshot()
-			if snapErr != nil {
-				closeSnaps()
-				c.db.mu.RUnlock()
-				return nil, snapErr
-			}
-			maxKeyBytes = t.collection.MaxKeyBytes()
-		}
-		snaps = append(snaps, permSnap{
-			name:        dep.name,
-			table:       t,
-			snap:        snap,
-			maxKeyBytes: maxKeyBytes,
-		})
-	}
-	c.db.mu.RUnlock()
-	defer closeSnaps()
-
-	for i := range snaps {
-		ps := &snaps[i]
-		col, err := memDB.CreateTable(ps.name, store.Options{})
-		if err != nil {
-			return nil, err
-		}
-		if ps.snap == nil {
-			continue
-		}
-		if err := rangeTableSnapshotRaw(ps.table, ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
-			if err := checkRow(len(key), len(doc)); err != nil {
-				return err
-			}
-			_, putErr := col.Put(string(key), doc)
-			return putErr
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return &memDB, nil
 }
 
 // --- Temp DDL ----------------------------------------------------------------
@@ -3186,7 +2917,7 @@ func (c *conn) execUpdateTemp(
 
 	if jf := s.mutation.JoinFilter(); jf != nil {
 		deps := selectExecutablePhysicalDependencies(tree.Filter)
-		memDB, err := c.buildMixedStoreDB(ctx, deps, tree.Table)
+		tables, err := c.snapshotTables(ctx, deps, tree.Table)
 		if err != nil {
 			return nil, err
 		}
@@ -3194,7 +2925,7 @@ func (c *conn) execUpdateTemp(
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
-		cur, err := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+		cur, err := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
 		if err != nil {
 			return nil, err
 		}
@@ -3458,7 +3189,7 @@ func (c *conn) execDeleteTemp(
 	var err error
 	if jf := s.mutation.JoinFilter(); jf != nil {
 		deps := selectExecutablePhysicalDependencies(tree.Filter)
-		memDB, bErr := c.buildMixedStoreDB(ctx, deps, tree.Table)
+		tables, bErr := c.snapshotTables(ctx, deps, tree.Table)
 		if bErr != nil {
 			return nil, bErr
 		}
@@ -3466,7 +3197,7 @@ func (c *conn) execDeleteTemp(
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
-		cur, rErr := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+		cur, rErr := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -3659,7 +3390,7 @@ func (c *conn) snapshotInsertSource(ctx context.Context, plan *insertSelectPlan)
 	if len(deps) == 0 {
 		return query.Source{}, nil
 	}
-	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	tables, err := c.snapshotTables(ctx, deps, "")
 	if err != nil {
 		return query.Source{}, err
 	}
@@ -3667,7 +3398,7 @@ func (c *conn) snapshotInsertSource(ctx context.Context, plan *insertSelectPlan)
 	if driving == "" {
 		driving = deps[0].name
 	}
-	return query.FromDatabase(memDB.Snapshot(), driving), nil
+	return query.FromNamedSnapshots(tables, driving), nil
 }
 
 // execInsertPermFromTemp runs an INSERT into a durable table whose query
@@ -3766,7 +3497,7 @@ func (c *conn) execPermUpdateWithTempDep(
 		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
 	}
 	deps := selectExecutablePhysicalDependencies(tree.Filter)
-	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	tables, err := c.snapshotTables(ctx, deps, "")
 	if err != nil {
 		return nil, err
 	}
@@ -3774,7 +3505,7 @@ func (c *conn) execPermUpdateWithTempDep(
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
-	cur, err := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+	cur, err := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
 	if err != nil {
 		return nil, err
 	}
@@ -3910,7 +3641,7 @@ func (c *conn) execPermDeleteWithTempDep(
 		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
 	}
 	deps := selectExecutablePhysicalDependencies(tree.Filter)
-	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	tables, err := c.snapshotTables(ctx, deps, "")
 	if err != nil {
 		return nil, err
 	}
@@ -3918,7 +3649,7 @@ func (c *conn) execPermDeleteWithTempDep(
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
-	cur, err := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+	cur, err := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
 	if err != nil {
 		return nil, err
 	}
@@ -4204,65 +3935,6 @@ func (s *Session) DiscardTemp() {
 // temp DDL in the global catalog metadata registry.
 func (p *Prepared) SessionLocal() bool {
 	return p != nil && p.statement != nil && (p.statement.tempOp || p.statement.hasTempDep)
-}
-
-// tempReadSnapshot reuses one immutable catalog cut across scans on the
-// single-consumer memory connection. Writes, rollback of changes and ON COMMIT actions discard
-// the cut. File-backed relations can change concurrently and always rebuild.
-func (c *conn) tempReadSnapshot(ctx context.Context, deps []physicalDependency) (store.DatabaseSnapshot, error) {
-	if c.memory != nil {
-		if len(deps) == 0 {
-			return store.DatabaseSnapshot{}, nil
-		}
-		hit := true
-		for _, dep := range deps {
-			if _, ok := c.temps.readSnapshot.Table(dep.name); !ok {
-				hit = false
-				break
-			}
-		}
-		if hit {
-			return c.temps.readSnapshot, nil
-		}
-		c.temps.readSnapshot = store.DatabaseSnapshot{}
-	}
-	db, err := c.buildMixedStoreDB(ctx, deps, "")
-	if err != nil {
-		return store.DatabaseSnapshot{}, err
-	}
-	snap := db.Snapshot()
-	if c.memory != nil && c.temps.smallReadSet(deps) {
-		c.temps.readSnapshot = snap
-	}
-	return snap, nil
-}
-
-// Limit retained input independently of the size of the user's database.
-// Large queries release their materialized catalog after execution.
-func (tc *tempCatalog) smallReadSet(deps []physicalDependency) bool {
-	if len(deps) > 16 {
-		return false
-	}
-	rows, bytesLeft := 4096, 256<<10
-	for _, dep := range deps {
-		tbl, _, _ := tc.lookup(dep.name)
-		// Installed extensions change only through catalog writes. The
-		// available registry, in contrast, can change outside this session.
-		if tbl == nil && canonicalVirtualCatalogTable(dep.name) == "pg_extension" {
-			continue
-		}
-		if tbl == nil || tbl.rows.count > rows {
-			return false
-		}
-		rows -= tbl.rows.count
-		for k, v := range tbl.rows.all {
-			bytesLeft -= len(k) + len(v)
-			if bytesLeft < 0 {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // A small OPEN can execute directly against the connection's transient

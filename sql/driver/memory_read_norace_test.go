@@ -2,7 +2,11 @@
 
 package driver
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestMemoryReadZeroAlloc(t *testing.T) {
 	s := memoryViewSession(t)
@@ -90,5 +94,42 @@ func TestMemoryRankedChangingTermZeroAlloc(t *testing.T) {
 	run()
 	if got := testing.AllocsPerRun(1000, run); got != 0 {
 		t.Fatalf("warm alternating terms allocated %g objects", got)
+	}
+}
+
+func TestMemoryLargeReadZeroAlloc(t *testing.T) {
+	s := NewMemorySession()
+	defer s.Close()
+	memoryViewExec(t, s, "CREATE TABLE r (id INTEGER PRIMARY KEY, name TEXT)")
+	const rows = 5000
+	for at := 0; at < rows; at += 500 {
+		values := make([]string, 500)
+		for i := range values {
+			values[i] = fmt.Sprintf("(%d, 'customer number %d')", at+i, at+i)
+		}
+		memoryViewExec(t, s, "INSERT INTO r VALUES "+strings.Join(values, ", "))
+	}
+	p, err := s.Prepare(t.Context(), "SELECT id, name FROM r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var cur Cursor
+	run := func() {
+		if err := p.QueryInto(t.Context(), nil, &cur); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for cur.Next() {
+			n++
+		}
+		if err := cur.Close(); err != nil || n != rows {
+			t.Fatalf("read %d rows: %v", n, err)
+		}
+	}
+	run()
+	run()
+	if got := testing.AllocsPerRun(20, run); got != 0 {
+		t.Fatalf("a repeated read of %d rows allocated %g objects", rows, got)
 	}
 }
