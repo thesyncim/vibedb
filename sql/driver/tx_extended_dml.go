@@ -518,7 +518,7 @@ func (t *tx) commitTxExtendedStagedTail(
 }
 
 func (t *tx) publishTxExtendedStaged(ctx context.Context, owner *stmt, tableName string, state *txTable, staged []stagedTxMutation) error {
-	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, owner); err != nil || handled {
+	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil, nil, owner); err != nil || handled {
 		return err
 	}
 	return t.applyResolvedMutations(state, staged)
