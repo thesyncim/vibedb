@@ -48,7 +48,7 @@ The root module contains 120 non-test Go files that import `unsafe`:
 ```text
 autosplit/recorder.go
 gateway/catalog.go
-gateway/distributed_insert_buffer.go
+gateway/cluster_insert.go
 gateway/index_metadata.go
 gateway/live_graph.go
 gateway/live_graph_lanes.go
