@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 var errStopUniqueProbe = errors.New("stop unique probe")
@@ -180,94 +179,4 @@ func findUniqueConflictRowLocked(
 		return "", dstDoc[:0], false, scanErr
 	}
 	return existingKey, existingDoc, found, nil
-}
-
-// uniqueInsertSelectMatcher tracks secondary UNIQUE conflict arbitration during
-// INSERT ... SELECT ... ON CONFLICT (unique_col) DO NOTHING.
-type uniqueInsertSelectMatcher struct {
-	t           *table
-	compiledIdx compiledUniqueIndex
-	snapshot    *durable.Snapshot
-	workspace   durable.IndexWorkspace
-	masks       []store.Mask
-	tupleArena  []byte
-	seenUnique  map[string]struct{}
-	docScratch  []byte
-}
-
-func newUniqueInsertSelectMatcher(
-	t *table,
-	targetIdx *indexMeta,
-) (*uniqueInsertSelectMatcher, error) {
-	if targetIdx == nil {
-		return nil, nil
-	}
-	compiledIdx, err := compileSingleUniqueIndex(targetIdx)
-	if err != nil {
-		return nil, err
-	}
-	m := &uniqueInsertSelectMatcher{
-		t:           t,
-		compiledIdx: compiledIdx,
-		seenUnique:  make(map[string]struct{}),
-	}
-	if t.collection != nil {
-		snap, err := t.collection.Snapshot()
-		if err != nil {
-			return nil, err
-		}
-		m.snapshot = snap
-	}
-	return m, nil
-}
-
-func (m *uniqueInsertSelectMatcher) close() {
-	if m == nil {
-		return
-	}
-	m.workspace.Release()
-	if m.snapshot != nil {
-		_ = m.snapshot.Close()
-		m.snapshot = nil
-	}
-}
-
-// shouldSkipRow reports whether document conflicts on the target secondary
-// UNIQUE index (in either the current SELECT batch or the pre-statement
-// snapshot) and therefore must be skipped by ON CONFLICT (unique_col) DO NOTHING.
-func (m *uniqueInsertSelectMatcher) shouldSkipRow(
-	ctx context.Context,
-	document []byte,
-	maxKeyBytes int,
-) (bool, error) {
-	if m == nil {
-		return false, nil
-	}
-	var tupleBuf [128]byte
-	tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, m.compiledIdx)
-	if err != nil {
-		return false, err
-	}
-	if !present {
-		return false, nil
-	}
-	if _, dup := m.seenUnique[string(tuple)]; dup {
-		return true, nil
-	}
-	if m.snapshot != nil {
-		_, _, found, err := findUniqueConflictRowLocked(
-			ctx, m.t, m.snapshot, m.compiledIdx, document, tuple,
-			&m.workspace, &m.masks, m.docScratch[:0], maxKeyBytes,
-		)
-		if err != nil {
-			return false, err
-		}
-		if found {
-			return true, nil
-		}
-	}
-	start := len(m.tupleArena)
-	m.tupleArena = append(m.tupleArena, tuple...)
-	m.seenUnique[byteview.String(m.tupleArena[start:len(m.tupleArena):len(m.tupleArena)])] = struct{}{}
-	return false, nil
 }

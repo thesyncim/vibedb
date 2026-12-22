@@ -1,0 +1,106 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	driver "github.com/thesyncim/vibedb/sql/driver"
+)
+
+func (s *DistributedTxSession) execDeleteRows(
+	ctx context.Context,
+	snap *Snapshot,
+	parsed *sqlast.Statement,
+	text string,
+	args []any,
+	constraints *driver.ClusterTableConstraints,
+	aggregate *driver.TransitionAggregates,
+) (driver.Result, [][]byte, error) {
+	del := parsed.Delete
+	if del == nil {
+		return driver.Result{}, nil, ErrPlanParameters
+	}
+	table := parsed.Table()
+	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
+
+	globalIndexes, err := compileTableGlobalIndexes(snap, table)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+
+	var (
+		affected      int64
+		returningDocs [][]byte
+		deletedDocs   [][]byte
+		gidxWS        GlobalIndexWorkspace
+		wantReturning = parsed.ReturnsRows()
+		actions       = constraints.HasDeleteTriggers()
+		// Deleted images are kept only for the work that needs them after
+		// the last row: foreign key actions, AFTER ROW triggers, RETURNING.
+		keepDeleted = actions || len(snap.referencingForeignKeys(table)) != 0
+	)
+	remove := func(row distributedCandidateRow) error {
+		if actions {
+			if _, err := constraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
+				return err
+			}
+		}
+		if len(globalIndexes) > 0 {
+			if err := s.stageGlobalIndexDelete(ctx, table, globalIndexes, row.doc, &gidxWS); err != nil {
+				return err
+			}
+		}
+		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
+			return wrapDistributedTxError(err)
+		}
+		if keepDeleted || wantReturning {
+			doc := bytes.Clone(row.doc)
+			if keepDeleted {
+				deletedDocs = append(deletedDocs, doc)
+			}
+			if wantReturning {
+				returningDocs = append(returningDocs, doc)
+			}
+		}
+		affected++
+		return nil
+	}
+
+	dml, err := query.PrepareParsedDML(text, parsed)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	defer dml.Release()
+	if mutationNeedsSelect(dml, del.OrderBy, del.Limit) {
+		matched, err := s.selectDistributedMutationCandidates(
+			ctx, snap, table, pkPointers, text, del.Pos,
+			del.Filter, del.OrderBy, del.Limit, args,
+		)
+		if err != nil {
+			return driver.Result{}, nil, err
+		}
+		for _, row := range matched {
+			if err := remove(row); err != nil {
+				return driver.Result{}, nil, err
+			}
+		}
+	} else if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, remove); err != nil {
+		return driver.Result{}, nil, err
+	}
+
+	if len(deletedDocs) > 0 {
+		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedDocs, 0); err != nil {
+			return driver.Result{}, nil, err
+		}
+	}
+	if actions {
+		for _, doc := range deletedDocs {
+			if err := s.observeAfterTriggerImages(ctx, snap, constraints, nil, doc, sqlast.TriggerDelete, aggregate); err != nil {
+				return driver.Result{}, nil, err
+			}
+		}
+	}
+	return driver.Result{RowsAffected: affected}, returningDocs, nil
+}
