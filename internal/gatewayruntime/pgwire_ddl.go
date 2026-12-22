@@ -21,6 +21,24 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+// committedRefresh returns refresh for the end of a statement whose catalog
+// change is committed. A node that does not confirm cannot undo the change, so
+// it does not fail the statement: the periodic refresh keeps retrying it. The
+// refresh installs the service directory, not the schema. A gateway that
+// misses a table reads the catalog again, and a shard refuses a schema
+// generation it has replaced.
+func committedRefresh(refresh func(context.Context) error, logf func(string, ...any)) func(context.Context) error {
+	if refresh == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := refresh(ctx); err != nil && logf != nil {
+			logf("gatewayruntime: a committed change is not confirmed on every node yet: %v", err)
+		}
+		return nil
+	}
+}
+
 func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatalogAuthority,
 	schema *gatewaySchemaDDLRuntime,
 	registerSource func(*gateway.Snapshot, gatewaySplitSource) error,
@@ -32,6 +50,11 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 	func(context.Context, serviceauthz.Authority, uint64, []byte) error,
 	func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error,
 ) {
+	var logf func(string, ...any)
+	if len(loggers) == 1 {
+		logf = loggers[0]
+	}
+	refreshDirectory = committedRefresh(refreshDirectory, logf)
 	var mu sync.Mutex
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -112,7 +135,7 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		return addition, nil
 	}
 
-	runSingle := func(ctx context.Context, principal serviceauthz.Authority, text string) error {
+	runSingle := func(ctx context.Context, principal serviceauthz.Authority, text string) (failure error) {
 		var err error
 		if ctx, err = serviceauthz.WithAuthority(ctx, principal); err != nil {
 			return err
@@ -191,6 +214,13 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 			}
 			return schema.Execute(ctx, text)
 		}
+		defer func(statement context.Context) {
+			if unansweredAttempt(statement, failure) {
+				// The table does not exist, and the statement itself did
+				// not time out.
+				failure = errors.Join(gateway.ErrControlPeerUnreachable, failure)
+			}
+		}(ctx)
 		mu.Lock()
 		defer mu.Unlock()
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -357,10 +387,8 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 					createdTables = append(createdTables, batchNames...)
 				}
 				if refreshDirectory != nil {
-					if refErr := refreshDirectory(ctx); refErr != nil {
-						compensate()
-						return refErr
-					}
+					// Its error is always nil, see committedRefresh.
+					_ = refreshDirectory(ctx)
 				}
 				i = j
 				continue
@@ -484,6 +512,17 @@ func openGatewayDDLProvision(raw []byte) (*gateway.Snapshot, *gatewaySplitSource
 	return addition, nil, err
 }
 
+// unansweredAttempt reports an attempt that ended on its own limit while ctx
+// goes on, as when it asks a node that is frozen. Such an attempt wrote
+// nothing: a publication that may have been sent reports
+// ErrReplicatedCatalogPending instead.
+func unansweredAttempt(ctx context.Context, err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil &&
+		!errors.Is(err, gateway.ErrReplicatedCatalogPending) &&
+		!errors.Is(err, gateway.ErrReplicatedUnauthorized) &&
+		!errors.Is(err, gateway.ErrReplicatedRoute)
+}
+
 // Both online CREATE and restart wait for an authenticated serving fence.
 // Retry only election/read-index transients, within the caller's deadline;
 // malformed schemas and deterministic refusals must never become busy loops.
@@ -501,15 +540,17 @@ func registerGatewayTableWithDelay(ctx context.Context, register func(context.Co
 		}
 	}()
 	reported := false
+	var last error // tells an unknown outcome from a plain timeout
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errors.Join(last, err)
 		}
 		err := register(ctx)
+		last = err
 		if err == nil {
 			return nil
 		}
-		retryable := gateway.IsReplicatedReadRetryable(err)
+		retryable := gateway.IsReplicatedReadRetryable(err) || unansweredAttempt(ctx, err)
 		if !reported && len(loggers) == 1 && loggers[0] != nil {
 			// Report bounded categories once. Do not emit SQL, manifest bytes,
 			// identities, endpoints, or the possibly large joined error text.

@@ -65,8 +65,8 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 		}
 		lastPublishErr = publishErr
 		moved := errors.Is(publishErr, frontenddrain.ErrPreparedAckCutMoved)
-		revision := errors.Is(publishErr, gateway.ErrScalingRevision) && !errors.Is(publishErr, gateway.ErrScalingIdentity)
-		if !moved && !revision {
+		retryable := controlRoundRetryable(publishErr)
+		if !moved && !retryable {
 			return [32]byte{}, publishErr
 		}
 		if round+1 == maxPublicationRounds {

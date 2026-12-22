@@ -40,6 +40,7 @@ type gatewaySchemaDDLRuntime struct {
 	journal   string
 	principal serviceauthz.Authority
 	refresh   func(context.Context) error
+	logf      func(string, ...any)
 	jobs      schemaJobs
 }
 
@@ -237,6 +238,11 @@ func newGatewaySchemaDDLRuntime(authority *gateway.ReplicatedCatalogAuthority,
 	return &gatewaySchemaDDLRuntime{authority: authority, executor: executor,
 		client: client, builder: client, resumer: client, journal: journal, principal: principal,
 		refresh: refresh}, nil
+}
+
+// refreshCommitted runs the directory refresh that follows a committed change.
+func (r *gatewaySchemaDDLRuntime) refreshCommitted(ctx context.Context) {
+	_ = committedRefresh(r.refresh, r.logf)(ctx)
 }
 
 // retryDirectoryAuthorization retries only a definite pre-admission refusal.
@@ -1244,9 +1250,7 @@ func (r *gatewaySchemaDDLRuntime) completeOnlineUniqueIndexLocked(
 		}
 		return fmt.Errorf("publish unique index %q ready transition: %w", indexName, publishErr)
 	}
-	if err := r.refresh(ctx); err != nil {
-		return fmt.Errorf("refresh live control directory after unique index promotion: %w", err)
-	}
+	r.refreshCommitted(ctx)
 	return nil
 }
 
@@ -1433,9 +1437,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 							return false, releaseErr
 						}
 					}
-					if err := r.refresh(ctx); err != nil {
-						return false, fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
-					}
+					r.refreshCommitted(ctx)
 					return false, nil
 				}
 			}
@@ -1503,9 +1505,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 					return false, releaseErr
 				}
 			}
-			if err := r.refresh(ctx); err != nil {
-				return false, fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
-			}
+			r.refreshCommitted(ctx)
 			return false, nil
 		}
 	}
@@ -1513,9 +1513,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		if preNoOp, preErr := gateway.ValidateReplicatedSchemaDDL(current, table, sql); preErr != nil {
 			return false, preErr
 		} else if preNoOp {
-			if err := r.refresh(ctx); err != nil {
-				return false, fmt.Errorf("refresh live control directory after schema no-op: %w", err)
-			}
+			r.refreshCommitted(ctx)
 			return true, nil
 		}
 		if dataErr := gateway.ValidateReplicatedSchemaDDLData(ctx, current, r.executor, table, sql); dataErr != nil {
@@ -1592,9 +1590,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			if err := dbjob.Consumed(ctx, token); err != nil {
 				return false, err
 			}
-			if err := r.refresh(ctx); err != nil {
-				return false, fmt.Errorf("refresh live control directory after schema no-op: %w", err)
-			}
+			r.refreshCommitted(ctx)
 			return true, nil
 		}
 	}
@@ -1736,9 +1732,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		return false, fmt.Errorf("construct distributed schema plan: %w", err)
 	}
 	if len(plans) == 0 {
-		if err := r.refresh(ctx); err != nil {
-			return false, fmt.Errorf("refresh live control directory after recovered schema no-op: %w", err)
-		}
+		r.refreshCommitted(ctx)
 		return true, nil
 	}
 	controller, err := gateway.NewSchemaRolloutController(gateway.SchemaRolloutControllerOptions{
@@ -1764,9 +1758,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			return false, err
 		}
 	}
-	if err = r.refresh(ctx); err != nil {
-		return false, fmt.Errorf("refresh live control directory after schema publication: %w", err)
-	}
+	r.refreshCommitted(ctx)
 	return false, nil
 }
 

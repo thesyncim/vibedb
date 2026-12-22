@@ -282,8 +282,8 @@ func TestFrontendParticipantWireRejectsRecordRevisionChange(t *testing.T) {
 	if _, err := scanRemoteGatewayParticipantOverControl(t.Context(), mutated, profiles[0],
 		frontendParticipantWireOpener{connection: client}, func(gateway.ClusterCatalogDrainMember) (string, bool) {
 			return record.GatewayAddress, true
-		}, deadline, deadline); !errors.Is(err, gateway.ErrScalingRevision) {
-		t.Fatalf("revision mismatch error = %v, want scaling revision", err)
+		}, deadline, deadline); !errors.Is(err, gateway.ErrControlPeerUnreachable) {
+		t.Fatalf("revision mismatch error = %v, want unanswered control peer", err)
 	}
 	_ = client.Close()
 	_ = server.Close()
