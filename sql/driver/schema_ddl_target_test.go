@@ -328,6 +328,12 @@ func TestReplicatedSchemaDDLTargetCleansFailedBuildAndRejectsConcurrentApply(t *
 			epoch := applyReplicatedApplySessionOpen(t, claim, base, 2)
 			document := []byte(`{"id":"one","city":"Lisbon"}`)
 			key := testReplicatedApplyKey(t, db, document)
+			other := []byte(`{"id":"two","city":"Porto"}`)
+			write, err := replication.AppendCommand(nil, testReplicatedApplyCommandValue(base, epoch, 3,
+				[]replication.Mutation{{Kind: replication.MutationPut, Key: testReplicatedApplyKey(t, db, other), Value: other}}))
+			if err != nil {
+				t.Fatal(err)
+			}
 			command, err := replication.AppendCommand(nil, testReplicatedApplyCommandValue(base, epoch, 2,
 				[]replication.Mutation{{Kind: replication.MutationPut, Key: key, Value: document}}))
 			if err != nil {
@@ -348,7 +354,7 @@ func TestReplicatedSchemaDDLTargetCleansFailedBuildAndRejectsConcurrentApply(t *
 					cancel()
 					return
 				}
-				if _, err := claim.ApplyNormal(testReplicatedApplyMeta(4), nil); err != nil {
+				if _, err := claim.ApplyNormal(testReplicatedApplyMeta(4), write); err != nil {
 					t.Fatal(err)
 				}
 			}}

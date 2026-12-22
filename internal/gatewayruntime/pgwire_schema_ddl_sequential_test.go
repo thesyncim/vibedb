@@ -1083,7 +1083,7 @@ func (rep *sequentialSchemaReplica) Commit(ctx context.Context, request schemain
 		return nil
 	}
 	if rep.index != 0 {
-		proof, recErr := rep.apply.RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(raw, request.Operation)
+		proof, recErr := rep.apply.RecoverCommittedReplicatedSchemaTarget(raw, request.Operation)
 		if recErr != nil {
 			return fmt.Errorf("recover follower %d prepared target: %w", rep.memberID, recErr)
 		}

@@ -288,11 +288,6 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 	if _, err := apply.AppendReplicatedSchemaTransitionAlias(nil, proof, localAuthority, badSourceCommand, peerIndex); !errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("foreign source identity accepted: %v", err)
 	}
-	nonNeutral := &pb.Entry{Index: &noopIndex, Term: &term, Type: &kind, Data: []byte{1}}
-	if err := rf3SchemaReplayNeutralSuffix(schemaRecoveryWAL{entries: []*pb.Entry{nonNeutral}},
-		request.SourceApplied, noopIndex, request.Operation, request.Group); !errors.Is(err, schemainstall.ErrConflict) {
-		t.Fatalf("non-neutral applied suffix accepted: %v", err)
-	}
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
 
 	err = activator.Commit(t.Context(), install, authorization, installation, "")
@@ -458,9 +453,6 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if _, err := apply.ApplyNormal(raftmodel.ApplyMeta{Index: peerIndex, Term: term, Type: kind}, peer); err != nil {
 		t.Fatal(err)
 	}
-	if err := rf3SchemaReplayNeutralSuffix(log, request.SourceApplied, noopIndex, request.Operation, request.Group); err != nil {
-		t.Fatalf("leader no-op suffix rejected: %v", err)
-	}
 	localAuthority := rf3SchemaTransitionAuthority(install, authorization, authorizationDigest, [32]byte{})
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
 
@@ -529,7 +521,7 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if _, err := replicatedstate.OpenSchemaTransition(alias); err != nil {
 		t.Fatalf("alias builder returned invalid appended command suffix: %v", err)
 	}
-	if err := apply.PersistReplicatedSchemaTransitionAfterEmptySuffix(alias, request.SourceApplied, noopIndex); err != nil {
+	if err := apply.PersistReplicatedSchemaTransition(alias); err != nil {
 		t.Fatalf("persist local alias before crash: %v", err)
 	}
 	persisted, found, err := sqldriver.ObservePersistedReplicatedSchemaTransition(f.paths[0])

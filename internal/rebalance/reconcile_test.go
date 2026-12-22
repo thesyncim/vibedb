@@ -107,7 +107,7 @@ func bindMoveTestPlan(plan *Plan) *Plan {
 			OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
 		Applied: 8, LastTerm: 2, ConfState: plan.learnerConf,
-		ReplicaSetVersion: 6, SnapshotBaseDigest: next.baseDigest,
+		ReplicaSetVersion: 6, SnapshotBaseDigest: next.baseDigest, ContentApplied: 1,
 		// A certified base is a complete, encodable replicated state.
 		LastKind: replicatedstate.RecordNormal, DataChainDigest: [32]byte{0x92},
 		ApplyContractDigest: [32]byte{0x93}, CommitClock: hlc.Timestamp{WallTime: 1},

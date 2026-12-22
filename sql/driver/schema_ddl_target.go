@@ -111,7 +111,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	if err == nil {
 		err = a.checkActivationBaseLocked()
 	}
-	if err == nil && online == nil && a.machine.Applied() != expectedApplied {
+	if err == nil && online == nil && !a.machine.ContentUnchangedSince(expectedApplied) {
 		err = ErrTransactionConflict
 	}
 	var raw []byte
@@ -132,7 +132,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, cut.Close()) }()
-	if online == nil && cut.Fence().Applied != expectedApplied {
+	if online == nil && cut.Fence().Applied < expectedApplied {
 		return result, ErrTransactionConflict
 	}
 	if online != nil {
@@ -269,7 +269,12 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		}
 		return ReplicatedSchemaDDLTarget{Catalog: raw}, err
 	}
-	proof, err := a.CertifyReplicatedSchemaTarget(raw)
+	proof, err := a.certifyReplicatedSchemaTarget(raw, func(
+		_ *database, _ ReplicatedShardStoreIdentity, proof *ReplicatedSchemaTargetProof,
+	) error {
+		proof.SourceApplied = expectedApplied
+		return nil
+	})
 	if err != nil {
 		return result, err
 	}
@@ -278,7 +283,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 	}
 	core.mu.RLock()
 	err = a.checkLocked()
-	if err == nil && (a.machine.Applied() != expectedApplied || proof.SourceApplied != expectedApplied) {
+	if err == nil && !a.machine.ContentUnchangedSince(expectedApplied) {
 		err = ErrTransactionConflict
 	}
 	core.mu.RUnlock()

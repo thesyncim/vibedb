@@ -12,7 +12,7 @@ import (
 // sealed backends can bind SQL; an arbitrary reader is never serving authority.
 type rf3RecoveryLog interface {
 	rf3SchemaWALReader
-	LastIndex() (uint64, error)
+	LogBounds() (last, commit uint64, err error)
 	Snapshot() (*pb.Snapshot, error)
 }
 

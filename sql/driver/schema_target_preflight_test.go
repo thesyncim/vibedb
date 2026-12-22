@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func TestVerifiedSchemaTargetPreparesThousandRowsWithoutRescanning(t *testing.T) {
@@ -121,7 +122,7 @@ func TestPreparedSchemaShadowRecoveryAfterSourceReopen(t *testing.T) {
 }
 
 func TestPreparedSchemaShadowResumeRejectsAdvancedSourceAndChangedCatalog(t *testing.T) {
-	_, _, _, _, claim := schemaDDLJournalFixture(t)
+	_, db, base, _, claim := schemaDDLJournalFixture(t)
 	op := [32]byte{130}
 	shadow, err := claim.BuildReplicatedSchemaDDLShadow(t.Context(), op, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)
 	if err != nil {
@@ -132,7 +133,8 @@ func TestPreparedSchemaShadowResumeRejectsAdvancedSourceAndChangedCatalog(t *tes
 		t.Fatal(err)
 	}
 	defer v.Close()
-	if _, err := v.Prepare(t.Context(), op); err != nil {
+	proof, err := v.Prepare(t.Context(), op)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Close(); err != nil {
@@ -145,6 +147,20 @@ func TestPreparedSchemaShadowResumeRejectsAdvancedSourceAndChangedCatalog(t *tes
 		t.Fatal("zero audit supplied a prepared proof")
 	}
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(4), nil); err != nil {
+		t.Fatal(err)
+	}
+	// An election changes no row, so the prepared target is still current and
+	// keeps the cut it was built from.
+	if got, err := v.ResumePrepared(t.Context(), claim, shadow.Catalog, op); err != nil || got != proof {
+		t.Fatalf("resume after an empty entry = %+v, %v", got, err)
+	}
+	document := []byte(`{"id":"two","city":"Porto"}`)
+	write, err := replication.AppendCommand(nil, testReplicatedApplyCommandValue(base, 2, 3,
+		[]replication.Mutation{{Kind: replication.MutationPut, Key: testReplicatedApplyKey(t, db, document), Value: document}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(5), write); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := v.ResumePrepared(t.Context(), claim, shadow.Catalog, op); !errors.Is(err, ErrTransactionConflict) {
@@ -362,7 +378,7 @@ func TestVerifiedSchemaTargetPublishesCapturedShadowAndReopens(t *testing.T) {
 	}
 }
 
-func TestRecoverPreparedSchemaShadowAfterEmptySuffix(t *testing.T) {
+func TestRecoverCommittedSchemaShadow(t *testing.T) {
 	_, db, base, _, claim := schemaDDLJournalFixture(t)
 	op := [32]byte{128}
 	shadow, err := claim.BuildReplicatedSchemaDDLShadow(t.Context(), op, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)
@@ -391,14 +407,14 @@ func TestRecoverPreparedSchemaShadowAfterEmptySuffix(t *testing.T) {
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(5), nil); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := claim.RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(shadow.Catalog, op)
+	recovered, err := claim.RecoverCommittedReplicatedSchemaTarget(shadow.Catalog, op)
 	if err != nil {
-		t.Fatalf("recover prepared shadow after empty suffix: %v", err)
+		t.Fatalf("recover committed shadow: %v", err)
 	}
 	if recovered != preparedProof {
 		t.Fatalf("recovered proof mismatch: got=%+v want=%+v", recovered, preparedProof)
 	}
-	if _, err := claim.RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(shadow.Catalog, [32]byte{255}); err == nil {
+	if _, err := claim.RecoverCommittedReplicatedSchemaTarget(shadow.Catalog, [32]byte{255}); err == nil {
 		t.Fatal("wrong operation digest recovered prepared shadow")
 	}
 }

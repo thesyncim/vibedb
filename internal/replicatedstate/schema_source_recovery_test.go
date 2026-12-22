@@ -58,6 +58,7 @@ func TestSchemaSourceRecoveryAuthenticatesCommittedCheckpoint(t *testing.T) {
 	transition := testSchemaTransition(f.binding, f.machine.manifestDigest, f.machine.applyContract,
 		sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")), f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
+	transition.SourceApplied = f.machine.state.Applied
 	transition.ToPlacementDigest = sha256.Sum256([]byte("target-placement"))
 	witness, err := f.group.PrepareMembershipTransition([]durable.NamedTable{
 		{Name: systemTableName, Table: f.system.Table}, {Name: "docs", Table: target},
@@ -137,6 +138,7 @@ func TestSchemaSourceRecoveryAuthenticatesBoundEmptyNormalSuffix(t *testing.T) {
 	transition := testSchemaTransition(f.binding, f.machine.manifestDigest, f.machine.applyContract,
 		sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")), f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
+	transition.SourceApplied = f.machine.state.Applied
 	transition.ToPlacementDigest = sha256.Sum256([]byte("target-placement"))
 	witness, err := f.group.PrepareMembershipTransition([]durable.NamedTable{
 		{Name: systemTableName, Table: f.system.Table}, {Name: "docs", Table: target},
@@ -166,7 +168,7 @@ func TestSchemaSourceRecoveryAuthenticatesBoundEmptyNormalSuffix(t *testing.T) {
 	}
 	options := f.machineOptions
 	options.SchemaSourceRecovery = &SchemaSourceRecoveryProof{
-		Command: command, Membership: witness, SourceApplied: 1, PreCommandApplied: 3,
+		Command: command, Membership: witness, SourceApplied: 1,
 		CommittedCommand:    committedCommand,
 		AuthorizationDigest: transition.AuthorizationDigest, CatalogCASDigest: transition.CatalogCASDigest,
 	}
@@ -194,14 +196,11 @@ func TestSchemaSourceRecoveryAuthenticatesBoundEmptyNormalSuffix(t *testing.T) {
 	if _, err := open(rejected); err == nil || errors.Is(err, ErrSchemaSourceNotCommitted) {
 		t.Fatalf("semantically foreign committed command accepted: %v", err)
 	}
-	for _, preCommandApplied := range []uint64{0, 2, 4} {
-		bad := *options.SchemaSourceRecovery
-		bad.PreCommandApplied = preCommandApplied
-		rejected := options
-		rejected.SchemaSourceRecovery = &bad
-		if _, err := open(rejected); err == nil || errors.Is(err, ErrSchemaSourceNotCommitted) {
-			t.Fatalf("pre-command applied %d accepted: %v", preCommandApplied, err)
-		}
+	bad := *options.SchemaSourceRecovery
+	bad.SourceApplied = 4
+	rejected.SchemaSourceRecovery = &bad
+	if _, err := open(rejected); err == nil || errors.Is(err, ErrSchemaSourceNotCommitted) {
+		t.Fatalf("a cut at the transition itself was accepted: %v", err)
 	}
 }
 
@@ -223,6 +222,7 @@ func TestSchemaSourceRecoveryAuthenticatesLegacyReplicaLocalCommand(t *testing.T
 	transition := testSchemaTransition(f.binding, f.machine.manifestDigest, f.machine.applyContract,
 		sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")), f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
+	transition.SourceApplied = f.machine.state.Applied
 	transition.ToPlacementDigest = sha256.Sum256([]byte("target-placement"))
 	witness, err := f.group.PrepareMembershipTransition([]durable.NamedTable{
 		{Name: systemTableName, Table: f.system.Table}, {Name: "docs", Table: target},

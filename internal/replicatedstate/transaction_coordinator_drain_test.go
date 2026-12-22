@@ -41,6 +41,7 @@ func schemaTransitionCommand(t *testing.T, fixture relationBundleFixture) []byte
 	transition := testSchemaTransition(fixture.binding, machine.manifestDigest, machine.applyContract,
 		proof.ManifestDigest, contract, machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = machine.state.RelationPlacementDigest
+	transition.SourceApplied = machine.state.Applied
 	transition.ToPlacementDigest = proof.PlacementDigest
 	encoded, err := AppendSchemaTransition(nil, transition)
 	if err != nil {

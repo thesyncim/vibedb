@@ -598,6 +598,7 @@ func testSourceState(plan *Plan) replicatedstate.State {
 		DataChainDigest:     sha256.Sum256([]byte("data-chain")),
 		ApplyContractDigest: sha256.Sum256([]byte("apply-contract")),
 		SnapshotBaseDigest:  sha256.Sum256([]byte("base")),
+		ContentApplied:      41,
 		ConfState:           &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
 		CommitClock:         hlc.Timestamp{WallTime: 1_798_000_000_000_000_000, Logical: 1},
 	}

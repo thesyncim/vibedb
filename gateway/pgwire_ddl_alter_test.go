@@ -590,7 +590,7 @@ func startLiveRF3AlterShardGroup(
 			rep.base, rep.applyID = base, applyID
 			var openOpts []sqldriver.ReplicatedOpenOptions
 			if tr, trFound, trErr := sqldriver.ObservePersistedReplicatedSchemaTransition(rep.vdbPath); trErr == nil && trFound {
-				if idx, idxErr := sqldriver.ObservePersistedReplicatedSchemaCommittedApplied(rep.vdbPath, tr.Bytes()); idxErr == nil && idx != 0 {
+				if _, idx, idxErr := sqldriver.ObservePersistedReplicatedSchemaCut(rep.vdbPath, tr.Bytes()); idxErr == nil && idx != 0 {
 					if entries, entErr := rep.wal.Entries(idx, idx+1, 64<<20); entErr == nil && len(entries) == 1 && len(entries[0].Data) > 0 {
 						if _, cmdBytes, splitErr := raftmodel.SplitEntryData(entries[0].GetData()); splitErr == nil && len(cmdBytes) > 0 {
 							openOpts = []sqldriver.ReplicatedOpenOptions{{SchemaCommittedTransition: string(cmdBytes)}}
@@ -1622,11 +1622,7 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 				if aliasErr != nil {
 					return fmt.Errorf("append alias %s/%d (sourceApplied=%d committedIndex=%d): %w", g.shard, rep.memberID, proofs[m].SourceApplied, committedIndex, aliasErr)
 				}
-				if committedIndex > proofs[m].SourceApplied+1 {
-					if pErr := rep.apply.PersistReplicatedSchemaTransitionAfterEmptySuffix(aliasCmd, proofs[m].SourceApplied, committedIndex-1); pErr != nil {
-						return fmt.Errorf("persist alias empty-suffix %s/%d: %w", g.shard, rep.memberID, pErr)
-					}
-				} else if pErr := rep.apply.PersistReplicatedSchemaTransition(aliasCmd); pErr != nil {
+				if pErr := rep.apply.PersistReplicatedSchemaTransition(aliasCmd); pErr != nil {
 					return fmt.Errorf("persist alias %s/%d: %w", g.shard, rep.memberID, pErr)
 				}
 				localCmd = aliasCmd

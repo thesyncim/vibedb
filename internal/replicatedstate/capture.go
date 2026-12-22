@@ -156,6 +156,8 @@ type FinishingTransitionCapture interface {
 	Finish(State, func(key, value []byte) error) error
 }
 
+// FinishTransitionCapture ends capture at the current publication. Entries
+// applied after expectedApplied are accepted only if none could change a row.
 func (m *Machine) FinishTransitionCapture(capture FinishingTransitionCapture, expectedApplied uint64) error {
 	if m == nil || capture == nil || expectedApplied == 0 {
 		return ErrTransitionCapture
@@ -165,7 +167,7 @@ func (m *Machine) FinishTransitionCapture(capture FinishingTransitionCapture, ex
 	if err := m.checkUsable(); err != nil {
 		return err
 	}
-	if m.capture != capture || m.state.Applied != expectedApplied || capture.Target() != m.captureTarget {
+	if m.capture != capture || !m.contentUnchangedSinceLocked(expectedApplied) || capture.Target() != m.captureTarget {
 		return ErrTransitionCapture
 	}
 	return m.finishTransitionCaptureLocked(capture)

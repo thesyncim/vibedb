@@ -19,15 +19,15 @@ import (
 
 const (
 	stateCodecFormat                  = uint16(2)
-	stateHeaderBytes                  = 416
-	stateTransactionHeaderBytes       = 456
-	stateRequestLedgerHeaderBytes     = 496
-	stateExecutionPinHeaderBytes      = 520
-	stateRelationPlacementHeaderBytes = 552
-	stateFenceHeaderBytes             = 616
-	stateRefusalHeaderBytes           = 664
-	stateExecutionSessionHeaderBytes  = 672
-	stateReclaimFloorHeaderBytes      = 680
+	stateHeaderBytes                  = 424
+	stateTransactionHeaderBytes       = 464
+	stateRequestLedgerHeaderBytes     = 504
+	stateExecutionPinHeaderBytes      = 528
+	stateRelationPlacementHeaderBytes = 560
+	stateFenceHeaderBytes             = 624
+	stateRefusalHeaderBytes           = 672
+	stateExecutionSessionHeaderBytes  = 680
+	stateReclaimFloorHeaderBytes      = 688
 	recordChecksumLen                 = sha256.Size
 )
 
@@ -144,6 +144,13 @@ type State struct {
 	// never exceeds the commit clock's wall by more than one, and outlives
 	// every control: zero means nothing was reclaimed yet.
 	TransactionReclaimFloor int64
+	// ContentApplied is the index of the last entry that could have changed a
+	// relation row or the schema. An image of the group taken at or after it
+	// still describes the group. It depends on the log alone, never on what a
+	// row holds: an entry counts by its kind and the fence and route gate it
+	// met (entryStagesRows), whatever its result. Snapshots carry it, and a
+	// split child or a restored group starts at its own image's index.
+	ContentApplied uint64
 }
 
 // AppendState appends one strict binary State envelope. On error dst is
@@ -268,45 +275,46 @@ func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
 	}
 	binary.LittleEndian.PutUint64(frame[400:408], uint64(state.CommitClock.WallTime))
 	binary.LittleEndian.PutUint32(frame[408:412], uint32(state.CommitClock.Logical))
+	binary.LittleEndian.PutUint64(frame[416:424], state.ContentApplied)
 	if headerBytes >= stateTransactionHeaderBytes {
-		binary.LittleEndian.PutUint64(frame[416:424], state.TransactionControlCount)
-		binary.LittleEndian.PutUint64(frame[424:432], state.ActiveTransactionCount)
-		binary.LittleEndian.PutUint64(frame[432:440], state.TransactionPayloadRows)
-		binary.LittleEndian.PutUint64(frame[440:448], state.TransactionIntentRows)
-		binary.LittleEndian.PutUint64(frame[448:456], state.TransactionResidentBytes)
+		binary.LittleEndian.PutUint64(frame[424:432], state.TransactionControlCount)
+		binary.LittleEndian.PutUint64(frame[432:440], state.ActiveTransactionCount)
+		binary.LittleEndian.PutUint64(frame[440:448], state.TransactionPayloadRows)
+		binary.LittleEndian.PutUint64(frame[448:456], state.TransactionIntentRows)
+		binary.LittleEndian.PutUint64(frame[456:464], state.TransactionResidentBytes)
 	}
 	if headerBytes >= stateRequestLedgerHeaderBytes {
-		binary.LittleEndian.PutUint64(frame[456:464], state.RequestLedgerRows)
-		binary.LittleEndian.PutUint64(frame[464:472], state.RequestLedgerResidentBytes)
-		binary.LittleEndian.PutUint64(frame[472:480], state.RequestLedgerReservedBytes)
-		binary.LittleEndian.PutUint64(frame[480:488], state.RequestLedgerAckRows)
-		binary.LittleEndian.PutUint64(frame[488:496], state.RequestLedgerAckBytes)
+		binary.LittleEndian.PutUint64(frame[464:472], state.RequestLedgerRows)
+		binary.LittleEndian.PutUint64(frame[472:480], state.RequestLedgerResidentBytes)
+		binary.LittleEndian.PutUint64(frame[480:488], state.RequestLedgerReservedBytes)
+		binary.LittleEndian.PutUint64(frame[488:496], state.RequestLedgerAckRows)
+		binary.LittleEndian.PutUint64(frame[496:504], state.RequestLedgerAckBytes)
 	}
 	if headerBytes >= stateExecutionPinHeaderBytes {
-		binary.LittleEndian.PutUint64(frame[496:504], state.ExecutionPinRecordCount)
-		binary.LittleEndian.PutUint64(frame[504:512], state.ActiveExecutionPinCount)
-		binary.LittleEndian.PutUint64(frame[512:520], state.ExecutionPinResidentBytes)
+		binary.LittleEndian.PutUint64(frame[504:512], state.ExecutionPinRecordCount)
+		binary.LittleEndian.PutUint64(frame[512:520], state.ActiveExecutionPinCount)
+		binary.LittleEndian.PutUint64(frame[520:528], state.ExecutionPinResidentBytes)
 	}
 	if headerBytes >= stateRelationPlacementHeaderBytes {
-		copy(frame[520:552], state.RelationPlacementDigest[:])
+		copy(frame[528:560], state.RelationPlacementDigest[:])
 	}
 	if headerBytes >= stateFenceHeaderBytes {
-		copy(frame[552:584], state.FenceOriginDigest[:])
-		binary.LittleEndian.PutUint64(frame[584:592], state.FenceApplied)
-		binary.LittleEndian.PutUint64(frame[592:600], state.HistoricalFenceCount)
-		binary.LittleEndian.PutUint64(frame[600:608], state.HistoricalFenceSlots)
-		binary.LittleEndian.PutUint64(frame[608:616], state.UnfencedSessionSlots)
+		copy(frame[560:592], state.FenceOriginDigest[:])
+		binary.LittleEndian.PutUint64(frame[592:600], state.FenceApplied)
+		binary.LittleEndian.PutUint64(frame[600:608], state.HistoricalFenceCount)
+		binary.LittleEndian.PutUint64(frame[608:616], state.HistoricalFenceSlots)
+		binary.LittleEndian.PutUint64(frame[616:624], state.UnfencedSessionSlots)
 	}
 	if headerBytes >= stateRefusalHeaderBytes {
-		binary.LittleEndian.PutUint64(frame[616:624], state.TransitionRefusal.Applied)
-		binary.LittleEndian.PutUint64(frame[624:632], uint64(state.TransitionRefusal.Reason))
-		copy(frame[632:664], state.TransitionRefusal.Digest[:])
+		binary.LittleEndian.PutUint64(frame[624:632], state.TransitionRefusal.Applied)
+		binary.LittleEndian.PutUint64(frame[632:640], uint64(state.TransitionRefusal.Reason))
+		copy(frame[640:672], state.TransitionRefusal.Digest[:])
 	}
 	if headerBytes >= stateExecutionSessionHeaderBytes {
-		binary.LittleEndian.PutUint64(frame[664:672], state.ExecutionSessionLapseCount)
+		binary.LittleEndian.PutUint64(frame[672:680], state.ExecutionSessionLapseCount)
 	}
 	if headerBytes == stateReclaimFloorHeaderBytes {
-		binary.LittleEndian.PutUint64(frame[672:680], uint64(state.TransactionReclaimFloor))
+		binary.LittleEndian.PutUint64(frame[680:688], uint64(state.TransactionReclaimFloor))
 	}
 	cursor := headerBytes
 	cursor += copy(frame[cursor:], state.Binding.Distribution)
@@ -391,70 +399,71 @@ func OpenState(src []byte) (State, error) {
 	if !zeroBytes(src[412:416]) {
 		return State{}, fmt.Errorf("%w: commit clock", ErrStateCorrupt)
 	}
+	state.ContentApplied = binary.LittleEndian.Uint64(src[416:424])
 	if headerBytes >= stateTransactionHeaderBytes {
-		state.TransactionControlCount = binary.LittleEndian.Uint64(src[416:424])
-		state.ActiveTransactionCount = binary.LittleEndian.Uint64(src[424:432])
-		state.TransactionPayloadRows = binary.LittleEndian.Uint64(src[432:440])
-		state.TransactionIntentRows = binary.LittleEndian.Uint64(src[440:448])
-		state.TransactionResidentBytes = binary.LittleEndian.Uint64(src[448:456])
+		state.TransactionControlCount = binary.LittleEndian.Uint64(src[424:432])
+		state.ActiveTransactionCount = binary.LittleEndian.Uint64(src[432:440])
+		state.TransactionPayloadRows = binary.LittleEndian.Uint64(src[440:448])
+		state.TransactionIntentRows = binary.LittleEndian.Uint64(src[448:456])
+		state.TransactionResidentBytes = binary.LittleEndian.Uint64(src[456:464])
 		if headerBytes == stateTransactionHeaderBytes && !stateHasTransactions(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty transaction extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes >= stateRequestLedgerHeaderBytes {
-		state.RequestLedgerRows = binary.LittleEndian.Uint64(src[456:464])
-		state.RequestLedgerResidentBytes = binary.LittleEndian.Uint64(src[464:472])
-		state.RequestLedgerReservedBytes = binary.LittleEndian.Uint64(src[472:480])
-		state.RequestLedgerAckRows = binary.LittleEndian.Uint64(src[480:488])
-		state.RequestLedgerAckBytes = binary.LittleEndian.Uint64(src[488:496])
+		state.RequestLedgerRows = binary.LittleEndian.Uint64(src[464:472])
+		state.RequestLedgerResidentBytes = binary.LittleEndian.Uint64(src[472:480])
+		state.RequestLedgerReservedBytes = binary.LittleEndian.Uint64(src[480:488])
+		state.RequestLedgerAckRows = binary.LittleEndian.Uint64(src[488:496])
+		state.RequestLedgerAckBytes = binary.LittleEndian.Uint64(src[496:504])
 		if headerBytes == stateRequestLedgerHeaderBytes && !stateHasRequestLedger(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty request-ledger extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes >= stateExecutionPinHeaderBytes {
-		state.ExecutionPinRecordCount = binary.LittleEndian.Uint64(src[496:504])
-		state.ActiveExecutionPinCount = binary.LittleEndian.Uint64(src[504:512])
-		state.ExecutionPinResidentBytes = binary.LittleEndian.Uint64(src[512:520])
+		state.ExecutionPinRecordCount = binary.LittleEndian.Uint64(src[504:512])
+		state.ActiveExecutionPinCount = binary.LittleEndian.Uint64(src[512:520])
+		state.ExecutionPinResidentBytes = binary.LittleEndian.Uint64(src[520:528])
 		if headerBytes == stateExecutionPinHeaderBytes && !stateHasExecutionPins(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty execution-pin extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes >= stateRelationPlacementHeaderBytes {
-		copy(state.RelationPlacementDigest[:], src[520:552])
+		copy(state.RelationPlacementDigest[:], src[528:560])
 		if headerBytes == stateRelationPlacementHeaderBytes && !stateHasRelationPlacement(state) {
 			return State{}, fmt.Errorf("%w: empty relation placement extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes >= stateFenceHeaderBytes {
-		copy(state.FenceOriginDigest[:], src[552:584])
-		state.FenceApplied = binary.LittleEndian.Uint64(src[584:592])
-		state.HistoricalFenceCount = binary.LittleEndian.Uint64(src[592:600])
-		state.HistoricalFenceSlots = binary.LittleEndian.Uint64(src[600:608])
-		state.UnfencedSessionSlots = binary.LittleEndian.Uint64(src[608:616])
+		copy(state.FenceOriginDigest[:], src[560:592])
+		state.FenceApplied = binary.LittleEndian.Uint64(src[592:600])
+		state.HistoricalFenceCount = binary.LittleEndian.Uint64(src[600:608])
+		state.HistoricalFenceSlots = binary.LittleEndian.Uint64(src[608:616])
+		state.UnfencedSessionSlots = binary.LittleEndian.Uint64(src[616:624])
 		if headerBytes == stateFenceHeaderBytes && !stateHasFence(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty fence extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes >= stateRefusalHeaderBytes {
-		state.TransitionRefusal.Applied = binary.LittleEndian.Uint64(src[616:624])
-		reason := binary.LittleEndian.Uint64(src[624:632])
+		state.TransitionRefusal.Applied = binary.LittleEndian.Uint64(src[624:632])
+		reason := binary.LittleEndian.Uint64(src[632:640])
 		if reason > uint64(maxTransitionRefusalReason) {
 			return State{}, fmt.Errorf("%w: transition refusal reason", ErrStateCorrupt)
 		}
 		state.TransitionRefusal.Reason = TransitionRefusalReason(reason)
-		copy(state.TransitionRefusal.Digest[:], src[632:664])
+		copy(state.TransitionRefusal.Digest[:], src[640:672])
 		if headerBytes == stateRefusalHeaderBytes && !stateHasTransitionRefusal(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty refusal extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes >= stateExecutionSessionHeaderBytes {
-		state.ExecutionSessionLapseCount = binary.LittleEndian.Uint64(src[664:672])
+		state.ExecutionSessionLapseCount = binary.LittleEndian.Uint64(src[672:680])
 		if headerBytes == stateExecutionSessionHeaderBytes && state.ExecutionSessionLapseCount == 0 {
 			return State{}, fmt.Errorf("%w: noncanonical empty execution-session extension", ErrStateCorrupt)
 		}
 	}
 	if headerBytes == stateReclaimFloorHeaderBytes {
-		state.TransactionReclaimFloor = int64(binary.LittleEndian.Uint64(src[672:680]))
+		state.TransactionReclaimFloor = int64(binary.LittleEndian.Uint64(src[680:688]))
 		if state.TransactionReclaimFloor <= 0 {
 			return State{}, fmt.Errorf("%w: noncanonical reclaim floor extension", ErrStateCorrupt)
 		}
@@ -508,6 +517,7 @@ func validateStateStructure(state State) error {
 		state.ReplicaSetVersion == math.MaxUint64 || state.SessionCount > state.Applied-1 ||
 		state.SessionSlotCount > state.Applied-1 ||
 		state.SessionEpochHighWater > state.Applied ||
+		state.ContentApplied == 0 || state.ContentApplied > state.Applied ||
 		state.AuthorityBindingCount > state.Applied-1 ||
 		state.SessionCount > MaxRetainedSessions ||
 		state.AuthorityBindingCount > 2*MaxRetainedSessions ||
@@ -706,6 +716,7 @@ func equalState(left, right State) bool {
 		left.TransitionRefusal == right.TransitionRefusal &&
 		left.CommitClock == right.CommitClock &&
 		left.TransactionReclaimFloor == right.TransactionReclaimFloor &&
+		left.ContentApplied == right.ContentApplied &&
 		raftmodel.EqualConfState(left.ConfState, right.ConfState)
 }
 

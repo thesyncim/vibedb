@@ -36,9 +36,9 @@ const (
 	// activation that would authorize a coordinate jump was retired or
 	// replaced ahead of the transition.
 	TransitionRefusedCaptureAuthority
-	// TransitionRefusedPlacement: a data entry moved the relation placement
-	// accumulators a schema transition was prepared against.
-	TransitionRefusedPlacement
+	// TransitionRefusedContent: an entry after the image a schema transition
+	// was prepared from could have changed a row or the schema.
+	TransitionRefusedContent
 	// TransitionRefusedManifest: a metadata-only manifest step was prepared
 	// against a manifest that has since moved, or declares a result this
 	// replica does not derive (an index that already exists or is absent).
@@ -177,6 +177,7 @@ func (m *Machine) ownershipTransitionBinding(transition OwnershipTransitionView)
 // The relation manifest and apply contract are fixed for this Machine
 // instance: only an applied schema transition changes them, and that latches
 // the instance until the exact target is activated. A mismatch is divergence.
+// Every refusal is decided from the log, never from what a row holds.
 func (m *Machine) schemaTransitionOutcome(transition SchemaTransitionView) (TransitionRefusalReason, error) {
 	from, current := transition.From, m.binding
 	if from.ClusterID != current.ClusterID || from.ClusterIncarnation != current.ClusterIncarnation ||
@@ -195,8 +196,16 @@ func (m *Machine) schemaTransitionOutcome(transition SchemaTransitionView) (Tran
 	if transition.FromManifest != m.manifestDigest || transition.FromApplyContract != m.applyContract {
 		return TransitionRefusedNone, fmt.Errorf("%w: source manifest or apply contract", ErrSchemaTransition)
 	}
+	if m.state.ContentApplied > transition.SourceApplied || transition.SourceApplied > m.state.Applied {
+		return TransitionRefusedContent, fmt.Errorf("%w: prepared at %d, content changed at %d, applied %d",
+			ErrSchemaTransition, transition.SourceApplied, m.state.ContentApplied, m.state.Applied)
+	}
+	// The source still is the prepared image, so every replica that agrees
+	// with the log derives the placement it was prepared against. Refusing
+	// here would leave this replica alone on the old schema.
 	if transition.FromPlacementDigest != m.state.RelationPlacementDigest {
-		return TransitionRefusedPlacement, fmt.Errorf("%w: relation placement", ErrSchemaTransition)
+		return TransitionRefusedNone, fmt.Errorf("%w: schema change prepared at entry %d: %w",
+			ErrSchemaTransition, transition.SourceApplied, ErrReplicaDiverged)
 	}
 	// Every active transaction control still has waves to apply here, sealed
 	// with the source coordinates: a prepared participant's release, or a

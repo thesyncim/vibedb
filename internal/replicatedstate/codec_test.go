@@ -27,7 +27,7 @@ func codecState() State {
 		LastEntryDigest: bootstrap, DataChainDigest: dataChain,
 		ApplyContractDigest: contract,
 		ConfState:           &pb.ConfState{Voters: []uint64{1}}, ReplicaSetVersion: 1,
-		BootstrapDigest: bootstrap, SnapshotBaseDigest: bootstrap,
+		BootstrapDigest: bootstrap, SnapshotBaseDigest: bootstrap, ContentApplied: 1,
 	}
 }
 
@@ -37,7 +37,7 @@ func TestStateRoundTripGoldenAndStrictness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantDigest = "1904c6a6ac56d7a89aaaa32e798af676da61ed35f77b24b07a127c809c54e0d8"
+	const wantDigest = "ccd633820b7a5201728720f97124e97760b045294794173807284f0fe9c0122c"
 	gotDigest := sha256.Sum256(encoded)
 	if hex.EncodeToString(gotDigest[:]) != wantDigest {
 		t.Fatalf("state golden digest = %x, want %s", gotDigest, wantDigest)

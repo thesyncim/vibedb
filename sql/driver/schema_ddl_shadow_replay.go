@@ -23,7 +23,11 @@ import (
 // safe after a crash between those commits and cursor publication. Otherwise
 // the fixed before witness must match, or the build fails without touching the
 // source. Source serving locks are not held during target I/O.
-func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, operation [32]byte, maxEntries int) (result ReplicatedSchemaDDLShadow, resultErr error) {
+func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, operation [32]byte, maxEntries int) (ReplicatedSchemaDDLShadow, error) {
+	return a.replaySchemaDDLShadowThrough(ctx, operation, maxEntries, ^uint64(0))
+}
+
+func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, operation [32]byte, maxEntries int, through uint64) (result ReplicatedSchemaDDLShadow, resultErr error) {
 	if operation == [32]byte{} || maxEntries < 1 || maxEntries > 1024 {
 		return result, ErrReplicatedSchemaDDLConflict
 	}
@@ -178,7 +182,7 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 		}
 	}
 	var workspace schemachange.CaptureWorkspace
-	for n := 0; n < maxEntries && record.Shadow.Cursor.Publication.Applied < d.Head.Publication.Applied; n++ {
+	for n := 0; n < maxEntries && record.Shadow.Cursor.Publication.Applied < min(through, d.Head.Publication.Applied); n++ {
 		entry, found, err := a.ReadReplicatedSchemaCapture(ctx, operation, record.Shadow.Cursor, &workspace)
 		if err != nil || !found || entry.Abort != schemachange.NotAborted {
 			return result, errors.Join(err, ErrReplicatedSchemaDDLConflict)
@@ -246,7 +250,7 @@ func (a *ReplicatedApply) FinalizeReplicatedSchemaDDLShadow(
 		return result, ErrReplicatedSchemaDDLConflict
 	}
 	for {
-		shadow, err := a.ReplayReplicatedSchemaDDLShadow(ctx, operation, 1024)
+		shadow, err := a.replaySchemaDDLShadowThrough(ctx, operation, 1024, expectedApplied)
 		if err != nil {
 			return result, err
 		}

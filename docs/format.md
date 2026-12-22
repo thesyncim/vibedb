@@ -644,8 +644,8 @@ install accept only active records.
 | Lapse, key `00 02` followed by big-endian deadline in commit-clock nanoseconds and session digest | The little-endian epoch must match an execution session with no pin. |
 | Execution session without a lapse row | Exactly one pin names its digest and epoch. A pin naming an existing session at that epoch must name a held session. |
 
-A nonzero lapse count extends the state header to 672 bytes and occupies
-bytes 664–672 as a little-endian u64. Execution-pin commands require the
+A nonzero lapse count extends the state header to 680 bytes and occupies
+bytes 672–680 as a little-endian u64. Execution-pin commands require the
 execution-session class. Class codes 3, 4 and 7 are permanently retired.
 
 ### Route gates and snapshot totals

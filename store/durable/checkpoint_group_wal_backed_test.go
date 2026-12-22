@@ -1124,14 +1124,8 @@ func TestCheckpointGroupWALBackedUnsupportedOpsAndOpenValidation(t *testing.T) {
 	if err := group.FinalizeMembershipTransition(witness, auth, 1, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
 		t.Fatalf("FinalizeMembershipTransition = %v, want ErrCheckpointMembershipTransition", err)
 	}
-	if err := group.FinalizeMembershipTransitionAfterEmptySuffix(witness, auth, 1, 3, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
-		t.Fatalf("FinalizeMembershipTransitionAfterEmptySuffix = %v, want ErrCheckpointMembershipTransition", err)
-	}
 	if err := group.ObserveCommittedSourceMembershipTransition(witness, auth, 1, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
 		t.Fatalf("ObserveCommittedSourceMembershipTransition = %v, want ErrCheckpointMembershipTransition", err)
-	}
-	if err := group.ObserveCommittedSourceMembershipTransitionAfterEmptySuffix(witness, auth, 1, 3, auth); !errors.Is(err, ErrCheckpointMembershipTransition) {
-		t.Fatalf("ObserveCommittedSourceMembershipTransitionAfterEmptySuffix = %v, want ErrCheckpointMembershipTransition", err)
 	}
 	if _, err := group.CaptureExactRootVectorResult(filepath.Join(dir, "other.roots"), RootVectorCut{}); !errors.Is(err, ErrCheckpointGroupSequence) {
 		t.Fatalf("CaptureExactRootVectorResult = %v, want ErrCheckpointGroupSequence", err)

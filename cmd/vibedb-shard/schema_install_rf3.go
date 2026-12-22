@@ -217,10 +217,9 @@ func (a *rf3SchemaActivator) BuildSchema(ctx context.Context, request schemainst
 	if err := settlePriorRF3SchemaGeneration(ctx, state); err != nil {
 		return target, err
 	}
-	// The coordinator operation is the durable schema lineage. Every replica
-	// may have a different source cut and therefore a different BuildRequest
-	// digest, but all captures must remain attached to the one rollout identity
-	// that later authorizes prepare, activation, recovery, and reclamation.
+	// The coordinator operation is the durable schema lineage. Captures stay
+	// attached to the one rollout identity that later authorizes prepare,
+	// activation, recovery, and reclamation.
 	return state.apply.BuildJournaledReplicatedSchemaDDLTarget(ctx, request.Operation, request.SourceApplied, sql)
 }
 
@@ -362,26 +361,26 @@ func (a *rf3SchemaActivator) ResumeSchemaBuild(ctx context.Context, operation [3
 			return request, "", target, false, schemainstall.ErrConflict
 		}
 	} else {
-		currentApplied := state.apply.Applied()
+		current := state.apply.ContentApplied()
 		_, staged, stageErr := sqldriver.ObservePreparedReplicatedSchemaTarget(
 			state.path, record.Target.Catalog, operation,
 		)
 		if stageErr != nil {
 			return request, "", target, false, stageErr
 		}
-		if currentApplied > record.SourceApplied && !staged {
+		if current > record.SourceApplied && !staged {
 			if !currentPublished {
 				if err := settlePriorRF3SchemaGeneration(ctx, state); err != nil {
 					return request, "", target, false, err
 				}
 			}
 			rebased, rebaseErr := state.apply.BuildJournaledReplicatedSchemaDDLTarget(
-				ctx, operation, currentApplied, record.SQL,
+				ctx, operation, current, record.SQL,
 			)
 			if rebaseErr != nil {
 				return request, "", target, false, rebaseErr
 			}
-			record.SourceApplied, record.Target = currentApplied, rebased
+			record.SourceApplied, record.Target = current, rebased
 		}
 	}
 	request = schemainstall.BuildRequest{
@@ -518,7 +517,7 @@ func (a *rf3SchemaActivator) Stage(
 		return [32]byte{}, err
 	}
 	if !built {
-		applied = state.apply.Applied()
+		applied = state.apply.ContentApplied()
 	}
 	verified, err := state.apply.PreflightReplicatedSchemaTarget(ctx, raw, applied)
 	if err != nil {
@@ -601,12 +600,29 @@ func (a *rf3SchemaActivator) ObserveActive(
 		serving.Command.RelationManifestDigest == request.ToRelationManifestDigest, nil
 }
 
+const (
+	schemaReproposeFirst = 250 * time.Millisecond
+	schemaReproposeMax   = 8 * time.Second
+)
+
+// waitRF3SchemaCommit waits until the group commits this change. A copy that
+// entered the log queue can still be lost: by a leader change, a leadership
+// transfer or a full queue, and every other member may have been refused as a
+// follower. So the leader proposes the change again, at once in a term it has
+// not proposed in and then ever more slowly, until one copy commits. Further
+// copies change nothing: the new schema refuses them. first is the status
+// under which the caller already proposed.
 func waitRF3SchemaCommit(
 	ctx context.Context, owners rf3SchemaOwner, group raftmember.GroupKey, command []byte,
-	alias func() (bool, error),
+	alias func() (bool, error), first raftmember.RuntimeStatus,
 ) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
+	term, pause := uint64(0), schemaReproposeFirst
+	if first.LeaderID == first.MemberID {
+		term = first.Term
+	}
+	next := time.Now().Add(pause)
 	for {
 		committed, err := owners.ObserveSchemaTransition(ctx, group, command)
 		if err == nil && committed {
@@ -620,6 +636,18 @@ func waitRF3SchemaCommit(
 		}
 		if err != nil && !errors.Is(err, raftservice.ErrServingFence) {
 			return err
+		}
+		// Errors here are left to the next observation: a change that committed
+		// since the last one fences the group.
+		serving, err := owners.Probe(ctx, group)
+		if status := serving.Status; err == nil && status.LeaderID != 0 && status.LeaderID == status.MemberID {
+			if status.Term != term {
+				term, pause, next = status.Term, schemaReproposeFirst, time.Time{}
+			}
+			if now := time.Now(); !now.Before(next) {
+				_ = owners.ProposeSchemaTransition(ctx, serving.Fence(), command)
+				next, pause = now.Add(pause), min(2*pause, schemaReproposeMax)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -677,8 +705,6 @@ func (a *rf3SchemaActivator) activate(
 	if predecessor {
 		published = false
 	}
-	var preparedApplied, preCommandApplied uint64
-	var emptySuffix bool
 	if published {
 		command, err = rf3SchemaActivationCommand(request, authorization, transition, true, nil)
 		if err != nil {
@@ -696,39 +722,29 @@ func (a *rf3SchemaActivator) activate(
 		}
 		for attempt := 0; attempt < 2; attempt++ {
 			var adopted []byte
-			var adoptedIndex uint64
+			var adoptedIndex, applied uint64
 			if !found {
-				var built bool
-				var sourceErr error
-				preparedApplied, built, sourceErr = state.apply.ReplicatedSchemaDDLSourceApplied(raw)
+				cut, built, sourceErr := state.apply.ReplicatedSchemaDDLSourceApplied(raw)
 				if sourceErr != nil || !built {
 					return errors.Join(sourceErr, schemainstall.ErrConflict)
 				}
-				preCommandApplied = state.apply.Applied()
+				applied = state.apply.Applied()
 				// Every member proposes its own transition, but Raft may apply a
 				// peer's before this member persists one. That committed
 				// transition is what this member's machine executed, so adopt it
-				// at its own index instead of rejecting it as foreign suffix.
-				committedIndex, committed, hasCommitted, scanErr := rf3SchemaCommittedTransition(
-					state.wal, preparedApplied, preCommandApplied, request, authorization)
+				// at its own index.
+				index, committed, hasCommitted, scanErr := rf3SchemaCommittedTransition(
+					state.wal, cut, applied, request, authorization)
 				if scanErr != nil {
 					return scanErr
 				}
 				if hasCommitted {
-					preCommandApplied = committedIndex - 1
-					adopted = committed
-					adoptedIndex = committedIndex
-				}
-				emptySuffix = preCommandApplied > preparedApplied
-				if emptySuffix {
-					if err := rf3SchemaReplayNeutralSuffix(state.wal, preparedApplied, preCommandApplied, request.Operation, request.Group); err != nil {
-						return err
-					}
+					adopted, adoptedIndex = committed, index
 				}
 			}
 			command, err = rf3SchemaActivationCommand(request, authorization, persisted, found, func() ([]byte, error) {
 				if adopted != nil {
-					proof, recoverErr := state.apply.RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(
+					proof, recoverErr := state.apply.RecoverCommittedReplicatedSchemaTarget(
 						raw, request.Operation,
 					)
 					if recoverErr != nil || validateRF3SchemaTarget(request, proof.Catalog, proof.ApplyContract) != nil {
@@ -743,14 +759,8 @@ func (a *rf3SchemaActivator) activate(
 				}
 				var proof sqldriver.ReplicatedSchemaTargetProof
 				var recoverErr error
-				if state.verified != nil && emptySuffix {
-					proof, recoverErr = state.verified.ResumePreparedAfterEmptySuffix(
-						ctx, state.apply, raw, request.Operation, preCommandApplied,
-					)
-				} else if state.verified != nil {
+				if state.verified != nil {
 					proof, recoverErr = state.verified.ResumePrepared(ctx, state.apply, raw, request.Operation)
-				} else if emptySuffix {
-					proof, recoverErr = state.apply.RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(raw, request.Operation)
 				} else {
 					proof, recoverErr = state.apply.RecoverPreparedReplicatedSchemaTarget(raw, request.Operation)
 				}
@@ -762,41 +772,20 @@ func (a *rf3SchemaActivator) activate(
 					return nil, casErr
 				}
 				authority := rf3SchemaTransitionAuthority(request, authorization, authorizationDigest, cas)
-				var fresh []byte
-				var appendErr error
-				if emptySuffix {
-					fresh, appendErr = state.apply.AppendReplicatedSchemaTransitionAfterEmptySuffix(
-						nil, proof, authority, preCommandApplied,
-					)
-				} else {
-					fresh, appendErr = state.apply.AppendReplicatedSchemaTransition(nil, proof, authority)
-				}
-				if appendErr != nil {
-					return nil, appendErr
-				}
-				return fresh, nil
+				return state.apply.AppendReplicatedSchemaTransition(nil, proof, authority)
 			})
 			if err != nil {
-				// Parallel Commit() across replicas can apply a peer's committed
-				// schema transition (or a neutral Raft entry) after preCommandApplied
-				// was sampled above, causing exact-cut recovery to fail. Re-scan
-				// once against the advanced applied index so we adopt the peer's
-				// committed transition instead of failing with a false conflict.
-				if attempt == 0 && !found && adopted == nil && state.apply.Applied() > preCommandApplied {
+				// A peer's proposal of this change can apply after the scan above
+				// and leave nothing to propose. Scan once more to adopt it.
+				if attempt == 0 && !found && adopted == nil && state.apply.Applied() > applied {
 					continue
 				}
 				return fmt.Errorf("schema activation recover command: %w", err)
 			}
 			if !found {
-				if emptySuffix {
-					err = state.apply.PersistReplicatedSchemaTransitionAfterEmptySuffix(
-						command, preparedApplied, preCommandApplied,
-					)
-				} else {
-					err = state.apply.PersistReplicatedSchemaTransition(command)
-				}
+				err = state.apply.PersistReplicatedSchemaTransition(command)
 				if err != nil {
-					if attempt == 0 && adopted == nil && state.apply.Applied() > preCommandApplied {
+					if attempt == 0 && adopted == nil && state.apply.Applied() > applied {
 						continue
 					}
 					return fmt.Errorf("schema activation persist command: %w", err)

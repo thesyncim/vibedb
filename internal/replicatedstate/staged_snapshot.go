@@ -233,6 +233,7 @@ func prepareStagedSnapshot(
 		// so a delayed command cannot create a fresh child-local session.
 		SessionEpochHighWater: cut.Applied,
 		CommitClock:           cut.CommitClock,
+		ContentApplied:        cut.Applied,
 	}
 	if err := validateState(state); err != nil {
 		return nil, errors.Join(

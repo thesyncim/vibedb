@@ -439,6 +439,7 @@ func TestAsOfFloorResetsAtRestartSnapshotInstallAndTransitions(t *testing.T) {
 			sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")),
 			machine.state.ReplicaSetVersion)
 		transition.FromPlacementDigest = machine.state.RelationPlacementDigest
+		transition.SourceApplied = machine.state.Applied
 		encoded, err := AppendSchemaTransition(nil, transition)
 		if err != nil {
 			t.Fatal(err)

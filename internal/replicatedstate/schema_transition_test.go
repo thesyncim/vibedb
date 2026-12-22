@@ -17,17 +17,17 @@ func testSchemaTransition(
 ) SchemaTransition {
 	return SchemaTransition{
 		From: from, ToSchemaGeneration: from.SchemaGeneration + 1,
-		ExpectedReplicaSetVersion: replicaSetVersion,
-		MembershipSequence:        7,
-		MembershipSource:          sha256.Sum256([]byte("membership-source")),
-		MembershipTarget:          sha256.Sum256([]byte("membership-target")),
-		FromManifest:              fromManifest,
-		FromApplyContract:         fromContract,
-		ToManifest:                toManifest,
-		ToApplyContract:           toContract,
-		RequestDigest:             sha256.Sum256([]byte("rollout-request")),
-		AuthorizationDigest:       sha256.Sum256([]byte("rollout-authorization")),
-		CatalogCASDigest:          sha256.Sum256([]byte("catalog-old-to-new-cas")),
+		ExpectedReplicaSetVersion: replicaSetVersion, SourceApplied: replicaSetVersion,
+		MembershipSequence:  7,
+		MembershipSource:    sha256.Sum256([]byte("membership-source")),
+		MembershipTarget:    sha256.Sum256([]byte("membership-target")),
+		FromManifest:        fromManifest,
+		FromApplyContract:   fromContract,
+		ToManifest:          toManifest,
+		ToApplyContract:     toContract,
+		RequestDigest:       sha256.Sum256([]byte("rollout-request")),
+		AuthorizationDigest: sha256.Sum256([]byte("rollout-authorization")),
+		CatalogCASDigest:    sha256.Sum256([]byte("catalog-old-to-new-cas")),
 	}
 }
 

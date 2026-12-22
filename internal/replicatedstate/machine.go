@@ -2332,6 +2332,28 @@ func clonePublication(p raftmodel.Publication) raftmodel.Publication {
 	return p
 }
 
+// ContentUnchangedSince reports that the machine has applied cut and that no
+// entry after it could have changed a row or the schema, so an image taken at
+// cut still describes this machine. See State.ContentApplied.
+func (m *Machine) ContentUnchangedSince(cut uint64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.contentUnchangedSinceLocked(cut)
+}
+
+func (m *Machine) contentUnchangedSinceLocked(cut uint64) bool {
+	return cut != 0 && m.state.ContentApplied <= cut && cut <= m.state.Applied
+}
+
+// ContentApplied is the first index at which the machine's current rows and
+// schema were complete. Replicas that applied the same log agree on it, so an
+// image each of them builds at this index is built at the same cut.
+func (m *Machine) ContentApplied() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.state.ContentApplied
+}
+
 // Applied implements raftmodel.StateMachine.
 func (m *Machine) Applied() uint64 {
 	m.mu.RLock()
@@ -2419,9 +2441,11 @@ func (m *Machine) ObserveSchemaTransition(command []byte) (uint64, bool, error) 
 		return 0, false, fmt.Errorf("%w: %v", ErrApplyPoisoned, poison)
 	}
 	state := m.state
-	if !m.schemaTransitioned && state.TransitionRefusal.Digest == TransitionCommandDigest(command) {
+	if !m.schemaTransitioned && state.TransitionRefusal.Digest == TransitionCommandDigest(command) &&
+		state.Binding != schemaTransitionBinding(transition) {
 		// The exact command reached the log and was refused at apply: the
-		// source bundle is unchanged and this command can never commit.
+		// source bundle is unchanged and this command can never commit. A
+		// target that already made the change refuses further copies too.
 		return state.Applied, false, fmt.Errorf("%w: schema transition at %d",
 			ErrTransitionRefused, state.TransitionRefusal.Applied)
 	}
@@ -2448,7 +2472,7 @@ func (m *Machine) ObserveSchemaTransitionAlias(local, committed []byte) (uint64,
 	localTransition, localErr := OpenSchemaTransition(local)
 	committedTransition, committedErr := OpenSchemaTransition(committed)
 	if localErr != nil || committedErr != nil ||
-		!schemaTransitionEqualExceptCatalogCAS(localTransition, committedTransition) {
+		!localTransition.SameChange(committedTransition) {
 		return 0, false, errors.Join(localErr, committedErr, ErrSchemaTransition)
 	}
 	applied, observed, err := m.ObserveSchemaTransition(committed)

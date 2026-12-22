@@ -67,6 +67,18 @@ substitute another node's directory.
    No test yet drives this step against a node that cannot be reached
    (see [Limitations](#limitations)), so rehearse it before you rely on it.
 
+### A replica's rows differ from its group's
+
+A schema change compares each replica's global indexes with the ones the
+change was prepared from. A replica that applied the same log but holds
+other entries stops with `this replica's rows differ from its group's`,
+and stops again at every restart, because it reads the same change. The
+other replicas change their schema and keep serving. The check covers
+global indexes only, so passing it does not prove that a replica is intact.
+
+Keep the node stopped and its disk intact for the report, then replace it
+as for [an untrusted disk](#the-disk-is-lost-or-untrusted).
+
 ### A majority is permanently lost
 
 [Restore a certified backup](backup-restore.md) into fresh identities.

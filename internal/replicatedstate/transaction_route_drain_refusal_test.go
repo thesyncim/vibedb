@@ -76,6 +76,7 @@ func TestTransactionSchemaTransitionRefusedOverPreparedParticipant(t *testing.T)
 		sha256.Sum256([]byte("drain-target-manifest")), sha256.Sum256([]byte("drain-target-contract")),
 		machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = machine.state.RelationPlacementDigest
+	transition.SourceApplied = machine.state.Applied
 	encoded, err := AppendSchemaTransition(nil, transition)
 	if err != nil {
 		t.Fatal(err)
@@ -89,6 +90,16 @@ func TestTransactionSchemaTransitionRefusedOverPreparedParticipant(t *testing.T)
 			machine.state.LastKind, machine.state.TransitionRefusal)
 	}
 	participant.finish(t, id, distributedtxn.ReplicatedApplyReleaseTarget, 7)
+	// The release changed rows, so the change built before it is refused and
+	// one built after it applies.
+	if _, err := machine.ApplyNormal(normalMeta(participant.index()), encoded); err != nil {
+		t.Fatal(err)
+	}
+	requireContentRefusal(t, machine)
+	transition.SourceApplied = machine.ContentApplied()
+	if encoded, err = AppendSchemaTransition(nil, transition); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := machine.ApplyNormal(normalMeta(participant.index()), encoded); err != nil ||
 		machine.state.LastKind != RecordSchema {
 		t.Fatalf("schema transition after the release = %v, last kind %d", err, machine.state.LastKind)

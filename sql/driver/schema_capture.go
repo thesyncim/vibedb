@@ -198,7 +198,7 @@ func (a *ReplicatedApply) FinishReplicatedSchemaCapture(ctx context.Context, ope
 		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
 	}
 	d, err := a.schemaCapture.Descriptor()
-	if err != nil || d.Config.Operation != operation || d.Abort != schemachange.NotAborted || d.Head.Publication.Applied != expectedApplied {
+	if err != nil || d.Config.Operation != operation || d.Abort != schemachange.NotAborted || d.Head.Publication.Applied < expectedApplied {
 		return schemachange.CaptureDescriptor{}, errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
 	if d.SealDigest != [32]byte{} {

@@ -53,7 +53,7 @@ func transitionedFixture(t *testing.T) machineFixture {
 // A leader elected while a member's source is fenced but not yet replaced
 // commits an empty entry. The source must defer it without any state change,
 // so the activated target applies it at the same index.
-func TestSchemaFencedSourceDefersOnlyNextCommandFreeEntry(t *testing.T) {
+func TestSchemaFencedSourceDefersOnlyHarmlessNextEntry(t *testing.T) {
 	fixture := transitionedFixture(t)
 	machine := fixture.machine
 	before := machine.Published()
@@ -88,6 +88,20 @@ func TestSchemaFencedSourceDefersOnlyNextCommandFreeEntry(t *testing.T) {
 		t.Fatalf("batch deferral = %d, %+v, %v, witness %x", applied, publication, err, witnesses[0])
 	}
 	assertUnchanged("batch deferral")
+	// Another copy of the applied transition waits for the target as well.
+	again := testSchemaTransition(fixture.binding, [32]byte{1}, [32]byte{2}, [32]byte{3}, [32]byte{4}, 1)
+	copied, err := AppendSchemaTransition(nil, again)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := machine.ApplyNormal(noop, copied); !errors.Is(err, raftmodel.ErrApplyDeferred) {
+		t.Fatalf("second transition = %v, want deferral", err)
+	}
+	if applied, _, err := machine.ApplyNormalBatch([]raftmodel.NormalApply{{Meta: noop, Data: copied}}, witnesses); applied != 0 ||
+		!errors.Is(err, raftmodel.ErrApplyDeferred) {
+		t.Fatalf("second transition in a batch = %d, %v, want deferral", applied, err)
+	}
+	assertUnchanged("second transition deferral")
 	if allocs := testing.AllocsPerRun(100, func() {
 		_, _ = machine.ApplyNormal(noop, nil)
 	}); allocs != 0 {

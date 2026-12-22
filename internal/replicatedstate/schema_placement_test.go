@@ -2,6 +2,7 @@ package replicatedstate
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -69,6 +70,7 @@ func TestSchemaTransitionPreservesCertifiedBaseLocalGlobalPlacement(t *testing.T
 	transition := testSchemaTransition(fixture.binding, fixture.machine.manifestDigest, fixture.machine.applyContract,
 		proof.ManifestDigest, contract, fixture.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = fixture.machine.state.RelationPlacementDigest
+	transition.SourceApplied = fixture.machine.state.Applied
 	transition.ToPlacementDigest = proof.PlacementDigest
 	if transition.FromPlacementDigest == ([32]byte{}) || transition.FromPlacementDigest == transition.ToPlacementDigest {
 		t.Fatal("global placement commitment did not bind schema generation")
@@ -79,8 +81,8 @@ func TestSchemaTransitionPreservesCertifiedBaseLocalGlobalPlacement(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.machine.AdmitCommand(wrong); err == nil {
-		t.Fatal("foreign source placement admitted")
+	if err := fixture.machine.AdmitCommand(wrong); !errors.Is(err, ErrReplicaDiverged) {
+		t.Fatalf("a source with other rows = %v, want ErrReplicaDiverged", err)
 	}
 	encoded, err := AppendSchemaTransition(nil, transition)
 	if err != nil {

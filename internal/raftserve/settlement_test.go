@@ -615,7 +615,7 @@ func TestRegistrySettlementAcceptsAuthenticatedSchemaControlEntry(t *testing.T) 
 		OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
 	command, err := replicatedstate.AppendSchemaTransition(nil, replicatedstate.SchemaTransition{
-		From: binding, ToSchemaGeneration: 2, ExpectedReplicaSetVersion: 1, MembershipSequence: 1,
+		From: binding, ToSchemaGeneration: 2, ExpectedReplicaSetVersion: 1, SourceApplied: 1, MembershipSequence: 1,
 		MembershipSource: one(1), MembershipTarget: one(2), FromManifest: one(3), FromApplyContract: one(4),
 		ToManifest: one(5), ToApplyContract: one(6), RequestDigest: one(7), AuthorizationDigest: one(8),
 		CatalogCASDigest: one(9),
