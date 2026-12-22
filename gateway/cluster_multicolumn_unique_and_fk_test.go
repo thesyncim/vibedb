@@ -882,6 +882,24 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 	if _, _, err := schemaDDLPlanIndexes(withFKSnap, "messages", `DROP INDEX uq_ab ON messages`); !errors.Is(err, sqldriver.ErrDependentObjects) {
 		t.Fatalf("DROP INDEX uq_ab with referencing FK err = %v, want ErrDependentObjects (2BP01)", err)
 	}
+	if _, err := ValidateReplicatedSchemaDDL(withFKSnap, "messages", `TRUNCATE messages CASCADE`); !errors.Is(err, sqldriver.ErrDependentObjects) {
+		t.Fatalf("TRUNCATE of a referenced table: %v, want ErrDependentObjects", err)
+	}
+	if _, err := ValidateReplicatedSchemaDDL(withFKSnap, "child_fk", `TRUNCATE child_fk`); err != nil {
+		t.Fatalf("TRUNCATE of the referencing table: %v", err)
+	}
+	if err := checkReferencedTable(withFKSnap, "messages", true); !errors.Is(err, sqldriver.ErrDependentObjects) {
+		t.Fatalf("DROP TABLE of a referenced table: %v, want ErrDependentObjects", err)
+	}
+	if err := checkReferencedTablesExist(withFKSnap, "child_fk"); err != nil {
+		t.Fatal(err)
+	}
+	// noParent places no table, as a catalog whose parent was dropped while the
+	// child was being created.
+	noParent := &Snapshot{replicatedTables: withFKSnap.replicatedTables, replicatedTableDeclarations: withFKSnap.replicatedTableDeclarations}
+	if err := checkReferencedTablesExist(noParent, "child_fk"); !errors.Is(err, sqldriver.ErrTableNotFound) {
+		t.Fatalf("child of a dropped parent = %v, want ErrTableNotFound", err)
+	}
 }
 
 // newLiveRF3ForeignKeyCluster starts a parent table on two shards and three

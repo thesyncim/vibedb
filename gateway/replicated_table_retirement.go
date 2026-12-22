@@ -280,6 +280,11 @@ func (authority *ReplicatedCatalogAuthority) RetireProvisionedTable(
 	if !found {
 		return sqldriver.ErrTableNotFound
 	}
+	// The publish below is conditional on this generation, so no foreign key
+	// to the table can appear after the check.
+	if err := checkReferencedTable(current, table, true); err != nil {
+		return err
+	}
 	type observation struct {
 		route   ReplicatedRoute
 		applied uint64

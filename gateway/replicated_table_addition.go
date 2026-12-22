@@ -389,6 +389,9 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	if next == current {
 		return nil
 	}
+	if err := checkAddedReferences(next, addition); err != nil {
+		return err
+	}
 	authorized, err := authority.authorizedContext(ctx)
 	if err != nil {
 		return err
@@ -482,6 +485,11 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 		if !promotion || len(additions) < 2 {
 			return err
 		}
+		if next != current {
+			if err := checkAddedReferences(next, additions...); err != nil {
+				return err
+			}
+		}
 		seen := make(map[distribution.DistributionName]struct{}, len(additions))
 		for _, addition := range additions {
 			if retained, checkErr := BuildReplicatedTableAddition(current, addition); checkErr != nil || retained != current {
@@ -551,6 +559,17 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 		}
 		if _, exists := current.Placement(base.Table); !exists {
 			return ErrReplicatedCatalogConflict
+		}
+	}
+	return nil
+}
+
+func checkAddedReferences(next *Snapshot, additions ...*Snapshot) error {
+	for _, addition := range additions {
+		for _, declaration := range addition.ReplicatedTableDeclarations() {
+			if err := checkReferencedTablesExist(next, declaration.Table); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

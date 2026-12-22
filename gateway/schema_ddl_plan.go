@@ -384,6 +384,9 @@ func ResolveReplicatedSchemaDDLTable(current *Snapshot, sql string) (string, err
 	case sqlast.KindCreateIndex:
 		return tree.CreateIndex.Table, nil
 	case sqlast.KindTruncate:
+		if err := checkSingleTruncateTarget(sql, tree.Truncate); err != nil {
+			return "", err
+		}
 		return tree.Truncate.Table, nil
 	case sqlast.KindDropIndex:
 		if tree.DropIndex.HasTable {
@@ -2075,6 +2078,9 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 	case sqlast.KindTruncate:
 		if tree.Truncate.Table != table {
 			return nil, false, ErrSchemaRollout
+		}
+		if err := checkReferencedTable(current, table, false); err != nil {
+			return nil, false, err
 		}
 	default:
 		return nil, false, ErrSchemaRollout
