@@ -282,7 +282,7 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 				return nil, true, ErrReplicatedRoute
 			}
 			result := reply.SQL
-			if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
+			if !result.Kind.AnswersRead() {
 				return nil, true, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {

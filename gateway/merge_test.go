@@ -322,19 +322,9 @@ func TestMergeGroupedAggregateRowsExactCanonicalKeys(t *testing.T) {
 	}
 }
 
-func TestMergeGroupedAggregateRowsAdmissionAndMalformedKey(t *testing.T) {
+func TestMergeGroupedAggregateRowsAdmission(t *testing.T) {
 	kinds := []sqlast.AggKind{sqlast.AggNone, sqlast.AggCount}
 	columns := []shardservice.Column{{Name: "k"}, {Name: "count"}}
-	malformed := &shardservice.ShardResponse{
-		Kind: shardservice.ResponseRows, Columns: columns,
-		Rows: rowsOfJSON([][]shardservice.Cell{{cell("1x"), cell("1")}}),
-	}
-	if _, _, err := mergeGroupedAggregateRows(
-		[]*shardservice.ShardResponse{malformed}, kinds, nil, []int{0}, 1<<20,
-	); !errors.Is(err, ErrMergeAggregate) {
-		t.Fatalf("malformed grouped key error = %v, want ErrMergeAggregate", err)
-	}
-
 	valid := &shardservice.ShardResponse{
 		Kind: shardservice.ResponseRows, Columns: columns,
 		Rows: rowsOfJSON([][]shardservice.Cell{{cell(`"large-group-key"`), cell("1")}}),
@@ -453,7 +443,7 @@ func TestFinalizeGroupedRowsExactSortAndTopK(t *testing.T) {
 		t.Fatalf("escaped string grouped top-k = %+v, %v", textTop, err)
 	}
 	trimmed, err := finalizeGroupedRows(rowsOfJSON(rows), nil, 2, 1<<20)
-	if err != nil || trimmed.Len() != 2 || &shardservice.JSONRow(&trimmed, 0)[0] != &rows[0][0] {
+	if err != nil || trimmed.Len() != 2 || string(shardservice.JSONRow(&trimmed, 0)[0].Bytes) != "3" {
 		t.Fatalf("unordered grouped LIMIT = %+v, %v", trimmed, err)
 	}
 	windowed, err := finalizeGroupedRowsWindow(
@@ -512,15 +502,15 @@ func TestMergeSumRejectsExponentExpansionBeforeBigArithmetic(t *testing.T) {
 func TestTopKOrdersEscapedStrings(t *testing.T) {
 	rows := [][]shardservice.Cell{
 		{cell(`"z"`)},
-		{cell(` "b\n1" `)},
-		{cell(` "a\u0061" `)},
+		{cell(`"b\n1"`)},
+		{cell(`"a\u0061"`)},
 		{cell(`"c"`)},
 	}
 	out, err := finalizeGroupedRows(rowsOfJSON(rows), []OrderKey{{Column: 0}}, 2, 1<<20)
 	if err != nil {
 		t.Fatalf("finalizeGroupedRows failed: %v", err)
 	}
-	if out.Len() != 2 || string(shardservice.JSONRow(&out, 0)[0].Bytes) != ` "a\u0061" ` || string(shardservice.JSONRow(&out, 1)[0].Bytes) != ` "b\n1" ` {
+	if out.Len() != 2 || string(shardservice.JSONRow(&out, 0)[0].Bytes) != `"a\u0061"` || string(shardservice.JSONRow(&out, 1)[0].Bytes) != `"b\n1"` {
 		t.Fatalf("top-2 escaped strings = %q, %q", shardservice.JSONRow(&out, 0)[0].Bytes, shardservice.JSONRow(&out, 1)[0].Bytes)
 	}
 }

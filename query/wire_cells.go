@@ -97,6 +97,18 @@ func CompareCells(a, b *Cell) int {
 		if a.flag&b.flag&cellInteger != 0 {
 			return cmp.Compare(int64(a.word), int64(b.word))
 		}
+		if (a.flag|b.flag)&cellNumberRaw == 0 {
+			// Rounding to float64 keeps the order of numbers, so only equal
+			// floats need the exact spellings.
+			x, _ := a.Float64()
+			y, _ := b.Float64()
+			if x != y {
+				return cmp.Compare(x, y)
+			}
+		}
+		if a.raw != nil && b.raw != nil {
+			return compareNumberBytes(a.raw, b.raw)
+		}
 	case TypeString:
 		return strings.Compare(a.text, b.text)
 	case TypeJSON:

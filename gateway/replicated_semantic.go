@@ -432,7 +432,7 @@ func semanticReplyFromWireInto(
 	}
 	result, err := shardservice.DecodeReplicatedSQLResponseInto(response.Value, decodeWS)
 	if err != nil ||
-		(result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError) {
+		!result.Kind.AnswersRead() {
 		return nil, ErrReplicatedRoute
 	}
 	reply.SQL = result

@@ -90,7 +90,7 @@ func startLiveRF3BenchCluster(
 		}
 		specs = append(specs, spec)
 		descriptors = append(descriptors, shard.descriptor)
-		profiles = append(profiles, shard.profile)
+		profiles = []ReplicatedTableProfile{shard.profile}
 	}
 	defer pprof.SetGoroutineLabels(context.Background())
 	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels("side", "gateway")))

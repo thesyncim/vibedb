@@ -70,7 +70,7 @@ func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
 			case 0:
 				col1Cell = shardservice.Cell{Null: true}
 			case 1:
-				col1Cell = shardservice.Cell{Bytes: []byte{}}
+				col1Cell = shardservice.Cell{Bytes: []byte(`""`)}
 			default:
 				col1Cell = shardservice.Cell{Bytes: []byte(fmt.Sprintf(`%d`, batchIdx*1000+r))}
 			}

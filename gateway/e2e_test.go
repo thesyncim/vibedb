@@ -68,14 +68,14 @@ func (t *mutationImageTamperTransport) Do(
 	if err != nil || req == nil || !req.MutationImageCapture || response == nil {
 		return response, err
 	}
-	for i := range response.Rows.Len() {
-		if response.Rows.Columns() != 3 || shardservice.JSONRow(&response.Rows, i)[2].Null {
+	for _, record := range response.Records {
+		if len(record) != 3 || record[2].Null {
 			continue
 		}
-		before := shardservice.JSONRow(&response.Rows, i)[2].Bytes
+		before := record[2].Bytes
 		after := bytes.Replace(before, []byte(`"n":778`), []byte(`"n":779`), 1)
 		if !bytes.Equal(before, after) {
-			shardservice.JSONRow(&response.Rows, i)[2].Bytes = after
+			record[2].Bytes = after
 			t.tampered = true
 		}
 	}

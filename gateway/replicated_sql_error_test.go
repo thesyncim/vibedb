@@ -1,0 +1,116 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/shardservice"
+)
+
+// requireNoSQLCursors fails if a shard still holds a cursor.
+func requireNoSQLCursors(t *testing.T, h *liveRF3MultiShardHarness) {
+	t.Helper()
+	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
+		for _, server := range g.servers {
+			if n := server.SQLCursorCount(); n != 0 {
+				t.Fatalf("shard %s kept %d cursors", g.shard, n)
+			}
+		}
+	}
+}
+
+// A statement that fails after its first rows left the gateway reports the
+// shard's own error, and one canceled between pages reports the cancellation.
+// Neither leaves a cursor on a shard, and the rows already read stay intact.
+func TestReplicatedSQLStreamFailsAfterRows(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	seedCursorRows(t, h, 600)
+	savedPage, savedBatch := shardPageBytes, sqlStreamBatchRows
+	shardPageBytes, sqlStreamBatchRows = 512, 10
+	t.Cleanup(func() { shardPageBytes, sqlStreamBatchRows = savedPage, savedBatch })
+	for _, tc := range []struct {
+		name, sql string
+		cancel    bool
+	}{
+		{"error", `SELECT id, 1 / (CASE WHEN id = 'c-0599' THEN 0 ELSE 1 END) FROM messages ORDER BY id`, false},
+		{"cancel", `SELECT id, n FROM messages ORDER BY id`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx, err := serviceauthz.WithAuthority(ctx, h.userAuth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := h.executor.Query(withSQLStreamRequest(ctx), Query{SQL: tc.sql, Class: ClassBatch})
+			if err != nil || res.stream == nil {
+				t.Fatalf("open: %+v, %v", res, err)
+			}
+			rows := 0
+			for {
+				batch, ok, nextErr := res.stream.NextBatch()
+				if nextErr != nil {
+					err = nextErr
+					break
+				}
+				if !ok {
+					break
+				}
+				for batch.Next() {
+					rows++
+				}
+				if tc.cancel {
+					cancel()
+				}
+			}
+			_ = res.stream.Close()
+			if rows == 0 || rows >= 600 {
+				t.Fatalf("read %d rows before the failure", rows)
+			}
+			var coded interface{ SQLState() string }
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled stream = %v", err)
+				}
+			} else if !errors.As(err, &coded) || coded.SQLState() != "22012" {
+				t.Fatalf("failed stream = %v, want 22012", err)
+			}
+			requireNoSQLCursors(t, h)
+		})
+	}
+}
+
+// corruptReply flips one bit in the rows of every SQL reply.
+type corruptReply struct{ ReplicatedRoundTripper }
+
+func (c corruptReply) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, request *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	response, err := c.ReplicatedRoundTripper.DoReplicated(ctx, endpoint, request)
+	if err == nil && response.Kind == shardservice.ReplicatedQueryResult && len(response.Value) > 60 {
+		response.Value[len(response.Value)/2] ^= 1
+	}
+	return response, err
+}
+
+// A reply whose rows were damaged on the way is refused as a whole.
+func TestReplicatedSQLRefusesCorruptReply(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	seedCursorRows(t, h, 100)
+	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replicated, err := NewReplicatedExecutor(corruptReply{h.replicated.client}, 3, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicated}, h.holder, Options{})
+	res, err := exec.Query(ctx, Query{SQL: "SELECT id, v FROM messages", Class: ClassBatch})
+	if err == nil {
+		t.Fatalf("a corrupt reply returned %d rows", res.Rows.Len())
+	}
+	t.Log(err)
+	requireNoSQLCursors(t, h)
+}

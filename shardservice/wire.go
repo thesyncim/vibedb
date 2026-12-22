@@ -1075,6 +1075,12 @@ func (k ResponseKind) String() string {
 }
 
 // valid reports whether k names a real response member.
+// AnswersRead reports whether a reply of kind k answers a read-only request:
+// rows, records, or the error that stopped it.
+func (k ResponseKind) AnswersRead() bool {
+	return k == ResponseRows || k == ResponseRecords || k == ResponseError
+}
+
 func (k ResponseKind) valid() bool { return k >= ResponseRows && k <= ResponseRecords }
 
 // ErrorKind is the closed set of typed failures a shard reports in an error

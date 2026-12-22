@@ -1,8 +1,6 @@
 package shardservice
 
 import (
-	"runtime"
-
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -17,8 +15,7 @@ func rowsOfJSON(cells [][]Cell) colwire.Rows {
 			if !text.Null {
 				var err error
 				if row[i], err = query.ParseJSONCell(text.Bytes); err != nil {
-					_, f, l, _ := runtime.Caller(1)
-					println("BADJSON", f, l, string(text.Bytes))
+					panic(err)
 				}
 			}
 		}

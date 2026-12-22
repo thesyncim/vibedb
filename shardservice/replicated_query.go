@@ -1343,7 +1343,7 @@ func takeColumns(take func(int) bool, columns []Column) bool {
 }
 
 func replicatedSemanticSQLResultValid(response *ShardResponse) bool {
-	return (response != nil && (response.Kind == ResponseRows || response.Kind == ResponseRecords || response.Kind == ResponseError)) &&
+	return response != nil && response.Kind.AnswersRead() &&
 		replicatedSQLResponseFits(response, MaxReplicatedSQLResultBytes)
 }
 

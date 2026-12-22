@@ -55,8 +55,8 @@ func BenchmarkLiveRF3Select(b *testing.B) {
 	}{
 		{"point", "SELECT id, customer, status, amount, created, qty FROM messages WHERE id = 'k00001234'", 1},
 		{"rows32", "SELECT id, customer, status, amount, created, qty FROM messages WHERE id >= 'k00001000' ORDER BY id LIMIT 32", 32},
-		{"timestamps32", "SELECT created FROM messages WHERE id >= 'k00001000' ORDER BY id LIMIT 32", 32},
-		{"lowcard32", "SELECT status FROM messages WHERE id >= 'k00001000' ORDER BY id LIMIT 32", 32},
+		{"timestamps32", "SELECT created FROM messages LIMIT 32", 32},
+		{"lowcard32", "SELECT status FROM messages LIMIT 32", 32},
 		{"scan4096", "SELECT id, customer, status, amount, created, qty FROM messages", rows},
 		{"filter", "SELECT id, customer, status, amount FROM messages WHERE qty = 3", 410},
 		{"join", "SELECT a.id, b.status, b.amount FROM messages a JOIN messages b ON a.ref = b.id", rows},

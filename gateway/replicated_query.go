@@ -243,7 +243,7 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 		return nil, ErrSQLCursorLost
 	}
 	result := reply.SQL
-	if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
+	if !result.Kind.AnswersRead() {
 		return nil, ErrReplicatedRoute
 	}
 	return result, nil
@@ -413,7 +413,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 				return nil, ErrReplicatedRoute
 			}
 			result := reply.SQL
-			if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
+			if !result.Kind.AnswersRead() {
 				return nil, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {

@@ -1,8 +1,6 @@
 package gateway
 
 import (
-	"runtime"
-
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -12,8 +10,7 @@ func rowsOfJSON(cells [][]shardservice.Cell) colwire.Rows {
 	var rows colwire.Rows
 	for _, row := range cells {
 		if err := appendSpelledRow(&rows, row); err != nil {
-			_, f, l, _ := runtime.Caller(1)
-			println("BADJSON", f, l)
+			panic(err)
 		}
 	}
 	return rows

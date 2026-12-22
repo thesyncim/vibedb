@@ -314,7 +314,7 @@ func fillSemanticReplyFromExecutedResponse(dst *ReplicatedReply, response *Repli
 	// in-process semantic call while its read lease still owns the frame, then
 	// restore the transport-neutral typed reply shape.
 	result, err := DecodeReplicatedSQLResponse(response.Value)
-	if err != nil || result.Kind != ResponseRows && result.Kind != ResponseError {
+	if err != nil || !result.Kind.AnswersRead() {
 		return ErrReplicatedWire
 	}
 	dst.Response.Value = nil

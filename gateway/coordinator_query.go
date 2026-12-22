@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -35,20 +34,9 @@ const (
 	// Table.Put (which rebuilds its chunk on every insert) to bulk
 	// store.Builder once a table has enough rows to amortize compaction.
 	coordinatorBuilderThreshold = 32
-
-	// coordinatorMaxArenaPrealloc caps the initial output JSON arena pre-sizing
-	// when a large Result has row-size skew or cursor-level HAVING/LIMIT pruning.
-	coordinatorMaxArenaPrealloc = 4 << 20
 )
 
 var coordinatorIndexEntryBytes = uint64(reflect.TypeFor[vibejson.IndexEntry]().Size())
-
-var coordinatorCellEndPool = sync.Pool{
-	New: func() any {
-		s := make([]int, 0, 256)
-		return &s
-	},
-}
 
 // coordinatorPhysicalTables follows resolved relation kinds, including nested
 // predicates and set TABLE leaves. CTE names are never mistaken for base tables.

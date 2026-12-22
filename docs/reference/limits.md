@@ -364,7 +364,7 @@ the combined 50,000-row allowance if all rows are returned.
 | Serving replicas / manifest groups / execution lanes | 3 / 4,096 / 8 (power of two, 1–64) | invariant / hard / default |
 | Node-log segment / max wave | 24 MiB / 17 MiB + 16 B (the largest proposal plus 1 MiB) | default |
 | RF3 native conns / handshakes / frame pool / timeout | 512 / 64 / 112 MiB (max 1 GiB) / 15 s (max 5 min) | default / hard |
-| RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB / 8 MiB / 100,000 / 40 MiB | hard |
+| RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB on the wire and 8 MiB before encoding / 8 MiB / 100,000 / 40 MiB | hard |
 | RF3 pending reads per lane: items / bytes | 64 / 64 MiB | hard |
 | RF3 native point-read charge | 826 B at admission (the 314 B response frame and 512 B of fixed inline decode scratch); once the row is located and before it is copied, 2 × its value bytes + 16,382 B of allocator rounding (a missing row or empty value adds nothing) | invariant |
 | RF3 batch point-read charge | 826 B + 2 × the fixed result header (4 B count, the found bitmap, 4 B per point) + 16,382 B at admission; before each value is copied, its bytes once for the response frame plus any result-buffer growth it forces (at most twice the larger of the old capacity and the new length, + 8,191 B). The request's result ceiling is a bound, never a charge | invariant |
