@@ -198,6 +198,7 @@ func (c *conn) execInsertTemp(
 		before := tbl.rows
 		defer func() {
 			if !published {
+				before.unique = nil // it followed the rows being undone
 				tbl.rows = before
 			}
 		}()

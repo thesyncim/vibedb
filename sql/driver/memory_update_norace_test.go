@@ -81,3 +81,46 @@ func TestMemoryVariableWidthSweepZeroAlloc(t *testing.T) {
 		}
 	}
 }
+
+// A one-row UPDATE of a unique column checks the directory and moves its
+// entry without allocating.
+func TestMemoryUniqueUpdateZeroAlloc(t *testing.T) {
+	s := NewMemorySession()
+	defer s.Close()
+	ctx := t.Context()
+	memoryViewExec(t, s, "CREATE TABLE sweep(id INTEGER PRIMARY KEY,score INTEGER UNIQUE)")
+	var id, score int64
+	args := []any{&id, &score}
+	insert, err := s.Prepare(ctx, "INSERT INTO sweep(id,score) VALUES (?,?)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insert.Close()
+	for id = range 256 {
+		score = id
+		if _, err := insert.Exec(ctx, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update, err := s.Prepare(ctx, "UPDATE sweep SET score=? WHERE id=?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Close()
+	args[0], args[1] = &score, &id
+	sweep := func() {
+		for round := range int64(2) {
+			for id = range 256 {
+				score = id + 1000*round
+				if r, err := update.Exec(ctx, args); err != nil || r.RowsAffected != 1 {
+					t.Fatalf("update %d: %v", id, err)
+				}
+			}
+		}
+	}
+	sweep()
+	if n := testing.AllocsPerRun(3, sweep); n != 0 {
+		t.Fatalf("%g allocations per 512 updates", n)
+	}
+	memoryViewInt(t, s, "SELECT score FROM sweep WHERE id=7", 1007)
+}
