@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -18,7 +17,7 @@ func (c *conn) execDeleteTemp(
 	args []any,
 	returning *query.Statement,
 	returned *query.Cursor,
-) (res sqldriver.Result, resultErr error) {
+) (sqldriver.Result, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -36,181 +35,7 @@ func (c *conn) execDeleteTemp(
 		c.temps.applyOnCommit()
 		return result{affected: int64(n)}, nil
 	}
-	var triggers dmlTriggers
-	var deferredDelete bool
-	if actions {
-		// Statement effects can write even when the filter matches no rows.
-		c.temps.beforeWrite()
-		triggers = newDMLTriggers(s, tbl.meta, sqlast.TriggerDelete, false)
-		if (triggers.afterRows || triggers.afterStatement || triggers.beforeStatement) && c.triggerDepth == 0 {
-			mark, err := s.beginMemoryTrigger(ctx, tbl)
-			if err != nil {
-				return nil, err
-			}
-			defer func() { resultErr = c.finishMemoryTrigger(mark, resultErr) }()
-			deferredDelete = len(mark.tables) > 0 && tbl.incoming == 0
-		}
-		if err := triggers.fireBefore(ctx); err != nil {
-			return nil, err
-		}
-	}
-	limits := tempMutationLimits()
-
-	var keys []string
-	var err error
-	if jf := s.mutation.JoinFilter(); jf != nil {
-		deps := selectExecutablePhysicalDependencies(tree.Filter)
-		tables, bErr := c.snapshotTables(ctx, deps, tree.Table)
-		if bErr != nil {
-			return nil, bErr
-		}
-		driving := jf.Table()
-		if driving == "" && len(deps) > 0 {
-			driving = deps[0].name
-		}
-		cur, rErr := jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
-		if rErr != nil {
-			return nil, rErr
-		}
-		seen := make(map[string]struct{})
-		for cur.Next() {
-			raw := cur.Cell(0).Payload()
-			var key string
-			if tbl.syntheticPK {
-				var ok bool
-				key, ok = extractTempRowID(raw)
-				if !ok {
-					return nil, errors.New("vibedb: internal temp rowid missing in DELETE join filter")
-				}
-			} else {
-				key, err = tbl.documentKey(raw, limits.MaxKeyBytes)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			keys = append(keys, key)
-		}
-	} else {
-		var point *sqlast.Expr
-		if !actions && returning == nil && tbl.incoming == 0 && c.memory != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tree.Filter != nil && tree.Filter.Where != nil {
-			point = s.memoryMutationPoint(tbl, tree.Filter.Where)
-		}
-		if point != nil {
-			keys, _, _, err = c.matchMemoryPoint(s, tbl, point, args)
-		} else {
-			keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if len(keys) > 0 {
-		c.temps.beforeWrite()
-	}
-	var firstDoc [1][]byte
-	returningDocs := firstDoc[:0]
-	if actions || returning != nil {
-		for _, k := range keys {
-			if old := tbl.rows.get(k); old != nil {
-				if actions {
-					if _, err := rewriteTriggerImagesInto(nil, tbl.meta, nil, old, sqlast.TriggerDelete, limits.MaxDocumentBytes); err != nil {
-						return nil, err
-					}
-				}
-				if triggers.afterRows || returning != nil {
-					returningDocs = append(returningDocs, old)
-				}
-			}
-		}
-	}
-	if returning != nil {
-		if returned == nil {
-			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
-		}
-		c.pointDocs.Reset()
-		for _, doc := range returningDocs {
-			if _, err := c.pointDocs.Append(doc); err != nil {
-				return nil, err
-			}
-		}
-		cursor, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-		if err != nil {
-			return nil, err
-		}
-		*returned = cursor
-	}
-
-	if deferredDelete {
-		// No static effect can observe this table. Keep the keys staged until
-		// all effects succeed, avoiding a copy of the source row directory.
-		if err := triggers.fireMemoryDeleteEffects(ctx, returningDocs); err != nil {
-			return nil, err
-		}
-	}
-	before := tbl.rows.count
-	var deleted int64
-	deferCascade := false
-	var plan *fkMutationPlan
-	if tbl.incoming != 0 && len(keys) > 0 {
-		plan = c.memoryFKPlan()
-		defer plan.close()
-		plan.triggerOwner = s
-		for _, k := range keys {
-			plan.recordEdit(tbl.name, k, tbl.rows.get(k), nil, true, true)
-		}
-		for _, k := range keys {
-			if err := plan.propagateDelete(ctx, tbl.name, tbl.rows.get(k), 0); err != nil {
-				return nil, err
-			}
-		}
-		if plan.actions != nil && (triggers.afterRows || triggers.afterStatement) {
-			if err := plan.stageTriggeredMemory(ctx, s); err != nil {
-				return nil, err
-			}
-			deferCascade = true
-		} else if err := plan.commitMemory(ctx); err != nil {
-			return nil, err
-		}
-		deleted = int64(len(keys))
-	} else {
-		for _, k := range keys {
-			for i := range tbl.fks {
-				tbl.fks[i].unlink(k)
-			}
-			tbl.rows.removeRow(k, len(keys) == 1 && !actions && returning == nil && c.memory != nil && c.triggerDepth == 0 && !c.inActiveTx() && len(tbl.fks) == 0)
-		}
-		deleted = int64(before - tbl.rows.count)
-	}
-	if !deferredDelete && (triggers.afterRows || triggers.afterStatement) {
-		if err := triggers.fireMemoryDeleteEffects(ctx, returningDocs); err != nil {
-			return nil, err
-		}
-	}
-	if deferCascade {
-		if err := plan.actions.fire(ctx, s, true); err != nil {
-			return nil, err
-		}
-	}
-	if !c.inActiveTx() {
-		c.temps.applyOnCommit()
-	}
-	return result{affected: deleted}, nil
-}
-
-func (d *dmlTriggers) fireMemoryDeleteEffects(ctx context.Context, docs [][]byte) error {
-	if d.afterRows {
-		for _, old := range docs {
-			if err := d.fireRow(ctx, nil, old, sqlast.TriggerDelete); err != nil {
-				return err
-			}
-		}
-	}
-	return d.fireAfter(ctx)
+	return c.changeRowsMemory(ctx, s, tbl, args, returning, returned)
 }
 
 func (c *conn) execPermDeleteWithTempDep(
