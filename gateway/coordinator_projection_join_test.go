@@ -29,14 +29,13 @@ import (
 type inspectingShardTransport struct {
 	inner ShardTransport
 
-	mu          sync.Mutex
-	sqls        []string
-	params      [][]shardservice.Param
-	cellBytes   atomic.Int64
-	rowCount    atomic.Int64
-	rpcCount    atomic.Int64
-	rewriteStar bool
-	skipRecord  bool
+	mu         sync.Mutex
+	sqls       []string
+	params     [][]shardservice.Param
+	cellBytes  atomic.Int64
+	rowCount   atomic.Int64
+	rpcCount   atomic.Int64
+	skipRecord bool
 }
 
 func (t *inspectingShardTransport) reset() {
@@ -53,37 +52,6 @@ func (t *inspectingShardTransport) recordedSQLs() []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return slices.Clone(t.sqls)
-}
-
-func (t *inspectingShardTransport) maybeRewrite(req *shardservice.ShardRequest) *shardservice.ShardRequest {
-	if !t.rewriteStar || req == nil || !strings.Contains(req.SQL, "json_build_object(") {
-		return req
-	}
-	clone := *req
-	// Replace every `SELECT json_build_object(...) AS __doc,` branch with `SELECT "$doc" AS __doc,`
-	// for apples-to-apples before/after benchmarking on the exact same cluster.
-	s := clone.SQL
-	var out strings.Builder
-	for {
-		const prefix = "SELECT json_build_object("
-		const suffix = ") AS __doc,"
-		idx := strings.Index(s, prefix)
-		if idx < 0 {
-			out.WriteString(s)
-			break
-		}
-		out.WriteString(s[:idx])
-		rest := s[idx+len(prefix):]
-		end := strings.Index(rest, suffix)
-		if end < 0 {
-			out.WriteString(s[idx:])
-			break
-		}
-		out.WriteString(`SELECT "$doc" AS __doc,`)
-		s = rest[end+len(suffix):]
-	}
-	clone.SQL = out.String()
-	return &clone
 }
 
 func (t *inspectingShardTransport) recordReq(req *shardservice.ShardRequest) {
@@ -112,9 +80,8 @@ func (t *inspectingShardTransport) recordResp(resp *shardservice.ShardResponse) 
 }
 
 func (t *inspectingShardTransport) Do(ctx context.Context, addr string, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {
-	eff := t.maybeRewrite(req)
-	t.recordReq(eff)
-	resp, err := t.inner.Do(ctx, addr, eff)
+	t.recordReq(req)
+	resp, err := t.inner.Do(ctx, addr, req)
 	if err == nil {
 		t.recordResp(resp)
 	}
@@ -122,9 +89,8 @@ func (t *inspectingShardTransport) Do(ctx context.Context, addr string, req *sha
 }
 
 func (t *inspectingShardTransport) DoBatches(ctx context.Context, addr string, req *shardservice.ShardRequest, consume func(*shardservice.ShardResponse) error) error {
-	eff := t.maybeRewrite(req)
-	t.recordReq(eff)
-	return t.inner.DoBatches(ctx, addr, eff, func(resp *shardservice.ShardResponse) error {
+	t.recordReq(req)
+	return t.inner.DoBatches(ctx, addr, req, func(resp *shardservice.ShardResponse) error {
 		t.recordResp(resp)
 		return consume(resp)
 	})
@@ -316,9 +282,17 @@ func TestCoordinatorLiveColumnsExhaustive(t *testing.T) {
 				if !slices.Equal(cols, want) {
 					t.Fatalf("table %q liveCols = %v, want %v", table, cols, want)
 				}
-				frag, _, isProj := coordinatorSourceFragment(table, 0, got)
-				if !isProj || !strings.HasPrefix(frag, "SELECT json_build_object(") {
-					t.Fatalf("table %q fragment = %q (isProj=%v), want json_build_object", table, frag, isProj)
+				sources := newCoordinatorSources([]string{table}, got)
+				frag := sources.fragment(table, 0)
+				quoted := []string{"0 AS __source"}
+				if len(want) != 0 {
+					quoted = quoted[:0]
+				}
+				for _, col := range want {
+					quoted = append(quoted, quoteSQLIdentifier(col))
+				}
+				if wantSQL := "SELECT " + strings.Join(quoted, ",") + " FROM " + quoteSQLIdentifier(table); frag != wantSQL {
+					t.Fatalf("table %q fragment = %q, want %q", table, frag, wantSQL)
 				}
 				// Every generated shard projection fragment MUST parse cleanly in VibeDB SQL.
 				if _, parseErr := sqlast.Parse(frag); parseErr != nil {
@@ -329,9 +303,9 @@ func TestCoordinatorLiveColumnsExhaustive(t *testing.T) {
 				if cols, ok := got[table]; ok {
 					t.Fatalf("table %q unexpectedly projected to %v, must read the full document", table, cols)
 				}
-				frag, _, isProj := coordinatorSourceFragment(table, 0, got)
-				if isProj || !strings.HasPrefix(frag, `SELECT "$doc" AS __doc, 0 AS __source FROM `) {
-					t.Fatalf("table %q wildcard fragment = %q (isProj=%v), want a full document", table, frag, isProj)
+				sources := newCoordinatorSources([]string{table}, got)
+				if frag := sources.fragment(table, 0); frag != `SELECT "$doc" FROM `+quoteSQLIdentifier(table) {
+					t.Fatalf("table %q wildcard fragment = %q, want a full document", table, frag)
 				}
 			}
 		})
@@ -421,6 +395,7 @@ func newWideTwoShardCluster(tb testing.TB, rowsPerShard int, payloadBytes int) (
 				"active":    id%2 == 0,
 				"meta":      map[string]any{"nested": map[string]any{"k": id % 5}, "ver": 1},
 				"tags":      []any{fmt.Sprintf("t%d", id%3), "common"},
+				"mixed":     []any{id % 2, fmt.Sprintf("m\"%d", id%2), id%2 == 0, map[string]any{"v": 1}, []any{1, "x"}, 1.5}[id%6],
 				"a'b":       fmt.Sprintf("sq-%d", id),
 				`a"b`:       fmt.Sprintf("dq-%d", id),
 				"a.b":       id * 2,
@@ -507,19 +482,68 @@ func TestCoordinatorOrderedAggregatesAcrossShards(t *testing.T) {
 	}
 }
 
+// A subquery reads the whole table in every clause, also when the statement
+// around it reads one shard.
+func TestCoordinatorSubqueriesReadEveryShard(t *testing.T) {
+	client, snap, _ := newWideTwoShardCluster(t, 6, 16)
+	exec := NewExecutor(client, NewCatalogHolder(snap), Options{})
+	run := func(sql string) string {
+		res, err := exec.Query(context.Background(), Query{SQL: sql, Class: ClassBatch})
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		var got []string
+		for _, row := range shardservice.JSONRows(&res.Rows) {
+			got = append(got, joinedSQLCells(row))
+		}
+		return strings.Join(got, ";")
+	}
+	// Row 0 is on the first shard; the greatest n, 12, is on the second.
+	pin := " WHERE tenant_id = '" + strings.Trim(run(`SELECT tenant_id FROM wide_items WHERE id = 0`), `"`) + "'"
+	two := " WHERE tenant_id IN (" + strings.ReplaceAll(strings.ReplaceAll(run(`SELECT tenant_id FROM wide_items WHERE id < 2`), `"`, "'"), ";", ",") + ")"
+	const most = `(SELECT MAX(n) FROM wide_items)`
+	for _, tc := range []struct{ sql, want string }{
+		{`SELECT n + ` + most + ` FROM wide_items` + pin, "13"},
+		{`SELECT sum(n + ` + most + `) OVER () FROM wide_items` + pin, "13"},
+		{`SELECT sum(n) OVER (PARTITION BY n + ` + most + `) FROM wide_items` + pin, "1"},
+		{`SELECT DISTINCT ON (n + ` + most + `) n + ` + most + ` FROM wide_items` + pin, "13"},
+		{`SELECT count(*) FROM wide_items` + pin + ` GROUP BY n + ` + most, "1"},
+		{`SELECT string_agg((n + ` + most + `)::text, ',' ORDER BY n + ` + most + `) FROM wide_items` + pin, `"13"`},
+		{`SELECT count(*) FILTER (WHERE n + ` + most + ` = 13) FROM wide_items` + pin, "1"},
+		// Rows 0 and 1 are on the first shard, where the greatest n is 6.
+		{`SELECT n, row_number() OVER (ORDER BY CASE WHEN n + ` + most + ` > 12 THEN 0 - n ELSE n END) FROM wide_items` + two + ` ORDER BY n`, "1|2;2|1"},
+		{`SELECT n, sum(n) OVER w FROM wide_items` + two + ` WINDOW w AS (PARTITION BY CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END) ORDER BY n`, "1|3;2|3"},
+		{`SELECT count(*) FROM wide_items` + two + ` GROUP BY CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END`, "2"},
+		{`SELECT DISTINCT ON (CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END) 1 FROM wide_items` + two, "1"},
+		{`SELECT string_agg(n::text, ',' ORDER BY CASE WHEN n + ` + most + ` > 12 THEN 0 - n ELSE n END) FROM wide_items` + two, `"2,1"`},
+		{`SELECT n FROM wide_items` + two + ` ORDER BY CASE WHEN n + ` + most + ` > 12 THEN 0 - n ELSE n END`, "2;1"},
+		// Every shard: each must not use its own rows for the subquery.
+		{`SELECT count(*) FILTER (WHERE n + ` + most + ` > 12) FROM wide_items`, "12"},
+		{`SELECT count(*) FROM wide_items GROUP BY CASE WHEN n + ` + most + ` > 12 THEN 0 ELSE n END`, "12"},
+		{`SELECT max(n + ` + most + `) FROM wide_items`, "24"},
+		{`SELECT DISTINCT sum(n + ` + most + `) OVER () FROM wide_items`, "222"},
+	} {
+		if got := run(tc.sql); got != tc.want {
+			t.Errorf("%s = %s, want %s", tc.sql, got, tc.want)
+		}
+	}
+}
+
 func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 	client, snap, _ := newWideTwoShardCluster(t, 12, 2048)
 	projTransport := &inspectingShardTransport{inner: client}
-	starTransport := &inspectingShardTransport{inner: client, rewriteStar: true}
+	starTransport := &inspectingShardTransport{inner: client}
 
 	projExec := NewExecutor(projTransport, NewCatalogHolder(snap), Options{})
 	starExec := NewExecutor(starTransport, NewCatalogHolder(snap), Options{})
+	starExec.wholeDocuments = true
 
 	queries := []struct {
 		name           string
 		sql            string
 		expectProj     bool
 		expectStar     bool
+		expectColumns  bool // the join reads the received columns
 		expectContains []string
 		expectAbsent   []string
 	}{
@@ -527,77 +551,151 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			name:           "wide_two_col_scalar_order",
 			sql:            `SELECT id, n FROM wide_items ORDER BY -n LIMIT 10`,
 			expectProj:     true,
-			expectContains: []string{`json_build_object('id',"id",'n',"n")`},
+			expectContains: []string{`"id","n"`},
 			expectAbsent:   []string{`payload`, `col01`},
 		},
 		{
 			name:           "count_star_with_scalar_where",
 			sql:            `SELECT COUNT(*) FROM wide_items WHERE COALESCE(n, 0) >= 0 HAVING COUNT(*) > 0`,
 			expectProj:     true,
-			expectContains: []string{`json_build_object('n',"n")`},
+			expectContains: []string{`"n"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "pure_count_star_zero_cols",
 			sql:            `SELECT COUNT(*) FROM wide_items HAVING COUNT(*) > 0`,
 			expectProj:     true,
-			expectContains: []string{`json_build_object()`},
+			expectContains: []string{`SELECT 0 AS __source FROM "wide_items"`},
 			expectAbsent:   []string{`payload`, `tenant_id`},
 		},
 		{
 			name:           "order_by_unprojected_column",
 			sql:            `SELECT id FROM wide_items ORDER BY -sort_key LIMIT 8`,
 			expectProj:     true,
-			expectContains: []string{`'id',"id"`, `'sort_key',"sort_key"`},
+			expectContains: []string{`"id"`, `"sort_key"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "group_by_having_agg_filter",
 			sql:            `SELECT cat, COUNT(*) FILTER (WHERE active = true), SUM(score) FROM wide_items GROUP BY cat HAVING SUM(score) >= 0 ORDER BY cat`,
 			expectProj:     true,
-			expectContains: []string{`'active',"active"`, `'cat',"cat"`, `'score',"score"`},
+			expectContains: []string{`"active"`, `"cat"`, `"score"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "aggregate_expression_arguments_and_filter",
 			sql:            `SELECT cat, SUM(score*2) FILTER (WHERE active = true), COUNT(DISTINCT n%2), MAX(n-1) FROM wide_items GROUP BY cat HAVING SUM(n*2) >= 0 ORDER BY cat`,
 			expectProj:     true,
-			expectContains: []string{`'active',"active"`, `'cat',"cat"`, `'n',"n"`, `'score',"score"`},
+			expectContains: []string{`"active"`, `"cat"`, `"n"`, `"score"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "aggregate_ordered_expression_argument",
 			sql:            `SELECT cat, string_agg(cat || '!', ',' ORDER BY sort_key) FROM wide_items GROUP BY cat ORDER BY cat`,
 			expectProj:     true,
-			expectContains: []string{`'cat',"cat"`, `'sort_key',"sort_key"`},
+			expectContains: []string{`"cat"`, `"sort_key"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "window_function",
 			sql:            `SELECT id, ROW_NUMBER() OVER (PARTITION BY cat ORDER BY sort_key DESC) AS rn FROM wide_items ORDER BY id`,
 			expectProj:     true,
-			expectContains: []string{`'cat',"cat"`, `'id',"id"`, `'sort_key',"sort_key"`},
+			expectContains: []string{`"cat"`, `"id"`, `"sort_key"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "distinct_on",
 			sql:            `SELECT DISTINCT ON (cat) id, cat FROM wide_items ORDER BY cat, sort_key DESC`,
 			expectProj:     true,
-			expectContains: []string{`'cat',"cat"`, `'id',"id"`, `'sort_key',"sort_key"`},
+			expectContains: []string{`"cat"`, `"id"`, `"sort_key"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "inner_join_projects_both_tables",
 			sql:            `SELECT w.id, u.name FROM wide_items AS w INNER JOIN users AS u ON w.id = u.uid ORDER BY w.id`,
 			expectProj:     true,
-			expectContains: []string{`json_build_object('id',"id")`, `json_build_object('name',"name",'uid',"uid")`},
+			expectColumns:  true,
+			expectContains: []string{`"id"`, `"name" AS c0,"uid" AS c1`},
 			expectAbsent:   []string{`payload`, `bio`},
 		},
 		{
 			name:           "left_join_preserves_unmatched_rows",
 			sql:            `SELECT w.id, u.name FROM wide_items AS w LEFT JOIN users AS u ON w.id = u.uid ORDER BY w.id`,
 			expectProj:     true,
-			expectContains: []string{`json_build_object('id',"id")`, `json_build_object('name',"name",'uid',"uid")`},
+			expectColumns:  true,
+			expectContains: []string{`"id"`, `"name" AS c0,"uid" AS c1`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_mixed_types_missing_and_null",
+			sql:            `SELECT w.id, w.mixed, w.note, w.meta, w.tags, w.score / 3 FROM wide_items AS w JOIN users AS u ON w.id = u.uid ORDER BY w.id`,
+			expectProj:     true,
+			expectColumns:  true,
+			expectContains: []string{`"mixed"`, `"note"`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_on_missing_and_null",
+			sql:            `SELECT a.id, b.id FROM wide_items AS a JOIN wide_items AS b ON a.note = b.note ORDER BY a.id, b.id`,
+			expectProj:     true,
+			expectColumns:  true,
+			expectContains: []string{`"id","note"`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_paths_inside_json",
+			sql:            `SELECT w.meta.nested.k, w.tags[0], COUNT(*) FROM wide_items AS w JOIN users AS u ON w.id = u.uid GROUP BY w.meta.nested.k, w.tags[0] ORDER BY 1, 2`,
+			expectProj:     true,
+			expectColumns:  true,
+			expectContains: []string{`"meta"`, `"tags"`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_group_having",
+			sql:            `SELECT u.tier, SUM(w.score), MIN(w.note), COUNT(w.note) FROM users AS u RIGHT JOIN wide_items AS w ON w.id = u.uid GROUP BY u.tier HAVING COUNT(*) > 1 ORDER BY u.tier`,
+			expectProj:     true,
+			expectColumns:  true,
+			expectContains: []string{`"tier" AS c0,"uid" AS c1`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "full_join_self",
+			sql:            `SELECT a.id, b.id FROM wide_items AS a FULL JOIN wide_items AS b ON a.id = b.score ORDER BY a.id, b.id`,
+			expectProj:     true,
+			expectColumns:  true,
+			expectContains: []string{`"id","score"`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_without_columns",
+			sql:            `SELECT COUNT(*) FROM wide_items AS w CROSS JOIN users AS u`,
+			expectProj:     true,
+			expectColumns:  true,
+			expectContains: []string{`AS __source`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_distinct_on",
+			sql:            `SELECT DISTINCT ON (w.cat) w.cat, u.name FROM wide_items AS w JOIN users AS u ON w.id = u.uid ORDER BY w.cat, w.sort_key`,
+			expectProj:     true,
+			expectColumns:  false,
+			expectContains: []string{`"cat"`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_window",
+			sql:            `SELECT w.id, ROW_NUMBER() OVER (PARTITION BY w.cat ORDER BY w.id) FROM wide_items AS w JOIN users AS u ON w.id = u.uid ORDER BY w.id`,
+			expectProj:     true,
+			expectColumns:  false,
+			expectContains: []string{`"cat"`},
+			expectAbsent:   []string{`payload`, `bio`},
+		},
+		{
+			name:           "join_ordered_aggregate",
+			sql:            `SELECT w.cat, string_agg(u.name, ',' ORDER BY w.sort_key) FROM wide_items AS w JOIN users AS u ON w.id = u.uid GROUP BY w.cat ORDER BY w.cat`,
+			expectProj:     true,
+			expectColumns:  false,
+			expectContains: []string{`"sort_key"`},
 			expectAbsent:   []string{`payload`, `bio`},
 		},
 		{
@@ -605,53 +703,53 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			sql:            `SELECT w.*, u.name FROM wide_items AS w INNER JOIN users AS u ON w.id = u.uid ORDER BY w.id LIMIT 5`,
 			expectProj:     true,
 			expectStar:     true,
-			expectContains: []string{`SELECT "$doc" AS __doc, 1 AS __source FROM "wide_items"`, `json_build_object('name',"name",'uid',"uid")`},
+			expectContains: []string{`SELECT "$doc" AS c0,NULL AS c1,1 AS __source FROM "wide_items"`, `"name" AS c0,"uid" AS c1`},
 			expectAbsent:   []string{`bio`},
 		},
 		{
 			name:           "select_star_full_row_fallback",
 			sql:            `SELECT * FROM wide_items ORDER BY -id LIMIT 3`,
 			expectStar:     true,
-			expectContains: []string{`SELECT "$doc" AS __doc, 0 AS __source FROM "wide_items"`},
+			expectContains: []string{`SELECT "$doc" FROM "wide_items"`},
 		},
 		{
 			name:           "nested_json_and_contains_and_expressions",
 			sql:            `SELECT id, meta.nested.k, tags[0], CASE WHEN active THEN LOWER(cat) ELSE 'off' END FROM wide_items WHERE meta @> '{"ver":1}' ORDER BY -id`,
 			expectProj:     true,
-			expectContains: []string{`'active',"active"`, `'cat',"cat"`, `'id',"id"`, `'meta',"meta"`, `'tags',"tags"`},
+			expectContains: []string{`"active"`, `"cat"`, `"id"`, `"meta"`, `"tags"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "correlated_exists_subquery",
 			sql:            `SELECT w.id FROM wide_items AS w WHERE EXISTS (SELECT 1 FROM users AS u WHERE u.uid = w.id AND u.tier = 'pro') ORDER BY w.id`,
 			expectProj:     true,
-			expectContains: []string{`'id',"id"`, `'tier',"tier"`, `'uid',"uid"`},
+			expectContains: []string{`"id"`, `"tier"`, `"uid"`},
 			expectAbsent:   []string{`payload`, `bio`},
 		},
 		{
 			name:           "cte_and_union_all",
 			sql:            `WITH c AS (SELECT id, n FROM wide_items WHERE n <= 5) SELECT id FROM c UNION ALL SELECT id FROM wide_items WHERE n >= 20 ORDER BY 1`,
 			expectProj:     true,
-			expectContains: []string{`json_build_object('id',"id",'n',"n")`},
+			expectContains: []string{`"id","n"`},
 			expectAbsent:   []string{`payload`},
 		},
 		{
 			name:           "is_missing_preserves_absent_vs_explicit_null",
 			sql:            `SELECT id FROM wide_items WHERE note IS MISSING ORDER BY -id`,
 			expectStar:     true,
-			expectContains: []string{`SELECT "$doc" AS __doc, 0 AS __source FROM "wide_items"`},
+			expectContains: []string{`SELECT "$doc" FROM "wide_items"`},
 		},
 		{
 			name:           "is_not_missing_preserves_explicit_null",
 			sql:            `SELECT id FROM wide_items WHERE note IS NOT MISSING AND note IS NULL ORDER BY -id`,
 			expectStar:     true,
-			expectContains: []string{`SELECT "$doc" AS __doc, 0 AS __source FROM "wide_items"`},
+			expectContains: []string{`SELECT "$doc" FROM "wide_items"`},
 		},
 		{
 			name:           "special_quoted_columns",
 			sql:            `SELECT id, "a'b", "a""b", "a.b" FROM wide_items ORDER BY -id LIMIT 6`,
 			expectProj:     true,
-			expectContains: []string{`'a''b',"a'b"`, `'a"b',"a""b"`, `'a.b',"a.b"`},
+			expectContains: []string{`"a'b"`, `"a""b"`, `"a.b"`},
 			expectAbsent:   []string{`payload`},
 		},
 	}
@@ -680,6 +778,20 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			if tc.expectStar && !strings.Contains(exp.PhysicalPlan, "projection=*") {
 				t.Fatalf("expected projection=* in EXPLAIN:\n%s", exp.PhysicalPlan)
 			}
+
+			stmt, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sources := projExec.coordinatorSources(stmt)
+			compiled, err := query.PrepareTableBatchJoin(tc.sql, stmt, nil, sources.joinColumns())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := compiled.ReadsTableBatches(); got != tc.expectColumns {
+				t.Fatalf("reads received columns: %t", got)
+			}
+			compiled.Release()
 
 			sqls := strings.Join(projTransport.recordedSQLs(), "\n")
 			for _, want := range tc.expectContains {
@@ -931,9 +1043,10 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 	t.Run("equijoin_and_left_join_constant_filter_propagation_to_shards", func(t *testing.T) {
 		client, snap, _ := newWideTwoShardCluster(t, 10, 512)
 		transport := &inspectingShardTransport{inner: client}
-		refTransport := &inspectingShardTransport{inner: client, rewriteStar: true}
+		refTransport := &inspectingShardTransport{inner: client}
 		exec := NewExecutor(transport, NewCatalogHolder(snap), Options{})
 		refExec := NewExecutor(refTransport, NewCatalogHolder(snap), Options{})
+		refExec.wholeDocuments = true
 
 		// Neither `id` nor `uid` is the shard key (`/tenant_id`).
 		// INNER JOIN: `w.id = 4` AND `w.id = u.uid` must push `"uid" = ?` onto `users` shard scan!
@@ -1147,8 +1260,9 @@ func BenchmarkCoordinatorWideTableProjectionPushdown(b *testing.B) {
 	}
 
 	b.Run("before_full_row_select_star", func(b *testing.B) {
-		tr := &inspectingShardTransport{inner: client, rewriteStar: true}
+		tr := &inspectingShardTransport{inner: client}
 		exec := NewExecutor(tr, NewCatalogHolder(snap), Options{})
+		exec.wholeDocuments = true
 		// Warm up once and measure exact per-op shard wire payload bytes.
 		tr.reset()
 		if res, err := exec.Query(context.Background(), q); err != nil || res.Rows.Len() != 20 {

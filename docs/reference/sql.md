@@ -300,6 +300,24 @@ component is non-null.
 | Vector neighbors | HNSW (`.vhnsw`) or BGE-M3 sparse vectors (`SPARSEVEC`, `.vspv`) |
 | Date ranges | `DATERANGE` (`.vrng`) |
 
+A unique index covers plain columns of every row. `CREATE UNIQUE INDEX` with
+an expression, a `WHERE` clause or an access method fails with `0A000`. To
+keep an expression unique, index a stored generated column:
+
+```sql
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  email TEXT,
+  email_key TEXT GENERATED ALWAYS AS (lower(email)) STORED
+);
+CREATE UNIQUE INDEX users_email ON users(email_key);
+```
+
+A lookup index accepts an expression and `WHERE`, but stores the first column
+of the expression for every row. Queries stay exact; a condition on the
+expression itself reads the table. `DESC`, `NULLS FIRST` and `NULLS LAST` do
+not change the stored order.
+
 The index grammar recognizes `USING tin`, `hnsw`, `gin` and `gist`,
 expression keys, `WHERE`, `INCLUDE`, `DESC` and null placement. Check the
 plan with `EXPLAIN` for the specific query. See [search](../api/search.md)
@@ -313,6 +331,8 @@ and [SIMD](../simd.md) for execution details. Remove an index with
   or 16 MiB. Use `DROP VIEW` to remove it.
 - A materialized view stores results. Use `CREATE MATERIALIZED VIEW`,
   `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` to manage it.
+  Rows are stored in batches as the query returns them. In an explicit
+  transaction they stay in memory until the commit.
 - `ANALYZE` uses fixed-memory HyperLogLog estimates for tables and columns.
   A memory session keeps exact row counts, so there `ANALYZE` only checks its
   target.
@@ -322,6 +342,12 @@ and [SIMD](../simd.md) for execution details. Remove an index with
 - Create, alter or drop roles with `ROLE` or `USER`. `GRANT` and `REVOKE`
   control membership and privileges on tables, views, sequences, schemas
   and databases. Use `SET ROLE` and `RESET ROLE` to switch identities.
+  A write also needs `SELECT` on its table once it reads one of the table's
+  columns, in `WHERE`, `SET` or `RETURNING` for example, or names a conflict
+  target. That is PostgreSQL's rule, except that vibedb also asks for it when
+  a `MERGE` holds a subquery or an unqualified source column in `ON`,
+  `WHEN MATCHED` or `RETURNING`, and when a subquery holds another one that
+  refers to it.
   Embedded authorization reads durable role state through lock-free
   copy-on-write snapshots. RF3 uses cluster-wide durable compare-and-swap
   updates and supports SCRAM login, `pg_roles` and `\du`.
@@ -443,6 +469,11 @@ columns or use the target alias with `.*`. Row-store
 tables without a declared primary key keep separate identities for duplicate
 rows. Each target changes at most once per statement. Ensure at most one
 source matches each target if the source values differ.
+
+On a cluster, `INSERT`, `UPDATE` or `DELETE` inside `WITH` and a `RETURNING`
+that reads a `FROM` table's column return `0A000` before anything is written.
+In every mode, a data-modifying CTE below the top level of a statement or in
+a view returns `0A000`, as in PostgreSQL.
 
 Embedded SQL accepts `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
 CTEs, `ORDER BY ... LIMIT` and `RETURNING`. In a `MERGE INTO`, combine
@@ -657,7 +688,8 @@ in the same way. In an aggregate query include it in `GROUP BY`.
   with `<`, `<=`, `>` or `>=`, reports `0A000`: their stored spellings do
   not compare as PostgreSQL's values do, since `'1 day'` equals
   `'24:00:00'`. This covers `IN`, `BETWEEN`, `IS DISTINCT FROM`, `CASE`,
-  `NULLIF`, `GREATEST`, `LEAST` and join conditions, in reads and writes.
+  `NULLIF`, `GREATEST`, `LEAST` and join conditions, in reads and writes,
+  and also a value read from a `JSONB` column with `->` or `[ ]`.
   `JSON` columns have no comparison operators and report `42883`, as in
   PostgreSQL. Compare one `JSONB` field with `->>`, or use `@>`.
 - Use `IS NULL` for nulls. VibeDB rejects a literal `x = NULL` comparison

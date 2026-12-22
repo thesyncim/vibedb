@@ -159,85 +159,19 @@ func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any)
 				return err
 			}
 		}
-		// Predicate subqueries may read physical tables not present in FROM. They
-		// retain their own WHERE predicates; outer correlations remain unbound.
-		var subqueries func(*sqlast.Expr) error
-		var scalarSubqueries func(*sqlast.ScalarExpr) error
-		scalarSubqueries = func(e *sqlast.ScalarExpr) error {
-			if e == nil {
-				return nil
-			}
-			for _, child := range []*sqlast.ScalarExpr{e.Left, e.Right, e.Else} {
-				if err := scalarSubqueries(child); err != nil {
-					return err
-				}
-			}
-			for _, arm := range e.Whens {
-				if err := subqueries(arm.Predicate); err != nil {
-					return err
-				}
-				if err := scalarSubqueries(arm.Match); err != nil {
-					return err
-				}
-				if err := scalarSubqueries(arm.Result); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		subqueries = func(e *sqlast.Expr) error {
-			if e == nil {
-				return nil
-			}
-			if e.Subquery != nil {
-				index(e.Subquery, bases[s]+e.Subquery.ParamBase)
-				if err := visit(e.Subquery, nil); err != nil {
-					return err
-				}
-			}
-			if err := scalarSubqueries(e.ScalarLeft); err != nil {
-				return err
-			}
-			if err := scalarSubqueries(e.ScalarRight); err != nil {
-				return err
-			}
-			for _, kid := range e.Kids {
-				if err := subqueries(kid); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if err := subqueries(s.Where); err != nil {
-			return err
-		}
-		if err := subqueries(s.Having); err != nil {
-			return err
-		}
-		for _, c := range s.Columns {
-			if err := scalarSubqueries(c.Scalar); err != nil {
-				return err
-			}
-		}
-		for _, ref := range s.From {
-			if ref.On != nil {
-				if err := subqueries(ref.On.Expr); err != nil {
-					return err
-				}
-			}
-		}
-		for _, order := range s.OrderBy {
-			if err := scalarSubqueries(order.Scalar); err != nil {
-				return err
-			}
-		}
-		return nil
+		// Subqueries, in any clause, may read tables not present in FROM, or
+		// read those of FROM whole. They retain their own WHERE predicates;
+		// outer correlations remain unbound.
+		return sqlast.EachSubquery(s, func(q *sqlast.SelectStmt) error {
+			index(q, bases[s]+q.ParamBase)
+			return visit(q, nil)
+		})
 	}
 	if err := visit(root, nil); err != nil {
 		return nil, err
 	}
-	// Physical references hidden in scalar CASE conditions are deliberately
-	// widened unless visited above; missing proof must never become an empty set.
+	// A table that was not visited above is widened; missing proof must never
+	// become an empty set.
 	for _, table := range coordinatorPhysicalTables(root) {
 		if _, ok := result[table]; !ok {
 			if err := add(table, nil); err != nil {

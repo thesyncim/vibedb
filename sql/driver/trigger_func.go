@@ -56,7 +56,7 @@ func (c *conn) lookupTriggerFunction(name string) (*sqlfunc.Trigger, error) {
 	}
 	body, ok := (*catalog)[name]
 	if !ok {
-		return nil, &wasmFuncError{"42883", "trigger function does not exist: " + name}
+		return nil, missingTriggerFunction(name)
 	}
 	return sqlfunc.CompileTrigger(body)
 }
@@ -81,41 +81,35 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 		return true, err
 	}
 	current := *catalog
-	_, exists := current[name]
+	old := current[name]
 	if f := stmt.create; f != nil {
 		if f.ReturnType != "TRIGGER" {
-			if exists {
+			if old != "" {
 				return true, &wasmFuncError{"42723", "trigger function already exists: " + name}
 			}
 			return false, nil
 		}
-		if exists && !f.OrReplace || c.db != nil && c.db.wasmFuncs.HasFunc(name) {
+		if c.db != nil && c.db.wasmFuncs.HasFunc(name) {
 			return true, &wasmFuncError{"42723", "function already exists: " + name}
 		}
-		if _, err := sqlfunc.CompileTrigger(f.Source); err != nil {
-			return true, &wasmFuncError{"0A000", err.Error()}
-		}
-	} else if !exists || stmt.drop.HasArity && stmt.drop.Arity != 0 {
-		if !exists && c.memory == nil {
-			return false, nil
-		}
-		if stmt.drop.IfExists {
-			return true, nil
-		}
-		return true, &wasmFuncError{"42883", "trigger function does not exist: " + name}
+	} else if old == "" && c.memory == nil {
+		return false, nil
 	}
-	if c.hasTriggerFunctionLocked(name) {
-		return true, &wasmFuncError{"2BP01", "drop dependent triggers before changing function " + name}
+	body, changed, err := ChangeTriggerFunction(stmt.create, stmt.drop, old, func(name string) (bool, error) {
+		return c.hasTriggerFunctionLocked(name), nil
+	})
+	if err != nil || !changed {
+		return true, err
 	}
 	next := current
 	if path != "" {
 		next = maps.Clone(current)
 	}
-	if f := stmt.create; f != nil {
+	if body != "" {
 		if next == nil {
 			next = make(map[string]string)
 		}
-		next[strings.Clone(name)] = strings.Clone(f.Source)
+		next[strings.Clone(name)] = body
 	} else {
 		delete(next, name)
 	}

@@ -538,7 +538,7 @@ func (s *Statement) tryPromoteTwoWayINLJ(
 	// Promote Statement in place to statementRelationJoin with INLJ!
 	prevSwap := s.swapLegacyJoin
 	s.swapLegacyJoin = false
-	if err := s.prepareRelationJoin(s.paramBase, nil); err != nil {
+	if err := s.prepareRelationJoin(s.paramBase, nil, nil); err != nil {
 		s.swapLegacyJoin = prevSwap
 		return nil
 	}
@@ -1438,6 +1438,9 @@ func (j *statementRelationJoin) resolveJoinIndexSource(
 	parent *Exec,
 	src Source,
 ) IndexedJoinSource {
+	if src.kind == sourceTableBatches {
+		return nil // the tables' rows are the batches alone
+	}
 	if parent != nil && parent.Options.JoinIndexSource != nil {
 		return parent.Options.JoinIndexSource
 	}
@@ -1531,6 +1534,7 @@ func (j *statementRelationJoin) runWithINLJ(
 		left = j.operands[firstIdx].bound
 	}
 
+	j.keepPairs = false
 	for i := startStage; i < len(j.stages); i++ {
 		target := i & 1
 		if j.activeBytes[target] != 0 {
@@ -1596,6 +1600,9 @@ func (j *statementRelationJoin) runWithINLJ(
 						return Source{}, err
 					}
 				}
+				// The statement reads the last stage in place, and its
+				// inputs stay until the execution is released.
+				j.keepPairs = op.batched && i == len(j.stages)-1
 				charge, pairs, buildRows, buildRight, hashed, err = j.runStage(
 					stage, left, op.bound,
 					&j.spools[target], parent.Options, args, frame,
@@ -1622,7 +1629,7 @@ func (j *statementRelationJoin) runWithINLJ(
 		j.lastAlgorithm[i] = algo
 		j.lastProbes[i] = probes
 
-		if leftSlot >= 0 && leftSlot != target {
+		if leftSlot >= 0 && leftSlot != target && !j.keepPairs {
 			frame.intermediate.release(j.activeBytes[leftSlot])
 			j.activeBytes[leftSlot] = 0
 			j.spools[leftSlot].reset()
@@ -1676,24 +1683,23 @@ func (j *statementRelationJoin) materializeOperandSmart(
 		return nil
 	}
 	f := &j.inlj.operandFilters[index]
-	if f.nullable || len(f.exprs) == 0 || op.bound != &op.spool || len(op.spool.columns) != 1 {
+	if f.nullable || len(f.exprs) == 0 || op.bound != &op.spool || len(op.spool.columns) == 0 {
 		return nil
 	}
 	return j.filterScannedOperand(index, f.exprs, args, parent.Options.Cancel)
 }
 
 // filterScannedOperand applies single-source WHERE conjuncts before joining.
-// Its private physical spool owns one document per row. Compact references
+// Its private spool holds a document, or a batch's columns, per row. Compact them
 // in place, keeping the original slab charge until the operand is released.
 // The completed join still evaluates the original WHERE expression.
 func (j *statementRelationJoin) filterScannedOperand(index int, exprs []*sqlast.Expr, args []any, cancel *CancelFlag) error {
 	st := j.inlj
 	input := &j.operands[index].spool
-	rows := input.columns[0]
 	j.bindOperandView(index, input)
 	n := 0
 next:
-	for i := range rows {
+	for i := range input.rows {
 		if err := cancellationCheckpoint(cancel, i); err != nil {
 			return err
 		}
@@ -1706,11 +1712,16 @@ next:
 				continue next
 			}
 		}
-		rows[n] = rows[i]
+		for _, column := range input.columns {
+			column[n] = column[i]
+		}
 		n++
 	}
-	clear(rows[n:])
-	input.columns[0], input.rows = rows[:n], n
+	for c, column := range input.columns {
+		clear(column[n:])
+		input.columns[c] = column[:n]
+	}
+	input.rows = n
 	st.operandFiltered[index] = true
 	return nil
 }
@@ -1915,13 +1926,14 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 func (j *statementRelationJoin) bindOperandView(index int, input *relationSpool) {
 	st := j.inlj
 	offset := j.sources[index].offset
-	if cap(st.evalViewCols) <= offset {
-		st.evalViewCols = make([][]scalar, max(len(j.operands), offset+1))
+	end := offset + len(input.columns)
+	if cap(st.evalViewCols) < end {
+		st.evalViewCols = make([][]scalar, max(len(j.operands), end))
 	} else {
 		clear(st.evalViewCols)
 	}
-	st.evalViewCols = st.evalViewCols[:offset+1]
-	st.evalViewCols[offset] = input.columns[0]
+	st.evalViewCols = st.evalViewCols[:end]
+	copy(st.evalViewCols[offset:], input.columns)
 	st.evalView.columns, st.evalView.rows = st.evalViewCols, input.rows
 }
 

@@ -119,6 +119,10 @@ const defaultMaxRetries = 2
 // Executor routes and dispatches bounded distributed reads over a pinned catalog
 // generation. It is safe for concurrent use.
 type Executor struct {
+	// wholeDocuments makes coordinator statements read whole documents. Tests
+	// compare their results with those from columns.
+	wholeDocuments bool
+
 	client             ShardTransport
 	catalog            *CatalogHolder
 	profiles           map[OperationClass]Profile

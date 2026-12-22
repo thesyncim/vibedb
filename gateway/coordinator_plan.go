@@ -26,14 +26,27 @@ type coordinatorSourcePlan struct {
 	dispatch      *plan
 	explanation   Explanation
 	joinPlan      *queryplanner.JoinTreePlan
-	liveColumns   map[string][]string
+	sources       coordinatorSources
 	fullyFiltered map[string]bool
 }
 
 // planCoordinator is shared by execution and EXPLAIN. Every physical source is
 // routed from its complete consumer domain before any shard is contacted.
 func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any) (*coordinatorSourcePlan, error) {
-	tables := coordinatorPhysicalTables(prepared.statement.Select)
+	return e.planCoordinatorSources(ctx, snap, q, prepared, profile, args, e.coordinatorSources(prepared.statement.Select))
+}
+
+// coordinatorSources decides how the shards send the tables of stmt.
+func (e *Executor) coordinatorSources(stmt *sqlast.SelectStmt) coordinatorSources {
+	var live map[string][]string
+	if !e.wholeDocuments {
+		live = coordinatorLiveColumns(stmt)
+	}
+	return newCoordinatorSources(coordinatorPhysicalTables(stmt), live)
+}
+
+func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any, sources coordinatorSources) (*coordinatorSourcePlan, error) {
+	tables := sources.tables
 	groups := make(map[distribution.DistributionName][]int)
 	var distributions []distribution.DistributionName
 	for i, table := range tables {
@@ -62,7 +75,6 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 		}
 	}
 	localFilters, fullyFiltered := coordinatorLocalSourceFiltersWithStatus(prepared.statement.Select, args)
-	liveCols := coordinatorLiveColumns(prepared.statement.Select)
 	all := &plan{generation: snap.Generation()}
 	var description strings.Builder
 	description.WriteString("CoordinatorQuery (shared SQL engine; bounded source materialization)")
@@ -125,8 +137,8 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 			if routed.scatter > all.scatter {
 				all.scatter = routed.scatter
 			}
-			fragment, projectedCols, isProjected := coordinatorSourceFragment(tables[index], index, liveCols)
-			if isProjected {
+			fragment := sources.fragment(tables[index], index)
+			if projectedCols := sources.columns[index]; projectedCols != nil {
 				fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s projection=[%s]", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter, strings.Join(projectedCols, ","))
 			} else {
 				fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s projection=*", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter)
@@ -196,7 +208,7 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 		dispatch:      all,
 		explanation:   explanation,
 		joinPlan:      joinPlanPtr,
-		liveColumns:   liveCols,
+		sources:       sources,
 		fullyFiltered: fullyFiltered,
 	}, nil
 }
@@ -483,116 +495,17 @@ func operandCanonicalJSON(op sqlast.Operand, args []any) (string, bool) {
 }
 
 // coordinatorCountTableRefs counts every physical table reference across
-// the entire SelectStmt graph, including nested subqueries in WHERE, HAVING,
-// SELECT scalar/window/FILTER expressions, JOIN ON, ORDER BY, GROUP BY scalars,
-// CTEs, derived tables, and UNION/set branches.
+// the entire SelectStmt graph.
 func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 	counts := make(map[string]int)
-	seen := make(map[*sqlast.SelectStmt]bool)
-	var walkSelect func(*sqlast.SelectStmt)
-	var walkSet func(*sqlast.SetExpr)
-	var walkExpr func(*sqlast.Expr)
-	var walkScalar func(*sqlast.ScalarExpr)
-	var walkWindowSpec func(sqlast.WindowSpec)
-
-	walkScalar = func(s *sqlast.ScalarExpr) {
-		if s == nil {
-			return
-		}
-		walkScalar(s.Left)
-		walkScalar(s.Right)
-		walkScalar(s.Else)
-		for _, arm := range s.Whens {
-			walkExpr(arm.Predicate)
-			walkScalar(arm.Match)
-			walkScalar(arm.Result)
-		}
-	}
-	walkWindowSpec = func(spec sqlast.WindowSpec) {
-		for _, p := range spec.PartitionScalars {
-			walkScalar(p)
-		}
-		for _, o := range spec.OrderBy {
-			walkScalar(o.Scalar)
-		}
-	}
-	walkExpr = func(e *sqlast.Expr) {
-		if e == nil {
-			return
-		}
-		walkSelect(e.Subquery)
-		walkScalar(e.ScalarLeft)
-		walkScalar(e.ScalarRight)
-		for _, kid := range e.Kids {
-			walkExpr(kid)
-		}
-	}
-	walkSet = func(e *sqlast.SetExpr) {
-		if e == nil {
-			return
-		}
-		walkSelect(e.Select)
-		walkSelect(e.First)
-		if e.Table != nil {
-			ref := e.Table.Ref
-			if ref.Kind == sqlast.RelationTable {
-				counts[ref.Name]++
-			} else {
-				walkSelect(ref.Query)
+	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
+		for i := range s.From {
+			if s.From[i].Kind == sqlast.RelationTable {
+				counts[s.From[i].Name]++
 			}
 		}
-		walkSet(e.Left)
-		walkSet(e.Right)
-		walkSet(e.Child)
-	}
-	walkSelect = func(s *sqlast.SelectStmt) {
-		if s == nil || seen[s] {
-			return
-		}
-		seen[s] = true
-		if s.With != nil {
-			for _, cte := range s.With.CTEs {
-				walkSelect(cte.Query)
-			}
-		}
-		if s.Set != nil {
-			walkSet(s.Set.Root)
-			return
-		}
-		for _, ref := range s.From {
-			if ref.Kind == sqlast.RelationTable {
-				counts[ref.Name]++
-			} else {
-				walkSelect(ref.Query)
-			}
-			if ref.On != nil {
-				walkExpr(ref.On.Expr)
-			}
-		}
-		walkExpr(s.Where)
-		walkExpr(s.Having)
-		for _, c := range s.Columns {
-			walkScalar(c.Scalar)
-			walkExpr(c.AggFilter)
-			for _, o := range c.AggOrder {
-				walkScalar(o.Scalar)
-			}
-			if c.Window != nil {
-				walkScalar(c.Window.ArgumentScalar)
-				walkWindowSpec(c.Window.Spec)
-			}
-		}
-		for _, w := range s.Windows {
-			walkWindowSpec(w.Spec)
-		}
-		for _, o := range s.OrderBy {
-			walkScalar(o.Scalar)
-		}
-		for _, gs := range s.GroupByScalarExprs() {
-			walkScalar(gs)
-		}
-	}
-	walkSelect(root)
+		return nil
+	})
 	return counts
 }
 
@@ -1054,14 +967,9 @@ func operandToShardParam(op sqlast.Operand, args []any) (shardservice.Param, boo
 	return shardservice.Param{}, false
 }
 
-// coordinatorMaxProjectedColumns caps the number of top-level columns packed
-// into a shard-side json_build_object(...) call, keeping well below the SQL
-// parser's 1024-argument scalar function limit.
+// coordinatorMaxProjectedColumns is how many top-level columns of one table a
+// shard sends as columns. A statement that names more reads whole documents.
 const coordinatorMaxProjectedColumns = 256
-
-func quoteSQLStringLiteral(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
-}
 
 func isSafeProjectedColumnName(col string) bool {
 	if col == "" || col == "$doc" || col == "$key" {
@@ -1070,34 +978,77 @@ func isSafeProjectedColumnName(col string) bool {
 	return !strings.ContainsRune(col, 0) && utf8.ValidString(col)
 }
 
-// coordinatorSourceFragment builds the shard-side SQL fragment for reading one
-// coordinator physical source relation. When liveCols proves a finite set of
-// top-level columns suffices for the entire outer query, the shard packs only
-// those columns via json_build_object(...) so unused wide payload columns never
-// cross the wire or enter coordinator JSON indexing. Whenever any construct
-// requires the full document (or cannot be proven safe), it falls back cleanly
-// to the explicit "$doc" projection.
-func coordinatorSourceFragment(table string, index int, liveCols map[string][]string) (sqlText string, projected []string, isProjected bool) {
-	quotedTable := quoteSQLIdentifier(table)
-	if liveCols != nil {
-		if cols, ok := liveCols[table]; ok && len(cols) <= coordinatorMaxProjectedColumns {
-			var b strings.Builder
-			b.WriteString("SELECT json_build_object(")
-			for i, col := range cols {
-				if i > 0 {
-					b.WriteByte(',')
-				}
-				b.WriteString(quoteSQLStringLiteral(col))
-				b.WriteByte(',')
-				b.WriteString(quoteSQLIdentifier(col))
-			}
-			fmt.Fprintf(&b, ") AS __doc, %d AS __source FROM %s", index, quotedTable)
-			return b.String(), cols, true
+// coordinatorSources is how a coordinator statement's shards send its tables:
+// each table's live columns side by side, or its whole document in the first
+// column where the live columns are not known. The rows of all tables share one
+// result, as wide as the widest of them, so that a shard reads its tables at
+// one snapshot.
+type coordinatorSources struct {
+	tables   []string
+	columns  [][]string // by table; nil sends the document
+	width    int
+	ordinals bool // the last column holds the table's ordinal
+}
+
+func newCoordinatorSources(tables []string, live map[string][]string) coordinatorSources {
+	s := coordinatorSources{tables: tables, columns: make([][]string, len(tables))}
+	for i, table := range tables {
+		width := 1
+		if columns, ok := live[table]; ok && len(columns) <= coordinatorMaxProjectedColumns {
+			s.columns[i] = append([]string{}, columns...)
+			width = len(columns)
+		}
+		s.width = max(s.width, width)
+	}
+	// Without an ordinal, a shard answers from its stored columns.
+	s.ordinals = len(tables) > 1 || s.width == 0
+	return s
+}
+
+// joinColumns returns every table's live columns, or nil where the shards send
+// whole documents of a table.
+func (s *coordinatorSources) joinColumns() map[string][]string {
+	columns := make(map[string][]string, len(s.tables))
+	for i, table := range s.tables {
+		if s.columns[i] == nil {
+			return nil
+		}
+		columns[table] = s.columns[i]
+	}
+	return columns
+}
+
+// resultColumns is the number of columns a shard returns.
+func (s *coordinatorSources) resultColumns() int {
+	if s.ordinals {
+		return s.width + 1
+	}
+	return s.width
+}
+
+// fragment is the SQL a shard reads table, whose ordinal is index, with. The
+// columns of several tables are named by position: shards that hold different
+// tables must still answer with one result schema.
+func (s *coordinatorSources) fragment(table string, index int) string {
+	var out []string
+	for _, column := range s.columns[index] {
+		out = append(out, quoteSQLIdentifier(column))
+	}
+	if s.columns[index] == nil {
+		out = append(out, `"$doc"`)
+	}
+	for len(out) < s.width {
+		out = append(out, "NULL")
+	}
+	if len(s.tables) > 1 {
+		for i := range out {
+			out[i] += " AS c" + strconv.Itoa(i)
 		}
 	}
-	// Every source names its document alike: shards that hold different tables
-	// must still answer with one result schema.
-	return fmt.Sprintf(`SELECT "$doc" AS __doc, %d AS __source FROM %s`, index, quotedTable), nil, false
+	if s.ordinals {
+		out = append(out, strconv.Itoa(index)+" AS __source")
+	}
+	return "SELECT " + strings.Join(out, ",") + " FROM " + quoteSQLIdentifier(table)
 }
 
 // coordinatorLiveColumns computes the sorted list of top-level column names
@@ -1411,8 +1362,8 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 					walkSelect(e.Subquery, childAncestors, nil, false)
 				}
 			case sqlast.ExprIsMissing:
-				// json_build_object encodes absent top-level fields as explicit
-				// JSON null, which alters IS [NOT] MISSING semantics.
+				// An absent field and a JSON null are both NULL in a column,
+				// which alters IS [NOT] MISSING semantics.
 				markPathWildcard(e.Path)
 			case sqlast.ExprContains:
 				addPath(e.Path)

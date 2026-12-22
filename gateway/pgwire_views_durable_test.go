@@ -1,67 +1,64 @@
 package gateway
 
 import (
-	"os"
-	"path/filepath"
+	"context"
+	"errors"
 	"testing"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestFileViewStorePersistsAcrossGatewayRestartAndGuardsCorruption(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gateway.views")
-	storeA, err := NewFileViewStore(path)
-	if err != nil {
-		t.Fatalf("NewFileViewStore A: %v", err)
-	}
-	backendA := &PostgreSQLBackend{ViewStore: storeA}
-	regA := backendA.viewRegistry()
+// memoryViews stands for the cluster catalog that views are published to.
+type memoryViews struct {
+	views []driver.ViewInfo
+	err   error
+}
 
-	createSQL := `CREATE VIEW active_users (id, name) AS SELECT id, name FROM users WHERE active = TRUE`
-	var p sqlast.Parser
-	var stmt sqlast.Statement
-	if err := p.ParseStatement(&stmt, createSQL); err != nil {
-		t.Fatalf("parse CREATE VIEW: %v", err)
+func (m *memoryViews) Save(_ context.Context, views []driver.ViewInfo) error {
+	if m.err != nil {
+		return m.err
 	}
-	if err := regA.createView(stmt.CreateView, nil); err != nil {
-		t.Fatalf("createView: %v", err)
-	}
+	m.views = views
+	return nil
+}
 
-	// Simulate gateway restart against the same durable view store.
-	storeB, err := NewFileViewStore(path)
-	if err != nil {
-		t.Fatalf("NewFileViewStore B: %v", err)
+// follow gives a gateway the views that others published.
+func (m *memoryViews) follow(b *PostgreSQLBackend) {
+	set := make(map[string]driver.ViewInfo, len(m.views))
+	for _, info := range m.views {
+		set[info.Name] = info
 	}
-	backendB := &PostgreSQLBackend{ViewStore: storeB}
-	regB := backendB.viewRegistry()
-	def, ok := regB.lookupRelation("active_users")
-	if !ok {
-		t.Fatalf("lookupRelation after restart = (%+v, %v), want found", def, ok)
-	}
-	if def.Query == "" || len(def.Columns) != 2 || def.Columns[0] != "id" || def.Columns[1] != "name" {
-		t.Fatalf("unexpected persisted view def: %+v", def)
-	}
+	b.viewRegistry().applyCatalog(set, nil)
+}
 
-	// DROP VIEW persists removal cleanly.
-	if err := regB.dropView(&sqlast.DropViewStmt{Name: "active_users"}, nil); err != nil {
-		t.Fatalf("dropView: %v", err)
+func TestViewsNeedACatalogThatTakesThem(t *testing.T) {
+	view := func(name string) *sqlast.CreateViewStmt {
+		return &sqlast.CreateViewStmt{Name: name, QuerySQL: "SELECT 1"}
 	}
-	storeC, err := NewFileViewStore(path)
-	if err != nil {
-		t.Fatalf("NewFileViewStore C: %v", err)
+	refused := (&PostgreSQLBackend{}).viewRegistry()
+	var state interface{ SQLState() string }
+	if err := refused.createView(view("v"), nil); !errors.As(err, &state) || state.SQLState() != "0A000" {
+		t.Fatalf("CREATE VIEW without a catalog = %v, want SQLSTATE 0A000", err)
 	}
-	backendC := &PostgreSQLBackend{ViewStore: storeC}
-	if _, ok := backendC.viewRegistry().lookupRelation("active_users"); ok {
-		t.Fatal("dropped view resurrected after restart")
+	if refused.hasRelation("v") {
+		t.Fatal("a refused view is visible")
 	}
 
-	// Corrupt view file fails closed instead of silently losing views.
-	if err := os.WriteFile(path, []byte(`{"version":1,"sha256":"deadbeef","views":[]}`), 0o600); err != nil {
-		t.Fatalf("WriteFile corrupt: %v", err)
+	store := &memoryViews{}
+	reg := (&PostgreSQLBackend{ViewStore: store}).viewRegistry()
+	if err := reg.createView(view("kept"), nil); err != nil {
+		t.Fatal(err)
 	}
-	storeD, _ := NewFileViewStore(path)
-	backendD := &PostgreSQLBackend{ViewStore: storeD}
-	if err := backendD.viewRegistry().createView(stmt.CreateView, nil); err == nil {
-		t.Fatal("expected checksum error on corrupted view store")
+	generation := reg.currentGeneration()
+	store.err = errors.New("the catalog is unavailable")
+	if err := reg.createView(view("lost"), nil); !errors.Is(err, store.err) {
+		t.Fatalf("CREATE VIEW = %v, want %v", err, store.err)
+	}
+	if err := reg.dropView(&sqlast.DropViewStmt{Name: "kept"}, nil); !errors.Is(err, store.err) {
+		t.Fatalf("DROP VIEW = %v, want %v", err, store.err)
+	}
+	if reg.hasRelation("lost") || !reg.hasRelation("kept") || reg.currentGeneration() != generation {
+		t.Fatal("an unpublished change is visible")
 	}
 }

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -138,7 +139,7 @@ func TestCoordinatorEquivContradictionLocalPushdownAndDPhypExplain(t *testing.T)
 		t.Fatalf("expected non-key local predicate pushed to shard SQL, calls=%v", spJoin.dispatch.calls[0].req.SQL)
 	}
 	// Verify live column tracking pruned to only referenced columns.
-	if got := spJoin.liveColumns["users"]; len(got) != 2 || got[0] != "name" || got[1] != "tenant_id" {
+	if got := spJoin.sources.columns[slices.Index(spJoin.tables, "users")]; len(got) != 2 || got[0] != "name" || got[1] != "tenant_id" {
 		t.Fatalf("users liveColumns = %v, want [name tenant_id]", got)
 	}
 	_ = shardservice.Param{}

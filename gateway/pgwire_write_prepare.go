@@ -235,9 +235,10 @@ func (s *postgresSession) prepareWrite(
 			}
 			// A primary-key assignment moves the row, possibly across shards,
 			// which only the interactive transaction stages atomically.
-			// So does UPDATE ... FROM, whose assignments read the joined row.
-			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil &&
-				(updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) || updateReadsJoin(parsed.Update)) {
+			// A join-selected UPDATE or DELETE runs there too: its assignments
+			// read the joined row, and a row matched twice changes once.
+			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil && updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) ||
+				(parsed.Kind == sqlast.KindUpdate || parsed.Kind == sqlast.KindDelete) && changesJoinedRows(parsed) {
 				requireDistributedTx = true
 			}
 			if parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {

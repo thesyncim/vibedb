@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,7 +258,8 @@ func TestPGWireRBACFullLifecycleAndEnforcement(t *testing.T) {
 	var ddlCount int
 	rbacStore := driver.NewMemoryRBACStore()
 	backend := &PostgreSQLBackend{
-		Executor: executor,
+		ViewStore: &memoryViews{},
+		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 			return authority, nil
 		},
@@ -269,7 +271,8 @@ func TestPGWireRBACFullLifecycleAndEnforcement(t *testing.T) {
 			ddlCount++
 			return nil
 		},
-		RBACStore: rbacStore,
+		RBACStore:      rbacStore,
+		ProcedureStore: new(procedureTestStore), // for CREATE SEQUENCE
 	}
 	srv, err := pgwire.NewServerWithBackend(backend, pgwire.Options{
 		Auth:     pgwire.Trust(),
@@ -449,7 +452,8 @@ func TestPGWireRBACMultiGatewayCASConsistencyAndSCRAM(t *testing.T) {
 		executor, _ := newSQLRF3TestExecutor(t)
 		var backend *PostgreSQLBackend
 		backend = &PostgreSQLBackend{
-			Executor: executor,
+			ViewStore: &memoryViews{},
+			Executor:  executor,
 			AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 				if id.Database != "app" {
 					return serviceauthz.Authority{}, 0, ErrReplicatedUnauthorized
@@ -619,7 +623,8 @@ func TestPGWireRBACLiveRF3Cluster(t *testing.T) {
 
 	var backend *PostgreSQLBackend
 	backend = &PostgreSQLBackend{
-		Executor: h.executor,
+		ViewStore: &memoryViews{},
+		Executor:  h.executor,
 		AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 			if id.Database != "app" {
 				return serviceauthz.Authority{}, 0, ErrReplicatedUnauthorized
@@ -654,6 +659,33 @@ func TestPGWireRBACLiveRF3Cluster(t *testing.T) {
 		`GRANT INSERT, UPDATE ON messages TO app_writer`,
 	} {
 		wireRequireOK(t, admin.query(t, stmt), 'I')
+	}
+
+	// An autocommit point SELECT returns every column, alone or pipelined.
+	point := `SELECT id, n FROM messages WHERE id = '` + h.rightKey + `'`
+	want := [][]string{{`"` + h.rightKey + `"`, "200"}}
+	if got := wireRows(t, admin.query(t, point)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("point SELECT = %v, want %v", got, want)
+	}
+	var frames [][]byte
+	for _, q := range []string{
+		`INSERT INTO messages (id, n) VALUES ('` + h.rightKey + `-extra', 300)`,
+		point, point, point, point, `DELETE FROM messages WHERE id = '` + h.rightKey + `-extra'`,
+	} {
+		frames = append(frames, wireParseFrame("", q), wireBindFrame("", ""),
+			wireDescribePortalFrame(""), wireExecuteFrame("", 0), wireSyncFrame())
+	}
+	typedProtocolPipeline(admin.conn, frames...)
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, admin.conn, admin.reader), 'I')
+	for range 4 {
+		if got := wireRows(t, sqlDiagnosticProtocolMessages(t, admin.conn, admin.reader)); !reflect.DeepEqual(got, want) {
+			t.Fatalf("pipelined point SELECT = %v, want %v", got, want)
+		}
+	}
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, admin.conn, admin.reader), 'I')
+	windowed := `SELECT sum(g + (SELECT MAX(n) FROM messages)) OVER () FROM generate_series(1, 2) g`
+	if got := wireRows(t, admin.query(t, windowed)); !reflect.DeepEqual(got, [][]string{{"403"}, {"403"}}) {
+		t.Fatalf("%s = %v", windowed, got)
 	}
 
 	// 2. app_reader authenticates via SCRAM, reads live RF3 shards, denied writes.
@@ -735,6 +767,7 @@ func TestPostgreSQLRBACWrappedLargeValuesWritePreservesRetainedBytes(t *testing.
 	authority.Node[0] = 1
 	writes := 0
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		RBACStore: driver.NewMemoryRBACStore(),
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {

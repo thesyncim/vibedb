@@ -213,20 +213,10 @@ func TestPostgreSQLWriteAvailabilityClassRequiresProof(t *testing.T) {
 			write: func(Query) error { return raftservice.ErrServingFence }, code: "40003"},
 		{name: "not admitted and unavailable", sql: direct, leader: 2,
 			write: func(Query) error { return notAdmitted }, code: "40001"},
-		{name: "fallback: proof from one of its requests is not proof", sql: general, leader: 2,
-			write: func(q Query) error {
-				if q.SQL == general {
-					return ErrReplicatedSQLTransactionUnsupported
-				}
-				return notAdmitted
-			}, code: "40003"},
-		{name: "fallback: its read finds no leader", sql: general, leader: 0,
-			write: func(q Query) error {
-				if q.SQL == general {
-					return ErrReplicatedSQLTransactionUnsupported
-				}
-				return nil
-			}, code: "40003"},
+		// Without a transaction coordinator, no path rereads and rewrites
+		// the rows one request at a time.
+		{name: "too general for one request", sql: general, leader: 2,
+			write: func(Query) error { return ErrReplicatedSQLTransactionUnsupported }, code: "0A000"},
 		{name: "data refusal keeps its class", sql: direct, leader: 2,
 			write: func(Query) error {
 				return &ReplicatedDataRefusalError{Code: replicatedstate.ResultKeyExists, Table: "messages"}

@@ -149,7 +149,7 @@ All three voters run on one host over loopback in the local test.
 
 The [CI guest partition job](../../.github/workflows/clock-fault-matrix.yml)
 runs the same scenario as `BenchmarkRF3PeerPartition` across three Linux VMs,
-on pull requests and on manual dispatch. Each has its own kernel,
+nightly, on pull requests that change the code it covers and on manual dispatch. Each has its own kernel,
 ext4 disk and network interface. Bridge rules drop traffic between the
 leader and both peers while the coordinator can still reach every guest.
 The job checks both packet counters and records the three boot IDs.

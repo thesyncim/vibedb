@@ -91,7 +91,12 @@ func TestClusterSequencesNeedCatalog(t *testing.T) {
 	wireRequireOK(t, c.query(t, `BEGIN`), 'T')
 	requireWireSQLState(t, "CREATE in a transaction", c.query(t, `CREATE SEQUENCE s`), "0A000")
 	wireRequireOK(t, c.query(t, `ROLLBACK`), 'I')
+	// Looking for a sequence finds none.
 	requireWireSQLState(t, "nextval", c.query(t, `SELECT nextval('s')`), "42P01")
+	requireWireSQLState(t, "ALTER", c.query(t, `ALTER SEQUENCE s MAXVALUE 9`), "42P01")
+	requireWireSQLState(t, "DROP", c.query(t, `DROP SEQUENCE s`), "42P01")
+	wireRequireOK(t, c.query(t, `ALTER SEQUENCE IF EXISTS s MAXVALUE 9`), 'I')
+	wireRequireOK(t, c.query(t, `DROP SEQUENCE IF EXISTS s`), 'I')
 }
 
 // Two gateways share one replicated sequence. Every value must be issued

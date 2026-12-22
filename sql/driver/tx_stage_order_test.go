@@ -149,9 +149,15 @@ func TestTxStageSortedIngestIndexed(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Rotate unique values among the seed keys: each value moves
-			// to a key on the other side of the key space.
-			if _, err := tx.Exec("UPDATE r SET u = (u + 300) % 600"); err != nil {
-				t.Fatal(err)
+			// to a key on the other side of the key space. They pass through
+			// free values, because unique values are checked row by row.
+			for _, stmt := range []string{
+				"UPDATE r SET u = -1 - (u + 300) % 600",
+				"UPDATE r SET u = -1 - u",
+			} {
+				if _, err := tx.Exec(stmt); err != nil {
+					t.Fatal(err)
+				}
 			}
 			for i := range want {
 				r := want[i]

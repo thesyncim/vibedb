@@ -375,7 +375,6 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 type memoryAccess struct {
 	c      *conn
 	table  *tempTable
-	unique memoryUniqueProbe
 	undo   []memoryUndo
 	before *memoryRows // the rows before the statement, when they had columns
 	marked bool
@@ -406,6 +405,7 @@ func (a *memoryAccess) Mark(context.Context) (tableaccess.Mark, error) {
 		// The first row written builds a directory of its own and leaves
 		// the columns as they were.
 		before := a.table.rows
+		before.unique = nil // it follows the rows that change
 		a.before = &before
 	}
 	return tableaccess.Mark{At: 1}, nil
@@ -444,7 +444,7 @@ func (a *memoryAccess) forget() {
 	if a.undo = a.undo[:0]; 40*cap(a.undo) > maxRetainedAccessBytes {
 		a.undo = nil
 	}
-	a.touched, a.n, a.unique = nil, 0, memoryUniqueProbe{}
+	a.touched, a.n = nil, 0
 }
 
 // The caller commits: a memory table has no writes to publish.
@@ -475,12 +475,7 @@ func (a *memoryAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Push
 
 func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
 	t := a.table
-	unique := len(t.meta.Indexes) != 0 && tableHasUniqueIndexes(t.asTableWrapper())
-	if unique {
-		if err := a.unique.open(ctx, t); err != nil {
-			return 0, err
-		}
-	}
+	unique := hasUniqueIndex(t.meta.Indexes)
 	for i := range c.Len() {
 		if i&255 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
@@ -490,28 +485,37 @@ func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 		raw, document := c.New(i)
 		key := byteview.String(raw)
 		var old []byte
+		row := -1
 		switch kind := c.Kind(i); {
 		case kind == tableaccess.Insert:
 			if t.rows.contains(key) {
 				return i, a.c.duplicateKey(byteview.String(raw))
 			}
 		case kind == tableaccess.Update && !c.Moves(i):
-			if old = t.rows.get(key); old == nil {
+			if row, old = t.rows.readKey(key, nil); old == nil {
 				return i, ErrTransactionConflict
 			}
 		default:
 			return i, tableaccess.ErrUnsupported
 		}
+		var directory *memoryUnique
 		if unique {
-			// The index keeps the key, so it needs one that stays.
-			if err := a.unique.add(t.name, string(raw), document, old); err != nil {
+			var err error
+			if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
 				return i, err
 			}
+			if err := directory.check(&t.rows, key, document, row); err != nil {
+				return i, err
+			}
+			directory.keep = true // the write below stores this document
 		}
 		if old == nil {
 			key, _ = t.rows.insert(key, document)
 		} else {
 			key, _ = t.rows.put(key, document)
+		}
+		if directory != nil {
+			directory.keep = false
 		}
 		a.undo = append(a.undo, memoryUndo{key: key, old: old})
 	}

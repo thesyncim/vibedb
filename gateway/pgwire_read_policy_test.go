@@ -341,10 +341,7 @@ func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles 
 		{sql: `INSERT INTO messages VALUES ('{"id":"b"}')`},
 		{sql: `UPDATE messages SET body = 'x' WHERE id = 'a'`},
 		{sql: `DELETE FROM messages WHERE id = 'a'`},
-		// The read-then-write rewrites read the matched rows or the
-		// source through the Executor on the write's behalf.
-		{sql: `UPDATE messages SET body = 'x' WHERE body = 'y'`, reads: 2},
-		{sql: `DELETE FROM messages WHERE body = 'y'`, reads: 2},
+		// INSERT ... SELECT reads its source through the Executor.
 		{sql: `INSERT INTO messages SELECT id FROM messages`, reads: 2},
 		{sql: `CREATE TABLE copies AS SELECT id FROM messages`, reads: 2, ddl: true},
 		{sql: `CREATE TABLE other (id TEXT PRIMARY KEY)`, ddl: true},
