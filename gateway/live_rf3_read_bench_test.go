@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/pprof"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,26 @@ type liveRF3ReadBenchCluster struct {
 
 func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchCluster {
 	b.Helper()
+	keys := make([]string, rowCount)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("k%08d", i)
+	}
+	cluster := startLiveRF3BenchCluster(b, 1, nil, "id, n", rowCount, func(q []byte, i int) []byte {
+		return fmt.Appendf(q, "('%s',%d)", keys[i], i)
+	})
+	cluster.keys = keys
+	return cluster
+}
+
+// startLiveRF3BenchCluster serves the table messages from one or two RF3
+// shards behind a gateway. Shard goroutines carry the profiler label
+// side=shard and gateway goroutines side=gateway. wrap, if set, wraps every
+// connection the gateway opens to a shard.
+func startLiveRF3BenchCluster(
+	b *testing.B, shards int, wrap func(net.Conn) net.Conn,
+	columns string, rowCount int, appendRow func([]byte, int) []byte,
+) *liveRF3ReadBenchCluster {
+	b.Helper()
 	tlsAuth := newGatewayTLSAuthority(b)
 	domain := rafttransport.TrustDomain{
 		ClusterID:          [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
@@ -39,16 +60,42 @@ func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchC
 	userNode := rafttransport.NodeID{0x60}
 	userAuth := serviceauthz.Authority{Node: userNode, Generation: 1}
 
-	fullRange := distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}
-	shard := startLiveRF3ShardGroup(b, tlsAuth, domain, gatewayNode, userNode, "s0", 1, fullRange, 0x10, 0x01)
+	ranges := []distribution.KeyRange{{End: distribution.KeyspaceEnd{Max: true}}}
+	if shards == 2 {
+		boundary := distribution.KeyspacePoint{0x80}
+		ranges = []distribution.KeyRange{
+			{End: distribution.KeyspaceEnd{Point: boundary}},
+			{Start: boundary, End: distribution.KeyspaceEnd{Max: true}},
+		}
+	}
+	endpoints := map[distribution.EndpointID]string{}
+	var (
+		specs       []distribution.Shard
+		descriptors []ReplicatedShardDescriptor
+		profiles    []ReplicatedTableProfile
+	)
+	for i, keyRange := range ranges {
+		id := distribution.ShardID(fmt.Sprintf("s%d", i))
+		var shard *liveRF3ShardGroup
+		pprof.Do(context.Background(), pprof.Labels("side", "shard"), func(context.Context) {
+			shard = startLiveRF3ShardGroup(b, tlsAuth, domain, gatewayNode, userNode, id, uint64(i+1), keyRange, byte(0x10*(i+1)), byte(i+1))
+		})
+		spec := distribution.Shard{ID: id, AllocationGeneration: distribution.ShardAllocationGeneration(i + 1), Epoch: 11, Range: keyRange}
+		for member, name := range []string{"a", "b", "c"} {
+			leader := distribution.EndpointID(fmt.Sprintf("%s-%s", id, name))
+			spec.Leaders = append(spec.Leaders, leader)
+			endpoints[leader] = fmt.Sprintf("127.0.0.1:%d", 17001+10*i+member)
+			endpoints[distribution.EndpointID(fmt.Sprintf("%s-native-%s", id, name))] = shard.rpcAddrs[member]
+			endpoints[distribution.EndpointID(fmt.Sprintf("%s-control-%s", id, name))] = fmt.Sprintf("127.0.0.1:%d", 17201+10*i+member)
+		}
+		specs = append(specs, spec)
+		descriptors = append(descriptors, shard.descriptor)
+		profiles = append(profiles, shard.profile)
+	}
+	defer pprof.SetGoroutineLabels(context.Background())
+	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels("side", "gateway")))
 
-	manifest, err := distribution.NewManifest("data", 17, []distribution.Shard{{
-		ID:                   "s0",
-		AllocationGeneration: 1,
-		Epoch:                11,
-		Leaders:              []distribution.EndpointID{"s0-a", "s0-b", "s0-c"},
-		Range:                fullRange,
-	}})
+	manifest, err := distribution.NewManifest("data", 17, specs)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -61,21 +108,10 @@ func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchC
 		}},
 		Manifests: []*distribution.Manifest{manifest},
 	}
-	endpoints := map[distribution.EndpointID]string{
-		"s0-a":         "127.0.0.1:17001",
-		"s0-b":         "127.0.0.1:17002",
-		"s0-c":         "127.0.0.1:17003",
-		"s0-native-a":  shard.rpcAddrs[0],
-		"s0-native-b":  shard.rpcAddrs[1],
-		"s0-native-c":  shard.rpcAddrs[2],
-		"s0-control-a": "127.0.0.1:17201",
-		"s0-control-b": "127.0.0.1:17202",
-		"s0-control-c": "127.0.0.1:17203",
-	}
 	snapshot, err := NewSnapshotWithReplicatedTableMetadata(
 		cfg, endpoints, 5, nil, nil,
-		[]ReplicatedShardDescriptor{shard.descriptor},
-		[]ReplicatedTableProfile{shard.profile},
+		descriptors,
+		profiles,
 	)
 	if err != nil {
 		b.Fatal(err)
@@ -87,8 +123,14 @@ func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchC
 	})
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	muxClient, err := NewAuthenticatedReplicatedClient(AuthenticatedReplicatedClientOptions{
-		TLS:                      gatewayProfile,
-		Dial:                     func(ctx context.Context, addr string) (net.Conn, error) { return dialer.DialContext(ctx, "tcp", addr) },
+		TLS: gatewayProfile,
+		Dial: func(ctx context.Context, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			if err == nil && wrap != nil {
+				conn = wrap(conn)
+			}
+			return conn, err
+		},
 		HandshakeDeadline:        func() time.Time { return time.Now().Add(5 * time.Second) },
 		MaxConnections:           64,
 		MaxPerEndpoint:           16,
@@ -152,20 +194,18 @@ func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchC
 		_ = seedSrv.Serve(seedLn)
 	}()
 	seedConn := openBenchPGWireConn(b, seedLn.Addr().String())
-	keys := make([]string, rowCount)
-	for i := 0; i < rowCount; i++ {
-		keys[i] = fmt.Sprintf("k%08d", i)
-	}
 	const batch = 64
 	for start := 0; start < rowCount; start += batch {
 		end := min(start+batch, rowCount)
 		var q []byte
-		q = append(q, "INSERT INTO messages (id, n) VALUES "...)
+		q = append(q, "INSERT INTO messages ("...)
+		q = append(q, columns...)
+		q = append(q, ") VALUES "...)
 		for i := start; i < end; i++ {
 			if i > start {
 				q = append(q, ',')
 			}
-			q = fmt.Appendf(q, "('%s',%d)", keys[i], i)
+			q = appendRow(q, i)
 		}
 		if err := seedConn.simpleQuery(string(q)); err != nil {
 			b.Fatalf("seed batch %d: %v", start, err)
@@ -206,7 +246,6 @@ func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchC
 	return &liveRF3ReadBenchCluster{
 		pgAddr: ln.Addr().String(),
 		client: muxClient,
-		keys:   keys,
 	}
 }
 
@@ -253,16 +292,20 @@ func (c *benchPGWireConn) close() {
 }
 
 func (c *benchPGWireConn) simpleQuery(sql string) error {
+	_, err := c.simpleQueryRows(sql)
+	return err
+}
+
+func (c *benchPGWireConn) simpleQueryRows(sql string) (int, error) {
 	c.out = c.out[:0]
 	c.out = append(c.out, 'Q', 0, 0, 0, 0)
 	c.out = append(c.out, sql...)
 	c.out = append(c.out, 0)
 	binary.BigEndian.PutUint32(c.out[1:5], uint32(len(c.out)-1))
 	if _, err := c.conn.Write(c.out); err != nil {
-		return err
+		return 0, err
 	}
-	_, err := c.drainUntilReady()
-	return err
+	return c.drainUntilReady()
 }
 
 // execParams matches pgx/v5 pgconn.ExecParams: Parse("") + Bind("","") + Describe('P',"") + Execute("",0) + Sync.

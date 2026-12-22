@@ -1466,12 +1466,12 @@ func mergeColumnAcrossShards(
 ) (ColumnStatistics, GroupStatistics) {
 	if totalRows == 0 {
 		return ColumnStatistics{
-			Path:     colPath,
-			Distinct: queryplanner.ExactEstimate(0),
-		}, GroupStatistics{
-			Paths:    []string{colPath},
-			Distinct: queryplanner.ExactEstimate(0),
-		}
+				Path:     colPath,
+				Distinct: queryplanner.ExactEstimate(0),
+			}, GroupStatistics{
+				Paths:    []string{colPath},
+				Distinct: queryplanner.ExactEstimate(0),
+			}
 	}
 
 	mergedSketch := newAnalyzeDistinctSketch(analyzeDistinctSketchCap)
@@ -1618,17 +1618,17 @@ func mergeColumnAcrossShards(
 	}
 
 	return ColumnStatistics{
-		Path:          colPath,
-		Distinct:      distinct,
-		NullFraction:  nullFrac,
-		AvgValueBytes: avgValBytes,
-		MostCommon:    mostCommon,
-		Histogram:     histogram,
-	}, GroupStatistics{
-		Paths:      []string{colPath},
-		Distinct:   groupDistinct,
-		MostCommon: groupMCV,
-	}
+			Path:          colPath,
+			Distinct:      distinct,
+			NullFraction:  nullFrac,
+			AvgValueBytes: avgValBytes,
+			MostCommon:    mostCommon,
+			Histogram:     histogram,
+		}, GroupStatistics{
+			Paths:      []string{colPath},
+			Distinct:   groupDistinct,
+			MostCommon: groupMCV,
+		}
 }
 
 // scaleSampledDistinct applies the Haas-Stokes / PostgreSQL analyze.c
