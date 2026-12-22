@@ -268,6 +268,9 @@ func (d *Decoder) DecodeRows(rows *Rows, stream []byte, limits DecodeLimits) err
 }
 
 func (d *Decoder) decodeRowBatch(rows *Rows, body []byte) error {
+	if len(body) != 0 && body[0] == 1 && d.decodeRow(rows, body) {
+		return nil
+	}
 	if err := d.decodeBody(body); err != nil {
 		return err
 	}

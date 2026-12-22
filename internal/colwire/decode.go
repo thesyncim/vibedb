@@ -770,12 +770,16 @@ func (d *Decoder) decimalCells(v *View, out []query.Cell) {
 	// Sign, up to maxDecimalScale+1 digits, and the point.
 	d.reserve(len(out) * (maxDecimalScale + 3))
 	for i, m := range v.mantissas {
-		s := v.scales[i]
-		start := len(d.arena)
-		d.arena = appendDecimal(d.arena, m, int(s))
-		raw := d.arena[start:len(d.arena):len(d.arena)]
-		out[i] = query.FloatSpellingCell(float64(m)/pow10[s], raw)
+		out[i] = d.decimalCell(m, int(v.scales[i]))
 	}
+}
+
+// decimalCell spells m/10^scale into the arena, which has room for it.
+func (d *Decoder) decimalCell(m int64, scale int) query.Cell {
+	start := len(d.arena)
+	d.arena = appendDecimal(d.arena, m, scale)
+	raw := d.arena[start:len(d.arena):len(d.arena)]
+	return query.FloatSpellingCell(float64(m)/pow10[scale], raw)
 }
 
 // appendDecimal spells m/10^scale with exactly scale fraction digits.

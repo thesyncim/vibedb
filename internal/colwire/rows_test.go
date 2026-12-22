@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 
 	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
@@ -237,4 +238,64 @@ func FuzzDecodeRows(f *testing.F) {
 		}
 		dec.Detach()
 	})
+}
+
+// The one-row reader and the general one give the same cells, and refuse the
+// same bodies.
+func TestDecodeRowMatchesBatchReader(t *testing.T) {
+	general := func(rows *Rows, d *Decoder, body []byte) error {
+		if err := d.decodeBody(body); err != nil {
+			return err
+		}
+		for c := range d.cols {
+			if err := d.buildCells(&d.cols[c], rows.cols[c][rows.n:rows.n+d.rows]); err != nil {
+				return err
+			}
+		}
+		rows.n += d.rows
+		return nil
+	}
+	fast := 0
+	check := func(body []byte, columns int) {
+		t.Helper()
+		var a, b Decoder
+		x, y := NewRows(columns, 1), NewRows(columns, 1)
+		for c := range columns {
+			x.cols[c], y.cols[c] = x.cols[c][:1], y.cols[c][:1]
+		}
+		if !a.decodeRow(&x, body) {
+			return // the general reader decides
+		}
+		fast++
+		if err := general(&y, &b, body); err != nil {
+			t.Fatalf("% x: only the one-row reader accepts it: %v", body, err)
+		}
+		for c := range columns {
+			p, q := x.Cell(0, c), y.Cell(0, c)
+			if !reflect.DeepEqual(p, q) {
+				t.Fatalf("% x column %d: %#v, want %#v", body, c, p, q)
+			}
+		}
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for _, s := range cw.Shapes {
+		for i, row := range cw.Rows(s, 40, 3) {
+			one := RowsOf(row)
+			body := encodeRows(t, &one, 1)[batchHeader:]
+			check(body, s.Cols)
+			for range 200 {
+				bad := bytes.Clone(body)
+				bad[rng.IntN(len(bad))] = byte(rng.Uint32())
+				if i%2 == 0 {
+					bad = bad[:rng.IntN(len(bad)+1)]
+				}
+				if len(bad) != 0 && bad[0] == 1 {
+					check(bad, s.Cols)
+				}
+			}
+		}
+	}
+	if fast < 200 {
+		t.Fatalf("the one-row reader took %d bodies", fast)
+	}
 }
