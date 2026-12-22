@@ -279,3 +279,61 @@ func TestReplicaDigestContextOutlivesTheNextCheck(t *testing.T) {
 		t.Fatalf("contexts = %x, %x", first.Context, second.Context)
 	}
 }
+
+// The transport strips entries the receiver already applied, so a request can
+// arrive on an empty append. Across a leader change such a request must
+// neither be answered to the old leader nor disturb the new leader's check.
+func TestReplicaDigestsStrippedRequestAcrossLeaderChange(t *testing.T) {
+	g := newDigestGroup(t)
+	request := func(from, to, term, last uint64) *pb.Message {
+		kind := pb.MsgApp
+		m := &pb.Message{Type: &kind, From: &from, To: &to, Term: &term, Entries: []*pb.Entry{{Index: &last, Term: &term}}}
+		g.nodes[from].AttachDigest(m)
+		m.Entries = nil
+		if len(m.Context) != DigestRequestBytes || !ValidDigestContext(kind, m.Context) {
+			t.Fatalf("stripped request carries %x", m.Context)
+		}
+		return m
+	}
+	answer := func(from, to, term uint64) *pb.Message {
+		kind := pb.MsgAppResp
+		m := &pb.Message{Type: &kind, From: &from, To: &to, Term: &term}
+		g.nodes[from].AttachDigest(m)
+		return m
+	}
+
+	late := request(1, 3, 5, 20) // delayed in the network
+	g.nodes[2].receiveDigest(request(1, 2, 5, 20))
+	for id := uint64(1); id <= 3; id++ {
+		g.apply(id, 20)
+	}
+
+	// Member 2 leads term 6 while an answer to member 1 is still due, and
+	// member 3 has already applied what it is asked about.
+	first, second := request(2, 1, 6, 30), request(2, 3, 6, 30)
+	g.apply(3, 30)
+	g.nodes[1].receiveDigest(first)
+	g.nodes[3].receiveDigest(second)
+	g.nodes[3].receiveDigest(late)
+	if m := answer(3, 1, 5); len(m.Context) != 0 {
+		t.Fatalf("answered the old leader: %x", m.Context)
+	}
+	if m := answer(2, 1, 6); len(m.Context) != 0 {
+		t.Fatalf("the new leader answered: %x", m.Context)
+	}
+	g.apply(1, 30)
+	g.apply(2, 30)
+	for _, id := range []uint64{1, 3} {
+		m := answer(id, 2, 6)
+		if len(m.Context) != DigestReportBytes || binary.BigEndian.Uint64(m.Context) != 30 {
+			t.Fatalf("member %d answered %x", id, m.Context)
+		}
+		g.nodes[2].receiveDigest(m)
+	}
+	if got := g.nodes[2].DigestStatus(); got.Compared != 30 || got.Divergence != nil {
+		t.Fatalf("new leader's status = %+v", got)
+	}
+	if got := g.nodes[1].DigestStatus(); got != (ReplicaDigestStatus{}) {
+		t.Fatalf("old leader still reports %+v", got)
+	}
+}
