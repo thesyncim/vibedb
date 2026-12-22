@@ -67,7 +67,7 @@ func (m *memoryConnector) release() {
 
 // Route by parsed statement kind. Never rewrite SQL text or fall through
 // to the file catalog when a memory operation is unavailable.
-func prepareMemoryStatement(tree *sqlast.Statement) error {
+func prepareMemoryStatement(src string, tree *sqlast.Statement) error {
 	switch tree.Kind {
 	case sqlast.KindCreateTable:
 		tree.CreateTable.Temporary = true
@@ -81,6 +81,9 @@ func prepareMemoryStatement(tree *sqlast.Statement) error {
 	case sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph, sqlast.KindDo:
 	case sqlast.KindCreateExtension, sqlast.KindDropExtension, sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
 	case sqlast.KindCreateIndex:
+		if err := tree.CreateIndex.CheckUnique(src); err != nil {
+			return err
+		}
 		if tree.CreateIndex.Method != "" && tree.CreateIndex.Method != "btree" && tree.CreateIndex.Method != "tin" {
 			return fmt.Errorf("vibedb: index method %q requires a file catalog", tree.CreateIndex.Method)
 		}

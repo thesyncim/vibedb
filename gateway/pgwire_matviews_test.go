@@ -886,6 +886,8 @@ func TestLiveRF3MaterializedViewFullLifecycleAndRefresh(t *testing.T) {
 	requireWireSQLState(t, "ANALYZE unpopulated mv", c.query(t, `ANALYZE mv_empty`), "55000")
 	requireWireSQLState(t, "ANALYZE ordinary view", c.query(t, `ANALYZE v_over_empty`), "42809")
 
+	requireWireSQLState(t, "unique index on an expression", c.query(t, `CREATE UNIQUE INDEX u ON mv_empty ((amount % 10))`), "0A000")
+
 	// pg_matviews & pg_class introspection while unpopulated; pg_tables & pg_views exclude matview and backing table.
 	matStarMsgs := c.query(t, `SELECT * FROM pg_matviews`)
 	matCols := wireColumnNames(t, matStarMsgs)

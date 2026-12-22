@@ -1829,6 +1829,14 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 			if err := p.expect(tokRParen, "')' after INCLUDE (...)"); err != nil {
 				return err
 			}
+		case p.atKeyword(kwNulls):
+			p.advance() // NULLS
+			if p.atKeyword(kwNot) {
+				return p.featureNotSupportedHere("NULLS NOT DISTINCT is not supported: a unique index accepts any number of nulls")
+			}
+			if err := p.expectKeyword(kwDistinct, "DISTINCT"); err != nil {
+				return err
+			}
 		case p.atKeyword(kwWith):
 			if err := p.parseIndexWithParams(); err != nil {
 				return err
@@ -1864,7 +1872,7 @@ indexDone:
 			return p.errfHere("USING %s indexes one vector path; compound indexes are not supported", p.idx.Method)
 		}
 		if p.idx.Unique {
-			return p.errfHere("USING %s does not support UNIQUE", p.idx.Method)
+			return p.featureNotSupportedHere("access method " + p.idx.Method + " does not support unique indexes")
 		}
 	}
 	if err := p.expectEnd(); err != nil {
@@ -1995,9 +2003,13 @@ func (p *Parser) parseIndexMethod() (string, error) {
 func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 	var path *PathExpr
 	if p.startsComputedGroupKey() {
+		pos := p.tok.pos
 		expr, err := p.parseScalarExpression(scalarSelect)
 		if err != nil {
 			return nil, "", err
+		}
+		if expr.Kind != ScalarPath {
+			p.indexExpr(pos)
 		}
 		path = firstScalarPath(expr)
 		if path == nil {
@@ -2010,6 +2022,7 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 			return nil, "", err
 		}
 		if scalarContinues(p.tok) {
+			p.indexExpr(path.Pos)
 			left := p.scalarFromColumn(ResultColumn{Path: path, Pos: path.Pos})
 			if _, err := p.continueScalarExpression(left, scalarSelect); err != nil {
 				return nil, "", err
@@ -2020,7 +2033,7 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 		return nil, "", p.errAt(path.Pos, "an index names a path inside the document; \"$doc\" denotes the whole replacement document")
 	}
 	if p.atKeyword(kwCollate) {
-		return nil, "", p.errHere("COLLATE is not supported: strings compare by decoded content")
+		return nil, "", p.featureNotSupportedHere("COLLATE is not supported: strings compare by decoded content")
 	}
 	var opClass string
 	if p.tok.kind == tokIdent && p.tok.kw == kwNone {
@@ -2048,6 +2061,12 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 		}
 	}
 	return path, opClass, nil
+}
+
+func (p *Parser) indexExpr(pos int) {
+	if !p.idx.HasExpr {
+		p.idx.HasExpr, p.idx.ExprPos = true, pos
+	}
 }
 
 func firstScalarPath(expr *ScalarExpr) *PathExpr {
