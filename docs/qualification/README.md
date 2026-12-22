@@ -21,7 +21,8 @@ its file, so a pull request can be green without it having run.
 Every workflow in this table runs on GitHub-hosted Ubuntu x86-64 runners.
 `packed-simd.yml` and `packed-read-throughput.yml` also run on
 `ubuntu-24.04-arm`. Schedules are in UTC: `nightly-fuzz.yml` at 04:17,
-`postgresql-compatibility.yml` at 03:23 and `rf3-soak.yml` on Sundays at
+`postgresql-compatibility.yml` at 03:23, `clock-fault-matrix.yml` at 01:41,
+`dev-hot-split.yml` at 02:29 and `rf3-soak.yml` on Sundays at
 04:00.
 
 | Workflow | Checks | Trigger | Gate / profile |
@@ -34,8 +35,8 @@ Every workflow in this table runs on GitHub-hosted Ubuntu x86-64 runners.
 | [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml) | Multi-table + global-index churn under leader kill and partition (`count=3`) | PR, `main`, manual | `VIBEDB_DURABLE_RF3_MULTIRELATION_E2E=1`, `VIBEDB_DURABLE_SQL_RF3_E2E=1` |
 | [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml) | Fresh-identity restore, global index serving, inconsistent global-index and foreign-build refusal, leader `SIGKILL` failover (`count=3`) | PR, `main`, manual | `VIBEDB_RESTORE_RF3_PROCESS_E2E=1` |
 | [`wal-retention.yml`](../../.github/workflows/wal-retention.yml) | Crash loop with bounded WAL growth (≤1 MiB), RSS, FD, and latency bounds (`count=3`) | PR, `main` | `VIBEDB_WAL_RETENTION_E2E=1` |
-| [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) | UTC step TLS rejection, recovery-lease stall recovery, alternating SQL routes, forced graph searches and two leader partitions on three Linux VMs with and without read authority, process suspend (`live_process_utc_step` not injected) | PR, manual | `scripts/ci/clock-fault-matrix.sh`, `scripts/ci/graph-vm.sh` |
-| [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml) | Zero-config and custom-table pressure-driven hot-shard splits + restart; repeated splits of the default table across a restart; an indexed table's split, child split, and restart (`count=3` each) | PR, manual | `VIBEDB_DEV_HOT_SPLIT_COUNT=3`, `VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE_E2E=1`, `VIBEDB_DEV_HOT_SPLIT_REPEATED=1`, `VIBEDB_DEV_HOT_SPLIT_INDEXED=1` |
+| [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) | UTC step TLS rejection, recovery-lease stall recovery, alternating SQL routes, forced graph searches and two leader partitions on three Linux VMs with and without read authority, process suspend (`live_process_utc_step` not injected) | Nightly, PR (path-filtered), manual | `scripts/ci/clock-fault-matrix.sh`, `scripts/ci/graph-vm.sh` |
+| [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml) | Zero-config and custom-table pressure-driven hot-shard splits + restart; repeated splits of the default table across a restart; an indexed table's split, child split, and restart (`count=3` each) | Nightly, PR (path-filtered), manual | `VIBEDB_DEV_HOT_SPLIT_COUNT=3`, `VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE_E2E=1`, `VIBEDB_DEV_HOT_SPLIT_REPEATED=1`, `VIBEDB_DEV_HOT_SPLIT_INDEXED=1` |
 | [`competitive-evidence.yml`](../../.github/workflows/competitive-evidence.yml) | Bounded matched-durability competitive + RF3 smoke run with receipt | PR, manual | `scripts/bench/run-ci-competitive-evidence.sh` |
 | [`bench-gate.yml`](../../.github/workflows/bench-gate.yml) | Allocation gate (`allocs/op`, `B/op` vs base; time not gated) | PR | `go run ./bench/gate` |
 | [`packed-simd.yml`](../../.github/workflows/packed-simd.yml) | SIMD parity, `checkptr` race, scalar fallback, AMD64 AVX2 extrema check | PR (path-filtered), manual | `VIBEDB_TEST_REQUIRE_AVX2=1` |
@@ -60,7 +61,8 @@ The [main workflow](../../.github/workflows/ci.yml) also runs these checks.
 
 macOS runs in one place: the `portable-rf3` job of `ci.yml`, on
 `ubuntu-latest` and `macos-latest`. The unit, SQL, SIMD and storage race
-jobs run on `ubuntu-latest` and `ubuntu-24.04-arm`. The `cross-compile`
+jobs run on `ubuntu-latest` and `ubuntu-24.04-arm`. On a pull request the
+unit and SQL jobs run on `ubuntu-latest` only. The `cross-compile`
 job compiles packages and tests for `linux/386`, `windows/386`,
 `windows/amd64` and `windows/arm64` without running them.
 
