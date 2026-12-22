@@ -911,6 +911,17 @@ func (lane *ExecutionLane) Progress(key raftmember.GroupKey, memberID uint64) (r
 	}
 	return lane.set.Progress(key, memberID)
 }
+func (lane *ExecutionLane) ObserveDivergence(key raftmember.GroupKey, changed func(*raftmodel.ReplicaDivergence)) {
+	if lane.accepts(key) == nil {
+		lane.set.ObserveDivergence(key, changed)
+	}
+}
+func (lane *ExecutionLane) DigestStatus(key raftmember.GroupKey) raftmodel.ReplicaDigestStatus {
+	if lane.accepts(key) != nil {
+		return raftmodel.ReplicaDigestStatus{}
+	}
+	return lane.set.DigestStatus(key)
+}
 func (lane *ExecutionLane) DurablePromotion(key raftmember.GroupKey, memberID uint64) (raftmember.DurablePromotionProof, bool, error) {
 	if err := lane.accepts(key); err != nil {
 		return raftmember.DurablePromotionProof{}, false, err
@@ -1843,6 +1854,28 @@ func (set *ExecutionLanes) Status(key raftmember.GroupKey) (raftmember.RuntimeSt
 		lane.counters.rejected.Add(1)
 	}
 	return result, err
+}
+
+// ObserveDivergence reports changes of the divergence key's local replica
+// knows of as leader. The calls are serialized by the group's lane.
+func (set *ExecutionLanes) ObserveDivergence(key raftmember.GroupKey, changed func(*raftmodel.ReplicaDivergence)) {
+	if lane, err := set.laneFor(key); err == nil {
+		lane.mu.Lock()
+		defer lane.mu.Unlock()
+		lane.host.ObserveDivergence(key, changed)
+	}
+}
+
+// DigestStatus returns the outcome of the digest checks key's local replica
+// ran as leader.
+func (set *ExecutionLanes) DigestStatus(key raftmember.GroupKey) raftmodel.ReplicaDigestStatus {
+	lane, err := set.laneFor(key)
+	if err != nil {
+		return raftmodel.ReplicaDigestStatus{}
+	}
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	return lane.host.DigestStatus(key)
 }
 
 func (set *ExecutionLanes) Progress(

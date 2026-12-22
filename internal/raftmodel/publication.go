@@ -25,6 +25,7 @@ func (n *Node) acceptNormalPublication(meta ApplyMeta, noop bool, returned Publi
 	// entries cannot replace it, so retain the borrowed identity instead of
 	// reflect-cloning the same membership on every apply batch.
 	n.published = returned
+	n.digests.applied(n, returned.Applied, [][32]byte{returned.DataChainDigest})
 	return nil
 }
 
@@ -56,6 +57,7 @@ func (n *Node) acceptNormalBatchPublication(
 		}
 	}
 	n.published = returned
+	n.digests.applied(n, returned.Applied, witnesses[:applied])
 	return nil
 }
 
@@ -77,6 +79,7 @@ func (n *Node) acceptConfigurationPublication(meta ApplyMeta, state *pb.ConfStat
 		return errors.New("configuration entry changed data-chain digest")
 	}
 	n.published = returned
+	n.digests.applied(n, returned.Applied, [][32]byte{returned.DataChainDigest})
 	return nil
 }
 
@@ -98,6 +101,7 @@ func (n *Node) acceptSnapshotPublication(index uint64, state *pb.ConfState, retu
 		return errors.New("snapshot ReplicaSetVersion exceeds snapshot index")
 	}
 	n.published = returned
+	n.digests.applied(n, returned.Applied, [][32]byte{returned.DataChainDigest})
 	return nil
 }
 

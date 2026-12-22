@@ -476,6 +476,7 @@ func runDoctorDiagnostics(ctx context.Context, targets []doctorTarget, tlsCfg *t
 			continue
 		}
 		findings = append(findings, checkRaftQuorum(p))
+		findings = append(findings, checkReplicaDigests(p))
 	}
 
 	// 3. Leader Balance Skew (cluster-wide)
@@ -825,6 +826,31 @@ func checkRaftQuorum(p targetProbe) DoctorFinding {
 		Target:  p.target.URL,
 		Summary: "Raft quorum and apply progress healthy",
 	}
+}
+
+// checkReplicaDigests reports groups whose replicas hold different rows. Each
+// leader compares its replicas' digests as they apply.
+func checkReplicaDigests(p targetProbe) DoctorFinding {
+	finding := DoctorFinding{Status: DoctorOK, Check: "replica_digests", Target: p.target.URL,
+		Summary: "no replica divergence reported"}
+	divergent, known := firstMetricValue(p.metrics, "vibedb_rf3_divergent_replicas")
+	undecided, _ := firstMetricValue(p.metrics, "vibedb_rf3_undecided_digest_groups")
+	var details []string
+	if divergent > 0 {
+		details = append(details, fmt.Sprintf("%.0f replica(s) differ from the majority of their group", divergent))
+	}
+	if undecided > 0 {
+		details = append(details, fmt.Sprintf("%.0f group(s) have replicas that differ, and no majority agrees", undecided))
+	}
+	switch {
+	case !known:
+		finding.Summary = "target does not export replica digests"
+	case len(details) != 0:
+		finding.Status, finding.Summary = DoctorCRIT, "replicas of a Raft group hold different rows"
+		finding.Detail = strings.Join(details, "; ")
+		finding.Remediation = "find the group, members and digests in the shard log ('RF3 replicas hold different rows'); keep the replicas' data for diagnosis and do not move, split or back up the group from a divergent member"
+	}
+	return finding
 }
 
 // --- Check 3: Leader Balance Skew ---

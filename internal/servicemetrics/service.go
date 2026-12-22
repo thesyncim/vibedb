@@ -17,7 +17,7 @@ import (
 
 const (
 	RequestBytes        = 80
-	metricsPayloadBytes = 408
+	metricsPayloadBytes = 424
 	ResponseBytes       = metricsPayloadBytes + sha256.Size
 )
 
@@ -153,7 +153,7 @@ func appendResponse(snapshot Snapshot) (response [ResponseBytes]byte) {
 	metrics := snapshot.Metrics
 	values := [...]uint64{metrics.ProposalCommands, metrics.ProposalBytes, metrics.AppliedEntries,
 		metrics.ReadyPersisted, metrics.SnapshotsFinished, metrics.ReadCompletions, metrics.Faults,
-		metrics.CommitAdvancements, metrics.CommittedEntries}
+		metrics.CommitAdvancements, metrics.CommittedEntries, metrics.DivergentReplicas, metrics.UndecidedDigestGroups}
 	for index, value := range values {
 		binary.BigEndian.PutUint64(response[88+index*8:96+index*8], value)
 	}
@@ -167,12 +167,12 @@ func appendResponse(snapshot Snapshot) (response [ResponseBytes]byte) {
 		stages.BootstrapRequests, stages.BootstrapChunks, stages.BootstrapBytes,
 		stages.BootstrapCompletions, stages.BootstrapFaults, stages.BootstrapResidentBytes, stages.BootstrapInflight}
 	for index, value := range stageValues {
-		binary.BigEndian.PutUint64(response[160+index*8:168+index*8], value)
+		binary.BigEndian.PutUint64(response[176+index*8:184+index*8], value)
 	}
 	budgetValues := [...]uint64{snapshot.Budget.ThrottledCalls, snapshot.Budget.ThrottledBytes,
 		snapshot.Budget.PeakActive, snapshot.Budget.MaxActive}
 	for index, value := range budgetValues {
-		binary.BigEndian.PutUint64(response[376+index*8:384+index*8], value)
+		binary.BigEndian.PutUint64(response[392+index*8:400+index*8], value)
 	}
 	digest := sha256.Sum256(response[:metricsPayloadBytes])
 	copy(response[metricsPayloadBytes:], digest[:])
@@ -189,21 +189,22 @@ func OpenResponse(response []byte) (Snapshot, error) {
 	if (group == (raftmember.GroupKey{})) != (member == 0) {
 		return Snapshot{}, ErrMetrics
 	}
-	values := [9]uint64{}
+	values := [11]uint64{}
 	for index := range values {
 		values[index] = binary.BigEndian.Uint64(response[88+index*8 : 96+index*8])
 	}
 	stageValues := [27]uint64{}
 	for index := range stageValues {
-		stageValues[index] = binary.BigEndian.Uint64(response[160+index*8 : 168+index*8])
+		stageValues[index] = binary.BigEndian.Uint64(response[176+index*8 : 184+index*8])
 	}
 	budgetValues := [4]uint64{}
 	for index := range budgetValues {
-		budgetValues[index] = binary.BigEndian.Uint64(response[376+index*8 : 384+index*8])
+		budgetValues[index] = binary.BigEndian.Uint64(response[392+index*8 : 400+index*8])
 	}
 	return Snapshot{Group: group, Member: member, Metrics: raftservice.ProgressMetricsSnapshot{ProposalCommands: values[0], ProposalBytes: values[1],
 		AppliedEntries: values[2], ReadyPersisted: values[3], SnapshotsFinished: values[4],
-		ReadCompletions: values[5], Faults: values[6], CommitAdvancements: values[7], CommittedEntries: values[8]}, Stages: StageMetricsSnapshot{
+		ReadCompletions: values[5], Faults: values[6], CommitAdvancements: values[7], CommittedEntries: values[8],
+		DivergentReplicas: values[9], UndecidedDigestGroups: values[10]}, Stages: StageMetricsSnapshot{
 		CheckpointApplied: stageValues[0], Checkpoints: stageValues[1], PhysicalCheckpoints: stageValues[2],
 		CheckpointBarrierSyncs: stageValues[3], WALLiveBytes: stageValues[4], WALEntries: stageValues[5], WALSyncs: stageValues[6],
 		BackupRequests: stageValues[7], BackupFaults: stageValues[8], BackupLogicalBytes: stageValues[9], BackupScanBytes: stageValues[10],

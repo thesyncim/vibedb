@@ -42,7 +42,13 @@ type ProgressMetrics struct {
 	// starts. It receives one callback per transfer RawNode admitted, when the
 	// owner answers it. It runs synchronously on the owner lane under the same
 	// bounded-local-work rule as ProposalFailure.
-	LeaderTransferSettled           func(LeaderTransferReport)
+	LeaderTransferSettled func(LeaderTransferReport)
+	// ReplicaDivergence is optional and must be set before the owner starts.
+	// The leader's owner calls it when replicas of a group hold different rows,
+	// under the same bounded-local-work rule as ProposalFailure.
+	ReplicaDivergence               func(raftmember.GroupKey, raftmodel.ReplicaDivergence)
+	divergentReplicas               atomic.Uint64
+	undecidedDigestGroups           atomic.Uint64
 	proposalFailureSeen             atomic.Uint64
 	proposalBatches                 atomic.Uint64
 	proposalCommands                atomic.Uint64
@@ -76,6 +82,7 @@ type progressMetricsCounters struct {
 	commitAdvancements, committedEntries             atomic.Uint64
 	readyPersisted, snapshotsFinished                atomic.Uint64
 	readCompletions, faults                          atomic.Uint64
+	divergentReplicas, undecidedDigestGroups         atomic.Uint64
 	authorityReadHits, authorityReadIndexFallbacks   atomic.Uint64
 	authorityReadValidationRetries                   atomic.Uint64
 	authorityReadValidationFailures                  atomic.Uint64
@@ -113,6 +120,11 @@ type ProgressMetricsSnapshot struct {
 	SnapshotsFinished  uint64
 	ReadCompletions    uint64
 	Faults             uint64
+	// DivergentReplicas and UndecidedDigestGroups are gauges, set by the
+	// replica that leads: replicas whose rows differ from a majority of their
+	// group, and groups whose replicas differ without a majority.
+	DivergentReplicas     uint64
+	UndecidedDigestGroups uint64
 	// AuthorityReadHits counts ordinary data point/batch results that passed
 	// the final serialized authority validation. AuthorityReadIndexFallbacks
 	// counts only ReadIndex admissions selected after an authority attempt or
@@ -443,6 +455,7 @@ func (metrics *ProgressMetrics) GroupProgressMetrics(group raftmember.GroupKey) 
 		AppliedEntries: c.appliedEntries.Load(), ReadyPersisted: c.readyPersisted.Load(),
 		CommitAdvancements: c.commitAdvancements.Load(), CommittedEntries: c.committedEntries.Load(),
 		SnapshotsFinished: c.snapshotsFinished.Load(), ReadCompletions: c.readCompletions.Load(),
+		DivergentReplicas: c.divergentReplicas.Load(), UndecidedDigestGroups: c.undecidedDigestGroups.Load(),
 		Faults: c.faults.Load(), AuthorityReadHits: c.authorityReadHits.Load(),
 		AuthorityReadIndexFallbacks:     c.authorityReadIndexFallbacks.Load(),
 		AuthorityReadValidationRetries:  c.authorityReadValidationRetries.Load(),
@@ -470,6 +483,8 @@ func (metrics *ProgressMetrics) Snapshot() ProgressMetricsSnapshot {
 		SnapshotsFinished:               metrics.snapshotsFinished.Load(),
 		ReadCompletions:                 metrics.readCompletions.Load(),
 		Faults:                          metrics.faults.Load(),
+		DivergentReplicas:               metrics.divergentReplicas.Load(),
+		UndecidedDigestGroups:           metrics.undecidedDigestGroups.Load(),
 		AuthorityReadHits:               metrics.authorityReadHits.Load(),
 		AuthorityReadIndexFallbacks:     metrics.authorityReadIndexFallbacks.Load(),
 		AuthorityReadValidationRetries:  metrics.authorityReadValidationRetries.Load(),

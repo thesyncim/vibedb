@@ -18,6 +18,9 @@ type RaftGroupDiagnostics struct {
 	Status               raftmember.RuntimeStatus
 	PublicationAvailable bool
 	Publication          raftmodel.Publication
+	// Digests is what this replica learned as leader by comparing the group's
+	// digests.
+	Digests raftmodel.ReplicaDigestStatus
 	// Progress holds one entry per distinct member of the published
 	// configuration, in member order.
 	Progress []RaftMemberDiagnostics
@@ -72,6 +75,7 @@ func (owner *Owner) observeRaftDiagnostics(group raftmember.GroupKey) (*RaftGrou
 		return dst, nil
 	}
 	dst.PublicationAvailable, dst.Publication = true, publication
+	dst.Digests = owner.host.DigestStatus(group)
 	conf := publication.ConfState
 	if conf == nil {
 		return dst, nil

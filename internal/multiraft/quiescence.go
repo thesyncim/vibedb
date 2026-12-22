@@ -337,9 +337,13 @@ func (host *Host) quiescenceKeepalive(
 		}
 	}
 	if message.GetType() == pb.MsgHeartbeatResp && marker.Present() {
-		offer := group.agreement.offer
+		offer, digest := group.agreement.offer, marker.Digest
+		marker.Digest = raftmodel.ReplicaDigest{}
 		if !offer.Present() || marker != offer || message.GetTerm() != offer.Term {
 			return false
+		}
+		if runtime, ok := group.runtime.(digestRuntime); ok {
+			runtime.ObserveIdleDigest(message.GetFrom(), offer.Term, offer.Commit, digest)
 		}
 		if !slices.Contains(group.agreement.acked, message.GetFrom()) {
 			group.agreement.acked = append(group.agreement.acked, message.GetFrom())
@@ -359,6 +363,16 @@ func (host *Host) quiescenceKeepalive(
 	}
 }
 
+// digestRuntime compares replicas of an idle group; see raftmodel.
+type digestRuntime interface {
+	DigestAt(index uint64) (raftmodel.ReplicaDigest, bool)
+	ObserveIdleDigest(member, term, index uint64, digest raftmodel.ReplicaDigest)
+	ObserveDivergence(changed func(*raftmodel.ReplicaDivergence))
+	DigestStatus() raftmodel.ReplicaDigestStatus
+}
+
+var _ digestRuntime = (*raftmember.Runtime)(nil)
+
 // outboundQuiescence returns the marker the Host stamps beside one outbound
 // message, or the zero marker. Only agreement-phase heartbeats carry one: the
 // leader's current offer on its empty-context heartbeats, and the agreed
@@ -377,6 +391,9 @@ func (host *Host) outboundQuiescence(group *groupState, message *pb.Message) raf
 		agreed := group.agreement.agreed
 		if group.idleQuiescent && agreed.Present() && message.GetTerm() == agreed.Term &&
 			message.GetTo() == agreed.Leader {
+			if runtime, ok := group.runtime.(digestRuntime); ok {
+				agreed.Digest, _ = runtime.DigestAt(agreed.Commit)
+			}
 			return agreed
 		}
 	}

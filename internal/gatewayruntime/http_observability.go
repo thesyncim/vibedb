@@ -333,6 +333,14 @@ func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.Distribute
 	buf.WriteString("# HELP vibedb_rf3_raft_faults_total Sum of Raft faults across sampled group members.\n")
 	buf.WriteString("# TYPE vibedb_rf3_raft_faults_total counter\n")
 	fmt.Fprintf(buf, "vibedb_rf3_raft_faults_total %d\n", agg.Cut.Faults)
+
+	buf.WriteString("# HELP vibedb_rf3_divergent_replicas Replicas whose rows differ from a majority of their Raft group.\n")
+	buf.WriteString("# TYPE vibedb_rf3_divergent_replicas gauge\n")
+	fmt.Fprintf(buf, "vibedb_rf3_divergent_replicas %d\n", agg.Cut.DivergentReplicas)
+
+	buf.WriteString("# HELP vibedb_rf3_undecided_digest_groups Raft groups whose replicas hold different rows without a majority that agrees.\n")
+	buf.WriteString("# TYPE vibedb_rf3_undecided_digest_groups gauge\n")
+	fmt.Fprintf(buf, "vibedb_rf3_undecided_digest_groups %d\n", agg.Cut.UndecidedDigestGroups)
 }
 
 func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetricsSnapshot) {

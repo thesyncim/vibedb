@@ -165,10 +165,13 @@ type QuiescenceMarker struct {
 	Leader      uint64
 	Incarnation uint64
 	Epoch       uint64
+	// Digest is set on a follower's echo only: its digest at Commit, which
+	// the leader compares with its own.
+	Digest raftmodel.ReplicaDigest
 }
 
 // QuiescenceMarkerBytes is the fixed wire width of a present marker.
-const QuiescenceMarkerBytes = 40
+const QuiescenceMarkerBytes = 56
 
 // Present reports whether a marker is carried.
 func (marker QuiescenceMarker) Present() bool { return marker.Term != 0 }
@@ -2246,7 +2249,7 @@ func validateOrdinaryMessage(message *pb.Message) (int, error) {
 			return 0, fmt.Errorf("%w: Raft context exceeds bound", raftmodel.ErrAdmissionBound)
 		}
 	default:
-		if contextBytes != 0 {
+		if !raftmodel.ValidDigestContext(message.GetType(), len(message.GetEntries()) != 0, message.GetContext()) {
 			return 0, errors.New("raftmember: ordinary message has unexpected context")
 		}
 	}

@@ -332,7 +332,8 @@ func writeGatewayMetricCut(writer *vibejson.Writer, cut raftservice.ProgressMetr
 		{"applied_entries", cut.AppliedEntries}, {"ready_persisted", cut.ReadyPersisted},
 		{"snapshots_finished", cut.SnapshotsFinished}, {"read_completions", cut.ReadCompletions},
 		{"raft_faults", cut.Faults}, {"quorum_commit_advancements", cut.CommitAdvancements},
-		{"committed_entries", cut.CommittedEntries}} {
+		{"committed_entries", cut.CommittedEntries},
+		{"divergent_replicas", cut.DivergentReplicas}, {"undecided_digest_groups", cut.UndecidedDigestGroups}} {
 		if err := writer.Key(field.name); err != nil {
 			return err
 		}

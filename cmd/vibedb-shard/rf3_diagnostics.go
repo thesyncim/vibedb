@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -213,6 +214,50 @@ type rf3DiagnosticRaftGroup struct {
 	LearnersNext         []uint64                              `json:"learners_next,omitempty"`
 	AutoLeave            bool                                  `json:"auto_leave"`
 	Progress             []rf3DiagnosticMemberProgress         `json:"progress,omitempty"`
+	// DigestCompared and Divergence are known to the leader only.
+	DigestCompared uint64                   `json:"digest_compared,omitempty"`
+	Divergence     *rf3DiagnosticDivergence `json:"divergence,omitempty"`
+}
+
+// rf3DiagnosticDivergence reports replicas that hold different rows.
+type rf3DiagnosticDivergence struct {
+	FirstIndex uint64                      `json:"first_index"`
+	Index      uint64                      `json:"index"`
+	Checks     uint64                      `json:"checks"`
+	Digests    []rf3DiagnosticMemberDigest `json:"digests"`
+	// Divergent is empty while no majority of the voters agrees.
+	Divergent []uint64 `json:"divergent_member_ids"`
+}
+
+type rf3DiagnosticMemberDigest struct {
+	MemberID uint64 `json:"member_id"`
+	Digest   string `json:"digest"`
+}
+
+func rf3DiagnosticDivergenceJSON(found *raftmodel.ReplicaDivergence) *rf3DiagnosticDivergence {
+	if found == nil {
+		return nil
+	}
+	result := &rf3DiagnosticDivergence{FirstIndex: found.FirstIndex, Index: found.Index, Checks: found.Checks,
+		Divergent: append([]uint64{}, found.Divergent...)}
+	for _, held := range found.Digests {
+		result.Digests = append(result.Digests, rf3DiagnosticMemberDigest{held.Member, hex.EncodeToString(held.Digest[:])})
+	}
+	return result
+}
+
+// formatReplicaDivergence is the log line of one divergence report.
+func formatReplicaDivergence(group raftmember.GroupKey, found raftmodel.ReplicaDivergence) string {
+	verdict := "undecided"
+	if len(found.Divergent) != 0 {
+		verdict = fmt.Sprintf("divergent_members=%d", found.Divergent)
+	}
+	line := fmt.Sprintf("RF3 replicas hold different rows group=%x %s first_index=%d index=%d checks=%d",
+		group.GroupID, verdict, found.FirstIndex, found.Index, found.Checks)
+	for _, held := range found.Digests {
+		line += fmt.Sprintf(" member_%d=%x", held.Member, held.Digest)
+	}
+	return line
 }
 
 // rf3RaftDiagnosticObserver reads one group's Raft state through the
@@ -276,6 +321,8 @@ func applyRF3DiagnosticRaftGroup(group *rf3DiagnosticRaftGroup, observed raftser
 		return
 	}
 	group.PublicationAvailable = true
+	group.DigestCompared = observed.Digests.Compared
+	group.Divergence = rf3DiagnosticDivergenceJSON(observed.Digests.Divergence)
 	group.ReplicaSetVersion = observed.Publication.ReplicaSetVersion
 	conf := observed.Publication.ConfState
 	if conf == nil {

@@ -1063,6 +1063,9 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	progressMetrics.ProposalFailure = func(group raftmember.GroupKey, reason raftservice.ProposalFailureReason) {
 		fmt.Fprintf(os.Stderr, "RF3 proposal admission refused group=%x reason=%s\n", group.GroupID, reason)
 	}
+	progressMetrics.ReplicaDivergence = func(group raftmember.GroupKey, found raftmodel.ReplicaDivergence) {
+		fmt.Fprintln(os.Stderr, formatReplicaDivergence(group, found))
+	}
 	progressMetrics.LeaderTransferSettled = func(report raftservice.LeaderTransferReport) {
 		fmt.Fprintf(os.Stderr, "RF3 leader transfer group=%x from=%d to=%d term=%d result=%s pending_ticks=%d admission=%s settlement=%s\n",
 			report.Group.GroupID, report.From, report.To, report.Term, report.Result, report.PendingTicks,

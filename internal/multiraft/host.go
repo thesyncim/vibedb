@@ -1790,6 +1790,27 @@ func (host *Host) Status(key raftmember.GroupKey) (raftmember.RuntimeStatus, err
 	return group.runtime.Status()
 }
 
+// ObserveDivergence reports changes of the divergence key's local replica
+// knows of as leader, on the Host's owner.
+func (host *Host) ObserveDivergence(key raftmember.GroupKey, changed func(*raftmodel.ReplicaDivergence)) {
+	if group, err := host.lookup(key); err == nil {
+		if runtime, ok := group.runtime.(digestRuntime); ok {
+			runtime.ObserveDivergence(changed)
+		}
+	}
+}
+
+// DigestStatus returns the outcome of the digest checks key's local replica
+// ran as leader.
+func (host *Host) DigestStatus(key raftmember.GroupKey) raftmodel.ReplicaDigestStatus {
+	if group, err := host.lookup(key); err == nil {
+		if runtime, ok := group.runtime.(digestRuntime); ok {
+			return runtime.DigestStatus()
+		}
+	}
+	return raftmodel.ReplicaDigestStatus{}
+}
+
 // Progress returns one member's allocation-free replication progress from the
 // local leader.
 func (host *Host) Progress(

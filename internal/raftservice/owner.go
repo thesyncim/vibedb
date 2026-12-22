@@ -1089,6 +1089,8 @@ type ownerHost interface {
 	Publication(raftmember.GroupKey) (raftmodel.Publication, error)
 	Status(raftmember.GroupKey) (raftmember.RuntimeStatus, error)
 	Progress(raftmember.GroupKey, uint64) (raftmodel.MemberProgress, bool, error)
+	ObserveDivergence(raftmember.GroupKey, func(*raftmodel.ReplicaDivergence))
+	DigestStatus(raftmember.GroupKey) raftmodel.ReplicaDigestStatus
 	DurablePromotion(raftmember.GroupKey, uint64) (raftmember.DurablePromotionProof, bool, error)
 	SnapshotState(raftmember.GroupKey) (replicatedstate.State, error)
 	SnapshotAuthorizationFence(raftmember.GroupKey) (replicatedstate.SnapshotFence, error)
@@ -1231,6 +1233,8 @@ type ownerMember struct {
 	// closedTick is the leader's clock tick in flight for a stale-read
 	// demand, cleared by resetClosedTimestamp.
 	closedTick closedTimestampTick
+	// divergence publishes this replica's digest findings as leader.
+	divergence func(*raftmodel.ReplicaDivergence)
 }
 
 type pendingLeaderTransfer struct {
@@ -1387,7 +1391,7 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 		members[group] = ownerMember{identity: identity, command: options.CommandFences[index],
 			read: source, recovery: recovery, generation: &ownerGeneration{}, pointReadSlot: options.pointReadSlots[group]}
 	}
-	return &Owner{
+	owner := &Owner{
 		registry: options.Registry, host: host, groups: groups, members: members,
 		outbound: options.Outbound, pulse: options.Pulse, limits: limits,
 		authority:        options.MembershipAuthority,
@@ -1399,7 +1403,11 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 		wakeAllNotify:    make(chan struct{}, 1),
 		pendingReads:     make(map[[16]byte]*readDelivery, limits.MaxPendingReadItems),
 		pendingTransfers: make(map[raftmember.GroupKey]*pendingLeaderTransfer),
-	}, nil
+	}
+	for _, group := range groups {
+		owner.observeDivergence(group)
+	}
+	return owner, nil
 }
 
 // proposalIngressCollector holds one bounded, already-accounted prefix of
@@ -3296,6 +3304,7 @@ func (owner *Owner) installExecutionGroupNow(group ExecutionGroup, pointReadSlot
 	owner.storeOwnerMember(key, ownerMember{identity: group.Identity, command: group.Command,
 		read: group.Read, recovery: group.Recovery, generation: &ownerGeneration{}, pointReadSlot: pointReadSlot})
 	owner.groups = append(owner.groups, key)
+	owner.observeDivergence(key)
 	publish()
 	return nil
 }
@@ -3342,6 +3351,7 @@ func (owner *Owner) removeExecutionGroupNow(
 	// Withdraw transport admission before deleting serving metadata.
 	withdraw()
 	owner.resetClosedTimestamp(group, &member)
+	member.withdrawDivergence()
 	delete(owner.members, group)
 	for index, key := range owner.groups {
 		if key == group {
@@ -3861,6 +3871,7 @@ func (owner *Owner) retireReplica(request ownerRequest) error {
 		return err
 	}
 	owner.resetClosedTimestamp(request.group, &member)
+	member.withdrawDivergence()
 	delete(owner.members, request.group)
 	for index, group := range owner.groups {
 		if group != request.group {

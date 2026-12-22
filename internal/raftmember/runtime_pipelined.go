@@ -775,6 +775,7 @@ func (p *pipelinedRuntime) deliverResponse(
 	if response.GetType() == pb.MsgSnap {
 		return p.sendSnapshotBaseProbe(response, send)
 	}
+	p.runtime.node.AttachDigest(response)
 	if _, err := validateOrdinaryMessage(response); err != nil {
 		return p.runtime.fail(err)
 	}
@@ -1033,6 +1034,7 @@ driveDirect:
 
 func (runtime *Runtime) sendDirect(message *pb.Message, send func(OutboundMessage) error) error {
 	p := runtime.pipelined
+	runtime.node.AttachDigest(message)
 	if _, err := validateOrdinaryMessage(message); err != nil {
 		return runtime.fail(err)
 	}

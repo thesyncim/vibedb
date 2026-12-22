@@ -332,7 +332,7 @@ func (registry *StaticRegistry) appendOutbound(
 		binary.BigEndian.PutUint64(header[132:140], plan.version)
 	}
 	if plan.flags == frameFlagQuiescence {
-		putQuiescenceMarker(header[100:132], outbound.Quiescence)
+		putQuiescenceMarker(header[FrameHeaderBytes:], outbound.Quiescence)
 	}
 	return dst, nil
 }
@@ -363,6 +363,7 @@ func putQuiescenceMarker(dst []byte, marker raftmember.QuiescenceMarker) {
 	binary.BigEndian.PutUint64(dst[16:24], marker.Leader)
 	binary.BigEndian.PutUint64(dst[24:32], marker.Incarnation)
 	binary.BigEndian.PutUint64(dst[32:40], marker.Epoch)
+	copy(dst[40:56], marker.Digest[:])
 }
 
 func openQuiescenceMarker(src []byte) raftmember.QuiescenceMarker {
@@ -372,6 +373,7 @@ func openQuiescenceMarker(src []byte) raftmember.QuiescenceMarker {
 		Leader:      binary.BigEndian.Uint64(src[16:24]),
 		Incarnation: binary.BigEndian.Uint64(src[24:32]),
 		Epoch:       binary.BigEndian.Uint64(src[32:40]),
+		Digest:      raftmodel.ReplicaDigest(src[40:56]),
 	}
 }
 
@@ -386,6 +388,9 @@ func validateQuiescenceMarker(marker raftmember.QuiescenceMarker, message *pb.Me
 	case pb.MsgHeartbeat:
 		if marker.Leader != message.GetFrom() {
 			return fmt.Errorf("%w: quiescence offer from a non-leader", ErrInvalidFrame)
+		}
+		if marker.Digest != (raftmodel.ReplicaDigest{}) {
+			return fmt.Errorf("%w: quiescence offer carries a digest", ErrInvalidFrame)
 		}
 	case pb.MsgHeartbeatResp:
 		if marker.Leader != message.GetTo() {

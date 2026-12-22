@@ -84,6 +84,8 @@ type Node struct {
 	// stamps is the leader-side commit-clock projection that lets an entry
 	// carry a compact delta instead of an absolute stamp.
 	stamps entryStampProjection
+	// digests compares this group's replicas; see replica_digest.go.
+	digests replicaDigests
 }
 
 type snapshotBaseProbe struct {
@@ -710,6 +712,7 @@ func (n *Node) SendNextMessage(send func(*pb.Message) error) (bool, error) {
 		baseProbe = snapshotBaseProbe{to: message.GetTo(), term: message.GetTerm()}
 		message = probe
 	}
+	n.AttachDigest(message)
 	if err := send(message); err != nil {
 		return false, fmt.Errorf("raftmodel: send Ready %d message %d: %w", n.readyID, n.messagePos, err)
 	}
@@ -1309,6 +1312,7 @@ func (n *Node) stepMessage(message *pb.Message, clone bool) error {
 			return err
 		}
 	}
+	n.receiveDigest(message)
 	stepped := message
 	if clone {
 		// RawNode may retain entry, snapshot, or ReadIndex protobuf backing beyond
@@ -1358,7 +1362,7 @@ func (n *Node) validateInboundMessage(message *pb.Message) error {
 			return fmt.Errorf("%w: inbound Raft context bytes %d exceed %d", ErrAdmissionBound, contextBytes, MaxReadContextBytes)
 		}
 	default:
-		if contextBytes != 0 {
+		if !ValidDigestContext(message.GetType(), len(message.GetEntries()) != 0, message.GetContext()) {
 			return errors.New("raftmodel: remote message has unexpected context")
 		}
 	}
