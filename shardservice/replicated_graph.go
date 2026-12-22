@@ -26,7 +26,7 @@ func (g *GraphReadResult) set(data []byte) *ShardResponse {
 	g.column[0] = Column{Name: graphColumn, TypeOID: graphOID}
 	g.row[0] = Cell{Bytes: data}
 	g.rows[0] = g.row[:]
-	g.resp = ShardResponse{Kind: ResponseRows, Columns: g.column[:], Rows: g.rows[:]}
+	g.resp = ShardResponse{Kind: ResponseRecords, Columns: g.column[:], Records: g.rows[:]}
 	return &g.resp
 }
 
@@ -39,10 +39,10 @@ func (g *GraphReadResult) Trim() {
 
 // GraphPage validates the entire packed response before the caller can use it.
 func (r *ShardResponse) GraphPage() (graphwalk.Page, error) {
-	if r == nil || r.Kind != ResponseRows || len(r.Columns) != 1 || r.Columns[0].Name != graphColumn || r.Columns[0].TypeOID != graphOID || len(r.Rows) != 1 || len(r.Rows[0]) != 1 || r.Rows[0][0].Null {
+	if r == nil || r.Kind != ResponseRecords || len(r.Columns) != 1 || r.Columns[0].Name != graphColumn || r.Columns[0].TypeOID != graphOID || len(r.Records) != 1 || len(r.Records[0]) != 1 || r.Records[0][0].Null {
 		return graphwalk.Page{}, errBadGraphRead
 	}
-	return graphwalk.DecodePage(r.Rows[0][0].Bytes)
+	return graphwalk.DecodePage(r.Records[0][0].Bytes)
 }
 
 type graphProbeSource interface {
@@ -92,7 +92,7 @@ func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.Dat
 
 // Same framing as EncodeResponse, with no row matrix or per-ID cells.
 func encodeGraphRow(b, data []byte) []byte {
-	b = append(b, tagResponse, 0, 0, 0, 0, wireVersion, uint8(ResponseRows))
+	b = append(b, tagResponse, 0, 0, 0, 0, wireVersion, uint8(ResponseRecords))
 	b = binary.BigEndian.AppendUint32(b, 1)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(graphColumn)))
 	b = append(b, graphColumn...)

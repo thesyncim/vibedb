@@ -51,6 +51,9 @@ func (w *StreamWriter) Reset(columns int, dst []byte) {
 	w.dst, w.rows, w.size = dst, 0, 0
 }
 
+// SetMaxBytes replaces StreamOptions.MaxBytes.
+func (w *StreamWriter) SetMaxBytes(n int) { w.opts.MaxBytes = n }
+
 // Rows reports the rows written since Reset.
 func (w *StreamWriter) Rows() int { return w.rows + w.enc.Rows() }
 
@@ -108,6 +111,12 @@ func (w *StreamWriter) AppendCursor(cursor *query.Cursor, cancel *query.CancelFl
 		}
 	}
 }
+
+// Buffer returns the bytes of the closed batches, after dst.
+func (w *StreamWriter) Buffer() []byte { return w.dst }
+
+// Release drops the writer's references to the last result and buffer.
+func (w *StreamWriter) Release() { w.Reset(0, nil) }
 
 // Finish closes the last batch and returns the buffer. A result always has at
 // least one batch, so an empty one still carries its column count.

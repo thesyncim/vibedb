@@ -66,7 +66,7 @@ func (r *Rows) Row(dst []query.Cell, row int) []query.Cell {
 func (r *Rows) Reset(columns int) {
 	all := r.cols[:cap(r.cols)]
 	for c := range all {
-		clear(all[c][:cap(all[c])])
+		clear(all[c])
 		all[c] = all[c][:0]
 	}
 	if cap(r.cols) < columns {
@@ -180,6 +180,34 @@ func (r *Rows) payloadRange(from, to int) uint64 {
 		}
 	}
 	return uint64(total)
+}
+
+// Fit returns how many rows from position from on have payloads that add up to
+// at most limit bytes, and those bytes.
+func (r *Rows) Fit(from, limit int) (rows, size int) {
+	for at := from; at < r.n; at++ {
+		row := 0
+		for c := range r.cols {
+			row += query.CellPayloadSize(&r.cols[c][at])
+		}
+		if row > limit-size {
+			break
+		}
+		size += row
+		rows++
+	}
+	return rows, size
+}
+
+// SetRun makes r the n rows cursor's NextRun just returned, borrowing them.
+func (r *Rows) SetRun(cursor *query.Cursor, columns, n int) {
+	if cap(r.cols) < columns {
+		r.cols = make([][]query.Cell, columns)
+	}
+	r.cols, r.n = r.cols[:columns], n
+	for c := range r.cols {
+		r.cols[c] = cursor.RunCells(c, n)
+	}
 }
 
 // DecodeLimits bounds what one untrusted stream may decode to.

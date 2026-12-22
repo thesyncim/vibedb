@@ -98,6 +98,14 @@ func (c *Cursor) NextRun(limit int, cancel *CancelFlag) (int, error) {
 	return n, nil
 }
 
+// Unread steps c back over the last n rows of the run NextRun just returned.
+func (c *Cursor) Unread(n int) {
+	c.row -= n
+	if c.left >= 0 {
+		c.left += n
+	}
+}
+
 // RunCells borrows output column col of the n rows NextRun just returned.
 func (c *Cursor) RunCells(col, n int) []Cell {
 	return c.res.Columns[col].Cells[c.cur : c.cur+n]

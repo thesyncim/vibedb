@@ -17,8 +17,7 @@ import (
 
 // DirectSQLTarget allows an in-process local fused SQL read to materialize
 // owned query.Cell values directly into the caller's reusable query.Result
-// and byte arena, skipping intermediate ShardResponse row/cell slices,
-// TypedCells transpose buffers, and unused JSON encodings.
+// and byte arena, skipping the intermediate ShardResponse.
 type DirectSQLTarget struct {
 	// Graph receives a packed read directly when the owner is in process.
 	Graph     *GraphReadResult
@@ -46,12 +45,10 @@ type ReplicatedCall struct {
 
 // ReplicatedReply is the transport-neutral result envelope. SQL is populated
 // for a query result and is detached from the native response frame before a
-// local reply lease is released. TypedCells carries parallel owned query.Cell
-// values when materialized directly on the fused local path.
+// local reply lease is released.
 type ReplicatedReply struct {
-	Response   ReplicatedResponse
-	SQL        *ShardResponse
-	TypedCells []query.Cell
+	Response ReplicatedResponse
+	SQL      *ShardResponse
 }
 
 // ReplicatedReplyLease keeps read buffers and the shared admission charge
@@ -309,7 +306,6 @@ func fillSemanticReplyFromExecutedResponse(dst *ReplicatedReply, response *Repli
 		dst.Response = *response
 	}
 	dst.SQL = response.sqlResult
-	dst.TypedCells = response.typedCells
 	if response.Kind != ReplicatedQueryResult || dst.SQL != nil {
 		return nil
 	}
@@ -521,26 +517,9 @@ func cloneReplicatedReply(reply *ReplicatedReply) *ReplicatedReply {
 	clone.Response.Value = slices.Clone(reply.Response.Value)
 	clone.Response.readLease = nil
 	clone.Response.sqlResult = nil
-	clone.Response.typedCells = nil
 	clone.Response.sqlOwned = false
 	clone.SQL = cloneShardResponse(reply.SQL)
 	clone.Response.sqlResult = clone.SQL
-	if len(reply.TypedCells) != 0 {
-		var arenaBytes int64
-		for _, cell := range reply.TypedCells {
-			arenaBytes += query.OwnedCellBytes(cell)
-		}
-		var arena []byte
-		if arenaBytes > 0 {
-			arena = make([]byte, 0, arenaBytes)
-		}
-		typed := make([]query.Cell, len(reply.TypedCells))
-		for i, cell := range reply.TypedCells {
-			typed[i], arena = query.OwnCellInto(arena, cell)
-		}
-		clone.TypedCells = typed
-		clone.Response.typedCells = typed
-	}
 	return &clone
 }
 
@@ -556,14 +535,14 @@ func cloneShardResponse(response *ShardResponse) *ShardResponse {
 	clone.ErrorMessage = strings.Clone(response.ErrorMessage)
 	clone.ReadPosition.Distribution = distribution.DistributionName(strings.Clone(string(response.ReadPosition.Distribution)))
 	clone.ReadPosition.Shard = distribution.ShardID(strings.Clone(string(response.ReadPosition.Shard)))
-	if response.Rows != nil {
-		clone.Rows = make([][]Cell, len(response.Rows))
+	clone.Rows = response.Rows.Clone()
+	if response.Records != nil {
+		clone.Records = make([][]Cell, len(response.Records))
 	}
-	for rowIndex, row := range response.Rows {
-		clone.Rows[rowIndex] = make([]Cell, len(row))
-		for cellIndex, cell := range row {
-			clone.Rows[rowIndex][cellIndex] = cell
-			clone.Rows[rowIndex][cellIndex].Bytes = slices.Clone(cell.Bytes)
+	for i, record := range response.Records {
+		clone.Records[i] = slices.Clone(record)
+		for j := range record {
+			clone.Records[i][j].Bytes = slices.Clone(record[j].Bytes)
 		}
 	}
 	clone.DocumentScan.Next = slices.Clone(response.DocumentScan.Next)

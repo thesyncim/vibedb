@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -539,35 +540,38 @@ func sqlCursorTerminal(state ReplicatedMemberState, result *ShardResponse, seman
 func (c *sqlCursor) page(ctx context.Context, pageBytes uint32, semanticDirect bool, dst *ReplicatedResponse) (*ReplicatedResponse, bool, error) {
 	cols := len(c.columns)
 	limit := int(pageBytes)
-	var (
-		cells []Cell
-		arena []byte
-		size  int
-		rows  int
-		more  = true
-	)
+	page := sqlCursorPage{columns: cols}
+	if !semanticDirect {
+		frame, err := beginCursorFrame(c.columns)
+		if err != nil {
+			return nil, false, err
+		}
+		page.wire = beginResultRows(frame, cols, maxFrameBody)
+		defer page.abandon()
+	}
+	more := true
 	steps := 0
 fill:
 	for {
-		for c.pending.Next() {
-			for col := range cols {
-				cell := c.pending.Cell(col)
-				if cell.IsNull() {
-					cells = append(cells, Cell{Null: true})
-					size++
-					continue
-				}
-				start := len(arena)
-				if payload := cell.Payload(); len(payload) != 0 {
-					arena = append(arena, payload...)
-				} else {
-					arena = cell.AppendJSON(arena)
-				}
-				cells = append(cells, Cell{Bytes: arena[start:len(arena):len(arena)]})
-				size += 5 + len(arena) - start
+		for {
+			n, err := c.pending.NextRun(min(sqlCursorInputRows, maxRows-page.count), nil)
+			if err != nil {
+				return nil, false, err
 			}
-			rows++
-			if size >= limit || rows >= maxRows {
+			if n == 0 {
+				break
+			}
+			page.run.SetRun(&c.pending, cols, n)
+			fit, size := page.run.Fit(0, limit)
+			if fit == 0 && page.count == 0 {
+				fit, size = 1, limit
+			}
+			c.pending.Unread(n - fit)
+			if err := page.add(&c.pending, fit); err != nil {
+				return nil, false, err
+			}
+			limit -= size
+			if fit < n || limit <= 0 || page.count >= maxRows {
 				break fill
 			}
 		}
@@ -586,43 +590,66 @@ fill:
 		c.pending = cur
 		steps++
 	}
-	// A cell arena that grew moved earlier cells' bytes; rebase every slice
-	// onto the final arena.
-	if len(arena) != 0 {
-		off := 0
-		for i := range cells {
-			if !cells[i].Null {
-				n := len(cells[i].Bytes)
-				cells[i].Bytes = arena[off : off+n : off+n]
-				off += n
-			}
-		}
-	}
-	result := &ShardResponse{Kind: ResponseRows, Columns: c.columns}
-	if rows != 0 {
-		result.Rows = make([][]Cell, rows)
-		for r := range rows {
-			result.Rows[r] = cells[r*cols : (r+1)*cols : (r+1)*cols]
-		}
-	}
+	cursorID := uint64(0)
 	if more {
-		result.CursorID = c.id
-	}
-	if !c.observed.IsEmpty() {
-		result.SetObservedTimestamp(c.observed)
+		cursorID = c.id
 	}
 	response := ensureReplicatedResponse(dst)
 	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: c.state, ReadApplied: c.readApplied}
 	if semanticDirect {
-		response.sqlResult, response.sqlOwned = result, true
-	} else {
-		var encoded bytes.Buffer
-		if err := EncodeResponse(&encoded, result); err != nil {
-			return nil, false, err
+		result := &ShardResponse{Kind: ResponseRows, Columns: c.columns, Rows: page.rows, CursorID: cursorID}
+		if !c.observed.IsEmpty() {
+			result.SetObservedTimestamp(c.observed)
 		}
-		response.Value = encoded.Bytes()
+		response.sqlResult, response.sqlOwned = result, true
+		return response, more, nil
 	}
+	frame, err := finishCursorFrame(page.finish(), c.observed, cursorID)
+	if err != nil {
+		return nil, false, err
+	}
+	response.Value = frame
 	return response, more, nil
+}
+
+// sqlCursorPage collects one page: owned rows for a caller in this process,
+// or the encoded reply for one behind a socket.
+type sqlCursorPage struct {
+	columns int
+	count   int
+	run     colwire.Rows
+	rows    colwire.Rows
+	arena   []byte
+	wire    resultWriter
+}
+
+// add takes the first n rows of page.run, the last rows cursor returned.
+func (p *sqlCursorPage) add(cursor *query.Cursor, n int) error {
+	if n == 0 {
+		return nil
+	}
+	p.count += n
+	if p.wire.StreamWriter != nil {
+		run := p.run.Slice(0, n)
+		if err := p.wire.EncodeRows(&run); err != nil {
+			return errSQLReadFrameBound
+		}
+		return nil
+	}
+	p.rows, p.arena = appendOwnedRun(p.rows, p.arena, cursor, p.columns, n)
+	return nil
+}
+
+func (p *sqlCursorPage) finish() []byte {
+	frame := p.wire.finish()
+	p.wire = resultWriter{}
+	return frame
+}
+
+func (p *sqlCursorPage) abandon() {
+	if p.wire.StreamWriter != nil {
+		p.wire.abandon()
+	}
 }
 
 // SQLCursorCount reports the open shard cursors after closing idle ones.

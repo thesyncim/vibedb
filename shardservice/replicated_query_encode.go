@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -42,101 +43,90 @@ func releaseSQLReadEncodeBuf(bufPtr *[]byte, b []byte) {
 
 var errSQLReadFrameBound = errors.New("shardservice: encoded SQL result exceeds its frame budget")
 
-// encodeSQLReadCursorInto produces the ordinary ResponseRows grammar directly
-// from the borrowed cursor in a single pass, writing into dst[:0] so callers
-// holding a reusable lease buffer avoid per-query frame allocations and copies.
-func encodeSQLReadCursorInto(dst []byte, cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
-	if len(names) > maxColumns {
+// resultWindowFactor relates the two bounds of a reply of limit bytes: its
+// frame stays within limit, and its values before compression within this many
+// times limit. The encoder counts ten bytes for an integer that may be one
+// digit, so a smaller factor would page results that fit as text.
+const resultWindowFactor = 2
+
+// appendResultFrameHead starts a ResponseRows frame in dst.
+func appendResultFrameHead(dst []byte, columns int, name func(int) (string, int32), limit int) ([]byte, error) {
+	if columns > maxColumns {
 		return nil, errFieldTooLarge
 	}
-	limit = min(limit, maxFrameBody+5)
-	// Minimum frame: 5-byte frame header, version, kind, column count,
-	// row count, and trailing absent-position byte.
-	if limit < 16 {
+	size := 15 // frame header, version, kind, column count, result length
+	for i := range columns {
+		text, _ := name(i)
+		size += 8 + len(text)
+		if size >= limit {
+			return nil, errSQLReadFrameBound
+		}
+	}
+	if size >= limit {
 		return nil, errSQLReadFrameBound
 	}
-	// Reserve 1 byte for the trailing absent-position marker written at the end.
-	maxPayloadEnd := limit - 1
-	headerSize := 15
-	for _, name := range names {
-		if 8 > maxPayloadEnd-headerSize || len(name) > maxPayloadEnd-headerSize-8 {
-			return nil, errSQLReadFrameBound
-		}
-		headerSize += 8 + len(name)
-	}
-
 	b := dst[:0]
-	if cap(b) < headerSize+1 {
-		wantCap := min(limit, max(headerSize+1, sqlReadEncodeInitialCap))
-		b = make([]byte, 0, wantCap)
+	if cap(b) <= size {
+		b = make([]byte, 0, min(limit, max(size+1, sqlReadEncodeInitialCap)))
 	}
-
 	b = append(b, tagResponse, 0, 0, 0, 0, wireVersion, uint8(ResponseRows))
-	b = binary.BigEndian.AppendUint32(b, uint32(len(names)))
-	for _, name := range names {
-		b = binary.BigEndian.AppendUint32(b, uint32(len(name)))
-		b = append(b, name...)
-		b = binary.BigEndian.AppendUint32(b, pgOIDJSON)
+	b = binary.BigEndian.AppendUint32(b, uint32(columns))
+	for i := range columns {
+		text, oid := name(i)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(text)))
+		b = append(b, text...)
+		b = binary.BigEndian.AppendUint32(b, uint32(oid))
 	}
-	rowCountAt := len(b)
-	b = append(b, 0, 0, 0, 0)
+	return b, nil
+}
 
-	rows := 0
-	for {
-		next, err := cursor.NextWithCancel(cancel)
-		if err != nil {
-			clear(b)
-			return nil, err
-		}
-		if !next {
-			break
-		}
-		rows++
-		if rows > maxRows || len(names) == 0 {
-			clear(b)
-			return nil, errSQLReadFrameBound
-		}
-		for col := range names {
-			cell := cursor.Cell(col)
-			if cell.IsNull() {
-				if len(b) >= maxPayloadEnd {
-					clear(b)
-					return nil, errSQLReadFrameBound
-				}
-				b = append(b, 1)
-				continue
-			}
-			if maxPayloadEnd-len(b) < 5 {
-				clear(b)
-				return nil, errSQLReadFrameBound
-			}
-			if payload := cell.Payload(); payload != nil {
-				if len(payload) > maxPayloadEnd-len(b)-5 {
-					clear(b)
-					return nil, errSQLReadFrameBound
-				}
-				b = append(b, 0)
-				b = binary.BigEndian.AppendUint32(b, uint32(len(payload)))
-				b = append(b, payload...)
-				continue
-			}
-			if text, ok := cell.TextBytes(); ok && len(text)+2 > maxPayloadEnd-len(b)-5 {
-				clear(b)
-				return nil, errSQLReadFrameBound
-			}
-			b = append(b, 0)
-			lengthAt := len(b)
-			b = append(b, 0, 0, 0, 0)
-			b = cell.AppendJSON(b)
-			if len(b) > maxPayloadEnd {
-				clear(b)
-				return nil, errSQLReadFrameBound
-			}
-			binary.BigEndian.PutUint32(b[lengthAt:lengthAt+4], uint32(len(b)-lengthAt-4))
-		}
-	}
-	binary.BigEndian.PutUint32(b[rowCountAt:rowCountAt+4], uint32(rows))
+func beginCursorFrame(columns []Column) ([]byte, error) {
+	return appendResultFrameHead(nil, len(columns), func(i int) (string, int32) {
+		return columns[i].Name, columns[i].TypeOID
+	}, maxFrameBody)
+}
+
+func finishCursorFrame(b []byte, observed hlc.Timestamp, cursor uint64) ([]byte, error) {
 	b = append(b, 0) // no inner read position; the RF3 envelope carries the fenced cut
+	if !observed.IsEmpty() {
+		b = append(b, observedTimestampMarker)
+		b = observed.AppendBinary(b)
+	}
+	if cursor != 0 {
+		b = append(b, sqlCursorMarker)
+		b = binary.BigEndian.AppendUint64(b, cursor)
+	}
+	if len(b) > maxFrameBody+5 {
+		return nil, errFrameTooLarge
+	}
+	binary.BigEndian.PutUint32(b[1:5], uint32(len(b)-1))
+	return b, nil
+}
+
+// encodeSQLReadCursorInto encodes the cursor's rows as a ResponseRows frame
+// into dst[:0], so callers holding a reusable lease buffer avoid per-query
+// frame allocations and copies. A result past either bound of
+// resultWindowFactor fails with errSQLReadFrameBound.
+func encodeSQLReadCursorInto(dst []byte, cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
+	limit = min(limit, maxFrameBody+5)
+	b, err := appendResultFrameHead(dst, len(names), func(i int) (string, int32) { return names[i], pgOIDJSON }, limit)
+	if err != nil {
+		return nil, err
+	}
+	w := beginResultRows(b, len(names), resultWindowFactor*limit)
+	if err := w.AppendCursor(&cursor, cancel); err != nil {
+		clear(w.abandon())
+		if errors.Is(err, colwire.ErrStreamBytes) {
+			err = errSQLReadFrameBound
+		}
+		return nil, err
+	}
+	rows := w.Rows()
+	b = append(w.finish(), 0) // no inner read position; the RF3 envelope carries the fenced cut
+	if len(b) > limit || rows > maxRows || rows != 0 && len(names) == 0 {
+		clear(b)
+		return nil, errSQLReadFrameBound
+	}
 	binary.BigEndian.PutUint32(b[1:5], uint32(len(b)-1))
 	return b, nil
 }
@@ -210,118 +200,55 @@ func stampEncodedSQLObservedTimestampInto(encoded []byte, ts hlc.Timestamp, limi
 	return out, nil
 }
 
-// materializeSQLReadCursor materializes an owned, detached ShardResponse and
-// parallel flat TypedCells matrix directly from cursor for in-process semantic
-// dispatch, skipping wire framing, decoding, cloning, and gateway JSON
-// reparsing while enforcing the exact same frame-size and row bounds as
-// encodeSQLReadCursor.
-func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) (*ShardResponse, []query.Cell, error) {
+// materializeSQLReadCursor copies the cursor's rows into an owned response for
+// a caller in this process. It charges what encodeSQLReadCursor bounds, the
+// names and the values before compression, against limit.
+func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) (*ShardResponse, error) {
 	if len(names) > maxColumns {
-		return nil, nil, errFieldTooLarge
+		return nil, errFieldTooLarge
 	}
-	limit = min(limit, maxFrameBody+5)
-	size := 16
-	take := func(n int) bool {
-		if n < 0 || n > limit-size {
-			return false
-		}
-		size += n
-		return true
-	}
-	if !take(0) {
-		return nil, nil, errSQLReadFrameBound
-	}
+	left := min(limit, maxFrameBody+5) - 16
 	for _, name := range names {
-		if !take(8) || !take(len(name)) {
-			return nil, nil, errSQLReadFrameBound
-		}
+		left -= 8 + len(name)
 	}
-	cols := len(names)
-	columns := make([]Column, cols)
+	if left < 0 {
+		return nil, errSQLReadFrameBound
+	}
+	columns := make([]Column, len(names))
 	for i, name := range names {
 		columns[i] = Column{Name: strings.Clone(name), TypeOID: pgOIDJSON}
 	}
-	resp := &ShardResponse{
-		Kind:    ResponseRows,
-		Columns: columns,
-	}
-	next, err := cursor.NextWithCancel(cancel)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !next {
-		return resp, nil, nil
-	}
-	if cols == 0 {
-		return nil, nil, errSQLReadFrameBound
-	}
-	cellArena := make([]Cell, 0, cols)
-	typedCells := make([]query.Cell, 0, cols)
-	var byteArena []byte
-	rows := 0
+	resp := &ShardResponse{Kind: ResponseRows, Columns: columns}
+	var (
+		run   colwire.Rows
+		arena []byte
+	)
 	for {
-		rows++
-		if rows > maxRows {
-			return nil, nil, errSQLReadFrameBound
-		}
-		if rows == 2 && cap(cellArena) < 64*cols {
-			nextCells := make([]Cell, len(cellArena), 64*cols)
-			copy(nextCells, cellArena)
-			cellArena = nextCells
-			nextTyped := make([]query.Cell, len(typedCells), 64*cols)
-			copy(nextTyped, typedCells)
-			typedCells = nextTyped
-		}
-		for col := range cols {
-			if !take(1) {
-				return nil, nil, errSQLReadFrameBound
-			}
-			cell := cursor.Cell(col)
-			if cell.IsNull() {
-				cellArena = append(cellArena, Cell{Null: true})
-				typedCells = append(typedCells, query.NullCell())
-				continue
-			}
-			owned, nextArena := query.OwnCellInto(byteArena, cell)
-			byteArena = nextArena
-			typedCells = append(typedCells, owned)
-			var raw []byte
-			if payload := owned.Payload(); len(payload) != 0 {
-				raw = payload
-			} else {
-				start := len(byteArena)
-				byteArena = owned.AppendJSON(byteArena)
-				raw = byteArena[start:len(byteArena):len(byteArena)]
-			}
-			if !take(4) || !take(len(raw)) {
-				return nil, nil, errSQLReadFrameBound
-			}
-			cellArena = append(cellArena, Cell{Bytes: raw})
-		}
-		next, err = cursor.NextWithCancel(cancel)
+		n, err := cursor.NextRun(sqlCursorInputRows, cancel)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		if !next {
-			break
+		if n == 0 {
+			return resp, nil
 		}
+		if len(names) == 0 || resp.Rows.Len()+n > maxRows {
+			return nil, errSQLReadFrameBound
+		}
+		run.SetRun(&cursor, len(names), n)
+		if size := run.PayloadBytes(); size > uint64(left) {
+			return nil, errSQLReadFrameBound
+		} else {
+			left -= int(size)
+		}
+		resp.Rows, arena = appendOwnedRun(resp.Rows, arena, &cursor, len(names), n)
 	}
-	rowSlices := make([][]Cell, rows)
-	for r := range rows {
-		base := r * cols
-		rowSlices[r] = cellArena[base : base+cols : base+cols]
-	}
-	resp.Rows = rowSlices
-	return resp, typedCells, nil
 }
 
 var directSQLRowsResponse = &ShardResponse{Kind: ResponseRows}
 
 // materializeSQLReadCursorDirect writes owned query.Cell values directly into
 // target.Result and target.Arena on the local fused SQL read path, avoiding
-// intermediate ShardResponse row/cell slices, TypedCells transpose arrays,
-// unused JSON conversions, and per-query arena allocations while enforcing the
-// exact same frame-size and row bounds as encodeSQLReadCursor.
+// the intermediate ShardResponse and per-query arena allocations.
 func materializeSQLReadCursorDirect(
 	cursor query.Cursor,
 	names []string,

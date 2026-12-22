@@ -518,7 +518,6 @@ func replicatedSQLPointReadEligible(req *ShardRequest) bool {
 type fencedSQLResult struct {
 	encoded  []byte
 	semantic *ShardResponse
-	typed    []query.Cell
 }
 
 func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Context, request *ReplicatedRequest, state raftservice.ServingState,
@@ -991,7 +990,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		*response = ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
 			ReadApplied: readApplied,
-			sqlResult:   res.semantic, typedCells: res.typed, sqlOwned: true, readLease: lease,
+			sqlResult:   res.semantic, sqlOwned: true, readLease: lease,
 		}
 	} else {
 		*response = ReplicatedResponse{
@@ -1165,7 +1164,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 		*response = ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
 			ReadApplied: point.Fence.Applied,
-			sqlResult:   res.semantic, typedCells: res.typed, sqlOwned: true, readLease: lease,
+			sqlResult:   res.semantic, sqlOwned: true, readLease: lease,
 		}
 	} else {
 		*response = ReplicatedResponse{
@@ -1293,44 +1292,58 @@ func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 	}
 	switch response.Kind {
 	case ResponseRows:
-		if len(response.Columns) > maxColumns || len(response.Rows) > maxRows || response.ErrorKind != 0 || response.ErrorMessage != "" {
+		if len(response.Columns) > maxColumns || response.Rows.Len() > maxRows || len(response.Records) != 0 || response.ErrorKind != 0 || response.ErrorMessage != "" {
 			return false
 		}
-		if !take(8) {
+		if !takeColumns(take, response.Columns) {
 			return false
-		} // column and row counts
-		for _, column := range response.Columns {
-			if !take(8) || !take(len(column.Name)) {
-				return false
-			}
 		}
-		for _, row := range response.Rows {
-			if len(row) != len(response.Columns) {
+		if response.Rows.Len() == 0 {
+			return true
+		}
+		// The values before compression; the frame is smaller.
+		return response.Rows.Columns() == len(response.Columns) &&
+			response.Rows.PayloadBytes() <= uint64(remaining)
+	case ResponseRecords:
+		if len(response.Columns) > maxColumns || len(response.Records) > maxRows || response.Rows.Len() != 0 ||
+			response.ErrorKind != 0 || response.ErrorMessage != "" || !takeColumns(take, response.Columns) {
+			return false
+		}
+		for _, record := range response.Records {
+			if len(record) != len(response.Columns) {
 				return false
 			}
-			for _, cell := range row {
-				if cell.Null && len(cell.Bytes) != 0 {
-					return false
-				}
-				if !take(1) {
-					return false
-				}
-				if !cell.Null && (!take(4) || !take(len(cell.Bytes))) {
+			for _, field := range record {
+				if field.Null && len(field.Bytes) != 0 || !take(1) ||
+					!field.Null && (!take(4) || !take(len(field.Bytes))) {
 					return false
 				}
 			}
 		}
 		return true
 	case ResponseError:
-		return response.ErrorKind.valid() && len(response.Columns) == 0 && len(response.Rows) == 0 &&
+		return response.ErrorKind.valid() && len(response.Columns) == 0 && response.Rows.Len() == 0 && len(response.Records) == 0 &&
 			take(5) && take(len(response.ErrorMessage))
 	default:
 		return false
 	}
 }
 
+// takeColumns charges the column and row counts and the column names.
+func takeColumns(take func(int) bool, columns []Column) bool {
+	if !take(8) {
+		return false
+	}
+	for _, column := range columns {
+		if !take(8) || !take(len(column.Name)) {
+			return false
+		}
+	}
+	return true
+}
+
 func replicatedSemanticSQLResultValid(response *ShardResponse) bool {
-	return (response != nil && (response.Kind == ResponseRows || response.Kind == ResponseError)) &&
+	return (response != nil && (response.Kind == ResponseRows || response.Kind == ResponseRecords || response.Kind == ResponseError)) &&
 		replicatedSQLResponseFits(response, MaxReplicatedSQLResultBytes)
 }
 
@@ -1415,7 +1428,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		if lookupErr != nil {
 			resp = classifyError(lookupErr)
 		} else {
-			resp = RowsResponse([]Column{{Name: "locator", TypeOID: pgOIDJSON}}, outRows)
+			resp = RecordsResponse([]Column{{Name: "locator", TypeOID: pgOIDJSON}}, outRows)
 		}
 		if semanticDirect {
 			if !replicatedSQLResponseFits(resp, budget.resultBytes) {
@@ -1466,8 +1479,8 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 			sem, matErr := materializeSQLReadCursorDirect(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag, frame.directSQL)
 			return fencedSQLResult{semantic: sem}, matErr
 		}
-		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-		return fencedSQLResult{semantic: sem, typed: typed}, matErr
+		sem, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+		return fencedSQLResult{semantic: sem}, matErr
 	}
 	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 	if encErr == nil {
@@ -1601,8 +1614,8 @@ func executeFencedSQLPointBudget(
 			sem, matErr := materializeSQLReadCursorDirect(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag, frame.directSQL)
 			return fencedSQLResult{semantic: sem}, matErr
 		}
-		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-		return fencedSQLResult{semantic: sem, typed: typed}, matErr
+		sem, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+		return fencedSQLResult{semantic: sem}, matErr
 	}
 	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 	if encErr == nil {
@@ -1648,7 +1661,7 @@ func executeFencedSQLLease(
 					cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag, directSQL,
 				)
 			} else {
-				res.semantic, res.typed, err = materializeSQLReadCursor(
+				res.semantic, err = materializeSQLReadCursor(
 					cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag,
 				)
 			}

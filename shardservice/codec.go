@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
@@ -2561,13 +2562,27 @@ func EncodeResponse(w io.Writer, resp *ShardResponse) error {
 // arena, retaining it for the next call.
 func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	if resp == nil {
-		return errors.New("shardservice: EncodeResponse requires a non-nil response")
+		return errNilResponse
+	}
+	e := newFrameEncoder(f.arena, len(resp.Exchange.Batch.Data))
+	defer func() { f.arena = keepFrameArena(e.b) }()
+	if err := appendShardResponse(&e, resp); err != nil {
+		return err
+	}
+	return writeEncodedFrame(w, tagResponse, e.b)
+}
+
+var errNilResponse = errors.New("shardservice: a nil response cannot be encoded")
+
+// appendShardResponse appends the body of resp's frame.
+func appendShardResponse(e *encbuf, resp *ShardResponse) error {
+	if resp == nil {
+		return errNilResponse
 	}
 	if !resp.Kind.valid() {
 		return errBadEnum
 	}
-	if resp.HasReadPosition && resp.Kind != ResponseRows &&
-		(resp.Kind != ResponseRowBatch || !resp.RowBatch.Final) {
+	if resp.HasReadPosition && !resp.Kind.carriesReadPosition(resp.RowBatch.Final) {
 		return errUnexpectedReadPosition
 	}
 	if err := validateTransactionReply(resp.Transaction); err != nil {
@@ -2577,7 +2592,7 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		return errBadRowBatch
 	}
 	if !resp.DocumentScan.canonical() ||
-		(resp.DocumentScan.Present && resp.Kind != ResponseRows) {
+		(resp.DocumentScan.Present && resp.Kind != ResponseRecords) {
 		return errBadDocumentScan
 	}
 	if !resp.Exchange.canonical() {
@@ -2585,48 +2600,51 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	}
 	if resp.Exchange.present() && (resp.Kind != ResponseCompletion || resp.RowsAffected != 0 ||
 		resp.HasReadPosition || resp.DocumentScan.Present ||
-		resp.Transaction.Role != TransactionRoleNone || len(resp.Columns) != 0 || len(resp.Rows) != 0) {
+		resp.Transaction.Role != TransactionRoleNone || len(resp.Columns) != 0 || resp.Rows.Len() != 0) {
 		return errBadExchange
 	}
+	if (resp.Rows.Len() != 0 && resp.Kind != ResponseRows && resp.Kind != ResponseRowBatch) ||
+		(len(resp.Records) != 0 && resp.Kind != ResponseRecords) {
+		return errRowArity
+	}
 
-	e := newFrameEncoder(f.arena, len(resp.Exchange.Batch.Data))
-	defer func() { f.arena = keepFrameArena(e.b) }()
 	e.u8(wireVersion)
 	e.u8(uint8(resp.Kind))
 	switch resp.Kind {
 	case ResponseRows:
-		if len(resp.Columns) > maxColumns {
+		if err := appendResponseColumns(e, resp.Columns); err != nil {
+			return err
+		}
+		if err := appendResultRows(e, &resp.Rows, len(resp.Columns)); err != nil {
+			return err
+		}
+	case ResponseRecords:
+		if err := appendResponseColumns(e, resp.Columns); err != nil {
+			return err
+		}
+		if len(resp.Records) > maxRows {
 			return errFieldTooLarge
 		}
-		if len(resp.Rows) > maxRows {
-			return errFieldTooLarge
-		}
-		e.u32(uint32(len(resp.Columns)))
-		for i := range resp.Columns {
-			e.str(resp.Columns[i].Name)
-			e.u32(uint32(resp.Columns[i].TypeOID))
-		}
-		e.u32(uint32(len(resp.Rows)))
-		for i := range resp.Rows {
-			if len(resp.Rows[i]) != len(resp.Columns) {
+		e.u32(uint32(len(resp.Records)))
+		for _, record := range resp.Records {
+			if len(record) != len(resp.Columns) {
 				return errRowArity
 			}
-			for j := range resp.Rows[i] {
-				c := resp.Rows[i][j]
-				if c.Null {
+			for _, field := range record {
+				if field.Null {
 					e.u8(1)
 				} else {
 					e.u8(0)
-					e.bytes(c.Bytes)
+					e.bytes(field.Bytes)
 				}
 			}
 		}
 	case ResponseRowBatch:
 		batch := resp.RowBatch
 		if batch.ColumnCount == 0 || batch.ColumnCount > maxColumns ||
-			len(resp.Rows) > int(MaxRowBatchRows) ||
-			uint64(len(resp.Rows))*uint64(batch.ColumnCount) > uint64(MaxRowBatchCells) ||
-			(!batch.Final && len(resp.Rows) == 0) {
+			resp.Rows.Len() > int(MaxRowBatchRows) ||
+			uint64(resp.Rows.Len())*uint64(batch.ColumnCount) > uint64(MaxRowBatchCells) ||
+			(!batch.Final && resp.Rows.Len() == 0) {
 			return errBadRowBatch
 		}
 		if batch.Sequence == 0 {
@@ -2643,26 +2661,12 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 			e.u8(0)
 		}
 		e.u32(batch.ColumnCount)
-		if batch.Sequence == 0 {
-			for i := range resp.Columns {
-				e.str(resp.Columns[i].Name)
-				e.u32(uint32(resp.Columns[i].TypeOID))
-			}
+		for i := range resp.Columns {
+			e.str(resp.Columns[i].Name)
+			e.u32(uint32(resp.Columns[i].TypeOID))
 		}
-		e.u32(uint32(len(resp.Rows)))
-		for i := range resp.Rows {
-			if len(resp.Rows[i]) != int(batch.ColumnCount) {
-				return errRowArity
-			}
-			for j := range resp.Rows[i] {
-				c := resp.Rows[i][j]
-				if c.Null {
-					e.u8(1)
-				} else {
-					e.u8(0)
-					e.bytes(c.Bytes)
-				}
-			}
+		if err := appendResultRows(e, &resp.Rows, int(batch.ColumnCount)); err != nil {
+			return err
 		}
 	case ResponseCompletion:
 		e.u64(uint64(resp.RowsAffected))
@@ -2687,11 +2691,11 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	}
 	if resp.Exchange.present() {
 		e.u8(exchangeMarker)
-		encodeExchangeReply(&e, resp.Exchange)
+		encodeExchangeReply(e, resp.Exchange)
 	}
 	if resp.Transaction.Role != TransactionRoleNone {
 		e.u8(transactionMarker)
-		encodeTransactionReply(&e, resp.Transaction)
+		encodeTransactionReply(e, resp.Transaction)
 	}
 	if obs := resp.ObservedTimestamp(); !obs.IsEmpty() {
 		e.u8(observedTimestampMarker)
@@ -2704,10 +2708,19 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		e.u8(sqlCursorMarker)
 		e.u64(resp.CursorID)
 	}
-	if e.err != nil {
-		return e.err
+	return e.err
+}
+
+func appendResponseColumns(e *encbuf, columns []Column) error {
+	if len(columns) > maxColumns {
+		return errFieldTooLarge
 	}
-	return writeEncodedFrame(w, tagResponse, e.b)
+	e.u32(uint32(len(columns)))
+	for i := range columns {
+		e.str(columns[i].Name)
+		e.u32(uint32(columns[i].TypeOID))
+	}
+	return nil
 }
 
 // errRowArity reports a row whose cell count does not match the column count.
@@ -2723,14 +2736,16 @@ func DecodeResponse(r io.Reader) (*ShardResponse, error) {
 	return decodeResponseBody(body)
 }
 
-// ResponseDecodeWorkspace owns reusable decode slices for ResponseRows frames.
+// ResponseDecodeWorkspace owns the reusable decode state of result frames.
 // Callers must not use a workspace concurrently or retain decoded slices across
 // subsequent DecodeReplicatedSQLResponseInto calls on the same workspace.
 type ResponseDecodeWorkspace struct {
 	Response ShardResponse
 	Columns  []Column
-	Rows     [][]Cell
+	Records  [][]Cell
 	Cells    []Cell
+	rows     colwire.Rows
+	decoder  colwire.Decoder
 }
 
 // Reset clears pointer references in the workspace while retaining reasonable
@@ -2739,18 +2754,25 @@ func (ws *ResponseDecodeWorkspace) Reset() {
 	if ws == nil {
 		return
 	}
+	// A large result leaves no storage behind.
+	if ws.rows.Len() > 1024 || ws.rows.Len()*ws.rows.Columns() > 8192 {
+		ws.rows, ws.decoder = colwire.Rows{}, colwire.Decoder{}
+	} else {
+		ws.rows.Reset(0)
+		ws.decoder.Release()
+	}
 	ws.Response = ShardResponse{}
 	clear(ws.Columns)
 	ws.Columns = ws.Columns[:0]
-	clear(ws.Rows)
-	ws.Rows = ws.Rows[:0]
+	clear(ws.Records)
+	ws.Records = ws.Records[:0]
 	clear(ws.Cells)
 	ws.Cells = ws.Cells[:0]
 	if cap(ws.Columns) > 256 {
 		ws.Columns = nil
 	}
-	if cap(ws.Rows) > 1024 {
-		ws.Rows = nil
+	if cap(ws.Records) > 1024 {
+		ws.Records = nil
 	}
 	if cap(ws.Cells) > 8192 {
 		ws.Cells = nil
@@ -2784,76 +2806,14 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 	}
 	switch kind {
 	case ResponseRows:
-		// Each column occupies at least a 4-byte name length plus a 4-byte OID.
-		nc := d.count(8, maxColumns)
-		if nc > 0 {
-			if ws != nil {
-				if cap(ws.Columns) < nc {
-					ws.Columns = make([]Column, nc)
-				} else {
-					ws.Columns = ws.Columns[:nc]
-				}
-				resp.Columns = ws.Columns
-			} else {
-				resp.Columns = make([]Column, nc)
-			}
-			for i := 0; i < nc; i++ {
-				resp.Columns[i].Name = byteview.String(d.slice())
-				resp.Columns[i].TypeOID = int32(d.u32())
-			}
+		resp.Columns = d.responseColumns(ws)
+		if err := d.resultRows(resp, len(resp.Columns), maxRows, ws); err != nil {
+			return nil, err
 		}
-		// A zero-column result set carries no rows; reject rows without columns
-		// so a tiny frame cannot name an enormous row count.
-		perRow := nc // each cell occupies at least its one-byte null flag
-		nr := d.count(perRow, maxRows)
-		if d.bad() {
-			return nil, d.why
-		}
-		if nc == 0 && nr != 0 {
-			return nil, errRowArity
-		}
-		if nr > 0 {
-			totalCells := nr * nc
-			var cells []Cell
-			if ws != nil {
-				if cap(ws.Rows) < nr {
-					ws.Rows = make([][]Cell, nr)
-				} else {
-					ws.Rows = ws.Rows[:nr]
-				}
-				resp.Rows = ws.Rows
-				if cap(ws.Cells) < totalCells {
-					ws.Cells = make([]Cell, totalCells)
-				} else {
-					ws.Cells = ws.Cells[:totalCells]
-				}
-				cells = ws.Cells
-			} else {
-				resp.Rows = make([][]Cell, nr)
-				// d.count proved that nr*nc fits in the bounded frame. Retain
-				// one cell slab and the owned frame, as for ResponseRowBatch.
-				cells = make([]Cell, totalCells)
-			}
-			for i := 0; i < nr; i++ {
-				start := i * nc
-				row := cells[start : start+nc : start+nc]
-				for j := 0; j < nc; j++ {
-					marker := d.u8()
-					if marker > 1 {
-						return nil, errBadEnum
-					}
-					if marker == 1 {
-						row[j] = Cell{Null: true}
-					} else {
-						payload := d.slice()
-						row[j] = Cell{Bytes: payload[:len(payload):len(payload)]}
-					}
-				}
-				resp.Rows[i] = row
-				if d.bad() {
-					break
-				}
-			}
+	case ResponseRecords:
+		resp.Columns = d.responseColumns(ws)
+		if err := d.records(resp, ws); err != nil {
+			return nil, err
 		}
 	case ResponseRowBatch:
 		resp.RowBatch.Sequence = d.u32()
@@ -2875,36 +2835,14 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 				resp.Columns[i].TypeOID = int32(d.u32())
 			}
 		}
-		nr := d.count(nc, maxRows)
-		if d.bad() || nr > int(MaxRowBatchRows) ||
-			uint64(nr)*uint64(nc) > uint64(MaxRowBatchCells) ||
-			(!resp.RowBatch.Final && nr == 0) {
-			return nil, errBadRowBatch
+		if d.bad() {
+			return nil, d.why
 		}
-		if nr != 0 {
-			resp.Rows = make([][]Cell, nr)
-			cells := make([]Cell, nr*nc)
-			for i := range resp.Rows {
-				start := i * nc
-				row := cells[start : start+nc : start+nc]
-				for j := range row {
-					marker := d.u8()
-					if marker > 1 {
-						return nil, errBadEnum
-					}
-					if marker == 1 {
-						row[j] = Cell{Null: true}
-					} else {
-						// The response owns this bounded frame through its cell
-						// slices, avoiding one payload allocation per cell.
-						row[j] = Cell{Bytes: d.slice()}
-					}
-				}
-				resp.Rows[i] = row
-				if d.bad() {
-					break
-				}
-			}
+		if err := d.resultRows(resp, nc, min(int(MaxRowBatchRows), int(MaxRowBatchCells)/nc), ws); err != nil {
+			return nil, err
+		}
+		if !resp.RowBatch.Final && resp.Rows.Len() == 0 {
+			return nil, errBadRowBatch
 		}
 	case ResponseCompletion:
 		resp.RowsAffected = int64(d.u64())
@@ -2923,8 +2861,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 	if err != nil {
 		return nil, err
 	}
-	if resp.HasReadPosition && kind != ResponseRows &&
-		(kind != ResponseRowBatch || !resp.RowBatch.Final) {
+	if resp.HasReadPosition && !kind.carriesReadPosition(resp.RowBatch.Final) {
 		return nil, errUnexpectedReadPosition
 	}
 	if len(d.b) != 0 && d.b[0] == documentScanMarker {
@@ -2936,7 +2873,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 		resp.DocumentScan = DocumentScanReply{
 			Present: true, Complete: complete == 1, Next: d.bytesCopy(),
 		}
-		if d.bad() || !resp.DocumentScan.canonical() || kind != ResponseRows {
+		if d.bad() || !resp.DocumentScan.canonical() || kind != ResponseRecords {
 			return nil, errBadDocumentScan
 		}
 	}
