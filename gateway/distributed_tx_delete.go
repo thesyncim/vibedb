@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -67,6 +68,41 @@ func (s *DistributedTxSession) execDeleteRows(
 		affected++
 		return nil
 	}
+	deleteAll := func(matched []distributedCandidateRow, given bool) error {
+		if len(globalIndexes) == 0 || len(matched) <= 1 {
+			return applyInKeyOrder(matched, given, remove)
+		}
+		if !given {
+			slices.SortFunc(matched, func(a, b distributedCandidateRow) int { return bytes.Compare(a.key, b.key) })
+		}
+		if actions {
+			for i := range matched {
+				if _, err := constraints.BeforeImages(nil, matched[i].doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
+					return err
+				}
+			}
+		}
+		if err := s.stageGlobalIndexDeletesBatch(ctx, table, globalIndexes, matched, &gidxWS); err != nil {
+			return err
+		}
+		for i := range matched {
+			row := matched[i]
+			if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
+				return wrapDistributedTxError(err)
+			}
+			if keepDeleted || wantReturning {
+				doc := bytes.Clone(row.doc)
+				if keepDeleted {
+					deletedDocs = append(deletedDocs, doc)
+				}
+				if wantReturning {
+					returningDocs = append(returningDocs, doc)
+				}
+			}
+			affected++
+		}
+		return nil
+	}
 
 	dml, err := query.PrepareParsedDML(text, parsed)
 	if err != nil {
@@ -81,14 +117,14 @@ func (s *DistributedTxSession) execDeleteRows(
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		if err := applyInKeyOrder(matched, len(del.OrderBy) != 0 || del.Limit != nil, remove); err != nil {
+		if err := deleteAll(matched, len(del.OrderBy) != 0 || del.Limit != nil); err != nil {
 			return driver.Result{}, nil, err
 		}
 	} else {
-		// Triggers and RETURNING see the rows in primary-key order.
+		// Triggers, RETURNING, and batched global index deletes collect rows first.
 		visit := remove
 		var matched []distributedCandidateRow
-		if actions || wantReturning {
+		if actions || wantReturning || len(globalIndexes) > 0 {
 			visit = func(row distributedCandidateRow) error {
 				matched = append(matched, row.clone())
 				return nil
@@ -97,7 +133,7 @@ func (s *DistributedTxSession) execDeleteRows(
 		if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, visit); err != nil {
 			return driver.Result{}, nil, err
 		}
-		if err := applyInKeyOrder(matched, false, remove); err != nil {
+		if err := deleteAll(matched, false); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}

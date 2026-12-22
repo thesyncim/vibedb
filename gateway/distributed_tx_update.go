@@ -384,74 +384,7 @@ func (s *DistributedTxSession) stageRowUpdates(
 	updates []distributedRowUpdate,
 	gidx *globalIndexUpdates,
 ) error {
-	taken, err := s.readMovedKeys(ctx, snap, table, updates)
-	if err != nil {
-		return err
-	}
-	for i := range updates {
-		u := &updates[i]
-		groupID, key := u.row.groupID, u.row.key
-		if u.newOrderedKey != nil {
-			taken[string(key)] = false
-			groupID, key = u.newGroupID, u.newKey
-			if taken[string(key)] {
-				return driver.ErrDuplicatePrimaryKey
-			}
-			taken[string(key)] = true
-			if err := s.txn.Delete(ctx, u.row.groupID, u.row.key); err != nil {
-				return wrapDistributedTxError(err)
-			}
-		}
-		if len(gidx.programs) > 0 {
-			if err := gidx.release(ctx, s, u.row.doc, u.newDoc); err != nil {
-				return err
-			}
-			if err := gidx.claim(ctx, s); err != nil {
-				return err
-			}
-		}
-		if err := s.putRow(ctx, constraints, groupID, key, u.newDoc); err != nil {
-			return wrapDistributedTxError(err)
-		}
-	}
-	return nil
-}
-
-// readMovedKeys routes every moved row and reports which of their new keys
-// the table holds before the statement, with one read per destination group.
-func (s *DistributedTxSession) readMovedKeys(ctx context.Context, snap *Snapshot, table string, updates []distributedRowUpdate) (map[string]bool, error) {
-	var byGroup map[uint64][][]byte
-	for i := range updates {
-		u := &updates[i]
-		if u.newOrderedKey == nil {
-			continue
-		}
-		var err error
-		if u.newGroupID, _, err = s.routeTableKey(snap, table, u.newOrderedKey); err != nil {
-			return nil, err
-		}
-		if u.newKey, _, err = encodeTableDistributedKey(table, u.newOrderedKey); err != nil {
-			return nil, err
-		}
-		if byGroup == nil {
-			byGroup = make(map[uint64][][]byte, 4)
-		}
-		byGroup[u.newGroupID] = append(byGroup[u.newGroupID], u.newKey)
-	}
-	if byGroup == nil {
-		return nil, nil
-	}
-	taken := make(map[string]bool)
-	for groupID, keys := range byGroup {
-		_, found, err := s.txn.ReadBatch(ctx, groupID, keys)
-		if err != nil {
-			return nil, wrapDistributedTxError(err)
-		}
-		for i, key := range keys {
-			taken[string(key)] = found[i]
-		}
-	}
-	return taken, nil
+	return s.batchReadAndStageUpdates(ctx, snap, table, constraints, updates, gidx.programs)
 }
 
 // mutationNeedsSelect reports whether an UPDATE or DELETE chooses its rows by

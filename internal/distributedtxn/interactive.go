@@ -1933,9 +1933,8 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if err := t.checkActiveLocked(ctx); err != nil {
+		t.mu.Unlock()
 		return nil, false, err
 	}
 	t.touchActivityLocked()
@@ -1944,6 +1943,7 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			if staged, ok := t.ws.stagedVersion(&t.ws.groups[gidx], key, fence); ok {
+				t.mu.Unlock()
 				if staged.op == WriteOpDelete {
 					return nil, false, nil
 				}
@@ -1951,13 +1951,17 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 			}
 		}
 	}
+	cut := t.readCut
+	txnID := t.id
+	t.mu.Unlock()
 
-	// 2. Read shard MVCC state at t.readCut, handling intent conflicts and uncertainty restarts.
+	// 2. Read shard MVCC state at cut without holding t.mu, so concurrent
+	// single-key reads across shards run in parallel.
 	uncertaintyRestarts := 0
 	intentRetries := 0
 
 	for {
-		res, err := t.coord.cfg.Participants.ReadMVCC(ctx, groupID, key, t.readCut, t.id)
+		res, err := t.coord.cfg.Participants.ReadMVCC(ctx, groupID, key, cut, txnID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1973,13 +1977,28 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 					continue
 				}
 			}
+			t.mu.Lock()
 			t.bumpConflictTSLocked(res.VersionTS)
+			t.mu.Unlock()
 			return nil, false, &WriteConflictError{
 				GroupID:       groupID,
 				Key:           bytes.Clone(key),
 				ConflictTxnID: res.ConflictTxnID,
 				ConflictTS:    res.VersionTS,
 			}
+		}
+
+		t.mu.Lock()
+		if err := t.checkActiveLocked(ctx); err != nil {
+			t.mu.Unlock()
+			return nil, false, err
+		}
+		t.touchActivityLocked()
+		if !t.readCut.ReadTS.Equal(cut.ReadTS) {
+			// Another concurrent reader restarted the cut; re-read at the new cut.
+			cut = t.readCut
+			t.mu.Unlock()
+			continue
 		}
 
 		if res.Decision == hlc.ReadUncertainRestart {
@@ -1994,10 +2013,13 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 				if !nextCut.ReadTS.Equal(t.readCut.ReadTS) {
 					t.readCut = nextCut
 					t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
+					cut = nextCut
 					uncertaintyRestarts++
+					t.mu.Unlock()
 					continue
 				}
 			}
+			t.mu.Unlock()
 			return nil, false, &RestartRequiredError{
 				GroupID:    groupID,
 				ObservedTS: res.VersionTS,
@@ -2007,10 +2029,12 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 		// ReadVisible: record key in readSet for serializable commit validation.
 		if !covered {
 			if err := t.recordReadLocked(groupID, key); err != nil {
+				t.mu.Unlock()
 				return nil, false, err
 			}
 		}
 		t.touchActivityLocked()
+		t.mu.Unlock()
 		if !res.Found {
 			return nil, false, nil
 		}
