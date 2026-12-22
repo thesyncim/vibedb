@@ -40,15 +40,10 @@ func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *S
 			popTransitionBatch(&s.batch)
 		}
 	}()
-	work := clusterTriggers{Table: c}
 	statement := c.HasStatementTriggers(event)
-	work.Add(event, statement)
-	if parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil {
-		conflict := c.HasStatementTriggers(sqlast.TriggerUpdate)
-		statement = statement || conflict
-		work.Add(sqlast.TriggerUpdate, conflict)
-	}
-	if !statement {
+	hasConflict := parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil
+	conflict := hasConflict && c.HasStatementTriggers(sqlast.TriggerUpdate)
+	if !statement && !conflict {
 		res, docs, err := s.execRows(ctx, snap, parsed, text, args, c, event, nil, nil, image)
 		if err == nil && len(s.cascades) != cascades {
 			err = s.finishCascades(ctx, cascades)
@@ -60,7 +55,11 @@ func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *S
 	}
 	e := s.borrowTriggerEmitter(ctx, snap)
 	defer e.release()
-	work.Engine = e
+	work := clusterTriggers{Table: c, Engine: e}
+	work.Add(event, statement)
+	if hasConflict {
+		work.Add(sqlast.TriggerUpdate, conflict)
+	}
 	if err := work.Before(ctx); err != nil {
 		return driver.Result{}, nil, err
 	}
