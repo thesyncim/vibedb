@@ -50,6 +50,15 @@ type SchemaTransitionView struct {
 	raw []byte
 }
 
+// SameChange reports whether v and other are proposals of one schema change:
+// the same request, authorization, source and target. Each member seals its own
+// catalog CAS into the proposal it makes, so that digest may differ.
+func (v SchemaTransitionView) SameChange(other SchemaTransitionView) bool {
+	a, b := v.SchemaTransition, other.SchemaTransition
+	a.CatalogCASDigest, b.CatalogCASDigest = [sha256.Size]byte{}, [sha256.Size]byte{}
+	return a == b
+}
+
 func (v SchemaTransitionView) Bytes() []byte { return v.raw[:len(v.raw):len(v.raw)] }
 
 func AppendSchemaTransition(dst []byte, transition SchemaTransition) ([]byte, error) {

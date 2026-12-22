@@ -376,7 +376,7 @@ func OpenReplicatedShardStoreWithApply(
 		machineTransition := transition
 		if openOptions.SchemaCommittedTransition != "" {
 			committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
-			if committedErr != nil || !replicatedSchemaTransitionEqualExceptCatalogCAS(transition, committed) {
+			if committedErr != nil || !transition.SameChange(committed) {
 				return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
 			}
 			machineCommand = []byte(openOptions.SchemaCommittedTransition)

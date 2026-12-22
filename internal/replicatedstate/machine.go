@@ -2447,7 +2447,7 @@ func (m *Machine) ObserveSchemaTransitionAlias(local, committed []byte) (uint64,
 	localTransition, localErr := OpenSchemaTransition(local)
 	committedTransition, committedErr := OpenSchemaTransition(committed)
 	if localErr != nil || committedErr != nil ||
-		!schemaTransitionEqualExceptCatalogCAS(localTransition, committedTransition) {
+		!localTransition.SameChange(committedTransition) {
 		return 0, false, errors.Join(localErr, committedErr, ErrSchemaTransition)
 	}
 	applied, observed, err := m.ObserveSchemaTransition(committed)

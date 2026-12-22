@@ -829,7 +829,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	machineTransition := transition
 	if openOptions.SchemaCommittedTransition != "" {
 		committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
-		if committedErr != nil || !replicatedSchemaTransitionEqualExceptCatalogCAS(transition, committed) {
+		if committedErr != nil || !transition.SameChange(committed) {
 			return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
 		}
 		machineCommand = []byte(openOptions.SchemaCommittedTransition)
@@ -877,14 +877,6 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 		return nil, err
 	}
 	return &Database{connector: &dbConnector{db: core}}, nil
-}
-
-func replicatedSchemaTransitionEqualExceptCatalogCAS(
-	a, b replicatedstate.SchemaTransitionView,
-) bool {
-	left, right := a.SchemaTransition, b.SchemaTransition
-	left.CatalogCASDigest, right.CatalogCASDigest = [sha256.Size]byte{}, [sha256.Size]byte{}
-	return left == right
 }
 
 // PersistReplicatedSchemaTransition records the exact authorized command

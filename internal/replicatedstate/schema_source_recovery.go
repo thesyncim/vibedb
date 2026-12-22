@@ -63,11 +63,14 @@ func (m *Machine) validateOpenedSchemaSource(state State, prepared openInputs) e
 		}
 		return ErrSchemaSourceNotCommitted
 	}
+	if len(p.CommittedCommand) == 0 && p.UncommittedThrough >= state.Applied {
+		return fmt.Errorf("%w: the log commits another change at %d", ErrSchemaTransition, state.Applied)
+	}
 	meta := raftmodel.ApplyMeta{Index: state.Applied, Term: state.LastTerm, Type: state.LastEntryType}
 	committedCommand := p.Command
 	if len(p.CommittedCommand) != 0 {
 		committedTransition, committedErr := OpenSchemaTransition(p.CommittedCommand)
-		if committedErr != nil || !schemaTransitionEqualExceptCatalogCAS(transition, committedTransition) {
+		if committedErr != nil || !transition.SameChange(committedTransition) {
 			return errors.Join(ErrSchemaTransition, committedErr)
 		}
 		committedCommand = p.CommittedCommand
@@ -103,10 +106,4 @@ func (m *Machine) validateOpenedSchemaSource(state State, prepared openInputs) e
 	return m.checkpointGroup.ObserveCommittedSourceMembershipTransition(
 		p.Membership, transition.RequestDigest, state.Applied, sha256.Sum256(p.Command),
 	)
-}
-
-func schemaTransitionEqualExceptCatalogCAS(a, b SchemaTransitionView) bool {
-	left, right := a.SchemaTransition, b.SchemaTransition
-	left.CatalogCASDigest, right.CatalogCASDigest = [sha256.Size]byte{}, [sha256.Size]byte{}
-	return left == right
 }

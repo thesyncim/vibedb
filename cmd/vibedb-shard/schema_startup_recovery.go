@@ -105,16 +105,17 @@ func rf3SchemaSourceRecoveryOpening(
 		return nil, fmt.Errorf("inspect retained schema log bounds: %w", err)
 	}
 	if commit = min(commit, last); commit > source {
-		index, committed, found, err := rf3SchemaFirstTransition(wal, source, commit)
+		index, committed, found, err := rf3SchemaFirstTransition(wal, source, commit, &transition)
 		if err != nil {
 			return nil, fmt.Errorf("inspect retained schema command: %w", err)
 		}
+		// A source still on its old generation has not made the change, even
+		// past an entry that proposed it: apply refused that one.
 		result[0].SchemaUncommittedThrough = commit
 		if found {
 			if err := bindRF3SchemaCommit(path, wal, transition, index); err != nil {
 				return nil, fmt.Errorf("bind retained schema commit: %w", err)
 			}
-			result[0].SchemaUncommittedThrough = index - 1
 			result[0].SchemaCommittedTransition = string(committed.Bytes())
 		}
 	}

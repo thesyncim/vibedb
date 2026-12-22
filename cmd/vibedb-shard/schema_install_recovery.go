@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -64,6 +65,11 @@ func rf3SchemaReplayNeutralSuffix(wal rf3SchemaWALReader, sourceApplied, current
 				}
 				continue
 			}
+			// Apply refused any schema transition in here: one that took effect
+			// is the last entry a source applies.
+			if phase == 0 && replicatedstate.IsSchemaTransition(data) {
+				continue
+			}
 			command, err := replication.OpenCommand(data)
 			if err != nil || command.AuthorityClass != replication.CommandAuthorityTopology ||
 				command.MutationCount() != 0 || command.RelationCount() != 0 {
@@ -110,7 +116,7 @@ func rf3SchemaReplayNeutralSuffix(wal rf3SchemaWALReader, sourceApplied, current
 func rf3SchemaCommittedTransition(wal rf3SchemaWALReader, sourceApplied, currentApplied uint64,
 	request schemainstall.Request, authorization schemainstall.Authorization,
 ) (uint64, []byte, bool, error) {
-	index, transition, found, err := rf3SchemaFirstTransition(wal, sourceApplied, currentApplied)
+	index, transition, found, err := rf3SchemaFirstTransition(wal, sourceApplied, currentApplied, nil)
 	if err != nil || !found {
 		return 0, nil, false, err
 	}
@@ -120,10 +126,11 @@ func rf3SchemaCommittedTransition(wal rf3SchemaWALReader, sourceApplied, current
 	return index, bytes.Clone(transition.Bytes()), true, nil
 }
 
-// rf3SchemaFirstTransition finds the first schema transition committed after
-// sourceApplied, through an index that must be committed.
+// rf3SchemaFirstTransition finds the first schema transition after
+// sourceApplied, through an index that must be committed. With a change it
+// passes over the transitions of every other change.
 func rf3SchemaFirstTransition(
-	wal rf3SchemaWALReader, sourceApplied, through uint64,
+	wal rf3SchemaWALReader, sourceApplied, through uint64, change *replicatedstate.SchemaTransitionView,
 ) (index uint64, transition replicatedstate.SchemaTransitionView, found bool, err error) {
 	if wal == nil || sourceApplied == 0 || through < sourceApplied {
 		return 0, transition, false, schemainstall.ErrConflict
@@ -152,6 +159,9 @@ func rf3SchemaFirstTransition(
 			if err != nil {
 				return 0, transition, false, errors.Join(err, schemainstall.ErrConflict)
 			}
+			if change != nil && !change.SameChange(transition) {
+				continue
+			}
 			return entry.GetIndex(), transition, true, nil
 		}
 	}
@@ -159,7 +169,9 @@ func rf3SchemaFirstTransition(
 }
 
 // bindRF3SchemaCommit records the index a transition committed at when a
-// leader change moved it past the one the activation expected.
+// leader change moved it past the one the activation expected. The entry
+// there must be a proposal of the same change, and every entry between it and
+// the source cut must leave the source as it was prepared.
 func bindRF3SchemaCommit(path string, wal rf3SchemaWALReader, transition replicatedstate.SchemaTransitionView, committedApplied uint64) error {
 	source, expected, err := sqldriver.ObservePersistedReplicatedSchemaCut(path, transition.Bytes())
 	if err != nil || expected == committedApplied {
@@ -167,6 +179,9 @@ func bindRF3SchemaCommit(path string, wal rf3SchemaWALReader, transition replica
 	}
 	if committedApplied <= source {
 		return schemainstall.ErrConflict
+	}
+	if index, _, found, err := rf3SchemaFirstTransition(wal, committedApplied-1, committedApplied, &transition); err != nil || !found || index != committedApplied {
+		return fmt.Errorf("log entry %d is not this schema change: %w", committedApplied, errors.Join(err, schemainstall.ErrConflict))
 	}
 	if err := rf3SchemaReplayNeutralSuffix(wal, source, committedApplied-1,
 		transition.RequestDigest, rf3SchemaTransitionGroup(transition.From)); err != nil {

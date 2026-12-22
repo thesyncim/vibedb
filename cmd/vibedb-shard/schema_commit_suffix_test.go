@@ -11,72 +11,152 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 var errSchemaSuffixCrash = errors.New("process stopped")
 
-// electionSchemaOwner commits a new leader's empty entry between the durable
-// activation record and the transition that record describes.
-type electionSchemaOwner struct {
+// scriptedSchemaOwner decides what the log commits around the transition a
+// member recorded and then proposed.
+type scriptedSchemaOwner struct {
 	*dynamicSchemaOwner
+	t       *testing.T
 	readyID uint64
 	term    uint64
-	// stopAfterElection ends the proposal once the empty entry is applied,
-	// stopAfterCommit once the transition is.
-	stopAfterElection, stopAfterCommit bool
+	propose func(o *scriptedSchemaOwner, raw []byte) error
 }
 
-func (o *electionSchemaOwner) apply1(data []byte) error {
+// persist writes one log entry offset past the applied index, committed or
+// only appended.
+func (o *scriptedSchemaOwner) persist(offset uint64, data []byte, committed bool) raftmodel.ApplyMeta {
+	o.t.Helper()
 	o.readyID++
-	index, kind := o.apply.Applied()+1, pb.EntryNormal
+	index, kind := o.apply.Applied()+offset, pb.EntryNormal
 	entry := &pb.Entry{Index: &index, Term: &o.term, Type: &kind}
 	if data != nil {
 		entry.Data = testStampedEntryData(data)
 	}
+	commit := index
+	if !committed {
+		commit--
+	}
 	if err := o.log.Persist(raftmodel.PersistBatch{NodeIncarnation: o.identity.NodeIncarnation,
-		ReadyID: o.readyID, MustSync: true, HardState: &pb.HardState{Term: &o.term, Commit: &index},
+		ReadyID: o.readyID, MustSync: true, HardState: &pb.HardState{Term: &o.term, Commit: &commit},
 		Entries: []*pb.Entry{entry},
 	}); err != nil {
-		return err
+		o.t.Fatal(err)
 	}
-	_, err := o.apply.ApplyNormal(raftmodel.ApplyMeta{Index: index, Term: o.term, Type: kind}, data)
+	return raftmodel.ApplyMeta{Index: index, Term: o.term, Type: kind}
+}
+
+func (o *scriptedSchemaOwner) commit(data []byte) {
+	o.t.Helper()
+	if _, err := o.apply.ApplyNormal(o.persist(1, data, true), data); err != nil {
+		o.t.Fatal(err)
+	}
+}
+
+func (o *scriptedSchemaOwner) ProposeSchemaTransition(_ context.Context, _ raftservice.ServingFence, raw []byte) error {
+	err := o.propose(o, raw)
+	o.committed = err == nil
 	return err
 }
 
-func (o *electionSchemaOwner) ProposeSchemaTransition(_ context.Context, _ raftservice.ServingFence, raw []byte) error {
-	if err := o.apply1(nil); err != nil {
-		return err
-	}
-	if o.stopAfterElection {
-		return errSchemaSuffixCrash
-	}
-	if err := o.apply1(raw); err != nil {
-		return err
-	}
-	o.committed = true
-	if o.stopAfterCommit {
-		return errSchemaSuffixCrash
-	}
+func (o *scriptedSchemaOwner) FenceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error {
 	return nil
 }
 
-func (o *electionSchemaOwner) FenceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error {
-	return nil
+// variant is raw proposed by another member, or for another change.
+func variant(t *testing.T, raw []byte, edit func(*replicatedstate.SchemaTransition)) []byte {
+	t.Helper()
+	view, err := replicatedstate.OpenSchemaTransition(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition := view.SchemaTransition
+	edit(&transition)
+	out, err := replicatedstate.AppendSchemaTransition(nil, transition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
-// An election can commit an empty entry after a member recorded the index its
-// transition should commit at and before the transition itself. The member
-// must still publish, live and after a restart at either cut.
-func TestRF3SchemaActivationSurvivesElectionBeforeCommit(t *testing.T) {
+func otherMember(s *replicatedstate.SchemaTransition) { s.CatalogCASDigest[0]++ }
+func otherChange(s *replicatedstate.SchemaTransition) { s.RequestDigest[0]++ }
+
+// A member records the index its transition should commit at before the
+// transition is proposed, and other entries can commit first. The member must
+// find its own change by identity, live and after a restart at any cut.
+func TestRF3SchemaActivationFindsItsCommit(t *testing.T) {
+	const (
+		published = iota // the member serves the new generation
+		pending          // it serves the old one and can finish the rollout
+		conflict         // another change took effect, so it fails closed
+	)
 	for _, test := range []struct {
-		name                               string
-		stopAfterElection, stopAfterCommit bool
+		name    string
+		propose func(o *scriptedSchemaOwner, raw []byte) error
+		// stopped is whether the activation itself is interrupted.
+		stopped bool
+		want    int
 	}{
-		{name: "live"},
-		{name: "restart after commit", stopAfterCommit: true},
-		{name: "restart before commit", stopAfterElection: true},
+		{name: "leader change", want: published, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			o.commit(raw)
+			return nil
+		}},
+		{name: "leader change, restart after commit", want: published, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			o.commit(raw)
+			return errSchemaSuffixCrash
+		}},
+		{name: "leader change, restart before commit", want: pending, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			return errSchemaSuffixCrash
+		}},
+		{name: "proposal never commits", want: pending, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			o.persist(1, raw, false)
+			return errSchemaSuffixCrash
+		}},
+		{name: "duplicate proposal", want: published, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			o.commit(raw)
+			o.persist(1, raw, true)
+			return errSchemaSuffixCrash
+		}},
+		{name: "duplicate proposal of another member", want: published, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			o.commit(variant(o.t, raw, otherMember))
+			o.persist(1, raw, true)
+			return errSchemaSuffixCrash
+		}},
+		{name: "another change refused first", want: published, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(variant(o.t, raw, func(s *replicatedstate.SchemaTransition) { otherChange(s); s.ExpectedReplicaSetVersion++ }))
+			o.commit(raw)
+			return nil
+		}},
+		{name: "another change refused first, restart after commit", want: published, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(variant(o.t, raw, func(s *replicatedstate.SchemaTransition) { otherChange(s); s.ExpectedReplicaSetVersion++ }))
+			o.commit(raw)
+			return errSchemaSuffixCrash
+		}},
+		{name: "another change refused, restart before commit", want: pending, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(variant(o.t, raw, func(s *replicatedstate.SchemaTransition) { otherChange(s); s.ExpectedReplicaSetVersion++ }))
+			return errSchemaSuffixCrash
+		}},
+		{name: "another change took effect", want: conflict, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(variant(o.t, raw, otherChange))
+			return errSchemaSuffixCrash
+		}},
+		{name: "another change took effect later", want: conflict, stopped: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(nil)
+			o.commit(variant(o.t, raw, otherChange))
+			return errSchemaSuffixCrash
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newRF3NodeRecoveryFixtureWithLearner(t, true)
@@ -89,8 +169,7 @@ func TestRF3SchemaActivationSurvivesElectionBeforeCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			base := &dynamicSchemaOwner{log: log, db: db, apply: apply, identity: dynamicSchemaIdentity(t, apply, 1)}
-			owner := &electionSchemaOwner{dynamicSchemaOwner: base, term: 2,
-				stopAfterElection: test.stopAfterElection, stopAfterCommit: test.stopAfterCommit}
+			owner := &scriptedSchemaOwner{dynamicSchemaOwner: base, t: t, term: 2, propose: test.propose}
 			t.Cleanup(func() { _ = owner.apply.Close(); _ = owner.db.Close() })
 			activator, err := newRF3SchemaActivator(owner, nil, nil)
 			if err != nil {
@@ -125,8 +204,7 @@ func TestRF3SchemaActivationSurvivesElectionBeforeCommit(t *testing.T) {
 			authorization := schemainstall.Authorization{Operation: request.Operation, TargetCatalogGeneration: 2,
 				TargetCatalogDigest: [32]byte{82}, PreparedGroupCount: 1, PreparedGroupRoot: [32]byte{83}, ContractDigest: schemainstall.ContractDigest()}
 			err = activator.Activate(t.Context(), install, authorization, installation, "")
-			stopped := test.stopAfterElection || test.stopAfterCommit
-			if stopped != errors.Is(err, errSchemaSuffixCrash) || !stopped && err != nil {
+			if test.stopped != errors.Is(err, errSchemaSuffixCrash) || !test.stopped && err != nil {
 				t.Fatalf("activation: %v", err)
 			}
 			if err := errors.Join(owner.apply.Close(), owner.db.Close()); err != nil {
@@ -136,12 +214,19 @@ func TestRF3SchemaActivationSurvivesElectionBeforeCommit(t *testing.T) {
 				f.reopen(t)
 				log, _ = f.store.GroupByID(identity.Group.GroupID)
 				selected, _, db, apply, err := openRF3RetainedApply(f.paths[0], log, f.bases[0], f.applies[0])
+				if test.want == conflict {
+					if err == nil {
+						_ = errors.Join(apply.Close(), db.Close())
+						t.Fatalf("reopen %d took another change for its own", reopen)
+					}
+					continue
+				}
 				if err != nil {
 					t.Fatalf("reopen %d: %v", reopen, err)
 				}
 				owner.db, owner.apply = db, apply
 				want := install.ToSchemaGeneration
-				if test.stopAfterElection {
+				if test.want == pending {
 					// Nothing committed yet: the source generation serves on and
 					// the rollout stays pending.
 					want = install.FromSchemaGeneration
@@ -149,10 +234,15 @@ func TestRF3SchemaActivationSurvivesElectionBeforeCommit(t *testing.T) {
 				if got := selected.Binding.Authority.SchemaGeneration; got != want {
 					t.Fatalf("reopen %d selected schema generation %d, want %d", reopen, got, want)
 				}
-				if reopen == 1 && test.stopAfterElection {
+				if reopen == 1 && test.want == pending {
 					// The restarted member finishes the rollout it had recorded,
 					// after one more election.
-					owner.stopAfterElection = false
+					owner.term++
+					owner.propose = func(o *scriptedSchemaOwner, raw []byte) error {
+						o.commit(nil)
+						o.commit(raw)
+						return nil
+					}
 					activator, err := newRF3SchemaActivator(owner, nil, nil)
 					if err != nil {
 						t.Fatal(err)
