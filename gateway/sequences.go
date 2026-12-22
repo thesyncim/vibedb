@@ -429,6 +429,8 @@ type stagedSequence struct {
 	live *sequence.Sequence // what ALTER started from, nil after CREATE
 	base sequence.State     // live's position then
 	over uint64             // the dropped sequence whose name CREATE took
+	// restarted says that the transaction set the position.
+	restarted bool
 }
 
 // findSequence returns the sequence name as st's transaction sees it, st
@@ -489,8 +491,9 @@ func (s *postgresSession) Sequences(ctx context.Context) ([]driver.SequenceInfo,
 	return out, nil
 }
 
-// changeSequence alters name, in st's transaction if st is not nil.
-func (s *postgresSession) changeSequence(ctx context.Context, st *sessionDDLState, name string, change func(sequence.State) (sequence.State, error)) error {
+// changeSequence alters name, in st's transaction if st is not nil. restart
+// says that change sets the position.
+func (s *postgresSession) changeSequence(ctx context.Context, st *sessionDDLState, name string, restart bool, change func(sequence.State) (sequence.State, error)) error {
 	staged, seq, err := s.findSequence(ctx, st, name)
 	if err != nil {
 		return err
@@ -508,7 +511,7 @@ func (s *postgresSession) changeSequence(ctx context.Context, st *sessionDDLStat
 	} else if stored, _, err := s.backend.clusterSequences().load(ctx, name); err != nil {
 		return err
 	} else if stored.ID != 0 {
-		// Start from where other gateways left it, or the commit would fail.
+		// Start from where other gateways left it.
 		seq.Observe(stored)
 	}
 	state := seq.Position()
@@ -519,6 +522,7 @@ func (s *postgresSession) changeSequence(ctx context.Context, st *sessionDDLStat
 		return err
 	}
 	next.Sequence = sequence.New(name, state, nil)
+	next.restarted = next.restarted || restart
 	st.stagedSequences[name] = &next
 	return nil
 }
@@ -555,7 +559,7 @@ func (s *postgresSession) executeSequenceDDL(ctx context.Context, st *sessionDDL
 		if err := s.checkSequenceOwner(st, alter.Options); err != nil {
 			return err
 		}
-		err := s.changeSequence(ctx, st, name, func(state sequence.State) (sequence.State, error) {
+		err := s.changeSequence(ctx, st, name, alter.Options.HasRestart, func(state sequence.State) (sequence.State, error) {
 			if alter.HasOwnerTo {
 				return state, nil
 			}
@@ -659,9 +663,9 @@ func (s *postgresSession) checkSequenceOwner(st *sessionDDLState, opts sqlast.Se
 func (s *postgresSession) followTableDDL(ctx context.Context, st *sessionDDLState, parsed *sqlast.Statement) error {
 	switch {
 	case parsed.DropTable != nil:
-		return s.changeOwnedSequences(ctx, st, []string{parsed.DropTable.Table}, "", nil)
+		return s.changeOwnedSequences(ctx, st, []string{parsed.DropTable.Table}, "", false, nil)
 	case parsed.Truncate != nil && parsed.Truncate.RestartIdentity:
-		return s.changeOwnedSequences(ctx, st, parsed.Truncate.Tables, "", func(state sequence.State) (sequence.State, error) {
+		return s.changeOwnedSequences(ctx, st, parsed.Truncate.Tables, "", true, func(state sequence.State) (sequence.State, error) {
 			return state.Alter(sqlast.SequenceOptions{HasRestart: true})
 		})
 	case parsed.AlterTable != nil:
@@ -670,14 +674,14 @@ func (s *postgresSession) followTableDDL(ctx context.Context, st *sessionDDLStat
 			var err error
 			switch op := &parsed.AlterTable.Actions[i]; op.Action {
 			case sqlast.AlterDropColumn:
-				err = s.changeOwnedSequences(ctx, st, []string{table}, topLevelColumn(op.Column.Path), nil)
+				err = s.changeOwnedSequences(ctx, st, []string{table}, topLevelColumn(op.Column.Path), false, nil)
 			case sqlast.AlterRenameColumn:
-				err = s.changeOwnedSequences(ctx, st, []string{table}, topLevelColumn(op.Column.Path), func(state sequence.State) (sequence.State, error) {
+				err = s.changeOwnedSequences(ctx, st, []string{table}, topLevelColumn(op.Column.Path), false, func(state sequence.State) (sequence.State, error) {
 					state.OwnerColumn = op.NewName
 					return state, nil
 				})
 			case sqlast.AlterRenameTable:
-				err = s.changeOwnedSequences(ctx, st, []string{table}, "", func(state sequence.State) (sequence.State, error) {
+				err = s.changeOwnedSequences(ctx, st, []string{table}, "", false, func(state sequence.State) (sequence.State, error) {
 					state.OwnerTable = op.NewName
 					return state, nil
 				})
@@ -692,7 +696,7 @@ func (s *postgresSession) followTableDDL(ctx context.Context, st *sessionDDLStat
 
 // changeOwnedSequences alters the sequences that column of one of tables
 // owns, any column if it is empty. It drops them if change is nil.
-func (s *postgresSession) changeOwnedSequences(ctx context.Context, st *sessionDDLState, tables []string, column string, change func(sequence.State) (sequence.State, error)) error {
+func (s *postgresSession) changeOwnedSequences(ctx context.Context, st *sessionDDLState, tables []string, column string, restart bool, change func(sequence.State) (sequence.State, error)) error {
 	states, err := s.sequenceStates(ctx, st)
 	if err != nil {
 		return err
@@ -704,7 +708,7 @@ func (s *postgresSession) changeOwnedSequences(ctx context.Context, st *sessionD
 		if change == nil {
 			_, err = s.dropSequence(ctx, st, name)
 		} else {
-			err = s.changeSequence(ctx, st, name, change)
+			err = s.changeSequence(ctx, st, name, restart, change)
 		}
 		if err != nil {
 			return err
@@ -722,8 +726,7 @@ func topLevelColumn(path *sqlast.PathExpr) string {
 
 // commitSequences makes the created and altered sequences of a transaction
 // the cluster's, before its rows and tables are stored: values it drew must
-// not come up again once a row may hold them. An altered sequence that
-// anyone drew from since fails the transaction. undo takes the changes back
+// not come up again once a row may hold them. undo takes the changes back
 // when the rest of the commit fails.
 func (s *postgresSession) commitSequences(ctx context.Context, st *sessionDDLState) (undo func(), err error) {
 	c := s.backend.clusterSequences()
@@ -747,23 +750,25 @@ func (s *postgresSession) commitSequences(ctx context.Context, st *sessionDDLSta
 			undos = append(undos, func(ctx context.Context) { _, _ = c.drop(ctx, name, state.ID) })
 			continue
 		}
+		var before, after sequence.State
 		err := staged.live.Change(ctx, func(now sequence.State) (sequence.State, error) {
-			now.Version = staged.base.Version
-			if now != staged.base {
+			merged, ok := state.Merge(staged.base, now, staged.restarted)
+			if !ok {
 				return now, fmt.Errorf("%w: sequence %q was used or altered concurrently", driver.ErrTransactionConflict, name)
 			}
-			return state, nil
+			before, after = now, merged
+			return merged, nil
 		})
 		if err != nil {
 			return undo, err
 		}
 		undos = append(undos, func(ctx context.Context) {
 			_ = staged.live.Change(ctx, func(now sequence.State) (sequence.State, error) {
-				now.Version = state.Version
-				if now != state {
+				restored, ok := before.Merge(after, now, false)
+				if !ok {
 					return now, driver.ErrTransactionConflict
 				}
-				return staged.base, nil
+				return restored, nil
 			})
 		})
 	}

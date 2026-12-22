@@ -165,6 +165,27 @@ func (s State) apply(opts sqlast.SequenceOptions, create bool) (State, error) {
 	return s, nil
 }
 
+// Merge returns what a transaction that altered base to s stores when it
+// commits and finds now. Values that others drew meanwhile count as drawn
+// before the ALTER, so s goes on after them unless it was restarted. ok is
+// false if the definition changed too, if both sides drew values from the
+// same position, or if now is past the new bounds.
+func (s State) Merge(base, now State, restarted bool) (merged State, ok bool) {
+	last, called := now.Last, now.Called
+	now.Last, now.Called, now.Version = base.Last, base.Called, base.Version
+	if now != base {
+		return State{}, false
+	}
+	if restarted || last == base.Last && called == base.Called {
+		return s, true
+	}
+	if s.Last != base.Last || s.Called != base.Called {
+		return State{}, false
+	}
+	s.Last, s.Called = last, called
+	return s, s.within("last", last) == nil
+}
+
 func (s *State) within(what string, v int64) error {
 	if v < s.MinValue {
 		return fmt.Errorf("%w: %s value (%d) cannot be less than MINVALUE (%d)", ErrInvalid, what, v, s.MinValue)

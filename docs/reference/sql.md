@@ -253,6 +253,12 @@ of all its rows at once. A gateway without a replicated catalog refuses
 A gateway hands out the `CACHE` values it holds even after another gateway
 alters or drops the sequence.
 
+`nextval()` and `setval()` don't wait for another session's open `ALTER
+SEQUENCE` or `TRUNCATE ... RESTART IDENTITY`, unlike in PostgreSQL. Their
+values count as drawn before the change: without `RESTART` the altered
+sequence continues after them. If the altering transaction drew values too,
+without `RESTART`, its `COMMIT` fails with `40001` rather than repeat one.
+
 ### Change a table
 
 Use `CREATE TABLE ... AS SELECT` to populate a new table from a query.

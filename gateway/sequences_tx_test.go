@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -41,13 +43,60 @@ func TestClusterSequenceAlterInTransaction(t *testing.T) {
 	seqQuery(t, a, `SELECT nextval('s')`, "7")
 	wireRequireOK(t, a.query(t, `ROLLBACK`), 'I')
 	seqQuery(t, a, `SELECT nextval('s')`, "502")
+}
 
-	// A value drawn elsewhere meanwhile would come up again.
-	wireRequireOK(t, a.query(t, `BEGIN`), 'T')
-	wireRequireOK(t, a.query(t, `ALTER SEQUENCE s MAXVALUE 2000`), 'T')
-	seqQuery(t, b, `SELECT nextval('s')`, "503")
-	requireWireSQLState(t, "COMMIT over a moved sequence", a.query(t, `COMMIT`), "40001")
-	seqQuery(t, b, `SELECT nextval('s')`, "504")
+// The values come from PostgreSQL 16, as in the driver's
+// TestSequenceAlterConcurrent. The other session uses another gateway.
+func TestClusterSequenceAlterConcurrent(t *testing.T) {
+	for _, tc := range []struct {
+		alter     string
+		others    int
+		own, next []string
+	}{
+		{"MAXVALUE 1000", 2, nil, []string{"4", "5"}},
+		{"MAXVALUE 1000", 0, []string{"2", "3"}, []string{"4", "5"}},
+		{"MAXVALUE 1000", 2, []string{"2", "3"}, nil},
+		{"INCREMENT 10", 2, nil, []string{"13", "23"}},
+		{"INCREMENT 10", 0, []string{"11", "21"}, []string{"31", "41"}},
+		{"INCREMENT 10", 2, []string{"11", "21"}, nil},
+		{"RESTART WITH 50", 2, nil, []string{"50", "51"}},
+		{"RESTART WITH 50", 2, []string{"50", "51"}, []string{"52", "53"}},
+		{"MAXVALUE 4 CYCLE", 2, nil, []string{"4", "1"}},
+		{"MAXVALUE 4 CYCLE", 0, []string{"2", "3"}, []string{"4", "1"}},
+		{"MAXVALUE 4 CYCLE", 2, []string{"2", "3"}, nil},
+	} {
+		for _, end := range []string{"COMMIT", "ROLLBACK"} {
+			t.Run(fmt.Sprintf("%s/others=%d/own=%d/%s", tc.alter, tc.others, len(tc.own), end), func(t *testing.T) {
+				catalog := new(procedureTestStore)
+				server, _ := newClusterSequenceTestServer(t, catalog)
+				other, _ := newClusterSequenceTestServer(t, catalog)
+				a, b := openSQLDiagnosticWireSession(t, server), openSQLDiagnosticWireSession(t, other)
+				wireRequireOK(t, a.query(t, `CREATE SEQUENCE s`), 'I')
+				seqQuery(t, b, `SELECT nextval('s')`, "1")
+				wireRequireOK(t, a.query(t, `BEGIN`), 'T')
+				wireRequireOK(t, a.query(t, `ALTER SEQUENCE s `+tc.alter), 'T')
+				for i := range 2 {
+					if i < tc.others {
+						seqQuery(t, b, `SELECT nextval('s')`, strconv.Itoa(2+i))
+					}
+					if i < len(tc.own) {
+						seqQuery(t, a, `SELECT nextval('s')`, tc.own[i])
+					}
+				}
+				next := []string{strconv.Itoa(2 + tc.others), strconv.Itoa(3 + tc.others)}
+				if end == "COMMIT" && tc.next == nil {
+					requireWireSQLState(t, "COMMIT after both drew", a.query(t, end), "40001")
+				} else {
+					wireRequireOK(t, a.query(t, end), 'I')
+					if end == "COMMIT" {
+						next = tc.next
+					}
+				}
+				seqQuery(t, b, `SELECT nextval('s')`, next[0])
+				seqQuery(t, a, `SELECT nextval('s')`, next[1])
+			})
+		}
+	}
 }
 
 func TestClusterSequenceCreateAndDropInTransaction(t *testing.T) {

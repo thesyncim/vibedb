@@ -14,6 +14,7 @@ type localSequence struct {
 	*sequence.Sequence
 	table, column string // OWNED BY
 	role          string // ALTER SEQUENCE ... OWNER TO, reported by pg_sequences
+	restarted     bool   // the transaction that altered it set its position
 }
 
 func newLocalSequence(name string, state sequence.State) *localSequence {
@@ -23,7 +24,7 @@ func newLocalSequence(name string, state sequence.State) *localSequence {
 // with returns the sequence altered to state.
 func (s *localSequence) with(state sequence.State) *localSequence {
 	altered := newLocalSequence(s.Name(), state)
-	altered.role = s.role
+	altered.role, altered.restarted = s.role, s.restarted
 	return altered
 }
 
