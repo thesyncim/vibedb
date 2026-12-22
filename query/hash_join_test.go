@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"hash/maphash"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -272,6 +274,47 @@ func TestHashJoinEscapedKeys(t *testing.T) {
 			t.Fatal(doc, got, ok, err)
 		}
 		want = got
+	}
+}
+
+func TestParseFastIntFloat64MatchesStrconv(t *testing.T) {
+	cases := []string{
+		"", "-", "0", "-0", "1", "-1", "42", "-999999999999999",
+		"999999999999999", "1000000000000000", "9007199254740993",
+		"1.0", "1e5", "+1", " 1", "abc", "12a",
+	}
+	for _, s := range cases {
+		got, ok := parseFastIntFloat64([]byte(s))
+		if !ok {
+			continue
+		}
+		want, err := strconv.ParseFloat(s, 64)
+		if err != nil || got != want || math.Signbit(got) != math.Signbit(want) {
+			t.Fatalf("parseFastIntFloat64(%q) = %v, want %v (err=%v)", s, got, want, err)
+		}
+	}
+}
+
+func TestHashJoinBatchHashZeroAllocs(t *testing.T) {
+	var h hashJoin
+	h.seeds[0] = maphash.MakeSeed()
+	p, err := vibejson.CompilePointer("/k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.keys[0], h.kinds[0] = append(h.keys[0], p), append(h.kinds[0], 0)
+	docs := make([][]byte, 64)
+	for i := range docs {
+		docs[i] = fmt.Appendf(nil, `{"id":%d,"k":%d}`, i, i*3-17)
+	}
+	hashes := make([]uint64, len(docs))
+	oks := make([]bool, len(docs))
+	if n := testing.AllocsPerRun(50, func() {
+		if err := h.hashBatch(0, docs, hashes, oks); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("hashBatch allocated %.2f times per run, want 0", n)
 	}
 }
 
