@@ -144,11 +144,16 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 		string(retRows[0][0]) != "1" ||
 		string(retRows[0][1]) != "ada@example.com" ||
 		string(retRows[0][2]) != "t" ||
-		string(retRows[0][3]) != `{"tier":"pro","seats":5}` ||
+		string(retRows[0][3]) != `{"seats":5,"tier":"pro"}` || // the stored form, not the parameter's text
 		string(retRows[0][4]) != "2026-06-15 14:30:00+00" ||
 		string(retRows[0][5]) != "550e8400-e29b-41d4-a716-446655440000" ||
 		string(retRows[0][6]) != `\xdeadbeef` {
 		t.Fatalf("RETURNING rows = %q", retRows)
+	}
+	readBack := extendedSQL(c, `SELECT meta FROM orm_accounts WHERE id = $1`, [][]byte{[]byte("1")})
+	requireWireOK(t, readBack)
+	if rows := rowsOf(t, readBack); len(rows) != 1 || !bytes.Equal(rows[0][0], retRows[0][3]) {
+		t.Fatalf("SELECT reads meta %q, RETURNING gave %q", rows, retRows[0][3])
 	}
 
 	// 5. Upsert conflict using binary JSONB (\x01 + JSON) & binary bool (0x00) & binary result format for JSONB.

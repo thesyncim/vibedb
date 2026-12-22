@@ -167,7 +167,14 @@ offset beyond 15:59, `22015` for an interval field overflow, `22P02` for a
 bad `UUID`, and `22023` for bad `BYTEA` hex. The message names the column
 but leaves out the rejected value. A `[]byte` argument for a `BYTEA` column
 is read as bytea text input, as PostgreSQL reads a text-format parameter.
-A `JSONB` column accepts any JSON value and preserves the written JSON text.
+A `JSON` or `JSONB` column accepts any JSON value; text that starts an
+object or array and is malformed fails with `22P02`. In a `JSONB` column,
+objects and arrays keep the last of duplicate keys and store numbers in
+`NUMERIC` spelling (`1e2` becomes `100`). This differs from PostgreSQL in
+four ways: keys are ordered by their bytes instead of shorter keys first,
+output has no space after `:` and `,`, scalar text such as `5` or `nope` is
+stored as a string, and a `JSON` column sorts keys and drops whitespace
+instead of keeping the written text.
 
 The current-time functions follow PostgreSQL. `now()`,
 `transaction_timestamp()`, `current_timestamp`, `localtimestamp`,

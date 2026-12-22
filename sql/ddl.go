@@ -35,9 +35,9 @@ import "strings"
 //
 // Spellings that promise behavior beyond a JSON kind are refused rather than
 // weakened silently. SERIAL would create a sequence-backed default; MONEY has
-// fixed-scale currency behavior; JSONB normalizes its input; bare
-// CHAR/CHARACTER/NCHAR are fixed-width; RECORD and STRUCT imply a declared
-// composite shape. None of those semantics exists here.
+// fixed-scale currency behavior; bare CHAR/CHARACTER/NCHAR are fixed-width;
+// RECORD and STRUCT imply a declared composite shape. None of those semantics
+// exists here.
 //
 // A parenthesised precision is refused rather than accepted and ignored.
 // VARCHAR(255) means something everywhere it is written, and a dialect that
