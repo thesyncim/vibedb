@@ -18,11 +18,12 @@ var (
 // mutation. Relation IDs are authenticated by Route.Command's schema
 // generation; SQL text and relation names never enter this boundary.
 type ReplicatedTransactionTarget struct {
-	Route         ReplicatedRoute
-	Batches       []replication.RelationMutationBatch
-	BucketBits    uint8
-	IntentScopes  []distributedtxn.IntentScope
-	ReturningDocs [][]byte
+	Route           ReplicatedRoute
+	Batches         []replication.RelationMutationBatch
+	BucketBits      uint8
+	IntentScopes    []distributedtxn.IntentScope
+	ReturningDocs   [][]byte
+	NeedsReturnDocs bool
 }
 
 // ReplicatedTransactionResult is the compact committed result shared by the

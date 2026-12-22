@@ -185,9 +185,13 @@ type commandPlanScratch struct {
 	hybridDescriptorRereads    uint32
 	// beforeImages stages each described before-image while the normal
 	// batch's machine has an armed as-of window; nil otherwise.
-	beforeImages *beforeImageStaging
-	refusal      MutationRefusal
-	hasRefusal   bool
+	beforeImages      *beforeImageStaging
+	refusal           MutationRefusal
+	hasRefusal        bool
+	captureReturnDocs bool
+	returnDocOverflow bool
+	returnDocCount    uint16
+	returnDocBuf      []byte
 }
 
 func resetRetainedBytes(buf []byte, maxRetained int) []byte {
@@ -203,7 +207,25 @@ func (s *commandPlanScratch) begin() {
 		s.descriptors = s.descriptors[:0]
 		s.refusal.Reset()
 		s.hasRefusal = false
+		s.returnDocOverflow = false
+		s.returnDocCount = 0
+		s.returnDocBuf = s.returnDocBuf[:0]
 	}
+}
+
+func (s *commandPlanScratch) recordReturnDoc(relation uint16, rowIndex uint32, doc []byte) {
+	if s == nil || !s.captureReturnDocs || s.returnDocOverflow {
+		return
+	}
+	next, count, ok := raftmodel.AppendReturnDocEntry(s.returnDocBuf, s.returnDocCount, relation, rowIndex, doc)
+	if !ok {
+		s.returnDocOverflow = true
+		s.returnDocCount = 0
+		s.returnDocBuf = s.returnDocBuf[:0]
+		return
+	}
+	s.returnDocBuf = next
+	s.returnDocCount = count
 }
 
 func (s *commandPlanScratch) release() {
@@ -223,6 +245,10 @@ func (s *commandPlanScratch) release() {
 	s.sessionRecord = resetRetainedBytes(s.sessionRecord, maxNormalBatchRetainedBufferBytes)
 	s.slotRecord = resetRetainedBytes(s.slotRecord, maxNormalBatchRetainedBufferBytes)
 	s.currentValue = resetRetainedBytes(s.currentValue, maxNormalBatchRetainedBufferBytes)
+	s.returnDocBuf = resetRetainedBytes(s.returnDocBuf, raftmodel.MaxNormalApplyReturnDocsBytes)
+	s.returnDocCount = 0
+	s.returnDocOverflow = false
+	s.captureReturnDocs = false
 	if cap(s.descriptors) > maxNormalBatchRetainedOverlayEntries {
 		s.descriptors = nil
 	} else {
@@ -2656,6 +2682,9 @@ func (m *Machine) planMutations(
 		if mutation.delete && !found || !mutation.delete && found && bytes.Equal(current, mutation.value) {
 			if !mutation.delete && found {
 				affectedRows++
+				if mutation.returnDoc && scratch != nil && scratch.captureReturnDocs {
+					scratch.recordReturnDoc(uint16(batch.Relation), uint32(mutation.ordinal), current)
+				}
 			}
 			continue
 		}
@@ -2668,6 +2697,13 @@ func (m *Machine) planMutations(
 			return nil, 0, ResultTargetBound, nil
 		}
 		stagedBytes += len(mutation.value)
+		if mutation.returnDoc && scratch != nil && scratch.captureReturnDocs {
+			if mutation.delete {
+				scratch.recordReturnDoc(uint16(batch.Relation), uint32(mutation.ordinal), current)
+			} else {
+				scratch.recordReturnDoc(uint16(batch.Relation), uint32(mutation.ordinal), mutation.value)
+			}
+		}
 		if mutation.delete && mutation.returnDoc && m.returnedRowObserver != nil {
 			mutation.before = bytes.Clone(current)
 		}

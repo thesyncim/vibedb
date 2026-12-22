@@ -129,6 +129,11 @@ const (
 // direct-only request cannot be lowered without entering the request ledger.
 var ErrDurableSQLDirectIneligible = errors.New("gateway: SQL request requires coordinated execution")
 
+// ErrReturnDocsUnavailable reports that a committed single-request write used
+// the replica ReturnDoc sidecar, but the row exceeded the bounded sidecar cap
+// or all shard sidecar slots were busy.
+var ErrReturnDocsUnavailable = errors.New("gateway: returned row document exceeded replica sidecar bounds")
+
 type DurableSQLRequestExecutorOptions struct {
 	LocalCommit    DirectCommitLookup
 	Planner        *Executor
@@ -378,7 +383,15 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 			}
 			return DurableSQLRequestResult{}, fmt.Errorf("gateway: direct SQL execution: %w", directErr)
 		}
-		if direct.Result != nil && len(targets[0].ReturningDocs) > 0 {
+		if direct.Result != nil && len(direct.returnDocs) > 0 {
+			if docs, ok := decodeReturnDocsInto(nil, direct.returnDocs); ok {
+				direct.Result.ReturningDocs = docs
+			} else {
+				return DurableSQLRequestResult{}, fmt.Errorf("gateway: direct SQL execution: %w", ErrReturnDocsUnavailable)
+			}
+		} else if targets[0].NeedsReturnDocs && direct.Result != nil && direct.Result.RowsAffected > 0 {
+			return DurableSQLRequestResult{}, fmt.Errorf("gateway: direct SQL execution: %w", ErrReturnDocsUnavailable)
+		} else if direct.Result != nil && len(targets[0].ReturningDocs) > 0 {
 			direct.Result.ReturningDocs = targets[0].ReturningDocs
 		}
 		return direct.DurableSQLRequestResult, nil
@@ -463,6 +476,7 @@ type directSQLRequestResult struct {
 	resultCode uint32
 	refusal    replicatedstate.MutationRefusal
 	hasRefusal bool
+	returnDocs []byte
 }
 
 func (executor *DurableSQLRequestExecutor) executeDirect(
@@ -512,6 +526,7 @@ func (executor *DurableSQLRequestExecutor) executeDirect(
 		},
 		duplicate: direct.Duplicate, resultCode: direct.ResultCode,
 		refusal: direct.Refusal, hasRefusal: direct.HasRefusal,
+		returnDocs: direct.ReturnDocs,
 	}
 	if executor.planner != nil {
 		executor.planner.metrics.observeRoute(distribution.RouteTargeted, 1, ScatterNone)

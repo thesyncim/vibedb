@@ -36,6 +36,9 @@ const (
 	// maxRegistryRefusalSlots bounds the per-shard advisory MutationRefusal
 	// sidecar slab without inflating entryRecord, attemptRecord, or waiterRecord.
 	maxRegistryRefusalSlots = 64
+	// maxRegistryReturnDocSlots bounds the per-shard lazy ReturnDocs sidecar
+	// slab (16 x 8 KiB = 128 KiB hard cap per shard, zero pointers inside slots).
+	maxRegistryReturnDocSlots = 16
 )
 
 type refusalSidecarSlot struct {
@@ -43,6 +46,13 @@ type refusalSidecarSlot struct {
 	generation uint64
 	length     uint8
 	data       [raftmodel.MaxNormalApplyRefusalBytes]byte
+}
+
+type returnDocSidecarSlot struct {
+	entry      uint32
+	generation uint64
+	length     uint16
+	data       [raftmodel.MaxNormalApplyReturnDocsBytes]byte
 }
 
 const noIndex = ^uint32(0)
@@ -274,8 +284,10 @@ type Registry struct {
 	settlementWork    *settlementWorkspace
 	settlementLookup  raftmember.AppliedBatchCompletionWorkspace
 
-	refusalSlots [maxRegistryRefusalSlots]refusalSidecarSlot
-	refusalCount int
+	refusalSlots   [maxRegistryRefusalSlots]refusalSidecarSlot
+	refusalCount   int
+	returnDocSlots *[maxRegistryReturnDocSlots]returnDocSidecarSlot
+	returnDocCount int
 
 	freeEntry   uint32
 	freeAttempt uint32
@@ -2339,6 +2351,7 @@ func (registry *Registry) removeEntryLocked(index uint32) bool {
 	registry.stats.RetainedCompletionBytes -= int(entry.completionLen)
 	generation := entry.generation
 	registry.clearRefusalLocked(index, generation)
+	registry.clearReturnDocsLocked(index, generation)
 	*entry = entryRecord{
 		generation: generation, freeOrGroupNext: registry.freeEntry,
 		groupPrevious: noIndex,
@@ -2816,25 +2829,36 @@ func (waiter Waiter) TakeCompletionIntoWithRefusal(
 	dst []byte,
 	refusalDst []byte,
 ) ([]byte, []byte, Outcome, error) {
+	dst, refusalDst, _, outcome, err := waiter.TakeCompletionIntoWithSidecars(dst, refusalDst, nil)
+	return dst, refusalDst, outcome, err
+}
+
+// TakeCompletionIntoWithSidecars is TakeCompletionInto plus optional copies of
+// the advisory MutationRefusal and ReturnDocs sidecars recorded at apply time.
+func (waiter Waiter) TakeCompletionIntoWithSidecars(
+	dst []byte,
+	refusalDst []byte,
+	returnDocDst []byte,
+) ([]byte, []byte, []byte, Outcome, error) {
 	registry := waiter.registry
 	if registry == nil {
-		return dst, refusalDst, Outcome{}, ErrWaiterClosed
+		return dst, refusalDst, returnDocDst, Outcome{}, ErrWaiterClosed
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	outcome, ready, err := registry.pollWaiterLocked(waiter)
 	if err != nil {
-		return dst, refusalDst, Outcome{}, err
+		return dst, refusalDst, returnDocDst, Outcome{}, err
 	}
 	record := &registry.waiters[waiter.index]
 	if record.blocking {
-		return dst, refusalDst, Outcome{}, ErrWaiterBusy
+		return dst, refusalDst, returnDocDst, Outcome{}, ErrWaiterBusy
 	}
 	if !ready {
-		return dst, refusalDst, Outcome{}, ErrWaiterPending
+		return dst, refusalDst, returnDocDst, Outcome{}, ErrWaiterPending
 	}
 	if outcome.CompletionBytes > cap(dst)-len(dst) {
-		return dst, refusalDst, outcome, ErrCompletionDestinationSmall
+		return dst, refusalDst, returnDocDst, outcome, ErrCompletionDestinationSmall
 	}
 	attempt := &registry.attempts[record.attempt]
 	if attempt.hasFlag(attemptHasCompletion) {
@@ -2844,11 +2868,109 @@ func (waiter Waiter) TakeCompletionIntoWithRefusal(
 		if refusalDst != nil && registry.refusalCount != 0 {
 			refusalDst = registry.loadRefusalLocked(attempt.entry, entry.generation, refusalDst)
 		}
+		if returnDocDst != nil && registry.returnDocCount != 0 {
+			returnDocDst = registry.loadReturnDocsLocked(attempt.entry, entry.generation, returnDocDst)
+		}
 	}
 	if !registry.releaseWaiterLocked(waiter.index) {
-		return dst, refusalDst, Outcome{}, registry.failure
+		return dst, refusalDst, returnDocDst, Outcome{}, registry.failure
 	}
-	return dst, refusalDst, outcome, nil
+	return dst, refusalDst, returnDocDst, outcome, nil
+}
+
+// HasReturnDocs reports whether entry waiter is currently holding a ReturnDocs
+// sidecar frame without copying it.
+func (waiter Waiter) HasReturnDocs() (int, bool) {
+	registry := waiter.registry
+	if registry == nil {
+		return 0, false
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.returnDocCount == 0 || registry.returnDocSlots == nil {
+		return 0, false
+	}
+	if _, ready, err := registry.pollWaiterLocked(waiter); err != nil || !ready {
+		return 0, false
+	}
+	record := &registry.waiters[waiter.index]
+	attempt := &registry.attempts[record.attempt]
+	if !attempt.hasFlag(attemptHasCompletion) {
+		return 0, false
+	}
+	entry := &registry.entries[attempt.entry]
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length != 0 && slot.entry == attempt.entry && slot.generation == entry.generation {
+			return int(slot.length), true
+		}
+	}
+	return 0, false
+}
+
+func (registry *Registry) storeReturnDocsLocked(entry uint32, generation uint64, data []byte) {
+	if len(data) == 0 || len(data) > raftmodel.MaxNormalApplyReturnDocsBytes {
+		return
+	}
+	if registry.returnDocSlots == nil {
+		registry.returnDocSlots = new([maxRegistryReturnDocSlots]returnDocSidecarSlot)
+	}
+	free := -1
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length == 0 {
+			if free < 0 {
+				free = i
+			}
+			continue
+		}
+		if slot.entry == entry && slot.generation == generation {
+			copy(slot.data[:len(data)], data)
+			slot.length = uint16(len(data))
+			return
+		}
+	}
+	if free < 0 {
+		return
+	}
+	slot := &registry.returnDocSlots[free]
+	slot.entry = entry
+	slot.generation = generation
+	slot.length = uint16(len(data))
+	copy(slot.data[:len(data)], data)
+	registry.returnDocCount++
+}
+
+func (registry *Registry) loadReturnDocsLocked(entry uint32, generation uint64, dst []byte) []byte {
+	if registry.returnDocSlots == nil {
+		return dst
+	}
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			if cap(dst)-len(dst) >= int(slot.length) {
+				dst = append(dst, slot.data[:slot.length]...)
+			}
+			return dst
+		}
+	}
+	return dst
+}
+
+func (registry *Registry) clearReturnDocsLocked(entry uint32, generation uint64) {
+	if registry.returnDocCount == 0 || registry.returnDocSlots == nil {
+		return
+	}
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			slot.length = 0
+			slot.entry = 0
+			slot.generation = 0
+			registry.returnDocCount--
+			return
+		}
+	}
 }
 
 func (registry *Registry) storeRefusalLocked(entry uint32, generation uint64, data []byte) {

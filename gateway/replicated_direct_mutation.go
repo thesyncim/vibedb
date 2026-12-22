@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -46,8 +47,11 @@ type ReplicatedDirectMutationResult struct {
 	ResultCode   uint32
 	Refusal      replicatedstate.MutationRefusal
 	HasRefusal   bool
-	Retries      int
-	Duplicate    bool
+	// ReturnDocs carries the optional encoded raftmodel ReturnDocs frame when
+	// any mutation in the applied request set ReturnDoc.
+	ReturnDocs []byte
+	Retries    int
+	Duplicate  bool
 	// ReclaimFloor is the group's reclaim floor when it refused the request
 	// with ResultTransactionReclaimed, and zero otherwise.
 	ReclaimFloor int64
@@ -187,6 +191,7 @@ func (executor *ReplicatedExecutor) directMutate(
 		ResultCode: code,
 		Refusal:    proposal.Refusal,
 		HasRefusal: proposal.HasRefusal,
+		ReturnDocs: proposal.ReturnDocs,
 		Retries:    proposal.Retries,
 		Duplicate:  proposal.Outcome.AppliedIndex != proposal.Outcome.CompletionAppliedSequence,
 	}
@@ -203,6 +208,16 @@ func (executor *ReplicatedExecutor) directMutate(
 		return ReplicatedDirectMutationResult{}, ErrReplicatedTransaction
 	}
 	return result, ErrReplicatedTransactionConflict
+}
+
+// decodeReturnDocsInto appends borrowed doc slices from a validated ReturnDocs
+// frame into dst with zero allocations when cap(dst) suffices.
+func decodeReturnDocsInto(dst [][]byte, frame []byte) ([][]byte, bool) {
+	ok := raftmodel.ForEachReturnDoc(frame, func(_ uint16, _ uint32, doc []byte) bool {
+		dst = append(dst, doc)
+		return true
+	})
+	return dst, ok
 }
 
 func appendReplicatedDirectMutationCommand(
