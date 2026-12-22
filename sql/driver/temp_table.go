@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -2279,6 +2280,38 @@ func (s *Session) TempEpoch() uint64 {
 		return 0
 	}
 	return s.conn.tempEpoch()
+}
+
+// TempTableSnapshot returns the named session temporary table's immutable heap
+// snapshot, reusing the cached snapshot when the table has not changed.
+func (s *Session) TempTableSnapshot(ctx context.Context, name string) (store.Snapshot, bool, error) {
+	if s == nil || s.conn == nil || s.conn.temps == nil {
+		return store.Snapshot{}, false, nil
+	}
+	tbl, _, _ := s.conn.temps.lookup(name)
+	if tbl == nil {
+		return store.Snapshot{}, false, nil
+	}
+	snap, err := tbl.heapSnapshot(ctx, s.conn.exec.Options.Cancel, false)
+	if err != nil {
+		return store.Snapshot{}, true, err
+	}
+	return snap, true, nil
+}
+
+// TempTableReaderInto resets dst to read the named session temporary table's
+// immutable heap snapshot through the tableaccess contract without allocating
+// a reader when dst is reused.
+func (s *Session) TempTableReaderInto(ctx context.Context, name string, dst *tableaccess.HeapReader) (bool, error) {
+	if dst == nil {
+		return false, tableaccess.ErrUnsupported
+	}
+	snap, ok, err := s.TempTableSnapshot(ctx, name)
+	if !ok || err != nil {
+		return ok, err
+	}
+	dst.Reset(snap)
+	return true, nil
 }
 
 // TempTableDocs returns a snapshot copy of all live raw JSON documents in the
