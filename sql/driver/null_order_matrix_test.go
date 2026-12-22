@@ -250,8 +250,8 @@ func TestVectorIndexKeepsNullOrder(t *testing.T) {
 		want  string
 	}{
 		{`embedding <=> '[1,0]'`, "[0 1 2]"},
-		{`(1 - (embedding <=> '[1,0]')) DESC, id`, "[100 101 0]"},
-		{`(1 - (embedding <=> '[1,0]')) DESC NULLS LAST`, "[0 1 2]"},
+		{`1 - (embedding <=> '[1,0]') DESC, id`, "[100 101 0]"},
+		{`1 - (embedding <=> '[1,0]') DESC NULLS LAST`, "[0 1 2]"},
 	} {
 		if got := nullOrderIDs(t, db, `SELECT id FROM docs ORDER BY `+tc.order+` LIMIT 3`); got != tc.want {
 			t.Errorf("ORDER BY %s = %s, want %s", tc.order, got, tc.want)

@@ -4209,44 +4209,19 @@ func (p *Parser) parseOrderTerm(
 ) (OrderTerm, error) {
 	term := OrderTerm{Pos: p.tok.pos}
 	var expression *ScalarExpr
-	if allowOutputPosition && p.tok.kind == tokMinus {
-		p.advance()
-		if p.tok.kind == tokNumber {
-			return term, newInvalidOrderPositionError(p.lx.src, term.Pos, "-"+p.tok.text, len(p.columns))
-		}
-		child, err := p.parseScalarUnary(scalarOrder)
-		if err != nil {
-			return term, err
-		}
-		left := p.newScalar(ScalarUnary, term.Pos)
-		left.Op, left.Left = ScalarNegative, child
-		expression, err = p.continueScalarExpression(left, scalarOrder)
-		if err != nil {
-			return term, err
-		}
-	} else if p.tok.kind == tokNumber {
+	if p.tok.kind == tokNumber && !p.numberContinues() {
 		if !allowOutputPosition {
 			return term, p.errHere("ORDER BY does not accept an output position in a mutation; name the input path")
 		}
-		text := p.tok.text
-		position, err := strconv.ParseUint(text, 10, 63)
-		if err != nil || position == 0 {
-			return term, newInvalidOrderPositionError(p.lx.src, p.tok.pos, text, len(p.columns))
+		position, err := orderPosition(p.lx.src, term.Pos, p.tok.text, len(p.columns), deferredOutputArity)
+		if err != nil {
+			return term, err
 		}
-		if deferredOutputArity {
-			return term, newFeatureNotSupportedError(p.lx.src, term.Pos, "ORDER BY output positions cannot bind a wildcard whose expanded SELECT-list width is known only at prepare time")
-		}
-		if position > uint64(len(p.columns)) {
-			return term, newInvalidOrderPositionError(p.lx.src, p.tok.pos, text, len(p.columns))
-		}
-		term.Output = int(position)
+		term.Output = position
 		p.advance()
-		if scalarContinues(p.tok) {
-			return term, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "a numeric ORDER BY output position must stand alone")
-		}
 	} else {
 		_, conditional := conditionalScalarOp(p.tok)
-		if conditional || p.atBuiltinScalarFuncCall() || p.atPGCatalogScalarFunc() || p.tok.kind == tokPlus || p.tok.kind == tokMinus || p.tok.kind == tokLParen || p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.atKeyword(kwScore) {
+		if conditional || p.atBuiltinScalarFuncCall() || p.atPGCatalogScalarFunc() || p.tok.kind == tokPlus || p.tok.kind == tokMinus || p.tok.kind == tokNumber || p.tok.kind == tokLParen || p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwNull) || p.atKeyword(kwTrue) || p.atKeyword(kwFalse) || p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.atKeyword(kwScore) {
 			var err error
 			expression, err = p.parseScalarExpression(scalarOrder)
 			if err != nil {
@@ -4317,7 +4292,14 @@ func (p *Parser) parseOrderTerm(
 		}
 	}
 	if expression != nil {
-		if expression.Kind == ScalarPath {
+		if text, constant := orderConstant(expression); constant && allowOutputPosition {
+			// Parentheses and a sign don't make a number an expression.
+			var err error
+			term.Output, err = orderPosition(p.lx.src, term.Pos, text, len(p.columns), deferredOutputArity)
+			if err != nil {
+				return term, err
+			}
+		} else if expression.Kind == ScalarPath {
 			var err error
 			term.Path, term.Output, err = p.resolveOrderAlias(expression.Path)
 			if err != nil {

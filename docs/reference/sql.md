@@ -559,7 +559,8 @@ FROM accounts
 ORDER BY active, balance DESC, id;
 ```
 
-Keys can be expressions, output aliases or ordinals. Missing keys extend
+Keys can be expressions, output aliases or ordinals.
+After `UNION`, `INTERSECT` or `EXCEPT` only output names and ordinals work. Missing keys extend
 the sort. Placeholders cannot serve as keys.
 
 Combine results with `UNION`, `INTERSECT` or `EXCEPT`, each with `ALL`
