@@ -312,6 +312,8 @@ type fileWorkspace struct {
 	columns fileColumns
 	// spans is one column reader per worker, indexed like workers.
 	spans []*fileSpanReader
+	// fastGroups is the zero-alloc open-addressed table for single-int GROUP BY.
+	fastGroups fastIntGroupTable
 
 	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
 	columnar *fileColumnarScratch
@@ -360,6 +362,7 @@ func (w *fileWorkspace) release() {
 	w.integerGroups.release()
 	w.workers, w.bound, w.merge = nil, 0, nil
 	w.columns, w.spans = fileColumns{}, nil
+	w.fastGroups.release()
 	w.segments = nil
 	w.arenas = nil
 	w.compact = [2]fileArena{}
@@ -823,16 +826,6 @@ func (p *plan) runFileInto(
 		}
 		return directErr
 	}
-	if size, done, sumErr := p.runFileIntegerSum(snapshot, e, n.memoryBytes); done {
-		stats.Workers = 1
-		stats.BufferedBytes = size
-		if sumErr == nil {
-			stats.RowsScanned = snapshot.Len()
-			sumErr = e.Workspace.checkCanceled()
-		}
-		e.Stats = stats
-		return sumErr
-	}
 	integerGroups, handled, directErr :=
 		p.runDirectFileIntegerGroups(snapshot, e, n.memoryBytes)
 	if handled {
@@ -1190,11 +1183,22 @@ func (p *plan) runFileSnapshotBatched(
 		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
 		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
 	}
+	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil {
+		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+			return res, fastStats, fastErr
+		}
+	}
+	var fastSum fastColumnSumPlan
+	hasFastSum := false
+	if columns != nil {
+		fastSum, hasFastSum = p.fastColumnSum(&e.file.columns)
+	}
 	pool.job = fileJob{
 		p: p, snapshot: snapshot, overlay: overlay, masks: candidateMasks,
 		scanRange: rangeSource, skip: skipFilter, slots: slots,
 		columns: columns, columnPlan: &e.file.columns, readers: e.file.spans,
-		wholeSpan: stats.RowsTotal <= oneBatch, orderedLimit: orderedLimit,
+		fastSum: fastSum, hasFastSum: hasFastSum,
+		wholeSpan: stats.RowsTotal <= oneBatch || (n.workers == 1 && hasFastSum), orderedLimit: orderedLimit,
 		spaces: e.file.workers, segments: e.file.segments,
 		arenas: e.file.arenas, opts: n, active: n.workers,
 		budget: &e.Workspace.aggregateBudget, cancel: e.Options.Cancel,
