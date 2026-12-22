@@ -811,7 +811,14 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		if prepared.statement.Kind == sqlast.KindInsert &&
 			prepared.statement.Insert.Returning == nil &&
 			sqldriver.ReplicatedConflictProgram(prepared.statement.Insert.OnConflictUpdate) {
-			program, encodeErr := sqldriver.EncodeReplicatedConflictProgram(prepared.statement.Insert.OnConflictUpdate, args, conflictParameterTypes)
+			action, encodeErr := sqldriver.BindConflictDefaults(
+				prepared.statement.Insert.OnConflictUpdate, snapshot.declaredTableConstraints(prepared.table),
+				int(tableProfile.MaxDocumentBytes), sqlExprEnv(ctx, executor.clusterIDGen()),
+			)
+			if encodeErr != nil {
+				return nil, true, encodeErr
+			}
+			program, encodeErr := sqldriver.EncodeReplicatedConflictProgram(action, args, conflictParameterTypes)
 			if encodeErr != nil {
 				return nil, true, encodeErr
 			}
@@ -1472,6 +1479,13 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				indexEnd = len(statement.bound.globalIndexes)
 				if statement.bound.kind == sqlast.KindInsert {
 					indexStart, indexEnd = replicatedSQLGlobalIndexRange(statement, inputOrdinal)
+				}
+			}
+			if baseMutation.Kind.StoresRow() {
+				rules := snapshot.declaredTableConstraints(statement.bound.table)
+				if rules.ReadsClock() || baseMutation.Kind == replication.MutationPutConflict && rules.ConflictReadsClock() {
+					times := statementTimes(ctx)
+					baseMutation.Times = &times
 				}
 			}
 			targetIndex, appendErr := appendReplicatedSQLMutation(

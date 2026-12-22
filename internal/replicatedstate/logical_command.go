@@ -114,6 +114,9 @@ func LogicalCommandDigest(command replication.CommandView) [32]byte {
 		for mutations.Next() {
 			mutation := mutations.Mutation()
 			marker[0] = byte(mutation.Kind)
+			if mutation.Times != nil {
+				marker[0] |= 0x80
+			}
 			_, _ = h.Write(marker[:])
 			binary.LittleEndian.PutUint64(length[:], uint64(len(mutation.Key)))
 			_, _ = h.Write(length[:])
@@ -127,6 +130,9 @@ func LogicalCommandDigest(command replication.CommandView) [32]byte {
 				binary.LittleEndian.PutUint64(length[:], mutation.ExpectedValueLength)
 				_, _ = h.Write(length[:])
 				_, _ = h.Write(mutation.ExpectedValueDigest[:])
+			}
+			if mutation.Times != nil {
+				_, _ = h.Write(mutation.Times[:])
 			}
 		}
 	}

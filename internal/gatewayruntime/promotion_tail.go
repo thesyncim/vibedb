@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/promotionbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -43,6 +45,7 @@ func (r *Runtime) runPrivateTail() error {
 	digest := sha256.Sum256(tenant)
 	var window promotionbatch.Window
 	var targets []gateway.ReplicatedTransactionTarget
+	var timed []bool // per target: its rows carry statement times
 	index := make(map[string]uint32)
 	job, err := dbimage.ReadJob(cfg.PromotionRoot)
 	if err != nil || !job.RaftTail || job.ID != cfg.PromotionJob || job.Phase != "prepared" || len(job.Images) == 0 {
@@ -79,6 +82,7 @@ func (r *Runtime) runPrivateTail() error {
 			return errors.New("duplicate promotion route")
 		}
 		index[file] = uint32(len(targets))
+		timed = append(timed, snap.TableReadsClock(profile.Table))
 		bits := spec.EffectiveBucketBits()
 		targets = append(targets, gateway.ReplicatedTransactionTarget{
 			Route: route, BucketBits: bits,
@@ -97,6 +101,12 @@ func (r *Runtime) runPrivateTail() error {
 		var mutations []replication.Mutation
 		return func(id uint32, rows []storeio.RecoveryBatchEntry) error {
 			target := targets[id]
+			var times *hlc.StatementTimes
+			if timed[id] {
+				now := time.Now().UnixMicro()
+				at := hlc.NewStatementTimes(now, now, now)
+				times = &at
+			}
 			for len(rows) > 0 {
 				n := min(len(rows), replicatedstate.MaxDistinctMutations)
 				size := 0
@@ -107,9 +117,9 @@ func (r *Runtime) runPrivateTail() error {
 						n = i
 						break
 					}
-					m := replication.Mutation{Key: row.Key, Value: row.Value, Kind: replication.MutationPut}
+					m := replication.Mutation{Key: row.Key, Value: row.Value, Kind: replication.MutationPut, Times: times}
 					if row.Kind == storeio.RecoveryRecordKindDelete {
-						m.Kind = replication.MutationDelete
+						m.Kind, m.Times = replication.MutationDelete, nil
 					} else if row.Kind != storeio.RecoveryRecordKindPut {
 						return storeio.ErrJournalGap
 					}

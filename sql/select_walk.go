@@ -5,6 +5,19 @@ package sql
 // scalar CASE expressions. Recursive CTE references cannot recurse indefinitely.
 // The visitor sees parser-owned statements and must not mutate them.
 func WalkSelectStatements(root *SelectStmt, visit func(*SelectStmt) error) error {
+	if visit == nil {
+		return nil
+	}
+	return walkSelect(root, visit, nil)
+}
+
+// WalkScalars visits every scalar expression node [WalkSelectStatements]
+// reaches, parents first.
+func WalkScalars(root *SelectStmt, visit func(*ScalarExpr) error) error {
+	return walkSelect(root, nil, visit)
+}
+
+func walkSelect(root *SelectStmt, visit func(*SelectStmt) error, visitScalar func(*ScalarExpr) error) error {
 	seen := make(map[*SelectStmt]bool)
 	var statement func(*SelectStmt) error
 	var set func(*SetExpr) error
@@ -13,6 +26,11 @@ func WalkSelectStatements(root *SelectStmt, visit func(*SelectStmt) error) error
 	scalar = func(e *ScalarExpr) error {
 		if e == nil {
 			return nil
+		}
+		if visitScalar != nil {
+			if err := visitScalar(e); err != nil {
+				return err
+			}
 		}
 		for _, child := range []*ScalarExpr{e.Left, e.Right, e.Else} {
 			if err := scalar(child); err != nil {
@@ -79,8 +97,10 @@ func WalkSelectStatements(root *SelectStmt, visit func(*SelectStmt) error) error
 			return nil
 		}
 		seen[s] = true
-		if err := visit(s); err != nil {
-			return err
+		if visit != nil {
+			if err := visit(s); err != nil {
+				return err
+			}
 		}
 		if s.With != nil {
 			for _, cte := range s.With.CTEs {
@@ -118,9 +138,6 @@ func WalkSelectStatements(root *SelectStmt, visit func(*SelectStmt) error) error
 				return err
 			}
 		}
-		return nil
-	}
-	if visit == nil {
 		return nil
 	}
 	return statement(root)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"github.com/thesyncim/vibedb/query"
 	"os"
 	"path/filepath"
 	"strings"
@@ -391,7 +390,7 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, m
 			}
 		}
 		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := validateRowChecks(checkMeta, after, false, query.Clock{}); err != nil {
+			if err := validateRowChecks(checkMeta, after, false, ExprEnv{}); err != nil {
 				return err
 			}
 		}

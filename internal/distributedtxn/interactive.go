@@ -1200,8 +1200,11 @@ const (
 type stagedWrite struct {
 	op     WriteOp
 	active bool
-	key    arenaSpan
-	value  arenaSpan
+	// timed says the row's hlc.StatementTimes follow value in its arena. The
+	// span covers the row alone, so readers of value never see them.
+	timed bool
+	key   arenaSpan
+	value arenaSpan
 	// seq is the write-log position that staged this version. The log entry
 	// there holds the version it replaced, so a scan fenced at log position
 	// f finds the version it must see by following prev while seq >= f.
@@ -1212,7 +1215,21 @@ func (w stagedWrite) byteSize() int64 {
 	if w.op == WriteOpDelete {
 		return int64(w.key.length)
 	}
-	return int64(w.key.length) + int64(w.value.length)
+	size := int64(w.key.length) + int64(w.value.length)
+	if w.timed {
+		size += hlc.StatementTimesBytes
+	}
+	return size
+}
+
+// statementTimes borrows w's times from the workspace.
+func (ws *txnWorkspace) statementTimes(w stagedWrite) *hlc.StatementTimes {
+	if !w.timed {
+		return nil
+	}
+	span := w.value
+	span.length += hlc.StatementTimesBytes
+	return (*hlc.StatementTimes)(ws.slice(span)[w.value.length:])
 }
 
 type writeLogEntry struct {
@@ -1296,6 +1313,8 @@ type txnWorkspace struct {
 	// sp holds whatever outgrew the heap; scratchDir is where it lives.
 	sp         *wsSpill
 	scratchDir string
+	// timed joins a row and its times for one arena append.
+	timed []byte
 }
 
 func (ws *txnWorkspace) reset() {
@@ -1335,6 +1354,9 @@ func (ws *txnWorkspace) reset() {
 		}
 		clear(ws.groupIndex)
 		ws.groups = ws.groups[:0]
+	}
+	if cap(ws.timed) > 64<<10 {
+		ws.timed = nil
 	}
 	ws.writeLog.reset(512)
 	ws.readLog.reset(256)
@@ -2312,7 +2334,16 @@ func (t *InteractiveTxn) Put(ctx context.Context, groupID uint64, key, value []b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return t.stageLocalWrite(ctx, groupID, WriteOpPut, key, value)
+	return t.stageLocalWrite(ctx, groupID, WriteOpPut, key, value, nil)
+}
+
+// PutTimed is Put for a row whose table has a rule that reads the clock. The
+// row carries times to every replica that judges it.
+func (t *InteractiveTxn) PutTimed(ctx context.Context, groupID uint64, key, value []byte, times hlc.StatementTimes) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return t.stageLocalWrite(ctx, groupID, WriteOpPut, key, value, &times)
 }
 
 // Delete stages a key deletion (tombstone) on groupID within the active transaction.
@@ -2320,10 +2351,10 @@ func (t *InteractiveTxn) Delete(ctx context.Context, groupID uint64, key []byte)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return t.stageLocalWrite(ctx, groupID, WriteOpDelete, key, nil)
+	return t.stageLocalWrite(ctx, groupID, WriteOpDelete, key, nil, nil)
 }
 
-func (t *InteractiveTxn) stageLocalWrite(ctx context.Context, groupID uint64, op WriteOp, key, value []byte) error {
+func (t *InteractiveTxn) stageLocalWrite(ctx context.Context, groupID uint64, op WriteOp, key, value []byte, times *hlc.StatementTimes) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -2355,6 +2386,9 @@ func (t *InteractiveTxn) stageLocalWrite(ctx context.Context, groupID uint64, op
 	nextSize := int64(len(key))
 	if op == WriteOpPut {
 		nextSize += int64(len(value))
+		if times != nil {
+			nextSize += hlc.StatementTimesBytes
+		}
 	}
 
 	var oldBytes int64
@@ -2399,7 +2433,15 @@ func (t *InteractiveTxn) stageLocalWrite(ctx context.Context, groupID uint64, op
 		return err
 	}
 	if op == WriteOpPut {
-		if next.value, err = ws.appendBytes(value); err != nil {
+		if times == nil {
+			next.value, err = ws.appendBytes(value)
+		} else {
+			ws.timed = append(append(ws.timed[:0], value...), times[:]...)
+			next.value, err = ws.appendBytes(ws.timed)
+			next.value.length -= min(next.value.length, hlc.StatementTimesBytes)
+			next.timed = true
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -2910,7 +2952,7 @@ func (v groupWriteSet) Range(fn func(WriteIntent) error) error {
 		if !w.active {
 			continue
 		}
-		if err := fn(WriteIntent{Op: w.op, Key: v.ws.slice(w.key), Value: v.ws.slice(w.value)}); err != nil {
+		if err := fn(WriteIntent{Op: w.op, Key: v.ws.slice(w.key), Value: v.ws.slice(w.value), Times: v.ws.statementTimes(w)}); err != nil {
 			return err
 		}
 	}
@@ -2969,6 +3011,7 @@ func (t *InteractiveTxn) collectGroupIntentsLocked(groupID uint64, dst []WriteIn
 			Op:    w.op,
 			Key:   t.ws.slice(w.key),
 			Value: t.ws.slice(w.value),
+			Times: t.ws.statementTimes(w),
 		})
 	}
 	return dst
