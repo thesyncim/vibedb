@@ -121,3 +121,67 @@ func TestLiveRF3AutocommitReferentialActionsAndJoins(t *testing.T) {
 		}
 	}
 }
+
+// One gateway has placed its writes and not decided yet when another writes the
+// other side of the foreign key. The second must see the undecided write: it
+// may not commit on the state before it, and may not wait for it forever.
+func TestLiveRF3ForeignKeyUndecidedWriter(t *testing.T) {
+	open, authority := newLiveRF3ForeignKeyCluster(t)
+	var gateways [2]*mergeGateway
+	for i := range gateways {
+		data, executor, coord, _ := open()
+		gateways[i] = wireMergeGateway(t, authority, data, executor,
+			coord.Participants().(*ReplicatedShardParticipantStore), 10*time.Second)
+	}
+	first := openSQLDiagnosticWireSession(t, gateways[0].server)
+	second := openSQLDiagnosticWireSession(t, gateways[1].server)
+	id := 0
+	for _, table := range []string{"strict_children", "cascade_children", "setnull_children"} {
+		insert := `INSERT INTO ` + table + ` (id, tenant_id, user_code) VALUES (%[1]d, 't', 'c%[1]d')`
+		for _, race := range []struct {
+			name, first, second string
+			at                  distributedtxn.ReplicatedOperation
+		}{
+			// The child has checked its parent and is about to commit.
+			{"insert undecided", insert, `DELETE FROM parents WHERE id = %[1]d`, distributedtxn.ReplicatedCommitCoordinator},
+			{"insert undecided, key changes", insert, `UPDATE parents SET code = 'moved%[1]d' WHERE id = %[1]d`, distributedtxn.ReplicatedCommitCoordinator},
+			// The parent has looked for children and is about to commit.
+			{"delete undecided", `DELETE FROM parents WHERE id = %[1]d`, insert, distributedtxn.ReplicatedCommitCoordinator},
+			{"key change undecided", `UPDATE parents SET code = 'moved%[1]d' WHERE id = %[1]d`, insert, distributedtxn.ReplicatedCommitCoordinator},
+		} {
+			id++
+			t.Run(table+"/"+race.name, func(t *testing.T) {
+				wireRequireOK(t, second.query(t, fmt.Sprintf(`INSERT INTO parents (id, tenant_id, code) VALUES (%[1]d, 't', 'c%[1]d')`, id)), 'I')
+				var (
+					once  sync.Once
+					ran   atomic.Bool
+					state string
+				)
+				gateways[0].participants.setBeforeProposeHook(func(op distributedtxn.ReplicatedOperation, _ uint64, _ []byte) {
+					if op != race.at {
+						return
+					}
+					once.Do(func() {
+						if got := second.query(t, fmt.Sprintf(race.second, id)); len(got['E']) != 0 {
+							state = wireErrorSQLState(t, got)
+						}
+						ran.Store(true)
+					})
+				})
+				got := first.query(t, fmt.Sprintf(race.first, id))
+				gateways[0].participants.setBeforeProposeHook(nil)
+				if !ran.Load() {
+					t.Fatal("the second statement did not run")
+				}
+				wireRequireOK(t, got, 'I')
+				if state != "40001" && state != "23503" {
+					t.Errorf("second statement = %q, want 40001 or 23503", state)
+				}
+				if rows := gateways[1].rows(t, fmt.Sprintf(`SELECT c.id FROM %s c LEFT JOIN parents p ON p.tenant_id = c.tenant_id AND p.code = c.user_code
+					WHERE c.tenant_id IS NOT NULL AND c.user_code IS NOT NULL AND p.id IS NULL`, table)); rows != "[]" {
+					t.Errorf("orphan rows: %s", rows)
+				}
+			})
+		}
+	}
+}

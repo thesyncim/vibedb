@@ -126,6 +126,17 @@ func TestRequestRoundTrip(t *testing.T) {
 			},
 		},
 		{
+			name: "committed_read",
+			req:  &ShardRequest{SQL: "SELECT id FROM c WHERE pid = 1", CommittedRead: true},
+		},
+		{
+			name: "committed_read_transaction",
+			req: &ShardRequest{
+				SQL: "SELECT id FROM c WHERE pid = 1", CommittedRead: true,
+				CommittedReadTransaction: distributedtxn.ID{1, 15: 2}, CommittedReadRelation: 3,
+			},
+		},
+		{
 			name: "extensions",
 			req: &ShardRequest{
 				SQL:        `SELECT id, vibe <-> '[1,0,0]' FROM v2`,
@@ -1137,6 +1148,20 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeRequest(io.Discard, &ShardRequest{SQL: "SELECT now()", SQLClock: query.Clock{Statement: 1}})
 			},
 			want: errBadSQLClock,
+		},
+		{
+			name: "committed_read_without_relation",
+			enc: func() error {
+				return EncodeRequest(io.Discard, &ShardRequest{SQL: "SELECT 1", CommittedRead: true, CommittedReadTransaction: distributedtxn.ID{1}})
+			},
+			want: errBadCommittedRead,
+		},
+		{
+			name: "committed_read_mutation",
+			enc: func() error {
+				return EncodeRequest(io.Discard, &ShardRequest{SQL: "SELECT 1", CommittedRead: true, ExecutionMode: ExecutionReadWrite})
+			},
+			want: errBadCommittedRead,
 		},
 		{
 			name: "bad_read_policy",

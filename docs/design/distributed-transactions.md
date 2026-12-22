@@ -377,14 +377,37 @@ records concurrent guarded inserts as a history and checks it with
 `histcheck.CheckSerializable`, which looks for cycles in the direct
 serialization graph, including predicate anti-dependencies.
 
+### Child rows of a deleted or changed parent
+
+A `DELETE` or key change of a referenced row does not read the child table
+through the transaction. It asks the child's shards for the rows that hold
+one of the keys, twice:
+
+1. In the statement. This read ignores prepared writes of other
+   transactions. `NO ACTION` and `RESTRICT` fail at the first row found;
+   `CASCADE` and `SET NULL` write the rows found. The transaction's own
+   staged rows replace the committed ones.
+2. At commit, after every write of the transaction is prepared
+   (`InteractiveTxn.AddCommitCheck`). A child row that the transaction does
+   not write itself fails the commit. A prepared write of another
+   transaction to the child table is waited for, for a bounded time, and
+   then fails the commit with 40001.
+
+A child insert also prepares its row before it checks the parent. Of a
+concurrent child insert and parent delete, one therefore looks after the
+other has prepared, and finds either an undecided write or a committed one.
+They cannot both commit. The check runs at every isolation level, but it
+needs a separate prepare, so such a transaction always commits in two
+phases.
+
 ### Statement scans and the write fence
 
 A cluster `UPDATE` or `DELETE` reads its table one page at a time and
 stages each matching row as soon as it reads it. It keeps only the
 current page, so its read side uses the same memory for any table size.
-FOREIGN KEY checks on the referenced table and the scans that find child
-rows for referential actions stream the same way. A parent check stops
-as soon as it has found every referenced key.
+FOREIGN KEY checks on a referenced table without a unique index on the
+referenced columns stream the same way, and stop as soon as they have found
+every referenced key.
 
 A statement that writes the rows it is scanning must not see its own
 writes. Otherwise it updates a row twice or reads its new image (the

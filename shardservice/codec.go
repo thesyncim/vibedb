@@ -77,6 +77,9 @@ const (
 	// sqlClockMarker carries the statement's SQL clock (query.Clock) as two
 	// u64 microsecond instants, transaction then statement.
 	sqlClockMarker = 0xf1
+	// committedReadMarker carries ShardRequest.CommittedRead's transaction and
+	// relation.
+	committedReadMarker = 0xf2
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -182,6 +185,22 @@ var errBadSQLClock = errors.New("shardservice: frame carries an invalid SQL cloc
 // a clock step between them must not make a statement unservable.
 func validSQLClock(clock query.Clock) bool {
 	return clock == (query.Clock{}) || (clock.Transaction > 0 && clock.Statement > 0)
+}
+
+var errBadCommittedRead = errors.New("shardservice: frame carries an invalid committed read")
+
+// validCommittedRead admits a committed read only on a single strong SQL
+// SELECT: no other lane applies its intent rule.
+func validCommittedRead(req *ShardRequest) bool {
+	if !req.CommittedRead {
+		return req.CommittedReadTransaction.IsZero() && req.CommittedReadRelation == 0
+	}
+	return req.CommittedReadTransaction.IsZero() == (req.CommittedReadRelation == 0) &&
+		req.SQL != "" && req.ExecutionMode == ExecutionReadOnly && req.ReadPolicy == ReadStrong && req.ReadCut.IsEmpty() &&
+		!req.RowBatch.present() && !req.DocumentScan.present() && !req.GlobalIndexLookup.present() &&
+		!req.PrimaryKeyRead.present() && !req.mutationCapturePresent() && !req.Repartition.present() &&
+		!req.Exchange.present() && req.Transaction.Operation == TransactionNone && !req.GraphRead.Present() &&
+		req.ReadFenceID.IsZero() && !req.HasMinPosition
 }
 
 // validSQLCursorRequest admits a cursor step only on an ordinary read-only
@@ -989,6 +1008,9 @@ func ValidateRequest(req *ShardRequest) error {
 	if !validSQLCursorRequest(req) {
 		return errBadSQLCursor
 	}
+	if !validCommittedRead(req) {
+		return errBadCommittedRead
+	}
 	if !req.ReadPolicy.valid() {
 		return errBadEnum
 	}
@@ -1372,6 +1394,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	}
 	if req.SQLClock != (query.Clock{}) {
 		if err := add(1 + 8 + 8); err != nil {
+			return 0, err
+		}
+	}
+	if req.CommittedRead {
+		if err := add(1 + len(req.CommittedReadTransaction) + 4); err != nil {
 			return 0, err
 		}
 	}
@@ -2080,6 +2107,11 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u64(uint64(req.SQLClock.Transaction))
 		e.u64(uint64(req.SQLClock.Statement))
 	}
+	if req.CommittedRead {
+		e.u8(committedReadMarker)
+		e.fixed16(req.CommittedReadTransaction)
+		e.u32(uint32(req.CommittedReadRelation))
+	}
 	return e.err
 }
 
@@ -2487,6 +2519,17 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		}
 	} else {
 		req.SQLClock = query.Clock{}
+	}
+	req.CommittedRead, req.CommittedReadTransaction, req.CommittedReadRelation = false, distributedtxn.ID{}, 0
+	if len(d.b) != 0 && d.b[0] == committedReadMarker {
+		d.u8()
+		req.CommittedRead = true
+		req.CommittedReadTransaction = d.fixed16()
+		relation := d.u32()
+		req.CommittedReadRelation = replication.RelationID(relation)
+		if d.bad() || uint32(req.CommittedReadRelation) != relation || !validCommittedRead(req) {
+			return errBadCommittedRead
+		}
 	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture

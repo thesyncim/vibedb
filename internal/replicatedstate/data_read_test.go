@@ -174,6 +174,40 @@ func TestCommittedDataReadCutAdmitsIntentsWithoutExposingThem(t *testing.T) {
 	}
 }
 
+// A committed read names the other transaction whose intent it met on its
+// relation, and is not refused by its own intents or another relation's.
+func TestCommittedReadCutRefusesForeignIntentsOnItsRelation(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	id := transactionCodecID(233)
+	stage := transactionTargetStagePrepareCommand(t, fixture, id, []replication.RelationMutationBatch{{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutAbsentOrEqual, Key: []byte("pending"), Value: []byte(`{"n":1}`),
+		}},
+	}})
+	applyTransactionCommand(t, fixture.machine, 3, stage)
+	var cut DataReadCut
+	defer cut.Close()
+	for _, read := range []CommittedRead{{}, {Transaction: id, Relation: 1}, {Transaction: transactionCodecID(234), Relation: 2}} {
+		if err := fixture.machine.CommittedReadCutInto(read, 3, &cut); err != nil {
+			t.Fatalf("%+v: %v", read, err)
+		}
+		snapshot, _ := cut.Relation(1)
+		if _, found, err := snapshot.AppendRaw(nil, []byte("pending")); err != nil || found {
+			t.Fatalf("%+v: prepared row found=%v err=%v", read, found, err)
+		}
+		if err := cut.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := fixture.machine.CommittedReadCutInto(CommittedRead{Transaction: transactionCodecID(234), Relation: 1}, 3, &cut)
+	if owner, ok := TransactionIntentOwner(err); !ok || owner != id || cut.open {
+		t.Fatalf("foreign intent = %v, open %v; want owner %x", err, cut.open, id)
+	}
+	if err := fixture.machine.CommittedReadCutInto(CommittedRead{Transaction: id, Relation: 9}, 3, &cut); !errors.Is(err, ErrInvalidTable) || cut.open {
+		t.Fatalf("unknown relation = %v, open %v", err, cut.open)
+	}
+}
+
 func TestDataReadCutPinsOwnershipAndFailsClosedWithoutValidator(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	m := fixture.machine

@@ -751,6 +751,15 @@ type ShardRequest struct {
 	// it, never with its own clock, so every shard of one statement reports
 	// the same instants. The zero value is absent on the wire.
 	SQLClock query.Clock `json:",omitempty"`
+	// CommittedRead reads the latest committed rows although transactions hold
+	// intents on the group. It requires a strong read-only SQL statement and is
+	// absent on the wire when false.
+	CommittedRead bool `json:",omitempty"`
+	// CommittedReadTransaction and CommittedReadRelation, set together, refuse
+	// a CommittedRead when a transaction other than this one holds an intent on
+	// the relation, and name that transaction.
+	CommittedReadTransaction distributedtxn.ID      `json:",omitzero"`
+	CommittedReadRelation    replication.RelationID `json:",omitempty"`
 }
 
 // SQLCursorOp selects one step of a paged shard read.

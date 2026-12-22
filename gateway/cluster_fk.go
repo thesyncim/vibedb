@@ -849,6 +849,7 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 		for i, col := range parentPKCols {
 			parentPKPtrs[i] = columnToJSONPointer(col)
 		}
+		parents := requiredParents{session: s, table: table, fk: fk}
 		if matchPointerSets(refCols, parentPKCols) && s.tableShardedByPrimaryKey(snap, fk.RefTable, parentPKPtrs) {
 			perm := make([]int, len(parentPKCols))
 			for i, col := range parentPKCols {
@@ -871,14 +872,12 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 				if keyErr != nil {
 					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", sqldriver.ErrForeignKeyViolation, fk.Name, table)
 				}
-				_, found, readErr := s.txn.Read(ctx, groupID, key)
-				if readErr != nil {
-					return wrapDistributedTxError(readErr)
+				if err := parents.require(ctx, groupID, key, tup); err != nil {
+					return err
 				}
-				if !found {
-					return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
-						sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, formatScalarTuple(tup))
-				}
+			}
+			if err := parents.holdUntilCommit(ctx); err != nil {
+				return err
 			}
 			continue
 		}
@@ -906,14 +905,12 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 				}
 				idxGroupID := DistributedShardGroupID(prog.indexSpec.Name, route.IndexTarget.Shard)
 				gidxKey := EncodeDistributedGlobalIndexKey(fk.RefTable, prog.metadata.Name, route.KeyTuple)
-				_, found, readErr := s.txn.Read(ctx, idxGroupID, gidxKey)
-				if readErr != nil {
-					return wrapDistributedTxError(readErr)
+				if err := parents.require(ctx, idxGroupID, gidxKey, tup); err != nil {
+					return err
 				}
-				if !found {
-					return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
-						sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, formatScalarTuple(tup))
-				}
+			}
+			if err := parents.holdUntilCommit(ctx); err != nil {
+				return err
 			}
 			continue
 		}
@@ -988,39 +985,20 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		if err != nil {
 			return err
 		}
-		deletedKeys, _, err := extractDistinctFKTuples(deletedDocs, refPtrs)
+		deletedKeys, tuples, err := extractDistinctFKTuples(deletedDocs, refPtrs)
 		if err != nil {
 			return err
 		}
 		if len(deletedKeys) == 0 {
 			continue
 		}
-		deletedSet := make(map[string]struct{}, len(deletedKeys))
-		for _, k := range deletedKeys {
-			deletedSet[k] = struct{}{}
-		}
-		childPtrs, err := compileFKPointers(ref.fk.Pointers)
-		if err != nil {
-			return err
+		var refuse error
+		if ref.fk.OnDelete != sqlast.ReferentialCascade && ref.fk.OnDelete != sqlast.ReferentialSetNull {
+			refuse = referencingRowError(parentTable, ref)
 		}
 		childPKPtrs, _, childMaxDoc := s.tableMeta(snap, ref.childTable)
-		// One streamed pass over the child table per statement; only the
-		// referencing rows are kept.
-		var matched []distributedCandidateRow
-		if err := s.forEachTableRow(ctx, snap, ref.childTable, func(row distributedCandidateRow) error {
-			tup, found, extErr := extractScalarTuple(row.doc, childPtrs)
-			if extErr != nil || !found {
-				return nil
-			}
-			key, kErr := canonicalScalarTupleKey(tup)
-			if kErr != nil {
-				return nil
-			}
-			if _, hit := deletedSet[key]; hit {
-				matched = append(matched, row.clone())
-			}
-			return nil
-		}); err != nil {
+		matched, err := s.referencingRows(ctx, snap, ref, tuples, refuse)
+		if err != nil {
 			return err
 		}
 		if len(matched) == 0 {
@@ -1093,8 +1071,7 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				return err
 			}
 		default:
-			return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q",
-				sqldriver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable)
+			return refuse
 		}
 	}
 	return nil
@@ -1145,6 +1122,7 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 			}
 		}
 		changes := make(map[string]parentRefChange, len(updates))
+		var tuples [][]distribution.Scalar
 		for _, u := range updates {
 			oldTuple, oldFound, extErr := extractScalarTuple(u.oldDoc, refPtrs)
 			if extErr != nil {
@@ -1175,6 +1153,9 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 					continue
 				}
 			}
+			if _, seen := changes[oldKey]; !seen {
+				tuples = append(tuples, oldTuple)
+			}
 			changes[oldKey] = parentRefChange{newScalars: newScalars, newPresent: newPresent}
 		}
 		if len(changes) == 0 {
@@ -1189,22 +1170,25 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 			row    distributedCandidateRow
 			change parentRefChange
 		}
-		var matched []matchedChildUpdate
-		if err := s.forEachTableRow(ctx, snap, ref.childTable, func(row distributedCandidateRow) error {
-			tup, found, extErr := extractScalarTuple(row.doc, childPtrs)
-			if extErr != nil || !found {
-				return nil
-			}
-			key, kErr := canonicalScalarTupleKey(tup)
-			if kErr != nil {
-				return nil
-			}
-			if change, hit := changes[key]; hit {
-				matched = append(matched, matchedChildUpdate{row: row.clone(), change: change})
-			}
-			return nil
-		}); err != nil {
+		var refuse error
+		if ref.fk.OnUpdate != sqlast.ReferentialCascade && ref.fk.OnUpdate != sqlast.ReferentialSetNull {
+			refuse = referencingRowError(parentTable, ref)
+		}
+		rows, err := s.referencingRows(ctx, snap, ref, tuples, refuse)
+		if err != nil {
 			return err
+		}
+		matched := make([]matchedChildUpdate, len(rows))
+		for i, row := range rows {
+			tup, _, err := extractScalarTuple(row.doc, childPtrs)
+			if err != nil {
+				return err
+			}
+			key, err := canonicalScalarTupleKey(tup)
+			if err != nil {
+				return err
+			}
+			matched[i] = matchedChildUpdate{row: row, change: changes[key]}
 		}
 		if len(matched) == 0 {
 			continue
@@ -1277,8 +1261,7 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 				return err
 			}
 		default:
-			return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q",
-				sqldriver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable)
+			return refuse
 		}
 	}
 	return nil

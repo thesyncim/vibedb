@@ -371,6 +371,8 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		// The statement's transaction and statement instants, which now()
 		// and statement_timestamp() report on the shard.
 		"SQLClock": true,
+		// The intent rule of a foreign key's look for child rows.
+		"CommittedRead": true, "CommittedReadTransaction": true, "CommittedReadRelation": true,
 	})
 	assertNoPlanField(t, "ShardRequest", reqFields)
 	probeFields := structFieldNames(reflect.TypeOf(ShardRequest{}.GraphRead))
