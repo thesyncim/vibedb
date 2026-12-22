@@ -63,8 +63,8 @@ func TestQuiesceSchemaGenerationCancellationWaitsForClosedSource(t *testing.T) {
 				from.OwnedRange = distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}
 				command, err := replicatedstate.AppendSchemaTransition(nil, replicatedstate.SchemaTransition{
 					From: from, ToSchemaGeneration: from.SchemaGeneration + 1,
-					ExpectedReplicaSetVersion: fence.Command.ReplicaSetVersion,
-					MembershipSequence:        1, MembershipSource: [32]byte{1}, MembershipTarget: [32]byte{2},
+					ExpectedReplicaSetVersion: fence.Command.ReplicaSetVersion, SourceApplied: 1,
+					MembershipSequence: 1, MembershipSource: [32]byte{1}, MembershipTarget: [32]byte{2},
 					FromManifest: fence.Command.RelationManifestDigest, FromApplyContract: [32]byte{5},
 					ToManifest: [32]byte{6}, ToApplyContract: [32]byte{7},
 					RequestDigest: [32]byte{8}, AuthorizationDigest: [32]byte{9}, CatalogCASDigest: [32]byte{10},

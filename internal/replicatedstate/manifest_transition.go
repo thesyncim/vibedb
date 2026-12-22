@@ -855,6 +855,7 @@ func (m *Machine) manifestTransitionState(
 	next.Binding.SchemaGeneration = transition.ToSchemaGeneration()
 	next.ApplyContractDigest = candidate.contract
 	next.DataChainDigest = manifestTransitionDataChain(m.state.DataChainDigest, transition)
+	next.ContentApplied = meta.Index
 	return next, []transactionRowMutation{{key: manifestOverlayKey[:], value: row}}, nil
 }
 

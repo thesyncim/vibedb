@@ -44,8 +44,8 @@ func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaS
 		catalogDigest: image.Digest, relationWitness: [32]byte{3}, applyContract: [32]byte{4},
 		authorization: [32]byte{5}, targetWitness: [32]byte{6}, storages: [][32]byte{{7}}, sourceStorages: [][32]byte{{8}}}
 	transition := replicatedstate.SchemaTransition{From: from, ToSchemaGeneration: image.SchemaGeneration,
-		ExpectedReplicaSetVersion: 1,
-		MembershipSequence:        marker.membership.Sequence, MembershipSource: marker.membership.Source, MembershipTarget: marker.membership.Target,
+		ExpectedReplicaSetVersion: 1, SourceApplied: 1,
+		MembershipSequence: marker.membership.Sequence, MembershipSource: marker.membership.Source, MembershipTarget: marker.membership.Target,
 		FromManifest: sourceImage.RelationManifestDigest, FromApplyContract: [32]byte{9},
 		ToManifest: image.RelationManifestDigest, ToApplyContract: marker.applyContract,
 		RequestDigest: marker.authorization, AuthorizationDigest: [32]byte{10}}
@@ -66,15 +66,15 @@ func schemaFenceFixture(t *testing.T) (string, []byte, []byte, replicatedSchemaS
 	return path, source, target, marker, replicatedSchemaActivation{targetDigest: image.Digest, command: command}
 }
 
-func TestReplicatedSchemaActivationEmptySuffixRoundTrip(t *testing.T) {
+func TestReplicatedSchemaActivationRoundTrip(t *testing.T) {
 	_, _, _, _, activation := schemaFenceFixture(t)
-	activation.preparedApplied, activation.preCommandApplied = 7, 11
+	activation.committedApplied = 11
 	raw, err := encodeReplicatedSchemaActivation(activation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	decoded, err := decodeReplicatedSchemaActivation(raw)
-	if err != nil || decoded.preparedApplied != 7 || decoded.preCommandApplied != 11 ||
+	if err != nil || decoded.committedApplied != 11 ||
 		decoded.targetDigest != activation.targetDigest || !bytes.Equal(decoded.command, activation.command) {
 		t.Fatalf("activation round trip: %+v err=%v", decoded, err)
 	}

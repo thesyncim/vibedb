@@ -33,8 +33,8 @@ func TestReplicatedSchemaCaptureRestoresBeforeServingAndKeepsIdentity(t *testing
 				t.Fatal(err)
 			}
 			if finish {
-				if _, err := claim.FinishReplicatedSchemaCapture(t.Context(), op, 3); err == nil {
-					t.Fatal("stale cut sealed")
+				if _, err := claim.FinishReplicatedSchemaCapture(t.Context(), op, 5); err == nil {
+					t.Fatal("sealed a cut the group has not reached")
 				}
 				if _, err := claim.FinishReplicatedSchemaCapture(t.Context(), op, 4); err != nil {
 					t.Fatal(err)

@@ -151,7 +151,7 @@ func PrepareStagedSnapshotBundle(
 		ConfState:           cloneConfState(bootstrap.GetMetadata().GetConfState()),
 		ReplicaSetVersion:   1, BootstrapDigest: prepared.bootstrapDigest,
 		SnapshotBaseDigest: prepared.bootstrapDigest, SessionEpochHighWater: cut.Applied,
-		CommitClock: cut.CommitClock,
+		CommitClock: cut.CommitClock, ContentApplied: cut.Applied,
 	}
 	state.RelationPlacementDigest = relationPlacementStateDigest(
 		binding.SchemaGeneration, manifestDigest, preparedRelations,

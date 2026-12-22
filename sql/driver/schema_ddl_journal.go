@@ -209,18 +209,18 @@ func (a *ReplicatedApply) BuildJournaledReplicatedSchemaDDLTarget(
 	err := a.checkLocked()
 	var source []byte
 	var generation uint64
-	var applied uint64
+	var unchanged bool
 	if err == nil {
 		source, err = appendCatalogJSON(nil, core.catalog)
 		generation = core.catalog.ReplicatedShardStore.RelationSchemaGeneration
-		applied = a.machine.Applied()
+		unchanged = a.machine.ContentUnchangedSince(expectedApplied)
 	}
 	directory := core.dataDir
 	core.mu.RUnlock()
 	if err != nil {
 		return ReplicatedSchemaDDLTarget{}, err
 	}
-	if applied != expectedApplied {
+	if !unchanged {
 		return ReplicatedSchemaDDLTarget{}, ErrTransactionConflict
 	}
 	root, err := os.OpenRoot(directory)

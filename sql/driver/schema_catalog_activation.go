@@ -16,10 +16,9 @@ import (
 )
 
 const (
-	replicatedSchemaActivationName          = ".schema-activation"
-	replicatedSchemaActivationTemp          = ".schema-activation.tmp"
-	replicatedSchemaActivationHeaderBytes   = 48
-	replicatedSchemaActivationV1HeaderBytes = 64
+	replicatedSchemaActivationName        = ".schema-activation"
+	replicatedSchemaActivationTemp        = ".schema-activation.tmp"
+	replicatedSchemaActivationHeaderBytes = 56
 )
 
 var replicatedSchemaActivationMagic = [8]byte{'V', 'D', 'B', 'S', 'A', 'C', 'T', 0}
@@ -45,26 +44,11 @@ func replicatedSchemaCatalogCASDigest(
 }
 
 type replicatedSchemaActivation struct {
-	targetDigest      [sha256.Size]byte
-	preparedApplied   uint64
-	preCommandApplied uint64
-	command           []byte
-}
-
-func replicatedSchemaActivationCommittedApplied(
-	record replicatedSchemaActivation, preparedApplied uint64,
-) (uint64, error) {
-	if preparedApplied == 0 || preparedApplied == ^uint64(0) {
-		return 0, ErrReplicatedSchemaCatalogImage
-	}
-	if record.preparedApplied == 0 && record.preCommandApplied == 0 {
-		return preparedApplied + 1, nil
-	}
-	if record.preparedApplied != preparedApplied ||
-		record.preCommandApplied <= preparedApplied || record.preCommandApplied == ^uint64(0) {
-		return 0, ErrReplicatedSchemaCatalogImage
-	}
-	return record.preCommandApplied + 1, nil
+	targetDigest [sha256.Size]byte
+	// committedApplied is the Raft index the command committed at. It is zero
+	// until publication reads it from the source that applied the command.
+	committedApplied uint64
+	command          []byte
 }
 
 func replicatedSchemaActivationMatchesCatalog(catalogPath string) (bool, error) {
@@ -127,30 +111,20 @@ func PublishedReplicatedSchemaActivationIdentity(
 
 func encodeReplicatedSchemaActivation(record replicatedSchemaActivation) ([]byte, error) {
 	if record.targetDigest == ([sha256.Size]byte{}) || len(record.command) == 0 ||
-		len(record.command) > replicatedstate.MaxSchemaTransitionBytes ||
-		(record.preparedApplied == 0) != (record.preCommandApplied == 0) ||
-		record.preCommandApplied != 0 && record.preCommandApplied < record.preparedApplied {
+		len(record.command) > replicatedstate.MaxSchemaTransitionBytes {
 		return nil, ErrReplicatedSchemaCatalogImage
 	}
 	if _, err := replicatedstate.OpenSchemaTransition(record.command); err != nil {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	version, header := uint16(0), replicatedSchemaActivationHeaderBytes
-	if record.preparedApplied != 0 {
-		version, header = 1, replicatedSchemaActivationV1HeaderBytes
-	}
-	total := header + len(record.command) + sha256.Size
+	total := replicatedSchemaActivationHeaderBytes + len(record.command) + sha256.Size
 	raw := make([]byte, total)
 	copy(raw[:8], replicatedSchemaActivationMagic[:])
-	binary.LittleEndian.PutUint16(raw[8:10], version)
 	binary.LittleEndian.PutUint16(raw[10:12], uint16(len(record.command)))
 	binary.LittleEndian.PutUint32(raw[12:16], uint32(total))
 	copy(raw[16:48], record.targetDigest[:])
-	if version == 1 {
-		binary.LittleEndian.PutUint64(raw[48:56], record.preparedApplied)
-		binary.LittleEndian.PutUint64(raw[56:64], record.preCommandApplied)
-	}
-	copy(raw[header:], record.command)
+	binary.LittleEndian.PutUint64(raw[48:56], record.committedApplied)
+	copy(raw[replicatedSchemaActivationHeaderBytes:], record.command)
 	h := sha256.New()
 	_, _ = h.Write(replicatedSchemaActivationChecksumDomain)
 	_, _ = h.Write(raw[:total-sha256.Size])
@@ -164,16 +138,9 @@ func decodeReplicatedSchemaActivation(raw []byte) (replicatedSchemaActivation, e
 		binary.LittleEndian.Uint32(raw[12:16]) != uint32(len(raw)) {
 		return replicatedSchemaActivation{}, ErrReplicatedSchemaCatalogImage
 	}
-	version := binary.LittleEndian.Uint16(raw[8:10])
-	header := replicatedSchemaActivationHeaderBytes
-	if version == 1 {
-		header = replicatedSchemaActivationV1HeaderBytes
-	} else if version != 0 {
-		return replicatedSchemaActivation{}, ErrReplicatedSchemaCatalogImage
-	}
 	commandBytes := int(binary.LittleEndian.Uint16(raw[10:12]))
 	if commandBytes == 0 || commandBytes > replicatedstate.MaxSchemaTransitionBytes ||
-		header+commandBytes+sha256.Size != len(raw) {
+		replicatedSchemaActivationHeaderBytes+commandBytes+sha256.Size != len(raw) {
 		return replicatedSchemaActivation{}, ErrReplicatedSchemaCatalogImage
 	}
 	checksumAt := len(raw) - sha256.Size
@@ -187,11 +154,8 @@ func decodeReplicatedSchemaActivation(raw []byte) (replicatedSchemaActivation, e
 	}
 	record := replicatedSchemaActivation{command: make([]byte, commandBytes)}
 	copy(record.targetDigest[:], raw[16:48])
-	if version == 1 {
-		record.preparedApplied = binary.LittleEndian.Uint64(raw[48:56])
-		record.preCommandApplied = binary.LittleEndian.Uint64(raw[56:64])
-	}
-	copy(record.command, raw[header:checksumAt])
+	record.committedApplied = binary.LittleEndian.Uint64(raw[48:56])
+	copy(record.command, raw[replicatedSchemaActivationHeaderBytes:checksumAt])
 	canonical, err := encodeReplicatedSchemaActivation(record)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return replicatedSchemaActivation{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)
@@ -214,7 +178,7 @@ func readReplicatedSchemaActivation(dataDir string) (replicatedSchemaActivation,
 		return replicatedSchemaActivation{}, false, err
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(file,
-		int64(replicatedSchemaActivationV1HeaderBytes+replicatedstate.MaxSchemaTransitionBytes+
+		int64(replicatedSchemaActivationHeaderBytes+replicatedstate.MaxSchemaTransitionBytes+
 			sha256.Size+1)))
 	err = errors.Join(readErr, file.Close())
 	if err != nil {
@@ -225,15 +189,10 @@ func readReplicatedSchemaActivation(dataDir string) (replicatedSchemaActivation,
 }
 
 func writeReplicatedSchemaActivation(dataDir string, record replicatedSchemaActivation) error {
-	raw, err := encodeReplicatedSchemaActivation(record)
-	if err != nil {
-		return err
-	}
 	if existing, found, readErr := readReplicatedSchemaActivation(dataDir); readErr != nil {
 		return readErr
 	} else if found {
-		existingRaw, encodeErr := encodeReplicatedSchemaActivation(existing)
-		if encodeErr == nil && bytes.Equal(existingRaw, raw) {
+		if existing.targetDigest == record.targetDigest && bytes.Equal(existing.command, record.command) {
 			return fenceReplicatedSchemaFiles(dataDir, replicatedSchemaActivationName)
 		}
 		old, err := replicatedstate.OpenSchemaTransition(existing.command)
@@ -245,6 +204,14 @@ func writeReplicatedSchemaActivation(dataDir string, record replicatedSchemaActi
 		if err != nil || openErr != nil || !retired || next.From.SchemaGeneration != old.ToSchemaGeneration {
 			return errors.Join(err, openErr, ErrReplicatedSchemaCatalogImage)
 		}
+	}
+	return replaceReplicatedSchemaActivation(dataDir, record)
+}
+
+func replaceReplicatedSchemaActivation(dataDir string, record replicatedSchemaActivation) error {
+	raw, err := encodeReplicatedSchemaActivation(record)
+	if err != nil {
+		return err
 	}
 	root, err := os.OpenRoot(dataDir)
 	if err != nil {
@@ -429,62 +396,43 @@ func ObservePersistedReplicatedSchemaTransition(
 	return transition, true, nil
 }
 
-// ObservePersistedReplicatedSchemaEmptySuffix returns the activation's exact
-// prepared and pre-command indexes. Nonzero bounds are usable only after the
-// RF3 owner verifies the corresponding WAL entries as empty normal entries.
-func ObservePersistedReplicatedSchemaEmptySuffix(
+// ObservePersistedReplicatedSchemaCut returns the source cut the activation
+// was staged at and the Raft index its command committed at, which is zero
+// until the target catalog is published.
+func ObservePersistedReplicatedSchemaCut(
 	path string, command []byte,
-) (preparedApplied, preCommandApplied uint64, found bool, err error) {
-	transition, found, err := ObservePersistedReplicatedSchemaTransition(path)
-	if err != nil || !found || !bytes.Equal(transition.Bytes(), command) {
-		if err == nil && found {
-			err = ErrReplicatedSchemaCatalogImage
-		}
-		return 0, 0, false, err
-	}
-	absolute, err := canonicalCatalogPath(path)
+) (sourceApplied, committedApplied uint64, err error) {
+	record, marker, err := persistedReplicatedSchemaActivation(path, command)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, err
 	}
-	record, found, err := readReplicatedSchemaActivation(absolute + ".tables")
-	if err != nil || !found || !bytes.Equal(record.command, command) {
-		return 0, 0, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+	if record.committedApplied != 0 && record.committedApplied <= marker.sourceApplied {
+		return 0, 0, ErrReplicatedSchemaCatalogImage
 	}
-	marker, markerFound, err := readReplicatedSchemaStageMarker(absolute + ".tables")
-	if err != nil || !markerFound {
-		return 0, 0, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
-	}
-	if record.preparedApplied == 0 && record.preCommandApplied == 0 {
-		return 0, 0, false, nil
-	}
-	if record.preparedApplied != marker.sourceApplied ||
-		record.preCommandApplied <= record.preparedApplied {
-		return 0, 0, false, ErrReplicatedSchemaCatalogImage
-	}
-	return record.preparedApplied, record.preCommandApplied, true, nil
+	return marker.sourceApplied, record.committedApplied, nil
 }
 
-// ObservePersistedReplicatedSchemaCommittedApplied returns the sole Raft index
-// at which the authenticated activation command must appear. The caller uses
-// it only to bind the exact WAL command bytes supplied to cold recovery.
-func ObservePersistedReplicatedSchemaCommittedApplied(path string, command []byte) (uint64, error) {
+func persistedReplicatedSchemaActivation(
+	path string, command []byte,
+) (record replicatedSchemaActivation, marker replicatedSchemaStageMarker, err error) {
 	transition, found, err := ObservePersistedReplicatedSchemaTransition(path)
 	if err != nil || !found || !bytes.Equal(transition.Bytes(), command) {
-		return 0, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+		return record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	absolute, err := canonicalCatalogPath(path)
 	if err != nil {
-		return 0, err
+		return record, marker, err
 	}
-	record, found, err := readReplicatedSchemaActivation(absolute + ".tables")
+	dataDir := absolute + ".tables"
+	record, found, err = readReplicatedSchemaActivation(dataDir)
 	if err != nil || !found || !bytes.Equal(record.command, command) {
-		return 0, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+		return record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
+	marker, found, err = readReplicatedSchemaStageMarker(dataDir)
 	if err != nil || !found {
-		return 0, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+		return record, marker, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	return replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
+	return record, marker, nil
 }
 
 // ObserveDrainedReplicatedSchemaSource reports whether every source relation
@@ -527,13 +475,9 @@ func drainPublishedReplicatedSchemaSource(
 		return false, fmt.Errorf("%w: drain marker found=%t source-storages=%d: %v",
 			ErrReplicatedSchemaCatalogImage, found, len(marker.sourceStorages), err)
 	}
-	committedApplied, err := replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
-	if err != nil {
-		return false, fmt.Errorf("resolve drain committed applied: %w", err)
-	}
 	if err := durable.ValidateSelectedCheckpointMembershipTransition(
 		absolute+".tables", marker.membership, marker.authorization,
-		committedApplied, sha256.Sum256(record.command),
+		record.committedApplied, sha256.Sum256(record.command),
 	); err != nil {
 		return false, fmt.Errorf("validate selected drain checkpoint: %w", err)
 	}
@@ -639,28 +583,25 @@ func (a *ReplicatedApply) PublishReplicatedSchemaCatalog() (published bool, err 
 		return false, err
 	}
 	applied, committed, err := a.machine.ObserveSchemaTransition(record.command)
-	wantApplied, boundErr := replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
-	emptySuffix := record.preparedApplied != 0
-	if boundErr != nil {
-		return false, boundErr
-	}
-	if err != nil || !committed || applied != wantApplied {
+	if err != nil || !committed || applied <= marker.sourceApplied ||
+		record.committedApplied != 0 && record.committedApplied != applied {
 		return false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	if d.checkpointGroup == nil {
 		return false, ErrReplicatedSchemaCatalogImage
 	}
 	commandDigest := sha256.Sum256(record.command)
-	if emptySuffix {
-		err = d.checkpointGroup.FinalizeMembershipTransitionAfterEmptySuffix(
-			marker.membership, marker.authorization, record.preparedApplied, applied, commandDigest,
-		)
-	} else {
-		err = d.checkpointGroup.FinalizeMembershipTransition(
-			marker.membership, marker.authorization, applied, commandDigest,
-		)
+	if record.committedApplied == 0 {
+		// Restart opens the target against this index, so it must be durable
+		// before the membership or the catalog names the target.
+		record.committedApplied = applied
+		if err := replaceReplicatedSchemaActivation(d.dataDir, record); err != nil {
+			return false, err
+		}
 	}
-	if err != nil {
+	if err := d.checkpointGroup.FinalizeMembershipTransition(
+		marker.membership, marker.authorization, applied, commandDigest,
+	); err != nil {
 		return false, err
 	}
 	bound, err := catalogSizeUpperBound(d.catalog)
@@ -781,7 +722,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	machineTransition := transition
 	if openOptions.SchemaCommittedTransition != "" {
 		committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
-		if committedErr != nil || !replicatedSchemaTransitionEqualExceptCatalogCAS(transition, committed) {
+		if committedErr != nil || !transition.SameChange(committed) {
 			return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
 		}
 		machineCommand = []byte(openOptions.SchemaCommittedTransition)
@@ -799,15 +740,11 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 		!selected.ReplicatedShardStore.Equal(expected) || !selected.ReplicatedApply.identity().Equal(expectedApply) {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	committedApplied, err := replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)
-	if err != nil {
-		return nil, err
-	}
 	if err := fencePublishedReplicatedSchemaCatalog(absolute); err != nil {
 		return nil, err
 	}
 	if err := durable.ValidateFinalizedCheckpointMembershipTransition(
-		dataDir, marker.membership, marker.authorization, committedApplied, sha256.Sum256(record.command),
+		dataDir, marker.membership, marker.authorization, record.committedApplied, sha256.Sum256(record.command),
 	); err != nil {
 		return nil, err
 	}
@@ -831,39 +768,11 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	return &Database{connector: &dbConnector{db: core}}, nil
 }
 
-func replicatedSchemaTransitionEqualExceptCatalogCAS(
-	a, b replicatedstate.SchemaTransitionView,
-) bool {
-	left, right := a.SchemaTransition, b.SchemaTransition
-	left.CatalogCASDigest, right.CatalogCASDigest = [sha256.Size]byte{}, [sha256.Size]byte{}
-	return left == right
-}
-
 // PersistReplicatedSchemaTransition records the exact authorized command
 // before proposal. A committed transition can therefore be recovered without
 // consulting an external controller or reconstructing semantically equivalent
 // bytes.
 func (a *ReplicatedApply) PersistReplicatedSchemaTransition(command []byte) error {
-	return a.persistReplicatedSchemaTransition(command, 0, 0)
-}
-
-// PersistReplicatedSchemaTransitionAfterEmptySuffix records the exact source
-// cut and the last independently verified empty Raft entry preceding command.
-// The caller must have read and rejected every non-empty or non-normal entry in
-// this closed interval. Publication rechecks these bounds before allowing the
-// prepared membership's one semantic transition.
-func (a *ReplicatedApply) PersistReplicatedSchemaTransitionAfterEmptySuffix(
-	command []byte, preparedApplied, preCommandApplied uint64,
-) error {
-	if preparedApplied == 0 || preCommandApplied <= preparedApplied {
-		return ErrReplicatedSchemaCatalogImage
-	}
-	return a.persistReplicatedSchemaTransition(command, preparedApplied, preCommandApplied)
-}
-
-func (a *ReplicatedApply) persistReplicatedSchemaTransition(
-	command []byte, preparedApplied, preCommandApplied uint64,
-) error {
 	if a == nil || a.database == nil {
 		return ErrReplicatedApplyClosed
 	}
@@ -875,11 +784,13 @@ func (a *ReplicatedApply) persistReplicatedSchemaTransition(
 	if err != nil || !found || marker.schemaGeneration != transition.ToSchemaGeneration ||
 		marker.catalogDigest == ([32]byte{}) || marker.applyContract != transition.ToApplyContract ||
 		marker.placementDigest != transition.ToPlacementDigest ||
+		marker.sourceApplied != transition.SourceApplied ||
 		marker.authorization != transition.RequestDigest {
-		return fmt.Errorf("persist schema transition stage marker found=%t generation=%t catalog=%t contract=%t placement=%t request=%t: %w",
+		return fmt.Errorf("persist schema transition stage marker found=%t generation=%t catalog=%t contract=%t placement=%t cut=%t request=%t: %w",
 			found, marker.schemaGeneration == transition.ToSchemaGeneration,
 			marker.catalogDigest != ([32]byte{}), marker.applyContract == transition.ToApplyContract,
 			marker.placementDigest == transition.ToPlacementDigest,
+			marker.sourceApplied == transition.SourceApplied,
 			marker.authorization == transition.RequestDigest,
 			errors.Join(err, ErrReplicatedSchemaCatalogImage))
 	}
@@ -908,8 +819,7 @@ func (a *ReplicatedApply) persistReplicatedSchemaTransition(
 		return fmt.Errorf("persist schema transition fence target: %w", err)
 	}
 	err = writeReplicatedSchemaActivation(a.database.dataDir, replicatedSchemaActivation{
-		targetDigest: marker.catalogDigest, preparedApplied: preparedApplied,
-		preCommandApplied: preCommandApplied, command: command,
+		targetDigest: marker.catalogDigest, command: command,
 	})
 	if err != nil {
 		return fmt.Errorf("persist schema transition activation record: %w", err)

@@ -375,7 +375,7 @@ func OpenReplicatedShardStoreWithApply(
 		machineTransition := transition
 		if openOptions.SchemaCommittedTransition != "" {
 			committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
-			if committedErr != nil || !replicatedSchemaTransitionEqualExceptCatalogCAS(transition, committed) {
+			if committedErr != nil || !transition.SameChange(committed) {
 				return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
 			}
 			machineCommand = []byte(openOptions.SchemaCommittedTransition)
@@ -1928,6 +1928,31 @@ func (a *ReplicatedApply) Applied() uint64 {
 		return 0
 	}
 	return a.machine.Applied()
+}
+
+// contentUnchangedSince reports that no entry after cut could have changed a
+// row or the schema, so a target built at cut is still current.
+func (a *ReplicatedApply) contentUnchangedSince(cut uint64) bool {
+	if a == nil || a.database == nil {
+		return false
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	return a.checkLocked() == nil && a.machine.ContentUnchangedSince(cut)
+}
+
+// ContentApplied is the cut a schema target should be built at when none was
+// given: every caught-up replica of the group reads the same index.
+func (a *ReplicatedApply) ContentApplied() uint64 {
+	if a == nil || a.database == nil {
+		return 0
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if a.checkLocked() != nil {
+		return 0
+	}
+	return a.machine.ContentApplied()
 }
 
 // SessionCapacityState returns the replicated session counters of the

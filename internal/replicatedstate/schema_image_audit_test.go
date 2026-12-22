@@ -50,6 +50,7 @@ func schemaAuditFixture(t *testing.T, rows int) (machineFixture, Binding, []Rela
 	transition := testSchemaTransition(f.binding, f.machine.manifestDigest, f.machine.applyContract,
 		proof.ManifestDigest, contract, f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
+	transition.SourceApplied = f.machine.state.Applied
 	transition.ToPlacementDigest = proof.PlacementDigest
 	command, err := AppendSchemaTransition(nil, transition)
 	if err != nil {

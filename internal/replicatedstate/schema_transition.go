@@ -30,24 +30,38 @@ type SchemaTransition struct {
 	From                      Binding
 	ToSchemaGeneration        uint64
 	ExpectedReplicaSetVersion uint64
-	MembershipSequence        uint64
-	MembershipSource          [sha256.Size]byte
-	MembershipTarget          [sha256.Size]byte
-	FromManifest              [sha256.Size]byte
-	FromApplyContract         [sha256.Size]byte
-	ToManifest                [sha256.Size]byte
-	ToApplyContract           [sha256.Size]byte
-	FromPlacementDigest       [sha256.Size]byte
-	ToPlacementDigest         [sha256.Size]byte
-	RequestDigest             [sha256.Size]byte
-	AuthorizationDigest       [sha256.Size]byte
-	CatalogCASDigest          [sha256.Size]byte
+	// SourceApplied is the index of the source image the target was built
+	// from. Every member of the group builds from the same index, and the
+	// transition applies only while the source still is that image: no entry
+	// after it can have changed a row or the schema (State.ContentApplied).
+	SourceApplied       uint64
+	MembershipSequence  uint64
+	MembershipSource    [sha256.Size]byte
+	MembershipTarget    [sha256.Size]byte
+	FromManifest        [sha256.Size]byte
+	FromApplyContract   [sha256.Size]byte
+	ToManifest          [sha256.Size]byte
+	ToApplyContract     [sha256.Size]byte
+	FromPlacementDigest [sha256.Size]byte
+	ToPlacementDigest   [sha256.Size]byte
+	RequestDigest       [sha256.Size]byte
+	AuthorizationDigest [sha256.Size]byte
+	CatalogCASDigest    [sha256.Size]byte
 }
 
 // SchemaTransitionView is a validated borrowed control envelope.
 type SchemaTransitionView struct {
 	SchemaTransition
 	raw []byte
+}
+
+// SameChange reports whether v and other are proposals of one schema change:
+// the same request, authorization, source and target. Each member seals its own
+// catalog CAS into the proposal it makes, so that digest may differ.
+func (v SchemaTransitionView) SameChange(other SchemaTransitionView) bool {
+	a, b := v.SchemaTransition, other.SchemaTransition
+	a.CatalogCASDigest, b.CatalogCASDigest = [sha256.Size]byte{}, [sha256.Size]byte{}
+	return a == b
 }
 
 func (v SchemaTransitionView) Bytes() []byte { return v.raw[:len(v.raw):len(v.raw)] }
@@ -97,6 +111,7 @@ func AppendSchemaTransition(dst []byte, transition SchemaTransition) ([]byte, er
 	binary.LittleEndian.PutUint16(frame[464:466], uint16(len(transition.From.Distribution)))
 	binary.LittleEndian.PutUint16(frame[466:468], uint16(len(transition.From.Shard)))
 	appendOwnershipRange(frame[468:485], transition.From.OwnedRange)
+	binary.LittleEndian.PutUint64(frame[488:496], transition.SourceApplied)
 	copy(frame[512:544], transition.FromPlacementDigest[:])
 	copy(frame[544:576], transition.ToPlacementDigest[:])
 	cursor := schemaTransitionHeaderBytes
@@ -121,7 +136,7 @@ func OpenSchemaTransition(data []byte) (SchemaTransitionView, error) {
 		binary.LittleEndian.Uint16(data[10:12]) != schemaTransitionHeaderBytes ||
 		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
 		!zeroBytes(data[16:24]) || data[484] > 1 ||
-		!zeroBytes(data[485:512]) ||
+		!zeroBytes(data[485:488]) || !zeroBytes(data[496:512]) ||
 		!verifyRecord(data, schemaTransitionChecksumDomain) {
 		return SchemaTransitionView{}, fmt.Errorf("%w: schema transition envelope", ErrSchemaTransition)
 	}
@@ -160,6 +175,7 @@ func OpenSchemaTransition(data []byte) (SchemaTransitionView, error) {
 	copy(t.AuthorizationDigest[:], data[400:432])
 	copy(t.CatalogCASDigest[:], data[432:464])
 	t.From.OwnedRange = openOwnershipRange(data[468:485])
+	t.SourceApplied = binary.LittleEndian.Uint64(data[488:496])
 	copy(t.FromPlacementDigest[:], data[512:544])
 	copy(t.ToPlacementDigest[:], data[544:576])
 	t.From.Distribution = string(data[cursor : cursor+distributionBytes])
@@ -173,7 +189,7 @@ func OpenSchemaTransition(data []byte) (SchemaTransitionView, error) {
 func validateSchemaTransition(t SchemaTransition) error {
 	if err := t.From.validate(); err != nil || t.From.SchemaGeneration == math.MaxUint64 ||
 		t.ToSchemaGeneration != t.From.SchemaGeneration+1 ||
-		t.ExpectedReplicaSetVersion == 0 || t.MembershipSequence == 0 ||
+		t.ExpectedReplicaSetVersion == 0 || t.SourceApplied == 0 || t.MembershipSequence == 0 ||
 		t.MembershipSource == ([sha256.Size]byte{}) ||
 		t.MembershipTarget == ([sha256.Size]byte{}) ||
 		t.MembershipSource == t.MembershipTarget ||

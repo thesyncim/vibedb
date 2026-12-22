@@ -48,7 +48,8 @@ func (a *ReplicatedApply) CertifyReplicatedSchemaTarget(
 }
 
 // PrepareReplicatedSchemaTarget performs the same immutable image audit and,
-// only if the live machine still equals expectedApplied, prepares the exact
+// only if no entry after expectedApplied could have changed the live machine's
+// rows or schema, prepares the exact
 // checkpoint replacement membership. The final database lock covers only the
 // O(relation-count) membership certificate; the O(row-count) audit remains off
 // the serving path. expectedApplied must come from the backfill/capture barrier
@@ -75,7 +76,7 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 ) error {
 	a.database.mu.Lock()
 	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil || a.machine.Applied() != expectedApplied ||
+	if err := a.checkLocked(); err != nil || !a.machine.ContentUnchangedSince(expectedApplied) ||
 		a.database.checkpointGroup == nil {
 		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
@@ -165,20 +166,18 @@ func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTarget(
 	return a.recoverPreparedSchemaTargetProof(raw, requestDigest, proof)
 }
 
-// RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix re-audits the exact
-// immutable target without requiring the source machine to remain at the
-// prepared index. Its caller must first prove every intervening WAL entry is
-// an empty normal entry; the retained stage marker still supplies the original
-// membership and source cut.
-func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(
+// RecoverCommittedReplicatedSchemaTarget re-audits the exact immutable target
+// after the source machine applied a peer's proposal of the same change. The
+// caller then proves that command against the machine; the retained stage
+// marker still supplies the original membership and source cut.
+func (a *ReplicatedApply) RecoverCommittedReplicatedSchemaTarget(
 	raw []byte, requestDigest [sha256.Size]byte,
 ) (ReplicatedSchemaTargetProof, error) {
 	if a == nil || a.database == nil || requestDigest == ([32]byte{}) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
 	// A stage marker freezes a shadow against replay. Require that durable
-	// preparation before auditing a retained shadow after an empty suffix or
-	// an already-applied peer schema transition.
+	// preparation before auditing a retained shadow.
 	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
 	if err != nil || !found || marker.authorization != requestDigest || marker.catalogDigest != sha256.Sum256(raw) {
 		return ReplicatedSchemaTargetProof{}, errors.Join(err, ErrReplicatedSchemaCatalogImage)

@@ -127,6 +127,7 @@ func (m *Machine) planTransactionCommand(
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
 	control := controlView.Command()
+	plan.command.stagesRows = m.transactionStagesRows(control.Operation)
 	commandDigest := LogicalCommandDigest(command)
 	if control.Operation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
 		control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator {
@@ -337,6 +338,32 @@ func (m *Machine) planTransactionCommand(
 // after an unknown outcome it means the outcome is unknown: the first attempt
 // may have applied and been reclaimed since.
 const ResultTransactionReclaimed uint32 = 22
+
+// transactionStagesRows reports whether State.ContentApplied counts a
+// transaction entry whose fence is current. The answer uses the operation and
+// the route gate alone: how a prepare votes, or whether a release finds its
+// transaction, depends on rows, and replicas whose rows differ must still
+// agree here.
+//
+// A prepare counts unless a drain refuses it. A committing release always
+// counts, whatever the drain state: a transaction prepared before the drain
+// began may still release its rows during it, and an image cut before that
+// release lacks them. A duplicate release counts too; it can only make a
+// schema change start over from a later cut.
+func (m *Machine) transactionStagesRows(operation distributedtxn.ReplicatedOperation) bool {
+	switch operation {
+	case distributedtxn.ReplicatedBeginPrepareCoordinator,
+		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
+		distributedtxn.ReplicatedStagePrepareTarget,
+		distributedtxn.ReplicatedStagePrepareTargetPage,
+		distributedtxn.ReplicatedApplySingleTarget:
+		return !m.routeGate.Draining()
+	case distributedtxn.ReplicatedApplyReleaseTarget,
+		distributedtxn.ReplicatedApplyReleaseTargetPage:
+		return true
+	}
+	return false
+}
 
 // transactionBeginBelowFloor reports that a command that would create a
 // control carries a begin wall below the group's reclaim floor.

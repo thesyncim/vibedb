@@ -34,27 +34,6 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransition(
 	proof ReplicatedSchemaTargetProof,
 	authority ReplicatedSchemaTransitionAuthority,
 ) ([]byte, error) {
-	return a.appendReplicatedSchemaTransition(dst, proof, authority, 0)
-}
-
-// AppendReplicatedSchemaTransitionAfterEmptySuffix builds against a later
-// applied index only after the shard owner has proved that the complete suffix
-// after proof.SourceApplied contains empty normal Raft entries. The exact bound
-// is persisted with the activation before proposal and rechecked at publish.
-func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAfterEmptySuffix(
-	dst []byte, proof ReplicatedSchemaTargetProof,
-	authority ReplicatedSchemaTransitionAuthority, preCommandApplied uint64,
-) ([]byte, error) {
-	if preCommandApplied <= proof.SourceApplied {
-		return dst, ErrReplicatedSchemaCatalogImage
-	}
-	return a.appendReplicatedSchemaTransition(dst, proof, authority, preCommandApplied)
-}
-
-func (a *ReplicatedApply) appendReplicatedSchemaTransition(
-	dst []byte, proof ReplicatedSchemaTargetProof,
-	authority ReplicatedSchemaTransitionAuthority, preCommandApplied uint64,
-) ([]byte, error) {
 	if a == nil || a.database == nil || proof.SourceApplied == 0 ||
 		proof.Catalog.SchemaGeneration == 0 || proof.Catalog.RelationManifestDigest == ([32]byte{}) ||
 		proof.ApplyContract == ([32]byte{}) || proof.Membership.Sequence == 0 ||
@@ -75,11 +54,7 @@ func (a *ReplicatedApply) appendReplicatedSchemaTransition(
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	wantApplied := proof.SourceApplied
-	if preCommandApplied != 0 {
-		wantApplied = preCommandApplied
-	}
-	if err := a.checkLocked(); err != nil || a.machine.Applied() != wantApplied {
+	if err := a.checkLocked(); err != nil || !a.machine.ContentUnchangedSince(proof.SourceApplied) {
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	base := a.database.catalog.ReplicatedShardStore
@@ -118,9 +93,9 @@ func (a *ReplicatedApply) appendReplicatedSchemaTransition(
 	}
 	return replicatedstate.AppendSchemaTransition(dst, replicatedstate.SchemaTransition{
 		From: from, ToSchemaGeneration: proof.Catalog.SchemaGeneration,
-		ExpectedReplicaSetVersion: publication.ReplicaSetVersion,
-		MembershipSequence:        membershipSequence,
-		MembershipSource:          membershipSource, MembershipTarget: membershipTarget,
+		SourceApplied: proof.SourceApplied, ExpectedReplicaSetVersion: publication.ReplicaSetVersion,
+		MembershipSequence: membershipSequence,
+		MembershipSource:   membershipSource, MembershipTarget: membershipTarget,
 		FromManifest: fromManifest, FromApplyContract: fromContract,
 		ToManifest: proof.Catalog.RelationManifestDigest, ToApplyContract: proof.ApplyContract,
 		FromPlacementDigest: fromPlacement, ToPlacementDigest: proof.Relations.PlacementDigest,
@@ -206,6 +181,7 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 	transition := committedView.SchemaTransition
 	if transition.RequestDigest != authority.RequestDigest ||
 		transition.AuthorizationDigest != authority.AuthorizationDigest ||
+		transition.SourceApplied != proof.SourceApplied ||
 		transition.ToSchemaGeneration != proof.Catalog.SchemaGeneration ||
 		transition.ToManifest != proof.Catalog.RelationManifestDigest ||
 		transition.ToApplyContract != proof.ApplyContract ||

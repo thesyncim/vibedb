@@ -836,6 +836,7 @@ func (m *Machine) nextBatchState(
 		TransitionRefusal:       current.TransitionRefusal,
 		CommitClock:             entryCommitClock(current.CommitClock, meta),
 		TransactionReclaimFloor: current.TransactionReclaimFloor,
+		ContentApplied:          current.ContentApplied,
 	}
 }
 

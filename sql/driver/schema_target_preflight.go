@@ -47,7 +47,7 @@ func (a *ReplicatedApply) PreflightReplicatedSchemaTarget(ctx context.Context, r
 	return a.preflightReplicatedSchemaTarget(ctx, raw, expectedApplied, true)
 }
 
-func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, raw []byte, expectedApplied uint64, requireExactApplied bool) (result *VerifiedReplicatedSchemaTarget, resultErr error) {
+func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, raw []byte, expectedApplied uint64, requireUnchanged bool) (result *VerifiedReplicatedSchemaTarget, resultErr error) {
 	if expectedApplied == 0 {
 		return nil, ErrReplicatedSchemaCatalogImage
 	}
@@ -76,7 +76,7 @@ func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, r
 			return nil, ErrReplicatedSchemaDDLConflict
 		}
 		verified.shadow = &shadow
-		if err := verified.checkCapture(requireExactApplied); err != nil {
+		if err := verified.checkCapture(); err != nil {
 			return nil, err
 		}
 	} else if record, found, err := readSchemaDDLBuildRecord(root); err != nil {
@@ -84,8 +84,8 @@ func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, r
 	} else if found && bytes.Equal(record.Target.Catalog, raw) && (!record.Ready || record.Applied != expectedApplied) {
 		return nil, ErrReplicatedSchemaDDLConflict
 	}
-	if requireExactApplied && a.Applied() != expectedApplied {
-		return nil, fmt.Errorf("schema target source applied advanced: current=%d target=%d: %w",
+	if requireUnchanged && !a.contentUnchangedSince(expectedApplied) {
+		return nil, fmt.Errorf("schema target source changed: current=%d target=%d: %w",
 			a.Applied(), expectedApplied, ErrTransactionConflict)
 	}
 	if _, err := a.certifyReplicatedSchemaTargetWithHandoff(verified.raw, nil, verified); err != nil {
@@ -97,7 +97,7 @@ func (a *ReplicatedApply) preflightReplicatedSchemaTarget(ctx context.Context, r
 	return verified, nil
 }
 
-func (v *VerifiedReplicatedSchemaTarget) checkCapture(requireExactHead bool) error {
+func (v *VerifiedReplicatedSchemaTarget) checkCapture() error {
 	if v.shadow == nil {
 		return nil
 	}
@@ -105,11 +105,9 @@ func (v *VerifiedReplicatedSchemaTarget) checkCapture(requireExactHead bool) err
 	if err != nil || d.Config != v.shadow.Capture || d.Abort != schemachange.NotAborted {
 		return errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
-	if requireExactHead {
-		if d.Head != v.shadow.Shadow.Cursor {
-			return ErrReplicatedSchemaDDLConflict
-		}
-	} else if d.Head.Publication.Applied < v.shadow.Shadow.Cursor.Publication.Applied {
+	cursor := v.shadow.Shadow.Cursor
+	if d.Head.Publication.Applied < cursor.Publication.Applied ||
+		d.Head.Publication.Applied == cursor.Publication.Applied && d.Head != cursor {
 		return ErrReplicatedSchemaDDLConflict
 	}
 	return nil
@@ -135,7 +133,7 @@ func (v *VerifiedReplicatedSchemaTarget) Prepare(ctx context.Context, authorizat
 	if v.shadow != nil && authorization != v.shadow.Shadow.Operation {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaDDLConflict
 	}
-	if err := v.checkCapture(true); err != nil {
+	if err := v.checkCapture(); err != nil {
 		return ReplicatedSchemaTargetProof{}, err
 	}
 	source, _, err := v.owner.schemaDDLShadowSource()
@@ -205,26 +203,10 @@ func (v *VerifiedReplicatedSchemaTarget) Close() error {
 
 // ResumePrepared reuses the audit of a closed, successfully prepared target
 // for command construction. The durable stage marker prevents shadow replay;
-// the exact source catalog/applied cut and preparation witness are rechecked.
+// the exact source catalog, its unchanged rows and the preparation witness are
+// rechecked.
 // This does not acquire the distributed write fence or publish a transition.
 func (v *VerifiedReplicatedSchemaTarget) ResumePrepared(ctx context.Context, a *ReplicatedApply, raw []byte, request [32]byte) (ReplicatedSchemaTargetProof, error) {
-	return v.resumePrepared(ctx, a, raw, request, 0)
-}
-
-// ResumePreparedAfterEmptySuffix permits a later machine index only when the
-// shard owner has independently proved every intervening WAL entry empty and
-// normal. The returned proof deliberately retains its original prepared cut.
-func (v *VerifiedReplicatedSchemaTarget) ResumePreparedAfterEmptySuffix(
-	ctx context.Context, a *ReplicatedApply, raw []byte, request [32]byte,
-	preCommandApplied uint64,
-) (ReplicatedSchemaTargetProof, error) {
-	if v == nil || preCommandApplied <= v.expectedApplied {
-		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
-	}
-	return v.resumePrepared(ctx, a, raw, request, preCommandApplied)
-}
-
-func (v *VerifiedReplicatedSchemaTarget) resumePrepared(ctx context.Context, a *ReplicatedApply, raw []byte, request [32]byte, preCommandApplied uint64) (ReplicatedSchemaTargetProof, error) {
 	if v == nil || ctx == nil || a == nil || a.database == nil || request == ([32]byte{}) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
@@ -237,12 +219,8 @@ func (v *VerifiedReplicatedSchemaTarget) resumePrepared(ctx context.Context, a *
 		v.proof.Relations != v.audit.Certificate() || v.proof.Catalog.Digest != sha256.Sum256(raw) {
 		return ReplicatedSchemaTargetProof{}, ErrReplicatedSchemaCatalogImage
 	}
-	wantApplied := v.expectedApplied
-	if preCommandApplied != 0 {
-		wantApplied = preCommandApplied
-	}
 	source, _, err := a.schemaDDLShadowSource()
-	if err != nil || sha256.Sum256(source) != v.sourceDigest || a.Applied() != wantApplied {
+	if err != nil || sha256.Sum256(source) != v.sourceDigest || !a.contentUnchangedSince(v.expectedApplied) {
 		return ReplicatedSchemaTargetProof{}, errors.Join(err, ErrTransactionConflict)
 	}
 	proof, err := a.recoverPreparedSchemaTargetProof(raw, request, v.proof)

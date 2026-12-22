@@ -3,17 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -22,51 +21,6 @@ import (
 type schemaRecoveryWAL struct {
 	entries []*pb.Entry
 	err     error
-}
-
-func TestRF3SchemaReplayNeutralSuffix(t *testing.T) {
-	operation := sha256.Sum256([]byte("schema-operation"))
-	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
-		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}
-	identity, binding := schemainstall.SchemaDDLRouteGateIdentity(operation, group)
-	client := replication.ID128{6}
-	base := replication.Command{AuthorityClass: replication.CommandAuthorityTopology,
-		ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
-		TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, Distribution: "data", Shard: "all",
-		AllocationGeneration: 1, ShardIncarnation: group.ShardIncarnation, GroupID: group.GroupID,
-		ReplicaSetVersion: 1, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
-		SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1, Tenant: []byte("public"),
-		ClientID: client, Fingerprint: sha256.Sum256([]byte("fingerprint")), RetryHome: replication.RetryHome{7}}
-	entry := func(index uint64, command replication.Command) *pb.Entry {
-		data, err := replication.AppendCommand(nil, command)
-		if err != nil {
-			t.Fatal(err)
-		}
-		entryType, term := pb.EntryNormal, uint64(1)
-		return &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: testStampedEntryData(data)}
-	}
-	open := base
-	open.Kind, open.ClientSequence, open.NextDeadlineUnixNano = replication.CommandSessionOpen, 1, 10
-	gate := base
-	gate.Kind, gate.ClientEpoch, gate.ClientSequence = replication.CommandRouteGate, 8, 2
-	gate.RouteGate, _ = routegate.AppendCommand(nil, routegate.Command{Operation: routegate.OperationBeginExclusive,
-		Epoch: 9, Identity: identity, Binding: binding})
-	retire := base
-	retire.Kind, retire.ClientEpoch, retire.ClientSequence = replication.CommandSessionRetire, 8, 3
-	release := retire
-	release.Kind = replication.CommandSessionRelease
-	wal := schemaRecoveryWAL{entries: []*pb.Entry{entry(8, open), entry(9, gate), entry(10, retire), entry(11, release)}}
-	if err := rf3SchemaReplayNeutralSuffix(wal, 7, 11, operation, group); err != nil {
-		t.Fatal(err)
-	}
-	if err := rf3SchemaReplayNeutralSuffix(schemaRecoveryWAL{entries: wal.entries[:3]}, 7, 10, operation, group); !errors.Is(err, schemainstall.ErrConflict) {
-		t.Fatalf("partial gate lifecycle accepted: %v", err)
-	}
-	foreign := operation
-	foreign[0] ^= 1
-	if err := rf3SchemaReplayNeutralSuffix(wal, 7, 11, foreign, group); !errors.Is(err, schemainstall.ErrConflict) {
-		t.Fatalf("foreign gate identity accepted: %v", err)
-	}
 }
 
 func (w schemaRecoveryWAL) Entries(lo, hi, _ uint64) ([]*pb.Entry, error) {
@@ -80,33 +34,6 @@ func (w schemaRecoveryWAL) Entries(lo, hi, _ uint64) ([]*pb.Entry, error) {
 		}
 	}
 	return result, nil
-}
-
-func TestRF3SchemaEmptyNormalSuffix(t *testing.T) {
-	empty := func(index uint64) *pb.Entry {
-		entryType, term := pb.EntryNormal, uint64(1)
-		return &pb.Entry{Index: &index, Term: &term, Type: &entryType}
-	}
-	wal := schemaRecoveryWAL{entries: []*pb.Entry{empty(8), empty(9), empty(10)}}
-	if err := rf3SchemaEmptyNormalSuffix(wal, 7, 10); err != nil {
-		t.Fatal(err)
-	}
-	if err := rf3SchemaEmptyNormalSuffix(wal, 10, 10); err != nil {
-		t.Fatal(err)
-	}
-	command := empty(9)
-	command.Data = []byte{1}
-	for name, candidate := range map[string]schemaRecoveryWAL{
-		"command": {entries: []*pb.Entry{empty(8), command, empty(10)}},
-		"gap":     {entries: []*pb.Entry{empty(8), empty(10)}},
-		"read":    {err: errors.New("wal unavailable")},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if err := rf3SchemaEmptyNormalSuffix(candidate, 7, 10); !errors.Is(err, schemainstall.ErrConflict) {
-				t.Fatalf("unsafe suffix accepted: %v", err)
-			}
-		})
-	}
 }
 
 func TestRF3SchemaCommittedTransitionAlias(t *testing.T) {
@@ -191,7 +118,7 @@ func testRF3SchemaRecoveryCommand(t *testing.T) (schemainstall.Request, schemain
 	authorization := schemainstall.Authorization{Operation: request.Operation, TargetCatalogGeneration: 17,
 		TargetCatalogDigest: [32]byte{18}, PreparedGroupCount: 1, PreparedGroupRoot: [32]byte{19}, ContractDigest: schemainstall.ContractDigest()}
 	command, err := replicatedstate.AppendSchemaTransition(nil, replicatedstate.SchemaTransition{
-		From: from, ToSchemaGeneration: request.ToSchemaGeneration, ExpectedReplicaSetVersion: 2,
+		From: from, ToSchemaGeneration: request.ToSchemaGeneration, ExpectedReplicaSetVersion: 2, SourceApplied: 7,
 		MembershipSequence: 21, MembershipSource: [32]byte{22}, MembershipTarget: [32]byte{23},
 		FromManifest: request.FromRelationManifestDigest, FromApplyContract: [32]byte{24},
 		ToManifest: request.ToRelationManifestDigest, ToApplyContract: request.ApplyContractDigest,
@@ -349,6 +276,67 @@ func TestRF3SchemaActivationRecoverySettlesOriginalUncertainProposal(t *testing.
 	owner = &schemaRecoveryOwner{command: command, observeErr: schemainstall.ErrConflict}
 	if err := settleRF3SchemaCommit(context.Background(), owner, request.Group, command); !errors.Is(err, schemainstall.ErrConflict) || owner.proposals != 0 || owner.probes != 0 {
 		t.Fatalf("failed observation caused reproposal: %+v err=%v", owner, err)
+	}
+}
+
+// termSchemaOwner is one member that leads from some term on. The proposal
+// numbered survives commits; every earlier one is lost after it was accepted.
+type termSchemaOwner struct {
+	schemaRecoveryOwner
+	leader   uint64
+	terms    []uint64 // the term of each probe; the last one repeats
+	survives int
+	proposed []uint64
+}
+
+func (o *termSchemaOwner) Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error) {
+	term := o.terms[min(o.probes, len(o.terms)-1)]
+	o.probes++
+	return raftservice.ServingState{Status: raftmember.RuntimeStatus{
+		MemberID: 1, LeaderID: o.leaderIn(term), Term: term}}, nil
+}
+
+func (o *termSchemaOwner) leaderIn(term uint64) uint64 {
+	if term >= o.leader {
+		return 1
+	}
+	return 2
+}
+
+func (o *termSchemaOwner) ProposeSchemaTransition(_ context.Context, fence raftservice.ServingFence, _ []byte) error {
+	if o.leaderIn(fence.Term) != 1 {
+		return &raftservice.NotLeaderError{}
+	}
+	o.proposed = append(o.proposed, fence.Term)
+	o.committed = len(o.proposed) == o.survives
+	return nil
+}
+
+// An accepted proposal can be lost, with or without a leader change, and every
+// follower was refused. Whoever leads proposes the change until it commits.
+func TestRF3SchemaCommitSurvivesLostProposal(t *testing.T) {
+	request, _, transition := testRF3SchemaRecoveryCommand(t)
+	command := transition.Bytes()
+	for _, test := range []struct {
+		name  string
+		owner termSchemaOwner
+		want  []uint64
+	}{
+		{"follower comes to lead", termSchemaOwner{leader: 4, terms: []uint64{3, 3, 3, 4}, survives: 1}, []uint64{4}},
+		{"leader loses its copy", termSchemaOwner{leader: 3, terms: []uint64{3, 3, 3, 5}, survives: 2}, []uint64{3, 5}},
+		{"new leader loses it too", termSchemaOwner{leader: 4, terms: []uint64{3, 4, 4, 6}, survives: 2}, []uint64{4, 6}},
+		{"same leader loses it twice", termSchemaOwner{leader: 3, terms: []uint64{3}, survives: 3}, []uint64{3, 3, 3}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner := test.owner
+			owner.command = command
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if err := settleRF3SchemaCommit(ctx, &owner, request.Group, command); err != nil ||
+				!slices.Equal(owner.proposed, test.want) {
+				t.Fatalf("proposed in terms %v, want %v: %v", owner.proposed, test.want, err)
+			}
+		})
 	}
 }
 

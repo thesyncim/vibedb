@@ -40,10 +40,18 @@ is part of the apply contract. Changing it today is a schema transition
    (`BuildReplicatedSchemaDDLShadow`). A change stream keeps it current.
 2. The gateway takes the group's route gate exclusively. That stops new
    transactions from being admitted (`routegate.Machine.Draining`).
-3. Each replica finalises the shadow at the exact applied index the
-   drain fenced (`FinishReplicatedSchemaCapture`). The transition can
-   only be appended if nothing else entered the log after that index
-   (`AfterEmptySuffix`).
+3. Each replica finalises the shadow at the applied index the drain
+   fenced (`FinishReplicatedSchemaCapture`), and the transition names that
+   index (`SchemaTransition.SourceApplied`). Replicated state stores the
+   index of the last entry that could have changed rows or schema
+   (`State.ContentApplied`). The transition applies only if that index is
+   at or below the one it names, so elections, refused writes and aborts
+   may follow the cut, and a write that commits after it may not. A
+   refused transition changes nothing on any replica
+   (`TestSchemaChangeRefusesImageCutBeforeRelease`). Each entry is
+   classified by its kind and the group's fences, never by the rows it
+   found, so every replica records the same index
+   (`TestContentAppliedDoesNotDependOnRows`).
 4. The new runtime generation is installed and the drain is released.
 
 Steps 2 to 4 are the write outage. Measurements from the strict process

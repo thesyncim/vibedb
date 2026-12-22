@@ -49,7 +49,7 @@ func installTestSnapshotBase(t testing.TB, cut *rebalance.ReplicatedMoveCut, pla
 		LastKind:          replicatedstate.RecordNormal, DataChainDigest: [32]byte{0x92},
 		ApplyContractDigest: [32]byte{0x93}, CommitClock: hlc.Timestamp{WallTime: 1},
 		// The exported state carries the source's own base digest.
-		SnapshotBaseDigest: [32]byte{0x90},
+		SnapshotBaseDigest: [32]byte{0x90}, ContentApplied: 1,
 	}
 	digest := [32]byte{0x91}
 	cut.SnapshotBase = &replicatedstate.SnapshotBaseCertificate{

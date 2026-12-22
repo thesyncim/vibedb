@@ -16,41 +16,16 @@ import (
 // fence the source machine. commandDigest binds that verified command; this
 // storage layer does not interpret or independently authorize its semantics.
 //
-// Only one applied index and one physical transaction may separate preparation
-// from finalization. Every other source-digest field must still match. Fresh
-// target images remain immutable; only shared source members acquire their
-// newly checkpointed generations. The original witness remains the recovery
-// authority, so finalization never requires rewriting a committed Raft entry.
+// Entries may apply between preparation and the transition. The transition's
+// own apply proves that none of them could change what the target was built
+// from; this layer proves that the group is still the one that was prepared
+// and only moved forward. Fresh target images remain immutable; only shared
+// source members acquire their newly checkpointed generations. The original
+// witness remains the recovery authority, so finalization never requires
+// rewriting a committed Raft entry.
 func (g *CheckpointGroup) FinalizeMembershipTransition(
-	witness CheckpointMembershipWitness,
-	authorization [sha256.Size]byte,
-	committedApplied uint64,
-	commandDigest [sha256.Size]byte,
-) error {
-	return g.finalizeMembershipTransition(witness, authorization, 0, committedApplied, commandDigest)
-}
-
-// FinalizeMembershipTransitionAfterEmptySuffix permits leader no-op entries
-// between preparation and the sole semantic transition. The schema owner must
-// have authenticated the complete WAL suffix as empty normal entries before
-// persisting the activation bound. This layer additionally proves that the
-// checkpoint transaction and applied deltas are identical and that resetting
-// those counters reconstructs the exact prepared source certificate.
-func (g *CheckpointGroup) FinalizeMembershipTransitionAfterEmptySuffix(
 	witness CheckpointMembershipWitness, authorization [sha256.Size]byte,
-	preparedApplied, committedApplied uint64, commandDigest [sha256.Size]byte,
-) error {
-	if preparedApplied == 0 || committedApplied <= preparedApplied+1 {
-		return ErrCheckpointMembershipTransition
-	}
-	return g.finalizeMembershipTransition(
-		witness, authorization, preparedApplied, committedApplied, commandDigest,
-	)
-}
-
-func (g *CheckpointGroup) finalizeMembershipTransition(
-	witness CheckpointMembershipWitness, authorization [sha256.Size]byte,
-	preparedApplied, committedApplied uint64, commandDigest [sha256.Size]byte,
+	committedApplied uint64, commandDigest [sha256.Size]byte,
 ) error {
 	if g == nil || authorization == ([sha256.Size]byte{}) || committedApplied == 0 ||
 		commandDigest == ([sha256.Size]byte{}) {
@@ -75,9 +50,7 @@ func (g *CheckpointGroup) finalizeMembershipTransition(
 		return g.certificateLocked()
 	}
 	current := currentCert()
-	if !checkpointMembershipCommittedSourceMatchesAt(
-		prior, current, preparedApplied, committedApplied, commandDigest,
-	) {
+	if !checkpointMembershipCommittedSourceMatches(prior, current, committedApplied, commandDigest) {
 		return ErrCheckpointMembershipTransition
 	}
 	if prior.prepared.Sequence != 0 {
@@ -135,24 +108,6 @@ func (g *CheckpointGroup) finalizeMembershipTransition(
 	return nil
 }
 
-func checkpointMembershipCommittedSourceMatchesAt(
-	record checkpointMembershipCertificate, current checkpointGroupCertificate,
-	preparedApplied, committedApplied uint64, commandDigest [sha256.Size]byte,
-) bool {
-	if preparedApplied == 0 {
-		return checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest)
-	}
-	if current.applied != committedApplied || record.prepared.Sequence != 0 ||
-		record.applied != preparedApplied || committedApplied <= preparedApplied ||
-		current.txnHighWater < record.txnHighWater ||
-		current.txnHighWater-record.txnHighWater != committedApplied-preparedApplied {
-		return false
-	}
-	before := current
-	before.applied, before.txnHighWater = record.applied, record.txnHighWater
-	return checkpointMembershipSourceDigest(before) == record.source
-}
-
 // ObserveCommittedSourceMembershipTransition verifies the exact source-side
 // recovery cut after one committed schema entry. The caller must first verify
 // that entry's complete command, term/index, and source schema contract; the
@@ -202,50 +157,6 @@ func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransition(
 	return nil
 }
 
-// ObserveCommittedSourceMembershipTransitionAfterEmptySuffix is the read-only
-// counterpart of FinalizeMembershipTransitionAfterEmptySuffix. The caller has
-// already authenticated the WAL suffix; this layer proves that its applied and
-// transaction deltas reconstruct the exact prepared checkpoint certificate.
-func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransitionAfterEmptySuffix(
-	witness CheckpointMembershipWitness,
-	authorization [sha256.Size]byte,
-	preparedApplied, committedApplied uint64,
-	commandDigest [sha256.Size]byte,
-) error {
-	if g == nil || witness.Sequence == 0 || authorization == ([sha256.Size]byte{}) ||
-		preparedApplied == 0 || committedApplied <= preparedApplied+1 ||
-		commandDigest == ([sha256.Size]byte{}) {
-		return ErrCheckpointMembershipTransition
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if err := g.checkUsableLocked(); err != nil {
-		return err
-	}
-	if g.walBacked && !g.opts.WALBackedAdoptExisting {
-		return ErrCheckpointMembershipTransition
-	}
-	record, err := openCheckpointMembershipCertificate(g.log)
-	if err != nil || checkpointMembershipWitness(record) != witness || record.authorization != authorization {
-		return errors.Join(ErrCheckpointMembershipTransition, err)
-	}
-	var current checkpointGroupCertificate
-	if g.walBacked {
-		current = g.walBackedCertificateLocked()
-		if current.applied != g.certApplied.Load() ||
-			!checkpointMembershipCommittedSourceMatchesAt(record, current, preparedApplied, committedApplied, commandDigest) {
-			return ErrCheckpointMembershipTransition
-		}
-	} else {
-		current = g.certificateLocked()
-		if current.applied != g.certApplied.Load() || current.txnHighWater != g.certTxn.Load() ||
-			!checkpointMembershipCommittedSourceMatchesAt(record, current, preparedApplied, committedApplied, commandDigest) {
-			return ErrCheckpointMembershipTransition
-		}
-	}
-	return nil
-}
-
 func checkpointMembershipCommittedSourceMatches(
 	record checkpointMembershipCertificate, current checkpointGroupCertificate,
 	committedApplied uint64, commandDigest [sha256.Size]byte,
@@ -257,13 +168,23 @@ func checkpointMembershipCommittedSourceMatches(
 		return record.applied == committedApplied && record.commandDigest == commandDigest &&
 			record.source == checkpointMembershipSourceDigest(current)
 	}
-	if record.sequence == math.MaxUint64 || record.applied == math.MaxUint64 || record.txnHighWater == math.MaxUint64 ||
-		current.applied != record.applied+1 || current.txnHighWater != record.txnHighWater+1 {
+	return record.sequence != math.MaxUint64 && current.applied > record.applied &&
+		current.txnHighWater > record.txnHighWater &&
+		checkpointMembershipSourceAdvanced(record, current)
+}
+
+// checkpointMembershipSourceAdvanced reports that current is the group the
+// record was prepared from, at the same cut or after applying more entries.
+// One storage transaction may apply several entries, never the reverse.
+func checkpointMembershipSourceAdvanced(
+	record checkpointMembershipCertificate, current checkpointGroupCertificate,
+) bool {
+	if current.applied < record.applied || current.txnHighWater < record.txnHighWater ||
+		current.txnHighWater-record.txnHighWater > current.applied-record.applied {
 		return false
 	}
-	before := current
-	before.applied, before.txnHighWater = record.applied, record.txnHighWater
-	return checkpointMembershipSourceDigest(before) == record.source
+	current.applied, current.txnHighWater = record.applied, record.txnHighWater
+	return checkpointMembershipSourceDigest(current) == record.source
 }
 
 func (g *CheckpointGroup) ensureMembershipDurableLocked(record checkpointMembershipCertificate) error {

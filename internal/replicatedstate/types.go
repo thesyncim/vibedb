@@ -151,7 +151,12 @@ var (
 	ErrStagedSnapshot              = errors.New("replicatedstate: invalid staged snapshot initialization")
 	ErrOwnershipTransition         = errors.New("replicatedstate: invalid ownership transition")
 	ErrSchemaTransition            = errors.New("replicatedstate: invalid schema transition")
-	ErrSchemaTransitionPending     = errors.New("replicatedstate: schema transition requires target activation")
+	// ErrReplicaDiverged reports that this replica's rows are not the rows the
+	// group's log produced. The replica stops; only replacing it repairs it.
+	ErrReplicaDiverged = errors.New("replicatedstate: this replica's rows differ from its group's; " +
+		"keep this node stopped and replace it from the other replicas " +
+		"(docs/operations/node-failure.md, \"A replica's rows differ from its group's\")")
+	ErrSchemaTransitionPending = errors.New("replicatedstate: schema transition requires target activation")
 )
 
 // ErrExecutionPinRefused is the admission refusal of an execution-pin
@@ -546,9 +551,6 @@ type SchemaSourceRecoveryProof struct {
 	AuthorizationDigest [sha256.Size]byte
 	CatalogCASDigest    [sha256.Size]byte
 	SourceApplied       uint64
-	// PreCommandApplied is nonzero only when the caller independently proved
-	// that (SourceApplied, PreCommandApplied] is an all-empty Raft-normal suffix.
-	PreCommandApplied uint64
 	// CommittedCommand is the exact WAL command when a replica-local catalog
 	// CAS makes it byte-distinct from Command. All other semantics must match.
 	CommittedCommand []byte

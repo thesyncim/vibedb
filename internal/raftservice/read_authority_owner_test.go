@@ -390,6 +390,7 @@ func TestOwnerQuiesceFailedPinsRevokesServingPermitBeforeTransition(t *testing.T
 		},
 		ToSchemaGeneration:        fixture.fence.Command.SchemaGeneration + 1,
 		ExpectedReplicaSetVersion: fixture.fence.Command.ReplicaSetVersion,
+		SourceApplied:             1,
 		MembershipSequence:        1,
 		MembershipSource:          [32]byte{1},
 		MembershipTarget:          [32]byte{2},

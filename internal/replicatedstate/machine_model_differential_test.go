@@ -318,6 +318,8 @@ type machineModelDriver struct {
 	// closures is the closed timestamp the machine published at each
 	// applied index, the first time it was observed there.
 	closures map[uint64]hlc.Timestamp
+	// contents is the content index observed at each applied index.
+	contents map[uint64]uint64
 	// confs are the membership-change entries of the log, by index.
 	confs map[uint64]*pb.ConfState
 	// schemas are the schema generations the bundle has been at, oldest
@@ -423,7 +425,7 @@ func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 		model: newMachineModelState(), history: make(map[uint64]machineModelState),
 		entries: make(map[uint64][]byte), next: 3,
 		expects: make(map[uint64]machineModelExpect), counters: make(map[string]int),
-		closures: make(map[uint64]hlc.Timestamp), confs: make(map[uint64]*pb.ConfState),
+		closures: make(map[uint64]hlc.Timestamp), contents: make(map[uint64]uint64), confs: make(map[uint64]*pb.ConfState),
 	}
 	driver.closers = append(driver.closers, driver.closeFixtureFunc(fixture))
 	// The fixture installed the bootstrap at index 1 and opened the stable
@@ -578,6 +580,7 @@ func (d *machineModelDriver) generateSchema() bool {
 	transition := testSchemaTransition(from, machine.manifestDigest, machine.applyContract,
 		proof.ManifestDigest, contract, d.model.replicaSetVersion)
 	transition.FromPlacementDigest = machine.state.RelationPlacementDigest
+	transition.SourceApplied = machine.state.Applied
 	transition.ToPlacementDigest = proof.PlacementDigest
 	encoded, err := AppendSchemaTransition(nil, transition)
 	if err != nil {
@@ -1744,11 +1747,36 @@ func (d *machineModelDriver) verifyMachine(when string, fixture relationBundleFi
 	d.report(fmt.Sprintf("%s (applied %d)", when, applied), &check)
 }
 
+// checkContent holds State.ContentApplied to its two promises: every machine
+// at one applied index reports the same value, live, recovered or replayed,
+// and no row or schema changed after the entry it names.
+func (d *machineModelDriver) checkContent(check *machineModelCheck, machine *Machine, want machineModelState, applied uint64) {
+	content := machine.ContentApplied()
+	if first, seen := d.contents[applied]; seen && first != content {
+		check.fail("content index", "machine %d; first observed %d", content, first)
+	}
+	d.contents[applied] = content
+	at, ok := d.history[content]
+	if !ok || content > applied {
+		check.fail("content index", "machine %d is not an entry of the log", content)
+		return
+	}
+	if at.binding.SchemaGeneration != want.binding.SchemaGeneration {
+		check.fail("content index", "schema changed after entry %d", content)
+	}
+	for relation := range want.rows {
+		if !maps.Equal(at.rows[relation], want.rows[relation]) {
+			check.fail("content index", "relation %d changed after entry %d", relation+1, content)
+		}
+	}
+}
+
 func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want machineModelState, applied uint64) machineModelCheck {
 	d.t.Helper()
 	var check machineModelCheck
 	machine := fixture.machine
 	d.checkClosure(&check, machine, applied)
+	d.checkContent(&check, machine, want, applied)
 	// Lane: live sessions, after every lapse reclaim.
 	if machine.state.SessionCount != want.sessions {
 		check.fail("sessions", "machine %d live sessions; model %d (%d lapsing)",

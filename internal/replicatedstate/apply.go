@@ -71,6 +71,8 @@ type commandPlan struct {
 	release               bool
 	exactDuplicate        bool
 	conflict              bool
+	// stagesRows marks an entry that State.ContentApplied counts.
+	stagesRows bool
 	// holdsExecutionPin marks an applied pin command whose lease names the
 	// proposing execution session as holder.
 	holdsExecutionPin bool
@@ -321,13 +323,16 @@ func (s *commandPlanScratch) appendSessionSlot(
 var errSchemaTransitionDeferred = fmt.Errorf("%w: %w", ErrSchemaTransitionPending, raftmodel.ErrApplyDeferred)
 
 // deferrableAfterSchemaTransition reports whether a fenced source may defer,
-// rather than refuse, the next committed entry. Only a command-free normal
-// entry (a new leader's empty entry or a clock tick) immediately after the
-// applied transition qualifies: it carries no replicated intent the source
-// could misjudge, and the activated target applies it at the same index.
-// Every other entry still fails as ErrSchemaTransitionPending.
+// rather than refuse, the next committed entry; the activated target then
+// applies it at the same index. Two kinds of normal entry qualify, right after
+// the applied transition. One without a command (a new leader's empty entry or
+// a clock tick) carries no replicated intent the source could misjudge. A
+// further schema transition is another copy of the applied one, proposed again
+// because its proposer could not see it commit; the target refuses it, as it
+// cites the old schema. Every other entry still fails as
+// ErrSchemaTransitionPending.
 func (m *Machine) deferrableAfterSchemaTransition(meta raftmodel.ApplyMeta, data []byte) bool {
-	return m.schemaTransitioned && m.poisonError() == nil && len(data) == 0 &&
+	return m.schemaTransitioned && m.poisonError() == nil && (len(data) == 0 || IsSchemaTransition(data)) &&
 		meta.Type == pb.EntryNormal && meta.Term != 0 && meta.Term != math.MaxUint64 &&
 		meta.Term >= m.state.LastTerm && m.state.LastKind == RecordSchema &&
 		m.state.Applied != math.MaxUint64 && meta.Index == m.state.Applied+1
@@ -480,6 +485,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		next.Binding = schemaTransitionBinding(transition)
 		next.ApplyContractDigest = transition.ToApplyContract
 		next.RelationPlacementDigest = transition.ToPlacementDigest
+		next.ContentApplied = meta.Index
 		next.DataChainDigest = schemaTransitionDataChain(m.state.DataChainDigest, transition)
 		if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
@@ -705,7 +711,7 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 			ApplyContractDigest: m.applyContract,
 			ConfState:           cloneConfState(snapshot.GetMetadata().GetConfState()),
 			ReplicaSetVersion:   1, BootstrapDigest: m.bootstrapDigest,
-			SnapshotBaseDigest: m.bootstrapDigest,
+			SnapshotBaseDigest: m.bootstrapDigest, ContentApplied: 1,
 		}
 		if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
@@ -921,6 +927,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		next.Binding = schemaTransitionBinding(transition)
 		next.ApplyContractDigest = transition.ToApplyContract
 		next.RelationPlacementDigest = transition.ToPlacementDigest
+		next.ContentApplied = meta.Index
 		next.DataChainDigest = schemaTransitionDataChain(m.state.DataChainDigest, transition)
 		return m.checkTransitionCapacity(next, nil, commandPlan{})
 	}
@@ -1158,6 +1165,9 @@ func applyCommandPlanToState(next *State, plan commandPlan) error {
 		return ErrStateCorrupt
 	}
 	next.DataChainDigest = plan.dataChainDigest
+	if plan.stagesRows || len(plan.changes) != 0 {
+		next.ContentApplied = next.Applied
+	}
 	if plan.newSession {
 		next.SessionCount++
 	}
@@ -1254,6 +1264,7 @@ func (m *Machine) nextState(meta raftmodel.ApplyMeta, kind RecordKind, digest [3
 		TransitionRefusal:       m.state.TransitionRefusal,
 		CommitClock:             entryCommitClock(m.state.CommitClock, meta),
 		TransactionReclaimFloor: m.state.TransactionReclaimFloor,
+		ContentApplied:          m.state.ContentApplied,
 	}
 }
 
@@ -1747,6 +1758,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 		m.bundlePlan = m.bundlePlan[:0]
 		clear(m.bundleRelations)
 		m.bundleRelations = m.bundleRelations[:0]
+		plan.stagesRows = retainedPrune || command.MutationCount() != 0
 		plan.resultCode = ResultApplied
 		relationBatches := command.RelationBatches()
 		for relationBatches.Next() {
