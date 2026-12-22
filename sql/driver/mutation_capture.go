@@ -914,24 +914,20 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		seen = make(map[string]struct{}, len(tree.Rows))
 	}
 	candidateBytes := 0
+	inserts := fileInsert{
+		rows:      newInsertRows(t.meta, t.schema, tree.Overriding, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
+		statement: statement, insert: tree, args: args,
+		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
+	}
+	if inserts.rows.triggers {
+		return errTriggerShape
+	}
 	for i := range tree.Rows {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		document, key, err := resolveInsertRow(
-			statement, tree, &tree.Rows[i], args,
-			t.meta, t.primary, limits, c.exprEnv(&c.seqSession),
-		)
-		if err == nil && len(t.primaries) > 1 {
-			key, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
-		}
+		document, key, err := inserts.row(&tree.Rows[i])
 		if err != nil {
-			return err
-		}
-		if err := validateDocument(t.schema, document, limits.MaxDocumentBytes, &c.insertTape); err != nil {
-			return err
-		}
-		if err := validateCheckConstraints(t.meta, document, s.conn.sqlClock()); err != nil {
 			return err
 		}
 		if _, duplicate := seen[key]; duplicate {

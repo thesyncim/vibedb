@@ -2886,25 +2886,18 @@ func (c *conn) execInsertTemp(
 	}
 	affected := int64(0)
 	var unique memoryUniqueProbe
+	rows := newInsertRows(staged.meta, staged.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape)
+	rows.image = &c.triggerScratch
 
 	for _, rawDoc := range candidateDocs {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
 		}
-		doc, err := applyColumnDefaultsAndIdentity(rawDoc, staged.meta, limits.MaxDocumentBytes, tree.Overriding, seqProv)
+		doc, err := rows.rewrite(rawDoc)
 		if err != nil {
 			return nil, err
 		}
-		if actions {
-			doc, err = c.rewriteMemoryRow(staged.meta, doc, nil, sqlast.TriggerInsert, limits.MaxDocumentBytes)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
-			return nil, err
-		}
-		if err := validateAfterBeforeRow(staged.meta, doc, c.sqlClock()); err != nil {
+		if err := rows.check(doc); err != nil {
 			return nil, err
 		}
 		var key string

@@ -2142,6 +2142,9 @@ func (s *ScanScratch) copyValue(value []byte) []byte {
 // ReadBatchInto shares the snapshot, conflict and intent checks of ReadBatch.
 // A nil scratch returns independent, caller-owned results.
 func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys [][]byte, scratch *ScanScratch) ([][]byte, []bool, error) {
+	if len(keys) == 1 {
+		return t.readOneInto(ctx, groupID, keys, scratch)
+	}
 	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -2159,13 +2162,6 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	if scratch.pageOf(groupID, keys) {
 		fence, covered = scratch.fence, scratch.covered
 	}
-	if len(keys) == 1 && scratch == nil {
-		val, found, err := t.Read(ctx, groupID, keys[0])
-		if err != nil {
-			return nil, nil, err
-		}
-		return [][]byte{val}, []bool{found}, nil
-	}
 	var vals [][]byte
 	var founds []bool
 	if scratch == nil {
@@ -2178,15 +2174,6 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		scratch.found = slices.Grow(scratch.found[:0], len(keys))[:len(keys)]
 		vals, founds = scratch.values, scratch.found
 		clear(founds)
-		if len(keys) == 1 {
-			var err error
-			vals[0], founds[0], err = t.readInto(ctx, groupID, keys[0], scratch.valueArena, covered, fence)
-			if err != nil {
-				return nil, nil, err
-			}
-			scratch.valueArena = vals[0]
-			return vals, founds, nil
-		}
 	}
 
 	t.mu.Lock()
@@ -2327,6 +2314,33 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		}
 		return vals, founds, nil
 	}
+}
+
+// readOneInto is ReadBatchInto for one key. readInto does the operation and
+// lease accounting, so it runs once.
+func (t *InteractiveTxn) readOneInto(ctx context.Context, groupID uint64, keys [][]byte, scratch *ScanScratch) ([][]byte, []bool, error) {
+	if scratch == nil {
+		val, found, err := t.Read(ctx, groupID, keys[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		return [][]byte{val}, []bool{found}, nil
+	}
+	fence, covered := noFence, false
+	if scratch.pageOf(groupID, keys) {
+		fence, covered = scratch.fence, scratch.covered
+	}
+	clear(scratch.values)
+	val, found, err := t.readInto(ctx, groupID, keys[0], scratch.valueArena[:0], covered, fence)
+	if err != nil {
+		return nil, nil, err
+	}
+	if val != nil {
+		scratch.valueArena = val
+	}
+	scratch.values = append(scratch.values[:0], val)
+	scratch.found = append(scratch.found[:0], found)
+	return scratch.values, scratch.found, nil
 }
 
 // Put stages a key-value write on groupID within the active transaction.

@@ -618,32 +618,20 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			seenPK = make(map[string]struct{}, len(tree.Rows))
 		}
 		candidateBytes := 0
+		inserts := fileInsert{
+			rows:      newInsertRows(txMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
+			statement: statement, insert: tree, args: args,
+			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,
+		}
+		if state.incarnation != nil {
+			inserts.primaries = state.incarnation.primaries
+		}
 		for i := range tree.Rows {
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
-			document, key, err := resolveInsertRow(
-				statement, tree, &tree.Rows[i], args,
-				txMeta, state.primary, limits, t.conn.exprEnv(&t.conn.seqSession),
-			)
-			if err == nil && state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-				key, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
-			}
+			document, key, err := inserts.row(&tree.Rows[i])
 			if err != nil {
-				return nil, err
-			}
-			if actions {
-				document, err = rewriteTriggerRow(triggers.meta, document, false, limits.MaxDocumentBytes)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if err := validateDocument(
-				state.schema, document, limits.MaxDocumentBytes, &state.validationTape,
-			); err != nil {
-				return nil, err
-			}
-			if err := validateAfterBeforeRow(txMeta, document, t.conn.sqlClock()); err != nil {
 				return nil, err
 			}
 			if _, dupPK := seenPK[key]; dupPK {
