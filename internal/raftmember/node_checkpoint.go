@@ -496,6 +496,14 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			driver.result = nodeCheckpointBuildResult{}
 			return nil
 		}
+		// Apply does not wait for a commit-only append, so the capture can
+		// hold an entry whose commit the store has not heard of yet and would
+		// refuse. That append is already queued; publish after it lands.
+		if _, commit, err := runtime.nodePersistence.stable.LogBounds(); err != nil {
+			return err
+		} else if commit < result.snapshot.GetMetadata().GetIndex() {
+			return nil
+		}
 		if _, err = runtime.nodePersistence.submitCheckpoint(result.snapshot); err != nil {
 			if errors.Is(err, raftstore.ErrSubmissionBackpressure) {
 				return nil
