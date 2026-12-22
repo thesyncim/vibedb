@@ -69,8 +69,7 @@ type replicatedSQLBoundStatement struct {
 	// int64Delta is a JID1 or JID2 operation descriptor for the prepared direct lane.
 	// It is populated only when the exact point UPDATE can execute atomically at
 	// the replicated apply index, so no gateway preimage is retained or read.
-	int64Delta   []byte
-	insertSelect bool
+	int64Delta []byte
 }
 
 type replicatedSQLMutationIdentity struct {
@@ -609,27 +608,16 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			byteview.Bytes(prepared.table),
 		)
 		var tableProfile ReplicatedTableProfile
-		isInsertSelect := false
 		if replicated {
 			if insert := prepared.statement.Insert; prepared.statement.Kind == sqlast.KindInsert && insert != nil {
 				if insert.Source != nil {
-					isInsertSelect = true
+					return nil, true, ErrReplicatedSQLTransactionUnsupported
 				}
 				if insert.OnConflictUpdate != nil && !replicatedConflictActionSupported(insert.OnConflictUpdate) {
 					unsupported := sqlast.NewFeatureNotSupportedError(
 						queries[index].SQL,
 						replicatedSQLConflictActionPosition(insert),
 						"RF3 ON CONFLICT requires branch-aware replicated writes",
-					)
-					return nil, true, errors.Join(
-						ErrReplicatedSQLTransactionUnsupported, unsupported,
-					)
-				}
-				if insert.Source != nil && insert.OnConflictUpdate != nil {
-					unsupported := sqlast.NewFeatureNotSupportedError(
-						queries[index].SQL,
-						replicatedSQLConflictActionPosition(insert),
-						"INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported",
 					)
 					return nil, true, errors.Join(
 						ErrReplicatedSQLTransactionUnsupported, unsupported,
@@ -656,15 +644,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			return nil, true, errTriggerNeedsInteractive
 		}
 		var bound *BoundWritePlan
-		if replicated && isInsertSelect {
-			if data == nil {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			bound, err = bindReplicatedBypassWritePlan(prepared, args, tableProfile.PrimaryKeys)
-			if err != nil {
-				return nil, true, err
-			}
-		} else if replicated && prepared.alwaysReason != "" &&
+		if replicated && prepared.alwaysReason != "" &&
 			(prepared.statement.Kind == sqlast.KindUpdate || prepared.statement.Kind == sqlast.KindDelete) {
 			return nil, true, ErrReplicatedSQLTransactionUnsupported
 		} else {
@@ -683,13 +663,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			continue
 		}
 		statements[index].profile = tableProfile
-		if isInsertSelect {
-			if data == nil {
-				return nil, true, ErrReplicatedSQLTransactionUnsupported
-			}
-			statements[index].insertSelect = true
-			preimageMode = replicatedSQLLinearizablePreimage
-		} else if prepared.statement.Kind == sqlast.KindUpdate &&
+		if prepared.statement.Kind == sqlast.KindUpdate &&
 			!isReplicatedExactPKUpdate(prepared, bound, tableProfile.PrimaryKeys) {
 			return nil, true, ErrReplicatedSQLTransactionUnsupported
 		} else if prepared.statement.Kind == sqlast.KindDelete &&
@@ -754,7 +728,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				statements[index].updateExec = updateExec
 			}
 		}
-		if prepared.statement.Kind == sqlast.KindInsert && !isInsertSelect {
+		if prepared.statement.Kind == sqlast.KindInsert {
 			rowBytes, rowErr := executor.prepareReplicatedInsertRows(
 				ctx, snapshot, kept, queries[index].SQL,
 				prepared, bound, tableProfile, args, profile, insertBytes, ws,
@@ -787,47 +761,6 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	}
 	if replicatedCount != len(statements) {
 		return nil, true, ErrReplicatedSQLTransactionMixed
-	}
-	documentWorkspace := acquireReplicatedSQLDocumentWorkspace()
-	defer releaseReplicatedSQLDocumentWorkspace(documentWorkspace)
-	var phase1Mutations uint64
-	phase1Bytes := insertBytes
-	for statementIndex := range statements {
-		statement := &statements[statementIndex]
-		if statement.insertSelect {
-			continue
-		}
-		if fixedCount, countErr := replicatedSQLMutationInputCountWithReturning(statement, false); countErr == nil {
-			if uint64(fixedCount) > profile.MaxTransactionMutations-phase1Mutations {
-				return nil, true, ErrTransactionMutationLimit
-			}
-			phase1Mutations += uint64(fixedCount)
-		}
-		if statement.bound != nil && len(statement.bound.updateDoc) > 0 {
-			phase1Bytes += uint64(len(statement.bound.updateDoc))
-		}
-	}
-	for statementIndex := range statements {
-		statement := &statements[statementIndex]
-		if !statement.insertSelect {
-			continue
-		}
-		remainingMutations := profile.MaxTransactionMutations - phase1Mutations
-		remainingBytes := profile.MaxTransactionBytes
-		if phase1Bytes < remainingBytes {
-			remainingBytes -= phase1Bytes
-		} else {
-			remainingBytes = 0
-		}
-		matBytes, matErr := executor.materializeReplicatedInsertSelect(
-			ctx, snapshot, kept, data, queries[statementIndex], statement,
-			profile, remainingMutations, remainingBytes,
-		)
-		if matErr != nil {
-			return nil, true, matErr
-		}
-		phase1Bytes += matBytes
-		phase1Mutations += uint64(len(statement.bound.rowKeys))
 	}
 	// Size the hot vectors from the exact, already-bounded base mutation count.
 	// This avoids logarithmic slice growth for one wide VALUES/IN statement
@@ -1416,33 +1349,8 @@ func replicatedSQLMutationInputCountWithReturning(
 		if insert == nil ||
 			(insert.Returning != nil && !allowReturning) ||
 			(insert.OnConflictUpdate != nil && !replicatedConflictActionSupported(insert.OnConflictUpdate)) ||
-			(insert.Source != nil && insert.OnConflictUpdate != nil) ||
 			(insert.HasConflictAction() && (insert.Returning != nil || len(prepared.writeGlobalIndexes) != 0)) {
 			return 0, ErrReplicatedSQLTransactionUnsupported
-		}
-		if statement.insertSelect {
-			rowCount := len(bound.rowKeys)
-			if rowCount == 0 {
-				return 0, nil
-			}
-			if len(bound.globalIndexes) > rowCount*len(prepared.writeGlobalIndexes) {
-				return 0, ErrReplicatedSQLTransactionUnsupported
-			}
-			if rowCount == 1 {
-				if len(bound.rowKeys[0]) != arity || len(bound.insertDoc) == 0 {
-					return 0, ErrReplicatedSQLTransactionUnsupported
-				}
-			} else {
-				if len(bound.insertDocs) != rowCount {
-					return 0, ErrReplicatedSQLTransactionUnsupported
-				}
-				for ordinal := range bound.rowKeys {
-					if len(bound.rowKeys[ordinal]) != arity || len(bound.insertDocs[ordinal]) == 0 {
-						return 0, ErrReplicatedSQLTransactionUnsupported
-					}
-				}
-			}
-			return rowCount, nil
 		}
 		if insert.Source != nil || len(insert.Rows) == 0 ||
 			len(bound.rowKeys) != len(insert.Rows) ||
