@@ -48,7 +48,7 @@ env:
 
 concurrency:
   group: seamless-scale-in-out-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   qualify:
