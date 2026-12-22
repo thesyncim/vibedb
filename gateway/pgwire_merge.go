@@ -232,22 +232,7 @@ func compileClusterMergePlan(
 		plan.sourceTree = srcParsed.Select
 		plan.sourceLocal = !coordinatorHasPhysicalReferences(plan.sourceTree)
 		srcHints := sliceQueryParamTypes(parameterTypes, m.SourceParamBase, m.SourceParamCount)
-		isValuesSource := plan.sourceTree.Set != nil && plan.sourceTree.Set.Root != nil &&
-			plan.sourceTree.Set.Root.Kind == sqlast.SetValuesExpr
-		// Standalone VALUES (...) with non-text/non-bool declared OIDs (e.g. INT4/INT8,
-		// mapped to ParameterTypeOther) stays polymorphic when prepared without
-		// set-expression common-type hints, while pgwire still decodes each bound
-		// parameter using the client's declared OID.
-		if isValuesSource && hasQueryParamTypeOther(srcHints) {
-			srcHints = nil
-		}
-		var srcCompiled *query.Statement
-		var err error
-		if len(srcHints) == 0 {
-			srcCompiled, err = query.PrepareParsedStatement(sourceSQL, plan.sourceTree)
-		} else {
-			srcCompiled, err = query.PrepareParsedStatementWithParameterTypes(sourceSQL, plan.sourceTree, srcHints)
-		}
+		srcCompiled, err := query.PrepareParsedStatementWithParameterTypes(sourceSQL, plan.sourceTree, srcHints)
 		if err != nil {
 			return nil, fmt.Errorf("vibedb: prepare MERGE USING source: %w", err)
 		}
@@ -733,15 +718,6 @@ func sliceMergeArgs(args []any, base, count int) []any {
 		end = len(args)
 	}
 	return args[base:end]
-}
-
-func hasQueryParamTypeOther(types []query.ParameterType) bool {
-	for _, pt := range types {
-		if pt == query.ParameterTypeOther {
-			return true
-		}
-	}
-	return false
 }
 
 func sliceQueryParamTypes(types []query.ParameterType, base, count int) []query.ParameterType {
