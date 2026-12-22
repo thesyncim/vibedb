@@ -430,8 +430,8 @@ func serveCatalogAt(
 		t.Fatalf("derive SCRAM verifier: %v", err)
 	}
 	options := pgwire.Options{
-		Auth: pgwire.SCRAM(func(user string) (pgwire.Verifier, bool) {
-			return verifier, user == testUser
+		Auth: pgwire.SCRAM(func(user string) (pgwire.Verifier, bool, error) {
+			return verifier, user == testUser, nil
 		}),
 		Database: testDatabase,
 	}

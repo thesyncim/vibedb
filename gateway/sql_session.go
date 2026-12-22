@@ -180,7 +180,7 @@ func (p *sqlPlan) reusable() bool {
 	if p.owner.State() != driver.SessionIdle {
 		return false
 	}
-	st, ok := p.BackendStatement.(*postgresStatement)
+	st, ok := planOf(p.BackendStatement).(*postgresStatement)
 	return ok && (st.ReusableForParse() || st.local && !st.explain && !st.txDDLLocal && len(st.virtualCatalogDeps) == 0)
 }
 

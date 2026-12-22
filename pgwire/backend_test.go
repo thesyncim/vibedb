@@ -157,8 +157,8 @@ func TestExecutionBackendIsNotOpenedBeforeAuthentication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewServerWithBackend(backend, Options{Auth: SCRAM(func(user string) (Verifier, bool) {
-		return verifier, user == "alice"
+	server, err := NewServerWithBackend(backend, Options{Auth: SCRAM(func(user string) (Verifier, bool, error) {
+		return verifier, user == "alice", nil
 	})})
 	if err != nil {
 		t.Fatal(err)

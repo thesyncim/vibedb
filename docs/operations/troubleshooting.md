@@ -53,6 +53,7 @@ so read the first line before you script on the status.
 | --- | --- | --- |
 | A message starting `cluster dev:`, such as `invalid local development cluster` or `development cluster readiness timeout` | The development supervisor refused its root or options, or a child did not start | See [if the start fails](local-cluster.md#if-the-start-fails), which lists each message and its fix |
 | `psql` cannot connect | Node not ready, wrong port/user, or TLS mismatch | Check readiness line; loopback dev uses `user=local db=vibedb sslmode=disable` |
+| `the catalog cannot be reached to confirm current roles and views; try again` (`57P03`) at login or for a statement | The catalog group has no leader this gateway can reach | Retry after an election. If it persists, [restore its quorum](node-failure.md#the-catalog-group-has-no-quorum); this needs no SQL login |
 | `cluster control authorization denied` | Principal lacks `topology` (or `membership` for mutations) | Update `authorization-policy.vibejson` via `vibedb cluster policy grant`. |
 | `cluster control is unavailable` | Frontend has no scaling backend or lost catalog quorum | Target active controller frontend; check catalog quorum |
 | Scaling response has blockers | In-flight moves, sessions, or readiness pending | Check [blocker table](scaling.md#read-blockers) |

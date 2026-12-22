@@ -284,6 +284,7 @@ func (s *postgresSession) checkProcedureResult(ctx context.Context, step pgwire.
 	if !s.backend.rbacEnabled() {
 		return nil
 	}
+	step = planOf(step)
 	if wrapped, ok := step.(*postgresRBACStatement); ok {
 		step = wrapped.inner
 	}

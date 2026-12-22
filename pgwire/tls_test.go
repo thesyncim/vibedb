@@ -40,8 +40,8 @@ func TestTLSAndSCRAMAuthenticateTogether(t *testing.T) {
 	srv := newTestServer(t, Options{
 		TLSConfig:  serverTLS,
 		RequireTLS: true,
-		Auth: SCRAM(func(user string) (Verifier, bool) {
-			return verifier, user == "alice"
+		Auth: SCRAM(func(user string) (Verifier, bool, error) {
+			return verifier, user == "alice", nil
 		}),
 	})
 	c := dialTLS(t, srv, clientTLS)

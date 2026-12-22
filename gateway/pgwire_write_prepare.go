@@ -97,6 +97,7 @@ func (s *postgresSession) prepareWrite(
 				return nil, expErr
 			}
 			if changed {
+				s.usedViews = true
 				var expParser sqlast.Parser
 				var expStmt sqlast.Statement
 				if parseErr := expParser.ParseStatement(&expStmt, expanded); parseErr == nil && expStmt.Kind == sqlast.KindSelect && expStmt.Select != nil {

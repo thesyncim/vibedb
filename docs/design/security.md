@@ -125,11 +125,47 @@ During renewal keep the identity and leaf key fixed. Run `rotate-cert
 without closing streams. Peers pin the key digest for each incarnation.
 Replacing the key requires a new physical peer record.
 
+## Roles on several gateways
+
+A gateway decides by the roles it holds in memory, for at most one second
+after it asked the catalog group for the current generation. That is its
+lease. Statements renew it: one that finds more than half of it used starts a
+linearizable read of a small catalog record and does not wait. A gateway that
+was idle for a second waits for that read. There is no background renewal.
+
+`REVOKE`, `DROP ROLE`, `ALTER ROLE`, `DROP VIEW` and a `CREATE OR REPLACE VIEW`
+that replaces a view reply 1.05 seconds after they commit. Every lease that
+started before the commit has then ended. They need no list of gateways and
+write nothing to the shards. A transaction that changes several views waits
+once, at `COMMIT`. The wait holds no lock and starts after the outcome is
+decided, so cancelling it does not turn a committed change into an error. A
+client that disconnects during the wait gets no reply, as with any commit.
+Repeating the statement is safe, and it waits again.
+
+A script of 100 `REVOKE` statements on one session takes about 105 seconds.
+One statement can name several tables and roles and waits once. Statements on
+several sessions wait at the same time.
+
+Other changes reply at once, such as `GRANT`, `CREATE ROLE`, `CREATE VIEW` and
+`ALTER ROLE ... SET`. A refused statement reads the catalog again before it
+fails, so a new grant works at once everywhere.
+
+A lease is timed from before the catalog read is sent, on a clock that also
+runs while the machine sleeps (`CLOCK_BOOTTIME` on Linux,
+`CLOCK_MONOTONIC_RAW` on macOS). The read is linearizable.
+
+When a lease has ended and the catalog group does not answer for three
+seconds, these fail with `57P03`: statements of a session that has a role, new
+logins, and statements that name a view. Sessions without a role keep running
+their other statements.
+
 ## Tests that pin this design
 
 | Claim | Test |
 | --- | --- |
 | A principal holding only `backup` is denied every serving, delegation, membership and topology capability. | `TestBackupCapabilityCannotAcquireServingOrTopologyAuthority` in [policy_test.go](../../internal/serviceauthz/policy_test.go) |
+| After a role or view change returns, another gateway refuses the old grant, login, membership and view. | `TestRevokedAuthorizationOnAnotherGateway`, `TestChangedLoginOnAnotherGateway` and `TestPreparedStatementFollowsAuthorizationAndViews` in [authorization_freshness_test.go](../../gateway/authorization_freshness_test.go) |
+| A gateway that cannot reach the catalog refuses statements that depend on a role. | `TestAuthorizationFailsClosedWithoutCatalog` in the same file |
 | `restore_activate` is independent of the other capabilities. | `TestRestoreActivationCapabilityIsIndependent` |
 | The loader accepts a policy written in the fixed order, including `backup` and `restore_activate` on their own. | `TestLoadVibeJSONBoundsAndCanonicalPolicy` in [load_test.go](../../internal/serviceauthz/load_test.go) |
 | `policy show`, `grant` and `revoke` on the cases the test covers. It does not cover the ordering defect above. | `TestClusterPolicyShowGrantRevoke` in [cluster_pki_policy_test.go](../../cmd/vibedb/cluster_pki_policy_test.go) |
@@ -143,10 +179,10 @@ Replacing the key requires a new physical peer record.
   `ALTER ROLE`, `DROP ROLE`, `GRANT`, `REVOKE` and `SET ROLE`. Readers use
   immutable permission snapshots. Row-level access rules are unavailable.
 - On a cluster, roles, grants and `ALTER ROLE ... SET` defaults live in
-  the replicated catalog, which every gateway follows. A gateway applies
-  another gateway's `REVOKE` or `DROP ROLE` when it reads the new catalog
-  generation, within about a second; the gateway that ran it applies it
-  at once.
+  the replicated catalog. Once `REVOKE`, `DROP ROLE` or `ALTER ROLE` has
+  returned, no gateway starts a statement or a login under the old state.
+  See [Roles on several gateways](#roles-on-several-gateways). Statements
+  and cursors already running continue, as in PostgreSQL.
 - Revocation alone leaves open streams connected.
 
 ## Source map

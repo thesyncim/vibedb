@@ -260,6 +260,9 @@ type session struct {
 	directCreated int
 	directPending []pendingDirectExec
 	activeRoleSet bool
+	// replyWaiter delays what the client sees until a committed change is in
+	// force everywhere. Nil for backends without such changes.
+	replyWaiter BackendReplyWaiter
 
 	// Asynchronous LISTEN / NOTIFY state. notifyMu protects notifyQueue,
 	// notifyDropped, notifyWaiting, notifyWoken, and notifyClosed.
@@ -837,6 +840,9 @@ func (s *session) setTransport(conn net.Conn) {
 	// write has already happened. Refresh immediately before every operation
 	// that can reach the connection, including an automatic flush.
 	s.w.beforeWrite = func() {
+		if s.replyWaiter != nil {
+			s.replyWaiter.AwaitReply()
+		}
 		deadline(conn, conn.SetWriteDeadline, s.server.opts.WriteTimeout)
 	}
 }
@@ -1493,7 +1499,7 @@ func (s *session) negotiate(body []byte) error {
 	}
 	runtime, err := s.server.backend.NewSession(s.operationContext(), SessionIdentity{User: s.user, Database: s.database})
 	if err != nil {
-		return fatal(sqlstateInternalError,
+		return fatal(sqlstateOr(err, sqlstateInternalError),
 			"could not open this connection's SQL session: "+err.Error())
 	}
 	if runtime == nil {
@@ -1550,6 +1556,10 @@ func (s *session) negotiate(body []byte) error {
 	if err := s.applyReadPolicy(s.readPolicy); err != nil {
 		e := asPGError(err)
 		return fatal(e.code, e.message).withHint(e.hint)
+	}
+	if waiter, ok := runtime.(BackendReplyWaiter); ok {
+		waiter.DeferReplies()
+		s.replyWaiter = waiter
 	}
 	if remote, ok := runtime.(interface{ Cancel() }); ok {
 		s.cancelMu.Lock()

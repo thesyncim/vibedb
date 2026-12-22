@@ -498,8 +498,8 @@ func TestCatalogShimAnswersOnSCRAMAuthenticatedConnection(t *testing.T) {
 		t.Fatalf("NewVerifier: %v", err)
 	}
 	server, err := NewServer(database, Options{
-		Auth: SCRAM(func(name string) (Verifier, bool) {
-			return verifier, name == "alice"
+		Auth: SCRAM(func(name string) (Verifier, bool, error) {
+			return verifier, name == "alice", nil
 		}),
 	})
 	if err != nil {

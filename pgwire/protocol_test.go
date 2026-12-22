@@ -2944,9 +2944,9 @@ func TestTheConnectionLimitIsCheckedBeforeAuthentication(t *testing.T) {
 	attempts := 0
 	srv := newTestServer(t, Options{
 		MaxConnections: 1,
-		Auth: SCRAM(func(string) (Verifier, bool) {
+		Auth: SCRAM(func(string) (Verifier, bool, error) {
 			attempts++
-			return verifier, true
+			return verifier, true, nil
 		}),
 	})
 	first := dial(t, srv)

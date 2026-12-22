@@ -189,8 +189,10 @@ func checkSASLprepSafe(password string) error {
 
 // SCRAM authenticates with SCRAM-SHA-256, looking each user's verifier up with
 // lookup. An unknown user is reported by returning false, and produces a
-// mechanically identical exchange that fails at the proof.
-func SCRAM(lookup func(user string) (Verifier, bool)) Authenticator {
+// mechanically identical exchange that fails at the proof. An error means the
+// users cannot be read now; it ends the login with that error, or with
+// cannot_connect_now if it has no SQLSTATE.
+func SCRAM(lookup func(user string) (Verifier, bool, error)) Authenticator {
 	a := &scramAuth{lookup: lookup}
 	if lookup == nil {
 		// Keep construction side-effect free for an invalid configuration.
@@ -212,7 +214,7 @@ func SCRAM(lookup func(user string) (Verifier, bool)) Authenticator {
 }
 
 type scramAuth struct {
-	lookup     func(string) (Verifier, bool)
+	lookup     func(string) (Verifier, bool, error)
 	mockSecret []byte
 	initErr    error
 }
@@ -255,7 +257,10 @@ func (a *scramAuth) authenticate(c authConn, user string) error {
 		return fatal(sqlstateInternalError,
 			"pgwire: cannot derive a SCRAM mock verifier: "+err.Error())
 	}
-	verifier, known := a.lookup(user)
+	verifier, known, err := a.lookup(user)
+	if err != nil {
+		return fatal(sqlstateOr(err, sqlstateCannotConnectNow), err.Error())
+	}
 	if !known || !verifier.valid() {
 		verifier = mock
 		known = false
@@ -629,4 +634,13 @@ func malformedSCRAM() error {
 
 func protocolError(err error) error {
 	return fatal(sqlstateProtocolViolation, err.Error())
+}
+
+// sqlstateOr is the SQLSTATE err carries, or fallback.
+func sqlstateOr(err error, fallback string) string {
+	var coded interface{ SQLState() string }
+	if errors.As(err, &coded) {
+		return coded.SQLState()
+	}
+	return fallback
 }

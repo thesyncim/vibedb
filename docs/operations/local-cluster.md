@@ -158,18 +158,22 @@ Roles are cluster catalog state too. `CREATE ROLE`, `ALTER ROLE`,
 `--pg-listens` address apply on every address and survive a restart; no
 address keeps its own copy. A login, privilege check or `SET ROLE` that
 names a role or privilege another address just added re-reads the
-catalog before it refuses, so it succeeds at once. Listings such as
-`pg_roles`, and `REVOKE`, `DROP ROLE` or a password change, reach the
-other addresses when they read the new catalog generation: within about
-a second while they can reach the catalog group. The address that ran
-the statement applies it at once.
+catalog before it refuses, so it succeeds at once. When `REVOKE`,
+`DROP ROLE` or a password change returns, about a second after it commits,
+every address refuses the old privilege, membership or login. Listings such
+as `pg_roles` and `ALTER ROLE ... SET` defaults can be up to a second old on
+the other addresses. An address that cannot reach the catalog group refuses
+logins and the statements of sessions with a role, with `57P03`; see
+[Roles on several gateways](../design/security.md#roles-on-several-gateways).
 
 Views and `ANALYZE` statistics are cluster catalog state as well. A view
 created on one address can be queried on every address at once: a
 statement that names a relation the address has not seen re-reads the
 catalog before it fails with `42P01`. `CREATE VIEW` of a name another
-address already used fails with `42P07`, `DROP VIEW` applies on every
-address, and both survive a restart. A table cannot take a view's name,
+address already used fails with `42P07`. `DROP VIEW` and
+`CREATE OR REPLACE VIEW` apply on every address when they return, about a
+second after they commit if they took a definition away, also to statements prepared before. Views survive
+a restart. A table cannot take a view's name,
 nor a view a table's: either fails with `42P07` on every address. Each
 view, and each table's statistics, is its own catalog value of at most
 4 MiB; the catalog head lists them, as it lists tables. `ANALYZE` on one address gives every

@@ -145,16 +145,20 @@ func (m *clusterRBACManager) sync(ctx context.Context) (*driver.CompiledRBAC, er
 }
 
 // syncCatalog returns the role catalog the current catalog generation
-// publishes. While the head names the generation already compiled this is
-// two atomic loads; the document is read once each time the head moves.
+// publishes, under a lease that makes that generation current. While the
+// head names the generation already compiled this is a clock read and three
+// atomic loads; the document is read once each time the head moves.
 func (m *clusterRBACManager) syncCatalog(ctx context.Context) (*driver.CompiledRBAC, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := m.catalog.holdCatalog(ctx); err != nil {
+		return nil, err
+	}
 	head := m.catalog.Executor.catalog.Current()
 	want := head.RBACGeneration()
 	if cur := m.compiled.Load(); cur.Generation() >= want {
 		return cur, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
@@ -174,8 +178,8 @@ func (m *clusterRBACManager) syncCatalog(ctx context.Context) (*driver.CompiledR
 // a role, privilege or membership lookup failed, and reports whether the
 // role catalog advanced. A role created or granted on another gateway is
 // then visible here at once; a gateway without a replicated catalog has
-// nothing to refresh. Revocations are not misses: they reach this gateway
-// with its next catalog refresh.
+// nothing to refresh. Revocations are not misses: the state lease bounds
+// how long this gateway can use a revoked role or grant.
 func (m *clusterRBACManager) refreshOnMiss(ctx context.Context) bool {
 	if m == nil || m.catalog == nil || ctx == nil {
 		return false
@@ -339,7 +343,7 @@ func (b *PostgreSQLBackend) RBACSnapshot(ctx context.Context) (driver.RBACCatalo
 
 // SCRAMVerifierLookup returns a pgwire.SCRAM verifier lookup backed directly by
 // this backend's cluster RBAC catalog (refreshing immediately from RBACStore).
-func (b *PostgreSQLBackend) SCRAMVerifierLookup() func(user string) (pgwire.Verifier, bool) {
+func (b *PostgreSQLBackend) SCRAMVerifierLookup() func(user string) (pgwire.Verifier, bool, error) {
 	return b.SCRAMVerifierLookupWithFallback(nil)
 }
 
@@ -347,16 +351,21 @@ func (b *PostgreSQLBackend) SCRAMVerifierLookup() func(user string) (pgwire.Veri
 // live cluster RBAC catalog first, falling back to fallback for static
 // non-RBAC users (such as operator-configured bootstrap accounts). If a role
 // exists in the RBAC catalog but is NOLOGIN, expired, or has no password,
-// authentication is refused without falling back.
+// authentication is refused without falling back. If the role catalog cannot
+// be confirmed, the lookup fails: a cached password may be a revoked one.
 func (b *PostgreSQLBackend) SCRAMVerifierLookupWithFallback(
 	fallback func(user string) (pgwire.Verifier, bool),
-) func(user string) (pgwire.Verifier, bool) {
-	return func(user string) (pgwire.Verifier, bool) {
+) func(user string) (pgwire.Verifier, bool, error) {
+	return func(user string) (pgwire.Verifier, bool, error) {
 		if b != nil && user != "" {
 			mgr := b.rbacManager()
 			ctx, cancel := context.WithTimeout(context.Background(), rbacAuthLookupTimeout)
+			defer cancel()
 			compiled, err := mgr.sync(ctx)
-			if err == nil && compiled != nil && mgr.catalog != nil {
+			if err != nil {
+				return pgwire.Verifier{}, false, err
+			}
+			if compiled != nil && mgr.catalog != nil {
 				// A role created on another gateway is a catalog miss here
 				// until this gateway refreshes. Static users need no refresh.
 				if _, exists := compiled.Role(user); !exists {
@@ -365,25 +374,22 @@ func (b *PostgreSQLBackend) SCRAMVerifierLookupWithFallback(
 					}
 				}
 			}
-			cancel()
-			if err == nil && compiled != nil {
+			if compiled != nil {
 				if _, exists := compiled.Role(user); exists {
 					hash, ok := compiled.CanAuthenticate(user, mgr.currentTime())
 					if !ok {
-						return pgwire.Verifier{}, false
+						return pgwire.Verifier{}, false, nil
 					}
-					v, perr := pgwire.ParseVerifier(hash)
-					if perr != nil || !v.Valid() {
-						return pgwire.Verifier{}, false
+					v, err := pgwire.ParseVerifier(hash)
+					if err != nil || !v.Valid() {
+						return pgwire.Verifier{}, false, nil
 					}
-					return v, true
+					return v, true, nil
 				}
 			}
 		}
-		if fallback != nil {
-			return fallback(user)
-		}
-		return pgwire.Verifier{}, false
+		v, ok := fallbackVerifier(fallback, user)
+		return v, ok, nil
 	}
 }
 
@@ -743,6 +749,12 @@ func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (re
 		return driver.Result{}, err
 	}
 	s.clearWriteCache()
+	switch tree.Kind {
+	case sqlast.KindRevoke, sqlast.KindDropRole, sqlast.KindAlterRole:
+		// Also when nothing changed: an earlier attempt whose reply was lost
+		// may have committed just now.
+		s.endOldLeases()
+	}
 	return driver.Result{}, nil
 }
 
@@ -983,10 +995,11 @@ func (s *postgresSession) ConnectionLimit() int {
 // IsSuperuser implements pgwire.BackendSessionSuperuser for the session's
 // current role. Without roles, the single user is the administrator.
 func (s *postgresSession) IsSuperuser() bool {
-	if s == nil || s.backend == nil || !s.backend.rbacEnabled() {
+	if s == nil || s.backend == nil || !s.backend.rbacEnabled() || s.activeRole == "" {
 		return true
 	}
-	return s.backend.rbacManager().compiled.Load().IsSuperuser(s.activeRole)
+	compiled, err := s.backend.rbacManager().sync(context.Background())
+	return err == nil && compiled.IsSuperuser(s.activeRole)
 }
 
 // SettingCatalog implements pgwire.BackendSettingCatalog for

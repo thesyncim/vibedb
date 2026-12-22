@@ -2830,8 +2830,12 @@ func (s *postgresSession) commitTxDDL(
 
 	// 5. Apply shadow views and shadow sequences.
 	if st.viewsTouched && s.backend != nil {
-		if err := s.commitShadowViews(st); err != nil {
+		replaced, err := s.commitShadowViews(st)
+		if err != nil {
 			return err
+		}
+		if replaced {
+			s.endOldLeases()
 		}
 	}
 	if st.sequencesTouched && s.backend != nil {
@@ -3003,12 +3007,14 @@ func (s *postgresSession) compensateDropCreatedTables(ctx context.Context, creat
 	}
 }
 
-func (s *postgresSession) commitShadowViews(st *sessionDDLState) error {
+// commitShadowViews publishes a transaction's view changes. replaced reports
+// that one took away or changed a view that already existed.
+func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool, err error) {
 	reg := s.backend.viewRegistry()
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	if reg.loadErr != nil {
-		return reg.loadErr
+		return false, reg.loadErr
 	}
 	saved := make(map[string]driver.ViewInfo, len(reg.views))
 	for k, v := range reg.views {
@@ -3017,21 +3023,25 @@ func (s *postgresSession) commitShadowViews(st *sessionDDLState) error {
 	for name := range st.droppedViews {
 		if _, created := st.createdViews[name]; !created {
 			delete(reg.views, name)
+			_, had := saved[name]
+			replaced = replaced || had
 		}
 	}
 	for name := range st.createdViews {
 		if info, ok := st.shadowViews[name]; ok {
+			_, had := saved[name]
+			replaced = replaced || had
 			reg.views[name] = cloneViewInfo(info)
 		}
 	}
 	if reg.store != nil {
 		if err := reg.store.Save(context.Background(), reg.snapshotLocked()); err != nil {
 			reg.views = saved
-			return err
+			return false, err
 		}
 	}
 	reg.generation++
-	return nil
+	return replaced, nil
 }
 
 func (s *postgresSession) commitShadowSequences(ctx context.Context, st *sessionDDLState) error {
