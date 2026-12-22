@@ -20,7 +20,9 @@ func (e *Encoder) appendRowBatch(dst []byte, cursor *query.Cursor) []byte {
 		if dst = e.appendLoneCell(dst, cell); len(dst) == at {
 			b := &e.cols[col]
 			e.AppendCell(col, *cell)
+			e.noSymbols = true
 			dst = e.appendColumn(dst, b, 1)
+			e.noSymbols = false
 			b.reset()
 		}
 	}
@@ -57,15 +59,24 @@ func (e *Encoder) appendLoneCell(dst []byte, cell *query.Cell) []byte {
 			return dst
 		}
 		dst = appendLoneInt(append(dst, 1<<kindString<<2, strPlain), int64(len(raw)-2))
-		return e.appendSection(dst, raw, &e.loneSymbols)
+		return e.appendLoneText(dst, raw)
 	default:
 		raw := cell.Payload()
 		if e.opts.Shred || len(raw) == 0 || raw[0] != '{' && raw[0] != '[' {
 			return dst
 		}
 		dst = appendLoneInt(append(dst, 1<<kindJSON<<2, nodeText), int64(len(raw)))
-		return e.appendSection(dst, raw, &e.loneSymbols)
+		return e.appendLoneText(dst, raw)
 	}
+	return dst
+}
+
+// appendLoneText appends the text of a cell as a section. Like every cell's,
+// it is not worth symbols; see [StreamWriter].
+func (e *Encoder) appendLoneText(dst, raw []byte) []byte {
+	e.noSymbols = true
+	dst = e.appendSection(dst, raw, nil)
+	e.noSymbols = false
 	return dst
 }
 

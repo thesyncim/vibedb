@@ -241,8 +241,8 @@ type Encoder struct {
 	numbers      numberStrings
 	symbols      *symbolCoder
 	stream       uint64 // counts Resets
-	loneSymbols  symbolMemory
-	symbolsFrom  int // smallest section to train a symbol table for
+	symbolsFrom  int    // smallest section to train a symbol table for
+	noSymbols    bool   // leave this batch's sections without symbols
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
@@ -599,12 +599,16 @@ func (e *Encoder) ints64(n int) []int64 {
 	return e.tmpInts[:n]
 }
 
+func (e *Encoder) codesSymbols(data []byte) bool {
+	return len(data) >= e.symbolsFrom && !e.noSymbols
+}
+
 // appendSection appends data as a section. m is the memory of the column data
 // belongs to.
 func (e *Encoder) appendSection(dst, data []byte, m *symbolMemory) []byte {
 	at := len(dst)
 	coded := false
-	if len(data) >= e.symbolsFrom {
+	if e.codesSymbols(data) {
 		dst, coded = e.appendSymbols(dst, data, m)
 	}
 	if e.opts.LZ4 && len(data) >= lz4MinSection {

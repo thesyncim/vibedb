@@ -329,11 +329,12 @@ func (w *StreamWriter) EncodeRows(rows *Rows) error {
 func (w *StreamWriter) encodeRange(rows *Rows, from, to int) error {
 	for from < to {
 		n := min(to-from, w.opts.BatchRows-w.enc.Rows())
+		before := w.enc.Bound()
 		for c := range rows.cols {
 			w.enc.AppendColumn(c, rows.cols[c][from:from+n])
 		}
 		w.enc.EndRows(n)
-		if err := w.endRows(); err != nil {
+		if err := w.endText(before); err != nil {
 			return err
 		}
 		from += n

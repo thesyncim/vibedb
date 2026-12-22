@@ -35,6 +35,9 @@ type StreamWriter struct {
 	dst  []byte
 	rows int
 	size int // uncompressed bytes of the closed batches
+	// text is the uncompressed bytes of the open batch that arrived as
+	// finished values rather than as stored columns.
+	text int
 }
 
 // NewStreamWriter returns a writer for results of columns columns.
@@ -48,7 +51,7 @@ func NewStreamWriter(columns int, opts StreamOptions) *StreamWriter {
 // Reset starts a new result appended to dst.
 func (w *StreamWriter) Reset(columns int, dst []byte) {
 	w.enc.Reset(columns)
-	w.dst, w.rows, w.size = dst, 0, 0
+	w.dst, w.rows, w.size, w.text = dst, 0, 0, 0
 }
 
 // SetMaxBytes replaces StreamOptions.MaxBytes.
@@ -56,6 +59,13 @@ func (w *StreamWriter) SetMaxBytes(n int) { w.opts.MaxBytes = n }
 
 // Rows reports the rows written since Reset.
 func (w *StreamWriter) Rows() int { return w.rows + w.enc.Rows() }
+
+// endText is endRows for rows that arrived as finished values; before is the
+// encoder's bound without them.
+func (w *StreamWriter) endText(before int) error {
+	w.text += w.enc.Bound() - before
+	return w.endRows()
+}
 
 func (w *StreamWriter) endRows() error {
 	if w.opts.MaxBytes > 0 && w.enc.Bound() > w.opts.MaxBytes-w.size {
@@ -67,10 +77,19 @@ func (w *StreamWriter) endRows() error {
 	return nil
 }
 
+// flush closes the open batch. Symbols cost the shard CPU, which it has to
+// spare only for rows it read as stored columns: those skipped the text a row
+// format has to build. Text that arrives finished, a document stored whole or
+// the cell of a filter, join or sort, costs a row format one copy, so coding
+// it would make the reply dearer than rows. A batch holding both goes by the
+// larger part.
 func (w *StreamWriter) flush() {
+	bound := w.enc.Bound()
 	w.rows += w.enc.Rows()
-	w.size += w.enc.Bound()
+	w.size += bound
+	w.enc.noSymbols = 2*w.text > bound
 	w.dst = w.enc.AppendBatch(w.dst)
+	w.enc.noSymbols, w.text = false, 0
 }
 
 // AppendBlocks implements [query.ColumnSink].
@@ -81,8 +100,9 @@ func (w *StreamWriter) AppendBlocks(rows int, blocks []storeio.ColumnBlock, outp
 
 // AppendSpellings implements [query.ColumnSink].
 func (w *StreamWriter) AppendSpellings(values [][]byte, outputs []int) error {
+	before := w.enc.Bound()
 	w.enc.AppendSpellings(values, outputs)
-	return w.endRows()
+	return w.endText(before)
 }
 
 // AppendCursor adds every remaining row of cursor.
@@ -102,11 +122,12 @@ func (w *StreamWriter) AppendCursor(cursor *query.Cursor, cancel *query.CancelFl
 			}
 			return nil
 		}
+		before := w.enc.Bound()
 		for col := range w.enc.Columns() {
 			w.enc.AppendColumn(col, cursor.RunCells(col, n))
 		}
 		w.enc.EndRows(n)
-		if err := w.endRows(); err != nil {
+		if err := w.endText(before); err != nil {
 			return err
 		}
 	}

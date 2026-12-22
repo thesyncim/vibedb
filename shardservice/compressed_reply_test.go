@@ -5,39 +5,53 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	mathrand "math/rand"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/colwire/colwiretest"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/store"
 )
 
-// compressedReply is a reply whose columns take every layout with a decoder
-// of its own: symbols, numbers in text, times, lines, skewed integers. It also
-// returns where the reply's only batch starts.
+// compressedReply is a reply read from stored columns that take every layout
+// with a decoder of its own: symbols, numbers in text, times, lines, skewed
+// integers. It also returns where the reply's only batch starts.
 func compressedReply(t testing.TB) (frame []byte, batch int) {
 	t.Helper()
 	const rows = 1200
-	var docs store.Segment
-	for i := range rows {
-		doc := fmt.Sprintf(`{"id":%d,"mail":"user%d@example.com","at":"2024-02-%02dT%02d:%02d:%02dZ","skew":%d,"note":"parcel left at the front desk of building %d, signed by the porter"}`,
-			i, i*i, 1+i/60, i/60%24, i%60, i*7%60, 1<<(i%17)+i%5, i*7919%1000)
-		if _, err := docs.Append([]byte(doc)); err != nil {
-			t.Fatal(err)
+	words := strings.Fields("parcel left at the front desk signed by porter returned to sender after two attempts")
+	table := insertWireShape(t, colwiretest.Shape{Name: "reply", Cols: 5, Gen: func(rng *mathrand.Rand, i int) []string {
+		var note []byte
+		for range 8 {
+			note = append(append(note, words[rng.Intn(len(words))]...), ' ')
 		}
-	}
-	statement, err := query.PrepareStatement(`SELECT id, mail, at, skew, note FROM docs`)
+		return []string{
+			fmt.Sprint(i), fmt.Sprintf(`"user%d@example.com"`, i*i),
+			fmt.Sprintf(`"2024-02-%02dT%02d:%02d:%02dZ"`, 1+i/60, i/60%24, i%60, i*7%60),
+			fmt.Sprint(1<<(i%17) + i%5), fmt.Sprintf("%q", note),
+		}
+	}}, rows)
+	statement, err := query.PrepareStatement(`SELECT c0, c1, c2, c3, c4 FROM docs`)
 	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]Column, 5)
+	for i, name := range statement.Columns() {
+		names[i].Name = name
+	}
+	if frame, err = beginCursorFrame(names); err != nil {
 		t.Fatal(err)
 	}
 	var exec query.Exec
 	defer exec.Release()
-	cursor, err := statement.RunInto(&exec, query.FromSegment(&docs), nil)
-	if err != nil {
-		t.Fatal(err)
+	w := beginResultRows(frame, len(names), maxFrameBody)
+	served, err := statement.StreamColumns(&exec, query.FromFile(wireSnapshot(t, table)), nil, w)
+	if err != nil || !served || exec.Stats.ProjectedRows != rows {
+		t.Fatalf("served %v, %d rows as columns: %v", served, exec.Stats.ProjectedRows, err)
 	}
-	frame, err = encodeSQLReadCursor(cursor, statement.Columns(), MaxReplicatedSQLResultBytes, nil)
-	if err != nil {
+	if frame, err = finishCursorFrame(w.finish(), hlc.Timestamp{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(frame) > rows*30 {

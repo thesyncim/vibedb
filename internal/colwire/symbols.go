@@ -398,7 +398,7 @@ func (t *symbolTable) size() int {
 
 // estimateSection returns about how many bytes data takes as a section.
 func (e *Encoder) estimateSection(data []byte, m *symbolMemory) int {
-	if len(data) < e.symbolsFrom {
+	if !e.codesSymbols(data) {
 		return len(data)
 	}
 	e.recall(m)

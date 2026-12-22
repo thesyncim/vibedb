@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"runtime"
-	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
@@ -21,19 +20,13 @@ import (
 func TestSQLReplyWindowMatchesReceiver(t *testing.T) {
 	// Four long labels share a dictionary, so only the window binds.
 	labels := func(i int) string { return fmt.Sprintf(`{"id":%d,"label":"%01000d"}`, i, i%4) }
-	// Text without a repeated value compresses by symbols instead.
-	notes := func(i int) string {
-		return fmt.Sprintf(`{"id":%d,"label":"%s%x"}`, i, strings.Repeat("left at the front desk ", 43), i*7919)
-	}
 	for _, tc := range []struct {
 		rows int
 		fits bool
-		doc  func(int) string
-	}{{3_000, true, labels}, {5_000, true, labels}, {7_500, true, labels}, {9_000, false, labels},
-		{5_000, true, notes}, {7_500, true, notes}, {9_000, false, notes}} {
+	}{{3_000, true}, {5_000, true}, {7_500, true}, {9_000, false}} {
 		var docs store.Segment
 		for i := range tc.rows {
-			if _, err := docs.Append([]byte(tc.doc(i))); err != nil {
+			if _, err := docs.Append([]byte(labels(i))); err != nil {
 				t.Fatal(err)
 			}
 		}

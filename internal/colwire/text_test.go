@@ -7,11 +7,24 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
+
+// textBlock holds spellings as a scan hands over a stored text column.
+func textBlock(values []string) []storeio.ColumnBlock {
+	b := storeio.ColumnBlock{Kind: storeio.ColumnBlockJSON, Count: len(values)}
+	for _, v := range values {
+		at := uint32(len(b.Data))
+		b.Data = append(b.Data, v...)
+		b.Spans = append(b.Spans, storeio.ColumnSpan{Start: at, End: uint32(len(b.Data))})
+	}
+	return []storeio.ColumnBlock{b}
+}
 
 func textColumn(values ...string) Rows {
 	rows := NewRows(1, len(values))
@@ -165,7 +178,7 @@ func TestSymbolSectionLimits(t *testing.T) {
 		text, _ := cell.Text()
 		rows.cols[0][i] = query.QuotedStringCell([]byte(cw.Quote(fmt.Sprintf("%s%x", text, i*7919))))
 	}
-	stream := encodeRows(t, &rows, 4096)
+	stream := encodeText(&rows)
 	var dec Decoder
 	var got Rows
 	limits := DecodeLimits{Columns: 1, Rows: 4096, Cells: 4096, Bytes: 1 << 20}
@@ -399,19 +412,20 @@ func FuzzExpand(f *testing.F) {
 // A table serves the stream it was trained in, and no other: a reused writer
 // sends exactly what a fresh one would.
 func TestSymbolTablesStayInTheirStream(t *testing.T) {
-	column := func(text string) *Rows {
+	column := func(text string) []string {
 		var values []string
 		for i := range 9000 {
 			values = append(values, cw.Quote(fmt.Sprintf("%s number %x stays", text, i*7919)))
 		}
-		rows := textColumn(values...)
-		return &rows
+		return values
 	}
 	secret, public := column("the secret launch code"), column("weather report for lisbon")
-	stream := func(w *StreamWriter, rows *Rows) []byte {
+	stream := func(w *StreamWriter, values []string) []byte {
 		w.Reset(1, nil)
-		if err := w.EncodeRows(rows); err != nil {
-			t.Fatal(err)
+		for part := range slices.Chunk(values, 1000) {
+			if err := w.AppendBlocks(len(part), textBlock(part), []int{0}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return bytes.Clone(w.Finish())
 	}
@@ -424,5 +438,70 @@ func TestSymbolTablesStayInTheirStream(t *testing.T) {
 	}
 	if got := stream(reused, public); !bytes.Equal(got, fresh) {
 		t.Fatal("a reused writer's stream depends on the stream before it")
+	}
+}
+
+// Symbols are for rows read as stored columns. Text that arrives finished, as
+// a whole document or a cell, is sent as it is, and a batch of both goes by
+// the larger part.
+func TestSymbolsOnlyForStoredColumns(t *testing.T) {
+	for _, kind := range []string{"string", "document"} {
+		values := make([]string, 4000)
+		size := 0
+		for i := range values {
+			values[i] = fmt.Sprintf("left at the front desk of building %x by the porter", i*7919)
+			if kind == "string" {
+				values[i] = cw.Quote(values[i])
+			} else {
+				values[i] = fmt.Sprintf(`{"note":%s}`, cw.Quote(values[i]))
+			}
+			size += len(values[i])
+		}
+		rows := textColumn(values...)
+		for _, tc := range []struct {
+			name           string
+			blocks, copied int
+			cells          bool
+			coded          bool
+		}{
+			{"blocks", 4000, 0, false, true},
+			{"stored whole", 0, 4000, false, false},
+			{"cells", 0, 4000, true, false},
+			{"mostly blocks", 2500, 1500, false, true},
+			{"mostly stored whole", 1500, 2500, false, false},
+			{"mostly cells", 1500, 2500, true, false},
+		} {
+			w := NewStreamWriter(1, StreamOptions{BatchRows: 1 << 20})
+			// Two streams: the first one's choice must not reach the second.
+			for range 2 {
+				w.Reset(1, nil)
+				if tc.blocks != 0 {
+					if err := w.AppendBlocks(tc.blocks, textBlock(values[:tc.blocks]), []int{0}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.cells {
+					if err := w.encodeRange(&rows, tc.blocks, len(values)); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					for _, v := range values[tc.blocks:] {
+						if err := w.AppendSpellings([][]byte{[]byte(v)}, []int{0}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				stream := w.Finish()
+				if coded := len(stream) < size*2/3; coded != tc.coded {
+					t.Errorf("%s, %s: %d bytes of %d, coded %v", kind, tc.name, len(stream), size, coded)
+				}
+				var dec Decoder
+				var got Rows
+				if err := dec.DecodeRows(&got, stream, rowLimits(1)); err != nil {
+					t.Fatal(err)
+				}
+				sameRows(t, tc.name, &got, &rows)
+			}
+		}
 	}
 }
