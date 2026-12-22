@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
-	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -20,8 +19,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
-	"github.com/thesyncim/vibedb/shardservice/shardtest"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -36,14 +33,13 @@ type rf3DMLCluster struct {
 	data     *ReplicatedExecutor
 
 	// per-group SQL query servers and KV maps
-	routes        map[raftmember.GroupKey]ReplicatedRoute
-	servers       map[raftmember.GroupKey]*shardservice.Server
-	owners        map[raftmember.GroupKey]shardservice.Ownership
-	kv            map[raftmember.GroupKey]map[replication.RelationID]map[string][]byte
-	groupTable    map[raftmember.GroupKey]map[replication.RelationID]string
-	onAfterPhase1 func()
-	queryCount    int
-	applyCount    int
+	routes     map[raftmember.GroupKey]ReplicatedRoute
+	servers    map[raftmember.GroupKey]*shardservice.Server
+	owners     map[raftmember.GroupKey]shardservice.Ownership
+	kv         map[raftmember.GroupKey]map[replication.RelationID]map[string][]byte
+	groupTable map[raftmember.GroupKey]map[replication.RelationID]string
+	queryCount int
+	applyCount int
 }
 
 func newRF3DMLCluster(t *testing.T) (*rf3DMLCluster, [2]string) {
@@ -426,13 +422,6 @@ func (c *rf3DMLCluster) DoReplicated(
 func (c *rf3DMLCluster) applyTargets(targets []ReplicatedTransactionTarget) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.onAfterPhase1 != nil {
-		hook := c.onAfterPhase1
-		c.onAfterPhase1 = nil
-		c.mu.Unlock()
-		hook()
-		c.mu.Lock()
-	}
 	c.applyCount++
 
 	// Phase A: Validate ALL preconditions atomically across all targets.
@@ -667,178 +656,6 @@ func rf3TestAuthContext(t testing.TB) context.Context {
 	return ctx
 }
 
-func TestRF3DistributedDMLNonPKUpdateOrderLimitReturningAndGlobalIndex(t *testing.T) {
-	cluster, _ := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-
-	leftKeys := cluster.findKeysOnShard("left", "acc", 2)
-	rightKeys := cluster.findKeysOnShard("right", "acc", 2)
-	allFree := []string{leftKeys[0], leftKeys[1], rightKeys[0]}
-	sort.Strings(allFree)
-
-	cluster.seedAccount(ctx, leftKeys[0], "free", leftKeys[0]+"@ex.com", true, 10)
-	cluster.seedAccount(ctx, leftKeys[1], "free", leftKeys[1]+"@ex.com", true, 20)
-	cluster.seedAccount(ctx, rightKeys[0], "free", rightKeys[0]+"@ex.com", true, 30)
-	cluster.seedAccount(ctx, rightKeys[1], "pro", rightKeys[1]+"@ex.com", true, 40)
-
-	if got := cluster.globalIndexCount("accounts-email", "accounts-email-all", 4); got != 4 {
-		t.Fatalf("initial global index entries = %d, want 4", got)
-	}
-
-	// Non-PK WHERE + computed SET + ORDER BY + LIMIT + RETURNING across 2 shards + global index!
-	q := Query{
-		SQL:    `UPDATE accounts SET active = FALSE, email = email || '.old' WHERE tier = ? ORDER BY id LIMIT 2 RETURNING id`,
-		Params: []shardservice.Param{shardservice.StringParam("free")},
-		Class:  ClassBatch,
-	}
-	targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{q}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled {
-		t.Fatalf("plan non-PK UPDATE: handled=%v err=%v", handled, err)
-	}
-	if len(targets) == 0 {
-		t.Fatal("expected non-empty targets for non-PK UPDATE")
-	}
-
-	// Verify EVERY base mutation is CAS-guarded with MutationPutDigestEqual.
-	baseMutations := 0
-	for _, target := range targets {
-		for _, batch := range target.Batches {
-			if batch.Relation == 1 {
-				for _, m := range batch.Mutations {
-					baseMutations++
-					if m.Kind != replication.MutationPutDigestEqual || m.ExpectedValueLength == 0 || m.ExpectedValueDigest == (replication.Digest{}) {
-						t.Fatalf("base mutation not CAS-fenced: %+v", m)
-					}
-				}
-			}
-		}
-	}
-	if baseMutations != 2 {
-		t.Fatalf("baseMutations = %d, want 2", baseMutations)
-	}
-
-	// Verify RETURNING docs are in exact ORDER BY id order (top 2 of allFree).
-	if len(targets[0].ReturningDocs) != 2 {
-		t.Fatalf("ReturningDocs len = %d, want 2", len(targets[0].ReturningDocs))
-	}
-	for i, wantID := range allFree[:2] {
-		raw, ok, err := vibejson.GetRaw(targets[0].ReturningDocs[i], "/id")
-		if err != nil || !ok {
-			t.Fatalf("returning doc %d missing /id: %s", i, targets[0].ReturningDocs[i])
-		}
-		gotID, _, _ := raw.Text()
-		if gotID != wantID {
-			t.Fatalf("returning[%d].id = %q, want %q", i, gotID, wantID)
-		}
-	}
-
-	affected, err := cluster.applyTargets(targets)
-	if err != nil || affected != 2 {
-		t.Fatalf("applyTargets: affected=%d err=%v", affected, err)
-	}
-
-	// Verify global index was atomically updated: old emails gone, new emails present!
-	if got := cluster.globalIndexCount("accounts-email", "accounts-email-all", 4); got != 4 {
-		t.Fatalf("post-update global index count = %d, want 4", got)
-	}
-	for _, updatedID := range allFree[:2] {
-		if cluster.hasGlobalIndexKey("accounts", "idx_accounts_email", "accounts-email", "accounts-email-all", 4, updatedID+"@ex.com", updatedID) {
-			t.Fatalf("stale global index entry still present for %s", updatedID)
-		}
-		if !cluster.hasGlobalIndexKey("accounts", "idx_accounts_email", "accounts-email", "accounts-email-all", 4, updatedID+"@ex.com.old", updatedID) {
-			t.Fatalf("new global index entry missing for %s", updatedID)
-		}
-	}
-	// 3rd free row and pro row must remain untouched.
-	if !cluster.hasGlobalIndexKey("accounts", "idx_accounts_email", "accounts-email", "accounts-email-all", 4, allFree[2]+"@ex.com", allFree[2]) {
-		t.Fatalf("3rd free row index unexpectedly modified")
-	}
-	if !cluster.hasGlobalIndexKey("accounts", "idx_accounts_email", "accounts-email", "accounts-email-all", 4, rightKeys[1]+"@ex.com", rightKeys[1]) {
-		t.Fatalf("pro row index unexpectedly modified")
-	}
-}
-
-func TestRF3DistributedDMLNonPKDeleteOrderLimitReturningAndGlobalIndex(t *testing.T) {
-	cluster, _ := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-
-	leftKeys := cluster.findKeysOnShard("left", "del", 2)
-	rightKeys := cluster.findKeysOnShard("right", "del", 2)
-	allFree := []string{leftKeys[0], leftKeys[1], rightKeys[0]}
-	sort.Strings(allFree)
-
-	cluster.seedAccount(ctx, leftKeys[0], "free", leftKeys[0]+"@ex.com", true, 1)
-	cluster.seedAccount(ctx, leftKeys[1], "free", leftKeys[1]+"@ex.com", true, 2)
-	cluster.seedAccount(ctx, rightKeys[0], "free", rightKeys[0]+"@ex.com", true, 3)
-	cluster.seedAccount(ctx, rightKeys[1], "pro", rightKeys[1]+"@ex.com", true, 4)
-
-	q := Query{
-		SQL:    `DELETE FROM accounts WHERE tier = ? ORDER BY id DESC LIMIT 2 RETURNING id`,
-		Params: []shardservice.Param{shardservice.StringParam("free")},
-		Class:  ClassBatch,
-	}
-	targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{q}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled {
-		t.Fatalf("plan non-PK DELETE: handled=%v err=%v", handled, err)
-	}
-
-	// Verify EVERY base mutation is CAS-fenced with MutationDeleteDigestEqual.
-	baseMutations := 0
-	for _, target := range targets {
-		for _, batch := range target.Batches {
-			if batch.Relation == 1 {
-				for _, m := range batch.Mutations {
-					baseMutations++
-					if m.Kind != replication.MutationDeleteDigestEqual || m.ExpectedValueLength == 0 || m.ExpectedValueDigest == (replication.Digest{}) {
-						t.Fatalf("delete mutation not CAS-fenced: %+v", m)
-					}
-				}
-			}
-		}
-	}
-	if baseMutations != 2 {
-		t.Fatalf("baseMutations = %d, want 2", baseMutations)
-	}
-
-	// ORDER BY id DESC LIMIT 2 -> top 2 descending are allFree[2], allFree[1].
-	wantOrder := []string{allFree[2], allFree[1]}
-	if len(targets[0].ReturningDocs) != 2 {
-		t.Fatalf("ReturningDocs len = %d, want 2", len(targets[0].ReturningDocs))
-	}
-	for i, wantID := range wantOrder {
-		raw, ok, _ := vibejson.GetRaw(targets[0].ReturningDocs[i], "/id")
-		if !ok {
-			t.Fatalf("missing /id in returning[%d]", i)
-		}
-		gotID, _, _ := raw.Text()
-		if gotID != wantID {
-			t.Fatalf("returning[%d].id = %q, want %q", i, gotID, wantID)
-		}
-	}
-
-	affected, err := cluster.applyTargets(targets)
-	if err != nil || affected != 2 {
-		t.Fatalf("applyTargets: affected=%d err=%v", affected, err)
-	}
-
-	// Global index entries for BOTH deleted rows must be atomically cleaned up.
-	if got := cluster.globalIndexCount("accounts-email", "accounts-email-all", 4); got != 2 {
-		t.Fatalf("post-delete global index count = %d, want 2", got)
-	}
-	for _, deletedID := range wantOrder {
-		if cluster.hasGlobalIndexKey("accounts", "idx_accounts_email", "accounts-email", "accounts-email-all", 4, deletedID+"@ex.com", deletedID) {
-			t.Fatalf("deleted row %s still present in global index", deletedID)
-		}
-	}
-	if !cluster.hasGlobalIndexKey("accounts", "idx_accounts_email", "accounts-email", "accounts-email-all", 4, allFree[0]+"@ex.com", allFree[0]) {
-		t.Fatalf("surviving free row %s missing from global index", allFree[0])
-	}
-}
-
 func TestRF3DistributedDMLZeroRowShortCircuitNoRaftProposals(t *testing.T) {
 	cluster, keys := newRF3DMLCluster(t)
 	ctx := rf3TestAuthContext(t)
@@ -873,14 +690,6 @@ func TestRF3DistributedDMLZeroRowShortCircuitNoRaftProposals(t *testing.T) {
 		query Query
 	}{
 		{
-			name:  "non-PK UPDATE 0 rows",
-			query: Query{SQL: `UPDATE accounts SET active = FALSE WHERE tier = 'missing'`, Class: ClassBatch},
-		},
-		{
-			name:  "non-PK DELETE 0 rows",
-			query: Query{SQL: `DELETE FROM accounts WHERE tier = 'missing'`, Class: ClassBatch},
-		},
-		{
 			name:  "INSERT SELECT 0 rows",
 			query: Query{SQL: `INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = 'missing'`, Class: ClassBatch},
 		},
@@ -908,88 +717,6 @@ func TestRF3DistributedDMLZeroRowShortCircuitNoRaftProposals(t *testing.T) {
 				t.Fatalf("zero-row DML triggered Raft proposals: ledger.applies=%d pins=%d", ledger.applies, pins.called)
 			}
 		})
-	}
-}
-
-func TestRF3DistributedDMLCASConflictOnConcurrentModification(t *testing.T) {
-	cluster, keys := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-	cluster.seedAccount(ctx, keys[0], "free", keys[0]+"@ex.com", true, 10)
-	cluster.seedAccount(ctx, keys[1], "free", keys[1]+"@ex.com", true, 20)
-
-	// Plan non-PK UPDATE across both shards.
-	targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `UPDATE accounts SET active = FALSE WHERE tier = 'free'`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(targets) != 2 {
-		t.Fatalf("plan UPDATE: handled=%v targets=%d err=%v", handled, len(targets), err)
-	}
-
-	// Simulate a concurrent modification to keys[0] between Phase 1 and Phase 2!
-	cluster.onAfterPhase1 = func() {
-		concurrentTargets, _, concErr := cluster.planner.planReplicatedSQLTransactionWithData(
-			ctx, cluster.snapshot, []Query{{
-				SQL:    `UPDATE accounts SET tier = 'pro' WHERE id = ?`,
-				Params: []shardservice.Param{shardservice.StringParam(keys[0])},
-				Class:  ClassBatch,
-			}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-		)
-		if concErr != nil {
-			t.Fatalf("concurrent update plan: %v", concErr)
-		}
-		if _, err := cluster.applyTargets(concurrentTargets); err != nil {
-			t.Fatalf("concurrent update apply: %v", err)
-		}
-	}
-
-	// Phase 2 MUST fail closed with CAS conflict!
-	if _, err := cluster.applyTargets(targets); !errors.Is(err, ErrReplicatedTransactionConflict) {
-		t.Fatalf("Phase 2 apply err = %v, want ErrReplicatedTransactionConflict", err)
-	}
-
-	// Verify neither keys[0] (now 'pro', active=true) nor keys[1] (still active=true) was clobbered!
-	res, err := cluster.planner.Query(ctx, Query{
-		SQL: `SELECT id, tier, active FROM accounts ORDER BY id`, Class: ClassBatch,
-	})
-	if err != nil || res.Rows.Len() != 2 {
-		t.Fatalf("post-conflict read: rows=%d err=%v", res.Rows.Len(), err)
-	}
-	for _, row := range shardtest.JSONRows(&res.Rows) {
-		if string(row[2].Bytes) != "true" {
-			t.Fatalf("row %s had active=%s after aborted CAS transaction, want true", row[0].Bytes, row[2].Bytes)
-		}
-	}
-
-	// Also verify CAS conflict for non-PK DELETE!
-	delTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `DELETE FROM accounts WHERE tier = 'free'`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(delTargets) != 2 {
-		t.Fatalf("plan DELETE: handled=%v targets=%d err=%v", handled, len(delTargets), err)
-	}
-	cluster.onAfterPhase1 = func() {
-		concurrentTargets, _, concErr := cluster.planner.planReplicatedSQLTransactionWithData(
-			ctx, cluster.snapshot, []Query{{
-				SQL:    `UPDATE accounts SET tier = 'enterprise' WHERE id = ?`,
-				Params: []shardservice.Param{shardservice.StringParam(keys[1])},
-				Class:  ClassBatch,
-			}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-		)
-		if concErr != nil {
-			t.Fatalf("concurrent update plan: %v", concErr)
-		}
-		if _, err := cluster.applyTargets(concurrentTargets); err != nil {
-			t.Fatalf("concurrent update apply: %v", err)
-		}
-	}
-	if _, err := cluster.applyTargets(delTargets); !errors.Is(err, ErrReplicatedTransactionConflict) {
-		t.Fatalf("DELETE Phase 2 apply err = %v, want ErrReplicatedTransactionConflict", err)
 	}
 }
 
@@ -1097,8 +824,6 @@ func TestRF3DistributedDMLBoundedCapsFailClosed(t *testing.T) {
 	tightRowProfile.MaxTransactionMutations = 2
 
 	for _, sqlText := range []string{
-		`UPDATE accounts SET active = FALSE WHERE tier = 'free'`,
-		`DELETE FROM accounts WHERE tier = 'free'`,
 		`INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free'`,
 	} {
 		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
@@ -1114,8 +839,6 @@ func TestRF3DistributedDMLBoundedCapsFailClosed(t *testing.T) {
 	tightByteProfile.MaxTransactionBytes = 32
 
 	for _, sqlText := range []string{
-		`UPDATE accounts SET active = FALSE WHERE tier = 'free'`,
-		`DELETE FROM accounts WHERE tier = 'free'`,
 		`INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free'`,
 	} {
 		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
@@ -1127,72 +850,45 @@ func TestRF3DistributedDMLBoundedCapsFailClosed(t *testing.T) {
 	}
 }
 
-func TestRF3DistributedDMLPrimaryKeyMoveAndUnfilteredAndDirectEligibility(t *testing.T) {
+func TestRF3DistributedDMLNonPKRejectedWithoutPhase1Queries(t *testing.T) {
 	cluster, keys := newRF3DMLCluster(t)
 	ctx := rf3TestAuthContext(t)
 	cluster.seedAccount(ctx, keys[0], "free", keys[0]+"@ex.com", true, 1)
 
-	// 1. Primary key move in non-PK UPDATE must fail closed with ErrWriteShardKeyMove.
+	beforeQueries := cluster.queryCount
+	for _, tc := range []Query{
+		{SQL: `UPDATE accounts SET active = FALSE WHERE tier = 'free'`, Class: ClassBatch},
+		{SQL: `UPDATE accounts SET id = 'moved-key' WHERE tier = 'free'`, Class: ClassBatch},
+		{SQL: `UPDATE accounts SET active = FALSE`, Class: ClassBatch},
+		{SQL: `UPDATE accounts SET active = FALSE WHERE id = ? ORDER BY id LIMIT 1`, Params: []shardservice.Param{shardservice.StringParam(keys[0])}, Class: ClassBatch},
+		{SQL: `DELETE FROM accounts WHERE tier = 'free'`, Class: ClassBatch},
+		{SQL: `DELETE FROM accounts`, Class: ClassBatch},
+		{SQL: `DELETE FROM accounts WHERE id = ? ORDER BY id LIMIT 1`, Params: []shardservice.Param{shardservice.StringParam(keys[0])}, Class: ClassBatch},
+	} {
+		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
+			ctx, cluster.snapshot, []Query{tc}, cluster.planner.profileFor(ClassBatch), cluster.data,
+		)
+		if !handled || !errors.Is(err, ErrReplicatedSQLTransactionUnsupported) || len(targets) != 0 {
+			t.Fatalf("%q: handled=%v targets=%d err=%v, want ErrReplicatedSQLTransactionUnsupported", tc.SQL, handled, len(targets), err)
+		}
+	}
+	// Multi-statement batch containing a non-PK UPDATE must also refuse before any Phase-1 query.
 	_, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `UPDATE accounts SET id = 'moved-key' WHERE tier = 'free'`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
+		ctx, cluster.snapshot, []Query{
+			{
+				SQL:    `INSERT INTO archive_noidx VALUES (?)`,
+				Params: []shardservice.Param{shardservice.DocumentParam(`{"id":"fixed-1","n":1}`)},
+				Class:  ClassBatch,
+			},
+			{SQL: `UPDATE accounts SET active = FALSE WHERE tier = 'free'`, Class: ClassBatch},
+		}, cluster.planner.profileFor(ClassBatch), cluster.data,
 	)
-	if !handled || !errors.Is(err, ErrWriteShardKeyMove) {
-		t.Fatalf("PK move err = %v (handled=%v), want ErrWriteShardKeyMove", err, handled)
+	if !handled || !errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
+		t.Fatalf("multi-statement non-PK UPDATE: handled=%v err=%v, want ErrReplicatedSQLTransactionUnsupported", handled, err)
 	}
-
-	// 2. Non-PK UPDATE matching 1 row on 1 shard must NOT be preparedDirectEligible!
-	oneRowTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `UPDATE accounts SET active = FALSE WHERE tier = 'free'`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(oneRowTargets) != 1 {
-		t.Fatalf("single-row non-PK UPDATE plan: handled=%v targets=%d err=%v", handled, len(oneRowTargets), err)
+	if cluster.queryCount != beforeQueries {
+		t.Fatalf("rejected non-PK DML performed %d Phase-1 queries, want 0", cluster.queryCount-beforeQueries)
 	}
-	if preparedDirectEligibleWithSnapshot(
-		cluster.snapshot,
-		[]Query{{SQL: `UPDATE accounts SET active = FALSE WHERE tier = 'free'`, Class: ClassBatch}},
-		oneRowTargets,
-	) {
-		t.Fatal("non-PK UPDATE must not be preparedDirectEligible")
-	}
-
-	// 3. Unfiltered UPDATE (no WHERE) works with CAS fencing.
-	unfilteredUpdate, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `UPDATE accounts SET active = FALSE`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(unfilteredUpdate) != 1 {
-		t.Fatalf("unfiltered UPDATE plan: handled=%v targets=%d err=%v", handled, len(unfilteredUpdate), err)
-	}
-	if affected, err := cluster.applyTargets(unfilteredUpdate); err != nil || affected != 1 {
-		t.Fatalf("unfiltered UPDATE apply: affected=%d err=%v", affected, err)
-	}
-
-	// 4. Unfiltered DELETE (no WHERE) works with CAS fencing and cleans up global index.
-	unfilteredDelete, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `DELETE FROM accounts`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(unfilteredDelete) != 2 {
-		t.Fatalf("unfiltered DELETE plan: handled=%v targets=%d err=%v", handled, len(unfilteredDelete), err)
-	}
-	if affected, err := cluster.applyTargets(unfilteredDelete); err != nil || affected != 1 {
-		t.Fatalf("unfiltered DELETE apply: affected=%d err=%v", affected, err)
-	}
-	if got := cluster.globalIndexCount("accounts-email", "accounts-email-all", 4); got != 0 {
-		t.Fatalf("global index count after unfiltered DELETE = %d, want 0", got)
-	}
-	// Verify sqlast import used if needed
-	_ = sqlast.KindSelect
 }
 
 func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
@@ -1201,7 +897,7 @@ func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
 	cluster.seedAccount(ctx, keys[0], "pro", keys[0]+"@ex.com", true, 1)
 
 	tenant := []byte("replay-zero-row-tenant")
-	query := Query{SQL: `DELETE FROM accounts WHERE tier = 'free'`, Class: ClassBatch}
+	query := Query{SQL: `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free'`, Class: ClassBatch}
 	reqKey := requestledger.RequestKey{
 		Scope:          requestledger.ScopeAuthenticated,
 		Principal:      requestledger.PrincipalID{0x61},
@@ -1290,7 +986,7 @@ func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
 	}
 }
 
-func TestRF3DistributedDMLEdgeCasesCommentsReturningParamsMultiStmtAndOffset(t *testing.T) {
+func TestRF3DistributedDMLEdgeCasesInsertSelectOnConflictAndOffset(t *testing.T) {
 	cluster, _ := newRF3DMLCluster(t)
 	ctx := rf3TestAuthContext(t)
 	leftKeys := cluster.findKeysOnShard("left", "edge", 2)
@@ -1300,52 +996,7 @@ func TestRF3DistributedDMLEdgeCasesCommentsReturningParamsMultiStmtAndOffset(t *
 	cluster.seedAccount(ctx, rightKeys[0], "free", rightKeys[0]+"@ex.com", true, 30)
 	cluster.seedAccount(ctx, rightKeys[1], "pro", rightKeys[1]+"@ex.com", true, 40)
 
-	// 1. UPDATE & DELETE with multiple SET/WHERE/LIMIT '?' parameters + RETURNING.
-	updRetTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL: `UPDATE accounts SET active = ?, n = n + ? WHERE tier = ? ORDER BY id LIMIT ? RETURNING id`,
-			Params: []shardservice.Param{
-				shardservice.BoolParam(false),
-				shardservice.NumberParam("5"),
-				shardservice.StringParam("free"),
-				shardservice.NumberParam("1"),
-			},
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(updRetTargets) == 0 || len(updRetTargets[0].ReturningDocs) != 1 {
-		t.Fatalf("UPDATE with multi params + LIMIT ? + RETURNING: handled=%v targets=%d err=%v", handled, len(updRetTargets), err)
-	}
-	delRetTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL: `DELETE FROM accounts WHERE tier = ? ORDER BY id LIMIT ? RETURNING id`,
-			Params: []shardservice.Param{
-				shardservice.StringParam("free"),
-				shardservice.NumberParam("1"),
-			},
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(delRetTargets) == 0 || len(delRetTargets[0].ReturningDocs) != 1 {
-		t.Fatalf("DELETE with WHERE/LIMIT ? + RETURNING: handled=%v targets=%d err=%v", handled, len(delRetTargets), err)
-	}
-
-	// 2. Leading/inline SQL comments containing '?' and keywords must not break UPDATE rewrite.
-	commentTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL: "/* batch? SET WHERE */ UPDATE accounts SET active = ? -- trailing? comment\n WHERE tier = ? ORDER BY id LIMIT 1",
-			Params: []shardservice.Param{
-				shardservice.BoolParam(false),
-				shardservice.StringParam("free"),
-			},
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(commentTargets) == 0 {
-		t.Fatalf("UPDATE with SQL comments: handled=%v targets=%d err=%v", handled, len(commentTargets), err)
-	}
-
-	// 3. ON CONFLICT with a global index or RETURNING runs in the interactive transaction; here it
+	// 1. ON CONFLICT with a global index or RETURNING runs in the interactive transaction; here it
 	// must fail closed BEFORE executing any Phase-1 distributed scatter reads (even on 0-row WHERE).
 	beforeQueries := cluster.queryCount
 	for _, badSQL := range []string{
@@ -1364,30 +1015,7 @@ func TestRF3DistributedDMLEdgeCasesCommentsReturningParamsMultiStmtAndOffset(t *
 		t.Fatalf("unsupported INSERT ... SELECT performed %d Phase-1 queries, want 0", cluster.queryCount-beforeQueries)
 	}
 
-	// 4. Multi-statement batch: prior fixed INSERT consumes mutation budget so Phase-1 UPDATE fails closed.
-	tightMulti := cluster.planner.profileFor(ClassBatch)
-	tightMulti.MaxTransactionMutations = 2
-	_, handled, err = cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{
-			{
-				SQL: `INSERT INTO archive_noidx VALUES (?), (?)`,
-				Params: []shardservice.Param{
-					shardservice.DocumentParam(`{"id":"fixed-1","n":1}`),
-					shardservice.DocumentParam(`{"id":"fixed-2","n":2}`),
-				},
-				Class: ClassBatch,
-			},
-			{
-				SQL:   `UPDATE accounts SET active = FALSE WHERE tier = 'free'`,
-				Class: ClassBatch,
-			},
-		}, tightMulti, cluster.data,
-	)
-	if !handled || !errors.Is(err, ErrTransactionMutationLimit) {
-		t.Fatalf("multi-statement mutation budget: handled=%v err=%v, want ErrTransactionMutationLimit", handled, err)
-	}
-
-	// 5. INSERT ... SELECT with ORDER BY ... LIMIT 1 OFFSET 1 must succeed when MaxTransactionMutations == 1!
+	// 2. INSERT ... SELECT with ORDER BY ... LIMIT 1 OFFSET 1 must succeed when MaxTransactionMutations == 1!
 	offsetProfile := cluster.planner.profileFor(ClassBatch)
 	offsetProfile.MaxTransactionMutations = 1
 	offsetTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
