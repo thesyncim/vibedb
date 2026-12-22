@@ -207,7 +207,7 @@ func TestCompactPrimaryStripeStampSectionCorruption(t *testing.T) {
 		}},
 		{"unknown flag", func(p []byte) []byte {
 			p = bytes.Clone(p)
-			p[11] |= 1 << 2
+			p[11] |= 1 << 3
 			return p
 		}},
 	} {

@@ -25,6 +25,8 @@ type compactPrimaryMergeScratch struct {
 	mapped  []int32 // base shape -> builder shape, or -1
 	keys    []byte
 	keyEnds []uint32
+	rawDocs []byte
+	rawEnds []uint32
 }
 
 // CanMergeCompactPrimaryStripe reports whether MergeCompactPrimaryStripe can
@@ -78,6 +80,9 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 	b.heap = b.heap[:0]
 	b.rows = slices.Grow(b.rows[:0], len(m.source))[:0]
 	b.shapes = b.shapes[:0]
+	if base.hasUnion {
+		return b.loadMergeUnion(base, m)
+	}
 	if err := b.decodeMergeColumns(base); err != nil {
 		return err
 	}
@@ -144,6 +149,78 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 	for at, source := range m.source {
 		if source >= 0 && b.rows[at].shape >= 0 && (!hasRaw || rawSlices[at] == nil) {
 			b.rows[at].length = int32(len(b.heap))
+		}
+	}
+	// If the merged row set has enough singleton shapes to qualify for a sparse
+	// union template, re-extract whole canonical rows so the output matches
+	// EncodeBestCompactPrimaryStripe byte for byte.
+	if !b.opaqueValues && len(b.shapes) >= 2 && b.hasSparseSingletons(len(m.source)) {
+		b.heap = b.heap[:0]
+		b.rows = b.rows[:0]
+		b.shapes = b.shapes[:0]
+		return b.loadMergeUnion(base, m)
+	}
+	return nil
+}
+
+func (b *UnifiedPrimaryLeafBuilder) hasSparseSingletons(rowCount int) bool {
+	var buf [64]int
+	var counts []int
+	if len(b.shapes) <= len(buf) {
+		counts = buf[:len(b.shapes)]
+	} else {
+		counts = make([]int, len(b.shapes))
+	}
+	for row := range rowCount {
+		if s := int(b.rows[row].shape); s >= 0 && s < len(counts) {
+			counts[s]++
+		}
+	}
+	singletons := 0
+	for _, c := range counts {
+		if c == 1 {
+			singletons++
+			if singletons >= 4 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// loadMergeUnion reconstructs surviving rows of a union-backed leaf so
+// MergeCompactPrimaryStripe matches EncodeBestCompactPrimaryStripe byte for byte.
+func (b *UnifiedPrimaryLeafBuilder) loadMergeUnion(base *CompactPrimaryStripeView, m *compactPrimaryMergeScratch) error {
+	m.rawDocs = m.rawDocs[:0]
+	m.rawEnds = slices.Grow(m.rawEnds[:0], len(m.source))[:len(m.source)]
+	for at, source := range m.source {
+		if source < 0 || base.IsOverflow(int(source)) {
+			continue
+		}
+		var ok bool
+		m.rawDocs, ok = base.AppendValue(m.rawDocs, int(source))
+		if !ok {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		m.rawEnds[at] = uint32(len(m.rawDocs))
+	}
+	end := uint32(0)
+	for at, source := range m.source {
+		if source < 0 || base.IsOverflow(int(source)) {
+			continue
+		}
+		start := end
+		end = m.rawEnds[at]
+		m.records[at].Value = CommonPrimaryLeafValue{Inline: m.rawDocs[start:end:end]}
+	}
+	b.records = m.records
+	b.spans = b.spans[:0]
+	b.rows = b.rows[:0]
+	b.shapes = b.shapes[:0]
+	b.heap = b.heap[:0]
+	for at := range m.source {
+		if err := b.extractRow(at, len(m.source)); err != nil {
+			return err
 		}
 	}
 	return nil
