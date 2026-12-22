@@ -7,9 +7,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/benchstats"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/colwire/colwiretest"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -121,14 +121,6 @@ func wireShapeSQL(shape colwiretest.Shape) string {
 	return "SELECT " + strings.Join(names, ", ") + " FROM docs"
 }
 
-func processCPU() int64 {
-	var usage syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
-		panic(err)
-	}
-	return usage.Utime.Nano() + usage.Stime.Nano()
-}
-
 // sparseShape has optional columns, so most rows of a leaf differ in shape.
 var sparseShape = colwiretest.Shape{Name: "sparse12", Cols: 12, Gen: func(rng *rand.Rand, row int) []string {
 	out := make([]string, 12)
@@ -234,11 +226,11 @@ func measureWire(b *testing.B, rows int, run func()) {
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
-	start := processCPU()
+	start := benchstats.ProcessCPU()
 	for range b.N * repeat {
 		run()
 	}
-	b.ReportMetric(float64(processCPU()-start)/float64(b.N*repeat*max(rows, 1)), "cpu-ns/row")
+	b.ReportMetric(float64(benchstats.ProcessCPU()-start)/float64(b.N*repeat*max(rows, 1)), "cpu-ns/row")
 }
 
 // BenchmarkQueryToWire is the shard's whole cost, stored rows to reply bytes,
