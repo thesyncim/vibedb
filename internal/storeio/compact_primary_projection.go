@@ -726,7 +726,7 @@ func compactProjectionTemplateIndex(
 	skeleton []byte,
 	tape []vibejson.IndexEntry,
 ) (filled []byte, index vibejson.Index, ok bool) {
-	if entry.holes < 0 || len(entry.static) > len(skeleton) ||
+	if entry.holes < 0 || len(entry.static) == 0 || len(entry.static) > len(skeleton) ||
 		entry.holes > (len(skeleton)-len(entry.static))/4 ||
 		entry.holes >= len(entry.ends)/4 {
 		return nil, vibejson.Index{}, false

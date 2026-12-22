@@ -2167,13 +2167,13 @@ func TestCompactPrimaryStripeFindKeyFrontMalformedDoesNotPanic(t *testing.T) {
 }
 
 func TestCompactPrimaryStripeValidateManyShapes(t *testing.T) {
-	// More than 64 distinct shapes exercises the heap-fallback path in validate().
-	const rows = 70
+	// More than 64 distinct non-singleton shapes exercises the heap-fallback path in validate().
+	const rows = 140
 	records := make([]CommonPrimaryLeafRecord, rows)
 	for i := range rows {
 		records[i] = CommonPrimaryLeafRecord{
 			Key:   []byte(fmt.Sprintf("k/%04d", i)),
-			Value: CommonPrimaryLeafValue{Inline: []byte(fmt.Sprintf(`{"f%02d":%d}`, i, i))},
+			Value: CommonPrimaryLeafValue{Inline: []byte(fmt.Sprintf(`{"f%02d":%d}`, i/2, i))},
 		}
 	}
 	builder := NewUnifiedPrimaryLeafBuilder()
