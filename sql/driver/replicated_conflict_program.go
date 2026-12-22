@@ -166,8 +166,6 @@ func (c *conflictProgramCodec) operand(value sqlast.Operand, excluded bool) sqla
 		return sqlast.Operand{Kind: sqlast.OperandExcluded, Text: name}
 	case sqlast.OperandNull:
 		return sqlast.Operand{Kind: sqlast.OperandNull}
-	case sqlast.OperandDefault:
-		return sqlast.Operand{Kind: sqlast.OperandDefault}
 	case sqlast.OperandBool:
 		b := 0
 		if value.Bool {

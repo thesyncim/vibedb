@@ -179,7 +179,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if projection != nil {
 		validator := newReplicatedSQLMutationValidator(expected, table, identity.Placement)
 		for _, row := range projection {
-			if validator.ValidatePut(row.Key, row.Value) != replicatedstate.MutationValidationAccept {
+			if validator.ValidateImageRow(row.Key, row.Value) != replicatedstate.MutationValidationAccept {
 				return nil, identity, ErrReplicatedRestoreStageProof
 			}
 		}

@@ -407,6 +407,8 @@ type MutationView struct {
 	Kind  MutationKind
 	Key   []byte
 	Value []byte
+	// Times borrows the writing statement's times, or is nil.
+	Times *hlc.StatementTimes
 	// Compare aliases the canonical fixed compare payload for
 	// digest-equal mutations and is empty for every other mutation.
 	Compare []byte
@@ -504,8 +506,15 @@ func (i *MutationIterator) Next() bool {
 	keyStart := mutationHeaderBytes
 	valueStart := keyStart + keyLen
 	end := valueStart + valueLen
+	next := end
+	var times *hlc.StatementTimes
+	if i.b[1] != 0 {
+		end -= hlc.StatementTimesBytes
+		times = (*hlc.StatementTimes)(i.b[end:next])
+	}
 	i.current = MutationView{
 		Kind:  kind,
+		Times: times,
 		Key:   i.b[keyStart:valueStart:valueStart],
 		Value: i.b[valueStart:end:end],
 	}
@@ -520,7 +529,7 @@ func (i *MutationIterator) Next() bool {
 			i.current.Value = i.b[valueStart+mutationDigestCompareBytes : end : end]
 		}
 	}
-	i.b = i.b[end:len(i.b):len(i.b)]
+	i.b = i.b[next:len(i.b):len(i.b)]
 	i.remaining--
 	return true
 }
@@ -632,6 +641,7 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 			mutation := &batch.Mutations[mutationIndex]
 			valueBytes := mutationWireValueBytes(*mutation)
 			frame[cursor] = byte(mutation.Kind)
+			frame[cursor+1] = timedByte(mutation.Times)
 			appendU16(frame, cursor+2, uint16(len(mutation.Key)))
 			appendU32(frame, cursor+4, uint32(valueBytes))
 			cursor += mutationHeaderBytes
@@ -643,6 +653,9 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 			}
 			if !mutation.Kind.compareOnly() {
 				cursor += copy(frame[cursor:], mutation.Value)
+			}
+			if mutation.Times != nil {
+				cursor += copy(frame[cursor:], mutation.Times[:])
 			}
 		}
 		if headerAt >= 0 {
@@ -1183,6 +1196,7 @@ func TransactionMutationDigest(
 			}
 			var header [mutationHeaderBytes]byte
 			header[0] = byte(mutation.Kind)
+			header[1] = timedByte(mutation.Times)
 			binary.LittleEndian.PutUint16(header[2:4], uint16(len(mutation.Key)))
 			binary.LittleEndian.PutUint32(header[4:8], uint32(mutationWireValueBytes(mutation)))
 			_, _ = h.Write(header[:])
@@ -1195,6 +1209,9 @@ func TransactionMutationDigest(
 			}
 			if !mutation.Kind.compareOnly() {
 				_, _ = h.Write(mutation.Value)
+			}
+			if mutation.Times != nil {
+				_, _ = h.Write(mutation.Times[:])
 			}
 		}
 	}
@@ -1283,6 +1300,7 @@ func (digester *TransactionMutationDigester) Digest(
 			}
 			clear(digester.mutationHeader[:])
 			digester.mutationHeader[0] = byte(mutation.Kind)
+			digester.mutationHeader[1] = timedByte(mutation.Times)
 			binary.LittleEndian.PutUint16(digester.mutationHeader[2:4], uint16(len(mutation.Key)))
 			binary.LittleEndian.PutUint32(digester.mutationHeader[4:8], uint32(mutationWireValueBytes(mutation)))
 			_, _ = h.Write(digester.mutationHeader[:])
@@ -1294,6 +1312,9 @@ func (digester *TransactionMutationDigester) Digest(
 			}
 			if !mutation.Kind.compareOnly() {
 				_, _ = h.Write(mutation.Value)
+			}
+			if mutation.Times != nil {
+				_, _ = h.Write(mutation.Times[:])
 			}
 		}
 	}
@@ -1498,6 +1519,9 @@ func validateMutation(mutation Mutation) error {
 	}
 	zeroExpected := mutation.ExpectedValueLength == 0 &&
 		mutation.ExpectedValueDigest == (Digest{})
+	if mutation.Times != nil && (!mutation.Kind.StoresRow() || !mutation.Times.Valid()) {
+		return semantic("mutation statement times")
+	}
 	switch mutation.Kind {
 	case MutationPutConflict:
 		if _, _, ok := OpenConflictValue(mutation.Value); !ok || !zeroExpected {
@@ -1541,14 +1565,25 @@ func validateMutation(mutation Mutation) error {
 	return nil
 }
 
+func timedByte(times *hlc.StatementTimes) byte {
+	if times != nil {
+		return 1
+	}
+	return 0
+}
+
 func mutationWireValueBytes(mutation Mutation) int {
 	if mutation.Kind.compareOnly() {
 		return mutationDigestCompareBytes
 	}
+	size := len(mutation.Value)
 	if mutation.Kind == MutationPutDigestEqual {
-		return mutationDigestCompareBytes + len(mutation.Value)
+		size += mutationDigestCompareBytes
 	}
-	return len(mutation.Value)
+	if mutation.Times != nil {
+		size += hlc.StatementTimesBytes
+	}
+	return size
 }
 
 // OpenCommand validates one exact command envelope and returns a borrowed
@@ -1970,7 +2005,8 @@ func validateMutationBytes(src []byte, count uint32) error {
 		}
 		header := src[cursor : cursor+mutationHeaderBytes]
 		kind := MutationKind(header[0])
-		if header[1] != 0 {
+		timed := header[1] == 1
+		if header[1] > 1 || timed && !kind.StoresRow() {
 			return semantic("mutation reserved byte")
 		}
 		keyLen := int(binary.LittleEndian.Uint16(header[2:4]))
@@ -1984,6 +2020,9 @@ func validateMutationBytes(src []byte, count uint32) error {
 		case MutationPutDigestEqual:
 			maxValueLen64 += mutationDigestCompareBytes
 		}
+		if timed {
+			maxValueLen64 += hlc.StatementTimesBytes
+		}
 		if keyLen == 0 || keyLen > MaxMutationKeyBytes ||
 			valueLen64 > maxValueLen64 {
 			return semantic("mutation key or value length")
@@ -1995,6 +2034,13 @@ func validateMutationBytes(src []byte, count uint32) error {
 		cursor += mutationHeaderBytes
 		end := cursor + int(payload)
 		value := src[cursor+keyLen : end]
+		if timed {
+			row := len(value) - hlc.StatementTimesBytes
+			if row < 0 || !(*hlc.StatementTimes)(value[row:]).Valid() {
+				return semantic("mutation statement times")
+			}
+			value = value[:row]
+		}
 		switch kind {
 		case MutationPutConflict:
 			if _, _, ok := OpenConflictValue(value); !ok {

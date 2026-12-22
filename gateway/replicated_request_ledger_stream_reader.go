@@ -638,7 +638,7 @@ func (reader *durableRequestRecipeStreamReader) openTarget(
 		for mutationIterator.Next() {
 			mutation := mutationIterator.Mutation()
 			reader.mutations = append(reader.mutations, replication.Mutation{
-				Kind: mutation.Kind, Key: mutation.Key, Value: mutation.Value,
+				Kind: mutation.Kind, Key: mutation.Key, Value: mutation.Value, Times: mutation.Times,
 				ExpectedValueLength: mutation.ExpectedValueLength,
 				ExpectedValueDigest: mutation.ExpectedValueDigest,
 			})

@@ -162,6 +162,10 @@ func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet,
 		return fmt.Errorf("vibedb: generation expression for column %q cannot contain aggregate functions", colName)
 	case sqlast.ScalarScore:
 		return fmt.Errorf("vibedb: generation expression for column %q cannot use SCORE()", colName)
+	case sqlast.ScalarFunc:
+		if functionDependence(expr.Value.Text) != 0 {
+			return fmt.Errorf("%w: column %q calls %s()", ErrNotImmutable, colName, expr.Value.Text)
+		}
 	case sqlast.ScalarPath:
 		if err := checkGeneratedPathRef(colName, expr.Path, genSet, knownCols); err != nil {
 			return err

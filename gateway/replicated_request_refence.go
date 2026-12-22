@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -159,6 +160,7 @@ func durableRequestCommandFromView(view replication.CommandView) (replication.Co
 			batch.Mutations = append(batch.Mutations, replication.Mutation{
 				Kind: mutation.Kind, Key: bytes.Clone(mutation.Key),
 				Value:               bytes.Clone(mutation.Value),
+				Times:               cloneStatementTimes(mutation.Times),
 				ExpectedValueLength: mutation.ExpectedValueLength,
 				ExpectedValueDigest: mutation.ExpectedValueDigest,
 			})
@@ -166,4 +168,12 @@ func durableRequestCommandFromView(view replication.CommandView) (replication.Co
 		command.Batches = append(command.Batches, batch)
 	}
 	return command, nil
+}
+
+func cloneStatementTimes(times *hlc.StatementTimes) *hlc.StatementTimes {
+	if times == nil {
+		return nil
+	}
+	owned := *times
+	return &owned
 }

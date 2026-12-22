@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/resultformat"
@@ -282,6 +283,13 @@ type MutationValidator interface {
 	ValidateDelete(key, current []byte, found bool) MutationValidation
 }
 
+// TimedMutationValidator judges a row by rules that read the clock. times are
+// the writing statement's, from the entry; nil when the entry carries none. A
+// timed row on a relation without this validator is refused.
+type TimedMutationValidator interface {
+	ValidatePutAt(key, value []byte, times *hlc.StatementTimes) MutationValidation
+}
+
 // ConflictMutationValidator owns a closed deterministic conflict program under
 // the relation's authenticated validation/apply contract. It validates the
 // candidate and all referenced columns on both branches, and evaluates the
@@ -290,7 +298,7 @@ type MutationValidator interface {
 // borrow candidate or current; no input or snapshot slice is retained.
 // The machine independently validates the result's schema, key and ownership.
 type ConflictMutationValidator interface {
-	MaterializeConflict(key, candidate, program, current []byte, found bool) (value []byte, matched bool, validation MutationValidation)
+	MaterializeConflict(key, candidate, program, current []byte, found bool, times *hlc.StatementTimes) (value []byte, matched bool, validation MutationValidation)
 }
 
 // DeclaredSchemaValidator is a cold construction-time contract. A typed

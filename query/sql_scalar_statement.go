@@ -241,6 +241,8 @@ type statementScalar struct {
 	// clock is the execution's resolved [Clock], set for the synchronous
 	// execution like sequences and catalogFuncs.
 	clock Clock
+	// replay is [ExecOptions.Replay].
+	replay bool
 	// subqueries is allocated lazily at prepare time only for statements that
 	// contain scalar subqueries, keeping ordinary statementScalar footprints
 	// compact and avoiding per-execution context zeroing when unused.
@@ -2391,8 +2393,10 @@ func (r *statementScalar) execute(
 	intermediateResource string,
 ) (cursor Cursor, err error) {
 	result := &exec.Result
-	options.Clock = options.Clock.resolved()
-	r.clock = options.Clock
+	if !options.Replay {
+		options.Clock = options.Clock.resolved()
+	}
+	r.clock, r.replay = options.Clock, options.Replay
 	r.sequences = options.Sequences
 	r.catalogFuncs = options.CatalogFuncs
 	if r.subqueries != nil {
@@ -2419,7 +2423,7 @@ func (r *statementScalar) execute(
 	defer func() {
 		r.sequences = nil
 		r.catalogFuncs = nil
-		r.clock = Clock{}
+		r.clock, r.replay = Clock{}, false
 		if r.subqueries != nil {
 			r.subqueries.ctx = scalarSubqueryExecContext{}
 			r.releaseSubqueryRelations(frame)

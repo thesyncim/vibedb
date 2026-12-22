@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -367,7 +368,7 @@ func sameRelationBatches(left, right replication.CommandView) bool {
 				return false
 			}
 			a, b := leftMutations.Mutation(), rightMutations.Mutation()
-			if a.Kind != b.Kind || !bytes.Equal(a.Key, b.Key) || !bytes.Equal(a.Value, b.Value) ||
+			if a.Kind != b.Kind || !hlc.EqualStatementTimes(a.Times, b.Times) || !bytes.Equal(a.Key, b.Key) || !bytes.Equal(a.Value, b.Value) ||
 				a.ExpectedValueLength != b.ExpectedValueLength || a.ExpectedValueDigest != b.ExpectedValueDigest {
 				return false
 			}

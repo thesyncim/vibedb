@@ -2315,6 +2315,7 @@ func (m *Machine) planMutations(
 			ordered[at].delete = mutation.Kind == replication.MutationDelete ||
 				mutation.Kind == replication.MutationDeleteDigestEqual
 			ordered[at].value = mutation.Value
+			ordered[at].times = mutation.Times
 			// before temporarily owns fixed conditional command metadata until
 			// the snapshot lookup below replaces it with the actual prior value.
 			// This keeps the pooled final workspace at three slice headers.
@@ -2333,6 +2334,7 @@ func (m *Machine) planMutations(
 			delete: mutation.Kind == replication.MutationDelete ||
 				mutation.Kind == replication.MutationDeleteDigestEqual || mutation.Kind.Check(),
 			before:    mutation.Compare,
+			times:     mutation.Times,
 			condition: finalMutationCondition(mutation.Kind),
 		})
 		if len(ordered) > target.Limits.MaxDistinctMutations {
@@ -2398,7 +2400,7 @@ func (m *Machine) planMutations(
 			if code != ResultApplied {
 				return nil, 0, code, nil
 			}
-			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found)
+			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found, mutation.times)
 			if validation != MutationValidationAccept {
 				code, ok := mutationValidationResult(validation)
 				if !ok {
@@ -2457,7 +2459,7 @@ func (m *Machine) planMutations(
 			if mutation.delete {
 				validation = target.Validator.ValidateDelete(mutation.key, current, found)
 			} else {
-				validation = target.Validator.ValidatePut(mutation.key, mutation.value)
+				validation = validateMutationPut(target.Validator, mutation)
 			}
 			if validation == MutationValidationAccept {
 				ownership := validateRelationMutationOwnership(
@@ -2600,6 +2602,16 @@ func (m *Machine) planMutations(
 		return bytes.Compare(left.key, right.key)
 	})
 	return changes, affectedRows, ResultApplied, nil
+}
+
+func validateMutationPut(validator MutationValidator, mutation finalMutation) MutationValidation {
+	if timed, ok := validator.(TimedMutationValidator); ok {
+		return timed.ValidatePutAt(mutation.key, mutation.value, mutation.times)
+	}
+	if mutation.times != nil {
+		return MutationValidationInvalid
+	}
+	return validator.ValidatePut(mutation.key, mutation.value)
 }
 
 // validateRelationMutationOwnership applies the mutable placement fence after

@@ -8,6 +8,7 @@ import (
 	"hash"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/routegate"
@@ -65,6 +66,7 @@ type finalMutation struct {
 	key             []byte
 	value           []byte
 	before          []byte
+	times           *hlc.StatementTimes
 	descriptorIndex uint16
 	condition       mutationCondition
 	delete          bool

@@ -633,12 +633,12 @@ func validateClusterCheckExpression(text string, pos int, checkSQL string) error
 	if trimmed == "" {
 		return vibesql.NewFeatureNotSupportedError(text, pos, "empty CHECK constraint is not supported on the cluster endpoint")
 	}
-	stmt, err := query.PrepareStatement("SELECT 1 FROM _check WHERE NOT (" + trimmed + ")")
+	stmt, err := query.PrepareStatement(checkQuery(trimmed))
 	if err != nil {
 		return vibesql.NewFeatureNotSupportedError(text, pos, "CHECK constraint ("+trimmed+") cannot be evaluated on the cluster endpoint: "+err.Error())
 	}
 	stmt.Release()
-	return nil
+	return refuseLocalPredicate(text, pos, "CHECK constraint", trimmed, checkQuery(trimmed))
 }
 
 func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error {

@@ -93,6 +93,10 @@ type ExecOptions struct {
 	// functions report. The zero value pins the current time once per
 	// top-level execution; see [Clock].
 	Clock Clock
+	// Replay refuses with [ErrNotReplayable] any function that would read
+	// local state: an unset Clock field, randomness or a sequence. Replicated
+	// apply sets it, because replicas must compute the same result.
+	Replay bool
 	// Extensions evaluates enabled built-in ext/ scalar extension functions
 	// (uuid-ossp, pgcrypto, pg_trgm, citext, vector, pg_stat_statements).
 	Extensions *ext.Manager
