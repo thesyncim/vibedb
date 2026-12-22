@@ -278,11 +278,15 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	preferDictionaryScan := len(s.dict[0]) <= compactDictionaryScanPreferred &&
 		dictionaryBytes <= bestBytes+bestBytes/4
 	if !s.noStructural && len(values) >= 4 && !allDates &&
-		len(values[0]) >= 2 && values[0][0] == '"' && values[0][len(values[0])-1] == '"' {
+		!(len(s.dict[0]) <= compactDictionaryHashThreshold && preferDictionaryScan) {
 		structuralLimit := min(bestBytes, dictionaryBytes)
-		// Keep very low-cardinality columns on packed dictionary IDs for fast scans.
-		if !(len(s.dict[0]) <= compactDictionaryHashThreshold && preferDictionaryScan) {
+		if len(values[0]) >= 2 && values[0][0] == '"' && values[0][len(values[0])-1] == '"' {
 			if st, ok := s.tryEncodeStructural(values, structuralLimit); ok {
+				return st
+			}
+		} else if !allIntegers && len(values[0]) > 0 &&
+			(values[0][0] == '-' || values[0][0] >= '0' && values[0][0] <= '9') {
+			if st, ok := s.tryEncodeStructuralALP(values, structuralLimit); ok {
 				return st
 			}
 		}
@@ -325,6 +329,29 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 	enc, kind := encodeStructuralBestInto(s.structuralBuf[:0], rows, maxPayload, s.structural)
 	s.structuralBuf = enc
 	if kind == StructuralRaw || len(enc) > int(^uint16(0)) {
+		return compactStreamEncoding{}, false
+	}
+	return compactStreamEncoding{
+		kind:  compactStreamStructural,
+		count: len(values),
+		data:  enc,
+	}, true
+}
+
+// tryEncodeStructuralALP compresses unquoted exact JSON decimal columns using
+// ALP1 (dominant scale + FOR / FOR-delta mantissas + exact raw exceptions) only
+// when the complete stream is strictly smaller than limit bytes.
+func (s *compactStreamScratch) tryEncodeStructuralALP(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
+	if maxPayload <= structuralHdrLen+alpHdrLen {
+		return compactStreamEncoding{}, false
+	}
+	if s.structural == nil {
+		s.structural = new(StructuralScratch)
+	}
+	enc, ok := tryEncodeALP(s.structuralBuf[:0], values, &s.structural.alp)
+	s.structuralBuf = enc
+	if !ok || len(enc) >= maxPayload || len(enc) > int(^uint16(0)) {
 		return compactStreamEncoding{}, false
 	}
 	return compactStreamEncoding{
@@ -2047,12 +2074,18 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 		if err := openStructuralColumnInto(&col, v.data, false); err != nil {
 			return dst[:start], false
 		}
-		dst = append(dst, '"')
+		quoted := col.kind != StructuralALP
+		if quoted {
+			dst = append(dst, '"')
+		}
 		var err error
 		if dst, err = col.DecodeRow(dst, row); err != nil {
 			return dst[:start], false
 		}
-		return append(dst, '"'), true
+		if quoted {
+			dst = append(dst, '"')
+		}
+		return dst, true
 	}
 	return dst, false
 }
