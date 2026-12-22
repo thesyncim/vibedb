@@ -374,6 +374,16 @@ func FuzzExpand(f *testing.F) {
 		if _, err := dec.Decode(data); err != nil {
 			return
 		}
+		var l Located
+		for c := range dec.Columns() {
+			for _, key := range []string{"note", "city", "n", "list"} {
+				dec.Locate(c, &l)
+				if !l.Field([]byte(key)) || key == "list" && !l.Index(0) || l.Expand() != nil {
+					continue
+				}
+				l.SelectTextEqual(nil, []byte("new york city 7"))
+			}
+		}
 		leaves := expandLeaves(&dec)
 		if leaves != nil && !errors.Is(leaves, ErrCorrupt) {
 			t.Fatal(leaves)

@@ -248,52 +248,92 @@ cost the shard too much for what it saves. Strings that are one number between
 constant text, such as user17@example.com, are sent as the text once and the
 numbers as integers (number.go).
 
+## Times, trends and skew
+
+Text that spells a date, with or without a clock and a fraction, is sent as
+days or as units of its last digit since 1970 (calendar.go), so that
+neighbouring times are neighbouring integers. An integer vector may be sent as
+its distance from a straight line, for ids and clocks, or as a length and the
+bits below the leading one, for skewed values (intvec.go).
+
+The clocks of timestamps and events7 tick at an even rate with bounded jitter,
+which is what a line fits best: 0.26 B/row. The same number of timestamps whose
+gaps are random, one to five seconds, take 0.39 B/row, by deltas.
+
 ## Shard cost
 
 Stored rows to reply bytes, 4,096 rows, CPU cycles per row: median and range of
-five alternating passes, load average 180-280. JSON is commit c39dc149b.
+five alternating passes, load average 10-70. JSON is commit c39dc149b, "typed
+columns" is the reply format before text compression and these layouts.
 
-| shape | JSON | without symbols | with | JSON / with | B/row JSON | without | with |
+| shape | JSON | typed columns | now | JSON / now | B/row JSON | typed columns | now |
 |---|---|---|---|---|---|---|---|
-| ints3 | 765 (559-906) | 45 (33-61) | 37 (36-50) | 20.7x | 29.8 | 3.4 | 3.4 |
-| events7 | 2,230 (2,092-2,801) | 274 (268-486) | 284 (263-395) | 7.9x | 69.3 | 7.4 | 7.4 |
-| jsondoc, as text | 5,202 (4,871-6,667) | 456 (443-663) | 924 (801-1,073) | 5.6x | 127.5 | 105.5 | 31.3 |
-| wide12 | 5,006 (3,994-5,463) | 1,164 (921-1,582) | 1,311 (1,174-1,631) | 3.8x | 191.6 | 66.2 | 19.8 |
-| orders6 | 2,878 (2,490-3,479) | 578 (534-896) | 794 (665-859) | 3.6x | 93.7 | 22.8 | 10.7 |
-| text3 | 2,239 (2,085-2,761) | 695 (676-969) | 1,342 (1,251-1,751) | 1.7x | 197.5 | 181.1 | 144.2 |
+| ints3 | 735 (559-840) | 35 (34-36) | 38 (35-42) | 19.3x | 29.8 | 3.4 | 3.4 |
+| events7 | 2,086 (2,077-2,092) | 270 (259-272) | 284 (283-302) | 7.3x | 69.3 | 7.4 | 6.7 |
+| jsondoc, as text | 4,893 (4,885-4,974) | 427 (426-441) | 815 (795-841) | 6.0x | 127.5 | 105.5 | 31.3 |
+| jsondoc, shredded | 4,893 (4,885-4,974) | | 1,610 (1,596-1,626) | 3.0x | 127.5 | | 8.6 |
+| logs, as text | 3,797 (3,718-5,137) | 585 (581-649) | 1,272 (1,243-1,689) | 3.0x | 212.2 | 198.8 | 62.6 |
+| logs, shredded | 3,797 (3,718-5,137) | | 2,296 (2,272-2,926) | 1.7x | 212.2 | | 18.1 |
+| orders6 | 2,497 (2,479-2,538) | 532 (523-552) | 667 (643-683) | 3.7x | 93.7 | 22.8 | 9.4 |
+| wide12 | 4,044 (3,966-4,144) | 935 (894-940) | 1,153 (1,150-1,171) | 3.5x | 191.6 | 66.2 | 18.4 |
+| timestamps | 495 (478-518) | 133 (130-135) | 147 (139-149) | 3.4x | 27.0 | 1.5 | 0.3 |
+| text3 | 2,104 (2,096-2,133) | 708 (675-825) | 1,249 (1,238-1,587) | 1.7x | 197.5 | 181.1 | 144.2 |
 
-The target is 4x. wide12, orders6 and text3 miss it with symbols on; wide12
-(4.3x) and orders6 (5.0x) meet it without them. text3 compresses its page
+logs is the log-line corpus of internal/colwire/colwiretest.
+
+The target is 4x. Both forms of logs, shredded jsondoc, orders6, wide12, timestamps and text3 miss
+it. wide12 (4.3x) and orders6 (4.7x) meet it without text compression;
+timestamps (3.7x) missed it before these layouts too. text3 compresses its page
 addresses only. Its comments and random digits save 0.8 to 1.1 bytes a code;
 coding them too would send about 97 B/row for roughly what JSON costs.
 
 events7 is a numeric shape with realistic values: a sequential id, a skewed
 reference, a millisecond clock, small counts, a duration and an amount. Its
 generator produces 48.8 random bits a row, so no format can go below 6.10
-B/row, 11.4x smaller than JSON; colwire sends 7.39, 9.4x smaller.
+B/row, 11.4x smaller than JSON; colwire sends 6.67, 10.4x smaller.
 
 ## Sizes beside Arrow and ClickHouse
 
-B/row of one 4,096-row batch, by TestWireFormatTable. "smaller" is colwire
-against that format. The table at the top of this file has the times, taken
-before string compression.
+B/row over streams of 64 batches of 4,096 rows, by TestStreamSizes. Arrow uses
+one IPC stream with delta dictionaries and zstd at the default level of
+klauspost/compress, which corresponds to level 3. ClickHouse blocks of its
+native protocol carry nothing from one to the next. "smaller" is colwire
+against that format.
 
-| shape | colwire | ClickHouse+LZ4 | smaller | Arrow+zstd | smaller | ClickHouse+zstd |
+| shape | JSON | colwire | ClickHouse+LZ4 | smaller | Arrow+zstd | smaller |
 |---|---|---|---|---|---|---|
-| ints3 | 3.38 | 11.64 | 71% | 5.37 | 37% | 5.79 |
-| events7 | 7.39 | 24.07 | 69% | 10.38 | 29% | 12.13 |
-| orders6 | 10.48 | 24.25 | 57% | 12.97 | 19% | 15.01 |
-| wide12 | 19.86 | 46.30 | 57% | 29.91 | 34% | 28.23 |
-| timestamps | 1.51 | 4.02 | 62% | 1.13 | -34% | 4.01 |
-| lowcard | 0.90 | 1.99 | 55% | 1.42 | 37% | 0.90 |
-| jsondoc, shredded | 8.59 | 37.85 | 77% | 26.09 | 67% | 23.74 |
-| jsondoc, as text | 30.20 | 37.85 | 20% | 26.09 | -16% | 23.74 |
-| text3 | 143.95 | 98.25 | -47% | 85.92 | -68% | 61.91 |
+| ints3 | 29.8 | 3.38 | 11.65 | 71% | 5.33 | 37% |
+| events7 | 69.3 | 6.67 | 24.10 | 72% | 10.26 | 35% |
+| orders6 | 93.7 | 9.16 | 24.15 | 62% | 12.85 | 29% |
+| wide12 | 191.5 | 18.36 | 46.40 | 60% | 29.61 | 38% |
+| timestamps | 27.0 | 0.26 | 4.02 | 93% | 1.09 | 76% |
+| lowcard | 23.3 | 0.90 | 1.99 | 55% | 1.20 | 25% |
+| jsondoc, shredded | 129.1 | 8.59 | 37.81 | 77% | 25.11 | 66% |
+| jsondoc, as text | 129.1 | 31.68 | 37.81 | 16% | 25.11 | -26% |
+| text3 | 196.9 | 143.49 | 98.12 | -46% | 85.30 | -68% |
+
+Streams of 256 batches differ from these by at most 0.4 B/row. No format gains
+much from batch to batch on this data: the dictionaries are small and the rest
+is random.
 
 The target is 40% smaller than both. Against ClickHouse+LZ4 every shape but
-text and documents sent as text meets it. Against Arrow+zstd only shredded
-documents do. Shard replies do not shred documents yet. Streams of 64 batches
-have not been measured.
+text and documents sent as text meets it. Against Arrow+zstd timestamps and
+shredded documents do. The generators are random, so the others have a floor no
+format can pass:
+
+| shape | colwire | 40% below Arrow+zstd | random bits in the data |
+|---|---|---|---|
+| ints3 | 3.38 | 3.20 | 3.32 |
+| lowcard | 0.90 | 0.72 | 0.74 |
+| events7 | 6.67 | 6.16 | 6.10 |
+| wide12 | 18.36 | 17.77 | 12.1 |
+| orders6 | 9.16 | 7.71 | 6.0 |
+
+ints3 and lowcard cannot meet the target and events7 would have to come within
+one percent of its floor. wide12 and orders6 lose the rest in sentences drawn
+from fifteen words. Coding the symbols of orders6 by frequency would take off
+about 0.7 B/row, still short of the target. Shard replies do not shred
+documents yet.
 
 ## One field of a compressed document
 

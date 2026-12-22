@@ -18,6 +18,11 @@ const (
 	// varint base, varint slope in 1/2^slopeShift, u8 width, packed residuals:
 	// value i is base + slope*i>>slopeShift + residual i.
 	vecLinear = 67
+	// varint minimum, u8 bits of a length, packed bit lengths of
+	// values-minimum, uvarint bytes, and each of those values without its
+	// leading one in that many bits less one. For values mostly far below the
+	// largest.
+	vecSkewed = 68
 )
 
 func varintLen(v int64) int {
@@ -41,6 +46,7 @@ type vecStats struct {
 	deltaSize      int
 	deltaUsable    bool
 	runsWorthwhile bool
+	skewed         bool // the mean is in the lowest quarter of the range
 }
 
 func statVec(vals []int64) vecStats {
@@ -54,7 +60,9 @@ func statVec(vals []int64) vecStats {
 	}
 	prev := first
 	same := 0
+	sum := first
 	for _, v := range vals[1:] {
+		sum += v
 		lo = min(lo, v)
 		hi = max(hi, v)
 		step := int64(uint64(v) - uint64(prev))
@@ -73,6 +81,10 @@ func statVec(vals []int64) vecStats {
 		s.deltaSize = 2 + varintLen(first) + varintLen(s.minStep) + columnbatch.PackedByteLen(n-1, s.stepBits)
 		s.deltaUsable = s.deltaSize < s.forSize
 	}
+	if s.forBits >= 4 && s.forBits <= maxSkewedBits && n >= 64 {
+		// The sums wrap alike, and their difference does not.
+		s.skewed = uint64(sum-lo*int64(n)) < uint64(hi-lo)/4*uint64(n)
+	}
 	s.runsWorthwhile = s.runs*4 <= n && s.runs < n
 	return s
 }
@@ -84,6 +96,8 @@ type vecPlan struct {
 	rv, rl vecStats
 	linear bool
 	line   vecLine
+	skewed bool
+	extra  int // bytes after the lengths
 	size   int
 }
 
@@ -99,11 +113,16 @@ func (e *Encoder) planVec(vals []int64) vecPlan {
 			}
 		}
 	}
+	if p.stats.skewed && !p.linear {
+		if size, extra := skewedSize(vals, &p.stats); size < p.size {
+			p.skewed, p.extra, p.size = true, extra, size
+		}
+	}
 	if p.stats.runsWorthwhile {
 		runVals, runLens := e.runScratch(vals, p.stats.runs)
 		rv, rl := statVec(runVals), statVec(runLens)
 		if size := 1 + uvarintLen(uint64(p.stats.runs)) + rv.plainSize() + rl.plainSize(); size < p.size {
-			p.linear, p.rle, p.rv, p.rl, p.size = false, true, rv, rl, size
+			p.linear, p.skewed, p.rle, p.rv, p.rl, p.size = false, false, true, rv, rl, size
 		}
 	}
 	return p
@@ -127,10 +146,119 @@ func (e *Encoder) appendPlanned(dst []byte, vals []int64, p *vecPlan) []byte {
 		dst = appendPlainVec(dst, runVals, &p.rv)
 		return appendPlainVec(dst, runLens, &p.rl)
 	}
+	if p.skewed {
+		return e.appendSkewed(dst, vals, p)
+	}
 	if p.linear {
 		return e.appendLine(dst, vals, &p.line)
 	}
 	return appendPlainVec(dst, vals, &p.stats)
+}
+
+// maxSkewedBits lets a reader take any value from one unaligned word.
+const maxSkewedBits = 40
+
+func skewedSize(vals []int64, s *vecStats) (size, extra int) {
+	total := 0
+	for _, v := range vals {
+		n := bits.Len64(uint64(v - s.min))
+		total += max(n, 1) - 1
+	}
+	extra = (total + 7) / 8
+	lengths := columnbatch.PackedByteLen(len(vals), bits.Len(uint(s.forBits)))
+	return 2 + varintLen(s.min) + lengths + uvarintLen(uint64(extra)) + extra, extra
+}
+
+func (e *Encoder) appendSkewed(dst []byte, vals []int64, p *vecPlan) []byte {
+	lens := e.residualScratch(len(vals))
+	for i, v := range vals {
+		lens[i] = int64(bits.Len64(uint64(v - p.stats.min)))
+	}
+	dst = append(dst, vecSkewed)
+	dst = binary.AppendVarint(dst, p.stats.min)
+	width := bits.Len(uint(p.stats.forBits))
+	dst = append(dst, byte(width))
+	dst = columnbatch.PackFORInt64(dst, lens, 0, width)
+	dst = binary.AppendUvarint(dst, uint64(p.extra))
+	word, held := uint64(0), uint(0)
+	for i, v := range vals {
+		n := uint(max(lens[i], 1) - 1)
+		word |= (uint64(v-p.stats.min) & (1<<n - 1)) << held
+		held += n
+		for held >= 24 {
+			dst = append(dst, byte(word), byte(word>>8), byte(word>>16))
+			word >>= 24
+			held -= 24
+		}
+	}
+	for ; held > 0; held -= min(held, 8) {
+		dst = append(dst, byte(word))
+		word >>= 8
+	}
+	return dst
+}
+
+func (d *Decoder) readSkewed(r *reader, n int) []int64 {
+	base := r.varint()
+	width := int(r.u8())
+	if r.bad || width > bits.Len(maxSkewedBits) {
+		r.bad = true
+		return nil
+	}
+	packed := r.bytes(columnbatch.PackedByteLen(n, width))
+	extra := r.uvarint()
+	if r.bad || extra > uint64(len(r.b)-r.off) {
+		r.bad = true
+		return nil
+	}
+	data := r.bytes(int(extra))
+	out := d.takeInts(r, n)
+	if r.bad {
+		return nil
+	}
+	columnbatch.UnpackFORInt64(out, packed, 0, width)
+	at := uint(0)
+	i := 0
+	// A word holds the seven bits before a value and its 39 at most.
+	for ; i < n && at>>3+8 <= uint(len(data)); i++ {
+		length := uint(out[i])
+		if length > maxSkewedBits {
+			r.bad = true
+			return nil
+		}
+		// Zero has no leading one, and no bits like one.
+		one := uint64(1) << (length & 63) >> 1
+		rest := max(length, 1) - 1
+		x := binary.LittleEndian.Uint64(data[at>>3:]) >> (at & 7)
+		out[i] = int64(uint64(base) + (x&(1<<(rest&63)-1) | one))
+		at += rest
+	}
+	for ; i < n; i++ {
+		length := uint(out[i])
+		if length > maxSkewedBits {
+			r.bad = true
+			return nil
+		}
+		v := uint64(0)
+		if length > 0 {
+			one := uint64(1) << (length - 1)
+			v = load(data, int(min(at>>3, uint(len(data)))))>>(at&7)&(one-1) | one
+			at += length - 1
+		}
+		out[i] = int64(uint64(base) + v)
+	}
+	if (at+7)>>3 != uint(len(data)) {
+		r.bad = true
+		return nil
+	}
+	return out
+}
+
+func (e *Encoder) residualScratch(n int) []int64 {
+	if cap(e.residuals) < n {
+		e.residuals = make([]int64, n)
+	}
+	return e.residuals[:n]
 }
 
 // slopeShift is the fraction bits of a line's slope.
@@ -180,10 +308,7 @@ func underLine(vals []int64, slope int64) vecLine {
 }
 
 func (e *Encoder) appendLine(dst []byte, vals []int64, l *vecLine) []byte {
-	if cap(e.residuals) < len(vals) {
-		e.residuals = make([]int64, len(vals))
-	}
-	res := e.residuals[:len(vals)]
+	res := e.residualScratch(len(vals))
 	at := int64(0)
 	for i, v := range vals {
 		res[i] = v - at>>slopeShift
@@ -341,6 +466,8 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 		}
 		columnbatch.UnpackDeltaInt64(out, packed, first, minStep, bw)
 		return out
+	case mode == vecSkewed:
+		return d.readSkewed(r, n)
 	case mode == vecLinear:
 		base, slope := r.varint(), r.varint()
 		bw := int(r.u8())

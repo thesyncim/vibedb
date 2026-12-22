@@ -317,8 +317,6 @@ func (d *Decoder) spend(r *reader, n int) bool {
 	return true
 }
 
-const cellBytes = int(unsafe.Sizeof(query.Cell{}))
-
 func (d *Decoder) takeInts(r *reader, n int) []int64 {
 	if n > maxInt/16 || !d.spend(r, 8*n) {
 		r.bad = true
@@ -332,6 +330,8 @@ func (d *Decoder) takeInts(r *reader, n int) []int64 {
 	d.used += n
 	return out
 }
+
+const cellBytes = int(unsafe.Sizeof(query.Cell{}))
 
 // reserve makes room for n more arena bytes without moving bytes earlier
 // views already borrow.
@@ -659,9 +659,12 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 	for c := 0; c < nchunks; c++ {
 		head := int(r.u8())
 		digits := head &^ chunkIsTime
+		if r.bad || digits != min(templateChunk, nd-c*templateChunk) {
+			return ErrCorrupt
+		}
 		cal, dated := newCalendar(digits)
 		isTime := head != digits
-		if r.bad || digits != min(templateChunk, nd-c*templateChunk) || isTime && !dated {
+		if isTime && !dated {
 			return ErrCorrupt
 		}
 		vals := d.readVec(r, n)

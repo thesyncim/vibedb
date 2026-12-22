@@ -22,8 +22,10 @@ import (
 // array (duplicate or escaped keys, other spacing, nesting past maxShredDepth)
 // keeps its spelling, without affecting the values around it.
 //
-// Shredding never costs bytes: a batch whose shredded form is not smaller than
-// the documents' text, compressed the same way, carries the text.
+// A column whose shredded documents are not smaller than their text, compressed
+// the same way, carries the text. Bare scalars between the documents keep
+// vectors of their own either way, which under LZ4 can cost a few percent on
+// repeated values.
 
 const (
 	styleCompact = 0 // {"a":1,"b":[1,2]}
@@ -140,7 +142,15 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 	size := len(dst) - at - e.invested
 	text := len(t.data) + 2
 	if size < text {
-		if size*8 < text {
+		// Far smaller columns skip the comparison. LZ4 takes at most 255 bytes
+		// into one. Symbols can take eight, so at five a column may go out up to
+		// 1.6 times its smallest form, still under a fifth of its text; sampling
+		// every column to avoid that costs more than it saves.
+		best := 5
+		if e.opts.LZ4 {
+			best = 255
+		}
+		if size*best < text {
 			t.backoff = 0
 			return dst
 		}

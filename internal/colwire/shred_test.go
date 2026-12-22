@@ -186,9 +186,11 @@ func TestShredExactText(t *testing.T) {
 	}
 }
 
-// TestShredNeverExpands: whatever the documents, a batch is no larger than
-// one that carries their text.
-func TestShredNeverExpands(t *testing.T) {
+// TestShredFallsBackToText: whatever the documents, a batch is no larger than
+// one that carries their text, or with LZ4 no more than 1/32 larger: bare
+// scalars between the documents leave the text for vectors of their own, and
+// repeated ones compress better beside the documents they repeat with.
+func TestShredFallsBackToText(t *testing.T) {
 	r := rand.New(rand.NewPCG(8, 9))
 	var dataKeys []string
 	for range 200 {
@@ -201,12 +203,14 @@ func TestShredNeverExpands(t *testing.T) {
 				enc.symbolsFrom = 512
 				encodeDocs(enc, docs[:n])
 				got := len(enc.AppendBatch(nil))
-				text := &jsonText{}
-				for _, d := range docs[:n] {
-					text.lens = append(text.lens, int64(len(d)))
-					text.data = append(text.data, d...)
+				enc = NewEncoder(1, Options{LZ4: lz})
+				enc.symbolsFrom = 512
+				encodeDocs(enc, docs[:n])
+				limit := len(enc.AppendBatch(nil))
+				if lz {
+					limit += limit / 32
 				}
-				if limit := len(enc.appendJSONText(nil, text)) + batchHeader + 4; got > limit {
+				if got > limit {
 					t.Fatalf("set %d lz4 %v, %d docs: %d bytes, text %d", set, lz, n, got, limit)
 				}
 			}

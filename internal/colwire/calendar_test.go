@@ -1,6 +1,7 @@
 package colwire
 
 import (
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"testing"
@@ -121,11 +122,22 @@ func TestLinearVectors(t *testing.T) {
 		}
 		return out
 	}
+	skewed := func(n int, start int64, most float64) []int64 {
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = start + int64(math.Exp(rng.Float64()*math.Log(most)))
+		}
+		return out
+	}
 	for _, tc := range []struct {
 		name string
 		vals []int64
 		most int
 	}{
+		{"skewed", skewed(4096, 7, 50_000), 4096*49/32 + 24},
+		{"skewed far", skewed(4095, -1<<62, 1<<39), 4096 * 27 / 8},
+		{"one large", append(make([]int64, 100), 1<<39), 60},
+		{"zeros and ones", append(line(200, 0, 0, 1, 2), 15), 140},
 		{"whole slope", line(4096, 1e12, 250, 1, 250), 4096 + 24},
 		{"fractional slope", line(4096, -5, 1000, 7, 100), 4096 + 24},
 		{"falling", line(4096, 1e9, -33, 2, 16), 4096*5/8 + 24},
