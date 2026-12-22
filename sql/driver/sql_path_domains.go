@@ -392,8 +392,12 @@ func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statem
 		}
 		defer c.db.mu.RUnlock()
 	}
-	if s.params != 0 && s.paramColumnTypes == nil {
-		s.paramColumnTypes = make([]sqlast.SQLType, s.params)
+	if len(s.paramColumnTypes) != s.params {
+		if cap(s.paramColumnTypes) < s.params {
+			s.paramColumnTypes = make([]sqlast.SQLType, s.params)
+		}
+		s.paramColumnTypes = s.paramColumnTypes[:s.params]
+		clear(s.paramColumnTypes)
 		for i, t := range declared {
 			if i < s.params {
 				s.paramColumnTypes[i] = DeclaredParameterSQLType(t)

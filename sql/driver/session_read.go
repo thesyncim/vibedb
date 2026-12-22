@@ -32,6 +32,7 @@ type readScratch struct {
 	tree     *sqlast.Statement
 	stmt     *stmt
 	kinds    []ParamKind
+	types    []sqlast.SQLType
 	checks   []rbacRequirement
 	deps     []physicalDependency
 	compiler query.ReadScratch
@@ -58,7 +59,7 @@ func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, erro
 		p = old
 		st := old.statement
 		reuse.parser, st.parser = st.parser, nil
-		reuse.tree, reuse.stmt, reuse.kinds = st.tree, st, st.paramKinds
+		reuse.tree, reuse.stmt, reuse.kinds, reuse.types = st.tree, st, st.paramKinds, st.paramColumnTypes
 		clear(st.rbacChecks)
 		reuse.checks = st.rbacChecks[:0]
 		clear(st.dependencies)
