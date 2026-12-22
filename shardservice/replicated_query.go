@@ -27,7 +27,6 @@ const (
 	MaxReplicatedSQLRequestBytes = 1 << 20
 	MaxReplicatedSQLResultBytes  = 4 << 20
 	replicatedSQLWorkingBytes    = 8 << 20
-	replicatedSQLMaxRows         = 100000
 
 	// A fenced SQL read can retain the query result, its owned wire cells, the
 	// inner SQL frame, and the outer RF3 frame while crossing its execution and
@@ -1354,6 +1353,16 @@ func replicatedSemanticSQLResultValid(response *ShardResponse) bool {
 		replicatedSQLResponseFits(response, MaxReplicatedSQLResultBytes)
 }
 
+// replicatedSQLResultRows returns the per-reply row ceiling requested by req,
+// or -1 when req omits MaxRows so ResultBytes and the node memory reservation
+// bound the reply instead of a fixed row count.
+func replicatedSQLResultRows(req *ShardRequest) int {
+	if req.MaxRows == 0 {
+		return -1
+	}
+	return int(min(req.MaxRows, uint64(maxRows)))
+}
+
 func executeFencedSQLBudget(ctx context.Context, source interface {
 	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
 }, cut *replicatedstate.DataReadCut, req *ShardRequest, budget replicatedSQLBudget, frame *replicatedSQLLease, semanticDirect bool) (res fencedSQLResult, err error) {
@@ -1380,10 +1389,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
 		return fencedSQLResult{encoded: encoded}, encErr
 	}
-	rows := replicatedSQLMaxRows
-	if req.MaxRows > 0 && req.MaxRows < uint64(rows) {
-		rows = int(req.MaxRows)
-	}
+	rows := replicatedSQLResultRows(req)
 	if req.MaxResultBytes > 0 && req.MaxResultBytes < uint64(maxBytes) {
 		maxBytes = int(req.MaxResultBytes)
 	}
@@ -1535,10 +1541,7 @@ func executeFencedSQLPointBudget(
 		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
 		return fencedSQLResult{encoded: encoded}, encErr
 	}
-	rows := replicatedSQLMaxRows
-	if req.MaxRows > 0 && req.MaxRows < uint64(rows) {
-		rows = int(req.MaxRows)
-	}
+	rows := replicatedSQLResultRows(req)
 	if req.MaxResultBytes > 0 && req.MaxResultBytes < uint64(maxBytes) {
 		maxBytes = int(req.MaxResultBytes)
 	}
