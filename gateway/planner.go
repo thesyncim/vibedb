@@ -95,6 +95,9 @@ type PreparedPlan struct {
 	// column index that supplies it; it is set only for a flat single-document
 	// INSERT.
 	writeKeyColumns []int
+	// missingKeyColumn is the key column a flat INSERT neither names nor
+	// has a default for. Every row it stores would have a NULL key.
+	missingKeyColumn string
 	// writeGlobalIndexes contains every maintained global-index incarnation:
 	// Building, CatchingUp, Ready, and Draining. Local indexes add no
 	// prepared-plan footprint.

@@ -370,7 +370,11 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 					needPointers = true
 					continue
 				}
-				plan.alwaysReason = "shard-key column " + col + " is not a top-level insert column"
+				if ins.Source == nil {
+					plan.missingKeyColumn = col
+				} else {
+					plan.alwaysReason = "shard-key column " + col + " is not a top-level insert column"
+				}
 				break
 			}
 			keyColumns[ordinal] = i
@@ -493,6 +497,11 @@ func (s *Snapshot) prepareGlobalIndexWrites(
 						// An auto-generated locator column (e.g. BIGSERIAL/SERIAL/
 						// IDENTITY PK) is populated during ApplyDefaultsWithIdentity
 						// and bound later in bindGlobalIndexInsertDocuments.
+						prepared.locatorColumns[i] = -1
+						continue
+					}
+					if plan.statement.Insert.Source == nil {
+						plan.missingKeyColumn = metadata.LocatorPaths[i]
 						prepared.locatorColumns[i] = -1
 						continue
 					}
@@ -1238,6 +1247,9 @@ func (p *PreparedPlan) bindInsertRowKeys(
 	ins := p.statement.Insert
 	if ins == nil {
 		return nil, nil, nil, errors.New("insert has no statement body")
+	}
+	if p.missingKeyColumn != "" {
+		return nil, nil, nil, rowkey.NotNull(p.missingKeyColumn, false)
 	}
 	var keys [][]distribution.Scalar
 	arity := len(p.writeKeyPointers)
