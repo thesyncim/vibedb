@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/shardservice"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func globalIndexCatalog(t testing.TB) (distribution.ClusterConfig, map[distribution.EndpointID]string) {
@@ -813,7 +814,7 @@ func TestMutationImageCaptureColumnsRequireExactSchema(t *testing.T) {
 	}
 }
 
-func TestComputedUpdateGlobalIndexCaptureOrdersUniqueSwapDeletesBeforePuts(t *testing.T) {
+func TestComputedUpdateGlobalIndexCaptureOrdersDeletesBeforePuts(t *testing.T) {
 	config, endpoints := globalIndexCatalog(t)
 	descriptor := testGlobalIndexDescriptor()
 	snapshot, err := NewSnapshotWithIndexes(
@@ -825,7 +826,7 @@ func TestComputedUpdateGlobalIndexCaptureOrdersUniqueSwapDeletesBeforePuts(t *te
 	const source = `
 		UPDATE messages
 		SET email = CASE
-			WHEN id = 'message-a' THEN 'old-b@example.com'
+			WHEN id = 'message-a' THEN 'new-a@example.com'
 			ELSE 'old-a@example.com'
 		END
 		WHERE tenant_id = ?`
@@ -843,7 +844,7 @@ func TestComputedUpdateGlobalIndexCaptureOrdersUniqueSwapDeletesBeforePuts(t *te
 		[]byte(`{"tenant_id":"tenant-7","id":"message-b","email":"old-b@example.com"}`),
 	}
 	newDocuments := [][]byte{
-		[]byte(`{"tenant_id":"tenant-7","id":"message-a","email":"old-b@example.com"}`),
+		[]byte(`{"tenant_id":"tenant-7","id":"message-a","email":"new-a@example.com"}`),
 		[]byte(`{"tenant_id":"tenant-7","id":"message-b","email":"old-a@example.com"}`),
 	}
 	rows := make([][]shardservice.Cell, len(oldDocuments))
@@ -864,6 +865,14 @@ func TestComputedUpdateGlobalIndexCaptureOrdersUniqueSwapDeletesBeforePuts(t *te
 			{Bytes: oldDocuments[i]},
 			{Bytes: newDocuments[i]},
 		}
+	}
+	// In the other order message-b takes a value message-a still holds.
+	refused, err := prepared.BindWrite([]any{[]byte("tenant-7")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.bindGlobalIndexCapture(refused, baseTarget, [][]shardservice.Cell{rows[1], rows[0]}); !errors.Is(err, driver.ErrUniqueConstraint) {
+		t.Fatalf("taking a held value = %v, want ErrUniqueConstraint", err)
 	}
 	if err := prepared.bindGlobalIndexCapture(bound, baseTarget, rows); err != nil {
 		t.Fatal(err)

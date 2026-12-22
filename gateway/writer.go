@@ -895,6 +895,43 @@ type capturedPrimaryExpectation struct {
 	postimageDigest [sha256.Size]byte
 }
 
+// capturedUniqueClaims refuses a captured statement in which a row takes a
+// unique value that another of its rows still holds at that point, as
+// PostgreSQL's row-by-row check does. The index participants see only the
+// statement's final entries, where such a swap looks legal.
+type capturedUniqueClaims struct {
+	table string
+	rows  int
+	taken map[string]struct{} // index name, NUL, entry key
+}
+
+func (c *capturedUniqueClaims) take(index *preparedGlobalIndex, entry []byte) error {
+	if c.rows < 2 || index.program.metadata.Flags&IndexUnique == 0 {
+		return nil
+	}
+	key := index.program.metadata.Name + "\x00" + string(entry)
+	if _, held := c.taken[key]; held {
+		return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
+	}
+	if c.taken == nil {
+		c.taken = make(map[string]struct{}, c.rows)
+	}
+	c.taken[key] = struct{}{}
+	return nil
+}
+
+// free reports a row giving up entry. Had an earlier row taken it, that row
+// took a value this one still held.
+func (c *capturedUniqueClaims) free(index *preparedGlobalIndex, entry []byte) error {
+	if len(c.taken) == 0 || index.program.metadata.Flags&IndexUnique == 0 {
+		return nil
+	}
+	if _, held := c.taken[index.program.metadata.Name+"\x00"+string(entry)]; held {
+		return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
+	}
+	return nil
+}
+
 // bindGlobalIndexCapture converts one base-shard before/post-image capture into
 // a compact compare-and-maintain transaction. Documents are consumed
 // immediately by the compiled vibejson programs; only native primary keys and
@@ -930,6 +967,7 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 		[]boundGlobalIndexMutation, 0, len(rows)*len(p.writeGlobalIndexes)*2,
 	)
 	var oldWorkspace, newWorkspace GlobalIndexWorkspace
+	claims := capturedUniqueClaims{table: p.table, rows: len(rows)}
 	for rowOrdinal := range rows {
 		row := rows[rowOrdinal]
 		if len(row) != 3 || row[0].Null || len(row[0].Bytes) == 0 {
@@ -1011,6 +1049,9 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 					!bytes.Equal(newRoute.BasePrimaryKey, row[0].Bytes) {
 					return &CatalogError{Reason: "global index inserted locator does not identify the base row"}
 				}
+				if err := claims.take(prepared, newRoute.EntryKey); err != nil {
+					return err
+				}
 				bound.appendGlobalIndexRoute(
 					prepared, newRoute,
 					shardservice.MutationGlobalIndexPut,
@@ -1048,6 +1089,9 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 				continue
 			}
 			if !oldPresent && newPresent {
+				if err := claims.take(prepared, newRoute.EntryKey); err != nil {
+					return err
+				}
 				bound.appendGlobalIndexRoute(
 					prepared, newRoute,
 					shardservice.MutationGlobalIndexPut,
@@ -1055,6 +1099,9 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 				continue
 			}
 			if oldPresent && !newPresent {
+				if err := claims.free(prepared, oldRoute.EntryKey); err != nil {
+					return err
+				}
 				bound.appendGlobalIndexRoute(
 					prepared, oldRoute,
 					shardservice.MutationGlobalIndexDelete,
@@ -1064,6 +1111,14 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 			if bytes.Equal(oldRoute.EntryKey, newRoute.EntryKey) &&
 				bytes.Equal(oldRoute.LocatorValue, newRoute.LocatorValue) {
 				continue
+			}
+			if !bytes.Equal(oldRoute.EntryKey, newRoute.EntryKey) {
+				if err := claims.free(prepared, oldRoute.EntryKey); err != nil {
+					return err
+				}
+				if err := claims.take(prepared, newRoute.EntryKey); err != nil {
+					return err
+				}
 			}
 			bound.appendGlobalIndexRoute(
 				prepared, oldRoute,

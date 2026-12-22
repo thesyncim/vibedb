@@ -299,12 +299,12 @@ func (s *DistributedTxSession) stageGlobalIndexUpdates(
 	return g.claim(ctx, s)
 }
 
-// globalIndexUpdates maintains a statement's global index entries in two
-// phases: release deletes each changed or nulled old entry as its row is
-// updated, and claim checks uniqueness and writes every new entry once all
-// rows are updated. Releasing every old entry first lets one statement swap
-// unique values between rows, as in PostgreSQL. Between the phases it holds
-// only the pending new entries, never row images.
+// globalIndexUpdates maintains global index entries in two phases: release
+// deletes each changed or nulled old entry, and claim checks uniqueness and
+// writes the new entries. UPDATE runs both for each row in key order, as
+// PostgreSQL does, so a row cannot take a value a later row still holds.
+// Referential actions and MERGE claim once their rows are all released.
+// Between the phases it holds only the pending new entries, never row images.
 type globalIndexUpdates struct {
 	table    string
 	programs []GlobalIndexProgram
@@ -372,6 +372,8 @@ func (g *globalIndexUpdates) claim(ctx context.Context, s *DistributedTxSession)
 			return wrapDistributedTxError(pErr)
 		}
 	}
+	clear(g.puts)
+	g.puts = g.puts[:0]
 	return nil
 }
 

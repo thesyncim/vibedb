@@ -298,6 +298,33 @@ var engineParityScenarios = []engineParityScenario{
 		},
 	},
 	{
+		name: "update_order",
+		schema: []string{
+			`CREATE TABLE {p}slots (id TEXT PRIMARY KEY, v INTEGER UNIQUE, n INTEGER CHECK (n < 100))`,
+		},
+		script: engineParityUpdateOrderScript,
+		known: map[string]string{
+			"err-duplicate-then-check":    "file and memory check every row's rules before the first unique value",
+			"err-tx-duplicate-then-check": "file and memory check every row's rules before the first unique value",
+		},
+		postgres: map[string]string{
+			"err-swap":                    "23505",
+			"err-shift-up":                "23505",
+			"shift-down":                  `"a",0;"b",1;"c",2;"d",3;"e",4;"f",5`,
+			"err-upsert-swap":             "23505",
+			"err-same-value":              "23505",
+			"err-duplicate-then-check":    "23505",
+			"err-check-then-duplicate":    "23514",
+			"state":                       `"a",0,1;"b",1,2;"c",2,3;"d",3,4;"e",4,5;"f",5,6`,
+			"tx-shift-down":               `"a",-1;"b",0;"c",1;"d",2;"e",3;"f",4`,
+			"err-tx-shift-up":             "23505",
+			"err-tx-duplicate-then-check": "23505",
+			"tx-hand-down":                `"ax",-2;"bx",-1;"cx",0;"dx",1;"ex",2;"fx",3`,
+			"moved-state":                 `"ax",-2,1;"bx",-1,2;"cx",0,3;"dx",1,4;"ex",2,5;"fx",3,6`,
+			"delete-order":                `"cx";"dx";"ex";"fx"`,
+		},
+	},
+	{
 		name: "rowrules",
 		schema: []string{
 			`CREATE TABLE {p}rules (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 0), n INTEGER NOT NULL DEFAULT 1)`,
@@ -330,6 +357,33 @@ var engineParityScenarios = []engineParityScenario{
 			"trigger-state":            "1,6;2,8",
 		},
 	},
+}
+
+// engineParityUpdateOrderScript changes rows whose order decides the result:
+// each row gives up its unique values and takes its new ones in turn, in
+// primary-key order on every engine.
+var engineParityUpdateOrderScript = []engineParityStatement{
+	{"seed", `INSERT INTO {p}slots (id, v, n) VALUES ('c', 3, 3), ('a', 1, 1), ('b', 2, 2), ('d', 4, 4), ('e', 5, 5), ('f', 6, 6)`},
+	{"err-swap", `UPDATE {p}slots SET v = CASE id WHEN 'a' THEN 2 ELSE 1 END WHERE id IN ('a', 'b')`},
+	{"err-shift-up", `UPDATE {p}slots SET v = v + 1`},
+	{"shift-down", `UPDATE {p}slots SET v = v - 1 RETURNING id, v`},
+	{"err-same-value", `UPDATE {p}slots SET v = 50 WHERE id IN ('a', 'f')`},
+	{"err-duplicate-then-check", `UPDATE {p}slots SET v = CASE id WHEN 'a' THEN 5 ELSE v END, n = CASE id WHEN 'e' THEN 200 ELSE n END`},
+	{"err-check-then-duplicate", `UPDATE {p}slots SET v = CASE id WHEN 'e' THEN 0 ELSE v END, n = CASE id WHEN 'a' THEN 200 ELSE n END`},
+	{"state", `SELECT id, v, n FROM {p}slots ORDER BY id`},
+	{"tx-begin", `BEGIN`},
+	{"tx-shift-down", `UPDATE {p}slots SET v = v - 1 RETURNING id, v`},
+	{"tx-savepoint", `SAVEPOINT s`},
+	{"err-tx-shift-up", `UPDATE {p}slots SET v = v + 1`},
+	{"tx-rollback-to", `ROLLBACK TO SAVEPOINT s`},
+	{"err-tx-duplicate-then-check", `UPDATE {p}slots SET v = CASE id WHEN 'a' THEN 4 ELSE v END, n = CASE id WHEN 'e' THEN 200 ELSE n END`},
+	{"tx-rollback-again", `ROLLBACK TO SAVEPOINT s`},
+	{"tx-hand-down", `UPDATE {p}slots SET id = id || 'x', v = v - 1 RETURNING id, v`},
+	{"tx-commit", `COMMIT`},
+	{"moved-state", `SELECT id, v, n FROM {p}slots ORDER BY id`},
+	{"delete-order", `DELETE FROM {p}slots WHERE n > 2 RETURNING id`},
+	// Last, because an engine that accepts it leaves other rows behind.
+	{"err-upsert-swap", `INSERT INTO {p}slots (id, v) VALUES ('ax', -1), ('bx', -2) ON CONFLICT (id) DO UPDATE SET v = excluded.v`},
 }
 
 // engineParityRowRuleScript checks the order an INSERT applies its row
@@ -568,7 +622,7 @@ var engineParityConstraintScript = []engineParityStatement{
 	{"update-unreferenced-key-state", `SELECT id FROM {p}items WHERE grp = 'z'`},
 	{"err-pk-move-duplicate", `UPDATE {p}items SET id = '{K1}' WHERE id = 'free-2'`},
 	{"pk-move-swap-seed", `INSERT INTO {p}items (id, grp, qty) VALUES ('free-3', 'z', 9)`},
-	{"pk-move-swap", `UPDATE {p}items SET id = CASE id WHEN 'free-2' THEN 'free-3' ELSE 'free-2' END WHERE grp = 'z'`},
+	{"err-pk-move-swap", `UPDATE {p}items SET id = CASE id WHEN 'free-2' THEN 'free-3' ELSE 'free-2' END WHERE grp = 'z'`},
 	{"pk-move-shift", `UPDATE {p}items SET id = id || '-x' WHERE grp = 'z' RETURNING id`},
 	{"pk-move-swap-state", `SELECT id, qty FROM {p}items WHERE grp = 'z'`},
 	{"pk-move-cleanup", `DELETE FROM {p}items WHERE grp = 'z'`},
@@ -719,9 +773,12 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 			}
 		}
 		_, known := scenario.known[statement.name]
-		if want, pinned := scenario.postgres[statement.name]; pinned && !known {
+		// Engines may agree on an answer that PostgreSQL does not give.
+		fixed := same
+		if want, pinned := scenario.postgres[statement.name]; pinned {
+			fixed = same && results[0].outcome() == want
 			for i, engine := range engines {
-				if got := results[i].outcome(); got != want {
+				if got := results[i].outcome(); got != want && !known {
 					t.Errorf("%s: %s answers %q, PostgreSQL %q\n  sql: %s\n  %s", statement.name, engine.name, got, want, sqlText, results[i])
 				}
 			}
@@ -734,7 +791,7 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 				fmt.Fprintf(&b, "\n  %-7s %s", engine.name, results[i])
 			}
 			diverged = append(diverged, b.String())
-		case same && known:
+		case fixed && known:
 			converged = append(converged, statement.name)
 		}
 	}

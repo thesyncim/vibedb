@@ -117,7 +117,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
 	result, err := p.execAutoCommitWrite(ctx, args)
-	if s.backend != nil && s.backend.DistributedTxn != nil && (p.autocommitNeedsTransaction(err) || p.insertRefusedUnexplained(err)) {
+	if s.backend != nil && s.backend.DistributedTxn != nil && (p.autocommitNeedsTransaction(err) || p.refusedUnexplained(err)) {
 		return p.execDistributedWrite(ctx, args, image)
 	}
 	return writeCompletion(result, err)
@@ -125,16 +125,18 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 
 // autocommitNeedsTransaction reports a one-request refusal that proves nothing
 // was staged and that the statement's own transaction does not share: its size,
-// or an UPDATE or DELETE shape the request planner does not cover.
+// an UPDATE or DELETE shape the request planner does not cover, or an UPDATE
+// in which one row takes a unique value that another gives up.
 func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
 	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
-		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported)
+		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported) ||
+		p.kind == sqlast.KindUpdate && errors.Is(err, ErrReplicatedSQLTransactionDuplicate)
 }
 
-// insertRefusedUnexplained reports an INSERT a shard refused for its data,
+// refusedUnexplained reports an INSERT or UPDATE a shard refused for its data,
 // where the refusal does not say what PostgreSQL would. It names no column
 // or CHECK, and with several bad rows the shards, not the row order, decide
 // which one it reports. Nothing was stored, so running the statement again
@@ -147,9 +149,9 @@ func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 // there the refusal stands as well.
 //
 // The rerun goes away once the shard returns the row and rule it refused.
-func (p *postgresWriteStatement) insertRefusedUnexplained(err error) bool {
+func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
 	var refusal *ReplicatedDataRefusalError
-	if p.kind != sqlast.KindInsert || !errors.As(err, &refusal) || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+	if p.kind != sqlast.KindInsert && p.kind != sqlast.KindUpdate || !errors.As(err, &refusal) || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
 	switch refusal.Code {

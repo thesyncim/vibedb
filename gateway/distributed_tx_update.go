@@ -3,8 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"strconv"
-	"strings"
+	"slices"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -15,6 +14,9 @@ import (
 	jsondoc "github.com/thesyncim/vibejson/document"
 )
 
+// distributedCandidateRow is a row a statement selected. Its stored key is
+// the table's prefix and the primary key's ordered tuple, so stored keys of
+// one table sort in primary-key order.
 type distributedCandidateRow struct {
 	groupID uint64
 	key     []byte
@@ -46,9 +48,10 @@ func (s *DistributedTxSession) execUpdateRows(
 		return driver.Result{}, nil, err
 	}
 
-	// Rows are staged as they are read. Work that must see the whole
-	// statement (global index claims, foreign keys, AFTER ROW triggers,
-	// RETURNING) keeps only what it needs, and only when the table has it.
+	// Rows change in primary-key order when the order can be told: shards are
+	// read side by side, so those rows wait in pending. Any other row is
+	// staged as it is read. Foreign keys, AFTER ROW triggers and RETURNING
+	// keep only what they need, and only when the table has them.
 	var (
 		affected          int64
 		returningDocs     [][]byte
@@ -59,7 +62,10 @@ func (s *DistributedTxSession) execUpdateRows(
 		rowActions        = constraints.HasRowActions()
 		wantReturning     = parsed.ReturnsRows()
 		gidx              = globalIndexUpdates{table: table, programs: globalIndexes}
-		moves             []distributedRowMove
+		pending           []distributedRowUpdate
+		selected          = len(update.OrderBy) != 0 || update.Limit != nil
+		ordered           = len(globalIndexes) > 0 || rowActions || wantReturning ||
+			constraints.HasGenerated() || assignsColumn(update.Assignments, pkCols)
 	)
 	account := func(row distributedCandidateRow, newDoc []byte) {
 		if hasOutgoingFKs {
@@ -74,11 +80,6 @@ func (s *DistributedTxSession) execUpdateRows(
 		affected++
 	}
 	stage := func(row distributedCandidateRow, newDoc []byte) error {
-		if len(globalIndexes) > 0 {
-			if err := gidx.release(ctx, s, row.doc, newDoc); err != nil {
-				return err
-			}
-		}
 		if err := s.putRow(ctx, constraints, row.groupID, row.key, newDoc); err != nil {
 			return wrapDistributedTxError(err)
 		}
@@ -86,18 +87,20 @@ func (s *DistributedTxSession) execUpdateRows(
 		return nil
 	}
 
+	// refused is the error of the first row that broke a rule. The rows before
+	// it are written first, so a duplicate among them is reported instead.
+	var refused error
+
 	isJoinUpdate := update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
 	if isJoinUpdate && len(update.Assignments) > 0 {
-		stagedUpdates, err := s.evalDistributedUpdateFromJoin(
+		pending, err = s.evalDistributedUpdateFromJoin(
 			ctx, snap, table, pkPointers, maxDocBytes, update, text, args, constraints,
 		)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		for _, u := range stagedUpdates {
-			if err := stage(u.row, u.newDoc); err != nil {
-				return driver.Result{}, nil, err
-			}
+		if !selected {
+			slices.SortFunc(pending, func(a, b distributedRowUpdate) int { return bytes.Compare(a.row.key, b.row.key) })
 		}
 	} else {
 		dml, prepErr := query.PrepareParsedDML(text, parsed)
@@ -161,14 +164,16 @@ func (s *DistributedTxSession) execUpdateRows(
 					// A whole-document replacement names no key column.
 					return driver.ErrUpdatePrimaryKey
 				}
-				// A primary-key change moves the row, possibly to another
-				// shard. Moves are applied after the scan so the scan never
-				// sees a row it already moved.
-				// The scan lends row's buffers only for this call.
-				row.doc, row.key, row.pk = bytes.Clone(row.doc), bytes.Clone(row.key), strings.Clone(row.pk)
-				moves = append(moves, distributedRowMove{
-					row: row, newDoc: newDoc, newOrderedKey: newOrderedKey,
-				})
+			}
+			if ordered || newPK != row.pk {
+				if newPK == row.pk {
+					newOrderedKey = nil
+				}
+				if !ordered {
+					// An assignment above the key's own path moved the row.
+					row = row.clone()
+				}
+				pending = append(pending, distributedRowUpdate{row: row, newDoc: newDoc, newOrderedKey: newOrderedKey})
 				return nil
 			}
 			return stage(row, newDoc)
@@ -182,11 +187,7 @@ func (s *DistributedTxSession) execUpdateRows(
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
-			for _, row := range matched {
-				if err := apply(row); err != nil {
-					return driver.Result{}, nil, err
-				}
-			}
+			refused = applyInKeyOrder(matched, selected, apply)
 		} else {
 			// The filter runs on its own prepared statement: a Filter
 			// belongs to the DMLStatement that made it, and dml evaluates
@@ -196,27 +197,32 @@ func (s *DistributedTxSession) execUpdateRows(
 				return driver.Result{}, nil, prepErr
 			}
 			defer filterDML.Release()
-			if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, update.Filter, filterDML, args, apply); err != nil {
+			visit := apply
+			var matched []distributedCandidateRow
+			if ordered {
+				visit = func(row distributedCandidateRow) error {
+					matched = append(matched, row.clone())
+					return nil
+				}
+			}
+			if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, update.Filter, filterDML, args, visit); err != nil {
 				return driver.Result{}, nil, err
 			}
+			refused = applyInKeyOrder(matched, false, apply)
 		}
 	}
 
-	if len(moves) > 0 {
-		if err := s.applyRowMoves(ctx, snap, table, moves, len(globalIndexes) > 0, &gidx); err != nil {
-			return driver.Result{}, nil, err
-		}
-		for i := range moves {
-			account(moves[i].row, moves[i].newDoc)
-		}
+	if err := s.stageRowUpdates(ctx, snap, table, constraints, pending, &gidx); err != nil {
+		return driver.Result{}, nil, err
+	}
+	if refused != nil {
+		return driver.Result{}, nil, refused
+	}
+	for i := range pending {
+		account(pending[i].row, pending[i].newDoc)
 	}
 	if affected == 0 {
 		return driver.Result{}, nil, nil
-	}
-	if len(globalIndexes) > 0 {
-		if err := gidx.claim(ctx, s); err != nil {
-			return driver.Result{}, nil, err
-		}
 	}
 	if len(updatedDocs) > 0 {
 		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, updatedDocs); err != nil {
@@ -236,6 +242,27 @@ func (s *DistributedTxSession) execUpdateRows(
 		}
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
+}
+
+// assignsColumn reports whether an UPDATE sets one of columns.
+func assignsColumn(assignments []sqlast.UpdateAssignment, columns []string) bool {
+	return slices.ContainsFunc(assignments, func(a sqlast.UpdateAssignment) bool {
+		return slices.Contains(columns, a.Column)
+	})
+}
+
+// applyInKeyOrder calls apply for each row in primary-key order, or in the
+// order given when the statement's own ORDER BY chose it.
+func applyInKeyOrder(rows []distributedCandidateRow, given bool, apply func(distributedCandidateRow) error) error {
+	if !given {
+		slices.SortFunc(rows, func(a, b distributedCandidateRow) int { return bytes.Compare(a.key, b.key) })
+	}
+	for i := range rows {
+		if err := apply(rows[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // filterDistributedCandidates returns the candidates an UPDATE or DELETE
@@ -333,8 +360,10 @@ func selectDistributedCandidates(
 	return matched, nil
 }
 
-// distributedRowMove is an UPDATE whose new image has a different primary key.
-type distributedRowMove struct {
+// distributedRowUpdate is one row an UPDATE changes. newOrderedKey is set
+// when the row's primary key changes, which moves it, possibly to another
+// shard.
+type distributedRowUpdate struct {
 	row           distributedCandidateRow
 	newDoc        []byte
 	newOrderedKey []byte
@@ -342,77 +371,87 @@ type distributedRowMove struct {
 	newKey        []byte
 }
 
-// applyRowMoves stages primary-key changes in scan order, like the local
-// engine and PostgreSQL's immediate primary-key check: each move deletes its
-// old key and claims its new one, and a new key that is still live at that
-// point is a duplicate. Existence is read once per destination group before
-// any move; the statement's own moves are tracked locally.
-func (s *DistributedTxSession) applyRowMoves(
+// stageRowUpdates stages updates in order. Like PostgreSQL's immediate
+// checks, each row gives up its key and its unique values and then needs its
+// new ones to be free at that moment. Whether a moved row's new key exists is
+// read once per destination group before any row; the statement's own moves
+// are tracked here.
+func (s *DistributedTxSession) stageRowUpdates(
 	ctx context.Context,
 	snap *Snapshot,
 	table string,
-	moves []distributedRowMove,
-	globalIndexes bool,
+	constraints *driver.ClusterTableConstraints,
+	updates []distributedRowUpdate,
 	gidx *globalIndexUpdates,
 ) error {
-	byGroup := make(map[uint64][]int, 4)
-	for i := range moves {
-		mv := &moves[i]
-		groupID, _, err := s.routeTableKey(snap, table, mv.newOrderedKey)
-		if err != nil {
-			return err
-		}
-		key, _, err := encodeTableDistributedKey(table, mv.newOrderedKey)
-		if err != nil {
-			return err
-		}
-		mv.newGroupID, mv.newKey = groupID, key
-		byGroup[groupID] = append(byGroup[groupID], i)
+	taken, err := s.readMovedKeys(ctx, snap, table, updates)
+	if err != nil {
+		return err
 	}
-	existedBefore := make([]bool, len(moves))
-	keys := make([][]byte, 0, len(moves))
-	for groupID, idxs := range byGroup {
-		keys = keys[:0]
-		for _, i := range idxs {
-			keys = append(keys, moves[i].newKey)
+	for i := range updates {
+		u := &updates[i]
+		groupID, key := u.row.groupID, u.row.key
+		if u.newOrderedKey != nil {
+			taken[string(key)] = false
+			groupID, key = u.newGroupID, u.newKey
+			if taken[string(key)] {
+				return driver.ErrDuplicatePrimaryKey
+			}
+			taken[string(key)] = true
+			if err := s.txn.Delete(ctx, u.row.groupID, u.row.key); err != nil {
+				return wrapDistributedTxError(err)
+			}
 		}
-		_, found, err := s.txn.ReadBatch(ctx, groupID, keys)
-		if err != nil {
-			return wrapDistributedTxError(err)
-		}
-		for j, i := range idxs {
-			existedBefore[i] = found[j]
-		}
-	}
-	rowID := func(groupID uint64, key []byte) string {
-		return strconv.FormatUint(groupID, 16) + "\x00" + string(key)
-	}
-	live := make(map[string]bool, 2*len(moves))
-	for i := range moves {
-		mv := &moves[i]
-		live[rowID(mv.row.groupID, mv.row.key)] = false
-		newID := rowID(mv.newGroupID, mv.newKey)
-		exists, tracked := live[newID]
-		if !tracked {
-			exists = existedBefore[i]
-		}
-		if exists {
-			return driver.ErrDuplicatePrimaryKey
-		}
-		live[newID] = true
-		if globalIndexes {
-			if err := gidx.release(ctx, s, mv.row.doc, mv.newDoc); err != nil {
+		if len(gidx.programs) > 0 {
+			if err := gidx.release(ctx, s, u.row.doc, u.newDoc); err != nil {
+				return err
+			}
+			if err := gidx.claim(ctx, s); err != nil {
 				return err
 			}
 		}
-		if err := s.txn.Delete(ctx, mv.row.groupID, mv.row.key); err != nil {
-			return wrapDistributedTxError(err)
-		}
-		if err := s.putRow(ctx, snap.declaredTableConstraints(table), mv.newGroupID, mv.newKey, mv.newDoc); err != nil {
+		if err := s.putRow(ctx, constraints, groupID, key, u.newDoc); err != nil {
 			return wrapDistributedTxError(err)
 		}
 	}
 	return nil
+}
+
+// readMovedKeys routes every moved row and reports which of their new keys
+// the table holds before the statement, with one read per destination group.
+func (s *DistributedTxSession) readMovedKeys(ctx context.Context, snap *Snapshot, table string, updates []distributedRowUpdate) (map[string]bool, error) {
+	var byGroup map[uint64][][]byte
+	for i := range updates {
+		u := &updates[i]
+		if u.newOrderedKey == nil {
+			continue
+		}
+		var err error
+		if u.newGroupID, _, err = s.routeTableKey(snap, table, u.newOrderedKey); err != nil {
+			return nil, err
+		}
+		if u.newKey, _, err = encodeTableDistributedKey(table, u.newOrderedKey); err != nil {
+			return nil, err
+		}
+		if byGroup == nil {
+			byGroup = make(map[uint64][][]byte, 4)
+		}
+		byGroup[u.newGroupID] = append(byGroup[u.newGroupID], u.newKey)
+	}
+	if byGroup == nil {
+		return nil, nil
+	}
+	taken := make(map[string]bool)
+	for groupID, keys := range byGroup {
+		_, found, err := s.txn.ReadBatch(ctx, groupID, keys)
+		if err != nil {
+			return nil, wrapDistributedTxError(err)
+		}
+		for i, key := range keys {
+			taken[string(key)] = found[i]
+		}
+	}
+	return taken, nil
 }
 
 // mutationNeedsSelect reports whether an UPDATE or DELETE chooses its rows by
@@ -548,7 +587,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 	text string,
 	args []any,
 	constraints *driver.ClusterTableConstraints,
-) ([]stagedRowUpdate, error) {
+) ([]distributedRowUpdate, error) {
 	proj := s.buildMutationTargetSelect(table, update.Pos, update.Filter, update.OrderBy, update.Limit, update.Assignments, len(args))
 	compiled, err := query.PrepareParsedStatement(text, &proj)
 	if err != nil {
@@ -568,7 +607,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 
 	seen := make(map[string]struct{})
 	patches := make([]interactiveJSONPatch, len(update.Assignments))
-	var staged []stagedRowUpdate
+	var staged []distributedRowUpdate
 	for cursor.Next() {
 		oldDoc := bytes.Clone(cursor.Cell(0).Payload())
 		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(oldDoc, pkPointers)
@@ -630,12 +669,12 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			}
 			newDoc = rewritten
 		}
-		_, newPK, newPKErr := extractDistributedPrimaryKey(newDoc, pkPointers)
+		newOrderedKey, newPK, newPKErr := extractDistributedPrimaryKey(newDoc, pkPointers)
 		if newPKErr != nil {
 			return nil, newPKErr
 		}
-		if newPK != pkKey {
-			return nil, driver.ErrUpdatePrimaryKey
+		if newPK == pkKey {
+			newOrderedKey = nil
 		}
 		if constraints.HasSchema() {
 			if schemaErr := constraints.ValidateSchema(newDoc, maxDocBytes); schemaErr != nil {
@@ -655,14 +694,15 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		if keyErr != nil {
 			return nil, keyErr
 		}
-		staged = append(staged, stagedRowUpdate{
+		staged = append(staged, distributedRowUpdate{
 			row: distributedCandidateRow{
 				groupID: groupID,
 				key:     distKey,
 				pk:      pkKey,
 				doc:     oldDoc,
 			},
-			newDoc: newDoc,
+			newDoc:        newDoc,
+			newOrderedKey: newOrderedKey,
 		})
 	}
 	return staged, nil
