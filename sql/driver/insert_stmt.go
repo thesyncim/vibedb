@@ -150,7 +150,7 @@ func (d *insertedTriggers) Done(ctx context.Context) error { return d.fireAfter(
 type returningRows struct {
 	conn      *conn
 	statement *query.Statement
-	cursor    *query.Cursor
+	cursor    query.Cursor
 	started   bool
 }
 
@@ -176,7 +176,7 @@ func (r *returningRows) Done(context.Context) error {
 	r.start()
 	cursor, err := r.statement.RunInto(&r.conn.exec, query.FromSegment(&r.conn.pointDocs), nil)
 	if err == nil {
-		*r.cursor = cursor
+		r.cursor = cursor
 	}
 	return err
 }
@@ -227,13 +227,16 @@ func (t *tx) insertValues(ctx context.Context, m *txStatement, args []any, retur
 		*last = append(*last, &w.triggers)
 	}
 	if returning != nil {
-		w.returning = returningRows{conn: c, statement: returning, cursor: returned}
+		w.returning = returningRows{conn: c, statement: returning}
 		*last = append(*last, &w.returning)
 	}
 	access := state.accessFor(t)
 	rows, err := w.write.Run(ctx, w, dml.Target{Txn: (*txAccess)(t), Writer: access, Rules: w, After: w.after})
 	if err != nil {
 		return nil, err
+	}
+	if returning != nil {
+		*returned = w.returning.cursor
 	}
 	return result{affected: rows}, nil
 }
