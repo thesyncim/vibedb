@@ -300,14 +300,14 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		if len(tables) == 1 && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
 			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
-			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
-				groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
+			if orderedKey, ok := exactPrimaryKeyFromExpr(tree.Where, pkCols, args); ok {
+				groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
 				touchedGroups[groupID] = struct{}{}
 				pointLookup = true
-				key, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+				key, pkKey, keyErr := encodeTableDistributedKey(table, orderedKey)
 				if keyErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, keyErr
 				}
@@ -399,7 +399,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					// NULL-padded side of an OUTER JOIN has no base row to lock.
 					continue
 				}
-				scalars, orderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(doc, lr.pkPointers)
+				orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(doc, lr.pkPointers)
 				if pkErr != nil {
 					return nil, pkErr
 				}
@@ -413,12 +413,12 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					preDoc = row.doc
 				} else {
 					var routeErr error
-					groupID, _, routeErr = s.routeTableTuple(snap, lr.tableName, scalars)
+					groupID, _, routeErr = s.routeTableKey(snap, lr.tableName, orderedKey)
 					if routeErr != nil {
 						return nil, routeErr
 					}
 					var keyErr error
-					key, _, keyErr = encodeTableDistributedKey(lr.tableName, scalars, orderedKey)
+					key, _, keyErr = encodeTableDistributedKey(lr.tableName, orderedKey)
 					if keyErr != nil {
 						return nil, keyErr
 					}

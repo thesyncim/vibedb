@@ -452,7 +452,7 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 	var rows []distributedCandidateRow
 	for cursor.Next() {
 		doc := bytes.Clone(cursor.Cell(0).Payload())
-		scalars, orderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
+		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(doc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
@@ -460,11 +460,11 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 			continue
 		}
 		seen[pkKey] = struct{}{}
-		groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
+		groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
 		if routeErr != nil {
 			return nil, routeErr
 		}
-		distKey, _, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+		distKey, _, keyErr := encodeTableDistributedKey(table, orderedKey)
 		if keyErr != nil {
 			return nil, keyErr
 		}
@@ -515,7 +515,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 	var staged []stagedRowUpdate
 	for cursor.Next() {
 		oldDoc := bytes.Clone(cursor.Cell(0).Payload())
-		scalars, orderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(oldDoc, pkPointers)
+		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(oldDoc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
@@ -574,7 +574,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			}
 			newDoc = rewritten
 		}
-		_, _, newPK, newPKErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
+		_, newPK, newPKErr := extractDistributedPrimaryKey(newDoc, pkPointers)
 		if newPKErr != nil {
 			return nil, newPKErr
 		}
@@ -591,11 +591,11 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 				return nil, checkErr
 			}
 		}
-		groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
+		groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
 		if routeErr != nil {
 			return nil, routeErr
 		}
-		distKey, _, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+		distKey, _, keyErr := encodeTableDistributedKey(table, orderedKey)
 		if keyErr != nil {
 			return nil, keyErr
 		}

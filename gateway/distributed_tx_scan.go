@@ -179,12 +179,12 @@ func (s *DistributedTxSession) forEachDMLTarget(
 	}
 
 	if where != nil && !exprHasSubquery(where.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
-		if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(where.Where, pkCols, args); ok {
-			groupID, _, err := s.routeTableTuple(snap, table, scalars)
+		if orderedKey, ok := exactPrimaryKeyFromExpr(where.Where, pkCols, args); ok {
+			groupID, _, err := s.routeTableKey(snap, table, orderedKey)
 			if err != nil {
 				return err
 			}
-			rowKey, _, err := encodeTableDistributedKey(table, scalars, orderedKey)
+			rowKey, _, err := encodeTableDistributedKey(table, orderedKey)
 			if err != nil {
 				return err
 			}

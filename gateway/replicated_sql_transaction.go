@@ -24,7 +24,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -751,13 +750,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 						}
 					}
 					if len(bound.rowKeys[row]) != len(tableProfile.PrimaryKeys) {
-						pointers, ptrErr := ensureReplicatedKeyPointers(bound, tableProfile.PrimaryKeys)
-						if ptrErr != nil {
-							return nil, true, ptrErr
-						}
-						ws := acquireReplicatedSQLDocumentWorkspace()
-						tuple, tupleErr := replicatedSQLDocumentPrimaryTupleOwned(document, pointers, ws)
-						releaseReplicatedSQLDocumentWorkspace(ws)
+						tuple, tupleErr := replicatedSQLDocumentPrimaryTuple(document, tableProfile.PrimaryKeys)
 						if tupleErr != nil {
 							return nil, true, tupleErr
 						}
@@ -876,7 +869,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		if statement.distributedScan {
 			scanBytes, scanErr := executor.scanReplicatedSQLStatement(
 				ctx, snapshot, data, queries[statementIndex], statement,
-				profile, remainingMutations, remainingBytes, documentWorkspace,
+				profile, remainingMutations, remainingBytes,
 			)
 			if scanErr != nil {
 				return nil, true, scanErr
@@ -886,7 +879,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		} else if statement.insertSelect {
 			matBytes, matErr := executor.materializeReplicatedInsertSelect(
 				ctx, snapshot, data, queries[statementIndex], statement,
-				profile, remainingMutations, remainingBytes, documentWorkspace,
+				profile, remainingMutations, remainingBytes,
 			)
 			if matErr != nil {
 				return nil, true, matErr
@@ -1000,18 +993,8 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
 			if kind == replication.MutationPutPresent && len(document) != 0 {
-				replacement, replacementErr := replicatedSQLDocumentPrimaryTuple(
-					document, statement.bound.keyPointers, documentWorkspace,
-				)
-				if replacementErr != nil {
-					return nil, true, replacementErr
-				}
-				var replacementKey [replication.MaxMutationKeyBytes]byte
-				encodedReplacement, replacementOK := appendReplicatedSQLTupleKey(
-					replacementKey[:0], replacement.slice(),
-				)
-				if !replacementOK || !bytes.Equal(key, encodedReplacement) {
-					return nil, true, ErrWriteShardKeyMove
+				if keyErr := checkReplicatedSQLDocumentKey(document, statement.profile.PrimaryKeys, key); keyErr != nil {
+					return nil, true, keyErr
 				}
 			}
 			if len(document) > int(statement.profile.MaxDocumentBytes) {
@@ -1212,20 +1195,8 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 								ExpectedValueDigest: replication.Digest(sha256.Sum256(oldDocument)),
 							}
 						} else {
-							pointers, ptrErr := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKeys)
-							if ptrErr != nil {
-								return nil, true, ptrErr
-							}
-							replacement, replacementErr := replicatedSQLDocumentPrimaryTuple(
-								updatedDoc, pointers, documentWorkspace,
-							)
-							if replacementErr != nil {
-								return nil, true, replacementErr
-							}
-							var replacementKey [replication.MaxMutationKeyBytes]byte
-							encodedReplacement, replacementOK := appendReplicatedSQLTupleKey(replacementKey[:0], replacement.slice())
-							if !replacementOK || !bytes.Equal(ownedKey, encodedReplacement) {
-								return nil, true, ErrWriteShardKeyMove
+							if keyErr := checkReplicatedSQLDocumentKey(updatedDoc, statement.profile.PrimaryKeys, ownedKey); keyErr != nil {
+								return nil, true, keyErr
 							}
 							if len(updatedDoc) > int(statement.profile.MaxDocumentBytes) {
 								return nil, true, ErrTransactionByteLimit
@@ -1365,16 +1336,8 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					}
 				}
 				if kind == replication.MutationPutPresent && !missingPartial {
-					replacement, replacementErr := replicatedSQLDocumentPrimaryTuple(
-						document, statement.bound.keyPointers, documentWorkspace,
-					)
-					if replacementErr != nil {
-						return nil, true, replacementErr
-					}
-					var replacementKey [replication.MaxMutationKeyBytes]byte
-					encodedReplacement, replacementOK := appendReplicatedSQLTupleKey(replacementKey[:0], replacement.slice())
-					if !replacementOK || !bytes.Equal(key, encodedReplacement) {
-						return nil, true, ErrWriteShardKeyMove
+					if keyErr := checkReplicatedSQLDocumentKey(document, statement.profile.PrimaryKeys, key); keyErr != nil {
+						return nil, true, keyErr
 					}
 					if hasOutgoingFKs {
 						fkCheckDocs = append(fkCheckDocs, document)
@@ -2348,105 +2311,35 @@ func releaseReplicatedSQLDocumentWorkspace(workspace *GlobalIndexWorkspace) {
 	replicatedSQLDocumentWorkspacePool.Put(workspace)
 }
 
-func replicatedSQLDocumentPrimaryTuple(
-	document []byte,
-	pointers []vibejson.CompiledPointer,
-	workspace *GlobalIndexWorkspace,
-) (replicatedSQLKeyTuple, error) {
-	return extractReplicatedSQLDocumentPrimaryTuple(document, pointers, workspace, false)
-}
-
-func replicatedSQLDocumentPrimaryTupleOwned(
-	document []byte,
-	pointers []vibejson.CompiledPointer,
-	workspace *GlobalIndexWorkspace,
-) (replicatedSQLKeyTuple, error) {
-	return extractReplicatedSQLDocumentPrimaryTuple(document, pointers, workspace, true)
-}
-
-func extractReplicatedSQLDocumentPrimaryTuple(
-	document []byte,
-	pointers []vibejson.CompiledPointer,
-	workspace *GlobalIndexWorkspace,
-	cloneEscaped bool,
-) (replicatedSQLKeyTuple, error) {
-	arity := len(pointers)
-	if len(document) == 0 || arity < 1 || arity > distribution.KeyspaceWidth || workspace == nil {
-		return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-	}
-	if cap(workspace.entries) == 0 {
-		workspace.entries = make([]vibejson.IndexEntry, 64)
-	}
-	index, err := vibejson.BuildIndex(document, workspace.entries[:cap(workspace.entries)])
-	if errors.Is(err, jsondoc.ErrIndexFull) {
-		needed, reqErr := vibejson.RequiredIndexEntries(document)
-		if reqErr != nil {
-			return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-		}
-		if cap(workspace.entries) < needed {
-			workspace.entries = make([]vibejson.IndexEntry, needed)
-		} else {
-			workspace.entries = workspace.entries[:needed]
-		}
-		index, err = vibejson.BuildIndex(document, workspace.entries)
-	}
+// replicatedSQLDocumentPrimaryTuple returns the placement scalars of doc's
+// primary key, decoded from the one key every engine derives from a document.
+func replicatedSQLDocumentPrimaryTuple(document []byte, primaryKeys []string) (replicatedSQLKeyTuple, error) {
+	var buf [128]byte
+	key, err := appendDistributedPrimaryKey(buf[:0], document, primaryKeys)
 	if err != nil {
 		return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 	}
 	var tuple replicatedSQLKeyTuple
-	tuple.arity = uint8(arity)
-	workspace.decoded = workspace.decoded[:0]
-	type decodedSpan struct {
-		start, end int
-		used       bool
+	scalars, err := appendPrimaryKeyScalars(tuple.values[:0], key)
+	if err != nil {
+		return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 	}
-	var spans [distribution.KeyspaceWidth]decodedSpan
-	root := index.Root()
-	for i := 0; i < arity; i++ {
-		node, found, ptrErr := root.PointerCompiled(pointers[i])
-		if ptrErr != nil || !found || node.Raw().IsNull() {
-			return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-		}
-		value := node.Raw()
-		switch value.Kind() {
-		case jsondoc.String:
-			if text, ok := value.StringBytes(); ok {
-				tuple.values[i] = distribution.NewString(byteview.String(text))
-				continue
-			}
-			start := len(workspace.decoded)
-			decoded, ok, decodeErr := value.AppendText(workspace.decoded)
-			if decodeErr != nil || !ok {
-				return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-			}
-			workspace.decoded = decoded
-			spans[i] = decodedSpan{start: start, end: len(decoded), used: true}
-		case jsondoc.Number:
-			number, ok := value.NumberText()
-			if !ok {
-				return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-			}
-			scalar, numberErr := distribution.NewNumber(number)
-			if numberErr != nil {
-				return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-			}
-			tuple.values[i] = scalar
-		default:
-			return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
-		}
-	}
-	for i := 0; i < arity; i++ {
-		if !spans[i].used {
-			continue
-		}
-		raw := workspace.decoded[spans[i].start:spans[i].end]
-		if cloneEscaped {
-			tuple.values[i] = distribution.NewString(string(raw))
-		} else {
-			tuple.values[i] = distribution.NewString(byteview.String(raw))
-		}
-	}
+	tuple.arity = uint8(len(scalars))
 	return tuple, nil
+}
+
+// checkReplicatedSQLDocumentKey refuses a document whose primary key is not
+// key: a write may replace a row, never move it.
+func checkReplicatedSQLDocumentKey(document []byte, primaryKeys []string, key []byte) error {
+	var buf [128]byte
+	derived, err := appendDistributedPrimaryKey(buf[:0], document, primaryKeys)
+	if err != nil {
+		return ErrReplicatedSQLTransactionUnsupported
+	}
+	if !bytes.Equal(key, derived) {
+		return ErrWriteShardKeyMove
+	}
+	return nil
 }
 
 func replicatedSQLTargetIndex(

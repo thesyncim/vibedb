@@ -183,23 +183,6 @@ func compileReplicatedKeyPointers(primaryKeys []string) ([]vibejson.CompiledPoin
 	return pointers, nil
 }
 
-func ensureReplicatedKeyPointers(
-	bound *BoundWritePlan,
-	primaryKeys []string,
-) ([]vibejson.CompiledPointer, error) {
-	if bound != nil && len(bound.keyPointers) == len(primaryKeys) && len(primaryKeys) > 0 {
-		return bound.keyPointers, nil
-	}
-	pointers, err := compileReplicatedKeyPointers(primaryKeys)
-	if err != nil {
-		return nil, ErrReplicatedSQLTransactionUnsupported
-	}
-	if bound != nil {
-		bound.keyPointers = pointers
-	}
-	return pointers, nil
-}
-
 func (executor *Executor) scanReplicatedSQLStatement(
 	ctx context.Context,
 	snapshot *Snapshot,
@@ -209,7 +192,6 @@ func (executor *Executor) scanReplicatedSQLStatement(
 	profile Profile,
 	remainingMutations uint64,
 	remainingBytes uint64,
-	workspace *GlobalIndexWorkspace,
 ) (uint64, error) {
 	if statement == nil || statement.prepared == nil || statement.bound == nil {
 		return 0, ErrReplicatedSQLTransactionUnsupported
@@ -288,10 +270,6 @@ func (executor *Executor) scanReplicatedSQLStatement(
 		statement.scannedRows = nil
 		return 0, nil
 	}
-	pointers, err := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKeys)
-	if err != nil {
-		return 0, err
-	}
 	rows := make([]replicatedSQLScannedRow, 0, len(matched.Rows))
 	var seenBytes uint64
 	for _, row := range matched.Rows {
@@ -306,7 +284,7 @@ func (executor *Executor) scanReplicatedSQLStatement(
 			return 0, ErrTransactionByteLimit
 		}
 		seenBytes += uint64(len(doc))
-		tuple, tupleErr := replicatedSQLDocumentPrimaryTupleOwned(doc, pointers, workspace)
+		tuple, tupleErr := replicatedSQLDocumentPrimaryTuple(doc, statement.profile.PrimaryKeys)
 		if tupleErr != nil {
 			return 0, tupleErr
 		}
@@ -328,7 +306,6 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 	profile Profile,
 	remainingMutations uint64,
 	remainingBytes uint64,
-	workspace *GlobalIndexWorkspace,
 ) (uint64, error) {
 	if statement == nil || statement.prepared == nil || statement.bound == nil {
 		return 0, ErrReplicatedSQLTransactionUnsupported
@@ -372,10 +349,6 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		statement.bound.insertDocs = nil
 		return 0, nil
 	}
-	pointers, err := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKeys)
-	if err != nil {
-		return 0, err
-	}
 	var colNames []string
 	if len(insert.Columns) > 0 {
 		colNames = make([]string, len(insert.Columns))
@@ -410,7 +383,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 			return 0, ErrTransactionByteLimit
 		}
 		materializedBytes += uint64(len(doc))
-		tuple, tupleErr := replicatedSQLDocumentPrimaryTupleOwned(doc, pointers, workspace)
+		tuple, tupleErr := replicatedSQLDocumentPrimaryTuple(doc, statement.profile.PrimaryKeys)
 		if tupleErr != nil {
 			return 0, tupleErr
 		}

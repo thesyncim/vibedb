@@ -2128,7 +2128,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		for i, doc := range committedDocs {
 			pk := strconv.Itoa(i)
 			if len(pkPtrs) > 0 {
-				if _, _, extracted, pkErr := extractDistributedPrimaryTuple(doc, pkPtrs); pkErr == nil {
+				if _, extracted, pkErr := extractDistributedPrimaryKey(doc, pkPtrs); pkErr == nil {
 					pk = extracted
 				}
 			}
@@ -2418,7 +2418,7 @@ func (s *postgresSession) execEphemeralInsert(
 		if len(stage.rows) >= maxClusterTxEphemeralRows {
 			return nil, fmt.Errorf("%w: ephemeral table %q exceeds %d rows", driver.ErrTransactionTooLarge, target.name, maxClusterTxEphemeralRows)
 		}
-		_, _, pk, pkErr := extractDistributedPrimaryTuple(doc, stage.primaryKeys)
+		_, pk, pkErr := extractDistributedPrimaryKey(doc, stage.primaryKeys)
 		if pkErr != nil {
 			return nil, pkErr
 		}
@@ -2486,7 +2486,7 @@ func (s *postgresSession) execEphemeralUpdate(
 			return nil, err
 		}
 		for _, doc := range committedDocs {
-			_, _, pk, pkErr := extractDistributedPrimaryTuple(doc, target.primaryKeys)
+			_, pk, pkErr := extractDistributedPrimaryKey(doc, target.primaryKeys)
 			if pkErr != nil {
 				continue
 			}
@@ -2551,7 +2551,7 @@ func (s *postgresSession) execEphemeralUpdate(
 		if cErr != nil {
 			return nil, cErr
 		}
-		_, _, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, stage.primaryKeys)
+		_, newPK, pkErr := extractDistributedPrimaryKey(newDoc, stage.primaryKeys)
 		if pkErr != nil {
 			return nil, pkErr
 		}
@@ -2614,7 +2614,7 @@ func (s *postgresSession) execEphemeralDelete(
 			return nil, err
 		}
 		for _, doc := range committedDocs {
-			_, _, pk, pkErr := extractDistributedPrimaryTuple(doc, target.primaryKeys)
+			_, pk, pkErr := extractDistributedPrimaryKey(doc, target.primaryKeys)
 			if pkErr != nil {
 				continue
 			}

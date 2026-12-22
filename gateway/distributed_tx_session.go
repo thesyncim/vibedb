@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,12 +19,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -105,18 +106,57 @@ func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {
 	return bytes.Clone(key), nil
 }
 
-func encodeTableDistributedKey(table string, scalars []distribution.Scalar, orderedKey []byte) ([]byte, string, error) {
-	// Every primary key, single-column included, is stored in the one typed
-	// orderedkey encoding the memory and file engines use, so a key alone
-	// names its row and its shard.
+// encodeTableDistributedKey returns the stored key of a row and the
+// "\x00"+tuple string rows are matched by. Every primary key, single-column
+// included, is stored in the one typed orderedkey encoding the memory and file
+// engines use, so a key alone names its row and its shard.
+func encodeTableDistributedKey(table string, orderedKey []byte) ([]byte, string, error) {
 	if len(orderedKey) == 0 {
-		var err error
-		orderedKey, err = encodeOrderedTupleKey(scalars)
-		if err != nil {
-			return nil, "", err
-		}
+		return nil, "", ErrReplicatedTransaction
 	}
-	return EncodeDistributedOrderedKey(table, orderedKey), "\x00" + string(orderedKey), nil
+	key := EncodeDistributedOrderedKey(table, orderedKey)
+	return key, byteview.String(key[len(table)+1:]), nil
+}
+
+// decodePrimaryKeyScalars decodes an orderedkey tuple into placement
+// scalars, for the paths that still ship a key as SQL parameters. Numbers
+// come back in canonical spelling, which compares equal to every spelling
+// that encodes the same key. A bool or malformed component is refused.
+func decodePrimaryKeyScalars(orderedKey []byte) ([]distribution.Scalar, error) {
+	return appendPrimaryKeyScalars(nil, orderedKey)
+}
+
+func appendPrimaryKeyScalars(scalars []distribution.Scalar, orderedKey []byte) ([]distribution.Scalar, error) {
+	base := len(scalars)
+	var scratch [128]byte
+	text := scratch[:0]
+	for off := 0; off < len(orderedKey); {
+		c, out, next, err := orderedkey.DecodeComponent(text[:0], orderedKey, off)
+		if err != nil {
+			return nil, err
+		}
+		text = out
+		payload := string(out[c.PayloadStart:c.PayloadEnd])
+		switch {
+		case c.Descending:
+			return nil, orderedkey.ErrMalformedKey
+		case c.Kind == orderedkey.KindString:
+			scalars = append(scalars, distribution.NewString(payload))
+		case c.Kind == orderedkey.KindNumber:
+			sc, err := distribution.NewNumber(payload)
+			if err != nil {
+				return nil, err
+			}
+			scalars = append(scalars, sc)
+		default:
+			return nil, ErrReplicatedTransaction
+		}
+		off = next
+	}
+	if len(scalars) == base {
+		return nil, ErrReplicatedTransaction
+	}
+	return scalars, nil
 }
 
 // pointForOrderedCompositeKey routes a row's orderedkey tuple. The tuple is
@@ -802,12 +842,26 @@ func (s *DistributedTxSession) routeTableTuple(
 	table string,
 	scalars []distribution.Scalar,
 ) (uint64, distribution.ShardID, error) {
+	var buf [128]byte
+	key, ok := appendReplicatedSQLTupleKey(buf[:0], scalars)
+	if !ok {
+		return 0, "", ErrReplicatedTransaction
+	}
+	return s.routeTableKey(snap, table, key)
+}
+
+// routeTableKey routes a row by its orderedkey tuple. The tuple is the
+// placement mapper's canonical encoding, so this hashes the key in place.
+func (s *DistributedTxSession) routeTableKey(
+	snap *Snapshot,
+	table string,
+	orderedKey []byte,
+) (uint64, distribution.ShardID, error) {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return 0, "", &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
 	}
-	mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	point, err := mapper.PointFor(scalars)
+	point, err := pointForOrderedCompositeKey(orderedKey, spec.Arity, spec.EffectiveBucketBits())
 	if err != nil {
 		return 0, "", err
 	}
@@ -1035,7 +1089,7 @@ func (s *DistributedTxSession) execInsertRows(
 	case len(insert.Columns) != 0:
 		var layout query.InsertFlatLayout
 		fields := &layout
-		if len(insert.Rows) == 1 && len(insert.Columns) <= 128 && !insert.HasConflictAction() && len(pkPointers) == 1 {
+		if len(insert.Rows) == 1 && len(insert.Columns) <= 128 && !insert.HasConflictAction() {
 			scratch = insertBuffers.Get().(*distributedInsertBuffer)
 			defer scratch.release()
 			fields = &scratch.layout
@@ -1173,56 +1227,47 @@ func (s *DistributedTxSession) execInsertRows(
 		key     []byte
 		pk      string
 		doc     []byte
+		end     int // key's end in the key arena
 	}
 	var one [1]preparedInsertRow
 	preparedRows := one[:0]
 	if len(docs) > 1 {
 		preparedRows = make([]preparedInsertRow, 0, len(docs))
 	}
+	// Every row's stored key (table, NUL, NUL, tuple) goes into one arena,
+	// pooled for a single row; rows slice it once it stops growing.
+	var arena []byte
+	if scratch != nil {
+		arena = scratch.key[:0]
+	} else {
+		arena = make([]byte, 0, len(docs)*(len(table)+2+16))
+	}
+	keyEnc, err := borrowRowKey(pkPointers)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	defer releaseRowKey(keyEnc)
 	for _, doc := range docs {
-		if scratch != nil {
-			if err := scratch.bind(pkPointers[0]); err != nil {
-				return driver.Result{}, nil, err
-			}
-			scalar, _, err := extractScalarKey(doc, scratch.path, scratch.pointer, scratch.entries[:])
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-			group, _, err := s.routeTableScalar(snap, table, scalar)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-			key := append(scratch.key[:0], table...)
-			key = append(key, 0, 0)
-			var tuple [1]distribution.Scalar
-			tuple[0] = scalar
-			key, ok := appendReplicatedSQLTupleKey(key, tuple[:])
-			if !ok {
-				return driver.Result{}, nil, ErrReplicatedTransaction
-			}
-			scratch.key = key[:0]
-			pk := byteview.String(key[len(table)+1:])
-			preparedRows = append(preparedRows, preparedInsertRow{groupID: group, key: key, pk: pk, doc: doc})
-			continue
+		start := len(arena)
+		arena = append(append(arena, table...), 0, 0)
+		var err error
+		if arena, err = keyEnc.Append(arena, doc, math.MaxInt); err != nil {
+			return driver.Result{}, nil, err
 		}
-		scalars, orderedKey, _, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
-		if pkErr != nil {
-			return driver.Result{}, nil, pkErr
+		group, _, err := s.routeTableKey(snap, table, arena[start+len(table)+2:])
+		if err != nil {
+			return driver.Result{}, nil, err
 		}
-		groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
-		if routeErr != nil {
-			return driver.Result{}, nil, routeErr
-		}
-		distKey, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
-		if keyErr != nil {
-			return driver.Result{}, nil, keyErr
-		}
-		preparedRows = append(preparedRows, preparedInsertRow{
-			groupID: groupID,
-			key:     distKey,
-			pk:      pkKey,
-			doc:     doc,
-		})
+		preparedRows = append(preparedRows, preparedInsertRow{groupID: group, end: len(arena), doc: doc})
+	}
+	if scratch != nil {
+		scratch.key = arena[:0]
+	}
+	for i, start := 0, 0; i < len(preparedRows); i++ {
+		r := &preparedRows[i]
+		r.key = arena[start:r.end:r.end]
+		r.pk = byteview.String(r.key[len(table)+1:])
+		start = r.end
 	}
 
 	var (
@@ -1352,7 +1397,7 @@ func (s *DistributedTxSession) execInsertRows(
 					continue
 				}
 			case distributedConflictTargetUniqueIndex:
-				_, _, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
+				_, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
 				if uqErr != nil {
 					return driver.Result{}, nil, uqErr
 				}
@@ -1400,16 +1445,16 @@ func (s *DistributedTxSession) execInsertRows(
 				existingDoc   []byte
 			)
 			if conflictTarget.kind == distributedConflictTargetUniqueIndex {
-				existScalars, existOrderedKey, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
+				existOrderedKey, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
 				if uqErr != nil {
 					return driver.Result{}, nil, uqErr
 				}
 				if uqHit {
-					existGroupID, _, routeErr := s.routeTableTuple(snap, table, existScalars)
+					existGroupID, _, routeErr := s.routeTableKey(snap, table, existOrderedKey)
 					if routeErr != nil {
 						return driver.Result{}, nil, routeErr
 					}
-					existKey, _, keyErr := encodeTableDistributedKey(table, existScalars, existOrderedKey)
+					existKey, _, keyErr := encodeTableDistributedKey(table, existOrderedKey)
 					if keyErr != nil {
 						return driver.Result{}, nil, keyErr
 					}
@@ -1463,7 +1508,7 @@ func (s *DistributedTxSession) execInsertRows(
 				if !matched {
 					continue
 				}
-				_, _, updatedPK, pkErr := extractDistributedPrimaryTuple(updatedDoc, pkPointers)
+				_, updatedPK, pkErr := extractDistributedPrimaryKey(updatedDoc, pkPointers)
 				if pkErr != nil {
 					return driver.Result{}, nil, pkErr
 				}
@@ -1671,7 +1716,7 @@ func (s *DistributedTxSession) execUpdateRows(
 					return docErr
 				}
 			}
-			newScalars, newOrderedKey, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
+			newOrderedKey, newPK, pkErr := extractDistributedPrimaryKey(newDoc, pkPointers)
 			if pkErr != nil {
 				return pkErr
 			}
@@ -1696,7 +1741,7 @@ func (s *DistributedTxSession) execUpdateRows(
 				// The scan lends row's buffers only for this call.
 				row.doc, row.key, row.pk = bytes.Clone(row.doc), bytes.Clone(row.key), strings.Clone(row.pk)
 				moves = append(moves, distributedRowMove{
-					row: row, newDoc: newDoc, newScalars: newScalars, newOrderedKey: bytes.Clone(newOrderedKey),
+					row: row, newDoc: newDoc, newOrderedKey: newOrderedKey,
 				})
 				return nil
 			}
@@ -2063,14 +2108,14 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		if !fullText && len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
 			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
-			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
-				groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
+			if orderedKey, ok := exactPrimaryKeyFromExpr(tree.Where, pkCols, args); ok {
+				groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
 				touchedGroups[groupID] = struct{}{}
 				pointLookup = true
-				key, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+				key, pkKey, keyErr := encodeTableDistributedKey(table, orderedKey)
 				if keyErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, keyErr
 				}
@@ -2329,21 +2374,22 @@ func exprHasSubquery(expr *sqlast.Expr) bool {
 	return false
 }
 
-func extractExactPKTupleFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]distribution.Scalar, []byte, string, bool) {
+// exactPrimaryKeyFromExpr returns the orderedkey tuple an expression pins the
+// primary key to, if it pins every key column to one value.
+func exactPrimaryKeyFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]byte, bool) {
 	if expr == nil || len(pkCols) == 0 || len(pkCols) > distribution.KeyspaceWidth {
-		return nil, nil, "", false
+		return nil, false
 	}
 	if len(pkCols) == 1 {
 		scalar, _, ok := extractExactPKFromExpr(expr, pkCols[0], args)
 		if !ok {
-			return nil, nil, "", false
+			return nil, false
 		}
-		scalars := []distribution.Scalar{scalar}
-		orderedKey, err := encodeOrderedTupleKey(scalars)
+		orderedKey, err := encodeOrderedTupleKey([]distribution.Scalar{scalar})
 		if err != nil {
-			return nil, nil, "", false
+			return nil, false
 		}
-		return scalars, orderedKey, "\x00" + string(orderedKey), true
+		return orderedKey, true
 	}
 	scalars := make([]distribution.Scalar, len(pkCols))
 	found := make([]bool, len(pkCols))
@@ -2404,18 +2450,18 @@ func extractExactPKTupleFromExpr(expr *sqlast.Expr, pkCols []string, args []any)
 	}
 	collect(expr)
 	if conflict {
-		return nil, nil, "", false
+		return nil, false
 	}
 	for _, ok := range found {
 		if !ok {
-			return nil, nil, "", false
+			return nil, false
 		}
 	}
 	orderedKey, err := encodeOrderedTupleKey(scalars)
 	if err != nil {
-		return nil, nil, "", false
+		return nil, false
 	}
-	return scalars, orderedKey, "\x00" + string(orderedKey), true
+	return orderedKey, true
 }
 
 func matchesDistributedPKPath(path *sqlast.PathExpr, col string) bool {
@@ -2520,136 +2566,49 @@ func operandToDistributedScalar(op sqlast.Operand, args []any) (distribution.Sca
 	}
 }
 
-func extractDistributedPrimaryTuple(doc []byte, pkPointers []string) ([]distribution.Scalar, []byte, string, error) {
+// rowKeyEncoders recycles primary-key encoders. Rebinding one to the table
+// it last encoded is a comparison, so a warmed statement compiles nothing.
+var rowKeyEncoders = sync.Pool{New: func() any { return new(rowkey.Encoder) }}
+
+// borrowRowKey returns a pooled encoder bound to a table's primary key, the
+// one encoder the memory and file engines and the replica's key check use.
+// Borrow once per statement, not per row; return it with releaseRowKey.
+func borrowRowKey(pkPointers []string) (*rowkey.Encoder, error) {
 	if len(pkPointers) == 0 || len(pkPointers) > distribution.KeyspaceWidth {
-		return nil, nil, "", fmt.Errorf("gateway: invalid primary key arity %d", len(pkPointers))
+		return nil, fmt.Errorf("gateway: invalid primary key arity %d", len(pkPointers))
 	}
-	if len(pkPointers) == 1 {
-		sc, _, err := extractDistributedPrimaryKey(doc, pkPointers[0])
-		if err != nil {
-			return nil, nil, "", err
-		}
-		scalars := []distribution.Scalar{sc}
-		orderedKey, keyErr := encodeOrderedTupleKey(scalars)
-		if keyErr != nil {
-			return nil, nil, "", keyErr
-		}
-		return scalars, orderedKey, "\x00" + string(orderedKey), nil
+	enc := rowKeyEncoders.Get().(*rowkey.Encoder)
+	if err := enc.Bind(pkPointers); err != nil {
+		rowKeyEncoders.Put(enc)
+		return nil, err
 	}
-	entries := make([]vibejson.IndexEntry, 64)
-	idx, err := vibejson.BuildIndex(doc, entries)
-	if errors.Is(err, jsondoc.ErrIndexFull) {
-		needed, reqErr := vibejson.RequiredIndexEntries(doc)
-		if reqErr != nil {
-			return nil, nil, "", reqErr
-		}
-		entries = make([]vibejson.IndexEntry, needed)
-		idx, err = vibejson.BuildIndex(doc, entries)
-	}
-	if err != nil {
-		return nil, nil, "", err
-	}
-	root := idx.Root()
-	scalars := make([]distribution.Scalar, len(pkPointers))
-	for i, pkPointer := range pkPointers {
-		ptr, ptrErr := vibejson.CompilePointer(pkPointer)
-		if ptrErr != nil {
-			return nil, nil, "", ptrErr
-		}
-		node, found, pErr := root.PointerCompiled(ptr)
-		if pErr != nil || !found || node.Raw().IsNull() {
-			return nil, nil, "", fmt.Errorf("gateway: document missing primary key %s", pkPointer)
-		}
-		val := node.Raw()
-		switch val.Kind() {
-		case jsondoc.String:
-			if text, ok := val.StringBytes(); ok {
-				scalars[i] = distribution.NewString(string(text))
-			} else {
-				decoded, ok, decErr := val.AppendText(nil)
-				if decErr != nil || !ok {
-					return nil, nil, "", fmt.Errorf("gateway: invalid string primary key %s", pkPointer)
-				}
-				scalars[i] = distribution.NewString(string(decoded))
-			}
-		case jsondoc.Number:
-			raw, ok := val.NumberText()
-			if !ok {
-				return nil, nil, "", fmt.Errorf("gateway: invalid numeric primary key %s", pkPointer)
-			}
-			scalar, numErr := distribution.NewNumber(raw)
-			if numErr != nil {
-				return nil, nil, "", numErr
-			}
-			scalars[i] = scalar
-		default:
-			return nil, nil, "", fmt.Errorf("gateway: unsupported primary key type %v", val.Kind())
-		}
-	}
-	orderedKey, keyErr := encodeOrderedTupleKey(scalars)
-	if keyErr != nil {
-		return nil, nil, "", keyErr
-	}
-	return scalars, orderedKey, "\x00" + string(orderedKey), nil
+	return enc, nil
 }
 
-func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Scalar, string, error) {
-	ptr, err := vibejson.CompilePointer(pkPointer)
+func releaseRowKey(enc *rowkey.Encoder) { rowKeyEncoders.Put(enc) }
+
+// appendDistributedPrimaryKey appends doc's primary key, the orderedkey
+// tuple every engine stores the row under, to dst.
+func appendDistributedPrimaryKey(dst, doc []byte, pkPointers []string) ([]byte, error) {
+	enc, err := borrowRowKey(pkPointers)
 	if err != nil {
-		return distribution.Scalar{}, "", err
+		return dst, err
 	}
-	scalar, key, err := extractScalarKey(doc, pkPointer, ptr, make([]vibejson.IndexEntry, 64))
-	if err == nil && scalar.Kind() == distribution.KindString {
-		key = strings.Clone(key)
-		scalar = distribution.NewString(key)
-	}
-	return scalar, key, err
+	defer releaseRowKey(enc)
+	return enc.Append(dst, doc, math.MaxInt)
 }
 
-// String results borrow doc and must be copied before escaping its lifetime.
-func extractScalarKey(doc []byte, pkPointer string, ptr vibejson.CompiledPointer, entries []vibejson.IndexEntry) (distribution.Scalar, string, error) {
-	idx, err := vibejson.BuildIndex(doc, entries)
-	if errors.Is(err, jsondoc.ErrIndexFull) {
-		needed, reqErr := vibejson.RequiredIndexEntries(doc)
-		if reqErr != nil {
-			return distribution.Scalar{}, "", reqErr
-		}
-		entries = make([]vibejson.IndexEntry, needed)
-		idx, err = vibejson.BuildIndex(doc, entries)
-	}
+// extractDistributedPrimaryKey returns doc's primary key as an owned
+// orderedkey tuple and as the "\x00"+tuple string rows are matched by. The
+// tuple is a read-only view of the string.
+func extractDistributedPrimaryKey(doc []byte, pkPointers []string) ([]byte, string, error) {
+	var buf [128]byte
+	key, err := appendDistributedPrimaryKey(buf[:0], doc, pkPointers)
 	if err != nil {
-		return distribution.Scalar{}, "", err
+		return nil, "", err
 	}
-	node, found, err := idx.Root().PointerCompiled(ptr)
-	if err != nil || !found || node.Raw().IsNull() {
-		return distribution.Scalar{}, "", fmt.Errorf("gateway: document missing primary key %s", pkPointer)
-	}
-	val := node.Raw()
-	switch val.Kind() {
-	case jsondoc.String:
-		if text, ok := val.StringBytes(); ok {
-			s := byteview.String(text)
-			return distribution.NewString(s), s, nil
-		}
-		decoded, ok, decErr := val.AppendText(nil)
-		if decErr != nil || !ok {
-			return distribution.Scalar{}, "", fmt.Errorf("gateway: invalid string primary key %s", pkPointer)
-		}
-		s := string(decoded)
-		return distribution.NewString(s), s, nil
-	case jsondoc.Number:
-		raw, ok := val.NumberText()
-		if !ok {
-			return distribution.Scalar{}, "", fmt.Errorf("gateway: invalid numeric primary key %s", pkPointer)
-		}
-		scalar, numErr := distribution.NewNumber(raw)
-		if numErr != nil {
-			return distribution.Scalar{}, "", numErr
-		}
-		return scalar, raw, nil
-	default:
-		return distribution.Scalar{}, "", fmt.Errorf("gateway: unsupported primary key type %v", val.Kind())
-	}
+	pk := "\x00" + string(key)
+	return byteview.Bytes(pk[1:]), pk, nil
 }
 
 var errTriggerNeedsInteractive = sqlStateError{"0A000", "row trigger actions require interactive DML"}
@@ -2799,7 +2758,6 @@ func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table strin
 type distributedRowMove struct {
 	row           distributedCandidateRow
 	newDoc        []byte
-	newScalars    []distribution.Scalar
 	newOrderedKey []byte
 	newGroupID    uint64
 	newKey        []byte
@@ -2821,11 +2779,11 @@ func (s *DistributedTxSession) applyRowMoves(
 	byGroup := make(map[uint64][]int, 4)
 	for i := range moves {
 		mv := &moves[i]
-		groupID, _, err := s.routeTableTuple(snap, table, mv.newScalars)
+		groupID, _, err := s.routeTableKey(snap, table, mv.newOrderedKey)
 		if err != nil {
 			return err
 		}
-		key, _, err := encodeTableDistributedKey(table, mv.newScalars, mv.newOrderedKey)
+		key, _, err := encodeTableDistributedKey(table, mv.newOrderedKey)
 		if err != nil {
 			return err
 		}
