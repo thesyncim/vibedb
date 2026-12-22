@@ -308,6 +308,7 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		hasStmtCtx = false
 	}
 	if hasStmtCtx {
+		sc.owner.claim()
 		defer sc.rpcBusy.Store(false)
 	}
 	authClient, isAuthClient := client.(*AuthenticatedReplicatedClient)

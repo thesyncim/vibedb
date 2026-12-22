@@ -102,6 +102,7 @@ type statementContext struct {
 	active      bool
 	shared      atomic.Int32
 	rpcBusy     atomic.Bool
+	owner       exclusiveOwner
 	canceled    bool
 	err         error
 	deadline    time.Time
@@ -195,6 +196,7 @@ func (c *statementContext) arm(
 	c.active = true
 	c.shared.Store(0)
 	c.rpcBusy.Store(false)
+	c.owner.release()
 	c.depth = 0
 	c.hasAttempt = false
 	c.attempt = replicatedSQLAttempt{}
