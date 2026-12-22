@@ -154,7 +154,7 @@ func TestPostgreSQLTypedResultsSpecializedOIDsBinaryAndText(t *testing.T) {
 	}
 }
 
-func TestCellWireSizeMatchesAppendDataRowAllNativeTypedOIDs(t *testing.T) {
+func TestDataRowAllNativeTypedOIDs(t *testing.T) {
 	cells, _ := querySingleRowCells(t,
 		[]string{`{
 			"d":"2026-05-01",
@@ -200,16 +200,6 @@ func TestCellWireSizeMatchesAppendDataRowAllNativeTypedOIDs(t *testing.T) {
 		if len(fields) != len(cols) {
 			t.Fatalf("format=%d decoded %d fields, want %d", format, len(fields), len(cols))
 		}
-		for i, col := range cols {
-			gotSize, err := cellWireSize(cells[i], col.typ, format)
-			if err != nil {
-				t.Fatalf("cellWireSize(col=%s, format=%d): %v", col.name, format, err)
-			}
-			if gotSize != len(fields[i]) {
-				t.Fatalf("col=%s format=%d: cellWireSize=%d != len(appendDataRow)=%d (val=%x)",
-					col.name, format, gotSize, len(fields[i]), fields[i])
-			}
-		}
 	}
 
 	// Verify bytea raw vs hex text and binary encodings explicitly.
@@ -243,15 +233,12 @@ func TestCellWireSizeMatchesAppendDataRowAllNativeTypedOIDs(t *testing.T) {
 		t.Fatalf("bytea raw binary = %q, want hello-raw", binFields[7])
 	}
 
-	// Verify invalid values in binary format fail consistently in both cellWireSize and appendDataRow.
+	// Verify invalid values in binary format fail.
 	badCells, _ := querySingleRowCells(t,
 		[]string{`{"bad":"not-a-valid-value"}`},
 		`SELECT bad FROM items`,
 	)
 	for _, typ := range []columnType{typeDate, typeTime, typeTimestamp, typeTimestamptz, typeUUID, typeNumeric} {
-		if _, err := cellWireSize(badCells[0], typ, formatBinary); err == nil {
-			t.Fatalf("cellWireSize(oid=%d, binary) expected error on invalid value", typ.oid)
-		}
 		if _, err := appendDataRow(nil, badCells, []column{{name: "bad", typ: typ}}, []int16{formatBinary}); err == nil {
 			t.Fatalf("appendDataRow(oid=%d, binary) expected error on invalid value", typ.oid)
 		}
@@ -281,7 +268,7 @@ func TestPostgreSQLTypedResultsLargeAndBoundedPortals(t *testing.T) {
 
 	// Insert enough rows with a ~256-byte bytea payload so total wire result size
 	// exceeds retainedBuffer (64 KiB) in both text and binary wire formats, forcing
-	// checkDataRows -> cellWireSize on all 7 native typed OIDs.
+	// rowEncoder.verify on all 7 native typed OIDs.
 	const totalRows = 320
 	hexPayload := `\x` + strings.Repeat("ab", 256) // 514 bytes text, 256 bytes binary
 	for start := 1; start <= totalRows; start += 40 {
@@ -469,17 +456,10 @@ func TestTypedLengthResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw := decodeSingleDataRowFrame(t, frame)[0]
-		n, err := cellWireSize(cells[0], typeInt4, format)
-		if err != nil || len(raw) != n {
-			t.Fatalf("int4 length = %d, want %d, %v", len(raw), n, err)
-		}
 		if format == formatBinary && (len(raw) != 4 || binary.BigEndian.Uint32(raw) != 6) || format == formatText && string(raw) != "6" {
 			t.Fatalf("length format %d: %x", format, raw)
 		}
 		for i := 1; i < len(cells); i++ {
-			if _, err := cellWireSize(cells[i], typeInt4, format); err == nil {
-				t.Fatalf("invalid int4 passed preflight: %s", cells[i])
-			}
 			if _, err := appendDataRow(nil, cells[i:i+1], []column{{typ: typeInt4}}, []int16{format}); err == nil {
 				t.Fatalf("invalid int4 encoded: %s", cells[i])
 			}

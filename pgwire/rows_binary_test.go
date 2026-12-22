@@ -80,7 +80,7 @@ func TestNativeScalarBinaryAndTextEncoding(t *testing.T) {
 		`SELECT i, f, fi, b, bf, s, empty, n, j FROM items`,
 	)
 
-	// Verify each OID with both binary and text formats, and verify cellWireSize == appendCell == appendDataRow.
+	// Verify each OID with both binary and text formats.
 	cols := []column{
 		{name: "i", typ: typeInt8},
 		{name: "f", typ: typeFloat8},
@@ -161,26 +161,6 @@ func TestNativeScalarBinaryAndTextEncoding(t *testing.T) {
 		t.Fatalf("text json = %q", txtFields[8])
 	}
 
-	// Cross-check cellWireSize against appendDataRow for both formats.
-	for _, format := range []int16{formatText, formatBinary} {
-		wantFields := txtFields
-		if format == formatBinary {
-			wantFields = binFields
-		}
-		for i, col := range cols {
-			if cells[i].IsNull() {
-				continue
-			}
-			sz, err := cellWireSize(cells[i], col.typ, format)
-			if err != nil {
-				t.Fatalf("cellWireSize(col=%s, fmt=%d): %v", col.name, format, err)
-			}
-			if sz != len(wantFields[i]) {
-				t.Fatalf("col=%s fmt=%d: cellWireSize=%d != len(appendDataRow)=%d", col.name, format, sz, len(wantFields[i]))
-			}
-		}
-	}
-
 	// Verify oidName and oidBPChar as well as computed oidJSON (cell.Payload() == nil).
 	computedCells, _ := querySingleRowCells(t,
 		[]string{`{"a":1}`},
@@ -197,10 +177,6 @@ func TestNativeScalarBinaryAndTextEncoding(t *testing.T) {
 		fields := decodeSingleDataRowFrame(t, frame)
 		if len(fields) != 1 || string(fields[0]) != "1" {
 			t.Fatalf("computed oidJSON (fmt=%d) = %q, want [1]", format, fields)
-		}
-		sz, err := cellWireSize(computedCells[0], typeJSON, format)
-		if err != nil || sz != len(fields[0]) {
-			t.Fatalf("computed oidJSON cellWireSize = %d, err=%v, want %d", sz, err, len(fields[0]))
 		}
 	}
 
@@ -291,13 +267,6 @@ func TestFloat8SpecialValuesAndFixedRow(t *testing.T) {
 		t.Fatalf("-0.0 text = %q, want -0", got)
 	}
 
-	if !columnsHaveFixedWireWidth([]column{{typ: typeInt8}, {typ: typeFloat8}, {typ: typeBool}}) {
-		t.Fatal("int8+float8+bool should have fixed wire width")
-	}
-	if columnsHaveFixedWireWidth([]column{{typ: typeInt8}, {typ: typeFloat8}, {typ: typeText}}) {
-		t.Fatal("text should not have fixed wire width")
-	}
-
 	// Test fixedRow binary float8 encoding (including -0.0) and error handling.
 	var buf bytes.Buffer
 	w := newWriter(&buf, 4096)
@@ -367,10 +336,11 @@ func TestAppendDataRowMaxDataRowBytesBoundary(t *testing.T) {
 		{name: "json-computed", cell: computedCells[0], typ: typeJSON, format: formatText},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			targetSize, err := cellWireSize(tc.cell, tc.typ, tc.format)
+			alone, err := appendDataRow(nil, []query.Cell{tc.cell}, []column{{typ: tc.typ}}, []int16{tc.format})
 			if err != nil {
-				t.Fatalf("cellWireSize: %v", err)
+				t.Fatal(err)
 			}
+			targetSize := len(alone) - 11 // the message header, the count and the length
 			// Leave exactly targetSize-1 bytes remaining so the final column
 			// exceeds maxDataRowBytes by 1 byte.
 			fillerLen := remAfterPads - (targetSize - 1)
@@ -498,16 +468,15 @@ func TestNativeScalarBinaryEncodingZeroAllocs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWriter(io.Discard, 1<<20)
-			var enc rowEncoder
-			if err := enc.row(w, cells, cols, tc.formats); err != nil {
+			if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
 				t.Fatalf("warm row: %v", err)
 			}
 			if allocs := testing.AllocsPerRun(100, func() {
-				if err := enc.row(w, cells, cols, tc.formats); err != nil {
+				if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
 					panic(err)
 				}
 			}); allocs != 0 {
-				t.Fatalf("rowEncoder.row(%s) allocated %.2f times, want 0", tc.name, allocs)
+				t.Fatalf("writeDataRow(%s) allocated %.2f times, want 0", tc.name, allocs)
 			}
 		})
 	}
@@ -553,7 +522,6 @@ func BenchmarkDataRowBinaryEncoding(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			w := newWriter(io.Discard, 1<<20)
-			var encoder rowEncoder
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -562,7 +530,7 @@ func BenchmarkDataRowBinaryEncoding(b *testing.B) {
 					for c := range cols {
 						cells[c] = cursor.Cell(c)
 					}
-					if err := encoder.row(w, cells, cols, tc.formats); err != nil {
+					if err := writeDataRow(w, cells, cols, tc.formats); err != nil {
 						b.Fatal(err)
 					}
 				}

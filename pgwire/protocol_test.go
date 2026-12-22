@@ -1919,11 +1919,11 @@ func TestWarmDataRowPreflightIsAllocationFree(t *testing.T) {
 	defer runtimeCursor.Close()
 	cursor := runtimeCursor.Snapshot()
 	cols := columnsFor(nil, stmt.Columns(), stmt.AppendSchema(nil))
-	if err := checkDataRows(cursor, cols, nil); err != nil {
+	if err := verifyDataRows(cursor, cols, nil); err != nil {
 		t.Fatalf("warm DataRow preflight: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := checkDataRows(cursor, cols, nil); err != nil {
+		if err := verifyDataRows(cursor, cols, nil); err != nil {
 			panic(err)
 		}
 	}); allocs != 0 {
