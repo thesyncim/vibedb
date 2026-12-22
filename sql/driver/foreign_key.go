@@ -2021,12 +2021,13 @@ func (c *conn) commitDeleteWithFKAutocommitLocked(
 // commitTxStagedWithFK validates outgoing FKs and propagates incoming FK actions
 // for a transaction statement's staged mutations on tableName. When FKs apply,
 // it stages all primary + cascaded mutations atomically into t.tables and
-// returns handled=true.
+// returns handled=true. A MERGE passes the rows it wrote: its staged mutations
+// are final states by key, where a moved row looks like a delete and an insert.
 func (t *tx) commitTxStagedWithFK(
 	ctx context.Context,
 	tableName string,
 	state *txTable,
-	staged []stagedTxMutation, moved []txRowMove, owner *stmt,
+	staged []stagedTxMutation, moved []txRowMove, merged []mergeFired, owner *stmt,
 ) (bool, error) {
 	if len(staged) == 0 {
 		return false, nil
@@ -2083,12 +2084,20 @@ func (t *tx) commitTxStagedWithFK(
 			oldDoc = bytes.Clone(oldDoc)
 		}
 		plan.recordEdit(tableName, st.key, oldDoc, st.document, st.remove, existed)
-		if oldDoc != nil {
+		if oldDoc != nil && merged == nil {
 			if st.remove {
 				deletedDocs = append(deletedDocs, oldDoc)
 			} else {
 				updatedRows = append(updatedRows, fkRowUpdate{oldDoc: oldDoc, newDoc: st.document})
 			}
+		}
+	}
+	for i := range merged {
+		switch row := &merged[i]; row.event {
+		case sqlast.TriggerDelete:
+			deletedDocs = append(deletedDocs, row.old)
+		case sqlast.TriggerUpdate:
+			updatedRows = append(updatedRows, fkRowUpdate{oldDoc: row.old, newDoc: row.doc})
 		}
 	}
 	if hasIncoming {

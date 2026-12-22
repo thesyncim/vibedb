@@ -1570,7 +1570,7 @@ func (t *tx) execMutationCore(
 		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
 	}
 	if applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, prepared); err != nil {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, nil, prepared); err != nil {
 			return nil, err
 		} else if !handled {
 			if err := t.applyResolvedMutations(state, storage); err != nil {
@@ -1656,7 +1656,7 @@ func (t *tx) execMutationCore(
 		return nil, err
 	}
 	if !applyBeforeReturning {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, prepared); err != nil {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, moved, nil, prepared); err != nil {
 			return nil, err
 		} else if !handled {
 			if err := t.applyResolvedMutations(state, storage); err != nil {

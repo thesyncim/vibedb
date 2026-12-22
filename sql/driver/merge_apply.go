@@ -696,7 +696,11 @@ func (t *tx) applyMerge(
 	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	if err := t.publishTxExtendedStaged(ctx, owner, table, state, staged); err != nil {
+	handled, err := t.commitTxStagedWithFK(ctx, table, state, staged, nil, fired, owner)
+	if err == nil && !handled {
+		err = t.applyResolvedMutations(state, staged)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if triggers.afterRows {
