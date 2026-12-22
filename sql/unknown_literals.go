@@ -172,9 +172,7 @@ func CoerceUnknown(t SQLType, text string, now time.Time) (Operand, error) {
 
 // namesRelativeTime reports date or time input that depends on the clock.
 func namesRelativeTime(t SQLType, text string) bool {
-	switch t {
-	case SQLTypeDate, SQLTypeTimestamp, SQLTypeTimestampTZ, SQLTypeTime, SQLTypeTimeTZ:
-	default:
+	if !t.IsDateTime() {
 		return false
 	}
 	text = strings.ToLower(text)

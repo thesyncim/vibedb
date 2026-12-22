@@ -52,6 +52,16 @@ func (t SQLType) HasExtremes() bool {
 	return true
 }
 
+// IsDateTime reports the types whose input reads the clock for words such as
+// 'now' and 'today'.
+func (t SQLType) IsDateTime() bool {
+	switch t {
+	case SQLTypeDate, SQLTypeTimestamp, SQLTypeTimestampTZ, SQLTypeTime, SQLTypeTimeTZ:
+		return true
+	}
+	return false
+}
+
 // IsInteger reports int2, int4, and int8, whose arithmetic is range
 // checked.
 func (t SQLType) IsInteger() bool { return t >= SQLTypeInt2 && t <= SQLTypeInt8 }

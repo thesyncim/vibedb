@@ -326,12 +326,8 @@ func validateAlterTypeUsingExpr(text string, pos int, expr *sqlast.ScalarExpr, u
 	if trimmed == "" {
 		return sqlast.NewFeatureNotSupportedError(text, pos, "empty USING expression in ALTER COLUMN TYPE is not supported")
 	}
-	lower := strings.ToLower(trimmed)
-	if containsSQLFuncCall(lower, "nextval") ||
-		containsSQLFuncCall(lower, "currval") ||
-		containsSQLFuncCall(lower, "lastval") ||
-		containsSQLFuncCall(lower, "setval") {
-		return sqlast.NewFeatureNotSupportedError(text, pos, "sequence functions are not supported in ALTER COLUMN TYPE USING")
+	if local := sqlast.LocalValue(trimmed); local != "" {
+		return alterTypeLocalValueError(text, pos, local)
 	}
 	if expr != nil {
 		if err := validateAlterTypeUsingAST(text, pos, expr); err != nil {
@@ -344,6 +340,12 @@ func validateAlterTypeUsingExpr(text string, pos int, expr *sqlast.ScalarExpr, u
 	}
 	stmt.Release()
 	return nil
+}
+
+func alterTypeLocalValueError(text string, pos int, what string) error {
+	return sqlast.NewFeatureNotSupportedError(text, pos,
+		"ALTER COLUMN TYPE ... USING with "+what+" is not supported on the cluster endpoint: each replica converts the rows itself, and the value differs between them. "+
+			"Add a column of the new type, UPDATE it, then drop the old column")
 }
 
 func validateAlterTypeUsingAST(text string, pos int, expr *sqlast.ScalarExpr) error {

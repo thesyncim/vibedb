@@ -281,6 +281,10 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`ALTER TABLE t ADD COLUMN c INTEGER CHECK (c > 0)`,
 		`ALTER TABLE t ADD COLUMN c TEXT UNIQUE`,
 		`ALTER TABLE t ADD COLUMN c SERIAL`,
+		`ALTER TABLE t ADD COLUMN c TIMESTAMPTZ DEFAULT now()`,
+		`ALTER TABLE t ADD COLUMN c UUID DEFAULT gen_random_uuid()`,
+		`ALTER TABLE t ADD COLUMN c DATE DEFAULT 'today'`,
+		`ALTER TABLE t ALTER COLUMN c TYPE TEXT USING now()::text`,
 	}
 	for _, text := range accepted {
 		statement, err := session.Prepare(context.Background(), text)
