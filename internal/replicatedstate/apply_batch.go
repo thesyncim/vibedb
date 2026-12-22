@@ -469,6 +469,7 @@ func (m *Machine) applyNormalBatch(
 				if batch.excluded == nil {
 					batch.excluded = make(map[[transactionControlStorageKeyBytes]byte]struct{}, 16)
 				}
+				batch.plan.captureReturnDocs = completions != nil
 				transactionPlan, planErr := m.planTransactionCommand(
 					command, meta.Index, working,
 					pointSnapshot{overlay: &batch.system},
@@ -601,6 +602,9 @@ func (m *Machine) applyNormalBatch(
 			if encoded, encErr := AppendMutationRefusal(batch.refusalBuf[:0], plan.refusalDetail); encErr == nil {
 				_ = completions.StoreRefusal(planned, encoded)
 			}
+		}
+		if completions != nil && plan.resultCode == ResultApplied && !batch.plan.returnDocOverflow && batch.plan.returnDocCount != 0 {
+			_ = completions.StoreReturnDocs(planned, batch.plan.returnDocBuf)
 		}
 		batch.system.commit(systemMark)
 		for i := range transactionRows {

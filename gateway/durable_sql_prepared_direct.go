@@ -303,8 +303,18 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 			err = errors.Join(err, refreshErr)
 		}
 	}
-	if err == nil && direct.Result != nil && len(plan.Target.ReturningDocs) > 0 {
-		direct.Result.ReturningDocs = plan.Target.ReturningDocs
+	if err == nil && direct.Result != nil {
+		if len(direct.returnDocs) > 0 {
+			if docs, ok := decodeReturnDocsInto(nil, direct.returnDocs); ok {
+				direct.Result.ReturningDocs = docs
+			} else {
+				err = ErrReturnDocsUnavailable
+			}
+		} else if plan.Target.NeedsReturnDocs && direct.Result.RowsAffected > 0 {
+			err = ErrReturnDocsUnavailable
+		} else if len(plan.Target.ReturningDocs) > 0 {
+			direct.Result.ReturningDocs = plan.Target.ReturningDocs
+		}
 	}
 	return direct.DurableSQLRequestResult, err
 }

@@ -580,10 +580,48 @@ type Result struct {
 	// absent (zero overhead on applied writes).
 	Refusal    [raftmodel.MaxNormalApplyRefusalBytes]byte
 	RefusalLen uint8
+	// ReturnDocs carries the optional encoded raftmodel ReturnDocs frame
+	// captured when an applied mutation set ReturnDoc. Empty on non-RETURNING
+	// writes (zero allocation). Call ReleaseReturnDocs once consumed.
+	ReturnDocs     []byte
+	returnDocsPool *returnDocsPoolBuf
 	// State is the exact serialized serving cut that admitted the proposal.
 	// Settlement can advance its monotonic applied watermark without a second
 	// owner-lane probe or pairing the result with a later fence generation.
 	State ServingState
+}
+
+type returnDocsPoolBuf struct {
+	data [raftmodel.MaxNormalApplyReturnDocsBytes]byte
+}
+
+var returnDocsBufPool = sync.Pool{
+	New: func() any { return new(returnDocsPoolBuf) },
+}
+
+// Release returns the pooled ReturnDocs buffer to the pool.
+func (b *returnDocsPoolBuf) Release() {
+	if b != nil {
+		returnDocsBufPool.Put(b)
+	}
+}
+
+// ReturnDocsLease returns the lease owning ReturnDocs, or nil if none.
+func (r *Result) ReturnDocsLease() interface{ Release() } {
+	if r == nil || r.returnDocsPool == nil {
+		return nil
+	}
+	return r.returnDocsPool
+}
+
+// ReleaseReturnDocs returns the pooled ReturnDocs buffer to the pool, if any.
+func (r *Result) ReleaseReturnDocs() {
+	if r == nil || r.returnDocsPool == nil {
+		return
+	}
+	returnDocsBufPool.Put(r.returnDocsPool)
+	r.returnDocsPool = nil
+	r.ReturnDocs = nil
 }
 
 // ProposalAuthorization is an allocation-free, non-blocking authority check
@@ -5575,14 +5613,34 @@ func (owner *Owner) submit(
 	}
 	completion := make([]byte, 0, outcome.CompletionBytes)
 	var refusalBuf [raftmodel.MaxNormalApplyRefusalBytes]byte
-	completion, refusal, taken, takeErr := waiter.TakeCompletionIntoWithRefusal(completion, refusalBuf[:0])
+	var returnDocsSlot *returnDocsPoolBuf
+	var returnDocsDst []byte
+	if n, has := waiter.HasReturnDocs(); has && n <= raftmodel.MaxNormalApplyReturnDocsBytes {
+		returnDocsSlot = returnDocsBufPool.Get().(*returnDocsPoolBuf)
+		returnDocsDst = returnDocsSlot.data[:0]
+	}
+	completion, refusal, returnDocs, taken, takeErr := waiter.TakeCompletionIntoWithSidecars(
+		completion, refusalBuf[:0], returnDocsDst,
+	)
 	if takeErr != nil {
+		if returnDocsSlot != nil {
+			returnDocsBufPool.Put(returnDocsSlot)
+		}
 		waiter.Cancel()
 		return Result{State: reply.state}, &UnknownOutcomeError{
 			Command: owned[:len(owned):len(owned)], Cause: takeErr,
 		}
 	}
-	result := Result{Outcome: taken, Completion: completion, Refusal: refusalBuf, RefusalLen: uint8(len(refusal)), State: reply.state}
+	if len(returnDocs) == 0 && returnDocsSlot != nil {
+		returnDocsBufPool.Put(returnDocsSlot)
+		returnDocsSlot = nil
+	}
+	result := Result{
+		Outcome: taken, Completion: completion,
+		Refusal: refusalBuf, RefusalLen: uint8(len(refusal)),
+		ReturnDocs: returnDocs, returnDocsPool: returnDocsSlot,
+		State: reply.state,
+	}
 	if outcomeErr := taken.Err(); outcomeErr != nil {
 		switch taken.Code {
 		case raftserve.OutcomeNotLeader, raftserve.OutcomeProposalAbandoned:

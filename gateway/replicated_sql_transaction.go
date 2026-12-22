@@ -112,6 +112,29 @@ func preparedDirectUpdateCandidate(
 	return ok
 }
 
+func preparedDirectDeleteReturningCandidate(
+	queries []Query,
+	statement *replicatedSQLBoundStatement,
+	profile ReplicatedTableProfile,
+) bool {
+	if len(queries) != 1 || statement == nil || statement.prepared == nil ||
+		statement.bound == nil || statement.profile.Relation == 0 ||
+		statement.profile.Relation != profile.Relation {
+		return false
+	}
+	prepared, bound := statement.prepared, statement.bound
+	del := prepared.statement.Delete
+	if prepared.statement.Kind != sqlast.KindDelete || bound.kind != sqlast.KindDelete ||
+		del == nil || del.Returning == nil || del.All ||
+		len(del.OrderBy) != 0 || del.Limit != nil ||
+		len(prepared.writeGlobalIndexes) != 0 ||
+		!replicatedSQLExactPrimaryFilter(del.Filter, profile.PrimaryKeys) {
+		return false
+	}
+	_, ok := replicatedSQLExactConstraint(bound.constraints, len(profile.PrimaryKeys))
+	return ok
+}
+
 func replicatedSQLUpdateAssignsPrimary(update *sqlast.UpdateStmt, primaries []string) bool {
 	if update == nil || len(update.Assignments) == 0 || len(primaries) == 0 {
 		return false
@@ -685,7 +708,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		if preimageMode == replicatedSQLCommittedLeaderPreimage &&
 			!preparedDirectUpdateCandidate(
 				queries, &statements[index], tableProfile,
-			) {
+			) && !preparedDirectDeleteReturningCandidate(
+			queries, &statements[index], tableProfile,
+		) {
 			// The statement is already parsed and bound. Preserve ordinary
 			// lowering without binding INSERT, DELETE or indexed UPDATE twice.
 			preimageMode = replicatedSQLLinearizablePreimage
@@ -879,6 +904,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	txnHaveReuse := false
 
 	var returningDocs [][]byte
+	needsReturnDocs := false
 	for statementIndex := range statements {
 		statement := &statements[statementIndex]
 		inputCount, err := replicatedSQLMutationInputCountWithReturning(statement, returning)
@@ -1160,6 +1186,13 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				case sqlast.KindInsert:
 					returningDocs = append(returningDocs, bytes.Clone(document))
 				case sqlast.KindUpdate:
+					if baseMutation.Kind == replication.MutationJSONInt64Delta {
+						// Replica evaluates the delta/patch and returns the exact
+						// canonical post-image in the same consensus round (1 RT).
+						baseMutation.ReturnDoc = true
+						needsReturnDocs = true
+						break
+					}
 					if len(statement.bound.updateAssignments) == 0 && oldDocument == nil {
 						if data == nil {
 							return nil, true, ErrReplicatedSQLTransactionUnsupported
@@ -1186,6 +1219,15 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					}
 				case sqlast.KindDelete:
 					if oldDocument == nil {
+						if preimageMode == replicatedSQLCommittedLeaderPreimage &&
+							len(statement.prepared.writeGlobalIndexes) == 0 &&
+							!hasReferencingFKs && !statement.distributedScan && inputCount == 1 {
+							// Replica returns the deleted pre-image in the same
+							// consensus round (1 RT, zero pre-read).
+							baseMutation.ReturnDoc = true
+							needsReturnDocs = true
+							break
+						}
 						if data == nil {
 							return nil, true, ErrReplicatedSQLTransactionUnsupported
 						}
@@ -1367,8 +1409,13 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	if committedPreimageRead && !preparedDirectFullRowGuard(targets) {
 		return nil, true, errPreparedDirectFallback
 	}
-	if returning && len(targets) > 0 && len(returningDocs) > 0 {
-		targets[0].ReturningDocs = returningDocs
+	if returning && len(targets) > 0 {
+		if len(returningDocs) > 0 {
+			targets[0].ReturningDocs = returningDocs
+		}
+		if needsReturnDocs {
+			targets[0].NeedsReturnDocs = true
+		}
 	}
 	if len(targets) > 0 && len(ws.insertDocArena) > 0 {
 		ws.insertDocBorrowed = true

@@ -64,6 +64,10 @@ type settlementWorkspace struct {
 	refusals         [raftmodel.MaxNormalApplyBatchEntries][raftmodel.MaxNormalApplyRefusalBytes]byte
 	refusalLens      [raftmodel.MaxNormalApplyBatchEntries]uint8
 	refusalCount     int
+	returnDocArena   []byte
+	returnDocOffsets [raftmodel.MaxNormalApplyBatchEntries]uint32
+	returnDocLengths [raftmodel.MaxNormalApplyBatchEntries]uint16
+	returnDocCount   int
 }
 
 type appliedBatchView interface {
@@ -75,6 +79,7 @@ type appliedBatchView interface {
 	LastIndex() uint64
 	Entry(int) (raftmodel.NormalApply, bool)
 	Refusal(int) ([]byte, bool)
+	ReturnDocs(int) ([]byte, bool)
 	FinalPublication() raftmodel.Publication
 	LookupCompletionInto(int, []byte) (replicatedstate.CompletionLookup, bool, error)
 	BeginCompletionLookup(*raftmember.AppliedBatchCompletionWorkspace) error
@@ -157,6 +162,11 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 			clear(work.refusalLens[:lookupCount])
 			work.refusalCount = 0
 		}
+		if work.returnDocCount != 0 {
+			work.returnDocArena = work.returnDocArena[:0]
+			clear(work.returnDocLengths[:lookupCount])
+			work.returnDocCount = 0
+		}
 	}()
 	registry.mu.Lock()
 	if registry.closed {
@@ -236,6 +246,15 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 			if n := work.refusalLens[index]; n != 0 {
 				stagedEntry := &work.entries[work.lookups[index].entry]
 				registry.storeRefusalLocked(stagedEntry.entry, stagedEntry.entryGeneration, work.refusals[index][:n])
+			}
+		}
+	}
+	if commitErr == nil && work.returnDocCount != 0 {
+		for index := 0; index < lookupCount; index++ {
+			if n := work.returnDocLengths[index]; n != 0 {
+				off := work.returnDocOffsets[index]
+				stagedEntry := &work.entries[work.lookups[index].entry]
+				registry.storeReturnDocsLocked(stagedEntry.entry, stagedEntry.entryGeneration, work.returnDocArena[off:off+uint32(n)])
 			}
 		}
 	}
@@ -444,6 +463,12 @@ func lookupSettlementBatch[Batch appliedBatchView](
 				copy(work.refusals[index][:len(ref)], ref)
 				work.refusalLens[index] = uint8(len(ref))
 				work.refusalCount++
+			}
+			if docs, ok := batch.ReturnDocs(int(item.offset)); ok && len(docs) > 0 && len(docs) <= raftmodel.MaxNormalApplyReturnDocsBytes {
+				work.returnDocOffsets[index] = uint32(len(work.returnDocArena))
+				work.returnDocLengths[index] = uint16(len(docs))
+				work.returnDocArena = append(work.returnDocArena, docs...)
+				work.returnDocCount++
 			}
 		}
 		if resultErr == nil && len(lookup.Bytes) != 0 &&

@@ -79,7 +79,97 @@ const (
 	// MaxNormalApplyRefusalBytes bounds one advisory MutationRefusal frame
 	// carried alongside a refused normal apply entry.
 	MaxNormalApplyRefusalBytes = 144
+	// MaxNormalApplyReturnDocBytes bounds a single returned row document carried
+	// through the ephemeral apply sidecar.
+	MaxNormalApplyReturnDocBytes = 4 << 10
+	// MaxNormalApplyReturnDocsBytes bounds the complete encoded ReturnDocs frame
+	// for one applied entry.
+	MaxNormalApplyReturnDocsBytes = 8 << 10
+	// MaxNormalApplyReturnDocsCount bounds the number of returned row documents
+	// encoded in one applied entry's ReturnDocs frame.
+	MaxNormalApplyReturnDocsCount = 64
+	returnDocsHeaderBytes         = 2
+	returnDocEntryHeaderBytes     = 10
 )
+
+// AppendReturnDocEntry appends one (relation, rowIndex, doc) entry to dst,
+// initializing the 2-byte count header on the first entry. It returns false
+// without mutating dst when doc or the resulting frame exceeds the fixed bounds.
+func AppendReturnDocEntry(dst []byte, count uint16, relation uint16, rowIndex uint32, doc []byte) ([]byte, uint16, bool) {
+	if count >= MaxNormalApplyReturnDocsCount || len(doc) > MaxNormalApplyReturnDocBytes {
+		return dst, count, false
+	}
+	base := len(dst)
+	need := returnDocEntryHeaderBytes + len(doc)
+	if count == 0 {
+		base = 0
+		dst = dst[:0]
+		need += returnDocsHeaderBytes
+	}
+	if base+need > MaxNormalApplyReturnDocsBytes {
+		return dst, count, false
+	}
+	if count == 0 {
+		dst = append(dst, 0, 0)
+	}
+	dst = append(dst,
+		byte(relation), byte(relation>>8),
+		byte(rowIndex), byte(rowIndex>>8), byte(rowIndex>>16), byte(rowIndex>>24),
+		byte(len(doc)), byte(len(doc)>>8), byte(len(doc)>>16), byte(len(doc)>>24),
+	)
+	dst = append(dst, doc...)
+	next := count + 1
+	dst[0] = byte(next)
+	dst[1] = byte(next >> 8)
+	return dst, next, true
+}
+
+// ValidateReturnDocsFrame strictly validates one encoded ReturnDocs frame
+// without allocating.
+func ValidateReturnDocsFrame(frame []byte) bool {
+	if len(frame) < returnDocsHeaderBytes+returnDocEntryHeaderBytes || len(frame) > MaxNormalApplyReturnDocsBytes {
+		return false
+	}
+	count := int(frame[0]) | int(frame[1])<<8
+	if count == 0 || count > MaxNormalApplyReturnDocsCount {
+		return false
+	}
+	pos := returnDocsHeaderBytes
+	for i := 0; i < count; i++ {
+		if len(frame)-pos < returnDocEntryHeaderBytes {
+			return false
+		}
+		docLen := uint32(frame[pos+6]) | uint32(frame[pos+7])<<8 | uint32(frame[pos+8])<<16 | uint32(frame[pos+9])<<24
+		pos += returnDocEntryHeaderBytes
+		if docLen > MaxNormalApplyReturnDocBytes || uint32(len(frame)-pos) < docLen {
+			return false
+		}
+		pos += int(docLen)
+	}
+	return pos == len(frame)
+}
+
+// ForEachReturnDoc iterates over a validated ReturnDocs frame without
+// allocating. doc slices borrow directly from frame.
+func ForEachReturnDoc(frame []byte, fn func(relation uint16, rowIndex uint32, doc []byte) bool) bool {
+	if !ValidateReturnDocsFrame(frame) {
+		return false
+	}
+	count := int(frame[0]) | int(frame[1])<<8
+	pos := returnDocsHeaderBytes
+	for i := 0; i < count; i++ {
+		relation := uint16(frame[pos]) | uint16(frame[pos+1])<<8
+		rowIndex := uint32(frame[pos+2]) | uint32(frame[pos+3])<<8 | uint32(frame[pos+4])<<16 | uint32(frame[pos+5])<<24
+		docLen := int(uint32(frame[pos+6]) | uint32(frame[pos+7])<<8 | uint32(frame[pos+8])<<16 | uint32(frame[pos+9])<<24)
+		pos += returnDocEntryHeaderBytes
+		doc := frame[pos : pos+docLen : pos+docLen]
+		pos += docLen
+		if fn != nil && !fn(relation, rowIndex, doc) {
+			return true
+		}
+	}
+	return true
+}
 
 // NormalApply is one borrowed normal-entry input to NormalBatchStateMachine.
 // Data is read-only and remains owned by the caller.
@@ -104,13 +194,17 @@ type NormalApplyBatchWorkspace struct {
 // reused by one serialized Ready lane and therefore does not scale with group
 // count.
 type NormalApplyBatchCompletions struct {
-	arena          []byte
-	offsets        [MaxNormalApplyBatchEntries]uint32
-	lengths        [MaxNormalApplyBatchEntries]uint16
-	refusalArena   []byte
-	refusalOffsets [MaxNormalApplyBatchEntries]uint32
-	refusalLengths [MaxNormalApplyBatchEntries]uint8
-	refusalCount   int
+	arena            []byte
+	offsets          [MaxNormalApplyBatchEntries]uint32
+	lengths          [MaxNormalApplyBatchEntries]uint16
+	refusalArena     []byte
+	refusalOffsets   [MaxNormalApplyBatchEntries]uint32
+	refusalLengths   [MaxNormalApplyBatchEntries]uint8
+	refusalCount     int
+	returnDocArena   []byte
+	returnDocOffsets [MaxNormalApplyBatchEntries]uint32
+	returnDocLengths [MaxNormalApplyBatchEntries]uint16
+	returnDocCount   int
 }
 
 // Reset clears every result while retaining at most the fixed aggregate bound.
@@ -129,6 +223,43 @@ func (completions *NormalApplyBatchCompletions) Reset() {
 		clear(completions.refusalLengths[:])
 		completions.refusalCount = 0
 	}
+	if completions.returnDocCount != 0 {
+		clear(completions.returnDocArena)
+		completions.returnDocArena = completions.returnDocArena[:0]
+		clear(completions.returnDocOffsets[:])
+		clear(completions.returnDocLengths[:])
+		completions.returnDocCount = 0
+	}
+}
+
+// StoreReturnDocs copies one validated ReturnDocs frame for index into
+// caller-owned storage allocated lazily on the first RETURNING entry.
+func (completions *NormalApplyBatchCompletions) StoreReturnDocs(index int, frame []byte) error {
+	if completions == nil || index < 0 || index >= MaxNormalApplyBatchEntries ||
+		!ValidateReturnDocsFrame(frame) ||
+		completions.returnDocLengths[index] != 0 ||
+		len(completions.returnDocArena) > MaxNormalApplyBatchEntries*MaxNormalApplyReturnDocsBytes-len(frame) {
+		return fmt.Errorf("raftmodel: invalid normal batch return docs")
+	}
+	completions.returnDocOffsets[index] = uint32(len(completions.returnDocArena))
+	completions.returnDocLengths[index] = uint16(len(frame))
+	completions.returnDocArena = append(completions.returnDocArena, frame...)
+	completions.returnDocCount++
+	return nil
+}
+
+// ReturnDocs returns the optional encoded ReturnDocs frame for index.
+func (completions *NormalApplyBatchCompletions) ReturnDocs(index int) ([]byte, bool) {
+	if completions == nil || completions.returnDocCount == 0 ||
+		index < 0 || index >= MaxNormalApplyBatchEntries {
+		return nil, false
+	}
+	length := int(completions.returnDocLengths[index])
+	offset := int(completions.returnDocOffsets[index])
+	if length == 0 || offset < 0 || offset > len(completions.returnDocArena)-length {
+		return nil, false
+	}
+	return completions.returnDocArena[offset : offset+length : offset+length], true
 }
 
 // StoreRefusal copies one advisory MutationRefusal frame for index into
@@ -224,6 +355,15 @@ func (batch AppliedNormalBatch) Refusal(index int) ([]byte, bool) {
 		return nil, false
 	}
 	return batch.completions.Refusal(index)
+}
+
+// ReturnDocs returns the optional encoded ReturnDocs frame recorded for entry
+// index during apply.
+func (batch AppliedNormalBatch) ReturnDocs(index int) ([]byte, bool) {
+	if batch.completions == nil {
+		return nil, false
+	}
+	return batch.completions.ReturnDocs(index)
 }
 
 // HasCompletionForEveryCommand reports whether settlement can consume this

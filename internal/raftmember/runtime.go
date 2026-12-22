@@ -276,6 +276,12 @@ func (batch AppliedBatch) Refusal(index int) ([]byte, bool) {
 	return batch.normal.Refusal(index)
 }
 
+// ReturnDocs returns the optional encoded ReturnDocs frame recorded for entry
+// index during apply.
+func (batch AppliedBatch) ReturnDocs(index int) ([]byte, bool) {
+	return batch.normal.ReturnDocs(index)
+}
+
 // FinalPublication returns the sole reader-visible publication for the range.
 // Its ConfState is borrowed and immutable.
 func (batch AppliedBatch) FinalPublication() raftmodel.Publication {

@@ -1516,10 +1516,13 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			Outcome: result.Outcome, RequestDigest: replicatedRequestDigest(request.Command),
 			Completion:      result.Completion,
 			MutationRefusal: mutationRefusal,
+			ReturnDocs:      result.ReturnDocs,
+			readLease:       result.ReturnDocsLease(),
 		}
 		if validReplicatedResponse(response) {
 			return response
 		}
+		result.ReleaseReturnDocs()
 		server.proposalInvalidCompletion.Add(1)
 		server.proposalInvalidCompletionReasons.Or(
 			uint64(replicatedCompletionInvalidReasons(response)))
