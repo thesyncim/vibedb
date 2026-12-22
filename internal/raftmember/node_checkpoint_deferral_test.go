@@ -364,3 +364,55 @@ func TestNodeCheckpointOutcomeKeepsInvalidTransitionsFatal(t *testing.T) {
 		}
 	}
 }
+
+// TestNodeCheckpointAheadOfStoredCommitWaits: apply does not wait for a
+// commit-only append, so a capture can reach the driver before the store has
+// heard that its last entry is committed. The store refuses that checkpoint
+// with ErrInvalid, which used to fail the Runtime and stop the node.
+func TestNodeCheckpointAheadOfStoredCommitWaits(t *testing.T) {
+	legacy := testWALIdentity(29)
+	f := newNodeCheckpointFixture(t, 29, []uint64{legacy.MemberID})
+	if err := f.runtime.Campaign(); err != nil {
+		t.Fatal(err)
+	}
+	f.drain(nil)
+	_, commit, err := f.group.LogBounds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver := f.runtime.nodeCheckpoint
+	captured := driver.coordinator.capture(f.apply)
+	if captured.err != nil {
+		t.Fatal(captured.err)
+	}
+	if captured.snapshot.GetMetadata().GetIndex() != commit {
+		t.Fatalf("captured %d, want the commit %d", captured.snapshot.GetMetadata().GetIndex(), commit)
+	}
+	ahead := proto.Clone(captured.snapshot).(*pb.Snapshot)
+	next := commit + 1
+	ahead.Metadata.Index = &next
+	driver.result = nodeCheckpointBuildResult{preparation: captured.preparation, snapshot: ahead}
+	driver.phase = nodeCheckpointPending
+	for range 5 {
+		if err := f.runtime.driveNodeCheckpoint(true); err != nil {
+			t.Fatalf("a capture ahead of the stored commit failed the runtime: %v", err)
+		}
+		if driver.phase != nodeCheckpointPending {
+			t.Fatalf("phase %d, want the capture to stay pending", driver.phase)
+		}
+	}
+	// Once the store knows the capture's commit, the same driver publishes.
+	driver.result.snapshot = captured.snapshot
+	if err := f.runtime.driveNodeCheckpoint(false); err != nil {
+		t.Fatal(err)
+	}
+	if driver.phase != nodeCheckpointSubmitted {
+		t.Fatalf("phase %d, want submitted", driver.phase)
+	}
+	if _, err := f.persistence.waitCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if base, err := f.group.CheckpointIndex(); err != nil || base != commit {
+		t.Fatalf("published base %d (%v), want %d", base, err, commit)
+	}
+}
