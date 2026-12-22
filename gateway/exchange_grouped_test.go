@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -104,10 +105,11 @@ func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
 		MaxAggregateBytes: 4 << 20,
 	}
 	var totals exchangeResultTotals
-	var got [][]shardservice.Cell
-	if err := consumeReducedPartition(ctx, stage, 0, 2, profile, &totals, &got); err != nil {
+	var reduced colwire.Rows
+	if err := consumeReducedPartition(ctx, stage, 0, 2, profile, &totals, &reduced); err != nil {
 		t.Fatalf("consumeReducedPartition: %v", err)
 	}
+	got := cellsOf(reduced)
 	if len(got) != len(expected) {
 		t.Fatalf("got %d rows, want %d", len(got), len(expected))
 	}

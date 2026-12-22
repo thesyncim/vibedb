@@ -178,8 +178,8 @@ func (r *Rows) Clone() Rows {
 	return out
 }
 
-// PayloadBytes estimates the JSON text of the rows, taking eight bytes for a
-// number that carries no spelling.
+// PayloadBytes estimates the JSON text of the rows, taking eight bytes for an
+// integer.
 func (r *Rows) PayloadBytes() uint64 { return r.payloadRange(0, r.n) }
 
 func (r *Rows) payloadRange(from, to int) uint64 {

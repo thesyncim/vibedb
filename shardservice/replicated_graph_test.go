@@ -68,7 +68,7 @@ func TestGraphProbeWire(t *testing.T) {
 		if err != nil || !bytes.Equal(page.IDs, ids) {
 			t.Fatal(err)
 		}
-		decoded.Rows[0][0].Null = true
+		JSONRow(&decoded.Rows, 0)[0].Null = true
 		if _, err = decoded.GraphPage(); err == nil {
 			t.Fatal("null graph result")
 		}

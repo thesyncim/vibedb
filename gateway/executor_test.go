@@ -171,7 +171,7 @@ func TestExecutorScatterMerge(t *testing.T) {
 	if res.ShardsFanned != 2 {
 		t.Fatalf("shards fanned = %d, want 2", res.ShardsFanned)
 	}
-	if got := decodeInts(t, res.Rows); !equalInts(got, []int64{1, 2, 3, 4}) {
+	if got := decodeInts(t, cellsOf(res.Rows)); !equalInts(got, []int64{1, 2, 3, 4}) {
 		t.Fatalf("merged rows = %v, want [1 2 3 4]", got)
 	}
 
@@ -225,7 +225,7 @@ func TestExecutorSingleShardPassthrough(t *testing.T) {
 	if res.RouteKind != distribution.RouteSingle || res.ShardsFanned != 1 {
 		t.Fatalf("route = %v fanning %d shards, want Single fanning 1", res.RouteKind, res.ShardsFanned)
 	}
-	if got := decodeInts(t, res.Rows); !equalInts(got, []int64{5}) {
+	if got := decodeInts(t, cellsOf(res.Rows)); !equalInts(got, []int64{5}) {
 		t.Fatalf("rows = %v, want [5]", got)
 	}
 }
@@ -265,7 +265,7 @@ func TestExecutorStaleGenerationRetry(t *testing.T) {
 	if refreshes != 1 {
 		t.Fatalf("refresh count = %d, want 1", refreshes)
 	}
-	if got := decodeInts(t, res.Rows); !equalInts(got, []int64{1, 2, 3, 4}) {
+	if got := decodeInts(t, cellsOf(res.Rows)); !equalInts(got, []int64{1, 2, 3, 4}) {
 		t.Fatalf("rows = %v, want [1 2 3 4]", got)
 	}
 	if m := e.Metrics(); m.Retries != 1 {
@@ -406,7 +406,7 @@ func TestFanoutGroupedBatchesCombinesMultipleFramesInRouteOrder(t *testing.T) {
 			schema = columns
 		}
 		return &shardservice.ShardResponse{
-			Kind: shardservice.ResponseRowBatch, Columns: schema, Rows: rows,
+			Kind: shardservice.ResponseRowBatch, Columns: schema, Rows: rowsOfJSON(rows),
 			RowBatch: shardservice.RowBatchReply{
 				Sequence: sequence, ColumnCount: 2, Final: final,
 			},
@@ -469,11 +469,11 @@ func TestFanoutGroupedBatchesCombinesMultipleFramesInRouteOrder(t *testing.T) {
 		}
 	}
 	want := [][2]string{{`"a"`, "3"}, {`"b"`, "1"}, {`"c"`, "1"}}
-	if len(result.Rows) != len(want) {
-		t.Fatalf("rows = %d, want %d", len(result.Rows), len(want))
+	if result.Rows.Len() != len(want) {
+		t.Fatalf("rows = %d, want %d", result.Rows.Len(), len(want))
 	}
 	for i := range want {
-		if gotKey, gotCount := string(result.Rows[i][0].Bytes), string(result.Rows[i][1].Bytes); gotKey != want[i][0] || gotCount != want[i][1] {
+		if gotKey, gotCount := string(shardservice.JSONRow(&result.Rows, i)[0].Bytes), string(shardservice.JSONRow(&result.Rows, i)[1].Bytes); gotKey != want[i][0] || gotCount != want[i][1] {
 			t.Fatalf("row %d = (%s,%s), want (%s,%s)",
 				i, gotKey, gotCount, want[i][0], want[i][1])
 		}

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -125,20 +126,20 @@ func goldenResponses() []goldenResponse {
 			name: "rows_two_columns",
 			resp: RowsResponse(
 				[]Column{{Name: "id", TypeOID: 20}, {Name: "doc", TypeOID: 114}},
-				[][]Cell{
+				rowsOfJSON([][]Cell{
 					{{Bytes: []byte("1")}, {Bytes: []byte(`{"x":1}`)}},
 					{{Bytes: []byte("2")}, {Null: true}},
-				},
+				}),
 			),
 		},
 		{
 			name: "rows_empty",
-			resp: RowsResponse([]Column{{Name: "n", TypeOID: 20}}, nil),
+			resp: RowsResponse([]Column{{Name: "n", TypeOID: 20}}, colwire.Rows{}),
 		},
 		{
 			name: "rows_position",
 			resp: func() *ShardResponse {
-				resp := RowsResponse([]Column{{Name: "id", TypeOID: 20}}, nil)
+				resp := RowsResponse([]Column{{Name: "id", TypeOID: 20}}, colwire.Rows{})
 				resp.HasReadPosition = true
 				resp.ReadPosition = goldenPosition(43)
 				return resp

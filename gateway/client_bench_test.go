@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -75,7 +76,7 @@ func serveBenchmarkShard(conn net.Conn) {
 		if _, err := shardservice.DecodeRequest(conn); err != nil {
 			return
 		}
-		if err := shardservice.EncodeResponse(conn, shardservice.RowsResponse(nil, nil)); err != nil {
+		if err := shardservice.EncodeResponse(conn, shardservice.RowsResponse(nil, colwire.Rows{})); err != nil {
 			return
 		}
 	}

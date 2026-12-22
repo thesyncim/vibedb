@@ -219,7 +219,7 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 	} {
 		call := makePointCall(test.sql, test.id)
 		direct, err := local.DoReplicatedCall(ctx, endpoint, &call)
-		if err != nil || direct.Response.Kind != shardservice.ReplicatedQueryResult || direct.SQL == nil || len(direct.SQL.Rows) != test.rows {
+		if err != nil || direct.Response.Kind != shardservice.ReplicatedQueryResult || direct.SQL == nil || direct.SQL.Rows.Len() != test.rows {
 			t.Fatalf("local point %s: response=%+v sql=%+v err=%v", test.name, direct.Response, direct.SQL, err)
 		}
 		wire, err := remote.DoReplicatedCall(ctx, endpoint, &call)
@@ -251,14 +251,14 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(direct.SQL, wire.SQL) || direct.Response.Kind != wire.Response.Kind || direct.Response.Refusal != wire.Response.Refusal || direct.Response.ReadApplied != wire.Response.ReadApplied {
 			t.Fatalf("local/TLS mismatch for %s: direct=%+v remote=%+v err=%v", sql, direct, wire, err)
 		}
-		if direct.SQL != nil && len(direct.SQL.Rows) != 0 && retained == nil {
+		if direct.SQL != nil && direct.SQL.Rows.Len() != 0 && retained == nil {
 			retained = direct.SQL
 		}
 	}
 	if remote.Stats().Dials == 0 || servers[leader].Stats().SemanticDispatch == 0 {
 		t.Fatal("both transport paths were not exercised")
 	}
-	if retained == nil || string(retained.Rows[0][0].Bytes) != `"a"` || string(retained.Rows[0][1].Bytes) != `""` {
+	if retained == nil || string(shardservice.JSONRow(&retained.Rows, 0)[0].Bytes) != `"a"` || string(shardservice.JSONRow(&retained.Rows, 0)[1].Bytes) != `""` {
 		t.Fatalf("retained point result=%+v", retained)
 	}
 	for _, transport := range []gateway.ReplicatedCallRoundTripper{local, remote} {
@@ -300,7 +300,7 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 	if _, err := local.DoReplicatedCall(ctx, endpoint, &call); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(retained.Rows[0][1].Bytes, []byte(`""`)) {
+	if !bytes.Equal(shardservice.JSONRow(&retained.Rows, 0)[1].Bytes, []byte(`""`)) {
 		t.Fatal("retained local result changed after owner reuse")
 	}
 	// Public and local services remain reachable while consensus peers are

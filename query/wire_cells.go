@@ -67,10 +67,13 @@ func CleanStringSpelling(c *Cell) []byte {
 	return c.raw
 }
 
-// CellPayloadSize is the length of c's JSON spelling, or 8 for a number that
-// carries none.
+// CellPayloadSize is the length of c's JSON spelling, or 8 for an integer,
+// whether or not c carries its spelling: a cell and the copy of it that crossed
+// the wire have the same size.
 func CellPayloadSize(c *Cell) int {
 	switch {
+	case c.flag&cellInteger != 0:
+		return 8
 	case c.raw != nil:
 		return len(c.raw)
 	case c.kind == TypeString:

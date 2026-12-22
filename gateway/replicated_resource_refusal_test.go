@@ -253,13 +253,13 @@ func TestSQLCursorStepPreservesMemoryRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
+	_, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
 	if !errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded) || errors.Is(err, ErrSQLCursorLost) || client.data != 1 {
 		t.Fatal(err, client.data)
 	}
 
 	client.refusal = shardservice.ReplicatedRefusalUnauthorized
-	_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
+	_, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
 	if !errors.Is(err, ErrReplicatedUnauthorized) || errors.Is(err, ErrSQLCursorLost) || client.data != 2 {
 		t.Fatal(err, client.data)
 	}
@@ -267,7 +267,7 @@ func TestSQLCursorStepPreservesMemoryRefusal(t *testing.T) {
 	for i, cause := range []error{resourceguard.ErrMemoryWatermarkExceeded, nodemem.ErrQueryShed,
 		nodemem.ErrConnectionMemory, ErrReplicatedUnauthorized} {
 		client.failure = fmt.Errorf("local admission: %w", cause)
-		_, _, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
+		_, err = executor.stepSQLCursor(t.Context(), route, req, size, pin)
 		if !errors.Is(err, cause) || errors.Is(err, ErrSQLCursorLost) || client.data != 3+i {
 			t.Fatal(err, client.data)
 		}

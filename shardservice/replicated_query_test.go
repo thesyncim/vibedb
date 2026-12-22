@@ -335,8 +335,8 @@ func TestSQLExecutionQuotaPreservesNativeCapacity(t *testing.T) {
 func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 	responses := []*ShardResponse{
 		{Kind: ResponseRows},
-		{Kind: ResponseRows, Columns: []Column{{Name: "answer", TypeOID: 23}}, Rows: [][]Cell{{{Bytes: []byte("42")}}, {{Null: true}}, {{Bytes: []byte{}}}}},
-		{Kind: ResponseRows, Columns: []Column{{Name: strings.Repeat("column", 12000)}}, Rows: [][]Cell{{{Bytes: []byte(strings.Repeat("x", 70000))}}}},
+		{Kind: ResponseRows, Columns: []Column{{Name: "answer", TypeOID: 23}}, Rows: rowsOfJSON([][]Cell{{{Bytes: []byte("42")}}, {{Null: true}}, {{Bytes: []byte{}}}})},
+		{Kind: ResponseRows, Columns: []Column{{Name: strings.Repeat("column", 12000)}}, Rows: rowsOfJSON([][]Cell{{{Bytes: []byte(strings.Repeat("x", 70000))}}})},
 		NewErrorResponse(ErrorMalformedRequest, "invalid query"),
 		NewErrorResponse(ErrorMalformedRequest, strings.Repeat("error", 14000)),
 	}
@@ -351,7 +351,7 @@ func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 			}
 		}
 	}
-	if replicatedSQLResponseFits(nil, 100) || replicatedSQLResponseFits(&ShardResponse{Kind: ResponseRows, Rows: [][]Cell{{{Null: true}}}}, 100) {
+	if replicatedSQLResponseFits(nil, 100) || replicatedSQLResponseFits(&ShardResponse{Kind: ResponseRows, Rows: rowsOfJSON([][]Cell{{{Null: true}}})}, 100) {
 		t.Fatal("invalid shape accepted")
 	}
 }

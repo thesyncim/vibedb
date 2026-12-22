@@ -381,10 +381,10 @@ func TestGlobalIndexBaseCallsCarrySortedNativePrimaryCandidates(t *testing.T) {
 	}
 	response := shardservice.RowsResponse(
 		[]shardservice.Column{{Name: "locator"}},
-		[][]shardservice.Cell{
+		rowsOfJSON([][]shardservice.Cell{
 			{{Bytes: []byte(`["tenant-7","message-z"]`)}},
 			{{Bytes: []byte(`["tenant-7","message-a"]`)}},
-		},
+		}),
 	)
 	calls, _, err := globalIndexBaseCalls(program, response, &Query{
 		SQL:    `SELECT id FROM messages WHERE email = ?`,

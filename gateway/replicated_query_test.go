@@ -97,9 +97,9 @@ func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint Replica
 		name, value = "count(*)", "2"
 	}
 	var encoded bytes.Buffer
-	response := shardservice.RowsResponse([]shardservice.Column{{Name: name, TypeOID: 114}}, [][]shardservice.Cell{{{Bytes: []byte(value)}}})
+	response := shardservice.RowsResponse([]shardservice.Column{{Name: name, TypeOID: 114}}, rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(value)}}}))
 	if c.nullResult {
-		response = shardservice.RowsResponse([]shardservice.Column{{Name: name, TypeOID: 114}}, [][]shardservice.Cell{{{Null: true}}})
+		response = shardservice.RowsResponse([]shardservice.Column{{Name: name, TypeOID: 114}}, rowsOfJSON([][]shardservice.Cell{{{Null: true}}}))
 	}
 	if c.sqlError {
 		message := c.sqlErrorMessage
@@ -124,13 +124,13 @@ func TestRF3SQLRetriesNoStateUnavailableAfterRefreshingLeaderHint(t *testing.T) 
 	}
 	query := Query{SQL: `SELECT id FROM messages WHERE id = 'a'`, Class: ClassBatch}
 	result, err := executor.Query(ctx, query)
-	if err != nil || result == nil || len(result.Rows) != 1 || client.queries != 1 {
+	if err != nil || result == nil || result.Rows.Len() != 1 || client.queries != 1 {
 		t.Fatalf("priming result=%+v err=%v queries=%d probes=%d", result, err, client.queries, client.probes)
 	}
 	primingProbes := client.probes
 	client.noStateOnce = true
 	result, err = executor.Query(ctx, query)
-	if err != nil || result == nil || len(result.Rows) != 1 || client.queries != 2 || client.probes-primingProbes < 2 {
+	if err != nil || result == nil || result.Rows.Len() != 1 || client.queries != 2 || client.probes-primingProbes < 2 {
 		t.Fatalf("retry result=%+v err=%v queries=%d probes=%d priming=%d", result, err, client.queries, client.probes, primingProbes)
 	}
 }
@@ -148,7 +148,7 @@ func TestRF3SQLCallerCancelDuringAStateFreeRefusalReportsTheCancellation(t *test
 		t.Fatal(err)
 	}
 	query := Query{SQL: `SELECT id FROM messages WHERE id = 'a'`, Class: ClassBatch}
-	if result, err := executor.Query(base, query); err != nil || result == nil || len(result.Rows) != 1 {
+	if result, err := executor.Query(base, query); err != nil || result == nil || result.Rows.Len() != 1 {
 		t.Fatalf("priming result=%+v err=%v", result, err)
 	}
 	ctx, cancel := context.WithCancel(base)
@@ -240,11 +240,11 @@ func TestRF3SQLReusesTargetingScatterGlobalOrderAndAggregate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(result.Rows) != 1 || client.queries-before != test.calls || result.ShardsFanned != test.calls {
+		if result.Rows.Len() != 1 || client.queries-before != test.calls || result.ShardsFanned != test.calls {
 			t.Fatalf("%s: rows=%v calls=%d shards=%d", test.sql, result.Rows, client.queries-before, result.ShardsFanned)
 		}
-		if test.want != "" && string(result.Rows[0][0].Bytes) != test.want {
-			t.Fatalf("%s: got %s", test.sql, result.Rows[0][0].Bytes)
+		if test.want != "" && string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != test.want {
+			t.Fatalf("%s: got %s", test.sql, shardservice.JSONRow(&result.Rows, 0)[0].Bytes)
 		}
 		if len(result.Observations) != test.calls {
 			t.Fatalf("missing group cuts: %+v", result.Observations)
@@ -309,7 +309,7 @@ func TestRF3SQLReachesAShardWhoseFenceTrailsTheManifestVersion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", statement, err)
 		}
-		if len(result.Rows) != 1 || client.queries == before {
+		if result.Rows.Len() != 1 || client.queries == before {
 			t.Fatalf("%s: rows=%v calls=%d", statement, result.Rows, client.queries-before)
 		}
 	}

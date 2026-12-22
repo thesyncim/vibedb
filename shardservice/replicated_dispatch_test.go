@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
@@ -253,7 +254,7 @@ func TestDetachReplicatedReplyCopiesSQLAndReleasesAdmissionLease(t *testing.T) {
 			Response: ReplicatedResponse{Kind: ReplicatedQueryResult, Value: responseBytes},
 			SQL: &ShardResponse{Kind: ResponseRows,
 				Columns: []Column{{Name: "value"}},
-				Rows:    [][]Cell{{{Bytes: resultBytes}}}},
+				Rows:    rowsOfJSON([][]Cell{{{Bytes: resultBytes}}})},
 		},
 		readLease: readLease, frameBudget: &budget, frameBytes: 64,
 	}
@@ -266,7 +267,7 @@ func TestDetachReplicatedReplyCopiesSQLAndReleasesAdmissionLease(t *testing.T) {
 	}
 	responseBytes[0] = 'X'
 	resultBytes[0] = 'X'
-	if detached.Response.Value[0] == 'X' || detached.SQL.Rows[0][0].Bytes[0] == 'X' {
+	if detached.Response.Value[0] == 'X' || JSONRow(&detached.SQL.Rows, 0)[0].Bytes[0] == 'X' {
 		t.Fatal("detached reply aliases released response storage")
 	}
 	lease.Release()
@@ -561,7 +562,7 @@ func TestSemanticDispatchRetainsSharedAdmissionUntilRelease(t *testing.T) {
 
 func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) {
 	name, message, value := []byte("name"), []byte("message"), []byte("value")
-	result := &ShardResponse{Kind: ResponseRows, Columns: []Column{{Name: unsafe.String(&name[0], len(name))}}, Rows: [][]Cell{{{Bytes: value}}}}
+	result := &ShardResponse{Kind: ResponseRows, Columns: []Column{{Name: unsafe.String(&name[0], len(name))}}, Rows: rowsOfJSON([][]Cell{{{Bytes: value}}})}
 	response := ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: replicatedWireState(testReplicatedServingState()), ReadApplied: 1, sqlResult: result}
 	var encoded bytes.Buffer
 	if err := EncodeReplicatedResponse(&encoded, &response); err != nil {
@@ -572,7 +573,7 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 		t.Fatalf("semantic result lost at socket boundary: %+v %v", wire, err)
 	}
 	decoded, err := DecodeResponse(bytes.NewReader(wire.Value))
-	if err != nil || string(decoded.Rows[0][0].Bytes) != "value" {
+	if err != nil || string(JSONRow(&decoded.Rows, 0)[0].Bytes) != "value" {
 		t.Fatalf("SQL response=%+v err=%v", decoded, err)
 	}
 	lease := &replicatedReplyLease{reply: &ReplicatedReply{Response: response, SQL: result}}
@@ -582,16 +583,16 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 	}
 	errorResult := cloneShardResponse(&ShardResponse{Kind: ResponseError, ErrorKind: ErrorMalformedRequest, ErrorMessage: unsafe.String(&message[0], len(message))})
 	name[0], message[0], value[0] = 'X', 'X', 'X'
-	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(detached.SQL.Rows[0][0].Bytes) != "value" {
+	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(JSONRow(&detached.SQL.Rows, 0)[0].Bytes) != "value" {
 		t.Fatal("detached result aliases released storage")
 	}
 	if err := ValidateReplicatedReply(detached); err != nil {
 		t.Fatal(err)
 	}
 	invalid := *detached.SQL
-	invalid.Rows = make([][]Cell, maxRows+1)
+	invalid.Rows = colwire.RowsOf(nil, nil)
 	if replicatedSemanticSQLResultValid(&invalid) {
-		t.Fatal("over-limit zero-column rows accepted")
+		t.Fatal("rows without columns accepted")
 	}
 	invalid = ShardResponse{Kind: ResponseError, ErrorKind: ErrorKind(255), ErrorMessage: "invalid"}
 	if replicatedSemanticSQLResultValid(&invalid) {
@@ -603,7 +604,7 @@ func TestSemanticDispatchDecodesDirectSQLFrame(t *testing.T) {
 	result := &ShardResponse{
 		Kind:    ResponseRows,
 		Columns: []Column{{Name: "value"}},
-		Rows:    [][]Cell{{{Bytes: []byte(`42`)}}},
+		Rows:    rowsOfJSON([][]Cell{{{Bytes: []byte(`42`)}}}),
 	}
 	var frame bytes.Buffer
 	if err := EncodeResponse(&frame, result); err != nil {
@@ -621,8 +622,8 @@ func TestSemanticDispatchDecodesDirectSQLFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(reply.Response.Value) != 0 || reply.SQL == nil ||
-		len(reply.SQL.Rows) != 1 || len(reply.SQL.Rows[0]) != 1 ||
-		string(reply.SQL.Rows[0][0].Bytes) != "42" {
+		reply.SQL.Rows.Len() != 1 || reply.SQL.Rows.Columns() != 1 ||
+		string(JSONRow(&reply.SQL.Rows, 0)[0].Bytes) != "42" {
 		t.Fatalf("decoded semantic reply = %+v", reply)
 	}
 	if err := ValidateReplicatedReply(reply); err != nil {

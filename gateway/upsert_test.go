@@ -31,7 +31,7 @@ func TestSingleShardUpsertUsesAtomicConflictAction(t *testing.T) {
 			t.Fatalf("upsert result=%+v err=%v", result, err)
 		}
 		result, err = executor.Query(t.Context(), Query{SQL: `SELECT n FROM messages WHERE tenant_id=?`, Params: []shardservice.Param{shardservice.StringParam(key)}})
-		if err != nil || result == nil || len(result.Rows) != 1 || joinedSQLCells(result.Rows[0]) != tc.want {
+		if err != nil || result == nil || result.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&result.Rows, 0)) != tc.want {
 			t.Fatalf("read result=%+v err=%v want=%s", result, err, tc.want)
 		}
 	}

@@ -286,25 +286,25 @@ func assertFTSParity(t *testing.T, name string, want, got *Result, scoreCol int)
 			t.Fatalf("%s: col[%d] name got=%q want=%q", name, i, got.Columns[i].Name, want.Columns[i].Name)
 		}
 	}
-	if len(got.Rows) != len(want.Rows) {
-		t.Fatalf("%s: row count got=%d want=%d", name, len(got.Rows), len(want.Rows))
+	if got.Rows.Len() != want.Rows.Len() {
+		t.Fatalf("%s: row count got=%d want=%d", name, got.Rows.Len(), want.Rows.Len())
 	}
-	for i := range want.Rows {
+	for i := range want.Rows.Len() {
 		if scoreCol >= 0 {
-			ws := decodeFloatCell(t, want.Rows[i][scoreCol])
-			gs := decodeFloatCell(t, got.Rows[i][scoreCol])
+			ws := decodeFloatCell(t, shardservice.JSONRow(&want.Rows, i)[scoreCol])
+			gs := decodeFloatCell(t, shardservice.JSONRow(&got.Rows, i)[scoreCol])
 			if math.Abs(ws-gs) > 1e-12 {
 				t.Fatalf("%s: row %d score mismatch: got=%.15g want=%.15g (gotRow=%+v wantRow=%+v)",
-					name, i, gs, ws, got.Rows[i], want.Rows[i])
+					name, i, gs, ws, shardservice.JSONRow(&got.Rows, i), shardservice.JSONRow(&want.Rows, i))
 			}
 		}
-		for c := range want.Rows[i] {
+		for c := range shardservice.JSONRow(&want.Rows, i) {
 			if c == scoreCol {
 				continue
 			}
-			if string(got.Rows[i][c].Bytes) != string(want.Rows[i][c].Bytes) || got.Rows[i][c].Null != want.Rows[i][c].Null {
+			if string(shardservice.JSONRow(&got.Rows, i)[c].Bytes) != string(shardservice.JSONRow(&want.Rows, i)[c].Bytes) || shardservice.JSONRow(&got.Rows, i)[c].Null != shardservice.JSONRow(&want.Rows, i)[c].Null {
 				t.Fatalf("%s: row %d col %d mismatch: got=%q want=%q",
-					name, i, c, string(got.Rows[i][c].Bytes), string(want.Rows[i][c].Bytes))
+					name, i, c, string(shardservice.JSONRow(&got.Rows, i)[c].Bytes), string(shardservice.JSONRow(&want.Rows, i)[c].Bytes))
 			}
 		}
 	}
@@ -464,10 +464,10 @@ func TestGatewayDistributedFTSSkewedAndEmptyShards(t *testing.T) {
 	}
 	assertFTSParity(t, "SkewedAndEmptyShards", want, got, 1)
 
-	if len(got.Rows) < 2 {
-		t.Fatalf("expected at least 2 rows, got %d", len(got.Rows))
+	if got.Rows.Len() < 2 {
+		t.Fatalf("expected at least 2 rows, got %d", got.Rows.Len())
 	}
-	topID := decodeJSONStringCell(t, got.Rows[0][0])
+	topID := decodeJSONStringCell(t, shardservice.JSONRow(&got.Rows, 0)[0])
 	if topID != "skew-rare" {
 		t.Fatalf("expected skew-rare to rank #1 under global BM25, got %q", topID)
 	}
@@ -486,7 +486,7 @@ func TestGatewayDistributedFTSErrorFailClosedAndBounds(t *testing.T) {
 			SQL: `SELECT id, SCORE() FROM docs WHERE body ==> 'quantum' ORDER BY SCORE() DESC LIMIT 10`,
 		})
 		if err == nil {
-			t.Fatalf("expected error on blackholed shard, got %d rows", len(res.Rows))
+			t.Fatalf("expected error on blackholed shard, got %d rows", res.Rows.Len())
 		}
 	})
 
@@ -672,7 +672,7 @@ func TestGatewayDistributedFTSMergeZeroAlloc(t *testing.T) {
 		}
 		results[s] = shardservice.RowsResponse(
 			[]shardservice.Column{{Name: "id", TypeOID: 114}, {Name: "score", TypeOID: 114}},
-			rows,
+			rowsOfJSON(rows),
 		)
 	}
 
@@ -680,7 +680,7 @@ func TestGatewayDistributedFTSMergeZeroAlloc(t *testing.T) {
 	defer putFTSMergeScratch(scratch)
 
 	// Warm up buffers.
-	_, err := mergeFTSTopK(scratch, results, 1, 0, 10, true, false)
+	_, err := mergeFTSTopK(scratch, results, 1, 0, 10, true)
 	if err != nil {
 		t.Fatalf("warmup mergeFTSTopK: %v", err)
 	}
@@ -744,8 +744,8 @@ func BenchmarkGatewayDistributedFTS(b *testing.B) {
 		if err != nil {
 			b.Fatalf("query failed: %v", err)
 		}
-		if len(res.Rows) != 10 {
-			b.Fatalf("got %d rows, want 10", len(res.Rows))
+		if res.Rows.Len() != 10 {
+			b.Fatalf("got %d rows, want 10", res.Rows.Len())
 		}
 	}
 }

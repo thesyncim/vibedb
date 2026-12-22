@@ -369,7 +369,7 @@ func BenchmarkReplyEncode(b *testing.B) {
 							if err != nil {
 								b.Fatal(err)
 							}
-							for r, row := range response.Rows {
+							for r, row := range JSONRows(&response.Rows) {
 								for c, cell := range row {
 									if cell.Null {
 										parsed[c*rows+r] = query.NullCell()

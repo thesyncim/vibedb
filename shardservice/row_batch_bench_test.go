@@ -18,9 +18,9 @@ func BenchmarkDecodeRowDelivery(b *testing.B) {
 		name string
 		resp *ShardResponse
 	}{
-		{name: "single_frame", resp: RowsResponse(columns, rows)},
+		{name: "single_frame", resp: RowsResponse(columns, rowsOfJSON(rows))},
 		{name: "row_batch", resp: &ShardResponse{
-			Kind: ResponseRowBatch, Columns: columns, Rows: rows,
+			Kind: ResponseRowBatch, Columns: columns, Rows: rowsOfJSON(rows),
 			RowBatch: RowBatchReply{ColumnCount: 2, Final: true},
 		}},
 	}

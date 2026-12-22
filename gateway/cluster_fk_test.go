@@ -464,7 +464,7 @@ func (f *fkBatchingTransport) DoReplicated(_ context.Context, endpoint Replicate
 		cols[i] = shardservice.Column{Name: "col", TypeOID: 114}
 	}
 	var encoded bytes.Buffer
-	resp := shardservice.RowsResponse(cols, rows)
+	resp := shardservice.RowsResponse(cols, rowsOfJSON(rows))
 	if err := shardservice.EncodeResponse(&encoded, resp); err != nil {
 		return nil, err
 	}

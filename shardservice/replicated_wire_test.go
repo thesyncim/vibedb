@@ -1472,10 +1472,10 @@ func TestEncodeReplicatedResponseDirectSQLResultMatchesCanonical(t *testing.T) {
 					{Name: "very_long_column_name_exceeding_default_heuristic_width", TypeOID: pgOIDJSON},
 					{Name: "note", TypeOID: pgOIDJSON},
 				},
-				[][]Cell{
+				rowsOfJSON([][]Cell{
 					{{Bytes: []byte("1")}, {Bytes: []byte(`"alpha"`)}},
 					{{Bytes: []byte("2")}, {Null: true}},
-				},
+				}),
 			),
 		},
 		{
@@ -1679,7 +1679,7 @@ func BenchmarkEncodeReplicatedResponseSQLResult(b *testing.B) {
 	sqlResp := RowsResponse([]Column{
 		{Name: "id", TypeOID: pgOIDJSON},
 		{Name: "score", TypeOID: pgOIDJSON},
-	}, rows)
+	}, rowsOfJSON(rows))
 	response := &ReplicatedResponse{
 		Kind:        ReplicatedQueryResult,
 		HasState:    true,

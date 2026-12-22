@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	queryplanner "github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -160,35 +162,16 @@ func TestE2ELocalGroupsEqualCentralCombiner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(local.Rows) != 4 || len(local.Rows) != len(central.Rows) {
-		t.Fatalf("row counts %d/%d", len(local.Rows), len(central.Rows))
+	if local.Rows.Len() != 4 || local.Rows.Len() != central.Rows.Len() {
+		t.Fatalf("row counts %d/%d", local.Rows.Len(), central.Rows.Len())
 	}
-	for i, row := range local.Rows {
+	for i, row := range shardservice.JSONRows(&local.Rows) {
 		for j, cell := range row {
-			want := central.Rows[i][j]
+			want := shardservice.JSONRow(&central.Rows, i)[j]
 			if cell.Null != want.Null || string(cell.Bytes) != string(want.Bytes) {
 				t.Fatalf("row %d col %d = %+v want %+v", i, j, cell, want)
 			}
 		}
-	}
-}
-
-func TestGroupedBatchOwnsData(t *testing.T) {
-	source := [][]shardservice.Cell{
-		{{Bytes: []byte("tenant")}, {Bytes: []byte("17")}},
-		{{Null: true}, {Bytes: []byte("23")}},
-	}
-	owned := appendGroupedBatch(nil, source)
-	source[0][0].Bytes[0] = 'X'
-	source[1][0].Null = false
-	if string(owned[0][0].Bytes) != "tenant" || !owned[1][0].Null {
-		t.Fatal("batch retains borrowed data")
-	}
-	// Appending to a cell or row must not overwrite an adjacent arena entry.
-	owned[0][0].Bytes = append(owned[0][0].Bytes, 'x')
-	owned[0] = append(owned[0], shardservice.Cell{Bytes: []byte("new")})
-	if string(owned[0][1].Bytes) != "17" || !owned[1][0].Null || string(owned[1][1].Bytes) != "23" {
-		t.Fatal("arena capacities permit cross-row mutation")
 	}
 }
 
@@ -302,9 +285,9 @@ func BenchmarkCostedGlobalIndexBind(b *testing.B) {
 
 func BenchmarkGroupedLocalityFinalization(b *testing.B) {
 	const n = 10000
-	rows := make([][]shardservice.Cell, n)
-	for i := range rows {
-		rows[i] = []shardservice.Cell{{Bytes: []byte(fmt.Sprint(i))}, {Bytes: []byte("1")}}
+	rows := colwire.NewRows(2, n)
+	for i := range n {
+		rows.AppendRow(query.Int64Cell(int64(i)), query.Int64Cell(1))
 	}
 	for _, local := range []bool{false, true} {
 		name := "central-combine"
@@ -316,26 +299,26 @@ func BenchmarkGroupedLocalityFinalization(b *testing.B) {
 			b.ReportMetric(n, "groups/op")
 			for b.Loop() {
 				if local {
-					var out [][]shardservice.Cell
-					for start := 0; start < len(rows); start += int(distributedBatchRows) {
-						out = appendGroupedBatch(out, rows[start:min(start+int(distributedBatchRows), len(rows))])
+					var out colwire.Rows
+					for start := 0; start < n; start += int(distributedBatchRows) {
+						batch := rows.Slice(start, min(start+int(distributedBatchRows), n))
+						owned := batch.Clone()
+						out.AppendRange(&owned, 0, owned.Len())
 					}
-					if len(out) != n {
-						b.Fatal(len(out))
+					if out.Len() != n {
+						b.Fatal(out.Len())
 					}
 				} else {
 					merger, err := newGroupedAggregateMerger([]sqlast.AggKind{sqlast.AggNone, sqlast.AggCount}, nil, []int{0}, 256<<20)
 					if err != nil {
 						b.Fatal(err)
 					}
-					for _, row := range rows {
-						if err := merger.add(row); err != nil {
-							b.Fatal(err)
-						}
+					if _, err := merger.add(&rows); err != nil {
+						b.Fatal(err)
 					}
 					out, err := merger.finish()
-					if err != nil || len(out) != n {
-						b.Fatalf("groups=%d: %v", len(out), err)
+					if err != nil || out.Len() != n {
+						b.Fatalf("groups=%d: %v", out.Len(), err)
 					}
 				}
 			}

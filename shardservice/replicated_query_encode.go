@@ -200,19 +200,29 @@ func stampEncodedSQLObservedTimestampInto(encoded []byte, ts hlc.Timestamp, limi
 	return out, nil
 }
 
-// materializeSQLReadCursor copies the cursor's rows into an owned response for
-// a caller in this process. It charges what encodeSQLReadCursor bounds, the
-// names and the values before compression, against limit.
-func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) (*ShardResponse, error) {
+// materializeBudget returns what is left of limit for the values of a result
+// after its frame and column names.
+func materializeBudget(names []string, limit int) (int, error) {
 	if len(names) > maxColumns {
-		return nil, errFieldTooLarge
+		return 0, errFieldTooLarge
 	}
 	left := min(limit, maxFrameBody+5) - 16
 	for _, name := range names {
 		left -= 8 + len(name)
 	}
 	if left < 0 {
-		return nil, errSQLReadFrameBound
+		return 0, errSQLReadFrameBound
+	}
+	return left, nil
+}
+
+// materializeSQLReadCursor copies the cursor's rows into an owned response for
+// a caller in this process. It charges what encodeSQLReadCursor bounds, the
+// names and the values before compression, against limit.
+func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) (*ShardResponse, error) {
+	left, err := materializeBudget(names, limit)
+	if err != nil {
+		return nil, err
 	}
 	columns := make([]Column, len(names))
 	for i, name := range names {
@@ -261,27 +271,11 @@ func materializeSQLReadCursorDirect(
 	target.RowCount = 0
 	target.WireBytes = 0
 	target.PayloadBytes = 0
-	var payload uint64
-	if len(names) > maxColumns {
-		return nil, errFieldTooLarge
+	left, err := materializeBudget(names, limit)
+	if err != nil {
+		return nil, err
 	}
-	limit = min(limit, maxFrameBody+5)
-	size := 16
-	take := func(n int) bool {
-		if n < 0 || n > limit-size {
-			return false
-		}
-		size += n
-		return true
-	}
-	if !take(0) {
-		return nil, errSQLReadFrameBound
-	}
-	for _, name := range names {
-		if !take(8) || !take(len(name)) {
-			return nil, errSQLReadFrameBound
-		}
-	}
+	budget, frame := left, min(limit, maxFrameBody+5)
 	cols := len(names)
 	dst := target.Result
 	prevCols := dst.Columns
@@ -307,56 +301,32 @@ func materializeSQLReadCursorDirect(
 	if target.Arena != nil {
 		arena = (*target.Arena)[:0]
 	}
-	next, err := cursor.NextWithCancel(cancel)
-	if err != nil {
-		return nil, err
-	}
-	if !next {
-		if target.Arena != nil {
-			*target.Arena = arena
-		}
-		target.Populated = true
-		target.RowCount = 0
-		target.WireBytes = uint64(size)
-		return directSQLRowsResponse, nil
-	}
-	if cols == 0 {
-		return nil, errSQLReadFrameBound
-	}
+	var run colwire.Rows
 	rows := 0
 	for {
-		rows++
-		if rows > maxRows {
-			return nil, errSQLReadFrameBound
-		}
-		for col := range cols {
-			if !take(1) {
-				return nil, errSQLReadFrameBound
-			}
-			cell := cursor.Cell(col)
-			if cell.IsNull() {
-				dst.Columns[col].Cells = append(dst.Columns[col].Cells, query.NullCell())
-				continue
-			}
-			owned, nextArena := query.OwnCellInto(arena, cell)
-			arena = nextArena
-			dst.Columns[col].Cells = append(dst.Columns[col].Cells, owned)
-			wireLen := len(owned.Payload())
-			if wireLen == 0 {
-				var scratch [32]byte
-				wireLen = len(owned.AppendJSON(scratch[:0]))
-			}
-			if !take(4) || !take(wireLen) {
-				return nil, errSQLReadFrameBound
-			}
-			payload += uint64(wireLen)
-		}
-		next, err = cursor.NextWithCancel(cancel)
+		n, err := cursor.NextRun(sqlCursorInputRows, cancel)
 		if err != nil {
 			return nil, err
 		}
-		if !next {
+		if n == 0 {
 			break
+		}
+		if rows += n; cols == 0 || rows > maxRows {
+			return nil, errSQLReadFrameBound
+		}
+		run.SetRun(&cursor, cols, n)
+		size := run.PayloadBytes()
+		if size > uint64(left) {
+			return nil, errSQLReadFrameBound
+		}
+		left -= int(size)
+		for c := range cols {
+			cells := dst.Columns[c].Cells
+			for _, cell := range run.Column(c) {
+				cell, arena = query.OwnCellInto(arena, cell)
+				cells = append(cells, cell)
+			}
+			dst.Columns[c].Cells = cells
 		}
 	}
 	dst.RowCount = rows
@@ -365,7 +335,7 @@ func materializeSQLReadCursorDirect(
 	}
 	target.Populated = true
 	target.RowCount = rows
-	target.WireBytes = uint64(size)
-	target.PayloadBytes = payload
+	target.WireBytes = uint64(frame - left)
+	target.PayloadBytes = uint64(budget - left)
 	return directSQLRowsResponse, nil
 }

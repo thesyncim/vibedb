@@ -28,16 +28,11 @@ func TestDirectSQLTargetPayloadMatchesSocketCells(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket, _, err := materializeSQLReadCursor(socketCursor, names, MaxReplicatedSQLResultBytes, nil)
+	socket, err := materializeSQLReadCursor(socketCursor, names, MaxReplicatedSQLResultBytes, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var want uint64
-	for _, row := range socket.Rows {
-		for _, c := range row {
-			want += uint64(len(c.Bytes))
-		}
-	}
+	want := socket.Rows.PayloadBytes()
 	directCursor, err := query.NewResultCursor(result)
 	if err != nil {
 		t.Fatal(err)

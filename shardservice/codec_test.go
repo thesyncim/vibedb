@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
@@ -576,35 +577,35 @@ func TestResponseRoundTrip(t *testing.T) {
 			name: "rows",
 			resp: RowsResponse(
 				[]Column{{Name: "id", TypeOID: 20}, {Name: "doc", TypeOID: 114}},
-				[][]Cell{
+				rowsOfJSON([][]Cell{
 					{{Bytes: []byte("1")}, {Bytes: []byte(`{"x":1}`)}},
 					{{Bytes: []byte("2")}, {Null: true}},
-				},
+				}),
 			),
 		},
 		{
 			name: "rows_empty",
-			resp: RowsResponse([]Column{{Name: "n", TypeOID: 20}}, nil),
+			resp: RowsResponse([]Column{{Name: "n", TypeOID: 20}}, colwire.Rows{}),
 		},
 		{
 			name: "row_batch_first",
 			resp: &ShardResponse{
 				Kind: ResponseRowBatch, Columns: []Column{{Name: "id", TypeOID: 114}},
-				Rows:     [][]Cell{{{Bytes: []byte(`"a"`)}}},
+				Rows:     rowsOfJSON([][]Cell{{{Bytes: []byte(`"a"`)}}}),
 				RowBatch: RowBatchReply{ColumnCount: 1},
 			},
 		},
 		{
 			name: "row_batch_continuation_final",
 			resp: &ShardResponse{
-				Kind: ResponseRowBatch, Rows: [][]Cell{{{Null: true}}},
+				Kind: ResponseRowBatch, Rows: rowsOfJSON([][]Cell{{{Null: true}}}),
 				RowBatch: RowBatchReply{Sequence: 3, ColumnCount: 1, Final: true},
 			},
 		},
 		{
 			name: "document_scan_page",
 			resp: func() *ShardResponse {
-				resp := RowsResponse(
+				resp := RecordsResponse(
 					[]Column{{Name: "primary_key"}, {Name: "document"}},
 					[][]Cell{{{Bytes: []byte{1, 'a'}}, {Bytes: []byte(`{"id":"a"}`)}}},
 				)
@@ -1414,7 +1415,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 			enc: func() error {
 				return EncodeResponse(io.Discard, &ShardResponse{
 					Kind: ResponseRowBatch, Columns: []Column{{Name: "id"}},
-					Rows:     [][]Cell{{{Bytes: []byte("1")}}},
+					Rows:     rowsOfJSON([][]Cell{{{Bytes: []byte("1")}}}),
 					RowBatch: RowBatchReply{Sequence: 1, ColumnCount: 1, Final: true},
 				})
 			},
@@ -1426,7 +1427,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeResponse(io.Discard, &ShardResponse{
 					Kind:    ResponseRows,
 					Columns: []Column{{Name: "a"}, {Name: "b"}},
-					Rows:    [][]Cell{{{Bytes: []byte("x")}}}, // one cell, two columns
+					Rows:    rowsOfJSON([][]Cell{{{Bytes: []byte("x")}}}), // one cell, two columns
 				})
 			},
 			want: errRowArity,
@@ -1698,7 +1699,7 @@ var sinkBytes []byte
 func BenchmarkFrameEncoderOwned(b *testing.B) {
 	resp := RowsResponse(
 		[]Column{{Name: "id", TypeOID: 23}, {Name: "score", TypeOID: 701}},
-		[][]Cell{{{Bytes: []byte("7")}, {Bytes: []byte("9.5")}}},
+		rowsOfJSON([][]Cell{{{Bytes: []byte("7")}, {Bytes: []byte("9.5")}}}),
 	)
 	var enc FrameEncoder
 	b.ReportAllocs()

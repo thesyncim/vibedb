@@ -1,12 +1,11 @@
 package gateway
 
 import (
-	"errors"
 	"math"
 	"slices"
-	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -15,7 +14,7 @@ func BenchmarkSQLMergeWindow(b *testing.B) {
 	for shard := range 8 {
 		r := rowsOf()
 		for i := range 1024 {
-			r.Rows = append(r.Rows, []shardservice.Cell{cell(strconv.Itoa(i*8 + shard))})
+			r.Rows.AppendRow(query.Int64Cell(int64(i*8 + shard)))
 		}
 		parts = append(parts, r)
 	}
@@ -30,8 +29,8 @@ func BenchmarkSQLMergeWindow(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				_, rows, err := mergeRowsWindow(parts, tc.order, tc.offset, tc.limit, true)
-				if err != nil || len(rows) != tc.limit {
-					b.Fatal(len(rows), err)
+				if err != nil || rows.Len() != tc.limit {
+					b.Fatal(rows.Len(), err)
 				}
 			}
 		})
@@ -51,22 +50,10 @@ func TestSQLMergeWindow(t *testing.T) {
 				_, rows, err := mergeRowsWindow(parts, tc.order, offset, limit, true)
 				want := tc.want[min(offset, len(tc.want)):]
 				want = want[:min(len(want), limit)]
-				if err != nil || !slices.Equal(decodeInts(t, rows), want) {
+				if err != nil || !slices.Equal(decodeInts(t, cellsOf(rows)), want) {
 					t.Fatalf("offset %d limit %d: %v %v", offset, limit, rows, err)
 				}
-				if cap(rows) > len(want) {
-					t.Fatalf("retaining %d slots for %d output rows", cap(rows), len(want))
-				}
 			}
-		}
-	}
-}
-
-func TestSQLMergeInvalidTail(t *testing.T) {
-	for _, bad := range []string{"1x", "\v1", "2\f", "\t\n"} {
-		_, rows, err := mergeRowsWindow([]*shardservice.ShardResponse{rowsOf("1", "3"), rowsOf("2", bad)}, []OrderKey{{}}, 0, 1, true)
-		if !errors.Is(err, ErrMergeValue) || rows != nil {
-			t.Errorf("%q: rows=%v error=%v", bad, rows, err)
 		}
 	}
 }
@@ -78,22 +65,23 @@ func TestSQLMergeReusesEscapedHeads(t *testing.T) {
 	right := rowsOf(`"a"`, `"\u0062"`, `"d"`)
 	for i, part := range []*shardservice.ShardResponse{left, right} {
 		part.Columns = append(part.Columns, shardservice.Column{Name: "n"})
-		for j := range part.Rows {
-			n := 2
+		ties := make([]query.Cell, part.Rows.Len())
+		for j := range ties {
+			ties[j] = query.Int64Cell(2)
 			if i == 0 && j == 1 {
-				n = 1
+				ties[j] = query.Int64Cell(1)
 			}
-			part.Rows[j] = append(part.Rows[j], cell(strconv.Itoa(n)))
 		}
+		part.Rows.SetColumn(1, ties)
 	}
 	_, got, err := mergeRowsWindow([]*shardservice.ShardResponse{left, right}, []OrderKey{{Column: 0}, {Column: 1, Desc: true}}, 0, 0, false)
-	want := [][]shardservice.Cell{left.Rows[0], right.Rows[0], left.Rows[1], right.Rows[1], left.Rows[2], right.Rows[2]}
-	if err != nil || len(got) != len(want) {
+	want := [][]shardservice.Cell{shardservice.JSONRow(&left.Rows, 0), shardservice.JSONRow(&right.Rows, 0), shardservice.JSONRow(&left.Rows, 1), shardservice.JSONRow(&right.Rows, 1), shardservice.JSONRow(&left.Rows, 2), shardservice.JSONRow(&right.Rows, 2)}
+	if err != nil || got.Len() != len(want) {
 		t.Fatal(got, err)
 	}
-	for i := range got {
-		if &got[i][0] != &want[i][0] {
-			t.Fatalf("row %d: got %s want %s", i, got[i][0].Bytes, want[i][0].Bytes)
+	for i, row := range shardservice.JSONRows(&got) {
+		if string(row[0].Bytes) != string(want[i][0].Bytes) || string(row[1].Bytes) != string(want[i][1].Bytes) {
+			t.Fatalf("row %d: got %+v want %+v", i, row, want[i])
 		}
 	}
 }

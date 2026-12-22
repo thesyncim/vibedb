@@ -30,7 +30,7 @@ func materializeSQLCursor(cursor query.Cursor, names []string) ([]byte, error) {
 		rows = append(rows, row)
 	}
 	var encoded bytes.Buffer
-	err := EncodeResponse(&encoded, RowsResponse(columns, rows))
+	err := EncodeResponse(&encoded, RowsResponse(columns, rowsOfJSON(rows)))
 	return encoded.Bytes(), err
 }
 
@@ -90,24 +90,24 @@ func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
 }
 
 func TestOrdinaryResponseOwnsFrameAndClipsCells(t *testing.T) {
-	want := RowsResponse([]Column{{Name: "x", TypeOID: pgOIDJSON}}, [][]Cell{
+	want := RowsResponse([]Column{{Name: "x", TypeOID: pgOIDJSON}}, rowsOfJSON([][]Cell{
 		{{Bytes: []byte(`"first"`)}}, {{Bytes: []byte(`"second"`)}}, {{Null: true}}, {{Bytes: []byte{}}},
-	})
+	}))
 	raw := encodeResponse(t, want)
 	got, err := DecodeResponse(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
 	clear(raw)
-	for i, row := range got.Rows {
+	for i, row := range JSONRows(&got.Rows) {
 		if cap(row) != len(row) || cap(row[0].Bytes) != len(row[0].Bytes) ||
-			row[0].Null != want.Rows[i][0].Null || !bytes.Equal(row[0].Bytes, want.Rows[i][0].Bytes) {
+			row[0].Null != JSONRow(&want.Rows, i)[0].Null || !bytes.Equal(row[0].Bytes, JSONRow(&want.Rows, i)[0].Bytes) {
 			t.Fatalf("owned row %d: %+v", i, row)
 		}
 	}
-	_ = append(got.Rows[0][0].Bytes, 'x')
-	_ = append(got.Rows[0], Cell{Null: true})
-	if string(got.Rows[1][0].Bytes) != `"second"` {
+	_ = append(JSONRow(&got.Rows, 0)[0].Bytes, 'x')
+	_ = append(JSONRow(&got.Rows, 0), Cell{Null: true})
+	if string(JSONRow(&got.Rows, 1)[0].Bytes) != `"second"` {
 		t.Fatal("append crossed an ownership boundary")
 	}
 }
