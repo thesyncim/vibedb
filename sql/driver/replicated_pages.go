@@ -1,11 +1,15 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson"
 )
 
 // ErrPagesUnsupported reports that a prepared statement has no resumable
@@ -84,7 +88,9 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	if err := p.session.ready(ctx); err != nil {
 		return err
 	}
-	args, err := p.bindValues(values)
+	// Later pages read the arguments again, after the caller has reused the
+	// request that holds their bytes.
+	args, err := p.bindValues(ownedValues(values))
 	if err != nil {
 		return err
 	}
@@ -99,6 +105,34 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	dst.prepared, dst.args, dst.open = p, args, true
 	dst.source.state, dst.source.after = state, dst.source.after[:0]
 	return nil
+}
+
+func ownedValues(values []any) []any {
+	owned := slices.Clone(values)
+	for i, value := range owned {
+		switch v := value.(type) {
+		case []byte:
+			owned[i] = bytes.Clone(v)
+		case string:
+			owned[i] = strings.Clone(v)
+		case *string:
+			if v != nil {
+				s := strings.Clone(*v)
+				owned[i] = &s
+			}
+		case query.Number:
+			owned[i] = query.Number(strings.Clone(string(v)))
+		case *query.Number:
+			if v != nil {
+				n := query.Number(strings.Clone(string(*v)))
+				owned[i] = &n
+			}
+		case vibejson.RawValue:
+			v.Src = bytes.Clone(v.Src)
+			owned[i] = v
+		}
+	}
+	return owned
 }
 
 // Columns returns the statement's output column names.

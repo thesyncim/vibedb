@@ -428,7 +428,10 @@ func (server *ReplicatedServer) openSQLCursor(
 	if c.session, err = source.NewDataReadSession(ctx, cut, options); err != nil {
 		return nil, true, err
 	}
-	if c.prepared, err = prepareShardSQL(ctx, c.session, inner.SQL, inner.ParamTypes, false); err != nil {
+	// The statement and its literals point into this text on every page, and
+	// the request's bytes are reused after the first.
+	sql := strings.Clone(inner.SQL)
+	if c.prepared, err = prepareShardSQL(ctx, c.session, sql, inner.ParamTypes, false); err != nil {
 		return nil, true, err
 	}
 	if err = c.prepared.OpenPages(ctx, runtimeArgs(inner.Params), &c.pages); err != nil {
@@ -445,7 +448,7 @@ func (server *ReplicatedServer) openSQLCursor(
 		}
 		return nil, true, err
 	}
-	c.authority, c.fence, c.sql = inner.Authority, request.Fence, strings.Clone(inner.SQL)
+	c.authority, c.fence, c.sql = inner.Authority, request.Fence, sql
 	c.readApplied, c.state, c.observed = readApplied, state, observed
 	names := c.pages.Columns()
 	c.columns = make([]Column, len(names))
