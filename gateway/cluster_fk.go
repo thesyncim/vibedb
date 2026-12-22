@@ -516,8 +516,8 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 				}
 				return queryErr
 			}
-			for _, row := range res.JSONRows() {
-				if key, ok := rowToCanonicalTupleKey(row, len(refCols)); ok {
+			for row := range res.Rows.Len() {
+				if _, key, ok := rowToScalarTuple(&res.Rows, row, len(refCols)); ok {
 					found[key] = struct{}{}
 				}
 			}
@@ -636,8 +636,8 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 				if err != nil {
 					return err
 				}
-				for _, row := range parentRes.JSONRows() {
-					tup, key, ok := rowToScalarTuple(row, len(refCols))
+				for row := range parentRes.Rows.Len() {
+					tup, key, ok := rowToScalarTuple(&parentRes.Rows, row, len(refCols))
 					if !ok {
 						continue
 					}
@@ -1336,60 +1336,6 @@ func distinctSingleScalarTuples(scalars []distribution.Scalar) [][]distribution.
 		tuples = append(tuples, tup)
 	}
 	return tuples
-}
-
-func cellToDistributionScalar(cell shardservice.Cell) (distribution.Scalar, bool) {
-	if cell.Null || len(cell.Bytes) == 0 {
-		return distribution.Scalar{}, false
-	}
-	val := vibejson.RawValue{Src: cell.Bytes}
-	switch val.Kind() {
-	case jsondoc.String:
-		if text, ok := val.StringBytes(); ok {
-			return distribution.NewString(string(text)), true
-		}
-		decoded, ok, err := val.AppendText(nil)
-		if err != nil || !ok {
-			return distribution.Scalar{}, false
-		}
-		return distribution.NewString(string(decoded)), true
-	case jsondoc.Number:
-		raw, ok := val.NumberText()
-		if !ok {
-			return distribution.Scalar{}, false
-		}
-		scalar, err := distribution.NewNumber(raw)
-		if err != nil {
-			return distribution.Scalar{}, false
-		}
-		return scalar, true
-	default:
-		return distribution.Scalar{}, false
-	}
-}
-
-func rowToScalarTuple(row []shardservice.Cell, arity int) ([]distribution.Scalar, string, bool) {
-	if len(row) < arity || arity == 0 {
-		return nil, "", false
-	}
-	tup := make([]distribution.Scalar, arity)
-	for i := 0; i < arity; i++ {
-		s, ok := cellToDistributionScalar(row[i])
-		if !ok {
-			return nil, "", false
-		}
-		tup[i] = s
-	}
-	key, err := canonicalScalarTupleKey(tup)
-	if err != nil {
-		return nil, "", false
-	}
-	return tup, key, true
-}
-
-func rowToCanonicalTupleKey(row []shardservice.Cell, arity int) (string, bool) {
-	_, key, ok := rowToScalarTuple(row, arity)
-	return key, ok
 }
 
 func scalarToUpdateOperand(s distribution.Scalar) (sqlast.Operand, bool) {

@@ -1954,16 +1954,11 @@ func encodeResult(res *gateway.Result) *serveResponse {
 	}
 	if res.Rows.Len() > 0 {
 		resp.Rows = make([][]serveRawValue, res.Rows.Len())
-		for i, row := range res.JSONRows() {
-			cells := make([]serveRawValue, len(row))
-			for j, c := range row {
-				if c.Null {
-					cells[j] = serveRawValue("null")
-				} else {
-					cells[j] = serveRawValue(c.Bytes)
-				}
+		for i := range resp.Rows {
+			resp.Rows[i] = make([]serveRawValue, res.Rows.Columns())
+			for c := range resp.Rows[i] {
+				resp.Rows[i][c] = res.Rows.Column(c)[i].JSON()
 			}
-			resp.Rows[i] = cells
 		}
 	}
 	return resp

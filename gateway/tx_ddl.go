@@ -2232,9 +2232,11 @@ func (s *postgresSession) fetchTableDocsForShadowQuery(ctx context.Context, tabl
 		return nil, err
 	}
 	docs := make([][]byte, 0, res.Rows.Len())
-	for _, r := range res.JSONRows() {
-		if len(r) > 0 && !r[0].Null {
-			docs = append(docs, bytes.Clone(r[0].Bytes))
+	if res.Rows.Columns() > 0 {
+		for _, cell := range res.Rows.Column(0) {
+			if !cell.IsNull() {
+				docs = append(docs, cell.AppendJSON(nil))
+			}
 		}
 	}
 	return docs, nil

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -68,14 +69,15 @@ type participantPageKey struct {
 	order []byte
 }
 
-func participantPageRow(table string, n int, row []shardservice.Cell) (participantPageKey, error) {
-	if len(row) != n || n == 0 {
+func participantPageRow(table string, n int, rows *colwire.Rows, row int) (participantPageKey, error) {
+	if rows.Columns() != n || n == 0 {
 		return participantPageKey{}, ErrReplicatedTransaction
 	}
 	var out participantPageKey
-	for _, cell := range row {
-		pk, number, err := decodeJSONPrimaryKeyCell(cell.Bytes)
-		if err != nil || cell.Null {
+	for c := range n {
+		cell := &rows.Column(c)[row]
+		pk, number, err := decodeJSONPrimaryKeyCell(cell.JSON())
+		if err != nil || cell.IsNull() {
 			return participantPageKey{}, ErrReplicatedTransaction
 		}
 		var ok bool
@@ -109,8 +111,8 @@ func (s *ReplicatedShardParticipantStore) ScanKeyPage(ctx context.Context, group
 	}
 	page := make([]participantPageKey, 0, min(limit, scan.resp.Rows.Len()+32))
 	last := after
-	for _, row := range shardservice.JSONRows(&scan.resp.Rows) {
-		k, err := participantPageRow(scan.table, len(scan.pkCols), row)
+	for row := range scan.resp.Rows.Len() {
+		k, err := participantPageRow(scan.table, len(scan.pkCols), &scan.resp.Rows, row)
 		if err != nil {
 			return nil, nil, err
 		}

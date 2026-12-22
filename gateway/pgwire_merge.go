@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -1218,19 +1219,19 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	if err != nil {
 		return mergeExecStats{}, err
 	}
-	targetRows := make([]distributedCandidateRow, 0, targetRes.Rows.Len())
-	for _, row := range targetRes.JSONRows() {
-		if len(row) != 1 || row[0].Null {
-			return mergeExecStats{}, ErrMalformedRequest
-		}
-		_, pkKey, pkErr := extractDistributedPrimaryKey(row[0].Bytes, pkPointers)
+	targetDocs, err := resultDocuments(&targetRes.Rows)
+	if err != nil {
+		return mergeExecStats{}, err
+	}
+	targetRows := make([]distributedCandidateRow, 0, len(targetDocs))
+	for _, doc := range targetDocs {
+		_, pkKey, pkErr := extractDistributedPrimaryKey(doc, pkPointers)
 		if pkErr != nil {
 			return mergeExecStats{}, pkErr
 		}
-		cp := append([]byte(nil), row[0].Bytes...)
 		targetRows = append(targetRows, distributedCandidateRow{
 			pk:  pkKey,
-			doc: cp,
+			doc: bytes.Clone(doc),
 		})
 	}
 
@@ -1391,19 +1392,18 @@ func (p *postgresMergeStatement) materializeMergeSourceStandalone(
 		if err != nil {
 			return nil, err
 		}
-		docs := make([][]byte, 0, srcRes.Rows.Len())
-		for _, row := range srcRes.JSONRows() {
-			if len(row) != 1 || row[0].Null {
-				return nil, ErrMalformedRequest
-			}
-			doc := append([]byte(nil), row[0].Bytes...)
+		docs, err := resultDocuments(&srcRes.Rows)
+		if err != nil {
+			return nil, err
+		}
+		for i, doc := range docs {
+			docs[i] = bytes.Clone(doc)
 			if len(m.SourceColumns) > 0 {
-				doc, err = remapSourceTableDocColumns(snap, m.SourceTable, doc, m.SourceColumns)
+				docs[i], err = remapSourceTableDocColumns(snap, m.SourceTable, docs[i], m.SourceColumns)
 				if err != nil {
 					return nil, err
 				}
 			}
-			docs = append(docs, doc)
 		}
 		return docs, nil
 	}
@@ -1451,28 +1451,19 @@ func (p *postgresMergeStatement) materializeMergeSourceStandalone(
 		cols = m.SourceColumns
 	}
 	unwrapDoc := len(m.SourceColumns) == 0 && len(cols) == 1 && (cols[0] == "*" || cols[0] == sqlast.DocumentColumn)
-	docs := make([][]byte, 0, res.Rows.Len())
-	for _, row := range res.JSONRows() {
-		if unwrapDoc && len(row) == 1 && !row[0].Null && len(row[0].Bytes) > 0 && row[0].Bytes[0] == '{' {
-			docs = append(docs, append([]byte(nil), row[0].Bytes...))
-			continue
-		}
-		out := make([]byte, 0, 128)
-		out = append(out, '{')
-		for i, col := range cols {
-			if i > 0 {
-				out = append(out, ',')
-			}
-			out = appendMergeJSONString(out, col)
-			out = append(out, ':')
-			if i >= len(row) || row[i].Null {
-				out = append(out, "null"...)
-			} else {
-				out = append(out, row[i].Bytes...)
+	keys, err := jsonKeys(cols)
+	if err != nil {
+		return nil, err
+	}
+	docs := make([][]byte, res.Rows.Len())
+	for i := range docs {
+		if unwrapDoc && res.Rows.Columns() == 1 {
+			docs[i] = res.Rows.Column(0)[i].AppendJSON(nil)
+			if bytes.HasPrefix(docs[i], []byte("{")) {
+				continue
 			}
 		}
-		out = append(out, '}')
-		docs = append(docs, out)
+		docs[i] = appendRowObject(nil, keys, &res.Rows, i)
 	}
 	return docs, nil
 }
@@ -1535,8 +1526,8 @@ func (p *postgresMergeStatement) validateStandaloneMergeForeignKeys(
 					}
 					return queryErr
 				}
-				for _, row := range res.JSONRows() {
-					if key, ok := rowToCanonicalTupleKey(row, len(refCols)); ok {
+				for row := range res.Rows.Len() {
+					if _, key, ok := rowToScalarTuple(&res.Rows, row, len(refCols)); ok {
 						found[key] = struct{}{}
 					}
 				}

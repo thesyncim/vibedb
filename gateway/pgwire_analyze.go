@@ -1196,22 +1196,21 @@ func (e *Executor) analyzeShard(
 				cellIdx = 1
 			}
 			if resp.Rows.Len() > 0 {
-				row := shardservice.JSONRow(&resp.Rows, 0)
 				for _, col := range chunk {
 					ca := result.columns[col]
 					ca.hasExactAgg = true
-					if cellIdx < len(row) {
+					if cellIdx < resp.Rows.Columns() {
 						if nn, err := parseAnalyzeUint64Cell(resp, 0, cellIdx); err == nil {
 							ca.exactNonNull = nn
 						}
 					}
-					if cellIdx+1 < len(row) && !row[cellIdx+1].Null && len(row[cellIdx+1].Bytes) > 0 {
-						if canon, err := queryplanner.CanonicalScalarJSON(string(row[cellIdx+1].Bytes)); err == nil && canon != "null" && len(canon) <= analyzeMaxScalarBytes {
+					if value, ok := documentAt(&resp.Rows, 0, cellIdx+1); ok {
+						if canon, err := queryplanner.CanonicalScalarJSON(string(value)); err == nil && canon != "null" && len(canon) <= analyzeMaxScalarBytes {
 							ca.minVal, ca.hasMin = canon, true
 						}
 					}
-					if cellIdx+2 < len(row) && !row[cellIdx+2].Null && len(row[cellIdx+2].Bytes) > 0 {
-						if canon, err := queryplanner.CanonicalScalarJSON(string(row[cellIdx+2].Bytes)); err == nil && canon != "null" && len(canon) <= analyzeMaxScalarBytes {
+					if value, ok := documentAt(&resp.Rows, 0, cellIdx+2); ok {
+						if canon, err := queryplanner.CanonicalScalarJSON(string(value)); err == nil && canon != "null" && len(canon) <= analyzeMaxScalarBytes {
 							ca.maxVal, ca.hasMax = canon, true
 						}
 					}
@@ -1283,7 +1282,7 @@ func (e *Executor) analyzeShard(
 	allowDiscovery := !explicitCols && !hasDeclared
 	var scratch []byte
 	if projectedDoc {
-		for _, row := range shardservice.JSONRows(&scanResp.Rows) {
+		for row := range scanResp.Rows.Len() {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1291,11 +1290,11 @@ func (e *Executor) analyzeShard(
 			rowBytes := uint64(2)
 			for i, col := range targetCols {
 				ca := result.columns[col]
-				if i >= len(row) || row[i].Null || len(row[i].Bytes) == 0 {
+				raw, ok := documentAt(&scanResp.Rows, row, i)
+				if !ok {
 					ca.scannedNulls++
 					continue
 				}
-				raw := row[i].Bytes
 				rowBytes += uint64(len(col)+len(raw)) + 4
 				kind := classifyJSONValueKind(raw)
 				scratch = ca.observeRawValue(raw, kind, scratch)
@@ -1314,14 +1313,14 @@ func (e *Executor) analyzeShard(
 	}
 	seen := make([]uint64, (analyzeMaxDiscoveredColumns+63)/64)
 
-	for rowOrdinal, row := range shardservice.JSONRows(&scanResp.Rows) {
-		if rowOrdinal&1023 == 0 && ctx.Err() != nil {
+	for row := range scanResp.Rows.Len() {
+		if row&1023 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if len(row) == 0 || row[0].Null {
+		doc, ok := documentAt(&scanResp.Rows, row, 0)
+		if !ok {
 			continue
 		}
-		doc := row[0].Bytes
 		result.scannedRows++
 		result.scannedDocBytes += uint64(len(doc))
 		clear(seen)

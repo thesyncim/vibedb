@@ -49,7 +49,7 @@ func TestLiveRF3ParticipantKeyPage(t *testing.T) {
 }
 
 func TestParticipantPageSeek(t *testing.T) {
-	key, err := participantPageRow("t", 2, []shardservice.Cell{{Bytes: []byte(`"a'b"`)}, {Bytes: []byte("10")}})
+	key, err := participantPageRow("t", 2, cellRows(t, []any{`"a'b"`, 10}), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestParticipantPageHistory(t *testing.T) {
 	g := historyFixture(12)
 	var after []byte
 	for i := 1; i <= 12; i += 2 {
-		live, err := participantPageRow("t", 1, []shardservice.Cell{{Bytes: []byte("12")}})
+		live, err := participantPageRow("t", 1, cellRows(t, []any{12}), 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -270,13 +271,13 @@ func (executor *Executor) scanReplicatedSQLStatement(
 		statement.scannedRows = nil
 		return 0, nil
 	}
-	rows := make([]replicatedSQLScannedRow, 0, matched.Rows.Len())
+	docs, err := resultDocuments(&matched.Rows)
+	if err != nil {
+		return 0, err
+	}
+	rows := make([]replicatedSQLScannedRow, 0, len(docs))
 	var seenBytes uint64
-	for _, row := range matched.JSONRows() {
-		if len(row) != 1 || row[0].Null || len(row[0].Bytes) == 0 {
-			return 0, ErrMalformedRequest
-		}
-		doc := row[0].Bytes
+	for _, doc := range docs {
 		if uint64(len(doc)) > uint64(statement.profile.MaxDocumentBytes) {
 			return 0, ErrTransactionByteLimit
 		}
@@ -368,12 +369,19 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
 		int(statement.profile.MaxDocumentBytes), nil,
 	)
-	for i, row := range sourceRes.JSONRows() {
+	keys, err := jsonKeys(colNames)
+	if err != nil {
+		return 0, err
+	}
+	if rowCount > 0 && sourceRes.Rows.Columns() != max(len(keys), 1) {
+		return 0, ErrMalformedRequest
+	}
+	for i := range docs {
 		maxBytes := replicatedMaxDocBytesInt(
 			statement.profile.MaxDocumentBytes,
 			remainingBytes-materializedBytes,
 		)
-		doc, matErr := materializeInsertSelectRow(colNames, row, maxBytes)
+		doc, matErr := materializeInsertSelectRow(keys, &sourceRes.Rows, i, maxBytes)
 		if matErr != nil {
 			return 0, matErr
 		}
@@ -405,47 +413,21 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 	return materializedBytes, nil
 }
 
-func materializeInsertSelectRow(
-	columns []string,
-	row []shardservice.Cell,
-	maxDocBytes int,
-) ([]byte, error) {
+// materializeInsertSelectRow returns one source row as a canonical document:
+// an object with the given keys, or the row's one value if there are none.
+func materializeInsertSelectRow(keys [][]byte, rows *colwire.Rows, row, maxDocBytes int) ([]byte, error) {
 	if maxDocBytes <= 0 {
 		return nil, ErrTransactionByteLimit
 	}
 	var raw []byte
-	if len(columns) > 0 {
-		if len(row) != len(columns) {
-			return nil, ErrMalformedRequest
-		}
-		buf := make([]byte, 0, 128)
-		buf = append(buf, '{')
-		for i, col := range columns {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			keyBytes, err := vibejson.Marshal(&col)
-			if err != nil {
-				return nil, err
-			}
-			buf = append(buf, keyBytes...)
-			buf = append(buf, ':')
-			if row[i].Null {
-				buf = append(buf, "null"...)
-			} else {
-				buf = append(buf, row[i].Bytes...)
-			}
-			if len(buf) > maxDocBytes {
-				return nil, ErrTransactionByteLimit
-			}
-		}
-		buf = append(buf, '}')
-		raw = buf
+	if len(keys) > 0 {
+		raw = appendRowObject(make([]byte, 0, 128), keys, rows, row)
 	} else {
-		if len(row) != 1 || row[0].Null || len(row[0].Bytes) == 0 {
+		cell := &rows.Column(0)[row]
+		if cell.IsNull() {
 			return nil, ErrMalformedRequest
 		}
-		raw = row[0].Bytes
+		raw = cell.JSON()
 	}
 	if len(raw) > maxDocBytes {
 		return nil, ErrTransactionByteLimit

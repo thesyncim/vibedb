@@ -260,11 +260,12 @@ func validateReplicatedAlterTypeData(
 				}
 				pageResp = resp
 				docIdx := len(pkCols)
-				for _, row := range shardservice.JSONRows(&resp.Rows) {
-					if len(row) < docIdx+1 || row[docIdx].Null || len(row[docIdx].Bytes) == 0 {
+				for row := range resp.Rows.Len() {
+					doc, ok := documentAt(&resp.Rows, row, docIdx)
+					if !ok {
 						return ErrSchemaRollout
 					}
-					converted, convErr := conv.ConvertDocument(row[docIdx].Bytes, int(baseProfile.MaxDocumentBytes))
+					converted, convErr := conv.ConvertDocument(doc, int(baseProfile.MaxDocumentBytes))
 					if convErr != nil {
 						return convErr
 					}
@@ -275,22 +276,14 @@ func validateReplicatedAlterTypeData(
 					}
 				}
 				if resp.Rows.Len() > 0 {
-					lastRow := shardservice.JSONRow(&resp.Rows, resp.Rows.Len()-1)
-					if len(lastRow) < len(pkCols) {
+					key, ok, keyErr := lastRowKey(&resp.Rows, len(pkCols))
+					if keyErr != nil {
+						return keyErr
+					}
+					if !ok {
 						return ErrSchemaRollout
 					}
-					cursorParams := make([]shardservice.Param, len(pkCols))
-					for ci := range pkCols {
-						if lastRow[ci].Null || len(lastRow[ci].Bytes) == 0 {
-							return ErrSchemaRollout
-						}
-						cursorParam, paramErr := backfillCursorParam(lastRow[ci].Bytes)
-						if paramErr != nil {
-							return paramErr
-						}
-						cursorParams[ci] = cursorParam
-					}
-					nextCursor = cursorParams
+					nextCursor = key
 				}
 				scanned = true
 				break
