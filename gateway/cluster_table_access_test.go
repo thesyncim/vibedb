@@ -103,11 +103,25 @@ func (h *clusterAccessHarness) begin(t testing.TB, ws *DistributedTxWorkspace) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	table, err := newClusterTable(s.txn, h.snap, "items")
+	table, err := newClusterTable(s, h.snap, "items")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s, table
+}
+
+func insertRow(ctx context.Context, w tableaccess.Writer, key, doc []byte) error {
+	var c tableaccess.Changes
+	c.Insert(key, doc)
+	_, err := w.Apply(ctx, &c)
+	return err
+}
+
+func deleteRow(ctx context.Context, w tableaccess.Writer, key []byte) error {
+	var c tableaccess.Changes
+	c.Delete(key, nil)
+	_, err := w.Apply(ctx, &c)
+	return err
 }
 
 func itemKey(i int) []byte {
@@ -124,7 +138,7 @@ func TestClusterTableAccessContract(t *testing.T) {
 	var ws DistributedTxWorkspace
 	s, table := h.begin(t, &ws)
 	for i := range rows {
-		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+		if err := insertRow(ctx, table, itemKey(i), itemDoc(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -161,11 +175,11 @@ func TestClusterTableAccessContract(t *testing.T) {
 
 	// Own writes are visible to the scan; deleted rows are not.
 	for i := 0; i < rows; i += 2 {
-		if err := table.Delete(ctx, itemKey(i)); err != nil {
+		if err := deleteRow(ctx, table, itemKey(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := table.Put(ctx, itemKey(rows+1), itemDoc(rows+1)); err != nil {
+	if err := insertRow(ctx, table, itemKey(rows+1), itemDoc(rows+1)); err != nil {
 		t.Fatal(err)
 	}
 	h.parts.reset()
@@ -226,7 +240,7 @@ func TestClusterTableAccessWarmedGetAllocations(t *testing.T) {
 	var ws DistributedTxWorkspace
 	s, table := h.begin(t, &ws)
 	for i := range 64 {
-		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+		if err := insertRow(ctx, table, itemKey(i), itemDoc(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -260,7 +274,7 @@ func BenchmarkClusterTableAccessGet(b *testing.B) {
 	s, table := h.begin(b, &ws)
 	const n = 256
 	for i := range n {
-		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+		if err := insertRow(ctx, table, itemKey(i), itemDoc(i)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -335,7 +349,7 @@ func TestClusterTableAccessTxn(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 10 {
-		if err := w.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+		if err := insertRow(ctx, w, itemKey(i), itemDoc(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -347,7 +361,7 @@ func TestClusterTableAccessTxn(t *testing.T) {
 	}
 	x = open()
 	w, _ = x.Writer("items")
-	if err := w.Delete(ctx, itemKey(0)); err != nil {
+	if err := deleteRow(ctx, w, itemKey(0)); err != nil {
 		t.Fatal(err)
 	}
 	if n := count(x); n != 9 {
@@ -374,7 +388,7 @@ func BenchmarkClusterTableAccessScan(b *testing.B) {
 	s, table := h.begin(b, &ws)
 	const n = 2048
 	for i := range n {
-		if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+		if err := insertRow(ctx, table, itemKey(i), itemDoc(i)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -444,7 +458,7 @@ func BenchmarkClusterTableAccessScanPushdown(b *testing.B) {
 	s, table := h.begin(b, &ws)
 	const n = 2048
 	for i := range n {
-		if err := table.Put(ctx, itemKey(i), wideDoc(i)); err != nil {
+		if err := insertRow(ctx, table, itemKey(i), wideDoc(i)); err != nil {
 			b.Fatal(err)
 		}
 	}

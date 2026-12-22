@@ -23,7 +23,7 @@ type DurablePublisher struct{ Table *durable.Table }
 func (p DurablePublisher) Publish(_ context.Context, ws *WriteSet) error {
 	return p.Table.Update(func(batch *durable.WriteBatch) error {
 		for _, key := range ws.order {
-			e := ws.entries[key]
+			e, _ := ws.lookup(byteview.Bytes(key))
 			if e.deleted {
 				if err := batch.Delete(byteview.Bytes(key)); err != nil {
 					return err
@@ -45,7 +45,7 @@ type HeapPublisher struct{ Table *store.Table }
 
 func (p HeapPublisher) Publish(_ context.Context, ws *WriteSet) error {
 	for _, key := range ws.order {
-		e := ws.entries[key]
+		e, _ := ws.lookup(byteview.Bytes(key))
 		var err error
 		if e.deleted {
 			_, err = p.Table.Delete(key)
@@ -59,43 +59,81 @@ func (p HeapPublisher) Publish(_ context.Context, ws *WriteSet) error {
 	return nil
 }
 
-// WriteSet is one table's staged mutations: the last write per key wins.
-// Documents live in one arena, so staging a row copies it once.
-type WriteSet struct {
-	entries map[string]writeEntry
-	order   []string // first-staged order, for deterministic publication
-	arena   []byte
-}
+// writeLog is a transaction's staged writes in the order they were made, over
+// all its tables. A row written twice has two versions, linked newest first,
+// so a scan reads the version of its start and a rollback to a mark drops the
+// versions made since.
+type writeLog struct{ versions []writeVersion }
 
-type writeEntry struct {
-	start, end uint32
+type writeVersion struct {
+	table      *WriteSet
+	key        string
+	start, end uint32 // document in the table's arena
+	prior      int32  // the row's version before this one, or -1
 	deleted    bool
 }
 
-func (ws *WriteSet) doc(e writeEntry) []byte { return ws.arena[e.start:e.end:e.end] }
+// WriteSet is one table's staged writes. Documents live in one arena, so
+// staging a row copies it once.
+type WriteSet struct {
+	log    *writeLog
+	latest map[string]int32 // newest version of each row written
+	order  []string         // first-staged order, for deterministic publication
+	arena  []byte
+}
 
-// Len reports the number of keys staged.
+func (ws *WriteSet) doc(v writeVersion) []byte { return ws.arena[v.start:v.end:v.end] }
+
+// Len reports the number of rows staged.
 func (ws *WriteSet) Len() int { return len(ws.order) }
 
 func (ws *WriteSet) stage(key, doc []byte, deleted bool) {
-	if ws.entries == nil {
-		ws.entries = make(map[string]writeEntry, 8)
+	if ws.latest == nil {
+		ws.latest = make(map[string]int32, 8)
 	}
-	start := uint32(len(ws.arena))
+	v := writeVersion{table: ws, start: uint32(len(ws.arena)), prior: -1, deleted: deleted}
 	ws.arena = append(ws.arena, doc...)
-	e := writeEntry{start: start, end: uint32(len(ws.arena)), deleted: deleted}
-	if _, seen := ws.entries[byteview.String(key)]; seen {
-		ws.entries[byteview.String(key)] = e
-		return
+	v.end = uint32(len(ws.arena))
+	if at, seen := ws.latest[byteview.String(key)]; seen {
+		v.prior, v.key = at, ws.log.versions[at].key
+	} else {
+		v.key = string(key)
+		ws.order = append(ws.order, v.key)
 	}
-	k := string(key)
-	ws.entries[k] = e
-	ws.order = append(ws.order, k)
+	ws.latest[v.key] = int32(len(ws.log.versions))
+	ws.log.versions = append(ws.log.versions, v)
 }
 
-func (ws *WriteSet) lookup(key []byte) (writeEntry, bool) {
-	e, ok := ws.entries[byteview.String(key)]
-	return e, ok
+// at returns the version of key among the first upTo writes of the log.
+func (ws *WriteSet) at(key []byte, upTo int) (writeVersion, bool) {
+	i, ok := ws.latest[byteview.String(key)]
+	for ok && int(i) >= upTo {
+		i = ws.log.versions[i].prior
+		ok = i >= 0
+	}
+	if !ok {
+		return writeVersion{}, false
+	}
+	return ws.log.versions[i], true
+}
+
+func (ws *WriteSet) lookup(key []byte) (writeVersion, bool) {
+	return ws.at(key, len(ws.log.versions))
+}
+
+// rollback drops every version from mark on.
+func (l *writeLog) rollback(mark int) {
+	for i := len(l.versions) - 1; i >= mark; i-- {
+		v := &l.versions[i]
+		if v.prior >= 0 {
+			v.table.latest[v.key] = v.prior
+		} else {
+			delete(v.table.latest, v.key)
+			v.table.order = v.table.order[:len(v.table.order)-1]
+		}
+	}
+	clear(l.versions[mark:])
+	l.versions = l.versions[:mark]
 }
 
 // LocalTable binds one table of a LocalTxn: a Reader at the transaction's
@@ -114,6 +152,7 @@ type LocalTxn struct {
 	views    map[string]*overlayReader
 	writes   map[string]*WriteSet
 	names    []string
+	log      writeLog
 	readOnly bool
 	done     bool
 }
@@ -152,7 +191,11 @@ func (t *LocalTxn) Writer(table string) (Writer, error) {
 	if _, ok := t.tables[table]; !ok {
 		return nil, ErrUnknownTable
 	}
-	return &localWriter{txn: t, writes: t.writeSet(table)}, nil
+	view, err := t.Reader(table)
+	if err != nil {
+		return nil, err
+	}
+	return &localWriter{txn: t, view: view, writes: t.writeSet(table)}, nil
 }
 
 func (t *LocalTxn) writeSet(table string) *WriteSet {
@@ -162,7 +205,7 @@ func (t *LocalTxn) writeSet(table string) *WriteSet {
 	if t.writes == nil {
 		t.writes = make(map[string]*WriteSet, 2)
 	}
-	ws := &WriteSet{}
+	ws := &WriteSet{log: &t.log}
 	t.writes[table] = ws
 	t.names = append(t.names, table)
 	return ws
@@ -195,24 +238,67 @@ func (t *LocalTxn) Rollback() error {
 	return nil
 }
 
-type localWriter struct {
-	txn    *LocalTxn
-	writes *WriteSet
+// Mark returns the point the transaction's writes have reached.
+func (t *LocalTxn) Mark(context.Context) (Mark, error) {
+	if t.done {
+		return Mark{}, ErrTxnDone
+	}
+	return Mark{At: uint64(len(t.log.versions))}, nil
 }
 
-func (w *localWriter) Put(_ context.Context, key, doc []byte) error {
-	if w.txn.done {
+// RollbackTo undoes every write made since mark.
+func (t *LocalTxn) RollbackTo(_ context.Context, mark Mark) error {
+	if t.done {
 		return ErrTxnDone
 	}
-	w.writes.stage(key, doc, false)
+	if mark.At > uint64(len(t.log.versions)) {
+		return ErrMarkGone
+	}
+	t.log.rollback(int(mark.At))
 	return nil
 }
 
-func (w *localWriter) Delete(_ context.Context, key []byte) error {
+// Release does nothing: a mark is a position and holds nothing.
+func (t *LocalTxn) Release(context.Context, Mark) error { return nil }
+
+type localWriter struct {
+	txn    *LocalTxn
+	view   Reader
+	writes *WriteSet
+	claims Claims
+}
+
+func (w *localWriter) Apply(ctx context.Context, c *Changes) (int, error) {
+	if w.txn.done {
+		return 0, ErrTxnDone
+	}
+	if err := w.claims.Read(ctx, w.view, c); err != nil {
+		return 0, err
+	}
+	for i := range c.Len() {
+		if !w.claims.Take(c, i) {
+			return i, ErrKeyExists
+		}
+		if c.Kind(i) == Delete || c.Moves(i) {
+			key, _ := c.Old(i)
+			w.writes.stage(key, nil, true)
+		}
+		if c.Kind(i) != Delete {
+			key, doc := c.New(i)
+			w.writes.stage(key, doc, false)
+		}
+	}
+	return c.Len(), nil
+}
+
+func (w *localWriter) Touched(_ context.Context, since Mark, keys [][]byte, touched []bool) error {
 	if w.txn.done {
 		return ErrTxnDone
 	}
-	w.writes.stage(key, nil, true)
+	for i, key := range keys {
+		at, ok := w.writes.latest[byteview.String(key)]
+		touched[i] = ok && uint64(at) >= since.At
+	}
 	return nil
 }
 
@@ -263,6 +349,7 @@ func (r *overlayReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, f
 
 // mergeState is the scan-time merge of base rows and staged puts.
 type mergeState struct {
+	upTo      int      // the log's length when the scan started
 	staged    []string // staged puts inside the span, sorted
 	next      int
 	out       RowBatch
@@ -283,9 +370,10 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 		batchRows = DefaultBatchRows
 	}
 	m := &r.merge
+	m.upTo = len(r.writes.log.versions)
 	m.staged = m.staged[:0]
 	for _, key := range r.writes.order {
-		if e := r.writes.entries[key]; !e.deleted && span.Contains(byteview.Bytes(key)) {
+		if e, _ := r.writes.lookup(byteview.Bytes(key)); !e.deleted && span.Contains(byteview.Bytes(key)) {
 			m.staged = append(m.staged, key)
 		}
 	}
@@ -330,7 +418,7 @@ func (r *overlayReader) mergeBatch(b *RowBatch) error {
 				m.next++
 			}
 		}
-		if _, staged := r.writes.lookup(key); staged {
+		if _, staged := r.writes.at(key, m.upTo); staged {
 			// The staged row (or its deletion) replaces the base row; an
 			// ordered merge emits it in place, an unordered one at the end.
 			if m.ordered && m.next < len(m.staged) && m.staged[m.next] == byteview.String(key) {
@@ -351,7 +439,7 @@ func (r *overlayReader) mergeBatch(b *RowBatch) error {
 func (r *overlayReader) emit(key, doc []byte, fromWrites bool) error {
 	m := &r.merge
 	if fromWrites {
-		e, _ := r.writes.lookup(key)
+		e, _ := r.writes.at(key, m.upTo)
 		doc = r.writes.doc(e)
 		if m.push != nil {
 			m.one.Reset()

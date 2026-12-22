@@ -91,6 +91,21 @@ func openDurable(t testing.TB, rows map[string]string) (func() Reader, Publisher
 	}
 }
 
+// storeRow puts doc at key, whether or not the row exists.
+func storeRow(ctx context.Context, w Writer, key, doc []byte) error {
+	var c Changes
+	c.Update(key, nil, key, doc)
+	_, err := w.Apply(ctx, &c)
+	return err
+}
+
+func deleteRow(ctx context.Context, w Writer, key []byte) error {
+	var c Changes
+	c.Delete(key, nil)
+	_, err := w.Apply(ctx, &c)
+	return err
+}
+
 func seedRows(n int) map[string]string {
 	rows := make(map[string]string, n)
 	for i := 0; i < n; i++ {
@@ -184,13 +199,13 @@ func TestLocalTxnReadsOwnWritesAndCommitsAtomically(t *testing.T) {
 			}
 			expect := maps(rows)
 			mustPut := func(k, v string) {
-				if err := w.Put(ctx, []byte(k), []byte(v)); err != nil {
+				if err := storeRow(ctx, w, []byte(k), []byte(v)); err != nil {
 					t.Fatal(err)
 				}
 				expect[k] = v
 			}
 			mustDelete := func(k string) {
-				if err := w.Delete(ctx, []byte(k)); err != nil {
+				if err := deleteRow(ctx, w, []byte(k)); err != nil {
 					t.Fatal(err)
 				}
 				delete(expect, k)
@@ -248,7 +263,7 @@ func TestLocalTxnRollbackAndReadOnly(t *testing.T) {
 	ctx := context.Background()
 	txn := NewLocalTxn(map[string]LocalTable{"t": {Reader: reader(), Publisher: publisher}}, false)
 	w, _ := txn.Writer("t")
-	_ = w.Put(ctx, []byte("new"), []byte(`{"id":"new"}`))
+	_ = storeRow(ctx, w, []byte("new"), []byte(`{"id":"new"}`))
 	if err := txn.Rollback(); err != nil {
 		t.Fatal(err)
 	}

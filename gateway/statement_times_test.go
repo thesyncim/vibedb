@@ -123,7 +123,7 @@ func TestClusterTableAccessStampsStatementTimes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		table, err := newClusterTable(s.txn, snap, "items")
+		table, err := newClusterTable(s, snap, "items")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +132,7 @@ func TestClusterTableAccessStampsStatementTimes(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := 1; i <= 3; i++ { // the third row was not looked up
-			if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+			if err := insertRow(ctx, table, itemKey(i), itemDoc(i)); err != nil {
 				t.Fatal(err)
 			}
 		}

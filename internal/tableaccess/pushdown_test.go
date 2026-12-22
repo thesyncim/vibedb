@@ -270,10 +270,10 @@ func TestPushdownOverStagedWrites(t *testing.T) {
 			txn := NewLocalTxn(map[string]LocalTable{"t": {Reader: reader(), Publisher: publisher}}, false)
 			w, _ := txn.Writer("t")
 			ctx := context.Background()
-			_ = w.Put(ctx, []byte("k0001"), []byte(`{"n":100}`)) // now qualifies
-			_ = w.Put(ctx, []byte("k0045"), []byte(`{"n":1}`))   // no longer qualifies
-			_ = w.Delete(ctx, []byte("k0046"))
-			_ = w.Put(ctx, []byte("zz"), []byte(`{"n":41}`))
+			_ = storeRow(ctx, w, []byte("k0001"), []byte(`{"n":100}`)) // now qualifies
+			_ = storeRow(ctx, w, []byte("k0045"), []byte(`{"n":1}`))   // no longer qualifies
+			_ = deleteRow(ctx, w, []byte("k0046"))
+			_ = storeRow(ctx, w, []byte("zz"), []byte(`{"n":41}`))
 			view, _ := txn.Reader("t")
 			got := scanKeys(t, view, push)
 			want := []string{"k0001", "k0040", "k0041", "k0042", "k0043", "k0044", "k0047", "k0048", "k0049", "zz"}
