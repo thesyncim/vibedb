@@ -209,15 +209,34 @@ func TestUniqueIndexUpdateDeleteReplacementAndUpsertPostimages(t *testing.T) {
 		t.Fatalf("failed upsert stored %q, want a@example.com", got)
 	}
 
-	// The batch is validated by its final image. Both affected owners exchange
-	// values atomically, so neither old posting is an unaffected conflict.
+	// Values are checked row by row, as in PostgreSQL: b still holds its value
+	// when a asks for it. Three statements can swap them.
 	if _, err := db.Exec(`
 		INSERT INTO docs VALUES (?), (?)
 		ON CONFLICT DO UPDATE SET email = EXCLUDED.email`,
 		`{"id":"a","email":"b@example.com"}`,
 		`{"id":"b","email":"a@example.com"}`,
-	); err != nil {
-		t.Fatalf("atomic final-image swap: %v", err)
+	); !errors.Is(err, ErrUniqueConstraint) {
+		t.Fatalf("swap in one statement = %v, want ErrUniqueConstraint", err)
+	}
+	if got := uniqueIndexEmail(t, db, "a"); got != "a@example.com" {
+		t.Fatalf("refused swap stored %q", got)
+	}
+	swap, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{
+		`UPDATE docs SET email = 'free' WHERE id = 'a'`,
+		`UPDATE docs SET email = 'a@example.com' WHERE id = 'b'`,
+		`UPDATE docs SET email = 'b@example.com' WHERE id = 'a'`,
+	} {
+		if _, err := swap.Exec(text); err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+	}
+	if err := swap.Commit(); err != nil {
+		t.Fatalf("commit of a swap in three statements: %v", err)
 	}
 	if got := uniqueIndexEmail(t, db, "a"); got != "b@example.com" {
 		t.Fatalf("swapped a email = %q", got)

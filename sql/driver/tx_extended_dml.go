@@ -447,7 +447,7 @@ func (t *tx) commitTxExtendedStagedTail(
 	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
+	if err := checkTransactionUnique(ctx, state, staged); err != nil {
 		return nil, err
 	}
 	fired := triggers != nil && (triggers.afterRows && len(staged) > 0 || triggers.afterStatement)

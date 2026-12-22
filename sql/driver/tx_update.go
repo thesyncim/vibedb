@@ -385,6 +385,7 @@ func (c *conn) matchingKeysTransaction(
 		c.pointRaw = scratch
 		c.pointKeys = present
 		if !window.limited {
+			sortMutationKeys(present)
 			return present, nil
 		}
 		if err := admitTransactionSelection(&budget, selector.keys); err != nil {
@@ -445,6 +446,7 @@ func (c *conn) matchingKeysTransaction(
 		c.matchKeys = selector.keys
 		return c.matchKeys, nil
 	}
+	sortMutationKeys(keys)
 	c.matchKeys = keys
 	return keys, nil
 }

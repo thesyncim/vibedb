@@ -70,7 +70,7 @@ func (s *stmt) captureInsertConflictImagesLocked(ctx context.Context, args []any
 		return err
 	}
 	if arbiter != nil {
-		if err := validateTableUniquePostimages(ctx, t, postimages, nil); err != nil {
+		if err := checkTableUnique(ctx, t, postimages); err != nil {
 			return err
 		}
 	}

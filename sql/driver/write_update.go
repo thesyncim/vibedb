@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -97,7 +98,7 @@ func (c *conn) updateLockedReturning(
 		}
 		seedsBuilt = true
 		if tableHasUniqueIndexes(t) {
-			if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
+			if err := checkTableUnique(ctx, t, c.insertSeeds); err != nil {
 				return nil, err
 			}
 		}
@@ -379,7 +380,7 @@ func (c *conn) updateColumnsLockedReturning(
 			_ = c.insertSnapshot.Close()
 		}
 	}
-	if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
+	if err := checkTableUnique(ctx, t, c.insertSeeds); err != nil {
 		return nil, err
 	}
 	if err := c.db.validateExcludeConstraintsLocked(statement.Table(), c.insertSeeds, keys, true); err != nil {
@@ -505,6 +506,7 @@ func (c *conn) matchingKeysLocked(
 		clear(keys[len(present):])
 		c.pointKeys = present
 		if !window.limited {
+			sortMutationKeys(present)
 			return present, nil
 		}
 		if err := admitMutationSelection(&budget, selector.keys); err != nil {
@@ -566,8 +568,17 @@ func (c *conn) matchingKeysLocked(
 		c.matchKeys = selector.keys
 		return c.matchKeys, nil
 	}
+	sortMutationKeys(keys)
 	c.matchKeys = keys
 	return keys, nil
+}
+
+// sortMutationKeys puts the rows of an UPDATE or DELETE in primary-key order,
+// in which every engine changes them.
+func sortMutationKeys(keys []string) {
+	if !slices.IsSorted(keys) {
+		slices.Sort(keys)
+	}
 }
 
 func admitMutationSelection(

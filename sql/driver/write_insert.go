@@ -207,7 +207,7 @@ func (c *conn) insertLocked(
 		}
 		_ = c.insertSnapshot.Close()
 	}
-	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
+	if err := checkTableUnique(ctx, t, seeds); err != nil {
 		return nil, err
 	}
 	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, tree.HasConflictAction()); err != nil {
