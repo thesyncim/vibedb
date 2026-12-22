@@ -5,6 +5,7 @@ import (
 	"hash/maphash"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -408,41 +409,41 @@ func parseExactInt64JSON(num []byte) (int64, bool) {
 
 // decimalToExactInt64 converts a canonical parsed decimal into its exact int64
 // value when it represents an integer in [math.MinInt64, math.MaxInt64].
-func decimalToExactInt64(d *decimal) (int64, bool) {
-	if d.zero {
+func decimalToExactInt64(d *filterterm.Decimal) (int64, bool) {
+	if d.Zero {
 		return 0, true
 	}
 	var weight int64
-	if !d.weight.wide {
-		weight = d.weight.compact
+	if !d.Weight.Wide {
+		weight = d.Weight.Compact
 	} else {
-		if d.weight.neg {
+		if d.Weight.Neg {
 			return 0, false
 		}
-		wlen := weightMagnitudeLen(&d.weight)
+		wlen := filterterm.WeightLen(&d.Weight)
 		if wlen > 2 {
 			return 0, false
 		}
 		for i := 0; i < wlen; i++ {
-			weight = weight*10 + int64(weightMagnitudeDigit(&d.weight, i)-'0')
+			weight = weight*10 + int64(filterterm.WeightDigit(&d.Weight, i)-'0')
 		}
 	}
 	if weight < 0 || weight > 18 {
 		return 0, false
 	}
-	sigLen := len(d.intDigits) + len(d.fracDigits)
+	sigLen := len(d.IntDigits) + len(d.FracDigits)
 	if sigLen == 0 || int64(sigLen-1) > weight {
 		return 0, false
 	}
 	var mag uint64
-	for _, c := range d.intDigits {
+	for _, c := range d.IntDigits {
 		mag = mag*10 + uint64(c-'0')
 	}
-	for _, c := range d.fracDigits {
+	for _, c := range d.FracDigits {
 		mag = mag*10 + uint64(c-'0')
 	}
 	mag *= joinPow10Uint64[int(weight)-(sigLen-1)]
-	if d.neg {
+	if d.Neg {
 		if mag > 1<<63 {
 			return 0, false
 		}
@@ -463,7 +464,7 @@ func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
 	if v, ok := parseExactInt64JSON(num); ok {
 		return hashExactJoinInt64(seed, v)
 	}
-	d := parseDecimal(num)
+	d := filterterm.ParseDecimal(num)
 	if v, ok := decimalToExactInt64(&d); ok {
 		return hashExactJoinInt64(seed, v)
 	}
@@ -471,23 +472,23 @@ func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
 	h.SetSeed(seed)
 
 	_ = h.WriteByte(1)
-	if d.neg {
+	if d.Neg {
 		_ = h.WriteByte(1)
 	} else {
 		_ = h.WriteByte(0)
 	}
 
-	if !d.weight.wide {
-		if d.weight.compact < 0 {
+	if !d.Weight.Wide {
+		if d.Weight.Compact < 0 {
 			_ = h.WriteByte(1)
 		} else {
 			_ = h.WriteByte(0)
 		}
-		if d.weight.compact == 0 {
+		if d.Weight.Compact == 0 {
 			hashJoinUint(&h, 0)
 		} else {
 			var buf [20]byte
-			u := absInt64(d.weight.compact)
+			u := absInt64(d.Weight.Compact)
 			i := len(buf)
 			for u > 0 {
 				i--
@@ -499,22 +500,22 @@ func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
 			_, _ = h.Write(digits)
 		}
 	} else {
-		weight := &d.weight
-		if weight.neg {
+		weight := &d.Weight
+		if weight.Neg {
 			_ = h.WriteByte(1)
 		} else {
 			_ = h.WriteByte(0)
 		}
-		weightLen := weightMagnitudeLen(weight)
+		weightLen := filterterm.WeightLen(weight)
 		hashJoinUint(&h, uint64(weightLen))
 		for i := 0; i < weightLen; i++ {
-			_ = h.WriteByte(weightMagnitudeDigit(weight, i))
+			_ = h.WriteByte(filterterm.WeightDigit(weight, i))
 		}
 	}
 
-	hashJoinUint(&h, uint64(len(d.intDigits)+len(d.fracDigits)))
-	_, _ = h.Write(d.intDigits)
-	_, _ = h.Write(d.fracDigits)
+	hashJoinUint(&h, uint64(len(d.IntDigits)+len(d.FracDigits)))
+	_, _ = h.Write(d.IntDigits)
+	_, _ = h.Write(d.FracDigits)
 	return h.Sum64()
 }
 

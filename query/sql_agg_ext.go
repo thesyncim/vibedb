@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -293,7 +294,7 @@ func cellExactInt64(c Cell) (int64, bool) {
 	if iv, ok := parseExactInt64JSON(c.raw); ok {
 		return iv, true
 	}
-	d := parseDecimal(c.raw)
+	d := filterterm.ParseDecimal(c.raw)
 	return decimalToExactInt64(&d)
 }
 
@@ -2312,7 +2313,7 @@ func compareExtAggCells(a, b Cell) int {
 		if bb == nil {
 			bb = b.AppendJSON(scratchB[:0])
 		}
-		return compareNumberBytes(ba, bb)
+		return filterterm.CompareValidatedJSONNumbers(ba, bb)
 	}
 	if a.kind == TypeString && b.kind == TypeString {
 		return cmp.Compare(a.text, b.text)

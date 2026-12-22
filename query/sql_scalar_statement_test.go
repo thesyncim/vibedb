@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -481,7 +482,7 @@ func compareNumberOrJSON(got, want string) int {
 	if len(got) > 0 && len(want) > 0 &&
 		(got[0] == '-' || (got[0] >= '0' && got[0] <= '9')) &&
 		(want[0] == '-' || (want[0] >= '0' && want[0] <= '9')) {
-		return compareNumberBytes([]byte(got), []byte(want))
+		return filterterm.CompareValidatedJSONNumbers([]byte(got), []byte(want))
 	}
 	return 1
 }

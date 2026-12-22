@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -358,21 +359,21 @@ func (a *aggAcc) accumulateNumber(kind aggKind, value scalar, b *aggregateBudget
 				return nil
 			}
 
-			d := parseDecimal(value.num)
-			digitCount := len(d.intDigits) + len(d.fracDigits)
-			termSmall := d.zero || digitCount <= 18 && !d.weight.wide
+			d := filterterm.ParseDecimal(value.num)
+			digitCount := len(d.IntDigits) + len(d.FracDigits)
+			termSmall := d.Zero || digitCount <= 18 && !d.Weight.Wide
 			var termCoeff int64
 			var termScale int64
-			if termSmall && !d.zero {
+			if termSmall && !d.Zero {
 				for i := 0; i < digitCount; i++ {
-					digit, _ := significantDigitAt(&d, i)
+					digit, _ := filterterm.SignificantDigit(&d, i)
 					termCoeff = termCoeff*10 + int64(digit-'0')
 				}
-				if d.neg {
+				if d.Neg {
 					termCoeff = -termCoeff
 				}
 				var ok bool
-				termScale, ok = checkedAddInt64(d.weight.compact, -int64(digitCount-1))
+				termScale, ok = checkedAddInt64(d.Weight.Compact, -int64(digitCount-1))
 				termSmall = ok
 			}
 			if termSmall {
@@ -534,21 +535,21 @@ func (s *decimalSum) add(value scalar, lease *aggregateLease, budget *aggregateB
 		}
 	}
 
-	d := parseDecimal(value.num)
-	digitCount := len(d.intDigits) + len(d.fracDigits)
-	termSmall := d.zero || digitCount <= 18 && !d.weight.wide
+	d := filterterm.ParseDecimal(value.num)
+	digitCount := len(d.IntDigits) + len(d.FracDigits)
+	termSmall := d.Zero || digitCount <= 18 && !d.Weight.Wide
 	var termCoeff int64
 	var termScale int64
-	if termSmall && !d.zero {
+	if termSmall && !d.Zero {
 		for i := 0; i < digitCount; i++ {
-			digit, _ := significantDigitAt(&d, i)
+			digit, _ := filterterm.SignificantDigit(&d, i)
 			termCoeff = termCoeff*10 + int64(digit-'0')
 		}
-		if d.neg {
+		if d.Neg {
 			termCoeff = -termCoeff
 		}
 		var ok bool
-		termScale, ok = checkedAddInt64(d.weight.compact, -int64(digitCount-1))
+		termScale, ok = checkedAddInt64(d.Weight.Compact, -int64(digitCount-1))
 		termSmall = ok
 	}
 	if termSmall && (!s.set || !s.big) {
@@ -659,7 +660,7 @@ func (s *decimalSum) addCompact(
 }
 
 func (s *decimalSum) parseBigTerm(
-	d *decimal,
+	d *filterterm.Decimal,
 	digitCount int,
 	termSmall bool,
 	termCoeff int64,
@@ -672,24 +673,24 @@ func (s *decimalSum) parseBigTerm(
 	}
 
 	s.parse = s.parse[:0]
-	if d.neg {
+	if d.Neg {
 		s.parse = append(s.parse, '-')
 	}
-	s.parse = append(s.parse, d.intDigits...)
-	s.parse = append(s.parse, d.fracDigits...)
+	s.parse = append(s.parse, d.IntDigits...)
+	s.parse = append(s.parse, d.FracDigits...)
 	if _, ok := s.termCoeff.SetString(byteview.String(s.parse), 10); !ok {
 		return fmt.Errorf("query: invalid exact aggregate coefficient")
 	}
 
-	if !d.weight.wide {
-		s.termScale.SetInt64(d.weight.compact)
+	if !d.Weight.Wide {
+		s.termScale.SetInt64(d.Weight.Compact)
 	} else {
 		s.parse = s.parse[:0]
-		if d.weight.neg {
+		if d.Weight.Neg {
 			s.parse = append(s.parse, '-')
 		}
-		for i, n := 0, weightMagnitudeLen(&d.weight); i < n; i++ {
-			s.parse = append(s.parse, weightMagnitudeDigit(&d.weight, i))
+		for i, n := 0, filterterm.WeightLen(&d.Weight); i < n; i++ {
+			s.parse = append(s.parse, filterterm.WeightDigit(&d.Weight, i))
 		}
 		if _, ok := s.termScale.SetString(byteview.String(s.parse), 10); !ok {
 			return fmt.Errorf("query: invalid exact aggregate exponent")

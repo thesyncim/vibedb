@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -52,33 +53,33 @@ func scalarInt64(value scalar) (int64, bool) {
 // parseExactInt64 reads a JSON number spelling whose value is a whole number
 // within int64, in any exact spelling (12, 1.2e1, 12.0).
 func parseExactInt64(raw []byte) (int64, bool) {
-	d := parseDecimal(raw)
-	if d.zero {
+	d := filterterm.ParseDecimal(raw)
+	if d.Zero {
 		return 0, true
 	}
-	if d.weight.wide {
+	if d.Weight.Wide {
 		return 0, false
 	}
-	digits := len(d.intDigits) + len(d.fracDigits)
+	digits := len(d.IntDigits) + len(d.FracDigits)
 	// value = 0.d0d1...dk × 10^(weight+1); it is whole when every digit sits
 	// at or above the units position.
-	if d.weight.compact < int64(digits-1) || d.weight.compact > 18 {
+	if d.Weight.Compact < int64(digits-1) || d.Weight.Compact > 18 {
 		return 0, false
 	}
 	var v uint64
-	for _, c := range d.intDigits {
+	for _, c := range d.IntDigits {
 		v = v*10 + uint64(c-'0')
 	}
-	for _, c := range d.fracDigits {
+	for _, c := range d.FracDigits {
 		v = v*10 + uint64(c-'0')
 	}
-	for i := int64(digits - 1); i < d.weight.compact; i++ {
+	for i := int64(digits - 1); i < d.Weight.Compact; i++ {
 		if v > math.MaxUint64/10 {
 			return 0, false
 		}
 		v *= 10
 	}
-	if d.neg {
+	if d.Neg {
 		if v > 1<<63 {
 			return 0, false
 		}
@@ -230,14 +231,14 @@ func (d *sqlScalarDecimal) roundToInt64(raw []byte, halfEven bool) (int64, bool)
 	if v, ok := parseExactInt64(raw); ok {
 		return v, true
 	}
-	parsed := parseDecimal(raw)
-	if parsed.zero {
+	parsed := filterterm.ParseDecimal(raw)
+	if parsed.Zero {
 		return 0, true
 	}
-	if parsed.weight.wide || parsed.weight.compact > 18 {
+	if parsed.Weight.Wide || parsed.Weight.Compact > 18 {
 		return 0, false
 	}
-	if parsed.weight.compact < -1 {
+	if parsed.Weight.Compact < -1 {
 		// |value| < 0.1 rounds to zero.
 		return 0, true
 	}
@@ -327,14 +328,14 @@ func coerceIntegerParameter(node *statementScalarNode) error {
 // isWholeNumber reports whether an exact JSON number spelling has no
 // fractional part.
 func isWholeNumber(raw []byte) bool {
-	d := parseDecimal(raw)
-	if d.zero {
+	d := filterterm.ParseDecimal(raw)
+	if d.Zero {
 		return true
 	}
-	if d.weight.wide {
-		return !d.weight.neg
+	if d.Weight.Wide {
+		return !d.Weight.Neg
 	}
-	return d.weight.compact >= int64(len(d.intDigits)+len(d.fracDigits)-1)
+	return d.Weight.Compact >= int64(len(d.IntDigits)+len(d.FracDigits)-1)
 }
 
 // RoundNumberToInt64 is PostgreSQL's numeric-to-integer assignment cast over

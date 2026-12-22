@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -41,7 +42,7 @@ func TestNativeScalarComparisonReview(t *testing.T) {
 			decimal := append(append([]byte(nil), raw...), suffix...)
 			native := scalar{kind: kindNumber, isInt: true, ival: number}
 			encoded := scalar{kind: kindNumber, num: decimal}
-			want := compareNumberBytes(raw, decimal)
+			want := filterterm.CompareValidatedJSONNumbers(raw, decimal)
 			if got := compareScalar(native, encoded); got != want {
 				t.Errorf("native %d vs %s = %d, want %d", number, decimal, got, want)
 			}

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -279,7 +279,7 @@ func (p *Pushdown) String() string {
 
 // PushdownFromFilter compiles the conjunction a query statement reports
 // through FilterTerms. Each distinct field becomes one column.
-func PushdownFromFilter(terms []query.FilterTerm, project []string) (*Pushdown, error) {
+func PushdownFromFilter(terms []filterterm.Term, project []string) (*Pushdown, error) {
 	var columns []string
 	column := func(name string) int {
 		for i, c := range columns {
@@ -302,13 +302,13 @@ func PushdownFromFilter(terms []query.FilterTerm, project []string) (*Pushdown, 
 		default:
 			t.Op = Op(ft.Op) + OpEQ
 			switch ft.Kind {
-			case query.FilterLitNull:
+			case filterterm.LitNull:
 				t.Kind = LitNull
-			case query.FilterLitBool:
+			case filterterm.LitBool:
 				t.Kind, t.Lit = LitBool, []byte(strconv.FormatBool(ft.Bool))
-			case query.FilterLitNumber:
+			case filterterm.LitNumber:
 				t.Kind, t.Lit = LitNumber, ft.Text
-			case query.FilterLitString:
+			case filterterm.LitString:
 				t.Kind, t.Lit = LitString, ft.Text
 			default:
 				return nil, fmt.Errorf("%w: literal kind %d", ErrPushdown, ft.Kind)

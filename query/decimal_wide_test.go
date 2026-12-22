@@ -4,6 +4,8 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/filterterm"
 )
 
 func TestWideDecimalAdjustedExponentRegressions(t *testing.T) {
@@ -63,9 +65,9 @@ func TestWideDecimalAdjustedExponentRegressions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := sign(compareNumberBytes([]byte(tt.a), []byte(tt.b)))
+			got := sign(filterterm.CompareValidatedJSONNumbers([]byte(tt.a), []byte(tt.b)))
 			if got != tt.want {
-				t.Fatalf("compareNumberBytes(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
+				t.Fatalf("filterterm.CompareValidatedJSONNumbers(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
 			}
 			ka := appendNumberKey(nil, []byte(tt.a))
 			kb := appendNumberKey(nil, []byte(tt.b))
@@ -121,9 +123,9 @@ func TestWideDecimalOrderingMatchesBigInt(t *testing.T) {
 	for i, a := range spellings {
 		for j, b := range spellings {
 			want := compareReferenceDecimals(reference[i], reference[j])
-			got := sign(compareNumberBytes([]byte(a), []byte(b)))
+			got := sign(filterterm.CompareValidatedJSONNumbers([]byte(a), []byte(b)))
 			if got != want {
-				t.Fatalf("compareNumberBytes(%q, %q) = %d, math/big oracle %d", a, b, got, want)
+				t.Fatalf("filterterm.CompareValidatedJSONNumbers(%q, %q) = %d, math/big oracle %d", a, b, got, want)
 			}
 
 			ka := appendNumberKey(nil, []byte(a))
@@ -138,41 +140,6 @@ func TestWideDecimalOrderingMatchesBigInt(t *testing.T) {
 	}
 }
 
-func TestWideWeightAdjustmentMatchesBigInt(t *testing.T) {
-	const (
-		maxInt64 = int64(^uint64(0) >> 1)
-		minInt64 = -maxInt64 - 1
-	)
-	tests := []struct {
-		expNeg     bool
-		exp        string
-		adjustment int64
-	}{
-		{exp: "9223372036854775808", adjustment: minInt64},
-		{expNeg: true, exp: "9223372036854775808", adjustment: maxInt64},
-		{exp: "1", adjustment: minInt64},
-		{expNeg: true, exp: "1", adjustment: maxInt64},
-		{exp: strings.Repeat("9", 128), adjustment: maxInt64},
-		{exp: "1" + strings.Repeat("0", 128), adjustment: minInt64},
-		{expNeg: true, exp: strings.Repeat("9", 128), adjustment: minInt64},
-		{expNeg: true, exp: "1" + strings.Repeat("0", 128), adjustment: maxInt64},
-	}
-	for _, tt := range tests {
-		base, ok := new(big.Int).SetString(tt.exp, 10)
-		if !ok {
-			t.Fatalf("invalid test exponent %q", tt.exp)
-		}
-		if tt.expNeg {
-			base.Neg(base)
-		}
-		want := new(big.Int).Add(base, big.NewInt(tt.adjustment))
-		got := bigIntFromDecimalWeight(t, makeWideWeight(tt.expNeg, []byte(tt.exp), tt.adjustment))
-		if got.Cmp(want) != 0 {
-			t.Fatalf("weight(%v%s, %+d) = %s, want %s", map[bool]string{true: "-"}[tt.expNeg], tt.exp, tt.adjustment, got, want)
-		}
-	}
-}
-
 var wideDecimalBenchmarkSink int
 
 func TestWideDecimalHotPathsAllocateZero(t *testing.T) {
@@ -180,7 +147,7 @@ func TestWideDecimalHotPathsAllocateZero(t *testing.T) {
 	adjusted := []byte("10e" + strings.Repeat("9", 256))
 
 	if got := testing.AllocsPerRun(1_000, func() {
-		wideDecimalBenchmarkSink = compareNumberBytes(exponent, adjusted)
+		wideDecimalBenchmarkSink = filterterm.CompareValidatedJSONNumbers(exponent, adjusted)
 	}); got != 0 {
 		t.Fatalf("wide compare allocated %.2f times per call", got)
 	}
@@ -201,7 +168,7 @@ func BenchmarkWideDecimalCompare(b *testing.B) {
 	b.SetBytes(int64(len(exponent) + len(adjusted)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		wideDecimalBenchmarkSink = compareNumberBytes(exponent, adjusted)
+		wideDecimalBenchmarkSink = filterterm.CompareValidatedJSONNumbers(exponent, adjusted)
 	}
 }
 
@@ -335,27 +302,4 @@ func compareReferenceDigits(a, b string) int {
 	default:
 		return 0
 	}
-}
-
-func bigIntFromDecimalWeight(t *testing.T, w decimalWeight) *big.Int {
-	t.Helper()
-	if !w.wide {
-		return big.NewInt(w.compact)
-	}
-	n := weightMagnitudeLen(&w)
-	if n == 0 {
-		return new(big.Int)
-	}
-	digits := make([]byte, n)
-	for i := range digits {
-		digits[i] = weightMagnitudeDigit(&w, i)
-	}
-	out, ok := new(big.Int).SetString(string(digits), 10)
-	if !ok {
-		t.Fatalf("invalid production weight digits %q", digits)
-	}
-	if w.neg {
-		out.Neg(out)
-	}
-	return out
 }

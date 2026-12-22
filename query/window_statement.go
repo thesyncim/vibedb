@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -976,8 +977,8 @@ func (s *Statement) windowRangeOffset(
 			Cause:  fmt.Errorf("query: RANGE frame offset must be an exact non-negative number"),
 		}
 	}
-	decimal := parseDecimal(offset.num)
-	if decimal.neg && !decimal.zero {
+	decimal := filterterm.ParseDecimal(offset.num)
+	if decimal.Neg && !decimal.Zero {
 		return scalar{}, &WindowArgumentError{
 			Clause: "RANGE frame offset",
 			Cause:  fmt.Errorf("query: RANGE frame offset must not be negative"),
