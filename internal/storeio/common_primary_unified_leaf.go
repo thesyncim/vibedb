@@ -121,6 +121,9 @@ type unifiedPrimaryLeafShape struct {
 	// entryBytes is the template-entry cost 8 + (holes+1)·4 + staticBytes,
 	// exactly the document_group entry layout this class reuses.
 	entryBytes int
+	// template is the stored entry of a shape taken over from an encoded leaf.
+	// firstRow then holds no canonical text.
+	template []byte
 }
 
 // unifiedPrefixPlan is the deterministic derivation for one row prefix: which
@@ -165,6 +168,7 @@ type UnifiedPrimaryLeafBuilder struct {
 	patchValues  []unifiedPrimaryPatchValueDelta
 	patchInteger [24]byte
 	compact      compactPrimaryBuildScratch
+	merge        compactPrimaryMergeScratch
 	// compactSummaryPointers are table-catalog paths in canonical order.
 	// The per-path extrema slices are reused across every leaf build; they hold
 	// canonical ordered scalar keys, never document strings.
@@ -484,127 +488,171 @@ func (b *UnifiedPrimaryLeafBuilder) extractRows(count int) error {
 	b.shapes = b.shapes[:0]
 	b.resetCompactPrimarySummaries()
 	for i := range count {
-		key := b.keyAt(i)
-		inline := b.inlineValueAt(i)
-		_, overflow := b.overflowAt(i)
-		if len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
-			return fmt.Errorf("%w: unified leaf key", ErrInvalidWrite)
+		if err := b.extractRow(i, count); err != nil {
+			return err
 		}
-		if i != 0 && bytes.Compare(b.keyAt(i-1), key) >= 0 {
-			return fmt.Errorf("%w: unified leaf keys not lexical", ErrInvalidWrite)
+	}
+	return nil
+}
+
+// extractRow canonicalizes record i, which must follow every earlier record,
+// and appends its plan.
+func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
+	key := b.keyAt(i)
+	inline := b.inlineValueAt(i)
+	_, overflow := b.overflowAt(i)
+	if len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
+		return fmt.Errorf("%w: unified leaf key", ErrInvalidWrite)
+	}
+	if i != 0 && bytes.Compare(b.keyAt(i-1), key) >= 0 {
+		return fmt.Errorf("%w: unified leaf keys not lexical", ErrInvalidWrite)
+	}
+	if overflow {
+		// Overflow rows carry a chain reference, never canonical bytes; the
+		// chain itself holds the canonical spelling and the row takes
+		// no part in the template census.
+		b.rows = append(b.rows, unifiedPrimaryLeafRow{heapOff: -1, shape: -1})
+		b.invalidateCompactPrimarySummaries()
+		return nil
+	}
+	if len(inline) == 0 {
+		return fmt.Errorf("%w: unified leaf empty value", ErrInvalidWrite)
+	}
+	if b.opaqueValues {
+		if len(inline) > math.MaxInt32 {
+			return fmt.Errorf("%w: opaque unified leaf value", ErrInvalidWrite)
 		}
-		if overflow {
-			// Overflow rows carry a chain reference, never canonical bytes; the
-			// chain itself holds the canonical spelling and the row takes
-			// no part in the template census.
-			b.rows = append(b.rows, unifiedPrimaryLeafRow{heapOff: -1, shape: -1})
-			b.invalidateCompactPrimarySummaries()
-			continue
+		row := unifiedPrimaryLeafRow{
+			heapOff:   -1,
+			length:    int32(len(inline)),
+			spanStart: int32(len(b.spans)),
+			// Keep the legacy unified planner on its trivial row escape
+			// without inspecting the bytes as JSON scalar spellings.
+			tokensNoDict: math.MaxInt32,
 		}
-		if len(inline) == 0 {
-			return fmt.Errorf("%w: unified leaf empty value", ErrInvalidWrite)
-		}
-		if b.opaqueValues {
-			if len(inline) > math.MaxInt32 {
-				return fmt.Errorf("%w: opaque unified leaf value", ErrInvalidWrite)
-			}
-			row := unifiedPrimaryLeafRow{
-				heapOff:   -1,
-				length:    int32(len(inline)),
-				spanStart: int32(len(b.spans)),
-				// Keep the legacy unified planner on its trivial row escape
-				// without inspecting the bytes as JSON scalar spellings.
-				tokensNoDict: math.MaxInt32,
-			}
-			b.spans = append(b.spans, UnifiedTokenSpan{
-				Start: 0, End: uint32(len(inline)),
+		b.spans = append(b.spans, UnifiedTokenSpan{
+			Start: 0, End: uint32(len(inline)),
+		})
+		row.spanEnd = int32(len(b.spans))
+		b.rows = append(b.rows, row)
+		at := len(b.rows) - 1
+		if len(b.shapes) == 0 {
+			b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
+				firstRow: at,
+				holes:    1,
+				// Header plus two zero-length static segment ends.
+				entryBytes: 8 + 2*4,
 			})
-			row.spanEnd = int32(len(b.spans))
-			b.rows = append(b.rows, row)
-			at := len(b.rows) - 1
-			if len(b.shapes) == 0 {
-				b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
-					firstRow: at,
-					holes:    1,
-					// Header plus two zero-length static segment ends.
-					entryBytes: 8 + 2*4,
-				})
-			}
-			b.rows[at].shape = 0
-			continue
 		}
-		index, err := b.buildIndex(inline)
+		b.rows[at].shape = 0
+		return nil
+	}
+	index, err := b.buildIndex(inline)
+	if err != nil {
+		return err
+	}
+	// buildIndex validates raw UTF-8. This check is deliberately adjacent
+	// to that successful admission so the private checker can skip a
+	// second UTF-8 validation pass over each unescaped string.
+	canonicalInput := indexIsCanonicalValidatedTape(index, &b.ws)
+	if err := b.addCompactPrimarySummaryRow(inline); err != nil {
+		return err
+	}
+	row := unifiedPrimaryLeafRow{heapOff: -1}
+	if canonicalInput {
+		row.length = int32(len(inline))
+	} else {
+		off := len(b.heap)
+		b.heap, err = AppendCanonicalIndexed(b.heap, index, &b.ws)
 		if err != nil {
 			return err
 		}
-		// buildIndex validates raw UTF-8. This check is deliberately adjacent
-		// to that successful admission so the private checker can skip a
-		// second UTF-8 validation pass over each unescaped string.
-		canonicalInput := indexIsCanonicalValidatedTape(index, &b.ws)
-		if err := b.addCompactPrimarySummaryRow(inline); err != nil {
+		row.heapOff = int32(off)
+		row.length = int32(len(b.heap) - off)
+		// The hole spans must address the canonical spelling, so the
+		// rewritten document is re-indexed over its canonical bytes.
+		index, err = b.buildIndex(b.heap[off:len(b.heap):len(b.heap)])
+		if err != nil {
 			return err
 		}
-		row := unifiedPrimaryLeafRow{heapOff: -1}
-		if canonicalInput {
-			row.length = int32(len(inline))
-		} else {
-			off := len(b.heap)
-			b.heap, err = AppendCanonicalIndexed(b.heap, index, &b.ws)
-			if err != nil {
-				return err
-			}
-			row.heapOff = int32(off)
-			row.length = int32(len(b.heap) - off)
-			// The hole spans must address the canonical spelling, so the
-			// rewritten document is re-indexed over its canonical bytes.
-			index, err = b.buildIndex(b.heap[off:len(b.heap):len(b.heap)])
-			if err != nil {
-				return err
-			}
-		}
-		// Use a small first-row estimate for uniform schemas. Bound the
-		// estimate for mixed shapes and let append handle wider documents.
-		if len(b.spans) == 0 && cap(b.spans) < count {
-			width := min(8, (len(index.Entries)+1)/2)
-			b.spans = slices.Grow(b.spans, count*width)
-		}
-		row.spanStart = int32(len(b.spans))
-		b.spans = appendHoleSpans(b.spans, index)
-		row.spanEnd = int32(len(b.spans))
-		canonical := inline
-		if row.heapOff >= 0 {
-			canonical = b.heap[row.heapOff : int(row.heapOff)+int(row.length)]
-		}
-		tokens := 0
-		staticBytes := int(row.length)
-		for _, span := range b.spans[row.spanStart:row.spanEnd] {
-			tokens += unifiedTypedTokenCost(canonical[span.Start:span.End])
-			staticBytes -= int(span.End - span.Start)
-		}
-		row.tokensNoDict = int32(tokens)
-		b.rows = append(b.rows, row)
-		at := len(b.rows) - 1
-		shape := -1
-		for s := range b.shapes {
-			if b.shapeEqual(b.shapes[s].firstRow, at) {
-				shape = s
-				break
-			}
-		}
-		if shape < 0 {
-			holes := int(row.spanEnd - row.spanStart)
-			b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
-				firstRow: at, holes: holes, staticBytes: staticBytes,
-				// The template-entry cost, verified against the reused
-				// document_group entry layout: 8 header bytes, one u32 per
-				// segment end (holes+1), and the static bytes.
-				entryBytes: 8 + (holes+1)*4 + staticBytes,
-			})
-			shape = len(b.shapes) - 1
-		}
-		b.rows[at].shape = int32(shape)
 	}
+	// Use a small first-row estimate for uniform schemas. Bound the
+	// estimate for mixed shapes and let append handle wider documents.
+	if len(b.spans) == 0 && cap(b.spans) < count {
+		width := min(8, (len(index.Entries)+1)/2)
+		b.spans = slices.Grow(b.spans, count*width)
+	}
+	row.spanStart = int32(len(b.spans))
+	b.spans = appendHoleSpans(b.spans, index)
+	row.spanEnd = int32(len(b.spans))
+	canonical := inline
+	if row.heapOff >= 0 {
+		canonical = b.heap[row.heapOff : int(row.heapOff)+int(row.length)]
+	}
+	tokens := 0
+	staticBytes := int(row.length)
+	for _, span := range b.spans[row.spanStart:row.spanEnd] {
+		tokens += unifiedTypedTokenCost(canonical[span.Start:span.End])
+		staticBytes -= int(span.End - span.Start)
+	}
+	row.tokensNoDict = int32(tokens)
+	b.rows = append(b.rows, row)
+	at := len(b.rows) - 1
+	shape := b.findShape(at)
+	if shape < 0 {
+		holes := int(row.spanEnd - row.spanStart)
+		b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
+			firstRow: at, holes: holes, staticBytes: staticBytes,
+			// The template-entry cost, verified against the reused
+			// document_group entry layout: 8 header bytes, one u32 per
+			// segment end (holes+1), and the static bytes.
+			entryBytes: 8 + (holes+1)*4 + staticBytes,
+		})
+		shape = len(b.shapes) - 1
+	}
+	b.rows[at].shape = int32(shape)
 	return nil
+}
+
+// findShape returns the shape row at belongs to, or -1 for a new one.
+func (b *UnifiedPrimaryLeafBuilder) findShape(at int) int {
+	for s := range b.shapes {
+		shape := &b.shapes[s]
+		if shape.template != nil && b.rowMatchesTemplate(at, shape) ||
+			shape.template == nil && b.shapeEqual(shape.firstRow, at) {
+			return s
+		}
+	}
+	return -1
+}
+
+// rowMatchesTemplate reports whether row at has the static bytes of a stored
+// template.
+func (b *UnifiedPrimaryLeafBuilder) rowMatchesTemplate(at int, shape *unifiedPrimaryLeafShape) bool {
+	row := &b.rows[at]
+	spans := b.spans[row.spanStart:row.spanEnd]
+	if len(spans) != shape.holes {
+		return false
+	}
+	canonical := b.canonicalOf(at)
+	ends := shape.template[8:]
+	static := ends[(shape.holes+1)*4:]
+	textAt, staticAt := uint32(0), uint32(0)
+	for segment := 0; segment <= len(spans); segment++ {
+		textEnd := uint32(len(canonical))
+		if segment < len(spans) {
+			textEnd = spans[segment].Start
+		}
+		staticEnd := binary.LittleEndian.Uint32(ends[segment*4:])
+		if !bytes.Equal(canonical[textAt:textEnd], static[staticAt:staticEnd]) {
+			return false
+		}
+		staticAt = staticEnd
+		if segment < len(spans) {
+			textAt = spans[segment].End
+		}
+	}
+	return true
 }
 
 // planPrefix derives the deterministic template/dictionary/token plan for the

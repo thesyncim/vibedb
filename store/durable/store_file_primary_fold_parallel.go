@@ -311,21 +311,10 @@ func (c *Table) preparePrimaryNativeFold(
 			context.err = storeio.ErrGenerationOrder
 			return
 		}
-		if generation == header.Generation {
-			context.image = context.page[:len(lease.Page())]
-			copy(context.image, lease.Page())
-			context.native = true
-			return
-		}
-		image, cloneErr := storeio.CloneCompactPrimaryStripeGeneration(
-			context.page, lease.Page(), generation,
+		context.image, context.err = restampPrimaryLeaf(
+			context.page, lease.Page(), header.Generation, generation,
 		)
-		if cloneErr != nil {
-			context.err = cloneErr
-			return
-		}
-		context.image = image
-		context.native = true
+		context.native = context.err == nil
 		return
 	}
 	replacements, allPuts, inspectErr :=

@@ -403,6 +403,9 @@ func appendCompactPrimaryTemplate(
 	builder *UnifiedPrimaryLeafBuilder,
 	shape *unifiedPrimaryLeafShape,
 ) []byte {
+	if shape.template != nil {
+		return append(dst, shape.template...)
+	}
 	start := len(dst)
 	dst = append(dst, make([]byte, 8+(shape.holes+1)*4)...)
 	binary.LittleEndian.PutUint16(dst[start:], uint16(shape.holes))
@@ -534,6 +537,13 @@ func EncodeBestCompactPrimaryStripe(
 	if err != nil {
 		return nil, err
 	}
+	return encodeSmallestCompactPrimaryStripe(dst, header, payload)
+}
+
+// encodeSmallestCompactPrimaryStripe seals payload in its smallest extent class.
+func encodeSmallestCompactPrimaryStripe(
+	dst []byte, header CommonPrimaryLeafHeader, payload []byte,
+) ([]byte, error) {
 	need := PageHeaderSize + len(payload) + PageTrailerSize
 	extent := compactPrimaryStripeExtentClass(need)
 	if extent > CommonPrimaryLeafMaxExtentBytes {
@@ -1211,6 +1221,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 }
 
 type compactPrimaryTemplateView struct {
+	raw    []byte
 	holes  int
 	ends   []byte
 	static []byte
@@ -1714,7 +1725,7 @@ func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeVie
 	}
 	return compactPrimaryShapeView{
 		rows:      rows,
-		template:  compactPrimaryTemplateView{holes: holes, ends: ends, static: static},
+		template:  compactPrimaryTemplateView{raw: template, holes: holes, ends: ends, static: static},
 		streamRaw: raw[compactPrimaryShapeHeader+templateBytes:],
 	}, true
 }
