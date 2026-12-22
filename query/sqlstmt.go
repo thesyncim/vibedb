@@ -358,24 +358,31 @@ func PrepareParsedStatementWithParameterTypes(
 	tree *sqlast.SelectStmt,
 	parameterTypes []ParameterType,
 ) (*Statement, error) {
+	if err := checkParameterTypes(tree, parameterTypes); err != nil {
+		return nil, err
+	}
+	return prepareTreeWithParameterTypes(src, tree, parameterTypes)
+}
+
+func checkParameterTypes(tree *sqlast.SelectStmt, parameterTypes []ParameterType) error {
 	if tree == nil {
-		return nil, fmt.Errorf("query: PrepareParsedStatement was given a nil SELECT")
+		return fmt.Errorf("query: PrepareParsedStatement was given a nil SELECT")
 	}
 	if len(parameterTypes) > tree.Params {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"query: %d parameter type hints exceed %d placeholders: %w",
 			len(parameterTypes), tree.Params, ErrParameterType,
 		)
 	}
 	for _, parameterType := range parameterTypes {
 		if parameterType >= ParameterTypeInvalid {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"query: invalid parameter type hint %d: %w",
 				parameterType, ErrParameterType,
 			)
 		}
 	}
-	return prepareTreeWithParameterTypes(src, tree, parameterTypes)
+	return nil
 }
 
 // prepareTree lowers an already-parsed SELECT.
@@ -415,6 +422,8 @@ type unknownOutputPrepareMode struct {
 	// relationJoin plans every join in the relation pipeline, which can
 	// carry a physical key for any table relation.
 	relationJoin bool
+	// tableColumns names the columns in which the join's tables arrive.
+	tableColumns map[string][]string
 }
 
 // PrepareMutationJoin prepares a SELECT whose joined rows drive a mutation of
@@ -570,7 +579,7 @@ func prepareTreeInCorrelationContext(
 		}
 	}
 	if s.window() == nil && generalizedJoin {
-		if err := s.prepareRelationJoin(argBase, correlation); err != nil {
+		if err := s.prepareRelationJoin(argBase, correlation, mode.tableColumns); err != nil {
 			s.Release()
 			return nil, err
 		}

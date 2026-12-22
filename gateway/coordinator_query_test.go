@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -470,11 +472,13 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 		{"0", 0, 0, false},
 	} {
 		rows := rowsOfJSON([][]shardservice.Cell{{cell("{}"), cell(tc.in)}})
-		source, err := newCoordinatorSource(&rows)
+		sources := newCoordinatorSources(make([]string, max(tc.limit, 2)), nil)
+		sources.columns = sources.columns[:tc.limit]
+		source, err := newCoordinatorSource(&rows, &sources)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, got, ok := source.row(0, tc.limit); got != tc.want || ok != tc.ok {
+		if got, ok := source.table(0); got != tc.want || ok != tc.ok {
 			t.Fatalf("source index %s below %d = (%d, %v), want (%d, %v)", tc.in, tc.limit, got, ok, tc.want, tc.ok)
 		}
 	}
@@ -617,4 +621,14 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// evalCoordinatorRows evaluates rows of a document and its table's ordinal.
+func evalCoordinatorRows(
+	ctx context.Context, compiled *query.Statement, root *sqlast.SelectStmt, tables []string,
+	rows colwire.Rows, profile Profile, memory *nodemem.Reservation, cancel *query.CancelFlag, args []any,
+) (colwire.Rows, error) {
+	sources := newCoordinatorSources(tables, nil)
+	sources.ordinals = true
+	return evalCoordinatorRowsWithStats(ctx, compiled, root, nil, tables, &sources, nil, rows, profile, memory, cancel, args)
 }
