@@ -916,7 +916,10 @@ func replicatedSchemaColumnsMatch(declared, actual []sqldriver.ColumnInfo) bool 
 			strings.TrimSpace(a.GeneratedExpr) != strings.TrimSpace(b.GeneratedExpr) {
 			return false
 		}
-		if a.SQLType != "" && b.SQLType != "" && !strings.EqualFold(a.SQLType, b.SQLType) {
+		if a.SQLType != "" && b.SQLType != "" && !strings.EqualFold(a.SQLType, b.SQLType) &&
+			!((a.Serial || a.Identity != "") && integerSQLType(a.SQLType) && integerSQLType(b.SQLType)) {
+			// An auto-valued integer is BIGINT in the catalog whatever width
+			// it names, while a shard keeps the width of its CREATE TABLE.
 			return false
 		}
 		da, db := strings.TrimSpace(a.DefaultSQL), strings.TrimSpace(b.DefaultSQL)
@@ -929,6 +932,14 @@ func replicatedSchemaColumnsMatch(declared, actual []sqldriver.ColumnInfo) bool 
 		}
 	}
 	return true
+}
+
+func integerSQLType(name string) bool {
+	switch strings.ToUpper(name) {
+	case "SMALLINT", "INTEGER", "BIGINT":
+		return true
+	}
+	return false
 }
 
 func replicatedSchemaChecksMatch(declared, actual []string) bool {
@@ -964,7 +975,16 @@ func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration
 		}
 		info := sqldriver.TableInfo{Name: table, PrimaryKey: pk, PrimaryKeys: slices.Clone(primaryKeys)}
 		for _, column := range tree.CreateTable.Columns {
+			identity := ""
+			switch column.Identity {
+			case sqlast.IdentityAlways:
+				identity = "always"
+			case sqlast.IdentityByDefault:
+				identity = "by_default"
+			}
 			info.Columns = append(info.Columns, sqldriver.ColumnInfo{
+				Serial:        column.Serial != sqlast.SerialNone,
+				Identity:      identity,
 				Path:          string(column.Path.AppendPointer(nil)),
 				Types:         column.Type,
 				Required:      column.Required,
