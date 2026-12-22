@@ -126,3 +126,41 @@ func TestFileScanAllocs(t *testing.T) {
 		}
 	}
 }
+
+// Rows that fit in one batch are reduced on the calling goroutine: no pool is
+// started for them, whatever Workers says, and an Exec can go back and forth.
+func TestFileScanOneBatchRunsInline(t *testing.T) {
+	small, large := scanShapes(t, 32), scanShapes(t, 64)
+	exec := Exec{Options: ExecOptions{Workers: 4, BatchRows: 40, BatchBytes: 512}}
+	defer exec.Release()
+	run := func(s scanShape) string {
+		t.Helper()
+		if err := s.run(&exec); err != nil || exec.Result.RowCount != s.rows {
+			t.Fatalf("%s: %d rows, %v", s.name, exec.Result.RowCount, err)
+		}
+		return resultKey(exec.Result)
+	}
+	for range 2 {
+		for i, s := range small {
+			if s.name == "group" {
+				continue // the integer lane answers it
+			}
+			got := run(s)
+			if exec.Stats.Workers != 1 || exec.Stats.Batches < 2 {
+				t.Fatalf("%s: %d workers, %d batches", s.name, exec.Stats.Workers, exec.Stats.Batches)
+			}
+			if len(exec.file.workers) != 1 || exec.file.pool.job.p != nil {
+				t.Fatalf("%s: %d workers held", s.name, len(exec.file.workers))
+			}
+			one := Exec{Options: ExecOptions{Workers: 1, BatchRows: 5}}
+			if err := s.run(&one); err != nil || resultKey(one.Result) != got {
+				t.Fatalf("%s: inline %s, pooled %s, %v", s.name, got, resultKey(one.Result), err)
+			}
+			one.Release()
+			run(large[i])
+			if exec.Stats.Workers != 4 {
+				t.Fatalf("%s: %d workers for the larger table", s.name, exec.Stats.Workers)
+			}
+		}
+	}
+}
