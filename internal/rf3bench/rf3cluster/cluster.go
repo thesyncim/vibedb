@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"net"
 	"os"
 	"path/filepath"
@@ -965,6 +966,12 @@ func (c *Cluster) provisionAllNodesInitial(ctx context.Context, ranges []*rangeI
 	return nil
 }
 
+// submissionCapacity is a node's submission ring size: at least two slots per
+// range, as the power of two the sequencer requires.
+func submissionCapacity(maxRanges int) int {
+	return 1 << bits.Len(uint(max(2*maxRanges, 128)-1))
+}
+
 func (c *Cluster) provisionNodeInitial(ctx context.Context, nodeIdx int, ranges []*rangeInfo) error {
 	node := c.nodes[nodeIdx]
 	bootstrap := makeBootstrapSnapshot()
@@ -1003,7 +1010,7 @@ func (c *Cluster) provisionNodeInitial(ctx context.Context, nodeIdx int, ranges 
 		}
 	}
 
-	seq, err := raftstore.NewNodeSubmissionSequencer(store, max(c.cfg.MaxRanges*2, 128))
+	seq, err := raftstore.NewNodeSubmissionSequencer(store, submissionCapacity(c.cfg.MaxRanges))
 	if err != nil {
 		return fmt.Errorf("NewNodeSubmissionSequencer: %w", err)
 	}

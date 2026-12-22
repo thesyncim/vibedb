@@ -1125,20 +1125,24 @@ func FuzzReplicatedNativeResponseCanonical(f *testing.F) {
 			f.Fatal(err)
 		}
 		f.Add(seed.Bytes())
+		f.Add(bytes.Repeat(seed.Bytes(), 2))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 1<<20 {
 			return
 		}
-		response, err := DecodeReplicatedResponse(bytes.NewReader(data))
+		// Bytes after the first frame belong to the next one on the stream.
+		stream := bytes.NewReader(data)
+		response, err := DecodeReplicatedResponse(stream)
 		if err != nil {
 			return
 		}
+		frame := data[:len(data)-stream.Len()]
 		var canonical bytes.Buffer
 		if err := EncodeReplicatedResponse(&canonical, response); err != nil {
 			t.Fatalf("accepted response did not re-encode: %v", err)
 		}
-		if !bytes.Equal(canonical.Bytes(), data) {
+		if !bytes.Equal(canonical.Bytes(), frame) {
 			t.Fatal("accepted response has more than one wire representation")
 		}
 	})

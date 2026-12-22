@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strconv"
 	"testing"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func FuzzLateralMultiplyDecimal(f *testing.F) {
@@ -22,32 +24,19 @@ func FuzzLateralMultiplyDecimal(f *testing.F) {
 		spelling := strconv.FormatInt(coefficient, 10) + "e-" + strconv.Itoa(scale)
 		value := joinNumberScalar([]byte(spelling))
 
-		var direct, repeated aggAcc
-		var directBudget, repeatedBudget aggregateBudget
-		directBudget.begin(defaultAggregateBytes)
+		var repeated aggAcc
+		var repeatedBudget aggregateBudget
 		repeatedBudget.begin(defaultAggregateBytes)
-		number, err := direct.number(&directBudget)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := number.sum.add(value, &direct.lease, &directBudget); err != nil {
-			t.Fatal(err)
-		}
-		number.n = count
-		if err := lateralMultiplyDecimal(
-			&number.sum, count, &direct.lease, &directBudget,
-		); err != nil {
-			t.Fatal(err)
-		}
 		for i := 0; i < count; i++ {
 			if err := repeated.accumulateNumber(aggSum, value, &repeatedBudget); err != nil {
 				t.Fatal(err)
 			}
 		}
 		var directWork, repeatedWork Workspace
+		group := lateralGroupProgram{exact: &directWork}
 		directWork.aggregateBudget.begin(defaultAggregateBytes)
 		repeatedWork.aggregateBudget.begin(defaultAggregateBytes)
-		got, err := directWork.exactSumCell(&direct)
+		got, err := group.repeatNumber(value, count, sqlast.AggSum, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
