@@ -27,6 +27,12 @@ func (call *procedureCall) openLocal(ctx context.Context, id int, step *stmt, ar
 	return call.OpenCursorSchema(ctx, id, r.Columns(), (*procedureCursor)(r), r.columnSchema())
 }
 
+// pagedReader takes a paged source over while the cut it reads and its bound
+// parameters are live. The query then returns no rowset.
+type pagedReader interface {
+	openPaged(ctx context.Context, s *stmt, args []any, m *memoryRows, d *txTable) error
+}
+
 func pageCursorPredicate(e *ast.Expr) bool {
 	if e == nil {
 		return true

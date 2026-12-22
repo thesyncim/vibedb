@@ -235,7 +235,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        # Arm64 runs on main. A pull request covers amd64.
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
         shard: [durable, durable-compact, durable-churn, durable-large-cache, process, core]
     runs-on: ${{ matrix.runner }}
     steps:
@@ -378,7 +379,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        # Arm64 runs on main. A pull request covers amd64.
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
         shard: [sql]
     runs-on: ${{ matrix.runner }}
     steps:
@@ -820,7 +822,7 @@ jobs:
         run: >-
           go test -race -p=4 -count=1 -timeout=30m
           ./gateway ./internal/multiraft ./internal/snapshottransfer
-          ./internal/raftservice ./internal/replicatedstate
+          ./internal/raftservice ./internal/replicatedstate ./shardservice
       - name: Save Go build cache
         if: ${{ always() && steps.go.outputs.cache-key != '' && steps.go.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4

@@ -59,6 +59,25 @@ func engineParityIntervalJSONB() engineParityScenario {
 		{`j <> (SELECT j FROM {p}s)`, "0A000", ""},
 		{`js = '{"k": 5}'`, "42883", ""},
 		{`js <> js`, "42883", ""},
+		{`j -> 'k' = '5'`, "0A000", ""},
+		{`NOT (j -> 'k' = '5')`, "0A000", ""},
+		{`j -> 'k' <> '5'`, "0A000", ""},
+		{`j -> 'k' <> $1`, "0A000", "5"},
+		{`j -> 'k' < '6'`, "0A000", ""},
+		{`j -> 'k' > '4'`, "0A000", ""},
+		{`j -> 'k' = '5'::jsonb`, "0A000", ""},
+		{`j -> 'k' IN ('5')`, "0A000", ""},
+		{`j -> 'k' NOT IN ('5')`, "0A000", ""},
+		{`j -> 'k' BETWEEN '4' AND '6'`, "0A000", ""},
+		{`j -> 'k' IS DISTINCT FROM '5'`, "0A000", ""},
+		{`CASE WHEN j -> 'k' = '5' THEN false ELSE true END`, "0A000", ""},
+		{`CASE j -> 'k' WHEN '5' THEN false ELSE true END`, "0A000", ""},
+		{`j -> 'k' <> k -> 'k'`, "0A000", ""},
+		{`j['k'] <> '5'`, "0A000", ""},
+		{`j -> 'k' <> (SELECT s.j -> 'k' FROM {p}s s)`, "0A000", ""},
+		{`NOT EXISTS (SELECT 1 FROM {p}s s WHERE s.j -> 'k' = {p}t.j -> 'k')`, "0A000", ""},
+		{`j -> 'k' = 5`, "42883", ""},
+		{`js -> 'k' = '5'`, "42883", ""},
 		{`tt < '10:30+01'`, "0A000", ""},
 	} {
 		var params []string
@@ -76,6 +95,13 @@ func engineParityIntervalJSONB() engineParityScenario {
 	add("join", `SELECT t.id FROM {p}t t JOIN {p}s s ON t.iv = s.iv`, "0A000")
 	add("join using", `SELECT s.id FROM {p}t t JOIN {p}s s USING (iv)`, "0A000")
 	add("join jsonb using", `SELECT s.id FROM {p}t t JOIN {p}s s USING (j)`, "0A000")
+	add("join member", `SELECT t.id FROM {p}t t JOIN {p}s s ON t.j -> 'k' = s.j -> 'k'`, "0A000")
+	add("join member and literal", `SELECT t.id FROM {p}t t JOIN {p}s s ON t.id = s.id AND t.j -> 'k' <> '5'`, "0A000")
+	add("derived member", `SELECT id FROM (SELECT id, j FROM {p}t) d WHERE NOT (d.j -> 'k' = '5')`, "0A000")
+	add("derived member output", `SELECT id FROM (SELECT id, j -> 'k' AS v FROM {p}t) d WHERE NOT (d.v = '5')`, "0A000")
+	add("filter member", `SELECT count(*) FILTER (WHERE j -> 'k' <> '5') FROM {p}t`, "0A000")
+	add("merge member", `MERGE INTO {p}t t USING {p}s s ON t.id = s.id WHEN MATCHED AND t.j -> 'k' <> '5' THEN DELETE`, "0A000")
+	add("upsert member", `INSERT INTO {p}t (id, m) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET m = 9 WHERE {p}t.j -> 'k' <> '5'`, "0A000")
 	add("case", `SELECT CASE iv WHEN '24:00:00' THEN 1 ELSE 0 END FROM {p}t`, "0A000")
 	add("nullif", `SELECT NULLIF(iv, '24:00:00') FROM {p}t`, "0A000")
 	add("greatest", `SELECT GREATEST(iv, iw) FROM {p}t`, "0A000")
@@ -86,6 +112,10 @@ func engineParityIntervalJSONB() engineParityScenario {
 	// Operators that do not depend on the spelling still work.
 	add("null test", `SELECT id FROM {p}t WHERE iv IS NULL AND j IS NULL`, "3")
 	add("contains", `SELECT id FROM {p}t WHERE j @> '{"k":5}'`, "1")
+	add("member contains", `SELECT id FROM {p}t WHERE j -> 'k' @> '5'`, "1")
+	add("member not contains", `SELECT id FROM {p}t WHERE id < 3 AND NOT (j -> 'k' @> '5')`, "2")
+	add("member null test", `SELECT id FROM {p}t WHERE j -> 'k' IS NOT NULL ORDER BY id`, "1;2")
+	add("member of a member as text", `SELECT id FROM {p}t WHERE j -> 'k' ->> 0 = '1'`, "2")
 	add("field", `SELECT id FROM {p}t WHERE j->>'k' = '5'`, "1")
 	add("timetz equality", `SELECT id FROM {p}t WHERE tt = '10:00+00'`, "1")
 	return scenario

@@ -1945,6 +1945,9 @@ func (d *DMLStatement) LowerIndex() (IndexDefinition, error) {
 		return IndexDefinition{}, fmt.Errorf("query: %s is not a CREATE INDEX", d.kind)
 	}
 	stmt := d.tree.CreateIndex
+	if err := stmt.CheckUnique(d.text); err != nil {
+		return IndexDefinition{}, err
+	}
 	out := IndexDefinition{
 		IfNotExists: stmt.IfNotExists,
 		Table:       stmt.Table,
@@ -1985,9 +1988,6 @@ func (d *DMLStatement) LowerIndex() (IndexDefinition, error) {
 		out.Include = append(out.Include, string(path.AppendPointer(nil)))
 	}
 	if stmt.Method == "tin" {
-		if stmt.Unique {
-			return IndexDefinition{}, fmt.Errorf("query: USING tin does not support UNIQUE")
-		}
 		out.Definition.Kind = store.IndexTin
 	}
 	return out, nil

@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"strconv"
+	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 )
@@ -23,15 +24,23 @@ func (p *plan) runRelationInto(
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
 		return prepareResult(dst, p, 0)
 	}
-	if err := w.activeHeapWorkBudget().admitPlanner(
-		p, spool.rows, heapWorkSegment, false, 0,
-	); err != nil {
-		return err
-	}
-	if err := w.activeHeapWorkBudget().admitRows(
-		p, spool.rows, heapWorkSegment, 1,
-	); err != nil {
-		return err
+	if spool.pairs.kept {
+		// A join's rows count towards JoinPairBytes, column by column as they
+		// are read. The selection comes on top.
+		if err := spool.admitPairs(int64(unsafe.Sizeof(int(0))), w); err != nil {
+			return err
+		}
+	} else {
+		if err := w.activeHeapWorkBudget().admitPlanner(
+			p, spool.rows, heapWorkSegment, false, 0,
+		); err != nil {
+			return err
+		}
+		if err := w.activeHeapWorkBudget().admitRows(
+			p, spool.rows, heapWorkSegment, 1,
+		); err != nil {
+			return err
+		}
 	}
 
 	w.candidateUsed = 0
@@ -102,11 +111,16 @@ func (ctx *execCtx) extractRelationValues(
 			return err
 		}
 		if root {
-			ctx.values[column] = spool.columns[ordinal]
+			if ctx.values[column], err = spool.column(ordinal, w); err != nil {
+				return err
+			}
 			continue
 		}
+		if err := spool.admitPairs(int64(unsafe.Sizeof(vibejson.RawValue{})+unsafe.Sizeof(scalar{})), w); err != nil {
+			return err
+		}
 		raws, err := appendRelationPathColumn(
-			w.raws[column][:0], spool.columns[ordinal], suffix, w.cancel,
+			w.raws[column][:0], spool, ordinal, suffix, w.cancel,
 		)
 		if err != nil {
 			return err
@@ -170,12 +184,17 @@ func (ctx *execCtx) extractRelationNums(
 			return err
 		}
 		if root {
-			ctx.nums[column].vals = spool.columns[ordinal]
+			if ctx.nums[column].vals, err = spool.column(ordinal, w); err != nil {
+				return err
+			}
 			ctx.nums[column].denseInt = false
 			continue
 		}
+		if err := spool.admitPairs(int64(unsafe.Sizeof(vibejson.RawValue{})+unsafe.Sizeof(scalar{})), w); err != nil {
+			return err
+		}
 		raws, err := appendRelationPathColumn(
-			w.numRaws[:0], spool.columns[ordinal], suffix, w.cancel,
+			w.numRaws[:0], spool, ordinal, suffix, w.cancel,
 		)
 		if err != nil {
 			return err
@@ -218,15 +237,25 @@ func relationPath(
 
 func appendRelationPathColumn(
 	dst []vibejson.RawValue,
-	column []scalar,
+	spool *relationSpool,
+	ordinal int,
 	pointer vibejson.CompiledPointer,
 	cancel *CancelFlag,
 ) ([]vibejson.RawValue, error) {
-	dst = resize(dst, len(column))
-	for row, value := range column {
+	values, rows := spool.input(ordinal)
+	dst = resize(dst, spool.rows)
+	for row := range dst {
 		if err := cancellationCheckpoint(cancel, row); err != nil {
 			return dst[:row], err
 		}
+		at := row
+		if rows != nil {
+			if at = int(rows[row]); at < 0 {
+				dst[row] = vibejson.RawValue{Src: nullBytes}
+				continue
+			}
+		}
+		value := &values[at]
 		if value.kind == kindNull {
 			if len(value.raw) == 0 {
 				dst[row] = vibejson.RawValue{}

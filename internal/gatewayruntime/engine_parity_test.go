@@ -164,10 +164,13 @@ var engineParityComputedWriteScript = []engineParityStatement{
 var engineParityScenarios = []engineParityScenario{
 	engineParityTypedLiterals(),
 	engineParityIntervalJSONB(),
+	engineParityJSONBNull(),
 	engineParityTriggerOrder(),
 	engineParityTriggerCascade(),
 	engineParityTriggerNesting(),
 	engineParitySubqueryWrites(),
+	engineParityJoinedDeletes(),
+	engineParityWriteInWith(),
 	{
 		name: "computed_writes",
 		schema: []string{

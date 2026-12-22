@@ -1,14 +1,9 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,47 +13,14 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// DistributedViewStore persists SQL view definitions across gateway restarts
-// or shares them across multiple frontends.
+// DistributedViewStore publishes a gateway's views as catalog objects.
 type DistributedViewStore interface {
-	Load(ctx context.Context) ([]driver.ViewInfo, error)
 	Save(ctx context.Context, views []driver.ViewInfo) error
 }
 
-// fsyncDirHook syncs the directory of the gateway's file-backed statistics
-// and view stores. Tests override it to inject faults after the atomic
-// rename.
-var fsyncDirHook = fsyncDir
-
-// FileViewStore is a crash-safe, SHA-256-checksummed canonical binary store for
-// distributed SQL view definitions. Writes use temp-file + chmod(0600) + fsync +
-// atomic rename + directory fsync.
-type FileViewStore struct {
-	path string
-	mu   sync.Mutex
-}
-
-// NewFileViewStore creates a FileViewStore persisted at path.
-func NewFileViewStore(path string) (*FileViewStore, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("gateway: empty view store path")
-	}
-	clean := filepath.Clean(path)
-	if err := os.MkdirAll(filepath.Dir(clean), 0o700); err != nil {
-		return nil, fmt.Errorf("gateway: create view store dir: %w", err)
-	}
-	return &FileViewStore{path: clean}, nil
-}
-
-var viewStoreMagic = [8]byte{'V', 'D', 'B', 'V', 'I', 'E', 'W', 0}
-
-const (
-	viewStoreFormatVersion   uint16 = 1
-	viewStoreFormatVersionV2 uint16 = 2
-
-	viewStoreFlagMaterialized byte = 1 << 0
-	viewStoreFlagPopulated    byte = 1 << 1
-)
+// errViewsNeedCatalog refuses to define a view that would not survive the
+// gateway.
+var errViewsNeedCatalog = sqlStateError{"0A000", "views need a cluster catalog, which this gateway does not have"}
 
 func cloneViewInfo(v driver.ViewInfo) driver.ViewInfo {
 	return driver.ViewInfo{
@@ -72,225 +34,11 @@ func cloneViewInfo(v driver.ViewInfo) driver.ViewInfo {
 	}
 }
 
-func encodeViewStoreFrame(views []driver.ViewInfo) []byte {
-	sorted := make([]driver.ViewInfo, len(views))
-	needsV2 := false
-	for i, v := range views {
-		sorted[i] = cloneViewInfo(v)
-		if v.Materialized || v.Populated || v.BackingTable != "" || len(v.Outputs) > 0 {
-			needsV2 = true
-		}
-	}
-	slices.SortFunc(sorted, func(a, b driver.ViewInfo) int { return strings.Compare(a.Name, b.Name) })
-
-	version := viewStoreFormatVersion
-	if needsV2 {
-		version = viewStoreFormatVersionV2
-	}
-
-	var buf []byte
-	buf = append(buf, viewStoreMagic[:]...)
-	buf = binary.LittleEndian.AppendUint16(buf, version)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sorted)))
-	appendStr := func(s string) {
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
-		buf = append(buf, s...)
-	}
-	for _, v := range sorted {
-		appendStr(v.Name)
-		appendStr(v.Query)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Columns)))
-		for _, c := range v.Columns {
-			appendStr(c)
-		}
-		if needsV2 {
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Outputs)))
-			for _, o := range v.Outputs {
-				appendStr(o)
-			}
-			var flags byte
-			if v.Materialized {
-				flags |= viewStoreFlagMaterialized
-			}
-			if v.Populated {
-				flags |= viewStoreFlagPopulated
-			}
-			buf = append(buf, flags)
-			appendStr(v.BackingTable)
-		}
-	}
-	sum := sha256.Sum256(buf)
-	buf = append(buf, sum[:]...)
-	return buf
-}
-
-func decodeViewStoreFrame(raw []byte) ([]driver.ViewInfo, error) {
-	const headerLen = 8 + 2 + 4
-	if len(raw) < headerLen+sha256.Size {
-		return nil, fmt.Errorf("gateway: truncated view store frame (%d bytes)", len(raw))
-	}
-	payload := raw[:len(raw)-sha256.Size]
-	trailer := raw[len(raw)-sha256.Size:]
-	sum := sha256.Sum256(payload)
-	if !bytes.Equal(sum[:], trailer) {
-		return nil, fmt.Errorf("gateway: view store checksum mismatch")
-	}
-	if !bytes.Equal(payload[:8], viewStoreMagic[:]) {
-		return nil, fmt.Errorf("gateway: invalid view store magic")
-	}
-	ver := binary.LittleEndian.Uint16(payload[8:10])
-	if ver != viewStoreFormatVersion && ver != viewStoreFormatVersionV2 {
-		return nil, fmt.Errorf("gateway: unsupported view store version %d", ver)
-	}
-	count := binary.LittleEndian.Uint32(payload[10:14])
-	pos := 14
-	readStr := func() (string, error) {
-		if pos+4 > len(payload) {
-			return "", fmt.Errorf("gateway: truncated view store string length")
-		}
-		n := int(binary.LittleEndian.Uint32(payload[pos : pos+4]))
-		pos += 4
-		if n < 0 || pos+n > len(payload) {
-			return "", fmt.Errorf("gateway: truncated view store string payload")
-		}
-		s := string(payload[pos : pos+n])
-		pos += n
-		return s, nil
-	}
-	out := make([]driver.ViewInfo, 0, min(int(count), 1024))
-	for i := uint32(0); i < count; i++ {
-		name, err := readStr()
-		if err != nil {
-			return nil, err
-		}
-		q, err := readStr()
-		if err != nil {
-			return nil, err
-		}
-		if pos+4 > len(payload) {
-			return nil, fmt.Errorf("gateway: truncated view store column count")
-		}
-		colCount := binary.LittleEndian.Uint32(payload[pos : pos+4])
-		pos += 4
-		var cols []string
-		if colCount > 0 {
-			cols = make([]string, 0, min(int(colCount), 1024))
-			for j := uint32(0); j < colCount; j++ {
-				col, err := readStr()
-				if err != nil {
-					return nil, err
-				}
-				cols = append(cols, col)
-			}
-		}
-		info := driver.ViewInfo{Name: name, Query: q, Columns: cols}
-		if ver == viewStoreFormatVersionV2 {
-			if pos+4 > len(payload) {
-				return nil, fmt.Errorf("gateway: truncated view store output count")
-			}
-			outCount := binary.LittleEndian.Uint32(payload[pos : pos+4])
-			pos += 4
-			if outCount > 0 {
-				outputs := make([]string, 0, min(int(outCount), 1024))
-				for j := uint32(0); j < outCount; j++ {
-					outCol, err := readStr()
-					if err != nil {
-						return nil, err
-					}
-					outputs = append(outputs, outCol)
-				}
-				info.Outputs = outputs
-			}
-			if pos >= len(payload) {
-				return nil, fmt.Errorf("gateway: truncated view store flags")
-			}
-			flags := payload[pos]
-			pos++
-			if flags&^(viewStoreFlagMaterialized|viewStoreFlagPopulated) != 0 {
-				return nil, fmt.Errorf("gateway: unknown view store flags 0x%x", flags)
-			}
-			info.Materialized = flags&viewStoreFlagMaterialized != 0
-			info.Populated = flags&viewStoreFlagPopulated != 0
-			backing, err := readStr()
-			if err != nil {
-				return nil, err
-			}
-			info.BackingTable = backing
-		}
-		out = append(out, info)
-	}
-	if pos != len(payload) {
-		return nil, fmt.Errorf("gateway: trailing bytes in view store frame")
-	}
-	return out, nil
-}
-
-func (s *FileViewStore) Load(ctx context.Context) ([]driver.ViewInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return decodeViewStoreFrame(raw)
-}
-
-func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	raw := encodeViewStoreFrame(views)
-	dir := filepath.Dir(s.path)
-	tmp, err := os.CreateTemp(dir, ".views-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		return err
-	}
-	cleanup = false
-	if err := fsyncDirHook(dir); err != nil {
-		return fmt.Errorf("gateway: sync view store directory %q: %w: %w", dir, ErrCommitOutcomeUnknown, err)
-	}
-	return nil
-}
-
 type distributedViewRegistry struct {
 	mu         sync.RWMutex
 	matviewMu  sync.Mutex
 	views      map[string]driver.ViewInfo
 	store      DistributedViewStore
-	loadErr    error
 	generation uint64
 }
 
@@ -303,20 +51,7 @@ func newDistributedViewRegistry(store DistributedViewStore) *distributedViewRegi
 
 func (b *PostgreSQLBackend) viewRegistry() *distributedViewRegistry {
 	b.viewsOnce.Do(func() {
-		reg := newDistributedViewRegistry(b.ViewStore)
-		if b.ViewStore != nil {
-			loaded, err := b.ViewStore.Load(context.Background())
-			if err != nil {
-				reg.loadErr = err
-			} else {
-				for _, info := range loaded {
-					if info.Name != "" {
-						reg.views[info.Name] = cloneViewInfo(info)
-					}
-				}
-			}
-		}
-		b.views = reg
+		b.views = newDistributedViewRegistry(b.ViewStore)
 	})
 	return b.views
 }
@@ -409,6 +144,18 @@ func (r *distributedViewRegistry) snapshotLocked() []driver.ViewInfo {
 	return out
 }
 
+// saveLocked publishes the registry's views and starts a new generation.
+func (r *distributedViewRegistry) saveLocked(ctx context.Context) error {
+	if r.store == nil {
+		return errViewsNeedCatalog
+	}
+	if err := r.store.Save(ctx, r.snapshotLocked()); err != nil {
+		return err
+	}
+	r.generation++
+	return nil
+}
+
 func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, hasTable func(string) bool) error {
 	if stmt == nil {
 		return ErrMalformedRequest
@@ -418,9 +165,6 @@ func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, hasTab
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.loadErr != nil {
-		return r.loadErr
-	}
 	if hasTable != nil && hasTable(stmt.Name) {
 		if stmt.OrReplace {
 			return fmt.Errorf("%w: %q is a table, not a view", driver.ErrWrongObjectType, stmt.Name)
@@ -451,18 +195,13 @@ func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, hasTab
 		Columns: slices.Clone(stmt.Columns),
 	}
 	r.views[stmt.Name] = info
-	if r.store != nil {
-		if err := r.store.Save(context.Background(), r.snapshotLocked()); err != nil {
-			if exists {
-				r.views[stmt.Name] = prev
-			} else {
-				delete(r.views, stmt.Name)
-			}
-			return err
-		}
+	err := r.saveLocked(context.Background())
+	if err != nil && exists {
+		r.views[stmt.Name] = prev
+	} else if err != nil {
+		delete(r.views, stmt.Name)
 	}
-	r.generation++
-	return nil
+	return err
 }
 
 func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable func(string) bool) error {
@@ -471,9 +210,6 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.loadErr != nil {
-		return r.loadErr
-	}
 	prev, exists := r.views[stmt.Name]
 	if exists && prev.Materialized {
 		return fmt.Errorf("%w: %q is a materialized view, not a view", driver.ErrWrongObjectType, stmt.Name)
@@ -488,14 +224,11 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 		return fmt.Errorf("%w: %q", driver.ErrViewNotFound, stmt.Name)
 	}
 	delete(r.views, stmt.Name)
-	if r.store != nil {
-		if err := r.store.Save(context.Background(), r.snapshotLocked()); err != nil {
-			r.views[stmt.Name] = prev
-			return err
-		}
+	err := r.saveLocked(context.Background())
+	if err != nil {
+		r.views[stmt.Name] = prev
 	}
-	r.generation++
-	return nil
+	return err
 }
 
 // applyCatalog installs the views a newer catalog head lists: set replaces

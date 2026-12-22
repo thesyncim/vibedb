@@ -1986,7 +1986,7 @@ func (p *Parser) bindUpdateReturning(update *UpdateStmt) {
 				if ref.Alias != entry.qualifier {
 					continue
 				}
-				src := PathExpr{Source: i + 1, Segments: path.Segments[1:], Pos: path.Pos}
+				src := PathExpr{Source: i + 1, JSONStep: path.JSONStep, Segments: path.Segments[1:], Pos: path.Pos}
 				for j := range update.ReturningSources {
 					if sameSpec(&src, &update.ReturningSources[j]) {
 						slot = j + 1

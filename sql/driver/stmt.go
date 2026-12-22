@@ -457,7 +457,7 @@ func (s *stmt) queryRowsCandidates(
 	args []any,
 	primaryPaths [][]byte,
 	candidateKeys [][]byte,
-	open *procedureCall,
+	open pagedReader,
 ) (*rows, error) {
 	defer clear(args)
 	candidateRead := candidateKeys != nil

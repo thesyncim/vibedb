@@ -18,6 +18,10 @@ func (e *FeatureNotSupportedError) Unwrap() error {
 	return &e.ParseError
 }
 
+// WriteInWithReason refuses a data-modifying common table expression where
+// nothing would run its write.
+const WriteInWithReason = "INSERT, UPDATE or DELETE inside WITH is not supported here"
+
 func newFeatureNotSupportedError(
 	src string, pos int, reason string,
 ) *FeatureNotSupportedError {

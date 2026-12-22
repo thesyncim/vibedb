@@ -26,13 +26,6 @@ func init() {
 	}
 }
 
-func requireTxSpill(t *testing.T) {
-	t.Helper()
-	if !txSpillSupported {
-		t.Skip("transaction spill is not supported on this platform")
-	}
-}
-
 func lowerTxSpillThreshold(t *testing.T, threshold int) {
 	t.Helper()
 	previous := txSpillThreshold

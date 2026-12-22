@@ -68,7 +68,7 @@ func TestCoordinatorReadsWholeAndProjectedTablesFromDifferentShards(t *testing.T
 		{`NOT EXISTS (SELECT 1 FROM blocked b WHERE b.n = orders.n)`, "1"},
 		{`n = (SELECT max(n) FROM blocked)`, "2"},
 	} {
-		for _, columns := range []string{`"$doc"`, `*`} {
+		for _, columns := range []string{`"$doc"`, `*`, `id`} {
 			res, err := exec.Query(ctx, Query{SQL: `SELECT ` + columns + ` FROM orders WHERE ` + tc.where, Class: ClassBatch})
 			if err != nil {
 				t.Errorf("SELECT %s WHERE %s: %v", columns, tc.where, err)
@@ -76,13 +76,37 @@ func TestCoordinatorReadsWholeAndProjectedTablesFromDifferentShards(t *testing.T
 			}
 			var ids []string
 			for _, row := range shardservice.JSONRows(&res.Rows) {
-				id, _, _ := strings.Cut(strings.TrimPrefix(string(row[0].Bytes), `{"id":`), ",")
+				id := string(row[0].Bytes)
+				if rest, whole := strings.CutPrefix(id, `{"id":`); whole {
+					id, _, _ = strings.Cut(rest, ",")
+				}
 				ids = append(ids, id)
 			}
 			slices.Sort(ids)
 			if got := strings.Join(ids, " "); got != tc.ids {
 				t.Errorf("SELECT %s WHERE %s: ids %q, want %q", columns, tc.where, got, tc.ids)
 			}
+		}
+	}
+	// Joined tables name different columns, and some have no counterpart.
+	for sql, want := range map[string]string{
+		`SELECT o.id, b.n FROM orders o JOIN blocked b ON o.id = b.id`:                       "2 42",
+		`SELECT o.id, b.id FROM orders o LEFT JOIN blocked b ON o.n = b.n ORDER BY o.id`:     "1  2 2 3 9",
+		`SELECT COUNT(*), MAX(b.id) FROM orders o JOIN blocked b ON o.n = b.n WHERE b.n < 9`: "1 9",
+	} {
+		res, err := exec.Query(ctx, Query{SQL: sql, Class: ClassBatch})
+		if err != nil {
+			t.Errorf("%s: %v", sql, err)
+			continue
+		}
+		var got []string
+		for _, row := range shardservice.JSONRows(&res.Rows) {
+			for _, cell := range row {
+				got = append(got, string(cell.Bytes))
+			}
+		}
+		if got := strings.Join(got, " "); got != want {
+			t.Errorf("%s: %q, want %q", sql, got, want)
 		}
 	}
 }

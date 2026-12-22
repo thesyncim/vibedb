@@ -66,6 +66,13 @@ func accessKey(t *testing.T, w *txTableAccess, id string) []byte {
 
 func accessDoc(id string) []byte { return fmt.Appendf(nil, `{"id":%q}`, id) }
 
+func requireTxSpill(t *testing.T) {
+	t.Helper()
+	if !txSpillSupported {
+		t.Skip("transaction spill is not supported on this platform")
+	}
+}
+
 func TestFileTransactionAccess(t *testing.T) {
 	for _, spilled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spilled=%v", spilled), func(t *testing.T) {

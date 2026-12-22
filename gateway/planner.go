@@ -300,7 +300,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	}
 	selectStmt := plan.statement.Select
 	plan.params = plan.statement.Params()
-	if err := validatePlanPhysicalTables(s, selectStmt, make(map[*sqlast.SelectStmt]struct{})); err != nil {
+	if err := validatePlanPhysicalTables(s, selectStmt); err != nil {
 		return nil, err
 	}
 	if err := sqldriver.ValidateSQLPathComparisonDomains(sqlText, selectStmt, s.declaredSQLPathDomain); err != nil {
@@ -1080,267 +1080,37 @@ func allRouteSemanticBoundary(stmt *sqlast.SelectStmt, reason string) string {
 	}
 }
 
+// selectHasPhysicalPredicateSubquery reports whether an expression of stmt,
+// in any clause, holds a query that reads a stored table.
 func selectHasPhysicalPredicateSubquery(stmt *sqlast.SelectStmt) bool {
 	if stmt == nil {
 		return false
 	}
-	if exprHasPhysicalSubquery(stmt.Where) || exprHasPhysicalSubquery(stmt.Having) {
-		return true
-	}
-	for i := range stmt.From {
-		if stmt.From[i].On != nil && exprHasPhysicalSubquery(stmt.From[i].On.Expr) {
-			return true
-		}
-	}
-	for i := range stmt.Columns {
-		if scalarHasPhysicalSubquery(stmt.Columns[i].Scalar) {
-			return true
-		}
-	}
-	for i := range stmt.OrderBy {
-		if scalarHasPhysicalSubquery(stmt.OrderBy[i].Scalar) {
-			return true
-		}
-	}
-	return false
-}
-
-func exprHasPhysicalSubquery(expr *sqlast.Expr) bool {
-	if expr == nil {
-		return false
-	}
-	if expr.Subquery != nil && selectHasPhysicalRead(expr.Subquery) {
-		return true
-	}
-	if scalarHasPhysicalSubquery(expr.ScalarLeft) || scalarHasPhysicalSubquery(expr.ScalarRight) {
-		return true
-	}
-	for _, kid := range expr.Kids {
-		if exprHasPhysicalSubquery(kid) {
-			return true
-		}
-	}
-	return false
-}
-
-func scalarHasPhysicalSubquery(expr *sqlast.ScalarExpr) bool {
-	if expr == nil {
-		return false
-	}
-	if scalarHasPhysicalSubquery(expr.Left) || scalarHasPhysicalSubquery(expr.Right) ||
-		scalarHasPhysicalSubquery(expr.Else) {
-		return true
-	}
-	for i := range expr.Whens {
-		if exprHasPhysicalSubquery(expr.Whens[i].Predicate) ||
-			scalarHasPhysicalSubquery(expr.Whens[i].Match) ||
-			scalarHasPhysicalSubquery(expr.Whens[i].Result) {
-			return true
-		}
-	}
-	return false
-}
-
-func selectHasPhysicalRead(stmt *sqlast.SelectStmt) bool {
-	return selectHasPhysicalReadSeen(stmt, make(map[*sqlast.SelectStmt]struct{}))
-}
-
-func selectHasPhysicalReadSeen(stmt *sqlast.SelectStmt, seen map[*sqlast.SelectStmt]struct{}) bool {
-	if stmt == nil {
-		return false
-	}
-	if _, ok := seen[stmt]; ok {
-		return false
-	}
-	seen[stmt] = struct{}{}
-	for i := range stmt.From {
-		ref := &stmt.From[i]
-		if ref.Kind == sqlast.RelationTable ||
-			(ref.Kind == sqlast.RelationDerived && selectHasPhysicalReadSeen(ref.Query, seen)) {
-			return true
-		}
-	}
-	if stmt.With != nil {
-		for i := range stmt.With.CTEs {
-			if selectHasPhysicalReadSeen(stmt.With.CTEs[i].Query, seen) {
-				return true
-			}
-		}
-	}
-	if stmt.Set != nil && setExprHasPhysicalRead(stmt.Set.Root, seen) {
-		return true
-	}
-	return selectHasPhysicalPredicateSubquery(stmt)
-}
-
-func setExprHasPhysicalRead(expr *sqlast.SetExpr, seen map[*sqlast.SelectStmt]struct{}) bool {
-	if expr == nil {
-		return false
-	}
-	if selectHasPhysicalReadSeen(expr.Select, seen) || selectHasPhysicalReadSeen(expr.First, seen) {
-		return true
-	}
-	if expr.Table != nil {
-		if expr.Table.Ref.Kind == sqlast.RelationTable ||
-			(expr.Table.Ref.Kind == sqlast.RelationDerived &&
-				selectHasPhysicalReadSeen(expr.Table.Ref.Query, seen)) {
-			return true
-		}
-	}
-	return setExprHasPhysicalRead(expr.Left, seen) || setExprHasPhysicalRead(expr.Right, seen) ||
-		setExprHasPhysicalRead(expr.Child, seen)
+	found := false
+	_ = sqlast.EachSubquery(stmt, func(q *sqlast.SelectStmt) error {
+		found = found || sqlast.AnyTable(q, func(*sqlast.TableRef) bool { return true })
+		return nil
+	})
+	return found
 }
 
 // validatePlanPhysicalTables performs lexical catalog binding before routing.
 // Even a dormant CTE or a predicate made unreachable by contradictory shard
 // constraints must still report an unknown table, matching ordinary SQL name
 // resolution rather than letting route pruning erase a semantic error.
-func validatePlanPhysicalTables(
-	snap *Snapshot,
-	stmt *sqlast.SelectStmt,
-	seen map[*sqlast.SelectStmt]struct{},
-) error {
-	if stmt == nil {
-		return nil
-	}
-	if _, ok := seen[stmt]; ok {
-		return nil
-	}
-	seen[stmt] = struct{}{}
-	for i := range stmt.From {
-		ref := &stmt.From[i]
-		switch ref.Kind {
-		case sqlast.RelationTable:
+func validatePlanPhysicalTables(snap *Snapshot, stmt *sqlast.SelectStmt) error {
+	return sqlast.WalkSelectStatements(stmt, func(s *sqlast.SelectStmt) error {
+		for i := range s.From {
+			ref := &s.From[i]
+			if ref.Kind != sqlast.RelationTable {
+				continue
+			}
 			if _, _, _, ok := snap.plannerTableFor(ref.Name); !ok {
 				return &PlanError{Table: ref.Name, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
 			}
-		case sqlast.RelationDerived:
-			if err := validatePlanPhysicalTables(snap, ref.Query, seen); err != nil {
-				return err
-			}
 		}
-	}
-	if stmt.With != nil {
-		for i := range stmt.With.CTEs {
-			if err := validatePlanPhysicalTables(snap, stmt.With.CTEs[i].Query, seen); err != nil {
-				return err
-			}
-		}
-	}
-	if err := validatePlanSetPhysicalTables(snap, stmt.Set, seen); err != nil {
-		return err
-	}
-	if err := validatePlanExprPhysicalTables(snap, stmt.Where, seen); err != nil {
-		return err
-	}
-	if err := validatePlanExprPhysicalTables(snap, stmt.Having, seen); err != nil {
-		return err
-	}
-	for i := range stmt.From {
-		if stmt.From[i].On != nil {
-			if err := validatePlanExprPhysicalTables(snap, stmt.From[i].On.Expr, seen); err != nil {
-				return err
-			}
-		}
-	}
-	for i := range stmt.Columns {
-		if err := validatePlanScalarPhysicalTables(snap, stmt.Columns[i].Scalar, seen); err != nil {
-			return err
-		}
-	}
-	for i := range stmt.OrderBy {
-		if err := validatePlanScalarPhysicalTables(snap, stmt.OrderBy[i].Scalar, seen); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validatePlanSetPhysicalTables(snap *Snapshot, set *sqlast.SetExpression, seen map[*sqlast.SelectStmt]struct{}) error {
-	if set == nil {
 		return nil
-	}
-	var walk func(*sqlast.SetExpr) error
-	walk = func(expr *sqlast.SetExpr) error {
-		if expr == nil {
-			return nil
-		}
-		if err := validatePlanPhysicalTables(snap, expr.Select, seen); err != nil {
-			return err
-		}
-		if err := validatePlanPhysicalTables(snap, expr.First, seen); err != nil {
-			return err
-		}
-		if expr.Table != nil {
-			ref := &expr.Table.Ref
-			if ref.Kind == sqlast.RelationTable {
-				if _, _, _, ok := snap.plannerTableFor(ref.Name); !ok {
-					return &PlanError{Table: ref.Name, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
-				}
-			} else if ref.Kind == sqlast.RelationDerived {
-				if err := validatePlanPhysicalTables(snap, ref.Query, seen); err != nil {
-					return err
-				}
-			}
-		}
-		if err := walk(expr.Left); err != nil {
-			return err
-		}
-		if err := walk(expr.Right); err != nil {
-			return err
-		}
-		return walk(expr.Child)
-	}
-	return walk(set.Root)
-}
-
-func validatePlanExprPhysicalTables(snap *Snapshot, expr *sqlast.Expr, seen map[*sqlast.SelectStmt]struct{}) error {
-	if expr == nil {
-		return nil
-	}
-	if err := validatePlanPhysicalTables(snap, expr.Subquery, seen); err != nil {
-		return err
-	}
-	if err := validatePlanScalarPhysicalTables(snap, expr.ScalarLeft, seen); err != nil {
-		return err
-	}
-	if err := validatePlanScalarPhysicalTables(snap, expr.ScalarRight, seen); err != nil {
-		return err
-	}
-	for _, kid := range expr.Kids {
-		if err := validatePlanExprPhysicalTables(snap, kid, seen); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validatePlanScalarPhysicalTables(snap *Snapshot, expr *sqlast.ScalarExpr, seen map[*sqlast.SelectStmt]struct{}) error {
-	if expr == nil {
-		return nil
-	}
-	if err := validatePlanScalarPhysicalTables(snap, expr.Left, seen); err != nil {
-		return err
-	}
-	if err := validatePlanScalarPhysicalTables(snap, expr.Right, seen); err != nil {
-		return err
-	}
-	if err := validatePlanScalarPhysicalTables(snap, expr.Else, seen); err != nil {
-		return err
-	}
-	for i := range expr.Whens {
-		arm := &expr.Whens[i]
-		if err := validatePlanExprPhysicalTables(snap, arm.Predicate, seen); err != nil {
-			return err
-		}
-		if err := validatePlanScalarPhysicalTables(snap, arm.Match, seen); err != nil {
-			return err
-		}
-		if err := validatePlanScalarPhysicalTables(snap, arm.Result, seen); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 func firstPlanReason(current, candidate string) string {

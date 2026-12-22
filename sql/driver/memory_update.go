@@ -96,6 +96,15 @@ func (c *conn) updateMemoryPoint(
 		if nextKey != keys[0] && tbl.rows.get(nextKey) != nil {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, nextKey)
 		}
+		if tbl.incoming == 0 && hasUniqueIndex(tbl.meta.Indexes) {
+			directory, err := tbl.rows.openUnique(ctx, tbl.meta.Indexes)
+			if err != nil {
+				return nil, err
+			}
+			if err := directory.check(&tbl.rows, nextKey, doc, row); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if returning != nil {
 		if returned == nil {

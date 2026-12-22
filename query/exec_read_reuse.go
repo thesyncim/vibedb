@@ -27,14 +27,15 @@ func (e *Exec) ResetReadForReuse(maxBytes int64) {
 		selected := scrubReadReuseSlice(small.work.selected)
 		text := scrubReadReuseSlice(small.work.text)
 		lateText := scrubReadReuseSlice(small.work.lateText)
-		ends := scrubReadReuseSlice(small.slots[0].batch.ends)
+		docs := small.slots[0].docs
+		docs.Scrub()
 		small.releaseFileProjection()
 		small.work.Release()
 		row := small.row // method value owns only this same scan object.
 		*small = fileSmallScan{row: row}
 		small.work.raws, small.work.ctx.values = raws, values
 		small.work.selected, small.work.text, small.work.lateText = selected, text, lateText
-		small.slots[0].batch.ends = ends
+		small.slots[0].docs = docs
 		e.file.small = nil
 	}
 	columns := e.columns
@@ -71,7 +72,7 @@ func smallReadReuseBytes(s *fileSmallScan) int64 {
 		readReuseColumnBytes(s.work.raws), readReuseColumnBytes(s.work.ctx.values),
 		readReuseStatementSliceBytes(s.work.selected),
 		readReuseStatementSliceBytes(s.work.text), readReuseStatementSliceBytes(s.work.lateText),
-		readReuseStatementSliceBytes(s.slots[0].batch.ends),
+		s.slots[0].docs.ScrubbedBytes(),
 	} {
 		total = readReuseAdd(total, size)
 	}

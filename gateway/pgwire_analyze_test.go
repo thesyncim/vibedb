@@ -205,6 +205,7 @@ func newAnalyzeMultiShardCluster(
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 0x42
 	backend := &PostgreSQLBackend{
+		ViewStore:  &memoryViews{},
 		Executor:   executor,
 		StatsStore: statsStore,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
@@ -432,7 +433,8 @@ func TestClusterAnalyzeSyntaxValidationAndTransactions(t *testing.T) {
 
 	// Capability enforcement: read-only capability is rejected; read+schema succeeds.
 	roBackend := &PostgreSQLBackend{
-		Executor: c.executor,
+		ViewStore: &memoryViews{},
+		Executor:  c.executor,
 		AuthorizeCapabilities: func(pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 			return c.authority, serviceauthz.CapabilityDataRead, nil
 		},
@@ -730,7 +732,8 @@ func TestClusterAnalyzeLiveRF3OverPGWireAndPersistence(t *testing.T) {
 	}
 	srv, err := pgwire.NewServerWithBackend(
 		&PostgreSQLBackend{
-			Executor: h.executor,
+			ViewStore: &memoryViews{},
+			Executor:  h.executor,
 			Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 				return h.userAuth, nil
 			},
@@ -791,6 +794,7 @@ func TestClusterAnalyzeLiveRF3OverPGWireAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	restartedBackend := &PostgreSQLBackend{
+		ViewStore:  &memoryViews{},
 		Executor:   restartedExec,
 		StatsStore: restartedStore,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {

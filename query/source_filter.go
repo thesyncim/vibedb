@@ -31,6 +31,5 @@ func FromFileFiltered(snapshot *durable.Snapshot, filter *FileFilterSource) Sour
 func (filter *FileFilterSource) Lookup(key []byte) ([]byte, bool, bool) {
 	return nil, false, !filter.filter.Keep(key)
 }
-func (*FileFilterSource) RangeInserts(func([]byte) error) error { return nil }
-func (*FileFilterSource) RangePresent(func([]byte) error) error { return nil }
-func (*FileFilterSource) LenDelta() int64                       { return 0 }
+func (*FileFilterSource) RangePresent(func(key, value []byte) error) error { return nil }
+func (*FileFilterSource) LenDelta() int64                                  { return 0 }

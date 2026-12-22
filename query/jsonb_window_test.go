@@ -152,7 +152,7 @@ func TestJSONBOperatorsExtractContainsExistsAndNulls(t *testing.T) {
 		{`"1"`, `true`, `true`, `"gopher"`},
 		{`"2"`, `false`, `true`, `"other"`},
 		{`"3"`, `false`, `true`, `"other"`},
-		{`"4"`, `false`, `null`, `"other"`},
+		{`"4"`, `null`, `null`, `"other"`},
 		{`"5"`, `false`, `false`, `"other"`},
 	}
 	if !reflectDeepEqualRows(projRows, wantProj) {
@@ -298,19 +298,39 @@ func TestAttackPriorAttemptEdgeCases(t *testing.T) {
 	t.Run("SELECT_contains_null_matches_WHERE_contains_null", func(t *testing.T) {
 		whereRows := runSQLJSONRows(t, seg, `SELECT id FROM documents WHERE payload @> 'null' ORDER BY id`)
 		selRows := runSQLJSONRows(t, seg, `SELECT id, payload @> 'null' FROM documents ORDER BY id`)
-		// id=3 has payload:null (JSON null), id=4 has missing payload.
-		// WHERE payload @> 'null' returns id=3.
-		if len(whereRows) != 1 || whereRows[0][0] != `"3"` {
-			t.Fatalf("WHERE payload @> 'null' = %v, want [[\"3\"]]", whereRows)
+		// A stored null is SQL NULL, like the missing payload of id=4, so both
+		// answers are NULL and WHERE keeps neither row.
+		if len(whereRows) != 0 {
+			t.Fatalf("WHERE payload @> 'null' = %v, want no rows", whereRows)
 		}
 		wantSel := [][]string{
 			{`"1"`, `false`},
 			{`"2"`, `false`},
-			{`"3"`, `true`},
-			{`"4"`, `false`},
+			{`"3"`, `null`},
+			{`"4"`, `null`},
 		}
 		if !reflectDeepEqualRows(selRows, wantSel) {
 			t.Fatalf("SELECT payload @> 'null' =\n%v\nwant\n%v", selRows, wantSel)
+		}
+	})
+
+	t.Run("NOT_contains_skips_null", func(t *testing.T) {
+		for _, c := range []struct {
+			where string
+			args  []any
+			want  [][]string
+		}{
+			{`NOT (payload @> '{"team":"none"}')`, nil, [][]string{{`"1"`}, {`"2"`}}},
+			{`NOT (payload @> ?)`, []any{`{"team":"none"}`}, [][]string{{`"1"`}, {`"2"`}}},
+			{`NOT (payload @> 'null')`, nil, [][]string{{`"1"`}, {`"2"`}}},
+			{`NOT (payload @> NULL)`, nil, nil},
+			{`payload @> NULL::jsonb`, nil, nil},
+			{`NOT (payload @> ?)`, []any{nil}, nil},
+		} {
+			rows := runSQLJSONRows(t, seg, `SELECT id FROM documents WHERE `+c.where+` ORDER BY id`, c.args...)
+			if !reflectDeepEqualRows(rows, c.want) {
+				t.Errorf("WHERE %s = %v, want %v", c.where, rows, c.want)
+			}
 		}
 	})
 
@@ -319,8 +339,8 @@ func TestAttackPriorAttemptEdgeCases(t *testing.T) {
 		want := [][]string{
 			{`"1"`, `true`},
 			{`"2"`, `true`},
-			{`"3"`, `false`},
-			{`"4"`, `false`},
+			{`"3"`, `null`},
+			{`"4"`, `null`},
 		}
 		if !reflectDeepEqualRows(rows, want) {
 			t.Fatalf("SELECT payload @> ? ([]byte) =\n%v\nwant\n%v", rows, want)
@@ -328,7 +348,7 @@ func TestAttackPriorAttemptEdgeCases(t *testing.T) {
 	})
 
 	t.Run("ORDER_BY_contains_and_exists", func(t *testing.T) {
-		rows1 := runSQLJSONRows(t, seg, `SELECT id FROM documents ORDER BY payload @> '{"team":"eng"}' DESC, id ASC`)
+		rows1 := runSQLJSONRows(t, seg, `SELECT id FROM documents ORDER BY payload @> '{"team":"eng"}' DESC NULLS LAST, id ASC`)
 		if len(rows1) != 4 || rows1[0][0] != `"1"` || rows1[1][0] != `"2"` {
 			t.Fatalf("ORDER BY @> = %v", rows1)
 		}
