@@ -1264,8 +1264,9 @@ func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *Replica
 }
 
 // replicatedSQLResponseFits reports whether response is of a shape an RF3 SQL
-// reply may have and is within limit bytes: the frame grammar, with rows
-// charged by their values before encoding.
+// reply may have and is within limit bytes. Rows are checked for their shape
+// and are not charged: their encoder or materializer bounded their values, and
+// a decoded frame is bounded by its length and its DecodeLimits.
 func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 	if response == nil || response.HasReadPosition || !response.ReadPosition.IsZero() ||
 		!response.DocumentScan.canonical() || response.DocumentScan.Present || !response.Exchange.canonical() || response.Exchange.present() ||
@@ -1302,8 +1303,7 @@ func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 		if response.Rows.Len() == 0 {
 			return true
 		}
-		return response.Rows.Columns() == len(response.Columns) &&
-			response.Rows.PayloadBytes() <= uint64(remaining)
+		return len(response.Columns) != 0 && response.Rows.Columns() == len(response.Columns)
 	case ResponseRecords:
 		if len(response.Columns) > maxColumns || len(response.Records) > maxRows || response.Rows.Len() != 0 ||
 			response.ErrorKind != 0 || response.ErrorMessage != "" || !takeColumns(take, response.Columns) {

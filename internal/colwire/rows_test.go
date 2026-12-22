@@ -2,11 +2,14 @@ package colwire
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/rand/v2"
 	"testing"
 
+	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -192,4 +195,46 @@ func TestRowsAllocs(t *testing.T) {
 		t.Fatalf("%v allocs", n)
 	}
 	requireSameRows(t, &got, &want)
+}
+
+// FuzzDecodeRows feeds a reply decoder arbitrary streams. Each input also runs
+// with its checksums made right, so mutations reach the value decoders.
+func FuzzDecodeRows(f *testing.F) {
+	for i, s := range cw.Shapes {
+		rows := RowsOf(cw.Rows(s, 40, 1)...)
+		f.Add(encodeRows(f, &rows, 1+i*16), uint8(s.Cols))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, columns uint8) {
+		sealed := bytes.Clone(data)
+		for rest := sealed; len(rest) >= batchHeader; {
+			size := binary.LittleEndian.Uint32(rest)
+			if uint64(size) > uint64(len(rest)-batchHeader) {
+				break
+			}
+			end := batchHeader + int(size)
+			binary.LittleEndian.PutUint32(rest[4:], crc32.Checksum(rest[batchHeader:end], castagnoli))
+			rest = rest[end:]
+		}
+		limits := DecodeLimits{Columns: int(columns), Rows: 1 << 12, Cells: 1 << 14, Bytes: 1 << 20}
+		var dec Decoder
+		var rows Rows
+		for _, stream := range [][]byte{data, sealed} {
+			if err := dec.DecodeRows(&rows, stream, limits); err != nil {
+				if !errors.Is(err, ErrCorrupt) || rows.Len() != 0 {
+					t.Fatalf("refused stream: %v with %d rows", err, rows.Len())
+				}
+				continue
+			}
+			if rows.Len() > limits.Rows || rows.Len()*rows.Columns() > limits.Cells {
+				t.Fatalf("%d rows of %d columns pass the limits", rows.Len(), rows.Columns())
+			}
+			var text []byte
+			for c := range rows.Columns() {
+				for _, cell := range rows.Column(c) {
+					text = cell.AppendJSON(text[:0])
+				}
+			}
+		}
+		dec.Detach()
+	})
 }

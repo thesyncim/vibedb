@@ -27,7 +27,8 @@ func requireNoSQLCursors(t *testing.T, h *liveRF3MultiShardHarness) {
 // Neither leaves a cursor on a shard, and the rows already read stay intact.
 func TestReplicatedSQLStreamFailsAfterRows(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
-	seedCursorRows(t, h, 600)
+	const rows = 4000
+	seedCursorRows(t, h, rows)
 	savedPage, savedBatch := shardPageBytes, sqlStreamBatchRows
 	shardPageBytes, sqlStreamBatchRows = 512, 10
 	t.Cleanup(func() { shardPageBytes, sqlStreamBatchRows = savedPage, savedBatch })
@@ -35,8 +36,8 @@ func TestReplicatedSQLStreamFailsAfterRows(t *testing.T) {
 		name, sql string
 		cancel    bool
 	}{
-		{"error", `SELECT id, 1 / (CASE WHEN id = 'c-0599' THEN 0 ELSE 1 END) FROM messages ORDER BY id`, false},
-		{"cancel", `SELECT id, n FROM messages ORDER BY id`, true},
+		{"error", `SELECT id, v, 1 / (CASE WHEN id = 'c-3999' THEN 0 ELSE 1 END) FROM messages`, false},
+		{"cancel", `SELECT id, n FROM messages`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -49,7 +50,7 @@ func TestReplicatedSQLStreamFailsAfterRows(t *testing.T) {
 			if err != nil || res.stream == nil {
 				t.Fatalf("open: %+v, %v", res, err)
 			}
-			rows := 0
+			read := 0
 			for {
 				batch, ok, nextErr := res.stream.NextBatch()
 				if nextErr != nil {
@@ -60,15 +61,15 @@ func TestReplicatedSQLStreamFailsAfterRows(t *testing.T) {
 					break
 				}
 				for batch.Next() {
-					rows++
+					read++
 				}
 				if tc.cancel {
 					cancel()
 				}
 			}
 			_ = res.stream.Close()
-			if rows == 0 || rows >= 600 {
-				t.Fatalf("read %d rows before the failure", rows)
+			if read == 0 || read >= rows {
+				t.Fatalf("read %d rows before the failure", read)
 			}
 			var coded interface{ SQLState() string }
 			if tc.cancel {

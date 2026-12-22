@@ -131,9 +131,9 @@ func TestSQLCursorFramesRoundTrip(t *testing.T) {
 	if err := EncodeResponse(&b, resp); err != nil {
 		t.Fatal(err)
 	}
-	// Frame 8, cursor 9, counts 8, column 8+1, one integer 8.
-	if !replicatedSQLResponseFits(resp, 42) || replicatedSQLResponseFits(resp, 41) {
-		t.Fatal("a one-integer page is not charged 42 bytes")
+	// Frame 8, cursor 9, counts 8, column 8+1.
+	if !replicatedSQLResponseFits(resp, 34) || replicatedSQLResponseFits(resp, 33) {
+		t.Fatal("a one-column page is not charged 34 bytes")
 	}
 	got, err := DecodeResponse(&b)
 	if err != nil || got.CursorID != 99 || got.Rows.Len() != 1 {

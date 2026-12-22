@@ -347,8 +347,8 @@ func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 		}
 		size := encoded.Len()
 		if response.Rows.Len() != 0 {
-			// Rows are charged by their values, not by their encoded size.
-			size = 16 + 8*len(response.Columns) + len(response.Columns[0].Name) + int(response.Rows.PayloadBytes())
+			// Only the head of a rows reply is charged.
+			size = 16 + 8*len(response.Columns) + len(response.Columns[0].Name)
 		}
 		for _, limit := range []int{-1, 0, size - 1, size, size + 1} {
 			if got, want := replicatedSQLResponseFits(response, limit), limit >= size; got != want {
