@@ -11,9 +11,13 @@ type MultiOuterPage struct {
 	RightMatches uint64
 	SkipRight    uint64 // already matched right rows on the final anti pass
 	matched      [16]uint64
+	swapped      bool // the right input is the fixed prefix
 }
 
 func (p *MultiOuterPage) accept(l, r int) bool {
+	if p.swapped {
+		l, r = r, l
+	}
 	if l < 0 {
 		return p.Anti && p.SkipRight&(uint64(1)<<uint(r)) == 0
 	}

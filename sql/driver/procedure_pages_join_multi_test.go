@@ -71,31 +71,6 @@ func TestProcedurePagedMultiJoin(t *testing.T) {
 	}
 }
 
-func TestProcedurePagedMultiMasks(t *testing.T) {
-	var m joinPageMasks
-	defer m.close()
-	for _, i := range []int{0, joinMaskWords - 1, joinMaskWords + 4, joinMaskWords} {
-		if _, err := m.mask(i, 1); err != nil {
-			t.Fatal(err)
-		}
-		if v, err := m.mask(i, 4); err != nil || v != 5 {
-			t.Fatal(v, err)
-		}
-	}
-	if v, err := m.mask(joinMaskWords+2, 0); v != 0 || err != nil {
-		t.Fatal(v, err)
-	}
-	if m.f == nil {
-		t.Fatal("expected spill")
-	}
-	if err := m.close(); err != nil {
-		t.Fatal(err)
-	}
-	if v, err := m.mask(0, 0); v != 0 || err != nil {
-		t.Fatal(v, err)
-	}
-}
-
 func BenchmarkProcedurePagedMultiJoin(b *testing.B)     { benchmarkProcedurePagedMultiJoin(b, false) }
 func BenchmarkProcedurePagedMultiJoinWarm(b *testing.B) { benchmarkProcedurePagedMultiJoin(b, true) }
 func benchmarkProcedurePagedMultiJoin(b *testing.B, warm bool) {

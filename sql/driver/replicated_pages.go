@@ -6,7 +6,6 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 )
 
 // ErrPagesUnsupported reports that a prepared statement has no resumable
@@ -14,6 +13,9 @@ import (
 var ErrPagesUnsupported = errors.New("vibedb: statement has no resumable page form")
 
 var errPageInputFull = errors.New("vibedb: page input full")
+
+// replicatedPageRetainBytes bounds the page buffers kept for the next open.
+const replicatedPageRetainBytes = 256 << 10
 
 // ReplicatedPages is a pull-based, resumable page producer for one prepared
 // single-table SELECT over a replicated read session. Each Next reads at
@@ -25,21 +27,19 @@ var errPageInputFull = errors.New("vibedb: page input full")
 // outlive the producer. The zero value is ready for OpenPages.
 type ReplicatedPages struct {
 	prepared *Prepared
-	state    *txTable
 	args     []any
-	mode     pagesMode
-	segment  store.Segment
-	scratch  []byte
-	after    []byte
-	last     []byte
-	window   query.PageWindow
-	order    query.OrderedPages
-	groups   query.AggregatePages
-	// inputDone is set once the snapshot has no key after the last one read.
-	inputDone bool
-	evaluated bool
-	done      bool
-	open      bool
+	driver   query.PageDriver
+	source   keyPageSource
+	open     bool
+}
+
+// keyPageSource reads one table of a session's snapshot in key order and
+// resumes after the last key it read.
+type keyPageSource struct {
+	state   *txTable
+	scratch []byte
+	after   []byte
+	last    []byte
 }
 
 // pagesEligible is the resumable subset: one stored table with no writes
@@ -78,8 +78,7 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	if !ok {
 		return ErrPagesUnsupported
 	}
-	mode, ok := s.pagesEligible(state)
-	if !ok {
+	if _, ok := s.pagesEligible(state); !ok {
 		return ErrPagesUnsupported
 	}
 	if err := p.session.ready(ctx); err != nil {
@@ -89,23 +88,16 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	if err != nil {
 		return err
 	}
-	dst.prepared, dst.state, dst.args, dst.mode = p, state, args, mode
-	dst.after = dst.after[:0]
-	dst.inputDone, dst.evaluated, dst.done = false, false, false
-	switch mode {
-	case pagesScan:
-		dst.window, err = s.query.BindPageWindow(args)
-	case pagesGroups:
-		if s.query.GroupedPages() {
-			dst.groups.EnableGroupSpill()
-		}
-	}
-	if err != nil {
+	exec := &p.session.conn.exec
+	if err := dst.driver.Open(s.query, exec, args, query.PageLimits{
+		Input: cursorPageRows, Output: cursorPageRows, Retain: replicatedPageRetainBytes,
+	}); err != nil {
+		_ = dst.driver.Close()
 		clear(args)
-		dst.prepared, dst.state, dst.args = nil, nil, nil
 		return err
 	}
-	dst.open = true
+	dst.prepared, dst.args, dst.open = p, args, true
+	dst.source.state, dst.source.after = state, dst.source.after[:0]
 	return nil
 }
 
@@ -119,7 +111,7 @@ func (r *ReplicatedPages) Columns() []string {
 
 // LastKey is the last primary storage key read, borrowed until the next
 // call. Rows of a projection page come from keys up to and including it.
-func (r *ReplicatedPages) LastKey() []byte { return r.after }
+func (r *ReplicatedPages) LastKey() []byte { return r.source.after }
 
 // Next returns the next batch of output rows, reading at most inputRows
 // documents. The batch can be empty while input remains; ok is false only
@@ -128,99 +120,27 @@ func (r *ReplicatedPages) Next(ctx context.Context, inputRows int) (query.Cursor
 	if r == nil || !r.open {
 		return query.Cursor{}, false, ErrPreparedClosed
 	}
-	if r.done {
-		return query.Cursor{}, false, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return query.Cursor{}, false, err
 	}
 	if inputRows <= 0 {
 		inputRows = cursorPageRows
 	}
-	q := r.prepared.statement.query
 	e := &r.prepared.session.conn.exec
 	rows, size := e.Options.ResultRows, e.Options.ResultBytes
 	e.Options.ResultRows, e.Options.ResultBytes = -1, -1
 	defer func() { e.Options.ResultRows, e.Options.ResultBytes = rows, size }()
-	switch r.mode {
-	case pagesScan:
-		if r.inputDone || r.window.PageSize(inputRows) == 0 {
-			if r.evaluated {
-				r.done = true
-				return query.Cursor{}, false, nil
-			}
-		}
-		if err := r.read(r.window.PageSize(inputRows)); err != nil {
-			return query.Cursor{}, false, err
-		}
-		if r.segment.Len() == 0 && r.evaluated {
-			r.done = r.inputDone
-			return query.Cursor{}, !r.done, nil
-		}
-		r.evaluated = true
-		c, err := q.RunInto(e, query.FromSegment(&r.segment), r.args)
-		if err != nil {
-			return query.Cursor{}, false, err
-		}
-		r.window.Apply(&c)
-		return c, true, nil
-	case pagesOrder:
-		if !r.inputDone {
-			if err := r.read(inputRows); err != nil {
-				return query.Cursor{}, false, err
-			}
-			if r.segment.Len() != 0 {
-				if err := r.order.Add(q, e, &r.segment, r.args); err != nil {
-					return query.Cursor{}, false, err
-				}
-			}
-			return query.Cursor{}, true, nil
-		}
-		c, ok, err := r.order.Next(e, inputRows)
-		if err != nil || !ok {
-			r.done = err == nil
-			return query.Cursor{}, false, err
-		}
-		return c, true, nil
-	default:
-		if !r.inputDone {
-			if err := r.read(inputRows); err != nil {
-				return query.Cursor{}, false, err
-			}
-			if r.segment.Len() != 0 {
-				if err := r.groups.Add(q, e, &r.segment, r.args); err != nil {
-					return query.Cursor{}, false, err
-				}
-			}
-			return query.Cursor{}, true, nil
-		}
-		r.segment.Reset()
-		if !q.GroupedPages() {
-			if r.evaluated {
-				r.done = true
-				return query.Cursor{}, false, nil
-			}
-			r.evaluated = true
-			c, err := r.groups.Finish(q, e, &r.segment, r.args)
-			return c, err == nil, err
-		}
-		c, ok, err := r.groups.Next(q, e, &r.segment, r.args, inputRows)
-		if err != nil || !ok {
-			r.done = err == nil
-			return query.Cursor{}, false, err
-		}
-		return c, true, nil
-	}
+	r.driver.Resize(inputRows)
+	return r.driver.Step(&r.source)
 }
 
-// read replaces the segment with up to limit owned documents after the last
-// key. Rows a split left outside this cut's ownership are dropped before
-// evaluation, as on every other read of a partial cut.
-func (r *ReplicatedPages) read(limit int) error {
-	r.segment.Reset()
-	if r.inputDone || limit <= 0 {
-		return nil
-	}
+// Rewind reports that the source only moves forward.
+func (r *keyPageSource) Rewind(int) bool { return false }
+
+// ReadPage reads up to limit documents after the last key. Rows a split left
+// outside this cut's ownership are dropped before evaluation, as on every
+// other read of a partial cut.
+func (r *keyPageSource) ReadPage(_, limit int, sink *query.PageSink) (bool, error) {
 	state := r.state
 	partial := state.readCut != nil && !state.readCut.FullOwnership()
 	seen := 0
@@ -235,20 +155,15 @@ func (r *ReplicatedPages) read(limit int) error {
 		if partial && !state.Keep(key) {
 			return nil
 		}
-		_, appendErr := r.segment.Append(value)
-		return appendErr
+		return sink.Append(value)
 	})
 	if seen > 0 {
 		r.after, r.last = r.last, r.after
 	}
 	if errors.Is(err, errPageInputFull) {
-		return nil
+		return true, nil
 	}
-	if err != nil {
-		return err
-	}
-	r.inputDone = true
-	return nil
+	return false, err
 }
 
 // Close releases operator state and spill files. The producer can be
@@ -257,20 +172,12 @@ func (r *ReplicatedPages) Close() error {
 	if r == nil || !r.open {
 		return nil
 	}
-	var err error
-	switch r.mode {
-	case pagesOrder:
-		err = r.order.ResetForReuse(64 << 10)
-	case pagesGroups:
-		err = r.groups.Close()
-	}
+	err := r.driver.Close()
 	if r.prepared != nil && r.prepared.session != nil && r.prepared.session.conn != nil {
 		r.prepared.session.conn.exec.ClearBorrowedViews()
 	}
-	r.segment.Reset()
 	clear(r.args)
-	r.prepared, r.state, r.args = nil, nil, nil
-	r.window = query.PageWindow{}
+	r.prepared, r.source.state, r.args = nil, nil, nil
 	r.open = false
 	return err
 }

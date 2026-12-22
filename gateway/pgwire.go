@@ -1560,10 +1560,6 @@ func postgresSelectParameterTypes(statement *query.Statement) []driver.ParamType
 }
 
 type postgresStatement struct {
-	// Self-joins need distinct page bindings for the two aliases. This
-	// second plan lives only for the lifetime of a prepared self-join.
-	pageJoin *query.Statement
-
 	// Cache under the client's SQL even when a view or document read rewrites the dispatched text.
 	cacheText          string
 	session            *postgresSession
@@ -1672,10 +1668,6 @@ func (p *postgresStatement) Close() error {
 			idle.exec.Release()
 			p.session.otherStreams[i] = nil
 		}
-	}
-	if p.pageJoin != nil {
-		p.pageJoin.Release()
-		p.pageJoin = nil
 	}
 	if p.compiled != nil && !p.session.retainRead(p) {
 		p.compiled.Release()

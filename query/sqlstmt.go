@@ -74,6 +74,9 @@ type Statement struct {
 	// while this immutable offset lets metadata be projected back without
 	// copying a statement-wide type vector into every child.
 	paramBase int
+	// pagePlan is this statement prepared for joining one page of each input
+	// at a time, kept between executions. See pageJoin.
+	pagePlan *Statement
 	// paramTypes is a prepare-time flattened view of inferred SQL input domains.
 	// It stays nil for the ordinary schemaless path and makes every public
 	// metadata lookup one bounded slice access regardless of nesting depth.
@@ -1468,6 +1471,10 @@ func (s *Statement) Release() {
 	if s.extAgg != nil {
 		s.extAgg.release()
 		s.extAgg = nil
+	}
+	if s.pagePlan != nil {
+		s.pagePlan.Release()
+		s.pagePlan = nil
 	}
 	s.c.release()
 	if s.nested != nil {

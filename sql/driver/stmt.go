@@ -33,7 +33,6 @@ type stmt struct {
 	tree               *sqlast.Statement
 	query              *query.Statement
 	joinScan           *primarySelfScan
-	pageJoin           *query.Statement
 	mutation           *query.DMLStatement
 	insertSource       *insertSelectPlan
 	views              *preparedViewState
@@ -262,10 +261,6 @@ func (s *stmt) Close() error {
 			step.Close()
 		}
 		s.triggerPlan = nil
-	}
-	if s.pageJoin != nil {
-		s.pageJoin.Release()
-		s.pageJoin = nil
 	}
 	if s.joinScan != nil {
 		s.joinScan.query.Release()

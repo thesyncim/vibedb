@@ -21,7 +21,6 @@ import (
 // whenever SQL has more than one FROM item. The ordinary no-join statement
 // keeps this pointer nil and reaches none of this state or dispatch.
 type statementRelationJoin struct {
-	outerPage  *OuterPage
 	multiPages []MultiOuterPage
 	pagePairs  int
 	owner      *Statement
@@ -1618,9 +1617,6 @@ func (j *statementRelationJoin) walkStage(
 	pairs := 0
 	hasUsing := len(stage.using) != 0 && payload != nil
 	hasResidual := stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual
-	if o := j.outerPage; o != nil && ((!o.Right && left.rows > 64) || (o.Right && right.rows > 64)) {
-		return 0, fmt.Errorf("query: outer join page exceeds 64 rows")
-	}
 	var page *MultiOuterPage
 	if j.multiPages != nil && (stage.ref.Join == sqlast.JoinLeft || stage.ref.Join == sqlast.JoinRight || stage.ref.Join == sqlast.JoinFull) {
 		page = &j.multiPages[stage.index]
@@ -1629,7 +1625,7 @@ func (j *statementRelationJoin) walkStage(
 		}
 	}
 	emit := func(lrow, rrow int) error {
-		if (page != nil && !page.accept(lrow, rrow)) || (j.outerPage != nil && !j.outerPage.accept(lrow, rrow)) {
+		if page != nil && !page.accept(lrow, rrow) {
 			return nil
 		}
 		next, err := relationJoinNextPair(baseBytes, pairs, pairLimit)

@@ -758,7 +758,8 @@ read-only transaction does not record the keys it reads, so its scans
 are not limited by the transaction key bound.
 
 For eligible reads the gateway requests up to 1,024 candidate keys at
-a time for a single-table stream, or 32 for each join input, then resolves the visible rows at the transaction's
+a time, starting with pages of 32 for each join input that is read more
+than once, then resolves the visible rows at the transaction's
 original read timestamp. Staged writes shadow the stored values.
 The gateway stops requesting pages when the consumer closes the result.
 In a read-write serializable transaction over a participant that
@@ -814,8 +815,8 @@ use the page replay below.
 Joins with simple column projections can mix inner, cross, left,
 right and full joins. Each table reference supplies pages once. When
 a join needs a page again, it reads a local copy. Each replay buffer
-spills to a temporary file after 32 KiB and needs scratch space for
-its largest page. The gateway still compares page combinations.
+spills to a temporary file after 256 KiB and needs scratch space for
+its largest page. The file counts toward `temp_file_limit`. The gateway still compares page combinations.
 When a join needs only one pass over its input, it can skip the replay
 log. A mixed self-join can share one complete page across aliases
 while each stage stays within 1,024 candidate pairs. Denser stages
