@@ -66,7 +66,7 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 		}
 		if after || afterStatement {
 			// Nested trigger statements reuse the connection's point
-			// documents, which hold the m.staged rows.
+			// documents, which hold the staged rows.
 			detachStagedDocuments(m.staged)
 		}
 		return nil, nil
@@ -89,7 +89,7 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 		)
 	}
 	// Small maps stay on the stack. Reuse larger duplicate checks only
-	// within the same retention bound as m.staged rows. The deferred
+	// within the same retention bound as staged rows. The deferred
 	// clear releases borrowed keys on errors and successful statements.
 	var seen map[string]struct{}
 	if n := len(tree.Rows); n > 8 && n <= 128 {

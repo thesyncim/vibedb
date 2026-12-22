@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 119 non-test Go files that import `unsafe`:
+The root module contains 120 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -147,6 +147,7 @@ sql/driver/tx_spill_trim_darwin.go
 sql/driver/tx_spill_unix.go
 sql/driver/write.go
 sql/parser_read_reuse.go
+sql/print.go
 store/durable/store_file_free_scratch.go
 store/durable/store_file_hole_punch_darwin.go
 store/durable/store_file_index_bound.go
