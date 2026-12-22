@@ -85,7 +85,7 @@ jobs:
           SOAK_FAULT_INTERVAL: ${{ inputs.fault_interval || '12s' }}
           SOAK_BACKUP_INTERVAL: ${{ inputs.backup_interval || '60s' }}
           SOAK_MAX_DISK_GROWTH_MB: ${{ inputs.max_disk_growth_mb || '512' }}
-          SOAK_ENABLE_ENOSPC_FAULT: ${{ inputs.enable_enospc_fault == false && 'false' || 'true' }}
+          SOAK_ENABLE_ENOSPC_FAULT: ${{ github.event_name == 'schedule' || inputs.enable_enospc_fault }}
         run: |
           set -euo pipefail
           report_dir="${RUNNER_TEMP}/rf3-soak-report"
