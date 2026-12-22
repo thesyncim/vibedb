@@ -43,21 +43,29 @@ type insertWork struct {
 	log       dml.Log
 }
 
-// begin sets up the statement whose rows f encodes, in batches of at most
-// batch rows.
-func (w *insertWork) begin(ctx context.Context, f valuesInsert, placement *placementBinding, batch int) {
-	w.values, w.placement, w.row, w.batch = f, placement, 0, batch
-	w.route = insertPreflightState{text: w.route.text[:0]}
+// begin sets up a statement that takes batches of at most batch rows. The
+// caller fills in the encoder of its rows, which is zero.
+func (w *insertWork) begin(ctx context.Context, placement *placementBinding, batch int) *valuesInsert {
+	w.placement, w.row, w.batch = placement, 0, batch
+	if placement != nil {
+		w.route = insertPreflightState{text: w.route.text[:0]}
+	}
 	w.after, w.cancels = w.after[:0], contextCanCancel(ctx)
+	return &w.values
 }
 
 // end drops what the statement lent and keeps the buffers.
 func (w *insertWork) end() {
 	w.values, w.placement, w.selected = valuesInsert{}, nil, nil
-	w.upsert.Release(maxRetainedAccessBytes)
-	w.conflict, w.updated = conflictUpdate{}, updatedParents{}
-	w.keys, w.triggers, w.returning = insertedForeignKeys{}, insertedTriggers{}, returningRows{}
-	clear(w.after)
+	if w.upsert.Rows != nil {
+		w.upsert.Release(maxRetainedAccessBytes)
+		w.conflict = conflictUpdate{}
+	}
+	if len(w.after) != 0 {
+		w.updated, w.keys = updatedParents{}, insertedForeignKeys{}
+		w.triggers, w.returning = insertedTriggers{}, returningRows{}
+		clear(w.after)
+	}
 }
 
 // Each implements dml.Source. It only counts the rows of VALUES or the query:
@@ -204,13 +212,12 @@ func (t *tx) insertRows(ctx context.Context, m *txStatement, args []any, returni
 	}
 	meta := state.incarnation.meta
 	w := &work.insert
-	w.begin(ctx, valuesInsert{
-		rows:      newInsertRows(len(tree.Rows), meta, state.schema, tree.Overriding, c.exprEnv(), m.limits.MaxDocumentBytes, &state.validationTape),
-		statement: m.statement, insert: tree, args: args,
-		primary: state.primary, primaries: state.incarnation.primaries, maxKeyBytes: m.limits.MaxKeyBytes,
-		rawValidated: c.argsRawValidated,
-		documents:    &work.batch, keys: &work.keys,
-	}, c.clusterBinding(m.tableName), insertBatchRows)
+	v := w.begin(ctx, c.clusterBinding(m.tableName), insertBatchRows)
+	v.rows.begin(len(tree.Rows), meta, state.schema, tree.Overriding, c.exprEnv(), m.limits.MaxDocumentBytes, &state.validationTape)
+	v.statement, v.insert, v.args = m.statement, tree, args
+	v.primary, v.primaries, v.maxKeyBytes = state.primary, state.incarnation.primaries, m.limits.MaxKeyBytes
+	v.rawValidated = c.argsRawValidated
+	v.documents, v.keys = &work.batch, &work.keys
 	defer w.end()
 	access := state.accessFor(t)
 	source, rules, err := w.source(c, access, access, m.limits, m.actionMeta != nil)
@@ -300,13 +307,12 @@ func (c *conn) insertValuesLocked(ctx context.Context, statement *query.DMLState
 	f := c.fileInsert
 	w, access := &f.work, &f.access
 	c.flatInsertBuf, c.insertKeyRaw = c.flatInsertBuf[:0], c.insertKeyRaw[:0]
-	w.begin(ctx, valuesInsert{
-		rows:      newInsertRows(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
-		statement: statement, insert: tree, args: args,
-		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
-		rawValidated: c.argsRawValidated, storeChecksTypes: true,
-		documents: &c.flatInsertBuf, keys: &c.insertKeyRaw,
-	}, c.clusterBinding(tree.Table), math.MaxInt)
+	v := w.begin(ctx, c.clusterBinding(tree.Table), math.MaxInt)
+	v.rows.begin(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape)
+	v.statement, v.insert, v.args = statement, tree, args
+	v.primary, v.primaries, v.maxKeyBytes = t.primary, t.primaries, limits.MaxKeyBytes
+	v.rawValidated, v.storeChecksTypes = c.argsRawValidated, true
+	v.documents, v.keys = &c.flatInsertBuf, &c.insertKeyRaw
 	*access = fileAccess{c: c, table: t, name: tree.Table, limits: limits, claims: access.claims, rows: c.insertSeeds[:0], values: &w.values}
 	defer func() {
 		c.insertSeeds, access.rows = access.rows, nil
@@ -404,13 +410,12 @@ func (c *conn) insertRowsMemory(ctx context.Context, s *stmt, t *tempTable, args
 	}
 	w, access := &m.work, &m.access
 	c.flatInsertBuf = c.flatInsertBuf[:0]
-	w.begin(ctx, valuesInsert{
-		rows:      newInsertRows(len(tree.Rows)+len(selected), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
-		statement: s.mutation, insert: tree, args: args,
-		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
-		rawValidated: c.argsRawValidated,
-		documents:    &c.flatInsertBuf, keys: &m.keys, memory: t,
-	}, nil, insertBatchRows)
+	v := w.begin(ctx, nil, insertBatchRows)
+	v.rows.begin(len(tree.Rows)+len(selected), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape)
+	v.statement, v.insert, v.args = s.mutation, tree, args
+	v.primary, v.primaries, v.maxKeyBytes = t.primary, t.primaries, limits.MaxKeyBytes
+	v.rawValidated = c.argsRawValidated
+	v.documents, v.keys, v.memory = &c.flatInsertBuf, &m.keys, t
 	w.selected = selected
 	if len(tree.Rows)+len(selected) == 1 {
 		// Rows of one batch cannot share a trigger's output buffer.

@@ -45,6 +45,9 @@ type Upsert struct {
 	Arbiter string
 	// Action is nil for DO NOTHING.
 	Action ConflictAction
+	// Keeps says that no update by Action changes the arbiter's values. An
+	// update that returns no key keeps the primary key's anyway.
+	Keeps bool
 
 	since tableaccess.Mark
 
@@ -245,7 +248,7 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 		// The proposed and the old row share the arbiter's value, so u.tuples
 		// already has the old one. A row that keeps its key keeps the primary
 		// key's value too.
-		if keyLen != 0 || u.Arbiter != "" {
+		if u.Arbiter == "" && keyLen != 0 || u.Arbiter != "" && !u.Keeps {
 			if u.tuples, err = u.Table.Tuples(u.tuples, u.Arbiter, key, doc); err != nil {
 				return err
 			}

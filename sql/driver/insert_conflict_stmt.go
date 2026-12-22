@@ -16,8 +16,9 @@ import (
 type conflictUpdate struct {
 	c          *conn
 	work       *insertWork
-	limits     durable.Options
+	maxBytes   int
 	rowActions bool
+	keepsKey   bool // no update changes the primary key
 }
 
 // Update implements dml.ConflictAction.
@@ -25,13 +26,13 @@ func (u *conflictUpdate) Update(_ context.Context, dst, old, excluded []byte) ([
 	f := &u.work.values
 	r := &f.rows
 	doc, ok, err := u.c.conflictUpdateRow(
-		&u.c.exec, f.statement, f.insert.Table, old, excluded, f.args, r.schema, r.meta, u.limits, r.tape, r.env, u.rowActions,
+		&u.c.exec, f.statement, f.insert.Table, old, excluded, f.args, r.schema, r.meta, u.maxBytes, r.tape, r.env, u.rowActions,
 	)
 	if err != nil || !ok {
 		return dst, 0, false, err
 	}
 	key := 0
-	if !isSyntheticRowID(r.meta.PrimaryKey) {
+	if !u.keepsKey && !isSyntheticRowID(r.meta.PrimaryKey) {
 		start := len(dst)
 		if dst, err = f.appendKey(dst, doc); err != nil {
 			return dst[:start], 0, false, err
@@ -61,15 +62,24 @@ func (w *insertWork) source(c *conn, table tableaccess.Prober, writer tableacces
 	if !insert.HasConflictAction() {
 		return w, w, nil
 	}
-	arbiter, err := conflictArbiter(insert, w.values.rows.meta)
+	meta := w.values.rows.meta
+	arbiter, err := conflictArbiter(insert, meta)
 	if err != nil {
 		return nil, nil, err
 	}
 	u := &w.upsert
 	u.Rows, u.Rules, u.Table, u.Writer, u.Arbiter, u.Action = w, w, table, writer, arbiter, nil
-	if insert.OnConflictUpdate != nil {
-		w.conflict = conflictUpdate{c: c, work: w, limits: limits, rowActions: rowActions}
-		u.Action = &w.conflict
+	if set := insert.OnConflictUpdate; set != nil {
+		w.conflict = conflictUpdate{c: c, work: w, maxBytes: limits.MaxDocumentBytes, rowActions: rowActions}
+		u.Action, u.Keeps = &w.conflict, false
+		if !rowActions {
+			w.conflict.keepsKey = !assignsKey(set, meta)
+			for i := range meta.Indexes {
+				if index := &meta.Indexes[i]; index.Name == arbiter {
+					u.Keeps = !assignsAny(set, meta, index.Paths)
+				}
+			}
+		}
 	}
 	return u, nil, nil
 }

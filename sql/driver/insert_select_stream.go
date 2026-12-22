@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -169,14 +170,39 @@ func assignsKey(action *sqlast.InsertConflictUpdate, meta *tableMeta) bool {
 	if action.WholeDocument() {
 		return true
 	}
-	return slices.ContainsFunc(action.Assignments, func(set sqlast.UpdateAssignment) bool {
-		for _, pointer := range tablePrimaryKeyPointers(meta) {
-			if columnNameFromPointer(pointer) == set.Column {
+	if len(meta.PrimaryKeys) > 1 {
+		return assignsAny(action, meta, meta.PrimaryKeys)
+	}
+	primary := [1]string{meta.PrimaryKey}
+	return assignsAny(action, meta, primary[:])
+}
+
+// assignsAny reports whether DO UPDATE may change what one of pointers names.
+// A generated column may change with any other.
+func assignsAny(action *sqlast.InsertConflictUpdate, meta *tableMeta, pointers []string) bool {
+	if action.WholeDocument() {
+		return true
+	}
+	for _, pointer := range pointers {
+		if i := strings.IndexByte(pointer[1:], '/'); i >= 0 {
+			pointer = pointer[:i+1]
+		}
+		column := columnNameFromPointer(pointer)
+		for i := range action.Assignments {
+			if action.Assignments[i].Column == column {
 				return true
 			}
 		}
-		return false
-	})
+		if meta.Schema == nil {
+			continue
+		}
+		for i := range meta.Schema.Fields {
+			if field := &meta.Schema.Fields[i]; field.Path == pointer && field.GeneratedExpr != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // insertSelectPaged reports whether the source pages through the procedure

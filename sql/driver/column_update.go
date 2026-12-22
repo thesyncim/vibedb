@@ -212,7 +212,7 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 	rowActions bool,
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := c.conflictUpdateRow(
-		exec, statement, tableName, existingDoc, candidateDoc, args, schema, meta, limits, tape, c.exprEnv(), rowActions,
+		exec, statement, tableName, existingDoc, candidateDoc, args, schema, meta, limits.MaxDocumentBytes, tape, c.exprEnv(), rowActions,
 	)
 	if err != nil || !matched {
 		return nil, false, err
@@ -242,13 +242,13 @@ func (c *conn) conflictUpdateRow(
 	args []any,
 	schema *store.Schema,
 	meta *tableMeta,
-	limits durable.Options,
+	maxBytes int,
 	tape *[]vibejson.IndexEntry,
 	env ExprEnv,
 	rowActions bool,
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := materializeConflictUpdateWithMeta(
-		statement, exec, existingDoc, candidateDoc, args, limits.MaxDocumentBytes, meta, env,
+		statement, exec, existingDoc, candidateDoc, args, maxBytes, meta, env,
 	)
 	if err != nil || !matched {
 		return nil, false, err
@@ -256,7 +256,7 @@ func (c *conn) conflictUpdateRow(
 	if rowActions {
 		// BEFORE UPDATE sees the existing row as OLD and the conflict
 		// action's result as NEW; generated columns follow its rewrite.
-		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
+		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, maxBytes)
 		if err != nil {
 			return nil, false, err
 		}
@@ -269,14 +269,14 @@ func (c *conn) conflictUpdateRow(
 			wasmFuncs = c.db.wasmFuncs
 		}
 		finalDoc, err = applyGeneratedColumnsWithRuntime(
-			finalDoc, meta, limits.MaxDocumentBytes, false,
+			finalDoc, meta, maxBytes, false,
 			extensions, wasmFuncs,
 		)
 		if err != nil {
 			return nil, false, err
 		}
 	}
-	if err := validateDocument(schema, finalDoc, limits.MaxDocumentBytes, tape); err != nil {
+	if err := validateDocument(schema, finalDoc, maxBytes, tape); err != nil {
 		return nil, false, err
 	}
 	if rowActions {

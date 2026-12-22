@@ -364,13 +364,12 @@ func (c *conn) runUpsertLocked(ctx context.Context, statement *query.DMLStatemen
 	}
 	w, changes := &c.fileUpsert.work, &c.fileUpsert.changes
 	c.flatInsertBuf, c.insertKeyRaw = c.flatInsertBuf[:0], c.insertKeyRaw[:0]
-	w.begin(ctx, valuesInsert{
-		rows:      newInsertRows(len(tree.Rows)+len(selected), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
-		statement: statement, insert: tree, args: args,
-		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
-		rawValidated: c.argsRawValidated,
-		documents:    &c.flatInsertBuf, keys: &c.insertKeyRaw,
-	}, c.clusterBinding(tree.Table), insertBatchRows)
+	v := w.begin(ctx, c.clusterBinding(tree.Table), insertBatchRows)
+	v.rows.begin(len(tree.Rows)+len(selected), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape)
+	v.statement, v.insert, v.args = statement, tree, args
+	v.primary, v.primaries, v.maxKeyBytes = t.primary, t.primaries, limits.MaxKeyBytes
+	v.rawValidated = c.argsRawValidated
+	v.documents, v.keys = &c.flatInsertBuf, &c.insertKeyRaw
 	w.selected = selected
 	defer func() {
 		changes.close()
