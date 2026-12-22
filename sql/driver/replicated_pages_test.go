@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson"
 )
 
 func cursorStrings(c *query.Cursor, columns int, dst []string) []string {
@@ -98,6 +99,46 @@ func TestReplicatedPagesMatchMaterialized(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The caller reuses the bytes of the arguments once OpenPages returns.
+func TestReplicatedPagesOwnTheirArguments(t *testing.T) {
+	ctx := t.Context()
+	p, _ := partialCursorInput(t, "SELECT id FROM docs WHERE source_id < $1 AND id < $2")
+	low, high := []byte("3"), []byte("400")
+	var pages ReplicatedPages
+	values := []any{vibejson.RawValue{Src: low}, vibejson.RawValue{Src: high}}
+	var ordinary Cursor
+	if err := p.QueryInto(ctx, values, &ordinary); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := ordinary.Snapshot()
+	want := cursorStrings(&snapshot, 1, nil)
+	if err := ordinary.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OpenPages(ctx, values, &pages); err != nil {
+		t.Fatal(err)
+	}
+	defer pages.Close()
+	copy(low, "0")
+	copy(high, "000")
+	var got []string
+	for {
+		c, ok, err := pages.Next(ctx, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		got = cursorStrings(&c, 1, got)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Fatalf("got %d rows, want %d", len(got), len(want))
 	}
 }
 

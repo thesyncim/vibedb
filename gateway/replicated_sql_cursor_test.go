@@ -82,6 +82,88 @@ func TestReplicatedSQLCursorPagesScatterReads(t *testing.T) {
 	}
 }
 
+// A cursor must not read its opening request again: other statements on the
+// same connection reuse those bytes between its pages.
+func TestReplicatedSQLCursorOwnsItsRequest(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	// More than one 1024-row input batch per shard: only a later batch reads
+	// the statement and its parameters again.
+	seedCursorRows(t, h, 6000)
+	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(q Query) ([][]string, error) {
+		q.Class = ClassBatch
+		res, err := h.executor.Query(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		out := make([][]string, res.Rows.Len())
+		for i, row := range shardservice.JSONRows(&res.Rows) {
+			for _, cell := range row {
+				out[i] = append(out[i], string(cell.Bytes))
+			}
+		}
+		return sortedRows(out), nil
+	}
+	pad := strings.Repeat("p", 64)
+	other := strings.Repeat("q", 64)
+	cases := []struct {
+		name string
+		q    Query
+	}{
+		{"numbers", Query{SQL: `SELECT id, n FROM messages WHERE n >= ? AND n < ?`, Params: []shardservice.Param{shardservice.NumberParam("10"), shardservice.NumberParam("30")}}},
+		{"text", Query{SQL: `SELECT id, n FROM messages WHERE v >= ?`, Params: []shardservice.Param{shardservice.StringParam(pad)}}},
+		{"projected", Query{SQL: `SELECT id, ? AS tag FROM messages`, Params: []shardservice.Param{shardservice.StringParam(pad)}}},
+		{"literal", Query{SQL: `SELECT id, 'aaaaaaaa' AS tag FROM messages WHERE v > '` + pad + `' AND n >= 5`}},
+	}
+	want := make([][][]string, len(cases))
+	for i, c := range cases {
+		if want[i], err = run(c.q); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if len(want[i]) < 3000 {
+			t.Fatalf("%s: baseline has %d rows", c.name, len(want[i]))
+		}
+	}
+	// Between two pages, statements of the same shape with other values pass
+	// through the same connection.
+	saved := shardPageBytes
+	shardPageBytes = 16 << 10
+	var busy atomic.Bool
+	overwrite := []Query{
+		{SQL: `SELECT id, 'bbbbbbbb' AS tag FROM messages WHERE v > '` + other + `' AND n >= 5`},
+		{SQL: `SELECT id, ? AS tag FROM messages WHERE v = ?`, Params: []shardservice.Param{shardservice.StringParam(other), shardservice.StringParam(other)}},
+	}
+	sqlCursorStepHook = func(uint64) {
+		if !busy.CompareAndSwap(false, true) {
+			return
+		}
+		defer busy.Store(false)
+		for _, q := range overwrite {
+			if rows, err := run(q); err != nil || len(rows) != 0 {
+				t.Errorf("overwriting statement: %d rows, %v", len(rows), err)
+			}
+		}
+	}
+	t.Cleanup(func() { shardPageBytes, sqlCursorStepHook = saved, nil })
+	for i, c := range cases {
+		got, err := run(c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if !slices.EqualFunc(got, want[i], slices.Equal[[]string]) {
+			first := []string(nil)
+			if len(got) != 0 {
+				first = got[len(got)-1]
+			}
+			t.Errorf("%s: paged result differs: got %d rows, want %d; last %q", c.name, len(got), len(want[i]), first)
+		}
+	}
+}
+
 func sortedRows(rows [][]string) [][]string {
 	out := slices.Clone(rows)
 	slices.SortFunc(out, func(a, b []string) int { return slices.Compare(a, b) })
