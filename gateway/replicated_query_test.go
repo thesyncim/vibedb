@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -255,8 +256,8 @@ func TestRF3SQLReusesTargetingScatterGlobalOrderAndAggregate(t *testing.T) {
 		if result.Rows.Len() != 1 || client.queries-before != test.calls || result.ShardsFanned != test.calls {
 			t.Fatalf("%s: rows=%v calls=%d shards=%d", test.sql, result.Rows, client.queries-before, result.ShardsFanned)
 		}
-		if test.want != "" && string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != test.want {
-			t.Fatalf("%s: got %s", test.sql, shardservice.JSONRow(&result.Rows, 0)[0].Bytes)
+		if test.want != "" && string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != test.want {
+			t.Fatalf("%s: got %s", test.sql, shardtest.JSONRow(&result.Rows, 0)[0].Bytes)
 		}
 		if len(result.Observations) != test.calls {
 			t.Fatalf("missing group cuts: %+v", result.Observations)

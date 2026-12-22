@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -115,7 +116,7 @@ func TestClientRoundTrip(t *testing.T) {
 	if sel.HasReadPosition || !sel.ReadPosition.IsZero() {
 		t.Fatalf("strong read claimed unimplemented applied position %+v", sel.ReadPosition)
 	}
-	if got := string(shardservice.JSONRow(&sel.Rows, 0)[0].Bytes); got != `"keep"` {
+	if got := string(shardtest.JSONRow(&sel.Rows, 0)[0].Bytes); got != `"keep"` {
 		t.Fatalf("selected id = %s, want \"keep\"", got)
 	}
 }
@@ -154,7 +155,7 @@ func TestClientBoundedRowBatchesAndConnectionReuse(t *testing.T) {
 			t.Fatalf("continuation repeated schema: %+v", batch.Columns)
 		}
 		for i := range batch.Rows.Len() {
-			ids = append(ids, string(shardservice.JSONRow(&batch.Rows, i)[0].Bytes))
+			ids = append(ids, string(shardtest.JSONRow(&batch.Rows, i)[0].Bytes))
 		}
 		return nil
 	})

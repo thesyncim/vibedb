@@ -770,7 +770,7 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 	out = scratch[:0]
 	// The certificate covers only the value. A stamped stripe's new stamp
 	// travels in the replacement and is patched with the stamp section.
-	if v == nil || len(key) == 0 || !canonical.valid ||
+	if v == nil || v.hasUnion || len(key) == 0 || !canonical.valid ||
 		len(canonical.canonical) == 0 {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
@@ -893,7 +893,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	// A stamped stripe re-encodes only its trailing stamp section from the
 	// replacements' stamps; every other section is patched as for an
 	// unstamped stripe.
-	if v == nil || builder == nil || len(v.page) == 0 ||
+	if v == nil || builder == nil || v.hasUnion || len(v.page) == 0 ||
 		len(dst) < len(v.page) || len(replacements) == 0 ||
 		generation <= v.header.Generation || generation >= uint64(1)<<48 ||
 		commonPrimaryLeafOverlaps(dst[:len(v.page)], v.page) {
@@ -2572,7 +2572,7 @@ func (v *CompactPrimaryStripeView) CountDictionaryHoleEqual(
 	holes []int,
 	needle []byte,
 ) (matched int, ok bool) {
-	if v == nil || len(v.overflow) != 0 || len(holes) != v.shapeCount {
+	if v == nil || v.hasUnion || len(v.overflow) != 0 || len(holes) != v.shapeCount {
 		return 0, false
 	}
 	for shape, hole := range holes {
@@ -2610,7 +2610,7 @@ func (v *CompactPrimaryStripeView) CountResolvedDictionaryEqual(
 	resolver *UnifiedHoleResolver,
 	needle []byte,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2652,7 +2652,7 @@ func (v *CompactPrimaryStripeView) CountResolvedSpellingEqual(
 	resolver *UnifiedHoleResolver,
 	needle, scratch []byte,
 ) (matched int, out []byte, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, scratch, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2700,7 +2700,7 @@ func (v *CompactPrimaryStripeView) CountResolvedIntegerEqual(
 	resolver *UnifiedHoleResolver,
 	needle int64,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2762,7 +2762,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerOrdered(
 	op UnifiedIntegerOrder,
 	allowPrefix bool,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || !validUnifiedIntegerOrder(op) ||
+	if v == nil || v.hasUnion || resolver == nil || !validUnifiedIntegerOrder(op) ||
 		len(v.overflow) != 0 {
 		return 0, false
 	}
@@ -2821,7 +2821,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerInterval(
 	interval UnifiedIntegerInterval,
 	allowPrefix bool,
 ) (matched int, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2872,7 +2872,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerInterval(
 func (v *CompactPrimaryStripeView) CountResolvedIntegerExtrema(
 	resolver *UnifiedHoleResolver,
 ) (result UnifiedIntegerExtremaResult, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return UnifiedIntegerExtremaResult{}, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -2932,7 +2932,7 @@ func (v *CompactPrimaryStripeView) CountResolvedNumberEqual(
 	scratch []byte,
 	ids []uint64,
 ) (matched int, out []byte, outIDs []uint64, ok bool) {
-	if v == nil || resolver == nil || len(v.overflow) != 0 {
+	if v == nil || v.hasUnion || resolver == nil || len(v.overflow) != 0 {
 		return 0, scratch, ids, false
 	}
 	for shape := 0; shape < v.shapeCount; shape++ {
@@ -3019,7 +3019,7 @@ func (v *CompactPrimaryStripeView) ResolveHoles(
 	dst []int,
 	resolver *UnifiedHoleResolver,
 ) ([]int, bool) {
-	if v == nil || resolver == nil {
+	if v == nil || v.hasUnion || resolver == nil {
 		return dst, false
 	}
 	mark := len(dst)

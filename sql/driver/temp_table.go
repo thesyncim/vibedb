@@ -1449,7 +1449,14 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, drop.Table)
 	}
-	if err := c.temps.checkViewDependents(bare, false); err != nil {
+	if drop.Cascade {
+		if err := c.temps.checkMatViewDependents(bare, false); err != nil {
+			return nil, err
+		}
+		for _, dep := range dependentViews(c.temps.views, bare, false) {
+			delete(c.temps.views, dep)
+		}
+	} else if err := c.temps.checkViewDependents(bare, false); err != nil {
 		return nil, err
 	}
 	if c.memory != nil && len(c.temps.propertyGraphs) != 0 {
