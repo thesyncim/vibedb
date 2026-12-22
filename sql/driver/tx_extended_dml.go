@@ -618,7 +618,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			seenPK = make(map[string]struct{}, len(tree.Rows))
 		}
 		candidateBytes := 0
-		inserts := fileInsert{
+		inserts := valuesInsert{
 			rows:      newInsertRows(txMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
 			statement: statement, insert: tree, args: args,
 			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,

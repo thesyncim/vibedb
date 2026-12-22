@@ -376,7 +376,7 @@ func (s *stmt) captureUniqueInsertConflictImagesLocked(
 		seenPK = make(map[string]struct{}, len(tree.Rows))
 	}
 	candidateBytes := 0
-	inserts := fileInsert{
+	inserts := valuesInsert{
 		rows:      newInsertRows(t.meta, t.schema, tree.Overriding, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
 		statement: statement, insert: tree, args: args,
 		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,

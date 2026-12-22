@@ -1576,7 +1576,7 @@ func (t *tx) execMutationCore(
 		if len(tree.Rows) > 1 && len(tree.Columns) > 0 && cap(work.batch) == 0 {
 			work.batch = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
 		}
-		inserts := fileInsert{
+		inserts := valuesInsert{
 			rows:      newInsertRows(txTableMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
 			statement: statement, insert: tree, args: args,
 			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,

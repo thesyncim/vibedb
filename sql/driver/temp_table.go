@@ -2794,40 +2794,19 @@ func (c *conn) execInsertTemp(
 				candidateDocs = make([][]byte, 0, n)
 			}
 		}
-		// Pack a batch into a reusable buffer. Cap each candidate at its
-		// own boundary before defaults or generated fields can append to it.
-		flat := c.flatInsertBuf[:0]
+		c.flatInsertBuf = c.flatInsertBuf[:0]
+		values := valuesInsert{
+			rows:      newInsertRows(tbl.meta, tbl.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape),
+			statement: s.mutation, insert: tree, args: args,
+			rawValidated: c.argsRawValidated, documents: &c.flatInsertBuf,
+		}
 		for i := range tree.Rows {
-			row := &tree.Rows[i]
-			var doc []byte
-			var err error
-			if len(tree.Columns) == 0 {
-				doc, err = operandDocument(s.mutation, row.Values[0], args)
-				if err == nil {
-					doc = append([]byte(nil), doc...)
-				}
-			} else if len(row.Exprs) > 0 {
-				doc, err = encodeFlatInsertDocumentWithExprs(
-					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv, tbl.meta,
-				)
-			} else {
-				start := len(flat)
-				flat, err = encodeFlatInsertDocumentInto(
-					flat, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
-					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated, tbl.meta,
-				)
-				if err != nil {
-					return nil, err
-				}
-				doc = flat[start:len(flat):len(flat)]
-				if cap(flat) <= maxRetainedFlatInsertBuf {
-					c.flatInsertBuf = flat[:0]
-				} else {
-					flat = nil
-				}
-			}
+			doc, err := values.encode(&tree.Rows[i])
 			if err != nil {
 				return nil, err
+			}
+			if cap(c.flatInsertBuf) > maxRetainedFlatInsertBuf {
+				c.flatInsertBuf = nil
 			}
 			candidateDocs = append(candidateDocs, doc)
 		}
