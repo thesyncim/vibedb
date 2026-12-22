@@ -89,6 +89,10 @@ passes with json and colwire next to each other in each pass; the ratio is the
 median of the per-pass ratios, with their range. Load average was 88-126 on 16
 cores at the end of the runs, so the ratios are more reliable than the times.
 
+**Column scan, not on a cluster path yet:** every "colwire" figure of the next
+two sections. Shard replies still encode query cells, as in "Plans that produce
+cells".
+
 Nothing here caches encoded leaves, and every path runs without allocations
 once warm.
 
@@ -244,7 +248,8 @@ symbols of one to eight bytes (internal/colwire/symbols.go). The table is
 trained on a sample and serves the column's later batches of the same stream
 while it fits. A column takes symbols when its section is at least 32 KiB and
 every code saves a byte and a half; the work is per code, so other text would
-cost the shard too much for what it saves. Strings that are one number between
+cost the shard too much for what it saves. Only rows that a scan reads as
+stored columns take symbols; see "Whole documents". Strings that are one number between
 constant text, such as user17@example.com, are sent as the text once and the
 numbers as integers (number.go).
 
@@ -262,6 +267,9 @@ bounded jitter, which suits a line better than real clocks do: timestamps takes
 by deltas, and that is the figure to quote.
 
 ## Shard cost
+
+**Column scan, not on a cluster path yet:** every column but JSON, here and in the first
+table of "Whole documents".
 
 Stored rows to reply bytes, 4,096 rows, CPU cycles per row: median and range of
 five alternating passes, load average 10-70. JSON is commit c39dc149b, "typed
@@ -306,11 +314,33 @@ per row, median and range of five alternating passes, load average 22-40.
 | api | 2,703 (2,576-4,292) | 2,587 (2,423-3,088) | **6,044** (4,789-6,393) | **7,529** (7,365-7,689) | 591.1 | 577.7 | 200.6 | 92.3 |
 | wide | 4,944 (4,514-5,518) | 4,711 (4,424-6,008) | **7,014** (6,915-8,956) | **11,563** (11,281-16,713) | 875.2 | 862.1 | 254.6 | 51.0 |
 
-In bold, the cases that cost the shard more than JSON. Compressing api documents
-costs 2.2 times JSON and wide ones 1.4 times: typed columns save next to nothing
-on them, so there is no saving to spend. A column must not be compressed by
-default where the reply then costs more than JSON, and this one does not know
-that yet.
+In bold, the cases that cost the shard more than JSON: compressing api documents
+costs 2.2 times JSON and wide ones 1.4 times. A row of more than 512 bytes is
+stored whole, and the scan hands over all 4,096 api and wide rows that way. It
+reads all logs and numbers rows as columns, where typed columns skip the text
+JSON has to build, and that saving is what pays for symbols.
+
+The stream writer goes by that. A batch takes symbols only when more than half
+of its bytes came from the scan as stored columns, so api and wide are sent as
+under "typed", and logs and numbers as under "compressed".
+TestWholeDocumentReplyCost holds the four tables to 1.25 times the CPU of
+building the result's cells, which JSON needs before it writes a byte. Shredding
+is not on in shard replies.
+
+Query cells are finished text too. The same four tables read as cells, the path
+shard replies use today: median and range of three alternating passes, load
+average 10-38.
+
+| corpus | cells alone | JSON | typed columns | text compressed |
+|---|---|---|---|---|
+| logs | 3,668 (3,662-3,674) | 3,729 (3,708-3,960) | **4,014** (3,991-4,793) | **4,656** (4,504-5,580) |
+| numbers | 20,961 (20,251-20,999) | 25,003 (20,348-26,367) | 20,585 (20,383-23,033) | 20,539 (20,523-21,940) |
+| api | 2,549 (2,548-2,556) | 2,717 (2,602-2,801) | **3,382** (2,957-4,499) | **5,535** (4,987-8,767) |
+| wide | 4,524 (4,373-4,595) | 4,623 (4,554-4,843) | **4,910** (4,909-5,570) | **7,752** (7,417-9,160) |
+
+Compression costs more than JSON on all but numbers, whose text it declines, so
+cells never take symbols. Without it, typed columns still execute 1 to 4% more
+instructions than JSON on logs, api and wide.
 
 ## Sizes beside Arrow and ClickHouse
 
