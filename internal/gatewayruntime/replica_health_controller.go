@@ -426,6 +426,8 @@ func startGatewayReplicaControllers(
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		firstPass := true
+		healthNeedsPass := true
 		for {
 			revisionPass, revisionErr := revisions.RunPass(ctx)
 			if revisionErr != nil && !errors.Is(revisionErr, context.Canceled) {
@@ -434,13 +436,25 @@ func startGatewayReplicaControllers(
 				logf("gateway: replica health revision controller published %d/%d revision(s)",
 					revisionPass.Published, revisionPass.Groups)
 			}
-			healthPass, healthErr := health.RunPass(ctx)
-			if healthErr != nil && !errors.Is(healthErr, context.Canceled) {
-				logf("gateway: replica health controller: %v", healthErr)
-			} else if healthPass.Submitted != 0 {
-				logf("gateway: replica health controller submitted %d/%d certified replacement(s)",
-					healthPass.Submitted, healthPass.Certificates)
+			// Only inspect failure certificates on startup, after any revision
+			// publish/suspect/error/incomplete observation, or while the prior
+			// health pass reported certificates or errors. When every group is
+			// observed healthy and unchanged, health.RunPass would only re-read
+			// the catalog and visit zero certificates.
+			runHealth := firstPass || healthNeedsPass || revisionErr != nil ||
+				revisionPass.Published != 0 || revisionPass.Suspects != 0 ||
+				revisionPass.Certified != revisionPass.Groups
+			if runHealth {
+				healthPass, healthErr := health.RunPass(ctx)
+				healthNeedsPass = healthErr != nil || healthPass.Certificates != 0
+				if healthErr != nil && !errors.Is(healthErr, context.Canceled) {
+					logf("gateway: replica health controller: %v", healthErr)
+				} else if healthPass.Submitted != 0 {
+					logf("gateway: replica health controller submitted %d/%d certified replacement(s)",
+						healthPass.Submitted, healthPass.Certificates)
+				}
 			}
+			firstPass = false
 			moveStarted := time.Now()
 			movePass, moveErr := moves.RunPass(ctx)
 			observeMovePass(ctx, movePass, moveErr, time.Since(moveStarted), logf)

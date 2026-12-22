@@ -181,6 +181,9 @@ func (authority *ReplicatedCatalogAuthority) ReadReplicatedCatalogHead(ctx conte
 	if err != nil {
 		return nil, replication.Digest{}, err
 	}
+	if cached := authority.readCache.Load(); cached != nil && cached.snapshot == snapshot {
+		return snapshot, replication.Digest(cached.headDigest), nil
+	}
 	digest, err := ReplicatedCatalogHeadDigest(snapshot)
 	if err != nil {
 		return nil, replication.Digest{}, err

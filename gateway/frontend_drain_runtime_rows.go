@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -258,6 +259,16 @@ func openFrontendDrainRuntimeCatalogHead(raw []byte) (*Snapshot, error) {
 	return snapshot, nil
 }
 
+type certifiedCatalogProof struct {
+	head       []byte
+	genesis    []byte
+	witness    []byte
+	snapshot   *Snapshot
+	headDigest replication.Digest
+}
+
+var cachedFrontendDrainCatalogProof atomic.Pointer[certifiedCatalogProof]
+
 // readFrontendDrainRuntimeCatalogProof reads head, genesis proof and head
 // witness in one reader call, so all three rows belong to one applied state.
 // A publication commits all three atomically, so a mismatch among rows of one
@@ -283,6 +294,14 @@ func readFrontendDrainRuntimeCatalogProof(
 		}
 		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, ErrReplicatedCatalogConflict
 	}
+	if genesis.Found && witness.Found {
+		if cached := cachedFrontendDrainCatalogProof.Load(); cached != nil &&
+			bytes.Equal(head.Value, cached.head) &&
+			bytes.Equal(genesis.Value, cached.genesis) &&
+			bytes.Equal(witness.Value, cached.witness) {
+			return head, cached.snapshot, cached.headDigest, nil
+		}
+	}
 	snapshot, err := openFrontendDrainRuntimeCatalogHead(head.Value)
 	if err != nil {
 		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, err
@@ -303,7 +322,12 @@ func readFrontendDrainRuntimeCatalogProof(
 	if err = validateReplicatedCatalogHeadWitness(witness.Value, snapshot.Generation(), head.Value); err != nil {
 		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, errors.Join(err, ErrReplicatedCatalogConflict)
 	}
-	return head, snapshot, scalingDigest(head.Value), nil
+	headDigest := scalingDigest(head.Value)
+	cachedFrontendDrainCatalogProof.Store(&certifiedCatalogProof{
+		head: bytes.Clone(head.Value), genesis: bytes.Clone(genesis.Value),
+		witness: bytes.Clone(witness.Value), snapshot: snapshot, headDigest: headDigest,
+	})
+	return head, snapshot, headDigest, nil
 }
 
 func readFrontendDrainRuntimeNodeCut(

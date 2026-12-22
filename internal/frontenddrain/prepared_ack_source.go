@@ -498,6 +498,16 @@ func (response PreparedAckCutReadResponse) Valid(request PreparedAckCutReadReque
 // Marshal encodes a canonical response and returns an error for an invalid or
 // oversized cut. The frame digest covers the fixed header and cut bytes.
 func (response PreparedAckCutReadResponse) Marshal() ([]byte, error) {
+	return response.marshalWithCheck(nil)
+}
+
+// MarshalForRequest canonicalizes, validates against request, and encodes
+// response in a single pass so callers do not marshal the cut multiple times.
+func (response PreparedAckCutReadResponse) MarshalForRequest(request PreparedAckCutReadRequest) ([]byte, error) {
+	return response.marshalWithCheck(&request)
+}
+
+func (response PreparedAckCutReadResponse) marshalWithCheck(request *PreparedAckCutReadRequest) ([]byte, error) {
 	if !response.Operation.Valid() || response.Nonce == ([16]byte{}) || response.ReceiverNode == (rafttransport.NodeID{}) ||
 		response.ReceiverIncarnation == 0 || response.ReceiverServiceKeyDigest == ([32]byte{}) ||
 		response.ReceiverNodeRevision == 0 {
@@ -513,6 +523,9 @@ func (response PreparedAckCutReadResponse) Marshal() ([]byte, error) {
 	response.Cut = canonical
 	response.ServiceDirectoryDigest = sdDigest
 	response.SourceCutDigest = cutDigest
+	if request != nil && !response.validWithDigests(request, sdDigest, cutDigest) {
+		return nil, ErrPreparedAckWire
+	}
 	raw := make([]byte, preparedAckCutReadResponseHeaderBytes+len(cut)+sha256.Size)
 	copy(raw[:8], PreparedAckCutReadResponseDiscriminator[:])
 	binary.LittleEndian.PutUint64(raw[8:16], uint64(response.Operation))
