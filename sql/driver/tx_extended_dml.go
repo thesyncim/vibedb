@@ -203,9 +203,7 @@ func (t *tx) execTxJoinMutation(
 	}
 	if rows == nil {
 		rows = func() (query.Cursor, error) {
-			deps := appendSelectScalarSubqueryDependencies(
-				selectExecutablePhysicalDependencies(filterTree), filterTree,
-			)
+			deps := selectExecutablePhysicalDependencies(filterTree)
 			source, err := t.conn.materializeTransactionJoinSource(ctx, t, jf.Table(), deps)
 			if err != nil {
 				return query.Cursor{}, err

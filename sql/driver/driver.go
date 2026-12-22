@@ -1012,9 +1012,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 					ref := tree.Select.From[0]
 					s.dependencies = append(reusable.deps, physicalDependency{name: ref.Name, pos: ref.Pos})
 				} else {
-					s.dependencies = appendSelectScalarSubqueryDependencies(
-						selectExecutablePhysicalDependencies(tree.Select), tree.Select,
-					)
+					s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
 				}
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
@@ -1065,9 +1063,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 				if hasVirtual && !s.hasTempDep {
 					s.virtualCatalog = true
 					if len(s.dependencies) == 0 {
-						s.dependencies = appendSelectScalarSubqueryDependencies(
-							selectExecutablePhysicalDependencies(tree.Select), tree.Select,
-						)
+						s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
 					}
 				}
 				if s.catalogJoin && !s.virtualCatalog && !s.hasTempDep && !s.explain && s.views == nil && len(s.dependencies) == 1 &&
@@ -1149,9 +1145,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			s.mutation, err = scratch.Prepare(src, tree, queryParameterTypes)
 		}
 		if err == nil {
-			s.dependencies = appendDMLScalarSubqueryDependencies(
-				dmlExecutablePhysicalDependencies(tree), tree,
-			)
+			s.dependencies = dmlExecutablePhysicalDependencies(tree)
 		}
 		if err == nil && tree.Kind == sqlast.KindInsert &&
 			tree.Insert.Source != nil {
@@ -1160,12 +1154,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		if err == nil && tree.Kind == sqlast.KindInsert &&
 			tree.Insert.Source != nil {
 			s.insertSource = &insertSelectPlan{
-				statement: s.mutation.InsertSource(),
-				tree:      tree.Insert.Source,
-				dependencies: appendSelectScalarSubqueryDependencies(
-					selectExecutablePhysicalDependencies(tree.Insert.Source), tree.Insert.Source,
-				),
-				catalogJoin: selectContainsJoin(tree.Insert.Source),
+				statement:    s.mutation.InsertSource(),
+				tree:         tree.Insert.Source,
+				dependencies: selectExecutablePhysicalDependencies(tree.Insert.Source),
+				catalogJoin:  selectContainsJoin(tree.Insert.Source),
 			}
 			if len(tree.Insert.Columns) != 0 {
 				err = c.prepareInsertSelectFields(ctx, s.insertSource, tree.Insert.Table, tree.Insert.Columns)
