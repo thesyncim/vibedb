@@ -193,39 +193,9 @@ func materializeConflictUpdateWithMeta(
 	return value, true, err
 }
 
-// resolveConflictUpdateDocument is the shared per-candidate conflict-update
-// pipeline used by autocommit VALUES, autocommit INSERT...SELECT, transaction
-// VALUES, transaction INSERT...SELECT, and secondary-UNIQUE conflict paths.
-//
-// It evaluates the conflict SET/WHERE clause, applies UPDATE DEFAULT
-// assignments and generated columns (with the active extension/WASM runtime),
-// validates schema, CHECK constraints, shard-key immutability, and primary-key
-// immutability, and always returns an independently owned document copy so
-// callers cannot alias connection or executor scratch across rows. A caller
-// that runs the table's row actions sets rowActions: BEFORE UPDATE then
-// rewrites the result, and the statement fires the AFTER actions.
-func (c *conn) resolveConflictUpdateDocument(
-	statement *query.DMLStatement,
-	tableName string,
-	existingKey string,
-	existingDoc []byte,
-	candidateDoc []byte,
-	args []any,
-	schema *store.Schema,
-	meta *tableMeta,
-	limits durable.Options,
-	tape *[]vibejson.IndexEntry,
-	extractKey func(doc []byte) (string, error),
-	rowActions bool,
-) ([]byte, bool, error) {
-	return c.resolveConflictUpdateDocumentWith(
-		&c.exec, statement, tableName, existingKey, existingDoc, candidateDoc, args,
-		schema, meta, limits, tape, extractKey, rowActions,
-	)
-}
-
-// resolveConflictUpdateDocumentWith is resolveConflictUpdateDocument on a
-// caller-owned executor, for a caller whose source cursor lives in c.exec.
+// resolveConflictUpdateDocumentWith is conflictUpdateRow for a streamed
+// INSERT ... SELECT, whose source cursor lives in c.exec: it runs on the
+// caller's executor, refuses a row that changes its key, and returns a copy.
 func (c *conn) resolveConflictUpdateDocumentWith(
 	exec *query.Exec,
 	statement *query.DMLStatement,
@@ -241,15 +211,47 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 	extractKey func(doc []byte) (string, error),
 	rowActions bool,
 ) ([]byte, bool, error) {
-	finalDoc, matched, err := materializeConflictUpdateWithMeta(
-		statement, exec, existingDoc, candidateDoc, args,
-		limits.MaxDocumentBytes, meta, c.exprEnv(),
+	finalDoc, matched, err := c.conflictUpdateRow(
+		exec, statement, tableName, existingDoc, candidateDoc, args, schema, meta, limits, tape, c.exprEnv(), rowActions,
 	)
-	if err != nil {
+	if err != nil || !matched {
 		return nil, false, err
 	}
-	if !matched {
-		return nil, false, nil
+	if extractKey != nil {
+		finalKey, keyErr := extractKey(finalDoc)
+		if keyErr != nil {
+			return nil, false, keyErr
+		}
+		if finalKey != existingKey {
+			return nil, false, fmt.Errorf(
+				"%w: conflict replacement key %q does not match existing key %q",
+				ErrUpdatePrimaryKey, finalKey, existingKey,
+			)
+		}
+	}
+	return bytes.Clone(finalDoc), true, nil
+}
+
+// conflictUpdateRow evaluates DO UPDATE's WHERE and SET and applies the
+// table's rules to the result, which it lends until the executor runs again.
+func (c *conn) conflictUpdateRow(
+	exec *query.Exec,
+	statement *query.DMLStatement,
+	tableName string,
+	existingDoc, candidateDoc []byte,
+	args []any,
+	schema *store.Schema,
+	meta *tableMeta,
+	limits durable.Options,
+	tape *[]vibejson.IndexEntry,
+	env ExprEnv,
+	rowActions bool,
+) ([]byte, bool, error) {
+	finalDoc, matched, err := materializeConflictUpdateWithMeta(
+		statement, exec, existingDoc, candidateDoc, args, limits.MaxDocumentBytes, meta, env,
+	)
+	if err != nil || !matched {
+		return nil, false, err
 	}
 	if rowActions {
 		// BEFORE UPDATE sees the existing row as OLD and the conflict
@@ -291,19 +293,7 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 	if err := c.checkUpsertShardKeyImmutable(tableName, existingDoc, finalDoc); err != nil {
 		return nil, false, err
 	}
-	if extractKey != nil {
-		finalKey, keyErr := extractKey(finalDoc)
-		if keyErr != nil {
-			return nil, false, keyErr
-		}
-		if finalKey != existingKey {
-			return nil, false, fmt.Errorf(
-				"%w: conflict replacement key %q does not match existing key %q",
-				ErrUpdatePrimaryKey, finalKey, existingKey,
-			)
-		}
-	}
-	return bytes.Clone(finalDoc), true, nil
+	return finalDoc, true, nil
 }
 
 func lookupJSONContainerColumn(meta *tableMeta, colName string) (allowed bool, declared bool) {

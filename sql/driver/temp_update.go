@@ -17,7 +17,6 @@ import (
 // An upsert's updated row carries its OLD image.
 type memoryTriggerRow struct {
 	doc, old []byte
-	event    sqlast.TriggerEvent
 }
 
 func (c *conn) execUpdateTemp(

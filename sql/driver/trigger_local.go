@@ -70,7 +70,9 @@ func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStateme
 }
 
 func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
-	if (m.Kind() == query.DMLUpdate || m.Kind() == query.DMLDelete) && c.db.fkTriggerTargetLocked(m.Table()) {
+	updates := m.Kind() == query.DMLUpdate || m.Kind() == query.DMLDelete ||
+		m.Kind() == query.DMLInsert && m.Tree().Insert.OnConflictUpdate != nil
+	if updates && c.db.fkTriggerTargetLocked(m.Table()) {
 		return true
 	}
 	t := c.db.tables[m.Table()]

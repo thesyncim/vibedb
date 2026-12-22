@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"slices"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -15,82 +16,47 @@ import (
 
 var errStopUniqueProbe = errors.New("stop unique probe")
 
-// resolveInsertConflictTarget validates an INSERT ON CONFLICT column target
-// against the table's declared primary key or any declared single- or
-// multi-column UNIQUE constraint/index.
-//
-// Returns (nil, nil) when the target is omitted or matches the primary key
-// (handled by the primary-key conflict path). Returns (&meta.Indexes[i], nil)
-// when the target matches a secondary UNIQUE index.
-func resolveInsertConflictTarget(
-	source string,
-	insert *sqlast.InsertStmt,
-	meta *tableMeta,
-) (*indexMeta, error) {
-	if insert == nil || (insert.ConflictTarget == nil && len(insert.ConflictTargets) == 0) {
+// resolveInsertConflictTarget finds the unique index an ON CONFLICT column
+// target names: nil for the primary key, or for no target at all.
+func resolveInsertConflictTarget(insert *sqlast.InsertStmt, meta *tableMeta) (*indexMeta, error) {
+	if insert == nil || insert.ConflictTarget == nil && len(insert.ConflictTargets) == 0 {
 		return nil, nil
 	}
-	targets := insert.ConflictTargets
-	if len(targets) == 0 && insert.ConflictTarget != nil {
-		targets = []*sqlast.PathExpr{insert.ConflictTarget}
+	targets, single := insert.ConflictTargets, [1]*sqlast.PathExpr{insert.ConflictTarget}
+	if len(targets) == 0 {
+		targets = single[:]
 	}
-	if meta == nil {
-		return nil, sqlast.NewFeatureNotSupportedError(source, targets[0].Pos,
-			"ON CONFLICT target must match the table's declared primary key or a declared UNIQUE constraint/index")
-	}
-
-	var targetPtrsBuf [8]string
-	targetPtrs := targetPtrsBuf[:0]
-	for _, tgt := range targets {
-		ptr := string(tgt.AppendPointer(nil))
-		for _, prev := range targetPtrs {
-			if prev == ptr {
-				return nil, sqlast.NewFeatureNotSupportedError(source, tgt.Pos,
-					"ON CONFLICT target lists the same column more than once")
+	if meta != nil {
+		primary, column := meta.PrimaryKeys, [1]string{meta.PrimaryKey}
+		if len(primary) == 0 && meta.PrimaryKey != "" && !isSyntheticRowID(meta.PrimaryKey) {
+			primary = column[:]
+		}
+		if targetsName(targets, primary) {
+			return nil, nil
+		}
+		for i := range meta.Indexes {
+			if index := &meta.Indexes[i]; index.Unique && index.Method == "" && targetsName(targets, index.Paths) {
+				return index, nil
 			}
 		}
-		targetPtrs = append(targetPtrs, ptr)
 	}
-
-	pkList := meta.PrimaryKeys
-	if len(pkList) == 0 && meta.PrimaryKey != "" {
-		pkList = []string{meta.PrimaryKey}
-	}
-	if pointerSetEqual(targetPtrs, pkList) {
-		return nil, nil
-	}
-
-	for i := range meta.Indexes {
-		idx := &meta.Indexes[i]
-		if !idx.Unique || idx.Method != "" {
-			continue
-		}
-		if pointerSetEqual(targetPtrs, idx.Paths) {
-			return idx, nil
-		}
-	}
-
-	return nil, sqlast.NewFeatureNotSupportedError(source, targets[0].Pos,
-		"ON CONFLICT target must match the table's declared primary key or a declared UNIQUE constraint/index")
+	return nil, ErrConflictTarget
 }
 
-func pointerSetEqual(a, b []string) bool {
-	if len(a) != len(b) || len(a) == 0 {
-		return false
-	}
-	for _, x := range a {
-		found := false
-		for _, y := range b {
-			if x == y {
-				found = true
-				break
-			}
-		}
-		if !found {
+// targetsName reports whether targets, in which a column may repeat, name just
+// the columns.
+func targetsName(targets []*sqlast.PathExpr, columns []string) bool {
+	for _, target := range targets {
+		if !slices.ContainsFunc(columns, target.IsPointer) {
 			return false
 		}
 	}
-	return true
+	for _, column := range columns {
+		if !slices.ContainsFunc(targets, func(target *sqlast.PathExpr) bool { return target.IsPointer(column) }) {
+			return false
+		}
+	}
+	return len(columns) != 0
 }
 
 func compileSingleUniqueIndex(meta *indexMeta) (compiledUniqueIndex, error) {

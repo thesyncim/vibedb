@@ -2,109 +2,92 @@ package driver
 
 import (
 	"context"
-	"fmt"
+	"hash/maphash"
+
+	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// memoryUniqueProbe indexes the unique keys of one INSERT's staged rows,
-// each as unique tuple -> primary key. The statement indexes the table
-// once, on its first row, and then keeps the maps current as it inserts and
-// updates, so each row checks its keys in constant time.
-type memoryUniqueProbe struct {
-	indexes []compiledUniqueIndex
-	keys    []map[string]string
-	tuple   []byte
-	tuples  [][]byte
-	has     []bool
-}
-
-// open indexes rows under every unique index of tbl. It does nothing when the
-// probe is already open.
-func (p *memoryUniqueProbe) open(ctx context.Context, tbl *tempTable) error {
-	if p.keys != nil {
-		return nil
+// Holders implements tableaccess.Prober using the table's unique directory,
+// so looking up a unique value costs the same at any table size.
+func (a *memoryAccess) Holders(ctx context.Context, index string, keys, docs [][]byte, dst *tableaccess.RowBatch, found []bool) error {
+	rows := &a.table.rows
+	var u *uniqueDirectory
+	if index != "" {
+		var err error
+		if u, err = rows.openUnique(ctx, a.table.meta.Indexes); err != nil {
+			return err
+		}
 	}
-	indexes, err := compileUniqueIndexes(tbl.meta.Indexes)
-	if err != nil {
-		return err
-	}
-	p.indexes = indexes
-	p.keys = make([]map[string]string, len(indexes))
-	p.tuples = make([][]byte, len(indexes))
-	p.has = make([]bool, len(indexes))
-	for i := range indexes {
-		p.keys[i] = make(map[string]string, tbl.rows.count)
-	}
-	n := 0
-	for key, doc := range tbl.rows.all {
-		if n++; n&1023 == 0 {
+	var keyScratch [maxPageKeyBytes]byte
+	for i, key := range keys {
+		if i&255 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
 		}
-		for i := range indexes {
-			var ok bool
-			p.tuple, ok, err = appendUniqueTupleKey(p.tuple[:0], doc, indexes[i])
+		if index == "" {
+			if dst == nil {
+				found[i] = rows.contains(byteview.String(key))
+				continue
+			}
+			_, doc := rows.readKey(byteview.String(key), nil)
+			if found[i] = doc != nil; found[i] {
+				dst.Append(key, doc)
+			}
+			continue
+		}
+		if index == tableaccess.AnyIndex {
+			found[i] = rows.contains(byteview.String(key))
+		}
+		for x := 0; x < len(u.indexes) && !found[i]; x++ {
+			if index != tableaccess.AnyIndex && index != u.indexes[x].name {
+				continue
+			}
+			row, err := u.holder(rows, x, docs[i], -1)
 			if err != nil {
 				return err
 			}
-			if ok {
-				p.keys[i][string(p.tuple)] = key
+			if found[i] = row >= 0; found[i] && dst != nil {
+				var holderKey []byte
+				if rows.columns == nil {
+					holderKey = byteview.Bytes(rows.key(rows.order[row]))
+				} else {
+					holderKey = rows.columns.orderedKey(keyScratch[:0], row, rows.first)
+				}
+				dst.Append(holderKey, u.document(rows, row))
 			}
 		}
 	}
 	return nil
 }
 
-// lookup returns the primary key of the row whose tuple under the index named
-// name equals doc's. A tuple with a NULL never matches.
-func (p *memoryUniqueProbe) lookup(name string, doc []byte) (string, bool, error) {
-	for i := range p.indexes {
-		if p.indexes[i].name != name {
+// Tuples implements tableaccess.Prober.
+func (a *memoryAccess) Tuples(dst []uint64, index string, key, doc []byte) ([]uint64, error) {
+	any := index == tableaccess.AnyIndex
+	if any || index == "" {
+		dst = append(dst, maphash.Bytes(probeSeed, key)|1)
+	}
+	if index == "" {
+		return dst, nil
+	}
+	u, err := a.table.rows.openUnique(context.Background(), a.table.meta.Indexes)
+	if err != nil {
+		return dst, err
+	}
+	for i := range u.indexes {
+		if !any && index != u.indexes[i].name {
 			continue
 		}
-		var ok bool
-		var err error
-		p.tuple, ok, err = appendUniqueTupleKey(p.tuple[:0], doc, p.indexes[i])
-		if err != nil || !ok {
-			return "", false, err
+		tuple, ok, err := appendUniqueTupleKey(u.tuple[:0], doc, u.indexes[i])
+		if u.tuple = tuple; err != nil {
+			return dst, err
 		}
-		key, found := p.keys[i][string(p.tuple)]
-		return key, found, nil
-	}
-	return "", false, nil
-}
-
-// add records doc, stored under key, after checking every index. old is the
-// row doc replaces, or nil for a new row. On a violation nothing changes.
-func (p *memoryUniqueProbe) add(table, key string, doc, old []byte) error {
-	for i := range p.indexes {
-		var err error
-		p.tuples[i], p.has[i], err = appendUniqueTupleKey(p.tuples[i][:0], doc, p.indexes[i])
-		if err != nil {
-			return err
-		}
-		if !p.has[i] {
+		if !ok {
+			dst = append(dst, 0)
 			continue
 		}
-		if holder, taken := p.keys[i][string(p.tuples[i])]; taken && holder != key {
-			return fmt.Errorf("%w: index %q on table %q", ErrUniqueConstraint, p.indexes[i].name, table)
-		}
+		dst = append(dst, maphash.Bytes(probeSeed, tuple)|1)
 	}
-	for i := range p.indexes {
-		if old != nil {
-			var ok bool
-			var err error
-			p.tuple, ok, err = appendUniqueTupleKey(p.tuple[:0], old, p.indexes[i])
-			if err != nil {
-				return err
-			}
-			if ok && p.keys[i][string(p.tuple)] == key {
-				delete(p.keys[i], string(p.tuple))
-			}
-		}
-		if p.has[i] {
-			p.keys[i][string(p.tuples[i])] = key
-		}
-	}
-	return nil
+	return dst, nil
 }

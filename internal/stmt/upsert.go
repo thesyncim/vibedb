@@ -17,7 +17,8 @@ var ErrRowChangedTwice = errors.New("stmt: ON CONFLICT DO UPDATE command cannot 
 // updated row.
 type ConflictAction interface {
 	// Update appends to dst the key and then the document that replace old,
-	// and reports the key's length. excluded is the row that was proposed.
+	// and reports the key's length, or 0 without a key when the row keeps the
+	// one it has. excluded is the row that was proposed.
 	// ok is false when WHERE leaves old as it is.
 	Update(ctx context.Context, dst, old, excluded []byte) (row []byte, key int, ok bool, err error)
 }
@@ -198,6 +199,9 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 	var err error
 	key, doc := rows.New(i)
 	from, found := &u.batch, u.batch.found[i]
+	if found && u.Action == nil {
+		return nil // nothing this statement does frees a unique value
+	}
 	many := rows.Len() > 1
 	if many {
 		if u.tuples, err = u.Table.Tuples(u.tuples[:0], u.Arbiter, key, doc); err != nil {
@@ -233,13 +237,18 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 	u.arena = row
 	mid := start + keyLen
 	key, doc = row[start:mid:mid], row[mid:len(row):len(row)]
+	if keyLen == 0 {
+		key = oldKey
+	}
 	u.to.Update(oldKey, old, key, doc)
 	if many {
-		if u.tuples, err = u.Table.Tuples(u.tuples[:0], u.Arbiter, oldKey, old); err != nil {
-			return err
-		}
-		if u.tuples, err = u.Table.Tuples(u.tuples, u.Arbiter, key, doc); err != nil {
-			return err
+		// The proposed and the old row share the arbiter's value, so u.tuples
+		// already has the old one. A row that keeps its key keeps the primary
+		// key's value too.
+		if keyLen != 0 || u.Arbiter != "" {
+			if u.tuples, err = u.Table.Tuples(u.tuples, u.Arbiter, key, doc); err != nil {
+				return err
+			}
 		}
 		u.changed.add(u.tuples)
 	}

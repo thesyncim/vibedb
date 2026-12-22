@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -140,10 +141,15 @@ func (t *tx) insertSelectStreamable(
 	if insert == nil || meta == nil {
 		return false
 	}
-	if _, err := resolveInsertConflictTarget(statement.SQL(), insert, meta); err != nil {
+	if arbiter, err := conflictArbiter(insert, meta); err != nil ||
+		insert.HasConflictAction() && arbiter == tableaccess.AnyIndex && len(state.uniqueIndexes) != 0 {
+		// The stream arbitrates one index at a time.
 		return false
 	}
 	if insert.OnConflictUpdate != nil {
+		if assignsKey(insert.OnConflictUpdate, meta) {
+			return false
+		}
 		// An update of referenced columns cascades to child rows.
 		t.conn.db.mu.RLock()
 		incoming := t.conn.db.hasReferencingForeignKeysLocked(insert.Table)
@@ -153,6 +159,24 @@ func (t *tx) insertSelectStreamable(
 		}
 	}
 	return prepared.insertSource.statement != nil
+}
+
+// assignsKey reports whether DO UPDATE may give a row another primary key.
+func assignsKey(action *sqlast.InsertConflictUpdate, meta *tableMeta) bool {
+	if isSyntheticRowID(meta.PrimaryKey) {
+		return false
+	}
+	if action.WholeDocument() {
+		return true
+	}
+	return slices.ContainsFunc(action.Assignments, func(set sqlast.UpdateAssignment) bool {
+		for _, pointer := range tablePrimaryKeyPointers(meta) {
+			if columnNameFromPointer(pointer) == set.Column {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // insertSelectPaged reports whether the source pages through the procedure
@@ -213,7 +237,7 @@ func (t *tx) streamInsertSelect(
 		actionMeta: actionMeta,
 		afterRows:  triggers != nil && triggers.afterRows,
 	}
-	if target, err := resolveInsertConflictTarget(statement.SQL(), s.insert, s.meta); err != nil {
+	if target, err := resolveInsertConflictTarget(s.insert, s.meta); err != nil {
 		return 0, err
 	} else if target != nil {
 		if s.arbiter, err = t.newStreamArbiter(state, target); err != nil {

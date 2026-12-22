@@ -52,7 +52,7 @@ func (c *conn) validateSurfaceContext(
 				}
 				return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Insert.Table)
 			}
-			_, err := resolveInsertConflictTarget(source, statement.Insert, t.meta)
+			_, err := resolveInsertConflictTarget(statement.Insert, t.meta)
 			if c.db != nil {
 				c.db.mu.RUnlock()
 			}
@@ -202,47 +202,6 @@ func (c *conn) validateSurfaceContext(
 	}
 	if _, exists := c.db.tables[statement.Table()]; !exists {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
-	}
-	return nil
-}
-
-func validateInsertConflictTarget(source string, insert *sqlast.InsertStmt, meta *tableMeta) error {
-	if insert.ConflictTarget == nil && len(insert.ConflictTargets) == 0 {
-		return nil
-	}
-	if meta == nil {
-		pos := 0
-		if insert.ConflictTarget != nil {
-			pos = insert.ConflictTarget.Pos
-		}
-		return sqlast.NewFeatureNotSupportedError(source, pos,
-			"ON CONFLICT target must match the table's declared primary key; secondary unique-index conflict arbitration is not supported")
-	}
-	targets := insert.ConflictTargets
-	if len(targets) == 0 && insert.ConflictTarget != nil {
-		targets = []*sqlast.PathExpr{insert.ConflictTarget}
-	}
-	pkList := meta.PrimaryKeys
-	if len(pkList) == 0 {
-		pkList = []string{meta.PrimaryKey}
-	}
-	if len(targets) != len(pkList) {
-		return sqlast.NewFeatureNotSupportedError(source, targets[0].Pos,
-			"ON CONFLICT target must match the table's declared primary key; secondary unique-index conflict arbitration is not supported")
-	}
-	for _, tgt := range targets {
-		ptr := string(tgt.AppendPointer(nil))
-		found := false
-		for _, pk := range pkList {
-			if pk == ptr {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return sqlast.NewFeatureNotSupportedError(source, tgt.Pos,
-				"ON CONFLICT target must match the table's declared primary key; secondary unique-index conflict arbitration is not supported")
-		}
 	}
 	return nil
 }
