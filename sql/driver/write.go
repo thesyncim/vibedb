@@ -15,7 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -3416,53 +3416,10 @@ func appendDocumentKey(
 		dst, key = appendSyntheticRowIDKey(dst)
 		return dst, key, nil
 	}
-	value, found, err := primary.GetRaw(document)
-	if err != nil {
-		return dst, "", fmt.Errorf("vibedb: invalid JSON document: %w", err)
-	}
-	if !found {
-		return dst, "", fmt.Errorf("vibedb: primary key path %q is missing", pointer)
-	}
-	if value.IsNull() {
-		return dst, "", fmt.Errorf("vibedb: primary key path %q is null", pointer)
-	}
 	start := len(dst)
-	switch value.Kind() {
-	case jsondoc.String:
-		raw := value.Bytes()
-		size, ok := orderedkey.JSONStringEncodedSize(raw)
-		if !ok {
-			return dst, "", fmt.Errorf(
-				"vibedb: primary key path %q has an invalid JSON string", pointer,
-			)
-		}
-		if size > maxKeyBytes {
-			return dst, "", durable.ErrKeyTooLarge
-		}
-		dst, _ = orderedkey.AppendJSONString(dst, raw, orderedkey.Ascending)
-	case jsondoc.Bool:
-		if maxKeyBytes < 1 {
-			return dst, "", durable.ErrKeyTooLarge
-		}
-		boolean, _ := value.Bool()
-		dst, _ = orderedkey.AppendBool(dst, boolean, orderedkey.Ascending)
-	case jsondoc.Number:
-		number, _ := value.NumberBytes()
-		size, ok := orderedkey.NumberEncodedSize(number)
-		if !ok {
-			return dst, "", fmt.Errorf(
-				"vibedb: primary key path %q is not a valid JSON number", pointer,
-			)
-		}
-		if size > maxKeyBytes {
-			return dst, "", durable.ErrKeyTooLarge
-		}
-		dst, _ = orderedkey.AppendNumber(dst, number, orderedkey.Ascending)
-	default:
-		return dst, "", fmt.Errorf(
-			"vibedb: primary key path %q must hold a JSON string, number, or bool",
-			pointer,
-		)
+	dst, err := rowkey.AppendColumn(dst, document, pointer, primary, maxKeyBytes)
+	if err != nil {
+		return dst, "", err
 	}
 	return dst, byteview.String(dst[start:]), nil
 }
@@ -3507,43 +3464,13 @@ func appendDocumentKeyBudgetedPart(
 		dst, key = appendSyntheticRowIDKey(dst)
 		return dst, key, charge, nil
 	}
-	value, found, err := primary.GetRaw(document)
+	value, err := rowkey.Lookup(document, pointer, primary)
 	if err != nil {
-		return dst, "", 0, fmt.Errorf("vibedb: invalid JSON document: %w", err)
+		return dst, "", 0, err
 	}
-	if !found {
-		return dst, "", 0, fmt.Errorf("vibedb: primary key path %q is missing", pointer)
-	}
-	if value.IsNull() {
-		return dst, "", 0, fmt.Errorf("vibedb: primary key path %q is null", pointer)
-	}
-	encoded := 0
-	switch value.Kind() {
-	case jsondoc.String:
-		raw := value.Bytes()
-		var ok bool
-		encoded, ok = orderedkey.JSONStringEncodedSize(raw)
-		if !ok {
-			return dst, "", 0, fmt.Errorf(
-				"vibedb: primary key path %q has an invalid JSON string", pointer,
-			)
-		}
-	case jsondoc.Bool:
-		encoded = 1
-	case jsondoc.Number:
-		number, _ := value.NumberBytes()
-		var ok bool
-		encoded, ok = orderedkey.NumberEncodedSize(number)
-		if !ok {
-			return dst, "", 0, fmt.Errorf(
-				"vibedb: primary key path %q is not a valid JSON number", pointer,
-			)
-		}
-	default:
-		return dst, "", 0, fmt.Errorf(
-			"vibedb: primary key path %q must hold a JSON string, number, or bool",
-			pointer,
-		)
+	encoded, err := rowkey.Size(value, pointer)
+	if err != nil {
+		return dst, "", 0, err
 	}
 	if encoded > maxKeyBytes {
 		return dst, "", 0, durable.ErrKeyTooLarge
@@ -3556,16 +3483,7 @@ func appendDocumentKeyBudgetedPart(
 		return dst, "", 0, err
 	}
 	start := len(dst)
-	switch value.Kind() {
-	case jsondoc.String:
-		dst, _ = orderedkey.AppendJSONString(dst, value.Bytes(), orderedkey.Ascending)
-	case jsondoc.Bool:
-		boolean, _ := value.Bool()
-		dst, _ = orderedkey.AppendBool(dst, boolean, orderedkey.Ascending)
-	case jsondoc.Number:
-		number, _ := value.NumberBytes()
-		dst, _ = orderedkey.AppendNumber(dst, number, orderedkey.Ascending)
-	}
+	dst = rowkey.AppendValue(dst, value)
 	return dst, byteview.String(dst[start:]), charge, nil
 }
 

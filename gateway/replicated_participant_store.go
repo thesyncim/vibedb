@@ -1739,7 +1739,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 
 		var orderedKey []byte
 		if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 {
-			_, docOrderedKey, _, pkErr := extractDistributedPrimaryTuple(intent.Value, profile.PrimaryKeys)
+			docOrderedKey, _, pkErr := extractDistributedPrimaryKey(intent.Value, profile.PrimaryKeys)
 			if pkErr != nil {
 				return nil, nil, 0, targetMutationBuildMeta{}, pkErr
 			}

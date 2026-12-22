@@ -58,7 +58,11 @@ func TestEngineParityMemoryFileCluster(t *testing.T) {
 	}
 	process := &rf3testfixture.ExternalProcess{
 		Binary: vibedbBinary,
-		Args:   []string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit"},
+		Args: append(
+			[]string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit"},
+			// Extra flags, for example the node disk reserve on a full disk.
+			strings.Fields(os.Getenv("VIBEDB_TEST_CLUSTER_ARGS"))...,
+		),
 	}
 	if err := process.Start(); err != nil {
 		t.Fatal(err)
@@ -99,6 +103,11 @@ type engineParityScenario struct {
 	// known lists statements whose results differ between engines today,
 	// keyed by statement name, with what differs.
 	known map[string]string
+	// postgres pins what PostgreSQL 16 answers, keyed by statement name: a
+	// SQLSTATE, or the rows with cells joined by "," and rows by ";". Every
+	// engine must match it unless the statement is in known, so three
+	// engines sharing a mistake still fail.
+	postgres map[string]string
 }
 
 type engineParityStatement struct {
@@ -155,6 +164,60 @@ var engineParityScenarios = []engineParityScenario{
 		},
 		script: engineParitySavepointScript,
 	},
+	{
+		name: "keys",
+		schema: []string{
+			`CREATE TABLE {p}nums (id NUMERIC PRIMARY KEY, v TEXT)`,
+			`CREATE TABLE {p}pairs (tenant TEXT, id INTEGER, v TEXT, PRIMARY KEY (tenant, id))`,
+		},
+		script: engineParityKeyScript,
+		known: map[string]string{
+			"err-numeric-in-batch": "cluster autocommit reports a repeated key in one statement as XX000",
+			"err-null-key":         "file and cluster refuse a NULL key before the schema check, as XX000 and 22023",
+			"err-missing-key":      "file and cluster refuse a missing key before the schema check, as XX000",
+			"err-pair-null":        "file and cluster refuse a NULL key before the schema check, as XX000 and 22023",
+		},
+		postgres: map[string]string{
+			"err-numeric-spelling":  "23505",
+			"err-negative-zero":     "23505",
+			"err-numeric-in-batch":  "23505",
+			"err-null-key":          "23502",
+			"err-missing-key":       "23502",
+			"numeric-point":         "a",
+			"numeric-order":         "z;a",
+			"err-pair-duplicate":    "23505",
+			"err-pair-null":         "23502",
+			"pair-point":            "y",
+			"pair-order":            "x;w;y;z",
+			"pair-escaped-point":    "esc",
+			"err-pair-escaped-dup":  "23505",
+			"err-pair-batch-atomic": "23505",
+			"pair-count":            "5",
+		},
+	},
+}
+
+// engineParityKeyScript checks primary-key identity and order: numbers by
+// value, not spelling, and composite keys column by column.
+var engineParityKeyScript = []engineParityStatement{
+	{"numeric-seed", `INSERT INTO {p}nums (id, v) VALUES (1.0, 'a'), (0, 'z')`},
+	{"err-numeric-spelling", `INSERT INTO {p}nums (id, v) VALUES (1.00, 'b')`},
+	{"err-negative-zero", `INSERT INTO {p}nums (id, v) VALUES (-0, 'c')`},
+	{"err-numeric-in-batch", `INSERT INTO {p}nums (id, v) VALUES (2, 'd'), (2.0, 'e')`},
+	{"err-null-key", `INSERT INTO {p}nums (id, v) VALUES (NULL, 'f')`},
+	{"err-missing-key", `INSERT INTO {p}nums (v) VALUES ('g')`},
+	{"numeric-point", `SELECT v::text FROM {p}nums WHERE id = 1`},
+	{"numeric-order", `SELECT v::text FROM {p}nums ORDER BY id`},
+	{"pair-seed", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('a', 1, 'x'), ('a', 10, 'y'), ('a', 2, 'w'), ('b', 1, 'z')`},
+	{"err-pair-duplicate", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('b', 1, 'dup')`},
+	{"err-pair-null", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('b', NULL, 'null')`},
+	{"pair-point", `SELECT v::text FROM {p}pairs WHERE tenant = 'a' AND id = 10`},
+	{"pair-order", `SELECT v::text FROM {p}pairs ORDER BY tenant, id`},
+	{"pair-escaped", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('q"\é', 7, 'esc')`},
+	{"pair-escaped-point", `SELECT v::text FROM {p}pairs WHERE tenant = 'q"\é' AND id = 7`},
+	{"err-pair-escaped-dup", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('q"\é', 7, 'again')`},
+	{"err-pair-batch-atomic", `INSERT INTO {p}pairs (tenant, id, v) VALUES ('c', 1, 'new'), ('a', 1, 'dup')`},
+	{"pair-count", `SELECT COUNT(*) FROM {p}pairs`},
 }
 
 var engineParityCoreScript = []engineParityStatement{
@@ -356,6 +419,26 @@ func (r engineParityResult) String() string {
 	return fmt.Sprintf("tag=%q cols=%v oids=%v rows=%v", r.tag, r.columns, r.oids, r.rows)
 }
 
+// outcome renders a result the way a scenario's postgres map spells it.
+func (r engineParityResult) outcome() string {
+	if r.sqlstate != "" {
+		return r.sqlstate
+	}
+	rows := make([]string, len(r.rows))
+	for i, row := range r.rows {
+		cells := make([]string, len(row))
+		for j, cell := range row {
+			// Cells are kept quoted to tell NULL from the text "NULL".
+			if text, err := strconv.Unquote(cell); err == nil {
+				cell = text
+			}
+			cells[j] = cell
+		}
+		rows[i] = strings.Join(cells, ",")
+	}
+	return strings.Join(rows, ";")
+}
+
 func (r engineParityResult) equal(o engineParityResult) bool {
 	if r.sqlstate != o.sqlstate || r.tag != o.tag || len(r.rows) != len(o.rows) ||
 		strings.Join(r.columns, "\x00") != strings.Join(o.columns, "\x00") ||
@@ -423,6 +506,13 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 			}
 		}
 		_, known := scenario.known[statement.name]
+		if want, pinned := scenario.postgres[statement.name]; pinned && !known {
+			for i, engine := range engines {
+				if got := results[i].outcome(); got != want {
+					t.Errorf("%s: %s answers %q, PostgreSQL %q\n  sql: %s\n  %s", statement.name, engine.name, got, want, sqlText, results[i])
+				}
+			}
+		}
 		switch {
 		case !same && !known:
 			var b strings.Builder
@@ -433,6 +523,11 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 			diverged = append(diverged, b.String())
 		case same && known:
 			converged = append(converged, statement.name)
+		}
+	}
+	for name := range scenario.postgres {
+		if !engineParityHasStatement(scenario.script, name) {
+			t.Errorf("PostgreSQL outcome for %q, which is not in the script", name)
 		}
 	}
 	for name := range scenario.known {

@@ -827,11 +827,15 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 				for i, pos := range perm {
 					pkScalars[i] = tup[pos]
 				}
-				groupID, _, routeErr := s.routeTableTuple(snap, fk.RefTable, pkScalars)
+				orderedKey, ok := appendReplicatedSQLTupleKey(nil, pkScalars)
+				if !ok {
+					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", sqldriver.ErrForeignKeyViolation, fk.Name, table)
+				}
+				groupID, _, routeErr := s.routeTableKey(snap, fk.RefTable, orderedKey)
 				if routeErr != nil {
 					return fmt.Errorf("%w: referenced table %q: %v", sqldriver.ErrForeignKeyViolation, fk.RefTable, routeErr)
 				}
-				key, _, keyErr := encodeTableDistributedKey(fk.RefTable, pkScalars, nil)
+				key, _, keyErr := encodeTableDistributedKey(fk.RefTable, orderedKey)
 				if keyErr != nil {
 					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", sqldriver.ErrForeignKeyViolation, fk.Name, table)
 				}
@@ -1578,7 +1582,7 @@ func (s *DistributedTxSession) finishCascadedUpdates(ctx context.Context, snap *
 				return err
 			}
 		}
-		_, _, newPK, err := extractDistributedPrimaryTuple(doc, pk)
+		_, newPK, err := extractDistributedPrimaryKey(doc, pk)
 		if err != nil {
 			return err
 		}

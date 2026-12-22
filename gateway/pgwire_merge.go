@@ -1065,11 +1065,11 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 				})
 			}
 		case mergeRowInsert:
-			groupID, _, routeErr := s.routeTableTuple(snap, table, act.pkScalars)
+			groupID, _, routeErr := s.routeTableKey(snap, table, act.pkOrderedKey)
 			if routeErr != nil {
 				return mergeExecStats{}, nil, routeErr
 			}
-			key, _, keyErr := encodeTableDistributedKey(table, act.pkScalars, act.pkOrderedKey)
+			key, _, keyErr := encodeTableDistributedKey(table, act.pkOrderedKey)
 			if keyErr != nil {
 				return mergeExecStats{}, nil, keyErr
 			}
@@ -1202,7 +1202,7 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 		if len(row) != 1 || row[0].Null {
 			return mergeExecStats{}, ErrMalformedRequest
 		}
-		_, _, pkKey, pkErr := extractDistributedPrimaryTuple(row[0].Bytes, pkPointers)
+		_, pkKey, pkErr := extractDistributedPrimaryKey(row[0].Bytes, pkPointers)
 		if pkErr != nil {
 			return mergeExecStats{}, pkErr
 		}
@@ -1259,8 +1259,12 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	for _, act := range eval.actions {
 		switch act.op {
 		case mergeRowDelete:
-			pkParams := make([]shardservice.Param, len(act.pkScalars))
-			for i, sc := range act.pkScalars {
+			pkScalars, err := decodePrimaryKeyScalars(act.pkOrderedKey)
+			if err != nil {
+				return mergeExecStats{}, err
+			}
+			pkParams := make([]shardservice.Param, len(pkScalars))
+			for i, sc := range pkScalars {
 				p, ok := scalarToShardParam(sc)
 				if !ok {
 					return mergeExecStats{}, ErrMalformedRequest
@@ -1273,9 +1277,13 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 				Class:  ClassBatch,
 			})
 		case mergeRowUpdate:
-			params := make([]shardservice.Param, 1+len(act.pkScalars))
+			pkScalars, err := decodePrimaryKeyScalars(act.pkOrderedKey)
+			if err != nil {
+				return mergeExecStats{}, err
+			}
+			params := make([]shardservice.Param, 1+len(pkScalars))
 			params[0] = shardservice.DocumentBytesParam(act.newDoc)
-			for i, sc := range act.pkScalars {
+			for i, sc := range pkScalars {
 				p, ok := scalarToShardParam(sc)
 				if !ok {
 					return mergeExecStats{}, ErrMalformedRequest
@@ -1660,7 +1668,6 @@ type mergeRowAction struct {
 	groupID      uint64
 	key          []byte
 	pk           string
-	pkScalars    []distribution.Scalar
 	pkOrderedKey []byte
 	oldDoc       []byte
 	newDoc       []byte
@@ -1711,14 +1718,11 @@ func evaluateClusterMerge(
 		if _, err := targetCol.Put(strconv.Itoa(i), row.doc); err != nil {
 			return nil, err
 		}
-		pkScalars, _, _, pkErr := extractDistributedPrimaryTuple(row.doc, pkPointers)
+		_, pkKey, pkErr := extractDistributedPrimaryKey(row.doc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		canonPK, kErr := canonicalScalarTupleKey(pkScalars)
-		if kErr != nil {
-			return nil, kErr
-		}
+		canonPK := pkKey[1:]
 		targetByPK[canonPK] = row
 		liveDocsByPK[canonPK] = row.doc
 	}
@@ -1756,14 +1760,11 @@ func evaluateClusterMerge(
 		var matchedTargets []matchedTarget
 		for cur.Next() {
 			raw := cur.Cell(0).JSON()
-			pkScalars, _, pkKey, pkErr := extractDistributedPrimaryTuple(raw, pkPointers)
+			_, pkKey, pkErr := extractDistributedPrimaryKey(raw, pkPointers)
 			if pkErr != nil {
 				return nil, pkErr
 			}
-			canonPK, kErr := canonicalScalarTupleKey(pkScalars)
-			if kErr != nil {
-				return nil, kErr
-			}
+			canonPK := pkKey[1:]
 			row, found := targetByPK[canonPK]
 			if !found {
 				cp := make([]byte, len(raw))
@@ -1821,7 +1822,7 @@ func evaluateClusterMerge(
 							return nil, driver.ErrMergeCardinality
 						}
 						affectedTargetKeys[targetCanonPK] = struct{}{}
-						pkScalars, pkOrderedKey, _, pkErr := extractDistributedPrimaryTuple(targetRow.doc, pkPointers)
+						pkOrderedKey, _, pkErr := extractDistributedPrimaryKey(targetRow.doc, pkPointers)
 						if pkErr != nil {
 							return nil, pkErr
 						}
@@ -1836,7 +1837,6 @@ func evaluateClusterMerge(
 							groupID:      targetRow.groupID,
 							key:          targetRow.key,
 							pk:           targetRow.pk,
-							pkScalars:    pkScalars,
 							pkOrderedKey: pkOrderedKey,
 							oldDoc:       targetRow.doc,
 						})
@@ -1883,14 +1883,11 @@ func evaluateClusterMerge(
 								return nil, err
 							}
 						}
-						newScalars, newOrderedKey, _, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
+						newOrderedKey, _, pkErr := extractDistributedPrimaryKey(newDoc, pkPointers)
 						if pkErr != nil {
 							return nil, pkErr
 						}
-						newCanonPK, kErr := canonicalScalarTupleKey(newScalars)
-						if kErr != nil {
-							return nil, kErr
-						}
+						newCanonPK := byteview.String(newOrderedKey)
 						if newCanonPK != targetCanonPK {
 							return nil, driver.ErrUpdatePrimaryKey
 						}
@@ -1900,7 +1897,6 @@ func evaluateClusterMerge(
 							groupID:      targetRow.groupID,
 							key:          targetRow.key,
 							pk:           targetRow.pk,
-							pkScalars:    newScalars,
 							pkOrderedKey: newOrderedKey,
 							oldDoc:       targetRow.doc,
 							newDoc:       newDoc,
@@ -1983,14 +1979,11 @@ func evaluateClusterMerge(
 						return nil, err
 					}
 				}
-				pkScalars, pkOrderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
+				pkOrderedKey, pkKey, pkErr := extractDistributedPrimaryKey(doc, pkPointers)
 				if pkErr != nil {
 					return nil, pkErr
 				}
-				canonPK, kErr := canonicalScalarTupleKey(pkScalars)
-				if kErr != nil {
-					return nil, kErr
-				}
+				canonPK := pkKey[1:]
 				if _, exists := liveDocsByPK[canonPK]; exists {
 					return nil, driver.ErrDuplicatePrimaryKey
 				}
@@ -1998,7 +1991,6 @@ func evaluateClusterMerge(
 				out.actions = append(out.actions, mergeRowAction{
 					op:           mergeRowInsert,
 					pk:           pkKey,
-					pkScalars:    pkScalars,
 					pkOrderedKey: pkOrderedKey,
 					newDoc:       doc,
 				})

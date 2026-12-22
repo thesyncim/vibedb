@@ -12,9 +12,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // distributedGlobalIndexKeyPrefix namespaces global index entries inside
@@ -147,68 +148,48 @@ func routeGlobalIndexDocumentNullable(
 // decodeGlobalIndexLocatorPrimaryKeys extracts the base table primary-key
 // scalars, canonical orderedkey (for composite keys), and distributed map key
 // from a stored global index locator array (e.g. `[1]`, `["k1"]`, or `["a", 2]`).
+// decodeGlobalIndexLocatorPrimaryKeys reads a row's primary key out of a
+// global index locator, a JSON array, through the same column encoder the
+// row's own key comes from.
 func decodeGlobalIndexLocatorPrimaryKeys(
 	program GlobalIndexProgram,
 	locatorValue []byte,
-) ([]distribution.Scalar, []byte, string, error) {
+) ([]byte, string, error) {
 	if len(locatorValue) == 0 {
-		return nil, nil, "", fmt.Errorf("%w: empty global index locator", ErrGlobalIndexDocument)
+		return nil, "", fmt.Errorf("%w: empty global index locator", ErrGlobalIndexDocument)
 	}
 	needed, err := vibejson.RequiredIndexEntries(locatorValue)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("%w: invalid locator JSON: %v", ErrGlobalIndexDocument, err)
+		return nil, "", fmt.Errorf("%w: invalid locator JSON: %v", ErrGlobalIndexDocument, err)
 	}
 	entries := make([]vibejson.IndexEntry, needed)
 	idx, err := vibejson.BuildIndex(locatorValue, entries)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("%w: invalid locator JSON: %v", ErrGlobalIndexDocument, err)
+		return nil, "", fmt.Errorf("%w: invalid locator JSON: %v", ErrGlobalIndexDocument, err)
 	}
 	root := idx.Root()
 	length, ok := root.ArrayLen()
 	if !ok || program.primaryCount == 0 {
-		return nil, nil, "", fmt.Errorf("%w: locator missing primary key slots", ErrGlobalIndexDocument)
+		return nil, "", fmt.Errorf("%w: locator missing primary key slots", ErrGlobalIndexDocument)
 	}
-	count := int(program.primaryCount)
-	scalars := make([]distribution.Scalar, count)
-	for i := 0; i < count; i++ {
+	key := []byte{0}
+	for i := 0; i < int(program.primaryCount); i++ {
 		ord := int(program.primaryOrdinals[i])
 		if ord >= length {
-			return nil, nil, "", fmt.Errorf("%w: locator missing primary key slot %d", ErrGlobalIndexDocument, ord)
+			return nil, "", fmt.Errorf("%w: locator missing primary key slot %d", ErrGlobalIndexDocument, ord)
 		}
 		node, _ := root.Index(ord)
 		val := node.Raw()
-		switch val.Kind() {
-		case jsondoc.String:
-			var s string
-			if text, ok := val.StringBytes(); ok {
-				s = string(text)
-			} else {
-				decoded, ok, decErr := val.AppendText(nil)
-				if decErr != nil || !ok {
-					return nil, nil, "", fmt.Errorf("%w: invalid string locator primary key", ErrGlobalIndexDocument)
-				}
-				s = string(decoded)
-			}
-			scalars[i] = distribution.NewString(s)
-		case jsondoc.Number:
-			raw, ok := val.NumberText()
-			if !ok {
-				return nil, nil, "", fmt.Errorf("%w: invalid numeric locator primary key", ErrGlobalIndexDocument)
-			}
-			scalar, numErr := distribution.NewNumber(raw)
-			if numErr != nil {
-				return nil, nil, "", numErr
-			}
-			scalars[i] = scalar
-		default:
-			return nil, nil, "", fmt.Errorf("%w: unsupported locator primary key type %v", ErrGlobalIndexDocument, val.Kind())
+		if val.IsNull() {
+			return nil, "", fmt.Errorf("%w: null locator primary key", ErrGlobalIndexDocument)
 		}
+		if _, err := rowkey.Size(val, "locator"); err != nil {
+			return nil, "", fmt.Errorf("%w: %v", ErrGlobalIndexDocument, err)
+		}
+		key = rowkey.AppendValue(key, val)
 	}
-	orderedKey, keyErr := encodeOrderedTupleKey(scalars)
-	if keyErr != nil {
-		return nil, nil, "", keyErr
-	}
-	return scalars, orderedKey, "\x00" + string(orderedKey), nil
+	pk := string(key)
+	return byteview.Bytes(pk[1:]), pk, nil
 }
 
 func globalIndexLocatorsEqualJSON(a, b []byte) bool {
@@ -229,27 +210,27 @@ func (s *DistributedTxSession) findUniqueGlobalIndexConflict(
 	program GlobalIndexProgram,
 	candidateDoc []byte,
 	ws *GlobalIndexWorkspace,
-) (existingPKs []distribution.Scalar, existingOrderedKey []byte, existingPKStr string, conflict bool, err error) {
+) (existingOrderedKey []byte, existingPKStr string, conflict bool, err error) {
 	if program.metadata.Flags&IndexUnique == 0 {
-		return nil, nil, "", false, nil
+		return nil, "", false, nil
 	}
 	entryKey, _, idxGroupID, hasKey, err := routeGlobalIndexDocumentNullable(program, candidateDoc, ws)
 	if err != nil || !hasKey {
-		return nil, nil, "", false, err
+		return nil, "", false, err
 	}
 	gidxKey := EncodeDistributedGlobalIndexKey(table, program.metadata.Name, entryKey)
 	existingLoc, found, rErr := s.txn.Read(ctx, idxGroupID, gidxKey)
 	if rErr != nil {
-		return nil, nil, "", false, wrapDistributedTxError(rErr)
+		return nil, "", false, wrapDistributedTxError(rErr)
 	}
 	if !found {
-		return nil, nil, "", false, nil
+		return nil, "", false, nil
 	}
-	pkScalars, orderedKey, pkStr, decErr := decodeGlobalIndexLocatorPrimaryKeys(program, existingLoc)
+	orderedKey, pkStr, decErr := decodeGlobalIndexLocatorPrimaryKeys(program, existingLoc)
 	if decErr != nil {
-		return nil, nil, "", false, decErr
+		return nil, "", false, decErr
 	}
-	return pkScalars, orderedKey, pkStr, true, nil
+	return orderedKey, pkStr, true, nil
 }
 
 func (s *DistributedTxSession) anyUniqueGlobalIndexConflict(
@@ -263,7 +244,7 @@ func (s *DistributedTxSession) anyUniqueGlobalIndexConflict(
 		if programs[i].metadata.Flags&IndexUnique == 0 {
 			continue
 		}
-		_, _, _, conflict, err := s.findUniqueGlobalIndexConflict(ctx, table, programs[i], candidateDoc, ws)
+		_, _, conflict, err := s.findUniqueGlobalIndexConflict(ctx, table, programs[i], candidateDoc, ws)
 		if err != nil {
 			return false, err
 		}
