@@ -280,7 +280,7 @@ func (d *database) createViewLocked(
 		if t, exists := d.tables[name]; exists {
 			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, t)
 		}
-		_, replacing := d.catalog.Views[name]
+		oldMeta, replacing := d.catalog.Views[name]
 		if !replacing {
 			if err := checkCatalogViewCount(len(d.catalog.Views) + 1); err != nil {
 				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
@@ -297,7 +297,7 @@ func (d *database) createViewLocked(
 		var updatedDependents map[string]*viewMeta
 		if replacing {
 			updatedDependents, err = d.revalidateDependentViewsLocked(ctx, cancel, name, meta)
-			if err != nil {
+			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
 				return nil, err
 			}
 		}
@@ -538,6 +538,74 @@ func (d *database) dropViewLocked(
 	}
 	d.advanceLayoutEpochLocked()
 	return result{}, nil
+}
+
+// CheckViewReplaceColumns enforces PostgreSQL's CREATE OR REPLACE VIEW column
+// rule: existing output columns may not be dropped or renamed, though new
+// columns may be appended at the end (SQLSTATE 42P16).
+func CheckViewReplaceColumns(viewName string, oldOutputs, newOutputs []string) error {
+	if len(newOutputs) < len(oldOutputs) {
+		return fmt.Errorf("%w: cannot drop columns from view %q", ErrInvalidTableDefinition, viewName)
+	}
+	for i, name := range oldOutputs {
+		if newOutputs[i] != name {
+			return fmt.Errorf("%w: cannot change name of view column %q to %q", ErrInvalidTableDefinition, name, newOutputs[i])
+		}
+	}
+	return nil
+}
+
+func validateReplaceViewColumns(viewName string, oldOutputs, newOutputs []string, depErr error) error {
+	colErr := CheckViewReplaceColumns(viewName, oldOutputs, newOutputs)
+	if colErr != nil && depErr != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidTableDefinition, depErr.Error())
+	}
+	if colErr != nil {
+		return colErr
+	}
+	return depErr
+}
+
+// dependentViews returns all ordinary views that transitively depend on root.
+func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []string {
+	var out []string
+	var seen map[string]bool
+	for candidate, meta := range views {
+		if candidate == root || meta == nil {
+			continue
+		}
+		deps := meta.TableDependencies
+		if rootIsView {
+			deps = meta.ViewDependencies
+		}
+		for _, dep := range deps {
+			if dep == root {
+				if seen == nil {
+					seen = make(map[string]bool)
+				}
+				seen[candidate] = true
+				out = append(out, candidate)
+				break
+			}
+		}
+	}
+	for head := 0; head < len(out); head++ {
+		cur := out[head]
+		for candidate, meta := range views {
+			if candidate == root || seen[candidate] || meta == nil {
+				continue
+			}
+			for _, dep := range meta.ViewDependencies {
+				if dep == cur {
+					seen[candidate] = true
+					out = append(out, candidate)
+					break
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (d *database) firstDependentViewLocked(name string, view bool) string {

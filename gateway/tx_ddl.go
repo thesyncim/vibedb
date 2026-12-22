@@ -959,6 +959,26 @@ func (s *postgresSession) stageClusterDropTable(
 	if err := work.checkReferencedTable(name, true); err != nil {
 		return driver.Result{}, err
 	}
+	if drop.Cascade {
+		deps, mat := dependentOrdinaryViewsInMap(work.shadowViews, name)
+		if mat != "" {
+			return driver.Result{}, fmt.Errorf("%w: table %q is required by materialized view %q; DROP dependent views first", driver.ErrDependentObjects, name, mat)
+		}
+		if len(deps) != 0 {
+			for _, dep := range deps {
+				delete(work.shadowViews, dep)
+				delete(work.createdViews, dep)
+				work.droppedViews[dep] = true
+			}
+			work.viewsTouched = true
+		}
+	} else if dep, isMat := firstDependentViewInMap(work.shadowViews, name); dep != "" {
+		kind := "view"
+		if isMat {
+			kind = "materialized view"
+		}
+		return driver.Result{}, fmt.Errorf("%w: table %q is required by %s %q; DROP dependent views first", driver.ErrDependentObjects, name, kind, dep)
+	}
 	delete(work.shadowTables, name)
 	delete(work.shadowTableDecls, name)
 	delete(work.shadowConstraints, name)
@@ -1656,10 +1676,19 @@ func (s *postgresSession) stageClusterCreateView(
 	if cv.QuerySQL == "" {
 		return driver.Result{}, ErrMalformedRequest
 	}
+	newOutputs := selectOutputNames(cv.QuerySQL, cv.Columns)
+	if prev, exists := work.shadowViews[name]; exists && cv.OrReplace && !prev.Materialized {
+		if oldOutputs := viewOutputNames(prev); len(oldOutputs) != 0 && len(newOutputs) != 0 {
+			if err := driver.CheckViewReplaceColumns(name, oldOutputs, newOutputs); err != nil {
+				return driver.Result{}, err
+			}
+		}
+	}
 	work.shadowViews[name] = driver.ViewInfo{
 		Name:    name,
 		Query:   cv.QuerySQL,
 		Columns: slices.Clone(cv.Columns),
+		Outputs: slices.Clone(newOutputs),
 	}
 	work.viewsTouched = true
 	work.createdViews[name] = true
@@ -1696,6 +1725,13 @@ func (s *postgresSession) stageClusterDropView(
 			return driver.Result{}, nil
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrViewNotFound, name)
+	}
+	if dep, isMat := firstDependentViewInMap(work.shadowViews, name); dep != "" {
+		kind := "view"
+		if isMat {
+			kind = "materialized view"
+		}
+		return driver.Result{}, fmt.Errorf("%w: view %q is required by %s %q; DROP dependent views first", driver.ErrDependentObjects, name, kind, dep)
 	}
 	delete(work.shadowViews, name)
 	work.viewsTouched = true
