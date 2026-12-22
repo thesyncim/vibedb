@@ -117,20 +117,3 @@ func (r *DurableReader) flush() error {
 	}
 	return r.sink(&r.batch)
 }
-
-// DurableWriter writes a durable table directly; each call publishes one
-// row. Use a LocalTxn to publish many rows as one atomic batch.
-type DurableWriter struct{ table *durable.Table }
-
-// NewDurableWriter writes table.
-func NewDurableWriter(table *durable.Table) *DurableWriter { return &DurableWriter{table: table} }
-
-func (w *DurableWriter) Put(_ context.Context, key, doc []byte) error {
-	_, err := w.table.Put(key, doc)
-	return err
-}
-
-func (w *DurableWriter) Delete(_ context.Context, key []byte) error {
-	_, err := w.table.Delete(key)
-	return err
-}

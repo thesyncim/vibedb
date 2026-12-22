@@ -128,23 +128,6 @@ func (r *HeapReader) flush() error {
 	return r.sink(&r.batch)
 }
 
-// HeapWriter writes an in-memory store table directly. Each call publishes
-// immediately; use a LocalTxn for atomic multi-row work.
-type HeapWriter struct{ table *store.Table }
-
-// NewHeapWriter writes table.
-func NewHeapWriter(table *store.Table) *HeapWriter { return &HeapWriter{table: table} }
-
-func (w *HeapWriter) Put(_ context.Context, key, doc []byte) error {
-	_, err := w.table.Put(string(key), doc)
-	return err
-}
-
-func (w *HeapWriter) Delete(_ context.Context, key []byte) error {
-	_, err := w.table.Delete(byteview.String(key))
-	return err
-}
-
 // visitChunk lends a chunk's live rows: the chunk loop resolves each key
 // and document view directly, with no per-row callback.
 func (r *HeapReader) visitChunk(_ uint32, chunk *store.Chunk) bool {

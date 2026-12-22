@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -39,7 +40,7 @@ type clusterTable struct {
 	rowArena []byte
 	rowEnds  []int
 	slots    []int // request index -> group slot
-	nextPut  int   // the Get row the next Put is expected to store
+	nextPut  int   // the Get row the next put is expected to store
 	groups   []clusterGetGroup
 	getCtx   context.Context
 	readSlot func(int) // t.readGroup, bound once so fan-out never allocates
@@ -52,6 +53,13 @@ type clusterTable struct {
 	scanShard  int       // t.shards slot of the batch the sink holds
 	fetchSlot  func(int) // t.fetchShard, bound once
 	readsClock bool      // rows carry their statement's times
+
+	// Write state. Apply keeps the table's global indexes.
+	session      *DistributedTxSession
+	name         string
+	indexes      []GlobalIndexProgram
+	indexScratch GlobalIndexWorkspace
+	claims       tableaccess.Claims
 }
 
 // clusterGetGroup is one shard's share of a Get.
@@ -77,24 +85,35 @@ var (
 	_ tableaccess.Writer = (*clusterTable)(nil)
 )
 
-func newClusterTable(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table string) (*clusterTable, error) {
-	t := &clusterTable{}
-	t.readSlot = t.readGroup
-	t.fetchSlot = t.fetchShard
-	if err := t.reset(txn, snap, table); err != nil {
+// newClusterTable opens table in session's transaction.
+func newClusterTable(session *DistributedTxSession, snap *Snapshot, table string) (*clusterTable, error) {
+	indexes, err := compileTableGlobalIndexes(snap, table)
+	if err != nil {
+		return nil, err
+	}
+	t := allocClusterTable()
+	if err := t.reset(session, snap, table, indexes); err != nil {
 		return nil, err
 	}
 	return t, nil
 }
 
+func allocClusterTable() *clusterTable {
+	t := new(clusterTable)
+	t.readSlot = t.readGroup
+	t.fetchSlot = t.fetchShard
+	return t
+}
+
 // reset points t at another transaction or catalog generation and keeps
-// its buffers.
-func (t *clusterTable) reset(txn *distributedtxn.InteractiveTxn, snap *Snapshot, table string) error {
+// its buffers. indexes are the table's compiled global indexes.
+func (t *clusterTable) reset(session *DistributedTxSession, snap *Snapshot, table string, indexes []GlobalIndexProgram) error {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return tableaccess.ErrUnknownTable
 	}
-	t.txn, t.readsClock = txn, snap.TableReadsClock(table)
+	t.txn, t.readsClock = session.txn, snap.TableReadsClock(table)
+	t.session, t.name, t.indexes = session, table, indexes
 	t.prefix = append(append(t.prefix[:0], table...), 0, 0)
 	t.arity, t.bits, t.manifest = spec.Arity, spec.EffectiveBucketBits(), manifest
 	t.distribution = placement.Distribution
@@ -107,6 +126,11 @@ func (t *clusterTable) reset(txn *distributedtxn.InteractiveTxn, snap *Snapshot,
 // maxBytes, so a pooled table holds only small scratch.
 func (t *clusterTable) release(maxBytes int) {
 	t.txn, t.manifest = nil, nil
+	if len(t.indexes) != 0 {
+		t.indexScratch = GlobalIndexWorkspace{}
+	}
+	t.session, t.name, t.indexes = nil, "", nil
+	t.claims.Release(maxBytes)
 	clear(t.routed)
 	clear(t.shards)
 	t.routed, t.shards = t.routed[:0], t.shards[:0]
@@ -431,9 +455,7 @@ func (s *DistributedTxSession) scanTable(
 // scanTablePool holds scanTable's page buffers between statements: a scan
 // holds a page per shard, which is too much to grow anew for each one.
 var scanTablePool = sync.Pool{New: func() any {
-	t := new(clusterTable)
-	t.fetchSlot = t.fetchShard
-	return t
+	return allocClusterTable()
 }}
 
 func stopped(err error) error {
@@ -443,10 +465,63 @@ func stopped(err error) error {
 	return err
 }
 
-// Put stages one row. An INSERT stores the keys it just looked up, in the
-// same order, so Put first tries the row after the last one it stored and
+// Apply stages the changes. Every new key is read in one parallel round trip
+// before the first write.
+func (t *clusterTable) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
+	if err := t.claims.Read(ctx, t, c); err != nil {
+		return 0, err
+	}
+	for i := range c.Len() {
+		if !t.claims.Take(c, i) {
+			return i, tableaccess.ErrKeyExists
+		}
+		if err := t.apply(ctx, c, i); err != nil {
+			return i, err
+		}
+	}
+	return c.Len(), nil
+}
+
+// apply stages one change and the index entries it moves. Old entries go
+// first, so a row never collides with itself.
+func (t *clusterTable) apply(ctx context.Context, c *tableaccess.Changes, i int) error {
+	kind := c.Kind(i)
+	oldKey, old := c.Old(i)
+	key, doc := c.New(i)
+	if len(t.indexes) != 0 {
+		var err error
+		switch kind {
+		case tableaccess.Insert:
+			err = t.session.stageGlobalIndexInsert(ctx, t.name, t.indexes, doc, &t.indexScratch)
+		case tableaccess.Delete:
+			err = t.session.stageGlobalIndexDelete(ctx, t.name, t.indexes, old, &t.indexScratch)
+		default:
+			moved := globalIndexUpdates{table: t.name, programs: t.indexes}
+			if err = moved.release(ctx, t.session, old, doc); err == nil {
+				err = moved.claim(ctx, t.session)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if kind == tableaccess.Delete || c.Moves(i) {
+		if err := t.remove(ctx, oldKey); err != nil || kind == tableaccess.Delete {
+			return err
+		}
+	}
+	return t.put(ctx, key, doc)
+}
+
+// Touched is not implemented yet.
+func (t *clusterTable) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
+	return tableaccess.ErrUnsupported
+}
+
+// put stages one row. An INSERT stores the keys it just looked up, in the
+// same order, so put first tries the row after the last one it stored and
 // reuses the shard and stored key Get worked out.
-func (t *clusterTable) Put(ctx context.Context, key, doc []byte) error {
+func (t *clusterTable) put(ctx context.Context, key, doc []byte) error {
 	group, stored, err := t.locate(key)
 	if err != nil {
 		return err
@@ -457,7 +532,7 @@ func (t *clusterTable) Put(ctx context.Context, key, doc []byte) error {
 	return wrapDistributedTxError(t.txn.Put(ctx, group, stored, doc))
 }
 
-// locate returns the shard and stored key a Put of key goes to.
+// locate returns the shard and stored key a put of key goes to.
 func (t *clusterTable) locate(key []byte) (uint64, []byte, error) {
 	if i := t.nextPut; i < len(t.rowEnds) {
 		start := 0
@@ -477,7 +552,7 @@ func (t *clusterTable) locate(key []byte) (uint64, []byte, error) {
 	return group, t.rowKey(key), nil
 }
 
-func (t *clusterTable) Delete(ctx context.Context, key []byte) error {
+func (t *clusterTable) remove(ctx context.Context, key []byte) error {
 	group, err := t.route(key)
 	if err != nil {
 		return err
@@ -493,6 +568,7 @@ type clusterTxn struct {
 	snap    *Snapshot
 	tables  []*clusterTable
 	names   []string
+	marks   uint64
 	done    bool
 }
 
@@ -512,7 +588,7 @@ func (x *clusterTxn) open(table string) (*clusterTable, error) {
 			return x.tables[i], nil
 		}
 	}
-	t, err := newClusterTable(x.session.txn, x.snap, table)
+	t, err := newClusterTable(x.session, x.snap, table)
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +604,26 @@ func (x *clusterTxn) Writer(table string) (tableaccess.Writer, error) {
 		return nil, tableaccess.ErrReadOnly
 	}
 	return x.open(table)
+}
+
+// markName names mark n's savepoint. No SQL savepoint can have such a name.
+func markName(n uint64) string { return "\x00mark" + strconv.FormatUint(n, 10) }
+
+func (x *clusterTxn) Mark(ctx context.Context) (tableaccess.Mark, error) {
+	if x.done {
+		return tableaccess.Mark{}, tableaccess.ErrTxnDone
+	}
+	x.marks++
+	mark := tableaccess.Mark{At: x.marks}
+	return mark, wrapDistributedTxError(x.session.txn.Savepoint(ctx, markName(mark.At)))
+}
+
+func (x *clusterTxn) RollbackTo(ctx context.Context, mark tableaccess.Mark) error {
+	return wrapDistributedTxError(x.session.txn.RollbackTo(ctx, markName(mark.At)))
+}
+
+func (x *clusterTxn) Release(ctx context.Context, mark tableaccess.Mark) error {
+	return wrapDistributedTxError(x.session.txn.ReleaseSavepoint(ctx, markName(mark.At)))
 }
 
 func (x *clusterTxn) Commit(ctx context.Context) error {

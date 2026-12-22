@@ -6,7 +6,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/stmt"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
@@ -24,24 +24,18 @@ type distributedInsertBuffer struct {
 	layout   query.InsertFlatLayout
 	doc, key []byte // document and key arenas
 	docs     [][]byte
-	keys     [][]byte
 	ends     []int
 	tape     []vibejson.IndexEntry
-	insert   stmt.Insert
+	changes  tableaccess.Changes
 	table    *clusterTable
-	index    globalIndexInsert
 }
 
 var insertBuffers = sync.Pool{New: func() any { return new(distributedInsertBuffer) }}
 
 func (b *distributedInsertBuffer) release() {
 	clear(b.docs)
-	clear(b.keys)
-	b.docs, b.keys = b.docs[:0], b.keys[:0]
-	if b.index.session != nil {
-		b.index = globalIndexInsert{}
-	}
-	b.insert.Release(maxPooledInsertBytes)
+	b.docs = b.docs[:0]
+	b.changes.Reset()
 	if b.table != nil {
 		b.table.release(maxPooledInsertBytes)
 	}
@@ -49,21 +43,9 @@ func (b *distributedInsertBuffer) release() {
 		b.tape = nil
 	}
 	if cap(b.doc) <= maxPooledInsertBytes && cap(b.key) <= maxPooledInsertBytes &&
-		24*max(cap(b.docs), cap(b.keys)) <= maxPooledInsertBytes {
+		24*cap(b.docs) <= maxPooledInsertBytes {
 		insertBuffers.Put(b)
 	}
-}
-
-// globalIndexInsert claims a new row's global index entries.
-type globalIndexInsert struct {
-	session  *DistributedTxSession
-	table    string
-	programs []GlobalIndexProgram
-	ws       GlobalIndexWorkspace
-}
-
-func (h *globalIndexInsert) BeforeInsert(ctx context.Context, doc []byte) error {
-	return h.session.stageGlobalIndexInsert(ctx, h.table, h.programs, doc, &h.ws)
 }
 
 // insertPreparedRows stores docs under their primary keys through the table
@@ -88,27 +70,20 @@ func (s *DistributedTxSession) insertPreparedRows(
 		}
 		b.ends = append(b.ends, len(b.key))
 	}
-	b.keys = b.keys[:0]
+	b.changes.Reset()
 	start := 0
-	for _, end := range b.ends {
-		b.keys = append(b.keys, b.key[start:end:end])
+	for i, end := range b.ends {
+		b.changes.Insert(b.key[start:end:end], docs[i])
 		start = end
 	}
 	if b.table == nil {
-		b.table, err = newClusterTable(s.txn, snap, table)
-	} else {
-		err = b.table.reset(s.txn, snap, table)
+		b.table = allocClusterTable()
 	}
-	if err != nil {
+	if err := b.table.reset(s, snap, table, programs); err != nil {
 		return err
 	}
-	var hook stmt.InsertHook
-	if len(programs) != 0 {
-		b.index.session, b.index.table, b.index.programs = s, table, programs
-		hook = &b.index
-	}
-	if err := b.insert.Run(ctx, b.table, b.table, b.keys, docs, hook); err != nil {
-		if err == stmt.ErrDuplicateKey {
+	if _, err := b.table.Apply(ctx, &b.changes); err != nil {
+		if err == tableaccess.ErrKeyExists {
 			return driver.ErrDuplicatePrimaryKey
 		}
 		return err
