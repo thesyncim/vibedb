@@ -22,6 +22,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rebalanceexec"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -58,6 +59,8 @@ type SemanticTransport = gateway.ReplicatedRoundTripper
 type Config struct {
 	AbortLookup func(ReceiptOpener, serviceauthz.Authority) gateway.SplitAbortLookup
 	LocalCommit func(ReceiptOpener) gateway.DirectCommitLookup
+	// GroupLeaders reports new leaders of the groups this node hosts, if any.
+	GroupLeaders *raftservice.LeaderWatch
 	// When promoting, Open closes Prepared after replicated catalog and
 	// SQL recovery. On Unix it reserves the public ports before readiness,
 	// but does not listen until Activation. Use fresh channels for each Open.
@@ -364,15 +367,19 @@ type Runtime struct {
 	distributedMetrics              *gateway.DistributedMetrics
 	distributedMetricsConcurrency   int
 	schemaDDL                       *gatewaySchemaDDLRuntime
-	controllerContext               context.Context
-	controllerMetrics               *gatewayControllerMetrics
-	healthController                *gatewayReplicaHealthController
-	healthRevisions                 *gatewayReplicaHealthRevisionController
-	moveController                  *rebalanceexec.Controller
-	scalingController               *ScalingController
-	clusterControlBackend           *ScalingOperatorBackend
-	scalingDone                     <-chan struct{}
-	servingContext                  context.Context
+	// settleSchema finishes the open schema changes; on a node that is not
+	// the DDL owner it asks the owner to.
+	settleSchema          func(context.Context) error
+	schemaRecovery        atomic.Pointer[schemaRecovery]
+	controllerContext     context.Context
+	controllerMetrics     *gatewayControllerMetrics
+	healthController      *gatewayReplicaHealthController
+	healthRevisions       *gatewayReplicaHealthRevisionController
+	moveController        *rebalanceexec.Controller
+	scalingController     *ScalingController
+	clusterControlBackend *ScalingOperatorBackend
+	scalingDone           <-chan struct{}
+	servingContext        context.Context
 
 	ctx    context.Context
 	cancel context.CancelFunc

@@ -369,6 +369,9 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
 	}
 	if err != nil {
+		if s.backend != nil && s.backend.Executor != nil {
+			s.backend.Executor.noteSchemaRefusal(err)
+		}
 		return nil, postgresWriteFailure(ctx, err, singleRequest)
 	}
 	if result == nil || result.Kind != shardservice.ResponseCompletion {

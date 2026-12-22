@@ -2172,6 +2172,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				if owner.closedTimestampWork != 0 {
 					owner.observeClosedTimestampTurn(progress.Group)
 				}
+				if owner.metrics != nil && owner.metrics.Leaders.active() {
+					if status, err := owner.host.Status(progress.Group); err == nil {
+						owner.metrics.Leaders.observe(status, progress.Group)
+					}
+				}
 				if progress.AppliedCount > 0 {
 					state := waveStateFor(progress.Group)
 					if progress.AppliedCount >= state.inFlight {
