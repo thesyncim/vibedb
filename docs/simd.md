@@ -33,7 +33,7 @@ the representation and the bit width matter when choosing a kernel.
 | Packed equality count | Durable unindexed `COUNT(*) WHERE field = val` | Dictionary codes or FOR deltas packed at 7, 8, 10 or 16 bits | Scalar per-leaf or generic executor |
 | Packed ordered count | Durable unindexed `COUNT(*) WHERE field < / <= / > / >= int` | FOR deltas packed at 7, 8, 10 or 16 bits | Generic executor if any leaf declines |
 | Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | FOR deltas packed at 7, 8, 10 or 16 bits (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
-| Blocked Bloom insert | Join Bloom filter signature insertion (`query/join_bloom.go`) | 8 signature words in registers (probes stay scalar) | Fused scalar insert |
+| Blocked Bloom insert & batch probe | Join Bloom filter signature insertion and batch probing (`query/join_bloom.go`) | 8 signature words per key (insert); 4-key NEON / 8-key AVX2 batch probe with early exit | Fused scalar insert & probe |
 | Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 | NEON `Float64x2` / AVX2 `Float64x4` | Scalar fold & BM25 |
 | Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 | Scalar extraction |
 | Packed graph membership | Distance and unit-cost routes with at least 64 bytes of validated target IDs | 16 IDs per iteration, AVX2 or NEON | Scalar search |

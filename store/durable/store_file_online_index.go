@@ -98,9 +98,9 @@ type onlineIndexBuild struct {
 	buckets  map[storeio.BucketID]onlineIndexBucket
 	nextRank int
 	// uniqueOwners names, for a unique build, the one bucket holding each
-	// non-exempt term when validateUnique last succeeded. The closing step
-	// checks only the moved buckets against it.
-	uniqueOwners map[string]storeio.BucketID
+	// non-exempt term when validateUnique last succeeded, stored in pointer-free
+	// noscan flat slabs so GC never scans per-term string headers.
+	uniqueOwners onlineUniqueOwners
 	// uniqueDuplicate is the term a failed validateUnique found on more than
 	// one row, with the rows each bucket held. The closing step decides from
 	// the moved buckets alone whether the duplicate is still current.
@@ -1253,7 +1253,8 @@ func (b *onlineIndexBuild) validateUnique() error {
 	for _, bucket := range b.buckets {
 		totalContributions += len(bucket.terms)
 	}
-	owners := make(map[string]storeio.BucketID)
+	var owners onlineUniqueOwners
+	owners.reserve(totalContributions)
 	if totalContributions == 0 {
 		b.uniqueOwners = owners
 		return nil
@@ -1343,7 +1344,7 @@ func (b *onlineIndexBuild) validateUnique() error {
 			)
 		}
 		if !exempt && rows == 1 {
-			owners[key] = owner
+			owners.set(byteview.Bytes(key), owner)
 		}
 	}
 	b.uniqueOwners = owners

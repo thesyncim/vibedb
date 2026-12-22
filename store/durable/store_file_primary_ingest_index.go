@@ -106,16 +106,18 @@ func (c *Table) prepareStructuralExactStreamLocked(
 			if indexID < len(newByIndex) {
 				newContrib = newByIndex[indexID]
 			}
-			for term, id := range newContrib.index {
+			for id := range newContrib.masks {
+				termBytes := newContrib.termBytes(uint16(id))
 				newMasks := newContrib.masks[id]
-				oldMasks, _ := oldContrib.lookup(term)
-				ws.addChanges(indexID, term, base, oldMasks, newMasks)
+				oldMasks, _ := oldContrib.lookupBytes(termBytes)
+				ws.addChanges(indexID, string(termBytes), base, oldMasks, newMasks)
 			}
-			for term, id := range oldContrib.index {
-				if _, ok := newContrib.index[term]; ok {
+			for id := range oldContrib.masks {
+				termBytes := oldContrib.termBytes(uint16(id))
+				if _, ok := newContrib.lookupID(termBytes); ok {
 					continue
 				}
-				ws.addChanges(indexID, term, base, oldContrib.masks[id], [4]uint64{})
+				ws.addChanges(indexID, string(termBytes), base, oldContrib.masks[id], [4]uint64{})
 			}
 		}
 	}

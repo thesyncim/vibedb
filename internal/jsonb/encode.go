@@ -2,8 +2,11 @@ package jsonb
 
 import (
 	"encoding/binary"
+	"sync"
 	"unicode/utf8"
 )
+
+var encoderPool = sync.Pool{New: func() any { return new(Encoder) }}
 
 const (
 	nNull uint8 = iota
@@ -83,20 +86,51 @@ func (e *Encoder) Encode(dst, src []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// Encode is a convenience wrapper around a fresh Encoder.
+// Encode is a convenience wrapper using a pooled Encoder so repeated calls
+// reuse scratch buffers instead of allocating per call.
 func Encode(dst, src []byte) ([]byte, error) {
-	var e Encoder
-	return e.Encode(dst, src)
+	e := encoderPool.Get().(*Encoder)
+	out, err := e.Encode(dst, src)
+	e.src = nil
+	encoderPool.Put(e)
+	return out, err
 }
 
 func skipSpace(s []byte, i int) int {
+	if i < len(s) && s[i] > ' ' {
+		return i
+	}
+	if len(s)-i >= 16 {
+		return skipSpaceLong(s, i)
+	}
+	return skipSpaceScalar(s, i)
+}
+
+func skipSpaceScalar(s []byte, i int) int {
 	for i < len(s) {
-		switch s[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
+		c := s[i]
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			return i
 		}
+		i++
+	}
+	return i
+}
+
+func scanStringPlainScalar(s []byte, i int) int {
+	for i+8 <= len(s) {
+		x := binary.LittleEndian.Uint64(s[i:])
+		if specialBytes(x) != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < len(s) {
+		c := s[i]
+		if c == '"' || c == '\\' || c < 0x20 || c >= utf8.RuneSelf {
+			return i
+		}
+		i++
 	}
 	return i
 }
@@ -171,14 +205,16 @@ func stringSize(n int) int {
 func (e *Encoder) parseString(i int) (int, int, error) {
 	s := e.src
 	start := i
-	// Skip eight plain ASCII bytes at a time: no quote, backslash, control
-	// byte or non-ASCII byte among them.
-	for i+8 <= len(s) {
-		x := binary.LittleEndian.Uint64(s[i:])
-		if specialBytes(x) != 0 {
-			break
+	if len(s)-i >= 16 {
+		i = scanStringPlainLong(s, i)
+	} else {
+		for i+8 <= len(s) {
+			x := binary.LittleEndian.Uint64(s[i:])
+			if specialBytes(x) != 0 {
+				break
+			}
+			i += 8
 		}
-		i += 8
 	}
 	for i < len(s) {
 		c := s[i]
@@ -337,7 +373,6 @@ func (e *Encoder) parseArray(i int) (int, error) {
 	if err := e.enter(); err != nil {
 		return i, err
 	}
-	defer func() { e.depth-- }()
 	idx := len(e.nodes)
 	e.nodes = append(e.nodes, node{kind: nArray})
 	i = skipSpace(e.src, i)
@@ -350,12 +385,14 @@ func (e *Encoder) parseArray(i int) (int, error) {
 			var err error
 			i, err = e.parseValue(i)
 			if err != nil {
+				e.depth--
 				return i, err
 			}
 			payload += e.nodes[child].size
 			count++
 			i = skipSpace(e.src, i)
 			if i >= len(e.src) {
+				e.depth--
 				return i, errSyntax
 			}
 			if e.src[i] == ',' {
@@ -366,9 +403,11 @@ func (e *Encoder) parseArray(i int) (int, error) {
 				i++
 				break
 			}
+			e.depth--
 			return i, errSyntax
 		}
 	}
+	e.depth--
 	w := widthCode(payload)
 	nd := &e.nodes[idx]
 	nd.n = int32(count)
@@ -391,7 +430,6 @@ func (e *Encoder) parseObject(i int) (int, error) {
 	if err := e.enter(); err != nil {
 		return i, err
 	}
-	defer func() { e.depth-- }()
 	idx := len(e.nodes)
 	e.nodes = append(e.nodes, node{kind: nObject})
 	base := len(e.memb)
@@ -401,23 +439,28 @@ func (e *Encoder) parseObject(i int) (int, error) {
 	} else {
 		for {
 			if i >= len(e.src) || e.src[i] != '"' {
+				e.depth--
 				return i, errSyntax
 			}
 			k, end, err := e.parseString(i + 1)
 			if err != nil {
+				e.depth--
 				return end, err
 			}
 			e.memb = append(e.memb, int32(k))
 			i = skipSpace(e.src, end)
 			if i >= len(e.src) || e.src[i] != ':' {
+				e.depth--
 				return i, errSyntax
 			}
 			i = skipSpace(e.src, i+1)
 			if i, err = e.parseValue(i); err != nil {
+				e.depth--
 				return i, err
 			}
 			i = skipSpace(e.src, i)
 			if i >= len(e.src) {
+				e.depth--
 				return i, errSyntax
 			}
 			if e.src[i] == ',' {
@@ -428,9 +471,11 @@ func (e *Encoder) parseObject(i int) (int, error) {
 				i++
 				break
 			}
+			e.depth--
 			return i, errSyntax
 		}
 	}
+	e.depth--
 	members := e.sortMembers(e.memb[base:])
 	permOff := len(e.perm)
 	keys, vals := 0, 0
@@ -541,7 +586,7 @@ func (e *Encoder) write(dst []byte, idx int32) []byte {
 		dst = append(dst, tagArray|nd.width)
 		dst = binary.AppendUvarint(dst, uint64(nd.n))
 		table := len(dst)
-		dst = append(dst, make([]byte, int(nd.n)*w)...)
+		dst = dst[:table+int(nd.n)*w]
 		end := 0
 		for c, k := idx+1, 0; c < nd.skip; c, k = e.nodes[c].skip, k+1 {
 			end += e.nodes[c].size
@@ -559,7 +604,7 @@ func (e *Encoder) write(dst []byte, idx int32) []byte {
 	dst = append(dst, tagObject|nd.width)
 	dst = binary.AppendUvarint(dst, uint64(n))
 	table := len(dst)
-	dst = append(dst, make([]byte, 2*n*w)...)
+	dst = dst[:table+2*n*w]
 	kend, vend := 0, 0
 	for j, k := range members {
 		kend += int(e.nodes[k].n)

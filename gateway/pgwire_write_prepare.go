@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (s *postgresSession) prepareWrite(
@@ -83,11 +84,10 @@ func (s *postgresSession) prepareWrite(
 	var insertColumns []string
 	var insertOnConflictDoNothing bool
 	if parsed.Kind == sqlast.KindInsert && parsed.Insert.Source != nil {
-		if parsed.Insert.OnConflictUpdate != nil {
-			if s.backend.DistributedTxn == nil {
-				return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported")
-			}
+		if s.backend.DistributedTxn != nil {
 			requireDistributedTx = true
+		} else if parsed.Insert.OnConflictUpdate != nil {
+			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported")
 		}
 		var extractErr error
 		insertSelectSQL, extractErr = extractInsertSelectSource(text, parsed.Insert)
@@ -244,6 +244,28 @@ func (s *postgresSession) prepareWrite(
 			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil && updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) ||
 				(parsed.Kind == sqlast.KindUpdate || parsed.Kind == sqlast.KindDelete) && changesJoinedRows(parsed) {
 				requireDistributedTx = true
+			}
+			// Non-exact-PK UPDATE and non-finite-PK DELETE bypass the legacy
+			// Phase-1 string-rewritten SELECT "$doc" scanner and sequential
+			// preimage reads in replicated_sql_dml.go, running directly on
+			// internal/stmt with batched scans and parallel preimage reads.
+			if !requireDistributedTx && distributedTxDMLShape(parsed, text) == nil {
+				if entry, replicated := snapshot.replicatedTableAtBytes(byteview.Bytes(tableName)); replicated {
+					if profile, ok := snapshot.replicatedTableProfileAt(entry); ok {
+						switch parsed.Kind {
+						case sqlast.KindUpdate:
+							if parsed.Update != nil && (len(parsed.Update.OrderBy) != 0 || parsed.Update.Limit != nil ||
+								!replicatedSQLExactPrimaryFilter(parsed.Update.Filter, profile.PrimaryKeys)) {
+								requireDistributedTx = true
+							}
+						case sqlast.KindDelete:
+							if parsed.Delete != nil && (parsed.Delete.All || len(parsed.Delete.OrderBy) != 0 || parsed.Delete.Limit != nil ||
+								!replicatedSQLFinitePrimaryFilter(parsed.Delete.Filter, profile.PrimaryKeys)) {
+								requireDistributedTx = true
+							}
+						}
+					}
+				}
 			}
 			if parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
 				primary, _ := distributedInsertMeta(snapshot, tableName)

@@ -103,6 +103,8 @@ func (batch testAppliedBatch) ReadyID() uint64                         { return 
 func (batch testAppliedBatch) FirstIndex() uint64                      { return batch.source.FirstIndex }
 func (batch testAppliedBatch) LastIndex() uint64                       { return batch.source.LastIndex }
 func (batch testAppliedBatch) FinalPublication() raftmodel.Publication { return batch.pub }
+func (batch testAppliedBatch) Refusal(int) ([]byte, bool)              { return nil, false }
+func (batch testAppliedBatch) ReturnDocs(int) ([]byte, bool)           { return nil, false }
 
 func (batch testAppliedBatch) Entry(index int) (raftmodel.NormalApply, bool) {
 	if index < 0 || index >= len(batch.entries) {

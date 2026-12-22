@@ -340,6 +340,12 @@ func (kind MutationKind) StoresRow() bool {
 	return false
 }
 
+// CanReturnDoc reports whether kind supports returning the affected row bytes
+// (the postimage for writes, or the deleted preimage for deletes).
+func (kind MutationKind) CanReturnDoc() bool {
+	return kind.StoresRow() || kind == MutationDelete || kind == MutationDeleteDigestEqual
+}
+
 // Mutation is one caller-owned command mutation. Key and Value are borrowed
 // only for AppendCommand. Its ordinal is part of the command's identity:
 // order and duplicate keys are preserved exactly and are never normalized.
@@ -347,6 +353,10 @@ type Mutation struct {
 	Kind  MutationKind
 	Key   []byte
 	Value []byte
+	// ReturnDoc asks the applying replica to report the written postimage (or
+	// deleted preimage) when this mutation applies. Encoded in the existing
+	// mutation flags byte at zero extra wire cost.
+	ReturnDoc bool
 	// Times are the writing statement's times. They are set, and cost
 	// hlc.StatementTimesBytes on the wire, only for a row whose table has a
 	// rule that reads the clock; a replica refuses such a row without them.

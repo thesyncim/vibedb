@@ -1573,21 +1573,121 @@ func (v *replicatedSQLMutationValidator) ValidatePut(
 // only the row and the statement's times, never this replica's clock, so every
 // replica of the entry decides alike.
 func (v *replicatedSQLMutationValidator) ValidatePutAt(key, value []byte, times *hlc.StatementTimes) replicatedstate.MutationValidation {
+	return v.ValidatePutDetailed(key, value, times, nil)
+}
+
+// ValidatePutDetailed implements replicatedstate.DetailedMutationValidator,
+// populating refusal with the exact PG16 SQLSTATE and column or constraint name
+// without allocating.
+func (v *replicatedSQLMutationValidator) ValidatePutDetailed(key, value []byte, times *hlc.StatementTimes, refusal *replicatedstate.MutationRefusal) replicatedstate.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if validation := v.validateRowLocked(key, value, v.placement.target); validation != replicatedstate.MutationValidationAccept {
+	if validation := v.validateRowDetailedLocked(key, value, v.placement.target, refusal); validation != replicatedstate.MutationValidationAccept {
 		return validation
 	}
 	if v.meta == nil || len(v.meta.Checks)+len(v.meta.Triggers) == 0 {
 		return replicatedstate.MutationValidationAccept
 	}
-	if err := validateRowChecks(v.meta, value, !hasTriggerActions(v.meta), replayEnv(times)); err != nil {
-		if errors.Is(err, ErrCheckViolation) {
+	return v.validateRowChecksDetailedLocked(value, times, refusal)
+}
+
+func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value []byte, times *hlc.StatementTimes, refusal *replicatedstate.MutationRefusal) replicatedstate.MutationValidation {
+	cc := v.meta.compiledConstraintsFor()
+	if cc == nil || len(cc.checks) == 0 {
+		return replicatedstate.MutationValidationAccept
+	}
+	first := 0
+	if hasTriggerActions(v.meta) {
+		first = len(v.meta.Triggers)
+	}
+	env := replayEnv(times)
+	for i := first; i < len(cc.checks); i++ {
+		if i < len(v.meta.Triggers) && v.meta.Triggers[i].special() {
+			continue
+		}
+		check := &cc.checks[i]
+		if check.runner.compileErr != nil {
+			if refusal != nil {
+				refusal.SQLState = replicatedstate.SQLStateInternalError
+			}
+			return replicatedstate.MutationValidationInvalid
+		}
+		r, err := check.runner.acquire()
+		if err != nil {
+			if refusal != nil {
+				refusal.SQLState = replicatedstate.SQLStateInternalError
+			}
+			return replicatedstate.MutationValidationInvalid
+		}
+		r.rawSrc.Bind(value)
+		env.bind(&r.exec.Options)
+		violated, runErr := r.stmt.SelectsRow(&r.exec, &r.rawSrc)
+		check.runner.release(r)
+		if runErr != nil {
+			if refusal != nil {
+				refusal.SQLState = replicatedstate.SQLStateDataException
+			}
+			return replicatedstate.MutationValidationInvalid
+		}
+		if violated {
+			if i < len(v.meta.Triggers) {
+				if refusal != nil {
+					refusal.SQLState = [5]byte{'P', '0', '0', '0', '1'}
+					refusal.SetDetailString(v.meta.Triggers[i].Message)
+				}
+				return replicatedstate.MutationValidationInvalid
+			}
+			if refusal != nil {
+				refusal.SQLState = replicatedstate.SQLStateCheckViolation
+				ci := i - len(v.meta.Triggers)
+				if ci >= 0 && ci < len(v.meta.CheckNames) && v.meta.CheckNames[ci] != "" {
+					refusal.SetDetailString(v.meta.CheckNames[ci])
+				} else {
+					refusal.SetDetailString(check.sql)
+				}
+			}
 			return replicatedstate.MutationValidationType
+		}
+	}
+	return replicatedstate.MutationValidationAccept
+}
+
+func (v *replicatedSQLMutationValidator) validateRowDetailedLocked(key, value []byte, owned distribution.KeyRange, refusal *replicatedstate.MutationRefusal) replicatedstate.MutationValidation {
+	if v.schema != nil {
+		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
+			validation := replicatedSchemaValidation(err)
+			if refusal != nil {
+				var violation *store.SchemaViolationError
+				if errors.As(err, &violation) && violation != nil {
+					if violation.NotNull() {
+						refusal.SQLState = replicatedstate.SQLStateNotNullViolation
+					} else {
+						refusal.SQLState = replicatedstate.SQLStateInvalidTextRep
+					}
+					if violation.Path != "" {
+						refusal.SetDetailString(strings.TrimPrefix(violation.Path, "/"))
+					}
+				} else {
+					refusal.SQLState = replicatedstate.SQLStateInvalidTextRep
+				}
+			}
+			return validation
+		}
+	}
+	encoded, err := v.appendEncodedKeyLocked(value)
+	if errors.Is(err, durable.ErrKeyTooLarge) {
+		if refusal != nil {
+			refusal.SQLState = replicatedstate.SQLStateProgramLimit
+		}
+		return replicatedstate.MutationValidationTargetBound
+	}
+	if err != nil || !bytes.Equal(encoded, key) {
+		if refusal != nil {
+			refusal.SQLState = replicatedstate.SQLStateInvalidTextRep
 		}
 		return replicatedstate.MutationValidationInvalid
 	}
-	return replicatedstate.MutationValidationAccept
+	return v.validateOwnedKeyLocked(key, owned)
 }
 
 // ValidateImageRow checks a row that is already stored. CHECK constraints and

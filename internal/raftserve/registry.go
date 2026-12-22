@@ -28,12 +28,33 @@ const (
 	AbsoluteMaxAttemptsPerIdentity           = 64
 	AbsoluteMaxRetainedCompletionBytes int64 = 128 << 20
 
-	tenantSlotBytes       = replication.MaxIdentityBytes
-	completionSlotBytes   = replicatedstate.MaxCompletionEnvelopeBytes
-	maxRegistryShards     = 64
-	minShardedGroups      = 16
-	minIdentitiesPerShard = 32
+	tenantSlotBytes              = replication.MaxIdentityBytes
+	completionSlotBytes          = replicatedstate.MaxCompletionEnvelopeBytes
+	maxRegistryShards            = 64
+	minShardedGroups             = 16
+	minIdentitiesPerShard        = 32
+	minPositionShardedIdentities = 512
+	// maxRegistryRefusalSlots bounds the per-shard advisory MutationRefusal
+	// sidecar slab without inflating entryRecord, attemptRecord, or waiterRecord.
+	maxRegistryRefusalSlots = 64
+	// maxRegistryReturnDocSlots bounds the per-shard lazy ReturnDocs sidecar
+	// slab (16 x 8 KiB = 128 KiB hard cap per shard, zero pointers inside slots).
+	maxRegistryReturnDocSlots = 16
 )
+
+type refusalSidecarSlot struct {
+	entry      uint32
+	generation uint64
+	length     uint8
+	data       [raftmodel.MaxNormalApplyRefusalBytes]byte
+}
+
+type returnDocSidecarSlot struct {
+	entry      uint32
+	generation uint64
+	length     uint16
+	data       [raftmodel.MaxNormalApplyReturnDocsBytes]byte
+}
 
 const noIndex = ^uint32(0)
 
@@ -242,6 +263,7 @@ type paddedRegistryShard struct {
 // are synchronized.
 type Registry struct {
 	mu             sync.Mutex
+	_              [56]byte // keep mu and settleMu on distinct cache lines
 	settleMu       sync.Mutex
 	limits         Limits
 	seed           maphash.Seed
@@ -249,9 +271,10 @@ type Registry struct {
 	registryID     uint64
 	nextOwnerEpoch uint64
 
-	shardSeed maphash.Seed
-	shardMask uint64
-	shards    []paddedRegistryShard
+	shardSeed       maphash.Seed
+	shardMask       uint64
+	shards          []paddedRegistryShard
+	shardByPosition bool
 
 	table             []positionSlot
 	groupTable        []pendingGroupSlot
@@ -263,6 +286,11 @@ type Registry struct {
 	settlementScratch []byte
 	settlementWork    *settlementWorkspace
 	settlementLookup  raftmember.AppliedBatchCompletionWorkspace
+
+	refusalSlots   [maxRegistryRefusalSlots]refusalSidecarSlot
+	refusalCount   int
+	returnDocSlots *[maxRegistryReturnDocSlots]returnDocSidecarSlot
+	returnDocCount int
 
 	freeEntry   uint32
 	freeAttempt uint32
@@ -293,6 +321,35 @@ func chooseRegistryShardCount(limits Limits) int {
 		shards >>= 1
 	}
 	return 1
+}
+
+func choosePositionShardCount(limits Limits) int {
+	if limits.MaxGroups >= minShardedGroups || limits.MaxOutstandingIdentities < minPositionShardedIdentities {
+		return 1
+	}
+	shards := maxRegistryShards
+	for shards > 1 {
+		perIdentities := limits.MaxOutstandingIdentities / shards
+		perAttempts := limits.MaxOutstandingAttempts / shards
+		perWaiters := limits.MaxWaiters / shards
+		perCompletion := limits.MaxRetainedCompletionBytes / int64(shards)
+		if perIdentities >= minIdentitiesPerShard &&
+			perAttempts >= perIdentities &&
+			perAttempts >= limits.MaxAttemptsPerIdentity &&
+			perWaiters >= perIdentities &&
+			int64(perIdentities)*int64(completionSlotBytes) <= perCompletion {
+			return shards
+		}
+		shards >>= 1
+	}
+	return 1
+}
+
+func positionShardLimitsForIndex(limits Limits, shards, index int) Limits {
+	s := shardLimitsForIndex(limits, shards, index)
+	// Every group can have entries in every position sub-shard.
+	s.MaxGroups = limits.MaxGroups
+	return s
 }
 
 func shardLimitsForIndex(limits Limits, shards, index int) Limits {
@@ -398,6 +455,9 @@ func (registry *Registry) settleOwnedAppliedBatchSharded(
 	if registry == nil {
 		return ErrRegistryClosed
 	}
+	if registry.shardByPosition {
+		return settleAppliedBatchPositionSharded(registry, batch, token, true)
+	}
 	return registry.shardForGroup(owner.Group).settleOwnedAppliedBatch(owner, token, batch)
 }
 
@@ -413,6 +473,13 @@ func NewRegistry(limits Limits) (*Registry, error) {
 		return nil, err
 	}
 	shardCount := chooseRegistryShardCount(limits)
+	byPosition := false
+	if shardCount == 1 {
+		if posCount := choosePositionShardCount(limits); posCount > 1 {
+			shardCount = posCount
+			byPosition = true
+		}
+	}
 	if shardCount == 1 {
 		registry := &Registry{}
 		initRegistryState(
@@ -430,7 +497,12 @@ func NewRegistry(limits Limits) (*Registry, error) {
 	}
 	var plans [maxRegistryShards]validatedShardPlan
 	for index := 0; index < shardCount; index++ {
-		sLimits := shardLimitsForIndex(limits, shardCount, index)
+		var sLimits Limits
+		if byPosition {
+			sLimits = positionShardLimitsForIndex(limits, shardCount, index)
+		} else {
+			sLimits = shardLimitsForIndex(limits, shardCount, index)
+		}
 		sComp, sTenant, sTable, sGroupTable, err := validateLimits(sLimits)
 		if err != nil {
 			registry := &Registry{}
@@ -449,13 +521,14 @@ func NewRegistry(limits Limits) (*Registry, error) {
 		}
 	}
 	registry := &Registry{
-		limits:     limits,
-		seed:       maphash.MakeSeed(),
-		hashMask:   math.MaxUint64,
-		registryID: registryID,
-		shardSeed:  maphash.MakeSeed(),
-		shardMask:  uint64(shardCount - 1),
-		shards:     make([]paddedRegistryShard, shardCount),
+		limits:          limits,
+		seed:            maphash.MakeSeed(),
+		hashMask:        math.MaxUint64,
+		registryID:      registryID,
+		shardSeed:       maphash.MakeSeed(),
+		shardMask:       uint64(shardCount - 1),
+		shards:          make([]paddedRegistryShard, shardCount),
+		shardByPosition: byPosition,
 	}
 	for index := range registry.shards {
 		plan := plans[index]
@@ -529,6 +602,17 @@ func (registry *Registry) Enqueue(
 		return Waiter{}, ErrRegistryClosed
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			if host == nil {
+				return Waiter{}, multiraft.ErrHostClosed
+			}
+			identity, err := openCommandIdentity(group, data)
+			if err != nil {
+				return Waiter{}, err
+			}
+			shardIdx := uint32(hashPosition(registry.shardSeed, identity.position, identity.tenant) & registry.shardMask)
+			return registry.shards[shardIdx].registry.enqueueWithIdentity(host, group, data, identity, shardIdx, true)
+		}
 		return registry.shardForGroup(group).Enqueue(host, group, data)
 	}
 	if host == nil {
@@ -538,13 +622,28 @@ func (registry *Registry) Enqueue(
 	if err != nil {
 		return Waiter{}, err
 	}
+	return registry.enqueueWithIdentity(host, group, data, identity, 0, false)
+}
+
+func (registry *Registry) enqueueWithIdentity(
+	host ProposalEnqueuer,
+	group raftmember.GroupKey,
+	data []byte,
+	identity commandIdentity,
+	shardIdx uint32,
+	packShard bool,
+) (Waiter, error) {
 	registry.mu.Lock()
 	waiter, token, enqueue, err := registry.registerLocked(identity)
 	registry.mu.Unlock()
 	if err != nil || !enqueue {
 		return waiter, err
 	}
-	if err := host.EnqueueTrackedProposal(group, data, token.proposalToken()); err != nil {
+	pt := token.proposalToken()
+	if packShard {
+		pt[0] |= uint64(shardIdx) << 32
+	}
+	if err := host.EnqueueTrackedProposal(group, data, pt); err != nil {
 		registry.mu.Lock()
 		registry.rollbackRegistrationLocked(token)
 		registry.mu.Unlock()
@@ -776,6 +875,15 @@ func (registry *Registry) settleProposalAdmission(
 		return
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			shardIdx := admission.Token[0] >> 32
+			if shardIdx >= uint64(len(registry.shards)) {
+				return
+			}
+			admission.Token[0] = uint64(uint32(admission.Token[0]))
+			registry.shards[shardIdx].registry.settleProposalAdmission(admission)
+			return
+		}
 		registry.shardForGroup(admission.Group).settleProposalAdmission(admission)
 		return
 	}
@@ -888,6 +996,15 @@ func (registry *Registry) TerminateGroup(
 		return ErrRegistryClosed
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			var firstErr error
+			for i := range registry.shards {
+				if err := registry.shards[i].registry.TerminateGroup(group, reason); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			return firstErr
+		}
 		return registry.shardForGroup(group).TerminateGroup(group, reason)
 	}
 	registry.settleMu.Lock()
@@ -919,6 +1036,12 @@ func (registry *Registry) settleProposalGroupTermination(
 		return
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			for i := range registry.shards {
+				registry.shards[i].registry.settleProposalGroupTermination(termination)
+			}
+			return
+		}
 		registry.shardForGroup(termination.Group).settleProposalGroupTermination(termination)
 		return
 	}
@@ -1332,8 +1455,44 @@ func (registry *Registry) claimAppliedSource(
 		return raftmember.AppliedSourceToken{}, ErrRegistryClosed
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			return registry.claimAppliedSourcePositionSharded(owner)
+		}
 		return registry.shardForGroup(owner.Group).claimAppliedSource(owner)
 	}
+	return registry.claimAppliedSourceWithEpoch(owner, 0)
+}
+
+func (registry *Registry) claimAppliedSourcePositionSharded(
+	owner raftmember.AppliedSourceOwner,
+) (raftmember.AppliedSourceToken, error) {
+	if !validAppliedSourceOwner(owner) {
+		return raftmember.AppliedSourceToken{}, ErrSourceOwnerMismatch
+	}
+	registry.mu.Lock()
+	if registry.nextOwnerEpoch == math.MaxUint64 {
+		registry.mu.Unlock()
+		return raftmember.AppliedSourceToken{}, ErrGenerationExhausted
+	}
+	registry.nextOwnerEpoch++
+	epoch := registry.nextOwnerEpoch
+	registry.mu.Unlock()
+	token := raftmember.AppliedSourceToken{RegistryID: registry.registryID, OwnerEpoch: epoch}
+	for i := range registry.shards {
+		if _, err := registry.shards[i].registry.claimAppliedSourceWithEpoch(owner, epoch); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				_ = registry.shards[j].registry.releaseAppliedSource(owner, token)
+			}
+			return raftmember.AppliedSourceToken{}, err
+		}
+	}
+	return token, nil
+}
+
+func (registry *Registry) claimAppliedSourceWithEpoch(
+	owner raftmember.AppliedSourceOwner,
+	fixedEpoch uint64,
+) (raftmember.AppliedSourceToken, error) {
 	if !validAppliedSourceOwner(owner) {
 		return raftmember.AppliedSourceToken{}, ErrSourceOwnerMismatch
 	}
@@ -1377,22 +1536,31 @@ func (registry *Registry) claimAppliedSource(
 		registry.stats.OutstandingGroups++
 		registry.stats.PeakGroups = max(registry.stats.PeakGroups, registry.stats.OutstandingGroups)
 	}
-	if registry.nextOwnerEpoch == math.MaxUint64 {
-		if !found && !registry.deleteGroupSlotLocked(index) {
-			return raftmember.AppliedSourceToken{}, registry.failure
+	var epoch uint64
+	if fixedEpoch != 0 {
+		epoch = fixedEpoch
+		if registry.nextOwnerEpoch < epoch {
+			registry.nextOwnerEpoch = epoch
 		}
-		if !found {
-			registry.stats.OutstandingGroups--
+	} else {
+		if registry.nextOwnerEpoch == math.MaxUint64 {
+			if !found && !registry.deleteGroupSlotLocked(index) {
+				return raftmember.AppliedSourceToken{}, registry.failure
+			}
+			if !found {
+				registry.stats.OutstandingGroups--
+			}
+			return raftmember.AppliedSourceToken{}, ErrGenerationExhausted
 		}
-		return raftmember.AppliedSourceToken{}, ErrGenerationExhausted
+		registry.nextOwnerEpoch++
+		epoch = registry.nextOwnerEpoch
 	}
-	registry.nextOwnerEpoch++
 	slot := &registry.groupTable[index]
 	slot.allocationGeneration = owner.AllocationGeneration
 	slot.memberID = owner.MemberID
 	slot.storeID = owner.StoreID
 	slot.nodeIncarnation = owner.NodeIncarnation
-	slot.ownerEpoch = registry.nextOwnerEpoch
+	slot.ownerEpoch = epoch
 	registry.stats.LiveSourceOwners++
 	return raftmember.AppliedSourceToken{
 		RegistryID: registry.registryID, OwnerEpoch: slot.ownerEpoch,
@@ -1407,6 +1575,15 @@ func (registry *Registry) releaseAppliedSource(
 		return ErrRegistryClosed
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			var firstErr error
+			for i := range registry.shards {
+				if err := registry.shards[i].registry.releaseAppliedSource(owner, token); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			return firstErr
+		}
 		return registry.shardForGroup(owner.Group).releaseAppliedSource(owner, token)
 	}
 	registry.settleMu.Lock()
@@ -1638,6 +1815,14 @@ func (registry *Registry) hasPendingOwnedGroup(
 		return true
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			for i := range registry.shards {
+				if registry.shards[i].registry.hasPendingOwnedGroup(owner, token) {
+					return true
+				}
+			}
+			return false
+		}
 		return registry.shardForGroup(owner.Group).hasPendingOwnedGroup(owner, token)
 	}
 	registry.mu.Lock()
@@ -1661,6 +1846,14 @@ func (registry *Registry) GroupHasPendingProposals(group raftmember.GroupKey) bo
 		return true
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			for i := range registry.shards {
+				if registry.shards[i].registry.GroupHasPendingProposals(group) {
+					return true
+				}
+			}
+			return false
+		}
 		return registry.shardForGroup(group).GroupHasPendingProposals(group)
 	}
 	registry.mu.Lock()
@@ -1685,6 +1878,14 @@ func (registry *Registry) hasPendingGroup(group raftmember.GroupKey) bool {
 		return true
 	}
 	if len(registry.shards) != 0 {
+		if registry.shardByPosition {
+			for i := range registry.shards {
+				if registry.shards[i].registry.hasPendingGroup(group) {
+					return true
+				}
+			}
+			return false
+		}
 		return registry.shardForGroup(group).hasPendingGroup(group)
 	}
 	registry.mu.Lock()
@@ -2325,6 +2526,8 @@ func (registry *Registry) removeEntryLocked(index uint32) bool {
 	clear(registry.completionSlot(index)[:entry.completionLen])
 	registry.stats.RetainedCompletionBytes -= int(entry.completionLen)
 	generation := entry.generation
+	registry.clearRefusalLocked(index, generation)
+	registry.clearReturnDocsLocked(index, generation)
 	*entry = entryRecord{
 		generation: generation, freeOrGroupNext: registry.freeEntry,
 		groupPrevious: noIndex,
@@ -2488,7 +2691,13 @@ func (registry *Registry) Stats() Stats {
 			total.GroupTableCapacity += s.GroupTableCapacity
 			total.PendingGroups += s.PendingGroups
 			total.PendingAdmittedAttempts += s.PendingAdmittedAttempts
-			total.LiveSourceOwners += s.LiveSourceOwners
+			if registry.shardByPosition {
+				if index == 0 {
+					total.LiveSourceOwners = s.LiveSourceOwners
+				}
+			} else {
+				total.LiveSourceOwners += s.LiveSourceOwners
+			}
 			total.TenantArenaBytes += s.TenantArenaBytes
 			total.CompletionArenaBytes += s.CompletionArenaBytes
 			total.LastLookupProbes = max(total.LastLookupProbes, s.LastLookupProbes)
@@ -2792,36 +3001,217 @@ func (registry *Registry) pollWaiterLocked(
 func (waiter Waiter) TakeCompletionInto(
 	dst []byte,
 ) ([]byte, Outcome, error) {
+	dst, _, outcome, err := waiter.TakeCompletionIntoWithRefusal(dst, nil)
+	return dst, outcome, err
+}
+
+// TakeCompletionIntoWithRefusal is TakeCompletionInto plus optional copy of the
+// advisory MutationRefusal bytes recorded for the entry at apply time.
+func (waiter Waiter) TakeCompletionIntoWithRefusal(
+	dst []byte,
+	refusalDst []byte,
+) ([]byte, []byte, Outcome, error) {
+	dst, refusalDst, _, outcome, err := waiter.TakeCompletionIntoWithSidecars(dst, refusalDst, nil)
+	return dst, refusalDst, outcome, err
+}
+
+// TakeCompletionIntoWithSidecars is TakeCompletionInto plus optional copies of
+// the advisory MutationRefusal and ReturnDocs sidecars recorded at apply time.
+func (waiter Waiter) TakeCompletionIntoWithSidecars(
+	dst []byte,
+	refusalDst []byte,
+	returnDocDst []byte,
+) ([]byte, []byte, []byte, Outcome, error) {
 	registry := waiter.registry
 	if registry == nil {
-		return dst, Outcome{}, ErrWaiterClosed
+		return dst, refusalDst, returnDocDst, Outcome{}, ErrWaiterClosed
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	outcome, ready, err := registry.pollWaiterLocked(waiter)
 	if err != nil {
-		return dst, Outcome{}, err
+		return dst, refusalDst, returnDocDst, Outcome{}, err
 	}
 	record := &registry.waiters[waiter.index]
 	if record.blocking {
-		return dst, Outcome{}, ErrWaiterBusy
+		return dst, refusalDst, returnDocDst, Outcome{}, ErrWaiterBusy
 	}
 	if !ready {
-		return dst, Outcome{}, ErrWaiterPending
+		return dst, refusalDst, returnDocDst, Outcome{}, ErrWaiterPending
 	}
 	if outcome.CompletionBytes > cap(dst)-len(dst) {
-		return dst, outcome, ErrCompletionDestinationSmall
+		return dst, refusalDst, returnDocDst, outcome, ErrCompletionDestinationSmall
 	}
 	attempt := &registry.attempts[record.attempt]
 	if attempt.hasFlag(attemptHasCompletion) {
 		entry := &registry.entries[attempt.entry]
 		slot := registry.completionSlot(attempt.entry)
 		dst = append(dst, slot[:entry.completionLen]...)
+		if refusalDst != nil && registry.refusalCount != 0 {
+			refusalDst = registry.loadRefusalLocked(attempt.entry, entry.generation, refusalDst)
+		}
+		if returnDocDst != nil && registry.returnDocCount != 0 {
+			returnDocDst = registry.loadReturnDocsLocked(attempt.entry, entry.generation, returnDocDst)
+		}
 	}
 	if !registry.releaseWaiterLocked(waiter.index) {
-		return dst, Outcome{}, registry.failure
+		return dst, refusalDst, returnDocDst, Outcome{}, registry.failure
 	}
-	return dst, outcome, nil
+	return dst, refusalDst, returnDocDst, outcome, nil
+}
+
+// HasReturnDocs reports whether entry waiter is currently holding a ReturnDocs
+// sidecar frame without copying it.
+func (waiter Waiter) HasReturnDocs() (int, bool) {
+	registry := waiter.registry
+	if registry == nil {
+		return 0, false
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.returnDocCount == 0 || registry.returnDocSlots == nil {
+		return 0, false
+	}
+	if _, ready, err := registry.pollWaiterLocked(waiter); err != nil || !ready {
+		return 0, false
+	}
+	record := &registry.waiters[waiter.index]
+	attempt := &registry.attempts[record.attempt]
+	if !attempt.hasFlag(attemptHasCompletion) {
+		return 0, false
+	}
+	entry := &registry.entries[attempt.entry]
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length != 0 && slot.entry == attempt.entry && slot.generation == entry.generation {
+			return int(slot.length), true
+		}
+	}
+	return 0, false
+}
+
+func (registry *Registry) storeReturnDocsLocked(entry uint32, generation uint64, data []byte) {
+	if len(data) == 0 || len(data) > raftmodel.MaxNormalApplyReturnDocsBytes {
+		return
+	}
+	if registry.returnDocSlots == nil {
+		registry.returnDocSlots = new([maxRegistryReturnDocSlots]returnDocSidecarSlot)
+	}
+	free := -1
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length == 0 {
+			if free < 0 {
+				free = i
+			}
+			continue
+		}
+		if slot.entry == entry && slot.generation == generation {
+			copy(slot.data[:len(data)], data)
+			slot.length = uint16(len(data))
+			return
+		}
+	}
+	if free < 0 {
+		return
+	}
+	slot := &registry.returnDocSlots[free]
+	slot.entry = entry
+	slot.generation = generation
+	slot.length = uint16(len(data))
+	copy(slot.data[:len(data)], data)
+	registry.returnDocCount++
+}
+
+func (registry *Registry) loadReturnDocsLocked(entry uint32, generation uint64, dst []byte) []byte {
+	if registry.returnDocSlots == nil {
+		return dst
+	}
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			if cap(dst)-len(dst) >= int(slot.length) {
+				dst = append(dst, slot.data[:slot.length]...)
+			}
+			return dst
+		}
+	}
+	return dst
+}
+
+func (registry *Registry) clearReturnDocsLocked(entry uint32, generation uint64) {
+	if registry.returnDocCount == 0 || registry.returnDocSlots == nil {
+		return
+	}
+	for i := range registry.returnDocSlots {
+		slot := &registry.returnDocSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			slot.length = 0
+			slot.entry = 0
+			slot.generation = 0
+			registry.returnDocCount--
+			return
+		}
+	}
+}
+
+func (registry *Registry) storeRefusalLocked(entry uint32, generation uint64, data []byte) {
+	if len(data) == 0 || len(data) > raftmodel.MaxNormalApplyRefusalBytes {
+		return
+	}
+	free := -1
+	for i := range registry.refusalSlots {
+		slot := &registry.refusalSlots[i]
+		if slot.length == 0 {
+			if free < 0 {
+				free = i
+			}
+			continue
+		}
+		if slot.entry == entry && slot.generation == generation {
+			copy(slot.data[:len(data)], data)
+			slot.length = uint8(len(data))
+			return
+		}
+	}
+	if free < 0 {
+		return
+	}
+	slot := &registry.refusalSlots[free]
+	slot.entry = entry
+	slot.generation = generation
+	slot.length = uint8(len(data))
+	copy(slot.data[:len(data)], data)
+	registry.refusalCount++
+}
+
+func (registry *Registry) loadRefusalLocked(entry uint32, generation uint64, dst []byte) []byte {
+	for i := range registry.refusalSlots {
+		slot := &registry.refusalSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			if cap(dst)-len(dst) >= int(slot.length) {
+				dst = append(dst, slot.data[:slot.length]...)
+			}
+			return dst
+		}
+	}
+	return dst
+}
+
+func (registry *Registry) clearRefusalLocked(entry uint32, generation uint64) {
+	if registry.refusalCount == 0 {
+		return
+	}
+	for i := range registry.refusalSlots {
+		slot := &registry.refusalSlots[i]
+		if slot.length != 0 && slot.entry == entry && slot.generation == generation {
+			slot.length = 0
+			slot.entry = 0
+			slot.generation = 0
+			registry.refusalCount--
+			return
+		}
+	}
 }
 
 // Cancel releases only this waiter's ownership. It never removes or blocks a

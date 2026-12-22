@@ -620,7 +620,7 @@ func TestDistributedPlanCacheIsolationMaxAggregateRowsAndConcurrentPut(t *testin
 	bucket := &dedupCache.buckets[hotKey.hash()&(executorPlanCacheBuckets-1)]
 	matches := 0
 	for way := range executorPlanCacheWays {
-		if slot := bucket[way].Load(); slot != nil && slot.key == hotKey {
+		if slot := bucket.ways[way].Load(); slot != nil && slot.key == hotKey {
 			matches++
 		}
 	}

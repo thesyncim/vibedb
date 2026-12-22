@@ -1507,14 +1507,22 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		// this cannot accidentally pair the completion with a later fence.
 		wireState = replicatedStateAtApplied(proposalState, result.Outcome.AppliedIndex)
 		response := ensureReplicatedResponse(dst)
+		var mutationRefusal []byte
+		if result.RefusalLen > 0 {
+			mutationRefusal = result.Refusal[:result.RefusalLen:result.RefusalLen]
+		}
 		*response = ReplicatedResponse{
 			Kind: ReplicatedCompletion, HasState: true, State: wireState,
 			Outcome: result.Outcome, RequestDigest: replicatedRequestDigest(request.Command),
-			Completion: result.Completion,
+			Completion:      result.Completion,
+			MutationRefusal: mutationRefusal,
+			ReturnDocs:      result.ReturnDocs,
+			readLease:       result.ReturnDocsLease(),
 		}
 		if validReplicatedResponse(response) {
 			return response
 		}
+		result.ReleaseReturnDocs()
 		server.proposalInvalidCompletion.Add(1)
 		server.proposalInvalidCompletionReasons.Or(
 			uint64(replicatedCompletionInvalidReasons(response)))

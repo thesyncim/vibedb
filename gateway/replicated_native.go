@@ -223,6 +223,10 @@ func NewReplicatedExecutorWithOptions(
 type ReplicatedResult struct {
 	Outcome    raftserve.Outcome
 	Completion []byte
+	Refusal    replicatedstate.MutationRefusal
+	HasRefusal bool
+	// ReturnDocs carries the optional encoded raftmodel ReturnDocs frame.
+	ReturnDocs []byte
 	State      shardservice.ReplicatedMemberState
 	Retries    int
 }
@@ -1901,9 +1905,23 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				continue
 			}
 			executor.leaderHints.publish(route, endpoint, response.State)
+			var refusal replicatedstate.MutationRefusal
+			hasRefusal := false
+			if len(response.MutationRefusal) != 0 {
+				if opened, openErr := replicatedstate.OpenMutationRefusal(response.MutationRefusal); openErr == nil {
+					refusal = opened
+					hasRefusal = true
+				}
+			}
+			var returnDocs []byte
+			if len(response.ReturnDocs) != 0 {
+				returnDocs = append([]byte(nil), response.ReturnDocs...)
+			}
 			return ReplicatedResult{
 				Outcome: response.Outcome, Completion: response.Completion,
-				State: response.State, Retries: attempt,
+				Refusal: refusal, HasRefusal: hasRefusal,
+				ReturnDocs: returnDocs,
+				State:      response.State, Retries: attempt,
 			}, nil
 		case shardservice.ReplicatedNotLeader:
 			executor.leaderHints.invalidate(route, endpoint, state)

@@ -354,10 +354,7 @@ func (d *Decoder) decodeColumn(r *reader, v *View, depth int) error {
 		if r.bad {
 			return ErrCorrupt
 		}
-		nulls := 0
-		for _, b := range bitmap {
-			nulls += bits.OnesCount8(b)
-		}
+		nulls := countSetBits(bitmap)
 		if rows&7 != 0 && bitmap[len(bitmap)-1]>>(rows&7) != 0 {
 			return ErrCorrupt
 		}

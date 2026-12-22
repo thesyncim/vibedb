@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -859,7 +860,7 @@ func TestReplicatedProposalResponseBoundCarriesTransactionCompletion(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := replicatedResponseFixedBodyBytes + replicatedstate.MaxCompletionEnvelopeBytes; maximum != want {
+	if want := replicatedResponseFixedBodyBytes + replicatedstate.MaxCompletionEnvelopeBytes + max(replicatedstate.MaxMutationRefusalBytes, raftmodel.MaxNormalApplyReturnDocsBytes); maximum != want {
 		t.Fatalf("proposal response bound = %d, want %d", maximum, want)
 	}
 

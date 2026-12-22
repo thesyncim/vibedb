@@ -13,16 +13,37 @@ import (
 // fails the same way; it is never reported as a serialization failure.
 // Table and Index name the relation when the gateway knows them without a read.
 type ReplicatedDataRefusalError struct {
-	Code  uint32
-	Table string
-	Index string
-	cause error
+	Code       uint32
+	Table      string
+	Index      string
+	Relation   uint16
+	RowIndex   int
+	Detail     string
+	SQLStateID [5]byte
+	HasDetail  bool
+	cause      error
 }
 
 func (err *ReplicatedDataRefusalError) Error() string {
 	table := "the written table"
 	if err.Table != "" {
 		table = fmt.Sprintf("table %q", err.Table)
+	}
+	if err.HasDetail && err.Detail != "" {
+		switch err.SQLState() {
+		case "23502":
+			return fmt.Sprintf("null value in column %q of %s violates not-null constraint", err.Detail, table)
+		case "23514":
+			return fmt.Sprintf("new row for %s violates check constraint %q", table, err.Detail)
+		case "22P02":
+			return fmt.Sprintf("invalid input syntax for column %q in %s", err.Detail, table)
+		case "23505":
+			return fmt.Sprintf("duplicate key value violates unique constraint %q of %s", err.Detail, table)
+		case "P0001":
+			return err.Detail
+		case "54000":
+			return fmt.Sprintf("key size limit exceeded for %s", table)
+		}
 	}
 	switch err.Code {
 	case replicatedstate.ResultKeyExists:
@@ -42,6 +63,9 @@ func (err *ReplicatedDataRefusalError) Error() string {
 
 // SQLState is the class the embedded server reports for the same violation.
 func (err *ReplicatedDataRefusalError) SQLState() string {
+	if err.SQLStateID != ([5]byte{}) {
+		return string(err.SQLStateID[:])
+	}
 	switch err.Code {
 	case replicatedstate.ResultKeyExists, replicatedstate.ResultUniqueIndexViolation:
 		return "23505"
@@ -63,7 +87,18 @@ func replicatedDataRefusal(err error, snapshot *Snapshot, table string) error {
 	if !ok || !replicatedstate.ResultDataRefusal(code) {
 		return nil
 	}
-	return newReplicatedDataRefusal(code, snapshot, table, err)
+	refusal := newReplicatedDataRefusal(code, snapshot, table, err).(*ReplicatedDataRefusalError)
+	if detail, hasDetail := DurableSQLAbortRefusal(err); hasDetail {
+		refusal.Relation = detail.Relation
+		refusal.RowIndex = int(detail.RowIndex)
+		refusal.SQLStateID = detail.SQLState
+		refusal.Detail = string(detail.Detail())
+		refusal.HasDetail = true
+		if detail.SQLState == replicatedstate.SQLStateUniqueViolation && refusal.Detail != "" && refusal.Index == "" {
+			refusal.Index = refusal.Detail
+		}
+	}
+	return refusal
 }
 
 func newReplicatedDataRefusal(code uint32, snapshot *Snapshot, table string, cause error) error {

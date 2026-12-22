@@ -90,7 +90,7 @@ func AppendTransactionMutationBytes(
 		for mutationIndex := range batch.Mutations {
 			mutation := &batch.Mutations[mutationIndex]
 			frame[cursor] = byte(mutation.Kind)
-			frame[cursor+1] = timedByte(mutation.Times)
+			frame[cursor+1] = mutationFlags(*mutation)
 			binary.LittleEndian.PutUint16(frame[cursor+2:cursor+4], uint16(len(mutation.Key)))
 			binary.LittleEndian.PutUint32(frame[cursor+4:cursor+8], uint32(mutationWireValueBytes(*mutation)))
 			cursor += mutationHeaderBytes

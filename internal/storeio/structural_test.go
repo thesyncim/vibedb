@@ -567,3 +567,154 @@ func TestStructuralZeroAllocs(t *testing.T) {
 		})
 	}
 }
+
+func structuralAllKindFixtures(n int) []struct {
+	name string
+	rows [][]byte
+	want StructuralKind
+} {
+	rng := rand.New(rand.NewSource(17))
+	base := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+
+	tsRows := make([][]byte, n)
+	for i := range n {
+		tsRows[i] = []byte(base.Add(time.Duration(i*500) * time.Millisecond).Format("2006-01-02T15:04:05.000Z"))
+	}
+	uuidRows := make([][]byte, n)
+	for i := range n {
+		var u [16]byte
+		rng.Read(u[:])
+		uuidRows[i] = formatUUID(nil, u[:], i%3 == 0)
+	}
+	ipRows := make([][]byte, n)
+	for i := range n {
+		ipRows[i] = []byte(fmt.Sprintf("10.%d.%d.%d", (i>>8)&255, i&255, (i*13)&255))
+	}
+	fsstRows := generateFSSTCorpora(n)["urls"]
+	rawRows := make([][]byte, n)
+	for i := range n {
+		// Incompressible high-entropy per-row bytes so EncodeStructuralStrings picks StructuralRaw.
+		buf := make([]byte, 24)
+		rng.Read(buf)
+		rawRows[i] = buf
+	}
+	return []struct {
+		name string
+		rows [][]byte
+		want StructuralKind
+	}{
+		{"timestamp", tsRows, StructuralTimestamp},
+		{"uuid", uuidRows, StructuralUUID},
+		{"ip", ipRows, StructuralIP},
+		{"fsst", fsstRows, StructuralFSST},
+		{"raw", rawRows, StructuralRaw},
+	}
+}
+
+func TestStructuralDecodeIntoZeroAllocs(t *testing.T) {
+	const N = 256
+	fixtures := structuralAllKindFixtures(N)
+	var encScratch StructuralScratch
+	encoded := make([][]byte, len(fixtures))
+	for i, tc := range fixtures {
+		var kind StructuralKind
+		encoded[i], kind = EncodeStructuralStringsInto(nil, tc.rows, &encScratch)
+		if kind != tc.want {
+			t.Fatalf("%s: kind=%s want=%s", tc.name, kind, tc.want)
+		}
+	}
+
+	if err := DecodeStructuralColumnInto(nil, encoded[0]); err != ErrStructuralCorrupt {
+		t.Fatalf("nil dst: got %v, want ErrStructuralCorrupt", err)
+	}
+
+	// Reuse one StructuralColumn across every kind to verify no stale metadata leaks
+	// and every warm DecodeStructuralColumnInto call performs 0 allocations.
+	var col StructuralColumn
+	var rowDst []byte
+	for i, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := encoded[i]
+			if err := DecodeStructuralColumnInto(&col, enc); err != nil {
+				t.Fatalf("DecodeStructuralColumnInto: %v", err)
+			}
+			if col.Kind() != tc.want || col.Len() != N {
+				t.Fatalf("kind=%s len=%d, want %s %d", col.Kind(), col.Len(), tc.want, N)
+			}
+			for r, want := range tc.rows {
+				var err error
+				rowDst, err = col.DecodeRow(rowDst[:0], r)
+				if err != nil || !bytes.Equal(rowDst, want) {
+					t.Fatalf("row %d: got %x err=%v, want %x", r, rowDst, err, want)
+				}
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				if err := DecodeStructuralColumnInto(&col, enc); err != nil {
+					t.Fatalf("DecodeStructuralColumnInto: %v", err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("DecodeStructuralColumnInto(%s) allocs/run = %.2f, want 0", tc.name, allocs)
+			}
+			// Fail-closed: truncation, trailing byte, and bad version must error and reset col.
+			for _, bad := range [][]byte{enc[:len(enc)-1], append(append([]byte(nil), enc...), 0)} {
+				if err := DecodeStructuralColumnInto(&col, bad); err != ErrStructuralCorrupt {
+					t.Fatalf("corrupt input: err=%v, want ErrStructuralCorrupt", err)
+				}
+				if col.Len() != 0 || col.raw != nil {
+					t.Fatalf("failed decode did not reset dst: len=%d raw_nil=%v", col.Len(), col.raw == nil)
+				}
+			}
+			badVer := append([]byte(nil), enc...)
+			badVer[2] = structuralVersion + 1
+			if err := DecodeStructuralColumnInto(&col, badVer); err != ErrStructuralCorrupt {
+				t.Fatalf("bad version: err=%v, want ErrStructuralCorrupt", err)
+			}
+			if col.Len() != 0 || col.raw != nil {
+				t.Fatalf("bad version did not reset dst: len=%d raw_nil=%v", col.Len(), col.raw == nil)
+			}
+		})
+	}
+
+	// Verify FSST corrupt symbol table entry resets dst and fails closed.
+	fsstEnc := encoded[3]
+	badFSST := append([]byte(nil), fsstEnc...)
+	badFSST[structuralHdrLen] = 255 // symCnt ok, but corrupt first symbol length to 0
+	badFSST[structuralHdrLen+1] = 0
+	if err := DecodeStructuralColumnInto(&col, badFSST); err != ErrStructuralCorrupt {
+		t.Fatalf("bad FSST symbol length: err=%v, want ErrStructuralCorrupt", err)
+	}
+	if col.Len() != 0 || col.fsst.symCnt != 0 || col.fsst.data != nil {
+		t.Fatalf("bad FSST did not reset dst: len=%d symCnt=%d data_nil=%v", col.Len(), col.fsst.symCnt, col.fsst.data == nil)
+	}
+}
+
+func BenchmarkStructuralDecode(b *testing.B) {
+	fixtures := structuralAllKindFixtures(256)
+	var encScratch StructuralScratch
+	for _, tc := range fixtures {
+		enc, kind := EncodeStructuralStringsInto(nil, tc.rows, &encScratch)
+		if kind != tc.want {
+			b.Fatalf("%s: kind=%s want=%s", tc.name, kind, tc.want)
+		}
+		b.Run(tc.name+"/alloc", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				col, err := DecodeStructuralColumn(enc)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = col
+			}
+		})
+		b.Run(tc.name+"/into", func(b *testing.B) {
+			var col StructuralColumn
+			b.ReportAllocs()
+			for range b.N {
+				if err := DecodeStructuralColumnInto(&col, enc); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

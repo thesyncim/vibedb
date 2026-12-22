@@ -11,6 +11,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -136,7 +137,135 @@ type engineGroup struct {
 	latestWaveID        WaveID
 	latestWaveDigest    [32]byte
 	latestWaveSequence  uint64
+	meta                engineGroupMetaWords
 }
+
+// engineGroupMetaWords is an inline, pointer-free, atomic-word seqlock snapshot
+// served to wait-free Summary, Metadata, and compacted-base Lookup readers.
+// Because every field is an atomic.Uint64, PersistWave performs zero heap
+// allocations and Go's -race detector observes zero data races.
+type engineGroupMetaWords struct {
+	seq             atomic.Uint64 // 0 = unpublished, odd = updating, even >= 2 = stable
+	hardTerm        atomic.Uint64
+	hardVote        atomic.Uint64
+	hardCommit      atomic.Uint64
+	truncateIndex   atomic.Uint64
+	truncateTerm    atomic.Uint64
+	cpID0           atomic.Uint64
+	cpID1           atomic.Uint64
+	cpIndex         atomic.Uint64
+	cpTerm          atomic.Uint64
+	firstIndex      atomic.Uint64
+	lastIndex       atomic.Uint64
+	nodeIncarnation atomic.Uint64
+	readyID         atomic.Uint64
+	readyDigest0    atomic.Uint64
+	readyDigest1    atomic.Uint64
+}
+
+func (m *engineGroupMetaWords) loadSummary() (GroupSummary, bool) {
+	for {
+		s1 := m.seq.Load()
+		if s1 == 0 {
+			return GroupSummary{}, false
+		}
+		if s1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		var digest [16]byte
+		binary.LittleEndian.PutUint64(digest[0:8], m.readyDigest0.Load())
+		binary.LittleEndian.PutUint64(digest[8:16], m.readyDigest1.Load())
+		out := GroupSummary{
+			LastIndex:       m.lastIndex.Load(),
+			NodeIncarnation: m.nodeIncarnation.Load(),
+			ReadyID:         m.readyID.Load(),
+			ReadyDigest:     digest,
+		}
+		if m.seq.Load() == s1 {
+			return out, true
+		}
+	}
+}
+
+func (m *engineGroupMetaWords) loadMetadata() (GroupMetadata, bool) {
+	for {
+		s1 := m.seq.Load()
+		if s1 == 0 {
+			return GroupMetadata{}, false
+		}
+		if s1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		var cpID [16]byte
+		binary.LittleEndian.PutUint64(cpID[0:8], m.cpID0.Load())
+		binary.LittleEndian.PutUint64(cpID[8:16], m.cpID1.Load())
+		var digest [16]byte
+		binary.LittleEndian.PutUint64(digest[0:8], m.readyDigest0.Load())
+		binary.LittleEndian.PutUint64(digest[8:16], m.readyDigest1.Load())
+		out := GroupMetadata{
+			Hard:            HardState{Term: m.hardTerm.Load(), Vote: m.hardVote.Load(), Commit: m.hardCommit.Load()},
+			TruncateIndex:   m.truncateIndex.Load(),
+			TruncateTerm:    m.truncateTerm.Load(),
+			Checkpoint:      Checkpoint{ID: cpID, Index: m.cpIndex.Load(), Term: m.cpTerm.Load()},
+			FirstIndex:      m.firstIndex.Load(),
+			LastIndex:       m.lastIndex.Load(),
+			NodeIncarnation: m.nodeIncarnation.Load(),
+			ReadyID:         m.readyID.Load(),
+			ReadyDigest:     digest,
+		}
+		if m.seq.Load() == s1 {
+			return out, true
+		}
+	}
+}
+
+type seglogGroupSlot struct {
+	id    uint64
+	group *engineGroup
+}
+
+// seglogGroupTable is an immutable open-addressed power-of-2 group directory
+// plus sorted IDs for wait-free GroupIDs().
+type seglogGroupTable struct {
+	slots []seglogGroupSlot
+	ids   []uint64
+}
+
+func seglogGroupHash(id uint64) uint64 {
+	h := id ^ 0x9e3779b97f4a7c15
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
+}
+
+func (g *engineGroup) publishMetaLocked() {
+	last := durableLast(g)
+	base := max(g.Checkpoint.Index, g.TruncateIndex)
+	m := &g.meta
+	seq := m.seq.Load()
+	m.seq.Store(seq + 1) // odd = updating
+	m.hardTerm.Store(g.Hard.Term)
+	m.hardVote.Store(g.Hard.Vote)
+	m.hardCommit.Store(g.Hard.Commit)
+	m.truncateIndex.Store(g.TruncateIndex)
+	m.truncateTerm.Store(g.TruncateTerm)
+	m.cpID0.Store(binary.LittleEndian.Uint64(g.Checkpoint.ID[0:8]))
+	m.cpID1.Store(binary.LittleEndian.Uint64(g.Checkpoint.ID[8:16]))
+	m.cpIndex.Store(g.Checkpoint.Index)
+	m.cpTerm.Store(g.Checkpoint.Term)
+	m.firstIndex.Store(base + 1)
+	m.lastIndex.Store(last)
+	m.nodeIncarnation.Store(g.NodeIncarnation)
+	m.readyID.Store(g.ReadyID)
+	m.readyDigest0.Store(binary.LittleEndian.Uint64(g.ReadyDigest[0:8]))
+	m.readyDigest1.Store(binary.LittleEndian.Uint64(g.ReadyDigest[8:16]))
+	m.seq.Store(seq + 2) // even >= 2 = stable
+}
+
 type segmentReaderState uint8
 
 const (
@@ -291,6 +420,60 @@ type Engine struct {
 	entryArenas         [2][]EntryLocation
 	entryArenaActive    uint8
 	entryArenaReady     bool
+	groupsSnap          atomic.Pointer[seglogGroupTable]
+	logReady            atomic.Bool
+}
+
+func (e *Engine) usableRCU() bool {
+	return e != nil && e.logReady.Load() && e.log != nil && e.log.publishedFailure.Load() == nil
+}
+
+func (e *Engine) lookupGroupRCU(group uint64) *engineGroup {
+	tab := e.groupsSnap.Load()
+	if tab == nil || len(tab.slots) == 0 {
+		return nil
+	}
+	mask := uint64(len(tab.slots) - 1)
+	for at := seglogGroupHash(group) & mask; ; at = (at + 1) & mask {
+		s := tab.slots[at]
+		if s.group == nil {
+			return nil
+		}
+		if s.id == group {
+			return s.group
+		}
+	}
+}
+
+func (e *Engine) publishGroupsLocked() {
+	if len(e.groups) == 0 {
+		e.groupsSnap.Store(&seglogGroupTable{})
+		return
+	}
+	size := 16
+	for size < len(e.groups)*2 {
+		size <<= 1
+	}
+	slots := make([]seglogGroupSlot, size)
+	ids := make([]uint64, 0, len(e.groups))
+	mask := uint64(size - 1)
+	for id, g := range e.groups {
+		ids = append(ids, id)
+		at := seglogGroupHash(id) & mask
+		for slots[at].group != nil {
+			at = (at + 1) & mask
+		}
+		slots[at] = seglogGroupSlot{id: id, group: g}
+	}
+	slices.Sort(ids)
+	e.groupsSnap.Store(&seglogGroupTable{slots: slots, ids: ids})
+}
+
+func (e *Engine) publishAllMetaLocked() {
+	for _, g := range e.groups {
+		g.publishMetaLocked()
+	}
+	e.publishGroupsLocked()
 }
 
 type waveState struct {
@@ -464,6 +647,8 @@ func CreateEngineAuthenticated(dir string, logID [16]byte, authKey [32]byte, seg
 	if l.active != nil {
 		e.activeReader = &segmentReader{id: l.state.ActiveID, generation: l.state.ActiveGeneration, file: l.active, state: segmentReaderAccepting}
 	}
+	e.publishAllMetaLocked()
+	e.logReady.Store(l.active != nil)
 	e.startSealer()
 	return e, nil
 }
@@ -609,6 +794,7 @@ func (e *Engine) Close() error {
 	defer e.persistMu.Unlock()
 	e.metaMu.Lock()
 	defer e.metaMu.Unlock()
+	e.logReady.Store(false)
 	if e.log == nil {
 		return err
 	}
@@ -1173,7 +1359,10 @@ func (e *Engine) ReserveGroup(group uint64, entries int) error {
 		if err := e.reserveBuildGroups(buildGroups); err != nil {
 			return err
 		}
-		e.groups[group] = &engineGroup{entryLimit: entries, owner: e, id: group}
+		g = &engineGroup{entryLimit: entries, owner: e, id: group}
+		g.publishMetaLocked()
+		e.groups[group] = g
+		e.publishGroupsLocked()
 		return nil
 	}
 	if entries < len(g.Entries) {
@@ -1389,42 +1578,36 @@ func (e *Engine) Group(group uint64) (GroupState, bool) {
 
 // Summary returns the mutation admission cursor without cloning entry indexes.
 func (e *Engine) Summary(group uint64) (GroupSummary, bool) {
-	if e == nil {
+	if !e.usableRCU() {
 		return GroupSummary{}, false
 	}
-	e.metaMu.RLock()
-	defer e.metaMu.RUnlock()
-	if e.log.usable() != nil {
+	g := e.lookupGroupRCU(group)
+	if g == nil {
 		return GroupSummary{}, false
 	}
-	g, ok := e.groups[group]
-	if !ok {
-		return GroupSummary{}, false
-	}
-	last := durableLast(g)
-	return GroupSummary{LastIndex: last, NodeIncarnation: g.NodeIncarnation, ReadyID: g.ReadyID, ReadyDigest: g.ReadyDigest}, true
+	return g.meta.loadSummary()
 }
 
 func (e *Engine) Metadata(group uint64) (GroupMetadata, bool) {
-	if e == nil {
+	if !e.usableRCU() {
 		return GroupMetadata{}, false
 	}
-	e.metaMu.RLock()
-	defer e.metaMu.RUnlock()
-	if e.log.usable() != nil {
+	g := e.lookupGroupRCU(group)
+	if g == nil {
 		return GroupMetadata{}, false
 	}
-	g, ok := e.groups[group]
-	if !ok {
-		return GroupMetadata{}, false
-	}
-	base := max(g.Checkpoint.Index, g.TruncateIndex)
-	return GroupMetadata{Hard: g.Hard, TruncateIndex: g.TruncateIndex, TruncateTerm: g.TruncateTerm, Checkpoint: g.Checkpoint, FirstIndex: base + 1, LastIndex: durableLast(g), NodeIncarnation: g.NodeIncarnation, ReadyID: g.ReadyID, ReadyDigest: g.ReadyDigest}, true
+	return g.meta.loadMetadata()
 }
 
 // GroupIDs returns recovered group IDs in canonical order. The allocation is
 // confined to the Open/control path.
 func (e *Engine) GroupIDs() []uint64 {
+	if e == nil {
+		return nil
+	}
+	if tab := e.groupsSnap.Load(); tab != nil {
+		return slices.Clone(tab.ids)
+	}
 	e.metaMu.RLock()
 	defer e.metaMu.RUnlock()
 	ids := make([]uint64, 0, len(e.groups))
@@ -1460,6 +1643,24 @@ func (e *Engine) LookupExact(group, index uint64) (location EntryLocation, term 
 func (e *Engine) lookupExactRef(group, index uint64, pinReader bool) (location EntryLocation, term uint64, compacted, ok bool, reader *segmentReader, err error) {
 	if e == nil {
 		return EntryLocation{}, 0, false, false, nil, ErrPoisoned
+	}
+	if !e.usableRCU() {
+		return EntryLocation{}, 0, false, false, nil, ErrPoisoned
+	}
+	if g := e.lookupGroupRCU(group); g != nil {
+		if m, mok := g.meta.loadMetadata(); mok {
+			base := max(m.Checkpoint.Index, m.TruncateIndex)
+			if index < base {
+				return EntryLocation{}, 0, true, false, nil, nil
+			}
+			if index == base {
+				baseTerm := m.TruncateTerm
+				if m.Checkpoint.Index == base {
+					baseTerm = m.Checkpoint.Term
+				}
+				return EntryLocation{}, baseTerm, false, true, nil, nil
+			}
+		}
 	}
 	for attempt := 0; attempt < 4; attempt++ {
 		e.metaMu.RLock()
@@ -2057,6 +2258,18 @@ func (e *Engine) PersistWave(w Wave) error {
 		if err = e.applyEvent(event, e.log.state.ActiveID, true); err != nil {
 			return e.log.poison(err)
 		}
+	}
+	newGroup := false
+	for i := range w.Batches {
+		if g := e.groups[w.Batches[i].GroupID]; g != nil {
+			if g.meta.seq.Load() == 0 {
+				newGroup = true
+			}
+			g.publishMetaLocked()
+		}
+	}
+	if newGroup {
+		e.publishGroupsLocked()
 	}
 	e.applySequence = 0
 	e.lastAppendGroups = len(w.Batches)
@@ -3656,6 +3869,8 @@ func openEngineAuthenticatedObserved(dir string, startupSync func(*os.File) erro
 		e.activeReader = &segmentReader{id: l.state.ActiveID, generation: l.state.ActiveGeneration, file: l.active, state: segmentReaderAccepting}
 	}
 	e.waveLimit = len(e.waves)
+	e.publishAllMetaLocked()
+	e.logReady.Store(l.active != nil)
 	e.startSealer()
 	return e, nil
 }

@@ -965,12 +965,10 @@ func TestReplicatedMuxAcquireSlotCancelNoDeadlock(t *testing.T) {
 	}
 
 	// Verify all slots were returned and freeWaiters == 0.
-	mux.freeMu.Lock()
-	gotFree := len(mux.freeStack)
-	gotWaiters := mux.freeWaiters
-	mux.freeMu.Unlock()
+	gotFree := mux.freeSlotCount()
+	gotWaiters := mux.freeWaiters.Load()
 	if gotFree != 2 || gotWaiters != 0 {
-		t.Fatalf("after stress: len(freeStack)=%d freeWaiters=%d, want 2 and 0", gotFree, gotWaiters)
+		t.Fatalf("after stress: freeSlots=%d freeWaiters=%d, want 2 and 0", gotFree, gotWaiters)
 	}
 
 	t.Run("missed_wakeup_on_cancel_after_wake", func(t *testing.T) {
@@ -1006,9 +1004,7 @@ func TestReplicatedMuxAcquireSlotCancelNoDeadlock(t *testing.T) {
 			}()
 
 			for {
-				m1.freeMu.Lock()
-				w := m1.freeWaiters
-				m1.freeMu.Unlock()
+				w := m1.freeWaiters.Load()
 				if w == 2 {
 					break
 				}
