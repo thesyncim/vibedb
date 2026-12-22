@@ -236,3 +236,46 @@ colwire is behind on the round trip of one-row wide12, timestamps and lowcard
 replies, by 18 to 77 ns, and on 32-row timestamps and lowcard replies, by 24 and
 6 ns a row. Encoding alone is slower at 32 rows for every shape but ints3;
 the decoder makes that back on orders6, wide12 and jsondoc.
+
+# String compression
+
+Text columns of a shard reply may code a section with a table of up to 255
+symbols of one to eight bytes, trained on a sample of that section
+(internal/colwire/symbols.go). Strings that are one number between constant
+text, such as user17@example.com, are sent as the text once and the numbers as
+integers (number.go).
+
+B/row at 4,096 rows. "whole+LZ4" is LZ4 over the finished batch, which replies
+do not use.
+
+| shape | JSON | without | numbers only | numbers and symbols | whole+LZ4 | JSON / result |
+|---|---|---|---|---|---|---|
+| orders6 | 94.0 | 23.04 | 23.04 | 10.79 | 10.18 | 8.7x |
+| wide12 | 191.5 | 66.14 | 46.10 | 20.39 | 19.94 | 9.4x |
+| jsondoc, as text | 127.2 | 105.48 | 105.48 | 31.23 | 23.59 | 4.1x |
+| text3 | 197.0 | 180.63 | 180.63 | 97.35 | 88.33 | 2.0x |
+| events7 | 69.3 | 7.39 | 7.39 | 7.39 | 7.42 | 9.4x |
+
+events7 is a numeric shape with realistic values: a sequential id, a skewed
+reference, a millisecond clock, small counts, a duration and an amount. Its
+generator produces 48.8 random bits a row, so no format can go below 6.10
+B/row, 11.4x smaller than JSON.
+
+Stored rows to reply bytes at the shard, CPU cycles per row, median of three
+alternating passes with the range in brackets, on a loaded machine. JSON is
+commit c39dc149b.
+
+| shape | rows | JSON | without symbols | with |
+|---|---|---|---|---|
+| orders6 | 4,096 | 2,573 (2,522-3,153) | 532 (518-745) | 933 (591-991) |
+| wide12 | 4,096 | 4,005 (3,990-4,286) | 945 (920-1,583) | 1,661 (1,201-2,033) |
+| jsondoc | 4,096 | 5,094 (4,885-5,841) | 568 (434-761) | 1,539 (1,252-1,643) |
+| text3 | 4,096 | 2,151 (2,117-2,211) | 863 (672-960) | 2,959 (2,263-3,437) |
+| events7 | 4,096 | 2,130 (2,092-2,149) | 407 (265-504) | 320 (276-426) |
+| orders6 | 32 | 3,155 (2,875-3,946) | 962 (868-1,442) | 1,187 (878-1,453) |
+| wide12 | 32 | 4,769 (4,664-6,030) | 1,643 (1,617-3,014) | 2,339 (1,662-2,614) |
+
+text3, which is nothing but high-cardinality text, costs more cycles than JSON
+in every pass, for half the bytes. Sections under 32 KiB are never coded:
+training a table costs more than they save, so a 32-row reply changes only
+where the number layout applies.
