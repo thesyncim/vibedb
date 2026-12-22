@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/cpu"
 )
 
 const (
@@ -127,6 +129,10 @@ type statKey struct {
 type statEntry struct {
 	key             statKey
 	normalizedQuery string
+	ref             atomic.Bool
+	lastAccess      atomic.Uint64
+
+	mu              sync.Mutex
 	calls           uint64
 	errors          uint64
 	totalExecNs     int64
@@ -139,14 +145,24 @@ type statEntry struct {
 	sharedBlksRead  int64
 	tempBlksWritten int64
 	lastSeenAt      time.Time
+}
 
-	// Intrusive doubly-linked LRU pointers (head = MRU, tail = LRU).
-	prev *statEntry
-	next *statEntry
+func newStatEntry(key statKey, normalizedQuery string) *statEntry {
+	return &statEntry{
+		key:             key,
+		normalizedQuery: normalizedQuery,
+	}
+}
+
+func (e *statEntry) touch() {
+	if !e.ref.Load() {
+		e.ref.Store(true)
+	}
 }
 
 func (e *statEntry) update(obs Observation, ts time.Time) {
 	execNs := max(obs.ExecTimeNs, 0)
+	e.mu.Lock()
 	e.calls++
 	if obs.Err {
 		e.errors++
@@ -158,14 +174,11 @@ func (e *statEntry) update(obs Observation, ts time.Time) {
 	if e.calls == 1 || execNs > e.maxExecNs {
 		e.maxExecNs = execNs
 	}
-
-	// Welford's online algorithm for numerically stable mean and variance.
 	x := float64(execNs)
 	delta := x - e.meanExecNs
 	e.meanExecNs += delta / float64(e.calls)
 	delta2 := x - e.meanExecNs
 	e.m2 += delta * delta2
-
 	if obs.Rows > 0 {
 		e.rows += obs.Rows
 	}
@@ -181,97 +194,45 @@ func (e *statEntry) update(obs Observation, ts time.Time) {
 	if ts.After(e.lastSeenAt) {
 		e.lastSeenAt = ts
 	}
+	e.mu.Unlock()
 }
 
 func (e *statEntry) snapshot() StatementStat {
+	e.mu.Lock()
+	calls := e.calls
+	mean := e.meanExecNs
+	m2 := e.m2
 	stddev := 0.0
-	if e.calls > 0 && e.m2 > 0 {
-		stddev = math.Sqrt(e.m2 / float64(e.calls))
+	if calls > 0 && m2 > 0 {
+		stddev = math.Sqrt(m2 / float64(calls))
 	}
-	return StatementStat{
+	st := StatementStat{
 		QueryID:          e.key.queryID,
 		NormalizedQuery:  e.normalizedQuery,
 		DBName:           e.key.dbName,
 		UserName:         e.key.userName,
-		Calls:            e.calls,
+		Calls:            calls,
 		Errors:           e.errors,
 		TotalExecTimeNs:  e.totalExecNs,
 		MinExecTimeNs:    e.minExecNs,
 		MaxExecTimeNs:    e.maxExecNs,
-		MeanExecTimeNs:   e.meanExecNs,
+		MeanExecTimeNs:   mean,
 		StdDevExecTimeNs: stddev,
-		M2:               e.m2,
+		M2:               m2,
 		Rows:             e.rows,
 		SharedBlksHit:    e.sharedBlksHit,
 		SharedBlksRead:   e.sharedBlksRead,
 		TempBlksWritten:  e.tempBlksWritten,
 		LastSeenAt:       e.lastSeenAt,
 	}
+	e.mu.Unlock()
+	return st
 }
 
 type statShard struct {
-	mu       sync.Mutex
-	capacity int
-	entries  map[statKey]*statEntry
-	head     *statEntry // MRU
-	tail     *statEntry // LRU
-	_        [32]byte   // pad to reduce false sharing across adjacent shards
-}
-
-func (s *statShard) moveToFront(e *statEntry) {
-	if s.head == e {
-		return
-	}
-	s.unlink(e)
-	s.pushFront(e)
-}
-
-func (s *statShard) pushFront(e *statEntry) {
-	e.prev = nil
-	e.next = s.head
-	if s.head != nil {
-		s.head.prev = e
-	} else {
-		s.tail = e
-	}
-	s.head = e
-}
-
-func (s *statShard) unlink(e *statEntry) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		s.head = e.next
-	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		s.tail = e.prev
-	}
-	e.prev = nil
-	e.next = nil
-}
-
-func (s *statShard) evictLRU() bool {
-	if s.tail == nil {
-		return false
-	}
-	victim := s.tail
-	s.unlink(victim)
-	delete(s.entries, victim.key)
-	return true
-}
-
-// Registry tracks bounded per-statement SQL execution statistics across 64
-// lock-sharded buckets with O(1) LRU eviction when capacity is reached.
-type Registry struct {
-	maxStatements int
-	activeShards  int
-	shards        [NumShards]statShard
-	clock         func() time.Time
-
-	tracked         atomic.Int64
-	evictions       atomic.Uint64
+	_               cpu.CacheLinePad
+	snap            atomic.Pointer[map[statKey]*statEntry]
+	_               cpu.CacheLinePad
 	callsTotal      atomic.Uint64
 	errorsTotal     atomic.Uint64
 	rowsTotal       atomic.Int64
@@ -279,6 +240,73 @@ type Registry struct {
 	latencyCount    atomic.Uint64
 	latencySumUS    atomic.Uint64
 	latencyBuckets  [LatencyBucketCount]atomic.Uint64
+	tracked         atomic.Int64
+	evictions       atomic.Uint64
+
+	mu       sync.Mutex
+	clock    uint64
+	capacity int
+	entries  map[statKey]*statEntry
+	_        cpu.CacheLinePad
+}
+
+func (s *statShard) observeLatency(us uint64) {
+	s.latencyCount.Add(1)
+	s.latencySumUS.Add(us)
+	bucket := LatencyBucketCount - 1
+	for i, bound := range LatencyBucketBoundsUS {
+		if us <= bound {
+			bucket = i
+			break
+		}
+	}
+	s.latencyBuckets[bucket].Add(1)
+}
+
+func (s *statShard) publishLocked() {
+	cp := make(map[statKey]*statEntry, len(s.entries))
+	for k, v := range s.entries {
+		cp[k] = v
+	}
+	s.snap.Store(&cp)
+}
+
+func (s *statShard) evictSecondChanceLocked() bool {
+	if len(s.entries) == 0 {
+		return false
+	}
+	var (
+		victimKey statKey
+		victimTS  uint64
+		found     bool
+	)
+	for k, e := range s.entries {
+		if e.ref.Swap(false) {
+			s.clock++
+			e.lastAccess.Store(s.clock)
+		}
+		ts := e.lastAccess.Load()
+		if !found || ts < victimTS {
+			victimKey = k
+			victimTS = ts
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(s.entries, victimKey)
+	return true
+}
+
+// Registry tracks bounded per-statement SQL execution statistics across 64
+// cache-line-padded shards with wait-free RCU snapshot lookups, lock-free
+// per-entry/per-shard counters, and second-chance LRU eviction.
+type Registry struct {
+	maxStatements int
+	activeShards  int
+	shards        [NumShards]statShard
+	clock         func() time.Time
 }
 
 // NewRegistry creates a Registry retaining at most maxStatements distinct
@@ -320,13 +348,15 @@ func (r *Registry) MaxStatements() int {
 	return r.maxStatements
 }
 
-// Record normalizes obs.SQL, updates top-level atomic metrics and the sharded
-// statement entry, and returns the deterministic 64-bit QueryID.
+// Record normalizes obs.SQL into a stack buffer, updates per-shard atomic
+// metrics and the RCU statement entry without taking a shard mutex on warm
+// hits, and returns the deterministic 64-bit QueryID.
 func (r *Registry) Record(obs Observation) uint64 {
 	if r == nil || obs.SQL == "" {
 		return 0
 	}
-	normalized, qid := NormalizeSQL(obs.SQL)
+	var normBuf [512]byte
+	norm, qid := normalizeSQLInto(normBuf[:0], obs.SQL)
 	if qid == 0 {
 		return 0
 	}
@@ -335,54 +365,62 @@ func (r *Registry) Record(obs Observation) uint64 {
 		ts = r.clock()
 	}
 
-	execNs := max(obs.ExecTimeNs, 0)
-	r.callsTotal.Add(1)
-	if obs.Err {
-		r.errorsTotal.Add(1)
-	}
-	if obs.Rows > 0 {
-		r.rowsTotal.Add(obs.Rows)
-	}
-	r.execTimeNsTotal.Add(uint64(execNs))
-	r.observeLatency(uint64(execNs) / 1000)
-
 	shardIdx := 0
 	if r.activeShards == NumShards {
 		shardIdx = int(qid & (NumShards - 1))
 	}
 	shard := &r.shards[shardIdx]
+
+	execNs := max(obs.ExecTimeNs, 0)
+	shard.callsTotal.Add(1)
+	if obs.Err {
+		shard.errorsTotal.Add(1)
+	}
+	if obs.Rows > 0 {
+		shard.rowsTotal.Add(obs.Rows)
+	}
+	shard.execTimeNsTotal.Add(uint64(execNs))
+	shard.observeLatency(uint64(execNs) / 1000)
+
 	key := statKey{
 		queryID:  qid,
 		dbName:   obs.DBName,
 		userName: obs.UserName,
 	}
 
+	// Wait-free RCU fast path: zero shard locks, zero heap allocations.
+	if snap := shard.snap.Load(); snap != nil {
+		if entry := (*snap)[key]; entry != nil {
+			entry.update(obs, ts)
+			entry.touch()
+			return qid
+		}
+	}
+
 	shard.mu.Lock()
-	entry, ok := shard.entries[key]
-	if ok {
-		entry.update(obs, ts)
-		shard.moveToFront(entry)
+	if entry, ok := shard.entries[key]; ok {
 		shard.mu.Unlock()
+		entry.update(obs, ts)
+		entry.touch()
 		return qid
 	}
 
 	var evicted bool
 	if len(shard.entries) >= shard.capacity {
-		evicted = shard.evictLRU()
+		evicted = shard.evictSecondChanceLocked()
 	}
-	entry = &statEntry{
-		key:             key,
-		normalizedQuery: normalized,
-	}
+	entry := newStatEntry(key, string(norm))
+	shard.clock++
+	entry.lastAccess.Store(shard.clock)
 	entry.update(obs, ts)
 	shard.entries[key] = entry
-	shard.pushFront(entry)
+	shard.publishLocked()
 	shard.mu.Unlock()
 
 	if evicted {
-		r.evictions.Add(1)
+		shard.evictions.Add(1)
 	} else {
-		r.tracked.Add(1)
+		shard.tracked.Add(1)
 	}
 	return qid
 }
@@ -399,30 +437,23 @@ func (r *Registry) RecordQuery(dbName, userName, sql string, d time.Duration, ro
 	})
 }
 
-func (r *Registry) observeLatency(us uint64) {
-	r.latencyCount.Add(1)
-	r.latencySumUS.Add(us)
-	bucket := LatencyBucketCount - 1
-	for i, bound := range LatencyBucketBoundsUS {
-		if us <= bound {
-			bucket = i
-			break
-		}
-	}
-	r.latencyBuckets[bucket].Add(1)
-}
-
 // Snapshot returns a sorted, optionally filtered and limited slice of
-// StatementStat entries across all shards.
+// StatementStat entries across all shards using lock-free RCU snapshot loads.
 func (r *Registry) Snapshot(opts SnapshotOptions) []StatementStat {
 	if r == nil {
 		return nil
 	}
-	out := make([]StatementStat, 0, max(int(r.tracked.Load()), 0))
+	var tracked int64
 	for i := 0; i < r.activeShards; i++ {
-		shard := &r.shards[i]
-		shard.mu.Lock()
-		for _, e := range shard.entries {
+		tracked += r.shards[i].tracked.Load()
+	}
+	out := make([]StatementStat, 0, max(int(tracked), 0))
+	for i := 0; i < r.activeShards; i++ {
+		snap := r.shards[i].snap.Load()
+		if snap == nil {
+			continue
+		}
+		for _, e := range *snap {
 			if opts.DBName != "" && e.key.dbName != opts.DBName {
 				continue
 			}
@@ -431,29 +462,29 @@ func (r *Registry) Snapshot(opts SnapshotOptions) []StatementStat {
 			}
 			out = append(out, e.snapshot())
 		}
-		shard.mu.Unlock()
 	}
 	return sortAndLimitStatements(out, opts)
 }
 
-// SummarySnapshot returns O(1) lock-free aggregate counters for Prometheus metrics.
+// SummarySnapshot returns lock-free aggregate counters summed across shards.
 func (r *Registry) SummarySnapshot() RegistrySummary {
 	if r == nil {
 		return RegistrySummary{}
 	}
-	s := RegistrySummary{
-		Tracked:         r.tracked.Load(),
-		MaxStatements:   r.maxStatements,
-		Evictions:       r.evictions.Load(),
-		CallsTotal:      r.callsTotal.Load(),
-		ErrorsTotal:     r.errorsTotal.Load(),
-		RowsTotal:       r.rowsTotal.Load(),
-		ExecTimeNsTotal: r.execTimeNsTotal.Load(),
-		LatencyCount:    r.latencyCount.Load(),
-		LatencySumUS:    r.latencySumUS.Load(),
-	}
-	for i := range s.LatencyBuckets {
-		s.LatencyBuckets[i] = r.latencyBuckets[i].Load()
+	s := RegistrySummary{MaxStatements: r.maxStatements}
+	for i := 0; i < r.activeShards; i++ {
+		sh := &r.shards[i]
+		s.Tracked += sh.tracked.Load()
+		s.Evictions += sh.evictions.Load()
+		s.CallsTotal += sh.callsTotal.Load()
+		s.ErrorsTotal += sh.errorsTotal.Load()
+		s.RowsTotal += sh.rowsTotal.Load()
+		s.ExecTimeNsTotal += sh.execTimeNsTotal.Load()
+		s.LatencyCount += sh.latencyCount.Load()
+		s.LatencySumUS += sh.latencySumUS.Load()
+		for b := range s.LatencyBuckets {
+			s.LatencyBuckets[b] += sh.latencyBuckets[b].Load()
+		}
 	}
 	return s
 }
@@ -467,20 +498,20 @@ func (r *Registry) Reset() {
 		shard := &r.shards[i]
 		shard.mu.Lock()
 		clear(shard.entries)
-		shard.head = nil
-		shard.tail = nil
+		shard.clock = 0
+		shard.snap.Store(nil)
+		shard.tracked.Store(0)
+		shard.evictions.Store(0)
+		shard.callsTotal.Store(0)
+		shard.errorsTotal.Store(0)
+		shard.rowsTotal.Store(0)
+		shard.execTimeNsTotal.Store(0)
+		shard.latencyCount.Store(0)
+		shard.latencySumUS.Store(0)
+		for b := range shard.latencyBuckets {
+			shard.latencyBuckets[b].Store(0)
+		}
 		shard.mu.Unlock()
-	}
-	r.tracked.Store(0)
-	r.evictions.Store(0)
-	r.callsTotal.Store(0)
-	r.errorsTotal.Store(0)
-	r.rowsTotal.Store(0)
-	r.execTimeNsTotal.Store(0)
-	r.latencyCount.Store(0)
-	r.latencySumUS.Store(0)
-	for i := range r.latencyBuckets {
-		r.latencyBuckets[i].Store(0)
 	}
 }
 
