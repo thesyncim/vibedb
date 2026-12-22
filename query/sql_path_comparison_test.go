@@ -399,6 +399,8 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 588 before transaction-stable now() (#982): the program gains the
 		// resolved Clock, two int64 instants that are 4-byte aligned on
 		// 386 (+16B, measured with the compiler's linux/386 sizes).
+		// 604 before replicated apply replays an entry's times: the
+		// submission instant (+8B) and the replay flag (+4B with padding).
 		if got := unsafe.Sizeof(statementScalar{}); got != 616 {
 			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 616", got)
 		}
