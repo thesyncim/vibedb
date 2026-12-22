@@ -1328,8 +1328,11 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, err
 		}
 		tm, err := parseFlexibleTimestamp(tsStr)
+		infinite, isInfinite := "", false
 		if err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: %v", ErrScalarInvalidText, err)
+			if infinite, isInfinite = sqlast.InfiniteTimestamp(tsStr); !isInfinite {
+				return statementScalarValue{}, fmt.Errorf("%w: %v", ErrScalarInvalidText, err)
+			}
 		}
 		tm = tm.UTC()
 		var trunc time.Time
@@ -1348,6 +1351,9 @@ func (r *statementScalar) evalFunc(
 			trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), tm.Second(), 0, time.UTC)
 		default:
 			return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
+		}
+		if isInfinite {
+			return statementScalarValue{value: scalar{kind: kindString, sval: infinite}}, nil
 		}
 		start := len(*arena)
 		*arena = appendCanonicalTimestampUTC(*arena, trunc)
@@ -3298,6 +3304,15 @@ func addPGInterval(ts time.Time, years, months, days int, dur time.Duration) tim
 func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtract bool) (scalar, bool) {
 	ts, hasTime, ok := parseTimestampForArith(tsStr)
 	if !ok {
+		// An infinite timestamp stays the same whatever is added to it.
+		if infinite, ok := sqlast.InfiniteTimestamp(tsStr); ok {
+			_, _, _, _, ok = parsePGInterval(intervalStr)
+			return scalar{kind: kindString, sval: infinite}, ok
+		}
+		if infinite, ok := sqlast.InfiniteTimestamp(intervalStr); ok && !subtract {
+			_, _, _, _, ok = parsePGInterval(tsStr)
+			return scalar{kind: kindString, sval: infinite}, ok
+		}
 		if !subtract {
 			// Support commutative INTERVAL + TIMESTAMP addition.
 			if ts2, hasTime2, ok2 := parseTimestampForArith(intervalStr); ok2 {

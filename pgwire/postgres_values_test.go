@@ -98,6 +98,10 @@ var postgresValues = []struct{ typ, input, text, binary string }{
 	{`text`, `café "quoted"`, `café "quoted"`, "636166c3a9202271756f74656422"},
 	{`bool`, `true`, `t`, "01"},
 	{`bool`, `false`, `f`, "00"},
+	{`timestamp`, `infinity`, `infinity`, "7fffffffffffffff"},
+	{`timestamp`, `-infinity`, `-infinity`, "8000000000000000"},
+	{`timestamptz`, `infinity`, `infinity`, "7fffffffffffffff"},
+	{`timestamptz`, `-infinity`, `-infinity`, "8000000000000000"},
 }
 
 // postgresDifferences are values, written as SQL expressions, that a table
@@ -113,9 +117,6 @@ var postgresDifferences = []struct{ typ, input, text, binary string }{
 	{`numeric`, `'NaN'`, `NaN`, "00000000c0000000"},
 	{`numeric`, `'Infinity'`, `Infinity`, "00000000d0000020"},
 	{`numeric`, `'-Infinity'`, `-Infinity`, "00000000f0000020"},
-	{`timestamp`, `'infinity'`, `infinity`, "7fffffffffffffff"},
-	{`timestamp`, `'-infinity'`, `-infinity`, "8000000000000000"},
-	{`timestamptz`, `'infinity'`, `infinity`, "7fffffffffffffff"},
 	{`json`, `'null'`, `null`, "6e756c6c"},
 	{`json`, `'"é"'`, `"é"`, "22c3a922"},
 	{`json`, `'{"b":1, "a":[1.50,null]}'`, `{"b":1, "a":[1.50,null]}`, "7b2262223a312c202261223a5b312e35302c6e756c6c5d7d"},

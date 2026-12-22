@@ -242,6 +242,20 @@ func AppendCanonicalTimestamptzUTC(dst []byte, t time.Time) []byte {
 	return t.UTC().Truncate(time.Microsecond).AppendFormat(dst, CanonicalTimestamptzLayout)
 }
 
+// InfiniteTimestamp returns the stored form of PostgreSQL's infinite
+// timestamps and dates. As text, -infinity sorts before every canonical
+// timestamp and infinity after them.
+func InfiniteTimestamp(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	switch {
+	case equalFoldASCII(s, "infinity"), equalFoldASCII(s, "+infinity"):
+		return "infinity", true
+	case equalFoldASCII(s, "-infinity"):
+		return "-infinity", true
+	}
+	return "", false
+}
+
 // CanonicalizeTimestamptzUTC parses s and returns its fixed-width UTC
 // microsecond spelling (shifting any timezone offset to UTC). Results whose
 // UTC year falls outside [0000, 9999] are rejected so the 27-byte fixed-width
@@ -253,7 +267,7 @@ func CanonicalizeTimestamptzUTC(s string) (string, bool) {
 	}
 	t, ok := ParseTimestamp(s)
 	if !ok {
-		return "", false
+		return InfiniteTimestamp(s)
 	}
 	utc := t.UTC().Truncate(time.Microsecond)
 	if y := utc.Year(); y < 0 || y > 9999 {
@@ -273,7 +287,7 @@ func CanonicalizeTimestampNoTZ(s string) (string, bool) {
 	}
 	t, ok := ParseTimestampNoTZ(s)
 	if !ok {
-		return "", false
+		return InfiniteTimestamp(s)
 	}
 	utc := t.UTC().Truncate(time.Microsecond)
 	if y := utc.Year(); y < 0 || y > 9999 {

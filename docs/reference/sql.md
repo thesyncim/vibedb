@@ -168,8 +168,8 @@ PostgreSQL's input rules and store PostgreSQL's output form:
 | `BYTEA` | `'abc'`, `'\x0A0B'` | `\x616263`, `\x0a0b` |
 | `TIMESTAMP`, `TIMESTAMPTZ` | `'2026-01-02 03:04:05+02'` | `2026-01-02T01:04:05.000000Z` (UTC, microseconds) |
 
-Dates read with `DateStyle` `ISO, MDY`. They cover years 1 to 9999 plus
-`infinity` and `-infinity`, so text order stays date order. Rejected text
+Dates read with `DateStyle` `ISO, MDY`. Dates and timestamps cover years 1 to
+9999 plus `infinity` and `-infinity`, so text order stays time order. Rejected text
 fails with PostgreSQL's SQLSTATE: `22007` for text that is not the type,
 `22008` for a field out of range such as `2024-02-30`, `22009` for a zone
 offset beyond 15:59, `22015` for an interval field overflow, `22P02` for a
