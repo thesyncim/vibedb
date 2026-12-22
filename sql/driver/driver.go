@@ -703,7 +703,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		}
 	}
 	if c.memory != nil {
-		if err := prepareMemoryStatement(tree); err != nil {
+		if err := prepareMemoryStatement(src, tree); err != nil {
 			return nil, err
 		}
 	}

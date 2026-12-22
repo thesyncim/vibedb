@@ -18,6 +18,7 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 		sql  string
 	}{
 		{"partial-where", `CREATE UNIQUE INDEX by_email_active ON messages (email) WHERE active = true`},
+		{"expression", `CREATE UNIQUE INDEX by_email_lower ON messages (lower(email))`},
 		{"include", `CREATE UNIQUE INDEX by_email_inc ON messages (email) INCLUDE (kind)`},
 		{"access-method", `CREATE UNIQUE INDEX by_email_tin ON messages USING tin (email)`},
 	}

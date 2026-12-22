@@ -26,6 +26,9 @@ func TestTempTableRF3ClusterAutocommitAndIsolation(t *testing.T) {
 	if len(ret) != 1 || ret[0][0] != "1" || ret[0][1] != "10" {
 		t.Fatalf("INSERT RETURNING on temp table = %v, want [[1 10]]", ret)
 	}
+	// A unique index that would drop the expression or the condition.
+	requireWireSQLState(t, "expression", sessA.query(t, `CREATE UNIQUE INDEX u ON scratch (lower(code))`), "0A000")
+	requireWireSQLState(t, "condition", sessA.query(t, `CREATE UNIQUE INDEX u ON scratch (score) WHERE score > 5`), "0A000")
 	// CHECK violation -> SQLSTATE 23514.
 	if code := wireErrorSQLState(t, sessA.query(t, `INSERT INTO scratch (code, score) VALUES ('bad', -1)`)); code != "23514" {
 		t.Fatalf("CHECK violation SQLSTATE = %s, want 23514", code)
