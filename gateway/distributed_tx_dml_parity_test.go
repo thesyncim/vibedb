@@ -1450,6 +1450,18 @@ func TestDistributedTxDMLParityLiveRF3InsertSelectUpdateFromDeleteUsingSubqueryO
 	if len(omitCheck) != 1 || omitCheck[0][0] != strconv.Itoa(h.leftIDs[7]) || omitCheck[0][1] != "<NULL>" || omitCheck[0][2] != `"omit-standalone"` || omitCheck[0][3] != "7" {
 		t.Fatalf("omitted nullable UNIQUE INSERT row = %v, want [[%d <NULL> \"omit-standalone\" 7]]", omitCheck, h.leftIDs[7])
 	}
+
+	// 9. Autocommit DELETE ... USING runs in its own transaction, and a row
+	//    that two source rows match is deleted and counted once.
+	wireRequireOK(t, client.query(t, `INSERT INTO staging (id, email, name, score) VALUES (601, 'del1@example.com', 'omit-standalone', 1), (602, 'del2@example.com', 'omit-standalone', 2)`), 'I')
+	joinedDelete := mixedClient.query(t, `DELETE FROM users u USING staging s WHERE u.name = s.name AND s.id > 600`)
+	wireRequireOK(t, joinedDelete, 'I')
+	if tag := strings.TrimRight(string(joinedDelete['C'][0]), "\x00"); tag != "DELETE 1" {
+		t.Fatalf("autocommit DELETE ... USING = %q, want DELETE 1", tag)
+	}
+	if rows := wireRows(t, client.query(t, fmt.Sprintf(`SELECT id FROM users WHERE id = %d`, h.leftIDs[7]))); len(rows) != 0 {
+		t.Fatalf("row left after DELETE ... USING: %v", rows)
+	}
 }
 
 func TestDistributedTxDMLParityLiveRF3UniqueAtomicSSI(t *testing.T) {
