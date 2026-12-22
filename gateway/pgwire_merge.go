@@ -702,7 +702,7 @@ func (p *postgresMergeStatement) queryExplainInto(ctx context.Context, args []an
 		targetShards = manifest.ShardCount()
 	}
 	execPath := "distributed-tx"
-	if s.distTx == nil && (s.backend.DistributedTxn == nil || (s.backend.Write != nil && snap.tableHasGlobalIndex(m.TargetTable))) {
+	if s.distTx == nil && s.backend.DistributedTxn == nil {
 		execPath = "replicated-write"
 	}
 	var sb strings.Builder
@@ -824,15 +824,10 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 		return mergeExecStats{}, ErrNoCatalog
 	}
 
-	// 2. Standalone MERGE: prefer an ephemeral DistributedTxSession for atomic
-	//    multi-shard 1PC/2PC commits unless the target table has a global index
-	//    (or DistributedTxn is not configured) and Write is configured.
-	// Trigger actions run as interactive DML, so a target with triggers
-	// always merges in a distributed transaction.
-	triggered := snap.declaredTableConstraints(p.plan.merge.TargetTable).HasRowActions()
-	useStandaloneWrite := s.backend.DistributedTxn == nil ||
-		(!triggered && s.backend.Write != nil && snap.tableHasGlobalIndex(p.plan.merge.TargetTable))
-	if !useStandaloneWrite {
+	// 2. Standalone MERGE runs in its own distributed transaction: it decides
+	// from the rows it read, so the commit must fail if any of them changed,
+	// and its row actions must commit together.
+	if s.backend.DistributedTxn != nil {
 		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 		if err != nil {
 			return mergeExecStats{}, s.statementError(err)

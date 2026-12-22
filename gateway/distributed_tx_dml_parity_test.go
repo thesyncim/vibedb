@@ -431,6 +431,8 @@ func startLiveRF3BundleShardGroup(
 	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{
 		{Node: gatewayNode, Capabilities: serviceauthz.CapabilityDelegate},
 		{Node: userNode, Capabilities: serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite},
+		{Node: liveRF3InternalNode, Capabilities: serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite |
+			serviceauthz.CapabilityTransactionRecovery},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -880,10 +882,11 @@ func (h *liveRF3ParityHarness) openGateway(
 	}
 	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicatedExec}, holder, Options{})
 	participants, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:   holder,
-		Executor:  replicatedExec,
-		Authority: h.userAuth,
-		Tenant:    []byte("parity-tenant"),
+		Catalog:           holder,
+		Executor:          replicatedExec,
+		Authority:         h.userAuth,
+		RecoveryAuthority: serviceauthz.Authority{Node: liveRF3InternalNode, Generation: 1},
+		Tenant:            []byte("parity-tenant"),
 	})
 	if err != nil {
 		t.Fatal(err)
