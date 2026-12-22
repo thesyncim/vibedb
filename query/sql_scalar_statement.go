@@ -1403,9 +1403,9 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 			})
 			continue
 		}
-		header := dep.spec
+		header, _ := cutJSONPathMark(dep.spec)
 		if dep.agg != sqlast.AggNone {
-			header = s.header(aggName(dep.agg), dep.spec)
+			header = s.header(aggName(dep.agg), header)
 		}
 		s.q.columns = append(s.q.columns, Column{
 			agg: aggKind(dep.agg), spec: dep.spec, header: header,
@@ -1423,7 +1423,7 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 			continue
 		}
 		s.q.columns = append(s.q.columns, Column{
-			spec: dep.spec, header: dep.spec, semanticOnly: true,
+			spec: dep.spec, header: plainSpec(dep.spec), semanticOnly: true,
 		})
 	}
 	if semanticAggregate && !r.hasAggregate {

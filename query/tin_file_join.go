@@ -418,7 +418,7 @@ func (in *fileTinJoinInner) extractInnerBatch(
 				vals := resize(ctx.values[col], rows)
 				raws := sw.raws[col]
 				for row := 0; row < rows; row++ {
-					vals[row] = classifyRawInto(raws[row], &sw.text)
+					vals[row] = in.paths[col].classify(raws[row], &sw.text)
 				}
 				ctx.values[col] = vals
 			}
@@ -473,7 +473,7 @@ func (in *fileTinJoinInner) extractInnerBatch(
 		vals := resize(ctx.values[col], rows)
 		raws := sw.raws[col]
 		for row := 0; row < rows; row++ {
-			vals[row] = classifyRawInto(raws[row], &sw.text)
+			vals[row] = in.paths[col].classify(raws[row], &sw.text)
 		}
 		ctx.values[col] = vals
 	}
@@ -1185,7 +1185,7 @@ func extractOuterJoinBatch(
 				vals := resize(ctx.values[col], rows)
 				raws := w.raws[col]
 				for row := 0; row < rows; row++ {
-					vals[row] = classifyRawInto(raws[row], &w.text)
+					vals[row] = p.valuePaths[col].classify(raws[row], &w.text)
 				}
 				ctx.values[col] = vals
 			}
@@ -1248,7 +1248,7 @@ func extractOuterJoinBatch(
 		vals := resize(ctx.values[col], rows)
 		raws := w.raws[col]
 		for row := 0; row < rows; row++ {
-			vals[row] = classifyRawInto(raws[row], &w.text)
+			vals[row] = p.valuePaths[col].classify(raws[row], &w.text)
 		}
 		ctx.values[col] = vals
 	}

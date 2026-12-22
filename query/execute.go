@@ -1599,7 +1599,7 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 			}
 			col := resize(ctx.values[c], len(raws))
 			for j, r := range raws {
-				col[j] = classifyRawInto(r, text)
+				col[j] = p.valuePaths[c].classify(r, text)
 			}
 			ctx.values[c] = col
 		}
@@ -1635,7 +1635,7 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 				if err := cancellationCheckpoint(w.cancel, j); err != nil {
 					return err
 				}
-				col[j] = classifyRawInto(r, text)
+				col[j] = p.valuePaths[c].classify(r, text)
 			}
 			ctx.values[c] = col
 		}

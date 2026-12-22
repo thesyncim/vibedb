@@ -139,8 +139,14 @@ type typeBinder struct {
 	ctes          map[*SelectStmt]*CommonTableExpr
 	outputs       map[*SelectStmt][]SQLType
 	stars         map[starColumn]SQLType
-	captured      map[*PathExpr]SQLType
+	captured      map[*PathExpr]capturedType
 	ptr           []byte
+}
+
+// capturedType is what readType answered for an outer reference.
+type capturedType struct {
+	sql  SQLType
+	json bool
 }
 
 // starColumn is a column read through a query whose select list has a star.
@@ -325,14 +331,26 @@ func (b *typeBinder) path(owner *SelectStmt, p *PathExpr) {
 	if owner == nil {
 		if b.fallbackTable != "" && len(p.Segments) == 1 && !p.Segments[0].IsIndex {
 			p.Type = b.columnType(b.fallbackTable, p.Segments)
+			p.JSON = p.Type.IsJSON()
 		}
 		return
 	}
 	if t, ok := b.captured[p]; ok {
-		p.Type = t
+		p.Type, p.JSON = t.sql, t.json
 		return
 	}
-	p.Type = b.relationPath(owner, p.Source, p.Segments)
+	p.Type, p.JSON = b.readType(owner, p.Source, p.Segments)
+}
+
+// readType is the static type of a path, and whether it reads a JSON value.
+// A member of a json or jsonb column has no declared type, but holds one.
+func (b *typeBinder) readType(owner *SelectStmt, source int, segments []Segment) (SQLType, bool) {
+	t := b.relationPath(owner, source, segments)
+	json := t.IsJSON()
+	for n := len(segments) - 1; t == SQLTypeUnknown && !json && n > 0; n-- {
+		json = b.relationPath(owner, source, segments[:n]).IsJSON()
+	}
+	return t, json
 }
 
 // capture types every outer reference of a correlated or LATERAL query about
@@ -346,12 +364,12 @@ func (b *typeBinder) capture(c *CorrelationSpec) {
 			continue
 		}
 		bind := &c.Bindings[ref.Binding]
-		t := SQLTypeUnknown
+		var t capturedType
 		if i := len(b.outer) - bind.Depth; i >= 0 && i < len(b.outer) {
-			t = b.relationPath(b.outer[i], bind.Source, bind.Segments)
+			t.sql, t.json = b.readType(b.outer[i], bind.Source, bind.Segments)
 		}
 		if b.captured == nil {
-			b.captured = make(map[*PathExpr]SQLType)
+			b.captured = make(map[*PathExpr]capturedType)
 		}
 		b.captured[ref.Path] = t
 	}

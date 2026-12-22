@@ -2752,7 +2752,7 @@ func extractPhysicalDocScalar(
 	if !ok {
 		return scalar{kind: kindNull}, nil
 	}
-	return classifyRawInto(resolved, text), nil
+	return path.classify(resolved, text), nil
 }
 
 func joinScalarsEqual(

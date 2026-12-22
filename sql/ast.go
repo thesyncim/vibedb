@@ -796,6 +796,10 @@ type PathExpr struct {
 	// the engine's exact-decimal semantics for schemaless documents. It sits
 	// beside the 32-bit MergedUsing so PathExpr keeps its 48-byte footprint.
 	Type SQLType
+	// JSON marks a path that reads a JSON value: a json or jsonb column, or a
+	// member inside one. A null stored there is the json value null, and only
+	// a missing one is SQL NULL. Binding writes it beside Type.
+	JSON bool
 	// Segments walks into the document from its root.
 	Segments []Segment
 	// Pos is the byte offset of the path's first token.

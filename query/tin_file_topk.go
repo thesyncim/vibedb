@@ -651,7 +651,7 @@ func (p *plan) emitFileTinRawBatch(
 				if evalResidual && containsInt(p.filterCols, column.value) {
 					value = ctx.values[column.value][fr.idx]
 				} else {
-					value = classifyRawInto(w.raws[column.value][fr.idx], &w.lateText)
+					value = p.valuePaths[column.value].classify(w.raws[column.value][fr.idx], &w.lateText)
 				}
 			} else {
 				value = scalar{kind: kindNull}

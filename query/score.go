@@ -154,7 +154,7 @@ func bindScorePlan(s *Statement, p *plan) error {
 	spec := p.valuePaths[match.col].spec
 	dep := -1
 	for i := range r.deps {
-		if r.deps[i].agg == sqlast.AggNone && r.deps[i].spec == spec {
+		if r.deps[i].agg == sqlast.AggNone && plainSpec(r.deps[i].spec) == spec {
 			dep = i
 			break
 		}

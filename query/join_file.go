@@ -957,7 +957,7 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 		if pointerErr != nil || !found {
 			value = vibejson.RawValue{}
 		}
-		cols[i][0] = classifyRawInto(value, &pr.inner.text)
+		cols[i][0] = b.plan.valuePaths[i].classify(value, &pr.inner.text)
 	}
 	return b.plan.where.eval(cols, 0, &pr.inner)
 }

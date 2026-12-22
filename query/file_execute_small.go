@@ -450,7 +450,7 @@ func (p *plan) appendFileRawCoveredResult(
 		for col, column := range p.columns {
 			value := scalar{kind: kindNull}
 			if column.value >= 0 {
-				value = classifyRawInto(w.raws[column.value][row], &w.text)
+				value = p.valuePaths[column.value].classify(w.raws[column.value][row], &w.text)
 			}
 			cell := cellFromScalar(value)
 			add := resultCellPayloadBytes(cell)

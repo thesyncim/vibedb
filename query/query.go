@@ -294,8 +294,10 @@ func (r *pathRegistry) reset() {
 // addPath returns spec's column index, compiling and registering it the first
 // time this query names it.
 func (c *compiler) addPath(r *pathRegistry, spec string) (int, error) {
+	spec, json := cutJSONPathMark(spec)
 	for i := range r.paths {
 		if r.paths[i].spec == spec {
+			r.paths[i].json = r.paths[i].json || json
 			return i, nil
 		}
 	}
@@ -308,7 +310,7 @@ func (c *compiler) addPath(r *pathRegistry, spec string) (int, error) {
 	// resolved one: "o.total" and a driving-table path literally named
 	// "total" compile to the same pointer and must stay two columns, because
 	// they are read from two tables.
-	cp.spec, cp.join = spec, slot
+	cp.spec, cp.join, cp.json = spec, slot, json
 	r.paths = append(r.paths, cp)
 	return len(r.paths) - 1, nil
 }
@@ -441,7 +443,7 @@ func (c *compiler) buildPlan(q *Query, p *plan) error {
 		case aggNone:
 			hasProjection = true
 			if grouped && !namesPath(q.groupBy, col.spec) {
-				return fmt.Errorf("query: projected column %q must appear in GROUP BY", col.spec)
+				return fmt.Errorf("query: projected column %q must appear in GROUP BY", plainSpec(col.spec))
 			}
 			if col.semanticOnly {
 				continue

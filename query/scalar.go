@@ -103,6 +103,18 @@ func classifyRawInto(r vibejson.RawValue, scratch *[]byte) scalar {
 	}
 }
 
+// jsonNull is the json value null, which compares as every other jsonb value
+// does and is not SQL NULL.
+var jsonNull = scalar{kind: kindContainer, raw: nullBytes}
+
+// classify is classifyRawInto for a value read through p.
+func (p *compiledPath) classify(r vibejson.RawValue, scratch *[]byte) scalar {
+	if p.json && len(r.Src) != 0 && r.Kind() == document.Null {
+		return jsonNull
+	}
+	return classifyRawInto(r, scratch)
+}
+
 // classifyLiteral builds the scalar for a typed WHERE literal. A numeric
 // literal carries a canonical spelling so it compares exactly against document
 // numbers of any spelling.

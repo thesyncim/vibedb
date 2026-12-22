@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -128,6 +129,7 @@ type relationJoinPath struct {
 	source int
 	column int
 	root   bool
+	json   bool // a stored null is a value; see compiledPath.json
 	spec   string
 	suffix vibejson.CompiledPointer
 }
@@ -555,7 +557,7 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 			return j.paths[i].path, nil
 		}
 	}
-	prepared := relationJoinPath{source: path.Source}
+	prepared := relationJoinPath{source: path.Source, json: path.JSON}
 	segments := path.Segments
 	if path.MergedUsing != 0 {
 		if len(segments) == 0 {
@@ -1435,6 +1437,14 @@ func validateRelationJoinKeyDomains(
 	return nil
 }
 
+// classify reads a member of a relation's column as compiledPath.classify.
+func (p *relationJoinPath) classify(raw vibejson.RawValue, text *[]byte) scalar {
+	if p.json && raw.Kind() == document.Null {
+		return jsonNull
+	}
+	return classifyRawInto(raw, text)
+}
+
 func relationJoinPathScalar(
 	spool *relationSpool,
 	row int,
@@ -1460,7 +1470,7 @@ func relationJoinPathScalar(
 	if !ok {
 		return scalar{kind: kindNull}, nil
 	}
-	return classifyRawInto(resolved, text), nil
+	return path.classify(resolved, text), nil
 }
 
 func scalarExactInt64(v scalar) (int64, bool) {

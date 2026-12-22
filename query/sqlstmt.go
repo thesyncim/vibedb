@@ -2404,6 +2404,10 @@ func (s *Statement) render(p *sqlast.PathExpr, local bool) string {
 		}
 	}
 	start := len(s.specBuf)
+	if p.JSON {
+		s.specBuf = append(s.specBuf, jsonPathMark)
+	}
+	plain := len(s.specBuf)
 	if qualified {
 		// The engine resolves a qualified path by splitting at the first dot
 		// and matching the head against a declared alias, so the alias goes in
@@ -2415,7 +2419,7 @@ func (s *Statement) render(p *sqlast.PathExpr, local bool) string {
 	}
 	s.specBuf = p.AppendSpec(s.specBuf)
 	if !qualified {
-		s.specBuf = s.unshadow(start)
+		s.specBuf = s.unshadow(plain)
 	}
 	// The three-index slice is what makes the view immune to specBuf growing:
 	// a later append writes at or past the view's end, never inside it, and a
@@ -2554,7 +2558,7 @@ func (s *Statement) columnName(col *sqlast.ResultColumn) string {
 		}
 		return "?column?"
 	}
-	spec := s.spec(col.Path)
+	spec, _ := cutJSONPathMark(s.spec(col.Path))
 	if s.relationJoin() != nil && col.Path != nil {
 		spec = s.relationJoinDisplaySpec(col.Path)
 	} else if s.hasRelationBinding() && col.Path != nil {

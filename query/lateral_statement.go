@@ -1354,7 +1354,7 @@ func (l *statementLateral) bindingScalar(
 	}
 	if resolved.Kind() != document.String {
 		slot.lookup = slot.lookup[:0]
-		return classifyRawInto(resolved, &slot.lookup), cancellationError(cancel)
+		return path.classify(resolved, &slot.lookup), cancellationError(cancel)
 	}
 	if content, clean := resolved.StringBytes(); clean {
 		return scalar{

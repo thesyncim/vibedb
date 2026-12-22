@@ -148,7 +148,7 @@ func (ctx *execCtx) extractRelationValues(
 			if err := cancellationCheckpoint(w.cancel, row); err != nil {
 				return err
 			}
-			values[row] = classifyRawInto(raw, text)
+			values[row] = p.valuePaths[column].classify(raw, text)
 		}
 		ctx.values[column] = values
 	}

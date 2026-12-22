@@ -33,6 +33,25 @@ type compiledPath struct {
 	// downstream — projection, ordering, grouping, aggregation — indexes the
 	// resulting column by row without knowing which table filled it.
 	join int
+	// json marks a path that reads a JSON value, where a stored null is the
+	// json value null and not SQL NULL.
+	json bool
+}
+
+// jsonPathMark starts the spec of a path that reads a JSON value. Keys are
+// valid UTF-8, so no other spec starts with this byte.
+const jsonPathMark = '\xff'
+
+func plainSpec(spec string) string {
+	spec, _ = cutJSONPathMark(spec)
+	return spec
+}
+
+func cutJSONPathMark(spec string) (string, bool) {
+	if spec != "" && spec[0] == jsonPathMark {
+		return spec[1:], true
+	}
+	return spec, false
 }
 
 // joinPathOuter marks a compiled path in the driving table. It is the

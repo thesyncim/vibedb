@@ -69,6 +69,9 @@ func (t SQLType) IsInteger() bool { return t >= SQLTypeInt2 && t <= SQLTypeInt8 
 // IsFloat reports float4 and float8.
 func (t SQLType) IsFloat() bool { return t == SQLTypeFloat4 || t == SQLTypeFloat8 }
 
+// IsJSON reports json or jsonb.
+func (t SQLType) IsJSON() bool { return t == SQLTypeJSON || t == SQLTypeJSONB }
+
 // IsNumeric reports every type in PostgreSQL's numeric category.
 func (t SQLType) IsNumeric() bool { return t >= SQLTypeInt2 && t <= SQLTypeFloat8 }
 

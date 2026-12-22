@@ -429,6 +429,9 @@ func (s *Statement) renderDerived(path *sqlast.PathExpr, local bool) string {
 			return ""
 		}
 		start := len(s.specBuf)
+		if path.JSON {
+			s.specBuf = append(s.specBuf, jsonPathMark)
+		}
 		s.specBuf = append(s.specBuf, '/')
 		s.specBuf = strconv.AppendInt(s.specBuf, int64(prepared.column), 10)
 		if !prepared.root {
@@ -454,6 +457,9 @@ func (s *Statement) renderDerived(path *sqlast.PathExpr, local bool) string {
 		return ""
 	}
 	start := len(s.specBuf)
+	if path.JSON {
+		s.specBuf = append(s.specBuf, jsonPathMark)
+	}
 	s.specBuf = append(s.specBuf, binding.ordinalSpec[ordinal]...)
 	segStart := 1
 	if len(binding.names) == 1 && (binding.names[0] == "*" || binding.names[0] == "$doc") && path.Segments[0].Key != binding.names[0] {

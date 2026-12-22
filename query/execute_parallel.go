@@ -687,7 +687,7 @@ func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error
 					return err
 				}
 			}
-			col[j] = classifyRawInto(r, &sw.text)
+			col[j] = p.valuePaths[c].classify(r, &sw.text)
 		}
 		sw.fallbackCols[c] = col
 	}
@@ -738,7 +738,7 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 		for _, c := range p.filterCols {
 			col := ctx.values[c]
 			for j, r := range sw.raws[c] {
-				col[sw.lo+j] = classifyRawInto(r, &sw.text)
+				col[sw.lo+j] = p.valuePaths[c].classify(r, &sw.text)
 			}
 		}
 		if err := p.validateSQLJoinOuterDomains(
@@ -778,7 +778,7 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 			if err := cancellationCheckpoint(sw.cancel, j); err != nil {
 				return err
 			}
-			col[sw.lo+j] = classifyRawInto(r, &sw.text)
+			col[sw.lo+j] = p.valuePaths[c].classify(r, &sw.text)
 		}
 	}
 	if err := p.validateSQLJoinOuterDomains(
