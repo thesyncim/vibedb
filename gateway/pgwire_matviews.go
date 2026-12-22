@@ -483,7 +483,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 
 // ownCursorRows copies the rest of cursor into rows that own their bytes.
 func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.Cursor, columns int) (colwire.Rows, error) {
-	var out colwire.OwnedRows
+	var run, out colwire.Rows
 	for {
 		n, err := cursor.NextRun(4096, cancel)
 		if err != nil {
@@ -493,9 +493,10 @@ func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.
 			return colwire.Rows{}, err
 		}
 		if n == 0 {
-			return out.Rows, nil
+			return out, nil
 		}
-		out.AppendRun(cursor, columns, n)
+		run.SetRun(cursor, columns, n)
+		out.AppendOwned(&run, n)
 	}
 }
 

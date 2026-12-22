@@ -21,12 +21,18 @@ type Rows struct {
 func NewRows(columns, capacity int) Rows {
 	rows := Rows{cols: make([][]query.Cell, columns)}
 	if capacity > 0 {
-		cells := make([]query.Cell, columns*capacity)
-		for c := range rows.cols {
-			rows.cols[c] = cells[c*capacity : c*capacity : (c+1)*capacity]
-		}
+		rows.allocate(capacity)
 	}
 	return rows
+}
+
+// allocate gives every column of an empty result room for capacity rows, in
+// one block. A column that outgrows its part moves to storage of its own.
+func (r *Rows) allocate(capacity int) {
+	cells := make([]query.Cell, len(r.cols)*capacity)
+	for c := range r.cols {
+		r.cols[c] = cells[c*capacity : c*capacity : (c+1)*capacity]
+	}
 }
 
 // RowsOf returns a result of the given rows, which must have equal lengths.
@@ -101,7 +107,7 @@ func (r *Rows) AppendRange(src *Rows, from, to int) {
 		return
 	}
 	if r.n == 0 && len(r.cols) == 0 {
-		r.cols = make([][]query.Cell, len(src.cols))
+		*r = NewRows(len(src.cols), to-from)
 	}
 	_ = src.cols[:len(r.cols)]
 	for c := range r.cols {
@@ -239,7 +245,13 @@ func (d *Decoder) DecodeRows(rows *Rows, stream []byte, limits DecodeLimits) err
 		return err
 	}
 	for c := range rows.cols {
-		rows.cols[c] = slices.Grow(rows.cols[c], total)[:total]
+		if cap(rows.cols[c]) < total {
+			rows.allocate(total)
+			break
+		}
+	}
+	for c := range rows.cols {
+		rows.cols[c] = rows.cols[c][:total]
 	}
 	d.MaxBytes = limits.Bytes
 	d.arena, d.text, d.spent = d.arena[:0], d.text[:0], 0
@@ -326,25 +338,19 @@ func (w *StreamWriter) encodeRange(rows *Rows, from, to int) error {
 	return nil
 }
 
-// OwnedRows collects rows of a cursor and owns every byte they refer to.
-type OwnedRows struct {
-	Rows
-	run Rows
-}
-
-// AppendRun copies the n rows cursor's NextRun just returned.
-func (r *OwnedRows) AppendRun(cursor *query.Cursor, columns, n int) {
-	r.run.SetRun(cursor, columns, n)
+// AppendOwned adds the first n rows of src and copies every byte they refer
+// to, so they outlive what src borrows.
+func (r *Rows) AppendOwned(src *Rows, n int) {
 	size := int64(0)
-	for c := range columns {
-		for i := range r.run.cols[c] {
-			size += query.OwnedCellBytes(r.run.cols[c][i])
+	for c := range src.cols {
+		for i := range src.cols[c][:n] {
+			size += query.OwnedCellBytes(src.cols[c][i])
 		}
 	}
 	arena := make([]byte, 0, size)
 	at := r.n
-	r.AppendRange(&r.run, 0, n)
-	for c := range columns {
+	r.AppendRange(src, 0, n)
+	for c := range r.cols {
 		cells := r.cols[c][at:r.n]
 		for i := range cells {
 			cells[i], arena = query.OwnCellInto(arena, cells[i])

@@ -540,7 +540,7 @@ func sqlCursorTerminal(state ReplicatedMemberState, result *ShardResponse, seman
 func (c *sqlCursor) page(ctx context.Context, pageBytes uint32, semanticDirect bool, dst *ReplicatedResponse) (*ReplicatedResponse, bool, error) {
 	cols := len(c.columns)
 	limit := int(pageBytes)
-	page := sqlCursorPage{columns: cols}
+	page := sqlCursorPage{}
 	if !semanticDirect {
 		frame, err := beginCursorFrame(c.columns)
 		if err != nil {
@@ -567,7 +567,7 @@ fill:
 				fit, size = 1, limit
 			}
 			c.pending.Unread(n - fit)
-			if err := page.add(&c.pending, fit); err != nil {
+			if err := page.add(fit); err != nil {
 				return nil, false, err
 			}
 			limit -= size
@@ -597,7 +597,7 @@ fill:
 	response := ensureReplicatedResponse(dst)
 	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: c.state, ReadApplied: c.readApplied}
 	if semanticDirect {
-		result := &ShardResponse{Kind: ResponseRows, Columns: c.columns, Rows: page.rows.Rows, CursorID: cursorID}
+		result := &ShardResponse{Kind: ResponseRows, Columns: c.columns, Rows: page.rows, CursorID: cursorID}
 		if !c.observed.IsEmpty() {
 			result.SetObservedTimestamp(c.observed)
 		}
@@ -615,15 +615,14 @@ fill:
 // sqlCursorPage collects one page: owned rows for a caller in this process,
 // or the encoded reply for one behind a socket.
 type sqlCursorPage struct {
-	columns int
-	count   int
-	run     colwire.Rows
-	rows    colwire.OwnedRows
-	wire    resultWriter
+	count int
+	run   colwire.Rows
+	rows  colwire.Rows
+	wire  resultWriter
 }
 
 // add takes the first n rows of page.run, the last rows cursor returned.
-func (p *sqlCursorPage) add(cursor *query.Cursor, n int) error {
+func (p *sqlCursorPage) add(n int) error {
 	if n == 0 {
 		return nil
 	}
@@ -635,7 +634,7 @@ func (p *sqlCursorPage) add(cursor *query.Cursor, n int) error {
 		}
 		return nil
 	}
-	p.rows.AppendRun(cursor, p.columns, n)
+	p.rows.AppendOwned(&p.run, n)
 	return nil
 }
 

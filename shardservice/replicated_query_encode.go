@@ -229,17 +229,14 @@ func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, ca
 		columns[i] = Column{Name: strings.Clone(name), TypeOID: pgOIDJSON}
 	}
 	resp := &ShardResponse{Kind: ResponseRows, Columns: columns}
-	var (
-		run  colwire.Rows
-		rows colwire.OwnedRows
-	)
+	var run, rows colwire.Rows
 	for {
 		n, err := cursor.NextRun(sqlCursorInputRows, cancel)
 		if err != nil {
 			return nil, err
 		}
 		if n == 0 {
-			resp.Rows = rows.Rows
+			resp.Rows = rows
 			return resp, nil
 		}
 		if len(names) == 0 || rows.Len()+n > maxRows {
@@ -251,7 +248,7 @@ func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, ca
 		} else {
 			left -= int(size)
 		}
-		rows.AppendRun(&cursor, len(names), n)
+		rows.AppendOwned(&run, n)
 	}
 }
 

@@ -192,12 +192,13 @@ func (k ResponseKind) carriesReadPosition(final bool) bool {
 
 // ownResult copies the rest of cursor into a result that owns its bytes.
 func ownResult(cursor query.Cursor, columns int) colwire.Rows {
-	var rows colwire.OwnedRows
+	var run, rows colwire.Rows
 	for {
 		n, _ := cursor.NextRun(4096, nil)
 		if n == 0 {
-			return rows.Rows
+			return rows
 		}
-		rows.AppendRun(&cursor, columns, n)
+		run.SetRun(&cursor, columns, n)
+		rows.AppendOwned(&run, n)
 	}
 }
