@@ -61,10 +61,6 @@ func (w *txDMLWork) recycle() {
 	if cap(w.staged) > 512 {
 		w.staged = nil
 	}
-	if len(w.seen) > maxRetainedInsertSeen {
-		w.seen = nil
-	}
-	clear(w.seen)
 	if w.batch = w.batch[:0]; cap(w.batch) > 32<<10 {
 		w.batch = nil
 	}
@@ -1576,7 +1572,7 @@ func (t *tx) execMutationOver(
 
 		if after {
 			for i, row := range staged {
-				if err := triggers.fireRow(ctx, row.document, m.prior.get(i), m.prior.event(i, event)); err != nil {
+				if err := triggers.fireRow(ctx, row.document, m.prior.get(i), event); err != nil {
 					return nil, err
 				}
 			}

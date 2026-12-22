@@ -32,6 +32,7 @@ import (
 type writer struct {
 	bw          *bufio.Writer
 	buf         []byte
+	commandBuf  [64]byte
 	err         error
 	beforeWrite func()
 	// sent counts every byte written, for the vibedb.max_bytes_per_second
@@ -157,10 +158,31 @@ func (w *writer) backendKeyData(pid, key int32) {
 	w.end()
 }
 
+var (
+	frameParseComplete   = [...]byte{msgParseComplete, 0, 0, 0, 4}
+	frameBindComplete    = [...]byte{msgBindComplete, 0, 0, 0, 4}
+	frameCloseComplete   = [...]byte{msgCloseComplete, 0, 0, 0, 4}
+	framePortalSuspended = [...]byte{msgPortalSuspended, 0, 0, 0, 4}
+	frameNoData          = [...]byte{msgNoData, 0, 0, 0, 4}
+	frameEmptyQuery      = [...]byte{msgEmptyQuery, 0, 0, 0, 4}
+	frameCopyDone        = [...]byte{msgCopyDone, 0, 0, 0, 4}
+	frameReadyIdle       = [...]byte{msgReadyForQuery, 0, 0, 0, 5, statusIdle}
+	frameReadyInTx       = [...]byte{msgReadyForQuery, 0, 0, 0, 5, statusInTx}
+	frameReadyFailed     = [...]byte{msgReadyForQuery, 0, 0, 0, 5, statusFailedT}
+)
+
 func (w *writer) readyForQuery(status byte) {
-	w.begin(msgReadyForQuery)
-	w.byte(status)
-	w.end()
+	switch status {
+	case statusIdle:
+		w.write(frameReadyIdle[:])
+	case statusInTx:
+		w.write(frameReadyInTx[:])
+	case statusFailedT:
+		w.write(frameReadyFailed[:])
+	default:
+		w.commandBuf = [64]byte{msgReadyForQuery, 0, 0, 0, 5, status}
+		w.write(w.commandBuf[:6])
+	}
 }
 
 func (w *writer) commandComplete(tag string) {
@@ -170,6 +192,15 @@ func (w *writer) commandComplete(tag string) {
 }
 
 func (w *writer) commandCompleteCount(prefix string, count int64) {
+	if len(prefix)+27 <= len(w.commandBuf) {
+		buf := append(w.commandBuf[:0], msgCommandComplete, 0, 0, 0, 0)
+		buf = append(buf, prefix...)
+		buf = strconv.AppendInt(buf, count, 10)
+		buf = append(buf, 0)
+		binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
+		w.write(buf)
+		return
+	}
 	w.begin(msgCommandComplete)
 	w.buf = append(w.buf, prefix...)
 	w.buf = strconv.AppendInt(w.buf, count, 10)
@@ -242,34 +273,27 @@ func (w *writer) copyData(data []byte) {
 	w.end()
 }
 
-func (w *writer) copyDone() {
-	w.begin(msgCopyDone)
-	w.end()
-}
-
-func (w *writer) emptyQueryResponse() {
-	w.begin(msgEmptyQuery)
-	w.end()
-}
-
-func (w *writer) noData() {
-	w.begin(msgNoData)
-	w.end()
-}
-
-func (w *writer) parseComplete()   { w.begin(msgParseComplete); w.end() }
-func (w *writer) bindComplete()    { w.begin(msgBindComplete); w.end() }
-func (w *writer) closeComplete()   { w.begin(msgCloseComplete); w.end() }
-func (w *writer) portalSuspended() { w.begin(msgPortalSuspended); w.end() }
+func (w *writer) copyDone()           { w.write(frameCopyDone[:]) }
+func (w *writer) emptyQueryResponse() { w.write(frameEmptyQuery[:]) }
+func (w *writer) noData()             { w.write(frameNoData[:]) }
+func (w *writer) parseComplete()      { w.write(frameParseComplete[:]) }
+func (w *writer) bindComplete()       { w.write(frameBindComplete[:]) }
+func (w *writer) closeComplete()      { w.write(frameCloseComplete[:]) }
+func (w *writer) portalSuspended()    { w.write(framePortalSuspended[:]) }
 func (w *writer) parameterDesc(stmt *prepared) {
-	w.begin(msgParameterDesc)
-	w.int16(stmt.wireParams)
-	for i := range stmt.wireParams {
-		// Parse may provide fewer OIDs than the query ultimately proves to
-		// contain. Preserve compatible declared positions. Whole-document
-		// parameters default to json, analyzed bool/text parameters expose their
-		// inferred domain, and every other scalar remains unspecified.
-		w.int32(stmt.parameterOID(i))
+	if stmt.paramDescFrame == nil {
+		buf := make([]byte, 0, 7+4*stmt.wireParams)
+		buf = append(buf, msgParameterDesc, 0, 0, 0, 0)
+		buf = binary.BigEndian.AppendUint16(buf, uint16(stmt.wireParams))
+		for i := range stmt.wireParams {
+			// Parse may provide fewer OIDs than the query ultimately proves to
+			// contain. Preserve compatible declared positions. Whole-document
+			// parameters default to json, analyzed bool/text parameters expose their
+			// inferred domain, and every other scalar remains unspecified.
+			buf = binary.BigEndian.AppendUint32(buf, uint32(stmt.parameterOID(i)))
+		}
+		binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
+		stmt.paramDescFrame = buf
 	}
-	w.end()
+	w.write(stmt.paramDescFrame)
 }
