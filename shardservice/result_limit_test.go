@@ -2,11 +2,15 @@ package shardservice
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -67,4 +71,75 @@ func TestSQLReplyWindowMatchesReceiver(t *testing.T) {
 	if err != nil || encoded.Len() > MaxReplicatedSQLResultBytes || !replicatedSemanticSQLResultValid(response) {
 		t.Fatalf("NULL rows in %d bytes: %v", encoded.Len(), err)
 	}
+}
+
+// A reply holds no more rows than its request asked for, and no more cells
+// than its values could take, however few bytes it claims them in.
+func TestReplyRowsAreBounded(t *testing.T) {
+	reply := func(columns, rows int) []byte {
+		names := make([]Column, columns)
+		for i := range names {
+			names[i].Name = "c"
+		}
+		// Two rows of NULLs whose count is replaced.
+		enc := colwire.NewEncoder(columns, colwire.Options{})
+		for range 2 {
+			for c := range columns {
+				enc.AppendNull(c)
+			}
+			enc.EndRow()
+		}
+		stream := enc.AppendBatch(nil)
+		body := binary.AppendUvarint(nil, uint64(rows))
+		body = append(body, stream[9:]...) // after the header and the count
+		batch := binary.LittleEndian.AppendUint32(nil, uint32(len(body)))
+		batch = binary.LittleEndian.AppendUint32(batch, crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli)))
+		batch = append(batch, body...)
+		frame, err := beginCursorFrame(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame = binary.BigEndian.AppendUint32(frame, uint32(len(batch)))
+		frame, err = finishCursorFrame(append(frame, batch...), hlc.Timestamp{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	const window = resultWindowFactor * MaxReplicatedSQLResultBytes
+	for _, tc := range []struct {
+		columns, rows int
+		asked         uint64
+		fits          bool
+	}{
+		{1, 1000, 1000, true},
+		{1, 1001, 1000, false},
+		{1, 100_000, 0, true},
+		{1, window + 1, 0, false},
+		{64, window/64 + 1, 0, false},
+		{1, 1 << 30, 0, false},
+	} {
+		frame := reply(tc.columns, tc.rows)
+		if len(frame) > 2000 {
+			t.Fatalf("%d bytes", len(frame))
+		}
+		before := memoryAllocated()
+		response, err := DecodeReplicatedSQLResponseUpTo(frame, tc.asked, nil)
+		spent := memoryAllocated() - before
+		if (err == nil) != tc.fits || err == nil && response.Rows.Len() != tc.rows {
+			t.Errorf("%+v: %v", tc, err)
+		}
+		if err != nil && spent > 1<<20 {
+			t.Errorf("%+v: allocated %d bytes before refusing", tc, spent)
+		}
+		if _, err := DecodeResponseUpTo(bytes.NewReader(frame), tc.asked); tc.asked != 0 && (err == nil) != tc.fits {
+			t.Errorf("%+v: stream: %v", tc, err)
+		}
+	}
+}
+
+func memoryAllocated() uint64 {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats.TotalAlloc
 }

@@ -640,7 +640,7 @@ func roundTrip(ctx context.Context, conn net.Conn, req *shardservice.ShardReques
 	if err := enc.EncodeRequest(conn, req); err != nil {
 		return nil, firstErr(ctx, err)
 	}
-	resp, err := shardservice.DecodeResponse(conn)
+	resp, err := shardservice.DecodeResponseUpTo(conn, req.MaxRows)
 	if err != nil {
 		return nil, firstErr(ctx, err)
 	}

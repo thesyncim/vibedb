@@ -87,7 +87,7 @@ func appendResultRows(e *encbuf, rows *colwire.Rows, columns int) error {
 var resultDecoderPool = sync.Pool{New: func() any { return new(colwire.Decoder) }}
 
 // resultRows decodes a result into resp. Its cells borrow the frame.
-func (d *deccur) resultRows(resp *ShardResponse, columns, rows int, ws *ResponseDecodeWorkspace) error {
+func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBounds, ws *ResponseDecodeWorkspace) error {
 	stream := d.slice()
 	if d.bad() {
 		return d.why
@@ -98,7 +98,7 @@ func (d *deccur) resultRows(resp *ShardResponse, columns, rows int, ws *Response
 	if columns == 0 {
 		return errRowArity
 	}
-	limits := colwire.DecodeLimits{Columns: columns, Rows: rows, Cells: maxFrameBody, Bytes: resultDecodeBytes}
+	limits := colwire.DecodeLimits{Columns: columns, Rows: bounds.rows, Cells: bounds.bytes, Bytes: resultDecodeBytes}
 	if ws != nil {
 		if err := ws.decoder.DecodeRows(&ws.rows, stream, limits); err != nil {
 			return errBadResultRows

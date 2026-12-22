@@ -2728,12 +2728,29 @@ var errRowArity = errors.New("shardservice: response row cell count does not mat
 
 // DecodeResponse reads one framed response. A malformed or oversized frame
 // yields a typed error, never a panic or an out-of-memory allocation.
-func DecodeResponse(r io.Reader) (*ShardResponse, error) {
+func DecodeResponse(r io.Reader) (*ShardResponse, error) { return DecodeResponseUpTo(r, 0) }
+
+// DecodeResponseUpTo is DecodeResponse for a request that asked for at most
+// maxRows rows, any number when zero. NULLs take almost no bytes, so the size
+// of a frame does not bound the rows it claims.
+func DecodeResponseUpTo(r io.Reader, maxRows uint64) (*ShardResponse, error) {
 	body, err := readFrame(r, tagResponse)
 	if err != nil {
 		return nil, err
 	}
-	return decodeResponseBody(body)
+	return decodeResponseBodyInto(body, nil, replyLimits(maxRows, maxFrameBody))
+}
+
+// resultBounds is what one result may decode to: its rows, and the bytes of
+// its values before encoding. Every cell counts at least one byte there, NULLs
+// too, so the bytes also bound the cells.
+type resultBounds struct{ rows, bytes int }
+
+func replyLimits(rows uint64, bytes int) resultBounds {
+	if rows == 0 || rows > maxRows {
+		rows = maxRows
+	}
+	return resultBounds{int(rows), bytes}
 }
 
 // ResponseDecodeWorkspace owns the reusable decode state of result frames.
@@ -2780,10 +2797,10 @@ func (ws *ResponseDecodeWorkspace) Reset() {
 }
 
 func decodeResponseBody(body []byte) (*ShardResponse, error) {
-	return decodeResponseBodyInto(body, nil)
+	return decodeResponseBodyInto(body, nil, replyLimits(0, maxFrameBody))
 }
 
-func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
+func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds resultBounds) (*ShardResponse, error) {
 	var err error
 	d := deccur{b: body}
 	if d.u8() != wireVersion {
@@ -2807,7 +2824,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 	switch kind {
 	case ResponseRows:
 		resp.Columns = d.responseColumns(ws)
-		if err := d.resultRows(resp, len(resp.Columns), maxRows, ws); err != nil {
+		if err := d.resultRows(resp, len(resp.Columns), bounds, ws); err != nil {
 			return nil, err
 		}
 	case ResponseRecords:
@@ -2838,7 +2855,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardRes
 		if d.bad() {
 			return nil, d.why
 		}
-		if err := d.resultRows(resp, nc, min(int(MaxRowBatchRows), int(MaxRowBatchCells)/nc), ws); err != nil {
+		if err := d.resultRows(resp, nc, resultBounds{min(int(MaxRowBatchRows), int(MaxRowBatchCells)/nc), bounds.bytes}, ws); err != nil {
 			return nil, err
 		}
 		if !resp.RowBatch.Final && resp.Rows.Len() == 0 {

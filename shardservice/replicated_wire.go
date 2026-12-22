@@ -128,10 +128,16 @@ func DecodeReplicatedSQLResponse(frame []byte) (*ShardResponse, error) {
 // DecodeReplicatedSQLResponseInto decodes a nested SQL response frame into ws
 // when non-nil, reusing ws's backing slices to avoid per-call allocations.
 func DecodeReplicatedSQLResponseInto(frame []byte, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
+	return DecodeReplicatedSQLResponseUpTo(frame, 0, ws)
+}
+
+// DecodeReplicatedSQLResponseUpTo is DecodeReplicatedSQLResponseInto for a
+// request that asked for at most maxRows rows, any number when zero.
+func DecodeReplicatedSQLResponseUpTo(frame []byte, maxRows uint64, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
 	if !validReplicatedSQLFrame(frame, tagResponse, MaxReplicatedSQLResultBytes) {
 		return nil, ErrReplicatedWire
 	}
-	return decodeResponseBodyInto(frame[5:], ws)
+	return decodeResponseBodyInto(frame[5:], ws, replyLimits(maxRows, resultWindowFactor*MaxReplicatedSQLResultBytes))
 }
 
 func validReplicatedSQLFrame(frame []byte, tag byte, limit int) bool {
