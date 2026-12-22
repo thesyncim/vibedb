@@ -132,16 +132,49 @@ func (j *pageJoin) start(d *PageDriver, src PageSource) error {
 	return nil
 }
 
-func (j *pageJoin) preparePlan(s *Statement, full bool) error {
+func (j *pageJoin) preparePlan(s *Statement, full bool) (err error) {
 	j.ownsPlan = true
-	if j.plan = s.pagePlan; j.plan != nil {
-		s.pagePlan = nil
-		return nil
+	if full {
+		// Only this shape needs a FULL plan, so the statement's cached plan is one.
+		if j.plan = s.pagePlan; j.plan != nil {
+			s.pagePlan = nil
+			return nil
+		}
+		j.plan, err = s.preparePagePlan(j.names, true)
+		return err
 	}
+	j.plan, err = s.takePagePlan(j.names)
+	return err
+}
+
+// takePagePlan returns the statement prepared over private table names. It is
+// kept with the statement between executions.
+func (s *Statement) takePagePlan(names []NamedSnapshot) (*Statement, error) {
+	if p := s.pagePlan; p != nil {
+		s.pagePlan = nil
+		return p, nil
+	}
+	return s.preparePagePlan(names, false)
+}
+
+// keepPagePlan returns a plan to the statement, which may have been released
+// while its cursor was open.
+func (s *Statement) keepPagePlan(p *Statement) {
+	if s.tree != nil && s.pagePlan == nil && len(s.tree.Columns) <= 16 {
+		s.pagePlan = p
+	} else {
+		p.Release()
+	}
+}
+
+// preparePagePlan prepares the statement again with its tables under names,
+// and its join as FULL if asked: the match state of the pages then drops the
+// rows that the authored join does not preserve.
+func (s *Statement) preparePagePlan(names []NamedSnapshot, full bool) (*Statement, error) {
 	tree := *s.tree
 	tree.From = append([]sqlast.TableRef(nil), s.tree.From...)
 	for i := range tree.From {
-		tree.From[i].Name = j.names[i].Name
+		tree.From[i].Name = names[i].Name
 	}
 	if full {
 		tree.From[1].Join = sqlast.JoinFull
@@ -150,9 +183,7 @@ func (j *pageJoin) preparePlan(s *Statement, full bool) error {
 	for i := range hints {
 		hints[i] = s.ParameterType(i)
 	}
-	var err error
-	j.plan, err = PrepareParsedStatementWithParameterTypes(s.text, &tree, hints)
-	return err
+	return PrepareParsedStatementWithParameterTypes(s.text, &tree, hints)
 }
 
 func pageJoinName(i int) string {
@@ -415,9 +446,8 @@ func (j *pageJoin) close(d *PageDriver) error {
 		in.right, in.rewinds, in.active, in.direct, in.anti, in.large = false, false, false, false, false, false
 	}
 	if j.ownsPlan && j.plan != nil {
-		// The statement may have been released while its cursor was open.
-		if s := d.statement; err == nil && s.tree != nil && s.pagePlan == nil && len(s.tree.Columns) <= 16 {
-			s.pagePlan = j.plan
+		if err == nil {
+			d.statement.keepPagePlan(j.plan)
 		} else {
 			j.plan.Release()
 		}

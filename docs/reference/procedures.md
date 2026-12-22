@@ -321,10 +321,12 @@ not defer the query until `FETCH`.
   the transaction's ownership range before applying filters and limits.
 - Local joins can mix inner, cross, left, right and full joins across
   multiple tables when projecting plain columns without global ordering,
-  grouping, limits or offsets. A durable input is read once and saved for
-  replay, spilling above a 256 KiB estimate per input. Right and full joins
-  track matches before `WHERE` and spill large match sets. The number of
-  page combinations can grow rapidly with each input. Queries that need
+  grouping, limits or offsets. Two tables with an equality in `ON` use the
+  [spilling hash join](sql.md#hash-two-table-equi-joins). For other joins, a
+  durable input is read once and saved for replay, spilling above a 256 KiB
+  estimate per input. Right and full joins
+  track matches before `WHERE` and spill large match sets. Without the hash
+  join, the number of page combinations can grow rapidly with each input. Queries that need
   a final sort or grouped join use the ordinary executor.
 
 ### Plan for temporary storage

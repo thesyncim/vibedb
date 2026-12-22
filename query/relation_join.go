@@ -1641,7 +1641,7 @@ func (j *statementRelationJoin) walkStage(
 	var page *MultiOuterPage
 	if j.multiPages != nil && (stage.ref.Join == sqlast.JoinLeft || stage.ref.Join == sqlast.JoinRight || stage.ref.Join == sqlast.JoinFull) {
 		page = &j.multiPages[stage.index]
-		if left.rows > len(page.matched)*64 || right.rows > 64 {
+		if page.rows == nil && (left.rows > len(page.matched)*64 || right.rows > 64) {
 			return 0, fmt.Errorf("query: multiway join page overflow")
 		}
 	}

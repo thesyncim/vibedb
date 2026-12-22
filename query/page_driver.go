@@ -25,13 +25,10 @@ type PageSink struct {
 	segment *store.Segment
 	batch   *store.ScanBatch
 	log     *pageLog
-	visit   func([]byte) error
+	hash    *hashJoin
 	rows    int
 	bytes   int64
 }
-
-// VisitPage returns a sink that hands every document to visit.
-func VisitPage(visit func([]byte) error) PageSink { return PageSink{visit: visit} }
 
 // Append adds one document to the page.
 func (s *PageSink) Append(doc []byte) error {
@@ -50,7 +47,7 @@ func (s *PageSink) Append(doc []byte) error {
 		n, err = s.batch.Append(doc)
 	default:
 		n = int64(len(doc))
-		err = s.visit(doc)
+		err = s.hash.append(doc, s.rows)
 	}
 	s.bytes += n
 	return err
@@ -76,6 +73,7 @@ const (
 	pageGroup
 	pageWindow
 	pageJoinMode
+	pageHashMode
 )
 
 // PageDriver runs one statement over input pages and returns its rows a page
@@ -104,6 +102,7 @@ type pageRun struct {
 	order     *OrderedPages
 	windows   *WindowPages
 	join      *pageJoin
+	hash      *hashJoin
 	arm       int
 	mode      pageMode
 	ended     bool // the current input has no more rows
@@ -126,6 +125,9 @@ func (d *PageDriver) Open(s *Statement, e *Exec, args []any, limits PageLimits) 
 	switch {
 	case t.Set != nil:
 		d.mode = pageUnion
+	case s.canHashJoin() && !hashJoinDisabled:
+		d.mode = pageHashMode
+		d.hash = hashJoinPool.Get().(*hashJoin)
 	case len(t.From) > 1:
 		d.mode = pageJoinMode
 		d.join = pageJoinPool.Get().(*pageJoin)
@@ -169,8 +171,15 @@ func (d *PageDriver) Step(src PageSource) (Cursor, bool, error) {
 	if d.done {
 		return Cursor{}, false, nil
 	}
-	if d.mode == pageJoinMode {
-		c, ok, err := d.join.next(d, src)
+	if d.mode == pageJoinMode || d.mode == pageHashMode {
+		var c Cursor
+		var ok bool
+		var err error
+		if d.hash != nil {
+			c, ok, err = d.hash.next(d, src)
+		} else {
+			c, ok, err = d.join.next(d, src)
+		}
 		d.done = err == nil && !ok
 		return c, ok, err
 	}
@@ -290,7 +299,7 @@ func (d *PageDriver) Oversized() bool {
 			d.oversized = d.oversized || d.join.inputs[i].large
 		}
 	}
-	return d.oversized
+	return d.oversized || d.hash != nil && d.hash.large
 }
 
 // Close releases operator state and scratch files. The driver can be opened
@@ -311,6 +320,9 @@ func (d *PageDriver) Close() error {
 	}
 	if d.join != nil {
 		err = d.join.close(d)
+	}
+	if d.hash != nil {
+		err = d.hash.close(d.statement)
 	}
 	if d.oversized {
 		d.segment = store.Segment{}

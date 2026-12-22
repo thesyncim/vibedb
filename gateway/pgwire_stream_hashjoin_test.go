@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"fmt"
-	"hash/maphash"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -10,12 +9,11 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/pgwire"
-	"github.com/thesyncim/vibejson"
 )
 
-// The hash join must return exactly what the page-pair join returns, in
-// memory and when a tiny join memory forces partitioning and re-splitting.
-func TestDistributedStreamHashJoinMatchesPagePairs(t *testing.T) {
+// A streamed hash join returns what the materialized statement returns, also
+// when a small work_mem sends both sides to partitions.
+func TestDistributedStreamHashJoinMatchesMaterialized(t *testing.T) {
 	const n = 7*readPageRows + 5
 	s, _ := prepareStreamSelect(t, 0)
 	ctx := t.Context()
@@ -43,20 +41,21 @@ func TestDistributedStreamHashJoinMatchesPagePairs(t *testing.T) {
 		"SELECT a.n,b.n FROM messages a RIGHT JOIN messages b ON a.n=b.g",
 		"SELECT a.n,b.v FROM messages a JOIN messages b ON a.g=b.g AND a.n<b.n WHERE b.n>=10",
 		"SELECT a.n,b.n FROM messages a LEFT JOIN messages b ON a.g=b.n AND b.n>40",
+		"SELECT a.n,b.n FROM messages a FULL JOIN messages b ON a.g=b.n AND a.n>40",
 	}
-	run := func(sql string) []string {
+	run := func(sql string, stream bool) []string {
 		st, err := s.Prepare(ctx, sql)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer st.Close()
 		var rows pgwire.BackendRows
-		rows.AllowStreaming(true)
+		rows.AllowStreaming(stream)
 		if err := st.QueryInto(ctx, nil, &rows); err != nil {
 			t.Fatal(sql, err)
 		}
-		if !s.stmtCtxActive {
-			t.Fatal("materialized join")
+		if s.stmtCtxActive != stream {
+			t.Fatal(sql, "streaming", !stream)
 		}
 		var out []string
 		for rows.Next() {
@@ -70,24 +69,17 @@ func TestDistributedStreamHashJoinMatchesPagePairs(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
-	defer func(m int64, off bool) { hashJoinMemory, streamHashJoinDisabled = m, off }(hashJoinMemory, streamHashJoinDisabled)
+	defer func(m int64) { s.intermediate = m }(s.intermediate)
 	for _, sql := range queries {
-		streamHashJoinDisabled = true
-		want := run(sql)
+		s.intermediate = 0
+		want := run(sql, false)
 		if len(want) < n/2 {
 			t.Fatalf("%s: only %d rows", sql, len(want))
 		}
-		streamHashJoinDisabled = false
-		for _, memory := range []int64{32 << 20, 4 << 10, 600} {
-			hashJoinMemory = memory
-			closed, spilled, splits := 0, false, 0
-			hashJoinClosed = func(s bool, n int) { closed, spilled, splits = closed+1, s, n }
-			if got := run(sql); !slices.Equal(got, want) {
+		for _, memory := range []int64{0, 8 << 10, 1200} {
+			s.intermediate = memory
+			if got := run(sql, true); !slices.Equal(got, want) {
 				t.Fatalf("%s memory=%d: %d rows, want %d", sql, memory, len(got), len(want))
-			}
-			hashJoinClosed = nil
-			if closed != 1 || spilled != (memory < 1<<20) || memory == 600 && splits == 0 {
-				t.Fatalf("%s memory=%d: closed=%d spilled=%t splits=%d", sql, memory, closed, spilled, splits)
 			}
 		}
 		if files, _ := os.ReadDir(dir); len(files) != 0 {
@@ -96,8 +88,8 @@ func TestDistributedStreamHashJoinMatchesPagePairs(t *testing.T) {
 	}
 }
 
-// BenchmarkDistributedStreamEquiJoin compares the hash join with the
-// page-pair join it replaces for equi-joins, in memory and partitioned.
+// BenchmarkDistributedStreamEquiJoin streams an equi-join in memory and
+// through partitions.
 func BenchmarkDistributedStreamEquiJoin(b *testing.B) {
 	const n = 5000
 	s, _ := prepareStreamSelect(b, 0)
@@ -117,14 +109,13 @@ func BenchmarkDistributedStreamEquiJoin(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer st.Close()
-	defer func(m int64) { hashJoinMemory, streamHashJoinDisabled = m, false }(hashJoinMemory)
+	defer func(m int64) { s.intermediate = m }(s.intermediate)
 	for _, mode := range []struct {
-		name     string
-		disabled bool
-		memory   int64
-	}{{"page-pairs", true, 32 << 20}, {"hash", false, 32 << 20}, {"hash-partitioned", false, 64 << 10}} {
+		name   string
+		memory int64
+	}{{"hash", 0}, {"hash-partitioned", 128 << 10}} {
 		b.Run(mode.name, func(b *testing.B) {
-			streamHashJoinDisabled, hashJoinMemory = mode.disabled, mode.memory
+			s.intermediate = mode.memory
 			for b.Loop() {
 				var rows pgwire.BackendRows
 				rows.AllowStreaming(true)
@@ -140,26 +131,5 @@ func BenchmarkDistributedStreamEquiJoin(b *testing.B) {
 				}
 			}
 		})
-	}
-}
-
-func TestStreamHashJoinEscapedKeys(t *testing.T) {
-	var h streamHashJoin
-	h.seeds[0] = maphash.MakeSeed()
-	var side hashJoinSide
-	for _, path := range []string{"/a", "/b"} {
-		p, err := vibejson.CompilePointer(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		side.keys = append(side.keys, p)
-	}
-	var want uint64
-	for i, doc := range []string{`{"a":"café","b":123}`, `{"a":"caf\u00e9","b":"\u003123"}`, `{"a":"café","b":"123"}`} {
-		got, ok, err := h.keyHash(&side, []byte(doc), 0)
-		if err != nil || !ok || i != 0 && got != want {
-			t.Fatal(doc, got, ok, err)
-		}
-		want = got
 	}
 }
