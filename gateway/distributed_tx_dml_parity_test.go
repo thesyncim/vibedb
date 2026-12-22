@@ -956,7 +956,8 @@ func TestDistributedTxDMLParityLiveRF3UniqueGlobalIndexLifecycle(t *testing.T) {
 	wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
 
 	// 3. UPDATE changing email releases old unique value AND blocks new unique value;
-	//    UPDATE swapping two rows' emails in ONE statement succeeds (two-phase staging);
+	//    UPDATE swapping two rows' emails in ONE statement fails row by row, as in
+	//    PostgreSQL, and three statements swap them;
 	//    DELETE releases unique value for immediate reuse in the same tx.
 	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
 	// Move alice's email from leftEmails[0] -> leftEmails[1]; immediately reuse leftEmails[0] on a new row.
@@ -964,10 +965,21 @@ func TestDistributedTxDMLParityLiveRF3UniqueGlobalIndexLifecycle(t *testing.T) {
 	wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO users (id, email, name, score) VALUES (%d, '%s', 'reused', 40)`, h.rightIDs[3], h.leftEmails[0])), 'T')
 
 	// Swap emails between leftIDs[0] (leftEmails[1]) and leftIDs[1] (rightEmails[0]) in ONE UPDATE statement!
-	wireRequireOK(t, client.query(t, fmt.Sprintf(
+	wireRequireOK(t, client.query(t, `SAVEPOINT swap`), 'T')
+	swap := client.query(t, fmt.Sprintf(
 		`UPDATE users SET email = CASE WHEN id = %d THEN '%s' ELSE '%s' END WHERE id IN (%d, %d)`,
 		h.leftIDs[0], h.rightEmails[0], h.leftEmails[1], h.leftIDs[0], h.leftIDs[1],
-	)), 'T')
+	))
+	if state := wireErrorSQLState(t, swap); state != "23505" {
+		t.Fatalf("one-statement swap SQLSTATE = %q, want 23505: %q", state, swap['E'])
+	}
+	wireRequireOK(t, client.query(t, `ROLLBACK TO SAVEPOINT swap`), 'T')
+	for _, step := range []struct {
+		id    int
+		email string
+	}{{h.leftIDs[0], "spare@example.com"}, {h.leftIDs[1], h.leftEmails[1]}, {h.leftIDs[0], h.rightEmails[0]}} {
+		wireRequireOK(t, client.query(t, fmt.Sprintf(`UPDATE users SET email = '%s' WHERE id = %d`, step.email, step.id)), 'T')
+	}
 
 	// Update NULL email -> non-NULL, and non-NULL -> NULL (releasing the old email!).
 	wireRequireOK(t, client.query(t, fmt.Sprintf(`UPDATE users SET email = '%s' WHERE id = %d`, h.leftEmails[2], h.rightIDs[0])), 'T')

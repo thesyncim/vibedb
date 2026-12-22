@@ -81,13 +81,25 @@ func (s *DistributedTxSession) execDeleteRows(
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		for _, row := range matched {
-			if err := remove(row); err != nil {
-				return driver.Result{}, nil, err
+		if err := applyInKeyOrder(matched, len(del.OrderBy) != 0 || del.Limit != nil, remove); err != nil {
+			return driver.Result{}, nil, err
+		}
+	} else {
+		// Triggers and RETURNING see the rows in primary-key order.
+		visit := remove
+		var matched []distributedCandidateRow
+		if actions || wantReturning {
+			visit = func(row distributedCandidateRow) error {
+				matched = append(matched, row.clone())
+				return nil
 			}
 		}
-	} else if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, remove); err != nil {
-		return driver.Result{}, nil, err
+		if err := s.forEachDMLTarget(ctx, snap, table, pkPointers, pkCols, del.Filter, dml, args, visit); err != nil {
+			return driver.Result{}, nil, err
+		}
+		if err := applyInKeyOrder(matched, false, remove); err != nil {
+			return driver.Result{}, nil, err
+		}
 	}
 
 	if len(deletedDocs) > 0 {

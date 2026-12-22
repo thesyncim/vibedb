@@ -453,10 +453,11 @@ entry, and one integer per rollback that cut the log. A scan keeps two
 integers.
 
 Work that must see the whole statement still keeps what it needs, and
-only when the table has that feature: global index claims, which wait
-until every old entry is released so rows can swap unique values; new
-images for outgoing FOREIGN KEY checks; old and new images for
-referential actions and `AFTER ROW` triggers; and `RETURNING` rows.
+only when the table has that feature: rows whose order can be told, which
+are sorted by primary key before they change (a global index, a trigger, a
+generated column, a changed key or `RETURNING`); new images for outgoing
+FOREIGN KEY checks; old and new images for referential actions and
+`AFTER ROW` triggers; and `RETURNING` rows.
 These stay on the heap and grow with the rows the statement changes,
 which for an unfiltered statement is every row.
 
