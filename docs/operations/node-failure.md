@@ -79,6 +79,26 @@ global indexes only, so passing it does not prove that a replica is intact.
 Keep the node stopped and its disk intact for the report, then replace it
 as for [an untrusted disk](#the-disk-is-lost-or-untrusted).
 
+### The catalog group has no quorum
+
+Gateways then refuse new SQL logins, statements of sessions that have a role
+and statements that name a view, with SQLSTATE `57P03`. That includes operator
+accounts: a gateway cannot tell whether a role was revoked
+([why](../design/security.md#roles-on-several-gateways)). Sessions without a
+role that are already open keep running their other statements.
+
+Neither diagnosis nor recovery needs SQL:
+
+1. Run `vibedb cluster doctor --endpoints <url,...>` against the nodes'
+   metrics listeners, or read `/readyz` and `/metrics` directly. They are
+   served by each process and do not read the catalog.
+2. Find the nodes that hold catalog replicas and are down. Restart them as
+   described [above](#the-original-storage-is-intact). `serve-node` reads its
+   manifest and disk, not the catalog.
+3. With two voters back, logins work again. Nothing else needs a reset.
+
+`vibedb cluster nodes` and `status` read the catalog and fail until then.
+
 ### A majority is permanently lost
 
 [Restore a certified backup](backup-restore.md) into fresh identities.

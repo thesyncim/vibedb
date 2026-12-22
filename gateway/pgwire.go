@@ -166,7 +166,9 @@ type PostgreSQLBackend struct {
 	extensionCatalog     *ReplicatedCatalogAuthority
 	propertyGraphCatalog *ReplicatedCatalogAuthority
 	// objects follows the views and statistics the catalog head lists.
-	objects   catalogObjectFollower
+	objects catalogObjectFollower
+	// lease bounds how long the roles and views held here may be used.
+	lease     stateLease
 	statsOnce sync.Once
 	rbacOnce  sync.Once
 	rbac      *clusterRBACManager
@@ -285,10 +287,15 @@ type postgresSession struct {
 	sessionUser  string
 	// txWriteKeys and txWriteBytes are the session's per-transaction write
 	// limits; zero is unlimited.
-	txWriteKeys         int64
-	txWriteBytes        int64
-	loginRole           string
-	activeRole          string
+	txWriteKeys  int64
+	txWriteBytes int64
+	loginRole    string
+	activeRole   string
+	// usedViews reports that the statement being prepared named a view.
+	usedViews bool
+	// replyAfter is when the reply may be sent, see endOldLeases.
+	replyAfter          time.Time
+	repliesDeferred     bool
 	state               driver.SessionState
 	flag                *query.CancelFlag
 	rows                int
@@ -367,6 +374,7 @@ type postgresReadCache struct {
 	catalogGeneration uint64
 	statsEpoch        uint64
 	viewGeneration    uint64
+	usedViews         bool
 	rbacChecks        []driver.RBACRequirement
 	execution         preparedQueryExecution
 }
@@ -1009,6 +1017,7 @@ func (s *postgresSession) takeCachedRead(
 			catalogGeneration:   c.catalogGeneration,
 			statsEpoch:          c.statsEpoch,
 			viewGeneration:      c.viewGeneration,
+			usedViews:           c.usedViews,
 			rbacChecks:          c.rbacChecks,
 			tempEpoch:           s.tempCatalogEpoch(),
 			execution:           c.execution,
@@ -1056,6 +1065,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		catalogGeneration: statement.catalogGeneration,
 		statsEpoch:        statement.statsEpoch,
 		viewGeneration:    statement.viewGeneration,
+		usedViews:         statement.usedViews,
 		rbacChecks:        statement.rbacChecks,
 		execution:         statement.execution,
 	}
@@ -1147,7 +1157,7 @@ func (s *postgresSession) Prepare(ctx context.Context, text string) (pgwire.Back
 func (s *postgresSession) prepareFollowingCatalog(ctx context.Context, text string, parameterTypes []driver.ParamType) (pgwire.BackendStatement, error) {
 	b := s.backend
 	b.syncCatalogObjects()
-	stmt, err := s.prepareStatement(ctx, text, parameterTypes)
+	stmt, err := s.prepareCurrentViews(ctx, text, parameterTypes)
 	if err == nil || !b.catalogObjectsFollowed() || !undefinedRelation(err) {
 		return stmt, err
 	}
@@ -1156,7 +1166,7 @@ func (s *postgresSession) prepareFollowingCatalog(ctx context.Context, text stri
 	if b.viewRegistry().currentGeneration() == before {
 		return stmt, err
 	}
-	return s.prepareStatement(ctx, text, parameterTypes)
+	return s.prepareCurrentViews(ctx, text, parameterTypes)
 }
 
 func undefinedRelation(err error) bool {
@@ -1199,6 +1209,7 @@ func (s *postgresSession) prepareStatement(
 	}
 	if !s.hasActiveTempTables() {
 		if cached := s.takeCachedRead(text, parameterTypes); cached != nil {
+			s.usedViews = cached.usedViews
 			return cached, nil
 		}
 		if !s.backend.rbacEnabled() {
@@ -1295,6 +1306,7 @@ func (s *postgresSession) prepareStatement(
 			return nil, expErr
 		}
 		if changed {
+			s.usedViews = true
 			var expandedParsed sqlast.Statement
 			var expandedParser sqlast.Parser
 			if parseErr := snapshot.parseSQL(ctx, &expandedParser, &expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
@@ -1443,6 +1455,7 @@ func (s *postgresSession) prepareStatement(
 		catalogGeneration: catalogGeneration,
 		statsEpoch:        statsEpoch,
 		viewGeneration:    viewGeneration,
+		usedViews:         s.usedViews,
 		rbacChecks:        cloneRBACRequirements(rbacPlan.Checks),
 		tempEpoch:         s.tempCatalogEpoch(),
 		execution:         execution,
@@ -1573,6 +1586,7 @@ type postgresStatement struct {
 	catalogGeneration   uint64
 	statsEpoch          uint64
 	viewGeneration      uint64
+	usedViews           bool
 	rbacChecks          []driver.RBACRequirement
 	tempEpoch           uint64
 	execution           preparedQueryExecution

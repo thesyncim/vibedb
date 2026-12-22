@@ -77,23 +77,23 @@ func (b *PostgreSQLBackend) catalogObjectsFollowed() bool {
 // objects the current catalog head lists. While the head's object list is
 // the one already followed it is one atomic load and a compare. Changed
 // objects are read once; a failed read leaves the previous state and is
-// retried at the next statement.
-func (b *PostgreSQLBackend) syncCatalogObjects() {
+// retried at the next statement. It reports whether they match.
+func (b *PostgreSQLBackend) syncCatalogObjects() bool {
 	if !b.catalogObjectsFollowed() {
-		return
+		return true
 	}
 	f := &b.objects
 	objects := b.Executor.catalog.Current().objects
 	if objects == nil || f.synced.Load() == objects {
-		return
+		return true
 	}
 	if f.failed.Load() == objects && time.Now().UnixNano()-f.failedAt.Load() < int64(catalogObjectRetryInterval) {
-		return
+		return false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.synced.Load() == objects {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), catalogObjectLoadTimeout)
 	defer cancel()
@@ -104,9 +104,10 @@ func (b *PostgreSQLBackend) syncCatalogObjects() {
 	if err != nil {
 		f.failedAt.Store(time.Now().UnixNano())
 		f.failed.Store(objects)
-		return
+		return false
 	}
 	f.synced.Store(objects)
+	return true
 }
 
 func (b *PostgreSQLBackend) followCatalogViews(ctx context.Context, objects *catalogObjects) error {

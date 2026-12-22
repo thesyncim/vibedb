@@ -271,6 +271,15 @@ type BackendStatementParseReuser interface {
 	ReusableForParse() bool
 }
 
+// BackendReplyWaiter is optionally implemented by a BackendSession whose
+// statements can commit a change that must not be reported at once. pgwire
+// calls DeferReplies when the session opens, and AwaitReply before it sends
+// anything to the client, so statements sent together wait together.
+type BackendReplyWaiter interface {
+	DeferReplies()
+	AwaitReply()
+}
+
 // BackendStatementAutocommit identifies operations that establish their
 // own read cut or change state outside the transaction overlay. Such an
 // operation requires an idle session and its own extended-query batch.

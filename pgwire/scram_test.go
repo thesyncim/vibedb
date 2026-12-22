@@ -154,11 +154,11 @@ func scramServer(t *testing.T, user, password string) *Server {
 		t.Fatalf("NewVerifier: %v", err)
 	}
 	return newTestServer(t, Options{
-		Auth: SCRAM(func(name string) (Verifier, bool) {
+		Auth: SCRAM(func(name string) (Verifier, bool, error) {
 			if name != user {
-				return Verifier{}, false
+				return Verifier{}, false, nil
 			}
-			return verifier, true
+			return verifier, true, nil
 		}),
 	})
 }
@@ -222,7 +222,7 @@ func TestNewServerReportsSCRAMEntropyFailureWithoutPanicking(t *testing.T) {
 	cryptorand.Reader = failingEntropyReader{}
 	t.Cleanup(func() { cryptorand.Reader = previous })
 
-	auth := SCRAM(func(string) (Verifier, bool) { return Verifier{}, false })
+	auth := SCRAM(func(string) (Verifier, bool, error) { return Verifier{}, false, nil })
 	_, err := NewServer(
 		database,
 		Options{Auth: auth},

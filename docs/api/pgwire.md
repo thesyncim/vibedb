@@ -44,8 +44,8 @@ func serve(listener net.Listener, tlsConfig *tls.Config, password string) error 
 		Database:   "app",
 		TLSConfig:  tlsConfig,
 		RequireTLS: true,
-		Auth: pgwire.SCRAM(func(user string) (pgwire.Verifier, bool) {
-			return verifier, user == "app"
+		Auth: pgwire.SCRAM(func(user string) (pgwire.Verifier, bool, error) {
+			return verifier, user == "app", nil
 		}),
 	})
 	if err != nil {

@@ -369,7 +369,6 @@ func (s *postgresSession) evaluateMatViewQuery(
 	if s.backend == nil || s.backend.Executor == nil {
 		return nil, ErrNoCatalog
 	}
-	reg := s.backend.viewRegistry()
 	var parser sqlast.Parser
 	var parsed sqlast.Statement
 	if err := parser.ParseStatement(&parsed, querySQL); err != nil {
@@ -378,7 +377,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
 		return nil, ErrMalformedRequest
 	}
-	expandedSQL, changed, err := reg.expandViewAndMatViewSQL(querySQL, parsed.Select)
+	expandedSQL, changed, err := s.backend.expandViews(ctx, querySQL, parsed.Select)
 	if err != nil {
 		return nil, err
 	}

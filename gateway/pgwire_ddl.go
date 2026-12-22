@@ -261,9 +261,13 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			return p.execCreateMaterializedView(ctx, parsed.CreateView)
 		}
 		if p.kind == sqlast.KindDropView && parsed.DropView != nil && parsed.DropView.Materialized {
-			return s.retryAfterViewMiss(ctx, func() (driver.Result, error) {
+			result, err := s.retryAfterViewMiss(ctx, func() (driver.Result, error) {
 				return p.execDropMaterializedView(ctx, parsed.DropView)
 			})
+			if err == nil {
+				s.endOldLeases()
+			}
+			return result, err
 		}
 		hasTable := s.hasUserClusterTable
 		if p.kind == sqlast.KindCreateView {
@@ -275,16 +279,21 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 					return driver.Result{}, err
 				}
 			}
+			replaces := parsed.CreateView.OrReplace && reg.hasRelation(parsed.CreateView.Name)
 			err := reg.createView(parsed.CreateView, p.text, hasTable)
 			if catalogObjectConflict(err) {
 				// Another gateway changed the view first: decide again
 				// against the newer catalog, as PostgreSQL would after
 				// waiting for that transaction.
 				s.backend.refreshCatalogObjects(ctx)
+				replaces = parsed.CreateView.OrReplace
 				err = reg.createView(parsed.CreateView, p.text, hasTable)
 			}
 			if err != nil {
 				return driver.Result{}, err
+			}
+			if replaces {
+				s.endOldLeases()
 			}
 		} else {
 			reg := s.backend.viewRegistry()
@@ -298,6 +307,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			if err != nil {
 				return driver.Result{}, err
 			}
+			s.endOldLeases()
 		}
 		return driver.Result{}, nil
 	}
@@ -486,7 +496,7 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 	}
 	asQuerySQL := ct.AsQuerySQL
 	if s.backend != nil {
-		expanded, changed, expErr := s.backend.viewRegistry().expandViewAndMatViewSQL(asQuerySQL, ct.AsQuery)
+		expanded, changed, expErr := s.backend.expandViews(ctx, asQuerySQL, ct.AsQuery)
 		if expErr != nil {
 			return driver.Result{}, expErr
 		}

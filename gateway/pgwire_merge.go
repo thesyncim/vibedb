@@ -42,6 +42,7 @@ type preparedMergePlan struct {
 	sourceCompiled          *query.Statement
 	sourceLocal             bool
 	sourceIsView            bool
+	usesViews               bool
 	sourceParamTypes        []driver.ParamType
 	onStmt                  *query.Statement
 	clauses                 []preparedMergeClause
@@ -142,6 +143,7 @@ func (s *postgresSession) prepareMerge(
 		return nil, err
 	}
 
+	s.usedViews = s.usedViews || plan.usesViews
 	// Refresh catalog generation if source validation triggered a catalog refresh.
 	if cur := s.backend.Executor.catalog.Current(); cur != nil && cur.Generation() > generation {
 		generation = cur.Generation()
@@ -214,7 +216,7 @@ func compileClusterMergePlan(
 	if m.SourceTable != "" {
 		if views != nil {
 			if _, isRel := views.lookupRelation(m.SourceTable); isRel {
-				plan.sourceIsView = true
+				plan.sourceIsView, plan.usesViews = true, true
 				baseSQL := "SELECT * FROM " + quoteSQLIdentifier(m.SourceTable)
 				expanded, _, expErr := views.expandViewAndMatViewSQL(baseSQL, nil)
 				if expErr != nil {
@@ -239,6 +241,7 @@ func compileClusterMergePlan(
 				return nil, expErr
 			}
 			if changed {
+				plan.usesViews = true
 				srcSQL = expanded
 			}
 		}

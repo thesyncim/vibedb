@@ -493,11 +493,11 @@ func TestWireClientSCRAMSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
 	}
-	auth := pgwire.SCRAM(func(user string) (pgwire.Verifier, bool) {
+	auth := pgwire.SCRAM(func(user string) (pgwire.Verifier, bool, error) {
 		if user == "pgdiff_user" {
-			return verifier, true
+			return verifier, true, nil
 		}
-		return pgwire.Verifier{}, false
+		return pgwire.Verifier{}, false, nil
 	})
 
 	dsn, stop := startInProcessVibeDBWithAuth(t, auth, "pgdiff_user", "correct-horse-battery")
