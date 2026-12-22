@@ -164,7 +164,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if containsNull || arity != int(b.exact.N) {
 			continue
 		}
-		if owner, ok := b.uniqueOwners[term]; ok {
+		if owner, ok := b.uniqueOwners.get(byteview.Bytes(term)); ok {
 			if _, moved := changed[owner]; !moved {
 				count++
 			}
@@ -177,8 +177,9 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	// checked against the state this one accepted.
 	for i := range changes {
 		for term := range changes[i].before.terms {
-			if b.uniqueOwners[term] == changes[i].bucket {
-				delete(b.uniqueOwners, term)
+			tb := byteview.Bytes(term)
+			if owner, ok := b.uniqueOwners.get(tb); ok && owner == changes[i].bucket {
+				b.uniqueOwners.del(tb)
 			}
 		}
 	}
@@ -187,7 +188,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if containsNull || arity != int(b.exact.N) {
 			continue
 		}
-		b.uniqueOwners[term] = holder[term]
+		b.uniqueOwners.set(byteview.Bytes(term), holder[term])
 	}
 	return nil
 }

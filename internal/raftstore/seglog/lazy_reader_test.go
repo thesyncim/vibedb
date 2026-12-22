@@ -96,7 +96,7 @@ func TestLazyRouteCacheEvictsWithinFixedCharge(t *testing.T) {
 	if _, err = reader.Point(first, 1); err != nil {
 		t.Fatal(err)
 	}
-	if len(reader.cache.slots) != 1 || cap(reader.cache.slots[0].entries) != sealedDefaultBlockEntries {
+	if len(reader.cache.slots) != 1 || reader.cache.entriesBlock != sealedDefaultBlockEntries || len(reader.cache.arena) != sealedDefaultBlockEntries {
 		t.Fatalf("cache charge changed: %#v", reader.cache)
 	}
 	if _, err = reader.Point(second, 1); err != nil {
