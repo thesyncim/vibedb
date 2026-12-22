@@ -46,8 +46,7 @@ func (*XXHashMapper) Admits(prefixLen int, values []distribution.Scalar) error {
 	if prefixLen != 1 {
 		return &distribution.MapperError{Reason: "xxhash mapper supports only a single-column full key"}
 	}
-	_, err := vindexBytes(values[0])
-	return err
+	return validateVindexScalar(values[0])
 }
 
 // MapPrefix maps the full single-column key to its keyspace point. It validates
@@ -71,7 +70,8 @@ func (*XXHashMapper) MapPrefix(values []distribution.Scalar) (distribution.Desti
 // configured column count; it supports every leading prefix length 1..arity. A
 // full key maps to one point; a shorter leading prefix maps to a keyspace range.
 type MultiColMapper struct {
-	columnBytes []int
+	columnBytes [distribution.KeyspaceWidth]uint8
+	arity       uint8
 	prefixes    distribution.PrefixSet
 }
 
@@ -87,28 +87,29 @@ func NewMultiColMapper(columnBytes []int) (*MultiColMapper, error) {
 	if len(columnBytes) < 1 || len(columnBytes) > distribution.KeyspaceWidth {
 		return nil, &ConfigError{Reason: "multicol requires between 1 and 8 columns"}
 	}
-	widths := make([]int, len(columnBytes))
-	copy(widths, columnBytes)
+	var widths [distribution.KeyspaceWidth]uint8
+	var lengths [distribution.KeyspaceWidth]int
 	total := 0
-	for _, w := range widths {
+	for i, w := range columnBytes {
 		if w < 1 || w > distribution.KeyspaceWidth {
 			return nil, &ConfigError{Reason: "each multicol column must be between 1 and 8 bytes"}
 		}
+		widths[i] = uint8(w)
+		lengths[i] = i + 1
 		total += w
 	}
 	if total != distribution.KeyspaceWidth {
 		return nil, &ConfigError{Reason: "multicol column_bytes must total exactly 8 bytes"}
 	}
-
-	lengths := make([]int, len(widths))
-	for i := range widths {
-		lengths[i] = i + 1
-	}
-	return &MultiColMapper{columnBytes: widths, prefixes: distribution.NewPrefixSet(lengths...)}, nil
+	return &MultiColMapper{
+		columnBytes: widths,
+		arity:       uint8(len(columnBytes)),
+		prefixes:    distribution.NewPrefixSet(lengths[:len(columnBytes)]...),
+	}, nil
 }
 
 // Arity reports the configured multicol column count.
-func (m *MultiColMapper) Arity() int { return len(m.columnBytes) }
+func (m *MultiColMapper) Arity() int { return int(m.arity) }
 
 // SupportedPrefixes reports the supported leading prefix lengths, 1..Arity.
 func (m *MultiColMapper) SupportedPrefixes() distribution.PrefixSet { return m.prefixes }
@@ -128,7 +129,7 @@ func (m *MultiColMapper) Admits(prefixLen int, values []distribution.Scalar) err
 		return &distribution.MapperError{Reason: "unsupported prefix length"}
 	}
 	for i := range values {
-		if _, err := vindexBytes(values[i]); err != nil {
+		if err := validateVindexScalar(values[i]); err != nil {
 			return err
 		}
 	}
@@ -145,5 +146,5 @@ func (m *MultiColMapper) MapPrefix(values []distribution.Scalar) (distribution.D
 	if !m.prefixes.Contains(len(values)) {
 		return distribution.DestinationSet{}, &distribution.MapperError{Reason: "unsupported prefix length"}
 	}
-	return mapMultiCol(m.columnBytes, values)
+	return mapMultiCol(m.columnBytes[:m.arity], values)
 }
