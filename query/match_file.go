@@ -400,7 +400,7 @@ func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay Fi
 	var nextDoc tin.DocID
 	entries := make([]vibejson.IndexEntry, 64)
 	var textBuf []byte
-	indexDoc := func(raw []byte) error {
+	indexDoc := func(_, raw []byte) error {
 		doc, err := vibejson.BuildIndex(raw, entries[:cap(entries)])
 		if errors.Is(err, document.ErrIndexFull) {
 			need, reqErr := vibejson.RequiredIndexEntries(raw)
@@ -429,7 +429,6 @@ func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay Fi
 		}
 		return nil
 	}
-	_ = overlay.RangeInserts(indexDoc)
 	_ = overlay.RangePresent(indexDoc)
 	out := make(map[string]*tin.Index, len(targets))
 	for _, t := range targets {
@@ -480,13 +479,9 @@ func planHasMatch(pl *plan) bool {
 // row. It runs only for plans declaring ==>, never on the hot path.
 func fileOverlayHasContent(overlay FileOverlay) bool {
 	found := false
-	probe := func([]byte) error {
+	probe := func(_, _ []byte) error {
 		found = true
 		return nil
-	}
-	_ = overlay.RangeInserts(probe)
-	if found {
-		return true
 	}
 	_ = overlay.RangePresent(probe)
 	return found

@@ -266,7 +266,7 @@ func TestValidatedRawSingleRowLimitsCancellationAndFallbackReuse(t *testing.T) {
 	if cap(exec.file.small.arena.heads) != 0 || cap(exec.file.small.slots[0].rows) != 0 {
 		t.Fatal("supported single row allocated the intermediate row arena")
 	}
-	if exec.file.small.batch.data != nil || exec.file.small.slots[0].batch.data != nil {
+	if docs := &exec.file.small.slots[0].docs; docs.Len() != 0 || docs.Bytes() != 0 {
 		t.Fatal("raw source remained parked as a writable batch buffer")
 	}
 	for _, column := range exec.file.small.work.raws {
