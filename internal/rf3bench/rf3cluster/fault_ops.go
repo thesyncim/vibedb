@@ -202,9 +202,16 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 		_ = store.Close()
 		return recoveredWALSize, fmt.Errorf("NewNodeSubmissionSequencer: %w", err)
 	}
+	checkpoints, err := raftmember.NewNodeCheckpointCoordinator(seq, c.nodeStoreOpts.MaxGroups)
+	if err != nil {
+		_ = seq.Close()
+		_ = store.Close()
+		return recoveredWALSize, fmt.Errorf("NewNodeCheckpointCoordinator: %w", err)
+	}
 
 	reopenedShards := make(map[raftmember.GroupKey]*nodeShardMeta, len(ranges))
 	closeOpened := func() {
+		_ = checkpoints.Close()
 		for _, meta := range reopenedShards {
 			if meta.apply != nil {
 				_ = meta.apply.Close()
@@ -300,13 +307,14 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 	node.mu.Lock()
 	node.store = store
 	node.sequencer = seq
+	node.checkpoints = checkpoints
 	node.shards = reopenedShards
 	node.mu.Unlock()
 
 	if err := c.startNodeRuntime(nodeIdx, ranges); err != nil {
 		closeOpened()
 		node.mu.Lock()
-		node.store, node.sequencer = nil, nil
+		node.store, node.sequencer, node.checkpoints = nil, nil, nil
 		node.mu.Unlock()
 		return recoveredWALSize, err
 	}
@@ -625,6 +633,7 @@ func (c *Cluster) registerLiveChildGroup(ctx context.Context, child *rangeInfo, 
 			node := c.nodes[idx]
 			node.mu.Lock()
 			seq := node.sequencer
+			checkpoints := node.checkpoints
 			store := node.store
 			pr := node.peerRuntime
 			down := node.down
@@ -666,7 +675,7 @@ func (c *Cluster) registerLiveChildGroup(ctx context.Context, child *rangeInfo, 
 				errs[idx] = err
 				return
 			}
-			rt, err := raftmember.AdoptNodeRuntime(persistence, meta.db, meta.apply)
+			rt, err := c.adoptNodeRuntime(checkpoints, persistence, meta)
 			if err != nil {
 				_ = meta.apply.Close()
 				_ = meta.db.Close()
