@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -140,4 +143,136 @@ func TestReplicatedMuxRoundTripIntoZeroAlloc(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("ReplicatedMuxConn.RoundTripInto allocs/op = %.1f, want 0", allocs)
 	}
+}
+
+func TestReplicatedMuxSlotFreelistZeroAlloc(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	mux, err := NewReplicatedMuxConn(c1, ReplicatedMuxOptions{MaxInFlight: 32})
+	if err != nil {
+		_ = c1.Close()
+		t.Fatalf("NewReplicatedMuxConn: %v", err)
+	}
+	defer func() { _ = mux.Close() }()
+	ctx := context.Background()
+	if allocs := testing.AllocsPerRun(500, func() {
+		idx, err := mux.acquireSlotIdx(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux.releaseSlotIdx(idx)
+	}); allocs != 0 {
+		t.Fatalf("acquireSlotIdx/releaseSlotIdx allocs/op = %.1f, want 0", allocs)
+	}
+
+	mc := &muxServerConn{
+		connCtx:  ctx,
+		slots:    make([]muxServerSlot, 32),
+		slotWake: make(chan struct{}, 1),
+	}
+	for s := range mc.freeShards {
+		mc.freeShards[s].idx = uint32(s)
+		mc.freeShards[s].head.Store(uint64(muxFreeEmpty))
+	}
+	for i := range mc.slots {
+		mc.slots[i].idx = uint32(i)
+		mc.slots[i].nextFree.Store(muxFreeEmpty)
+	}
+	for i := len(mc.slots) - 1; i >= 0; i-- {
+		mc.pushFreeShard(&mc.freeShards[i&muxServerFreeMask], uint32(i))
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		slot, err := mc.acquireSlot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mc.releaseSlot(slot)
+	}); allocs != 0 {
+		t.Fatalf("muxServerConn acquireSlot/releaseSlot allocs/op = %.1f, want 0", allocs)
+	}
+}
+
+func TestReplicatedMuxHighConcurrencyCancelStress(t *testing.T) {
+	state := testReplicatedServingState()
+	val := []byte(`{"id":7,"v":"stress"}`)
+	owner := &muxTestOwner{
+		state: state,
+		readHook: func(ctx context.Context, _ raftservice.PointReadRequest) (raftservice.PointReadResult, error) {
+			return raftservice.PointReadResult{State: state, Applied: state.Status.Applied, Found: true, Value: val}, nil
+		},
+	}
+	addr, _, cleanup := startMuxTestServer(t, owner)
+	defer cleanup()
+
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	mux, err := NewReplicatedMuxConn(raw, ReplicatedMuxOptions{MaxInFlight: 8})
+	if err != nil {
+		_ = raw.Close()
+		t.Fatalf("NewReplicatedMuxConn: %v", err)
+	}
+	defer func() { _ = mux.Close() }()
+
+	req := testMuxPointReadRequest(state, []byte("k7"))
+	var wg sync.WaitGroup
+	var okCount atomic.Int64
+	for g := range 24 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var dst ReplicatedResponse
+			var buf []byte
+			for i := range 60 {
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if (id+i)%11 == 0 {
+					ctx, cancel = context.WithTimeout(context.Background(), 15*time.Millisecond)
+				} else {
+					ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+				}
+				if err := mux.RoundTripInto(ctx, req, &dst, &buf); err == nil {
+					okCount.Add(1)
+				}
+				cancel()
+				if (id+i)%47 == 0 {
+					mux.InvalidateRouteHandles()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if mux.Closed() {
+		t.Fatalf("mux unexpectedly closed during cancel stress")
+	}
+	if okCount.Load() == 0 {
+		t.Fatalf("expected successful RPCs during stress")
+	}
+	if gotFree, gotWaiters := mux.freeSlotCount(), mux.freeWaiters.Load(); gotFree != 8 || gotWaiters != 0 {
+		t.Fatalf("leaked slots after cancel stress: free=%d waiters=%d, want 8 and 0", gotFree, gotWaiters)
+	}
+}
+
+func BenchmarkReplicatedMuxSlotFreelistParallel(b *testing.B) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	mux, err := NewReplicatedMuxConn(c1, ReplicatedMuxOptions{MaxInFlight: 256})
+	if err != nil {
+		_ = c1.Close()
+		b.Fatal(err)
+	}
+	defer func() { _ = mux.Close() }()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			idx, err := mux.acquireSlotIdx(ctx)
+			if err != nil {
+				b.Fatal(err)
+			}
+			mux.releaseSlotIdx(idx)
+		}
+	})
 }

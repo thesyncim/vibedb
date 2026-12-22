@@ -3,6 +3,8 @@ package shardservice
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -223,4 +225,137 @@ func BenchmarkReadFenceWriteAdmissionNoFence(b *testing.B) {
 		}
 		gate.leaveWrite(token)
 	}
+}
+
+func TestReadFenceFastPathZeroAlloc(t *testing.T) {
+	gate := newReadFenceSet(DefaultMaxReadFences)
+	t.Cleanup(gate.close)
+	scope := []distributedtxn.IntentScope{{Start: 17, End: 18}}
+	ctx := context.Background()
+	id := testTransactionID(250)
+	// Warm stripe pool.
+	token, err := gate.enterWrite(ctx, 20, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate.leaveWrite(token)
+	if allocs := testing.AllocsPerRun(500, func() {
+		tok, err := gate.enterWrite(ctx, 20, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate.leaveWrite(tok)
+	}); allocs != 0 {
+		t.Fatalf("readFenceSet.enterWrite/leaveWrite fast path allocs/op = %.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		if gate.validate(id, 20, scope) {
+			t.Fatal("unexpected active fence")
+		}
+	}); allocs != 0 {
+		t.Fatalf("readFenceSet.validate fast path allocs/op = %.1f, want 0", allocs)
+	}
+}
+
+func TestReadFenceConcurrentStress(t *testing.T) {
+	gate := newReadFenceSet(DefaultMaxReadFences)
+	t.Cleanup(gate.close)
+	scopeA := []distributedtxn.IntentScope{{Start: 1, End: 2}}
+	scopeB := []distributedtxn.IntentScope{{Start: 5, End: 6}}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			sc := scopeA
+			if id&1 != 0 {
+				sc = scopeB
+			}
+			for !stop.Load() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+				tok, err := gate.enterWrite(ctx, 8, sc)
+				cancel()
+				if err == nil {
+					gate.leaveWrite(tok)
+				}
+			}
+		}(i)
+	}
+	for i := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			fid := testTransactionID(byte(200 + id))
+			sc := scopeA
+			if id&1 != 0 {
+				sc = scopeB
+			}
+			for !stop.Load() {
+				_ = gate.validate(fid, 8, sc)
+				if err := gate.acquire(fid, 20*time.Millisecond, 8, sc); err == nil {
+					_ = gate.validate(fid, 8, sc)
+					_ = gate.release(fid)
+				}
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+			tok, err := gate.enterTarget(ctx, 8, scopeA)
+			cancel()
+			if err == nil {
+				gate.leaveTarget(tok)
+			}
+		}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+	gate.mu.Lock()
+	writers, barriers, active := len(gate.writers), len(gate.barriers), len(gate.active)
+	gate.mu.Unlock()
+	if writers != 0 || barriers != 0 || active != 0 {
+		t.Fatalf("leaked state after stress: writers=%d barriers=%d active=%d", writers, barriers, active)
+	}
+	if got := gate.fastWriterCount(); got != 0 {
+		t.Fatalf("leaked fast writers after stress: %d", got)
+	}
+}
+
+func BenchmarkReadFenceWriteAdmissionParallel(b *testing.B) {
+	gate := newReadFenceSet(DefaultMaxReadFences)
+	b.Cleanup(gate.close)
+	scope := []distributedtxn.IntentScope{{Start: 17, End: 18}}
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			token, err := gate.enterWrite(ctx, 20, scope)
+			if err != nil {
+				b.Fatal(err)
+			}
+			gate.leaveWrite(token)
+		}
+	})
+}
+
+func BenchmarkReadFenceValidateMissParallel(b *testing.B) {
+	gate := newReadFenceSet(DefaultMaxReadFences)
+	b.Cleanup(gate.close)
+	scope := []distributedtxn.IntentScope{{Start: 17, End: 18}}
+	id := testTransactionID(250)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if gate.validate(id, 20, scope) {
+				b.Fatal("unexpected active fence")
+			}
+		}
+	})
 }

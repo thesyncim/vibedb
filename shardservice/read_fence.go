@@ -5,10 +5,27 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 )
+
+const (
+	readFenceClosedBit  uint64 = 1 << 63
+	readFenceSlowBit    uint64 = 1 << 62
+	readFenceFastBit    uint64 = 1 << 63 // marks a lock-free fast-path writer token
+	readFenceStripes           = 16
+	readFenceStripeMask        = readFenceStripes - 1
+)
+
+type readFenceStripe struct {
+	count atomic.Int64
+	idx   uint64
+	_     cpu.CacheLinePad
+}
 
 var (
 	errReadFenceBusy     = errors.New("shardservice: coherent read fence intersects an admitted writer")
@@ -34,6 +51,18 @@ type targetReservation = readFenceWriter
 // slice reaches its concurrency high-water mark. The gate is deliberately not
 // durable: leases make an abandoned distributed read self-releasing.
 type readFenceSet struct {
+	// Hot read-only state on the fast path; written only by rare fence,
+	// target-barrier, close, or slow-writer transitions.
+	mode        atomic.Uint64
+	_           cpu.CacheLinePad
+	activeCount atomic.Int64
+	_           cpu.CacheLinePad
+
+	// Per-stripe active fast-path writer counts, padded to avoid false sharing.
+	stripes    [readFenceStripes]readFenceStripe
+	stripeNext atomic.Uint64
+	stripePool sync.Pool
+
 	mu        sync.Mutex
 	active    map[distributedtxn.ID]readFence
 	writers   []readFenceWriter
@@ -45,9 +74,50 @@ type readFenceSet struct {
 }
 
 func newReadFenceSet(limit int) *readFenceSet {
-	return &readFenceSet{
+	f := &readFenceSet{
 		active: make(map[distributedtxn.ID]readFence), changed: make(chan struct{}), limit: limit,
 	}
+	for i := range f.stripes {
+		f.stripes[i].idx = uint64(i)
+	}
+	return f
+}
+
+func (f *readFenceSet) getStripe() *readFenceStripe {
+	if s, ok := f.stripePool.Get().(*readFenceStripe); ok && s != nil {
+		return s
+	}
+	return &f.stripes[f.stripeNext.Add(1)&readFenceStripeMask]
+}
+
+func (f *readFenceSet) fastWriterCount() int64 {
+	var total int64
+	for i := range f.stripes {
+		total += f.stripes[i].count.Load()
+	}
+	return total
+}
+
+func (f *readFenceSet) syncModeLocked() {
+	if f.closed {
+		f.mode.Store(readFenceClosedBit)
+		f.activeCount.Store(0)
+		return
+	}
+	f.activeCount.Store(int64(len(f.active)))
+	if len(f.active) != 0 || len(f.barriers) != 0 || len(f.writers) != 0 {
+		f.mode.Store(readFenceSlowBit)
+		return
+	}
+	f.mode.Store(0)
+}
+
+func (f *readFenceSet) notifyFastDrained() {
+	f.mu.Lock()
+	if !f.closed && len(f.barriers) != 0 && f.fastWriterCount() == 0 {
+		f.signalLocked()
+	}
+	f.mu.Unlock()
 }
 
 func (f *readFenceSet) acquire(
@@ -70,15 +140,20 @@ func (f *readFenceSet) acquire(
 	if f.closed {
 		return distributedtxn.ErrJournalClosed
 	}
+	// Close the race with fast-path enterWrite: publish slowBit before summing
+	// fast-path writer stripes.
+	f.mode.Store(readFenceSlowBit)
 	now := time.Now()
 	f.expireLocked(now)
+	fastBusy := f.fastWriterCount() > 0
 	if prior, ok := f.active[id]; ok {
 		if prior.bucketBits != bucketBits || !slices.Equal(prior.scopes, scopes) {
+			f.syncModeLocked()
 			return distributedtxn.ErrJournalConflict
 		}
 		// Do not prolong a fence ahead of an already admitted writer. The first
 		// lease remains valid, preserving idempotency without writer starvation.
-		if !f.writerConflictLocked(bucketBits, scopes) &&
+		if !fastBusy && !f.writerConflictLocked(bucketBits, scopes) &&
 			!f.barrierConflictLocked(bucketBits, scopes) {
 			candidate := now.Add(lease)
 			if candidate.After(prior.deadline) {
@@ -86,19 +161,23 @@ func (f *readFenceSet) acquire(
 				f.active[id] = prior
 			}
 		}
+		f.syncModeLocked()
 		return nil
 	}
 	if len(f.active) >= f.limit {
+		f.syncModeLocked()
 		return errReadFenceCapacity
 	}
-	if f.writerConflictLocked(bucketBits, scopes) ||
+	if fastBusy || f.writerConflictLocked(bucketBits, scopes) ||
 		f.barrierConflictLocked(bucketBits, scopes) {
+		f.syncModeLocked()
 		return errReadFenceBusy
 	}
 	f.active[id] = readFence{
 		deadline: now.Add(lease), bucketBits: bucketBits,
 		scopes: append([]distributedtxn.IntentScope(nil), scopes...),
 	}
+	f.syncModeLocked()
 	return nil
 }
 
@@ -110,6 +189,7 @@ func (f *readFenceSet) release(id distributedtxn.ID) error {
 	}
 	if _, ok := f.active[id]; ok {
 		delete(f.active, id)
+		f.syncModeLocked()
 		f.signalLocked()
 	}
 	return nil
@@ -120,12 +200,16 @@ func (f *readFenceSet) validate(
 	bucketBits uint8,
 	scopes []distributedtxn.IntentScope,
 ) bool {
+	if f.mode.Load()&readFenceClosedBit != 0 || f.activeCount.Load() == 0 {
+		return false
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
 		return false
 	}
 	f.expireLocked(time.Now())
+	f.syncModeLocked()
 	fence, ok := f.active[id]
 	return ok && fence.bucketBits == bucketBits && slices.Equal(fence.scopes, scopes)
 }
@@ -142,6 +226,32 @@ func (f *readFenceSet) enterWrite(
 	if !distributedtxn.ValidateIntentScopes(scopes, bucketBits) {
 		return 0, distributedtxn.ErrJournalConflict
 	}
+	mode := f.mode.Load()
+	if mode&readFenceClosedBit != 0 {
+		return 0, distributedtxn.ErrJournalClosed
+	}
+	if mode == 0 {
+		stripe := f.getStripe()
+		stripe.count.Add(1)
+		if f.mode.Load() == 0 {
+			idx := stripe.idx
+			f.stripePool.Put(stripe)
+			return readFenceFastBit | (idx + 1), nil
+		}
+		rem := stripe.count.Add(-1)
+		f.stripePool.Put(stripe)
+		if rem == 0 {
+			f.notifyFastDrained()
+		}
+	}
+	return f.enterWriteSlow(ctx, bucketBits, scopes)
+}
+
+func (f *readFenceSet) enterWriteSlow(
+	ctx context.Context,
+	bucketBits uint8,
+	scopes []distributedtxn.IntentScope,
+) (uint64, error) {
 	f.mu.Lock()
 	if f.closed {
 		f.mu.Unlock()
@@ -170,6 +280,7 @@ func (f *readFenceSet) enterWrite(
 			f.writers = append(f.writers, readFenceWriter{
 				token: token, bucketBits: bucketBits, scopes: scopes,
 			})
+			f.mode.Store(readFenceSlowBit)
 		}
 		if !f.fenceConflictLocked(bucketBits, scopes) {
 			f.mu.Unlock()
@@ -232,9 +343,10 @@ func (f *readFenceSet) enterTarget(
 	f.barriers = append(f.barriers, targetReservation{
 		token: token, bucketBits: bucketBits, scopes: scopes,
 	})
+	f.mode.Store(readFenceSlowBit)
 	for {
 		f.expireLocked(time.Now())
-		writerConflict := f.writerConflictLocked(bucketBits, scopes)
+		writerConflict := f.fastWriterCount() > 0 || f.writerConflictLocked(bucketBits, scopes)
 		fenceConflict := f.fenceConflictLocked(bucketBits, scopes)
 		if !writerConflict && !fenceConflict {
 			f.mu.Unlock()
@@ -289,6 +401,7 @@ func (f *readFenceSet) removeTargetLocked(token uint64) {
 		f.barriers[i] = f.barriers[last]
 		f.barriers[last] = targetReservation{}
 		f.barriers = f.barriers[:last]
+		f.syncModeLocked()
 		f.signalLocked()
 		return
 	}
@@ -296,13 +409,20 @@ func (f *readFenceSet) removeTargetLocked(token uint64) {
 
 func (f *readFenceSet) nextTokenLocked() uint64 {
 	f.nextToken++
-	if f.nextToken == 0 {
-		f.nextToken++
+	if f.nextToken == 0 || f.nextToken&readFenceFastBit != 0 {
+		f.nextToken = 1
 	}
 	return f.nextToken
 }
 
 func (f *readFenceSet) leaveWrite(token uint64) {
+	if token&readFenceFastBit != 0 {
+		idx := (token &^ readFenceFastBit) - 1
+		if f.stripes[idx].count.Add(-1) == 0 && f.mode.Load()&readFenceSlowBit != 0 {
+			f.notifyFastDrained()
+		}
+		return
+	}
 	f.mu.Lock()
 	f.removeWriterLocked(token)
 	f.mu.Unlock()
@@ -317,6 +437,7 @@ func (f *readFenceSet) removeWriterLocked(token uint64) {
 		f.writers[i] = f.writers[last]
 		f.writers[last] = readFenceWriter{}
 		f.writers = f.writers[:last]
+		f.syncModeLocked()
 		if len(f.barriers) != 0 {
 			f.signalLocked()
 		}
@@ -420,6 +541,8 @@ func (f *readFenceSet) close() {
 		return
 	}
 	f.closed = true
+	f.mode.Store(readFenceClosedBit)
+	f.activeCount.Store(0)
 	clear(f.active)
 	close(f.changed)
 }

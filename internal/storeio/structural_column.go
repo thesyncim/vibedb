@@ -183,47 +183,83 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 // DecodeStructuralColumn parses and strictly validates src. Any truncation,
 // unknown version/kind, overflow, or trailing bytes fails closed.
 func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
+	c := new(StructuralColumn)
+	if err := DecodeStructuralColumnInto(c, src); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// DecodeStructuralColumnInto parses and strictly validates src into the
+// caller-owned dst without allocating on the heap. Any truncation, unknown
+// version/kind, overflow, or trailing bytes fails closed and resets dst.
+func DecodeStructuralColumnInto(dst *StructuralColumn, src []byte) error {
+	if dst == nil {
+		return ErrStructuralCorrupt
+	}
+	dst.resetMetadata()
 	if len(src) < structuralHdrLen ||
 		src[0] != structuralMagic0 || src[1] != structuralMagic1 ||
 		src[2] != structuralVersion {
-		return nil, ErrStructuralCorrupt
+		return ErrStructuralCorrupt
 	}
 	kind := StructuralKind(src[3])
 	rowCount := binary.LittleEndian.Uint32(src[4:8])
 	if rowCount > structuralMaxRows {
-		return nil, ErrStructuralCorrupt
+		return ErrStructuralCorrupt
 	}
-	c := &StructuralColumn{
-		kind: kind,
-		rows: int(rowCount),
-		raw:  src,
-	}
+	dst.kind = kind
+	dst.rows = int(rowCount)
+	dst.raw = src
 	body := src[structuralHdrLen:]
+	var err error
 	switch kind {
 	case StructuralRaw:
-		if err := c.parseRaw(body); err != nil {
-			return nil, err
-		}
+		err = dst.parseRaw(body)
 	case StructuralTimestamp:
-		if err := c.parseTimestamp(body); err != nil {
-			return nil, err
-		}
+		err = dst.parseTimestamp(body)
 	case StructuralUUID:
-		if err := c.parseUUID(body); err != nil {
-			return nil, err
-		}
+		err = dst.parseUUID(body)
 	case StructuralIP:
-		if err := c.parseIP(body); err != nil {
-			return nil, err
-		}
+		err = dst.parseIP(body)
 	case StructuralFSST:
-		if err := c.parseFSST(body); err != nil {
-			return nil, err
-		}
+		err = dst.parseFSST(body)
 	default:
-		return nil, ErrStructuralCorrupt
+		err = ErrStructuralCorrupt
 	}
-	return c, nil
+	if err != nil {
+		dst.resetMetadata()
+		return err
+	}
+	return nil
+}
+
+// resetMetadata clears all header, metadata, and slice references without
+// zeroing the 2.3 KiB FSST symbol arrays on non-FSST decodes. parseFSST
+// overwrites active entries [0:symCnt] and clears the unused tail.
+func (c *StructuralColumn) resetMetadata() {
+	c.kind = 0
+	c.rows = 0
+	c.raw = nil
+	c.rawOff = rawOffsetIndex{}
+	c.rawData = nil
+	c.tsBase = 0
+	c.tsScale = 0
+	c.tsWidth = 0
+	c.tsSep = 0
+	c.tsFrac = 0
+	c.tsSuffix = nil
+	c.tsData = nil
+	c.tsMinDelta = 0
+	c.tsMaxDelta = 0
+	c.uuidCaseMode = 0
+	c.uuidCaseBits = nil
+	c.uuidData = nil
+	c.ipSize = 0
+	c.ipData = nil
+	c.fsst.symCnt = 0
+	c.fsst.offsets = rawOffsetIndex{}
+	c.fsst.data = nil
 }
 
 // DecodeRow appends row's exact original UTF-8 bytes to dst.

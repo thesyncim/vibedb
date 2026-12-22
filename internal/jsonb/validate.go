@@ -26,12 +26,37 @@ func uvarint(b []byte) (uint64, int, bool) {
 }
 
 func validString(s []byte) bool {
+	if len(s) >= 16 {
+		return validStringLong(s)
+	}
 	for _, c := range s {
-		if c == 0 {
+		if c == 0 || c >= utf8.RuneSelf {
+			for j := 0; j < len(s); j++ {
+				if s[j] == 0 {
+					return false
+				}
+			}
+			return utf8.Valid(s)
+		}
+	}
+	return true
+}
+
+func validStringScalar(s []byte) bool {
+	i := 0
+	for i+8 <= len(s) {
+		x := binary.LittleEndian.Uint64(s[i:])
+		if ((x-lsb)&^x|x)&msb != 0 {
+			break
+		}
+		i += 8
+	}
+	for j := i; j < len(s); j++ {
+		if s[j] == 0 {
 			return false
 		}
 	}
-	return utf8.Valid(s)
+	return utf8.Valid(s[i:])
 }
 
 func validValue(b []byte, depth int) bool {

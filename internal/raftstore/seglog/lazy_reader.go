@@ -20,21 +20,33 @@ type sealedRunRef struct {
 }
 
 type routeCacheSlot struct {
-	segmentID, groupID uint64
-	ordinal            uint32
-	used               bool
-	stamp              uint64
-	entries            []routeEntry
+	segmentID uint64
+	groupID   uint64
+	stamp     uint64 // 0 = unused; >= 1 = occupied
+	ordinal   uint32
+	entryLen  uint32
 }
 
-// RouteCache charges both descriptors and decoded route entries at Reserve.
-// It uses a bounded linear LRU because practical slot counts are deliberately
-// small; no map grows with retained entries or access history.
+// RouteCache charges both pointer-free descriptors and decoded route entries
+// at Reserve. Its slots contain zero Go pointers (noscan) and use a bounded
+// linear LRU with an optional pointer-free open-addressed hash table (for
+// >8 slots) so lookups run in O(1) with zero allocations.
 type RouteCache struct {
 	slots        []routeCacheSlot
+	hash         []uint32 // 0 = empty, slotIndex+1 = occupied; nil when len(slots) <= 8
 	arena        []routeEntry
 	entriesBlock int
 	clock        uint64
+	freeCursor   int // next slot to try before scanning for LRU victim
+}
+
+func routeCacheKeyHash(segmentID, groupID uint64, ordinal uint32) uint64 {
+	h := segmentID ^ (groupID * 0x9e3779b97f4a7c15) ^ (uint64(ordinal) * 0xbf58476d1ce4e5b9)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
 }
 
 func (c *RouteCache) Reserve(slots, entriesPerBlock int) error {
@@ -44,48 +56,150 @@ func (c *RouteCache) Reserve(slots, entriesPerBlock int) error {
 	c.slots = make([]routeCacheSlot, slots)
 	c.arena = make([]routeEntry, slots*entriesPerBlock)
 	c.entriesBlock = entriesPerBlock
-	for i := range c.slots {
-		c.slots[i].entries = c.arena[i*entriesPerBlock : i*entriesPerBlock]
+	c.clock = 0
+	c.freeCursor = 0
+	if slots > 8 {
+		size := 16
+		for size < slots*2 {
+			size <<= 1
+		}
+		c.hash = make([]uint32, size)
+	} else {
+		c.hash = nil
 	}
 	return nil
 }
 
+func (c *RouteCache) slotEntries(i int) []routeEntry {
+	base := i * c.entriesBlock
+	n := int(c.slots[i].entryLen)
+	return c.arena[base : base+n : base+n]
+}
+
 func (c *RouteCache) get(segmentID, groupID uint64, ordinal uint32) ([]routeEntry, bool) {
+	if len(c.hash) != 0 {
+		mask := uint64(len(c.hash) - 1)
+		for at := routeCacheKeyHash(segmentID, groupID, ordinal) & mask; ; at = (at + 1) & mask {
+			v := c.hash[at]
+			if v == 0 {
+				return nil, false
+			}
+			i := int(v - 1)
+			slot := &c.slots[i]
+			if slot.stamp != 0 && slot.segmentID == segmentID && slot.groupID == groupID && slot.ordinal == ordinal {
+				slot.stamp = c.tick()
+				return c.slotEntries(i), true
+			}
+		}
+	}
 	for i := range c.slots {
 		slot := &c.slots[i]
-		if slot.used && slot.segmentID == segmentID && slot.groupID == groupID && slot.ordinal == ordinal {
+		if slot.stamp != 0 && slot.segmentID == segmentID && slot.groupID == groupID && slot.ordinal == ordinal {
 			slot.stamp = c.tick()
-			return slot.entries, true
+			return c.slotEntries(i), true
 		}
 	}
 	return nil, false
 }
 
-func (c *RouteCache) victim(entries int) *routeCacheSlot {
-	if entries > c.entriesBlock || len(c.slots) == 0 {
-		return nil
+func (c *RouteCache) put(segmentID, groupID uint64, ordinal uint32, decoded []routeEntry) []routeEntry {
+	i := c.victimIndex(len(decoded))
+	if i < 0 {
+		return decoded
 	}
-	victim := &c.slots[0]
+	slot := &c.slots[i]
+	if slot.stamp != 0 && len(c.hash) != 0 {
+		c.hashDelete(slot.segmentID, slot.groupID, slot.ordinal, i)
+	}
+	base := i * c.entriesBlock
+	copy(c.arena[base:base+len(decoded)], decoded)
+	slot.segmentID = segmentID
+	slot.groupID = groupID
+	slot.ordinal = ordinal
+	slot.entryLen = uint32(len(decoded))
+	slot.stamp = c.tick()
+	if len(c.hash) != 0 {
+		c.hashInsert(segmentID, groupID, ordinal, i)
+	}
+	return c.arena[base : base+len(decoded) : base+len(decoded)]
+}
+
+func (c *RouteCache) victimIndex(entries int) int {
+	if entries > c.entriesBlock || len(c.slots) == 0 {
+		return -1
+	}
+	for c.freeCursor < len(c.slots) {
+		i := c.freeCursor
+		c.freeCursor++
+		if c.slots[i].stamp == 0 {
+			return i
+		}
+	}
+	victim := 0
 	for i := range c.slots {
-		if !c.slots[i].used {
-			victim = &c.slots[i]
+		if c.slots[i].stamp == 0 {
+			return i
+		}
+		if c.slots[i].stamp < c.slots[victim].stamp {
+			victim = i
+		}
+	}
+	return victim
+}
+
+func (c *RouteCache) hashInsert(segmentID, groupID uint64, ordinal uint32, slotIdx int) {
+	mask := uint64(len(c.hash) - 1)
+	at := routeCacheKeyHash(segmentID, groupID, ordinal) & mask
+	for c.hash[at] != 0 {
+		at = (at + 1) & mask
+	}
+	c.hash[at] = uint32(slotIdx) + 1
+}
+
+// hashDelete removes slotIdx using backward-shift deletion so c.hash never
+// accumulates tombstones or requires rehashing.
+func (c *RouteCache) hashDelete(segmentID, groupID uint64, ordinal uint32, slotIdx int) {
+	mask := uint64(len(c.hash) - 1)
+	target := uint32(slotIdx) + 1
+	at := routeCacheKeyHash(segmentID, groupID, ordinal) & mask
+	for {
+		v := c.hash[at]
+		if v == 0 {
+			return
+		}
+		if v == target {
 			break
 		}
-		if c.slots[i].stamp < victim.stamp {
-			victim = &c.slots[i]
-		}
+		at = (at + 1) & mask
 	}
-	victim.stamp = c.tick()
-	return victim
+	hole := at
+	for {
+		next := (at + 1) & mask
+		v := c.hash[next]
+		if v == 0 {
+			c.hash[hole] = 0
+			return
+		}
+		s := &c.slots[v-1]
+		home := routeCacheKeyHash(s.segmentID, s.groupID, s.ordinal) & mask
+		// Shift entry into hole when hole lies cyclically in [home, next).
+		if (next > hole && (home <= hole || home > next)) ||
+			(next < hole && (home <= hole && home > next)) {
+			c.hash[hole] = v
+			hole = next
+		}
+		at = next
+	}
 }
 
 func (c *RouteCache) tick() uint64 {
 	if c.clock == ^uint64(0) {
 		for i := range c.slots {
-			c.slots[i].used = false
 			c.slots[i].stamp = 0
 		}
+		clear(c.hash)
 		c.clock = 0
+		c.freeCursor = 0
 	}
 	c.clock++
 	return c.clock
@@ -180,15 +294,7 @@ func (r *LazyRouteReader) loadBlock(run sealedRunRef, routeFirst, routeLast uint
 			return nil, ErrCorrupt
 		}
 	}
-	slot := r.cache.victim(len(decoded))
-	if slot == nil {
-		return decoded, nil
-	}
-	slot.entries = slot.entries[:r.cache.entriesBlock]
-	copy(slot.entries, decoded)
-	slot.entries = slot.entries[:len(decoded)]
-	slot.segmentID, slot.groupID, slot.ordinal, slot.used = run.SegmentID, run.GroupID, ordinal, true
-	return slot.entries, nil
+	return r.cache.put(run.SegmentID, run.GroupID, ordinal, decoded), nil
 }
 
 func (r *LazyRouteReader) Point(run sealedRunRef, index uint64) (routeEntry, error) {

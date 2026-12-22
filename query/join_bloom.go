@@ -172,6 +172,16 @@ func (b *joinBloom) insert(hash uint64) {
 	b.inserted++
 }
 
+// insertBatch records every hash in hashes, keeping SIMD signature constants
+// resident across the loop.
+func (b *joinBloom) insertBatch(hashes []uint64) {
+	if len(hashes) == 0 {
+		return
+	}
+	joinBloomInsertBatch(b.blocks, b.mask, hashes)
+	b.inserted += uint64(len(hashes))
+}
+
 // admits reports whether the inner side may hold this key. False is certain;
 // true is not, and the exact probe behind it is what decides.
 //
@@ -185,6 +195,41 @@ func (b *joinBloom) admits(hash uint64, pr *joinProbe) bool {
 	}
 	pr.admitted++
 	return true
+}
+
+// admitsBatch probes every hash in hashes, writing each result into admitted
+// (len(admitted) >= len(hashes)), returning the count of admitted keys, and
+// updating pr.tested and pr.admitted once per batch.
+//
+// Zero allocations warm. The filter is read-only here.
+func (b *joinBloom) admitsBatch(hashes []uint64, admitted []bool, pr *joinProbe) int {
+	if len(hashes) == 0 {
+		return 0
+	}
+	hits := joinBloomTestBatch(b.blocks, b.mask, hashes, admitted[:len(hashes)])
+	if pr != nil {
+		pr.tested += uint64(len(hashes))
+		pr.admitted += uint64(hits)
+	}
+	return hits
+}
+
+func joinBloomInsertBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64) {
+	for _, hash := range hashes {
+		joinBloomInsertScalar(&blocks[uint32(hash>>32)&mask], uint32(hash))
+	}
+}
+
+func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64, admitted []bool) int {
+	hits := 0
+	for i, hash := range hashes {
+		ok := joinBloomTestBlock(&blocks[uint32(hash>>32)&mask], uint32(hash))
+		admitted[i] = ok
+		if ok {
+			hits++
+		}
+	}
+	return hits
 }
 
 // hashJoinKey hashes a table key.
