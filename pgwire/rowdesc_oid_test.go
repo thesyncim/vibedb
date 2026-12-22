@@ -424,6 +424,7 @@ func TestRowDescriptionTableOIDAndAttrNumViewsSchemalessAndAlterTable(t *testing
 	}
 
 	// 2b. A view's columns have the types of the columns it reads.
+	requireWireOK(t, c.query(`SET vibedb.typed_results = on`))
 	requireWireOK(t, c.query(`CREATE VIEW handles (h, n) AS SELECT v.handle, p.id FROM profile_view v JOIN profiles p ON p.id = v.id`))
 	for _, q := range []string{`SELECT * FROM handles`, `SELECT x.h, x.n FROM handles x`, `SELECT h, n FROM (SELECT * FROM handles) d`} {
 		msgs := c.query(q)
@@ -433,6 +434,7 @@ func TestRowDescriptionTableOIDAndAttrNumViewsSchemalessAndAlterTable(t *testing
 			t.Fatalf("%s columns = %+v, want text and int4", q, desc)
 		}
 	}
+	requireWireOK(t, c.query(`RESET vibedb.typed_results`))
 
 	// 3. ALTER TABLE ADD COLUMN invalidates simple cache and updates attnums to match pg_attribute.
 	const probeSQL = `SELECT id, handle FROM profiles`
