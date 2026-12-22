@@ -304,10 +304,10 @@ func serveFrontendDrainPreparedAckCutReadConnectionWithOptions(
 		ReceiverNodeRevision:     node.Revision, DirectoryRevision: cut.DirectoryRevision,
 		DirectoryDigest: cut.DirectoryDigest, CatalogGeneration: cut.CatalogGeneration,
 		CatalogHeadDigest: cut.CatalogHeadDigest, ServiceDirectoryRevision: cut.ServiceDirectoryRevision,
-		ServiceDirectoryDigest: cut.ServiceDirectoryDigestValue(), SourceCutDigest: cut.Digest(), Cut: cut,
+		Cut: cut,
 	}
-	encoded, err := response.Marshal()
-	if err != nil || !response.Valid(request) {
+	encoded, err := response.MarshalForRequest(request)
+	if err != nil {
 		return errors.Join(errFrontendDrainPreparedAckSourceWire, err)
 	}
 	var configuredWriteDeadline time.Time

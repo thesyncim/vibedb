@@ -74,6 +74,19 @@ type replicatedCatalogCut struct {
 	witness  []byte
 	genesis  []byte
 	snapshot *Snapshot
+	cached   *certifiedCatalogRead
+}
+
+type certifiedCatalogRead struct {
+	head             []byte
+	genesis          []byte
+	witness          []byte
+	headDigest       [sha256.Size]byte
+	snapshot         *Snapshot
+	immutableGenesis *Snapshot
+	tracker          *replicatedCatalogRouteSeedTracker
+	receipt          ReplicatedCatalogSeedReceipt
+	hasReceipt       bool
 }
 
 // ReplicatedCatalogSeedReceipt is an authority-bound proof that one exact
@@ -119,6 +132,7 @@ type ReplicatedCatalogAuthority struct {
 	issuerGrants                       *replicatedIssuerGrantCache
 	gatewayParticipants                GatewayParticipantScanner
 	routeSeed                          atomic.Pointer[replicatedCatalogRouteSeedTracker]
+	readCache                          atomic.Pointer[certifiedCatalogRead]
 	rollover                           ReplicatedCatalogSessionRollover
 	rolloverMu                         sync.Mutex
 }
@@ -335,7 +349,25 @@ func (authority *ReplicatedCatalogAuthority) Read(ctx context.Context) (*Snapsho
 	if err != nil {
 		return nil, err
 	}
-	return authority.publishReadCatalogCut(ctx, cut.snapshot, cut.head)
+	if cached := cut.cached; cached != nil && authority.holder != nil &&
+		authority.holder.Current() == cached.snapshot {
+		return cached.snapshot, nil
+	}
+	installed, err := authority.publishReadCatalogCut(ctx, cut.snapshot, cut.head)
+	if err != nil {
+		return nil, err
+	}
+	if installed != nil && installed.Generation() == cut.snapshot.Generation() &&
+		len(cut.genesis) > 0 && len(cut.witness) > 0 {
+		headCopy := bytes.Clone(cut.head)
+		genesisCopy := bytes.Clone(cut.genesis)
+		witnessCopy := bytes.Clone(cut.witness)
+		authority.readCache.Store(&certifiedCatalogRead{
+			head: headCopy, genesis: genesisCopy, witness: witnessCopy,
+			headDigest: sha256.Sum256(headCopy), snapshot: installed,
+		})
+	}
+	return installed, nil
 }
 
 // Separate linearizable point reads can straddle an atomic catalog update.
@@ -384,6 +416,18 @@ func (authority *ReplicatedCatalogAuthority) readCatalogCutOnce(ctx context.Cont
 	result, genesisResult, witnessResult, err, genesisErr, witnessErr := authority.readCatalogTriple(ctx)
 	if err != nil {
 		return replicatedCatalogCut{}, err
+	}
+	if result.Found && genesisErr == nil && genesisResult.Found && witnessErr == nil && witnessResult.Found {
+		if cached := authority.readCache.Load(); cached != nil &&
+			bytes.Equal(result.Value, cached.head) &&
+			bytes.Equal(genesisResult.Value, cached.genesis) &&
+			bytes.Equal(witnessResult.Value, cached.witness) {
+			return replicatedCatalogCut{
+				head: cached.head, witness: cached.witness,
+				genesis: cached.genesis, snapshot: cached.snapshot,
+				cached: cached,
+			}, nil
+		}
 	}
 	if !result.Found {
 		if genesisErr != nil {
@@ -498,7 +542,7 @@ func (authority *ReplicatedCatalogAuthority) ReadAttested(
 	immutableGenesis *Snapshot,
 ) (ReplicatedCatalogSeedReceipt, error) {
 	if authority != nil {
-		if tracker := authority.routeSeed.Load(); tracker != nil {
+		if tracker := authority.routeSeed.Load(); tracker != nil && tracker.immutable != immutableGenesis {
 			equal, compareErr := equalCatalogSnapshots(tracker.immutable, immutableGenesis)
 			if compareErr != nil || !equal {
 				return ReplicatedCatalogSeedReceipt{}, errors.Join(
@@ -522,6 +566,14 @@ func (authority *ReplicatedCatalogAuthority) readAttested(
 	if err != nil {
 		return ReplicatedCatalogSeedReceipt{}, err
 	}
+	tracker := authority.routeSeed.Load()
+	if cached := cut.cached; cached != nil && cached.hasReceipt &&
+		cached.immutableGenesis == immutableGenesis &&
+		cached.tracker == tracker &&
+		authority.holder != nil && authority.holder.Current() == cached.snapshot &&
+		(tracker == nil || tracker.isCurrent(cached.snapshot)) {
+		return cached.receipt, nil
+	}
 	genesisHead, err := appendReplicatedCatalogDocument(
 		nil, immutableGenesis, maxReplicatedCatalogBytes,
 	)
@@ -536,11 +588,12 @@ func (authority *ReplicatedCatalogAuthority) readAttested(
 	if err != nil {
 		return ReplicatedCatalogSeedReceipt{}, err
 	}
+	headDigest := sha256.Sum256(cut.head)
 	receipt := ReplicatedCatalogSeedReceipt{
 		authority: authority, snapshot: snapshot, canonical: canonical,
-		headBytes: uint64(len(cut.head)), headDigest: sha256.Sum256(cut.head),
+		headBytes: uint64(len(cut.head)), headDigest: headDigest,
 	}
-	if tracker := authority.routeSeed.Load(); tracker != nil {
+	if tracker != nil {
 		authority.mu.Lock()
 		err = authority.observeCatalogReceiptLocked(ctx, receipt)
 		authority.mu.Unlock()
@@ -550,6 +603,17 @@ func (authority *ReplicatedCatalogAuthority) readAttested(
 	}
 	if err = publish(); err != nil {
 		return ReplicatedCatalogSeedReceipt{}, err
+	}
+	if tracker == nil || tracker.isCurrent(snapshot) {
+		headCopy := bytes.Clone(cut.head)
+		genesisCopy := bytes.Clone(cut.genesis)
+		witnessCopy := bytes.Clone(cut.witness)
+		authority.readCache.Store(&certifiedCatalogRead{
+			head: headCopy, genesis: genesisCopy, witness: witnessCopy,
+			headDigest: headDigest, snapshot: snapshot,
+			immutableGenesis: immutableGenesis, tracker: tracker,
+			receipt: receipt, hasReceipt: true,
+		})
 	}
 	// The holder can advance again while this read publishes. Keep the exact
 	// certified snapshot paired with this receipt's canonical bytes and witness.

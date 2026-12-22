@@ -154,6 +154,56 @@ func fallbackControlDirectoryError(prior, next error) error {
 	return prior
 }
 
+type publishedFrontendDrainSource struct {
+	directoryRevision        uint64
+	directoryDigest          replication.Digest
+	catalogGeneration        uint64
+	catalogHeadDigest        replication.Digest
+	serviceDirectoryRevision uint64
+	policyGeneration         uint64
+	drainRecords             []gateway.FrontendDrainRecord
+	continuationGrants       []serviceauthz.CommittedFrontendContinuationGrant
+	drainFences              []serviceauthz.CommittedFrontendDrainFence
+}
+
+func makePublishedFrontendDrainSource(
+	source gateway.FrontendDrainRuntimeCut, policyGeneration uint64,
+) publishedFrontendDrainSource {
+	return publishedFrontendDrainSource{
+		directoryRevision:        source.Nodes.Revision,
+		directoryDigest:          source.Nodes.Digest,
+		catalogGeneration:        source.Nodes.CatalogGeneration,
+		catalogHeadDigest:        source.CatalogHeadDigest,
+		serviceDirectoryRevision: source.ServiceDirectoryRevision,
+		policyGeneration:         policyGeneration,
+		drainRecords:             slices.Clone(source.DrainRecords),
+		continuationGrants:       slices.Clone(source.ContinuationGrants),
+		drainFences:              slices.Clone(source.DrainFences),
+	}
+}
+
+func (cached publishedFrontendDrainSource) matches(
+	source gateway.FrontendDrainRuntimeCut, policyGeneration uint64,
+) bool {
+	if cached.directoryRevision != source.Nodes.Revision ||
+		cached.directoryDigest != source.Nodes.Digest ||
+		cached.catalogGeneration != source.Nodes.CatalogGeneration ||
+		cached.catalogHeadDigest != source.CatalogHeadDigest ||
+		cached.serviceDirectoryRevision != source.ServiceDirectoryRevision ||
+		cached.policyGeneration != policyGeneration ||
+		len(cached.drainRecords) != len(source.DrainRecords) ||
+		len(cached.continuationGrants) != len(source.ContinuationGrants) ||
+		len(cached.drainFences) != len(source.DrainFences) {
+		return false
+	}
+	if len(cached.drainRecords) == 0 && len(cached.continuationGrants) == 0 && len(cached.drainFences) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(cached.drainRecords, source.DrainRecords) &&
+		reflect.DeepEqual(cached.continuationGrants, source.ContinuationGrants) &&
+		reflect.DeepEqual(cached.drainFences, source.DrainFences)
+}
+
 type liveControlDirectoryProjection struct {
 	cut        gateway.ReplicatedControlDirectorySnapshot
 	serviceCut serviceauthz.ServiceDirectoryCut
@@ -161,7 +211,9 @@ type liveControlDirectoryProjection struct {
 	// catalog is the certified catalog image paired with cut/fullCut. Physical
 	// receiver discovery must use this exact image rather than rereading the
 	// runtime holder after the source epoch has been selected.
-	catalog *gateway.Snapshot
+	catalog   *gateway.Snapshot
+	source    *gateway.FrontendDrainRuntimeCut
+	unchanged bool
 }
 
 // readLiveControlDirectoryProjection obtains one complete source cut and
@@ -170,6 +222,13 @@ type liveControlDirectoryProjection struct {
 // paired with a stale service directory or an older native gate floor.
 func (runtime *Runtime) readLiveControlDirectoryProjection(
 	ctx context.Context,
+) (liveControlDirectoryProjection, error) {
+	return runtime.readLiveControlDirectoryProjectionWithCached(ctx, nil)
+}
+
+func (runtime *Runtime) readLiveControlDirectoryProjectionWithCached(
+	ctx context.Context,
+	cached *publishedFrontendDrainSource,
 ) (liveControlDirectoryProjection, error) {
 	if runtime == nil || ctx == nil || runtime.config.TLSProfile == nil || runtime.config.Authorization == nil {
 		return liveControlDirectoryProjection{}, errGatewayControlDirectory
@@ -241,6 +300,10 @@ func (runtime *Runtime) readLiveControlDirectoryProjection(
 	if err != nil {
 		return liveControlDirectoryProjection{}, err
 	}
+	if cached != nil && source != nil && source.Catalog != nil &&
+		cached.matches(*source, runtime.config.Authorization.Generation()) {
+		return liveControlDirectoryProjection{cut: cut, catalog: source.Catalog, source: source, unchanged: true}, nil
+	}
 	// Bind the local admission state as soon as the complete physical cut is
 	// authenticated. Service-directory projection may reject a draining cut
 	// whose continuation material is still unavailable, but leaving the local
@@ -248,7 +311,7 @@ func (runtime *Runtime) readLiveControlDirectoryProjection(
 	// NodeDraining transition. applyLiveControlDirectoryProjection repeats this
 	// idempotently after all dependent projections validate.
 	runtime.syncFrontendDrainFromDirectory(cut.Nodes, cut.Revision)
-	projection := liveControlDirectoryProjection{cut: cut}
+	projection := liveControlDirectoryProjection{cut: cut, source: source}
 	if source != nil {
 		projection.catalog = source.Catalog
 		projection.serviceCut, err = runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(
@@ -705,9 +768,17 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 		return err
 	}
 	defer func() { ticket.release(err) }()
-	initial, readErr := runtime.readLiveControlDirectoryProjection(ctx)
+	var cached *publishedFrontendDrainSource
+	if runtime.publishedFrontendDrainCutValid && runtime.publishedFrontendDrainSourceOK &&
+		runtime.controlDirectory != nil && runtime.serviceDirectory != nil {
+		cached = &runtime.publishedFrontendDrainSource
+	}
+	initial, readErr := runtime.readLiveControlDirectoryProjectionWithCached(ctx, cached)
 	if readErr != nil {
 		return fmt.Errorf("read live control directory: %w", readErr)
+	}
+	if initial.unchanged {
+		return nil
 	}
 	projection, err := runtime.applyOrRefreshLiveControlDirectoryProjection(ctx, initial)
 	if err != nil {
@@ -721,23 +792,38 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 		digest := projection.fullCut.Digest()
 		if digest == ([32]byte{}) {
 			runtime.publishedFrontendDrainCutValid = false
+			runtime.publishedFrontendDrainSourceOK = false
 			return fmt.Errorf("%w: canonical frontend drain cut digest unavailable", gateway.ErrScalingRevision)
 		}
 		if runtime.publishedFrontendDrainCutValid && runtime.publishedFrontendDrainCutDigest == digest {
+			if projection.source != nil && runtime.config.Authorization != nil {
+				runtime.publishedFrontendDrainSource = makePublishedFrontendDrainSource(
+					*projection.source, runtime.config.Authorization.Generation(),
+				)
+				runtime.publishedFrontendDrainSourceOK = true
+			}
 			return nil
 		}
 		// Invalidate before starting an unfinished round. A later source epoch
 		// that happens to return to this digest must still complete a fresh
 		// receiver barrier.
 		runtime.publishedFrontendDrainCutValid = false
+		runtime.publishedFrontendDrainSourceOK = false
 		publishedDigest, err := runtime.publishCanonicalFrontendDrainCut(ctx, nodeCut, projection.fullCut, projection.catalog)
 		if err != nil {
 			return fmt.Errorf("publish canonical frontend drain cut: %w", err)
 		}
 		runtime.publishedFrontendDrainCutDigest = publishedDigest
 		runtime.publishedFrontendDrainCutValid = true
+		if projection.source != nil && runtime.config.Authorization != nil {
+			runtime.publishedFrontendDrainSource = makePublishedFrontendDrainSource(
+				*projection.source, runtime.config.Authorization.Generation(),
+			)
+			runtime.publishedFrontendDrainSourceOK = true
+		}
 	} else {
 		runtime.publishedFrontendDrainCutValid = false
+		runtime.publishedFrontendDrainSourceOK = false
 	}
 	return nil
 }

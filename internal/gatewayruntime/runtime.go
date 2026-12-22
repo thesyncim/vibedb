@@ -343,6 +343,8 @@ type Runtime struct {
 	frontendDrainAckedReceivers     map[frontendDrainAckedReceiver]struct{}
 	publishedFrontendDrainCutDigest replication.Digest
 	publishedFrontendDrainCutValid  bool
+	publishedFrontendDrainSource    publishedFrontendDrainSource
+	publishedFrontendDrainSourceOK  bool
 	controlRosterMu                 sync.RWMutex
 	controlRoster                   map[rafttransport.NodeID]map[uint64]struct{}
 	controlReadDeadline             rafttransport.DeadlineFunc

@@ -196,6 +196,16 @@ func (control *ReplicatedCatalogRouteSeedControl) CompleteQuiescedHandoff(
 	return tracker.terminalErr
 }
 
+func (tracker *replicatedCatalogRouteSeedTracker) isCurrent(snapshot *Snapshot) bool {
+	if tracker == nil || snapshot == nil {
+		return false
+	}
+	tracker.mu.Lock()
+	current := !tracker.terminal.Load() && tracker.activeExists && tracker.active == snapshot
+	tracker.mu.Unlock()
+	return current
+}
+
 func (tracker *replicatedCatalogRouteSeedTracker) observe(
 	receipt ReplicatedCatalogSeedReceipt,
 ) error {
@@ -211,6 +221,9 @@ func (tracker *replicatedCatalogRouteSeedTracker) observe(
 		return ErrReplicatedCatalog
 	}
 	if tracker.activeExists && receipt.snapshot.Generation() == tracker.active.Generation() {
+		if tracker.active == receipt.snapshot {
+			return nil
+		}
 		equal, err := equalCatalogSnapshots(tracker.active, receipt.snapshot)
 		if err != nil || !equal {
 			return tracker.terminateLocked(errors.Join(err, ErrReplicatedCatalogConflict))
