@@ -29,7 +29,7 @@ type ReplicatedOpenOptions struct {
 	// transition equals the replica-local activation except for CatalogCAS.
 	SchemaCommittedTransition string
 	// SchemaUncommittedThrough is the last committed index the RF3 owner read
-	// without finding the prepared transition.
+	// for the prepared transition, found or not.
 	SchemaUncommittedThrough uint64
 }
 

@@ -541,9 +541,9 @@ type SchemaSourceRecoveryProof struct {
 	// PreCommandApplied is nonzero only when the caller independently proved
 	// that (SourceApplied, PreCommandApplied] is an all-empty Raft-normal suffix.
 	PreCommandApplied uint64
-	// UncommittedThrough is the last index the caller read in the committed
-	// log without finding the transition. A source applied anywhere from
-	// SourceApplied through it has not committed the transition.
+	// UncommittedThrough is the last index of the committed log the caller
+	// read for the transition. A source applied anywhere from SourceApplied
+	// through it and still bound to the old schema has not made the change.
 	UncommittedThrough uint64
 	// CommittedCommand is the exact WAL command when a replica-local catalog
 	// CAS makes it byte-distinct from Command. All other semantics must match.
