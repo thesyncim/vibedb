@@ -422,7 +422,6 @@ func (r *insertReturning) close() {
 // statement back to mark.
 func (t *tx) validateStreamedConstraints(ctx context.Context, state *txTable, mark *savepointTableMark) error {
 	c := t.conn
-	meta := state.incarnation.meta
 	spillLimit := c.exec.Options.SpillBytes
 	if len(state.uniqueIndexes) != 0 {
 		snap := state.snapshot
@@ -439,17 +438,20 @@ func (t *tx) validateStreamedConstraints(ctx context.Context, state *txTable, ma
 	if err := c.db.validateTxExcludeLocked(state.name, state, nil); err != nil {
 		return err
 	}
-	if len(meta.ForeignKeys) != 0 {
-		c.db.mu.RLock()
-		plan := newFKMutationPlan(c.db, t, c.exprEnv(&c.seqSession))
-		err := validateForeignKeyRun(ctx, plan, state.name, meta, &state.writes, mark, &c.ingestSort, spillLimit)
-		plan.close()
-		c.db.mu.RUnlock()
-		if err != nil {
-			return err
-		}
+	return t.checkParents(ctx, state, mark)
+}
+
+// checkParents checks that the parents of every row written since mark exist.
+func (t *tx) checkParents(ctx context.Context, state *txTable, mark *savepointTableMark) error {
+	c, meta := t.conn, state.incarnation.meta
+	if len(meta.ForeignKeys) == 0 {
+		return nil
 	}
-	return nil
+	c.db.mu.RLock()
+	defer c.db.mu.RUnlock()
+	plan := newFKMutationPlan(c.db, t, c.exprEnv(&c.seqSession))
+	defer plan.close()
+	return validateForeignKeyRun(ctx, plan, state.name, meta, &state.writes, mark, &c.ingestSort, c.exec.Options.SpillBytes)
 }
 
 func finishStatementMark(t *tx, name string, err error) error {

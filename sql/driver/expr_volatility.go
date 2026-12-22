@@ -139,8 +139,7 @@ func BindConflictDefaults(action *sqlast.InsertConflictUpdate, constraints *Clus
 // DefaultsPerRow reports a table with a column whose DEFAULT is new for
 // every row, such as a sequence.
 func (c *ClusterTableConstraints) DefaultsPerRow() bool {
-	return c != nil && c.meta != nil && c.meta.Schema != nil &&
-		slices.ContainsFunc(c.meta.Schema.Fields, func(f schemaFieldMeta) bool { return f.defaultPerRow() })
+	return c != nil && c.meta != nil && c.meta.compiledConstraintsFor().perRow
 }
 
 // defaultPerRow reports a column whose DEFAULT is new for every row.

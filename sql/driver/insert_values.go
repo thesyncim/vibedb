@@ -34,7 +34,13 @@ func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if doc, err = f.rows.rewrite(doc); err != nil {
+	return f.complete(doc)
+}
+
+// complete applies the table's rules to an encoded row and derives its key.
+func (f *valuesInsert) complete(doc []byte) ([]byte, string, error) {
+	doc, err := f.rows.rewrite(doc)
+	if err != nil {
 		return nil, "", err
 	}
 	if len(doc) > f.rows.maxBytes {

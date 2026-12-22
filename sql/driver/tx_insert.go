@@ -71,22 +71,8 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 		}
 		return nil, nil
 	}
-	// Counting replaceable tombstones walks the whole overlay, so do it
-	// only when the statement could exceed the bound without them.
-	remainingDocuments := limits.MaxBatchDocuments - state.writes.count()
-	if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
-		for wi := range state.writes.count() {
-			if _, m := state.writes.at(wi); m.remove {
-				remainingDocuments++
-			}
-		}
-	}
-	if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
-		return nil, fmt.Errorf(
-			"%w: INSERT has %d rows but table %q has room for at most %d transaction keys: %w",
-			ErrTransactionTooLarge, len(tree.Rows), tableName,
-			remainingDocuments, durable.ErrBatchTooLarge,
-		)
+	if !tree.HasConflictAction() {
+		return t.insertValues(ctx, m, args, returning, returned)
 	}
 	// Small maps stay on the stack. Reuse larger duplicate checks only
 	// within the same retention bound as staged rows. The deferred
@@ -157,15 +143,11 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 			if tree.OnConflictDoNothing {
 				continue
 			}
-			if conflictUpdate != nil {
-				t.conn.pointRaw = scratch
-				return nil, fmt.Errorf(
-					"%w: candidate key %q appears twice in one VALUES batch",
-					ErrUpsertCardinality, key,
-				)
-			}
-			return nil, fmt.Errorf("%w: %q appears twice in one VALUES batch",
-				ErrDuplicatePrimaryKey, key)
+			t.conn.pointRaw = scratch
+			return nil, fmt.Errorf(
+				"%w: candidate key %q appears twice in one VALUES batch",
+				ErrUpsertCardinality, key,
+			)
 		}
 		seen[key] = struct{}{}
 		t.trackSerializablePointRead(state, key)
@@ -179,7 +161,7 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 			continue
 		}
 		finalDocument := document
-		if found && conflictUpdate != nil {
+		if found {
 			var extractKey func([]byte) (string, error)
 			if !isSyntheticRowID(state.primaryKey) {
 				extractKey = func(doc []byte) (string, error) {
@@ -202,9 +184,6 @@ func (t *tx) stageInsert(ctx context.Context, m *txStatement, args []any, return
 			if !matched {
 				continue
 			}
-		} else if found {
-			t.conn.pointRaw = scratch
-			return nil, t.conn.duplicateKey(key)
 		}
 		if previous, ok := state.writes.get(key); ok {
 			prospectiveBytes -= len(key) + len(previous.document())

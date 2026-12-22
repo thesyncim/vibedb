@@ -486,6 +486,10 @@ func (t *clusterTable) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 // first, so a row never collides with itself.
 func (t *clusterTable) apply(ctx context.Context, c *tableaccess.Changes, i int) error {
 	kind := c.Kind(i)
+	if kind == tableaccess.Insert && len(t.indexes) == 0 {
+		key, doc := c.New(i)
+		return t.put(ctx, key, doc)
+	}
 	oldKey, old := c.Old(i)
 	key, doc := c.New(i)
 	if len(t.indexes) != 0 {
