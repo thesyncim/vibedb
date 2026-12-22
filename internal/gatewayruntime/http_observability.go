@@ -341,6 +341,14 @@ func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.Distribute
 	buf.WriteString("# HELP vibedb_rf3_undecided_digest_groups Raft groups whose replicas hold different rows without a majority that agrees.\n")
 	buf.WriteString("# TYPE vibedb_rf3_undecided_digest_groups gauge\n")
 	fmt.Fprintf(buf, "vibedb_rf3_undecided_digest_groups %d\n", agg.Cut.UndecidedDigestGroups)
+
+	buf.WriteString("# HELP vibedb_rf3_stale_digest_reports Nodes that stopped answering after they reported replicas that differ.\n")
+	buf.WriteString("# TYPE vibedb_rf3_stale_digest_reports gauge\n")
+	fmt.Fprintf(buf, "vibedb_rf3_stale_digest_reports %d\n", agg.StaleDigestReports)
+
+	buf.WriteString("# HELP vibedb_rf3_stale_digest_report_age_seconds Age of the oldest stale report.\n")
+	buf.WriteString("# TYPE vibedb_rf3_stale_digest_report_age_seconds gauge\n")
+	fmt.Fprintf(buf, "vibedb_rf3_stale_digest_report_age_seconds %d\n", int64(agg.StaleDigestReportAge.Seconds()))
 }
 
 func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetricsSnapshot) {

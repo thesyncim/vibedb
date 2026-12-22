@@ -43,10 +43,21 @@ type DistributedMetricsSample struct {
 	NodeAggregate   bool
 	Reads           uint64
 	Faults          uint64
+	// Age is the time since the last successful read. Stale says a later read
+	// failed, so the sample may describe a node that is gone.
+	Age   time.Duration
+	Stale bool
 }
 
 type DistributedMetricsAggregate struct {
-	Cut      raftservice.ProgressMetricsSnapshot
+	// Cut's digest gauges leave out stale samples: a node that stopped
+	// answering is no evidence of what its groups hold now.
+	Cut raftservice.ProgressMetricsSnapshot
+	// StaleDigestReports counts nodes whose stale sample reports replicas that
+	// differ, and StaleDigestReportAge is the oldest such sample's age.
+	StaleDigestReports   uint64
+	StaleDigestReportAge time.Duration
+
 	Stages   servicemetrics.StageMetricsSnapshot
 	Budget   servicemetrics.MigrationBudgetSnapshot
 	Samples  uint64
@@ -69,6 +80,8 @@ type distributedMetricsSlot struct {
 	nodeAggregate   bool
 	reads           atomic.Uint64
 	faults          atomic.Uint64
+	readAt          atomic.Int64 // Unix nanoseconds of the last successful read
+	stale           atomic.Bool
 }
 
 type DistributedMetrics struct {
@@ -286,6 +299,7 @@ func (metrics *DistributedMetrics) RefreshOne(ctx context.Context, index int) er
 	slot.reads.Add(1)
 	if err != nil || snapshot.Group != group || snapshot.Member != member {
 		slot.faults.Add(1)
+		slot.stale.Store(true)
 		return errors.Join(ErrDistributedMetrics, err)
 	}
 	values := [...]uint64{snapshot.Metrics.ProposalCommands, snapshot.Metrics.ProposalBytes,
@@ -314,6 +328,8 @@ func (metrics *DistributedMetrics) RefreshOne(ctx context.Context, index int) er
 	for i, value := range budgetValues {
 		slot.budget[i].Store(value)
 	}
+	slot.readAt.Store(time.Now().UnixNano())
+	slot.stale.Store(false)
 	slot.seq.Add(1)
 	return nil
 }
@@ -419,8 +435,13 @@ func (aggregate *DistributedMetricsAggregate) add(sample DistributedMetricsSampl
 		}
 		return
 	}
-	add(&cut.DivergentReplicas, values[9])
-	add(&cut.UndecidedDigestGroups, values[10])
+	if !sample.Stale {
+		add(&cut.DivergentReplicas, values[9])
+		add(&cut.UndecidedDigestGroups, values[10])
+	} else if values[9]|values[10] != 0 {
+		aggregate.StaleDigestReports++
+		aggregate.StaleDigestReportAge = max(aggregate.StaleDigestReportAge, sample.Age)
+	}
 	mergeDistributedBudget(&aggregate.Budget, budget, &aggregate.Overflow)
 	for field, total := range [...]*uint64{&aggregate.Stages.CheckpointApplied, &aggregate.Stages.Checkpoints, &aggregate.Stages.PhysicalCheckpoints,
 		&aggregate.Stages.CheckpointBarrierSyncs, &aggregate.Stages.WALLiveBytes, &aggregate.Stages.WALEntries, &aggregate.Stages.WALSyncs,
@@ -488,14 +509,19 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 		for field := range budget {
 			budget[field] = slot.budget[field].Load()
 		}
+		readAt, stale := slot.readAt.Load(), slot.stale.Load()
 		if slot.seq.Load() != before {
 			continue
+		}
+		var age time.Duration
+		if readAt != 0 {
+			age = max(0, time.Since(time.Unix(0, readAt)))
 		}
 		if !nodeAggregate {
 			nodeIncarnation = 0
 		}
 		return DistributedMetricsSample{Group: group, Member: member, Node: node, NodeIncarnation: nodeIncarnation,
-			NodeAggregate: nodeAggregate, Reads: slot.reads.Load(), Faults: slot.faults.Load(),
+			NodeAggregate: nodeAggregate, Reads: slot.reads.Load(), Faults: slot.faults.Load(), Age: age, Stale: stale,
 			Cut:    raftservice.ProgressMetricsSnapshot{ProposalCommands: values[0], ProposalBytes: values[1], AppliedEntries: values[2], ReadyPersisted: values[3], SnapshotsFinished: values[4], ReadCompletions: values[5], Faults: values[6], CommitAdvancements: values[7], CommittedEntries: values[8], DivergentReplicas: values[9], UndecidedDigestGroups: values[10]},
 			Stages: servicemetrics.StageMetricsSnapshot{CheckpointApplied: stages[0], Checkpoints: stages[1], PhysicalCheckpoints: stages[2], CheckpointBarrierSyncs: stages[3], WALLiveBytes: stages[4], WALEntries: stages[5], WALSyncs: stages[6], BackupRequests: stages[7], BackupFaults: stages[8], BackupLogicalBytes: stages[9], BackupScanBytes: stages[10], SnapshotTransferChunks: stages[11], SnapshotTransferBytes: stages[12], SnapshotResidentBytes: stages[13], ReplicaActionRequests: stages[14], ReplicaActionCompletions: stages[15], ReplicaActionFaults: stages[16], SplitControlRequests: stages[17], SplitControlCompletions: stages[18], SplitControlFaults: stages[19], BootstrapRequests: stages[20], BootstrapChunks: stages[21], BootstrapBytes: stages[22], BootstrapCompletions: stages[23], BootstrapFaults: stages[24], BootstrapResidentBytes: stages[25], BootstrapInflight: stages[26]},
 			Budget: servicemetrics.MigrationBudgetSnapshot{ThrottledCalls: budget[0], ThrottledBytes: budget[1], PeakActive: budget[2], MaxActive: budget[3]},

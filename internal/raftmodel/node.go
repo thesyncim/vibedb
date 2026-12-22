@@ -1435,6 +1435,7 @@ func (n *Node) Tick() error {
 		return err
 	}
 	n.raw.Tick()
+	n.digests.followRole(n)
 	n.observeCommitAdvancement()
 	n.recordProtocolInput(1, 0)
 	return nil

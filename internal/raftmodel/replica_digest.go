@@ -3,6 +3,7 @@ package raftmodel
 import (
 	"encoding/binary"
 
+	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -175,7 +176,7 @@ func (d *replicaDigests) open(n *Node, term, index uint64) {
 	if d.term != term {
 		d.reset()
 	} else if d.differs() && !d.complete(n) {
-		d.diverged(n) // a stopped replica may never settle who is right
+		d.setDivergence(d.divergence(n)) // a stopped replica may never settle who is right
 	}
 	d.term, d.index, d.ownKnown, d.context = term, index, false, nil
 	d.reports = d.reports[:0]
@@ -186,6 +187,14 @@ func (d *replicaDigests) reset() {
 	d.setDivergence(nil)
 	d.status.Compared = 0
 	d.index, d.ownKnown = 0, false
+}
+
+// followRole forgets a known divergence once this replica no longer leads:
+// the finding is then the next leader's to make.
+func (d *replicaDigests) followRole(n *Node) {
+	if d.status.Divergence != nil && n.raw.BasicStatus().RaftState != raft.StateLeader {
+		d.reset()
+	}
 }
 
 func (d *replicaDigests) setDivergence(found *ReplicaDivergence) {
@@ -287,13 +296,19 @@ func (d *replicaDigests) differs() bool {
 	return false
 }
 
-// evaluate concludes the check once every voter answered.
+// evaluate concludes the check: a difference as soon as a majority tells who
+// is right, whoever has yet to answer, and agreement once every voter did.
 func (d *replicaDigests) evaluate(n *Node) {
-	if !d.complete(n) {
+	if !d.ownKnown {
 		return
 	}
 	if d.differs() {
-		d.diverged(n)
+		if found := d.divergence(n); len(found.Divergent) != 0 || d.complete(n) {
+			d.setDivergence(found)
+		}
+		return
+	}
+	if !d.complete(n) {
 		return
 	}
 	for _, report := range d.reports {
@@ -305,7 +320,8 @@ func (d *replicaDigests) evaluate(n *Node) {
 	d.setDivergence(nil)
 }
 
-func (d *replicaDigests) diverged(n *Node) {
+// divergence describes the difference the answers so far show.
+func (d *replicaDigests) divergence(n *Node) *ReplicaDivergence {
 	found := &ReplicaDivergence{FirstIndex: d.index, Index: d.index, Checks: 1}
 	if last := d.status.Divergence; last != nil {
 		found.FirstIndex, found.Checks = last.FirstIndex, last.Checks
@@ -320,7 +336,7 @@ func (d *replicaDigests) diverged(n *Node) {
 		}
 	}
 	found.Divergent = divergentMembers(found.Digests, n.published.ConfState.GetVoters())
-	d.setDivergence(found)
+	return found
 }
 
 // divergentMembers names the members that differ from the digest a majority

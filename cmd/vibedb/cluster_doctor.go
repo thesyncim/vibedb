@@ -835,6 +835,8 @@ func checkReplicaDigests(p targetProbe) DoctorFinding {
 		Summary: "no replica divergence reported"}
 	divergent, known := firstMetricValue(p.metrics, "vibedb_rf3_divergent_replicas")
 	undecided, _ := firstMetricValue(p.metrics, "vibedb_rf3_undecided_digest_groups")
+	stale, _ := firstMetricValue(p.metrics, "vibedb_rf3_stale_digest_reports")
+	age, _ := firstMetricValue(p.metrics, "vibedb_rf3_stale_digest_report_age_seconds")
 	var details []string
 	if divergent > 0 {
 		details = append(details, fmt.Sprintf("%.0f replica(s) differ from the majority of their group", divergent))
@@ -842,13 +844,22 @@ func checkReplicaDigests(p targetProbe) DoctorFinding {
 	if undecided > 0 {
 		details = append(details, fmt.Sprintf("%.0f group(s) have replicas that differ, and no majority agrees", undecided))
 	}
+	current := len(details) != 0
+	if stale > 0 {
+		details = append(details, fmt.Sprintf("stale: %.0f node(s) reported replicas that differ and no longer answer, last read up to %s ago",
+			stale, time.Duration(age)*time.Second))
+	}
 	switch {
 	case !known:
 		finding.Summary = "target does not export replica digests"
-	case len(details) != 0:
+	case current:
 		finding.Status, finding.Summary = DoctorCRIT, "replicas of a Raft group hold different rows"
 		finding.Detail = strings.Join(details, "; ")
 		finding.Remediation = "find the group, members and digests in the shard log ('RF3 replicas hold different rows'); keep the replicas' data for diagnosis and do not move, split or back up the group from a divergent member"
+	case stale > 0:
+		finding.Status, finding.Summary = DoctorWARN, "the only reports of replica divergence are stale"
+		finding.Detail = strings.Join(details, "; ")
+		finding.Remediation = "restore the node or its replacement: the group's new leader compares the replicas again and reports what they hold now"
 	}
 	return finding
 }
