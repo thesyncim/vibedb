@@ -10,11 +10,13 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -243,7 +245,7 @@ func (c *Cluster) PointReadAccount(ctx context.Context, accountID string) (rf3be
 	if res.Rows.Len() == 0 {
 		return rf3bench.AccountRecord{}, false, nil
 	}
-	acct, err := decodeAccountRow(shardservice.JSONRow(&res.Rows, 0))
+	acct, err := decodeAccountRow(&res.Rows, 0)
 	if err != nil {
 		return rf3bench.AccountRecord{}, false, err
 	}
@@ -270,8 +272,8 @@ func (c *Cluster) RangeScanAccounts(ctx context.Context, limit int) ([]rf3bench.
 		return nil, err
 	}
 	out := make([]rf3bench.AccountRecord, 0, res.Rows.Len())
-	for _, row := range res.JSONRows() {
-		acct, err := decodeAccountRow(row)
+	for row := range res.Rows.Len() {
+		acct, err := decodeAccountRow(&res.Rows, row)
 		if err != nil {
 			return nil, err
 		}
@@ -298,8 +300,8 @@ func (c *Cluster) SecondaryIndexReadAccountsByCustomer(ctx context.Context, cust
 		return nil, err
 	}
 	out := make([]rf3bench.AccountRecord, 0, res.Rows.Len())
-	for _, row := range res.JSONRows() {
-		acct, err := decodeAccountRow(row)
+	for row := range res.Rows.Len() {
+		acct, err := decodeAccountRow(&res.Rows, row)
 		if err != nil {
 			return nil, err
 		}
@@ -326,8 +328,8 @@ func (c *Cluster) SecondaryIndexReadCustomersByTier(ctx context.Context, tier st
 		return nil, err
 	}
 	out := make([]rf3bench.CustomerRecord, 0, res.Rows.Len())
-	for _, row := range res.JSONRows() {
-		cust, err := decodeCustomerRow(row)
+	for row := range res.Rows.Len() {
+		cust, err := decodeCustomerRow(&res.Rows, row)
 		if err != nil {
 			return nil, err
 		}
@@ -552,23 +554,23 @@ func classifyPreCommitError(err error) rf3bench.TransferOutcome {
 	return rf3bench.TransferOutcomeAbortedTransient
 }
 
-func decodeAccountRow(row []shardservice.Cell) (rf3bench.AccountRecord, error) {
-	if len(row) < 4 {
-		return rf3bench.AccountRecord{}, fmt.Errorf("account row has %d cols, want 4", len(row))
+func decodeAccountRow(rows *colwire.Rows, row int) (rf3bench.AccountRecord, error) {
+	if rows.Columns() < 4 {
+		return rf3bench.AccountRecord{}, fmt.Errorf("account row has %d cols, want 4", rows.Columns())
 	}
-	id, err := decodeCellString(row[0])
+	id, err := decodeCellString(&rows.Column(0)[row])
 	if err != nil {
 		return rf3bench.AccountRecord{}, err
 	}
-	custID, err := decodeCellString(row[1])
+	custID, err := decodeCellString(&rows.Column(1)[row])
 	if err != nil {
 		return rf3bench.AccountRecord{}, err
 	}
-	bal, err := decodeCellInt64(row[2])
+	bal, err := decodeCellInt64(&rows.Column(2)[row])
 	if err != nil {
 		return rf3bench.AccountRecord{}, err
 	}
-	ver, err := decodeCellInt64(row[3])
+	ver, err := decodeCellInt64(&rows.Column(3)[row])
 	if err != nil {
 		return rf3bench.AccountRecord{}, err
 	}
@@ -580,23 +582,23 @@ func decodeAccountRow(row []shardservice.Cell) (rf3bench.AccountRecord, error) {
 	}, nil
 }
 
-func decodeCustomerRow(row []shardservice.Cell) (rf3bench.CustomerRecord, error) {
-	if len(row) < 4 {
-		return rf3bench.CustomerRecord{}, fmt.Errorf("customer row has %d cols, want 4", len(row))
+func decodeCustomerRow(rows *colwire.Rows, row int) (rf3bench.CustomerRecord, error) {
+	if rows.Columns() < 4 {
+		return rf3bench.CustomerRecord{}, fmt.Errorf("customer row has %d cols, want 4", rows.Columns())
 	}
-	id, err := decodeCellString(row[0])
+	id, err := decodeCellString(&rows.Column(0)[row])
 	if err != nil {
 		return rf3bench.CustomerRecord{}, err
 	}
-	name, err := decodeCellString(row[1])
+	name, err := decodeCellString(&rows.Column(1)[row])
 	if err != nil {
 		return rf3bench.CustomerRecord{}, err
 	}
-	tier, err := decodeCellString(row[2])
+	tier, err := decodeCellString(&rows.Column(2)[row])
 	if err != nil {
 		return rf3bench.CustomerRecord{}, err
 	}
-	ver, err := decodeCellInt64(row[3])
+	ver, err := decodeCellInt64(&rows.Column(3)[row])
 	if err != nil {
 		return rf3bench.CustomerRecord{}, err
 	}
@@ -608,28 +610,25 @@ func decodeCustomerRow(row []shardservice.Cell) (rf3bench.CustomerRecord, error)
 	}, nil
 }
 
-func decodeCellString(cell shardservice.Cell) (string, error) {
-	if cell.Null {
+func decodeCellString(cell *query.Cell) (string, error) {
+	if cell.IsNull() {
 		return "", nil
 	}
-	var s string
-	if err := json.Unmarshal(cell.Bytes, &s); err == nil {
-		return s, nil
+	if text, ok := cell.Text(); ok {
+		return strings.Clone(text), nil
 	}
-	return string(cell.Bytes), nil
+	return string(cell.JSON()), nil
 }
 
-func decodeCellInt64(cell shardservice.Cell) (int64, error) {
-	if cell.Null {
+func decodeCellInt64(cell *query.Cell) (int64, error) {
+	if cell.IsNull() {
 		return 0, nil
 	}
-	var n int64
-	if err := json.Unmarshal(cell.Bytes, &n); err == nil {
+	if n, ok := cell.Int64(); ok {
 		return n, nil
 	}
-	var f float64
-	if err := json.Unmarshal(cell.Bytes, &f); err == nil {
+	if f, ok := cell.Float64(); ok {
 		return int64(f), nil
 	}
-	return 0, fmt.Errorf("cannot decode int64 from %q", string(cell.Bytes))
+	return 0, fmt.Errorf("cannot decode int64 from %q", cell.JSON())
 }

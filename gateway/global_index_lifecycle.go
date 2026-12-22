@@ -464,22 +464,14 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					}
 					continue
 				}
-				lastRow := shardservice.JSONRow(&resp.Rows, resp.Rows.Len()-1)
-				if len(lastRow) < len(pkCols) {
+				key, ok, keyErr := lastRowKey(&resp.Rows, len(pkCols))
+				if keyErr != nil {
+					return keyErr
+				}
+				if !ok {
 					return ErrIndexBackfillTask
 				}
-				cursorParams := make([]shardservice.Param, len(pkCols))
-				for ci := range pkCols {
-					if lastRow[ci].Null || len(lastRow[ci].Bytes) == 0 {
-						return ErrIndexBackfillTask
-					}
-					cursorParam, paramErr := backfillCursorParam(lastRow[ci].Bytes)
-					if paramErr != nil {
-						return paramErr
-					}
-					cursorParams[ci] = cursorParam
-				}
-				nextCursor = cursorParams
+				nextCursor = key
 				committed = true
 				break
 			}
@@ -595,16 +587,19 @@ func buildReplicatedBackfillGroups(
 	if unique {
 		seenUnique = make(map[string][]byte, rows.Len())
 	}
-	for _, row := range shardservice.JSONRows(rows) {
-		if len(row) != pkCount+1 || row[pkCount].Null || len(row[pkCount].Bytes) == 0 {
-			return nil, ErrIndexBackfillTask
-		}
-		for ci := 0; ci < pkCount; ci++ {
-			if row[ci].Null {
+	if rows.Len() != 0 && rows.Columns() != pkCount+1 {
+		return nil, ErrIndexBackfillTask
+	}
+	for row := range rows.Len() {
+		for c := range pkCount {
+			if rows.Column(c)[row].IsNull() {
 				return nil, ErrIndexBackfillTask
 			}
 		}
-		doc := row[pkCount].Bytes
+		doc, ok := documentAt(rows, row, pkCount)
+		if !ok {
+			return nil, ErrIndexBackfillTask
+		}
 		route, present, err := program.RouteDocumentOptional(doc, workspace)
 		if err != nil {
 			return nil, err

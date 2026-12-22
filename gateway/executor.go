@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"iter"
 	"strconv"
 	"strings"
 	"sync"
@@ -293,12 +292,6 @@ type Result struct {
 	// and bounded search/space counters without retaining the memo or AST.
 	PlanFingerprint string
 	Planning        queryplanner.OptimizerStatistics
-}
-
-// JSONRows spells the result's rows one at a time. The slice of cells is
-// reused; the bytes they refer to stay valid as long as the result does.
-func (r *Result) JSONRows() iter.Seq2[int, []shardservice.Cell] {
-	return shardservice.JSONRows(&r.Rows)
 }
 
 // Explanation is a no-dispatch distributed physical plan. It includes the

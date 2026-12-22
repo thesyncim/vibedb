@@ -7,7 +7,6 @@ import (
 
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibejson"
 )
 
 // extractInsertSelectSource returns the exact SELECT query substring from an
@@ -48,55 +47,31 @@ func (p *postgresWriteStatement) execInsertSelect(
 	if sourceRes.Rows.Len() == 0 {
 		return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 	}
+	var docs [][]byte
+	if len(p.insertColumns) == 0 {
+		docs, err = resultDocuments(&sourceRes.Rows)
+	} else if sourceRes.Rows.Columns() != len(p.insertColumns) {
+		err = ErrMalformedRequest
+	} else {
+		var keys [][]byte
+		if keys, err = jsonKeys(p.insertColumns); err == nil {
+			docs = rowObjects(keys, &sourceRes.Rows)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 	b.WriteString("INSERT INTO ")
 	b.WriteString(quoteSQLIdentifier(p.table))
 	b.WriteString(" VALUES ")
-	var colKeys [][]byte
-	var docArena []byte
-	if len(p.insertColumns) > 0 {
-		colKeys = make([][]byte, len(p.insertColumns))
-		for ci, colName := range p.insertColumns {
-			keyBytes, err := vibejson.Marshal(&colName)
-			if err != nil {
-				return nil, err
-			}
-			colKeys[ci] = keyBytes
-		}
-	}
-	docParams := make([]shardservice.Param, 0, sourceRes.Rows.Len())
-	for i, row := range sourceRes.JSONRows() {
+	docParams := make([]shardservice.Param, len(docs))
+	for i, doc := range docs {
 		if i > 0 {
 			b.WriteString(", ")
 		}
 		b.WriteString("(?)")
-		if len(p.insertColumns) > 0 {
-			if len(row) != len(p.insertColumns) {
-				return nil, ErrMalformedRequest
-			}
-			start := len(docArena)
-			docArena = append(docArena, '{')
-			for ci := range p.insertColumns {
-				if ci > 0 {
-					docArena = append(docArena, ',')
-				}
-				docArena = append(docArena, colKeys[ci]...)
-				docArena = append(docArena, ':')
-				if row[ci].Null {
-					docArena = append(docArena, "null"...)
-				} else {
-					docArena = append(docArena, row[ci].Bytes...)
-				}
-			}
-			docArena = append(docArena, '}')
-			end := len(docArena)
-			docParams = append(docParams, shardservice.DocumentBytesParam(docArena[start:end:end]))
-			continue
-		}
-		if len(row) != 1 || row[0].Null {
-			return nil, ErrMalformedRequest
-		}
-		docParams = append(docParams, shardservice.DocumentBytesParam(row[0].Bytes))
+		docParams[i] = shardservice.DocumentBytesParam(doc)
 	}
 	if p.insertOnConflictDoNothing {
 		b.WriteString(" ON CONFLICT DO NOTHING")

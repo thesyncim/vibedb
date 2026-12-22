@@ -866,11 +866,14 @@ func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName
 	if err != nil {
 		return nil, postgresReadFailure(ctx, err)
 	}
-	for _, row := range res.JSONRows() {
-		if len(row) == 0 || row[0].Null {
+	if res.Rows.Columns() == 0 {
+		return docs, nil
+	}
+	for _, cell := range res.Rows.Column(0) {
+		if cell.IsNull() {
 			continue
 		}
-		raw := append([]byte(nil), row[0].Bytes...)
+		raw := cell.AppendJSON(nil)
 		if err := admit(raw); err != nil {
 			return nil, err
 		}

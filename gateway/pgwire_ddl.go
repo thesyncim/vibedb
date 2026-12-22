@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson"
 )
 
 func postgresDDLKind(kind sqlast.Kind) bool {
@@ -521,9 +520,12 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 		}
 	}
 	pkType := "TEXT"
-	for _, row := range sourceRes.JSONRows() {
-		if pkIdx < len(row) && !row[pkIdx].Null && len(row[pkIdx].Bytes) > 0 {
-			b := row[pkIdx].Bytes
+	var pkCells []query.Cell
+	if pkIdx < sourceRes.Rows.Columns() {
+		pkCells = sourceRes.Rows.Column(pkIdx)
+	}
+	for i := range pkCells {
+		if b := pkCells[i].JSON(); !pkCells[i].IsNull() && len(b) > 0 {
 			if b[0] == '"' {
 				pkType = "TEXT"
 			} else if string(b) == "true" || string(b) == "false" {
@@ -568,39 +570,21 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 	insSQL.WriteString("INSERT INTO ")
 	insSQL.WriteString(quoteSQLIdentifier(ct.Table))
 	insSQL.WriteString(" VALUES ")
-	colKeys := make([][]byte, len(sourceRes.Columns))
-	for ci, col := range sourceRes.Columns {
-		colName := col.Name
-		keyBytes, err := vibejson.Marshal(&colName)
-		if err != nil {
-			return driver.Result{}, err
-		}
-		colKeys[ci] = keyBytes
+	names := make([]string, len(sourceRes.Columns))
+	for i, col := range sourceRes.Columns {
+		names[i] = col.Name
 	}
-	var docArena []byte
-	docParams := make([]shardservice.Param, 0, sourceRes.Rows.Len())
-	for i, row := range sourceRes.JSONRows() {
+	keys, err := jsonKeys(names)
+	if err != nil {
+		return driver.Result{}, err
+	}
+	docParams := make([]shardservice.Param, sourceRes.Rows.Len())
+	for i, doc := range rowObjects(keys, &sourceRes.Rows) {
 		if i > 0 {
 			insSQL.WriteString(", ")
 		}
 		insSQL.WriteString("(?)")
-		start := len(docArena)
-		docArena = append(docArena, '{')
-		for ci := range sourceRes.Columns {
-			if ci > 0 {
-				docArena = append(docArena, ',')
-			}
-			docArena = append(docArena, colKeys[ci]...)
-			docArena = append(docArena, ':')
-			if ci >= len(row) || row[ci].Null {
-				docArena = append(docArena, "null"...)
-			} else {
-				docArena = append(docArena, row[ci].Bytes...)
-			}
-		}
-		docArena = append(docArena, '}')
-		end := len(docArena)
-		docParams = append(docParams, shardservice.DocumentBytesParam(docArena[start:end:end]))
+		docParams[i] = shardservice.DocumentBytesParam(doc)
 	}
 	res, err := s.backend.Write(ctx, s.authority, Query{
 		SQL: insSQL.String(), Params: docParams, Class: ClassBatch,
