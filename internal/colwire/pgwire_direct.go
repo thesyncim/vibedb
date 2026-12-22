@@ -67,6 +67,28 @@ func (s *Strings) QuotedAt(i int) ([]byte, bool) {
 	return s.data[start:end], true
 }
 
+// DecimalFloat64 converts mantissa * 10^-scale to IEEE-754 float64 using the
+// same table as Decoder.Column so direct binary float8 output matches exactly.
+func DecimalFloat64(mantissa int64, scale int) float64 {
+	if scale >= 0 && scale < len(pow10) {
+		return float64(mantissa) / pow10[scale]
+	}
+	return float64(mantissa)
+}
+
+// RewindJSON resets v's JSON and child column cursors for sequential streaming
+// via AppendNextJSON.
+func (v *View) RewindJSON() { v.rewind() }
+
+// AppendNextJSON renders the next JSON value of v directly into dst without
+// materializing a query.Cell, stopping once len(dst) > limit.
+func (v *View) AppendNextJSON(dst []byte, limit int) []byte {
+	if v.json == nil {
+		return dst
+	}
+	return v.json.appendNext(dst, limit)
+}
+
 // AppendDecimal renders mantissa * 10^-scale directly into dst using the same
 // fast paths as single-shape JSON rendering. Caller ensures cap(dst)-len(dst) >= 48
 // or AppendDecimal grows dst.
@@ -278,5 +300,225 @@ func (p *FlatJSONPlan) AppendRow(dst []byte, i int) []byte {
 	}
 	*(*[32]byte)(buf[pos : pos+32]) = p.tail
 	pos += p.tailLen
+	return dst[:base+pos]
+}
+
+type multiFlatStep struct {
+	mode    uint8
+	fragLen uint8
+	frag    [32]byte
+	view    *View
+	colIdx  int32
+}
+
+type multiFlatShape struct {
+	steps   [16]multiFlatStep
+	nsteps  int
+	tail    [32]byte
+	tailLen int
+	maxRow  int
+}
+
+// MultiJSONPlan is a precompiled multi-shape flat JSON object renderer that
+// reuses caller-owned shape metadata and per-field cursors across batches so
+// multi-shape JSON columns stream directly into a PostgreSQL DataRow buffer
+// with zero warm allocations.
+type MultiJSONPlan struct {
+	shapes []multiFlatShape
+	colPos []int
+	ids    []int64
+	rows   int
+}
+
+// Release drops references to the last decoded batch while retaining capacity.
+func (p *MultiJSONPlan) Release() {
+	for i := range p.shapes {
+		for k := range p.shapes[i].nsteps {
+			p.shapes[i].steps[k].view = nil
+		}
+		p.shapes[i].nsteps = 0
+	}
+	p.ids = nil
+	p.rows = 0
+}
+
+// InitMultiJSONPlan prepares p to render a multi-shape flat JSON object column
+// directly row-by-row. It returns false if col is not a uniform column of flat
+// objects (for example if it contains arrays, nested objects, nulls, mixed
+// kinds, or unshredded JSON text).
+func (d *Decoder) InitMultiJSONPlan(col int, p *MultiJSONPlan) bool {
+	if col < 0 || col >= len(d.cols) {
+		return false
+	}
+	v := &d.cols[col]
+	if v.allNull || v.bitmap != nil || v.kinds != nil || v.mask != 1<<kindJSON || v.json == nil {
+		return false
+	}
+	j := v.json
+	n := d.rows
+	if n == 0 || j.n != n || j.text.n != 0 || len(j.used) < 2 || len(j.used) > 256 {
+		return false
+	}
+	for _, id := range j.ids[:n] {
+		if id < 2 || int(id-2) >= len(j.used) {
+			return false
+		}
+	}
+	v.rewind()
+	p.shapes = slices.Grow(p.shapes[:0], len(j.used))[:len(j.used)]
+	p.colPos = slices.Grow(p.colPos[:0], len(j.cols))[:len(j.cols)]
+	clear(p.colPos)
+	ok := false
+	defer func() {
+		if !ok {
+			p.Release()
+		}
+	}()
+
+	var pendingBuf [64]byte
+	for si, shapeIdx := range j.used {
+		s := &j.shapes[shapeIdx]
+		sp := &p.shapes[si]
+		sp.nsteps = 0
+		sp.tailLen = 0
+		sp.maxRow = 0
+		if len(s.keys) == 0 {
+			sp.tail[0], sp.tail[1] = '{', '}'
+			sp.tailLen = 2
+			sp.maxRow = 2
+			continue
+		}
+		if len(s.ends) > len(sp.steps) {
+			return false
+		}
+		pending := pendingBuf[:0]
+		var staticBytes, maxVarBytes int64
+		at := int32(0)
+		for i, end := range s.ends {
+			frag := s.frags[at:end]
+			at = end
+			if len(frag) > 32 {
+				return false
+			}
+			ci := s.cols[i]
+			cv := &j.cols[ci]
+			pending = append(pending, frag...)
+			if len(pending) > 32 {
+				return false
+			}
+			var maxVar int64
+			switch cv.render {
+			case renderBool:
+				maxVar = 5
+			case renderInt:
+				maxVar = 20
+			case renderDecimal:
+				maxVar = 42
+			case renderFixed:
+				maxVar = int64(cv.strs.stride + 1)
+			case renderDict, renderPlain:
+				prev := int64(0)
+				for _, e := range cv.strs.ends {
+					if l := e + 1 - prev; l > maxVar {
+						maxVar = l
+					}
+					prev = e
+				}
+			default:
+				return false
+			}
+			st := &sp.steps[sp.nsteps]
+			st.mode = cv.render
+			st.fragLen = uint8(len(pending))
+			copy(st.frag[:], pending)
+			st.view = cv
+			st.colIdx = ci
+			sp.nsteps++
+			staticBytes += int64(len(pending))
+			pending = pending[:0]
+			maxVarBytes += maxVar
+		}
+		pending = append(pending, '}')
+		if len(pending) > 32 {
+			return false
+		}
+		sp.tailLen = len(pending)
+		copy(sp.tail[:], pending)
+		staticBytes += int64(sp.tailLen)
+		total := staticBytes + maxVarBytes
+		if total < 0 || total > int64(maxInt-64) {
+			return false
+		}
+		sp.maxRow = int(total)
+	}
+	p.ids = j.ids[:n]
+	p.rows = n
+	ok = true
+	return true
+}
+
+// AppendRow renders row i of the compiled multi-shape flat JSON column directly
+// into dst. Rows must be rendered sequentially (0..n-1) so shared per-field
+// cursors advance in lockstep with the column vectors.
+func (p *MultiJSONPlan) AppendRow(dst []byte, i int) []byte {
+	sp := &p.shapes[p.ids[i]-2]
+	need := sp.maxRow + 64
+	if cap(dst)-len(dst) < need {
+		dst = slices.Grow(dst, need)
+	}
+	base := len(dst)
+	buf := dst[base : base+need]
+	pos := 0
+	for k := range sp.nsteps {
+		st := &sp.steps[k]
+		*(*[32]byte)(buf[pos : pos+32]) = st.frag
+		pos += int(st.fragLen)
+		v := st.view
+		idx := p.colPos[st.colIdx]
+		p.colPos[st.colIdx] = idx + 1
+		switch st.mode {
+		case renderBool:
+			if v.bools[idx] != 0 {
+				*(*[4]byte)(buf[pos : pos+4]) = [4]byte{'t', 'r', 'u', 'e'}
+				pos += 4
+			} else {
+				*(*[5]byte)(buf[pos : pos+5]) = [5]byte{'f', 'a', 'l', 's', 'e'}
+				pos += 5
+			}
+		case renderInt:
+			pos += putInt(buf[pos:], v.ints[idx])
+		case renderDecimal:
+			pos += putDecimal(buf[pos:], v.mantissas[idx], int(v.scales[idx]))
+		case renderFixed:
+			stride := v.strs.stride
+			s := idx * stride
+			w := stride + 1
+			if w <= 32 && s+32 <= len(v.strs.data) {
+				*(*[32]byte)(buf[pos : pos+32]) = *(*[32]byte)(v.strs.data[s:])
+			} else if w <= 64 && s+64 <= len(v.strs.data) {
+				*(*[64]byte)(buf[pos : pos+64]) = *(*[64]byte)(v.strs.data[s:])
+			} else {
+				copy(buf[pos:], v.strs.data[s:s+w])
+			}
+			pos += w
+		case renderDict:
+			code := int(v.strs.codes[idx])
+			s := 0
+			if code > 0 {
+				s = int(v.strs.ends[code-1])
+			}
+			e := int(v.strs.ends[code]) + 1
+			pos += copySrcFast(buf[pos:], v.strs.data, s, e)
+		case renderPlain:
+			s := 0
+			if idx > 0 {
+				s = int(v.strs.ends[idx-1])
+			}
+			e := int(v.strs.ends[idx]) + 1
+			pos += copySrcFast(buf[pos:], v.strs.data, s, e)
+		}
+	}
+	*(*[32]byte)(buf[pos : pos+32]) = sp.tail
+	pos += sp.tailLen
 	return dst[:base+pos]
 }
