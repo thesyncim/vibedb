@@ -52,6 +52,16 @@ type BSIScratch struct {
 	vCur    RoaringView
 	vNext   RoaringView
 	idsBuf  []uint32
+	// Reusable OLAP scratch (0 allocs warm across Kth, InSortedInto, GroupByCountSum).
+	inKeys    []uint64
+	inAccA    []byte
+	inAccB    []byte
+	vInAccA   RoaringView
+	vInAccB   RoaringView
+	levelBuf  [65][]byte
+	levelView [65]RoaringView
+	groupTmp  []byte
+	groupV    RoaringView
 }
 
 // BSIView is a zero-copy validated view over a serialized BSI1 column.
@@ -788,29 +798,38 @@ func (v *BSIView) Min(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 	var u uint64
 	useA := true
 	for b := int(v.bitWidth) - 1; b >= 0; b-- {
+		curCnt := cur.Count()
 		withB := CountAnd(cur, &v.slices[b])
-		if withB < cur.Count() {
-			// At least one row has bit b == 0: keep only rows with bit b == 0.
-			if useA {
-				sc.ppA, err = AndNotInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
-				if err != nil {
-					return 0, false, err
-				}
-				if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
-					return 0, false, err
-				}
-				cur = &sc.vA
-			} else {
-				sc.ppB, err = AndNotInto(sc.ppB[:0], cur, &v.slices[b], &sc.rp)
-				if err != nil {
-					return 0, false, err
-				}
-				if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
-					return 0, false, err
-				}
-				cur = &sc.vB
+		if curCnt == 1 {
+			if withB > 0 {
+				u |= uint64(1) << uint(b)
 			}
-			useA = !useA
+			continue
+		}
+		if withB < curCnt {
+			// At least one row has bit b == 0: restrict only if some rows have bit b == 1.
+			if withB > 0 {
+				if useA {
+					sc.ppA, err = AndNotInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
+					if err != nil {
+						return 0, false, err
+					}
+					if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+						return 0, false, err
+					}
+					cur = &sc.vA
+				} else {
+					sc.ppB, err = AndNotInto(sc.ppB[:0], cur, &v.slices[b], &sc.rp)
+					if err != nil {
+						return 0, false, err
+					}
+					if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+						return 0, false, err
+					}
+					cur = &sc.vB
+				}
+				useA = !useA
+			}
 		} else {
 			u |= uint64(1) << uint(b)
 		}
@@ -840,10 +859,11 @@ func (v *BSIView) Max(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 	var u uint64
 	useA := true
 	for b := int(v.bitWidth) - 1; b >= 0; b-- {
+		curCnt := cur.Count()
 		withB := CountAnd(cur, &v.slices[b])
 		if withB > 0 {
 			u |= uint64(1) << uint(b)
-			if withB < cur.Count() {
+			if curCnt > 1 && withB < curCnt {
 				if useA {
 					sc.ppA, err = AndInto(sc.ppA[:0], cur, &v.slices[b], &sc.rp)
 					if err != nil {
