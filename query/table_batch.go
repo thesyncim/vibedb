@@ -34,7 +34,12 @@ func PrepareTableBatchJoin(
 	columns map[string][]string,
 ) (*Statement, error) {
 	if !joinsOnlyTables(tree, columns) {
-		return PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
+		s, err := PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
+		if err != nil {
+			return nil, err
+		}
+		s.tryBindSingleTableBatch(tree, columns)
+		return s, nil
 	}
 	if err := checkParameterTypes(tree, parameterTypes); err != nil {
 		return nil, err
@@ -43,6 +48,152 @@ func PrepareTableBatchJoin(
 		src, tree, 0, nil, 0, nil, parameterTypes,
 		unknownOutputPrepareMode{relationJoin: true, tableColumns: columns},
 	)
+}
+
+// singleTableBatch lets a single-table scalar statement read its dependency
+// columns directly from [FromTableBatches] without building a store.Segment.
+type singleTableBatch struct {
+	table   string
+	columns []int // s.q output column c -> batch column index (-1 for cardinality/semantic-only)
+	headers []string
+}
+
+func (s *Statement) tryBindSingleTableBatch(tree *sqlast.SelectStmt, columns map[string][]string) {
+	if tree == nil || tree.With != nil || tree.Set != nil || tree.Correlation != nil || len(tree.From) != 1 {
+		return
+	}
+	ref := &tree.From[0]
+	if ref.Kind != sqlast.RelationTable || ref.Lateral != nil {
+		return
+	}
+	names, ok := columns[ref.Name]
+	if !ok {
+		return
+	}
+	nested := false
+	_ = sqlast.WalkSelectStatements(tree, func(sub *sqlast.SelectStmt) error {
+		nested = nested || sub != tree
+		return nil
+	})
+	if nested {
+		return
+	}
+	if s.nested == nil || s.nested.relationJoin != nil || s.nested.derived != nil || s.nested.window != nil ||
+		s.nested.set != nil || len(s.nested.subqueries) != 0 || len(s.nested.decorrelated) != 0 ||
+		s.nested.ctes != nil || s.nested.cte != nil || s.distinctOn != nil || s.extAgg != nil {
+		return
+	}
+	scalar := s.nested.scalar
+	if scalar == nil || scalar.hasAggregate || scalar.tinTopKPlan != nil {
+		return
+	}
+	q := &s.q
+	if q.hasWhere || len(q.joins) != 0 || len(q.marks) != 0 || q.correlationSlots != 0 ||
+		len(q.groupBy) != 0 || len(q.orderBy) != 0 || q.hasLimit {
+		return
+	}
+	colMap := make([]int, len(q.columns))
+	headers := make([]string, len(q.columns))
+	for i := range q.columns {
+		col := &q.columns[i]
+		if col.agg != aggNone {
+			return
+		}
+		headers[i] = col.header
+		if col.cardinalityOnly || col.semanticOnly {
+			colMap[i] = -1
+			continue
+		}
+		path, err := compilePath(col.spec)
+		if err != nil || !path.topLevel {
+			return
+		}
+		idx := -1
+		for j, name := range names {
+			if name == path.name {
+				idx = j
+				break
+			}
+		}
+		if idx < 0 {
+			return
+		}
+		colMap[i] = idx
+	}
+	s.nested.tableBatch = &singleTableBatch{
+		table:   ref.Name,
+		columns: colMap,
+		headers: headers,
+	}
+}
+
+func (tb *singleTableBatch) fill(e *Exec, src Source, cancel *CancelFlag) error {
+	if src.kind != sourceTableBatches {
+		return errTableBatch
+	}
+	batches := *(*[]TableBatch)(src.payload)
+	rows := 0
+	need := 0
+	for _, idx := range tb.columns {
+		if idx >= need {
+			need = idx + 1
+		}
+	}
+	for i := range batches {
+		b := &batches[i]
+		if b.Table != tb.table {
+			continue
+		}
+		if b.Rows < 0 || len(b.Columns) < need {
+			return errTableBatch
+		}
+		for _, idx := range tb.columns {
+			if idx >= 0 && len(b.Columns[idx]) != b.Rows {
+				return errTableBatch
+			}
+		}
+		rows += b.Rows
+	}
+	dst := &e.Result
+	dst.beginResultBudget(e.Options.ResultRows, e.Options.ResultBytes)
+	if err := dst.admitResultShape(len(tb.columns), rows); err != nil {
+		return err
+	}
+	if cap(dst.Columns) < len(tb.columns) {
+		dst.Columns = make([]ResultColumn, len(tb.columns))
+	} else {
+		for i := len(tb.columns); i < len(dst.Columns); i++ {
+			cells := dst.Columns[i].Cells
+			clear(cells)
+			dst.Columns[i] = ResultColumn{Cells: cells[:0]}
+		}
+		dst.Columns = dst.Columns[:len(tb.columns)]
+	}
+	for c, idx := range tb.columns {
+		dst.Columns[c].Header = tb.headers[c]
+		cells := resize(dst.Columns[c].Cells, rows)
+		if idx < 0 {
+			clear(cells)
+			dst.Columns[c].Cells = cells
+			continue
+		}
+		off := 0
+		for i := range batches {
+			b := &batches[i]
+			if b.Table != tb.table || b.Rows == 0 {
+				continue
+			}
+			if err := cancellationCheckpoint(cancel, off); err != nil {
+				dst.abortResult()
+				return err
+			}
+			copy(cells[off:], b.Columns[idx])
+			off += b.Rows
+		}
+		dst.Columns[c].Cells = cells
+	}
+	dst.RowCount = rows
+	return nil
 }
 
 // joinsOnlyTables reports whether tree is one join of tables in columns, with
@@ -70,6 +221,9 @@ func joinsOnlyTables(tree *sqlast.SelectStmt, columns map[string][]string) bool 
 
 // ReadsTableBatches reports whether s runs over [FromTableBatches].
 func (s *Statement) ReadsTableBatches() bool {
+	if s.nested != nil && s.nested.tableBatch != nil {
+		return true
+	}
 	j := s.relationJoin()
 	return j != nil && len(j.operands) != 0 && j.operands[0].batched
 }

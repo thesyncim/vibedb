@@ -247,6 +247,7 @@ type nestedStatements struct {
 	subqueries   []statementSubquery
 	derived      *statementDerived
 	relationJoin *statementRelationJoin
+	tableBatch   *singleTableBatch
 	window       *statementWindow
 	set          *statementSetSQL
 	scalar       *statementScalar
@@ -1882,7 +1883,12 @@ func (s *Statement) runIntoFrameMode(
 		}
 		e.Options.ResultRows = -1
 		e.Options.ResultBytes = remaining
-		err := s.q.runIntoCorrelations(e, runSource, correlations)
+		var err error
+		if tb := s.nested.tableBatch; tb != nil {
+			err = tb.fill(e, runSource, options.Cancel)
+		} else {
+			err = s.q.runIntoCorrelations(e, runSource, correlations)
+		}
 		e.Options = options
 		if err != nil {
 			clearExecBorrowedViews(e)
