@@ -401,26 +401,53 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 		s.endStatement()
 	}()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		return s.execTriggerAwareWrite(ctx, s.distTx, p.text, args, image)
+		out, docs, err = s.execTriggerAwareWrite(ctx, s.distTx, p.text, args, image)
+		return out, docs, postgresReadFailure(ctx, err)
 	}
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, driver.ErrNoTransaction
 	}
-	dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
+	err = s.runStandaloneTx(ctx, func(dtx *DistributedTxSession) error {
+		var err error
+		out, docs, err = s.execTriggerAwareWrite(ctx, dtx, p.text, args, image)
+		return err
+	})
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	res, returningDocs, err := s.execTriggerAwareWrite(ctx, dtx, p.text, args, image)
-	if err != nil {
+	return out, docs, nil
+}
+
+// runStandaloneTx runs one autocommit statement in its own transaction.
+// Nothing the statement does leaves the transaction before COMMIT. So when it
+// fails on a stale catalog generation it runs again under a newer one, for as
+// long as there is one, and any other failure of an unavailable group is as
+// harmless as for a read.
+func (s *postgresSession) runStandaloneTx(ctx context.Context, statement func(*DistributedTxSession) error) error {
+	executor := s.backend.Executor
+	for {
+		snap := executor.catalog.Current()
+		if snap == nil {
+			return ErrNoCatalog
+		}
+		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
+		if err != nil {
+			return err
+		}
+		if err = statement(dtx); err == nil {
+			if _, err = dtx.Commit(ctx); err != nil {
+				// A cancellation before commit admission can leave the transaction active.
+				_ = dtx.Rollback(context.WithoutCancel(ctx))
+				return transactionCommitFailure(err)
+			}
+			return nil
+		}
 		_ = dtx.Rollback(ctx)
-		return driver.Result{}, nil, err
+		if !errors.Is(err, ErrStaleGeneration) || ctx.Err() != nil ||
+			executor.refreshAfterCatalogMiss(ctx, snap.Generation()) != nil {
+			return postgresReadFailure(ctx, err)
+		}
 	}
-	if _, err := dtx.Commit(ctx); err != nil {
-		// A cancellation before commit admission can leave the transaction active.
-		_ = dtx.Rollback(context.WithoutCancel(ctx))
-		return driver.Result{}, nil, err
-	}
-	return res, returningDocs, nil
 }
 
 // Keep the invoker scoped to one statement. CALL and direct writes use the
