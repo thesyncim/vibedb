@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func TestMergeSourceTableColumnAlias(t *testing.T) {
@@ -68,6 +70,31 @@ func TestMergeSourceHelpersZeroAllocsWarm(t *testing.T) {
 	})
 	if fieldAllocs != 0 {
 		t.Fatalf("warm appendMergeSourceField allocs = %v, want 0", fieldAllocs)
+	}
+}
+
+type stubColResolver struct{}
+
+func (stubColResolver) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	if table == "src" && len(segments) == 1 && segments[0].Key == "a" {
+		return sqlast.SQLTypeInt4
+	}
+	return sqlast.SQLTypeUnknown
+}
+
+func TestAliasedTableColumnsZeroAllocsWarm(t *testing.T) {
+	r := AliasedTableColumns(stubColResolver{}, []string{"a", "b"}, []string{"k", "w"})
+	segs := []sqlast.Segment{{Key: "k"}}
+	if got := r.ResolveColumnType("src", segs); got != sqlast.SQLTypeInt4 {
+		t.Fatalf("got %v, want SQLTypeInt4", got)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		if r.ResolveColumnType("src", segs) != sqlast.SQLTypeInt4 {
+			t.Fatal("unexpected type")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm AliasedTableColumns.ResolveColumnType allocs = %v, want 0", allocs)
 	}
 }
 
