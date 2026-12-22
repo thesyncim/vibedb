@@ -2,14 +2,375 @@ package query
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+type directFileIndexStats struct {
+	rows         uint64
+	rechecks     uint64
+	certificates uint64
+	lookups      int
+	postingPages int
+	chunks       int
+	bounded      bool
+}
+
+// runDirectFileIndexedCount recognizes COUNT(*) over a predicate whose entire
+// truth set is covered by persistent exact indexes.
+func (p *plan) runDirectFileIndexedCount(
+	snapshot *durable.Snapshot,
+	e *Exec,
+	memoryBytes int64,
+) (directFileIndexStats, bool, error) {
+	if err := e.Workspace.checkCanceled(); err != nil {
+		return directFileIndexStats{}, true, err
+	}
+	if p.where == nil || p.grouped || !p.singleRow || p.requiresSQLDomainScan() {
+		return directFileIndexStats{}, false, nil
+	}
+	for _, column := range p.columns {
+		if column.agg != aggCount || column.value >= 0 {
+			return directFileIndexStats{}, false, nil
+		}
+	}
+	if p.hasLimit && p.limit == 0 {
+		return directFileIndexStats{}, true, prepareResult(&e.Result, p, 0)
+	}
+	masks, rechecks, certificates, postingPages, exact, err :=
+		p.fileExactCandidateMasksBoundedWithStats(
+			snapshot, &e.file.index, &e.Workspace, memoryBytes,
+			e.Options.TableStats,
+		)
+	if err != nil {
+		return directFileIndexStats{
+			rechecks: rechecks, certificates: certificates,
+			postingPages: postingPages, bounded: true,
+		}, true, err
+	}
+	if err := e.Workspace.checkCanceled(); err != nil {
+		return directFileIndexStats{
+			rechecks: rechecks, certificates: certificates,
+			postingPages: postingPages, bounded: true,
+		}, true, err
+	}
+	if !exact {
+		return directFileIndexStats{}, false, nil
+	}
+	var rows uint64
+	chunks := 0
+	for i, mask := range masks {
+		if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+			return directFileIndexStats{
+				rows: rows, rechecks: rechecks, certificates: certificates,
+				lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
+				chunks: chunks, bounded: true,
+			}, true, err
+		}
+		count := bits.OnesCount64(mask.Bits)
+		if count == 0 {
+			continue
+		}
+		rows += uint64(count)
+		chunks++
+	}
+	if rows > uint64(^uint(0)>>1) {
+		return directFileIndexStats{
+			rows: rows, rechecks: rechecks, certificates: certificates,
+			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
+			chunks: chunks, bounded: true,
+		}, true, store.ErrTooLarge
+	}
+	e.file.accs = resize(e.file.accs, len(p.columns))
+	resetAggs(e.file.accs)
+	for i := range e.file.accs {
+		e.file.accs[i].count = int(rows)
+	}
+	if err := prepareResult(&e.Result, p, 1); err != nil {
+		return directFileIndexStats{
+			rows: rows, rechecks: rechecks, certificates: certificates,
+			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
+			chunks: chunks, bounded: true,
+		}, true, err
+	}
+	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+		return directFileIndexStats{
+			rows: rows, rechecks: rechecks, certificates: certificates,
+			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
+			chunks: chunks, bounded: true,
+		}, true, err
+	}
+	return directFileIndexStats{
+		rows: rows, rechecks: rechecks, certificates: certificates,
+		lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
+		chunks: chunks, bounded: true,
+	}, true, nil
+}
+
+// runDirectFileAggregate recognizes unfiltered COUNT(*).
+func (p *plan) runDirectFileAggregate(
+	snapshot *durable.Snapshot,
+	e *Exec,
+) (coveringColumns int, handled bool, err error) {
+	if err := e.Workspace.checkCanceled(); err != nil {
+		return 0, true, err
+	}
+	if p.where != nil || p.grouped || !p.singleRow {
+		return 0, false, nil
+	}
+	if p.hasLimit && p.limit == 0 {
+		return 0, true, prepareResult(&e.Result, p, 0)
+	}
+	for _, column := range p.columns {
+		if column.agg != aggCount || column.value >= 0 {
+			return 0, false, nil
+		}
+	}
+	if snapshot.Len() > uint64(^uint(0)>>1) {
+		return 0, true, store.ErrTooLarge
+	}
+	e.file.accs = resize(e.file.accs, len(p.columns))
+	resetAggs(e.file.accs)
+	for resultColumn := range p.columns {
+		e.file.accs[resultColumn].count = int(snapshot.Len())
+	}
+	if err := prepareResult(&e.Result, p, 1); err != nil {
+		return 0, true, err
+	}
+	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+		return 0, true, err
+	}
+	return 0, true, nil
+}
+
+func durableIntegerOrder(op Op) (durable.IntegerOrder, bool) {
+	switch op {
+	case Lt:
+		return durable.IntegerLess, true
+	case Le:
+		return durable.IntegerLessEqual, true
+	case Gt:
+		return durable.IntegerGreater, true
+	case Ge:
+		return durable.IntegerGreaterEqual, true
+	default:
+		return 0, false
+	}
+}
+
+func (e *Exec) packedFilterReader(snapshot *durable.Snapshot) (*tableaccess.DurableReader, tableaccess.PackedFilterReader) {
+	if len(e.file.spans) < 1 {
+		e.file.spans = resize(e.file.spans, 1)
+	}
+	r := e.file.spans[0]
+	if r == nil {
+		r = &fileSpanReader{reader: tableaccess.NewDurableReader(nil), resume: make(chan bool, 1)}
+		r.sink = r.reduce
+		e.file.spans[0] = r
+	}
+	r.reader.Reset(snapshot)
+	return r.reader, r.reader
+}
+
+// tryRunFastColumnFilterPacked executes single-column COUNT(*) predicates
+// (eq, ordered int64, half-open int64 interval) and unfiltered int64 MIN/MAX
+// directly via tableaccess.PackedFilterReader without unpacking ColumnBlocks.
+// When unsupported, canceled, or ineligible, the caller falls through to the
+// unified batched ColumnBlock executor (which runs the SIMD fallback).
+func (p *plan) tryRunFastColumnFilterPacked(
+	snapshot *durable.Snapshot,
+	e *Exec,
+	stats ExecStats,
+) (ExecStats, bool, error) {
+	if err := e.Workspace.checkCanceled(); err != nil {
+		return stats, true, err
+	}
+	if e.Options.Cancel != nil || p.grouped || !p.singleRow {
+		return stats, false, nil
+	}
+	if path, ok := p.scalarIntegerExtremaPath(); ok {
+		if p.hasLimit && p.limit == 0 {
+			return stats, true, prepareResult(&e.Result, p, 0)
+		}
+		if snapshot.Len() > uint64(^uint(0)>>1) {
+			return stats, true, store.ErrTooLarge
+		}
+		filter, err := e.file.tokenIntegerExtremaFilterFor(path.indexPath())
+		if err != nil {
+			return stats, true, err
+		}
+		dr, pr := e.packedFilterReader(snapshot)
+		res, err := pr.IntegerExtrema(filter)
+		dr.Reset(nil)
+		if err != nil {
+			return stats, true, err
+		}
+		if !res.Supported {
+			return stats, false, nil
+		}
+		if res.Scanned != int(snapshot.Len()) {
+			return stats, true, fmt.Errorf(
+				"query: durable integer extrema returned invalid progress: scanned=%d rows=%d",
+				res.Scanned, snapshot.Len(),
+			)
+		}
+		e.file.accs = resize(e.file.accs, len(p.columns))
+		resetAggs(e.file.accs)
+		for i, col := range p.columns {
+			if !res.Found {
+				continue
+			}
+			if err := e.file.accs[i].lease.reserve(&e.Workspace.aggregateBudget, aggregateAccBaseBytes); err != nil {
+				return stats, true, err
+			}
+			v := res.Min
+			if col.agg == aggMax {
+				v = res.Max
+			}
+			e.file.accs[i].flags = aggFlagInlineExtreme
+			e.file.accs[i].smallCoeff = v
+			e.file.accs[i].numN = 1
+		}
+		if err := prepareResult(&e.Result, p, 1); err != nil {
+			return stats, true, err
+		}
+		if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+			return stats, true, err
+		}
+		stats.Workers = 1
+		stats.RowsScanned = uint64(res.Scanned)
+		stats.CoveringColumns = 1
+		return stats, true, nil
+	}
+	if path, lower, upper, upperUnbounded, ok := p.scalarCountIntegerIntervalPath(); ok {
+		storagePath := path.indexPath()
+		if storagePath == "" || storagePath == "/" {
+			return stats, false, nil
+		}
+		if p.hasLimit && p.limit == 0 {
+			return stats, true, prepareResult(&e.Result, p, 0)
+		}
+		if snapshot.Len() > uint64(^uint(0)>>1) {
+			return stats, true, store.ErrTooLarge
+		}
+		filter, err := e.file.tokenIntegerIntervalFilterFor(storagePath, durable.IntegerInterval{
+			Lower: lower, Upper: upper, UpperUnbounded: upperUnbounded,
+		})
+		if err != nil {
+			return stats, true, err
+		}
+		dr, pr := e.packedFilterReader(snapshot)
+		res, err := pr.CountIntegerInterval(filter)
+		dr.Reset(nil)
+		if err != nil {
+			return stats, true, err
+		}
+		if !res.Supported {
+			return stats, false, nil
+		}
+		if res.Scanned != int(snapshot.Len()) || res.Matched < 0 || res.Matched > res.Scanned {
+			return stats, true, fmt.Errorf(
+				"query: durable integer interval filter returned invalid progress: scanned=%d matched=%d rows=%d",
+				res.Scanned, res.Matched, snapshot.Len(),
+			)
+		}
+		return p.finishPackedCount(e, stats, res)
+	}
+	if path, lit, queryOp, ok := p.scalarCountIntegerOrderPath(); ok {
+		op, ok := durableIntegerOrder(queryOp)
+		if !ok {
+			return stats, false, nil
+		}
+		storagePath := path.indexPath()
+		if storagePath == "" || storagePath == "/" {
+			return stats, false, nil
+		}
+		if p.hasLimit && p.limit == 0 {
+			return stats, true, prepareResult(&e.Result, p, 0)
+		}
+		if snapshot.Len() > uint64(^uint(0)>>1) {
+			return stats, true, store.ErrTooLarge
+		}
+		filter, err := e.file.tokenIntegerOrderFilterFor(storagePath, lit.ival, op)
+		if err != nil {
+			return stats, true, err
+		}
+		dr, pr := e.packedFilterReader(snapshot)
+		res, err := pr.CountIntegerOrder(filter)
+		dr.Reset(nil)
+		if err != nil {
+			return stats, true, err
+		}
+		if !res.Supported {
+			return stats, false, nil
+		}
+		if res.Scanned != int(snapshot.Len()) || res.Matched < 0 || res.Matched > res.Scanned {
+			return stats, true, fmt.Errorf(
+				"query: durable integer filter returned invalid progress: scanned=%d matched=%d rows=%d",
+				res.Scanned, res.Matched, snapshot.Len(),
+			)
+		}
+		return p.finishPackedCount(e, stats, res)
+	}
+	if path, lit, ok := p.scalarCountEqualityPath(); ok &&
+		(lit.kind == kindString || lit.kind == kindBool || lit.kind == kindNumber) {
+		if p.hasLimit && p.limit == 0 {
+			return stats, true, prepareResult(&e.Result, p, 0)
+		}
+		if snapshot.Len() > uint64(^uint(0)>>1) {
+			return stats, true, store.ErrTooLarge
+		}
+		filter, err := e.file.tokenEqFilterFor(path.indexPath(), p.where.needle.Src)
+		if err != nil {
+			return stats, true, err
+		}
+		dr, pr := e.packedFilterReader(snapshot)
+		res, err := pr.CountEq(filter)
+		dr.Reset(nil)
+		if err != nil {
+			return stats, true, err
+		}
+		if !res.Supported {
+			return stats, false, nil
+		}
+		if res.Scanned != int(snapshot.Len()) || res.Fallback < 0 || res.Fallback > res.Scanned ||
+			res.Matched < 0 || res.Matched > res.Scanned {
+			return stats, true, fmt.Errorf(
+				"query: durable token filter returned invalid progress: scanned=%d fallback=%d matched=%d rows=%d",
+				res.Scanned, res.Fallback, res.Matched, snapshot.Len(),
+			)
+		}
+		return p.finishPackedCount(e, stats, res)
+	}
+	return stats, false, nil
+}
+
+func (p *plan) finishPackedCount(e *Exec, stats ExecStats, res tableaccess.PackedFilterResult) (ExecStats, bool, error) {
+	e.file.accs = resize(e.file.accs, len(p.columns))
+	resetAggs(e.file.accs)
+	for i := range e.file.accs {
+		e.file.accs[i].count = res.Matched
+	}
+	if err := prepareResult(&e.Result, p, 1); err != nil {
+		return stats, true, err
+	}
+	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
+		return stats, true, err
+	}
+	stats.Workers = 1
+	stats.RowsScanned = uint64(res.Scanned)
+	stats.TokenFilterRows = uint64(res.Scanned - res.Fallback)
+	stats.TokenFilterFallbackRows = uint64(res.Fallback)
+	return stats, true, nil
+}
 
 type fastColumnFilterKind uint8
 
@@ -395,7 +756,6 @@ func (p *plan) tryRunFastColumnFilter(
 		for i := range e.file.accs {
 			e.file.accs[i].count = int(f.matched)
 		}
-		stats.TokenFilterRows = f.scanned
 	}
 	if err := prepareResult(&e.Result, p, 1); err != nil {
 		return Result{}, ExecStats{}, true, err
