@@ -5,8 +5,12 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
+	"strconv"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type colwireDirectMode uint8
@@ -20,24 +24,28 @@ const (
 	cwModeUniformSpelled
 	cwModeUniformDecimal
 	cwModeUniformFlatJSON
+	cwModeMultiFlatJSON
+	cwModeDirectJSON
 	cwModeMixed
 )
 
 type colwireColPlan struct {
-	op      wireOp
-	mode    colwireDirectMode
-	view    *colwire.View
-	flat    colwire.FlatJSONPlan
-	bools   []int64
-	ints    []int64
-	mants   []int64
-	scales  []int64
-	strs    *colwire.Strings
-	spelled *colwire.Strings
-	bitmap  []byte
-	kinds   []int64
-	at      [6]int
-	nonNull int
+	op         wireOp
+	mode       colwireDirectMode
+	view       *colwire.View
+	flat       colwire.FlatJSONPlan
+	multi      colwire.MultiJSONPlan
+	bools      []int64
+	ints       []int64
+	mants      []int64
+	scales     []int64
+	strs       *colwire.Strings
+	spelled    *colwire.Strings
+	bitmap     []byte
+	kinds      []int64
+	singleKind uint8
+	at         [6]int
+	nonNull    int
 }
 
 // ColwireDataRowWriter streams decoded colwire batches directly into
@@ -61,6 +69,9 @@ func (w *ColwireDataRowWriter) Release() {
 		w.plans[i].spelled = nil
 		w.plans[i].bitmap = nil
 		w.plans[i].kinds = nil
+		if w.plans[i].mode == cwModeMultiFlatJSON {
+			w.plans[i].multi.Release()
+		}
 	}
 	w.enc.release()
 }
@@ -117,7 +128,7 @@ func (w *ColwireDataRowWriter) planBatch(dec *colwire.Decoder, cols []column, fo
 				}
 			case colwire.KindSpelled:
 				switch p.op {
-				case opJSON, opJSONBBinary, opNumeric:
+				case opJSON, opJSONBBinary, opNumeric, opString, opFloat8, opFloat8Binary:
 					p.mode = cwModeUniformSpelled
 					continue
 				}
@@ -128,8 +139,17 @@ func (w *ColwireDataRowWriter) planBatch(dec *colwire.Decoder, cols []column, fo
 					continue
 				}
 			case colwire.KindJSON:
-				if (p.op == opJSON || p.op == opJSONBBinary) && dec.InitFlatJSONPlan(i, &p.flat) {
-					p.mode = cwModeUniformFlatJSON
+				if p.op == opJSON || p.op == opJSONBBinary {
+					if dec.InitFlatJSONPlan(i, &p.flat) {
+						p.mode = cwModeUniformFlatJSON
+						continue
+					}
+					if dec.InitMultiJSONPlan(i, &p.multi) {
+						p.mode = cwModeMultiFlatJSON
+						continue
+					}
+					v.RewindJSON()
+					p.mode = cwModeDirectJSON
 					continue
 				}
 			}
@@ -137,8 +157,26 @@ func (w *ColwireDataRowWriter) planBatch(dec *colwire.Decoder, cols []column, fo
 			allDirect = false
 			continue
 		}
-		// Non-uniform (NULLs or mixed kinds) without raw nested JSON.
-		if v.Count(colwire.KindJSON) == 0 && p.op != opUnknown && p.op != opNumericBinary && p.op != opBytea && p.op != opByteaBinary {
+		// Non-uniform (NULLs or mixed kinds). Direct JSON streaming handles
+		// KindJSON without materializing query.Cell.
+		if p.op != opUnknown && p.op != opNumericBinary && p.op != opBytea && p.op != opByteaBinary {
+			if v.Count(colwire.KindJSON) != 0 {
+				if p.op != opJSON && p.op != opJSONBBinary {
+					p.mode = cwModeFallback
+					allDirect = false
+					continue
+				}
+				v.RewindJSON()
+			}
+			if p.kinds == nil {
+				mask := v.KindMask()
+				for k := range uint8(6) {
+					if mask == 1<<k {
+						p.singleKind = k
+						break
+					}
+				}
+			}
 			p.mode = cwModeMixed
 			continue
 		}
@@ -197,6 +235,10 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 				dst, err = appendDirectDecimal(dst, p.mants[row], int(p.scales[row]), p.op, end)
 			case cwModeUniformFlatJSON:
 				dst, err = appendDirectFlatJSON(dst, &p.flat, row, p.op, end)
+			case cwModeMultiFlatJSON:
+				dst, err = appendDirectMultiFlatJSON(dst, &p.multi, row, p.op, end)
+			case cwModeDirectJSON:
+				dst, err = appendDirectJSON(dst, p.view, p.op, end)
 			case cwModeMixed:
 				if p.bitmap != nil && p.bitmap[row>>3]&(1<<(row&7)) != 0 {
 					dst = append(dst, 0xff, 0xff, 0xff, 0xff)
@@ -207,12 +249,7 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 					kind = uint8(p.kinds[p.nonNull])
 					p.nonNull++
 				} else {
-					for k := range uint8(6) {
-						if p.view.KindMask() == 1<<k {
-							kind = k
-							break
-						}
-					}
+					kind = p.singleKind
 				}
 				idx := p.at[kind]
 				p.at[kind] = idx + 1
@@ -227,6 +264,8 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 					dst, err = appendDirectString(dst, p.strs, idx, p.op, end)
 				case colwire.KindSpelled:
 					dst, err = appendDirectRaw(dst, p.spelled.At(idx), p.op, end)
+				case colwire.KindJSON:
+					dst, err = appendDirectJSON(dst, p.view, p.op, end)
 				default:
 					return dst[:start], cellTypeMismatch()
 				}
@@ -399,8 +438,129 @@ func appendDirectString(dst []byte, s *colwire.Strings, i int, op wireOp, end in
 	}
 }
 
+// findJSONEscape returns the index of the first byte requiring JSON string
+// unescaping ('"', '\\', or control byte < 0x20), or -1 if s is plain.
+// Swap to SIMD FindJSONEscape when available.
+func findJSONEscape(s []byte) int {
+	for i, b := range s {
+		if b < 0x20 || b == '\\' || b == '"' {
+			return i
+		}
+	}
+	return -1
+}
+
+func appendUnescapedJSONStringField(dst, inner []byte, end int) ([]byte, error) {
+	lenAt := len(dst)
+	dst = append(dst, 0, 0, 0, 0)
+	pos := 0
+	for pos < len(inner) {
+		idx := findJSONEscape(inner[pos:])
+		if idx < 0 {
+			if len(dst)+len(inner)-pos > end {
+				return dst, rowTooLarge()
+			}
+			dst = append(dst, inner[pos:]...)
+			break
+		}
+		if idx > 0 {
+			if len(dst)+idx > end {
+				return dst, rowTooLarge()
+			}
+			dst = append(dst, inner[pos:pos+idx]...)
+			pos += idx
+		}
+		c := inner[pos]
+		if c != '\\' || pos+1 >= len(inner) {
+			return dst, errDirectNeedFallback
+		}
+		esc := inner[pos+1]
+		pos += 2
+		var b byte
+		switch esc {
+		case '"', '\\', '/':
+			b = esc
+		case 'b':
+			b = '\b'
+		case 'f':
+			b = '\f'
+		case 'n':
+			b = '\n'
+		case 'r':
+			b = '\r'
+		case 't':
+			b = '\t'
+		case 'u':
+			if pos+4 > len(inner) {
+				return dst, errDirectNeedFallback
+			}
+			r, ok := parseHex4(inner[pos : pos+4])
+			if !ok {
+				return dst, errDirectNeedFallback
+			}
+			pos += 4
+			if utf16.IsSurrogate(r) {
+				if pos+6 > len(inner) || inner[pos] != '\\' || inner[pos+1] != 'u' {
+					return dst, errDirectNeedFallback
+				}
+				r2, ok := parseHex4(inner[pos+2 : pos+6])
+				if !ok {
+					return dst, errDirectNeedFallback
+				}
+				decoded := utf16.DecodeRune(r, r2)
+				if decoded == utf8.RuneError {
+					return dst, errDirectNeedFallback
+				}
+				r = decoded
+				pos += 6
+			}
+			if len(dst)+utf8.RuneLen(r) > end {
+				return dst, rowTooLarge()
+			}
+			dst = utf8.AppendRune(dst, r)
+			continue
+		default:
+			return dst, errDirectNeedFallback
+		}
+		if len(dst)+1 > end {
+			return dst, rowTooLarge()
+		}
+		dst = append(dst, b)
+	}
+	if len(dst) > end {
+		return dst, rowTooLarge()
+	}
+	binary.BigEndian.PutUint32(dst[lenAt:], uint32(len(dst)-lenAt-4))
+	return dst, nil
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	var v rune
+	for i := range 4 {
+		c := b[i]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			d = rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+		v = v<<4 | d
+	}
+	return v, true
+}
+
 func appendDirectRaw(dst, raw []byte, op wireOp, end int) ([]byte, error) {
 	switch op {
+	case opString:
+		if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+			return dst, cellTypeMismatch()
+		}
+		return appendUnescapedJSONStringField(dst, raw[1:len(raw)-1], end)
 	case opJSON:
 		if len(raw) == 0 {
 			return dst, cellTypeMismatch()
@@ -428,6 +588,27 @@ func appendDirectRaw(dst, raw []byte, op wireOp, end int) ([]byte, error) {
 			return dst, rowTooLarge()
 		}
 		return appendField(dst, raw), nil
+	case opFloat8:
+		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+			return dst, cellTypeMismatch()
+		}
+		f, err := strconv.ParseFloat(byteview.String(raw), 64)
+		if err != nil {
+			return dst, cellTypeMismatch()
+		}
+		at := len(dst)
+		dst = appendFloat8Text(append(dst, 0, 0, 0, 0), f)
+		dst[at+3] = byte(len(dst) - at - 4)
+		return dst, nil
+	case opFloat8Binary:
+		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+			return dst, cellTypeMismatch()
+		}
+		f, err := strconv.ParseFloat(byteview.String(raw), 64)
+		if err != nil {
+			return dst, cellTypeMismatch()
+		}
+		return appendFixed8(dst, math.Float64bits(f)), nil
 	default:
 		return dst, cellTypeMismatch()
 	}
@@ -453,8 +634,13 @@ func appendDirectDecimal(dst []byte, mant int64, scale int, op wireOp, end int) 
 		}
 		binary.BigEndian.PutUint32(dst[lenAt:], uint32(len(dst)-lenAt-4))
 		return dst, nil
-	case opFloat8, opFloat8Binary:
-		return dst, errDirectNeedFallback
+	case opFloat8:
+		at := len(dst)
+		dst = appendFloat8Text(append(dst, 0, 0, 0, 0), colwire.DecimalFloat64(mant, scale))
+		dst[at+3] = byte(len(dst) - at - 4)
+		return dst, nil
+	case opFloat8Binary:
+		return appendFixed8(dst, math.Float64bits(colwire.DecimalFloat64(mant, scale))), nil
 	default:
 		return dst, cellTypeMismatch()
 	}
@@ -468,6 +654,36 @@ func appendDirectFlatJSON(dst []byte, plan *colwire.FlatJSONPlan, row int, op wi
 		dst = append(dst, 0, 0, 0, 0)
 	}
 	dst = plan.AppendRow(dst, row)
+	if len(dst) > end {
+		return dst, rowTooLarge()
+	}
+	binary.BigEndian.PutUint32(dst[lenAt:], uint32(len(dst)-lenAt-4))
+	return dst, nil
+}
+
+func appendDirectMultiFlatJSON(dst []byte, plan *colwire.MultiJSONPlan, row int, op wireOp, end int) ([]byte, error) {
+	lenAt := len(dst)
+	if op == opJSONBBinary {
+		dst = append(dst, 0, 0, 0, 0, 1)
+	} else {
+		dst = append(dst, 0, 0, 0, 0)
+	}
+	dst = plan.AppendRow(dst, row)
+	if len(dst) > end {
+		return dst, rowTooLarge()
+	}
+	binary.BigEndian.PutUint32(dst[lenAt:], uint32(len(dst)-lenAt-4))
+	return dst, nil
+}
+
+func appendDirectJSON(dst []byte, view *colwire.View, op wireOp, end int) ([]byte, error) {
+	lenAt := len(dst)
+	if op == opJSONBBinary {
+		dst = append(dst, 0, 0, 0, 0, 1)
+	} else {
+		dst = append(dst, 0, 0, 0, 0)
+	}
+	dst = view.AppendNextJSON(dst, end)
 	if len(dst) > end {
 		return dst, rowTooLarge()
 	}
