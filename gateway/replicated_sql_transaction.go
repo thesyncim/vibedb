@@ -535,7 +535,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		}
 	}()
 	replicatedCount := 0
-	var encodedFlatBytes uint64
+	var insertBytes uint64
 	for index := range queries {
 		if !typedValidated {
 			if err := validateTypedQuery(ctx, &queries[index]); err != nil {
@@ -723,90 +723,14 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			statements[index].conflictArgs = args
 		}
 		if prepared.statement.Kind == sqlast.KindInsert && !isInsertSelect {
-			constraints := snapshot.declaredTableConstraints(tableProfile.Table)
-			if len(prepared.statement.Insert.Columns) != 0 {
-				insert := prepared.statement.Insert
-				if uint64(len(insert.Rows)) > profile.MaxTransactionMutations {
-					return nil, true, ErrTransactionMutationLimit
-				}
-				encoder, encodeErr := constraints.PrepareFlatInsertEncoder(insert)
-				if encodeErr != nil {
-					return nil, true, encodeErr
-				}
-				encoder.BindExpressions(queries[index].SQL, sqlExprEnv(ctx, executor.clusterIDGen()))
-				if len(insert.Rows) > 1 {
-					bound.insertDocs = make([][]byte, len(insert.Rows))
-				}
-				for row := range insert.Rows {
-					maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-					document, encodeErr := encoder.Encode(&insert.Rows[row], args, maxBytes)
-					if encodeErr != nil {
-						return nil, true, encodeErr
-					}
-					if constraints.HasDefaults() {
-						document, encodeErr = constraints.ApplyDefaultsWithIdentity(document, maxBytes, insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
-						if encodeErr != nil {
-							return nil, true, encodeErr
-						}
-					}
-					if len(bound.rowKeys[row]) != len(tableProfile.PrimaryKeys) {
-						tuple, tupleErr := replicatedSQLDocumentPrimaryTuple(document, tableProfile.PrimaryKeys)
-						if tupleErr != nil {
-							return nil, true, tupleErr
-						}
-						rowKey := make([]distribution.Scalar, tuple.arity)
-						copy(rowKey, tuple.slice())
-						bound.rowKeys[row] = rowKey
-					}
-					encodedFlatBytes += uint64(len(document))
-					if len(insert.Rows) == 1 {
-						bound.insertDoc = document
-					} else {
-						bound.insertDocs[row] = document
-					}
-				}
-				if constraints.HasDefaults() && len(prepared.writeGlobalIndexes) != 0 {
-					docs := bound.insertDocs
-					var singleDoc [1][]byte
-					if len(docs) == 0 {
-						singleDoc[0] = bound.insertDoc
-						docs = singleDoc[:]
-					}
-					if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, docs); idxErr != nil {
-						return nil, true, idxErr
-					}
-				}
-			} else if constraints.HasDefaults() {
-				if len(bound.insertDocs) > 0 {
-					for row := range bound.insertDocs {
-						maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-						document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDocs[row], maxBytes, prepared.statement.Insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
-						if defErr != nil {
-							return nil, true, defErr
-						}
-						bound.insertDocs[row] = document
-					}
-					if len(prepared.writeGlobalIndexes) != 0 {
-						if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, bound.insertDocs); idxErr != nil {
-							return nil, true, idxErr
-						}
-					}
-				} else if len(bound.insertDoc) > 0 {
-					maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-					document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDoc, maxBytes, prepared.statement.Insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
-					if defErr != nil {
-						return nil, true, defErr
-					}
-					bound.insertDoc = document
-					if len(prepared.writeGlobalIndexes) != 0 {
-						var singleDoc [1][]byte
-						singleDoc[0] = bound.insertDoc
-						if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, singleDoc[:]); idxErr != nil {
-							return nil, true, idxErr
-						}
-					}
-				}
+			rowBytes, rowErr := executor.prepareReplicatedInsertRows(
+				ctx, snapshot.declaredTableConstraints(tableProfile.Table), queries[index].SQL,
+				prepared, bound, tableProfile, args, profile, insertBytes,
+			)
+			if rowErr != nil {
+				return nil, true, rowErr
 			}
+			insertBytes += rowBytes
 		}
 		if prepared.statement.Kind == sqlast.KindInsert &&
 			prepared.statement.Insert.Returning == nil &&
@@ -835,7 +759,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	documentWorkspace := acquireReplicatedSQLDocumentWorkspace()
 	defer releaseReplicatedSQLDocumentWorkspace(documentWorkspace)
 	var phase1Mutations uint64
-	phase1Bytes := encodedFlatBytes
+	phase1Bytes := insertBytes
 	for statementIndex := range statements {
 		statement := &statements[statementIndex]
 		if statement.distributedScan || statement.insertSelect {
@@ -847,17 +771,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			}
 			phase1Mutations += uint64(fixedCount)
 		}
-		if statement.bound != nil && statement.prepared != nil &&
-			statement.prepared.statement.Kind == sqlast.KindInsert &&
-			len(statement.prepared.statement.Insert.Columns) == 0 {
-			if len(statement.bound.insertDocs) > 0 {
-				for _, doc := range statement.bound.insertDocs {
-					phase1Bytes += uint64(len(doc))
-				}
-			} else {
-				phase1Bytes += uint64(len(statement.bound.insertDoc))
-			}
-		} else if statement.bound != nil && len(statement.bound.updateDoc) > 0 {
+		if statement.bound != nil && len(statement.bound.updateDoc) > 0 {
 			phase1Bytes += uint64(len(statement.bound.updateDoc))
 		}
 	}

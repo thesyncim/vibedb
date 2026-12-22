@@ -364,6 +364,10 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 	rowKeys := make([][]distribution.Scalar, rowCount)
 	docs := make([][]byte, rowCount)
 	var materializedBytes uint64
+	rows := constraints.InsertRows(
+		insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
+		int(statement.profile.MaxDocumentBytes), nil,
+	)
 	for i, row := range sourceRes.Rows {
 		maxBytes := replicatedMaxDocBytesInt(
 			statement.profile.MaxDocumentBytes,
@@ -373,11 +377,11 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		if matErr != nil {
 			return 0, matErr
 		}
-		if constraints.HasDefaults() {
-			doc, matErr = constraints.ApplyDefaultsWithIdentity(doc, maxBytes, insert.Overriding, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)})
-			if matErr != nil {
-				return 0, matErr
+		if doc, matErr = rows.Prepare(doc, false); matErr != nil {
+			if i > 0 && rows.Refused() && !insert.HasConflictAction() {
+				return 0, errors.Join(errInsertRowOrder, matErr)
 			}
+			return 0, matErr
 		}
 		if uint64(len(doc)) > remainingBytes-materializedBytes {
 			return 0, ErrTransactionByteLimit

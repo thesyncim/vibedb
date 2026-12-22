@@ -879,12 +879,15 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 }
 
 // autocommitNeedsPagedTransaction reports a durable autocommit refusal that
-// proves nothing was staged and that only the write's size stood in the way.
+// proves nothing was staged and that an interactive transaction can settle:
+// the write was too large for one request, or only a read can tell which row's
+// error comes first.
 func autocommitNeedsPagedTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
-	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
+	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
+		errors.Is(err, errInsertRowOrder)
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct
